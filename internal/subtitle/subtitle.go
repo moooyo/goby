@@ -74,6 +74,9 @@ type Options struct {
 	// OffsetTicks adds a signed delay after the legacy start offset. Its absolute
 	// value must not exceed MaxOffsetTicks. Cues crossing zero are clipped at zero.
 	OffsetTicks int64
+	// SourceClockWebVTT discards a transport timestamp map when rendering for
+	// a standalone text track on the player's source clock.
+	SourceClockWebVTT bool
 	// PreserveSource retains source layout for a complete, same-format response.
 	// It preserves a UTF-8 BOM when present. BOM-marked UTF-16 becomes UTF-8.
 	// Parsed ASS/SSA also retains non-dialogue layout when filtered or shifted.

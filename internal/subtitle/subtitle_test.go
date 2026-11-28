@@ -66,6 +66,26 @@ func TestWebVTTMetadataIsNotCaptionText(t *testing.T) {
 	}
 }
 
+func TestSourceClockWebVTTRemovesTransportMetadataOnly(t *testing.T) {
+	source := "WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:900000\nKind: captions\n\n00:24.500 --> 00:32.500\nSource-time caption\n"
+	doc, err := Parse([]byte(source), FormatWebVTT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ordinary, err := Render(doc, Options{Format: FormatWebVTT, PreserveSource: true})
+	if err != nil || string(ordinary.Data) != source {
+		t.Fatalf("ordinary WebVTT was changed: %v", err)
+	}
+	rendered, err := Render(doc, Options{Format: FormatWebVTT, PreserveSource: true, SourceClockWebVTT: true, CopyTimestamps: true})
+	if err != nil || strings.Contains(string(rendered.Data), "X-TIMESTAMP-MAP") || !strings.Contains(string(rendered.Data), "Kind: captions") {
+		t.Fatalf("unexpected source-clock header: %v", err)
+	}
+	again, err := Parse(rendered.Data, FormatWebVTT)
+	if err != nil || !reflect.DeepEqual(doc.Cues, again.Cues) {
+		t.Fatalf("full source-time cue boundaries were not retained: %v", err)
+	}
+}
+
 func TestWebVTTInlineTimestampsAreNotSRTCaptionText(t *testing.T) {
 	doc, err := Parse([]byte("WEBVTT\n\n00:01.000 --> 00:04.000\n<i>First <00:02.500>Second</i>"), FormatWebVTT)
 	if err != nil {

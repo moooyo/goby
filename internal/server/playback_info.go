@@ -210,7 +210,18 @@ func (s *Server) playbackInfo(w http.ResponseWriter, r *http.Request) {
 		if limits.AllowVideoTranscode && (request.EnableTranscoding == nil || *request.EnableTranscoding) {
 			conversionInput.Info = s.withIngestedDolbyVision(ctx, source, input.Info)
 		}
-		conversion, err = principalConversionDecision(principal, source, conversionInput, request, limits)
+		if !principal.IsApplicationKey() && !decision.DirectPlay && !decision.DirectStream {
+			if candidate, view, ok := playback.NativeHLSExternalTextCandidate(conversionInput, request, limits); ok {
+				planned, planErr := principalConversionDecision(principal, source, conversionInput, candidate, limits)
+				if planErr == nil && view.MatchesOutput(planned) {
+					planned.NativeExternalText = view
+					conversion = planned
+				}
+			}
+		}
+		if conversion.Plan == nil {
+			conversion, err = principalConversionDecision(principal, source, conversionInput, request, limits)
+		}
 		if err != nil {
 			apiError(w, r, http.StatusBadRequest, "invalid_playback_request", "The requested conversion profile cannot be evaluated.")
 			return
@@ -326,6 +337,9 @@ func (s *Server) playbackInfo(w http.ResponseWriter, r *http.Request) {
 				}
 			} else {
 				s.hls.seedGeneratedWindowInitialIntent(hls, session, start)
+				if conversion.NativeExternalText.MatchesOutput(conversion) {
+					dto["GobyNativeHLSExternalText"] = nativeHLSExternalTextDTO(hls, conversion.NativeExternalText, token)
+				}
 				resource := "Videos"
 				if source.Item.Type == "Audio" {
 					resource = "Audio"

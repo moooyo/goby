@@ -109,6 +109,9 @@ func (s *Server) readSubtitleContentFor(ctx context.Context, principal identity.
 	}
 	stream, found := embeddedSubtitleStream(source, index)
 	if !found {
+		if session != nil && session.allowsNativeExternalText(index) {
+			return library.SubtitleContent{}, errors.Join(library.ErrNotFound, file.Close())
+		}
 		if err := file.Close(); err != nil {
 			return library.SubtitleContent{}, err
 		}
@@ -234,6 +237,20 @@ func (s *Server) subtitleStream(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 	principal := r.Context().Value(principalKey).(identity.Principal)
+	var nativeSession *hlsSession
+	if _, scoped := values["gobyhlsid"]; scoped {
+		nativeSession, err = s.nativeExternalTextSession(r, principal, values, index, options)
+		if err != nil {
+			s.playbackError(w, r, err)
+			return
+		}
+		stop := context.AfterFunc(nativeSession.ctx, cancel)
+		defer stop()
+		if err := s.verifyNativeExternalText(ctx, principal, nativeSession, index); err != nil {
+			s.nativeExternalTextError(w, r, nativeSession, err)
+			return
+		}
+	}
 	var content library.SubtitleContent
 	if ownedRequested {
 		// A replaced source may introduce an embedded stream at an old external
@@ -243,10 +260,12 @@ func (s *Server) subtitleStream(w http.ResponseWriter, r *http.Request) {
 			err = library.ErrNotFound
 		}
 	} else {
-		content, err = s.readSubtitleContentFor(ctx, principal, r.PathValue("Id"), r.PathValue("MediaSourceId"), index, options.Format, nil, r.Method == http.MethodGet, subtitleExtractionFastWait)
+		content, err = s.readSubtitleContentFor(ctx, principal, r.PathValue("Id"), r.PathValue("MediaSourceId"), index, options.Format, nativeSession, r.Method == http.MethodGet, subtitleExtractionFastWait)
 	}
 	if err != nil {
-		if subtitleExtractionPending(err) || errors.Is(err, subtitle.ErrUnsupportedFormat) || errors.Is(err, media.ErrSubtitleExtraction) || errors.Is(err, subtitle.ErrLimitExceeded) {
+		if nativeSession != nil && (nativeSession.ctx.Err() != nil || errors.Is(err, library.ErrSourceChanged)) {
+			s.nativeExternalTextError(w, r, nativeSession, err)
+		} else if subtitleExtractionPending(err) || errors.Is(err, subtitle.ErrUnsupportedFormat) || errors.Is(err, media.ErrSubtitleExtraction) || errors.Is(err, subtitle.ErrLimitExceeded) {
 			s.subtitleError(w, r, err)
 		} else {
 			s.playbackError(w, r, err)
@@ -259,11 +278,21 @@ func (s *Server) subtitleStream(w http.ResponseWriter, r *http.Request) {
 		s.subtitleError(w, r, err)
 		return
 	}
+	if nativeSession != nil {
+		options.SourceClockWebVTT = true
+		options.CopyTimestamps = true
+	}
 	result, err := subtitle.Render(document, options)
 	if err != nil {
 		s.logPlaybackFailure(ctx, "subtitle_render", err)
 		s.subtitleError(w, r, err)
 		return
+	}
+	if nativeSession != nil {
+		if err := s.verifyNativeExternalText(ctx, principal, nativeSession, index); err != nil {
+			s.nativeExternalTextError(w, r, nativeSession, err)
+			return
+		}
 	}
 	if ctx.Err() != nil {
 		s.playbackError(w, r, ctx.Err())

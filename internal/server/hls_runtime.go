@@ -39,6 +39,9 @@ type hlsKey struct {
 	stamp  string
 	plan   transcode.Plan
 	remote bool
+	// The presentation grants must not distinguish encoder producers. They
+	// only distinguish public registrations with the same encoder inputs.
+	nativeExternalTextTracks [transcode.MaxHLSSubtitleTracks]uint16
 }
 
 // A decoded seek candidate does not change the requested progressive output.
@@ -235,6 +238,11 @@ func (h *hlsRuntime) registerWithPlaybackOwner(principal identity.Principal, sou
 		ApplicationKey: principal.IsApplicationKey(), ApplicationClientID: principal.ClientSessionID,
 		PlaySessionID: playID, ItemID: source.Item.ID, SourceID: source.SourceID}, stamp: source.ETag, plan: plan,
 		remote: !identity.IsLocalPeer(principal.PeerIP)}
+	if decision.NativeExternalText.MatchesOutput(decision) {
+		for slot, index := range decision.NativeExternalText.TrackIndexes() {
+			key.nativeExternalTextTracks[slot] = uint16(index + 1) // Zero is reserved for an empty slot.
+		}
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closing {

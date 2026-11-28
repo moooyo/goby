@@ -34,7 +34,7 @@ func Render(doc Document, options Options) (Result, error) {
 	if err := validateCues(doc.Cues); err != nil {
 		return Result{}, err
 	}
-	if options.PreserveSource && format == doc.sourceFormat && options.StartTicks == 0 && options.EndTicks == nil && options.OffsetTicks == 0 && unchangedCues(doc) {
+	if options.PreserveSource && !options.SourceClockWebVTT && format == doc.sourceFormat && options.StartTicks == 0 && options.EndTicks == nil && options.OffsetTicks == 0 && unchangedCues(doc) {
 		return Result{Data: []byte(doc.source), ContentType: contentType(format)}, nil
 	}
 	if isASS(format) {
@@ -51,7 +51,16 @@ func Render(doc Document, options Options) (Result, error) {
 	if format == FormatWebVTT {
 		header := "WEBVTT"
 		if sourceFormat == FormatWebVTT && len(doc.header) > 0 {
-			header = strings.Join(doc.header, "\n")
+			lines := doc.header
+			if options.SourceClockWebVTT {
+				lines = make([]string, 0, len(doc.header))
+				for _, line := range doc.header {
+					if !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(line)), "X-TIMESTAMP-MAP") {
+						lines = append(lines, line)
+					}
+				}
+			}
+			header = strings.Join(lines, "\n")
 		}
 		if err := write(header + "\n\n"); err != nil {
 			return Result{}, err

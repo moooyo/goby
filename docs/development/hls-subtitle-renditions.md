@@ -126,6 +126,35 @@ witness their invocation dependencies retain uncached, bounded extraction.
 This does not change font attachments, embedded burn-in, dynamic-source
 subtitles, or video encoding quotas.
 
+## Browser-owned text for finite native HLS
+
+The Goby web player prefers hls.js/MSE. Only its native HLS fallback declares
+`GobyNativeHLSExternalTextV1` in `PlaybackInfo.DeviceProfile.DeclaredFeatures`.
+For an eligible finite indexed video that needs generated MPEG-TS HLS, the
+server may confirm `GobyNativeHLSExternalText` on the selected media source.
+It contains the selected source stream index (`-1` for Off) and at most eight
+negotiated whole-source WebVTT URLs for allowed embedded text streams. No other
+playback mints these descriptors. It is not inferred from generic catalog
+subtitle URLs or from an HLS selection query.
+
+The confirmed HLS master contains no subtitle rendition group, and setting up
+the media does not extract text. An independent authorized VTT GET schedules
+or joins the existing background extraction with the short request budget, and
+its response retains whole-source cue times without a transport timestamp map.
+The issued URL binds the stream to the HLS registration, playback, device and
+source revision; the server checks binding and authority before admitting a
+read and again before delivery, including cached and conditional responses.
+This does not reserve an A/V delivery slot, change encoder identity or alter the
+ordinary standalone caption and legacy HLS contracts.
+
+The player owns one independent request/track for the selected subtitle. Its
+WebVTT validation, bounded preparation retries and subtitle-only failure state
+do not gate video. Switching available text tracks or turning them off keeps
+that A/V attachment and its source clock. A normal playback change still
+renegotiates, and closing or replacing playback cancels obsolete caption loads.
+This covers the local web overlay, not caption delivery to AirPlay or a native
+system player. Direct, hls.js/MSE, dynamic and bitmap delivery are unchanged.
+
 ## Standard playlist entry points
 
 `GET` and `HEAD` on `/Videos/{Id}/subtitles.m3u8` and

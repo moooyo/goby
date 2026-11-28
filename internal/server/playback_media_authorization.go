@@ -9,9 +9,17 @@ import (
 )
 
 // Delivery policy is checked after the authority transaction commits and before
-// source I/O. Policy retirement may reenter HLS or the manager, so this callback
+// source I/O. Policy retirement may reenter HLS or the manager, so these checks
 // must never run under database row locks.
 func (s *Server) checkHLSPlaybackAuthorization(current library.PlaybackMediaAuthorization, scope transcode.Scope, plan transcode.Plan) error {
+	if err := s.validateHLSPlaybackAuthorization(current, scope, plan); err != nil {
+		return err
+	}
+	s.hls.applyPlaybackSnapshot(current.Play)
+	return nil
+}
+
+func (s *Server) validateHLSPlaybackAuthorization(current library.PlaybackMediaAuthorization, scope transcode.Scope, plan transcode.Plan) error {
 	fresh, play := current.Principal, current.Play
 	if fresh.IsApplicationKey() != scope.ApplicationKey || fresh.User.ID != scope.UserID ||
 		fresh.ClientSessionID != scope.ApplicationClientID || fresh.SessionID != scope.AuthSessionID || fresh.Client.DeviceID != scope.DeviceID {
@@ -32,6 +40,5 @@ func (s *Server) checkHLSPlaybackAuthorization(current library.PlaybackMediaAuth
 		(play.State != "Prepared" && play.State != "Playing" && play.State != "Paused") {
 		return library.ErrNotFound
 	}
-	s.hls.applyPlaybackSnapshot(play)
 	return nil
 }

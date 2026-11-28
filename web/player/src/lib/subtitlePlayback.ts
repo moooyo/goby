@@ -26,12 +26,12 @@ class SubtitlePreparation {
   private deadline?: number;
   private retryAt = 0;
 
-  constructor(private readonly options: { credentials?: RequestCredentials; requestTimeoutMs?: number; retryPreparing?: boolean } = {}) {}
+  constructor(private readonly options: { credentials?: RequestCredentials; requestTimeoutMs?: number; retryPreparing?: boolean; wholeDocument?: boolean } = {}) {}
 
   async load(url: string, signal: AbortSignal, headers = new Headers()) {
     // A seek can replace one fragment with another without changing the extraction job.
     const deadline = this.deadline ??= performance.now() + preparationBudgetMs;
-    const { credentials, requestTimeoutMs, retryPreparing = true } = this.options;
+    const { credentials, requestTimeoutMs, retryPreparing = true, wholeDocument = false } = this.options;
     const timeout = new AbortController();
     const request = AbortSignal.any([signal, timeout.signal]);
     const timer = window.setTimeout(() => timeout.abort(), deadline - performance.now());
@@ -50,7 +50,7 @@ class SubtitlePreparation {
         try {
           const response = await fetch(url, { signal: read, mode: 'same-origin', redirect: 'error', cache: 'no-store', credentials, headers });
           if (read.aborted) return;
-          if ((response.status === 200 || response.status === 206) && /^text\/vtt(?:\s*;|$)/i.test(response.headers.get('Content-Type') ?? '')) {
+          if ((response.status === 200 || !wholeDocument && response.status === 206) && /^text\/vtt(?:\s*;|$)/i.test(response.headers.get('Content-Type') ?? '')) {
             const data = await response.arrayBuffer();
             if (read.aborted || !/^WEBVTT(?:[\t \r\n]|$)/.test(new TextDecoder().decode(data.slice(0, 10)))) return;
             this.deadline = undefined;
@@ -74,18 +74,55 @@ export async function loadSubtitleText(url: string, signal: AbortSignal, retryPr
   return result && new TextDecoder().decode(result.data);
 }
 
+function attachVTT(video: HTMLVideoElement, data: ArrayBuffer, signal: AbortSignal, bind?: (element: HTMLTrackElement) => void): void {
+  // Native tracks do not expose HTTP status or headers; parse only a successful VTT response.
+  const address = URL.createObjectURL(new Blob([data], { type: 'text/vtt' }));
+  const track = document.createElement('track');
+  track.kind = 'subtitles';
+  track.label = '字幕';
+  track.src = address;
+  signal.addEventListener('abort', () => {
+    track.track.mode = 'disabled';
+    track.remove();
+    URL.revokeObjectURL(address);
+  }, { once: true });
+  bind?.(track);
+  video.append(track);
+  track.track.mode = 'hidden';
+}
+
 export function loadDirectSubtitleTrack(video: HTMLVideoElement, url: string, signal: AbortSignal): void {
   void new SubtitlePreparation().load(url, signal).then(result => {
     if (!result || signal.aborted) return;
-    // Native tracks do not expose HTTP status or headers; let the browser parse the successful VTT.
-    const address = URL.createObjectURL(new Blob([result.data], { type: 'text/vtt' }));
-    const track = document.createElement('track');
-    track.kind = 'subtitles';
-    track.label = '字幕';
-    track.src = address;
-    video.append(track);
-    track.track.mode = 'hidden';
-    signal.addEventListener('abort', () => { track.remove(); URL.revokeObjectURL(address); }, { once: true });
+    attachVTT(video, result.data, signal);
+  });
+}
+
+export function loadNativeHLSExternalText(video: HTMLVideoElement, url: string, signal: AbortSignal,
+  publish: (cues: string[]) => void, status: (state: 'ready' | 'unavailable') => void): void {
+  const headers = new Headers({ Prefer: 'respond-async' });
+  void new SubtitlePreparation({ credentials: 'omit', wholeDocument: true }).load(url, signal, headers).then(result => {
+    if (signal.aborted) return;
+    if (!result) { status('unavailable'); return; }
+    attachVTT(video, result.data, signal, element => {
+      const track = element.track;
+      const clear = () => { if (!signal.aborted) publish([]); };
+      const refresh = () => { if (!signal.aborted) publish(video.seeking ? [] : subtitleCueText([track])); };
+      const loaded = () => { refresh(); if (!signal.aborted) status('ready'); };
+      const failed = () => { clear(); if (!signal.aborted) status('unavailable'); };
+      element.addEventListener('load', loaded, { once: true });
+      element.addEventListener('error', failed, { once: true });
+      track.addEventListener('cuechange', refresh);
+      video.addEventListener('seeking', clear);
+      video.addEventListener('seeked', refresh);
+      signal.addEventListener('abort', () => {
+        element.removeEventListener('load', loaded);
+        element.removeEventListener('error', failed);
+        track.removeEventListener('cuechange', refresh);
+        video.removeEventListener('seeking', clear);
+        video.removeEventListener('seeked', refresh);
+      }, { once: true });
+    });
   });
 }
 
