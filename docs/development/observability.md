@@ -206,6 +206,15 @@ binding. The wait budget is not a bound on total HTTP or first-frame time.
 Use `request.completed` for duration and the registered route; it is still not
 commit evidence.
 
+The opt-in [native HLS startup claim](../api/native-hls-startup-recovery.md) is
+separate from that wait. It consumes an in-memory receipt, not a diagnostic log.
+An `accounting_pending` event alone does not assert that a receipt exists or was
+used. Use the `startup-recovery` route template and status in `request.completed`
+to observe a grant or rejection. A claim's `200` grants one player reselection;
+it does not report media delivery or guarantee that the next media GET succeeds.
+A report of `503` after reselection still needs its own request ID and diagnostic.
+Keep attempt IDs, signed URLs, and credentials out of diagnostics.
+
 ## Linux file ownership, rotation, and quotas
 
 [`store_linux.go`](../../internal/diagnostics/store_linux.go) pins the configured

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -152,6 +153,10 @@ func (s *Server) playbackInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
+	var startupNegotiation uint64
+	if s.hls != nil && request.IsPlayback != nil && *request.IsPlayback && r.Method != http.MethodHead {
+		startupNegotiation = s.hls.startupNegotiations.Add(1)
+	}
 	planning := s.requestPlanningConfig(r)
 	transcoding := s.requestSettings(r).Transcoding
 	limits := hlsPrincipalLimits(planning, principal)
@@ -307,12 +312,15 @@ func (s *Server) playbackInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	response := map[string]any{"MediaSources": []map[string]any{dto}, "PlaySessionId": session.ID}
 	conversionAvailable := false
+	var startupCandidate *hlsSession
+	var hlsStartTicks int64
+	var streamURL string
 	if conversion.Plan != nil && (request.EnableTranscoding == nil || *request.EnableTranscoding || (conversion.Method == "DirectStream" && !decision.DirectStream)) {
 		start := int64(0)
 		if request.StartTimeTicks != nil {
 			start = *request.StartTimeTicks
 		}
-		var streamURL, container, protocol string
+		var container, protocol string
 		if conversion.Plan.OutputMode == "progressive" {
 			// URLs preserve output choices across client-side seek edits. Each
 			// later GET or HEAD builds a new plan from that request's effective
@@ -339,6 +347,10 @@ func (s *Server) playbackInfo(w http.ResponseWriter, r *http.Request) {
 				s.hls.seedGeneratedWindowInitialIntent(hls, session, start)
 				if conversion.NativeExternalText.MatchesOutput(conversion) {
 					dto["GobyNativeHLSExternalText"] = nativeHLSExternalTextDTO(hls, conversion.NativeExternalText, token)
+					if !decision.DirectPlay && !decision.DirectStream && (request.EnableTranscoding == nil || *request.EnableTranscoding) &&
+						slices.Contains(request.DeviceProfile.DeclaredFeatures, nativeHLSStartupRecoveryFeature) {
+						startupCandidate, hlsStartTicks = hls, start
+					}
 				}
 				resource := "Videos"
 				if source.Item.Type == "Audio" {
@@ -363,6 +375,12 @@ func (s *Server) playbackInfo(w http.ResponseWriter, r *http.Request) {
 				dto["DirectStreamUrl"] = streamURL
 				conversionAvailable = true
 			}
+		}
+	}
+	if startupNegotiation != 0 {
+		if id := s.hls.replaceStartupAttempt(ctx, startupNegotiation, session, startupCandidate, hlsStartTicks); id != "" {
+			dto["TranscodingUrl"] = hlsStartupAttemptURL(streamURL, id)
+			dto["GobyNativeHLSStartupRecovery"] = hlsStartupRecoveryDTO{ClaimURL: hlsStartupClaimURL(startupCandidate, id)}
 		}
 	}
 	allDisabled := request.EnableDirectPlay != nil && !*request.EnableDirectPlay && request.EnableDirectStream != nil && !*request.EnableDirectStream && request.EnableTranscoding != nil && !*request.EnableTranscoding

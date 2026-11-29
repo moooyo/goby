@@ -80,7 +80,7 @@ func (s *Server) verifyNativeExternalText(ctx context.Context, principal identit
 	scope := session.key.scope
 	file, current, err := s.library.AuthorizePlaybackMediaForChecked(ctx, principal, scope.PlaySessionID, scope.ItemID, scope.SourceID, false,
 		func(current library.PlaybackMediaAuthorization) error {
-			return s.validateHLSPlaybackAuthorization(current, scope, session.key.plan)
+			return s.validateHLSPlaybackAuthorization(current, scope, session.key.plan, false)
 		})
 	if err != nil {
 		return err

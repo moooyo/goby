@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -86,34 +87,37 @@ func (h *hlsRuntime) health() transcode.Health {
 }
 
 type hlsSession struct {
-	mu                     sync.Mutex
-	id                     string
-	key                    hlsKey
-	principal              identity.Principal
-	output                 playback.Source
-	subtitleSource         playback.Source
-	subtitleView           playback.HLSSubtitleView
-	audioTiming            *media.AudioTiming
-	startHint              int64
-	accessed               time.Time
-	presenceUpdated        time.Time
-	maintenanceChecked     time.Time
-	closed                 bool
-	timeline               *transcode.Timeline
-	lead                   int64
-	building               chan struct{}
-	subtitleProducerClocks map[string]*hlsProducerSubtitleClock
-	windowGraph            *hlsGeneratedWindowGraph
-	producers              []hlsProducer
-	admission              *hlsAdmission
-	admissionRevision      uint64
-	progressiveReaders     int
-	lastAsked              int
-	demand                 hlsPlaybackDemand
-	bufferThrottle         hlsBufferThrottle
-	ctx                    context.Context
-	cancel                 context.CancelFunc
-	playbackReference      *playbackAdmissionReference
+	mu                       sync.Mutex
+	id                       string
+	key                      hlsKey
+	principal                identity.Principal
+	output                   playback.Source
+	subtitleSource           playback.Source
+	subtitleView             playback.HLSSubtitleView
+	audioTiming              *media.AudioTiming
+	startHint                int64
+	accessed                 time.Time
+	presenceUpdated          time.Time
+	maintenanceChecked       time.Time
+	closed                   bool
+	timeline                 *transcode.Timeline
+	lead                     int64
+	building                 chan struct{}
+	subtitleProducerClocks   map[string]*hlsProducerSubtitleClock
+	windowGraph              *hlsGeneratedWindowGraph
+	producers                []hlsProducer
+	admission                *hlsAdmission
+	admissionRevision        uint64
+	generatedProducerStarted bool
+	startupNegotiation       uint64
+	startupAttempt           *hlsStartupAttempt
+	progressiveReaders       int
+	lastAsked                int
+	demand                   hlsPlaybackDemand
+	bufferThrottle           hlsBufferThrottle
+	ctx                      context.Context
+	cancel                   context.CancelFunc
+	playbackReference        *playbackAdmissionReference
 }
 
 // HLS session IDs identify immutable output revisions, not credentials. Their
@@ -129,6 +133,7 @@ type hlsRuntime struct {
 	sessions                 map[string]*hlsSession
 	byKey                    map[hlsKey]*hlsSession
 	byScope                  map[transcode.Scope]map[string]*hlsSession
+	startupNegotiations      atomic.Uint64
 	closing                  bool
 	admissions               int
 	admissionGates           map[hlsAdmissionKey]*hlsAdmissionGate
@@ -339,6 +344,10 @@ func (h *hlsRuntime) registerWithPlaybackOwner(principal identity.Principal, sou
 }
 
 func (h *hlsRuntime) find(id string, principal identity.Principal, itemID string) (*hlsSession, error) {
+	return h.lookup(id, principal, itemID, true)
+}
+
+func (h *hlsRuntime) lookup(id string, principal identity.Principal, itemID string, touch bool) (*hlsSession, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	session := h.sessions[id]
@@ -353,13 +362,22 @@ func (h *hlsRuntime) find(id string, principal identity.Principal, itemID string
 	if session.closed {
 		return nil, transcode.ErrJobNotFound
 	}
-	session.accessed = time.Now()
+	if touch {
+		session.accessed = time.Now()
+	}
 	return session, nil
 }
 
 func (h *hlsRuntime) retire(session *hlsSession) {
 	h.mu.Lock()
 	session.mu.Lock()
+	h.retireLocked(session)
+	session.mu.Unlock()
+	h.mu.Unlock()
+}
+
+// Both the registry and session must be locked in that order.
+func (h *hlsRuntime) retireLocked(session *hlsSession) {
 	session.closed = true
 	if session.windowGraph != nil {
 		session.windowGraph.initialization.release()
@@ -391,8 +409,6 @@ func (h *hlsRuntime) retire(session *hlsSession) {
 			delete(h.byKey, registration)
 		}
 	}
-	session.mu.Unlock()
-	h.mu.Unlock()
 }
 
 func (h *hlsRuntime) cancelMatching(authID, playID string) {
@@ -493,14 +509,15 @@ func permanentHLSError(err error) bool {
 func (s *Server) authorizeHLS(ctx context.Context, principal identity.Principal, scope transcode.Scope, stamp string, plan transcode.Plan) (resultFile *os.File, resultSource library.MediaFile, resultErr error) {
 	owned := principal.SessionID == scope.AuthSessionID && principal.User.ID == scope.UserID && principal.ClientSessionID == scope.ApplicationClientID &&
 		principal.Client.DeviceID == scope.DeviceID && principal.IsApplicationKey() == scope.ApplicationKey
+	tagged := hlsStartupID(ctx) != ""
 	defer func() {
-		if owned && permanentHLSError(resultErr) && !s.correlatedHLSPlaybackStopped(transcode.Spec{Scope: scope, Plan: plan}) {
+		if owned && !tagged && permanentHLSError(resultErr) && !s.correlatedHLSPlaybackStopped(transcode.Spec{Scope: scope, Plan: plan}) {
 			s.cancelMediaPolicy(scope.AuthSessionID, scope.PlaySessionID)
 		}
 	}()
 	file, authorization, err := s.library.AuthorizePlaybackMediaForChecked(ctx, principal, scope.PlaySessionID,
 		scope.ItemID, scope.SourceID, transcode.PlanHLSSubtitles(plan).Count > 0, func(current library.PlaybackMediaAuthorization) error {
-			return s.checkHLSPlaybackAuthorization(current, scope, plan)
+			return s.checkHLSPlaybackAuthorization(current, scope, plan, tagged)
 		})
 	if err != nil {
 		return nil, library.MediaFile{}, err

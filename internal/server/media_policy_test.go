@@ -65,6 +65,41 @@ func TestMediaPolicyCountsDeliveriesAndSharesRangesVariantsAndTransports(t *test
 	}
 }
 
+func TestMediaPolicyReadOnlyCheckDoesNotRetireOrRefresh(t *testing.T) {
+	runtime := newMediaPolicyRuntime(func(transcode.Scope) { t.Error("read-only policy check retired a delivery") })
+	defer func() {
+		runtime.onRetire = nil
+		runtime.stop()
+	}()
+	ctx := context.Background()
+	before := time.Now()
+	runtime.now = func() time.Time { return before }
+	principal := mediaPolicyTestPrincipal(2)
+	first := mediaPolicyTestScope(principal, "older")
+	second := mediaPolicyTestScope(principal, "newer")
+	_, releaseFirst, err := runtime.acquire(ctx, principal, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseFirst()
+	work, releaseSecond, err := runtime.acquire(ctx, principal, second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseSecond()
+	restricted := mediaPolicyTestPrincipal(1)
+	if err := runtime.checkWithoutRetirement(restricted, first); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.checkWithoutRetirement(restricted, second); !errors.Is(err, library.ErrForbidden) {
+		t.Fatalf("newer delivery escaped tightened policy: %v", err)
+	}
+	lease := mediaPolicyContextLease(work)
+	if len(runtime.leases) != 2 || lease.ctx.Err() != nil || lease.last != before || lease.delivered {
+		t.Fatal("read-only policy check changed delivery state")
+	}
+}
+
 func TestMediaPolicyAdmissionIsAtomicAcrossDifferentPlays(t *testing.T) {
 	runtime := newMediaPolicyRuntime(nil)
 	defer runtime.stop()

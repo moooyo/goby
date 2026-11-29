@@ -36,10 +36,10 @@ func hlsGeneratedMaster(session *hlsSession, resource, token string, start int64
 	if err != nil {
 		return nil, err
 	}
-	return hlsGeneratedMasterView(session, resource, token, start, view)
+	return hlsGeneratedMasterView(session, resource, token, start, view, "")
 }
 
-func hlsGeneratedMasterView(session *hlsSession, resource, token string, start int64, view playback.HLSSubtitleView) ([]byte, error) {
+func hlsGeneratedMasterView(session *hlsSession, resource, token string, start int64, view playback.HLSSubtitleView, startupAttempt string) ([]byte, error) {
 	plan := session.key.plan
 	var result strings.Builder
 	result.WriteString("#EXTM3U\n#EXT-X-VERSION:7\n")
@@ -67,6 +67,8 @@ func hlsGeneratedMasterView(session *hlsSession, resource, token string, start i
 		child := hlsArtifactURL(session, resource, transcode.HLSPlaylistName(index, plan.HLS.RenditionCount), token, start)
 		if transcode.HasHLSSubtitles(plan) {
 			child = hlsSubtitleURLView(child, view)
+		} else if plan.HLS.RenditionCount == 0 && startupAttempt != "" {
+			child = hlsStartupAttemptURL(child, startupAttempt)
 		}
 		if !validHLSManifestURL(child) {
 			return nil, errInvalidHLSManifest
@@ -124,8 +126,13 @@ func (h *hlsRuntime) generatedArtifact(ctx context.Context, session *hlsSession,
 		}
 	}
 	defer releaseReservation()
+	startupID := hlsStartupID(ctx)
 	for {
 		session.mu.Lock()
+		if startupID != "" && !session.matchesStartupAttemptLocked(startupID) {
+			session.mu.Unlock()
+			return nil, errHLSAccountingSuperseded
+		}
 		if session.closed || ctx.Err() != nil {
 			session.mu.Unlock()
 			if err := ctx.Err(); err != nil {
@@ -193,6 +200,9 @@ func (h *hlsRuntime) generatedArtifact(ctx context.Context, session *hlsSession,
 		}
 		pending := newHLSAdmission(ctx, session, transcode.Spec{Scope: session.key.scope, SourceStamp: session.key.stamp, Plan: session.key.plan}, -1, -1)
 		pending.installPlaybackInput(playbackInput, playbackWorker)
+		if attempt := session.startupAttempt; attempt != nil && attempt.id == startupID && pending.revision == attempt.firstAdmissionRevision {
+			attempt.firstAdmission = true
+		}
 		if prior := session.admission; prior != nil {
 			prior.cancel()
 		}
@@ -341,6 +351,14 @@ func (s *Server) hlsArtifact(audioOnly bool) http.HandlerFunc {
 			s.hlsError(w, r, err)
 			return
 		}
+		name := r.PathValue("Artifact")
+		if !audioOnly && name == "main.m3u8" && values["gobyhlsproducerid"] == "" && values["gobyhlswindowgraphid"] == "" {
+			ctx, err = bindHLSStartupURL(ctx, values, r.PathValue("PlaylistId"))
+			if err != nil {
+				s.hlsError(w, r, err)
+				return
+			}
+		}
 		values["gobyhlsid"] = r.PathValue("PlaylistId")
 		session, loan, source, err := s.resolveHLS(ctx, r, values)
 		if err != nil {
@@ -361,7 +379,6 @@ func (s *Server) hlsArtifact(audioOnly bool) http.HandlerFunc {
 			s.hlsError(w, r, library.ErrNotFound)
 			return
 		}
-		name := r.PathValue("Artifact")
 		resource := "Videos"
 		if audioOnly {
 			resource = "Audio"
@@ -402,6 +419,7 @@ func (s *Server) hlsArtifact(audioOnly bool) http.HandlerFunc {
 		}
 		producerID := values["gobyhlsproducerid"]
 		waitAccounting := s.hls.waitsForWholeTSAccounting(r, session, audioOnly, values)
+		startupID := hlsStartupID(work)
 		if waitAccounting && !strings.HasSuffix(name, ".m3u8") && !(allowedSubtitle && sequence == -1) {
 			// Whole TS playlists always publish a producer binding on their
 			// segments. Unbound requests cannot bootstrap that media or fail
@@ -439,7 +457,7 @@ func (s *Server) hlsArtifact(audioOnly bool) http.HandlerFunc {
 		}
 		policyDelivered, subtitleOnlyFailure, accountingHandled := false, false, false
 		if r.Method != http.MethodHead {
-			policyContext, release, policyErr := s.acquireMediaPolicy(work, r.Context().Value(principalKey).(identity.Principal), session.key.scope)
+			policyContext, release, policyErr := s.acquireHLSArtifactMediaPolicy(work, r.Context().Value(principalKey).(identity.Principal), session)
 			if policyErr != nil {
 				s.hlsError(w, r, policyErr)
 				return
@@ -454,16 +472,16 @@ func (s *Server) hlsArtifact(audioOnly bool) http.HandlerFunc {
 				}
 			}()
 		}
+		admissionCtx := work
+		if waitAccounting {
+			admissionCtx = transcode.WithCacheAccountingWait(work)
+		}
 		handleAccounting := func(err error, stage string) bool {
-			if !s.writeHLSAccountingResult(w, r, work, session, loan, err, stage) {
+			if !s.writeHLSAccountingResult(w, r, admissionCtx, session, loan, err, stage) {
 				return false
 			}
 			loan, accountingHandled = nil, true
 			return true
-		}
-		admissionCtx := work
-		if waitAccounting {
-			admissionCtx = transcode.WithCacheAccountingWait(work)
 		}
 		if allowedSubtitle {
 			if !subtitlePlaylist {
@@ -502,6 +520,11 @@ func (s *Server) hlsArtifact(audioOnly bool) http.HandlerFunc {
 		}
 		if strings.HasSuffix(name, ".m3u8") {
 			body, err := s.hls.generatedPlaylistFromCurrentSource(admissionCtx, session, input, playbackMediaInfo(source.Item), name, resource, token, start, producerID, values["gobyhlswindowgraphid"], view)
+			if startupID != "" && !session.hasStartupAttempt(startupID) {
+				// An older request must not roll back a replacement's shared media
+				// lease, even if its cancelled worker returned a generic error.
+				err = errHLSAccountingSuperseded
+			}
 			if err != nil {
 				if !handleAccounting(err, "hls_media_manifest") {
 					s.failHLSMediaPolicy(work, session)
@@ -580,7 +603,7 @@ func (s *Server) revalidateGeneratedHLS(ctx context.Context, w http.ResponseWrit
 	file, _, err := s.authorizeHLS(ctx, principal, session.key.scope, session.key.stamp, session.key.plan)
 	if err != nil {
 		if permanentHLSError(err) {
-			s.hls.retire(session)
+			s.retireHLSAuthorizationFailure(ctx, session)
 		}
 		if strings.HasSuffix(r.PathValue("Artifact"), ".m3u8") {
 			s.logPlaybackFailure(ctx, "hls_source", err)
@@ -589,5 +612,9 @@ func (s *Server) revalidateGeneratedHLS(ctx context.Context, w http.ResponseWrit
 		return false
 	}
 	_ = file.Close()
+	if id := hlsStartupID(ctx); id != "" && !session.hasStartupAttempt(id) {
+		s.hlsError(w, r, library.ErrNotFound)
+		return false
+	}
 	return true
 }

@@ -209,6 +209,8 @@ func TestHandlerRequestAttributeTypesAndRoutes(t *testing.T) {
 		{"generated video HLS pattern", slog.String("route", "GET /emby/Videos/{Id}/hls2/{PlaylistId}/{Artifact}"), "route", "GET /emby/Videos/{Id}/hls2/{PlaylistId}/{Artifact}"},
 		{"generated audio HLS pattern", slog.String("route", "GET /emby/Audio/{Id}/hls2/{PlaylistId}/{Artifact}"), "route", "GET /emby/Audio/{Id}/hls2/{PlaylistId}/{Artifact}"},
 		{"concrete playlist path", slog.String("route", "GET /emby/Videos/test-secret/hls2/private-play/main.m3u8"), "route", "unmatched"},
+		{"HLS startup claim pattern", slog.String("route", "POST /emby/Videos/{Id}/hls2/{PlaylistId}/startup-recovery/{AttemptId}"), "route", "POST /emby/Videos/{Id}/hls2/{PlaylistId}/startup-recovery/{AttemptId}"},
+		{"concrete HLS startup claim", slog.String("route", "POST /emby/Videos/fixture/hls2/playlist/startup-recovery/test-secret"), "route", "unmatched"},
 		{"concrete path", slog.String("route", "GET /admin/v1/users/test-secret"), "route", "unmatched"},
 		{"concrete log path", slog.String("route", "GET /admin/v1/logs/test-secret/lines"), "route", "unmatched"},
 		{"query", slog.String("route", "/healthz?token=test-secret"), "route", "unmatched"},

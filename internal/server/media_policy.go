@@ -154,6 +154,12 @@ func (runtime *mediaPolicyRuntime) expireIdleLocked() []transcode.Scope {
 }
 
 func (runtime *mediaPolicyRuntime) acquire(ctx context.Context, principal identity.Principal, scope transcode.Scope) (context.Context, func(), error) {
+	return runtime.acquireGuarded(ctx, principal, scope, nil)
+}
+
+// A guard pins a current transport generation across the in-memory admission.
+// Release it before notifying retirement, which may reenter that transport.
+func (runtime *mediaPolicyRuntime) acquireGuarded(ctx context.Context, principal identity.Principal, scope transcode.Scope, guard func() (func(), error)) (context.Context, func(), error) {
 	key, limit, err := mediaPolicyIdentity(principal, scope)
 	if err != nil {
 		return nil, nil, err
@@ -161,9 +167,22 @@ func (runtime *mediaPolicyRuntime) acquire(ctx context.Context, principal identi
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
+	var releaseGuard func()
+	if guard != nil {
+		releaseGuard, err = guard()
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 	runtime.mu.Lock()
-	if runtime.closed {
+	unlock := func() {
 		runtime.mu.Unlock()
+		if releaseGuard != nil {
+			releaseGuard()
+		}
+	}
+	if runtime.closed {
+		unlock()
 		return nil, nil, context.Canceled
 	}
 	retired := runtime.reconcileLocked(key, limit)
@@ -175,7 +194,7 @@ func (runtime *mediaPolicyRuntime) acquire(ctx context.Context, principal identi
 			retired = append(retired, runtime.expireIdleLocked()...)
 		}
 		if ownerFull || len(runtime.leases) >= maxMediaPolicyLeases {
-			runtime.mu.Unlock()
+			unlock()
 			runtime.notify(retired)
 			return nil, nil, transcode.ErrBusy
 		}
@@ -195,7 +214,7 @@ func (runtime *mediaPolicyRuntime) acquire(ctx context.Context, principal identi
 		lease.timer.Stop()
 		lease.timer = nil
 	}
-	runtime.mu.Unlock()
+	unlock()
 	runtime.notify(retired)
 	work, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(lease.ctx, cancel)
@@ -264,6 +283,38 @@ func (runtime *mediaPolicyRuntime) check(principal identity.Principal, scope tra
 	runtime.notify(retired)
 	if removed {
 		return library.ErrForbidden
+	}
+	return nil
+}
+
+// checkWithoutRetirement gives the same answer as check about an existing
+// stream, without changing leases. A startup claim is not a delivery, and a
+// tagged media request can be superseded during its authority read. The actual
+// media GET still acquires its lease under the normal admission policy.
+func (runtime *mediaPolicyRuntime) checkWithoutRetirement(principal identity.Principal, scope transcode.Scope) error {
+	key, limit, err := mediaPolicyIdentity(principal, scope)
+	if err != nil {
+		return err
+	}
+	runtime.mu.Lock()
+	defer runtime.mu.Unlock()
+	lease := runtime.leases[key]
+	if lease == nil {
+		return nil
+	}
+	now := runtime.now()
+	if lease.refs == 0 && now.Sub(lease.last) >= mediaPolicyIdleTTL {
+		return library.ErrForbidden
+	}
+	if limit > 0 {
+		for _, prior := range runtime.owners[key.ownerKey()] {
+			if prior.order < lease.order && (prior.refs != 0 || now.Sub(prior.last) < mediaPolicyIdleTTL) {
+				limit--
+				if limit == 0 {
+					return library.ErrForbidden
+				}
+			}
+		}
 	}
 	return nil
 }

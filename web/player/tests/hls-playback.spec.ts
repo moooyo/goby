@@ -120,19 +120,34 @@ test('keeps a paused drag target beyond the current HLS prefix and opens the cor
 });
 
 const nativeExternalFeature = 'GobyNativeHLSExternalTextV1';
+const nativeStartupFeature = 'GobyNativeHLSStartupRecoveryV1';
 const nativeExternalRoute = '**/Subtitles/*/0/Stream.vtt?*';
+const nativeStartupRoute = '**/startup-recovery/*';
 
-async function nativeTrackFixture(page: Page, model?: { resumeAt: number; dynamic?: boolean; external?: 'bound' | 'invalid'; clockModel?: boolean }) {
+type NativeFixture = {
+  resumeAt: number;
+  dynamic?: boolean;
+  external?: 'bound' | 'invalid';
+  clockModel?: boolean;
+  startup?: 'offered' | 'missing' | 'wrong-attempt' | 'other-origin';
+  touch?: boolean;
+};
+
+async function nativeTrackFixture(page: Page, model?: NativeFixture) {
   const selections: number[] = [];
   const negotiations: { id: string; seconds: number; features: string[] }[] = [];
-  await page.addInitScript(() => {
+  await page.addInitScript(({ startup, touch }) => {
     // Chromium exercises real media and TextTrack events, not native HLS networking.
     for (const name of ['MediaSource', 'ManagedMediaSource', 'WebKitMediaSource']) Object.defineProperty(window, name, { value: undefined });
+    if (startup) {
+      Object.defineProperty(navigator, 'userAgent', { value: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15' });
+      Object.defineProperty(navigator, 'maxTouchPoints', { value: touch ? 5 : 0 });
+    }
     const canPlayType = HTMLMediaElement.prototype.canPlayType;
     HTMLMediaElement.prototype.canPlayType = function (type) {
       return type === 'application/vnd.apple.mpegurl' ? 'maybe' : canPlayType.call(this, type);
     };
-  });
+  }, { startup: model?.startup, touch: model?.touch });
   await page.route(/\/emby\/Users\/[^/]+\/Items\/guitu\?/, async route => {
     const response = await route.fetch();
     const item = await response.json() as MediaItem;
@@ -141,7 +156,9 @@ async function nativeTrackFixture(page: Page, model?: { resumeAt: number; dynami
   });
   await page.route('**/emby/Items/guitu/PlaybackInfo*', async route => {
     const request = route.request().postDataJSON();
-    const result = await (await route.fetch()).json() as PlaybackInfo;
+    // The base fixture can only supply the original stream; the native model
+    // supplies the negotiated HLS source, including for a new quality choice.
+    const result = await (await route.fetch({ postData: { ...request, EnableDirectPlay: true } })).json() as PlaybackInfo;
     const source = result.MediaSources[0];
     const first = source.MediaStreams!.find(stream => stream.Index === 3)!;
     Object.assign(first, { Codec: 'subrip', IsExternal: false });
@@ -157,13 +174,33 @@ async function nativeTrackFixture(page: Page, model?: { resumeAt: number; dynami
       source.TranscodingUrl += `&nativeModel=${selections.length}`;
     }
     if (model?.dynamic) source.RequiresClosing = true;
+    if (model?.startup && model.startup !== 'missing') {
+      const hlsId = 'a'.repeat(32);
+      const attempt = selections.length.toString(16).padStart(32, '0');
+      const base = '/emby/Videos/guitu';
+      const authorization = route.request().headers()['x-emby-authorization'];
+      const device = /DeviceId="([^"]+)"/.exec(authorization)![1];
+      const query = new URLSearchParams(new URL(source.TranscodingUrl!, route.request().url()).searchParams);
+      query.set('GobyHlsId', hlsId);
+      query.set('GobyHlsStartupAttempt', attempt);
+      query.set('MediaSourceId', source.Id);
+      query.set('StartTimeTicks', request.StartTimeTicks);
+      query.set('PlaySessionId', result.PlaySessionId);
+      query.set('DeviceId', device);
+      source.TranscodingUrl = `${base}/master.m3u8?${query}`;
+      source.TranscodingContainer = 'ts';
+      const claim = `${base}/hls2/${hlsId}/startup-recovery/${model.startup === 'wrong-attempt' ? 'b'.repeat(32) : attempt}`;
+      source.GobyNativeHLSStartupRecovery = { ClaimUrl: model.startup === 'other-origin' ? `https://unrelated.invalid${claim}` : claim };
+      if (!model.external) source.GobyNativeHLSExternalText = { SelectedStreamIndex: request.SubtitleStreamIndex, Tracks: [] };
+    }
     if (model?.external) {
-      const bindings = new URLSearchParams(new URL(source.TranscodingUrl!, route.request().url()).searchParams);
-      bindings.delete('MediaSourceId');
-      bindings.set('GobyHlsId', 'native-external-fixture');
-      source.TranscodingUrl += '&GobyHlsId=native-external-fixture';
-      bindings.set('PlaySessionId', result.PlaySessionId);
-      bindings.set('DeviceId', request.DeviceId ?? /DeviceId="([^"]+)"/.exec(route.request().headers()['x-emby-authorization'])![1]);
+      const url = new URL(source.TranscodingUrl!, route.request().url());
+      const hlsId = url.searchParams.get('GobyHlsId') ?? 'native-external-fixture';
+      if (!url.searchParams.has('GobyHlsId')) source.TranscodingUrl += `&GobyHlsId=${hlsId}`;
+      const bindings = new URLSearchParams({ GobyHlsId: hlsId, PlaySessionId: result.PlaySessionId,
+        DeviceId: request.DeviceId ?? /DeviceId="([^"]+)"/.exec(route.request().headers()['x-emby-authorization'])![1],
+        api_key: url.searchParams.get('api_key')!,
+      });
       source.GobyNativeHLSExternalText = { SelectedStreamIndex: request.SubtitleStreamIndex, Tracks: [3, 13].map(StreamIndex => ({
         StreamIndex, DeliveryUrl: `/Videos/guitu/${source.Id}/Subtitles/${StreamIndex}/0/Stream.vtt?${bindings}` + (model.external === 'invalid' ? '&StartPositionTicks=1' : ''),
       })) };
@@ -257,44 +294,56 @@ type NativeClock = {
   seeking: boolean;
   ready: number;
   ranges: [number, number][];
+  error?: number;
+  blocked?: boolean;
 };
 type NativeObservation = { clock: NativeClock; seeks: number[]; plays: number[] };
 type NativeModelWindow = typeof window & {
   nativeModel: {
     current: () => NativeObservation | undefined;
+    selections: () => { source: string; sameElement: boolean; at: number; volume: number; muted: boolean }[];
     amend: (clock: Partial<NativeClock>, events: string[]) => void;
   };
 };
 
-async function nativePositionFixture(page: Page, resumeAt = 0, dynamic = false) {
-  const fixture = await nativeTrackFixture(page, { resumeAt, dynamic, clockModel: true });
-  await page.addInitScript(() => {
+async function nativePositionFixture(page: Page, resumeAt = 0, dynamic = false, config: Pick<NativeFixture, 'startup' | 'external' | 'touch'> = {}) {
+  const fixture = await nativeTrackFixture(page, { resumeAt, dynamic, clockModel: true, ...config });
+  await page.addInitScript(({ startup }) => {
     // Model Safari's short initial seekable window separately from decoding and
     // seek completion. The native track tests above still use real video frames.
     const media = HTMLMediaElement.prototype;
     let nextSource: string | undefined;
     let current: (NativeObservation & { element: HTMLMediaElement; source: string }) | undefined;
     const managed = new WeakSet<HTMLMediaElement>();
+    const selections: ReturnType<NativeModelWindow['nativeModel']['selections']> = [];
+    let firstElement: HTMLMediaElement | undefined;
     const model = (element: HTMLMediaElement) => current?.element === element ? current : undefined;
     const fire = (element: HTMLMediaElement, events: string[]) => {
       for (const event of events) element.dispatchEvent(new Event(event));
     };
     const source = Object.getOwnPropertyDescriptor(media, 'src')!;
-    Object.defineProperty(media, 'src', { ...source, set(value: string) {
-      const url = new URL(value, location.href);
-      if (!url.searchParams.has('nativeModel')) { source.set!.call(this, value); return; }
-      managed.add(this);
-      nextSource = url.href;
-    } });
+    Object.defineProperty(media, 'src', { ...source,
+      get() { return managed.has(this) ? nextSource ?? model(this)?.source ?? '' : source.get!.call(this); },
+      set(value: string) {
+        const url = new URL(value, location.href);
+        if (!url.searchParams.has('nativeModel')) { source.set!.call(this, value); return; }
+        managed.add(this);
+        nextSource = url.href;
+      },
+    });
     const load = media.load;
     media.load = function () {
       if (!managed.has(this)) { load.call(this); return; }
       current = nextSource ? { element: this, source: nextSource, seeks: [], plays: [], clock: {
-        time: 0, paused: true, seeking: false, ready: 2, ranges: [[0, 3]],
+        time: 0, paused: true, seeking: false, ready: startup ? 0 : 2, ranges: [[0, 3]],
       } } : undefined;
       nextSource = undefined;
       const opened = current;
-      if (opened) queueMicrotask(() => {
+      if (opened) {
+        firstElement ??= this;
+        selections.push({ source: opened.source, at: performance.now(), sameElement: firstElement === this, volume: this.volume, muted: this.muted });
+      }
+      if (opened && !startup) queueMicrotask(() => {
         if (opened === current) fire(this, ['durationchange', 'loadedmetadata', 'loadeddata', 'timeupdate']);
       });
     };
@@ -302,6 +351,7 @@ async function nativePositionFixture(page: Page, resumeAt = 0, dynamic = false) 
       currentSrc: (state: NonNullable<typeof current>) => state.source,
       paused: (state: NonNullable<typeof current>) => state.clock.paused,
       readyState: (state: NonNullable<typeof current>) => state.clock.ready,
+      error: (state: NonNullable<typeof current>) => state.clock.error ? { code: state.clock.error } : null,
       seeking: (state: NonNullable<typeof current>) => state.clock.seeking,
       currentTime: (state: NonNullable<typeof current>) => state.clock.time,
       seekable: (state: NonNullable<typeof current>) => ({ length: state.clock.ranges.length,
@@ -326,6 +376,7 @@ async function nativePositionFixture(page: Page, resumeAt = 0, dynamic = false) 
       const state = model(this);
       if (!state) return play.call(this);
       state.plays.push(state.clock.time);
+      if (state.clock.blocked) return Promise.reject(new DOMException('Gesture required', 'NotAllowedError'));
       state.clock.paused = false;
       queueMicrotask(() => { if (state === current && !state.clock.paused) fire(this, ['playing', 'timeupdate']); });
       return Promise.resolve();
@@ -341,13 +392,14 @@ async function nativePositionFixture(page: Page, resumeAt = 0, dynamic = false) 
     };
     (window as NativeModelWindow).nativeModel = {
       current: () => current && { clock: current.clock, seeks: current.seeks, plays: current.plays },
+      selections: () => selections,
       amend: (changes, events) => {
         if (!current) throw new Error('No active native media model');
         Object.assign(current.clock, changes);
         fire(current.element, events);
       },
     };
-  });
+  }, { startup: config.startup });
   return fixture;
 }
 
@@ -355,6 +407,22 @@ const nativeObservation = (page: Page) => page.evaluate(() => (window as NativeM
 const nativeAmend = (page: Page, clock: Partial<NativeClock>, events: string[] = []) => page.evaluate(
   ({ clock, events }) => (window as NativeModelWindow).nativeModel.amend(clock, events), { clock, events });
 const nativeBuffered = (page: Page) => page.getByRole('status', { name: '正在缓冲' });
+const nativeSelections = (page: Page) => page.evaluate(() => (window as NativeModelWindow).nativeModel?.selections());
+
+async function selectNativeQuality(page: Page, name: string) {
+  await page.getByRole('button', { name: /^画质/ }).click();
+  await page.getByRole('option', { name: new RegExp(name) }).click();
+}
+
+async function openNativeStartup(page: Page) {
+  await signIn(page);
+  await page.goto('/#/player/guitu');
+  await expect.poll(() => nativeSelections(page)).toHaveLength(1);
+}
+
+function nativeStartupError(page: Page, error = 4) {
+  return nativeAmend(page, { error, ready: 0 }, ['error']);
+}
 
 async function selectNativeSubtitle(page: Page, index: number) {
   await page.getByRole('button', { name: '字幕', exact: true }).click();
@@ -366,6 +434,298 @@ async function nativeReports(request: import('@playwright/test').APIRequestConte
   const { events } = await (await request.get('/__fixture/state')).json() as { events: NativeReport[] };
   return events.filter(event => event.PlaySessionId === id);
 }
+
+for (const seconds of [0, 12]) {
+  test(`native startup recovery reuses the original resource at ${seconds}s`, async ({ page, request }) => {
+    const { negotiations } = await nativePositionFixture(page, seconds, false, { startup: 'offered' });
+    const claims: { method: string; body: string | null; authorization: string }[] = [];
+    await page.route(nativeStartupRoute, route => {
+      claims.push({ method: route.request().method(), body: route.request().postData(), authorization: route.request().headers()['x-emby-authorization'] });
+      return route.fulfill({ json: { RetryAfterMs: 1_000 } });
+    });
+    await openNativeStartup(page);
+    expect(negotiations[0]).toMatchObject({ seconds, features: [nativeExternalFeature, nativeStartupFeature] });
+    await expect(nativeBuffered(page)).toBeVisible();
+    expect(claims).toEqual([]);
+    const firstErrorAt = await page.evaluate(() => performance.now());
+    await nativeStartupError(page);
+    await nativeStartupError(page);
+    if (seconds > 0) {
+      await page.locator('.player-toggle').click();
+      await expect(page.locator('.player-toggle')).toHaveAttribute('aria-label', '播放');
+    }
+    await expect.poll(() => nativeSelections(page)).toHaveLength(2);
+    const [original, reattached] = (await nativeSelections(page))!;
+    expect(reattached).toMatchObject({ source: original.source, sameElement: true, volume: 0.8, muted: false });
+    expect(reattached.at - firstErrorAt).toBeGreaterThanOrEqual(990);
+    expect(claims).toEqual([{ method: 'POST', body: null, authorization: expect.stringContaining('Token="isolated-player-acceptance-token"') }]);
+    const { id } = negotiations[0];
+    expect(await nativeReports(request, id)).toEqual([]);
+    await nativeAmend(page, { ready: 2 }, ['loadedmetadata', 'loadeddata']);
+    if (seconds > 0) {
+      expect(await nativeObservation(page)).toMatchObject({ seeks: [], plays: [] });
+      await nativeAmend(page, { ranges: [[0, 20]] }, ['progress']);
+      await expect.poll(async () => (await nativeObservation(page))?.seeks).toEqual([seconds]);
+      expect(await nativeReports(request, id)).toEqual([]);
+      await nativeAmend(page, { seeking: false }, ['seeked']);
+      await expect.poll(() => nativeReports(request, id)).toMatchObject([{ route: '/Sessions/Playing', PositionTicks: seconds * ticks, IsPaused: true }]);
+      expect((await nativeObservation(page))?.plays).toEqual([]);
+      await page.locator('.player-toggle').click();
+    }
+    await expect.poll(async () => (await nativeObservation(page))?.plays).toEqual([seconds]);
+    await expect(nativeBuffered(page)).toHaveCount(0);
+    await expect.poll(async () => (await nativeReports(request, id)).filter(event => event.route === '/Sessions/Playing')).toEqual([
+      expect.objectContaining({ PositionTicks: seconds * ticks, IsPaused: seconds > 0 }),
+    ]);
+    expect(negotiations).toHaveLength(1);
+  });
+}
+
+test('native startup recovery accepts current data after a WebKit initial seek without seeked', async ({ page, request }) => {
+  const { negotiations } = await nativePositionFixture(page, 12, false, { startup: 'offered' });
+  await page.route(nativeStartupRoute, route => route.fulfill({ json: { RetryAfterMs: 1_000 } }));
+  await openNativeStartup(page);
+  await nativeStartupError(page);
+  await expect.poll(() => nativeSelections(page)).toHaveLength(2);
+  await nativeAmend(page, { ready: 1, ranges: [[0, 20]] }, ['loadedmetadata']);
+  await expect.poll(async () => (await nativeObservation(page))?.seeks).toEqual([12]);
+  await nativeAmend(page, { seeking: false }, ['progress']);
+  expect(await nativeReports(request, negotiations[0].id)).toEqual([]);
+  await nativeAmend(page, { ready: 2 }, ['loadeddata']);
+  await expect.poll(() => nativeReports(request, negotiations[0].id)).toMatchObject([{ route: '/Sessions/Playing', PositionTicks: 12 * ticks }]);
+  expect((await nativeObservation(page))?.plays).toEqual([12]);
+});
+
+for (const control of ['normal', 'late', 'metadata only', 'decode', 'missing', 'wrong-attempt', 'other-origin', 'dynamic', 'touch'] as const) {
+  test(`native startup recovery does not claim on ${control}`, async ({ page }) => {
+    const startup = control === 'missing' || control === 'wrong-attempt' || control === 'other-origin' ? control : 'offered';
+    const { negotiations } = await nativePositionFixture(page, control === 'metadata only' ? 12 : 0, control === 'dynamic', { startup, touch: control === 'touch' });
+    let claims = 0;
+    await page.route(nativeStartupRoute, route => { claims++; return route.fulfill({ json: { RetryAfterMs: 1_000 } }); });
+    await openNativeStartup(page);
+    if (control === 'normal' || control === 'late') {
+      await nativeAmend(page, { ready: 2 }, ['loadedmetadata', 'loadeddata']);
+      await expect.poll(async () => (await nativeObservation(page))?.plays).toEqual([0]);
+      await expect(nativeBuffered(page)).toHaveCount(0);
+    } else if (control === 'metadata only') {
+      await nativeAmend(page, { ready: 1 }, ['loadedmetadata']);
+      expect((await nativeObservation(page))?.plays).toEqual([]);
+    }
+    if (control !== 'normal') {
+      await nativeStartupError(page, control === 'decode' ? 3 : 4);
+      await expect(page.getByRole('alert')).toContainText('当前影片无法播放');
+    }
+    expect(claims).toBe(0);
+    expect(await nativeSelections(page)).toHaveLength(1);
+    expect(negotiations[0].features).toEqual(control === 'touch' ? [nativeExternalFeature] : [nativeExternalFeature, nativeStartupFeature]);
+  });
+}
+
+for (const scenario of ['no receipt', 'malformed', 'redirect', 'parallel success', 'second error', 'stalled remount', 'overdue data', 'autoplay blocked', 'pause before data', 'play before data'] as const) {
+  test(`native startup recovery handles ${scenario} without a second claim`, async ({ page, request }) => {
+    const { negotiations } = await nativePositionFixture(page, 0, false, { startup: 'offered' });
+    let claims = 0;
+    let followed = 0;
+    await page.route('**/unexpected-recovery-redirect', route => { followed++; return route.fulfill({ json: { RetryAfterMs: 1_000 } }); });
+    await page.route(nativeStartupRoute, route => {
+      claims++;
+      if (scenario === 'no receipt') return route.fulfill({ status: 404 });
+      if (scenario === 'malformed') return route.fulfill({ json: { RetryAfterMs: '1000' } });
+      if (scenario === 'redirect') return route.fulfill({ status: 307, headers: { Location: '/unexpected-recovery-redirect' } });
+      return route.fulfill({ json: { RetryAfterMs: 1_000 } });
+    });
+    await openNativeStartup(page);
+    await nativeStartupError(page);
+    if (scenario === 'play before data') {
+      await page.locator('.player-toggle').click();
+      await expect(page.locator('.player-toggle')).toHaveAttribute('aria-label', '播放');
+    }
+    const granted = !['no receipt', 'malformed', 'redirect', 'parallel success'].includes(scenario);
+    if (granted) await expect.poll(() => nativeSelections(page)).toHaveLength(2);
+    if (scenario === 'parallel success') {
+      await expect.poll(() => claims).toBe(1);
+      await nativeAmend(page, { ready: 2, error: undefined }, ['loadedmetadata', 'loadeddata']);
+      await expect.poll(() => nativeReports(request, negotiations[0].id)).toMatchObject([{ route: '/Sessions/Playing' }]);
+    } else if (scenario === 'autoplay blocked') {
+      await nativeAmend(page, { ready: 2, blocked: true }, ['loadedmetadata', 'loadeddata']);
+      await expect(page.getByText('浏览器已阻止自动播放，请点按播放继续。')).toBeVisible();
+      expect(await nativeReports(request, negotiations[0].id)).toEqual([]);
+      await nativeAmend(page, { blocked: false });
+      await page.locator('.player-big-play').click();
+      await expect.poll(() => nativeReports(request, negotiations[0].id)).toMatchObject([{ route: '/Sessions/Playing' }]);
+    } else if (scenario === 'pause before data' || scenario === 'play before data') {
+      const paused = scenario === 'pause before data';
+      await nativeAmend(page, { ready: 1 }, ['loadedmetadata']);
+      expect((await nativeObservation(page))?.plays).toEqual([]);
+      await page.locator('.player-toggle').click();
+      await nativeAmend(page, { ready: 2 }, ['loadeddata']);
+      await expect.poll(() => nativeReports(request, negotiations[0].id)).toMatchObject([{ route: '/Sessions/Playing', PositionTicks: 0, IsPaused: paused }]);
+      expect((await nativeObservation(page))?.plays).toEqual(paused ? [] : [0]);
+    } else {
+      if (scenario === 'second error') await nativeStartupError(page);
+      if (scenario === 'overdue data') {
+        await page.evaluate(() => {
+          const actualNow = performance.now.bind(performance);
+          Object.defineProperty(performance, 'now', { value: () => actualNow() + 6_000 });
+        });
+        await nativeAmend(page, { ready: 2 }, ['loadedmetadata', 'loadeddata']);
+      }
+      await expect(page.getByRole('alert')).toContainText(granted ? '重新连接后仍无法开始播放' : '当前影片无法播放');
+      await expect.poll(() => nativeReports(request, negotiations[0].id)).toMatchObject([{ route: '/Sessions/Playing/Stopped' }]);
+      expect((await nativeReports(request, negotiations[0].id))[0]).not.toHaveProperty('PositionTicks');
+      if (scenario === 'second error') {
+        await page.getByRole('button', { name: '重试', exact: true }).click();
+        await expect.poll(() => negotiations).toHaveLength(2);
+        await expect.poll(() => nativeSelections(page)).toHaveLength(3);
+      }
+    }
+    expect(claims).toBe(1);
+    expect(followed).toBe(0);
+    expect(await nativeSelections(page)).toHaveLength(scenario === 'second error' ? 3 : granted ? 2 : 1);
+  });
+}
+
+for (const action of ['remote Stop', 'remote Stop after grant', 'seek', 'exit', 'quality change', 'account expiry', 'claim deadline'] as const) {
+  test(`native startup recovery abandons obsolete work on ${action}`, async ({ page, request }) => {
+    await page.clock.install();
+    const { negotiations } = await nativePositionFixture(page, 12, false, { startup: 'offered', external: 'bound' });
+    let sendStop: (() => void) | undefined;
+    const stopAfterGrant = action === 'remote Stop after grant';
+    if (action === 'remote Stop' || stopAfterGrant) await page.routeWebSocket('**/embywebsocket?*', socket => {
+      sendStop = () => socket.send(JSON.stringify({ MessageType: 'Playstate', Data: { Id: 'fixture-session', Command: 'Stop' } }));
+    });
+    let releaseClaim!: () => void;
+    const holdClaim = new Promise<void>(resolve => { releaseClaim = resolve; });
+    let claims = 0;
+    await page.route(nativeStartupRoute, async route => {
+      claims++;
+      if (!stopAfterGrant) await holdClaim;
+      await route.fulfill({ json: { RetryAfterMs: 1_000 } }).catch(() => undefined);
+    });
+    await openNativeStartup(page);
+    const grant = stopAfterGrant ? page.waitForResponse(nativeStartupRoute) : undefined;
+    await nativeStartupError(page);
+    await expect.poll(() => claims).toBe(1);
+    try {
+      if (action === 'seek') {
+        await page.getByRole('button', { name: '后退 10 秒（←）' }).click();
+      } else if (action === 'quality change') {
+        await selectNativeQuality(page, '480p');
+      } else if (action === 'remote Stop' || stopAfterGrant) {
+        await expect.poll(() => Boolean(sendStop)).toBe(true);
+        if (grant) {
+          expect(await (await grant).json()).toEqual({ RetryAfterMs: 1_000 });
+          await page.clock.runFor(250);
+          expect(await nativeSelections(page)).toHaveLength(1);
+        }
+        sendStop!();
+      } else if (action === 'account expiry') {
+        await page.route('**/emby/DisplayPreferences/*', route => route.fulfill({ status: 401 }));
+        await selectNativeSubtitle(page, -1);
+      } else if (action === 'claim deadline') {
+        await page.clock.fastForward(7_000);
+      } else {
+        await page.keyboard.press('Escape');
+      }
+      if (action === 'seek' || action === 'quality change') {
+        await expect.poll(() => negotiations.map(value => value.seconds)).toEqual([12, action === 'seek' ? 2 : 12]);
+        await expect.poll(() => nativeSelections(page)).toHaveLength(2);
+      } else if (action === 'account expiry') {
+        await expect(page.getByRole('button', { name: '登录', exact: true })).toBeVisible();
+      } else if (action === 'claim deadline') {
+        await expect(page.getByRole('alert')).toContainText('当前影片无法播放');
+      } else {
+        await expect(page).toHaveURL(/#\/detail\/guitu$/);
+      }
+    } finally { releaseClaim(); }
+    await page.clock.fastForward(7_000);
+    const selections = (await nativeSelections(page))!;
+    expect(selections.filter(value => value.source === selections[0].source)).toHaveLength(1);
+    const reports = await nativeReports(request, negotiations[0].id);
+    if (action !== 'account expiry') expect(reports).toMatchObject([{ route: '/Sessions/Playing/Stopped' }]);
+    else expect(reports).toEqual([]);
+    expect(claims).toBe(1);
+  });
+}
+
+test('native startup recovery waits for the retiring play before negotiating a second replacement', async ({ page, request }) => {
+  const { negotiations } = await nativePositionFixture(page, 12, false, { startup: 'offered' });
+  let releaseClaim!: () => void;
+  let releaseStop!: () => void;
+  const holdClaim = new Promise<void>(resolve => { releaseClaim = resolve; });
+  const holdStop = new Promise<void>(resolve => { releaseStop = resolve; });
+  let claims = 0;
+  let stopping = false;
+  await page.route(nativeStartupRoute, async route => {
+    claims++;
+    await holdClaim;
+    await route.fulfill({ json: { RetryAfterMs: 1_000 } }).catch(() => undefined);
+  });
+  await page.route('**/emby/Sessions/Playing/Stopped', async route => {
+    stopping = true;
+    await holdStop;
+    await route.continue();
+  });
+  try {
+    await openNativeStartup(page);
+    await nativeStartupError(page);
+    await expect.poll(() => claims).toBe(1);
+    await page.getByRole('button', { name: '后退 10 秒（←）' }).click();
+    await expect.poll(() => stopping).toBe(true);
+    await selectNativeQuality(page, '480p');
+    expect(negotiations).toHaveLength(1);
+    releaseStop();
+    await expect.poll(() => negotiations).toHaveLength(2);
+    await expect.poll(() => nativeSelections(page)).toHaveLength(2);
+    const [old, latest] = (await nativeSelections(page))!;
+    expect(latest.source).not.toBe(old.source);
+    expect(negotiations[1].seconds).toBe(2);
+    await expect.poll(() => nativeReports(request, negotiations[0].id)).toMatchObject([{ route: '/Sessions/Playing/Stopped' }]);
+    expect(await nativeReports(request, negotiations[1].id)).toEqual([]);
+  } finally { releaseClaim(); releaseStop(); }
+});
+
+test('native startup recovery never posts an obsolete playback negotiation', async ({ page }) => {
+  const { negotiations } = await nativePositionFixture(page, 0, false, { startup: 'offered' });
+  let releaseDefaults!: () => void;
+  let staleRouteDone!: () => void;
+  const blockedDefaults = new Promise<void>(resolve => { releaseDefaults = resolve; });
+  const staleRouteFinished = new Promise<void>(resolve => { staleRouteDone = resolve; });
+  let reads = 0;
+  await page.route(/\/emby\/Users\/[^/]+\/Items\/guitu\?/, async route => {
+    const ordinal = ++reads;
+    if (ordinal === 1) {
+      const response = await route.fetch();
+      const item = await response.json() as MediaItem;
+      // Make the initial details leave an audio preference unresolved. The
+      // second GET is the asynchronous defaults lookup before PlaybackInfo.
+      item.MediaStreams = item.MediaStreams?.filter(stream => stream.Type !== 'Audio');
+      for (const source of item.MediaSources ?? []) {
+        delete source.DefaultAudioStreamIndex;
+        source.MediaStreams = source.MediaStreams?.filter(stream => stream.Type !== 'Audio');
+      }
+      await route.fulfill({ json: item });
+    } else if (ordinal === 2) {
+      await blockedDefaults;
+      await route.fulfill({ json: {} }).catch(() => undefined);
+      staleRouteDone();
+    } else {
+      await route.fallback();
+    }
+  });
+  try {
+    await signIn(page);
+    await page.goto('/#/player/guitu');
+    await expect.poll(() => reads).toBe(2);
+    const aborted = page.waitForEvent('requestfailed', { predicate: request => /\/emby\/Users\/[^/]+\/Items\/guitu\?/.test(request.url()) });
+    await selectNativeQuality(page, '480p');
+    expect((await aborted).failure()?.errorText).toBe('net::ERR_ABORTED');
+    await expect.poll(() => nativeSelections(page)).toHaveLength(1);
+    releaseDefaults();
+    await staleRouteFinished;
+    expect(negotiations).toHaveLength(1);
+  } finally { releaseDefaults(); }
+});
 
 test('native HLS waits for the real position through a track change and Off while playing', async ({ page, request }) => {
   const { selections, negotiations } = await nativePositionFixture(page);

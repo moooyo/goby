@@ -160,6 +160,7 @@ export interface MediaSource {
   DefaultAudioStreamIndex?: number;
   DefaultSubtitleStreamIndex?: number;
   GobyNativeHLSExternalText?: NativeHLSExternalText;
+  GobyNativeHLSStartupRecovery?: { ClaimUrl: string };
   RequiresOpening?: boolean;
   RequiresClosing?: boolean;
   IsInfiniteStream?: boolean;

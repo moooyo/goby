@@ -182,6 +182,9 @@ func compatibilityNamespace(r *http.Request) *http.Request {
 		if len(parts) > 1 && parts[1] == "ActiveEncodings" {
 			literal(2, "Delete")
 		}
+		if resource == "Videos" && len(parts) > 2 && parts[2] == "hls2" {
+			literal(4, "startup-recovery")
+		}
 		literal(3, "Subtitles", "Attachments")
 		literal(4, "Delete")
 		literal(5, "Stream")

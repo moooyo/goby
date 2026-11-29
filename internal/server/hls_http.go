@@ -25,6 +25,7 @@ func (s *Server) registerHLSRoutes(mux *http.ServeMux) {
 		mux.HandleFunc("GET /emby/"+kind+"/{Id}/hls1/{PlaylistId}/{SegmentFile}", s.requireEmby(s.hlsSegment(kind == "Audio")))
 		mux.HandleFunc("GET /emby/"+kind+"/{Id}/hls2/{PlaylistId}/{Artifact}", s.requireEmby(s.hlsArtifact(kind == "Audio")))
 	}
+	mux.HandleFunc("POST /emby/Videos/{Id}/hls2/{PlaylistId}/startup-recovery/{AttemptId}", s.requireEmby(s.claimHLSStartupRecovery))
 	mux.HandleFunc("DELETE /emby/Videos/ActiveEncodings", s.requirePlaybackControl(s.stopHLSEncodings))
 	mux.HandleFunc("POST /emby/Videos/ActiveEncodings/Delete", s.requirePlaybackControl(s.stopHLSEncodings))
 }
@@ -123,6 +124,11 @@ func (s *Server) resolveHLS(ctx context.Context, r *http.Request, values map[str
 		if session.key.plan.OutputMode != "" {
 			return nil, nil, library.MediaFile{}, library.ErrNotFound
 		}
+		if id := hlsStartupID(ctx); id != "" {
+			if err := session.checkStartupURL(id, values); err != nil {
+				return nil, nil, library.MediaFile{}, err
+			}
+		}
 		if values["gobyhlsproducerid"] != "" && (!transcode.GeneratedHLS(session.key.plan) || session.key.plan.SourceMode != "") {
 			return nil, nil, library.MediaFile{}, errHLSRequestInvalid
 		}
@@ -160,7 +166,7 @@ func (s *Server) resolveHLS(ctx context.Context, r *http.Request, values map[str
 		}
 		loan, source, err := s.hls.authorizePlaybackSource(ctx, principal, session)
 		if permanentHLSError(err) {
-			s.hls.retire(session)
+			s.retireHLSAuthorizationFailure(ctx, session)
 		}
 		return session, loan, source, err
 	}
@@ -260,6 +266,13 @@ func (s *Server) hlsPlaylist(audioOnly, master bool) http.HandlerFunc {
 			s.hlsError(w, r, errHLSRequestInvalid)
 			return
 		}
+		if master && !audioOnly {
+			ctx, err = bindHLSStartupURL(ctx, values, values["gobyhlsid"])
+			if err != nil {
+				s.hlsError(w, r, err)
+				return
+			}
+		}
 		session, loan, source, err := s.resolveHLS(ctx, r, values)
 		if err != nil {
 			s.logPlaybackFailure(ctx, "hls_source", err)
@@ -319,7 +332,7 @@ func (s *Server) hlsPlaylist(audioOnly, master bool) http.HandlerFunc {
 					s.hlsError(w, r, errHLSRequestInvalid)
 					return
 				}
-				body, err = hlsGeneratedMasterView(session, resource, token, start, view)
+				body, err = hlsGeneratedMasterView(session, resource, token, start, view, hlsStartupID(ctx))
 			} else {
 				if r.Method != http.MethodHead {
 					policyContext, release, policyErr := s.acquireMediaPolicy(ctx, r.Context().Value(principalKey).(identity.Principal), session.key.scope)
@@ -376,13 +389,17 @@ func (s *Server) hlsPlaylist(audioOnly, master bool) http.HandlerFunc {
 		verified, _, err := s.authorizeHLS(ctx, principal, session.key.scope, session.key.stamp, session.key.plan)
 		if err != nil {
 			if permanentHLSError(err) {
-				s.hls.retire(session)
+				s.retireHLSAuthorizationFailure(ctx, session)
 			}
 			s.logPlaybackFailure(ctx, "hls_source", err)
 			s.hlsError(w, r, err)
 			return
 		}
 		_ = verified.Close()
+		if id := hlsStartupID(ctx); id != "" && !session.hasStartupAttempt(id) {
+			s.hlsError(w, r, library.ErrNotFound)
+			return
+		}
 		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 		w.Header().Set("Cache-Control", "no-store")

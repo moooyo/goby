@@ -14,11 +14,13 @@ import (
 // Published artifacts, generated windows, and HEAD do not perform this
 // whole-producer admission. Subtitle proof may need the same media playlist.
 func (h *hlsRuntime) waitsForWholeTSAccounting(r *http.Request, session *hlsSession, audioOnly bool, values map[string]string) bool {
-	plan := session.key.plan
-	return r.Method == http.MethodGet && !audioOnly && !h.generatedWindowsEnabled &&
-		plan.SourceMode == "" && plan.OutputMode == "" && plan.Container == "ts" && transcode.GeneratedHLS(plan) &&
-		(plan.HLS.SegmentType == "" || plan.HLS.SegmentType == "mpegts") && plan.VideoStreamIndex >= 0 && plan.DurationTicks > 0 &&
+	return r.Method == http.MethodGet && !audioOnly && !h.generatedWindowsEnabled && wholeTSAccountingPlan(session.key.plan) &&
 		values["gobyhlsproducerid"] == "" && values["gobyhlswindowgraphid"] == ""
+}
+
+func wholeTSAccountingPlan(plan transcode.Plan) bool {
+	return plan.SourceMode == "" && plan.OutputMode == "" && plan.Container == "ts" && transcode.GeneratedHLS(plan) &&
+		(plan.HLS.SegmentType == "" || plan.HLS.SegmentType == "mpegts") && plan.VideoStreamIndex >= 0 && plan.DurationTicks > 0
 }
 
 // Only an exact result from a cleanly retired worker carries a revision. Do not
@@ -87,7 +89,7 @@ func (s *Server) writeHLSAccountingResult(w http.ResponseWriter, r *http.Request
 			principal := r.Context().Value(principalKey).(identity.Principal)
 			verified, _, err := s.authorizeHLS(ctx, principal, session.key.scope, session.key.stamp, session.key.plan)
 			if permanentHLSError(err) {
-				s.hls.retire(session)
+				s.retireHLSAuthorizationFailure(ctx, session)
 			}
 			if err == nil {
 				err = closeHLSConsumedSource(ctx, verified)
@@ -100,6 +102,7 @@ func (s *Server) writeHLSAccountingResult(w http.ResponseWriter, r *http.Request
 		}
 		var failure diagnostics.PlaybackFailure
 		if err == timeout {
+			s.recordHLSStartupReceipt(r.Context(), ctx, session, timeout)
 			w.Header().Set("Retry-After", "1")
 			failure = hlsAccountingTimeoutFailure()
 		}

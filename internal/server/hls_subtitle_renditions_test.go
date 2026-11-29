@@ -34,7 +34,7 @@ func TestHLSSubtitleViewsPreserveProducerAndEveryPublishedURL(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		body, err := hlsGeneratedMasterView(session, "Videos", "A/B+C", 65000000, view)
+		body, err := hlsGeneratedMasterView(session, "Videos", "A/B+C", 65000000, view, "")
 		if err != nil || bytes.Count(body, []byte("#EXT-X-MEDIA:TYPE=SUBTITLES")) != 2 {
 			t.Fatalf("master lost a bound rendition: %s, %v", body, err)
 		}

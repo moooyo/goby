@@ -709,6 +709,7 @@ POST /emby/System/Ping
 POST /emby/Users/{Id}/Authenticate
 POST /emby/Users/AuthenticateByName
 POST /emby/Videos/ActiveEncodings/Delete
+POST /emby/Videos/{Id}/hls2/{PlaylistId}/startup-recovery/{AttemptId}
 PUT /admin/v1/items/{id}/metadata
 PUT /admin/v1/settings
 PUT /admin/v1/tasks/{id}/triggers

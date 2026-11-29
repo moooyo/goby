@@ -36,6 +36,10 @@ func (s *Server) failHLSMediaPolicy(ctx context.Context, session *hlsSession) {
 	if session == nil {
 		return
 	}
+	if id := hlsStartupID(ctx); id != "" {
+		s.retireHLSStartupFailure(ctx, session, id, false)
+		return
+	}
 	if s.correlatedHLSPlaybackStopped(transcode.Spec{Scope: session.key.scope, Plan: session.key.plan}) {
 		return
 	}

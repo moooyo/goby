@@ -32,10 +32,8 @@ type hlsSubtitleExtractionHTTPFixture struct {
 	directory string
 }
 
-func newHLSSubtitleExtractionHTTPFixture(t *testing.T) hlsSubtitleExtractionHTTPFixture {
+func newHLSEmbeddedTextSource(t *testing.T, h *hlsHTTPFixture, directory string) []int {
 	t.Helper()
-	h := newHLSHTTPFixture(t)
-	directory := t.TempDir()
 	english, french := filepath.Join(directory, "english.srt"), filepath.Join(directory, "french.srt")
 	for path, text := range map[string]string{english: "English", french: "French"} {
 		if err := os.WriteFile(path, []byte("1\n00:00:02,500 --> 00:00:03,500\n"+text+" cross segment\n\n2\n00:00:07,000 --> 00:00:08,000\n"+text+" later\n"), 0600); err != nil {
@@ -67,6 +65,14 @@ func newHLSSubtitleExtractionHTTPFixture(t *testing.T) hlsSubtitleExtractionHTTP
 	if len(indexes) != 2 {
 		t.Fatal("the fixture requires two embedded text tracks")
 	}
+	return indexes
+}
+
+func newHLSSubtitleExtractionHTTPFixture(t *testing.T) hlsSubtitleExtractionHTTPFixture {
+	t.Helper()
+	h := newHLSHTTPFixture(t)
+	directory := t.TempDir()
+	indexes := newHLSEmbeddedTextSource(t, h, directory)
 	prepared := h.request(t, http.MethodPost, "/emby/Items/"+h.item.ID+"/PlaybackInfo", map[string]any{}, h.accounts.viewer.headers)
 	expectHLSHTTPStatus(t, prepared, http.StatusOK)
 	var negotiation struct {

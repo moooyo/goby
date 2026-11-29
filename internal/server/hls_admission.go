@@ -265,6 +265,9 @@ func (h *hlsRuntime) runAdmission(session *hlsSession, pending *hlsAdmission, ga
 	// admission. Bind its latest position to the original scheduling policy.
 	h.syncPlaybackBufferDemand(session)
 	session.mu.Lock()
+	if record.ID != "" && transcode.GeneratedHLS(pending.spec.Plan) {
+		session.generatedProducerStarted = true
+	}
 	current := session.admission == pending && !session.closed && session.ctx.Err() == nil && pending.ctx.Err() == nil
 	switch {
 	case session.closed || session.ctx.Err() != nil:
