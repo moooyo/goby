@@ -53,15 +53,56 @@ func (session *hlsSession) initialStartupRecoveryLocked(playbackRevision int64) 
 		session.demand.revision == playbackRevision && !session.generatedProducerStarted && len(session.producers) == 0
 }
 
+type hlsStartupNegotiationFence struct {
+	refs   int
+	latest uint64
+}
+
+// A Prepared recovery candidate holds its canonical scope through publication.
+// This also remembers a newer answer that leaves no HLS registration while the
+// older request is verifying its output. Before PreparePlayback authorizes the
+// canonical scope, only existing registrations can preserve publication order.
+// Non-HLS answers create no entries.
+func (h *hlsRuntime) holdStartupNegotiation(scope transcode.Scope) (func(), error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closing {
+		return nil, transcode.ErrManagerClosed
+	}
+	fence := h.startupNegotiationFences[scope]
+	if fence == nil {
+		if len(h.startupNegotiationFences) >= maxHLSSessions {
+			return nil, transcode.ErrBusy
+		}
+		if h.startupNegotiationFences == nil {
+			h.startupNegotiationFences = make(map[transcode.Scope]*hlsStartupNegotiationFence)
+		}
+		fence = &hlsStartupNegotiationFence{latest: h.latestStartupNegotiationLocked(scope)}
+		h.startupNegotiationFences[scope] = fence
+	}
+	fence.refs++
+	return func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		fence.refs--
+		if fence.refs == 0 {
+			delete(h.startupNegotiationFences, scope)
+		}
+	}, nil
+}
+
+func (h *hlsRuntime) canOfferStartupAttempt(play library.PlaySession, plan transcode.Plan, start int64) bool {
+	return !h.generatedWindowsEnabled && play.State == "Prepared" && start >= 0 && start < plan.DurationTicks && hlsStartupRecoveryPlan(plan)
+}
+
 // Only a PlaybackInfo publication replaces the initial URL binding. Order
 // overlapping negotiations by entry, not by the completion of their separate
-// source and hardware checks. Store the order on existing registrations, even
-// when the newer output does not offer a claim. A registration that already
-// produced media retains its normal URL binding.
-func (h *hlsRuntime) replaceStartupAttempt(ctx context.Context, negotiation uint64, play library.PlaySession, candidate *hlsSession, start int64) string {
+// source and hardware checks. Store the order even when the newer output does
+// not offer a claim. A registration that already produced media retains its
+// normal URL binding.
+func (h *hlsRuntime) replaceStartupAttempt(ctx context.Context, negotiation uint64, play library.PlaySession, candidate *hlsSession, start int64) (attemptID string, superseded bool) {
 	var id string
-	if candidate != nil && !h.generatedWindowsEnabled && play.State == "Prepared" &&
-		start >= 0 && start < candidate.key.plan.DurationTicks && hlsStartupRecoveryPlan(candidate.key.plan) {
+	if candidate != nil && h.canOfferStartupAttempt(play, candidate.key.plan, start) {
 		var random [16]byte
 		if _, err := rand.Read(random[:]); err == nil {
 			id = hex.EncodeToString(random[:])
@@ -70,13 +111,21 @@ func (h *hlsRuntime) replaceStartupAttempt(ctx context.Context, negotiation uint
 	scope := playbackScopeForSession(play)
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.closing || ctx.Err() != nil {
-		return ""
-	}
 	// Compare the entire scope before mutating any registration: a newer
 	// negotiation can have picked a different output plan for the same play.
-	if h.latestStartupNegotiationLocked(scope) >= negotiation {
-		return ""
+	latest := h.latestStartupNegotiationLocked(scope)
+	fence := h.startupNegotiationFences[scope]
+	if fence != nil {
+		latest = max(latest, fence.latest)
+	}
+	if latest >= negotiation {
+		return "", true
+	}
+	if h.closing || ctx.Err() != nil {
+		return "", false
+	}
+	if fence != nil {
+		fence.latest = negotiation
 	}
 	var issued string
 	for _, session := range h.byScope[scope] {
@@ -97,9 +146,10 @@ func (h *hlsRuntime) replaceStartupAttempt(ctx context.Context, negotiation uint
 		}
 		session.mu.Unlock()
 	}
-	return issued
+	return issued, false
 }
 
+// Media cleanup uses the published registrations, not the pending-only fence.
 func (h *hlsRuntime) latestStartupNegotiationLocked(scope transcode.Scope) uint64 {
 	var latest uint64
 	for _, session := range h.byScope[scope] {
@@ -325,20 +375,37 @@ func (s *Server) claimHLSStartupRecovery(w http.ResponseWriter, r *http.Request)
 	defer stop()
 	scope := session.key.scope
 	// The narrow A/V-only plan has no manifest or burn subtitles to authorize.
-	// Reopen the current source against canonical playback authority, without a
-	// media loan, producer reference, throttle update or delivery touch.
-	file, current, err := s.library.AuthorizePlaybackMediaForChecked(ctx, principal, scope.PlaySessionID, scope.ItemID, scope.SourceID, false,
-		func(current library.PlaybackMediaAuthorization) error {
-			return s.validateHLSPlaybackAuthorization(current, scope, session.key.plan, true)
-		})
+	// Reopen and close the proved source without a media loan, producer
+	// reference, throttle update or delivery touch.
+	check := func(current library.PlaybackMediaAuthorization) error {
+		if err := s.validateHLSPlaybackAuthorization(current, scope, session.key.plan, true); err != nil {
+			return err
+		}
+		if current.Play.State != "Prepared" || current.Play.PlaybackRevision != receipt.playbackRevision || current.Source.ETag != session.key.stamp {
+			return library.ErrNotFound
+		}
+		if !principalPlanBitrateAllowed(current.Principal, current.Source, session.key.plan) {
+			return library.ErrForbidden
+		}
+		return nil
+	}
+	file, opened, err := s.library.AuthorizePlaybackMediaForChecked(ctx, principal, scope.PlaySessionID, scope.ItemID, scope.SourceID, false, check)
 	if err == nil {
 		err = file.Close()
-		switch {
-		case current.Play.State != "Prepared" || current.Play.PlaybackRevision != receipt.playbackRevision || current.Source.ETag != session.key.stamp:
-			err = library.ErrNotFound
-		case !principalPlanBitrateAllowed(current.Principal, current.Source, session.key.plan):
-			err = library.ErrForbidden
-		}
+	}
+	if err == nil {
+		// Permission can change while the file is opening. Spend the receipt
+		// under the fresh catalog authority, after I/O and before replying.
+		err = s.library.CompletePlaybackMediaAuthorization(ctx, principal, scope.PlaySessionID, opened.Source,
+			func(current library.PlaybackMediaAuthorization) error {
+				if err := check(current); err != nil {
+					return err
+				}
+				if !s.finishHLSStartupClaim(ctx, session, receipt, true) {
+					return library.ErrNotFound
+				}
+				return nil
+			})
 	}
 	if err != nil {
 		switch {
@@ -349,10 +416,6 @@ func (s *Server) claimHLSStartupRecovery(w http.ResponseWriter, r *http.Request)
 			err = transcode.ErrBusy
 		}
 		s.hlsError(w, r, err)
-		return
-	}
-	if !s.finishHLSStartupClaim(ctx, session, receipt, true) {
-		s.hlsError(w, r, library.ErrNotFound)
 		return
 	}
 	jsonResponse(w, http.StatusOK, struct {

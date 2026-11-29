@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -132,8 +133,8 @@ func TestHLSStartupAttemptReplacementCancelsOnlyTaggedAdmission(t *testing.T) {
 	session := &hlsSession{id: "registration", ctx: ctx, demand: hlsPlaybackDemand{initialized: true, state: "Prepared"},
 		key: hlsKey{scope: scope, plan: transcode.Plan{Container: "ts", DurationTicks: 100, HLS: transcode.HLSPlan{SegmentType: "mpegts"}}}}
 	h := &hlsRuntime{server: &Server{}, byScope: map[transcode.Scope]map[string]*hlsSession{scope: {session.id: session}}}
-	first := h.replaceStartupAttempt(ctx, 1, play, session, 0)
-	if !validHLSStartupID(first) {
+	first, superseded := h.replaceStartupAttempt(ctx, 1, play, session, 0)
+	if superseded || !validHLSStartupID(first) {
 		t.Fatal("initial attempt ID was not issued")
 	}
 	tagged := context.WithValue(ctx, hlsStartupAttemptContextKey{}, first)
@@ -141,8 +142,8 @@ func TestHLSStartupAttemptReplacementCancelsOnlyTaggedAdmission(t *testing.T) {
 	defer pending.stopSession()
 	defer pending.cancel()
 	session.admission = pending
-	second := h.replaceStartupAttempt(ctx, 2, play, session, 1)
-	if !validHLSStartupID(second) || first == second || pending.ctx.Err() == nil || session.admissionRevision <= pending.revision {
+	second, superseded := h.replaceStartupAttempt(ctx, 2, play, session, 1)
+	if superseded || !validHLSStartupID(second) || first == second || pending.ctx.Err() == nil || session.admissionRevision <= pending.revision {
 		t.Fatal("replacement did not fence the old tagged admission")
 	}
 	if session.hasStartupAttempt(first) || !session.hasStartupAttempt(second) || session.startupAttempt.start != 1 {
@@ -158,8 +159,8 @@ func TestHLSStartupAttemptReplacementCancelsOnlyTaggedAdmission(t *testing.T) {
 		t.Fatal("a non-opted negotiation cancelled unrelated media or retained recovery")
 	}
 	h.generatedWindowsEnabled = true
-	if id := h.replaceStartupAttempt(ctx, 4, play, session, 0); id != "" {
-		t.Fatal("generated-window mode negotiated whole-producer recovery")
+	if id, superseded := h.replaceStartupAttempt(ctx, 4, play, session, 0); id != "" || superseded {
+		t.Fatal("current generated-window mode did not remain ineligible for whole-producer recovery")
 	}
 }
 
@@ -172,8 +173,8 @@ func TestHLSStartupLateNegotiationCannotReplaceNewerOffer(t *testing.T) {
 	chosen := &hlsSession{id: "new", ctx: ctx, demand: demand, key: hlsKey{scope: scope, plan: plan}}
 	otherOutput := &hlsSession{id: "old", ctx: ctx, demand: demand, key: hlsKey{scope: scope, plan: plan}}
 	h := &hlsRuntime{server: &Server{}, byScope: map[transcode.Scope]map[string]*hlsSession{scope: {chosen.id: chosen}}}
-	id := h.replaceStartupAttempt(ctx, 2, play, chosen, 1)
-	if !validHLSStartupID(id) {
+	id, superseded := h.replaceStartupAttempt(ctx, 2, play, chosen, 1)
+	if superseded || !validHLSStartupID(id) {
 		t.Fatal("newer negotiation has no offer")
 	}
 	pending := newHLSAdmission(context.WithValue(ctx, hlsStartupAttemptContextKey{}, id), chosen, transcode.Spec{}, -1, -1)
@@ -184,13 +185,71 @@ func TestHLSStartupLateNegotiationCannotReplaceNewerOffer(t *testing.T) {
 	// response, or have no eligible output at all.
 	h.byScope[scope][otherOutput.id] = otherOutput
 	for _, stale := range []*hlsSession{otherOutput, chosen, nil} {
-		if h.replaceStartupAttempt(ctx, 1, play, stale, 0) != "" || !chosen.hasStartupAttempt(id) || pending.ctx.Err() != nil {
+		if issued, superseded := h.replaceStartupAttempt(ctx, 1, play, stale, 0); issued != "" || !superseded || !chosen.hasStartupAttempt(id) || pending.ctx.Err() != nil {
 			t.Fatal("late response replaced or cancelled the current startup")
 		}
 	}
 	h.replaceStartupAttempt(ctx, 3, play, nil, 0)
-	if h.replaceStartupAttempt(ctx, 2, play, chosen, 1) != "" || chosen.startupAttempt != nil || pending.ctx.Err() == nil {
+	if issued, superseded := h.replaceStartupAttempt(ctx, 2, play, chosen, 1); issued != "" || !superseded || chosen.startupAttempt != nil || pending.ctx.Err() == nil {
 		t.Fatal("late response revived recovery after a newer non-recoverable negotiation")
+	}
+}
+
+func TestHLSStartupNegotiationFenceLifetimeAndScope(t *testing.T) {
+	ctx := context.Background()
+	play := library.PlaySession{ID: "play", AuthSessionID: "auth", ItemID: "movie", MediaSourceID: "source"}
+	scope := playbackScopeForSession(play)
+	h := &hlsRuntime{}
+	first, err := h.holdStartupNegotiation(scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := h.holdStartupNegotiation(scope)
+	if err != nil {
+		first()
+		t.Fatal(err)
+	}
+	first()
+	if len(h.startupNegotiationFences) != 1 {
+		t.Fatal("an overlapping request lost its shared fence")
+	}
+	otherPlay := play
+	otherPlay.ID = "other"
+	otherAuth := play
+	otherAuth.AuthSessionID = "other-auth"
+	h.replaceStartupAttempt(ctx, 4, otherPlay, nil, 0)
+	h.replaceStartupAttempt(ctx, 3, otherAuth, nil, 0)
+	if _, superseded := h.replaceStartupAttempt(ctx, 2, play, nil, 0); superseded || len(h.startupNegotiationFences) != 1 {
+		t.Fatal("a different play reference or authentication session interfered with the canonical scope")
+	}
+	if _, superseded := h.replaceStartupAttempt(ctx, 1, play, nil, 0); !superseded {
+		t.Fatal("the older negotiation outlived a newer publication")
+	}
+	if h.latestStartupNegotiationLocked(scope) != 0 {
+		t.Fatal("the pending-only fence affected registered-media cleanup")
+	}
+	second()
+	if len(h.startupNegotiationFences) != 0 {
+		t.Fatal("the last overlapping request retained its fence")
+	}
+}
+
+func TestHLSStartupNegotiationFenceCapacity(t *testing.T) {
+	h := &hlsRuntime{}
+	for index := range maxHLSSessions {
+		release, err := h.holdStartupNegotiation(transcode.Scope{PlaySessionID: strconv.Itoa(index)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(release)
+	}
+	if _, err := h.holdStartupNegotiation(transcode.Scope{PlaySessionID: "new"}); !errors.Is(err, transcode.ErrBusy) {
+		t.Fatalf("new scope did not respect the fence capacity: %v", err)
+	}
+	if release, err := h.holdStartupNegotiation(transcode.Scope{PlaySessionID: "0"}); err != nil {
+		t.Fatal("an existing scope could not share its fence at capacity")
+	} else {
+		release()
 	}
 }
 
@@ -253,8 +312,8 @@ func TestHLSStartupObsoleteAuthorizationAndPolicyFailuresAreInert(t *testing.T) 
 	defer release()
 	play := library.PlaySession{ID: scope.PlaySessionID, UserID: scope.UserID, AuthSessionID: scope.AuthSessionID, DeviceID: scope.DeviceID,
 		ItemID: scope.ItemID, MediaSourceID: scope.SourceID, State: "Prepared"}
-	id := s.hls.replaceStartupAttempt(ctx, 1, play, session, 1)
-	if !validHLSStartupID(id) {
+	id, superseded := s.hls.replaceStartupAttempt(ctx, 1, play, session, 1)
+	if superseded || !validHLSStartupID(id) {
 		t.Fatal("replacement did not publish an attempt")
 	}
 	if _, _, err := s.acquireHLSArtifactMediaPolicy(old, principal, session); !errors.Is(err, library.ErrNotFound) {

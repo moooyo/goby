@@ -628,9 +628,14 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
             }
             if (recovery?.claiming || video.currentSrc !== playback.url || video.readyState < HTMLMediaElement.HAVE_METADATA || video.seeking || video.error) return;
             const target = requestedPosition.current;
-            if (!canSeekTo(video.seekable, target)) return;
-            const tolerance = target > 0 ? Math.min(0.1, target / 2) : 0.1;
-            if (Math.abs(video.currentTime - target) <= tolerance) {
+            const targetSeekable = canSeekTo(video.seekable, target);
+            if (settledNativeTarget()) {
+              // WebKit can clear or shorten seekable even after the
+              // reselected stream has decoded and buffered the target.
+              // Buffer coverage proves readiness only at the settled clock;
+              // it does not authorize another seek outside seekable.
+              const bufferedResume = !targetSeekable && recovery?.pending && canSeekTo(video.buffered, target);
+              if (!targetSeekable && !bufferedResume) return;
               // currentTime can echo a write before the seek has actually landed.
               // An initial seek issued during WebKit's native start hint can
               // reach loadeddata without seeked on the replacement resource.
@@ -639,7 +644,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
               if (!finishRecovery()) return;
               if (pauseIntent.current) markReadyPaused(active, video);
               else play();
-            } else if (attempt?.target !== target || now >= attempt.retryAt) {
+            } else if (targetSeekable && (attempt?.target !== target || now >= attempt.retryAt)) {
               attempt = { target, retryAt: now + NATIVE_HLS_SEEK_RETRY_MS, settled: false,
                 initialNativeSeek: recovery?.pending === true && video.readyState === HTMLMediaElement.HAVE_METADATA };
               video.currentTime = target;

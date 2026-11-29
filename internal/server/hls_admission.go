@@ -265,9 +265,6 @@ func (h *hlsRuntime) runAdmission(session *hlsSession, pending *hlsAdmission, ga
 	// admission. Bind its latest position to the original scheduling policy.
 	h.syncPlaybackBufferDemand(session)
 	session.mu.Lock()
-	if record.ID != "" && transcode.GeneratedHLS(pending.spec.Plan) {
-		session.generatedProducerStarted = true
-	}
 	current := session.admission == pending && !session.closed && session.ctx.Err() == nil && pending.ctx.Err() == nil
 	switch {
 	case session.closed || session.ctx.Err() != nil:
@@ -293,6 +290,9 @@ func (h *hlsRuntime) runAdmission(session *hlsSession, pending *hlsAdmission, ga
 			// Register the new reference before eviction: Ensure may have reused
 			// the same completed record already present in the oldest entry.
 			session.producers = append(session.producers, producer)
+			if transcode.GeneratedHLS(pending.spec.Plan) {
+				session.generatedProducerStarted = true
+			}
 			session.accessed = time.Now()
 		}
 	}

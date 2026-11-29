@@ -277,6 +277,21 @@ func (s *Server) playbackInfo(w http.ResponseWriter, r *http.Request) {
 		s.playbackError(w, r, err)
 		return
 	}
+	var hlsStartTicks int64
+	if request.StartTimeTicks != nil {
+		hlsStartTicks = *request.StartTimeTicks
+	}
+	recoveryOptIn := startupNegotiation != 0 && !decision.DirectPlay && !decision.DirectStream &&
+		(request.EnableTranscoding == nil || *request.EnableTranscoding) && request.DeviceProfile != nil &&
+		slices.Contains(request.DeviceProfile.DeclaredFeatures, nativeHLSStartupRecoveryFeature)
+	if recoveryOptIn && conversion.NativeExternalText.MatchesOutput(conversion) && s.hls.canOfferStartupAttempt(session, *conversion.Plan, hlsStartTicks) {
+		release, err := s.hls.holdStartupNegotiation(playbackScopeForSession(session))
+		if err != nil {
+			s.hlsError(w, r, err)
+			return
+		}
+		defer release()
+	}
 	if conversion.Plan != nil && (request.EnableTranscoding == nil || *request.EnableTranscoding || (conversion.Method == "DirectStream" && !decision.DirectStream)) {
 		conversion, err = s.resolveHardwareEncoding(ctx, limits, conversion, r.Method != http.MethodHead)
 		if err != nil {
@@ -313,13 +328,8 @@ func (s *Server) playbackInfo(w http.ResponseWriter, r *http.Request) {
 	response := map[string]any{"MediaSources": []map[string]any{dto}, "PlaySessionId": session.ID}
 	conversionAvailable := false
 	var startupCandidate *hlsSession
-	var hlsStartTicks int64
 	var streamURL string
 	if conversion.Plan != nil && (request.EnableTranscoding == nil || *request.EnableTranscoding || (conversion.Method == "DirectStream" && !decision.DirectStream)) {
-		start := int64(0)
-		if request.StartTimeTicks != nil {
-			start = *request.StartTimeTicks
-		}
 		var container, protocol string
 		if conversion.Plan.OutputMode == "progressive" {
 			// URLs preserve output choices across client-side seek edits. Each
@@ -337,26 +347,25 @@ func (s *Server) playbackInfo(w http.ResponseWriter, r *http.Request) {
 				s.hlsError(w, r, err)
 				return
 			}
-			hls, err := s.hls.registerVerified(r.Context(), principal, source, session.ID, conversion, start)
+			hls, err := s.hls.registerVerified(r.Context(), principal, source, session.ID, conversion, hlsStartTicks)
 			if err != nil {
 				if !decision.DirectPlay && !decision.DirectStream {
 					s.hlsError(w, r, err)
 					return
 				}
 			} else {
-				s.hls.seedGeneratedWindowInitialIntent(hls, session, start)
+				s.hls.seedGeneratedWindowInitialIntent(hls, session, hlsStartTicks)
 				if conversion.NativeExternalText.MatchesOutput(conversion) {
 					dto["GobyNativeHLSExternalText"] = nativeHLSExternalTextDTO(hls, conversion.NativeExternalText, token)
-					if !decision.DirectPlay && !decision.DirectStream && (request.EnableTranscoding == nil || *request.EnableTranscoding) &&
-						slices.Contains(request.DeviceProfile.DeclaredFeatures, nativeHLSStartupRecoveryFeature) {
-						startupCandidate, hlsStartTicks = hls, start
+					if recoveryOptIn {
+						startupCandidate = hls
 					}
 				}
 				resource := "Videos"
 				if source.Item.Type == "Audio" {
 					resource = "Audio"
 				}
-				streamURL = hlsSessionURL(hls, resource, "master.m3u8", token, start)
+				streamURL = hlsSessionURL(hls, resource, "master.m3u8", token, hlsStartTicks)
 				if transcode.HasHLSSubtitles(*conversion.Plan) {
 					streamURL = hlsSubtitleURLView(streamURL, conversion.SubtitleView)
 				}
@@ -378,7 +387,12 @@ func (s *Server) playbackInfo(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if startupNegotiation != 0 {
-		if id := s.hls.replaceStartupAttempt(ctx, startupNegotiation, session, startupCandidate, hlsStartTicks); id != "" {
+		id, superseded := s.hls.replaceStartupAttempt(ctx, startupNegotiation, session, startupCandidate, hlsStartTicks)
+		if superseded && startupCandidate != nil {
+			apiError(w, r, http.StatusConflict, "playback_negotiation_superseded", "A newer request negotiated this playback session.")
+			return
+		}
+		if id != "" {
 			dto["TranscodingUrl"] = hlsStartupAttemptURL(streamURL, id)
 			dto["GobyNativeHLSStartupRecovery"] = hlsStartupRecoveryDTO{ClaimURL: hlsStartupClaimURL(startupCandidate, id)}
 		}

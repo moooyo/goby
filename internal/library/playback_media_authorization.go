@@ -36,15 +36,58 @@ func (s *Store) AuthorizePlaybackMediaFor(ctx context.Context, principal identit
 // callback never runs while database locks or a database connection are held.
 func (s *Store) AuthorizePlaybackMediaForChecked(ctx context.Context, principal identity.Principal, playID, itemID, sourceID string, includeSubtitles bool, check func(PlaybackMediaAuthorization) error) (*os.File, PlaybackMediaAuthorization, error) {
 	owner := playbackMediaOwner(principal)
-	if !validPlaybackOwner(owner) || strings.TrimSpace(playID) == "" || strings.ContainsRune(playID, '\x00') ||
-		strings.TrimSpace(itemID) == "" || strings.ContainsRune(itemID, '\x00') || strings.ContainsRune(sourceID, '\x00') ||
-		(!owner.ApplicationKey && principal.Kind != "emby") || (owner.ApplicationKey && principal.ApplicationKeyID <= 0) {
+	if !validPlaybackMediaAuthority(principal, owner, playID, itemID, sourceID) {
 		return nil, PlaybackMediaAuthorization{}, ErrInvalidInput
 	}
 	if s == nil || s.pool == nil || s.closing.Load() {
 		return nil, PlaybackMediaAuthorization{}, ErrUnavailable
 	}
 	return s.openPlaybackMediaAuthorization(ctx, principal, owner, playID, itemID, sourceID, includeSubtitles, check)
+}
+
+func validPlaybackMediaAuthority(principal identity.Principal, owner PlaybackOwner, playID, itemID, sourceID string) bool {
+	return validPlaybackOwner(owner) && strings.TrimSpace(playID) != "" && !strings.ContainsRune(playID, '\x00') &&
+		strings.TrimSpace(itemID) != "" && !strings.ContainsRune(itemID, '\x00') && !strings.ContainsRune(sourceID, '\x00') &&
+		(owner.ApplicationKey && principal.ApplicationKeyID > 0 || !owner.ApplicationKey && principal.Kind == "emby")
+}
+
+// CompletePlaybackMediaAuthorization takes a second, catalog-only authority
+// read after the caller has finished source I/O and closed the descriptor. The
+// callback runs under the final authority SHARE locks and must be memory-only:
+// no source work, database calls, or retirement callbacks. A callback may
+// conservatively spend a one-shot grant even if transaction completion fails;
+// the caller may report success only once this method returns nil.
+func (s *Store) CompletePlaybackMediaAuthorization(ctx context.Context, principal identity.Principal, playID string, opened MediaFile, complete func(PlaybackMediaAuthorization) error) error {
+	owner := playbackMediaOwner(principal)
+	if complete == nil || !validPlaybackMediaAuthority(principal, owner, playID, opened.Item.ID, opened.SourceID) {
+		return ErrInvalidInput
+	}
+	if s == nil || s.pool == nil {
+		return ErrUnavailable
+	}
+	proof := opened.primaryReadProof
+	if proof == nil || proof.store != s || opened.ReadVersion() == (MediaSourceReadVersion{}) {
+		return ErrSourceChanged
+	}
+	worker, finish, err := s.beginMediaSourceLifetime(ctx)
+	if err != nil {
+		return err
+	}
+	defer finish()
+	root, domain, err := s.mediaSourceRootLane(proof.hint)
+	if err != nil {
+		return err
+	}
+	worker = mediaSourceAuthorizationContext(worker, root, domain, false)
+	_, _, err = s.readPlaybackMediaAuthorizationPrepared(worker, principal, owner, playID, proof.itemID, proof.sourceID, false, &proof.hint,
+		func(snapshot indexedMediaSource, current PlaybackMediaAuthorization) error {
+			if snapshot.mediaFile.ETag != proof.etag || snapshot.publicationRevision != proof.publicationRevision {
+				return ErrSourceChanged
+			}
+			current.Source = snapshot.mediaFile
+			return complete(current)
+		})
+	return err
 }
 
 func playbackMediaOwner(principal identity.Principal) PlaybackOwner {
@@ -57,10 +100,14 @@ func (s *Store) readPlaybackMediaAuthorization(ctx context.Context, principal id
 }
 
 func (s *Store) readPlaybackMediaAuthorizationWithAdmission(ctx context.Context, principal identity.Principal, owner PlaybackOwner, playID, itemID, sourceID string, includeSubtitles bool, admission func(indexedMediaSource) error) (indexedMediaSource, PlaybackMediaAuthorization, error) {
-	return s.readPlaybackMediaAuthorizationPrepared(ctx, principal, owner, playID, itemID, sourceID, includeSubtitles, nil, admission)
+	var checked func(indexedMediaSource, PlaybackMediaAuthorization) error
+	if admission != nil {
+		checked = func(source indexedMediaSource, _ PlaybackMediaAuthorization) error { return admission(source) }
+	}
+	return s.readPlaybackMediaAuthorizationPrepared(ctx, principal, owner, playID, itemID, sourceID, includeSubtitles, nil, checked)
 }
 
-func (s *Store) readPlaybackMediaAuthorizationPrepared(ctx context.Context, principal identity.Principal, owner PlaybackOwner, playID, itemID, sourceID string, includeSubtitles bool, expectedBinding *mediaSourceRootHint, admission func(indexedMediaSource) error) (indexedMediaSource, PlaybackMediaAuthorization, error) {
+func (s *Store) readPlaybackMediaAuthorizationPrepared(ctx context.Context, principal identity.Principal, owner PlaybackOwner, playID, itemID, sourceID string, includeSubtitles bool, expectedBinding *mediaSourceRootHint, admission func(indexedMediaSource, PlaybackMediaAuthorization) error) (indexedMediaSource, PlaybackMediaAuthorization, error) {
 	ctx, release, err := beginMediaSourceAuthorization(ctx)
 	if err != nil {
 		return indexedMediaSource{}, PlaybackMediaAuthorization{}, err
@@ -116,11 +163,12 @@ func (s *Store) readPlaybackMediaAuthorizationPrepared(ctx context.Context, prin
 			return indexedMediaSource{}, PlaybackMediaAuthorization{}, fmt.Errorf("%w: %w: prepared source binding changed", ErrUnavailable, ErrSourceChanged)
 		}
 	}
+	authority := PlaybackMediaAuthorization{Principal: fresh, Play: play}
 	// The admission hook is strictly memory-only and never enqueues. All
 	// authority SHARE locks and the final database-clock check still apply at
-	// the grant. The transaction ends before policy callbacks or filesystem work.
+	// the grant. Other policy callbacks and filesystem work remain outside.
 	if admission != nil {
-		if err := admission(snapshot); err != nil {
+		if err := admission(snapshot, authority); err != nil {
 			return indexedMediaSource{}, PlaybackMediaAuthorization{}, err
 		}
 	}
@@ -144,7 +192,7 @@ func (s *Store) readPlaybackMediaAuthorizationPrepared(ctx context.Context, prin
 	if err := s.sealPrimaryMediaReadSnapshot(ctx, &snapshot); err != nil {
 		return indexedMediaSource{}, PlaybackMediaAuthorization{}, err
 	}
-	return snapshot, PlaybackMediaAuthorization{Principal: fresh, Play: play}, nil
+	return snapshot, authority, nil
 }
 
 type playbackMediaClockRow struct {

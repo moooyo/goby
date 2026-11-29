@@ -29,7 +29,11 @@ was successfully released, and the original registration and permission remain
 valid. A legacy alias, a hard cache or cleanup failure, an expired or stale
 attempt, or a duplicate timeout does not create another receipt. A new prepared
 startup replaces the old attempt even if its canonical play and HLS registration
-are reused.
+are reused. An overlapping recovery negotiation superseded on the same canonical
+play returns `409 playback_negotiation_superseded` without a media URL; an
+ordinary negotiation ineligible for recovery retains its normal media response.
+A producer record from an obsolete or failed admission does not count as an
+attached producer for the replacement's startup.
 
 Use the supplied same-origin path exactly:
 
@@ -41,11 +45,13 @@ Send the usual authenticated `X-Emby-Authorization` device and token header, no
 query parameters, and an empty body. Do not copy credentials from the playlist.
 A grant is `200`, `Cache-Control: no-store`, and JSON `{"RetryAfterMs":1000}`.
 A request without a live, unused, matching receipt receives `404`; fresh
-authentication, policy, and resource checks may fail independently. The server
-checks canonical playback authority, current source, and Stop before atomically
-consuming a receipt. A claim does not start a producer, reserve a media slot,
-extend the media lease, or bypass subsequent authorization or admission. A Stop
-or revocation after a grant still fences the next actual media GET.
+authentication, policy, and resource checks may fail independently. After opening
+and closing the source, the server rechecks current credential, catalog,
+playback, and conversion authority in a short transaction with no file I/O. It
+consumes the receipt once under that authority and the current startup and Stop
+checks. A claim does not start a producer, reserve a media slot, extend the media
+lease, or bypass subsequent authorization or admission. A Stop or revocation
+after a grant still fences the next actual media GET.
 
 ## Player behavior
 
@@ -56,9 +62,11 @@ negotiate a second play session, mute to bypass autoplay policy, or change
 source position, quality, audio or subtitle selection. It preserves current
 pause intent and uses the existing finite-HLS position check to wait for the
 requested source time. WebKit's initial seek on the reselected resource can
-provide current data at the target without a separate `seeked` event. This case
-still requires a seekable target, a settled media clock, and current frame data.
-An autoplay rejection prompts for a click as usual.
+provide current data at the target without a separate `seeked` event. Readiness
+requires a settled media clock and current frame data. If WebKit's seekable
+ranges do not include the target after reselection, buffer coverage at that
+settled target can establish readiness; it does not authorize another seek. An autoplay
+rejection prompts for a click as usual.
 
 The automatic operation is bounded to six seconds from the first native error.
 A local Stop, exit, play replacement, seek during recovery, or authentication

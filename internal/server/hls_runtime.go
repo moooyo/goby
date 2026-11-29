@@ -134,6 +134,7 @@ type hlsRuntime struct {
 	byKey                    map[hlsKey]*hlsSession
 	byScope                  map[transcode.Scope]map[string]*hlsSession
 	startupNegotiations      atomic.Uint64
+	startupNegotiationFences map[transcode.Scope]*hlsStartupNegotiationFence // guarded by mu
 	closing                  bool
 	admissions               int
 	admissionGates           map[hlsAdmissionKey]*hlsAdmissionGate

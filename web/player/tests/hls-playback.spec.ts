@@ -294,6 +294,7 @@ type NativeClock = {
   seeking: boolean;
   ready: number;
   ranges: [number, number][];
+  buffered?: [number, number][];
   error?: number;
   blocked?: boolean;
 };
@@ -347,6 +348,8 @@ async function nativePositionFixture(page: Page, resumeAt = 0, dynamic = false, 
         if (opened === current) fire(this, ['durationchange', 'loadedmetadata', 'loadeddata', 'timeupdate']);
       });
     };
+    const timeRanges = (ranges: [number, number][]) => ({ length: ranges.length,
+      start: (index: number) => ranges[index][0], end: (index: number) => ranges[index][1] });
     const getters = {
       currentSrc: (state: NonNullable<typeof current>) => state.source,
       paused: (state: NonNullable<typeof current>) => state.clock.paused,
@@ -354,8 +357,8 @@ async function nativePositionFixture(page: Page, resumeAt = 0, dynamic = false, 
       error: (state: NonNullable<typeof current>) => state.clock.error ? { code: state.clock.error } : null,
       seeking: (state: NonNullable<typeof current>) => state.clock.seeking,
       currentTime: (state: NonNullable<typeof current>) => state.clock.time,
-      seekable: (state: NonNullable<typeof current>) => ({ length: state.clock.ranges.length,
-        start: (index: number) => state.clock.ranges[index][0], end: (index: number) => state.clock.ranges[index][1] }),
+      seekable: (state: NonNullable<typeof current>) => timeRanges(state.clock.ranges),
+      buffered: (state: NonNullable<typeof current>) => timeRanges(state.clock.buffered ?? []),
     };
     for (const [field, read] of Object.entries(getters)) {
       const descriptor = Object.getOwnPropertyDescriptor(media, field)!;
@@ -494,6 +497,27 @@ test('native startup recovery accepts current data after a WebKit initial seek w
   await nativeAmend(page, { ready: 2 }, ['loadeddata']);
   await expect.poll(() => nativeReports(request, negotiations[0].id)).toMatchObject([{ route: '/Sessions/Playing', PositionTicks: 12 * ticks }]);
   expect((await nativeObservation(page))?.plays).toEqual([12]);
+});
+
+for (const seekable of ['empty', 'short'] as const) test(`native startup recovery accepts a buffered resume with ${seekable} seekable`, async ({ page, request }) => {
+  const { negotiations } = await nativePositionFixture(page, 12, false, { startup: 'offered' });
+  await page.route(nativeStartupRoute, route => route.fulfill({ json: { RetryAfterMs: 1_000 } }));
+  await openNativeStartup(page);
+  await nativeStartupError(page);
+  await expect.poll(() => nativeSelections(page)).toHaveLength(2);
+  const { id } = negotiations[0];
+  await nativeAmend(page, { ready: 1, ranges: [[0, Infinity]] }, ['loadedmetadata']);
+  await expect.poll(async () => (await nativeObservation(page))?.seeks).toEqual([12]);
+  await nativeAmend(page, { ready: 2, ranges: seekable === 'short' ? [[0, 6]] : [], buffered: [[0, 6]] }, ['loadeddata']);
+  await nativeAmend(page, { seeking: false }, ['seeked']);
+  expect(await nativeReports(request, id)).toEqual([]);
+  expect((await nativeObservation(page))?.plays).toEqual([]);
+  await expect(nativeBuffered(page)).toBeVisible();
+  await nativeAmend(page, { buffered: [[12, 17.85]] }, ['progress']);
+  await expect.poll(() => nativeReports(request, id)).toMatchObject([{ route: '/Sessions/Playing', PositionTicks: 12 * ticks, IsPaused: false }]);
+  expect((await nativeObservation(page))?.plays).toEqual([12]);
+  expect(negotiations).toHaveLength(1);
+  expect(await nativeSelections(page)).toHaveLength(2);
 });
 
 for (const control of ['normal', 'late', 'metadata only', 'decode', 'missing', 'wrong-attempt', 'other-origin', 'dynamic', 'touch'] as const) {
