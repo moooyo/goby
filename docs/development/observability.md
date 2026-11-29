@@ -186,10 +186,23 @@ report these stages:
 An optional `job_id` may identify an allocated job whose insert did not commit;
 its presence does not establish that a durable row or encoder process exists.
 The failure classification carries no raw SQL, SQL arguments or error text.
-Only the existing `503` branches emit this additional diagnostic. Successful
-requests, `404`, `429`, and canceled waits do not emit it. Once an initial
-failure retires the HLS registration, retries of the old segment URL can still
-return `404`; this logging does not renegotiate, retry, or change authorization.
+Only `503` responses emit this additional HLS diagnostic. Successful
+requests, `404`, `429`, and canceled waits do not emit it. A hard startup
+failure can retire the HLS registration, after which the old URL returns `404`.
+
+When a file-video `hls1` GET or an unbound whole-producer MPEG-TS `hls2`
+media-playlist GET needs a new job, known pending cache accounting can delay
+admission by up to one second per admission. An unbound subtitle view that needs
+the same producer uses that admission too. Unknown accounting still fails
+closed. If the wait expires without accepting a job, the server rechecks current
+authority and retires the request and worker inputs before it returns `503` with
+`hls_unavailable`, `Retry-After: 1`, and `hls_cache_accounting` /
+`accounting_pending` for that request ID. The registration and its existing idle
+policy lease remain valid for a separately authorized retry. This does not
+guarantee a client will retry an initial playlist. With generated-window mode
+disabled, whole-producer file-video TS playlists publish the producer binding on
+each segment; a segment request cannot create a producer with or without that
+binding. The wait budget is not a bound on total HTTP or first-frame time.
 Use `request.completed` for duration and the registered route; it is still not
 commit evidence.
 

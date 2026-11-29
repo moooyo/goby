@@ -33,33 +33,31 @@ func hlsSubtitleExtractionWait(header http.Header) time.Duration {
 	return subtitleExtractionNativeWait
 }
 
-func (s *Server) serveGeneratedHLSSubtitle(w http.ResponseWriter, r *http.Request, session *hlsSession, input *os.File, slot int, sequence int64, view playback.HLSSubtitleView, producerIDs ...string) (delivered, subtitleOnlyFailure bool) {
+func (s *Server) serveGeneratedHLSSubtitle(w http.ResponseWriter, r *http.Request, session *hlsSession, input *os.File, slot int, sequence int64, view playback.HLSSubtitleView, producerIDs ...string) (delivered, subtitleOnlyFailure bool, admissionErr error) {
 	select {
 	case s.subtitleSlots <- struct{}{}:
 		defer func() { <-s.subtitleSlots }()
 	default:
 		w.Header().Set("Retry-After", "2")
 		apiError(w, r, http.StatusTooManyRequests, "subtitle_limit", "The server has reached its active subtitle request limit.")
-		return false, true
+		return false, true, nil
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
 	_, windows, delta, err := s.hls.subtitleMediaWindow(ctx, session, input, producerIDs...)
 	if err != nil {
-		s.logPlaybackFailure(ctx, "hls_subtitle_manifest", err)
-		s.hlsError(w, r, err)
-		return false, false
+		return false, false, err
 	}
 	principal := r.Context().Value(principalKey).(identity.Principal)
 	track, ok := transcode.HLSSubtitleTrackAt(session.key.plan, slot)
 	if !ok {
 		s.hlsError(w, r, transcode.ErrJobNotFound)
-		return false, false
+		return false, false, nil
 	}
 	window, exists := windows[sequence]
 	if sequence >= 0 && !exists {
 		s.hlsError(w, r, transcode.ErrJobNotFound)
-		return false, false
+		return false, false, nil
 	}
 	w.Header().Add("Vary", "Prefer")
 	content, err := s.readSubtitleContentFor(ctx, principal, session.key.scope.ItemID, session.key.scope.SourceID, track.StreamIndex, subtitle.FormatWebVTT, session, true, hlsSubtitleExtractionWait(r.Header))
@@ -72,13 +70,13 @@ func (s *Server) serveGeneratedHLSSubtitle(w http.ResponseWriter, r *http.Reques
 		}
 		// Body preparation cannot fail A/V startup. An actual authorization or
 		// source failure still follows the normal HLS error path.
-		return false, !permanentHLSError(err)
+		return false, !permanentHLSError(err), nil
 	}
 	document, err := subtitle.Parse(content.Data, subtitle.Format(content.Info.Codec))
 	if err != nil {
 		s.logPlaybackFailure(ctx, "subtitle_render", err)
 		s.subtitleError(w, r, err)
-		return false, true
+		return false, true, nil
 	}
 	var result subtitle.Result
 	if sequence < 0 {
@@ -89,14 +87,14 @@ func (s *Server) serveGeneratedHLSSubtitle(w http.ResponseWriter, r *http.Reques
 	if err != nil {
 		s.logPlaybackFailure(ctx, "subtitle_render", err)
 		s.subtitleError(w, r, err)
-		return false, true
+		return false, true, nil
 	}
 	if !s.revalidateGeneratedHLS(ctx, w, r, session) {
-		return false, false
+		return false, false, nil
 	}
 	if err := ctx.Err(); err != nil {
 		s.hlsError(w, r, err)
-		return false, false
+		return false, false, nil
 	}
 	writer, err := newIdleResponseWriter(w, ctx, mediaWriteIdle)
 	if err != nil {
@@ -112,7 +110,7 @@ func (s *Server) serveGeneratedHLSSubtitle(w http.ResponseWriter, r *http.Reques
 	if ctx.Err() != nil {
 		panic(http.ErrAbortHandler)
 	}
-	return writer.err == nil && (writer.status == http.StatusOK || writer.status == http.StatusPartialContent || writer.status == http.StatusNotModified), false
+	return writer.err == nil && (writer.status == http.StatusOK || writer.status == http.StatusPartialContent || writer.status == http.StatusNotModified), false, nil
 }
 
 type hlsClockJobs interface {

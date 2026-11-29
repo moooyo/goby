@@ -350,7 +350,11 @@ func (s *Server) hlsArtifact(audioOnly bool) http.HandlerFunc {
 			s.hlsError(w, r, err)
 			return
 		}
-		defer loan.close()
+		defer func() {
+			if loan != nil {
+				_ = loan.close()
+			}
+		}()
 		input := loan.file
 		ctx = loan.context(ctx)
 		if (source.Item.Type == "Audio") != audioOnly || !transcode.GeneratedHLS(session.key.plan) {
@@ -397,6 +401,14 @@ func (s *Server) hlsArtifact(audioOnly bool) http.HandlerFunc {
 			return
 		}
 		producerID := values["gobyhlsproducerid"]
+		waitAccounting := s.hls.waitsForWholeTSAccounting(r, session, audioOnly, values)
+		if waitAccounting && !strings.HasSuffix(name, ".m3u8") && !(allowedSubtitle && sequence == -1) {
+			// Whole TS playlists always publish a producer binding on their
+			// segments. Unbound requests cannot bootstrap that media or fail
+			// the shared initial playlist's policy lease.
+			s.hlsError(w, r, transcode.ErrJobNotFound)
+			return
+		}
 		if r.Method == http.MethodHead {
 			if err := s.hls.checkGeneratedWindowHead(work, session, name, producerID, values["gobyhlswindowgraphid"], start); err != nil {
 				s.hlsError(w, r, err)
@@ -425,7 +437,7 @@ func (s *Server) hlsArtifact(audioOnly bool) http.HandlerFunc {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		policyDelivered, subtitleOnlyFailure := false, false
+		policyDelivered, subtitleOnlyFailure, accountingHandled := false, false, false
 		if r.Method != http.MethodHead {
 			policyContext, release, policyErr := s.acquireMediaPolicy(work, r.Context().Value(principalKey).(identity.Principal), session.key.scope)
 			if policyErr != nil {
@@ -437,20 +449,38 @@ func (s *Server) hlsArtifact(audioOnly bool) http.HandlerFunc {
 			defer func() {
 				if work.Err() == nil && policyDelivered {
 					s.touchMediaPolicy(work, r.Context().Value(principalKey).(identity.Principal), session.key.scope)
-				} else if !subtitleOnlyFailure {
+				} else if !subtitleOnlyFailure && !accountingHandled {
 					s.failHLSMediaPolicy(work, session)
 				}
 			}()
 		}
+		handleAccounting := func(err error, stage string) bool {
+			if !s.writeHLSAccountingResult(w, r, work, session, loan, err, stage) {
+				return false
+			}
+			loan, accountingHandled = nil, true
+			return true
+		}
+		admissionCtx := work
+		if waitAccounting {
+			admissionCtx = transcode.WithCacheAccountingWait(work)
+		}
 		if allowedSubtitle {
 			if !subtitlePlaylist {
-				policyDelivered, subtitleOnlyFailure = s.serveGeneratedHLSSubtitle(w, r.WithContext(work), session, input, slot, sequence, view, producerID)
+				var admissionErr error
+				policyDelivered, subtitleOnlyFailure, admissionErr = s.serveGeneratedHLSSubtitle(w, r.WithContext(admissionCtx), session, input, slot, sequence, view, producerID)
+				if admissionErr != nil && !handleAccounting(admissionErr, "hls_subtitle_manifest") {
+					s.logPlaybackFailure(work, "hls_subtitle_manifest", admissionErr)
+					s.hlsError(w, r, admissionErr)
+				}
 				return
 			}
-			proof, err := s.hls.subtitleMediaWindowProof(work, session, input, producerID)
+			proof, err := s.hls.subtitleMediaWindowProof(admissionCtx, session, input, producerID)
 			if err != nil {
-				s.logPlaybackFailure(work, "hls_subtitle_manifest", err)
-				s.hlsError(w, r, err)
+				if !handleAccounting(err, "hls_subtitle_manifest") {
+					s.logPlaybackFailure(work, "hls_subtitle_manifest", err)
+					s.hlsError(w, r, err)
+				}
 				return
 			}
 			body, err := hlsSubtitleManifest(session, resource, token, start, slot, view, proof.list, proof.producerID)
@@ -471,11 +501,13 @@ func (s *Server) hlsArtifact(audioOnly bool) http.HandlerFunc {
 			return
 		}
 		if strings.HasSuffix(name, ".m3u8") {
-			body, err := s.hls.generatedPlaylistFromCurrentSource(work, session, input, playbackMediaInfo(source.Item), name, resource, token, start, producerID, values["gobyhlswindowgraphid"], view)
+			body, err := s.hls.generatedPlaylistFromCurrentSource(admissionCtx, session, input, playbackMediaInfo(source.Item), name, resource, token, start, producerID, values["gobyhlswindowgraphid"], view)
 			if err != nil {
-				s.failHLSMediaPolicy(work, session)
-				s.logPlaybackFailure(work, "hls_media_manifest", err)
-				s.hlsError(w, r, err)
+				if !handleAccounting(err, "hls_media_manifest") {
+					s.failHLSMediaPolicy(work, session)
+					s.logPlaybackFailure(work, "hls_media_manifest", err)
+					s.hlsError(w, r, err)
+				}
 				return
 			}
 			if !s.revalidateGeneratedHLS(work, w, r, session) {

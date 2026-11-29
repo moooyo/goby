@@ -31,17 +31,19 @@ func closePrimaryMediaSource(file *os.File, read *library.MediaSourceReadIO) err
 // The consuming GET/HEAD path records its first descriptor-close failure before
 // the outer HTTP loan can observe ErrClosed. The operation's unknown state is
 // sticky, so a later duplicate Close cannot discard this exact resource owner.
-func closeHLSConsumedSource(ctx context.Context, file *os.File) {
+func closeHLSConsumedSource(ctx context.Context, file *os.File) error {
 	if file == nil {
-		return
+		return nil
 	}
 	err := file.Close()
 	if err == nil {
-		return
+		return nil
 	}
+	err = media.SourceReadRetirementError(err, file)
 	if read := library.MediaSourceReadIOFromContext(ctx); read != nil {
-		_ = read.MarkUnknown(media.SourceReadRetirementError(err, file))
+		_ = read.MarkUnknown(err)
 	}
+	return err
 }
 
 // prepareTranscodeSourceRead resolves an actual registered principal and fresh

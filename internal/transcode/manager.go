@@ -75,6 +75,8 @@ type Options struct {
 	// SourceRead prepares a catalog-issued route before the input enters the
 	// queue. Preparation follows the first context; retained source ownership
 	// follows the manager-owned job context, independently of the HTTP request.
+	// A cache-accounting wait can prepare a fresh lifetime against the same
+	// held input before admission. A successful call owns a separate route.
 	// The callback runs outside manager locks and must not classify Spec paths.
 	SourceRead func(context.Context, context.Context, Spec, *os.File) (SourceReadLifetime, error)
 	// ValidateHardware rechecks the captured device against the process's
@@ -165,6 +167,8 @@ type Manager struct {
 	bytes                 int64
 	unaccountedJobs       int
 	pendingAccountingJobs int
+	accountingChanged     chan struct{}
+	accountingSettledAt   time.Time
 	maintenanceCursor     string
 	readers               int
 	bufferWaiters         int
@@ -363,7 +367,9 @@ func (m *Manager) ensureInputs(ctx context.Context, spec Spec, inputs StreamInpu
 			unlock()
 		}
 		if !owned {
-			resultErr = errors.Join(resultErr, closeSourceReadInputs(inputs, sourceRead))
+			if cleanupErr := closeSourceReadInputs(inputs, sourceRead); cleanupErr != nil {
+				resultErr = errors.Join(resultErr, cleanupErr)
+			}
 			if sourceCancel != nil {
 				sourceCancel()
 			}
@@ -412,27 +418,68 @@ func (m *Manager) ensureInputs(ctx context.Context, spec Spec, inputs StreamInpu
 		if input == nil {
 			return Record{}, ErrInvalidInput
 		}
-		_, err := validateSourceInput(input, spec.Plan)
-		if err != nil {
+		if _, err := validateSourceInput(input, spec.Plan); err != nil {
 			diagnostics.CapturePlaybackFailure(ctx, diagnostics.PlaybackFailure{Stage: "hls_segment_input", ErrorClass: "invalid_input"})
 			return Record{}, ErrInvalidInput
 		}
 		jobCtx, cancel := context.WithCancel(m.ctx)
 		sourceCancel = cancel
-		if spec.Plan.SourceMode != "stream" && m.options.SourceRead != nil {
-			sourceRead, err = m.options.SourceRead(ctx, jobCtx, spec, input)
+		prepareSource := func() (SourceReadLifetime, error) {
+			if spec.Plan.SourceMode == "stream" || m.options.SourceRead == nil {
+				return nil, nil
+			}
+			read, err := m.options.SourceRead(ctx, jobCtx, spec, input)
+			if err == nil && read == nil {
+				err = ErrInvalidScope
+			}
+			return read, err
+		}
+		read, err := prepareSource()
+		sourceRead = read
+		if err != nil {
+			return Record{}, err
+		}
+		waitForAccounting := CacheAccountingWaitEnabled(ctx, spec.Plan)
+		var budget context.Context
+		var cancelWait context.CancelFunc
+		defer func() {
+			if cancelWait != nil {
+				cancelWait()
+			}
+		}()
+		recheckAfterAccounting := func(change <-chan struct{}) error {
+			if budget == nil {
+				budget, cancelWait = context.WithTimeout(ctx, cacheAccountingWaitBudget)
+			}
+			if err := m.waitForCacheAccounting(ctx, budget, spec, change); err != nil {
+				return err
+			}
+			// Renew source authority against the same held descriptor. Keep
+			// its old owner until a replacement is ready, so a failed reopen
+			// cannot leave descriptor cleanup without a retirement authority.
+			fresh, err := prepareSource()
 			if err != nil {
-				return Record{}, err
+				if fresh != nil {
+					err = errors.Join(err, fresh.Close())
+				}
+				return err
 			}
-			if sourceRead == nil {
-				return Record{}, ErrInvalidScope
+			stale := sourceRead
+			sourceRead = fresh
+			if stale != nil {
+				return stale.Close()
 			}
+			return nil
 		}
 	retryAdmission:
 		if err := ctx.Err(); err != nil {
 			return Record{}, err
 		}
 		lock()
+		if err := ctx.Err(); err != nil {
+			unlock()
+			return Record{}, err
+		}
 		if m.closing {
 			unlock()
 			return Record{}, ErrManagerClosed
@@ -470,6 +517,7 @@ func (m *Manager) ensureInputs(ctx context.Context, spec Spec, inputs StreamInpu
 			}
 			lock()
 			record = existing.record
+			var err error
 			switch {
 			case m.closing:
 				err = ErrManagerClosed
@@ -487,11 +535,15 @@ func (m *Manager) ensureInputs(ctx context.Context, spec Spec, inputs StreamInpu
 			unlock()
 			return record, err
 		}
-		if m.unaccountedJobs != 0 || m.pendingAccountingJobs != 0 {
-			unknown := m.unaccountedJobs != 0
+		if change, err := m.accountingAdmissionLocked(ctx, waitForAccounting); err != nil || change != nil {
 			unlock()
-			captureCacheAccountingFailure(ctx, unknown)
-			return Record{}, ErrOutputUnavailable
+			if err != nil {
+				return Record{}, err
+			}
+			if err := recheckAfterAccounting(change); err != nil {
+				return Record{}, err
+			}
+			goto retryAdmission
 		}
 		if !m.admissionAvailableLocked(spec.Scope) {
 			workAvailable := m.workAdmissionAvailableLocked(spec.Scope)
@@ -499,9 +551,15 @@ func (m *Manager) ensureInputs(ctx context.Context, spec Spec, inputs StreamInpu
 			if !workAvailable {
 				return Record{}, ErrBusy
 			}
-			reclaimed, err := m.reclaimForAdmission(ctx, spec)
+			reclaimed, change, err := m.reclaimForAdmission(ctx, spec, waitForAccounting)
 			if err != nil {
 				return Record{}, err
+			}
+			if change != nil {
+				if err := recheckAfterAccounting(change); err != nil {
+					return Record{}, err
+				}
+				goto retryAdmission
 			}
 			if reclaimed {
 				goto retryAdmission
@@ -534,6 +592,10 @@ func (m *Manager) ensureInputs(ctx context.Context, spec Spec, inputs StreamInpu
 			input: input, bitmap: inputs.Bitmap, sourceRead: sourceRead, ctx: jobCtx, cancel: cancel, created: make(chan struct{}), launch: make(chan struct{}), done: make(chan struct{}), changed: make(chan struct{}),
 			bufferThrottle: newPlaybackBufferController(spec.Plan, bufferAdmission)}
 		lock()
+		if err := ctx.Err(); err != nil {
+			unlock()
+			return Record{}, err
+		}
 		if m.closing {
 			unlock()
 			return Record{}, ErrManagerClosed
@@ -553,11 +615,15 @@ func (m *Manager) ensureInputs(ctx context.Context, spec Spec, inputs StreamInpu
 			unlock()
 			goto retryAdmission
 		}
-		if m.unaccountedJobs != 0 || m.pendingAccountingJobs != 0 {
-			unknown := m.unaccountedJobs != 0
+		if change, err := m.accountingAdmissionLocked(ctx, waitForAccounting); err != nil || change != nil {
 			unlock()
-			captureCacheAccountingFailure(ctx, unknown)
-			return Record{}, ErrOutputUnavailable
+			if err != nil {
+				return Record{}, err
+			}
+			if err := recheckAfterAccounting(change); err != nil {
+				return Record{}, err
+			}
+			goto retryAdmission
 		}
 		if !m.admissionAvailableLocked(spec.Scope) {
 			workAvailable := m.workAdmissionAvailableLocked(spec.Scope)
@@ -565,9 +631,15 @@ func (m *Manager) ensureInputs(ctx context.Context, spec Spec, inputs StreamInpu
 			if !workAvailable {
 				return Record{}, ErrBusy
 			}
-			reclaimed, err := m.reclaimForAdmission(ctx, spec)
+			reclaimed, change, err := m.reclaimForAdmission(ctx, spec, waitForAccounting)
 			if err != nil {
 				return Record{}, err
+			}
+			if change != nil {
+				if err := recheckAfterAccounting(change); err != nil {
+					return Record{}, err
+				}
+				goto retryAdmission
 			}
 			if reclaimed {
 				goto retryAdmission
@@ -641,7 +713,7 @@ func (m *Manager) admitPlaybackLocked(ctx context.Context, spec Spec) (context.C
 	returned := false
 	defer func() {
 		if !returned {
-			m.cacheFailed = true
+			m.markCacheFailedLocked()
 		}
 	}()
 	admitted, release, err := m.options.PlaybackAdmission(ctx, spec)
@@ -659,7 +731,7 @@ func (m *Manager) playbackStoppedLocked(spec Spec) bool {
 	returned := false
 	defer func() {
 		if !returned {
-			m.cacheFailed = true
+			m.markCacheFailedLocked()
 		}
 	}()
 	stopped := m.options.PlaybackStopped(spec)
@@ -673,7 +745,7 @@ func (m *Manager) releasePlaybackAdmission(release func()) {
 	returned := false
 	defer func() {
 		if !returned {
-			m.cacheFailed = true
+			m.markCacheFailedLocked()
 		}
 	}()
 	release()
@@ -720,43 +792,45 @@ func (m *Manager) workAdmissionAvailableLocked(scope Scope) bool {
 // is the remaining admission constraint. Finished includes process reaping,
 // input closure, and the final persistence attempt. Invalidated history is
 // preferred over reusable output, then the least recently accessed job wins.
-func (m *Manager) reclaimForAdmission(ctx context.Context, spec Spec) (bool, error) {
+// A pending change channel is returned to the caller, which can wait only
+// after this function has released its filesystem and job locks.
+func (m *Manager) reclaimForAdmission(ctx context.Context, spec Spec, waitForAccounting bool) (bool, <-chan struct{}, error) {
 	if err := ctx.Err(); err != nil {
-		return false, err
+		return false, nil, err
 	}
 	m.filesMu.RLock()
 	defer m.filesMu.RUnlock()
 	m.mu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			m.mu.Unlock()
+		}
+	}()
 	if err := ctx.Err(); err != nil {
-		m.mu.Unlock()
-		return false, err
+		return false, nil, err
 	}
 	if m.closing {
-		m.mu.Unlock()
-		return false, ErrManagerClosed
+		return false, nil, ErrManagerClosed
 	}
 	if m.cacheFailed {
-		m.mu.Unlock()
 		diagnostics.CapturePlaybackFailure(ctx, diagnostics.PlaybackFailure{Stage: "hls_cache_health", ErrorClass: "cache_unavailable"})
-		return false, ErrOutputUnavailable
+		return false, nil, ErrOutputUnavailable
+	}
+	if m.playbackStoppedLocked(spec) {
+		return false, nil, ErrJobCancelled
 	}
 	if existing := m.bySpec[spec]; existing != nil && existing.stopCode == "" {
-		m.mu.Unlock()
-		return true, nil
+		return true, nil, nil
 	}
-	if m.unaccountedJobs != 0 || m.pendingAccountingJobs != 0 {
-		unknown := m.unaccountedJobs != 0
-		m.mu.Unlock()
-		captureCacheAccountingFailure(ctx, unknown)
-		return false, ErrOutputUnavailable
+	if change, err := m.accountingAdmissionLocked(ctx, waitForAccounting); err != nil || change != nil {
+		return false, change, err
 	}
 	if !m.workAdmissionAvailableLocked(spec.Scope) {
-		m.mu.Unlock()
-		return false, nil
+		return false, nil, nil
 	}
 	if len(m.jobs) < m.options.MaxRetainedJobs {
-		m.mu.Unlock()
-		return true, nil
+		return true, nil, nil
 	}
 	var victim *managedJob
 	for _, j := range m.jobs {
@@ -771,9 +845,9 @@ func (m *Manager) reclaimForAdmission(ctx context.Context, spec Spec) (bool, err
 		}
 	}
 	if victim == nil {
-		m.mu.Unlock()
-		return false, nil
+		return false, nil, nil
 	}
+	locked = false
 	m.mu.Unlock()
 	// A scan may still own this job's filesystem state. Waiting without mu
 	// lets other jobs open output, finish and release their execution slots.
@@ -782,34 +856,36 @@ func (m *Manager) reclaimForAdmission(ctx context.Context, spec Spec) (bool, err
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := ctx.Err(); err != nil {
-		return false, err
+		return false, nil, err
 	}
 	if m.closing {
-		return false, ErrManagerClosed
+		return false, nil, ErrManagerClosed
 	}
 	if m.cacheFailed {
 		diagnostics.CapturePlaybackFailure(ctx, diagnostics.PlaybackFailure{Stage: "hls_cache_health", ErrorClass: "cache_unavailable"})
-		return false, ErrOutputUnavailable
+		return false, nil, ErrOutputUnavailable
+	}
+	if m.playbackStoppedLocked(spec) {
+		return false, nil, ErrJobCancelled
 	}
 	if existing := m.bySpec[spec]; existing != nil && existing.stopCode == "" {
-		return true, nil
+		return true, nil, nil
 	}
-	if m.unaccountedJobs != 0 || m.pendingAccountingJobs != 0 {
-		captureCacheAccountingFailure(ctx, m.unaccountedJobs != 0)
-		return false, ErrOutputUnavailable
+	if change, err := m.accountingAdmissionLocked(ctx, waitForAccounting); err != nil || change != nil {
+		return false, change, err
 	}
 	if !m.workAdmissionAvailableLocked(spec.Scope) {
-		return false, nil
+		return false, nil, nil
 	}
 	if len(m.jobs) < m.options.MaxRetainedJobs || m.jobs[victim.record.ID] != victim {
-		return true, nil
+		return true, nil, nil
 	}
 	reclaimed := m.reclaimLocked(victim, true)
 	if m.cacheFailed {
 		diagnostics.CapturePlaybackFailure(ctx, diagnostics.PlaybackFailure{Stage: "hls_cache_health", ErrorClass: "cache_unavailable"})
-		return false, ErrOutputUnavailable
+		return false, nil, ErrOutputUnavailable
 	}
-	return reclaimed, nil
+	return reclaimed, nil, nil
 }
 
 // Health reports whether the engine can accept work, independently of temporary
@@ -1371,7 +1447,7 @@ func (m *Manager) schedule() {
 		if j.completion == nil || j.completion.pool != m.completions || j.finalizationQueued {
 			// A production admission never manufactures a missing reservation at
 			// launch. Preserve this record and fence the inconsistent owner.
-			m.cacheFailed = true
+			m.markCacheFailedLocked()
 			m.stopLocked(j, "cache_unavailable")
 			remaining = append(remaining, j)
 			continue
@@ -1803,7 +1879,7 @@ func (m *Manager) reclaimLocked(j *managedJob, force bool) bool {
 			// Unsafe content remains untouched. The manager stops admitting work
 			// until the owner resolves it and explicitly restarts the service.
 			j.stopCode = "cache_unavailable"
-			m.cacheFailed = true
+			m.markCacheFailedLocked()
 			for _, affected := range m.jobs {
 				m.notifyLocked(affected)
 			}
@@ -1835,6 +1911,7 @@ func (m *Manager) markAccountingUnknownLocked(j *managedJob) {
 	if !j.accountingUnknown {
 		j.accountingUnknown = true
 		m.unaccountedJobs++
+		m.notifyAccountingChangedLocked()
 	}
 }
 
@@ -1857,6 +1934,10 @@ func (m *Manager) setAccountingPendingLocked(j *managedJob, pending bool) {
 		m.pendingAccountingJobs++
 	} else {
 		m.pendingAccountingJobs--
+		if m.pendingAccountingJobs == 0 {
+			m.accountingSettledAt = time.Now()
+			m.notifyAccountingChangedLocked()
+		}
 		m.signal()
 	}
 }
@@ -1869,6 +1950,7 @@ func (m *Manager) Close(ctx context.Context) error {
 	m.mu.Lock()
 	if !m.closing {
 		m.closing = true
+		m.notifyAccountingChangedLocked()
 		m.completions.close()
 		for _, j := range m.jobs {
 			if !j.finished {

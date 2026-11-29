@@ -134,9 +134,9 @@ func TestManagerAdmissionRechecksCancellationAfterJobLockWait(t *testing.T) {
 	defer cancel()
 	result := make(chan error, 1)
 	go func() {
-		reclaimed, err := m.reclaimForAdmission(ctx, managerTestSpec(2))
-		if reclaimed {
-			err = errors.New("cancelled admission reclaimed healthy history")
+		reclaimed, change, err := m.reclaimForAdmission(ctx, managerTestSpec(2), false)
+		if reclaimed || change != nil {
+			err = errors.New("cancelled admission reclaimed healthy history or waited")
 		}
 		result <- err
 	}()

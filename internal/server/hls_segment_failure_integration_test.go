@@ -43,15 +43,21 @@ func (l *hlsSegmentFailureLog) String() string {
 // the existing fixture's source, account, PostgreSQL and HLS ownership.
 type hlsSegmentFailureJobs struct {
 	hlsJobs
-	attempts atomic.Int32
-	fail     diagnostics.PlaybackFailure
-	err      error
+	attempts        atomic.Int32
+	beforeFailure   func()
+	accountingOptIn atomic.Bool
+	fail            diagnostics.PlaybackFailure
+	err             error
 }
 
 func (jobs *hlsSegmentFailureJobs) Ensure(ctx context.Context, spec transcode.Spec, source *os.File) (transcode.Record, error) {
 	if jobs.attempts.Add(1) == 1 {
+		jobs.accountingOptIn.Store(transcode.CacheAccountingWaitEnabled(ctx, spec.Plan))
 		if err := source.Close(); err != nil {
 			return transcode.Record{}, err
+		}
+		if jobs.beforeFailure != nil {
+			jobs.beforeFailure()
 		}
 		diagnostics.CapturePlaybackFailure(ctx, jobs.fail)
 		return transcode.Record{ID: jobs.fail.JobID}, jobs.err
@@ -65,6 +71,14 @@ func (jobs *hlsSegmentFailureJobs) Health() transcode.Health {
 
 func (jobs *hlsSegmentFailureJobs) CancelPlayback(authID, playID string) {
 	jobs.hlsJobs.(interface{ CancelPlayback(string, string) }).CancelPlayback(authID, playID)
+}
+
+func (jobs *hlsSegmentFailureJobs) CancelFileHLSPlayback(authID, playID string) {
+	jobs.hlsJobs.(interface{ CancelFileHLSPlayback(string, string) }).CancelFileHLSPlayback(authID, playID)
+}
+
+func (jobs *hlsSegmentFailureJobs) HLSClock(ctx context.Context, scope transcode.Scope, id string, variant int) (transcode.HLSMuxClock, error) {
+	return jobs.hlsJobs.(hlsClockJobs).HLSClock(ctx, scope, id, variant)
 }
 
 func TestHTTPHLSSegmentFailureDiagnostics(t *testing.T) {

@@ -218,9 +218,11 @@ func (h *hlsRuntime) runAdmission(session *hlsSession, pending *hlsAdmission, ga
 	defer pending.playbackReference.release()
 	defer pending.stopSession()
 	defer pending.cancel()
-	consumed := false
+	consumed, inputClosed := false, false
 	defer func() {
-		h.closeAdmissionInput(pending, input, consumed)
+		if !inputClosed {
+			_ = h.closeAdmissionInput(pending, input, consumed)
+		}
 	}()
 	acquired := false
 	select {
@@ -245,6 +247,18 @@ func (h *hlsRuntime) runAdmission(session *hlsSession, pending *hlsAdmission, ga
 		} else {
 			record, err = h.manager.Ensure(work, pending.spec, input)
 		}
+		if err == transcode.ErrCacheAccountingWaitTimeout {
+			// Prove the worker's input and fork retired before publishing a
+			// retryable result. Keep the admission gate until publication, and
+			// do not cancel pending.ctx (which the waiters also observe) early.
+			inputClosed = true
+			if closeErr := h.closeAdmissionInput(pending, input, consumed); closeErr != nil {
+				err = errors.Join(err, closeErr)
+			} else if record.ID != "" {
+				err = transcode.ErrOutputUnavailable
+			}
+			pending.playbackReference.release()
+		}
 		captureHLSSegmentFailure(work, "hls_producer_admission", err, record.ID)
 	}
 	// A committed report can arrive while Ensure waits for authority or queue
@@ -252,10 +266,14 @@ func (h *hlsRuntime) runAdmission(session *hlsSession, pending *hlsAdmission, ga
 	h.syncPlaybackBufferDemand(session)
 	session.mu.Lock()
 	current := session.admission == pending && !session.closed && session.ctx.Err() == nil && pending.ctx.Err() == nil
-	if session.closed || session.ctx.Err() != nil {
+	switch {
+	case session.closed || session.ctx.Err() != nil:
 		err = transcode.ErrJobNotFound
-	}
-	if !current && !session.closed && session.ctx.Err() == nil {
+	case !current && session.admissionRevision != pending.revision &&
+		(err == transcode.ErrCacheAccountingWaitTimeout || err == context.Canceled) &&
+		transcode.CacheAccountingWaitEnabled(pending.request, pending.spec.Plan):
+		err = errHLSAccountingSuperseded
+	case !current:
 		err = pending.ctx.Err()
 		if err == nil {
 			err = transcode.ErrJobNotFound
@@ -317,11 +335,21 @@ func captureHLSSegmentAdmission(ctx context.Context, failure diagnostics.Playbac
 }
 
 // admissionResult is read only after done publishes the worker's outcome.
-func (pending *hlsAdmission) admissionResult(observation *diagnostics.PlaybackFailure) (transcode.Record, error) {
+func (pending *hlsAdmission) admissionResult(ctx context.Context, session *hlsSession, observation *diagnostics.PlaybackFailure) (transcode.Record, error) {
+	err := pending.err
+	if err == transcode.ErrCacheAccountingWaitTimeout {
+		// Carry the exact revision to HTTP cleanup, which can race a later
+		// seek or reauthorization even after this first check succeeds.
+		timeout := hlsAccountingTimeout{revision: pending.revision}
+		if err := timeout.checkSession(ctx, session); err != nil {
+			return transcode.Record{}, err
+		}
+		err = timeout
+	}
 	if observation != nil {
 		*observation = pending.failure
 	}
-	return pending.record, pending.err
+	return pending.record, err
 }
 
 func waitHLSAdmission(ctx context.Context, session *hlsSession, pending *hlsAdmission) (transcode.Record, error) {
@@ -334,7 +362,7 @@ func waitHLSAdmissionObserved(ctx context.Context, session *hlsSession, pending 
 	}
 	select {
 	case <-pending.done:
-		return pending.admissionResult(observation)
+		return pending.admissionResult(ctx, session, observation)
 	case <-ctx.Done():
 		return transcode.Record{}, ctx.Err()
 	case <-session.ctx.Done():
@@ -344,10 +372,18 @@ func waitHLSAdmissionObserved(ctx context.Context, session *hlsSession, pending 
 		// that completed result over the cleanup cancellation when both fire.
 		select {
 		case <-pending.done:
-			return pending.admissionResult(observation)
+			return pending.admissionResult(ctx, session, observation)
 		default:
 			if session.ctx.Err() != nil {
 				return transcode.Record{}, transcode.ErrJobNotFound
+			}
+			// A committed seek or pause can cancel a wait-enabled worker
+			// before it publishes a result. The obsolete request cannot
+			// roll back the media lease for the new demand.
+			if transcode.CacheAccountingWaitEnabled(pending.request, pending.spec.Plan) {
+				if err := (hlsAccountingTimeout{revision: pending.revision}).checkSession(ctx, session); err != nil {
+					return transcode.Record{}, err
+				}
 			}
 			return transcode.Record{}, pending.ctx.Err()
 		}

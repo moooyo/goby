@@ -266,7 +266,11 @@ func (s *Server) hlsPlaylist(audioOnly, master bool) http.HandlerFunc {
 			s.hlsError(w, r, err)
 			return
 		}
-		defer loan.close()
+		defer func() {
+			if loan != nil {
+				_ = loan.close()
+			}
+		}()
 		file := loan.file
 		ctx = loan.context(ctx)
 		view, err := hlsSubtitleRequestView(values, session)
@@ -326,7 +330,15 @@ func (s *Server) hlsPlaylist(audioOnly, master bool) http.HandlerFunc {
 					defer release()
 					ctx = policyContext
 				}
-				body, err = s.hls.generatedPlaylistFromCurrentSource(ctx, session, file, playbackMediaInfo(source.Item), transcode.HLSPlaylistName(0, session.key.plan.HLS.RenditionCount), resource, token, start, values["gobyhlsproducerid"], values["gobyhlswindowgraphid"], view)
+				playlistCtx := ctx
+				if s.hls.waitsForWholeTSAccounting(r, session, audioOnly, values) {
+					playlistCtx = transcode.WithCacheAccountingWait(ctx)
+				}
+				body, err = s.hls.generatedPlaylistFromCurrentSource(playlistCtx, session, file, playbackMediaInfo(source.Item), transcode.HLSPlaylistName(0, session.key.plan.HLS.RenditionCount), resource, token, start, values["gobyhlsproducerid"], values["gobyhlswindowgraphid"], view)
+				if s.writeHLSAccountingResult(w, r, ctx, session, loan, err, "hls_media_manifest") {
+					loan = nil
+					return
+				}
 				if err != nil && r.Method != http.MethodHead {
 					s.failHLSMediaPolicy(ctx, session)
 				}
@@ -406,7 +418,11 @@ func (s *Server) hlsSegment(audioOnly bool) http.HandlerFunc {
 			s.writeHLSError(w, r, err, "hls_segment_source", failure)
 			return
 		}
-		defer loan.close()
+		defer func() {
+			if loan != nil {
+				_ = loan.close()
+			}
+		}()
 		file := loan.file
 		ctx = loan.context(ctx)
 		if (source.Item.Type == "Audio") != audioOnly {
@@ -425,13 +441,22 @@ func (s *Server) hlsSegment(audioOnly bool) http.HandlerFunc {
 		work, cancel := context.WithTimeout(ctx, 45*time.Second)
 		stopSession := context.AfterFunc(session.ctx, cancel)
 		defer func() { stopSession(); cancel() }()
+		waitAccounting := r.Method == http.MethodGet && !audioOnly && !transcode.GeneratedHLS(session.key.plan)
 		var handle *transcode.ReadHandle
 		if r.Method == http.MethodHead {
 			handle, err = s.hls.segmentHeader(work, session, file, int(number))
 		} else {
-			handle, err = s.hls.segment(diagnostics.WithPlaybackFailureCapture(work, &failure), session, file, int(number))
+			segmentCtx := diagnostics.WithPlaybackFailureCapture(work, &failure)
+			if waitAccounting {
+				segmentCtx = transcode.WithCacheAccountingWait(segmentCtx)
+			}
+			handle, err = s.hls.segment(segmentCtx, session, file, int(number))
 		}
 		if err != nil {
+			if s.writeHLSAccountingResult(w, r, work, session, loan, err, "hls_segment_read") {
+				loan = nil
+				return
+			}
 			if r.Method != http.MethodHead {
 				s.failHLSMediaPolicy(work, session)
 			}

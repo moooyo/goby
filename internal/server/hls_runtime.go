@@ -668,8 +668,14 @@ func (h *hlsRuntime) timeline(ctx context.Context, session *hlsSession, input *o
 // segment consumes input in every case. Nearby sequential requests wait for an
 // existing producer; distant seeks start an immutable revision at the requested
 // source boundary. Earlier published files may remain reusable until eviction.
-func (h *hlsRuntime) segment(ctx context.Context, session *hlsSession, input *os.File, number int) (*transcode.ReadHandle, error) {
-	defer closeHLSConsumedSource(ctx, input)
+func (h *hlsRuntime) segment(ctx context.Context, session *hlsSession, input *os.File, number int) (_ *transcode.ReadHandle, resultErr error) {
+	defer func() {
+		if err := closeHLSConsumedSource(ctx, input); err != nil {
+			if _, clean := resultErr.(hlsAccountingTimeout); clean || resultErr == errHLSAccountingSuperseded {
+				resultErr = errors.Join(transcode.ErrOutputUnavailable, err)
+			}
+		}
+	}()
 	timeline, err := h.timeline(ctx, session, input)
 	if err != nil {
 		captureHLSSegmentFailure(ctx, "hls_segment_timeline", err, "")

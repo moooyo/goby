@@ -9,8 +9,10 @@ import (
 )
 
 // SourceReadLifetime is an opaque catalog-issued input lifetime. The manager
-// retains it while an accepted input is idle and closes it only after its last
-// source descriptor. Context binds the actual readers to the shared I/O budget.
+// retains it while an accepted input is idle and closes it after its last
+// source descriptor. Before accepting a job, an unused route may be retired
+// and prepared again without releasing the held input. Context binds actual
+// readers to the shared I/O budget.
 type SourceReadLifetime interface {
 	Context(context.Context) context.Context
 	Close() error

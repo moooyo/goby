@@ -264,7 +264,7 @@ func TestManagerRetentionPressureReservesSlotWhileRemovingFiles(t *testing.T) {
 	t.Cleanup(release)
 	result := make(chan error, 1)
 	go func() {
-		reclaimed, err := m.reclaimForAdmission(context.Background(), managerTestSpec(2))
+		reclaimed, _, err := m.reclaimForAdmission(context.Background(), managerTestSpec(2), false)
 		if err == nil && !reclaimed {
 			err = errors.New("retention pressure did not reclaim the terminal job")
 		}
@@ -598,7 +598,7 @@ func TestManagerRetentionPressureCancellationPreservesHealthyHistory(t *testing.
 	}
 	results := make(chan result, 1)
 	go func() {
-		reclaimed, err := m.reclaimForAdmission(ctx, managerTestSpec(2))
+		reclaimed, _, err := m.reclaimForAdmission(ctx, managerTestSpec(2), false)
 		results <- result{reclaimed: reclaimed, err: err}
 	}()
 	managerAccessWait(t, ctx.checked, "the uncancelled snapshot before the filesystem barrier")

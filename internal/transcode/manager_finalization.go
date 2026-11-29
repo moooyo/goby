@@ -266,7 +266,7 @@ func (m *Manager) quarantineJobFinalization(j *managedJob, _ error) {
 	func() {
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		m.cacheFailed = true
+		m.markCacheFailedLocked()
 		if !errors.Is(m.closeErr, ErrCacheUnsafe) {
 			m.closeErr = errors.Join(m.closeErr, ErrCacheUnsafe)
 		}

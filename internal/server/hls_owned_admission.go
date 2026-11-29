@@ -83,7 +83,7 @@ func (pending *hlsAdmission) installPlaybackInput(input *playbackOwnedInput, wor
 	}
 }
 
-func (h *hlsRuntime) closeAdmissionInput(pending *hlsAdmission, file *os.File, consumed bool) {
+func (h *hlsRuntime) closeAdmissionInput(pending *hlsAdmission, file *os.File, consumed bool) error {
 	var err error
 	if pending.playbackInput != nil {
 		err = h.closePlaybackInput(pending.playbackInput)
@@ -95,8 +95,11 @@ func (h *hlsRuntime) closeAdmissionInput(pending *hlsAdmission, file *os.File, c
 			err = media.SourceReadRetirementError(err, file)
 			_ = pending.sourceRead.MarkUnknown(err)
 		}
-		_ = pending.sourceRead.Close()
+		if closeErr := pending.sourceRead.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
 	}
+	return err
 }
 
 // ensureGeneratedWindowInput duplicates the borrowed proof source under the
