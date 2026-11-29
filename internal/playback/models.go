@@ -24,7 +24,7 @@ type Request struct {
 	AutoOpenLiveStream             *bool          `json:"AutoOpenLiveStream,omitempty"`
 	CurrentPlaySessionID           string         `json:"CurrentPlaySessionId,omitempty"`
 
-	nativeHLSExternalText bool // Set only on the server-derived finite HLS candidate.
+	hlsExternalText bool // Set only on the server-derived finite HLS candidate.
 }
 
 // PlaybackInfoRequest retains the official schema name for Request.

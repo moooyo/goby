@@ -40,9 +40,9 @@ func hlsStartupHTTPNegotiation(t *testing.T, h *hlsHTTPFixture, optedIn bool, st
 	var negotiated struct {
 		PlayID       string `json:"PlaySessionId"`
 		MediaSources []struct {
-			Master   string                        `json:"TranscodingUrl"`
-			External *nativeHLSExternalTextViewDTO `json:"GobyNativeHLSExternalText"`
-			Recovery *hlsStartupRecoveryDTO        `json:"GobyNativeHLSStartupRecovery"`
+			Master   string                  `json:"TranscodingUrl"`
+			External *hlsExternalTextViewDTO `json:"GobyNativeHLSExternalText"`
+			Recovery *hlsStartupRecoveryDTO  `json:"GobyNativeHLSStartupRecovery"`
 		}
 	}
 	if err := json.Unmarshal(response.body, &negotiated); err != nil || negotiated.PlayID == "" || len(negotiated.MediaSources) != 1 {

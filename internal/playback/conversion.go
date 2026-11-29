@@ -49,8 +49,8 @@ type ConversionDecision struct {
 	Method       string
 	Reasons      []Reason
 	SubtitleView HLSSubtitleView
-	// NativeExternalText is a presentation grant, not an encoder input.
-	NativeExternalText NativeHLSExternalText
+	// ExternalText is a presentation grant, not an encoder input.
+	ExternalText HLSExternalText
 	// Only PlanAudioConversion selects across delivery protocols. Older HLS
 	// entry points leave these fields empty rather than implying index zero.
 	SelectedProtocol     string
@@ -345,7 +345,7 @@ func conversionCandidate(source Source, request Request, limits ConversionLimits
 	plan.Container = hlsProfileContainer(profile, kind)
 	switch plan.Container {
 	case "ts":
-		if request.nativeHLSExternalText && !streamingInput && kind == DlnaProfileTypeVideo {
+		if request.hlsExternalText && !streamingInput && kind == DlnaProfileTypeVideo {
 			// An empty HLS plan would select the original TS segment route.
 			plan.HLS.SegmentType = "mpegts"
 		}

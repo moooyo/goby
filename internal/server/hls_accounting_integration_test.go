@@ -152,8 +152,8 @@ func TestHTTPHLSAccountingWaitGeneratedPlaylistRetainsOnlyUnboundRequest(t *test
 	var negotiation struct {
 		PlayID       string `json:"PlaySessionId"`
 		MediaSources []struct {
-			Master   string                        `json:"TranscodingUrl"`
-			External *nativeHLSExternalTextViewDTO `json:"GobyNativeHLSExternalText"`
+			Master   string                  `json:"TranscodingUrl"`
+			External *hlsExternalTextViewDTO `json:"GobyNativeHLSExternalText"`
 		}
 	}
 	if json.Unmarshal(prepared.body, &negotiation) != nil || negotiation.PlayID == "" || len(negotiation.MediaSources) != 1 ||

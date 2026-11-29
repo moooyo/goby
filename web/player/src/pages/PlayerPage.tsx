@@ -5,12 +5,12 @@ import { useApp } from '../context';
 import { MediaImage } from '../components';
 import { useRemotePlayback } from '../components/RemoteControl';
 import type { RemotePlaybackCommand } from '../lib/remoteControl';
-import { api, ApiError } from '../lib/api';
+import { api, ApiError, type HLSExternalTextTransport } from '../lib/api';
 import { videoResolution } from '../lib/mediaFormat';
 import { nativeHLSStartupRecovery, supportsNativeHLSStartupRecovery } from '../lib/nativeHLSStartup';
 import { seekThumbnailAt, seekThumbnails, seekThumbnailUrl, type SeekThumbnail } from '../lib/seekPreviews';
 import { subtitleStyles } from '../lib/subtitleStyles';
-import { bindNativeHLSSubtitles, loadDirectSubtitleTrack, loadNativeHLSExternalText, subtitleCueText, subtitleFragmentLoader } from '../lib/subtitlePlayback';
+import { bindNativeHLSSubtitles, loadDirectSubtitleTrack, loadHLSExternalText, subtitleCueText, subtitleFragmentLoader } from '../lib/subtitlePlayback';
 import { isPlayableSubtitle, loadItemPreferences, resolveItemPreferences, setItemPreferences } from '../lib/preferences';
 import type { AuthSession, MediaItem, PlaybackEvent, PlaybackOptions, PlaybackSession, Quality } from '../types';
 import { canSeekTo, clamp, clock, CREDITS_COUNTDOWN_SECONDS, resolveCreditsIntervals, episodeLabel, introInterval, streamLabel, TICKS_PER_SECOND } from './playerUtils';
@@ -42,8 +42,24 @@ function validExternalTextIndex(index: unknown): index is number {
   return typeof index === 'number' && Number.isInteger(index) && index >= 0 && index <= 4095;
 }
 
-function nativeExternalTextTracks(session: PlaybackSession, itemId: string): Map<number, string> | undefined {
-  const view = session.source.GobyNativeHLSExternalText;
+function offerHLSExternalText(transport: ReturnType<typeof hlsTransport>): HLSExternalTextTransport | undefined {
+  if (transport === 'native') return 'native';
+  // Qualify the MSE change on desktop Chromium without opting Safari into it.
+  const agent = navigator.userAgent;
+  if (transport === 'mse' && /\b(?:Chrome|HeadlessChrome|Chromium)\//.test(agent) && !/Android|iPhone|iPad|iPod/.test(agent)) return 'mse';
+}
+
+function negotiatedHLSExternalText(session: PlaybackSession, transport: HLSExternalTextTransport | undefined) {
+  if (!transport || !isFiniteHLS(session)) return;
+  const source = session.source;
+  if (transport === 'native') return source.GobyNativeHLSExternalText;
+  if (session.method === 'Transcode' && source.TranscodingSubProtocol === 'hls' && source.TranscodingContainer === 'ts') {
+    return source.GobyMSEHLSExternalText;
+  }
+}
+
+function externalTextTracks(session: PlaybackSession, itemId: string, transport: HLSExternalTextTransport | undefined): Map<number, string> | undefined {
+  const view = negotiatedHLSExternalText(session, transport);
   if (view === undefined) return;
   const tracks = new Map<number, string>();
   if (!Array.isArray(view?.Tracks) || view.Tracks.length > 8) return tracks;
@@ -53,7 +69,7 @@ function nativeExternalTextTracks(session: PlaybackSession, itemId: string): Map
     const index = track.StreamIndex;
     if (seen.has(index)) { tracks.delete(index); continue; }
     seen.add(index);
-    const url = api.nativeExternalTextUrl(session, itemId, index, track.DeliveryUrl);
+    const url = api.hlsExternalTextUrl(session, itemId, index, track.DeliveryUrl);
     if (url) tracks.set(index, url);
   }
   return tracks;
@@ -69,6 +85,8 @@ type ActivePlayback = {
   started: boolean;
   stopped: boolean;
   queue: Promise<void>;
+  externalTextTransport?: HLSExternalTextTransport;
+  ownsExternalText?: boolean;
   nativeFiniteHLS?: boolean;
   startupRecovery?: ReturnType<typeof nativeHLSStartupRecovery>;
   setExternalText?: (index: number) => boolean;
@@ -278,22 +296,21 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
     try {
       await stop(previous);
       if (!current()) return;
-      const wantsExternalText = !options.external && hlsTransport(videoRef.current) === 'native';
+      const externalTextTransport = options.external ? undefined : offerHLSExternalText(hlsTransport(videoRef.current));
       const session = await api.negotiatePlayback(target.Id, { ...options, startTimeTicks: Math.round(at * TICKS_PER_SECOND) }, {
-        externalText: wantsExternalText, startupRecovery: wantsExternalText && supportsNativeHLSStartupRecovery(),
+        externalText: externalTextTransport, startupRecovery: externalTextTransport === 'native' && supportsNativeHLSStartupRecovery(),
       }, controller.signal);
       // An unmounted negotiation has no attached media. Its prepared play ID
       // can be reused by the next start, so don't send an obsolete Stop for it.
       if (!current()) return;
-      const external = wantsExternalText && isFiniteHLS(session) ? session.source.GobyNativeHLSExternalText : undefined;
-      const confirmed = external?.SelectedStreamIndex;
+      const confirmed = negotiatedHLSExternalText(session, externalTextTransport)?.SelectedStreamIndex;
       const resolved = {
         ...options,
         audioStreamIndex: options.audioStreamIndex ?? session.source.DefaultAudioStreamIndex,
         subtitleStreamIndex: confirmed === -1 || validExternalTextIndex(confirmed) ? confirmed
           : options.subtitleStreamIndex ?? session.source.DefaultSubtitleStreamIndex ?? -1,
       };
-      activeRef.current = { session, owner, item: target, selection: resolved, position: at, started: false, stopped: false, queue: Promise.resolve() };
+      activeRef.current = { session, owner, item: target, selection: resolved, position: at, started: false, stopped: false, queue: Promise.resolve(), externalTextTransport };
       setSelection(resolved);
       setDuration((session.source.RunTimeTicks ?? target.RunTimeTicks ?? 0) / TICKS_PER_SECOND);
       setPlayback(session);
@@ -420,6 +437,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
     if (active?.session !== playback || active.stopped) return;
     const subtitles = new AbortController();
     let externalText: AbortController | undefined;
+    let refreshExternalText: (() => void) | undefined;
     let hls: Hls | undefined;
     let disposeNativeSubtitles: (() => void) | undefined;
     const disposeSubtitles = () => {
@@ -446,8 +464,10 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
     const useMSE = transport === 'mse';
     const useNativeHLS = transport === 'native';
     active.nativeFiniteHLS = useNativeHLS && isFiniteHLS(playback);
-    const externalTracks = active.nativeFiniteHLS ? nativeExternalTextTracks(playback, active.item.Id) : undefined;
-    const claimStartup = externalTracks && supportsNativeHLSStartupRecovery() ? api.nativeHLSStartupClaim(playback, active.item.Id, active.owner) : undefined;
+    const textTransport = active.externalTextTransport === transport ? active.externalTextTransport : undefined;
+    const externalTracks = externalTextTracks(playback, active.item.Id, textTransport);
+    active.ownsExternalText = externalTracks !== undefined;
+    const claimStartup = useNativeHLS && externalTracks && supportsNativeHLSStartupRecovery() ? api.nativeHLSStartupClaim(playback, active.item.Id, active.owner) : undefined;
     const failNativeStartup = (message: string) => {
       if (!current()) return;
       void stop(active);
@@ -476,7 +496,12 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
       if (wasPending && !hlsOpening.current) setNativePositioning(owner => owner?.session === playback ? null : owner);
       return true;
     };
-    const authChanged = () => { if (!api.matchesSession(active.owner)) recovery?.dispose(); };
+    const authChanged = () => {
+      if (api.matchesSession(active.owner)) return;
+      recovery?.dispose();
+      disposeSubtitles();
+    };
+    if (externalTracks) window.addEventListener('goby:session', authChanged);
     const play = () => {
       if (!current() || hlsOpening.current || recovery?.pending || pauseIntent.current) return;
       void video.play().catch((failure: unknown) => {
@@ -525,11 +550,12 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
       video.addEventListener('loadeddata', settleRecovery);
       video.addEventListener('canplay', settleRecovery);
       video.addEventListener('seeked', settleRecovery);
-      window.addEventListener('goby:session', authChanged);
     }
     if (useMSE) {
       const client = new Hls({ autoStartLoad: false, backBufferLength: 45, renderTextTracksNatively: true,
-        fLoader: subtitleFragmentLoader(disposeSubtitles),
+        // No HLS text controller may fetch renditions or claim the independent track.
+        ...(externalTracks ? { subtitleTrackController: undefined, subtitleStreamController: undefined, timelineController: undefined }
+          : { fLoader: subtitleFragmentLoader(disposeSubtitles) }),
       });
       hls = client;
       hlsRef.current = client;
@@ -542,6 +568,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
         }
         if (video.readyState < 2) return;
         hlsOpening.current = null;
+        refreshExternalText?.();
         if (pauseIntent.current) markReadyPaused(active, video);
         else play();
       };
@@ -579,7 +606,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
       };
       client.subtitleDisplay = false;
       client.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, () => {
-        if (subtitles.signal.aborted || (active.selection.subtitleStreamIndex ?? -1) < 0) {
+        if (externalTracks || subtitles.signal.aborted || (active.selection.subtitleStreamIndex ?? -1) < 0) {
           client.subtitleTrack = -1;
           return;
         }
@@ -596,6 +623,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
           client.recoverMediaError();
         } else {
           hlsOpening.current = null;
+          if (externalTracks) disposeSubtitles();
           client.stopLoad();
           video.pause();
           setError(data.type === Hls.ErrorTypes.NETWORK_ERROR ? '播放连接已中断，请重试。' : '当前影片无法解码，请尝试其他画质。');
@@ -673,34 +701,38 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
       }
       video.src = playback.url;
       video.load();
-      if (externalTracks) {
-        const attach = (index: number) => {
-          externalText?.abort();
-          setCues([]);
-          setExternalTextStatus(null);
-          if (index < 0) return;
-          const url = externalTracks.get(index);
-          if (!url) { setExternalTextStatus('unavailable'); return; }
-          const controller = new AbortController();
-          externalText = controller;
-          const ownsText = () => current() && externalText === controller && !controller.signal.aborted;
-          setExternalTextStatus('preparing');
-          loadNativeHLSExternalText(video, url, controller.signal, values => {
-            if (ownsText()) setCues(values);
-          }, state => { if (ownsText()) setExternalTextStatus(state === 'ready' ? null : state); });
-        };
-        active.setExternalText = index => {
-          if (!current() || index !== -1 && !externalTracks.has(index)) return false;
-          attach(index);
-          return true;
-        };
-        attach(active.selection.subtitleStreamIndex ?? -1);
-      } else if (!isHls && playback.subtitleUrl) {
+      if (!isHls && playback.subtitleUrl) {
         loadDirectSubtitleTrack(video, playback.subtitleUrl, subtitles.signal);
       }
     } else {
       setError('当前浏览器不支持此播放格式，请更换浏览器或使用外部播放器。');
       setLoading(false);
+    }
+    if (externalTracks && !subtitles.signal.aborted) {
+      const attach = (index: number) => {
+        externalText?.abort();
+        externalText = undefined;
+        refreshExternalText = undefined;
+        setCues([]);
+        setExternalTextStatus(null);
+        if (index < 0) return;
+        const url = externalTracks.get(index);
+        if (!url) { setExternalTextStatus('unavailable'); return; }
+        const controller = new AbortController();
+        externalText = controller;
+        const ownsText = () => current() && externalText === controller && !controller.signal.aborted;
+        setExternalTextStatus('preparing');
+        refreshExternalText = loadHLSExternalText(video, url, controller.signal, values => {
+          if (ownsText()) setCues(values);
+        }, state => { if (ownsText()) setExternalTextStatus(state === 'ready' ? null : state); },
+        useMSE ? () => hlsOpening.current !== null : undefined);
+      };
+      active.setExternalText = index => {
+        if (!current() || subtitles.signal.aborted || index !== -1 && !externalTracks.has(index)) return false;
+        attach(index);
+        return true;
+      };
+      attach(active.selection.subtitleStreamIndex ?? -1);
     }
     return () => {
       disposed = true;
@@ -714,8 +746,8 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
         video.removeEventListener('loadeddata', settleRecovery);
         video.removeEventListener('canplay', settleRecovery);
         video.removeEventListener('seeked', settleRecovery);
-        window.removeEventListener('goby:session', authChanged);
       }
+      if (externalTracks) window.removeEventListener('goby:session', authChanged);
       detachStartEvents?.();
       if (hlsRef.current === hls) {
         hlsOpening.current = null;
@@ -732,8 +764,8 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
     const video = videoRef.current;
     const active = activeRef.current;
     if (!video || !playback || active?.session !== playback || active.stopped) return;
-    // Native HLS already owns these tracks in the attachment effect above.
-    if (isHLSPlayback(playback) && !hlsRef.current) return;
+    // Native and independently loaded HLS text already have an owner above.
+    if (isHLSPlayback(playback) && (!hlsRef.current || active.ownsExternalText)) return;
     const bindings = new Set<TextTrack>();
     const update = () => {
       if (activeRef.current === active) setCues(active.stopped ? [] : subtitleCueText(bindings));
@@ -1012,7 +1044,11 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
     if (!error && active && !active.stopped && patch.subtitleStreamIndex !== undefined && Object.keys(patch).length === 1
       && active.setExternalText?.(patch.subtitleStreamIndex)) {
       active.selection = next;
-      if (active.started && !hlsOpening.current) void report(active, 'Progress');
+      const video = videoRef.current;
+      if (active.started && !hlsOpening.current && !active.startupRecovery?.pending && video && !video.seeking && Number.isFinite(video.currentTime)) {
+        active.position = clamp(video.currentTime, 0, duration || Number.MAX_SAFE_INTEGER);
+        void report(active, 'Progress');
+      }
       return;
     }
     const preserve = active ? active.nativeFiniteHLS : preserveNativeSelection.current;

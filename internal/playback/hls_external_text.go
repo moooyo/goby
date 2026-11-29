@@ -7,35 +7,43 @@ import (
 	"github.com/moooyo/goby/internal/transcode"
 )
 
-// NativeHLSExternalTextFeature requests player-owned text subtitles for a
-// finite native HLS presentation. It is not a generally available output mode.
-const NativeHLSExternalTextFeature = "GobyNativeHLSExternalTextV1"
+// These offers opt in to player-owned text subtitles for a finite HLS
+// presentation. Only the native offer can participate in native recovery.
+const (
+	NativeHLSExternalTextFeature = "GobyNativeHLSExternalTextV1"
+	MSEHLSExternalTextFeature    = "GobyMSEHLSExternalTextV1"
+)
 
-// NativeHLSExternalText is the bounded subtitle view of a registered A/V-only
+// HLSExternalText is the bounded subtitle view of a registered A/V-only
 // playback. It is deliberately separate from the encoder plan and its key.
-type NativeHLSExternalText struct {
+type HLSExternalText struct {
 	SelectedStreamIndex int
+	MSE                 bool
 	tracks              [transcode.MaxHLSSubtitleTracks]int
 	count               int
 }
 
-func (view NativeHLSExternalText) TrackIndexes() []int {
+func (view HLSExternalText) TrackIndexes() []int {
 	return slices.Clone(view.tracks[:view.count])
 }
 
-// NativeHLSExternalTextCandidate derives the opt-in conversion profile without
+// HLSExternalTextCandidate derives the opt-in conversion profile without
 // changing direct playback or the request used by the normal HLS planner.
-func NativeHLSExternalTextCandidate(source Source, request Request, limits ConversionLimits) (Request, NativeHLSExternalText, bool) {
+func HLSExternalTextCandidate(source Source, request Request, limits ConversionLimits) (Request, HLSExternalText, bool) {
 	profile := request.DeviceProfile
-	if profile == nil || !slices.Contains(profile.DeclaredFeatures, NativeHLSExternalTextFeature) ||
-		request.IsPlayback == nil || !*request.IsPlayback || isFalse(request.EnableTranscoding) ||
+	if profile == nil || request.IsPlayback == nil || !*request.IsPlayback || isFalse(request.EnableTranscoding) ||
 		request.LiveStreamID != "" || isTrue(request.AutoOpenLiveStream) || source.Info.DurationTicks <= 0 ||
 		source.DisableSubtitleExtraction || limits.DisableSubtitleExtraction {
-		return request, NativeHLSExternalText{}, false
+		return request, HLSExternalText{}, false
+	}
+	native := slices.Contains(profile.DeclaredFeatures, NativeHLSExternalTextFeature)
+	mse := slices.Contains(profile.DeclaredFeatures, MSEHLSExternalTextFeature)
+	if native == mse { // Require an explicit, unambiguous transport offer.
+		return request, HLSExternalText{}, false
 	}
 	selection, err := selectStreams(source, request)
 	if err != nil || selection.video == nil || sourceKind(source, selection) != DlnaProfileTypeVideo {
-		return request, NativeHLSExternalText{}, false
+		return request, HLSExternalText{}, false
 	}
 	// The web capability applies to its generated MPEG-TS offer. Do not
 	// reorder or override another client's preferred conversion protocol.
@@ -48,13 +56,16 @@ func NativeHLSExternalTextCandidate(source Source, request Request, limits Conve
 			continue
 		}
 		if video != nil || !strings.EqualFold(candidate.Protocol, "hls") || hlsProfileContainer(*candidate, DlnaProfileTypeVideo) != "ts" {
-			return request, NativeHLSExternalText{}, false
+			return request, HLSExternalText{}, false
+		}
+		if mse && (strings.TrimSpace(candidate.Container) == "" || strings.Contains(candidate.Container, ",") || isTrue(candidate.EnableAdaptiveBitrate)) {
+			return request, HLSExternalText{}, false
 		}
 		video = candidate
 		video.ManifestSubtitles = ""
 	}
 	if video == nil {
-		return request, NativeHLSExternalText{}, false
+		return request, HLSExternalText{}, false
 	}
 	converted.SubtitleProfiles = nil
 	for _, candidate := range profile.SubtitleProfiles {
@@ -68,7 +79,7 @@ func NativeHLSExternalTextCandidate(source Source, request Request, limits Conve
 	deliverySource := source
 	deliverySource.Info.Container, deliverySource.Path = "mpegts", "output.ts"
 	deliverySource.DisableAssToText = source.DisableAssToText || limits.DisableAssToText
-	view := NativeHLSExternalText{SelectedStreamIndex: -1}
+	view := HLSExternalText{SelectedStreamIndex: -1, MSE: mse}
 	if selection.subtitle != nil {
 		view.SelectedStreamIndex = selection.subtitle.Index
 	}
@@ -81,30 +92,30 @@ func NativeHLSExternalTextCandidate(source Source, request Request, limits Conve
 			indexes = append(indexes, stream.Index)
 		}
 	}
-	if len(indexes) == 0 || view.SelectedStreamIndex >= 0 && !slices.Contains(indexes, view.SelectedStreamIndex) {
-		return request, NativeHLSExternalText{}, false
-	}
 	slices.Sort(indexes)
 	keep := min(len(indexes), transcode.MaxHLSSubtitleTracks)
 	if video.MaxManifestSubtitles != nil {
 		keep = min(keep, *video.MaxManifestSubtitles)
 	}
 	if keep <= 0 || view.SelectedStreamIndex >= 0 && !slices.Contains(indexes[:keep], view.SelectedStreamIndex) {
-		return request, NativeHLSExternalText{}, false
+		return request, HLSExternalText{}, false
 	}
 	view.count = copy(view.tracks[:], indexes[:keep])
 	request.DeviceProfile = &converted
-	request.nativeHLSExternalText = true
+	request.hlsExternalText = true
 	return request, view, true
 }
 
 // MatchesOutput prevents publishing the opt-in view for a different or
 // unconstructible output. A selected text stream must have negotiated VTT.
-func (view NativeHLSExternalText) MatchesOutput(conversion ConversionDecision) bool {
+func (view HLSExternalText) MatchesOutput(conversion ConversionDecision) bool {
 	plan := conversion.Plan
 	if view.count == 0 || plan == nil || conversion.SelectedProtocol != "hls" || plan.OutputMode != "" ||
 		plan.SourceMode != "" || plan.DurationTicks <= 0 || plan.VideoStreamIndex < 0 || plan.Container != "ts" ||
 		plan.HLS.SegmentType != "mpegts" || plan.Subtitle.Mode != "" || transcode.HasHLSSubtitles(*plan) {
+		return false
+	}
+	if view.MSE && (plan.HLS.RenditionCount != 0 || plan.HLS.Window != (transcode.HLSWindow{})) {
 		return false
 	}
 	if conversion.Output.DefaultSubtitleStreamIndex == nil || *conversion.Output.DefaultSubtitleStreamIndex != view.SelectedStreamIndex {

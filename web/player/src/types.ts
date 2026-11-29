@@ -134,7 +134,7 @@ export interface GobyCreditsInterval {
   Source: string;
 }
 
-export interface NativeHLSExternalText {
+export interface HLSExternalText {
   SelectedStreamIndex: number;
   Tracks: { StreamIndex: number; DeliveryUrl: string }[];
 }
@@ -159,7 +159,8 @@ export interface MediaSource {
   TranscodingSubProtocol?: string;
   DefaultAudioStreamIndex?: number;
   DefaultSubtitleStreamIndex?: number;
-  GobyNativeHLSExternalText?: NativeHLSExternalText;
+  GobyNativeHLSExternalText?: HLSExternalText;
+  GobyMSEHLSExternalText?: HLSExternalText;
   GobyNativeHLSStartupRecovery?: { ClaimUrl: string };
   RequiresOpening?: boolean;
   RequiresClosing?: boolean;

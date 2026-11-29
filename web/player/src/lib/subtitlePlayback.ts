@@ -98,8 +98,9 @@ export function loadDirectSubtitleTrack(video: HTMLVideoElement, url: string, si
   });
 }
 
-export function loadNativeHLSExternalText(video: HTMLVideoElement, url: string, signal: AbortSignal,
-  publish: (cues: string[]) => void, status: (state: 'ready' | 'unavailable') => void): void {
+export function loadHLSExternalText(video: HTMLVideoElement, url: string, signal: AbortSignal,
+  publish: (cues: string[]) => void, status: (state: 'ready' | 'unavailable') => void, avOpening?: () => boolean): () => void {
+  let refresh: (() => void) | undefined;
   const headers = new Headers({ Prefer: 'respond-async' });
   void new SubtitlePreparation({ credentials: 'omit', wholeDocument: true }).load(url, signal, headers).then(result => {
     if (signal.aborted) return;
@@ -107,23 +108,25 @@ export function loadNativeHLSExternalText(video: HTMLVideoElement, url: string, 
     attachVTT(video, result.data, signal, element => {
       const track = element.track;
       const clear = () => { if (!signal.aborted) publish([]); };
-      const refresh = () => { if (!signal.aborted) publish(video.seeking ? [] : subtitleCueText([track])); };
-      const loaded = () => { refresh(); if (!signal.aborted) status('ready'); };
+      const refreshCues = () => { if (!signal.aborted) publish(video.seeking || avOpening?.() ? [] : subtitleCueText([track])); };
+      refresh = refreshCues;
+      const loaded = () => { refreshCues(); if (!signal.aborted) status('ready'); };
       const failed = () => { clear(); if (!signal.aborted) status('unavailable'); };
       element.addEventListener('load', loaded, { once: true });
       element.addEventListener('error', failed, { once: true });
-      track.addEventListener('cuechange', refresh);
+      track.addEventListener('cuechange', refreshCues);
       video.addEventListener('seeking', clear);
-      video.addEventListener('seeked', refresh);
+      video.addEventListener('seeked', refreshCues);
       signal.addEventListener('abort', () => {
         element.removeEventListener('load', loaded);
         element.removeEventListener('error', failed);
-        track.removeEventListener('cuechange', refresh);
+        track.removeEventListener('cuechange', refreshCues);
         video.removeEventListener('seeking', clear);
-        video.removeEventListener('seeked', refresh);
+        video.removeEventListener('seeked', refreshCues);
       }, { once: true });
     });
   });
+  return () => refresh?.();
 }
 
 export function subtitleCueText(tracks: Iterable<TextTrack>): string[] {

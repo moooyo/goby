@@ -8,19 +8,29 @@ import (
 	"github.com/moooyo/goby/internal/transcode"
 )
 
-func TestNativeHLSExternalTextPreservesTheAVPlanOnTextSelectionAndOff(t *testing.T) {
+func TestHLSExternalTextPreservesTheAVPlanOnTextSelectionAndOff(t *testing.T) {
+	for _, feature := range []string{NativeHLSExternalTextFeature, MSEHLSExternalTextFeature} {
+		t.Run(feature, func(t *testing.T) { assertHLSExternalTextSelection(t, feature) })
+	}
+}
+
+func assertHLSExternalTextSelection(t *testing.T, feature string) {
+	t.Helper()
 	source, request := hlsSubtitleFixture()
 	request.IsPlayback = profileTestPtr(true)
-	request.DeviceProfile.DeclaredFeatures = []string{NativeHLSExternalTextFeature}
+	request.DeviceProfile.DeclaredFeatures = []string{feature}
 	request.DeviceProfile.TranscodingProfiles[0].ManifestSubtitles = "vtt"
 	request.DeviceProfile.SubtitleProfiles = append(request.DeviceProfile.SubtitleProfiles,
 		SubtitleProfile{Format: "vtt", Method: SubtitleDeliveryMethodExternal},
 		SubtitleProfile{Format: "hdmv_pgs_subtitle", Method: SubtitleDeliveryMethodEncode})
 	var mediaPlan transcode.Plan
-	for run, index := range []int{21, 12, -1} {
+	for run, index := range []int{21, 12, -1, -1} {
 		request.SubtitleStreamIndex = profileTestPtr(index)
-		candidate, view, ok := NativeHLSExternalTextCandidate(source, request, conversionTestLimits())
-		if !ok || view.SelectedStreamIndex != index || !slices.Equal(view.TrackIndexes(), []int{12, 21}) {
+		if run == 3 {
+			request.SubtitleStreamIndex = nil
+		}
+		candidate, view, ok := HLSExternalTextCandidate(source, request, conversionTestLimits())
+		if !ok || view.MSE != (feature == MSEHLSExternalTextFeature) || view.SelectedStreamIndex != index || !slices.Equal(view.TrackIndexes(), []int{12, 21}) {
 			t.Fatalf("unexpected candidate for %d: %+v", index, view)
 		}
 		if len(candidate.DeviceProfile.SubtitleProfiles) != 2 || candidate.DeviceProfile.SubtitleProfiles[1].Method != SubtitleDeliveryMethodEncode ||
@@ -43,12 +53,27 @@ func TestNativeHLSExternalTextPreservesTheAVPlanOnTextSelectionAndOff(t *testing
 	}
 }
 
-func TestNativeHLSExternalTextDoesNotAdmitUnqualifiedOutputs(t *testing.T) {
+func TestHLSExternalTextDoesNotAdmitUnqualifiedOutputs(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		mutate func(*Source, *Request, *ConversionLimits)
 	}{
 		{"no feature", func(_ *Source, r *Request, _ *ConversionLimits) { r.DeviceProfile.DeclaredFeatures = nil }},
+		{"conflicting features", func(_ *Source, r *Request, _ *ConversionLimits) {
+			r.DeviceProfile.DeclaredFeatures = []string{NativeHLSExternalTextFeature, MSEHLSExternalTextFeature}
+		}},
+		{"selected outside bounded prefix", func(_ *Source, r *Request, _ *ConversionLimits) {
+			r.DeviceProfile.TranscodingProfiles[0].MaxManifestSubtitles = profileTestPtr(1)
+		}},
+		{"MSE mixed containers", func(_ *Source, r *Request, _ *ConversionLimits) {
+			r.DeviceProfile.TranscodingProfiles[0].Container = "ts,mp4"
+		}},
+		{"fMP4", func(_ *Source, r *Request, _ *ConversionLimits) {
+			r.DeviceProfile.TranscodingProfiles[0].Container = "mp4"
+		}},
+		{"MSE adaptive", func(_ *Source, r *Request, _ *ConversionLimits) {
+			r.DeviceProfile.TranscodingProfiles[0].EnableAdaptiveBitrate = profileTestPtr(true)
+		}},
 		{"no external VTT profile", func(_ *Source, r *Request, _ *ConversionLimits) {
 			r.DeviceProfile.SubtitleProfiles = r.DeviceProfile.SubtitleProfiles[:1]
 		}},
@@ -70,11 +95,11 @@ func TestNativeHLSExternalTextDoesNotAdmitUnqualifiedOutputs(t *testing.T) {
 			source, request := hlsSubtitleFixture()
 			limits := conversionTestLimits()
 			request.IsPlayback = profileTestPtr(true)
-			request.DeviceProfile.DeclaredFeatures = []string{NativeHLSExternalTextFeature}
+			request.DeviceProfile.DeclaredFeatures = []string{MSEHLSExternalTextFeature}
 			request.DeviceProfile.SubtitleProfiles = append(request.DeviceProfile.SubtitleProfiles, SubtitleProfile{Format: "vtt", Method: SubtitleDeliveryMethodExternal})
 			request.SubtitleStreamIndex = profileTestPtr(21)
 			tc.mutate(&source, &request, &limits)
-			if _, _, ok := NativeHLSExternalTextCandidate(source, request, limits); ok {
+			if _, _, ok := HLSExternalTextCandidate(source, request, limits); ok {
 				t.Fatal("the finite native text view should not apply")
 			}
 		})

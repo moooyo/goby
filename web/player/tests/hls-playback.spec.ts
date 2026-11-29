@@ -11,6 +11,10 @@ const subtitlePlaylist = '/__fixture/growing/subtitles-0.m3u8';
 const subtitleFragment = (index: number) => `/__fixture/growing/subtitles-0-${index}.vtt`;
 const directSubtitle = '/emby/Videos/guitu/guitu-source/Subtitles/3/Stream.vtt';
 const playlistContentType = 'application/vnd.apple.mpegurl';
+const mseExternalFeature = 'GobyMSEHLSExternalTextV1';
+const externalTextRoute = '**/Subtitles/*/0/Stream.vtt?*';
+
+const captionIndex = (route: Route) => Number(new URL(route.request().url()).pathname.split('/').at(-3));
 
 test.beforeEach(async ({ request }) => { await request.post('/__fixture/reset'); });
 
@@ -29,17 +33,30 @@ function mediaPlaylist(urls: string[], growing = false) {
   return `${lines.join('\n')}\n`;
 }
 
-async function playbackFixture(page: Page, mode: 'event' | 'hls' | 'direct') {
+type MSETextFixture = { resumeAt?: number; selected?: number; binding?: 'invalid' | 'missing' };
+
+async function playbackFixture(page: Page, mode: 'event' | 'hls' | 'direct' | 'external', external: MSETextFixture = {}) {
   const negotiations: number[] = [];
   const selections: number[] = [];
   const segments: string[] = [];
   const prefixes: number[] = [];
+  const playIDs: string[] = [];
+  const declaredFeatures: string[][] = [];
+  const retirements: string[] = [];
+  const renditionRequests: string[] = [];
   let available = mode === 'event' ? 1 : 3;
+  if (mode === 'external') {
+    page.on('request', request => {
+      const { pathname } = new URL(request.url());
+      if (pathname === '/emby/Videos/ActiveEncodings') retirements.push(request.method());
+      if (pathname === subtitlePlaylist || pathname.startsWith('/__fixture/growing/subtitles-0-')) renditionRequests.push(pathname);
+    });
+  }
   if (mode !== 'event') {
     await page.route(/\/emby\/Users\/[^/]+\/Items\/guitu\?/, async route => {
       const response = await route.fetch();
       const item = await response.json() as MediaItem;
-      item.UserData!.PlaybackPositionTicks = 0;
+      item.UserData!.PlaybackPositionTicks = (mode === 'external' ? external.resumeAt ?? 0 : 0) * ticks;
       await route.fulfill({ response, json: item });
     });
   }
@@ -51,12 +68,35 @@ async function playbackFixture(page: Page, mode: 'event' | 'hls' | 'direct') {
     selections.push(request.SubtitleStreamIndex);
     if (mode !== 'direct') Object.assign(source, { SupportsDirectPlay: false, SupportsDirectStream: false, SupportsTranscoding: true, TranscodingUrl: `${master}?SubtitleStreamIndex=${request.SubtitleStreamIndex}`, TranscodingSubProtocol: 'hls', RunTimeTicks: 9 * ticks });
     if (mode !== 'event') Object.assign(source.MediaStreams!.find(stream => stream.Index === 3)!, { Codec: 'subrip', IsExternal: false });
+    if (mode === 'external') {
+      const first = source.MediaStreams!.find(stream => stream.Index === 3)!;
+      source.MediaStreams!.push({ ...first, Index: 13 });
+      const features = request.DeviceProfile.DeclaredFeatures ?? [];
+      declaredFeatures.push(features);
+      playIDs.push(result.PlaySessionId);
+      source.TranscodingContainer = 'ts';
+      const hlsId = 'c'.repeat(32);
+      source.TranscodingUrl = `${master}?GobyHlsId=${hlsId}`;
+      if (features.includes(mseExternalFeature) && external.binding !== 'missing') {
+        const auth = route.request().headers()['x-emby-authorization'];
+        const scoped = new URLSearchParams({ GobyHlsId: hlsId, PlaySessionId: result.PlaySessionId,
+          DeviceId: /DeviceId="([^"]+)"/.exec(auth)![1],
+          api_key: new URL(source.DirectStreamUrl!, route.request().url()).searchParams.get('api_key')!,
+        });
+        source.GobyMSEHLSExternalText = { SelectedStreamIndex: external.selected ?? request.SubtitleStreamIndex,
+          Tracks: [3, 13].map(StreamIndex => ({ StreamIndex,
+            DeliveryUrl: `/Videos/guitu/${source.Id}/Subtitles/${StreamIndex}/0/Stream.vtt?${scoped}${external.binding === 'invalid' ? '&StartPositionTicks=1' : ''}`,
+          })),
+        };
+      }
+    }
     await route.fulfill({ json: result });
   });
   if (mode !== 'direct') {
     await page.route(`**${master}*`, route => {
-      const selected = new URL(route.request().url()).searchParams.get('SubtitleStreamIndex') === '3' ? 'YES' : 'NO';
-      const tracks = mode === 'hls' ? `#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="简体中文 [3]",LANGUAGE="chi",DEFAULT=${selected},AUTOSELECT=${selected},URI="${subtitlePlaylist}"\n` : '';
+      const selected = mode === 'external' || new URL(route.request().url()).searchParams.get('SubtitleStreamIndex') === '3' ? 'YES' : 'NO';
+      const tracks = mode === 'hls' || mode === 'external' && external.binding === 'missing'
+        ? `#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="简体中文 [3]",LANGUAGE="chi",DEFAULT=${selected},AUTOSELECT=${selected},URI="${subtitlePlaylist}"\n` : '';
       return route.fulfill({ contentType: playlistContentType, body: `#EXTM3U\n${tracks}#EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=320x180${tracks ? ',SUBTITLES="subs"' : ''}\n${playlist}\n` });
     });
     await page.route(`**${playlist}*`, route => {
@@ -68,9 +108,11 @@ async function playbackFixture(page: Page, mode: 'event' | 'hls' | 'direct') {
       segments.push(pathname);
       await route.fulfill({ contentType: 'video/mp2t', path: resolve(assets, pathname.split('/').at(-1)!) });
     });
-    if (mode === 'hls') await page.route(`**${subtitlePlaylist}*`, route => route.fulfill({ contentType: playlistContentType, body: mediaPlaylist([0, 1, 2].map(subtitleFragment)) }));
+    if (mode === 'hls' || mode === 'external' && external.binding === 'missing') {
+      await page.route(`**${subtitlePlaylist}*`, route => route.fulfill({ contentType: playlistContentType, body: mediaPlaylist([0, 1, 2].map(subtitleFragment)) }));
+    }
   }
-  return { negotiations, selections, segments, prefixes, finish: () => { available = 3; } };
+  return { negotiations, selections, segments, prefixes, playIDs, declaredFeatures, retirements, renditionRequests, finish: () => { available = 3; } };
 }
 
 const videoState = (page: Page) => page.locator('.player-video').evaluate((video: HTMLVideoElement & { webkitAudioDecodedByteCount: number }) => ({
@@ -121,7 +163,6 @@ test('keeps a paused drag target beyond the current HLS prefix and opens the cor
 
 const nativeExternalFeature = 'GobyNativeHLSExternalTextV1';
 const nativeStartupFeature = 'GobyNativeHLSStartupRecoveryV1';
-const nativeExternalRoute = '**/Subtitles/*/0/Stream.vtt?*';
 const nativeStartupRoute = '**/startup-recovery/*';
 
 type NativeFixture = {
@@ -427,14 +468,14 @@ function nativeStartupError(page: Page, error = 4) {
   return nativeAmend(page, { error, ready: 0 }, ['error']);
 }
 
-async function selectNativeSubtitle(page: Page, index: number) {
+async function selectSubtitle(page: Page, index: number) {
   await page.getByRole('button', { name: '字幕', exact: true }).click();
   await (index < 0 ? page.getByRole('option', { name: '关闭', exact: true }) : page.getByRole('option').filter({ hasText: `#${index}` })).click();
 }
 
-type NativeReport = { route: string; PlaySessionId: string; PositionTicks?: number; IsPaused: boolean };
-async function nativeReports(request: import('@playwright/test').APIRequestContext, id: string): Promise<NativeReport[]> {
-  const { events } = await (await request.get('/__fixture/state')).json() as { events: NativeReport[] };
+type PlaybackReport = { route: string; PlaySessionId: string; PositionTicks?: number; IsPaused: boolean };
+async function playbackReports(request: import('@playwright/test').APIRequestContext, id: string): Promise<PlaybackReport[]> {
+  const { events } = await (await request.get('/__fixture/state')).json() as { events: PlaybackReport[] };
   return events.filter(event => event.PlaySessionId === id);
 }
 
@@ -463,21 +504,21 @@ for (const seconds of [0, 12]) {
     expect(reattached.at - firstErrorAt).toBeGreaterThanOrEqual(990);
     expect(claims).toEqual([{ method: 'POST', body: null, authorization: expect.stringContaining('Token="isolated-player-acceptance-token"') }]);
     const { id } = negotiations[0];
-    expect(await nativeReports(request, id)).toEqual([]);
+    expect(await playbackReports(request, id)).toEqual([]);
     await nativeAmend(page, { ready: 2 }, ['loadedmetadata', 'loadeddata']);
     if (seconds > 0) {
       expect(await nativeObservation(page)).toMatchObject({ seeks: [], plays: [] });
       await nativeAmend(page, { ranges: [[0, 20]] }, ['progress']);
       await expect.poll(async () => (await nativeObservation(page))?.seeks).toEqual([seconds]);
-      expect(await nativeReports(request, id)).toEqual([]);
+      expect(await playbackReports(request, id)).toEqual([]);
       await nativeAmend(page, { seeking: false }, ['seeked']);
-      await expect.poll(() => nativeReports(request, id)).toMatchObject([{ route: '/Sessions/Playing', PositionTicks: seconds * ticks, IsPaused: true }]);
+      await expect.poll(() => playbackReports(request, id)).toMatchObject([{ route: '/Sessions/Playing', PositionTicks: seconds * ticks, IsPaused: true }]);
       expect((await nativeObservation(page))?.plays).toEqual([]);
       await page.locator('.player-toggle').click();
     }
     await expect.poll(async () => (await nativeObservation(page))?.plays).toEqual([seconds]);
     await expect(nativeBuffered(page)).toHaveCount(0);
-    await expect.poll(async () => (await nativeReports(request, id)).filter(event => event.route === '/Sessions/Playing')).toEqual([
+    await expect.poll(async () => (await playbackReports(request, id)).filter(event => event.route === '/Sessions/Playing')).toEqual([
       expect.objectContaining({ PositionTicks: seconds * ticks, IsPaused: seconds > 0 }),
     ]);
     expect(negotiations).toHaveLength(1);
@@ -493,9 +534,9 @@ test('native startup recovery accepts current data after a WebKit initial seek w
   await nativeAmend(page, { ready: 1, ranges: [[0, 20]] }, ['loadedmetadata']);
   await expect.poll(async () => (await nativeObservation(page))?.seeks).toEqual([12]);
   await nativeAmend(page, { seeking: false }, ['progress']);
-  expect(await nativeReports(request, negotiations[0].id)).toEqual([]);
+  expect(await playbackReports(request, negotiations[0].id)).toEqual([]);
   await nativeAmend(page, { ready: 2 }, ['loadeddata']);
-  await expect.poll(() => nativeReports(request, negotiations[0].id)).toMatchObject([{ route: '/Sessions/Playing', PositionTicks: 12 * ticks }]);
+  await expect.poll(() => playbackReports(request, negotiations[0].id)).toMatchObject([{ route: '/Sessions/Playing', PositionTicks: 12 * ticks }]);
   expect((await nativeObservation(page))?.plays).toEqual([12]);
 });
 
@@ -510,11 +551,11 @@ for (const seekable of ['empty', 'short'] as const) test(`native startup recover
   await expect.poll(async () => (await nativeObservation(page))?.seeks).toEqual([12]);
   await nativeAmend(page, { ready: 2, ranges: seekable === 'short' ? [[0, 6]] : [], buffered: [[0, 6]] }, ['loadeddata']);
   await nativeAmend(page, { seeking: false }, ['seeked']);
-  expect(await nativeReports(request, id)).toEqual([]);
+  expect(await playbackReports(request, id)).toEqual([]);
   expect((await nativeObservation(page))?.plays).toEqual([]);
   await expect(nativeBuffered(page)).toBeVisible();
   await nativeAmend(page, { buffered: [[12, 17.85]] }, ['progress']);
-  await expect.poll(() => nativeReports(request, id)).toMatchObject([{ route: '/Sessions/Playing', PositionTicks: 12 * ticks, IsPaused: false }]);
+  await expect.poll(() => playbackReports(request, id)).toMatchObject([{ route: '/Sessions/Playing', PositionTicks: 12 * ticks, IsPaused: false }]);
   expect((await nativeObservation(page))?.plays).toEqual([12]);
   expect(negotiations).toHaveLength(1);
   expect(await nativeSelections(page)).toHaveLength(2);
@@ -569,21 +610,21 @@ for (const scenario of ['no receipt', 'malformed', 'redirect', 'parallel success
     if (scenario === 'parallel success') {
       await expect.poll(() => claims).toBe(1);
       await nativeAmend(page, { ready: 2, error: undefined }, ['loadedmetadata', 'loadeddata']);
-      await expect.poll(() => nativeReports(request, negotiations[0].id)).toMatchObject([{ route: '/Sessions/Playing' }]);
+      await expect.poll(() => playbackReports(request, negotiations[0].id)).toMatchObject([{ route: '/Sessions/Playing' }]);
     } else if (scenario === 'autoplay blocked') {
       await nativeAmend(page, { ready: 2, blocked: true }, ['loadedmetadata', 'loadeddata']);
       await expect(page.getByText('浏览器已阻止自动播放，请点按播放继续。')).toBeVisible();
-      expect(await nativeReports(request, negotiations[0].id)).toEqual([]);
+      expect(await playbackReports(request, negotiations[0].id)).toEqual([]);
       await nativeAmend(page, { blocked: false });
       await page.locator('.player-big-play').click();
-      await expect.poll(() => nativeReports(request, negotiations[0].id)).toMatchObject([{ route: '/Sessions/Playing' }]);
+      await expect.poll(() => playbackReports(request, negotiations[0].id)).toMatchObject([{ route: '/Sessions/Playing' }]);
     } else if (scenario === 'pause before data' || scenario === 'play before data') {
       const paused = scenario === 'pause before data';
       await nativeAmend(page, { ready: 1 }, ['loadedmetadata']);
       expect((await nativeObservation(page))?.plays).toEqual([]);
       await page.locator('.player-toggle').click();
       await nativeAmend(page, { ready: 2 }, ['loadeddata']);
-      await expect.poll(() => nativeReports(request, negotiations[0].id)).toMatchObject([{ route: '/Sessions/Playing', PositionTicks: 0, IsPaused: paused }]);
+      await expect.poll(() => playbackReports(request, negotiations[0].id)).toMatchObject([{ route: '/Sessions/Playing', PositionTicks: 0, IsPaused: paused }]);
       expect((await nativeObservation(page))?.plays).toEqual(paused ? [] : [0]);
     } else {
       if (scenario === 'second error') await nativeStartupError(page);
@@ -595,8 +636,8 @@ for (const scenario of ['no receipt', 'malformed', 'redirect', 'parallel success
         await nativeAmend(page, { ready: 2 }, ['loadedmetadata', 'loadeddata']);
       }
       await expect(page.getByRole('alert')).toContainText(granted ? '重新连接后仍无法开始播放' : '当前影片无法播放');
-      await expect.poll(() => nativeReports(request, negotiations[0].id)).toMatchObject([{ route: '/Sessions/Playing/Stopped' }]);
-      expect((await nativeReports(request, negotiations[0].id))[0]).not.toHaveProperty('PositionTicks');
+      await expect.poll(() => playbackReports(request, negotiations[0].id)).toMatchObject([{ route: '/Sessions/Playing/Stopped' }]);
+      expect((await playbackReports(request, negotiations[0].id))[0]).not.toHaveProperty('PositionTicks');
       if (scenario === 'second error') {
         await page.getByRole('button', { name: '重试', exact: true }).click();
         await expect.poll(() => negotiations).toHaveLength(2);
@@ -645,7 +686,7 @@ for (const action of ['remote Stop', 'remote Stop after grant', 'seek', 'exit', 
         sendStop!();
       } else if (action === 'account expiry') {
         await page.route('**/emby/DisplayPreferences/*', route => route.fulfill({ status: 401 }));
-        await selectNativeSubtitle(page, -1);
+        await selectSubtitle(page, -1);
       } else if (action === 'claim deadline') {
         await page.clock.fastForward(7_000);
       } else {
@@ -665,7 +706,7 @@ for (const action of ['remote Stop', 'remote Stop after grant', 'seek', 'exit', 
     await page.clock.fastForward(7_000);
     const selections = (await nativeSelections(page))!;
     expect(selections.filter(value => value.source === selections[0].source)).toHaveLength(1);
-    const reports = await nativeReports(request, negotiations[0].id);
+    const reports = await playbackReports(request, negotiations[0].id);
     if (action !== 'account expiry') expect(reports).toMatchObject([{ route: '/Sessions/Playing/Stopped' }]);
     else expect(reports).toEqual([]);
     expect(claims).toBe(1);
@@ -704,8 +745,8 @@ test('native startup recovery waits for the retiring play before negotiating a s
     const [old, latest] = (await nativeSelections(page))!;
     expect(latest.source).not.toBe(old.source);
     expect(negotiations[1].seconds).toBe(2);
-    await expect.poll(() => nativeReports(request, negotiations[0].id)).toMatchObject([{ route: '/Sessions/Playing/Stopped' }]);
-    expect(await nativeReports(request, negotiations[1].id)).toEqual([]);
+    await expect.poll(() => playbackReports(request, negotiations[0].id)).toMatchObject([{ route: '/Sessions/Playing/Stopped' }]);
+    expect(await playbackReports(request, negotiations[1].id)).toEqual([]);
   } finally { releaseClaim(); releaseStop(); }
 });
 
@@ -756,12 +797,12 @@ test('native HLS waits for the real position through a track change and Off whil
   await signIn(page);
   await page.goto('/#/player/guitu');
   await expect.poll(async () => (await nativeObservation(page))?.plays).toEqual([0]);
-  await expect.poll(async () => (await nativeReports(request, negotiations[0].id)).length).toBe(1);
+  await expect.poll(async () => (await playbackReports(request, negotiations[0].id)).length).toBe(1);
   await nativeAmend(page, { time: 7 }, ['timeupdate']);
-  await selectNativeSubtitle(page, 13);
+  await selectSubtitle(page, 13);
   const progress = page.getByRole('slider', { name: '播放进度' });
   for (const [ordinal, track] of [[1, 13], [2, -1]] as const) {
-    if (track < 0) await selectNativeSubtitle(page, track);
+    if (track < 0) await selectSubtitle(page, track);
     await expect.poll(() => selections[ordinal]).toBe(track);
     await expect(page.locator('.is-positioning-native')).toHaveCount(1);
     await expect(nativeBuffered(page)).toBeVisible();
@@ -770,7 +811,7 @@ test('native HLS waits for the real position through a track change and Off whil
     await nativeAmend(page, { ranges: [[0, 3], [8, 9]] }, ['progress', 'timeupdate', 'ended']);
     expect(await nativeObservation(page)).toMatchObject({ clock: { time: 0, paused: true }, seeks: [], plays: [] });
     await expect(progress).toHaveAttribute('aria-valuenow', '7');
-    expect(await nativeReports(request, id)).toEqual([]);
+    expect(await playbackReports(request, id)).toEqual([]);
 
     // A longer seekable range can arrive with no DOM event.
     await nativeAmend(page, { ranges: [[0, 9]] });
@@ -779,11 +820,11 @@ test('native HLS waits for the real position through a track change and Off whil
     expect((await nativeObservation(page))?.plays).toEqual([]);
     await nativeAmend(page, { ready: 1 }, ['seeked']);
     await expect(progress).toHaveAttribute('aria-valuenow', '7');
-    expect(await nativeReports(request, id)).toEqual([]);
+    expect(await playbackReports(request, id)).toEqual([]);
     await nativeAmend(page, { ready: 2 }, ['canplay']);
     await expect.poll(async () => (await nativeObservation(page))?.plays).toEqual([7]);
     await expect(nativeBuffered(page)).toHaveCount(0);
-    await expect.poll(() => nativeReports(request, id)).toMatchObject([{ route: '/Sessions/Playing', PositionTicks: 7 * ticks, IsPaused: false }]);
+    await expect.poll(() => playbackReports(request, id)).toMatchObject([{ route: '/Sessions/Playing', PositionTicks: 7 * ticks, IsPaused: false }]);
   }
   expect(selections).toEqual([3, 13, -1]);
 });
@@ -796,7 +837,7 @@ test('native HLS applies the latest paused target without reporting the supersed
   await nativeAmend(page, { time: 7, ranges: [[0, 30]] }, ['timeupdate']);
   await page.locator('.player-toggle').click();
   await expect.poll(async () => (await nativeObservation(page))?.clock.paused).toBe(true);
-  await selectNativeSubtitle(page, 13);
+  await selectSubtitle(page, 13);
   await expect(page.locator('.is-positioning-native')).toHaveCount(1);
   expect(negotiations[1].seconds).toBe(7);
   const id = negotiations[1].id;
@@ -808,11 +849,11 @@ test('native HLS applies the latest paused target without reporting the supersed
   expect((await nativeObservation(page))?.seeks).toEqual([7]);
   await nativeAmend(page, { seeking: false }, ['seeked']);
   await expect.poll(async () => (await nativeObservation(page))?.seeks).toEqual([7, 27]);
-  expect(await nativeReports(request, id)).toEqual([]);
+  expect(await playbackReports(request, id)).toEqual([]);
   await nativeAmend(page, { seeking: false }, ['seeked']);
   await expect(nativeBuffered(page)).toHaveCount(0);
   expect(await nativeObservation(page)).toMatchObject({ clock: { time: 27, paused: true }, plays: [] });
-  await expect.poll(() => nativeReports(request, id)).toMatchObject([{ route: '/Sessions/Playing', PositionTicks: 27 * ticks, IsPaused: true }]);
+  await expect.poll(() => playbackReports(request, id)).toMatchObject([{ route: '/Sessions/Playing', PositionTicks: 27 * ticks, IsPaused: true }]);
   await page.locator('.player-toggle').click();
   await expect.poll(async () => (await nativeObservation(page))?.plays).toEqual([27]);
 });
@@ -825,7 +866,7 @@ test('native HLS cancels obsolete position waits on replacement and exit', async
   await expect(page.locator('.is-positioning-native')).toHaveCount(1);
   await nativeAmend(page, { ranges: [[0, 9]] }, ['progress']);
   await expect.poll(async () => (await nativeObservation(page))?.seeks).toEqual([7]);
-  await selectNativeSubtitle(page, -1);
+  await selectSubtitle(page, -1);
   await expect.poll(() => negotiations.length).toBe(2);
   await expect(page.locator('.is-positioning-native')).toHaveCount(1);
   await nativeAmend(page, {}, ['seeked', 'canplay', 'timeupdate']);
@@ -834,8 +875,8 @@ test('native HLS cancels obsolete position waits on replacement and exit', async
   await expect(page).toHaveURL(/#\/detail\/guitu$/);
   await page.clock.fastForward(31_000);
   for (const { id } of negotiations) {
-    await expect.poll(() => nativeReports(request, id)).toMatchObject([{ route: '/Sessions/Playing/Stopped' }]);
-    expect((await nativeReports(request, id))[0]).not.toHaveProperty('PositionTicks');
+    await expect.poll(() => playbackReports(request, id)).toMatchObject([{ route: '/Sessions/Playing/Stopped' }]);
+    expect((await playbackReports(request, id))[0]).not.toHaveProperty('PositionTicks');
   }
 });
 
@@ -851,8 +892,8 @@ test('native HLS can retry an unavailable position without losing the updated pa
   expect(await nativeObservation(page)).toMatchObject({ clock: { time: 0, paused: true }, seeks: [], plays: [] });
   await page.clock.fastForward(31_000);
   await expect(page.getByRole('alert')).toContainText('无法跳转到所选播放位置');
-  await expect.poll(() => nativeReports(request, negotiations[0].id)).toMatchObject([{ route: '/Sessions/Playing/Stopped' }]);
-  expect((await nativeReports(request, negotiations[0].id))[0]).not.toHaveProperty('PositionTicks');
+  await expect.poll(() => playbackReports(request, negotiations[0].id)).toMatchObject([{ route: '/Sessions/Playing/Stopped' }]);
+  expect((await playbackReports(request, negotiations[0].id))[0]).not.toHaveProperty('PositionTicks');
   await page.getByRole('button', { name: '重试', exact: true }).click();
   await expect.poll(() => negotiations.map(value => value.seconds)).toEqual([7, 7]);
   await expect(page.locator('.is-positioning-native')).toHaveCount(1);
@@ -861,7 +902,7 @@ test('native HLS can retry an unavailable position without losing the updated pa
   await nativeAmend(page, { seeking: false }, ['seeked']);
   await expect(nativeBuffered(page)).toHaveCount(0);
   expect((await nativeObservation(page))?.plays).toEqual([]);
-  await expect.poll(() => nativeReports(request, negotiations[1].id)).toMatchObject([{ route: '/Sessions/Playing', PositionTicks: 7 * ticks, IsPaused: true }]);
+  await expect.poll(() => playbackReports(request, negotiations[1].id)).toMatchObject([{ route: '/Sessions/Playing', PositionTicks: 7 * ticks, IsPaused: true }]);
 });
 
 test('native HLS leaves leased dynamic sources out of the finite position wait', async ({ page }) => {
@@ -882,18 +923,20 @@ function pendingSubtitle(route: Route, status: 429 | 503, retryAfter = '2') {
     json: { ResponseStatus: { ErrorCode: status === 429 ? 'subtitle_extraction_busy' : 'subtitle_preparing' } } });
 }
 
-function completeNativeText(route: Route, name: string) {
-  return route.fulfill({ contentType: vttType, body: `WEBVTT\n\n00:00:00.500 --> 00:00:12.000\n${name}\n\n00:00:19.000 --> 00:00:27.900\n${name} after seek\n` });
+function completeExternalText(route: Route, name: string, mse = false) {
+  const later = mse ? '00:00:06.100 --> 00:00:08.900' : '00:00:19.000 --> 00:00:27.900';
+  const first = mse ? '00:00:00.300 --> 00:00:05.900' : '00:00:00.500 --> 00:00:12.000';
+  return route.fulfill({ contentType: vttType, body: `WEBVTT\n\n${first}\n${name}\n\n${later}\n${name} after seek\n` });
 }
 
 test('native HLS external text arrives after decoded video and follows the paused source clock', async ({ page, request }) => {
   const { negotiations } = await nativeTrackFixture(page, { resumeAt: 6, external: 'bound' });
   const attempts: string[] = [];
   let ready = false;
-  await page.route(nativeExternalRoute, route => {
+  await page.route(externalTextRoute, route => {
     attempts.push(route.request().headers().prefer);
     if (!ready) return pendingSubtitle(route, attempts.length === 1 ? 503 : 429, '1');
-    return completeNativeText(route, 'Source caption');
+    return completeExternalText(route, 'Source caption');
   });
   await signIn(page);
   await page.goto('/#/player/guitu');
@@ -917,7 +960,7 @@ test('native HLS external text arrives after decoded video and follows the pause
   await expect(page.locator('.player-subtitles')).toHaveText('Source caption after seek');
   expect(await videoState(page)).toMatchObject({ paused: true, src: first.src });
   expect(negotiations).toHaveLength(1);
-  const events = await nativeReports(request, negotiations[0].id);
+  const events = await playbackReports(request, negotiations[0].id);
   expect(events.filter(event => event.route === '/Sessions/Playing')).toHaveLength(1);
   expect(events[0].PositionTicks).toBeGreaterThanOrEqual(59_000_000);
 });
@@ -927,15 +970,15 @@ test('native HLS external text switches A/B/Off without stopping the video sessi
   const attempts: number[] = [];
   let release!: () => void;
   const held = new Promise<void>(resolve => { release = resolve; });
-  await page.route(nativeExternalRoute, async route => {
+  await page.route(externalTextRoute, async route => {
     const index = Number(new URL(route.request().url()).pathname.split('/').at(-3));
     attempts.push(index);
     if (index === 3 && attempts.length === 1) await held;
-    await completeNativeText(route, index === 3 ? 'First caption' : 'Second caption').catch(() => undefined);
+    await completeExternalText(route, index === 3 ? 'First caption' : 'Second caption').catch(() => undefined);
   });
   try {
     await signIn(page);
-    const firstRequest = page.waitForRequest(nativeExternalRoute);
+    const firstRequest = page.waitForRequest(externalTextRoute);
     await page.goto('/#/player/guitu');
     const pending = await firstRequest;
     await expect.poll(async () => (await videoState(page)).time).toBeGreaterThan(0.7);
@@ -944,18 +987,13 @@ test('native HLS external text switches A/B/Off without stopping the video sessi
     await expect.poll(async () => (await videoState(page)).paused).toBe(true);
     const before = await videoState(page);
     const aborted = page.waitForEvent('requestfailed', value => value === pending);
-    const selectSubtitle = async (choice: number | '关闭') => {
-      await page.getByRole('button', { name: '字幕', exact: true }).click();
-      if (typeof choice === 'number') await page.getByRole('option').filter({ hasText: `#${choice}` }).click();
-      else await page.getByRole('option', { name: choice, exact: true }).click();
-    };
-    await selectSubtitle(13);
+    await selectSubtitle(page, 13);
     expect((await aborted).failure()?.errorText).toBe('net::ERR_ABORTED');
     await expect(page.locator('.player-subtitles')).toHaveText('Second caption');
     release();
-    await selectSubtitle(3);
+    await selectSubtitle(page, 3);
     await expect(page.locator('.player-subtitles')).toHaveText('First caption');
-    await selectSubtitle('关闭');
+    await selectSubtitle(page, -1);
     await expect(page.locator('.player-subtitles')).toHaveCount(0);
     await expect(page.locator('.player-video track')).toHaveCount(0);
     expect(await videoState(page)).toMatchObject({ time: before.time, paused: true, src: before.src });
@@ -963,10 +1001,10 @@ test('native HLS external text switches A/B/Off without stopping the video sessi
     expect(selections).toEqual([3]);
     expect(negotiations).toHaveLength(1);
     await expect.poll(async () => {
-      const events = await nativeReports(request, negotiations[0].id);
+      const events = await playbackReports(request, negotiations[0].id);
       return events.filter(event => event.route === '/Sessions/Playing/Progress').at(-1);
     }).toMatchObject({ SubtitleStreamIndex: -1, IsPaused: true });
-    expect((await nativeReports(request, negotiations[0].id)).some(event => event.route.endsWith('/Stopped'))).toBe(false);
+    expect((await playbackReports(request, negotiations[0].id)).some(event => event.route.endsWith('/Stopped'))).toBe(false);
   } finally { release(); }
 });
 
@@ -974,7 +1012,7 @@ for (const fail of ['invalid binding', 'unmarked limit'] as const) {
   test(`native HLS external text handles ${fail} without reattaching A/V`, async ({ page }) => {
     const { negotiations } = await nativeTrackFixture(page, { resumeAt: 0, external: fail === 'invalid binding' ? 'invalid' : 'bound' });
     let requests = 0;
-    await page.route(nativeExternalRoute, route => {
+    await page.route(externalTextRoute, route => {
       requests += 1;
       return route.fulfill({ status: 429, headers: { 'Retry-After': '1' }, json: { ResponseStatus: { ErrorCode: 'subtitle_limit' } } });
     });
@@ -989,6 +1027,185 @@ for (const fail of ['invalid binding', 'unmarked limit'] as const) {
     await expect(page.locator('.player-error')).toHaveCount(0);
   });
 }
+
+test('MSE external text waits independently through 503 and 429, then follows the paused source clock', async ({ page, request }) => {
+  const fixture = await playbackFixture(page, 'external', { resumeAt: 3.4, selected: 13 });
+  const attempts: number[] = [];
+  let ready = false;
+  await page.route(externalTextRoute, route => {
+    expect(route.request().headers().prefer).toBe('respond-async');
+    attempts.push(captionIndex(route));
+    if (!ready) return pendingSubtitle(route, attempts.length === 1 ? 503 : 429, '1');
+    return completeExternalText(route, 'Source caption', true);
+  });
+  await signIn(page);
+  await page.goto('/#/player/guitu');
+  await expect(page.getByText('正在准备字幕，视频可继续播放。')).toBeVisible();
+  await expect.poll(async () => (await videoState(page)).time).toBeGreaterThan(3.55);
+  const first = await videoState(page);
+  await expect.poll(async () => (await videoState(page)).frames).toBeGreaterThan(first.frames + 4);
+  expect(first.src).toMatch(/^blob:/);
+  expect((await videoState(page)).audioBytes).toBeGreaterThan(0);
+  expect(fixture.declaredFeatures).toEqual([[mseExternalFeature]]);
+  expect(fixture.renditionRequests).toEqual([]);
+  await expect(page.locator('.player-subtitles')).toHaveCount(0);
+  await expect.poll(() => attempts.length).toBeGreaterThanOrEqual(2);
+  await page.mouse.move(650, 810);
+  await page.locator('.player-toggle').click();
+  await expect.poll(async () => (await videoState(page)).paused).toBe(true);
+  await addNativeTrack(page, 13, 'Unowned caption', 'hidden');
+  ready = true;
+  await expect(page.locator('.player-subtitles')).toHaveText('Source caption');
+  const slider = page.getByRole('slider', { name: '播放进度' });
+  const { width } = (await slider.boundingBox())!;
+  await slider.click({ position: { x: width * 6.7 / 9, y: 8 } });
+  await expect(page.locator('.player-subtitles')).toHaveText('Source caption after seek');
+  await slider.click({ position: { x: width * 6 / 9, y: 8 } });
+  await expect(page.locator('.player-subtitles')).toHaveCount(0);
+  expect(await videoState(page)).toMatchObject({ paused: true, src: first.src });
+  expect(attempts.every(index => index === 13)).toBe(true);
+  expect(fixture.negotiations).toEqual([3.4]);
+  expect(fixture.retirements).toEqual([]);
+  const reports = await playbackReports(request, fixture.playIDs[0]);
+  expect(reports.filter(event => event.route === '/Sessions/Playing')).toEqual([expect.objectContaining({ SubtitleStreamIndex: 13, PositionTicks: expect.any(Number) })]);
+  expect(reports[0].PositionTicks).toBeGreaterThanOrEqual(33_500_000);
+});
+
+test('MSE external text switches A/B/Off while paused without retiring A/V or showing a stale cue', async ({ page, request }) => {
+  const fixture = await playbackFixture(page, 'external');
+  const attempts: number[] = [];
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  await page.route(externalTextRoute, async route => {
+    const index = captionIndex(route);
+    attempts.push(index);
+    if (attempts.length === 1) await held;
+    await completeExternalText(route, index === 3 ? 'First caption' : 'Second caption', true).catch(() => undefined);
+  });
+  try {
+    await signIn(page);
+    const firstRequest = page.waitForRequest(externalTextRoute);
+    await page.goto('/#/player/guitu');
+    const pending = await firstRequest;
+    await expect.poll(async () => (await videoState(page)).time).toBeGreaterThan(0.6);
+    await page.mouse.move(650, 810);
+    await page.locator('.player-toggle').click();
+    await expect.poll(async () => (await videoState(page)).paused).toBe(true);
+    const before = await videoState(page);
+    const element = await page.locator('.player-video').elementHandle();
+    const aborted = page.waitForEvent('requestfailed', value => value === pending);
+    await selectSubtitle(page, 13);
+    expect((await aborted).failure()?.errorText).toBe('net::ERR_ABORTED');
+    await expect(page.locator('.player-subtitles')).toHaveText('Second caption');
+    release();
+    await selectSubtitle(page, 3);
+    await expect(page.locator('.player-subtitles')).toHaveText('First caption');
+    await selectSubtitle(page, -1);
+    await expect(page.locator('.player-subtitles')).toHaveCount(0);
+    await expect(page.locator('.player-video track')).toHaveCount(0);
+    expect(await element!.evaluate(node => node === document.querySelector('.player-video'))).toBe(true);
+    expect(await videoState(page)).toMatchObject({ time: before.time, paused: true, src: before.src });
+    expect(attempts).toEqual([3, 13, 3]);
+    expect(fixture.negotiations).toEqual([0]);
+    expect(fixture.retirements).toEqual([]);
+    expect(fixture.renditionRequests).toEqual([]);
+    await expect.poll(async () => (await playbackReports(request, fixture.playIDs[0])).filter(event => event.route === '/Sessions/Playing/Progress').at(-1))
+      .toMatchObject({ SubtitleStreamIndex: -1, IsPaused: true, PositionTicks: Math.round(before.time * ticks) });
+    const reports = await playbackReports(request, fixture.playIDs[0]);
+    expect(reports.filter(event => event.route === '/Sessions/Playing')).toHaveLength(1);
+    expect(reports.some(event => event.route.endsWith('/Stopped'))).toBe(false);
+    expect(reports).toContainEqual(expect.objectContaining({ route: '/Sessions/Playing/Progress', SubtitleStreamIndex: 13, IsPaused: true }));
+  } finally { release(); }
+});
+
+test('MSE external text starts Off and cancels selected text at playback exit', async ({ page, request }) => {
+  const fixture = await playbackFixture(page, 'external', { selected: -1 });
+  await page.route(externalTextRoute, route => pendingSubtitle(route, 503, '1'));
+  const attempts: number[] = [];
+  page.on('request', request => {
+    const match = /\/Subtitles\/(\d+)\/0\/Stream\.vtt$/.exec(new URL(request.url()).pathname);
+    if (match) attempts.push(Number(match[1]));
+  });
+  await signIn(page);
+  await page.goto('/#/player/guitu');
+  await expect.poll(async () => (await videoState(page)).time).toBeGreaterThan(0.5);
+  expect(attempts).toEqual([]);
+  await selectSubtitle(page, 13);
+  await expect(page.getByText('正在准备字幕，视频可继续播放。')).toBeVisible();
+  await expect.poll(() => attempts).toEqual([13]);
+  await page.mouse.move(650, 810);
+  await page.locator('.player-back').click();
+  await expect(page.locator('.player-video')).toHaveCount(0);
+  await expect.poll(() => fixture.retirements).toEqual(['DELETE']);
+  await expect.poll(async () => (await playbackReports(request, fixture.playIDs[0])).filter(event => event.route.endsWith('/Stopped'))).toHaveLength(1);
+  let late: import('@playwright/test').Request | undefined;
+  try { late = await page.waitForRequest(externalTextRoute, { timeout: 1_300 }); } catch { /* No retry should survive exit. */ }
+  expect(late).toBeUndefined();
+  expect(attempts).toEqual([13]);
+  expect(fixture.negotiations).toEqual([0]);
+});
+
+test('MSE external text aborts an in-flight caption when the login expires', async ({ page }) => {
+  const fixture = await playbackFixture(page, 'external', { selected: -1 });
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  await page.route(externalTextRoute, async route => {
+    await held;
+    await completeExternalText(route, 'Obsolete caption', true).catch(() => undefined);
+  });
+  try {
+    await signIn(page);
+    await page.goto('/#/player/guitu');
+    await expect.poll(async () => (await videoState(page)).time).toBeGreaterThan(0.5);
+    const caption = page.waitForRequest(externalTextRoute);
+    const rejected = page.waitForResponse(response => response.status() === 401 && new URL(response.url()).pathname === '/emby/Sessions/Playing/Progress');
+    await page.route('**/emby/Sessions/Playing/Progress', async route => {
+      await caption;
+      await route.fulfill({ status: 401, json: { ResponseStatus: { ErrorCode: 'unauthorized' } } });
+    });
+    const aborted = page.waitForEvent('requestfailed', request => /\/Subtitles\/13\/0\/Stream\.vtt$/.test(new URL(request.url()).pathname));
+    await selectSubtitle(page, 13);
+    await rejected;
+    expect((await aborted).failure()?.errorText).toBe('net::ERR_ABORTED');
+    await expect(page.getByRole('button', { name: '登录', exact: true })).toBeVisible();
+    release();
+    await expect(page.locator('.player-video, .player-subtitles')).toHaveCount(0);
+    expect(fixture.negotiations).toEqual([0]);
+  } finally { release(); }
+});
+
+for (const terminal of ['invalid binding', 'unmarked 429', 'partial VTT'] as const) {
+  test(`MSE external text rejects ${terminal} without interrupting video`, async ({ page }) => {
+    const fixture = await playbackFixture(page, 'external', { binding: terminal === 'invalid binding' ? 'invalid' : undefined });
+    let attempts = 0;
+    await page.route(externalTextRoute, route => {
+      attempts++;
+      if (terminal === 'partial VTT') return route.fulfill({ status: 206, contentType: vttType, body: 'WEBVTT\n\n' });
+      return route.fulfill({ status: 429, headers: { 'Retry-After': '1' } });
+    });
+    await signIn(page);
+    await page.goto('/#/player/guitu');
+    await expect(page.getByText('字幕暂不可用，视频可继续播放。')).toBeVisible();
+    const before = await videoState(page);
+    await expect.poll(async () => (await videoState(page)).time).toBeGreaterThan(before.time + 1.2);
+    expect(attempts).toBe(terminal === 'invalid binding' ? 0 : 1);
+    expect(fixture.negotiations).toEqual([0]);
+    expect(fixture.retirements).toEqual([]);
+    await expect(page.locator('.player-error')).toHaveCount(0);
+  });
+}
+
+test('MSE keeps HLS renditions when external text is not confirmed', async ({ page }) => {
+  const fixture = await playbackFixture(page, 'external', { binding: 'missing' });
+  await page.route('**/__fixture/growing/subtitles-0-*.vtt', route => route.fulfill({ contentType: vttType,
+    body: 'WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:139080\n\n00:00:00.000 --> 00:00:04.000\nLegacy rendition\n' }));
+  await signIn(page);
+  await page.goto('/#/player/guitu');
+  await expect(page.locator('.player-subtitles')).toHaveText('Legacy rendition');
+  expect(fixture.declaredFeatures).toEqual([[mseExternalFeature]]);
+  expect(fixture.renditionRequests).toContain(subtitlePlaylist);
+  await expect(page.locator('.player-video track[src^="blob:"]')).toHaveCount(0);
+});
 
 for (const mode of ['hls', 'direct'] as const) {
   test(`${mode} renders delayed VTT cues while A/V plays and seeks without another PlaybackInfo`, async ({ page }) => {

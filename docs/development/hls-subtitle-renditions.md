@@ -126,16 +126,18 @@ witness their invocation dependencies retain uncached, bounded extraction.
 This does not change font attachments, embedded burn-in, dynamic-source
 subtitles, or video encoding quotas.
 
-## Browser-owned text for finite native HLS
+## Browser-owned text for finite HLS
 
-The Goby web player prefers hls.js/MSE. Only its native HLS fallback declares
-`GobyNativeHLSExternalTextV1` in `PlaybackInfo.DeviceProfile.DeclaredFeatures`.
-For an eligible finite indexed video that needs generated MPEG-TS HLS, the
-server may confirm `GobyNativeHLSExternalText` on the selected media source.
-It contains the selected source stream index (`-1` for Off) and at most eight
-negotiated whole-source WebVTT URLs for allowed embedded text streams. No other
-playback mints these descriptors. It is not inferred from generic catalog
-subtitle URLs or from an HLS selection query.
+The Goby web player prefers hls.js/MSE. Its desktop Chromium MSE path declares
+`GobyMSEHLSExternalTextV1` in `PlaybackInfo.DeviceProfile.DeclaredFeatures`.
+The server may confirm `GobyMSEHLSExternalText` on the selected media source
+for eligible finite, single-rendition, whole-producer MPEG-TS file video. The
+native HLS fallback still uses `GobyNativeHLSExternalTextV1` and
+`GobyNativeHLSExternalText`; native startup recovery never applies to MSE.
+Both descriptors contain the actual selected source stream index (`-1` for Off)
+and at most eight negotiated whole-source WebVTT URLs for allowed embedded
+text streams. The descriptor is not inferred from generic catalog subtitle
+URLs or from an HLS selection query.
 
 The confirmed HLS master contains no subtitle rendition group, and setting up
 the media does not extract text. An independent authorized VTT GET schedules
@@ -144,16 +146,18 @@ its response retains whole-source cue times without a transport timestamp map.
 The issued URL binds the stream to the HLS registration, playback, device and
 source revision; the server checks binding and authority before admitting a
 read and again before delivery, including cached and conditional responses.
-This does not reserve an A/V delivery slot, change encoder identity or alter the
-ordinary standalone caption and legacy HLS contracts.
+This does not reserve, renew, or retire an A/V delivery lease, change encoder
+identity, or alter the ordinary standalone caption and legacy HLS contracts.
 
 The player owns one independent request/track for the selected subtitle. Its
 WebVTT validation, bounded preparation retries and subtitle-only failure state
 do not gate video. Switching available text tracks or turning them off keeps
-that A/V attachment and its source clock. A normal playback change still
-renegotiates, and closing or replacing playback cancels obsolete caption loads.
+that A/V attachment, its source clock, and the current play or pause state.
+The selection is reported on the existing play session. A normal playback
+change still renegotiates; closing or replacing playback cancels obsolete loads.
 This covers the local web overlay, not caption delivery to AirPlay or a native
-system player. Direct, hls.js/MSE, dynamic and bitmap delivery are unchanged.
+system player. Direct, dynamic, bitmap, external-player, and unqualified HLS
+paths, including Safari MSE, retain their previous delivery.
 
 ## Standard playlist entry points
 

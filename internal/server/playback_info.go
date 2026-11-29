@@ -216,10 +216,10 @@ func (s *Server) playbackInfo(w http.ResponseWriter, r *http.Request) {
 			conversionInput.Info = s.withIngestedDolbyVision(ctx, source, input.Info)
 		}
 		if !principal.IsApplicationKey() && !decision.DirectPlay && !decision.DirectStream {
-			if candidate, view, ok := playback.NativeHLSExternalTextCandidate(conversionInput, request, limits); ok {
+			if candidate, view, ok := playback.HLSExternalTextCandidate(conversionInput, request, limits); ok && (!view.MSE || !s.hls.generatedWindowsEnabled) {
 				planned, planErr := principalConversionDecision(principal, source, conversionInput, candidate, limits)
 				if planErr == nil && view.MatchesOutput(planned) {
-					planned.NativeExternalText = view
+					planned.ExternalText = view
 					conversion = planned
 				}
 			}
@@ -283,8 +283,9 @@ func (s *Server) playbackInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	recoveryOptIn := startupNegotiation != 0 && !decision.DirectPlay && !decision.DirectStream &&
 		(request.EnableTranscoding == nil || *request.EnableTranscoding) && request.DeviceProfile != nil &&
+		!conversion.ExternalText.MSE && conversion.ExternalText.MatchesOutput(conversion) &&
 		slices.Contains(request.DeviceProfile.DeclaredFeatures, nativeHLSStartupRecoveryFeature)
-	if recoveryOptIn && conversion.NativeExternalText.MatchesOutput(conversion) && s.hls.canOfferStartupAttempt(session, *conversion.Plan, hlsStartTicks) {
+	if recoveryOptIn && s.hls.canOfferStartupAttempt(session, *conversion.Plan, hlsStartTicks) {
 		release, err := s.hls.holdStartupNegotiation(playbackScopeForSession(session))
 		if err != nil {
 			s.hlsError(w, r, err)
@@ -355,10 +356,15 @@ func (s *Server) playbackInfo(w http.ResponseWriter, r *http.Request) {
 				}
 			} else {
 				s.hls.seedGeneratedWindowInitialIntent(hls, session, hlsStartTicks)
-				if conversion.NativeExternalText.MatchesOutput(conversion) {
-					dto["GobyNativeHLSExternalText"] = nativeHLSExternalTextDTO(hls, conversion.NativeExternalText, token)
-					if recoveryOptIn {
-						startupCandidate = hls
+				if view := conversion.ExternalText; view.MatchesOutput(conversion) {
+					text := hlsExternalTextDTO(hls, view, token)
+					if view.MSE {
+						dto["GobyMSEHLSExternalText"] = text
+					} else {
+						dto["GobyNativeHLSExternalText"] = text
+						if recoveryOptIn {
+							startupCandidate = hls
+						}
 					}
 				}
 				resource := "Videos"

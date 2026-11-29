@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -366,8 +367,8 @@ func TestHTTPNativeHLSExternalTextBindsColdCaptionsToOneAVSession(t *testing.T) 
 			PlaySessionID string `json:"PlaySessionId"`
 			ErrorCode     string
 			MediaSources  []struct {
-				Master   string                        `json:"TranscodingUrl"`
-				External *nativeHLSExternalTextViewDTO `json:"GobyNativeHLSExternalText"`
+				Master   string                  `json:"TranscodingUrl"`
+				External *hlsExternalTextViewDTO `json:"GobyNativeHLSExternalText"`
 			}
 		}
 		if json.Unmarshal(prepared.body, &response) != nil || response.ErrorCode != "" || len(response.MediaSources) != 1 || response.PlaySessionID == "" {
@@ -441,6 +442,143 @@ func TestHTTPNativeHLSExternalTextBindsColdCaptionsToOneAVSession(t *testing.T) 
 	conditional := http.Header{"If-None-Match": {completed.header.Get("ETag")}}
 	expectHLSHTTPStatus(t, h.request(t, http.MethodGet, caption, nil, conditional), http.StatusNotFound)
 	expectHLSHTTPStatus(t, h.request(t, http.MethodGet, fixture.standalone(index), nil, h.accounts.viewer.headers), http.StatusOK)
+}
+
+func TestHTTPMSEHLSExternalTextKeepsOneAVProducer(t *testing.T) {
+	h := newHLSHTTPFixture(t)
+	directory := t.TempDir()
+	indexes := newHLSEmbeddedTextSource(t, h, directory)
+	countHLSSubtitleExtractions(t, h, directory)
+	fixture := hlsSubtitleExtractionHTTPFixture{h: h, indexes: indexes, directory: directory}
+	block := filepath.Join(directory, "block")
+	if err := os.WriteFile(block, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(block)
+
+	const start = 3 * media.TicksPerSecond
+	var playID, masterURL string
+	var grants []hlsExternalTextTrackDTO
+	for _, selected := range []int{indexes[0], indexes[1], -1} {
+		prepared := h.request(t, http.MethodPost, "/emby/Items/"+h.item.ID+"/PlaybackInfo", map[string]any{
+			"IsPlayback": true, "EnableDirectPlay": false, "EnableDirectStream": false, "AllowVideoStreamCopy": false,
+			"SubtitleStreamIndex": selected, "StartTimeTicks": start, "CurrentPlaySessionId": playID,
+			"DeviceProfile": map[string]any{
+				"DeclaredFeatures":    []string{playback.MSEHLSExternalTextFeature, nativeHLSStartupRecoveryFeature},
+				"SupportedMediaTypes": "Video",
+				"TranscodingProfiles": []map[string]any{{"Type": "Video", "Container": "ts", "Protocol": "hls", "VideoCodec": "h264", "AudioCodec": "aac", "ManifestSubtitles": "vtt", "SegmentLength": 3}},
+				"SubtitleProfiles":    []map[string]any{{"Format": "vtt", "Method": "Hls"}, {"Format": "vtt", "Method": "External"}},
+			},
+		}, h.accounts.viewer.headers)
+		expectHLSHTTPStatus(t, prepared, http.StatusOK)
+		var response struct {
+			PlayID       string `json:"PlaySessionId"`
+			ErrorCode    string
+			MediaSources []struct {
+				Master   string                  `json:"TranscodingUrl"`
+				MSE      *hlsExternalTextViewDTO `json:"GobyMSEHLSExternalText"`
+				Native   *hlsExternalTextViewDTO `json:"GobyNativeHLSExternalText"`
+				Recovery *hlsStartupRecoveryDTO  `json:"GobyNativeHLSStartupRecovery"`
+			}
+		}
+		if json.Unmarshal(prepared.body, &response) != nil || response.ErrorCode != "" || len(response.MediaSources) != 1 || response.PlayID == "" {
+			t.Fatal("MSE playback did not negotiate a single source")
+		}
+		source := response.MediaSources[0]
+		if source.MSE == nil || source.MSE.SelectedStreamIndex != selected || len(source.MSE.Tracks) != len(indexes) ||
+			source.Native != nil || source.Recovery != nil || source.Master == "" || strings.Contains(source.Master, hlsStartupAttemptQuery) {
+			t.Fatal("MSE playback lost its text grant or acquired native-only recovery")
+		}
+		if playID == "" {
+			playID, masterURL, grants = response.PlayID, source.Master, source.MSE.Tracks
+		} else if response.PlayID != playID || source.Master != masterURL || !slices.Equal(source.MSE.Tracks, grants) {
+			t.Fatal("the selected text changed the A/V registration or granted URLs")
+		}
+	}
+	master := h.request(t, http.MethodGet, masterURL, nil, nil)
+	expectHLSHTTPStatus(t, master, http.StatusOK)
+	variants := hlsHTTPManifestChildren(master.body)
+	if len(variants) != 1 || !strings.Contains(variants[0], "/hls2/") || bytes.Contains(master.body, []byte("SUBTITLES")) {
+		t.Fatal("MSE master was not a single generated A/V rendition")
+	}
+	list := h.request(t, http.MethodGet, variants[0], nil, nil)
+	expectHLSHTTPStatus(t, list, http.StatusOK)
+	segments := hlsHTTPManifestChildren(list.body)
+	if len(segments) == 0 || !bytes.Contains(list.body, []byte("#EXT-X-START:TIME-OFFSET=3.")) || fixture.calls(t) != 0 {
+		t.Fatal("negotiating or loading A/V admitted caption work or moved the source origin")
+	}
+	token := h.accounts.viewer.headers.Get("X-Emby-Token")
+	segment := hlsHTTPURL(t, segments[0], token)
+	producerID := segment.Query().Get(hlsProducerQuery)
+	registrations := videoHTTPSessions(h, playID)
+	if producerID == "" || len(registrations) != 1 {
+		t.Fatal("the A/V playlist did not publish one bound producer")
+	}
+	registration := registrations[0]
+	registration.mu.Lock()
+	accessed := registration.accessed
+	registration.mu.Unlock()
+
+	a, b := "/emby"+grants[0].DeliveryURL, "/emby"+grants[1].DeliveryURL
+	expectSubtitlePreparing(t, h.request(t, http.MethodHead, a, nil, nil))
+	if fixture.calls(t) != 0 {
+		t.Fatal("caption HEAD admitted extraction")
+	}
+	expectSubtitlePreparing(t, h.request(t, http.MethodGet, a, nil, nil))
+	ready := fixture.running(t)
+	registration.mu.Lock()
+	readOnly := registration.accessed == accessed
+	registration.mu.Unlock()
+	if !readOnly {
+		t.Fatal("caption requests renewed the A/V registration")
+	}
+	expectHLSHTTPStatus(t, h.request(t, http.MethodGet, segments[0], nil, nil), http.StatusOK)
+	if err := os.Remove(block); err != nil {
+		t.Fatal(err)
+	}
+	waitSubtitleCache(t, ready)
+	report := func(event string, index int, paused bool) {
+		t.Helper()
+		expectHLSHTTPStatus(t, h.request(t, http.MethodPost, "/emby/Sessions/Playing"+event, map[string]any{
+			"ItemId": h.item.ID, "MediaSourceId": media.SourceID(h.item.ID), "PlaySessionId": playID,
+			"PositionTicks": start, "SubtitleStreamIndex": index, "IsPaused": paused,
+		}, h.accounts.viewer.headers), http.StatusNoContent)
+	}
+	report("", indexes[0], false)
+	first := readReadySubtitle(t, h, a, nil)
+	doc, err := subtitle.Parse(first.body, subtitle.FormatWebVTT)
+	if err != nil || len(doc.Cues) != 2 || doc.Cues[0].StartTicks != 25_000_000 || doc.Cues[0].EndTicks != 35_000_000 ||
+		bytes.Contains(first.body, []byte("X-TIMESTAMP-MAP")) || !bytes.Contains(first.body, []byte("English cross segment")) {
+		t.Fatal("the whole track lost its source-clock cue across the resume point")
+	}
+	report("/Progress", indexes[1], true)
+	second := readReadySubtitle(t, h, b, nil)
+	if !bytes.Contains(second.body, []byte("French cross segment")) {
+		t.Fatal("switching the independent URL did not return the other track")
+	}
+	report("/Progress", -1, true)
+	readReadySubtitle(t, h, a, nil)
+	if fixture.calls(t) != 2 {
+		t.Fatal("caption switches did not share the per-track extraction cache")
+	}
+	list = h.request(t, http.MethodGet, variants[0], nil, nil)
+	expectHLSHTTPStatus(t, list, http.StatusOK)
+	for _, child := range hlsHTTPManifestChildren(list.body) {
+		hlsGeneratedIdentityHTTPBoundID(t, child, producerID, token)
+	}
+	if sessions := videoHTTPSessions(h, playID); len(sessions) != 1 || sessions[0] != registration {
+		t.Fatal("A/B/Off replaced the A/V registration")
+	}
+	conditional := http.Header{"If-None-Match": {first.header.Get("ETag")}}
+	wrongDevice := strings.Replace(a, "DeviceId="+url.QueryEscape(h.accounts.viewer.deviceID), "DeviceId=unrelated", 1)
+	expectHLSHTTPStatus(t, h.request(t, http.MethodGet, wrongDevice, nil, conditional), http.StatusNotFound)
+	expectHLSHTTPStatus(t, h.request(t, http.MethodGet, strings.Replace(a, "api_key="+token, "api_key="+h.accounts.second.headers.Get("X-Emby-Token"), 1), nil, conditional), http.StatusNotFound)
+	expectHLSHTTPStatus(t, h.request(t, http.MethodGet, strings.Replace(a, "/Subtitles/"+strconv.Itoa(indexes[0])+"/", "/Subtitles/4000/", 1), nil, conditional), http.StatusNotFound)
+	h.policy(t, false)
+	expectHLSHTTPStatus(t, h.request(t, http.MethodGet, a, nil, conditional), http.StatusForbidden)
+	h.policy(t, true)
+	report("/Stopped", -1, true)
+	expectHLSHTTPStatus(t, h.request(t, http.MethodGet, a, nil, conditional), http.StatusNotFound)
 }
 
 func TestHTTPHLSEmbeddedSubtitleExtractionReusesSegmentsAndRechecksAuthority(t *testing.T) {

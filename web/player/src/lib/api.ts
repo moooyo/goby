@@ -9,8 +9,10 @@ const DEVICE_KEY = 'goby.player.device.v1';
 const FIELDS = 'Overview,OriginalTitle,ProductionYear,CommunityRating,OfficialRating,Genres,People,MediaSources,MediaStreams,Chapters,PrimaryImageAspectRatio,ChildCount,DateCreated';
 const CLIENT = 'Goby Player';
 const NATIVE_HLS_EXTERNAL_TEXT_FEATURE = 'GobyNativeHLSExternalTextV1';
+const MSE_HLS_EXTERNAL_TEXT_FEATURE = 'GobyMSEHLSExternalTextV1';
 const NATIVE_HLS_STARTUP_RECOVERY_FEATURE = 'GobyNativeHLSStartupRecoveryV1';
-type NativeHLSFeatures = { externalText?: boolean; startupRecovery?: boolean };
+export type HLSExternalTextTransport = 'native' | 'mse';
+type HLSFeatures = { externalText?: HLSExternalTextTransport; startupRecovery?: boolean };
 type Query = Record<string, string | number | boolean | undefined>;
 
 export class ApiError extends Error {
@@ -38,14 +40,18 @@ function newDeviceId(): string {
   return id;
 }
 
-export function browserDeviceProfile(options: PlaybackOptions = {}, native: NativeHLSFeatures = {}): object {
+export function browserDeviceProfile(options: PlaybackOptions = {}, hls: HLSFeatures = {}): object {
   const preset = ({ '1080p': [1920, 1080, 20_000_000], '720p': [1280, 720, 8_000_000], '480p': [854, 480, 3_000_000] } as const)[options.quality as '1080p' | '720p' | '480p'];
   const video = typeof document !== 'undefined' ? document.createElement('video') : undefined;
   const direct = [{ Type: 'Video', Container: 'mp4,m4v,mov', VideoCodec: 'h264', AudioCodec: 'aac,mp3' }];
   if (video?.canPlayType('video/webm; codecs="vp9, opus"')) direct.push({ Type: 'Video', Container: 'webm', VideoCodec: 'vp8,vp9', AudioCodec: 'opus,vorbis' });
   const features = [];
-  if (native.externalText) features.push(NATIVE_HLS_EXTERNAL_TEXT_FEATURE);
-  if (native.startupRecovery) features.push(NATIVE_HLS_STARTUP_RECOVERY_FEATURE);
+  if (hls.externalText === 'native') {
+    features.push(NATIVE_HLS_EXTERNAL_TEXT_FEATURE);
+    if (hls.startupRecovery) features.push(NATIVE_HLS_STARTUP_RECOVERY_FEATURE);
+  } else if (hls.externalText === 'mse') {
+    features.push(MSE_HLS_EXTERNAL_TEXT_FEATURE);
+  }
   return {
     Name: CLIENT, SupportedMediaTypes: 'Video', MaxStreamingBitrate: preset?.[2] ?? 120_000_000,
     ...(features.length > 0 && { DeclaredFeatures: features }),
@@ -262,17 +268,17 @@ export class GobyApi {
     return url.href;
   }
 
-  playbackInfo(id: string, options: PlaybackOptions = {}, native?: NativeHLSFeatures, signal?: AbortSignal): Promise<PlaybackInfo> {
+  playbackInfo(id: string, options: PlaybackOptions = {}, hls?: HLSFeatures, signal?: AbortSignal): Promise<PlaybackInfo> {
     const bitrate = ({ '1080p': 20_000_000, '720p': 8_000_000, '480p': 3_000_000 } as const)[options.quality as '1080p' | '720p' | '480p'];
     return this.request(`/emby/Items/${encodeURIComponent(id)}/PlaybackInfo`, { method: 'POST', signal, body: {
       UserId: this.userId(), IsPlayback: true, StartTimeTicks: options.startTimeTicks ?? 0, MediaSourceId: options.mediaSourceId,
       AudioStreamIndex: options.audioStreamIndex, SubtitleStreamIndex: options.subtitleStreamIndex,
       CurrentPlaySessionId: options.currentPlaySessionId, MaxStreamingBitrate: options.external ? undefined : bitrate ?? 120_000_000,
       EnableDirectPlay: options.external || !bitrate, EnableDirectStream: options.external || !bitrate, EnableTranscoding: !options.external,
-      AllowVideoStreamCopy: !bitrate, DeviceProfile: options.external ? undefined : browserDeviceProfile(options, native),
+      AllowVideoStreamCopy: !bitrate, DeviceProfile: options.external ? undefined : browserDeviceProfile(options, hls),
     } });
   }
-  async negotiatePlayback(id: string, options: PlaybackOptions = {}, native?: NativeHLSFeatures, signal?: AbortSignal): Promise<PlaybackSession> {
+  async negotiatePlayback(id: string, options: PlaybackOptions = {}, hls?: HLSFeatures, signal?: AbortSignal): Promise<PlaybackSession> {
     if (!options.external && (options.audioStreamIndex === undefined || options.subtitleStreamIndex === undefined)) {
       const item = await this.item(id, signal);
       const defaults = resolveItemPreferences(item);
@@ -284,7 +290,7 @@ export class GobyApi {
       await retiring.done;
       signal?.throwIfAborted();
     }
-    const info = await this.playbackInfo(id, options, native, signal);
+    const info = await this.playbackInfo(id, options, hls, signal);
     const source = options.mediaSourceId === undefined ? info.MediaSources?.[0] : info.MediaSources?.find(candidate => candidate.Id === options.mediaSourceId);
     if (info.ErrorCode || !source) throw new ApiError(422, info.ErrorCode || 'NoCompatibleStream', 'No compatible playback stream is available for this browser and account.');
     let url: string;
@@ -304,7 +310,7 @@ export class GobyApi {
     return { info, source, url: ownedUrl.href, method, startTimeTicks: options.startTimeTicks ?? 0, timelineOffsetSeconds: 0,
       subtitleUrl: method !== 'Transcode' && subtitle?.DeliveryUrl ? this.mediaUrl(subtitle.DeliveryUrl) : undefined };
   }
-  nativeExternalTextUrl(playback: PlaybackSession, itemId: string, index: number, raw: unknown): string | undefined {
+  hlsExternalTextUrl(playback: PlaybackSession, itemId: string, index: number, raw: unknown): string | undefined {
     if (typeof raw !== 'string' || !this.session) return;
     try {
       const subtitle = new URL(raw, window.location.origin);
