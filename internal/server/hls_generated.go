@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -300,13 +301,32 @@ func (h *hlsRuntime) generatedPlaylistFromProducer(ctx context.Context, session 
 		}
 		return child
 	})
-	if err == nil && start > 0 {
-		data = []byte(strings.Replace(string(data), "#EXTM3U\n", fmt.Sprintf("#EXTM3U\n#EXT-X-START:TIME-OFFSET=%d.%07d,PRECISE=YES\n", start/media.TicksPerSecond, start%media.TicksPerSecond), 1))
+	if err == nil {
+		data = withGeneratedHLSStartHint(data, session.key.plan, start)
 	}
 	if len(data) > maxHLSManifestBytes {
 		return nil, errHLSManifestLimit
 	}
 	return data, err
+}
+
+// The caller passes a rewritten, validated media playlist, which has canonical
+// line endings and no EXT-X-START of its own.
+func withGeneratedHLSStartHint(data []byte, plan transcode.Plan, start int64) []byte {
+	// An unfinished finite video EVENT playlist can look live to a native
+	// client. Spell out zero so the client does not choose a later segment.
+	// Finished playlists already have a natural start, even if labeled EVENT.
+	if start <= 0 {
+		if start != 0 || plan.SourceMode != "" || plan.DurationTicks <= 0 || plan.VideoStreamIndex < 0 ||
+			!bytes.Contains(data, []byte("\n#EXT-X-PLAYLIST-TYPE:EVENT\n")) || bytes.HasSuffix(data, []byte("#EXT-X-ENDLIST\n")) {
+			return data
+		}
+	}
+	const header = "#EXTM3U\n"
+	withHint := make([]byte, 0, len(data)+72)
+	withHint = append(withHint, header...)
+	withHint = fmt.Appendf(withHint, "#EXT-X-START:TIME-OFFSET=%d.%07d,PRECISE=YES\n", start/media.TicksPerSecond, start%media.TicksPerSecond)
+	return append(withHint, data[len(header):]...)
 }
 
 func (s *Server) hlsArtifact(audioOnly bool) http.HandlerFunc {
