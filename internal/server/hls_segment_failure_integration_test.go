@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/moooyo/goby/internal/diagnostics"
 	"github.com/moooyo/goby/internal/transcode"
@@ -139,34 +140,44 @@ func hlsSegmentFailureRecords(t *testing.T, output *hlsSegmentFailureLog, reques
 	if requestID == "" {
 		t.Fatal("response did not carry a request ID")
 	}
-	dec := json.NewDecoder(strings.NewReader(output.String()))
+	// The client can finish reading a Content-Length response before the
+	// server's deferred request-completion log is written. Wait for that
+	// record before asserting which failure events preceded it.
+	deadline := time.Now().Add(2 * time.Second)
 	for {
-		var entry map[string]any
-		if err := dec.Decode(&entry); errors.Is(err, io.EOF) {
-			break
-		} else if err != nil {
-			t.Fatal(err)
-		}
-		if entry["request_id"] != requestID {
-			continue
-		}
-		switch entry["event"] {
-		case "playback.operation.failed":
-			if failure != nil {
-				t.Fatal("duplicate HLS failure event")
+		failure, completion = nil, nil
+		dec := json.NewDecoder(strings.NewReader(output.String()))
+		for {
+			var entry map[string]any
+			if err := dec.Decode(&entry); errors.Is(err, io.EOF) {
+				break
+			} else if err != nil {
+				t.Fatal(err)
 			}
-			failure = entry
-		case "request.completed":
-			if completion != nil {
-				t.Fatal("duplicate request completion")
+			if entry["request_id"] != requestID {
+				continue
 			}
-			completion = entry
+			switch entry["event"] {
+			case "playback.operation.failed":
+				if failure != nil {
+					t.Fatal("duplicate HLS failure event")
+				}
+				failure = entry
+			case "request.completed":
+				if completion != nil {
+					t.Fatal("duplicate request completion")
+				}
+				completion = entry
+			}
 		}
+		if completion != nil {
+			return failure, completion
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no matching request completion")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	if completion == nil {
-		t.Fatal("no matching request completion")
-	}
-	return failure, completion
 }
 
 func assertHLSSegmentFailure(t *testing.T, output *hlsSegmentFailureLog, response hlsHTTPResponse, route, stage, class, code, jobID string) {
