@@ -76,6 +76,64 @@ func TestRequestLoggingMiddlewareUsesPatternAndAcceptedBytes(t *testing.T) {
 	}
 }
 
+func TestRequestLoggingDistinguishesSubtitleReadinessFromHTTPDelivery(t *testing.T) {
+	const id = "0123456789abcdef0123456789abcdef"
+	for _, tc := range []struct {
+		name     string
+		method   string
+		delta    time.Duration
+		status   int
+		readyKey string
+	}{
+		{"ready before request", http.MethodGet, -12 * time.Millisecond, http.StatusOK, "subtitle_ready_before_ms"},
+		{"ready within denied request", http.MethodGet, 3 * time.Millisecond, http.StatusForbidden, "subtitle_ready_after_ms"},
+		{"ready within aborted request", http.MethodGet, time.Nanosecond, 0, "subtitle_ready_after_ms"},
+		{"head", http.MethodHead, -5 * time.Millisecond, http.StatusOK, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, output := requestLoggingServer()
+			r := httptest.NewRequest(tc.method, "/emby/Videos/private-item/hls2/private-play/subtitles-0-segment-000000.vtt", nil)
+			r.Pattern = "GET /emby/Videos/{Id}/hls2/{PlaylistId}/{Artifact}"
+			w, complete := server.beginRequestLogging(httptest.NewRecorder(), r)
+			if timing := beginSubtitleRequest(w, r); timing != nil {
+				timing.embedded = true
+				timing.noteCache(subtitleCacheObservation{id: id, lookup: "hit", readyAt: w.started.Add(tc.delta)}, nil)
+				timing.render = subtitleSpan{w.started, w.started}
+			}
+			if tc.status != 0 {
+				w.WriteHeader(tc.status)
+			} else {
+				w.markAborted()
+			}
+			complete()
+			record := requestLoggingCompletion(t, output)
+			if tc.readyKey == "" {
+				if _, present := record["subtitle_attempt_id"]; present {
+					t.Fatal("HEAD was annotated as a video subtitle read")
+				}
+				return
+			}
+			if record["subtitle_attempt_id"] != id || record["subtitle_lookup"] != "hit" || record["subtitle_read"] != "ready" || record["subtitle_render_ms"] != float64(0) {
+				t.Fatalf("cache observations were lost: %v", record)
+			}
+			delta := tc.delta.Abs().Milliseconds()
+			if record[tc.readyKey] != float64(delta) {
+				t.Fatalf("readiness was rounded before choosing its clock: %v", record)
+			}
+			other := "subtitle_ready_before_ms"
+			if tc.readyKey == other {
+				other = "subtitle_ready_after_ms"
+			}
+			if _, present := record[other]; present {
+				t.Fatal("one read reported both directions of cache readiness")
+			}
+			if tc.status != 0 && record["status"] != float64(tc.status) || tc.status == 0 && (record["status"] != nil || record["outcome"] != "aborted") {
+				t.Fatalf("ready bytes changed the actual response result: %v", record)
+			}
+		})
+	}
+}
+
 func TestPlaybackFailureDiagnosticsKeepCauseAndRequestIDWithoutPrivateInput(t *testing.T) {
 	server, output := requestLoggingServer()
 	mux := http.NewServeMux()

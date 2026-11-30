@@ -122,7 +122,7 @@ func TestMediaPublicationJoinsSubtitleExtractionAndPropagatesUnknownRetirement(t
 		{name: "unknown", fault: media.ErrProcessRetirementUnknown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cache := newSubtitleExtractionCache()
+			cache := newSubtitleExtractionCache(nil)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			defer func() { _ = cache.close(ctx) }()
@@ -130,13 +130,13 @@ func TestMediaPublicationJoinsSubtitleExtractionAndPropagatesUnknownRetirement(t
 			started, canceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{}, 1)
 			defer func() { release <- struct{}{} }()
 			key := subtitleExtractionKey{item: "item", source: "source"}
-			if _, err := cache.findOrQueue(key, nil, func(work context.Context) ([]byte, error) {
+			if _, _, err := cache.findOrQueue(key, nil, func(work context.Context, _ *subtitleExtractionTiming) ([]byte, error) {
 				close(started)
 				<-work.Done()
 				close(canceled)
 				<-release
 				return nil, tc.fault
-			}); err != nil {
+			}, ""); err != nil {
 				t.Fatal(err)
 			}
 			waitSubtitleCache(t, started)

@@ -28,7 +28,9 @@ type diagnosticWrite struct {
 func (request *diagnosticWrite) complete(err error) {
 	if !request.completed {
 		request.completed = true
-		request.done <- err
+		if request.done != nil {
+			request.done <- err
+		}
 	}
 }
 
@@ -70,12 +72,40 @@ func (s *Store) stopWriter() {
 	<-done
 }
 
+func validDiagnosticLine(line []byte) bool {
+	return len(line) > 0 && len(line) <= MaxRecordBytes && line[len(line)-1] == '\n'
+}
+
+// Only the private diagnostic encoder may supply lines. The caller holds
+// writerMu and has already checked shutdown and both queue limits.
+func (s *Store) queueRecordLocked(ctx context.Context, line []byte, done chan error) {
+	s.writeQueue = append(s.writeQueue, &diagnosticWrite{ctx: ctx, line: bytes.Clone(line), done: done})
+	s.queuedBytes += len(line)
+	s.notifyWriterLocked()
+}
+
+func (s *Store) canQueueRecordLocked(line []byte) bool {
+	return len(s.writeQueue) < maxQueuedRecords && s.queuedBytes+len(line) <= maxQueuedBytes
+}
+
+// tryAppendRecord adds a best-effort record to the same bounded writer, with
+// no mutex wait, acknowledgement, fallback write, or new goroutine.
+func (s *Store) tryAppendRecord(line []byte) bool {
+	if s == nil || !validDiagnosticLine(line) || !s.writerMu.TryLock() {
+		return false
+	}
+	defer s.writerMu.Unlock()
+	if s.writerDone == nil || s.stoppingWrites() || !s.canQueueRecordLocked(line) {
+		return false
+	}
+	s.queueRecordLocked(context.Background(), line, nil)
+	return true
+}
+
 // appendRecord accepts one complete JSONL record from diagnosticHandler's
 // private JSON encoder. Raw external bytes must not enter this boundary.
-// Keep a queue-owned copy: the encoder's backing capacity is not the charged
-// line length, and callers may reuse their bytes after this method returns.
 func (s *Store) appendRecord(ctx context.Context, line []byte) error {
-	if len(line) == 0 || len(line) > MaxRecordBytes || line[len(line)-1] != '\n' {
+	if !validDiagnosticLine(line) {
 		return ErrInvalid
 	}
 	for {
@@ -88,15 +118,13 @@ func (s *Store) appendRecord(ctx context.Context, line []byte) error {
 			s.writerMu.Unlock()
 			return ErrUnavailable
 		}
-		if len(s.writeQueue) < maxQueuedRecords && s.queuedBytes+len(line) <= maxQueuedBytes {
-			request := &diagnosticWrite{ctx: ctx, line: bytes.Clone(line), done: make(chan error, 1)}
-			s.writeQueue = append(s.writeQueue, request)
-			s.queuedBytes += len(line)
-			s.notifyWriterLocked()
+		if s.canQueueRecordLocked(line) {
+			done := make(chan error, 1)
+			s.queueRecordLocked(ctx, line, done)
 			s.writerMu.Unlock()
 			// Accepted callers wait for the actual write outcome. Cancellation is
 			// checked before writing, but cannot retract a write already started.
-			return <-request.done
+			return <-done
 		}
 		changed := s.queueChanged
 		s.writerMu.Unlock()

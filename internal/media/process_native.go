@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/moooyo/goby/internal/commanddomain"
 )
@@ -151,7 +152,7 @@ func startNativeMediaProcessWithCounter(ctx context.Context, command *exec.Cmd, 
 		observed = true
 		return nil, commanddomain.ErrWaitOwnership
 	}
-	release, err := governor.acquire(ctx)
+	release, err := acquireSubtitleTimedMediaProcess(ctx, governor)
 	if err != nil {
 		child.notStarted()
 		observed = true
@@ -185,6 +186,9 @@ func startNativeMediaProcessWithCounter(ctx context.Context, command *exec.Cmd, 
 	owner.probeChild = child
 	child.bindClose(owner.close)
 	result = &mediaProcess{native: owner}
+	if timing := subtitleProcessTiming(ctx); timing != nil {
+		timing.launch = time.Now()
+	}
 	owner.process, resultErr = scope.Start(ctx, command)
 	if owner.process == nil {
 		if errors.Is(resultErr, commanddomain.ErrRetained) || errors.Is(resultErr, commanddomain.ErrWaitOwnership) || resultErr == nil {

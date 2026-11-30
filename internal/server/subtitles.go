@@ -97,9 +97,13 @@ func readSubtitleOptions(r *http.Request) (int, subtitle.Options, error) {
 
 // Every subtitle response (including a cache hit) starts with a fresh source
 // open. A bound HLS track keeps the extraction policy captured by its plan.
-func (s *Server) readSubtitleContentFor(ctx context.Context, principal identity.Principal, itemID, sourceID string, index int, format subtitle.Format, session *hlsSession, startExtraction bool, wait time.Duration) (library.SubtitleContent, error) {
+func (s *Server) readSubtitleContentFor(ctx context.Context, principal identity.Principal, itemID, sourceID string, index int, format subtitle.Format, session *hlsSession, startExtraction bool, wait time.Duration, timing *subtitleRequestTiming) (library.SubtitleContent, error) {
 	if index < 0 || sourceID == "" {
 		return library.SubtitleContent{}, library.ErrInvalidInput
+	}
+	if timing != nil {
+		timing.source.begin()
+		defer timing.source.endIfOpen()
 	}
 	subject := librarySubject(principal, principal.User.ID)
 	file, source, err := s.library.RevalidateMediaSourceFor(ctx, subject, itemID, sourceID, false)
@@ -129,6 +133,9 @@ func (s *Server) readSubtitleContentFor(ctx context.Context, principal identity.
 		_ = file.Close()
 		return library.SubtitleContent{}, library.ErrSourceChanged
 	}
+	if timing != nil {
+		timing.embedded = true
+	}
 	native := media.SubtitleExtractFormat(stream.Codec)
 	if native == "" || session == nil && !s.settingsForContext(ctx).Transcoding.EnableSubtitleExtraction {
 		_ = file.Close()
@@ -153,24 +160,47 @@ func (s *Server) readSubtitleContentFor(ctx context.Context, principal identity.
 		requestID, _ := ctx.Value(requestIDKey).(string)
 		key := subtitleExtractionKey{item: itemID, source: sourceID, version: version, index: index, codec: stream.Codec, format: native, tool: toolPath}
 		work := subtitleExtractionWork{key: key, tool: tool, command: command, actor: subtitleExtractionActor(principal), bound: session != nil, requestID: requestID}
-		var load func(context.Context) ([]byte, error)
+		var load subtitleExtractionLoader
 		if startExtraction {
-			load = func(lifetime context.Context) ([]byte, error) { return s.extractBackgroundSubtitle(lifetime, work) }
+			load = func(lifetime context.Context, timing *subtitleExtractionTiming) ([]byte, error) {
+				return s.extractBackgroundSubtitle(lifetime, work, timing)
+			}
 		}
-		data, err = s.subtitleExtractions.read(ctx, key, tool, wait, load)
+		if timing != nil {
+			timing.source.endNow()
+			timing.cache.begin()
+		}
+		var observation subtitleCacheObservation
+		data, observation, err = s.subtitleExtractions.read(ctx, key, tool, wait, load)
+		if timing != nil {
+			timing.cache.endNow()
+			timing.noteCache(observation, err)
+		}
 		if err == nil && session == nil {
 			// Waiting for shared work cannot borrow the admitting client's
 			// authority. Verify the standalone caller again before delivery.
+			if timing != nil {
+				timing.revalidate.begin()
+			}
 			var current *os.File
 			current, _, _, err = s.openSubtitleExtractionSource(ctx, work, false)
 			if err == nil {
 				err = current.Close()
 			}
+			if timing != nil {
+				timing.revalidate.endNow()
+			}
 		}
 	} else if !startExtraction {
 		err = errors.Join(errSubtitlePreparing, file.Close())
 	} else {
-		data, err = s.extractUncacheableSubtitle(ctx, command, file, source, stream, native)
+		var inline *subtitleExtractionTiming
+		if timing != nil {
+			timing.source.endNow()
+			inline = &timing.inline
+		}
+		data, err = s.extractUncacheableSubtitle(ctx, command, file, source, stream, native, inline)
+		timing.noteCache(subtitleCacheObservation{lookup: "inline"}, err)
 	}
 	if err != nil {
 		return library.SubtitleContent{}, err
@@ -181,18 +211,29 @@ func (s *Server) readSubtitleContentFor(ctx context.Context, principal identity.
 }
 
 // Keep aliases with unwitnessed invocation dependencies out of the shared cache.
-func (s *Server) extractUncacheableSubtitle(ctx context.Context, command string, file *os.File, source library.MediaFile, stream media.Stream, format string) (data []byte, resultErr error) {
+func (s *Server) extractUncacheableSubtitle(ctx context.Context, command string, file *os.File, source library.MediaFile, stream media.Stream, format string, timing *subtitleExtractionTiming) (data []byte, resultErr error) {
 	stage := "subtitle_input"
 	defer func() { s.logPlaybackFailure(ctx, stage, resultErr) }()
+	if timing != nil {
+		timing.readSetup.begin()
+	}
 	read, err := s.library.PrepareMediaSourceIO(ctx, source)
-	defer func() { resultErr = errors.Join(resultErr, closePrimaryMediaSource(file, read)) }()
+	if timing != nil {
+		timing.readSetup.endNow()
+	}
+	defer func() {
+		timing.cleanupStarted()
+		resultErr = errors.Join(resultErr, closePrimaryMediaSource(file, read))
+		timing.cleanupFinished()
+	}()
 	if err != nil {
 		return nil, err
 	}
-	err = read.Run(ctx, func(work context.Context) error {
+	err = timing.runRead(ctx, read.Run, func(work context.Context) error {
 		stage = "subtitle_extraction"
 		var err error
 		data, err = media.ExtractSubtitle(work, command, file, stream, format)
+		timing.cleanupStarted()
 		return err
 	})
 	return data, err
@@ -237,8 +278,15 @@ func (s *Server) subtitleStream(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 	principal := r.Context().Value(principalKey).(identity.Principal)
+	var timing *subtitleRequestTiming
+	if !ownedRequested {
+		timing = beginSubtitleRequest(w, r)
+	}
 	var textSession *hlsSession
 	if _, scoped := values["gobyhlsid"]; scoped {
+		if timing != nil {
+			timing.precheck.begin()
+		}
 		textSession, err = s.externalHLSTextSession(r, principal, values, index, options)
 		if err != nil {
 			s.playbackError(w, r, err)
@@ -246,7 +294,11 @@ func (s *Server) subtitleStream(w http.ResponseWriter, r *http.Request) {
 		}
 		stop := context.AfterFunc(textSession.ctx, cancel)
 		defer stop()
-		if err := s.verifyExternalHLSText(ctx, principal, textSession, index); err != nil {
+		err = s.verifyExternalHLSText(ctx, principal, textSession, index)
+		if timing != nil {
+			timing.precheck.endNow()
+		}
+		if err != nil {
 			s.externalHLSTextError(w, r, textSession, err)
 			return
 		}
@@ -260,7 +312,7 @@ func (s *Server) subtitleStream(w http.ResponseWriter, r *http.Request) {
 			err = library.ErrNotFound
 		}
 	} else {
-		content, err = s.readSubtitleContentFor(ctx, principal, r.PathValue("Id"), r.PathValue("MediaSourceId"), index, options.Format, textSession, r.Method == http.MethodGet, subtitleExtractionFastWait)
+		content, err = s.readSubtitleContentFor(ctx, principal, r.PathValue("Id"), r.PathValue("MediaSourceId"), index, options.Format, textSession, r.Method == http.MethodGet, subtitleExtractionFastWait, timing)
 	}
 	if err != nil {
 		if textSession != nil && (textSession.ctx.Err() != nil || errors.Is(err, library.ErrSourceChanged)) {
@@ -272,7 +324,13 @@ func (s *Server) subtitleStream(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	if timing != nil {
+		timing.parse.begin()
+	}
 	document, err := subtitle.Parse(content.Data, subtitle.Format(content.Info.Codec))
+	if timing != nil {
+		timing.parse.endNow()
+	}
 	if err != nil {
 		s.logPlaybackFailure(ctx, "subtitle_render", err)
 		s.subtitleError(w, r, err)
@@ -282,14 +340,27 @@ func (s *Server) subtitleStream(w http.ResponseWriter, r *http.Request) {
 		options.SourceClockWebVTT = true
 		options.CopyTimestamps = true
 	}
+	if timing != nil {
+		timing.render.begin()
+	}
 	result, err := subtitle.Render(document, options)
+	if timing != nil {
+		timing.render.endNow()
+	}
 	if err != nil {
 		s.logPlaybackFailure(ctx, "subtitle_render", err)
 		s.subtitleError(w, r, err)
 		return
 	}
 	if textSession != nil {
-		if err := s.verifyExternalHLSText(ctx, principal, textSession, index); err != nil {
+		if timing != nil {
+			timing.revalidate.begin()
+		}
+		err := s.verifyExternalHLSText(ctx, principal, textSession, index)
+		if timing != nil {
+			timing.revalidate.endNow()
+		}
+		if err != nil {
 			s.externalHLSTextError(w, r, textSession, err)
 			return
 		}

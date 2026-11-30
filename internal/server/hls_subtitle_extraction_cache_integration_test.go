@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -19,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/moooyo/goby/internal/diagnostics"
 	"github.com/moooyo/goby/internal/library"
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/playback"
@@ -881,19 +883,41 @@ func TestHTTPHLSEmbeddedSubtitleSymlinkWrapperPreservesInvocationResources(t *te
 		t.Fatal(err)
 	}
 	h.f.app.cfg.FFmpegPath = alias
+	var logs hlsSegmentFailureLog
+	h.f.app.log = slog.New(diagnostics.NewHandler(nil, slog.NewJSONHandler(&logs, nil)))
+	checkInline := func(response hlsHTTPResponse, want string) {
+		t.Helper()
+		_, completed := hlsSegmentFailureRecords(t, &logs, response.header.Get("X-Request-Id"))
+		if completed["subtitle_lookup"] != "inline" || completed["subtitle_read"] != want {
+			t.Fatalf("wrong inline subtitle observation: %v", completed)
+		}
+		for _, key := range []string{"subtitle_attempt_id", "subtitle_cache_ms", "subtitle_ready_before_ms", "subtitle_ready_after_ms"} {
+			if _, present := completed[key]; present {
+				t.Fatalf("inline extraction invented a cache field: %s", key)
+			}
+		}
+		for _, key := range []string{"read_setup_ms", "read_admission_ms", "subtitle_slot_ms", "process_admission_ms", "descriptor_stat_ms", "ffmpeg_wall_ms", "read_cleanup_ms"} {
+			if value, ok := completed[key].(float64); !ok || value < 0 || value != float64(int64(value)) {
+				t.Fatalf("missing or invalid inline phase: %s", key)
+			}
+		}
+	}
 	failure := filepath.Join(aliasDirectory, "fail")
 	if err := os.WriteFile(failure, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if response := h.request(t, http.MethodGet, fixture.children[0][0], nil, nil); response.status < 400 || fixture.retained() != 0 {
+	response := h.request(t, http.MethodGet, fixture.children[0][0], nil, nil)
+	if response.status < 400 || fixture.retained() != 0 {
 		t.Fatal("the configured alias's extraction failure was bypassed or cached")
 	}
+	checkInline(response, "failed")
 	if err := os.Remove(failure); err != nil {
 		t.Fatal(err)
 	}
 	for _, child := range fixture.children[0][:2] {
 		response := h.request(t, http.MethodGet, child, nil, nil)
 		expectHLSHTTPStatus(t, response, http.StatusOK)
+		checkInline(response, "ready")
 		if !bytes.Contains(response.body, []byte("Alias resource")) || bytes.Contains(response.body, []byte("Target resource")) {
 			t.Fatal("subtitle extraction changed the wrapper's configured $0-relative resource directory")
 		}

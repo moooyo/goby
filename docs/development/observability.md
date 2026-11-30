@@ -213,7 +213,79 @@ used. Use the `startup-recovery` route template and status in `request.completed
 to observe a grant or rejection. A claim's `200` grants one player reselection;
 it does not report media delivery or guarantee that the next media GET succeeds.
 A report of `503` after reselection still needs its own request ID and diagnostic.
-Keep attempt IDs, signed URLs, and credentials out of diagnostics.
+Keep native startup attempt IDs, signed URLs, and credentials out of diagnostics.
+
+### Embedded subtitle preparation
+
+For an embedded subtitle response, use its `X-Request-Id` to find
+`request.completed`. If it has `subtitle_attempt_id`, find
+`subtitle.preparation.settled` whose **`request_id`** equals that value. This is
+only the server-generated request ID of the GET that first queued the work,
+not a playback identifier, a credential, or a cache key. The first GET, later
+requests that join it, and cache hits can all refer to the same attempt, but
+retain their own HTTP request IDs. A canceled or timed-out HTTP waiter does not
+settle the shared attempt. Use the existing
+[subtitle preparation response marker](hls-subtitle-renditions.md#background-preparation-for-embedded-text) to tell a
+pending `503` or busy `429` from other responses with those statuses.
+
+The settlement describes one background attempt, starting at actual queue
+entry. Its `time` is the settlement instant, not the log write time.
+`duration_ms` runs from queue entry to settlement; `queue_ms` ends when the
+worker takes the entry, or at settlement if it never runs. Optional phases are:
+
+| Field | What it measures |
+| --- | --- |
+| `source_ms` | Initial source open, including policy, catalog/descriptor checks, tool identity, and any admission needed for that open |
+| `read_setup_ms`, `read_admission_ms` | Preparation of the source-read route/owner, then time to enter the read callback (or for admission to fail) |
+| `subtitle_slot_ms`, `process_admission_ms` | Waiting for the subtitle extraction slot, then for the media helper process governor; neither is an A/V encoder job slot |
+| `descriptor_stat_ms` | Time in the existing descriptor `Stat` calls before and, if reached, after the process |
+| `ffmpeg_wall_ms` | Elapsed time from attempting process launch through the existing wait and cleanup. It includes MKV reads, demuxing, output copying and process cleanup, not just CPU or physical disk/network I/O. It can be present for a failed launch. |
+| `read_cleanup_ms` | Source descriptor and read-lease cleanup |
+| `validate_ms`, `revalidate_ms` | Parsing the extracted document, then reopening and verifying current source/authority and tool identity before publication |
+| `publish_ms` | Cache settlement, including acquisition of the cache lock and copying the complete document on success |
+
+`subtitle_outcome=ready` means the complete document was published.
+`backoff` is a retained extraction failure; `failed`, `expired`, `cancelled`,
+`source_retired`, and `shutdown` describe other ways the attempt ended.
+`retirement_unknown` does not establish that the process exited;
+`worker_unavailable` means queued work could not start after a worker fault.
+No process or parsing times are invented for work that never reached them.
+This event is submitted best-effort to the existing bounded diagnostic store
+writer, after the cache can notify its waiters. It does not go to fallback
+output, and may be absent when diagnostics are disabled or the writer is busy,
+unhealthy, or stopping. A missing row does not establish that no work ran.
+Do not infer event ordering from the order of lines on disk.
+
+The `request.completed` fields describe a separate HTTP clock:
+
+- `subtitle_lookup` is `queued`, `joined`, `hit`, `backoff`, `not_admitted`, or
+  `inline`. A rejected admission or mismatched entry has no attempt ID. HEAD
+  does not add these fields. An unwitnessed tool alias runs inline: it can carry
+  the read and process phases above, but has no background attempt, cache wait,
+  or cache-readiness timestamp.
+- `subtitle_read` is `ready`, `preparing`, `busy`, `cancelled`, or `failed`.
+  Only a request that actually retrieves published cache bytes gets a readiness
+  field: `subtitle_ready_before_ms` is the time between publication and the
+  start of that request; `subtitle_ready_after_ms` means publication occurred
+  after the request started. The fields are mutually exclusive. A warm hit can
+  have a large value for `before` even if its own HTTP duration is short.
+- `subtitle_precheck_ms` is scoped whole-track authorization;
+  `subtitle_window_ms` is the legacy HLS body request's A/V window/transport
+  clock lookup, not extraction. `subtitle_source_ms` covers this request's own
+  source open and checks; `subtitle_cache_ms` covers lookup and any actual
+  wait. `subtitle_parse_ms`, `subtitle_render_ms`, and `subtitle_revalidate_ms`
+  report document handling and the existing post-wait or pre-delivery check.
+  A request can end after a precheck or window lookup without a cache observation.
+
+Durations use a monotonic clock and truncate to whole milliseconds; a measured
+phase shorter than one millisecond is `0`, an unreached phase is omitted. The
+phases are not an exhaustive accounting of the total. HTTP waiting can overlap
+background work: do not add it to the settlement duration. A gap after
+publication can include client retry scheduling or network time, which these
+server records cannot separate. `subtitle_read=ready` is not proof of HTTP
+success or on-screen subtitles: check `status`, `outcome`, and `bytes` for
+server-side delivery (a `304` need not send a body). No new fields describe
+sidecar delivery, attachments, burn-in, or A/V media responses.
 
 ## Linux file ownership, rotation, and quotas
 

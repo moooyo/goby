@@ -14,11 +14,13 @@ import (
 // directly after Hijack belong to the upgraded protocol and are not included.
 type requestLogWriter struct {
 	writer   http.ResponseWriter
+	started  time.Time
 	status   int
 	bytes    int64
 	aborted  bool
 	failed   bool
 	hijacked bool
+	subtitle *subtitleRequestTiming
 }
 
 func (w *requestLogWriter) Header() http.Header { return w.writer.Header() }
@@ -85,8 +87,7 @@ func (w *requestLogWriter) markAborted() { w.aborted = true }
 // but before any early response or recovery defer. The returned completion
 // function must itself be deferred so escaped panic values are rethrown intact.
 func (s *Server) beginRequestLogging(w http.ResponseWriter, r *http.Request) (*requestLogWriter, func()) {
-	response := &requestLogWriter{writer: w}
-	started := time.Now()
+	response := &requestLogWriter{writer: w, started: time.Now()}
 	return response, func() {
 		recovered := recover()
 		if recovered != nil {
@@ -115,7 +116,7 @@ func (s *Server) beginRequestLogging(w http.ResponseWriter, r *http.Request) (*r
 			}
 		}
 		attrs := []slog.Attr{
-			slog.String("route", route), slog.Int64("duration_ms", time.Since(started).Milliseconds()),
+			slog.String("route", route), slog.Int64("duration_ms", time.Since(response.started).Milliseconds()),
 			slog.Int64("bytes", response.bytes), slog.String("outcome", outcome),
 		}
 		if id, ok := r.Context().Value(requestIDKey).(string); ok {
@@ -130,6 +131,7 @@ func (s *Server) beginRequestLogging(w http.ResponseWriter, r *http.Request) (*r
 			attrs = append(attrs, slog.String("method", r.Method))
 		}
 		if s.log != nil {
+			attrs = response.subtitle.append(attrs, response.started)
 			// Request cancellation must not suppress its final diagnostic record.
 			// No request context, URL, headers, body, or error text reaches logging.
 			s.log.LogAttrs(context.Background(), slog.LevelInfo, "request completed", attrs...)

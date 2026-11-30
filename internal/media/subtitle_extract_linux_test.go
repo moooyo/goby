@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -128,6 +129,74 @@ func TestExtractSubtitleUsesAbsoluteStreamAndIsolatedBorrowedDescriptor(t *testi
 			}
 			subtitleExtractAssertBorrowedOffset(t, file, 7)
 		})
+	}
+}
+
+func TestExtractSubtitleTimingSeparatesSlotAndProcessAdmission(t *testing.T) {
+	for _, block := range []string{"subtitle slot", "process governor"} {
+		t.Run(block, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				file := subtitleExtractTestSource(t, []byte("synthetic input"))
+				// Use a bubble-owned semaphore so its wait is visible to the fake clock.
+				slots := subtitleExtractionSlots
+				subtitleExtractionSlots = make(chan struct{}, cap(slots))
+				defer func() { subtitleExtractionSlots = slots }()
+				switch block {
+				case "subtitle slot":
+					for range cap(subtitleExtractionSlots) {
+						subtitleExtractionSlots <- struct{}{}
+					}
+					defer func() {
+						for range cap(subtitleExtractionSlots) {
+							<-subtitleExtractionSlots
+						}
+					}()
+				case "process governor":
+					for range mediaProcessBackgroundLimit {
+						mediaProcessAdmissionTestAcquire(t, mediaProcessAdmission, WithBackgroundProcess(context.Background()))
+					}
+				}
+				var timing SubtitleExtractionTiming
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+				defer cancel()
+				_, err := ExtractBackgroundSubtitle(WithSubtitleExtractionTiming(ctx, &timing), "/never-started",
+					file, Stream{Index: 2, CodecType: "subtitle", Codec: "ass"}, "ass")
+				if !errors.Is(err, context.DeadlineExceeded) || !timing.Slot.Measured || timing.Process.Measured {
+					t.Fatalf("deadline or process phase changed: %+v, %v", timing, err)
+				}
+				if block == "subtitle slot" {
+					if timing.Slot.Elapsed != 15*time.Millisecond || timing.DescriptorStat.Measured || timing.ProcessAdmission.Measured {
+						t.Fatalf("slot wait was attributed to later work: %+v", timing)
+					}
+				} else if timing.ProcessAdmission.Elapsed != 15*time.Millisecond || !timing.ProcessAdmission.Measured || !timing.DescriptorStat.Measured || timing.Slot.Elapsed != 0 {
+					t.Fatalf("process admission was mixed with execution or subtitle slots: %+v", timing)
+				}
+				subtitleExtractAssertBorrowedOffset(t, file, 7)
+			})
+		})
+	}
+}
+
+func TestExtractSubtitleTimingRecordsLaunchAttemptAndSuccessfulJoin(t *testing.T) {
+	for _, missing := range []bool{false, true} {
+		file := subtitleExtractTestSource(t, []byte("synthetic output"))
+		var timing SubtitleExtractionTiming
+		executable, dir := subtitleExtractTestTool(t, "cat /proc/self/fd/3")
+		if missing {
+			executable = filepath.Join(dir, "missing-executable")
+		}
+		data, err := ExtractSubtitle(WithSubtitleExtractionTiming(context.Background(), &timing), executable, file,
+			Stream{Index: 2, CodecType: "subtitle", Codec: "ass"}, "ass")
+		if (err != nil) != missing || !timing.Process.Measured || !timing.ProcessAdmission.Measured || !timing.Slot.Measured || !timing.DescriptorStat.Measured {
+			t.Fatalf("launch/join observation: missing=%v, phases=%+v, error=%v", missing, timing, err)
+		}
+		if !missing && string(data) != "synthetic output" {
+			t.Fatal("timed subprocess changed the extraction result")
+		}
+		if got := len(subtitleExtractionSlots); got != 0 {
+			t.Fatal("timing changed execution-slot retirement")
+		}
+		subtitleExtractAssertBorrowedOffset(t, file, 7)
 	}
 }
 

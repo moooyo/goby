@@ -176,7 +176,7 @@ func New(ctx context.Context, cfg config.Config, db *pgxpool.Pool, users *identi
 		_ = catalog.Close(ctx)
 		return nil, err
 	}
-	app.subtitleExtractions = newSubtitleExtractionCache()
+	app.subtitleExtractions = newSubtitleExtractionCache(app.observeSubtitlePreparation)
 	app.notifier = newUserDataNotifier(catalog, hub)
 	app.catalogNotifier = newLibraryNotifier(catalog, hub)
 	app.serverPolicy, err = settings.NewServerPolicy(ctx, app.library)

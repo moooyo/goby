@@ -86,12 +86,14 @@ func (s *Server) openSubtitleExtractionSource(ctx context.Context, work subtitle
 	return file, source, stream, nil
 }
 
-func (s *Server) extractBackgroundSubtitle(ctx context.Context, work subtitleExtractionWork) (_ []byte, resultErr error) {
+func (s *Server) extractBackgroundSubtitle(ctx context.Context, work subtitleExtractionWork, timing *subtitleExtractionTiming) (_ []byte, resultErr error) {
 	if work.requestID != "" {
 		ctx = context.WithValue(ctx, requestIDKey, work.requestID)
 	}
 	stage := "subtitle_input"
 	defer func() { s.logPlaybackFailure(ctx, stage, resultErr) }()
+	timing.source.begin()
+	defer timing.source.endIfOpen()
 	if s.serverPolicy != nil {
 		watched, release, allowed := s.serverPolicy.Watch(ctx, work.actor.PeerIP)
 		if !allowed {
@@ -108,23 +110,30 @@ func (s *Server) extractBackgroundSubtitle(ctx context.Context, work subtitleExt
 		return nil, library.ErrUnavailable
 	}
 	file, source, stream, err := s.openSubtitleExtractionSource(ctx, work, true)
+	timing.source.endNow()
 	if err != nil {
 		return nil, err
 	}
+	timing.readSetup.begin()
 	read, err := s.library.PrepareMediaSourceIO(ctx, source)
+	timing.readSetup.endNow()
+	defer timing.cleanupFinished()
 	if err != nil {
+		timing.cleanupStarted()
 		return nil, errors.Join(err, file.Close())
 	}
 	var data []byte
 	err = func() (result error) {
 		defer func() {
 			if file != nil {
+				timing.cleanupStarted()
 				result = errors.Join(result, closePrimaryMediaSource(file, read))
 			}
 		}()
-		return read.Run(ctx, func(execution context.Context) (result error) {
+		return timing.runRead(ctx, read.Run, func(execution context.Context) (result error) {
 			// Close the descriptor before returning the active background lease.
 			defer func() {
+				timing.cleanupStarted()
 				result = errors.Join(result, closePrimaryMediaSource(file, read))
 				file = nil
 			}()
@@ -133,16 +142,22 @@ func (s *Server) extractBackgroundSubtitle(ctx context.Context, work subtitleExt
 			return result
 		})
 	}()
+	timing.cleanupFinished()
 	if err != nil {
 		return nil, err
 	}
 	stage = "subtitle_render"
-	if _, err := subtitle.Parse(data, subtitle.Format(work.key.format)); err != nil {
+	timing.validate.begin()
+	_, err = subtitle.Parse(data, subtitle.Format(work.key.format))
+	timing.validate.endNow()
+	if err != nil {
 		return nil, err
 	}
 	stage = "subtitle_input"
 	// Verify the current catalog entry after closing the original descriptor.
 	// The same still-open inode alone would not detect a replaced directory entry.
+	timing.revalidate.begin()
+	defer timing.revalidate.endNow()
 	file, _, _, err = s.openSubtitleExtractionSource(ctx, work, true)
 	if err != nil {
 		return nil, err

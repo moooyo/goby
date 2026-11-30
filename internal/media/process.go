@@ -91,6 +91,9 @@ func runLimitedFilesOutput(ctx context.Context, timeout time.Duration, maxStdout
 		// cleanup before reading its output, and retain any retirement fault.
 		err = errors.Join(err, process.Close())
 	}
+	if timing := subtitleProcessTiming(processContext); timing != nil && !timing.launch.IsZero() {
+		timing.Process.add(timing.launch)
+	}
 	if stdout.exceeded || stderr.exceeded {
 		return mediaProcessOutput{}, errors.Join(fmt.Errorf("%s: %w", filepath.Base(executable), ErrOutputLimit), err)
 	}
@@ -188,7 +191,7 @@ func startConventionalMediaProcessWithCapability(ctx context.Context, command *e
 	if cohort, _ := ctx.Value(probeRetirementContextKey{}).(*probeRetirementCohort); cohort != nil && !supported {
 		return nil, commanddomain.ErrUnavailable
 	}
-	release, err := governor.acquire(ctx)
+	release, err := acquireSubtitleTimedMediaProcess(ctx, governor)
 	if err != nil {
 		return nil, err
 	}
@@ -208,6 +211,9 @@ func startConventionalMediaProcessWithCapability(ctx context.Context, command *e
 	process := &mediaProcess{command: command, release: release, retainForCleanup: retainForCleanup}
 	if err := process.attachProbeRetirement(ctx); err != nil {
 		return nil, err
+	}
+	if timing := subtitleProcessTiming(ctx); timing != nil {
+		timing.launch = time.Now()
 	}
 	if err := command.Start(); err != nil {
 		process.probeChild.notStarted()

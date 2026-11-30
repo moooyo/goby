@@ -71,7 +71,7 @@ func extractTextSubtitle(ctx context.Context, executable string, input *os.File,
 		"-protocol_whitelist", "file,pipe", "-format_whitelist", probeFormats,
 		"-i", "/proc/self/fd/3", "-map", "0:" + strconv.Itoa(stream.Index), "-vn", "-an", "-dn",
 		"-c:s", codec, "-f", muxer, "pipe:1"}
-	return extractSubtitleBytes(ctx, executable, input, stream.Index, MaxSubtitleExtractionBytes, timeout, args)
+	return extractSubtitleBytes(ctx, executable, input, stream.Index, MaxSubtitleExtractionBytes, timeout, args, subtitleExtractionTiming(ctx))
 }
 
 // FontAttachment identifies only embedded OpenType/TrueType fonts. Metadata is
@@ -101,7 +101,7 @@ func ExtractFontAttachment(ctx context.Context, executable string, input *os.Fil
 		"-dump_attachment:" + strconv.Itoa(stream.Index), "pipe:1",
 		"-protocol_whitelist", "file,pipe", "-format_whitelist", probeFormats,
 		"-i", "/proc/self/fd/3", "-map", "0:v:0?", "-map", "0:a:0?", "-t", "0", "-f", "null", "-"}
-	data, err := extractSubtitleBytes(ctx, executable, input, stream.Index, MaxFontAttachmentBytes, inlineSubtitleExtractionTimeout, args)
+	data, err := extractSubtitleBytes(ctx, executable, input, stream.Index, MaxFontAttachmentBytes, inlineSubtitleExtractionTimeout, args, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -111,27 +111,50 @@ func ExtractFontAttachment(ctx context.Context, executable string, input *os.Fil
 	return data, nil
 }
 
-func extractSubtitleBytes(ctx context.Context, executable string, input *os.File, index, limit int, timeout time.Duration, args []string) ([]byte, error) {
+func extractSubtitleBytes(ctx context.Context, executable string, input *os.File, index, limit int, timeout time.Duration, args []string, timing *SubtitleExtractionTiming) ([]byte, error) {
 	if input == nil || index < 0 || index > 4095 || strings.TrimSpace(executable) == "" || strings.ContainsAny(executable, "\x00\r\n") {
 		return nil, ErrSubtitleExtraction
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	var started time.Time
+	if timing != nil {
+		started = time.Now()
+	}
 	select {
 	case subtitleExtractionSlots <- struct{}{}:
 		defer func() { <-subtitleExtractionSlots }()
 	case <-ctx.Done():
+		if timing != nil {
+			timing.Slot.add(started)
+		}
 		return nil, ctx.Err()
 	}
+	if timing != nil {
+		timing.Slot.add(started)
+		started = time.Now()
+	}
 	before, err := input.Stat()
+	if timing != nil {
+		timing.DescriptorStat.add(started)
+	}
 	if err != nil || !before.Mode().IsRegular() {
 		return nil, ErrSubtitleExtraction
+	}
+	if timing != nil {
+		ctx = context.WithValue(ctx, subtitleProcessLaunchKey{}, timing)
 	}
 	data, err := runLimitedFiles(ctx, timeout, limit, executable, []*os.File{input}, args...)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrSubtitleExtraction, err)
 	}
+	if timing != nil {
+		started = time.Now()
+	}
 	after, err := input.Stat()
+	if timing != nil {
+		timing.DescriptorStat.add(started)
+	}
 	if err != nil || !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) || FileChangeTime(before) != FileChangeTime(after) {
 		return nil, ErrSubtitleExtraction
 	}

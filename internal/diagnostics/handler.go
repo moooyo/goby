@@ -66,6 +66,24 @@ func (h *diagnosticHandler) Handle(ctx context.Context, record slog.Record) erro
 	if ctx.Value(diagnosticContextKey{}) != nil {
 		return errDiagnosticRecursion
 	}
+	safe, line, err := h.encode(ctx, record)
+	if err != nil {
+		return err
+	}
+	var storeErr error
+	if h.store != nil {
+		storeErr = h.store.appendRecord(ctx, line)
+	}
+	var fallbackErr error
+	if h.fallback != nil {
+		fallbackErr = handleDiagnosticFallback(h.fallback, context.WithValue(ctx, diagnosticContextKey{}, true), safe)
+	}
+	return errors.Join(storeErr, fallbackErr)
+}
+
+// Both durable logging and best-effort subtitle settlements use this private
+// encoder. Only its allowlisted JSON can enter the writer queue.
+func (h *diagnosticHandler) encode(ctx context.Context, record slog.Record) (slog.Record, []byte, error) {
 	spec := diagnosticEventFor(record.Message)
 	levels := make([][]slog.Attr, len(h.groups)+1)
 	budget := maxDiagnosticAttrs
@@ -105,26 +123,18 @@ func (h *diagnosticHandler) Handle(ctx context.Context, record slog.Record) erro
 		safe.AddAttrs(attrs...)
 		var buffer bytes.Buffer
 		if err := slog.NewJSONHandler(&buffer, nil).Handle(ctx, safe); err != nil {
-			return errDiagnosticEncoding
+			return slog.Record{}, nil, errDiagnosticEncoding
 		}
 		if buffer.Len() <= MaxRecordBytes {
 			line = buffer.Bytes()
 			break
 		}
 		if len(attrs) == 0 {
-			return errDiagnosticEncoding
+			return slog.Record{}, nil, errDiagnosticEncoding
 		}
 		attrs = attrs[:len(attrs)-1]
 	}
-	var storeErr error
-	if h.store != nil {
-		storeErr = h.store.appendRecord(ctx, line)
-	}
-	var fallbackErr error
-	if h.fallback != nil {
-		fallbackErr = handleDiagnosticFallback(h.fallback, context.WithValue(ctx, diagnosticContextKey{}, true), safe)
-	}
-	return errors.Join(storeErr, fallbackErr)
+	return safe, line, nil
 }
 
 func (h *diagnosticHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
@@ -309,8 +319,36 @@ func freezeDiagnosticValue(attr slog.Attr) (slog.Attr, bool) {
 		return diagnosticInteger(attr, 0, 4097)
 	case "captured_bytes":
 		return diagnosticInteger(attr, 0, 4096)
-	case "duration_ms":
+	case "duration_ms", "queue_ms", "source_ms", "read_setup_ms", "read_admission_ms", "subtitle_slot_ms", "process_admission_ms",
+		"ffmpeg_wall_ms", "descriptor_stat_ms", "read_cleanup_ms", "validate_ms", "revalidate_ms", "publish_ms",
+		"subtitle_precheck_ms", "subtitle_window_ms", "subtitle_source_ms", "subtitle_cache_ms", "subtitle_parse_ms", "subtitle_render_ms", "subtitle_revalidate_ms",
+		"subtitle_ready_before_ms", "subtitle_ready_after_ms":
 		return diagnosticInteger(attr, 0, int64((7*24*time.Hour)/time.Millisecond))
+	case "subtitle_attempt_id":
+		if value.Kind() == slog.KindString && len(value.String()) == 32 && diagnosticIDAllowed(value.String()) {
+			return slog.String(key, strings.ToLower(value.String())), true
+		}
+	case "subtitle_lookup":
+		if value.Kind() == slog.KindString {
+			switch value.String() {
+			case "queued", "joined", "hit", "backoff", "not_admitted", "inline":
+				return slog.String(key, value.String()), true
+			}
+		}
+	case "subtitle_read":
+		if value.Kind() == slog.KindString {
+			switch value.String() {
+			case "ready", "preparing", "busy", "cancelled", "failed":
+				return slog.String(key, value.String()), true
+			}
+		}
+	case "subtitle_outcome":
+		if value.Kind() == slog.KindString {
+			switch value.String() {
+			case "ready", "backoff", "failed", "expired", "cancelled", "source_retired", "shutdown", "retirement_unknown", "worker_unavailable":
+				return slog.String(key, value.String()), true
+			}
+		}
 	case "status":
 		return diagnosticInteger(attr, 100, 599)
 	case "exit_code":
@@ -542,7 +580,13 @@ var diagnosticEvents = func() map[string]diagnosticEvent {
 	add("server.stopped", "server stopped", "error_class")
 	add("server.shutdown.completed", "server shutdown completed", "duration_ms")
 	add("server.shutdown.failed", "background work did not close cleanly", "error_class")
-	add("request.completed", "request completed", "request_id", "method", "route", "status", "duration_ms", "bytes", "outcome")
+	add("request.completed", "request completed", "request_id", "method", "route", "status", "duration_ms", "bytes", "outcome",
+		"subtitle_attempt_id", "subtitle_lookup", "subtitle_read", "subtitle_precheck_ms", "subtitle_window_ms", "subtitle_source_ms", "subtitle_cache_ms",
+		"subtitle_parse_ms", "subtitle_render_ms", "subtitle_revalidate_ms", "subtitle_ready_before_ms", "subtitle_ready_after_ms",
+		"read_setup_ms", "read_admission_ms", "subtitle_slot_ms", "process_admission_ms", "ffmpeg_wall_ms", "descriptor_stat_ms", "read_cleanup_ms")
+	add(subtitlePreparationEvent, "subtitle preparation settled", "request_id", "subtitle_outcome", "duration_ms", "queue_ms", "source_ms",
+		"read_setup_ms", "read_admission_ms", "subtitle_slot_ms", "process_admission_ms", "ffmpeg_wall_ms", "descriptor_stat_ms", "read_cleanup_ms",
+		"validate_ms", "revalidate_ms", "publish_ms")
 	add("request.panic", "request panic", "request_id")
 	add("playback.operation.failed", "playback operation failed", "request_id", "job_id", "job_failure", "playback_stage", "error_class", "hls_error_code", "status")
 	add("activity.retention.retry", "activity retention will retry", "error_class")

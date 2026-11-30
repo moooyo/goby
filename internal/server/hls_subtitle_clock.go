@@ -44,12 +44,22 @@ func (s *Server) serveGeneratedHLSSubtitle(w http.ResponseWriter, r *http.Reques
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
+	track, ok := transcode.HLSSubtitleTrackAt(session.key.plan, slot)
+	var timing *subtitleRequestTiming
+	if ok && track.ExternalTag == "" {
+		timing = beginSubtitleRequest(w, r)
+	}
+	if timing != nil {
+		timing.window.begin()
+	}
 	_, windows, delta, err := s.hls.subtitleMediaWindow(ctx, session, input, producerIDs...)
+	if timing != nil {
+		timing.window.endNow()
+	}
 	if err != nil {
 		return false, false, err
 	}
 	principal := r.Context().Value(principalKey).(identity.Principal)
-	track, ok := transcode.HLSSubtitleTrackAt(session.key.plan, slot)
 	if !ok {
 		s.hlsError(w, r, transcode.ErrJobNotFound)
 		return false, false, nil
@@ -60,7 +70,7 @@ func (s *Server) serveGeneratedHLSSubtitle(w http.ResponseWriter, r *http.Reques
 		return false, false, nil
 	}
 	w.Header().Add("Vary", "Prefer")
-	content, err := s.readSubtitleContentFor(ctx, principal, session.key.scope.ItemID, session.key.scope.SourceID, track.StreamIndex, subtitle.FormatWebVTT, session, true, hlsSubtitleExtractionWait(r.Header))
+	content, err := s.readSubtitleContentFor(ctx, principal, session.key.scope.ItemID, session.key.scope.SourceID, track.StreamIndex, subtitle.FormatWebVTT, session, true, hlsSubtitleExtractionWait(r.Header), timing)
 	if err != nil {
 		switch {
 		case permanentHLSError(err) || errors.Is(err, context.Canceled):
@@ -72,24 +82,43 @@ func (s *Server) serveGeneratedHLSSubtitle(w http.ResponseWriter, r *http.Reques
 		// source failure still follows the normal HLS error path.
 		return false, !permanentHLSError(err), nil
 	}
+	if timing != nil {
+		timing.parse.begin()
+	}
 	document, err := subtitle.Parse(content.Data, subtitle.Format(content.Info.Codec))
+	if timing != nil {
+		timing.parse.endNow()
+	}
 	if err != nil {
 		s.logPlaybackFailure(ctx, "subtitle_render", err)
 		s.subtitleError(w, r, err)
 		return false, true, nil
 	}
 	var result subtitle.Result
+	if timing != nil {
+		timing.render.begin()
+	}
 	if sequence < 0 {
 		result, err = subtitle.RenderHLS(document, view.OffsetTicks, delta)
 	} else {
 		result, err = subtitle.RenderHLSWindow(document, max(0, window.Start), max(0, window.End), view.OffsetTicks, delta)
+	}
+	if timing != nil {
+		timing.render.endNow()
 	}
 	if err != nil {
 		s.logPlaybackFailure(ctx, "subtitle_render", err)
 		s.subtitleError(w, r, err)
 		return false, true, nil
 	}
-	if !s.revalidateGeneratedHLS(ctx, w, r, session) {
+	if timing != nil {
+		timing.revalidate.begin()
+	}
+	allowed := s.revalidateGeneratedHLS(ctx, w, r, session)
+	if timing != nil {
+		timing.revalidate.endNow()
+	}
+	if !allowed {
 		return false, false, nil
 	}
 	if err := ctx.Err(); err != nil {
