@@ -193,7 +193,16 @@ func RewriteMediaPlaylist(data []byte, childURL func(MediaSegment) string) ([]by
 // required only when the playlist contains an initialization map.
 func RewriteMediaPlaylistWithMap(data []byte, segmentURL func(MediaSegment) string, initURL func(string) string) ([]byte, error) {
 	playlist, err := ParseMediaPlaylist(data)
-	if err != nil || segmentURL == nil || (playlist.InitName != "" && initURL == nil) {
+	if err != nil {
+		return nil, err
+	}
+	return playlist.RewriteURLs(segmentURL, initURL)
+}
+
+// RewriteURLs renders a validated ParseMediaPlaylist result with public child
+// URLs. Callers that inspect coverage can render the same snapshot they checked.
+func (playlist MediaPlaylist) RewriteURLs(segmentURL func(MediaSegment) string, initURL func(string) string) ([]byte, error) {
+	if segmentURL == nil || (playlist.InitName != "" && initURL == nil) {
 		return nil, ErrInvalidPlaylist
 	}
 	var result strings.Builder

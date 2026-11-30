@@ -292,6 +292,7 @@ func (h *hlsRuntime) runAdmission(session *hlsSession, pending *hlsAdmission, ga
 			session.producers = append(session.producers, producer)
 			if transcode.GeneratedHLS(pending.spec.Plan) {
 				session.generatedProducerStarted = true
+				session.bindStartupCoverageProducerLocked(pending, producer.id)
 			}
 			session.accessed = time.Now()
 		}

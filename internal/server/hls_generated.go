@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"strconv"
@@ -279,20 +278,27 @@ func (h *hlsRuntime) generatedPlaylistFromProducer(ctx context.Context, session 
 	if err != nil {
 		return nil, err
 	}
-	defer handle.Close()
+	bound := producerID != ""
 	producerID = handle.EncodingID()
 	if producerID == "" {
+		_ = handle.Close()
 		return nil, transcode.ErrOutputUnavailable
 	}
-	data, err := io.ReadAll(io.LimitReader(handle, transcode.MaxPlaylistBytes+1))
+	playlist, err := readGeneratedMediaPlaylist(handle)
 	if err != nil {
 		return nil, err
+	}
+	if !bound && resource == "Videos" && name == "main.m3u8" && hlsStartupID(ctx) != "" {
+		playlist, err = h.waitStartupCoverage(ctx, session, producerID, name, start, playlist)
+		if err != nil {
+			return nil, err
+		}
 	}
 	prefix := ""
 	if name != "main.m3u8" {
 		prefix = strings.TrimSuffix(name, ".m3u8") + "-"
 	}
-	data, err = transcode.RewriteMediaPlaylistWithMap(data, func(segment transcode.MediaSegment) string {
+	data, err := playlist.RewriteURLs(func(segment transcode.MediaSegment) string {
 		if !hlsPlanArtifact(session.key.plan, segment.Name) || !strings.HasPrefix(segment.Name, prefix+"segment-") {
 			return ""
 		}

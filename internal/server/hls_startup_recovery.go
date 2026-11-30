@@ -41,6 +41,9 @@ type hlsStartupAttempt struct {
 	claimUntil             time.Time
 	claiming               bool
 	consumed               bool
+	granted                bool
+	coverageProducer       string
+	coverageUntil          time.Time
 }
 
 func hlsStartupRecoveryPlan(plan transcode.Plan) bool {
@@ -129,8 +132,8 @@ func (h *hlsRuntime) replaceStartupAttempt(ctx context.Context, negotiation uint
 	}
 	var issued string
 	for _, session := range h.byScope[scope] {
-		session.startupNegotiation = negotiation
 		session.mu.Lock()
+		session.startupNegotiation = negotiation
 		if attempt := session.startupAttempt; attempt != nil && !session.generatedProducerStarted {
 			session.startupAttempt = nil
 			if pending := session.admission; pending != nil && hlsStartupID(pending.request) == attempt.id {
@@ -418,6 +421,13 @@ func (s *Server) claimHLSStartupRecovery(w http.ResponseWriter, r *http.Request)
 		s.hlsError(w, r, err)
 		return
 	}
+	// Only the successfully completed authority transaction arms the optional
+	// playlist wait. Consumption alone can survive a failed transaction.
+	session.mu.Lock()
+	if session.matchesStartupAttemptLocked(attemptID) && receipt.currentOutcomeLocked(session) && ctx.Err() == nil {
+		receipt.granted = true
+	}
+	session.mu.Unlock()
 	jsonResponse(w, http.StatusOK, struct {
 		RetryAfterMS int `json:"RetryAfterMs"`
 	}{RetryAfterMS: 1000})

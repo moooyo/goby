@@ -53,6 +53,20 @@ checks. A claim does not start a producer, reserve a media slot, extend the medi
 lease, or bypass subsequent authorization or admission. A Stop or revocation
 after a grant still fences the next actual media GET.
 
+## First media playlist after a grant
+
+After the original primary GET attaches the next whole producer, the server
+may briefly wait for that producer's growing `EVENT` playlist to cover more
+media beyond the requested start. It uses the contiguous, published `EXTINF`
+durations and returns immediately once they cover three target durations after
+that start, or when the producer actually publishes `ENDLIST`. The optional wait
+has one shared 450 ms limit from the first valid snapshot and cannot extend the
+original receipt window. Parallel initial GETs share that limit; later reloads
+cannot restart it. At expiry the current valid snapshot is served through the
+same source and policy checks. No extra HTTP request, new producer, guessed
+segment, or synthesized `ENDLIST` is needed. A normal startup, unclaimed
+receipt, bound segment, master, or `HEAD` does not use this wait.
+
 ## Player behavior
 
 Only the current playback's eligible pre-metadata error can trigger a claim.
