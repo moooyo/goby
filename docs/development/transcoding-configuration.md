@@ -38,6 +38,7 @@ concrete settings.
 | `GOBY_FFMPEG` | `ffmpeg` | FFmpeg executable; select the private phase 1 binary for its required encoders and strict Dolby Vision filter |
 | `GOBY_FFPROBE` | `ffprobe` | ffprobe executable from the same FFmpeg build |
 | `GOBY_TRANSCODING_ENABLED` | `true` | Boolean |
+| `GOBY_NATIVE_HLS_3S_PILOT` | `false` | Startup-only opt-in for the [native HLS pilot](../api/native-hls-startup-recovery.md#three-second-segment-pilot); use a separate test instance |
 | `GOBY_TRANSCODE_CACHE` | `/var/cache/goby/transcodes` | Canonical absolute Linux directory, excluding `/` |
 | `GOBY_TRANSCODE_THREADS` | `2` | 1–64 per FFmpeg thread setting |
 | `GOBY_TRANSCODE_MAX_JOBS` | `2` | 1–64 running jobs |

@@ -300,10 +300,13 @@ func (s *Server) playbackInfo(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	token, _, _ := parseEmbyCredentials(r)
+	if planning.NativeHLS3SPilot && recoveryOptIn && !principal.IsApplicationKey() {
+		conversion = s.hls.withNativeHLS3SPilot(session, conversion, hlsStartTicks, token)
+	}
 	s.resolvePlaybackAnalysisIntro(ctx, librarySubject(principal, principal.User.ID), &source)
 	s.resolveItemAnalysisCredits(ctx, librarySubject(principal, principal.User.ID), &source.Item, source.SourceID)
 	dto := originalSourceDTO(source.Item, transcoding)
-	token, _, _ := parseEmbyCredentials(r)
 	addSubtitleDeliveryCredentials(dto, source.Item.ID, token, formats, transcoding)
 	dto["SupportsDirectPlay"] = decision.DirectPlay
 	dto["SupportsDirectStream"] = decision.DirectStream

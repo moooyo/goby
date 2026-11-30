@@ -17,6 +17,7 @@ import (
 // it so callers constructing Config directly opt in explicitly.
 type TranscodingConfig struct {
 	Enabled               bool
+	NativeHLS3SPilot      bool
 	CacheDirectory        string
 	Threads               int
 	MaxJobs               int
@@ -69,6 +70,10 @@ func loadTranscoding() (TranscodingConfig, error) {
 	c.Enabled, err = strconv.ParseBool(env("GOBY_TRANSCODING_ENABLED", "true"))
 	if err != nil {
 		return TranscodingConfig{}, fmt.Errorf("GOBY_TRANSCODING_ENABLED must be a boolean")
+	}
+	c.NativeHLS3SPilot, err = strconv.ParseBool(env("GOBY_NATIVE_HLS_3S_PILOT", "false"))
+	if err != nil {
+		return TranscodingConfig{}, fmt.Errorf("GOBY_NATIVE_HLS_3S_PILOT must be a boolean")
 	}
 	for _, field := range []struct {
 		name     string

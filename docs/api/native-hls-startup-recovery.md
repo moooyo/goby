@@ -67,6 +67,32 @@ same source and policy checks. No extra HTTP request, new producer, guessed
 segment, or synthesized `ENDLIST` is needed. A normal startup, unclaimed
 receipt, bound segment, master, or `HEAD` does not use this wait.
 
+## Three-second segment pilot
+
+`GOBY_NATIVE_HLS_3S_PILOT` defaults to `false`. Enable it only in an isolated
+instance for comparison against the same build with the setting off. At
+`PlaybackInfo`, the server may replace a six-second plan with a three-second
+plan when the existing native recovery offer is eligible, the start is zero,
+and the already selected video path re-encodes H.264 in software without
+hardware decoding or processing. A file must be no longer than 90 minutes and
+its estimated complete manifest, including escaped, producer-bound delivery
+URLs, must fit within seven eighths of the existing 1 MiB rewrite limit.
+Otherwise the server keeps the original plan. It does not force conversion or
+change client-declared segment lengths other than six seconds.
+
+An eligible normal start uses three-second segments too. The registered plan
+sets both encoder keyframe timing and muxer segment length; a claim, playlist
+reload, or segment GET never selects a different plan. The start position,
+codec and quality choices, subtitle delivery, authorization, and recovery time
+limits are unchanged. The optional coverage wait still uses actual `EXTINF`
+and three actual target durations. A shorter target is not a guarantee of any
+particular Safari buffer depth or total startup latency.
+
+Video copy, resume from a nonzero start, MSE, hardware-assisted paths, and other
+outputs retain the original negotiation. Unset the variable or set it to `false`
+and restart the isolated instance to remove pilot admission; no existing URL
+is repurposed for a different segmentation.
+
 ## Player behavior
 
 Only the current playback's eligible pre-metadata error can trigger a claim.
