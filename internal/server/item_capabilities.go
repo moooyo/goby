@@ -18,19 +18,20 @@ func (s *Server) applyItemCapabilities(w http.ResponseWriter, r *http.Request, i
 	if !wantDelete && !wantDownload || len(items) == 0 {
 		return true
 	}
-	ids := make([]string, 0, len(items))
-	seen := make(map[string]bool, len(items))
-	for _, item := range items {
-		id, _ := item["Id"].(string)
-		if id != "" && !seen[id] {
-			seen[id] = true
-			ids = append(ids, id)
-		}
-	}
 	actor, ok := r.Context().Value(principalKey).(identity.Principal)
 	if !ok {
 		s.libraryError(w, r, library.ErrForbidden)
 		return false
+	}
+	ids := make([]string, 0, len(items))
+	seen := make(map[string]bool, len(items))
+	for _, item := range items {
+		id, _ := item["Id"].(string)
+		if id == "" || seen[id] || !itemCapabilityCandidateDTO(item) {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
 	}
 	capabilities := make(map[string]library.ItemCapabilities, len(ids))
 	for start := 0; start < len(ids); start += 1000 {
@@ -54,4 +55,17 @@ func (s *Server) applyItemCapabilities(w http.ResponseWriter, r *http.Request, i
 		}
 	}
 	return true
+}
+
+func itemCapabilityCandidateDTO(item map[string]any) bool {
+	kind, _ := item["Type"].(string)
+	switch kind {
+	case "", "Playlist", "BoxSet":
+		return true
+	case "Movie", "Episode", "Video", "Audio":
+		folder, _ := item["IsFolder"].(bool)
+		return !folder
+	default:
+		return false
+	}
 }

@@ -71,6 +71,9 @@ type Item struct {
 	Credits                                                       *CreditsPoint
 	DetectedCredits                                               []CreditsInterval `json:"-"`
 	AnalysisSourceRevision                                        string            `json:"-"`
+	AnalysisProjectionChecked                                     bool              `json:"-"`
+	HasDetectedIntro                                              bool              `json:"-"`
+	HasDetectedCredits                                            bool              `json:"-"`
 	Metadata                                                      *metadata.Metadata
 	Entities                                                      ItemEntities
 	UserData                                                      *UserData

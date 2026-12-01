@@ -69,21 +69,31 @@ func attachUserData(ctx context.Context, tx pgx.Tx, userID string, items []Item,
 	rows.Close()
 	// The caller already read these item kinds in this transaction's snapshot.
 	// Leaf-only pages need no recursive folder or collection summaries.
-	var folders map[string]UserData
+	var physicalFolders, collectionFolders map[string]UserData
 	for _, item := range items {
 		if item.ExpectedEpisode != nil || !item.IsFolder || !supportsUserData(item.Type) {
 			continue
 		}
-		if folders == nil {
-			folders = make(map[string]UserData)
+		if validCollectionKind(item.Type) {
+			if collectionFolders == nil {
+				collectionFolders = make(map[string]UserData)
+			}
+			collectionFolders[item.ID] = stored[item.ID]
+		} else {
+			if physicalFolders == nil {
+				physicalFolders = make(map[string]UserData)
+			}
+			physicalFolders[item.ID] = stored[item.ID]
 		}
-		folders[item.ID] = stored[item.ID]
 	}
-	if len(folders) != 0 {
-		if err := deriveUserDataFolders(ctx, tx, userID, folders, scopes...); err != nil {
+	if len(physicalFolders) != 0 || len(collectionFolders) != 0 {
+		if err := deriveTypedUserDataFolders(ctx, tx, userID, physicalFolders, collectionFolders, scopes...); err != nil {
 			return err
 		}
-		for id, data := range folders {
+		for id, data := range physicalFolders {
+			stored[id] = data
+		}
+		for id, data := range collectionFolders {
 			stored[id] = data
 		}
 	}
@@ -109,7 +119,11 @@ func attachUserData(ctx context.Context, tx pgx.Tx, userID string, items []Item,
 // deriveUserDataFolders replaces stored playback fields with the current state
 // of each authorized folder's playable descendants, retaining its own favorite.
 func deriveUserDataFolders(ctx context.Context, tx pgx.Tx, userID string, data map[string]UserData, scopes ...libraryAccess) error {
-	if len(data) == 0 {
+	return deriveTypedUserDataFolders(ctx, tx, userID, data, data, scopes...)
+}
+
+func deriveTypedUserDataFolders(ctx context.Context, tx pgx.Tx, userID string, physical, collections map[string]UserData, scopes ...libraryAccess) error {
+	if len(physical) == 0 && len(collections) == 0 {
 		return nil
 	}
 	var access libraryAccess
@@ -124,30 +138,35 @@ func deriveUserDataFolders(ctx context.Context, tx pgx.Tx, userID string, data m
 			return err
 		}
 	}
-	ids := make([]string, 0, len(data))
-	for id := range data {
-		ids = append(ids, id)
-	}
-	rootQuery := `SELECT i.id, i.library_id FROM items i WHERE i.id = ANY($1::text[])
-		AND i.is_folder AND i.type IN (` + userDataPhysicalTypesSQL + `) AND ` + access.ordinarySQL("i")
-	rows, err := tx.Query(ctx, folderUserDataCountsSQL(rootQuery, 2, access), ids, userID)
-	if err != nil {
-		return fmt.Errorf("query folder user data: %w", err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id string
-		var total, unplayed int
-		if err := rows.Scan(&id, &total, &unplayed); err != nil {
-			return fmt.Errorf("scan folder user data: %w", err)
+	if len(physical) != 0 {
+		ids := make([]string, 0, len(physical))
+		for id := range physical {
+			ids = append(ids, id)
 		}
-		applyFolderUserData(data, id, total, unplayed)
+		rootQuery := `SELECT i.id, i.library_id FROM items i WHERE i.id = ANY($1::text[])
+			AND i.is_folder AND i.type IN (` + userDataPhysicalTypesSQL + `) AND ` + access.ordinarySQL("i")
+		rows, err := tx.Query(ctx, folderUserDataCountsSQL(rootQuery, 2, access), ids, userID)
+		if err != nil {
+			return fmt.Errorf("query folder user data: %w", err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id string
+			var total, unplayed int
+			if err := rows.Scan(&id, &total, &unplayed); err != nil {
+				return fmt.Errorf("scan folder user data: %w", err)
+			}
+			applyFolderUserData(physical, id, total, unplayed)
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("read folder user data: %w", err)
+		}
+		rows.Close()
 	}
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("read folder user data: %w", err)
+	if len(collections) == 0 {
+		return nil
 	}
-	rows.Close()
-	return deriveCollectionUserData(ctx, tx, userID, data, access)
+	return deriveCollectionUserData(ctx, tx, userID, collections, access)
 }
 
 func applyFolderUserData(data map[string]UserData, id string, total, unplayed int) {

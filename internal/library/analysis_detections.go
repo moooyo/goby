@@ -627,26 +627,25 @@ func (s *Store) ResolveAnalysisIntroForRevision(ctx context.Context, subject Sub
 }
 
 func (s *Store) resolveAnalysisIntro(ctx context.Context, subject Subject, itemID, sourceID, expectedRevision string) (*IntroInterval, error) {
-	source, err := s.analysisCurrentSourceFor(ctx, subject, itemID, sourceID)
-	if err != nil {
-		return nil, err
-	}
-	if expectedRevision != "" && source.SourceRevision != expectedRevision {
-		return nil, ErrAnalysisSourceChanged
-	}
 	tx, access, err := s.beginSubjectRead(ctx, subject)
 	if err != nil {
 		return nil, err
 	}
 	defer rollback(tx)
-	current, err := readAnalysisSourceUsing(ctx, tx, access, itemID, false)
+	if !access.canPlay {
+		return nil, ErrForbidden
+	}
+	before, err := readAnalysisSourceUsing(ctx, tx, access, itemID, false)
 	if err != nil {
 		return nil, err
 	}
-	if !sameAnalysisSource(source, current) {
+	if sourceID != "" && sourceID != before.MediaSourceID {
+		return nil, ErrNotFound
+	}
+	if expectedRevision != "" && before.SourceRevision != expectedRevision {
 		return nil, ErrAnalysisSourceChanged
 	}
-	result, err := readAnalysisDetection(ctx, tx, access, current)
+	result, err := readAnalysisDetection(ctx, tx, access, before)
 	if err != nil {
 		return nil, err
 	}
@@ -655,6 +654,13 @@ func (s *Store) resolveAnalysisIntro(ctx context.Context, subject Subject, itemI
 	}
 	if result.Effective == nil || result.Effective.Provenance != "Detected" {
 		return result.Effective, nil
+	}
+	source, err := s.analysisCurrentSourceFor(ctx, subject, itemID, sourceID)
+	if err != nil {
+		return nil, err
+	}
+	if !sameAnalysisSource(before, source) {
+		return nil, ErrAnalysisSourceChanged
 	}
 	if err := s.validateAnalysisDetectionSources(ctx, &subject, nil, itemID); err != nil {
 		if ctx.Err() != nil {
@@ -667,7 +673,7 @@ func (s *Store) resolveAnalysisIntro(ctx context.Context, subject Subject, itemI
 		return nil, err
 	}
 	defer rollback(tx)
-	current, err = readAnalysisSourceUsing(ctx, tx, access, itemID, false)
+	current, err := readAnalysisSourceUsing(ctx, tx, access, itemID, false)
 	if err != nil {
 		return nil, err
 	}

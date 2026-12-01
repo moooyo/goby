@@ -462,6 +462,23 @@ func mergeManagedImageListing(ctx context.Context, tx pgx.Tx, access libraryAcce
 	if err != nil {
 		return err
 	}
+	return finishManagedImageListing(ctx, tx, rows, result)
+}
+
+// mergeAuthorizedManagedImageListing requires ids already authorized in the
+// same repeatable-read transaction snapshot.
+func mergeAuthorizedManagedImageListing(ctx context.Context, tx pgx.Tx, ids []string, result map[string][]Image) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	rows, err := tx.Query(ctx, `SELECT state.item_id,state.managed_types FROM artwork_state state WHERE state.item_id=ANY($1::text[])`, ids)
+	if err != nil {
+		return err
+	}
+	return finishManagedImageListing(ctx, tx, rows, result)
+}
+
+func finishManagedImageListing(ctx context.Context, tx pgx.Tx, rows pgx.Rows, result map[string][]Image) error {
 	sets := make(map[string]artwork.ManagedSet)
 	visibleIDs := make([]string, 0)
 	for rows.Next() {
@@ -483,7 +500,7 @@ func mergeManagedImageListing(ctx context.Context, tx pgx.Tx, access libraryAcce
 		sets[id] = artwork.ManagedSet{Types: names, Images: []artwork.StoredImage{}}
 		visibleIDs = append(visibleIDs, id)
 	}
-	err = rows.Err()
+	err := rows.Err()
 	rows.Close()
 	if err != nil {
 		return err

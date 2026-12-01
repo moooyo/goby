@@ -38,6 +38,24 @@ func mergeEmbeddedImageListing(ctx context.Context, tx pgx.Tx, access libraryAcc
 	if err != nil {
 		return err
 	}
+	return scanEmbeddedImageListingRows(rows, result)
+}
+
+// mergeAuthorizedEmbeddedImageListing requires ids already authorized in the
+// same repeatable-read transaction snapshot.
+func mergeAuthorizedEmbeddedImageListing(ctx context.Context, tx pgx.Tx, audioIDs []string, result map[string][]Image) error {
+	if len(audioIDs) == 0 {
+		return nil
+	}
+	rows, err := tx.Query(ctx, `SELECT i.id,`+embeddedArtworkColumns+` FROM item_embedded_artwork e JOIN items i ON i.id=e.item_id
+		WHERE i.id=ANY($1::text[]) AND `+embeddedArtworkCurrentSQL+` ORDER BY i.id`, audioIDs)
+	if err != nil {
+		return err
+	}
+	return scanEmbeddedImageListingRows(rows, result)
+}
+
+func scanEmbeddedImageListingRows(rows pgx.Rows, result map[string][]Image) error {
 	defer rows.Close()
 	for rows.Next() {
 		var id string

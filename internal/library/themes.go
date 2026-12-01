@@ -339,12 +339,39 @@ func attachThemeItemAttributes(ctx context.Context, tx pgx.Tx, items []Item, sco
 	positions := make(map[string][]int)
 	ids := make([]string, 0, len(items))
 	for index, item := range items {
+		if item.IsFolder {
+			continue
+		}
 		if len(positions[item.ID]) == 0 {
 			ids = append(ids, item.ID)
 		}
 		positions[item.ID] = append(positions[item.ID], index)
 	}
 	if len(ids) == 0 {
+		return nil
+	}
+	// Primary-key precheck skips the full policy-scoped join for ordinary items
+	// that are not active theme resources.
+	checkRows, err := tx.Query(ctx, `SELECT resource_item_id FROM item_theme_resources
+		WHERE resource_item_id=ANY($1::text[]) AND active`, ids)
+	if err != nil {
+		return fmt.Errorf("check theme resources: %w", err)
+	}
+	matched := make([]string, 0)
+	for checkRows.Next() {
+		var id string
+		if err := checkRows.Scan(&id); err != nil {
+			checkRows.Close()
+			return fmt.Errorf("read theme resource check: %w", err)
+		}
+		matched = append(matched, id)
+	}
+	err = checkRows.Err()
+	checkRows.Close()
+	if err != nil {
+		return fmt.Errorf("finish theme resource check: %w", err)
+	}
+	if len(matched) == 0 {
 		return nil
 	}
 	rows, err := tx.Query(ctx, `SELECT i.id, relationship.kind, state.item_id IS NOT NULL,
@@ -359,7 +386,7 @@ func attachThemeItemAttributes(ctx context.Context, tx pgx.Tx, items []Item, sco
 		LEFT JOIN item_metadata_state state ON state.item_id=i.id
 		LEFT JOIN item_metadata_state owner_state ON owner_state.item_id=owner.id
 		WHERE relationship.active AND i.id=ANY($1::text[]) AND `+access.directSQL("i")+`
-			AND `+access.ordinarySQL("owner")+` AND owner.library_id=i.library_id`, ids)
+			AND `+access.ordinarySQL("owner")+` AND owner.library_id=i.library_id`, matched)
 	if err != nil {
 		return fmt.Errorf("query inherited theme genres: %w", err)
 	}

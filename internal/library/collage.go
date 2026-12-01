@@ -313,6 +313,60 @@ func mergeCollageImageListing(ctx context.Context, tx pgx.Tx, access libraryAcce
 	return nil
 }
 
+// mergeAuthorizedCollageImageListing resolves collage manifests using already
+// authorized CollectionFolder IDs and candidate numeric entity IDs in the same
+// repeatable-read snapshot.
+func mergeAuthorizedCollageImageListing(ctx context.Context, tx pgx.Tx, access libraryAccess, folderIDs []string, entityIDs []int64, result map[string][]Image) error {
+	if len(folderIDs) == 0 && len(entityIDs) == 0 {
+		return nil
+	}
+	if len(entityIDs) != 0 {
+		rows, err := tx.Query(ctx, `SELECT entity.id FROM catalog_entities entity WHERE entity.id=ANY($1::bigint[]) AND entity.kind='Genre'
+			AND NOT EXISTS(SELECT 1 FROM items collision WHERE collision.id=entity.id::text)
+			AND EXISTS(SELECT 1 FROM item_entities association JOIN items i ON i.id=association.item_id WHERE association.entity_id=entity.id
+			AND i.type<>'CollectionFolder' AND `+access.ordinarySQL("i")+`) ORDER BY 1`, entityIDs)
+		if err != nil {
+			return err
+		}
+		var genreIDs []int64
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return err
+			}
+			if !hasPrimaryImage(result[strconv.FormatInt(id, 10)]) {
+				genreIDs = append(genreIDs, id)
+			}
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return err
+		}
+		manifests, err := readGenreCollageManifests(ctx, tx, access, genreIDs)
+		if err != nil {
+			return err
+		}
+		for _, manifest := range manifests {
+			result[manifest.ID] = append([]Image{manifest.image()}, result[manifest.ID]...)
+		}
+	}
+	for _, id := range folderIDs {
+		if hasPrimaryImage(result[id]) {
+			continue
+		}
+		manifest, err := readCollageManifest(ctx, tx, access, ArtworkTarget{ItemID: id})
+		if err != nil {
+			return err
+		}
+		if manifest != nil {
+			result[manifest.ID] = append([]Image{manifest.image()}, result[manifest.ID]...)
+		}
+	}
+	return nil
+}
+
 func (s *Store) openCollageFor(ctx context.Context, subject Subject, target ArtworkTarget) (io.ReadCloser, Image, error) {
 	tx, access, err := s.beginSubjectRead(ctx, subject)
 	if err != nil {

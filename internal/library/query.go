@@ -270,9 +270,14 @@ func (s *Store) getItemForOnPool(ctx context.Context, subject Subject, id string
 		return item, nil
 	}
 	var analysisSourceRevision string
-	item, err := scanItem(tx.QueryRow(ctx, "SELECT "+access.itemColumnsSQL()+`, CASE WHEN i.type IN ('Movie','Episode') AND NOT i.is_folder AND jsonb_typeof(i.media)='object' THEN `+introSourceRevisionSQL+` ELSE '' END FROM items i
+	var hasDetectedIntro, hasDetectedCredits bool
+	item, err := scanItem(tx.QueryRow(ctx, "SELECT "+access.itemColumnsSQL()+`,
+		CASE WHEN i.type IN ('Movie','Episode') AND NOT i.is_folder AND jsonb_typeof(i.media)='object' THEN `+introSourceRevisionSQL+` ELSE '' END,
+		CASE WHEN i.type='Episode' AND NOT i.is_folder AND jsonb_typeof(i.media)='object' THEN EXISTS(SELECT 1 FROM analysis_detections ad WHERE ad.item_id=i.id AND ad.auto_published) ELSE false END,
+		CASE WHEN i.type IN ('Movie','Episode') AND NOT i.is_folder AND jsonb_typeof(i.media)='object' THEN EXISTS(SELECT 1 FROM analysis_credits_detections acd WHERE acd.item_id=i.id AND acd.auto_published) ELSE false END
+		FROM items i
 		WHERE i.id = $1 AND ($2::boolean OR i.library_id = ANY($3::text[]) OR i.library_id = `+policySQLString(collectionLibraryID)+`) AND `+access.directSQL("i"),
-		id, access.all, access.folders), &analysisSourceRevision)
+		id, access.all, access.folders), &analysisSourceRevision, &hasDetectedIntro, &hasDetectedCredits)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Item{}, ErrNotFound
 	}
@@ -281,6 +286,9 @@ func (s *Store) getItemForOnPool(ctx context.Context, subject Subject, id string
 	}
 	item.CanPlay = access.canPlay
 	item.AnalysisSourceRevision = analysisSourceRevision
+	item.AnalysisProjectionChecked = true
+	item.HasDetectedIntro = hasDetectedIntro
+	item.HasDetectedCredits = hasDetectedCredits
 	items := []Item{item}
 	if err := attachThemeItemAttributes(ctx, tx, items, access); err != nil {
 		return Item{}, err

@@ -13,7 +13,7 @@ func (s *Server) resolveItemAnalysisCredits(ctx context.Context, subject library
 		return
 	}
 	item.DetectedCredits = nil
-	if item.Credits != nil || item.AnalysisSourceRevision == "" {
+	if item.Credits != nil || item.AnalysisSourceRevision == "" || (sourceID == "" && item.AnalysisProjectionChecked && !item.HasDetectedCredits) {
 		return
 	}
 	bounded, cancel := context.WithTimeout(ctx, 5*time.Second)

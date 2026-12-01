@@ -193,42 +193,51 @@ func (s *Store) ResolveDetectedCreditsForRevision(ctx context.Context, subject S
 	if !analysisOpaque(expectedRevision, 256) {
 		return nil, ErrInvalidInput
 	}
+	load := func(match *AnalysisSource) (AnalysisSource, creditsDetectionRecord, error) {
+		tx, access, err := s.beginSubjectRead(ctx, subject)
+		if err != nil {
+			return AnalysisSource{}, creditsDetectionRecord{}, err
+		}
+		defer rollback(tx)
+		if !access.canPlay {
+			return AnalysisSource{}, creditsDetectionRecord{}, ErrForbidden
+		}
+		current, err := readAnalysisSourceUsing(ctx, tx, access, itemID, false)
+		if err != nil {
+			return AnalysisSource{}, creditsDetectionRecord{}, err
+		}
+		if sourceID != "" && sourceID != current.MediaSourceID {
+			return AnalysisSource{}, creditsDetectionRecord{}, ErrNotFound
+		}
+		if current.SourceRevision != expectedRevision {
+			return AnalysisSource{}, creditsDetectionRecord{}, ErrAnalysisSourceChanged
+		}
+		if match != nil && !sameAnalysisSource(*match, current) {
+			return AnalysisSource{}, creditsDetectionRecord{}, ErrAnalysisSourceChanged
+		}
+		marker, err := readCreditsRecord(ctx, tx, itemID, false)
+		if err != nil {
+			return AnalysisSource{}, creditsDetectionRecord{}, err
+		}
+		if marker.detail.Effective != nil {
+			return current, creditsDetectionRecord{}, tx.Commit(ctx)
+		}
+		result, err := readCreditsDetection(ctx, tx, access, current)
+		if err != nil {
+			return current, result, err
+		}
+		return current, result, tx.Commit(ctx)
+	}
+	before, result, err := load(nil)
+	if err != nil || len(result.segments()) == 0 {
+		return nil, err
+	}
 	source, err := s.analysisCurrentSourceFor(ctx, subject, itemID, sourceID)
 	if err != nil {
 		return nil, err
 	}
-	if source.SourceRevision != expectedRevision {
+	if !sameAnalysisSource(before, source) {
 		return nil, ErrAnalysisSourceChanged
-	}
-	load := func() (creditsDetectionRecord, error) {
-		tx, access, err := s.beginSubjectRead(ctx, subject)
-		if err != nil {
-			return creditsDetectionRecord{}, err
-		}
-		defer rollback(tx)
-		current, err := readAnalysisSourceUsing(ctx, tx, access, itemID, false)
-		if err != nil {
-			return creditsDetectionRecord{}, err
-		}
-		if !sameAnalysisSource(source, current) {
-			return creditsDetectionRecord{}, ErrAnalysisSourceChanged
-		}
-		marker, err := readCreditsRecord(ctx, tx, itemID, false)
-		if err != nil {
-			return creditsDetectionRecord{}, err
-		}
-		if marker.detail.Effective != nil {
-			return creditsDetectionRecord{}, tx.Commit(ctx)
-		}
-		result, err := readCreditsDetection(ctx, tx, access, current)
-		if err != nil {
-			return result, err
-		}
-		return result, tx.Commit(ctx)
-	}
-	result, err := load()
-	if err != nil || len(result.segments()) == 0 {
-		return nil, err
 	}
 	if err := s.validateCreditsDetectionSources(ctx, &subject, nil, result.Sources); err != nil {
 		if ctx.Err() != nil {
@@ -236,7 +245,7 @@ func (s *Store) ResolveDetectedCreditsForRevision(ctx context.Context, subject S
 		}
 		return nil, nil
 	}
-	final, err := load()
+	_, final, err := load(&source)
 	if err != nil {
 		return nil, err
 	}

@@ -92,39 +92,14 @@ func (s *Store) ListImagesFor(ctx context.Context, subject Subject, itemID strin
 		}
 		return nil, err
 	}
-	rows, err := tx.Query(ctx, "SELECT "+storedImageColumns+storedImageSource+`
-		WHERE i.id = $1 AND ($2::boolean OR i.library_id = ANY($3::text[])) AND `+access.directSQL("i")+storedImageOrder,
-		itemID, access.all, access.folders)
+	result, err := loadAuthorizedItemImages(ctx, tx, access, []string{itemID}, false)
 	if err != nil {
-		return nil, fmt.Errorf("%w: query item images: %w", ErrUnavailable, err)
-	}
-	defer rows.Close()
-	images := make([]Image, 0)
-	for rows.Next() {
-		stored, err := scanStoredImage(rows)
-		if err != nil {
-			return nil, err
-		}
-		images = append(images, stored.Image)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("%w: read item images: %w", ErrUnavailable, err)
-	}
-	rows.Close()
-	selected := map[string][]Image{itemID: images}
-	if err := mergeEmbeddedImageListing(ctx, tx, access, []string{itemID}, selected); err != nil {
 		return nil, err
 	}
-	if err := mergeProviderImageListing(ctx, tx, access, []string{itemID}, selected); err != nil {
-		return nil, err
+	images := result[itemID]
+	if images == nil {
+		images = make([]Image, 0)
 	}
-	if err := mergeManagedImageListing(ctx, tx, access, []string{itemID}, selected); err != nil {
-		return nil, err
-	}
-	if err := mergeCollageImageListing(ctx, tx, access, []string{itemID}, selected); err != nil {
-		return nil, err
-	}
-	images = selected[itemID]
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("%w: complete item image read: %w", ErrUnavailable, err)
 	}
@@ -152,12 +127,80 @@ func (s *Store) ImagesForItemsFor(ctx context.Context, subject Subject, ids []st
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
+	result, err := loadAuthorizedItemImages(ctx, tx, access, ids, true)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("%w: complete item image batch: %w", ErrUnavailable, err)
+	}
+	return result, nil
+}
+
+type authorizedImageItems struct {
+	allIDs           []string
+	nonCollectionIDs []string
+	audioIDs         []string
+	collageFolderIDs []string
+	entityIDs        []int64
+}
+
+func authorizeImageItems(ctx context.Context, tx pgx.Tx, access libraryAccess, ids []string, includeEntities bool) (authorizedImageItems, error) {
+	var auth authorizedImageItems
+	if len(ids) == 0 {
+		return auth, nil
+	}
+	if includeEntities {
+		for _, id := range ids {
+			if parsed, err := strconv.ParseInt(id, 10, 64); err == nil && parsed > 0 && strconv.FormatInt(parsed, 10) == id {
+				auth.entityIDs = append(auth.entityIDs, parsed)
+			}
+		}
+	}
+	rows, err := tx.Query(ctx, `SELECT i.id, i.type, i.is_folder, i.library_id = `+policySQLString(collectionLibraryID)+`
+		FROM items i WHERE i.id = ANY($1::text[]) AND `+access.directSQL("i")+` ORDER BY i.id`, ids)
+	if err != nil {
+		return authorizedImageItems{}, fmt.Errorf("%w: authorize item image batch: %w", ErrUnavailable, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, itemType string
+		var isFolder, isCollection bool
+		if err := rows.Scan(&id, &itemType, &isFolder, &isCollection); err != nil {
+			return authorizedImageItems{}, fmt.Errorf("%w: scan authorized image item: %w", ErrUnavailable, err)
+		}
+		auth.allIDs = append(auth.allIDs, id)
+		if !isCollection {
+			auth.nonCollectionIDs = append(auth.nonCollectionIDs, id)
+			if !isFolder && itemType == "Audio" {
+				auth.audioIDs = append(auth.audioIDs, id)
+			}
+		}
+		if itemType == "CollectionFolder" {
+			auth.collageFolderIDs = append(auth.collageFolderIDs, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return authorizedImageItems{}, fmt.Errorf("%w: finish authorized image batch: %w", ErrUnavailable, err)
+	}
+	return auth, nil
+}
+
+// loadAuthorizedItemImages authorizes ids once inside the caller's repeatable-read
+// transaction and reuses that exact authorized set across all image layers.
+func loadAuthorizedItemImages(ctx context.Context, tx pgx.Tx, access libraryAccess, ids []string, includeEntities bool) (map[string][]Image, error) {
 	result := make(map[string][]Image)
-	if len(ids) != 0 {
+	if len(ids) == 0 {
+		return result, nil
+	}
+	auth, err := authorizeImageItems(ctx, tx, access, ids, includeEntities)
+	if err != nil {
+		return nil, err
+	}
+	if len(auth.nonCollectionIDs) != 0 {
 		rows, err := tx.Query(ctx, "SELECT i.id, "+storedImageColumns+storedImageSource+`
-			WHERE i.id = ANY($1::text[]) AND ($2::boolean OR i.library_id = ANY($3::text[])) AND `+access.directSQL("i")+
-			strings.Replace(storedImageOrder, " ORDER BY ", " ORDER BY i.id, ", 1),
-			ids, access.all, access.folders)
+			WHERE i.id = ANY($1::text[])`+strings.Replace(storedImageOrder, " ORDER BY ", " ORDER BY i.id, ", 1),
+			auth.nonCollectionIDs)
 		if err != nil {
 			return nil, fmt.Errorf("%w: query item image batch: %w", ErrUnavailable, err)
 		}
@@ -175,23 +218,22 @@ func (s *Store) ImagesForItemsFor(ctx context.Context, subject Subject, ids []st
 		}
 		rows.Close()
 	}
-	if err := mergeEmbeddedImageListing(ctx, tx, access, ids, result); err != nil {
+	if err := mergeAuthorizedEmbeddedImageListing(ctx, tx, auth.audioIDs, result); err != nil {
 		return nil, err
 	}
-	if err := mergeProviderImageListing(ctx, tx, access, ids, result); err != nil {
+	if err := mergeAuthorizedProviderImageListing(ctx, tx, auth.nonCollectionIDs, result); err != nil {
 		return nil, err
 	}
-	if err := mergeManagedImageListing(ctx, tx, access, ids, result); err != nil {
+	if err := mergeAuthorizedManagedImageListing(ctx, tx, auth.allIDs, result); err != nil {
 		return nil, err
 	}
-	if err := mergeEntityImageListing(ctx, tx, access, ids, result); err != nil {
-		return nil, err
+	if includeEntities && len(auth.entityIDs) != 0 {
+		if err := mergeEntityImageListing(ctx, tx, access, ids, result); err != nil {
+			return nil, err
+		}
 	}
-	if err := mergeCollageImageListing(ctx, tx, access, ids, result); err != nil {
+	if err := mergeAuthorizedCollageImageListing(ctx, tx, access, auth.collageFolderIDs, auth.entityIDs, result); err != nil {
 		return nil, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("%w: complete item image batch: %w", ErrUnavailable, err)
 	}
 	return result, nil
 }

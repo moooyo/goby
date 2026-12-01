@@ -198,6 +198,23 @@ func mergeProviderImageListing(ctx context.Context, tx pgx.Tx, access libraryAcc
 	if err != nil {
 		return err
 	}
+	return scanProviderImageListingRows(rows, result)
+}
+
+// mergeAuthorizedProviderImageListing requires ids already authorized outside
+// __collections__ in the same repeatable-read transaction snapshot.
+func mergeAuthorizedProviderImageListing(ctx context.Context, tx pgx.Tx, ids []string, result map[string][]Image) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	rows, err := tx.Query(ctx, `SELECT im.item_id,im.image_type,im.image_index,im.mime_type,im.width,im.height,octet_length(im.content),im.source_hash,im.fetched_at FROM item_provider_images im WHERE im.item_id=ANY($1::text[])`, ids)
+	if err != nil {
+		return err
+	}
+	return scanProviderImageListingRows(rows, result)
+}
+
+func scanProviderImageListingRows(rows pgx.Rows, result map[string][]Image) error {
 	defer rows.Close()
 	for rows.Next() {
 		var id string

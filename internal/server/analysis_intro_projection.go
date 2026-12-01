@@ -17,7 +17,7 @@ func (s *Server) resolveItemAnalysisIntro(ctx context.Context, subject library.S
 	if item.Intro != nil && item.Intro.Provenance == "Detected" {
 		item.Intro = nil
 	}
-	if item.AnalysisSourceRevision == "" {
+	if item.AnalysisSourceRevision == "" || (sourceID == "" && item.AnalysisProjectionChecked && !item.HasDetectedIntro) {
 		return
 	}
 	bounded, cancel := context.WithTimeout(ctx, 5*time.Second)

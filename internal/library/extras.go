@@ -139,52 +139,101 @@ func attachExtraItemAttributes(ctx context.Context, tx pgx.Tx, items []Item, sco
 	}
 	positions := make(map[string][]int)
 	ids := make([]string, 0, len(items))
+	nonFolderIDs := make([]string, 0, len(items))
 	for index, item := range items {
 		if len(positions[item.ID]) == 0 {
 			ids = append(ids, item.ID)
+			if !item.IsFolder {
+				nonFolderIDs = append(nonFolderIDs, item.ID)
+			}
 		}
 		positions[item.ID] = append(positions[item.ID], index)
 	}
 	if len(ids) == 0 {
 		return nil
 	}
-	rows, err := tx.Query(ctx, `SELECT i.id, association.kind, owner.name, state.item_id IS NOT NULL,
-		COALESCE(state.overrides ? 'Name' OR state.locked_values ? 'Name',false),
-		COALESCE(state.overrides ? 'SortName' OR state.locked_values ? 'SortName',false)
-		FROM item_extra_resources association JOIN items i ON i.id=association.resource_item_id
-		JOIN items owner ON owner.id=association.owner_item_id
-		LEFT JOIN item_metadata_state state ON state.item_id=i.id
-		WHERE i.id=ANY($1::text[]) AND `+database.ExtraResourceItemSQL("i", true)+` AND `+access.directSQL("i"), ids)
-	if err != nil {
-		return fmt.Errorf("query extra item attributes: %w", err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id, kind, ownerName string
-		var hasState, nameControlled, sortNameControlled bool
-		if err := rows.Scan(&id, &kind, &ownerName, &hasState, &nameControlled, &sortNameControlled); err != nil {
-			return fmt.Errorf("read extra item attributes: %w", err)
+	if len(nonFolderIDs) != 0 {
+		checkRows, err := tx.Query(ctx, `SELECT resource_item_id FROM item_extra_resources
+			WHERE resource_item_id=ANY($1::text[]) AND active`, nonFolderIDs)
+		if err != nil {
+			return fmt.Errorf("check extra item resources: %w", err)
 		}
-		if !hasState {
-			return fmt.Errorf("%w: extra resource metadata controls are unavailable", ErrUnavailable)
+		matched := make([]string, 0)
+		for checkRows.Next() {
+			var id string
+			if err := checkRows.Scan(&id); err != nil {
+				checkRows.Close()
+				return fmt.Errorf("read extra item resource check: %w", err)
+			}
+			matched = append(matched, id)
 		}
-		for _, index := range positions[id] {
-			items[index].ExtraKind, items[index].ExtraOwnerName = kind, ownerName
-			items[index].ExtraNameControlled, items[index].ExtraSortNameControlled = nameControlled, sortNameControlled
+		err = checkRows.Err()
+		checkRows.Close()
+		if err != nil {
+			return fmt.Errorf("finish extra item resource check: %w", err)
+		}
+		if len(matched) != 0 {
+			rows, err := tx.Query(ctx, `SELECT i.id, association.kind, owner.name, state.item_id IS NOT NULL,
+				COALESCE(state.overrides ? 'Name' OR state.locked_values ? 'Name',false),
+				COALESCE(state.overrides ? 'SortName' OR state.locked_values ? 'SortName',false)
+				FROM item_extra_resources association JOIN items i ON i.id=association.resource_item_id
+				JOIN items owner ON owner.id=association.owner_item_id
+				LEFT JOIN item_metadata_state state ON state.item_id=i.id
+				WHERE i.id=ANY($1::text[]) AND `+database.ExtraResourceItemSQL("i", true)+` AND `+access.directSQL("i"), matched)
+			if err != nil {
+				return fmt.Errorf("query extra item attributes: %w", err)
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var id, kind, ownerName string
+				var hasState, nameControlled, sortNameControlled bool
+				if err := rows.Scan(&id, &kind, &ownerName, &hasState, &nameControlled, &sortNameControlled); err != nil {
+					return fmt.Errorf("read extra item attributes: %w", err)
+				}
+				if !hasState {
+					return fmt.Errorf("%w: extra resource metadata controls are unavailable", ErrUnavailable)
+				}
+				for _, index := range positions[id] {
+					items[index].ExtraKind, items[index].ExtraOwnerName = kind, ownerName
+					items[index].ExtraNameControlled, items[index].ExtraSortNameControlled = nameControlled, sortNameControlled
+				}
+			}
+			if err := rows.Err(); err != nil {
+				return fmt.Errorf("read extra item attributes: %w", err)
+			}
+			rows.Close()
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("read extra item attributes: %w", err)
-	}
-	rows.Close()
 	return attachExtraParentCounts(ctx, tx, items, positions, ids, access)
 }
 
 func attachExtraParentCounts(ctx context.Context, tx pgx.Tx, items []Item, positions map[string][]int, ids []string, access libraryAccess) error {
+	checkRows, err := tx.Query(ctx, `SELECT DISTINCT owner_item_id FROM item_extra_resources
+		WHERE owner_item_id=ANY($1::text[]) AND kind='trailer' AND active`, ids)
+	if err != nil {
+		return fmt.Errorf("check local trailer owners: %w", err)
+	}
+	owners := make([]string, 0)
+	for checkRows.Next() {
+		var id string
+		if err := checkRows.Scan(&id); err != nil {
+			checkRows.Close()
+			return fmt.Errorf("read local trailer owner check: %w", err)
+		}
+		owners = append(owners, id)
+	}
+	err = checkRows.Err()
+	checkRows.Close()
+	if err != nil {
+		return fmt.Errorf("finish local trailer owner check: %w", err)
+	}
+	if len(owners) == 0 {
+		return nil
+	}
 	rows, err := tx.Query(ctx, `SELECT association.owner_item_id, count(*) FROM item_extra_resources association
 		JOIN items i ON i.id=association.resource_item_id
 		WHERE association.owner_item_id=ANY($1::text[]) AND association.kind='trailer'
-		AND `+database.ExtraResourceItemSQL("i", true)+` AND `+access.directSQL("i")+` GROUP BY association.owner_item_id`, ids)
+		AND `+database.ExtraResourceItemSQL("i", true)+` AND `+access.directSQL("i")+` GROUP BY association.owner_item_id`, owners)
 	if err != nil {
 		return fmt.Errorf("query local trailer counts: %w", err)
 	}
