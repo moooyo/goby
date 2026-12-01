@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"image/color"
 	"os"
 	"path/filepath"
 	"strings"
@@ -426,4 +427,239 @@ func TestFreshInsertWriteTransactionFastPath(t *testing.T) {
 			t.Fatalf("modified fresh movie committed row: count=%d err=%v", count, err)
 		}
 	})
+}
+
+type musicFastIngestProber struct {
+	mu          sync.Mutex
+	extractions map[string]int
+	picture     media.EmbeddedPicture
+}
+
+func (p *musicFastIngestProber) CacheVersion() int             { return media.CurrentProbeVersion }
+func (p *musicFastIngestProber) MusicMetadataVersion() int     { return media.CurrentMusicMetadataVersion }
+func (p *musicFastIngestProber) ProbeFileJoinedContract() bool { return true }
+
+func (p *musicFastIngestProber) ProbeFile(ctx context.Context, file *os.File) (media.Info, error) {
+	info, err := (mediaSourceTestProber{inner: &libraryFixtureProber{}}).ProbeFile(ctx, file)
+	if err != nil {
+		return info, err
+	}
+	base := filepath.Base(file.Name())
+	info.EmbeddedMusic = &media.MusicMetadata{
+		Version:     media.CurrentMusicMetadataVersion,
+		Title:       strings.TrimSuffix(base, filepath.Ext(base)) + " Tag",
+		Album:       "Tagged Album",
+		Artist:      "Synth Artist",
+		AlbumArtist: "Synth Ensemble",
+		Artists:     []string{"Synth Artist"},
+		AlbumArtists: []string{"Synth Ensemble"},
+		Genres:      []string{"Electronic"},
+		TrackNumber: 1,
+	}
+	if base == "01 Covered.flac" {
+		info.Streams = append(info.Streams, media.Stream{
+			Index: p.picture.StreamIndex, Codec: "png", CodecType: "video",
+			IsAttachedPicture: true, Width: p.picture.Width, Height: p.picture.Height,
+		})
+	}
+	return info, nil
+}
+
+func (p *musicFastIngestProber) ExtractEmbeddedArtwork(_ context.Context, file *os.File, _ media.Info) (media.EmbeddedArtworkResult, error) {
+	base := filepath.Base(file.Name())
+	p.mu.Lock()
+	if p.extractions == nil {
+		p.extractions = make(map[string]int)
+	}
+	p.extractions[base]++
+	p.mu.Unlock()
+	if base == "01 Covered.flac" {
+		return media.EmbeddedArtworkResult{Version: media.EmbeddedArtworkVersion, Pictures: []media.EmbeddedPicture{p.picture}}, nil
+	}
+	return media.EmbeddedArtworkResult{Version: media.EmbeddedArtworkVersion}, nil
+}
+
+func colorNRGBAForFastPath() color.NRGBA {
+	return color.NRGBA{R: 180, G: 40, B: 20, A: 255}
+}
+
+func TestMusicLibraryFastIngestEliminatesRedundantArtworkAndRetainsMetadata(t *testing.T) {
+	picture := embeddedArtworkTestPicture(t, 4, "Front", colorNRGBAForFastPath())
+	prober := &musicFastIngestProber{picture: picture}
+	ctx, pool, previous, approved, admin := libraryIntegrationStore(t, prober)
+	if err := previous.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	store, err := New(pool, prober, []string{approved}, WithDeferredLocalMetadata())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := store.Close(closeCtx); err != nil {
+			t.Errorf("close music fast-ingest store: %v", err)
+		}
+	})
+
+	musicRoot := filepath.Join(approved, "music")
+	noArtTrack1 := libraryIntegrationFile(t, musicRoot, "ArtistA/NoArtAlbum/01 Track One.flac", "audio:t1")
+	noArtTrack2 := libraryIntegrationFile(t, musicRoot, "ArtistA/NoArtAlbum/02 Track Two.flac", "audio:t2")
+	coveredTrack := libraryIntegrationFile(t, musicRoot, "ArtistB/WithArtAlbum/01 Covered.flac", "audio:covered")
+	if err := os.WriteFile(filepath.Join(filepath.Dir(coveredTrack), "cover.png"), picture.Data, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	lib := libraryIntegrationCreate(t, ctx, store, "Fast Music", "music", musicRoot)
+	job := libraryIntegrationScan(t, ctx, store, lib.ID, "Completed")
+	if job.Error != "" || job.Added != 3 {
+		t.Fatalf("music fast ingest scan failed: %+v", job)
+	}
+
+	// Tracks without attached picture streams must not invoke ExtractEmbeddedArtwork,
+	// while still persisting explicit 'none' rows inline.
+	prober.mu.Lock()
+	noArt1Extractions := prober.extractions["01 Track One.flac"]
+	noArt2Extractions := prober.extractions["02 Track Two.flac"]
+	coveredExtractions := prober.extractions["01 Covered.flac"]
+	prober.mu.Unlock()
+	if noArt1Extractions != 0 || noArt2Extractions != 0 {
+		t.Fatalf("picture-less tracks invoked ExtractEmbeddedArtwork: t1=%d t2=%d", noArt1Extractions, noArt2Extractions)
+	}
+	if coveredExtractions != 1 {
+		t.Fatalf("track with attached picture did not extract embedded artwork: count=%d", coveredExtractions)
+	}
+
+	track1 := nfoCatalogItem(t, ctx, store, admin, lib.ID, noArtTrack1)
+	track2 := nfoCatalogItem(t, ctx, store, admin, lib.ID, noArtTrack2)
+	covered := nfoCatalogItem(t, ctx, store, admin, lib.ID, coveredTrack)
+	noArtAlbum := nfoCatalogItem(t, ctx, store, admin, lib.ID, filepath.Dir(noArtTrack1))
+	withArtAlbum := nfoCatalogItem(t, ctx, store, admin, lib.ID, filepath.Dir(coveredTrack))
+
+	if track1.Type != "Audio" || track1.ParentID != noArtAlbum.ID || track1.Name != "01 Track One Tag" {
+		t.Fatalf("music track metadata or hierarchy lost: track=%+v album=%+v", track1, noArtAlbum)
+	}
+	if noArtAlbum.Type != "MusicAlbum" || noArtAlbum.Name != "Tagged Album" {
+		t.Fatalf("music album metadata refresh did not run: album=%+v", noArtAlbum)
+	}
+	var artistCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM item_entities ie JOIN catalog_entities ce ON ce.id = ie.entity_id
+		WHERE ie.item_id = $1 AND ce.kind = 'MusicArtist'`, track1.ID).Scan(&artistCount); err != nil || artistCount == 0 {
+		t.Fatalf("music artist entity relations missing: count=%d err=%v", artistCount, err)
+	}
+	for _, id := range []string{track1.ID, track2.ID} {
+		var status, failure string
+		if err := pool.QueryRow(ctx, `SELECT status, failure_code FROM item_embedded_artwork WHERE item_id = $1`, id).Scan(&status, &failure); err != nil || status != "none" || failure != "" {
+			t.Fatalf("inline absent embedded artwork row mismatch for %s: status=%q failure=%q err=%v", id, status, failure, err)
+		}
+		var queued int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM local_metadata_ingest WHERE item_id = $1`, id).Scan(&queued); err != nil || queued != 0 {
+			t.Fatalf("image-less music track queued redundant local_metadata_ingest: count=%d err=%v", queued, err)
+		}
+	}
+	var noArtAlbumQueued int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM local_metadata_ingest WHERE item_id = $1`, noArtAlbum.ID).Scan(&noArtAlbumQueued); err != nil || noArtAlbumQueued != 0 {
+		t.Fatalf("image-less MusicAlbum queued redundant local_metadata_ingest: count=%d err=%v", noArtAlbumQueued, err)
+	}
+
+	// Covered track has embedded artwork ready immediately and cover.png deferred for the album.
+	var coveredStatus string
+	if err := pool.QueryRow(ctx, `SELECT status FROM item_embedded_artwork WHERE item_id = $1`, covered.ID).Scan(&coveredStatus); err != nil || coveredStatus != "ready" {
+		t.Fatalf("covered track embedded artwork not ready: status=%q err=%v", coveredStatus, err)
+	}
+	var albumImportNFO, albumImportImages bool
+	if err := pool.QueryRow(ctx, `SELECT import_nfo, import_images FROM local_metadata_ingest WHERE item_id = $1`, withArtAlbum.ID).Scan(&albumImportNFO, &albumImportImages); err != nil || albumImportNFO || !albumImportImages {
+		t.Fatalf("album with cover.png should defer images only: nfo=%t images=%t err=%v", albumImportNFO, albumImportImages, err)
+	}
+}
+
+func TestMixedLibraryFastIngestUsesBasicVideoProbeAndPreservesAudio(t *testing.T) {
+	var basicCalls, fullCalls atomic.Int64
+	basicProber := scanProberFunc(func(ctx context.Context, file *os.File) (media.Info, error) {
+		basicCalls.Add(1)
+		info, err := (mediaSourceTestProber{inner: &libraryFixtureProber{}}).ProbeFile(ctx, file)
+		if err == nil {
+			info.Container = "mp4"
+			info.FormatStartKnown = true
+			info.DurationTicks = 60 * media.TicksPerSecond
+			info.Streams = []media.Stream{{
+				Index: 0, CodecType: "video", Codec: "h264", Profile: "High",
+				Width: 1920, Height: 1080, PixelFormat: "yuv420p", BitDepth: 8,
+				TimeBase: "1/90000", IsAVCKnown: true, IsAVC: true, IsDefault: true,
+			}}
+		}
+		return info, err
+	})
+	fullProber := &musicFastIngestProber{picture: embeddedArtworkTestPicture(t, 4, "Front", colorNRGBAForFastPath())}
+	wrappedFull := &countingMusicProber{inner: fullProber, calls: &fullCalls}
+
+	ctx, pool, previous, approved, admin := libraryIntegrationStore(t, wrappedFull)
+	if err := previous.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	store, err := New(pool, wrappedFull, []string{approved},
+		WithBasicVideoScanProbe(basicProber),
+		WithDeferredLocalMetadata(),
+		WithDeferredVideoSeek(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := store.Close(closeCtx); err != nil {
+			t.Errorf("close mixed fast-ingest store: %v", err)
+		}
+	})
+
+	mixedRoot := filepath.Join(approved, "mixed")
+	moviePath := libraryIntegrationFile(t, mixedRoot, "Films/Dune.mp4", "video:dune")
+	epPath := libraryIntegrationFile(t, mixedRoot, "TV/Show/Season 01/Show.S01E01.mp4", "video:s01e01")
+	audioPath := libraryIntegrationFile(t, mixedRoot, "Music/Album/01 Song.flac", "audio:song")
+
+	lib := libraryIntegrationCreate(t, ctx, store, "Fast Mixed", "mixed", mixedRoot)
+	job := libraryIntegrationScan(t, ctx, store, lib.ID, "Completed")
+	if job.Error != "" || job.Added != 3 {
+		t.Fatalf("mixed fast ingest scan failed: %+v", job)
+	}
+	if basicCalls.Load() != 2 || fullCalls.Load() != 1 {
+		t.Fatalf("mixed fast ingest probe routing mismatch: basic=%d full=%d, want basic=2 full=1", basicCalls.Load(), fullCalls.Load())
+	}
+
+	movie := nfoCatalogItem(t, ctx, store, admin, lib.ID, moviePath)
+	ep := nfoCatalogItem(t, ctx, store, admin, lib.ID, epPath)
+	audio := nfoCatalogItem(t, ctx, store, admin, lib.ID, audioPath)
+	album := nfoCatalogItem(t, ctx, store, admin, lib.ID, filepath.Dir(audioPath))
+	if movie.Type != "Movie" || ep.Type != "Episode" || audio.Type != "Audio" || album.Type != "MusicAlbum" || audio.ParentID != album.ID {
+		t.Fatalf("mixed library types/hierarchy mismatch: movie=%+v ep=%+v audio=%+v album=%+v", movie, ep, audio, album)
+	}
+
+	// Both mixed videos must enqueue deferred seek indexing and prove NFO absence inline.
+	for _, vid := range []string{movie.ID, ep.ID} {
+		var seekQueued int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM video_seek_ingest WHERE item_id = $1`, vid).Scan(&seekQueued); err != nil || seekQueued != 1 {
+			t.Fatalf("mixed video %s did not enqueue video_seek_ingest: count=%d err=%v", vid, seekQueued, err)
+		}
+		var nfoPending int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM local_metadata_ingest WHERE item_id = $1 AND import_nfo`, vid).Scan(&nfoPending); err != nil || nfoPending != 0 {
+			t.Fatalf("NFO-less mixed video %s left import_nfo pending: count=%d err=%v", vid, nfoPending, err)
+		}
+	}
+}
+
+type countingMusicProber struct {
+	inner *musicFastIngestProber
+	calls *atomic.Int64
+}
+
+func (p *countingMusicProber) CacheVersion() int             { return p.inner.CacheVersion() }
+func (p *countingMusicProber) MusicMetadataVersion() int     { return p.inner.MusicMetadataVersion() }
+func (p *countingMusicProber) ProbeFileJoinedContract() bool { return true }
+func (p *countingMusicProber) ProbeFile(ctx context.Context, file *os.File) (media.Info, error) {
+	p.calls.Add(1)
+	return p.inner.ProbeFile(ctx, file)
+}
+func (p *countingMusicProber) ExtractEmbeddedArtwork(ctx context.Context, file *os.File, info media.Info) (media.EmbeddedArtworkResult, error) {
+	return p.inner.ExtractEmbeddedArtwork(ctx, file, info)
 }

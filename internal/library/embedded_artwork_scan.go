@@ -82,6 +82,15 @@ type embeddedArtworkExtractor interface {
 	ExtractEmbeddedArtwork(context.Context, *os.File, media.Info) (media.EmbeddedArtworkResult, error)
 }
 
+func probeHasAttachedPicture(info media.Info) bool {
+	for _, stream := range info.Streams {
+		if stream.IsAttachedPicture {
+			return true
+		}
+	}
+	return false
+}
+
 // scanEmbeddedArtwork runs after both fresh and cached successful Audio visits.
 // Failed extraction records a retryable failure without retaining stale bytes;
 // a complete no-picture result is distinct and reusable for this exact source.

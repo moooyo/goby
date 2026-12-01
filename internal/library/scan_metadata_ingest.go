@@ -82,18 +82,24 @@ func (state *scanState) captureScannedNFORecovery(request *scanMetadataImport, r
 }
 
 func (s *Store) defersLocalMetadata(library Library, job Job) bool {
-	if !s.deferLocalMetadata || job.ForceProbe || !scanIngestVideoLibrary(library) {
+	if !s.deferLocalMetadata || job.ForceProbe {
 		return false
 	}
 	options := EffectiveLibraryOptions(library)
-	return options.EnableLocalMetadata || options.EnableLocalImages
+	if scanIngestVideoLibrary(library) {
+		return options.EnableLocalMetadata || options.EnableLocalImages
+	}
+	if library.CollectionType == "music" {
+		return options.EnableLocalImages
+	}
+	return false
 }
 
 // Synchronous scans carry existing work forward when the fast path is off.
 // A file visit with its own final NFO proof can complete that phase directly;
 // other visits leave completion to the importer.
 func (s *Store) recheckLocalMetadataOnScan(ctx context.Context, library Library, job Job) (bool, error) {
-	if !scanIngestVideoLibrary(library) || s.defersLocalMetadata(library, job) {
+	if (!scanIngestVideoLibrary(library) && library.CollectionType != "music") || s.defersLocalMetadata(library, job) {
 		return false, nil
 	}
 	var pending bool
@@ -104,12 +110,18 @@ func (s *Store) recheckLocalMetadataOnScan(ctx context.Context, library Library,
 
 func (state *scanState) metadataImport(path, itemType string, folder bool) scanMetadataImport {
 	deferred := state.store.defersLocalMetadata(state.library, state.task.job)
-	online := state.store.enrichOnlineMetadata && scanIngestVideoLibrary(state.library) && !state.task.job.ForceProbe && itemType != "Folder"
+	videoLibrary := scanIngestVideoLibrary(state.library)
+	online := state.store.enrichOnlineMetadata && videoLibrary && !state.task.job.ForceProbe &&
+		itemType != "Folder" && itemType != "Audio" && itemType != "MusicAlbum"
 	if !deferred && !online && !state.recheckLocalMetadata {
 		return scanMetadataImport{}
 	}
 	switch itemType {
 	case "Movie", "Episode", "Series", "Season", "Folder":
+	case "Audio", "MusicAlbum":
+		if !scanIngestMusicOrMixedLibrary(state.library) {
+			return scanMetadataImport{}
+		}
 	default:
 		return scanMetadataImport{}
 	}
@@ -134,9 +146,14 @@ func (state *scanState) metadataImport(path, itemType string, folder bool) scanM
 	if !deferred && !online {
 		return scanMetadataImport{directoryIdentity: identity, recheckOnly: true}
 	}
+	// Keep Audio embedded tags and MusicAlbum album.nfo synchronous so music
+	// metadata and album associations remain immediately available on scan
+	// completion, while still allowing local artwork imports to run asynchronously.
+	deferNFO := deferred && videoLibrary && kind != "" && itemType != "MusicAlbum" && itemType != "Audio" && options.EnableLocalMetadata
+	preserveNFO := videoLibrary && kind != "" && itemType != "MusicAlbum" && itemType != "Audio" && !options.EnableLocalMetadata
 	return scanMetadataImport{directoryIdentity: identity, online: online,
-		nfo: deferred && kind != "" && options.EnableLocalMetadata, images: deferred && options.EnableLocalImages,
-		preserveNFO: kind != "" && !options.EnableLocalMetadata}
+		nfo: deferNFO, images: deferred && options.EnableLocalImages,
+		preserveNFO: preserveNFO}
 }
 
 // Virtual TV folders have no sidecar directory. Online matching can still use

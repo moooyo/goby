@@ -16,7 +16,11 @@ func WithBasicVideoScanProbe(prober Prober) Option {
 }
 
 func scanIngestVideoLibrary(library Library) bool {
-	return library.CollectionType == "movies" || library.CollectionType == "tvshows"
+	return library.CollectionType == "movies" || library.CollectionType == "tvshows" || library.CollectionType == "mixed"
+}
+
+func scanIngestMusicOrMixedLibrary(library Library) bool {
+	return library.CollectionType == "music" || library.CollectionType == "mixed"
 }
 
 func (state *scanState) scanProber(kind string, role scannedMediaRole) Prober {

@@ -524,6 +524,10 @@ func (state *scanState) materializeTargetDirectory(dirRel string, cache map[stri
 	if hasMedia {
 		walkSubtitles = newSubtitleDirectoryIndex(entries, state.library.CollectionType, info)
 	}
+	var walkImages *imageDirectoryIndex
+	if scanIngestMusicOrMixedLibrary(state.library) {
+		walkImages = newImageDirectoryIndexFromEntries(entries, info)
+	}
 	filtered := make([]os.DirEntry, 0, len(entries))
 	for _, entry := range entries {
 		if entry.IsDir() && database.CatalogPathExcluded(entry.Name(), true) {
@@ -541,7 +545,7 @@ func (state *scanState) materializeTargetDirectory(dirRel string, cache map[stri
 		return nil, err
 	}
 	directoryKey := filepath.Clean(fsRel)
-	lease := state.enterDirectory(directoryKey, fsRel, nil, directory, info, nfoNames, walkSubtitles)
+	lease := state.enterDirectory(directoryKey, fsRel, nil, directory, info, nfoNames, walkSubtitles, walkImages)
 	folderType := current.folderType
 	if dirRel != "." && state.library.CollectionType == "tvshows" && current.seriesID == "" {
 		number, namedSeason := tvSeasonNumber(filepath.Base(fsRel))

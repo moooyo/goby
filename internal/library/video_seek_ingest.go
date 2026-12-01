@@ -68,7 +68,7 @@ func SnapshotVideoSeekIngestChildren(tx OwnedTx, runID string) (int64, error) {
 	}
 	tag, err := tx.Exec(`INSERT INTO task_run_children(id,run_id,library_id,library_name,ordinal)
 		SELECT md5($1||':'||l.id),$1,l.id,l.name,(row_number() OVER (ORDER BY l.id)-1)::integer
-		FROM task_runs run CROSS JOIN libraries l WHERE run.id=$1 AND l.collection_type IN ('movies','tvshows') AND EXISTS(
+		FROM task_runs run CROSS JOIN libraries l WHERE run.id=$1 AND l.collection_type IN ('movies','tvshows','mixed') AND EXISTS(
 		SELECT 1 FROM scan_jobs j JOIN video_seek_ingest q ON q.scan_job_id=j.id JOIN items i ON i.id=q.item_id
 		WHERE i.library_id=l.id AND j.library_id=l.id AND `+videoSeekIngestEligibleSQL+` AND `+ordinaryItemSQL("i")+`
 		AND `+scanIngestAutomaticGenerationSQL+`)`, runID, media.VideoSeekIndexVersion)
@@ -237,7 +237,7 @@ func checkVideoSeekIngestTarget(ctx context.Context, tx pgx.Tx, grant *internalT
 		if err := tx.QueryRow(ctx, `SELECT collection_type FROM libraries WHERE id=$1 FOR SHARE`, grant.libraryID).Scan(&kind); err != nil {
 			return err
 		}
-		if kind != "movies" && kind != "tvshows" {
+		if kind != "movies" && kind != "tvshows" && kind != "mixed" {
 			return ErrSourceChanged
 		}
 		if err := checkScanOperationRootMappingTx(ctx, tx, snapshot.root); err != nil {

@@ -41,6 +41,7 @@ type scannedDirectoryLease struct {
 	info              os.FileInfo
 	nfoNames          map[string]struct{}
 	walkSubtitles     *subtitleDirectoryIndex
+	walkImages        *imageDirectoryIndex
 	walkFinished      bool
 	pendingFiles      int
 	pendingChildren   int
@@ -287,7 +288,7 @@ func (state *scanState) walk(relative string, current hierarchy, depth int) erro
 }
 
 func (state *scanState) enterDirectory(key, relative string, parent *scannedDirectoryLease, directory *os.File, info os.FileInfo,
-	nfoNames map[string]struct{}, walkSubtitles *subtitleDirectoryIndex) *scannedDirectoryLease {
+	nfoNames map[string]struct{}, walkSubtitles *subtitleDirectoryIndex, walkImages *imageDirectoryIndex) *scannedDirectoryLease {
 	if state.directoryIdentities == nil {
 		state.directoryIdentities = make(map[string]os.FileInfo)
 	}
@@ -296,7 +297,7 @@ func (state *scanState) enterDirectory(key, relative string, parent *scannedDire
 	}
 	state.directoryIdentities[key] = info
 	lease := &scannedDirectoryLease{key: key, relative: relative, parent: parent, file: directory, info: info,
-		nfoNames: nfoNames, walkSubtitles: walkSubtitles}
+		nfoNames: nfoNames, walkSubtitles: walkSubtitles, walkImages: walkImages}
 	if parent != nil {
 		parent.pendingChildren++
 	}
@@ -329,6 +330,7 @@ func (state *scanState) releaseDirectoryResources(lease *scannedDirectoryLease) 
 	lease.resourcesReleased = true
 	lease.nfoNames = nil
 	lease.walkSubtitles = nil
+	lease.walkImages = nil
 	var closeErr error
 	if lease.file != nil {
 		closeErr = lease.file.Close()
@@ -496,6 +498,10 @@ func (state *scanState) walkWithParent(relative string, current hierarchy, depth
 	if hasMedia {
 		walkSubtitles = newSubtitleDirectoryIndex(entries, state.library.CollectionType, info)
 	}
+	var walkImages *imageDirectoryIndex
+	if scanIngestMusicOrMixedLibrary(state.library) {
+		walkImages = newImageDirectoryIndexFromEntries(entries, info)
+	}
 	// Keep the raw listing in reconciliation evidence. Exclusion is a scan
 	// policy, not evidence that a system directory is absent from storage.
 	entries = slices.DeleteFunc(entries, func(entry os.DirEntry) bool {
@@ -509,7 +515,7 @@ func (state *scanState) walkWithParent(relative string, current hierarchy, depth
 		return err
 	}
 	directoryKey := filepath.Clean(relative)
-	lease := state.enterDirectory(directoryKey, relative, parentLease, directory, info, nfoNames, walkSubtitles)
+	lease := state.enterDirectory(directoryKey, relative, parentLease, directory, info, nfoNames, walkSubtitles, walkImages)
 	directory = nil
 	if state.probePool == nil {
 		defer func() {
@@ -827,7 +833,7 @@ func (state *scanState) publishScannedMediaAttempt(path, kind string, current hi
 	var sidecarObservation cachedSidecarObservation
 	var currentInfo os.FileInfo
 	var pathErr error
-	var provedAbsentNFO, knownNoDiskSubtitles bool
+	var provedAbsentNFO, knownNoDiskSubtitles, knownNoDiskImages bool
 	writableRecovery := scanIngestVideoLibrary(state.library) && state.store.nfoRecoveryWritable(state.root)
 	if err := input.primary.runPublicationMetadata(input.primary.publicationIO, func(ctx context.Context) error {
 		var err error
@@ -847,7 +853,7 @@ func (state *scanState) publishScannedMediaAttempt(path, kind string, current hi
 		if err != nil {
 			return err
 		}
-		if walkAbsentLease != nil || (dirLease != nil && dirLease.walkSubtitles != nil) {
+		if walkAbsentLease != nil || (dirLease != nil && (dirLease.walkSubtitles != nil || dirLease.walkImages != nil)) {
 			if dirStat, statErr := state.opened.Lstat(directoryPath); statErr == nil {
 				if walkAbsentLease != nil && nfoProof != nil && sameSubtitleDirectoryInfo(walkAbsentLease.info, dirStat) {
 					entries := make([]nfoIngestEntry, 0, len(candidates))
@@ -868,6 +874,17 @@ func (state *scanState) publishScannedMediaAttempt(path, kind string, current hi
 					bitmapSelection := dirLease.walkSubtitles.bitmap.selection(path)
 					if !subOverflow && len(subCandidates) == 0 && !bitmapSelection.overflow && len(bitmapSelection.present) == 0 {
 						knownNoDiskSubtitles = true
+					}
+				}
+				if scanIngestMusicOrMixedLibrary(state.library) && dirLease != nil && dirLease.walkImages != nil && sameSubtitleDirectoryInfo(dirLease.walkImages.info, dirStat) {
+					if state.imageDirectories == nil {
+						state.imageDirectories = make(map[string]*imageDirectoryIndex)
+					}
+					if state.imageDirectories[directoryPath] == nil {
+						state.imageDirectories[directoryPath] = dirLease.walkImages
+					}
+					if !dirLease.walkImages.hasSelectedImages(itemType, path, false) {
+						knownNoDiskImages = true
 					}
 				}
 			}
@@ -1183,19 +1200,43 @@ func (state *scanState) publishScannedMediaAttempt(path, kind string, current hi
 	if err != nil {
 		return err
 	}
-	if !freshInsert || itemType == "Audio" {
+	_, hasMusicSource := musicSourceFromProbe(probe)
+	if !freshInsert || (itemType == "Audio" && hasMusicSource) {
 		if err := writeScannedMusicSource(state.task.ctx, tx, id, itemType, probe); err != nil {
 			return err
 		}
 	}
 	// A successful explicit refresh also repairs derived entity associations
 	// from the accepted projection, retaining the current overrides and locks.
-	if freshInsert && itemType != "Audio" && len(localJSON) == 0 {
+	if freshInsert && (!hasMusicSource || itemType != "Audio") && len(localJSON) == 0 {
 		if err := syncFreshOrdinaryNoNFOMetadata(state.task.ctx, tx, id, name); err != nil {
 			return err
 		}
 	} else if err := syncScannedMetadata(state.task.ctx, tx, id, scannedMetadataOptions{ForceEntities: stored.id == "" || state.task.job.ForceProbe}); err != nil {
 		return err
+	}
+	// A freshly inserted Audio item whose verified probe contains no attached
+	// picture stream can record its explicit 'none' embedded-artwork cache state
+	// inside the primary transaction instead of taking a second sidecar read and
+	// owned write transaction after commit.
+	inlineAbsentEmbedded := false
+	if freshInsert && itemType == "Audio" && probe != nil && probe.ProbeVersion >= media.CurrentProbeVersion &&
+		!probeHasAttachedPicture(*probe) && validImageScanPath(path) {
+		options := EffectiveLibraryOptions(state.library)
+		if options.EnableLocalImages && options.EnableEmbeddedArtwork {
+			if _, enabled := state.store.prober.(embeddedArtworkExtractor); enabled {
+				if _, err := tx.Exec(state.task.ctx, `INSERT INTO item_embedded_artwork
+					(item_id, source_revision, probe_version, extraction_version, status, failure_code)
+					SELECT i.id, `+embeddedArtworkSourceRevisionSQL+`, $2, $3, 'none', ''
+					FROM items i WHERE i.id = $1`, id, probe.ProbeVersion, media.EmbeddedArtworkVersion); err != nil {
+					return err
+				}
+				inlineAbsentEmbedded = true
+			}
+		}
+	}
+	if freshInsert && knownNoDiskImages && scanIngestMusicOrMixedLibrary(state.library) {
+		deferred.images = false
 	}
 	if freshInsert {
 		if err := recordCatalogChanges(tx, CatalogChange{
@@ -1328,12 +1369,12 @@ func (state *scanState) publishScannedMediaAttempt(path, kind string, current hi
 	// older image rows: item_images requires an existing item through its FK.
 	// Renames reuse stored.id and must retain that item's captured image state.
 	knownNoLocalImages := stored.id != "" && !stored.hasLocalImages || stored.id == "" && !beforeCatalog.present
-	if !deferred.images {
+	if !deferred.images && !(knownNoDiskImages && stored.id == "" && !beforeCatalog.present) {
 		if err := state.scanImagesWithKnownAbsence(id, itemType, path, false, knownNoLocalImages); err != nil {
 			return err
 		}
 	}
-	if probe != nil {
+	if probe != nil && !inlineAbsentEmbedded {
 		if err := state.scanEmbeddedArtwork(id, itemType, path, input.file, *probe); err != nil {
 			return err
 		}
@@ -1418,6 +1459,10 @@ func (state *scanState) folderAttempt(relative, path, name, itemType, parentID s
 	deferred := state.metadataImport(metadataPath, itemType, true)
 	if metadataPath == "" {
 		deferred = state.virtualMetadataImport(relative, itemType)
+	} else if itemType == "MusicAlbum" && strings.HasPrefix(relative, "//") {
+		// Virtual root album ("//album/root") maps to "." only during scan; keep
+		// its local artwork import synchronous.
+		deferred.images = false
 	}
 	deferred.index = indexNumber
 	var local localMetadata
@@ -1432,6 +1477,23 @@ func (state *scanState) folderAttempt(relative, path, name, itemType, parentID s
 	}
 	if err != nil {
 		return "", err
+	}
+	var knownNoDiskFolderImages bool
+	if scanIngestMusicOrMixedLibrary(state.library) && source != nil && source.observedInfo != nil &&
+		metadataPath != "" && !strings.HasPrefix(relative, "//") && state.activeDirs != nil {
+		dirKey := filepath.Clean(metadataPath)
+		if lease := state.activeDirs[dirKey]; lease != nil && lease.walkImages != nil &&
+			sameSubtitleDirectoryInfo(lease.walkImages.info, source.observedInfo) {
+			if state.imageDirectories == nil {
+				state.imageDirectories = make(map[string]*imageDirectoryIndex)
+			}
+			if state.imageDirectories[dirKey] == nil {
+				state.imageDirectories[dirKey] = lease.walkImages
+			}
+			if !lease.walkImages.hasSelectedImages(itemType, metadataPath, true) {
+				knownNoDiskFolderImages = true
+			}
+		}
 	}
 	name, sortName, overview := describeFromLocal(name, local)
 	localJSON, err := encodeLocalMetadata(local)
@@ -1540,6 +1602,9 @@ func (state *scanState) folderAttempt(relative, path, name, itemType, parentID s
 	if err := beforeAuxiliary.record(state.task.ctx, tx, nil); err != nil {
 		return "", err
 	}
+	if !beforeCatalog.present && id == insertID && knownNoDiskFolderImages {
+		deferred.images = false
+	}
 	if deferred.nfoCheck != scanNFOUnchanged || deferred.nfoRecovery != nil {
 		if err := state.queueScannedNFOImport(tx, id, parentID, true, deferred); err != nil {
 			return "", err
@@ -1568,7 +1633,7 @@ func (state *scanState) folderAttempt(relative, path, name, itemType, parentID s
 	if itemType == "MusicAlbum" {
 		state.queueMusicParent(id)
 	}
-	if metadataPath != "" && !deferred.images {
+	if metadataPath != "" && !deferred.images && !(knownNoDiskFolderImages && !beforeCatalog.present && id == insertID) {
 		// Use this committed folder's exact identity. Raw image rows include
 		// obsolete roots that the public image projection may no longer expose.
 		knownNoLocalImages := !beforeCatalog.present && id == insertID ||

@@ -132,7 +132,7 @@ func SnapshotDolbyVisionVerificationChildren(tx OwnedTx, runID string) (int64, e
 	tag, err := tx.Exec(`WITH chosen AS (
 		SELECT l.id,l.name,(SELECT max(c.created_at) FROM task_run_children c JOIN task_runs previous ON previous.id=c.run_id
 			WHERE c.library_id=l.id AND previous.task_key=run.task_key) AS last_served
-		FROM task_runs run CROSS JOIN libraries l WHERE run.id=$1 AND l.collection_type IN ('movies','tvshows') AND EXISTS(
+		FROM task_runs run CROSS JOIN libraries l WHERE run.id=$1 AND l.collection_type IN ('movies','tvshows','mixed') AND EXISTS(
 			SELECT 1 FROM dolby_vision_verifications q JOIN scan_jobs j ON j.id=q.scan_job_id JOIN items i ON i.id=q.item_id
 			WHERE i.library_id=l.id AND `+dolbyVisionVerificationDueSQL+`)
 		ORDER BY last_served NULLS FIRST,l.id
@@ -233,7 +233,7 @@ func (s *Store) continueDolbyVisionVerification(ctx context.Context, grant *inte
 		var pending bool
 		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM task_runs run CROSS JOIN dolby_vision_verifications q
 			JOIN items i ON i.id=q.item_id JOIN libraries l ON l.id=i.library_id JOIN scan_jobs j ON j.id=q.scan_job_id
-			WHERE run.id=$1 AND l.collection_type IN ('movies','tvshows') AND `+dolbyVisionVerificationDueSQL+`)`,
+			WHERE run.id=$1 AND l.collection_type IN ('movies','tvshows','mixed') AND `+dolbyVisionVerificationDueSQL+`)`,
 			runID, media.DolbyVisionVerificationVersion).Scan(&pending); err != nil {
 			return err
 		}
@@ -256,7 +256,7 @@ func checkDolbyVisionTarget(ctx context.Context, tx pgx.Tx, grant *internalTaskS
 		if err := tx.QueryRow(ctx, `SELECT collection_type FROM libraries WHERE id=$1 FOR SHARE`, grant.libraryID).Scan(&kind); err != nil {
 			return err
 		}
-		if kind != "movies" && kind != "tvshows" {
+		if kind != "movies" && kind != "tvshows" && kind != "mixed" {
 			return ErrSourceChanged
 		}
 		if err := checkScanOperationRootMappingTx(ctx, tx, snapshot.root); err != nil {

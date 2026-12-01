@@ -20,9 +20,10 @@ type scanFolderSource struct {
 	sourceRoot  *scanSourceRootWitness
 	row         rootBindingRow
 	relative    string
-	expected    os.FileInfo
-	directory   *os.Root
-	nfoProof    nfoIngestProof
+	expected     os.FileInfo
+	observedInfo os.FileInfo
+	directory    *os.Root
+	nfoProof     nfoIngestProof
 }
 
 // Permission comes only from the complete startup grant. Existing physical
@@ -118,6 +119,7 @@ func (source *scanFolderSource) validate(ctx context.Context) (resultErr error) 
 	if err != nil || heldErr != nil || !current.IsDir() || !os.SameFile(source.expected, current) || !os.SameFile(source.expected, held) {
 		return errors.Join(ErrRootBindingConflict, err, heldErr)
 	}
+	source.observedInfo = held
 	if err := checkTaskSourceAnchorName(source.row.root.allowedPath, source.sourceRoot.anchor); err != nil {
 		return errors.Join(ErrRootBindingConflict, err)
 	}

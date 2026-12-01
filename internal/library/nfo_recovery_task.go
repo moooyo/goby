@@ -45,7 +45,7 @@ func SnapshotNFORecoveryChildren(tx OwnedTx, runID string) (int64, error) {
 	}
 	tag, err := tx.Exec(`INSERT INTO task_run_children(id,run_id,library_id,library_name,ordinal)
 		SELECT md5($1||':'||l.id),$1,l.id,l.name,(row_number() OVER(ORDER BY l.id)-1)::integer
-		FROM task_runs run CROSS JOIN libraries l WHERE run.id=$1 AND l.collection_type IN ('movies','tvshows')
+		FROM task_runs run CROSS JOIN libraries l WHERE run.id=$1 AND l.collection_type IN ('movies','tvshows','mixed')
 		AND COALESCE((l.options->>'EnableLocalMetadata')::boolean,true)
 		AND EXISTS(SELECT 1 FROM `+nfoRecoveryTables+` WHERE i.library_id=l.id AND `+nfoRecoveryDueItem+`)`, runID)
 	return tag.RowsAffected(), err

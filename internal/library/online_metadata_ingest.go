@@ -31,7 +31,7 @@ func SnapshotOnlineMetadataIngestChildren(tx OwnedTx, runID string) (int64, erro
 	}
 	tag, err := tx.Exec(`INSERT INTO task_run_children(id,run_id,library_id,library_name,ordinal)
 		SELECT md5($1||':'||l.id),$1,l.id,l.name,(row_number() OVER (ORDER BY l.id)-1)::integer
-		FROM task_runs run CROSS JOIN libraries l WHERE run.id=$1 AND l.collection_type IN ('movies','tvshows') AND EXISTS(
+		FROM task_runs run CROSS JOIN libraries l WHERE run.id=$1 AND l.collection_type IN ('movies','tvshows','mixed') AND EXISTS(
 		SELECT 1 FROM scan_jobs j JOIN local_metadata_ingest q ON q.scan_job_id=j.id JOIN items i ON i.id=q.item_id
 		JOIN library_roots r ON r.id=i.root_id AND r.library_id=i.library_id
 		WHERE i.library_id=l.id AND `+onlineMetadataIngestEligibleSQL+` AND `+ordinaryItemSQL("i")+`
@@ -131,7 +131,7 @@ func (s *Store) EnrichIngestedOnlineMetadata(ctx context.Context, client OnlineM
 func onlineIngestCatalogSnapshot(ctx context.Context, tx pgx.Tx, libraryID string, target onlineMetadataIngestTarget, lock bool) (onlineMetadataIngestSnapshot, metadataRecord, error) {
 	var snapshot onlineMetadataIngestSnapshot
 	statement := `SELECT revision::text,COALESCE(options->'EnableOnlineImages'='true'::jsonb,false)
-		FROM libraries WHERE id=$1 AND collection_type IN ('movies','tvshows')`
+		FROM libraries WHERE id=$1 AND collection_type IN ('movies','tvshows','mixed')`
 	if lock {
 		statement += ` FOR SHARE`
 	}

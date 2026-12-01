@@ -17,6 +17,26 @@ type imageDirectoryIndex struct {
 	backdrops map[string][]string
 }
 
+func newImageDirectoryIndexFromEntries(entries []os.DirEntry, info os.FileInfo) *imageDirectoryIndex {
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	return newImageDirectoryIndex(names, info)
+}
+
+func (index *imageDirectoryIndex) hasSelectedImages(itemType, relative string, isFolder bool) bool {
+	if index == nil || len(index.exact) == 0 {
+		return false
+	}
+	for _, candidates := range index.selectedNames(itemType, relative, isFolder) {
+		if len(candidates) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func readImageDirectoryIndex(ctx context.Context, directory *os.File, info os.FileInfo) (*imageDirectoryIndex, error) {
 	entries, err := readScanDirectoryEntries(ctx, directory)
 	if err != nil {
