@@ -89,8 +89,8 @@ func cachedObservationBlockBackground(t *testing.T, ctx context.Context, state *
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
-	blockers := make([]*primarySidecarRetryBlocker, 0, 2)
-	for range 2 {
+	blockers := make([]*primarySidecarRetryBlocker, 0, originalMediaReadRootBackgroundLimit)
+	for range originalMediaReadRootBackgroundLimit {
 		operation, err := state.store.preparePrimaryRootIO(ctx,
 			[]mediaSourceRootHint{{root: state.walkRow.root, bindingRevision: state.walkRow.revision}})
 		if err != nil {

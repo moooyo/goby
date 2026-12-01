@@ -111,7 +111,7 @@ func TestProviderSubtitleFinalCapacityBusyRetriesAfterRollback(t *testing.T) {
 				})
 			}
 			defer release()
-			for range 2 {
+			for range originalMediaReadRootBackgroundLimit {
 				owner, err := originalMediaReadOwners.Register(work)
 				if err != nil {
 					t.Fatal(err)

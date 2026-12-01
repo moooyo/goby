@@ -370,30 +370,40 @@ func TestPrimaryScanReadQueuedOperationAuthorityAndSourceFence(t *testing.T) {
 		}, errScanProbeSourceChanged},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			firstGate, secondGate := primaryScanReadTestGate(), primaryScanReadTestGate()
-			first := primaryScanReadFixtureAt(t, firstGate, "")
-			second := primaryScanReadFixtureAt(t, secondGate, first.state.root.allowedPath)
+			gates := make([]*primaryScanReadTestProber, originalMediaReadDomainBackgroundLimit)
+			fixtures := make([]primaryScanReadFixture, originalMediaReadDomainBackgroundLimit)
+			results := make([]<-chan primaryScanReadProbeResult, originalMediaReadDomainBackgroundLimit)
+			for i := range gates {
+				gates[i] = primaryScanReadTestGate()
+				allowed := ""
+				if i > 0 {
+					allowed = fixtures[0].state.root.allowedPath
+				}
+				fixtures[i] = primaryScanReadFixtureAt(t, gates[i], allowed)
+				fixtures[i].prepare(t)
+				t.Cleanup(gates[i].openGate)
+			}
+			first := fixtures[0]
 			candidateProber := &primaryScanReadTestProber{joined: true}
 			candidate := primaryScanReadFixtureAt(t, candidateProber, first.state.root.allowedPath)
-			first.prepare(t)
-			second.prepare(t)
 			candidate.prepare(t)
-			t.Cleanup(firstGate.openGate)
-			t.Cleanup(secondGate.openGate)
-			firstResult, secondResult := primaryScanReadStartProbe(t, first, firstGate), primaryScanReadStartProbe(t, second, secondGate)
-			primaryScanReadSignal(t, first.ctx, firstGate.entered, "first actual background source read")
-			primaryScanReadSignal(t, first.ctx, secondGate.entered, "second actual background source read")
+			for i := range gates {
+				results[i] = primaryScanReadStartProbe(t, fixtures[i], gates[i])
+			}
+			for i := range gates {
+				primaryScanReadSignal(t, first.ctx, gates[i].entered, "actual background source read")
+			}
 			baseline := originalMediaReadGovernor.Stats()
-			if baseline.Active != 2 || baseline.Background != 2 {
-				t.Fatalf("actual background fixture did not own both phases: %+v", baseline)
+			if baseline.Active != originalMediaReadDomainBackgroundLimit || baseline.Background != originalMediaReadDomainBackgroundLimit {
+				t.Fatalf("actual background fixture did not own all BG phases: %+v", baseline)
 			}
 			result := primaryScanReadStartProbe(t, candidate, candidateProber)
 			primaryScanReadQueued(t, first.ctx, baseline, result)
 			if err := test.change(candidate); err != nil {
 				t.Fatal(err)
 			}
-			firstGate.openGate()
-			if got := primaryScanReadReceive(t, first.ctx, firstResult); got.err != nil {
+			gates[0].openGate()
+			if got := primaryScanReadReceive(t, first.ctx, results[0]); got.err != nil {
 				t.Fatal(got.err)
 			}
 			got := primaryScanReadReceive(t, first.ctx, result)
@@ -411,9 +421,11 @@ func TestPrimaryScanReadQueuedOperationAuthorityAndSourceFence(t *testing.T) {
 			if err := primaryScanReadClose(t, candidate.input, candidate.file.Close); err != nil {
 				t.Fatal(err)
 			}
-			secondGate.openGate()
-			if got := primaryScanReadReceive(t, first.ctx, secondResult); got.err != nil {
-				t.Fatal(got.err)
+			for i := 1; i < len(gates); i++ {
+				gates[i].openGate()
+				if got := primaryScanReadReceive(t, first.ctx, results[i]); got.err != nil {
+					t.Fatal(got.err)
+				}
 			}
 		})
 	}
@@ -614,24 +626,34 @@ func primaryScanReadIndexForeground(t *testing.T, f primaryScanReadFixture) (str
 }
 
 func TestPrimaryScanReadSharedForegroundBudgetAcrossStores(t *testing.T) {
-	firstGate, secondGate := primaryScanReadTestGate(), primaryScanReadTestGate()
-	first := primaryScanReadFixtureAt(t, firstGate, "")
-	second := primaryScanReadFixtureAt(t, secondGate, first.state.root.allowedPath)
+	gates := make([]*primaryScanReadTestProber, originalMediaReadBackgroundOwnersLimit)
+	fixtures := make([]primaryScanReadFixture, originalMediaReadBackgroundOwnersLimit)
+	results := make([]<-chan primaryScanReadProbeResult, originalMediaReadBackgroundOwnersLimit)
+	for i := range gates {
+		gates[i] = primaryScanReadTestGate()
+		allowed := ""
+		if i > 0 {
+			allowed = fixtures[0].state.root.allowedPath
+		}
+		fixtures[i] = primaryScanReadFixtureAt(t, gates[i], allowed)
+		fixtures[i].prepare(t)
+		t.Cleanup(gates[i].openGate)
+	}
+	first, second := fixtures[0], fixtures[1]
 	foreground := primaryScanReadFixtureAt(t, &primaryScanReadTestProber{joined: true}, first.state.root.allowedPath)
 	unrelated := primaryScanReadFixtureAt(t, &primaryScanReadTestProber{joined: true}, "")
-	first.prepare(t)
-	second.prepare(t)
 	unrelated.prepare(t)
-	t.Cleanup(firstGate.openGate)
-	t.Cleanup(secondGate.openGate)
-	firstResult, secondResult := primaryScanReadStartProbe(t, first, firstGate), primaryScanReadStartProbe(t, second, secondGate)
-	primaryScanReadSignal(t, first.ctx, firstGate.entered, "first Store actual background input")
-	primaryScanReadSignal(t, first.ctx, secondGate.entered, "second Store actual background input")
+	for i := range gates {
+		results[i] = primaryScanReadStartProbe(t, fixtures[i], gates[i])
+	}
+	for i := range gates {
+		primaryScanReadSignal(t, first.ctx, gates[i].entered, "Store actual background input")
+	}
 	if first.input.route.Roots[0].Catalog == second.input.route.Roots[0].Catalog || first.input.route.Domains[0] != second.input.route.Domains[0] {
 		t.Fatalf("fixture did not combine independent catalog identities on one domain: first=%+v second=%+v", first.input.route, second.input.route)
 	}
 	baseline := originalMediaReadGovernor.Stats()
-	if baseline.Active != 2 || baseline.Background != 2 {
+	if baseline.Active != originalMediaReadBackgroundOwnersLimit || baseline.Background != originalMediaReadBackgroundOwnersLimit {
 		t.Fatalf("shared Stores did not consume the process background budget: %+v", baseline)
 	}
 	queued := primaryScanReadStartProbe(t, unrelated, unrelated.store.prober)
@@ -646,7 +668,7 @@ func TestPrimaryScanReadSharedForegroundBudgetAcrossStores(t *testing.T) {
 	if n, err := reader.Read(data); err != nil || n != len(data) || !bytes.Equal(data, primaryScanReadSourceBytes) {
 		t.Fatalf("reserved foreground phase did not read the actual original 32 KiB: bytes=%d error=%v", n, err)
 	}
-	if stats := originalMediaReadGovernor.Stats(); stats.Active != 2 || stats.Background != 2 || stats.Queued != baseline.Queued+1 {
+	if stats := originalMediaReadGovernor.Stats(); stats.Active != originalMediaReadBackgroundOwnersLimit || stats.Background != originalMediaReadBackgroundOwnersLimit || stats.Queued != baseline.Queued+1 {
 		t.Fatalf("foreground body read damaged shared background ownership: %+v", stats)
 	}
 	if err := reader.Close(); err != nil {
@@ -665,16 +687,18 @@ func TestPrimaryScanReadSharedForegroundBudgetAcrossStores(t *testing.T) {
 	if err := unrelatedReader.Close(); err != nil {
 		t.Fatal(err)
 	}
-	firstGate.openGate()
-	if got := primaryScanReadReceive(t, first.ctx, firstResult); got.err != nil {
+	gates[0].openGate()
+	if got := primaryScanReadReceive(t, first.ctx, results[0]); got.err != nil {
 		t.Fatal(got.err)
 	}
 	if got := primaryScanReadReceive(t, first.ctx, queued); got.err != nil || got.info.Size != originalMediaReadChunk {
 		t.Fatalf("unrelated domain did not resume on the shared released BG phase: %+v", got)
 	}
-	secondGate.openGate()
-	if got := primaryScanReadReceive(t, first.ctx, secondResult); got.err != nil {
-		t.Fatal(got.err)
+	for i := 1; i < len(gates); i++ {
+		gates[i].openGate()
+		if got := primaryScanReadReceive(t, first.ctx, results[i]); got.err != nil {
+			t.Fatal(got.err)
+		}
 	}
 }
 

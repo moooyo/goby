@@ -33,6 +33,19 @@ type hierarchy struct {
 	folderIndex                           int
 }
 
+type scannedDirectoryLease struct {
+	key               string
+	relative          string
+	parent            *scannedDirectoryLease
+	file              *os.File
+	info              os.FileInfo
+	walkFinished      bool
+	pendingFiles      int
+	pendingChildren   int
+	resourcesReleased bool
+	completed         bool
+}
+
 type scanState struct {
 	store                *Store
 	task                 *scanTask
@@ -46,6 +59,8 @@ type scanState struct {
 	imageInspection      *artwork.InspectionCache
 	recheckLocalMetadata bool
 	subtitleDirectories  map[string]*subtitleDirectoryIndex
+	activeDirs           map[string]*scannedDirectoryLease
+	probePool            *scanProbeWindow
 	musicParents         map[string]bool
 	virtualFolders       map[string]scannedVirtualFolder
 	themes               *themeScan
@@ -226,7 +241,103 @@ func (s *Store) scanLibrary(task *scanTask) (message string, resultErr error) {
 	return strings.TrimPrefix(reconciliationMessage, "; "), nil
 }
 
-func (state *scanState) walk(relative string, current hierarchy, depth int) (resultErr error) {
+func (state *scanState) walk(relative string, current hierarchy, depth int) error {
+	return state.walkWithParent(relative, current, depth, nil)
+}
+
+func (state *scanState) enterDirectory(key, relative string, parent *scannedDirectoryLease, directory *os.File, info os.FileInfo) *scannedDirectoryLease {
+	if state.directoryIdentities == nil {
+		state.directoryIdentities = make(map[string]os.FileInfo)
+	}
+	if state.activeDirs == nil {
+		state.activeDirs = make(map[string]*scannedDirectoryLease)
+	}
+	state.directoryIdentities[key] = info
+	lease := &scannedDirectoryLease{key: key, relative: relative, parent: parent, file: directory, info: info}
+	if parent != nil {
+		parent.pendingChildren++
+	}
+	state.activeDirs[key] = lease
+	return lease
+}
+
+func (state *scanState) releaseDirectoryResources(lease *scannedDirectoryLease) error {
+	if lease == nil || lease.resourcesReleased {
+		return nil
+	}
+	lease.resourcesReleased = true
+	var closeErr error
+	if lease.file != nil {
+		closeErr = lease.file.Close()
+		lease.file = nil
+	}
+	delete(state.directoryIdentities, lease.key)
+	delete(state.imageDirectories, lease.key)
+	delete(state.subtitleDirectories, lease.key)
+	return closeErr
+}
+
+func (state *scanState) completeReconciliationDirectory(relative string) error {
+	if state.reconciliation == nil || state.warnings != 0 {
+		return nil
+	}
+	return state.walkIO.Run(state.task.ctx, state.root.id, primaryio.Background, func(ctx context.Context) error {
+		fresh, err := state.readPrimaryScanAuthority(ctx)
+		if err != nil || !state.walkRow.same(fresh) {
+			return errors.Join(err, ErrRootBindingConflict)
+		}
+		_ = state.reconciliation.CompleteDirectoryFor(ctx, state.root.id, relative)
+		return nil
+	})
+}
+
+func (state *scanState) tryFinalizeDirectory(lease *scannedDirectoryLease) error {
+	for current := lease; current != nil; current = current.parent {
+		if !current.walkFinished || current.pendingFiles != 0 {
+			return nil
+		}
+		if !current.resourcesReleased {
+			// Retain the root directory identity while descendant probes are still
+			// in flight; child NFO and episode-pair proofs inspect ".".
+			if current.key == "." && current.pendingChildren != 0 {
+				return nil
+			}
+			if err := state.publishThemeDirectory(current.relative); err != nil {
+				return err
+			}
+			if err := state.releaseDirectoryResources(current); err != nil {
+				return err
+			}
+		}
+		if current.pendingChildren != 0 || current.completed {
+			return nil
+		}
+		if err := state.completeReconciliationDirectory(current.relative); err != nil {
+			return err
+		}
+		current.completed = true
+		delete(state.activeDirs, current.key)
+		if current.parent != nil {
+			current.parent.pendingChildren--
+		}
+	}
+	return nil
+}
+
+func (state *scanState) closeRootProbePool(pool *scanProbeWindow) error {
+	var err error
+	if pool != nil {
+		err = errors.Join(err, pool.close())
+	}
+	state.probePool = nil
+	for key, lease := range state.activeDirs {
+		err = errors.Join(err, state.releaseDirectoryResources(lease))
+		delete(state.activeDirs, key)
+	}
+	return err
+}
+
+func (state *scanState) walkWithParent(relative string, current hierarchy, depth int, parentLease *scannedDirectoryLease) (resultErr error) {
 	defer func() { resultErr = errors.Join(resultErr, state.primaryScanReadError()) }()
 	if err := state.task.ctx.Err(); err != nil {
 		return err
@@ -255,6 +366,16 @@ func (state *scanState) walk(relative string, current hierarchy, depth int) (res
 			resultErr = errors.Join(resultErr, operation.Close())
 			state.walkIO = nil
 		}()
+	}
+	var rootProbes *scanProbeWindow
+	if state.probePool == nil && relative == "." {
+		rootProbes = state.newScanProbeWindow()
+		state.probePool = rootProbes
+		if rootProbes != nil {
+			// A failed prepare or publication must cancel and join every probe
+			// worker before any directory, walkIO, or root descriptor retires.
+			defer func() { resultErr = errors.Join(resultErr, state.closeRootProbePool(rootProbes)) }()
+		}
 	}
 	var directory *os.File
 	var info os.FileInfo
@@ -303,14 +424,18 @@ func (state *scanState) walk(relative string, current hierarchy, depth int) (res
 	if err != nil {
 		return err
 	}
-	if state.directoryIdentities == nil {
-		state.directoryIdentities = make(map[string]os.FileInfo)
-	}
 	directoryKey := filepath.Clean(relative)
-	state.directoryIdentities[directoryKey] = info
-	defer delete(state.directoryIdentities, directoryKey)
-	defer func() { delete(state.imageDirectories, directoryKey) }()
-	defer func() { delete(state.subtitleDirectories, directoryKey) }()
+	lease := state.enterDirectory(directoryKey, relative, parentLease, directory, info)
+	directory = nil
+	if state.probePool == nil {
+		defer func() {
+			resultErr = errors.Join(resultErr, state.releaseDirectoryResources(lease))
+			delete(state.activeDirs, lease.key)
+			if lease.parent != nil && !lease.completed {
+				lease.parent.pendingChildren--
+			}
+		}()
+	}
 	folderType := current.folderType
 	folderWarnings := state.warnings
 	if relative != "." && state.library.CollectionType == "tvshows" && current.seriesID == "" {
@@ -373,12 +498,7 @@ func (state *scanState) walk(relative string, current hierarchy, depth int) (res
 	if err := state.recordThemeDirectoryOwner(relative, current, folderType); err != nil {
 		return err
 	}
-	probes := state.newScanProbeWindow()
-	if probes != nil {
-		// A failed prepare or publication must cancel and join the other probe
-		// before any directory or root descriptor can be retired.
-		defer func() { resultErr = errors.Join(resultErr, probes.close()) }()
-	}
+	probes := state.probePool
 	for _, entry := range entries {
 		if err := state.task.ctx.Err(); err != nil {
 			return err
@@ -389,7 +509,7 @@ func (state *scanState) walk(relative string, current hierarchy, depth int) (res
 		path := filepath.Join(relative, entry.Name())
 		if entry.IsDir() {
 			if probes != nil {
-				if err := probes.flush(); err != nil {
+				if err := probes.drainReady(); err != nil {
 					return err
 				}
 			}
@@ -400,7 +520,7 @@ func (state *scanState) walk(relative string, current hierarchy, depth int) (res
 					next.folderType, next.folderIndex, next.parentID = "Season", number, next.seriesID
 				}
 			}
-			if err := state.walk(path, next, depth+1); err != nil {
+			if err := state.walkWithParent(path, next, depth+1, lease); err != nil {
 				return err
 			}
 			continue
@@ -423,23 +543,31 @@ func (state *scanState) walk(relative string, current hierarchy, depth int) (res
 			}
 		}
 	}
-	if probes != nil {
-		if err := probes.flush(); err != nil {
+	lease.walkFinished = true
+	if probes == nil {
+		if err := state.publishThemeDirectory(relative); err != nil {
 			return err
 		}
+		if err := state.completeReconciliationDirectory(relative); err != nil {
+			return err
+		}
+		lease.completed = true
+		if lease.parent != nil {
+			lease.parent.pendingChildren--
+		}
+		return nil
 	}
-	if err := state.publishThemeDirectory(relative); err != nil {
+	if err := probes.drainReady(); err != nil {
 		return err
 	}
-	if state.reconciliation != nil && state.warnings == 0 {
-		if err := state.walkIO.Run(state.task.ctx, state.root.id, primaryio.Background, func(ctx context.Context) error {
-			fresh, err := state.readPrimaryScanAuthority(ctx)
-			if err != nil || !state.walkRow.same(fresh) {
-				return errors.Join(err, ErrRootBindingConflict)
-			}
-			_ = state.reconciliation.CompleteDirectoryFor(ctx, state.root.id, relative)
-			return nil
-		}); err != nil {
+	if err := state.tryFinalizeDirectory(lease); err != nil {
+		return err
+	}
+	if rootProbes != nil {
+		if err := rootProbes.flush(); err != nil {
+			return err
+		}
+		if err := state.tryFinalizeDirectory(lease); err != nil {
 			return err
 		}
 	}

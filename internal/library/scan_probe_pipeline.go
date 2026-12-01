@@ -20,13 +20,19 @@ import (
 
 const (
 	// The same ticket covers preparation, a running probe, a ready result,
-	// ordered publication, and descriptor retirement. There is no separate
-	// unbounded completed-results queue behind a slow first file.
-	scanProbeWindowLimit = 2
+	// completion-order publication, and descriptor retirement. There is no
+	// separate unbounded completed-results queue behind a slow file.
+	scanProbeWindowLimit = 4
+	// Cap active scan probe execution across all concurrent scans strictly
+	// below originalMediaReadBackgroundOwnersLimit so directory walks and
+	// immediate publication proofs always retain uncontended background I/O.
+	scanProbeExecLimit = 4
 	// This is a retained-facts budget, independent of descriptor and process
 	// limits. Process output/parser working memory belongs to the media runner.
 	scanProbeFactsBytes = 16 << 20
 )
+
+var scanProbeExecSlots = make(chan struct{}, scanProbeExecLimit)
 
 var errScanProbeSourceChanged = errors.New("scanned source facts changed before publication")
 var errScanProbeFactsBudget = errors.New("scanned probe facts exceed the retained-result budget")
@@ -103,6 +109,7 @@ func scanPublicationErrorOnly(err, expected error) bool {
 type scanProbePending struct {
 	path, kind string
 	hierarchy  hierarchy
+	dir        *scannedDirectoryLease
 	input      *scannedMediaInput
 	result     chan scanProbeResult
 }
@@ -113,6 +120,7 @@ type scanProbeWindow struct {
 	cancel  context.CancelFunc
 	workers sync.WaitGroup
 	pending []*scanProbePending
+	done    chan *scanProbePending
 	closed  bool
 }
 
@@ -130,7 +138,29 @@ func (state *scanState) newScanProbeWindow() *scanProbeWindow {
 	}
 	ctx, cancel := context.WithCancel(state.task.ctx)
 	return &scanProbeWindow{state: state, ctx: media.WithBackgroundProcess(ctx), cancel: cancel,
-		pending: make([]*scanProbePending, 0, scanProbeWindowLimit)}
+		pending: make([]*scanProbePending, 0, scanProbeWindowLimit),
+		done:    make(chan *scanProbePending, scanProbeWindowLimit)}
+}
+
+// drainReady publishes any probes that have already completed without waiting
+// for in-flight workers, minimizing time-to-visibility and freeing descriptors.
+func (window *scanProbeWindow) drainReady() error {
+	if window == nil {
+		return nil
+	}
+	if window.closed {
+		return ErrUnavailable
+	}
+	for {
+		select {
+		case work := <-window.done:
+			if err := window.acceptWork(work); err != nil {
+				return err
+			}
+		default:
+			return window.ctx.Err()
+		}
+	}
 }
 
 func (window *scanProbeWindow) submit(path, kind string, current hierarchy) (resultErr error) {
@@ -140,10 +170,15 @@ func (window *scanProbeWindow) submit(path, kind string, current hierarchy) (res
 	if err := window.ctx.Err(); err != nil {
 		return err
 	}
+	// Publish already-completed probes before admitting more work so ready items
+	// appear promptly and their descriptors and directory leases retire early.
+	if err := window.drainReady(); err != nil {
+		return err
+	}
 	// Never wait for a ticket while the only publisher is this goroutine.
-	// Retire the oldest input before opening another descriptor.
+	// Retire any completed input before opening another descriptor.
 	if len(window.pending) == scanProbeWindowLimit {
-		if err := window.acceptOldest(); err != nil {
+		if err := window.acceptNext(); err != nil {
 			return err
 		}
 	}
@@ -165,12 +200,9 @@ func (window *scanProbeWindow) submit(path, kind string, current hierarchy) (res
 		return state.store.persistProgress(state.task)
 	}
 	if input.unchanged {
-		// Warm scans preserve the original cached visit and no-op write path.
-		// Flush earlier cold inputs before sidecars, hierarchy, or evidence.
+		// Warm scans preserve the original cached visit and no-op write path
+		// without stalling on unrelated cold probes in other directories.
 		defer func() { resultErr = errors.Join(resultErr, input.close()) }()
-		if err := window.flush(); err != nil {
-			return err
-		}
 		warnings = state.warnings
 		accepted, err := state.acceptScannedMedia(input, kind, nil)
 		if err == nil && accepted {
@@ -184,11 +216,18 @@ func (window *scanProbeWindow) submit(path, kind string, current hierarchy) (res
 	capture := state.reconciliationPass.byRoot[state.root.id]
 	input.authority = &scanProbeAuthority{jobID: state.task.job.ID, childID: state.task.job.TaskChildID,
 		libraryID: state.library.ID, root: state.root, capture: capture, closed: make(chan struct{})}
-	work := &scanProbePending{path: path, kind: kind, hierarchy: current, input: input,
+	var dirLease *scannedDirectoryLease
+	if state.activeDirs != nil {
+		dirLease = state.activeDirs[filepath.Clean(filepath.Dir(path))]
+	}
+	work := &scanProbePending{path: path, kind: kind, hierarchy: current, dir: dirLease, input: input,
 		result: make(chan scanProbeResult, 1)}
+	if dirLease != nil {
+		dirLease.pendingFiles++
+	}
 	window.pending = append(window.pending, work)
 	// The worker borrows this immutable input and only probes. Its capacity-one
-	// handoff cannot block cleanup when a previous result fails publication.
+	// handoff and bounded completion queue cannot block cleanup on failure.
 	window.workers.Add(1)
 	go func() {
 		defer window.workers.Done()
@@ -197,25 +236,33 @@ func (window *scanProbeWindow) submit(path, kind string, current hierarchy) (res
 			_ = recover()
 			if !returned {
 				work.result <- scanProbeResult{err: scanReadFailure(media.ErrProcessRetirementUnknown)}
+				window.done <- work
 			}
 		}()
 		work.result <- runScanProbe(window.ctx, state.scanProber(work.kind, scannedRoleOrdinary), input)
 		returned = true
+		window.done <- work
 	}()
 	return nil
 }
 
 func runScanProbe(ctx context.Context, prober Prober, input *scannedMediaInput) scanProbeResult {
 	if input.primary == nil {
-		return scanProbeResult{err: scanReadFailure(ErrUnavailable)}
+		return scanReadFailureResult(ErrUnavailable)
+	}
+	select {
+	case scanProbeExecSlots <- struct{}{}:
+		defer func() { <-scanProbeExecSlots }()
+	case <-ctx.Done():
+		return scanProbeResult{err: ctx.Err()}
 	}
 	info, err := input.primary.probeContext(ctx, prober, input.file)
 	if err != nil {
 		return scanProbeResult{err: err}
 	}
 	// Enforce the retained-result envelope before handing a ready result to
-	// the queue. A blocked oldest input must never retain an over-budget
-	// later result. The serial walker records its warning and checkpoint.
+	// the queue. A blocked sibling input must never retain an over-budget
+	// result. The serial walker records its warning and checkpoint.
 	if err == nil && !scanProbeFactsFit(struct {
 		Stored storedFile
 		Info   media.Info
@@ -225,28 +272,53 @@ func runScanProbe(ctx context.Context, prober Prober, input *scannedMediaInput) 
 	return scanProbeResult{info: info, err: err}
 }
 
+func scanReadFailureResult(err error) scanProbeResult {
+	return scanProbeResult{err: scanReadFailure(err)}
+}
+
 func (window *scanProbeWindow) flush() error {
 	for len(window.pending) != 0 {
-		if err := window.acceptOldest(); err != nil {
+		if err := window.acceptNext(); err != nil {
 			return err
 		}
 	}
 	return window.ctx.Err()
 }
 
-func (window *scanProbeWindow) acceptOldest() (resultErr error) {
-	work := window.pending[0]
-	var result scanProbeResult
+func (window *scanProbeWindow) acceptNext() error {
+	var work *scanProbePending
 	select {
-	case result = <-work.result:
+	case work = <-window.done:
 	case <-window.ctx.Done():
 		return window.ctx.Err()
 	}
-	// Remove only after the worker has returned. This defer closes the input
-	// after every serial publication step, before the ticket can be reused.
-	copy(window.pending, window.pending[1:])
-	window.pending[len(window.pending)-1] = nil
-	window.pending = window.pending[:len(window.pending)-1]
+	return window.acceptWork(work)
+}
+
+func (window *scanProbeWindow) removePending(target *scanProbePending) {
+	for i, candidate := range window.pending {
+		if candidate == target {
+			copy(window.pending[i:], window.pending[i+1:])
+			window.pending[len(window.pending)-1] = nil
+			window.pending = window.pending[:len(window.pending)-1]
+			return
+		}
+	}
+}
+
+func (window *scanProbeWindow) acceptWork(work *scanProbePending) error {
+	window.removePending(work)
+	result := <-work.result
+	if err := window.publishWork(work, result); err != nil {
+		return err
+	}
+	if work.dir != nil {
+		return window.state.tryFinalizeDirectory(work.dir)
+	}
+	return nil
+}
+
+func (window *scanProbeWindow) publishWork(work *scanProbePending, result scanProbeResult) (resultErr error) {
 	defer func() {
 		if resultErr != nil {
 			// A timed-out storage proof can retain this file while its actual
@@ -255,6 +327,9 @@ func (window *scanProbeWindow) acceptOldest() (resultErr error) {
 			window.cancel()
 		}
 		resultErr = errors.Join(resultErr, work.input.close())
+		if work.dir != nil {
+			work.dir.pendingFiles--
+		}
 	}()
 	state := window.state
 	warnings := state.warnings
@@ -298,10 +373,19 @@ func (window *scanProbeWindow) close() (resultErr error) {
 	// stuck in I/O keeps its descriptor and scan ownership until it returns.
 	window.workers.Wait()
 	for _, work := range window.pending {
+		if work.dir != nil {
+			work.dir.pendingFiles--
+		}
 		resultErr = errors.Join(resultErr, work.input.close())
 	}
 	window.pending = nil
-	return resultErr
+	for {
+		select {
+		case <-window.done:
+		default:
+			return resultErr
+		}
+	}
 }
 
 // The walker owns both this input and its rooted directory. It joins each

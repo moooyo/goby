@@ -140,9 +140,8 @@ func TestServerDirectoryLifecycleCancellationKeepsActualSlotsAndShutdownDrains(t
 	}
 	requestCtx, cancelRequests := context.WithCancel(ctx)
 	defer cancelRequests()
-	// The directory worker pool keeps its four-slot bound. Shared primary
-	// admission limits this exact root/domain to three foreground readers.
-	finished := make([]<-chan serverDirectoryResult, 3)
+	// The directory worker pool keeps its four-slot bound.
+	finished := make([]<-chan serverDirectoryResult, cap(serverDirectoryWorkers))
 	for index := range finished {
 		finished[index] = startDirectoryLifecycleRequest(t, requestCtx, store, actor, approved, reader)
 	}
@@ -156,13 +155,13 @@ func TestServerDirectoryLifecycleCancellationKeepsActualSlotsAndShutdownDrains(t
 			t.Fatalf("cancelled caller retained a listing or waited for storage: %v", result.err)
 		}
 	}
-	if len(serverDirectoryWorkers) != 3 {
+	if len(serverDirectoryWorkers) != cap(serverDirectoryWorkers) {
 		t.Fatal("caller cancellation released a still-running directory worker")
 	}
 	fifthCtx, cancelFifth := context.WithTimeout(ctx, 250*time.Millisecond)
 	_, fifthErr := store.serverDirectoriesWithReader(fifthCtx, &catalogAdministrator{actor: actor, audience: identity.AdministratorNative}, approved, 0, 100, false, reader)
 	cancelFifth()
-	if !errors.Is(fifthErr, context.DeadlineExceeded) || reads.Load() != 3 || len(serverDirectoryWorkers) != 3 {
+	if !errors.Is(fifthErr, context.DeadlineExceeded) || reads.Load() != int32(cap(serverDirectoryWorkers)) || len(serverDirectoryWorkers) != cap(serverDirectoryWorkers) {
 		t.Fatalf("a fifth request bypassed the occupied worker bound: %v reads=%d", fifthErr, reads.Load())
 	}
 	closeCtx, cancelClose := context.WithTimeout(ctx, 250*time.Millisecond)
@@ -180,7 +179,7 @@ func TestServerDirectoryLifecycleCancellationKeepsActualSlotsAndShutdownDrains(t
 	if err := store.Close(ctx); err != nil {
 		t.Fatalf("shutdown did not drain released directory work: %v", err)
 	}
-	if reads.Load() != 3 || len(serverDirectoryWorkers) != 0 {
+	if reads.Load() != int32(cap(serverDirectoryWorkers)) || len(serverDirectoryWorkers) != 0 {
 		t.Fatal("shutdown leaked a slot or executed an unadmitted reader")
 	}
 	if _, err := store.BrowseServerDirectories(ctx, actor, identity.AdministratorNative, approved, 0, 100); !errors.Is(err, ErrUnavailable) {

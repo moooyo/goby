@@ -132,11 +132,20 @@ func (s *originalMediaReadSource) Close() error {
 	return err
 }
 
+const (
+	originalMediaReadOwnersLimit           = 10
+	originalMediaReadBackgroundOwnersLimit = 6
+	originalMediaReadRootOwnersLimit       = 8
+	originalMediaReadRootBackgroundLimit   = 6
+	originalMediaReadDomainOwnersLimit     = 8
+	originalMediaReadDomainBackgroundLimit = 6
+)
+
 func newOriginalMediaReadRuntime() (*primaryio.Governor, *primaryio.OwnerRuntime) {
 	governor, err := primaryio.NewGovernor(primaryio.Limits{
-		Owners: 4, BackgroundOwners: 2,
-		RootOwners: 3, RootBackgroundOwners: 2,
-		DomainOwners: 3, DomainBackgroundOwners: 2,
+		Owners: originalMediaReadOwnersLimit, BackgroundOwners: originalMediaReadBackgroundOwnersLimit,
+		RootOwners: originalMediaReadRootOwnersLimit, RootBackgroundOwners: originalMediaReadRootBackgroundLimit,
+		DomainOwners: originalMediaReadDomainOwnersLimit, DomainBackgroundOwners: originalMediaReadDomainBackgroundLimit,
 		Queued: 128, RootQueued: 32, DomainQueued: 32,
 	})
 	if err != nil {

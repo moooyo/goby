@@ -353,7 +353,7 @@ func TestWithBitmapSubtitleQueuedAuthorityAndCancellationNeverLendDescriptors(t 
 			}
 			beforeOwners := originalMediaReadOwners.Stats().RegisteredOwners
 			beforeIO := originalMediaReadGovernor.Stats()
-			releases := primaryReadTestHold(t, wait, route, mediaSourceRootOwnerLimit)
+			releases := primaryReadTestHold(t, wait, route, originalMediaReadRootOwnersLimit)
 			var called atomic.Bool
 			finished := make(chan error, 1)
 			go func() {

@@ -166,8 +166,8 @@ func TestPrimarySidecarImageFinalProofBusyRetriesOutsideOwnedTransaction(t *test
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
-	blockers := make([]*primarySidecarRetryBlocker, 0, 2)
-	for range 2 {
+	blockers := make([]*primarySidecarRetryBlocker, 0, originalMediaReadRootBackgroundLimit)
+	for range originalMediaReadRootBackgroundLimit {
 		operation, row, err := state.prepareSidecarScanIO()
 		if err != nil {
 			t.Fatalf("prepare independent common BG owner: %v", err)
@@ -250,8 +250,8 @@ func TestPrimarySidecarImageFinalProofBusyRetriesOutsideOwnedTransaction(t *test
 		}
 	}
 	stats := originalMediaReadGovernor.Stats()
-	if stats.Active != baselineIO.Active+2 || stats.Background != baselineIO.Background+2 ||
-		originalMediaReadOwners.Stats().RegisteredOwners != baselineOwners+3 {
+	if stats.Active != baselineIO.Active+originalMediaReadRootBackgroundLimit || stats.Background != baselineIO.Background+originalMediaReadRootBackgroundLimit ||
+		originalMediaReadOwners.Stats().RegisteredOwners != baselineOwners+originalMediaReadRootBackgroundLimit+1 {
 		t.Fatalf("retry retained its abandoned attempt or bypassed common BG admission: IO=%+v owners=%+v", stats, originalMediaReadOwners.Stats())
 	}
 	if count := mediaSourceWarmPipelineTestFileCount(t, before[0].Path); count != 0 {

@@ -185,7 +185,7 @@ func TestAuxiliaryPublicationAdmissionBusyRetriesAfterRollback(t *testing.T) {
 				if baseline.Active != 0 || baseline.Background != 0 || baseline.Queued != 0 {
 					t.Fatalf("fixture requires idle actual I/O admission: %+v", baseline)
 				}
-				for range 2 {
+				for range originalMediaReadRootBackgroundLimit {
 					operation, err := store.preparePrimaryRootIO(ctx, []mediaSourceRootHint{hint})
 					if err != nil {
 						t.Fatal(err)
@@ -238,7 +238,7 @@ func TestAuxiliaryPublicationAdmissionBusyRetriesAfterRollback(t *testing.T) {
 						t.Fatal("publication retry did not queue for background admission outside SQL")
 					}
 				}
-				if stats := originalMediaReadGovernor.Stats(); stats.Active != 2 || stats.Background != 2 {
+				if stats := originalMediaReadGovernor.Stats(); stats.Active != originalMediaReadRootBackgroundLimit || stats.Background != originalMediaReadRootBackgroundLimit {
 					t.Fatalf("retry retained an actual phase beyond rollback: %+v", stats)
 				}
 				primarySidecarRetryAssertOwnedTransactionFree(t, ctx, store, unblock)

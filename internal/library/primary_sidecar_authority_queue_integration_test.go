@@ -154,8 +154,8 @@ func TestPrimarySidecarQueuedWalkRetainsOperationAuthority(t *testing.T) {
 			release := make(chan struct{})
 			var releaseOnce sync.Once
 			unblock := func() { releaseOnce.Do(func() { close(release) }) }
-			blockers := make([]*primarySidecarRetryBlocker, 0, 2)
-			for range 2 {
+			blockers := make([]*primarySidecarRetryBlocker, 0, originalMediaReadRootBackgroundLimit)
+			for range originalMediaReadRootBackgroundLimit {
 				operation, err := store.preparePrimaryRootIO(ctx, []mediaSourceRootHint{{root: row.root, bindingRevision: row.revision}})
 				if err != nil {
 					t.Fatal(err)
@@ -197,8 +197,8 @@ func TestPrimarySidecarQueuedWalkRetainsOperationAuthority(t *testing.T) {
 			defer cancelWait()
 			primaryReadTestWaitQueued(t, wait, baselineIO.Queued+1)
 			stats := originalMediaReadGovernor.Stats()
-			if stats.Active != baselineIO.Active+2 || stats.Background != baselineIO.Background+2 ||
-				originalMediaReadOwners.Stats().RegisteredOwners != baselineOwners+3 || trace.begins.Load() != 0 || trace.authority.authorityImplicitAttempts.Load() != 0 {
+			if stats.Active != baselineIO.Active+originalMediaReadRootBackgroundLimit || stats.Background != baselineIO.Background+originalMediaReadRootBackgroundLimit ||
+				originalMediaReadOwners.Stats().RegisteredOwners != baselineOwners+originalMediaReadRootBackgroundLimit+1 || trace.begins.Load() != 0 || trace.authority.authorityImplicitAttempts.Load() != 0 {
 				t.Fatalf("queued sidecar repeated preparation authority or changed actual admission: IO=%+v owners=%+v begins=%d implicit_attempts=%d",
 					stats, originalMediaReadOwners.Stats(), trace.begins.Load(), trace.authority.authorityImplicitAttempts.Load())
 			}

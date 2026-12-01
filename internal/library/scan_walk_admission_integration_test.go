@@ -61,8 +61,9 @@ func TestScanWalkWaitsForDirectoryAdmission(t *testing.T) {
 			if trace.begins.Load() != 0 || trace.itemRows.Load() != 0 || trace.metadataRows.Load() != 0 {
 				t.Fatal("blocked directory admission started catalog publication")
 			}
-			if owners := originalMediaReadOwners.Stats().RegisteredOwners; owners != beforeOwners+3 {
-				t.Fatalf("directory waiter lost its retained operation: owners=%d want=%d", owners, beforeOwners+3)
+			wantOwners := beforeOwners + originalMediaReadRootBackgroundLimit + 1
+			if owners := originalMediaReadOwners.Stats().RegisteredOwners; owners != wantOwners {
+				t.Fatalf("directory waiter lost its retained operation: owners=%d want=%d", owners, wantOwners)
 			}
 			if cancelWalk {
 				state.task.cancel()

@@ -207,7 +207,7 @@ func TestOriginalDownloadReadSharesOriginalGovernorAndDomainRegistry(t *testing.
 		downloadSnapshot := primaryDownloadReadTestSnapshot(t, second)
 		download := primaryReadTestReceiveOpen(t, ctx, primaryDownloadReadTestStartOpen(t, ctx, second, downloadSnapshot.ETag))
 		primaryDownloadReadTestRequireOwned(t, download, second, downloadSnapshot)
-		releases := primaryReadTestHold(t, ctx, primaryReadTestRoute(t, first), mediaSourceRootOwnerLimit)
+		releases := primaryReadTestHold(t, ctx, primaryReadTestRoute(t, first), originalMediaReadDomainOwnersLimit)
 		read := primaryReadTestStartRead(download.reader, 8)
 		primaryReadTestWaitQueued(t, ctx, beforeIO.Queued+1)
 		select {
@@ -215,7 +215,7 @@ func TestOriginalDownloadReadSharesOriginalGovernorAndDomainRegistry(t *testing.
 			t.Fatalf("download read bypassed the original reader domain governor: bytes=%q error=%v", result.data, result.err)
 		default:
 		}
-		if after := originalMediaReadGovernor.Stats(); after.Active != beforeIO.Active+mediaSourceRootOwnerLimit {
+		if after := originalMediaReadGovernor.Stats(); after.Active != beforeIO.Active+originalMediaReadDomainOwnersLimit {
 			t.Fatalf("download queued read changed the active domain budget: %+v", after)
 		}
 		releases[0]()

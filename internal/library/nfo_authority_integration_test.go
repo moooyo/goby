@@ -105,8 +105,8 @@ func TestLocalNFOFolderQueuedReadRetainsOperationAuthority(t *testing.T) {
 			release := make(chan struct{})
 			var releaseOnce sync.Once
 			unblock := func() { releaseOnce.Do(func() { close(release) }) }
-			blockers := make([]*primarySidecarRetryBlocker, 0, 2)
-			for range 2 {
+			blockers := make([]*primarySidecarRetryBlocker, 0, originalMediaReadRootBackgroundLimit)
+			for range originalMediaReadRootBackgroundLimit {
 				blockerIO, err := state.store.preparePrimaryRootIO(fixture.ctx,
 					[]mediaSourceRootHint{{root: state.walkRow.root, bindingRevision: state.walkRow.revision}})
 				if err != nil {

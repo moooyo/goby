@@ -62,7 +62,7 @@ func TestScanReconciliationFallbackRootUsesActualAdmissionAndStartupGrant(t *tes
 				var once sync.Once
 				unblock := func() { once.Do(func() { close(release) }) }
 				var blockers []*primarySidecarRetryBlocker
-				for range 2 {
+				for range originalMediaReadRootBackgroundLimit {
 					operation, err := store.prepareScanOperationRootIO(ctx, task,
 						[]mediaSourceRootHint{{root: row.root, bindingRevision: row.revision}})
 					if err != nil {

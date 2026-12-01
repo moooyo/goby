@@ -85,11 +85,21 @@ func TestBackgroundClipHardwareCheckRunsAfterSourceAndCapacityWaits(t *testing.T
 	mediaProcessAdmissionTestWait(t, mediaProcessAdmission, 0, 0, 0)
 	ctx, cancel := context.WithTimeout(WithBackgroundProcess(context.Background()), 10*time.Second)
 	defer cancel()
-	first := mediaProcessAdmissionTestAcquire(t, mediaProcessAdmission, ctx)
-	second := mediaProcessAdmissionTestAcquire(t, mediaProcessAdmission, ctx)
-	var firstOnce, secondOnce sync.Once
-	defer firstOnce.Do(first)
-	defer secondOnce.Do(second)
+	holders := make([]func(), 0, mediaProcessBackgroundLimit)
+	for range mediaProcessBackgroundLimit {
+		holders = append(holders, mediaProcessAdmissionTestAcquire(t, mediaProcessAdmission, ctx))
+	}
+	var firstOnce, restOnce sync.Once
+	releaseFirst := func() { firstOnce.Do(holders[0]) }
+	releaseRest := func() {
+		restOnce.Do(func() {
+			for _, release := range holders[1:] {
+				release()
+			}
+		})
+	}
+	defer releaseFirst()
+	defer releaseRest()
 	input, err := os.CreateTemp(t.TempDir(), "hardware-source-")
 	if err != nil {
 		t.Fatal(err)
@@ -136,12 +146,12 @@ func TestBackgroundClipHardwareCheckRunsAfterSourceAndCapacityWaits(t *testing.T
 		t.Fatal("hardware was checked before the source-read wait")
 	}
 	sourceOnce.Do(func() { close(sourceReady) })
-	mediaProcessAdmissionTestWait(t, mediaProcessAdmission, 2, 2, 1)
+	mediaProcessAdmissionTestWait(t, mediaProcessAdmission, mediaProcessBackgroundLimit, mediaProcessBackgroundLimit, 1)
 	if checks.Load() != 0 {
 		t.Fatal("hardware was checked before process capacity became available")
 	}
 	available.Store(false)
-	firstOnce.Do(first)
+	releaseFirst()
 	select {
 	case err := <-done:
 		if !errors.Is(err, rejected) || checks.Load() != 1 || parsed.Load() || !errors.Is(sink.failure(), rejected) {
@@ -150,7 +160,7 @@ func TestBackgroundClipHardwareCheckRunsAfterSourceAndCapacityWaits(t *testing.T
 	case <-ctx.Done():
 		t.Fatal("rejected GPU clip did not return")
 	}
-	secondOnce.Do(second)
+	releaseRest()
 	mediaProcessAdmissionTestWait(t, mediaProcessAdmission, 0, 0, 0)
 }
 

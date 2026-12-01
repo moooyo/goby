@@ -68,97 +68,65 @@ func scanProbeFixtureNativeMediaNames(t *testing.T, path string, count int) []st
 	return names
 }
 
-func TestScanProbePipelineIntegrationBoundsReadyFilesAndPublishesInOrder(t *testing.T) {
-	firstEntered, secondReturned, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+func TestScanProbePipelineIntegrationBoundsInFlightFilesAndPublishesOnCompletion(t *testing.T) {
+	firstEntered, releaseFirst := make(chan struct{}), make(chan struct{})
 	var releaseOnce sync.Once
 	var calls atomic.Int64
-	var firstName, secondName string
+	var firstName string
 	prober := scanProberFunc(func(ctx context.Context, file *os.File) (media.Info, error) {
 		calls.Add(1)
-		switch filepath.Base(file.Name()) {
-		case firstName:
+		if filepath.Base(file.Name()) == firstName {
 			close(firstEntered)
 			select {
-			case <-release:
+			case <-releaseFirst:
 			case <-ctx.Done():
 				return media.Info{}, ctx.Err()
 			}
-		case secondName:
-			defer close(secondReturned)
 		}
 		return scanProbeFixtureInfo(file)
 	})
 	ctx, pool, store, root, _ := libraryIntegrationStore(t, prober)
-	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	t.Cleanup(func() { releaseOnce.Do(func() { close(releaseFirst) }) })
 	for _, name := range []string{"A", "B", "C"} {
 		libraryIntegrationFile(t, root, "movies/"+name+".mp4", "video:"+name)
 	}
 	names := scanProbeFixtureNativeMediaNames(t, filepath.Join(root, "movies"), 3)
-	firstName, secondName = names[0], names[1]
-	var paths, wantOrder []string
+	firstName = names[0]
+	var paths []string
 	for _, name := range names {
 		paths = append(paths, filepath.Join(root, "movies", name))
-		wantOrder = append(wantOrder, cleanName(strings.TrimSuffix(name, filepath.Ext(name))))
 	}
 	library := libraryIntegrationCreate(t, ctx, store, "Pipeline", "movies", filepath.Join(root, "movies"))
-	notifications := make(chan CatalogNotification, 16)
-	var notificationOverflow atomic.Bool
-	store.SetCatalogChangeListener(func(notification CatalogNotification) {
-		select {
-		case notifications <- notification:
-		default:
-			notificationOverflow.Store(true)
-		}
-	})
-	t.Cleanup(func() { store.SetCatalogChangeListener(nil) })
 	job, err := store.StartScan(ctx, library.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	scanProbeWaitSignal(t, firstEntered, "the blocked first probe")
-	scanProbeWaitSignal(t, secondReturned, "the ready second probe")
-	if calls.Load() != 2 {
-		t.Fatalf("probe calls behind a blocked first result = %d, want 2", calls.Load())
+	// Faster siblings must publish immediately in completion order rather than
+	// waiting behind the slow first probe (no FIFO head-of-line blocking).
+	waitDeadline := time.Now().Add(10 * time.Second)
+	for {
+		var published int
+		if err := pool.QueryRow(ctx, "SELECT count(*) FROM items WHERE library_id=$1 AND type='Movie'", library.ID).Scan(&published); err != nil {
+			t.Fatal(err)
+		}
+		if published == 2 {
+			break
+		}
+		if time.Now().After(waitDeadline) {
+			t.Fatalf("faster siblings did not publish behind blocked first probe: published=%d", published)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	observed, err := store.GetJob(ctx, job.ID)
-	if err != nil || observed.Scanned < 0 || observed.Scanned > 2 || observed.Added != 0 || observed.Updated != 0 {
-		t.Fatalf("lookahead checkpoint = %+v, error = %v", observed, err)
+	// Only the still-blocked first file retains an open descriptor; already
+	// published siblings must have retired their descriptors immediately.
+	if counts := scanProbeOpenDescriptors(t, paths); !reflect.DeepEqual(counts, []int{1, 0, 0}) {
+		t.Fatalf("descriptor counts behind blocked first probe = %v, want [1 0 0]", counts)
 	}
-	// Scanned visibility follows the bounded checkpoint cadence. The actual
-	// probe count, publication state and held descriptors still bound lookahead.
-	var published int
-	if err := pool.QueryRow(ctx, "SELECT count(*) FROM items WHERE library_id=$1 AND type='Movie'", library.ID).Scan(&published); err != nil || published != 0 {
-		t.Fatalf("out-of-order publication count = %d, error = %v", published, err)
-	}
-	// Both running and ready files retain their one input descriptor; the third
-	// file has not even been opened while the oldest ticket is unavailable.
-	counts := scanProbeOpenDescriptors(t, paths)
-	if !reflect.DeepEqual(counts, []int{1, 1, 0}) {
-		t.Fatalf("pipeline descriptor counts = %v, want [1 1 0]", counts)
-	}
-	releaseOnce.Do(func() { close(release) })
+	releaseOnce.Do(func() { close(releaseFirst) })
 	job = libraryIntegrationWaitJob(t, ctx, store, job.ID, "Completed")
 	if job.Error != "" || job.Scanned != 3 || job.Added != 3 || calls.Load() != 3 {
 		t.Fatalf("cold scan = %+v, calls = %d", job, calls.Load())
-	}
-	var order []string
-	for len(notifications) != 0 {
-		notification := <-notifications
-		for _, change := range notification.Changes {
-			if !change.IsFolder && change.Kind == CatalogAdded {
-				var name string
-				if err := pool.QueryRow(ctx, "SELECT name FROM items WHERE id=$1", change.ItemID).Scan(&name); err != nil {
-					t.Fatal(err)
-				}
-				order = append(order, name)
-			}
-		}
-	}
-	if !reflect.DeepEqual(order, wantOrder) {
-		t.Fatalf("publication order = %v, native visit order = %v", order, wantOrder)
-	}
-	if notificationOverflow.Load() {
-		t.Fatal("publication observer overflowed")
 	}
 	if counts := scanProbeOpenDescriptors(t, paths); !reflect.DeepEqual(counts, []int{0, 0, 0}) {
 		t.Fatalf("input descriptors survived terminal scan: %v", counts)
@@ -416,18 +384,21 @@ func TestScanProbePipelineIntegrationRenameClaimSurvivesReverseCompletion(t *tes
 	}
 }
 
-func TestScanProbePipelineIntegrationFlushesBeforeFolderHierarchy(t *testing.T) {
-	entered, release := make(chan struct{}), make(chan struct{})
+func TestScanProbePipelineIntegrationCrossDirectoryHierarchyOverlapsProbes(t *testing.T) {
+	entered, nestedPublished, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	var releaseOnce sync.Once
 	var blockedName string
 	prober := scanProberFunc(func(ctx context.Context, file *os.File) (media.Info, error) {
-		if filepath.Base(file.Name()) == blockedName {
+		switch filepath.Base(file.Name()) {
+		case blockedName:
 			close(entered)
 			select {
 			case <-release:
 			case <-ctx.Done():
 				return media.Info{}, ctx.Err()
 			}
+		case "Nested.mp4":
+			defer close(nestedPublished)
 		}
 		return scanProbeFixtureInfo(file)
 	})
@@ -452,9 +423,6 @@ func TestScanProbePipelineIntegrationFlushesBeforeFolderHierarchy(t *testing.T) 
 	libraryIntegrationFile(t, directory, filepath.Join(folderName, "Nested.mp4"), "video:Nested")
 	entries := scanProbeFixtureNativeEntries(t, directory)
 	if len(entries) > 0 && entries[0].Name() == folderName {
-		// Recreating the folder can move it before the retained media entries.
-		// Recreate one media entry through the same insertion path, then prove
-		// the final native transition before starting the production scanner.
 		mediaName := names[0]
 		if err := os.Remove(filepath.Join(directory, mediaName)); err != nil {
 			t.Fatal(err)
@@ -474,27 +442,33 @@ func TestScanProbePipelineIntegrationFlushesBeforeFolderHierarchy(t *testing.T) 
 	if blockedName == "" {
 		t.Fatalf("native fixture enumeration omitted its physical folder: %v", entries)
 	}
-	t.Logf("native hierarchy barrier file=%s folder=%s", blockedName, folderName)
 	library := libraryIntegrationCreate(t, ctx, store, "Pipeline hierarchy", "movies", directory)
 	job, err := store.StartScan(ctx, library.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	scanProbeWaitSignal(t, entered, "the file before folder recursion")
-	var folders int
-	if err := pool.QueryRow(ctx, "SELECT count(*) FROM items WHERE library_id=$1 AND relative_path=$2", library.ID, folderName).Scan(&folders); err != nil || folders != 0 {
-		t.Fatalf("folder crossed its earlier publication barrier: count=%d error=%v", folders, err)
+	scanProbeWaitSignal(t, entered, "the blocked file before folder recursion")
+	// Walking into the subfolder must overlap with the blocked parent probe and
+	// publish Nested.mp4 under its committed folder without waiting for a flush.
+	scanProbeWaitSignal(t, nestedPublished, "the nested probe overlapping the blocked sibling")
+	waitDeadline := time.Now().Add(10 * time.Second)
+	for {
+		var correct bool
+		err := pool.QueryRow(ctx, `SELECT child.parent_id=folder.id FROM items child JOIN items folder
+			ON folder.library_id=child.library_id AND folder.relative_path=$2
+			WHERE child.library_id=$1 AND child.relative_path=$3`, library.ID, folderName, filepath.ToSlash(filepath.Join(folderName, "Nested.mp4"))).Scan(&correct)
+		if err == nil && correct {
+			break
+		}
+		if time.Now().After(waitDeadline) {
+			t.Fatalf("nested child did not publish under its folder while sibling was blocked: correct=%t error=%v", correct, err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	releaseOnce.Do(func() { close(release) })
 	job = libraryIntegrationWaitJob(t, ctx, store, job.ID, "Completed")
 	if job.Error != "" || job.Scanned != 4 || job.Added != 4 {
 		t.Fatalf("hierarchy scan = %+v", job)
-	}
-	var correct bool
-	if err := pool.QueryRow(ctx, `SELECT child.parent_id=folder.id FROM items child JOIN items folder
-		ON folder.library_id=child.library_id AND folder.relative_path=$2
-		WHERE child.library_id=$1 AND child.relative_path=$3`, library.ID, folderName, filepath.ToSlash(filepath.Join(folderName, "Nested.mp4"))).Scan(&correct); err != nil || !correct {
-		t.Fatalf("child lost its serial physical hierarchy: correct=%t error=%v", correct, err)
 	}
 }
 
@@ -782,5 +756,301 @@ func TestScanProbePipelineIntegrationTimedOutProofCancelsSiblingAndRetainsBorrow
 	task.cancel()
 	if err := store.finishTask(task, "Cancelled", "Scan cancelled"); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatal(err)
+	}
+}
+
+func TestScanProbePipelineIntegrationCrossDirectoryMovieFoldersRunConcurrently(t *testing.T) {
+	entered := make(chan string, scanProbeWindowLimit+2)
+	releases := make(map[string]chan struct{})
+	var mu sync.Mutex
+	movieCount := scanProbeWindowLimit + 1
+	for i := 1; i <= movieCount; i++ {
+		name := "M" + string(rune('0'+i)) + ".mp4"
+		releases[name] = make(chan struct{})
+	}
+	releaseOne := func(name string) {
+		mu.Lock()
+		ch := releases[name]
+		delete(releases, name)
+		mu.Unlock()
+		if ch != nil {
+			close(ch)
+		}
+	}
+	releaseAll := func() {
+		mu.Lock()
+		pending := make([]chan struct{}, 0, len(releases))
+		for k, ch := range releases {
+			pending = append(pending, ch)
+			delete(releases, k)
+		}
+		mu.Unlock()
+		for _, ch := range pending {
+			close(ch)
+		}
+	}
+	var active, peak atomic.Int64
+	prober := scanProberFunc(func(ctx context.Context, file *os.File) (media.Info, error) {
+		name := filepath.Base(file.Name())
+		current := active.Add(1)
+		for {
+			prev := peak.Load()
+			if current <= prev || peak.CompareAndSwap(prev, current) {
+				break
+			}
+		}
+		defer active.Add(-1)
+		entered <- name
+		mu.Lock()
+		gate := releases[name]
+		mu.Unlock()
+		if gate != nil {
+			select {
+			case <-gate:
+			case <-ctx.Done():
+				return media.Info{}, ctx.Err()
+			}
+		}
+		return scanProbeFixtureInfo(file)
+	})
+	ctx, pool, store, root, _ := libraryIntegrationStore(t, prober)
+	t.Cleanup(releaseAll)
+	moviesRoot := filepath.Join(root, "movies")
+	pathsByName := make(map[string]string, movieCount)
+	dirsByName := make(map[string]string, movieCount)
+	for i := 1; i <= movieCount; i++ {
+		label := "M" + string(rune('0'+i))
+		filePath := libraryIntegrationFile(t, root, filepath.Join("movies", label, label+".mp4"), "video:"+label)
+		pathsByName[label+".mp4"] = filePath
+		dirsByName[label+".mp4"] = filepath.Dir(filePath)
+	}
+	library := libraryIntegrationCreate(t, ctx, store, "One Movie Per Folder", "movies", moviesRoot)
+	job, err := store.StartScan(ctx, library.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Exactly scanProbeWindowLimit distinct movie directories must enter
+	// probing concurrently without flushing between sibling folders.
+	inFlight := make([]string, 0, scanProbeWindowLimit)
+	for range scanProbeWindowLimit {
+		select {
+		case name := <-entered:
+			inFlight = append(inFlight, name)
+		case <-time.After(10 * time.Second):
+			t.Fatalf("expected %d concurrent cross-directory probes, got %v", scanProbeWindowLimit, inFlight)
+		}
+	}
+	if peak.Load() != int64(scanProbeWindowLimit) {
+		t.Fatalf("cross-directory probe peak = %d, want %d", peak.Load(), scanProbeWindowLimit)
+	}
+	// The (W+1)th movie must stay unopened while all W tickets are occupied.
+	var fifthName string
+	for name := range pathsByName {
+		found := false
+		for _, started := range inFlight {
+			if started == name {
+				found = true
+				break
+			}
+		}
+		if !found {
+			fifthName = name
+			break
+		}
+	}
+	if counts := scanProbeOpenDescriptors(t, []string{pathsByName[fifthName]}); counts[0] != 0 {
+		t.Fatalf("fifth movie opened before a ticket freed: counts=%v", counts)
+	}
+	// Release a non-first probe (the last admitted) and verify it publishes
+	// immediately, frees its file and directory lease FDs, and admits the fifth movie.
+	fastName := inFlight[len(inFlight)-1]
+	beforeFastCounts := scanProbeOpenDescriptors(t, []string{pathsByName[fastName], dirsByName[fastName]})
+	if beforeFastCounts[0] != 1 || beforeFastCounts[1] < 1 {
+		t.Fatalf("in-flight movie folder descriptor counts = %v, want file=1 and dir>=1", beforeFastCounts)
+	}
+	releaseOne(fastName)
+	select {
+	case admitted := <-entered:
+		if admitted != fifthName {
+			t.Fatalf("freed slot admitted %q, want %q", admitted, fifthName)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("fifth movie was not admitted after freeing one cross-directory slot")
+	}
+	waitDeadline := time.Now().Add(10 * time.Second)
+	for {
+		var published int
+		if err := pool.QueryRow(ctx, "SELECT count(*) FROM items WHERE library_id=$1 AND type='Movie'", library.ID).Scan(&published); err != nil {
+			t.Fatal(err)
+		}
+		if published == 1 {
+			break
+		}
+		if time.Now().After(waitDeadline) {
+			t.Fatalf("completed cross-directory movie did not publish immediately: published=%d", published)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Both the file descriptor and the walker's directory lease descriptor must
+	// drop immediately on completion (any remaining dir FD is only the scan-wide
+	// in-memory reconciliation witness retired at scan end).
+	afterFastCounts := scanProbeOpenDescriptors(t, []string{pathsByName[fastName], dirsByName[fastName]})
+	if afterFastCounts[0] != 0 || afterFastCounts[1] != beforeFastCounts[1]-1 {
+		t.Fatalf("completed movie folder did not retire file and directory lease FDs: before=%v after=%v", beforeFastCounts, afterFastCounts)
+	}
+	releaseAll()
+	job = libraryIntegrationWaitJob(t, ctx, store, job.ID, "Completed")
+	if job.Error != "" || job.Scanned != movieCount || job.Added != movieCount {
+		t.Fatalf("cross-directory movie scan = %+v", job)
+	}
+	allPaths := make([]string, 0, movieCount*2)
+	for _, p := range pathsByName {
+		allPaths = append(allPaths, p)
+	}
+	for _, d := range dirsByName {
+		allPaths = append(allPaths, d)
+	}
+	for i, c := range scanProbeOpenDescriptors(t, allPaths) {
+		if c != 0 {
+			t.Fatalf("descriptor leaked at %s: count=%d", allPaths[i], c)
+		}
+	}
+	// Verify every movie has its own folder as parent AND reconciliation works
+	// cleanly by removing one movie folder and re-scanning.
+	var validParents int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM items m JOIN items f ON f.id=m.parent_id
+		WHERE m.library_id=$1 AND m.type='Movie' AND f.is_folder AND f.relative_path=split_part(m.relative_path,'/',1)`, library.ID).Scan(&validParents); err != nil || validParents != movieCount {
+		t.Fatalf("movie parent hierarchy mismatch: valid=%d want=%d err=%v", validParents, movieCount, err)
+	}
+	if err := os.RemoveAll(dirsByName[fastName]); err != nil {
+		t.Fatal(err)
+	}
+	rescan := libraryIntegrationScan(t, ctx, store, library.ID, "Completed")
+	if rescan.Error != "" || rescan.Scanned != movieCount-1 {
+		t.Fatalf("reconciliation rescan = %+v", rescan)
+	}
+	var remaining int
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM items WHERE library_id=$1 AND type='Movie'", library.ID).Scan(&remaining); err != nil || remaining != movieCount-1 {
+		t.Fatalf("reconciliation did not retire removed movie folder: remaining=%d err=%v", remaining, err)
+	}
+}
+
+func TestScanProbePipelineIntegrationCrossDirectoryThemeAndWarningIsolation(t *testing.T) {
+	failEntered, releaseFail := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	prober := scanProberFunc(func(ctx context.Context, file *os.File) (media.Info, error) {
+		switch filepath.Base(file.Name()) {
+		case "Broken.mp4":
+			close(failEntered)
+			select {
+			case <-releaseFail:
+			case <-ctx.Done():
+				return media.Info{}, ctx.Err()
+			}
+			return media.Info{}, errors.New("corrupt movie")
+		case "theme.mp3":
+			info, err := scanProbeFixtureInfo(file)
+			if err != nil {
+				return media.Info{}, err
+			}
+			info.Streams = []media.Stream{{Index: 0, CodecType: "audio", Codec: "mp3", Channels: 2, SampleRate: 48000}}
+			return info, nil
+		default:
+			return scanProbeFixtureInfo(file)
+		}
+	})
+	ctx, pool, store, root, _ := libraryIntegrationStore(t, prober)
+	t.Cleanup(func() { releaseOnce.Do(func() { close(releaseFail) }) })
+	brokenMovie := libraryIntegrationFile(t, root, "movies/DirA/Broken.mp4", "video:broken")
+	libraryIntegrationFile(t, root, "movies/DirA/theme.mp3", "audio:themeA")
+	goodMovie := libraryIntegrationFile(t, root, "movies/DirB/Good.mp4", "video:good")
+	libraryIntegrationFile(t, root, "movies/DirB/theme.mp3", "audio:themeB")
+	library := libraryIntegrationCreate(t, ctx, store, "Theme Isolation", "movies", filepath.Join(root, "movies"))
+	job, err := store.StartScan(ctx, library.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scanProbeWaitSignal(t, failEntered, "slow failing probe in DirA")
+	// Good.mp4 and DirB's theme should be able to publish even while DirA is still in flight.
+	waitDeadline := time.Now().Add(10 * time.Second)
+	for {
+		var goodCount int
+		if err := pool.QueryRow(ctx, "SELECT count(*) FROM items WHERE library_id=$1 AND relative_path='DirB/Good.mp4'", library.ID).Scan(&goodCount); err != nil {
+			t.Fatal(err)
+		}
+		if goodCount == 1 {
+			break
+		}
+		if time.Now().After(waitDeadline) {
+			t.Fatal("DirB/Good.mp4 did not publish while DirA/Broken.mp4 was blocked")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	releaseOnce.Do(func() { close(releaseFail) })
+	job = libraryIntegrationWaitJob(t, ctx, store, job.ID, "Completed")
+	// Added counts DirB/Good.mp4 plus DirB/theme.mp3; DirA/Broken.mp4 failed and
+	// suppressed DirA/theme.mp3.
+	if job.Added != 2 || job.Error == "" {
+		t.Fatalf("theme isolation scan = %+v, want Added=2 and warning message", job)
+	}
+	var goodThemes, brokenThemes int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM item_theme_resources r JOIN items o ON o.id=r.owner_item_id
+		WHERE o.library_id=$1 AND o.relative_path='DirB/Good.mp4' AND r.active`, library.ID).Scan(&goodThemes); err != nil || goodThemes != 1 {
+		t.Fatalf("DirB theme count = %d, want 1, err=%v", goodThemes, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM item_theme_resources r JOIN items i ON i.id=r.resource_item_id
+		WHERE i.library_id=$1 AND i.relative_path='DirA/theme.mp3' AND r.active`, library.ID).Scan(&brokenThemes); err != nil || brokenThemes != 0 {
+		t.Fatalf("DirA failed directory published theme: count=%d err=%v", brokenThemes, err)
+	}
+	if counts := scanProbeOpenDescriptors(t, []string{brokenMovie, filepath.Dir(brokenMovie), goodMovie, filepath.Dir(goodMovie)}); !reflect.DeepEqual(counts, []int{0, 0, 0, 0}) {
+		t.Fatalf("descriptors survived theme isolation scan: %v", counts)
+	}
+}
+
+func TestScanProbePipelineIntegrationConcurrentLibrariesSameDomainNoSelfStarvation(t *testing.T) {
+	var inProber, peakProber atomic.Int64
+	prober := scanProberFunc(func(ctx context.Context, file *os.File) (media.Info, error) {
+		cur := inProber.Add(1)
+		for {
+			prev := peakProber.Load()
+			if cur <= prev || peakProber.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer inProber.Add(-1)
+		select {
+		case <-time.After(40 * time.Millisecond):
+		case <-ctx.Done():
+			return media.Info{}, ctx.Err()
+		}
+		return scanProbeFixtureInfo(file)
+	})
+	ctx, _, store, root, _ := libraryIntegrationStore(t, prober)
+	for _, libName := range []string{"lib1", "lib2"} {
+		for i := 1; i <= 6; i++ {
+			folder := "Film" + string(rune('0'+i))
+			libraryIntegrationFile(t, root, filepath.Join(libName, folder, folder+".mp4"), "video:"+libName+":"+folder)
+		}
+	}
+	lib1 := libraryIntegrationCreate(t, ctx, store, "SameDomain1", "movies", filepath.Join(root, "lib1"))
+	lib2 := libraryIntegrationCreate(t, ctx, store, "SameDomain2", "movies", filepath.Join(root, "lib2"))
+	job1, err := store.StartScan(ctx, lib1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job2, err := store.StartScan(ctx, lib2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job1 = libraryIntegrationWaitJob(t, ctx, store, job1.ID, "Completed")
+	job2 = libraryIntegrationWaitJob(t, ctx, store, job2.ID, "Completed")
+	if job1.Error != "" || job1.Added != 6 || job2.Error != "" || job2.Added != 6 {
+		t.Fatalf("concurrent same-domain scans failed: job1=%+v job2=%+v", job1, job2)
+	}
+	if peakProber.Load() > scanProbeExecLimit {
+		t.Fatalf("concurrent scans exceeded scanProbeExecLimit: peak=%d limit=%d", peakProber.Load(), scanProbeExecLimit)
+	}
+	if stats := originalMediaReadGovernor.Stats(); stats.Active != 0 || stats.Background != 0 || stats.Queued != 0 {
+		t.Fatalf("concurrent scans retained primary I/O leases: %+v", stats)
 	}
 }

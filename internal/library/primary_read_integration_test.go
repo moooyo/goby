@@ -140,7 +140,7 @@ func TestOriginalMediaReadControlsReadsAndRetainsIdleOwnership(t *testing.T) {
 
 	// A logical seek must remain usable while all actual-read capacity for this
 	// captured route is occupied. The following Read must wait for that capacity.
-	releases := primaryReadTestHold(t, ctx, route, mediaSourceRootOwnerLimit)
+	releases := primaryReadTestHold(t, ctx, route, originalMediaReadRootOwnersLimit)
 	if offset := primaryReadTestSeek(t, ctx, result.reader, 6, io.SeekStart); offset != 6 {
 		t.Fatalf("logical seek offset=%d, want 6", offset)
 	}
@@ -151,7 +151,7 @@ func TestOriginalMediaReadControlsReadsAndRetainsIdleOwnership(t *testing.T) {
 		t.Fatalf("source read bypassed saturated captured-route admission: bytes=%q error=%v", got.data, got.err)
 	default:
 	}
-	if after := originalMediaReadGovernor.Stats(); after.Active != beforeIO.Active+mediaSourceRootOwnerLimit {
+	if after := originalMediaReadGovernor.Stats(); after.Active != beforeIO.Active+originalMediaReadRootOwnersLimit {
 		t.Fatalf("queued Read was counted as active storage work: %+v", after)
 	}
 	releases[0]()
@@ -159,7 +159,7 @@ func TestOriginalMediaReadControlsReadsAndRetainsIdleOwnership(t *testing.T) {
 	if got.err != nil || string(got.data) != fixture.contents[6:14] {
 		t.Fatalf("controlled read did not use the logical seek position: bytes=%q error=%v", got.data, got.err)
 	}
-	if after := originalMediaReadGovernor.Stats(); after.Active != beforeIO.Active+mediaSourceRootOwnerLimit-1 || after.Queued != beforeIO.Queued {
+	if after := originalMediaReadGovernor.Stats(); after.Active != beforeIO.Active+originalMediaReadRootOwnersLimit-1 || after.Queued != beforeIO.Queued {
 		t.Fatalf("completed Read kept its active phase while retaining the descriptor: %+v", after)
 	}
 	for _, release := range releases {
@@ -207,7 +207,7 @@ func TestOriginalMediaReadStoreCloseWaitsForIdleConsumerRetirement(t *testing.T)
 	}
 	// Keep this consumer idle at shutdown. Independent holders make the next
 	// Read await cancellation even while the Store's AfterFunc is being scheduled.
-	releases := primaryReadTestHold(t, ctx, route, mediaSourceRootOwnerLimit)
+	releases := primaryReadTestHold(t, ctx, route, originalMediaReadRootOwnersLimit)
 	expired, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancelExpired()
 	if err := fixture.store.Close(expired); !errors.Is(err, context.DeadlineExceeded) {
@@ -497,8 +497,8 @@ func TestOriginalMediaReadSharesCanonicalDomainAcrossCatalogs(t *testing.T) {
 		t.Fatalf("equal mapped domains did not retain both catalog consumers: before=%d after=%d", beforeOwners, owners)
 	}
 	// Independent catalog/root identities must still share the configured
-	// domain budget. Global capacity alone would admit this fourth operation.
-	releases := primaryReadTestHold(t, ctx, firstRoute, mediaSourceRootOwnerLimit)
+	// domain budget. Global capacity alone would admit the next operation.
+	releases := primaryReadTestHold(t, ctx, firstRoute, originalMediaReadDomainOwnersLimit)
 	read := primaryReadTestStartRead(openedSecond.reader, 8)
 	primaryReadTestWaitQueued(t, ctx, beforeIO.Queued+1)
 	select {
@@ -545,10 +545,10 @@ func TestOriginalMediaReadAllowsUnrelatedDomainsAndSharesGlobalBudget(t *testing
 	if owners := originalMediaReadOwners.Stats().RegisteredOwners; owners != beforeOwners+2 {
 		t.Fatalf("unrelated domains did not retain both actual consumers: before=%d after=%d", beforeOwners, owners)
 	}
-	firstHolders := primaryReadTestHold(t, ctx, firstRoute, mediaSourceRootOwnerLimit)
-	secondHolders := primaryReadTestHold(t, ctx, secondRoute, 1)
+	firstHolders := primaryReadTestHold(t, ctx, firstRoute, originalMediaReadRootOwnersLimit)
+	secondHolders := primaryReadTestHold(t, ctx, secondRoute, originalMediaReadOwnersLimit-originalMediaReadRootOwnersLimit)
 	// The second route has unused root and domain capacity. Only the process
-	// budget is full, so its next read must share the four global active slots.
+	// budget is full, so its next read must share the global active slots.
 	read := primaryReadTestStartRead(openedSecond.reader, 8)
 	primaryReadTestWaitQueued(t, ctx, beforeIO.Queued+1)
 	select {
@@ -556,13 +556,16 @@ func TestOriginalMediaReadAllowsUnrelatedDomainsAndSharesGlobalBudget(t *testing
 		t.Fatalf("unrelated Store bypassed process-wide read admission: bytes=%q error=%v", got.data, got.err)
 	default:
 	}
-	if after := originalMediaReadGovernor.Stats(); after.Active != beforeIO.Active+4 {
-		t.Fatalf("global capacity fixture did not occupy exactly four active slots: %+v", after)
+	if after := originalMediaReadGovernor.Stats(); after.Active != beforeIO.Active+originalMediaReadOwnersLimit {
+		t.Fatalf("global capacity fixture did not occupy all active slots: %+v", after)
 	}
 	secondHolders[0]()
 	got := primaryReadTestReceiveRead(t, ctx, read)
 	if got.err != nil || string(got.data) != second.contents[:8] {
 		t.Fatalf("unrelated-domain read did not resume after a global slot retired: bytes=%q error=%v", got.data, got.err)
+	}
+	for _, release := range secondHolders {
+		release()
 	}
 	for _, release := range firstHolders {
 		release()

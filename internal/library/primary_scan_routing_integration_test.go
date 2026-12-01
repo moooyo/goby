@@ -153,9 +153,18 @@ func TestPrimaryScanRoutingMetadataQueuedOperationAuthority(t *testing.T) {
 					if initialIO.Active != 0 || initialIO.Background != 0 || initialIO.Queued != 0 {
 						t.Fatalf("metadata queue fixture needs idle admission: %+v", initialIO)
 					}
-					firstGate, secondGate := primaryScanReadTestGate(), primaryScanReadTestGate()
-					first := primaryScanReadFixtureAt(t, firstGate, "")
-					second := primaryScanReadFixtureAt(t, secondGate, first.state.root.allowedPath)
+					gates := make([]*primaryScanReadTestProber, originalMediaReadDomainBackgroundLimit)
+					holders := make([]primaryScanReadFixture, originalMediaReadDomainBackgroundLimit)
+					holderResults := make([]<-chan primaryScanReadProbeResult, originalMediaReadDomainBackgroundLimit)
+					for i := range gates {
+						gates[i] = primaryScanReadTestGate()
+						allowed := ""
+						if i > 0 {
+							allowed = holders[0].state.root.allowedPath
+						}
+						holders[i] = primaryScanReadFixtureAt(t, gates[i], allowed)
+					}
+					first := holders[0]
 					candidate := primaryScanReadFixtureAt(t, &primaryScanReadTestProber{joined: true}, first.state.root.allowedPath)
 					var walk *PrimaryRootIO
 					if retained {
@@ -164,15 +173,16 @@ func TestPrimaryScanRoutingMetadataQueuedOperationAuthority(t *testing.T) {
 						t.Fatal(err)
 					}
 					assertUnread := primaryScanRoutingWatchSource(t, candidate.path)
-					first.prepare(t)
-					second.prepare(t)
-					firstResult := primaryScanReadStartProbe(t, first, firstGate)
-					secondResult := primaryScanReadStartProbe(t, second, secondGate)
-					primaryScanReadSignal(t, first.ctx, firstGate.entered, "first actual background source read")
-					primaryScanReadSignal(t, first.ctx, secondGate.entered, "second actual background source read")
+					for i := range holders {
+						holders[i].prepare(t)
+						holderResults[i] = primaryScanReadStartProbe(t, holders[i], gates[i])
+					}
+					for i := range gates {
+						primaryScanReadSignal(t, first.ctx, gates[i].entered, "actual background source read")
+					}
 					baseline := originalMediaReadGovernor.Stats()
-					if baseline.Active != 2 || baseline.Background != 2 {
-						t.Fatalf("actual readers did not saturate BG2: %+v", baseline)
+					if baseline.Active != originalMediaReadDomainBackgroundLimit || baseline.Background != originalMediaReadDomainBackgroundLimit {
+						t.Fatalf("actual readers did not saturate BG limit: %+v", baseline)
 					}
 					beforeJob := candidate.state.task.job
 					var called atomic.Bool
@@ -180,8 +190,9 @@ func TestPrimaryScanRoutingMetadataQueuedOperationAuthority(t *testing.T) {
 					finished := make(chan struct{})
 					t.Cleanup(func() {
 						candidate.state.task.cancel()
-						firstGate.openGate()
-						secondGate.openGate()
+						for _, gate := range gates {
+							gate.openGate()
+						}
 						cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 						defer cancel()
 						primaryScanReadSignal(t, cleanup, finished, "queued metadata cleanup")
@@ -230,8 +241,8 @@ func TestPrimaryScanRoutingMetadataQueuedOperationAuthority(t *testing.T) {
 					if change == "task_cancel" {
 						candidate.state.task.cancel()
 					}
-					firstGate.openGate()
-					if got := primaryScanReadReceive(t, first.ctx, firstResult); got.err != nil {
+					gates[0].openGate()
+					if got := primaryScanReadReceive(t, first.ctx, holderResults[0]); got.err != nil {
 						t.Fatal(got.err)
 					}
 					got := primaryScanReadReceive(t, candidate.ctx, result)
@@ -252,12 +263,14 @@ func TestPrimaryScanRoutingMetadataQueuedOperationAuthority(t *testing.T) {
 						t.Fatalf("metadata changed unexpected persisted counters: job=%+v error=%v", job, err)
 					}
 					taskScanAssertChild(t, candidate.ctx, candidate.pool, beforeJob.TaskChildID, job)
-					secondGate.openGate()
-					if got := primaryScanReadReceive(t, second.ctx, secondResult); got.err != nil {
-						t.Fatal(got.err)
+					for i := 1; i < len(gates); i++ {
+						gates[i].openGate()
+						if got := primaryScanReadReceive(t, holders[i].ctx, holderResults[i]); got.err != nil {
+							t.Fatal(got.err)
+						}
 					}
-					for _, holder := range []*primaryScanReadFixture{&first, &second} {
-						if err := primaryScanReadClose(t, holder.input, holder.file.Close); err != nil {
+					for i := range holders {
+						if err := primaryScanReadClose(t, holders[i].input, holders[i].file.Close); err != nil {
 							t.Fatal(err)
 						}
 					}

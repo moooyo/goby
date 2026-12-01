@@ -300,8 +300,8 @@ func TestScanFolderSourceFinalBusyRetriesOutsideOwnedTransaction(t *testing.T) {
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
-	blockers := make([]*primarySidecarRetryBlocker, 0, 2)
-	for range 2 {
+	blockers := make([]*primarySidecarRetryBlocker, 0, originalMediaReadRootBackgroundLimit)
+	for range originalMediaReadRootBackgroundLimit {
 		operation, err := store.prepareScanOperationRootIO(ctx, state.task,
 			[]mediaSourceRootHint{{root: state.walkRow.root, bindingRevision: state.walkRow.revision}})
 		if err != nil {
@@ -359,8 +359,8 @@ func TestScanFolderSourceFinalBusyRetriesOutsideOwnedTransaction(t *testing.T) {
 	wait, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	primaryReadTestWaitQueued(t, wait, baselineIO.Queued+1)
-	if stats := originalMediaReadGovernor.Stats(); stats.Active != baselineIO.Active+2 || stats.Background != baselineIO.Background+2 {
-		t.Fatalf("folder retry did not wait behind the actual two background leases: %+v", stats)
+	if stats := originalMediaReadGovernor.Stats(); stats.Active != baselineIO.Active+originalMediaReadRootBackgroundLimit || stats.Background != baselineIO.Background+originalMediaReadRootBackgroundLimit {
+		t.Fatalf("folder retry did not wait behind the actual background leases: %+v", stats)
 	}
 	if current := scanNamedRootCatalogSnapshot(t, ctx, pool, state.library.ID); current != beforeCatalog ||
 		scanUnchangedProgressSnapshot(t, ctx, pool, state.task) != beforeProgress {

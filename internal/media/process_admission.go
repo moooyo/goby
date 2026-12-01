@@ -7,8 +7,8 @@ import (
 )
 
 const (
-	mediaProcessOwnerLimit      = 4
-	mediaProcessBackgroundLimit = 2
+	mediaProcessOwnerLimit      = 8
+	mediaProcessBackgroundLimit = 4
 	mediaProcessQueueLimit      = 128
 )
 

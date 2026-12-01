@@ -82,9 +82,9 @@ func TestSourceMetadataQueuedPhaseObservesStoreClose(t *testing.T) {
 		}
 	})
 
-	// Separate opaque capabilities consume all three foreground slots for the
+	// Separate opaque capabilities consume all foreground slots for the
 	// same committed root. Their callbacks deliberately wait through shutdown.
-	for range mediaSourceRootOwnerLimit {
+	for range originalMediaReadRootOwnersLimit {
 		read, err := fixture.store.PrepareMediaSourceIO(waitCtx, snapshot.mediaFile)
 		if err != nil {
 			t.Fatalf("prepare retained source body capability: %v", err)
@@ -108,11 +108,11 @@ func TestSourceMetadataQueuedPhaseObservesStoreClose(t *testing.T) {
 			t.Fatalf("retained source body phase did not start: %v", waitCtx.Err())
 		}
 	}
-	if stats := originalMediaReadGovernor.Stats(); stats.Active != beforeIO.Active+mediaSourceRootOwnerLimit ||
+	if stats := originalMediaReadGovernor.Stats(); stats.Active != beforeIO.Active+originalMediaReadRootOwnersLimit ||
 		stats.Background != beforeIO.Background || stats.Queued != beforeIO.Queued {
 		t.Fatalf("foreground body phases did not saturate only their captured root: before=%+v after=%+v", beforeIO, stats)
 	}
-	if owners := originalMediaReadOwners.Stats().RegisteredOwners; owners != beforeBodyOwners.RegisteredOwners+mediaSourceRootOwnerLimit {
+	if owners := originalMediaReadOwners.Stats().RegisteredOwners; owners != beforeBodyOwners.RegisteredOwners+originalMediaReadRootOwnersLimit {
 		t.Fatalf("held body phases did not retain independent owners: before=%+v after=%d", beforeBodyOwners, owners)
 	}
 
@@ -182,11 +182,11 @@ func TestSourceMetadataQueuedPhaseObservesStoreClose(t *testing.T) {
 	case <-waitCtx.Done():
 		t.Fatalf("bounded Store.Close did not return: %v", waitCtx.Err())
 	}
-	if stats := originalMediaReadGovernor.Stats(); stats.Active != beforeIO.Active+mediaSourceRootOwnerLimit ||
+	if stats := originalMediaReadGovernor.Stats(); stats.Active != beforeIO.Active+originalMediaReadRootOwnersLimit ||
 		stats.Background != beforeIO.Background {
 		t.Fatalf("Store cancellation retired held body phases: before=%+v after=%+v", beforeIO, stats)
 	}
-	if owners := originalMediaReadOwners.Stats().RegisteredOwners; owners != beforeBodyOwners.RegisteredOwners+mediaSourceRootOwnerLimit {
+	if owners := originalMediaReadOwners.Stats().RegisteredOwners; owners != beforeBodyOwners.RegisteredOwners+originalMediaReadRootOwnersLimit {
 		t.Fatalf("Store cancellation retired held body owners: before=%+v after=%d", beforeBodyOwners, owners)
 	}
 	for _, phase := range phases {

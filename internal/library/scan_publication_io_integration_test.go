@@ -324,7 +324,7 @@ func scanPublicationIOWaitQueued(t *testing.T, ctx context.Context, finished <-c
 	for {
 		stats := originalMediaReadGovernor.Stats()
 		if stats.Queued == baseline.Queued+1 {
-			if stats.Active != baseline.Active+2 || stats.Background != baseline.Background+2 {
+			if stats.Active != baseline.Active+originalMediaReadDomainBackgroundLimit || stats.Background != baseline.Background+originalMediaReadDomainBackgroundLimit {
 				t.Fatalf("publication retry damaged actual BG ownership: before=%+v after=%+v", baseline, stats)
 			}
 			return
@@ -351,11 +351,13 @@ func TestScanPublicationRootIOBusyRetriesOutsideOwnedTransaction(t *testing.T) {
 				t.Fatalf("publication fixture needs idle common admission: %+v", initialIO)
 			}
 			fixture := scanPublicationIOPrepare(t)
-			first := scanPublicationIOPrepareBlocker(t, fixture.state.root.allowedPath)
-			second := scanPublicationIOPrepareBlocker(t, fixture.state.root.allowedPath)
-			if first.fixture.input.route.Roots[0].Catalog == second.fixture.input.route.Roots[0].Catalog ||
-				first.fixture.input.route.Domains[0] != second.fixture.input.route.Domains[0] ||
-				first.fixture.input.route.Domains[0] != fixture.window.pending[0].input.primary.route.Domains[0] {
+			blockers := make([]*scanPublicationIOBlocker, originalMediaReadDomainBackgroundLimit)
+			for i := range blockers {
+				blockers[i] = scanPublicationIOPrepareBlocker(t, fixture.state.root.allowedPath)
+			}
+			if blockers[0].fixture.input.route.Roots[0].Catalog == blockers[1].fixture.input.route.Roots[0].Catalog ||
+				blockers[0].fixture.input.route.Domains[0] != blockers[1].fixture.input.route.Domains[0] ||
+				blockers[0].fixture.input.route.Domains[0] != fixture.window.pending[0].input.primary.route.Domains[0] {
 				t.Fatal("actual BG holders do not use separate catalog identities on the publication domain")
 			}
 			foreground := primaryScanReadFixtureAt(t, &primaryScanReadTestProber{joined: true}, fixture.state.root.allowedPath)
@@ -365,11 +367,16 @@ func TestScanPublicationRootIOBusyRetriesOutsideOwnedTransaction(t *testing.T) {
 			beforeJob := fixture.state.task.job
 			notifications := catalogChangesTestListener(t, fixture.store)
 			baselineIO, baselineOwners := originalMediaReadGovernor.Stats(), originalMediaReadOwners.Stats().RegisteredOwners
-			unblock := func() { first.gate.openGate(); second.gate.openGate() }
+			unblock := func() {
+				for _, blocker := range blockers {
+					blocker.gate.openGate()
+				}
+			}
 			inject := func() error {
-				first.start()
-				second.start()
-				for _, blocker := range []*scanPublicationIOBlocker{first, second} {
+				for _, blocker := range blockers {
+					blocker.start()
+				}
+				for _, blocker := range blockers {
 					select {
 					case <-blocker.gate.entered:
 					case result := <-blocker.result:
@@ -380,8 +387,8 @@ func TestScanPublicationRootIOBusyRetriesOutsideOwnedTransaction(t *testing.T) {
 					}
 				}
 				stats := originalMediaReadGovernor.Stats()
-				if stats.Active != baselineIO.Active+2 || stats.Background != baselineIO.Background+2 {
-					return fmt.Errorf("actual publication contention did not fill BG2: %+v", stats)
+				if stats.Active != baselineIO.Active+originalMediaReadDomainBackgroundLimit || stats.Background != baselineIO.Background+originalMediaReadDomainBackgroundLimit {
+					return fmt.Errorf("actual publication contention did not fill BG limit: %+v", stats)
 				}
 				return nil
 			}
@@ -409,8 +416,15 @@ func TestScanPublicationRootIOBusyRetriesOutsideOwnedTransaction(t *testing.T) {
 			if owners := originalMediaReadOwners.Stats().RegisteredOwners; owners != baselineOwners+1 {
 				t.Fatalf("retry retained an abandoned publication owner: before=%d waiting=%d", baselineOwners, owners)
 			}
-			if counts := scanProbeOpenDescriptors(t, []string{fixture.path, first.fixture.path, second.fixture.path}); counts[0] != 1 || counts[1] != 1 || counts[2] != 1 {
-				t.Fatalf("retry changed bounded original descriptor ownership: %v", counts)
+			openPaths := make([]string, 0, len(blockers)+1)
+			openPaths = append(openPaths, fixture.path)
+			for _, blocker := range blockers {
+				openPaths = append(openPaths, blocker.fixture.path)
+			}
+			for index, count := range scanProbeOpenDescriptors(t, openPaths) {
+				if count != 1 {
+					t.Fatalf("retry changed bounded original descriptor ownership at %d: count=%d", index, count)
+				}
 			}
 			if taskRefreshRowSnapshot(t, fixture.ctx, fixture.pool, "items", fixture.itemID) != beforeCatalog ||
 				scanUnchangedProgressSnapshot(t, fixture.ctx, fixture.pool, fixture.state.task) != beforeProgress {
@@ -431,7 +445,7 @@ func TestScanPublicationRootIOBusyRetriesOutsideOwnedTransaction(t *testing.T) {
 			if err := reader.Close(); err != nil {
 				t.Fatal(err)
 			}
-			if stats := originalMediaReadGovernor.Stats(); stats.Active != baselineIO.Active+2 || stats.Background != baselineIO.Background+2 || stats.Queued != baselineIO.Queued+1 {
+			if stats := originalMediaReadGovernor.Stats(); stats.Active != baselineIO.Active+originalMediaReadDomainBackgroundLimit || stats.Background != baselineIO.Background+originalMediaReadDomainBackgroundLimit || stats.Queued != baselineIO.Queued+1 {
 				t.Fatalf("foreground read changed actual publication BG owners: %+v", stats)
 			}
 			if changed {
@@ -476,7 +490,7 @@ func TestScanPublicationRootIOBusyRetriesOutsideOwnedTransaction(t *testing.T) {
 				t.Fatal(err)
 			}
 			taskScanAssertChild(t, fixture.ctx, fixture.pool, job.TaskChildID, job)
-			for _, blocker := range []*scanPublicationIOBlocker{first, second} {
+			for _, blocker := range blockers {
 				select {
 				case result := <-blocker.result:
 					blocker.result <- result
@@ -491,8 +505,10 @@ func TestScanPublicationRootIOBusyRetriesOutsideOwnedTransaction(t *testing.T) {
 				}
 			}
 			fixture.retire(t)
-			if counts := scanProbeOpenDescriptors(t, []string{fixture.path, first.fixture.path, second.fixture.path}); counts[0] != 0 || counts[1] != 0 || counts[2] != 0 {
-				t.Fatalf("publication inputs survived actual retirement: %v", counts)
+			for index, count := range scanProbeOpenDescriptors(t, openPaths) {
+				if count != 0 {
+					t.Fatalf("publication inputs survived actual retirement at %d: count=%d", index, count)
+				}
 			}
 			if stats := originalMediaReadGovernor.Stats(); stats != initialIO || originalMediaReadOwners.Stats().RegisteredOwners != initialOwners {
 				t.Fatalf("publication retry retained common admission charges: before=%+v after=%+v owners=%+v", initialIO, stats, originalMediaReadOwners.Stats())

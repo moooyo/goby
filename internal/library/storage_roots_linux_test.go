@@ -9,17 +9,67 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/moooyo/goby/internal/identity"
+	"github.com/moooyo/goby/internal/primaryio"
 )
 
 type storageRootsResult struct {
 	items []StorageRoot
 	err   error
+}
+
+func holdConfiguredRootSlots(t *testing.T, ctx context.Context, store *Store, approved string, count int) func() {
+	t.Helper()
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	ops := make([]*PrimaryRootIO, 0, count)
+	doneChans := make([]chan error, 0, count)
+	cleanup := func() {
+		releaseOnce.Do(func() { close(release) })
+		for _, done := range doneChans {
+			if err := <-done; err != nil {
+				t.Errorf("pre-hold configured root phase failed: %v", err)
+			}
+		}
+		for _, op := range ops {
+			if err := op.Close(); err != nil {
+				t.Errorf("close pre-hold configured root op: %v", err)
+			}
+		}
+		doneChans, ops = nil, nil
+	}
+	t.Cleanup(cleanup)
+	for range count {
+		op, err := store.prepareConfiguredPrimaryRootIO(ctx, approved)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ops = append(ops, op)
+		entered := make(chan struct{})
+		done := make(chan error, 1)
+		doneChans = append(doneChans, done)
+		go func() {
+			done <- op.Run(ctx, "", primaryio.Foreground, func(context.Context) error {
+				close(entered)
+				<-release
+				return nil
+			})
+		}()
+		select {
+		case <-entered:
+		case err := <-done:
+			t.Fatalf("pre-hold configured root phase exited early: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	return cleanup
 }
 
 func startStorageRootsRequest(t *testing.T, ctx context.Context, store *Store, actor identity.Principal, reader storageRootReader) <-chan storageRootsResult {
@@ -111,6 +161,10 @@ func TestStorageRootsCancellationRetainsWorkersPhasesAndRootIsolation(t *testing
 	second := t.TempDir()
 	libraryIntegrationFile(t, second, "marker.txt", "second root")
 	setStorageRootsFixture(store, approved, second)
+	// Pre-occupy the configured root's extra per-root primary I/O slots so three
+	// storage-root workers saturate that root while leaving the fourth directory
+	// worker slot available for the independent root.
+	releasePreHold := holdConfiguredRootSlots(t, ctx, store, approved, originalMediaReadRootOwnersLimit-3)
 	beforeIO, beforeOwners := originalMediaReadGovernor.Stats(), originalMediaReadOwners.Stats().RegisteredOwners
 	release, open := directoryLifecycleGate(t)
 	entered := make(chan error, 4)
@@ -176,6 +230,7 @@ func TestStorageRootsCancellationRetainsWorkersPhasesAndRootIsolation(t *testing
 	primaryRootIOTestCondition(t, func() bool {
 		return len(serverDirectoryWorkers) == 0 && originalMediaReadGovernor.Stats().Active == beforeIO.Active && originalMediaReadOwners.Stats().RegisteredOwners == beforeOwners
 	}, "actual storage-root worker retirement")
+	releasePreHold()
 	items, err = store.StorageRoots(ctx, actor, identity.AdministratorNative)
 	if err != nil || len(items) != 2 || items[0].Path != second || items[1].Path != approved || reads.Load() != 4 {
 		t.Fatalf("storage roots did not recover after syscall completion: items=%+v reads=%d err=%v", items, reads.Load(), err)
@@ -235,6 +290,7 @@ func TestStorageRootsRecheckAdministratorAfterPrimaryAdmissionWait(t *testing.T)
 		<-release
 		return err
 	}
+	releasePreHold := holdConfiguredRootSlots(t, ctx, store, approved, originalMediaReadRootOwnersLimit-3)
 	finished := make([]<-chan storageRootsResult, 3)
 	for index := range finished {
 		finished[index] = startStorageRootsRequest(t, ctx, store, actor, reader)
@@ -251,6 +307,7 @@ func TestStorageRootsRecheckAdministratorAfterPrimaryAdmissionWait(t *testing.T)
 		t.Fatal(err)
 	}
 	open()
+	releasePreHold()
 	for _, request := range append(finished, waiting) {
 		if got := awaitStorageRootsResult(t, request); !errors.Is(got.err, ErrForbidden) || got.items != nil {
 			t.Fatalf("revoked administrator passed an observation boundary: %+v", got)

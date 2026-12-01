@@ -408,7 +408,7 @@ func TestValidateSubtitlesRefreshesAuthorityAndTracksAfterAdmissionWait(t *testi
 			if err != nil {
 				t.Fatal(err)
 			}
-			releases := primaryReadTestHold(t, ctx, route, mediaSourceRootOwnerLimit)
+			releases := primaryReadTestHold(t, ctx, route, originalMediaReadRootOwnersLimit)
 			unblock := func() {
 				for _, release := range releases {
 					release()
