@@ -262,3 +262,37 @@ func TestRenameCandidateStreamSkipsMoreThanEightClaimedHardlinks(t *testing.T) {
 		t.Fatalf("rename lookup past 9 claimed hardlinks = %q (err=%v), want %q", found.id, err, target.id)
 	}
 }
+
+func TestClassifyExtraAndThemeDirectoryZeroHitSkipsPrimaryIO(t *testing.T) {
+	dir := t.TempDir()
+	libraryIntegrationFile(t, dir, "Feature.mp4", "video:ordinary")
+	libraryIntegrationFile(t, dir, "Feature.en.srt", "1\n00:00:00,000 --> 00:00:01,000\nHi\n")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Leave store, task, and opened nil: entering runPrimaryScanMetadata would
+	// immediately fail with ErrUnavailable.
+	for _, collectionType := range []string{"movies", "tvshows", "music"} {
+		state := &scanState{
+			library: Library{CollectionType: collectionType},
+			extras:  &extraScan{markers: map[string]bool{}, groups: map[string]*extraDirectoryScan{}},
+			themes:  &themeScan{markers: map[string]bool{}, directories: map[string]os.FileInfo{}, groups: map[string]*themeDirectoryScan{}},
+		}
+		got, err := state.classifyExtraDirectory("Feature", entries, info)
+		if err != nil || len(got) != len(entries) {
+			t.Fatalf("%s extra zero-hit fast path failed: len=%d err=%v", collectionType, len(got), err)
+		}
+		got, err = state.classifyThemeDirectory("Feature", got, info)
+		if err != nil || len(got) != len(entries) {
+			t.Fatalf("%s theme zero-hit fast path failed: len=%d err=%v", collectionType, len(got), err)
+		}
+		if state.themes.directories["Feature"] != info {
+			t.Fatalf("%s theme zero-hit fast path did not record directory info", collectionType)
+		}
+	}
+}

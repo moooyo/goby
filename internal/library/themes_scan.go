@@ -310,6 +310,33 @@ func (state *scanState) classifyThemeDirectory(relative string, entries []os.Dir
 	}
 	key := filepath.ToSlash(relative)
 	state.themes.directories[key] = info
+	// Pre-screen in memory so ordinary directories with no theme or retained
+	// paths avoid acquiring primaryio.Background and re-statting the directory.
+	needsInspection := false
+	for _, entry := range entries {
+		name := filepath.ToSlash(filepath.Join(relative, entry.Name()))
+		if state.themePathReserved(name) {
+			needsInspection = true
+			break
+		}
+		classification, err := state.classifyScannedThemePath(name, entry.Type())
+		if err != nil {
+			fileShape, _ := state.classifyScannedThemePath(name, 0)
+			directoryShape, _ := state.classifyScannedThemePath(name, os.ModeDir)
+			if fileShape.Reserved || directoryShape.Reserved {
+				needsInspection = true
+				break
+			}
+			continue
+		}
+		if classification.Reserved {
+			needsInspection = true
+			break
+		}
+	}
+	if !needsInspection {
+		return entries, nil
+	}
 	ordinary := make([]os.DirEntry, 0, len(entries))
 	markers := make(map[string]bool)
 	var resources []themeCandidate

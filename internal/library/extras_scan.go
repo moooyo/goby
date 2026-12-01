@@ -88,6 +88,37 @@ func (state *scanState) classifyExtraDirectory(relative string, entries []os.Dir
 	if state.extras == nil {
 		return entries, nil
 	}
+	if state.library.CollectionType != "movies" && len(state.extras.markers) == 0 {
+		return entries, nil
+	}
+	// Pre-screen in memory so ordinary directories with no extra or retained
+	// paths avoid acquiring primaryio.Background and re-statting the directory.
+	needsInspection := false
+	for _, entry := range entries {
+		name := filepath.ToSlash(filepath.Join(relative, entry.Name()))
+		if state.extraPathReserved(name) {
+			needsInspection = true
+			break
+		}
+		if state.library.CollectionType == "movies" {
+			classification, err := classifyExtraPath(name, entry.Type())
+			if err != nil {
+				shape, _ := classifyExtraPath(name, os.ModeDir)
+				if shape.Reserved {
+					needsInspection = true
+					break
+				}
+				continue
+			}
+			if classification.Reserved {
+				needsInspection = true
+				break
+			}
+		}
+	}
+	if !needsInspection {
+		return entries, nil
+	}
 	ordinary := make([]os.DirEntry, 0, len(entries))
 	markers := make(map[string]bool)
 	directories := []string{}
