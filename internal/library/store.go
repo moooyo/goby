@@ -118,6 +118,14 @@ func New(pool *pgxpool.Pool, prober Prober, allowedRoots []string, options ...Op
 		s.workers.Add(1)
 		go s.worker()
 	}
+	if settings.localWatcher != nil {
+		watcher, err := s.startLocalDirectoryWatcher(*settings.localWatcher)
+		if err != nil {
+			_ = s.Close(ctx)
+			return nil, fmt.Errorf("start local directory watcher: %w", err)
+		}
+		s.localWatcher = watcher
+	}
 	return s, nil
 }
 
@@ -337,6 +345,7 @@ func (s *Store) createLibraryWithCaptureAttempt(ctx context.Context, administrat
 	if err := tx.Commit(protected); err != nil {
 		return Library{}, fmt.Errorf("commit library creation: %w", err)
 	}
+	s.notifyWatcherRefresh()
 	for _, registration := range roots {
 		s.installRootBindingAnchorLocked(registration.root, registration.anchor)
 		registration.anchor = nil
@@ -449,6 +458,7 @@ func (s *Store) deleteLibrary(ctx context.Context, administrator *catalogAdminis
 		return err
 	}
 	s.retireRootBindingAnchorsLocked(id)
+	s.notifyWatcherRefresh()
 	return nil
 }
 
@@ -461,6 +471,9 @@ func (s *Store) Close(ctx context.Context) error {
 	s.beginCloseMediaSources()
 	s.closeOnce.Do(func() {
 		go func() {
+			if s.localWatcher != nil {
+				s.localWatcher.stop()
+			}
 			s.mu.Lock()
 			s.closed = true
 			s.cancel()

@@ -47,6 +47,9 @@ type Config struct {
 
 	FastLibraryIngest         bool
 	FastLibraryOnlineMetadata bool
+	RealtimeWatch             bool
+	RealtimeWatchDebounce     time.Duration
+	RealtimeWatchMaxWatches   int
 }
 
 func Load() (Config, error) {
@@ -82,6 +85,18 @@ func Load() (Config, error) {
 	c.FastLibraryOnlineMetadata, err = strconv.ParseBool(env("GOBY_FAST_LIBRARY_ONLINE_METADATA", "false"))
 	if err != nil {
 		return Config{}, fmt.Errorf("GOBY_FAST_LIBRARY_ONLINE_METADATA must be a boolean")
+	}
+	c.RealtimeWatch, err = strconv.ParseBool(env("GOBY_REALTIME_WATCH", "false"))
+	if err != nil {
+		return Config{}, fmt.Errorf("GOBY_REALTIME_WATCH must be a boolean")
+	}
+	c.RealtimeWatchDebounce, err = time.ParseDuration(env("GOBY_REALTIME_WATCH_DEBOUNCE", "2500ms"))
+	if err != nil {
+		return Config{}, fmt.Errorf("GOBY_REALTIME_WATCH_DEBOUNCE must be a valid Go duration")
+	}
+	c.RealtimeWatchMaxWatches, err = strconv.Atoi(env("GOBY_REALTIME_WATCH_MAX_WATCHES", "4096"))
+	if err != nil {
+		return Config{}, fmt.Errorf("GOBY_REALTIME_WATCH_MAX_WATCHES must be an integer")
 	}
 	c.CookieSecure, err = strconv.ParseBool(env("GOBY_COOKIE_SECURE", "true"))
 	if err != nil {
@@ -201,6 +216,14 @@ func (c Config) Validate() error {
 	}
 	if c.FastLibraryOnlineMetadata && (!c.FastLibraryIngest || !c.OnlineProviders.Enabled) {
 		return fmt.Errorf("GOBY_FAST_LIBRARY_ONLINE_METADATA requires fast library ingest and online providers")
+	}
+	if c.RealtimeWatch {
+		if c.RealtimeWatchDebounce < 100*time.Millisecond || c.RealtimeWatchDebounce > 30*time.Second {
+			return fmt.Errorf("GOBY_REALTIME_WATCH_DEBOUNCE must be between 100ms and 30s")
+		}
+		if c.RealtimeWatchMaxWatches < 1 || c.RealtimeWatchMaxWatches > 65536 {
+			return fmt.Errorf("GOBY_REALTIME_WATCH_MAX_WATCHES must be between 1 and 65536")
+		}
 	}
 	if err := c.OnlineProviders.Validate(); err != nil {
 		return err

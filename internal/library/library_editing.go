@@ -490,6 +490,9 @@ func (s *Store) updateLibraryAttempt(ctx context.Context, administrator *catalog
 	if err := tx.Commit(protected); err != nil {
 		return LibraryEditing{}, err
 	}
+	if changedPaths {
+		s.notifyWatcherRefresh()
+	}
 	for _, old := range removed {
 		if anchor, exists := s.rootBindingAnchors[old.ID]; exists {
 			delete(s.rootBindingAnchors, old.ID)

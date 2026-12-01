@@ -164,6 +164,7 @@ type storeOptions struct {
 	seekIndexYield       bool
 	dolbyVisionVerifier  dolbyVisionVerifier
 	nfoRecoveryPaths     []string
+	localWatcher         *LocalDirectoryWatcherOptions
 
 	libraryStorageDirectoryHook libraryStorageDirectoryObservationHook
 }
@@ -197,6 +198,7 @@ type Store struct {
 	seekIndexYield       *seekIndexYieldPolicy
 	dolbyVisionVerifier  dolbyVisionVerifier
 	nfoRecoveryRoots     map[string]struct{}
+	localWatcher         *localDirectoryWatcher
 	imageInspection      artwork.InspectionCache
 	roots                []approvedRoot
 	configuredRoots      []configuredStorageRoot

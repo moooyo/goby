@@ -157,6 +157,12 @@ func New(ctx context.Context, cfg config.Config, db *pgxpool.Pool, users *identi
 			catalogOptions = append(catalogOptions, library.WithIngestOnlineMetadata())
 		}
 	}
+	if cfg.RealtimeWatch {
+		catalogOptions = append(catalogOptions, library.WithLocalDirectoryWatcher(library.LocalDirectoryWatcherOptions{
+			Debounce:   cfg.RealtimeWatchDebounce,
+			MaxWatches: cfg.RealtimeWatchMaxWatches,
+		}))
+	}
 	catalog, err := library.New(db, fullProbe, cfg.MediaRoots, catalogOptions...)
 	if err != nil {
 		return nil, err
