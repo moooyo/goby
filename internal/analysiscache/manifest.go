@@ -187,7 +187,7 @@ func readOwner(root *os.Root, owner, key string) (ownerRecord, int64, error) {
 	return record, int64(len(data)), nil
 }
 
-func loadEntry(root *os.Root, owner, key string) (Entry, error) {
+func loadEntry(root *os.Root, rootDev uint64, owner, key string) (Entry, error) {
 	_, ownerBytes, err := readOwner(root, owner, key)
 	if err != nil {
 		return Entry{}, entryControlError(err)
@@ -216,7 +216,7 @@ func loadEntry(root *os.Root, owner, key string) (Entry, error) {
 	entry := Entry{Key: key, Seal: seal, Bytes: ownerBytes + int64(len(encoded)) + int64(len(sealed)), Artifacts: append([]Artifact(nil), record.Artifacts...)}
 	previous := ""
 	missing := false
-	for _, artifact := range record.Artifacts {
+	for i, artifact := range record.Artifacts {
 		if !allowedArtifact(artifact.Name) || artifact.Name <= previous || artifact.Size < 0 || artifact.Size > 512<<20 || !keyPattern.MatchString(artifact.SHA256) || len(artifact.Identity) == 0 || len(artifact.Identity) > 256 {
 			return Entry{}, ErrUnsafe
 		}
@@ -245,9 +245,10 @@ func loadEntry(root *os.Root, owner, key string) (Entry, error) {
 			return Entry{}, errors.Join(statErr, closeErr)
 		}
 		identity, err := fileIdentity(info)
-		if err != nil || info.Size() != artifact.Size || identity != artifact.Identity {
+		if err != nil || info.Size() != artifact.Size || !samePersistedFileIdentity(rootDev, identity, artifact.Identity) {
 			return Entry{}, ErrUnsafe
 		}
+		entry.Artifacts[i].Identity = identity
 		expected = append(expected, artifact.Name)
 	}
 	names, err := readNames(root, 7)

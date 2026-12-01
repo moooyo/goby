@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -29,6 +30,7 @@ type diskRoot struct {
 	root           *os.Root
 	path           string
 	info           os.FileInfo
+	dev            uint64
 	owner          string
 	lock           *os.File
 	markerInfo     os.FileInfo
@@ -60,6 +62,11 @@ func openDiskRoot(path string) (_ *diskRoot, err error) {
 	if err = checkOwnedDirectory(d.info); err != nil {
 		return nil, err
 	}
+	dirStat, ok := d.info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return nil, fmt.Errorf("%w: unavailable cache directory identity", ErrUnsafe)
+	}
+	d.dev = uint64(dirStat.Dev)
 	mayInitialize := false
 	if _, markerErr := root.Lstat(diskMarkerName); errors.Is(markerErr, os.ErrNotExist) {
 		names, readErr := diskDirectoryNames(root, 1)
@@ -449,6 +456,33 @@ func fileIdentity(info os.FileInfo) (string, error) {
 	}
 	return fmt.Sprintf("%d:%d:%d:%d:%d:%d:%d", uint64(stat.Dev), stat.Ino,
 		stat.Mtim.Sec, stat.Mtim.Nsec, stat.Ctim.Sec, stat.Ctim.Nsec, info.Size()), nil
+}
+
+// samePersistedFileIdentity compares a live file identity against a sealed
+// manifest identity. Linux LVM/dm device numbers can change across host
+// reboots, so the live file must still reside on the pinned cache root's
+// filesystem (rootDev) and match the recorded inode, timestamps, and size.
+func samePersistedFileIdentity(rootDev uint64, actual, recorded string) bool {
+	if rootDev == 0 {
+		return false
+	}
+	actualDevStr, actualRest, ok := strings.Cut(actual, ":")
+	if !ok || actualRest == "" {
+		return false
+	}
+	actualDev, err := strconv.ParseUint(actualDevStr, 10, 64)
+	if err != nil || actualDev != rootDev {
+		return false
+	}
+	recordedDevStr, recordedRest, ok := strings.Cut(recorded, ":")
+	if !ok || recordedRest == "" {
+		return false
+	}
+	recordedDev, err := strconv.ParseUint(recordedDevStr, 10, 64)
+	if err != nil || recordedDev == 0 {
+		return false
+	}
+	return actualRest == recordedRest
 }
 
 func renameNoReplace(root *os.Root, oldName, newName string) error {

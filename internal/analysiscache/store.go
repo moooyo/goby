@@ -98,7 +98,7 @@ func (s *Store) recover(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		entry, readErr := loadEntry(root, s.disk.owner, key)
+		entry, readErr := loadEntry(root, s.disk.dev, s.disk.owner, key)
 		closeErr := root.Close()
 		err = errors.Join(readErr, closeErr)
 		if errors.Is(readErr, ErrNotFound) && closeErr == nil && entry.Key == key && entry.Seal != "" {
@@ -388,7 +388,7 @@ func (s *Store) Acquire(ctx context.Context, key, expectedSeal, name string) (*L
 	if err != nil {
 		return nil, err
 	}
-	entry, err := loadEntry(root, s.disk.owner, key)
+	entry, err := loadEntry(root, s.disk.dev, s.disk.owner, key)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			currentDirectory, directoryErr := s.disk.root.Lstat(state.directory)
@@ -427,7 +427,7 @@ func (s *Store) Acquire(ctx context.Context, key, expectedSeal, name string) (*L
 		if errors.Is(err, os.ErrNotExist) {
 			// Recheck all ownership/control facts after a payload disappears
 			// between inventory validation and opening the selected descriptor.
-			current, readErr := loadEntry(root, s.disk.owner, key)
+			current, readErr := loadEntry(root, s.disk.dev, s.disk.owner, key)
 			if errors.Is(readErr, ErrNotFound) && current.Seal == expectedSeal {
 				currentDirectory, directoryErr := s.disk.root.Lstat(state.directory)
 				if directoryErr != nil || !os.SameFile(beforeDirectory, currentDirectory) {

@@ -561,7 +561,7 @@ func (b *Builder) Publish(ctx context.Context) (*Publication, error) {
 		return nil, err
 	}
 	b.used += 65
-	entry, err := loadEntry(b.root, b.store.disk.owner, b.key)
+	entry, err := loadEntry(b.root, b.store.disk.dev, b.store.disk.owner, b.key)
 	if err != nil {
 		b.cancel()
 		return nil, err
