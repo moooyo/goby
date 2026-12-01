@@ -14,6 +14,9 @@ type Prober struct {
 	// SkipDolbyVisionRPU preserves declared Dolby Vision metadata but omits
 	// the complete RPU scan so an authorized ingest task can verify it later.
 	SkipDolbyVisionRPU bool
+	// SkipAudioTiming skips the exhaustive packet/frame audio scan during fast
+	// library ingest so an authorized background task can populate AudioTiming later.
+	SkipAudioTiming bool
 	// AnalyzeVideoSeek enables optional, bounded seek indexing during scanning.
 	AnalyzeVideoSeek bool
 	Timeout          time.Duration

@@ -114,14 +114,18 @@ func (p Prober) ProbeFile(ctx context.Context, file *os.File) (Info, error) {
 	if audioOnly, reason := audioTimingSupport(info); audioOnly {
 		info.AudioDurationReason = reason
 		if reason == "" {
-			accurate, scanErr := runAudioTimingProbe(probeContext, min(timeout, 2*time.Minute), executable, file, info)
-			var unproven *audioTimingUnproven
-			if errors.As(scanErr, &unproven) {
-				info.AudioDurationReason = unproven.Reason
-			} else if scanErr != nil {
-				return Info{}, fmt.Errorf("scan audio presentation: %w", scanErr)
+			if p.SkipAudioTiming {
+				info.AudioDurationReason = "deferred"
 			} else {
-				info = accurate
+				accurate, scanErr := runAudioTimingProbe(probeContext, min(timeout, 2*time.Minute), executable, file, info)
+				var unproven *audioTimingUnproven
+				if errors.As(scanErr, &unproven) {
+					info.AudioDurationReason = unproven.Reason
+				} else if scanErr != nil {
+					return Info{}, fmt.Errorf("scan audio presentation: %w", scanErr)
+				} else {
+					info = accurate
+				}
 			}
 		}
 	}

@@ -156,9 +156,11 @@ type storeOptions struct {
 	scanEvidence         *ScanEvidenceOptions
 	playbackControlPool  *pgxpool.Pool
 	basicVideoScanProbe  Prober
+	basicAudioScanProbe  Prober
 	deferLocalMetadata   bool
 	enrichOnlineMetadata bool
 	deferVideoSeek       bool
+	deferAudioTiming     bool
 	seekIndexYield       bool
 	dolbyVisionVerifier  dolbyVisionVerifier
 	nfoRecoveryPaths     []string
@@ -187,9 +189,11 @@ type Store struct {
 	scanEvidence         *scanEvidenceManager
 	prober               Prober
 	basicVideoScanProbe  Prober
+	basicAudioScanProbe  Prober
 	deferLocalMetadata   bool
 	enrichOnlineMetadata bool
 	deferVideoSeek       bool
+	deferAudioTiming     bool
 	seekIndexYield       *seekIndexYieldPolicy
 	dolbyVisionVerifier  dolbyVisionVerifier
 	nfoRecoveryRoots     map[string]struct{}

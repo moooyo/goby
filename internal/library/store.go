@@ -40,9 +40,11 @@ func New(pool *pgxpool.Pool, prober Prober, allowedRoots []string, options ...Op
 	}
 	s.playbackControlPool = settings.playbackControlPool
 	s.basicVideoScanProbe = settings.basicVideoScanProbe
+	s.basicAudioScanProbe = settings.basicAudioScanProbe
 	s.deferLocalMetadata = settings.deferLocalMetadata
 	s.enrichOnlineMetadata = settings.enrichOnlineMetadata
 	s.deferVideoSeek = settings.deferVideoSeek
+	s.deferAudioTiming = settings.deferAudioTiming
 	if s.deferVideoSeek && settings.seekIndexYield {
 		s.seekIndexYield = &seekIndexYieldPolicy{}
 	}

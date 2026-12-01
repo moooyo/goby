@@ -831,7 +831,18 @@ func (state *scanState) publishScannedMediaAttempt(path, kind string, current hi
 		return err
 	}
 	seek := state.defersVideoSeek(itemType, probe)
+	audioTiming := state.defersAudioTiming(itemType, probe)
 	dolbyVision := state.pendingDolbyVision(itemType, probe)
+	deferEmbeddedArtwork := false
+	if itemType == "Audio" && probe != nil && probeHasAttachedPicture(*probe) && !state.task.job.ForceProbe &&
+		state.store.defersLocalMetadata(state.library, state.task.job) && validImageScanPath(path) {
+		options := EffectiveLibraryOptions(state.library)
+		if options.EnableLocalImages && options.EnableEmbeddedArtwork {
+			if _, enabled := state.store.prober.(embeddedArtworkExtractor); enabled {
+				deferEmbeddedArtwork = true
+			}
+		}
+	}
 	// Sidecar absence is authoritative only while this media pathname still
 	// names the opened file. A concurrent directory move is not NFO deletion.
 	var nfoObservation localNFOObservation
@@ -1022,7 +1033,7 @@ func (state *scanState) publishScannedMediaAttempt(path, kind string, current hi
 		stored.local.hash != local.hash || stored.local.path != local.path || !stored.local.pair.same(local.pair) || !reflect.DeepEqual(stored.local.value, local.value)
 	if stored.id != "" && !changed {
 		completionRequired = state.task.job.TaskChildID != ""
-		if err := state.queueCachedIngestWork(stored, path, input.primary, deferred, seek, dolbyVision, nfoProof, checkPair); err != nil {
+		if err := state.queueCachedIngestWork(stored, path, input.primary, deferred, seek, audioTiming, dolbyVision, nfoProof, checkPair); err != nil {
 			return err
 		}
 		sidecarsUnchanged := false
@@ -1055,7 +1066,7 @@ func (state *scanState) publishScannedMediaAttempt(path, kind string, current hi
 				}
 			}
 		}
-		if probe != nil {
+		if probe != nil && !(deferEmbeddedArtwork && deferred.images) {
 			if err := state.scanEmbeddedArtwork(stored.id, itemType, path, input.file, *probe); err != nil {
 				return err
 			}
@@ -1240,7 +1251,7 @@ func (state *scanState) publishScannedMediaAttempt(path, kind string, current hi
 			}
 		}
 	}
-	if freshInsert && knownNoDiskImages && scanIngestMusicOrMixedLibrary(state.library) {
+	if freshInsert && knownNoDiskImages && !deferEmbeddedArtwork && scanIngestMusicOrMixedLibrary(state.library) {
 		deferred.images = false
 	}
 	if freshInsert {
@@ -1278,6 +1289,11 @@ func (state *scanState) publishScannedMediaAttempt(path, kind string, current hi
 	}
 	if seek {
 		if err := state.queueVideoSeekIngest(tx, id); err != nil {
+			return err
+		}
+	}
+	if audioTiming && probe != nil {
+		if err := state.queueAudioTimingIngest(tx, id, probe.ProbeVersion); err != nil {
 			return err
 		}
 	}
@@ -1379,7 +1395,7 @@ func (state *scanState) publishScannedMediaAttempt(path, kind string, current hi
 			return err
 		}
 	}
-	if probe != nil && !inlineAbsentEmbedded {
+	if probe != nil && !inlineAbsentEmbedded && !deferEmbeddedArtwork {
 		if err := state.scanEmbeddedArtwork(id, itemType, path, input.file, *probe); err != nil {
 			return err
 		}

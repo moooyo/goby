@@ -87,3 +87,57 @@ func runAudioTimingProbe(ctx context.Context, timeout time.Duration, executable 
 	}
 	return accurate, nil
 }
+
+// NeedsAudioTimingIngest reports whether a probed audio-only item deferred its
+// exhaustive packet/frame timing scan and is eligible for background completion.
+func NeedsAudioTimingIngest(info Info) bool {
+	if info.ProbeVersion != CurrentProbeVersion || info.AudioDurationExact || info.AudioDurationReason != "deferred" {
+		return false
+	}
+	audioOnly, reason := audioTimingSupport(info)
+	return audioOnly && reason == ""
+}
+
+// AnalyzeAudioTiming completes a deferred packet/frame audio scan against a
+// caller-owned regular file descriptor and verifies that the source did not
+// mutate during execution. Unproven audio files record their classification
+// without returning a hard error so background tasks do not retry indefinitely.
+func AnalyzeAudioTiming(ctx context.Context, executable string, file *os.File, info Info) (Info, error) {
+	if err := ctx.Err(); err != nil {
+		return Info{}, err
+	}
+	if file == nil {
+		return Info{}, fmt.Errorf("media file is nil")
+	}
+	if strings.TrimSpace(executable) == "" {
+		executable = "ffprobe"
+	}
+	before, err := file.Stat()
+	if err != nil || !before.Mode().IsRegular() {
+		return Info{}, fmt.Errorf("stat audio file before timing analysis: %w", err)
+	}
+	changeTime := FileChangeTime(before)
+	if info.Size > 0 && before.Size() != info.Size || info.FileChangeTimeNs > 0 && changeTime != info.FileChangeTimeNs {
+		return Info{}, fmt.Errorf("audio file changed before timing analysis")
+	}
+	accurate, scanErr := runAudioTimingProbe(WithBackgroundProcess(ctx), 2*time.Minute, executable, file, info)
+	var unproven *audioTimingUnproven
+	if errors.As(scanErr, &unproven) {
+		info.AudioDurationExact = false
+		info.AudioDurationReason = unproven.Reason
+		accurate = info
+	} else if scanErr != nil {
+		return Info{}, fmt.Errorf("scan audio presentation: %w", scanErr)
+	}
+	after, err := file.Stat()
+	if err != nil {
+		return Info{}, fmt.Errorf("stat audio file after timing analysis: %w", err)
+	}
+	if !os.SameFile(before, after) || before.Size() != after.Size() ||
+		!before.ModTime().Equal(after.ModTime()) || changeTime != FileChangeTime(after) {
+		return Info{}, fmt.Errorf("audio file changed during timing analysis")
+	}
+	accurate.Size = before.Size()
+	accurate.FileChangeTimeNs = changeTime
+	return accurate, nil
+}

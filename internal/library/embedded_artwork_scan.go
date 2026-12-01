@@ -345,3 +345,182 @@ func embeddedArtworkMatchesProbe(result media.EmbeddedArtworkResult, probe media
 	}
 	return nil
 }
+
+// refreshIngestedEmbeddedArtwork completes deferred embedded artwork extraction
+// for an Audio item inside the local artwork background task.
+func (s *Store) refreshIngestedEmbeddedArtwork(ctx context.Context, parentOperation *PrimaryRootIO, row rootBindingRow,
+	opened *os.Root, check func(context.Context, pgx.Tx) error, verify func(context.Context) error,
+	target metadataIngestTarget, path string) (_ bool, resultErr error) {
+	extractor, enabled := s.prober.(embeddedArtworkExtractor)
+	if !enabled {
+		return false, nil
+	}
+	read, valid, err := s.readEmbeddedArtworkScanSnapshot(ctx, target.id)
+	if err != nil {
+		return false, err
+	}
+	if !valid || read.snapshot.root.id != row.root.id || read.snapshot.relativePath != target.relative || read.snapshot.mediaFile.Item.Type != "Audio" {
+		return false, errMetadataIngestChanged
+	}
+	snapshot := read.snapshot
+	source, sourceFacts := read.source, read.sourceFacts
+	if source == read.cachedSource && read.cachedVersion == media.EmbeddedArtworkVersion && (read.cachedStatus == "ready" || read.cachedStatus == "none") {
+		return false, nil
+	}
+	if snapshot.mediaFile.Item.Media == nil {
+		return false, errMetadataIngestChanged
+	}
+	probe := *snapshot.mediaFile.Item.Media
+	operation, err := parentOperation.Fork(ctx)
+	if err != nil {
+		return false, err
+	}
+	var file *os.File
+	defer func() {
+		cleanup := operation.Context(ctx)
+		if file != nil {
+			resultErr = errors.Join(resultErr, closePrimarySidecarResource(cleanup, file))
+		}
+		resultErr = errors.Join(resultErr, operation.Close())
+	}()
+	var result media.EmbeddedArtworkResult
+	var extractErr error
+	var before os.FileInfo
+	checkFile := func() error {
+		if file == nil || before == nil {
+			return errMetadataIngestChanged
+		}
+		held, err := file.Stat()
+		if err != nil || !snapshot.matches(held) || !sameMediaSourceFile(before, held) {
+			return errMetadataIngestChanged
+		}
+		current, err := opened.Lstat(path)
+		if err != nil || !snapshot.matches(current) || !sameMediaSourceFile(before, current) {
+			return errMetadataIngestChanged
+		}
+		return nil
+	}
+	if err := operation.Run(ctx, row.root.id, primaryio.Background, func(work context.Context) (readErr error) {
+		if err := verify(work); err != nil {
+			return err
+		}
+		parent, err := openRegisteredRoot(opened, filepath.Dir(path))
+		if err != nil {
+			return errors.Join(errMetadataIngestChanged, err)
+		}
+		defer func() { readErr = errors.Join(readErr, closeDirectoryPrimaryRoot(work, parent)) }()
+		name := filepath.Base(path)
+		before, err = parent.Lstat(name)
+		if err != nil || !snapshot.matches(before) {
+			return errors.Join(errMetadataIngestChanged, err)
+		}
+		file, err = openScanFile(parent, name)
+		if err != nil {
+			return errors.Join(errMetadataIngestChanged, err)
+		}
+		if err := checkFile(); err != nil {
+			return err
+		}
+		result, extractErr = extractor.ExtractEmbeddedArtwork(media.WithBackgroundProcess(work), file, probe)
+		if errors.Is(extractErr, media.ErrProcessRetirementUnknown) {
+			retained := media.SourceReadRetirementError(extractErr, file)
+			file = nil
+			return operation.MarkUnknown(retained)
+		}
+		if err := work.Err(); err != nil {
+			return err
+		}
+		if err := checkFile(); err != nil {
+			return err
+		}
+		return verify(work)
+	}); err != nil {
+		return false, err
+	}
+	status, failure := "none", ""
+	var chosen *media.EmbeddedPicture
+	if extractErr == nil {
+		chosen, extractErr = validateEmbeddedArtworkResult(ctx, result)
+	}
+	if extractErr == nil {
+		extractErr = embeddedArtworkMatchesProbe(result, probe)
+	}
+	if extractErr != nil {
+		status, failure = "failed", "extraction_failed"
+	} else if chosen != nil {
+		status = "ready"
+	}
+	writeTx, err := s.beginOwnedTx(ctx)
+	if err != nil {
+		return false, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			resultErr = errors.Join(resultErr, rollbackSidecarTransaction(writeTx, resultErr))
+		}
+	}()
+	if err := check(ctx, writeTx); err != nil {
+		return false, err
+	}
+	var currentSource, currentFacts, libraryID, parentID string
+	if err := writeTx.QueryRow(ctx, `SELECT `+embeddedArtworkSourceRevisionSQL+`,`+embeddedArtworkScanSourceSQL+`,i.library_id,COALESCE(i.parent_id,'') FROM items i
+		WHERE i.id=$1 AND i.root_id=$2 AND i.type='Audio' AND NOT i.is_folder FOR UPDATE OF i`, target.id, row.root.id).
+		Scan(&currentSource, &currentFacts, &libraryID, &parentID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, errMetadataIngestChanged
+		}
+		return false, err
+	}
+	if currentFacts != sourceFacts || libraryID != row.root.libraryID {
+		return false, errMetadataIngestChanged
+	}
+	source = currentSource
+	var previousTag, previousSource string
+	if err := writeTx.QueryRow(ctx, `SELECT COALESCE((SELECT source_hash FROM item_embedded_artwork WHERE item_id=$1),''),
+		COALESCE((SELECT source_revision FROM item_embedded_artwork WHERE item_id=$1),'')`, target.id).Scan(&previousTag, &previousSource); err != nil {
+		return false, err
+	}
+	if chosen != nil && status == "ready" {
+		var bytesUsed, entries, previous int64
+		if err := writeTx.QueryRow(ctx, `SELECT COALESCE(sum(octet_length(content)),0),count(*) FILTER(WHERE status='ready'),
+			COALESCE((SELECT octet_length(content) FROM item_embedded_artwork WHERE item_id=$1),0) FROM item_embedded_artwork`, target.id).
+			Scan(&bytesUsed, &entries, &previous); err != nil {
+			return false, err
+		}
+		if bytesUsed-previous+int64(len(chosen.Data)) > maxEmbeddedArtworkCacheBytes || previous == 0 && entries >= maxEmbeddedArtworkCacheEntries {
+			status, failure, chosen = "failed", "cache_full", nil
+		}
+	}
+	var streamIndex, pictureType, hash, mime, width, height, content any
+	nextTag := ""
+	if chosen != nil && status == "ready" {
+		streamIndex, pictureType, hash, mime, width, height, content = chosen.StreamIndex, chosen.PictureType, chosen.Hash, chosen.MIMEType, chosen.Width, chosen.Height, chosen.Data
+		nextTag = chosen.Hash
+	}
+	if _, err := writeTx.Exec(ctx, `INSERT INTO item_embedded_artwork(item_id,source_revision,probe_version,extraction_version,status,failure_code,stream_index,picture_type,source_hash,mime_type,width,height,content)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT(item_id) DO UPDATE SET
+		source_revision=excluded.source_revision,probe_version=excluded.probe_version,extraction_version=excluded.extraction_version,status=excluded.status,failure_code=excluded.failure_code,
+		stream_index=excluded.stream_index,picture_type=excluded.picture_type,source_hash=excluded.source_hash,mime_type=excluded.mime_type,width=excluded.width,height=excluded.height,content=excluded.content,inspected_at=clock_timestamp()`,
+		target.id, source, probe.ProbeVersion, media.EmbeddedArtworkVersion, status, failure, streamIndex, pictureType, hash, mime, width, height, content); err != nil {
+		return false, err
+	}
+	if previousTag != nextTag || nextTag != "" && previousSource != source {
+		if err := recordCatalogChanges(writeTx, CatalogChange{Kind: CatalogUpdated, ItemID: target.id, LibraryID: libraryID, ParentID: parentID}); err != nil {
+			return false, err
+		}
+	}
+	if err := operation.RunImmediate(ctx, row.root.id, primaryio.Background, func(proof context.Context) error {
+		if err := verify(proof); err != nil {
+			return err
+		}
+		return checkFile()
+	}); err != nil {
+		return false, err
+	}
+	if err := writeTx.Commit(ctx); err != nil {
+		return false, err
+	}
+	committed = true
+	return status == "ready" && (previousTag != nextTag || previousSource != source), nil
+}

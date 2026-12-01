@@ -68,10 +68,17 @@ func SnapshotVideoSeekIngestChildren(tx OwnedTx, runID string) (int64, error) {
 	}
 	tag, err := tx.Exec(`INSERT INTO task_run_children(id,run_id,library_id,library_name,ordinal)
 		SELECT md5($1||':'||l.id),$1,l.id,l.name,(row_number() OVER (ORDER BY l.id)-1)::integer
-		FROM task_runs run CROSS JOIN libraries l WHERE run.id=$1 AND l.collection_type IN ('movies','tvshows','mixed') AND EXISTS(
-		SELECT 1 FROM scan_jobs j JOIN video_seek_ingest q ON q.scan_job_id=j.id JOIN items i ON i.id=q.item_id
-		WHERE i.library_id=l.id AND j.library_id=l.id AND `+videoSeekIngestEligibleSQL+` AND `+ordinaryItemSQL("i")+`
-		AND `+scanIngestAutomaticGenerationSQL+`)`, runID, media.VideoSeekIndexVersion)
+		FROM task_runs run CROSS JOIN libraries l WHERE run.id=$1 AND (
+			(l.collection_type IN ('movies','tvshows','mixed') AND EXISTS(
+				SELECT 1 FROM scan_jobs j JOIN video_seek_ingest q ON q.scan_job_id=j.id JOIN items i ON i.id=q.item_id
+				WHERE i.library_id=l.id AND j.library_id=l.id AND `+videoSeekIngestEligibleSQL+` AND `+ordinaryItemSQL("i")+`
+				AND `+scanIngestAutomaticGenerationSQL+`))
+			OR
+			(l.collection_type IN ('music','mixed') AND EXISTS(
+				SELECT 1 FROM scan_jobs j JOIN audio_timing_ingest q ON q.scan_job_id=j.id JOIN items i ON i.id=q.item_id
+				WHERE i.library_id=l.id AND j.library_id=l.id AND `+audioTimingIngestEligibleSQL("$3")+` AND `+ordinaryItemSQL("i")+`
+				AND `+scanIngestAutomaticGenerationSQL+`))
+		)`, runID, media.VideoSeekIndexVersion, media.CurrentProbeVersion)
 	return tag.RowsAffected(), err
 }
 

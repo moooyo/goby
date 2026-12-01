@@ -141,8 +141,8 @@ func (target metadataIngestTarget) sourcePath(root libraryRoot) (string, bool) {
 	if target.kind == "Series" && target.folder && target.relative == tvRootSeriesPath && target.itemPath == "" {
 		return ".", true
 	}
-	if target.folder && target.kind != "Series" && target.kind != "Season" && target.kind != "Folder" ||
-		!target.folder && target.kind != "Movie" && target.kind != "Episode" {
+	if target.folder && target.kind != "Series" && target.kind != "Season" && target.kind != "Folder" && target.kind != "MusicAlbum" ||
+		!target.folder && target.kind != "Movie" && target.kind != "Episode" && target.kind != "Audio" {
 		return "", false
 	}
 	path := filepath.FromSlash(target.relative)
@@ -447,6 +447,11 @@ func (s *Store) importLocalMetadataTarget(ctx context.Context, grant *internalTa
 			return changed, errMetadataIngestChanged
 		default:
 			return changed, err
+		}
+	}
+	if phase == localIngestArtwork && target.kind == "Audio" && !target.folder && options.EnableLocalImages && options.EnableEmbeddedArtwork {
+		if _, err := s.refreshIngestedEmbeddedArtwork(ctx, operation, row, opened, check, verify, target, path); err != nil {
+			return false, err
 		}
 	}
 	state.directoryIdentities = map[string]os.FileInfo{directoryPath: directoryInfo}

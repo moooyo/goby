@@ -142,11 +142,15 @@ func New(ctx context.Context, cfg config.Config, db *pgxpool.Pool, users *identi
 		}
 	}
 	if cfg.FastLibraryIngest {
+		basicProbe.SkipAudioTiming = true
 		if cfg.FFmpegPath != "" {
 			catalogOptions = append(catalogOptions, library.WithDeferredVideoSeek())
 			if cfg.Transcoding.Enabled {
 				catalogOptions = append(catalogOptions, library.WithSeekIndexYield())
 			}
+		}
+		if cfg.FFprobePath != "" {
+			catalogOptions = append(catalogOptions, library.WithBasicAudioScanProbe(basicProbe), library.WithDeferredAudioTiming())
 		}
 		catalogOptions = append(catalogOptions, library.WithBasicVideoScanProbe(basicProbe), library.WithDeferredLocalMetadata())
 		if cfg.FastLibraryOnlineMetadata && cfg.OnlineProviders.Enabled {

@@ -516,18 +516,17 @@ func TestMusicLibraryFastIngestEliminatesRedundantArtworkAndRetainsMetadata(t *t
 		t.Fatalf("music fast ingest scan failed: %+v", job)
 	}
 
-	// Tracks without attached picture streams must not invoke ExtractEmbeddedArtwork,
-	// while still persisting explicit 'none' rows inline.
+	// Tracks without attached picture streams must not invoke ExtractEmbeddedArtwork
+	// (recording 'none' inline), and tracks with attached pictures defer extraction
+	// to the background local artwork task during fast ingest.
 	prober.mu.Lock()
 	noArt1Extractions := prober.extractions["01 Track One.flac"]
 	noArt2Extractions := prober.extractions["02 Track Two.flac"]
 	coveredExtractions := prober.extractions["01 Covered.flac"]
 	prober.mu.Unlock()
-	if noArt1Extractions != 0 || noArt2Extractions != 0 {
-		t.Fatalf("picture-less tracks invoked ExtractEmbeddedArtwork: t1=%d t2=%d", noArt1Extractions, noArt2Extractions)
-	}
-	if coveredExtractions != 1 {
-		t.Fatalf("track with attached picture did not extract embedded artwork: count=%d", coveredExtractions)
+	if noArt1Extractions != 0 || noArt2Extractions != 0 || coveredExtractions != 0 {
+		t.Fatalf("fast scan unexpectedly invoked synchronous ExtractEmbeddedArtwork: t1=%d t2=%d covered=%d",
+			noArt1Extractions, noArt2Extractions, coveredExtractions)
 	}
 
 	track1 := nfoCatalogItem(t, ctx, store, admin, lib.ID, noArtTrack1)
@@ -562,14 +561,123 @@ func TestMusicLibraryFastIngestEliminatesRedundantArtworkAndRetainsMetadata(t *t
 		t.Fatalf("image-less MusicAlbum queued redundant local_metadata_ingest: count=%d err=%v", noArtAlbumQueued, err)
 	}
 
-	// Covered track has embedded artwork ready immediately and cover.png deferred for the album.
-	var coveredStatus string
-	if err := pool.QueryRow(ctx, `SELECT status FROM item_embedded_artwork WHERE item_id = $1`, covered.ID).Scan(&coveredStatus); err != nil || coveredStatus != "ready" {
-		t.Fatalf("covered track embedded artwork not ready: status=%q err=%v", coveredStatus, err)
+	// Covered track and album defer artwork to TaskLocalArtworkIngestKey.
+	var coveredImportNFO, coveredImportImages bool
+	if err := pool.QueryRow(ctx, `SELECT import_nfo, import_images FROM local_metadata_ingest WHERE item_id = $1`, covered.ID).Scan(&coveredImportNFO, &coveredImportImages); err != nil || coveredImportNFO || !coveredImportImages {
+		t.Fatalf("covered track should defer images/embedded artwork: nfo=%t images=%t err=%v", coveredImportNFO, coveredImportImages, err)
 	}
 	var albumImportNFO, albumImportImages bool
 	if err := pool.QueryRow(ctx, `SELECT import_nfo, import_images FROM local_metadata_ingest WHERE item_id = $1`, withArtAlbum.ID).Scan(&albumImportNFO, &albumImportImages); err != nil || albumImportNFO || !albumImportImages {
 		t.Fatalf("album with cover.png should defer images only: nfo=%t images=%t err=%v", albumImportNFO, albumImportImages, err)
+	}
+
+	// Running the background local artwork task extracts embedded artwork and imports cover.png.
+	artChild, artFence := metadataIngestTestWorker(t, ctx, pool, lib, TaskLocalArtworkIngestKey)
+	if err := store.ImportLocalScanArtwork(ctx, artChild, lib.ID, artFence, func(ProviderProgress) error { return nil }); err != nil {
+		t.Fatalf("background local artwork task failed: %v", err)
+	}
+	prober.mu.Lock()
+	coveredExtractions = prober.extractions["01 Covered.flac"]
+	prober.mu.Unlock()
+	if coveredExtractions != 1 {
+		t.Fatalf("background artwork task did not extract embedded artwork: count=%d", coveredExtractions)
+	}
+	var coveredStatus string
+	if err := pool.QueryRow(ctx, `SELECT status FROM item_embedded_artwork WHERE item_id = $1`, covered.ID).Scan(&coveredStatus); err != nil || coveredStatus != "ready" {
+		t.Fatalf("covered track embedded artwork not ready after background task: status=%q err=%v", coveredStatus, err)
+	}
+	var remaining int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM local_metadata_ingest`).Scan(&remaining); err != nil || remaining != 0 {
+		t.Fatalf("background artwork task left pending rows: %d err=%v", remaining, err)
+	}
+}
+
+func TestAudioTimingAndEmbeddedArtworkAsyncIngest(t *testing.T) {
+	picture := embeddedArtworkTestPicture(t, 4, "Front", colorNRGBAForFastPath())
+	fullProber := &musicFastIngestProber{picture: picture}
+	var basicAudioCalls atomic.Int64
+	basicAudioProber := scanProberFunc(func(ctx context.Context, file *os.File) (media.Info, error) {
+		basicAudioCalls.Add(1)
+		info, err := fullProber.ProbeFile(ctx, file)
+		if err == nil {
+			info.Container = "flac"
+			info.DurationTicks = 120 * media.TicksPerSecond
+			info.AudioDurationExact = false
+			info.AudioDurationReason = "deferred"
+			info.Streams = append([]media.Stream{{
+				Index: 0, CodecType: "audio", Codec: "flac", SampleRate: 44100, Channels: 2,
+			}}, info.Streams[1:]...)
+		}
+		return info, err
+	})
+
+	ctx, pool, previous, approved, admin := libraryIntegrationStore(t, fullProber)
+	if err := previous.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	store, err := New(pool, fullProber, []string{approved},
+		WithBasicAudioScanProbe(basicAudioProber),
+		WithDeferredAudioTiming(),
+		WithDeferredLocalMetadata(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := store.Close(closeCtx); err != nil {
+			t.Errorf("close async audio store: %v", err)
+		}
+	})
+
+	musicRoot := filepath.Join(approved, "music")
+	trackPath := libraryIntegrationFile(t, musicRoot, "Artist/Album/01 Covered.flac", "audio:async-timing-and-cover")
+	lib := libraryIntegrationCreate(t, ctx, store, "Async Audio", "music", musicRoot)
+	job := libraryIntegrationScan(t, ctx, store, lib.ID, "Completed")
+	if job.Error != "" || job.Added != 1 {
+		t.Fatalf("async audio fast scan failed: %+v", job)
+	}
+	if basicAudioCalls.Load() != 1 {
+		t.Fatalf("basicAudioScanProbe calls = %d, want 1", basicAudioCalls.Load())
+	}
+	track := nfoCatalogItem(t, ctx, store, admin, lib.ID, trackPath)
+	if track.Media == nil || track.Media.AudioDurationExact || track.Media.AudioDurationReason != "deferred" {
+		t.Fatalf("fast scan did not defer audio timing: %+v", track.Media)
+	}
+	var timingQueued int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audio_timing_ingest WHERE item_id = $1 AND completed_at IS NULL`, track.ID).Scan(&timingQueued); err != nil || timingQueued != 1 {
+		t.Fatalf("audio_timing_ingest row missing: count=%d err=%v", timingQueued, err)
+	}
+
+	// Complete deferred audio timing in the background task and verify both
+	// items.media and local_metadata_ingest.source_key stay synchronized.
+	timingChild, timingFence := metadataIngestTestWorker(t, ctx, pool, lib, TaskVideoSeekIngestKey)
+	if err := store.buildIngestedAudioTiming(ctx, timingChild, lib.ID, timingFence, func(ProviderProgress) error { return nil },
+		func(_ context.Context, _ *os.File, info media.Info) (media.Info, error) {
+			info.AudioDurationExact = true
+			info.AudioDurationReason = ""
+			info.Streams[0].AudioTiming = &media.AudioTiming{
+				Exact: true, StartTicks: 0, EndTicks: info.DurationTicks, SampleCount: 44100 * 120, PacketCount: 100,
+			}
+			return info, nil
+		}); err != nil {
+		t.Fatalf("background audio timing ingest failed: %v", err)
+	}
+	enriched := nfoCatalogItem(t, ctx, store, admin, lib.ID, trackPath)
+	if enriched.Media == nil || !enriched.Media.AudioDurationExact || enriched.Media.AudioDurationReason != "" ||
+		len(enriched.Media.Streams) == 0 || enriched.Media.Streams[0].AudioTiming == nil || !enriched.Media.Streams[0].AudioTiming.Exact {
+		t.Fatalf("audio timing was not persisted to items.media: %+v", enriched.Media)
+	}
+
+	// Embedded artwork task must STILL succeed after audio timing updated items.media.
+	artChild, artFence := metadataIngestTestWorker(t, ctx, pool, lib, TaskLocalArtworkIngestKey)
+	if err := store.ImportLocalScanArtwork(ctx, artChild, lib.ID, artFence, func(ProviderProgress) error { return nil }); err != nil {
+		t.Fatalf("embedded artwork task failed after audio timing enrichment: %v", err)
+	}
+	var artStatus string
+	if err := pool.QueryRow(ctx, `SELECT status FROM item_embedded_artwork WHERE item_id = $1`, track.ID).Scan(&artStatus); err != nil || artStatus != "ready" {
+		t.Fatalf("embedded artwork not ready after both background tasks: status=%q err=%v", artStatus, err)
 	}
 }
 
