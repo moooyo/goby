@@ -123,6 +123,7 @@ func writeScannedMusicSource(ctx context.Context, tx pgx.Tx, itemID, itemType st
 }
 
 const acceptedMusicAlbumParentBatch = 128
+const musicAlbumRefreshBatchSize = 16
 
 // Album publication follows complete root enumeration. File transactions that
 // succeeded before a later failure retain their own accepted probe facts, while
@@ -188,14 +189,62 @@ func (s *Store) refreshScannedMusicAlbums(ctx context.Context, libraryID string,
 		return 0, fmt.Errorf("complete music album discovery: %w", err)
 	}
 	warnings := 0
-	for _, albumID := range albumIDs {
-		ready, err := s.refreshOwnedMusicAlbum(ctx, libraryID, albumID)
-		if err != nil {
+	for start := 0; start < len(albumIDs); start += musicAlbumRefreshBatchSize {
+		if err := ctx.Err(); err != nil {
 			return warnings, err
+		}
+		end := min(start+musicAlbumRefreshBatchSize, len(albumIDs))
+		batch := albumIDs[start:end]
+		if len(batch) == 1 {
+			ready, err := s.refreshOwnedMusicAlbum(ctx, libraryID, batch[0])
+			if err != nil {
+				return warnings, err
+			}
+			if !ready {
+				warnings++
+			}
+			continue
+		}
+		batchWarnings, err := s.refreshOwnedMusicAlbumBatch(ctx, libraryID, batch)
+		if err == nil {
+			warnings += batchWarnings
+			continue
+		}
+		if ctx.Err() != nil {
+			return warnings, err
+		}
+		// Batch failed and rolled back; isolate by refreshing each album individually.
+		for _, albumID := range batch {
+			ready, itemErr := s.refreshOwnedMusicAlbum(ctx, libraryID, albumID)
+			if itemErr != nil {
+				return warnings, itemErr
+			}
+			if !ready {
+				warnings++
+			}
+		}
+	}
+	return warnings, nil
+}
+
+func (s *Store) refreshOwnedMusicAlbumBatch(ctx context.Context, libraryID string, albumIDs []string) (int, error) {
+	tx, err := s.beginOwnedTx(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer rollback(tx)
+	warnings := 0
+	for _, albumID := range albumIDs {
+		ready, err := refreshOwnedMusicAlbumTx(ctx, tx, libraryID, albumID)
+		if err != nil {
+			return 0, err
 		}
 		if !ready {
 			warnings++
 		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("commit accepted music album batch: %w", err)
 	}
 	return warnings, nil
 }
@@ -206,6 +255,17 @@ func (s *Store) refreshOwnedMusicAlbum(ctx context.Context, libraryID, albumID s
 		return false, err
 	}
 	defer rollback(tx)
+	ready, err := refreshOwnedMusicAlbumTx(ctx, tx, libraryID, albumID)
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, fmt.Errorf("commit accepted music album source: %w", err)
+	}
+	return ready, nil
+}
+
+func refreshOwnedMusicAlbumTx(ctx context.Context, tx pgx.Tx, libraryID, albumID string) (bool, error) {
 	before, err := readScanCatalogItem(ctx, tx, albumID)
 	if err != nil {
 		return false, err
@@ -235,9 +295,6 @@ func (s *Store) refreshOwnedMusicAlbum(ctx context.Context, libraryID, albumID s
 		if err := recordMusicAlbumReferenceChanges(ctx, tx, libraryID, albumID, before, after); err != nil {
 			return false, err
 		}
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return false, fmt.Errorf("commit accepted music album source: %w", err)
 	}
 	return ready, nil
 }

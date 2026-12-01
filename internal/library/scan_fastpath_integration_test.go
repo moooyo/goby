@@ -856,3 +856,189 @@ func TestColdFolderFastPathAndEmptyLibraryRenameShortCircuit(t *testing.T) {
 			folder1.SortName, item1.SortName, item2.SortName)
 	}
 }
+
+type scanBatchCommitTrace struct {
+	scanJobUpdates atomic.Int64
+	albumRefreshes atomic.Int64
+}
+
+func (trace *scanBatchCommitTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(data.SQL, "UPDATE scan_jobs SET scanned = $2, added = $3, updated = $4") {
+		trace.scanJobUpdates.Add(1)
+	}
+	if strings.Contains(data.SQL, "WHERE i.id = $1 AND i.library_id = $2 AND i.type = 'MusicAlbum' AND i.is_folder") {
+		trace.albumRefreshes.Add(1)
+	}
+	return ctx
+}
+
+func (trace *scanBatchCommitTrace) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {
+}
+
+func TestMicroBatchFreshMediaCommitAndFailureIsolation(t *testing.T) {
+	t.Run("simultaneously ready fresh movies commit in a single batch transaction", func(t *testing.T) {
+		trace := &scanBatchCommitTrace{}
+		var entered atomic.Int64
+		allEntered := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		prober := scanProberFunc(func(ctx context.Context, file *os.File) (media.Info, error) {
+			if entered.Add(1) == 4 {
+				close(allEntered)
+			}
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return media.Info{}, ctx.Err()
+			}
+			return scanProbeFixtureInfo(file)
+		})
+		ctx, pool, previous, approved, admin := libraryIntegrationStore(t, prober)
+		if err := previous.Close(ctx); err != nil {
+			t.Fatal(err)
+		}
+		cfg := pool.Config()
+		cfg.ConnConfig.Tracer = trace
+		tracedPool, err := pgxpool.NewWithConfig(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		libraryIntegrationPoolCleanup(t, tracedPool)
+		store, err := New(tracedPool, prober, []string{approved}, WithDeferredLocalMetadata())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			releaseOnce.Do(func() { close(release) })
+			closeCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			if err := store.Close(closeCtx); err != nil {
+				t.Errorf("close batch store: %v", err)
+			}
+		})
+
+		moviesRoot := filepath.Join(approved, "movies")
+		var paths []string
+		for i := 1; i <= 4; i++ {
+			paths = append(paths, libraryIntegrationFile(t, moviesRoot, fmt.Sprintf("Batch%d.mp4", i), fmt.Sprintf("video:batch-%d", i)))
+		}
+		lib := libraryIntegrationCreate(t, ctx, store, "MicroBatch", "movies", moviesRoot)
+		job, err := store.StartScan(ctx, lib.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-allEntered:
+		case <-time.After(10 * time.Second):
+			t.Fatal("all 4 probes did not enter concurrently")
+		}
+		trace.scanJobUpdates.Store(0)
+		releaseOnce.Do(func() { close(release) })
+		// Give all 4 probe goroutines a brief moment to complete before wait finishes.
+		finished := libraryIntegrationWaitJob(t, ctx, store, job.ID, "Completed")
+		if finished.Error != "" || finished.Added != 4 {
+			t.Fatalf("micro-batch scan failed: %+v", finished)
+		}
+		for _, p := range paths {
+			_ = nfoCatalogItem(t, ctx, store, admin, lib.ID, p)
+		}
+		if updates := trace.scanJobUpdates.Load(); updates >= 4 {
+			t.Fatalf("expected batched publication to issue fewer than 4 scan_jobs updates for 4 simultaneous probes, got %d", updates)
+		}
+	})
+
+	t.Run("one modified file in batch isolates cleanly while healthy siblings commit", func(t *testing.T) {
+		var entered atomic.Int64
+		allEntered := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		prober := scanProberFunc(func(ctx context.Context, file *os.File) (media.Info, error) {
+			if entered.Add(1) == 4 {
+				close(allEntered)
+			}
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return media.Info{}, ctx.Err()
+			}
+			return scanProbeFixtureInfo(file)
+		})
+		ctx, pool, store, root, admin := libraryIntegrationStore(t, prober)
+		t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+		moviesRoot := filepath.Join(root, "movies")
+		good1 := libraryIntegrationFile(t, moviesRoot, "Good1.mp4", "video:g1")
+		good2 := libraryIntegrationFile(t, moviesRoot, "Good2.mp4", "video:g2")
+		good3 := libraryIntegrationFile(t, moviesRoot, "Good3.mp4", "video:g3")
+		bad := libraryIntegrationFile(t, moviesRoot, "Bad.mp4", "video:bad-original")
+		lib := libraryIntegrationCreate(t, ctx, store, "Batch Isolation", "movies", moviesRoot)
+
+		job, err := store.StartScan(ctx, lib.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-allEntered:
+		case <-time.After(10 * time.Second):
+			t.Fatal("all 4 probes did not enter concurrently")
+		}
+		// Replace Bad.mp4 while all 4 probes are in flight.
+		if err := os.Rename(bad, bad+".old"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(bad, []byte("video:bad-replaced"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		releaseOnce.Do(func() { close(release) })
+		finished := libraryIntegrationWaitJob(t, ctx, store, job.ID, "Completed")
+		if finished.Added != 3 || finished.Error == "" {
+			t.Fatalf("expected 3 healthy siblings committed and 1 warning, got %+v", finished)
+		}
+		for _, p := range []string{good1, good2, good3} {
+			_ = nfoCatalogItem(t, ctx, store, admin, lib.ID, p)
+		}
+		var badCount int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM items WHERE library_id = $1 AND path = $2`, lib.ID, bad).Scan(&badCount); err != nil || badCount != 0 {
+			t.Fatalf("modified batch member committed row: count=%d err=%v", badCount, err)
+		}
+	})
+}
+
+func TestBatchedMusicAlbumRefreshCommitsMultipleAlbums(t *testing.T) {
+	prober := &musicFastIngestProber{picture: embeddedArtworkTestPicture(t, 4, "Front", colorNRGBAForFastPath())}
+	ctx, pool, previous, approved, admin := libraryIntegrationStore(t, prober)
+	if err := previous.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	store, err := New(pool, prober, []string{approved}, WithDeferredLocalMetadata())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := store.Close(closeCtx); err != nil {
+			t.Errorf("close album batch store: %v", err)
+		}
+	})
+
+	musicRoot := filepath.Join(approved, "music")
+	const albumCount = 20
+	for i := 1; i <= albumCount; i++ {
+		libraryIntegrationFile(t, musicRoot, fmt.Sprintf("Artist%02d/Album%02d/01 Track.flac", i, i), fmt.Sprintf("audio:a-%d", i))
+	}
+	lib := libraryIntegrationCreate(t, ctx, store, "Batched Albums", "music", musicRoot)
+	job := libraryIntegrationScan(t, ctx, store, lib.ID, "Completed")
+	if job.Error != "" || job.Added != albumCount {
+		t.Fatalf("batched album music scan failed: %+v", job)
+	}
+	var refreshedCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM items WHERE library_id = $1 AND type = 'MusicAlbum' AND name = 'Tagged Album'`, lib.ID).Scan(&refreshedCount); err != nil || refreshedCount != albumCount {
+		t.Fatalf("batched album refresh updated %d/%d albums (err=%v)", refreshedCount, albumCount, err)
+	}
+	// Verify all albums remain visible and readable via QueryItems.
+	res, err := store.QueryItems(ctx, Query{UserID: admin, ParentID: lib.ID, Recursive: true, IncludeItemTypes: []string{"MusicAlbum"}, Limit: 100})
+	if err != nil || len(res.Items) != albumCount {
+		t.Fatalf("expected %d MusicAlbum items, got %d (err=%v)", albumCount, len(res.Items), err)
+	}
+}

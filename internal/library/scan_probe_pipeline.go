@@ -151,14 +151,28 @@ func (window *scanProbeWindow) drainReady() error {
 	if window.closed {
 		return ErrUnavailable
 	}
+	ready := window.collectReady(nil)
+	if len(ready) == 0 {
+		return window.ctx.Err()
+	}
+	return window.acceptWorkBatch(ready)
+}
+
+func (window *scanProbeWindow) collectReady(first *scanProbePending) []readyProbeWork {
+	ready := make([]readyProbeWork, 0, scanProbeWindowLimit)
+	add := func(work *scanProbePending) {
+		window.removePending(work)
+		ready = append(ready, readyProbeWork{work: work, result: <-work.result})
+	}
+	if first != nil {
+		add(first)
+	}
 	for {
 		select {
 		case work := <-window.done:
-			if err := window.acceptWork(work); err != nil {
-				return err
-			}
+			add(work)
 		default:
-			return window.ctx.Err()
+			return ready
 		}
 	}
 }
@@ -292,7 +306,7 @@ func (window *scanProbeWindow) acceptNext() error {
 	case <-window.ctx.Done():
 		return window.ctx.Err()
 	}
-	return window.acceptWork(work)
+	return window.acceptWorkBatch(window.collectReady(work))
 }
 
 func (window *scanProbeWindow) removePending(target *scanProbePending) {

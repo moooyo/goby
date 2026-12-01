@@ -1,0 +1,701 @@
+package library
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/moooyo/goby/internal/media"
+)
+
+var errScanBatchFallback = errors.New("fresh media batch fell back to individual publication")
+
+type readyProbeWork struct {
+	work   *scanProbePending
+	result scanProbeResult
+}
+
+type preparedBatchMedia struct {
+	ready                readyProbeWork
+	pubIO                *PrimaryRootIO
+	id                   string
+	path                 string
+	relative             string
+	fullPath             string
+	itemType             string
+	parentID             string
+	name                 string
+	sortName             string
+	overview             string
+	indexNumber          int
+	parentIndex          int
+	mediaJSON            []byte
+	local                localMetadata
+	deferred             scanMetadataImport
+	nfoProof             *scannedNFOProof
+	seek                 bool
+	audioTiming          bool
+	dolbyVision          []int
+	hasMusicSource       bool
+	deferEmbeddedArtwork bool
+	inlineAbsentEmbedded bool
+	knownNoDiskSubtitles bool
+	knownNoDiskImages    bool
+}
+
+func (item *preparedBatchMedia) closePubIO() error {
+	if item.pubIO == nil {
+		return nil
+	}
+	err := closeScanPublicationIO(item.pubIO)
+	item.pubIO = nil
+	if item.ready.work != nil && item.ready.work.input != nil && item.ready.work.input.primary != nil {
+		item.ready.work.input.primary.publicationIO = nil
+	}
+	return err
+}
+
+// acceptWorkBatch publishes one or more completed probes from the bounded window.
+// Single ready items take the existing single-item path with zero overhead;
+// multiple simultaneously ready fresh items share one owned write transaction.
+func (window *scanProbeWindow) acceptWorkBatch(ready []readyProbeWork) error {
+	if len(ready) == 0 {
+		return nil
+	}
+	if len(ready) == 1 {
+		if err := window.publishWork(ready[0].work, ready[0].result); err != nil {
+			return err
+		}
+		if ready[0].work.dir != nil {
+			return window.state.tryFinalizeDirectory(ready[0].work.dir)
+		}
+		return nil
+	}
+	state := window.state
+	var batch []*preparedBatchMedia
+	var singles []readyProbeWork
+	seenRelatives := make(map[string]bool, len(ready))
+	for _, entry := range ready {
+		work, result := entry.work, entry.result
+		if result.err != nil || work.input == nil || work.input.primary == nil || work.input.authority == nil ||
+			work.input.stored.id != "" || work.input.unchanged {
+			singles = append(singles, entry)
+			continue
+		}
+		if !scanProbeFactsFit(struct {
+			Stored storedFile
+			Info   media.Info
+		}{work.input.stored, result.info}, scanProbeFactsBytes) {
+			singles = append(singles, entry)
+			continue
+		}
+		rel := filepath.ToSlash(work.path)
+		if seenRelatives[rel] {
+			singles = append(singles, entry)
+			continue
+		}
+		prepared, ok, err := state.prepareBatchMediaItem(entry)
+		if err != nil {
+			// Close any already-prepared publication IOs before aborting.
+			for _, p := range batch {
+				err = errors.Join(err, p.closePubIO())
+			}
+			window.cancel()
+			for _, p := range batch {
+				err = errors.Join(err, p.ready.work.input.close())
+				if p.ready.work.dir != nil {
+					p.ready.work.dir.pendingFiles--
+				}
+			}
+			for _, s := range singles {
+				err = errors.Join(err, s.work.input.close())
+				if s.work.dir != nil {
+					s.work.dir.pendingFiles--
+				}
+			}
+			err = errors.Join(err, work.input.close())
+			if work.dir != nil {
+				work.dir.pendingFiles--
+			}
+			return err
+		}
+		if !ok {
+			singles = append(singles, entry)
+			continue
+		}
+		seenRelatives[rel] = true
+		batch = append(batch, prepared)
+	}
+	if len(batch) == 1 {
+		// Only one item qualified for batching; retire its pre-opened pubIO and
+		// fall through to the standard single-item publisher.
+		if err := batch[0].closePubIO(); err != nil {
+			window.cancel()
+			return errors.Join(err, batch[0].ready.work.input.close())
+		}
+		singles = append(singles, batch[0].ready)
+		batch = nil
+	}
+	if len(batch) >= 2 {
+		committed, batchErr := state.publishFreshMediaBatch(batch)
+		var closePubErr error
+		for _, p := range batch {
+			closePubErr = errors.Join(closePubErr, p.closePubIO())
+		}
+		if closePubErr != nil {
+			window.cancel()
+			for _, p := range batch {
+				closePubErr = errors.Join(closePubErr, p.ready.work.input.close())
+				if p.ready.work.dir != nil {
+					p.ready.work.dir.pendingFiles--
+				}
+			}
+			for _, s := range singles {
+				closePubErr = errors.Join(closePubErr, s.work.input.close())
+				if s.work.dir != nil {
+					s.work.dir.pendingFiles--
+				}
+			}
+			return errors.Join(batchErr, closePubErr)
+		}
+		if committed {
+			if err := window.finishCommittedBatch(batch); err != nil {
+				for _, s := range singles {
+					err = errors.Join(err, s.work.input.close())
+					if s.work.dir != nil {
+						s.work.dir.pendingFiles--
+					}
+				}
+				return err
+			}
+		} else if errors.Is(batchErr, errScanBatchFallback) {
+			// Batch rolled back cleanly; fall back to individual publication to
+			// isolate whichever item encountered a conflict, source edit, or retry.
+			for _, p := range batch {
+				singles = append(singles, p.ready)
+			}
+		} else {
+			window.cancel()
+			for _, p := range batch {
+				batchErr = errors.Join(batchErr, p.ready.work.input.close())
+				if p.ready.work.dir != nil {
+					p.ready.work.dir.pendingFiles--
+				}
+			}
+			for _, s := range singles {
+				batchErr = errors.Join(batchErr, s.work.input.close())
+				if s.work.dir != nil {
+					s.work.dir.pendingFiles--
+				}
+			}
+			return batchErr
+		}
+	}
+	for _, entry := range singles {
+		if err := window.publishWork(entry.work, entry.result); err != nil {
+			return err
+		}
+		if entry.work.dir != nil {
+			if err := state.tryFinalizeDirectory(entry.work.dir); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (state *scanState) prepareBatchMediaItem(entry readyProbeWork) (*preparedBatchMedia, bool, error) {
+	work := entry.work
+	input := work.input
+	probeCopy := entry.result.info
+	input.probe = &probeCopy
+	accepted, err := state.acceptScannedMedia(input, work.kind, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	if !accepted {
+		// Let single-item path handle warning/retirement cleanly.
+		return nil, false, nil
+	}
+	path, kind, current := work.path, work.kind, work.hierarchy
+	info, probe := input.info, input.probe
+	relative := filepath.ToSlash(path)
+	name := cleanName(strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)))
+	itemType, parentID, indexNumber, parentIndex := "Movie", current.parentID, 0, 0
+	parentNumberDefined := false
+	if kind == "audio" {
+		itemType = "Audio"
+		if current.albumID != "" {
+			parentID = current.albumID
+		}
+		if matches := trackPattern.FindStringSubmatch(name); len(matches) != 0 {
+			indexNumber, _ = strconv.Atoi(matches[1])
+			name = matches[2]
+		}
+		if probe.EmbeddedMusic != nil && probe.EmbeddedMusic.Version == media.CurrentMusicMetadataVersion && probe.EmbeddedMusic.Title != "" {
+			name = probe.EmbeddedMusic.Title
+		}
+	} else {
+		matches := episodePattern.FindStringSubmatch(strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)))
+		if state.library.CollectionType == "tvshows" || (state.library.CollectionType == "mixed" && len(matches) != 0) {
+			itemType = "Episode"
+			if len(matches) != 0 {
+				parentNumberDefined = true
+				parentIndex, _ = strconv.Atoi(matches[2])
+				indexNumber, _ = strconv.Atoi(matches[3])
+				if current.seriesID == "" || current.seasonID == "" || current.seasonNumber != parentIndex {
+					// Virtual series/season creation must run through the single-item path.
+					return nil, false, nil
+				}
+				parentID = current.seasonID
+			} else if current.seasonID != "" {
+				parentID, parentIndex = current.seasonID, current.seasonNumber
+				parentNumberDefined = true
+			}
+		}
+	}
+	if itemType == "Episode" {
+		if _, namedPair := episodeFilePair(path); namedPair {
+			return nil, false, nil
+		}
+	}
+	candidates, nfoKind := fileNFOCandidates(path, itemType)
+	deferred := state.metadataImport(path, itemType, false)
+	deferred.index, deferred.parentIndex, deferred.parentDefined = indexNumber, parentIndex, parentNumberDefined
+	writableRecovery := scanIngestVideoLibrary(state.library) && state.store.nfoRecoveryWritable(state.root)
+	if writableRecovery && (itemType == "Movie" || itemType == "Episode") && EffectiveLibraryOptions(state.library).EnableLocalMetadata && !deferred.nfo {
+		return nil, false, nil
+	}
+	directoryPath := filepath.Clean(filepath.Dir(path))
+	var walkAbsentLease *scannedDirectoryLease
+	var nfoProof *scannedNFOProof
+	if deferred.nfo && validImageScanPath(path) {
+		if lease, absent := state.walkNFOAbsent(directoryPath, candidates); absent {
+			walkAbsentLease = lease
+			if deferred.directoryIdentity != "" {
+				nfoProof = &scannedNFOProof{directory: directoryPath, identity: deferred.directoryIdentity}
+			}
+		}
+	}
+	var dirLease *scannedDirectoryLease
+	if state.activeDirs != nil {
+		dirLease = state.activeDirs[directoryPath]
+	}
+	pubIO, err := input.primary.preparePublicationIO()
+	if err != nil {
+		return nil, false, nil
+	}
+	input.primary.publicationIO = pubIO
+	cleanupPubIO := func() {
+		_ = closeScanPublicationIO(pubIO)
+		input.primary.publicationIO = nil
+	}
+	var nfoObservation localNFOObservation
+	var currentInfo os.FileInfo
+	var pathErr error
+	var provedAbsentNFO, knownNoDiskSubtitles, knownNoDiskImages bool
+	if err := input.primary.runPublicationMetadata(pubIO, func(ctx context.Context) error {
+		var err error
+		switch {
+		case deferred.nfo || !EffectiveLibraryOptions(state.library).EnableLocalMetadata:
+			nfoObservation.disabled = true
+		default:
+			nfoObservation, err = state.observeLocalNFO(ctx, candidates, nfoKind)
+		}
+		if err != nil {
+			return err
+		}
+		if walkAbsentLease != nil || (dirLease != nil && (dirLease.walkSubtitles != nil || dirLease.walkImages != nil)) {
+			if dirStat, statErr := state.opened.Lstat(directoryPath); statErr == nil {
+				if walkAbsentLease != nil && nfoProof != nil && sameSubtitleDirectoryInfo(walkAbsentLease.info, dirStat) {
+					entries := make([]nfoIngestEntry, 0, len(candidates))
+					for _, candidate := range candidates {
+						entries = append(entries, nfoIngestEntry{name: filepath.Base(candidate)})
+					}
+					nfoProof.nfo = nfoIngestProof{directory: dirStat, entries: entries}
+					provedAbsentNFO = true
+				}
+				if dirLease != nil && dirLease.walkSubtitles != nil && sameSubtitleDirectoryInfo(dirLease.walkSubtitles.info, dirStat) {
+					if state.subtitleDirectories == nil {
+						state.subtitleDirectories = make(map[string]*subtitleDirectoryIndex)
+					}
+					if state.subtitleDirectories[directoryPath] == nil {
+						state.subtitleDirectories[directoryPath] = dirLease.walkSubtitles
+					}
+					subCandidates, subOverflow := dirLease.walkSubtitles.candidates(path)
+					bitmapSelection := dirLease.walkSubtitles.bitmap.selection(path)
+					if !subOverflow && len(subCandidates) == 0 && !bitmapSelection.overflow && len(bitmapSelection.present) == 0 {
+						knownNoDiskSubtitles = true
+					}
+				}
+				if scanIngestMusicOrMixedLibrary(state.library) && dirLease != nil && dirLease.walkImages != nil && sameSubtitleDirectoryInfo(dirLease.walkImages.info, dirStat) {
+					if state.imageDirectories == nil {
+						state.imageDirectories = make(map[string]*imageDirectoryIndex)
+					}
+					if state.imageDirectories[directoryPath] == nil {
+						state.imageDirectories[directoryPath] = dirLease.walkImages
+					}
+					if !dirLease.walkImages.hasSelectedImages(itemType, path, false) {
+						knownNoDiskImages = true
+					}
+				}
+			}
+		}
+		currentInfo, pathErr = state.opened.Lstat(path)
+		return ctx.Err()
+	}); err != nil {
+		cleanupPubIO()
+		return nil, false, nil
+	}
+	if pathErr != nil || !currentInfo.Mode().IsRegular() || !sameMediaSourceFile(info, currentInfo) {
+		cleanupPubIO()
+		return nil, false, nil
+	}
+	if provedAbsentNFO {
+		deferred.nfo = false
+	}
+	local, rejected := state.applyScannedNFO(nfoObservation, nfoKind, localMetadata{}, nil)
+	if rejected || local.value != nil {
+		// Items with inline or rejected NFO stay on the single-item path.
+		cleanupPubIO()
+		return nil, false, nil
+	}
+	if nfoProof != nil && nfoKind != "" && deferred.nfo {
+		deferred.nfoCheck = scanNFOPending
+	}
+	if nfoProof != nil && !provedAbsentNFO && nfoObservation.disabled {
+		nfoProof.nfo = nfoIngestProof{}
+	}
+	name, sortName, overview := describeFromLocal(name, local)
+	mediaJSON, err := json.Marshal(probe)
+	if err != nil {
+		cleanupPubIO()
+		return nil, false, err
+	}
+	id, err := randomID()
+	if err != nil {
+		cleanupPubIO()
+		return nil, false, err
+	}
+	seek := state.defersVideoSeek(itemType, probe)
+	audioTiming := state.defersAudioTiming(itemType, probe)
+	dolbyVision := state.pendingDolbyVision(itemType, probe)
+	_, hasMusicSource := musicSourceFromProbe(probe)
+	deferEmbeddedArtwork := false
+	inlineAbsentEmbedded := false
+	if itemType == "Audio" && probe != nil && validImageScanPath(path) {
+		options := EffectiveLibraryOptions(state.library)
+		if options.EnableLocalImages && options.EnableEmbeddedArtwork {
+			if _, enabled := state.store.prober.(embeddedArtworkExtractor); enabled {
+				if probeHasAttachedPicture(*probe) {
+					if !state.task.job.ForceProbe && state.store.defersLocalMetadata(state.library, state.task.job) {
+						deferEmbeddedArtwork = true
+					}
+				} else if probe.ProbeVersion >= media.CurrentProbeVersion {
+					inlineAbsentEmbedded = true
+				}
+			}
+		}
+	}
+	if knownNoDiskImages && !deferEmbeddedArtwork && scanIngestMusicOrMixedLibrary(state.library) {
+		deferred.images = false
+	}
+	return &preparedBatchMedia{
+		ready:                entry,
+		pubIO:                pubIO,
+		id:                   id,
+		path:                 path,
+		relative:             relative,
+		fullPath:             filepath.Join(state.root.path, path),
+		itemType:             itemType,
+		parentID:             parentID,
+		name:                 name,
+		sortName:             sortName,
+		overview:             overview,
+		indexNumber:          indexNumber,
+		parentIndex:          parentIndex,
+		mediaJSON:            mediaJSON,
+		local:                local,
+		deferred:             deferred,
+		nfoProof:             nfoProof,
+		seek:                 seek,
+		audioTiming:          audioTiming,
+		dolbyVision:          dolbyVision,
+		hasMusicSource:       hasMusicSource,
+		deferEmbeddedArtwork: deferEmbeddedArtwork,
+		inlineAbsentEmbedded: inlineAbsentEmbedded,
+		knownNoDiskSubtitles: knownNoDiskSubtitles,
+		knownNoDiskImages:    knownNoDiskImages,
+	}, true, nil
+}
+
+func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (committed bool, resultErr error) {
+	if len(items) < 2 {
+		return false, errScanBatchFallback
+	}
+	tx, err := state.store.beginOwnedTx(state.task.ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() {
+		if !committed {
+			resultErr = errors.Join(resultErr, rollbackSidecarTransaction(tx, resultErr))
+		}
+	}()
+	relation, err := lockScanPublicationProgress(scanProbeAuthorityTx{ctx: state.task.ctx, tx: tx}, state.task)
+	if err != nil {
+		return false, err
+	}
+	var publicationProgress *taskScanRelation
+	if state.task.job.TaskChildID != "" {
+		publicationProgress = &relation
+	}
+	granted, err := state.readPrimaryScanAuthority(state.task.ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, item := range items {
+		authority := item.ready.work.input.authority
+		if authority == nil || authority.root != state.root || authority.libraryID != state.library.ID ||
+			authority.jobID != state.task.job.ID || authority.childID != state.task.job.TaskChildID {
+			return false, ErrTaskScanInactive
+		}
+		capture := authority.capture
+		if capture == nil || capture.closed || capture.status != RootBindingVerified || capture.capture == nil ||
+			!capture.row.same(granted) || granted.root != authority.root {
+			return false, ErrRootBindingConflict
+		}
+	}
+	if relation.missing || relation.job.ID != state.task.job.ID || relation.job.LibraryID != state.library.ID ||
+		relation.job.Status != "Running" || relation.job.TaskChildID != state.task.job.TaskChildID ||
+		relation.job.ForceProbe != state.task.job.ForceProbe {
+		return false, ErrTaskScanInactive
+	}
+	if relation.job.CancelRequested || relation.child != nil && (!activeTaskRun(relation.child.runState) || relation.child.state != "running") {
+		return false, context.Canceled
+	}
+	if err := state.store.checkScanOperationRootTx(state.task.ctx, tx, state.task, granted); err != nil {
+		return false, err
+	}
+	// Batch reserved-path and occupant checks across all items in the batch.
+	ancestorSet := make(map[string]struct{}, len(items)*2)
+	relatives := make([]string, 0, len(items))
+	for _, item := range items {
+		relatives = append(relatives, item.relative)
+		ancestorSet[item.relative] = struct{}{}
+		for parent := item.relative; strings.LastIndexByte(parent, '/') >= 0; {
+			parent = parent[:strings.LastIndexByte(parent, '/')]
+			ancestorSet[parent] = struct{}{}
+		}
+	}
+	ancestors := make([]string, 0, len(ancestorSet))
+	for a := range ancestorSet {
+		ancestors = append(ancestors, a)
+	}
+	var reserved bool
+	if err := tx.QueryRow(state.task.ctx, `SELECT EXISTS (
+		SELECT 1 FROM theme_reserved_paths WHERE root_id=$1
+		  AND ((is_directory AND relative_path=ANY($2::text[])) OR relative_path=ANY($3::text[]))
+		UNION ALL
+		SELECT 1 FROM extra_reserved_paths WHERE root_id=$1
+		  AND ((is_directory AND relative_path=ANY($2::text[])) OR relative_path=ANY($3::text[])))`,
+		state.root.id, ancestors, relatives).Scan(&reserved); err != nil {
+		return false, err
+	}
+	if reserved {
+		return false, errScanBatchFallback
+	}
+	var occupant string
+	err = tx.QueryRow(state.task.ctx, `SELECT id FROM items WHERE root_id=$1 AND relative_path=ANY($2::text[]) LIMIT 1 FOR UPDATE`,
+		state.root.id, relatives).Scan(&occupant)
+	if err == nil {
+		return false, errScanBatchFallback
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return false, err
+	}
+	changes := make([]CatalogChange, 0, len(items))
+	for _, item := range items {
+		info := item.ready.work.input.info
+		if _, err := tx.Exec(state.task.ctx, `INSERT INTO items
+			(id, library_id, root_id, parent_id, name, sort_name, type, path, relative_path,
+			 index_number, parent_index_number, media, file_identity, file_size, modified_at,
+			 overview, local_metadata, local_metadata_hash, local_metadata_path)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
+			item.id, state.library.ID, state.root.id,
+			item.parentID, item.name, item.sortName, item.itemType, item.fullPath, item.relative,
+			item.indexNumber, item.parentIndex, item.mediaJSON, fileIdentity(info), info.Size(),
+			catalogModifiedTime(info), item.overview, []byte(nil), item.local.hash, item.local.path); err != nil {
+			return false, errScanBatchFallback
+		}
+		if item.itemType == "Audio" && item.hasMusicSource {
+			if err := writeScannedMusicSource(state.task.ctx, tx, item.id, item.itemType, item.ready.work.input.probe); err != nil {
+				return false, err
+			}
+			if err := syncScannedMetadata(state.task.ctx, tx, item.id, scannedMetadataOptions{ForceEntities: true}); err != nil {
+				return false, err
+			}
+		} else {
+			if err := syncFreshOrdinaryNoNFOMetadata(state.task.ctx, tx, item.id, item.name); err != nil {
+				return false, err
+			}
+		}
+		if item.inlineAbsentEmbedded {
+			if _, err := tx.Exec(state.task.ctx, `INSERT INTO item_embedded_artwork
+				(item_id, source_revision, probe_version, extraction_version, status, failure_code)
+				SELECT i.id, `+embeddedArtworkSourceRevisionSQL+`, $2, $3, 'none', ''
+				FROM items i WHERE i.id = $1`, item.id, item.ready.work.input.probe.ProbeVersion, media.EmbeddedArtworkVersion); err != nil {
+				return false, err
+			}
+		}
+		if err := state.queueScannedNFOImport(tx, item.id, item.parentID, false, item.deferred); err != nil {
+			return false, err
+		}
+		if item.seek {
+			if err := state.queueVideoSeekIngest(tx, item.id); err != nil {
+				return false, err
+			}
+		}
+		if item.audioTiming && item.ready.work.input.probe != nil {
+			if err := state.queueAudioTimingIngest(tx, item.id, item.ready.work.input.probe.ProbeVersion); err != nil {
+				return false, err
+			}
+		}
+		if err := state.queueDolbyVisionVerification(tx, item.id, item.dolbyVision); err != nil {
+			return false, err
+		}
+		changes = append(changes, CatalogChange{
+			Kind:      CatalogAdded,
+			ItemID:    item.id,
+			LibraryID: state.library.ID,
+			ParentID:  item.parentID,
+			IsFolder:  false,
+		})
+	}
+	if err := recordCatalogChanges(tx, changes...); err != nil {
+		return false, err
+	}
+	candidateProgress := state.task.job
+	candidateProgress.Added += len(items)
+	progressInItemTx := false
+	var committedProgress Job
+	if publicationProgress != nil {
+		committedProgress, err = writeScanPublicationProgress(scanProbeAuthorityTx{ctx: state.task.ctx, tx: tx}, *publicationProgress, candidateProgress)
+		if err != nil {
+			return false, err
+		}
+		progressInItemTx = true
+	} else {
+		err = tx.QueryRow(state.task.ctx, `UPDATE scan_jobs SET scanned = $2, added = $3, updated = $4
+			WHERE id = $1 AND task_child_id IS NULL AND status = 'Running' AND NOT cancel_requested
+			RETURNING true`, state.task.job.ID, candidateProgress.Scanned, candidateProgress.Added, candidateProgress.Updated).Scan(&progressInItemTx)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, ErrUnavailable
+		} else if err != nil {
+			return false, err
+		}
+	}
+	// Run the final storage and NFO proof for every item in the batch before commit.
+	// Any source/NFO/admission failure rolls back the entire batch cleanly and falls
+	// back to individual publication so healthy siblings remain isolated.
+	for _, item := range items {
+		if err := state.task.ctx.Err(); err != nil {
+			return false, err
+		}
+		if state.store.closing.Load() {
+			return false, ErrUnavailable
+		}
+		if err := state.revalidateScanProbeStorageWithNFO(tx, item.path, item.ready.work.input, item.nfoProof); err != nil {
+			if state.task.ctx.Err() != nil {
+				return false, state.task.ctx.Err()
+			}
+			if state.store.closing.Load() {
+				return false, ErrUnavailable
+			}
+			return false, errScanBatchFallback
+		}
+	}
+	if err := state.task.ctx.Err(); err != nil {
+		return false, err
+	}
+	if state.store.closing.Load() {
+		return false, ErrUnavailable
+	}
+	if err := tx.Commit(state.task.ctx); err != nil {
+		return false, err
+	}
+	committed = true
+	savedProgress := candidateProgress
+	if publicationProgress != nil {
+		state.task.job.Scanned, state.task.job.Added, state.task.job.Updated =
+			committedProgress.Scanned, committedProgress.Added, committedProgress.Updated
+		savedProgress = committedProgress
+	} else {
+		state.task.job.Added = candidateProgress.Added
+	}
+	state.task.recordSavedProgress(savedProgress, time.Now())
+	if progressInItemTx {
+		state.store.notifyScanUpdate()
+	}
+	return true, nil
+}
+
+func (window *scanProbeWindow) finishCommittedBatch(items []*preparedBatchMedia) error {
+	state := window.state
+	var firstErr error
+	for _, item := range items {
+		work := item.ready.work
+		input := work.input
+		warnings := state.warnings
+		var itemErr error
+		if item.itemType == "Audio" {
+			state.queueMusicParent(item.parentID)
+		}
+		if !item.knownNoDiskSubtitles {
+			itemErr = state.scanSubtitles(item.id, item.path, input.probe)
+		}
+		if itemErr == nil && !item.deferred.images && !item.knownNoDiskImages {
+			itemErr = state.scanImagesWithKnownAbsence(item.id, item.itemType, item.path, false, true)
+		}
+		if itemErr == nil && input.probe != nil && !item.inlineAbsentEmbedded && !item.deferEmbeddedArtwork {
+			itemErr = state.scanEmbeddedArtwork(item.id, item.itemType, item.path, input.file, *input.probe)
+		}
+		if itemErr == nil {
+			state.recordThemePrimary(item.path, item.id, item.itemType)
+			itemErr = state.recordScanSeen(item.id)
+		}
+		if state.warnings != warnings {
+			state.failThemeDirectory(filepath.Dir(item.path))
+		}
+		if itemErr != nil {
+			window.cancel()
+		}
+		itemErr = errors.Join(itemErr, input.close())
+		if work.dir != nil {
+			work.dir.pendingFiles--
+		}
+		if itemErr != nil && firstErr == nil {
+			firstErr = itemErr
+		} else if itemErr == nil && work.dir != nil {
+			if finErr := state.tryFinalizeDirectory(work.dir); finErr != nil && firstErr == nil {
+				firstErr = finErr
+			}
+		}
+	}
+	if firstErr != nil {
+		if state.task.job.TaskChildID != "" {
+			firstErr = errors.Join(firstErr, state.store.checkCachedTaskScanProgress(state.task))
+		}
+		return firstErr
+	}
+	if state.task.job.TaskChildID != "" {
+		return state.store.checkCachedTaskScanProgress(state.task)
+	}
+	return state.store.maybePersistProgress(state.task)
+}
