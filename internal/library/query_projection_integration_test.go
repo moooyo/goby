@@ -197,17 +197,25 @@ func readMovieProjectionBaseline(t *testing.T, ctx context.Context, tx pgx.Tx, a
 	return items
 }
 
-func TestItemQueryColumnsFallsBackWithoutExclusiveMovieProof(t *testing.T) {
+func TestItemQueryColumnsFallsBackWithoutKnownTypeProof(t *testing.T) {
 	for _, query := range []Query{
 		{},
 		{IncludeItemTypes: []string{"Unknown"}},
 		{IncludeItemTypes: []string{"movie"}},
-		{IncludeItemTypes: []string{"Episode"}},
-		{IncludeItemTypes: []string{"Movie", "Audio"}},
+		{IncludeItemTypes: []string{"Movie", "Unknown"}},
+		{IncludeItemTypes: []string{"MusicAlbum", "Audio", "Episode"}},
 		{IncludeItemTypes: []string{"Movie"}, expectedEpisodePopulation: true},
 	} {
 		if itemQueryColumns(query) != itemColumns {
-			t.Fatalf("an unproven item population used specialized columns: %+v", query)
+			t.Fatalf("an unproven or full-capability item population used narrowed columns: %+v", query)
 		}
+	}
+	episodeCols := itemQueryColumns(Query{IncludeItemTypes: []string{"Episode"}})
+	if !strings.Contains(episodeCols, "tv_parent") || strings.Contains(episodeCols, "album_ancestors") || strings.Contains(episodeCols, "MusicAlbum") {
+		t.Fatalf("Episode query columns did not keep only TV parent subqueries")
+	}
+	movieAudioCols := itemQueryColumns(Query{IncludeItemTypes: []string{"Movie", "Audio"}})
+	if !strings.Contains(movieAudioCols, "album_ancestors") || strings.Contains(movieAudioCols, "tv_parent") || strings.Contains(movieAudioCols, "MusicAlbum' AND i.is_folder") {
+		t.Fatalf("Movie+Audio query columns did not keep only album ancestry subqueries")
 	}
 }
