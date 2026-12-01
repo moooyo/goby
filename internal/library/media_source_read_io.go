@@ -2,6 +2,9 @@ package library
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/primaryio"
@@ -59,6 +62,18 @@ func (source MediaFile) ReadVersion() MediaSourceReadVersion {
 		return MediaSourceReadVersion{}
 	}
 	return MediaSourceReadVersion{etag: proof.etag, publicationRevision: proof.publicationRevision, bindingRevision: proof.hint.bindingRevision}
+}
+
+// CacheToken returns a deterministic, non-reversible hex token suitable for
+// durable derivative cache keys across server restarts. Zero values return "".
+func (v MediaSourceReadVersion) CacheToken() string {
+	if v == (MediaSourceReadVersion{}) {
+		return ""
+	}
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "read-version-v1\x00%d:%s\x00%d:%s\x00%d",
+		len(v.etag), v.etag, len(v.publicationRevision), v.publicationRevision, v.bindingRevision)
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // MediaSourceReadIO carries an opaque, committed catalog route through input

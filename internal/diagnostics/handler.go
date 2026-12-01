@@ -331,10 +331,12 @@ func freezeDiagnosticValue(attr slog.Attr) (slog.Attr, bool) {
 	case "subtitle_lookup":
 		if value.Kind() == slog.KindString {
 			switch value.String() {
-			case "queued", "joined", "hit", "backoff", "not_admitted", "inline":
+			case "queued", "joined", "hit", "disk_hit", "backoff", "not_admitted", "inline":
 				return slog.String(key, value.String()), true
 			}
 		}
+	case "subtitle_tracks":
+		return diagnosticInteger(attr, 0, 4096)
 	case "subtitle_read":
 		if value.Kind() == slog.KindString {
 			switch value.String() {
@@ -353,7 +355,7 @@ func freezeDiagnosticValue(attr slog.Attr) (slog.Attr, bool) {
 		return diagnosticInteger(attr, 100, 599)
 	case "exit_code":
 		return diagnosticInteger(attr, -1, 255)
-	case "administrator", "force_probe", "cancelled", "truncated", "previous_known", "ended", "wait_delay":
+	case "administrator", "force_probe", "cancelled", "truncated", "previous_known", "ended", "wait_delay", "subtitle_fallback_single":
 		if value.Kind() == slog.KindBool {
 			return slog.Bool(key, value.Bool()), true
 		}
@@ -586,7 +588,7 @@ var diagnosticEvents = func() map[string]diagnosticEvent {
 		"read_setup_ms", "read_admission_ms", "subtitle_slot_ms", "process_admission_ms", "ffmpeg_wall_ms", "descriptor_stat_ms", "read_cleanup_ms")
 	add(subtitlePreparationEvent, "subtitle preparation settled", "request_id", "subtitle_outcome", "duration_ms", "queue_ms", "source_ms",
 		"read_setup_ms", "read_admission_ms", "subtitle_slot_ms", "process_admission_ms", "ffmpeg_wall_ms", "descriptor_stat_ms", "read_cleanup_ms",
-		"validate_ms", "revalidate_ms", "publish_ms")
+		"validate_ms", "revalidate_ms", "publish_ms", "subtitle_tracks", "subtitle_fallback_single")
 	add("request.panic", "request panic", "request_id")
 	add("playback.operation.failed", "playback operation failed", "request_id", "job_id", "job_failure", "playback_stage", "error_class", "hls_error_code", "status")
 	add("activity.retention.retry", "activity retention will retry", "error_class")

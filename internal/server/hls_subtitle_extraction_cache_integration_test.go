@@ -607,8 +607,8 @@ func TestHTTPHLSEmbeddedSubtitleExtractionReusesSegmentsAndRechecksAuthority(t *
 		t.Fatal("an independently authorized client could not reuse the embedded text")
 	}
 	second := readReadySubtitle(t, h, fixture.children[1][0], nil)
-	if fixture.calls(t) != 2 || bytes.Equal(first.body, second.body) {
-		t.Fatal("the second embedded track did not receive its own extraction")
+	if fixture.calls(t) != 1 || bytes.Equal(first.body, second.body) {
+		t.Fatal("the second embedded track did not reuse the single-pass multi-track extraction or differed unexpectedly")
 	}
 	conditional := http.Header{"If-None-Match": {first.header.Get("ETag")}}
 	expectHLSHTTPStatus(t, h.request(t, http.MethodGet, fixture.children[0][0], nil, conditional), http.StatusNotModified)
@@ -628,7 +628,7 @@ func TestHTTPHLSEmbeddedSubtitleExtractionReusesSegmentsAndRechecksAuthority(t *
 		shiftedDocument.Cues[0].StartTicks-originalDocument.Cues[0].StartTicks != 2500000 {
 		t.Fatal("cached extraction reused a previous view's subtitle timing")
 	}
-	if fixture.calls(t) != 2 {
+	if fixture.calls(t) != 1 {
 		t.Fatal("conditional, range or offset changes repeated extraction")
 	}
 	h.policy(t, false)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 
 	"github.com/moooyo/goby/internal/identity"
@@ -38,6 +39,30 @@ func embeddedSubtitleStream(source library.MediaFile, index int) (media.Stream, 
 		}
 	}
 	return media.Stream{}, false
+}
+
+// embeddedTextSubtitleTargets selects the requested stream plus up to 30
+// sibling embedded text subtitle streams so one FFmpeg pass populates all of
+// them within commanddomain's 32-ExtraFiles limit.
+func embeddedTextSubtitleTargets(source library.MediaFile, requested media.Stream, requestedFormat string) []media.SubtitleExtractTarget {
+	targets := []media.SubtitleExtractTarget{{Stream: requested, Format: requestedFormat}}
+	if source.Item.Media == nil {
+		return targets
+	}
+	for _, stream := range source.Item.Media.Streams {
+		if len(targets) >= media.MaxMultiTrackSubtitleExtractionTracks {
+			break
+		}
+		if stream.Index == requested.Index || stream.IsExternal || stream.CodecType != "subtitle" {
+			continue
+		}
+		native := media.SubtitleExtractFormat(stream.Codec)
+		if native == "" {
+			continue
+		}
+		targets = append(targets, media.SubtitleExtractTarget{Stream: stream, Format: native})
+	}
+	return targets
 }
 
 func (s *Server) recheckSubtitleExtractionAuthority(ctx context.Context, previous identity.Principal) error {
@@ -86,7 +111,7 @@ func (s *Server) openSubtitleExtractionSource(ctx context.Context, work subtitle
 	return file, source, stream, nil
 }
 
-func (s *Server) extractBackgroundSubtitle(ctx context.Context, work subtitleExtractionWork, timing *subtitleExtractionTiming) (_ []byte, resultErr error) {
+func (s *Server) extractBackgroundSubtitleBundle(ctx context.Context, work subtitleExtractionWork, timing *subtitleExtractionTiming) (_ subtitleBundleResult, resultErr error) {
 	if work.requestID != "" {
 		ctx = context.WithValue(ctx, requestIDKey, work.requestID)
 	}
@@ -97,7 +122,7 @@ func (s *Server) extractBackgroundSubtitle(ctx context.Context, work subtitleExt
 	if s.serverPolicy != nil {
 		watched, release, allowed := s.serverPolicy.Watch(ctx, work.actor.PeerIP)
 		if !allowed {
-			return nil, library.ErrForbidden
+			return subtitleBundleResult{}, library.ErrForbidden
 		}
 		defer release()
 		ctx = watched
@@ -107,22 +132,24 @@ func (s *Server) extractBackgroundSubtitle(ctx context.Context, work subtitleExt
 		return path == work.key.tool && sameSubtitleExtractionTool(info, work.tool)
 	}
 	if !matchesTool() {
-		return nil, library.ErrUnavailable
+		return subtitleBundleResult{}, library.ErrUnavailable
 	}
 	file, source, stream, err := s.openSubtitleExtractionSource(ctx, work, true)
 	timing.source.endNow()
 	if err != nil {
-		return nil, err
+		return subtitleBundleResult{}, err
 	}
+	targets := embeddedTextSubtitleTargets(source, stream, work.key.format)
 	timing.readSetup.begin()
 	read, err := s.library.PrepareMediaSourceIO(ctx, source)
 	timing.readSetup.endNow()
 	defer timing.cleanupFinished()
 	if err != nil {
 		timing.cleanupStarted()
-		return nil, errors.Join(err, file.Close())
+		return subtitleBundleResult{}, errors.Join(err, file.Close())
 	}
-	var data []byte
+	var extracted []media.ExtractedSubtitleTrack
+	fallbackSingle := false
 	err = func() (result error) {
 		defer func() {
 			if file != nil {
@@ -138,21 +165,64 @@ func (s *Server) extractBackgroundSubtitle(ctx context.Context, work subtitleExt
 				file = nil
 			}()
 			stage = "subtitle_extraction"
-			data, result = media.ExtractBackgroundSubtitle(execution, work.command, file, stream, work.key.format)
+			extracted, result = media.ExtractBackgroundSubtitles(execution, work.command, file, targets)
+			if result != nil && len(targets) > 1 && execution.Err() == nil &&
+				!errors.Is(result, media.ErrProcessRetirementUnknown) &&
+				!errors.Is(result, library.ErrSourceChanged) {
+				// If a broken sibling track fails multi-track extraction, rewind
+				// and isolate only the requested track so healthy tracks succeed.
+				if _, seekErr := file.Seek(0, io.SeekStart); seekErr == nil {
+					singleData, singleErr := media.ExtractBackgroundSubtitle(execution, work.command, file, stream, work.key.format)
+					if singleErr == nil {
+						extracted = []media.ExtractedSubtitleTrack{{
+							Index:  stream.Index,
+							Codec:  stream.Codec,
+							Format: work.key.format,
+							Data:   singleData,
+						}}
+						fallbackSingle = true
+						result = nil
+					}
+				}
+			}
 			return result
 		})
 	}()
 	timing.cleanupFinished()
 	if err != nil {
-		return nil, err
+		return subtitleBundleResult{}, err
 	}
+
 	stage = "subtitle_render"
 	timing.validate.begin()
-	_, err = subtitle.Parse(data, subtitle.Format(work.key.format))
-	timing.validate.endNow()
-	if err != nil {
-		return nil, err
+	validTracks := make([]subtitleDiskTrack, 0, len(extracted))
+	var requestedValid bool
+	var requestedErr error
+	for _, tr := range extracted {
+		if _, parseErr := subtitle.Parse(tr.Data, subtitle.Format(tr.Format)); parseErr != nil {
+			if tr.Index == work.key.index {
+				requestedErr = parseErr
+			}
+			continue
+		}
+		if tr.Index == work.key.index {
+			requestedValid = true
+		}
+		validTracks = append(validTracks, subtitleDiskTrack{
+			Index:  tr.Index,
+			Codec:  tr.Codec,
+			Format: tr.Format,
+			Data:   tr.Data,
+		})
 	}
+	timing.validate.endNow()
+	if requestedErr != nil {
+		return subtitleBundleResult{}, requestedErr
+	}
+	if !requestedValid {
+		return subtitleBundleResult{}, media.ErrSubtitleExtraction
+	}
+
 	stage = "subtitle_input"
 	// Verify the current catalog entry after closing the original descriptor.
 	// The same still-open inode alone would not detect a replaced directory entry.
@@ -160,13 +230,13 @@ func (s *Server) extractBackgroundSubtitle(ctx context.Context, work subtitleExt
 	defer timing.revalidate.endNow()
 	file, _, _, err = s.openSubtitleExtractionSource(ctx, work, true)
 	if err != nil {
-		return nil, err
+		return subtitleBundleResult{}, err
 	}
 	if err := file.Close(); err != nil {
-		return nil, err
+		return subtitleBundleResult{}, err
 	}
 	if !matchesTool() {
-		return nil, library.ErrUnavailable
+		return subtitleBundleResult{}, library.ErrUnavailable
 	}
-	return data, ctx.Err()
+	return subtitleBundleResult{tracks: validTracks, fallbackSingle: fallbackSingle}, ctx.Err()
 }

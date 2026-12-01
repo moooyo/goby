@@ -141,11 +141,8 @@ func (s *Server) readSubtitleContentFor(ctx context.Context, principal identity.
 		_ = file.Close()
 		return library.SubtitleContent{}, subtitle.ErrUnsupportedFormat
 	}
-	// Preserve ASS script/style data until Render chooses a representation.
-	// Other embedded codecs keep their existing FFmpeg output representation.
-	if native != "ass" && format != "" {
-		native = string(format)
-	}
+	// Always extract and cache embedded text tracks in their canonical native
+	// representation so one pass serves every sibling track and output format.
 	command := s.cfg.FFmpegPath
 	toolPath, tool := subtitleExtractionTool(command)
 	var data []byte
@@ -160,18 +157,19 @@ func (s *Server) readSubtitleContentFor(ctx context.Context, principal identity.
 		requestID, _ := ctx.Value(requestIDKey).(string)
 		key := subtitleExtractionKey{item: itemID, source: sourceID, version: version, index: index, codec: stream.Codec, format: native, tool: toolPath}
 		work := subtitleExtractionWork{key: key, tool: tool, command: command, actor: subtitleExtractionActor(principal), bound: session != nil, requestID: requestID}
-		var load subtitleExtractionLoader
+		var load subtitleBundleLoader
 		if startExtraction {
-			load = func(lifetime context.Context, timing *subtitleExtractionTiming) ([]byte, error) {
-				return s.extractBackgroundSubtitle(lifetime, work, timing)
+			load = func(lifetime context.Context, timing *subtitleExtractionTiming) (subtitleBundleResult, error) {
+				return s.extractBackgroundSubtitleBundle(lifetime, work, timing)
 			}
 		}
+		toolDigest, _ := subtitleExtractionToolDigest(toolPath, tool)
 		if timing != nil {
 			timing.source.endNow()
 			timing.cache.begin()
 		}
 		var observation subtitleCacheObservation
-		data, observation, err = s.subtitleExtractions.read(ctx, key, tool, wait, load)
+		data, observation, err = s.subtitleExtractions.readBundle(ctx, key, tool, toolDigest, wait, load)
 		if timing != nil {
 			timing.cache.endNow()
 			timing.noteCache(observation, err)
@@ -194,6 +192,9 @@ func (s *Server) readSubtitleContentFor(ctx context.Context, principal identity.
 	} else if !startExtraction {
 		err = errors.Join(errSubtitlePreparing, file.Close())
 	} else {
+		if native != "ass" && format != "" {
+			native = string(format)
+		}
 		var inline *subtitleExtractionTiming
 		if timing != nil {
 			timing.source.endNow()

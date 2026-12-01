@@ -245,6 +245,10 @@ worker takes the entry, or at settlement if it never runs. Optional phases are:
 | `publish_ms` | Cache settlement, including acquisition of the cache lock and copying the complete document on success |
 
 `subtitle_outcome=ready` means the complete document was published.
+`subtitle_tracks` reports how many validated embedded text tracks were published
+by that single scan (omitted when zero); `subtitle_fallback_single=true` marks
+an attempt that fell back from multi-track extraction to isolating only the
+requested track.
 `backoff` is a retained extraction failure; `failed`, `expired`, `cancelled`,
 `source_retired`, and `shutdown` describe other ways the attempt ended.
 `retirement_unknown` does not establish that the process exited;
@@ -258,11 +262,13 @@ Do not infer event ordering from the order of lines on disk.
 
 The `request.completed` fields describe a separate HTTP clock:
 
-- `subtitle_lookup` is `queued`, `joined`, `hit`, `backoff`, `not_admitted`, or
-  `inline`. A rejected admission or mismatched entry has no attempt ID. HEAD
-  does not add these fields. An unwitnessed tool alias runs inline: it can carry
-  the read and process phases above, but has no background attempt, cache wait,
-  or cache-readiness timestamp.
+- `subtitle_lookup` is `queued`, `joined`, `hit`, `disk_hit`, `backoff`,
+  `not_admitted`, or `inline`. `disk_hit` means the track was verified and
+  served from the optional durable on-disk subtitle cache without starting a
+  background extraction. A rejected admission or mismatched entry has no attempt
+  ID. HEAD does not add these fields. An unwitnessed tool alias runs inline: it
+  can carry the read and process phases above, but has no background attempt,
+  cache wait, or cache-readiness timestamp.
 - `subtitle_read` is `ready`, `preparing`, `busy`, `cancelled`, or `failed`.
   Only a request that actually retrieves published cache bytes gets a readiness
   field: `subtitle_ready_before_ms` is the time between publication and the

@@ -49,22 +49,29 @@ func ExtractBackgroundSubtitle(ctx context.Context, executable string, input *os
 	return extractTextSubtitle(WithBackgroundProcess(ctx), executable, input, stream, format, BackgroundSubtitleExtractionTimeout)
 }
 
-func extractTextSubtitle(ctx context.Context, executable string, input *os.File, stream Stream, format string, timeout time.Duration) ([]byte, error) {
+func subtitleCodecAndMuxer(stream Stream, format string) (codec, muxer string, ok bool) {
 	if stream.CodecType != "subtitle" || stream.IsExternal || SubtitleExtractFormat(stream.Codec) == "" {
-		return nil, ErrSubtitleExtraction
+		return "", "", false
 	}
-	codec, muxer := "", ""
 	switch format {
 	case "srt":
-		codec, muxer = "srt", "srt"
+		return "srt", "srt", true
 	case "vtt":
-		codec, muxer = "webvtt", "webvtt"
+		return "webvtt", "webvtt", true
 	case "ass", "ssa":
-		codec, muxer = "ass", "ass"
-		if stream.Codec == "ass" || stream.Codec == "ssa" {
+		codec = "ass"
+		if strings.EqualFold(stream.Codec, "ass") || strings.EqualFold(stream.Codec, "ssa") {
 			codec = "copy"
 		}
+		return codec, "ass", true
 	default:
+		return "", "", false
+	}
+}
+
+func extractTextSubtitle(ctx context.Context, executable string, input *os.File, stream Stream, format string, timeout time.Duration) ([]byte, error) {
+	codec, muxer, ok := subtitleCodecAndMuxer(stream, format)
+	if !ok {
 		return nil, ErrSubtitleExtraction
 	}
 	args := []string{"-hide_banner", "-nostdin", "-v", "error", "-threads", "1",

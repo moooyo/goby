@@ -1,0 +1,657 @@
+package server
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/moooyo/goby/internal/library"
+	"github.com/moooyo/goby/internal/media"
+)
+
+const (
+	subtitleBundleMagic             = "GOBYSUB1"
+	subtitleBundleHeaderLen         = 12 // 8-byte magic + 4-byte uint32 manifest length
+	subtitleBundleVersion           = 1
+	subtitleBundleMaxManifestBytes  = 64 << 10
+	subtitleBundleMaxFileBytes      = int64(media.MaxMultiTrackSubtitleExtractionTotalBytes) + subtitleBundleMaxManifestBytes + subtitleBundleHeaderLen
+	subtitleBundleSuffix            = ".goby-sub-bundle"
+	subtitleBundleTmpPrefix         = ".tmp-"
+	subtitleDiskCacheMaxEntries     = 4096
+	subtitleDiskCacheTouchInterval  = 5 * time.Minute
+	subtitleToolDigestMaxExecutable = 256 << 20
+)
+
+var subtitleBundleNamePattern = regexp.MustCompile(`^[0-9a-f]{64}\.goby-sub-bundle$`)
+
+type subtitleDiskTrack struct {
+	Index  int
+	Codec  string
+	Format string
+	Data   []byte
+}
+
+type subtitleBundleManifest struct {
+	Version int                         `json:"version"`
+	Key     string                      `json:"key"`
+	Item    string                      `json:"item"`
+	Source  string                      `json:"source"`
+	Tracks  []subtitleBundleTrackRecord `json:"tracks"`
+}
+
+type subtitleBundleTrackRecord struct {
+	Index  int    `json:"index"`
+	Codec  string `json:"codec"`
+	Format string `json:"format"`
+	Offset int64  `json:"offset"`
+	Length int64  `json:"length"`
+	SHA256 string `json:"sha256"`
+}
+
+type subtitleDiskEntryMeta struct {
+	key     string
+	item    string
+	source  string
+	size    int64
+	used    time.Time
+	touched time.Time
+}
+
+// subtitleDiskCache stores validated, self-verifying embedded subtitle bundles
+// under a private os.Root directory. Authorization and source-version checks
+// always remain the caller's responsibility; corrupt or unreadable cache files
+// are removed and transparently fall back to live extraction.
+type subtitleDiskCache struct {
+	mu         sync.Mutex
+	root       *os.Root
+	dir        string
+	maxBytes   int64
+	maxEntries int
+	totalBytes int64
+	closed     bool
+	entries    map[string]*subtitleDiskEntryMeta
+	bySource   map[string]map[string]struct{}
+}
+
+type subtitleToolDigestEntry struct {
+	info   os.FileInfo
+	digest string
+}
+
+var subtitleToolDigestCache struct {
+	mu      sync.Mutex
+	entries map[string]subtitleToolDigestEntry
+}
+
+func subtitleExtractionToolDigest(path string, info os.FileInfo) (string, bool) {
+	if path == "" || info == nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > subtitleToolDigestMaxExecutable {
+		return "", false
+	}
+	subtitleToolDigestCache.mu.Lock()
+	if cached, ok := subtitleToolDigestCache.entries[path]; ok && sameSubtitleExtractionTool(cached.info, info) {
+		subtitleToolDigestCache.mu.Unlock()
+		return cached.digest, true
+	}
+	subtitleToolDigestCache.mu.Unlock()
+
+	file, err := os.Open(path)
+	if err != nil {
+		return "", false
+	}
+	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil || !sameSubtitleExtractionTool(opened, info) {
+		return "", false
+	}
+	hasher := sha256.New()
+	n, err := io.Copy(hasher, io.LimitReader(file, subtitleToolDigestMaxExecutable+1))
+	if err != nil || n != opened.Size() {
+		return "", false
+	}
+	after, err := file.Stat()
+	if err != nil || !sameSubtitleExtractionTool(after, info) {
+		return "", false
+	}
+	digest := hex.EncodeToString(hasher.Sum(nil))
+	subtitleToolDigestCache.mu.Lock()
+	if subtitleToolDigestCache.entries == nil {
+		subtitleToolDigestCache.entries = make(map[string]subtitleToolDigestEntry)
+	}
+	subtitleToolDigestCache.entries[path] = subtitleToolDigestEntry{info: after, digest: digest}
+	subtitleToolDigestCache.mu.Unlock()
+	return digest, true
+}
+
+func subtitleDiskKey(item, source string, version library.MediaSourceReadVersion, toolDigest string) string {
+	token := version.CacheToken()
+	if item == "" || source == "" || token == "" || toolDigest == "" {
+		return ""
+	}
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "sub-bundle-v1\x00%d:%s\x00%d:%s\x00%s\x00%s",
+		len(item), item, len(source), source, token, toolDigest)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func subtitleDiskSourceKey(item, source string) string {
+	return item + "\x00" + source
+}
+
+func openSubtitleDiskCache(dir string, maxBytes int64, maxEntries int) (*subtitleDiskCache, error) {
+	if dir == "" {
+		return nil, nil
+	}
+	if maxBytes <= 0 {
+		return nil, errors.New("subtitle disk cache max bytes must be positive")
+	}
+	if maxEntries <= 0 {
+		maxEntries = subtitleDiskCacheMaxEntries
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return nil, errors.New("subtitle disk cache directory must be a real directory")
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	c := &subtitleDiskCache{
+		root:       root,
+		dir:        dir,
+		maxBytes:   maxBytes,
+		maxEntries: maxEntries,
+		entries:    make(map[string]*subtitleDiskEntryMeta),
+		bySource:   make(map[string]map[string]struct{}),
+	}
+	if err := c.scanStartup(); err != nil {
+		_ = root.Close()
+		return nil, err
+	}
+	return c, nil
+}
+
+func (c *subtitleDiskCache) scanStartup() error {
+	dirFile, err := c.root.Open(".")
+	if err != nil {
+		return err
+	}
+	defer dirFile.Close()
+	dirEntries, err := dirFile.ReadDir(-1)
+	if err != nil {
+		return err
+	}
+	for _, de := range dirEntries {
+		name := de.Name()
+		if strings.HasPrefix(name, subtitleBundleTmpPrefix) {
+			_ = c.root.Remove(name)
+			continue
+		}
+		if !subtitleBundleNamePattern.MatchString(name) {
+			continue
+		}
+		key := strings.TrimSuffix(name, subtitleBundleSuffix)
+		info, err := c.root.Lstat(name)
+		if err != nil || !info.Mode().IsRegular() || info.Size() <= subtitleBundleHeaderLen || info.Size() > subtitleBundleMaxFileBytes {
+			_ = c.root.Remove(name)
+			continue
+		}
+		manifest, ok := c.readManifestLocked(name, key, info.Size())
+		if !ok {
+			_ = c.root.Remove(name)
+			continue
+		}
+		meta := &subtitleDiskEntryMeta{
+			key:     key,
+			item:    manifest.Item,
+			source:  manifest.Source,
+			size:    info.Size(),
+			used:    info.ModTime(),
+			touched: info.ModTime(),
+		}
+		c.addMetaLocked(meta)
+	}
+	c.evictLocked()
+	return nil
+}
+
+func (c *subtitleDiskCache) readManifestLocked(name, expectedKey string, fileSize int64) (subtitleBundleManifest, bool) {
+	file, err := c.root.Open(name)
+	if err != nil {
+		return subtitleBundleManifest{}, false
+	}
+	defer file.Close()
+	var header [subtitleBundleHeaderLen]byte
+	if _, err := io.ReadFull(file, header[:]); err != nil {
+		return subtitleBundleManifest{}, false
+	}
+	if string(header[:8]) != subtitleBundleMagic {
+		return subtitleBundleManifest{}, false
+	}
+	manifestLen := binary.BigEndian.Uint32(header[8:12])
+	if manifestLen == 0 || int64(manifestLen) > subtitleBundleMaxManifestBytes || int64(subtitleBundleHeaderLen)+int64(manifestLen) > fileSize {
+		return subtitleBundleManifest{}, false
+	}
+	raw := make([]byte, manifestLen)
+	if _, err := io.ReadFull(file, raw); err != nil {
+		return subtitleBundleManifest{}, false
+	}
+	var manifest subtitleBundleManifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		return subtitleBundleManifest{}, false
+	}
+	if manifest.Version != subtitleBundleVersion || manifest.Key != expectedKey || len(manifest.Tracks) == 0 {
+		return subtitleBundleManifest{}, false
+	}
+	payloadLen := fileSize - int64(subtitleBundleHeaderLen) - int64(manifestLen)
+	for _, tr := range manifest.Tracks {
+		if tr.Index < 0 || tr.Index > 4095 || tr.Length <= 0 || tr.Length > int64(media.MaxSubtitleExtractionBytes) ||
+			tr.Offset < 0 || tr.Offset+tr.Length > payloadLen || len(tr.SHA256) != 64 {
+			return subtitleBundleManifest{}, false
+		}
+	}
+	return manifest, true
+}
+
+func (c *subtitleDiskCache) addMetaLocked(meta *subtitleDiskEntryMeta) {
+	if existing, ok := c.entries[meta.key]; ok {
+		c.removeMetaLocked(existing)
+	}
+	c.entries[meta.key] = meta
+	c.totalBytes += meta.size
+	if meta.item != "" && meta.source != "" {
+		sk := subtitleDiskSourceKey(meta.item, meta.source)
+		set := c.bySource[sk]
+		if set == nil {
+			set = make(map[string]struct{})
+			c.bySource[sk] = set
+		}
+		set[meta.key] = struct{}{}
+	}
+}
+
+func (c *subtitleDiskCache) removeMetaLocked(meta *subtitleDiskEntryMeta) {
+	delete(c.entries, meta.key)
+	c.totalBytes -= meta.size
+	if c.totalBytes < 0 {
+		c.totalBytes = 0
+	}
+	if meta.item != "" && meta.source != "" {
+		sk := subtitleDiskSourceKey(meta.item, meta.source)
+		if set := c.bySource[sk]; set != nil {
+			delete(set, meta.key)
+			if len(set) == 0 {
+				delete(c.bySource, sk)
+			}
+		}
+	}
+}
+
+func (c *subtitleDiskCache) evictLocked() {
+	if c.totalBytes <= c.maxBytes && len(c.entries) <= c.maxEntries {
+		return
+	}
+	list := make([]*subtitleDiskEntryMeta, 0, len(c.entries))
+	for _, m := range c.entries {
+		list = append(list, m)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if !list[i].used.Equal(list[j].used) {
+			return list[i].used.Before(list[j].used)
+		}
+		return list[i].key < list[j].key
+	})
+	for _, m := range list {
+		if c.totalBytes <= c.maxBytes && len(c.entries) <= c.maxEntries {
+			break
+		}
+		_ = c.root.Remove(m.key + subtitleBundleSuffix)
+		c.removeMetaLocked(m)
+	}
+}
+
+// Get loads and verifies one track from a durable subtitle bundle. Any corrupt
+// or truncated bundle is purged so the caller transparently falls back.
+func (c *subtitleDiskCache) Get(key string, index int, codec, format string) ([]byte, bool) {
+	if c == nil || key == "" {
+		return nil, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil, false
+	}
+	meta, ok := c.entries[key]
+	if !ok {
+		return nil, false
+	}
+	name := key + subtitleBundleSuffix
+	data, matched, corrupt := c.readTrackLocked(name, key, index, codec, format)
+	if corrupt {
+		_ = c.root.Remove(name)
+		c.removeMetaLocked(meta)
+		return nil, false
+	}
+	if !matched {
+		return nil, false
+	}
+	now := time.Now()
+	meta.used = now
+	if now.Sub(meta.touched) >= subtitleDiskCacheTouchInterval {
+		if err := c.root.Chtimes(name, now, now); err == nil {
+			meta.touched = now
+		}
+	}
+	return data, true
+}
+
+func (c *subtitleDiskCache) readTrackLocked(name, expectedKey string, index int, codec, format string) (data []byte, matched bool, corrupt bool) {
+	file, err := c.root.Open(name)
+	if err != nil {
+		return nil, false, true
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= subtitleBundleHeaderLen || info.Size() > subtitleBundleMaxFileBytes {
+		return nil, false, true
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, subtitleBundleMaxFileBytes+1))
+	if err != nil || int64(len(raw)) != info.Size() {
+		return nil, false, true
+	}
+	if string(raw[:8]) != subtitleBundleMagic {
+		return nil, false, true
+	}
+	manifestLen := binary.BigEndian.Uint32(raw[8:12])
+	if manifestLen == 0 || int64(manifestLen) > subtitleBundleMaxManifestBytes || int64(subtitleBundleHeaderLen)+int64(manifestLen) > int64(len(raw)) {
+		return nil, false, true
+	}
+	var manifest subtitleBundleManifest
+	if err := json.Unmarshal(raw[subtitleBundleHeaderLen:subtitleBundleHeaderLen+manifestLen], &manifest); err != nil {
+		return nil, false, true
+	}
+	if manifest.Version != subtitleBundleVersion || manifest.Key != expectedKey || len(manifest.Tracks) == 0 {
+		return nil, false, true
+	}
+	payload := raw[subtitleBundleHeaderLen+manifestLen:]
+	for _, tr := range manifest.Tracks {
+		if tr.Offset < 0 || tr.Length <= 0 || tr.Length > int64(media.MaxSubtitleExtractionBytes) || tr.Offset+tr.Length > int64(len(payload)) {
+			return nil, false, true
+		}
+		if tr.Index == index && tr.Codec == codec && tr.Format == format {
+			slice := payload[tr.Offset : tr.Offset+tr.Length]
+			sum := sha256.Sum256(slice)
+			if hex.EncodeToString(sum[:]) != tr.SHA256 {
+				return nil, false, true
+			}
+			out := make([]byte, len(slice))
+			copy(out, slice)
+			return out, true, false
+		}
+	}
+	return nil, false, false
+}
+
+func (c *subtitleDiskCache) readAllTracksLocked(name, expectedKey string) []subtitleDiskTrack {
+	file, err := c.root.Open(name)
+	if err != nil {
+		return nil
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= subtitleBundleHeaderLen || info.Size() > subtitleBundleMaxFileBytes {
+		return nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, subtitleBundleMaxFileBytes+1))
+	if err != nil || int64(len(raw)) != info.Size() || string(raw[:8]) != subtitleBundleMagic {
+		return nil
+	}
+	manifestLen := binary.BigEndian.Uint32(raw[8:12])
+	if manifestLen == 0 || int64(manifestLen) > subtitleBundleMaxManifestBytes || int64(subtitleBundleHeaderLen)+int64(manifestLen) > int64(len(raw)) {
+		return nil
+	}
+	var manifest subtitleBundleManifest
+	if err := json.Unmarshal(raw[subtitleBundleHeaderLen:subtitleBundleHeaderLen+manifestLen], &manifest); err != nil {
+		return nil
+	}
+	if manifest.Version != subtitleBundleVersion || manifest.Key != expectedKey || len(manifest.Tracks) == 0 {
+		return nil
+	}
+	payload := raw[subtitleBundleHeaderLen+manifestLen:]
+	out := make([]subtitleDiskTrack, 0, len(manifest.Tracks))
+	for _, tr := range manifest.Tracks {
+		if tr.Offset < 0 || tr.Length <= 0 || tr.Length > int64(media.MaxSubtitleExtractionBytes) || tr.Offset+tr.Length > int64(len(payload)) {
+			return nil
+		}
+		slice := payload[tr.Offset : tr.Offset+tr.Length]
+		sum := sha256.Sum256(slice)
+		if hex.EncodeToString(sum[:]) != tr.SHA256 {
+			return nil
+		}
+		cp := make([]byte, len(slice))
+		copy(cp, slice)
+		out = append(out, subtitleDiskTrack{Index: tr.Index, Codec: tr.Codec, Format: tr.Format, Data: cp})
+	}
+	return out
+}
+
+// Put atomically writes a validated track bundle to disk and enforces LRU limits.
+// If a valid bundle for the same key already exists on disk (e.g. from single-
+// track fallback or >31-track sources), existing non-overlapping tracks are
+// preserved. Callers may treat disk write failures as best-effort degradation
+// without failing subtitle delivery.
+func (c *subtitleDiskCache) Put(key, item, source string, tracks []subtitleDiskTrack) error {
+	if c == nil || key == "" || len(tracks) == 0 {
+		return nil
+	}
+
+	var rnd [16]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return err
+	}
+	tmpName := subtitleBundleTmpPrefix + hex.EncodeToString(rnd[:])
+	finalName := key + subtitleBundleSuffix
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return errors.New("subtitle disk cache closed")
+	}
+
+	merged := make([]subtitleDiskTrack, 0, len(tracks))
+	seen := make(map[string]struct{}, len(tracks))
+	trackID := func(tr subtitleDiskTrack) string {
+		return fmt.Sprintf("%d\x00%s\x00%s", tr.Index, tr.Codec, tr.Format)
+	}
+	for _, tr := range tracks {
+		id := trackID(tr)
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		merged = append(merged, tr)
+	}
+	if _, exists := c.entries[key]; exists {
+		for _, prev := range c.readAllTracksLocked(finalName, key) {
+			id := trackID(prev)
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			merged = append(merged, prev)
+		}
+	}
+
+	manifest := subtitleBundleManifest{
+		Version: subtitleBundleVersion,
+		Key:     key,
+		Item:    item,
+		Source:  source,
+		Tracks:  make([]subtitleBundleTrackRecord, 0, len(merged)),
+	}
+	var totalPayload int64
+	for _, tr := range merged {
+		if tr.Index < 0 || tr.Index > 4095 || len(tr.Data) == 0 || len(tr.Data) > media.MaxSubtitleExtractionBytes {
+			return errors.New("invalid subtitle track for disk bundle")
+		}
+		sum := sha256.Sum256(tr.Data)
+		manifest.Tracks = append(manifest.Tracks, subtitleBundleTrackRecord{
+			Index:  tr.Index,
+			Codec:  tr.Codec,
+			Format: tr.Format,
+			Offset: totalPayload,
+			Length: int64(len(tr.Data)),
+			SHA256: hex.EncodeToString(sum[:]),
+		})
+		totalPayload += int64(len(tr.Data))
+	}
+	manifestBytes, err := json.Marshal(manifest)
+	if err != nil {
+		return err
+	}
+	if len(manifestBytes) > subtitleBundleMaxManifestBytes {
+		return errors.New("subtitle bundle manifest exceeds limit")
+	}
+	fileSize := int64(subtitleBundleHeaderLen) + int64(len(manifestBytes)) + totalPayload
+	if fileSize > subtitleBundleMaxFileBytes || fileSize > c.maxBytes {
+		return errors.New("subtitle bundle exceeds disk cache limit")
+	}
+
+	tmpFile, err := c.root.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	writeAll := func() error {
+		var header [subtitleBundleHeaderLen]byte
+		copy(header[:8], subtitleBundleMagic)
+		binary.BigEndian.PutUint32(header[8:12], uint32(len(manifestBytes)))
+		if _, err := tmpFile.Write(header[:]); err != nil {
+			return err
+		}
+		if _, err := tmpFile.Write(manifestBytes); err != nil {
+			return err
+		}
+		for _, tr := range merged {
+			if _, err := tmpFile.Write(tr.Data); err != nil {
+				return err
+			}
+		}
+		if err := tmpFile.Sync(); err != nil {
+			return err
+		}
+		return tmpFile.Close()
+	}
+	if err := writeAll(); err != nil {
+		_ = tmpFile.Close()
+		_ = c.root.Remove(tmpName)
+		return err
+	}
+	if err := c.root.Rename(tmpName, finalName); err != nil {
+		_ = c.root.Remove(tmpName)
+		return err
+	}
+	if dirFile, err := c.root.Open("."); err == nil {
+		_ = dirFile.Sync()
+		_ = dirFile.Close()
+	}
+	now := time.Now()
+	c.addMetaLocked(&subtitleDiskEntryMeta{
+		key:     key,
+		item:    item,
+		source:  source,
+		size:    fileSize,
+		used:    now,
+		touched: now,
+	})
+	c.evictLocked()
+	return nil
+}
+
+// Remove deletes one durable bundle entry from disk and the in-memory index.
+func (c *subtitleDiskCache) Remove(key string) {
+	if c == nil || key == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return
+	}
+	_ = c.root.Remove(key + subtitleBundleSuffix)
+	if meta := c.entries[key]; meta != nil {
+		c.removeMetaLocked(meta)
+	}
+}
+
+// RetireSource removes all durable bundles associated with an invalidated media source.
+func (c *subtitleDiskCache) RetireSource(item, source string) {
+	if c == nil || item == "" || source == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return
+	}
+	sk := subtitleDiskSourceKey(item, source)
+	keys := c.bySource[sk]
+	if len(keys) == 0 {
+		return
+	}
+	toRemove := make([]string, 0, len(keys))
+	for k := range keys {
+		toRemove = append(toRemove, k)
+	}
+	for _, k := range toRemove {
+		_ = c.root.Remove(k + subtitleBundleSuffix)
+		if meta := c.entries[k]; meta != nil {
+			c.removeMetaLocked(meta)
+		}
+	}
+}
+
+func (c *subtitleDiskCache) Close() error {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil
+	}
+	c.closed = true
+	root := c.root
+	c.mu.Unlock()
+	if root != nil {
+		return root.Close()
+	}
+	return nil
+}
+
+func (c *subtitleDiskCache) stats() (entries int, totalBytes int64) {
+	if c == nil {
+		return 0, 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.entries), c.totalBytes
+}

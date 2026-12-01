@@ -33,6 +33,7 @@ type Config struct {
 	APIKeyMasterKeyFile   string
 	Transcoding           TranscodingConfig
 	Timeshift             TimeshiftConfig
+	SubtitleCache         SubtitleCacheConfig
 	MediaDiagnostics      MediaDiagnosticsConfig
 	MediaOperations       MediaOperationsConfig
 	MediaAnalysis         MediaAnalysisConfig
@@ -95,6 +96,10 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	c.Timeshift, err = loadTimeshift()
+	if err != nil {
+		return Config{}, err
+	}
+	c.SubtitleCache, err = loadSubtitleCache()
 	if err != nil {
 		return Config{}, err
 	}
@@ -209,7 +214,10 @@ func (c Config) Validate() error {
 	if err := c.Transcoding.Validate(); err != nil {
 		return err
 	}
-	return c.validateTimeshift()
+	if err := c.validateTimeshift(); err != nil {
+		return err
+	}
+	return c.validateSubtitleCache()
 }
 
 func env(name, fallback string) string {

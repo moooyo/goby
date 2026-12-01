@@ -179,7 +179,15 @@ func New(ctx context.Context, cfg config.Config, db *pgxpool.Pool, users *identi
 		_ = catalog.Close(ctx)
 		return nil, err
 	}
-	app.subtitleExtractions = newSubtitleExtractionCache(app.observeSubtitlePreparation)
+	var subtitleDisk *subtitleDiskCache
+	if cfg.SubtitleCache.Directory != "" {
+		subtitleDisk, err = openSubtitleDiskCache(cfg.SubtitleCache.Directory, cfg.SubtitleCache.ResolvedMaxBytes(), subtitleDiskCacheMaxEntries)
+		if err != nil {
+			_ = app.Close(context.Background())
+			return nil, err
+		}
+	}
+	app.subtitleExtractions = newSubtitleExtractionCacheWithDisk(app.observeSubtitlePreparation, subtitleDisk)
 	app.notifier = newUserDataNotifier(catalog, hub)
 	app.catalogNotifier = newLibraryNotifier(catalog, hub)
 	app.serverPolicy, err = settings.NewServerPolicy(ctx, app.library)

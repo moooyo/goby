@@ -85,6 +85,8 @@ type subtitlePreparationSettlement struct {
 	id, outcome      string
 	queued, dequeued time.Time
 	publishing, at   time.Time
+	tracks           int
+	fallbackSingle   bool
 	timing           subtitleExtractionTiming
 }
 
@@ -92,9 +94,15 @@ func (s *Server) observeSubtitlePreparation(record subtitlePreparationSettlement
 	if s.diagnostics == nil {
 		return
 	}
-	attrs := make([]slog.Attr, 0, 15)
+	attrs := make([]slog.Attr, 0, 17)
 	attrs = append(attrs, slog.String("request_id", record.id), slog.String("subtitle_outcome", record.outcome),
 		slog.Int64("duration_ms", record.at.Sub(record.queued).Milliseconds()))
+	if record.tracks > 0 {
+		attrs = append(attrs, slog.Int("subtitle_tracks", record.tracks))
+	}
+	if record.fallbackSingle {
+		attrs = append(attrs, slog.Bool("subtitle_fallback_single", true))
+	}
 	queueEnd := record.dequeued
 	if queueEnd.IsZero() {
 		queueEnd = record.at
