@@ -397,7 +397,7 @@ func (state *scanState) prepareBatchMediaItem(entry readyProbeWork) (*preparedBa
 					if !state.task.job.ForceProbe && state.store.defersLocalMetadata(state.library, state.task.job) {
 						deferEmbeddedArtwork = true
 					}
-				} else if probe.ProbeVersion >= media.CurrentProbeVersion {
+				} else if probe.ProbeVersion >= media.CurrentProbeVersion && state.store.defersLocalMetadata(state.library, state.task.job) {
 					inlineAbsentEmbedded = true
 				}
 			}

@@ -142,7 +142,7 @@ func TestHTTPAdminScanRejectsUnauthorizedAndInvalidRequestsWithoutQueuing(t *tes
 		{name: "null root", body: `null`, contentType: "application/json", status: http.StatusBadRequest},
 		{name: "trailing object", body: `{"ForceProbe":true}{}`, contentType: "application/json", status: http.StatusBadRequest},
 		{name: "invalid UTF-8", body: "{\"ForceProbe\":true,\"\xff\":false}", contentType: "application/json", status: http.StatusBadRequest},
-		{name: "oversized body", body: `{}` + strings.Repeat(" ", 4095), contentType: "application/json", status: http.StatusBadRequest},
+		{name: "oversized body", body: `{}` + strings.Repeat(" ", maxAdminScanBodyBytes), contentType: "application/json", status: http.StatusBadRequest},
 		{name: "missing MIME", body: `{"ForceProbe":true}`, status: http.StatusUnsupportedMediaType},
 		{name: "wrong MIME", body: `{"ForceProbe":true}`, contentType: "text/plain", status: http.StatusUnsupportedMediaType},
 	} {

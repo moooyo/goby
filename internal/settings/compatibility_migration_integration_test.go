@@ -28,7 +28,10 @@ func compatibilityMigrationSnapshot(t *testing.T, ctx context.Context, pool *pgx
 		projection += " - 'music_source' - 'online_source' - 'online_type' - 'online_base' - 'automatic_sort_name_explicit'"
 	}
 	if table == "task_run_children" {
-		projection += " - 'executor_token' - 'analysis_scope_key'"
+		projection += " - 'executor_token' - 'analysis_scope_key' - 'seek_not_before' - 'seek_publish_retries'"
+	}
+	if table == "scan_jobs" {
+		projection += " - 'target_paths'"
 	}
 	if table == "task_runs" {
 		projection += " - 'analysis_input' - 'analysis_config_fingerprint' - 'actor_application_key_id' - 'actor_client_session_id' - 'actor_peer_ip'"
@@ -386,7 +389,8 @@ func TestConfigurationCompatibilityMigrationPreservesEverySchema20Field(t *testi
 				"item_credits_state", "background_preview_settings", "item_background_preview_settings", "background_preview_queue", "background_preview_requests",
 				"audio_waveform_queue", "audio_waveform_requests", "analysis_credits_detections", "analysis_credits_detection_sources",
 				"subtitle_timeline_queue", "subtitle_timeline_requests", "item_bitmap_subtitles", "local_metadata_ingest", "video_seek_ingest",
-				"dolby_vision_verifications", "local_nfo_recovery_sources", "local_nfo_recovery_work")
+				"dolby_vision_verifications", "local_nfo_recovery_sources", "local_nfo_recovery_work",
+				"scan_pending_targets", "audio_timing_ingest")
 			currentTables = append(currentTables, strings.Fields(compatibilityMigrationAdministratorTables)...)
 			sort.Strings(currentTables)
 			var migratedSettings, migratedHistory, migratedAnalysisSettings string

@@ -59,11 +59,16 @@ type prefetchedFile struct {
 	probeVersion             int
 	fileChangeTimeNs         int64
 	musicMetadataVersion     int
+	embeddedTitle            string
+	embeddedTrack            int
+	embeddedDisc             int
 	audioDurationExact       bool
 	audioDurationReason      string
-	hasVideoSeekOrQueued     bool
+	hasVideoSeekIndexes      bool
+	hasVideoSeekQueued       bool
 	hasAttachedPicture       bool
 	hasDolbyVision           bool
+	hasEmbeddedArtRow        bool
 	hasCachedEmbeddedArt     bool
 	autoName                 string
 	autoSortName             string
@@ -133,15 +138,24 @@ func (state *scanState) prefetchDirectoryCatalog(parentID string, hasSubdirs, ha
 	}
 	if hasMedia {
 		rows, err := state.store.pool.Query(state.task.ctx, `SELECT i.id, i.relative_path, i.file_identity, i.file_size, i.modified_at,
-			i.path, i.type, i.index_number, i.parent_index_number,
+			i.path, i.type,
+			CASE WHEN i.type IN ('Episode', 'Audio') AND ms.automatic IS NOT NULL
+				THEN COALESCE((ms.automatic->>'IndexNumber')::integer, 0)
+				ELSE i.index_number END,
+			CASE WHEN i.type IN ('Episode', 'Audio') AND ms.automatic IS NOT NULL
+				THEN COALESCE((ms.automatic->>'ParentIndexNumber')::integer, 0)
+				ELSE i.parent_index_number END,
 			i.local_metadata_hash, i.local_metadata_path, i.local_metadata IS NOT NULL,
 			COALESCE((i.media->>'ProbeVersion')::integer, 0),
 			COALESCE((i.media->>'FileChangeTimeNs')::bigint, 0),
 			COALESCE(CASE WHEN jsonb_typeof(i.media->'EmbeddedMusic') = 'object' THEN (i.media->'EmbeddedMusic'->>'Version')::integer END, 0),
+			COALESCE(CASE WHEN jsonb_typeof(i.media->'EmbeddedMusic') = 'object' THEN i.media->'EmbeddedMusic'->>'Title' END, ''),
+			COALESCE(CASE WHEN jsonb_typeof(i.media->'EmbeddedMusic') = 'object' THEN (i.media->'EmbeddedMusic'->>'TrackNumber')::integer END, 0),
+			COALESCE(CASE WHEN jsonb_typeof(i.media->'EmbeddedMusic') = 'object' THEN (i.media->'EmbeddedMusic'->>'DiscNumber')::integer END, 0),
 			COALESCE((i.media->>'AudioDurationExact')::boolean, false),
 			COALESCE(i.media->>'AudioDurationReason', ''),
-			(COALESCE(i.media->'VideoSeekIndexes', 'null'::jsonb) NOT IN ('null'::jsonb, '[]'::jsonb)
-				OR EXISTS(SELECT 1 FROM video_seek_ingest vs WHERE vs.item_id = i.id AND vs.index_version = $4)),
+			COALESCE(i.media->'VideoSeekIndexes', 'null'::jsonb) NOT IN ('null'::jsonb, '[]'::jsonb),
+			EXISTS(SELECT 1 FROM video_seek_ingest vs WHERE vs.item_id = i.id AND vs.index_version = $4),
 			CASE WHEN jsonb_typeof(i.media->'Streams') = 'array' THEN
 				EXISTS(SELECT 1 FROM jsonb_array_elements(i.media->'Streams') s
 					WHERE s->>'CodecType' = 'video' AND s->'IsAttachedPicture' = 'true'::jsonb)
@@ -152,8 +166,11 @@ func (state *scanState) prefetchDirectoryCatalog(parentID string, hasSubdirs, ha
 					AND s->'IsAttachedPicture' IS DISTINCT FROM 'true'::jsonb
 					AND jsonb_typeof(s->'DolbyVision') = 'object')
 			ELSE false END,
+			EXISTS(SELECT 1 FROM item_embedded_artwork e WHERE e.item_id = i.id),
 			EXISTS(SELECT 1 FROM item_embedded_artwork e WHERE e.item_id = i.id
-				AND e.extraction_version = $5 AND e.status IN ('ready', 'none')
+				AND e.extraction_version = $5
+				AND e.probe_version = COALESCE((i.media->>'ProbeVersion')::integer, 0)
+				AND e.status IN ('ready', 'none')
 				AND e.source_revision = `+embeddedArtworkSourceRevisionSQL+`),
 			COALESCE(ms.automatic->>'Name', i.name),
 			COALESCE(ms.automatic->>'SortName', i.sort_name),
@@ -186,8 +203,9 @@ func (state *scanState) prefetchDirectoryCatalog(parentID string, hasSubdirs, ha
 					&f.path, &f.itemType, &f.indexNumber, &f.parentIndexNumber,
 					&f.localHash, &f.localPath, &f.hasLocalNFO,
 					&f.probeVersion, &f.fileChangeTimeNs, &f.musicMetadataVersion,
-					&f.audioDurationExact, &f.audioDurationReason, &f.hasVideoSeekOrQueued,
-					&f.hasAttachedPicture, &f.hasDolbyVision, &f.hasCachedEmbeddedArt,
+					&f.embeddedTitle, &f.embeddedTrack, &f.embeddedDisc,
+					&f.audioDurationExact, &f.audioDurationReason, &f.hasVideoSeekIndexes, &f.hasVideoSeekQueued,
+					&f.hasAttachedPicture, &f.hasDolbyVision, &f.hasEmbeddedArtRow, &f.hasCachedEmbeddedArt,
 					&f.autoName, &f.autoSortName, &f.autoOverview, &f.sortExplicit, &f.expectedSortName,
 					&f.hasLocalImages, &f.pendingNFO, &f.pendingImages, &f.hasActiveSubtitles, &f.hasActiveBitmapSubtitles); scanErr != nil {
 					overflow = true
@@ -379,12 +397,13 @@ func (state *scanState) matchWarmPrefetchedFile(path, kind string, current hiera
 				return storedFile{}, nil, false
 			}
 		}
-		if fp.hasAttachedPicture || (!fp.audioDurationExact && fp.audioDurationReason == "deferred" && state.store.deferAudioTiming) {
+		if fp.hasEmbeddedArtRow && !fp.hasCachedEmbeddedArt {
 			return storedFile{}, nil, false
 		}
 		options := EffectiveLibraryOptions(state.library)
 		if options.EnableLocalImages && options.EnableEmbeddedArtwork {
-			if _, enabled := state.store.prober.(embeddedArtworkExtractor); enabled && !fp.hasCachedEmbeddedArt {
+			if _, enabled := state.store.prober.(embeddedArtworkExtractor); enabled &&
+				!state.store.defersLocalMetadata(state.library, state.task.job) {
 				return storedFile{}, nil, false
 			}
 		}
@@ -404,7 +423,17 @@ func (state *scanState) matchWarmPrefetchedFile(path, kind string, current hiera
 			indexNumber, _ = strconv.Atoi(matches[1])
 			name = matches[2]
 		}
-		// Audio tracks with embedded title tags differ from filename; require exact match.
+		if fp.musicMetadataVersion == media.CurrentMusicMetadataVersion {
+			if fp.embeddedTitle != "" {
+				name = fp.embeddedTitle
+			}
+			if fp.embeddedTrack > 0 {
+				indexNumber = fp.embeddedTrack
+			}
+			if fp.embeddedDisc > 0 {
+				parentIndex = fp.embeddedDisc
+			}
+		}
 	} else {
 		matches := episodePattern.FindStringSubmatch(strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)))
 		if state.library.CollectionType == "tvshows" || (state.library.CollectionType == "mixed" && len(matches) != 0) {
@@ -427,7 +456,7 @@ func (state *scanState) matchWarmPrefetchedFile(path, kind string, current hiera
 		}
 	}
 	if state.store.deferVideoSeek && scanIngestVideoLibrary(state.library) &&
-		(itemType == "Movie" || itemType == "Episode") && !fp.hasVideoSeekOrQueued {
+		(itemType == "Movie" || itemType == "Episode") && !fp.hasVideoSeekIndexes && !fp.hasVideoSeekQueued {
 		return storedFile{}, nil, false
 	}
 	fullPath := filepath.Join(state.root.path, path)
@@ -583,9 +612,17 @@ func (state *scanState) publishWarmPrefetchedFile(path, kind string, current hie
 	if provedAbsentNFO {
 		deferred.nfo = false
 	}
-	if deferred.images && !fp.pendingImages && !fp.hasLocalImages && knownNoDiskImages {
+	options := EffectiveLibraryOptions(state.library)
+	_, extractorEnabled := state.store.prober.(embeddedArtworkExtractor)
+	needsDeferredEmbeddedArt := itemType == "Audio" && fp.hasAttachedPicture && !fp.hasCachedEmbeddedArt &&
+		extractorEnabled && options.EnableLocalImages && options.EnableEmbeddedArtwork
+	if deferred.images && !fp.pendingImages && !fp.hasLocalImages && knownNoDiskImages && !needsDeferredEmbeddedArt {
 		deferred.images = false
 	}
+	seek := state.store.deferVideoSeek && scanIngestVideoLibrary(state.library) &&
+		(itemType == "Movie" || itemType == "Episode") && !fp.hasVideoSeekIndexes
+	audioTiming := itemType == "Audio" && state.store.deferAudioTiming &&
+		!fp.audioDurationExact && fp.audioDurationReason == "deferred"
 	// If disk or catalog has active subtitles, fall back to full path which holds
 	// the complete decoded probe needed by scanSubtitles.
 	if !knownNoDiskSubtitles || fp.hasActiveSubtitles || fp.hasActiveBitmapSubtitles {
@@ -594,9 +631,9 @@ func (state *scanState) publishWarmPrefetchedFile(path, kind string, current hie
 	if nfoKind == "" {
 		nfoProof = nil
 	}
-	if deferred.needed() || nfoProof != nil {
+	if deferred.needed() || nfoProof != nil || seek || audioTiming {
 		noopPair := func(pgx.Tx) error { return nil }
-		if err := state.queueCachedIngestWork(input.stored, path, input.primary, deferred, false, false, nil, nfoProof, noopPair); err != nil {
+		if err := state.queueCachedIngestWork(input.stored, path, input.primary, deferred, seek, audioTiming, nil, nfoProof, noopPair); err != nil {
 			if scanProbeSourceChangedOnly(err) || scanPublicationErrorOnly(err, errScannedNFOChanged) || sidecarAdmissionRetryable(err) {
 				return false, nil
 			}

@@ -829,8 +829,18 @@ func (state *scanState) publishScannedMediaAttempt(path, kind string, current hi
 			indexNumber, _ = strconv.Atoi(matches[1])
 			name = matches[2]
 		}
-		if probe.EmbeddedMusic != nil && probe.EmbeddedMusic.Version == media.CurrentMusicMetadataVersion && probe.EmbeddedMusic.Title != "" {
-			name = probe.EmbeddedMusic.Title
+		if probe.EmbeddedMusic != nil && probe.EmbeddedMusic.Version == media.CurrentMusicMetadataVersion {
+			if probe.EmbeddedMusic.Title != "" {
+				name = probe.EmbeddedMusic.Title
+			}
+			if validTrackMusic(*probe.EmbeddedMusic) {
+				if probe.EmbeddedMusic.TrackNumber > 0 {
+					indexNumber = probe.EmbeddedMusic.TrackNumber
+				}
+				if probe.EmbeddedMusic.DiscNumber > 0 {
+					parentIndex = probe.EmbeddedMusic.DiscNumber
+				}
+			}
 		}
 	} else {
 		matches := episodePattern.FindStringSubmatch(strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)))
@@ -1074,7 +1084,7 @@ func (state *scanState) publishScannedMediaAttempt(path, kind string, current hi
 	previousIndex, previousParentIndex := stored.indexNumber, stored.parentIndexNumber
 	if stored.automatic != nil {
 		previousName, previousSort, previousOverview = stored.automatic.Name, stored.automatic.SortName, stored.automatic.Overview
-		if stored.itemType == "Episode" {
+		if stored.itemType == "Episode" || stored.itemType == "Audio" {
 			previousIndex, previousParentIndex = 0, 0
 			if stored.automatic.IndexNumber != nil {
 				previousIndex = *stored.automatic.IndexNumber
@@ -1304,7 +1314,7 @@ func (state *scanState) publishScannedMediaAttempt(path, kind string, current hi
 	// owned write transaction after commit.
 	inlineAbsentEmbedded := false
 	if freshInsert && itemType == "Audio" && probe != nil && probe.ProbeVersion >= media.CurrentProbeVersion &&
-		!probeHasAttachedPicture(*probe) && validImageScanPath(path) {
+		!probeHasAttachedPicture(*probe) && state.store.defersLocalMetadata(state.library, state.task.job) && validImageScanPath(path) {
 		options := EffectiveLibraryOptions(state.library)
 		if options.EnableLocalImages && options.EnableEmbeddedArtwork {
 			if _, enabled := state.store.prober.(embeddedArtworkExtractor); enabled {

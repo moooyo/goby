@@ -48,8 +48,8 @@ func TestForceProbeMigrationPreservesHistoryAndDefaultsToOrdinaryScanning(t *tes
 		FROM unnest($1::text[]) AS status`, []string{"Queued", "Running", "Completed", "Failed", "Cancelled", "Interrupted"}); err != nil {
 		t.Fatalf("seed every historical scan status: %v", err)
 	}
-	// Later nullable task ownership is checked independently after migration.
-	const legacyJobs = `SELECT jsonb_agg(to_jsonb(j) - 'force_probe' - 'task_child_id' ORDER BY id)::text FROM scan_jobs j`
+	// Later task ownership and targeted-path columns are checked independently after migration.
+	const legacyJobs = `SELECT jsonb_agg(to_jsonb(j) - 'force_probe' - 'task_child_id' - 'target_paths' ORDER BY id)::text FROM scan_jobs j`
 	var before string
 	if err := pool.QueryRow(ctx, legacyJobs).Scan(&before); err != nil {
 		t.Fatalf("snapshot historical scan jobs: %v", err)
@@ -68,6 +68,10 @@ func TestForceProbeMigrationPreservesHistoryAndDefaultsToOrdinaryScanning(t *tes
 	var taskLinkedScans int
 	if err := pool.QueryRow(ctx, "SELECT count(*) FROM scan_jobs WHERE task_child_id IS NOT NULL").Scan(&taskLinkedScans); err != nil || taskLinkedScans != 0 {
 		t.Fatalf("migration attached historical scans to task children: count=%d error=%v", taskLinkedScans, err)
+	}
+	var targetedScans int
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM scan_jobs WHERE target_paths <> '[]'::jsonb").Scan(&targetedScans); err != nil || targetedScans != 0 {
+		t.Fatalf("migration attached target paths to historical scans: count=%d error=%v", targetedScans, err)
 	}
 	if err := pool.QueryRow(ctx, `SELECT jsonb_agg(to_jsonb(m) ORDER BY version)::text
 		FROM schema_migrations m WHERE version <= 14`).Scan(&oldHistory); err != nil || oldHistory != beforeHistory {

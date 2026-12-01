@@ -1165,3 +1165,177 @@ func TestTVSeasonLookaheadReusesDirectoryListing(t *testing.T) {
 		t.Fatalf("TV lookahead warm rescan failed: %+v", warm)
 	}
 }
+
+type taggedMusicWarmProber struct {
+	picture  media.EmbeddedPicture
+	deferred bool
+}
+
+func (p *taggedMusicWarmProber) CacheVersion() int             { return media.CurrentProbeVersion }
+func (p *taggedMusicWarmProber) MusicMetadataVersion() int     { return media.CurrentMusicMetadataVersion }
+func (p *taggedMusicWarmProber) ProbeFileJoinedContract() bool { return true }
+
+func (p *taggedMusicWarmProber) ProbeFile(_ context.Context, file *os.File) (media.Info, error) {
+	stat, err := file.Stat()
+	if err != nil {
+		return media.Info{}, err
+	}
+	info := media.Info{
+		ProbeVersion:        media.CurrentProbeVersion,
+		FileChangeTimeNs:    media.FileChangeTime(stat),
+		Container:           "flac",
+		DurationTicks:       180 * media.TicksPerSecond,
+		AudioDurationExact:  !p.deferred,
+		AudioDurationReason: "",
+		Size:                stat.Size(),
+		Streams: []media.Stream{
+			{Index: 0, Codec: "flac", CodecType: "audio", Channels: 2, SampleRate: 44100},
+			{Index: p.picture.StreamIndex, Codec: "png", CodecType: "video", IsAttachedPicture: true, Width: p.picture.Width, Height: p.picture.Height},
+		},
+		EmbeddedMusic: &media.MusicMetadata{
+			Version:      media.CurrentMusicMetadataVersion,
+			Title:        "Embedded Tag Title",
+			Album:        "Tagged Warm Album",
+			Artist:       "Tagged Artist",
+			AlbumArtist:  "Tagged Artist",
+			Artists:      []string{"Tagged Artist"},
+			AlbumArtists: []string{"Tagged Artist"},
+			TrackNumber:  1,
+			DiscNumber:   2,
+		},
+	}
+	if p.deferred {
+		info.AudioDurationReason = "deferred"
+	}
+	return info, nil
+}
+
+func (p *taggedMusicWarmProber) ExtractEmbeddedArtwork(_ context.Context, _ *os.File, _ media.Info) (media.EmbeddedArtworkResult, error) {
+	return media.EmbeddedArtworkResult{Version: media.EmbeddedArtworkVersion, Pictures: []media.EmbeddedPicture{p.picture}}, nil
+}
+
+func TestMusicWarmScanTaggedTracksZeroFalseUpdates(t *testing.T) {
+	pic := embeddedArtworkTestPicture(t, 1, "Front", colorNRGBAForFastPath())
+	fullProber := &taggedMusicWarmProber{picture: pic, deferred: false}
+	basicProber := &taggedMusicWarmProber{picture: pic, deferred: true}
+
+	trace := &warmScanPrefetchTrace{}
+	ctx, pool, previous, approved, admin := libraryIntegrationStore(t, fullProber)
+	if err := previous.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cfg := pool.Config()
+	cfg.ConnConfig.Tracer = trace
+	tracedPool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	libraryIntegrationPoolCleanup(t, tracedPool)
+	store, err := New(tracedPool, fullProber, []string{approved},
+		WithDeferredLocalMetadata(),
+		WithDeferredAudioTiming(),
+		WithBasicAudioScanProbe(basicProber),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := store.Close(closeCtx); err != nil {
+			t.Errorf("close tagged music warm store: %v", err)
+		}
+	})
+
+	musicRoot := filepath.Join(approved, "music")
+	var tracks []string
+	// Filename track numbers (02..06) and titles intentionally differ from embedded
+	// TrackNumber=1, DiscNumber=2, and Title="Embedded Tag Title".
+	for i := 2; i <= 6; i++ {
+		tracks = append(tracks, libraryIntegrationFile(t, musicRoot,
+			fmt.Sprintf("Tagged Artist/Tagged Album/%02d Filename Track %d.flac", i, i),
+			fmt.Sprintf("audio:tagged-%d", i)))
+	}
+	lib := libraryIntegrationCreate(t, ctx, store, "Tagged Music Warm", "music", musicRoot)
+	cold := libraryIntegrationScan(t, ctx, store, lib.ID, "Completed")
+	if cold.Error != "" || cold.Added != len(tracks) {
+		t.Fatalf("initial tagged music cold scan failed: %+v", cold)
+	}
+	for _, p := range tracks {
+		item := nfoCatalogItem(t, ctx, store, admin, lib.ID, p)
+		if item.Name != "Embedded Tag Title" || item.IndexNumber != 1 || item.ParentIndexNumber != 2 {
+			t.Fatalf("tagged audio track metadata mismatch after cold scan: %+v", item)
+		}
+	}
+
+	// Warm rescan while audio timing & embedded artwork are still deferred must report
+	// zero false updates and zero per-file stored lookups.
+	trace.mu.Lock()
+	trace.folderInserts, trace.singleFileLookup, trace.metadataSync = 0, 0, 0
+	trace.mu.Unlock()
+	warmDeferred := libraryIntegrationScan(t, ctx, store, lib.ID, "Completed")
+	if warmDeferred.Error != "" || warmDeferred.Scanned != len(tracks) || warmDeferred.Added != 0 || warmDeferred.Updated != 0 {
+		t.Fatalf("warm rescan with deferred timing/artwork reported false updates: %+v", warmDeferred)
+	}
+	trace.mu.Lock()
+	lookups := trace.singleFileLookup
+	trace.mu.Unlock()
+	if lookups != 0 {
+		t.Fatalf("warm rescan with tagged audio fell back to %d single-file lookups", lookups)
+	}
+
+	// Drain background audio timing and local artwork tasks, then re-verify steady-state warm scan.
+	timingChild, timingFence := metadataIngestTestWorker(t, ctx, pool, lib, TaskVideoSeekIngestKey)
+	if err := store.buildIngestedAudioTiming(ctx, timingChild, lib.ID, timingFence, func(ProviderProgress) error { return nil },
+		func(_ context.Context, _ *os.File, info media.Info) (media.Info, error) {
+			info.AudioDurationExact = true
+			info.AudioDurationReason = ""
+			info.Streams[0].AudioTiming = &media.AudioTiming{
+				Exact: true, StartTicks: 0, EndTicks: info.DurationTicks, SampleCount: 44100 * 180, PacketCount: 100,
+			}
+			return info, nil
+		}); err != nil {
+		t.Fatalf("buildIngestedAudioTiming: %v", err)
+	}
+	artChild, artFence := metadataIngestTestWorker(t, ctx, pool, lib, TaskLocalArtworkIngestKey)
+	if err := store.ImportLocalScanArtwork(ctx, artChild, lib.ID, artFence, func(ProviderProgress) error { return nil }); err != nil {
+		t.Fatalf("ImportLocalScanArtwork: %v", err)
+	}
+
+	// Simulate an admin override of IndexNumber on track 0; warm scan must preserve it with Updated=0.
+	firstItem := nfoCatalogItem(t, ctx, store, admin, lib.ID, tracks[0])
+	if _, err := pool.Exec(ctx, `UPDATE items SET index_number = 99 WHERE id = $1`, firstItem.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE item_metadata_state SET overrides = '{"IndexNumber": 99}'::jsonb WHERE item_id = $1`, firstItem.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	trace.mu.Lock()
+	trace.folderInserts, trace.singleFileLookup, trace.metadataSync = 0, 0, 0
+	trace.mu.Unlock()
+	warmSteady := libraryIntegrationScan(t, ctx, store, lib.ID, "Completed")
+	if warmSteady.Error != "" || warmSteady.Scanned != len(tracks) || warmSteady.Added != 0 || warmSteady.Updated != 0 {
+		t.Fatalf("steady-state warm rescan of tagged music failed: %+v", warmSteady)
+	}
+	trace.mu.Lock()
+	lookups = trace.singleFileLookup
+	trace.mu.Unlock()
+	if lookups != 0 {
+		t.Fatalf("steady-state tagged music warm scan fell back to %d single-file lookups", lookups)
+	}
+	afterOverride := nfoCatalogItem(t, ctx, store, admin, lib.ID, tracks[0])
+	if afterOverride.IndexNumber != 99 {
+		t.Fatalf("admin IndexNumber override lost on warm scan: got %d, want 99", afterOverride.IndexNumber)
+	}
+
+	// Modify one track on disk and verify fallback updates only that track.
+	time.Sleep(5 * time.Millisecond)
+	if err := os.WriteFile(tracks[1], []byte("audio:tagged-modified-longer"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	edited := libraryIntegrationScan(t, ctx, store, lib.ID, "Completed")
+	if edited.Error != "" || edited.Scanned != len(tracks) || edited.Added != 0 || edited.Updated != 1 {
+		t.Fatalf("warm rescan after single track edit = %+v, want Updated=1", edited)
+	}
+}
