@@ -150,3 +150,35 @@ func syncScannedMetadata(ctx context.Context, tx pgx.Tx, itemID string, options 
 	}
 	return writeEffectiveMetadata(ctx, tx, itemID, effective, projection, true, projectionChanged || selected.ForceEntities)
 }
+
+// syncFreshOrdinaryNoNFOMetadata reconciles generated sort keys for a newly
+// inserted ordinary non-Audio item with no local NFO metadata. The AFTER INSERT
+// trigger already created item_metadata_state with empty controls, empty online
+// and music sources, and a NULL effective projection; a fresh item also has no
+// prior item_entities or auxiliary roles.
+func syncFreshOrdinaryNoNFOMetadata(ctx context.Context, tx pgx.Tx, itemID, name string) error {
+	var generated string
+	if err := tx.QueryRow(ctx, `WITH generated AS (
+			SELECT goby_generated_sort_name($2, sort_remove_words, false) AS sort_name
+			FROM managed_settings WHERE id = 1
+		), updated_meta AS (
+			UPDATE item_metadata_state ms
+			SET automatic = jsonb_set(ms.automatic, '{SortName}', to_jsonb(generated.sort_name)),
+				automatic_sort_name_explicit = false,
+				revision = ms.revision + CASE WHEN ms.automatic->>'SortName' IS DISTINCT FROM generated.sort_name THEN 1 ELSE 0 END,
+				updated_at = CASE WHEN ms.automatic->>'SortName' IS DISTINCT FROM generated.sort_name THEN clock_timestamp() ELSE ms.updated_at END
+			FROM generated
+			WHERE ms.item_id = $1
+			  AND (ms.automatic->>'SortName' IS DISTINCT FROM generated.sort_name OR ms.automatic_sort_name_explicit)
+		), updated_item AS (
+			UPDATE items i
+			SET sort_name = generated.sort_name,
+				updated_at = clock_timestamp()
+			FROM generated
+			WHERE i.id = $1 AND i.sort_name IS DISTINCT FROM generated.sort_name
+		)
+		SELECT sort_name FROM generated`, itemID, name).Scan(&generated); err != nil {
+		return fmt.Errorf("sync fresh ordinary metadata: %w", err)
+	}
+	return nil
+}

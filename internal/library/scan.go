@@ -1066,82 +1066,123 @@ func (state *scanState) publishScannedMediaAttempt(path, kind string, current hi
 	if state.task.job.TaskChildID != "" {
 		publicationProgress = &relation
 	}
+	freshInsert := stored.id == "" && input.authority != nil && deferred.nfoReuse == nil
 	if input.authority != nil {
-		if err := state.checkScanProbeAuthorityWithRelation(tx, path, input, &relation); err != nil {
+		// Fresh inserts skip the early storage proof because this transaction
+		// unconditionally executes revalidateScanProbeStorageWithNFO before commit.
+		if err := state.checkScanProbeAuthorityWithRelation(tx, path, input, &relation, freshInsert); err != nil {
 			return err
 		}
 	} else if err := state.store.checkScanOperationRootTx(state.task.ctx, tx, state.task, input.primary.row); err != nil {
 		return err
 	}
-	beforeCatalog, err := readScanCatalogItem(state.task.ctx, tx, id)
-	if err != nil {
-		return err
-	}
-	if beforeCatalog.present && beforeCatalog.change.LibraryID != state.library.ID {
-		return fmt.Errorf("%w: scanned item belongs to another library", ErrUnavailable)
-	}
-	if deferred.nfoReuse != nil {
-		if err := deferred.nfoReuse.check(state.task.ctx, tx, input.primary.row); err != nil {
+	var beforeCatalog scanCatalogSnapshot
+	var beforeAuxiliary auxiliaryCatalogSnapshot
+	if !freshInsert {
+		beforeCatalog, err = readScanCatalogItem(state.task.ctx, tx, id)
+		if err != nil {
 			return err
+		}
+		if beforeCatalog.present && beforeCatalog.change.LibraryID != state.library.ID {
+			return fmt.Errorf("%w: scanned item belongs to another library", ErrUnavailable)
+		}
+		if deferred.nfoReuse != nil {
+			if err := deferred.nfoReuse.check(state.task.ctx, tx, input.primary.row); err != nil {
+				return err
+			}
 		}
 	}
 	if err := checkPair(tx); err != nil {
 		return err
 	}
-	beforeAuxiliary, err := readAuxiliaryChildCatalogSnapshot(state.task.ctx, tx, id)
+	if !freshInsert {
+		beforeAuxiliary, err = readAuxiliaryChildCatalogSnapshot(state.task.ctx, tx, id)
+		if err != nil {
+			return err
+		}
+	}
+	if freshInsert {
+		// Plain INSERT proves via the primary key that id was absent before this
+		// write, guaranteeing empty prior catalog, auxiliary, entity, and sidecar state.
+		_, err = tx.Exec(state.task.ctx, `INSERT INTO items
+			(id, library_id, root_id, parent_id, name, sort_name, type, path, relative_path,
+			 index_number, parent_index_number, media, file_identity, file_size, modified_at,
+			 overview, local_metadata, local_metadata_hash, local_metadata_path)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
+			id, state.library.ID, state.root.id,
+			parentID, name, sortName, itemType, fullPath, relative, indexNumber, parentIndex,
+			mediaJSON, fileIdentity(info), info.Size(), catalogModifiedTime(info), overview, localJSON, local.hash, local.path)
+	} else {
+		// Repeating the same facts need not change the item version. A successful
+		// forced probe still repairs associations and publishes accepted progress below.
+		_, err = tx.Exec(state.task.ctx, `INSERT INTO items
+			(id, library_id, root_id, parent_id, name, sort_name, type, path, relative_path,
+			 index_number, parent_index_number, media, file_identity, file_size, modified_at,
+			 overview, local_metadata, local_metadata_hash, local_metadata_path)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+			ON CONFLICT (id) DO UPDATE SET root_id = EXCLUDED.root_id, parent_id = EXCLUDED.parent_id,
+			 name = EXCLUDED.name, sort_name = EXCLUDED.sort_name, type = EXCLUDED.type, path = EXCLUDED.path,
+			 is_folder = false,
+			 relative_path = EXCLUDED.relative_path, index_number = EXCLUDED.index_number,
+			 parent_index_number = EXCLUDED.parent_index_number, media = EXCLUDED.media,
+			 overview = EXCLUDED.overview, local_metadata = EXCLUDED.local_metadata,
+			 local_metadata_hash = EXCLUDED.local_metadata_hash, local_metadata_path = EXCLUDED.local_metadata_path,
+			 file_identity = EXCLUDED.file_identity, file_size = EXCLUDED.file_size,
+			 modified_at = EXCLUDED.modified_at, updated_at = now()
+			WHERE ROW(items.root_id, items.parent_id, items.name, items.sort_name, items.type, items.path,
+				items.is_folder, items.relative_path, items.index_number, items.parent_index_number, items.media,
+				items.overview, items.local_metadata, items.local_metadata_hash, items.local_metadata_path,
+				items.file_identity, items.file_size, items.modified_at)
+			IS DISTINCT FROM ROW(EXCLUDED.root_id, EXCLUDED.parent_id, EXCLUDED.name, EXCLUDED.sort_name,
+				EXCLUDED.type, EXCLUDED.path, false, EXCLUDED.relative_path, EXCLUDED.index_number,
+				EXCLUDED.parent_index_number, EXCLUDED.media, EXCLUDED.overview, EXCLUDED.local_metadata,
+				EXCLUDED.local_metadata_hash, EXCLUDED.local_metadata_path, EXCLUDED.file_identity,
+				EXCLUDED.file_size, EXCLUDED.modified_at)`, id, state.library.ID, state.root.id,
+			parentID, name, sortName, itemType, fullPath, relative, indexNumber, parentIndex,
+			mediaJSON, fileIdentity(info), info.Size(), catalogModifiedTime(info), overview, localJSON, local.hash, local.path)
+	}
 	if err != nil {
 		return err
 	}
-	// Repeating the same facts need not change the item version. A successful
-	// forced probe still repairs associations and publishes accepted progress below.
-	_, err = tx.Exec(state.task.ctx, `INSERT INTO items
-		(id, library_id, root_id, parent_id, name, sort_name, type, path, relative_path,
-		 index_number, parent_index_number, media, file_identity, file_size, modified_at,
-		 overview, local_metadata, local_metadata_hash, local_metadata_path)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
-		ON CONFLICT (id) DO UPDATE SET root_id = EXCLUDED.root_id, parent_id = EXCLUDED.parent_id,
-		 name = EXCLUDED.name, sort_name = EXCLUDED.sort_name, type = EXCLUDED.type, path = EXCLUDED.path,
-		 is_folder = false,
-		 relative_path = EXCLUDED.relative_path, index_number = EXCLUDED.index_number,
-		 parent_index_number = EXCLUDED.parent_index_number, media = EXCLUDED.media,
-		 overview = EXCLUDED.overview, local_metadata = EXCLUDED.local_metadata,
-		 local_metadata_hash = EXCLUDED.local_metadata_hash, local_metadata_path = EXCLUDED.local_metadata_path,
-		 file_identity = EXCLUDED.file_identity, file_size = EXCLUDED.file_size,
-		 modified_at = EXCLUDED.modified_at, updated_at = now()
-		WHERE ROW(items.root_id, items.parent_id, items.name, items.sort_name, items.type, items.path,
-			items.is_folder, items.relative_path, items.index_number, items.parent_index_number, items.media,
-			items.overview, items.local_metadata, items.local_metadata_hash, items.local_metadata_path,
-			items.file_identity, items.file_size, items.modified_at)
-		IS DISTINCT FROM ROW(EXCLUDED.root_id, EXCLUDED.parent_id, EXCLUDED.name, EXCLUDED.sort_name,
-			EXCLUDED.type, EXCLUDED.path, false, EXCLUDED.relative_path, EXCLUDED.index_number,
-			EXCLUDED.parent_index_number, EXCLUDED.media, EXCLUDED.overview, EXCLUDED.local_metadata,
-			EXCLUDED.local_metadata_hash, EXCLUDED.local_metadata_path, EXCLUDED.file_identity,
-			EXCLUDED.file_size, EXCLUDED.modified_at)`, id, state.library.ID, state.root.id,
-		parentID, name, sortName, itemType, fullPath, relative, indexNumber, parentIndex,
-		mediaJSON, fileIdentity(info), info.Size(), catalogModifiedTime(info), overview, localJSON, local.hash, local.path)
-	if err != nil {
-		return err
-	}
-	if err := writeScannedMusicSource(state.task.ctx, tx, id, itemType, probe); err != nil {
-		return err
+	if !freshInsert || itemType == "Audio" {
+		if err := writeScannedMusicSource(state.task.ctx, tx, id, itemType, probe); err != nil {
+			return err
+		}
 	}
 	// A successful explicit refresh also repairs derived entity associations
 	// from the accepted projection, retaining the current overrides and locks.
-	if err := syncScannedMetadata(state.task.ctx, tx, id, scannedMetadataOptions{ForceEntities: stored.id == "" || state.task.job.ForceProbe}); err != nil {
+	if freshInsert && itemType != "Audio" && len(localJSON) == 0 {
+		if err := syncFreshOrdinaryNoNFOMetadata(state.task.ctx, tx, id, name); err != nil {
+			return err
+		}
+	} else if err := syncScannedMetadata(state.task.ctx, tx, id, scannedMetadataOptions{ForceEntities: stored.id == "" || state.task.job.ForceProbe}); err != nil {
 		return err
 	}
-	if err := deactivateInvalidThemeChildren(state.task.ctx, tx, []string{id}); err != nil {
-		return err
-	}
-	afterCatalog, err := readScanCatalogItem(state.task.ctx, tx, id)
-	if err != nil {
-		return err
-	}
-	if err := recordScanCatalogChange(tx, state.library.ID, beforeCatalog, afterCatalog, state.task.job.ForceProbe); err != nil {
-		return err
-	}
-	if err := beforeAuxiliary.record(state.task.ctx, tx, nil); err != nil {
-		return err
+	if freshInsert {
+		if err := recordCatalogChanges(tx, CatalogChange{
+			Kind:               CatalogAdded,
+			ItemID:             id,
+			LibraryID:          state.library.ID,
+			ParentID:           parentID,
+			IsFolder:           false,
+			IsCollectionFolder: itemType == "CollectionFolder",
+		}); err != nil {
+			return err
+		}
+	} else {
+		if err := deactivateInvalidThemeChildren(state.task.ctx, tx, []string{id}); err != nil {
+			return err
+		}
+		afterCatalog, err := readScanCatalogItem(state.task.ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if err := recordScanCatalogChange(tx, state.library.ID, beforeCatalog, afterCatalog, state.task.job.ForceProbe); err != nil {
+			return err
+		}
+		if err := beforeAuxiliary.record(state.task.ctx, tx, nil); err != nil {
+			return err
+		}
 	}
 	if stored.pendingNFO && nfoKind == "" {
 		if _, err := tx.Exec(state.task.ctx, `DELETE FROM local_metadata_ingest WHERE item_id=$1`, id); err != nil {

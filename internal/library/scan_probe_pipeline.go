@@ -636,12 +636,14 @@ func (tx scanProbeAuthorityTx) Query(statement string, args ...any) (OwnedRows, 
 }
 
 func (state *scanState) checkScanProbeAuthority(tx pgx.Tx, path string, input *scannedMediaInput) error {
-	return state.checkScanProbeAuthorityWithRelation(tx, path, input, nil)
+	return state.checkScanProbeAuthorityWithRelation(tx, path, input, nil, false)
 }
 
 // A publication may supply task rows already locked before any root or item
 // rows. Reusing that exact transaction's relation preserves the task lock order.
-func (state *scanState) checkScanProbeAuthorityWithRelation(tx pgx.Tx, path string, input *scannedMediaInput, locked *taskScanRelation) error {
+// Callers may skip the early storage proof only when the same transaction
+// unconditionally runs the final storage proof before committing.
+func (state *scanState) checkScanProbeAuthorityWithRelation(tx pgx.Tx, path string, input *scannedMediaInput, locked *taskScanRelation, skipEarlyStorageProof bool) error {
 	authority := input.authority
 	if authority == nil || authority.root != state.root || authority.libraryID != state.library.ID ||
 		authority.jobID != state.task.job.ID || authority.childID != state.task.job.TaskChildID {
@@ -677,8 +679,10 @@ func (state *scanState) checkScanProbeAuthorityWithRelation(tx pgx.Tx, path stri
 	if err := state.store.checkScanOperationRootTx(state.task.ctx, tx, state.task, granted); err != nil {
 		return err
 	}
-	if err := state.revalidateScanProbeStorage(tx, path, input); err != nil {
-		return err
+	if !skipEarlyStorageProof {
+		if err := state.revalidateScanProbeStorage(tx, path, input); err != nil {
+			return err
+		}
 	}
 	stored := input.stored
 	relative := filepath.ToSlash(path)

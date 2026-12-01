@@ -296,3 +296,134 @@ func TestClassifyExtraAndThemeDirectoryZeroHitSkipsPrimaryIO(t *testing.T) {
 		}
 	}
 }
+
+type freshInsertQueryTrace struct {
+	mu          sync.Mutex
+	skippedHits []string
+}
+
+func (trace *freshInsertQueryTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	sql := data.SQL
+	trace.mu.Lock()
+	defer trace.mu.Unlock()
+	for _, needle := range []string{
+		"catalog_metadata_automatic_values(",
+		"sync_catalog_item_entities(",
+		"SET music_source =",
+		"FROM item_theme_resources WHERE active AND owner_item_id=",
+		"item_theme_resources SET active = false",
+	} {
+		if strings.Contains(sql, needle) {
+			trace.skippedHits = append(trace.skippedHits, needle)
+		}
+	}
+	return ctx
+}
+
+func (trace *freshInsertQueryTrace) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {
+}
+
+func TestFreshInsertWriteTransactionFastPath(t *testing.T) {
+	t.Run("fresh no-nfo movie skips empty queries and applies sort remove words", func(t *testing.T) {
+		trace := &freshInsertQueryTrace{}
+		prober := forceProbeVersionedFunc(versionedEpisodePairTestProbe)
+		ctx, pool, previous, approved, admin := libraryIntegrationStore(t, prober)
+		if err := previous.Close(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `UPDATE managed_settings SET sort_remove_words = ARRAY['the'] WHERE id = 1`); err != nil {
+			t.Fatal(err)
+		}
+		cfg := pool.Config()
+		cfg.ConnConfig.Tracer = trace
+		tracedPool, err := pgxpool.NewWithConfig(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		libraryIntegrationPoolCleanup(t, tracedPool)
+		store, err := New(tracedPool, prober, []string{approved}, WithDeferredLocalMetadata())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			if err := store.Close(closeCtx); err != nil {
+				t.Errorf("close traced store: %v", err)
+			}
+		})
+		moviesRoot := filepath.Join(approved, "movies")
+		moviePath := libraryIntegrationFile(t, moviesRoot, "The Matrix.mp4", "video:the-matrix")
+		lib := libraryIntegrationCreate(t, ctx, store, "Fresh Fastpath", "movies", moviesRoot)
+		trace.mu.Lock()
+		trace.skippedHits = nil
+		trace.mu.Unlock()
+		job := libraryIntegrationScan(t, ctx, store, lib.ID, "Completed")
+		if job.Error != "" || job.Added != 1 {
+			t.Fatalf("fresh fastpath scan failed: %+v", job)
+		}
+		trace.mu.Lock()
+		hits := append([]string(nil), trace.skippedHits...)
+		trace.mu.Unlock()
+		if len(hits) != 0 {
+			t.Fatalf("fresh no-NFO insert executed redundant queries: %v", hits)
+		}
+		item := nfoCatalogItem(t, ctx, store, admin, lib.ID, moviePath)
+		if item.Name != "The Matrix" || item.SortName != "matrix" {
+			t.Fatalf("fresh fastpath sort_name mismatch: name=%q sort=%q", item.Name, item.SortName)
+		}
+		var autoSort string
+		var explicit bool
+		var effectiveNull bool
+		if err := pool.QueryRow(ctx, `SELECT automatic->>'SortName', automatic_sort_name_explicit, effective IS NULL
+			FROM item_metadata_state WHERE item_id = $1`, item.ID).Scan(&autoSort, &explicit, &effectiveNull); err != nil {
+			t.Fatal(err)
+		}
+		if autoSort != "matrix" || explicit || !effectiveNull {
+			t.Fatalf("unexpected item_metadata_state: autoSort=%q explicit=%t effectiveNull=%t", autoSort, explicit, effectiveNull)
+		}
+	})
+
+	t.Run("fresh movie with inline nfo keeps full metadata and entity sync", func(t *testing.T) {
+		prober := forceProbeVersionedFunc(versionedEpisodePairTestProbe)
+		ctx, pool, store, root, admin := libraryIntegrationStore(t, prober)
+		moviesRoot := filepath.Join(root, "movies")
+		moviePath := libraryIntegrationFile(t, moviesRoot, "Arrival.mp4", "video:arrival")
+		libraryIntegrationFile(t, moviesRoot, "Arrival.nfo", `<movie><title>Arrival</title><genre>Sci-Fi</genre></movie>`)
+		lib := libraryIntegrationCreate(t, ctx, store, "Inline NFO", "movies", moviesRoot)
+		job := libraryIntegrationScan(t, ctx, store, lib.ID, "Completed")
+		if job.Error != "" || job.Added != 1 {
+			t.Fatalf("inline NFO scan failed: %+v", job)
+		}
+		item := nfoCatalogItem(t, ctx, store, admin, lib.ID, moviePath)
+		var genreCount int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM item_entities ie JOIN catalog_entities ce ON ce.id = ie.entity_id
+			WHERE ie.item_id = $1 AND ce.kind = 'Genre' AND ce.name = 'Sci-Fi'`, item.ID).Scan(&genreCount); err != nil || genreCount != 1 {
+			t.Fatalf("inline NFO entity sync missed genre: count=%d err=%v", genreCount, err)
+		}
+	})
+
+	t.Run("fresh movie modified during probe still rolls back on final proof", func(t *testing.T) {
+		var once sync.Once
+		var moviePath string
+		prober := scanProberFunc(func(_ context.Context, file *os.File) (media.Info, error) {
+			once.Do(func() {
+				_ = os.Rename(moviePath, moviePath+".replaced")
+				_ = os.WriteFile(moviePath, []byte("video:changed-during-probe"), 0600)
+			})
+			return scanProbeFixtureInfo(file)
+		})
+		ctx, pool, store, root, _ := libraryIntegrationStore(t, prober)
+		moviesRoot := filepath.Join(root, "movies")
+		moviePath = libraryIntegrationFile(t, moviesRoot, "Race.mp4", "video:original")
+		lib := libraryIntegrationCreate(t, ctx, store, "Fresh Race", "movies", moviesRoot)
+		job := libraryIntegrationScan(t, ctx, store, lib.ID, "Completed")
+		if job.Added != 0 || job.Error == "" {
+			t.Fatalf("modified fresh movie was not rejected: %+v", job)
+		}
+		var count int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM items WHERE library_id = $1 AND type = 'Movie'`, lib.ID).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("modified fresh movie committed row: count=%d err=%v", count, err)
+		}
+	})
+}
