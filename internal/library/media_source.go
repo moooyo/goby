@@ -319,7 +319,7 @@ func validLibraryRootRelativePath(path string) bool {
 
 func mediaSnapshotTag(snapshot indexedMediaSource) string {
 	value := fmt.Sprintf("goby.media.snapshot.v2\x00%s\x00%s\x00%d\x00%d\x00%d", snapshot.mediaFile.SourceID,
-		snapshot.identity, snapshot.mediaFile.Size, snapshot.mediaFile.ModifiedAt.UnixNano(), snapshot.mediaFile.Item.Media.FileChangeTimeNs)
+		stableFileIdentity(snapshot.identity), snapshot.mediaFile.Size, snapshot.mediaFile.ModifiedAt.UnixNano(), snapshot.mediaFile.Item.Media.FileChangeTimeNs)
 	digest := sha256.Sum256([]byte(value))
 	return `"snapshot-` + hex.EncodeToString(digest[:]) + `"`
 }
@@ -415,7 +415,7 @@ func (s *Store) openMediaSourceFilesystem(ctx context.Context, snapshot indexedM
 
 func (snapshot indexedMediaSource) matches(info os.FileInfo) bool {
 	return info != nil && info.Mode().IsRegular() && info.Size() == snapshot.mediaFile.Size &&
-		fileIdentity(info) == snapshot.identity && catalogModifiedTime(info).Equal(snapshot.mediaFile.ModifiedAt) &&
+		samePersistedFileIdentity(info, snapshot.identity) && catalogModifiedTime(info).Equal(snapshot.mediaFile.ModifiedAt) &&
 		media.FileChangeTime(info) == snapshot.mediaFile.Item.Media.FileChangeTimeNs
 }
 

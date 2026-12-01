@@ -152,7 +152,7 @@ func (target metadataIngestTarget) sourcePath(root libraryRoot) (string, bool) {
 
 func (target metadataIngestTarget) matchesFile(info os.FileInfo) bool {
 	return info != nil && info.Mode().IsRegular() && target.modified != nil && target.changeNS > 0 &&
-		info.Size() == target.fileSize && fileIdentity(info) == target.fileIdentity &&
+		info.Size() == target.fileSize && samePersistedFileIdentity(info, target.fileIdentity) &&
 		catalogModifiedTime(info).Equal(*target.modified) && media.FileChangeTime(info) == target.changeNS
 }
 

@@ -577,7 +577,7 @@ func (state *scanState) publishScannedMediaAttempt(path, kind string, current hi
 	checkDeferredNFO := deferred.nfo && !rejectNFO && unchanged && stored.id != "" && !stored.pendingNFO &&
 		stored.rootID == state.root.id && stored.relativePath == relative && stored.path == fullPath &&
 		stored.itemType == itemType && (needVirtualSeason || stored.parentID == parentID) &&
-		stored.identity != "" && stored.identity == fileIdentity(info) &&
+		stored.identity != "" && samePersistedFileIdentity(info, stored.identity) &&
 		probe.FileChangeTimeNs > 0 && probe.FileChangeTimeNs == media.FileChangeTime(info)
 	pairSource, nfoProof, err := state.prepareScannedNFO(input, path, itemType, pairParent, &deferred, checkDeferredNFO)
 	if err != nil {

@@ -322,7 +322,7 @@ func subtitleScanPrimaryMatches(primary os.FileInfo, identity string, size int64
 	if err := json.Unmarshal(mediaJSON, &probe); err != nil {
 		return media.Info{}, false, err
 	}
-	matches := identity == fileIdentity(primary) && size == primary.Size() && modified != nil &&
+	matches := samePersistedFileIdentity(primary, identity) && size == primary.Size() && modified != nil &&
 		modified.Equal(catalogModifiedTime(primary)) &&
 		(probe.FileChangeTimeNs <= 0 || probe.FileChangeTimeNs == media.FileChangeTime(primary))
 	return probe, matches, nil

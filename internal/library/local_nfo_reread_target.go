@@ -38,7 +38,7 @@ func (w localNFORereadMedia) same(other localNFORereadMedia) bool {
 
 func (w localNFORereadMedia) matches(info os.FileInfo) bool {
 	return info != nil && info.Mode().IsRegular() && w.modified != nil && w.changeNS > 0 &&
-		w.identity == fileIdentity(info) && w.size == info.Size() && w.modified.Equal(catalogModifiedTime(info)) &&
+		samePersistedFileIdentity(info, w.identity) && w.size == info.Size() && w.modified.Equal(catalogModifiedTime(info)) &&
 		w.changeNS == media.FileChangeTime(info)
 }
 

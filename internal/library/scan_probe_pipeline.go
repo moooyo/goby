@@ -402,7 +402,7 @@ func (state *scanState) prepareScannedMedia(path, kind string, role scannedMedia
 	}
 	probe := stored.media
 	unchanged := !state.task.job.ForceProbe && probe != nil && stored.size == info.Size() && stored.modified != nil &&
-		stored.modified.Equal(catalogModifiedTime(info)) && (stored.identity == "" || stored.identity == fileIdentity(info))
+		stored.modified.Equal(catalogModifiedTime(info)) && (stored.identity == "" || samePersistedFileIdentity(info, stored.identity))
 	prober := state.scanProber(kind, role)
 	versioned, checksVersion := prober.(interface{ CacheVersion() int })
 	if checksVersion {

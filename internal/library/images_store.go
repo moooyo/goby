@@ -484,7 +484,7 @@ func (s *Store) openStoredImage(ctx context.Context, image storedImage) (_ *os.F
 func (image storedImage) matchesFile(info os.FileInfo) bool {
 	return info != nil && info.Mode().IsRegular() && info.Size() > 0 &&
 		info.Size() <= storedImageReadLimit && info.Size() == image.Size &&
-		image.identity != "" && fileIdentity(info) == image.identity &&
+		image.identity != "" && samePersistedFileIdentity(info, image.identity) &&
 		catalogModifiedTime(info).Equal(image.ModifiedAt)
 }
 

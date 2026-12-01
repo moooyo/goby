@@ -288,7 +288,7 @@ func validateSubtitleSnapshot(primary indexedMediaSource, source storedSubtitle)
 }
 
 func (source storedSubtitle) matches(info os.FileInfo) bool {
-	return info != nil && info.Mode().IsRegular() && info.Size() == source.Size && fileIdentity(info) == source.identity &&
+	return info != nil && info.Mode().IsRegular() && info.Size() == source.Size && samePersistedFileIdentity(info, source.identity) &&
 		catalogModifiedTime(info).Equal(source.ModifiedAt) && media.FileChangeTime(info) == source.changeTimeNs
 }
 

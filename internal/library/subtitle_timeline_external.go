@@ -106,7 +106,7 @@ type subtitleTimelineExternalFiles struct {
 
 func subtitleTimelineComponentMatches(facts BitmapSubtitleComponent, info os.FileInfo) bool {
 	return info != nil && info.Mode().IsRegular() && info.Size() == facts.Size &&
-		fileIdentity(info) == facts.Identity && info.ModTime().UnixNano() == facts.ModifiedNS &&
+		samePersistedFileIdentity(info, facts.Identity) && info.ModTime().UnixNano() == facts.ModifiedNS &&
 		media.FileChangeTime(info) == facts.ChangeTimeNS
 }
 
