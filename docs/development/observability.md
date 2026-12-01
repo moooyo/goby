@@ -249,7 +249,9 @@ worker takes the entry, or at settlement if it never runs. Optional phases are:
 by that single scan (omitted when zero); `subtitle_fallback_single=true` marks
 an attempt that fell back from multi-track extraction to isolating only the
 requested track.
-`backoff` is a retained extraction failure; `failed`, `expired`, `cancelled`,
+`backoff` is a retained extraction failure; `yielded` means an idle background
+pre-extraction yielded to foreground playback, transcoding, scanning, or a cold
+subtitle request; `failed`, `expired`, `cancelled`,
 `source_retired`, and `shutdown` describe other ways the attempt ended.
 `retirement_unknown` does not establish that the process exited;
 `worker_unavailable` means queued work could not start after a worker fault.

@@ -147,6 +147,9 @@ func (s *Server) playbackInfo(w http.ResponseWriter, r *http.Request) {
 		apiError(w, r, http.StatusForbidden, "device_mismatch", "Playback belongs to the authenticated device.")
 		return
 	}
+	if request.IsPlayback != nil && *request.IsPlayback {
+		s.notifySubtitlePreextractorForeground()
+	}
 	request.ID = r.PathValue("Id")
 	if !principal.IsApplicationKey() {
 		request.UserID = principal.User.ID

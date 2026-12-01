@@ -45,6 +45,7 @@ type Server struct {
 	originals                 *originalStreamRuntime
 	subtitleSlots             chan struct{}
 	subtitleExtractions       *subtitleExtractionCache
+	subtitlePreextractor      *subtitlePreextractor
 	eventHub                  *events.Hub
 	sockets                   *socketRuntime
 	notifier                  *userDataNotifier
@@ -188,8 +189,15 @@ func New(ctx context.Context, cfg config.Config, db *pgxpool.Pool, users *identi
 		}
 	}
 	app.subtitleExtractions = newSubtitleExtractionCacheWithDisk(app.observeSubtitlePreparation, subtitleDisk)
+	if cfg.SubtitleCache.Directory != "" && cfg.SubtitleCache.Preextract && subtitleDisk != nil {
+		app.subtitlePreextractor = newSubtitlePreextractor(app)
+		app.subtitleExtractions.setOnForegroundQueue(app.notifySubtitlePreextractorForeground)
+	}
 	app.notifier = newUserDataNotifier(catalog, hub)
 	app.catalogNotifier = newLibraryNotifier(catalog, hub)
+	if app.subtitlePreextractor != nil {
+		app.catalogNotifier.SetOnChange(app.subtitlePreextractor.TriggerSweep)
+	}
 	app.serverPolicy, err = settings.NewServerPolicy(ctx, app.library)
 	if err != nil {
 		_ = app.Close(context.Background())
@@ -318,6 +326,7 @@ func (s *Server) initializeTasks(ctx context.Context) error {
 }
 
 func (s *Server) Close(ctx context.Context) error {
+	s.subtitlePreextractor.beginClose()
 	s.subtitleExtractions.beginClose()
 	if s.updates != nil {
 		s.updates.Close()

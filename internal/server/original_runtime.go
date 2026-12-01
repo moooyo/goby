@@ -53,6 +53,15 @@ func newOriginalStreamRuntime() *originalStreamRuntime {
 		instanceID: instanceID, resourceErr: resourceErr}
 }
 
+func (runtime *originalStreamRuntime) hasActiveStreams() bool {
+	if runtime == nil {
+		return false
+	}
+	runtime.mu.Lock()
+	defer runtime.mu.Unlock()
+	return len(runtime.sources) > 0 || len(runtime.owners) > 0
+}
+
 func (runtime *originalStreamRuntime) enter(principal identity.Principal) (context.Context, func(), error) {
 	return runtime.enterSource(principal, "", "")
 }

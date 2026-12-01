@@ -36,6 +36,7 @@ type libraryNotifier struct {
 	store      libraryNotificationStore
 	hub        *events.Hub
 	mu         sync.Mutex
+	onChange   func()
 	closed     bool
 	generation uint64
 	queue      []*queuedLibraryNotification
@@ -56,6 +57,15 @@ func newLibraryNotifier(store libraryNotificationStore, hub *events.Hub) *librar
 	return n
 }
 
+func (n *libraryNotifier) SetOnChange(fn func()) {
+	if n == nil {
+		return
+	}
+	n.mu.Lock()
+	n.onChange = fn
+	n.mu.Unlock()
+}
+
 // Enqueue does no database or network work and never waits for queue capacity.
 // Callers may release or reuse their input immediately after this bounded copy.
 // The callback's outcome cannot change the transaction that already committed.
@@ -64,22 +74,38 @@ func (n *libraryNotifier) Enqueue(notification library.CatalogNotification) {
 		return
 	}
 	n.mu.Lock()
-	defer n.mu.Unlock()
+	onChange := n.onChange
 	if n.closed {
+		n.mu.Unlock()
 		return
 	}
 	size, valid := catalogNotificationSize(notification)
 	if notification.Resync || !valid {
 		n.resyncLocked()
+		n.mu.Unlock()
+		if onChange != nil {
+			onChange()
+		}
 		return
 	}
 	if len(notification.Changes) == 0 {
+		n.mu.Unlock()
 		return
 	}
 	if n.count >= libraryNotificationCapacity || size > libraryNotificationQueueBytes-n.bytes {
 		n.resyncLocked()
+		n.mu.Unlock()
+		if onChange != nil {
+			onChange()
+		}
 		return
 	}
+	defer func() {
+		if onChange != nil {
+			onChange()
+		}
+	}()
+	defer n.mu.Unlock()
 	changes := make([]library.CatalogChange, len(notification.Changes))
 	for index, change := range notification.Changes {
 		changes[index] = change

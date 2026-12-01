@@ -655,3 +655,30 @@ func (c *subtitleDiskCache) stats() (entries int, totalBytes int64) {
 	defer c.mu.Unlock()
 	return len(c.entries), c.totalBytes
 }
+
+func (c *subtitleDiskCache) Has(key string) bool {
+	if c == nil || key == "" {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return false
+	}
+	_, ok := c.entries[key]
+	return ok
+}
+
+func (c *subtitleDiskCache) highWaterReached(percent int) bool {
+	if c == nil || percent <= 0 || percent > 100 {
+		return true
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return true
+	}
+	byteLimit := (c.maxBytes * int64(percent)) / 100
+	entryLimit := (c.maxEntries * percent) / 100
+	return c.totalBytes >= byteLimit || len(c.entries) >= entryLimit
+}

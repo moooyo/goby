@@ -13,17 +13,19 @@ const (
 )
 
 // SubtitleCacheConfig controls the optional durable on-disk cache for extracted
-// embedded text subtitles. An empty Directory keeps extraction cache in-memory
-// only.
+// embedded text subtitles and its idle background pre-extractor. An empty
+// Directory keeps extraction cache in-memory only.
 type SubtitleCacheConfig struct {
-	Directory string
-	MaxBytes  int64
+	Directory  string
+	MaxBytes   int64
+	Preextract bool
 }
 
 func loadSubtitleCache() (SubtitleCacheConfig, error) {
 	dir := os.Getenv("GOBY_SUBTITLE_CACHE_DIR")
 	rawMax := os.Getenv("GOBY_SUBTITLE_CACHE_MAX_BYTES")
-	if dir == "" && rawMax == "" {
+	rawPre := os.Getenv("GOBY_SUBTITLE_PREEXTRACT_ENABLED")
+	if dir == "" && rawMax == "" && rawPre == "" {
 		return SubtitleCacheConfig{}, nil
 	}
 	c := SubtitleCacheConfig{Directory: dir}
@@ -35,6 +37,15 @@ func loadSubtitleCache() (SubtitleCacheConfig, error) {
 		c.MaxBytes = parsed
 	} else if dir != "" {
 		c.MaxBytes = DefaultSubtitleCacheMaxBytes
+	}
+	if rawPre != "" {
+		parsed, err := strconv.ParseBool(rawPre)
+		if err != nil {
+			return SubtitleCacheConfig{}, fmt.Errorf("GOBY_SUBTITLE_PREEXTRACT_ENABLED must be a boolean")
+		}
+		c.Preextract = parsed
+	} else if dir != "" {
+		c.Preextract = true
 	}
 	return c, c.Validate()
 }
@@ -50,6 +61,9 @@ func (c SubtitleCacheConfig) ResolvedMaxBytes() int64 {
 func (c SubtitleCacheConfig) Validate() error {
 	if c == (SubtitleCacheConfig{}) {
 		return nil
+	}
+	if c.Directory == "" && c.Preextract {
+		return fmt.Errorf("GOBY_SUBTITLE_PREEXTRACT_ENABLED requires GOBY_SUBTITLE_CACHE_DIR")
 	}
 	if c.Directory != "" && !recoveryDirectory(c.Directory) {
 		return fmt.Errorf("GOBY_SUBTITLE_CACHE_DIR must be a bounded canonical absolute Linux directory other than the filesystem root")

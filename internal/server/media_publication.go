@@ -21,6 +21,9 @@ func (h *hlsRuntime) registerVerified(ctx context.Context, principal identity.Pr
 	if h == nil || h.verify == nil {
 		return nil, library.ErrUnavailable
 	}
+	if h.server != nil {
+		h.server.notifySubtitlePreextractorForeground()
+	}
 	parent, err := h.freshRegistrationOwner(ctx, principal, source, playID, decision)
 	if err != nil {
 		return nil, err
@@ -71,6 +74,7 @@ func (s *Server) retireReplacedMediaSource(ctx context.Context, itemID, sourceID
 	}
 	pending := s.originals.retireSource(itemID, sourceID)
 	subtitle := s.subtitleExtractions.retireSource(itemID, sourceID)
+	preextractDone := s.subtitlePreextractor.retireSource(itemID, sourceID)
 	scopes := make(map[transcode.Scope]struct{})
 	var sessions []*hlsSession
 	var manager hlsJobs
@@ -122,6 +126,13 @@ func (s *Server) retireReplacedMediaSource(ctx context.Context, itemID, sourceID
 	for _, done := range pending {
 		select {
 		case <-done:
+		case <-ctx.Done():
+			return errors.Join(result, ctx.Err())
+		}
+	}
+	if preextractDone != nil {
+		select {
+		case <-preextractDone:
 		case <-ctx.Done():
 			return errors.Join(result, ctx.Err())
 		}

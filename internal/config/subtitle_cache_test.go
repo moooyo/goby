@@ -20,15 +20,31 @@ func TestSubtitleCacheConfigLoadAndValidate(t *testing.T) {
 		}
 	})
 
-	t.Run("dir defaults max bytes", func(t *testing.T) {
+	t.Run("dir defaults max bytes and enables preextract", func(t *testing.T) {
 		t.Setenv("GOBY_SUBTITLE_CACHE_DIR", "/var/lib/goby/subtitle-cache")
 		t.Setenv("GOBY_SUBTITLE_CACHE_MAX_BYTES", "")
+		t.Setenv("GOBY_SUBTITLE_PREEXTRACT_ENABLED", "")
 		cfg, err := loadSubtitleCache()
 		if err != nil {
 			t.Fatalf("loadSubtitleCache: %v", err)
 		}
-		if cfg.Directory != "/var/lib/goby/subtitle-cache" || cfg.MaxBytes != DefaultSubtitleCacheMaxBytes {
+		if cfg.Directory != "/var/lib/goby/subtitle-cache" || cfg.MaxBytes != DefaultSubtitleCacheMaxBytes || !cfg.Preextract {
 			t.Fatalf("unexpected config: %+v", cfg)
+		}
+	})
+
+	t.Run("preextract can be disabled or requires dir", func(t *testing.T) {
+		t.Setenv("GOBY_SUBTITLE_CACHE_DIR", "/var/lib/goby/subtitle-cache")
+		t.Setenv("GOBY_SUBTITLE_CACHE_MAX_BYTES", "")
+		t.Setenv("GOBY_SUBTITLE_PREEXTRACT_ENABLED", "false")
+		cfg, err := loadSubtitleCache()
+		if err != nil || cfg.Preextract {
+			t.Fatalf("expected preextract=false, got cfg=%+v err=%v", cfg, err)
+		}
+		t.Setenv("GOBY_SUBTITLE_CACHE_DIR", "")
+		t.Setenv("GOBY_SUBTITLE_PREEXTRACT_ENABLED", "true")
+		if _, err := loadSubtitleCache(); err == nil {
+			t.Fatalf("expected error when preextract enabled without cache dir")
 		}
 	})
 

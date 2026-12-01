@@ -64,12 +64,13 @@ type subtitleExtractionCache struct {
 	observe func(subtitlePreparationSettlement)
 	disk    *subtitleDiskCache
 
-	mu              sync.Mutex
-	queue           []*subtitleExtractionEntry
-	entries         map[subtitleExtractionKey]*subtitleExtractionEntry
-	inflightSources map[subtitleSourceKey]*subtitleExtractionEntry
-	bytes           int
-	fault           *subtitleExtractionEntry
+	mu                sync.Mutex
+	onForegroundQueue func()
+	queue             []*subtitleExtractionEntry
+	entries           map[subtitleExtractionKey]*subtitleExtractionEntry
+	inflightSources   map[subtitleSourceKey]*subtitleExtractionEntry
+	bytes             int
+	fault             *subtitleExtractionEntry
 }
 
 type subtitleExtractionEntry struct {
@@ -136,6 +137,41 @@ func sameSubtitleExtractionTool(first, second os.FileInfo) bool {
 		first.ModTime().Equal(second.ModTime()) && media.FileChangeTime(first) == media.FileChangeTime(second)
 }
 
+func (c *subtitleExtractionCache) setOnForegroundQueue(fn func()) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.onForegroundQueue = fn
+	c.mu.Unlock()
+}
+
+func (c *subtitleExtractionCache) hasActiveWork() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.queue) > 0 || len(c.inflightSources) > 0 {
+		return true
+	}
+	for _, entry := range c.entries {
+		if entry.running || !entry.finished {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *subtitleExtractionCache) notifyForegroundQueued() {
+	c.mu.Lock()
+	fn := c.onForegroundQueue
+	c.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
 func (c *subtitleExtractionCache) read(ctx context.Context, key subtitleExtractionKey, tool os.FileInfo, wait time.Duration, load subtitleExtractionLoader) ([]byte, subtitleCacheObservation, error) {
 	obs := subtitleCacheObservation{lookup: "not_admitted"}
 	if c == nil {
@@ -149,6 +185,9 @@ func (c *subtitleExtractionCache) read(ctx context.Context, key subtitleExtracti
 	obs.lookup = lookup
 	if err != nil {
 		return nil, obs, err
+	}
+	if lookup == "queued" {
+		c.notifyForegroundQueued()
 	}
 	return c.awaitEntry(ctx, key, entry, obs, wait)
 }
@@ -190,6 +229,9 @@ func (c *subtitleExtractionCache) readBundle(ctx context.Context, key subtitleEx
 	obs.lookup = lookup
 	if err != nil {
 		return nil, obs, err
+	}
+	if lookup == "queued" {
+		c.notifyForegroundQueued()
 	}
 	return c.awaitEntry(ctx, key, entry, obs, wait)
 }

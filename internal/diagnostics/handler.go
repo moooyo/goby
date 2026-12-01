@@ -347,7 +347,7 @@ func freezeDiagnosticValue(attr slog.Attr) (slog.Attr, bool) {
 	case "subtitle_outcome":
 		if value.Kind() == slog.KindString {
 			switch value.String() {
-			case "ready", "backoff", "failed", "expired", "cancelled", "source_retired", "shutdown", "retirement_unknown", "worker_unavailable":
+			case "ready", "backoff", "failed", "expired", "cancelled", "yielded", "source_retired", "shutdown", "retirement_unknown", "worker_unavailable":
 				return slog.String(key, value.String()), true
 			}
 		}
