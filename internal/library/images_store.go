@@ -157,8 +157,17 @@ func authorizeImageItems(ctx context.Context, tx pgx.Tx, access libraryAccess, i
 			}
 		}
 	}
+	var hasActiveExtra, hasActiveTheme bool
+	if err := tx.QueryRow(ctx, `SELECT
+		EXISTS(SELECT 1 FROM item_extra_resources WHERE resource_item_id = ANY($1::text[]) AND active),
+		EXISTS(SELECT 1 FROM item_theme_resources WHERE resource_item_id = ANY($1::text[]) AND active)`, ids).
+		Scan(&hasActiveExtra, &hasActiveTheme); err != nil {
+		return authorizedImageItems{}, fmt.Errorf("%w: check image resource flags: %w", ErrUnavailable, err)
+	}
+	parameters := &policySQLParameters{arguments: []any{ids}}
+	direct := access.directSQLForResources("i", hasActiveExtra, hasActiveTheme, parameters)
 	rows, err := tx.Query(ctx, `SELECT i.id, i.type, i.is_folder, i.library_id = `+policySQLString(collectionLibraryID)+`
-		FROM items i WHERE i.id = ANY($1::text[]) AND `+access.directSQL("i")+` ORDER BY i.id`, ids)
+		FROM items i WHERE i.id = ANY($1::text[]) AND `+direct+` ORDER BY i.id`, parameters.arguments...)
 	if err != nil {
 		return authorizedImageItems{}, fmt.Errorf("%w: authorize item image batch: %w", ErrUnavailable, err)
 	}

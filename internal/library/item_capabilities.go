@@ -114,11 +114,24 @@ func (s *Store) ItemCapabilitiesFor(ctx context.Context, actor identity.Principa
 }
 
 func readItemCapabilityFacts(ctx context.Context, tx pgx.Tx, access libraryAccess, ids []string) ([]itemCapabilityFact, error) {
+	var hasActiveExtra, hasActiveTheme bool
+	if err := tx.QueryRow(ctx, `SELECT
+		EXISTS(SELECT 1 FROM item_extra_resources WHERE resource_item_id=ANY($1::text[]) AND active),
+		EXISTS(SELECT 1 FROM item_theme_resources WHERE resource_item_id=ANY($1::text[]) AND active)`, ids).
+		Scan(&hasActiveExtra, &hasActiveTheme); err != nil {
+		return nil, fmt.Errorf("check item capability resource flags: %w", err)
+	}
+	parameters := &policySQLParameters{
+		arguments: []any{ids, access.policy.EnableContentDeletion, access.policy.EnableContentDeletionFromFolders},
+	}
+	direct := access.directSQLForResources("i", hasActiveExtra, hasActiveTheme, parameters)
 	// The media projection contains only the indexed source facts used by
 	// readIndexedMediaSource. It never transfers decoder indexes or artwork.
+	// Rows in selected already satisfied itemPolicySQL in this snapshot, so
+	// ordinaryItemSQL suffices for fact.ordinary.
 	mediaFacts := `jsonb_build_object('ProbeVersion',i.media->'ProbeVersion','FileChangeTimeNs',i.media->'FileChangeTimeNs','Size',i.media->'Size')`
 	statement := `WITH RECURSIVE selected AS (
-		SELECT i.* FROM items i WHERE i.id=ANY($1::text[]) AND ` + access.directSQL("i") + `
+		SELECT i.* FROM items i WHERE i.id=ANY($1::text[]) AND ` + direct + `
 	), ancestors AS (
 		SELECT id AS source_id,id,parent_id,library_id,path,ARRAY[id] AS visited FROM selected
 		UNION ALL
@@ -131,7 +144,7 @@ func readItemCapabilityFacts(ctx context.Context, tx pgx.Tx, access libraryAcces
 		CASE WHEN jsonb_typeof(i.media->'Streams')='array' THEN jsonb_array_length(i.media->'Streams')>0 ELSE false END,
 		COALESCE(i.relative_path,''),COALESCE(i.file_identity,''),COALESCE(i.file_size,0),i.modified_at,
 		COALESCE(r.id,''),COALESCE(r.library_id,''),COALESCE(r.path,''),COALESCE(r.allowed_path,''),COALESCE(r.relative_path,''),
-		` + access.ordinarySQL("i") + `,
+		` + ordinaryItemSQL("i") + `,
 		NOT EXISTS(SELECT 1 FROM items child WHERE child.parent_id=i.id)
 			AND NOT EXISTS(SELECT 1 FROM item_theme_resources theme WHERE theme.owner_item_id=i.id)
 			AND NOT EXISTS(SELECT 1 FROM item_extra_resources extra WHERE extra.owner_item_id=i.id),
@@ -146,7 +159,7 @@ func readItemCapabilityFacts(ctx context.Context, tx pgx.Tx, access libraryAcces
 		COALESCE(collection.item_id,''),COALESCE(collection.owner_id,''),COALESCE(collection.kind,''),COALESCE(collection.is_locked,false)
 	FROM selected i LEFT JOIN library_roots r ON r.id=i.root_id AND r.library_id=i.library_id
 	LEFT JOIN media_collections collection ON collection.item_id=i.id ORDER BY i.id`
-	rows, err := tx.Query(ctx, statement, ids, access.policy.EnableContentDeletion, access.policy.EnableContentDeletionFromFolders)
+	rows, err := tx.Query(ctx, statement, parameters.arguments...)
 	if err != nil {
 		return nil, fmt.Errorf("query item capabilities: %w", err)
 	}

@@ -269,15 +269,36 @@ func (s *Store) getItemForOnPool(ctx context.Context, subject Subject, id string
 		}
 		return item, nil
 	}
+	var itemType string
+	var isFolder, hasActiveExtra, hasActiveTheme bool
+	if err := tx.QueryRow(ctx, `SELECT i.type, i.is_folder,
+		EXISTS(SELECT 1 FROM item_extra_resources e WHERE e.resource_item_id=i.id AND e.active),
+		EXISTS(SELECT 1 FROM item_theme_resources t WHERE t.resource_item_id=i.id AND t.active)
+		FROM items i WHERE i.id = $1`, id).Scan(&itemType, &isFolder, &hasActiveExtra, &hasActiveTheme); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Item{}, ErrNotFound
+		}
+		return Item{}, fmt.Errorf("probe library item: %w", err)
+	}
+	folders := access.folders
+	if folders == nil {
+		folders = []string{}
+	}
+	parameters := &policySQLParameters{
+		arguments: []any{id, access.all, folders},
+		positions: map[string]string{"folders": "$3::text[]"},
+	}
+	columns := access.scopeSQLWithParameters(itemColumnsForItem(itemType, isFolder), parameters)
+	direct := access.directSQLForResources("i", hasActiveExtra, hasActiveTheme, parameters)
 	var analysisSourceRevision string
 	var hasDetectedIntro, hasDetectedCredits bool
-	item, err := scanItem(tx.QueryRow(ctx, "SELECT "+access.itemColumnsSQL()+`,
+	item, err := scanItem(tx.QueryRow(ctx, "SELECT "+columns+`,
 		CASE WHEN i.type IN ('Movie','Episode') AND NOT i.is_folder AND jsonb_typeof(i.media)='object' THEN `+introSourceRevisionSQL+` ELSE '' END,
 		CASE WHEN i.type='Episode' AND NOT i.is_folder AND jsonb_typeof(i.media)='object' THEN EXISTS(SELECT 1 FROM analysis_detections ad WHERE ad.item_id=i.id AND ad.auto_published) ELSE false END,
 		CASE WHEN i.type IN ('Movie','Episode') AND NOT i.is_folder AND jsonb_typeof(i.media)='object' THEN EXISTS(SELECT 1 FROM analysis_credits_detections acd WHERE acd.item_id=i.id AND acd.auto_published) ELSE false END
 		FROM items i
-		WHERE i.id = $1 AND ($2::boolean OR i.library_id = ANY($3::text[]) OR i.library_id = `+policySQLString(collectionLibraryID)+`) AND `+access.directSQL("i"),
-		id, access.all, access.folders), &analysisSourceRevision, &hasDetectedIntro, &hasDetectedCredits)
+		WHERE i.id = $1 AND ($2::boolean OR i.library_id = ANY($3::text[]) OR i.library_id = `+policySQLString(collectionLibraryID)+`) AND `+direct,
+		parameters.arguments...), &analysisSourceRevision, &hasDetectedIntro, &hasDetectedCredits)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Item{}, ErrNotFound
 	}
@@ -290,10 +311,16 @@ func (s *Store) getItemForOnPool(ctx context.Context, subject Subject, id string
 	item.HasDetectedIntro = hasDetectedIntro
 	item.HasDetectedCredits = hasDetectedCredits
 	items := []Item{item}
-	if err := attachThemeItemAttributes(ctx, tx, items, access); err != nil {
-		return Item{}, err
+	if hasActiveTheme {
+		if err := attachThemeItemAttributes(ctx, tx, items, access); err != nil {
+			return Item{}, err
+		}
 	}
-	if err := attachExtraItemAttributes(ctx, tx, items, access); err != nil {
+	if hasActiveExtra {
+		if err := attachExtraItemAttributes(ctx, tx, items, access); err != nil {
+			return Item{}, err
+		}
+	} else if err := attachExtraParentCounts(ctx, tx, items, map[string][]int{item.ID: {0}}, []string{item.ID}, access); err != nil {
 		return Item{}, err
 	}
 	if !projection.UserDataDisabled {

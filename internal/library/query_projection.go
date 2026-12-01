@@ -27,20 +27,79 @@ func entitySourceCountSQL(projection QueryProjection) string {
 const browseItemMediaColumn = `CASE WHEN jsonb_typeof(i.media) = 'object'
 	THEN i.media - 'VideoSeekIndexes' ELSE i.media END`
 
-var movieQueryItemColumns = strings.NewReplacer(
-	itemAlbumChildCountColumn, "NULL::bigint",
-	itemAlbumColumn, "NULL::jsonb",
-	itemTVParentsColumn, "NULL::jsonb",
-).Replace(itemColumns)
+var specializedItemColumns = func() [8]string {
+	var table [8]string
+	for mask := range table {
+		pairs := make([]string, 0, 6)
+		if mask&1 == 0 {
+			pairs = append(pairs, itemAlbumChildCountColumn, "NULL::bigint")
+		}
+		if mask&2 == 0 {
+			pairs = append(pairs, itemAlbumColumn, "NULL::jsonb")
+		}
+		if mask&4 == 0 {
+			pairs = append(pairs, itemTVParentsColumn, "NULL::jsonb")
+		}
+		if len(pairs) == 0 {
+			table[mask] = itemColumns
+		} else {
+			table[mask] = strings.NewReplacer(pairs...).Replace(itemColumns)
+		}
+	}
+	return table
+}()
 
-// itemQueryColumns specializes only a normalized, exclusively Movie result
-// population. Its type filter proves these three CASE results are SQL NULL;
-// retaining their types and positions preserves scanItem and every other field.
-// Apply scopeSQL afterwards so all remaining nested authorization is unchanged.
+// itemColumnsForCapabilities drops optional parent/album CASE subqueries that
+// are provably SQL NULL for the target item population while preserving column
+// positions and types for scanItem. Apply scopeSQL afterwards so every retained
+// nested authorization predicate remains intact.
+func itemColumnsForCapabilities(needsAlbumCount, needsAlbum, needsTVParents bool) string {
+	mask := 0
+	if needsAlbumCount {
+		mask |= 1
+	}
+	if needsAlbum {
+		mask |= 2
+	}
+	if needsTVParents {
+		mask |= 4
+	}
+	return specializedItemColumns[mask]
+}
+
+func itemColumnsForItem(itemType string, isFolder bool) string {
+	return itemColumnsForCapabilities(
+		itemType == "MusicAlbum" && isFolder,
+		itemType == "Audio" || itemType == "MusicVideo",
+		(itemType == "Episode" && !isFolder) || (itemType == "Season" && isFolder),
+	)
+}
+
+func itemColumnsForTypes(types []string) string {
+	if len(types) == 0 {
+		return itemColumns
+	}
+	var needsAlbumCount, needsAlbum, needsTVParents bool
+	for _, kind := range types {
+		switch kind {
+		case "MusicAlbum":
+			needsAlbumCount = true
+		case "Audio", "MusicVideo":
+			needsAlbum = true
+		case "Episode", "Season":
+			needsTVParents = true
+		case "Movie", "Series", "Video", "Trailer", "CollectionFolder", "Folder", "MusicArtist", "Playlist", "BoxSet":
+		default:
+			return itemColumns
+		}
+	}
+	return itemColumnsForCapabilities(needsAlbumCount, needsAlbum, needsTVParents)
+}
+
 func itemQueryColumns(query Query) string {
 	columns := itemColumns
-	if !query.expectedEpisodePopulation && len(query.IncludeItemTypes) == 1 && query.IncludeItemTypes[0] == "Movie" {
-		columns = movieQueryItemColumns
+	if !query.expectedEpisodePopulation && len(query.IncludeItemTypes) > 0 {
+		columns = itemColumnsForTypes(query.IncludeItemTypes)
 	}
 	return projectBrowseMediaSQL(columns, query.Projection)
 }

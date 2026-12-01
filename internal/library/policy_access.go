@@ -210,7 +210,11 @@ func (access libraryAccess) itemPolicySQLWithParameters(alias string, parameters
 }
 
 func (access libraryAccess) ordinarySQL(alias string) string {
-	return "(" + ordinaryItemSQL(alias) + " AND " + access.itemPolicySQL(alias) + ")"
+	return access.ordinarySQLWithParameters(alias, nil)
+}
+
+func (access libraryAccess) ordinarySQLWithParameters(alias string, parameters *policySQLParameters) string {
+	return "(" + ordinaryItemSQL(alias) + " AND " + access.itemPolicySQLWithParameters(alias, parameters) + ")"
 }
 
 func (access libraryAccess) directSQL(alias string) string {
@@ -218,17 +222,36 @@ func (access libraryAccess) directSQL(alias string) string {
 }
 
 func (access libraryAccess) directSQLWithParameters(alias string, parameters *policySQLParameters) string {
-	return "(" + directItemSQL(alias) + " AND " + access.itemPolicySQLWithParameters(alias, parameters) + ` AND NOT EXISTS (
+	return access.directSQLForResources(alias, true, true, parameters)
+}
+
+// directSQLForResources retains full owner-policy checks whenever any target
+// row can be an active extra or theme resource in the current snapshot, and
+// omits provably empty owner subqueries otherwise.
+func (access libraryAccess) directSQLForResources(alias string, hasExtra, hasTheme bool, parameters *policySQLParameters) string {
+	parts := make([]string, 0, 4)
+	parts = append(parts, directItemSQL(alias), access.itemPolicySQLWithParameters(alias, parameters))
+	if hasExtra {
+		parts = append(parts, `NOT EXISTS (
 		SELECT 1 FROM item_extra_resources policy_extra JOIN items policy_owner ON policy_owner.id=policy_extra.owner_item_id
-		WHERE policy_extra.resource_item_id=` + alias + `.id AND policy_extra.active AND NOT ` + access.itemPolicySQLWithParameters("policy_owner", parameters) + `) AND NOT EXISTS (
+		WHERE policy_extra.resource_item_id=`+alias+`.id AND policy_extra.active AND NOT `+access.itemPolicySQLWithParameters("policy_owner", parameters)+`)`)
+	}
+	if hasTheme {
+		parts = append(parts, `NOT EXISTS (
 		SELECT 1 FROM item_theme_resources policy_theme JOIN items policy_owner ON policy_owner.id=policy_theme.owner_item_id
-		WHERE policy_theme.resource_item_id=` + alias + `.id AND policy_theme.active AND NOT ` + access.itemPolicySQLWithParameters("policy_owner", parameters) + "))"
+		WHERE policy_theme.resource_item_id=`+alias+`.id AND policy_theme.active AND NOT `+access.itemPolicySQLWithParameters("policy_owner", parameters)+`)`)
+	}
+	return "(" + strings.Join(parts, " AND ") + ")"
 }
 
 // scopeSQL also protects nested parent projections and folder count subqueries.
 func (access libraryAccess) scopeSQL(statement string) string {
+	return access.scopeSQLWithParameters(statement, nil)
+}
+
+func (access libraryAccess) scopeSQLWithParameters(statement string, parameters *policySQLParameters) string {
 	for _, alias := range []string{"child", "parent", "tv_series", "tv_parent", "leaf"} {
-		statement = strings.ReplaceAll(statement, ordinaryItemSQL(alias), access.ordinarySQL(alias))
+		statement = strings.ReplaceAll(statement, ordinaryItemSQL(alias), access.ordinarySQLWithParameters(alias, parameters))
 	}
 	return statement
 }
