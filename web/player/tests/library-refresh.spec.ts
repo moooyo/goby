@@ -299,3 +299,60 @@ test('keeps the active media element playing when a library notification arrives
   expect(fixture.requests.filter((entry: { path: string }) => entry.path === '/Items/deep-2-5/PlaybackInfo')).toHaveLength(1);
   expect(fixture.events.filter((entry: { route: string }) => entry.route === '/Sessions/Playing/Stopped')).toHaveLength(0);
 });
+
+test('overlaps Series background refresh requests and does not block episodes on slow similar recommendations', async ({ page, request }) => {
+  const ready = await mockSocket(page);
+  const items = await fixtureItems(request);
+  const errors: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await signIn(page);
+  const socket = await ready();
+  await page.goto('/#/detail/deep');
+  await expect.poll(() => page.locator('.stage-deck').evaluate(element => performance.now() >= Number((element as HTMLElement).dataset.lockedUntil || 0))).toBe(true);
+  await page.getByRole('navigation', { name: '页面分页' }).getByRole('button', { name: '剧集', exact: true }).click();
+  await page.getByRole('tab', { name: '第 1 季', exact: true }).click();
+  await expect(page.locator('[data-episode-id="deep-1-1"]')).toHaveCount(1);
+
+  const added = { ...items.find(item => item.Id === 'deep-1-2')!, Id: 'parallel-episode', IndexNumber: 88, Name: 'Parallel refreshed episode' };
+  await updateItems(request, [...items, added]);
+
+  let holdItem: Route | undefined;
+  let interceptedItem = false;
+  let episodesRequested = false;
+  let holdSimilar: Route | undefined;
+  let interceptedSimilar = false;
+  await page.route('**/emby/Users/fixture-viewer/Items/deep*', async route => {
+    if (!interceptedItem) { interceptedItem = true; holdItem = route; return; }
+    await route.continue();
+  });
+  await page.route('**/emby/Shows/deep/Episodes*', async route => {
+    episodesRequested = true;
+    await route.continue();
+  });
+  await page.route('**/emby/Items/deep/Similar*', async route => {
+    if (!interceptedSimilar) { interceptedSimilar = true; holdSimilar = route; return; }
+    await route.continue();
+  });
+
+  sendChanged(socket, { ItemsUpdated: [added.Id] }, 'parallel-series-refresh');
+  await expect.poll(() => Boolean(holdItem)).toBe(true);
+  await expect.poll(() => episodesRequested).toBe(true);
+  const releaseItem = holdItem!;
+  holdItem = undefined;
+  await releaseItem.continue();
+
+  // The new episode must appear while /Similar is still pending.
+  await expect(page.locator('[data-episode-id="parallel-episode"]')).toHaveCount(1);
+  await expect.poll(() => Boolean(holdSimilar)).toBe(true);
+  const releaseSimilar = holdSimilar!;
+  holdSimilar = undefined;
+  await releaseSimilar.continue();
+
+  // Revoking access during a parallel refresh must still clear the Series cleanly.
+  await updateItems(request, items.filter(item => item.Id !== 'deep'));
+  sendChanged(socket, { FoldersRemovedFrom: ['intltv'] }, 'parallel-series-revoked');
+  await expect(page.getByRole('heading', { name: '影片不可用', exact: true })).toBeVisible();
+  await expect(page.locator('.detail-episode-card')).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+

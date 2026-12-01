@@ -27,6 +27,8 @@ const clamp = (value: number, min = 0, max = 1) => Math.min(max, Math.max(min, v
 const progressOf = (item: MediaItem) => clamp(item.UserData?.PlayedPercentage != null
   ? item.UserData.PlayedPercentage / 100
   : (item.UserData?.PlaybackPositionTicks ?? 0) / (item.RunTimeTicks || 1));
+const settle = <T,>(promise: Promise<T>): Promise<{ ok: true; value: T } | { ok: false; reason: unknown }> =>
+  promise.then(value => ({ ok: true as const, value }), reason => ({ ok: false as const, reason }));
 const runtime = (ticks?: number) => ticks ? `${Math.round(ticks / ticksPerSecond / 60)} 分钟` : '';
 const movieRuntime = (ticks?: number) => {
   if (!ticks) return '';
@@ -415,26 +417,68 @@ export function DetailPage({ id }: { id: string }) {
   const selectionEdits = useRef(0);
   const latestRead = useRef<AbortController | null>(null);
   const similarRead = useRef<AbortController | null>(null);
+  const loadedSeriesId = useRef<string | null>(null);
   const similarRail = useRailBoundaries(similar.map(movie => movie.Id).join(','));
   const castRail = useRailBoundaries(`${item?.Id}:${item?.People?.map(person => `${person.Name}:${person.Type}`).join(',')}`);
   useEffect(() => savePage(`detail.${id}`, page), [id, page]);
   useEffect(() => { if (item?.Type && item.Type !== 'Series') setPage(current => Math.min(2, current)); }, [item?.Type]);
   useLayoutEffect(() => { setBackdrop(null, 'none'); }, [setBackdrop]);
 
-  const readDetail = useCallback(async (signal: AbortSignal, current: () => boolean, background: boolean) => {
+  const startSimilarRefresh = useCallback((targetId: string, ownerSignal: AbortSignal, current: () => boolean) => {
+    similarRead.current?.abort();
+    const controller = new AbortController();
+    similarRead.current = controller;
+    const combined = AbortSignal.any([ownerSignal, controller.signal]);
+    void api.similar(targetId, 16, combined).then(result => {
+      if (!combined.aborted && current()) setSimilar(result.Items);
+    }).catch(() => {}).finally(() => {
+      if (similarRead.current === controller) similarRead.current = null;
+      controller.abort();
+    });
+  }, []);
+
+  const readDetail = useCallback(async (
+    signal: AbortSignal,
+    current: () => boolean,
+    background: boolean,
+    ownerSignal?: AbortSignal,
+    ownerCurrent?: () => boolean,
+  ) => {
     let readingEpisodes = false;
     try {
       if (!current()) return;
-      const result = await api.item(id, signal);
+      // On background refreshes of an already-loaded Series, overlap item,
+      // seasons, episodes and next-up in one round-trip so secondary catalog
+      // notifications rarely interrupt a completed episode read.
+      const itemPromise = api.item(id, signal);
+      const speculative = background && loadedSeriesId.current === id ? {
+        seasons: settle(api.seasons(id, signal)),
+        episodes: settle(api.episodes(id, undefined, signal)),
+        nextUp: api.nextUp(id, signal).catch(() => undefined),
+      } : null;
+      const result = await itemPromise;
       signal.throwIfAborted();
       if (!current()) return;
       if (!background) setItem(result);
       if (result.Type === 'Series') {
         readingEpisodes = true;
-        const [seasonResult, episodeResult, nextResult, similarResult] = await Promise.all([
-          api.seasons(id, signal), api.episodes(id, undefined, signal), api.nextUp(id, signal).catch(() => undefined),
-          background ? api.similar(id, 16, signal).catch(() => undefined) : undefined,
-        ]);
+        let seasonResult;
+        let episodeResult;
+        let nextResult;
+        if (speculative) {
+          const [seasonsOutcome, episodesOutcome, resolvedNext] = await Promise.all([
+            speculative.seasons, speculative.episodes, speculative.nextUp,
+          ]);
+          if (!seasonsOutcome.ok) throw seasonsOutcome.reason;
+          if (!episodesOutcome.ok) throw episodesOutcome.reason;
+          seasonResult = seasonsOutcome.value;
+          episodeResult = episodesOutcome.value;
+          nextResult = resolvedNext;
+        } else {
+          [seasonResult, episodeResult, nextResult] = await Promise.all([
+            api.seasons(id, signal), api.episodes(id, undefined, signal), api.nextUp(id, signal).catch(() => undefined),
+          ]);
+        }
         signal.throwIfAborted();
         if (!current()) return;
         const nextEpisodes = episodeResult.Items;
@@ -444,10 +488,7 @@ export function DetailPage({ id }: { id: string }) {
           ?? available.find(episode => (episode.UserData?.PlaybackPositionTicks ?? 0) > 0 && !episode.UserData?.Played)
           ?? available.find(episode => !episode.UserData?.Played) ?? available[0];
         const defaultEpisode = resume ?? nextEpisodes[0];
-        if (similarResult) {
-          similarRead.current?.abort();
-          setSimilar(similarResult.Items);
-        }
+        loadedSeriesId.current = id;
         setSeasons(nextSeasons);
         setEpisodes(nextEpisodes);
         setResumeId(resume?.Id ?? '');
@@ -461,7 +502,10 @@ export function DetailPage({ id }: { id: string }) {
             ?? available.find(episode => inSeason(episode, season)) ?? nextEpisodes.find(episode => inSeason(episode, season));
           return { season, episode: focused?.Id ?? '' };
         });
+        if (background && ownerSignal && ownerCurrent) startSimilarRefresh(id, ownerSignal, ownerCurrent);
       } else {
+        loadedSeriesId.current = null;
+        similarRead.current?.abort();
         setSeasons([]);
         setEpisodes([]);
         setChoice({ season: '', episode: '' });
@@ -472,6 +516,7 @@ export function DetailPage({ id }: { id: string }) {
     } catch (reason) {
       if (!current()) return;
       if (reason instanceof ApiError && (reason.status === 403 || reason.status === 404)) {
+        loadedSeriesId.current = null;
         similarRead.current?.abort();
         setItem(null);
         setSeasons([]);
@@ -486,23 +531,24 @@ export function DetailPage({ id }: { id: string }) {
         if (background || readingEpisodes) notify(background ? '暂时无法刷新影片，请检查服务器连接。' : episodeLoadError);
       }
     }
-  }, [id, notify, setBackdrop]);
+  }, [id, notify, setBackdrop, startSimilarRefresh]);
 
   useLayoutEffect(() => {
+    if (loadedSeriesId.current !== id) loadedSeriesId.current = null;
     latestRead.current?.abort();
     const request = new AbortController();
     latestRead.current = request;
     const current = () => !request.signal.aborted && api.matchesSession(session);
     void readDetail(AbortSignal.any([request.signal, AbortSignal.timeout(15_000)]), current, false).finally(() => request.abort());
     return () => request.abort();
-  }, [readDetail, reload, revision, session]);
+  }, [id, readDetail, reload, revision, session]);
 
   const refreshDetail = useCallback(async (signal: AbortSignal, current: () => boolean) => {
     latestRead.current?.abort();
     const request = new AbortController();
     latestRead.current = request;
     try {
-      await readDetail(AbortSignal.any([signal, request.signal]), () => !request.signal.aborted && current(), true);
+      await readDetail(AbortSignal.any([signal, request.signal]), () => !request.signal.aborted && current(), true, signal, current);
     } finally { request.abort(); }
   }, [readDetail]);
   useLibraryRefresh(!item || item.Type === 'Series', refreshDetail);
