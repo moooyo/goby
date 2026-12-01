@@ -50,10 +50,11 @@ type manifest struct {
 // operations below are relative to its pinned directory descriptor. Files are
 // readable only after matching their persisted device/inode registration.
 type Store struct {
-	mu         sync.Mutex
-	cfg        Config
-	directory  *os.File
-	lock       *os.File
+	mu           sync.Mutex
+	cfg          Config
+	directory    *os.File
+	directoryDev uint64
+	lock         *os.File
 	lockID     identity
 	markerID   identity
 	registry   manifest
@@ -86,12 +87,12 @@ func Open(config Config) (*Store, error) {
 	if !validConfig(cfg) {
 		return nil, ErrInvalid
 	}
-	directory, err := openDirectory(cfg.Directory)
+	directory, directoryDev, err := openDirectory(cfg.Directory)
 	if err != nil {
 		return nil, ErrUnavailable
 	}
 	s := &Store{
-		cfg: cfg, directory: directory, readers: make(map[*Snapshot]struct{}),
+		cfg: cfg, directory: directory, directoryDev: directoryDev, readers: make(map[*Snapshot]struct{}),
 		now: time.Now, write: func(f *os.File, p []byte) (int, error) { return f.Write(p) },
 		syncFile: func(f *os.File) error { return f.Sync() }, freeBytes: availableBytes,
 	}
@@ -127,10 +128,10 @@ func validConfig(c Config) bool {
 		c.RetentionDays >= 1 && c.RetentionDays <= 365 && c.MinFreeBytes > 0 && c.MinFreeBytes <= 1<<40
 }
 
-func openDirectory(path string) (*os.File, error) {
+func openDirectory(path string) (*os.File, uint64, error) {
 	fd, err := syscall.Open("/", syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
 	for index, part := range parts {
@@ -139,22 +140,22 @@ func openDirectory(path string) (*os.File, error) {
 		if errors.Is(openErr, syscall.ENOENT) && index == len(parts)-1 {
 			if mkdirErr := syscall.Mkdirat(fd, part, 0700); mkdirErr != nil && !errors.Is(mkdirErr, syscall.EEXIST) {
 				syscall.Close(fd)
-				return nil, mkdirErr
+				return nil, 0, mkdirErr
 			}
 			next, openErr = syscall.Openat(fd, part, flags, 0)
 		}
 		syscall.Close(fd)
 		if openErr != nil {
-			return nil, openErr
+			return nil, 0, openErr
 		}
 		fd = next
 	}
 	var stat syscall.Stat_t
 	if err := syscall.Fstat(fd, &stat); err != nil || stat.Uid != uint32(os.Geteuid()) || stat.Mode&07777 != 0700 {
 		syscall.Close(fd)
-		return nil, ErrUnavailable
+		return nil, 0, ErrUnavailable
 	}
-	return os.NewFile(uintptr(fd), "diagnostics directory"), nil
+	return os.NewFile(uintptr(fd), "diagnostics directory"), uint64(stat.Dev), nil
 }
 
 func (s *Store) openFile(name string, flags int) (*os.File, syscall.Stat_t, error) {
@@ -397,6 +398,17 @@ func (s *Store) recoverFiles() error {
 	for index := 0; index < len(s.registry.Files); {
 		item := &s.registry.Files[index]
 		if item.Deleting {
+			if item.ID.Device != 0 && item.ID.Device != s.directoryDev {
+				// Linux dm/LVM device numbers can change across host reboots while
+				// keeping the same filesystem inode inside the pinned directory.
+				file, stat, err := s.openFile(item.Name, syscall.O_RDONLY)
+				if err == nil {
+					file.Close()
+					if uint64(stat.Dev) == s.directoryDev && stat.Ino == item.ID.Inode && stat.Size == item.Size {
+						item.ID.Device = s.directoryDev
+					}
+				}
+			}
 			if err := s.completeDeletionLocked(index); err != nil {
 				return err
 			}
@@ -406,9 +418,18 @@ func (s *Store) recoverFiles() error {
 		if !item.Closed {
 			flags = syscall.O_RDWR
 		}
-		file, stat, err := s.registeredFile(*item, flags)
+		file, stat, err := s.openFile(item.Name, flags)
 		if err != nil {
-			return err
+			return ErrUnavailable
+		}
+		if item.ID.Device == 0 || uint64(stat.Dev) != s.directoryDev || stat.Ino != item.ID.Inode ||
+			stat.Size < 0 || stat.Size > MaxReadBytes || item.Closed && stat.Size != item.Size {
+			file.Close()
+			return ErrUnavailable
+		}
+		if item.ID.Device != s.directoryDev {
+			item.ID.Device = s.directoryDev
+			changed = true
 		}
 		if !item.Closed {
 			// A crash can leave only the last record incomplete. Its bounded suffix

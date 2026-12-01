@@ -72,10 +72,10 @@ func basename(id string, final bool) string {
 	return "object-" + id + ".partial"
 }
 
-func openDirectory(path string) (*os.File, error) {
+func openDirectory(path string) (*os.File, uint64, error) {
 	fd, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	if err != nil {
-		return nil, ErrUnavailable
+		return nil, 0, ErrUnavailable
 	}
 	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
 	for i, part := range parts {
@@ -83,22 +83,22 @@ func openDirectory(path string) (*os.File, error) {
 		if errors.Is(openErr, unix.ENOENT) && i == len(parts)-1 {
 			if createErr := unix.Mkdirat(fd, part, 0700); createErr != nil && !errors.Is(createErr, unix.EEXIST) {
 				unix.Close(fd)
-				return nil, ErrUnavailable
+				return nil, 0, ErrUnavailable
 			}
 			next, openErr = unix.Openat(fd, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 		}
 		unix.Close(fd)
 		if openErr != nil {
-			return nil, ErrUnavailable
+			return nil, 0, ErrUnavailable
 		}
 		fd = next
 	}
 	var st unix.Stat_t
 	if unix.Fstat(fd, &st) != nil || st.Mode&07777 != 0700 || st.Uid != uint32(os.Geteuid()) {
 		unix.Close(fd)
-		return nil, ErrUnavailable
+		return nil, 0, ErrUnavailable
 	}
-	return os.NewFile(uintptr(fd), "backup directory"), nil
+	return os.NewFile(uintptr(fd), "backup directory"), uint64(st.Dev), nil
 }
 
 func (s *Store) openFile(name string, flags int) (*os.File, unix.Stat_t, error) {

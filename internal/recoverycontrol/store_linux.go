@@ -88,8 +88,9 @@ func Open(ctx context.Context, directory, deploymentID string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	rebindMarker := false
 	if markerFile.Present {
-		if err := decode(data, &s.marker); err != nil || s.marker.Version != 1 || !validHex(s.marker.DeploymentID, 32) || !validHex(s.marker.StoreID, 32) || s.marker.Lock == (identity{}) {
+		if err := decode(data, &s.marker); err != nil || s.marker.Version != 1 || !validHex(s.marker.DeploymentID, 32) || !validHex(s.marker.StoreID, 32) || s.marker.Lock.Device == 0 || s.marker.Lock.Inode == 0 {
 			return nil, ErrUnavailable
 		}
 		if s.marker.DeploymentID != deploymentID {
@@ -97,7 +98,7 @@ func Open(ctx context.Context, directory, deploymentID string) (*Store, error) {
 		}
 		s.markerFile = markerFile
 		file, stat, err := openRegular(root, lockName, unix.O_RDWR)
-		if err != nil || stat.Size != 0 || statIdentity(stat) != s.marker.Lock {
+		if err != nil || stat.Size != 0 || uint64(stat.Dev) != s.directoryID.Device || stat.Ino != s.marker.Lock.Inode {
 			if file != nil {
 				file.Close()
 			}
@@ -105,6 +106,7 @@ func Open(ctx context.Context, directory, deploymentID string) (*Store, error) {
 		}
 		s.lock = file
 		s.lockID = statIdentity(stat)
+		rebindMarker = s.marker.Lock.Device != s.directoryID.Device
 	} else {
 		names, err := directoryNames(root)
 		if err != nil {
@@ -158,6 +160,16 @@ func Open(ctx context.Context, directory, deploymentID string) (*Store, error) {
 		s.proofFile = file
 		data, _ = encode(s.marker)
 		file, err = s.replace(ctx, markerName, data, trackedFile{})
+		if err != nil {
+			return nil, err
+		}
+		s.markerFile = file
+	} else if rebindMarker {
+		// Linux dm/LVM device numbers can change across host reboots while
+		// preserving the same lock inode inside the pinned root directory.
+		s.marker.Lock = s.lockID
+		data, _ := encode(s.marker)
+		file, err := s.replace(ctx, markerName, data, s.markerFile)
 		if err != nil {
 			return nil, err
 		}
@@ -244,7 +256,7 @@ func (s *Store) load(ctx context.Context) error {
 		return err
 	}
 	s.proofFile = file
-	_, file, err = readFile(ctx, s.directory, currentName, maxRecordBytes)
+	currentData, file, err := readFile(ctx, s.directory, currentName, maxRecordBytes)
 	if err != nil {
 		return err
 	}
@@ -252,8 +264,60 @@ func (s *Store) load(ctx context.Context) error {
 		return ErrRecoveryRequired
 	}
 	s.currentFile = file
+	if err := s.rebindProofDevicesOnOpen(ctx, currentData, file); err != nil {
+		return err
+	}
 	_, _, err = s.readCurrent(ctx)
 	return err
+}
+
+func (s *Store) rebindProofDevicesOnOpen(ctx context.Context, currentData []byte, currentFile trackedFile) error {
+	rootDev := s.directoryID.Device
+	needCandidate := s.proof.Candidate.Identity.Device != rootDev
+	needBefore := s.proof.Before != nil && s.proof.Before.Identity.Device != rootDev
+	if !needCandidate && !needBefore {
+		return nil
+	}
+	if err := s.validateProof(); err != nil {
+		return err
+	}
+	if s.proof.Candidate.Identity.Device == 0 || s.proof.Candidate.Identity.Inode == 0 {
+		return ErrRecoveryRequired
+	}
+	if s.proof.Before != nil && (s.proof.Before.Identity.Device == 0 || s.proof.Before.Identity.Inode == 0 || s.proof.Before.Identity.Inode == s.proof.Candidate.Identity.Inode) {
+		return ErrRecoveryRequired
+	}
+	if currentFile.Identity.Device != rootDev {
+		return ErrRecoveryRequired
+	}
+	var current record
+	if err := decode(currentData, &current); err != nil {
+		return err
+	}
+	if current.Version != 1 || current.DeploymentID != s.marker.DeploymentID || current.StoreID != s.marker.StoreID {
+		return ErrRecoveryRequired
+	}
+	matches := func(ref recordReference) bool {
+		return ref.Revision == current.Revision && ref.Digest == currentFile.Digest &&
+			ref.PreviousDigest == current.PreviousDigest && ref.Identity.Inode == currentFile.Identity.Inode
+	}
+	if !matches(s.proof.Candidate) && (s.proof.Before == nil || !matches(*s.proof.Before)) {
+		return ErrRecoveryRequired
+	}
+	s.proof.Candidate.Identity.Device = rootDev
+	if s.proof.Before != nil {
+		s.proof.Before.Identity.Device = rootDev
+	}
+	proofData, err := encode(s.proof)
+	if err != nil {
+		return err
+	}
+	proofFile, err := s.replace(ctx, proofName, proofData, s.proofFile)
+	if err != nil {
+		return err
+	}
+	s.proofFile = proofFile
+	return nil
 }
 
 func (s *Store) validateProof() error {

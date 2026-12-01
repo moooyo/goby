@@ -80,13 +80,14 @@ func Open(ctx context.Context, directory string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	rebindMarker := false
 	if markerFile.Present {
-		if err := decode(data, &s.marker); err != nil || s.marker.Version != 1 || !validHex(s.marker.DeploymentID, 32) || s.marker.Lock == (identity{}) {
+		if err := decode(data, &s.marker); err != nil || s.marker.Version != 1 || !validHex(s.marker.DeploymentID, 32) || s.marker.Lock.Device == 0 || s.marker.Lock.Inode == 0 {
 			return nil, ErrUnavailable
 		}
 		s.markerFile = markerFile
 		file, stat, err := openRegular(root, lockName, unix.O_RDWR)
-		if err != nil || stat.Size != 0 || fileIdentity(stat) != s.marker.Lock {
+		if err != nil || stat.Size != 0 || uint64(stat.Dev) != s.directoryID.Device || stat.Ino != s.marker.Lock.Inode {
 			if file != nil {
 				file.Close()
 			}
@@ -94,6 +95,7 @@ func Open(ctx context.Context, directory string) (*Store, error) {
 		}
 		s.lock = file
 		s.lockID = fileIdentity(stat)
+		rebindMarker = s.marker.Lock.Device != s.directoryID.Device
 	} else {
 		names, err := listNames(root)
 		if err != nil {
@@ -127,6 +129,16 @@ func Open(ctx context.Context, directory string) (*Store, error) {
 		}
 		data, _ := encode(s.marker)
 		written, err := s.atomicWrite(ctx, markerName, data, trackedFile{})
+		if err != nil {
+			return nil, err
+		}
+		s.markerFile = written
+	} else if rebindMarker {
+		// Linux dm/LVM device numbers can change across host reboots while
+		// preserving the same lock inode inside the pinned root directory.
+		s.marker.Lock = s.lockID
+		data, _ := encode(s.marker)
+		written, err := s.atomicWrite(ctx, markerName, data, s.markerFile)
 		if err != nil {
 			return nil, err
 		}
@@ -253,7 +265,78 @@ func (s *Store) load(ctx context.Context) error {
 		s.journal = &value
 	}
 	s.journalFile = file
+	if err := s.rebindRegistryDevicesOnOpen(ctx); err != nil {
+		return err
+	}
 	return s.verify(ctx)
+}
+
+func (s *Store) rebindRegistryDevicesOnOpen(ctx context.Context) error {
+	rootDev := s.directoryID.Device
+	changed := false
+	for index := range s.registry.Generations {
+		entry := &s.registry.Generations[index]
+		if entry.Directory == (identity{}) {
+			continue
+		}
+		needDir := entry.Directory.Device != rootDev
+		needCfg := entry.Config.Identity != (identity{}) && entry.Config.Identity.Device != rootDev
+		needMaster := entry.Master != nil && entry.Master.Identity != (identity{}) && entry.Master.Identity.Device != rootDev
+		if !needDir && !needCfg && !needMaster {
+			continue
+		}
+		if entry.Directory.Device == 0 || entry.Directory.Inode == 0 {
+			return ErrUnavailable
+		}
+		fd, err := unix.Openat(int(s.directory.Fd()), generationName(entry.ID), unix.O_RDONLY|unix.O_CLOEXEC|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+		if err != nil {
+			return ErrUnavailable
+		}
+		dir := os.NewFile(uintptr(fd), "lifecycle generation")
+		var stat unix.Stat_t
+		if err := unix.Fstat(fd, &stat); err != nil || !ownedDirectory(stat) || uint64(stat.Dev) != rootDev || stat.Ino != entry.Directory.Inode {
+			dir.Close()
+			return ErrUnavailable
+		}
+		if needDir {
+			entry.Directory.Device = rootDev
+			changed = true
+		}
+		rebindFile := func(expected *registeredFile) error {
+			if expected == nil || expected.Identity == (identity{}) || expected.Identity.Device == rootDev {
+				return nil
+			}
+			if expected.Identity.Device == 0 || expected.Identity.Inode == 0 {
+				return ErrUnavailable
+			}
+			_, actual, err := readRegular(ctx, dir, expected.Name, expected.Size)
+			if err != nil {
+				return err
+			}
+			if !actual.Present || actual.Identity.Device != rootDev || actual.Identity.Inode != expected.Identity.Inode || actual.Digest != expected.SHA256 {
+				return ErrUnavailable
+			}
+			expected.Identity.Device = rootDev
+			changed = true
+			return nil
+		}
+		cfgErr := rebindFile(&entry.Config)
+		var masterErr error
+		if cfgErr == nil {
+			masterErr = rebindFile(entry.Master)
+		}
+		dir.Close()
+		if cfgErr != nil {
+			return cfgErr
+		}
+		if masterErr != nil {
+			return masterErr
+		}
+	}
+	if changed {
+		return s.persistRegistry(ctx)
+	}
+	return nil
 }
 
 func temporaryName(name string) bool {

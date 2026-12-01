@@ -22,6 +22,7 @@ type Store struct {
 	mu                          sync.Mutex
 	cfg                         Config
 	directory                   *os.File
+	directoryDev                uint64
 	lock                        *os.File
 	markerID, lockID, catalogID fileID
 	ownership                   marker
@@ -46,11 +47,11 @@ func Open(config Config) (*Store, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	dir, err := openDirectory(cfg.Directory)
+	dir, dirDev, err := openDirectory(cfg.Directory)
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{cfg: cfg, directory: dir, writers: make(map[string]*Writer), readers: make(map[*Snapshot]string), scratchFiles: make(map[*Scratch]scratchReservation), protected: make(map[string]int), now: time.Now, syncFile: func(f *os.File) error { return f.Sync() }, freeBytes: availableBytes}
+	s := &Store{cfg: cfg, directory: dir, directoryDev: dirDev, writers: make(map[string]*Writer), readers: make(map[*Snapshot]string), scratchFiles: make(map[*Scratch]scratchReservation), protected: make(map[string]int), now: time.Now, syncFile: func(f *os.File) error { return f.Sync() }, freeBytes: availableBytes}
 	success := false
 	defer func() {
 		if !success {
@@ -239,6 +240,17 @@ func (s *Store) recover() error {
 	for index := 0; index < len(s.registry.Entries); {
 		rec := s.registry.Entries[index]
 		if rec.Deleting {
+			if rec.Identity.Device != 0 && rec.Identity.Inode != 0 && rec.Identity.Device != s.directoryDev {
+				// Linux dm/LVM device numbers can change across host reboots while
+				// keeping the same filesystem inode inside the pinned directory.
+				f, st, openErr := s.openFile(basename(rec.Metadata.ID, rec.FinalName), unix.O_RDONLY)
+				if openErr == nil {
+					f.Close()
+					if uint64(st.Dev) == s.directoryDev && st.Ino == rec.Identity.Inode {
+						s.registry.Entries[index].Identity.Device = s.directoryDev
+					}
+				}
+			}
 			if err := s.finishDeletion(index); err != nil {
 				return err
 			}
@@ -265,6 +277,7 @@ func (s *Store) recover() error {
 			name = basename(rec.Metadata.ID, true)
 			f, st, openErr = s.openFile(name, unix.O_RDONLY)
 		}
+		reboundDevice := false
 		if (rec.Phase == "creating" || rec.Phase == "writing") && errors.Is(openErr, unix.ENOENT) {
 			openErr = nil
 		} else {
@@ -272,7 +285,7 @@ func (s *Store) recover() error {
 				return ErrUnavailable
 			}
 			f.Close()
-			if identity(st) != rec.Identity || st.Size < 0 || st.Size > s.cfg.MaxObjectBytes {
+			if rec.Identity.Device == 0 || uint64(st.Dev) != s.directoryDev || st.Ino != rec.Identity.Inode || st.Size < 0 || st.Size > s.cfg.MaxObjectBytes {
 				return ErrUnavailable
 			}
 			if rec.Phase == "prepared" || rec.Phase == "publishing" || rec.Phase == "ready" {
@@ -280,14 +293,19 @@ func (s *Store) recover() error {
 					return ErrIntegrity
 				}
 			}
+			if rec.Identity.Device != s.directoryDev {
+				rec.Identity.Device = s.directoryDev
+				reboundDevice = true
+			}
 		}
-		if rec.Phase == "ready" {
-			index++
-			continue
-		}
-		if rec.Phase == "prepared" && rec.Metadata.State != StateWriting {
-			// Explicit terminal results survive restarts. Only a still-running
-			// job or publishing intent is classified as interrupted by recovery.
+		if rec.Phase == "ready" || (rec.Phase == "prepared" && rec.Metadata.State != StateWriting) {
+			if reboundDevice {
+				next := s.clone()
+				next.Entries[index] = rec
+				if err := s.persist(next); err != nil {
+					return err
+				}
+			}
 			index++
 			continue
 		}
