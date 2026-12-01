@@ -3,6 +3,7 @@ package library
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"reflect"
 
 	"github.com/jackc/pgx/v5"
@@ -50,8 +51,26 @@ func (state *scanState) deferredFolderNFO(relative, path, itemType, parentID str
 	var proof nfoIngestProof
 	check := !reject && snapshot.id != "" && snapshot.path == path && snapshot.itemType == itemType &&
 		snapshot.parentID == parentID && !snapshot.pending
+	var walkAbsentLease *scannedDirectoryLease
+	if !reject && !check && snapshot.id == "" && source != nil {
+		if lease, absent := state.walkNFOAbsent(source.relative, candidates); absent {
+			walkAbsentLease = lease
+		}
+	}
+	provedAbsent := false
 	saveRecovery := state.store.nfoRecoveryWritable(state.root) && !skipNFORecovery
 	if err := source.readMetadata(state.task.ctx, state, func(ctx context.Context) error {
+		if walkAbsentLease != nil {
+			if curStat, statErr := source.directory.Stat("."); statErr == nil && sameSubtitleDirectoryInfo(walkAbsentLease.info, curStat) {
+				entries := make([]nfoIngestEntry, 0, len(candidates))
+				for _, candidate := range candidates {
+					entries = append(entries, nfoIngestEntry{name: filepath.Base(candidate)})
+				}
+				proof = nfoIngestProof{directory: curStat, entries: entries}
+				provedAbsent = true
+			}
+			return ctx.Err()
+		}
 		if !check {
 			return ctx.Err()
 		}
@@ -65,16 +84,21 @@ func (state *scanState) deferredFolderNFO(relative, path, itemType, parentID str
 	}); err != nil {
 		return localMetadata{}, err
 	}
-	accepted, reuse := reusableScannedNFO(snapshot.local, observation, proof, kind, itemType, nil, *request)
-	if check && reuse {
+	if provedAbsent {
 		source.nfoProof = proof
-		request.nfoReuse = &snapshot
-		request.reuseAcceptedNFO()
-		if saveRecovery {
-			state.captureScannedNFORecovery(request, source.row, source.relative, itemType, true, observation, &source.nfoProof, accepted, 0)
+		request.nfo = false
+	} else {
+		accepted, reuse := reusableScannedNFO(snapshot.local, observation, proof, kind, itemType, nil, *request)
+		if check && reuse {
+			source.nfoProof = proof
+			request.nfoReuse = &snapshot
+			request.reuseAcceptedNFO()
+			if saveRecovery {
+				state.captureScannedNFORecovery(request, source.row, source.relative, itemType, true, observation, &source.nfoProof, accepted, 0)
+			}
+		} else if snapshot.id != "" {
+			request.nfoCheck = scanNFOPending
 		}
-	} else if snapshot.id != "" {
-		request.nfoCheck = scanNFOPending
 	}
 	local := state.applyLocalNFO(localNFOObservation{disabled: true}, kind, snapshot.local)
 	return state.seasonNumbering(local, itemType, request.index), nil

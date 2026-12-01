@@ -39,6 +39,8 @@ type scannedDirectoryLease struct {
 	parent            *scannedDirectoryLease
 	file              *os.File
 	info              os.FileInfo
+	nfoNames          map[string]struct{}
+	walkSubtitles     *subtitleDirectoryIndex
 	walkFinished      bool
 	pendingFiles      int
 	pendingChildren   int
@@ -245,7 +247,8 @@ func (state *scanState) walk(relative string, current hierarchy, depth int) erro
 	return state.walkWithParent(relative, current, depth, nil)
 }
 
-func (state *scanState) enterDirectory(key, relative string, parent *scannedDirectoryLease, directory *os.File, info os.FileInfo) *scannedDirectoryLease {
+func (state *scanState) enterDirectory(key, relative string, parent *scannedDirectoryLease, directory *os.File, info os.FileInfo,
+	nfoNames map[string]struct{}, walkSubtitles *subtitleDirectoryIndex) *scannedDirectoryLease {
 	if state.directoryIdentities == nil {
 		state.directoryIdentities = make(map[string]os.FileInfo)
 	}
@@ -253,7 +256,8 @@ func (state *scanState) enterDirectory(key, relative string, parent *scannedDire
 		state.activeDirs = make(map[string]*scannedDirectoryLease)
 	}
 	state.directoryIdentities[key] = info
-	lease := &scannedDirectoryLease{key: key, relative: relative, parent: parent, file: directory, info: info}
+	lease := &scannedDirectoryLease{key: key, relative: relative, parent: parent, file: directory, info: info,
+		nfoNames: nfoNames, walkSubtitles: walkSubtitles}
 	if parent != nil {
 		parent.pendingChildren++
 	}
@@ -261,11 +265,31 @@ func (state *scanState) enterDirectory(key, relative string, parent *scannedDire
 	return lease
 }
 
+// walkNFOAbsent reports whether the walker's raw directory listing already
+// observed that none of the candidate NFO basenames existed in this directory.
+func (state *scanState) walkNFOAbsent(directory string, candidates []string) (*scannedDirectoryLease, bool) {
+	if len(candidates) == 0 || state.activeDirs == nil {
+		return nil, false
+	}
+	lease := state.activeDirs[filepath.Clean(directory)]
+	if lease == nil || lease.info == nil || media.FileChangeTime(lease.info) <= 0 {
+		return nil, false
+	}
+	for _, candidate := range candidates {
+		if _, exists := lease.nfoNames[filepath.Base(candidate)]; exists {
+			return nil, false
+		}
+	}
+	return lease, true
+}
+
 func (state *scanState) releaseDirectoryResources(lease *scannedDirectoryLease) error {
 	if lease == nil || lease.resourcesReleased {
 		return nil
 	}
 	lease.resourcesReleased = true
+	lease.nfoNames = nil
+	lease.walkSubtitles = nil
 	var closeErr error
 	if lease.file != nil {
 		closeErr = lease.file.Close()
@@ -412,6 +436,27 @@ func (state *scanState) walkWithParent(relative string, current hierarchy, depth
 	if err != nil {
 		return err
 	}
+	// Capture NFO presence and a subtitle index from the raw directory listing
+	// before classification removes auxiliary entries. Any later directory
+	// modification invalidates these snapshots via mtime/ctime rechecks.
+	var nfoNames map[string]struct{}
+	hasMedia := false
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasSuffix(strings.ToLower(name), ".nfo") {
+			if nfoNames == nil {
+				nfoNames = make(map[string]struct{})
+			}
+			nfoNames[name] = struct{}{}
+		}
+		if !hasMedia && entry.Type().IsRegular() && !ignoredName(name) && scannedMediaKind(name, state.library.CollectionType) != "" {
+			hasMedia = true
+		}
+	}
+	var walkSubtitles *subtitleDirectoryIndex
+	if hasMedia {
+		walkSubtitles = newSubtitleDirectoryIndex(entries, state.library.CollectionType, info)
+	}
 	// Keep the raw listing in reconciliation evidence. Exclusion is a scan
 	// policy, not evidence that a system directory is absent from storage.
 	entries = slices.DeleteFunc(entries, func(entry os.DirEntry) bool {
@@ -425,7 +470,7 @@ func (state *scanState) walkWithParent(relative string, current hierarchy, depth
 		return err
 	}
 	directoryKey := filepath.Clean(relative)
-	lease := state.enterDirectory(directoryKey, relative, parentLease, directory, info)
+	lease := state.enterDirectory(directoryKey, relative, parentLease, directory, info, nfoNames, walkSubtitles)
 	directory = nil
 	if state.probePool == nil {
 		defer func() {
@@ -711,6 +756,26 @@ func (state *scanState) publishScannedMediaAttempt(path, kind string, current hi
 	if err != nil {
 		return err
 	}
+	// When a deferred fast scan already observed that none of this item's
+	// candidate NFO files existed and no prior or pending local NFO layer needs
+	// reconciliation, prove NFO absence inline so the item does not enter the
+	// import_nfo policy gate.
+	directoryPath := filepath.Clean(filepath.Dir(path))
+	var walkAbsentLease *scannedDirectoryLease
+	if deferred.nfo && !rejectNFO && !checkDeferredNFO && !stored.pendingNFO &&
+		stored.local.value == nil && stored.local.hash == "" && stored.local.path == "" &&
+		validImageScanPath(path) {
+		if lease, absent := state.walkNFOAbsent(directoryPath, candidates); absent {
+			walkAbsentLease = lease
+			if nfoProof == nil && deferred.directoryIdentity != "" {
+				nfoProof = &scannedNFOProof{directory: directoryPath, identity: deferred.directoryIdentity}
+			}
+		}
+	}
+	var dirLease *scannedDirectoryLease
+	if state.activeDirs != nil {
+		dirLease = state.activeDirs[directoryPath]
+	}
 	binding, err := pairSource.readBinding(state.task.ctx, state.store.pool, false)
 	if err != nil {
 		return err
@@ -723,6 +788,7 @@ func (state *scanState) publishScannedMediaAttempt(path, kind string, current hi
 	var sidecarObservation cachedSidecarObservation
 	var currentInfo os.FileInfo
 	var pathErr error
+	var provedAbsentNFO, knownNoDiskSubtitles bool
 	writableRecovery := scanIngestVideoLibrary(state.library) && state.store.nfoRecoveryWritable(state.root)
 	if err := input.primary.runPublicationMetadata(input.primary.publicationIO, func(ctx context.Context) error {
 		var err error
@@ -741,6 +807,31 @@ func (state *scanState) publishScannedMediaAttempt(path, kind string, current hi
 		}
 		if err != nil {
 			return err
+		}
+		if walkAbsentLease != nil || (dirLease != nil && dirLease.walkSubtitles != nil) {
+			if dirStat, statErr := state.opened.Lstat(directoryPath); statErr == nil {
+				if walkAbsentLease != nil && nfoProof != nil && sameSubtitleDirectoryInfo(walkAbsentLease.info, dirStat) {
+					entries := make([]nfoIngestEntry, 0, len(candidates))
+					for _, candidate := range candidates {
+						entries = append(entries, nfoIngestEntry{name: filepath.Base(candidate)})
+					}
+					nfoProof.nfo = nfoIngestProof{directory: dirStat, entries: entries}
+					provedAbsentNFO = true
+				}
+				if dirLease != nil && dirLease.walkSubtitles != nil && sameSubtitleDirectoryInfo(dirLease.walkSubtitles.info, dirStat) {
+					if state.subtitleDirectories == nil {
+						state.subtitleDirectories = make(map[string]*subtitleDirectoryIndex)
+					}
+					if state.subtitleDirectories[directoryPath] == nil {
+						state.subtitleDirectories[directoryPath] = dirLease.walkSubtitles
+					}
+					subCandidates, subOverflow := dirLease.walkSubtitles.candidates(path)
+					bitmapSelection := dirLease.walkSubtitles.bitmap.selection(path)
+					if !subOverflow && len(subCandidates) == 0 && !bitmapSelection.overflow && len(bitmapSelection.present) == 0 {
+						knownNoDiskSubtitles = true
+					}
+				}
+			}
 		}
 		currentInfo, pathErr = state.opened.Lstat(path)
 		if unchanged && stored.id != "" && (deferred.images || !stored.hasLocalImages) && pathErr == nil && sameMediaSourceFile(info, currentInfo) {
@@ -762,6 +853,9 @@ func (state *scanState) publishScannedMediaAttempt(path, kind string, current hi
 	if sidecarObservation.sourceChanged || pathErr != nil || !currentInfo.Mode().IsRegular() || !sameMediaSourceFile(info, currentInfo) {
 		state.warnings++
 		return state.store.persistProgress(state.task)
+	}
+	if provedAbsentNFO {
+		deferred.nfo = false
 	}
 	// Hierarchy selection is computed above, but source rejection must precede
 	// every virtual-folder write for cached and newly probed media alike.
@@ -821,7 +915,7 @@ func (state *scanState) publishScannedMediaAttempt(path, kind string, current hi
 			state.captureScannedNFORecovery(&deferred, input.primary.row, path, itemType, false, nfoObservation, &nfoProof.nfo, local, media.FileChangeTime(info))
 		}
 	}
-	if nfoProof != nil && deferred.nfoReuse == nil && (nfoObservation.disabled || rejected) {
+	if nfoProof != nil && deferred.nfoReuse == nil && !provedAbsentNFO && (nfoObservation.disabled || rejected) {
 		// No candidate identity is asserted on a pending scan. The directory
 		// still has to be the one captured by the walker and queued for retry.
 		nfoProof.nfo = nfoIngestProof{}
@@ -1140,8 +1234,15 @@ func (state *scanState) publishScannedMediaAttempt(path, kind string, current hi
 	if publicationProgress != nil {
 		completionRequired = true
 	}
-	if err := state.scanSubtitles(id, path, probe); err != nil {
-		return err
+	// A newly allocated ID absent before the successful primary write has no
+	// older subtitle or image rows because both sidecar tables reference items(id).
+	// When the directory listing also verified no subtitle candidates, skip the
+	// redundant empty-subtitle scan, ownership lock, and bitmap existence query.
+	knownNoExistingSubtitles := stored.id == "" && !beforeCatalog.present
+	if !(knownNoDiskSubtitles && knownNoExistingSubtitles) {
+		if err := state.scanSubtitles(id, path, probe); err != nil {
+			return err
+		}
 	}
 	// A newly allocated ID absent before the successful primary write had no
 	// older image rows: item_images requires an existing item through its FK.
@@ -1502,24 +1603,31 @@ func (state *scanState) findStoredFileForRole(relative string, info os.FileInfo,
 	}
 	// An inode match is only a rename candidate when the old path disappeared.
 	// Size and modification time reduce accidental reuse after inode recycling.
-	// Keep claim exclusion in SQL before LIMIT so claimed identities cannot
-	// consume the existing rename-candidate window.
-	excluded := state.claimedScannedIDs(relative, role)
+	// Filter already-claimed identities in memory while streaming ordered rows
+	// so large libraries avoid sending all visited IDs in a SQL array parameter
+	// while still preserving the 8-unclaimed-candidate window.
+	const maxRenameCandidates = 8
 	rows, err := state.store.pool.Query(state.task.ctx, "SELECT "+storedFileColumns+` FROM items
-		WHERE library_id = $1 AND file_identity = $2 AND NOT is_folder AND file_size = $3
-		AND modified_at = $4 AND NOT (id=ANY($5::text[])) AND `+database.CatalogPathVisibleSQL("items")+` AND `+visibility+` ORDER BY created_at, id LIMIT 8`,
-		state.library.ID, identity, info.Size(), catalogModifiedTime(info), excluded)
+		WHERE library_id = $1 AND file_identity = $2 AND file_identity <> '' AND NOT is_folder AND file_size = $3
+		AND modified_at = $4 AND `+database.CatalogPathVisibleSQL("items")+` AND `+visibility+` ORDER BY created_at, id`,
+		state.library.ID, identity, info.Size(), catalogModifiedTime(info))
 	if err != nil {
 		return storedFile{}, err
 	}
-	candidates := make([]storedFile, 0)
+	candidates := make([]storedFile, 0, maxRenameCandidates)
 	for rows.Next() {
-		candidate, err := readStoredFile(rows)
+		candidate, err := readStoredFileAccepted(rows, func(id string) bool { return state.scannedIDAvailable(id, relative, role) })
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue
+		}
 		if err != nil {
 			rows.Close()
 			return storedFile{}, err
 		}
 		candidates = append(candidates, candidate)
+		if len(candidates) == maxRenameCandidates {
+			break
+		}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {

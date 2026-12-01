@@ -2,8 +2,6 @@ package library
 
 import (
 	"fmt"
-	"reflect"
-	"sort"
 	"testing"
 )
 
@@ -50,23 +48,15 @@ func TestScannedIDAvailabilityPreservesClaimScopeAndOwnership(t *testing.T) {
 	}
 }
 
-func TestScannedIDAvailabilityMatchesRenameExclusions(t *testing.T) {
+func TestScannedIDAvailabilityScalesWithoutCopy(t *testing.T) {
 	claims := make(map[string]string, 20000)
 	for index := 0; index < 20000; index++ {
 		claims[fmt.Sprintf("item-%05d", index)] = fmt.Sprintf("ordinary:root-a:Film-%05d.mp4", index)
 	}
 	state := &scanState{root: libraryRoot{id: "root-a"}, themes: &themeScan{}, themeLibrary: &themeLibraryScan{claimed: claims}}
-	excluded := state.claimedScannedIDs("Film-12345.mp4", scannedRoleOrdinary)
-	sort.Strings(excluded)
-	want := make([]string, 0, len(claims)-1)
-	for id := range claims {
-		if id != "item-12345" {
-			want = append(want, id)
-		}
-	}
-	sort.Strings(want)
-	if !reflect.DeepEqual(excluded, want) || !state.scannedIDAvailable("item-12345", "Film-12345.mp4", scannedRoleOrdinary) ||
+	if !state.scannedIDAvailable("item-12345", "Film-12345.mp4", scannedRoleOrdinary) ||
+		!state.scannedIDAvailable("brand-new", "Film-99999.mp4", scannedRoleOrdinary) ||
 		state.scannedIDAvailable("item-00001", "Film-12345.mp4", scannedRoleOrdinary) {
-		t.Fatal("single-ID lookup diverged from complete rename claim exclusion")
+		t.Fatal("single-ID availability check diverged under large claim set")
 	}
 }

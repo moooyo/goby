@@ -288,24 +288,6 @@ func (state *scanState) scannedIDAvailable(id, relative string, role scannedMedi
 	return !present || claimed == string(role)+":"+state.root.id+":"+relative
 }
 
-func (state *scanState) claimedScannedIDs(relative string, role scannedMediaRole) []string {
-	result := []string{}
-	if state.themes == nil {
-		return result
-	}
-	claims := state.themes.claimed
-	if state.themeLibrary != nil {
-		claims = state.themeLibrary.claimed
-	}
-	key := string(role) + ":" + state.root.id + ":" + relative
-	for id, claimed := range claims {
-		if claimed != key {
-			result = append(result, id)
-		}
-	}
-	return result
-}
-
 func (state *scanState) recordThemePrimary(relative, id, itemType string) {
 	if state.themes == nil || itemType != "Movie" {
 		return

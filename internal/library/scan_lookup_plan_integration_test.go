@@ -305,9 +305,9 @@ func TestScanLookupPlanPreservesRoleAndRenameCalls(t *testing.T) {
 		t.Fatalf("enabled ordinary lookup lost its inode fallback: id=%q queries=%d error=%v", stored.id, len(queries), err)
 	}
 	if !reflect.DeepEqual(queries[0].Args, []any{pgx.QueryExecModeCacheStatement, fixture.state.root.id, relative}) ||
-		!reflect.DeepEqual(queries[1].Args, []any{base.library.ID, fileIdentity(info), info.Size(), catalogModifiedTime(info), []string{"unrelated-claim"}}) ||
-		!strings.Contains(queries[1].SQL, "NOT (id=ANY($5::text[]))") || !strings.HasSuffix(queries[1].SQL, "ORDER BY created_at, id LIMIT 8") {
-		t.Fatal("inode fallback changed its unmodified five arguments, claim exclusion or candidate limit")
+		!reflect.DeepEqual(queries[1].Args, []any{base.library.ID, fileIdentity(info), info.Size(), catalogModifiedTime(info)}) ||
+		strings.Contains(queries[1].SQL, "NOT (id=ANY(") || !strings.HasSuffix(queries[1].SQL, "ORDER BY created_at, id") {
+		t.Fatalf("inode fallback changed its four scalar arguments or ordering: args=%#v sql=%s", queries[1].Args, queries[1].SQL)
 	}
 	if plan := fixture.lookupPlan(t, queries[1].SQL); plan.count != 0 {
 		t.Fatal("inode fallback unexpectedly opted into a named plan")

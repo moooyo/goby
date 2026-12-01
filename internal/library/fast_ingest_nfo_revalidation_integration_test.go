@@ -127,9 +127,13 @@ func primeFastIngestNFOWarmScan(t *testing.T, ctx context.Context, pool *pgxpool
 	images := EffectiveLibraryOptions(collection).EnableLocalImages
 	first := libraryIntegrationScan(t, ctx, store, collection.ID, "Completed")
 	item := nfoCatalogItem(t, ctx, store, viewer, collection.ID, path)
-	assertFastIngestNFOPhases(t, ctx, pool, item.ID, first.ID, true, images)
-	if err := runEpisodePairTestImport(t, ctx, pool, store, collection); err != nil {
-		t.Fatalf("accept the baseline sidecar state: %v", err)
+	// Cold fast scans prove NFO absence inline when no candidate NFO exists on
+	// disk, skipping the import_nfo queue entry while keeping artwork deferred.
+	assertFastIngestNFOPhases(t, ctx, pool, item.ID, first.ID, document != "", images)
+	if document != "" {
+		if err := runEpisodePairTestImport(t, ctx, pool, store, collection); err != nil {
+			t.Fatalf("accept the baseline sidecar state: %v", err)
+		}
 	}
 	accepted := nfoCatalogItem(t, ctx, store, viewer, collection.ID, path)
 	if document == "" {
