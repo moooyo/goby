@@ -72,6 +72,7 @@ type scanState struct {
 	reconciliation       *scanReconciliationEvidence
 	reconciliationPass   *scanReconciliationPass
 	seenIDs              map[string]bool
+	emptyAtStart         bool
 	sourceRoot           *scanSourceRootWitness
 	walkIO               *PrimaryRootIO
 	walkRow              rootBindingRow
@@ -144,6 +145,10 @@ func (s *Store) scanLibrary(task *scanTask) (message string, resultErr error) {
 	if err != nil {
 		return "Pending local metadata could not be checked", err
 	}
+	var emptyAtStart bool
+	if err := s.pool.QueryRow(task.ctx, `SELECT NOT EXISTS(SELECT 1 FROM items WHERE library_id = $1 AND id <> $1)`, library.ID).Scan(&emptyAtStart); err != nil {
+		return "Existing library catalog state could not be checked", err
+	}
 	warnings, failedRoots, numberingConflicts := 0, 0, 0
 	themeOwners := &themeLibraryScan{roots: make(map[string]*scanState), expected: scanRoots,
 		claimed: make(map[string]string), issues: make(map[string]int)}
@@ -173,7 +178,7 @@ func (s *Store) scanLibrary(task *scanTask) (message string, resultErr error) {
 		}
 		state := &scanState{store: s, task: task, library: library, root: root, opened: opened, sourceRoot: sourceRoot,
 			themeLibrary: themeOwners, reconciliation: reconciliation.collector(), reconciliationPass: reconciliation,
-			seenIDs: targetedSeen, imageInspection: imageInspection, recheckLocalMetadata: recheckLocalMetadata}
+			seenIDs: targetedSeen, emptyAtStart: emptyAtStart, imageInspection: imageInspection, recheckLocalMetadata: recheckLocalMetadata}
 		err = state.startThemeScan()
 		if err == nil {
 			err = state.startExtraScan()
@@ -895,10 +900,10 @@ func (state *scanState) publishScannedMediaAttempt(path, kind string, current hi
 			if err != nil {
 				return err
 			}
+			// Sidecar observation may have overlapped a media replacement; re-stat
+			// only when that observation actually ran.
+			currentInfo, pathErr = state.opened.Lstat(path)
 		}
-		// NFO and directory observation may have overlapped a media replacement.
-		// Even an ordinary fast-path fallback must finish with a fresh pathname.
-		currentInfo, pathErr = state.opened.Lstat(path)
 		return ctx.Err()
 	}); err != nil {
 		if scanProbeSourceChangedOnly(err) || scanPublicationErrorOnly(err, errScannedNFOChanged) {
@@ -1524,54 +1529,92 @@ func (state *scanState) folderAttempt(relative, path, name, itemType, parentID s
 	if err := state.store.checkScanOperationRootTx(state.task.ctx, tx, state.task, granted); err != nil {
 		return "", err
 	}
-	beforeCatalog, err := readScanCatalogFolder(state.task.ctx, tx, state.root.id, relative)
-	if err != nil {
-		return "", err
-	}
-	if beforeCatalog.present && beforeCatalog.change.LibraryID != state.library.ID {
-		return "", fmt.Errorf("%w: scanned folder belongs to another library", ErrUnavailable)
-	}
-	if deferred.nfoReuse != nil {
-		if err := deferred.nfoReuse.check(state.task.ctx, tx, source.row); err != nil {
-			return "", err
+	var beforeCatalog scanCatalogSnapshot
+	var beforeAuxiliary auxiliaryCatalogSnapshot
+	freshFolder := false
+	// When the library started completely empty and this physical directory has
+	// no NFO reuse check, attempt a conflict-safe fresh INSERT directly to prove
+	// absence without first querying items or auxiliary child snapshots.
+	if state.emptyAtStart && !strings.HasPrefix(relative, "//") && deferred.nfoReuse == nil {
+		var insertedID string
+		insertErr := tx.QueryRow(state.task.ctx, `INSERT INTO items
+			(id, library_id, root_id, parent_id, name, sort_name, type, path, relative_path, is_folder, index_number,
+			 overview, local_metadata, local_metadata_hash, local_metadata_path)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,true,$10,$11,$12,$13,$14)
+			ON CONFLICT (root_id, relative_path) DO NOTHING
+			RETURNING id`, id, state.library.ID, state.root.id, parentID, name, sortName, itemType, path, relative, indexNumber,
+			overview, localJSON, local.hash, local.path).Scan(&insertedID)
+		if insertErr == nil && insertedID == insertID {
+			freshFolder = true
+		} else if insertErr != nil && !errors.Is(insertErr, pgx.ErrNoRows) {
+			return "", insertErr
 		}
 	}
-	auxiliaryID := id
-	if beforeCatalog.present {
-		auxiliaryID = beforeCatalog.change.ItemID
+	if !freshFolder {
+		beforeCatalog, err = readScanCatalogFolder(state.task.ctx, tx, state.root.id, relative)
+		if err != nil {
+			return "", err
+		}
+		if beforeCatalog.present && beforeCatalog.change.LibraryID != state.library.ID {
+			return "", fmt.Errorf("%w: scanned folder belongs to another library", ErrUnavailable)
+		}
+		if deferred.nfoReuse != nil {
+			if err := deferred.nfoReuse.check(state.task.ctx, tx, source.row); err != nil {
+				return "", err
+			}
+		}
+		if !beforeCatalog.present && deferred.nfoReuse == nil {
+			// Plain INSERT proves via the primary key and (root_id, relative_path)
+			// uniqueness that this folder did not exist before this write.
+			_, err = tx.Exec(state.task.ctx, `INSERT INTO items
+				(id, library_id, root_id, parent_id, name, sort_name, type, path, relative_path, is_folder, index_number,
+				 overview, local_metadata, local_metadata_hash, local_metadata_path)
+				VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,true,$10,$11,$12,$13,$14)`,
+				id, state.library.ID, state.root.id, parentID, name, sortName, itemType, path, relative, indexNumber,
+				overview, localJSON, local.hash, local.path)
+			if err != nil {
+				return "", err
+			}
+			freshFolder = true
+		} else {
+			auxiliaryID := id
+			if beforeCatalog.present {
+				auxiliaryID = beforeCatalog.change.ItemID
+			}
+			beforeAuxiliary, err = readAuxiliaryChildCatalogSnapshot(state.task.ctx, tx, auxiliaryID)
+			if err != nil {
+				return "", err
+			}
+			err = tx.QueryRow(state.task.ctx, `INSERT INTO items
+				(id, library_id, root_id, parent_id, name, sort_name, type, path, relative_path, is_folder, index_number,
+				 overview, local_metadata, local_metadata_hash, local_metadata_path)
+				VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,true,$10,$11,$12,$13,$14)
+				ON CONFLICT (root_id, relative_path) DO UPDATE SET parent_id = EXCLUDED.parent_id,
+				type = EXCLUDED.type,
+				is_folder = true, media = NULL, file_identity = '', file_size = 0, modified_at = NULL,
+				parent_index_number = 0,
+				local_metadata = EXCLUDED.local_metadata,
+				local_metadata_hash = EXCLUDED.local_metadata_hash, local_metadata_path = EXCLUDED.local_metadata_path,
+				path = EXCLUDED.path, index_number = EXCLUDED.index_number, updated_at = now()
+				WHERE ROW(items.parent_id, items.type, items.is_folder, items.media, items.file_identity,
+					items.file_size, items.modified_at, items.parent_index_number, items.local_metadata,
+					items.local_metadata_hash, items.local_metadata_path, items.path, items.index_number)
+				IS DISTINCT FROM ROW(EXCLUDED.parent_id, EXCLUDED.type, true, NULL::jsonb, ''::text,
+					0::bigint, NULL::timestamptz, 0, EXCLUDED.local_metadata,
+					EXCLUDED.local_metadata_hash, EXCLUDED.local_metadata_path, EXCLUDED.path, EXCLUDED.index_number)
+				RETURNING id`, id, state.library.ID, state.root.id, parentID, name, sortName, itemType, path, relative, indexNumber,
+				overview, localJSON, local.hash, local.path).Scan(&id)
+			if errors.Is(err, pgx.ErrNoRows) && beforeCatalog.present {
+				// The conflicting row was locked before the upsert. A distinctness guard
+				// retains its identity even when PostgreSQL returns no updated row.
+				id, err = beforeCatalog.change.ItemID, nil
+			}
+			if err != nil {
+				return "", err
+			}
+		}
 	}
-	beforeAuxiliary, err := readAuxiliaryChildCatalogSnapshot(state.task.ctx, tx, auxiliaryID)
-	if err != nil {
-		return "", err
-	}
-	err = tx.QueryRow(state.task.ctx, `INSERT INTO items
-		(id, library_id, root_id, parent_id, name, sort_name, type, path, relative_path, is_folder, index_number,
-		 overview, local_metadata, local_metadata_hash, local_metadata_path)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,true,$10,$11,$12,$13,$14)
-		ON CONFLICT (root_id, relative_path) DO UPDATE SET parent_id = EXCLUDED.parent_id,
-		type = EXCLUDED.type,
-		is_folder = true, media = NULL, file_identity = '', file_size = 0, modified_at = NULL,
-		parent_index_number = 0,
-		local_metadata = EXCLUDED.local_metadata,
-		local_metadata_hash = EXCLUDED.local_metadata_hash, local_metadata_path = EXCLUDED.local_metadata_path,
-		path = EXCLUDED.path, index_number = EXCLUDED.index_number, updated_at = now()
-		WHERE ROW(items.parent_id, items.type, items.is_folder, items.media, items.file_identity,
-			items.file_size, items.modified_at, items.parent_index_number, items.local_metadata,
-			items.local_metadata_hash, items.local_metadata_path, items.path, items.index_number)
-		IS DISTINCT FROM ROW(EXCLUDED.parent_id, EXCLUDED.type, true, NULL::jsonb, ''::text,
-			0::bigint, NULL::timestamptz, 0, EXCLUDED.local_metadata,
-			EXCLUDED.local_metadata_hash, EXCLUDED.local_metadata_path, EXCLUDED.path, EXCLUDED.index_number)
-		RETURNING id`, id, state.library.ID, state.root.id, parentID, name, sortName, itemType, path, relative, indexNumber,
-		overview, localJSON, local.hash, local.path).Scan(&id)
-	if errors.Is(err, pgx.ErrNoRows) && beforeCatalog.present {
-		// The conflicting row was locked before the upsert. A distinctness guard
-		// retains its identity even when PostgreSQL returns no updated row.
-		id, err = beforeCatalog.change.ItemID, nil
-	}
-	if err != nil {
-		return "", err
-	}
-	if itemType != "MusicAlbum" {
+	if !freshFolder && itemType != "MusicAlbum" {
 		if err := writeScannedMusicSource(state.task.ctx, tx, id, itemType, nil); err != nil {
 			return "", err
 		}
@@ -1579,28 +1622,45 @@ func (state *scanState) folderAttempt(relative, path, name, itemType, parentID s
 	// Existing display fields may contain administrator or online overlays.
 	// Supply the incoming automatic base directly instead of transiently
 	// replacing those display fields on every physical-directory visit.
-	if err := syncScannedMetadata(state.task.ctx, tx, id, scannedMetadataOptions{
+	if freshFolder && len(localJSON) == 0 {
+		if err := syncFreshOrdinaryNoNFOMetadata(state.task.ctx, tx, id, name); err != nil {
+			return "", err
+		}
+	} else if err := syncScannedMetadata(state.task.ctx, tx, id, scannedMetadataOptions{
 		Base: &scannedMetadataBase{Name: name, SortName: sortName, Overview: overview}, ForceEntities: id == insertID,
 	}); err != nil {
 		return "", err
 	}
-	if err := deactivateInvalidThemeChildren(state.task.ctx, tx, []string{id}); err != nil {
-		return "", err
-	}
-	afterCatalog, err := readScanCatalogItem(state.task.ctx, tx, id)
-	if err != nil {
-		return "", err
-	}
-	// ForceProbe refreshes media files. A directory has no successful probe to
-	// invalidate, so its notifications still require changed effective facts.
-	if err := recordScanCatalogChange(tx, state.library.ID, beforeCatalog, afterCatalog, false); err != nil {
-		return "", err
-	}
-	if err := recordMusicAlbumReferenceChanges(state.task.ctx, tx, state.library.ID, id, beforeCatalog, afterCatalog); err != nil {
-		return "", err
-	}
-	if err := beforeAuxiliary.record(state.task.ctx, tx, nil); err != nil {
-		return "", err
+	if freshFolder {
+		if err := recordCatalogChanges(tx, CatalogChange{
+			Kind:               CatalogAdded,
+			ItemID:             id,
+			LibraryID:          state.library.ID,
+			ParentID:           parentID,
+			IsFolder:           true,
+			IsCollectionFolder: itemType == "CollectionFolder",
+		}); err != nil {
+			return "", err
+		}
+	} else {
+		if err := deactivateInvalidThemeChildren(state.task.ctx, tx, []string{id}); err != nil {
+			return "", err
+		}
+		afterCatalog, err := readScanCatalogItem(state.task.ctx, tx, id)
+		if err != nil {
+			return "", err
+		}
+		// ForceProbe refreshes media files. A directory has no successful probe to
+		// invalidate, so its notifications still require changed effective facts.
+		if err := recordScanCatalogChange(tx, state.library.ID, beforeCatalog, afterCatalog, false); err != nil {
+			return "", err
+		}
+		if err := recordMusicAlbumReferenceChanges(state.task.ctx, tx, state.library.ID, id, beforeCatalog, afterCatalog); err != nil {
+			return "", err
+		}
+		if err := beforeAuxiliary.record(state.task.ctx, tx, nil); err != nil {
+			return "", err
+		}
 	}
 	if !beforeCatalog.present && id == insertID && knownNoDiskFolderImages {
 		deferred.images = false
@@ -1741,6 +1801,11 @@ func (state *scanState) findStoredFileForRole(relative string, info os.FileInfo,
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return storedFile{}, err
+	}
+	if state.emptyAtStart {
+		// An initially empty library has no pre-existing media rows to match as
+		// rename candidates; skip the secondary file_identity lookup entirely.
+		return storedFile{}, nil
 	}
 	identity := fileIdentity(info)
 	if identity == "" {

@@ -76,7 +76,12 @@ func (source *scanFolderSource) initialize(ctx context.Context) error {
 			return err
 		}
 	}
-	return source.validate(ctx)
+	held, err := source.directory.Stat(".")
+	if err != nil || !held.IsDir() || !os.SameFile(source.expected, held) {
+		return errors.Join(ErrRootBindingConflict, err)
+	}
+	source.observedInfo = held
+	return ctx.Err()
 }
 
 func (source *scanFolderSource) readMetadata(ctx context.Context, state *scanState, work func(context.Context) error) error {

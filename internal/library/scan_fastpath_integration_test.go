@@ -663,3 +663,88 @@ func (p *countingMusicProber) ProbeFile(ctx context.Context, file *os.File) (med
 func (p *countingMusicProber) ExtractEmbeddedArtwork(ctx context.Context, file *os.File, info media.Info) (media.EmbeddedArtworkResult, error) {
 	return p.inner.ExtractEmbeddedArtwork(ctx, file, info)
 }
+
+type coldScanRedundancyTrace struct {
+	mu          sync.Mutex
+	skippedHits []string
+}
+
+func (trace *coldScanRedundancyTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	sql := data.SQL
+	trace.mu.Lock()
+	defer trace.mu.Unlock()
+	for _, needle := range []string{
+		"AND file_identity = $2 AND file_identity <> ''",
+		"SELECT local_metadata,local_metadata_hash,local_metadata_path",
+		"catalog_metadata_automatic_values(",
+		"sync_catalog_item_entities(",
+		"SET music_source =",
+		"FROM item_theme_resources WHERE active AND owner_item_id=",
+		"item_theme_resources SET active = false",
+	} {
+		if strings.Contains(sql, needle) {
+			trace.skippedHits = append(trace.skippedHits, needle)
+		}
+	}
+	return ctx
+}
+
+func (trace *coldScanRedundancyTrace) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {
+}
+
+func TestColdFolderFastPathAndEmptyLibraryRenameShortCircuit(t *testing.T) {
+	trace := &coldScanRedundancyTrace{}
+	prober := forceProbeVersionedFunc(versionedEpisodePairTestProbe)
+	ctx, pool, previous, approved, admin := libraryIntegrationStore(t, prober)
+	if err := previous.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE managed_settings SET sort_remove_words = ARRAY['the'] WHERE id = 1`); err != nil {
+		t.Fatal(err)
+	}
+	cfg := pool.Config()
+	cfg.ConnConfig.Tracer = trace
+	tracedPool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	libraryIntegrationPoolCleanup(t, tracedPool)
+	store, err := New(tracedPool, prober, []string{approved}, WithDeferredLocalMetadata())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := store.Close(closeCtx); err != nil {
+			t.Errorf("close traced store: %v", err)
+		}
+	})
+
+	moviesRoot := filepath.Join(approved, "movies")
+	movie1 := libraryIntegrationFile(t, moviesRoot, "The Arrival/The Arrival.mp4", "video:arrival")
+	movie2 := libraryIntegrationFile(t, moviesRoot, "The Matrix/The Matrix.mp4", "video:matrix")
+	lib := libraryIntegrationCreate(t, ctx, store, "Cold Folder Fastpath", "movies", moviesRoot)
+
+	trace.mu.Lock()
+	trace.skippedHits = nil
+	trace.mu.Unlock()
+
+	job := libraryIntegrationScan(t, ctx, store, lib.ID, "Completed")
+	if job.Error != "" || job.Added != 2 {
+		t.Fatalf("cold folder fastpath scan failed: %+v", job)
+	}
+	trace.mu.Lock()
+	hits := append([]string(nil), trace.skippedHits...)
+	trace.mu.Unlock()
+	if len(hits) != 0 {
+		t.Fatalf("cold scan of empty library executed redundant folder/rename queries: %v", hits)
+	}
+	folder1 := nfoCatalogItem(t, ctx, store, admin, lib.ID, filepath.Dir(movie1))
+	item1 := nfoCatalogItem(t, ctx, store, admin, lib.ID, movie1)
+	item2 := nfoCatalogItem(t, ctx, store, admin, lib.ID, movie2)
+	if folder1.SortName != "arrival" || item1.SortName != "arrival" || item2.SortName != "matrix" {
+		t.Fatalf("sort_remove_words not applied on fresh folder/movie fastpath: folder=%q m1=%q m2=%q",
+			folder1.SortName, item1.SortName, item2.SortName)
+	}
+}

@@ -386,6 +386,9 @@ func (s *Store) finishScanIngestWork(tx OwnedTx, job Job) error {
 }
 
 func (state *scanState) readPreviousFolderMetadata(ctx context.Context, relative string) (localMetadata, error) {
+	if state.emptyAtStart && !strings.HasPrefix(relative, "//") {
+		return localMetadata{}, nil
+	}
 	var previous localMetadata
 	var raw []byte
 	err := state.store.pool.QueryRow(ctx, `SELECT local_metadata,local_metadata_hash,local_metadata_path
