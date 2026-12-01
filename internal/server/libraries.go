@@ -51,7 +51,11 @@ func jobDTO(job library.Job) map[string]any {
 	if status == "queued" {
 		status = "pending"
 	}
-	return map[string]any{"Id": job.ID, "LibraryId": job.LibraryID, "ForceProbe": job.ForceProbe, "Status": status, "Error": job.Error, "Scanned": job.Scanned, "Added": job.Added, "Updated": job.Updated, "CreatedAt": job.CreatedAt, "StartedAt": job.StartedAt, "FinishedAt": job.FinishedAt}
+	targetPaths := job.TargetPaths
+	if targetPaths == nil {
+		targetPaths = []string{}
+	}
+	return map[string]any{"Id": job.ID, "LibraryId": job.LibraryID, "ForceProbe": job.ForceProbe, "TargetPaths": targetPaths, "Status": status, "Error": job.Error, "Scanned": job.Scanned, "Added": job.Added, "Updated": job.Updated, "CreatedAt": job.CreatedAt, "StartedAt": job.StartedAt, "FinishedAt": job.FinishedAt}
 }
 
 func libraryErrorInfo(err error) (int, string, string) {

@@ -2,6 +2,7 @@ package library
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -14,7 +15,7 @@ import (
 	"github.com/moooyo/goby/internal/systemevents"
 )
 
-const jobColumns = `id, library_id, status, error, scanned, added, updated, force_probe, created_at, started_at, finished_at,
+const jobColumns = `id, library_id, status, error, scanned, added, updated, force_probe, target_paths, created_at, started_at, finished_at,
 	COALESCE(task_child_id, '') AS task_child_id, cancel_requested`
 
 // StartScan durably queues work independently from the requesting HTTP context.
@@ -44,6 +45,7 @@ func (s *Store) startScan(ctx context.Context, administrator *catalogAdministrat
 	defer s.mu.Unlock()
 	defer rollback(raw)
 	var job Job
+	enqueue := false
 	err = s.withOwnedTxCallback(raw, func(tx OwnedTx) error {
 		authorization := catalogAuthorizationTx{tx: tx}
 		if err := administrator.check(ctx, authorization, true); err != nil {
@@ -59,6 +61,19 @@ func (s *Store) startScan(ctx context.Context, administrator *catalogAdministrat
 		if err := administrator.check(ctx, authorization, false); err != nil {
 			return err
 		}
+		var normalizedPaths []string
+		var roots []libraryRoot
+		if len(options.Paths) > 0 {
+			var err error
+			roots, err = readLibraryRootsTx(tx, libraryID)
+			if err != nil {
+				return err
+			}
+			normalizedPaths, err = normalizeScanTargetPaths(options.Paths, roots)
+			if err != nil {
+				return err
+			}
+		}
 		blocked, err := s.localBackdropBlocksScan(tx, libraryID)
 		if err != nil {
 			return err
@@ -66,9 +81,64 @@ func (s *Store) startScan(ctx context.Context, administrator *catalogAdministrat
 		if blocked {
 			return ErrLocalBackdropLocked
 		}
-		err = tx.QueryRow("SELECT id FROM scan_jobs WHERE library_id = $1 AND status IN ('Queued', 'Running')", libraryID).Scan(&existing)
+		active, err := scanJob(tx.QueryRow("SELECT "+jobColumns+" FROM scan_jobs WHERE library_id = $1 AND status IN ('Queued', 'Running') FOR UPDATE", libraryID))
 		if err == nil {
-			return ErrScanAlreadyActive
+			if len(normalizedPaths) == 0 {
+				return ErrScanAlreadyActive
+			}
+			// Merge targeted scan requests into a queued targeted job when possible,
+			// or persist them as coalesced pending targets for an immediate follow-up
+			// after the active scan completes so targeted requests are never dropped.
+			if active.Status == "Queued" && active.TaskChildID == "" && !active.CancelRequested && len(active.TargetPaths) > 0 {
+				merged, err := mergeScanTargetPaths(active.TargetPaths, normalizedPaths, roots)
+				if err != nil {
+					return err
+				}
+				encoded, err := encodeScanTargetPaths(merged)
+				if err != nil {
+					return err
+				}
+				job, err = scanJob(tx.QueryRow(`UPDATE scan_jobs
+					SET target_paths = $2::jsonb, force_probe = force_probe OR $3
+					WHERE id = $1 RETURNING `+jobColumns, active.ID, encoded, options.ForceProbe))
+				if err != nil {
+					return err
+				}
+			} else {
+				var existingRaw []byte
+				var existingForce bool
+				err = tx.QueryRow(`SELECT target_paths, force_probe FROM scan_pending_targets WHERE library_id = $1 FOR UPDATE`,
+					libraryID).Scan(&existingRaw, &existingForce)
+				var existingPending []string
+				if err == nil && len(existingRaw) > 0 {
+					if unmarshalErr := json.Unmarshal(existingRaw, &existingPending); unmarshalErr != nil {
+						return unmarshalErr
+					}
+				} else if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+					return err
+				}
+				merged, err := mergeScanTargetPaths(existingPending, normalizedPaths, roots)
+				if err != nil {
+					return err
+				}
+				encoded, err := encodeScanTargetPaths(merged)
+				if err != nil {
+					return err
+				}
+				if _, err := tx.Exec(`INSERT INTO scan_pending_targets (library_id, target_paths, force_probe, updated_at)
+					VALUES ($1, $2::jsonb, $3, clock_timestamp())
+					ON CONFLICT (library_id) DO UPDATE
+					SET target_paths = EXCLUDED.target_paths, force_probe = EXCLUDED.force_probe, updated_at = clock_timestamp()`,
+					libraryID, encoded, existingForce || options.ForceProbe); err != nil {
+					return err
+				}
+				job = active
+			}
+			if err := activity.RecordOwned(tx, administrator.event(activity.ActionScanRequested,
+				activity.Resource{Kind: activity.ResourceScan, ID: job.ID})); err != nil {
+				return err
+			}
+			return administrator.check(ctx, authorization, false)
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return err
@@ -85,15 +155,20 @@ func (s *Store) startScan(ctx context.Context, administrator *catalogAdministrat
 		if len(s.queue) == cap(s.queue) {
 			return ErrScanQueueFull
 		}
+		encodedTargets, err := encodeScanTargetPaths(normalizedPaths)
+		if err != nil {
+			return err
+		}
 		id, err := randomID()
 		if err != nil {
 			return err
 		}
-		job, err = scanJob(tx.QueryRow(`INSERT INTO scan_jobs (id, library_id, status, force_probe)
-			VALUES ($1, $2, 'Queued', $3) RETURNING `+jobColumns, id, libraryID, options.ForceProbe))
+		job, err = scanJob(tx.QueryRow(`INSERT INTO scan_jobs (id, library_id, status, force_probe, target_paths)
+			VALUES ($1, $2, 'Queued', $3, $4::jsonb) RETURNING `+jobColumns, id, libraryID, options.ForceProbe, encodedTargets))
 		if err != nil {
 			return err
 		}
+		enqueue = true
 		if err := activity.RecordOwned(tx, administrator.event(activity.ActionScanRequested,
 			activity.Resource{Kind: activity.ResourceScan, ID: job.ID})); err != nil {
 			return err
@@ -107,7 +182,9 @@ func (s *Store) startScan(ctx context.Context, administrator *catalogAdministrat
 	if err != nil {
 		return Job{}, fmt.Errorf("queue library scan: %w", err)
 	}
-	s.enqueueScan(job)
+	if enqueue {
+		s.enqueueScan(job)
+	}
 	return job, nil
 }
 
@@ -187,8 +264,14 @@ func (s *Store) cancelJob(ctx context.Context, administrator *catalogAdministrat
 
 func scanJob(row rowScanner) (Job, error) {
 	var job Job
+	var rawTargets []byte
 	err := row.Scan(&job.ID, &job.LibraryID, &job.Status, &job.Error, &job.Scanned, &job.Added, &job.Updated,
-		&job.ForceProbe, &job.CreatedAt, &job.StartedAt, &job.FinishedAt, &job.TaskChildID, &job.CancelRequested)
+		&job.ForceProbe, &rawTargets, &job.CreatedAt, &job.StartedAt, &job.FinishedAt, &job.TaskChildID, &job.CancelRequested)
+	if err == nil && len(rawTargets) > 0 {
+		if unmarshalErr := json.Unmarshal(rawTargets, &job.TargetPaths); unmarshalErr != nil {
+			return Job{}, fmt.Errorf("decode scan target paths: %w", unmarshalErr)
+		}
+	}
 	return job, err
 }
 
@@ -202,6 +285,7 @@ func (s *Store) worker() {
 		delete(s.active, task.job.ID)
 		s.mu.Unlock()
 		s.notifyScanUpdate()
+		s.dispatchPendingTargetedScan(task.job.LibraryID)
 	}
 }
 

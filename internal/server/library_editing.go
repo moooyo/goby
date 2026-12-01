@@ -109,7 +109,11 @@ func (s *Server) updateLibraryEditing(w http.ResponseWriter, r *http.Request) {
 	}
 	response := map[string]any{"Library": libraryEditingDTO(value)}
 	if body.Scan {
-		job, err := s.library.StartScanAsAdministrator(r.Context(), actor, identity.AdministratorNative, value.Library.ID, library.ScanOptions{})
+		scanOptions := library.ScanOptions{}
+		if len(value.AddedRootScanPaths) > 0 {
+			scanOptions.Paths = value.AddedRootScanPaths
+		}
+		job, err := s.library.StartScanAsAdministrator(r.Context(), actor, identity.AdministratorNative, value.Library.ID, scanOptions)
 		if err != nil {
 			_, code, message := libraryErrorInfo(err)
 			response["ScanError"] = map[string]string{"Code": code, "Message": message}

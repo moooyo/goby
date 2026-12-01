@@ -194,7 +194,11 @@ func (s *Server) applyEmbyLibraryEdit(w http.ResponseWriter, r *http.Request, id
 		return
 	}
 	if refresh {
-		if _, err := s.library.StartScanAsAdministrator(r.Context(), actor, identity.AdministratorEmby, id, library.ScanOptions{}); err != nil {
+		scanOptions := library.ScanOptions{}
+		if len(value.AddedRootScanPaths) > 0 {
+			scanOptions.Paths = value.AddedRootScanPaths
+		}
+		if _, err := s.library.StartScanAsAdministrator(r.Context(), actor, identity.AdministratorEmby, id, scanOptions); err != nil {
 			// The edit has committed. Preserve the empty success contract instead
 			// of inviting a duplicate mutation when optional scan admission fails.
 			s.log.Warn("edited library refresh unavailable", "library_id", id)

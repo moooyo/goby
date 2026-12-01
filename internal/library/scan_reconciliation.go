@@ -409,6 +409,9 @@ func (failure *scanSeenRecordingError) Error() string { return failure.err.Error
 func (failure *scanSeenRecordingError) Unwrap() error { return failure.err }
 
 func (state *scanState) recordScanSeen(id string) error {
+	if state.seenIDs != nil && id != "" {
+		state.seenIDs[id] = true
+	}
 	if state.reconciliationPass != nil && state.reconciliationPass.staging != nil {
 		if err := state.reconciliationPass.staging.Record(state.task.ctx, id); err != nil {
 			return &scanSeenRecordingError{err}

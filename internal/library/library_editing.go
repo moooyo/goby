@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode"
@@ -27,8 +28,9 @@ type RegisteredPath struct {
 }
 
 type LibraryEditing struct {
-	Library         Library
-	RegisteredPaths []RegisteredPath
+	Library            Library
+	RegisteredPaths    []RegisteredPath
+	AddedRootScanPaths []string `json:"-"`
 }
 
 // A replacement declares an already completed filesystem move with unchanged
@@ -456,6 +458,16 @@ func (s *Store) updateLibraryAttempt(ctx context.Context, administrator *catalog
 	result, err := scanLibraryEditing(tx.QueryRow(protected, `SELECT `+libraryEditingColumns+` FROM libraries l WHERE l.id=$1`, id))
 	if err != nil {
 		return LibraryEditing{}, err
+	}
+	if options == EffectiveLibraryOptions(previous.Library) && len(replacements) == 0 && len(registrations) > 0 {
+		added := make([]string, 0, len(registrations))
+		for path := range registrations {
+			if !replacementTargets[path] {
+				added = append(added, path)
+			}
+		}
+		sort.Strings(added)
+		result.AddedRootScanPaths = added
 	}
 	if changed {
 		event := administrator.event(activity.ActionLibraryUpdated, activity.Resource{Kind: activity.ResourceLibrary, ID: id})

@@ -47,7 +47,7 @@ func TestDecodeScanOptionsAcceptsLegacyEmptyBodiesAndExplicitModes(t *testing.T)
 		{name: "explicit forced mode", body: `{"ForceProbe":true}`, contentType: "application/json", forceProbe: true},
 		{name: "JSON whitespace", body: " \r\n{\"ForceProbe\": true}\t\n", contentType: "application/json; charset=utf-8", forceProbe: true},
 		{name: "escaped canonical key", body: `{"\u0046orceProbe":true}`, contentType: "application/json", forceProbe: true},
-		{name: "exact byte limit", body: `{}` + strings.Repeat(" ", 4094), contentType: "application/json"},
+		{name: "exact byte limit", body: `{}` + strings.Repeat(" ", maxAdminScanBodyBytes-2), contentType: "application/json"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			response := httptest.NewRecorder()
@@ -85,7 +85,14 @@ func TestDecodeScanOptionsRejectsMalformedAndAmbiguousJSON(t *testing.T) {
 		{"trailing comma", `{"ForceProbe":true,}`},
 		{"invalid UTF-8", "{\"ForceProbe\":true,\"\xff\":false}"},
 		{"UTF-8 BOM", "\xef\xbb\xbf{}"},
-		{"over byte limit", `{}` + strings.Repeat(" ", 4095)},
+		{"over byte limit", `{}` + strings.Repeat(" ", maxAdminScanBodyBytes-1)},
+		{"null paths", `{"Paths":null}`},
+		{"string paths", `{"Paths":"/media/a"}`},
+		{"non-string path item", `{"Paths":[123]}`},
+		{"null path item", `{"Paths":[null]}`},
+		{"empty path item", `{"Paths":[""]}`},
+		{"duplicate paths key", `{"Paths":["/a"],"Paths":["/b"]}`},
+		{"over 32 paths", `{"Paths":[` + strings.Repeat(`"/a",`, 32) + `"/b"]}`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			response := httptest.NewRecorder()
@@ -140,8 +147,8 @@ func TestDecodeScanOptionsReadsActualBodyRegardlessOfContentLength(t *testing.T)
 		{name: "claimed nonempty but actual empty", contentLength: 100},
 		{name: "unknown length forced mode", body: `{"ForceProbe":true}`, contentLength: -1, forceProbe: true},
 		{name: "zero length hint with body", body: `{"ForceProbe":true}`, forceProbe: true},
-		{name: "unknown length over limit", body: `{}` + strings.Repeat(" ", 4095), contentLength: -1, wantStatus: http.StatusBadRequest},
-		{name: "short length hint over limit", body: `{}` + strings.Repeat(" ", 4095), contentLength: 2, wantStatus: http.StatusBadRequest},
+		{name: "unknown length over limit", body: `{}` + strings.Repeat(" ", maxAdminScanBodyBytes-1), contentLength: -1, wantStatus: http.StatusBadRequest},
+		{name: "short length hint over limit", body: `{}` + strings.Repeat(" ", maxAdminScanBodyBytes-1), contentLength: 2, wantStatus: http.StatusBadRequest},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			request := adminScanRequestForTest("", test.body, "application/json")
@@ -187,5 +194,18 @@ func TestJobDTOAlwaysExposesBooleanForceProbe(t *testing.T) {
 		if !ok || got != forceProbe || job["Status"] != "pending" {
 			t.Fatalf("job response lost its boolean scan mode or pending status: %#v", job)
 		}
+	}
+}
+
+func TestDecodeScanOptionsAcceptsTargetPaths(t *testing.T) {
+	response := httptest.NewRecorder()
+	options, ok := decodeScanOptions(response, adminScanRequestForTest("", `{"ForceProbe":true,"Paths":["/media/movies/A","/media/movies/B"]}`, "application/json"))
+	if !ok || !options.ForceProbe || len(options.Paths) != 2 || options.Paths[0] != "/media/movies/A" || options.Paths[1] != "/media/movies/B" {
+		t.Fatalf("valid targeted scan options rejected: options=%+v ok=%v body=%s", options, ok, response.Body.String())
+	}
+	response = httptest.NewRecorder()
+	options, ok = decodeScanOptions(response, adminScanRequestForTest("", `{"Paths":[]}`, "application/json"))
+	if !ok || options.ForceProbe || len(options.Paths) != 0 {
+		t.Fatalf("empty Paths array should map to full scan: options=%+v ok=%v", options, ok)
 	}
 }

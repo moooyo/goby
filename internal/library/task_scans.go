@@ -629,6 +629,9 @@ func (s *Store) recoverTaskScans(ctx context.Context) error {
 				return err
 			}
 		}
+		if _, err := tx.Exec(`DELETE FROM scan_pending_targets`); err != nil {
+			return err
+		}
 		return nil
 	})
 }

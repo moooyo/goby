@@ -70,6 +70,7 @@ type scanState struct {
 	extras               *extraScan
 	reconciliation       *scanReconciliationEvidence
 	reconciliationPass   *scanReconciliationPass
+	seenIDs              map[string]bool
 	sourceRoot           *scanSourceRootWitness
 	walkIO               *PrimaryRootIO
 	walkRow              rootBindingRow
@@ -116,10 +117,17 @@ func (s *Store) scanLibrary(task *scanTask) (message string, resultErr error) {
 	if len(roots) > maxRegisteredRootBindingList {
 		return "Library directory count exceeds the complete scan limit; existing catalog records were retained", ErrUnavailable
 	}
+	targeted := len(task.job.TargetPaths) > 0
+	scanRoots := roots
+	var targetsByRoot map[string][]string
+	missingTargets := 0
+	if targeted {
+		scanRoots, targetsByRoot, missingTargets = resolveScanTargetsByRoot(task.job.TargetPaths, roots)
+	}
 	if err := s.prepareScanOperationAuthority(task.ctx, task, roots); err != nil {
 		return "Library storage approval or scan ownership changed; existing catalog records were retained", err
 	}
-	reconciliation, err := s.prepareScanReconciliation(task, roots)
+	reconciliation, err := s.prepareScanReconciliation(task, scanRoots)
 	if err != nil {
 		return "Library storage approval or scan ownership changed; existing catalog records were retained", err
 	}
@@ -136,15 +144,20 @@ func (s *Store) scanLibrary(task *scanTask) (message string, resultErr error) {
 		return "Pending local metadata could not be checked", err
 	}
 	warnings, failedRoots, numberingConflicts := 0, 0, 0
-	themeOwners := &themeLibraryScan{roots: make(map[string]*scanState), expected: roots,
+	themeOwners := &themeLibraryScan{roots: make(map[string]*scanState), expected: scanRoots,
 		claimed: make(map[string]string), issues: make(map[string]int)}
 	defer func() { resultErr = errors.Join(resultErr, themeOwners.Close()) }()
 	musicParents := make(map[string]bool)
 	completeRoots := make(map[string]bool)
+	var targetedScopes []targetedReconciliationScope
+	var targetedSeen map[string]bool
+	if targeted {
+		targetedSeen = make(map[string]bool)
+	}
 	// Reuse validated content metadata across this Store's scans. Each inspection
 	// still fully reads and hashes its current source before the shared lookup.
 	imageInspection := &s.imageInspection
-	for _, root := range roots {
+	for _, root := range scanRoots {
 		if err := task.ctx.Err(); err != nil {
 			return "Scan cancelled", err
 		}
@@ -159,21 +172,27 @@ func (s *Store) scanLibrary(task *scanTask) (message string, resultErr error) {
 		}
 		state := &scanState{store: s, task: task, library: library, root: root, opened: opened, sourceRoot: sourceRoot,
 			themeLibrary: themeOwners, reconciliation: reconciliation.collector(), reconciliationPass: reconciliation,
-			imageInspection: imageInspection, recheckLocalMetadata: recheckLocalMetadata}
+			seenIDs: targetedSeen, imageInspection: imageInspection, recheckLocalMetadata: recheckLocalMetadata}
 		err = state.startThemeScan()
 		if err == nil {
 			err = state.startExtraScan()
 		}
+		fullRootWalk := !targeted
+		var rootScopes []targetedReconciliationScope
 		if err == nil {
-			err = state.walk(".", hierarchy{parentID: library.ID}, 0)
+			if targeted {
+				rootScopes, fullRootWalk, err = state.scanTargets(targetsByRoot[root.id])
+			} else {
+				err = state.walk(".", hierarchy{parentID: library.ID}, 0)
+			}
 		}
-		if err == nil && state.themes != nil {
+		if err == nil && fullRootWalk && state.themes != nil {
 			state.themes.walkComplete = true
 		}
-		if err == nil && state.warnings == 0 {
+		if err == nil && fullRootWalk && state.warnings == 0 {
 			err = state.finishExtraScan()
 		}
-		if err == nil && state.warnings == 0 {
+		if err == nil && fullRootWalk && state.warnings == 0 {
 			err = state.finishThemeScan()
 		}
 		closeErr := errors.Join(opened.Close(), sourceRoot.Close())
@@ -184,6 +203,9 @@ func (s *Store) scanLibrary(task *scanTask) (message string, resultErr error) {
 			musicParents[parentID] = true
 		}
 		completeRoots[root.id] = err == nil && state.warnings == 0
+		if targeted && err == nil && state.warnings == 0 {
+			targetedScopes = append(targetedScopes, rootScopes...)
+		}
 		warnings += state.warnings
 		numberingConflicts += state.numberingConflicts
 		if err != nil {
@@ -201,11 +223,13 @@ func (s *Store) scanLibrary(task *scanTask) (message string, resultErr error) {
 			failedRoots++
 		}
 	}
-	themeWarnings, err := s.finishCollectionThemes(task, library, themeOwners, completeRoots)
-	if err != nil {
-		return "Theme owner resources could not be published", err
+	if !targeted {
+		themeWarnings, err := s.finishCollectionThemes(task, library, themeOwners, completeRoots)
+		if err != nil {
+			return "Theme owner resources could not be published", err
+		}
+		warnings += themeWarnings
 	}
-	warnings += themeWarnings
 	for _, state := range themeOwners.roots {
 		if err := state.primaryScanReadError(); err != nil {
 			return "Scan input cleanup could not be completed", err
@@ -214,12 +238,27 @@ func (s *Store) scanLibrary(task *scanTask) (message string, resultErr error) {
 			musicParents[parentID] = true
 		}
 	}
-	// Pending descriptions and artwork are not evidence about media pathname
-	// membership. Reconciliation still requires complete rooted observations
-	// and revalidates physical absence before retiring any catalog item.
-	reconciliationMessage, err := reconciliation.finish(s, task, library, failedRoots == 0 && warnings == 0, musicParents)
-	if err != nil {
-		return "Missing catalog records could not be reconciled safely", err
+	var reconciliationMessage string
+	if targeted {
+		// Targeted scans must never trigger full-library missing-item cleanup.
+		// Run bounded local reconciliation strictly within completely walked scopes.
+		if failedRoots == 0 && warnings == 0 && missingTargets == 0 && len(targetedScopes) > 0 {
+			reconciledParents, err := s.reconcileTargetedMissingItems(task, library, reconciliation.captures, targetedScopes, targetedSeen)
+			if err != nil {
+				return "Missing catalog records could not be reconciled safely", err
+			}
+			for _, parentID := range reconciledParents {
+				musicParents[parentID] = true
+			}
+		}
+	} else {
+		// Pending descriptions and artwork are not evidence about media pathname
+		// membership. Reconciliation still requires complete rooted observations
+		// and revalidates physical absence before retiring any catalog item.
+		reconciliationMessage, err = reconciliation.finish(s, task, library, failedRoots == 0 && warnings == 0, musicParents)
+		if err != nil {
+			return "Missing catalog records could not be reconciled safely", err
+		}
 	}
 	if _, musicEnabled := s.prober.(interface{ MusicMetadataVersion() int }); musicEnabled {
 		musicWarnings, err := s.refreshScannedMusicAlbums(task.ctx, library.ID, musicParents, completeRoots)

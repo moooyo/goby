@@ -99,6 +99,7 @@ func TestCurrentRecoveryCatalogIncludesFeatureWaveMetadata(t *testing.T) {
 		"video_seek_ingest":   {"queued_at", "first_completed_at"},
 		"managed_settings":    {"management", "runtime_overrides", "sort_remove_words"},
 		"play_sessions":       {"is_dynamic", "playback_revision"},
+		"scan_jobs":           {"target_paths"},
 	} {
 		columns := tables[table].Columns
 		if len(columns) < len(appended) || !equalJSON(columns[len(columns)-len(appended):], appended) {

@@ -44,13 +44,16 @@ type Job struct {
 	CancelRequested              bool   `json:"-"`
 	Scanned, Added, Updated      int
 	ForceProbe                   bool
+	TargetPaths                  []string
 	CreatedAt                    time.Time
 	StartedAt, FinishedAt        *time.Time
 }
 
-// ScanOptions controls whether a scan can reuse persisted media probe facts.
+// ScanOptions controls whether a scan can reuse persisted media probe facts
+// and whether it is restricted to specific canonical paths inside library roots.
 type ScanOptions struct {
 	ForceProbe bool
+	Paths      []string
 }
 
 // Path is server data: only authorized item projections may expose it.
