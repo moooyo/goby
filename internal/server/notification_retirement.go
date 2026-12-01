@@ -15,7 +15,7 @@ func (s *Server) retireNotificationSessionsForRequest(w http.ResponseWriter, r *
 func (s *Server) retireNotificationAuthorityForRequest(w http.ResponseWriter, r *http.Request, userID string, ids ...string) bool {
 	seen := make(map[string]struct{}, len(ids))
 	var firstErr error
-	if s.cfg.FastLibraryIngest && s.cfg.SeekIndexYieldPilot {
+	if s.cfg.FastLibraryIngest && s.cfg.Transcoding.Enabled {
 		s.hls.clearUserSeekIndexStartups(userID)
 	}
 	if userID != "" && s.notificationRuntime != nil {

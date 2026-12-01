@@ -50,7 +50,7 @@ esac
 `, marker)), 0700); err != nil {
 		t.Fatal(err)
 	}
-	owner, err := library.New(pool, seekYieldProbe{}, []string{root}, library.WithDeferredVideoSeek(), library.WithSeekIndexYieldPilot())
+	owner, err := library.New(pool, seekYieldProbe{}, []string{root}, library.WithDeferredVideoSeek(), library.WithSeekIndexYield())
 	if err != nil {
 		t.Fatal(err)
 	}

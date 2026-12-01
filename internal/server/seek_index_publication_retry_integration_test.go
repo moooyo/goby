@@ -122,7 +122,7 @@ func TestHTTPSeekIndexPublicationRetryWithoutPlaybackYield(t *testing.T) {
 			probe, _, ffmpeg, log := fastIngestFixtureTools(t, t.TempDir())
 			cfg := f.cfg
 			cfg.MediaRoots, cfg.FFprobePath, cfg.FFmpegPath = []string{root}, probe, ffmpeg
-			cfg.FastLibraryIngest, cfg.SeekIndexYieldPilot = true, false
+			cfg.FastLibraryIngest = true
 			fastIngestReopen(t, f, cfg)
 			if err := f.app.taskManager.Close(f.ctx); err != nil {
 				t.Fatal(err)

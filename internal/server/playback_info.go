@@ -359,7 +359,7 @@ func (s *Server) playbackInfo(w http.ResponseWriter, r *http.Request) {
 				}
 			} else {
 				s.hls.seedGeneratedWindowInitialIntent(hls, session, hlsStartTicks)
-				if s.cfg.FastLibraryIngest && s.cfg.SeekIndexYieldPilot && !decision.DirectPlay && !decision.DirectStream &&
+				if s.cfg.FastLibraryIngest && s.cfg.Transcoding.Enabled && !decision.DirectPlay && !decision.DirectStream &&
 					(request.EnableTranscoding == nil || *request.EnableTranscoding) &&
 					seekIndexStartupEligible(r, principal, session, request, source.Item.Type, *conversion.Plan, hlsStartTicks) {
 					seekIndexCandidate = hls

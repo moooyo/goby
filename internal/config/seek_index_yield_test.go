@@ -5,23 +5,27 @@ import (
 	"testing"
 )
 
-func TestSeekIndexYieldPilotConfiguration(t *testing.T) {
+func TestFastLibraryIngestConfiguration(t *testing.T) {
 	startupConfigEnvironment(t)
-	t.Setenv("GOBY_FAST_LIBRARY_INGEST", "true")
 	for _, tc := range []struct {
 		value string
 		want  bool
 	}{
-		{"", false}, {"false", false}, {"true", true},
+		{"", true}, {"true", true}, {"false", false},
 	} {
-		t.Setenv("GOBY_SEEK_INDEX_YIELD_PILOT", tc.value)
+		t.Setenv("GOBY_FAST_LIBRARY_INGEST", tc.value)
 		cfg, err := Load()
-		if err != nil || cfg.SeekIndexYieldPilot != tc.want {
-			t.Fatalf("yield pilot %q = %t, %v; want %t", tc.value, cfg.SeekIndexYieldPilot, err, tc.want)
+		if err != nil || cfg.FastLibraryIngest != tc.want || cfg.FastLibraryOnlineMetadata {
+			t.Fatalf("fast ingest %q = (%t, online=%t), %v; want (%t, false)", tc.value, cfg.FastLibraryIngest, cfg.FastLibraryOnlineMetadata, err, tc.want)
 		}
 	}
-	t.Setenv("GOBY_SEEK_INDEX_YIELD_PILOT", "not-a-boolean")
-	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "GOBY_SEEK_INDEX_YIELD_PILOT") {
-		t.Fatalf("invalid pilot option error = %v", err)
+	t.Setenv("GOBY_FAST_LIBRARY_INGEST", "not-a-boolean")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "GOBY_FAST_LIBRARY_INGEST") {
+		t.Fatalf("invalid fast ingest option error = %v", err)
+	}
+	t.Setenv("GOBY_FAST_LIBRARY_INGEST", "false")
+	t.Setenv("GOBY_FAST_LIBRARY_ONLINE_METADATA", "true")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "GOBY_FAST_LIBRARY_ONLINE_METADATA") {
+		t.Fatalf("online metadata without fast ingest error = %v", err)
 	}
 }

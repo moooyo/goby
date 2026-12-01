@@ -515,7 +515,7 @@ func (s *Server) hlsSegment(audioOnly bool) http.HandlerFunc {
 		defer cancelContent()
 		interrupt := context.AfterFunc(contentCtx, func() { _ = handle.Close() })
 		defer interrupt()
-		if s.cfg.FastLibraryIngest && s.cfg.SeekIndexYieldPilot && r.Method == http.MethodGet && !audioOnly && number == 0 {
+		if s.cfg.FastLibraryIngest && s.cfg.Transcoding.Enabled && r.Method == http.MethodGet && !audioOnly && number == 0 {
 			w = seekIndexStartupWriter{ResponseWriter: w, runtime: s.hls, scope: session.key.scope}
 		}
 		writer, err := newIdleResponseWriter(w, contentCtx, mediaWriteIdle)

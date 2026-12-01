@@ -153,7 +153,7 @@ type storeOptions struct {
 	deferLocalMetadata   bool
 	enrichOnlineMetadata bool
 	deferVideoSeek       bool
-	seekIndexYieldPilot  bool
+	seekIndexYield       bool
 	dolbyVisionVerifier  dolbyVisionVerifier
 	nfoRecoveryPaths     []string
 

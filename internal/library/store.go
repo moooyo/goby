@@ -43,7 +43,7 @@ func New(pool *pgxpool.Pool, prober Prober, allowedRoots []string, options ...Op
 	s.deferLocalMetadata = settings.deferLocalMetadata
 	s.enrichOnlineMetadata = settings.enrichOnlineMetadata
 	s.deferVideoSeek = settings.deferVideoSeek
-	if s.deferVideoSeek && settings.seekIndexYieldPilot {
+	if s.deferVideoSeek && settings.seekIndexYield {
 		s.seekIndexYield = &seekIndexYieldPolicy{}
 	}
 	s.dolbyVisionVerifier = settings.dolbyVisionVerifier

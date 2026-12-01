@@ -1,7 +1,8 @@
 # Fast library ingest
 
-`GOBY_FAST_LIBRARY_INGEST=true` opts ordinary movie and TV scans into fast
-catalog publication. It is disabled by default. Music, mixed libraries,
+`GOBY_FAST_LIBRARY_INGEST` defaults to `true`, enabling fast catalog publication
+for ordinary movie and TV scans (set `GOBY_FAST_LIBRARY_INGEST=false` to restore
+synchronous full-probe scanning). Music, mixed libraries,
 auxiliary theme and extra media, and the explicit **Refresh media details** task
 use their existing probe policy. This feature does not change how a TV layout
 identifies series and seasons.
@@ -91,8 +92,8 @@ If the final source proof cannot immediately acquire read capacity, the
 publication transaction rolls back without waiting while holding database locks.
 After the worker and its source grant retire, the same automatic task child
 can be claimed again. Each child has up to three publication retries, with
-backoffs of 0.5, 1, and 2 seconds before dispatch. This applies with or without
-the playback-yield pilot; playback yields do not spend this budget.
+backoffs of 0.5, 1, and 2 seconds before dispatch. Playback yields do not spend
+this budget.
 
 Each retry obtains a new execution token, rechecks the completed scan and source,
 and skips indexes already committed. If the short retry budget runs out, the
@@ -101,13 +102,14 @@ scheduled or manual run. This does not change manual task execution, the separat
 cooldown for an analyzer that produces no usable index, or the handling of
 source changes, cancellation, or uncertain rollback or reader retirement.
 
-## Bounded seek-index yield pilot
+## Bounded seek-index yielding
 
-`GOBY_SEEK_INDEX_YIELD_PILOT=true` is a separate, default-off opt-in for
-fast ingest with transcoding and FFmpeg configured. It delays only new
-**automatic** seek-index reads. It changes neither catalog and NFO publication
-nor the behavior of direct play, explicit task runs, or **Refresh media details**.
-An analyzer that has already started is not interrupted.
+When fast library ingest is enabled with transcoding and FFmpeg configured,
+automatic seek-index reads yield briefly to eligible foreground playback starts.
+It delays only new **automatic** seek-index reads. It changes neither catalog
+and NFO publication nor the behavior of direct play, explicit task runs, or
+**Refresh media details**. An analyzer that has already started is not
+interrupted.
 
 - Give the first completed scan of a source revision a 1.5-second grace
   period. After that, only a verified user playback preparing a zero-position

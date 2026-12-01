@@ -143,8 +143,8 @@ func New(ctx context.Context, cfg config.Config, db *pgxpool.Pool, users *identi
 	if cfg.FastLibraryIngest {
 		if cfg.FFmpegPath != "" {
 			catalogOptions = append(catalogOptions, library.WithDeferredVideoSeek())
-			if cfg.SeekIndexYieldPilot && cfg.Transcoding.Enabled {
-				catalogOptions = append(catalogOptions, library.WithSeekIndexYieldPilot())
+			if cfg.Transcoding.Enabled {
+				catalogOptions = append(catalogOptions, library.WithSeekIndexYield())
 			}
 		}
 		catalogOptions = append(catalogOptions, library.WithBasicVideoScanProbe(basicProbe), library.WithDeferredLocalMetadata())

@@ -15,7 +15,6 @@ func TestHTTPSeekIndexYieldStartupLifecycle(t *testing.T) {
 	h := newHLSHTTPFixture(t)
 	cfg := h.f.cfg
 	cfg.FastLibraryIngest = true
-	cfg.SeekIndexYieldPilot = true
 	fastIngestReopen(t, h.f, cfg)
 	h.server = httptest.NewServer(h.f.handler)
 	t.Cleanup(h.server.Close)
@@ -111,4 +110,22 @@ func TestHTTPSeekIndexYieldStartupLifecycle(t *testing.T) {
 		t.Fatal("committed playback revocation left a startup hint")
 	}
 	expectHLSHTTPStatus(t, h.request(t, http.MethodGet, offer.Master, nil, nil), http.StatusForbidden)
+}
+
+func TestHTTPSeekIndexYieldDisabledWhenFastIngestOff(t *testing.T) {
+	h := newHLSHTTPFixture(t)
+	cfg := h.f.cfg
+	cfg.FastLibraryIngest = false
+	fastIngestReopen(t, h.f, cfg)
+	h.server = httptest.NewServer(h.f.handler)
+	t.Cleanup(h.server.Close)
+
+	body := shortHLSPilotRequest(nil, 0, 3, true, -1)
+	_, session := negotiateShortHLSPilot(t, h, body)
+	session.mu.Lock()
+	hasHint := session.seekIndexStartup != nil
+	session.mu.Unlock()
+	if hasHint {
+		t.Fatal("fast ingest disabled still registered a seek-index startup hint")
+	}
 }

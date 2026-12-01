@@ -15,11 +15,11 @@ const (
 	SeekIndexStartupWindow = 3 * time.Second
 )
 
-// WithSeekIndexYieldPilot defers new automatic seek analysis, not playback or
+// WithSeekIndexYield defers new automatic seek analysis, not playback or
 // catalog publication. Without deferred video seek work this option is inert.
-func WithSeekIndexYieldPilot() Option {
+func WithSeekIndexYield() Option {
 	return func(settings *storeOptions) error {
-		settings.seekIndexYieldPilot = true
+		settings.seekIndexYield = true
 		return nil
 	}
 }
