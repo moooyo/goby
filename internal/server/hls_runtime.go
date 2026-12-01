@@ -111,6 +111,8 @@ type hlsSession struct {
 	generatedProducerStarted bool
 	startupNegotiation       uint64
 	startupAttempt           *hlsStartupAttempt
+	seekIndexStartup         *library.SeekIndexStartup
+	seekIndexStartupEnded    bool
 	progressiveReaders       int
 	lastAsked                int
 	demand                   hlsPlaybackDemand
@@ -380,6 +382,7 @@ func (h *hlsRuntime) retire(session *hlsSession) {
 // Both the registry and session must be locked in that order.
 func (h *hlsRuntime) retireLocked(session *hlsSession) {
 	session.closed = true
+	session.clearSeekIndexStartupLocked()
 	if session.windowGraph != nil {
 		session.windowGraph.initialization.release()
 	}

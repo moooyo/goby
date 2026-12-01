@@ -633,7 +633,7 @@ func (m *Manager) reconcilePass(ctx context.Context, shutdown, ownerProbed bool)
 			budget--
 			continue
 		}
-		children, err := m.store.ListActiveChildren(ctx, run.ID, Page{StartIndex: m.childOffsets[run.ID], Limit: budget})
+		children, err := m.store.listDispatchableChildren(ctx, run.ID, Page{StartIndex: m.childOffsets[run.ID], Limit: budget})
 		if err != nil {
 			return false, err
 		}

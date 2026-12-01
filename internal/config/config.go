@@ -46,6 +46,7 @@ type Config struct {
 
 	FastLibraryIngest         bool
 	FastLibraryOnlineMetadata bool
+	SeekIndexYieldPilot       bool
 }
 
 func Load() (Config, error) {
@@ -81,6 +82,10 @@ func Load() (Config, error) {
 	c.FastLibraryOnlineMetadata, err = strconv.ParseBool(env("GOBY_FAST_LIBRARY_ONLINE_METADATA", "false"))
 	if err != nil {
 		return Config{}, fmt.Errorf("GOBY_FAST_LIBRARY_ONLINE_METADATA must be a boolean")
+	}
+	c.SeekIndexYieldPilot, err = strconv.ParseBool(env("GOBY_SEEK_INDEX_YIELD_PILOT", "false"))
+	if err != nil {
+		return Config{}, fmt.Errorf("GOBY_SEEK_INDEX_YIELD_PILOT must be a boolean")
 	}
 	c.CookieSecure, err = strconv.ParseBool(env("GOBY_COOKIE_SECURE", "true"))
 	if err != nil {

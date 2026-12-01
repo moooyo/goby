@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -11,6 +12,11 @@ import (
 )
 
 var errAnalysisGroupBusy = errors.New("analysis concurrency group is occupied")
+
+// The three short retries are scoped to one automatic seek child. Playback
+// yields spend none of this budget; later runs can still recover pending rows.
+const maxSeekPublicationRetries = 3
+const seekPublicationRetryBase = 500 * time.Millisecond
 
 // Definition keys are unique and each definition has at most one active run.
 // Rotate through the fixed task keys, so new runs cannot postpone the wrap to
@@ -20,7 +26,8 @@ func (s *Store) nextAnalysisRun(ctx context.Context, previousKey string) (string
 	err := s.pool.QueryRow(ctx, `SELECT r.id FROM task_runs r
 		JOIN unnest($1::text[]) WITH ORDINALITY AS task_keys(key,ordinal) ON task_keys.key=r.task_key
 		WHERE r.state IN ('pending','running')
-		AND EXISTS(SELECT 1 FROM task_run_children c WHERE c.run_id=r.id AND c.state='waiting')
+		AND EXISTS(SELECT 1 FROM task_run_children c WHERE c.run_id=r.id AND c.state='waiting'
+			AND (c.seek_not_before IS NULL OR c.seek_not_before<=statement_timestamp()))
 		ORDER BY (task_keys.ordinal<=COALESCE(array_position($1::text[],$2::text),0)),task_keys.ordinal LIMIT 1`,
 		mediaAnalysisExecutionKeys(), previousKey).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -135,9 +142,16 @@ func (s *Store) claimExecution(ctx context.Context, runID, childID, token string
 		if child.State != ChildWaiting || child.ScanJobID != nil {
 			return ErrInconsistent
 		}
-		_, err = tx.Exec(`UPDATE task_run_children SET state='running', executor_token=$2,
-            started_at=clock_timestamp() WHERE id=$1 AND state='waiting'`, childID, token)
-		return err
+		updated, err := tx.Exec(`UPDATE task_run_children SET state='running', executor_token=$2,
+			started_at=clock_timestamp(), seek_not_before=NULL WHERE id=$1 AND state='waiting'
+			AND (seek_not_before IS NULL OR seek_not_before<=clock_timestamp())`, childID, token)
+		if err != nil {
+			return err
+		}
+		if updated.RowsAffected() != 1 {
+			return context.Canceled
+		}
+		return nil
 	})
 	return child, err
 }
@@ -191,6 +205,20 @@ func (s *Store) finishExecution(ctx context.Context, runID, childID, token strin
 			return ErrInconsistent
 		}
 		state, code, message := ChildCompleted, "", ""
+		var seekBudgetExhausted bool
+		if until, busy, retry := library.SeekIndexRetryOutcome(cause); retry && !shutdown && run.State == RunRunning &&
+			run.StopRequestedAt == nil && run.TaskKey == library.TaskVideoSeekIngestKey && automaticExecutionSource(run.Source) {
+			var attempts int
+			if busy {
+				if err := tx.QueryRow(`SELECT seek_publish_retries FROM task_run_children WHERE id=$1`, childID).Scan(&attempts); err != nil {
+					return err
+				}
+			}
+			seekBudgetExhausted = busy && attempts >= maxSeekPublicationRetries
+			if !seekBudgetExhausted {
+				return postponeSeekExecution(tx, run, childID, token, until, busy, attempts)
+			}
+		}
 		switch {
 		case shutdown || run.StopReason == "shutdown":
 			state, code, message = ChildInterrupted, "server_interrupted", "The server stopped before this work finished."
@@ -207,6 +235,8 @@ func (s *Store) finishExecution(ctx context.Context, runID, childID, token strin
 			state, code, message = ChildFailed, "nfo_recovery_write_disabled", "Some damaged NFOs are outside authorized sidecar writes."
 		case run.TaskKey == library.TaskNFORecoveryKey && errors.Is(cause, library.ErrNFORecoveryIncomplete):
 			state, code, message = ChildFailed, "nfo_recovery_incomplete", "Some damaged NFOs remain pending after an unverified recovery."
+		case seekBudgetExhausted:
+			state, code, message = ChildFailed, "seek_publish_busy", "Seek index publication could not obtain read capacity after short retries. Pending sources can be retried by a later run."
 		case cause != nil:
 			state, code, message = ChildFailed, "executor_failed", "The executor could not finish this work."
 		}
@@ -222,4 +252,33 @@ func (s *Store) finishExecution(ctx context.Context, runID, childID, token strin
 		_, err = refreshLockedRun(tx, run)
 		return err
 	})
+}
+
+func postponeSeekExecution(tx library.OwnedTx, run Run, childID, token string, until time.Time, busy bool, attempts int) error {
+	// Use the authoritative database clock. If this batch also yielded to
+	// playback, do not claim before the publication backoff expires.
+	var delay time.Duration
+	var spent int
+	if busy {
+		delay, spent = seekPublicationRetryBase<<attempts, 1
+	}
+	var playDeadline *time.Time
+	if !until.IsZero() {
+		playDeadline = &until
+	}
+	// Actual worker cleanup has finished. Revoke this claim while retaining
+	// the child, its committed progress, and the original scan snapshot.
+	changed, err := tx.Exec(`UPDATE task_run_children SET state='waiting', executor_token=NULL, started_at=NULL,
+		seek_not_before=CASE WHEN $6::smallint=0 THEN $4::timestamptz ELSE
+			GREATEST($4::timestamptz,clock_timestamp()+($5::integer * interval '1 millisecond')) END,
+		seek_publish_retries=seek_publish_retries+$6 WHERE id=$1 AND run_id=$2 AND executor_token=$3
+		AND scan_job_id IS NULL AND state='running'`, childID, run.ID, token, playDeadline, delay.Milliseconds(), spent)
+	if err != nil {
+		return err
+	}
+	if changed.RowsAffected() != 1 {
+		return ErrInconsistent
+	}
+	_, err = refreshLockedRun(tx, run)
+	return err
 }

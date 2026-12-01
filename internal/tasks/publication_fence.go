@@ -34,8 +34,12 @@ func (run *Run) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+func automaticExecutionSource(source string) bool {
+	return source == "schedule" || source == "startup" || source == "system_event"
+}
+
 func executionActor(run Run) (*Actor, error) {
-	if run.Source == "schedule" || run.Source == "startup" || run.Source == "system_event" {
+	if automaticExecutionSource(run.Source) {
 		// Older generic schedules stored an empty kind for the same system
 		// identity. Accept it only when every human credential field is empty;
 		// the initial fence still proves the exact durable run and worker claim.

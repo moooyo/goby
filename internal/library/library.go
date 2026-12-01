@@ -153,6 +153,7 @@ type storeOptions struct {
 	deferLocalMetadata   bool
 	enrichOnlineMetadata bool
 	deferVideoSeek       bool
+	seekIndexYieldPilot  bool
 	dolbyVisionVerifier  dolbyVisionVerifier
 	nfoRecoveryPaths     []string
 
@@ -183,6 +184,7 @@ type Store struct {
 	deferLocalMetadata   bool
 	enrichOnlineMetadata bool
 	deferVideoSeek       bool
+	seekIndexYield       *seekIndexYieldPolicy
 	dolbyVisionVerifier  dolbyVisionVerifier
 	nfoRecoveryRoots     map[string]struct{}
 	imageInspection      artwork.InspectionCache

@@ -43,6 +43,9 @@ func New(pool *pgxpool.Pool, prober Prober, allowedRoots []string, options ...Op
 	s.deferLocalMetadata = settings.deferLocalMetadata
 	s.enrichOnlineMetadata = settings.enrichOnlineMetadata
 	s.deferVideoSeek = settings.deferVideoSeek
+	if s.deferVideoSeek && settings.seekIndexYieldPilot {
+		s.seekIndexYield = &seekIndexYieldPolicy{}
+	}
 	s.dolbyVisionVerifier = settings.dolbyVisionVerifier
 	s.libraryStorageDirectoryHook = settings.libraryStorageDirectoryHook
 	seen := make(map[string]bool)

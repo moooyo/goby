@@ -31,15 +31,22 @@ func (state *scanState) defersVideoSeek(itemType string, info *media.Info) bool 
 		media.ProgressiveSeekIngestStream(*info) != nil
 }
 
+const sameVideoSeekRevisionSQL = `(video_seek_ingest.source_revision,video_seek_ingest.index_version)=(EXCLUDED.source_revision,EXCLUDED.index_version)`
+
 func (state *scanState) queueVideoSeekIngest(tx pgx.Tx, itemID string) error {
 	// Never discard ready evidence or a retry deadline when a scan reaccepts
 	// exactly the same media. An incomplete scan cannot claim a pending row.
 	_, err := tx.Exec(state.task.ctx, `INSERT INTO video_seek_ingest(item_id,scan_job_id,source_revision,index_version)
 		SELECT i.id,$2,`+MediaOperationSourceRevisionSQL+`,$3 FROM items i WHERE i.id=$1
 		ON CONFLICT(item_id) DO UPDATE SET scan_job_id=EXCLUDED.scan_job_id,source_revision=EXCLUDED.source_revision,
-		index_version=EXCLUDED.index_version,indexes=NULL,retry_at=CASE WHEN
-			(video_seek_ingest.source_revision,video_seek_ingest.index_version)=(EXCLUDED.source_revision,EXCLUDED.index_version)
-			THEN video_seek_ingest.retry_at ELSE '-infinity' END
+		index_version=EXCLUDED.index_version,indexes=NULL,
+		retry_at=CASE WHEN `+sameVideoSeekRevisionSQL+`
+			THEN video_seek_ingest.retry_at ELSE '-infinity' END,
+		queued_at=CASE WHEN `+sameVideoSeekRevisionSQL+`
+			THEN video_seek_ingest.queued_at ELSE EXCLUDED.queued_at END,
+		first_completed_at=CASE WHEN `+sameVideoSeekRevisionSQL+`
+			THEN COALESCE(video_seek_ingest.first_completed_at,
+				(SELECT finished_at FROM scan_jobs WHERE id=video_seek_ingest.scan_job_id AND status='Completed')) END
 		WHERE video_seek_ingest.indexes IS NULL OR (video_seek_ingest.source_revision,video_seek_ingest.index_version)
 			IS DISTINCT FROM (EXCLUDED.source_revision,EXCLUDED.index_version)`,
 		itemID, state.task.job.ID, media.VideoSeekIndexVersion)
@@ -53,7 +60,8 @@ const videoSeekIngestEligibleSQL = `q.indexes IS NULL AND q.index_version=$2 AND
 	AND COALESCE(i.media->'VideoSeekIndexes','null'::jsonb) IN ('null'::jsonb,'[]'::jsonb)`
 
 // SnapshotVideoSeekIngestChildren sees only current, due work from completed
-// movie and TV scans. The task manager shares one expensive analysis slot.
+// movie and TV scans. Playback yields are deliberately not a snapshot filter;
+// the same durable child must be able to retry. The task shares one analysis slot.
 func SnapshotVideoSeekIngestChildren(tx OwnedTx, runID string) (int64, error) {
 	if tx == nil || !validTaskChildID(runID) {
 		return 0, ErrInvalidInput
@@ -67,7 +75,10 @@ func SnapshotVideoSeekIngestChildren(tx OwnedTx, runID string) (int64, error) {
 	return tag.RowsAffected(), err
 }
 
-type videoSeekIngestTarget struct{ itemID, jobID, revision string }
+type videoSeekIngestTarget struct {
+	itemID, jobID, revision string
+	queued, firstCompleted  time.Time
+}
 
 type videoSeekIngestAnalyzer func(context.Context, *os.File, media.Info) ([]media.VideoSeekIndex, error)
 
@@ -87,7 +98,8 @@ func (s *Store) buildIngestedVideoSeekIndexes(ctx context.Context, childID, libr
 	if ctx == nil || fence == nil || report == nil || analyze == nil || !metadataIdentifier(libraryID) {
 		return ErrInvalidInput
 	}
-	var runID string
+	var runID, source string
+	progress := ProviderProgress{}
 	check := func(tx OwnedTx) error {
 		if err := fence(tx); err != nil {
 			return err
@@ -95,8 +107,9 @@ func (s *Store) buildIngestedVideoSeekIndexes(ctx context.Context, childID, libr
 		if runID != "" {
 			return nil
 		}
-		return tx.QueryRow(`SELECT run.id FROM task_run_children child JOIN task_runs run ON run.id=child.run_id
-			WHERE child.id=$1 AND child.library_id=$2 AND run.task_key=$3`, childID, libraryID, TaskVideoSeekIngestKey).Scan(&runID)
+		return tx.QueryRow(`SELECT run.id,run.source,child.scanned,child.updated FROM task_run_children child JOIN task_runs run ON run.id=child.run_id
+			WHERE child.id=$1 AND child.library_id=$2 AND run.task_key=$3`, childID, libraryID, TaskVideoSeekIngestKey).
+			Scan(&runID, &source, &progress.Processed, &progress.Updated)
 	}
 	ctx, release, err := s.BeginTaskSourceOperation(media.WithBackgroundProcess(systemevents.WithDerived(ctx)), childID, check)
 	if err != nil {
@@ -107,40 +120,77 @@ func (s *Store) buildIngestedVideoSeekIndexes(ctx context.Context, childID, libr
 	if grant.libraryID != libraryID {
 		return ErrInvalidInput
 	}
-	progress := ProviderProgress{}
+	automatic := source == "schedule" || source == "startup" || source == "system_event"
+	var dispatch *seekIndexDispatch
+	if automatic && s.seekIndexYield != nil {
+		dispatch = &seekIndexDispatch{policy: s.seekIndexYield}
+	}
+	var retry seekIndexRetry
 	const pageSize = 32
 	for after := ""; ; {
-		rows, err := s.pool.Query(ctx, `SELECT q.item_id,q.scan_job_id,q.source_revision
-			FROM task_runs run CROSS JOIN scan_jobs j JOIN video_seek_ingest q ON q.scan_job_id=j.id JOIN items i ON i.id=q.item_id
-			WHERE run.id=$1 AND j.library_id=$3 AND i.library_id=$3 AND q.item_id>$4 AND `+videoSeekIngestEligibleSQL+`
-			AND `+ordinaryItemSQL("i")+` AND `+scanIngestAutomaticGenerationSQL+`
-			ORDER BY q.item_id LIMIT $5`, runID, media.VideoSeekIndexVersion, libraryID, after, pageSize)
+		rows, err := dispatch.queryPage(ctx, s, runID, libraryID, after, pageSize)
 		if err != nil {
 			return err
 		}
 		page, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (target videoSeekIngestTarget, err error) {
-			err = row.Scan(&target.itemID, &target.jobID, &target.revision)
+			err = row.Scan(&target.itemID, &target.jobID, &target.revision, &target.queued, &target.firstCompleted)
 			return
 		})
 		if err != nil {
 			return err
 		}
-		for _, target := range page {
-			written, err := s.indexIngestedVideoSeek(ctx, grant, target, analyze)
-			if err != nil && !videoSeekIngestDeferred(err) {
+		if dispatch != nil && len(page) > 0 {
+			dispatch.local = time.Now()
+			if err := s.pool.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&dispatch.dbNow); err != nil {
 				return err
+			}
+		}
+		for _, target := range page {
+			after = target.itemID
+			if dispatch != nil {
+				dispatch.after = &target.queued
+			}
+			written, err := s.indexIngestedVideoSeek(ctx, grant, target, analyze, dispatch, automatic)
+			if until, _, cleanYield := SeekIndexRetryOutcome(err); cleanYield {
+				if retry.until.IsZero() || until.Before(retry.until) {
+					retry.until = until
+				}
+				continue
+			}
+			if errors.Is(err, errSeekIndexPublicationBusy) {
+				if singleSeekIndexCause(err) != errSeekIndexPublicationBusy {
+					return err
+				}
+				// The publication was rolled back and all actual readers joined.
+				// Leave the row due and let other files in this child progress.
+				retry.publicationBusy = true
+				continue
+			}
+			if err != nil {
+				if !videoSeekIngestDeferred(err) {
+					return err
+				}
+				// Automatic retries revisit pending rows; count only settled work.
+				if automatic {
+					continue
+				}
 			}
 			if written {
 				progress.Updated++
 			}
 			progress.Processed++
-			after = target.itemID
 			if err := report(progress); err != nil {
 				return err
 			}
 		}
 		if len(page) < pageSize {
-			return ctx.Err()
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if !retry.until.IsZero() || retry.publicationBusy {
+				return retry
+			}
+			return nil
 		}
 	}
 }
@@ -216,12 +266,27 @@ func checkVideoSeekIngestTarget(ctx context.Context, tx pgx.Tx, grant *internalT
 }
 
 func (s *Store) indexIngestedVideoSeek(ctx context.Context, grant *internalTaskSourceGrant, target videoSeekIngestTarget,
-	analyze videoSeekIngestAnalyzer) (_ bool, resultErr error) {
+	analyze videoSeekIngestAnalyzer, dispatch *seekIndexDispatch, automatic bool) (_ bool, resultErr error) {
 	snapshot, err := s.readVideoSeekIngestSource(ctx, grant, target)
 	if err != nil {
 		return false, err
 	}
-	operation, err := s.preparePrimaryRootIO(ctx, []mediaSourceRootHint{{root: snapshot.root, bindingRevision: snapshot.rootBindingRevision}})
+	hint := mediaSourceRootHint{root: snapshot.root, bindingRevision: snapshot.rootBindingRevision}
+	var domain string
+	if dispatch != nil {
+		route, granted, err := s.taskSourceRoute(ctx, hint)
+		if err != nil {
+			return false, err
+		}
+		if !granted {
+			return false, ErrUnavailable
+		}
+		domain = route.domain
+		if err := dispatch.check(domain, target); err != nil {
+			return false, err
+		}
+	}
+	operation, err := s.preparePrimaryRootIO(ctx, []mediaSourceRootHint{hint})
 	if err != nil {
 		return false, err
 	}
@@ -246,6 +311,10 @@ func (s *Store) indexIngestedVideoSeek(ctx context.Context, grant *internalTaskS
 	}
 	var indexes []media.VideoSeekIndex
 	if err := operation.Run(ctx, snapshot.root.id, primaryio.Background, func(work context.Context) (readErr error) {
+		// Waiting for an existing I/O charge could have crossed a new startup.
+		if err := dispatch.check(domain, target); err != nil {
+			return err
+		}
 		var err error
 		lease, err = s.leaseLibraryRootContext(work, snapshot.root)
 		if err != nil {
@@ -319,9 +388,17 @@ func (s *Store) indexIngestedVideoSeek(ctx context.Context, grant *internalTaskS
 	deadline, _ := tx.(*ownedTx).ctx.Deadline()
 	bounded, cancel := context.WithDeadline(ctx, deadline.Add(-scanReconciliationRollbackSpace))
 	defer cancel()
+	proofEntered := false
 	if err := operation.RunImmediate(bounded, snapshot.root.id, primaryio.Background, func(work context.Context) error {
+		proofEntered = true
 		return runIngestSourceProof(work, &proofWorkers, verify)
 	}); err != nil {
+		// Only a refusal by the governor before the final proof starts is a
+		// publication retry. Deferred rollback and reader cleanup must still
+		// succeed before the caller can hand this result back to the scheduler.
+		if automatic && !proofEntered && errors.Is(err, primaryio.ErrBusy) && sidecarAdmissionRetryable(err) {
+			return false, errSeekIndexPublicationBusy
+		}
 		return false, err
 	}
 	if err := checkTaskIngestFence(ctx, tx, grant); err != nil {

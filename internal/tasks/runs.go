@@ -284,7 +284,7 @@ func stopLocked(tx library.OwnedTx, actor *Actor, run Run, reason string) (Run, 
 	} else if effectiveReason == "max_runtime" {
 		childCode, childMessage = "max_runtime", "The task reached its maximum runtime before this library scan was admitted."
 	}
-	if _, err := tx.Exec(`UPDATE task_run_children SET state = $2,
+	if _, err := tx.Exec(`UPDATE task_run_children SET state = $2, seek_not_before = NULL,
 		finished_at = clock_timestamp(), error_code = $3, error_message = $4
 		WHERE run_id = $1 AND state = 'waiting'`, run.ID, childState, childCode, childMessage); err != nil {
 		return Run{}, fmt.Errorf("cancel unadmitted task children: %w", err)
@@ -555,7 +555,7 @@ func (s *Store) RecoverRuns(ctx context.Context) error {
 			if activeLinked {
 				return fmt.Errorf("%w: scanner recovery must finish linked children first", ErrInconsistent)
 			}
-			if _, err := tx.Exec(`UPDATE task_run_children SET state = 'interrupted',
+			if _, err := tx.Exec(`UPDATE task_run_children SET state = 'interrupted', seek_not_before = NULL,
                 finished_at = clock_timestamp(), error_code = 'server_interrupted',
                 error_message = 'The server stopped before this library scan was admitted.'
                 WHERE run_id = $1 AND (state = 'waiting' OR (executor_token IS NOT NULL AND state IN ('queued','running')))`, id); err != nil {

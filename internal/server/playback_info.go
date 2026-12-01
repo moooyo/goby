@@ -331,7 +331,7 @@ func (s *Server) playbackInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	response := map[string]any{"MediaSources": []map[string]any{dto}, "PlaySessionId": session.ID}
 	conversionAvailable := false
-	var startupCandidate *hlsSession
+	var startupCandidate, seekIndexCandidate *hlsSession
 	var streamURL string
 	if conversion.Plan != nil && (request.EnableTranscoding == nil || *request.EnableTranscoding || (conversion.Method == "DirectStream" && !decision.DirectStream)) {
 		var container, protocol string
@@ -359,6 +359,11 @@ func (s *Server) playbackInfo(w http.ResponseWriter, r *http.Request) {
 				}
 			} else {
 				s.hls.seedGeneratedWindowInitialIntent(hls, session, hlsStartTicks)
+				if s.cfg.FastLibraryIngest && s.cfg.SeekIndexYieldPilot && !decision.DirectPlay && !decision.DirectStream &&
+					(request.EnableTranscoding == nil || *request.EnableTranscoding) &&
+					seekIndexStartupEligible(r, principal, session, request, source.Item.Type, *conversion.Plan, hlsStartTicks) {
+					seekIndexCandidate = hls
+				}
 				if view := conversion.ExternalText; view.MatchesOutput(conversion) {
 					text := hlsExternalTextDTO(hls, view, token)
 					if view.MSE {
@@ -409,6 +414,9 @@ func (s *Server) playbackInfo(w http.ResponseWriter, r *http.Request) {
 	allDisabled := request.EnableDirectPlay != nil && !*request.EnableDirectPlay && request.EnableDirectStream != nil && !*request.EnableDirectStream && request.EnableTranscoding != nil && !*request.EnableTranscoding
 	if !decision.DirectPlay && !decision.DirectStream && !conversionAvailable && !allDisabled && !targetConversionDisabled {
 		response["ErrorCode"] = "NoCompatibleStream"
+	}
+	if seekIndexCandidate != nil && ctx.Err() == nil {
+		s.hls.holdSeekIndexStartup(seekIndexCandidate, s.library.SeekIndexStartupSource(source), session)
 	}
 	jsonResponse(w, http.StatusOK, response)
 }

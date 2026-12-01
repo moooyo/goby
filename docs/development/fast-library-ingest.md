@@ -84,3 +84,44 @@ the final source proof. The import itself never writes sidecars. It can request
 [automatic NFO regeneration](local-metadata.md#automatic-regeneration-of-damaged-sidecars)
 for confirmed damage, independently of fast ingest. That task needs its own
 write opt-in.
+
+## Automatic seek-index publication retries
+
+If the final source proof cannot immediately acquire read capacity, the
+publication transaction rolls back without waiting while holding database locks.
+After the worker and its source grant retire, the same automatic task child
+can be claimed again. Each child has up to three publication retries, with
+backoffs of 0.5, 1, and 2 seconds before dispatch. This applies with or without
+the playback-yield pilot; playback yields do not spend this budget.
+
+Each retry obtains a new execution token, rechecks the completed scan and source,
+and skips indexes already committed. If the short retry budget runs out, the
+child reports `seek_publish_busy`; uncommitted rows remain pending for a later
+scheduled or manual run. This does not change manual task execution, the separate
+cooldown for an analyzer that produces no usable index, or the handling of
+source changes, cancellation, or uncertain rollback or reader retirement.
+
+## Bounded seek-index yield pilot
+
+`GOBY_SEEK_INDEX_YIELD_PILOT=true` is a separate, default-off opt-in for
+fast ingest with transcoding and FFmpeg configured. It delays only new
+**automatic** seek-index reads. It changes neither catalog and NFO publication
+nor the behavior of direct play, explicit task runs, or **Refresh media details**.
+An analyzer that has already started is not interrupted.
+
+- Give the first completed scan of a source revision a 1.5-second grace
+  period. After that, only a verified user playback preparing a zero-position
+  legacy MPEG-TS HLS video-copy stream can make a new index read in the same
+  configured storage domain yield. A domain is the configured storage anchor,
+  not the item, library, or inferred physical NAS. Probes and passive playlist
+  refreshes do not renew protection.
+- A playback hint expires no later than three seconds after the playback was
+  prepared. Serving the first segment with a body, retiring the playback, or
+  revoking the user's access releases the hint sooner. This is a scheduling
+  hint, not a read reservation or an authorization decision.
+- A yielded task releases its worker and source grant. It may retry the same
+  child after its persisted deadline with a new executor token and fresh source
+  checks. A same-source rescan cannot reset the original queue age. After 30
+  seconds from queueing that source revision and index version, this policy no
+  longer delays it, even with repeated starts. Other scheduler and storage
+  limits and the normal failed-index retry policy still apply.

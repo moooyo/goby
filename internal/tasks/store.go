@@ -317,7 +317,9 @@ func (s *Store) ListChildren(ctx context.Context, runID string, page Page) (Chil
 	return s.listChildren(ctx, runID, page, false)
 }
 
-func (s *Store) ListActiveChildren(ctx context.Context, runID string, page Page) (ChildPage, error) {
+// Dispatch pages include every active worker, but not a seek child before its
+// next eligible attempt. Administrative list pages still include that child.
+func (s *Store) listDispatchableChildren(ctx context.Context, runID string, page Page) (ChildPage, error) {
 	return s.listChildren(ctx, runID, page, true)
 }
 
@@ -331,10 +333,10 @@ func (s *Store) listChildren(ctx context.Context, runID string, page Page, activ
 	var raw []byte
 	err = s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM task_runs WHERE id = $1),
         (SELECT count(*) FROM task_run_children WHERE run_id = $1
-            AND (NOT $4 OR state IN ('waiting','queued','running'))),
+            AND (NOT $4 OR state IN ('waiting','queued','running') AND (seek_not_before IS NULL OR seek_not_before<=statement_timestamp()))),
         COALESCE((SELECT jsonb_agg(to_jsonb(p) ORDER BY p.ordinal, p.id)
             FROM (SELECT * FROM task_run_children WHERE run_id = $1
-                AND (NOT $4 OR state IN ('waiting','queued','running'))
+                AND (NOT $4 OR state IN ('waiting','queued','running') AND (seek_not_before IS NULL OR seek_not_before<=statement_timestamp()))
                 ORDER BY ordinal, id LIMIT $2 OFFSET $3) p), '[]'::jsonb)`, runID, page.Limit, page.StartIndex, activeOnly).
 		Scan(&exists, &result.TotalRecordCount, &raw)
 	if err != nil {
@@ -462,6 +464,7 @@ func normalizeChild(value *Child) {
 	value.CreatedAt = value.CreatedAt.UTC()
 	utcPointer(&value.StartedAt)
 	utcPointer(&value.FinishedAt)
+	utcPointer(&value.SeekNotBefore)
 }
 
 // The explicit adapter changes only the query signature. It cannot expose a
