@@ -42,6 +42,9 @@ type scannedDirectoryLease struct {
 	nfoNames          map[string]struct{}
 	walkSubtitles     *subtitleDirectoryIndex
 	walkImages        *imageDirectoryIndex
+	prefetchedFolders map[string]prefetchedFolder
+	prefetchedFiles   map[string]prefetchedFile
+	childLookahead    map[string]cachedDirLookahead
 	walkFinished      bool
 	pendingFiles      int
 	pendingChildren   int
@@ -336,6 +339,9 @@ func (state *scanState) releaseDirectoryResources(lease *scannedDirectoryLease) 
 	lease.nfoNames = nil
 	lease.walkSubtitles = nil
 	lease.walkImages = nil
+	lease.prefetchedFolders = nil
+	lease.prefetchedFiles = nil
+	lease.childLookahead = nil
 	var closeErr error
 	if lease.file != nil {
 		closeErr = lease.file.Close()
@@ -473,7 +479,20 @@ func (state *scanState) walkWithParent(relative string, current hierarchy, depth
 		if state.reconciliation != nil {
 			_ = state.reconciliation.BeginDirectoryObservationFor(ctx, state.root.id, relative, directory, info)
 		}
-		entries, err = readScanDirectoryEntries(ctx, directory)
+		reusedLookahead := false
+		if parentLease != nil && parentLease.childLookahead != nil {
+			key := filepath.Clean(relative)
+			if cached, ok := parentLease.childLookahead[key]; ok {
+				delete(parentLease.childLookahead, key)
+				if sameSubtitleDirectoryInfo(cached.info, info) {
+					entries = cached.entries
+					reusedLookahead = true
+				}
+			}
+		}
+		if !reusedLookahead {
+			entries, err = readScanDirectoryEntries(ctx, directory)
+		}
 		if err == nil && state.reconciliation != nil {
 			_ = state.reconciliation.RecordDirectoryFor(ctx, state.root.id, relative, info, entries)
 		}
@@ -487,6 +506,7 @@ func (state *scanState) walkWithParent(relative string, current hierarchy, depth
 	// modification invalidates these snapshots via mtime/ctime rechecks.
 	var nfoNames map[string]struct{}
 	hasMedia := false
+	hasSubdirs := false
 	for _, entry := range entries {
 		name := entry.Name()
 		if strings.HasSuffix(strings.ToLower(name), ".nfo") {
@@ -494,6 +514,9 @@ func (state *scanState) walkWithParent(relative string, current hierarchy, depth
 				nfoNames = make(map[string]struct{})
 			}
 			nfoNames[name] = struct{}{}
+		}
+		if !hasSubdirs && entry.IsDir() && !ignoredName(name) && entry.Type()&os.ModeSymlink == 0 && !database.CatalogPathExcluded(name, true) {
+			hasSubdirs = true
 		}
 		if !hasMedia && entry.Type().IsRegular() && !ignoredName(name) && scannedMediaKind(name, state.library.CollectionType) != "" {
 			hasMedia = true
@@ -504,7 +527,7 @@ func (state *scanState) walkWithParent(relative string, current hierarchy, depth
 		walkSubtitles = newSubtitleDirectoryIndex(entries, state.library.CollectionType, info)
 	}
 	var walkImages *imageDirectoryIndex
-	if scanIngestMusicOrMixedLibrary(state.library) {
+	if scanIngestMusicOrMixedLibrary(state.library) || !state.emptyAtStart {
 		walkImages = newImageDirectoryIndexFromEntries(entries, info)
 	}
 	// Keep the raw listing in reconciliation evidence. Exclusion is a scan
@@ -593,6 +616,18 @@ func (state *scanState) walkWithParent(relative string, current hierarchy, depth
 	if err := state.recordThemeDirectoryOwner(relative, current, folderType); err != nil {
 		return err
 	}
+	if !state.emptyAtStart && !state.task.job.ForceProbe && (hasSubdirs || hasMedia) {
+		fileParentID := current.parentID
+		if current.albumID != "" && (state.library.CollectionType == "music" || state.library.CollectionType == "mixed") {
+			fileParentID = current.albumID
+		}
+		if fileParentID == current.parentID {
+			lease.prefetchedFolders, lease.prefetchedFiles = state.prefetchDirectoryCatalog(current.parentID, hasSubdirs, hasMedia)
+		} else {
+			lease.prefetchedFolders, _ = state.prefetchDirectoryCatalog(current.parentID, hasSubdirs, false)
+			_, lease.prefetchedFiles = state.prefetchDirectoryCatalog(fileParentID, false, hasMedia)
+		}
+	}
 	probes := state.probePool
 	for _, entry := range entries {
 		if err := state.task.ctx.Err(); err != nil {
@@ -670,7 +705,7 @@ func (state *scanState) walkWithParent(relative string, current hierarchy, depth
 }
 
 func (state *scanState) scanFile(path, kind string, current hierarchy) (resultErr error) {
-	input, err := state.inspectScannedMedia(path, kind, scannedRoleOrdinary)
+	input, err := state.inspectScannedMediaWithHierarchy(path, kind, scannedRoleOrdinary, &current)
 	if err != nil || input == nil {
 		return err
 	}
@@ -683,6 +718,38 @@ func (state *scanState) scanFile(path, kind string, current hierarchy) (resultEr
 func (state *scanState) publishScannedMedia(path, kind string, current hierarchy, input *scannedMediaInput) (resultErr error) {
 	if input == nil || input.primary == nil {
 		return scanReadFailure(ErrUnavailable)
+	}
+	if input.warmPrefetched != nil {
+		handled, err := state.publishWarmPrefetchedFile(path, kind, current, input)
+		if err != nil || handled {
+			return err
+		}
+		// Fallback from warm prefetch: load the complete stored record so full
+		// publishScannedMediaAttempt has complete media/local/automatic snapshots.
+		input.warmPrefetched = nil
+		stored, err := state.findStoredFileForRole(filepath.ToSlash(path), input.info, scannedRoleOrdinary)
+		if errors.Is(err, errScannedMediaRoleConflict) {
+			state.warnings++
+			return state.store.persistProgress(state.task)
+		}
+		if err != nil {
+			return err
+		}
+		if stored.media == nil {
+			probed, probeErr := input.primary.probeContext(state.task.ctx, state.scanProber(kind, scannedRoleOrdinary), input.file)
+			if probeErr != nil {
+				accepted, accErr := state.acceptScannedMedia(input, kind, probeErr)
+				if accErr != nil || !accepted {
+					return accErr
+				}
+			}
+			input.stored = stored
+			input.probe = &probed
+			input.unchanged = false
+		} else {
+			input.stored = stored
+			input.probe = stored.media
+		}
 	}
 	var rejectNFO, skipNFORecovery bool
 	for {
@@ -1468,6 +1535,11 @@ func (state *scanState) folderAttempt(relative, path, name, itemType, parentID s
 	// A source-backed visit or different input supersedes an earlier virtual
 	// publication at this path, even if the old input appears again later.
 	delete(state.virtualFolders, relative)
+	if fastID, handled, err := state.tryUnchangedFolderFastPath(relative, metadataPath, path, name, itemType, parentID, indexNumber, rejectNFO); err != nil {
+		return "", err
+	} else if handled {
+		return fastID, nil
+	}
 	var source *scanFolderSource
 	if metadataPath != "" {
 		var err error

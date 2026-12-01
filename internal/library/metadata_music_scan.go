@@ -189,6 +189,22 @@ func (s *Store) refreshScannedMusicAlbums(ctx context.Context, libraryID string,
 		return 0, fmt.Errorf("complete music album discovery: %w", err)
 	}
 	warnings := 0
+	if len(albumIDs) > 0 {
+		if err := ctx.Err(); err != nil {
+			return warnings, err
+		}
+		// Publish the first album independently so first-album metadata appears
+		// promptly and remains committed if the scan is cancelled shortly after,
+		// then micro-batch remaining albums to amortize transaction fsync cost.
+		ready, err := s.refreshOwnedMusicAlbum(ctx, libraryID, albumIDs[0])
+		if err != nil {
+			return warnings, err
+		}
+		if !ready {
+			warnings++
+		}
+		albumIDs = albumIDs[1:]
+	}
 	for start := 0; start < len(albumIDs); start += musicAlbumRefreshBatchSize {
 		if err := ctx.Err(); err != nil {
 			return warnings, err

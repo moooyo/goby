@@ -198,7 +198,7 @@ func (window *scanProbeWindow) submit(path, kind string, current hierarchy) (res
 	}
 	state := window.state
 	warnings := state.warnings
-	input, err := state.prepareScannedMedia(path, kind, scannedRoleOrdinary)
+	input, err := state.prepareScannedMediaWithHierarchy(path, kind, scannedRoleOrdinary, &current)
 	if err != nil || input == nil {
 		if state.warnings != warnings {
 			state.failThemeDirectory(filepath.Dir(path))
@@ -435,7 +435,11 @@ func (input *scannedMediaInput) close() error {
 
 // prepareScannedMedia is owned by the serial walker. Claim ordering remains
 // the directory order even if probes finish in the opposite order.
-func (state *scanState) prepareScannedMedia(path, kind string, role scannedMediaRole) (_ *scannedMediaInput, resultErr error) {
+func (state *scanState) prepareScannedMedia(path, kind string, role scannedMediaRole) (*scannedMediaInput, error) {
+	return state.prepareScannedMediaWithHierarchy(path, kind, role, nil)
+}
+
+func (state *scanState) prepareScannedMediaWithHierarchy(path, kind string, role scannedMediaRole, current *hierarchy) (_ *scannedMediaInput, resultErr error) {
 	primary, err := state.preparePrimaryScanRead()
 	if err != nil {
 		return nil, scanReadFailure(err)
@@ -477,6 +481,15 @@ func (state *scanState) prepareScannedMedia(path, kind string, role scannedMedia
 	state.task.job.Scanned++
 	if err := state.store.maybePersistProgress(state.task); err != nil {
 		return nil, err
+	}
+	if role == scannedRoleOrdinary && current != nil {
+		if stored, fp, ok := state.matchWarmPrefetchedFile(path, kind, *current, info); ok {
+			accepted = true
+			input.info, input.stored, input.probe = info, stored, stored.media
+			input.unchanged = true
+			input.warmPrefetched = fp
+			return input, nil
+		}
 	}
 	stored, err := state.findStoredFileForRole(filepath.ToSlash(path), info, role)
 	if errors.Is(err, errScannedMediaRoleConflict) {

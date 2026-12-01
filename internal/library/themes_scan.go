@@ -29,21 +29,26 @@ const (
 var errScannedMediaRoleConflict = errors.New("the stored media identity has a permanent incompatible role")
 
 type scannedMediaInput struct {
-	file      *os.File
-	info      os.FileInfo
-	stored    storedFile
-	probe     *media.Info
-	unchanged bool
-	authority *scanProbeAuthority
-	primary   *primaryScanRead
+	file           *os.File
+	info           os.FileInfo
+	stored         storedFile
+	probe          *media.Info
+	unchanged      bool
+	warmPrefetched *prefetchedFile
+	authority      *scanProbeAuthority
+	primary        *primaryScanRead
 }
 
 // inspectScannedMedia is shared by ordinary, theme, and extra files. It retains the
 // opened descriptor, probe version/ctime cache checks, and accepted music-source
 // validation; callers must close a successful input after their final identity
 // check and owned transaction. No owner NFO is read by this helper.
-func (state *scanState) inspectScannedMedia(path, kind string, role scannedMediaRole) (_ *scannedMediaInput, resultErr error) {
-	input, err := state.prepareScannedMedia(path, kind, role)
+func (state *scanState) inspectScannedMedia(path, kind string, role scannedMediaRole) (*scannedMediaInput, error) {
+	return state.inspectScannedMediaWithHierarchy(path, kind, role, nil)
+}
+
+func (state *scanState) inspectScannedMediaWithHierarchy(path, kind string, role scannedMediaRole, current *hierarchy) (_ *scannedMediaInput, resultErr error) {
+	input, err := state.prepareScannedMediaWithHierarchy(path, kind, role, current)
 	if err != nil || input == nil {
 		return nil, err
 	}

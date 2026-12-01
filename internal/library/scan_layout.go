@@ -174,6 +174,8 @@ func (state *scanState) tvChildDirectoryHasVideo(relative string, info os.FileIn
 	return found, scanReadFailure(err)
 }
 
+const maxTVLookaheadCacheEntries = 512
+
 func (state *scanState) tvLookaheadHasVideo(ctx context.Context, parent *os.Root, relative, name string, remainingDepth int, budget *tvSeasonReadBudget) (_ bool, resultErr error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -197,9 +199,13 @@ func (state *scanState) tvLookaheadHasVideo(ctx context.Context, parent *os.Root
 	if !before.IsDir() {
 		return false, ErrRootBindingConflict
 	}
+	parentKey := filepath.Clean(relative)
 	relative = filepath.Join(relative, name)
 	var found bool
 	var childErr error
+	var collected []os.DirEntry
+	cacheable := true
+	stoppedEarly := false
 	if err := visitScanDirectoryEntries(ctx, directory, maxScanDirectoryEntries, maxScanDirectoryBytes, func(entry os.DirEntry) bool {
 		entryName := entry.Name()
 		budget.entries--
@@ -208,18 +214,38 @@ func (state *scanState) tvLookaheadHasVideo(ctx context.Context, parent *os.Root
 			childErr = auxiliarySourceFailure(errScanReconciliationEvidenceBudget)
 			return true
 		}
-		path := filepath.ToSlash(filepath.Join(relative, entryName))
-		if database.CatalogPathExcluded(path, entry.IsDir()) || state.themePathReserved(path) || state.extraPathReserved(path) {
-			return false
+		if cacheable {
+			if len(collected) < maxTVLookaheadCacheEntries {
+				collected = append(collected, entry)
+			} else {
+				cacheable = false
+				collected = nil
+			}
 		}
-		switch {
-		case tvVideoEntry(entry):
-			found = true
-		case remainingDepth > 0 && entry.IsDir() && tvDiscDirectory.MatchString(entryName):
-			// Check one disc level, not an arbitrary subtree under the season.
-			found, childErr = state.tvLookaheadHasVideo(ctx, root, relative, entryName, 0, budget)
+		if !found {
+			path := filepath.ToSlash(filepath.Join(relative, entryName))
+			if !database.CatalogPathExcluded(path, entry.IsDir()) && !state.themePathReserved(path) && !state.extraPathReserved(path) {
+				switch {
+				case tvVideoEntry(entry):
+					found = true
+				case remainingDepth > 0 && entry.IsDir() && tvDiscDirectory.MatchString(entryName):
+					// Check one disc level, not an arbitrary subtree under the season.
+					found, childErr = state.tvLookaheadHasVideo(ctx, root, relative, entryName, 0, budget)
+				}
+			}
 		}
-		return found || childErr != nil
+		if childErr != nil {
+			stoppedEarly = true
+			return true
+		}
+		// Keep reading to EOF when the season directory fits within the bounded
+		// cache so walkWithParent can reuse the complete directory listing without
+		// a second ReadDir roundtrip.
+		if found && !cacheable {
+			stoppedEarly = true
+			return true
+		}
+		return false
 	}); err != nil {
 		return false, auxiliarySourceFailure(err)
 	}
@@ -229,6 +255,14 @@ func (state *scanState) tvLookaheadHasVideo(ctx context.Context, parent *os.Root
 	after, err := parent.Lstat(name)
 	if err != nil || !themeSnapshotEqual(before, after) {
 		return false, errors.Join(ErrRootBindingConflict, err)
+	}
+	if cacheable && !stoppedEarly && sameSubtitleDirectoryInfo(before, after) && state.activeDirs != nil {
+		if parentLease := state.activeDirs[parentKey]; parentLease != nil {
+			if parentLease.childLookahead == nil {
+				parentLease.childLookahead = make(map[string]cachedDirLookahead)
+			}
+			parentLease.childLookahead[filepath.Clean(relative)] = cachedDirLookahead{info: before, entries: collected}
+		}
 	}
 	return found, ctx.Err()
 }

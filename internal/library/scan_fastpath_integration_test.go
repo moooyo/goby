@@ -1042,3 +1042,126 @@ func TestBatchedMusicAlbumRefreshCommitsMultipleAlbums(t *testing.T) {
 		t.Fatalf("expected %d MusicAlbum items, got %d (err=%v)", albumCount, len(res.Items), err)
 	}
 }
+
+type warmScanPrefetchTrace struct {
+	mu               sync.Mutex
+	folderInserts    int
+	singleFileLookup int
+	metadataSync     int
+}
+
+func (trace *warmScanPrefetchTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	sql := data.SQL
+	trace.mu.Lock()
+	defer trace.mu.Unlock()
+	if strings.HasPrefix(sql, "INSERT INTO items") {
+		trace.folderInserts++
+	}
+	if strings.Contains(sql, "WHERE root_id = $1 AND relative_path = $2") && strings.Contains(sql, "local_metadata_hash") {
+		trace.singleFileLookup++
+	}
+	if strings.Contains(sql, "catalog_metadata_automatic_values(") {
+		trace.metadataSync++
+	}
+	return ctx
+}
+
+func (trace *warmScanPrefetchTrace) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {
+}
+
+func TestWarmScanPrefetchSkipsUnchangedFolderTxAndStoredFileJSON(t *testing.T) {
+	trace := &warmScanPrefetchTrace{}
+	prober := forceProbeVersionedFunc(versionedEpisodePairTestProbe)
+	ctx, pool, previous, approved, admin := libraryIntegrationStore(t, prober)
+	if err := previous.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cfg := pool.Config()
+	cfg.ConnConfig.Tracer = trace
+	tracedPool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	libraryIntegrationPoolCleanup(t, tracedPool)
+	store, err := New(tracedPool, prober, []string{approved}, WithDeferredLocalMetadata())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := store.Close(closeCtx); err != nil {
+			t.Errorf("close warm prefetch store: %v", err)
+		}
+	})
+
+	moviesRoot := filepath.Join(approved, "movies")
+	var moviePaths []string
+	for i := 1; i <= 10; i++ {
+		moviePaths = append(moviePaths, libraryIntegrationFile(t, moviesRoot, fmt.Sprintf("Film%02d/Film%02d.mp4", i, i), fmt.Sprintf("video:warm-%d", i)))
+	}
+	lib := libraryIntegrationCreate(t, ctx, store, "Warm Prefetch", "movies", moviesRoot)
+	// Cold scan first.
+	first := libraryIntegrationScan(t, ctx, store, lib.ID, "Completed")
+	if first.Error != "" || first.Added != 10 {
+		t.Fatalf("initial cold scan failed: %+v", first)
+	}
+
+	// Warm rescan with zero changes must skip folder INSERT/metadata sync and per-file stored lookup.
+	trace.mu.Lock()
+	trace.folderInserts, trace.singleFileLookup, trace.metadataSync = 0, 0, 0
+	trace.mu.Unlock()
+
+	warm := libraryIntegrationScan(t, ctx, store, lib.ID, "Completed")
+	if warm.Error != "" || warm.Scanned != 10 || warm.Added != 0 || warm.Updated != 0 {
+		t.Fatalf("warm rescan failed: %+v", warm)
+	}
+	trace.mu.Lock()
+	inserts, lookups, metaSyncs := trace.folderInserts, trace.singleFileLookup, trace.metadataSync
+	trace.mu.Unlock()
+	if inserts != 0 || lookups != 0 || metaSyncs != 0 {
+		t.Fatalf("warm prefetch did not eliminate unchanged folder/file overhead: inserts=%d lookups=%d metaSyncs=%d",
+			inserts, lookups, metaSyncs)
+	}
+
+	// Modify 1 movie on disk and verify fallback updates ONLY that movie cleanly.
+	time.Sleep(5 * time.Millisecond)
+	if err := os.WriteFile(moviePaths[0], []byte("video:warm-1-modified-longer"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	edited := libraryIntegrationScan(t, ctx, store, lib.ID, "Completed")
+	if edited.Error != "" || edited.Scanned != 10 || edited.Added != 0 || edited.Updated != 1 {
+		t.Fatalf("warm rescan after single file edit = %+v, want Updated=1", edited)
+	}
+	for _, p := range moviePaths {
+		_ = nfoCatalogItem(t, ctx, store, admin, lib.ID, p)
+	}
+}
+
+func TestTVSeasonLookaheadReusesDirectoryListing(t *testing.T) {
+	prober := forceProbeVersionedFunc(versionedEpisodePairTestProbe)
+	ctx, _, store, root, admin := libraryIntegrationStore(t, prober)
+	tvRoot := filepath.Join(root, "tv")
+	for _, season := range []string{"Season 01", "Season 02"} {
+		for ep := 1; ep <= 5; ep++ {
+			libraryIntegrationFile(t, tvRoot, fmt.Sprintf("ShowNoNFO/%s/ShowNoNFO.S%sE%02d.mp4", season, season[len(season)-2:], ep),
+				fmt.Sprintf("video:%s-%d", season, ep))
+		}
+	}
+	lib := libraryIntegrationCreate(t, ctx, store, "TV Lookahead", "tvshows", tvRoot)
+	job := libraryIntegrationScan(t, ctx, store, lib.ID, "Completed")
+	if job.Error != "" || job.Added != 10 {
+		t.Fatalf("TV lookahead scan failed: %+v", job)
+	}
+	series := nfoCatalogItem(t, ctx, store, admin, lib.ID, filepath.Join(tvRoot, "ShowNoNFO"))
+	s1 := nfoCatalogItem(t, ctx, store, admin, lib.ID, filepath.Join(tvRoot, "ShowNoNFO", "Season 01"))
+	s2 := nfoCatalogItem(t, ctx, store, admin, lib.ID, filepath.Join(tvRoot, "ShowNoNFO", "Season 02"))
+	if series.Type != "Series" || s1.Type != "Season" || s1.ParentID != series.ID || s2.Type != "Season" || s2.ParentID != series.ID {
+		t.Fatalf("TV hierarchy corrupted by lookahead reuse: series=%+v s1=%+v s2=%+v", series, s1, s2)
+	}
+	// Repeat warm scan to verify lookahead + warm prefetch compose cleanly.
+	warm := libraryIntegrationScan(t, ctx, store, lib.ID, "Completed")
+	if warm.Error != "" || warm.Scanned != 10 || warm.Added != 0 || warm.Updated != 0 {
+		t.Fatalf("TV lookahead warm rescan failed: %+v", warm)
+	}
+}
