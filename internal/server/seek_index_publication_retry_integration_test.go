@@ -149,8 +149,9 @@ func TestHTTPSeekIndexPublicationRetryWithoutPlaybackYield(t *testing.T) {
 			if err := file.Close(); err != nil {
 				t.Fatal(err)
 			}
-			readers := make([]*library.MediaSourceReadIO, 0, 3)
-			for range 3 {
+			const rootLaneCapacity = 8
+			readers := make([]*library.MediaSourceReadIO, 0, rootLaneCapacity)
+			for range rootLaneCapacity {
 				reader, err := f.app.library.PrepareMediaSourceIO(f.ctx, source)
 				if err != nil {
 					t.Fatal(err)

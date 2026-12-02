@@ -226,7 +226,7 @@ func TestQueryLatestReturnsMetadataFromTheSelectedItem(t *testing.T) {
 	}
 	wantMetadata := map[string]metadata.Metadata{
 		"album-b":                  {Name: "Album metadata", Overview: "Album overview"},
-		"series-b":                 {Name: "Series metadata", Overview: "Series overview"},
+		"series-b":                 {Name: "Series metadata", Overview: "Series overview", DisplayOrder: "Aired"},
 		"audio-b1":                 {Name: "First audio metadata", Overview: "First audio overview"},
 		"audio-b2":                 {Name: "Second audio metadata", Overview: "Second audio overview"},
 		"episode-b1":               {Name: "First episode metadata", Overview: "First episode overview"},
@@ -317,7 +317,14 @@ func TestQueryLatestReturnsMetadataFromTheSelectedItem(t *testing.T) {
 		}
 		assertLatestItems(t, items, []latestExpectation{{"album-b", 2}, {"movie-b", 1}, {"series-b", 2}})
 		for _, latest := range items {
-			if latest.Item.IsFolder && latest.Item.Metadata != nil {
+			if !latest.Item.IsFolder {
+				continue
+			}
+			if latest.Item.Type == "Series" {
+				if latest.Item.Metadata == nil || !reflect.DeepEqual(*latest.Item.Metadata, metadata.Metadata{DisplayOrder: "Aired"}) {
+					t.Errorf("latest series container %s metadata = %+v, want default DisplayOrder only", latest.Item.ID, latest.Item.Metadata)
+				}
+			} else if latest.Item.Metadata != nil {
 				t.Errorf("latest container %s metadata = %+v, want nil", latest.Item.ID, latest.Item.Metadata)
 			}
 		}

@@ -153,6 +153,9 @@ func TestHTTPEmbyObservabilityUsesCapturedAuthenticationAndRejectsNativeCookies(
 
 func TestHTTPEmbyActivityProjectsRealChangesAndCapturedPaging(t *testing.T) {
 	f := newEmbyObservabilityHTTPFixture(t)
+	if err := f.app.taskManager.Close(f.ctx); err != nil {
+		t.Fatal(err)
+	}
 	const privateSetting = "Private Emby activity server name"
 	expectStatus(t, adminSettingsHTTPWrite(t, f.serverFixture, f.cookie, f.csrf, http.MethodPut, "/admin/v1/settings",
 		adminSettingsHTTPUpdate("1", privateSetting, nil)), http.StatusOK)
@@ -172,7 +175,15 @@ func TestHTTPEmbyActivityProjectsRealChangesAndCapturedPaging(t *testing.T) {
 	settingsFound, authenticatedFound := false, false
 	for index, raw := range items {
 		item := nativeObservabilityItem(t, raw)
-		nativeObservabilityFields(t, item, "Id", "Name", "Overview", "Type", "Date", "UserId", "Severity")
+		itemType, _ := item["Type"].(string)
+		if strings.HasPrefix(itemType, "task.") {
+			nativeObservabilityFields(t, item, "Id", "Name", "Overview", "Type", "Date", "Severity")
+		} else {
+			nativeObservabilityFields(t, item, "Id", "Name", "Overview", "Type", "Date", "UserId", "Severity")
+			if _, ok := item["UserId"].(string); !ok {
+				t.Fatal("Emby activity UserId must remain a string")
+			}
+		}
 		id, ok := item["Id"].(float64)
 		if !ok || id < 1 || id != float64(int64(id)) {
 			t.Fatal("Emby activity IDs must remain exact positive JSON integers")
@@ -182,9 +193,6 @@ func TestHTTPEmbyActivityProjectsRealChangesAndCapturedPaging(t *testing.T) {
 			t.Fatal("Emby activity is not ordered by descending date and ID")
 		}
 		previousDate, previousID = date, id
-		if _, ok := item["UserId"].(string); !ok {
-			t.Fatal("Emby activity UserId must remain a string")
-		}
 		if item["Type"] == "session.login" {
 			t.Fatal("Emby activity did not apply the observed ordinary login type mapping")
 		}

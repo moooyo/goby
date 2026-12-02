@@ -541,6 +541,18 @@ func TestHTTPAdminSettingsRequestSnapshotRemainsConsistentAcrossConcurrentCommit
 		wanted.Hardware, available, _ = f.app.resolveSettingsHardware(old)
 		wanted.HardwareUnavailable = !available
 		wanted.Execution, wanted.Threads = old.Execution, old.Execution.Threads
+		wanted.CodecConfigurations = old.CodecConfigurations
+		wanted.EnableThrottling = old.EnableThrottling
+		wanted.ExtractionThreadCount, wanted.ExtractionThreadCountSet = old.ExtractionThreadCount, true
+		wanted.CodecProfileLimits = old.CodecProfileLimits
+		wanted.DisableAssToText = old.DisableAssToText
+		wanted.DisableHevcEncoding = !old.Transcoding.EnableHevcEncoding
+		wanted.DisableHardwareEncoding = !old.Transcoding.EnableHardwareEncoding
+		wanted.DisableSubtitleExtraction = !old.Transcoding.EnableSubtitleExtraction
+		wanted.DisableAttachmentExtraction = !old.Transcoding.EnableOnTheFlyAttachmentExtraction
+		if !old.Transcoding.EnableHardwareEncoding {
+			wanted.Hardware.Encode = "software"
+		}
 		if old.TranscodingMaxWidth > 0 {
 			wanted.MaxWidth = min(wanted.MaxWidth, old.TranscodingMaxWidth)
 		}

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -375,8 +376,14 @@ func TestManagerFinalizationBlockedLoggerKeepsWorkingTicketAndUnfinishedJob(t *t
 	handler := &managerFinalizationLogHandler{Handler: slog.NewJSONHandler(io.Discard, nil), manager: m, job: j,
 		entered: make(chan managerFinalizationLogObservation, 1), action: func() error { <-gate; return nil }}
 	previous := slog.Default()
+	prevOut, prevFlags, prevPrefix := log.Writer(), log.Flags(), log.Prefix()
 	slog.SetDefault(slog.New(handler))
-	t.Cleanup(func() { slog.SetDefault(previous) })
+	t.Cleanup(func() {
+		slog.SetDefault(previous)
+		log.SetOutput(prevOut)
+		log.SetFlags(prevFlags)
+		log.SetPrefix(prevPrefix)
+	})
 	if err := m.enqueueFinalization(j, ErrProgress, &ProgressFailure{Phase: "Write", Reason: "invalid_time"}); err != nil {
 		t.Fatal(err)
 	}

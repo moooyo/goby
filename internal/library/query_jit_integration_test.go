@@ -145,7 +145,7 @@ func TestLatestQueryJITPreservesScopedResultsAndSessionSetting(t *testing.T) {
 						}
 						reads := []string{"page", "user-data"}
 						if group {
-							reads = append(reads, "folder-user-data", "collection-user-data")
+							reads = append(reads, "folder-user-data")
 						}
 						reads = append(reads, "subtitles", "owned-subtitles")
 						assertCatalogQueryJITReadKinds(t, trace, reads, pid)
@@ -182,7 +182,7 @@ func TestLatestQueryJITRestoresSessionAfterProjectionFailure(t *testing.T) {
 				}
 				reads := []string{"page", "user-data"}
 				if group {
-					reads = append(reads, "folder-user-data", "collection-user-data")
+					reads = append(reads, "folder-user-data")
 				}
 				reads = append(reads, "subtitles")
 				assertCatalogQueryJITReadKinds(t, trace, reads, pid)
@@ -245,7 +245,7 @@ func TestAttachUserDataDerivesOnlyReturnedFolders(t *testing.T) {
 			}
 			reads := []string{"user-data"}
 			if len(test.folders) != 0 {
-				reads = append(reads, "folder-user-data", "collection-user-data")
+				reads = append(reads, "folder-user-data")
 			}
 			assertCatalogQueryJITReadKinds(t, trace, reads, pid)
 			for _, read := range trace.reads {
@@ -309,7 +309,7 @@ func TestAttachUserDataFolderSubsetKeepsReadSnapshot(t *testing.T) {
 	if err := attachUserData(ctx, tx, "restricted", items, access); err != nil {
 		t.Fatal(err)
 	}
-	assertCatalogQueryJITReadKinds(t, trace, []string{"user-data", "folder-user-data", "collection-user-data"}, pid)
+	assertCatalogQueryJITReadKinds(t, trace, []string{"user-data", "folder-user-data"}, pid)
 	assertLibraryUserData(t, items[0], userDataQueryEpisodeState("restricted"))
 	assertLibraryUserData(t, items[1], userDataQueryFolderState("series-b", 1, false, false))
 	if err := tx.Commit(ctx); err != nil {

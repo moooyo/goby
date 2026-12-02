@@ -44,7 +44,7 @@ func occupyRootBindingObservationSlots(t *testing.T, store *Store, root libraryR
 	if status.Active != 0 {
 		t.Fatalf("unexpected preexisting observation state: %+v", status)
 	}
-	const capacity = 3
+	const capacity = originalMediaReadRootOwnersLimit
 	type worker struct {
 		done      <-chan struct{}
 		directory *os.File
@@ -237,7 +237,7 @@ func TestRootBindingObservationCapacityRefusesBeforeFilesystemWork(t *testing.T)
 		t.Fatal("full observation capacity ran filesystem work or claimed a snapshot")
 	}
 	status := originalMediaReadGovernor.Stats()
-	if status.Active != 3 {
+	if status.Active != originalMediaReadRootOwnersLimit {
 		t.Fatal("failed admission consumed or released another worker's slot")
 	}
 }
@@ -278,7 +278,7 @@ func TestRootBindingObservationSaturatedDomainLeavesIndependentDomainReadable(t 
 		if _, err := file.Read(data[:]); err != nil {
 			return RootTopologySnapshot{}, err
 		}
-		if status := originalMediaReadGovernor.Stats(); status.Active != 4 || status.ActiveDomains != 2 || status.ActiveRoots != 2 {
+		if status := originalMediaReadGovernor.Stats(); status.Active != originalMediaReadRootOwnersLimit+1 || status.ActiveDomains != 2 || status.ActiveRoots != 2 {
 			return RootTopologySnapshot{}, fmt.Errorf("independent domain did not retain its own admitted phase: %+v", status)
 		}
 		return rootBindingReadUnitSnapshot(), nil

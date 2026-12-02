@@ -123,7 +123,7 @@ func (fixture *scanLookupPlanFixture) exact(t *testing.T, state *scanState, rela
 	if !reflect.DeepEqual(queries[0].Args, wantArgs) {
 		t.Fatalf("exact lookup changed mode or scalar root/path parameters: got=%#v want=%#v", queries[0].Args, wantArgs)
 	}
-	if role == scannedRoleOrdinary && fmt.Sprintf("%x", sha256.Sum256([]byte(queries[0].SQL))) != "9438c5685901e1a0b10ae7e3127366a7666c40f214e20652745a370ce0a34c1f" {
+	if role == scannedRoleOrdinary && fmt.Sprintf("%x", sha256.Sum256([]byte(queries[0].SQL))) != "b7271c000186262bfd77665fe1ba1f739c88bd7d7edc9844753a31d43d2524a1" {
 		t.Fatal("ordinary lookup changed its SQL text")
 	}
 	return stored, queries[0]

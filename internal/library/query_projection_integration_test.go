@@ -94,10 +94,14 @@ func TestQueryItemsMovieProjectionPreservesAuthorizedFieldsAndPlan(t *testing.T)
 			if trace.captures != 1 {
 				t.Fatalf("captured %d catalog page statements, want one", trace.captures)
 			}
-			for _, fragment := range []string{"album_ancestors", "tv_parent", "tv_series", "i.type = 'MusicAlbum' AND i.is_folder"} {
+			for _, fragment := range []string{"album_ancestors", "tv_parent", "tv_series"} {
 				if strings.Contains(trace.statement, fragment) == test.typed {
 					t.Fatalf("unexpected conditional projection %q for typed=%t", fragment, test.typed)
 				}
+			}
+			wantAlbumCount := len(test.query.IncludeItemTypes) == 0
+			if strings.Contains(trace.statement, "i.type = 'MusicAlbum' AND i.is_folder") != wantAlbumCount {
+				t.Fatalf("unexpected conditional projection %q for wantAlbumCount=%t", "i.type = 'MusicAlbum' AND i.is_folder", wantAlbumCount)
 			}
 			normalized, err := normalizeItemQuery(query)
 			if err != nil {

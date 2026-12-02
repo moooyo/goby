@@ -46,7 +46,11 @@ func TestHTTPCodecInventoryRequiresNativeAuthorityAndExplicitCSRFRefresh(t *test
 	if body["CompiledState"] != "current" || body["FFmpegVersion"] != "fixture-version" || probes != 1 {
 		t.Fatalf("explicit capability refresh was not retained: %#v probes=%d", body, probes)
 	}
-	for _, marker := range []string{cookie.Value, "untrusted", f.cfg.FFmpegPath + "/", "HardwareVerified"} {
+	markers := []string{cookie.Value, "untrusted", "HardwareVerified"}
+	if f.cfg.FFmpegPath != "" {
+		markers = append(markers, f.cfg.FFmpegPath+"/")
+	}
+	for _, marker := range markers {
 		if marker != "" && strings.Contains(refreshed.Body.String(), marker) {
 			t.Fatalf("codec observation leaked a private field or promoted compiled evidence: %q", marker)
 		}

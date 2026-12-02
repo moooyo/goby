@@ -307,7 +307,7 @@ func (s *Store) getItemForOnPool(ctx context.Context, subject Subject, id string
 	}
 	item.CanPlay = access.canPlay
 	item.AnalysisSourceRevision = analysisSourceRevision
-	item.AnalysisProjectionChecked = true
+	item.AnalysisProjectionChecked = analysisSourceRevision != ""
 	item.HasDetectedIntro = hasDetectedIntro
 	item.HasDetectedCredits = hasDetectedCredits
 	items := []Item{item}

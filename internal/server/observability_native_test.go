@@ -278,6 +278,9 @@ func TestHTTPNativeActivityRetainsExactInt64Facts(t *testing.T) {
 
 func TestHTTPNativeActivityStorageFailureIsUnavailableAndDoesNotExposeDatabaseDetails(t *testing.T) {
 	f, cookie, _, _ := adminSettingsHTTPFixture(t)
+	if err := f.app.taskManager.Close(f.ctx); err != nil {
+		t.Fatal(err)
+	}
 	before := nativeActivityHTTPPage(t, f, cookie, "")
 	if _, err := f.pool.Exec(f.ctx, "ALTER TABLE activity_entries RENAME TO activity_entries_temporarily_unavailable"); err != nil {
 		t.Fatal("temporarily rename the owned activity table")

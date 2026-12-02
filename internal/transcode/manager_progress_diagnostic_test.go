@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"log/slog"
 	"os"
 	"strings"
@@ -83,7 +84,13 @@ func TestManagerProgressFailureDiagnostic(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			previousLogger := slog.Default()
-			t.Cleanup(func() { slog.SetDefault(previousLogger) })
+			previousLogOut, previousLogFlags, previousLogPrefix := log.Writer(), log.Flags(), log.Prefix()
+			t.Cleanup(func() {
+				slog.SetDefault(previousLogger)
+				log.SetOutput(previousLogOut)
+				log.SetFlags(previousLogFlags)
+				log.SetPrefix(previousLogPrefix)
+			})
 			var failure *ProgressFailure
 			if test.diagnostic {
 				failure = &ProgressFailure{Phase: "Write", Reason: "invalid_time", Field: "out_time_us",

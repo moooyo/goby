@@ -117,7 +117,7 @@ func TestRootBindingObservationFullCapacityIsUnavailableRatherThanBindingProject
 	if elapsed := time.Since(started); elapsed > storageObservationTimeout+3*time.Second {
 		t.Fatalf("root binding admission escaped its bounded observation deadline: %v", elapsed)
 	}
-	if status := originalMediaReadGovernor.Stats(); status.Active != 3 || status.Background != 0 || status.Queued != 0 || status.ActiveRoots != 1 || status.ActiveDomains != 1 {
+	if status := originalMediaReadGovernor.Stats(); status.Active != originalMediaReadRootOwnersLimit || status.Background != 0 || status.Queued != 0 || status.ActiveRoots != 1 || status.ActiveDomains != 1 {
 		t.Fatalf("read changed the saturated configured-domain foreground phases: %+v", status)
 	}
 	if owners := originalMediaReadOwners.Stats().RegisteredOwners; owners != beforeOwners {
