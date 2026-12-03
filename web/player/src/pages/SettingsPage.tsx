@@ -22,12 +22,12 @@ function Segments<T extends string | number>({ label, value, options, onChange }
   return <div className="settings-segments" role="group" aria-label={label}>{options.map((option) => <button key={option.value} className={option.value === value ? 'is-active' : ''} aria-pressed={option.value === value} onClick={() => onChange(option.value)}>{option.label}</button>)}</div>;
 }
 
-function SettingRow({ label, description, children }: { label: string; description?: string; children: ReactNode }) {
-  return <div className="settings-row"><div className="settings-row-label"><div>{label}</div>{description && <p>{description}</p>}</div>{children}</div>;
+function SettingRow({ label, children }: { label: string; children: ReactNode }) {
+  return <div className="settings-row"><div className="settings-row-label"><div>{label}</div></div>{children}</div>;
 }
 
-function ToggleRow({ label, description, value, onChange }: { label: string; description: string; value: boolean; onChange: (value: boolean) => void }) {
-  return <button className="settings-row settings-toggle-row" role="switch" aria-checked={value} onClick={() => onChange(!value)}><span className="settings-row-label"><span>{label}</span><span className="settings-row-description">{description}</span></span><span className={`settings-switch${value ? ' is-on' : ''}`}><i /></span></button>;
+function ToggleRow({ label, value, onChange }: { label: string; value: boolean; onChange: (value: boolean) => void }) {
+  return <button className="settings-row settings-toggle-row" role="switch" aria-checked={value} onClick={() => onChange(!value)}><span className="settings-row-label"><span>{label}</span></span><span className={`settings-switch${value ? ' is-on' : ''}`}><i /></span></button>;
 }
 
 function platformName() {
@@ -130,6 +130,8 @@ export function SettingsPage() {
     catch { notify('退出登录失败，请重试。'); setSigningOut(false); }
   }
 
+  const showStatistics = (movieCount ?? 0) > 0 || (episodeCount ?? 0) > 0 || (viewingHours ?? 0) > 0 || (recentLoading && movieCount === null && episodeCount === null);
+
   return (
     <main className="settings-page">
       <div className="settings-content">
@@ -141,11 +143,11 @@ export function SettingsPage() {
               <div className="settings-identity-meta"><span className="settings-role">{user.Policy?.IsAdministrator ? '管理员' : '用户'}</span><span className="settings-server"><i className={connected ? 'is-online' : ''} aria-label={connected ? '已连接' : '连接未确认'} />{[host, network, platformName()].filter(Boolean).join(' · ')}</span></div>
             </div>
           </div>
-          <div className="settings-statistics" aria-label="观看统计">
+          {showStatistics && <div className="settings-statistics" aria-label="观看统计">
             <div title="已标记看过的电影"><strong>{movieCount ?? '—'}</strong><span>部电影</span></div>
             <div title="已标记看过的剧集单集"><strong>{episodeCount ?? '—'}</strong><span>集剧集</span></div>
             <div title="按已看内容的完整片长及未看完的进度估算；重复观看不重复累计，未知片长不计入" aria-label={viewingHours === null ? '已看内容时长估算暂时不可用' : `已看内容时长估算 ${viewingHours} 小时`}><strong>{viewingHours ?? '—'}</strong><span>小时</span></div>
-          </div>
+          </div>}
         </section>
 
         {(recent.length > 0 || recentLoading || recentError) && <section className="settings-section">
@@ -156,13 +158,13 @@ export function SettingsPage() {
         <section className="settings-section">
           <h2>播放</h2>
           <div className="settings-card">
-            <SettingRow label="远程控制" description="连接后，管理员可以控制此浏览器的播放并发送消息。浏览器限制自动播放时仍需在此设备点按播放。"><RemoteControlStatus/></SettingRow>
-            <SettingRow label="默认画质" description="片源低于所选画质时直接播放原画"><Segments<PlayerPreferences['quality']> label="默认画质" value={prefs.quality} options={[{ value: 'original', label: '原画' }, { value: '1080p', label: '1080p' }, { value: '720p', label: '720p' }, { value: '480p', label: '480p' }]} onChange={(quality) => update({ quality })} /></SettingRow>
+            <SettingRow label="远程控制"><RemoteControlStatus/></SettingRow>
+            <SettingRow label="默认画质"><Segments<PlayerPreferences['quality']> label="默认画质" value={prefs.quality} options={[{ value: 'original', label: '原画' }, { value: '1080p', label: '1080p' }, { value: '720p', label: '720p' }, { value: '480p', label: '480p' }]} onChange={(quality) => update({ quality })} /></SettingRow>
             <SettingRow label="默认音轨"><Segments label="默认音轨" value={audioValue} options={audioOptions} onChange={(audioLanguage) => update({ audioLanguage })} /></SettingRow>
             <SettingRow label="默认字幕"><Segments label="默认字幕" value={subtitleValue} options={subtitleOptions} onChange={(value) => update(value === 'none' ? { subtitleMode: 'None' } : { subtitleLanguage: value, subtitleMode: 'Always' })} /></SettingRow>
-            <ToggleRow label="自动播放下一集" description="片尾倒计时结束后继续播放" value={prefs.autoNext} onChange={(autoNext) => update({ autoNext })} />
-            <ToggleRow label="自动跳过片头" description="影片提供片头标记时直接跳过" value={prefs.autoSkip} onChange={(autoSkip) => update({ autoSkip })} />
-            <SettingRow label="默认播放器" description="点击播放时使用；也可以在详情页为单部影片单独指定">
+            <ToggleRow label="自动播放下一集" value={prefs.autoNext} onChange={(autoNext) => update({ autoNext })} />
+            <ToggleRow label="自动跳过片头" value={prefs.autoSkip} onChange={(autoSkip) => update({ autoSkip })} />
+            <SettingRow label="默认播放器">
               <div className="settings-players" aria-label="默认播放器">{players.map((player) => <button key={player.id} className={selectedPlayer === player.id ? 'is-active' : ''} aria-pressed={selectedPlayer === player.id} title={player.description} onClick={() => update({ player: player.id })}><span style={{ background: player.color }} className={`settings-player-icon${player.id === 'goby' ? ' is-builtin' : ''}`}><PlayerLogo id={player.id}/></span>{player.name}</button>)}</div>
             </SettingRow>
           </div>
@@ -183,9 +185,9 @@ export function SettingsPage() {
         <section className="settings-section">
           <h2>界面</h2>
           <div className="settings-card">
-            <ToggleRow label="首页精选自动轮播" description="每 8 秒切换一部" value={prefs.heroRotate} onChange={(heroRotate) => update({ heroRotate })} />
-            <ToggleRow label="动态背景" description="首页和详情页默认静音播放背景素材；关闭后只显示剧照" value={prefs.backgroundMotion} onChange={(backgroundMotion) => update({ backgroundMotion })} />
-            <SettingRow label="背景素材优先级" description="从上到下尝试播放；素材不可用时使用下一来源，最后显示剧照">
+            <ToggleRow label="首页精选自动轮播" value={prefs.heroRotate} onChange={(heroRotate) => update({ heroRotate })} />
+            <ToggleRow label="动态背景" value={prefs.backgroundMotion} onChange={(backgroundMotion) => update({ backgroundMotion })} />
+            <SettingRow label="背景素材优先级">
               <ol className="settings-background-order" aria-label="背景素材优先级">
                 {prefs.backgroundSources.map((source, index) => <li key={source} data-source={source}>
                   <span className="settings-background-position" aria-hidden="true">{index + 1}</span>

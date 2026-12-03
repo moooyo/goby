@@ -1,5 +1,5 @@
 .home-featured .feature-eyebrow { gap: 12px; margin-bottom: 18px; }
-.home-featured .feature-info { width: 680px; text-shadow: 0 1px 16px rgba(0,0,0,.5); }
+.home-featured .feature-info { bottom: var(--gutter); width: 680px; text-shadow: 0 1px 16px rgba(0,0,0,.5); }
 .home-featured .accent-pill { letter-spacing: .04em; }
 .home-featured .feature-info h1 { letter-spacing: .01em; text-wrap: balance; }
 .home-featured .home-featured-meta { gap: 8px 12px; }
@@ -11,7 +11,7 @@
 .home-featured .feature-overview { margin-top: 18px; max-width: 620px; }
 .home-featured .feature-actions .glass-button:not(.circle) { padding: 0 26px 0 20px; }
 .home-featured .feature-actions svg { width: 22px; height: 22px; }
-.home-featured .hero-thumbnails { bottom: calc(clamp(72px,12vh,128px) + 4px); }
+.home-featured .hero-thumbnails { bottom: var(--gutter); }
 .home-featured .hero-thumbnails button { overflow: hidden; box-shadow: 0 10px 26px rgba(0,0,0,.45); }
 .home-featured .hero-progress-static { animation: none; transform: none; }
 .hero-dots { display: none; }

@@ -59,6 +59,16 @@ test('lets a short episode drawer scroll vertically from its rail without losing
   await page.route('**/emby/Shows/deep/Seasons?*', route => route.fulfill({ json: {
     Items: Array.from({ length: 30 }, (_, index) => ({ Id: `deep-season-${index + 1}`, Name: `Season ${index + 1}`, Type: 'Season', SeriesId: 'deep', IndexNumber: index + 1 })), TotalRecordCount: 30,
   } }));
+  await page.route('**/emby/Shows/deep/Episodes?*', async route => {
+    const response = await route.fetch();
+    const data = await response.json();
+    const query = new URL(route.request().url()).searchParams;
+    if (query.get('SeasonId')) { await route.fulfill({ response, json: data }); return; }
+    const extra = Array.from({ length: 28 }, (_, index) => ({
+      Id: `deep-extra-${index + 3}-1`, Name: `Episode ${index + 3}`, Type: 'Episode', SeriesId: 'deep', SeasonId: `deep-season-${index + 3}`, ParentIndexNumber: index + 3, IndexNumber: 1, RunTimeTicks: 600_000_000,
+    }));
+    await route.fulfill({ response, json: { Items: [...data.Items, ...extra], TotalRecordCount: data.Items.length + extra.length } });
+  });
   await page.setViewportSize({ width: 390, height: 220 });
   await openEpisode(page);
   await page.getByRole('button', { name: '选集', exact: true }).click();

@@ -61,13 +61,14 @@ test('preserves native horizontal gestures without redirecting vertical wheels i
 test('accepts physical line and page wheel steps without leaving prompts over the episode rail', async ({ page }) => {
   await signIn(page);
   await expect(panel(page)).toHaveAttribute('aria-label', '精选');
-  await expect(page.locator('.next-page')).toBeVisible();
-  await page.waitForTimeout(1150);
+  await expect(page.locator('.page-rail-next')).toBeVisible();
+  await expect(page.locator('.next-page')).toHaveCount(0);
+  await page.waitForTimeout(1000);
   const accent = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--accent'));
   await page.locator('.stage-deck').evaluate(element => element.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: 3, deltaMode: 1 })));
   await expect(panel(page)).toHaveAttribute('aria-label', '继续观看');
   await expect(page.locator('.next-page')).toHaveCount(0);
-  await page.waitForTimeout(1150);
+  await page.waitForTimeout(1000);
   expect(await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--accent'))).toBe(accent);
   const colors = await panel(page).locator('.card-progress > span').evaluateAll(elements => elements.map(element => getComputedStyle(element).backgroundColor));
   expect(colors.length).toBeGreaterThan(0);

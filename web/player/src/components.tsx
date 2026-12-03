@@ -53,6 +53,8 @@ const paths: Record<string, ReactNode> = {
   logout: <><path d="M14.5 4.5h3a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2h-3M10 16.5L5.5 12 10 7.5M5.5 12H15"/></>,
   audio: <><path d="M5 15V5l14-2v12M5 8l14-2"/><ellipse cx="3" cy="18" rx="3" ry="3"/><ellipse cx="17" cy="18" rx="3" ry="3"/></>,
   refresh: <><path d="M20 7v5h-5M4 17v-5h5"/><path d="M5 8a8 8 0 0 1 13-3l2 2M4 17l2 2a8 8 0 0 0 13-3"/></>,
+  clock: <><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></>,
+  checkCircle: <><circle cx="12" cy="12" r="9"/><path d="m8 12.2 2.8 2.8L16.2 9.4"/></>,
 };
 
 export function Icon({ name, size = 22, ...props }: SVGProps<SVGSVGElement> & { name: string; size?: number }) {
@@ -69,7 +71,24 @@ export function MediaImage({ item, kind = 'Primary', className = '' }: { item: M
   const [failed, setFailed] = useState(false);
   const src = api.imageUrl(item, kind, kind === 'Primary' ? 440 : 640);
   useEffect(() => setFailed(false), [src]);
-  return src && !failed ? <img className={className} src={src} alt={item.Name} loading="lazy" decoding="async" onError={() => setFailed(true)} /> : <span className={`image-placeholder ${className}`} role="img" aria-label={`${item.Name}，暂无图片`}><Icon name={item.Type === 'Series' ? 'series' : 'film'} size={32}/><span>{item.Name}</span></span>;
+  return src && !failed ? <img className={className} src={src} alt={item.Name} loading="lazy" decoding="async" onError={() => setFailed(true)} /> : <span className={`image-placeholder ${className}`} role="img" aria-label={`${item.Name}，暂无图片`}><Icon name={item.Type === 'Series' ? 'series' : 'film'} size={32}/></span>;
+}
+
+export function EmptyState({ icon, title, chips, actions, className = '', heading = 'h2' }: {
+  icon: string;
+  title: string;
+  chips?: { label: string; onRemove: () => void }[];
+  actions?: ReactNode;
+  className?: string;
+  heading?: 'h1' | 'h2';
+}) {
+  const Heading = heading;
+  return <div className={`es ${className}`.trim()} role="status">
+    <span className="es-icon"><Icon name={icon} size={30} strokeWidth={1.8}/></span>
+    <Heading>{title}</Heading>
+    {chips && chips.length > 0 && <div className="es-chips">{chips.map(chip => <button key={chip.label} className="es-chip" aria-label={`移除筛选 ${chip.label}`} onClick={chip.onRemove}>{chip.label}<Icon name="close" size={14}/></button>)}</div>}
+    {actions && <div className="es-actions">{actions}</div>}
+  </div>;
 }
 
 export function Meta({ item }: { item: MediaItem }) {
@@ -79,18 +98,18 @@ export function Meta({ item }: { item: MediaItem }) {
 
 type PosterGridVariant = 'catalog' | 'favorites' | 'search';
 
-function PosterCard({ item, variant }: { item: MediaItem; variant: PosterGridVariant }) {
+function PosterCard({ item, variant, onPosterEnter, onPosterLeave }: { item: MediaItem; variant: PosterGridVariant; onPosterEnter?: (item: MediaItem) => void; onPosterLeave?: () => void }) {
   const { navigate } = useApp();
   const progress = item.UserData?.Played ? 0 : progressPercent(item);
   const accent = useArtworkAccent(variant !== 'search' && progress > 0 ? item : null);
   const subtitle = variant === 'catalog'
     ? [item.ProductionYear, item.Genres?.slice(0, 2).join(' / ')].filter(Boolean).join(' · ')
     : [['Series', 'Season', 'Episode'].includes(item.Type) ? '剧集' : '电影', item.ProductionYear].filter(Boolean).join(' · ');
-  return <PosterPreviewTarget item={item}><button className="poster-card" style={accent} onClick={() => navigate({ page: 'detail', id: item.SeriesId || item.Id })}><span className="poster-art"><MediaImage item={item}/>{variant === 'catalog' && item.UserData?.Played && <span className="watched-mark"><Icon name="check" size={14} strokeWidth={2.6}/></span>}{variant !== 'search' && progress > 0 && <span className="card-progress"><span style={{ width: `${progress}%` }}/></span>}</span><strong>{item.Name}</strong><small>{subtitle}</small></button></PosterPreviewTarget>;
+  return <PosterPreviewTarget item={item} onHoverStart={onPosterEnter} onHoverEnd={onPosterLeave}><button className="poster-card" style={accent} onClick={() => navigate({ page: 'detail', id: item.SeriesId || item.Id })}><span className="poster-art"><MediaImage item={item}/>{variant === 'catalog' && item.UserData?.Played && <span className="watched-mark"><Icon name="check" size={14} strokeWidth={2.6}/></span>}{variant !== 'search' && progress > 0 && <span className="card-progress"><span style={{ width: `${progress}%` }}/></span>}</span><strong>{item.Name}</strong><small>{subtitle}</small></button></PosterPreviewTarget>;
 }
 
-export function PosterGrid({ items, variant = 'catalog' }: { items: MediaItem[]; variant?: PosterGridVariant }) {
-  return <div className="poster-grid">{items.map(item => <PosterCard item={item} variant={variant} key={item.Id}/>)}</div>;
+export function PosterGrid({ items, variant = 'catalog', onPosterEnter, onPosterLeave }: { items: MediaItem[]; variant?: PosterGridVariant; onPosterEnter?: (item: MediaItem) => void; onPosterLeave?: () => void }) {
+  return <div className="poster-grid">{items.map(item => <PosterCard item={item} variant={variant} onPosterEnter={onPosterEnter} onPosterLeave={onPosterLeave} key={item.Id}/>)}</div>;
 }
 
 export function PageState({ loading, error, onRetry, children }: { loading?: boolean; error?: string; onRetry?: () => void; children?: ReactNode }) {
@@ -136,13 +155,15 @@ export function useStageFocus(routeKey: string) {
       const info = stage.querySelector<HTMLElement>('[data-stage-info]');
       const disc = play?.querySelector<HTMLElement>('.play-disc');
       let proximityToPlay = 0;
-      if (disc && !stage.querySelector('.stage-rail:hover,.detail-episode-strip:hover')) {
+      if (disc && play && !stage.querySelector('.stage-rail:hover,.detail-episode-strip:hover')) {
         const bounds = disc.getBoundingClientRect();
         const radius = bounds.width / 2;
         const dx = point.x - (bounds.left + radius), dy = point.y - (bounds.top + bounds.height / 2);
-        const rx = Math.max(220, .26 * innerWidth), ry = Math.max(150, .21 * innerHeight);
-        const normalized = Math.hypot(dx / rx, dy / ry), inner = radius / Math.min(rx, ry);
-        proximityToPlay = Math.hypot(dx, dy) <= radius ? 1 : clamp((1 - normalized) / (1 - inner), 0, 1);
+        const pr = play.getBoundingClientRect();
+        const out = (v: number, a: number, c: number) => v < a ? a - v : v > c ? v - c : 0;
+        const dBox = Math.hypot(out(point.x, pr.left, pr.right), out(point.y, pr.top, pr.bottom));
+        const shown = play.dataset.labelsInteractive === 'true';
+        proximityToPlay = clamp(1 - Math.min(Math.max(0, Math.hypot(dx, dy) - radius), shown ? dBox : Infinity) / 110, 0, 1);
       }
       const cp = smooth(proximityToPlay);
       if (play) {
@@ -175,7 +196,7 @@ export function StageDeck({ labels, page, onPage, children }: { labels: string[]
   const state = useRef({ page, onPage, count: labels.length });
   state.current = { page, onPage, count: labels.length };
   useEffect(() => {
-    lock.current = performance.now() + 1050;
+    lock.current = performance.now() + 900;
     if (ref.current) ref.current.dataset.lockedUntil = String(lock.current);
     document.dispatchEvent(new CustomEvent('goby:page', { detail: { direction: Math.sign(page - previousPage.current) } }));
     previousPage.current = page;
@@ -185,11 +206,23 @@ export function StageDeck({ labels, page, onPage, children }: { labels: string[]
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
-    let sum = 0, last = 0, lastInner = 0, armed = true;
+    let sum = 0, last = 0, lastInner = 0, prevAbs = 0, gestureStart = 0, armed = true;
+    let queuedTurn: ReturnType<typeof setTimeout> | undefined;
+    const clearQueued = () => { if (queuedTurn !== undefined) { clearTimeout(queuedTurn); queuedTurn = undefined; } };
     let touch: { x: number; y: number; scroll: HTMLElement | null; top: number; bottom: number; inside: boolean } | null = null;
     const activeScroll = () => el.querySelector<HTMLElement>('.deck-panel[data-active="true"] .stage-scroll');
     const canScroll = (scroll: HTMLElement | null, direction: number) => !!scroll && /^(auto|scroll)$/.test(getComputedStyle(scroll).overflowY) && (direction > 0 ? scroll.scrollTop + scroll.clientHeight < scroll.scrollHeight - 2 : scroll.scrollTop > 1);
-    const turn = (n: number) => { if (performance.now() < lock.current) return; const s = state.current; const next = clamp(n, 0, s.count - 1); if (next !== s.page) { lock.current = performance.now() + 1050; s.onPage(next); } };
+    const turn = (n: number) => {
+      if (performance.now() < lock.current) return;
+      const s = state.current;
+      const next = clamp(n, 0, s.count - 1);
+      if (next !== s.page) {
+        clearQueued();
+        lock.current = performance.now() + 900;
+        el.dataset.lockedUntil = String(lock.current);
+        s.onPage(next);
+      }
+    };
     const wheel = (e: WheelEvent) => {
       const target = e.target;
       if (!(target instanceof Element) || e.defaultPrevented || e.ctrlKey || e.metaKey || e.shiftKey || Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
@@ -200,21 +233,33 @@ export function StageDeck({ labels, page, onPage, children }: { labels: string[]
       const now = performance.now();
       const scroll = [target.closest<HTMLElement>('.poster-preview-surface'), target.closest<HTMLElement>('.stage-scroll') ?? activeScroll()].find(element => canScroll(element, deltaY));
       if (scroll) {
-        sum = 0; last = now; lastInner = now; armed = false;
+        clearQueued();
+        sum = 0; last = now; lastInner = now; prevAbs = Math.abs(deltaY); armed = false;
         // Overlay controls and portal previews cannot natively scroll the stage beneath them.
         if (!scroll.contains(target)) { e.preventDefault(); scroll.scrollBy({ top: deltaY }); }
         return;
       }
       e.preventDefault();
-      if (now - last > 160) sum = 0;
-      const fresh = now - last > 160;
-      if (fresh) armed = true;
-      last = now;
-      if (now < lock.current || now - lastInner < 260) { sum = 0; return; }
+      const ady = Math.abs(deltaY), gap = now - last;
+      const burst = ady >= 8 && ady > prevAbs * 1.6 + 6 && now - gestureStart > 220;
+      const fresh = gap > 160 || burst;
+      last = now; prevAbs = ady;
+      if (fresh) { sum = 0; armed = true; gestureStart = now; }
+      if (now - lastInner < 260) { sum = 0; return; }
+      if (now < lock.current) {
+        if (burst) {
+          const direction = Math.sign(deltaY);
+          clearQueued();
+          queuedTurn = setTimeout(() => { queuedTurn = undefined; turn(state.current.page + direction); }, Math.max(10, lock.current - now + 10));
+          armed = false;
+        }
+        sum = 0;
+        return;
+      }
       if (!armed) return;
       if (Math.sign(sum) !== Math.sign(deltaY)) sum = 0;
       sum += deltaY;
-      if ((fresh && Math.abs(deltaY) >= 4) || Math.abs(sum) >= 75) { turn(state.current.page + Math.sign(sum)); sum = 0; armed = false; }
+      if ((fresh && ady >= 4) || Math.abs(sum) >= 75) { turn(state.current.page + Math.sign(sum)); sum = 0; armed = false; }
     };
     const key = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement;
@@ -251,15 +296,15 @@ export function StageDeck({ labels, page, onPage, children }: { labels: string[]
     };
     const touchCancel = () => { touch = null; };
     document.addEventListener('wheel', wheel, { passive: false }); document.addEventListener('keydown', key); el.addEventListener('touchstart', touchStart, { passive: true }); el.addEventListener('touchend', touchEnd, { passive: true }); el.addEventListener('touchcancel', touchCancel, { passive: true });
-    return () => { document.removeEventListener('wheel', wheel); document.removeEventListener('keydown', key); el.removeEventListener('touchstart', touchStart); el.removeEventListener('touchend', touchEnd); el.removeEventListener('touchcancel', touchCancel); };
+    return () => { clearQueued(); document.removeEventListener('wheel', wheel); document.removeEventListener('keydown', key); el.removeEventListener('touchstart', touchStart); el.removeEventListener('touchend', touchEnd); el.removeEventListener('touchcancel', touchCancel); };
   }, []);
-  return <div className="stage-deck" ref={ref}>{children.map((child, i) => <section key={labels[i]} className={`deck-panel ${i < page ? 'passed' : ''}`} data-active={i === page} inert={i !== page} tabIndex={-1} aria-label={labels[i]}>{child}</section>)}<nav className="page-rail" aria-label="页面分页" data-chrome>{labels.map((label, i) => <button key={label} title={label} aria-label={label} aria-current={page === i ? 'step' : undefined} onClick={() => { if (i !== page && performance.now() >= lock.current) onPage(i); }}><span/><em>{label}</em></button>)}</nav>{page === 0 && labels.length > 1 && <button className="next-page" onClick={() => { if (performance.now() >= lock.current) onPage(page + 1); }}>{labels[page + 1]}<Icon name="chevronDown" size={17}/></button>}</div>;
+  return <div className="stage-deck" ref={ref}>{children.map((child, i) => <section key={labels[i]} className={`deck-panel ${i < page ? 'passed' : ''}`} data-active={i === page} inert={i !== page} tabIndex={-1} aria-label={labels[i]}>{child}</section>)}{labels.length > 1 && <nav className="page-rail" aria-label="页面分页" data-chrome>{labels.map((label, i) => <button key={label} title={label} aria-label={label} aria-current={page === i ? 'step' : undefined} onClick={() => { if (i !== page && performance.now() >= lock.current) onPage(i); }}><span/><em>{label}</em></button>)}{page < labels.length - 1 && <button className="page-rail-next" aria-label={`下一页：${labels[page + 1]}`} onClick={() => { if (performance.now() >= lock.current) onPage(page + 1); }}><Icon name="chevronDown" size={14} strokeWidth={2.2}/><em>{labels[page + 1]}</em></button>}</nav>}</div>;
 }
 
 export function PlayButton({ item, onPlay, label }: { item: MediaItem; onPlay?: () => void; label?: string }) {
   const { play } = useApp();
   const progress = item.UserData?.Played ? 0 : progressPercent(item);
-  return <div className="central-play"><div className="play-core"><button className="play-disc" aria-label={label ?? (progress > 0 ? '继续播放' : '播放')} onClick={event => { event.stopPropagation(); onPlay ? onPlay() : play(item); }}><svg viewBox="0 0 24 24" width="36" height="36" fill="currentColor" aria-hidden="true"><path d="M8 5.6v12.8a1 1 0 0 0 1.52.85l10.2-6.4a1 1 0 0 0 0-1.7L9.52 4.75A1 1 0 0 0 8 5.6z"/></svg></button>{progress > 0 && <svg className="play-progress" width="104" height="104" viewBox="0 0 104 104" aria-hidden="true"><circle cx="52" cy="52" r="50" fill="none" stroke="rgba(255,255,255,.18)" strokeWidth="3"/><circle cx="52" cy="52" r="50" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeDasharray={`${Math.min(100, progress) * Math.PI} 314.16`} transform="rotate(-90 52 52)"/></svg>}</div><div className="central-play-copy central-play-label"><strong>{label ?? (progress > 0 ? '继续播放' : '播放')}</strong>{progress > 0 && <span>已看 {Math.round(progress)}%{item.RunTimeTicks ? ` · 剩余 ${formatDuration(item.RunTimeTicks * (1 - progress / 100))}` : ''}</span>}</div>{progress > 0 && <button className="restart-button central-play-label" onClick={event => { event.stopPropagation(); play(item, true); }}><Icon name="restart" size={15}/>从头播放</button>}</div>;
+  return <div className="central-play"><div className="play-core"><button className="play-disc" aria-label={label ?? (progress > 0 ? '继续播放' : '播放')} onClick={event => { event.stopPropagation(); onPlay ? onPlay() : play(item); }}><svg viewBox="0 0 24 24" width="36" height="36" fill="currentColor" aria-hidden="true"><path d="M8 5.6v12.8a1 1 0 0 0 1.52.85l10.2-6.4a1 1 0 0 0 0-1.7L9.52 4.75A1 1 0 0 0 8 5.6z"/></svg></button>{progress > 0 && <svg className="play-progress" width="104" height="104" viewBox="0 0 104 104" aria-hidden="true"><circle cx="52" cy="52" r="50" fill="none" stroke="rgba(255,255,255,.18)" strokeWidth="3"/><circle cx="52" cy="52" r="50" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeDasharray={`${Math.min(100, progress) * Math.PI} 314.16`} transform="rotate(-90 52 52)"/></svg>}</div><div className="central-play-copy central-play-label"><strong>{label ?? (progress > 0 ? '继续播放' : '播放')}</strong>{progress > 0 && <span>{item.RunTimeTicks ? `剩余 ${formatDuration(item.RunTimeTicks * (1 - progress / 100))}` : `已看 ${Math.round(progress)}%`}</span>}</div>{progress > 0 && <button className="restart-button central-play-label" onClick={event => { event.stopPropagation(); play(item, true); }}><Icon name="restart" size={15}/>从头播放</button>}</div>;
 }
 
 function ArtworkProgress({ item }: { item: MediaItem }) {
@@ -309,6 +354,6 @@ export function StageRail({ items, active, onFocus, onActivate, title, children,
   }, []);
   useEffect(() => { const row = ref.current; const card = row?.children[active] as HTMLElement | undefined; if (row && card) row.scrollTo({ left: card.offsetLeft - row.clientWidth / 2 + card.clientWidth / 2, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' }); }, [active]);
   const unlockDelay = () => Math.max(0, Number(ref.current?.closest<HTMLElement>('.stage-deck')?.dataset.lockedUntil ?? 0) - performance.now());
-  return <div className={`stage-rail ${expanded ? 'is-expanded' : ''}`} onMouseEnter={() => { hovered.current = true; clearTimeout(timeout.current); timeout.current = setTimeout(() => { if (hovered.current) setExpanded(true); }, Math.max(150, unlockDelay())); }} onMouseLeave={() => { hovered.current = false; clearTimeout(hover.current); clearTimeout(timeout.current); timeout.current = setTimeout(() => setExpanded(false), 280); }} onFocus={event => { if (event.target.matches(':focus-visible') && !unlockDelay()) setExpanded(true); }}><div className="rail-heading"><h2>{title}<span>{items.length}{resume ? ' 项' : ' 部'}</span></h2>{children}{action}</div><div className="stage-rail-cards" ref={ref}>{items.map((item, index) => <button className={`landscape-card ${active === index ? 'is-active' : ''}`} key={item.Id} onMouseEnter={() => { clearTimeout(hover.current); hover.current = setTimeout(() => { if (hovered.current) onFocus(index); }, Math.max(160, unlockDelay())); }} onFocus={() => onFocus(index)} onClick={() => onActivate(item)}><span className="landscape-art"><MediaImage item={item} kind="Backdrop"/>{resume && progressPercent(item) > 0 && <ArtworkProgress item={item}/>}</span><strong>{item.Type === 'Episode' ? item.SeriesName || item.Name : item.Name}</strong><small>{item.Type === 'Episode' ? `第 ${item.ParentIndexNumber ?? 1} 季第 ${item.IndexNumber ?? 1} 集 · ${item.Name}` : resume ? `剩余 ${formatDuration((item.RunTimeTicks || item.MediaSources?.[0]?.RunTimeTicks || 0) * (1 - progressPercent(item) / 100)) || '未知'}` : [item.ProductionYear, item.Genres?.[0]].filter(Boolean).join(' · ')}</small></button>)}</div><button className="rail-arrow rail-left" hidden={!edges.left} aria-label="向左浏览" onClick={() => ref.current?.scrollBy({ left: -innerWidth * .65, behavior: 'smooth' })}><Icon name="chevronLeft"/></button><button className="rail-arrow rail-right" hidden={!edges.right} aria-label="向右浏览" onClick={() => ref.current?.scrollBy({ left: innerWidth * .65, behavior: 'smooth' })}><Icon name="chevronRight"/></button></div>;
+  return <div className={`stage-rail ${expanded ? 'is-expanded' : ''}`} onMouseEnter={() => { hovered.current = true; clearTimeout(timeout.current); timeout.current = setTimeout(() => { if (hovered.current) setExpanded(true); }, Math.max(150, unlockDelay())); }} onMouseLeave={() => { hovered.current = false; clearTimeout(hover.current); clearTimeout(timeout.current); timeout.current = setTimeout(() => setExpanded(false), 280); }} onFocus={event => { if (event.target.matches(':focus-visible') && !unlockDelay()) setExpanded(true); }}><div className="rail-heading"><h2>{title}</h2>{children}{action}</div><div className="stage-rail-cards" ref={ref}>{items.map((item, index) => <button className={`landscape-card ${active === index ? 'is-active' : ''}`} key={item.Id} onMouseEnter={() => { clearTimeout(hover.current); hover.current = setTimeout(() => { if (hovered.current) onFocus(index); }, Math.max(160, unlockDelay())); }} onFocus={() => onFocus(index)} onClick={() => onActivate(item)}><span className="landscape-art"><MediaImage item={item} kind="Backdrop"/>{resume && progressPercent(item) > 0 && <ArtworkProgress item={item}/>}</span><strong>{item.Type === 'Episode' ? item.SeriesName || item.Name : item.Name}</strong><small>{item.Type === 'Episode' ? `第 ${item.ParentIndexNumber ?? 1} 季 第 ${item.IndexNumber ?? 1} 集 · ${item.Name}` : resume ? `剩余 ${formatDuration((item.RunTimeTicks || item.MediaSources?.[0]?.RunTimeTicks || 0) * (1 - progressPercent(item) / 100)) || '未知'}` : [item.ProductionYear, item.Genres?.[0]].filter(Boolean).join(' · ')}</small></button>)}</div><button className="rail-arrow rail-left" hidden={!edges.left} aria-label="向左浏览" onClick={() => ref.current?.scrollBy({ left: -innerWidth * .65, behavior: 'smooth' })}><Icon name="chevronLeft"/></button><button className="rail-arrow rail-right" hidden={!edges.right} aria-label="向右浏览" onClick={() => ref.current?.scrollBy({ left: innerWidth * .65, behavior: 'smooth' })}><Icon name="chevronRight"/></button></div>;
 }
 

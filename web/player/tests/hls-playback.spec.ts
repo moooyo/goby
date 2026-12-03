@@ -140,6 +140,7 @@ test('keeps a paused drag target beyond the current HLS prefix and opens the cor
   const fixture = await playbackFixture(page, 'event');
   await signIn(page);
   await page.goto('/#/detail/guitu');
+  await page.locator('.deck-panel[data-active="true"] .play-disc').hover();
   await page.locator('.deck-panel[data-active="true"] .restart-button').click();
   await expect.poll(async () => (await videoState(page)).frames).toBeGreaterThan(0);
   await page.locator('.player-toggle').click();
@@ -613,7 +614,7 @@ for (const scenario of ['no receipt', 'malformed', 'redirect', 'parallel success
       await expect.poll(() => playbackReports(request, negotiations[0].id)).toMatchObject([{ route: '/Sessions/Playing' }]);
     } else if (scenario === 'autoplay blocked') {
       await nativeAmend(page, { ready: 2, blocked: true }, ['loadedmetadata', 'loadeddata']);
-      await expect(page.getByText('浏览器已阻止自动播放，请点按播放继续。')).toBeVisible();
+      await expect(page.getByText('点按播放继续')).toBeVisible();
       expect(await playbackReports(request, negotiations[0].id)).toEqual([]);
       await nativeAmend(page, { blocked: false });
       await page.locator('.player-big-play').click();
@@ -940,7 +941,7 @@ test('native HLS external text arrives after decoded video and follows the pause
   });
   await signIn(page);
   await page.goto('/#/player/guitu');
-  await expect(page.getByText('正在准备字幕，视频可继续播放。')).toBeVisible();
+  await expect(page.getByText('正在准备字幕…')).toBeVisible();
   await expect.poll(async () => (await videoState(page)).time).toBeGreaterThan(6.6);
   const first = await videoState(page);
   expect(first.frames).toBeGreaterThan(0);
@@ -1018,7 +1019,7 @@ for (const fail of ['invalid binding', 'unmarked limit'] as const) {
     });
     await signIn(page);
     await page.goto('/#/player/guitu');
-    await expect(page.getByText('字幕暂不可用，视频可继续播放。')).toBeVisible();
+    await expect(page.getByText('字幕暂不可用')).toBeVisible();
     const before = await videoState(page);
     await expect.poll(async () => (await videoState(page)).time).toBeGreaterThan(before.time + 1.2);
     expect((await videoState(page)).src).toBe(before.src);
@@ -1040,7 +1041,7 @@ test('MSE external text waits independently through 503 and 429, then follows th
   });
   await signIn(page);
   await page.goto('/#/player/guitu');
-  await expect(page.getByText('正在准备字幕，视频可继续播放。')).toBeVisible();
+  await expect(page.getByText('正在准备字幕…')).toBeVisible();
   await expect.poll(async () => (await videoState(page)).time).toBeGreaterThan(3.55);
   const first = await videoState(page);
   await expect.poll(async () => (await videoState(page)).frames).toBeGreaterThan(first.frames + 4);
@@ -1131,7 +1132,7 @@ test('MSE external text starts Off and cancels selected text at playback exit', 
   await expect.poll(async () => (await videoState(page)).time).toBeGreaterThan(0.5);
   expect(attempts).toEqual([]);
   await selectSubtitle(page, 13);
-  await expect(page.getByText('正在准备字幕，视频可继续播放。')).toBeVisible();
+  await expect(page.getByText('正在准备字幕…')).toBeVisible();
   await expect.poll(() => attempts).toEqual([13]);
   await page.mouse.move(650, 810);
   await page.locator('.player-back').click();
@@ -1185,7 +1186,7 @@ for (const terminal of ['invalid binding', 'unmarked 429', 'partial VTT'] as con
     });
     await signIn(page);
     await page.goto('/#/player/guitu');
-    await expect(page.getByText('字幕暂不可用，视频可继续播放。')).toBeVisible();
+    await expect(page.getByText('字幕暂不可用')).toBeVisible();
     const before = await videoState(page);
     await expect.poll(async () => (await videoState(page)).time).toBeGreaterThan(before.time + 1.2);
     expect(attempts).toBe(terminal === 'invalid binding' ? 0 : 1);

@@ -21,65 +21,60 @@ test('hides catalog rail arrows when every option fits', async ({ page }) => {
   await catalogOptions(page, 2);
   await signIn(page);
   await page.goto('/#/movies');
-  await expect(page.locator('.catalog-libraries button')).toHaveCount(3);
   await expect(page.locator('.catalog-genres button')).toHaveCount(3);
   await expect(page.locator('.catalog-rail-arrow:visible')).toHaveCount(0);
 });
 
-test('makes overflowing library and genre options reachable with visible arrows', async ({ page }) => {
+test('makes overflowing library options reachable with visible arrows', async ({ page }) => {
   await page.setViewportSize({ width: 393, height: 852 });
   await catalogOptions(page, 10);
   await signIn(page);
   await page.goto('/#/movies');
-  for (const [selector, label] of [['.catalog-libraries', '媒体库'], ['.catalog-genres', '类型']]) {
-    const rail = page.locator(selector);
-    const next = page.getByRole('button', { name: `向右浏览${label}`, exact: true });
-    const previous = page.getByRole('button', { name: `向左浏览${label}`, exact: true });
-    await expect(next).toBeVisible();
-    await expect(previous).toBeHidden();
+  const rail = page.locator('.catalog-genres');
+  const next = page.getByRole('button', { name: '向右浏览媒体库', exact: true });
+  const previous = page.getByRole('button', { name: '向左浏览媒体库', exact: true });
+  await expect(next).toBeVisible();
+  await expect(previous).toBeHidden();
+  await next.click();
+  await expect.poll(() => rail.evaluate(element => element.scrollLeft)).toBeGreaterThan(0);
+  await expect(previous).toBeVisible();
+  for (let index = 0; index < 20 && await rail.evaluate(element => element.scrollWidth - element.clientWidth - element.scrollLeft > 2); index += 1) {
+    const before = await rail.evaluate(element => element.scrollLeft);
     await next.click();
-    await expect.poll(() => rail.evaluate(element => element.scrollLeft)).toBeGreaterThan(0);
-    await expect(previous).toBeVisible();
-    for (let index = 0; index < 20 && await rail.evaluate(element => element.scrollWidth - element.clientWidth - element.scrollLeft > 2); index += 1) {
-      const before = await rail.evaluate(element => element.scrollLeft);
-      await next.click();
-      await expect.poll(() => rail.evaluate(element => element.scrollLeft)).toBeGreaterThan(before);
-    }
-    await expect(next).toBeHidden();
-    expect(await rail.evaluate(element => element.scrollWidth - element.clientWidth - element.scrollLeft)).toBeLessThanOrEqual(2);
-    for (let index = 0; index < 20 && await rail.evaluate(element => element.scrollLeft > 1); index += 1) {
-      const before = await rail.evaluate(element => element.scrollLeft);
-      await previous.click();
-      await expect.poll(() => rail.evaluate(element => element.scrollLeft)).toBeLessThan(before);
-    }
-    await expect(previous).toBeHidden();
-    expect(await rail.evaluate(element => element.scrollLeft)).toBeLessThanOrEqual(1);
+    await expect.poll(() => rail.evaluate(element => element.scrollLeft)).toBeGreaterThan(before);
   }
+  await expect(next).toBeHidden();
+  expect(await rail.evaluate(element => element.scrollWidth - element.clientWidth - element.scrollLeft)).toBeLessThanOrEqual(2);
+  for (let index = 0; index < 20 && await rail.evaluate(element => element.scrollLeft > 1); index += 1) {
+    const before = await rail.evaluate(element => element.scrollLeft);
+    await previous.click();
+    await expect.poll(() => rail.evaluate(element => element.scrollLeft)).toBeLessThan(before);
+  }
+  await expect(previous).toBeHidden();
+  expect(await rail.evaluate(element => element.scrollLeft)).toBeLessThanOrEqual(1);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(393);
 });
 
-for (const selector of ['.catalog-libraries', '.catalog-genres']) {
-  test(`keeps vertical wheels vertical and accepts native horizontal gestures on ${selector}`, async ({ page }) => {
-    await page.setViewportSize({ width: 1000, height: 500 });
-    await catalogOptions(page, 10);
-    await signIn(page);
-    await page.goto('/#/movies');
-    const rail = page.locator(selector);
-    await expect(page.locator('.poster-card').first()).toBeVisible();
-    expect(await rail.evaluate(element => element.scrollWidth - element.clientWidth)).toBeGreaterThan(2);
-    const box = (await rail.boundingBox())!;
-    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-    await page.mouse.wheel(0, 160);
-    await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(0);
-    expect(await rail.evaluate(element => element.scrollLeft)).toBe(0);
-    await page.evaluate(() => window.scrollTo(0, 0));
-    await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(0);
-    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-    await page.mouse.wheel(180, 0);
-    await expect.poll(() => rail.evaluate(element => element.scrollLeft)).toBeGreaterThan(0);
-    expect(await page.evaluate(() => window.scrollY)).toBe(0);
-  });
-}
+test('keeps vertical wheels vertical and accepts native horizontal gestures on library tabs', async ({ page }) => {
+  await page.setViewportSize({ width: 1000, height: 500 });
+  await catalogOptions(page, 10);
+  await signIn(page);
+  await page.goto('/#/movies');
+  const rail = page.locator('.catalog-genres');
+  await expect(page.locator('.poster-card').first()).toBeVisible();
+  expect(await rail.evaluate(element => element.scrollWidth - element.clientWidth)).toBeGreaterThan(2);
+  const box = (await rail.boundingBox())!;
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.wheel(0, 160);
+  await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(0);
+  expect(await rail.evaluate(element => element.scrollLeft)).toBe(0);
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(0);
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.wheel(180, 0);
+  await expect.poll(() => rail.evaluate(element => element.scrollLeft)).toBeGreaterThan(0);
+  expect(await page.evaluate(() => window.scrollY)).toBe(0);
+});
 
 test('wraps narrow settings options so each subtitle choice can be clicked without horizontal scrolling', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 740 });

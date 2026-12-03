@@ -18,7 +18,7 @@ export interface AppState {
   notify: (message: string) => void;
   revision: number;
   changed: () => void;
-  setBackdrop: (item: MediaItem | null, mode?: 'stage' | 'blur' | 'none', accentItem?: MediaItem | null) => void;
+  setBackdrop: (item: MediaItem | null, mode?: 'stage' | 'blur' | 'catalog' | 'none', accentItem?: MediaItem | null) => void;
   logout: () => Promise<void>;
 }
 

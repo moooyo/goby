@@ -1,4 +1,4 @@
-import { Component, lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { Component, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import type { AuthSession, MediaItem } from './types';
 import { AppContext, type Route } from './context';
 import { api } from './lib/api';
@@ -47,7 +47,6 @@ function Login({ onAuthenticated }: { onAuthenticated: (session: AuthSession) =>
     }}>
       <span className="login-symbol"><Icon name="play" size={30}/></span>
       <h1>回到你的光影世界</h1>
-      <p>登录 Goby，继续你的故事。</p>
       <label htmlFor="username">用户名</label>
       <input id="username" value={username} onChange={event => setUsername(event.target.value)} autoComplete="username" required autoFocus/>
       <label htmlFor="password">密码</label>
@@ -63,12 +62,12 @@ function applyAccent(image: HTMLImageElement) {
   if (accent) for (const [property, value] of Object.entries(accent)) document.documentElement.style.setProperty(property, value);
 }
 
-function Background({ item, accentItem, mode, routeKey }: { item: MediaItem | null; accentItem: MediaItem | null; mode: 'stage' | 'blur' | 'none'; routeKey: string }) {
+function Background({ item, accentItem, mode, routeKey }: { item: MediaItem | null; accentItem: MediaItem | null; mode: 'stage' | 'blur' | 'catalog' | 'none'; routeKey: string }) {
   const [layers, setLayers] = useState<{ src: string; key: number }[]>([]);
   const [railState, setRailState] = useState({ present: false, expanded: false, dimmed: false, page: 0, hero: false });
   const root = useRef<HTMLDivElement>(null);
   const transition = useRef({ direction: 0, at: 0, outgoing: '' });
-  const src = item && mode !== 'none' ? api.imageUrl(item, 'Backdrop', mode === 'blur' ? 192 : 1920) : '';
+  const src = item && mode !== 'none' ? api.imageUrl(item, 'Backdrop', mode === 'blur' ? 192 : mode === 'catalog' ? 1280 : 1920) : '';
   const poster = accentItem ? api.imageUrl(accentItem, 'Primary', 320) : '';
   useEffect(() => {
     const sync = () => {
@@ -94,6 +93,7 @@ function Background({ item, accentItem, mode, routeKey }: { item: MediaItem | nu
     return () => { observer.disconnect(); document.removeEventListener('goby:page', depth); window.removeEventListener('resize', sync); };
   }, []);
   useEffect(() => {
+    if (mode === 'catalog') return;
     const layer = root.current?.querySelector<HTMLElement>('.background-layer:last-child');
     const { direction, at, outgoing } = transition.current;
     if (layer && direction && layer.dataset.backgroundKey !== outgoing && performance.now() - at < 2500 && !matchMedia('(prefers-reduced-motion:reduce)').matches) {
@@ -102,7 +102,7 @@ function Background({ item, accentItem, mode, routeKey }: { item: MediaItem | nu
       animation.id = 'goby-depth';
       transition.current.direction = 0;
     }
-  }, [layers]);
+  }, [layers, mode]);
   useEffect(() => {
     let alive = true;
     if (!src) { setLayers([]); return; }
@@ -120,20 +120,72 @@ function Background({ item, accentItem, mode, routeKey }: { item: MediaItem | nu
     return () => { alive = false; };
   }, [poster]);
   const hero = mode === 'stage' && railState.hero;
-  return <div className={`background-stage mode-${mode}${hero ? ' is-hero' : ''}`} ref={root} aria-hidden="true"><div className="background-images" style={mode === 'blur' ? { transform: `translate3d(0, ${-railState.page * 1.6}%, 0)` } : undefined}>{layers.map(layer => <div className="background-layer" data-background-key={layer.key} key={layer.key} style={{ backgroundImage: `url("${layer.src}")` }}/>)}</div><ThemePreview item={item} enabled={mode === 'stage' && /^(home|detail)\//.test(routeKey)} routeKey={routeKey}/><div className="background-scrim"/><div className="background-vignette"/><div className="background-ambient"/><div className="background-glow"/><div className="background-rail-gradient" style={{ opacity: railState.present ? railState.expanded ? 1 : .3 : 0 }}/><div className="background-rail-dim" style={{ opacity: railState.dimmed ? .42 : 0 }}/><div className="background-focus"/></div>;
+  const catalogVisible = mode === 'catalog' && layers.length > 0;
+  return <div className={`background-stage mode-${mode}${hero ? ' is-hero' : ''}`} ref={root} aria-hidden="true"><div className="background-images" style={mode === 'blur' ? { transform: `translate3d(0, ${-railState.page * 1.6}%, 0)` } : undefined}>{layers.map(layer => <div className="background-layer" data-background-key={layer.key} key={layer.key} style={{ backgroundImage: `url("${layer.src}")` }}/>)}</div><ThemePreview item={item} enabled={mode === 'stage' && /^(home|detail)\//.test(routeKey)} routeKey={routeKey}/>{catalogVisible && <><div className="background-catalog-shade"/><div className="background-catalog-veil"/></>}<div className="background-scrim"/><div className="background-vignette"/><div className="background-ambient"/><div className="background-glow"/><div className="background-rail-gradient" style={{ opacity: mode === 'catalog' ? 0 : railState.present ? railState.expanded ? 1 : .3 : 0 }}/><div className="background-rail-dim" style={{ opacity: mode === 'catalog' ? 0 : railState.dimmed ? .42 : 0 }}/><div className="background-focus"/></div>;
 }
 
 function Navigation({ route, navigate, session }: { route: Route; navigate: (route: Route) => void; session: AuthSession }) {
   const links = [{ page: 'home', name: '首页', icon: 'home' }, { page: 'movies', name: '电影', icon: 'movie' }, { page: 'series', name: '剧集', icon: 'series' }, { page: 'favorites', name: '收藏', icon: 'heart' }] as const;
   const index = links.findIndex(link => link.page === route.page);
   const [scrolled, setScrolled] = useState(false);
+  const navRef = useRef<HTMLElement>(null);
+  const searchRef = useRef<HTMLButtonElement>(null);
+  const settingsRef = useRef<HTMLButtonElement>(null);
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const lastTabRef = useRef(index >= 0 ? index : 0);
+  const prevPageRef = useRef(route.page);
+  const [toolSlots, setToolSlots] = useState({ search: { x: 327, w: 40 }, settings: { x: 369, w: 40 } });
+  if (index >= 0) lastTabRef.current = index;
+  useLayoutEffect(() => {
+    const measure = () => {
+      const nav = navRef.current;
+      const search = searchRef.current;
+      const settings = settingsRef.current;
+      if (!nav || !search || !settings) return;
+      const navRect = nav.getBoundingClientRect();
+      const sRect = search.getBoundingClientRect();
+      const uRect = settings.getBoundingClientRect();
+      if (sRect.width <= 0 || uRect.width <= 0) return;
+      const next = {
+        search: { x: Math.round(sRect.left - navRect.left - nav.clientLeft - 5), w: Math.round(sRect.width) },
+        settings: { x: Math.round(uRect.left - navRect.left - nav.clientLeft - 5), w: Math.round(uRect.width) },
+      };
+      setToolSlots(old => old.search.x === next.search.x && old.settings.x === next.settings.x && old.search.w === next.search.w ? old : next);
+    };
+    measure();
+    window.addEventListener('resize', measure);
+    return () => window.removeEventListener('resize', measure);
+  }, []);
+  useEffect(() => {
+    if (prevPageRef.current !== route.page && index >= 0 && matchMedia('(max-width: 719px)').matches && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      tabRefs.current[index]?.animate(
+        [{ transform: 'scale(.86)', opacity: .5 }, { transform: 'scale(1.06)', opacity: 1, offset: .55 }, { transform: 'scale(1)', opacity: 1 }],
+        { duration: 420, easing: 'cubic-bezier(.2,.8,.2,1)' },
+      );
+    }
+    prevPageRef.current = route.page;
+  }, [route.page, index]);
   useEffect(() => {
     const update = () => setScrolled((window.scrollY || document.scrollingElement?.scrollTop || 0) > 40);
     update(); window.addEventListener('scroll', update, { passive: true });
     return () => window.removeEventListener('scroll', update);
   }, [route.page, route.id]);
   const goBack = () => { if (history.state?.goby) history.back(); else navigate({ page: 'home' }); };
-  return <><div className={`top-scrim ${scrolled ? 'is-visible' : ''}`}/>{route.page === 'detail' && <button className="back-button" data-chrome aria-label="返回" onClick={goBack}><Icon name="chevronLeft"/></button>}<nav className="top-nav" data-chrome aria-label="主导航"><span className="nav-indicator" style={{ transform: `translateX(${Math.max(0, index) * 78}px)`, opacity: index < 0 ? 0 : 1 }}/>{links.map(link => <button key={link.page} className={`nav-tab ${route.page === link.page ? 'is-active' : ''}`} aria-current={route.page === link.page ? 'page' : undefined} onClick={() => navigate({ page: link.page })}><Icon name={link.icon}/><span>{link.name}</span></button>)}<span className="nav-divider"/><div className="nav-tools"><button className={route.page === 'search' ? 'is-active' : ''} title="搜索（/）" aria-label="搜索" onClick={() => navigate({ page: 'search' })}><Icon name="search" size={20}/></button><button className={route.page === 'settings' ? 'is-active' : ''} title="个人中心" aria-label="个人中心" onClick={() => navigate({ page: 'settings' })}><span className="avatar">{session.User.Name.slice(0, 1)}</span></button></div></nav><div className="mobile-tools"><button aria-label="搜索" title="搜索（/）" onClick={() => navigate({ page: 'search' })}><Icon name="search" size={20}/></button><button className={route.page === 'settings' ? 'is-active' : ''} aria-label="个人中心" title="个人中心" onClick={() => navigate({ page: 'settings' })}><span className="avatar">{session.User.Name.slice(0, 1)}</span></button></div></>;
+  const isToolRoute = route.page === 'search' || route.page === 'settings';
+  const activeTab = index >= 0 ? index : lastTabRef.current;
+  const indicatorStyle = index >= 0
+    ? { transform: `translate(${index * 78}px, 0px)`, width: '76px', opacity: 1 }
+    : isToolRoute
+      ? { transform: `translate(${(route.page === 'search' ? toolSlots.search : toolSlots.settings).x}px, 0px)`, width: `${(route.page === 'search' ? toolSlots.search : toolSlots.settings).w}px`, opacity: 0 }
+      : { transform: `translate(${activeTab * 78}px, 0px) scale(.7)`, width: '76px', opacity: 0 };
+  const inkStyle = index >= 0
+    ? { clipPath: `inset(0px ${310 - index * 78 - 76}px 0px ${index * 78}px round 20px)`, opacity: 1 }
+    : isToolRoute
+      ? { clipPath: 'inset(0px 0px 0px 310px round 20px)', opacity: 0 }
+      : { clipPath: `inset(0px ${310 - activeTab * 78 - 76}px 0px ${activeTab * 78}px round 20px)`, opacity: 0 };
+  const avatarGlyph = Array.from(session.User.Name || '用')[0];
+  const avatarTip = `${session.User.Name} · 个人中心`;
+  return <><div className={`top-scrim ${scrolled ? 'is-visible' : ''}`}/>{route.page === 'detail' && <button className="back-button" data-chrome aria-label="返回" onClick={goBack}><Icon name="chevronLeft"/></button>}<nav className="top-nav" ref={navRef} data-chrome aria-label="主导航"><span className="nav-indicator" style={indicatorStyle}/><span className="nav-ink" aria-hidden="true" style={inkStyle}>{links.map(link => <i key={link.page}>{link.name}</i>)}</span>{links.map((link, i) => <button key={link.page} ref={el => { tabRefs.current[i] = el; }} className={`nav-tab ${route.page === link.page ? 'is-active' : ''}`} aria-current={route.page === link.page ? 'page' : undefined} onClick={() => navigate({ page: link.page })}><Icon name={link.icon}/><span>{link.name}</span></button>)}<span className="nav-divider"/><div className="nav-tools"><button ref={searchRef} className={route.page === 'search' ? 'is-active' : ''} aria-current={route.page === 'search' ? 'page' : undefined} aria-label="搜索" data-tip="搜索  /" onClick={() => navigate({ page: 'search' })}><Icon name="search" size={20}/></button><button ref={settingsRef} className={route.page === 'settings' ? 'is-active' : ''} aria-current={route.page === 'settings' ? 'page' : undefined} aria-label="个人中心" data-tip={avatarTip} onClick={() => navigate({ page: 'settings' })}><span className="avatar">{avatarGlyph}</span></button></div></nav><div className="mobile-tools"><button className={route.page === 'search' ? 'is-active' : ''} aria-current={route.page === 'search' ? 'page' : undefined} aria-label="搜索" onClick={() => navigate({ page: 'search' })}><Icon name="search" size={21}/></button><button className={route.page === 'settings' ? 'is-active' : ''} aria-current={route.page === 'settings' ? 'page' : undefined} aria-label="个人中心" onClick={() => navigate({ page: 'settings' })}><span className="avatar">{avatarGlyph}</span></button></div></>;
 }
 
 export function App() {
@@ -142,7 +194,7 @@ export function App() {
   const [prefs, updatePrefs] = useState(getPreferences);
   const [revision, setRevision] = useState(0);
   const [toast, setToast] = useState('');
-  const [backdrop, updateBackdrop] = useState<{ item: MediaItem | null; accentItem: MediaItem | null; mode: 'stage' | 'blur' | 'none' }>({ item: null, accentItem: null, mode: 'none' });
+  const [backdrop, updateBackdrop] = useState<{ item: MediaItem | null; accentItem: MediaItem | null; mode: 'stage' | 'blur' | 'catalog' | 'none' }>({ item: null, accentItem: null, mode: 'none' });
   const [previewItem, setPreviewItem] = useState<MediaItem | null>(null);
   const [externalLaunch, setExternalLaunch] = useState<ExternalLaunch | null>(null);
   const playAttempt = useRef(0);
@@ -150,7 +202,7 @@ export function App() {
   const accountKey = session ? JSON.stringify([session.serverUrl, session.User.Id, session.AccessToken, session.SessionInfo?.Id]) : '';
   const notify = useCallback((message: string) => setToast(message), []);
   const changed = useCallback(() => setRevision(value => value + 1), []);
-  const setBackdrop = useCallback((item: MediaItem | null, mode: 'stage' | 'blur' | 'none' = 'stage', accentItem: MediaItem | null = item) => updateBackdrop({ item, accentItem, mode }), []);
+  const setBackdrop = useCallback((item: MediaItem | null, mode: 'stage' | 'blur' | 'catalog' | 'none' = 'stage', accentItem: MediaItem | null = item) => updateBackdrop({ item, accentItem, mode }), []);
   const navigate = useCallback((next: Route) => {
     const hash = `#/${next.page}${next.id ? `/${encodeURIComponent(next.id)}` : ''}`;
     if (location.hash !== hash) history.pushState({ goby: true }, '', hash);
@@ -189,6 +241,6 @@ export function App() {
       } else navigate({ page: 'player', id: playable.Id, restart });
     } catch { if (current()) notify('暂时无法开始播放，请检查媒体和服务器连接。'); }
   };
-  return <ErrorBoundary><AppContext.Provider value={{ session, prefs, setPrefs, navigate, play, notify, revision, changed, setBackdrop, logout }}><RemoteControlProvider><PreviewSoundProvider><PosterPreviewProvider routeKey={routeKey} onPreviewChange={setPreviewItem}><Background item={previewItem ?? backdrop.item} accentItem={previewItem ?? (['home', 'detail', 'player'].includes(route.page) ? backdrop.accentItem : null)} mode={previewItem ? 'blur' : backdrop.mode} routeKey={routeKey}/>{route.page !== 'player' && <Navigation route={route} navigate={navigate} session={session}/>}<main className={`app-main route-${route.page}`}><Suspense fallback={<PageState loading/>}>{route.page === 'home' ? <HomePage/> : route.page === 'detail' && route.id ? <DetailPage key={`${accountKey}:${route.id}`} id={route.id}/> : route.page === 'player' && route.id ? <PlayerPage key={`${route.id}-${route.restart}-${route.playbackRequestId ?? ''}`} id={route.id} restart={route.restart} remoteOptions={route.playback} remoteRequestId={route.playbackRequestId}/> : route.page === 'settings' ? <SettingsPage/> : ['movies', 'series', 'favorites', 'search'].includes(route.page) ? <CatalogPage key={`${accountKey}:${route.page}`} kind={route.page as 'movies' | 'series' | 'favorites' | 'search'}/> : <PageState error="找不到这个页面。" onRetry={() => navigate({ page: 'home' })}/>}</Suspense></main>{externalLaunch && <ExternalLaunchNotice value={externalLaunch} close={() => setExternalLaunch(null)} notify={notify}/>} {toast && <div className="toast" role="status">{toast}</div>}</PosterPreviewProvider></PreviewSoundProvider></RemoteControlProvider></AppContext.Provider></ErrorBoundary>;
+  return <ErrorBoundary><AppContext.Provider value={{ session, prefs, setPrefs, navigate, play, notify, revision, changed, setBackdrop, logout }}><RemoteControlProvider><PreviewSoundProvider><PosterPreviewProvider routeKey={routeKey} onPreviewChange={setPreviewItem}><Background item={previewItem ?? backdrop.item} accentItem={backdrop.mode === 'catalog' ? null : (previewItem ?? (['home', 'detail', 'player'].includes(route.page) ? backdrop.accentItem : null))} mode={backdrop.mode === 'catalog' ? 'catalog' : previewItem ? 'blur' : backdrop.mode} routeKey={routeKey}/>{route.page !== 'player' && <Navigation route={route} navigate={navigate} session={session}/>}<main className={`app-main route-${route.page}`}><Suspense fallback={<PageState loading/>}>{route.page === 'home' ? <HomePage/> : route.page === 'detail' && route.id ? <DetailPage key={`${accountKey}:${route.id}`} id={route.id}/> : route.page === 'player' && route.id ? <PlayerPage key={`${route.id}-${route.restart}-${route.playbackRequestId ?? ''}`} id={route.id} restart={route.restart} remoteOptions={route.playback} remoteRequestId={route.playbackRequestId}/> : route.page === 'settings' ? <SettingsPage/> : ['movies', 'series', 'favorites', 'search'].includes(route.page) ? <CatalogPage key={`${accountKey}:${route.page}`} kind={route.page as 'movies' | 'series' | 'favorites' | 'search'}/> : <PageState error="找不到这个页面。" onRetry={() => navigate({ page: 'home' })}/>}</Suspense></main>{externalLaunch && <ExternalLaunchNotice value={externalLaunch} close={() => setExternalLaunch(null)} notify={notify}/>} {toast && <div className="toast" role="status">{toast}</div>}</PosterPreviewProvider></PreviewSoundProvider></RemoteControlProvider></AppContext.Provider></ErrorBoundary>;
 }
 

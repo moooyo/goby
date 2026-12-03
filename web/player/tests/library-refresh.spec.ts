@@ -52,7 +52,7 @@ test.beforeEach(async ({ page, request }) => {
 
 test('refreshes a filtered movie list without discarding loaded pages', async ({ page, request }) => {
   const ready = await mockSocket(page);
-  const movies = Array.from({ length: 102 }, (_, index): MediaItem => ({
+  const movies = Array.from({ length: 60 }, (_, index): MediaItem => ({
     Id: `catalog-${index}`, Type: 'Movie', Name: `Catalog ${String(index).padStart(3, '0')}`,
     ParentId: 'cn', Genres: ['Refresh test'], DateCreated: '2026-10-04T00:00:00Z',
   }));
@@ -60,42 +60,39 @@ test('refreshes a filtered movie list without discarding loaded pages', async ({
   await signIn(page);
   const socket = await ready();
   await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '电影', exact: true }).click();
-  const library = page.getByRole('button', { name: '华语电影', exact: true });
+  const library = page.getByLabel('媒体库', { exact: true }).getByRole('button', { name: /^华语电影/ });
   await library.click();
-  const genre = page.getByRole('button', { name: 'Refresh test', exact: true });
-  await genre.click();
   const sort = page.getByRole('button', { name: '排序', exact: true });
   await sort.click();
   await page.getByRole('menuitemradio', { name: '名称', exact: true }).click();
   const cards = page.locator('.poster-card');
   await expect(cards.first()).toContainText('Catalog 000');
-  await page.getByRole('button', { name: '加载更多', exact: true }).click();
-  await expect(cards).toHaveCount(96);
-  const kept = page.getByRole('button', { name: /Catalog 070/ });
+  await expect.poll(() => cards.count()).toBeGreaterThanOrEqual(24);
+  const loadedBefore = await cards.count();
+  expect(loadedBefore).toBeLessThan(60);
+  const kept = page.getByRole('button', { name: /Catalog 018/ });
   const previous = await kept.elementHandle();
-  const added = { ...movies[0], Id: 'catalog-committed', Name: 'Catalog 049 committed' };
-  await updateItems(request, [...movies.filter(movie => movie.Id !== 'catalog-51'), added]);
+  const added = { ...movies[0], Id: 'catalog-committed', Name: 'Catalog 009 committed' };
+  await updateItems(request, [...movies.filter(movie => movie.Id !== 'catalog-11'), added]);
   const refresh = page.waitForRequest(req => {
     const url = new URL(req.url());
-    return url.pathname === itemsPath && url.searchParams.get('StartIndex') === '0' && Number(url.searchParams.get('Limit')) > 48;
+    return url.pathname === itemsPath && url.searchParams.get('EnableImages') === 'false' && url.searchParams.get('ParentId') === 'cn';
   });
   sendChanged(socket, { ItemsAdded: [added.Id], CollectionFolders: ['cn'] });
   const refreshed = await refresh;
   expect(refreshed.headers()['x-emby-authorization']).toContain(`Token="${playerToken}"`);
-  const parameters = new URL(refreshed.url()).searchParams;
-  expect(parameters.get('ParentId')).toBe('cn');
-  expect(parameters.get('Genres')).toBe('Refresh test');
-  expect(parameters.get('SortBy')).toBe('SortName');
-  await expect(page.getByRole('button', { name: /Catalog 049 committed/ })).toHaveCount(1);
-  await expect(page.getByRole('button', { name: /Catalog 051/ })).toHaveCount(0);
-  await expect(cards).toHaveCount(96);
+  await expect(page.getByRole('button', { name: /Catalog 009 committed/ })).toHaveCount(1);
+  await expect(page.getByRole('button', { name: /Catalog 011/ })).toHaveCount(0);
+  await expect(cards).toHaveCount(loadedBefore);
   expect(await previous!.evaluate(node => node.isConnected)).toBe(true);
   await expect(library).toHaveAttribute('aria-pressed', 'true');
-  await expect(genre).toHaveAttribute('aria-pressed', 'true');
   await expect(sort).toContainText('名称');
   await expect(page).toHaveURL(/#\/movies$/);
-  await page.getByRole('button', { name: '加载更多', exact: true }).click();
-  await expect(cards).toHaveCount(102);
+  for (let step = 0; step < 5 && await cards.count() < 60; step++) {
+    await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+    await page.waitForTimeout(250);
+  }
+  await expect(cards).toHaveCount(60);
 });
 
 test('refreshes favorites and search without changing their selections', async ({ page, request }) => {
@@ -175,7 +172,7 @@ test('coalesces a burst and applies the trailing catalog change during an in-fli
   let phase: 'initial' | 'stale' | 'committed' = 'initial';
   let pending: Route | undefined;
   let refreshed = 0;
-  await page.route(url => url.pathname === itemsPath && url.searchParams.get('Limit') === '48', async route => {
+  await page.route(url => url.pathname === itemsPath && url.searchParams.get('Limit') === '12', async route => {
     if (phase === 'stale') { pending = route; return; }
     if (phase === 'committed') refreshed += 1;
     await route.fulfill({ json: results([movie(phase === 'initial' ? 'Existing snapshot' : 'Latest commit')]) });
@@ -210,7 +207,7 @@ test('ignores malformed and unrelated frames, keeps good data on failure, and re
   let count = 0;
   let fail = false;
   let name = 'Last good catalog';
-  await page.route(url => url.pathname === itemsPath && url.searchParams.get('Limit') === '48', async route => {
+  await page.route(url => url.pathname === itemsPath && url.searchParams.get('Limit') === '12', async route => {
     count += 1;
     await (fail ? route.fulfill({ status: 503 }) : route.fulfill({ json: results([{ Id: 'mock-movie', Name: name, Type: 'Movie' }]) }));
   });
@@ -251,7 +248,7 @@ test('cancels an old catalog read on navigation and refreshes the series catalog
   let holdMovie = false;
   let pending: Route | undefined;
   let seriesTitle = 'Existing show';
-  await page.route(url => url.pathname === itemsPath && url.searchParams.get('Limit') === '48', async route => {
+  await page.route(url => url.pathname === itemsPath && url.searchParams.get('Limit') === '12', async route => {
     const kind = new URL(route.request().url()).searchParams.get('IncludeItemTypes');
     if (kind === 'Movie' && holdMovie) { pending = route; return; }
     await route.fulfill({ json: results(kind === 'Movie' ? [{ Id: 'old-movie', Type: 'Movie', Name: 'Existing movie' }]

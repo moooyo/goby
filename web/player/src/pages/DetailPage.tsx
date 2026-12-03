@@ -208,7 +208,7 @@ function EpisodeRail({ series, seasons, episodes, selectedSeason, focused, activ
     clearTimeout(keyboardTimer.current);
     clearTimeout(lockTimer.current);
     pointerInside.current = false;
-    lockUntil.current = performance.now() + 1050;
+    lockUntil.current = performance.now() + 900;
   }, [active, cancelHover]);
   useEffect(() => {
     const element = rail.current?.querySelector<HTMLElement>(`[data-episode-id="${CSS.escape(currentFocus.current)}"]`);
@@ -405,6 +405,8 @@ export function DetailPage({ id }: { id: string }) {
   const [episodes, setEpisodes] = useState<MediaItem[]>([]);
   const [seasons, setSeasons] = useState<MediaItem[]>([]);
   const [similar, setSimilar] = useState<MediaItem[]>([]);
+  const [episodesLoaded, setEpisodesLoaded] = useState(false);
+  const [similarLoaded, setSimilarLoaded] = useState(false);
   const [choice, setChoice] = useState({ season: '', episode: '' });
   const [resumeId, setResumeId] = useState('');
   const [page, setPage] = useState(() => savedPage(`detail.${id}`, 4));
@@ -420,8 +422,6 @@ export function DetailPage({ id }: { id: string }) {
   const loadedSeriesId = useRef<string | null>(null);
   const similarRail = useRailBoundaries(similar.map(movie => movie.Id).join(','));
   const castRail = useRailBoundaries(`${item?.Id}:${item?.People?.map(person => `${person.Name}:${person.Type}`).join(',')}`);
-  useEffect(() => savePage(`detail.${id}`, page), [id, page]);
-  useEffect(() => { if (item?.Type && item.Type !== 'Series') setPage(current => Math.min(2, current)); }, [item?.Type]);
   useLayoutEffect(() => { setBackdrop(null, 'none'); }, [setBackdrop]);
 
   const startSimilarRefresh = useCallback((targetId: string, ownerSignal: AbortSignal, current: () => boolean) => {
@@ -482,7 +482,9 @@ export function DetailPage({ id }: { id: string }) {
         signal.throwIfAborted();
         if (!current()) return;
         const nextEpisodes = episodeResult.Items;
-        const nextSeasons = seasonResult.Items;
+        const rawSeasons = seasonResult.Items;
+        const nonEmptySeasons = rawSeasons.filter(season => nextEpisodes.some(episode => inSeason(episode, season.Id)));
+        const nextSeasons = nonEmptySeasons.length ? nonEmptySeasons : nextEpisodes.length ? rawSeasons : [];
         const available = nextEpisodes.filter(playableEpisode);
         const resume = available.find(episode => episode.Id === nextResult?.Items[0]?.Id)
           ?? available.find(episode => (episode.UserData?.PlaybackPositionTicks ?? 0) > 0 && !episode.UserData?.Played)
@@ -491,6 +493,7 @@ export function DetailPage({ id }: { id: string }) {
         loadedSeriesId.current = id;
         setSeasons(nextSeasons);
         setEpisodes(nextEpisodes);
+        setEpisodesLoaded(true);
         setResumeId(resume?.Id ?? '');
         setChoice(previous => {
           const previousEpisode = nextEpisodes.find(episode => episode.Id === previous.episode);
@@ -508,6 +511,7 @@ export function DetailPage({ id }: { id: string }) {
         similarRead.current?.abort();
         setSeasons([]);
         setEpisodes([]);
+        setEpisodesLoaded(true);
         setChoice({ season: '', episode: '' });
         setResumeId('');
       }
@@ -534,7 +538,11 @@ export function DetailPage({ id }: { id: string }) {
   }, [id, notify, setBackdrop, startSimilarRefresh]);
 
   useLayoutEffect(() => {
-    if (loadedSeriesId.current !== id) loadedSeriesId.current = null;
+    if (loadedSeriesId.current !== id) {
+      loadedSeriesId.current = null;
+      setEpisodesLoaded(false);
+      setSimilarLoaded(false);
+    }
     latestRead.current?.abort();
     const request = new AbortController();
     latestRead.current = request;
@@ -568,17 +576,46 @@ export function DetailPage({ id }: { id: string }) {
     const request = new AbortController();
     similarRead.current = request;
     api.similar(itemId, 16, request.signal).then(result => {
-      if (!request.signal.aborted && api.matchesSession(session)) setSimilar(result.Items);
-    }).catch(() => {});
+      if (!request.signal.aborted && api.matchesSession(session)) {
+        setSimilar(result.Items);
+        setSimilarLoaded(true);
+      }
+    }).catch(() => {
+      if (!request.signal.aborted && api.matchesSession(session)) setSimilarLoaded(true);
+    });
     return () => request.abort();
   }, [itemId, session]);
 
   const series = item?.Type === 'Series';
+  const visibleSeasons = seasons.filter(season => episodes.some(episode => inSeason(episode, season.Id)));
+  const effectiveSeasons = visibleSeasons.length ? visibleSeasons : episodes.length ? seasons : [];
   const seasonId = choice.season;
   const focused = episodes.find(episode => episode.Id === choice.episode && inSeason(episode, seasonId)) ?? episodes.find(episode => inSeason(episode, seasonId));
+  const hasPlayableEpisodes = !series || !episodesLoaded || episodes.some(playableEpisode);
   const playable = series ? (playableEpisode(focused) ? focused : null) : item;
   const overviewPlayable = series ? episodes.find(episode => episode.Id === resumeId && playableEpisode(episode)) ?? playable : item;
-  const preferenceItem = page === 0 ? overviewPlayable : playable;
+  const hasPeople = (item?.People?.length ?? 0) > 0;
+  const hasSimilar = similar.length > 0;
+  const showPeoplePage = hasPeople || hasSimilar;
+  const deckKeys: Array<'overview' | 'episodes' | 'people' | 'media'> = ['overview'];
+  if (series && hasPlayableEpisodes) deckKeys.push('episodes');
+  if (showPeoplePage) deckKeys.push('people');
+  if (hasPlayableEpisodes) deckKeys.push('media');
+  const activePage = Math.min(page, Math.max(deckKeys.length - 1, 0));
+  const activeDeckKey = deckKeys[activePage] ?? 'overview';
+  const labels = deckKeys.map(key => {
+    if (key === 'overview') return '概览';
+    if (key === 'episodes') return '剧集';
+    if (key === 'people') return hasPeople ? '演职员' : '相似推荐';
+    return '媒体信息';
+  });
+
+  useEffect(() => {
+    if (item && episodesLoaded && similarLoaded && page >= deckKeys.length) setPage(Math.max(deckKeys.length - 1, 0));
+  }, [item, episodesLoaded, similarLoaded, page, deckKeys.length]);
+  useEffect(() => { if (item) savePage(`detail.${id}`, activePage); }, [id, item, activePage]);
+
+  const preferenceItem = activeDeckKey === 'overview' ? overviewPlayable : playable;
   const streams = preferenceItem ? streamList(preferenceItem) : [];
   const source = preferenceItem?.MediaSources?.[0];
   const audio = streams.filter(stream => stream.Type === 'Audio');
@@ -595,14 +632,13 @@ export function DetailPage({ id }: { id: string }) {
   const players = availablePlayers();
   const selectedPlayer = players.find(option => option.id === player);
   const typeName = series ? '剧集' : item?.Type === 'Episode' ? '剧集' : '电影';
-  const labels = series ? ['概览', '剧集', '演职员', '媒体信息'] : ['概览', '演职员', '媒体信息'];
 
   const focusEpisode = (episode: MediaItem) => setChoice(previous => previous.episode === episode.Id ? previous : { ...previous, episode: episode.Id });
 
   useLayoutEffect(() => {
     if (!item) return;
-    setBackdrop(page === 1 && series && focused ? focused : item, page > (series ? 1 : 0) ? 'blur' : 'stage', item);
-  }, [item, focused, page, series, setBackdrop]);
+    setBackdrop(activeDeckKey === 'episodes' && series && focused ? focused : item, activeDeckKey === 'people' || activeDeckKey === 'media' ? 'blur' : 'stage', item);
+  }, [item, focused, activeDeckKey, series, setBackdrop]);
 
   const updateSelection = (patch: Partial<ItemPreferences>) => {
     selectionEdits.current += 1;
@@ -656,27 +692,31 @@ export function DetailPage({ id }: { id: string }) {
   const remaining = overviewPlayable?.RunTimeTicks ? Math.max(0, overviewPlayable.RunTimeTicks - (overviewPlayable.UserData?.PlaybackPositionTicks ?? 0)) / ticksPerSecond : 0;
   const finishTime = remaining ? new Date(Date.now() + remaining * 1000).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false }) : '';
 
+  const seriesUnavailable = series && episodesLoaded && !overviewPlayable;
+
   const overviewPage = <section className="stage-page detail-overview-page" data-stage="true" key="overview">
-    {overviewPlayable && <><button className="detail-stage-hit" aria-label={overviewPlayLabel} onClick={() => play(overviewPlayable)} tabIndex={-1} /><PlayButton item={overviewPlayable} label={overviewPlayLabel} /></>}
-    <div className="stage-scroll detail-overview-scroll" onClick={() => { if (overviewPlayable) play(overviewPlayable); }}>
+    {overviewPlayable && <PlayButton item={overviewPlayable} label={overviewPlayLabel} />}
+    <div className="stage-scroll detail-overview-scroll">
       <div className="detail-overview-info" data-stage-info="true">
         <div className="detail-kicker"><strong>{typeName}</strong>{!!item.Genres?.length && <><i /> <span>{item.Genres.join(' / ')}</span></>}</div>
         <h1>{item.Name}</h1>
         <div className="detail-meta">
           {item.CommunityRating != null && <span className="detail-rating"><Icon name="star" size={17} />{item.CommunityRating.toFixed(1)}</span>}
           {item.ProductionYear && <span>{item.ProductionYear}</span>}
-          <span>{series ? seasons.length ? `${seasons.length} 季` : '' : movieRuntime(item.RunTimeTicks)}</span>
+          <span>{series ? effectiveSeasons.length ? `${effectiveSeasons.length} 季` : '' : movieRuntime(item.RunTimeTicks)}</span>
           {item.OfficialRating && <span className="detail-certificate">{item.OfficialRating}</span>}
           {finishTime && <span className="detail-finish">预计 {finishTime} 结束</span>}
         </div>
         {item.Overview && <p className="detail-overview-description">{item.Overview}</p>}
         {(directors || stars) && <div className="detail-credit">{[directors && `导演 ${directors}`, stars && `主演 ${stars}`].filter(Boolean).join('　·　')}</div>}
-        <div className="detail-actions" onClick={event => event.stopPropagation()}>
-          <DetailMenu label="画质" value={quality} options={qualityOptions} onChange={value => updateSelection({ quality: value as Quality })} />
-          <DetailMenu label="音轨" value={String(audioIndex)} options={audio.length ? audio.map(stream => ({ value: String(stream.Index), label: audioLabel(stream), selectedLabel: audioSummary(stream), description: stream.Title, isDefault: stream.IsDefault })) : [{ value: '-1', label: '自动选择', description: '播放时匹配可用音轨' }]} onChange={value => updateSelection({ audioStreamIndex: Number(value) })} />
-          <DetailMenu label="字幕" value={String(subtitleIndex)} options={[{ value: '-1', label: '关闭', isDefault: prefs.subtitleMode === 'None' }, ...subtitles.map(stream => ({ value: String(stream.Index), label: subtitleLabel(stream), description: [subtitleCodec(stream.Codec), stream.IsExternal ? '外挂' : '内封'].filter(Boolean).join(' · '), isDefault: stream.IsDefault }))]} onChange={value => updateSelection({ subtitleStreamIndex: Number(value) })} />
-          <DetailMenu label="播放器" value={player} options={players.map(option => ({ value: option.id, label: option.name, isDefault: prefs.player === option.id, description: option.id === 'goby' ? '网页内播放 · 支持转码与字幕样式' : option.description, icon: <span className={`detail-player-icon ${option.id === 'goby' ? 'is-native' : ''}`}><PlayerLogo id={option.id}/></span> }))} onChange={value => updateSelection({ player: value })} footer={<button className="detail-copy-link" onClick={copyLink} disabled={!playable}><span className="detail-player-icon"><Icon name="copy" size={17} /></span>复制串流链接</button>} />
-          <span className="detail-actions-divider" />
+        <div className="detail-actions">
+          {seriesUnavailable ? <div className="detail-unavailable"><Icon name="clock" size={16} /><span>暂无可播放剧集</span></div> : <>
+            <DetailMenu label="画质" value={quality} options={qualityOptions} onChange={value => updateSelection({ quality: value as Quality })} />
+            <DetailMenu label="音轨" value={String(audioIndex)} options={audio.length ? audio.map(stream => ({ value: String(stream.Index), label: audioLabel(stream), selectedLabel: audioSummary(stream), description: stream.Title, isDefault: stream.IsDefault })) : [{ value: '-1', label: '自动选择', description: '播放时匹配可用音轨' }]} onChange={value => updateSelection({ audioStreamIndex: Number(value) })} />
+            <DetailMenu label="字幕" value={String(subtitleIndex)} options={[{ value: '-1', label: '关闭', isDefault: prefs.subtitleMode === 'None' }, ...subtitles.map(stream => ({ value: String(stream.Index), label: subtitleLabel(stream), description: [subtitleCodec(stream.Codec), stream.IsExternal ? '外挂' : '内封'].filter(Boolean).join(' · '), isDefault: stream.IsDefault }))]} onChange={value => updateSelection({ subtitleStreamIndex: Number(value) })} />
+            <DetailMenu label="播放器" value={player} options={players.map(option => ({ value: option.id, label: option.name, isDefault: prefs.player === option.id, description: option.id === 'goby' ? '网页内播放 · 支持转码与字幕样式' : option.description, icon: <span className={`detail-player-icon ${option.id === 'goby' ? 'is-native' : ''}`}><PlayerLogo id={option.id}/></span> }))} onChange={value => updateSelection({ player: value })} footer={<button className="detail-copy-link" onClick={copyLink} disabled={!playable}><span className="detail-player-icon"><Icon name="copy" size={17} /></span>复制串流链接</button>} />
+            <span className="detail-actions-divider" />
+          </>}
           <button className="detail-setting" title={item.UserData?.IsFavorite ? '已收藏' : '收藏'} aria-pressed={!!item.UserData?.IsFavorite} onClick={toggleFavorite} disabled={pending}><span className="detail-setting-label">收藏</span><span className={`detail-action-icon ${item.UserData?.IsFavorite ? 'is-selected' : ''}`}><Icon name="heart" size={20} fill={item.UserData?.IsFavorite ? 'currentColor' : 'none'} /></span></button>
           <button className="detail-setting" title={item.UserData?.Played ? '已看过' : '标记已看'} aria-pressed={!!item.UserData?.Played} disabled={watchedPending.has(item.Id)} onClick={() => toggleWatched(item)}><span className="detail-setting-label">看过</span><span className={`detail-action-icon ${item.UserData?.Played ? 'is-selected' : ''}`}><Icon name="check" size={20} /></span></button>
         </div>
@@ -685,11 +725,11 @@ export function DetailPage({ id }: { id: string }) {
   </section>;
 
   const episodePage = <section className="stage-page detail-episodes-page" data-stage="true" key="episodes">
-    {playable && <><button className="detail-stage-hit" aria-label={`播放${playable.Name}`} onClick={() => play(playable)} tabIndex={-1} /><PlayButton item={playable} label={playLabel} /></>}
-    <div className="stage-scroll detail-episodes-scroll" onClick={() => { if (playable) play(playable); }}>
+    {playable && <PlayButton item={playable} label={playLabel} />}
+    <div className="stage-scroll detail-episodes-scroll">
       <div className="detail-episodes-bottom">
-        {focused && <EpisodeInformation key={item.Id} episode={focused} episodes={episodes} series={item} seasonNumber={seasons.find(season => season.Id === seasonId)?.IndexNumber} />}
-        <EpisodeRail series={item} seasons={seasons} episodes={episodes} selectedSeason={seasonId} focused={focused?.Id ?? ''} active={page === 1} watchedPending={watchedPending} onSeason={season => setChoice({ season, episode: episodes.find(episode => inSeason(episode, season))?.Id ?? '' })} onFocus={focusEpisode} onPlay={episode => play(episode)} onWatched={toggleWatched} />
+        {focused && <EpisodeInformation key={item.Id} episode={focused} episodes={episodes} series={item} seasonNumber={effectiveSeasons.find(season => season.Id === seasonId)?.IndexNumber} />}
+        <EpisodeRail series={item} seasons={effectiveSeasons} episodes={episodes} selectedSeason={seasonId} focused={focused?.Id ?? ''} active={activeDeckKey === 'episodes'} watchedPending={watchedPending} onSeason={season => setChoice({ season, episode: episodes.find(episode => inSeason(episode, season))?.Id ?? '' })} onFocus={focusEpisode} onPlay={episode => play(episode)} onWatched={toggleWatched} />
       </div>
     </div>
   </section>;
@@ -697,14 +737,15 @@ export function DetailPage({ id }: { id: string }) {
   const peoplePage = <section className="stage-page detail-people-page" key="people">
     <div className="stage-scroll detail-secondary-scroll">
       <div className="detail-secondary-content">
-        <div className="detail-people-section"><h2>演职员</h2><div className="detail-cast-rail-wrap"><div ref={castRail.rail} className="detail-cast-rail">{item.People?.length ? [...item.People].sort((a, b) => Number(b.Type === 'Director') - Number(a.Type === 'Director')).map((person, index) => <div className="detail-person" key={`${person.Name}-${index}`}><div className="detail-person-avatar">{person.Name.trim().charAt(0)}</div><div className="detail-person-name">{person.Name}</div><div className="detail-person-role">{personRole(person)}</div></div>) : <p className="detail-empty-inline">暂无演职员信息</p>}</div><button className="detail-cast-arrow is-left" aria-label="上一组演职员" disabled={!castRail.left} aria-hidden={!castRail.left} tabIndex={castRail.left ? 0 : -1} onClick={() => castRail.rail.current?.scrollBy({ left: -(castRail.rail.current.clientWidth * .75), behavior: 'smooth' })}><Icon name="chevronLeft" size={20} /></button><button className="detail-cast-arrow is-right" aria-label="下一组演职员" disabled={!castRail.right} aria-hidden={!castRail.right} tabIndex={castRail.right ? 0 : -1} onClick={() => castRail.rail.current?.scrollBy({ left: castRail.rail.current.clientWidth * .75, behavior: 'smooth' })}><Icon name="chevronRight" size={20} /></button></div></div>
-        <div className="detail-similar-section"><h2>相似推荐</h2><div className="detail-similar-rail-wrap"><div ref={similarRail.rail} className="detail-similar-rail">{similar.length ? similar.map(movie => <DetailSimilarCard key={movie.Id} item={movie} onOpen={() => navigate({ page: 'detail', id: movie.Id })} />) : <p className="detail-empty-inline">暂时没有相似影片</p>}</div><button className="detail-similar-arrow is-left" aria-label="上一组相似影片" disabled={!similarRail.left} aria-hidden={!similarRail.left} tabIndex={similarRail.left ? 0 : -1} onClick={() => similarRail.rail.current?.scrollBy({ left: -(similarRail.rail.current.clientWidth * .75), behavior: 'smooth' })}><Icon name="chevronLeft" size={20} /></button><button className="detail-similar-arrow is-right" aria-label="下一组相似影片" disabled={!similarRail.right} aria-hidden={!similarRail.right} tabIndex={similarRail.right ? 0 : -1} onClick={() => similarRail.rail.current?.scrollBy({ left: similarRail.rail.current.clientWidth * .75, behavior: 'smooth' })}><Icon name="chevronRight" size={20} /></button></div></div>
+        {hasPeople && <div className="detail-people-section"><h2>演职员</h2><div className="detail-cast-rail-wrap"><div ref={castRail.rail} className="detail-cast-rail">{[...item.People!].sort((a, b) => Number(b.Type === 'Director') - Number(a.Type === 'Director')).map((person, index) => <div className="detail-person" key={`${person.Name}-${index}`}><div className="detail-person-avatar">{person.Name.trim().charAt(0)}</div><div className="detail-person-name">{person.Name}</div><div className="detail-person-role">{personRole(person)}</div></div>)}</div><button className="detail-cast-arrow is-left" aria-label="上一组演职员" disabled={!castRail.left} aria-hidden={!castRail.left} tabIndex={castRail.left ? 0 : -1} onClick={() => castRail.rail.current?.scrollBy({ left: -(castRail.rail.current.clientWidth * .75), behavior: 'smooth' })}><Icon name="chevronLeft" size={20} /></button><button className="detail-cast-arrow is-right" aria-label="下一组演职员" disabled={!castRail.right} aria-hidden={!castRail.right} tabIndex={castRail.right ? 0 : -1} onClick={() => castRail.rail.current?.scrollBy({ left: castRail.rail.current.clientWidth * .75, behavior: 'smooth' })}><Icon name="chevronRight" size={20} /></button></div></div>}
+        {hasSimilar && <div className="detail-similar-section"><h2>相似推荐</h2><div className="detail-similar-rail-wrap"><div ref={similarRail.rail} className="detail-similar-rail">{similar.map(movie => <DetailSimilarCard key={movie.Id} item={movie} onOpen={() => navigate({ page: 'detail', id: movie.Id })} />)}</div><button className="detail-similar-arrow is-left" aria-label="上一组相似影片" disabled={!similarRail.left} aria-hidden={!similarRail.left} tabIndex={similarRail.left ? 0 : -1} onClick={() => similarRail.rail.current?.scrollBy({ left: -(similarRail.rail.current.clientWidth * .75), behavior: 'smooth' })}><Icon name="chevronLeft" size={20} /></button><button className="detail-similar-arrow is-right" aria-label="下一组相似影片" disabled={!similarRail.right} aria-hidden={!similarRail.right} tabIndex={similarRail.right ? 0 : -1} onClick={() => similarRail.rail.current?.scrollBy({ left: similarRail.rail.current.clientWidth * .75, behavior: 'smooth' })}><Icon name="chevronRight" size={20} /></button></div></div>}
       </div>
     </div>
   </section>;
 
-  const mediaPage = <MediaInformation key="media" item={playable ?? item} series={series ? item : undefined} selection={effectiveSelection} active={page === labels.length - 1} />;
-  return <StageDeck labels={labels} page={page} onPage={setPage}>{series ? [overviewPage, episodePage, peoplePage, mediaPage] : [overviewPage, peoplePage, mediaPage]}</StageDeck>;
+  const mediaPage = <MediaInformation key="media" item={playable ?? item} series={series ? item : undefined} selection={effectiveSelection} active={activeDeckKey === 'media'} />;
+  const pageMap = { overview: overviewPage, episodes: episodePage, people: peoplePage, media: mediaPage };
+  return <StageDeck labels={labels} page={activePage} onPage={setPage}>{deckKeys.map(key => pageMap[key])}</StageDeck>;
 }
 
 export default DetailPage;
