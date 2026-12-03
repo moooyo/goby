@@ -170,7 +170,7 @@ func (s *Server) serveGeneratedWindowResourceAdmission(w http.ResponseWriter, r 
 	policyDelivered = s.serveGeneratedWindowDirectArtifact(w, r, work, session, graphID, binding, pin, resource == "Audio")
 }
 
-func (s *Server) serveGeneratedWindowDirectArtifact(w http.ResponseWriter, r *http.Request, work context.Context, session *hlsSession, graphID string, binding hlsGeneratedWindowBinding, pin *transcode.ReadHandle, audioOnly bool) bool {
+func (s *Server) serveGeneratedWindowDirectArtifact(w http.ResponseWriter, r *http.Request, work context.Context, session *hlsSession, graphID string, binding hlsGeneratedWindowBinding, pin hlsArtifactReader, audioOnly bool) bool {
 	info, err := s.hls.verifyGeneratedWindowDirectPin(work, session, graphID, binding, pin)
 	if err != nil {
 		s.hlsError(w, r, err)

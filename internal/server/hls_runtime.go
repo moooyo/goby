@@ -158,6 +158,7 @@ type hlsRuntime struct {
 	slots                    chan struct{}
 	keyframes                *hlsKeyframeCache
 	windowSourceCache        *hlsGeneratedWindowSourceCache
+	windowSharedCache        *hlsGeneratedWindowSharedCache
 	windowMetrics            hlsGeneratedWindowMetrics
 	generatedWindowsEnabled  bool
 }
@@ -212,6 +213,7 @@ func newHLSRuntime(ctx context.Context, server *Server) (*hlsRuntime, error) {
 		byKey: make(map[hlsKey]*hlsSession), byScope: make(map[transcode.Scope]map[string]*hlsSession),
 		done: make(chan struct{}), probes: make(chan struct{}, 2), slots: make(chan struct{}, 32),
 		keyframes: newHLSKeyframeCache(), windowSourceCache: newHLSGeneratedWindowSourceCache(),
+		windowSharedCache:       newHLSGeneratedWindowSharedCache(managerOptions.Root, managerOptions.MaxBytes),
 		generatedWindowsEnabled: server.cfg.Transcoding.GeneratedHLSWindows}
 	runtime.verify = server.authorizeHLS
 	runtime.verifyCached = server.authorizeHLSCached
@@ -1132,6 +1134,7 @@ func (h *hlsRuntime) Close(ctx context.Context) error {
 			h.closeErr = h.manager.Close(context.Background())
 			h.requests.Wait()
 			h.workers.Wait()
+			h.windowSharedCache.close(context.Background())
 			close(h.done)
 		}()
 	})

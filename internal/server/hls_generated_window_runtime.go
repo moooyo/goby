@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -39,6 +40,7 @@ type hlsGeneratedWindowGraph struct {
 // source certificate and the private worker's outer source fence are separate.
 type hlsGeneratedWindowBinding struct {
 	producer           hlsProducer
+	sharedKey          string
 	plan               transcode.Plan
 	closure            transcode.GeneratedWindowClosure
 	artifactName       string
@@ -408,7 +410,7 @@ func (h *hlsRuntime) generatedWindowBindingLocked(session *hlsSession, id, name 
 		return hlsGeneratedWindowBinding{}, false
 	}
 	for _, binding := range graph.slots {
-		if binding.producer.id != id || binding.producer.first != hlsGeneratedWindowProducer || h.producerReleased(binding.producer) {
+		if binding.producer.id != id || binding.producer.first != hlsGeneratedWindowProducer || (binding.sharedKey == "" && h.producerReleased(binding.producer)) {
 			continue
 		}
 		count, valid := hlsGeneratedWindowVariantCount(binding.plan)
@@ -435,6 +437,50 @@ func (h *hlsRuntime) generatedWindowBindingLocked(session *hlsSession, id, name 
 		}
 	}
 	return hlsGeneratedWindowBinding{}, false
+}
+
+func (h *hlsRuntime) generatedWindowSharedKeyFor(session *hlsSession, sourceIdentity string, plan transcode.Plan) (hlsGeneratedWindowSharedKey, string, bool) {
+	if h == nil || h.windowSharedCache == nil || session == nil {
+		return hlsGeneratedWindowSharedKey{}, "", false
+	}
+	ffmpeg := ""
+	if h.server != nil {
+		ffmpeg = h.server.cfg.FFmpegPath
+	}
+	return hlsGeneratedWindowSharedKeyFor(
+		session.key.scope.ItemID,
+		session.key.scope.SourceID,
+		session.key.stamp,
+		sourceIdentity,
+		plan,
+		ffmpeg,
+	)
+}
+
+func (h *hlsRuntime) publishGeneratedWindowSharedSlot(scope transcode.Scope, key hlsGeneratedWindowSharedKey, keyHex, jobID string, binding hlsGeneratedWindowBinding) {
+	if h == nil || h.windowSharedCache == nil || keyHex == "" || jobID == "" {
+		return
+	}
+	srcJobDir := ""
+	if h.server != nil && h.server.activeTranscodingTempPath != "" {
+		srcJobDir = filepath.Join(h.server.activeTranscodingTempPath, jobID)
+	}
+	_, _ = h.windowSharedCache.publish(key, keyHex, binding, srcJobDir, func(name string) (*transcode.ReadHandle, error) {
+		return h.manager.TryOpen(scope, jobID, name)
+	})
+}
+
+func (h *hlsRuntime) openGeneratedWindowBindingArtifact(ctx context.Context, session *hlsSession, selected hlsGeneratedWindowBinding) (hlsArtifactReader, error) {
+	if selected.sharedKey != "" {
+		if h == nil || h.windowSharedCache == nil {
+			return nil, transcode.ErrOutputUnavailable
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return h.windowSharedCache.open(selected.sharedKey, selected.artifactName, selected.artifactIdentity)
+	}
+	return h.generatedWindowExactArtifact(ctx, session, selected.producer.id, selected.artifactName)
 }
 
 func (h *hlsRuntime) generatedWindowExactArtifact(ctx context.Context, session *hlsSession, id, name string) (*transcode.ReadHandle, error) {

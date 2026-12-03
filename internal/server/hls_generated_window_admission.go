@@ -360,6 +360,7 @@ func (h *hlsRuntime) runGeneratedGraphPreparation(session *hlsSession, pending *
 	}()
 	var binding hlsGeneratedWindowBinding
 	var record transcode.Record
+	usedShared := false
 	err := pending.ctx.Err()
 	if acquired && err == nil {
 		var plan transcode.Plan
@@ -368,9 +369,36 @@ func (h *hlsRuntime) runGeneratedGraphPreparation(session *hlsSession, pending *
 			session.mu.Lock()
 			pending.anchorTicks, pending.anchorEndTicks = plan.StartTicks, plan.HLS.Window.EndTicks
 			session.mu.Unlock()
-			started := time.Now()
-			record, binding, err = h.closedGeneratedWindow(pending.ctx, session, graph, input, graph.endpoint, plan, sourceInfo)
-			h.windowMetrics.recordSlotProduce(time.Since(started), err)
+			sharedKey, sharedHex, shareable := h.generatedWindowSharedKeyFor(session, graph.endpoint.SourceIdentity, plan)
+			var sharedEntry *hlsGeneratedWindowSharedEntry
+			var sharedFlight *hlsGeneratedWindowSharedInflight
+			var coalesced bool
+			if shareable {
+				sharedEntry, sharedFlight, coalesced, err = h.windowSharedCache.acquireOrWait(pending.ctx, session.ctx, sharedKey)
+				if err == nil && sharedEntry != nil {
+					if verifyErr := transcode.ValidateGeneratedMP4SourceEndpointIdentity(input, graph.endpoint); verifyErr != nil {
+						err = verifyErr
+					} else {
+						binding = sharedEntry.adaptBinding(plan)
+						usedShared = true
+						h.windowMetrics.sharedSlotHits.Add(1)
+						if coalesced {
+							h.windowMetrics.sharedInflightCoalesced.Add(1)
+						}
+					}
+				}
+			}
+			if err == nil && !usedShared {
+				func() {
+					defer h.windowSharedCache.finishInflight(sharedKey, sharedFlight)
+					started := time.Now()
+					record, binding, err = h.closedGeneratedWindow(pending.ctx, session, graph, input, graph.endpoint, plan, sourceInfo)
+					h.windowMetrics.recordSlotProduce(time.Since(started), err)
+					if err == nil && shareable && record.ID != "" {
+						h.publishGeneratedWindowSharedSlot(session.key.scope, sharedKey, sharedHex, record.ID, binding)
+					}
+				}()
+			}
 		}
 	}
 	session.mu.Lock()
@@ -384,28 +412,36 @@ func (h *hlsRuntime) runGeneratedGraphPreparation(session *hlsSession, pending *
 	}
 	fallback := current && generatedWindowUnsupported(err)
 	cleanupHandled := false
-	if current && err == nil && (graph == nil || session.windowGraph != nil || record.ID == "") {
+	if current && err == nil && (graph == nil || session.windowGraph != nil || (!usedShared && record.ID == "")) {
 		err = transcode.ErrJobNotFound
 	}
 	if current && err == nil {
 		err = graph.rememberBinding(session.id, binding)
 	}
 	if current && err == nil && graph != nil && session.windowGraph == nil {
-		producer, ownershipErr := h.ownProducer(session.key.scope, record.ID, hlsGeneratedWindowProducer, hlsGeneratedWindowProducer)
-		if ownershipErr != nil {
-			err = ownershipErr
-		} else if producer.ownership.production {
-			h.releaseProducer(session.key.scope, producer)
-			cleanupHandled = true
-			err = transcode.ErrOutputUnavailable
-		} else {
-			binding.producer = producer
+		if usedShared {
 			graph.slots[planNumber(binding.plan)] = binding
-			session.producers = append(session.producers, producer)
 			session.windowGraph = graph
 			attached = true
 			session.accessed = time.Now()
 			h.windowMetrics.graphsPrepared.Add(1)
+		} else {
+			producer, ownershipErr := h.ownProducer(session.key.scope, record.ID, hlsGeneratedWindowProducer, hlsGeneratedWindowProducer)
+			if ownershipErr != nil {
+				err = ownershipErr
+			} else if producer.ownership.production {
+				h.releaseProducer(session.key.scope, producer)
+				cleanupHandled = true
+				err = transcode.ErrOutputUnavailable
+			} else {
+				binding.producer = producer
+				graph.slots[planNumber(binding.plan)] = binding
+				session.producers = append(session.producers, producer)
+				session.windowGraph = graph
+				attached = true
+				session.accessed = time.Now()
+				h.windowMetrics.graphsPrepared.Add(1)
+			}
 		}
 	}
 	if (err != nil || fallback) && record.ID != "" && !cleanupHandled {
