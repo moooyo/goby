@@ -283,3 +283,207 @@ func (s *Store) openPlaybackMediaAuthorization(ctx context.Context, principal id
 	authorized.Source = source
 	return file, authorized, nil
 }
+
+// openPublicMediaSourcePipelined applies the same warm-root phase separation as
+// openPlaybackMediaAuthorization to ordinary OpenMediaFor and foreground source
+// revalidation: DB authorization and post-open publication run outside the
+// source-open IO governor when a warm approved root anchor is available, while
+// cold roots retain the existing conservative admission path.
+func (s *Store) openPublicMediaSourcePipelined(ctx context.Context, itemID string, read func(context.Context) (indexedMediaSource, error)) (*os.File, MediaFile, error) {
+	worker, finish, err := s.beginMediaSourceLifetime(ctx)
+	if err != nil {
+		return nil, MediaFile{}, err
+	}
+	var ioRelease, handoffRelease func()
+	var root mediaSourceRootKey
+	var domain string
+	var warm *warmMediaSourceRoot
+	var metadataReservation *sourceMetadataReservation
+	var cleanupError error
+	var cleanupErrorMu sync.Mutex
+	var handedAt time.Time
+	cleanup := func(file *os.File) {
+		if file == nil && warm == nil && ioRelease == nil {
+			return
+		}
+		if ioRelease == nil {
+			waited := time.Now()
+			release, err := mediaSourceAdmission.acquireCleanupRoot(root, domain)
+			mediaSourceAdmissionMeasurement.cleanupWaitNS.Add(uint64(time.Since(waited)))
+			if err != nil {
+				panic("source cleanup admission invariant failed")
+			}
+			ioRelease = measureMediaSourceIOOwner(release)
+		}
+		closedAt := time.Now()
+		if file != nil {
+			_ = file.Close()
+		}
+		if warm != nil {
+			warmErr := closeSourceMetadataWarm(worker, metadataReservation, warm)
+			cleanupErrorMu.Lock()
+			cleanupError = errors.Join(cleanupError, warmErr)
+			cleanupErrorMu.Unlock()
+			warm = nil
+		}
+		ioRelease()
+		ioRelease = nil
+		mediaSourceAdmissionMeasurement.cleanupHeldNS.Add(uint64(time.Since(closedAt)))
+	}
+	file, source, err := runOwnedMediaSourceHandoff(worker, func() {
+		cleanup(nil)
+		metadataReservation.finishUnused()
+		if !handedAt.IsZero() {
+			mediaSourceAdmissionMeasurement.ackNS.Add(uint64(time.Since(handedAt)))
+		}
+		if handoffRelease != nil {
+			handoffRelease()
+		}
+		finish()
+	}, func() (*os.File, MediaFile, error) {
+		var err error
+		worker, metadataReservation, err = s.reserveSourceMetadata(worker)
+		if err != nil {
+			return nil, MediaFile{}, err
+		}
+		var opened *os.File
+		returned := false
+		defer func() {
+			if !returned && opened != nil {
+				cleanup(opened)
+			}
+		}()
+		failureGuard := func(ctx context.Context) error {
+			_, err := read(ctx)
+			return err
+		}
+		failedAdmission := func(cause error) (*os.File, MediaFile, error) {
+			return nil, MediaFile{}, mediaSourceAdmissionFailure(worker, false, cause, []func(context.Context) error{failureGuard})
+		}
+		hint, err := s.prepareMediaSourceRoot(worker, false, func(ctx context.Context) (mediaSourceRootHint, error) { return s.readMediaSourceRootHint(ctx, itemID) })
+		if err != nil {
+			return failedAdmission(err)
+		}
+		root, domain, err = s.mediaSourceRootLane(hint)
+		if err != nil {
+			return failedAdmission(err)
+		}
+		metadataRoutes, err := s.sourceMetadataRoutes(hint)
+		if err != nil {
+			return failedAdmission(err)
+		}
+		metadataReservation.setRoutes(metadataRoutes)
+		worker = mediaSourceAuthorizationContext(worker, root, domain, false)
+		waited := time.Now()
+		releaseHandoff, err := mediaSourceHandoffAdmission.acquireRoot(worker, false, root, domain)
+		mediaSourceAdmissionMeasurement.handoffWaitNS.Add(uint64(time.Since(waited)))
+		if err != nil {
+			return failedAdmission(err)
+		}
+		heldAt := time.Now()
+		handoffRelease = func() {
+			releaseHandoff()
+			mediaSourceAdmissionMeasurement.handoffHeldNS.Add(uint64(time.Since(heldAt)))
+		}
+		warm, err = s.borrowWarmMediaSourceRoot(hint.root)
+		if err != nil {
+			return failedAdmission(err)
+		}
+		var snapshot indexedMediaSource
+		if warm == nil {
+			mediaSourceAdmissionMeasurement.cold.Add(1)
+			queuedAt := time.Now()
+			release, err := mediaSourceAdmission.acquireRoot(worker, false, root, domain)
+			mediaSourceAdmissionMeasurement.ioQueueNS.Add(uint64(time.Since(queuedAt)))
+			if err != nil {
+				return failedAdmission(err)
+			}
+			ioRelease = measureMediaSourceIOOwner(release)
+			snapshot, err = read(worker)
+		} else {
+			mediaSourceAdmissionMeasurement.warm.Add(1)
+			snapshot, err = read(worker)
+			if err == nil {
+				var dummy PlaybackMediaAuthorization
+				release, refresh, acquireErr := acquirePlaybackMediaInitialIO(worker, mediaSourceAdmission, root, domain, &snapshot, &dummy, nil)
+				if acquireErr != nil {
+					if refresh {
+						return failedAdmission(acquireErr)
+					}
+					return nil, MediaFile{}, acquireErr
+				}
+				if !refresh {
+					ioRelease = measureMediaSourceIOOwner(release)
+				} else {
+					measureMediaSourceIOOwner(release)()
+					mediaSourceAdmissionMeasurement.releasedQueueGrants.Add(1)
+					mediaSourceAdmissionMeasurement.reauthorizations.Add(1)
+					snapshot, err = read(worker)
+					if err == nil {
+						release, granted, tryErr := mediaSourceAdmission.tryAcquireRoot(worker, false, root, domain)
+						if tryErr != nil {
+							return nil, MediaFile{}, tryErr
+						}
+						if granted {
+							ioRelease = measureMediaSourceIOOwner(release)
+							mediaSourceAdmissionMeasurement.retryGrants.Add(1)
+						} else {
+							mediaSourceAdmissionMeasurement.misses.Add(1)
+						}
+					}
+				}
+			}
+			if err == nil && ioRelease == nil {
+				snapshot = indexedMediaSource{}
+				queuedAt := time.Now()
+				release, waitErr := mediaSourceAdmission.acquireRoot(worker, false, root, domain)
+				mediaSourceAdmissionMeasurement.ioQueueNS.Add(uint64(time.Since(queuedAt)))
+				if waitErr != nil {
+					return failedAdmission(waitErr)
+				}
+				ioRelease = measureMediaSourceIOOwner(release)
+				mediaSourceAdmissionMeasurement.queued.Add(1)
+				mediaSourceAdmissionMeasurement.heldRefreshGrants.Add(1)
+				mediaSourceAdmissionMeasurement.reauthorizations.Add(1)
+				snapshot, err = read(worker)
+			}
+		}
+		if err != nil {
+			return nil, MediaFile{}, err
+		}
+		if snapshot.root != hint.root {
+			return nil, MediaFile{}, fmt.Errorf("%w: %w: source root changed while queued", ErrUnavailable, ErrSourceChanged)
+		}
+		if snapshot.rootBindingRevision != hint.bindingRevision {
+			return nil, MediaFile{}, fmt.Errorf("%w: %w: source binding changed while queued", ErrUnavailable, ErrSourceChanged)
+		}
+		if warm == nil {
+			worker = context.WithValue(worker, mediaSourceRootContextKey{}, hint)
+			opened, err = s.openPublicMediaSource(worker, snapshot)
+		} else {
+			opened, err = warm.openMediaSourceAndRelease(worker, snapshot)
+			if err == nil {
+				warm.release()
+				warm = nil
+				ioRelease()
+				ioRelease = nil
+				publishedAt := time.Now()
+				err = s.checkOpenedMediaPublication(worker, snapshot)
+				mediaSourceAdmissionMeasurement.publicationNS.Add(uint64(time.Since(publishedAt)))
+			}
+		}
+		if err != nil {
+			return nil, MediaFile{}, err
+		}
+		handedAt = time.Now()
+		returned = true
+		return opened, snapshot.mediaFile, nil
+	}, cleanup)
+	if err != nil {
+		cleanupErrorMu.Lock()
+		observedCleanupError := cleanupError
+		cleanupErrorMu.Unlock()
+		return nil, MediaFile{}, errors.Join(err, observedCleanupError)
+	}
+	return file, source, nil
+}

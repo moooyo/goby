@@ -79,6 +79,9 @@ func (s *Server) retireReplacedMediaSource(ctx context.Context, itemID, sourceID
 	var sessions []*hlsSession
 	var manager hlsJobs
 	if s.hls != nil {
+		if s.hls.keyframes != nil {
+			s.hls.keyframes.retireSource(itemID, sourceID)
+		}
 		s.hls.mu.Lock()
 		manager = s.hls.manager
 		for _, session := range s.hls.sessions {

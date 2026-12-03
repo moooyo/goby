@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/library"
+	"github.com/moooyo/goby/internal/media"
 )
 
 // Single-item and playback responses resolve detected evidence against actual
@@ -17,7 +18,7 @@ func (s *Server) resolveItemAnalysisIntro(ctx context.Context, subject library.S
 	if item.Intro != nil && item.Intro.Provenance == "Detected" {
 		item.Intro = nil
 	}
-	if item.AnalysisSourceRevision == "" || (sourceID == "" && item.AnalysisProjectionChecked && !item.HasDetectedIntro) {
+	if item.AnalysisSourceRevision == "" || ((sourceID == "" || sourceID == media.SourceID(item.ID)) && item.AnalysisProjectionChecked && !item.HasDetectedIntro) {
 		return
 	}
 	bounded, cancel := context.WithTimeout(ctx, 5*time.Second)

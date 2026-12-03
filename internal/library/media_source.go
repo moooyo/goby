@@ -150,21 +150,8 @@ func (s *Store) OpenMediaFor(ctx context.Context, subject Subject, itemID, media
 	if s == nil || s.pool == nil {
 		return nil, MediaFile{}, ErrUnavailable
 	}
-	return s.runPreparedMediaSourceWorker(ctx, false, func(ctx context.Context) (mediaSourceRootHint, error) {
-		return s.readMediaSourceRootHint(ctx, itemID)
-	}, func(ctx context.Context) (*os.File, MediaFile, error) {
-		snapshot, err := s.readMediaSourceFor(ctx, subject, itemID, mediaSourceID)
-		if err != nil {
-			return nil, MediaFile{}, err
-		}
-		file, err := s.openPublicMediaSource(ctx, snapshot)
-		if err != nil {
-			return nil, MediaFile{}, err
-		}
-		return file, snapshot.mediaFile, nil
-	}, func(ctx context.Context) error {
-		_, err := s.readMediaSourceFor(ctx, subject, itemID, mediaSourceID)
-		return err
+	return s.openPublicMediaSourcePipelined(ctx, itemID, func(ctx context.Context) (indexedMediaSource, error) {
+		return s.readMediaSourceFor(ctx, subject, itemID, mediaSourceID)
 	})
 }
 
@@ -210,16 +197,20 @@ func readIndexedMediaSource(ctx context.Context, tx pgx.Tx, access libraryAccess
 	var snapshot indexedMediaSource
 	var modified *time.Time
 	var analysisSourceRevision string
+	var hasDetectedIntro, hasDetectedCredits bool
 	item, err := scanItem(tx.QueryRow(ctx, "SELECT "+access.itemColumnsSQL()+`,
 		i.relative_path, i.file_identity, i.file_size, i.modified_at,
 		r.id, r.library_id, r.path, r.allowed_path, r.relative_path, r.binding_revision,
-		CASE WHEN i.type IN ('Movie','Episode') THEN `+introSourceRevisionSQL+` ELSE '' END
+		CASE WHEN i.type IN ('Movie','Episode') THEN `+introSourceRevisionSQL+` ELSE '' END,
+		CASE WHEN i.type='Episode' THEN EXISTS(SELECT 1 FROM analysis_detections ad WHERE ad.item_id=i.id AND ad.auto_published) ELSE false END,
+		CASE WHEN i.type IN ('Movie','Episode') THEN EXISTS(SELECT 1 FROM analysis_credits_detections acd WHERE acd.item_id=i.id AND acd.auto_published) ELSE false END
 		FROM items i JOIN library_roots r ON r.id = i.root_id AND r.library_id = i.library_id
 		WHERE i.id = $1 AND NOT i.is_folder AND i.media IS NOT NULL
 		AND i.type IN ('Movie', 'Episode', 'Video', 'Audio')
 		AND ($2::boolean OR i.library_id = ANY($3::text[])) AND `+access.directSQL("i"), itemID, access.all, access.folders),
 		&snapshot.relativePath, &snapshot.identity, &snapshot.mediaFile.Size, &modified,
-		&snapshot.root.id, &snapshot.root.libraryID, &snapshot.root.path, &snapshot.root.allowedPath, &snapshot.root.relativePath, &snapshot.rootBindingRevision, &analysisSourceRevision)
+		&snapshot.root.id, &snapshot.root.libraryID, &snapshot.root.path, &snapshot.root.allowedPath, &snapshot.root.relativePath, &snapshot.rootBindingRevision,
+		&analysisSourceRevision, &hasDetectedIntro, &hasDetectedCredits)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return indexedMediaSource{}, ErrNotFound
 	}
@@ -227,6 +218,9 @@ func readIndexedMediaSource(ctx context.Context, tx pgx.Tx, access libraryAccess
 		return indexedMediaSource{}, fmt.Errorf("%w: read media source: %w", ErrUnavailable, err)
 	}
 	item.AnalysisSourceRevision = analysisSourceRevision
+	item.AnalysisProjectionChecked = analysisSourceRevision != ""
+	item.HasDetectedIntro = hasDetectedIntro
+	item.HasDetectedCredits = hasDetectedCredits
 	snapshot.mediaFile.Item = item
 	return completeIndexedMediaSource(ctx, tx, access, snapshot, sourceID, modified, true)
 }

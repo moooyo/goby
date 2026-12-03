@@ -153,6 +153,7 @@ type hlsRuntime struct {
 	closeErr                 error
 	probes                   chan struct{}
 	slots                    chan struct{}
+	keyframes                *hlsKeyframeCache
 	// Enabled after the closed-window HTTP/client acceptance matrix passes.
 	generatedWindowsEnabled bool
 }
@@ -205,7 +206,8 @@ func newHLSRuntime(ctx context.Context, server *Server) (*hlsRuntime, error) {
 	lifetime, cancel := context.WithCancel(context.Background())
 	runtime = &hlsRuntime{server: server, manager: manager, ctx: lifetime, cancel: cancel, sessions: make(map[string]*hlsSession),
 		byKey: make(map[hlsKey]*hlsSession), byScope: make(map[transcode.Scope]map[string]*hlsSession),
-		done: make(chan struct{}), probes: make(chan struct{}, 2), slots: make(chan struct{}, 32)}
+		done: make(chan struct{}), probes: make(chan struct{}, 2), slots: make(chan struct{}, 32),
+		keyframes: newHLSKeyframeCache()}
 	runtime.verify = server.authorizeHLS
 	runtime.workers.Add(1)
 	go runtime.maintain()
@@ -641,12 +643,23 @@ func (h *hlsRuntime) timeline(ctx context.Context, session *hlsSession, input *o
 		plan := session.key.plan
 		copiedVideo := plan.VideoCodec == "copy"
 		if copiedVideo {
-			select {
-			case h.probes <- struct{}{}:
-				keys, err = transcode.Keyframes(workCtx, h.server.cfg.FFprobePath, input, plan.VideoStreamIndex, plan.DurationTicks)
-				<-h.probes
-			case <-workCtx.Done():
-				err = workCtx.Err()
+			probeKeyframes := func(probeCtx context.Context) ([]int64, error) {
+				select {
+				case h.probes <- struct{}{}:
+					defer func() { <-h.probes }()
+					return transcode.Keyframes(probeCtx, h.server.cfg.FFprobePath, input, plan.VideoStreamIndex, plan.DurationTicks)
+				case <-probeCtx.Done():
+					return nil, probeCtx.Err()
+				}
+			}
+			if h.keyframes != nil {
+				if cacheKey, ok := hlsKeyframeCacheKeyFor(session, h.server.cfg.FFprobePath); ok {
+					keys, err = h.keyframes.getOrProbe(workCtx, h.ctx, cacheKey, probeKeyframes)
+				} else {
+					keys, err = probeKeyframes(workCtx)
+				}
+			} else {
+				keys, err = probeKeyframes(workCtx)
 			}
 		}
 		var timeline transcode.Timeline

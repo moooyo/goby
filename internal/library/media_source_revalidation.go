@@ -37,6 +37,11 @@ func (s *Store) revalidateMediaSourceFor(ctx context.Context, subject Subject, i
 	if s == nil || s.pool == nil {
 		return nil, MediaFile{}, ErrUnavailable
 	}
+	if !background {
+		return s.openPublicMediaSourcePipelined(ctx, itemID, func(ctx context.Context) (indexedMediaSource, error) {
+			return s.readMediaRevalidationFor(ctx, subject, itemID, sourceID, includeSubtitles)
+		})
+	}
 	return s.runPreparedMediaSourceWorker(ctx, background, func(ctx context.Context) (mediaSourceRootHint, error) {
 		return s.readMediaSourceRootHint(ctx, itemID)
 	}, func(ctx context.Context) (*os.File, MediaFile, error) {

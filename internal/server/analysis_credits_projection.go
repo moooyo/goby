@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/library"
+	"github.com/moooyo/goby/internal/media"
 )
 
 func (s *Server) resolveItemAnalysisCredits(ctx context.Context, subject library.Subject, item *library.Item, sourceID string) {
@@ -13,7 +14,7 @@ func (s *Server) resolveItemAnalysisCredits(ctx context.Context, subject library
 		return
 	}
 	item.DetectedCredits = nil
-	if item.Credits != nil || item.AnalysisSourceRevision == "" || (sourceID == "" && item.AnalysisProjectionChecked && !item.HasDetectedCredits) {
+	if item.Credits != nil || item.AnalysisSourceRevision == "" || ((sourceID == "" || sourceID == media.SourceID(item.ID)) && item.AnalysisProjectionChecked && !item.HasDetectedCredits) {
 		return
 	}
 	bounded, cancel := context.WithTimeout(ctx, 5*time.Second)

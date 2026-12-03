@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/moooyo/goby/internal/identity"
@@ -194,7 +195,9 @@ func (s *Server) playbackInfo(w http.ResponseWriter, r *http.Request) {
 		s.playbackError(w, r, err)
 		return
 	}
-	defer file.Close()
+	// Negotiation only needs the physical readability proof and indexed metadata;
+	// close the descriptor immediately instead of holding it across DB/hardware work.
+	_ = file.Close()
 	request.MediaSourceID = source.SourceID
 	if err := s.applyStaticPlaybackPreferences(ctx, r, principal, source, &request); err != nil {
 		s.playbackError(w, r, err)
@@ -307,8 +310,34 @@ func (s *Server) playbackInfo(w http.ResponseWriter, r *http.Request) {
 	if planning.NativeHLS3SPilot && recoveryOptIn && !principal.IsApplicationKey() {
 		conversion = s.hls.withNativeHLS3SPilot(session, conversion, hlsStartTicks, token)
 	}
-	s.resolvePlaybackAnalysisIntro(ctx, librarySubject(principal, principal.User.ID), &source)
-	s.resolveItemAnalysisCredits(ctx, librarySubject(principal, principal.User.ID), &source.Item, source.SourceID)
+	subject := librarySubject(principal, principal.User.ID)
+	needIntro := source.Item.Type == "Episode" && source.Item.AnalysisSourceRevision != "" &&
+		(!source.Item.AnalysisProjectionChecked || source.Item.HasDetectedIntro)
+	needCredits := (source.Item.Type == "Movie" || source.Item.Type == "Episode") && source.Item.Credits == nil &&
+		source.Item.AnalysisSourceRevision != "" && (!source.Item.AnalysisProjectionChecked || source.Item.HasDetectedCredits)
+	if needIntro && needCredits {
+		// Share one bounded budget and resolve intro and credits concurrently.
+		analysisCtx, cancelAnalysis := context.WithTimeout(ctx, 5*time.Second)
+		introItem := source.Item
+		creditsItem := source.Item
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			s.resolveItemAnalysisIntro(analysisCtx, subject, &introItem, source.SourceID)
+		}()
+		go func() {
+			defer wg.Done()
+			s.resolveItemAnalysisCredits(analysisCtx, subject, &creditsItem, source.SourceID)
+		}()
+		wg.Wait()
+		cancelAnalysis()
+		source.Item.Intro = introItem.Intro
+		source.Item.DetectedCredits = creditsItem.DetectedCredits
+	} else {
+		s.resolvePlaybackAnalysisIntro(ctx, subject, &source)
+		s.resolveItemAnalysisCredits(ctx, subject, &source.Item, source.SourceID)
+	}
 	dto := originalSourceDTO(source.Item, transcoding)
 	addSubtitleDeliveryCredentials(dto, source.Item.ID, token, formats, transcoding)
 	dto["SupportsDirectPlay"] = decision.DirectPlay
