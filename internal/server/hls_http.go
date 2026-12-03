@@ -111,57 +111,73 @@ func hlsStart(values map[string]string, fallback, duration int64) (int64, error)
 	return fallback, nil
 }
 
+func (s *Server) resolveExistingHLSSession(ctx context.Context, r *http.Request, values map[string]string) (*hlsSession, error) {
+	principal := r.Context().Value(principalKey).(identity.Principal)
+	if device := values["deviceid"]; !principal.IsApplicationKey() && device != "" && device != principal.Client.DeviceID {
+		return nil, library.ErrForbidden
+	}
+	id := values["gobyhlsid"]
+	if id == "" {
+		return nil, errHLSRequestInvalid
+	}
+	session, err := s.hls.find(id, principal, r.PathValue("Id"))
+	if err != nil {
+		return nil, err
+	}
+	if session.key.plan.OutputMode != "" {
+		return nil, library.ErrNotFound
+	}
+	if startup := hlsStartupID(ctx); startup != "" {
+		if err := session.checkStartupURL(startup, values); err != nil {
+			return nil, err
+		}
+	}
+	if values["gobyhlsproducerid"] != "" && (!transcode.GeneratedHLS(session.key.plan) || session.key.plan.SourceMode != "") {
+		return nil, errHLSRequestInvalid
+	}
+	if graphID := values["gobyhlswindowgraphid"]; graphID != "" &&
+		(!transcode.GeneratedHLS(session.key.plan) || session.key.plan.SourceMode != "" || graphID != session.id) {
+		return nil, errHLSRequestInvalid
+	}
+	if reference := values["playsessionid"]; reference != "" && reference != session.key.scope.PlaySessionID {
+		canonical, err := s.library.ResolvePlaybackReference(ctx, playbackOwner(principal), reference)
+		if err != nil {
+			return nil, err
+		}
+		if canonical != session.key.scope.PlaySessionID {
+			return nil, library.ErrNotFound
+		}
+	}
+	if values["mediasourceid"] != "" && values["mediasourceid"] != session.key.scope.SourceID {
+		return nil, library.ErrNotFound
+	}
+	// A/V settings identify an immutable producer. Subtitle presentation
+	// views are separate and may select any track in its bound rendition set.
+	if !hlsVideoEncodingMatches(session, values) {
+		return nil, errHLSRequestInvalid
+	}
+	for _, key := range []string{"audiocodec", "videobitrate", "audiobitrate", "width", "height", "maxwidth", "maxheight",
+		"audiostreamindex", "segmentlength", "allowvideostreamcopy", "allowaudiostreamcopy", "enableautostreamcopy",
+		"audiochannels", "maxaudiochannels", "transcodingmaxaudiochannels", "audiosamplerate", "framerate", "maxframerate",
+		"maxstreamingbitrate", "container", "segmentcontainer", "protocol", "copytimestamps", "minsegments", "breakonnonkeyframes", "manifestsubtitles", "maxmanifestsubtitles", "enableadaptivebitrate", "adaptivebitrate", "burnsubtitles", "burninsubtitles", "deinterlace", "deinterlacevideo", "tonemapping", "enabletonemapping"} {
+		if _, supplied := values[key]; supplied {
+			return nil, errHLSRequestInvalid
+		}
+	}
+	if _, err := hlsSubtitleRequestView(values, session); err != nil {
+		return nil, err
+	}
+	return session, nil
+}
+
 func (s *Server) resolveHLS(ctx context.Context, r *http.Request, values map[string]string) (*hlsSession, *hlsPlaybackSource, library.MediaFile, error) {
 	principal := r.Context().Value(principalKey).(identity.Principal)
 	if device := values["deviceid"]; !principal.IsApplicationKey() && device != "" && device != principal.Client.DeviceID {
 		return nil, nil, library.MediaFile{}, library.ErrForbidden
 	}
-	if id := values["gobyhlsid"]; id != "" {
-		session, err := s.hls.find(id, principal, r.PathValue("Id"))
+	if values["gobyhlsid"] != "" {
+		session, err := s.resolveExistingHLSSession(ctx, r, values)
 		if err != nil {
-			return nil, nil, library.MediaFile{}, err
-		}
-		if session.key.plan.OutputMode != "" {
-			return nil, nil, library.MediaFile{}, library.ErrNotFound
-		}
-		if id := hlsStartupID(ctx); id != "" {
-			if err := session.checkStartupURL(id, values); err != nil {
-				return nil, nil, library.MediaFile{}, err
-			}
-		}
-		if values["gobyhlsproducerid"] != "" && (!transcode.GeneratedHLS(session.key.plan) || session.key.plan.SourceMode != "") {
-			return nil, nil, library.MediaFile{}, errHLSRequestInvalid
-		}
-		if graphID := values["gobyhlswindowgraphid"]; graphID != "" &&
-			(!transcode.GeneratedHLS(session.key.plan) || session.key.plan.SourceMode != "" || graphID != session.id) {
-			return nil, nil, library.MediaFile{}, errHLSRequestInvalid
-		}
-		if reference := values["playsessionid"]; reference != "" && reference != session.key.scope.PlaySessionID {
-			canonical, err := s.library.ResolvePlaybackReference(ctx, playbackOwner(principal), reference)
-			if err != nil {
-				return nil, nil, library.MediaFile{}, err
-			}
-			if canonical != session.key.scope.PlaySessionID {
-				return nil, nil, library.MediaFile{}, library.ErrNotFound
-			}
-		}
-		if values["mediasourceid"] != "" && values["mediasourceid"] != session.key.scope.SourceID {
-			return nil, nil, library.MediaFile{}, library.ErrNotFound
-		}
-		// A/V settings identify an immutable producer. Subtitle presentation
-		// views are separate and may select any track in its bound rendition set.
-		if !hlsVideoEncodingMatches(session, values) {
-			return nil, nil, library.MediaFile{}, errHLSRequestInvalid
-		}
-		for _, key := range []string{"audiocodec", "videobitrate", "audiobitrate", "width", "height", "maxwidth", "maxheight",
-			"audiostreamindex", "segmentlength", "allowvideostreamcopy", "allowaudiostreamcopy", "enableautostreamcopy",
-			"audiochannels", "maxaudiochannels", "transcodingmaxaudiochannels", "audiosamplerate", "framerate", "maxframerate",
-			"maxstreamingbitrate", "container", "segmentcontainer", "protocol", "copytimestamps", "minsegments", "breakonnonkeyframes", "manifestsubtitles", "maxmanifestsubtitles", "enableadaptivebitrate", "adaptivebitrate", "burnsubtitles", "burninsubtitles", "deinterlace", "deinterlacevideo", "tonemapping", "enabletonemapping"} {
-			if _, supplied := values[key]; supplied {
-				return nil, nil, library.MediaFile{}, errHLSRequestInvalid
-			}
-		}
-		if _, err := hlsSubtitleRequestView(values, session); err != nil {
 			return nil, nil, library.MediaFile{}, err
 		}
 		loan, source, err := s.hls.authorizePlaybackSource(ctx, principal, session)
@@ -430,24 +446,52 @@ func (s *Server) hlsSegment(audioOnly bool) http.HandlerFunc {
 		}
 		values["gobyhlsid"] = r.PathValue("PlaylistId")
 		var failure diagnostics.PlaybackFailure
-		session, loan, source, err := s.resolveHLS(ctx, r, values)
-		if err != nil {
-			s.writeHLSError(w, r, err, "hls_segment_source", failure)
-			return
-		}
-		defer func() {
-			if loan != nil {
-				_ = loan.close()
+		principal := r.Context().Value(principalKey).(identity.Principal)
+		var session *hlsSession
+		var loan *hlsPlaybackSource
+		var source library.MediaFile
+		var handle *transcode.ReadHandle
+		cachedHit := false
+		if s.hls.verifyCached != nil {
+			resolved, resolveErr := s.resolveExistingHLSSession(ctx, r, values)
+			if resolveErr != nil {
+				s.writeHLSError(w, r, resolveErr, "hls_segment_source", failure)
+				return
 			}
-		}()
-		file := loan.file
-		ctx = loan.context(ctx)
+			if cachedHandle, hit := s.hls.tryCachedSegment(resolved, int(number)); hit {
+				cachedHit = true
+				session = resolved
+				handle = cachedHandle
+				defer handle.Close()
+				source, err = s.hls.verifyCached(ctx, principal, session.key.scope, session.key.stamp, session.key.plan, session.sourceFile)
+				if err != nil {
+					if permanentHLSError(err) {
+						s.retireHLSAuthorizationFailure(ctx, session)
+					}
+					s.writeHLSError(w, r, err, "hls_segment_source", failure)
+					return
+				}
+			}
+		}
+		if !cachedHit {
+			session, loan, source, err = s.resolveHLS(ctx, r, values)
+			if err != nil {
+				s.writeHLSError(w, r, err, "hls_segment_source", failure)
+				return
+			}
+			defer func() {
+				if loan != nil {
+					_ = loan.close()
+				}
+			}()
+			ctx = loan.context(ctx)
+		}
 		if (source.Item.Type == "Audio") != audioOnly {
 			s.hlsError(w, r, library.ErrNotFound)
 			return
 		}
 		if r.Method != http.MethodHead {
-			policyContext, release, policyErr := s.acquireMediaPolicy(ctx, r.Context().Value(principalKey).(identity.Principal), session.key.scope)
+			policyContext, release, policyErr := s.acquireMediaPolicy(ctx, principal, session.key.scope)
 			if policyErr != nil {
 				s.writeHLSError(w, r, policyErr, "hls_segment_policy", failure)
 				return
@@ -458,41 +502,55 @@ func (s *Server) hlsSegment(audioOnly bool) http.HandlerFunc {
 		work, cancel := context.WithTimeout(ctx, 45*time.Second)
 		stopSession := context.AfterFunc(session.ctx, cancel)
 		defer func() { stopSession(); cancel() }()
-		waitAccounting := r.Method == http.MethodGet && !audioOnly && !transcode.GeneratedHLS(session.key.plan)
-		var handle *transcode.ReadHandle
-		if r.Method == http.MethodHead {
-			handle, err = s.hls.segmentHeader(work, session, file, int(number))
-		} else {
-			segmentCtx := diagnostics.WithPlaybackFailureCapture(work, &failure)
-			if waitAccounting {
-				segmentCtx = transcode.WithCacheAccountingWait(segmentCtx)
-			}
-			handle, err = s.hls.segment(segmentCtx, session, file, int(number))
-		}
-		if err != nil {
-			if s.writeHLSAccountingResult(w, r, work, session, loan, err, "hls_segment_read") {
-				loan = nil
+		if cachedHit {
+			if session.ctx.Err() != nil || work.Err() != nil {
+				if r.Method != http.MethodHead {
+					s.failHLSMediaPolicy(work, session)
+				}
+				err = work.Err()
+				if err == nil {
+					err = transcode.ErrJobNotFound
+				}
+				s.writeHLSError(w, r, err, "hls_segment_read", failure)
 				return
 			}
-			if r.Method != http.MethodHead {
-				s.failHLSMediaPolicy(work, session)
+			s.hls.touchCachedSegment(session, int(number))
+		} else {
+			file := loan.file
+			waitAccounting := r.Method == http.MethodGet && !audioOnly && !transcode.GeneratedHLS(session.key.plan)
+			if r.Method == http.MethodHead {
+				handle, err = s.hls.segmentHeader(work, session, file, int(number))
+			} else {
+				segmentCtx := diagnostics.WithPlaybackFailureCapture(work, &failure)
+				if waitAccounting {
+					segmentCtx = transcode.WithCacheAccountingWait(segmentCtx)
+				}
+				handle, err = s.hls.segment(segmentCtx, session, file, int(number))
 			}
-			s.writeHLSError(w, r, err, "hls_segment_read", failure)
-			return
-		}
-		if handle != nil {
-			defer handle.Close()
-		}
-		principal := r.Context().Value(principalKey).(identity.Principal)
-		verified, _, err := s.authorizeHLS(work, principal, session.key.scope, session.key.stamp, session.key.plan)
-		if err != nil {
-			if permanentHLSError(err) {
-				s.hls.retire(session)
+			if err != nil {
+				if s.writeHLSAccountingResult(w, r, work, session, loan, err, "hls_segment_read") {
+					loan = nil
+					return
+				}
+				if r.Method != http.MethodHead {
+					s.failHLSMediaPolicy(work, session)
+				}
+				s.writeHLSError(w, r, err, "hls_segment_read", failure)
+				return
 			}
-			s.writeHLSError(w, r, err, "hls_segment_reauthorize", failure)
-			return
+			if handle != nil {
+				defer handle.Close()
+			}
+			verified, _, err := s.authorizeHLS(work, principal, session.key.scope, session.key.stamp, session.key.plan)
+			if err != nil {
+				if permanentHLSError(err) {
+					s.hls.retire(session)
+				}
+				s.writeHLSError(w, r, err, "hls_segment_reauthorize", failure)
+				return
+			}
+			_ = verified.Close()
 		}
-		_ = verified.Close()
 		if handle == nil {
 			w.Header().Set("Content-Type", "video/mp2t")
 			w.Header().Set("Cache-Control", "private, no-transform")

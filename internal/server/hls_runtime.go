@@ -91,6 +91,7 @@ type hlsSession struct {
 	id                       string
 	key                      hlsKey
 	principal                identity.Principal
+	sourceFile               library.MediaFile
 	output                   playback.Source
 	subtitleSource           playback.Source
 	subtitleView             playback.HLSSubtitleView
@@ -130,6 +131,7 @@ type hlsRuntime struct {
 	server                   *Server
 	manager                  hlsJobs
 	verify                   func(context.Context, identity.Principal, transcode.Scope, string, transcode.Plan) (*os.File, library.MediaFile, error)
+	verifyCached             func(context.Context, identity.Principal, transcode.Scope, string, transcode.Plan, library.MediaFile) (library.MediaFile, error)
 	ctx                      context.Context
 	cancel                   context.CancelFunc
 	mu                       sync.Mutex
@@ -212,6 +214,7 @@ func newHLSRuntime(ctx context.Context, server *Server) (*hlsRuntime, error) {
 		keyframes: newHLSKeyframeCache(), windowSourceCache: newHLSGeneratedWindowSourceCache(),
 		generatedWindowsEnabled: server.cfg.Transcoding.GeneratedHLSWindows}
 	runtime.verify = server.authorizeHLS
+	runtime.verifyCached = server.authorizeHLSCached
 	runtime.workers.Add(1)
 	go runtime.maintain()
 	return runtime, nil
@@ -347,7 +350,7 @@ func (h *hlsRuntime) registerWithPlaybackOwner(principal identity.Principal, sou
 		generatedWindows = enableThrottling[1]
 	}
 	ctx, cancel := context.WithCancel(h.ctx)
-	session := &hlsSession{id: hex.EncodeToString(random[:]), key: key, principal: principal, output: decision.OutputSource,
+	session := &hlsSession{id: hex.EncodeToString(random[:]), key: key, principal: principal, sourceFile: source, output: decision.OutputSource,
 		subtitleSource: playback.Source{ItemID: source.Item.ID, MediaSourceID: source.SourceID, ItemType: source.Item.Type, Info: playbackMediaInfo(source.Item)},
 		subtitleView:   decision.SubtitleView,
 		startHint:      start, accessed: time.Now(), presenceUpdated: time.Now(), lastAsked: -1, ctx: ctx, cancel: cancel,
@@ -587,6 +590,82 @@ func (s *Server) authorizeHLS(ctx context.Context, principal identity.Principal,
 		return nil, library.MediaFile{}, err
 	}
 	return file, source, nil
+}
+
+// authorizeHLSCached authorizes delivery of an already-cached HLS segment or
+// artifact using one catalog transaction and an Lstat identity check on the
+// warm root, without opening a retained source file descriptor.
+func (s *Server) authorizeHLSCached(ctx context.Context, principal identity.Principal, scope transcode.Scope, stamp string, plan transcode.Plan, hinted library.MediaFile) (resultSource library.MediaFile, resultErr error) {
+	owned := principal.SessionID == scope.AuthSessionID && principal.User.ID == scope.UserID && principal.ClientSessionID == scope.ApplicationClientID &&
+		principal.Client.DeviceID == scope.DeviceID && principal.IsApplicationKey() == scope.ApplicationKey
+	tagged := hlsStartupID(ctx) != ""
+	defer func() {
+		if owned && !tagged && permanentHLSError(resultErr) && !s.correlatedHLSPlaybackStopped(transcode.Spec{Scope: scope, Plan: plan}) {
+			s.cancelMediaPolicy(scope.AuthSessionID, scope.PlaySessionID)
+		}
+	}()
+	authorization, err := s.library.VerifyPlaybackMediaForChecked(ctx, principal, scope.PlaySessionID,
+		scope.ItemID, scope.SourceID, transcode.PlanHLSSubtitles(plan).Count > 0, hinted, func(current library.PlaybackMediaAuthorization) error {
+			return s.checkHLSPlaybackAuthorization(current, scope, plan, tagged)
+		})
+	if err != nil {
+		return library.MediaFile{}, err
+	}
+	fresh, source := authorization.Principal, authorization.Source
+	if !time.Now().Before(authorization.Play.ExpiresAt) {
+		return library.MediaFile{}, library.ErrNotFound
+	}
+	if stamp != "" && stamp != source.ETag {
+		return library.MediaFile{}, library.ErrNotFound
+	}
+	if !principalPlanBitrateAllowed(fresh, source, plan) {
+		return library.MediaFile{}, library.ErrForbidden
+	}
+	if plan.Subtitle.ExternalTag != "" {
+		if err := s.validatePlannedExternalSubtitle(ctx, fresh, scope, plan); err != nil {
+			return library.MediaFile{}, err
+		}
+	}
+	if err := s.authorizeHLSSubtitles(ctx, fresh, scope, source, plan); err != nil {
+		return library.MediaFile{}, err
+	}
+	return source, nil
+}
+
+// tryCachedSegment opens an already-materialized HLS segment from the local
+// transcode cache without touching the original media file or waiting on a
+// producer. Callers must authorize delivery before writing any response bytes.
+func (h *hlsRuntime) tryCachedSegment(session *hlsSession, number int) (*transcode.ReadHandle, bool) {
+	if h == nil || session == nil || h.manager == nil {
+		return nil, false
+	}
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if session.closed || session.timeline == nil || number < 0 || number >= len(session.timeline.Segments) {
+		return nil, false
+	}
+	name := "segment-" + paddedSegmentNumber(number) + ".ts"
+	for index := len(session.producers) - 1; index >= 0; index-- {
+		producer := session.producers[index]
+		if h.producerReleased(producer) || number < producer.first || number > producer.last {
+			continue
+		}
+		if handle, err := h.manager.TryOpen(session.key.scope, producer.id, name); err == nil {
+			return handle, true
+		}
+	}
+	return nil, false
+}
+
+func (h *hlsRuntime) touchCachedSegment(session *hlsSession, number int) {
+	if session == nil {
+		return
+	}
+	session.mu.Lock()
+	if !session.closed {
+		session.lastAsked, session.accessed = number, time.Now()
+	}
+	session.mu.Unlock()
 }
 
 // Application credentials use the server's execution limits without borrowing

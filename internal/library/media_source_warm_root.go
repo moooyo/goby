@@ -137,6 +137,66 @@ func (lease *warmMediaSourceRoot) openMediaSourceAndRelease(ctx context.Context,
 	})
 }
 
+// verifyMediaSourceAndRelease checks that the indexed regular file still exists
+// with its exact physical identity (device, inode, size, mtime, ctime) under the
+// warm root anchor via Lstat, without opening a file descriptor.
+func (lease *warmMediaSourceRoot) verifyMediaSourceAndRelease(ctx context.Context, snapshot indexedMediaSource) (resultErr error) {
+	if lease == nil || lease.store == nil {
+		return ErrUnavailable
+	}
+	defer func() { resultErr = errors.Join(resultErr, lease.releasePrimary(ctx)) }()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if snapshot.root != lease.root {
+		return fmt.Errorf("%w: %w: source does not match its warm media root", ErrUnavailable, ErrSourceChanged)
+	}
+	if err := validateMediaSource(snapshot); err != nil {
+		return err
+	}
+	s := lease.store
+	s.mu.Lock()
+	approved, err := lease.currentApprovedLocked()
+	if err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	opening := s.borrowRootAnchorLocked(approved)
+	s.rootOpens.Add(1)
+	s.mu.Unlock()
+	defer func() {
+		resultErr = errors.Join(resultErr, s.releasePrimaryRootAnchor(ctx, opening))
+		s.rootOpens.Done()
+	}()
+	openedAt := time.Now()
+	defer func() { mediaSourceAdmissionMeasurement.fileOpenNS.Add(uint64(time.Since(openedAt))) }()
+	root, err := openRegisteredRoot(approved, snapshot.root.relativePath)
+	if err != nil {
+		return fmt.Errorf("%w: media directory cannot be opened safely", ErrUnavailable)
+	}
+	defer func() { resultErr = errors.Join(resultErr, closeDirectoryPrimaryRoot(ctx, root)) }()
+	path := filepath.FromSlash(snapshot.relativePath)
+	parent, err := openRegisteredRoot(root, filepath.Dir(path))
+	if err != nil {
+		return fmt.Errorf("%w: media parent directory cannot be opened safely", ErrUnavailable)
+	}
+	defer func() { resultErr = errors.Join(resultErr, closeDirectoryPrimaryRoot(ctx, parent)) }()
+	info, err := parent.Lstat(filepath.Base(path))
+	if err != nil {
+		return fmt.Errorf("%w: indexed media metadata cannot be read", ErrUnavailable)
+	}
+	if !snapshot.matches(info) {
+		return fmt.Errorf("%w: %w; rescan required", ErrUnavailable, ErrSourceChanged)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, err := lease.currentApproved(); err != nil {
+		return err
+	}
+	return nil
+}
+
 func (lease *warmMediaSourceRoot) openMediaSourceFilesystem(ctx context.Context, snapshot indexedMediaSource) (resultFile *os.File, resultErr error) {
 	if snapshot.root != lease.root {
 		return nil, fmt.Errorf("%w: %w: source does not match its warm media root", ErrUnavailable, ErrSourceChanged)

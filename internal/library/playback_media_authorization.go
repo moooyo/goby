@@ -45,6 +45,73 @@ func (s *Store) AuthorizePlaybackMediaForChecked(ctx context.Context, principal 
 	return s.openPlaybackMediaAuthorization(ctx, principal, owner, playID, itemID, sourceID, includeSubtitles, check)
 }
 
+// VerifyPlaybackMediaForChecked performs one fresh catalog authorization read
+// and verifies the source file's physical identity on disk via Lstat without
+// opening a retained descriptor, spawning a handoff worker, or running a second
+// post-open publication query. Used for already-cached transcode artifacts that
+// never read the original source bytes. Falls back to the full cold-root open
+// when the warm root anchor is not yet published.
+func (s *Store) VerifyPlaybackMediaForChecked(ctx context.Context, principal identity.Principal, playID, itemID, sourceID string, includeSubtitles bool, hinted MediaFile, check func(PlaybackMediaAuthorization) error) (PlaybackMediaAuthorization, error) {
+	owner := playbackMediaOwner(principal)
+	if !validPlaybackMediaAuthority(principal, owner, playID, itemID, sourceID) {
+		return PlaybackMediaAuthorization{}, ErrInvalidInput
+	}
+	if s == nil || s.pool == nil || s.closing.Load() {
+		return PlaybackMediaAuthorization{}, ErrUnavailable
+	}
+	worker, finish, err := s.beginMediaSourceLifetime(ctx)
+	if err != nil {
+		return PlaybackMediaAuthorization{}, err
+	}
+	defer finish()
+	var root mediaSourceRootKey
+	var domain string
+	classified := false
+	if proof := hinted.primaryReadProof; proof != nil && proof.store == s {
+		if r, d, laneErr := s.mediaSourceRootLane(proof.hint); laneErr == nil {
+			root, domain, classified = r, d, true
+		}
+	}
+	if !classified {
+		hint, err := s.prepareMediaSourceRoot(worker, false, func(ctx context.Context) (mediaSourceRootHint, error) { return s.readMediaSourceRootHint(ctx, itemID) })
+		if err != nil {
+			return PlaybackMediaAuthorization{}, err
+		}
+		root, domain, err = s.mediaSourceRootLane(hint)
+		if err != nil {
+			return PlaybackMediaAuthorization{}, err
+		}
+	}
+	worker = mediaSourceAuthorizationContext(worker, root, domain, false)
+	snapshot, current, err := s.readPlaybackMediaAuthorization(worker, principal, owner, playID, itemID, sourceID, includeSubtitles)
+	if err != nil {
+		return PlaybackMediaAuthorization{}, err
+	}
+	current.Source = snapshot.mediaFile
+	if check != nil {
+		if err := check(current); err != nil {
+			return PlaybackMediaAuthorization{}, err
+		}
+	}
+	warm, err := s.borrowWarmMediaSourceRoot(snapshot.root)
+	if err != nil {
+		return PlaybackMediaAuthorization{}, err
+	}
+	if warm == nil {
+		// Cold root: use the full open path once to warm the root anchor safely.
+		file, authorized, err := s.openPlaybackMediaAuthorization(ctx, principal, owner, playID, itemID, sourceID, includeSubtitles, check)
+		if err != nil {
+			return PlaybackMediaAuthorization{}, err
+		}
+		_ = file.Close()
+		return authorized, nil
+	}
+	if err := warm.verifyMediaSourceAndRelease(worker, snapshot); err != nil {
+		return PlaybackMediaAuthorization{}, err
+	}
+	return current, nil
+}
+
 func validPlaybackMediaAuthority(principal identity.Principal, owner PlaybackOwner, playID, itemID, sourceID string) bool {
 	return validPlaybackOwner(owner) && strings.TrimSpace(playID) != "" && !strings.ContainsRune(playID, '\x00') &&
 		strings.TrimSpace(itemID) != "" && !strings.ContainsRune(itemID, '\x00') && !strings.ContainsRune(sourceID, '\x00') &&

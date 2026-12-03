@@ -200,7 +200,7 @@ func (trace *httpGetStopRemeasureTracer) wrap(next http.Handler) http.Handler {
 		if writer.status == http.StatusOK {
 			counts.successful.Add(1)
 			facts := observer.facts.Load()
-			if facts != nil && facts.playbackLocks.Load() >= 2 && facts.sourceReads.Load() >= 2 && facts.finalPlaybackReads.Load() >= 2 {
+			if facts != nil && facts.playbackLocks.Load() >= 1 && facts.sourceReads.Load() >= 1 && facts.finalPlaybackReads.Load() >= 1 {
 				counts.fresh.Add(1)
 			} else {
 				counts.invalid.Add(1)
@@ -525,10 +525,10 @@ func TestHTTPCachedHLSGetStopRemeasurePerformance(t *testing.T) {
 				record["get_source_admission"] = hlsProfileSourceAdmissionDelta(admissionBefore, hlsProfileSourceAdmissionCounters(app))
 				record["get_successful_fresh"] = authority.steady.fresh.Load()
 				if current.steady.requests.Load() != httpGetStopRemeasureRequests || current.steady.freshRequests.Load() != httpGetStopRemeasureRequests ||
-					current.steady.playbackReads.Load() < 2*httpGetStopRemeasureRequests || current.steady.sourceReads.Load() < 2*httpGetStopRemeasureRequests ||
-					current.steady.finalPlaybackReads.Load() < 2*httpGetStopRemeasureRequests || current.steady.entityProjections.Load() != 0 ||
+					current.steady.playbackReads.Load() < httpGetStopRemeasureRequests || current.steady.sourceReads.Load() < httpGetStopRemeasureRequests ||
+					current.steady.finalPlaybackReads.Load() < httpGetStopRemeasureRequests || current.steady.entityProjections.Load() != 0 ||
 					authority.steady.successful.Load() != httpGetStopRemeasureRequests || authority.steady.fresh.Load() != httpGetStopRemeasureRequests || authority.steady.invalid.Load() != 0 {
-					t.Fatal("a successful cached GET omitted one of its two fresh authority stages")
+					t.Fatal("a successful cached GET omitted its fresh authority stage")
 				}
 				app.hls.mu.Lock()
 				session := app.hls.sessions[graph.hlsID]

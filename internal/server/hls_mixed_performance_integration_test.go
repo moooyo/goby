@@ -556,7 +556,7 @@ func TestHTTPMixedScanCachedHLSPerformance(t *testing.T) {
 				if controller.result.err != nil || hlsMixedProfileProbeCount(t, countPath) != probeBefore {
 					t.Fatalf("mixed warm task failed or repeated ffprobe: error_type=%T probe_delta=%d", controller.result.err, hlsMixedProfileProbeCount(t, countPath)-probeBefore)
 				}
-				if current.steady.requests.Load() != requests || current.steady.sourceReads.Load() != 2*requests || current.steady.playbackReads.Load() != 2*requests {
+				if current.steady.requests.Load() != requests || current.steady.sourceReads.Load() < requests || current.steady.playbackReads.Load() < requests {
 					t.Fatal("mixed GET samples bypassed real cached HLS authorization")
 				}
 				var overlap, scanDuration time.Duration

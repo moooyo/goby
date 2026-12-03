@@ -239,11 +239,10 @@ func TestHTTPCachedHLSAuthorizationPerformance(t *testing.T) {
 				trace.priority.current.Store(nil)
 				// Global admission measurements describe workload cost, not proof
 				// of request authority. Every successful tagged GET must separately
-				// observe two source, play-lock and final-clock reads. Extra complete
-				// authorization attempts remain counted instead of failing parity.
+				// observe at least one fresh source, play-lock and final-clock read.
 				if current.steady.requests.Load() != requests || current.steady.freshRequests.Load() != requests ||
-					current.steady.playbackReads.Load() < 2*requests || current.steady.sourceReads.Load() < 2*requests ||
-					current.steady.finalPlaybackReads.Load() < 2*requests || current.steady.entityProjections.Load() != 0 {
+					current.steady.playbackReads.Load() < requests || current.steady.sourceReads.Load() < requests ||
+					current.steady.finalPlaybackReads.Load() < requests || current.steady.entityProjections.Load() != 0 {
 					t.Fatalf("the real HTTP profile omitted a fresh authorization stage: requests=%d plays=%d sources=%d entities=%d", current.steady.requests.Load(), current.steady.playbackReads.Load(), current.steady.sourceReads.Load(), current.steady.entityProjections.Load())
 				}
 				encoded, err := json.Marshal(map[string]any{

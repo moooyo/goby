@@ -366,6 +366,105 @@ func (s *Server) hlsArtifact(audioOnly bool) http.HandlerFunc {
 			}
 		}
 		values["gobyhlsid"] = r.PathValue("PlaylistId")
+		// Bound media artifacts (whole-TS and V3 window segments addressed by
+		// GobyHlsProducerId) only open already-published cache files and never read
+		// the original source descriptor. Authorize once with Lstat verification
+		// and skip opening the source file or running a duplicate post-open check.
+		if s.hls.verifyCached != nil && r.Method == http.MethodGet &&
+			values["gobyhlsproducerid"] != "" && values["gobyhlswindowgraphid"] == "" &&
+			!strings.HasSuffix(name, ".m3u8") && !strings.HasSuffix(name, ".vtt") {
+			session, resolveErr := s.resolveExistingHLSSession(ctx, r, values)
+			if resolveErr != nil {
+				s.hlsError(w, r, resolveErr)
+				return
+			}
+			if transcode.GeneratedHLS(session.key.plan) {
+				if _, logical := hlsGeneratedWindowResourceFromName(session.key.plan, name); !logical {
+					view, viewErr := hlsSubtitleRequestView(values, session)
+					if viewErr != nil {
+						s.hlsError(w, r, viewErr)
+						return
+					}
+					_, _, _, allowedSubtitle := hlsSubtitleArtifact(session.key.plan, name, view)
+					if !allowedSubtitle && hlsPlanArtifact(session.key.plan, name) && !s.hls.waitsForWholeTSAccounting(r, session, audioOnly, values) {
+						principal := r.Context().Value(principalKey).(identity.Principal)
+						source, authErr := s.hls.verifyCached(ctx, principal, session.key.scope, session.key.stamp, session.key.plan, session.sourceFile)
+						if authErr != nil {
+							if permanentHLSError(authErr) {
+								s.retireHLSAuthorizationFailure(ctx, session)
+							}
+							s.hlsError(w, r, authErr)
+							return
+						}
+						if (source.Item.Type == "Audio") != audioOnly {
+							s.hlsError(w, r, library.ErrNotFound)
+							return
+						}
+						if _, startErr := hlsStart(values, session.startHint, session.key.plan.DurationTicks); startErr != nil && session.key.plan.SourceMode != "stream" {
+							s.hlsError(w, r, startErr)
+							return
+						}
+						work, cancel := context.WithCancel(ctx)
+						stop := context.AfterFunc(session.ctx, cancel)
+						defer func() { stop(); cancel() }()
+						policyContext, release, policyErr := s.acquireHLSArtifactMediaPolicy(work, principal, session)
+						if policyErr != nil {
+							s.hlsError(w, r, policyErr)
+							return
+						}
+						defer release()
+						work = policyContext
+						policyDelivered := false
+						defer func() {
+							if work.Err() == nil && policyDelivered {
+								s.touchMediaPolicy(work, principal, session.key.scope)
+							} else {
+								s.failHLSMediaPolicy(work, session)
+							}
+						}()
+						handle, openErr := s.hls.generatedProducerArtifact(work, session, values["gobyhlsproducerid"], name)
+						if openErr != nil {
+							s.hlsError(w, r, openErr)
+							return
+						}
+						defer handle.Close()
+						info, statErr := handle.Stat()
+						if statErr != nil {
+							s.hlsError(w, r, statErr)
+							return
+						}
+						contentType := "video/mp2t"
+						if strings.HasSuffix(name, ".mp4") || strings.HasSuffix(name, ".m4s") {
+							contentType = "video/mp4"
+						}
+						if strings.HasSuffix(name, ".aac") {
+							contentType = "audio/aac"
+						}
+						if strings.HasSuffix(name, ".mp3") {
+							contentType = "audio/mpeg"
+						}
+						if audioOnly && contentType == "video/mp4" {
+							contentType = "audio/mp4"
+						}
+						w.Header().Set("Content-Type", contentType)
+						w.Header().Set("Cache-Control", "private, no-transform")
+						interrupt := context.AfterFunc(work, func() { _ = handle.Close() })
+						defer interrupt()
+						writer, writerErr := newIdleResponseWriter(w, work, mediaWriteIdle)
+						if writerErr != nil {
+							panic(http.ErrAbortHandler)
+						}
+						defer writer.finish()
+						http.ServeContent(writer, r.WithContext(work), name, info.ModTime(), handle)
+						if work.Err() != nil {
+							panic(http.ErrAbortHandler)
+						}
+						policyDelivered = writer.err == nil && (writer.status == http.StatusOK || writer.status == http.StatusPartialContent)
+						return
+					}
+				}
+			}
+		}
 		session, loan, source, err := s.resolveHLS(ctx, r, values)
 		if err != nil {
 			if strings.HasSuffix(r.PathValue("Artifact"), ".m3u8") {

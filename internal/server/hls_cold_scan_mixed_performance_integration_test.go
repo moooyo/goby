@@ -961,10 +961,9 @@ func hlsColdMixedCase(t *testing.T, application bool, callers int) {
 	if len(latencies) == 0 || len(wave.samples) > hlsColdSamplesLimit || wave.problem() != nil || current.counts.steady.requests.Load() != int64(len(wave.samples)) {
 		t.Fatal("cold GET samples were empty, incomplete or outside their memory bound")
 	}
-	// Every request must independently complete both fresh stages. Baseline
-	// canonical clock-bearing reads and candidate full reauthorizations can add
-	// observations, so an exact aggregate of two incorrectly rejects valid work.
-	minimumReads := 2 * int64(len(wave.samples))
+	// Every request must independently complete at least one fresh authority
+	// transaction (source read, play lock, and final DB clock check).
+	minimumReads := int64(len(wave.samples))
 	if current.counts.steady.sourceReads.Load() < minimumReads || current.counts.steady.playbackReads.Load() < minimumReads ||
 		current.counts.steady.finalPlaybackReads.Load() < minimumReads || current.counts.steady.freshRequests.Load() != int64(len(wave.samples)) {
 		t.Fatalf("cold cached GET workload bypassed a request's fresh authorization stages: samples=%d source=%d playback=%d clock=%d fresh=%d",
