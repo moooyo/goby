@@ -2,6 +2,7 @@ package library
 
 import (
 	"context"
+	"errors"
 	"strconv"
 
 	"github.com/jackc/pgx/v5"
@@ -53,18 +54,19 @@ func (s *Store) DeferBackgroundPreview(ctx context.Context, fence AnalysisFence,
 // A terminal result wakes waiting previews for the selected stream. A positive
 // result can also prompt the existing automatic discovery of missing previews.
 func signalDolbyVisionPreview(ctx context.Context, tx pgx.Tx, itemID string, streamIndex int, verified bool) error {
-	var pending bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM items i JOIN libraries l ON l.id=i.library_id
+	var libraryID string
+	err := tx.QueryRow(ctx, `SELECT i.library_id FROM items i JOIN libraries l ON l.id=i.library_id
 		LEFT JOIN background_preview_queue q ON q.item_id=i.id
 		WHERE i.id=$1 AND $2::integer::text=`+backgroundPreviewVideoIndexSQL+`
 		AND ((q.requested_revision>q.completed_revision AND (q.manual OR l.options->'EnableBackgroundPreviewGeneration'='true'::jsonb)
 			AND ($3 OR (q.state='pending' AND q.error_code='dolby_vision_pending' AND q.claimed_revision=q.requested_revision
 			AND q.source_revision=`+introSourceRevisionSQL+`)))
-		OR ($3 AND q.item_id IS NULL AND l.options->'EnableBackgroundPreviewGeneration'='true'::jsonb)))`, itemID, streamIndex, verified).Scan(&pending); err != nil {
-		return err
-	}
-	if !pending {
+		OR ($3 AND q.item_id IS NULL AND l.options->'EnableBackgroundPreviewGeneration'='true'::jsonb)) LIMIT 1`, itemID, streamIndex, verified).Scan(&libraryID)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
-	return systemevents.Record(taskSourcePublicationTx{ctx: ctx, tx: tx}.Exec, systemevents.BackgroundPreviewGenerationRequested)
+	if err != nil {
+		return err
+	}
+	return systemevents.RecordForLibrary(taskSourcePublicationTx{ctx: ctx, tx: tx}.Exec, systemevents.BackgroundPreviewGenerationRequested, libraryID)
 }

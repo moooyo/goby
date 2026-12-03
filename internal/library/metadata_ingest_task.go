@@ -58,17 +58,33 @@ func (phase localIngestPhase) pending(request scanMetadataImport) bool {
 // including when both phases are pending on the same accepted item.
 // An unsuccessful scan cannot authorize either source operation.
 func SnapshotLocalMetadataIngestChildren(tx OwnedTx, runID, key string) (int64, error) {
+	return SnapshotLocalMetadataIngestChildrenForLibraries(tx, runID, key, nil)
+}
+
+// SnapshotLocalMetadataIngestChildrenForLibraries restricts local metadata
+// ingest child snapshotting to libraryIDs when non-nil.
+func SnapshotLocalMetadataIngestChildrenForLibraries(tx OwnedTx, runID, key string, libraryIDs []string) (int64, error) {
 	phase := localIngestPhase(key)
 	if tx == nil || !validTaskChildID(runID) || phase != localIngestNFO && phase != localIngestArtwork {
 		return 0, ErrInvalidInput
 	}
-	tag, err := tx.Exec(`INSERT INTO task_run_children(id,run_id,library_id,library_name,ordinal)
+	if libraryIDs != nil && len(libraryIDs) == 0 {
+		return 0, nil
+	}
+	query := `INSERT INTO task_run_children(id,run_id,library_id,library_name,ordinal)
 		SELECT md5($1||':'||l.id),$1,l.id,l.name,(row_number() OVER (ORDER BY l.id)-1)::integer
-		FROM task_runs run CROSS JOIN libraries l WHERE run.id=$1 AND run.task_key=$2 AND EXISTS(
+		FROM task_runs run CROSS JOIN libraries l WHERE run.id=$1 AND run.task_key=$2`
+	args := []any{runID, key}
+	if len(libraryIDs) > 0 {
+		query += ` AND l.id=ANY($3::text[])`
+		args = append(args, libraryIDs)
+	}
+	query += ` AND EXISTS(
 		SELECT 1 FROM scan_jobs j JOIN local_metadata_ingest q ON q.scan_job_id=j.id JOIN items i ON i.id=q.item_id
 		WHERE j.library_id=l.id AND i.library_id=l.id AND j.status='Completed' AND j.finished_at<=run.created_at
-		AND `+phase.predicate()+` AND `+database.CatalogPathVisibleSQL("i")+`
-		AND `+scanIngestAutomaticGenerationSQL+`)`, runID, key)
+		AND ` + phase.predicate() + ` AND ` + database.CatalogPathVisibleSQL("i") + `
+		AND ` + scanIngestAutomaticGenerationSQL + `)`
+	tag, err := tx.Exec(query, args...)
 	return tag.RowsAffected(), err
 }
 
@@ -515,12 +531,12 @@ func (s *Store) completeLocalMetadataImport(ctx context.Context, tx pgx.Tx, gran
 		return err
 	}
 	if !pending.nfo && pending.online && s.enrichOnlineMetadata && phase == localIngestNFO {
-		if err := systemevents.Record(taskSourcePublicationTx{ctx: ctx, tx: tx}.Exec, systemevents.OnlineMetadataIngestRequested); err != nil {
+		if err := systemevents.RecordForLibrary(taskSourcePublicationTx{ctx: ctx, tx: tx}.Exec, systemevents.OnlineMetadataIngestRequested, library.ID); err != nil {
 			return err
 		}
 	}
 	if !pending.nfo && !pending.images && EffectiveLibraryOptions(library).EnableOnlineImages {
-		if err := systemevents.Record(taskSourcePublicationTx{ctx: ctx, tx: tx}.Exec, systemevents.OnlineImagesRequested); err != nil {
+		if err := systemevents.RecordForLibrary(taskSourcePublicationTx{ctx: ctx, tx: tx}.Exec, systemevents.OnlineImagesRequested, library.ID); err != nil {
 			return err
 		}
 	}

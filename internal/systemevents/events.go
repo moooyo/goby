@@ -5,6 +5,7 @@ package systemevents
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -43,15 +44,121 @@ func Valid(event Event) bool {
 
 type Exec func(string, ...any) (pgconn.CommandTag, error)
 
-// Record changes only one of the durable counters. Coalescing needs no
-// unbounded queue, item identity, user data, or notification payload. Rollback
-// rolls back the signal together with its source mutation.
+// Record changes only one of the durable counters. Because scoped_sequence is
+// not advanced, consumers treat this sequence (and any range containing it) as
+// globally scoped across all eligible libraries. Rollback rolls back the signal
+// together with its source mutation.
 func Record(exec Exec, event Event) error {
 	if !Valid(event) || event == ServerStarted {
 		return fmt.Errorf("invalid committed system event")
 	}
 	tag, err := exec(`UPDATE task_system_events SET sequence=sequence+1,
         occurred_at=clock_timestamp() WHERE name=$1`, string(event))
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("system event counter is missing")
+	}
+	return nil
+}
+
+// RecordForLibrary advances the durable event counter and records libraryID as
+// dirty at that exact sequence in a single statement without widening global
+// scope to unrelated libraries. Any prior unscoped increments remain preserved
+// via task_event_scope_cursors.global_sequence.
+func RecordForLibrary(exec Exec, event Event, libraryID string) error {
+	if !Valid(event) || event == ServerStarted || libraryID == "" {
+		return fmt.Errorf("invalid library-scoped system event")
+	}
+	tag, err := exec(`WITH updated AS (
+            UPDATE task_system_events SET sequence=sequence+1,
+                occurred_at=clock_timestamp() WHERE name=$1
+            RETURNING name, sequence - 1 AS base_sequence, sequence, occurred_at
+        ),
+        cursor AS (
+            INSERT INTO task_event_scope_cursors (event_name, global_sequence, scoped_sequence, updated_at)
+            SELECT name, base_sequence, sequence, occurred_at FROM updated
+            ON CONFLICT (event_name) DO UPDATE
+            SET global_sequence = CASE
+                    WHEN task_event_scope_cursors.scoped_sequence < EXCLUDED.global_sequence
+                    THEN GREATEST(task_event_scope_cursors.global_sequence, EXCLUDED.global_sequence)
+                    ELSE task_event_scope_cursors.global_sequence
+                END,
+                scoped_sequence = EXCLUDED.scoped_sequence,
+                updated_at = EXCLUDED.updated_at
+        ),
+        scope AS (
+            INSERT INTO task_event_library_scopes (event_name, library_id, event_sequence, updated_at)
+            SELECT updated.name, existing.id, updated.sequence, updated.occurred_at
+            FROM updated JOIN libraries existing ON existing.id=$2
+            ON CONFLICT (event_name, library_id) DO UPDATE
+            SET event_sequence=EXCLUDED.event_sequence, updated_at=EXCLUDED.updated_at
+        )
+        SELECT name FROM updated`,
+		string(event), libraryID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("system event counter is missing")
+	}
+	return nil
+}
+
+// RecordForLibraries marks each distinct non-empty library ID dirty at its own
+// monotonic sequence so bounded multi-batch dispatch can partition large dirty
+// sets cleanly across receipts without losing or repeating libraries.
+func RecordForLibraries(exec Exec, event Event, libraryIDs []string) error {
+	if !Valid(event) || event == ServerStarted {
+		return fmt.Errorf("invalid library-scoped system event")
+	}
+	unique := make([]string, 0, len(libraryIDs))
+	for _, id := range libraryIDs {
+		if id != "" {
+			unique = append(unique, id)
+		}
+	}
+	slices.Sort(unique)
+	unique = slices.Compact(unique)
+	if len(unique) == 0 {
+		return Record(exec, event)
+	}
+	if len(unique) == 1 {
+		return RecordForLibrary(exec, event, unique[0])
+	}
+	delta := int64(len(unique))
+	tag, err := exec(`WITH updated AS (
+            UPDATE task_system_events SET sequence=sequence+$2,
+                occurred_at=clock_timestamp() WHERE name=$1
+            RETURNING name, sequence - $2::bigint AS base_sequence, sequence, occurred_at
+        ),
+        cursor AS (
+            INSERT INTO task_event_scope_cursors (event_name, global_sequence, scoped_sequence, updated_at)
+            SELECT name, base_sequence, sequence, occurred_at FROM updated
+            ON CONFLICT (event_name) DO UPDATE
+            SET global_sequence = CASE
+                    WHEN task_event_scope_cursors.scoped_sequence < EXCLUDED.global_sequence
+                    THEN GREATEST(task_event_scope_cursors.global_sequence, EXCLUDED.global_sequence)
+                    ELSE task_event_scope_cursors.global_sequence
+                END,
+                scoped_sequence = EXCLUDED.scoped_sequence,
+                updated_at = EXCLUDED.updated_at
+        ),
+        targets AS (
+            SELECT lib.id, lib.ordinal
+            FROM unnest($3::text[]) WITH ORDINALITY AS lib(id, ordinal)
+            JOIN libraries existing ON existing.id = lib.id
+        ),
+        scope AS (
+            INSERT INTO task_event_library_scopes (event_name, library_id, event_sequence, updated_at)
+            SELECT updated.name, targets.id, updated.base_sequence + targets.ordinal, updated.occurred_at
+            FROM updated CROSS JOIN targets
+            ON CONFLICT (event_name, library_id) DO UPDATE
+            SET event_sequence=EXCLUDED.event_sequence, updated_at=EXCLUDED.updated_at
+        )
+        SELECT name FROM updated`,
+		string(event), delta, unique)
 	if err != nil {
 		return err
 	}

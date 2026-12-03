@@ -67,7 +67,8 @@ func (s *Store) QueueSubtitleTimelines(ctx context.Context, actor identity.Princ
 				return ErrNotFound
 			}
 		}
-		tag, err := tx.Exec(`INSERT INTO subtitle_timeline_queue(item_id,force,manual,actor_user_id,actor_session_id)
+		var libraryIDs []string
+		if err := tx.QueryRow(`WITH queued AS (INSERT INTO subtitle_timeline_queue(item_id,force,manual,actor_user_id,actor_session_id)
    SELECT i.id,$3,true,$4,$5 FROM items i JOIN libraries l ON l.id=i.library_id
    WHERE `+subtitleTimelineEligibleSQL+` AND i.type IN ('Movie','Episode') AND l.collection_type IN ('movies','tvshows','mixed')
     AND (cardinality($1::text[])=0 OR i.library_id=ANY($1::text[]))
@@ -86,18 +87,19 @@ func (s *Store) QueueSubtitleTimelines(ctx context.Context, actor identity.Princ
       OR EXISTS(SELECT 1 FROM task_runs r WHERE r.task_key=$6 AND r.state='stopping') THEN $3 ELSE subtitle_timeline_queue.force OR $3 END,
     manual=true,actor_user_id=$4,actor_session_id=$5,
     state=CASE WHEN subtitle_timeline_queue.state='running' THEN 'running' ELSE 'pending' END,
-    requested_at=clock_timestamp(),error_code=''`, selection.LibraryIDs, selection.ItemIDs, selection.Force, actor.User.ID, actor.SessionID, TaskSubtitleTimelineGenerationKey)
-		if err != nil {
+    requested_at=clock_timestamp(),error_code=''
+   RETURNING item_id)
+   SELECT count(*)::bigint, COALESCE(array_agg(DISTINCT i.library_id ORDER BY i.library_id), '{}'::text[])
+   FROM queued q JOIN items i ON i.id=q.item_id`, selection.LibraryIDs, selection.ItemIDs, selection.Force, actor.User.ID, actor.SessionID, TaskSubtitleTimelineGenerationKey).Scan(&result.Queued, &libraryIDs); err != nil {
 			return err
 		}
-		result.Queued = tag.RowsAffected()
 		if requestID != "" {
 			if _, err := tx.Exec(`INSERT INTO subtitle_timeline_requests(request_id,fingerprint,queued) VALUES($1,$2,$3)`, requestID, fingerprint, result.Queued); err != nil {
 				return err
 			}
 		}
 		if result.Queued > 0 {
-			return systemevents.Record(tx.Exec, systemevents.SubtitleTimelineGenerationRequested)
+			return systemevents.RecordForLibraries(tx.Exec, systemevents.SubtitleTimelineGenerationRequested, libraryIDs)
 		}
 		return nil
 	})
@@ -147,7 +149,7 @@ func (s *Store) RequestSubtitleTimelineContinuation(ctx context.Context, fence A
 			return err
 		}
 		if pending {
-			return systemevents.Record(tx.Exec, systemevents.SubtitleTimelineGenerationRequested)
+			return systemevents.RecordForLibrary(tx.Exec, systemevents.SubtitleTimelineGenerationRequested, libraryID)
 		}
 		return nil
 	})

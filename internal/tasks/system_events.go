@@ -7,9 +7,62 @@ import (
 	"slices"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/moooyo/goby/internal/library"
 	"github.com/moooyo/goby/internal/systemevents"
 )
+
+type systemEventScope struct {
+	scoped        bool
+	eventName     string
+	afterSequence int64
+	upToSequence  int64
+}
+
+func resolveSystemEventScope(tx library.OwnedTx, eventName string, afterSequence, sequence int64) (systemEventScope, error) {
+	var globalSequence, scopedSequence int64
+	err := tx.QueryRow(`SELECT global_sequence, scoped_sequence
+		FROM task_event_scope_cursors WHERE event_name=$1`, eventName).Scan(&globalSequence, &scopedSequence)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return systemEventScope{scoped: false}, nil
+	}
+	if err != nil {
+		return systemEventScope{}, err
+	}
+	if globalSequence > afterSequence || scopedSequence < sequence {
+		// Preserve full-library scope whenever an unscoped/global signal or direct
+		// sequence update occurred in (afterSequence, sequence].
+		return systemEventScope{scoped: false}, nil
+	}
+	return systemEventScope{
+		scoped:        true,
+		eventName:     eventName,
+		afterSequence: afterSequence,
+		upToSequence:  sequence,
+	}, nil
+}
+
+func loadScopedLibraryIDs(tx library.OwnedTx, scope *systemEventScope) ([]string, error) {
+	if scope == nil || !scope.scoped {
+		return nil, nil
+	}
+	rows, err := tx.Query(`SELECT library_id FROM task_event_library_scopes
+		WHERE event_name=$1 AND event_sequence>$2 AND event_sequence<=$3
+		ORDER BY library_id`, scope.eventName, scope.afterSequence, scope.upToSequence)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
 
 // InitializeSystemEvents is retried with the same captured lifecycle clock.
 // Ordinary catalog/settings events were recorded in their source transaction;
@@ -99,27 +152,35 @@ func (s *Store) dispatchSystemEvent(ctx context.Context, excluded ...string) (bo
 		if sequence <= trigger.LastEventSequence {
 			return ErrInconsistent
 		}
+		scope, err := resolveSystemEventScope(tx, *trigger.SystemEvent, trigger.LastEventSequence, sequence)
+		if err != nil {
+			return err
+		}
 		// Occurrence identity is microsecond-precise. Preserve the actual source
 		// clock separately while avoiding a collision from same-tick commits.
 		due := occurred.UTC()
 		if trigger.LastDueAt != nil && !due.After(*trigger.LastDueAt) {
 			due = trigger.LastDueAt.Add(time.Microsecond)
 		}
-		receipt, err := s.admitScheduledOccurrence(tx, definitions[trigger.TaskID], trigger, due, "system_event")
+		receipt, err := s.admitScheduledOccurrence(tx, definitions[trigger.TaskID], trigger, due, "system_event", &scope)
 		if err != nil {
 			return deferAnalysisBudget(err, definitions[trigger.TaskID], trigger, "system_event")
 		}
 		if receipt.RunID == nil || (receipt.Disposition != "admitted" && receipt.Disposition != "overlap") {
 			return ErrInconsistent
 		}
+		consumedSequence := sequence
+		if receipt.ConsumedSequence > trigger.LastEventSequence && receipt.ConsumedSequence < consumedSequence {
+			consumedSequence = receipt.ConsumedSequence
+		}
 		if _, err := tx.Exec(`INSERT INTO task_system_event_receipts
             (trigger_id,task_id,schedule_revision,system_event,first_sequence,last_sequence,occurred_at,run_id,disposition)
             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`, trigger.ID, trigger.TaskID, trigger.ScheduleRevision,
-			*trigger.SystemEvent, trigger.LastEventSequence+1, sequence, occurred, *receipt.RunID, receipt.Disposition); err != nil {
+			*trigger.SystemEvent, trigger.LastEventSequence+1, consumedSequence, occurred, *receipt.RunID, receipt.Disposition); err != nil {
 			return fmt.Errorf("record task event range: %w", err)
 		}
 		if _, err := tx.Exec(`UPDATE task_triggers SET last_event_sequence=$2,last_due_at=$3,
-            updated_at=clock_timestamp() WHERE id=$1`, trigger.ID, sequence, due); err != nil {
+            updated_at=clock_timestamp() WHERE id=$1`, trigger.ID, consumedSequence, due); err != nil {
 			return err
 		}
 		processed = true

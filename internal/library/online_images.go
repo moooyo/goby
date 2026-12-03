@@ -57,15 +57,30 @@ const onlineImageKnownIdentitySQL = `EXISTS (SELECT 1 FROM jsonb_each_text(CASE 
 // SnapshotOnlineImageTaskChildren admits only opted-in video libraries with an
 // actual missing image and an existing provider identity. It performs no HTTP.
 func SnapshotOnlineImageTaskChildren(tx OwnedTx, runID string) (int64, error) {
+	return SnapshotOnlineImageTaskChildrenForLibraries(tx, runID, nil)
+}
+
+// SnapshotOnlineImageTaskChildrenForLibraries restricts online-image child
+// snapshotting to libraryIDs when non-nil, avoiding item scans on clean libraries.
+func SnapshotOnlineImageTaskChildrenForLibraries(tx OwnedTx, runID string, libraryIDs []string) (int64, error) {
 	if tx == nil || !validTaskChildID(runID) {
 		return 0, ErrInvalidInput
 	}
-	tag, err := tx.Exec(`INSERT INTO task_run_children(id,run_id,library_id,library_name,ordinal)
+	if libraryIDs != nil && len(libraryIDs) == 0 {
+		return 0, nil
+	}
+	query := `INSERT INTO task_run_children(id,run_id,library_id,library_name,ordinal)
 		SELECT md5($1||':'||l.id),$1,l.id,l.name,(row_number() OVER (ORDER BY l.id)-1)::integer
 		FROM libraries l WHERE l.collection_type IN ('movies','tvshows','mixed')
-		AND l.options->'EnableOnlineImages'='true'::jsonb
-		AND EXISTS (SELECT 1 FROM items i JOIN item_metadata_state ms ON ms.item_id=i.id
-			WHERE i.library_id=l.id AND `+ordinaryItemSQL("i")+` AND `+onlineImageCandidateSQL+`)`, runID)
+		AND l.options->'EnableOnlineImages'='true'::jsonb`
+	args := []any{runID}
+	if len(libraryIDs) > 0 {
+		query += ` AND l.id=ANY($2::text[])`
+		args = append(args, libraryIDs)
+	}
+	query += ` AND EXISTS (SELECT 1 FROM items i JOIN item_metadata_state ms ON ms.item_id=i.id
+			WHERE i.library_id=l.id AND ` + ordinaryItemSQL("i") + ` AND ` + onlineImageCandidateSQL + `)`
+	tag, err := tx.Exec(query, args...)
 	return tag.RowsAffected(), err
 }
 

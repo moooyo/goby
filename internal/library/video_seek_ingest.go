@@ -63,22 +63,38 @@ const videoSeekIngestEligibleSQL = `q.indexes IS NULL AND q.index_version=$2 AND
 // movie and TV scans. Playback yields are deliberately not a snapshot filter;
 // the same durable child must be able to retry. The task shares one analysis slot.
 func SnapshotVideoSeekIngestChildren(tx OwnedTx, runID string) (int64, error) {
+	return SnapshotVideoSeekIngestChildrenForLibraries(tx, runID, nil)
+}
+
+// SnapshotVideoSeekIngestChildrenForLibraries restricts video-seek / audio-timing
+// child snapshotting to libraryIDs when non-nil.
+func SnapshotVideoSeekIngestChildrenForLibraries(tx OwnedTx, runID string, libraryIDs []string) (int64, error) {
 	if tx == nil || !validTaskChildID(runID) {
 		return 0, ErrInvalidInput
 	}
-	tag, err := tx.Exec(`INSERT INTO task_run_children(id,run_id,library_id,library_name,ordinal)
+	if libraryIDs != nil && len(libraryIDs) == 0 {
+		return 0, nil
+	}
+	query := `INSERT INTO task_run_children(id,run_id,library_id,library_name,ordinal)
 		SELECT md5($1||':'||l.id),$1,l.id,l.name,(row_number() OVER (ORDER BY l.id)-1)::integer
-		FROM task_runs run CROSS JOIN libraries l WHERE run.id=$1 AND (
+		FROM task_runs run CROSS JOIN libraries l WHERE run.id=$1`
+	args := []any{runID, media.VideoSeekIndexVersion, media.CurrentProbeVersion}
+	if len(libraryIDs) > 0 {
+		query += ` AND l.id=ANY($4::text[])`
+		args = append(args, libraryIDs)
+	}
+	query += ` AND (
 			(l.collection_type IN ('movies','tvshows','mixed') AND EXISTS(
 				SELECT 1 FROM scan_jobs j JOIN video_seek_ingest q ON q.scan_job_id=j.id JOIN items i ON i.id=q.item_id
-				WHERE i.library_id=l.id AND j.library_id=l.id AND `+videoSeekIngestEligibleSQL+` AND `+ordinaryItemSQL("i")+`
-				AND `+scanIngestAutomaticGenerationSQL+`))
+				WHERE i.library_id=l.id AND j.library_id=l.id AND ` + videoSeekIngestEligibleSQL + ` AND ` + ordinaryItemSQL("i") + `
+				AND ` + scanIngestAutomaticGenerationSQL + `))
 			OR
 			(l.collection_type IN ('music','mixed') AND EXISTS(
 				SELECT 1 FROM scan_jobs j JOIN audio_timing_ingest q ON q.scan_job_id=j.id JOIN items i ON i.id=q.item_id
-				WHERE i.library_id=l.id AND j.library_id=l.id AND `+audioTimingIngestEligibleSQL("$3")+` AND `+ordinaryItemSQL("i")+`
-				AND `+scanIngestAutomaticGenerationSQL+`))
-		)`, runID, media.VideoSeekIndexVersion, media.CurrentProbeVersion)
+				WHERE i.library_id=l.id AND j.library_id=l.id AND ` + audioTimingIngestEligibleSQL("$3") + ` AND ` + ordinaryItemSQL("i") + `
+				AND ` + scanIngestAutomaticGenerationSQL + `))
+		)`
+	tag, err := tx.Exec(query, args...)
 	return tag.RowsAffected(), err
 }
 

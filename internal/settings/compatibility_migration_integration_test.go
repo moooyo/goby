@@ -390,7 +390,7 @@ func TestConfigurationCompatibilityMigrationPreservesEverySchema20Field(t *testi
 				"audio_waveform_queue", "audio_waveform_requests", "analysis_credits_detections", "analysis_credits_detection_sources",
 				"subtitle_timeline_queue", "subtitle_timeline_requests", "item_bitmap_subtitles", "local_metadata_ingest", "video_seek_ingest",
 				"dolby_vision_verifications", "local_nfo_recovery_sources", "local_nfo_recovery_work",
-				"scan_pending_targets", "audio_timing_ingest")
+				"scan_pending_targets", "audio_timing_ingest", "task_event_scope_cursors", "task_event_library_scopes")
 			currentTables = append(currentTables, strings.Fields(compatibilityMigrationAdministratorTables)...)
 			sort.Strings(currentTables)
 			var migratedSettings, migratedHistory, migratedAnalysisSettings string

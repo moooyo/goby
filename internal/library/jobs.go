@@ -399,37 +399,37 @@ func (s *Store) finishTask(task *scanTask, status, message string) error {
 			if detectIntros {
 				// A dedicated signal follows both independent and task-owned scans.
 				// It must not re-emit LibraryChanged and recursively schedule scans.
-				if err := systemevents.Record(tx.Exec, systemevents.IntroAnalysisRequested); err != nil {
+				if err := systemevents.RecordForLibrary(tx.Exec, systemevents.IntroAnalysisRequested, finished.LibraryID); err != nil {
 					return err
 				}
 			}
 			if generatePreviews {
-				if err := systemevents.Record(tx.Exec, systemevents.PreviewGenerationRequested); err != nil {
+				if err := systemevents.RecordForLibrary(tx.Exec, systemevents.PreviewGenerationRequested, finished.LibraryID); err != nil {
 					return err
 				}
 			}
 			if generateBackgrounds {
-				if err := systemevents.Record(tx.Exec, systemevents.BackgroundPreviewGenerationRequested); err != nil {
+				if err := systemevents.RecordForLibrary(tx.Exec, systemevents.BackgroundPreviewGenerationRequested, finished.LibraryID); err != nil {
 					return err
 				}
 			}
 			if generateWaveforms {
-				if err := systemevents.Record(tx.Exec, systemevents.AudioWaveformGenerationRequested); err != nil {
+				if err := systemevents.RecordForLibrary(tx.Exec, systemevents.AudioWaveformGenerationRequested, finished.LibraryID); err != nil {
 					return err
 				}
 			}
 			if detectCredits {
-				if err := systemevents.Record(tx.Exec, systemevents.CreditsAnalysisRequested); err != nil {
+				if err := systemevents.RecordForLibrary(tx.Exec, systemevents.CreditsAnalysisRequested, finished.LibraryID); err != nil {
 					return err
 				}
 			}
 			if generateSubtitleTimelines {
-				if err := systemevents.Record(tx.Exec, systemevents.SubtitleTimelineGenerationRequested); err != nil {
+				if err := systemevents.RecordForLibrary(tx.Exec, systemevents.SubtitleTimelineGenerationRequested, finished.LibraryID); err != nil {
 					return err
 				}
 			}
 			if downloadImages {
-				if err := systemevents.Record(tx.Exec, systemevents.OnlineImagesRequested); err != nil {
+				if err := systemevents.RecordForLibrary(tx.Exec, systemevents.OnlineImagesRequested, finished.LibraryID); err != nil {
 					return err
 				}
 			}

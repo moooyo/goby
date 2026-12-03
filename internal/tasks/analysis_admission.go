@@ -194,25 +194,26 @@ func analysisLibraries(tx library.OwnedTx, input *library.AnalysisSelection) ([]
 	return result, nil
 }
 
-func (s *Store) prepareAnalysisAdmission(tx library.OwnedTx, key, source string, input *library.AnalysisSelection, actor *Actor) (AnalysisAdmissionBinding, []analysisLibrary, error) {
+func (s *Store) prepareAnalysisAdmission(tx library.OwnedTx, key, source string, input *library.AnalysisSelection, actor *Actor, scope *systemEventScope) (AnalysisAdmissionBinding, []analysisLibrary, int64, error) {
 	if !isAnalysisTask(key) {
-		return AnalysisAdmissionBinding{}, nil, nil
+		return AnalysisAdmissionBinding{}, nil, 0, nil
 	}
 	automatic := actor == nil &&
 		(source == "schedule" || source == "startup" || source == "system_event")
 	var libraries []analysisLibrary
+	var consumedSequence int64
 	var err error
 	if automatic {
-		libraries, err = automaticAnalysisLibraries(tx, key, input)
+		libraries, consumedSequence, err = automaticAnalysisLibraries(tx, key, input, scope)
 	} else {
 		libraries, err = analysisLibraries(tx, input)
 	}
 	if err != nil {
-		return AnalysisAdmissionBinding{}, nil, err
+		return AnalysisAdmissionBinding{}, nil, 0, err
 	}
 	entry, found := s.executors.lookup(key)
 	if !found || entry.AnalysisAdmission == nil {
-		return AnalysisAdmissionBinding{}, nil, ErrUnavailable
+		return AnalysisAdmissionBinding{}, nil, 0, ErrUnavailable
 	}
 	var caller *Actor
 	if actor != nil {
@@ -221,61 +222,88 @@ func (s *Store) prepareAnalysisAdmission(tx library.OwnedTx, key, source string,
 	}
 	binding, err := entry.AnalysisAdmission(tx, AnalysisAdmissionRequest{TaskKey: key, Source: source, Selection: *cloneAnalysisSelection(input), Actor: caller})
 	if err != nil {
-		return AnalysisAdmissionBinding{}, nil, err
+		return AnalysisAdmissionBinding{}, nil, 0, err
 	}
 	if !analysisFingerprintPattern.MatchString(binding.ConfigurationFingerprint) || binding.Bind == nil {
-		return AnalysisAdmissionBinding{}, nil, fmt.Errorf("%w: analysis profile binding is incomplete", ErrInvalidInput)
+		return AnalysisAdmissionBinding{}, nil, 0, fmt.Errorf("%w: analysis profile binding is incomplete", ErrInvalidInput)
 	}
 	// Bind the actual configuration even for an empty automatic selection, but
 	// never pass that empty selection to the all-library child snapshot callback.
 	binding.emptyTargets = automatic && len(libraries) == 0
-	return binding, libraries, nil
+	return binding, libraries, consumedSequence, nil
 }
 
-func automaticAnalysisLibraries(tx library.OwnedTx, key string, input *library.AnalysisSelection) ([]analysisLibrary, error) {
+func automaticAnalysisLibraries(tx library.OwnedTx, key string, input *library.AnalysisSelection, scope *systemEventScope) ([]analysisLibrary, int64, error) {
 	if input == nil || len(input.ItemIDs) != 0 || len(input.LibraryIDs) != 0 || input.Force {
-		return nil, ErrInvalidInput
+		return nil, 0, ErrInvalidInput
 	}
 	policy := analysisAutomation(key)
 	if policy.event == "" {
-		return nil, ErrInvalidInput
+		return nil, 0, ErrInvalidInput
 	}
-	rows, err := tx.Query(`SELECT id,name FROM libraries
-		WHERE collection_type=ANY($1::text[]) AND options->$2::text='true'::jsonb AND id<>$3
-		ORDER BY id LIMIT 65`, policy.collections, policy.option, library.CollectionsLibraryID)
+	var (
+		rows library.OwnedRows
+		err  error
+	)
+	if scope != nil && scope.scoped {
+		rows, err = tx.Query(`SELECT l.id,l.name,s.event_sequence
+			FROM task_event_library_scopes s
+			JOIN libraries l ON l.id=s.library_id
+			WHERE s.event_name=$1 AND s.event_sequence>$2 AND s.event_sequence<=$3
+				AND l.collection_type=ANY($4::text[]) AND l.options->$5::text='true'::jsonb AND l.id<>$6
+			ORDER BY s.event_sequence ASC,l.id ASC LIMIT 65`,
+			scope.eventName, scope.afterSequence, scope.upToSequence,
+			policy.collections, policy.option, library.CollectionsLibraryID)
+	} else {
+		rows, err = tx.Query(`SELECT id,name,0::bigint FROM libraries
+			WHERE collection_type=ANY($1::text[]) AND options->$2::text='true'::jsonb AND id<>$3
+			ORDER BY id LIMIT 65`, policy.collections, policy.option, library.CollectionsLibraryID)
+	}
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
 	libraries := []analysisLibrary{}
 	ids := []string{}
+	sequences := []int64{}
 	for rows.Next() {
 		var entry analysisLibrary
-		if err := rows.Scan(&entry.ID, &entry.Name); err != nil {
-			return nil, err
+		var eventSeq int64
+		if err := rows.Scan(&entry.ID, &entry.Name, &eventSeq); err != nil {
+			return nil, 0, err
 		}
 		libraries = append(libraries, entry)
 		ids = append(ids, entry.ID)
+		sequences = append(sequences, eventSeq)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	// Keep the existing bounded selection contract. Never silently truncate a
-	// larger enabled set or reinterpret an empty set as all physical libraries.
+	var consumedSequence int64
+	// Keep the existing bounded selection contract. For library-scoped system
+	// events with >64 dirty libraries, admit bounded 64-library batches cleanly
+	// without losing remaining dirty libraries or wedging the trigger.
 	if len(ids) > 64 {
-		return nil, fmt.Errorf("%w: %w", ErrAutomaticAnalysisSelectionLimit, library.ErrInvalidInput)
+		if scope != nil && scope.scoped && sequences[63] < sequences[64] {
+			libraries = libraries[:64]
+			ids = ids[:64]
+			consumedSequence = sequences[63]
+		} else {
+			return nil, 0, fmt.Errorf("%w: %w", ErrAutomaticAnalysisSelectionLimit, library.ErrInvalidInput)
+		}
 	}
+	sort.Slice(libraries, func(i, j int) bool { return libraries[i].ID < libraries[j].ID })
 	normalized, err := library.NormalizeAnalysisSelection(library.AnalysisSelection{LibraryIDs: ids})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	*input = normalized
-	return libraries, nil
+	return libraries, consumedSequence, nil
 }
 
-func (s *Store) bindAnalysisChildren(tx library.OwnedTx, runID, key string, input *library.AnalysisSelection, binding AnalysisAdmissionBinding, libraries []analysisLibrary) (int64, error) {
+func (s *Store) bindAnalysisChildren(tx library.OwnedTx, runID, key string, input *library.AnalysisSelection, binding AnalysisAdmissionBinding, libraries []analysisLibrary, scope *systemEventScope) (int64, error) {
 	if !isAnalysisTask(key) {
-		return s.snapshotChildren(tx, runID, key)
+		return s.snapshotChildren(tx, runID, key, scope)
 	}
 	if err := binding.Bind(tx, runID); err != nil {
 		return 0, err

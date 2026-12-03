@@ -340,7 +340,7 @@ func (s *Store) updateLibraryAttempt(ctx context.Context, administrator *catalog
 		}
 		previousIntro := EffectiveLibraryOptions(previous.Library).EnableIntroDetection
 		if !EffectiveLibraryOptions(previous.Library).EnableOnlineImages && options.EnableOnlineImages {
-			if err := systemevents.Record((catalogActivityTx{tx: tx}).Exec, systemevents.OnlineImagesRequested); err != nil {
+			if err := systemevents.RecordForLibrary((catalogActivityTx{tx: tx}).Exec, systemevents.OnlineImagesRequested, id); err != nil {
 				return LibraryEditing{}, err
 			}
 		}
@@ -367,27 +367,27 @@ func (s *Store) updateLibraryAttempt(ctx context.Context, administrator *catalog
 				FROM items item WHERE decision.item_id=item.id AND item.library_id=$1 AND decision.rejected`, id, decisionActor); err != nil {
 				return LibraryEditing{}, err
 			}
-			if err := systemevents.Record((catalogActivityTx{tx: tx}).Exec, systemevents.IntroAnalysisRequested); err != nil {
+			if err := systemevents.RecordForLibrary((catalogActivityTx{tx: tx}).Exec, systemevents.IntroAnalysisRequested, id); err != nil {
 				return LibraryEditing{}, err
 			}
 		}
 		if !EffectiveLibraryOptions(previous.Library).EnablePreviewGeneration && options.EnablePreviewGeneration {
-			if err := systemevents.Record((catalogActivityTx{tx: tx}).Exec, systemevents.PreviewGenerationRequested); err != nil {
+			if err := systemevents.RecordForLibrary((catalogActivityTx{tx: tx}).Exec, systemevents.PreviewGenerationRequested, id); err != nil {
 				return LibraryEditing{}, err
 			}
 		}
 		if !EffectiveLibraryOptions(previous.Library).EnableBackgroundPreviewGeneration && options.EnableBackgroundPreviewGeneration {
-			if err := systemevents.Record((catalogActivityTx{tx: tx}).Exec, systemevents.BackgroundPreviewGenerationRequested); err != nil {
+			if err := systemevents.RecordForLibrary((catalogActivityTx{tx: tx}).Exec, systemevents.BackgroundPreviewGenerationRequested, id); err != nil {
 				return LibraryEditing{}, err
 			}
 		}
 		if !EffectiveLibraryOptions(previous.Library).EnableAudioWaveformGeneration && options.EnableAudioWaveformGeneration {
-			if err := systemevents.Record((catalogActivityTx{tx: tx}).Exec, systemevents.AudioWaveformGenerationRequested); err != nil {
+			if err := systemevents.RecordForLibrary((catalogActivityTx{tx: tx}).Exec, systemevents.AudioWaveformGenerationRequested, id); err != nil {
 				return LibraryEditing{}, err
 			}
 		}
 		if !EffectiveLibraryOptions(previous.Library).EnableSubtitleTimelineGeneration && options.EnableSubtitleTimelineGeneration {
-			if err := systemevents.Record((catalogActivityTx{tx: tx}).Exec, systemevents.SubtitleTimelineGenerationRequested); err != nil {
+			if err := systemevents.RecordForLibrary((catalogActivityTx{tx: tx}).Exec, systemevents.SubtitleTimelineGenerationRequested, id); err != nil {
 				return LibraryEditing{}, err
 			}
 		}
@@ -397,7 +397,7 @@ func (s *Store) updateLibraryAttempt(ctx context.Context, administrator *catalog
 				return LibraryEditing{}, err
 			}
 			if options.EnableCreditsDetection {
-				if err := systemevents.Record((catalogActivityTx{tx: tx}).Exec, systemevents.CreditsAnalysisRequested); err != nil {
+				if err := systemevents.RecordForLibrary((catalogActivityTx{tx: tx}).Exec, systemevents.CreditsAnalysisRequested, id); err != nil {
 					return LibraryEditing{}, err
 				}
 			}

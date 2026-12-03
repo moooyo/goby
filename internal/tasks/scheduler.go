@@ -131,7 +131,7 @@ func (s *Store) initializeSchedule(ctx context.Context, id, key string, startupA
 			if err := ValidateSchedule(triggerScheduleRule(trigger)); err != nil {
 				return pauseSchedule(tx, trigger.ID, err)
 			}
-			if _, err := s.admitScheduledOccurrence(tx, definition, trigger, startupAt, "startup"); err != nil {
+			if _, err := s.admitScheduledOccurrence(tx, definition, trigger, startupAt, "startup", nil); err != nil {
 				return deferAnalysisBudget(err, definition, trigger, "startup")
 			}
 			_, err := tx.Exec(`UPDATE task_triggers SET last_due_at = $2, updated_at = clock_timestamp() WHERE id = $1`, trigger.ID, startupAt)
@@ -244,7 +244,7 @@ func (s *Store) dispatchOneSchedule(ctx context.Context, excluded ...string) (bo
 				return err
 			}
 		}
-		if _, err := s.admitScheduledOccurrence(tx, definition, trigger, due.Last, "schedule"); err != nil {
+		if _, err := s.admitScheduledOccurrence(tx, definition, trigger, due.Last, "schedule", nil); err != nil {
 			return deferAnalysisBudget(err, definition, trigger, "schedule")
 		}
 		return advanceSchedule(tx, trigger.ID, due)
@@ -395,14 +395,15 @@ func recordMissedOccurrences(tx library.OwnedTx, trigger Trigger, first, last ti
 }
 
 type scheduledOccurrenceReceipt struct {
-	RunID       *string
-	Disposition string
+	RunID            *string
+	Disposition      string
+	ConsumedSequence int64
 }
 
 // The caller holds the definition and trigger locks, in that order. Admission,
 // occurrence identity, library snapshot, and rule advancement share its fenced
 // transaction; no public Start call can open a second owner transaction.
-func (s *Store) admitScheduledOccurrence(tx library.OwnedTx, definition Definition, trigger Trigger, due time.Time, source string) (scheduledOccurrenceReceipt, error) {
+func (s *Store) admitScheduledOccurrence(tx library.OwnedTx, definition Definition, trigger Trigger, due time.Time, source string, scope *systemEventScope) (scheduledOccurrenceReceipt, error) {
 	var receipt scheduledOccurrenceReceipt
 	err := tx.QueryRow(`SELECT run_id,disposition FROM task_occurrences
         WHERE trigger_id = $1 AND schedule_revision = $2 AND due_at = $3`,
@@ -419,7 +420,7 @@ func (s *Store) admitScheduledOccurrence(tx library.OwnedTx, definition Definiti
 	if err != nil {
 		return scheduledOccurrenceReceipt{}, err
 	}
-	binding, selectedLibraries, err := s.prepareAnalysisAdmission(tx, definition.Key, source, input, nil)
+	binding, selectedLibraries, consumedSequence, err := s.prepareAnalysisAdmission(tx, definition.Key, source, input, nil, scope)
 	if err != nil {
 		return scheduledOccurrenceReceipt{}, err
 	}
@@ -471,7 +472,7 @@ func (s *Store) admitScheduledOccurrence(tx library.OwnedTx, definition Definiti
 			trigger.ScheduleRevision, due, trigger.MaxRuntimeTicks, actorKind, analysisDatabaseInput(input), binding.ConfigurationFingerprint); err != nil {
 			return scheduledOccurrenceReceipt{}, fmt.Errorf("admit scheduled task run: %w", err)
 		}
-		childCount, err := s.bindAnalysisChildren(tx, runID, definition.Key, input, binding, selectedLibraries)
+		childCount, err := s.bindAnalysisChildren(tx, runID, definition.Key, input, binding, selectedLibraries, scope)
 		if err != nil {
 			return scheduledOccurrenceReceipt{}, fmt.Errorf("snapshot scheduled task libraries: %w", err)
 		}
@@ -498,5 +499,5 @@ func (s *Store) admitScheduledOccurrence(tx library.OwnedTx, definition Definiti
 		due, disposition, runID); err != nil {
 		return scheduledOccurrenceReceipt{}, fmt.Errorf("record scheduled task admission: %w", err)
 	}
-	return scheduledOccurrenceReceipt{RunID: &runID, Disposition: disposition}, nil
+	return scheduledOccurrenceReceipt{RunID: &runID, Disposition: disposition, ConsumedSequence: consumedSequence}, nil
 }

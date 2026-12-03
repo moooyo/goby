@@ -40,14 +40,29 @@ var nfoRecoveryDueItem = nfoRecoveryDueSQL + ` AND ` + ordinaryItemSQL("i")
 // SnapshotNFORecoveryChildren admits only confirmed, due work from completed
 // scans. The new executor gets its own live source grant, not the scan's.
 func SnapshotNFORecoveryChildren(tx OwnedTx, runID string) (int64, error) {
+	return SnapshotNFORecoveryChildrenForLibraries(tx, runID, nil)
+}
+
+// SnapshotNFORecoveryChildrenForLibraries restricts NFO recovery child
+// snapshotting to libraryIDs when non-nil.
+func SnapshotNFORecoveryChildrenForLibraries(tx OwnedTx, runID string, libraryIDs []string) (int64, error) {
 	if tx == nil || !validTaskChildID(runID) {
 		return 0, ErrInvalidInput
 	}
-	tag, err := tx.Exec(`INSERT INTO task_run_children(id,run_id,library_id,library_name,ordinal)
+	if libraryIDs != nil && len(libraryIDs) == 0 {
+		return 0, nil
+	}
+	query := `INSERT INTO task_run_children(id,run_id,library_id,library_name,ordinal)
 		SELECT md5($1||':'||l.id),$1,l.id,l.name,(row_number() OVER(ORDER BY l.id)-1)::integer
 		FROM task_runs run CROSS JOIN libraries l WHERE run.id=$1 AND l.collection_type IN ('movies','tvshows','mixed')
-		AND COALESCE((l.options->>'EnableLocalMetadata')::boolean,true)
-		AND EXISTS(SELECT 1 FROM `+nfoRecoveryTables+` WHERE i.library_id=l.id AND `+nfoRecoveryDueItem+`)`, runID)
+		AND COALESCE((l.options->>'EnableLocalMetadata')::boolean,true)`
+	args := []any{runID}
+	if len(libraryIDs) > 0 {
+		query += ` AND l.id=ANY($2::text[])`
+		args = append(args, libraryIDs)
+	}
+	query += ` AND EXISTS(SELECT 1 FROM ` + nfoRecoveryTables + ` WHERE i.library_id=l.id AND ` + nfoRecoveryDueItem + `)`
+	tag, err := tx.Exec(query, args...)
 	return tag.RowsAffected(), err
 }
 
@@ -385,7 +400,7 @@ func (s *Store) regenerateNFOTarget(ctx context.Context, grant *internalTaskSour
 			return err
 		}
 		if status == "awaiting_import" {
-			if err := systemevents.Record(taskSourcePublicationTx{ctx: work, tx: tx}.Exec, systemevents.LocalMetadataIngestRequested); err != nil {
+			if err := systemevents.RecordForLibrary(taskSourcePublicationTx{ctx: work, tx: tx}.Exec, systemevents.LocalMetadataIngestRequested, grant.libraryID); err != nil {
 				return err
 			}
 		}

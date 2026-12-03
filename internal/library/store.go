@@ -298,37 +298,37 @@ func (s *Store) createLibraryWithCaptureAttempt(ctx context.Context, administrat
 		return Library{}, err
 	}
 	if options.EnableIntroDetection {
-		if err := systemevents.Record((catalogActivityTx{tx: tx}).Exec, systemevents.IntroAnalysisRequested); err != nil {
+		if err := systemevents.RecordForLibrary((catalogActivityTx{tx: tx}).Exec, systemevents.IntroAnalysisRequested, id); err != nil {
 			return Library{}, err
 		}
 	}
 	if options.EnableOnlineImages {
-		if err := systemevents.Record((catalogActivityTx{tx: tx}).Exec, systemevents.OnlineImagesRequested); err != nil {
+		if err := systemevents.RecordForLibrary((catalogActivityTx{tx: tx}).Exec, systemevents.OnlineImagesRequested, id); err != nil {
 			return Library{}, err
 		}
 	}
 	if options.EnablePreviewGeneration {
-		if err := systemevents.Record((catalogActivityTx{tx: tx}).Exec, systemevents.PreviewGenerationRequested); err != nil {
+		if err := systemevents.RecordForLibrary((catalogActivityTx{tx: tx}).Exec, systemevents.PreviewGenerationRequested, id); err != nil {
 			return Library{}, err
 		}
 	}
 	if options.EnableBackgroundPreviewGeneration {
-		if err := systemevents.Record((catalogActivityTx{tx: tx}).Exec, systemevents.BackgroundPreviewGenerationRequested); err != nil {
+		if err := systemevents.RecordForLibrary((catalogActivityTx{tx: tx}).Exec, systemevents.BackgroundPreviewGenerationRequested, id); err != nil {
 			return Library{}, err
 		}
 	}
 	if options.EnableAudioWaveformGeneration {
-		if err := systemevents.Record((catalogActivityTx{tx: tx}).Exec, systemevents.AudioWaveformGenerationRequested); err != nil {
+		if err := systemevents.RecordForLibrary((catalogActivityTx{tx: tx}).Exec, systemevents.AudioWaveformGenerationRequested, id); err != nil {
 			return Library{}, err
 		}
 	}
 	if options.EnableCreditsDetection {
-		if err := systemevents.Record((catalogActivityTx{tx: tx}).Exec, systemevents.CreditsAnalysisRequested); err != nil {
+		if err := systemevents.RecordForLibrary((catalogActivityTx{tx: tx}).Exec, systemevents.CreditsAnalysisRequested, id); err != nil {
 			return Library{}, err
 		}
 	}
 	if options.EnableSubtitleTimelineGeneration {
-		if err := systemevents.Record((catalogActivityTx{tx: tx}).Exec, systemevents.SubtitleTimelineGenerationRequested); err != nil {
+		if err := systemevents.RecordForLibrary((catalogActivityTx{tx: tx}).Exec, systemevents.SubtitleTimelineGenerationRequested, id); err != nil {
 			return Library{}, err
 		}
 	}

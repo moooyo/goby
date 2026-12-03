@@ -375,15 +375,22 @@ func (s *Store) finishScanIngestWork(tx OwnedTx, job Job) error {
 	}
 	for _, signal := range []struct {
 		pending bool
+		scoped  bool
 		event   systemevents.Event
 	}{
-		{local, systemevents.LocalMetadataIngestRequested},
-		{online && s.enrichOnlineMetadata, systemevents.OnlineMetadataIngestRequested},
-		{(seek && s.deferVideoSeek) || (audioTiming && s.deferAudioTiming), systemevents.VideoSeekIngestRequested},
-		{dolbyVision && s.DolbyVisionVerificationConfigured(), systemevents.DolbyVisionVerificationRequested},
+		{local, true, systemevents.LocalMetadataIngestRequested},
+		{online && s.enrichOnlineMetadata, true, systemevents.OnlineMetadataIngestRequested},
+		{(seek && s.deferVideoSeek) || (audioTiming && s.deferAudioTiming), true, systemevents.VideoSeekIngestRequested},
+		{dolbyVision && s.DolbyVisionVerificationConfigured(), false, systemevents.DolbyVisionVerificationRequested},
 	} {
 		if signal.pending {
-			if err := systemevents.Record(tx.Exec, signal.event); err != nil {
+			var err error
+			if signal.scoped {
+				err = systemevents.RecordForLibrary(tx.Exec, signal.event, job.LibraryID)
+			} else {
+				err = systemevents.Record(tx.Exec, signal.event)
+			}
+			if err != nil {
 				return err
 			}
 		}

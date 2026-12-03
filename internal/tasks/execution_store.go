@@ -36,50 +36,85 @@ func (s *Store) nextAnalysisRun(ctx context.Context, previousKey string) (string
 	return id, err
 }
 
-func (s *Store) snapshotChildren(tx library.OwnedTx, runID, key string) (int64, error) {
+func (s *Store) snapshotChildren(tx library.OwnedTx, runID, key string, scope *systemEventScope) (int64, error) {
+	var scopedLibraryIDs []string
+	if scope != nil && scope.scoped {
+		var err error
+		scopedLibraryIDs, err = loadScopedLibraryIDs(tx, scope)
+		if err != nil {
+			return 0, err
+		}
+	}
 	if key == library.TaskLocalMetadataIngestKey || key == library.TaskLocalArtworkIngestKey {
-		return library.SnapshotLocalMetadataIngestChildren(tx, runID, key)
+		return library.SnapshotLocalMetadataIngestChildrenForLibraries(tx, runID, key, scopedLibraryIDs)
 	}
 	if key == library.TaskOnlineMetadataIngestKey {
-		return library.SnapshotOnlineMetadataIngestChildren(tx, runID)
+		return library.SnapshotOnlineMetadataIngestChildrenForLibraries(tx, runID, scopedLibraryIDs)
 	}
 	if key == library.TaskVideoSeekIngestKey {
-		return library.SnapshotVideoSeekIngestChildren(tx, runID)
+		return library.SnapshotVideoSeekIngestChildrenForLibraries(tx, runID, scopedLibraryIDs)
 	}
 	if key == library.TaskDolbyVisionVerificationKey {
 		return library.SnapshotDolbyVisionVerificationChildren(tx, runID)
 	}
 	if key == library.TaskNFORecoveryKey {
-		return library.SnapshotNFORecoveryChildren(tx, runID)
+		return library.SnapshotNFORecoveryChildrenForLibraries(tx, runID, scopedLibraryIDs)
 	}
 	if key == library.TaskOnlineImagesKey {
-		return library.SnapshotOnlineImageTaskChildren(tx, runID)
+		return library.SnapshotOnlineImageTaskChildrenForLibraries(tx, runID, scopedLibraryIDs)
 	}
 	if key == library.TaskSubtitleTimelineGenerationKey {
-		tag, err := tx.Exec(`INSERT INTO task_run_children(id,run_id,library_id,library_name,ordinal)
+		if scopedLibraryIDs != nil && len(scopedLibraryIDs) == 0 {
+			return 0, nil
+		}
+		query := `INSERT INTO task_run_children(id,run_id,library_id,library_name,ordinal)
 			SELECT md5($1||':'||l.id),$1,l.id,l.name,(row_number() OVER (ORDER BY l.id)-1)::integer FROM libraries l
-			WHERE l.collection_type IN ('movies','tvshows','mixed') AND
-			(l.options->'EnableSubtitleTimelineGeneration'='true'::jsonb OR EXISTS(
+			WHERE l.collection_type IN ('movies','tvshows','mixed')`
+		args := []any{runID}
+		if len(scopedLibraryIDs) > 0 {
+			query += ` AND l.id=ANY($2::text[])`
+			args = append(args, scopedLibraryIDs)
+		}
+		query += ` AND (l.options->'EnableSubtitleTimelineGeneration'='true'::jsonb OR EXISTS(
 			 SELECT 1 FROM subtitle_timeline_queue q JOIN items i ON i.id=q.item_id
-			 WHERE i.library_id=l.id AND q.requested_revision>q.completed_revision AND q.manual))`, runID)
+			 WHERE i.library_id=l.id AND q.requested_revision>q.completed_revision AND q.manual))`
+		tag, err := tx.Exec(query, args...)
 		return tag.RowsAffected(), err
 	}
 	if key == library.TaskAudioWaveformGenerationKey {
-		tag, err := tx.Exec(`INSERT INTO task_run_children(id,run_id,library_id,library_name,ordinal)
+		if scopedLibraryIDs != nil && len(scopedLibraryIDs) == 0 {
+			return 0, nil
+		}
+		query := `INSERT INTO task_run_children(id,run_id,library_id,library_name,ordinal)
 			SELECT md5($1||':'||l.id),$1,l.id,l.name,(row_number() OVER (ORDER BY l.id)-1)::integer FROM libraries l
-			WHERE l.collection_type IN ('movies','tvshows','mixed') AND
-			(l.options->'EnableAudioWaveformGeneration'='true'::jsonb OR EXISTS(
+			WHERE l.collection_type IN ('movies','tvshows','mixed')`
+		args := []any{runID}
+		if len(scopedLibraryIDs) > 0 {
+			query += ` AND l.id=ANY($2::text[])`
+			args = append(args, scopedLibraryIDs)
+		}
+		query += ` AND (l.options->'EnableAudioWaveformGeneration'='true'::jsonb OR EXISTS(
 			 SELECT 1 FROM audio_waveform_queue q JOIN items i ON i.id=q.item_id
-			 WHERE i.library_id=l.id AND q.requested_revision>q.completed_revision AND q.manual))`, runID)
+			 WHERE i.library_id=l.id AND q.requested_revision>q.completed_revision AND q.manual))`
+		tag, err := tx.Exec(query, args...)
 		return tag.RowsAffected(), err
 	}
 	if key == library.TaskBackgroundPreviewGenerationKey {
-		tag, err := tx.Exec(`INSERT INTO task_run_children(id,run_id,library_id,library_name,ordinal)
+		if scopedLibraryIDs != nil && len(scopedLibraryIDs) == 0 {
+			return 0, nil
+		}
+		query := `INSERT INTO task_run_children(id,run_id,library_id,library_name,ordinal)
 			SELECT md5($1||':'||l.id),$1,l.id,l.name,(row_number() OVER (ORDER BY l.id)-1)::integer FROM libraries l
-			WHERE l.collection_type IN ('movies','tvshows','mixed') AND
-			(l.options->'EnableBackgroundPreviewGeneration'='true'::jsonb OR EXISTS(
+			WHERE l.collection_type IN ('movies','tvshows','mixed')`
+		args := []any{runID}
+		if len(scopedLibraryIDs) > 0 {
+			query += ` AND l.id=ANY($2::text[])`
+			args = append(args, scopedLibraryIDs)
+		}
+		query += ` AND (l.options->'EnableBackgroundPreviewGeneration'='true'::jsonb OR EXISTS(
 			 SELECT 1 FROM background_preview_queue q JOIN items i ON i.id=q.item_id
-			 WHERE i.library_id=l.id AND q.requested_revision>q.completed_revision AND q.manual))`, runID)
+			 WHERE i.library_id=l.id AND q.requested_revision>q.completed_revision AND q.manual))`
+		tag, err := tx.Exec(query, args...)
 		return tag.RowsAffected(), err
 	}
 	entry, generic := s.executors.lookup(key)

@@ -127,6 +127,7 @@ func recordNFORecovery(ctx context.Context, tx pgx.Tx, target metadataIngestTarg
 	// A new scan's import key can reauthorize the same damaged file. A probe
 	// result or a repeated observation must not grant another write budget.
 	var signal bool
+	var libraryID string
 	err := tx.QueryRow(ctx, `INSERT INTO local_nfo_recovery_work AS w
 		(item_id,source_key,directory_identity,root_identity,relative_path,media_change_ns,version,reason)
 		SELECT item_id,source_key,$3,$4,$5,$6,$7,$8 FROM local_metadata_ingest WHERE item_id=$1 AND scan_job_id=$2 AND import_nfo
@@ -138,15 +139,18 @@ func recordNFORecovery(ctx context.Context, tx pgx.Tx, target metadataIngestTarg
 		retry_at=CASE WHEN `+sameNFORecoveryDamageSQL+` THEN w.retry_at ELSE '-infinity' END,
 		status=CASE WHEN `+sameNFORecoveryDamageSQL+` THEN w.status ELSE 'pending' END
 		WHERE w.source_key<>EXCLUDED.source_key OR NOT (`+sameNFORecoveryDamageSQL+`)
-		RETURNING status='pending' AND attempts=0`, target.id, target.jobID, evidence.directory, evidence.root,
-		evidence.path, evidence.changeNS, evidence.version, evidence.reason).Scan(&signal)
+		RETURNING status='pending' AND attempts=0, COALESCE((SELECT library_id FROM items WHERE id=w.item_id),'')`, target.id, target.jobID, evidence.directory, evidence.root,
+		evidence.path, evidence.changeNS, evidence.version, evidence.reason).Scan(&signal, &libraryID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
 	if err != nil || !signal {
 		return err
 	}
-	return systemevents.Record(taskSourcePublicationTx{ctx: ctx, tx: tx}.Exec, systemevents.NFORecoveryRequested)
+	if libraryID == "" {
+		return systemevents.Record(taskSourcePublicationTx{ctx: ctx, tx: tx}.Exec, systemevents.NFORecoveryRequested)
+	}
+	return systemevents.RecordForLibrary(taskSourcePublicationTx{ctx: ctx, tx: tx}.Exec, systemevents.NFORecoveryRequested, libraryID)
 }
 
 // Only the primary sidecar name can be eligible for recovery. Movie fallbacks

@@ -108,6 +108,7 @@ var publishedMigrations = [...]publishedMigration{
 	{82, "0082_seek_index_yield.sql", "cb4b8f83fdd8f4b2800f7a15077847a918e909871c70cc12d3ab04d460ff531a"},
 	{83, "0083_scan_target_paths.sql", "716cba34a78d3583f4748f60370cf4ed108485ae17c466acb0249ee7b9ddd622"},
 	{84, "0084_audio_timing_ingest.sql", "9fab2f98c2f4073a69b7835a2cb2a3bcc3865933ca355dfb110fe3d4a047a288"},
+	{85, "0085_task_event_library_scopes.sql", "414bd961273b5932dbdc62291754f6dbe470401c15fa84e9ffba8fb7286426a5"},
 }
 
 func validatePublishedMigrations(available []migration) error {

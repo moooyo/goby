@@ -67,7 +67,8 @@ func (s *Store) QueueAudioWaveforms(ctx context.Context, actor identity.Principa
 				return ErrNotFound
 			}
 		}
-		tag, err := tx.Exec(`INSERT INTO audio_waveform_queue(item_id,force,manual,actor_user_id,actor_session_id)
+		var libraryIDs []string
+		if err := tx.QueryRow(`WITH queued AS (INSERT INTO audio_waveform_queue(item_id,force,manual,actor_user_id,actor_session_id)
    SELECT i.id,$3,true,$4,$5 FROM items i JOIN libraries l ON l.id=i.library_id
    WHERE `+audioWaveformEligibleSQL+` AND i.type IN ('Movie','Episode') AND l.collection_type IN ('movies','tvshows','mixed')
     AND (cardinality($1::text[])=0 OR i.library_id=ANY($1::text[]))
@@ -86,18 +87,19 @@ func (s *Store) QueueAudioWaveforms(ctx context.Context, actor identity.Principa
       OR EXISTS(SELECT 1 FROM task_runs r WHERE r.task_key=$6 AND r.state='stopping') THEN $3 ELSE audio_waveform_queue.force OR $3 END,
     manual=true,actor_user_id=$4,actor_session_id=$5,
     state=CASE WHEN audio_waveform_queue.state='running' THEN 'running' ELSE 'pending' END,
-    requested_at=clock_timestamp(),error_code=''`, selection.LibraryIDs, selection.ItemIDs, selection.Force, actor.User.ID, actor.SessionID, TaskAudioWaveformGenerationKey)
-		if err != nil {
+    requested_at=clock_timestamp(),error_code=''
+   RETURNING item_id)
+   SELECT count(*)::bigint, COALESCE(array_agg(DISTINCT i.library_id ORDER BY i.library_id), '{}'::text[])
+   FROM queued q JOIN items i ON i.id=q.item_id`, selection.LibraryIDs, selection.ItemIDs, selection.Force, actor.User.ID, actor.SessionID, TaskAudioWaveformGenerationKey).Scan(&result.Queued, &libraryIDs); err != nil {
 			return err
 		}
-		result.Queued = tag.RowsAffected()
 		if requestID != "" {
 			if _, err := tx.Exec(`INSERT INTO audio_waveform_requests(request_id,fingerprint,queued) VALUES($1,$2,$3)`, requestID, fingerprint, result.Queued); err != nil {
 				return err
 			}
 		}
 		if result.Queued > 0 {
-			return systemevents.Record(tx.Exec, systemevents.AudioWaveformGenerationRequested)
+			return systemevents.RecordForLibraries(tx.Exec, systemevents.AudioWaveformGenerationRequested, libraryIDs)
 		}
 		return nil
 	})
@@ -147,7 +149,7 @@ func (s *Store) RequestAudioWaveformContinuation(ctx context.Context, fence Anal
 			return err
 		}
 		if pending {
-			return systemevents.Record(tx.Exec, systemevents.AudioWaveformGenerationRequested)
+			return systemevents.RecordForLibrary(tx.Exec, systemevents.AudioWaveformGenerationRequested, libraryID)
 		}
 		return nil
 	})

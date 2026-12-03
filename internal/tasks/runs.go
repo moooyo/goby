@@ -75,7 +75,7 @@ func (s *Store) Start(ctx context.Context, actor Actor, request StartRequest) (A
 		if !definition.Enabled {
 			return ErrDisabled
 		}
-		binding, selectedLibraries, err := s.prepareAnalysisAdmission(tx, definition.Key, source, input, &actor)
+		binding, selectedLibraries, _, err := s.prepareAnalysisAdmission(tx, definition.Key, source, input, &actor, nil)
 		if err != nil {
 			return err
 		}
@@ -121,7 +121,7 @@ func (s *Store) Start(ctx context.Context, actor Actor, request StartRequest) (A
 			}
 			// A per-run random namespace and stable library IDs give every
 			// snapshot child an independent deterministic 32-hex identity.
-			childCount, err := s.bindAnalysisChildren(tx, id, definition.Key, input, binding, selectedLibraries)
+			childCount, err := s.bindAnalysisChildren(tx, id, definition.Key, input, binding, selectedLibraries, nil)
 			if err != nil {
 				return fmt.Errorf("snapshot task libraries: %w", err)
 			}

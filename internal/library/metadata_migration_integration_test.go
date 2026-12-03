@@ -546,7 +546,7 @@ func TestMetadataMigrationFromThirteenPreservesEveryExistingTableAndProjection(t
 	expectedAdditions = append(expectedAdditions, "local_metadata_ingest", "video_seek_ingest", "backup_policy", "backup_policy_runs", "backup_publication_receipts",
 		"admin_notification_destinations", "admin_notification_deliveries", "provider_configuration", "server_policy_settings",
 		"series_display_orders", "series_display_order_entries", "user_activity", "local_nfo_recovery_sources", "local_nfo_recovery_work",
-		"scan_pending_targets", "audio_timing_ingest")
+		"scan_pending_targets", "audio_timing_ingest", "task_event_scope_cursors", "task_event_library_scopes")
 	sort.Strings(expectedAdditions)
 	if !reflect.DeepEqual(additions, expectedAdditions) {
 		t.Errorf("metadata migration created unexpected tables: %+v", additions)

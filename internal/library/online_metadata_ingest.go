@@ -95,16 +95,32 @@ const onlineMetadataIngestEligibleSQL = `q.enrich_online AND NOT q.import_nfo
 // SnapshotOnlineMetadataIngestChildren admits libraries with local work already
 // accepted. The worker rechecks ancestry and matching facts before publication.
 func SnapshotOnlineMetadataIngestChildren(tx OwnedTx, runID string) (int64, error) {
+	return SnapshotOnlineMetadataIngestChildrenForLibraries(tx, runID, nil)
+}
+
+// SnapshotOnlineMetadataIngestChildrenForLibraries restricts online metadata
+// ingest child snapshotting to libraryIDs when non-nil.
+func SnapshotOnlineMetadataIngestChildrenForLibraries(tx OwnedTx, runID string, libraryIDs []string) (int64, error) {
 	if tx == nil || !validTaskChildID(runID) {
 		return 0, ErrInvalidInput
 	}
-	tag, err := tx.Exec(`INSERT INTO task_run_children(id,run_id,library_id,library_name,ordinal)
+	if libraryIDs != nil && len(libraryIDs) == 0 {
+		return 0, nil
+	}
+	query := `INSERT INTO task_run_children(id,run_id,library_id,library_name,ordinal)
 		SELECT md5($1||':'||l.id),$1,l.id,l.name,(row_number() OVER (ORDER BY l.id)-1)::integer
-		FROM task_runs run CROSS JOIN libraries l WHERE run.id=$1 AND l.collection_type IN ('movies','tvshows','mixed') AND EXISTS(
+		FROM task_runs run CROSS JOIN libraries l WHERE run.id=$1 AND l.collection_type IN ('movies','tvshows','mixed')`
+	args := []any{runID}
+	if len(libraryIDs) > 0 {
+		query += ` AND l.id=ANY($2::text[])`
+		args = append(args, libraryIDs)
+	}
+	query += ` AND EXISTS(
 		SELECT 1 FROM scan_jobs j JOIN local_metadata_ingest q ON q.scan_job_id=j.id JOIN items i ON i.id=q.item_id
 		JOIN library_roots r ON r.id=i.root_id AND r.library_id=i.library_id
-		WHERE i.library_id=l.id AND `+onlineMetadataIngestEligibleSQL+` AND `+ordinaryItemSQL("i")+`
-		AND `+scanIngestAutomaticGenerationSQL+`)`, runID)
+		WHERE i.library_id=l.id AND ` + onlineMetadataIngestEligibleSQL + ` AND ` + ordinaryItemSQL("i") + `
+		AND ` + scanIngestAutomaticGenerationSQL + `)`
+	tag, err := tx.Exec(query, args...)
 	return tag.RowsAffected(), err
 }
 
@@ -422,7 +438,7 @@ func (s *Store) enrichOnlineIngestTarget(ctx context.Context, client OnlineMetad
 			}
 		}
 		if !imagesPending && before.onlineImages && (normalized != nil || before.knownID != "" || providers.MetadataID("tmdb", before.query.Type, before.query.ProviderIDs) != "") {
-			if err := systemevents.Record(view.Exec, systemevents.OnlineImagesRequested); err != nil {
+			if err := systemevents.RecordForLibrary(view.Exec, systemevents.OnlineImagesRequested, libraryID); err != nil {
 				return err
 			}
 		}
