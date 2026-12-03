@@ -72,7 +72,7 @@ func (s *Server) playbackReport(event string) http.HandlerFunc {
 			s.playbackError(w, r, err)
 			return
 		}
-		if principal.User.ID != "" && !play.IsDynamic {
+		if principal.User.ID != "" && !play.IsDynamic && !play.CoalescedUserData {
 			s.notifier.Enqueue(principal.User.ID, data.ItemID, false)
 		}
 		if event == "Stopped" {

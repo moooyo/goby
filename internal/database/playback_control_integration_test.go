@@ -70,7 +70,7 @@ func TestPlaybackControlPoolPreservesBoundIdentityAndApplicationBudget(t *testin
 		 AND classid=$2::oid AND objid=$3::oid AND objsubid=1 AND NOT pid=ANY($1::bigint[]))`,
 		pids, uint32(uint64(4919415424202458201)>>32), uint32(uint64(4919415424202458201)&0xffffffff)).Scan(&poolBackends, &deploymentBackends)
 	if err != nil || poolBackends != int(database.ApplicationMaxConns) || deploymentBackends != 1 || !lease.Protects(data) {
-		t.Fatal("physical capacity must be sixteen application backends plus one hijacked generation lease")
+		t.Fatalf("physical capacity must be %d application backends plus one hijacked generation lease (got %d/%d)", database.ApplicationMaxConns, poolBackends, deploymentBackends)
 	}
 	t.Logf("application_backends=%d deployment_lease_backends=%d data_max=%d control_max=%d", poolBackends, deploymentBackends, dataConfig.MaxConns, controlConfig.MaxConns)
 }

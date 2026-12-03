@@ -8,8 +8,8 @@ import (
 )
 
 const (
-	DataMaxConns            int32 = 12
-	PlaybackControlMaxConns int32 = 4
+	DataMaxConns            int32 = 24
+	PlaybackControlMaxConns int32 = 8
 	ApplicationMaxConns           = DataMaxConns + PlaybackControlMaxConns
 )
 

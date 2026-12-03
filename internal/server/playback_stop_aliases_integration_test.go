@@ -510,6 +510,9 @@ func TestHTTPPlaybackStopAliasesStopActualEncoderWithReservedCapacity(t *testing
 				if err := f.app.Close(cleanup); err != nil {
 					t.Fatal("stop-alias Store close did not actually drain its ownership")
 				}
+				audioHTTPWait(t, "closed stop-alias owners retained a database connection", func() bool {
+					return f.pool.Stat().AcquiredConns() == 0 && f.control.Stat().AcquiredConns() == 0
+				})
 				if f.pool.Stat().AcquiredConns() != 0 || f.control.Stat().AcquiredConns() != 0 || playbackStopAliasSourceFDs(t, fixture.source) != 0 {
 					t.Fatal("closed stop-alias owners retained a connection or source descriptor")
 				}

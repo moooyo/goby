@@ -34,9 +34,29 @@ type PlaySession struct {
 	ApplicationKey                                                    bool
 	ApplicationClientID                                               string
 	IsDynamic                                                         bool
+	CoalescedUserData                                                 bool `json:"-"`
 	counted                                                           bool
 	live                                                              bool
 	clientCorrelated                                                  bool
+}
+
+const progressUserDataCoalesceTicks = 15 * media.TicksPerSecond
+
+func shouldCoalesceProgressUserData(event string, report PlaybackReport, previousSession PlaySession, nextState string, countNow bool, nextPosition int64, data UserData) bool {
+	if event != "Progress" || !strings.EqualFold(report.EventName, "TimeUpdate") {
+		return false
+	}
+	if countNow || nextState != "Playing" || previousSession.State != "Playing" {
+		return false
+	}
+	if report.PlayerState != nil && (report.PlayerState.AudioStreamIndex != nil || report.PlayerState.SubtitleStreamIndex != nil) {
+		return false
+	}
+	delta := nextPosition - data.PlaybackPositionTicks
+	if delta < 0 {
+		delta = -delta
+	}
+	return delta < progressUserDataCoalesceTicks
 }
 
 // Event reports use database-lock processing order. Position may move backward for seeks;
@@ -910,27 +930,31 @@ func (s *Store) reportPlaybackAttempt(ctx context.Context, owner PlaybackOwner, 
 		return PlaySession{}, UserData{}, false, fmt.Errorf("persist playback report: %w", err)
 	}
 	if event != "Ping" && !owner.ApplicationKey && !session.IsDynamic {
-		if countNow && data.PlayCount < math.MaxInt32 {
-			data.PlayCount++
-		}
-		data.PlaybackPositionTicks = position
-		if event == "Stopped" {
-			var completed bool
-			data.PlaybackPositionTicks, completed = stopPosition(position, item.duration)
-			data.Played = data.Played || completed
-		}
-		data, err = scanUserData(tx.QueryRow(ctx, `UPDATE user_item_data SET playback_position_ticks = $3,
-			play_count = $4, played = $5, last_played_at = CASE WHEN $6 THEN clock_timestamp() ELSE last_played_at END,
-			updated_at = clock_timestamp() WHERE user_id = $1 AND item_id = $2 RETURNING `+userDataColumns,
-			owner.UserID, item.id, data.PlaybackPositionTicks, data.PlayCount, data.Played, countNow))
-		if err != nil {
-			return PlaySession{}, UserData{}, false, fmt.Errorf("persist playback user data: %w", err)
-		}
-		if err := rememberPlaybackSelections(ctx, tx, owner, item.id, session.MediaSourceID, report.PlayerState); err != nil {
-			return PlaySession{}, UserData{}, false, err
-		}
-		if err := notificationjournal.RecordUserData(ctx, tx, owner.UserID, notificationjournal.Reference{Kind: "Item", ID: item.id}, false); err != nil {
-			return PlaySession{}, UserData{}, false, err
+		if shouldCoalesceProgressUserData(event, report, previousSession, state, countNow, position, data) {
+			session.CoalescedUserData = true
+		} else {
+			if countNow && data.PlayCount < math.MaxInt32 {
+				data.PlayCount++
+			}
+			data.PlaybackPositionTicks = position
+			if event == "Stopped" {
+				var completed bool
+				data.PlaybackPositionTicks, completed = stopPosition(position, item.duration)
+				data.Played = data.Played || completed
+			}
+			data, err = scanUserData(tx.QueryRow(ctx, `UPDATE user_item_data SET playback_position_ticks = $3,
+				play_count = $4, played = $5, last_played_at = CASE WHEN $6 THEN clock_timestamp() ELSE last_played_at END,
+				updated_at = clock_timestamp() WHERE user_id = $1 AND item_id = $2 RETURNING `+userDataColumns,
+				owner.UserID, item.id, data.PlaybackPositionTicks, data.PlayCount, data.Played, countNow))
+			if err != nil {
+				return PlaySession{}, UserData{}, false, fmt.Errorf("persist playback user data: %w", err)
+			}
+			if err := rememberPlaybackSelections(ctx, tx, owner, item.id, session.MediaSourceID, report.PlayerState); err != nil {
+				return PlaySession{}, UserData{}, false, err
+			}
+			if err := notificationjournal.RecordUserData(ctx, tx, owner.UserID, notificationjournal.Reference{Kind: "Item", ID: item.id}, false); err != nil {
+				return PlaySession{}, UserData{}, false, err
+			}
 		}
 	}
 	if err := recordPlaybackObservations(ctx, tx, owner, previousSession, session); err != nil {
