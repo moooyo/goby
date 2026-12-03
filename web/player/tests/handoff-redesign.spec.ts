@@ -72,7 +72,7 @@ test('detail requires clicking play button, hides empty seasons, and handles una
   await page.route('**/emby/Shows/deep/Episodes?*', route => route.fulfill({ json: { Items: [], TotalRecordCount: 0 } }));
   await page.route('**/emby/Items/deep/Similar?*', route => route.fulfill({ json: { Items: [], TotalRecordCount: 0 } }));
   await page.goto('/#/detail/deep');
-  await expect(activePanel.locator('.detail-unavailable')).toContainText('暂无可播放剧集');
+  await expect(activePanel.locator('.detail-unavailable strong')).toHaveText('暂无可播放剧集');
   await expect(activePanel.locator('.play-disc')).toHaveCount(0);
   await expect(page.getByRole('navigation', { name: '页面分页' }).getByRole('button', { name: '剧集', exact: true })).toHaveCount(0);
   await expect(page.getByRole('navigation', { name: '页面分页' }).getByRole('button', { name: '媒体信息', exact: true })).toHaveCount(0);
@@ -86,13 +86,22 @@ test('movies catalog supports immersive backdrop, auto-load, pinyin A-Z jump and
   await expect(page.locator('.catalog-more')).toHaveCount(0);
   await expect(page.locator('.poster-card')).toHaveCount(19);
 
-  // A-Z rail is visible; clicking a letter auto-switches to 名称 sort (Chinese pinyin order)
+  // A-Z rail is visible; clicking an empty or enabled letter auto-switches to 名称 sort and shows bubble briefly
   const azRail = page.getByRole('navigation', { name: '按首字母跳转' });
   await expect(azRail).toBeVisible();
-  const enabledLetters = azRail.locator('button:not(.is-off)');
-  const firstLetterBtn = enabledLetters.last();
-  await firstLetterBtn.dispatchEvent('pointerdown', { pointerId: 1, pointerType: 'mouse', clientY: (await firstLetterBtn.boundingBox())!.y + 10 });
+  const emptyLetterBtn = azRail.locator('button.is-off').first();
+  if (await emptyLetterBtn.count()) {
+    const emptyBox = (await emptyLetterBtn.boundingBox())!;
+    await emptyLetterBtn.dispatchEvent('pointerdown', { pointerId: 1, pointerType: 'mouse', clientY: emptyBox.y + emptyBox.height / 2 });
+    await expect(azRail.locator('.az-bubble')).toBeVisible();
+    await emptyLetterBtn.dispatchEvent('pointerup', { pointerId: 1, pointerType: 'mouse' });
+  } else {
+    const firstLetterBtn = azRail.locator('button:not(.is-off)').last();
+    const box = (await firstLetterBtn.boundingBox())!;
+    await firstLetterBtn.dispatchEvent('pointerdown', { pointerId: 1, pointerType: 'mouse', clientY: box.y + box.height / 2 });
+  }
   await expect(page.getByRole('button', { name: '排序', exact: true })).toContainText('名称');
+  await expect(azRail.locator('button.is-cur')).toHaveCount(1);
 
   // Filter no results shows removable filter chips
   await page.route('**/emby/Users/fixture-viewer/Items?*', async route => {
@@ -106,6 +115,18 @@ test('movies catalog supports immersive backdrop, auto-load, pinyin A-Z jump and
   await expect(page.locator('.es-chip')).toContainText('4K');
   await page.locator('.es-chip').click();
   await expect(page.locator('.poster-card').first()).toBeVisible();
+});
+
+test('mobile landscape (852x393) fits A-Z rail and catalog without overflow', async ({ page }) => {
+  await page.setViewportSize({ width: 852, height: 393 });
+  await signIn(page);
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '电影', exact: true }).click();
+  const azRail = page.getByRole('navigation', { name: '按首字母跳转' });
+  await expect(azRail).toBeVisible();
+  const box = (await azRail.boundingBox())!;
+  expect(box.y).toBeGreaterThanOrEqual(0);
+  expect(box.y + box.height).toBeLessThanOrEqual(393);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(852);
 });
 
 test('favorites, search, settings and player follow handoff empty-state and copy rules', async ({ page, request }) => {

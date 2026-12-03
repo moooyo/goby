@@ -129,6 +129,8 @@ function Navigation({ route, navigate, session }: { route: Route; navigate: (rou
   const index = links.findIndex(link => link.page === route.page);
   const [scrolled, setScrolled] = useState(false);
   const navRef = useRef<HTMLElement>(null);
+  const indicatorRef = useRef<HTMLSpanElement>(null);
+  const inkRef = useRef<HTMLSpanElement>(null);
   const searchRef = useRef<HTMLButtonElement>(null);
   const settingsRef = useRef<HTMLButtonElement>(null);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -157,13 +159,25 @@ function Navigation({ route, navigate, session }: { route: Route; navigate: (rou
     return () => window.removeEventListener('resize', measure);
   }, []);
   useEffect(() => {
-    if (prevPageRef.current !== route.page && index >= 0 && matchMedia('(max-width: 719px)').matches && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    const prevPage = prevPageRef.current;
+    prevPageRef.current = route.page;
+    if (prevPage === route.page || index < 0 || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    if (matchMedia('(max-width: 719px)').matches) {
       tabRefs.current[index]?.animate(
         [{ transform: 'scale(.86)', opacity: .5 }, { transform: 'scale(1.06)', opacity: 1, offset: .55 }, { transform: 'scale(1)', opacity: 1 }],
         { duration: 420, easing: 'cubic-bezier(.2,.8,.2,1)' },
       );
+    } else if (prevPage === 'detail') {
+      const x = index * 78;
+      indicatorRef.current?.animate(
+        [{ transform: `translate(${x}px, 0px) scale(.6)`, opacity: 0 }, { transform: `translate(${x}px, 0px) scale(1)`, opacity: 1 }],
+        { duration: 420, easing: 'cubic-bezier(.3,1.25,.4,1)' },
+      );
+      inkRef.current?.animate(
+        [{ opacity: 0 }, { opacity: 1 }],
+        { duration: 300, easing: 'cubic-bezier(.2,.8,.2,1)' },
+      );
     }
-    prevPageRef.current = route.page;
   }, [route.page, index]);
   useEffect(() => {
     const update = () => setScrolled((window.scrollY || document.scrollingElement?.scrollTop || 0) > 40);
@@ -185,7 +199,7 @@ function Navigation({ route, navigate, session }: { route: Route; navigate: (rou
       : { clipPath: `inset(0px ${310 - activeTab * 78 - 76}px 0px ${activeTab * 78}px round 20px)`, opacity: 0 };
   const avatarGlyph = Array.from(session.User.Name || '用')[0];
   const avatarTip = `${session.User.Name} · 个人中心`;
-  return <><div className={`top-scrim ${scrolled ? 'is-visible' : ''}`}/>{route.page === 'detail' && <button className="back-button" data-chrome aria-label="返回" onClick={goBack}><Icon name="chevronLeft"/></button>}<nav className="top-nav" ref={navRef} data-chrome aria-label="主导航"><span className="nav-indicator" style={indicatorStyle}/><span className="nav-ink" aria-hidden="true" style={inkStyle}>{links.map(link => <i key={link.page}>{link.name}</i>)}</span>{links.map((link, i) => <button key={link.page} ref={el => { tabRefs.current[i] = el; }} className={`nav-tab ${route.page === link.page ? 'is-active' : ''}`} aria-current={route.page === link.page ? 'page' : undefined} onClick={() => navigate({ page: link.page })}><Icon name={link.icon}/><span>{link.name}</span></button>)}<span className="nav-divider"/><div className="nav-tools"><button ref={searchRef} className={route.page === 'search' ? 'is-active' : ''} aria-current={route.page === 'search' ? 'page' : undefined} aria-label="搜索" data-tip="搜索  /" onClick={() => navigate({ page: 'search' })}><Icon name="search" size={20}/></button><button ref={settingsRef} className={route.page === 'settings' ? 'is-active' : ''} aria-current={route.page === 'settings' ? 'page' : undefined} aria-label="个人中心" data-tip={avatarTip} onClick={() => navigate({ page: 'settings' })}><span className="avatar">{avatarGlyph}</span></button></div></nav><div className="mobile-tools"><button className={route.page === 'search' ? 'is-active' : ''} aria-current={route.page === 'search' ? 'page' : undefined} aria-label="搜索" onClick={() => navigate({ page: 'search' })}><Icon name="search" size={21}/></button><button className={route.page === 'settings' ? 'is-active' : ''} aria-current={route.page === 'settings' ? 'page' : undefined} aria-label="个人中心" onClick={() => navigate({ page: 'settings' })}><span className="avatar">{avatarGlyph}</span></button></div></>;
+  return <><div className={`top-scrim ${scrolled ? 'is-visible' : ''}`}/>{route.page === 'detail' && <button className="back-button" data-chrome aria-label="返回" onClick={goBack}><Icon name="chevronLeft"/></button>}<nav className="top-nav" ref={navRef} data-chrome aria-label="主导航"><span className="nav-indicator" ref={indicatorRef} style={indicatorStyle}/><span className="nav-ink" ref={inkRef} aria-hidden="true" style={inkStyle}>{links.map(link => <i key={link.page}>{link.name}</i>)}</span>{links.map((link, i) => <button key={link.page} ref={el => { tabRefs.current[i] = el; }} className={`nav-tab ${route.page === link.page ? 'is-active' : ''}`} aria-current={route.page === link.page ? 'page' : undefined} onClick={() => navigate({ page: link.page })}><Icon name={link.icon}/><span>{link.name}</span></button>)}<span className="nav-divider"/><div className="nav-tools"><button ref={searchRef} className={route.page === 'search' ? 'is-active' : ''} aria-current={route.page === 'search' ? 'page' : undefined} aria-label="搜索" data-tip="搜索  /" onClick={() => navigate({ page: 'search' })}><Icon name="search" size={20}/></button><button ref={settingsRef} className={route.page === 'settings' ? 'is-active' : ''} aria-current={route.page === 'settings' ? 'page' : undefined} aria-label="个人中心" data-tip={avatarTip} onClick={() => navigate({ page: 'settings' })}><span className="avatar">{avatarGlyph}</span></button></div></nav><div className="mobile-tools"><button className={route.page === 'search' ? 'is-active' : ''} aria-current={route.page === 'search' ? 'page' : undefined} aria-label="搜索" onClick={() => navigate({ page: 'search' })}><Icon name="search" size={21}/></button><button className={route.page === 'settings' ? 'is-active' : ''} aria-current={route.page === 'settings' ? 'page' : undefined} aria-label="个人中心" onClick={() => navigate({ page: 'settings' })}><span className="avatar">{avatarGlyph}</span></button></div></>;
 }
 
 export function App() {
