@@ -439,6 +439,12 @@ func (s *Store) GetAnalysisPreviewsFor(ctx context.Context, subject Subject, ite
 	return previews, err
 }
 
+// GetAnalysisSourceAndPreviewsFor proves the physical source once and returns
+// both the current source snapshot and its effective preview references.
+func (s *Store) GetAnalysisSourceAndPreviewsFor(ctx context.Context, subject Subject, itemID, sourceID string) (AnalysisSource, []AnalysisPreview, error) {
+	return s.analysisSourceAndPreviewsFor(ctx, subject, itemID, sourceID, nil)
+}
+
 // GetCurrentAnalysisSourceAndPreviewsFor proves the physical source once and
 // reads its current preview references in a later subject snapshot. The expected
 // revision is checked before reading references, preserving a lease's source

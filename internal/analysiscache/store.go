@@ -318,6 +318,19 @@ func (s *Store) Begin(ctx context.Context, key string, reserveBytes int64) (*Bui
 // Acquire verifies the caller's expected seal and selected content hash before
 // handing out an independent read-only descriptor positioned at byte zero.
 func (s *Store) Acquire(ctx context.Context, key, expectedSeal, name string) (*Lease, error) {
+	return s.acquire(ctx, key, expectedSeal, name, true)
+}
+
+// AcquireVerified verifies the caller's expected seal, directory ownership,
+// manifest integrity, and live file identity (device, inode, mtime, ctime, and
+// size). A full SHA-256 content scan runs once per process lifetime for each
+// recovered artifact identity (or is already established when published by this
+// store), avoiding repeated multi-megabyte archive hashes on hot preview reads.
+func (s *Store) AcquireVerified(ctx context.Context, key, expectedSeal, name string) (*Lease, error) {
+	return s.acquire(ctx, key, expectedSeal, name, false)
+}
+
+func (s *Store) acquire(ctx context.Context, key, expectedSeal, name string, forceHash bool) (*Lease, error) {
 	if !keyPattern.MatchString(key) || !keyPattern.MatchString(expectedSeal) || !allowedArtifact(name) {
 		return nil, ErrInvalidInput
 	}
@@ -446,24 +459,46 @@ func (s *Store) Acquire(ctx context.Context, key, expectedSeal, name string) (*L
 		}
 		return nil, err
 	}
-	digest := sha256.New()
-	count, err := copyWithContext(ctx, digest, io.LimitReader(file, selected.Size+1))
-	if err != nil {
-		return nil, err
-	}
-	if count != selected.Size || hex.EncodeToString(digest.Sum(nil)) != selected.SHA256 {
-		return nil, ErrUnsafe
-	}
 	info, err := file.Stat()
 	if err != nil {
 		return nil, err
 	}
 	identity, err := fileIdentity(info)
-	if err != nil || identity != selected.Identity {
+	if err != nil || info.Size() != selected.Size || identity != selected.Identity {
 		return nil, ErrUnsafe
 	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return nil, err
+	alreadyVerified := false
+	if !forceHash {
+		s.mu.Lock()
+		alreadyVerified = state.verified != nil && state.verified[name] == identity
+		s.mu.Unlock()
+	}
+	if !alreadyVerified {
+		digest := sha256.New()
+		count, err := copyWithContext(ctx, digest, io.LimitReader(file, selected.Size+1))
+		if err != nil {
+			return nil, err
+		}
+		if count != selected.Size || hex.EncodeToString(digest.Sum(nil)) != selected.SHA256 {
+			return nil, ErrUnsafe
+		}
+		afterInfo, err := file.Stat()
+		if err != nil {
+			return nil, err
+		}
+		afterIdentity, err := fileIdentity(afterInfo)
+		if err != nil || afterIdentity != selected.Identity {
+			return nil, ErrUnsafe
+		}
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			return nil, err
+		}
+		s.mu.Lock()
+		if state.verified == nil {
+			state.verified = make(map[string]string, len(entry.Artifacts))
+		}
+		state.verified[name] = afterIdentity
+		s.mu.Unlock()
 	}
 	currentDirectory, err := s.disk.root.Lstat(state.directory)
 	if err != nil || !os.SameFile(beforeDirectory, currentDirectory) {

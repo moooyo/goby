@@ -205,7 +205,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
     }, 2800);
   }, []);
 
-  const report = useCallback((active: ActivePlayback, event: 'Started' | 'Progress' | 'Stopped', immediate = false) => {
+  const report = useCallback((active: ActivePlayback, event: 'Started' | 'Progress' | 'Stopped', immediate = false, eventName?: string) => {
     if (event !== 'Stopped' && (!active.started || active.stopped)) return Promise.resolve();
     const video = videoRef.current;
     const payload: PlaybackEvent = {
@@ -217,6 +217,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
       SubtitleStreamIndex: active.selection.subtitleStreamIndex,
       CanSeek: true, IsMuted: video?.muted ?? false,
       VolumeLevel: Math.round((video?.volume ?? 0.8) * 100), PlaybackRate: video?.playbackRate ?? 1,
+      ...(eventName ? { EventName: eventName } : {}),
     };
     const send = async () => {
       if (!api.matchesSession(active.owner)) return;
@@ -801,7 +802,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
   useEffect(() => {
     const timer = setInterval(() => {
       const active = activeRef.current;
-      if (active?.started && !active.stopped && !videoRef.current?.paused) void report(active, 'Progress');
+      if (active?.started && !active.stopped && !videoRef.current?.paused) void report(active, 'Progress', false, 'TimeUpdate');
     }, 4000);
     const pageHide = () => {
       negotiationRef.current?.abort();
@@ -923,14 +924,14 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
       const alreadyPaused = video.paused;
       video.pause();
       setPlaying(false); setVisible(true);
-      if (alreadyPaused && active.started) { active.position = Math.max(0, video.currentTime); await report(active, 'Progress'); }
+      if (alreadyPaused && active.started) { active.position = Math.max(0, video.currentTime); await report(active, 'Progress', false, 'Pause'); }
     } else {
       setAutoplayBlocked(false);
       const alreadyPlaying = !video.paused;
       // Do not block a following Stop while the browser waits for media or a
       // user gesture. Native playing/pause events report the observed result.
       void video.play().then(() => {
-        if (current() && !active.stopped && alreadyPlaying && active.started) { active.position = Math.max(0, video.currentTime); void report(active, 'Progress'); }
+        if (current() && !active.stopped && alreadyPlaying && active.started) { active.position = Math.max(0, video.currentTime); void report(active, 'Progress', false, 'Unpause'); }
       }).catch(() => {
         if (current() && !active.stopped) { setLoading(false); setPlaying(false); setVisible(true); setAutoplayBlocked(true); appRef.current.notify('浏览器已阻止远程开始播放，请在此设备点按播放。'); }
       });
@@ -1047,7 +1048,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
       const video = videoRef.current;
       if (active.started && !hlsOpening.current && !active.startupRecovery?.pending && video && !video.seeking && Number.isFinite(video.currentTime)) {
         active.position = clamp(video.currentTime, 0, duration || Number.MAX_SAFE_INTEGER);
-        void report(active, 'Progress');
+        void report(active, 'Progress', false, 'SubtitleTrackChange');
       }
       return;
     }
@@ -1164,7 +1165,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
     setAutoplayBlocked(false);
     updateTime();
     if (!active.started) { active.started = true; void report(active, 'Started'); }
-    else void report(active, 'Progress');
+    else void report(active, 'Progress', false, 'Unpause');
     reveal();
   };
 
@@ -1175,7 +1176,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
     if (active?.started && active.session === playback && !active.stopped && !hlsOpening.current) {
       if (videoRef.current?.paused) pauseIntent.current = true;
       updateTime();
-      void report(active, 'Progress');
+      void report(active, 'Progress', false, 'Pause');
     }
   };
 
@@ -1189,7 +1190,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
     const active = activeRef.current;
     if (!active || active.session !== playback || active.stopped || hlsOpening.current || active.startupRecovery?.pending) return;
     updateTime();
-    if (active.started) void report(active, 'Progress');
+    if (active.started) void report(active, 'Progress', false, 'Seek');
   };
 
   const onEnded = () => {

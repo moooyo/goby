@@ -62,8 +62,15 @@ func (r *mediaAnalysisRuntime) OpenPreview(ctx context.Context, principal identi
 		cleanup()
 		return nil, err
 	}
-	current, err := r.server.library.GetCurrentAnalysisSourceFor(ctx, librarySubject(fresh, fresh.User.ID), itemID, sourceID)
+	var current library.AnalysisSource
+	var references []library.AnalysisPreview
+	if r.cache != nil {
+		current, references, err = r.server.library.GetAnalysisSourceAndPreviewsFor(ctx, librarySubject(fresh, fresh.User.ID), itemID, sourceID)
+	} else {
+		current, err = r.server.library.GetCurrentAnalysisSourceFor(ctx, librarySubject(fresh, fresh.User.ID), itemID, sourceID)
+	}
 	if err != nil {
+		r.rememberFailure("", err)
 		cleanup()
 		return nil, err
 	}
@@ -97,10 +104,6 @@ func (r *mediaAnalysisRuntime) OpenPreview(ctx context.Context, principal identi
 		return nil, errors.Join(err, lease.Close())
 	}
 	if r.cache != nil {
-		references, err := r.server.library.GetAnalysisPreviewsFor(work, librarySubject(fresh, fresh.User.ID), itemID, current.MediaSourceID)
-		if err != nil {
-			return fail(err)
-		}
 		// Stored widths are ascending. Width zero chooses the largest physically
 		// available generation, rather than trusting an evicted database row.
 		for index := len(references) - 1; index >= 0; index-- {
@@ -111,7 +114,7 @@ func (r *mediaAnalysisRuntime) OpenPreview(ctx context.Context, principal identi
 			if reference.SourceRevision != current.SourceRevision {
 				return fail(library.ErrAnalysisSourceChanged)
 			}
-			cached, err := r.cache.Acquire(work, reference.CacheKey, reference.Seal, strconv.Itoa(reference.Width)+".bif")
+			cached, err := r.cache.AcquireVerified(work, reference.CacheKey, reference.Seal, strconv.Itoa(reference.Width)+".bif")
 			if errors.Is(err, analysiscache.ErrNotFound) {
 				continue
 			}

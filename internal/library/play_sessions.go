@@ -57,6 +57,13 @@ func playbackResumeBucket(position, duration int64) int {
 	return 0
 }
 
+func sameOptionalStreamIndex(reported, previous *int) bool {
+	if reported == nil {
+		return true
+	}
+	return previous != nil && *reported == *previous
+}
+
 func shouldCoalesceProgressUserData(event string, report PlaybackReport, previousSession PlaySession, nextState string, countNow bool, nextPosition, duration int64, data UserData) bool {
 	if event != "Progress" || !strings.EqualFold(report.EventName, "TimeUpdate") {
 		return false
@@ -64,7 +71,8 @@ func shouldCoalesceProgressUserData(event string, report PlaybackReport, previou
 	if countNow || nextState != "Playing" || previousSession.State != "Playing" {
 		return false
 	}
-	if report.PlayerState != nil && (report.PlayerState.AudioStreamIndex != nil || report.PlayerState.SubtitleStreamIndex != nil) {
+	if report.PlayerState != nil && (!sameOptionalStreamIndex(report.PlayerState.AudioStreamIndex, previousSession.PlayerState.AudioStreamIndex) ||
+		!sameOptionalStreamIndex(report.PlayerState.SubtitleStreamIndex, previousSession.PlayerState.SubtitleStreamIndex)) {
 		return false
 	}
 	// Never coalesce across the 2% Resume entry or 90% completion thresholds so

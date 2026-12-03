@@ -49,26 +49,32 @@ func TestHTTPProgressTimeUpdateCoalescesUserDataAndFlushesOnThresholdOrStateChan
 		return playPos, userDataPos, userDataUpdated
 	}
 
-	// Started writes initial user_item_data (play_count=1, position=0).
+	// Started writes initial user_item_data (play_count=1, position=0) and
+	// records initial track selection hints (matching the bundled web player).
 	postReport("/emby/Sessions/Playing", map[string]any{
-		"PlaySessionId": playbackInfo.PlaySessionID,
-		"ItemId":        f.video.id,
-		"PositionTicks": 0,
+		"PlaySessionId":       playbackInfo.PlaySessionID,
+		"ItemId":              f.video.id,
+		"PositionTicks":       0,
+		"AudioStreamIndex":    1,
+		"SubtitleStreamIndex": -1,
 	})
 	_, userPosAfterStart, updatedAfterStart := readPositions()
 	if userPosAfterStart != 0 {
 		t.Fatalf("user_item_data position after Started = %d, want 0", userPosAfterStart)
 	}
 
-	// Incremental TimeUpdate heartbeats under the 15s coalesce threshold must
-	// update play_sessions in real time while skipping user_item_data writes.
+	// Incremental TimeUpdate heartbeats under the 15s coalesce threshold with
+	// unchanged AudioStreamIndex / SubtitleStreamIndex must update play_sessions
+	// in real time while skipping user_item_data writes.
 	for _, sec := range []int64{3, 6, 9} {
 		postReport("/emby/Sessions/Playing/Progress", map[string]any{
-			"PlaySessionId": playbackInfo.PlaySessionID,
-			"ItemId":        f.video.id,
-			"EventName":     "TimeUpdate",
-			"IsPaused":      false,
-			"PositionTicks": sec * media.TicksPerSecond,
+			"PlaySessionId":       playbackInfo.PlaySessionID,
+			"ItemId":              f.video.id,
+			"EventName":           "TimeUpdate",
+			"IsPaused":            false,
+			"PositionTicks":       sec * media.TicksPerSecond,
+			"AudioStreamIndex":    1,
+			"SubtitleStreamIndex": -1,
 		})
 	}
 	playPos, userPos, updatedAfterCoalesce := readPositions()
@@ -76,20 +82,37 @@ func TestHTTPProgressTimeUpdateCoalescesUserDataAndFlushesOnThresholdOrStateChan
 		t.Fatalf("play_sessions position = %d, want 9s", playPos)
 	}
 	if userPos != 0 || !updatedAfterCoalesce.Equal(updatedAfterStart) {
-		t.Fatalf("TimeUpdate under 15s was not coalesced: user_pos=%d updated=%v (after_start=%v)", userPos, updatedAfterCoalesce, updatedAfterStart)
+		t.Fatalf("TimeUpdate under 15s with unchanged tracks was not coalesced: user_pos=%d updated=%v (after_start=%v)", userPos, updatedAfterCoalesce, updatedAfterStart)
+	}
+
+	// Changing a track index in TimeUpdate must immediately bypass coalescing.
+	postReport("/emby/Sessions/Playing/Progress", map[string]any{
+		"PlaySessionId":       playbackInfo.PlaySessionID,
+		"ItemId":              f.video.id,
+		"EventName":           "TimeUpdate",
+		"IsPaused":            false,
+		"PositionTicks":       10 * media.TicksPerSecond,
+		"AudioStreamIndex":    1,
+		"SubtitleStreamIndex": 2,
+	})
+	playPos, userPos, updatedAfterTrackChange := readPositions()
+	if playPos != 10*media.TicksPerSecond || userPos != 10*media.TicksPerSecond || !updatedAfterTrackChange.After(updatedAfterStart) {
+		t.Fatalf("TimeUpdate with changed subtitle track did not flush user_item_data: play=%d user=%d updated=%v", playPos, userPos, updatedAfterTrackChange)
 	}
 
 	// Crossing the 2% Resume threshold (12s on a 600s video) must immediately
-	// flush user_item_data even though delta (13s) is below the 15s batch window.
+	// flush user_item_data even though delta (3s from 10s) is below 15s.
 	postReport("/emby/Sessions/Playing/Progress", map[string]any{
-		"PlaySessionId": playbackInfo.PlaySessionID,
-		"ItemId":        f.video.id,
-		"EventName":     "TimeUpdate",
-		"IsPaused":      false,
-		"PositionTicks": 13 * media.TicksPerSecond,
+		"PlaySessionId":       playbackInfo.PlaySessionID,
+		"ItemId":              f.video.id,
+		"EventName":           "TimeUpdate",
+		"IsPaused":            false,
+		"PositionTicks":       13 * media.TicksPerSecond,
+		"AudioStreamIndex":    1,
+		"SubtitleStreamIndex": 2,
 	})
 	playPos, userPos, updatedAfterResume := readPositions()
-	if playPos != 13*media.TicksPerSecond || userPos != 13*media.TicksPerSecond || !updatedAfterResume.After(updatedAfterStart) {
+	if playPos != 13*media.TicksPerSecond || userPos != 13*media.TicksPerSecond || !updatedAfterResume.After(updatedAfterTrackChange) {
 		t.Fatalf("13s Resume-boundary TimeUpdate did not flush user_item_data: play=%d user=%d updated=%v", playPos, userPos, updatedAfterResume)
 	}
 

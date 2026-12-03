@@ -723,3 +723,73 @@ func TestCacheGlobalReservationIncludesRootOwnershipBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestCacheAcquireVerifiedReusesIdentityAndRejectsTampering(t *testing.T) {
+	ctx := context.Background()
+	config := cacheTestConfig(t)
+	store := cacheTestOpen(t, config)
+	payload := []byte("verified-bif-archive-bytes")
+	entry := cacheTestPublish(t, store, 1, payload)
+
+	// Published entries are already verified by identity; AcquireVerified returns
+	// a descriptor positioned at byte zero without rescanning the archive.
+	lease, err := store.AcquireVerified(ctx, entry.Key, entry.Seal, "240.bif")
+	if err != nil {
+		t.Fatalf("AcquireVerified after publish: %v", err)
+	}
+	got, err := io.ReadAll(lease.File)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("AcquireVerified read %q, %v", got, err)
+	}
+	if err := lease.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopening starts with an empty verified map: the first AcquireVerified
+	// validates the SHA-256 once and caches the live identity for subsequent reads.
+	reopened := cacheTestOpen(t, config)
+	first, err := reopened.AcquireVerified(ctx, entry.Key, entry.Seal, "240.bif")
+	if err != nil {
+		t.Fatalf("first AcquireVerified after reopen: %v", err)
+	}
+	got, err = io.ReadAll(first.File)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("reopened AcquireVerified read %q, %v", got, err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened.mu.Lock()
+	cachedIdentity := reopened.entries[entry.Key].verified["240.bif"]
+	reopened.mu.Unlock()
+	if cachedIdentity == "" {
+		t.Fatal("first AcquireVerified after reopen did not cache verified artifact identity")
+	}
+	second, err := reopened.AcquireVerified(ctx, entry.Key, entry.Seal, "240.bif")
+	if err != nil {
+		t.Fatalf("second AcquireVerified after reopen: %v", err)
+	}
+	got, err = io.ReadAll(second.File)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("second AcquireVerified read %q, %v", got, err)
+	}
+	if err := second.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Changing the payload size/identity on disk must still fail closed with ErrUnsafe.
+	path := filepath.Join(config.Root, readyDirectory(entry.Key), "240.bif")
+	if err := os.WriteFile(path, append(payload, '!'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if bad, err := reopened.AcquireVerified(ctx, entry.Key, entry.Seal, "240.bif"); !errors.Is(err, ErrUnsafe) || bad != nil {
+		if bad != nil {
+			_ = bad.Close()
+		}
+		t.Fatalf("AcquireVerified admitted mutated file: %v", err)
+	}
+}
+

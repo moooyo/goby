@@ -588,7 +588,11 @@ func (b *Builder) Publish(ctx context.Context) (*Publication, error) {
 	}
 	b.published = true
 	b.finished = true
-	state := &entryState{entry: entry, directory: readyDirectory(b.key), pending: true}
+	verified := make(map[string]string, len(entry.Artifacts))
+	for _, artifact := range entry.Artifacts {
+		verified[artifact.Name] = artifact.Identity
+	}
+	state := &entryState{entry: entry, directory: readyDirectory(b.key), pending: true, verified: verified}
 	s := b.store
 	s.mu.Lock()
 	delete(s.builders, b.key)

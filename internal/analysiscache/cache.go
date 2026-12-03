@@ -122,6 +122,7 @@ type entryState struct {
 	invalid   bool
 	missing   bool
 	lastUse   uint64
+	verified  map[string]string
 }
 
 type Store struct {
