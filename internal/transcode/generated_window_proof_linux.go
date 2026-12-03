@@ -22,7 +22,7 @@ func MeasureGeneratedWindowSegment(ctx context.Context, ffprobe string, plan Pla
 }
 
 // MeasureGeneratedAVWindowSegment verifies physical framing, full A/V packet
-// envelopes, and first-frame H.264 restartability for one NativeClockV3 segment.
+// envelopes, and first-frame video restartability for one NativeClockV3 segment.
 func MeasureGeneratedAVWindowSegment(ctx context.Context, ffprobe string, plan Plan, initialization, segment *os.File) (GeneratedSegmentBounds, error) {
 	if ValidatePlan(plan) != nil || plan.HLS.Window.NativeClockVersion != GeneratedWindowNativeClockV3 || !GeneratedWindowAVNativeClockEligible(plan) {
 		return GeneratedSegmentBounds{}, ErrInvalidPlan
@@ -85,7 +85,7 @@ func measureGeneratedWindowSegment(ctx context.Context, ffprobe string, plan Pla
 	if err != nil {
 		return empty, err
 	}
-	if err := ValidateLiveVideoRestart(ctx, ffprobe, init, media, "h264"); err != nil {
+	if err := ValidateLiveVideoRestart(ctx, ffprobe, init, media, VideoOutputCodec(plan)); err != nil {
 		return empty, err
 	}
 	if err := ctx.Err(); err != nil {

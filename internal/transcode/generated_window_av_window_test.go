@@ -223,4 +223,203 @@ func TestValidateGeneratedAVWindowClosure(t *testing.T) {
 	if _, err := ValidateGeneratedAVWindowClosure(plan, mux, mismatch, lists); !errors.Is(err, ErrInvalidTimeline) {
 		t.Fatalf("mismatched rendition frame count was accepted: %v", err)
 	}
+
+	// Verify HEVC and AV1 fMP4 closures validate matching output codec and reject codec mismatch.
+	for _, codec := range []string{"hevc", "av1"} {
+		cp := generatedAVWindowTestPlan("fmp4", 0, 900_900_000, 960_960_000, 15, 24000.0/1001.0, true)
+		cp.VideoCodec = codec
+		var cMux [MaxHLSRenditions]HLSMuxClock
+		var cOut [MaxHLSRenditions]GeneratedSegmentBounds
+		var cLists [MaxHLSRenditions]MediaPlaylist
+		cMux[0] = mux[0]
+		cOut[0] = outputs[0]
+		cOut[0].Video.Codec = codec
+		cLists[0] = lists[0]
+		cLists[0].InitName = "init.mp4"
+		cLists[0].Segments = []MediaSegment{{Number: 15, DurationTicks: 60_060_000, Discontinuity: true, Name: "segment-000015.m4s"}}
+		if _, err := ValidateGeneratedAVWindowClosure(cp, cMux, cOut, cLists); err != nil {
+			t.Fatalf("valid %s V3 closure rejected: %v", codec, err)
+		}
+		wrongCodec := cOut
+		wrongCodec[0].Video.Codec = "h264"
+		if _, err := ValidateGeneratedAVWindowClosure(cp, cMux, wrongCodec, cLists); !errors.Is(err, ErrInvalidTimeline) {
+			t.Fatalf("%s closure accepted mismatched h264 output: %v", codec, err)
+		}
+	}
+}
+
+func TestGeneratedWindowAVHardwareCodecsAndVideoFilters(t *testing.T) {
+	hdr10 := VideoFilters{
+		ToneMap: "hdr10", SourceTransfer: "smpte2084", SourcePrimaries: "bt2020",
+		SourceMatrix: "bt2020nc", SourceRange: "tv", SourceBitDepth: 10,
+	}
+	vaapiDeint := VideoFilters{Backend: "vaapi", Deinterlace: "tff", SourceBitDepth: 8}
+	vulkanHDR := hdr10
+	vulkanHDR.Backend = "vulkan"
+	vulkanDV := VideoFilters{
+		Backend: "vulkan", ToneMap: "dolbyvision", DVProfile: 8,
+		SourceBitDepth: 10, SourceTransfer: "smpte2084", SourcePrimaries: "bt2020",
+		SourceMatrix: "bt2020nc", SourceRange: "tv",
+	}
+
+	for _, tc := range []struct {
+		name        string
+		mutate      func(*Plan)
+		wantArgs    [][2]string
+		wantContain []string
+	}{
+		{
+			name: "vaapi_h264_fmp4",
+			mutate: func(p *Plan) {
+				p.Hardware = Hardware{Decode: "vaapi", Encode: "vaapi", Device: "/dev/dri/renderD128"}
+			},
+			wantArgs:    [][2]string{{"-c:v", "h264_vaapi"}, {"-r", "24000/1001"}, {"-frames:v", "144"}, {"-output_ts_offset", "90.0900000"}},
+			wantContain: []string{"hwupload"},
+		},
+		{
+			name: "vaapi_hevc_10bit_fmp4",
+			mutate: func(p *Plan) {
+				p.VideoCodec, p.VideoBitDepth, p.VideoProfile = "hevc", 10, "main10"
+				p.Hardware = Hardware{Decode: "vaapi", Encode: "vaapi", Device: "/dev/dri/renderD128"}
+			},
+			wantArgs:    [][2]string{{"-c:v", "hevc_vaapi"}, {"-tag:v", "hev1"}, {"-profile:v", "main10"}},
+			wantContain: []string{"p010le"},
+		},
+		{
+			name: "vaapi_av1_fmp4",
+			mutate: func(p *Plan) {
+				p.VideoCodec = "av1"
+				p.Hardware = Hardware{Decode: "vaapi", Encode: "vaapi", Device: "/dev/dri/renderD128"}
+			},
+			wantArgs: [][2]string{{"-c:v", "av1_vaapi"}, {"-tag:v", "av01"}},
+		},
+		{
+			name: "qsv_h264_mpegts",
+			mutate: func(p *Plan) {
+				p.Container, p.HLS.SegmentType = "ts", "mpegts"
+				p.Hardware = Hardware{Decode: "qsv", Encode: "qsv", Device: "/dev/dri/renderD128"}
+			},
+			wantArgs:    [][2]string{{"-c:v", "h264_qsv"}, {"-forced_idr", "1"}, {"-r", "24000/1001"}},
+			wantContain: []string{"vpp_qsv"},
+		},
+		{
+			name: "nvenc_h264_fmp4",
+			mutate: func(p *Plan) {
+				p.Hardware = Hardware{Decode: "cuda", Encode: "nvenc", Device: "0"}
+			},
+			wantArgs:    [][2]string{{"-c:v", "h264_nvenc"}, {"-forced-idr", "1"}},
+			wantContain: []string{"scale_cuda"},
+		},
+		{
+			name: "software_deinterlace_and_hdr_tonemap",
+			mutate: func(p *Plan) {
+				p.VideoFilters = hdr10
+				p.VideoFilters.Deinterlace = "tff"
+			},
+			wantArgs:    [][2]string{{"-c:v", "libx264"}, {"-field_order", "progressive"}},
+			wantContain: []string{"bwdif=mode=send_frame:parity=tff:deint=all", "zscale=", "tonemap="},
+		},
+		{
+			name: "vaapi_deinterlace",
+			mutate: func(p *Plan) {
+				p.Hardware = Hardware{Decode: "vaapi", Encode: "vaapi", Device: "/dev/dri/renderD128"}
+				p.VideoFilters = vaapiDeint
+			},
+			wantArgs:    [][2]string{{"-c:v", "h264_vaapi"}, {"-field_order", "progressive"}},
+			wantContain: []string{"deinterlace_vaapi="},
+		},
+		{
+			name: "vulkan_libplacebo_hdr10_and_vaapi_encode",
+			mutate: func(p *Plan) {
+				p.Hardware = Hardware{Decode: "vaapi", Encode: "vaapi", Device: "/dev/dri/renderD128"}
+				p.VideoFilters = vulkanHDR
+			},
+			wantArgs:    [][2]string{{"-c:v", "h264_vaapi"}, {"-color_primaries", "bt709"}},
+			wantContain: []string{"libplacebo=", "tonemapping=bt.2390"},
+		},
+		{
+			name: "vulkan_libplacebo_dolby_vision",
+			mutate: func(p *Plan) {
+				p.Hardware = Hardware{Decode: "software", Encode: "vaapi", Device: "/dev/dri/renderD128"}
+				p.VideoFilters = vulkanDV
+			},
+			wantArgs:    [][2]string{{"-c:v", "h264_vaapi"}},
+			wantContain: []string{"libplacebo="},
+		},
+		{
+			name: "software_hevc_fmp4",
+			mutate: func(p *Plan) {
+				p.VideoCodec = "hevc"
+			},
+			wantArgs: [][2]string{{"-c:v", "libx265"}, {"-tag:v", "hvc1"}, {"-forced-idr", "1"}},
+		},
+		{
+			name: "software_av1_fmp4",
+			mutate: func(p *Plan) {
+				p.VideoCodec = "av1"
+			},
+			wantArgs: [][2]string{{"-c:v", "libaom-av1"}, {"-tag:v", "av01"}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := generatedAVWindowTestPlan("fmp4", 0, 900_900_000, 960_960_000, 15, 24000.0/1001.0, true)
+			tc.mutate(&p)
+			if !GeneratedWindowAVEligible(p) || !GeneratedWindowAVNativeClockEligible(p) {
+				t.Fatalf("expected V3 eligibility for %+v", p)
+			}
+			if GeneratedWindowClosureEligible(p) {
+				t.Fatalf("hardware/filtered/AV plan must not claim strict V1/V2 video-only closure")
+			}
+			args, err := BuildArgs(p, 2)
+			if err != nil {
+				t.Fatalf("BuildArgs failed: %v", err)
+			}
+			for _, pair := range tc.wantArgs {
+				if !hasArgumentPair(args, pair[0], pair[1]) {
+					t.Fatalf("missing arg pair %q %q in %v", pair[0], pair[1], args)
+				}
+			}
+			joined := strings.Join(args, " ")
+			for _, substr := range tc.wantContain {
+				if !strings.Contains(joined, substr) {
+					t.Fatalf("missing %q in %s", substr, joined)
+				}
+			}
+		})
+	}
+
+	// Negative eligibility checks.
+	for name, mutate := range map[string]func(*Plan){
+		"av1 on mpegts": func(p *Plan) {
+			p.Container, p.HLS.SegmentType, p.VideoCodec = "ts", "mpegts", "av1"
+		},
+		"hevc on nvenc": func(p *Plan) {
+			p.VideoCodec = "hevc"
+			p.Hardware = Hardware{Decode: "cuda", Encode: "nvenc", Device: "0"}
+		},
+		"dolbyvision with hw decode": func(p *Plan) {
+			p.Hardware = Hardware{Decode: "vaapi", Encode: "vaapi", Device: "/dev/dri/renderD128"}
+			p.VideoFilters = vulkanDV
+		},
+		"mixed hardware backends": func(p *Plan) {
+			p.Hardware = Hardware{Decode: "cuda", Encode: "vaapi"}
+		},
+		"invalid hardware device": func(p *Plan) {
+			p.Hardware = Hardware{Decode: "vaapi", Encode: "vaapi", Device: "/etc/passwd"}
+		},
+		"video copy": func(p *Plan) {
+			p.VideoCodec, p.VideoCopyCodec = "copy", "h264"
+		},
+		"burn subtitles": func(p *Plan) {
+			p.Subtitle = SubtitlePlan{Mode: "burn", StreamIndex: 2, Codec: "subrip"}
+		},
+	} {
+		t.Run("reject_"+name, func(t *testing.T) {
+			p := generatedAVWindowTestPlan("fmp4", 0, 900_900_000, 960_960_000, 15, 24000.0/1001.0, true)
+			mutate(&p)
+			if GeneratedWindowAVEligible(p) {
+				t.Fatalf("unsupported V3 plan was accepted: %+v", p)
+			}
+		})
+	}
 }

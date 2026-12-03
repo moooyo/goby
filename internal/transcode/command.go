@@ -113,6 +113,27 @@ func ValidatePlan(p Plan) error {
 	if p.AudioCodec == "mp3" && (p.AudioBitrate > 320_000 || p.AudioChannels > 2 || p.AudioSampleRate > 48000) {
 		return invalid("MP3 options")
 	}
+	backend, err := validateHardwarePlan(p)
+	if err != nil {
+		return err
+	}
+	if !VideoEncodingSupported(p.VideoCodec) && (p.Width != 0 || p.Height != 0 || p.FrameRate != 0 || p.VideoBitrate != 0 || backend != "software") {
+		return invalid("video options require encoding")
+	}
+	if p.AudioCodec != "aac" && p.AudioCodec != "mp3" && (p.AudioBitrate != 0 || p.AudioChannels != 0 || p.AudioSampleRate != 0) {
+		return invalid("audio options require encoding")
+	}
+	if p.AudioSampleSeek {
+		_, sampleRate := progressiveAudioDimensions(p)
+		if _, _, _, err := audioSampleSeekWindow(p, sampleRate); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateHardwarePlan(p Plan) (string, error) {
+	invalid := func(detail string) (string, error) { return "", fmt.Errorf("%w: %s", ErrInvalidPlan, detail) }
 	decode, encode := hardwareSelection(p.Hardware)
 	if decode != "software" && decode != "vaapi" && decode != "qsv" && decode != "cuda" {
 		return invalid("hardware decoder")
@@ -141,19 +162,7 @@ func ValidatePlan(p Plan) error {
 	} else if !validHardwareDevice(backend, p.Hardware.Device) {
 		return invalid("hardware device")
 	}
-	if !VideoEncodingSupported(p.VideoCodec) && (p.Width != 0 || p.Height != 0 || p.FrameRate != 0 || p.VideoBitrate != 0 || backend != "software") {
-		return invalid("video options require encoding")
-	}
-	if p.AudioCodec != "aac" && p.AudioCodec != "mp3" && (p.AudioBitrate != 0 || p.AudioChannels != 0 || p.AudioSampleRate != 0) {
-		return invalid("audio options require encoding")
-	}
-	if p.AudioSampleSeek {
-		_, sampleRate := progressiveAudioDimensions(p)
-		if _, _, _, err := audioSampleSeekWindow(p, sampleRate); err != nil {
-			return err
-		}
-	}
-	return nil
+	return backend, nil
 }
 
 func hardwareSelection(h Hardware) (decode, encode string) {

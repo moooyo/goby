@@ -6,9 +6,11 @@ import (
 	"math/big"
 )
 
-// GeneratedWindowNativeClockV3 binds bounded generated HLS windows for A/V
-// (software H.264 + AAC) and/or standard NTSC rational CFR (24000/1001,
-// 30000/1001, 60000/1001) sources across both MPEG-TS and fMP4 outputs.
+// GeneratedWindowNativeClockV3 binds bounded generated HLS windows across
+// supported software/hardware video encoders (H.264, HEVC, and fMP4-only AV1),
+// optional AAC audio, scaling, validated software/VAAPI/Vulkan video filters,
+// and integer or standard NTSC rational CFR (24000/1001, 30000/1001, 60000/1001)
+// for both MPEG-TS and fMP4 outputs.
 // Versions 1 and 2 retain their stricter silent integer-CFR contracts.
 const GeneratedWindowNativeClockV3 uint8 = 3
 
@@ -149,14 +151,22 @@ func BuildGeneratedAVWindowTimeline(durationTicks int64, segmentSeconds int, fps
 }
 
 // GeneratedWindowAVEligible identifies finite generated HLS plans eligible for
-// NativeClockV3 bounded A/V and/or rational-CFR window production.
+// NativeClockV3 bounded window production: software or hardware video encoding
+// (H.264, HEVC, and fMP4-only AV1 across software/VAAPI/QSV/NVENC), optional
+// AAC audio transcode, integer or standard NTSC rational CFR, scaling, and
+// validated software/VAAPI/Vulkan video filters (deinterlace and HDR/DV tone mapping).
 func GeneratedWindowAVEligible(p Plan) bool {
-	decode, encode := hardwareSelection(p.Hardware)
+	if _, err := validateHardwarePlan(p); err != nil {
+		return false
+	}
+	_, encode := hardwareSelection(p.Hardware)
 	if p.OutputMode != "" || p.SourceMode != "" || p.SegmentMode != "" || !GeneratedHLS(p) ||
-		p.VideoStreamIndex < 0 || p.VideoCodec != "h264" ||
-		decode != "software" || encode != "software" ||
-		p.Subtitle.Mode != "" || HasHLSSubtitles(p) || p.VideoFilters != (VideoFilters{}) ||
+		p.VideoStreamIndex < 0 || !VideoEncodingSupported(p.VideoCodec) ||
+		VideoEncoder(p.VideoCodec, encode) == "" ||
+		validateVideoEncoding(p) != nil || ValidateVideoFilters(p) != nil ||
+		p.Subtitle.Mode != "" || HasHLSSubtitles(p) ||
 		(p.HLS.SegmentType != "mpegts" && p.HLS.SegmentType != "fmp4") ||
+		(p.VideoCodec == "av1" && p.HLS.SegmentType != "fmp4") ||
 		p.AudioSampleSeek || p.CopyTimestamps ||
 		(p.HLS.RenditionCount != 0 && (p.HLS.RenditionCount < 2 || p.HLS.RenditionCount > MaxHLSRenditions)) {
 		return false
@@ -306,7 +316,7 @@ func ValidateGeneratedAVWindowClosure(plan Plan, mux [MaxHLSRenditions]HLSMuxClo
 			videoGapsOK = video.MaxPresentationGapTicks <= 1 && video.MaxDecodeGapTicks <= 1 &&
 				video.TotalPresentationGapTicks <= video.PacketCount && video.TotalDecodeGapTicks <= video.PacketCount
 		}
-		if !video.Present || video.Kind != "video" || video.Codec != "h264" ||
+		if !video.Present || video.Kind != "video" || video.Codec != VideoOutputCodec(plan) ||
 			!video.FirstKey || video.HasCorrupt || video.HasDiscard ||
 			video.TimeBase.Num <= 0 || video.TimeBase.Den <= 0 ||
 			video.FirstPTS != video.FirstDTS || video.EndPTS != video.EndDTS ||
