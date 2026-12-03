@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/moooyo/goby/internal/media"
@@ -18,13 +19,18 @@ const (
 )
 
 type hlsGeneratedWindowGraph struct {
-	endpoint       transcode.GeneratedSourceEndpointCertificate
-	timeline       transcode.Timeline
-	basePlan       transcode.Plan
-	fallback       bool
-	published      bool
-	slots          map[int]hlsGeneratedWindowBinding
-	initialization *hlsGeneratedWindowBudgetHistory
+	endpoint        transcode.GeneratedSourceEndpointCertificate
+	timeline        transcode.Timeline
+	basePlan        transcode.Plan
+	fallback        bool
+	published       bool
+	slots           map[int]hlsGeneratedWindowBinding
+	initialization  *hlsGeneratedWindowBudgetHistory
+	zeroRange       transcode.GeneratedSourceRange
+	tailRange       transcode.GeneratedSourceRange
+	hasSourceRanges bool
+	sourceCacheKey  hlsGeneratedWindowSourceCacheKey
+	sourceCacheable bool
 }
 
 // A binding contains proof for one closed immutable job, independently of its
@@ -51,11 +57,48 @@ type hlsGeneratedWindowJobs interface {
 	HLSClock(context.Context, transcode.Scope, string, int) (transcode.HLSMuxClock, error)
 }
 
+// measureOrReuseGeneratedSourceRange reuses immutable source-range proofs
+// already established during graph preparation or prior slot admissions for the
+// exact same endpoint.SourceIdentity (rechecked before and after closure).
+// On a cold tail slot, MeasureGeneratedMP4SourceTail subsumes MeasureGeneratedSourceRange
+// in a single ffprobe invocation rather than probing the tail twice.
+func (h *hlsRuntime) measureOrReuseGeneratedSourceRange(ctx context.Context, graph *hlsGeneratedWindowGraph, source *os.File, endpoint transcode.GeneratedSourceEndpointCertificate, plan transcode.Plan, sourceInfo media.Info, requireTail bool) (transcode.GeneratedSourceRange, error) {
+	if graph != nil && graph.endpoint.SourceIdentity == endpoint.SourceIdentity {
+		if plan.HLS.Window.EndTicks == endpoint.DurationTicks && graph.hasSourceRanges &&
+			graph.tailRange.StartTicks == plan.StartTicks && graph.tailRange.EndTicks == plan.HLS.Window.EndTicks {
+			return graph.tailRange, nil
+		}
+		if !requireTail && plan.HLS.Window.StartNumber == 0 && graph.hasSourceRanges &&
+			graph.zeroRange.StartTicks == plan.StartTicks && graph.zeroRange.EndTicks == plan.HLS.Window.EndTicks {
+			return graph.zeroRange, nil
+		}
+		if !requireTail && h.windowSourceCache != nil && graph.sourceCacheable {
+			if cached, ok := h.windowSourceCache.lookupSlotRange(graph.sourceCacheKey, plan.HLS.Window.StartNumber, plan.StartTicks, plan.HLS.Window.EndTicks); ok {
+				return cached, nil
+			}
+		}
+	}
+	var coverage transcode.GeneratedSourceRange
+	var err error
+	if requireTail {
+		coverage, err = transcode.MeasureGeneratedMP4SourceTail(ctx, h.server.cfg.FFprobePath, source, plan, endpoint)
+	} else {
+		coverage, err = transcode.MeasureGeneratedSourceRange(ctx, h.server.cfg.FFprobePath, source, plan, sourceInfo.FormatStartTicks)
+	}
+	if err != nil {
+		return transcode.GeneratedSourceRange{}, err
+	}
+	if graph != nil && h.windowSourceCache != nil && graph.sourceCacheable && graph.endpoint.SourceIdentity == endpoint.SourceIdentity {
+		h.windowSourceCache.rememberSlotRange(graph.sourceCacheKey, plan.HLS.Window.StartNumber, coverage)
+	}
+	return coverage, nil
+}
+
 // closedGeneratedWindow owns the descriptor passed to Ensure separately from
 // the source descriptor retained across all source and output observations.
 // The caller owns the pending-admission gate and orphan cancellation. This
 // helper never publishes a producer lease or converts partial output to success.
-func (h *hlsRuntime) closedGeneratedWindow(ctx context.Context, session *hlsSession, source *os.File, endpoint transcode.GeneratedSourceEndpointCertificate, plan transcode.Plan, sourceInfo media.Info) (transcode.Record, hlsGeneratedWindowBinding, error) {
+func (h *hlsRuntime) closedGeneratedWindow(ctx context.Context, session *hlsSession, graph *hlsGeneratedWindowGraph, source *os.File, endpoint transcode.GeneratedSourceEndpointCertificate, plan transcode.Plan, sourceInfo media.Info) (transcode.Record, hlsGeneratedWindowBinding, error) {
 	var record transcode.Record
 	var empty hlsGeneratedWindowBinding
 	jobs, supported := h.manager.(hlsGeneratedWindowJobs)
@@ -90,7 +133,7 @@ func (h *hlsRuntime) closedGeneratedWindow(ctx context.Context, session *hlsSess
 		return record, empty, transcode.ErrOutputUnavailable
 	}
 	if plan.HLS.SegmentType == "fmp4" {
-		return h.closedGeneratedFMP4Window(ctx, session, source, endpoint, plan, sourceInfo, terminal, input, jobs)
+		return h.closedGeneratedFMP4Window(ctx, session, graph, source, endpoint, plan, sourceInfo, terminal, input, jobs)
 	}
 	count, valid := hlsGeneratedWindowVariantCount(plan)
 	if !valid {
@@ -154,14 +197,41 @@ func (h *hlsRuntime) closedGeneratedWindow(ctx context.Context, session *hlsSess
 		return record, empty, transcode.ErrJobNotFound
 	}
 	defer func() { <-h.probes }()
-	coverage, err := transcode.MeasureGeneratedSourceRange(ctx, h.server.cfg.FFprobePath, source, plan, sourceInfo.FormatStartTicks)
+	coverage, err := h.measureOrReuseGeneratedSourceRange(ctx, graph, source, endpoint, plan, sourceInfo, false)
 	if err != nil {
 		return record, empty, err
 	}
-	for index := 0; index < count; index++ {
-		outputs[index], err = transcode.MeasureGeneratedWindowSegment(ctx, h.server.cfg.FFprobePath, plan, nil, segments[index].File)
+	if count == 1 {
+		outputs[0], err = transcode.MeasureGeneratedWindowSegment(ctx, h.server.cfg.FFprobePath, plan, nil, segments[0].File)
 		if err != nil {
 			return record, empty, err
+		}
+	} else {
+		workCtx, cancelWork := context.WithCancel(ctx)
+		var firstErr error
+		var errMu sync.Mutex
+		var wg sync.WaitGroup
+		for index := 0; index < count; index++ {
+			wg.Add(1)
+			go func(variant int) {
+				defer wg.Done()
+				bounds, probeErr := transcode.MeasureGeneratedWindowSegment(workCtx, h.server.cfg.FFprobePath, plan, nil, segments[variant].File)
+				if probeErr != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = probeErr
+						cancelWork()
+					}
+					errMu.Unlock()
+					return
+				}
+				outputs[variant] = bounds
+			}(index)
+		}
+		wg.Wait()
+		cancelWork()
+		if firstErr != nil {
+			return record, empty, firstErr
 		}
 	}
 	closure, err := transcode.ValidateGeneratedWindowClosure(plan, coverage, input, clocks, outputs, lists)

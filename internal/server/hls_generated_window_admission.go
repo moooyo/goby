@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"sync"
 	"syscall"
 	"time"
 
@@ -158,43 +159,126 @@ func waitGeneratedWindowAdmission(ctx context.Context, session *hlsSession, pend
 }
 
 func (h *hlsRuntime) generatedGraphSourceEvidence(ctx context.Context, session *hlsSession, input *os.File, sourceInfo media.Info, start int64) (*hlsGeneratedWindowGraph, transcode.Plan, error) {
-	select {
-	case h.probes <- struct{}{}:
-	case <-ctx.Done():
-		return nil, transcode.Plan{}, ctx.Err()
-	case <-session.ctx.Done():
-		return nil, transcode.Plan{}, transcode.ErrJobNotFound
+	probeSource := func(probeCtx context.Context) (hlsGeneratedWindowSourceEvidence, error) {
+		var empty hlsGeneratedWindowSourceEvidence
+		select {
+		case h.probes <- struct{}{}:
+		case <-probeCtx.Done():
+			return empty, probeCtx.Err()
+		case <-session.ctx.Done():
+			return empty, transcode.ErrJobNotFound
+		}
+		defer func() { <-h.probes }()
+		endpoint, err := transcode.MeasureGeneratedMP4SourceEndpoint(probeCtx, input, session.key.plan.VideoStreamIndex)
+		if err != nil {
+			return empty, err
+		}
+		timeline, err := hlsGeneratedWindowTimeline(session.key.plan, sourceInfo, endpoint)
+		if err != nil {
+			return empty, err
+		}
+		base := hlsGeneratedWindowProductionBase(session.key.plan, endpoint)
+		zero, err := hlsGeneratedWindowSlotPlan(base, timeline, 0)
+		if err != nil {
+			return empty, err
+		}
+		tail, err := hlsGeneratedWindowSlotPlan(base, timeline, len(timeline.Segments)-1)
+		if err != nil {
+			return empty, err
+		}
+		var zeroRange, tailRange transcode.GeneratedSourceRange
+		if len(timeline.Segments) == 1 {
+			// A single-slot movie's tail probe also runs the full source-range
+			// validation on slot 0, so one ffprobe invocation proves both.
+			tailRange, err = transcode.MeasureGeneratedMP4SourceTail(probeCtx, h.server.cfg.FFprobePath, input, tail, endpoint)
+			if err != nil {
+				return empty, err
+			}
+			zeroRange = tailRange
+		} else {
+			if err := media.RunSourceReadPhase(probeCtx, func(phaseCtx context.Context) error {
+				workCtx, cancelWork := context.WithCancel(phaseCtx)
+				var zeroErr, tailErr error
+				var errMu sync.Mutex
+				var firstErr error
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					zeroRange, zeroErr = transcode.MeasureGeneratedSourceRange(workCtx, h.server.cfg.FFprobePath, input, zero, sourceInfo.FormatStartTicks)
+					if zeroErr != nil {
+						errMu.Lock()
+						if firstErr == nil {
+							firstErr = zeroErr
+							cancelWork()
+						}
+						errMu.Unlock()
+					}
+				}()
+				go func() {
+					defer wg.Done()
+					tailRange, tailErr = transcode.MeasureGeneratedMP4SourceTail(workCtx, h.server.cfg.FFprobePath, input, tail, endpoint)
+					if tailErr != nil {
+						errMu.Lock()
+						if firstErr == nil {
+							firstErr = tailErr
+							cancelWork()
+						}
+						errMu.Unlock()
+					}
+				}()
+				wg.Wait()
+				cancelWork()
+				return firstErr
+			}); err != nil {
+				return empty, err
+			}
+		}
+		if err := transcode.ValidateGeneratedMP4SourceEndpointIdentity(input, endpoint); err != nil {
+			return empty, err
+		}
+		return hlsGeneratedWindowSourceEvidence{
+			endpoint:  endpoint,
+			timeline:  timeline,
+			zeroRange: zeroRange,
+			tailRange: tailRange,
+		}, nil
 	}
-	defer func() { <-h.probes }()
-	endpoint, err := transcode.MeasureGeneratedMP4SourceEndpoint(ctx, input, session.key.plan.VideoStreamIndex)
-	if err != nil {
-		return nil, transcode.Plan{}, err
+
+	var evidence hlsGeneratedWindowSourceEvidence
+	var cacheKey hlsGeneratedWindowSourceCacheKey
+	var cacheable bool
+	var err error
+	if h.windowSourceCache != nil && h.server != nil {
+		cacheKey, cacheable = hlsGeneratedWindowSourceCacheKeyFor(input, session.key.plan, sourceInfo, h.server.cfg.FFprobePath)
 	}
-	timeline, err := hlsGeneratedWindowTimeline(session.key.plan, sourceInfo, endpoint)
-	if err != nil {
-		return nil, transcode.Plan{}, err
+	if cacheable {
+		evidence, err = h.windowSourceCache.getOrProbe(ctx, cacheKey, probeSource)
+		if err != nil {
+			return nil, transcode.Plan{}, err
+		}
+		if err := transcode.ValidateGeneratedMP4SourceEndpointIdentity(input, evidence.endpoint); err != nil {
+			h.windowSourceCache.invalidate(cacheKey)
+			return nil, transcode.Plan{}, err
+		}
+		// Re-check pure in-memory timeline eligibility against this session's
+		// exact plan and sourceInfo on every cache hit.
+		timeline, err := hlsGeneratedWindowTimeline(session.key.plan, sourceInfo, evidence.endpoint)
+		if err != nil {
+			return nil, transcode.Plan{}, err
+		}
+		evidence.timeline = timeline
+	} else {
+		evidence, err = probeSource(ctx)
+		if err != nil {
+			return nil, transcode.Plan{}, err
+		}
 	}
+	endpoint, timeline := evidence.endpoint, evidence.timeline
 	if start < 0 || start >= endpoint.DurationTicks {
 		return nil, transcode.Plan{}, errHLSRequestInvalid
 	}
 	base := hlsGeneratedWindowProductionBase(session.key.plan, endpoint)
-	zero, err := hlsGeneratedWindowSlotPlan(base, timeline, 0)
-	if err != nil {
-		return nil, transcode.Plan{}, err
-	}
-	if _, err := transcode.MeasureGeneratedSourceRange(ctx, h.server.cfg.FFprobePath, input, zero, sourceInfo.FormatStartTicks); err != nil {
-		return nil, transcode.Plan{}, err
-	}
-	tail, err := hlsGeneratedWindowSlotPlan(base, timeline, len(timeline.Segments)-1)
-	if err != nil {
-		return nil, transcode.Plan{}, err
-	}
-	if _, err := transcode.MeasureGeneratedMP4SourceTail(ctx, h.server.cfg.FFprobePath, input, tail, endpoint); err != nil {
-		return nil, transcode.Plan{}, err
-	}
-	if err := transcode.ValidateGeneratedMP4SourceEndpointIdentity(input, endpoint); err != nil {
-		return nil, transcode.Plan{}, err
-	}
 	slot, found := timeline.SegmentAt(start)
 	if !found {
 		return nil, transcode.Plan{}, errHLSRequestInvalid
@@ -203,7 +287,17 @@ func (h *hlsRuntime) generatedGraphSourceEvidence(ctx context.Context, session *
 	if err != nil {
 		return nil, transcode.Plan{}, err
 	}
-	graph := &hlsGeneratedWindowGraph{endpoint: endpoint, timeline: timeline, basePlan: base, slots: make(map[int]hlsGeneratedWindowBinding)}
+	graph := &hlsGeneratedWindowGraph{
+		endpoint:        endpoint,
+		timeline:        timeline,
+		basePlan:        base,
+		slots:           make(map[int]hlsGeneratedWindowBinding),
+		zeroRange:       evidence.zeroRange,
+		tailRange:       evidence.tailRange,
+		hasSourceRanges: true,
+		sourceCacheKey:  cacheKey,
+		sourceCacheable: cacheable,
+	}
 	if base.HLS.SegmentType == "fmp4" {
 		session.mu.Lock()
 		if session.closed || session.ctx.Err() != nil || ctx.Err() != nil {
@@ -257,7 +351,7 @@ func (h *hlsRuntime) runGeneratedGraphPreparation(session *hlsSession, pending *
 			session.mu.Lock()
 			pending.anchorTicks, pending.anchorEndTicks = plan.StartTicks, plan.HLS.Window.EndTicks
 			session.mu.Unlock()
-			record, binding, err = h.closedGeneratedWindow(pending.ctx, session, input, graph.endpoint, plan, sourceInfo)
+			record, binding, err = h.closedGeneratedWindow(pending.ctx, session, graph, input, graph.endpoint, plan, sourceInfo)
 		}
 	}
 	session.mu.Lock()

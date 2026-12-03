@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"sync"
 
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/transcode"
@@ -14,7 +15,7 @@ import (
 // Every media and initialization reader stays pinned until the shared source
 // observation, independent output proofs and final file identities all agree.
 // The caller owns admission, producer attachment and initialization history.
-func (h *hlsRuntime) closedGeneratedFMP4Window(ctx context.Context, session *hlsSession, source *os.File,
+func (h *hlsRuntime) closedGeneratedFMP4Window(ctx context.Context, session *hlsSession, graph *hlsGeneratedWindowGraph, source *os.File,
 	endpoint transcode.GeneratedSourceEndpointCertificate, plan transcode.Plan, sourceInfo media.Info,
 	terminal transcode.Record, input [transcode.MaxHLSRenditions]transcode.GeneratedInputEvidence,
 	jobs hlsGeneratedWindowJobs) (transcode.Record, hlsGeneratedWindowBinding, error) {
@@ -125,31 +126,58 @@ func (h *hlsRuntime) closedGeneratedFMP4Window(ctx context.Context, session *hls
 		return terminal, empty, transcode.ErrJobNotFound
 	}
 	defer func() { <-h.probes }()
-	coverage, err := transcode.MeasureGeneratedSourceRange(ctx, h.server.cfg.FFprobePath, source, plan, sourceInfo.FormatStartTicks)
+	requireTail := plan.HLS.Window.EndTicks == endpoint.DurationTicks
+	coverage, err := h.measureOrReuseGeneratedSourceRange(ctx, graph, source, endpoint, plan, sourceInfo, requireTail)
 	if err != nil {
 		return terminal, empty, err
 	}
-	if plan.HLS.Window.EndTicks == endpoint.DurationTicks {
-		// An init header's unknown duration and successful bounded probing are
-		// not endpoint evidence. Only the actual decoded tail can join the
-		// independent finite sample-set certificate at the final source slot.
-		tail, err := transcode.MeasureGeneratedMP4SourceTail(ctx, h.server.cfg.FFprobePath, source, plan, endpoint)
+	if count == 1 {
+		initialization, segment := held[0][1].File, held[0][0].File
+		outputs[0], err = transcode.MeasureGeneratedWindowSegment(ctx, h.server.cfg.FFprobePath, plan, initialization, segment)
 		if err != nil {
 			return terminal, empty, err
 		}
-		if tail != coverage {
-			return terminal, empty, transcode.ErrInvalidTimeline
-		}
-	}
-	for variant := 0; variant < count; variant++ {
-		initialization, segment := held[variant][1].File, held[variant][0].File
-		outputs[variant], err = transcode.MeasureGeneratedWindowSegment(ctx, h.server.cfg.FFprobePath, plan, initialization, segment)
+		native[0], err = transcode.MeasureGeneratedFMP4NativeClock(ctx, plan, initialization, segment)
 		if err != nil {
 			return terminal, empty, err
 		}
-		native[variant], err = transcode.MeasureGeneratedFMP4NativeClock(ctx, plan, initialization, segment)
-		if err != nil {
-			return terminal, empty, err
+	} else {
+		workCtx, cancelWork := context.WithCancel(ctx)
+		var firstErr error
+		var errMu sync.Mutex
+		var wg sync.WaitGroup
+		for index := 0; index < count; index++ {
+			wg.Add(1)
+			go func(variant int) {
+				defer wg.Done()
+				initialization, segment := held[variant][1].File, held[variant][0].File
+				bounds, probeErr := transcode.MeasureGeneratedWindowSegment(workCtx, h.server.cfg.FFprobePath, plan, initialization, segment)
+				if probeErr != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = probeErr
+						cancelWork()
+					}
+					errMu.Unlock()
+					return
+				}
+				clock, clockErr := transcode.MeasureGeneratedFMP4NativeClock(workCtx, plan, initialization, segment)
+				if clockErr != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = clockErr
+						cancelWork()
+					}
+					errMu.Unlock()
+					return
+				}
+				outputs[variant], native[variant] = bounds, clock
+			}(index)
+		}
+		wg.Wait()
+		cancelWork()
+		if firstErr != nil {
+			return terminal, empty, firstErr
 		}
 	}
 	closure, err := transcode.ValidateGeneratedWindowClosure(plan, coverage, input, clocks, outputs, lists)

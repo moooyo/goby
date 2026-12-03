@@ -154,6 +154,7 @@ type hlsRuntime struct {
 	probes                   chan struct{}
 	slots                    chan struct{}
 	keyframes                *hlsKeyframeCache
+	windowSourceCache        *hlsGeneratedWindowSourceCache
 	// Enabled after the closed-window HTTP/client acceptance matrix passes.
 	generatedWindowsEnabled bool
 }
@@ -207,7 +208,7 @@ func newHLSRuntime(ctx context.Context, server *Server) (*hlsRuntime, error) {
 	runtime = &hlsRuntime{server: server, manager: manager, ctx: lifetime, cancel: cancel, sessions: make(map[string]*hlsSession),
 		byKey: make(map[hlsKey]*hlsSession), byScope: make(map[transcode.Scope]map[string]*hlsSession),
 		done: make(chan struct{}), probes: make(chan struct{}, 2), slots: make(chan struct{}, 32),
-		keyframes: newHLSKeyframeCache()}
+		keyframes: newHLSKeyframeCache(), windowSourceCache: newHLSGeneratedWindowSourceCache()}
 	runtime.verify = server.authorizeHLS
 	runtime.workers.Add(1)
 	go runtime.maintain()

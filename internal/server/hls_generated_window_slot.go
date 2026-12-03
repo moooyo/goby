@@ -240,7 +240,7 @@ func (h *hlsRuntime) runGeneratedWindowSlotAdmission(session *hlsSession, graph 
 	var binding hlsGeneratedWindowBinding
 	err := pending.ctx.Err()
 	if acquired && err == nil {
-		record, binding, err = h.closedGeneratedWindow(pending.ctx, session, source, graph.endpoint, pending.spec.Plan, sourceInfo)
+		record, binding, err = h.closedGeneratedWindow(pending.ctx, session, graph, source, graph.endpoint, pending.spec.Plan, sourceInfo)
 	}
 	session.mu.Lock()
 	current := session.admission == pending && session.admissionRevision == pending.revision && session.windowGraph == graph &&
