@@ -10,10 +10,18 @@ import (
 	"net/textproto"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/moooyo/goby/internal/primaryio"
 )
+
+var originalPrimaryCopyBuffers = sync.Pool{
+	New: func() any {
+		buffer := make([]byte, mediaWriteChunk)
+		return &buffer
+	},
+}
 
 type originalPrimaryHeaderPlan struct {
 	header http.Header
@@ -157,13 +165,82 @@ func copyOriginalPrimaryRange(writer io.Writer, reader io.Reader, remaining int6
 	return nil
 }
 
-// Genuine multipart GET bodies are copied synchronously with one reusable
-// 32 KiB buffer. This avoids ServeContent's unjoined pipe producer while keeping
-// the standard conditional/If-Range plan. Other responses use ServeContent.
+func parseOriginalPrimaryContentRange(header string, size int64) (start, length int64, ok bool) {
+	rest, found := strings.CutPrefix(header, "bytes ")
+	if !found {
+		return 0, 0, false
+	}
+	span, totalStr, found := strings.Cut(rest, "/")
+	if !found {
+		return 0, 0, false
+	}
+	total, err := strconv.ParseInt(totalStr, 10, 64)
+	if err != nil || total != size {
+		return 0, 0, false
+	}
+	firstStr, lastStr, found := strings.Cut(span, "-")
+	if !found {
+		return 0, 0, false
+	}
+	first, err1 := strconv.ParseInt(firstStr, 10, 64)
+	last, err2 := strconv.ParseInt(lastStr, 10, 64)
+	if err1 != nil || err2 != nil || first < 0 || last < first || last >= size {
+		return 0, 0, false
+	}
+	return first, last - first + 1, true
+}
+
+func applyOriginalPrimaryHeaders(dst, src http.Header) {
+	for key := range dst {
+		delete(dst, key)
+	}
+	for key, values := range src {
+		dst[key] = append([]string(nil), values...)
+	}
+}
+
+// Direct-play GET bodies (full, single-range, and genuine multipart) are copied
+// synchronously with a pooled mediaWriteChunk buffer rather than ServeContent's
+// hardcoded 32 KiB io.CopyN buffer, reducing per-chunk primaryio lock
+// acquisitions and syscalls while retaining standard conditional/If-Range plans.
 func serveOriginalPrimaryContent(w http.ResponseWriter, r *http.Request, name string, modified time.Time, contentType string, size int64, content *primaryio.ReadSeeker) error {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead || !strings.Contains(r.Header.Get("Range"), ",") {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.ServeContent(w, r, name, modified, content)
 		return nil
+	}
+	if !strings.Contains(r.Header.Get("Range"), ",") {
+		if r.Method == http.MethodHead {
+			http.ServeContent(w, r, name, modified, content)
+			return nil
+		}
+		head := r.Clone(r.Context())
+		head.Method = http.MethodHead
+		plan := &originalPrimaryHeaderPlan{header: w.Header().Clone()}
+		http.ServeContent(plan, head, name, modified, content)
+		if plan.status != http.StatusOK && plan.status != http.StatusPartialContent {
+			http.ServeContent(w, r, name, modified, content)
+			return nil
+		}
+		start, length := int64(0), size
+		if plan.status == http.StatusPartialContent {
+			var ok bool
+			start, length, ok = parseOriginalPrimaryContentRange(plan.header.Get("Content-Range"), size)
+			if !ok {
+				http.ServeContent(w, r, name, modified, content)
+				return nil
+			}
+		}
+		applyOriginalPrimaryHeaders(w.Header(), plan.header)
+		w.WriteHeader(plan.status)
+		if length == 0 {
+			return nil
+		}
+		if _, err := content.Seek(start, io.SeekStart); err != nil {
+			return err
+		}
+		bufPtr := originalPrimaryCopyBuffers.Get().(*[]byte)
+		defer originalPrimaryCopyBuffers.Put(bufPtr)
+		return copyOriginalPrimaryRange(w, content, length, *bufPtr)
 	}
 	head := r.Clone(r.Context())
 	head.Method = http.MethodHead
@@ -199,17 +276,14 @@ func serveOriginalPrimaryContent(w http.ResponseWriter, r *http.Request, name st
 	plan.header.Del("Content-Range")
 	plan.header.Set("Content-Type", "multipart/byteranges; boundary="+writer.Boundary())
 	plan.header.Set("Content-Length", strconv.FormatInt(length, 10))
-	for key := range w.Header() {
-		delete(w.Header(), key)
-	}
-	for key, values := range plan.header {
-		w.Header()[key] = append([]string(nil), values...)
-	}
+	applyOriginalPrimaryHeaders(w.Header(), plan.header)
 	w.WriteHeader(plan.status)
 	if r.Method == http.MethodHead {
 		return nil
 	}
-	buffer := make([]byte, mediaWriteChunk)
+	bufPtr := originalPrimaryCopyBuffers.Get().(*[]byte)
+	defer originalPrimaryCopyBuffers.Put(bufPtr)
+	buffer := *bufPtr
 	for _, region := range ranges {
 		if err := r.Context().Err(); err != nil {
 			return err

@@ -648,3 +648,39 @@ func TestIdleResponseWriterCancellationInterruptsWriteAndFinalFlush(t *testing.T
 		})
 	}
 }
+
+func TestIdleResponseWriterThrottlesRapidDeadlineRefreshes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		response := newBoundsTimedResponse()
+		writer, err := newIdleResponseWriter(response, ctx, mediaWriteIdle)
+		if err != nil {
+			t.Fatal("initialize fast response writer")
+		}
+		chunk := bytes.Repeat([]byte("a"), mediaWriteChunk)
+		for range 16 {
+			if _, err := writer.Write(chunk); err != nil {
+				t.Fatalf("write fast chunk: %v", err)
+			}
+		}
+		response.mu.Lock()
+		fastDeadlines := len(response.deadlines)
+		response.mu.Unlock()
+		if fastDeadlines > 2 {
+			t.Fatalf("expected rapid back-to-back writes to throttle SetWriteDeadline, got %d calls for 16 chunks", fastDeadlines)
+		}
+		time.Sleep(2 * time.Second)
+		if _, err := writer.Write(chunk); err != nil {
+			t.Fatalf("write after refresh interval: %v", err)
+		}
+		response.mu.Lock()
+		refreshedDeadlines := len(response.deadlines)
+		response.mu.Unlock()
+		if refreshedDeadlines <= fastDeadlines {
+			t.Fatalf("expected deadline refresh after refresh interval, before=%d after=%d", fastDeadlines, refreshedDeadlines)
+		}
+		writer.finish()
+		response.assertDeadlineCleared(t)
+	})
+}

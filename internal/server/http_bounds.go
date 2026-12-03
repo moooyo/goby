@@ -13,7 +13,7 @@ import (
 const (
 	requestBodyLifetime = 15 * time.Second
 	mediaWriteIdle      = 30 * time.Second
-	mediaWriteChunk     = 32 * 1024
+	mediaWriteChunk     = 256 * 1024
 )
 
 // Normal API bodies are small, byte-bounded messages. Start their time budget
@@ -278,14 +278,18 @@ func supportedDeadline(err error) error {
 	return err
 }
 
-// idleResponseWriter has no ReaderFrom fast path: every bounded chunk refreshes
-// an idle deadline. An active transfer has no fixed movie-length time limit.
+// idleResponseWriter has no ReaderFrom fast path: bounded chunks refresh an
+// idle deadline (throttled to at most once per refresh window on fast streams
+// while checking cancellation on every chunk). An active transfer has no fixed
+// movie-length time limit.
 type idleResponseWriter struct {
 	http.ResponseWriter
 	ctx        context.Context
 	controller *http.ResponseController
 	idle       time.Duration
+	refresh    time.Duration
 	mu         sync.Mutex
+	lastArmed  time.Time
 	stop       func() bool
 	callback   chan struct{}
 	status     int
@@ -293,7 +297,8 @@ type idleResponseWriter struct {
 }
 
 func newIdleResponseWriter(w http.ResponseWriter, ctx context.Context, idle time.Duration) (*idleResponseWriter, error) {
-	writer := &idleResponseWriter{ResponseWriter: w, ctx: ctx, controller: http.NewResponseController(w), idle: idle, callback: make(chan struct{})}
+	refresh := min(time.Second, idle/4)
+	writer := &idleResponseWriter{ResponseWriter: w, ctx: ctx, controller: http.NewResponseController(w), idle: idle, refresh: refresh, callback: make(chan struct{})}
 	if err := writer.arm(); err != nil {
 		return nil, err
 	}
@@ -314,11 +319,19 @@ func (w *idleResponseWriter) arm() error {
 	if err := w.ctx.Err(); err != nil {
 		return err
 	}
-	deadline := time.Now().Add(w.idle)
+	now := time.Now()
+	if !w.lastArmed.IsZero() && w.refresh > 0 && now.Sub(w.lastArmed) < w.refresh {
+		return nil
+	}
+	deadline := now.Add(w.idle)
 	if bound, ok := w.ctx.Deadline(); ok && bound.Before(deadline) {
 		deadline = bound
 	}
-	return supportedDeadline(w.controller.SetWriteDeadline(deadline))
+	if err := supportedDeadline(w.controller.SetWriteDeadline(deadline)); err != nil {
+		return err
+	}
+	w.lastArmed = now
+	return nil
 }
 
 func (w *idleResponseWriter) WriteHeader(status int) {

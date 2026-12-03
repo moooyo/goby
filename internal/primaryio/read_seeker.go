@@ -8,7 +8,7 @@ import (
 	"sync"
 )
 
-const MaxReadChunkBytes = 32 * 1024
+const MaxReadChunkBytes = 256 * 1024
 
 var (
 	ErrConsumerRetirement = errors.New("primary read consumer cleanup could not establish retirement")

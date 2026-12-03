@@ -20,7 +20,7 @@ func TestPrimaryImageContentBoundsReadsPreservesEOFAndJoinsDescriptor(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	data := bytes.Repeat([]byte("bounded artwork source"), 4096)
+	data := bytes.Repeat([]byte("bounded artwork source"), primaryio.MaxReadChunkBytes/11+1)
 	if _, err := file.Write(data); err != nil {
 		_ = file.Close()
 		t.Fatal(err)

@@ -133,11 +133,11 @@ func (s *originalMediaReadSource) Close() error {
 }
 
 const (
-	originalMediaReadOwnersLimit           = 10
+	originalMediaReadOwnersLimit           = 32
 	originalMediaReadBackgroundOwnersLimit = 6
-	originalMediaReadRootOwnersLimit       = 8
+	originalMediaReadRootOwnersLimit       = 24
 	originalMediaReadRootBackgroundLimit   = 6
-	originalMediaReadDomainOwnersLimit     = 8
+	originalMediaReadDomainOwnersLimit     = 24
 	originalMediaReadDomainBackgroundLimit = 6
 )
 
