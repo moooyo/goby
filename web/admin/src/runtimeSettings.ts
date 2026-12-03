@@ -1,6 +1,6 @@
 import { normalizeX264Options } from './x264Options';
 
-export const runtimeFields = ['Network', 'Hardware', 'Threads', 'H264', 'HEVC', 'SoftwareToneMapping', 'VulkanToneMapping', 'Transcoding', 'TranscodingTempPath', 'SoftwareToneMapOptions', 'CodecConfigurations', 'EnableThrottling', 'GeneratedHLSWindows', 'ExtractionThreadCount', 'CodecProfileLimits', 'SubtitleOptions'] as const;
+export const runtimeFields = ['Network', 'Hardware', 'Threads', 'H264', 'HEVC', 'SoftwareToneMapping', 'VulkanToneMapping', 'Transcoding', 'TranscodingTempPath', 'SoftwareToneMapOptions', 'CodecConfigurations', 'EnableThrottling', 'GeneratedHLSWindows', 'EnablePlaybackTranscoding', 'EnablePlaybackRemuxing', 'ExtractionThreadCount', 'CodecProfileLimits', 'SubtitleOptions'] as const;
 export type RuntimeField = typeof runtimeFields[number];
 export const h264CpuPresets = ['superfast', 'veryfast', 'faster', 'fast', 'medium', 'slow', 'slower', 'veryslow'] as const;
 export const hevcCpuPresets = ['ultrafast', ...h264CpuPresets, 'placebo'] as const;
@@ -20,7 +20,7 @@ export const h264ProfileLimits = ['baseline', 'main', 'high'] as const;
 export const hevcProfileLimits = ['main', 'main10'] as const;
 export interface RuntimeCodecProfileLimits { H264: typeof h264ProfileLimits[number]; HEVC: typeof hevcProfileLimits[number] }
 export interface RuntimeSubtitleOptions { AllowAssToText: boolean }
-export interface RuntimeValues { Network: RuntimeNetwork; Hardware: RuntimeHardware; Threads: number; H264: RuntimeQuality; HEVC: RuntimeQuality; SoftwareToneMapping: boolean; VulkanToneMapping: boolean; Transcoding: RuntimeTranscodingPolicy; TranscodingTempPath: string; SoftwareToneMapOptions: RuntimeSoftwareToneMapOptions; CodecConfigurations: RuntimeCodecConfiguration[]; EnableThrottling: boolean; GeneratedHLSWindows: boolean; ExtractionThreadCount: number; CodecProfileLimits: RuntimeCodecProfileLimits; SubtitleOptions: RuntimeSubtitleOptions }
+export interface RuntimeValues { Network: RuntimeNetwork; Hardware: RuntimeHardware; Threads: number; H264: RuntimeQuality; HEVC: RuntimeQuality; SoftwareToneMapping: boolean; VulkanToneMapping: boolean; Transcoding: RuntimeTranscodingPolicy; TranscodingTempPath: string; SoftwareToneMapOptions: RuntimeSoftwareToneMapOptions; CodecConfigurations: RuntimeCodecConfiguration[]; EnableThrottling: boolean; GeneratedHLSWindows: boolean; EnablePlaybackTranscoding: boolean; EnablePlaybackRemuxing: boolean; ExtractionThreadCount: number; CodecProfileLimits: RuntimeCodecProfileLimits; SubtitleOptions: RuntimeSubtitleOptions }
 export interface RuntimeOverrides {
   Network: { BindHost: string | null; HttpPort: number | null } | null;
   Hardware: RuntimeHardware | null; Threads: number | null; H264: RuntimeQuality | null; HEVC: RuntimeQuality | null;
@@ -30,6 +30,8 @@ export interface RuntimeOverrides {
   CodecConfigurations: RuntimeCodecConfiguration[] | null;
   EnableThrottling: boolean | null;
   GeneratedHLSWindows: boolean | null;
+  EnablePlaybackTranscoding: boolean | null;
+  EnablePlaybackRemuxing: boolean | null;
   ExtractionThreadCount: number | null;
   CodecProfileLimits: RuntimeCodecProfileLimits | null;
   SubtitleOptions: RuntimeSubtitleOptions | null;
@@ -43,7 +45,7 @@ export interface RuntimeSettings {
   Hardware: { Available: boolean; Code: string; Devices: { DeviceId: string; Label: string; Available: boolean; Code: string }[] };
   TranscodingTempPath: { Desired: string; Active: string | null; RestartRequired: boolean };
   Effects: Record<Exclude<RuntimeField, 'Network' | 'TranscodingTempPath' | 'EnableThrottling' | 'GeneratedHLSWindows' | 'ExtractionThreadCount'>, 'next_admission'> & { Network: 'restart'; TranscodingTempPath: 'restart'; EnableThrottling: 'next_hls_playback'; GeneratedHLSWindows: 'next_hls_playback'; ExtractionThreadCount: 'next_image_extraction' };
-  Applicability: { H264: 'software_h264_output'; HEVC: 'software_hevc_output'; SoftwareToneMapping: 'software_filter'; VulkanToneMapping: 'vulkan_filter'; Transcoding: 'encoding_and_extraction'; TranscodingTempPath: 'cache_root_after_restart'; SoftwareToneMapOptions: 'software_tone_mapping'; CodecConfigurations: 'software_video_encoding'; EnableThrottling: 'file_hls_video_encoding'; GeneratedHLSWindows: 'file_hls_video_encoding'; ExtractionThreadCount: 'image_extraction'; CodecProfileLimits: 'new_video_encoding'; SubtitleOptions: 'ass_text_negotiation' };
+  Applicability: { H264: 'software_h264_output'; HEVC: 'software_hevc_output'; SoftwareToneMapping: 'software_filter'; VulkanToneMapping: 'vulkan_filter'; Transcoding: 'encoding_and_extraction'; TranscodingTempPath: 'cache_root_after_restart'; SoftwareToneMapOptions: 'software_tone_mapping'; CodecConfigurations: 'software_video_encoding'; EnableThrottling: 'file_hls_video_encoding'; GeneratedHLSWindows: 'file_hls_video_encoding'; EnablePlaybackTranscoding: 'playback_transcoding'; EnablePlaybackRemuxing: 'playback_remuxing'; ExtractionThreadCount: 'image_extraction'; CodecProfileLimits: 'new_video_encoding'; SubtitleOptions: 'ass_text_negotiation' };
 }
 
 const record = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -82,17 +84,20 @@ export function validRuntimeSettings(value: unknown): value is RuntimeSettings {
     || (value.TranscodingTempPath.Active !== null && !text(value.TranscodingTempPath.Active)) || typeof value.TranscodingTempPath.RestartRequired !== 'boolean'
     || !fields(value.Effects, runtimeFields) || value.Effects.Network !== 'restart' || value.Effects.TranscodingTempPath !== 'restart'
     || value.Effects.EnableThrottling !== 'next_hls_playback' || value.Effects.GeneratedHLSWindows !== 'next_hls_playback' || value.Effects.ExtractionThreadCount !== 'next_image_extraction'
-    || !fields(value.Applicability, ['H264', 'HEVC', 'SoftwareToneMapping', 'VulkanToneMapping', 'Transcoding', 'TranscodingTempPath', 'SoftwareToneMapOptions', 'CodecConfigurations', 'EnableThrottling', 'GeneratedHLSWindows', 'ExtractionThreadCount', 'CodecProfileLimits', 'SubtitleOptions'])
+    || !fields(value.Applicability, ['H264', 'HEVC', 'SoftwareToneMapping', 'VulkanToneMapping', 'Transcoding', 'TranscodingTempPath', 'SoftwareToneMapOptions', 'CodecConfigurations', 'EnableThrottling', 'GeneratedHLSWindows', 'EnablePlaybackTranscoding', 'EnablePlaybackRemuxing', 'ExtractionThreadCount', 'CodecProfileLimits', 'SubtitleOptions'])
     || value.Applicability.H264 !== 'software_h264_output' || value.Applicability.HEVC !== 'software_hevc_output'
     || value.Applicability.SoftwareToneMapping !== 'software_filter' || value.Applicability.VulkanToneMapping !== 'vulkan_filter'
     || value.Applicability.Transcoding !== 'encoding_and_extraction' || value.Applicability.TranscodingTempPath !== 'cache_root_after_restart'
     || value.Applicability.SoftwareToneMapOptions !== 'software_tone_mapping' || value.Applicability.CodecConfigurations !== 'software_video_encoding'
-    || value.Applicability.EnableThrottling !== 'file_hls_video_encoding' || value.Applicability.GeneratedHLSWindows !== 'file_hls_video_encoding' || value.Applicability.ExtractionThreadCount !== 'image_extraction'
+    || value.Applicability.EnableThrottling !== 'file_hls_video_encoding' || value.Applicability.GeneratedHLSWindows !== 'file_hls_video_encoding'
+    || value.Applicability.EnablePlaybackTranscoding !== 'playback_transcoding' || value.Applicability.EnablePlaybackRemuxing !== 'playback_remuxing'
+    || value.Applicability.ExtractionThreadCount !== 'image_extraction'
     || value.Applicability.CodecProfileLimits !== 'new_video_encoding' || value.Applicability.SubtitleOptions !== 'ass_text_negotiation') return false;
   for (const values of [value.Defaults, value.Effective]) {
     if (!hardware(values.Hardware) || !integer(values.Threads, 0, 2147483647) || !quality(values.H264, 'H264') || !quality(values.HEVC, 'HEVC')
       || typeof values.SoftwareToneMapping !== 'boolean' || typeof values.VulkanToneMapping !== 'boolean' || !transcoding(values.Transcoding) || !softwareToneMapOptions(values.SoftwareToneMapOptions)
-      || typeof values.EnableThrottling !== 'boolean' || typeof values.GeneratedHLSWindows !== 'boolean' || !integer(values.ExtractionThreadCount, 0, 16)
+      || typeof values.EnableThrottling !== 'boolean' || typeof values.GeneratedHLSWindows !== 'boolean'
+      || typeof values.EnablePlaybackTranscoding !== 'boolean' || typeof values.EnablePlaybackRemuxing !== 'boolean' || !integer(values.ExtractionThreadCount, 0, 16)
       || !codecConfigurations(values.CodecConfigurations) || !codecProfileLimits(values.CodecProfileLimits) || !subtitleOptions(values.SubtitleOptions)) return false;
   }
   if (!network(value.Defaults.Network) || !text(value.Defaults.TranscodingTempPath)) return false;
@@ -107,6 +112,8 @@ export function validRuntimeSettings(value: unknown): value is RuntimeSettings {
   if (override.CodecConfigurations !== null && !codecConfigurations(override.CodecConfigurations)) return false;
   if (override.EnableThrottling !== null && typeof override.EnableThrottling !== 'boolean') return false;
   if (override.GeneratedHLSWindows !== null && typeof override.GeneratedHLSWindows !== 'boolean') return false;
+  if (override.EnablePlaybackTranscoding !== null && typeof override.EnablePlaybackTranscoding !== 'boolean') return false;
+  if (override.EnablePlaybackRemuxing !== null && typeof override.EnablePlaybackRemuxing !== 'boolean') return false;
   if (override.ExtractionThreadCount !== null && !integer(override.ExtractionThreadCount, 0, 16)) return false;
   if (override.CodecProfileLimits !== null && !codecProfileLimits(override.CodecProfileLimits)) return false;
   if (override.SubtitleOptions !== null && !subtitleOptions(override.SubtitleOptions)) return false;

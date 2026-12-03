@@ -610,7 +610,9 @@ func hlsServerLimits(cfg config.TranscodingConfig) playback.ConversionLimits {
 		CodecConfigurations:         cfg.CodecConfigurations,
 		CodecProfileLimits:          cfg.CodecProfileLimits,
 		DisableAssToText:            cfg.DisableAssToText,
-		AllowRemux:                  cfg.Enabled, AllowAudioTranscode: cfg.Enabled, AllowVideoTranscode: cfg.Enabled,
+		AllowRemux:                  cfg.Enabled && !cfg.DisablePlaybackRemuxing,
+		AllowAudioTranscode:         cfg.Enabled && !cfg.DisablePlaybackTranscoding,
+		AllowVideoTranscode:         cfg.Enabled && !cfg.DisablePlaybackTranscoding,
 	}
 }
 
@@ -632,9 +634,9 @@ func hlsApplicationTargetLimits(cfg config.TranscodingConfig, targetPolicy json.
 		var value *bool
 		return json.Unmarshal(raw, &value) == nil && value != nil && *value
 	}
-	limits.AllowRemux = enabled("EnablePlaybackRemuxing")
-	limits.AllowAudioTranscode = enabled("EnableAudioPlaybackTranscoding")
-	limits.AllowVideoTranscode = enabled("EnableVideoPlaybackTranscoding")
+	limits.AllowRemux = enabled("EnablePlaybackRemuxing") && !cfg.DisablePlaybackRemuxing
+	limits.AllowAudioTranscode = enabled("EnableAudioPlaybackTranscoding") && !cfg.DisablePlaybackTranscoding
+	limits.AllowVideoTranscode = enabled("EnableVideoPlaybackTranscoding") && !cfg.DisablePlaybackTranscoding
 	return limits
 }
 

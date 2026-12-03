@@ -83,7 +83,10 @@ func (s *Store) ValueSnapshot() ValueSnapshot {
 		Transcoding: snapshot.Runtime.Transcoding, DesiredTranscodingTempPath: snapshot.Runtime.DesiredTranscodingTempPath,
 		CodecConfigurations: snapshot.Runtime.CodecConfigurations, CodecProfileLimits: snapshot.Runtime.CodecProfileLimits,
 		SubtitleOptions: snapshot.Runtime.SubtitleOptions, EnableThrottling: snapshot.Runtime.EnableThrottling,
-		GeneratedHLSWindows: snapshot.Runtime.GeneratedHLSWindows, ExtractionThreadCount: snapshot.Runtime.ExtractionThreadCount}
+		GeneratedHLSWindows: snapshot.Runtime.GeneratedHLSWindows,
+		EnablePlaybackTranscoding: snapshot.Runtime.EnablePlaybackTranscoding,
+		EnablePlaybackRemuxing: snapshot.Runtime.EnablePlaybackRemuxing,
+		ExtractionThreadCount: snapshot.Runtime.ExtractionThreadCount}
 }
 
 // TaskMaxConcurrent observes the current admission limit without copying

@@ -39,6 +39,7 @@ func TestDecodeAdminRuntimeSettingsPreservesAbsentNullAndExplicitValues(t *testi
 	}
 	wantLegacyReset := wantReset
 	wantLegacyReset.EnableThrottling, wantLegacyReset.GeneratedHLSWindows, wantLegacyReset.ExtractionThreadCount = settings.Change[bool]{}, settings.Change[bool]{}, settings.Change[int]{}
+	wantLegacyReset.EnablePlaybackTranscoding, wantLegacyReset.EnablePlaybackRemuxing = settings.Change[bool]{}, settings.Change[bool]{}
 	wantLegacyReset.CodecProfileLimits, wantLegacyReset.SubtitleOptions = settings.Change[transcode.CodecProfileLimits]{}, settings.Change[settings.RuntimeSubtitleOptions]{}
 	if value := decode(`{"Network":null,"Hardware":null,"Threads":null,"H264":null,"HEVC":null,"SoftwareToneMapping":null,"VulkanToneMapping":null,"Transcoding":null,"TranscodingTempPath":null,"SoftwareToneMapOptions":null,"CodecConfigurations":null}`).Runtime; !reflect.DeepEqual(*value, wantLegacyReset) {
 		t.Fatal("an older null-group writer unexpectedly cleared newly managed controls")
@@ -95,7 +96,7 @@ func TestDecodeAdminRuntimeSettingsRejectsAtomicGroupAmbiguityAtFixedFields(t *t
 func TestDecodeAdminRuntimeResetAcceptsOnlyExactGroupNames(t *testing.T) {
 	fields := []string{"Runtime", "Runtime.Network", "Runtime.Hardware", "Runtime.Threads", "Runtime.H264", "Runtime.HEVC", "Runtime.SoftwareToneMapping", "Runtime.VulkanToneMapping",
 		"Runtime.Transcoding", "Runtime.TranscodingTempPath", "Runtime.SoftwareToneMapOptions", "Runtime.CodecConfigurations",
-		"Runtime.EnableThrottling", "Runtime.GeneratedHLSWindows", "Runtime.ExtractionThreadCount", "Runtime.CodecProfileLimits", "Runtime.SubtitleOptions"}
+		"Runtime.EnableThrottling", "Runtime.GeneratedHLSWindows", "Runtime.EnablePlaybackTranscoding", "Runtime.EnablePlaybackRemuxing", "Runtime.ExtractionThreadCount", "Runtime.CodecProfileLimits", "Runtime.SubtitleOptions"}
 	for _, field := range fields {
 		body, _ := json.Marshal(map[string]any{"Revision": "9007199254740993", "Fields": []string{field}})
 		response := httptest.NewRecorder()
@@ -188,8 +189,8 @@ func TestAdminSettingsRuntimeDTOSeparatesObservedBindingAndSafeInventory(t *test
 	assertAdminSettingsDTOFields(t, value, true)
 	assertAdminSettingsSortingDTO(t, value, []string{})
 	runtime := value["Runtime"].(map[string]any)
-	if len(runtime) != 9 || len(runtime["Defaults"].(map[string]any)) != 16 ||
-		len(runtime["Overrides"].(map[string]any)) != 16 || len(runtime["Effective"].(map[string]any)) != 14 || len(runtime["Sources"].(map[string]any)) != 16 {
+	if len(runtime) != 9 || len(runtime["Defaults"].(map[string]any)) != 18 ||
+		len(runtime["Overrides"].(map[string]any)) != 18 || len(runtime["Effective"].(map[string]any)) != 16 || len(runtime["Sources"].(map[string]any)) != 18 {
 		t.Fatal("runtime settings changed their closed projection shape")
 	}
 	network := runtime["Network"].(map[string]any)

@@ -34,7 +34,12 @@ func (s *Server) validateHLSPlaybackAuthorization(current library.PlaybackMediaA
 	}
 	// Registered outputs retain their captured planning limits; current policy
 	// revalidation checks conversion support without negotiating a new plan.
-	if !hlsPlanAllowed(plan, hlsPrincipalLimits(config.TranscodingConfig{Enabled: s.cfg.Transcoding.Enabled}, fresh)) {
+	snapshot := s.currentSettingsSnapshot()
+	if !hlsPlanAllowed(plan, hlsPrincipalLimits(config.TranscodingConfig{
+		Enabled:                    s.cfg.Transcoding.Enabled,
+		DisablePlaybackTranscoding: !snapshot.EnablePlaybackTranscoding,
+		DisablePlaybackRemuxing:    !snapshot.EnablePlaybackRemuxing,
+	}, fresh)) {
 		return library.ErrForbidden
 	}
 	if play.IsDynamic {

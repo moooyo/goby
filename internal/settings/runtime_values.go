@@ -129,7 +129,9 @@ func ValidateRuntimeUpdate(value RuntimeUpdate) error {
 		!value.Transcoding.Present && value.Transcoding.Value != nil || !value.TranscodingTempPath.Present && value.TranscodingTempPath.Value != nil ||
 		!value.SoftwareToneMapOptions.Present && value.SoftwareToneMapOptions.Value != nil ||
 		!value.CodecConfigurations.Present && value.CodecConfigurations.Value != nil ||
-		!value.EnableThrottling.Present && value.EnableThrottling.Value != nil || !value.GeneratedHLSWindows.Present && value.GeneratedHLSWindows.Value != nil || !value.ExtractionThreadCount.Present && value.ExtractionThreadCount.Value != nil ||
+		!value.EnableThrottling.Present && value.EnableThrottling.Value != nil || !value.GeneratedHLSWindows.Present && value.GeneratedHLSWindows.Value != nil ||
+		!value.EnablePlaybackTranscoding.Present && value.EnablePlaybackTranscoding.Value != nil || !value.EnablePlaybackRemuxing.Present && value.EnablePlaybackRemuxing.Value != nil ||
+		!value.ExtractionThreadCount.Present && value.ExtractionThreadCount.Value != nil ||
 		!value.CodecProfileLimits.Present && value.CodecProfileLimits.Value != nil || !value.SubtitleOptions.Present && value.SubtitleOptions.Value != nil {
 		return runtimeInvalid("Input", "a value requires its explicit presence marker")
 	}
@@ -173,6 +175,14 @@ func prepareRuntimeOptions(options []RuntimeOptions) (RuntimeValues, map[string]
 	subtitles := DefaultRuntimeSubtitleOptions()
 	if value.SubtitleOptions != nil {
 		subtitles = *value.SubtitleOptions
+	}
+	allowTranscoding := true
+	if value.EnablePlaybackTranscoding != nil {
+		allowTranscoding = *value.EnablePlaybackTranscoding
+	}
+	allowRemuxing := true
+	if value.EnablePlaybackRemuxing != nil {
+		allowRemuxing = *value.EnablePlaybackRemuxing
 	}
 	if value.Execution.SoftwareToneMapOptions == (transcode.SoftwareToneMapOptions{}) {
 		value.Execution.SoftwareToneMapOptions = transcode.DefaultSoftwareToneMapOptions()
@@ -220,7 +230,8 @@ func prepareRuntimeOptions(options []RuntimeOptions) (RuntimeValues, map[string]
 		Transcoding: value.Transcoding, TranscodingTempPath: value.TranscodingTempPath,
 		CodecConfigurations: value.CodecConfigurations, CodecProfileLimits: value.CodecProfileLimits,
 		SubtitleOptions: subtitles, EnableThrottling: value.EnableThrottling,
-		GeneratedHLSWindows: value.GeneratedHLSWindows, ExtractionThreadCount: extractionThreads}, authorized, available, value.LegacyHardwareDefault, nil
+		GeneratedHLSWindows: value.GeneratedHLSWindows, EnablePlaybackTranscoding: allowTranscoding,
+		EnablePlaybackRemuxing: allowRemuxing, ExtractionThreadCount: extractionThreads}, authorized, available, value.LegacyHardwareDefault, nil
 }
 
 func (s *Store) runtimeSnapshot(overrides RuntimeOverrides) RuntimeSnapshot {
@@ -229,7 +240,8 @@ func (s *Store) runtimeSnapshot(overrides RuntimeOverrides) RuntimeSnapshot {
 		Transcoding: s.runtimeDefaults.Transcoding, DesiredTranscodingTempPath: s.runtimeDefaults.TranscodingTempPath,
 		CodecConfigurations: s.runtimeDefaults.CodecConfigurations, CodecProfileLimits: s.runtimeDefaults.CodecProfileLimits,
 		SubtitleOptions: s.runtimeDefaults.SubtitleOptions, EnableThrottling: s.runtimeDefaults.EnableThrottling,
-		GeneratedHLSWindows: s.runtimeDefaults.GeneratedHLSWindows, ExtractionThreadCount: s.runtimeDefaults.ExtractionThreadCount}
+		GeneratedHLSWindows: s.runtimeDefaults.GeneratedHLSWindows, EnablePlaybackTranscoding: s.runtimeDefaults.EnablePlaybackTranscoding,
+		EnablePlaybackRemuxing: s.runtimeDefaults.EnablePlaybackRemuxing, ExtractionThreadCount: s.runtimeDefaults.ExtractionThreadCount}
 	if value.Transcoding == (TranscodingPolicy{}) {
 		value.Transcoding = DefaultTranscodingPolicy()
 	}
@@ -286,6 +298,12 @@ func (s *Store) runtimeSnapshot(overrides RuntimeOverrides) RuntimeSnapshot {
 	}
 	if overrides.GeneratedHLSWindows != nil {
 		value.GeneratedHLSWindows = *overrides.GeneratedHLSWindows
+	}
+	if overrides.EnablePlaybackTranscoding != nil {
+		value.EnablePlaybackTranscoding = *overrides.EnablePlaybackTranscoding
+	}
+	if overrides.EnablePlaybackRemuxing != nil {
+		value.EnablePlaybackRemuxing = *overrides.EnablePlaybackRemuxing
 	}
 	if overrides.ExtractionThreadCount != nil {
 		value.ExtractionThreadCount = *overrides.ExtractionThreadCount
@@ -394,6 +412,10 @@ func decodeStoredRuntime(data []byte) (RuntimeOverrides, error) {
 			if err != nil {
 				fields = append(fields, "GeneratedHLSWindows")
 				values, err = exactRuntimeObject(data, fields...)
+				if err != nil {
+					fields = append(fields, "EnablePlaybackTranscoding", "EnablePlaybackRemuxing")
+					values, err = exactRuntimeObject(data, fields...)
+				}
 			}
 		}
 	}

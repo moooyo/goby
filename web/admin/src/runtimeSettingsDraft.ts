@@ -21,6 +21,8 @@ export interface RuntimeDraft {
   CodecConfigurations: OverrideDraft<(Omit<RuntimeCodecConfiguration, 'Priority'> & { Priority: string })[]>;
   EnableThrottling: OverrideDraft<boolean>;
   GeneratedHLSWindows: OverrideDraft<boolean>;
+  EnablePlaybackTranscoding: OverrideDraft<boolean>;
+  EnablePlaybackRemuxing: OverrideDraft<boolean>;
   ExtractionThreadCount: OverrideDraft<string>;
   CodecProfileLimits: OverrideDraft<NonNullable<RuntimeOverrides['CodecProfileLimits']>>;
   SubtitleOptions: OverrideDraft<NonNullable<RuntimeOverrides['SubtitleOptions']>>;
@@ -53,6 +55,8 @@ export function runtimeDraft(settings: RuntimeSettings): RuntimeDraft {
     CodecConfigurations: { override: settings.Overrides.CodecConfigurations !== null, value: chosen('CodecConfigurations').map((value) => ({ ...value, Priority: String(value.Priority) })) },
     EnableThrottling: { override: settings.Overrides.EnableThrottling !== null, value: chosen('EnableThrottling') },
     GeneratedHLSWindows: { override: settings.Overrides.GeneratedHLSWindows !== null, value: chosen('GeneratedHLSWindows') },
+    EnablePlaybackTranscoding: { override: settings.Overrides.EnablePlaybackTranscoding !== null, value: chosen('EnablePlaybackTranscoding') },
+    EnablePlaybackRemuxing: { override: settings.Overrides.EnablePlaybackRemuxing !== null, value: chosen('EnablePlaybackRemuxing') },
     ExtractionThreadCount: { override: settings.Overrides.ExtractionThreadCount !== null, value: String(chosen('ExtractionThreadCount')) },
     CodecProfileLimits: { override: settings.Overrides.CodecProfileLimits !== null, value: { ...chosen('CodecProfileLimits') } },
     SubtitleOptions: { override: settings.Overrides.SubtitleOptions !== null, value: { ...chosen('SubtitleOptions') } },
@@ -117,6 +121,8 @@ export function parseRuntimeDraft(draft: RuntimeDraft): { value?: RuntimeUpdate;
     CodecConfigurations: draft.CodecConfigurations.override ? draft.CodecConfigurations.value.map((value) => ({ ...value, Priority: encoderPriority(value.Priority) ?? 0 })) : null,
     EnableThrottling: draft.EnableThrottling.override ? draft.EnableThrottling.value : null,
     GeneratedHLSWindows: draft.GeneratedHLSWindows.override ? draft.GeneratedHLSWindows.value : null,
+    EnablePlaybackTranscoding: draft.EnablePlaybackTranscoding.override ? draft.EnablePlaybackTranscoding.value : null,
+    EnablePlaybackRemuxing: draft.EnablePlaybackRemuxing.override ? draft.EnablePlaybackRemuxing.value : null,
     ExtractionThreadCount: draft.ExtractionThreadCount.override ? whole(draft.ExtractionThreadCount.value, 0, 16) ?? null : null,
     CodecProfileLimits: draft.CodecProfileLimits.override ? { ...draft.CodecProfileLimits.value } : null,
     SubtitleOptions: draft.SubtitleOptions.override ? { ...draft.SubtitleOptions.value } : null,
@@ -126,6 +132,8 @@ export function parseRuntimeDraft(draft: RuntimeDraft): { value?: RuntimeUpdate;
   if (draft.TranscodingTempPath.override && !temporaryPath(draft.TranscodingTempPath.value)) errors['Runtime.TranscodingTempPath'] = 'Use an absolute directory path without surrounding spaces, or leave empty for the deployment default.';
   if (draft.EnableThrottling.override && typeof draft.EnableThrottling.value !== 'boolean') errors['Runtime.EnableThrottling'] = 'Supply a boolean value.';
   if (draft.GeneratedHLSWindows.override && typeof draft.GeneratedHLSWindows.value !== 'boolean') errors['Runtime.GeneratedHLSWindows'] = 'Supply a boolean value.';
+  if (draft.EnablePlaybackTranscoding.override && typeof draft.EnablePlaybackTranscoding.value !== 'boolean') errors['Runtime.EnablePlaybackTranscoding'] = 'Supply a boolean value.';
+  if (draft.EnablePlaybackRemuxing.override && typeof draft.EnablePlaybackRemuxing.value !== 'boolean') errors['Runtime.EnablePlaybackRemuxing'] = 'Supply a boolean value.';
   if (draft.ExtractionThreadCount.override && overrides.ExtractionThreadCount === null) errors['Runtime.ExtractionThreadCount'] = 'Enter a whole number from 0 to 16.';
   if (overrides.SoftwareToneMapOptions) {
     if (!softwareToneMapAlgorithms.includes(overrides.SoftwareToneMapOptions.SoftwareToneMapAlgorithm)) errors['Runtime.SoftwareToneMapOptions.SoftwareToneMapAlgorithm'] = 'Select a supported software tone mapping algorithm.';

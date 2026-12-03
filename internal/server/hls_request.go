@@ -59,9 +59,9 @@ func hlsUserLimits(cfg config.TranscodingConfig, user identity.User) playback.Co
 	if !enabled("EnableMediaPlayback") {
 		return limits
 	}
-	limits.AllowRemux = enabled("EnablePlaybackRemuxing")
-	limits.AllowAudioTranscode = enabled("EnableAudioPlaybackTranscoding")
-	limits.AllowVideoTranscode = enabled("EnableVideoPlaybackTranscoding")
+	limits.AllowRemux = enabled("EnablePlaybackRemuxing") && !cfg.DisablePlaybackRemuxing
+	limits.AllowAudioTranscode = enabled("EnableAudioPlaybackTranscoding") && !cfg.DisablePlaybackTranscoding
+	limits.AllowVideoTranscode = enabled("EnableVideoPlaybackTranscoding") && !cfg.DisablePlaybackTranscoding
 	return limits
 }
 

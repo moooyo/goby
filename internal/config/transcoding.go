@@ -41,6 +41,8 @@ type TranscodingConfig struct {
 	HardwareUnavailable bool
 	// Managed policy gates affect new admission only. Their zero values retain
 	// the historical deployment behavior for direct configuration callers.
+	DisablePlaybackTranscoding  bool
+	DisablePlaybackRemuxing     bool
 	DisableHevcEncoding         bool
 	DisableHardwareEncoding     bool
 	DisableSubtitleExtraction   bool

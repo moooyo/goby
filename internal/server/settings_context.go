@@ -14,19 +14,21 @@ type settingsSnapshotContextKey struct{}
 // A request carries only committed effective values and their revision. The
 // override pointers and deployment configuration never enter this snapshot.
 type requestSettingsSnapshot struct {
-	Revision              int64
-	Effective             settings.Values
-	DesiredNetwork        settings.NetworkValues
-	TranscodingMaxWidth   int
-	HardwareSelection     settings.HardwareSelection
-	Execution             transcode.ExecutionOptions
-	Transcoding           settings.TranscodingPolicy
-	CodecConfigurations   transcode.CodecConfigurations
-	EnableThrottling      bool
-	GeneratedHLSWindows   bool
-	ExtractionThreadCount int
-	CodecProfileLimits    transcode.CodecProfileLimits
-	DisableAssToText      bool
+	Revision                  int64
+	Effective                 settings.Values
+	DesiredNetwork            settings.NetworkValues
+	TranscodingMaxWidth       int
+	HardwareSelection         settings.HardwareSelection
+	Execution                 transcode.ExecutionOptions
+	Transcoding               settings.TranscodingPolicy
+	CodecConfigurations       transcode.CodecConfigurations
+	EnableThrottling          bool
+	GeneratedHLSWindows       bool
+	EnablePlaybackTranscoding bool
+	EnablePlaybackRemuxing    bool
+	ExtractionThreadCount     int
+	CodecProfileLimits        transcode.CodecProfileLimits
+	DisableAssToText          bool
 	// Direct handler fixtures without managed settings capture their deployment
 	// profile here. Production snapshots carry only the opaque selection above.
 	hardwareFallback            transcode.Hardware
@@ -41,7 +43,8 @@ func (s *Server) currentSettingsSnapshot() requestSettingsSnapshot {
 			HardwareSelection: snapshot.Hardware, Execution: snapshot.Execution, Transcoding: snapshot.Transcoding,
 			CodecConfigurations: snapshot.CodecConfigurations, CodecProfileLimits: snapshot.CodecProfileLimits,
 			DisableAssToText: !snapshot.SubtitleOptions.AllowAssToText, EnableThrottling: snapshot.EnableThrottling,
-			GeneratedHLSWindows: snapshot.GeneratedHLSWindows, ExtractionThreadCount: snapshot.ExtractionThreadCount}
+			GeneratedHLSWindows: snapshot.GeneratedHLSWindows, EnablePlaybackTranscoding: snapshot.EnablePlaybackTranscoding,
+			EnablePlaybackRemuxing: snapshot.EnablePlaybackRemuxing, ExtractionThreadCount: snapshot.ExtractionThreadCount}
 	}
 	// Direct handler fixtures may have no settings store. Production startup
 	// initializes the store before its request handler is exposed.
@@ -55,7 +58,9 @@ func (s *Server) currentSettingsSnapshot() requestSettingsSnapshot {
 			ServerName: s.cfg.ServerName, MaxBitrate: s.cfg.Transcoding.MaxBitrate,
 			MaxWidth: s.cfg.Transcoding.MaxWidth, MaxHeight: s.cfg.Transcoding.MaxHeight,
 			MaxAudioChannels: s.cfg.Transcoding.MaxAudioChannels,
-		}, EnableThrottling: s.cfg.Transcoding.EnableThrottling, GeneratedHLSWindows: s.cfg.Transcoding.GeneratedHLSWindows, ExtractionThreadCount: s.cfg.Transcoding.ResolvedExtractionThreadCount()}
+		}, EnableThrottling: s.cfg.Transcoding.EnableThrottling, GeneratedHLSWindows: s.cfg.Transcoding.GeneratedHLSWindows,
+		EnablePlaybackTranscoding: !s.cfg.Transcoding.DisablePlaybackTranscoding, EnablePlaybackRemuxing: !s.cfg.Transcoding.DisablePlaybackRemuxing,
+		ExtractionThreadCount: s.cfg.Transcoding.ResolvedExtractionThreadCount()}
 }
 
 func (s *Server) withSettingsSnapshot(next http.Handler) http.Handler {
@@ -108,6 +113,8 @@ func (s *Server) requestPlanningConfig(r *http.Request) config.TranscodingConfig
 	planning.CodecProfileLimits = snapshot.CodecProfileLimits
 	planning.DisableAssToText = snapshot.DisableAssToText
 	planning.Threads = snapshot.Execution.Threads
+	planning.DisablePlaybackTranscoding = !snapshot.EnablePlaybackTranscoding
+	planning.DisablePlaybackRemuxing = !snapshot.EnablePlaybackRemuxing
 	planning.DisableHevcEncoding = !snapshot.Transcoding.EnableHevcEncoding
 	planning.DisableHardwareEncoding = !snapshot.Transcoding.EnableHardwareEncoding
 	planning.DisableSubtitleExtraction = !snapshot.Transcoding.EnableSubtitleExtraction

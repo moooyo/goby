@@ -53,6 +53,10 @@ export function RuntimeSettingsFields({ settings, draft, disabled, stale, errors
   const throttlingValue = throttling.override ? throttling.value : settings.Defaults.EnableThrottling;
   const generatedWindows = draft.GeneratedHLSWindows;
   const generatedWindowsValue = generatedWindows.override ? generatedWindows.value : settings.Defaults.GeneratedHLSWindows;
+  const playbackTranscoding = draft.EnablePlaybackTranscoding;
+  const playbackTranscodingValue = playbackTranscoding.override ? playbackTranscoding.value : settings.Defaults.EnablePlaybackTranscoding;
+  const playbackRemuxing = draft.EnablePlaybackRemuxing;
+  const playbackRemuxingValue = playbackRemuxing.override ? playbackRemuxing.value : settings.Defaults.EnablePlaybackRemuxing;
   const extractionThreads = draft.ExtractionThreadCount;
   const qualitySummary = (value: RuntimeQuality, threads: number) => <>{t(qualityLabel(value))} · {value.ThreadCount === null ? t('Job thread limit: {count}', { count: threads }) : value.ThreadCount === 0 ? t('Automatic encoder threads') : t('Encoder threads: {count}', { count: value.ThreadCount })}</>;
   const policySummary = (value: RuntimeTranscodingPolicy) => <>{t('HEVC')}: {t(value.EnableHevcEncoding ? 'Enabled' : 'Disabled')} · {t('Hardware encoding')}: {t(value.EnableHardwareEncoding ? 'Enabled' : 'Disabled')} · {t('Audio boost')}: {value.DownMixAudioBoost} · {t('Subtitle extraction')}: {t(value.EnableSubtitleExtraction ? 'Enabled' : 'Disabled')} · {t('Font attachments')}: {t(value.EnableOnTheFlyAttachmentExtraction ? 'Enabled' : 'Disabled')}</>;
@@ -102,6 +106,26 @@ export function RuntimeSettingsFields({ settings, draft, disabled, stale, errors
         <TextField className="settings-touch-field" fullWidth label="Audio boost when downmixing" value={policyValue.DownMixAudioBoost} disabled={policyDisabled} onChange={(event) => changePolicy({ DownMixAudioBoost: event.target.value })} error={Boolean(issue('Runtime.Transcoding.DownMixAudioBoost'))} helperText={issue('Runtime.Transcoding.DownMixAudioBoost') ?? '0.1–10. A value of 1 keeps the original volume. Only applies to surround-to-stereo encoding.'} slotProps={{ htmlInput: { inputMode: 'decimal', maxLength: 32 } }} />
       </div>
       {issue('Runtime.Transcoding') && <Alert severity="error">{issue('Runtime.Transcoding')}</Alert>}
+      <Box component="section" aria-label={t('Server playback transcoding')} sx={{ mt: 2, pt: 2, borderTop: '1px solid var(--line)' }}>
+        <Stack direction="row" sx={{ alignItems: 'center', flexWrap: 'wrap', gap: 1, mb: 1.25 }}><Typography variant="body2" sx={{ fontWeight: 600 }}>Server playback transcoding</Typography><SettingsSource source={settings.Sources.EnablePlaybackTranscoding} /></Stack>
+        <div className="settings-transcoding-override"><OverrideMode name="Server playback transcoding" override={playbackTranscoding.override} disabled={disabled} onChange={(override) => onChange({ ...draft, EnablePlaybackTranscoding: { ...playbackTranscoding, override } })} /></div>
+        <div className="settings-transcoding-toggle"><FormControlLabel control={<Switch className="settings-transcoding-switch" checked={playbackTranscodingValue} disabled={disabled || !playbackTranscoding.override} slotProps={{ input: { 'aria-label': t('Allow video and audio transcoding'), 'aria-describedby': 'transcoding-playback-transcoding-description' } }} onChange={(event) => onChange({ ...draft, EnablePlaybackTranscoding: { ...playbackTranscoding, value: event.target.checked } })} />} label={<Box><Typography variant="body2">Allow video and audio transcoding</Typography><Typography id="transcoding-playback-transcoding-description" variant="caption" color="text.secondary" component="div">Turn off to disable video and audio transcoding server-wide. Direct play remains available, and container remuxing is controlled separately below.</Typography></Box>} /></div>
+        <dl className="settings-confirmed-values">
+          <div><dt>{t(stale ? 'Last confirmed' : 'Current value')}</dt><dd>{t(settings.Effective.EnablePlaybackTranscoding ? 'Enabled' : 'Disabled')}</dd></div>
+          <div><dt>{t('Deployment default')}</dt><dd>{t(settings.Defaults.EnablePlaybackTranscoding ? 'Enabled' : 'Disabled')}</dd></div>
+        </dl>
+        {issue('Runtime.EnablePlaybackTranscoding') && <Alert severity="error">{issue('Runtime.EnablePlaybackTranscoding')}</Alert>}
+      </Box>
+      <Box component="section" aria-label={t('Container remuxing')} sx={{ mt: 2, pt: 2, borderTop: '1px solid var(--line)' }}>
+        <Stack direction="row" sx={{ alignItems: 'center', flexWrap: 'wrap', gap: 1, mb: 1.25 }}><Typography variant="body2" sx={{ fontWeight: 600 }}>Container remuxing</Typography><SettingsSource source={settings.Sources.EnablePlaybackRemuxing} /></Stack>
+        <div className="settings-transcoding-override"><OverrideMode name="Container remuxing" override={playbackRemuxing.override} disabled={disabled} onChange={(override) => onChange({ ...draft, EnablePlaybackRemuxing: { ...playbackRemuxing, override } })} /></div>
+        <div className="settings-transcoding-toggle"><FormControlLabel control={<Switch className="settings-transcoding-switch" checked={playbackRemuxingValue} disabled={disabled || !playbackRemuxing.override} slotProps={{ input: { 'aria-label': t('Allow container remuxing (stream copy)'), 'aria-describedby': 'transcoding-playback-remuxing-description' } }} onChange={(event) => onChange({ ...draft, EnablePlaybackRemuxing: { ...playbackRemuxing, value: event.target.checked } })} />} label={<Box><Typography variant="body2">Allow container remuxing (stream copy)</Typography><Typography id="transcoding-playback-remuxing-description" variant="caption" color="text.secondary" component="div">Allow repackaging compatible streams without re-encoding. Enabled by default so remuxing still works when transcoding is disabled.</Typography></Box>} /></div>
+        <dl className="settings-confirmed-values">
+          <div><dt>{t(stale ? 'Last confirmed' : 'Current value')}</dt><dd>{t(settings.Effective.EnablePlaybackRemuxing ? 'Enabled' : 'Disabled')}</dd></div>
+          <div><dt>{t('Deployment default')}</dt><dd>{t(settings.Defaults.EnablePlaybackRemuxing ? 'Enabled' : 'Disabled')}</dd></div>
+        </dl>
+        {issue('Runtime.EnablePlaybackRemuxing') && <Alert severity="error">{issue('Runtime.EnablePlaybackRemuxing')}</Alert>}
+      </Box>
       <Box component="section" aria-label={t('Automatic HLS throttling')} sx={{ mt: 2, pt: 2, borderTop: '1px solid var(--line)' }}>
         <Stack direction="row" sx={{ alignItems: 'center', flexWrap: 'wrap', gap: 1, mb: 1.25 }}><Typography variant="body2" sx={{ fontWeight: 600 }}>Automatic HLS throttling</Typography><SettingsSource source={settings.Sources.EnableThrottling} /></Stack>
         <div className="settings-transcoding-override"><OverrideMode name="Automatic HLS throttling" override={throttling.override} disabled={disabled} onChange={(override) => onChange({ ...draft, EnableThrottling: { ...throttling, override } })} /></div>

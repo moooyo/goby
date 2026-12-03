@@ -19,7 +19,12 @@ func (s *Server) userDTO(user identity.User) map[string]any {
 	policy := embyUserPolicy(user)
 	if s.hls != nil && policy["EnableMediaPlayback"] == true {
 		// User DTOs project permissions, independently of per-plan output limits.
-		limits := hlsUserLimits(config.TranscodingConfig{Enabled: s.cfg.Transcoding.Enabled}, user)
+		snapshot := s.currentSettingsSnapshot()
+		limits := hlsUserLimits(config.TranscodingConfig{
+			Enabled:                    s.cfg.Transcoding.Enabled,
+			DisablePlaybackTranscoding: !snapshot.EnablePlaybackTranscoding,
+			DisablePlaybackRemuxing:    !snapshot.EnablePlaybackRemuxing,
+		}, user)
 		policy["EnablePlaybackRemuxing"] = limits.AllowRemux
 		policy["EnableAudioPlaybackTranscoding"] = limits.AllowAudioTranscode
 		policy["EnableVideoPlaybackTranscoding"] = limits.AllowVideoTranscode
