@@ -94,8 +94,8 @@ func (h *hlsRuntime) holdStartupNegotiation(scope transcode.Scope) (func(), erro
 	}, nil
 }
 
-func (h *hlsRuntime) canOfferStartupAttempt(play library.PlaySession, plan transcode.Plan, start int64) bool {
-	return !h.generatedWindowsEnabled && play.State == "Prepared" && start >= 0 && start < plan.DurationTicks && hlsStartupRecoveryPlan(plan)
+func (h *hlsRuntime) canOfferStartupAttempt(ctx context.Context, play library.PlaySession, plan transcode.Plan, start int64) bool {
+	return !h.generatedWindowsEnabledForContext(ctx) && play.State == "Prepared" && start >= 0 && start < plan.DurationTicks && hlsStartupRecoveryPlan(plan)
 }
 
 // Only a PlaybackInfo publication replaces the initial URL binding. Order
@@ -105,7 +105,7 @@ func (h *hlsRuntime) canOfferStartupAttempt(play library.PlaySession, plan trans
 // normal URL binding.
 func (h *hlsRuntime) replaceStartupAttempt(ctx context.Context, negotiation uint64, play library.PlaySession, candidate *hlsSession, start int64) (attemptID string, superseded bool) {
 	var id string
-	if candidate != nil && h.canOfferStartupAttempt(play, candidate.key.plan, start) {
+	if candidate != nil && h.canOfferStartupAttempt(ctx, play, candidate.key.plan, start) {
 		var random [16]byte
 		if _, err := rand.Read(random[:]); err == nil {
 			id = hex.EncodeToString(random[:])

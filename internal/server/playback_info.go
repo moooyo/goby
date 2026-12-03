@@ -222,7 +222,7 @@ func (s *Server) playbackInfo(w http.ResponseWriter, r *http.Request) {
 			conversionInput.Info = s.withIngestedDolbyVision(ctx, source, input.Info)
 		}
 		if !principal.IsApplicationKey() && !decision.DirectPlay && !decision.DirectStream {
-			if candidate, view, ok := playback.HLSExternalTextCandidate(conversionInput, request, limits); ok && (!view.MSE || !s.hls.generatedWindowsEnabled) {
+			if candidate, view, ok := playback.HLSExternalTextCandidate(conversionInput, request, limits); ok && (!view.MSE || !s.hls.generatedWindowsEnabledForContext(ctx)) {
 				planned, planErr := principalConversionDecision(principal, source, conversionInput, candidate, limits)
 				if planErr == nil && view.MatchesOutput(planned) {
 					planned.ExternalText = view
@@ -291,7 +291,7 @@ func (s *Server) playbackInfo(w http.ResponseWriter, r *http.Request) {
 		(request.EnableTranscoding == nil || *request.EnableTranscoding) && request.DeviceProfile != nil &&
 		!conversion.ExternalText.MSE && conversion.ExternalText.MatchesOutput(conversion) &&
 		slices.Contains(request.DeviceProfile.DeclaredFeatures, nativeHLSStartupRecoveryFeature)
-	if recoveryOptIn && s.hls.canOfferStartupAttempt(session, *conversion.Plan, hlsStartTicks) {
+	if recoveryOptIn && s.hls.canOfferStartupAttempt(ctx, session, *conversion.Plan, hlsStartTicks) {
 		release, err := s.hls.holdStartupNegotiation(playbackScopeForSession(session))
 		if err != nil {
 			s.hlsError(w, r, err)
@@ -308,7 +308,7 @@ func (s *Server) playbackInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	token, _, _ := parseEmbyCredentials(r)
 	if planning.NativeHLS3SPilot && recoveryOptIn && !principal.IsApplicationKey() {
-		conversion = s.hls.withNativeHLS3SPilot(session, conversion, hlsStartTicks, token)
+		conversion = s.hls.withNativeHLS3SPilot(ctx, session, conversion, hlsStartTicks, token)
 	}
 	subject := librarySubject(principal, principal.User.ID)
 	needIntro := source.Item.Type == "Episode" && source.Item.AnalysisSourceRevision != "" &&

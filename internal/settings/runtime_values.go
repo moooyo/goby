@@ -129,7 +129,7 @@ func ValidateRuntimeUpdate(value RuntimeUpdate) error {
 		!value.Transcoding.Present && value.Transcoding.Value != nil || !value.TranscodingTempPath.Present && value.TranscodingTempPath.Value != nil ||
 		!value.SoftwareToneMapOptions.Present && value.SoftwareToneMapOptions.Value != nil ||
 		!value.CodecConfigurations.Present && value.CodecConfigurations.Value != nil ||
-		!value.EnableThrottling.Present && value.EnableThrottling.Value != nil || !value.ExtractionThreadCount.Present && value.ExtractionThreadCount.Value != nil ||
+		!value.EnableThrottling.Present && value.EnableThrottling.Value != nil || !value.GeneratedHLSWindows.Present && value.GeneratedHLSWindows.Value != nil || !value.ExtractionThreadCount.Present && value.ExtractionThreadCount.Value != nil ||
 		!value.CodecProfileLimits.Present && value.CodecProfileLimits.Value != nil || !value.SubtitleOptions.Present && value.SubtitleOptions.Value != nil {
 		return runtimeInvalid("Input", "a value requires its explicit presence marker")
 	}
@@ -220,7 +220,7 @@ func prepareRuntimeOptions(options []RuntimeOptions) (RuntimeValues, map[string]
 		Transcoding: value.Transcoding, TranscodingTempPath: value.TranscodingTempPath,
 		CodecConfigurations: value.CodecConfigurations, CodecProfileLimits: value.CodecProfileLimits,
 		SubtitleOptions: subtitles, EnableThrottling: value.EnableThrottling,
-		ExtractionThreadCount: extractionThreads}, authorized, available, value.LegacyHardwareDefault, nil
+		GeneratedHLSWindows: value.GeneratedHLSWindows, ExtractionThreadCount: extractionThreads}, authorized, available, value.LegacyHardwareDefault, nil
 }
 
 func (s *Store) runtimeSnapshot(overrides RuntimeOverrides) RuntimeSnapshot {
@@ -229,7 +229,7 @@ func (s *Store) runtimeSnapshot(overrides RuntimeOverrides) RuntimeSnapshot {
 		Transcoding: s.runtimeDefaults.Transcoding, DesiredTranscodingTempPath: s.runtimeDefaults.TranscodingTempPath,
 		CodecConfigurations: s.runtimeDefaults.CodecConfigurations, CodecProfileLimits: s.runtimeDefaults.CodecProfileLimits,
 		SubtitleOptions: s.runtimeDefaults.SubtitleOptions, EnableThrottling: s.runtimeDefaults.EnableThrottling,
-		ExtractionThreadCount: s.runtimeDefaults.ExtractionThreadCount}
+		GeneratedHLSWindows: s.runtimeDefaults.GeneratedHLSWindows, ExtractionThreadCount: s.runtimeDefaults.ExtractionThreadCount}
 	if value.Transcoding == (TranscodingPolicy{}) {
 		value.Transcoding = DefaultTranscodingPolicy()
 	}
@@ -283,6 +283,9 @@ func (s *Store) runtimeSnapshot(overrides RuntimeOverrides) RuntimeSnapshot {
 	}
 	if overrides.EnableThrottling != nil {
 		value.EnableThrottling = *overrides.EnableThrottling
+	}
+	if overrides.GeneratedHLSWindows != nil {
+		value.GeneratedHLSWindows = *overrides.GeneratedHLSWindows
 	}
 	if overrides.ExtractionThreadCount != nil {
 		value.ExtractionThreadCount = *overrides.ExtractionThreadCount
@@ -388,6 +391,10 @@ func decodeStoredRuntime(data []byte) (RuntimeOverrides, error) {
 		if err != nil {
 			fields = append(fields, "EnableThrottling", "ExtractionThreadCount", "CodecProfileLimits", "SubtitleOptions")
 			values, err = exactRuntimeObject(data, fields...)
+			if err != nil {
+				fields = append(fields, "GeneratedHLSWindows")
+				values, err = exactRuntimeObject(data, fields...)
+			}
 		}
 	}
 	if err != nil {

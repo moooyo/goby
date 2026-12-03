@@ -257,7 +257,7 @@ func decodeAdminSettingsReset(w http.ResponseWriter, r *http.Request) (settings.
 	request := settings.ResetRequest{Revision: adminSettingsRevision(values["Revision"], invalid)}
 	var fields []settings.Field
 	if json.Unmarshal(values["Fields"], &fields) != nil || len(fields) < 1 || len(fields) > settings.MaxResetFields {
-		invalid["Fields"] = "Select between one and twenty-seven supported settings to reset."
+		invalid["Fields"] = "Select between one and twenty-eight supported settings to reset."
 	} else {
 		seen := make(map[settings.Field]bool, len(fields))
 		for _, field := range fields {
@@ -265,7 +265,7 @@ func decodeAdminSettingsReset(w http.ResponseWriter, r *http.Request) (settings.
 			case settings.FieldServerName, settings.FieldMaxBitrate, settings.FieldMaxWidth, settings.FieldMaxHeight, settings.FieldMaxAudioChannels, settings.FieldTranscodingMaxWidth, settings.FieldManagement, settings.FieldMetadata, settings.FieldSubtitles, settings.FieldTasks,
 				settings.FieldRuntime, settings.FieldNetwork, settings.FieldHardware, settings.FieldThreads, settings.FieldH264, settings.FieldHEVC, settings.FieldSoftwareToneMapping, settings.FieldVulkanToneMapping, settings.FieldSorting,
 				settings.FieldTranscoding, settings.FieldTranscodingTempPath, settings.FieldSoftwareToneMapOptions, settings.FieldCodecConfigurations, settings.FieldCodecProfileLimits, settings.FieldRuntimeSubtitleOptions,
-				settings.FieldEnableThrottling, settings.FieldExtractionThreadCount:
+				settings.FieldEnableThrottling, settings.FieldGeneratedHLSWindows, settings.FieldExtractionThreadCount:
 				if seen[field] {
 					invalid["Fields"] = "Select each supported setting at most once."
 				}

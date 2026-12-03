@@ -118,8 +118,8 @@ func TestStoredRuntimeNativeSelectionReadsHistoricalShapesWithoutRewritingFacts(
 		t.Fatalf("current persistence did not retain a complete selected policy: %v", err)
 	}
 	var groups map[string]json.RawMessage
-	if json.Unmarshal(current, &groups) != nil || len(groups) != 15 {
-		t.Fatal("new persistence did not use the complete fifteen-group contract")
+	if json.Unmarshal(current, &groups) != nil || len(groups) != 16 {
+		t.Fatal("new persistence did not use the complete sixteen-group contract")
 	}
 	for _, raw := range []string{
 		strings.Replace(string(current), `"CodecProfileLimits":{"H264":"baseline","HEVC":"main"}`, `"CodecProfileLimits":{"H264":"baseline"}`, 1),
@@ -143,13 +143,13 @@ func nativeSelectionAllResetFields() []Field {
 	return []Field{FieldServerName, FieldMaxBitrate, FieldMaxWidth, FieldMaxHeight, FieldMaxAudioChannels, FieldTranscodingMaxWidth,
 		FieldManagement, FieldMetadata, FieldSubtitles, FieldTasks, FieldSorting, FieldRuntime, FieldNetwork, FieldHardware, FieldThreads,
 		FieldH264, FieldHEVC, FieldSoftwareToneMapping, FieldVulkanToneMapping, FieldTranscoding, FieldTranscodingTempPath,
-		FieldSoftwareToneMapOptions, FieldCodecConfigurations, FieldEnableThrottling, FieldExtractionThreadCount, FieldCodecProfileLimits, FieldRuntimeSubtitleOptions}
+		FieldSoftwareToneMapOptions, FieldCodecConfigurations, FieldEnableThrottling, FieldGeneratedHLSWindows, FieldExtractionThreadCount, FieldCodecProfileLimits, FieldRuntimeSubtitleOptions}
 }
 
 func TestRuntimeNativeSelectionResetAdmitsTheCompleteClosedRegistry(t *testing.T) {
 	fields := nativeSelectionAllResetFields()
-	if len(fields) != 27 {
-		t.Fatal("the reset fixture does not enumerate all twenty-seven supported settings")
+	if len(fields) != 28 {
+		t.Fatal("the reset fixture does not enumerate all twenty-eight supported settings")
 	}
 	if MaxResetFields != len(fields) {
 		t.Fatal("the reset request bound does not match the complete supported registry")

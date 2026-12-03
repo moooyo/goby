@@ -61,6 +61,7 @@ type RuntimeValues struct {
 	TranscodingTempPath   string
 	CodecConfigurations   transcode.CodecConfigurations
 	EnableThrottling      bool
+	GeneratedHLSWindows   bool
 	ExtractionThreadCount int
 	CodecProfileLimits    transcode.CodecProfileLimits
 	SubtitleOptions       RuntimeSubtitleOptions
@@ -77,6 +78,7 @@ type RuntimeOptions struct {
 	TranscodingTempPathExclusions []string
 	CodecConfigurations           transcode.CodecConfigurations
 	EnableThrottling              bool
+	GeneratedHLSWindows           bool
 	ExtractionThreadCount         *int
 	CodecProfileLimits            transcode.CodecProfileLimits
 	SubtitleOptions               *RuntimeSubtitleOptions
@@ -98,6 +100,7 @@ type RuntimeOverrides struct {
 	SoftwareToneMapOptions *transcode.SoftwareToneMapOptions
 	CodecConfigurations    *transcode.CodecConfigurations
 	EnableThrottling       *bool
+	GeneratedHLSWindows    *bool
 	ExtractionThreadCount  *int
 	CodecProfileLimits     *transcode.CodecProfileLimits
 	SubtitleOptions        *RuntimeSubtitleOptions
@@ -114,6 +117,7 @@ type RuntimeSnapshot struct {
 	DesiredTranscodingTempPath string
 	CodecConfigurations        transcode.CodecConfigurations
 	EnableThrottling           bool
+	GeneratedHLSWindows        bool
 	ExtractionThreadCount      int
 	CodecProfileLimits         transcode.CodecProfileLimits
 	SubtitleOptions            RuntimeSubtitleOptions
@@ -139,6 +143,7 @@ type RuntimeUpdate struct {
 	SoftwareToneMapOptions Change[transcode.SoftwareToneMapOptions]
 	CodecConfigurations    Change[transcode.CodecConfigurations]
 	EnableThrottling       Change[bool]
+	GeneratedHLSWindows    Change[bool]
 	ExtractionThreadCount  Change[int]
 	CodecProfileLimits     Change[transcode.CodecProfileLimits]
 	SubtitleOptions        Change[RuntimeSubtitleOptions]
@@ -158,6 +163,7 @@ const (
 	FieldSoftwareToneMapOptions Field = "Runtime.SoftwareToneMapOptions"
 	FieldCodecConfigurations    Field = "Runtime.CodecConfigurations"
 	FieldEnableThrottling       Field = "Runtime.EnableThrottling"
+	FieldGeneratedHLSWindows    Field = "Runtime.GeneratedHLSWindows"
 	FieldExtractionThreadCount  Field = "Runtime.ExtractionThreadCount"
 	FieldCodecProfileLimits     Field = "Runtime.CodecProfileLimits"
 	FieldRuntimeSubtitleOptions Field = "Runtime.SubtitleOptions"
@@ -183,6 +189,7 @@ func ResetRuntimeUpdate() RuntimeUpdate {
 		SoftwareToneMapOptions: Change[transcode.SoftwareToneMapOptions]{Present: true},
 		CodecConfigurations:    Change[transcode.CodecConfigurations]{Present: true},
 		EnableThrottling:       Change[bool]{Present: true},
+		GeneratedHLSWindows:    Change[bool]{Present: true},
 		ExtractionThreadCount:  Change[int]{Present: true},
 		CodecProfileLimits:     Change[transcode.CodecProfileLimits]{Present: true},
 		SubtitleOptions:        Change[RuntimeSubtitleOptions]{Present: true},
@@ -209,6 +216,7 @@ func cloneRuntimeOverrides(value RuntimeOverrides) RuntimeOverrides {
 	value.SoftwareToneMapOptions = clonePointer(value.SoftwareToneMapOptions)
 	value.CodecConfigurations = clonePointer(value.CodecConfigurations)
 	value.EnableThrottling = clonePointer(value.EnableThrottling)
+	value.GeneratedHLSWindows = clonePointer(value.GeneratedHLSWindows)
 	value.ExtractionThreadCount = clonePointer(value.ExtractionThreadCount)
 	value.CodecProfileLimits = clonePointer(value.CodecProfileLimits)
 	value.SubtitleOptions = clonePointer(value.SubtitleOptions)
@@ -233,6 +241,7 @@ func cloneRuntimeUpdate(value RuntimeUpdate) RuntimeUpdate {
 	value.SoftwareToneMapOptions.Value = clonePointer(value.SoftwareToneMapOptions.Value)
 	value.CodecConfigurations.Value = clonePointer(value.CodecConfigurations.Value)
 	value.EnableThrottling.Value = clonePointer(value.EnableThrottling.Value)
+	value.GeneratedHLSWindows.Value = clonePointer(value.GeneratedHLSWindows.Value)
 	value.ExtractionThreadCount.Value = clonePointer(value.ExtractionThreadCount.Value)
 	value.CodecProfileLimits.Value = clonePointer(value.CodecProfileLimits.Value)
 	value.SubtitleOptions.Value = clonePointer(value.SubtitleOptions.Value)
@@ -247,7 +256,7 @@ func equalRuntimeOverrides(first, second RuntimeOverrides) bool {
 		equalPointer(first.SoftwareToneMapping, second.SoftwareToneMapping) && equalPointer(first.VulkanToneMapping, second.VulkanToneMapping) &&
 		equalPointer(first.Transcoding, second.Transcoding) && equalPointer(first.TranscodingTempPath, second.TranscodingTempPath) &&
 		equalPointer(first.SoftwareToneMapOptions, second.SoftwareToneMapOptions) && equalPointer(first.CodecConfigurations, second.CodecConfigurations) &&
-		equalPointer(first.EnableThrottling, second.EnableThrottling) && equalPointer(first.ExtractionThreadCount, second.ExtractionThreadCount) &&
+		equalPointer(first.EnableThrottling, second.EnableThrottling) && equalPointer(first.GeneratedHLSWindows, second.GeneratedHLSWindows) && equalPointer(first.ExtractionThreadCount, second.ExtractionThreadCount) &&
 		equalPointer(first.CodecProfileLimits, second.CodecProfileLimits) && equalPointer(first.SubtitleOptions, second.SubtitleOptions)
 }
 
@@ -273,6 +282,7 @@ func applyRuntimeUpdate(previous RuntimeOverrides, change RuntimeUpdate) Runtime
 	applyChange(&next.SoftwareToneMapOptions, change.SoftwareToneMapOptions)
 	applyChange(&next.CodecConfigurations, change.CodecConfigurations)
 	applyChange(&next.EnableThrottling, change.EnableThrottling)
+	applyChange(&next.GeneratedHLSWindows, change.GeneratedHLSWindows)
 	applyChange(&next.ExtractionThreadCount, change.ExtractionThreadCount)
 	applyChange(&next.CodecProfileLimits, change.CodecProfileLimits)
 	applyChange(&next.SubtitleOptions, change.SubtitleOptions)
@@ -318,6 +328,8 @@ func clearRuntimeFields(value RuntimeOverrides, fields []Field) RuntimeOverrides
 			value.CodecConfigurations = nil
 		case FieldEnableThrottling:
 			value.EnableThrottling = nil
+		case FieldGeneratedHLSWindows:
+			value.GeneratedHLSWindows = nil
 		case FieldExtractionThreadCount:
 			value.ExtractionThreadCount = nil
 		case FieldCodecProfileLimits:

@@ -81,7 +81,7 @@ func (h *hlsRuntime) generatedWindowSubtitleManifest(ctx context.Context, sessio
 		h.windowMetrics.subtitleManifests.Add(1)
 		return body, true, nil
 	}
-	if !h.generatedWindowsEnabled || session.key.plan.SourceMode != "" {
+	if !h.generatedWindowsEnabledForSession(session) || session.key.plan.SourceMode != "" {
 		return nil, false, nil
 	}
 	graph, err := h.prepareGeneratedWindowGraph(ctx, session, input, sourceInfo, start)
@@ -129,7 +129,7 @@ func (h *hlsRuntime) generatedWindowSubtitleSlot(ctx context.Context, session *h
 		}
 		graph = candidate
 	} else {
-		if !h.generatedWindowsEnabled || session.key.plan.SourceMode != "" {
+		if !h.generatedWindowsEnabledForSession(session) || session.key.plan.SourceMode != "" {
 			return hlsSubtitleWindow{}, 0, false, nil
 		}
 		candidate, prepErr := h.prepareGeneratedWindowGraph(ctx, session, input, sourceInfo, start)

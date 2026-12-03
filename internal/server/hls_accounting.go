@@ -14,7 +14,7 @@ import (
 // Published artifacts, generated windows, and HEAD do not perform this
 // whole-producer admission. Subtitle proof may need the same media playlist.
 func (h *hlsRuntime) waitsForWholeTSAccounting(r *http.Request, session *hlsSession, audioOnly bool, values map[string]string) bool {
-	return r.Method == http.MethodGet && !audioOnly && !h.generatedWindowsEnabled && wholeTSAccountingPlan(session.key.plan) &&
+	return r.Method == http.MethodGet && !audioOnly && !h.generatedWindowsEnabledForSession(session) && wholeTSAccountingPlan(session.key.plan) &&
 		values["gobyhlsproducerid"] == "" && values["gobyhlswindowgraphid"] == ""
 }
 

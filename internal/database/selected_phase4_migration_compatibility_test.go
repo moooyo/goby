@@ -22,6 +22,9 @@ func assertSelectedPhase4MigrationDefaults(t *testing.T, ctx context.Context, po
 	if version >= 78 {
 		runtimeDefault = `{"Network":null,"Hardware":null,"Threads":null,"H264":null,"HEVC":null,"SoftwareToneMapping":null,"VulkanToneMapping":null,"Transcoding":null,"TranscodingTempPath":null,"SoftwareToneMapOptions":null,"CodecConfigurations":null,"EnableThrottling":null,"ExtractionThreadCount":null,"CodecProfileLimits":null,"SubtitleOptions":null}`
 	}
+	if version >= 86 {
+		runtimeDefault = `{"Network":null,"Hardware":null,"Threads":null,"H264":null,"HEVC":null,"SoftwareToneMapping":null,"VulkanToneMapping":null,"Transcoding":null,"TranscodingTempPath":null,"SoftwareToneMapOptions":null,"CodecConfigurations":null,"EnableThrottling":null,"ExtractionThreadCount":null,"CodecProfileLimits":null,"SubtitleOptions":null,"GeneratedHLSWindows":null}`
+	}
 	// Schemas 77 and 78 change future INSERT defaults while retaining the migrated
 	// singleton's exact seven-key neutral payload.
 	var valid bool

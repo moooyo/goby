@@ -60,8 +60,8 @@ func TestRuntimeTranscodingOverridesPersistReloadResetAndRetainLegacyRows(t *tes
 		t.Fatalf("advanced persistence lost a whole group: %v", err)
 	}
 	var currentShape map[string]json.RawMessage
-	if json.Unmarshal(raw, &currentShape) != nil || len(currentShape) != 15 {
-		t.Fatal("a new settings write did not use the fifteen-field contract")
+	if json.Unmarshal(raw, &currentShape) != nil || len(currentShape) != 16 {
+		t.Fatal("a new settings write did not use the sixteen-field contract")
 	}
 	row := settingsRowSnapshot(t, ctx, pool)
 	noChange, err := store.Update(ctx, actor, runtimeTestRequest(saved, RuntimeUpdate{}))

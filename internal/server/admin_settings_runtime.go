@@ -11,7 +11,7 @@ import (
 )
 
 var adminRuntimeFields = []string{"Network", "Hardware", "Threads", "H264", "HEVC", "SoftwareToneMapping", "VulkanToneMapping",
-	"Transcoding", "TranscodingTempPath", "SoftwareToneMapOptions", "CodecConfigurations", "EnableThrottling", "ExtractionThreadCount", "CodecProfileLimits", "SubtitleOptions"}
+	"Transcoding", "TranscodingTempPath", "SoftwareToneMapOptions", "CodecConfigurations", "EnableThrottling", "GeneratedHLSWindows", "ExtractionThreadCount", "CodecProfileLimits", "SubtitleOptions"}
 
 func adminSettingsNull(raw json.RawMessage) bool {
 	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
@@ -280,7 +280,7 @@ func decodeAdminRuntimeSettings(raw json.RawMessage, invalid map[string]string) 
 	for _, field := range []struct {
 		name   string
 		target *settings.Change[bool]
-	}{{"SoftwareToneMapping", &result.SoftwareToneMapping}, {"VulkanToneMapping", &result.VulkanToneMapping}, {"EnableThrottling", &result.EnableThrottling}} {
+	}{{"SoftwareToneMapping", &result.SoftwareToneMapping}, {"VulkanToneMapping", &result.VulkanToneMapping}, {"EnableThrottling", &result.EnableThrottling}, {"GeneratedHLSWindows", &result.GeneratedHLSWindows}} {
 		if raw, present := values[field.name]; present {
 			field.target.Present = true
 			if !adminSettingsNull(raw) {
@@ -311,7 +311,7 @@ func adminRuntimeErrorField(field string) bool {
 		"Runtime.Transcoding.EnableSubtitleExtraction", "Runtime.Transcoding.EnableOnTheFlyAttachmentExtraction",
 		"Runtime.SoftwareToneMapOptions", "Runtime.SoftwareToneMapOptions.ToneMapSizeLimit", "Runtime.SoftwareToneMapOptions.SoftwareToneMapAlgorithm",
 		"Runtime.CodecConfigurations", "Runtime.CodecProfileLimits", "Runtime.SubtitleOptions", "Runtime.SubtitleOptions.AllowAssToText",
-		"Runtime.EnableThrottling", "Runtime.ExtractionThreadCount":
+		"Runtime.EnableThrottling", "Runtime.GeneratedHLSWindows", "Runtime.ExtractionThreadCount":
 		return true
 	default:
 		return false

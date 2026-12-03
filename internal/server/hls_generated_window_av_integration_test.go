@@ -919,3 +919,167 @@ func TestHTTPGeneratedAVWindowBitmapSubtitleBurnInDistantSeek(t *testing.T) {
 		})
 	}
 }
+
+func TestHTTPAdminSettingsGeneratedHLSWindowsTogglesLivePlayback(t *testing.T) {
+	ffmpeg, ffprobe := os.Getenv("GOBY_FFMPEG"), os.Getenv("GOBY_FFPROBE")
+	if ffmpeg == "" || ffprobe == "" {
+		t.Skip("GOBY_FFMPEG and GOBY_FFPROBE are required for live admin-settings V3 toggle verification")
+	}
+	f, accounts := newClientSessionHTTPAccounts(t, 8*time.Minute)
+	root := t.TempDir()
+	path := filepath.Join(root, "Generated.AV.AdminToggle.mp4")
+	hlsHTTPMediaCommand(t, ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-filter_threads", "1",
+		"-f", "lavfi", "-i", "color=c=green:s=160x96:r=24000/1001:d=24.024",
+		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=24.024",
+		"-map", "0:v:0", "-map", "1:a:0",
+		"-c:v", "libx264", "-threads:v", "1", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+		"-bf", "0", "-g", "24", "-keyint_min", "24", "-sc_threshold", "0",
+		"-b:v", "512k", "-minrate", "512k", "-maxrate", "512k", "-bufsize", "1024k",
+		"-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "128k",
+		"-movflags", "+faststart", path)
+	f.app.notifier.Close()
+	closeFixtureCatalogForReplacement(t, f)
+	catalog, err := library.New(f.pool, media.Prober{FFprobePath: ffprobe, Timeout: 30 * time.Second}, []string{root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	installFixtureCatalog(t, f, catalog)
+	f.app.notifier = newUserDataNotifier(catalog, f.app.eventHub)
+	t.Cleanup(func() { f.app.notifier.Close() })
+	f.app.cfg.FFmpegPath, f.app.cfg.FFprobePath = ffmpeg, ffprobe
+	f.app.cfg.MediaRoots = []string{root}
+	// Deployment default is FALSE (off); admin settings will enable it live without restart.
+	f.app.cfg.Transcoding = config.TranscodingConfig{
+		Enabled: true, GeneratedHLSWindows: false, CacheDirectory: t.TempDir(), Threads: 1,
+		MaxJobs: 2, MaxUserJobs: 2, MaxSessionJobs: 2, MaxQueueJobs: 8, MaxRetainedJobs: 32,
+		MaxCacheBytes: 64 << 20, MaxJobBytes: 16 << 20, MinFreeBytes: 1 << 20,
+		MaxBitrate: 2_000_000, MaxWidth: 1920, MaxHeight: 1080, MaxAudioChannels: 2,
+	}
+	f.cfg = f.app.cfg
+	initializeFixtureSettings(t, f)
+	runtime, err := newHLSRuntime(f.ctx, f.app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.app.hls = runtime
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := runtime.Close(ctx); err != nil {
+			t.Errorf("close runtime: %v", err)
+		}
+	})
+	collection, err := catalog.CreateLibrary(f.ctx, "Admin Toggle Movies", "movies", []string{root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	(&streamHTTPFixture{f: f}).rescan(t, collection.ID)
+	listed, err := catalog.QueryItems(f.ctx, library.Query{UserID: accounts.admin.userID, ParentID: collection.ID, Recursive: true, Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var item library.Item
+	for _, candidate := range listed.Items {
+		if candidate.Path == path && !candidate.IsFolder {
+			item = candidate
+			break
+		}
+	}
+	if item.ID == "" {
+		t.Fatal("movie was not scanned")
+	}
+	h := &hlsHTTPFixture{f: f, accounts: accounts, ffmpeg: ffmpeg, ffprobe: ffprobe, path: path, libraryID: collection.ID, item: item}
+	h.policy(t, true)
+	f.handler = f.app.Handler()
+	h.server = httptest.NewServer(f.handler)
+	t.Cleanup(h.server.Close)
+
+	cookie, csrf := f.adminLogin(t)
+	// 1. Default state: GeneratedHLSWindows=false from deployment.
+	initialSettings := jsonObject(t, f.request(t, http.MethodGet, "/admin/v1/settings", nil, nil, cookie))
+	rt := objectValue(t, initialSettings, "Runtime")
+	if objectValue(t, rt, "Effective")["GeneratedHLSWindows"] != false ||
+		objectValue(t, rt, "Defaults")["GeneratedHLSWindows"] != false ||
+		objectValue(t, rt, "Sources")["GeneratedHLSWindows"] != "deployment" ||
+		objectValue(t, rt, "Effects")["GeneratedHLSWindows"] != "next_hls_playback" ||
+		objectValue(t, rt, "Applicability")["GeneratedHLSWindows"] != "file_hls_video_encoding" {
+		t.Fatalf("unexpected initial Runtime.GeneratedHLSWindows metadata: %+v", rt)
+	}
+	var metrics hlsGeneratedWindowMetricsDTO
+	if err := json.Unmarshal(f.request(t, http.MethodGet, "/admin/v1/runtime/hls-windows", nil, nil, cookie).Body.Bytes(), &metrics); err != nil || metrics.Enabled {
+		t.Fatalf("expected disabled hls-windows before admin override: %+v %v", metrics, err)
+	}
+
+	// 2. Enable live via PUT /admin/v1/settings without restart.
+	csrfHeaders := http.Header{"X-CSRF-Token": {csrf}}
+	updateResp := f.request(t, http.MethodPut, "/admin/v1/settings", map[string]any{
+		"Revision":  stringValue(t, initialSettings, "Revision"),
+		"Overrides": objectValue(t, initialSettings, "Overrides"),
+		"Runtime":   map[string]any{"GeneratedHLSWindows": true},
+	}, csrfHeaders, cookie)
+	expectStatus(t, updateResp, http.StatusOK)
+	updated := jsonObject(t, updateResp)
+	updatedRT := objectValue(t, updated, "Runtime")
+	if objectValue(t, updatedRT, "Effective")["GeneratedHLSWindows"] != true ||
+		objectValue(t, updatedRT, "Overrides")["GeneratedHLSWindows"] != true ||
+		objectValue(t, updatedRT, "Sources")["GeneratedHLSWindows"] != "database" {
+		t.Fatalf("unexpected updated Runtime.GeneratedHLSWindows: %+v", updatedRT)
+	}
+	if err := json.Unmarshal(f.request(t, http.MethodGet, "/admin/v1/runtime/hls-windows", nil, nil, cookie).Body.Bytes(), &metrics); err != nil || !metrics.Enabled {
+		t.Fatalf("expected enabled hls-windows immediately after admin update: %+v %v", metrics, err)
+	}
+
+	// 3. New HLS playback session immediately uses V3 generated windows.
+	owner := h.accounts.viewer
+	playResp := h.request(t, http.MethodPost, "/emby/Items/"+h.item.ID+"/PlaybackInfo", map[string]any{
+		"EnableDirectPlay": false, "EnableDirectStream": false, "EnableTranscoding": true,
+		"AllowVideoStreamCopy": false, "AllowAudioStreamCopy": false,
+		"StartTimeTicks": 120_120_000, "MaxStreamingBitrate": 2_000_000,
+		"AudioStreamIndex": 1, "SubtitleStreamIndex": -1,
+		"DeviceProfile": map[string]any{"TranscodingProfiles": []map[string]any{{
+			"Type": "Video", "Container": "mp4", "Protocol": "hls",
+			"VideoCodec": "h264", "AudioCodec": "aac",
+			"EnableAdaptiveBitrate": false, "MaxWidth": 160, "MaxHeight": 96, "SegmentLength": 6,
+		}}},
+	}, owner.headers)
+	expectHLSHTTPStatus(t, playResp, http.StatusOK)
+	var negotiation struct {
+		MediaSources []map[string]any `json:"MediaSources"`
+	}
+	if err := json.Unmarshal(playResp.body, &negotiation); err != nil || len(negotiation.MediaSources) != 1 {
+		t.Fatalf("unexpected PlaybackInfo: %s %v", string(playResp.body), err)
+	}
+	masterURL, _ := negotiation.MediaSources[0]["TranscodingUrl"].(string)
+	master := h.request(t, http.MethodGet, masterURL, nil, nil)
+	expectHLSHTTPStatus(t, master, http.StatusOK)
+	variants := hlsHTTPManifestChildren(master.body)
+	if len(variants) != 1 {
+		t.Fatalf("expected 1 variant, got %d", len(variants))
+	}
+	manifestResp := h.request(t, http.MethodGet, variants[0], nil, nil)
+	expectHLSHTTPStatus(t, manifestResp, http.StatusOK)
+	if !strings.Contains(string(manifestResp.body), "#EXT-X-PLAYLIST-TYPE:VOD\n") ||
+		!strings.Contains(string(manifestResp.body), "#EXT-X-ENDLIST\n") {
+		t.Fatalf("live-enabled admin toggle did not publish V3 VOD manifest:\n%s", string(manifestResp.body))
+	}
+	if err := json.Unmarshal(f.request(t, http.MethodGet, "/admin/v1/runtime/hls-windows", nil, nil, cookie).Body.Bytes(), &metrics); err != nil || metrics.GraphsPublishedV3 < 1 {
+		t.Fatalf("expected V3 graph published after live toggle: %+v %v", metrics, err)
+	}
+
+	// 4. Reset Runtime.GeneratedHLSWindows via POST /admin/v1/settings/reset.
+	resetResp := f.request(t, http.MethodPost, "/admin/v1/settings/reset", map[string]any{
+		"Revision": stringValue(t, updated, "Revision"),
+		"Fields":   []string{"Runtime.GeneratedHLSWindows"},
+	}, csrfHeaders, cookie)
+	expectStatus(t, resetResp, http.StatusOK)
+	resetObj := jsonObject(t, resetResp)
+	resetRT := objectValue(t, resetObj, "Runtime")
+	if objectValue(t, resetRT, "Effective")["GeneratedHLSWindows"] != false ||
+		objectValue(t, resetRT, "Overrides")["GeneratedHLSWindows"] != nil ||
+		objectValue(t, resetRT, "Sources")["GeneratedHLSWindows"] != "deployment" {
+		t.Fatalf("unexpected reset Runtime.GeneratedHLSWindows: %+v", resetRT)
+	}
+	if err := json.Unmarshal(f.request(t, http.MethodGet, "/admin/v1/runtime/hls-windows", nil, nil, cookie).Body.Bytes(), &metrics); err != nil || metrics.Enabled {
+		t.Fatalf("expected disabled hls-windows after admin reset: %+v %v", metrics, err)
+	}
+}

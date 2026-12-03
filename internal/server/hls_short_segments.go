@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"strings"
 
 	"github.com/moooyo/goby/internal/library"
@@ -17,12 +18,12 @@ const (
 
 // Only vary the segmentation of an already authorized software AVC plan. In
 // particular, Transcode can also mean video copy with audio re-encoding.
-func (h *hlsRuntime) withNativeHLS3SPilot(play library.PlaySession, decision playback.ConversionDecision, start int64, token string) playback.ConversionDecision {
+func (h *hlsRuntime) withNativeHLS3SPilot(ctx context.Context, play library.PlaySession, decision playback.ConversionDecision, start int64, token string) playback.ConversionDecision {
 	if start != 0 || decision.ExternalText.MSE || !decision.ExternalText.MatchesOutput(decision) {
 		return decision
 	}
 	plan := *decision.Plan
-	if !h.canOfferStartupAttempt(play, plan, start) || plan.SegmentSeconds != 6 || plan.VideoCodec != "h264" ||
+	if !h.canOfferStartupAttempt(ctx, play, plan, start) || plan.SegmentSeconds != 6 || plan.VideoCodec != "h264" ||
 		planUsesHardware(plan) || plan.DurationTicks > nativeHLSPilotMaxDuration {
 		return decision
 	}

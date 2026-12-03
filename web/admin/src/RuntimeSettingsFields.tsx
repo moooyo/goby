@@ -51,6 +51,8 @@ export function RuntimeSettingsFields({ settings, draft, disabled, stale, errors
   const subtitleValue = subtitles.override ? subtitles.value : settings.Defaults.SubtitleOptions;
   const throttling = draft.EnableThrottling;
   const throttlingValue = throttling.override ? throttling.value : settings.Defaults.EnableThrottling;
+  const generatedWindows = draft.GeneratedHLSWindows;
+  const generatedWindowsValue = generatedWindows.override ? generatedWindows.value : settings.Defaults.GeneratedHLSWindows;
   const extractionThreads = draft.ExtractionThreadCount;
   const qualitySummary = (value: RuntimeQuality, threads: number) => <>{t(qualityLabel(value))} · {value.ThreadCount === null ? t('Job thread limit: {count}', { count: threads }) : value.ThreadCount === 0 ? t('Automatic encoder threads') : t('Encoder threads: {count}', { count: value.ThreadCount })}</>;
   const policySummary = (value: RuntimeTranscodingPolicy) => <>{t('HEVC')}: {t(value.EnableHevcEncoding ? 'Enabled' : 'Disabled')} · {t('Hardware encoding')}: {t(value.EnableHardwareEncoding ? 'Enabled' : 'Disabled')} · {t('Audio boost')}: {value.DownMixAudioBoost} · {t('Subtitle extraction')}: {t(value.EnableSubtitleExtraction ? 'Enabled' : 'Disabled')} · {t('Font attachments')}: {t(value.EnableOnTheFlyAttachmentExtraction ? 'Enabled' : 'Disabled')}</>;
@@ -109,6 +111,16 @@ export function RuntimeSettingsFields({ settings, draft, disabled, stale, errors
           <div><dt>{t('Deployment default')}</dt><dd>{t(settings.Defaults.EnableThrottling ? 'Enabled' : 'Disabled')}</dd></div>
         </dl>
         {issue('Runtime.EnableThrottling') && <Alert severity="error">{issue('Runtime.EnableThrottling')}</Alert>}
+      </Box>
+      <Box component="section" aria-label={t('Generated HLS seek windows')} sx={{ mt: 2, pt: 2, borderTop: '1px solid var(--line)' }}>
+        <Stack direction="row" sx={{ alignItems: 'center', flexWrap: 'wrap', gap: 1, mb: 1.25 }}><Typography variant="body2" sx={{ fontWeight: 600 }}>Generated HLS seek windows</Typography><SettingsSource source={settings.Sources.GeneratedHLSWindows} /></Stack>
+        <div className="settings-transcoding-override"><OverrideMode name="Generated HLS seek windows" override={generatedWindows.override} disabled={disabled} onChange={(override) => onChange({ ...draft, GeneratedHLSWindows: { ...generatedWindows, override } })} /></div>
+        <div className="settings-transcoding-toggle"><FormControlLabel control={<Switch className="settings-transcoding-switch" checked={generatedWindowsValue} disabled={disabled || !generatedWindows.override} slotProps={{ input: { 'aria-label': t('Enable generated HLS seek windows'), 'aria-describedby': 'transcoding-generated-windows-description' } }} onChange={(event) => onChange({ ...draft, GeneratedHLSWindows: { ...generatedWindows, value: event.target.checked } })} />} label={<Box><Typography variant="body2">Enable generated HLS seek windows</Typography><Typography id="transcoding-generated-windows-description" variant="caption" color="text.secondary" component="div">Serve bounded on-demand HLS segments for distant seeks instead of transcoding from the start of the file. Applies to new HLS playback sessions.</Typography></Box>} /></div>
+        <dl className="settings-confirmed-values">
+          <div><dt>{t(stale ? 'Last confirmed' : 'Current value')}</dt><dd>{t(settings.Effective.GeneratedHLSWindows ? 'Enabled' : 'Disabled')}</dd></div>
+          <div><dt>{t('Deployment default')}</dt><dd>{t(settings.Defaults.GeneratedHLSWindows ? 'Enabled' : 'Disabled')}</dd></div>
+        </dl>
+        {issue('Runtime.GeneratedHLSWindows') && <Alert severity="error">{issue('Runtime.GeneratedHLSWindows')}</Alert>}
       </Box>
       <Box component="section" aria-label={t('ASS to plain text')} sx={{ mt: 2, pt: 2, borderTop: '1px solid var(--line)' }}>
         <Stack direction="row" sx={{ alignItems: 'center', flexWrap: 'wrap', gap: 1, mb: 1.25 }}><Typography variant="body2" sx={{ fontWeight: 600 }}>ASS to plain text</Typography><SettingsSource source={settings.Sources.SubtitleOptions} /></Stack>

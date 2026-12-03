@@ -47,7 +47,7 @@ func (h *hlsRuntime) generatedPlaylistFromCurrentSource(ctx context.Context, ses
 		}
 		return hlsGeneratedWindowManifest(session, graph, resource, token, start, variant)
 	}
-	if h.generatedWindowsEnabled && session.key.plan.SourceMode == "" {
+	if h.generatedWindowsEnabledForSession(session) && session.key.plan.SourceMode == "" {
 		graph, err := h.prepareGeneratedWindowGraph(ctx, session, input, sourceInfo, start)
 		if err != nil {
 			return nil, err
@@ -93,7 +93,7 @@ func (h *hlsRuntime) selectManualGeneratedMode(session *hlsSession) error {
 	if session.admission != nil && (session.admission.first == hlsGeneratedGraphPreparation || isGeneratedWindowSlotPlan(session.admission.spec.Plan)) {
 		return transcode.ErrBusy
 	}
-	if h.generatedWindowsEnabled && session.windowGraph == nil {
+	if h.generatedWindowsEnabledForSession(session) && session.windowGraph == nil {
 		session.windowGraph = &hlsGeneratedWindowGraph{fallback: true}
 		h.windowMetrics.fallbacksManual.Add(1)
 	}

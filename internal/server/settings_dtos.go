@@ -114,6 +114,7 @@ func settingsRuntimeDTO(snapshot settings.RuntimeSnapshot) map[string]any {
 	defaults["TranscodingTempPath"] = snapshot.Defaults.TranscodingTempPath
 	defaults["CodecConfigurations"] = snapshot.Defaults.CodecConfigurations
 	defaults["EnableThrottling"] = snapshot.Defaults.EnableThrottling
+	defaults["GeneratedHLSWindows"] = snapshot.Defaults.GeneratedHLSWindows
 	defaults["ExtractionThreadCount"] = snapshot.Defaults.ExtractionThreadCount
 	defaults["CodecProfileLimits"] = snapshot.Defaults.CodecProfileLimits
 	defaults["SubtitleOptions"] = snapshot.Defaults.SubtitleOptions
@@ -122,6 +123,7 @@ func settingsRuntimeDTO(snapshot settings.RuntimeSnapshot) map[string]any {
 	effective["Transcoding"] = snapshot.Transcoding
 	effective["CodecConfigurations"] = snapshot.CodecConfigurations
 	effective["EnableThrottling"] = snapshot.EnableThrottling
+	effective["GeneratedHLSWindows"] = snapshot.GeneratedHLSWindows
 	effective["ExtractionThreadCount"] = snapshot.ExtractionThreadCount
 	effective["CodecProfileLimits"] = snapshot.CodecProfileLimits
 	effective["SubtitleOptions"] = snapshot.SubtitleOptions
@@ -146,6 +148,7 @@ func settingsRuntimeDTO(snapshot settings.RuntimeSnapshot) map[string]any {
 			"SoftwareToneMapOptions": settingsOverrideValue(snapshot.Overrides.SoftwareToneMapOptions),
 			"CodecConfigurations":    settingsOverrideValue(snapshot.Overrides.CodecConfigurations),
 			"EnableThrottling":       settingsOverrideValue(snapshot.Overrides.EnableThrottling),
+			"GeneratedHLSWindows":    settingsOverrideValue(snapshot.Overrides.GeneratedHLSWindows),
 			"ExtractionThreadCount":  settingsOverrideValue(snapshot.Overrides.ExtractionThreadCount),
 			"CodecProfileLimits":     settingsOverrideValue(snapshot.Overrides.CodecProfileLimits),
 			"SubtitleOptions":        settingsOverrideValue(snapshot.Overrides.SubtitleOptions),
@@ -162,6 +165,7 @@ func settingsRuntimeDTO(snapshot settings.RuntimeSnapshot) map[string]any {
 			"SoftwareToneMapOptions": settingsSource(snapshot.Overrides.SoftwareToneMapOptions != nil),
 			"CodecConfigurations":    settingsSource(snapshot.Overrides.CodecConfigurations != nil),
 			"EnableThrottling":       settingsSource(snapshot.Overrides.EnableThrottling != nil),
+			"GeneratedHLSWindows":    settingsSource(snapshot.Overrides.GeneratedHLSWindows != nil),
 			"ExtractionThreadCount":  settingsSource(snapshot.Overrides.ExtractionThreadCount != nil),
 			"CodecProfileLimits":     settingsSource(snapshot.Overrides.CodecProfileLimits != nil),
 			"SubtitleOptions":        settingsSource(snapshot.Overrides.SubtitleOptions != nil),
@@ -171,7 +175,7 @@ func settingsRuntimeDTO(snapshot settings.RuntimeSnapshot) map[string]any {
 			"H264": "next_admission", "HEVC": "next_admission", "SoftwareToneMapping": "next_admission", "VulkanToneMapping": "next_admission",
 			"Transcoding": "next_admission", "TranscodingTempPath": "restart", "SoftwareToneMapOptions": "next_admission", "CodecConfigurations": "next_admission",
 			"CodecProfileLimits": "next_admission", "SubtitleOptions": "next_admission",
-			"EnableThrottling": "next_hls_playback", "ExtractionThreadCount": "next_image_extraction",
+			"EnableThrottling": "next_hls_playback", "GeneratedHLSWindows": "next_hls_playback", "ExtractionThreadCount": "next_image_extraction",
 		},
 		"Applicability": map[string]any{
 			"H264": "software_h264_output", "HEVC": "software_hevc_output",
@@ -179,7 +183,7 @@ func settingsRuntimeDTO(snapshot settings.RuntimeSnapshot) map[string]any {
 			"Transcoding": "encoding_and_extraction", "TranscodingTempPath": "cache_root_after_restart",
 			"SoftwareToneMapOptions": "software_tone_mapping", "CodecConfigurations": "software_video_encoding",
 			"CodecProfileLimits": "new_video_encoding", "SubtitleOptions": "ass_text_negotiation",
-			"EnableThrottling": "file_hls_video_encoding", "ExtractionThreadCount": "image_extraction",
+			"EnableThrottling": "file_hls_video_encoding", "GeneratedHLSWindows": "file_hls_video_encoding", "ExtractionThreadCount": "image_extraction",
 		},
 	}
 }

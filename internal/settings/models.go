@@ -85,6 +85,7 @@ type ValueSnapshot struct {
 	DesiredTranscodingTempPath string
 	CodecConfigurations        transcode.CodecConfigurations
 	EnableThrottling           bool
+	GeneratedHLSWindows        bool
 	ExtractionThreadCount      int
 	CodecProfileLimits         transcode.CodecProfileLimits
 	SubtitleOptions            RuntimeSubtitleOptions
@@ -111,7 +112,7 @@ type UpdateRequest struct {
 type Field string
 
 // MaxResetFields bounds the complete closed reset registry, including Runtime.
-const MaxResetFields = 27
+const MaxResetFields = 28
 
 const (
 	FieldServerName          Field = "ServerName"

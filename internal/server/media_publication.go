@@ -30,7 +30,8 @@ func (h *hlsRuntime) registerVerified(ctx context.Context, principal identity.Pr
 	}
 	defer parent.release()
 	session, created, err := h.registerWithPlaybackOwner(principal, source, playID, decision, start, parent,
-		h.server != nil && h.server.settingsForContext(ctx).EnableThrottling)
+		h.server != nil && h.server.settingsForContext(ctx).EnableThrottling,
+		h.generatedWindowsEnabledForContext(ctx))
 	if err != nil {
 		return nil, err
 	}

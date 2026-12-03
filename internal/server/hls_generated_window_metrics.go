@@ -104,8 +104,8 @@ func (s *Server) adminRuntimeHLSWindows(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if s.hls == nil {
-		jsonResponse(w, http.StatusOK, hlsGeneratedWindowMetricsDTO{Enabled: s.cfg.Transcoding.GeneratedHLSWindows})
+		jsonResponse(w, http.StatusOK, hlsGeneratedWindowMetricsDTO{Enabled: s.settingsForContext(r.Context()).GeneratedHLSWindows})
 		return
 	}
-	jsonResponse(w, http.StatusOK, s.hls.windowMetrics.snapshot(s.hls.generatedWindowsEnabled))
+	jsonResponse(w, http.StatusOK, s.hls.windowMetrics.snapshot(s.hls.generatedWindowsEnabledForContext(r.Context())))
 }

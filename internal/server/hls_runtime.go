@@ -117,6 +117,7 @@ type hlsSession struct {
 	lastAsked                int
 	demand                   hlsPlaybackDemand
 	bufferThrottle           hlsBufferThrottle
+	generatedWindowsEnabled  bool
 	ctx                      context.Context
 	cancel                   context.CancelFunc
 	playbackReference        *playbackAdmissionReference
@@ -214,6 +215,33 @@ func newHLSRuntime(ctx context.Context, server *Server) (*hlsRuntime, error) {
 	runtime.workers.Add(1)
 	go runtime.maintain()
 	return runtime, nil
+}
+
+// generatedWindowsEnabledForContext resolves the live managed GeneratedHLSWindows
+// setting while still honoring direct runtime field overrides in tests.
+func (h *hlsRuntime) generatedWindowsEnabledForContext(ctx context.Context) bool {
+	if h == nil {
+		return false
+	}
+	if h.server != nil && h.server.settings != nil && h.generatedWindowsEnabled == h.server.cfg.Transcoding.GeneratedHLSWindows {
+		return h.server.settingsForContext(ctx).GeneratedHLSWindows
+	}
+	return h.generatedWindowsEnabled
+}
+
+// generatedWindowsEnabledForSession resolves the session's captured setting
+// ("next_hls_playback") while honoring direct runtime field overrides in tests.
+func (h *hlsRuntime) generatedWindowsEnabledForSession(session *hlsSession) bool {
+	if h == nil {
+		return false
+	}
+	if h.server != nil && h.server.settings != nil && h.generatedWindowsEnabled == h.server.cfg.Transcoding.GeneratedHLSWindows {
+		if session != nil {
+			return session.generatedWindowsEnabled
+		}
+		return h.server.currentSettingsSnapshot().GeneratedHLSWindows
+	}
+	return h.generatedWindowsEnabled
 }
 
 func (h *hlsRuntime) enter() bool {
@@ -314,13 +342,18 @@ func (h *hlsRuntime) registerWithPlaybackOwner(principal identity.Principal, sou
 			playbackReference.release()
 		}
 	}()
+	generatedWindows := h.generatedWindowsEnabled
+	if len(enableThrottling) >= 2 {
+		generatedWindows = enableThrottling[1]
+	}
 	ctx, cancel := context.WithCancel(h.ctx)
 	session := &hlsSession{id: hex.EncodeToString(random[:]), key: key, principal: principal, output: decision.OutputSource,
 		subtitleSource: playback.Source{ItemID: source.Item.ID, MediaSourceID: source.SourceID, ItemType: source.Item.Type, Info: playbackMediaInfo(source.Item)},
 		subtitleView:   decision.SubtitleView,
 		startHint:      start, accessed: time.Now(), presenceUpdated: time.Now(), lastAsked: -1, ctx: ctx, cancel: cancel,
-		bufferThrottle:    hlsBufferThrottle{enabled: len(enableThrottling) != 0 && enableThrottling[0]},
-		playbackReference: playbackReference}
+		bufferThrottle:          hlsBufferThrottle{enabled: len(enableThrottling) != 0 && enableThrottling[0]},
+		generatedWindowsEnabled: generatedWindows,
+		playbackReference:       playbackReference}
 	if !session.subtitleView.SelectionSet {
 		if plan.Subtitle.Mode == "hls" {
 			session.subtitleView.OffsetTicks = plan.Subtitle.OffsetTicks
