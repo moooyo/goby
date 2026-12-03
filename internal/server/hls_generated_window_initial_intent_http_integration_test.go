@@ -139,12 +139,11 @@ func TestHTTPGeneratedWindowInitialIntentKeepsMatchingPrefetchAndCancelsChangedS
 					t.Fatalf("controlled initial-intent request failed: error_type=%T", completed.err)
 				}
 				if fixture.matching {
-					expectHLSHTTPStatus(t, completed.response, http.StatusTemporaryRedirect)
-					location := hlsHTTPURL(t, completed.response.header.Get("Location"), graph.owner.headers.Get("X-Emby-Token"))
-					if location.Query().Get(hlsProducerQuery) != targetID {
-						t.Fatal("matching Started redirected the same prefetch to a replacement producer")
+					expectHLSHTTPStatus(t, completed.response, http.StatusOK)
+					if completed.response.header.Get(hlsGeneratedWindowProducerHeader) != targetID || len(completed.response.body) == 0 {
+						t.Fatal("matching Started served the same prefetch from a replacement producer")
 					}
-					exact := hlsGeneratedWindowHTTPRequest(t, h, http.MethodGet, location.String(), nil, http.Header{"Range": {"bytes=0-31"}})
+					exact := hlsGeneratedWindowHTTPRequest(t, h, http.MethodGet, graph.mediaURLs[0][16], nil, http.Header{"Range": {"bytes=0-31"}})
 					expectHLSHTTPStatus(t, exact, http.StatusPartialContent)
 					if len(exact.body) != 32 {
 						t.Fatal("matching prefetch did not publish its actual bounded exact bytes")

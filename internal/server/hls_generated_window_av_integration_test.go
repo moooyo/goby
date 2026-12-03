@@ -183,14 +183,9 @@ func TestHTTPGeneratedAVWindowNTSCFMP4AndMPEGTSDistantSeek(t *testing.T) {
 				if len(mapURLs) != 17 {
 					t.Fatalf("expected 17 fMP4 MAP URIs, got %d", len(mapURLs))
 				}
-				initRedir, err := hlsGeneratedWindowHTTPDo(h.f.ctx, h, http.MethodGet, mapURLs[15], nil, nil)
+				initBytes, err := hlsGeneratedWindowHTTPDo(h.f.ctx, h, http.MethodGet, mapURLs[15], nil, nil)
 				if err != nil {
 					t.Fatalf("slot 15 MAP GET error: %v", err)
-				}
-				expectHLSHTTPStatus(t, initRedir, http.StatusTemporaryRedirect)
-				initBytes, err := hlsGeneratedWindowHTTPDo(h.f.ctx, h, http.MethodGet, initRedir.header.Get("Location"), nil, nil)
-				if err != nil {
-					t.Fatalf("slot 15 exact init GET error: %v", err)
 				}
 				expectHLSHTTPStatus(t, initBytes, http.StatusOK)
 				if len(initBytes.body) == 0 {
@@ -199,24 +194,15 @@ func TestHTTPGeneratedAVWindowNTSCFMP4AndMPEGTSDistantSeek(t *testing.T) {
 			}
 
 			// Exercise slot 0, distant slot 15 (90.09s), and tail slot 16 (96.096s):
-			// each must 307-redirect to an immutable closed A/V segment whose bytes validate with ffprobe!
+			// each must directly serve an immutable closed A/V segment whose bytes validate with ffprobe!
 			for _, slotNum := range []int{0, 15, 16} {
-				redirect, err := hlsGeneratedWindowHTTPDo(h.f.ctx, h, http.MethodGet, mediaURLs[slotNum], nil, nil)
+				mediaBytes, err := hlsGeneratedWindowHTTPDo(h.f.ctx, h, http.MethodGet, mediaURLs[slotNum], nil, nil)
 				if err != nil {
 					t.Fatalf("slot %d logical GET error: %v", slotNum, err)
 				}
-				expectHLSHTTPStatus(t, redirect, http.StatusTemporaryRedirect)
-				location := redirect.header.Get("Location")
-				if location == "" {
-					t.Fatalf("slot %d redirect missing Location", slotNum)
-				}
-				mediaBytes, err := hlsGeneratedWindowHTTPDo(h.f.ctx, h, http.MethodGet, location, nil, nil)
-				if err != nil {
-					t.Fatalf("slot %d exact GET error: %v", slotNum, err)
-				}
 				expectHLSHTTPStatus(t, mediaBytes, http.StatusOK)
-				if len(mediaBytes.body) == 0 {
-					t.Fatalf("slot %d returned empty media bytes", slotNum)
+				if mediaBytes.header.Get(hlsGeneratedWindowProducerHeader) == "" || len(mediaBytes.body) == 0 {
+					t.Fatalf("slot %d returned empty media bytes or missing producer header", slotNum)
 				}
 			}
 		})
@@ -361,27 +347,17 @@ func TestHTTPGeneratedAVWindowScaledAndDeinterlacedDistantSeek(t *testing.T) {
 	if len(mapURLs) != 17 {
 		t.Fatalf("expected 17 fMP4 MAP URIs, got %d", len(mapURLs))
 	}
-	initRedir, err := hlsGeneratedWindowHTTPDo(h.f.ctx, h, http.MethodGet, mapURLs[15], nil, nil)
+	initBytes, err := hlsGeneratedWindowHTTPDo(h.f.ctx, h, http.MethodGet, mapURLs[15], nil, nil)
 	if err != nil {
 		t.Fatalf("slot 15 MAP GET error: %v", err)
-	}
-	expectHLSHTTPStatus(t, initRedir, http.StatusTemporaryRedirect)
-	initBytes, err := hlsGeneratedWindowHTTPDo(h.f.ctx, h, http.MethodGet, initRedir.header.Get("Location"), nil, nil)
-	if err != nil {
-		t.Fatalf("slot 15 exact init GET error: %v", err)
 	}
 	expectHLSHTTPStatus(t, initBytes, http.StatusOK)
 
 	var slot15Media []byte
 	for _, slotNum := range []int{0, 15, 16} {
-		redirect, err := hlsGeneratedWindowHTTPDo(h.f.ctx, h, http.MethodGet, mediaURLs[slotNum], nil, nil)
+		mediaBytes, err := hlsGeneratedWindowHTTPDo(h.f.ctx, h, http.MethodGet, mediaURLs[slotNum], nil, nil)
 		if err != nil {
 			t.Fatalf("slot %d logical GET error: %v", slotNum, err)
-		}
-		expectHLSHTTPStatus(t, redirect, http.StatusTemporaryRedirect)
-		mediaBytes, err := hlsGeneratedWindowHTTPDo(h.f.ctx, h, http.MethodGet, redirect.header.Get("Location"), nil, nil)
-		if err != nil {
-			t.Fatalf("slot %d exact GET error: %v", slotNum, err)
 		}
 		expectHLSHTTPStatus(t, mediaBytes, http.StatusOK)
 		if len(mediaBytes.body) == 0 {
@@ -625,14 +601,9 @@ func TestHTTPGeneratedAVWindowAudioCopySubtitlesConfigAndObservability(t *testin
 				t.Fatalf("expected 17 video slots, got %d", len(mediaURLs))
 			}
 			for _, slotNum := range []int{0, 15, 16} {
-				redirect, err := hlsGeneratedWindowHTTPDo(h.f.ctx, h, http.MethodGet, mediaURLs[slotNum], nil, nil)
+				mediaBytes, err := hlsGeneratedWindowHTTPDo(h.f.ctx, h, http.MethodGet, mediaURLs[slotNum], nil, nil)
 				if err != nil {
 					t.Fatalf("slot %d logical GET error: %v", slotNum, err)
-				}
-				expectHLSHTTPStatus(t, redirect, http.StatusTemporaryRedirect)
-				mediaBytes, err := hlsGeneratedWindowHTTPDo(h.f.ctx, h, http.MethodGet, redirect.header.Get("Location"), nil, nil)
-				if err != nil {
-					t.Fatalf("slot %d exact GET error: %v", slotNum, err)
 				}
 				expectHLSHTTPStatus(t, mediaBytes, http.StatusOK)
 				if len(mediaBytes.body) == 0 {
@@ -855,24 +826,14 @@ func TestHTTPGeneratedAVWindowBitmapSubtitleBurnInDistantSeek(t *testing.T) {
 			}
 
 			fetchSlot := func(slotNum int) ([]byte, []byte) {
-				initRedir, err := hlsGeneratedWindowHTTPDo(h.f.ctx, h, http.MethodGet, mapURLs[slotNum], nil, nil)
+				initBytes, err := hlsGeneratedWindowHTTPDo(h.f.ctx, h, http.MethodGet, mapURLs[slotNum], nil, nil)
 				if err != nil {
 					t.Fatalf("slot %d MAP GET error: %v", slotNum, err)
 				}
-				expectHLSHTTPStatus(t, initRedir, http.StatusTemporaryRedirect)
-				initBytes, err := hlsGeneratedWindowHTTPDo(h.f.ctx, h, http.MethodGet, initRedir.header.Get("Location"), nil, nil)
-				if err != nil {
-					t.Fatalf("slot %d init GET error: %v", slotNum, err)
-				}
 				expectHLSHTTPStatus(t, initBytes, http.StatusOK)
-				segRedir, err := hlsGeneratedWindowHTTPDo(h.f.ctx, h, http.MethodGet, mediaURLs[slotNum], nil, nil)
+				segBytes, err := hlsGeneratedWindowHTTPDo(h.f.ctx, h, http.MethodGet, mediaURLs[slotNum], nil, nil)
 				if err != nil {
 					t.Fatalf("slot %d media GET error: %v", slotNum, err)
-				}
-				expectHLSHTTPStatus(t, segRedir, http.StatusTemporaryRedirect)
-				segBytes, err := hlsGeneratedWindowHTTPDo(h.f.ctx, h, http.MethodGet, segRedir.header.Get("Location"), nil, nil)
-				if err != nil {
-					t.Fatalf("slot %d exact GET error: %v", slotNum, err)
 				}
 				expectHLSHTTPStatus(t, segBytes, http.StatusOK)
 				return initBytes.body, segBytes.body

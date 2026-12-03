@@ -4,13 +4,15 @@ import (
 	"context"
 	"net/http"
 	"os"
-	"time"
+	"strings"
 
 	"github.com/moooyo/goby/internal/identity"
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/playback"
 	"github.com/moooyo/goby/internal/transcode"
 )
+
+const hlsGeneratedWindowProducerHeader = "X-Goby-Hls-Producer-Id"
 
 func (h *hlsRuntime) generatedPlaylistFromCurrentSource(ctx context.Context, session *hlsSession, input *os.File, sourceInfo media.Info, name, resource, token string, start int64, producerID, graphID string, view playback.HLSSubtitleView) ([]byte, error) {
 	variant, valid := hlsGeneratedWindowPlaylistVariant(session.key.plan, name)
@@ -144,9 +146,11 @@ func (s *Server) serveGeneratedWindowResourceAdmission(w http.ResponseWriter, r 
 		return
 	}
 	defer release()
-	committed := false
+	policyDelivered := false
 	defer func() {
-		if !committed {
+		if work.Err() == nil && policyDelivered {
+			s.touchMediaPolicy(work, principal, session.key.scope)
+		} else {
 			s.failMediaPolicy(work, session.key.scope)
 		}
 	}()
@@ -160,28 +164,38 @@ func (s *Server) serveGeneratedWindowResourceAdmission(w http.ResponseWriter, r 
 			_ = pin.Close()
 		}
 	}()
-	location := hlsProducerArtifactURL(session, resource, binding.artifactName, token, start, binding.producer.id)
-	if !validHLSManifestURL(location) {
-		s.hlsError(w, r, errInvalidHLSManifest)
-		return
-	}
 	if !s.revalidateGeneratedHLS(work, w, r, session) {
 		return
 	}
-	if err := s.hls.commitGeneratedWindowRedirect(work, session, graphID, binding, pin); err != nil {
-		pin = nil // commit consumes ownership even when it rejects the binding.
+	policyDelivered = s.serveGeneratedWindowDirectArtifact(w, r, work, session, graphID, binding, pin, resource == "Audio")
+}
+
+func (s *Server) serveGeneratedWindowDirectArtifact(w http.ResponseWriter, r *http.Request, work context.Context, session *hlsSession, graphID string, binding hlsGeneratedWindowBinding, pin *transcode.ReadHandle, audioOnly bool) bool {
+	info, err := s.hls.verifyGeneratedWindowDirectPin(work, session, graphID, binding, pin)
+	if err != nil {
 		s.hlsError(w, r, err)
-		return
+		return false
 	}
-	pin = nil
+	contentType := "video/mp2t"
+	if strings.HasSuffix(binding.artifactName, ".mp4") || strings.HasSuffix(binding.artifactName, ".m4s") {
+		contentType = "video/mp4"
+		if audioOnly {
+			contentType = "audio/mp4"
+		}
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set(hlsGeneratedWindowProducerHeader, binding.producer.id)
+	interrupt := context.AfterFunc(work, func() { _ = pin.Close() })
+	defer interrupt()
+	writer, writerErr := newIdleResponseWriter(w, work, mediaWriteIdle)
+	if writerErr != nil {
+		panic(http.ErrAbortHandler)
+	}
+	defer writer.finish()
+	http.ServeContent(writer, r.WithContext(work), binding.artifactName, info.ModTime(), pin)
 	if work.Err() != nil {
 		panic(http.ErrAbortHandler)
 	}
-	session.mu.Lock()
-	session.accessed = time.Now()
-	session.mu.Unlock()
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Location", location)
-	w.WriteHeader(http.StatusTemporaryRedirect)
-	committed = true
+	return writer.err == nil && (writer.status == http.StatusOK || writer.status == http.StatusPartialContent)
 }

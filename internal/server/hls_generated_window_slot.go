@@ -368,6 +368,121 @@ func (h *hlsRuntime) makeGeneratedWindowRoomLocked(session *hlsSession, now time
 	return len(session.producers) < maxHLSProducers && len(session.windowGraph.slots) < maxHLSProducers
 }
 
+func (h *hlsRuntime) hasCachedGeneratedWindowSlot(session *hlsSession, graphID string, resource hlsGeneratedWindowResource) (int64, bool) {
+	if h == nil || session == nil || graphID == "" {
+		return 0, false
+	}
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	graph := session.windowGraph
+	if session.closed || session.ctx.Err() != nil || graphID != session.id ||
+		graph == nil || graph.fallback || !graph.published ||
+		resource.number < 0 || resource.number >= len(graph.timeline.Segments) ||
+		hlsGeneratedWindowResourceName(graph.basePlan, resource) == "" {
+		return 0, false
+	}
+	_, cached := graph.slots[resource.number]
+	if !cached {
+		return 0, false
+	}
+	return graph.endpoint.DurationTicks, true
+}
+
+func (h *hlsRuntime) openCachedGeneratedWindowResource(ctx context.Context, session *hlsSession, graphID string, resource hlsGeneratedWindowResource) (hlsGeneratedWindowBinding, *transcode.ReadHandle, bool, error) {
+	var empty hlsGeneratedWindowBinding
+	if h == nil || ctx == nil || session == nil || graphID == "" {
+		return empty, nil, false, transcode.ErrInvalidOptions
+	}
+	session.mu.Lock()
+	graph := session.windowGraph
+	if session.closed || session.ctx.Err() != nil || ctx.Err() != nil || graphID != session.id ||
+		graph == nil || graph.fallback || !graph.published {
+		session.mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return empty, nil, false, err
+		}
+		return empty, nil, false, transcode.ErrJobNotFound
+	}
+	if resource.variant < 0 || resource.variant >= max(1, graph.basePlan.HLS.RenditionCount) ||
+		hlsGeneratedWindowResourceName(graph.basePlan, resource) == "" {
+		session.mu.Unlock()
+		return empty, nil, false, errHLSRequestInvalid
+	}
+	h.releaseExpiredGeneratedWindowPinsLocked(session, time.Now())
+	binding, cached := graph.slots[resource.number]
+	session.mu.Unlock()
+	if !cached {
+		return empty, nil, false, nil
+	}
+	selected, valid := hlsGeneratedWindowBindingResource(binding, resource)
+	if !valid {
+		return empty, nil, false, transcode.ErrOutputUnavailable
+	}
+	pin, openErr := h.generatedWindowExactArtifact(ctx, session, selected.producer.id, selected.artifactName)
+	if openErr == nil {
+		h.windowMetrics.slotCacheHits.Add(1)
+		return selected, pin, true, nil
+	}
+	if !generatedWindowCacheMiss(openErr) {
+		return empty, nil, false, openErr
+	}
+	session.mu.Lock()
+	if session.windowGraph == graph {
+		if current, found := graph.slots[resource.number]; found && current.producer.ownership == binding.producer.ownership && time.Now().Before(current.redirectedUntil) {
+			session.mu.Unlock()
+			return empty, nil, false, openErr
+		}
+		h.discardGeneratedWindowBindingLocked(session, resource.number, binding)
+	}
+	session.mu.Unlock()
+	return empty, nil, false, nil
+}
+
+func (h *hlsRuntime) verifyGeneratedWindowDirectPin(ctx context.Context, session *hlsSession, graphID string, binding hlsGeneratedWindowBinding, pin *transcode.ReadHandle) (os.FileInfo, error) {
+	if pin == nil {
+		return nil, transcode.ErrOutputUnavailable
+	}
+	if ctx == nil || session == nil {
+		return nil, transcode.ErrInvalidOptions
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if pin.EncodingID() != binding.producer.id {
+		return nil, transcode.ErrJobNotFound
+	}
+	stat, err := pin.Stat()
+	if err != nil {
+		return nil, err
+	}
+	identity, err := media.VideoSeekSourceIdentity(stat)
+	if err != nil || identity != binding.artifactIdentity {
+		return nil, transcode.ErrInvalidInput
+	}
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if session.closed || session.ctx.Err() != nil || graphID != session.id {
+		return nil, transcode.ErrJobNotFound
+	}
+	current, owned := h.generatedWindowBindingLocked(session, binding.producer.id, binding.artifactName)
+	if !owned || current.producer.ownership != binding.producer.ownership || current.plan != binding.plan ||
+		current.artifactIdentity != binding.artifactIdentity || current.closure != binding.closure ||
+		current.artifactNames != binding.artifactNames || current.artifactIdentities != binding.artifactIdentities ||
+		current.artifacts != binding.artifacts || current.nativeEmission != binding.nativeEmission {
+		return nil, transcode.ErrJobNotFound
+	}
+	number := planNumber(current.plan)
+	root, owned := session.windowGraph.slots[number]
+	if !owned || root.producer.ownership != binding.producer.ownership {
+		return nil, transcode.ErrJobNotFound
+	}
+	session.accessed = time.Now()
+	return stat, nil
+}
+
 // commitGeneratedWindowRedirect consumes a caller-owned pin on every outcome.
 // A previously retained alias carries no new ownership and remains its graph's
 // responsibility even when a malformed alias request is rejected. At most one

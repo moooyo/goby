@@ -465,6 +465,86 @@ func (s *Server) hlsArtifact(audioOnly bool) http.HandlerFunc {
 				}
 			}
 		}
+		// Already-materialized V3 generated window segments only read completed
+		// cache artifacts and never need the original source descriptor. Authorize
+		// once via warm-root Lstat and stream the artifact directly in a single
+		// HTTP response without a 307 redirect round-trip.
+		if s.hls.verifyCached != nil && r.Method == http.MethodGet &&
+			values["gobyhlsproducerid"] == "" && values["gobyhlswindowgraphid"] != "" {
+			session, resolveErr := s.resolveExistingHLSSession(ctx, r, values)
+			if resolveErr == nil && transcode.GeneratedHLS(session.key.plan) {
+				if windowResource, logical := hlsGeneratedWindowResourceFromName(session.key.plan, name); logical {
+					graphID := values["gobyhlswindowgraphid"]
+					if nativeDuration, cached := s.hls.hasCachedGeneratedWindowSlot(session, graphID, windowResource); cached {
+						principal := r.Context().Value(principalKey).(identity.Principal)
+						source, authErr := s.hls.verifyCached(ctx, principal, session.key.scope, session.key.stamp, session.key.plan, session.sourceFile)
+						if authErr != nil {
+							if permanentHLSError(authErr) {
+								s.retireHLSAuthorizationFailure(ctx, session)
+							}
+							s.hlsError(w, r, authErr)
+							return
+						}
+						if (source.Item.Type == "Audio") != audioOnly {
+							s.hlsError(w, r, library.ErrNotFound)
+							return
+						}
+						start, startErr := hlsStart(values, session.startHint, session.key.plan.DurationTicks)
+						if session.key.plan.SourceMode == "stream" {
+							start, startErr = 0, nil
+						}
+						if startErr != nil {
+							s.hlsError(w, r, startErr)
+							return
+						}
+						if start < 0 || start >= nativeDuration {
+							s.hlsError(w, r, errHLSRequestInvalid)
+							return
+						}
+						work, cancel := context.WithCancel(ctx)
+						stop := context.AfterFunc(session.ctx, cancel)
+						policyContext, release, policyErr := s.acquireMediaPolicy(work, principal, session.key.scope)
+						if policyErr != nil {
+							stop()
+							cancel()
+							s.hlsError(w, r, policyErr)
+							return
+						}
+						work = policyContext
+						binding, pin, hit, openErr := s.hls.openCachedGeneratedWindowResource(work, session, graphID, windowResource)
+						if openErr != nil {
+							s.failMediaPolicy(work, session.key.scope)
+							release()
+							stop()
+							cancel()
+							s.hlsError(w, r, openErr)
+							return
+						}
+						if hit {
+							policyDelivered := false
+							defer func() {
+								_ = pin.Close()
+								if work.Err() == nil && policyDelivered {
+									s.touchMediaPolicy(work, principal, session.key.scope)
+								} else {
+									s.failMediaPolicy(work, session.key.scope)
+								}
+								release()
+								stop()
+								cancel()
+							}()
+							policyDelivered = s.serveGeneratedWindowDirectArtifact(w, r, work, session, graphID, binding, pin, audioOnly)
+							return
+						}
+						// Cache slot was evicted concurrently; release policy and fall
+						// through to the full admission path to rematerialize.
+						release()
+						stop()
+						cancel()
+					}
+				}
+			}
+		}
 		session, loan, source, err := s.resolveHLS(ctx, r, values)
 		if err != nil {
 			if strings.HasSuffix(r.PathValue("Artifact"), ".m3u8") {

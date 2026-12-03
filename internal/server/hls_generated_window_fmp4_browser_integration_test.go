@@ -105,10 +105,8 @@ func (observer *generatedFMP4BrowserObserver) record(request *http.Request, stat
 			fact.Number = record.Spec.Plan.HLS.Window.StartNumber
 		}
 	}
-	if fact.Kind == "logical" && status == http.StatusTemporaryRedirect {
-		if target, err := url.Parse(headers.Get("Location")); err == nil {
-			id = target.Query().Get(hlsProducerQuery)
-		}
+	if fact.Kind == "logical" && status == http.StatusOK {
+		id = headers.Get(hlsGeneratedWindowProducerHeader)
 	}
 	fact.ProducerRef = generatedFMP4BrowserProducerRef(id)
 	if strings.HasSuffix(base, ".m3u8") {
@@ -556,24 +554,20 @@ func TestHTTPGeneratedWindowFMP4ChromiumHLSJSClient(t *testing.T) {
 	for _, number := range []int{5, 15, 16} {
 		for _, resource := range []string{"init", "media"} {
 			var ref string
-			var exact bool
 			for _, request := range trace {
-				if request.Number == number && request.Resource == resource && request.Kind == "logical" && request.Status == http.StatusTemporaryRedirect {
+				if request.Number == number && request.Resource == resource && request.Kind == "logical" && request.Status == http.StatusOK {
 					if ref != "" && ref != request.ProducerRef {
 						t.Fatal("fMP4 logical resource changed its actual closed producer")
 					}
 					ref = request.ProducerRef
 				}
 			}
-			for _, request := range trace {
-				exact = exact || request.Number == number && request.Resource == resource && request.Kind == "exact" && request.Status == http.StatusOK && request.ProducerRef == ref
-			}
-			if ref == "" || !exact {
-				t.Fatal("fMP4 actual presented window lacks its independent exact resource handoff")
+			if ref == "" {
+				t.Fatal("fMP4 actual presented window lacks its direct served producer resource")
 			}
 			var sibling string
 			for _, request := range trace {
-				if request.Number == number && request.Kind == "logical" && request.Status == http.StatusTemporaryRedirect && request.Resource != resource {
+				if request.Number == number && request.Kind == "logical" && request.Status == http.StatusOK && request.Resource != resource {
 					sibling = request.ProducerRef
 				}
 			}

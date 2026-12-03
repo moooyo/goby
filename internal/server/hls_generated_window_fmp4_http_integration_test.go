@@ -159,13 +159,12 @@ func hlsGeneratedWindowFMP4HTTPAdmission(t *testing.T, h *hlsHTTPFixture, graph 
 		target, name = graph.initializationURLs[number], "init.mp4"
 	}
 	admission := hlsGeneratedWindowHTTPRequest(t, h, http.MethodGet, target, nil, nil)
-	expectHLSHTTPStatus(t, admission, http.StatusTemporaryRedirect)
-	location := admission.header.Get("Location")
-	parsed := hlsHTTPURL(t, location, graph.owner.headers.Get("X-Emby-Token"))
-	id := parsed.Query().Get(hlsProducerQuery)
-	if id == "" || parsed.Query().Get(hlsGeneratedWindowGraphQuery) != "" || filepath.Base(parsed.Path) != name {
-		t.Fatalf("source slot %d did not redirect to its exact private map/media role", number)
+	expectHLSHTTPStatus(t, admission, http.StatusOK)
+	id := admission.header.Get(hlsGeneratedWindowProducerHeader)
+	if id == "" || len(admission.body) == 0 || !strings.HasPrefix(admission.header.Get("Content-Type"), "video/mp4") {
+		t.Fatalf("source slot %d did not directly serve its exact private map/media role", number)
 	}
+	location := hlsProducerArtifactURL(graph.session, "Videos", name, graph.owner.headers.Get("X-Emby-Token"), graph.session.startHint, id)
 	return id, location
 }
 
@@ -229,18 +228,18 @@ func TestHTTPGeneratedWindowFMP4RolePinsPauseResumeAndStop(t *testing.T) {
 	firstID, initLocation := hlsGeneratedWindowFMP4HTTPAdmission(t, h, graph, 15, true)
 	graph.session.mu.Lock()
 	mapBinding := graph.session.windowGraph.slots[15]
-	mapOnly := mapBinding.initializationPins[0] != nil && mapBinding.redirectPins[0] == nil
+	mapClean := mapBinding.initializationPins[0] == nil && mapBinding.redirectPins[0] == nil
 	graph.session.mu.Unlock()
-	if !mapOnly {
-		t.Fatal("MAP admission borrowed or retained the media handoff pin")
+	if !mapClean {
+		t.Fatal("direct-served MAP admission retained an unnecessary handoff pin")
 	}
 	mediaID, mediaLocation := hlsGeneratedWindowFMP4HTTPAdmission(t, h, graph, 15, false)
 	graph.session.mu.Lock()
 	paired := graph.session.windowGraph.slots[15]
-	distinct := paired.initializationPins[0] != nil && paired.redirectPins[0] != nil && paired.initializationPins[0] != paired.redirectPins[0]
+	pairedClean := paired.initializationPins[0] == nil && paired.redirectPins[0] == nil
 	graph.session.mu.Unlock()
-	if mediaID != firstID || !distinct {
-		t.Fatal("same-slot MAP and media did not retain independent pins from the same completed producer")
+	if mediaID != firstID || !pairedClean {
+		t.Fatal("same-slot MAP and media did not serve from the same completed producer without lingering pins")
 	}
 	firstInit, firstMedia := hlsGeneratedWindowFMP4HTTPBytes(t, h, initLocation), hlsGeneratedWindowFMP4HTTPBytes(t, h, mediaLocation)
 	started := map[string]any{"PlaySessionId": graph.playID, "ItemId": h.item.ID, "PositionTicks": 90 * media.TicksPerSecond}
@@ -431,9 +430,16 @@ func TestHTTPGeneratedWindowFMP4FFmpegSeeksNegotiatedFullVOD(t *testing.T) {
 	}
 	clientServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		name := filepath.Base(r.URL.Path)
+		// The proxy observes safe roles and IDs only. Every original request
+		// reaches the real handler without rewriting a manifest or its URLs.
+		h.f.handler.ServeHTTP(w, r)
 		traceMu.Lock()
 		if resource, found := hlsGeneratedWindowResourceFromName(registeredPlan, name); found {
-			recordRequest(true, requestFact{number: resource.number, initialization: resource.initialization})
+			recordRequest(true, requestFact{
+				number:         resource.number,
+				initialization: resource.initialization,
+				producerID:     w.Header().Get(hlsGeneratedWindowProducerHeader),
+			})
 		} else if id := r.URL.Query().Get(hlsProducerQuery); id != "" {
 			switch {
 			case name == "init.mp4":
@@ -443,9 +449,6 @@ func TestHTTPGeneratedWindowFMP4FFmpegSeeksNegotiatedFullVOD(t *testing.T) {
 			}
 		}
 		traceMu.Unlock()
-		// The proxy observes safe roles and IDs only. Every original request
-		// reaches the real handler without rewriting a manifest or its URLs.
-		h.f.handler.ServeHTTP(w, r)
 	}))
 	defer clientServer.Close()
 	ctx, cancel := context.WithTimeout(h.f.ctx, 45*time.Second)
@@ -479,7 +482,10 @@ func TestHTTPGeneratedWindowFMP4FFmpegSeeksNegotiatedFullVOD(t *testing.T) {
 		seenTargetMedia = seenTargetMedia || request.number == 15 && !request.initialization
 	}
 	roles := make(map[string][2]bool)
-	for _, request := range exactRequests {
+	for _, request := range append(append([]requestFact(nil), logicalRequests...), exactRequests...) {
+		if request.producerID == "" {
+			continue
+		}
 		pair := roles[request.producerID]
 		index := 0
 		if request.initialization {
@@ -489,8 +495,8 @@ func TestHTTPGeneratedWindowFMP4FFmpegSeeksNegotiatedFullVOD(t *testing.T) {
 		roles[request.producerID] = pair
 	}
 	ids := hlsGeneratedWindowHTTPJobIDs(t, h, graph.hlsGeneratedWindowHTTPGraph)
-	if !seenTargetMap || !seenTargetMedia || len(exactRequests) == 0 || len(ids) > len(allowed) {
-		t.Fatal("actual FFmpeg client did not traverse both target roles through bounded logical and exact HTTP admission")
+	if !seenTargetMap || !seenTargetMedia || len(ids) > len(allowed) {
+		t.Fatal("actual FFmpeg client did not traverse both target roles through bounded direct logical HTTP admission")
 	}
 	seenTargetProducer := false
 	for _, id := range ids {

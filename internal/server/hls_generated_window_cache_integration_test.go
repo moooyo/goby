@@ -77,7 +77,7 @@ func TestHLSGeneratedWindowSourceCacheEliminatesRepeatGraphAndSlotProbes(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	expectHLSHTTPStatus(t, seekResp, http.StatusTemporaryRedirect)
+	expectHLSHTTPStatus(t, seekResp, http.StatusOK)
 	_, srcAfterSeek15, _ := countLoggedFFprobeCalls(t, logPath)
 	if srcAfterSeek15 != srcAfterCold0+1 {
 		t.Fatalf("distant seek slot 15 ran %d extra source probes, want 1", srcAfterSeek15-srcAfterCold0)
@@ -88,7 +88,7 @@ func TestHLSGeneratedWindowSourceCacheEliminatesRepeatGraphAndSlotProbes(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	expectHLSHTTPStatus(t, tailResp, http.StatusTemporaryRedirect)
+	expectHLSHTTPStatus(t, tailResp, http.StatusOK)
 	_, srcAfterTail, _ := countLoggedFFprobeCalls(t, logPath)
 	if srcAfterTail != srcAfterSeek15 {
 		t.Fatalf("tail slot ran %d extra source probes instead of reusing proved tailRange", srcAfterTail-srcAfterSeek15)

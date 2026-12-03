@@ -347,20 +347,14 @@ func hlsGeneratedWindowHTTPLoad(t *testing.T, h *hlsHTTPFixture, graph *hlsGener
 
 func hlsGeneratedWindowHTTPExact(t *testing.T, h *hlsHTTPFixture, graph hlsGeneratedWindowHTTPGraph, variant, number int) (string, string, hlsHTTPResponse) {
 	t.Helper()
-	admission := hlsGeneratedWindowHTTPRequest(t, h, http.MethodGet, graph.mediaURLs[variant][number], nil, nil)
-	expectHLSHTTPStatus(t, admission, http.StatusTemporaryRedirect)
-	location := admission.header.Get("Location")
-	parsed := hlsHTTPURL(t, location, graph.owner.headers.Get("X-Emby-Token"))
-	id := parsed.Query().Get(hlsProducerQuery)
-	if id == "" || parsed.Query().Get(hlsGeneratedWindowGraphQuery) != "" ||
-		!strings.HasSuffix(parsed.Path, fmt.Sprintf("/v%d-segment-%06d.ts", variant, number)) {
-		t.Fatal("logical admission did not redirect to its exact private producer resource")
-	}
-	mediaResponse := hlsGeneratedWindowHTTPRequest(t, h, http.MethodGet, location, nil, nil)
+	mediaResponse := hlsGeneratedWindowHTTPRequest(t, h, http.MethodGet, graph.mediaURLs[variant][number], nil, nil)
 	expectHLSHTTPStatus(t, mediaResponse, http.StatusOK)
-	if len(mediaResponse.body) == 0 || !strings.HasPrefix(mediaResponse.header.Get("Content-Type"), "video/mp2t") {
-		t.Fatal("bound private media did not return complete TS bytes")
+	id := mediaResponse.header.Get(hlsGeneratedWindowProducerHeader)
+	if id == "" || len(mediaResponse.body) == 0 || !strings.HasPrefix(mediaResponse.header.Get("Content-Type"), "video/mp2t") {
+		t.Fatal("logical admission did not directly serve complete TS bytes with producer identity")
 	}
+	artifactName := fmt.Sprintf("v%d-segment-%06d.ts", variant, number)
+	location := hlsProducerArtifactURL(graph.session, "Videos", artifactName, graph.owner.headers.Get("X-Emby-Token"), graph.session.startHint, id)
 	return id, location, mediaResponse
 }
 
@@ -446,7 +440,10 @@ func TestHTTPGeneratedWindowHighSeekPauseAndExactBytes(t *testing.T) {
 	}
 	hlsGeneratedWindowHTTPProgress(t, h, graph, "Unpause", true)
 	admission := hlsGeneratedWindowHTTPRequest(t, h, http.MethodGet, graph.mediaURLs[0][0], nil, nil)
-	expectHLSHTTPStatus(t, admission, http.StatusTemporaryRedirect)
+	expectHLSHTTPStatus(t, admission, http.StatusOK)
+	if admission.header.Get(hlsGeneratedWindowProducerHeader) == "" || len(admission.body) == 0 {
+		t.Fatal("committed Unpause did not directly serve the admitted source window")
+	}
 	if len(hlsGeneratedWindowHTTPJobIDs(t, h, graph)) != 2 {
 		t.Fatal("committed Unpause did not admit exactly one independent source window")
 	}
@@ -564,10 +561,9 @@ func TestHTTPGeneratedWindowLateGETCannotReplacePendingSourceWindow(t *testing.T
 		if completed.err != nil {
 			t.Fatal(completed.err)
 		}
-		expectHLSHTTPStatus(t, completed.response, http.StatusTemporaryRedirect)
-		location := hlsHTTPURL(t, completed.response.header.Get("Location"), graph.owner.headers.Get("X-Emby-Token"))
-		if location.Query().Get(hlsProducerQuery) != newID {
-			t.Fatal("controlled admission redirected to another producer's output")
+		expectHLSHTTPStatus(t, completed.response, http.StatusOK)
+		if completed.response.header.Get(hlsGeneratedWindowProducerHeader) != newID || len(completed.response.body) == 0 {
+			t.Fatal("controlled admission served another producer's output")
 		}
 	case <-ctx.Done():
 		t.Fatal("controlled source-window request did not publish after proof admission resumed")
@@ -586,18 +582,8 @@ func TestHTTPGeneratedWindowRedirectGraceStopAndOwnedReaderDrain(t *testing.T) {
 	graph.session.mu.Lock()
 	binding := graph.session.windowGraph.slots[15]
 	graph.session.mu.Unlock()
-	if binding.redirectedUntil.IsZero() || binding.redirectPins[0] == nil {
-		t.Fatal("HTTP redirect did not retain its bounded exact-artifact handoff pin")
-	}
-	// Grace is wall-clock behavior. The maintenance cadence can add one full
-	// tick, so the observation deadline covers that cadence without aging state.
-	hlsGeneratedWindowHTTPWait(t, h, 16*time.Second, func() bool {
-		graph.session.mu.Lock()
-		defer graph.session.mu.Unlock()
-		return graph.session.windowGraph.slots[15].redirectPins[0] == nil
-	}, "redirect handoff pin survived its five-second grace and maintenance tick")
-	if time.Now().Before(binding.redirectedUntil) {
-		t.Fatal("redirect handoff pin was removed before its promised grace")
+	if !binding.redirectedUntil.IsZero() || binding.redirectPins[0] != nil {
+		t.Fatal("direct-served logical window retained an unnecessary redirect handoff pin")
 	}
 	reader, err := h.f.app.hls.manager.TryOpen(graph.session.key.scope, id, fmt.Sprintf("v0-segment-%06d.ts", 15))
 	if err != nil {

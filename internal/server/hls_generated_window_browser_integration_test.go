@@ -664,10 +664,10 @@ func TestHTTPGeneratedWindowChromiumHLSJSClient(t *testing.T) {
 		final.RedirectPinOwners != 0 || final.GlobalRedirectPinOwners != 0 || remainingPinOwners != 0 {
 		t.Fatal("generated browser did not independently establish both windows, back seek and stopped resource retirement")
 	}
-	var logical15, logical16, logical5, switchedLogical, switchedExact, coldPaused bool
+	var logical15, logical16, logical5, switchedLogical, coldPaused bool
 	backSeekRequested := false
 	for _, request := range trace {
-		if request.Kind == "logical" && request.Status == http.StatusTemporaryRedirect {
+		if request.Kind == "logical" && request.Status == http.StatusOK {
 			if request.Number == 5 {
 				backSeekRequested = true
 			}
@@ -679,11 +679,10 @@ func TestHTTPGeneratedWindowChromiumHLSJSClient(t *testing.T) {
 			logical5 = logical5 || request.Number == 5
 			switchedLogical = switchedLogical || request.Variant == 1
 		}
-		switchedExact = switchedExact || request.Kind == "exact" && request.Variant == 1 && request.Status == http.StatusOK
 		coldPaused = coldPaused || request.Kind == "logical" && request.Number == 0 && request.Status == http.StatusServiceUnavailable
 	}
-	if !logical15 || !logical16 || !logical5 || !switchedLogical || !switchedExact || !coldPaused {
-		t.Fatal("generated browser presentation evidence lacks independent logical, exact, ABR or pause HTTP operations")
+	if !logical15 || !logical16 || !logical5 || !switchedLogical || !coldPaused {
+		t.Fatal("generated browser presentation evidence lacks independent logical, ABR or pause HTTP operations")
 	}
 	reports := make(map[string]bool)
 	for _, report := range result.Reports {
