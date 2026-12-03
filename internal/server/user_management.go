@@ -519,13 +519,11 @@ func (s *Server) updateEmbyUserPolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	snapshot := s.currentSettingsSnapshot()
-	if !snapshot.EnablePlaybackTranscoding {
-		if current.Policy.EnableAudioPlaybackTranscoding {
-			delete(values, "EnableAudioPlaybackTranscoding")
-		}
-		if current.Policy.EnableVideoPlaybackTranscoding {
-			delete(values, "EnableVideoPlaybackTranscoding")
-		}
+	if !snapshot.EnableVideoPlaybackTranscoding && current.Policy.EnableVideoPlaybackTranscoding {
+		delete(values, "EnableVideoPlaybackTranscoding")
+	}
+	if !snapshot.EnableAudioPlaybackTranscoding && current.Policy.EnableAudioPlaybackTranscoding {
+		delete(values, "EnableAudioPlaybackTranscoding")
 	}
 	if !snapshot.EnablePlaybackRemuxing && current.Policy.EnablePlaybackRemuxing {
 		delete(values, "EnablePlaybackRemuxing")

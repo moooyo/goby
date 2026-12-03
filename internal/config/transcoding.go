@@ -42,10 +42,11 @@ type TranscodingConfig struct {
 	AllowedAMDDeviceCount int
 	// HardwareUnavailable is set only on a private runtime planning copy.
 	HardwareUnavailable bool
-	// Managed policy gates affect new admission only. Their zero values retain
-	// the historical deployment behavior for direct configuration callers.
-	DisablePlaybackTranscoding  bool
-	DisablePlaybackRemuxing     bool
+	// Managed policy gates default to enabled when zero-valued for direct
+	// configuration callers.
+	DisableVideoPlaybackTranscoding bool
+	DisableAudioPlaybackTranscoding bool
+	DisablePlaybackRemuxing         bool
 	DisableHevcEncoding         bool
 	DisableHardwareEncoding     bool
 	DisableSubtitleExtraction   bool
@@ -84,6 +85,20 @@ func loadTranscoding() (TranscodingConfig, error) {
 	c.GeneratedHLSWindows, err = strconv.ParseBool(env("GOBY_GENERATED_HLS_WINDOWS", "false"))
 	if err != nil {
 		return TranscodingConfig{}, fmt.Errorf("GOBY_GENERATED_HLS_WINDOWS must be a boolean")
+	}
+	for _, toggle := range []struct {
+		name    string
+		disable *bool
+	}{
+		{"GOBY_ENABLE_VIDEO_PLAYBACK_TRANSCODING", &c.DisableVideoPlaybackTranscoding},
+		{"GOBY_ENABLE_AUDIO_PLAYBACK_TRANSCODING", &c.DisableAudioPlaybackTranscoding},
+		{"GOBY_ENABLE_PLAYBACK_REMUXING", &c.DisablePlaybackRemuxing},
+	} {
+		enabled, parseErr := strconv.ParseBool(env(toggle.name, "true"))
+		if parseErr != nil {
+			return TranscodingConfig{}, fmt.Errorf("%s must be a boolean", toggle.name)
+		}
+		*toggle.disable = !enabled
 	}
 	for _, field := range []struct {
 		name     string

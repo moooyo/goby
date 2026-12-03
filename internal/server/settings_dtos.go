@@ -115,7 +115,8 @@ func settingsRuntimeDTO(snapshot settings.RuntimeSnapshot) map[string]any {
 	defaults["CodecConfigurations"] = snapshot.Defaults.CodecConfigurations
 	defaults["EnableThrottling"] = snapshot.Defaults.EnableThrottling
 	defaults["GeneratedHLSWindows"] = snapshot.Defaults.GeneratedHLSWindows
-	defaults["EnablePlaybackTranscoding"] = snapshot.Defaults.EnablePlaybackTranscoding
+	defaults["EnableVideoPlaybackTranscoding"] = snapshot.Defaults.EnableVideoPlaybackTranscoding
+	defaults["EnableAudioPlaybackTranscoding"] = snapshot.Defaults.EnableAudioPlaybackTranscoding
 	defaults["EnablePlaybackRemuxing"] = snapshot.Defaults.EnablePlaybackRemuxing
 	defaults["ExtractionThreadCount"] = snapshot.Defaults.ExtractionThreadCount
 	defaults["CodecProfileLimits"] = snapshot.Defaults.CodecProfileLimits
@@ -126,7 +127,8 @@ func settingsRuntimeDTO(snapshot settings.RuntimeSnapshot) map[string]any {
 	effective["CodecConfigurations"] = snapshot.CodecConfigurations
 	effective["EnableThrottling"] = snapshot.EnableThrottling
 	effective["GeneratedHLSWindows"] = snapshot.GeneratedHLSWindows
-	effective["EnablePlaybackTranscoding"] = snapshot.EnablePlaybackTranscoding
+	effective["EnableVideoPlaybackTranscoding"] = snapshot.EnableVideoPlaybackTranscoding
+	effective["EnableAudioPlaybackTranscoding"] = snapshot.EnableAudioPlaybackTranscoding
 	effective["EnablePlaybackRemuxing"] = snapshot.EnablePlaybackRemuxing
 	effective["ExtractionThreadCount"] = snapshot.ExtractionThreadCount
 	effective["CodecProfileLimits"] = snapshot.CodecProfileLimits
@@ -145,45 +147,47 @@ func settingsRuntimeDTO(snapshot settings.RuntimeSnapshot) map[string]any {
 		"Overrides": map[string]any{
 			"Network": network, "Hardware": hardware, "Threads": settingsOverrideValue(snapshot.Overrides.Threads),
 			"H264": settingsCPUQualityOverrideDTO(snapshot.Overrides.H264), "HEVC": settingsCPUQualityOverrideDTO(snapshot.Overrides.HEVC),
-			"SoftwareToneMapping":       settingsOverrideValue(snapshot.Overrides.SoftwareToneMapping),
-			"VulkanToneMapping":         settingsOverrideValue(snapshot.Overrides.VulkanToneMapping),
-			"Transcoding":               settingsOverrideValue(snapshot.Overrides.Transcoding),
-			"TranscodingTempPath":       settingsOverrideValue(snapshot.Overrides.TranscodingTempPath),
-			"SoftwareToneMapOptions":    settingsOverrideValue(snapshot.Overrides.SoftwareToneMapOptions),
-			"CodecConfigurations":       settingsOverrideValue(snapshot.Overrides.CodecConfigurations),
-			"EnableThrottling":          settingsOverrideValue(snapshot.Overrides.EnableThrottling),
-			"GeneratedHLSWindows":       settingsOverrideValue(snapshot.Overrides.GeneratedHLSWindows),
-			"EnablePlaybackTranscoding": settingsOverrideValue(snapshot.Overrides.EnablePlaybackTranscoding),
-			"EnablePlaybackRemuxing":    settingsOverrideValue(snapshot.Overrides.EnablePlaybackRemuxing),
-			"ExtractionThreadCount":     settingsOverrideValue(snapshot.Overrides.ExtractionThreadCount),
-			"CodecProfileLimits":        settingsOverrideValue(snapshot.Overrides.CodecProfileLimits),
-			"SubtitleOptions":           settingsOverrideValue(snapshot.Overrides.SubtitleOptions),
+			"SoftwareToneMapping":            settingsOverrideValue(snapshot.Overrides.SoftwareToneMapping),
+			"VulkanToneMapping":              settingsOverrideValue(snapshot.Overrides.VulkanToneMapping),
+			"Transcoding":                    settingsOverrideValue(snapshot.Overrides.Transcoding),
+			"TranscodingTempPath":            settingsOverrideValue(snapshot.Overrides.TranscodingTempPath),
+			"SoftwareToneMapOptions":         settingsOverrideValue(snapshot.Overrides.SoftwareToneMapOptions),
+			"CodecConfigurations":            settingsOverrideValue(snapshot.Overrides.CodecConfigurations),
+			"EnableThrottling":               settingsOverrideValue(snapshot.Overrides.EnableThrottling),
+			"GeneratedHLSWindows":            settingsOverrideValue(snapshot.Overrides.GeneratedHLSWindows),
+			"EnableVideoPlaybackTranscoding": settingsOverrideValue(snapshot.Overrides.EnableVideoPlaybackTranscoding),
+			"EnableAudioPlaybackTranscoding": settingsOverrideValue(snapshot.Overrides.EnableAudioPlaybackTranscoding),
+			"EnablePlaybackRemuxing":         settingsOverrideValue(snapshot.Overrides.EnablePlaybackRemuxing),
+			"ExtractionThreadCount":          settingsOverrideValue(snapshot.Overrides.ExtractionThreadCount),
+			"CodecProfileLimits":             settingsOverrideValue(snapshot.Overrides.CodecProfileLimits),
+			"SubtitleOptions":                settingsOverrideValue(snapshot.Overrides.SubtitleOptions),
 		},
 		"Effective": effective,
 		"Sources": map[string]any{
 			"Network":  map[string]any{"BindHost": bindSource, "HttpPort": portSource},
 			"Hardware": settingsSource(snapshot.Overrides.Hardware != nil), "Threads": settingsSource(snapshot.Overrides.Threads != nil),
 			"H264": settingsSource(snapshot.Overrides.H264 != nil), "HEVC": settingsSource(snapshot.Overrides.HEVC != nil),
-			"SoftwareToneMapping":       settingsSource(snapshot.Overrides.SoftwareToneMapping != nil),
-			"VulkanToneMapping":         settingsSource(snapshot.Overrides.VulkanToneMapping != nil),
-			"Transcoding":               settingsSource(snapshot.Overrides.Transcoding != nil),
-			"TranscodingTempPath":       settingsSource(snapshot.Overrides.TranscodingTempPath != nil),
-			"SoftwareToneMapOptions":    settingsSource(snapshot.Overrides.SoftwareToneMapOptions != nil),
-			"CodecConfigurations":       settingsSource(snapshot.Overrides.CodecConfigurations != nil),
-			"EnableThrottling":          settingsSource(snapshot.Overrides.EnableThrottling != nil),
-			"GeneratedHLSWindows":       settingsSource(snapshot.Overrides.GeneratedHLSWindows != nil),
-			"EnablePlaybackTranscoding": settingsSource(snapshot.Overrides.EnablePlaybackTranscoding != nil),
-			"EnablePlaybackRemuxing":    settingsSource(snapshot.Overrides.EnablePlaybackRemuxing != nil),
-			"ExtractionThreadCount":     settingsSource(snapshot.Overrides.ExtractionThreadCount != nil),
-			"CodecProfileLimits":        settingsSource(snapshot.Overrides.CodecProfileLimits != nil),
-			"SubtitleOptions":           settingsSource(snapshot.Overrides.SubtitleOptions != nil),
+			"SoftwareToneMapping":            settingsSource(snapshot.Overrides.SoftwareToneMapping != nil),
+			"VulkanToneMapping":              settingsSource(snapshot.Overrides.VulkanToneMapping != nil),
+			"Transcoding":                    settingsSource(snapshot.Overrides.Transcoding != nil),
+			"TranscodingTempPath":            settingsSource(snapshot.Overrides.TranscodingTempPath != nil),
+			"SoftwareToneMapOptions":         settingsSource(snapshot.Overrides.SoftwareToneMapOptions != nil),
+			"CodecConfigurations":            settingsSource(snapshot.Overrides.CodecConfigurations != nil),
+			"EnableThrottling":               settingsSource(snapshot.Overrides.EnableThrottling != nil),
+			"GeneratedHLSWindows":            settingsSource(snapshot.Overrides.GeneratedHLSWindows != nil),
+			"EnableVideoPlaybackTranscoding": settingsSource(snapshot.Overrides.EnableVideoPlaybackTranscoding != nil),
+			"EnableAudioPlaybackTranscoding": settingsSource(snapshot.Overrides.EnableAudioPlaybackTranscoding != nil),
+			"EnablePlaybackRemuxing":         settingsSource(snapshot.Overrides.EnablePlaybackRemuxing != nil),
+			"ExtractionThreadCount":          settingsSource(snapshot.Overrides.ExtractionThreadCount != nil),
+			"CodecProfileLimits":             settingsSource(snapshot.Overrides.CodecProfileLimits != nil),
+			"SubtitleOptions":                settingsSource(snapshot.Overrides.SubtitleOptions != nil),
 		},
 		"Effects": map[string]any{
 			"Network": "restart", "Hardware": "next_admission", "Threads": "next_admission",
 			"H264": "next_admission", "HEVC": "next_admission", "SoftwareToneMapping": "next_admission", "VulkanToneMapping": "next_admission",
 			"Transcoding": "next_admission", "TranscodingTempPath": "restart", "SoftwareToneMapOptions": "next_admission", "CodecConfigurations": "next_admission",
 			"CodecProfileLimits": "next_admission", "SubtitleOptions": "next_admission",
-			"EnablePlaybackTranscoding": "next_admission", "EnablePlaybackRemuxing": "next_admission",
+			"EnableVideoPlaybackTranscoding": "next_admission", "EnableAudioPlaybackTranscoding": "next_admission", "EnablePlaybackRemuxing": "next_admission",
 			"EnableThrottling": "next_hls_playback", "GeneratedHLSWindows": "next_hls_playback", "ExtractionThreadCount": "next_image_extraction",
 		},
 		"Applicability": map[string]any{
@@ -192,8 +196,9 @@ func settingsRuntimeDTO(snapshot settings.RuntimeSnapshot) map[string]any {
 			"Transcoding": "encoding_and_extraction", "TranscodingTempPath": "cache_root_after_restart",
 			"SoftwareToneMapOptions": "software_tone_mapping", "CodecConfigurations": "software_video_encoding",
 			"CodecProfileLimits": "new_video_encoding", "SubtitleOptions": "ass_text_negotiation",
-			"EnablePlaybackTranscoding": "playback_transcoding", "EnablePlaybackRemuxing": "playback_remuxing",
-			"EnableThrottling": "file_hls_video_encoding", "GeneratedHLSWindows": "file_hls_video_encoding", "ExtractionThreadCount": "image_extraction",
+			"EnableVideoPlaybackTranscoding": "video_playback_transcoding", "EnableAudioPlaybackTranscoding": "audio_playback_transcoding",
+			"EnablePlaybackRemuxing": "playback_remuxing",
+			"EnableThrottling":       "file_hls_video_encoding", "GeneratedHLSWindows": "file_hls_video_encoding", "ExtractionThreadCount": "image_extraction",
 		},
 	}
 }

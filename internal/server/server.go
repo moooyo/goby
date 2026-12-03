@@ -287,19 +287,21 @@ func (s *Server) initializeSettings(ctx context.Context) error {
 		execution = transcode.DefaultExecutionOptions(limits.Threads)
 	}
 	extractionThreads := limits.ResolvedExtractionThreadCount()
-	allowTranscoding := !limits.DisablePlaybackTranscoding
+	allowVideoTranscoding := !limits.DisableVideoPlaybackTranscoding
+	allowAudioTranscoding := !limits.DisableAudioPlaybackTranscoding
 	allowRemuxing := !limits.DisablePlaybackRemuxing
 	runtimeDefaults := settings.RuntimeOptions{
 		Network:  settings.NetworkValues{BindHost: binding.BindHost, HttpPort: binding.HttpPort},
 		Hardware: s.managedHardware.defaultSelection(), Execution: execution,
 		Transcoding: settings.DefaultTranscodingPolicy(), TranscodingTempPath: limits.CacheDirectory,
-		CodecProfileLimits:        limits.CodecProfileLimits,
-		SubtitleOptions:           &settings.RuntimeSubtitleOptions{AllowAssToText: !limits.DisableAssToText},
-		EnableThrottling:          limits.EnableThrottling,
-		GeneratedHLSWindows:       limits.GeneratedHLSWindows,
-		EnablePlaybackTranscoding: &allowTranscoding,
-		EnablePlaybackRemuxing:    &allowRemuxing,
-		ExtractionThreadCount:     &extractionThreads,
+		CodecProfileLimits:             limits.CodecProfileLimits,
+		SubtitleOptions:                &settings.RuntimeSubtitleOptions{AllowAssToText: !limits.DisableAssToText},
+		EnableThrottling:               limits.EnableThrottling,
+		GeneratedHLSWindows:            limits.GeneratedHLSWindows,
+		EnableVideoPlaybackTranscoding: &allowVideoTranscoding,
+		EnableAudioPlaybackTranscoding: &allowAudioTranscoding,
+		EnablePlaybackRemuxing:         &allowRemuxing,
+		ExtractionThreadCount:          &extractionThreads,
 		TranscodingTempPathExclusions: s.cfg.TranscodingTempPathExclusions(),
 		AuthorizedDeviceIDs:           s.managedHardware.authorizedDeviceIDs(),
 		AvailableDeviceIDs:            s.managedHardware.availableDeviceIDs(),

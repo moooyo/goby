@@ -127,6 +127,11 @@ type hlsSession struct {
 // HLS session IDs identify immutable output revisions, not credentials. Their
 // timelines and segment numbers span the complete source, independently of a
 // producer that starts later after a seek. Every HTTP use is authorized again.
+type hlsPlayKey struct {
+	authSessionID string
+	playSessionID string
+}
+
 type hlsRuntime struct {
 	server                   *Server
 	manager                  hlsJobs
@@ -138,6 +143,7 @@ type hlsRuntime struct {
 	sessions                 map[string]*hlsSession
 	byKey                    map[hlsKey]*hlsSession
 	byScope                  map[transcode.Scope]map[string]*hlsSession
+	byPlay                   map[hlsPlayKey]map[string]*hlsSession
 	startupNegotiations      atomic.Uint64
 	startupNegotiationFences map[transcode.Scope]*hlsStartupNegotiationFence // guarded by mu
 	closing                  bool
@@ -211,6 +217,7 @@ func newHLSRuntime(ctx context.Context, server *Server) (*hlsRuntime, error) {
 	lifetime, cancel := context.WithCancel(context.Background())
 	runtime = &hlsRuntime{server: server, manager: manager, ctx: lifetime, cancel: cancel, sessions: make(map[string]*hlsSession),
 		byKey: make(map[hlsKey]*hlsSession), byScope: make(map[transcode.Scope]map[string]*hlsSession),
+		byPlay: make(map[hlsPlayKey]map[string]*hlsSession),
 		done: make(chan struct{}), probes: make(chan struct{}, 2), slots: make(chan struct{}, 32),
 		keyframes: newHLSKeyframeCache(), windowSourceCache: newHLSGeneratedWindowSourceCache(),
 		windowSharedCache:       newHLSGeneratedWindowSharedCache(managerOptions.Root, managerOptions.MaxBytes, managerOptions.MinFreeBytes),
@@ -384,6 +391,14 @@ func (h *hlsRuntime) registerWithPlaybackOwner(principal identity.Principal, sou
 		h.byScope[key.scope] = make(map[string]*hlsSession)
 	}
 	h.byScope[key.scope][session.id] = session
+	if h.byPlay == nil {
+		h.byPlay = make(map[hlsPlayKey]map[string]*hlsSession)
+	}
+	playKey := hlsPlayKey{authSessionID: key.scope.AuthSessionID, playSessionID: key.scope.PlaySessionID}
+	if h.byPlay[playKey] == nil {
+		h.byPlay[playKey] = make(map[string]*hlsSession)
+	}
+	h.byPlay[playKey][session.id] = session
 	published = true
 	return session, true, nil
 }
@@ -452,6 +467,13 @@ func (h *hlsRuntime) retireLocked(session *hlsSession) {
 				delete(h.byScope, session.key.scope)
 			}
 		}
+		playKey := hlsPlayKey{authSessionID: session.key.scope.AuthSessionID, playSessionID: session.key.scope.PlaySessionID}
+		if registrations := h.byPlay[playKey]; registrations != nil {
+			delete(registrations, session.id)
+			if len(registrations) == 0 {
+				delete(h.byPlay, playKey)
+			}
+		}
 		if registration := session.key.registrationKey(); h.byKey[registration] == session {
 			delete(h.byKey, registration)
 		}
@@ -464,7 +486,11 @@ func (h *hlsRuntime) cancelMatching(authID, playID string) {
 	}
 	h.mu.Lock()
 	var matching []*hlsSession
-	for _, session := range h.sessions {
+	candidates := h.sessions
+	if playID != "" && h.byPlay != nil {
+		candidates = h.byPlay[hlsPlayKey{authSessionID: authID, playSessionID: playID}]
+	}
+	for _, session := range candidates {
 		if session.key.scope.AuthSessionID == authID && (playID == "" || session.key.scope.PlaySessionID == playID) {
 			matching = append(matching, session)
 		}
@@ -514,7 +540,11 @@ func (h *hlsRuntime) cancelFileHLSPlayback(authID, playID string) error {
 	}
 	h.mu.Lock()
 	var matching []*hlsSession
-	for _, session := range h.sessions {
+	candidates := h.sessions
+	if h.byPlay != nil {
+		candidates = h.byPlay[hlsPlayKey{authSessionID: authID, playSessionID: playID}]
+	}
+	for _, session := range candidates {
 		if session.key.scope.AuthSessionID == authID && session.key.scope.PlaySessionID == playID && correlatedFileHLSPlan(session.key.plan) {
 			matching = append(matching, session)
 		}
@@ -538,7 +568,11 @@ func (h *hlsRuntime) touchMatching(authID, playID string) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for _, session := range h.sessions {
+	candidates := h.sessions
+	if h.byPlay != nil {
+		candidates = h.byPlay[hlsPlayKey{authSessionID: authID, playSessionID: playID}]
+	}
+	for _, session := range candidates {
 		if session.key.scope.AuthSessionID == authID && session.key.scope.PlaySessionID == playID {
 			session.mu.Lock()
 			if !session.closed {
@@ -696,8 +730,8 @@ func hlsServerLimits(cfg config.TranscodingConfig) playback.ConversionLimits {
 		CodecProfileLimits:          cfg.CodecProfileLimits,
 		DisableAssToText:            cfg.DisableAssToText,
 		AllowRemux:                  cfg.Enabled && !cfg.DisablePlaybackRemuxing,
-		AllowAudioTranscode:         cfg.Enabled && !cfg.DisablePlaybackTranscoding,
-		AllowVideoTranscode:         cfg.Enabled && !cfg.DisablePlaybackTranscoding,
+		AllowAudioTranscode:         cfg.Enabled && !cfg.DisableAudioPlaybackTranscoding,
+		AllowVideoTranscode:         cfg.Enabled && !cfg.DisableVideoPlaybackTranscoding,
 	}
 }
 
@@ -720,9 +754,35 @@ func hlsApplicationTargetLimits(cfg config.TranscodingConfig, targetPolicy json.
 		return json.Unmarshal(raw, &value) == nil && value != nil && *value
 	}
 	limits.AllowRemux = enabled("EnablePlaybackRemuxing") && !cfg.DisablePlaybackRemuxing
-	limits.AllowAudioTranscode = enabled("EnableAudioPlaybackTranscoding") && !cfg.DisablePlaybackTranscoding
-	limits.AllowVideoTranscode = enabled("EnableVideoPlaybackTranscoding") && !cfg.DisablePlaybackTranscoding
+	limits.AllowAudioTranscode = enabled("EnableAudioPlaybackTranscoding") && !cfg.DisableAudioPlaybackTranscoding
+	limits.AllowVideoTranscode = enabled("EnableVideoPlaybackTranscoding") && !cfg.DisableVideoPlaybackTranscoding
 	return limits
+}
+
+// retireDisallowedPlans immediately retires registered HLS/progressive sessions
+// and cancels running/queued manager jobs whose plan is no longer permitted by
+// server-wide conversion switches, leaving still-allowed modes untouched.
+func (h *hlsRuntime) retireDisallowedPlans(limits playback.ConversionLimits) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	var matching []*hlsSession
+	for _, session := range h.sessions {
+		if !hlsPlanAllowed(session.key.plan, limits) {
+			matching = append(matching, session)
+		}
+	}
+	manager := h.manager
+	h.mu.Unlock()
+	for _, session := range matching {
+		h.retire(session)
+	}
+	if scoped, ok := manager.(interface{ CancelMatchingPlans(func(transcode.Plan) bool) }); ok {
+		scoped.CancelMatchingPlans(func(plan transcode.Plan) bool {
+			return !hlsPlanAllowed(plan, limits)
+		})
+	}
 }
 
 func hlsPlanAllowed(plan transcode.Plan, limits playback.ConversionLimits) bool {

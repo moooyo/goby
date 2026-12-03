@@ -953,6 +953,27 @@ func (s *Server) retireDynamicSession(session *dynamicStreamSession) {
 	}
 }
 
+func (s *Server) retireDisallowedDynamicSessions(limits playback.ConversionLimits) {
+	if s == nil || s.dynamicStreams == nil {
+		return
+	}
+	s.dynamicStreams.mu.Lock()
+	var matching []*dynamicStreamSession
+	for _, session := range s.dynamicStreams.sessions {
+		if !hlsPlanAllowed(session.key.plan, limits) {
+			matching = append(matching, session)
+			delete(s.dynamicStreams.sessions, session.id)
+			if s.dynamicStreams.byKey[session.key] == session {
+				delete(s.dynamicStreams.byKey, session.key)
+			}
+		}
+	}
+	s.dynamicStreams.mu.Unlock()
+	for _, session := range matching {
+		s.retireDynamicSession(session)
+	}
+}
+
 // A burn/profile change starts a new presentation. Previously retained output
 // remains readable with its original pixels and subtitle view until expiration.
 func (s *Server) stopDynamicProducer(session *dynamicStreamSession) {

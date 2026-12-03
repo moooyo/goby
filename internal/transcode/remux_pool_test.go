@@ -293,6 +293,65 @@ func TestManagerSplitRemuxPoolNotBlockedByDiagnosticReservation(t *testing.T) {
 	}
 }
 
+func TestManagerCancelMatchingPlansStopsOnlyDisallowedJobs(t *testing.T) {
+	started := make(chan string, 4)
+	release := make(chan struct{})
+	o := managerTestOptions(t, func(ctx context.Context, _ string, dir string, _ *os.File, plan Plan, _ int, progress func(Progress)) (RunResult, error) {
+		kind := "video"
+		if IsRemuxPlan(plan) {
+			kind = "remux"
+		}
+		started <- kind
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return RunResult{}, ctx.Err()
+		}
+		if err := publishManagerTestOutput(dir, 128); err != nil {
+			return RunResult{}, err
+		}
+		progress(Progress{OutputTicks: 3 * ticksPerSecond, Bytes: 128, Ended: true})
+		return RunResult{}, nil
+	})
+	o.MaxJobs, o.MaxUserJobs, o.MaxSessionJobs = 2, 2, 2
+	o.MaxRemuxJobs, o.MaxRemuxUserJobs, o.MaxRemuxSessionJobs = 2, 2, 2
+	m := newTestManager(t, o)
+
+	enc, err := m.Ensure(context.Background(), remuxPoolEncodeSpec("u1", "a1", "enc-stop"), managerTestInput(t))
+	if err != nil {
+		t.Fatalf("admit video encode: %v", err)
+	}
+	remux, err := m.Ensure(context.Background(), remuxPoolCopySpec("u2", "a2", "remux-keep"), managerTestInput(t))
+	if err != nil {
+		t.Fatalf("admit remux: %v", err)
+	}
+	for range 2 {
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("jobs did not start")
+		}
+	}
+
+	// Cancel only video-encoding plans; remux must continue unaffected.
+	m.CancelMatchingPlans(func(plan Plan) bool {
+		return plan.VideoCodec != "" && plan.VideoCodec != "copy"
+	})
+
+	encFinished := managerTestWaitFinished(t, m, enc.ID)
+	if encFinished.State != "cancelled" {
+		t.Fatalf("video encode state = %s, want cancelled", encFinished.State)
+	}
+	if snap, err := m.Snapshot(remux.Spec.Scope, remux.ID); err != nil || snap.State != "running" {
+		t.Fatalf("remux job was disturbed by video-only switch cancellation: state=%q err=%v", snap.State, err)
+	}
+	close(release)
+	if remuxFinished := managerTestWaitFinished(t, m, remux.ID); remuxFinished.State != "completed" {
+		t.Fatalf("remux state = %s, want completed", remuxFinished.State)
+	}
+}
+
+
 func TestNormalizeManagerOptionsRemuxPoolValidation(t *testing.T) {
 	base := func() Options {
 		return Options{

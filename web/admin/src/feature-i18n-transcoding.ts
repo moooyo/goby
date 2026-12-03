@@ -86,9 +86,12 @@ export const transcodingChinese: Record<string, string> = {
   "Select whether to allow ASS to plain text conversion.": "\u8bf7\u9009\u62e9\u662f\u5426\u5141\u8bb8 ASS \u8f6c\u7eaf\u6587\u672c\u3002",
   "Supply a complete profile limit group with H.264 baseline, main, or high and HEVC main or main10.": "\u8bf7\u63d0\u4f9b\u5b8c\u6574\u7684 Profile \u4e0a\u9650\u7ec4\uff1aH.264 \u9009\u62e9 baseline\u3001main \u6216 high\uff0cHEVC \u9009\u62e9 main \u6216 main10\u3002",
   "select H.264 baseline, main, or high and HEVC main or main10 as the supported profile ceilings": "\u8bf7\u9009\u62e9\u652f\u6301\u7684 Profile \u4e0a\u9650\uff1aH.264 \u4e3a baseline\u3001main \u6216 high\uff0cHEVC \u4e3a main \u6216 main10\u3002",
-  "Server playback transcoding": "\u670d\u52a1\u5668\u64ad\u653e\u8f6c\u7801",
-  "Allow video and audio transcoding": "\u5141\u8bb8\u89c6\u9891\u4e0e\u97f3\u9891\u8f6c\u7801",
-  "Turn off to disable video and audio transcoding server-wide. Direct play remains available, and container remuxing is controlled separately below.": "\u5173\u95ed\u540e\u5c06\u5728\u6574\u4e2a\u670d\u52a1\u5668\u7981\u6b62\u89c6\u9891\u548c\u97f3\u9891\u8f6c\u7801\u3002\u76f4\u63a5\u64ad\u653e\u4ecd\u7136\u53ef\u7528\uff0c\u5bb9\u5668\u91cd\u5c01\u88c5\uff08Remux\uff09\u7531\u4e0b\u65b9\u5f00\u5173\u5355\u72ec\u63a7\u5236\u3002",
+  "Video transcoding": "\u89c6\u9891\u8f6c\u7801",
+  "Allow video transcoding": "\u5141\u8bb8\u89c6\u9891\u8f6c\u7801",
+  "Turn off to disable video re-encoding server-wide and stop active video transcoding jobs immediately. Direct play, container remuxing, and audio-only transcoding remain available when enabled.": "\u5173\u95ed\u540e\u5c06\u5728\u6574\u4e2a\u670d\u52a1\u5668\u7981\u6b62\u89c6\u9891\u91cd\u7f16\u7801\uff0c\u5e76\u7acb\u5373\u505c\u6b62\u6b63\u5728\u8fd0\u884c\u7684\u89c6\u9891\u8f6c\u7801\u4efb\u52a1\u3002\u76f4\u63a5\u64ad\u653e\u3001\u5bb9\u5668\u91cd\u5c01\u88c5\u4e0e\u4ec5\u97f3\u9891\u8f6c\u7801\u5728\u5176\u5f00\u5173\u5f00\u542f\u65f6\u4ecd\u7136\u53ef\u7528\u3002",
+  "Audio transcoding": "\u97f3\u9891\u8f6c\u7801",
+  "Allow audio transcoding": "\u5141\u8bb8\u97f3\u9891\u8f6c\u7801",
+  "Turn off to disable audio re-encoding server-wide and stop active audio transcoding jobs immediately. Keeping this enabled while disabling video transcoding allows browser playback of AC3/DTS tracks with video stream copy.": "\u5173\u95ed\u540e\u5c06\u5728\u6574\u4e2a\u670d\u52a1\u5668\u7981\u6b62\u97f3\u9891\u91cd\u7f16\u7801\uff0c\u5e76\u7acb\u5373\u505c\u6b62\u6b63\u5728\u8fd0\u884c\u7684\u97f3\u9891\u8f6c\u7801\u4efb\u52a1\u3002\u5728\u7981\u6b62\u89c6\u9891\u8f6c\u7801\u65f6\u4fdd\u7559\u6b64\u5f00\u5173\uff0c\u53ef\u8ba9\u6d4f\u89c8\u5668\u901a\u8fc7\u89c6\u9891\u76f4\u51fa\u52a0\u97f3\u9891\u8f6c\u7801\u64ad\u653e AC3/DTS \u97f3\u8f68\u3002",
   "Container remuxing": "\u5bb9\u5668\u91cd\u5c01\u88c5\uff08Remux\uff09",
   "Allow container remuxing (stream copy)": "\u5141\u8bb8\u5bb9\u5668\u91cd\u5c01\u88c5\uff08\u76f4\u63a5\u590d\u5236\u6d41\uff09",
   "Allow repackaging compatible streams without re-encoding. Enabled by default so remuxing still works when transcoding is disabled.": "\u5141\u8bb8\u5728\u4e0d\u91cd\u65b0\u7f16\u7801\u7684\u60c5\u51b5\u4e0b\u5c06\u517c\u5bb9\u7684\u97f3\u89c6\u9891\u6d41\u91cd\u65b0\u5c01\u88c5\u3002\u9ed8\u8ba4\u4fdd\u7559\uff0c\u5373\u4f7f\u7981\u6b62\u8f6c\u7801\u65f6\u4ecd\u53ef\u4f7f\u7528 Remux\u3002",
@@ -106,6 +109,6 @@ export const transcodingChinese: Record<string, string> = {
   "Supply a boolean value.": "\u8bf7\u9009\u62e9\u542f\u7528\u6216\u505c\u7528\u3002",
   "Supply an integer JSON number between 0 and 16.": "\u8bf7\u8f93\u5165 0\u201316 \u7684\u6574\u6570\u3002",
   "use an integer image extraction thread setting between 0 and 16": "\u8bf7\u5c06\u56fe\u50cf\u63d0\u53d6\u7ebf\u7a0b\u504f\u597d\u8bbe\u7f6e\u4e3a 0\u201316 \u7684\u6574\u6570\u3002",
-  "Select between one and thirty supported settings to reset.": "\u8bf7\u9009\u62e9 1\u201330 \u9879\u652f\u6301\u7684\u8bbe\u7f6e\u6062\u590d\u9ed8\u8ba4\u503c\u3002",
-  "select between one and thirty settings to reset": "\u8bf7\u9009\u62e9 1\u201330 \u9879\u8bbe\u7f6e\u6062\u590d\u9ed8\u8ba4\u503c\u3002"
+  "Select between one and thirty-one supported settings to reset.": "\u8bf7\u9009\u62e9 1\u201331 \u9879\u652f\u6301\u7684\u8bbe\u7f6e\u6062\u590d\u9ed8\u8ba4\u503c\u3002",
+  "select between one and thirty-one settings to reset": "\u8bf7\u9009\u62e9 1\u201331 \u9879\u8bbe\u7f6e\u6062\u590d\u9ed8\u8ba4\u503c\u3002"
 };

@@ -88,9 +88,9 @@ func TestAdminRuntimeNativeSelectionResetAllowsAllSupportedGroups(t *testing.T) 
 		settings.FieldTranscodingMaxWidth, settings.FieldManagement, settings.FieldMetadata, settings.FieldSubtitles, settings.FieldTasks, settings.FieldSorting,
 		settings.FieldRuntime, settings.FieldNetwork, settings.FieldHardware, settings.FieldThreads, settings.FieldH264, settings.FieldHEVC,
 		settings.FieldSoftwareToneMapping, settings.FieldVulkanToneMapping, settings.FieldTranscoding, settings.FieldTranscodingTempPath,
-		settings.FieldSoftwareToneMapOptions, settings.FieldCodecConfigurations, settings.FieldEnableThrottling, settings.FieldGeneratedHLSWindows, settings.FieldEnablePlaybackTranscoding, settings.FieldEnablePlaybackRemuxing, settings.FieldExtractionThreadCount,
+		settings.FieldSoftwareToneMapOptions, settings.FieldCodecConfigurations, settings.FieldEnableThrottling, settings.FieldGeneratedHLSWindows, settings.FieldEnableVideoPlaybackTranscoding, settings.FieldEnableAudioPlaybackTranscoding, settings.FieldEnablePlaybackRemuxing, settings.FieldExtractionThreadCount,
 		settings.FieldCodecProfileLimits, settings.FieldRuntimeSubtitleOptions}
-	if len(fields) != 30 {
+	if len(fields) != 31 {
 		t.Fatal("the reset fixture is not the complete closed registry")
 	}
 	body, err := json.Marshal(map[string]any{"Revision": "9007199254740993", "Fields": fields})

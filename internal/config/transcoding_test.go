@@ -13,7 +13,8 @@ func transcodingConfigEnvironment(t *testing.T) {
 	t.Helper()
 	startupConfigEnvironment(t)
 	for _, name := range []string{
-		"GOBY_STARTUP_TIMEOUT", "GOBY_TRANSCODING_ENABLED", "GOBY_NATIVE_HLS_3S_PILOT", "GOBY_GENERATED_HLS_WINDOWS", "GOBY_TRANSCODE_CACHE",
+		"GOBY_STARTUP_TIMEOUT", "GOBY_TRANSCODING_ENABLED", "GOBY_NATIVE_HLS_3S_PILOT", "GOBY_GENERATED_HLS_WINDOWS",
+		"GOBY_ENABLE_VIDEO_PLAYBACK_TRANSCODING", "GOBY_ENABLE_AUDIO_PLAYBACK_TRANSCODING", "GOBY_ENABLE_PLAYBACK_REMUXING", "GOBY_TRANSCODE_CACHE",
 		"GOBY_TRANSCODE_THREADS", "GOBY_TRANSCODE_MAX_JOBS", "GOBY_TRANSCODE_MAX_USER_JOBS",
 		"GOBY_TRANSCODE_MAX_SESSION_JOBS", "GOBY_TRANSCODE_MAX_REMUX_JOBS", "GOBY_TRANSCODE_MAX_REMUX_USER_JOBS",
 		"GOBY_TRANSCODE_MAX_REMUX_SESSION_JOBS", "GOBY_TRANSCODE_MAX_QUEUE_JOBS", "GOBY_TRANSCODE_MAX_RETAINED_JOBS",
@@ -245,3 +246,22 @@ func TestTranscodingEnvironmentRemuxPoolSharedModeAndCappedDefaults(t *testing.T
 		t.Fatalf("expected capped remux defaults (2/2/2), got %+v", capped.Transcoding)
 	}
 }
+
+func TestTranscodingEnvironmentPlaybackConversionSwitches(t *testing.T) {
+	transcodingConfigEnvironment(t)
+	t.Setenv("GOBY_ENABLE_VIDEO_PLAYBACK_TRANSCODING", "false")
+	t.Setenv("GOBY_ENABLE_AUDIO_PLAYBACK_TRANSCODING", "true")
+	t.Setenv("GOBY_ENABLE_PLAYBACK_REMUXING", "false")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("load conversion switches: %v", err)
+	}
+	if !cfg.Transcoding.DisableVideoPlaybackTranscoding || cfg.Transcoding.DisableAudioPlaybackTranscoding || !cfg.Transcoding.DisablePlaybackRemuxing {
+		t.Fatalf("unexpected conversion switch state: %+v", cfg.Transcoding)
+	}
+	t.Setenv("GOBY_ENABLE_AUDIO_PLAYBACK_TRANSCODING", "not-a-bool")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "GOBY_ENABLE_AUDIO_PLAYBACK_TRANSCODING") {
+		t.Fatalf("expected boolean parse error, got %v", err)
+	}
+}
+

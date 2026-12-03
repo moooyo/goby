@@ -111,6 +111,7 @@ var publishedMigrations = [...]publishedMigration{
 	{85, "0085_task_event_library_scopes.sql", "414bd961273b5932dbdc62291754f6dbe470401c15fa84e9ffba8fb7286426a5"},
 	{86, "0086_managed_generated_hls_windows.sql", "09a5fd9754d481b1b4534b359bef13e82d1e4da02734d1571c8add306b9c6a5f"},
 	{87, "0087_managed_playback_transcoding_switches.sql", "b821ad91a6bb47f8f9cf2eeb47875399145781df49e826ebf497a08232441c3d"},
+	{88, "0088_managed_video_audio_transcoding_switches.sql", "e48beb96b067283886f50e071ed616c12741d45b01135de1f4761204bc585f45"},
 }
 
 func validatePublishedMigrations(available []migration) error {

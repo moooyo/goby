@@ -12,7 +12,7 @@ import (
 
 var adminRuntimeFields = []string{"Network", "Hardware", "Threads", "H264", "HEVC", "SoftwareToneMapping", "VulkanToneMapping",
 	"Transcoding", "TranscodingTempPath", "SoftwareToneMapOptions", "CodecConfigurations", "EnableThrottling", "GeneratedHLSWindows",
-	"EnablePlaybackTranscoding", "EnablePlaybackRemuxing", "ExtractionThreadCount", "CodecProfileLimits", "SubtitleOptions"}
+	"EnableVideoPlaybackTranscoding", "EnableAudioPlaybackTranscoding", "EnablePlaybackRemuxing", "ExtractionThreadCount", "CodecProfileLimits", "SubtitleOptions"}
 
 func adminSettingsNull(raw json.RawMessage) bool {
 	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
@@ -286,7 +286,8 @@ func decodeAdminRuntimeSettings(raw json.RawMessage, invalid map[string]string) 
 		{"VulkanToneMapping", &result.VulkanToneMapping},
 		{"EnableThrottling", &result.EnableThrottling},
 		{"GeneratedHLSWindows", &result.GeneratedHLSWindows},
-		{"EnablePlaybackTranscoding", &result.EnablePlaybackTranscoding},
+		{"EnableVideoPlaybackTranscoding", &result.EnableVideoPlaybackTranscoding},
+		{"EnableAudioPlaybackTranscoding", &result.EnableAudioPlaybackTranscoding},
 		{"EnablePlaybackRemuxing", &result.EnablePlaybackRemuxing},
 	} {
 		if raw, present := values[field.name]; present {
@@ -319,7 +320,8 @@ func adminRuntimeErrorField(field string) bool {
 		"Runtime.Transcoding.EnableSubtitleExtraction", "Runtime.Transcoding.EnableOnTheFlyAttachmentExtraction",
 		"Runtime.SoftwareToneMapOptions", "Runtime.SoftwareToneMapOptions.ToneMapSizeLimit", "Runtime.SoftwareToneMapOptions.SoftwareToneMapAlgorithm",
 		"Runtime.CodecConfigurations", "Runtime.CodecProfileLimits", "Runtime.SubtitleOptions", "Runtime.SubtitleOptions.AllowAssToText",
-		"Runtime.EnableThrottling", "Runtime.GeneratedHLSWindows", "Runtime.EnablePlaybackTranscoding", "Runtime.EnablePlaybackRemuxing", "Runtime.ExtractionThreadCount":
+		"Runtime.EnableThrottling", "Runtime.GeneratedHLSWindows",
+		"Runtime.EnableVideoPlaybackTranscoding", "Runtime.EnableAudioPlaybackTranscoding", "Runtime.EnablePlaybackRemuxing", "Runtime.ExtractionThreadCount":
 		return true
 	default:
 		return false

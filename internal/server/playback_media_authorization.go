@@ -6,6 +6,8 @@ import (
 
 	"github.com/moooyo/goby/internal/config"
 	"github.com/moooyo/goby/internal/library"
+	"github.com/moooyo/goby/internal/playback"
+	"github.com/moooyo/goby/internal/settings"
 	"github.com/moooyo/goby/internal/transcode"
 )
 
@@ -14,6 +16,24 @@ import (
 // cancelling sibling direct-play or still-enabled remux streams under the same
 // PlaySessionId.
 var errHLSConversionModeDisabled = fmt.Errorf("%w: playback conversion mode disabled by server settings", library.ErrForbidden)
+
+// enforcePlaybackConversionSwitches immediately stops active conversion
+// sessions and FFmpeg jobs whose mode is disabled in the committed runtime
+// settings, without disturbing direct play or still-enabled conversion modes.
+func (s *Server) enforcePlaybackConversionSwitches(runtime settings.RuntimeSnapshot) {
+	limits := playback.ConversionLimits{
+		AllowVideoTranscode: s.cfg.Transcoding.Enabled && runtime.EnableVideoPlaybackTranscoding,
+		AllowAudioTranscode: s.cfg.Transcoding.Enabled && runtime.EnableAudioPlaybackTranscoding,
+		AllowRemux:          s.cfg.Transcoding.Enabled && runtime.EnablePlaybackRemuxing,
+	}
+	if limits.AllowVideoTranscode && limits.AllowAudioTranscode && limits.AllowRemux {
+		return
+	}
+	if s.hls != nil {
+		s.hls.retireDisallowedPlans(limits)
+	}
+	s.retireDisallowedDynamicSessions(limits)
+}
 
 // Delivery policy is checked after the authority transaction commits and before
 // source I/O. Policy retirement may reenter HLS or the manager, so these checks
@@ -43,9 +63,10 @@ func (s *Server) validateHLSPlaybackAuthorization(current library.PlaybackMediaA
 	// revalidation checks conversion support without negotiating a new plan.
 	snapshot := s.currentSettingsSnapshot()
 	if !hlsPlanAllowed(plan, hlsPrincipalLimits(config.TranscodingConfig{
-		Enabled:                    s.cfg.Transcoding.Enabled,
-		DisablePlaybackTranscoding: !snapshot.EnablePlaybackTranscoding,
-		DisablePlaybackRemuxing:    !snapshot.EnablePlaybackRemuxing,
+		Enabled:                         s.cfg.Transcoding.Enabled,
+		DisableVideoPlaybackTranscoding: !snapshot.EnableVideoPlaybackTranscoding,
+		DisableAudioPlaybackTranscoding: !snapshot.EnableAudioPlaybackTranscoding,
+		DisablePlaybackRemuxing:         !snapshot.EnablePlaybackRemuxing,
 	}, fresh)) {
 		// Distinguish a server-wide switch denial from a per-user/account
 		// permission revocation so sibling streams remain unaffected.

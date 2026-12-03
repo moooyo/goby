@@ -54,81 +54,85 @@ func DefaultRuntimeSubtitleOptions() RuntimeSubtitleOptions {
 }
 
 type RuntimeValues struct {
-	Network                   NetworkValues
-	Hardware                  HardwareSelection
-	Execution                 transcode.ExecutionOptions
-	Transcoding               TranscodingPolicy
-	TranscodingTempPath       string
-	CodecConfigurations       transcode.CodecConfigurations
-	EnableThrottling          bool
-	GeneratedHLSWindows       bool
-	EnablePlaybackTranscoding bool
-	EnablePlaybackRemuxing    bool
-	ExtractionThreadCount     int
-	CodecProfileLimits        transcode.CodecProfileLimits
-	SubtitleOptions           RuntimeSubtitleOptions
+	Network                        NetworkValues
+	Hardware                       HardwareSelection
+	Execution                      transcode.ExecutionOptions
+	Transcoding                    TranscodingPolicy
+	TranscodingTempPath            string
+	CodecConfigurations            transcode.CodecConfigurations
+	EnableThrottling               bool
+	GeneratedHLSWindows            bool
+	EnableVideoPlaybackTranscoding bool
+	EnableAudioPlaybackTranscoding bool
+	EnablePlaybackRemuxing         bool
+	ExtractionThreadCount          int
+	CodecProfileLimits             transcode.CodecProfileLimits
+	SubtitleOptions                RuntimeSubtitleOptions
 }
 
 // RuntimeOptions is frozen at construction. The caller builds the authorized
 // inventory; missing persisted devices remain visible but unavailable.
 type RuntimeOptions struct {
-	Network                       NetworkValues
-	Hardware                      HardwareSelection
-	Execution                     transcode.ExecutionOptions
-	Transcoding                   TranscodingPolicy
-	TranscodingTempPath           string
-	TranscodingTempPathExclusions []string
-	CodecConfigurations           transcode.CodecConfigurations
-	EnableThrottling              bool
-	GeneratedHLSWindows           bool
-	EnablePlaybackTranscoding     *bool
-	EnablePlaybackRemuxing        *bool
-	ExtractionThreadCount         *int
-	CodecProfileLimits            transcode.CodecProfileLimits
-	SubtitleOptions               *RuntimeSubtitleOptions
-	AuthorizedDeviceIDs           []string
-	AvailableDeviceIDs            []string
-	LegacyHardwareDefault         bool
+	Network                        NetworkValues
+	Hardware                       HardwareSelection
+	Execution                      transcode.ExecutionOptions
+	Transcoding                    TranscodingPolicy
+	TranscodingTempPath            string
+	TranscodingTempPathExclusions  []string
+	CodecConfigurations            transcode.CodecConfigurations
+	EnableThrottling               bool
+	GeneratedHLSWindows            bool
+	EnableVideoPlaybackTranscoding *bool
+	EnableAudioPlaybackTranscoding *bool
+	EnablePlaybackRemuxing         *bool
+	ExtractionThreadCount          *int
+	CodecProfileLimits             transcode.CodecProfileLimits
+	SubtitleOptions                *RuntimeSubtitleOptions
+	AuthorizedDeviceIDs            []string
+	AvailableDeviceIDs             []string
+	LegacyHardwareDefault          bool
 }
 
 type RuntimeOverrides struct {
-	Network                   *NetworkOverrides
-	Hardware                  *HardwareSelection
-	Threads                   *int
-	H264                      *transcode.CPUQuality
-	HEVC                      *transcode.CPUQuality
-	SoftwareToneMapping       *bool
-	VulkanToneMapping         *bool
-	Transcoding               *TranscodingPolicy
-	TranscodingTempPath       *string
-	SoftwareToneMapOptions    *transcode.SoftwareToneMapOptions
-	CodecConfigurations       *transcode.CodecConfigurations
-	EnableThrottling          *bool
-	GeneratedHLSWindows       *bool
-	EnablePlaybackTranscoding *bool
-	EnablePlaybackRemuxing    *bool
-	ExtractionThreadCount     *int
-	CodecProfileLimits        *transcode.CodecProfileLimits
-	SubtitleOptions           *RuntimeSubtitleOptions
+	Network                        *NetworkOverrides
+	Hardware                       *HardwareSelection
+	Threads                        *int
+	H264                           *transcode.CPUQuality
+	HEVC                           *transcode.CPUQuality
+	SoftwareToneMapping            *bool
+	VulkanToneMapping              *bool
+	Transcoding                    *TranscodingPolicy
+	TranscodingTempPath            *string
+	SoftwareToneMapOptions         *transcode.SoftwareToneMapOptions
+	CodecConfigurations            *transcode.CodecConfigurations
+	EnableThrottling               *bool
+	GeneratedHLSWindows            *bool
+	EnableVideoPlaybackTranscoding *bool
+	EnableAudioPlaybackTranscoding *bool
+	EnablePlaybackRemuxing         *bool
+	ExtractionThreadCount          *int
+	CodecProfileLimits             *transcode.CodecProfileLimits
+	SubtitleOptions                *RuntimeSubtitleOptions
 }
 
 type RuntimeSnapshot struct {
-	Defaults                   RuntimeValues
-	Overrides                  RuntimeOverrides
-	DesiredNetwork             NetworkValues
-	Hardware                   HardwareSelection
-	HardwareAvailable          bool
-	Execution                  transcode.ExecutionOptions
-	Transcoding                TranscodingPolicy
-	DesiredTranscodingTempPath string
-	CodecConfigurations        transcode.CodecConfigurations
-	EnableThrottling           bool
-	GeneratedHLSWindows        bool
-	EnablePlaybackTranscoding  bool
-	EnablePlaybackRemuxing     bool
-	ExtractionThreadCount      int
-	CodecProfileLimits         transcode.CodecProfileLimits
-	SubtitleOptions            RuntimeSubtitleOptions
+	Defaults                       RuntimeValues
+	Overrides                      RuntimeOverrides
+	DesiredNetwork                 NetworkValues
+	Hardware                       HardwareSelection
+	HardwareAvailable              bool
+	Execution                      transcode.ExecutionOptions
+	Transcoding                    TranscodingPolicy
+	DesiredTranscodingTempPath     string
+	CodecConfigurations            transcode.CodecConfigurations
+	EnableThrottling               bool
+	GeneratedHLSWindows            bool
+	EnableVideoPlaybackTranscoding bool
+	EnableAudioPlaybackTranscoding bool
+	EnablePlaybackRemuxing         bool
+	ExtractionThreadCount          int
+	CodecProfileLimits             transcode.CodecProfileLimits
+	SubtitleOptions                RuntimeSubtitleOptions
 }
 
 // Change preserves absent versus explicit null. An absent change keeps the
@@ -139,60 +143,64 @@ type Change[T any] struct {
 }
 
 type RuntimeUpdate struct {
-	Network                   Change[NetworkOverrides]
-	Hardware                  Change[HardwareSelection]
-	Threads                   Change[int]
-	H264                      Change[transcode.CPUQuality]
-	HEVC                      Change[transcode.CPUQuality]
-	SoftwareToneMapping       Change[bool]
-	VulkanToneMapping         Change[bool]
-	Transcoding               Change[TranscodingPolicy]
-	TranscodingTempPath       Change[string]
-	SoftwareToneMapOptions    Change[transcode.SoftwareToneMapOptions]
-	CodecConfigurations       Change[transcode.CodecConfigurations]
-	EnableThrottling          Change[bool]
-	GeneratedHLSWindows       Change[bool]
-	EnablePlaybackTranscoding Change[bool]
-	EnablePlaybackRemuxing    Change[bool]
-	ExtractionThreadCount     Change[int]
-	CodecProfileLimits        Change[transcode.CodecProfileLimits]
-	SubtitleOptions           Change[RuntimeSubtitleOptions]
+	Network                        Change[NetworkOverrides]
+	Hardware                       Change[HardwareSelection]
+	Threads                        Change[int]
+	H264                           Change[transcode.CPUQuality]
+	HEVC                           Change[transcode.CPUQuality]
+	SoftwareToneMapping            Change[bool]
+	VulkanToneMapping              Change[bool]
+	Transcoding                    Change[TranscodingPolicy]
+	TranscodingTempPath            Change[string]
+	SoftwareToneMapOptions         Change[transcode.SoftwareToneMapOptions]
+	CodecConfigurations            Change[transcode.CodecConfigurations]
+	EnableThrottling               Change[bool]
+	GeneratedHLSWindows            Change[bool]
+	EnableVideoPlaybackTranscoding Change[bool]
+	EnableAudioPlaybackTranscoding Change[bool]
+	EnablePlaybackRemuxing         Change[bool]
+	ExtractionThreadCount          Change[int]
+	CodecProfileLimits             Change[transcode.CodecProfileLimits]
+	SubtitleOptions                Change[RuntimeSubtitleOptions]
 }
 
 const (
-	FieldRuntime                   Field = "Runtime"
-	FieldNetwork                   Field = "Runtime.Network"
-	FieldHardware                  Field = "Runtime.Hardware"
-	FieldThreads                   Field = "Runtime.Threads"
-	FieldH264                      Field = "Runtime.H264"
-	FieldHEVC                      Field = "Runtime.HEVC"
-	FieldSoftwareToneMapping       Field = "Runtime.SoftwareToneMapping"
-	FieldVulkanToneMapping         Field = "Runtime.VulkanToneMapping"
-	FieldTranscoding               Field = "Runtime.Transcoding"
-	FieldTranscodingTempPath       Field = "Runtime.TranscodingTempPath"
-	FieldSoftwareToneMapOptions    Field = "Runtime.SoftwareToneMapOptions"
-	FieldCodecConfigurations       Field = "Runtime.CodecConfigurations"
-	FieldEnableThrottling          Field = "Runtime.EnableThrottling"
-	FieldGeneratedHLSWindows       Field = "Runtime.GeneratedHLSWindows"
-	FieldEnablePlaybackTranscoding Field = "Runtime.EnablePlaybackTranscoding"
-	FieldEnablePlaybackRemuxing    Field = "Runtime.EnablePlaybackRemuxing"
-	FieldExtractionThreadCount     Field = "Runtime.ExtractionThreadCount"
-	FieldCodecProfileLimits        Field = "Runtime.CodecProfileLimits"
-	FieldRuntimeSubtitleOptions    Field = "Runtime.SubtitleOptions"
+	FieldRuntime                        Field = "Runtime"
+	FieldNetwork                        Field = "Runtime.Network"
+	FieldHardware                       Field = "Runtime.Hardware"
+	FieldThreads                        Field = "Runtime.Threads"
+	FieldH264                           Field = "Runtime.H264"
+	FieldHEVC                           Field = "Runtime.HEVC"
+	FieldSoftwareToneMapping            Field = "Runtime.SoftwareToneMapping"
+	FieldVulkanToneMapping              Field = "Runtime.VulkanToneMapping"
+	FieldTranscoding                    Field = "Runtime.Transcoding"
+	FieldTranscodingTempPath            Field = "Runtime.TranscodingTempPath"
+	FieldSoftwareToneMapOptions         Field = "Runtime.SoftwareToneMapOptions"
+	FieldCodecConfigurations            Field = "Runtime.CodecConfigurations"
+	FieldEnableThrottling               Field = "Runtime.EnableThrottling"
+	FieldGeneratedHLSWindows            Field = "Runtime.GeneratedHLSWindows"
+	FieldEnableVideoPlaybackTranscoding Field = "Runtime.EnableVideoPlaybackTranscoding"
+	FieldEnableAudioPlaybackTranscoding Field = "Runtime.EnableAudioPlaybackTranscoding"
+	FieldEnablePlaybackRemuxing         Field = "Runtime.EnablePlaybackRemuxing"
+	FieldExtractionThreadCount          Field = "Runtime.ExtractionThreadCount"
+	FieldCodecProfileLimits             Field = "Runtime.CodecProfileLimits"
+	FieldRuntimeSubtitleOptions         Field = "Runtime.SubtitleOptions"
 )
 
 func DefaultRuntimeOptions() RuntimeOptions {
 	extractionThreads := 1
-	allowTranscoding := true
+	allowVideoTranscoding := true
+	allowAudioTranscoding := true
 	allowRemuxing := true
 	return RuntimeOptions{Network: NetworkValues{HttpPort: 8096},
 		Hardware:  HardwareSelection{Decode: "software", Encode: "software"},
 		Execution: transcode.DefaultExecutionOptions(2), Transcoding: DefaultTranscodingPolicy(),
-		CodecConfigurations:       transcode.DefaultCodecConfigurations(),
-		EnablePlaybackTranscoding: &allowTranscoding,
-		EnablePlaybackRemuxing:    &allowRemuxing,
-		ExtractionThreadCount:     &extractionThreads,
-		CodecProfileLimits:        transcode.DefaultCodecProfileLimits(), SubtitleOptions: &RuntimeSubtitleOptions{AllowAssToText: true}}
+		CodecConfigurations:            transcode.DefaultCodecConfigurations(),
+		EnableVideoPlaybackTranscoding: &allowVideoTranscoding,
+		EnableAudioPlaybackTranscoding: &allowAudioTranscoding,
+		EnablePlaybackRemuxing:         &allowRemuxing,
+		ExtractionThreadCount:          &extractionThreads,
+		CodecProfileLimits:             transcode.DefaultCodecProfileLimits(), SubtitleOptions: &RuntimeSubtitleOptions{AllowAssToText: true}}
 }
 
 // ResetRuntimeUpdate explicitly clears every managed runtime override.
@@ -202,15 +210,16 @@ func ResetRuntimeUpdate() RuntimeUpdate {
 		Threads: Change[int]{Present: true}, H264: Change[transcode.CPUQuality]{Present: true}, HEVC: Change[transcode.CPUQuality]{Present: true},
 		SoftwareToneMapping: Change[bool]{Present: true}, VulkanToneMapping: Change[bool]{Present: true},
 		Transcoding: Change[TranscodingPolicy]{Present: true}, TranscodingTempPath: Change[string]{Present: true},
-		SoftwareToneMapOptions:    Change[transcode.SoftwareToneMapOptions]{Present: true},
-		CodecConfigurations:       Change[transcode.CodecConfigurations]{Present: true},
-		EnableThrottling:          Change[bool]{Present: true},
-		GeneratedHLSWindows:       Change[bool]{Present: true},
-		EnablePlaybackTranscoding: Change[bool]{Present: true},
-		EnablePlaybackRemuxing:    Change[bool]{Present: true},
-		ExtractionThreadCount:     Change[int]{Present: true},
-		CodecProfileLimits:        Change[transcode.CodecProfileLimits]{Present: true},
-		SubtitleOptions:           Change[RuntimeSubtitleOptions]{Present: true},
+		SoftwareToneMapOptions:         Change[transcode.SoftwareToneMapOptions]{Present: true},
+		CodecConfigurations:            Change[transcode.CodecConfigurations]{Present: true},
+		EnableThrottling:               Change[bool]{Present: true},
+		GeneratedHLSWindows:            Change[bool]{Present: true},
+		EnableVideoPlaybackTranscoding: Change[bool]{Present: true},
+		EnableAudioPlaybackTranscoding: Change[bool]{Present: true},
+		EnablePlaybackRemuxing:         Change[bool]{Present: true},
+		ExtractionThreadCount:          Change[int]{Present: true},
+		CodecProfileLimits:             Change[transcode.CodecProfileLimits]{Present: true},
+		SubtitleOptions:                Change[RuntimeSubtitleOptions]{Present: true},
 	}
 }
 
@@ -235,7 +244,8 @@ func cloneRuntimeOverrides(value RuntimeOverrides) RuntimeOverrides {
 	value.CodecConfigurations = clonePointer(value.CodecConfigurations)
 	value.EnableThrottling = clonePointer(value.EnableThrottling)
 	value.GeneratedHLSWindows = clonePointer(value.GeneratedHLSWindows)
-	value.EnablePlaybackTranscoding = clonePointer(value.EnablePlaybackTranscoding)
+	value.EnableVideoPlaybackTranscoding = clonePointer(value.EnableVideoPlaybackTranscoding)
+	value.EnableAudioPlaybackTranscoding = clonePointer(value.EnableAudioPlaybackTranscoding)
 	value.EnablePlaybackRemuxing = clonePointer(value.EnablePlaybackRemuxing)
 	value.ExtractionThreadCount = clonePointer(value.ExtractionThreadCount)
 	value.CodecProfileLimits = clonePointer(value.CodecProfileLimits)
@@ -262,7 +272,8 @@ func cloneRuntimeUpdate(value RuntimeUpdate) RuntimeUpdate {
 	value.CodecConfigurations.Value = clonePointer(value.CodecConfigurations.Value)
 	value.EnableThrottling.Value = clonePointer(value.EnableThrottling.Value)
 	value.GeneratedHLSWindows.Value = clonePointer(value.GeneratedHLSWindows.Value)
-	value.EnablePlaybackTranscoding.Value = clonePointer(value.EnablePlaybackTranscoding.Value)
+	value.EnableVideoPlaybackTranscoding.Value = clonePointer(value.EnableVideoPlaybackTranscoding.Value)
+	value.EnableAudioPlaybackTranscoding.Value = clonePointer(value.EnableAudioPlaybackTranscoding.Value)
 	value.EnablePlaybackRemuxing.Value = clonePointer(value.EnablePlaybackRemuxing.Value)
 	value.ExtractionThreadCount.Value = clonePointer(value.ExtractionThreadCount.Value)
 	value.CodecProfileLimits.Value = clonePointer(value.CodecProfileLimits.Value)
@@ -279,7 +290,9 @@ func equalRuntimeOverrides(first, second RuntimeOverrides) bool {
 		equalPointer(first.Transcoding, second.Transcoding) && equalPointer(first.TranscodingTempPath, second.TranscodingTempPath) &&
 		equalPointer(first.SoftwareToneMapOptions, second.SoftwareToneMapOptions) && equalPointer(first.CodecConfigurations, second.CodecConfigurations) &&
 		equalPointer(first.EnableThrottling, second.EnableThrottling) && equalPointer(first.GeneratedHLSWindows, second.GeneratedHLSWindows) &&
-		equalPointer(first.EnablePlaybackTranscoding, second.EnablePlaybackTranscoding) && equalPointer(first.EnablePlaybackRemuxing, second.EnablePlaybackRemuxing) &&
+		equalPointer(first.EnableVideoPlaybackTranscoding, second.EnableVideoPlaybackTranscoding) &&
+		equalPointer(first.EnableAudioPlaybackTranscoding, second.EnableAudioPlaybackTranscoding) &&
+		equalPointer(first.EnablePlaybackRemuxing, second.EnablePlaybackRemuxing) &&
 		equalPointer(first.ExtractionThreadCount, second.ExtractionThreadCount) &&
 		equalPointer(first.CodecProfileLimits, second.CodecProfileLimits) && equalPointer(first.SubtitleOptions, second.SubtitleOptions)
 }
@@ -307,7 +320,8 @@ func applyRuntimeUpdate(previous RuntimeOverrides, change RuntimeUpdate) Runtime
 	applyChange(&next.CodecConfigurations, change.CodecConfigurations)
 	applyChange(&next.EnableThrottling, change.EnableThrottling)
 	applyChange(&next.GeneratedHLSWindows, change.GeneratedHLSWindows)
-	applyChange(&next.EnablePlaybackTranscoding, change.EnablePlaybackTranscoding)
+	applyChange(&next.EnableVideoPlaybackTranscoding, change.EnableVideoPlaybackTranscoding)
+	applyChange(&next.EnableAudioPlaybackTranscoding, change.EnableAudioPlaybackTranscoding)
 	applyChange(&next.EnablePlaybackRemuxing, change.EnablePlaybackRemuxing)
 	applyChange(&next.ExtractionThreadCount, change.ExtractionThreadCount)
 	applyChange(&next.CodecProfileLimits, change.CodecProfileLimits)
@@ -356,8 +370,10 @@ func clearRuntimeFields(value RuntimeOverrides, fields []Field) RuntimeOverrides
 			value.EnableThrottling = nil
 		case FieldGeneratedHLSWindows:
 			value.GeneratedHLSWindows = nil
-		case FieldEnablePlaybackTranscoding:
-			value.EnablePlaybackTranscoding = nil
+		case FieldEnableVideoPlaybackTranscoding:
+			value.EnableVideoPlaybackTranscoding = nil
+		case FieldEnableAudioPlaybackTranscoding:
+			value.EnableAudioPlaybackTranscoding = nil
 		case FieldEnablePlaybackRemuxing:
 			value.EnablePlaybackRemuxing = nil
 		case FieldExtractionThreadCount:

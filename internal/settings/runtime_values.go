@@ -130,7 +130,9 @@ func ValidateRuntimeUpdate(value RuntimeUpdate) error {
 		!value.SoftwareToneMapOptions.Present && value.SoftwareToneMapOptions.Value != nil ||
 		!value.CodecConfigurations.Present && value.CodecConfigurations.Value != nil ||
 		!value.EnableThrottling.Present && value.EnableThrottling.Value != nil || !value.GeneratedHLSWindows.Present && value.GeneratedHLSWindows.Value != nil ||
-		!value.EnablePlaybackTranscoding.Present && value.EnablePlaybackTranscoding.Value != nil || !value.EnablePlaybackRemuxing.Present && value.EnablePlaybackRemuxing.Value != nil ||
+		!value.EnableVideoPlaybackTranscoding.Present && value.EnableVideoPlaybackTranscoding.Value != nil ||
+		!value.EnableAudioPlaybackTranscoding.Present && value.EnableAudioPlaybackTranscoding.Value != nil ||
+		!value.EnablePlaybackRemuxing.Present && value.EnablePlaybackRemuxing.Value != nil ||
 		!value.ExtractionThreadCount.Present && value.ExtractionThreadCount.Value != nil ||
 		!value.CodecProfileLimits.Present && value.CodecProfileLimits.Value != nil || !value.SubtitleOptions.Present && value.SubtitleOptions.Value != nil {
 		return runtimeInvalid("Input", "a value requires its explicit presence marker")
@@ -176,9 +178,13 @@ func prepareRuntimeOptions(options []RuntimeOptions) (RuntimeValues, map[string]
 	if value.SubtitleOptions != nil {
 		subtitles = *value.SubtitleOptions
 	}
-	allowTranscoding := true
-	if value.EnablePlaybackTranscoding != nil {
-		allowTranscoding = *value.EnablePlaybackTranscoding
+	allowVideoTranscoding := true
+	if value.EnableVideoPlaybackTranscoding != nil {
+		allowVideoTranscoding = *value.EnableVideoPlaybackTranscoding
+	}
+	allowAudioTranscoding := true
+	if value.EnableAudioPlaybackTranscoding != nil {
+		allowAudioTranscoding = *value.EnableAudioPlaybackTranscoding
 	}
 	allowRemuxing := true
 	if value.EnablePlaybackRemuxing != nil {
@@ -230,8 +236,10 @@ func prepareRuntimeOptions(options []RuntimeOptions) (RuntimeValues, map[string]
 		Transcoding: value.Transcoding, TranscodingTempPath: value.TranscodingTempPath,
 		CodecConfigurations: value.CodecConfigurations, CodecProfileLimits: value.CodecProfileLimits,
 		SubtitleOptions: subtitles, EnableThrottling: value.EnableThrottling,
-		GeneratedHLSWindows: value.GeneratedHLSWindows, EnablePlaybackTranscoding: allowTranscoding,
-		EnablePlaybackRemuxing: allowRemuxing, ExtractionThreadCount: extractionThreads}, authorized, available, value.LegacyHardwareDefault, nil
+		GeneratedHLSWindows:            value.GeneratedHLSWindows,
+		EnableVideoPlaybackTranscoding: allowVideoTranscoding,
+		EnableAudioPlaybackTranscoding: allowAudioTranscoding,
+		EnablePlaybackRemuxing:         allowRemuxing, ExtractionThreadCount: extractionThreads}, authorized, available, value.LegacyHardwareDefault, nil
 }
 
 func (s *Store) runtimeSnapshot(overrides RuntimeOverrides) RuntimeSnapshot {
@@ -240,8 +248,10 @@ func (s *Store) runtimeSnapshot(overrides RuntimeOverrides) RuntimeSnapshot {
 		Transcoding: s.runtimeDefaults.Transcoding, DesiredTranscodingTempPath: s.runtimeDefaults.TranscodingTempPath,
 		CodecConfigurations: s.runtimeDefaults.CodecConfigurations, CodecProfileLimits: s.runtimeDefaults.CodecProfileLimits,
 		SubtitleOptions: s.runtimeDefaults.SubtitleOptions, EnableThrottling: s.runtimeDefaults.EnableThrottling,
-		GeneratedHLSWindows: s.runtimeDefaults.GeneratedHLSWindows, EnablePlaybackTranscoding: s.runtimeDefaults.EnablePlaybackTranscoding,
-		EnablePlaybackRemuxing: s.runtimeDefaults.EnablePlaybackRemuxing, ExtractionThreadCount: s.runtimeDefaults.ExtractionThreadCount}
+		GeneratedHLSWindows:            s.runtimeDefaults.GeneratedHLSWindows,
+		EnableVideoPlaybackTranscoding: s.runtimeDefaults.EnableVideoPlaybackTranscoding,
+		EnableAudioPlaybackTranscoding: s.runtimeDefaults.EnableAudioPlaybackTranscoding,
+		EnablePlaybackRemuxing:         s.runtimeDefaults.EnablePlaybackRemuxing, ExtractionThreadCount: s.runtimeDefaults.ExtractionThreadCount}
 	if value.Transcoding == (TranscodingPolicy{}) {
 		value.Transcoding = DefaultTranscodingPolicy()
 	}
@@ -299,8 +309,11 @@ func (s *Store) runtimeSnapshot(overrides RuntimeOverrides) RuntimeSnapshot {
 	if overrides.GeneratedHLSWindows != nil {
 		value.GeneratedHLSWindows = *overrides.GeneratedHLSWindows
 	}
-	if overrides.EnablePlaybackTranscoding != nil {
-		value.EnablePlaybackTranscoding = *overrides.EnablePlaybackTranscoding
+	if overrides.EnableVideoPlaybackTranscoding != nil {
+		value.EnableVideoPlaybackTranscoding = *overrides.EnableVideoPlaybackTranscoding
+	}
+	if overrides.EnableAudioPlaybackTranscoding != nil {
+		value.EnableAudioPlaybackTranscoding = *overrides.EnableAudioPlaybackTranscoding
 	}
 	if overrides.EnablePlaybackRemuxing != nil {
 		value.EnablePlaybackRemuxing = *overrides.EnablePlaybackRemuxing
@@ -413,8 +426,12 @@ func decodeStoredRuntime(data []byte) (RuntimeOverrides, error) {
 				fields = append(fields, "GeneratedHLSWindows")
 				values, err = exactRuntimeObject(data, fields...)
 				if err != nil {
-					fields = append(fields, "EnablePlaybackTranscoding", "EnablePlaybackRemuxing")
-					values, err = exactRuntimeObject(data, fields...)
+					legacySwitchFields := append(append([]string(nil), fields...), "EnablePlaybackTranscoding", "EnablePlaybackRemuxing")
+					values, err = exactRuntimeObject(data, legacySwitchFields...)
+					if err != nil {
+						fields = append(fields, "EnableVideoPlaybackTranscoding", "EnableAudioPlaybackTranscoding", "EnablePlaybackRemuxing")
+						values, err = exactRuntimeObject(data, fields...)
+					}
 				}
 			}
 		}
@@ -463,6 +480,15 @@ func decodeStoredRuntime(data []byte) (RuntimeOverrides, error) {
 	var value RuntimeOverrides
 	if json.Unmarshal(data, &value) != nil || validateRuntimeOverrides(value) != nil {
 		return invalid()
+	}
+	if rawLegacy, present := values["EnablePlaybackTranscoding"]; present && !bytes.Equal(bytes.TrimSpace(rawLegacy), []byte("null")) {
+		var legacyTranscode bool
+		if json.Unmarshal(rawLegacy, &legacyTranscode) != nil {
+			return invalid()
+		}
+		video, audio := legacyTranscode, legacyTranscode
+		value.EnableVideoPlaybackTranscoding = &video
+		value.EnableAudioPlaybackTranscoding = &audio
 	}
 	if !legacy && value.CodecConfigurations != nil {
 		var order []struct{ CodecId string }

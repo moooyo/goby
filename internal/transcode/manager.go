@@ -1438,6 +1438,29 @@ func (m *Manager) CancelFileHLSPlayback(authID, playID string) {
 	m.signal()
 }
 
+// CancelMatchingPlans immediately stops running/queued jobs and invalidates
+// finished retained jobs whose plan satisfies predicate. It is used when
+// server-wide conversion switches are disabled so disallowed FFmpeg processes
+// terminate right away while still-enabled modes continue uninterrupted.
+func (m *Manager) CancelMatchingPlans(predicate func(Plan) bool) {
+	if predicate == nil {
+		return
+	}
+	m.mu.Lock()
+	for _, j := range m.jobs {
+		if !predicate(j.record.Spec.Plan) {
+			continue
+		}
+		if j.finished {
+			m.invalidateFinishedLocked(j, "cancelled")
+		} else {
+			m.stopLocked(j, "cancelled")
+		}
+	}
+	m.mu.Unlock()
+	m.signal()
+}
+
 func (m *Manager) invalidateFinishedLocked(j *managedJob, code string) {
 	if j.stopCode == "" {
 		j.stopCode = code

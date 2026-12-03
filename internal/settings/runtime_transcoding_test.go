@@ -118,8 +118,8 @@ func TestStoredRuntimeTranscodingSeparatesLegacyAndCurrentExactShapes(t *testing
 		t.Fatal(err)
 	}
 	var fields map[string]json.RawMessage
-	if json.Unmarshal(current, &fields) != nil || len(fields) != 18 {
-		t.Fatal("new persistence did not emit a complete eighteen-group object")
+	if json.Unmarshal(current, &fields) != nil || len(fields) != 19 {
+		t.Fatal("new persistence did not emit a complete nineteen-group object")
 	}
 	decoded, err := decodeStoredRuntime(current)
 	if err != nil || !reflect.DeepEqual(decoded, transcodingRuntimeTestOverrides()) {
