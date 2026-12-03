@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/moooyo/goby/internal/library"
 	"github.com/moooyo/goby/internal/systemevents"
@@ -191,12 +192,50 @@ func (m *Manager) reconcileExecution(ctx context.Context, run Run, child Child, 
 			execution.err = err
 			return
 		}
+		const (
+			progressBatchItems    int64 = 16
+			progressBatchInterval       = 500 * time.Millisecond
+		)
+		var lastFlushed Progress
+		var pendingProgress Progress
+		var hasPending bool
+		var lastFlushAt time.Time
+		flushProgress := func(value Progress) error {
+			if err := m.store.updateExecutionProgress(workCtx, run.ID, child.ID, token, value); err != nil {
+				return err
+			}
+			lastFlushed = value
+			hasPending = false
+			lastFlushAt = time.Now()
+			return nil
+		}
 		execution.err = entry.Executor.Execute(workCtx, work, func(progress Progress) error {
 			if err := workCtx.Err(); err != nil {
 				return err
 			}
-			return m.store.updateExecutionProgress(workCtx, run.ID, child.ID, token, progress)
+			if !validProgress(progress) {
+				return ErrInvalidInput
+			}
+			if hasPending {
+				if progress.Processed < pendingProgress.Processed || progress.Added < pendingProgress.Added || progress.Updated < pendingProgress.Updated {
+					return ErrInconsistent
+				}
+			} else if progress.Processed < lastFlushed.Processed || progress.Added < lastFlushed.Added || progress.Updated < lastFlushed.Updated {
+				return ErrInconsistent
+			}
+			pendingProgress = progress
+			hasPending = true
+			delta := (progress.Processed - lastFlushed.Processed) + (progress.Added - lastFlushed.Added) + (progress.Updated - lastFlushed.Updated)
+			if lastFlushAt.IsZero() || delta >= progressBatchItems || time.Since(lastFlushAt) >= progressBatchInterval {
+				return flushProgress(progress)
+			}
+			return nil
 		})
+		if hasPending && workCtx.Err() == nil {
+			if flushErr := flushProgress(pendingProgress); flushErr != nil && execution.err == nil {
+				execution.err = flushErr
+			}
+		}
 	}()
 	return executionContinue, nil
 }

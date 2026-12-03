@@ -588,17 +588,36 @@ func (client *Client) DownloadImage(ctx context.Context, selected RemoteImage) (
 	if err != nil {
 		return nil, err
 	}
+	return client.DownloadImageFromList(ctx, selected, images)
+}
+
+// DownloadImageFromList downloads a verified image candidate using an image list
+// already returned by Images for the same selection, avoiding a redundant remote
+// listing round-trip for every missing image type on the same item.
+func (client *Client) DownloadImageFromList(ctx context.Context, selected RemoteImage, images []RemoteImage) ([]byte, error) {
+	if !client.config.Enabled {
+		return nil, ErrDisabled
+	}
+	if selected.Provider != "tmdb" || !tmdbImagePath(selected.ImageID) {
+		return nil, ErrInvalidInput
+	}
+	switch selected.ImageType {
+	case "Primary", "Backdrop", "Thumb", "Logo":
+	default:
+		return nil, ErrInvalidInput
+	}
 	for _, candidate := range images {
-		if candidate.ImageID != selected.ImageID || candidate.ImageType != selected.ImageType {
+		if candidate.ImageID != selected.ImageID || candidate.ImageType != selected.ImageType ||
+			candidate.Provider != selected.Provider || candidate.Type != selected.Type || candidate.ID != selected.ID {
 			continue
 		}
 		data, _, err := client.requestBytes(ctx, http.MethodGet, tmdbImageBase+"original"+candidate.ImageID,
-			http.Header{"Accept": {"image/jpeg, image/png, image/webp"}}, nil, 20<<20)
+			http.Header{"Accept": {"image/jpeg, image/png, image/gif"}}, nil, 20<<20)
 		if err != nil {
 			return nil, err
 		}
 		switch http.DetectContentType(data) {
-		case "image/jpeg", "image/png", "image/webp":
+		case "image/jpeg", "image/png", "image/gif", "image/webp":
 			return data, nil
 		default:
 			return nil, ErrUnavailable

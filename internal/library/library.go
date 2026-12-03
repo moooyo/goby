@@ -200,6 +200,7 @@ type Store struct {
 	nfoRecoveryRoots     map[string]struct{}
 	localWatcher         *localDirectoryWatcher
 	imageInspection      artwork.InspectionCache
+	onlineIngestNegative onlineIngestNegativeCache
 	roots                []approvedRoot
 	configuredRoots      []configuredStorageRoot
 	ctx                  context.Context

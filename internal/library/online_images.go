@@ -310,55 +310,74 @@ func (s *Store) fillOnlineImageItem(ctx context.Context, client OnlineImageProvi
 	if len(images) > 200 {
 		return providers.ErrInvalidInput
 	}
+	const maxCandidatesPerImageType = 3
 	for _, imageType := range onlineImageTypes(before.selection.Type) {
 		if !before.missing[imageType] {
 			continue
 		}
-		var selected *providers.RemoteImage
+		var candidates []providers.RemoteImage
 		for index := range images {
 			if images[index].ImageType == imageType && sameOnlineImageIdentity(images[index].Selection, before.selection) {
-				selected = &images[index]
-				break
+				candidates = append(candidates, images[index])
+				if len(candidates) >= maxCandidatesPerImageType {
+					break
+				}
 			}
 		}
-		if selected == nil {
+		if len(candidates) == 0 {
 			continue
 		}
-		// Prior writes by this worker change the artwork revision. Capture a
-		// fresh snapshot for each download rather than relaxing the CAS.
-		current, err := s.onlineImageSnapshot(ctx, libraryID, itemID)
-		if errors.Is(err, ErrNotFound) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if !sameOnlineImageIdentity(current.selection, before.selection) {
-			return nil
-		}
-		if !current.missing[imageType] {
-			continue
-		}
-		written, err := s.downloadMissingOnlineImage(ctx, client, itemID, current, *selected, fence)
-		if errors.Is(err, ErrRevisionConflict) || errors.Is(err, ErrNotFound) {
-			// An administrator edit or a scan won this race. Leave its state
-			// intact; the next scheduled snapshot can reconsider other gaps.
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if written {
-			if err := added(); err != nil {
+		for _, selected := range candidates {
+			// Prior writes by this worker change the artwork revision. Capture a
+			// fresh snapshot for each download rather than relaxing the CAS.
+			current, err := s.onlineImageSnapshot(ctx, libraryID, itemID)
+			if errors.Is(err, ErrNotFound) {
+				return nil
+			}
+			if err != nil {
 				return err
 			}
+			if !sameOnlineImageIdentity(current.selection, before.selection) {
+				return nil
+			}
+			if !current.missing[imageType] {
+				break
+			}
+			written, err := s.downloadMissingOnlineImageWithList(ctx, client, itemID, current, selected, images, fence)
+			if errors.Is(err, ErrRevisionConflict) || errors.Is(err, ErrNotFound) {
+				// An administrator edit or a scan won this race. Leave its state
+				// intact; the next scheduled snapshot can reconsider other gaps.
+				return nil
+			}
+			if errors.Is(err, providers.ErrInvalidInput) || errors.Is(err, providers.ErrNotFound) {
+				// Fall back to the next candidate for this image type instead of
+				// failing the entire library child on one corrupt/unsupported image.
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if written {
+				if err := added(); err != nil {
+					return err
+				}
+			}
+			break
 		}
 	}
 	return nil
 }
 
+type onlineImageListDownloader interface {
+	DownloadImageFromList(context.Context, providers.RemoteImage, []providers.RemoteImage) ([]byte, error)
+}
+
 func (s *Store) downloadMissingOnlineImage(ctx context.Context, client OnlineImageProvider, itemID string, before onlineImageSnapshot, selected providers.RemoteImage, fence AnalysisFence) (bool, error) {
-	return s.downloadMissingOnlineImageGuarded(ctx, client, itemID, before, selected, onlineImagePublicationGuard{fence: fence})
+	return s.downloadMissingOnlineImageGuarded(ctx, client, itemID, before, selected, nil, onlineImagePublicationGuard{fence: fence})
+}
+
+func (s *Store) downloadMissingOnlineImageWithList(ctx context.Context, client OnlineImageProvider, itemID string, before onlineImageSnapshot, selected providers.RemoteImage, verified []providers.RemoteImage, fence AnalysisFence) (bool, error) {
+	return s.downloadMissingOnlineImageGuarded(ctx, client, itemID, before, selected, verified, onlineImagePublicationGuard{fence: fence})
 }
 
 // Only the durable worker fence or a native administrator may publish a
@@ -383,7 +402,7 @@ func (guard onlineImagePublicationGuard) check(ctx context.Context, tx OwnedTx, 
 	return guard.fence(tx)
 }
 
-func (s *Store) downloadMissingOnlineImageGuarded(ctx context.Context, client OnlineImageProvider, itemID string, before onlineImageSnapshot, selected providers.RemoteImage, guard onlineImagePublicationGuard) (bool, error) {
+func (s *Store) downloadMissingOnlineImageGuarded(ctx context.Context, client OnlineImageProvider, itemID string, before onlineImageSnapshot, selected providers.RemoteImage, verified []providers.RemoteImage, guard onlineImagePublicationGuard) (bool, error) {
 	if !guard.valid() {
 		return false, ErrInvalidInput
 	}
@@ -393,7 +412,17 @@ func (s *Store) downloadMissingOnlineImageGuarded(ctx context.Context, client On
 	case <-ctx.Done():
 		return false, ctx.Err()
 	}
-	data, err := client.DownloadImage(ctx, selected)
+	var data []byte
+	var err error
+	if len(verified) > 0 {
+		if fast, ok := client.(onlineImageListDownloader); ok {
+			data, err = fast.DownloadImageFromList(ctx, selected, verified)
+		} else {
+			data, err = client.DownloadImage(ctx, selected)
+		}
+	} else {
+		data, err = client.DownloadImage(ctx, selected)
+	}
 	if err != nil {
 		return false, onlineImageProviderError(ctx, err)
 	}

@@ -163,7 +163,7 @@ func (s *Store) DownloadMissingOnlineImage(ctx context.Context, actor identity.P
 		return s.manualOnlineImageResult(ctx, actor, libraryID, itemID, imageType, "no_candidate", &before)
 	}
 	guard := onlineImagePublicationGuard{administrator: &catalogAdministrator{actor: actor, audience: identity.AdministratorNative}}
-	written, err := s.downloadMissingOnlineImageGuarded(ctx, client, itemID, before, *selected, guard)
+	written, err := s.downloadMissingOnlineImageGuarded(ctx, client, itemID, before, *selected, images, guard)
 	if err != nil {
 		return ManualOnlineImageResult{}, err
 	}

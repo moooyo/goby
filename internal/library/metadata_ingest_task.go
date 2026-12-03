@@ -514,18 +514,14 @@ func (s *Store) completeLocalMetadataImport(ctx context.Context, tx pgx.Tx, gran
 	} else if _, err := tx.Exec(ctx, `DELETE FROM local_metadata_ingest WHERE item_id=$1 AND scan_job_id=$2`, target.id, target.jobID); err != nil {
 		return err
 	}
-	if !pending.nfo && !pending.images {
-		var event systemevents.Event
-		switch {
-		case pending.online && s.enrichOnlineMetadata:
-			event = systemevents.OnlineMetadataIngestRequested
-		case EffectiveLibraryOptions(library).EnableOnlineImages:
-			event = systemevents.OnlineImagesRequested
+	if !pending.nfo && pending.online && s.enrichOnlineMetadata && phase == localIngestNFO {
+		if err := systemevents.Record(taskSourcePublicationTx{ctx: ctx, tx: tx}.Exec, systemevents.OnlineMetadataIngestRequested); err != nil {
+			return err
 		}
-		if event != "" {
-			if err := systemevents.Record(taskSourcePublicationTx{ctx: ctx, tx: tx}.Exec, event); err != nil {
-				return err
-			}
+	}
+	if !pending.nfo && !pending.images && EffectiveLibraryOptions(library).EnableOnlineImages {
+		if err := systemevents.Record(taskSourcePublicationTx{ctx: ctx, tx: tx}.Exec, systemevents.OnlineImagesRequested); err != nil {
+			return err
 		}
 	}
 	return checkTaskIngestFence(ctx, tx, grant)

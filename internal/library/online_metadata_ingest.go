@@ -3,15 +3,84 @@ package library
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"strconv"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/moooyo/goby/internal/providers"
 	"github.com/moooyo/goby/internal/systemevents"
 )
 
-const TaskOnlineMetadataIngestKey = "metadata.enrich_ingested"
+const (
+	TaskOnlineMetadataIngestKey       = "metadata.enrich_ingested"
+	onlineIngestNegativeCacheMaxItems = 4096
+	onlineIngestNegativeCacheTTL      = 6 * time.Hour
+)
+
+type onlineIngestNegativeCache struct {
+	mu      sync.Mutex
+	entries map[string]time.Time
+}
+
+func onlineIngestNegativeCacheKey(query providers.Query, knownID string) string {
+	explicitID := providers.CanonicalTMDBMetadataID(query.Type, providers.MetadataID("tmdb", query.Type, query.ProviderIDs))
+	return fmt.Sprintf("%s\x00%s\x00%d\x00%s\x00%s\x00%d\x00%d\x00%s",
+		query.Type,
+		strings.ToLower(strings.TrimSpace(query.Name)),
+		query.Year,
+		strings.TrimSpace(query.Language),
+		explicitID,
+		query.Season,
+		query.Episode,
+		knownID,
+	)
+}
+
+func (c *onlineIngestNegativeCache) hit(key string, now time.Time) bool {
+	if c == nil || key == "" {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	exp, ok := c.entries[key]
+	if !ok {
+		return false
+	}
+	if !now.Before(exp) {
+		delete(c.entries, key)
+		return false
+	}
+	return true
+}
+
+func (c *onlineIngestNegativeCache) record(key string, now time.Time) {
+	if c == nil || key == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[string]time.Time)
+	}
+	if len(c.entries) >= onlineIngestNegativeCacheMaxItems {
+		for k, exp := range c.entries {
+			if !now.Before(exp) {
+				delete(c.entries, k)
+			}
+		}
+		if len(c.entries) >= onlineIngestNegativeCacheMaxItems {
+			for k := range c.entries {
+				delete(c.entries, k)
+				break
+			}
+		}
+	}
+	c.entries[key] = now.Add(onlineIngestNegativeCacheTTL)
+}
 
 type OnlineMetadataIngestProvider interface {
 	Status() []providers.Status
@@ -19,7 +88,7 @@ type OnlineMetadataIngestProvider interface {
 	Lookup(context.Context, providers.Selection) (providers.Metadata, error)
 }
 
-const onlineMetadataIngestEligibleSQL = `q.enrich_online AND NOT q.import_nfo AND NOT q.import_images
+const onlineMetadataIngestEligibleSQL = `q.enrich_online AND NOT q.import_nfo
 	AND j.status='Completed' AND j.finished_at<=run.created_at AND j.library_id=i.library_id
 	AND q.source_key=` + metadataIngestSourceKeySQL + ` AND i.type IN ('Movie','Series','Season','Episode')`
 
@@ -146,7 +215,7 @@ func onlineIngestCatalogSnapshot(ctx context.Context, tx pgx.Tx, libraryID strin
 		FROM local_metadata_ingest q JOIN items i ON i.id=q.item_id JOIN scan_jobs j ON j.id=q.scan_job_id
 		JOIN library_roots r ON r.id=i.root_id AND r.library_id=i.library_id
 		WHERE i.id=$1 AND i.library_id=$2 AND j.library_id=$2 AND j.id=$3 AND q.source_key=$4
-		AND q.enrich_online AND NOT q.import_nfo AND NOT q.import_images AND j.status='Completed'
+		AND q.enrich_online AND NOT q.import_nfo AND j.status='Completed'
 		AND q.source_key=` + metadataIngestSourceKeySQL + ` AND ` + ordinaryItemSQL("i") + `
 		AND NOT EXISTS(SELECT 1 FROM scan_jobs scan WHERE scan.library_id=$2 AND scan.status IN ('Queued','Running'))
 		AND NOT EXISTS(SELECT 1 FROM media_operations p WHERE p.source_item_id=i.id AND p.publication_phase IN ('prepared','catalog_committed'))`
@@ -279,33 +348,40 @@ func (s *Store) enrichOnlineIngestTarget(ctx context.Context, client OnlineMetad
 	if err := read.Commit(ctx); err != nil || before.blocked {
 		return false, err
 	}
-	selection, match, err := selectProviderTaskMetadata(ctx, client, "tmdb", before.query)
-	if errors.Is(err, providers.ErrNotFound) {
-		match, err = false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if match {
-		selection.ID = providers.CanonicalTMDBMetadataID(selection.Type, selection.ID)
-		if selection.ID == "" {
-			return false, providers.ErrInvalidInput
-		}
-	}
+	negKey := onlineIngestNegativeCacheKey(before.query, before.knownID)
 	var result providers.Metadata
 	var normalized []byte
-	if match && selection.ID != before.knownID {
-		result, err = client.Lookup(ctx, selection)
-		if err != nil && !errors.Is(err, providers.ErrNotFound) {
+	if !s.onlineIngestNegative.hit(negKey, time.Now()) {
+		selection, match, err := selectProviderTaskMetadata(ctx, client, "tmdb", before.query)
+		if errors.Is(err, providers.ErrNotFound) {
+			match, err = false, nil
+		}
+		if err != nil {
 			return false, err
 		}
-		if err == nil {
-			if result.Provider != selection.Provider || result.Type != selection.Type || result.ID != selection.ID {
+		if !match {
+			s.onlineIngestNegative.record(negKey, time.Now())
+		} else {
+			selection.ID = providers.CanonicalTMDBMetadataID(selection.Type, selection.ID)
+			if selection.ID == "" {
 				return false, providers.ErrInvalidInput
 			}
-			normalized, err = normalizeOnlineMetadata(result)
-			if err != nil {
-				return false, err
+			if selection.ID != before.knownID {
+				result, err = client.Lookup(ctx, selection)
+				if errors.Is(err, providers.ErrNotFound) {
+					s.onlineIngestNegative.record(negKey, time.Now())
+					err = nil
+				} else if err != nil {
+					return false, err
+				} else {
+					if result.Provider != selection.Provider || result.Type != selection.Type || result.ID != selection.ID {
+						return false, providers.ErrInvalidInput
+					}
+					normalized, err = normalizeOnlineMetadata(result)
+					if err != nil {
+						return false, err
+					}
+				}
 			}
 		}
 	}
@@ -329,10 +405,23 @@ func (s *Store) enrichOnlineIngestTarget(ctx context.Context, client OnlineMetad
 				return err
 			}
 		}
-		if _, err := view.Exec(`DELETE FROM local_metadata_ingest WHERE item_id=$1 AND scan_job_id=$2`, target.id, target.jobID); err != nil {
+		var imagesPending bool
+		if err := view.QueryRow(`SELECT import_images FROM local_metadata_ingest
+			WHERE item_id=$1 AND scan_job_id=$2`, target.id, target.jobID).Scan(&imagesPending); err != nil {
 			return err
 		}
-		if before.onlineImages && (normalized != nil || before.knownID != "" || providers.MetadataID("tmdb", before.query.Type, before.query.ProviderIDs) != "") {
+		if imagesPending {
+			if _, err := view.Exec(`UPDATE local_metadata_ingest SET enrich_online=false
+				WHERE item_id=$1 AND scan_job_id=$2`, target.id, target.jobID); err != nil {
+				return err
+			}
+		} else {
+			if _, err := view.Exec(`DELETE FROM local_metadata_ingest
+				WHERE item_id=$1 AND scan_job_id=$2`, target.id, target.jobID); err != nil {
+				return err
+			}
+		}
+		if !imagesPending && before.onlineImages && (normalized != nil || before.knownID != "" || providers.MetadataID("tmdb", before.query.Type, before.query.ProviderIDs) != "") {
 			if err := systemevents.Record(view.Exec, systemevents.OnlineImagesRequested); err != nil {
 				return err
 			}
