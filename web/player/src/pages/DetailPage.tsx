@@ -367,7 +367,7 @@ function MediaInformation({ item, series, selection, active }: { item: MediaItem
   return <section className="stage-page detail-media-page">
     <div className="stage-scroll detail-secondary-scroll">
       <div className="detail-secondary-content">
-        <div className="detail-media-heading"><h2>媒体信息</h2>{series && <span>第 {item.ParentIndexNumber ?? ''} 季第 {item.IndexNumber ?? ''} 集 · {item.Name}</span>}</div>
+        <div className="detail-media-heading"><h2>媒体信息</h2>{series && <span>第 {item.ParentIndexNumber ?? ''} 季 第 {item.IndexNumber ?? ''} 集 · {item.Name}</span>}</div>
         <div className="detail-media-top">
           <div className="detail-viewfinder" style={{ '--media-aspect': video?.Width && video.Height ? video.Width / video.Height : 16 / 9 } as CSSProperties}>
             <MediaImage item={item} kind="Backdrop" />
@@ -710,7 +710,7 @@ export function DetailPage({ id }: { id: string }) {
         {item.Overview && <p className="detail-overview-description">{item.Overview}</p>}
         {(directors || stars) && <div className="detail-credit">{[directors && `导演 ${directors}`, stars && `主演 ${stars}`].filter(Boolean).join('　·　')}</div>}
         <div className="detail-actions">
-          {seriesUnavailable ? <div className="detail-unavailable"><Icon name="clock" size={16} /><span>暂无可播放剧集</span></div> : <>
+          {seriesUnavailable ? <div className="detail-unavailable"><Icon name="clock" size={16} /><strong>暂无可播放剧集</strong></div> : <>
             <DetailMenu label="画质" value={quality} options={qualityOptions} onChange={value => updateSelection({ quality: value as Quality })} />
             <DetailMenu label="音轨" value={String(audioIndex)} options={audio.length ? audio.map(stream => ({ value: String(stream.Index), label: audioLabel(stream), selectedLabel: audioSummary(stream), description: stream.Title, isDefault: stream.IsDefault })) : [{ value: '-1', label: '自动选择', description: '播放时匹配可用音轨' }]} onChange={value => updateSelection({ audioStreamIndex: Number(value) })} />
             <DetailMenu label="字幕" value={String(subtitleIndex)} options={[{ value: '-1', label: '关闭', isDefault: prefs.subtitleMode === 'None' }, ...subtitles.map(stream => ({ value: String(stream.Index), label: subtitleLabel(stream), description: [subtitleCodec(stream.Codec), stream.IsExternal ? '外挂' : '内封'].filter(Boolean).join(' · '), isDefault: stream.IsDefault }))]} onChange={value => updateSelection({ subtitleStreamIndex: Number(value) })} />

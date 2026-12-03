@@ -202,9 +202,12 @@ function CatalogView({ kind }: { kind: CatalogKind }) {
   const azRailRef = useRef<HTMLDivElement>(null);
   const azDragging = useRef(false);
   const azLastDragLetter = useRef('');
+  const azBubbleTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const azLockUntil = useRef(0);
   const hoverBackdropTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const hoverPreloadToken = useRef(0);
-  const currentHeroId = useRef<string | null>(null);
+  const currentHero = useRef<MediaItem | null>(null);
+  const heroLibrary = useRef<string | null>(null);
   const pendingJump = useRef<{ letter: string; smooth: boolean } | null>(null);
   const pendingScrollTarget = useRef<{ id: string; smooth: boolean } | null>(null);
 
@@ -231,6 +234,7 @@ function CatalogView({ kind }: { kind: CatalogKind }) {
 
   useEffect(() => () => {
     clearTimeout(hoverBackdropTimer.current);
+    clearTimeout(azBubbleTimer.current);
     pinyinCache.current?.controller.abort();
     pinyinCache.current = null;
   }, []);
@@ -528,8 +532,9 @@ function CatalogView({ kind }: { kind: CatalogKind }) {
       setHints([]);
       setReceived(0);
       setTotal(0);
-      if (wall) {
-        currentHeroId.current = null;
+      if (wall && heroLibrary.current !== library) {
+        currentHero.current = null;
+        heroLibrary.current = null;
         setBackdrop(null, 'catalog');
       }
     };
@@ -571,11 +576,18 @@ function CatalogView({ kind }: { kind: CatalogKind }) {
       setReceived(offset);
       setTotal(latest.TotalRecordCount);
       if (wall && mode !== 'more') {
-        const keepCurrent = mode === 'refresh' && currentHeroId.current && nextItems.some(item => item.Id === currentHeroId.current);
-        if (!keepCurrent) {
-          const hero = pickRandomHero(nextItems);
-          currentHeroId.current = hero?.Id ?? null;
-          setBackdrop(hero, 'catalog');
+        if (!nextItems.length) {
+          currentHero.current = null;
+          heroLibrary.current = null;
+          setBackdrop(null, 'catalog');
+        } else {
+          const sameLibrary = heroLibrary.current === library && currentHero.current !== null;
+          if (!sameLibrary) {
+            const hero = pickRandomHero(nextItems);
+            currentHero.current = hero;
+            heroLibrary.current = library;
+            setBackdrop(hero, 'catalog');
+          }
         }
       }
     } catch (reason) {
@@ -630,7 +642,8 @@ function CatalogView({ kind }: { kind: CatalogKind }) {
       const img = new Image();
       const apply = () => {
         if (hoverPreloadToken.current !== token) return;
-        currentHeroId.current = item.Id;
+        currentHero.current = item;
+        heroLibrary.current = library;
         setBackdrop(item, 'catalog');
       };
       img.onload = apply;
@@ -638,7 +651,7 @@ function CatalogView({ kind }: { kind: CatalogKind }) {
       img.src = src;
       if (img.complete) apply();
     }, 320);
-  }, [wall, setBackdrop]);
+  }, [wall, library, setBackdrop]);
 
   const handlePosterLeave = useCallback(() => {
     clearTimeout(hoverBackdropTimer.current);
@@ -652,11 +665,12 @@ function CatalogView({ kind }: { kind: CatalogKind }) {
     const offset = window.innerWidth < 720 ? 136 : 156;
     const top = Math.max(0, window.scrollY + el.getBoundingClientRect().top - offset);
     const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    azLockUntil.current = performance.now() + (smooth ? 700 : 120);
     window.scrollTo({ top, behavior: smooth && !reduced ? 'smooth' : 'auto' });
     if (smooth && !reduced) {
       el.querySelector<HTMLElement>('.poster-art')?.animate([
-        { boxShadow: '0 0 0 2.5px #f3f2f0, 0 12px 32px rgba(0,0,0,.5)' },
-        { boxShadow: '0 0 0 0 rgba(243,242,240,0), 0 10px 30px rgba(0,0,0,.35)' },
+        { boxShadow: '0 0 0 2px rgba(243,242,240,.95), 0 10px 30px rgba(0,0,0,.35)' },
+        { boxShadow: '0 0 0 2px rgba(243,242,240,0), 0 10px 30px rgba(0,0,0,.35)' },
       ], { duration: 1400, easing: 'ease-out' });
     }
     return true;
@@ -667,7 +681,6 @@ function CatalogView({ kind }: { kind: CatalogKind }) {
     if (!azIndex || !azIndex.firstIndex.size) return;
     let targetLetter = letter;
     if (!azIndex.firstIndex.has(targetLetter)) {
-      if (smooth) return;
       const start = AZ_LETTERS.indexOf(targetLetter);
       const nextAvailable = AZ_LETTERS.slice(start + 1).find(entry => azIndex.firstIndex.has(entry))
         ?? [...AZ_LETTERS.slice(0, start)].reverse().find(entry => azIndex.firstIndex.has(entry));
@@ -720,7 +733,8 @@ function CatalogView({ kind }: { kind: CatalogKind }) {
     let frame = 0;
     const update = () => {
       frame = 0;
-      const offset = window.innerWidth < 720 ? 136 : 156;
+      if (performance.now() < azLockUntil.current) return;
+      const offset = (window.innerWidth < 720 ? 136 : 156) + 40;
       const cards = document.querySelectorAll<HTMLElement>('.poster-grid [data-item-id]');
       let activeId = items[0]?.Id ?? '';
       for (const card of cards) {
@@ -763,33 +777,34 @@ function CatalogView({ kind }: { kind: CatalogKind }) {
     event.preventDefault();
     event.currentTarget.setPointerCapture(event.pointerId);
     azDragging.current = true;
+    clearTimeout(azBubbleTimer.current);
     const hit = azLetterFromPoint(event.clientY);
     if (!hit) return;
     azLastDragLetter.current = hit.letter;
     setAzBubble(hit);
-    jumpToLetter(hit.letter, event.pointerType !== 'touch');
+    jumpToLetter(hit.letter, true);
   };
 
   const handleAzPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
     const hit = azLetterFromPoint(event.clientY);
     if (!hit) return;
+    clearTimeout(azBubbleTimer.current);
     if (azDragging.current) {
       setAzBubble(hit);
       if (hit.letter !== azLastDragLetter.current) {
         azLastDragLetter.current = hit.letter;
         jumpToLetter(hit.letter, false);
       }
-    } else if (event.pointerType === 'mouse' && azIndex?.letters.has(hit.letter)) {
-      setAzBubble(hit);
     } else if (event.pointerType === 'mouse') {
-      setAzBubble(null);
+      setAzBubble(hit);
     }
   };
 
   const handleAzPointerUp = () => {
     azDragging.current = false;
     azLastDragLetter.current = '';
-    setAzBubble(null);
+    clearTimeout(azBubbleTimer.current);
+    azBubbleTimer.current = setTimeout(() => setAzBubble(null), 450);
   };
 
   function chooseLibrary(value: string) {

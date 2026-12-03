@@ -22,7 +22,8 @@
 .detail-setting-value > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .detail-setting-value > svg { flex: none; opacity: .6; }
 .detail-actions-divider { width: 1px; height: 30px; margin: 0 8px; background: rgba(255,255,255,.18); flex: none; align-self: center; }
-.detail-unavailable { display: inline-flex; align-items: center; gap: 10px; height: 52px; padding: 0 18px 0 14px; border-radius: 14px; border: 1px dashed rgba(255,255,255,.2); background: rgba(255,255,255,.04); color: rgba(243,242,240,.66); font-size: 14px; font-weight: 600; align-self: center; margin: 6px 12px 0 14px; }
+.detail-unavailable { display: inline-flex; align-items: center; gap: 10px; height: 52px; padding: 0 18px 0 14px; border-radius: 14px; border: 1px dashed rgba(255,255,255,.2); background: rgba(255,255,255,.04); color: rgba(243,242,240,.66); font-size: 14px; align-self: center; margin: 6px 12px 0 14px; }
+.detail-unavailable strong { font-size: 14px; font-weight: 700; color: #f3f2f0; }
 .detail-action-icon { height: 22px; display: flex; align-items: center; filter: drop-shadow(0 1px 6px rgba(0,0,0,.5)); }
 .detail-action-icon.is-selected { color: var(--accent); }
 .detail-menu-anchor { position: relative; min-width: 0; max-width: 100%; }
