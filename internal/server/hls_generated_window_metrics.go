@@ -25,6 +25,9 @@ type hlsGeneratedWindowMetrics struct {
 	sharedBurnInHits        atomic.Int64
 	sharedInflightCoalesced atomic.Int64
 	sharedLeaderHandoffs    atomic.Int64
+	prefetchTriggered       atomic.Int64
+	prefetchCompleted       atomic.Int64
+	prefetchCancelled       atomic.Int64
 	slotProductions         atomic.Int64
 	slotFailures            atomic.Int64
 	slotProduceTotalMs      atomic.Int64
@@ -49,6 +52,9 @@ type hlsGeneratedWindowMetricsDTO struct {
 	SharedInflightCoalesced int64 `json:"SharedInflightCoalesced"`
 	SharedLeaderHandoffs    int64 `json:"SharedLeaderHandoffs"`
 	SharedCacheBytes        int64 `json:"SharedCacheBytes"`
+	PrefetchTriggered       int64 `json:"PrefetchTriggered"`
+	PrefetchCompleted       int64 `json:"PrefetchCompleted"`
+	PrefetchCancelled       int64 `json:"PrefetchCancelled"`
 	SlotProductions         int64 `json:"SlotProductions"`
 	SlotFailures            int64 `json:"SlotFailures"`
 	SlotProduceTotalMs      int64 `json:"SlotProduceTotalMs"`
@@ -113,6 +119,9 @@ func (m *hlsGeneratedWindowMetrics) snapshot(enabled bool, sharedBytes int64) hl
 		SharedInflightCoalesced: m.sharedInflightCoalesced.Load(),
 		SharedLeaderHandoffs:    m.sharedLeaderHandoffs.Load(),
 		SharedCacheBytes:        sharedBytes,
+		PrefetchTriggered:       m.prefetchTriggered.Load(),
+		PrefetchCompleted:       m.prefetchCompleted.Load(),
+		PrefetchCancelled:       m.prefetchCancelled.Load(),
 		SlotProductions:         m.slotProductions.Load(),
 		SlotFailures:            m.slotFailures.Load(),
 		SlotProduceTotalMs:      m.slotProduceTotalMs.Load(),

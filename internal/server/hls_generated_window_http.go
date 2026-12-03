@@ -197,5 +197,9 @@ func (s *Server) serveGeneratedWindowDirectArtifact(w http.ResponseWriter, r *ht
 	if work.Err() != nil {
 		panic(http.ErrAbortHandler)
 	}
-	return writer.err == nil && (writer.status == http.StatusOK || writer.status == http.StatusPartialContent)
+	delivered := writer.err == nil && (writer.status == http.StatusOK || writer.status == http.StatusPartialContent)
+	if delivered {
+		s.hls.maybePrefetchNextGeneratedWindowSlot(session, planNumber(binding.plan), strings.HasSuffix(binding.artifactName, "init.mp4"))
+	}
+	return delivered
 }

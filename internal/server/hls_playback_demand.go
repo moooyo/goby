@@ -65,6 +65,9 @@ func (h *hlsRuntime) applyPlaybackSnapshot(play library.PlaySession) {
 		}
 		session.demand = hlsPlaybackDemand{initialized: true, revision: play.PlaybackRevision,
 			state: play.State, paused: play.State == "Paused", position: play.PositionTicks, updated: play.UpdatedAt, initialIntent: intent}
+		if session.demand.paused {
+			h.cancelGeneratedWindowPrefetchLocked(session)
+		}
 		notifyHLSBufferThrottleLocked(session)
 		seek := previous.initialized && (play.PositionTicks < previous.position-hlsProductionLookaheadTicks ||
 			play.PositionTicks > previous.position+hlsProductionLookaheadTicks)

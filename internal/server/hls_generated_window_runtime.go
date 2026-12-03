@@ -31,8 +31,12 @@ type hlsGeneratedWindowGraph struct {
 	zeroRange       transcode.GeneratedSourceRange
 	tailRange       transcode.GeneratedSourceRange
 	hasSourceRanges bool
-	sourceCacheKey  hlsGeneratedWindowSourceCacheKey
-	sourceCacheable bool
+	sourceCacheKey    hlsGeneratedWindowSourceCacheKey
+	sourceCacheable   bool
+	hasLastServedSlot bool
+	lastServedSlot    int
+	prefetchSlot      int
+	prefetchCancel    context.CancelFunc
 }
 
 // A binding contains proof for one closed immutable job, independently of its

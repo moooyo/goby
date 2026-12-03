@@ -426,6 +426,7 @@ func (h *hlsRuntime) retireLocked(session *hlsSession) {
 	session.closed = true
 	session.clearSeekIndexStartupLocked()
 	if session.windowGraph != nil {
+		h.cancelGeneratedWindowPrefetchLocked(session)
 		session.windowGraph.initialization.release()
 	}
 	session.cancel()
