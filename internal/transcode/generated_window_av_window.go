@@ -9,9 +9,9 @@ import (
 // GeneratedWindowNativeClockV3 binds bounded generated HLS windows across
 // supported software/hardware video encoders (H.264, HEVC, and fMP4-only AV1),
 // optional AAC audio transcode or compatible audio stream copy, HLS sidecar
-// text subtitles, scaling, validated software/VAAPI/Vulkan video filters, and
-// integer or standard NTSC rational CFR (24000/1001, 30000/1001, 60000/1001)
-// for both MPEG-TS and fMP4 outputs.
+// text subtitles and burn-in text/bitmap subtitles, scaling, validated
+// software/VAAPI/Vulkan video filters, and integer or standard NTSC rational
+// CFR (24000/1001, 30000/1001, 60000/1001) for both MPEG-TS and fMP4 outputs.
 // Versions 1 and 2 retain their stricter silent integer-CFR contracts.
 const GeneratedWindowNativeClockV3 uint8 = 3
 
@@ -186,8 +186,9 @@ func BuildGeneratedAVWindowTimeline(durationTicks int64, segmentSeconds int, fps
 // NativeClockV3 bounded window production: software or hardware video encoding
 // (H.264, HEVC, and fMP4-only AV1 across software/VAAPI/QSV/NVENC), optional
 // AAC audio transcode or compatible audio stream copy, HLS sidecar text
-// subtitles, integer or standard NTSC rational CFR, scaling, and validated
-// software/VAAPI/Vulkan video filters (deinterlace and HDR/DV tone mapping).
+// subtitles and validated burn-in text/bitmap subtitles, integer or standard
+// NTSC rational CFR, scaling, and validated software/VAAPI/Vulkan video filters
+// (deinterlace and HDR/DV tone mapping).
 func GeneratedWindowAVEligible(p Plan) bool {
 	if _, err := validateHardwarePlan(p); err != nil {
 		return false
@@ -198,8 +199,7 @@ func GeneratedWindowAVEligible(p Plan) bool {
 		p.VideoStreamIndex < 0 || !VideoEncodingSupported(p.VideoCodec) ||
 		VideoEncoder(p.VideoCodec, encode) == "" ||
 		validateVideoEncoding(p) != nil || ValidateVideoFilters(p) != nil ||
-		(p.Subtitle.Mode != "" && p.Subtitle.Mode != "hls") ||
-		ValidateHLSSubtitlePlan(p) != nil ||
+		ValidateSubtitlePlan(p) != nil || ValidateHLSSubtitlePlan(p) != nil ||
 		(segType != "mpegts" && segType != "fmp4") ||
 		(p.VideoCodec == "av1" && segType != "fmp4") ||
 		p.AudioSampleSeek || p.CopyTimestamps ||

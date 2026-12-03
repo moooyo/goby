@@ -97,6 +97,7 @@ func hlsGeneratedAVWindowTimeline(plan transcode.Plan, info media.Info, sourceId
 	}
 	haveVideo := false
 	haveAudio := plan.AudioStreamIndex < 0
+	haveBurnSubtitle := plan.Subtitle.Mode != "burn" || plan.Subtitle.ExternalTag != ""
 	for _, stream := range info.Streams {
 		if stream.Index == plan.VideoStreamIndex {
 			if haveVideo || stream.CodecType != "video" || stream.IsAttachedPicture || stream.IsExternal {
@@ -113,8 +114,14 @@ func hlsGeneratedAVWindowTimeline(plan transcode.Plan, info media.Info, sourceId
 			}
 			haveAudio = true
 		}
+		if plan.Subtitle.Mode == "burn" && plan.Subtitle.ExternalTag == "" && stream.Index == plan.Subtitle.StreamIndex {
+			if haveBurnSubtitle || stream.CodecType != "subtitle" || stream.IsExternal {
+				return unsupported()
+			}
+			haveBurnSubtitle = true
+		}
 	}
-	if !haveVideo || !haveAudio {
+	if !haveVideo || !haveAudio || !haveBurnSubtitle {
 		return unsupported()
 	}
 	timeline, err := transcode.BuildGeneratedAVWindowTimeline(plan.DurationTicks, plan.SegmentSeconds, plan.FrameRate)

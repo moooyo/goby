@@ -3,11 +3,14 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -653,5 +656,266 @@ func TestHTTPGeneratedAVWindowAudioCopySubtitlesConfigAndObservability(t *testin
 		metrics.SlotProductions < 6 || metrics.SlotCacheHits < 2 || metrics.SlotFailures != 0 ||
 		metrics.SubtitleManifests < 2 || metrics.SubtitleSegments < 4 {
 		t.Fatalf("unexpected hls-windows metrics snapshot: %+v", metrics)
+	}
+}
+
+// buildV3BurnPGSFixture constructs a valid Blu-ray PGS (.sup) stream drawing a
+// 96x24 bright white rectangle (Y=235) at (112, 144) on a 320x192 canvas during
+// [startPTS90k, endPTS90k).
+func buildV3BurnPGSFixture(startPTS90k, endPTS90k uint32) []byte {
+	var output bytes.Buffer
+	segment := func(pts uint32, kind byte, data []byte) {
+		header := make([]byte, 13)
+		copy(header, "PG")
+		binary.BigEndian.PutUint32(header[2:6], pts)
+		binary.BigEndian.PutUint32(header[6:10], pts)
+		header[10] = kind
+		binary.BigEndian.PutUint16(header[11:13], uint16(len(data)))
+		output.Write(header)
+		output.Write(data)
+	}
+	presentation := func(number uint16, epoch, object bool) []byte {
+		data := make([]byte, 11)
+		binary.BigEndian.PutUint16(data[0:2], 320)
+		binary.BigEndian.PutUint16(data[2:4], 192)
+		data[4] = 0x20
+		binary.BigEndian.PutUint16(data[5:7], number)
+		if epoch {
+			data[7] = 0x80
+		}
+		if object {
+			data[10] = 1
+			data = append(data, 0, 1, 0, 0, 0, 112, 0, 144)
+		}
+		return data
+	}
+	segment(0, 0x16, presentation(0, true, false))
+	segment(0, 0x80, nil)
+	segment(startPTS90k, 0x16, presentation(1, true, true))
+	segment(startPTS90k, 0x17, []byte{1, 0, 0, 0, 0, 0, 1, 64, 0, 192})
+	segment(startPTS90k, 0x14, []byte{0, 0, 0, 16, 128, 128, 0, 1, 235, 128, 128, 255})
+	rle := bytes.Repeat([]byte{0, 0xc0, 96, 1, 0, 0}, 24)
+	object := []byte{0, 1, 0, 0xc0, 0, 0, byte(len(rle) + 4), 0, 96, 0, 24}
+	object = append(object, rle...)
+	segment(startPTS90k, 0x15, object)
+	segment(startPTS90k, 0x80, nil)
+	segment(endPTS90k, 0x16, presentation(2, false, false))
+	segment(endPTS90k, 0x80, nil)
+	return output.Bytes()
+}
+
+func TestHTTPGeneratedAVWindowBitmapSubtitleBurnInDistantSeek(t *testing.T) {
+	ffmpeg, ffprobe := os.Getenv("GOBY_FFMPEG"), os.Getenv("GOBY_FFPROBE")
+	if ffmpeg == "" || ffprobe == "" {
+		t.Skip("GOBY_FFMPEG and GOBY_FFPROBE are required for burn-in subtitle V3 verification")
+	}
+	f, accounts := newClientSessionHTTPAccounts(t, 8*time.Minute)
+	root := t.TempDir()
+	// Place a bright white PGS caption strictly inside distant slot 15 ([90.09s, 96.096s)):
+	// 91.5s = 8,235,000 ticks @ 90kHz; 94.5s = 8,505,000 ticks @ 90kHz.
+	pgsPath := filepath.Join(t.TempDir(), "slot15.sup")
+	if err := os.WriteFile(pgsPath, buildV3BurnPGSFixture(8_235_000, 8_505_000), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "Generated.AV.BurnPGS.NTSC.mkv")
+	hlsHTTPMediaCommand(t, ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-filter_threads", "1",
+		"-f", "lavfi", "-i", "color=c=navy:s=320x192:r=24000/1001:d=100.1",
+		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=100.1",
+		"-f", "sup", "-i", pgsPath,
+		"-map", "0:v:0", "-map", "1:a:0", "-map", "2:s:0",
+		"-c:v", "libx264", "-threads:v", "1", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+		"-bf", "0", "-g", "24", "-keyint_min", "24", "-sc_threshold", "0",
+		"-b:v", "512k", "-minrate", "512k", "-maxrate", "512k", "-bufsize", "1024k",
+		"-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "128k",
+		"-c:s", "copy", "-metadata:s:s:0", "language=eng",
+		path)
+	f.app.notifier.Close()
+	closeFixtureCatalogForReplacement(t, f)
+	catalog, err := library.New(f.pool, media.Prober{FFprobePath: ffprobe, Timeout: 30 * time.Second}, []string{root})
+	if err != nil {
+		t.Fatalf("create burn-in subtitle catalog: %v", err)
+	}
+	installFixtureCatalog(t, f, catalog)
+	f.app.notifier = newUserDataNotifier(catalog, f.app.eventHub)
+	t.Cleanup(func() { f.app.notifier.Close() })
+	f.app.cfg.FFmpegPath, f.app.cfg.FFprobePath = ffmpeg, ffprobe
+	f.app.cfg.MediaRoots = []string{root}
+	f.app.cfg.Transcoding = config.TranscodingConfig{
+		Enabled: true, GeneratedHLSWindows: true, CacheDirectory: t.TempDir(), Threads: 1,
+		MaxJobs: 2, MaxUserJobs: 2, MaxSessionJobs: 2, MaxQueueJobs: 8, MaxRetainedJobs: 32,
+		MaxCacheBytes: 64 << 20, MaxJobBytes: 16 << 20, MinFreeBytes: 1 << 20,
+		MaxBitrate: 2_000_000, MaxWidth: 1920, MaxHeight: 1080, MaxAudioChannels: 2,
+	}
+	f.cfg = f.app.cfg
+	initializeFixtureSettings(t, f)
+	runtime, err := newHLSRuntime(f.ctx, f.app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.app.hls = runtime
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := runtime.Close(ctx); err != nil {
+			t.Errorf("close runtime: %v", err)
+		}
+	})
+	collection, err := catalog.CreateLibrary(f.ctx, "V3 BurnPGS Movies", "movies", []string{root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	(&streamHTTPFixture{f: f}).rescan(t, collection.ID)
+	listed, err := catalog.QueryItems(f.ctx, library.Query{UserID: accounts.admin.userID, ParentID: collection.ID, Recursive: true, Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var item library.Item
+	for _, candidate := range listed.Items {
+		if candidate.Path == path && !candidate.IsFolder {
+			item = candidate
+			break
+		}
+	}
+	if item.ID == "" {
+		t.Fatal("MKV with PGS subtitle was not scanned")
+	}
+	h := &hlsHTTPFixture{f: f, accounts: accounts, ffmpeg: ffmpeg, ffprobe: ffprobe, path: path, libraryID: collection.ID, item: item}
+	h.policy(t, true)
+	f.handler = f.app.Handler()
+	h.server = httptest.NewServer(f.handler)
+	t.Cleanup(h.server.Close)
+
+	owner := h.accounts.viewer
+	for _, abr := range []bool{false, true} {
+		name := "fmp4_single"
+		if abr {
+			name = "fmp4_abr"
+		}
+		t.Run(name, func(t *testing.T) {
+			body := map[string]any{
+				"EnableDirectPlay": false, "EnableDirectStream": false, "EnableTranscoding": true,
+				"AllowVideoStreamCopy": false, "AllowAudioStreamCopy": false,
+				"StartTimeTicks": 900_900_000, "MaxStreamingBitrate": 2_000_000,
+				"AudioStreamIndex": 1, "SubtitleStreamIndex": 2,
+				"DeviceProfile": map[string]any{
+					"TranscodingProfiles": []map[string]any{{
+						"Type": "Video", "Container": "mp4", "Protocol": "hls",
+						"VideoCodec": "h264", "AudioCodec": "aac",
+						"EnableAdaptiveBitrate": abr, "MaxWidth": 320, "MaxHeight": 192, "SegmentLength": 6,
+					}},
+					"SubtitleProfiles": []map[string]any{{
+						"Format": "hdmv_pgs_subtitle", "Method": "Encode", "Container": "mp4", "Protocol": "hls",
+					}},
+				},
+			}
+			response := h.request(t, http.MethodPost, "/emby/Items/"+h.item.ID+"/PlaybackInfo", body, owner.headers)
+			expectHLSHTTPStatus(t, response, http.StatusOK)
+			var negotiation struct {
+				PlayID       string           `json:"PlaySessionId"`
+				MediaSources []map[string]any `json:"MediaSources"`
+			}
+			if err := json.Unmarshal(response.body, &negotiation); err != nil || negotiation.PlayID == "" || len(negotiation.MediaSources) != 1 {
+				t.Fatalf("unexpected PlaybackInfo: %s %v", string(response.body), err)
+			}
+			masterURL, _ := negotiation.MediaSources[0]["TranscodingUrl"].(string)
+			parsed := hlsHTTPURL(t, masterURL, owner.headers.Get("X-Emby-Token"))
+			h.f.app.hls.mu.Lock()
+			session := h.f.app.hls.sessions[parsed.Query().Get("GobyHlsId")]
+			h.f.app.hls.mu.Unlock()
+			if session == nil {
+				t.Fatal("missing HLS session")
+			}
+			plan := session.key.plan
+			if plan.Subtitle.Mode != "burn" || plan.Subtitle.Codec != "hdmv_pgs_subtitle" || !transcode.GeneratedWindowAVEligible(plan) {
+				t.Fatalf("expected V3 burn-in PGS subtitle plan, got %+v", plan)
+			}
+
+			master := h.request(t, http.MethodGet, masterURL, nil, nil)
+			expectHLSHTTPStatus(t, master, http.StatusOK)
+			variants := hlsHTTPManifestChildren(master.body)
+			if abr && len(variants) < 2 || !abr && len(variants) != 1 {
+				t.Fatalf("unexpected variant count %d for abr=%t", len(variants), abr)
+			}
+			manifestResp := h.request(t, http.MethodGet, variants[0], nil, nil)
+			expectHLSHTTPStatus(t, manifestResp, http.StatusOK)
+			manifestText := string(manifestResp.body)
+			if !strings.Contains(manifestText, "#EXT-X-PLAYLIST-TYPE:VOD\n") ||
+				!strings.Contains(manifestText, "#EXT-X-TARGETDURATION:7\n") {
+				t.Fatalf("burn-in PGS V3 did not publish VOD manifest:\n%s", manifestText)
+			}
+			mediaURLs := hlsHTTPManifestChildren(manifestResp.body)
+			var mapURLs []string
+			for _, line := range strings.Split(manifestText, "\n") {
+				if strings.HasPrefix(line, "#EXT-X-MAP:URI=\"") {
+					mapURLs = append(mapURLs, strings.TrimSuffix(strings.TrimPrefix(line, "#EXT-X-MAP:URI=\""), "\""))
+				}
+			}
+			if len(mediaURLs) != 17 || len(mapURLs) != 17 {
+				t.Fatalf("expected 17 video+map slots, got media=%d map=%d", len(mediaURLs), len(mapURLs))
+			}
+
+			fetchSlot := func(slotNum int) ([]byte, []byte) {
+				initRedir, err := hlsGeneratedWindowHTTPDo(h.f.ctx, h, http.MethodGet, mapURLs[slotNum], nil, nil)
+				if err != nil {
+					t.Fatalf("slot %d MAP GET error: %v", slotNum, err)
+				}
+				expectHLSHTTPStatus(t, initRedir, http.StatusTemporaryRedirect)
+				initBytes, err := hlsGeneratedWindowHTTPDo(h.f.ctx, h, http.MethodGet, initRedir.header.Get("Location"), nil, nil)
+				if err != nil {
+					t.Fatalf("slot %d init GET error: %v", slotNum, err)
+				}
+				expectHLSHTTPStatus(t, initBytes, http.StatusOK)
+				segRedir, err := hlsGeneratedWindowHTTPDo(h.f.ctx, h, http.MethodGet, mediaURLs[slotNum], nil, nil)
+				if err != nil {
+					t.Fatalf("slot %d media GET error: %v", slotNum, err)
+				}
+				expectHLSHTTPStatus(t, segRedir, http.StatusTemporaryRedirect)
+				segBytes, err := hlsGeneratedWindowHTTPDo(h.f.ctx, h, http.MethodGet, segRedir.header.Get("Location"), nil, nil)
+				if err != nil {
+					t.Fatalf("slot %d exact GET error: %v", slotNum, err)
+				}
+				expectHLSHTTPStatus(t, segBytes, http.StatusOK)
+				return initBytes.body, segBytes.body
+			}
+
+			// Measure average luma inside the PGS caption box (112..208, 144..168)
+			// at frame 60 (~2.5s into the slot: 2.5s for slot 0, 92.59s for slot 15).
+			captionLuma := func(label string, initBody, segBody []byte) float64 {
+				mp4Path := filepath.Join(t.TempDir(), label+".mp4")
+				combined := append(append([]byte(nil), initBody...), segBody...)
+				if err := os.WriteFile(mp4Path, combined, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				cmd := exec.CommandContext(h.f.ctx, ffmpeg, "-hide_banner", "-nostdin", "-v", "error",
+					"-i", mp4Path, "-vf", "select=eq(n\\,60),format=gray", "-frames:v", "1", "-f", "rawvideo", "pipe:1")
+				raw, err := cmd.Output()
+				if err != nil || len(raw) != 320*192 {
+					t.Fatalf("decode %s luma frame failed: len=%d err=%v", label, len(raw), err)
+				}
+				var sum int
+				for y := 148; y < 164; y++ {
+					for x := 120; x < 200; x++ {
+						sum += int(raw[y*320+x])
+					}
+				}
+				return float64(sum) / float64(16*80)
+			}
+
+			init0, seg0 := fetchSlot(0)
+			init15, seg15 := fetchSlot(15)
+			_, seg16 := fetchSlot(16)
+			if len(seg16) == 0 {
+				t.Fatal("tail slot 16 returned empty bytes")
+			}
+
+			luma0 := captionLuma("slot0", init0, seg0)
+			luma15 := captionLuma("slot15", init15, seg15)
+			if luma0 > 60 {
+				t.Fatalf("slot 0 unexpectedly contained caption pixels: mean luma=%.1f", luma0)
+			}
+			if luma15 < 200 {
+				t.Fatalf("distant slot 15 missing burned-in PGS caption at 92.59s: mean luma=%.1f", luma15)
+			}
+		})
 	}
 }

@@ -410,8 +410,17 @@ func TestGeneratedWindowAVHardwareCodecsAndVideoFilters(t *testing.T) {
 		"video copy": func(p *Plan) {
 			p.VideoCodec, p.VideoCopyCodec = "copy", "h264"
 		},
-		"burn subtitles": func(p *Plan) {
+		"burn subtitle with nvenc": func(p *Plan) {
+			p.Hardware = Hardware{Decode: "cuda", Encode: "nvenc", Device: "0"}
 			p.Subtitle = SubtitlePlan{Mode: "burn", StreamIndex: 2, Codec: "subrip"}
+		},
+		"burn subtitle with vaapi without vulkan": func(p *Plan) {
+			p.Hardware = Hardware{Decode: "vaapi", Encode: "vaapi", Device: "/dev/dri/renderD128"}
+			p.Subtitle = SubtitlePlan{Mode: "burn", StreamIndex: 2, Codec: "subrip"}
+		},
+		"burn subtitle mixed with hls sidecar": func(p *Plan) {
+			p.Subtitle = SubtitlePlan{Mode: "burn", StreamIndex: 2, Codec: "subrip"}
+			p.HLS.Subtitles = HLSSubtitlePlan{Count: 1, Tracks: [MaxHLSSubtitleTracks]HLSSubtitleTrack{{StreamIndex: 3, Codec: "ass"}}}
 		},
 		"audio copy with transcode bitrate": func(p *Plan) {
 			p.AudioCodec = "copy"
@@ -539,6 +548,159 @@ func TestGeneratedWindowAVAudioCopyAndSidecarSubtitles(t *testing.T) {
 			}
 			if !tc.wantOK && !errors.Is(err, ErrInvalidTimeline) {
 				t.Fatalf("expected ErrInvalidTimeline for %s, got %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestGeneratedWindowAVBurnSubtitles(t *testing.T) {
+	extTag := strings.Repeat("a", 64)
+	for _, tc := range []struct {
+		name        string
+		segmentType string
+		renditions  int
+		start, end  int64
+		startNum    int
+		mutate      func(*Plan)
+		wantArgs    [][2]string
+		wantContain []string
+	}{
+		{
+			name:        "embedded_ass_with_fonts_and_offset_distant_slot",
+			segmentType: "fmp4",
+			start:       900_900_000,
+			end:         960_960_000,
+			startNum:    15,
+			mutate: func(p *Plan) {
+				p.Subtitle = SubtitlePlan{
+					Mode:        "burn",
+					Codec:       "ass",
+					StreamIndex: 2,
+					OffsetTicks: 5_000_000, // +0.5s caption delay
+					FontStreams: "3,4",
+				}
+			},
+			wantArgs: [][2]string{{"-ss", "90.0900000"}, {"-output_ts_offset", "90.0900000"}, {"-frames:v", "144"}},
+			wantContain: []string{
+				"settb=AVTB,setpts=PTS+(89.5900000)/TB,subtitles=filename='subtitle.ass':fontsdir='.',setpts=PTS-(89.5900000)/TB",
+			},
+		},
+		{
+			name:        "external_text_srt_slot0",
+			segmentType: "mpegts",
+			start:       0,
+			end:         60_060_000,
+			startNum:    0,
+			mutate: func(p *Plan) {
+				p.Subtitle = SubtitlePlan{
+					Mode:        "burn",
+					Codec:       "srt",
+					StreamIndex: 100,
+					ExternalTag: extTag,
+				}
+			},
+			wantArgs:    [][2]string{{"-output_ts_offset", "0.0400000"}, {"-frames:v", "144"}},
+			wantContain: []string{"subtitles=filename='subtitle.ass'"},
+		},
+		{
+			name:        "embedded_pgs_bitmap_abr_distant_slot",
+			segmentType: "fmp4",
+			renditions:  2,
+			start:       900_900_000,
+			end:         960_960_000,
+			startNum:    15,
+			mutate: func(p *Plan) {
+				p.Subtitle = SubtitlePlan{
+					Mode:        "burn",
+					Codec:       "hdmv_pgs_subtitle",
+					StreamIndex: 2,
+				}
+			},
+			wantArgs: [][2]string{{"-discard:v", "all"}, {"-discard:a", "all"}, {"-itsoffset", "-90.0900000"}},
+			wantContain: []string{
+				"overlay=eof_action=pass:shortest=0:repeatlast=0",
+				"[goby_v0_video]",
+				"[goby_v1_video]",
+			},
+		},
+		{
+			name:        "external_pgs_sup_distant_slot",
+			segmentType: "fmp4",
+			start:       900_900_000,
+			end:         960_960_000,
+			startNum:    15,
+			mutate: func(p *Plan) {
+				p.Subtitle = SubtitlePlan{
+					Mode:                 "burn",
+					Codec:                "hdmv_pgs_subtitle",
+					StreamIndex:          100,
+					ExternalTag:          extTag,
+					ExternalStreamIndex:  0,
+					ExternalCanvasWidth:  320,
+					ExternalCanvasHeight: 192,
+				}
+			},
+			wantArgs:    [][2]string{{"-f", "sup"}, {"-seek_timestamp", "1"}, {"-itsoffset", "-90.0900000"}, {"-i", "subtitle.sup"}},
+			wantContain: []string{"scale=w=320:h=192:flags=bilinear,setsar=1", "overlay=eof_action=pass:shortest=0:repeatlast=0"},
+		},
+		{
+			name:        "external_vobsub_distant_slot",
+			segmentType: "mpegts",
+			start:       900_900_000,
+			end:         960_960_000,
+			startNum:    15,
+			mutate: func(p *Plan) {
+				p.Subtitle = SubtitlePlan{
+					Mode:                 "burn",
+					Codec:                "dvd_subtitle",
+					StreamIndex:          101,
+					ExternalTag:          extTag,
+					ExternalStreamIndex:  1,
+					ExternalCanvasWidth:  720,
+					ExternalCanvasHeight: 480,
+				}
+			},
+			wantArgs:    [][2]string{{"-f", "vobsub"}, {"-sub_name", "subtitle.sub"}, {"-i", "subtitle.idx"}, {"-itsoffset", "-90.0900000"}},
+			wantContain: []string{"[1:1]settb=AVTB,format=rgba,scale=w=720:h=480"},
+		},
+		{
+			name:        "vulkan_gpu_libplacebo_text_and_vaapi_encode",
+			segmentType: "fmp4",
+			start:       900_900_000,
+			end:         960_960_000,
+			startNum:    15,
+			mutate: func(p *Plan) {
+				p.Hardware = Hardware{Decode: "vaapi", Encode: "vaapi", Device: "/dev/dri/renderD128"}
+				p.VideoFilters = VideoFilters{Backend: "vulkan", SourceBitDepth: 8}
+				p.Subtitle = SubtitlePlan{Mode: "burn", Codec: "ass", StreamIndex: 2}
+			},
+			wantArgs:    [][2]string{{"-c:v", "h264_vaapi"}, {"-output_ts_offset", "90.0900000"}},
+			wantContain: []string{"subtitles=filename='subtitle.ass':alpha=1", "libplacebo=inputs=2:"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := generatedAVWindowTestPlan(tc.segmentType, tc.renditions, tc.start, tc.end, tc.startNum, 24000.0/1001.0, true)
+			tc.mutate(&p)
+			if !GeneratedWindowAVEligible(p) || !GeneratedWindowAVNativeClockEligible(p) {
+				t.Fatalf("expected V3 eligibility for burn-in subtitle plan %+v", p)
+			}
+			if GeneratedWindowClosureEligible(p) {
+				t.Fatalf("burn-in subtitle plan must not claim strict V1/V2 video-only closure")
+			}
+			args, err := BuildArgs(p, 2)
+			if err != nil {
+				t.Fatalf("BuildArgs failed: %v", err)
+			}
+			for _, pair := range tc.wantArgs {
+				if !hasArgumentPair(args, pair[0], pair[1]) {
+					t.Fatalf("missing arg pair %q %q in %v", pair[0], pair[1], args)
+				}
+			}
+			joined := strings.Join(args, " ")
+			for _, substr := range tc.wantContain {
+				if !strings.Contains(joined, substr) {
+					t.Fatalf("missing %q in %s", substr, joined)
+				}
 			}
 		})
 	}
