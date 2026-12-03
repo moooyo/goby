@@ -204,6 +204,17 @@ func (s *Store) OpenOriginalMediaFor(ctx context.Context, subject Subject, itemI
 	return s.openOriginalMediaFor(ctx, subject, itemID, sourceID, expectedETag, s.openPublicMediaSource)
 }
 
+// OpenDirectOriginalMediaFor opens an original media file directly for delivery
+// without a separate planning open. It reads the slim primary-media authority
+// snapshot, opens and verifies the descriptor once under the preparation
+// timeout, and binds the descriptor lifetime to a bounded ReadSeeker.
+func (s *Store) OpenDirectOriginalMediaFor(prepare, ctx context.Context, subject Subject, itemID, sourceID string) (*os.File, MediaFile, *primaryio.ReadSeeker, error) {
+	readSnapshot := func(ctx context.Context, subject Subject, itemID, sourceID string) (indexedMediaSource, error) {
+		return s.readMediaRevalidationFor(ctx, subject, itemID, sourceID, false)
+	}
+	return s.openPreparedOriginalReadFor(prepare, ctx, subject, itemID, sourceID, "", false, readSnapshot, s.openPublicMediaSource)
+}
+
 // The private opener seam lets integration fixtures retain a real syscall owner
 // past caller cancellation. Production always uses the public-source opener.
 func (s *Store) openOriginalMediaFor(ctx context.Context, subject Subject, itemID, sourceID, expectedETag string, opener func(context.Context, indexedMediaSource) (*os.File, error)) (file *os.File, source MediaFile, content *primaryio.ReadSeeker, resultErr error) {
@@ -220,15 +231,15 @@ func (s *Store) openOriginalMediaFor(ctx context.Context, subject Subject, itemI
 // purpose. Every snapshot and cancellation recheck uses the same purpose reader;
 // sharing actual-read budgets must never grant playback or download authority.
 func (s *Store) openOriginalReadFor(ctx context.Context, subject Subject, itemID, sourceID, expectedETag string, readSnapshot func(context.Context, Subject, string, string) (indexedMediaSource, error), opener func(context.Context, indexedMediaSource) (*os.File, error)) (file *os.File, source MediaFile, content *primaryio.ReadSeeker, resultErr error) {
-	return s.openPreparedOriginalReadFor(ctx, ctx, subject, itemID, sourceID, expectedETag, readSnapshot, opener)
+	return s.openPreparedOriginalReadFor(ctx, ctx, subject, itemID, sourceID, expectedETag, true, readSnapshot, opener)
 }
 
 // Preparation has its own deadline; a handed-off reader retains only the actual
 // response lifetime. A cancelled source worker still owns its admission and
 // Store registration until its syscall and descriptor cleanup have retired.
-func (s *Store) openPreparedOriginalReadFor(prepare, ctx context.Context, subject Subject, itemID, sourceID, expectedETag string, readSnapshot func(context.Context, Subject, string, string) (indexedMediaSource, error), opener func(context.Context, indexedMediaSource) (*os.File, error)) (file *os.File, source MediaFile, content *primaryio.ReadSeeker, resultErr error) {
+func (s *Store) openPreparedOriginalReadFor(prepare, ctx context.Context, subject Subject, itemID, sourceID, expectedETag string, requireETag bool, readSnapshot func(context.Context, Subject, string, string) (indexedMediaSource, error), opener func(context.Context, indexedMediaSource) (*os.File, error)) (file *os.File, source MediaFile, content *primaryio.ReadSeeker, resultErr error) {
 	if prepare == nil || ctx == nil || strings.TrimSpace(itemID) == "" || strings.ContainsRune(itemID, '\x00') ||
-		strings.ContainsRune(sourceID, '\x00') || expectedETag == "" || strings.ContainsRune(expectedETag, '\x00') || readSnapshot == nil || opener == nil {
+		strings.ContainsRune(sourceID, '\x00') || (requireETag && expectedETag == "") || strings.ContainsRune(expectedETag, '\x00') || readSnapshot == nil || opener == nil {
 		return nil, MediaFile{}, nil, ErrInvalidInput
 	}
 	if s == nil || s.pool == nil {
@@ -305,7 +316,7 @@ func (s *Store) openPreparedOriginalReadFor(prepare, ctx context.Context, subjec
 		if err != nil {
 			return nil, MediaFile{}, err
 		}
-		if snapshot.mediaFile.ETag != expectedETag {
+		if requireETag && snapshot.mediaFile.ETag != expectedETag {
 			return nil, MediaFile{}, fmt.Errorf("%w: %w: original media snapshot changed before delivery", ErrUnavailable, ErrSourceChanged)
 		}
 		opened, err := opener(ctx, snapshot)

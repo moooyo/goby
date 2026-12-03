@@ -68,6 +68,31 @@ func (runtime *originalStreamRuntime) hasActiveStreams() bool {
 	return len(runtime.sources) > 0 || len(runtime.owners) > 0
 }
 
+// checkOwnerCapacity performs a fast pre-open check so bursts over the
+// per-owner original limit reject before doing catalog/filesystem open work.
+// enterSourceWatched still enforces the exact limit atomically before headers.
+func (runtime *originalStreamRuntime) checkOwnerCapacity(principal identity.Principal) error {
+	if runtime == nil {
+		return context.Canceled
+	}
+	runtime.mu.Lock()
+	defer runtime.mu.Unlock()
+	if runtime.closing {
+		return context.Canceled
+	}
+	owner := originalStreamOwner{id: principal.User.ID}
+	if principal.IsApplicationKey() {
+		owner.application, owner.id = true, principal.SessionID
+	}
+	if owner.id == "" {
+		return identity.ErrUnauthorized
+	}
+	if runtime.owners[owner] >= maxOriginalOwnerStreams {
+		return library.ErrBusy
+	}
+	return nil
+}
+
 func (runtime *originalStreamRuntime) enter(principal identity.Principal) (context.Context, func(), error) {
 	return runtime.enterSource(principal, "", "")
 }

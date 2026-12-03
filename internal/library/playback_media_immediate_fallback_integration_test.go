@@ -176,8 +176,8 @@ func TestPlaybackMediaInitialFallbackImmediateRetainsCommittedFactsAndOneAUTH(t 
 					ioRelease()
 				}
 			}()
-			playbackMediaPipelineTestOwnerCounts(t, root, 3, 0)
-			mediaSourceWarmPipelineTestCounts(t, root, 3, 1)
+			playbackMediaPipelineTestOwnerCounts(t, root, mediaSourceRootOwnerLimit, 0)
+			mediaSourceWarmPipelineTestCounts(t, root, mediaSourceRootOwnerLimit, 1)
 			current.Source = snapshot.mediaFile
 			if current.Play.ID != play.ID || current.Principal.SessionID != principal.SessionID || current.Source.Item.ID != fixture.item.ID {
 				t.Fatal("immediate fallback did not retain the canonical completed snapshot")
@@ -199,8 +199,8 @@ func TestPlaybackMediaInitialFallbackImmediateRetainsCommittedFactsAndOneAUTH(t 
 			warm = nil
 			ioRelease()
 			ioRelease = nil
-			playbackMediaPipelineTestOwnerCounts(t, root, 2, 0)
-			mediaSourceWarmPipelineTestCounts(t, root, 2, 1)
+			playbackMediaPipelineTestOwnerCounts(t, root, mediaSourceRootOwnerLimit-1, 0)
+			mediaSourceWarmPipelineTestCounts(t, root, mediaSourceRootOwnerLimit-1, 1)
 			if err := fixture.store.checkOpenedMediaPublication(worker, snapshot); err != nil {
 				t.Fatal(err)
 			}
@@ -299,9 +299,9 @@ func TestPlaybackMediaInitialFallbackQueuedReadyRequiresFreshAUTH(t *testing.T) 
 				if acquired.err != nil || acquired.release == nil || !acquired.queued {
 					t.Fatalf("ready-before-wait fallback reused AUTH1: refresh=%t error=%v", acquired.queued, acquired.err)
 				}
-				playbackMediaPipelineTestOwnerCounts(t, root, 3, 0)
+				playbackMediaPipelineTestOwnerCounts(t, root, mediaSourceRootOwnerLimit, 0)
 				acquired.release()
-				playbackMediaPipelineTestOwnerCounts(t, root, 2, 0)
+				playbackMediaPipelineTestOwnerCounts(t, root, mediaSourceRootOwnerLimit-1, 0)
 				// Exercise the helper's refresh contract with another complete real
 				// transaction. The helper itself owns only acquisition counters.
 				snapshot, current, err = fixture.store.readPlaybackMediaAuthorizationPrepared(ctx, principal, playbackMediaOwner(principal),
@@ -413,8 +413,8 @@ func TestPlaybackMediaInitialFallbackCancellationRetainsActualOwner(t *testing.T
 	if result.file != nil || !errors.Is(result.err, context.Canceled) {
 		t.Fatalf("canceled fallback receiver did not return cancellation: %v", result.err)
 	}
-	playbackMediaPipelineTestOwnerCounts(t, root, 3, 0)
-	mediaSourceWarmPipelineTestCounts(t, root, 3, 1)
+	playbackMediaPipelineTestOwnerCounts(t, root, mediaSourceRootOwnerLimit, 0)
+	mediaSourceWarmPipelineTestCounts(t, root, mediaSourceRootOwnerLimit, 1)
 	drained := make(chan struct{})
 	go func() { fixture.store.mediaSourceOwners.owners.Wait(); close(drained) }()
 	select {

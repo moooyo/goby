@@ -22,7 +22,7 @@ func (s *Store) OpenOriginalDownloadFor(ctx context.Context, subject Subject, it
 // while keeping a successfully handed-off reader alive for the response context.
 // The preparation context must not be reused as the response lifetime.
 func (s *Store) OpenPreparedOriginalDownloadFor(prepare, response context.Context, subject Subject, itemID, sourceID, expectedETag string) (*os.File, MediaFile, *primaryio.ReadSeeker, error) {
-	return s.openPreparedOriginalReadFor(prepare, response, subject, itemID, sourceID, expectedETag, s.readOriginalDownloadRevalidationFor, s.openPublicMediaSource)
+	return s.openPreparedOriginalReadFor(prepare, response, subject, itemID, sourceID, expectedETag, true, s.readOriginalDownloadRevalidationFor, s.openPublicMediaSource)
 }
 
 // readOriginalDownloadRevalidationFor preserves download authority independently

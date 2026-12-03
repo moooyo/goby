@@ -9,18 +9,18 @@ import (
 )
 
 const (
-	mediaSourceOwnerLimit            = 4
+	mediaSourceOwnerLimit            = 12
 	analysisSourceOwnerLimit         = 3
 	mediaSourceQueueRetainedCapacity = 64
-	mediaSourceRootOwnerLimit        = 3
+	mediaSourceRootOwnerLimit        = 8
 	analysisSourceRootOwnerLimit     = 2
 	mediaSourceScopedQueueLimit      = 128
 )
 
-// The process-wide budget limits source-open work, not the lifetime of a file
-// successfully delivered to its caller. Analysis can own at most three slots;
-// foreground-only work can use all four. A stuck foreground owner retains its
-// slot, so four blocked foreground operations can also block analysis.
+// The process-wide budget limits source-open and warm-root verification work,
+// not the lifetime of a file successfully delivered to its caller. Analysis can
+// own at most three slots (two per root/domain), reserving foreground capacity
+// for multi-user playback startup, seeks, and cached HLS verification.
 var mediaSourceAdmission = newMediaSourceAdmission()
 
 type mediaSourceWaiter struct {

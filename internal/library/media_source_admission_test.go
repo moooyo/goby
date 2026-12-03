@@ -46,7 +46,7 @@ func TestMediaSourceAdmissionPreservesFourForegroundOwners(t *testing.T) {
 	for range mediaSourceOwnerLimit {
 		mediaSourceAdmissionTestAcquire(t, admission, false)
 	}
-	mediaSourceAdmissionTestCounts(t, admission, 4, 0, 0)
+	mediaSourceAdmissionTestCounts(t, admission, mediaSourceOwnerLimit, 0, 0)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	waiter, err := admission.enqueue(ctx, false)
@@ -55,14 +55,14 @@ func TestMediaSourceAdmissionPreservesFourForegroundOwners(t *testing.T) {
 	}
 	select {
 	case <-waiter.ready:
-		t.Fatal("the fifth foreground owner exceeded the process budget")
+		t.Fatal("an extra foreground owner exceeded the process budget")
 	default:
 	}
 	cancel()
 	if release, err := admission.wait(waiter); release != nil || !errors.Is(err, context.Canceled) {
 		t.Fatalf("queued cancellation acquired an owner: %v", err)
 	}
-	mediaSourceAdmissionTestCounts(t, admission, 4, 0, 0)
+	mediaSourceAdmissionTestCounts(t, admission, mediaSourceOwnerLimit, 0, 0)
 }
 
 func TestMediaSourceAdmissionLeavesForegroundCapacityUnderSlowAnalysis(t *testing.T) {
@@ -78,14 +78,14 @@ func TestMediaSourceAdmissionLeavesForegroundCapacityUnderSlowAnalysis(t *testin
 		t.Fatal(err)
 	}
 	foreground := mediaSourceAdmissionTestAcquire(t, admission, false)
-	mediaSourceAdmissionTestCounts(t, admission, 4, 3, 1)
+	mediaSourceAdmissionTestCounts(t, admission, analysisSourceOwnerLimit+1, analysisSourceOwnerLimit, 1)
 	select {
 	case <-background.ready:
 		t.Fatal("analysis consumed the foreground reserve")
 	default:
 	}
 	foreground()
-	mediaSourceAdmissionTestCounts(t, admission, 3, 3, 1)
+	mediaSourceAdmissionTestCounts(t, admission, analysisSourceOwnerLimit, analysisSourceOwnerLimit, 1)
 	analysisReleases[0]()
 	mediaSourceAdmissionTestWait(t, background.ready, "eligible analysis admission")
 	backgroundRelease, err := admission.wait(background)
@@ -93,7 +93,7 @@ func TestMediaSourceAdmissionLeavesForegroundCapacityUnderSlowAnalysis(t *testin
 		t.Fatal(err)
 	}
 	defer backgroundRelease()
-	mediaSourceAdmissionTestCounts(t, admission, 3, 3, 0)
+	mediaSourceAdmissionTestCounts(t, admission, analysisSourceOwnerLimit, analysisSourceOwnerLimit, 0)
 }
 
 func TestMediaSourceAdmissionGivesQueuedAnalysisItsFIFOOpportunity(t *testing.T) {
@@ -124,7 +124,7 @@ func TestMediaSourceAdmissionGivesQueuedAnalysisItsFIFOOpportunity(t *testing.T)
 		t.Fatal("newer foreground work jumped ahead of eligible analysis")
 	default:
 	}
-	mediaSourceAdmissionTestCounts(t, admission, 4, 1, 1)
+	mediaSourceAdmissionTestCounts(t, admission, mediaSourceOwnerLimit, 1, 1)
 	cancel()
 	if release, err := admission.wait(foreground); release != nil || !errors.Is(err, context.Canceled) {
 		t.Fatalf("queued foreground cancellation failed: %v", err)
@@ -150,7 +150,7 @@ func TestMediaSourceAdmissionCancellationReclaimsAnUnclaimedGrant(t *testing.T) 
 		t.Fatalf("cancellation retained an unclaimed grant: %v", err)
 	}
 	admission.release(waiter)
-	mediaSourceAdmissionTestCounts(t, admission, 3, 0, 0)
+	mediaSourceAdmissionTestCounts(t, admission, mediaSourceOwnerLimit-1, 0, 0)
 }
 
 func TestMediaSourceAdmissionImmediateGrantUsesNoQueueStorage(t *testing.T) {
@@ -167,7 +167,7 @@ func TestMediaSourceAdmissionImmediateGrantUsesNoQueueStorage(t *testing.T) {
 			t.Fatal("uncontended admission allocated a wakeup channel or queue backing")
 		}
 	}
-	mediaSourceAdmissionTestCounts(t, admission, 4, 3, 0)
+	mediaSourceAdmissionTestCounts(t, admission, mediaSourceOwnerLimit, analysisSourceOwnerLimit, 0)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	queued, err := admission.request(ctx, false, true)
@@ -230,13 +230,13 @@ func TestMediaSourceAdmissionImmediateGrantCannotSkipQueuedEligibleWork(t *testi
 	if newer.ready == nil || newer.granted {
 		t.Fatal("immediate admission bypassed an older eligible owner")
 	}
-	mediaSourceAdmissionTestCounts(t, admission, 4, 1, 1)
+	mediaSourceAdmissionTestCounts(t, admission, mediaSourceOwnerLimit, 1, 1)
 	cancel()
 	if release, err := admission.wait(newer); release != nil || !errors.Is(err, context.Canceled) {
 		t.Fatalf("newer queued source request did not cancel: %v", err)
 	}
 	admission.release(older)
-	mediaSourceAdmissionTestCounts(t, admission, 3, 0, 0)
+	mediaSourceAdmissionTestCounts(t, admission, mediaSourceOwnerLimit-1, 0, 0)
 }
 
 func TestMediaSourceAdmissionRetainsOnlyClearedBoundedQueueStorage(t *testing.T) {
@@ -334,7 +334,7 @@ func TestMediaSourceAdmissionFullBudgetDoesNotRescanWaitingContexts(t *testing.T
 	if observer.errors.Load() != before {
 		t.Fatal("a full source budget rescanned a waiting caller context")
 	}
-	mediaSourceAdmissionTestCounts(t, admission, 4, 0, 2)
+	mediaSourceAdmissionTestCounts(t, admission, mediaSourceOwnerLimit, 0, 2)
 }
 
 func mediaSourceAdmissionTestStore() *Store {
@@ -360,9 +360,10 @@ func (ctx *mediaSourceAdmissionTestQueuedContext) Done() <-chan struct{} {
 func TestMediaSourceOwnersAreSharedAcrossStoresAndLegacyWorkers(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	started, releaseWork := make(chan struct{}, 8), make(chan struct{})
-	results := make(chan error, 8)
-	stores := make([]*Store, 8)
+	totalStores := mediaSourceOwnerLimit + 4
+	started, releaseWork := make(chan struct{}, totalStores), make(chan struct{})
+	results := make(chan error, totalStores)
+	stores := make([]*Store, totalStores)
 	var legacyDone chan struct{}
 	var localSlots chan struct{}
 	var releaseOnce sync.Once
@@ -413,7 +414,7 @@ func TestMediaSourceOwnersAreSharedAcrossStoresAndLegacyWorkers(t *testing.T) {
 	mediaSourceAdmission.mu.Lock()
 	active := mediaSourceAdmission.active
 	mediaSourceAdmission.mu.Unlock()
-	if active != 4 {
+	if active != mediaSourceOwnerLimit {
 		t.Fatalf("separate Stores did not share the process owner budget: %d", active)
 	}
 	legacyCtx, cancelLegacy := context.WithCancel(context.Background())
@@ -472,10 +473,10 @@ func TestMediaSourceOwnersAreSharedAcrossStoresAndLegacyWorkers(t *testing.T) {
 			t.Fatal("source request did not return while its actual owner remained blocked")
 		}
 	}
-	if startedCount.Load() != 4 {
-		t.Fatalf("more than four foreground workers started across Stores: %d", startedCount.Load())
+	if startedCount.Load() != mediaSourceOwnerLimit {
+		t.Fatalf("unexpected foreground worker count across Stores: %d", startedCount.Load())
 	}
-	mediaSourceAdmissionTestCounts(t, mediaSourceAdmission, 4, 0, 0)
+	mediaSourceAdmissionTestCounts(t, mediaSourceAdmission, mediaSourceOwnerLimit, 0, 0)
 	releaseOnce.Do(func() { close(releaseWork) })
 }
 
@@ -485,7 +486,7 @@ func TestMediaSourceStoreForegroundEntersWhileThreeAnalysisOwnersAreBlocked(t *t
 	startedBackground := make(chan struct{}, analysisSourceOwnerLimit)
 	startedForeground := make(chan struct{})
 	releaseWork := make(chan struct{})
-	results := make(chan error, mediaSourceOwnerLimit)
+	results := make(chan error, analysisSourceOwnerLimit+1)
 	var releaseOnce sync.Once
 	t.Cleanup(func() {
 		backgroundStore.beginCloseMediaSources()
@@ -522,9 +523,9 @@ func TestMediaSourceStoreForegroundEntersWhileThreeAnalysisOwnersAreBlocked(t *t
 		results <- err
 	}()
 	mediaSourceAdmissionTestWait(t, startedForeground, "foreground work beside blocked analysis")
-	mediaSourceAdmissionTestCounts(t, mediaSourceAdmission, 4, 3, 0)
+	mediaSourceAdmissionTestCounts(t, mediaSourceAdmission, analysisSourceOwnerLimit+1, analysisSourceOwnerLimit, 0)
 	releaseOnce.Do(func() { close(releaseWork) })
-	for range mediaSourceOwnerLimit {
+	for range analysisSourceOwnerLimit + 1 {
 		select {
 		case err := <-results:
 			if err != nil {

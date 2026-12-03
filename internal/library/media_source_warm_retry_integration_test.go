@@ -81,6 +81,9 @@ func TestMediaSourceWarmPipelineFirstQueuedRefreshReleasesIO(t *testing.T) {
 			ctx, cancel := context.WithTimeout(fixture.ctx, 10*time.Second)
 			defer cancel()
 			background := []func(){mediaSourceWarmRetryTestHold(t, ctx, root, domain, true), mediaSourceWarmRetryTestHold(t, ctx, root, domain, true)}
+			for len(background) < mediaSourceRootOwnerLimit-1 {
+				background = append(background, mediaSourceWarmRetryTestHold(t, ctx, root, domain, false))
+			}
 			foreground := mediaSourceWarmRetryTestHold(t, ctx, root, domain, false)
 			profile := fixture.store.MediaSourceAdmissionProfile()
 			var checks atomic.Int32
@@ -98,10 +101,10 @@ func TestMediaSourceWarmPipelineFirstQueuedRefreshReleasesIO(t *testing.T) {
 			mediaSourceRootAdmissionTestQueue(t, ctx, mediaSourceAdmission, root, 1)
 			foreground()
 			mediaSourceAdmissionTestWait(t, trace.entered, "second fresh AUTH after yielding the first fair grant")
-			// Both background owners remain, but the refreshing foreground AUTH
+			// The retained owners remain, but the refreshing foreground AUTH
 			// owns no actual IO. It still owns its handoff, root pin and lifetime.
-			mediaSourceWarmPipelineTestCounts(t, root, 2, 1)
-			playbackMediaPipelineTestOwnerCounts(t, root, 2, 1)
+			mediaSourceWarmPipelineTestCounts(t, root, mediaSourceRootOwnerLimit-1, 1)
+			playbackMediaPipelineTestOwnerCounts(t, root, mediaSourceRootOwnerLimit-1, 1)
 			playbackMediaPipelineTestProfile(t, fixture.store, profile, 2, 0, 1, 1)
 			mediaSourceWarmRetryTestProfile(t, fixture.store, profile, 0, 1, 0, 1)
 			if checks.Load() != 0 {
@@ -147,6 +150,9 @@ func TestMediaSourceWarmPipelineSecondMissUsesBoundedFreshFallback(t *testing.T)
 				caller, cancelCaller := context.WithCancel(ctx)
 				defer cancelCaller()
 				background := []func(){mediaSourceWarmRetryTestHold(t, ctx, root, domain, true), mediaSourceWarmRetryTestHold(t, ctx, root, domain, true)}
+				for len(background) < mediaSourceRootOwnerLimit-1 {
+					background = append(background, mediaSourceWarmRetryTestHold(t, ctx, root, domain, false))
+				}
 				initial := mediaSourceWarmRetryTestHold(t, ctx, root, domain, false)
 				profile := fixture.store.MediaSourceAdmissionProfile()
 				before := mediaSourceWarmPipelineTestFileCount(t, fixture.path)
@@ -165,14 +171,14 @@ func TestMediaSourceWarmPipelineSecondMissUsesBoundedFreshFallback(t *testing.T)
 				mediaSourceRootAdmissionTestQueue(t, ctx, mediaSourceAdmission, root, 1)
 				initial()
 				mediaSourceAdmissionTestWait(t, trace.entered, "first queued refresh without foreground IO")
-				mediaSourceWarmPipelineTestCounts(t, root, 2, 1)
-				playbackMediaPipelineTestOwnerCounts(t, root, 2, 1)
+				mediaSourceWarmPipelineTestCounts(t, root, mediaSourceRootOwnerLimit-1, 1)
+				playbackMediaPipelineTestOwnerCounts(t, root, mediaSourceRootOwnerLimit-1, 1)
 				// Refill the foreground lane while AUTH2 is at its completion boundary.
 				// Its next pure try must miss and queue the final held-IO refresh.
 				foreground := mediaSourceWarmRetryTestHold(t, ctx, root, domain, false)
 				trace.release()
 				mediaSourceRootAdmissionTestQueue(t, ctx, mediaSourceAdmission, root, 1)
-				playbackMediaPipelineTestOwnerCounts(t, root, 3, 0)
+				playbackMediaPipelineTestOwnerCounts(t, root, mediaSourceRootOwnerLimit, 0)
 				playbackMediaPipelineTestProfile(t, fixture.store, profile, 2, 0, 2, 1)
 				mediaSourceWarmRetryTestProfile(t, fixture.store, profile, 0, 1, 0, 1)
 				if checks.Load() != 0 {
@@ -213,7 +219,7 @@ func TestMediaSourceWarmPipelineSecondMissUsesBoundedFreshFallback(t *testing.T)
 						t.Fatalf("canceled final queue reused authority or delivered: %v", result.err)
 					}
 					mediaSourceWarmPipelineTestCleanupQueued(t, ctx, root)
-					mediaSourceWarmPipelineTestCounts(t, root, 3, 1)
+					mediaSourceWarmPipelineTestCounts(t, root, mediaSourceRootOwnerLimit, 1)
 					foreground()
 				} else {
 					foreground()
@@ -271,6 +277,9 @@ func TestMediaSourceWarmPipelineFirstQueuedRefreshCancellationRetainsOwner(t *te
 	caller, cancelCaller := context.WithCancel(ctx)
 	defer cancelCaller()
 	background := []func(){mediaSourceWarmRetryTestHold(t, ctx, root, domain, true), mediaSourceWarmRetryTestHold(t, ctx, root, domain, true)}
+	for len(background) < mediaSourceRootOwnerLimit-1 {
+		background = append(background, mediaSourceWarmRetryTestHold(t, ctx, root, domain, false))
+	}
 	foreground := mediaSourceWarmRetryTestHold(t, ctx, root, domain, false)
 	profile := fixture.store.MediaSourceAdmissionProfile()
 	before := mediaSourceWarmPipelineTestFileCount(t, fixture.path)
@@ -289,8 +298,8 @@ func TestMediaSourceWarmPipelineFirstQueuedRefreshCancellationRetainsOwner(t *te
 	if result.file != nil || !errors.Is(result.err, context.Canceled) || checks.Load() != 0 {
 		t.Fatalf("canceled yielded AUTH delivered a descriptor or checked policy: %v", result.err)
 	}
-	mediaSourceWarmPipelineTestCounts(t, root, 2, 1)
-	playbackMediaPipelineTestOwnerCounts(t, root, 2, 1)
+	mediaSourceWarmPipelineTestCounts(t, root, mediaSourceRootOwnerLimit-1, 1)
+	playbackMediaPipelineTestOwnerCounts(t, root, mediaSourceRootOwnerLimit-1, 1)
 	drained := make(chan struct{})
 	go func() { fixture.store.mediaSourceOwners.owners.Wait(); close(drained) }()
 	select {

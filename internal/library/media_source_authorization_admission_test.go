@@ -100,7 +100,12 @@ func TestMediaSourceTryAdmissionNeverQueuesAndKeepsEligibleFIFO(t *testing.T) {
 	if release, granted, err := admission.tryAcquireRoot(context.Background(), false, mediaSourceRootKey{catalog: "catalog", id: "root-a"}, domainA); release != nil || granted || err != nil {
 		t.Fatalf("a failed transaction try retained ownership: %v", err)
 	}
-	mediaSourceAdmissionTestCounts(t, admission, 3, 0, 0)
+	mediaSourceAdmissionTestCounts(t, admission, mediaSourceRootOwnerLimit, 0, 0)
+	// Fill remaining global slots except one so older (root-b) and try (root-c)
+	// compete for the final global owner slot.
+	for index := mediaSourceRootOwnerLimit; index < mediaSourceOwnerLimit-1; index++ {
+		mediaSourceRootTestAcquire(t, admission, false, "catalog", "root-extra", t.TempDir())
+	}
 	older := &mediaSourceWaiter{ctx: context.Background(), root: mediaSourceRootKey{catalog: "catalog", id: "root-b"}, domain: domainB, ready: make(chan struct{})}
 	admission.mu.Lock()
 	admission.waiters = append(admission.waiters, older)
@@ -110,5 +115,5 @@ func TestMediaSourceTryAdmissionNeverQueuesAndKeepsEligibleFIFO(t *testing.T) {
 		t.Fatalf("transaction try jumped ahead of an older eligible owner: %v", err)
 	}
 	mediaSourceAdmissionTestWait(t, older.ready, "oldest eligible owner before transaction try")
-	mediaSourceAdmissionTestCounts(t, admission, 4, 0, 0)
+	mediaSourceAdmissionTestCounts(t, admission, mediaSourceOwnerLimit, 0, 0)
 }

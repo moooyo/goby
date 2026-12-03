@@ -40,7 +40,7 @@ func TestMediaSourceRootSaturationLeavesAnotherDomainCapacityAndFIFO(t *testing.
 	old := mediaSourceRootTestQueue(t, admission, context.Background(), false, "catalog", "root-a", domainA)
 	newer := mediaSourceRootTestQueue(t, admission, context.Background(), false, "catalog", "root-a", domainA)
 	healthy := mediaSourceRootTestAcquire(t, admission, false, "catalog", "root-b", domainB)
-	mediaSourceAdmissionTestCounts(t, admission, 4, 0, 2)
+	mediaSourceAdmissionTestCounts(t, admission, mediaSourceRootOwnerLimit+1, 0, 2)
 	healthy()
 	select {
 	case <-old.ready:
@@ -71,7 +71,7 @@ func TestMediaSourceRootFullFaultQueueDoesNotRejectHealthyDomain(t *testing.T) {
 		t.Fatalf("a full root queue admitted another blocked waiter: %v", err)
 	}
 	mediaSourceRootTestAcquire(t, admission, false, "catalog", "root-b", domainB)
-	mediaSourceAdmissionTestCounts(t, admission, 4, 0, mediaSourceScopedQueueLimit)
+	mediaSourceAdmissionTestCounts(t, admission, mediaSourceRootOwnerLimit+1, 0, mediaSourceScopedQueueLimit)
 }
 
 func TestMediaSourceRootAnalysisReserveSurvivesFullBackgroundQueue(t *testing.T) {
@@ -84,7 +84,7 @@ func TestMediaSourceRootAnalysisReserveSurvivesFullBackgroundQueue(t *testing.T)
 		mediaSourceRootTestQueue(t, admission, context.Background(), true, "catalog", "root", domain)
 	}
 	mediaSourceRootTestAcquire(t, admission, false, "catalog", "root", domain)
-	mediaSourceAdmissionTestCounts(t, admission, 3, 2, mediaSourceScopedQueueLimit)
+	mediaSourceAdmissionTestCounts(t, admission, analysisSourceRootOwnerLimit+1, analysisSourceRootOwnerLimit, mediaSourceScopedQueueLimit)
 }
 
 func TestMediaSourceRootDifferentCatalogsShareNestedConfiguredDomains(t *testing.T) {
@@ -94,7 +94,9 @@ func TestMediaSourceRootDifferentCatalogsShareNestedConfiguredDomains(t *testing
 	other := t.TempDir()
 	mediaSourceRootTestAcquire(t, admission, false, "catalog-a", "same-id", parent)
 	mediaSourceRootTestAcquire(t, admission, false, "catalog-b", "same-id", child)
-	mediaSourceRootTestAcquire(t, admission, false, "catalog-b", "other-id", child)
+	for index := 2; index < mediaSourceRootOwnerLimit; index++ {
+		mediaSourceRootTestAcquire(t, admission, false, "catalog-b", "other-id", child)
+	}
 	blocked := mediaSourceRootTestQueue(t, admission, context.Background(), false, "catalog-c", "third-id", parent)
 	select {
 	case <-blocked.ready:
@@ -102,7 +104,7 @@ func TestMediaSourceRootDifferentCatalogsShareNestedConfiguredDomains(t *testing
 	default:
 	}
 	mediaSourceRootTestAcquire(t, admission, false, "catalog-d", "same-id", other)
-	mediaSourceAdmissionTestCounts(t, admission, 4, 0, 1)
+	mediaSourceAdmissionTestCounts(t, admission, mediaSourceRootOwnerLimit+1, 0, 1)
 }
 
 func TestMediaSourceRootDomainComparisonUsesPathComponents(t *testing.T) {
@@ -113,7 +115,7 @@ func TestMediaSourceRootDomainComparisonUsesPathComponents(t *testing.T) {
 		mediaSourceRootTestAcquire(t, admission, false, "catalog-a", "root-a", domain)
 	}
 	mediaSourceRootTestAcquire(t, admission, false, "catalog-b", "root-b", filepath.Join(parent, "media-other"))
-	mediaSourceAdmissionTestCounts(t, admission, 4, 0, 0)
+	mediaSourceAdmissionTestCounts(t, admission, mediaSourceRootOwnerLimit+1, 0, 0)
 }
 
 func TestMediaSourceRootNestedChildrenRetainTheirSharedAncestorBudget(t *testing.T) {
@@ -125,7 +127,9 @@ func TestMediaSourceRootNestedChildrenRetainTheirSharedAncestorBudget(t *testing
 			mediaSourceRootTestAcquire(t, admission, background, "catalog-a", "parent", parent)
 			mediaSourceRootTestAcquire(t, admission, background, "catalog-b", "child-a", childA)
 			if !background {
-				mediaSourceRootTestAcquire(t, admission, false, "catalog-c", "child-b", childB)
+				for index := 2; index < mediaSourceRootOwnerLimit; index++ {
+					mediaSourceRootTestAcquire(t, admission, false, "catalog-c", "child-b", childB)
+				}
 			}
 			blocked := mediaSourceRootTestQueue(t, admission, context.Background(), background, "catalog-d", "incoming", childB)
 			select {
@@ -139,7 +143,13 @@ func TestMediaSourceRootNestedChildrenRetainTheirSharedAncestorBudget(t *testing
 				mediaSourceRootTestAcquire(t, admission, false, "catalog-c", "child-b", childB)
 			}
 			mediaSourceRootTestAcquire(t, admission, false, "catalog-e", "independent", t.TempDir())
-			mediaSourceAdmissionTestCounts(t, admission, 4, map[bool]int{false: 0, true: 2}[background], 1)
+			wantActive := mediaSourceRootOwnerLimit + 1
+			wantBackground := 0
+			if background {
+				wantActive = analysisSourceRootOwnerLimit + 2
+				wantBackground = analysisSourceRootOwnerLimit
+			}
+			mediaSourceAdmissionTestCounts(t, admission, wantActive, wantBackground, 1)
 		})
 	}
 }

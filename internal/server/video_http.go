@@ -53,6 +53,52 @@ func (s *Server) videoStream(w http.ResponseWriter, r *http.Request) {
 	}
 	prepare, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
+	// Direct Play requests open and verify the media file once without
+	// planning subtitles or probing hardware transcoding devices.
+	if fast, fastErr := classifyVideoOriginalRequest(values, container); fastErr == nil && fast.eligible {
+		if fast.forced {
+			if capErr := s.originals.checkOwnerCapacity(principal); capErr != nil {
+				if errors.Is(capErr, identity.ErrUnauthorized) {
+					s.identityError(w, r, capErr)
+				} else if errors.Is(capErr, library.ErrBusy) {
+					w.Header().Set("Retry-After", "2")
+					apiError(w, r, http.StatusTooManyRequests, "stream_limit", "The authenticated owner has reached its active media stream limit.")
+				} else if errors.Is(capErr, context.Canceled) {
+					if r.Context().Err() == nil {
+						apiError(w, r, http.StatusServiceUnavailable, "media_cancelled", "The original media response was cancelled.")
+					}
+				} else {
+					s.libraryError(w, r, capErr)
+				}
+				return
+			}
+		}
+		file, source, content, err := s.library.OpenDirectOriginalMediaFor(prepare, r.Context(), librarySubject(principal, principal.User.ID), r.PathValue("Id"), values["mediasourceid"])
+		if err != nil {
+			if errors.Is(err, library.ErrBusy) {
+				w.Header().Set("Retry-After", "2")
+				apiError(w, r, http.StatusTooManyRequests, "stream_limit", "The active original media response limit has been reached.")
+			} else if r.Context().Err() == nil {
+				s.videoError(w, r, err)
+			}
+			return
+		}
+		if strings.EqualFold(source.Item.Type, "Audio") {
+			_ = content.Close()
+			s.videoError(w, r, library.ErrNotFound)
+			return
+		}
+		originalContainer := videoContainer(media.CanonicalContainer(playbackMediaInfo(source.Item), source.Item.Path))
+		if fast.container == "" || fast.container == originalContainer {
+			s.serveOriginalMedia(w, r, file, source, content)
+			return
+		}
+		_ = content.Close()
+		if fast.forced {
+			s.videoError(w, r, errVideoRequestUnsupported)
+			return
+		}
+	}
 	file, source, err := s.library.OpenMediaFor(prepare, librarySubject(principal, principal.User.ID), r.PathValue("Id"), values["mediasourceid"])
 	if err != nil {
 		s.videoError(w, r, err)

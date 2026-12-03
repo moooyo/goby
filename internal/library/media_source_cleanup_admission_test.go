@@ -30,7 +30,7 @@ func TestMediaSourceCleanupAdmissionUsesIndependentQueueAndEligiblePriority(t *t
 	mediaSourceAdmissionTestWait(t, cleanup.ready, "cleanup before older ordinary opens")
 	admission.mu.Lock()
 	defer admission.mu.Unlock()
-	if admission.active != 3 || len(admission.waiters) != mediaSourceScopedQueueLimit {
+	if admission.active != mediaSourceRootOwnerLimit || len(admission.waiters) != mediaSourceScopedQueueLimit {
 		t.Fatalf("cleanup priority broke actual owner or waiting bounds: owners=%d waiters=%d", admission.active, len(admission.waiters))
 	}
 }

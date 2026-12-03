@@ -60,10 +60,10 @@ func TestMediaSourceQueueFactMissThenImmediatePreservesFacts(t *testing.T) {
 	if err != nil || release == nil || queued || !factsPresent || cleared != 0 {
 		t.Fatalf("immediate fallback invalidated fresh facts: queued=%t cleared=%d error=%v", queued, cleared, err)
 	}
-	mediaSourceAdmissionTestCounts(t, admission, 3, 0, 0)
+	mediaSourceAdmissionTestCounts(t, admission, mediaSourceRootOwnerLimit, 0, 0)
 	release()
 	release()
-	mediaSourceAdmissionTestCounts(t, admission, 2, 0, 0)
+	mediaSourceAdmissionTestCounts(t, admission, mediaSourceRootOwnerLimit-1, 0, 0)
 	for _, finish := range held {
 		finish()
 	}
@@ -118,7 +118,7 @@ func TestMediaSourceQueueFactCancellationAfterReadyReclaimsGrant(t *testing.T) {
 	if release != nil || !queued || !errors.Is(err, context.Canceled) || cleared != 1 {
 		t.Fatalf("canceled unclaimed grant hid its queue fact or capacity: queued=%t cleared=%d error=%v", queued, cleared, err)
 	}
-	mediaSourceAdmissionTestCounts(t, admission, 2, 0, 0)
+	mediaSourceAdmissionTestCounts(t, admission, mediaSourceRootOwnerLimit-1, 0, 0)
 	for _, finish := range held {
 		finish()
 	}
@@ -170,9 +170,9 @@ func TestMediaSourceQueueFactCallbackPanicReleasesQueuedOrReadyOwner(t *testing.
 			if recovered != marker {
 				t.Fatalf("callback panic did not propagate after reclaiming its owner: %v", recovered)
 			}
-			want := 3
+			want := mediaSourceRootOwnerLimit
 			if ready {
-				want = 2
+				want = mediaSourceRootOwnerLimit - 1
 			}
 			mediaSourceAdmissionTestCounts(t, admission, want, 0, 0)
 			for _, finish := range held {

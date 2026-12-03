@@ -7,19 +7,20 @@ import (
 	"time"
 )
 
-// The data pool has eleven application connections after catalog ownership.
-// Eight complete source-authority reads permit overlap with binding/barrier
-// queries. Seven per root/domain preserve one auth slot for another domain.
-// This is an admission budget, not physical reservation against other catalog
-// operations sharing that pool. Unclassified reads are limited to one and
-// conservatively count against every root/domain, including future arrivals.
-var mediaSourceAuthorizationAdmission = newMediaSourceAdmissionWithLimits(mediaSourceAdmissionLimits{8, 3, 7, 2, 1})
+// The data pool has twenty-three application connections after catalog ownership.
+// Sixteen complete source-authority reads permit overlap with binding/barrier
+// queries and playback progress updates. Fourteen per root/domain preserve two
+// auth slots for another domain. This is an admission budget, not physical
+// reservation against other catalog operations sharing that pool. Unclassified
+// reads are limited to one and conservatively count against every root/domain,
+// including future arrivals.
+var mediaSourceAuthorizationAdmission = newMediaSourceAdmissionWithLimits(mediaSourceAdmissionLimits{16, 4, 14, 3, 1})
 
 // A HLS handoff owner spans authority preparation, opened source descriptors,
 // publication readback and ACK. Unlike actual IO, it may remain owned during
 // database waits. Temporary root/parent descriptors and non-HLS source opens
 // have separate bounds; this is not a process-wide total descriptor limit.
-var mediaSourceHandoffAdmission = newMediaSourceAdmissionWithLimits(mediaSourceAdmissionLimits{8, 3, 7, 2, 1})
+var mediaSourceHandoffAdmission = newMediaSourceAdmissionWithLimits(mediaSourceAdmissionLimits{16, 4, 14, 3, 1})
 
 type mediaSourceAuthorizationRouteKey struct{}
 type mediaSourceAuthorizationOwnedKey struct{}

@@ -79,6 +79,72 @@ func videoUnsupportedTransforms(source playback.Source, values map[string]string
 	return nil
 }
 
+var videoConversionQueryParameters = []string{
+	"videocodec", "audiocodec", "videobitrate", "audiobitrate", "maxstreamingbitrate", "maxvideobitrate", "maxaudiobitrate",
+	"width", "height", "maxwidth", "maxheight", "framerate", "maxframerate", "audiochannels", "maxaudiochannels", "audiobitdepth",
+	"transcodingmaxaudiochannels", "audiosamplerate", "maxsamplerate", "videostreamindex", "audiostreamindex", "allowvideostreamcopy",
+	"allowaudiostreamcopy", "allowinterlacedvideostreamcopy", "enableautostreamcopy", "protocol", "transcodingprotocol", "transcodingcontainer",
+	"allowvideoseekalignment",
+	"copytimestamps", "breakonnonkeyframes", "enablempegtsm2tsmode", "burnsubtitles", "burninsubtitles", "deinterlace", "deinterlacevideo",
+	"enabletonemapping", "tonemapping", "enablehdr", "hdr", "audiofilter", "videofilter", "filtercomplex", "subtitlecodec", "manifestsubtitles",
+	"segmentcontainer", "segmentlength", "minsegments", "channelmap", "channelmapping", "tonemappingalgorithm", "videoprofile", "videobitdepth", "videolevel",
+	"pixelformat", "colortransfer", "colorspace", "colorprimaries", "transcodeseekinfo",
+	"subtitlemethod", "subtitledeliverymethod", "subtitlestreamindex", "subtitleoffsetticks", "livestreamid", "videorange", "videorangetype",
+}
+
+type videoOriginalFastPath struct {
+	eligible  bool
+	forced    bool
+	container string
+}
+
+// classifyVideoOriginalRequest detects Direct Play requests before any planning
+// file open so they can open and verify the media file once instead of twice.
+func classifyVideoOriginalRequest(values map[string]string, suffix string) (videoOriginalFastPath, error) {
+	values, err := hlsQueryValues(values)
+	if err != nil {
+		return videoOriginalFastPath{}, errVideoRequestInvalid
+	}
+	options, err := audioParseOptions(values)
+	if err != nil {
+		return videoOriginalFastPath{}, errVideoRequestInvalid
+	}
+	if raw, exists := values["startpositionticks"]; exists {
+		position, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || position < 0 {
+			return videoOriginalFastPath{}, errVideoRequestInvalid
+		}
+	}
+	container := videoContainer(suffix)
+	if raw := values["container"]; raw != "" {
+		selector, err := audioSelector(raw)
+		if err != nil {
+			return videoOriginalFastPath{}, errVideoRequestInvalid
+		}
+		selector = videoContainer(selector)
+		if container != "" && container != selector {
+			return videoOriginalFastPath{}, errVideoRequestInvalid
+		}
+		container = selector
+	}
+	explicit := options.static != nil && !*options.static
+	if !explicit {
+		for _, name := range videoConversionQueryParameters {
+			if _, supplied := values[name]; supplied {
+				explicit = true
+				break
+			}
+		}
+	}
+	if options.static != nil && *options.static {
+		return videoOriginalFastPath{eligible: true, forced: true, container: container}, nil
+	}
+	if !explicit {
+		return videoOriginalFastPath{eligible: true, forced: container == "", container: container}, nil
+	}
+	return videoOriginalFastPath{}, nil
+}
+
 func videoRequestDecision(source playback.Source, values map[string]string, suffix string, limits playback.ConversionLimits) (videoRequestResult, error) {
 	return videoRequestDecisionWithPlanningInfo(source, values, suffix, limits, nil)
 }
@@ -120,18 +186,7 @@ func videoRequestDecisionWithPlanningInfo(source playback.Source, values map[str
 	}
 	originalContainer := videoContainer(media.CanonicalContainer(source.Info, source.Path))
 	explicit := options.static != nil && !*options.static
-	for _, name := range []string{
-		"videocodec", "audiocodec", "videobitrate", "audiobitrate", "maxstreamingbitrate", "maxvideobitrate", "maxaudiobitrate",
-		"width", "height", "maxwidth", "maxheight", "framerate", "maxframerate", "audiochannels", "maxaudiochannels", "audiobitdepth",
-		"transcodingmaxaudiochannels", "audiosamplerate", "maxsamplerate", "videostreamindex", "audiostreamindex", "allowvideostreamcopy",
-		"allowaudiostreamcopy", "allowinterlacedvideostreamcopy", "enableautostreamcopy", "protocol", "transcodingprotocol", "transcodingcontainer",
-		"allowvideoseekalignment",
-		"copytimestamps", "breakonnonkeyframes", "enablempegtsm2tsmode", "burnsubtitles", "burninsubtitles", "deinterlace", "deinterlacevideo",
-		"enabletonemapping", "tonemapping", "enablehdr", "hdr", "audiofilter", "videofilter", "filtercomplex", "subtitlecodec", "manifestsubtitles",
-		"segmentcontainer", "segmentlength", "minsegments", "channelmap", "channelmapping", "tonemappingalgorithm", "videoprofile", "videobitdepth", "videolevel",
-		"pixelformat", "colortransfer", "colorspace", "colorprimaries", "transcodeseekinfo",
-		"subtitlemethod", "subtitledeliverymethod", "subtitlestreamindex", "subtitleoffsetticks", "livestreamid", "videorange", "videorangetype",
-	} {
+	for _, name := range videoConversionQueryParameters {
 		_, supplied := values[name]
 		explicit = explicit || supplied
 	}
