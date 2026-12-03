@@ -70,7 +70,7 @@ func (h *hlsRuntime) applyPlaybackSnapshot(play library.PlaySession) {
 			play.PositionTicks > previous.position+hlsProductionLookaheadTicks)
 		if !hlsLegacyDemandPlan(session.key.plan) {
 			privateWindow := session.windowGraph != nil && !session.windowGraph.fallback || session.admission != nil &&
-				(session.admission.first == hlsGeneratedGraphPreparation || session.admission.spec.Plan.HLS.Window.RequireInputEvidence)
+				(session.admission.first == hlsGeneratedGraphPreparation || isGeneratedWindowSlotPlan(session.admission.spec.Plan))
 			if privateWindow {
 				seek = hlsGeneratedReportSeek(hlsGeneratedWindowInitialComparison(previous, session.demand), session.demand, session.key.plan.SegmentSeconds)
 				if pending := session.admission; seek && pending != nil {

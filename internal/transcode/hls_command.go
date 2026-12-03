@@ -74,11 +74,27 @@ func buildGeneratedHLSArgs(p Plan, threads int) ([]string, error) {
 			keyframes := "expr:gte(t,n_forced*" + strconv.Itoa(p.SegmentSeconds) + ")"
 			if p.SourceMode == "stream" {
 				keyframes = "expr:if(isnan(prev_forced_t),1,gte(t,prev_forced_t+" + strconv.Itoa(p.SegmentSeconds) + "))"
+			} else if p.HLS.Window.NativeClockVersion == GeneratedWindowNativeClockV3 {
+				keyframes = "expr:eq(n,0)"
 			}
 			args = append(args, "-c:v", codec, "-threads:v", strconv.Itoa(videoExecutionThreads(p, encode, threads)), "-bf", "0", "-force_key_frames", keyframes)
 			args = appendHLSVideoFilter(args, rendition, decode, encode)
 			if p.FrameRate > 0 {
-				args = append(args, "-r", strconv.FormatFloat(p.FrameRate, 'f', -1, 64), "-g", strconv.Itoa(int(math.Ceil(p.FrameRate*float64(p.SegmentSeconds)))))
+				if p.HLS.Window.NativeClockVersion == GeneratedWindowNativeClockV3 {
+					if rateText, ok := GeneratedWindowFrameRateString(p.FrameRate); ok {
+						slotFrames, exactFrames := GeneratedWindowSlotFrameCount(p.StartTicks, generatedHLSEndTicks(p), p.FrameRate)
+						gop := int(slotFrames)
+						if gop < 1 {
+							gop = int(math.Ceil(p.FrameRate * float64(p.SegmentSeconds)))
+						}
+						args = append(args, "-r", rateText, "-g", strconv.Itoa(gop))
+						if exactFrames && generatedHLSEndTicks(p) < p.DurationTicks {
+							args = append(args, "-frames:v", strconv.FormatInt(slotFrames, 10))
+						}
+					}
+				} else {
+					args = append(args, "-r", strconv.FormatFloat(p.FrameRate, 'f', -1, 64), "-g", strconv.Itoa(int(math.Ceil(p.FrameRate*float64(p.SegmentSeconds)))))
+				}
 			}
 			args = appendVideoEncoderOptions(args, rendition, encode, threads)
 			args = AppendVideoColorArgs(args, p)
@@ -105,6 +121,8 @@ func buildGeneratedHLSArgs(p Plan, threads int) ([]string, error) {
 			filter := ""
 			if p.AudioSampleSeek {
 				filter = audioSampleSeekFilter(p, sampleRate)
+			} else if p.HLS.Window.NativeClockVersion == GeneratedWindowNativeClockV3 {
+				filter = "aresample=async=1:first_pts=0"
 			}
 			if filter = appendDownMixAudioFilter(p, filter); filter != "" {
 				args = append(args, "-af", filter)
@@ -160,6 +178,7 @@ func buildGeneratedHLSArgs(p Plan, threads int) ([]string, error) {
 			flags += "+discont_start"
 		}
 		avoidNegative, segmentOptions := "make_zero", "mpegts_copyts=1"
+		hlsTime := p.SegmentSeconds
 		if p.HLS.Window.NativeClockVersion == GeneratedWindowNativeClockV1 {
 			avoidNegative, segmentOptions = "disabled", "mpegts_copyts=1:avoid_negative_ts=disabled"
 			args = append(args, "-output_ts_offset", tickSeconds(p.StartTicks))
@@ -168,12 +187,24 @@ func buildGeneratedHLSArgs(p Plan, threads int) ([]string, error) {
 			avoidNegative, segmentOptions = "disabled", "use_editlist=0:avoid_negative_ts=disabled:movflags=+frag_discont"
 			args = append(args, "-output_ts_offset", tickSeconds(p.StartTicks))
 		}
+		if p.HLS.Window.NativeClockVersion == GeneratedWindowNativeClockV3 {
+			spanSeconds := int((generatedHLSEndTicks(p) - p.StartTicks + ticksPerSecond - 1) / ticksPerSecond)
+			if spanSeconds > hlsTime {
+				hlsTime = spanSeconds
+			}
+			if segmentType == "fmp4" {
+				avoidNegative, segmentOptions = "disabled", "use_editlist=0:avoid_negative_ts=disabled:movflags=+frag_discont"
+			} else {
+				avoidNegative, segmentOptions = "disabled", "mpegts_copyts=1:avoid_negative_ts=disabled"
+			}
+			args = append(args, "-output_ts_offset", tickSeconds(generatedWindowAVOutputOffsetTicks(p)))
+		}
 		args = append(args, "-avoid_negative_ts", avoidNegative, "-max_muxing_queue_size", "1024", "-f", "hls", "-hls_segment_type", segmentType,
-			"-hls_time", strconv.Itoa(p.SegmentSeconds), "-hls_list_size", "0", "-hls_playlist_type", "event", "-hls_flags", flags, "-start_number", strconv.Itoa(generatedHLSStartNumber(p)))
+			"-hls_time", strconv.Itoa(hlsTime), "-hls_list_size", "0", "-hls_playlist_type", "event", "-hls_flags", flags, "-start_number", strconv.Itoa(generatedHLSStartNumber(p)))
 		if segmentType == "fmp4" {
 			args = append(args, "-hls_fmp4_init_filename", prefix+"init.mp4")
 		}
-		if segmentType == "mpegts" || p.HLS.Window.NativeClockVersion == GeneratedWindowNativeClockV2 {
+		if segmentType == "mpegts" || p.HLS.Window.NativeClockVersion == GeneratedWindowNativeClockV2 || p.HLS.Window.NativeClockVersion == GeneratedWindowNativeClockV3 {
 			args = append(args, "-hls_segment_options", segmentOptions)
 		}
 		args = append(args, "-hls_segment_filename", prefix+"segment-%06d."+extension, HLSPlaylistName(index, p.HLS.RenditionCount))

@@ -1,7 +1,6 @@
 package server
 
 import (
-	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/transcode"
 )
 
@@ -22,8 +21,12 @@ func newHLSGeneratedWindowBudgetHistory(budget *hlsInitializationBudget, graphID
 	if err != nil {
 		return nil, err
 	}
-	period := int64(basePlan.SegmentSeconds) * media.TicksPerSecond
-	if nativeClockVersion != transcode.GeneratedWindowNativeClockV2 || entries < 1 || entries > transcode.MaxTimelineSegments ||
+	period, err := hlsGeneratedWindowHistoryPeriod(basePlan, nativeClockVersion)
+	if err != nil {
+		return nil, transcode.ErrInvalidTimeline
+	}
+	if (nativeClockVersion != transcode.GeneratedWindowNativeClockV2 && nativeClockVersion != transcode.GeneratedWindowNativeClockV3) ||
+		entries < 1 || entries > transcode.MaxTimelineSegments ||
 		int64(entries) != (basePlan.DurationTicks-1)/period+1 {
 		return nil, transcode.ErrInvalidTimeline
 	}
@@ -59,7 +62,10 @@ func (history *hlsGeneratedWindowBudgetHistory) validateAndRemember(graphID, sou
 		plan.HLS.Window.StartNumber >= history.lease.entries || plan.HLS.Window.StartNumber >= transcode.MaxTimelineSegments {
 		return transcode.ErrInvalidTimeline
 	}
-	period := int64(base.SegmentSeconds) * media.TicksPerSecond
+	period, err := hlsGeneratedWindowHistoryPeriod(base, history.nativeClockVersion)
+	if err != nil {
+		return transcode.ErrInvalidTimeline
+	}
 	start := int64(plan.HLS.Window.StartNumber) * period
 	if start >= base.DurationTicks || plan.StartTicks != start || plan.HLS.Window.EndTicks != start+min(period, base.DurationTicks-start) {
 		return transcode.ErrInvalidTimeline
@@ -91,6 +97,30 @@ func (graph *hlsGeneratedWindowGraph) rememberBinding(graphID string, binding hl
 	}
 	plan, closure, emission := binding.plan, binding.closure, binding.nativeEmission
 	count := max(1, plan.HLS.RenditionCount)
+	if plan.HLS.SegmentType == "fmp4" && plan.HLS.Window.NativeClockVersion == transcode.GeneratedWindowNativeClockV3 {
+		if !transcode.GeneratedWindowAVNativeClockEligible(plan) ||
+			closure.NativeClockVersion != transcode.GeneratedWindowNativeClockV3 ||
+			closure.StartTicks != plan.StartTicks || closure.EndTicks != plan.HLS.Window.EndTicks ||
+			closure.Number != plan.HLS.Window.StartNumber || closure.RenditionCount != count ||
+			!binding.artifacts.valid(binding.artifacts.producerID, plan) {
+			return transcode.ErrInvalidTimeline
+		}
+		var initDigests [transcode.MaxHLSRenditions][32]byte
+		for variant := 0; variant < transcode.MaxHLSRenditions; variant++ {
+			out := closure.Output[variant]
+			if variant >= count {
+				if out != (transcode.GeneratedSegmentBounds{}) {
+					return transcode.ErrInvalidTimeline
+				}
+				continue
+			}
+			if out.InitializationSHA256 == ([32]byte{}) || out.SegmentSHA256 == ([32]byte{}) {
+				return transcode.ErrInvalidTimeline
+			}
+			initDigests[variant] = out.InitializationSHA256
+		}
+		return graph.initialization.validateAndRemember(graphID, graph.endpoint.SourceIdentity, binding.artifacts, initDigests)
+	}
 	if plan.HLS.SegmentType != "fmp4" || plan.HLS.Window.NativeClockVersion != transcode.GeneratedWindowNativeClockV2 ||
 		!transcode.GeneratedWindowFMP4NativeClockEligible(plan) ||
 		!plan.HLS.Window.RequireInputEvidence || closure.NativeClockVersion != transcode.GeneratedWindowNativeClockV2 ||

@@ -90,7 +90,7 @@ func (h *hlsRuntime) selectManualGeneratedMode(session *hlsSession) error {
 	if graph := session.windowGraph; graph != nil && !graph.fallback {
 		return errHLSRequestInvalid
 	}
-	if session.admission != nil && (session.admission.first == hlsGeneratedGraphPreparation || session.admission.spec.Plan.HLS.Window.RequireInputEvidence) {
+	if session.admission != nil && (session.admission.first == hlsGeneratedGraphPreparation || isGeneratedWindowSlotPlan(session.admission.spec.Plan)) {
 		return transcode.ErrBusy
 	}
 	if h.generatedWindowsEnabled && session.windowGraph == nil {

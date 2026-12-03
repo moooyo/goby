@@ -26,6 +26,13 @@ type hlsGeneratedWindowInitializationHistory struct {
 	slots              map[int]hlsGeneratedWindowInitializationEpoch
 }
 
+func hlsGeneratedWindowHistoryPeriod(base transcode.Plan, nativeClockVersion uint8) (int64, error) {
+	if nativeClockVersion == transcode.GeneratedWindowNativeClockV3 {
+		return transcode.GeneratedWindowSlotDurationTicks(base.SegmentSeconds, base.FrameRate)
+	}
+	return int64(base.SegmentSeconds) * media.TicksPerSecond, nil
+}
+
 func newHLSGeneratedWindowInitializationHistory(graphID, sourceIdentity string, basePlan transcode.Plan, nativeClockVersion uint8) (hlsGeneratedWindowInitializationHistory, error) {
 	var empty hlsGeneratedWindowInitializationHistory
 	count := basePlan.HLS.RenditionCount
@@ -38,7 +45,10 @@ func newHLSGeneratedWindowInitializationHistory(graphID, sourceIdentity string, 
 	if _, err := hex.DecodeString(sourceIdentity); err != nil {
 		return empty, transcode.ErrInvalidTimeline
 	}
-	period := int64(basePlan.SegmentSeconds) * media.TicksPerSecond
+	period, err := hlsGeneratedWindowHistoryPeriod(basePlan, nativeClockVersion)
+	if err != nil {
+		return empty, transcode.ErrUnsupportedTimeline
+	}
 	if (basePlan.DurationTicks+period-1)/period > transcode.MaxTimelineSegments {
 		return empty, transcode.ErrUnsupportedTimeline
 	}
@@ -66,7 +76,10 @@ func (history *hlsGeneratedWindowInitializationHistory) validateAndRemember(grap
 		plan.HLS.Window.StartNumber >= transcode.MaxTimelineSegments {
 		return transcode.ErrInvalidTimeline
 	}
-	period := int64(base.SegmentSeconds) * media.TicksPerSecond
+	period, err := hlsGeneratedWindowHistoryPeriod(base, history.nativeClockVersion)
+	if err != nil {
+		return transcode.ErrInvalidTimeline
+	}
 	start := int64(plan.HLS.Window.StartNumber) * period
 	if start >= base.DurationTicks || plan.StartTicks != start || plan.HLS.Window.EndTicks != start+min(period, base.DurationTicks-start) {
 		return transcode.ErrInvalidTimeline

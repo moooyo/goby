@@ -58,13 +58,20 @@ func hlsGeneratedWindowArtifactSetFromPlaylists(producerID string, plan transcod
 	invalid := func() (hlsGeneratedWindowArtifactSet, error) {
 		return hlsGeneratedWindowArtifactSet{}, transcode.ErrInvalidTimeline
 	}
-	if producerID == "" || transcode.ValidatePlan(plan) != nil || !plan.HLS.Window.RequireInputEvidence {
+	if producerID == "" || transcode.ValidatePlan(plan) != nil || !isGeneratedWindowSlotPlan(plan) {
 		return invalid()
 	}
 	set.producerID = producerID
 	set.plan = plan
 	count := max(1, plan.HLS.RenditionCount)
 	duration := plan.HLS.Window.EndTicks - plan.StartTicks
+	var maxDurationDiff int64
+	if plan.HLS.Window.NativeClockVersion == transcode.GeneratedWindowNativeClockV3 {
+		if num, den, ok := transcode.GeneratedWindowFrameRate(plan.FrameRate); ok {
+			frameTicks := (10_000_000*den + num - 1) / num
+			maxDurationDiff = 2*frameTicks + 500_000
+		}
+	}
 	for variant := 0; variant < transcode.MaxHLSRenditions; variant++ {
 		list := lists[variant]
 		if variant >= count {
@@ -80,9 +87,16 @@ func hlsGeneratedWindowArtifactSetFromPlaylists(producerID string, plan transcod
 		initialization.initialization = true
 		mediaName := hlsGeneratedWindowExactResourceName(plan, media)
 		initName := hlsGeneratedWindowExactResourceName(plan, initialization)
+		diff := int64(0)
+		if len(list.Segments) == 1 {
+			diff = list.Segments[0].DurationTicks - duration
+			if diff < 0 {
+				diff = -diff
+			}
+		}
 		if mediaName == "" || duration <= 0 || !list.Ended || list.Type != "EVENT" ||
 			list.Sequence != int64(media.number) || len(list.Segments) != 1 || list.Segments[0].Number != int64(media.number) ||
-			list.Segments[0].Name != mediaName || !list.Segments[0].Discontinuity || list.Segments[0].DurationTicks != duration ||
+			list.Segments[0].Name != mediaName || !list.Segments[0].Discontinuity || diff > maxDurationDiff ||
 			list.InitName != initName || identities[variant][0] == "" ||
 			initName == "" && identities[variant][1] != "" || initName != "" && identities[variant][1] == "" {
 			return invalid()
@@ -123,7 +137,7 @@ func (set hlsGeneratedWindowArtifactSet) resourceForExactName(producerID string,
 }
 
 func (set hlsGeneratedWindowArtifactSet) valid(producerID string, plan transcode.Plan) bool {
-	if producerID == "" || producerID != set.producerID || plan != set.plan || transcode.ValidatePlan(plan) != nil || !plan.HLS.Window.RequireInputEvidence {
+	if producerID == "" || producerID != set.producerID || plan != set.plan || transcode.ValidatePlan(plan) != nil || !isGeneratedWindowSlotPlan(plan) {
 		return false
 	}
 	count := max(1, plan.HLS.RenditionCount)

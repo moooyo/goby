@@ -98,6 +98,9 @@ func HLSWindowSourceAnchorTicks(p Plan, clock HLSMuxClock) (*big.Rat, error) {
 	if p.HLS.Window.NativeClockVersion == GeneratedWindowNativeClockV2 {
 		return generatedWindowFMP4NativeSourceAnchor(p, clock)
 	}
+	if p.HLS.Window.NativeClockVersion == GeneratedWindowNativeClockV3 {
+		return generatedWindowAVSourceAnchor(p, clock)
+	}
 	packet := new(big.Int).Mul(big.NewInt(clock.PTS), big.NewInt(clock.TimeBaseNumerator))
 	packet.Mul(packet, big.NewInt(ticksPerSecond))
 	anchor := new(big.Rat).SetFrac(packet, big.NewInt(clock.TimeBaseDenominator))

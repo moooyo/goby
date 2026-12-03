@@ -92,27 +92,58 @@ func hlsGeneratedWindowTimeline(plan transcode.Plan, info media.Info, endpoint t
 }
 
 func hlsGeneratedWindowSlotPlan(base transcode.Plan, timeline transcode.Timeline, number int) (transcode.Plan, error) {
-	if transcode.ValidatePlan(base) != nil || base.StartTicks != 0 || number < 0 || number >= transcode.MaxTimelineSegments || number >= len(timeline.Segments) || base.HLS.Window != (transcode.HLSWindow{}) ||
-		!transcode.GeneratedWindowClosureEligible(base) {
+	if transcode.ValidatePlan(base) != nil || base.StartTicks != 0 || number < 0 || number >= transcode.MaxTimelineSegments || number >= len(timeline.Segments) || base.HLS.Window != (transcode.HLSWindow{}) {
 		return transcode.Plan{}, transcode.ErrInvalidTimeline
 	}
-	nominal := int64(base.SegmentSeconds) * media.TicksPerSecond
+	if transcode.GeneratedWindowClosureEligible(base) {
+		nominal := int64(base.SegmentSeconds) * media.TicksPerSecond
+		count := (base.DurationTicks + nominal - 1) / nominal
+		start := int64(number) * nominal
+		duration := min(nominal, base.DurationTicks-start)
+		slot := timeline.Segments[number]
+		if count > transcode.MaxTimelineSegments || int64(len(timeline.Segments)) != count ||
+			timeline.TargetDuration != int((min(base.DurationTicks, nominal)+media.TicksPerSecond-1)/media.TicksPerSecond) ||
+			slot.Number != number || slot.StartTicks != start || slot.DurationTicks != duration || duration <= 0 ||
+			duration*int64(base.FrameRate)%media.TicksPerSecond != 0 {
+			return transcode.Plan{}, transcode.ErrInvalidTimeline
+		}
+		window := base
+		window.StartTicks = slot.StartTicks
+		window.HLS.Window = transcode.HLSWindow{EndTicks: slot.StartTicks + slot.DurationTicks, StartNumber: number,
+			RequireInputEvidence: true}
+		window.HLS.Window.NativeClockVersion = hlsGeneratedWindowNativeClockVersion(window)
+		if window.HLS.Window.NativeClockVersion == 0 {
+			return transcode.Plan{}, transcode.ErrUnsupportedTimeline
+		}
+		if err := transcode.ValidatePlan(window); err != nil {
+			return transcode.Plan{}, err
+		}
+		return window, nil
+	}
+	if !transcode.GeneratedWindowAVEligible(base) {
+		return transcode.Plan{}, transcode.ErrInvalidTimeline
+	}
+	nominal, err := transcode.GeneratedWindowSlotDurationTicks(base.SegmentSeconds, base.FrameRate)
+	if err != nil {
+		return transcode.Plan{}, transcode.ErrInvalidTimeline
+	}
 	count := (base.DurationTicks + nominal - 1) / nominal
 	start := int64(number) * nominal
 	duration := min(nominal, base.DurationTicks-start)
 	slot := timeline.Segments[number]
 	if count > transcode.MaxTimelineSegments || int64(len(timeline.Segments)) != count ||
 		timeline.TargetDuration != int((min(base.DurationTicks, nominal)+media.TicksPerSecond-1)/media.TicksPerSecond) ||
-		slot.Number != number || slot.StartTicks != start || slot.DurationTicks != duration || duration <= 0 ||
-		duration*int64(base.FrameRate)%media.TicksPerSecond != 0 {
+		slot.Number != number || slot.StartTicks != start || slot.DurationTicks != duration || duration <= 0 {
 		return transcode.Plan{}, transcode.ErrInvalidTimeline
 	}
 	window := base
 	window.StartTicks = slot.StartTicks
-	window.HLS.Window = transcode.HLSWindow{EndTicks: slot.StartTicks + slot.DurationTicks, StartNumber: number,
-		RequireInputEvidence: true}
-	window.HLS.Window.NativeClockVersion = hlsGeneratedWindowNativeClockVersion(window)
-	if window.HLS.Window.NativeClockVersion == 0 {
+	window.HLS.Window = transcode.HLSWindow{
+		EndTicks:           slot.StartTicks + slot.DurationTicks,
+		StartNumber:        number,
+		NativeClockVersion: transcode.GeneratedWindowNativeClockV3,
+	}
+	if !transcode.GeneratedWindowAVNativeClockEligible(window) {
 		return transcode.Plan{}, transcode.ErrUnsupportedTimeline
 	}
 	if err := transcode.ValidatePlan(window); err != nil {

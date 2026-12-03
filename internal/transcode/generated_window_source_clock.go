@@ -41,6 +41,12 @@ func validateGeneratedWindowNativeClock(p Plan) error {
 		}
 		return nil
 	}
+	if p.HLS.Window.NativeClockVersion == GeneratedWindowNativeClockV3 {
+		if !GeneratedWindowAVNativeClockEligible(p) {
+			return ErrInvalidPlan
+		}
+		return nil
+	}
 	if p.HLS.Window.NativeClockVersion != GeneratedWindowNativeClockV1 || !GeneratedWindowNativeClockEligible(p) {
 		return ErrInvalidPlan
 	}

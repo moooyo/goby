@@ -42,3 +42,43 @@ func (m *Manager) GeneratedWindowInputEvidence(ctx context.Context, scope Scope,
 		}
 	}
 }
+
+// WaitGeneratedWindowCompleted waits until a bounded generated window job has
+// reached terminal completion with settled cache accounting and persistence.
+func (m *Manager) WaitGeneratedWindowCompleted(ctx context.Context, scope Scope, id string) (Record, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return Record{}, err
+		}
+		m.mu.Lock()
+		job, err := m.lookupLocked(scope, id)
+		if err == nil {
+			err = jobError(job)
+		}
+		if err != nil {
+			m.mu.Unlock()
+			return Record{}, err
+		}
+		if !hasHLSWindow(job.record.Spec.Plan) {
+			m.mu.Unlock()
+			return Record{}, ErrInvalidPlan
+		}
+		if job.finished {
+			if job.record.State != "completed" || job.accountingUnknown || job.accountingPending {
+				m.mu.Unlock()
+				return Record{}, ErrOutputUnavailable
+			}
+			record := job.record
+			m.touchLocked(job)
+			m.mu.Unlock()
+			return record, nil
+		}
+		changed := job.changed
+		m.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return Record{}, ctx.Err()
+		case <-changed:
+		}
+	}
+}

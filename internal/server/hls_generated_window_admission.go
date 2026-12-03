@@ -73,8 +73,10 @@ func (h *hlsRuntime) prepareGeneratedWindowGraph(ctx context.Context, session *h
 			}
 			return graph, nil
 		}
+		eligible := transcode.GeneratedWindowClosureEligible(session.key.plan) ||
+			(transcode.GeneratedWindowAVEligible(session.key.plan) && h.supportsGeneratedAVWindowWaiter())
 		if _, supported := h.manager.(hlsGeneratedWindowJobs); !supported ||
-			!transcode.GeneratedWindowClosureEligible(session.key.plan) ||
+			!eligible ||
 			(session.key.plan.HLS.SegmentType != "mpegts" && session.key.plan.HLS.SegmentType != "fmp4") {
 			session.windowGraph = &hlsGeneratedWindowGraph{fallback: true}
 			session.mu.Unlock()
@@ -122,7 +124,10 @@ func (h *hlsRuntime) prepareGeneratedWindowGraph(ctx context.Context, session *h
 		}
 		pending := newHLSAdmission(ctx, session, transcode.Spec{Scope: session.key.scope, SourceStamp: session.key.stamp, Plan: session.key.plan}, hlsGeneratedGraphPreparation, hlsGeneratedGraphPreparation)
 		pending.installPlaybackInput(playbackInput, playbackWorker)
-		segmentTicks := int64(session.key.plan.SegmentSeconds) * media.TicksPerSecond
+		segmentTicks, err := transcode.GeneratedWindowSlotDurationTicks(session.key.plan.SegmentSeconds, session.key.plan.FrameRate)
+		if err != nil {
+			segmentTicks = int64(session.key.plan.SegmentSeconds) * media.TicksPerSecond
+		}
 		pending.anchorTicks = start / segmentTicks * segmentTicks
 		pending.anchorEndTicks = min(pending.anchorTicks+segmentTicks, session.key.plan.DurationTicks)
 		session.admission = pending
@@ -158,7 +163,15 @@ func waitGeneratedWindowAdmission(ctx context.Context, session *hlsSession, pend
 	}
 }
 
+func (h *hlsRuntime) supportsGeneratedAVWindowWaiter() bool {
+	_, ok := h.manager.(hlsGeneratedAVWindowWaiter)
+	return ok
+}
+
 func (h *hlsRuntime) generatedGraphSourceEvidence(ctx context.Context, session *hlsSession, input *os.File, sourceInfo media.Info, start int64) (*hlsGeneratedWindowGraph, transcode.Plan, error) {
+	if !transcode.GeneratedWindowClosureEligible(session.key.plan) && transcode.GeneratedWindowAVEligible(session.key.plan) {
+		return h.generatedAVGraphSourceEvidence(ctx, session, input, sourceInfo, start)
+	}
 	probeSource := func(probeCtx context.Context) (hlsGeneratedWindowSourceEvidence, error) {
 		var empty hlsGeneratedWindowSourceEvidence
 		select {

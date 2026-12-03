@@ -94,7 +94,7 @@ func TestGeneratedWindowBudgetHistoryConstructorRequiresExactCapacityAndV2(t *te
 		"integer overflow":  func(a *arguments) { a.entries = int(^uint(0) >> 1) },
 		"generic clock":     func(a *arguments) { a.version = 0 },
 		"TS clock":          func(a *arguments) { a.version = transcode.GeneratedWindowNativeClockV1 },
-		"unknown clock":     func(a *arguments) { a.version = 3 },
+		"unknown clock":     func(a *arguments) { a.version = 4 },
 	} {
 		t.Run(name, func(t *testing.T) {
 			budget := &hlsInitializationBudget{}

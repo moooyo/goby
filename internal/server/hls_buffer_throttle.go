@@ -67,7 +67,7 @@ func (h *hlsRuntime) bufferThrottleAdmissionLocked(session *hlsSession, plan tra
 	graph := session.windowGraph
 	demand := playbackBufferDemandLocked(session)
 	if !session.bufferThrottle.enabled || !demand.Known || session.demand.paused || graph == nil ||
-		graph.fallback || !graph.published || !plan.HLS.Window.RequireInputEvidence || plan.OutputMode != "" ||
+		graph.fallback || !graph.published || !isGeneratedWindowSlotPlan(plan) || plan.OutputMode != "" ||
 		plan.SourceMode != "" || plan.VideoStreamIndex < 0 || !transcode.VideoEncodingSupported(plan.VideoCodec) {
 		session.bufferThrottle.admissionPaused = false
 		return false, nil

@@ -15,12 +15,25 @@ import (
 // This evidence still needs normally completed source input association before
 // the publisher can assign an exact source range to the segment.
 func MeasureGeneratedWindowSegment(ctx context.Context, ffprobe string, plan Plan, initialization, segment *os.File) (GeneratedSegmentBounds, error) {
+	if ValidatePlan(plan) != nil || !plan.HLS.Window.RequireInputEvidence || !GeneratedWindowClosureEligible(plan) {
+		return GeneratedSegmentBounds{}, ErrInvalidPlan
+	}
+	return measureGeneratedWindowSegment(ctx, ffprobe, plan, initialization, segment)
+}
+
+// MeasureGeneratedAVWindowSegment verifies physical framing, full A/V packet
+// envelopes, and first-frame H.264 restartability for one NativeClockV3 segment.
+func MeasureGeneratedAVWindowSegment(ctx context.Context, ffprobe string, plan Plan, initialization, segment *os.File) (GeneratedSegmentBounds, error) {
+	if ValidatePlan(plan) != nil || plan.HLS.Window.NativeClockVersion != GeneratedWindowNativeClockV3 || !GeneratedWindowAVNativeClockEligible(plan) {
+		return GeneratedSegmentBounds{}, ErrInvalidPlan
+	}
+	return measureGeneratedWindowSegment(ctx, ffprobe, plan, initialization, segment)
+}
+
+func measureGeneratedWindowSegment(ctx context.Context, ffprobe string, plan Plan, initialization, segment *os.File) (GeneratedSegmentBounds, error) {
 	var empty GeneratedSegmentBounds
 	if err := ctx.Err(); err != nil {
 		return empty, err
-	}
-	if ValidatePlan(plan) != nil || !plan.HLS.Window.RequireInputEvidence || !GeneratedWindowClosureEligible(plan) {
-		return empty, ErrInvalidPlan
 	}
 	if segment == nil || plan.HLS.SegmentType == "fmp4" && initialization == nil || plan.HLS.SegmentType == "mpegts" && initialization != nil {
 		return empty, ErrInvalidInput

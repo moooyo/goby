@@ -116,7 +116,7 @@ func (h *hlsRuntime) generatedWindowSlotResource(ctx context.Context, session *h
 			return empty, nil, transcode.ErrOutputUnavailable
 		}
 		if pending := session.admission; pending != nil {
-			if pending.first != number || pending.last != number || !pending.spec.Plan.HLS.Window.RequireInputEvidence {
+			if pending.first != number || pending.last != number || !isGeneratedWindowSlotPlan(pending.spec.Plan) {
 				// An old or unrelated GET cannot revoke the current private work.
 				session.mu.Unlock()
 				return empty, nil, transcode.ErrBusy

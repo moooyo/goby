@@ -121,6 +121,20 @@ func (h *hlsRuntime) closedGeneratedWindow(ctx context.Context, session *hlsSess
 		return record, empty, transcode.ErrInvalidPlan
 	}
 	plan = actualPlan
+	if plan.HLS.Window.NativeClockVersion == transcode.GeneratedWindowNativeClockV3 {
+		waiter, ok := h.manager.(hlsGeneratedAVWindowWaiter)
+		if !ok {
+			return record, empty, transcode.ErrUnsupportedTimeline
+		}
+		terminal, err := waiter.WaitGeneratedWindowCompleted(ctx, session.key.scope, record.ID)
+		if err != nil {
+			return record, empty, err
+		}
+		if terminal.State != "completed" || terminal.Spec != record.Spec || terminal.Spec.Plan != plan {
+			return record, empty, transcode.ErrOutputUnavailable
+		}
+		return h.closedGeneratedAVWindow(ctx, session, source, endpoint, plan, terminal, jobs)
+	}
 	input, err := jobs.GeneratedWindowInputEvidence(ctx, session.key.scope, record.ID)
 	if err != nil {
 		return record, empty, err
@@ -265,11 +279,18 @@ func hlsGeneratedWindowPlaylistArtifact(plan transcode.Plan, list transcode.Medi
 
 func hlsGeneratedWindowVariantCount(plan transcode.Plan) (int, bool) {
 	count := plan.HLS.RenditionCount
-	if count < 0 || count == 1 || count > transcode.MaxHLSRenditions ||
-		plan.HLS.SegmentType != "mpegts" && (plan.HLS.SegmentType != "fmp4" || !transcode.GeneratedWindowFMP4NativeClockEligible(plan)) {
+	if count < 0 || count == 1 || count > transcode.MaxHLSRenditions {
 		return 0, false
 	}
-	return max(1, count), true
+	if plan.HLS.SegmentType == "mpegts" {
+		return max(1, count), true
+	}
+	if plan.HLS.SegmentType == "fmp4" &&
+		(transcode.GeneratedWindowFMP4NativeClockEligible(plan) ||
+			plan.HLS.Window.NativeClockVersion == transcode.GeneratedWindowNativeClockV3 && transcode.GeneratedWindowAVNativeClockEligible(plan)) {
+		return max(1, count), true
+	}
+	return 0, false
 }
 
 func hlsGeneratedWindowVariantArtifact(plan transcode.Plan, list transcode.MediaPlaylist, variant int) bool {
@@ -315,6 +336,34 @@ func hlsGeneratedWindowBindingResource(binding hlsGeneratedWindowBinding, resour
 			return hlsGeneratedWindowBinding{}, false
 		}
 		return hlsGeneratedWindowBindingVariant(binding, resource.variant)
+	}
+	if binding.plan.HLS.SegmentType == "fmp4" && binding.plan.HLS.Window.NativeClockVersion == transcode.GeneratedWindowNativeClockV3 {
+		count := max(1, binding.plan.HLS.RenditionCount)
+		if binding.closure.NativeClockVersion != transcode.GeneratedWindowNativeClockV3 ||
+			!transcode.GeneratedWindowAVNativeClockEligible(binding.plan) ||
+			binding.closure.StartTicks != binding.plan.StartTicks || binding.closure.EndTicks != binding.plan.HLS.Window.EndTicks ||
+			binding.closure.Number != planNumber(binding.plan) || binding.closure.RenditionCount != count {
+			return hlsGeneratedWindowBinding{}, false
+		}
+		for index := 0; index < transcode.MaxHLSRenditions; index++ {
+			out := binding.closure.Output[index]
+			if index >= count {
+				if out != (transcode.GeneratedSegmentBounds{}) {
+					return hlsGeneratedWindowBinding{}, false
+				}
+			} else if out.InitializationSHA256 == ([32]byte{}) || out.SegmentSHA256 == ([32]byte{}) {
+				return hlsGeneratedWindowBinding{}, false
+			}
+		}
+		artifact, valid := binding.artifacts.selectResource(binding.producer.id, binding.plan, resource)
+		if !valid {
+			return hlsGeneratedWindowBinding{}, false
+		}
+		binding.artifactName, binding.artifactIdentity = artifact.name, artifact.identity
+		binding.redirectPin = nil
+		binding.redirectPins = [transcode.MaxHLSRenditions]*transcode.ReadHandle{}
+		binding.initializationPins = [transcode.MaxHLSRenditions]*transcode.ReadHandle{}
+		return binding, true
 	}
 	if binding.plan.HLS.SegmentType != "fmp4" || binding.closure.NativeClockVersion != transcode.GeneratedWindowNativeClockV2 ||
 		binding.plan.HLS.Window.NativeClockVersion != transcode.GeneratedWindowNativeClockV2 ||
