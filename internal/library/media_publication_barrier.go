@@ -99,3 +99,35 @@ func (s *Store) openPublicMediaSource(ctx context.Context, source indexedMediaSo
 	delivered = true
 	return file, nil
 }
+
+// openPublicMediaSourceWarm prefers the cached approved *os.Root descriptor
+// when warm (reducing cold directory opens) while preserving the exact
+// root-binding, metadata identity, and post-open publication barrier checks.
+func (s *Store) openPublicMediaSourceWarm(ctx context.Context, source indexedMediaSource) (*os.File, error) {
+	warm, err := s.borrowWarmMediaSourceRoot(source.root)
+	if err != nil {
+		return nil, err
+	}
+	if warm == nil {
+		return s.openPublicMediaSource(ctx, source)
+	}
+	if err := s.checkMediaSourceRootAdmission(ctx, source); err != nil {
+		_ = warm.releasePrimary(ctx)
+		return nil, err
+	}
+	file, err := warm.openMediaSourceAndRelease(ctx, source)
+	if err != nil {
+		return nil, err
+	}
+	delivered := false
+	defer func() {
+		if !delivered {
+			_ = file.Close()
+		}
+	}()
+	if err := s.checkOpenedMediaPublication(ctx, source); err != nil {
+		return nil, err
+	}
+	delivered = true
+	return file, nil
+}

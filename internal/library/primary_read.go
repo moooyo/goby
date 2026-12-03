@@ -133,11 +133,11 @@ func (s *originalMediaReadSource) Close() error {
 }
 
 const (
-	originalMediaReadOwnersLimit           = 32
+	originalMediaReadOwnersLimit           = 64
 	originalMediaReadBackgroundOwnersLimit = 6
-	originalMediaReadRootOwnersLimit       = 24
+	originalMediaReadRootOwnersLimit       = 56
 	originalMediaReadRootBackgroundLimit   = 6
-	originalMediaReadDomainOwnersLimit     = 24
+	originalMediaReadDomainOwnersLimit     = 56
 	originalMediaReadDomainBackgroundLimit = 6
 )
 
@@ -146,7 +146,7 @@ func newOriginalMediaReadRuntime() (*primaryio.Governor, *primaryio.OwnerRuntime
 		Owners: originalMediaReadOwnersLimit, BackgroundOwners: originalMediaReadBackgroundOwnersLimit,
 		RootOwners: originalMediaReadRootOwnersLimit, RootBackgroundOwners: originalMediaReadRootBackgroundLimit,
 		DomainOwners: originalMediaReadDomainOwnersLimit, DomainBackgroundOwners: originalMediaReadDomainBackgroundLimit,
-		Queued: 128, RootQueued: 64, DomainQueued: 64,
+		Queued: 192, RootQueued: 96, DomainQueued: 96,
 	})
 	if err != nil {
 		panic("invalid original media read governor defaults")
@@ -201,7 +201,7 @@ func (s *Store) primaryReadRoute(hint mediaSourceRootHint) (primaryio.Route, err
 // file is borrowed only for cancellation by the existing HTTP guard; callers
 // must read through content and finish descriptor ownership with content.Close.
 func (s *Store) OpenOriginalMediaFor(ctx context.Context, subject Subject, itemID, sourceID, expectedETag string) (*os.File, MediaFile, *primaryio.ReadSeeker, error) {
-	return s.openOriginalMediaFor(ctx, subject, itemID, sourceID, expectedETag, s.openPublicMediaSource)
+	return s.openOriginalMediaFor(ctx, subject, itemID, sourceID, expectedETag, s.openPublicMediaSourceWarm)
 }
 
 // OpenDirectOriginalMediaFor opens an original media file directly for delivery
@@ -212,7 +212,7 @@ func (s *Store) OpenDirectOriginalMediaFor(prepare, ctx context.Context, subject
 	readSnapshot := func(ctx context.Context, subject Subject, itemID, sourceID string) (indexedMediaSource, error) {
 		return s.readMediaRevalidationFor(ctx, subject, itemID, sourceID, false)
 	}
-	return s.openPreparedOriginalReadFor(prepare, ctx, subject, itemID, sourceID, "", false, readSnapshot, s.openPublicMediaSource)
+	return s.openPreparedOriginalReadFor(prepare, ctx, subject, itemID, sourceID, "", false, readSnapshot, s.openPublicMediaSourceWarm)
 }
 
 // The private opener seam lets integration fixtures retain a real syscall owner
@@ -297,48 +297,80 @@ func (s *Store) openPreparedOriginalReadFor(prepare, ctx context.Context, subjec
 		finish()
 	}()
 	var route primaryio.Route
-	file, source, err = s.runPreparedMediaSourceWorker(opening, false, func(ctx context.Context) (mediaSourceRootHint, error) {
-		hint, err := s.readMediaSourceRootHint(ctx, itemID)
-		if err != nil {
-			return mediaSourceRootHint{}, err
-		}
-		route, err = s.primaryReadRoute(hint)
-		if err != nil {
-			return mediaSourceRootHint{}, err
-		}
-		domainClaim, err = originalMediaReadDomains.acquire(route.Domains[0])
-		if err != nil {
-			return mediaSourceRootHint{}, err
-		}
-		return hint, nil
-	}, func(ctx context.Context) (*os.File, MediaFile, error) {
-		snapshot, err := readSnapshot(ctx, subject, itemID, sourceID)
-		if err != nil {
-			return nil, MediaFile{}, err
-		}
-		if hint, governed := ctx.Value(mediaSourceRootContextKey{}).(mediaSourceRootHint); governed {
-			if snapshot.root != hint.root {
-				return nil, MediaFile{}, fmt.Errorf("%w: %w: source root changed while queued", ErrUnavailable, ErrSourceChanged)
+	for attempt := 0; attempt < 2; attempt++ {
+		usedCachedHint := false
+		staleHint := false
+		file, source, err = s.runPreparedMediaSourceWorker(opening, false, func(ctx context.Context) (mediaSourceRootHint, error) {
+			var (
+				hint    mediaSourceRootHint
+				hintErr error
+			)
+			if attempt == 0 {
+				hint, usedCachedHint, hintErr = s.readMediaSourceRootHintCached(ctx, itemID)
+			} else {
+				hint, hintErr = s.readMediaSourceRootHint(ctx, itemID)
+				if hintErr == nil && taskSourceGrant(ctx) == nil {
+					s.rootHints.put(itemID, hint)
+				}
 			}
-			if snapshot.rootBindingRevision != hint.bindingRevision {
-				return nil, MediaFile{}, fmt.Errorf("%w: %w: source binding changed while queued", ErrUnavailable, ErrSourceChanged)
+			if hintErr != nil {
+				return mediaSourceRootHint{}, hintErr
 			}
-			ctx = mediaSourceRootVerifiedContext(ctx)
+			route, hintErr = s.primaryReadRoute(hint)
+			if hintErr != nil {
+				return mediaSourceRootHint{}, hintErr
+			}
+			domainClaim, hintErr = originalMediaReadDomains.acquire(route.Domains[0])
+			if hintErr != nil {
+				return mediaSourceRootHint{}, hintErr
+			}
+			return hint, nil
+		}, func(ctx context.Context) (*os.File, MediaFile, error) {
+			snapshot, err := readSnapshot(ctx, subject, itemID, sourceID)
+			if err != nil {
+				if usedCachedHint && errors.Is(err, ErrNotFound) {
+					s.rootHints.delete(itemID)
+				}
+				return nil, MediaFile{}, err
+			}
+			if hint, governed := ctx.Value(mediaSourceRootContextKey{}).(mediaSourceRootHint); governed {
+				if snapshot.root != hint.root {
+					if usedCachedHint {
+						s.rootHints.delete(itemID)
+						staleHint = true
+					}
+					return nil, MediaFile{}, fmt.Errorf("%w: %w: source root changed while queued", ErrUnavailable, ErrSourceChanged)
+				}
+				if snapshot.rootBindingRevision != hint.bindingRevision {
+					if usedCachedHint {
+						s.rootHints.delete(itemID)
+						staleHint = true
+					}
+					return nil, MediaFile{}, fmt.Errorf("%w: %w: source binding changed while queued", ErrUnavailable, ErrSourceChanged)
+				}
+				ctx = mediaSourceRootVerifiedContext(ctx)
+			}
+			if requireETag && snapshot.mediaFile.ETag != expectedETag {
+				return nil, MediaFile{}, fmt.Errorf("%w: %w: original media snapshot changed before delivery", ErrUnavailable, ErrSourceChanged)
+			}
+			opened, err := opener(ctx, snapshot)
+			if err != nil {
+				// The actual source worker closes a nonnil error result while still
+				// holding source-open I/O admission and Store lifetime.
+				return opened, MediaFile{}, err
+			}
+			return opened, snapshot.mediaFile, nil
+		}, func(ctx context.Context) error {
+			_, err := readSnapshot(ctx, subject, itemID, sourceID)
+			return err
+		})
+		if staleHint && attempt == 0 {
+			domainClaim.release()
+			domainClaim = nil
+			continue
 		}
-		if requireETag && snapshot.mediaFile.ETag != expectedETag {
-			return nil, MediaFile{}, fmt.Errorf("%w: %w: original media snapshot changed before delivery", ErrUnavailable, ErrSourceChanged)
-		}
-		opened, err := opener(ctx, snapshot)
-		if err != nil {
-			// The actual source worker closes a nonnil error result while still
-			// holding source-open I/O admission and Store lifetime.
-			return opened, MediaFile{}, err
-		}
-		return opened, snapshot.mediaFile, nil
-	}, func(ctx context.Context) error {
-		_, err := readSnapshot(ctx, subject, itemID, sourceID)
-		return err
-	})
+		break
+	}
 	ownedFile = file
 	if err != nil {
 		return nil, MediaFile{}, nil, err

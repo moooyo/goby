@@ -111,8 +111,16 @@ func (s *Store) BuildIngestedVideoSeekIndexes(ctx context.Context, childID, libr
 	if executable == "" {
 		return ErrInvalidInput
 	}
+	var tool *media.VideoSeekTool
 	return s.buildIngestedVideoSeekIndexes(ctx, childID, libraryID, fence, report, func(work context.Context, file *os.File, info media.Info) ([]media.VideoSeekIndex, error) {
-		return media.AnalyzeProgressiveSeekIngest(work, executable, file, info)
+		if tool == nil || tool.VerifyUnchanged() != nil {
+			resolved, err := media.ResolveVideoSeekTool(media.WithBackgroundProcess(work), executable)
+			if err != nil {
+				return nil, err
+			}
+			tool = resolved
+		}
+		return media.AnalyzeProgressiveSeekIngestWithTool(work, tool, file, info)
 	})
 }
 

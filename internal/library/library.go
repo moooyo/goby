@@ -234,6 +234,7 @@ type Store struct {
 	rootAnchorReferences map[*os.Root]*rootAnchorReference
 	rootOpens            sync.WaitGroup
 	rootClosures         sync.WaitGroup
+	rootHints            mediaSourceRootHintCache
 
 	catalogListener      atomic.Pointer[catalogChangeListener]
 	catalogChangesClosed atomic.Bool

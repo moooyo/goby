@@ -44,3 +44,15 @@ func AnalyzeProgressiveSeekIngest(ctx context.Context, executable string, file *
 	info.VideoSeekIndexes = nil
 	return AnalyzeVideoSeekIndexes(WithBackgroundProcess(ctx), executable, file, info)
 }
+
+// AnalyzeProgressiveSeekIngestWithTool reuses a batch-verified executable
+// identity across files while checking stat identity before and after each run.
+func AnalyzeProgressiveSeekIngestWithTool(ctx context.Context, tool *VideoSeekTool, file *os.File, info Info) ([]VideoSeekIndex, error) {
+	stream := ProgressiveSeekIngestStream(info)
+	if stream == nil {
+		return nil, ctx.Err()
+	}
+	info.Streams = []Stream{*stream}
+	info.VideoSeekIndexes = nil
+	return analyzeVideoSeekIndexesWithTool(WithBackgroundProcess(ctx), "", tool, file, info)
+}

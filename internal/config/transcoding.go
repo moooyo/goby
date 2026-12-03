@@ -16,8 +16,11 @@ import (
 // policy. Load enables conversion by default; an entirely zero value disables
 // it so callers constructing Config directly opt in explicitly.
 type TranscodingConfig struct {
-	Enabled               bool
-	NativeHLS3SPilot      bool
+	Enabled bool
+	// ExplicitlyDisabled distinguishes an explicit GOBY_TRANSCODING_ENABLED=false
+	// deployment from an uninitialized zero-valued TranscodingConfig struct.
+	ExplicitlyDisabled  bool
+	NativeHLS3SPilot    bool
 	GeneratedHLSWindows   bool
 	CacheDirectory        string
 	Threads               int
@@ -78,6 +81,7 @@ func loadTranscoding() (TranscodingConfig, error) {
 	if err != nil {
 		return TranscodingConfig{}, fmt.Errorf("GOBY_TRANSCODING_ENABLED must be a boolean")
 	}
+	c.ExplicitlyDisabled = !c.Enabled
 	c.NativeHLS3SPilot, err = strconv.ParseBool(env("GOBY_NATIVE_HLS_3S_PILOT", "false"))
 	if err != nil {
 		return TranscodingConfig{}, fmt.Errorf("GOBY_NATIVE_HLS_3S_PILOT must be a boolean")

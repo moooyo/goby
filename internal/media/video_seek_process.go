@@ -29,6 +29,54 @@ func VideoSeekToolIdentity(ctx context.Context, executable string) (string, stri
 	return videoSeekToolIdentity(ctx, executable, &videoSeekToolHashes)
 }
 
+// VideoSeekTool retains a verified executable identity across a batch of
+// seek-index files so unchanged binaries are checked via stat identity rather
+// than re-reading the binary and spawning `-version` twice per file.
+type VideoSeekTool struct {
+	executable string
+	resolved   string
+	identity   string
+	stamp      string
+	info       os.FileInfo
+}
+
+func ResolveVideoSeekTool(ctx context.Context, executable string) (*VideoSeekTool, error) {
+	resolved, identity, err := VideoSeekToolIdentity(ctx, executable)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return nil, err
+	}
+	stamp, err := VideoSeekSourceIdentity(info)
+	if err != nil {
+		return nil, err
+	}
+	return &VideoSeekTool{
+		executable: executable,
+		resolved:   resolved,
+		identity:   identity,
+		stamp:      stamp,
+		info:       info,
+	}, nil
+}
+
+func (t *VideoSeekTool) VerifyUnchanged() error {
+	if t == nil || t.resolved == "" || t.identity == "" || t.info == nil {
+		return fmt.Errorf("video seek tool identity is uninitialized")
+	}
+	current, err := os.Stat(t.resolved)
+	if err != nil {
+		return err
+	}
+	stamp, err := VideoSeekSourceIdentity(current)
+	if err != nil || stamp != t.stamp || !os.SameFile(t.info, current) {
+		return fmt.Errorf("video seek executable changed during batch analysis")
+	}
+	return nil
+}
+
 func videoSeekToolIdentity(ctx context.Context, executable string, cache *videoSeekToolHashCache) (string, string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", "", err
@@ -97,6 +145,10 @@ func videoSeekToolIdentity(ctx context.Context, executable string, cache *videoS
 // budget-exhausted evidence leaves a playable source without indexes. Caller
 // cancellation, source mutation, and unproved retirement remain hard failures.
 func AnalyzeVideoSeekIndexes(ctx context.Context, executable string, file *os.File, info Info, probeExecutables ...string) (indexes []VideoSeekIndex, resultErr error) {
+	return analyzeVideoSeekIndexesWithTool(ctx, executable, nil, file, info, probeExecutables...)
+}
+
+func analyzeVideoSeekIndexesWithTool(ctx context.Context, executable string, tool *VideoSeekTool, file *os.File, info Info, probeExecutables ...string) (indexes []VideoSeekIndex, resultErr error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -118,7 +170,7 @@ func AnalyzeVideoSeekIndexes(ctx context.Context, executable string, file *os.Fi
 			indexes, resultErr = nil, errors.Join(resultErr, err)
 		}
 	}()
-	if !info.FormatStartKnown || info.DurationTicks <= 0 || info.DurationTicks > MaxVideoSeekDurationTicks || strings.TrimSpace(executable) == "" {
+	if !info.FormatStartKnown || info.DurationTicks <= 0 || info.DurationTicks > MaxVideoSeekDurationTicks || (tool == nil && strings.TrimSpace(executable) == "") {
 		return nil, nil
 	}
 	streams := make([]Stream, 0)
@@ -139,9 +191,17 @@ func AnalyzeVideoSeekIndexes(ctx context.Context, executable string, file *os.Fi
 	if err != nil {
 		return nil, nil
 	}
-	resolved, toolIdentity, err := VideoSeekToolIdentity(analysisContext, executable)
-	if err != nil {
-		return nil, videoSeekRetirementError(err)
+	var resolved, toolIdentity string
+	if tool != nil {
+		if err := tool.VerifyUnchanged(); err != nil {
+			return nil, videoSeekRetirementError(err)
+		}
+		resolved, toolIdentity = tool.resolved, tool.identity
+	} else {
+		resolved, toolIdentity, err = VideoSeekToolIdentity(analysisContext, executable)
+		if err != nil {
+			return nil, videoSeekRetirementError(err)
+		}
 	}
 	remainingEntries := MaxVideoSeekEntries
 	for _, stream := range streams {
@@ -195,9 +255,15 @@ func AnalyzeVideoSeekIndexes(ctx context.Context, executable string, file *os.Fi
 		remainingEntries -= len(index.Entries)
 	}
 	if len(indexes) > 0 {
-		afterPath, afterTool, err := VideoSeekToolIdentity(analysisContext, executable)
-		if err != nil || afterPath != resolved || afterTool != toolIdentity {
-			return nil, videoSeekRetirementError(err)
+		if tool != nil {
+			if err := tool.VerifyUnchanged(); err != nil {
+				return nil, videoSeekRetirementError(err)
+			}
+		} else {
+			afterPath, afterTool, err := VideoSeekToolIdentity(analysisContext, executable)
+			if err != nil || afterPath != resolved || afterTool != toolIdentity {
+				return nil, videoSeekRetirementError(err)
+			}
 		}
 	}
 	return indexes, nil

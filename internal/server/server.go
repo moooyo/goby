@@ -134,7 +134,7 @@ func New(ctx context.Context, cfg config.Config, db *pgxpool.Pool, users *identi
 	// belongs to a separate source operation after a successful scan.
 	basicProbe := media.Prober{FFprobePath: cfg.FFprobePath, FFmpegPath: cfg.FFmpegPath, Timeout: 30 * time.Second}
 	fullProbe := basicProbe
-	fullProbe.AnalyzeVideoSeek = true
+	fullProbe.AnalyzeVideoSeek = !cfg.Transcoding.ExplicitlyDisabled
 	if cfg.FFmpegPath != "" {
 		if option, ok := library.WithDolbyVisionVerifier(cfg.FFmpegPath, cfg.FastLibraryIngest); ok {
 			catalogOptions = append(catalogOptions, option)
@@ -143,7 +143,7 @@ func New(ctx context.Context, cfg config.Config, db *pgxpool.Pool, users *identi
 	}
 	if cfg.FastLibraryIngest {
 		basicProbe.SkipAudioTiming = true
-		if cfg.FFmpegPath != "" {
+		if cfg.FFmpegPath != "" && !cfg.Transcoding.ExplicitlyDisabled {
 			catalogOptions = append(catalogOptions, library.WithDeferredVideoSeek())
 			if cfg.Transcoding.Enabled {
 				catalogOptions = append(catalogOptions, library.WithSeekIndexYield())

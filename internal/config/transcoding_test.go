@@ -44,10 +44,11 @@ func TestTranscodingEnvironmentDefaultsAndExplicitDisable(t *testing.T) {
 	}
 	t.Setenv("GOBY_TRANSCODING_ENABLED", "false")
 	disabled, err := Load()
-	if err != nil || disabled.Transcoding.Enabled {
-		t.Fatalf("disable conversion: enabled=%v, error=%v", disabled.Transcoding.Enabled, err)
+	if err != nil || disabled.Transcoding.Enabled || !disabled.Transcoding.ExplicitlyDisabled {
+		t.Fatalf("disable conversion: enabled=%v, explicitlyDisabled=%v, error=%v", disabled.Transcoding.Enabled, disabled.Transcoding.ExplicitlyDisabled, err)
 	}
 	disabled.Transcoding.Enabled = true
+	disabled.Transcoding.ExplicitlyDisabled = false
 	if disabled.Transcoding != c {
 		t.Fatal("disabling conversion discarded configured limits")
 	}

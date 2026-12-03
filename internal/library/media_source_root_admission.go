@@ -32,6 +32,80 @@ type mediaSourceRootHint struct {
 	bindingRevision int64
 }
 
+const maxCachedMediaSourceRootHints = 4096
+
+// mediaSourceRootHintCache caches non-authoritative routing hints (itemID ->
+// root + bindingRevision) solely to pick the source admission lane without an
+// extra pre-open database query. Every consumer still runs authoritative fresh
+// authorization after admission and invalidates + retries on any mismatch.
+type mediaSourceRootHintCache struct {
+	mu      sync.RWMutex
+	entries map[string]mediaSourceRootHint
+}
+
+func (c *mediaSourceRootHintCache) get(itemID string) (mediaSourceRootHint, bool) {
+	if c == nil || itemID == "" {
+		return mediaSourceRootHint{}, false
+	}
+	c.mu.RLock()
+	hint, ok := c.entries[itemID]
+	c.mu.RUnlock()
+	return hint, ok
+}
+
+func (c *mediaSourceRootHintCache) put(itemID string, hint mediaSourceRootHint) {
+	if c == nil || itemID == "" {
+		return
+	}
+	c.mu.Lock()
+	if c.entries == nil {
+		c.entries = make(map[string]mediaSourceRootHint, 64)
+	} else if len(c.entries) >= maxCachedMediaSourceRootHints {
+		if _, exists := c.entries[itemID]; !exists {
+			clear(c.entries)
+		}
+	}
+	c.entries[itemID] = hint
+	c.mu.Unlock()
+}
+
+func (c *mediaSourceRootHintCache) delete(itemID string) {
+	if c == nil || itemID == "" {
+		return
+	}
+	c.mu.Lock()
+	delete(c.entries, itemID)
+	c.mu.Unlock()
+}
+
+func (c *mediaSourceRootHintCache) clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	clear(c.entries)
+	c.mu.Unlock()
+}
+
+func (s *Store) readMediaSourceRootHintCached(ctx context.Context, itemID string) (mediaSourceRootHint, bool, error) {
+	if s == nil || s.pool == nil || itemID == "" || len(itemID) > 256 || strings.ContainsRune(itemID, '\x00') {
+		return mediaSourceRootHint{}, false, ErrUnavailable
+	}
+	if taskSourceGrant(ctx) == nil {
+		if hint, ok := s.rootHints.get(itemID); ok {
+			return hint, true, nil
+		}
+	}
+	hint, err := s.readMediaSourceRootHint(ctx, itemID)
+	if err != nil {
+		return mediaSourceRootHint{}, false, err
+	}
+	if taskSourceGrant(ctx) == nil {
+		s.rootHints.put(itemID, hint)
+	}
+	return hint, false, nil
+}
+
 type mediaSourceRootContextKey struct{}
 type mediaSourceRootVerifiedContextKey struct{}
 
