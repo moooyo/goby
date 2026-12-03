@@ -43,6 +43,7 @@ func (h *hlsRuntime) generatedWindowSlotResource(ctx context.Context, session *h
 	var sharedKey hlsGeneratedWindowSharedKey
 	var sharedHex string
 	var sharedFlight *hlsGeneratedWindowSharedInflight
+	waitedShared := false
 	releaseSharedFlight := func() {
 		if sharedFlight != nil {
 			flight := sharedFlight
@@ -160,16 +161,19 @@ func (h *hlsRuntime) generatedWindowSlotResource(ctx context.Context, session *h
 			}
 			continue
 		}
-		// Check cross-user shared window cache (and singleflight in-flight
+		// Check cross-user shared window cache (and actively-running in-flight
 		// production) before throttling, reserving an admission gate, or starting
-		// a new FFmpeg process.
-		if sharedFlight == nil {
-			if key, keyHex, shareable := h.generatedWindowSharedKeyFor(session, graph.endpoint.SourceIdentity, plan); shareable {
+		// a new FFmpeg process. Skip once gate is already reserved since
+		// tryClaimInflight below performs the final atomic check before launch.
+		if gate == nil && sharedFlight == nil {
+			if key, _, shareable := h.generatedWindowSharedKeyFor(session, graph.endpoint.SourceIdentity, plan); shareable {
 				session.mu.Unlock()
-				releaseReservation()
-				entry, flight, coalesced, waitErr := h.windowSharedCache.acquireOrWait(ctx, session.ctx, key)
+				entry, coalesced, handedOff, waitErr := h.windowSharedCache.lookupOrWait(ctx, session.ctx, key)
 				if waitErr != nil {
 					return empty, nil, waitErr
+				}
+				if handedOff {
+					h.windowMetrics.sharedLeaderHandoffs.Add(1)
 				}
 				if entry != nil {
 					if err := transcode.ValidateGeneratedMP4SourceEndpointIdentity(source, graph.endpoint); err != nil {
@@ -188,7 +192,7 @@ func (h *hlsRuntime) generatedWindowSlotResource(ctx context.Context, session *h
 								if _, exists := graph.slots[number]; !exists {
 									attachErr = graph.rememberBinding(session.id, sharedBinding)
 									if attachErr == nil {
-										if !h.makeGeneratedWindowRoomLocked(session, time.Now()) {
+										if !h.makeGeneratedWindowSharedRoomLocked(session, time.Now()) {
 											attachErr = transcode.ErrBusy
 										} else {
 											graph.slots[number] = sharedBinding
@@ -210,17 +214,36 @@ func (h *hlsRuntime) generatedWindowSlotResource(ctx context.Context, session *h
 								_ = pin.Close()
 								return empty, nil, attachErr
 							}
-							h.windowMetrics.sharedSlotHits.Add(1)
-							if coalesced {
-								h.windowMetrics.sharedInflightCoalesced.Add(1)
-							}
+							h.windowMetrics.recordSharedHit(plan, coalesced || waitedShared)
 							return selected, pin, nil
 						}
 					}
 					continue
 				}
-				sharedKey, sharedHex, sharedFlight = key, keyHex, flight
-				continue
+				session.mu.Lock()
+				if session.closed || session.ctx.Err() != nil || ctx.Err() != nil || session.windowGraph != graph || !graph.published {
+					session.mu.Unlock()
+					if err := ctx.Err(); err != nil {
+						return empty, nil, err
+					}
+					return empty, nil, transcode.ErrJobNotFound
+				}
+				if _, won := graph.slots[number]; won {
+					session.mu.Unlock()
+					continue
+				}
+				if retryFrom != nil && session.admissionRevision != retryFrom.revision {
+					session.mu.Unlock()
+					return empty, nil, context.Canceled
+				}
+				if session.demand.paused {
+					session.mu.Unlock()
+					return empty, nil, transcode.ErrOutputUnavailable
+				}
+				if session.admission != nil {
+					session.mu.Unlock()
+					continue
+				}
 			}
 		}
 		if !deliveryCredit {
@@ -269,6 +292,35 @@ func (h *hlsRuntime) generatedWindowSlotResource(ctx context.Context, session *h
 				return empty, nil, err
 			}
 			continue
+		}
+		// Claim shared singleflight leadership only after buffer throttle, room
+		// check, and admission reservation succeed. If another user just started
+		// or published the same slot, release our admission gate immediately and
+		// coalesce without consuming a duplicate transcode slot.
+		if sharedFlight == nil {
+			if key, keyHex, shareable := h.generatedWindowSharedKeyFor(session, graph.endpoint.SourceIdentity, plan); shareable {
+				existing, claimed, active := h.windowSharedCache.tryClaimInflight(key)
+				if existing != nil {
+					session.mu.Unlock()
+					releaseReservation()
+					continue
+				}
+				if active != nil {
+					session.mu.Unlock()
+					releaseReservation()
+					waitedShared = true
+					if waitErr := waitSharedInflight(ctx, session.ctx, active.done); waitErr != nil {
+						return empty, nil, waitErr
+					}
+					if !h.windowSharedCache.has(key) {
+						h.windowMetrics.sharedLeaderHandoffs.Add(1)
+					}
+					continue
+				}
+				if claimed != nil {
+					sharedKey, sharedHex, sharedFlight = key, keyHex, claimed
+				}
+			}
 		}
 		owned, playbackInput, playbackWorker, err := h.duplicateAdmissionInputLocked(session, source)
 		if err != nil {
@@ -469,6 +521,22 @@ func (h *hlsRuntime) makeGeneratedWindowRoomLocked(session *hlsSession, now time
 	return len(session.producers) < maxHLSProducers && len(session.windowGraph.slots) < maxHLSProducers
 }
 
+// makeGeneratedWindowSharedRoomLocked ensures room in graph.slots for a shared
+// cache binding. Shared bindings consume no per-session producer slot, so a
+// full session.producers list never blocks attaching a shared cache hit.
+func (h *hlsRuntime) makeGeneratedWindowSharedRoomLocked(session *hlsSession, now time.Time) bool {
+	h.releaseExpiredGeneratedWindowPinsLocked(session, now)
+	if len(session.windowGraph.slots) < maxHLSProducers {
+		return true
+	}
+	number, available := h.generatedWindowEvictionCandidateLocked(session, now)
+	if !available {
+		return false
+	}
+	h.discardGeneratedWindowBindingLocked(session, number, session.windowGraph.slots[number])
+	return len(session.windowGraph.slots) < maxHLSProducers
+}
+
 func (h *hlsRuntime) hasCachedGeneratedWindowSlot(session *hlsSession, graphID string, resource hlsGeneratedWindowResource) (int64, bool) {
 	if h == nil || session == nil || graphID == "" {
 		return 0, false
@@ -566,7 +634,7 @@ func (h *hlsRuntime) openCachedGeneratedWindowResource(ctx context.Context, sess
 			if _, exists := graph.slots[resource.number]; !exists {
 				attachErr = graph.rememberBinding(session.id, sharedBinding)
 				if attachErr == nil {
-					if !h.makeGeneratedWindowRoomLocked(session, time.Now()) {
+					if !h.makeGeneratedWindowSharedRoomLocked(session, time.Now()) {
 						attachErr = transcode.ErrBusy
 					} else {
 						graph.slots[resource.number] = sharedBinding
@@ -584,7 +652,7 @@ func (h *hlsRuntime) openCachedGeneratedWindowResource(ctx context.Context, sess
 			}
 			return empty, nil, false, nil
 		}
-		h.windowMetrics.sharedSlotHits.Add(1)
+		h.windowMetrics.recordSharedHit(sharedPlan, false)
 		return selected, pin, true, nil
 	}
 	selected, valid := hlsGeneratedWindowBindingResource(binding, resource)

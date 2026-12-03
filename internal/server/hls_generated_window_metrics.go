@@ -22,7 +22,9 @@ type hlsGeneratedWindowMetrics struct {
 	fallbacksManual         atomic.Int64
 	slotCacheHits           atomic.Int64
 	sharedSlotHits          atomic.Int64
+	sharedBurnInHits        atomic.Int64
 	sharedInflightCoalesced atomic.Int64
+	sharedLeaderHandoffs    atomic.Int64
 	slotProductions         atomic.Int64
 	slotFailures            atomic.Int64
 	slotProduceTotalMs      atomic.Int64
@@ -43,7 +45,9 @@ type hlsGeneratedWindowMetricsDTO struct {
 	FallbacksManual         int64 `json:"FallbacksManual"`
 	SlotCacheHits           int64 `json:"SlotCacheHits"`
 	SharedSlotHits          int64 `json:"SharedSlotHits"`
+	SharedBurnInHits        int64 `json:"SharedBurnInHits"`
 	SharedInflightCoalesced int64 `json:"SharedInflightCoalesced"`
+	SharedLeaderHandoffs    int64 `json:"SharedLeaderHandoffs"`
 	SharedCacheBytes        int64 `json:"SharedCacheBytes"`
 	SlotProductions         int64 `json:"SlotProductions"`
 	SlotFailures            int64 `json:"SlotFailures"`
@@ -82,6 +86,16 @@ func (m *hlsGeneratedWindowMetrics) recordSlotProduce(elapsed time.Duration, err
 	}
 }
 
+func (m *hlsGeneratedWindowMetrics) recordSharedHit(plan transcode.Plan, coalesced bool) {
+	m.sharedSlotHits.Add(1)
+	if plan.Subtitle.Mode == "burn" {
+		m.sharedBurnInHits.Add(1)
+	}
+	if coalesced {
+		m.sharedInflightCoalesced.Add(1)
+	}
+}
+
 func (m *hlsGeneratedWindowMetrics) snapshot(enabled bool, sharedBytes int64) hlsGeneratedWindowMetricsDTO {
 	return hlsGeneratedWindowMetricsDTO{
 		Enabled:                 enabled,
@@ -95,7 +109,9 @@ func (m *hlsGeneratedWindowMetrics) snapshot(enabled bool, sharedBytes int64) hl
 		FallbacksManual:         m.fallbacksManual.Load(),
 		SlotCacheHits:           m.slotCacheHits.Load(),
 		SharedSlotHits:          m.sharedSlotHits.Load(),
+		SharedBurnInHits:        m.sharedBurnInHits.Load(),
 		SharedInflightCoalesced: m.sharedInflightCoalesced.Load(),
+		SharedLeaderHandoffs:    m.sharedLeaderHandoffs.Load(),
 		SharedCacheBytes:        sharedBytes,
 		SlotProductions:         m.slotProductions.Load(),
 		SlotFailures:            m.slotFailures.Load(),

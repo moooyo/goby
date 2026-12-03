@@ -82,9 +82,11 @@ func canonicalSharedWindowPlan(plan transcode.Plan) transcode.Plan {
 	return plan
 }
 
-// hlsGeneratedWindowSharedKeyFor builds a content-addressed key for Phase 1
-// cross-user V3 window reuse (pure remux and standard video/audio transcode
-// slots without subtitle burn-in).
+// hlsGeneratedWindowSharedKeyFor builds a content-addressed key for cross-user
+// V3 window reuse covering pure remux, standard video/audio transcode, and
+// embedded or external subtitle burn-in slots. External burn-in subtitles are
+// already content-pinned by Subtitle.ExternalTag and re-verified on every read
+// by authorizeHLSCached / authorizeHLS.
 func hlsGeneratedWindowSharedKeyFor(itemID, sourceID, sourceStamp, sourceIdentity string, plan transcode.Plan, ffmpeg string) (hlsGeneratedWindowSharedKey, string, bool) {
 	if itemID == "" || sourceID == "" || sourceStamp == "" || sourceIdentity == "" {
 		return hlsGeneratedWindowSharedKey{}, "", false
@@ -92,9 +94,10 @@ func hlsGeneratedWindowSharedKeyFor(itemID, sourceID, sourceStamp, sourceIdentit
 	if !isGeneratedWindowSlotPlan(plan) {
 		return hlsGeneratedWindowSharedKey{}, "", false
 	}
-	// Phase 1 excludes subtitle burn-in slots (handled in Phase 2 with sidecar fingerprinting).
 	if plan.Subtitle != (transcode.SubtitlePlan{}) {
-		return hlsGeneratedWindowSharedKey{}, "", false
+		if plan.Subtitle.Mode != "burn" || plan.Subtitle.Codec == "" || plan.Subtitle.StreamIndex < 0 {
+			return hlsGeneratedWindowSharedKey{}, "", false
+		}
 	}
 	canonical := canonicalSharedWindowPlan(plan)
 	key := hlsGeneratedWindowSharedKey{
@@ -267,25 +270,47 @@ func (c *hlsGeneratedWindowSharedCache) ensureRootLocked() (string, error) {
 	return dir, nil
 }
 
-// acquireOrWait looks up an already-published shared slot, waits on an active
-// same-key producer (singleflight), or claims leadership for producing key.
-// When flight != nil, the caller MUST invoke finishInflight(key, flight).
-func (c *hlsGeneratedWindowSharedCache) acquireOrWait(ctx, sessionCtx context.Context, key hlsGeneratedWindowSharedKey) (entry *hlsGeneratedWindowSharedEntry, flight *hlsGeneratedWindowSharedInflight, coalesced bool, err error) {
+// waitSharedInflight waits for an active in-flight producer to finish, bounded
+// by both the request context and the caller's session context.
+func waitSharedInflight(ctx, sessionCtx context.Context, done <-chan struct{}) error {
+	if sessionCtx != nil {
+		select {
+		case <-done:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-sessionCtx.Done():
+			return transcode.ErrJobNotFound
+		}
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// lookupOrWait returns an already-published shared slot or coalesces onto an
+// actively running leader without claiming leadership itself (so throttled or
+// quota-blocked callers never stall unthrottled peers). If a leader aborts
+// without publishing, handedOff is true so the caller can assume production.
+func (c *hlsGeneratedWindowSharedCache) lookupOrWait(ctx, sessionCtx context.Context, key hlsGeneratedWindowSharedKey) (entry *hlsGeneratedWindowSharedEntry, coalesced, handedOff bool, err error) {
 	if c == nil {
-		return nil, nil, false, nil
+		return nil, false, false, nil
 	}
 	waited := false
 	for {
 		if err := ctx.Err(); err != nil {
-			return nil, nil, false, err
+			return nil, false, false, err
 		}
 		if sessionCtx != nil && sessionCtx.Err() != nil {
-			return nil, nil, false, transcode.ErrJobNotFound
+			return nil, false, false, transcode.ErrJobNotFound
 		}
 		c.mu.Lock()
 		if c.closed {
 			c.mu.Unlock()
-			return nil, nil, false, nil
+			return nil, false, false, nil
 		}
 		now := c.currentTime()
 		dirsToRemove := c.pruneExpiredLocked(now)
@@ -293,35 +318,92 @@ func (c *hlsGeneratedWindowSharedCache) acquireOrWait(ctx, sessionCtx context.Co
 			existing.lastUsed = now
 			c.mu.Unlock()
 			removeSharedDirs(dirsToRemove)
-			return existing, nil, waited, nil
+			return existing, waited, false, nil
 		}
 		if active, ok := c.inflight[key]; ok {
 			done := active.done
 			c.mu.Unlock()
 			removeSharedDirs(dirsToRemove)
 			waited = true
-			if sessionCtx != nil {
-				select {
-				case <-done:
-				case <-ctx.Done():
-					return nil, nil, false, ctx.Err()
-				case <-sessionCtx.Done():
-					return nil, nil, false, transcode.ErrJobNotFound
-				}
-			} else {
-				select {
-				case <-done:
-				case <-ctx.Done():
-					return nil, nil, false, ctx.Err()
-				}
+			if waitErr := waitSharedInflight(ctx, sessionCtx, done); waitErr != nil {
+				return nil, false, false, waitErr
 			}
 			continue
 		}
-		leader := &hlsGeneratedWindowSharedInflight{done: make(chan struct{})}
-		c.inflight[key] = leader
 		c.mu.Unlock()
 		removeSharedDirs(dirsToRemove)
-		return nil, leader, false, nil
+		return nil, false, waited, nil
+	}
+}
+
+// tryClaimInflight atomically checks for a published entry or active leader
+// right before launching a worker, claiming leadership only when no peer is
+// already producing the same key.
+func (c *hlsGeneratedWindowSharedCache) tryClaimInflight(key hlsGeneratedWindowSharedKey) (entry *hlsGeneratedWindowSharedEntry, flight *hlsGeneratedWindowSharedInflight, active *hlsGeneratedWindowSharedInflight) {
+	if c == nil {
+		return nil, nil, nil
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, nil, nil
+	}
+	now := c.currentTime()
+	dirsToRemove := c.pruneExpiredLocked(now)
+	if existing, ok := c.entries[key]; ok && !existing.evicted && now.Before(existing.expiresAt) {
+		existing.lastUsed = now
+		c.mu.Unlock()
+		removeSharedDirs(dirsToRemove)
+		return existing, nil, nil
+	}
+	if running, ok := c.inflight[key]; ok {
+		c.mu.Unlock()
+		removeSharedDirs(dirsToRemove)
+		return nil, nil, running
+	}
+	leader := &hlsGeneratedWindowSharedInflight{done: make(chan struct{})}
+	c.inflight[key] = leader
+	c.mu.Unlock()
+	removeSharedDirs(dirsToRemove)
+	return nil, leader, nil
+}
+
+// acquireOrWait looks up an already-published shared slot, waits on an active
+// same-key producer (singleflight), or claims leadership for producing key.
+// When flight != nil, the caller MUST invoke finishInflight(key, flight).
+func (c *hlsGeneratedWindowSharedCache) acquireOrWait(ctx, sessionCtx context.Context, key hlsGeneratedWindowSharedKey) (entry *hlsGeneratedWindowSharedEntry, flight *hlsGeneratedWindowSharedInflight, coalesced, handedOff bool, err error) {
+	if c == nil {
+		return nil, nil, false, false, nil
+	}
+	waited := false
+	for {
+		existing, waitedNow, handoffNow, waitErr := c.lookupOrWait(ctx, sessionCtx, key)
+		if waitErr != nil {
+			return nil, nil, false, false, waitErr
+		}
+		if waitedNow {
+			waited = true
+		}
+		if existing != nil {
+			return existing, nil, waited, false, nil
+		}
+		if handoffNow {
+			handedOff = true
+		}
+		existing, claimed, active := c.tryClaimInflight(key)
+		if existing != nil {
+			return existing, nil, waited, false, nil
+		}
+		if claimed != nil {
+			return nil, claimed, false, handedOff, nil
+		}
+		if active == nil {
+			return nil, nil, false, handedOff, nil
+		}
+		waited = true
+		if waitErr := waitSharedInflight(ctx, sessionCtx, active.done); waitErr != nil {
+			return nil, nil, false, false, waitErr
+		}
 	}
 }
 

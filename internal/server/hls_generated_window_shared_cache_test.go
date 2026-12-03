@@ -52,11 +52,28 @@ func TestGeneratedWindowSharedKeyEligibilityAndCanonicalization(t *testing.T) {
 		t.Fatalf("sidecar/seek hints changed canonical shared key: %q vs %q", hexA, hexB)
 	}
 
-	// Subtitle burn-in is excluded from Phase 1 shared reuse.
-	withBurn := base
-	withBurn.Subtitle = transcode.SubtitlePlan{Mode: "burn", Codec: "pgssub", StreamIndex: 2}
-	if _, _, ok := hlsGeneratedWindowSharedKeyFor("item-1", "src-1", "etag-1", "id-1", withBurn, ""); ok {
-		t.Fatal("burn-in subtitle plan was unexpectedly accepted for Phase 1 shared reuse")
+	// Embedded and external subtitle burn-in slots are eligible in Phase 2 and
+	// must stay isolated from non-burn-in slots and from different tracks/tags.
+	withBurnPGS := base
+	withBurnPGS.Subtitle = transcode.SubtitlePlan{Mode: "burn", Codec: "hdmv_pgs_subtitle", StreamIndex: 2}
+	_, hexBurnPGS, okBurnPGS := hlsGeneratedWindowSharedKeyFor("item-1", "src-1", "etag-1", "id-1", withBurnPGS, "")
+	if !okBurnPGS || hexBurnPGS == "" || hexBurnPGS == hexA {
+		t.Fatalf("embedded burn-in PGS key invalid or collided with plain slot: ok=%t hex=%q", okBurnPGS, hexBurnPGS)
+	}
+	withBurnExtA := base
+	withBurnExtA.Subtitle = transcode.SubtitlePlan{Mode: "burn", Codec: "srt", StreamIndex: 3, ExternalTag: "aaaa"}
+	withBurnExtB := base
+	withBurnExtB.Subtitle = transcode.SubtitlePlan{Mode: "burn", Codec: "srt", StreamIndex: 3, ExternalTag: "bbbb"}
+	_, hexExtA, okExtA := hlsGeneratedWindowSharedKeyFor("item-1", "src-1", "etag-1", "id-1", withBurnExtA, "")
+	_, hexExtB, okExtB := hlsGeneratedWindowSharedKeyFor("item-1", "src-1", "etag-1", "id-1", withBurnExtB, "")
+	if !okExtA || !okExtB || hexExtA == hexExtB || hexExtA == hexBurnPGS || hexExtA == hexA {
+		t.Fatalf("external burn-in tag keys collided: extA=%q extB=%q pgs=%q plain=%q", hexExtA, hexExtB, hexBurnPGS, hexA)
+	}
+	// Non-burn subtitle modes remain ineligible.
+	withNonBurn := base
+	withNonBurn.Subtitle = transcode.SubtitlePlan{Mode: "hls", Codec: "srt", StreamIndex: 3}
+	if _, _, ok := hlsGeneratedWindowSharedKeyFor("item-1", "src-1", "etag-1", "id-1", withNonBurn, ""); ok {
+		t.Fatal("non-burn subtitle mode was unexpectedly accepted")
 	}
 
 	// Different source identity or slot number must produce a distinct key.
@@ -86,9 +103,9 @@ func TestGeneratedWindowSharedCacheSingleflightRefcountAndInvalidation(t *testin
 	}
 
 	// Leader acquires flight; concurrent waiter must block until leader publishes.
-	entry, flight, coalesced, err := cache.acquireOrWait(context.Background(), nil, key)
-	if err != nil || entry != nil || flight == nil || coalesced {
-		t.Fatalf("unexpected leader acquisition: entry=%v flight=%v coalesced=%v err=%v", entry, flight, coalesced, err)
+	entry, flight, coalesced, handedOff, err := cache.acquireOrWait(context.Background(), nil, key)
+	if err != nil || entry != nil || flight == nil || coalesced || handedOff {
+		t.Fatalf("unexpected leader acquisition: entry=%v flight=%v coalesced=%v handedOff=%v err=%v", entry, flight, coalesced, handedOff, err)
 	}
 
 	var waiterEntry *hlsGeneratedWindowSharedEntry
@@ -98,7 +115,7 @@ func TestGeneratedWindowSharedCacheSingleflightRefcountAndInvalidation(t *testin
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		waiterEntry, _, waiterCoalesced, waiterErr = cache.acquireOrWait(context.Background(), nil, key)
+		waiterEntry, _, waiterCoalesced, _, waiterErr = cache.acquireOrWait(context.Background(), nil, key)
 	}()
 
 	// Create a fake completed job output file and publish via hardlink.
@@ -218,4 +235,48 @@ func TestGeneratedWindowSharedCacheLRUEvictionRespectsBounds(t *testing.T) {
 	if cache.cachedBytes() != 160 {
 		t.Fatalf("cachedBytes = %d, want 160", cache.cachedBytes())
 	}
+}
+
+func TestGeneratedWindowSharedCacheLeaderAbortHandoff(t *testing.T) {
+	tmpRoot := t.TempDir()
+	fakeCacheDir := filepath.Join(tmpRoot, "transcode")
+	if err := os.MkdirAll(fakeCacheDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cache := newHLSGeneratedWindowSharedCache(fakeCacheDir, 16<<20)
+	t.Cleanup(func() { cache.close(context.Background()) })
+
+	plan := sharedCacheTestPlan(7, "mpegts")
+	key, _, ok := hlsGeneratedWindowSharedKeyFor("item-handoff", "src-1", "etag-1", "id-1", plan, "")
+	if !ok {
+		t.Fatal("failed to construct shared key")
+	}
+	existing, leaderFlight, active := cache.tryClaimInflight(key)
+	if existing != nil || leaderFlight == nil || active != nil {
+		t.Fatalf("leader did not claim inflight: existing=%v flight=%v active=%v", existing, leaderFlight, active)
+	}
+
+	var waiterEntry *hlsGeneratedWindowSharedEntry
+	var waiterCoalesced, waiterHandedOff bool
+	var waiterErr error
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		waiterEntry, waiterCoalesced, waiterHandedOff, waiterErr = cache.lookupOrWait(context.Background(), nil, key)
+	}()
+
+	// Leader cancels/fails without publishing -> waiter wakes with handedOff=true
+	// and can cleanly claim leadership on its own quota/FD.
+	time.Sleep(15 * time.Millisecond)
+	cache.finishInflight(key, leaderFlight)
+	wg.Wait()
+	if waiterErr != nil || waiterEntry != nil || waiterCoalesced || !waiterHandedOff {
+		t.Fatalf("waiter did not receive clean leader handoff: entry=%v coalesced=%t handedOff=%t err=%v", waiterEntry, waiterCoalesced, waiterHandedOff, waiterErr)
+	}
+	existing2, newFlight, active2 := cache.tryClaimInflight(key)
+	if existing2 != nil || newFlight == nil || active2 != nil {
+		t.Fatalf("handed-off waiter could not claim new leadership: existing=%v flight=%v active=%v", existing2, newFlight, active2)
+	}
+	cache.finishInflight(key, newFlight)
 }

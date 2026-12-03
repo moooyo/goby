@@ -4,14 +4,20 @@ package server
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/moooyo/goby/internal/config"
+	"github.com/moooyo/goby/internal/library"
 	"github.com/moooyo/goby/internal/media"
 )
 
@@ -176,4 +182,178 @@ func TestHTTPGeneratedWindowCrossUserFMP4ReuseAndInflightCoalescing(t *testing.T
 		h.f.app.hls.windowMetrics.sharedInflightCoalesced.Load(),
 		h.f.app.hls.windowSharedCache.cachedBytes(),
 	)
+}
+
+func TestHTTPGeneratedWindowCrossUserBurnInPGSReuseAndMetrics(t *testing.T) {
+	ffmpeg, ffprobe := os.Getenv("GOBY_FFMPEG"), os.Getenv("GOBY_FFPROBE")
+	if ffmpeg == "" || ffprobe == "" {
+		t.Skip("GOBY_FFMPEG and GOBY_FFPROBE are required for burn-in cross-user V3 verification")
+	}
+	f, accounts := newClientSessionHTTPAccounts(t, 8*time.Minute)
+	root := t.TempDir()
+	supPath := filepath.Join(root, "captions.sup")
+	if err := os.WriteFile(supPath, buildV3BurnPGSFixture(90*90_000, 96*90_000), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "V3.BurnPGS.Shared.mkv")
+	hlsHTTPMediaCommand(t, ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-filter_threads", "1",
+		"-f", "lavfi", "-i", "color=c=black:s=320x192:r=24000/1001:d=100.1",
+		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=100.1",
+		"-i", supPath,
+		"-map", "0:v:0", "-map", "1:a:0", "-map", "2:s:0",
+		"-c:v", "libx264", "-threads:v", "1", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+		"-bf", "0", "-g", "24", "-keyint_min", "24", "-sc_threshold", "0", "-b:v", "450k",
+		"-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "128k",
+		"-c:s", "copy", "-metadata:s:s:0", "language=eng",
+		path)
+	f.app.notifier.Close()
+	closeFixtureCatalogForReplacement(t, f)
+	catalog, err := library.New(f.pool, media.Prober{FFprobePath: ffprobe, Timeout: 30 * time.Second}, []string{root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	installFixtureCatalog(t, f, catalog)
+	f.app.notifier = newUserDataNotifier(catalog, f.app.eventHub)
+	t.Cleanup(func() { f.app.notifier.Close() })
+	f.app.cfg.FFmpegPath, f.app.cfg.FFprobePath = ffmpeg, ffprobe
+	f.app.cfg.MediaRoots = []string{root}
+	f.app.cfg.Transcoding = config.TranscodingConfig{
+		Enabled: true, GeneratedHLSWindows: true, CacheDirectory: t.TempDir(), Threads: 1,
+		MaxJobs: 2, MaxUserJobs: 2, MaxSessionJobs: 2, MaxQueueJobs: 8, MaxRetainedJobs: 32,
+		MaxCacheBytes: 64 << 20, MaxJobBytes: 16 << 20, MinFreeBytes: 1 << 20,
+		MaxBitrate: 2_000_000, MaxWidth: 1920, MaxHeight: 1080, MaxAudioChannels: 2,
+	}
+	f.cfg = f.app.cfg
+	initializeFixtureSettings(t, f)
+	runtime, err := newHLSRuntime(f.ctx, f.app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.app.hls = runtime
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := runtime.Close(ctx); err != nil {
+			t.Errorf("close runtime: %v", err)
+		}
+	})
+	collection, err := catalog.CreateLibrary(f.ctx, "V3 Shared BurnPGS", "movies", []string{root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	(&streamHTTPFixture{f: f}).rescan(t, collection.ID)
+	listed, err := catalog.QueryItems(f.ctx, library.Query{UserID: accounts.admin.userID, ParentID: collection.ID, Recursive: true, Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var item library.Item
+	for _, candidate := range listed.Items {
+		if candidate.Path == path && !candidate.IsFolder {
+			item = candidate
+			break
+		}
+	}
+	if item.ID == "" {
+		t.Fatal("MKV with PGS subtitle was not scanned")
+	}
+	h := &hlsHTTPFixture{f: f, accounts: accounts, ffmpeg: ffmpeg, ffprobe: ffprobe, path: path, libraryID: collection.ID, item: item}
+	h.policy(t, true)
+	f.handler = f.app.Handler()
+	h.server = httptest.NewServer(f.handler)
+	t.Cleanup(h.server.Close)
+
+	openBurnSession := func(owner clientSessionHTTPLogin, burn bool) (playID string, mapURLs, mediaURLs []string) {
+		t.Helper()
+		body := map[string]any{
+			"EnableDirectPlay": false, "EnableDirectStream": false, "EnableTranscoding": true,
+			"AllowVideoStreamCopy": false, "AllowAudioStreamCopy": false,
+			"StartTimeTicks": 900_900_000, "MaxStreamingBitrate": 2_000_000,
+			"AudioStreamIndex": 1,
+			"DeviceProfile": map[string]any{
+				"TranscodingProfiles": []map[string]any{{
+					"Type": "Video", "Container": "mp4", "Protocol": "hls",
+					"VideoCodec": "h264", "AudioCodec": "aac",
+					"EnableAdaptiveBitrate": false, "MaxWidth": 320, "MaxHeight": 192, "SegmentLength": 6,
+				}},
+				"SubtitleProfiles": []map[string]any{{
+					"Format": "hdmv_pgs_subtitle", "Method": "Encode", "Container": "mp4", "Protocol": "hls",
+				}},
+			},
+		}
+		if burn {
+			body["SubtitleStreamIndex"] = 2
+		}
+		resp := h.request(t, http.MethodPost, "/emby/Items/"+h.item.ID+"/PlaybackInfo", body, owner.headers)
+		expectHLSHTTPStatus(t, resp, http.StatusOK)
+		var negotiation struct {
+			PlayID       string           `json:"PlaySessionId"`
+			MediaSources []map[string]any `json:"MediaSources"`
+		}
+		if err := json.Unmarshal(resp.body, &negotiation); err != nil || negotiation.PlayID == "" || len(negotiation.MediaSources) != 1 {
+			t.Fatalf("unexpected PlaybackInfo: %s %v", string(resp.body), err)
+		}
+		masterURL, _ := negotiation.MediaSources[0]["TranscodingUrl"].(string)
+		master := h.request(t, http.MethodGet, masterURL, nil, nil)
+		expectHLSHTTPStatus(t, master, http.StatusOK)
+		variants := hlsHTTPManifestChildren(master.body)
+		manifest := h.request(t, http.MethodGet, variants[0], nil, nil)
+		expectHLSHTTPStatus(t, manifest, http.StatusOK)
+		for _, line := range strings.Split(string(manifest.body), "\n") {
+			if strings.HasPrefix(line, "#EXT-X-MAP:URI=\"") {
+				mapURLs = append(mapURLs, strings.TrimSuffix(strings.TrimPrefix(line, "#EXT-X-MAP:URI=\""), "\""))
+			}
+		}
+		mediaURLs = hlsHTTPManifestChildren(manifest.body)
+		return negotiation.PlayID, mapURLs, mediaURLs
+	}
+
+	// User 1 encodes burn-in PGS slot 15, then stops playback.
+	play1, map1, media1 := openBurnSession(accounts.viewer, true)
+	init1 := hlsGeneratedWindowHTTPRequest(t, h, http.MethodGet, map1[15], nil, nil)
+	expectHLSHTTPStatus(t, init1, http.StatusOK)
+	seg1 := hlsGeneratedWindowHTTPRequest(t, h, http.MethodGet, media1[15], nil, nil)
+	expectHLSHTTPStatus(t, seg1, http.StatusOK)
+	if prods := f.app.hls.windowMetrics.slotProductions.Load(); prods != 1 {
+		t.Fatalf("user 1 burn-in productions = %d, want 1", prods)
+	}
+	stop1 := "/emby/Videos/ActiveEncodings?" + url.Values{"PlaySessionId": {play1}, "DeviceId": {accounts.viewer.deviceID}}.Encode()
+	expectHLSHTTPStatus(t, hlsGeneratedWindowHTTPRequest(t, h, http.MethodDelete, stop1, nil, accounts.viewer.headers), http.StatusNoContent)
+
+	// User 2 opens the SAME burn-in PGS track at slot 15 -> 0 new FFmpeg runs,
+	// byte-for-byte identical MAP + media, SharedBurnInHits >= 1!
+	_, map2, media2 := openBurnSession(accounts.second, true)
+	init2 := hlsGeneratedWindowHTTPRequest(t, h, http.MethodGet, map2[15], nil, nil)
+	expectHLSHTTPStatus(t, init2, http.StatusOK)
+	seg2 := hlsGeneratedWindowHTTPRequest(t, h, http.MethodGet, media2[15], nil, nil)
+	expectHLSHTTPStatus(t, seg2, http.StatusOK)
+	if !strings.HasPrefix(seg2.header.Get(hlsGeneratedWindowProducerHeader), "shared-") {
+		t.Fatalf("user 2 burn-in segment was not served from shared cache: header=%q", seg2.header.Get(hlsGeneratedWindowProducerHeader))
+	}
+	if !bytes.Equal(init2.body, init1.body) || !bytes.Equal(seg2.body, seg1.body) {
+		t.Fatal("user 2 burn-in shared MAP/media bytes differed from user 1")
+	}
+	if prods := f.app.hls.windowMetrics.slotProductions.Load(); prods != 1 {
+		t.Fatalf("user 2 burn-in triggered duplicate production: productions=%d want 1", prods)
+	}
+
+	// User 2 opening WITHOUT burn-in must NOT reuse the burned-in shared slot.
+	_, _, plainMedia := openBurnSession(accounts.second, false)
+	plainSeg := hlsGeneratedWindowHTTPRequest(t, h, http.MethodGet, plainMedia[15], nil, nil)
+	expectHLSHTTPStatus(t, plainSeg, http.StatusOK)
+	if prods := f.app.hls.windowMetrics.slotProductions.Load(); prods != 2 {
+		t.Fatalf("non-burn-in session collided with burned-in shared slot: productions=%d want 2", prods)
+	}
+
+	// Verify /admin/v1/runtime/hls-windows exposes Phase 2 shared metrics cleanly.
+	adminCookie, _ := f.adminLogin(t)
+	metricsResp := f.request(t, http.MethodGet, "/admin/v1/runtime/hls-windows", nil, nil, adminCookie)
+	expectStatus(t, metricsResp, http.StatusOK)
+	var dto hlsGeneratedWindowMetricsDTO
+	if err := json.Unmarshal(metricsResp.Body.Bytes(), &dto); err != nil {
+		t.Fatalf("decode hls-windows metrics: %v", err)
+	}
+	if dto.SharedSlotHits < 1 || dto.SharedBurnInHits < 1 || dto.SharedCacheBytes <= 0 {
+		t.Fatalf("unexpected Phase 2 shared metrics: %+v", dto)
+	}
+	t.Logf("Phase 2 burn-in shared reuse verified: %+v", dto)
 }

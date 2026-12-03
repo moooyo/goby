@@ -372,19 +372,19 @@ func (h *hlsRuntime) runGeneratedGraphPreparation(session *hlsSession, pending *
 			sharedKey, sharedHex, shareable := h.generatedWindowSharedKeyFor(session, graph.endpoint.SourceIdentity, plan)
 			var sharedEntry *hlsGeneratedWindowSharedEntry
 			var sharedFlight *hlsGeneratedWindowSharedInflight
-			var coalesced bool
+			var coalesced, handedOff bool
 			if shareable {
-				sharedEntry, sharedFlight, coalesced, err = h.windowSharedCache.acquireOrWait(pending.ctx, session.ctx, sharedKey)
+				sharedEntry, sharedFlight, coalesced, handedOff, err = h.windowSharedCache.acquireOrWait(pending.ctx, session.ctx, sharedKey)
+				if handedOff {
+					h.windowMetrics.sharedLeaderHandoffs.Add(1)
+				}
 				if err == nil && sharedEntry != nil {
 					if verifyErr := transcode.ValidateGeneratedMP4SourceEndpointIdentity(input, graph.endpoint); verifyErr != nil {
 						err = verifyErr
 					} else {
 						binding = sharedEntry.adaptBinding(plan)
 						usedShared = true
-						h.windowMetrics.sharedSlotHits.Add(1)
-						if coalesced {
-							h.windowMetrics.sharedInflightCoalesced.Add(1)
-						}
+						h.windowMetrics.recordSharedHit(plan, coalesced)
 					}
 				}
 			}

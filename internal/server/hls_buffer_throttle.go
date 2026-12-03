@@ -76,7 +76,7 @@ func (h *hlsRuntime) bufferThrottleAdmissionLocked(session *hlsSession, plan tra
 	for range len(graph.slots) {
 		previous := cursor
 		for _, binding := range graph.slots {
-			if binding.producer.first != hlsGeneratedWindowProducer || h.producerReleased(binding.producer) {
+			if binding.producer.first != hlsGeneratedWindowProducer || (binding.sharedKey == "" && h.producerReleased(binding.producer)) {
 				continue
 			}
 			start, end := binding.closure.StartTicks, binding.closure.EndTicks
