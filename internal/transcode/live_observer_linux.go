@@ -22,6 +22,7 @@ type liveSubtitlePipe struct {
 	read, write *os.File
 	slot        int
 	completed   int64
+	failed      bool
 }
 
 type liveObserver struct {
@@ -204,7 +205,15 @@ func (o *liveObserver) start() {
 					o.fail(err)
 					return
 				}
+				if pipe.failed {
+					_ = syscall.Unlinkat(int(o.directory.Fd()), record.name)
+					continue
+				}
 				if err := o.publishCaption(pipe.slot, record); err != nil {
+					if errors.Is(err, ErrLiveCaptionTrackFailed) && o.ctx.Err() == nil {
+						pipe.failed = true
+						continue
+					}
 					o.fail(err)
 					return
 				}
@@ -458,6 +467,9 @@ func (o *liveObserver) finish(success bool) error {
 	}
 	if success && o.ctx.Err() == nil {
 		for _, pipe := range o.subtitles {
+			if pipe.failed {
+				continue
+			}
 			ctx, cancel := context.WithTimeout(o.ctx, o.live.timeout)
 			err := o.live.caption(ctx, o.live.spec, o.live.jobID, LiveCaptionSegment{Slot: pipe.slot, Sequence: pipe.completed, Complete: true})
 			if err == nil {

@@ -9,7 +9,10 @@ import (
 	"github.com/moooyo/goby/internal/media"
 )
 
-var ErrLiveCaption = errors.New("live caption extraction unavailable")
+var (
+	ErrLiveCaption            = errors.New("live caption extraction unavailable")
+	ErrLiveCaptionTrackFailed = errors.New("live caption track failed")
+)
 
 const maxLiveCaptionSequence = int64(1<<31 - 1)
 

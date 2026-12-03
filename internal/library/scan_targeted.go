@@ -629,50 +629,58 @@ func (s *Store) reconcileTargetedMissingItems(task *scanTask, library Library, c
 		return nil, nil
 	}
 	candidates := make(map[string]targetedMissingCandidate)
+	const pageSize = 4096
 	for _, scope := range scopes {
 		if byRoot[scope.rootID] == nil {
 			continue
 		}
-		var rows pgx.Rows
-		var err error
-		limit := scanReconciliationMaxItems + 1
-		switch {
-		case scope.relative == ".":
-			rows, err = s.pool.Query(task.ctx, `SELECT id, root_id, relative_path, type, COALESCE(parent_id, ''), is_folder
-				FROM items WHERE library_id = $1 AND root_id = $2 AND relative_path NOT LIKE '//%'
-				ORDER BY id LIMIT $3`, library.ID, scope.rootID, limit)
-		case scope.isDir || scope.absent:
-			prefix := escapeLikePattern(scope.relative) + "/%"
-			rows, err = s.pool.Query(task.ctx, `SELECT id, root_id, relative_path, type, COALESCE(parent_id, ''), is_folder
-				FROM items WHERE library_id = $1 AND root_id = $2
-				AND (relative_path = $3 OR relative_path LIKE $4 ESCAPE '\')
-				ORDER BY id LIMIT $5`, library.ID, scope.rootID, scope.relative, prefix, limit)
-		default:
-			rows, err = s.pool.Query(task.ctx, `SELECT id, root_id, relative_path, type, COALESCE(parent_id, ''), is_folder
-				FROM items WHERE library_id = $1 AND root_id = $2 AND relative_path = $3
-				ORDER BY id LIMIT $4`, library.ID, scope.rootID, scope.relative, limit)
-		}
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var c targetedMissingCandidate
-			if err := rows.Scan(&c.id, &c.rootID, &c.relativePath, &c.itemType, &c.parentID, &c.isFolder); err != nil {
-				rows.Close()
+		for after := ""; ; {
+			var rows pgx.Rows
+			var err error
+			switch {
+			case scope.relative == ".":
+				rows, err = s.pool.Query(task.ctx, `SELECT id, root_id, relative_path, type, COALESCE(parent_id, ''), is_folder
+					FROM items WHERE library_id = $1 AND root_id = $2 AND relative_path NOT LIKE '//%' AND id > $3
+					ORDER BY id LIMIT $4`, library.ID, scope.rootID, after, pageSize)
+			case scope.isDir || scope.absent:
+				prefix := escapeLikePattern(scope.relative) + "/%"
+				rows, err = s.pool.Query(task.ctx, `SELECT id, root_id, relative_path, type, COALESCE(parent_id, ''), is_folder
+					FROM items WHERE library_id = $1 AND root_id = $2
+					AND (relative_path = $3 OR relative_path LIKE $4 ESCAPE '\') AND id > $5
+					ORDER BY id LIMIT $6`, library.ID, scope.rootID, scope.relative, prefix, after, pageSize)
+			default:
+				rows, err = s.pool.Query(task.ctx, `SELECT id, root_id, relative_path, type, COALESCE(parent_id, ''), is_folder
+					FROM items WHERE library_id = $1 AND root_id = $2 AND relative_path = $3 AND id > $4
+					ORDER BY id LIMIT $5`, library.ID, scope.rootID, scope.relative, after, pageSize)
+			}
+			if err != nil {
 				return nil, err
 			}
-			if seenIDs[c.id] {
-				continue
+			fetched := 0
+			for rows.Next() {
+				var c targetedMissingCandidate
+				if err := rows.Scan(&c.id, &c.rootID, &c.relativePath, &c.itemType, &c.parentID, &c.isFolder); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				fetched++
+				after = c.id
+				if seenIDs[c.id] {
+					continue
+				}
+				candidates[c.id] = c
+				if len(candidates) > scanReconciliationMaxItems {
+					rows.Close()
+					return nil, nil
+				}
 			}
-			candidates[c.id] = c
-			if len(candidates) > scanReconciliationMaxItems {
-				rows.Close()
-				return nil, nil
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return nil, err
 			}
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return nil, err
+			if fetched < pageSize {
+				break
+			}
 		}
 	}
 	if len(candidates) == 0 {
@@ -780,16 +788,34 @@ func (s *Store) reconcileTargetedMissingItems(task *scanTask, library Library, c
 			abortedObservation = true
 			return errTargetedReconciliationRetain
 		}
+		rootIDs := make([]string, 0, len(affectedRoots))
+		for id := range affectedRoots {
+			rootIDs = append(rootIDs, id)
+		}
+		// Ensure ON DELETE CASCADE cannot silently remove an unverified, live,
+		// or cross-root descendant outside the locked targeted deletion set.
+		var hasUnverifiedDescendant bool
+		if err := tx.QueryRow(`WITH RECURSIVE closure AS (
+			SELECT id, library_id, root_id FROM items WHERE id = ANY($1::text[]) AND library_id = $2
+			UNION ALL
+			SELECT child.id, child.library_id, child.root_id FROM items child JOIN closure c ON child.parent_id = c.id
+		)
+		SELECT EXISTS (
+			SELECT 1 FROM closure
+			WHERE library_id <> $2 OR NOT (root_id = ANY($3::text[])) OR NOT (id = ANY($1::text[]))
+		)`, deleteIDs, library.ID, rootIDs).Scan(&hasUnverifiedDescendant); err != nil {
+			return err
+		}
+		if hasUnverifiedDescendant {
+			abortedObservation = true
+			return errTargetedReconciliationRetain
+		}
 		before, err := readAuxiliaryCatalogSnapshot(task.ctx, raw, deleteIDs)
 		if err != nil {
 			return err
 		}
 		if err := recordCatalogChanges(raw, facts...); err != nil {
 			return err
-		}
-		rootIDs := make([]string, 0, len(affectedRoots))
-		for id := range affectedRoots {
-			rootIDs = append(rootIDs, id)
 		}
 		if _, err := tx.Exec(`DELETE FROM items WHERE id = ANY($1::text[]) AND library_id = $2 AND root_id = ANY($3::text[])`,
 			deleteIDs, library.ID, rootIDs); err != nil {
@@ -972,5 +998,35 @@ func (s *Store) dispatchPendingTargetedScan(libraryID string) {
 	})
 	if err == nil && job.ID != "" {
 		s.enqueueScan(job)
+	}
+}
+
+// dispatchPendingTargetedScans drains coalesced targeted paths for the just-completed
+// library first, then retries other libraries whose pending targets were previously
+// deferred due to queue capacity or transient publication barriers.
+func (s *Store) dispatchPendingTargetedScans(completedLibraryID string) {
+	s.dispatchPendingTargetedScan(completedLibraryID)
+	if s == nil || s.closing.Load() || s.ctx.Err() != nil || s.pool == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, 2*time.Second)
+	defer cancel()
+	rows, err := s.pool.Query(ctx, `SELECT library_id FROM scan_pending_targets WHERE library_id <> $1 ORDER BY updated_at ASC LIMIT 8`, completedLibraryID)
+	if err != nil {
+		return
+	}
+	var others []string
+	for rows.Next() {
+		var id string
+		if scanErr := rows.Scan(&id); scanErr == nil && id != "" {
+			others = append(others, id)
+		}
+	}
+	rows.Close()
+	for _, id := range others {
+		if s.closing.Load() || s.ctx.Err() != nil {
+			return
+		}
+		s.dispatchPendingTargetedScan(id)
 	}
 }

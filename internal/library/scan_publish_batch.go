@@ -64,7 +64,7 @@ func (item *preparedBatchMedia) closePubIO() error {
 // acceptWorkBatch publishes one or more completed probes from the bounded window.
 // Single ready items take the existing single-item path with zero overhead;
 // multiple simultaneously ready fresh items share one owned write transaction.
-func (window *scanProbeWindow) acceptWorkBatch(ready []readyProbeWork) error {
+func (window *scanProbeWindow) acceptWorkBatch(ready []readyProbeWork) (resultErr error) {
 	if len(ready) == 0 {
 		return nil
 	}
@@ -80,6 +80,43 @@ func (window *scanProbeWindow) acceptWorkBatch(ready []readyProbeWork) error {
 	state := window.state
 	var batch []*preparedBatchMedia
 	var singles []readyProbeWork
+	// Track every popped input so any early return or failure reliably closes
+	// pre-opened publication IOs, retires unconsumed descriptors, and releases
+	// directory lease refcounts.
+	unretired := make(map[*scanProbePending]struct{}, len(ready))
+	for _, entry := range ready {
+		if entry.work != nil {
+			unretired[entry.work] = struct{}{}
+		}
+	}
+	defer func() {
+		if len(batch) > 0 {
+			for _, p := range batch {
+				resultErr = errors.Join(resultErr, p.closePubIO())
+			}
+		}
+		if len(unretired) > 0 {
+			if resultErr != nil {
+				window.cancel()
+			}
+			for _, entry := range ready {
+				work := entry.work
+				if work == nil {
+					continue
+				}
+				if _, stillOwned := unretired[work]; !stillOwned {
+					continue
+				}
+				delete(unretired, work)
+				if work.input != nil {
+					resultErr = errors.Join(resultErr, work.input.close())
+				}
+				if work.dir != nil {
+					work.dir.pendingFiles--
+				}
+			}
+		}
+	}()
 	seenRelatives := make(map[string]bool, len(ready))
 	for _, entry := range ready {
 		work, result := entry.work, entry.result
@@ -102,27 +139,6 @@ func (window *scanProbeWindow) acceptWorkBatch(ready []readyProbeWork) error {
 		}
 		prepared, ok, err := state.prepareBatchMediaItem(entry)
 		if err != nil {
-			// Close any already-prepared publication IOs before aborting.
-			for _, p := range batch {
-				err = errors.Join(err, p.closePubIO())
-			}
-			window.cancel()
-			for _, p := range batch {
-				err = errors.Join(err, p.ready.work.input.close())
-				if p.ready.work.dir != nil {
-					p.ready.work.dir.pendingFiles--
-				}
-			}
-			for _, s := range singles {
-				err = errors.Join(err, s.work.input.close())
-				if s.work.dir != nil {
-					s.work.dir.pendingFiles--
-				}
-			}
-			err = errors.Join(err, work.input.close())
-			if work.dir != nil {
-				work.dir.pendingFiles--
-			}
 			return err
 		}
 		if !ok {
@@ -135,69 +151,44 @@ func (window *scanProbeWindow) acceptWorkBatch(ready []readyProbeWork) error {
 	if len(batch) == 1 {
 		// Only one item qualified for batching; retire its pre-opened pubIO and
 		// fall through to the standard single-item publisher.
-		if err := batch[0].closePubIO(); err != nil {
-			window.cancel()
-			return errors.Join(err, batch[0].ready.work.input.close())
-		}
-		singles = append(singles, batch[0].ready)
+		pubErr := batch[0].closePubIO()
+		sole := batch[0].ready
 		batch = nil
+		if pubErr != nil {
+			return pubErr
+		}
+		singles = append(singles, sole)
 	}
 	if len(batch) >= 2 {
-		committed, batchErr := state.publishFreshMediaBatch(batch)
+		committed, fallback, batchErr := state.publishFreshMediaBatch(batch)
 		var closePubErr error
 		for _, p := range batch {
 			closePubErr = errors.Join(closePubErr, p.closePubIO())
 		}
+		currentBatch := batch
+		batch = nil
 		if closePubErr != nil {
-			window.cancel()
-			for _, p := range batch {
-				closePubErr = errors.Join(closePubErr, p.ready.work.input.close())
-				if p.ready.work.dir != nil {
-					p.ready.work.dir.pendingFiles--
-				}
-			}
-			for _, s := range singles {
-				closePubErr = errors.Join(closePubErr, s.work.input.close())
-				if s.work.dir != nil {
-					s.work.dir.pendingFiles--
-				}
-			}
 			return errors.Join(batchErr, closePubErr)
 		}
 		if committed {
-			if err := window.finishCommittedBatch(batch); err != nil {
-				for _, s := range singles {
-					err = errors.Join(err, s.work.input.close())
-					if s.work.dir != nil {
-						s.work.dir.pendingFiles--
-					}
-				}
+			for _, p := range currentBatch {
+				delete(unretired, p.ready.work)
+			}
+			if err := window.finishCommittedBatch(currentBatch); err != nil {
 				return err
 			}
-		} else if errors.Is(batchErr, errScanBatchFallback) {
+		} else if fallback {
 			// Batch rolled back cleanly; fall back to individual publication to
 			// isolate whichever item encountered a conflict, source edit, or retry.
-			for _, p := range batch {
+			for _, p := range currentBatch {
 				singles = append(singles, p.ready)
 			}
 		} else {
-			window.cancel()
-			for _, p := range batch {
-				batchErr = errors.Join(batchErr, p.ready.work.input.close())
-				if p.ready.work.dir != nil {
-					p.ready.work.dir.pendingFiles--
-				}
-			}
-			for _, s := range singles {
-				batchErr = errors.Join(batchErr, s.work.input.close())
-				if s.work.dir != nil {
-					s.work.dir.pendingFiles--
-				}
-			}
 			return batchErr
 		}
 	}
 	for _, entry := range singles {
+		delete(unretired, entry.work)
 		if err := window.publishWork(entry.work, entry.result); err != nil {
 			return err
 		}
@@ -435,22 +426,24 @@ func (state *scanState) prepareBatchMediaItem(entry readyProbeWork) (*preparedBa
 	}, true, nil
 }
 
-func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (committed bool, resultErr error) {
+func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (committed bool, fallback bool, resultErr error) {
 	if len(items) < 2 {
-		return false, errScanBatchFallback
+		return false, true, errScanBatchFallback
 	}
 	tx, err := state.store.beginOwnedTx(state.task.ctx)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	defer func() {
 		if !committed {
-			resultErr = errors.Join(resultErr, rollbackSidecarTransaction(tx, resultErr))
+			rbErr := rollbackSidecarTransaction(tx, resultErr)
+			fallback = rbErr == nil && errors.Is(resultErr, errScanBatchFallback)
+			resultErr = errors.Join(resultErr, rbErr)
 		}
 	}()
 	relation, err := lockScanPublicationProgress(scanProbeAuthorityTx{ctx: state.task.ctx, tx: tx}, state.task)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	var publicationProgress *taskScanRelation
 	if state.task.job.TaskChildID != "" {
@@ -458,30 +451,30 @@ func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (com
 	}
 	granted, err := state.readPrimaryScanAuthority(state.task.ctx)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	for _, item := range items {
 		authority := item.ready.work.input.authority
 		if authority == nil || authority.root != state.root || authority.libraryID != state.library.ID ||
 			authority.jobID != state.task.job.ID || authority.childID != state.task.job.TaskChildID {
-			return false, ErrTaskScanInactive
+			return false, false, ErrTaskScanInactive
 		}
 		capture := authority.capture
 		if capture == nil || capture.closed || capture.status != RootBindingVerified || capture.capture == nil ||
 			!capture.row.same(granted) || granted.root != authority.root {
-			return false, ErrRootBindingConflict
+			return false, false, ErrRootBindingConflict
 		}
 	}
 	if relation.missing || relation.job.ID != state.task.job.ID || relation.job.LibraryID != state.library.ID ||
 		relation.job.Status != "Running" || relation.job.TaskChildID != state.task.job.TaskChildID ||
 		relation.job.ForceProbe != state.task.job.ForceProbe {
-		return false, ErrTaskScanInactive
+		return false, false, ErrTaskScanInactive
 	}
 	if relation.job.CancelRequested || relation.child != nil && (!activeTaskRun(relation.child.runState) || relation.child.state != "running") {
-		return false, context.Canceled
+		return false, false, context.Canceled
 	}
 	if err := state.store.checkScanOperationRootTx(state.task.ctx, tx, state.task, granted); err != nil {
-		return false, err
+		return false, false, err
 	}
 	// Batch reserved-path and occupant checks across all items in the batch.
 	ancestorSet := make(map[string]struct{}, len(items)*2)
@@ -506,19 +499,19 @@ func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (com
 		SELECT 1 FROM extra_reserved_paths WHERE root_id=$1
 		  AND ((is_directory AND relative_path=ANY($2::text[])) OR relative_path=ANY($3::text[])))`,
 		state.root.id, ancestors, relatives).Scan(&reserved); err != nil {
-		return false, err
+		return false, false, err
 	}
 	if reserved {
-		return false, errScanBatchFallback
+		return false, false, errScanBatchFallback
 	}
 	var occupant string
 	err = tx.QueryRow(state.task.ctx, `SELECT id FROM items WHERE root_id=$1 AND relative_path=ANY($2::text[]) LIMIT 1 FOR UPDATE`,
 		state.root.id, relatives).Scan(&occupant)
 	if err == nil {
-		return false, errScanBatchFallback
+		return false, false, errScanBatchFallback
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
-		return false, err
+		return false, false, err
 	}
 	changes := make([]CatalogChange, 0, len(items))
 	for _, item := range items {
@@ -532,18 +525,18 @@ func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (com
 			item.parentID, item.name, item.sortName, item.itemType, item.fullPath, item.relative,
 			item.indexNumber, item.parentIndex, item.mediaJSON, fileIdentity(info), info.Size(),
 			catalogModifiedTime(info), item.overview, []byte(nil), item.local.hash, item.local.path); err != nil {
-			return false, errScanBatchFallback
+			return false, false, errScanBatchFallback
 		}
 		if item.itemType == "Audio" && item.hasMusicSource {
 			if err := writeScannedMusicSource(state.task.ctx, tx, item.id, item.itemType, item.ready.work.input.probe); err != nil {
-				return false, err
+				return false, false, err
 			}
 			if err := syncScannedMetadata(state.task.ctx, tx, item.id, scannedMetadataOptions{ForceEntities: true}); err != nil {
-				return false, err
+				return false, false, err
 			}
 		} else {
 			if err := syncFreshOrdinaryNoNFOMetadata(state.task.ctx, tx, item.id, item.name); err != nil {
-				return false, err
+				return false, false, err
 			}
 		}
 		if item.inlineAbsentEmbedded {
@@ -551,24 +544,24 @@ func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (com
 				(item_id, source_revision, probe_version, extraction_version, status, failure_code)
 				SELECT i.id, `+embeddedArtworkSourceRevisionSQL+`, $2, $3, 'none', ''
 				FROM items i WHERE i.id = $1`, item.id, item.ready.work.input.probe.ProbeVersion, media.EmbeddedArtworkVersion); err != nil {
-				return false, err
+				return false, false, err
 			}
 		}
 		if err := state.queueScannedNFOImport(tx, item.id, item.parentID, false, item.deferred); err != nil {
-			return false, err
+			return false, false, err
 		}
 		if item.seek {
 			if err := state.queueVideoSeekIngest(tx, item.id); err != nil {
-				return false, err
+				return false, false, err
 			}
 		}
 		if item.audioTiming && item.ready.work.input.probe != nil {
 			if err := state.queueAudioTimingIngest(tx, item.id, item.ready.work.input.probe.ProbeVersion); err != nil {
-				return false, err
+				return false, false, err
 			}
 		}
 		if err := state.queueDolbyVisionVerification(tx, item.id, item.dolbyVision); err != nil {
-			return false, err
+			return false, false, err
 		}
 		changes = append(changes, CatalogChange{
 			Kind:      CatalogAdded,
@@ -579,7 +572,7 @@ func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (com
 		})
 	}
 	if err := recordCatalogChanges(tx, changes...); err != nil {
-		return false, err
+		return false, false, err
 	}
 	candidateProgress := state.task.job
 	candidateProgress.Added += len(items)
@@ -588,7 +581,7 @@ func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (com
 	if publicationProgress != nil {
 		committedProgress, err = writeScanPublicationProgress(scanProbeAuthorityTx{ctx: state.task.ctx, tx: tx}, *publicationProgress, candidateProgress)
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 		progressInItemTx = true
 	} else {
@@ -596,9 +589,9 @@ func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (com
 			WHERE id = $1 AND task_child_id IS NULL AND status = 'Running' AND NOT cancel_requested
 			RETURNING true`, state.task.job.ID, candidateProgress.Scanned, candidateProgress.Added, candidateProgress.Updated).Scan(&progressInItemTx)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return false, ErrUnavailable
+			return false, false, ErrUnavailable
 		} else if err != nil {
-			return false, err
+			return false, false, err
 		}
 	}
 	// Run the final storage and NFO proof for every item in the batch before commit.
@@ -606,29 +599,29 @@ func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (com
 	// back to individual publication so healthy siblings remain isolated.
 	for _, item := range items {
 		if err := state.task.ctx.Err(); err != nil {
-			return false, err
+			return false, false, err
 		}
 		if state.store.closing.Load() {
-			return false, ErrUnavailable
+			return false, false, ErrUnavailable
 		}
 		if err := state.revalidateScanProbeStorageWithNFO(tx, item.path, item.ready.work.input, item.nfoProof); err != nil {
 			if state.task.ctx.Err() != nil {
-				return false, state.task.ctx.Err()
+				return false, false, state.task.ctx.Err()
 			}
 			if state.store.closing.Load() {
-				return false, ErrUnavailable
+				return false, false, ErrUnavailable
 			}
-			return false, errScanBatchFallback
+			return false, false, errScanBatchFallback
 		}
 	}
 	if err := state.task.ctx.Err(); err != nil {
-		return false, err
+		return false, false, err
 	}
 	if state.store.closing.Load() {
-		return false, ErrUnavailable
+		return false, false, ErrUnavailable
 	}
 	if err := tx.Commit(state.task.ctx); err != nil {
-		return false, err
+		return false, false, err
 	}
 	committed = true
 	savedProgress := candidateProgress
@@ -643,7 +636,7 @@ func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (com
 	if progressInItemTx {
 		state.store.notifyScanUpdate()
 	}
-	return true, nil
+	return true, false, nil
 }
 
 func (window *scanProbeWindow) finishCommittedBatch(items []*preparedBatchMedia) error {

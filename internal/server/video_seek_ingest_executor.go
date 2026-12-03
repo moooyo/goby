@@ -19,12 +19,10 @@ func (e videoSeekIngestExecutor) Execute(ctx context.Context, work tasks.Work, r
 		return tasks.ErrUnavailable
 	}
 	work = work.WithContext(ctx)
-	var processed, updated int64
 	if e.server.cfg.FFmpegPath != "" {
 		if err := e.server.library.BuildIngestedVideoSeekIndexes(ctx, work.ChildID, work.LibraryID, e.server.cfg.FFmpegPath, work.Fence,
 			func(p library.ProviderProgress) error {
-				processed, updated = p.Processed, p.Updated
-				return report(tasks.Progress{Processed: processed, Updated: updated})
+				return report(tasks.Progress{Processed: p.Processed, Updated: p.Updated})
 			}); err != nil {
 			return err
 		}
@@ -32,7 +30,7 @@ func (e videoSeekIngestExecutor) Execute(ctx context.Context, work tasks.Work, r
 	if e.server.cfg.FFprobePath != "" {
 		if err := e.server.library.BuildIngestedAudioTiming(ctx, work.ChildID, work.LibraryID, e.server.cfg.FFprobePath, work.Fence,
 			func(p library.ProviderProgress) error {
-				return report(tasks.Progress{Processed: processed + p.Processed, Updated: updated + p.Updated})
+				return report(tasks.Progress{Processed: p.Processed, Updated: p.Updated})
 			}); err != nil {
 			return err
 		}

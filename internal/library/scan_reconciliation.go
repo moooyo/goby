@@ -34,7 +34,10 @@ func (s *Store) prepareScanReconciliation(task *scanTask, roots []libraryRoot) (
 		pass.individual = true
 		return pass, nil
 	}
-	pass.eligible = true
+	targeted := len(task.job.TargetPaths) > 0
+	if !targeted {
+		pass.eligible = true
+	}
 	var err error
 	hints := make([]mediaSourceRootHint, 0, len(roots))
 	for _, root := range roots {
@@ -51,14 +54,16 @@ func (s *Store) prepareScanReconciliation(task *scanTask, roots []libraryRoot) (
 	if err != nil {
 		return nil, err
 	}
-	pass.evidence, err = s.newScanReconciliationEvidence(task.ctx)
-	if err != nil {
-		if pass.evidence == nil {
-			pass.evidence = newScanReconciliationEvidence()
+	if !targeted {
+		pass.evidence, err = s.newScanReconciliationEvidence(task.ctx)
+		if err != nil {
+			if pass.evidence == nil {
+				pass.evidence = newScanReconciliationEvidence()
+			}
+			// Admission exhaustion prevents deletion but does not hide readable
+			// media from an ordinary scan. Store ownership tracks any late cleanup.
+			pass.evidence.Disable(err)
 		}
-		// Admission exhaustion prevents deletion but does not hide readable
-		// media from an ordinary scan. Store ownership tracks any late cleanup.
-		pass.evidence.Disable(err)
 	}
 	retainedBytes, retainedHandles := int64(0), 0
 	for _, root := range roots {
@@ -80,7 +85,7 @@ func (s *Store) prepareScanReconciliation(task *scanTask, roots []libraryRoot) (
 		}
 		retainedBytes += bytes
 		retainedHandles += handles
-		if pass.eligible && pass.evidence.Err() == nil {
+		if pass.eligible && pass.evidence != nil && pass.evidence.Err() == nil {
 			if err := pass.primaryIO.Run(task.ctx, root.id, primaryio.Background, func(context.Context) error {
 				return pass.evidence.AttachRoot(root.id, capture.opened)
 			}); err != nil {
@@ -88,7 +93,7 @@ func (s *Store) prepareScanReconciliation(task *scanTask, roots []libraryRoot) (
 			}
 		}
 	}
-	if pass.evidence.Err() == nil {
+	if pass.eligible && pass.evidence != nil && pass.evidence.Err() == nil {
 		pass.staging, err = s.beginScanReconciliationStaging(task.ctx, task.job.ID, task.job.LibraryID)
 		if err != nil {
 			return nil, errors.Join(err, pass.Close())

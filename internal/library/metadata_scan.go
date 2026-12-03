@@ -24,17 +24,19 @@ type scannedMetadataOptions struct {
 // automatic fields, inside that same owned transaction. It reads administrator
 // state only now, never from a stale snapshot taken before probing a file.
 func syncScannedMetadata(ctx context.Context, tx pgx.Tx, itemID string, options ...scannedMetadataOptions) error {
-	var automatic, sourceKey, localSource, musicSource, onlineSource, rawOverrides, rawLocks []byte
+	var automatic, sourceKey, localSource, musicSource, onlineSource, previousOnlineBase, rawOverrides, rawLocks []byte
 	var itemType, name, sortName, overview string
 	var indexNumber, parentIndexNumber int
 	var sortNameExplicit bool
 	err := tx.QueryRow(ctx, `SELECT i.name, i.sort_name, i.overview, i.type, i.index_number, i.parent_index_number,
 		i.local_metadata, ms.music_source, CASE WHEN ms.online_type=i.type THEN ms.online_source ELSE '{}'::jsonb END,
-		ms.overrides, ms.locked_values, catalog_metadata_source_key(i), ms.automatic_sort_name_explicit
+		ms.overrides, ms.locked_values, catalog_metadata_source_key(i), ms.automatic_sort_name_explicit,
+		COALESCE(ms.online_base, '{}'::jsonb)
 		FROM items i JOIN item_metadata_state ms ON ms.item_id = i.id
 		WHERE i.id = $1 FOR UPDATE OF ms`, itemID).
 		Scan(&name, &sortName, &overview, &itemType, &indexNumber, &parentIndexNumber,
-			&localSource, &musicSource, &onlineSource, &rawOverrides, &rawLocks, &sourceKey, &sortNameExplicit)
+			&localSource, &musicSource, &onlineSource, &rawOverrides, &rawLocks, &sourceKey, &sortNameExplicit,
+			&previousOnlineBase)
 	if err != nil {
 		return fmt.Errorf("read scanned metadata state: %w", err)
 	}
@@ -99,9 +101,21 @@ func syncScannedMetadata(ctx context.Context, tx pgx.Tx, itemID string, options 
 		return fmt.Errorf("compose scanned automatic metadata: %w", err)
 	}
 	if string(onlineSource) != "{}" {
-		if _, err := tx.Exec(ctx, `UPDATE item_metadata_state SET online_base=$2 WHERE item_id=$1
-			AND online_base IS DISTINCT FROM $2::jsonb`, itemID, automatic); err != nil {
+		prunedOnline, onlinePruned, err := pruneSupersededOnlineProviderIDs(automatic, previousOnlineBase, onlineSource)
+		if err != nil {
 			return err
+		}
+		if onlinePruned {
+			onlineSource = prunedOnline
+			if _, err := tx.Exec(ctx, `UPDATE item_metadata_state SET online_base=$2, online_source=$3 WHERE item_id=$1
+				AND (online_base IS DISTINCT FROM $2::jsonb OR online_source IS DISTINCT FROM $3::jsonb)`, itemID, automatic, onlineSource); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.Exec(ctx, `UPDATE item_metadata_state SET online_base=$2 WHERE item_id=$1
+				AND online_base IS DISTINCT FROM $2::jsonb`, itemID, automatic); err != nil {
+				return err
+			}
 		}
 		automatic, err = mergeOnlineSource(automatic, onlineSource)
 		if err != nil {

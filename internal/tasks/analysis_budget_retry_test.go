@@ -73,3 +73,36 @@ func TestSchedulePassDoesNotHideOwnershipLossDuringAnalysisRollback(t *testing.T
 		}
 	}
 }
+
+func TestSchedulePassIsolatesAutomaticAnalysisSelectionLimit(t *testing.T) {
+	ctx := context.Background()
+	blocked := Definition{ID: "preview", Key: library.TaskPreviewGenerationKey}
+	trigger := Trigger{ID: "preview-schedule"}
+	var backedOff []AnalysisDeferral
+	var seenExcluded [][]string
+	calls := 0
+	changed, err := dispatchSchedulePass(ctx, 2, MaxAnalysisDeferrals,
+		analysisAdmissionBackoff{onBudget: func(entry AnalysisDeferral) { backedOff = append(backedOff, entry) }},
+		func(_ context.Context, excluded ...string) (bool, error) {
+			calls++
+			seenExcluded = append(seenExcluded, append([]string(nil), excluded...))
+			if calls == 1 {
+				return false, deferAnalysisBudget(ErrAutomaticAnalysisSelectionLimit, blocked, trigger, "schedule")
+			}
+			if calls == 2 {
+				// Simulate an unrelated task succeeding after the 65-library rule was isolated.
+				return true, nil
+			}
+			return false, nil
+		})
+	entries, splitErr := splitAnalysisDeferrals(err)
+	if !changed || splitErr != nil || !errors.Is(err, ErrAutomaticAnalysisSelectionLimit) || !errors.Is(err, library.ErrInvalidInput) {
+		t.Fatalf("selection-limit deferral broke schedule pass: changed=%t entries=%+v err=%v split=%v", changed, entries, err, splitErr)
+	}
+	if len(entries) != 1 || !entries[0].SelectionLimitExceeded || !slices.Equal(entries, backedOff) {
+		t.Fatalf("unexpected selection-limit deferral state: entries=%+v backedOff=%+v", entries, backedOff)
+	}
+	if len(seenExcluded) < 2 || !slices.Contains(seenExcluded[1], blocked.ID) {
+		t.Fatalf("offending task was not excluded from subsequent dispatch: %+v", seenExcluded)
+	}
+}

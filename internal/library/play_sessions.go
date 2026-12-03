@@ -220,6 +220,10 @@ func readOwnedCanonicalPlaySessionWithLock(ctx context.Context, tx pgx.Tx, owner
 }
 
 func currentPlaySession(ctx context.Context, tx pgx.Tx, owner PlaybackOwner, itemID, sourceID string, includeStopped bool) (PlaySession, error) {
+	return currentPlaySessionWithLock(ctx, tx, owner, itemID, sourceID, includeStopped, true)
+}
+
+func currentPlaySessionWithLock(ctx context.Context, tx pgx.Tx, owner PlaybackOwner, itemID, sourceID string, includeStopped, lock bool) (PlaySession, error) {
 	filter := "AND state IN ('Prepared','Playing','Paused')"
 	if includeStopped {
 		filter = ""
@@ -228,11 +232,15 @@ func currentPlaySession(ctx context.Context, tx pgx.Tx, owner PlaybackOwner, ite
 	if includeStopped {
 		order = "CASE WHEN state IN ('Prepared','Playing','Paused') THEN 0 ELSE 1 END, " + order
 	}
+	lockClause := ""
+	if lock {
+		lockClause = " FOR UPDATE"
+	}
 	session, err := scanPlaySession(tx.QueryRow(ctx, "SELECT "+playSessionColumns+` FROM play_sessions
 		WHERE user_id IS NOT DISTINCT FROM NULLIF($1, '') AND auth_session_id = $2 AND device_id = $3 AND item_id = $4 AND media_source_id = $5
 		AND application_client_id IS NOT DISTINCT FROM NULLIF($6, '')
 		AND NOT client_correlated `+
-		filter+" ORDER BY "+order+" LIMIT 1 FOR UPDATE", owner.UserID, owner.SessionID, owner.DeviceID, itemID, sourceID, owner.ApplicationClientID))
+		filter+" ORDER BY "+order+" LIMIT 1"+lockClause, owner.UserID, owner.SessionID, owner.DeviceID, itemID, sourceID, owner.ApplicationClientID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return PlaySession{}, ErrNotFound
 	}
@@ -704,9 +712,25 @@ func (s *Store) reportPlaybackValidatedStop(ctx context.Context, owner PlaybackO
 			return PlaySession{}, UserData{}, err
 		}
 	}
+	for attempt := 0; attempt < 2; attempt++ {
+		session, data, retry, err := s.reportPlaybackAttempt(ctx, owner, event, report, playerStatePatch, explicitStopReference, factory, pool, attempt == 0)
+		if err != nil {
+			return PlaySession{}, UserData{}, err
+		}
+		if retry {
+			continue
+		}
+		return session, data, nil
+	}
+	return PlaySession{}, UserData{}, ErrUnavailable
+}
+
+func (s *Store) reportPlaybackAttempt(ctx context.Context, owner PlaybackOwner, event string, report PlaybackReport,
+	playerStatePatch []byte, explicitStopReference bool, factory PlaybackValidatedStopFactory, pool *pgxpool.Pool, allowRetry bool) (PlaySession, UserData, bool, error) {
+	originallyUnnamed := report.PlaySessionID == ""
 	tx, access, err := s.beginPlaybackWriteOnPool(ctx, owner, pool)
 	if err != nil {
-		return PlaySession{}, UserData{}, err
+		return PlaySession{}, UserData{}, false, err
 	}
 	defer rollback(tx)
 	var stopAction PlaybackValidatedStopAction
@@ -720,16 +744,16 @@ func (s *Store) reportPlaybackValidatedStop(ctx context.Context, owner PlaybackO
 	if report.PlaySessionID != "" {
 		identified, err = readOwnedPlaySession(ctx, tx, owner, report.PlaySessionID, false)
 		if err != nil {
-			return PlaySession{}, UserData{}, err
+			return PlaySession{}, UserData{}, false, err
 		}
 		if report.ItemID != "" && report.ItemID != identified.ItemID {
-			return PlaySession{}, UserData{}, ErrNotFound
+			return PlaySession{}, UserData{}, false, ErrNotFound
 		}
 		report.PlaySessionID, report.ItemID = identified.ID, identified.ItemID
 	}
 	item, err := lockStateItem(ctx, tx, access, report.ItemID, true)
 	if err != nil {
-		return PlaySession{}, UserData{}, err
+		return PlaySession{}, UserData{}, false, err
 	}
 	if report.PlaySessionID != "" {
 		// Universal audio clients can report the item ID as their source ID.
@@ -737,27 +761,28 @@ func (s *Store) reportPlaybackValidatedStop(ctx context.Context, owner PlaybackO
 		// currently authorized Audio item; keep the stored source authoritative.
 		if report.MediaSourceID != "" && report.MediaSourceID != identified.MediaSourceID &&
 			!(identified.clientCorrelated && item.itemType == "Audio" && report.MediaSourceID == item.id) {
-			return PlaySession{}, UserData{}, ErrNotFound
+			return PlaySession{}, UserData{}, false, ErrNotFound
 		}
 		report.MediaSourceID = identified.MediaSourceID
 	}
 	sourceID, err := sourceForItem(report.ItemID, report.MediaSourceID)
 	if err != nil {
-		return PlaySession{}, UserData{}, err
+		return PlaySession{}, UserData{}, false, err
 	}
 	if report.PlaySessionID == "" {
-		// Resolve an existing dynamic session before touching local-file user
-		// data. The source mode is immutable for the lifetime of a session.
-		current, lookupErr := currentPlaySession(ctx, tx, owner, report.ItemID, sourceID, false)
+		// Probe for an active dynamic session without locking play_sessions so
+		// canonical lock order (capacity -> user_item_data -> play_sessions) is
+		// never inverted. If mode races before locking, roll back and retry once.
+		current, lookupErr := currentPlaySessionWithLock(ctx, tx, owner, report.ItemID, sourceID, false, false)
 		if lookupErr == nil && current.IsDynamic {
 			identified, report.PlaySessionID = current, current.ID
 		} else if lookupErr != nil && !errors.Is(lookupErr, ErrNotFound) {
-			return PlaySession{}, UserData{}, lookupErr
+			return PlaySession{}, UserData{}, false, lookupErr
 		}
 	}
 	if event == "Started" && report.PlaySessionID == "" {
 		if err := lockPlaybackCapacity(ctx, tx, owner); err != nil {
-			return PlaySession{}, UserData{}, err
+			return PlaySession{}, UserData{}, false, err
 		}
 	}
 	if event == "Stopped" && explicitStopReference && factory != nil {
@@ -766,31 +791,31 @@ func (s *Store) reportPlaybackValidatedStop(ctx context.Context, owner PlaybackO
 		// an early position/revision snapshot into the eventual write.
 		current, err := readOwnedCanonicalPlaySession(ctx, tx, owner, report.PlaySessionID, false)
 		if err != nil {
-			return PlaySession{}, UserData{}, err
+			return PlaySession{}, UserData{}, false, err
 		}
 		if current.ItemID != report.ItemID || current.MediaSourceID != sourceID || current.IsDynamic != identified.IsDynamic {
-			return PlaySession{}, UserData{}, ErrNotFound
+			return PlaySession{}, UserData{}, false, ErrNotFound
 		}
 		if err := checkPlaybackStateWrite(ctx, tx, owner, false); err != nil {
-			return PlaySession{}, UserData{}, err
+			return PlaySession{}, UserData{}, false, err
 		}
 		validated, err := validatedPlaybackStopIdentity(owner, current)
 		if err != nil {
-			return PlaySession{}, UserData{}, err
+			return PlaySession{}, UserData{}, false, err
 		}
 		stopAction, err = factory(validated)
 		if err != nil {
-			return PlaySession{}, UserData{}, err
+			return PlaySession{}, UserData{}, false, err
 		}
 		if stopAction.Cancel != nil {
 			if stopAction.Finish == nil {
-				return PlaySession{}, UserData{}, ErrInvalidInput
+				return PlaySession{}, UserData{}, false, ErrInvalidInput
 			}
 			// Accepted intent remains owned even if the requesting client
 			// disconnects. The action must perform bounded real retirement;
 			// it cannot authorize new work from this validation snapshot.
 			if err := stopAction.Cancel(ctx); err != nil {
-				return PlaySession{}, UserData{}, err
+				return PlaySession{}, UserData{}, false, err
 			}
 		}
 	}
@@ -804,7 +829,7 @@ func (s *Store) reportPlaybackValidatedStop(ctx context.Context, owner PlaybackO
 			data, err = lockPlaybackUserData(ctx, tx, owner, report.ItemID)
 		}
 		if err != nil {
-			return PlaySession{}, UserData{}, err
+			return PlaySession{}, UserData{}, false, err
 		}
 	}
 	var session PlaySession
@@ -816,32 +841,38 @@ func (s *Store) reportPlaybackValidatedStop(ctx context.Context, owner PlaybackO
 		session, err = currentPlaySession(ctx, tx, owner, report.ItemID, sourceID, true)
 	}
 	if err != nil {
-		return PlaySession{}, UserData{}, err
+		return PlaySession{}, UserData{}, false, err
+	}
+	if originallyUnnamed && allowRetry {
+		if (identified.IsDynamic && event == "Started" && (session.State == "Stopped" || session.State == "Expired" || !session.live)) ||
+			(!identified.IsDynamic && session.IsDynamic) {
+			return PlaySession{}, UserData{}, true, nil
+		}
 	}
 	if session.State == "Stopped" || session.State == "Expired" {
 		if err := commitPlaybackWrite(ctx, tx, owner); err != nil {
-			return PlaySession{}, UserData{}, err
+			return PlaySession{}, UserData{}, false, err
 		}
 		terminalCommitted = true
-		return session, data, nil
+		return session, data, false, nil
 	}
 	if !session.live {
 		session, err = scanPlaySession(tx.QueryRow(ctx, `UPDATE play_sessions SET state = 'Expired',
 			stopped_at = COALESCE(stopped_at, clock_timestamp()), updated_at = clock_timestamp() WHERE id = $1 RETURNING `+playSessionColumns, session.ID))
 		if err != nil {
-			return PlaySession{}, UserData{}, err
+			return PlaySession{}, UserData{}, false, err
 		}
 		if err := commitPlaybackWrite(ctx, tx, owner); err != nil {
-			return PlaySession{}, UserData{}, err
+			return PlaySession{}, UserData{}, false, err
 		}
 		terminalCommitted = true
-		return session, data, nil
+		return session, data, false, nil
 	}
 	if event == "Started" && session.StartedAt != nil {
 		if err := commitPlaybackWrite(ctx, tx, owner); err != nil {
-			return PlaySession{}, UserData{}, err
+			return PlaySession{}, UserData{}, false, err
 		}
-		return session, data, nil
+		return session, data, false, nil
 	}
 	previousSession := session
 	duration := item.duration
@@ -876,7 +907,7 @@ func (s *Store) reportPlaybackValidatedStop(ctx context.Context, owner PlaybackO
 		updated_at = clock_timestamp() WHERE id = $1 RETURNING `+playSessionColumns,
 		session.ID, state, position, duration, counted, countNow, report.PlayerState != nil && event != "Ping", playerStatePatch, event != "Ping"))
 	if err != nil {
-		return PlaySession{}, UserData{}, fmt.Errorf("persist playback report: %w", err)
+		return PlaySession{}, UserData{}, false, fmt.Errorf("persist playback report: %w", err)
 	}
 	if event != "Ping" && !owner.ApplicationKey && !session.IsDynamic {
 		if countNow && data.PlayCount < math.MaxInt32 {
@@ -893,21 +924,21 @@ func (s *Store) reportPlaybackValidatedStop(ctx context.Context, owner PlaybackO
 			updated_at = clock_timestamp() WHERE user_id = $1 AND item_id = $2 RETURNING `+userDataColumns,
 			owner.UserID, item.id, data.PlaybackPositionTicks, data.PlayCount, data.Played, countNow))
 		if err != nil {
-			return PlaySession{}, UserData{}, fmt.Errorf("persist playback user data: %w", err)
+			return PlaySession{}, UserData{}, false, fmt.Errorf("persist playback user data: %w", err)
 		}
 		if err := rememberPlaybackSelections(ctx, tx, owner, item.id, session.MediaSourceID, report.PlayerState); err != nil {
-			return PlaySession{}, UserData{}, err
+			return PlaySession{}, UserData{}, false, err
 		}
 		if err := notificationjournal.RecordUserData(ctx, tx, owner.UserID, notificationjournal.Reference{Kind: "Item", ID: item.id}, false); err != nil {
-			return PlaySession{}, UserData{}, err
+			return PlaySession{}, UserData{}, false, err
 		}
 	}
 	if err := recordPlaybackObservations(ctx, tx, owner, previousSession, session); err != nil {
-		return PlaySession{}, UserData{}, err
+		return PlaySession{}, UserData{}, false, err
 	}
 	if err := commitPlaybackWrite(ctx, tx, owner); err != nil {
-		return PlaySession{}, UserData{}, fmt.Errorf("commit playback report: %w", err)
+		return PlaySession{}, UserData{}, false, fmt.Errorf("commit playback report: %w", err)
 	}
 	terminalCommitted = session.State == "Stopped" || session.State == "Expired"
-	return session, data, nil
+	return session, data, false, nil
 }

@@ -262,6 +262,9 @@ func automaticAnalysisLibraries(tx library.OwnedTx, key string, input *library.A
 	}
 	// Keep the existing bounded selection contract. Never silently truncate a
 	// larger enabled set or reinterpret an empty set as all physical libraries.
+	if len(ids) > 64 {
+		return nil, fmt.Errorf("%w: %w", ErrAutomaticAnalysisSelectionLimit, library.ErrInvalidInput)
+	}
 	normalized, err := library.NormalizeAnalysisSelection(library.AnalysisSelection{LibraryIDs: ids})
 	if err != nil {
 		return nil, err

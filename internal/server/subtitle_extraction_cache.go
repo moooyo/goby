@@ -348,10 +348,17 @@ func (c *subtitleExtractionCache) warmFromDisk(key subtitleExtractionKey, tool o
 	if c.ctx.Err() != nil {
 		return
 	}
-	if existing := c.entries[key]; existing != nil && !existing.finished {
-		return
-	}
 	now := time.Now()
+	if existing := c.entries[key]; existing != nil {
+		if !existing.finished || existing.retirement != "" {
+			return
+		}
+		if existing.err == nil && len(existing.data) > 0 && sameSubtitleExtractionTool(existing.tool, tool) && now.Before(existing.expires) {
+			existing.used = now
+			return
+		}
+		c.remove(existing)
+	}
 	for _, entry := range c.entries {
 		if entry.finished && !now.Before(entry.expires) {
 			c.remove(entry)

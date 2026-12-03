@@ -347,6 +347,37 @@ func TestDynamicSubtitlePlaylistUsesCommittedDurationsAndKeepsOffViewTracks(t *t
 	}
 }
 
+func TestDynamicSubtitleFailTrackIsolatesSingleEmbeddedTrack(t *testing.T) {
+	runtime := dynamicSubtitleTestRuntime(t)
+	second := media.TicksPerSecond
+	if err := runtime.PublishMedia(1, 0, 0, 2*second, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.PublishMedia(1, 1, 2*second, 4*second, 0); err != nil {
+		t.Fatal(err)
+	}
+	// Advance both tracks for segment 0, then fail only track 3 (embedded).
+	if err := runtime.completeCaption(1, 3, 0, 0, 2*second); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.completeInterval(1, 7, 0, 4*second, false); err != nil {
+		t.Fatal(err)
+	}
+	runtime.failTrack(1, 3, transcode.ErrLiveCaption)
+
+	// Already-committed segment 0 on track 3 remains readable; segment 1 reports
+	// track failure instead of stalling or breaking track 7.
+	if _, _, err := runtime.render(3, 0, 0); err != nil {
+		t.Fatalf("already-committed caption segment failed: %v", err)
+	}
+	if _, _, err := runtime.render(3, 1, 0); !errors.Is(err, errDynamicSubtitleSource) {
+		t.Fatalf("failed embedded track segment = %v, want errDynamicSubtitleSource", err)
+	}
+	if _, _, err := runtime.render(7, 1, 0); err != nil {
+		t.Fatalf("sibling subtitle track was affected by track 3 failure: %v", err)
+	}
+}
+
 func TestDynamicSubtitleNegativeOffsetPublishesCompleteLivePrefixWithoutEOF(t *testing.T) {
 	runtime := dynamicSubtitleTestRuntime(t)
 	second := media.TicksPerSecond

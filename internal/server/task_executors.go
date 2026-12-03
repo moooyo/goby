@@ -50,8 +50,8 @@ func (executor managementTaskExecutor) Execute(ctx context.Context, work tasks.W
 	client := providers.New(providerConfig)
 	workCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	work = work.WithContext(workCtx)
 	if executor.key == tasks.SubtitleDownloadKey {
-		work = work.WithContext(workCtx)
 		granted, release, err := s.library.BeginTaskSourceOperation(workCtx, work.ChildID, work.Fence)
 		if err != nil {
 			return err
@@ -75,12 +75,12 @@ func (executor managementTaskExecutor) Execute(ctx context.Context, work tasks.W
 	var err error
 	switch executor.key {
 	case tasks.MetadataRefreshKey:
-		err = s.library.RefreshOnlineMetadata(workCtx, client, work.LibraryID, report)
+		err = s.library.RefreshOnlineMetadata(workCtx, client, work.LibraryID, work.Fence, report)
 	case tasks.SubtitleDownloadKey:
 		err = s.library.DownloadOnlineSubtitles(workCtx, client, work.LibraryID, options.Subtitles.DownloadLanguages,
 			options.Subtitles.DownloadMovieSubtitles, options.Subtitles.DownloadEpisodeSubtitles, report)
 	case tasks.CacheMaintainKey:
-		err = s.library.PruneOnlineCache(workCtx, options.Tasks.CacheRetentionDays, options.Tasks.CacheMaxEntries, report)
+		err = s.library.PruneOnlineCache(workCtx, options.Tasks.CacheRetentionDays, options.Tasks.CacheMaxEntries, work.Fence, report)
 	default:
 		return tasks.ErrUnavailable
 	}

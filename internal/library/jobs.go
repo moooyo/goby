@@ -285,7 +285,7 @@ func (s *Store) worker() {
 		delete(s.active, task.job.ID)
 		s.mu.Unlock()
 		s.notifyScanUpdate()
-		s.dispatchPendingTargetedScan(task.job.LibraryID)
+		s.dispatchPendingTargetedScans(task.job.LibraryID)
 	}
 }
 

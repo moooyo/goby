@@ -452,3 +452,40 @@ func TestSubtitlePreparationSettlesExpiredAndRetiredTickets(t *testing.T) {
 		})
 	}
 }
+
+func TestSubtitleExtractionCacheWarmFromDiskAccounting(t *testing.T) {
+	path, tool := subtitleCacheTestTool(t)
+	_, newerTool := subtitleCacheTestTool(t)
+	cache := newSubtitleExtractionCache(nil)
+	defer func() { _ = cache.close(context.Background()) }()
+
+	key := subtitleExtractionKey{item: "item-1", source: "source-1", index: 1, codec: "srt", format: "vtt", tool: path}
+	first := []byte("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nhello\n")
+	second := []byte("WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nupdated payload\n")
+
+	cache.warmFromDisk(key, tool, first)
+	cache.mu.Lock()
+	gotAfterFirst := cache.bytes
+	cache.mu.Unlock()
+	if gotAfterFirst != len(first) {
+		t.Fatalf("bytes after initial warmFromDisk = %d, want %d", gotAfterFirst, len(first))
+	}
+
+	// Concurrent/repeat warmFromDisk with the same tool must not double-charge bytes.
+	cache.warmFromDisk(key, tool, first)
+	cache.mu.Lock()
+	gotAfterRepeat := cache.bytes
+	cache.mu.Unlock()
+	if gotAfterRepeat != len(first) {
+		t.Fatalf("bytes after duplicate warmFromDisk = %d, want %d", gotAfterRepeat, len(first))
+	}
+
+	// Replacing a finished entry under a different tool must deduct the old bytes.
+	cache.warmFromDisk(key, newerTool, second)
+	cache.mu.Lock()
+	gotAfterReplace := cache.bytes
+	cache.mu.Unlock()
+	if gotAfterReplace != len(second) {
+		t.Fatalf("bytes after replacing warmFromDisk entry = %d, want %d", gotAfterReplace, len(second))
+	}
+}

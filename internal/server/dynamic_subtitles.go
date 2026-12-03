@@ -586,15 +586,34 @@ func (s *Server) receiveDynamicCaption(ctx context.Context, spec transcode.Spec,
 	if segment.StartTicks < 0 || segment.EndTicks <= segment.StartTicks || media.SubtitleExtractFormat(track.Codec) != media.SubtitleExtractFormat(segment.Codec) {
 		return subtitle.ErrInvalidRange
 	}
+	failEmbeddedTrack := func(cause error) error {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		if session.closed || session.generation != generation || session.jobID != jobID || session.subtitles == nil {
+			return dynamicsource.ErrStaleGeneration
+		}
+		session.subtitles.failTrack(generation, track.StreamIndex, cause)
+		signalDynamicSessionLocked(session)
+		return transcode.ErrLiveCaptionTrackFailed
+	}
 	data, err := transcode.ExtractLiveCaption(ctx, s.cfg.FFmpegPath, segment)
 	if err != nil {
+		if errors.Is(err, transcode.ErrLiveCaption) || (errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled)) {
+			return failEmbeddedTrack(err)
+		}
 		return err
 	}
 	document, err := subtitle.Parse(data, subtitle.FormatWebVTT)
 	if err != nil {
+		if errors.Is(err, subtitle.ErrInvalidDocument) || errors.Is(err, subtitle.ErrInvalidEncoding) || errors.Is(err, subtitle.ErrLimitExceeded) {
+			return failEmbeddedTrack(err)
+		}
 		return err
 	}
 	if err := s.appendDynamicSubtitle(ctx, spec, jobID, segment.Slot, document); err != nil {
+		if errors.Is(err, subtitle.ErrLimitExceeded) || errors.Is(err, subtitle.ErrInvalidDocument) {
+			return failEmbeddedTrack(err)
+		}
 		return err
 	}
 	session, generation, err = s.dynamicSessionForSpec(spec, jobID)

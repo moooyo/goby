@@ -66,9 +66,9 @@ func (s *Store) notifyWatcherRefresh() {
 	s.localWatcher.requestRefresh()
 }
 
-func (s *Store) dispatchWatchedLibraryScan(libraryID string, dirtyDirs []string, roots []libraryRoot, fullFallback bool) {
+func (s *Store) dispatchWatchedLibraryScan(libraryID string, dirtyDirs []string, roots []libraryRoot, fullFallback bool) error {
 	if s == nil || s.closing.Load() || s.ctx.Err() != nil {
-		return
+		return context.Canceled
 	}
 	var options ScanOptions
 	if !fullFallback && len(dirtyDirs) > 0 {
@@ -82,7 +82,8 @@ func (s *Store) dispatchWatchedLibraryScan(libraryID string, dirtyDirs []string,
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
 	defer cancel()
-	_, _ = s.StartScanWithOptions(ctx, libraryID, options)
+	_, err := s.StartScanWithOptions(ctx, libraryID, options)
+	return err
 }
 
 func watchedDirWithinRoot(dir, rootPath string) bool {

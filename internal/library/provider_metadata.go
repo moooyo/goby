@@ -34,9 +34,95 @@ func mergeOnlineSource(base, online []byte) ([]byte, error) {
 		return nil, err
 	}
 	for key, value := range source {
+		if key == "ProviderIDs" {
+			baseIDs := decodeProviderIDMap(values["ProviderIDs"])
+			onlineIDs := decodeProviderIDMap(value)
+			if len(baseIDs) > 0 || len(onlineIDs) > 0 {
+				merged := make(map[string]string, len(baseIDs)+len(onlineIDs))
+				for k, v := range baseIDs {
+					merged[k] = v
+				}
+				for k, v := range onlineIDs {
+					merged[k] = v
+				}
+				encoded, err := json.Marshal(merged)
+				if err != nil {
+					return nil, err
+				}
+				values[key] = encoded
+			}
+			continue
+		}
 		values[key] = value
 	}
 	return json.Marshal(values)
+}
+
+func decodeProviderIDMap(raw json.RawMessage) map[string]string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var ids map[string]string
+	if err := json.Unmarshal(raw, &ids); err != nil {
+		return nil
+	}
+	return ids
+}
+
+// pruneSupersededOnlineProviderIDs strips any ProviderIDs entry from online
+// that conflicts with an explicit local NFO/source ProviderIDs change between
+// previousBase and currentBase, so newly imported local IDs are not clobbered
+// by stale online metadata while preserving manual Identify when local IDs did
+// not change.
+func pruneSupersededOnlineProviderIDs(currentBase, previousBase, online []byte) ([]byte, bool, error) {
+	onlineValues, err := metadataSourceObject(online)
+	if err != nil {
+		return nil, false, err
+	}
+	onlineIDs := decodeProviderIDMap(onlineValues["ProviderIDs"])
+	if len(onlineIDs) == 0 {
+		return online, false, nil
+	}
+	currentValues, err := metadataSourceObject(currentBase)
+	if err != nil {
+		return nil, false, err
+	}
+	currentIDs := decodeProviderIDMap(currentValues["ProviderIDs"])
+	if len(currentIDs) == 0 {
+		return online, false, nil
+	}
+	prevValues, err := metadataSourceObject(previousBase)
+	if err != nil {
+		return nil, false, err
+	}
+	prevIDs := decodeProviderIDMap(prevValues["ProviderIDs"])
+	pruned := false
+	for k, localVal := range currentIDs {
+		if localVal == "" || localVal == prevIDs[k] {
+			continue
+		}
+		if onlineVal, exists := onlineIDs[k]; exists && onlineVal != localVal {
+			delete(onlineIDs, k)
+			pruned = true
+		}
+	}
+	if !pruned {
+		return online, false, nil
+	}
+	if len(onlineIDs) == 0 {
+		delete(onlineValues, "ProviderIDs")
+	} else {
+		encoded, err := json.Marshal(onlineIDs)
+		if err != nil {
+			return nil, false, err
+		}
+		onlineValues["ProviderIDs"] = encoded
+	}
+	updated, err := json.Marshal(onlineValues)
+	if err != nil {
+		return nil, false, err
+	}
+	return updated, true, nil
 }
 
 func normalizeOnlineMetadata(result providers.Metadata) ([]byte, error) {
@@ -116,6 +202,10 @@ func (s *Store) ApplyOnlineMetadata(ctx context.Context, actor identity.Principa
 }
 
 func (s *Store) applyOnlineMetadata(ctx context.Context, actor *identity.Principal, itemID, revision string, result providers.Metadata) (ItemMetadataDetail, error) {
+	return s.applyOnlineMetadataFenced(ctx, actor, itemID, revision, result, nil)
+}
+
+func (s *Store) applyOnlineMetadataFenced(ctx context.Context, actor *identity.Principal, itemID, revision string, result providers.Metadata, fence AnalysisFence) (ItemMetadataDetail, error) {
 	if !metadataIdentifier(itemID) {
 		return ItemMetadataDetail{}, ErrInvalidInput
 	}
@@ -123,29 +213,40 @@ func (s *Store) applyOnlineMetadata(ctx context.Context, actor *identity.Princip
 	if err != nil {
 		return ItemMetadataDetail{}, err
 	}
-	tx, err := s.beginOwnedTx(ctx)
-	if err != nil {
-		return ItemMetadataDetail{}, err
-	}
-	defer rollback(tx)
-	if actor != nil {
-		if err := lockMetadataActor(ctx, tx, *actor); err != nil {
-			return ItemMetadataDetail{}, err
+	var detail ItemMetadataDetail
+	err = s.WithOwnedTx(ctx, func(view OwnedTx) error {
+		if fence != nil {
+			if err := fence(view); err != nil {
+				return err
+			}
 		}
-	}
-	record, err := readMetadataRecord(ctx, tx, itemID, true)
+		owned := view.(*ownedCallbackTx)
+		tx := owned.catalog
+		if actor != nil {
+			if err := lockMetadataActor(owned.ctx, tx, *actor); err != nil {
+				return err
+			}
+		}
+		record, err := readMetadataRecord(owned.ctx, tx, itemID, true)
+		if err != nil {
+			return err
+		}
+		if result.Type != record.itemType || (actor != nil && revision == "") || (revision != "" && revision != strconv.FormatInt(record.revision, 10)) {
+			return ErrRevisionConflict
+		}
+		detail, err = writeOnlineMetadata(owned.ctx, tx, record, actor, result, online)
+		if err != nil {
+			return err
+		}
+		if fence != nil {
+			if err := fence(view); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return ItemMetadataDetail{}, err
-	}
-	if result.Type != record.itemType || (actor != nil && revision == "") || (revision != "" && revision != strconv.FormatInt(record.revision, 10)) {
-		return ItemMetadataDetail{}, ErrRevisionConflict
-	}
-	detail, err := writeOnlineMetadata(ctx, tx, record, actor, result, online)
-	if err != nil {
-		return ItemMetadataDetail{}, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return ItemMetadataDetail{}, fmt.Errorf("commit online metadata: %w", err)
 	}
 	return detail, nil
 }
@@ -158,26 +259,13 @@ func writeOnlineMetadata(ctx context.Context, tx pgx.Tx, record metadataRecord, 
 	if err := tx.QueryRow(ctx, `SELECT CASE WHEN ms.online_type=i.type THEN COALESCE(ms.online_base, ms.automatic) ELSE ms.automatic END, i.local_metadata, ms.music_source FROM item_metadata_state ms JOIN items i ON i.id = ms.item_id WHERE i.id=$1`, itemID).Scan(&base, &local, &music); err != nil {
 		return ItemMetadataDetail{}, err
 	}
-	// Independent identifiers from the accepted baseline remain available.
-	baseValues, err := metadataSourceObject(base)
-	if err != nil {
-		return ItemMetadataDetail{}, err
-	}
+	// Keep online_source restricted to provider-supplied fields; independent
+	// identifiers from base are preserved by key-by-key ProviderIDs merging in
+	// mergeOnlineSource instead of copying stale base IDs into online_source.
 	onlineValues, err := metadataSourceObject(online)
 	if err != nil {
 		return ItemMetadataDetail{}, err
 	}
-	baseIDs := map[string]string{}
-	_ = json.Unmarshal(baseValues["ProviderIDs"], &baseIDs)
-	if baseIDs == nil {
-		baseIDs = map[string]string{}
-	}
-	var onlineIDs map[string]string
-	_ = json.Unmarshal(onlineValues["ProviderIDs"], &onlineIDs)
-	for key, value := range onlineIDs {
-		baseIDs[key] = value
-	}
-	onlineValues["ProviderIDs"], _ = json.Marshal(baseIDs)
 	if record.itemType != "Episode" {
 		delete(onlineValues, "IndexNumber")
 	}

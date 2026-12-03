@@ -58,6 +58,7 @@ type subtitlePreextractor struct {
 	activeDone    chan struct{}
 	activeReason  string
 	failed        map[string]time.Time
+	cursor        *library.SubtitlePreextractCursor
 }
 
 func newSubtitlePreextractor(s *Server) *subtitlePreextractor {
@@ -273,32 +274,51 @@ func (p *subtitlePreextractor) sweepOnce() {
 	if !ok || toolDigest == "" {
 		return
 	}
-	listCtx, cancel := context.WithTimeout(p.ctx, 10*time.Second)
-	candidates, err := s.library.ListEmbeddedTextSubtitleCandidates(listCtx, p.batchLimit)
-	cancel()
-	if err != nil || len(candidates) == 0 {
-		return
-	}
-
-	for _, cand := range candidates {
+	const maxPagesPerSweep = 8
+	for page := 0; page < maxPagesPerSweep; page++ {
 		if p.ctx.Err() != nil || disk.highWaterReached(p.highWaterPercent) {
 			return
 		}
-		if !s.currentSettingsSnapshot().Transcoding.EnableSubtitleExtraction {
+		if !s.currentSettingsSnapshot().Transcoding.EnableSubtitleExtraction || !p.isSystemIdle(p.ctx) {
 			return
 		}
-		if !p.isSystemIdle(p.ctx) {
+		p.mu.Lock()
+		cursor := p.cursor
+		p.mu.Unlock()
+		listCtx, cancel := context.WithTimeout(p.ctx, 10*time.Second)
+		candidates, nextCursor, err := s.library.ListEmbeddedTextSubtitleCandidatesAfter(listCtx, cursor, p.batchLimit)
+		cancel()
+		if err != nil {
 			return
 		}
-		diskKey := subtitleDiskKey(cand.ItemID, cand.SourceID, cand.Version, toolDigest)
-		if diskKey == "" || disk.Has(diskKey) {
-			continue
+		attempted := false
+		for _, cand := range candidates {
+			if p.ctx.Err() != nil || disk.highWaterReached(p.highWaterPercent) {
+				return
+			}
+			if !s.currentSettingsSnapshot().Transcoding.EnableSubtitleExtraction {
+				return
+			}
+			if !p.isSystemIdle(p.ctx) {
+				return
+			}
+			diskKey := subtitleDiskKey(cand.ItemID, cand.SourceID, cand.Version, toolDigest)
+			if diskKey == "" || disk.Has(diskKey) {
+				continue
+			}
+			if p.isFailedBackedOff(diskKey) {
+				continue
+			}
+			attempted = true
+			yielded := p.preextractOne(cand, toolPath, toolInfo, toolDigest, diskKey)
+			if yielded {
+				return
+			}
 		}
-		if p.isFailedBackedOff(diskKey) {
-			continue
-		}
-		yielded := p.preextractOne(cand, toolPath, toolInfo, toolDigest, diskKey)
-		if yielded {
+		p.mu.Lock()
+		p.cursor = nextCursor
+		p.mu.Unlock()
+		if nextCursor == nil || attempted {
 			return
 		}
 	}

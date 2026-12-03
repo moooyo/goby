@@ -31,7 +31,7 @@ type providerTaskItem struct {
 }
 
 // RefreshOnlineMetadata refreshes known provider identities and accepts only unambiguous searches.
-func (s *Store) RefreshOnlineMetadata(ctx context.Context, client *providers.Client, libraryID string, progress func(ProviderProgress)) error {
+func (s *Store) RefreshOnlineMetadata(ctx context.Context, client *providers.Client, libraryID string, fence AnalysisFence, progress func(ProviderProgress)) error {
 	state := ProviderProgress{}
 	if err := reportProviderProgress(ctx, progress, state); err != nil {
 		return err
@@ -73,7 +73,7 @@ func (s *Store) RefreshOnlineMetadata(ctx context.Context, client *providers.Cli
 		}
 		provider := onlineProviderForType(item.itemType)
 		if provider != "" {
-			updated, err := s.refreshProviderTaskItem(ctx, client, libraryID, item.id, provider)
+			updated, err := s.refreshProviderTaskItem(ctx, client, libraryID, item.id, provider, fence)
 			if err != nil {
 				return err
 			}
@@ -89,7 +89,7 @@ func (s *Store) RefreshOnlineMetadata(ctx context.Context, client *providers.Cli
 	return ctx.Err()
 }
 
-func (s *Store) refreshProviderTaskItem(ctx context.Context, client *providers.Client, libraryID, itemID, provider string) (bool, error) {
+func (s *Store) refreshProviderTaskItem(ctx context.Context, client *providers.Client, libraryID, itemID, provider string, fence AnalysisFence) (bool, error) {
 	detail, _, err := s.readProviderTaskItem(ctx, libraryID, itemID, false)
 	if errors.Is(err, ErrNotFound) {
 		return false, nil
@@ -105,6 +105,9 @@ func (s *Store) refreshProviderTaskItem(ctx context.Context, client *providers.C
 		return false, err
 	}
 	selection, found, err := selectProviderTaskMetadata(ctx, client, provider, query)
+	if errors.Is(err, providers.ErrNotFound) {
+		return false, nil
+	}
 	if err != nil || !found {
 		return false, err
 	}
@@ -112,13 +115,17 @@ func (s *Store) refreshProviderTaskItem(ctx context.Context, client *providers.C
 		return false, err
 	}
 	result, err := client.Lookup(ctx, selection)
+	if errors.Is(err, providers.ErrNotFound) {
+		// Isolate single-item permanent 404s so remaining library items still refresh.
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	if _, err := s.applyOnlineMetadata(ctx, nil, itemID, detail.Revision, result); err != nil {
+	if _, err := s.applyOnlineMetadataFenced(ctx, nil, itemID, detail.Revision, result, fence); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -460,7 +467,7 @@ func providerTaskLanguage(value string) (string, bool) {
 }
 
 // PruneOnlineCache removes only database-owned artwork, never media-root files.
-func (s *Store) PruneOnlineCache(ctx context.Context, retentionDays, maxEntries int, progress func(ProviderProgress)) error {
+func (s *Store) PruneOnlineCache(ctx context.Context, retentionDays, maxEntries int, fence AnalysisFence, progress func(ProviderProgress)) error {
 	if retentionDays < 1 || retentionDays > 3650 || maxEntries < 1 || maxEntries > 1000000 {
 		return ErrInvalidInput
 	}
@@ -476,7 +483,7 @@ func (s *Store) PruneOnlineCache(ctx context.Context, retentionDays, maxEntries 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		removed, err := s.pruneProviderCacheBatch(ctx, cutoff, maxEntries)
+		removed, err := s.pruneProviderCacheBatchFenced(ctx, cutoff, maxEntries, fence)
 		if err != nil {
 			return err
 		}
@@ -492,87 +499,102 @@ func (s *Store) PruneOnlineCache(ctx context.Context, retentionDays, maxEntries 
 }
 
 func (s *Store) pruneProviderCacheBatch(ctx context.Context, cutoff time.Time, maxEntries int) (int64, error) {
-	tx, err := s.beginOwnedTx(ctx)
-	if err != nil {
-		return 0, err
-	}
-	defer rollback(tx)
-	// Keep reads on the ownership context, just like other short owned transactions.
-	writeCtx := tx.(*ownedTx).ctx
-	rows, err := tx.Query(writeCtx, `WITH ranked AS (
-		SELECT item_id,image_type,image_index,fetched_at,
-		row_number() OVER (ORDER BY fetched_at DESC,item_id,image_type,image_index) AS position
-		FROM item_provider_images
-	), candidates AS (
-		SELECT item_id,image_type,image_index FROM ranked WHERE fetched_at < $1 OR position > $2
-		ORDER BY fetched_at,item_id,image_type,image_index LIMIT 1000
-	)
-	SELECT im.item_id,im.image_type,im.image_index,i.library_id,COALESCE(i.parent_id,''),i.is_folder
-	FROM candidates c JOIN item_provider_images im USING(item_id,image_type,image_index)
-	JOIN items i ON i.id=im.item_id ORDER BY im.item_id,im.image_type,im.image_index FOR UPDATE OF i,im`, cutoff, maxEntries)
-	if err != nil {
-		return 0, err
-	}
-	itemIDs := make([]string, 0)
-	imageTypes := make([]string, 0)
-	imageIndexes := make([]int32, 0)
-	uniqueIDs := make([]string, 0)
-	changes := make(map[string]CatalogChange)
-	for rows.Next() {
-		var change CatalogChange
-		var imageType string
-		var imageIndex int32
-		change.Kind = CatalogUpdated
-		if err := rows.Scan(&change.ItemID, &imageType, &imageIndex, &change.LibraryID, &change.ParentID, &change.IsFolder); err != nil {
-			rows.Close()
-			return 0, err
+	return s.pruneProviderCacheBatchFenced(ctx, cutoff, maxEntries, nil)
+}
+
+func (s *Store) pruneProviderCacheBatchFenced(ctx context.Context, cutoff time.Time, maxEntries int, fence AnalysisFence) (int64, error) {
+	var removed int64
+	err := s.WithOwnedTx(ctx, func(view OwnedTx) error {
+		if fence != nil {
+			if err := fence(view); err != nil {
+				return err
+			}
 		}
-		itemIDs = append(itemIDs, change.ItemID)
-		imageTypes = append(imageTypes, imageType)
-		imageIndexes = append(imageIndexes, imageIndex)
-		if _, exists := changes[change.ItemID]; !exists {
-			uniqueIDs = append(uniqueIDs, change.ItemID)
-			changes[change.ItemID] = change
+		owned := view.(*ownedCallbackTx)
+		tx := owned.catalog
+		writeCtx := owned.ctx
+		rows, err := tx.Query(writeCtx, `WITH ranked AS (
+			SELECT item_id,image_type,image_index,fetched_at,
+			row_number() OVER (ORDER BY fetched_at DESC,item_id,image_type,image_index) AS position
+			FROM item_provider_images
+		), candidates AS (
+			SELECT item_id,image_type,image_index FROM ranked WHERE fetched_at < $1 OR position > $2
+			ORDER BY fetched_at,item_id,image_type,image_index LIMIT 1000
+		)
+		SELECT im.item_id,im.image_type,im.image_index,i.library_id,COALESCE(i.parent_id,''),i.is_folder
+		FROM candidates c JOIN item_provider_images im USING(item_id,image_type,image_index)
+		JOIN items i ON i.id=im.item_id ORDER BY im.item_id,im.image_type,im.image_index FOR UPDATE OF i,im`, cutoff, maxEntries)
+		if err != nil {
+			return err
 		}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return 0, err
-	}
-	if len(itemIDs) == 0 {
-		return 0, nil
-	}
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	before, err := readAuxiliaryCatalogSnapshot(ctx, tx, uniqueIDs)
+		itemIDs := make([]string, 0)
+		imageTypes := make([]string, 0)
+		imageIndexes := make([]int32, 0)
+		uniqueIDs := make([]string, 0)
+		changes := make(map[string]CatalogChange)
+		for rows.Next() {
+			var change CatalogChange
+			var imageType string
+			var imageIndex int32
+			change.Kind = CatalogUpdated
+			if err := rows.Scan(&change.ItemID, &imageType, &imageIndex, &change.LibraryID, &change.ParentID, &change.IsFolder); err != nil {
+				rows.Close()
+				return err
+			}
+			itemIDs = append(itemIDs, change.ItemID)
+			imageTypes = append(imageTypes, imageType)
+			imageIndexes = append(imageIndexes, imageIndex)
+			if _, exists := changes[change.ItemID]; !exists {
+				uniqueIDs = append(uniqueIDs, change.ItemID)
+				changes[change.ItemID] = change
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if len(itemIDs) == 0 {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		before, err := readAuxiliaryCatalogSnapshot(ctx, tx, uniqueIDs)
+		if err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `DELETE FROM item_provider_images im USING unnest($1::text[],$2::text[],$3::integer[]) AS selected(item_id,image_type,image_index)
+			WHERE im.item_id=selected.item_id AND im.image_type=selected.image_type AND im.image_index=selected.image_index`, itemIDs, imageTypes, imageIndexes)
+		if err != nil {
+			return err
+		}
+		orderedChanges := make([]CatalogChange, 0, len(uniqueIDs))
+		for _, itemID := range uniqueIDs {
+			change := changes[itemID]
+			if item, exists := before.items[itemID]; exists && !item.ordinary {
+				change.ParentID = ""
+			}
+			orderedChanges = append(orderedChanges, change)
+		}
+		if err := recordCatalogChanges(tx, orderedChanges...); err != nil {
+			return err
+		}
+		if err := before.record(ctx, tx, nil); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if fence != nil {
+			if err := fence(view); err != nil {
+				return err
+			}
+		}
+		removed = tag.RowsAffected()
+		return nil
+	})
 	if err != nil {
 		return 0, err
 	}
-	tag, err := tx.Exec(ctx, `DELETE FROM item_provider_images im USING unnest($1::text[],$2::text[],$3::integer[]) AS selected(item_id,image_type,image_index)
-		WHERE im.item_id=selected.item_id AND im.image_type=selected.image_type AND im.image_index=selected.image_index`, itemIDs, imageTypes, imageIndexes)
-	if err != nil {
-		return 0, err
-	}
-	orderedChanges := make([]CatalogChange, 0, len(uniqueIDs))
-	for _, itemID := range uniqueIDs {
-		change := changes[itemID]
-		if item, exists := before.items[itemID]; exists && !item.ordinary {
-			change.ParentID = ""
-		}
-		orderedChanges = append(orderedChanges, change)
-	}
-	if err := recordCatalogChanges(tx, orderedChanges...); err != nil {
-		return 0, err
-	}
-	if err := before.record(ctx, tx, nil); err != nil {
-		return 0, err
-	}
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return 0, err
-	}
-	return tag.RowsAffected(), nil
+	return removed, nil
 }

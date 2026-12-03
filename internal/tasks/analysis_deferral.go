@@ -24,6 +24,12 @@ func preservesOverlappingSystemEvent(key string) bool {
 	return isMediaAnalysisExecution(key) || slices.Contains(otherSystemEventDeferralKeys[:], key)
 }
 
+// ErrAutomaticAnalysisSelectionLimit reports that more than the bounded 64
+// libraries have an automatic analysis rule enabled. Deferring that rule keeps
+// unrelated schedules, system events, and server readiness healthy until the
+// selection returns within bounds.
+var ErrAutomaticAnalysisSelectionLimit = errors.New("automatic analysis selection exceeds bounded library limit")
+
 type AnalysisDeferral struct {
 	TaskID    string
 	TaskKey   string
@@ -31,6 +37,8 @@ type AnalysisDeferral struct {
 	Source    string
 	// BudgetExhausted differentiates a failed admission from an active overlap.
 	BudgetExhausted bool
+	// SelectionLimitExceeded isolates an automatic analysis rule with >64 enabled libraries.
+	SelectionLimitExceeded bool
 }
 
 type AnalysisDeferrals struct{ Items []AnalysisDeferral }
@@ -39,8 +47,13 @@ func (*AnalysisDeferrals) Error() string { return "analysis admissions are defer
 
 func (d *AnalysisDeferrals) Is(target error) bool {
 	for _, entry := range d.Items {
-		if entry.BudgetExhausted && target == library.ErrAnalysisAdmissionBudget ||
-			!entry.BudgetExhausted && target == ErrActiveRunConflict {
+		if entry.BudgetExhausted && target == library.ErrAnalysisAdmissionBudget {
+			return true
+		}
+		if entry.SelectionLimitExceeded && (target == ErrAutomaticAnalysisSelectionLimit || target == library.ErrInvalidInput) {
+			return true
+		}
+		if !entry.BudgetExhausted && !entry.SelectionLimitExceeded && target == ErrActiveRunConflict {
 			return true
 		}
 	}
@@ -65,6 +78,11 @@ func deferAnalysisBudget(err error, definition Definition, trigger Trigger, sour
 	if isAnalysisTask(definition.Key) && errors.Is(err, library.ErrAnalysisAdmissionBudget) {
 		return &analysisAdmissionDeferred{AnalysisDeferral: AnalysisDeferral{
 			TaskID: definition.ID, TaskKey: definition.Key, TriggerID: trigger.ID, Source: source, BudgetExhausted: true,
+		}, cause: err}
+	}
+	if isAnalysisTask(definition.Key) && errors.Is(err, ErrAutomaticAnalysisSelectionLimit) {
+		return &analysisAdmissionDeferred{AnalysisDeferral: AnalysisDeferral{
+			TaskID: definition.ID, TaskKey: definition.Key, TriggerID: trigger.ID, Source: source, SelectionLimitExceeded: true,
 		}, cause: err}
 	}
 	return err
@@ -103,7 +121,7 @@ func (b analysisAdmissionBackoff) blockedStartupTasks() map[string]bool {
 }
 
 func (b analysisAdmissionBackoff) deferOccurrence(items []AnalysisDeferral, entry AnalysisDeferral) ([]AnalysisDeferral, error) {
-	if entry.BudgetExhausted && b.onBudget != nil {
+	if (entry.BudgetExhausted || entry.SelectionLimitExceeded) && b.onBudget != nil {
 		b.onBudget(entry)
 	}
 	return addAnalysisDeferral(items, entry)
