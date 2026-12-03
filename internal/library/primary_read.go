@@ -331,7 +331,7 @@ func (s *Store) openPreparedOriginalReadFor(prepare, ctx context.Context, subjec
 		domainClaim.release()
 		finish()
 	}
-	content, err = primaryio.NewReadSeeker(owner, route, primaryio.Foreground, logicalSource, originalMediaReadChunk, retired)
+	content, err = primaryio.NewReadSeeker(owner, route, primaryio.Foreground, logicalSource, primaryio.MaxReadChunkBytes, retired)
 	if err != nil {
 		return nil, MediaFile{}, nil, err
 	}

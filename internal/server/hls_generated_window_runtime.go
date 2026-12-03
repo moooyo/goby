@@ -45,6 +45,7 @@ type hlsGeneratedWindowGraph struct {
 type hlsGeneratedWindowBinding struct {
 	producer           hlsProducer
 	sharedKey          string
+	sharedGen          uint64
 	plan               transcode.Plan
 	closure            transcode.GeneratedWindowClosure
 	artifactName       string
@@ -461,17 +462,18 @@ func (h *hlsRuntime) generatedWindowSharedKeyFor(session *hlsSession, sourceIden
 	)
 }
 
-func (h *hlsRuntime) publishGeneratedWindowSharedSlot(scope transcode.Scope, key hlsGeneratedWindowSharedKey, keyHex, jobID string, binding hlsGeneratedWindowBinding) {
+func (h *hlsRuntime) publishGeneratedWindowSharedSlot(scope transcode.Scope, key hlsGeneratedWindowSharedKey, keyHex, jobID string, binding hlsGeneratedWindowBinding) bool {
 	if h == nil || h.windowSharedCache == nil || keyHex == "" || jobID == "" {
-		return
+		return false
 	}
 	srcJobDir := ""
 	if h.server != nil && h.server.activeTranscodingTempPath != "" {
 		srcJobDir = filepath.Join(h.server.activeTranscodingTempPath, jobID)
 	}
-	_, _ = h.windowSharedCache.publish(key, keyHex, binding, srcJobDir, func(name string) (*transcode.ReadHandle, error) {
+	entry, err := h.windowSharedCache.publish(key, keyHex, binding, srcJobDir, func(name string) (*transcode.ReadHandle, error) {
 		return h.manager.TryOpen(scope, jobID, name)
 	})
+	return err == nil && entry != nil
 }
 
 func (h *hlsRuntime) openGeneratedWindowBindingArtifact(ctx context.Context, session *hlsSession, selected hlsGeneratedWindowBinding) (hlsArtifactReader, error) {
@@ -482,7 +484,7 @@ func (h *hlsRuntime) openGeneratedWindowBindingArtifact(ctx context.Context, ses
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		return h.windowSharedCache.open(selected.sharedKey, selected.artifactName, selected.artifactIdentity)
+		return h.windowSharedCache.open(selected.sharedKey, selected.sharedGen, selected.artifactName, selected.artifactIdentity)
 	}
 	return h.generatedWindowExactArtifact(ctx, session, selected.producer.id, selected.artifactName)
 }

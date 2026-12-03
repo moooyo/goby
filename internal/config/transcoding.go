@@ -94,7 +94,6 @@ func loadTranscoding() (TranscodingConfig, error) {
 		{"GOBY_TRANSCODE_MAX_JOBS", &c.MaxJobs, 2},
 		{"GOBY_TRANSCODE_MAX_USER_JOBS", &c.MaxUserJobs, 1},
 		{"GOBY_TRANSCODE_MAX_SESSION_JOBS", &c.MaxSessionJobs, 1},
-		{"GOBY_TRANSCODE_MAX_REMUX_JOBS", &c.MaxRemuxJobs, 8},
 		{"GOBY_TRANSCODE_MAX_QUEUE_JOBS", &c.MaxQueueJobs, 16},
 		{"GOBY_TRANSCODE_MAX_RETAINED_JOBS", &c.MaxRetainedJobs, 128},
 		{"GOBY_TRANSCODE_MAX_WIDTH", &c.MaxWidth, DefaultMaxWidth},
@@ -105,6 +104,11 @@ func loadTranscoding() (TranscodingConfig, error) {
 		if err != nil {
 			return TranscodingConfig{}, fmt.Errorf("%s must be a decimal integer", field.name)
 		}
+	}
+	defaultRemuxJobs := min(8, max(0, c.MaxRetainedJobs-c.MaxJobs))
+	c.MaxRemuxJobs, err = strconv.Atoi(env("GOBY_TRANSCODE_MAX_REMUX_JOBS", strconv.Itoa(defaultRemuxJobs)))
+	if err != nil {
+		return TranscodingConfig{}, fmt.Errorf("GOBY_TRANSCODE_MAX_REMUX_JOBS must be a decimal integer")
 	}
 	defaultRemuxUserJobs := 0
 	defaultRemuxSessionJobs := 0

@@ -106,7 +106,7 @@ func (s *Store) VerifyPlaybackMediaForChecked(ctx context.Context, principal ide
 		_ = file.Close()
 		return authorized, nil
 	}
-	if err := warm.verifyMediaSourceAndRelease(worker, snapshot); err != nil {
+	if err := s.runWarmMediaSourceVerify(ctx, root, domain, warm, snapshot); err != nil {
 		return PlaybackMediaAuthorization{}, err
 	}
 	return current, nil

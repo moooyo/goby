@@ -1,12 +1,19 @@
 package server
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/moooyo/goby/internal/config"
 	"github.com/moooyo/goby/internal/library"
 	"github.com/moooyo/goby/internal/transcode"
 )
+
+// errHLSConversionModeDisabled wraps library.ErrForbidden so HTTP callers
+// still receive 403 and the rejected HLS registration retires, without
+// cancelling sibling direct-play or still-enabled remux streams under the same
+// PlaySessionId.
+var errHLSConversionModeDisabled = fmt.Errorf("%w: playback conversion mode disabled by server settings", library.ErrForbidden)
 
 // Delivery policy is checked after the authority transaction commits and before
 // source I/O. Policy retirement may reenter HLS or the manager, so these checks
@@ -40,6 +47,11 @@ func (s *Server) validateHLSPlaybackAuthorization(current library.PlaybackMediaA
 		DisablePlaybackTranscoding: !snapshot.EnablePlaybackTranscoding,
 		DisablePlaybackRemuxing:    !snapshot.EnablePlaybackRemuxing,
 	}, fresh)) {
+		// Distinguish a server-wide switch denial from a per-user/account
+		// permission revocation so sibling streams remain unaffected.
+		if hlsPlanAllowed(plan, hlsPrincipalLimits(config.TranscodingConfig{Enabled: s.cfg.Transcoding.Enabled}, fresh)) {
+			return errHLSConversionModeDisabled
+		}
 		return library.ErrForbidden
 	}
 	if play.IsDynamic {

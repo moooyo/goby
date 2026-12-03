@@ -7,13 +7,13 @@ func (s *Server) cancelPlaybackResources(authID, playID string) {
 	if authID == "" {
 		return
 	}
+	if playID == "" {
+		s.cancelPlaybackCredential(authID)
+		return
+	}
 	s.cancelMediaPolicy(authID, playID)
 	s.cancelDynamicStreams(authID, playID)
-	if playID == "" {
-		s.hls.cancelCredential(authID)
-	} else {
-		s.hls.cancelPlayback(authID, playID)
-	}
+	s.hls.cancelPlayback(authID, playID)
 }
 
 func (s *Server) cancelPlaybackCredential(authID string) {

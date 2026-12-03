@@ -213,7 +213,7 @@ func newHLSRuntime(ctx context.Context, server *Server) (*hlsRuntime, error) {
 		byKey: make(map[hlsKey]*hlsSession), byScope: make(map[transcode.Scope]map[string]*hlsSession),
 		done: make(chan struct{}), probes: make(chan struct{}, 2), slots: make(chan struct{}, 32),
 		keyframes: newHLSKeyframeCache(), windowSourceCache: newHLSGeneratedWindowSourceCache(),
-		windowSharedCache:       newHLSGeneratedWindowSharedCache(managerOptions.Root, managerOptions.MaxBytes),
+		windowSharedCache:       newHLSGeneratedWindowSharedCache(managerOptions.Root, managerOptions.MaxBytes, managerOptions.MinFreeBytes),
 		generatedWindowsEnabled: server.cfg.Transcoding.GeneratedHLSWindows}
 	runtime.verify = server.authorizeHLS
 	runtime.verifyCached = server.authorizeHLSCached
@@ -558,7 +558,7 @@ func (s *Server) authorizeHLS(ctx context.Context, principal identity.Principal,
 		principal.Client.DeviceID == scope.DeviceID && principal.IsApplicationKey() == scope.ApplicationKey
 	tagged := hlsStartupID(ctx) != ""
 	defer func() {
-		if owned && !tagged && permanentHLSError(resultErr) && !s.correlatedHLSPlaybackStopped(transcode.Spec{Scope: scope, Plan: plan}) {
+		if owned && !tagged && permanentHLSError(resultErr) && !errors.Is(resultErr, errHLSConversionModeDisabled) && !s.correlatedHLSPlaybackStopped(transcode.Spec{Scope: scope, Plan: plan}) {
 			s.cancelMediaPolicy(scope.AuthSessionID, scope.PlaySessionID)
 		}
 	}()
@@ -603,10 +603,13 @@ func (s *Server) authorizeHLSCached(ctx context.Context, principal identity.Prin
 		principal.Client.DeviceID == scope.DeviceID && principal.IsApplicationKey() == scope.ApplicationKey
 	tagged := hlsStartupID(ctx) != ""
 	defer func() {
-		if owned && !tagged && permanentHLSError(resultErr) && !s.correlatedHLSPlaybackStopped(transcode.Spec{Scope: scope, Plan: plan}) {
+		if owned && !tagged && permanentHLSError(resultErr) && !errors.Is(resultErr, errHLSConversionModeDisabled) && !s.correlatedHLSPlaybackStopped(transcode.Spec{Scope: scope, Plan: plan}) {
 			s.cancelMediaPolicy(scope.AuthSessionID, scope.PlaySessionID)
 		}
 	}()
+	if s.correlatedHLSPlaybackStopped(transcode.Spec{Scope: scope, Plan: plan}) {
+		return library.MediaFile{}, library.ErrNotFound
+	}
 	authorization, err := s.library.VerifyPlaybackMediaForChecked(ctx, principal, scope.PlaySessionID,
 		scope.ItemID, scope.SourceID, transcode.PlanHLSSubtitles(plan).Count > 0, hinted, func(current library.PlaybackMediaAuthorization) error {
 			return s.checkHLSPlaybackAuthorization(current, scope, plan, tagged)
@@ -1012,6 +1015,7 @@ func (h *hlsRuntime) maintain() {
 		cycle, cancel := context.WithTimeout(h.ctx, 4*time.Second)
 		h.maintainPlaybackCycle(cycle, sessions)
 		cancel()
+		h.windowSharedCache.pruneExpired()
 	}
 }
 
@@ -1026,7 +1030,9 @@ func (h *hlsRuntime) maintainSessions(cycle context.Context, sessions []*hlsSess
 	for _, session := range sessions {
 		session.mu.Lock()
 		h.releaseExpiredGeneratedWindowPinsLocked(session, time.Now())
-		idle, active := time.Since(session.accessed) > hlsIdleTTL, !session.closed && len(session.producers) > 0
+		idle := time.Since(session.accessed) > hlsIdleTTL
+		active := !session.closed && (len(session.producers) > 0 ||
+			(session.windowGraph != nil && !session.windowGraph.fallback && session.windowGraph.published && len(session.windowGraph.slots) > 0))
 		checked := session.maintenanceChecked
 		session.mu.Unlock()
 		if idle {

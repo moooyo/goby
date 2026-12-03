@@ -455,8 +455,24 @@ func (s *Server) findDynamicSession(r *http.Request, values map[string]string) (
 		planningSource = session.subtitleSource
 	}
 	session.mu.Unlock()
+	if !hlsPlanAllowed(session.key.plan, limits) {
+		s.retireDynamicSession(session)
+		return nil, lease, library.ErrForbidden
+	}
 	conversion, err := playback.PlanDynamicConversion(planningSource, session.request, limits)
 	actualPlan, matches := dynamicEncodingRevision(conversion.Plan, session.key.plan)
+	if (err != nil || !matches) && transcode.IsRemuxPlan(session.key.plan) && (limits.AllowVideoTranscode || limits.AllowAudioTranscode) {
+		// Re-enabling transcoding must not terminate an already-authorized live
+		// remux whose profile also accepts encoding; recheck under copy-only limits.
+		copyLimits := limits
+		copyLimits.AllowVideoTranscode = false
+		copyLimits.AllowAudioTranscode = false
+		if copyConv, copyErr := playback.PlanDynamicConversion(planningSource, session.request, copyLimits); copyErr == nil {
+			if copyPlan, copyMatches := dynamicEncodingRevision(copyConv.Plan, session.key.plan); copyMatches {
+				conversion, err, actualPlan, matches = copyConv, nil, copyPlan, true
+			}
+		}
+	}
 	if err != nil || !matches || !principalPlanBitrateAllowed(principal, library.MediaFile{Item: library.Item{Media: &lease.Info}}, session.key.plan) {
 		s.retireDynamicSession(session)
 		return nil, lease, library.ErrForbidden

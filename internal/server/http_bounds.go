@@ -314,13 +314,17 @@ func newIdleResponseWriter(w http.ResponseWriter, ctx context.Context, idle time
 func (w *idleResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (w *idleResponseWriter) arm() error {
+	return w.armWithForce(false)
+}
+
+func (w *idleResponseWriter) armWithForce(force bool) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if err := w.ctx.Err(); err != nil {
 		return err
 	}
 	now := time.Now()
-	if !w.lastArmed.IsZero() && w.refresh > 0 && now.Sub(w.lastArmed) < w.refresh {
+	if !force && !w.lastArmed.IsZero() && w.refresh > 0 && now.Sub(w.lastArmed) < w.refresh {
 		return nil
 	}
 	deadline := now.Add(w.idle)
@@ -378,7 +382,7 @@ func (w *idleResponseWriter) FlushError() error {
 	if w.err != nil {
 		return w.err
 	}
-	if err := w.arm(); err != nil {
+	if err := w.armWithForce(true); err != nil {
 		w.err = err
 		return err
 	}

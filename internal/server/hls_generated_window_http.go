@@ -192,13 +192,16 @@ func (s *Server) serveGeneratedWindowDirectArtifact(w http.ResponseWriter, r *ht
 	if writerErr != nil {
 		panic(http.ErrAbortHandler)
 	}
-	defer writer.finish()
 	http.ServeContent(writer, r.WithContext(work), binding.artifactName, info.ModTime(), pin)
 	if work.Err() != nil {
+		writer.finish()
 		panic(http.ErrAbortHandler)
 	}
+	writer.finish()
 	delivered := writer.err == nil && (writer.status == http.StatusOK || writer.status == http.StatusPartialContent)
-	if delivered {
+	// Only schedule speculative lookahead after a full 200 OK media transfer
+	// has flushed cleanly; tiny 206 byte-range probes never trigger prefetch.
+	if delivered && writer.status == http.StatusOK {
 		s.hls.maybePrefetchNextGeneratedWindowSlot(session, planNumber(binding.plan), strings.HasSuffix(binding.artifactName, "init.mp4"))
 	}
 	return delivered

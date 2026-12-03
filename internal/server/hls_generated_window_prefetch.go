@@ -66,6 +66,13 @@ func (h *hlsRuntime) maybePrefetchNextGeneratedWindowSlot(session *hlsSession, s
 		session.mu.Unlock()
 		return
 	}
+	// Ignore late sibling-rendition or retry completions slightly behind the
+	// current sequential cursor so out-of-order responses never cancel valid
+	// forward prefetch work.
+	if graph.hasLastServedSlot && servedNumber <= graph.lastServedSlot && graph.lastServedSlot-servedNumber <= 2 {
+		session.mu.Unlock()
+		return
+	}
 	sequential := graph.hasLastServedSlot && servedNumber == graph.lastServedSlot+1
 	jumped := graph.hasLastServedSlot && servedNumber != graph.lastServedSlot && !sequential
 	graph.hasLastServedSlot, graph.lastServedSlot = true, servedNumber
@@ -184,8 +191,9 @@ func (h *hlsRuntime) runGeneratedWindowPrefetch(
 	workCtx := loan.context(ctx)
 	record, binding, err := h.closedGeneratedWindow(workCtx, session, graph, loan.file, graph.endpoint, plan, playbackMediaInfo(source.Item))
 	if err == nil && record.ID != "" {
-		h.publishGeneratedWindowSharedSlot(session.key.scope, sharedKey, sharedHex, record.ID, binding)
-		h.windowMetrics.prefetchCompleted.Add(1)
+		if h.publishGeneratedWindowSharedSlot(session.key.scope, sharedKey, sharedHex, record.ID, binding) {
+			h.windowMetrics.prefetchCompleted.Add(1)
+		}
 	}
 	// Release the temporary private manager job immediately; the immutable
 	// published artifact now lives in windowSharedCache without occupying a

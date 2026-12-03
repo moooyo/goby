@@ -17,6 +17,8 @@ type adminTranscodingMetrics struct {
 	Limit          *int
 	HardwareActive *int
 	SoftwareActive *int
+	RemuxActive    *int `json:",omitempty"`
+	RemuxLimit     *int `json:",omitempty"`
 }
 
 type adminSystemStatusDTO struct {
@@ -59,6 +61,11 @@ func (s *Server) adminTranscodingMetrics() adminTranscodingMetrics {
 		(metrics.MaxRemuxJobs > 0 && metrics.RemuxRunning > metrics.MaxRemuxJobs) {
 		return adminTranscodingMetrics{}
 	}
-	return adminTranscodingMetrics{Available: true, Active: &metrics.Running, Limit: &metrics.MaxJobs,
+	dto := adminTranscodingMetrics{Available: true, Active: &metrics.Running, Limit: &metrics.MaxJobs,
 		HardwareActive: &metrics.Hardware, SoftwareActive: &metrics.Software}
+	if metrics.MaxRemuxJobs > 0 {
+		dto.RemuxActive = &metrics.RemuxRunning
+		dto.RemuxLimit = &metrics.MaxRemuxJobs
+	}
+	return dto
 }

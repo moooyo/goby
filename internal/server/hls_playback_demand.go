@@ -67,6 +67,11 @@ func (h *hlsRuntime) applyPlaybackSnapshot(play library.PlaySession) {
 			state: play.State, paused: play.State == "Paused", position: play.PositionTicks, updated: play.UpdatedAt, initialIntent: intent}
 		if session.demand.paused {
 			h.cancelGeneratedWindowPrefetchLocked(session)
+		} else if graph := session.windowGraph; graph != nil && graph.prefetchCancel != nil && graph.prefetchSlot >= 0 {
+			if slot, found := graph.timeline.SegmentAt(play.PositionTicks); found && slot.Number != graph.prefetchSlot && slot.Number+1 != graph.prefetchSlot {
+				h.cancelGeneratedWindowPrefetchLocked(session)
+				graph.hasLastServedSlot = false
+			}
 		}
 		notifyHLSBufferThrottleLocked(session)
 		seek := previous.initialized && (play.PositionTicks < previous.position-hlsProductionLookaheadTicks ||

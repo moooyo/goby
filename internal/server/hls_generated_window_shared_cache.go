@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/moooyo/goby/internal/media"
@@ -137,6 +138,7 @@ type hlsGeneratedWindowSharedInflight struct {
 type hlsGeneratedWindowSharedEntry struct {
 	key        hlsGeneratedWindowSharedKey
 	keyHex     string
+	generation uint64
 	dir        string
 	totalBytes int64
 	binding    hlsGeneratedWindowBinding
@@ -153,23 +155,27 @@ type hlsGeneratedWindowSharedEntry struct {
 // duplicate FFmpeg work. Every read still requires live per-user authorization
 // and source-identity validation at the HTTP/runtime layer.
 type hlsGeneratedWindowSharedCache struct {
-	mu             sync.Mutex
-	cacheDir       string
-	root           string
-	maxEntries     int
-	maxBytes       int64
-	ttl            time.Duration
-	now            func() time.Time
-	closed         bool
-	entries        map[hlsGeneratedWindowSharedKey]*hlsGeneratedWindowSharedEntry
-	byHex          map[string]*hlsGeneratedWindowSharedEntry
-	inflight       map[hlsGeneratedWindowSharedKey]*hlsGeneratedWindowSharedInflight
-	totalBytes     int64
-	activeReaders  int
-	readersDrained chan struct{}
+	mu                 sync.Mutex
+	cacheDir           string
+	root               string
+	maxEntries         int
+	maxBytes           int64
+	minFreeBytes       int64
+	ttl                time.Duration
+	now                func() time.Time
+	closed             bool
+	nextGen            uint64
+	entries            map[hlsGeneratedWindowSharedKey]*hlsGeneratedWindowSharedEntry
+	byHex              map[string]*hlsGeneratedWindowSharedEntry
+	inflight           map[hlsGeneratedWindowSharedKey]*hlsGeneratedWindowSharedInflight
+	totalBytes         int64
+	stagedBytes        int64
+	pinnedEvictedBytes int64
+	activeReaders      int
+	readersDrained     chan struct{}
 }
 
-func newHLSGeneratedWindowSharedCache(cacheDir string, maxCacheBytes int64) *hlsGeneratedWindowSharedCache {
+func newHLSGeneratedWindowSharedCache(cacheDir string, maxCacheBytes int64, minFreeBytes ...int64) *hlsGeneratedWindowSharedCache {
 	maxBytes := maxCacheBytes / 2
 	if maxBytes > hlsGeneratedWindowSharedMaxBytesCap {
 		maxBytes = hlsGeneratedWindowSharedMaxBytesCap
@@ -177,15 +183,26 @@ func newHLSGeneratedWindowSharedCache(cacheDir string, maxCacheBytes int64) *hls
 	if maxBytes <= 0 {
 		maxBytes = hlsGeneratedWindowSharedMinBytes
 	}
+	var minFree int64
+	if len(minFreeBytes) > 0 && minFreeBytes[0] > 0 {
+		minFree = minFreeBytes[0]
+	}
+	// Clean up any leftover sibling shared-windows directory from a prior
+	// unclean process exit so crash restarts never accumulate disk usage.
+	if cacheDir != "" {
+		cleanSibling := filepath.Clean(cacheDir) + ".shared-windows"
+		_ = os.RemoveAll(cleanSibling)
+	}
 	return &hlsGeneratedWindowSharedCache{
-		cacheDir:   cacheDir,
-		maxEntries: hlsGeneratedWindowSharedMaxEntries,
-		maxBytes:   maxBytes,
-		ttl:        hlsGeneratedWindowSharedTTL,
-		now:        time.Now,
-		entries:    make(map[hlsGeneratedWindowSharedKey]*hlsGeneratedWindowSharedEntry),
-		byHex:      make(map[string]*hlsGeneratedWindowSharedEntry),
-		inflight:   make(map[hlsGeneratedWindowSharedKey]*hlsGeneratedWindowSharedInflight),
+		cacheDir:     cacheDir,
+		maxEntries:   hlsGeneratedWindowSharedMaxEntries,
+		maxBytes:     maxBytes,
+		minFreeBytes: minFree,
+		ttl:          hlsGeneratedWindowSharedTTL,
+		now:          time.Now,
+		entries:      make(map[hlsGeneratedWindowSharedKey]*hlsGeneratedWindowSharedEntry),
+		byHex:        make(map[string]*hlsGeneratedWindowSharedEntry),
+		inflight:     make(map[hlsGeneratedWindowSharedKey]*hlsGeneratedWindowSharedInflight),
 	}
 }
 
@@ -209,9 +226,48 @@ func (c *hlsGeneratedWindowSharedCache) cachedBytes() int64 {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.totalBytes
+	return c.totalBytes + c.pinnedEvictedBytes
 }
 
+func (c *hlsGeneratedWindowSharedCache) pruneExpired() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	dirs := c.pruneExpiredLocked(c.currentTime())
+	c.mu.Unlock()
+	removeSharedDirs(dirs)
+}
+
+func (c *hlsGeneratedWindowSharedCache) ensureRootLocked() (string, error) {
+	if c.closed {
+		return "", transcode.ErrManagerClosed
+	}
+	if c.root != "" {
+		return c.root, nil
+	}
+	var dir string
+	var err error
+	if c.cacheDir != "" {
+		candidate := filepath.Clean(c.cacheDir) + ".shared-windows"
+		if mkErr := os.MkdirAll(candidate, 0o700); mkErr == nil {
+			dir = candidate
+		}
+	}
+	if dir == "" {
+		dir, err = os.MkdirTemp("", "goby-hls-shared-*")
+		if err != nil {
+			return "", err
+		}
+	}
+	_ = os.Chmod(dir, 0o700)
+	c.root = dir
+	return dir, nil
+}
 func (c *hlsGeneratedWindowSharedCache) has(key hlsGeneratedWindowSharedKey) bool {
 	if c == nil {
 		return false
@@ -241,33 +297,6 @@ func (c *hlsGeneratedWindowSharedCache) lookup(key hlsGeneratedWindowSharedKey) 
 	}
 	entry.lastUsed = now
 	return entry
-}
-
-// ensureRootLocked creates an ephemeral sibling directory next to cacheDir so
-// hardlinks stay on the same filesystem without interfering with transcode
-// cacheRoot's strict directory recovery checks.
-func (c *hlsGeneratedWindowSharedCache) ensureRootLocked() (string, error) {
-	if c.closed {
-		return "", transcode.ErrManagerClosed
-	}
-	if c.root != "" {
-		return c.root, nil
-	}
-	var dir string
-	var err error
-	if c.cacheDir != "" {
-		parent := filepath.Dir(filepath.Clean(c.cacheDir))
-		dir, err = os.MkdirTemp(parent, ".goby-hls-shared-*")
-	}
-	if dir == "" || err != nil {
-		dir, err = os.MkdirTemp("", "goby-hls-shared-*")
-		if err != nil {
-			return "", err
-		}
-	}
-	_ = os.Chmod(dir, 0o700)
-	c.root = dir
-	return dir, nil
 }
 
 // waitSharedInflight waits for an active in-flight producer to finish, bounded
@@ -517,6 +546,62 @@ func (c *hlsGeneratedWindowSharedCache) publish(key hlsGeneratedWindowSharedKey,
 		return nil, err
 	}
 
+	// Estimate source artifact size before staging so oversized or low-disk
+	// copies never eat into foreground transcoding's MinFreeBytes reserve.
+	var estimatedBytes int64
+	if srcJobDir != "" {
+		for _, name := range names {
+			if info, statErr := os.Stat(filepath.Join(srcJobDir, name)); statErr == nil && info.Mode().IsRegular() {
+				estimatedBytes += info.Size()
+			}
+		}
+	}
+	if estimatedBytes > c.maxBytes {
+		return nil, nil
+	}
+	if c.minFreeBytes > 0 {
+		var fs syscall.Statfs_t
+		if statfsErr := syscall.Statfs(root, &fs); statfsErr == nil {
+			avail := int64(fs.Bavail) * int64(fs.Bsize)
+			if avail-estimatedBytes < c.minFreeBytes {
+				return nil, nil
+			}
+		}
+	}
+	reservedBytes := estimatedBytes
+	if reservedBytes > 0 {
+		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			return nil, transcode.ErrManagerClosed
+		}
+		var preEvicted []string
+		for c.totalBytes+c.stagedBytes+c.pinnedEvictedBytes+reservedBytes > c.maxBytes {
+			dir, evicted := c.evictOldestIdleLocked()
+			if !evicted {
+				break
+			}
+			if dir != "" {
+				preEvicted = append(preEvicted, dir)
+			}
+		}
+		if c.totalBytes+c.stagedBytes+c.pinnedEvictedBytes+reservedBytes > c.maxBytes {
+			c.mu.Unlock()
+			removeSharedDirs(preEvicted)
+			return nil, nil
+		}
+		c.stagedBytes += reservedBytes
+		c.mu.Unlock()
+		removeSharedDirs(preEvicted)
+		defer func() {
+			if reservedBytes > 0 {
+				c.mu.Lock()
+				c.stagedBytes -= reservedBytes
+				c.mu.Unlock()
+			}
+		}()
+	}
+
 	tmpDir := filepath.Join(root, ".tmp-"+keyHex[:16]+"-"+randomSharedSuffix())
 	if err := os.MkdirAll(tmpDir, 0o700); err != nil {
 		return nil, err
@@ -602,6 +687,10 @@ func (c *hlsGeneratedWindowSharedCache) publish(key hlsGeneratedWindowSharedKey,
 	}
 
 	c.mu.Lock()
+	if reservedBytes > 0 {
+		c.stagedBytes -= reservedBytes
+		reservedBytes = 0
+	}
 	if c.closed {
 		c.mu.Unlock()
 		_ = os.RemoveAll(finalDir)
@@ -616,7 +705,7 @@ func (c *hlsGeneratedWindowSharedCache) publish(key hlsGeneratedWindowSharedKey,
 		removeSharedDirs(dirsToRemove)
 		return existing, nil
 	}
-	for len(c.entries) >= c.maxEntries || c.totalBytes+totalBytes > c.maxBytes {
+	for len(c.entries) >= c.maxEntries || c.totalBytes+c.stagedBytes+c.pinnedEvictedBytes+totalBytes > c.maxBytes {
 		dir, evicted := c.evictOldestIdleLocked()
 		if !evicted {
 			break
@@ -625,7 +714,7 @@ func (c *hlsGeneratedWindowSharedCache) publish(key hlsGeneratedWindowSharedKey,
 			dirsToRemove = append(dirsToRemove, dir)
 		}
 	}
-	if len(c.entries) >= c.maxEntries || c.totalBytes+totalBytes > c.maxBytes {
+	if len(c.entries) >= c.maxEntries || c.totalBytes+c.stagedBytes+c.pinnedEvictedBytes+totalBytes > c.maxBytes {
 		// All existing entries are actively pinned by readers; drop this new
 		// cache entry gracefully without blocking playback.
 		c.mu.Unlock()
@@ -633,9 +722,13 @@ func (c *hlsGeneratedWindowSharedCache) publish(key hlsGeneratedWindowSharedKey,
 		removeSharedDirs(dirsToRemove)
 		return nil, nil
 	}
+	c.nextGen++
+	gen := c.nextGen
+	sharedBinding.sharedGen = gen
 	entry := &hlsGeneratedWindowSharedEntry{
 		key:        key,
 		keyHex:     keyHex,
+		generation: gen,
 		dir:        finalDir,
 		totalBytes: totalBytes,
 		binding:    sharedBinding,
@@ -662,7 +755,33 @@ func (e *hlsGeneratedWindowSharedEntry) adaptBinding(plan transcode.Plan) hlsGen
 	return adapted
 }
 
-func (c *hlsGeneratedWindowSharedCache) open(keyHex, artifactName, expectedIdentity string) (*hlsSharedArtifactHandle, error) {
+func (c *hlsGeneratedWindowSharedCache) invalidateEntry(target *hlsGeneratedWindowSharedEntry) {
+	if c == nil || target == nil {
+		return
+	}
+	var dirToRemove string
+	c.mu.Lock()
+	if current, ok := c.entries[target.key]; ok && current == target {
+		delete(c.entries, target.key)
+		if c.byHex[target.keyHex] == target {
+			delete(c.byHex, target.keyHex)
+		}
+		c.totalBytes -= target.totalBytes
+		target.evicted = true
+		if target.refs == 0 && !target.removed {
+			target.removed = true
+			dirToRemove = target.dir
+		} else if !target.removed {
+			c.pinnedEvictedBytes += target.totalBytes
+		}
+	}
+	c.mu.Unlock()
+	if dirToRemove != "" {
+		_ = os.RemoveAll(dirToRemove)
+	}
+}
+
+func (c *hlsGeneratedWindowSharedCache) open(keyHex string, expectedGen uint64, artifactName, expectedIdentity string) (*hlsSharedArtifactHandle, error) {
 	if c == nil || keyHex == "" || artifactName == "" || filepath.Base(artifactName) != artifactName {
 		return nil, transcode.ErrOutputUnavailable
 	}
@@ -677,6 +796,13 @@ func (c *hlsGeneratedWindowSharedCache) open(keyHex, artifactName, expectedIdent
 		c.mu.Unlock()
 		return nil, transcode.ErrOutputUnavailable
 	}
+	if expectedGen != 0 && entry.generation != expectedGen {
+		// Stale local graph binding from a prior generation: return a cache
+		// miss so the caller detaches and rebinds to the new generation without
+		// invalidating the healthy current entry.
+		c.mu.Unlock()
+		return nil, transcode.ErrOutputUnavailable
+	}
 	entry.refs++
 	c.activeReaders++
 	entry.lastUsed = now
@@ -686,6 +812,7 @@ func (c *hlsGeneratedWindowSharedCache) open(keyHex, artifactName, expectedIdent
 
 	file, err := os.Open(filepath.Join(dir, artifactName))
 	if err != nil {
+		c.invalidateEntry(entry)
 		c.releaseReader(entry)
 		return nil, transcode.ErrOutputUnavailable
 	}
@@ -697,8 +824,9 @@ func (c *hlsGeneratedWindowSharedCache) open(keyHex, artifactName, expectedIdent
 		}
 		if statErr != nil || id != expectedIdentity {
 			_ = file.Close()
+			c.invalidateEntry(entry)
 			c.releaseReader(entry)
-			return nil, transcode.ErrInvalidInput
+			return nil, transcode.ErrOutputUnavailable
 		}
 	}
 	return &hlsSharedArtifactHandle{
@@ -715,6 +843,10 @@ func (c *hlsGeneratedWindowSharedCache) releaseReader(entry *hlsGeneratedWindowS
 	c.activeReaders--
 	if entry.evicted && entry.refs == 0 && !entry.removed {
 		entry.removed = true
+		c.pinnedEvictedBytes -= entry.totalBytes
+		if c.pinnedEvictedBytes < 0 {
+			c.pinnedEvictedBytes = 0
+		}
 		dirToRemove = entry.dir
 	}
 	if c.closed && c.activeReaders == 0 && c.readersDrained != nil {
@@ -742,6 +874,8 @@ func (c *hlsGeneratedWindowSharedCache) invalidateSource(itemID, sourceID string
 			if entry.refs == 0 && !entry.removed {
 				entry.removed = true
 				dirsToRemove = append(dirsToRemove, entry.dir)
+			} else if !entry.removed {
+				c.pinnedEvictedBytes += entry.totalBytes
 			}
 		}
 	}
@@ -760,6 +894,8 @@ func (c *hlsGeneratedWindowSharedCache) pruneExpiredLocked(now time.Time) []stri
 			if entry.refs == 0 && !entry.removed {
 				entry.removed = true
 				dirs = append(dirs, entry.dir)
+			} else if !entry.removed {
+				c.pinnedEvictedBytes += entry.totalBytes
 			}
 		}
 	}

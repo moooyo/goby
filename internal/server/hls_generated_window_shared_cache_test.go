@@ -149,7 +149,7 @@ func TestGeneratedWindowSharedCacheSingleflightRefcountAndInvalidation(t *testin
 	if err := os.RemoveAll(jobDir); err != nil {
 		t.Fatal(err)
 	}
-	reader, err := cache.open(keyHex, segName, published.binding.artifactIdentity)
+	reader, err := cache.open(keyHex, published.generation, segName, published.binding.artifactIdentity)
 	if err != nil {
 		t.Fatalf("open shared artifact after source job removal failed: %v", err)
 	}
@@ -279,4 +279,64 @@ func TestGeneratedWindowSharedCacheLeaderAbortHandoff(t *testing.T) {
 		t.Fatalf("handed-off waiter could not claim new leadership: existing=%v flight=%v active=%v", existing2, newFlight, active2)
 	}
 	cache.finishInflight(key, newFlight)
+}
+
+func TestGeneratedWindowSharedCacheGenerationMismatchAndCorruptSelfHeal(t *testing.T) {
+	tmpRoot := t.TempDir()
+	fakeCacheDir := filepath.Join(tmpRoot, "transcode")
+	if err := os.MkdirAll(fakeCacheDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cache := newHLSGeneratedWindowSharedCache(fakeCacheDir, 16<<20)
+	t.Cleanup(func() { cache.close(context.Background()) })
+
+	plan := sharedCacheTestPlan(9, "mpegts")
+	key, keyHex, ok := hlsGeneratedWindowSharedKeyFor("item-gen", "src-1", "etag-1", "id-1", plan, "")
+	if !ok {
+		t.Fatal("failed to construct shared key")
+	}
+	segName := "segment-000009.ts"
+	publish := func(payload string) *hlsGeneratedWindowSharedEntry {
+		jobDir := filepath.Join(fakeCacheDir, "job-"+randomSharedSuffix())
+		if err := os.MkdirAll(jobDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(jobDir, segName), []byte(payload), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		binding := hlsGeneratedWindowBinding{plan: plan, artifactName: segName, artifactNames: [transcode.MaxHLSRenditions]string{segName}}
+		entry, err := cache.publish(key, keyHex, binding, jobDir, nil)
+		if err != nil || entry == nil {
+			t.Fatalf("publish failed: entry=%v err=%v", entry, err)
+		}
+		return entry
+	}
+
+	gen1 := publish("generation-one-bytes")
+	cache.invalidateSource("item-gen", "src-1")
+	gen2 := publish("generation-two-bytes")
+	if gen2.generation <= gen1.generation {
+		t.Fatalf("republished generation did not advance: gen1=%d gen2=%d", gen1.generation, gen2.generation)
+	}
+
+	// Opening with stale gen1 must return ErrOutputUnavailable (cache miss)
+	// WITHOUT evicting the healthy gen2 entry.
+	if _, err := cache.open(keyHex, gen1.generation, segName, gen1.binding.artifactIdentity); err != transcode.ErrOutputUnavailable {
+		t.Fatalf("stale generation open err = %v, want ErrOutputUnavailable", err)
+	}
+	if !cache.has(key) {
+		t.Fatal("stale generation open evicted the healthy newer generation")
+	}
+
+	// Removing gen2's underlying file and opening gen2 must self-heal by
+	// evicting the broken gen2 entry immediately.
+	if err := os.Remove(filepath.Join(gen2.dir, segName)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cache.open(keyHex, gen2.generation, segName, gen2.binding.artifactIdentity); err != transcode.ErrOutputUnavailable {
+		t.Fatalf("corrupt current generation open err = %v, want ErrOutputUnavailable", err)
+	}
+	if cache.has(key) {
+		t.Fatal("corrupt current generation remained indexed after failed open")
+	}
 }

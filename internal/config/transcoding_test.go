@@ -99,7 +99,7 @@ func TestTranscodingEnvironmentRejectsMalformedAndOutOfRangeSettings(t *testing.
 		{"GOBY_TRANSCODE_MAX_REMUX_USER_JOBS", []string{"0", "9"}},
 		{"GOBY_TRANSCODE_MAX_REMUX_SESSION_JOBS", []string{"0", "9"}},
 		{"GOBY_TRANSCODE_MAX_QUEUE_JOBS", []string{"0", "1025"}},
-		{"GOBY_TRANSCODE_MAX_RETAINED_JOBS", []string{"1", "9", "4097"}},
+		{"GOBY_TRANSCODE_MAX_RETAINED_JOBS", []string{"1", "4097"}},
 		{"GOBY_TRANSCODE_MAX_CACHE_BYTES", []string{"0", "-1", "8GiB", "1125899906842625", "9223372036854775808"}},
 		{"GOBY_TRANSCODE_MAX_JOB_BYTES", []string{"0", "21474836481"}},
 		{"GOBY_TRANSCODE_MIN_FREE_BYTES", []string{"0", "-1", "1125899906842625"}},
@@ -117,6 +117,21 @@ func TestTranscodingEnvironmentRejectsMalformedAndOutOfRangeSettings(t *testing.
 			})
 		}
 	}
+	t.Run("implicit remux pool caps to retained budget while explicit stays strict", func(t *testing.T) {
+		t.Setenv("GOBY_TRANSCODE_MAX_JOBS", "1")
+		t.Setenv("GOBY_TRANSCODE_MAX_RETAINED_JOBS", "8")
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("implicit remux default failed with MaxJobs=1 MaxRetainedJobs=8: %v", err)
+		}
+		if cfg.Transcoding.MaxRemuxJobs != 7 {
+			t.Fatalf("implicit MaxRemuxJobs = %d, want 7", cfg.Transcoding.MaxRemuxJobs)
+		}
+		t.Setenv("GOBY_TRANSCODE_MAX_REMUX_JOBS", "8")
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "GOBY_TRANSCODE_MAX_RETAINED_JOBS") {
+			t.Fatalf("explicit remux pool exceeding retained budget = %v, want GOBY_TRANSCODE_MAX_RETAINED_JOBS error", err)
+		}
+	})
 	t.Setenv("GOBY_TRANSCODING_ENABLED", "false")
 	t.Setenv("GOBY_TRANSCODE_THREADS", "-1")
 	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "GOBY_TRANSCODE_THREADS") {

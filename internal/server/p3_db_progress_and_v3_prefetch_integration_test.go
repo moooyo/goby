@@ -79,17 +79,31 @@ func TestHTTPProgressTimeUpdateCoalescesUserDataAndFlushesOnThresholdOrStateChan
 		t.Fatalf("TimeUpdate under 15s was not coalesced: user_pos=%d updated=%v (after_start=%v)", userPos, updatedAfterCoalesce, updatedAfterStart)
 	}
 
-	// Crossing the 15s threshold must immediately flush user_item_data.
+	// Crossing the 2% Resume threshold (12s on a 600s video) must immediately
+	// flush user_item_data even though delta (13s) is below the 15s batch window.
 	postReport("/emby/Sessions/Playing/Progress", map[string]any{
 		"PlaySessionId": playbackInfo.PlaySessionID,
 		"ItemId":        f.video.id,
 		"EventName":     "TimeUpdate",
 		"IsPaused":      false,
-		"PositionTicks": 16 * media.TicksPerSecond,
+		"PositionTicks": 13 * media.TicksPerSecond,
+	})
+	playPos, userPos, updatedAfterResume := readPositions()
+	if playPos != 13*media.TicksPerSecond || userPos != 13*media.TicksPerSecond || !updatedAfterResume.After(updatedAfterStart) {
+		t.Fatalf("13s Resume-boundary TimeUpdate did not flush user_item_data: play=%d user=%d updated=%v", playPos, userPos, updatedAfterResume)
+	}
+
+	// Crossing the 15s delta threshold after 13s (at 29s) must flush again.
+	postReport("/emby/Sessions/Playing/Progress", map[string]any{
+		"PlaySessionId": playbackInfo.PlaySessionID,
+		"ItemId":        f.video.id,
+		"EventName":     "TimeUpdate",
+		"IsPaused":      false,
+		"PositionTicks": 29 * media.TicksPerSecond,
 	})
 	playPos, userPos, updatedAfterFlush := readPositions()
-	if playPos != 16*media.TicksPerSecond || userPos != 16*media.TicksPerSecond || !updatedAfterFlush.After(updatedAfterStart) {
-		t.Fatalf("16s TimeUpdate did not flush user_item_data: play=%d user=%d updated=%v", playPos, userPos, updatedAfterFlush)
+	if playPos != 29*media.TicksPerSecond || userPos != 29*media.TicksPerSecond || !updatedAfterFlush.After(updatedAfterResume) {
+		t.Fatalf("29s TimeUpdate did not flush user_item_data: play=%d user=%d updated=%v", playPos, userPos, updatedAfterFlush)
 	}
 
 	// Pause must immediately flush even when position delta is only 2s.

@@ -86,6 +86,11 @@ func (h *hlsRuntime) generatedWindowSlotResource(ctx context.Context, session *h
 			return empty, nil, errHLSRequestInvalid
 		}
 		h.releaseExpiredGeneratedWindowPinsLocked(session, time.Now())
+		// A foreground request for a different slot immediately supersedes any
+		// speculative background prefetch so user/session quota frees at once.
+		if graph.prefetchCancel != nil && graph.prefetchSlot != number {
+			h.cancelGeneratedWindowPrefetchLocked(session)
+		}
 		binding, cached := graph.slots[number]
 		session.mu.Unlock()
 		if err := transcode.ValidateGeneratedMP4SourceEndpointIdentity(source, graph.endpoint); err != nil {
@@ -182,7 +187,7 @@ func (h *hlsRuntime) generatedWindowSlotResource(ctx context.Context, session *h
 					sharedBinding := entry.adaptBinding(plan)
 					selected, valid := hlsGeneratedWindowBindingResource(sharedBinding, resource)
 					if valid {
-						pin, openErr := h.windowSharedCache.open(entry.keyHex, selected.artifactName, selected.artifactIdentity)
+						pin, openErr := h.windowSharedCache.open(entry.keyHex, entry.generation, selected.artifactName, selected.artifactIdentity)
 						if openErr == nil {
 							session.mu.Lock()
 							stillValid := !session.closed && session.ctx.Err() == nil && ctx.Err() == nil &&
@@ -622,7 +627,7 @@ func (h *hlsRuntime) openCachedGeneratedWindowResource(ctx context.Context, sess
 		if !valid {
 			return empty, nil, false, nil
 		}
-		pin, openErr := h.windowSharedCache.open(entry.keyHex, selected.artifactName, selected.artifactIdentity)
+		pin, openErr := h.windowSharedCache.open(entry.keyHex, entry.generation, selected.artifactName, selected.artifactIdentity)
 		if openErr != nil {
 			return empty, nil, false, nil
 		}
@@ -709,7 +714,7 @@ func (h *hlsRuntime) verifyGeneratedWindowDirectPin(ctx context.Context, session
 		return nil, transcode.ErrJobNotFound
 	}
 	current, owned := h.generatedWindowBindingLocked(session, binding.producer.id, binding.artifactName)
-	if !owned || current.producer.ownership != binding.producer.ownership || current.sharedKey != binding.sharedKey || current.plan != binding.plan ||
+	if !owned || current.producer.ownership != binding.producer.ownership || current.sharedKey != binding.sharedKey || current.sharedGen != binding.sharedGen || current.plan != binding.plan ||
 		current.artifactIdentity != binding.artifactIdentity || current.closure != binding.closure ||
 		current.artifactNames != binding.artifactNames || current.artifactIdentities != binding.artifactIdentities ||
 		current.artifacts != binding.artifacts || current.nativeEmission != binding.nativeEmission {
@@ -717,7 +722,7 @@ func (h *hlsRuntime) verifyGeneratedWindowDirectPin(ctx context.Context, session
 	}
 	number := planNumber(current.plan)
 	root, owned := session.windowGraph.slots[number]
-	if !owned || root.producer.ownership != binding.producer.ownership || root.sharedKey != binding.sharedKey {
+	if !owned || root.producer.ownership != binding.producer.ownership || root.sharedKey != binding.sharedKey || root.sharedGen != binding.sharedGen {
 		return nil, transcode.ErrJobNotFound
 	}
 	session.accessed = time.Now()

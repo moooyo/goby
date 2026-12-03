@@ -188,6 +188,15 @@ func (lease *warmMediaSourceRoot) verifyMediaSourceAndRelease(ctx context.Contex
 	if !snapshot.matches(info) {
 		return fmt.Errorf("%w: %w; rescan required", ErrUnavailable, ErrSourceChanged)
 	}
+	// Re-verify that the named parent directory was not renamed/replaced while
+	// holding its open directory descriptor (without opening the media file).
+	if dir := filepath.Dir(path); dir != "." && dir != "" {
+		parentStat, statErr := parent.Stat(".")
+		currentDirStat, lstatErr := root.Lstat(dir)
+		if statErr != nil || lstatErr != nil || !os.SameFile(parentStat, currentDirStat) {
+			return fmt.Errorf("%w: %w: media parent directory changed", ErrUnavailable, ErrSourceChanged)
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -195,6 +204,37 @@ func (lease *warmMediaSourceRoot) verifyMediaSourceAndRelease(ctx context.Contex
 		return err
 	}
 	return nil
+}
+
+// runWarmMediaSourceVerify runs warm-root Lstat verification inside the
+// per-root I/O concurrency governor and a cancellable handoff worker. If a
+// remote mount stalls and ctx expires, the caller returns immediately while the
+// bounded worker retains root/store pins until the kernel syscall completes.
+func (s *Store) runWarmMediaSourceVerify(ctx context.Context, root mediaSourceRootKey, domain string, warm *warmMediaSourceRoot, snapshot indexedMediaSource) error {
+	worker, finish, err := s.beginMediaSourceLifetime(ctx)
+	if err != nil {
+		_ = warm.releasePrimary(ctx)
+		return err
+	}
+	worker = mediaSourceAuthorizationContext(worker, root, domain, false)
+	release, err := mediaSourceAdmission.acquireRoot(worker, false, root, domain)
+	if err != nil {
+		_ = warm.releasePrimary(ctx)
+		finish()
+		return err
+	}
+	done := make(chan error, 1)
+	go func() {
+		defer release()
+		defer finish()
+		done <- warm.verifyMediaSourceAndRelease(worker, snapshot)
+	}()
+	select {
+	case verifyErr := <-done:
+		return verifyErr
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (lease *warmMediaSourceRoot) openMediaSourceFilesystem(ctx context.Context, snapshot indexedMediaSource) (resultFile *os.File, resultErr error) {

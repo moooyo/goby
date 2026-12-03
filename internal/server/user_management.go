@@ -518,6 +518,18 @@ func (s *Server) updateEmbyUserPolicy(w http.ResponseWriter, r *http.Request) {
 		managedUserInputError(w, r, invalid)
 		return
 	}
+	snapshot := s.currentSettingsSnapshot()
+	if !snapshot.EnablePlaybackTranscoding {
+		if current.Policy.EnableAudioPlaybackTranscoding {
+			delete(values, "EnableAudioPlaybackTranscoding")
+		}
+		if current.Policy.EnableVideoPlaybackTranscoding {
+			delete(values, "EnableVideoPlaybackTranscoding")
+		}
+	}
+	if !snapshot.EnablePlaybackRemuxing && current.Policy.EnablePlaybackRemuxing {
+		delete(values, "EnablePlaybackRemuxing")
+	}
 	input.Policy, err = mergeManagedPolicy(current.Policy, values)
 	if err != nil {
 		s.managedUserError(w, r, err)

@@ -81,7 +81,7 @@ func (s *Store) VerifyMediaSourceFor(ctx context.Context, subject Subject, itemI
 		_ = file.Close()
 		return current, nil
 	}
-	if err := warm.verifyMediaSourceAndRelease(worker, snapshot); err != nil {
+	if err := s.runWarmMediaSourceVerify(ctx, root, domain, warm, snapshot); err != nil {
 		return MediaFile{}, err
 	}
 	return snapshot.mediaFile, nil

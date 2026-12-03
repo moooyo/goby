@@ -346,9 +346,13 @@ func (h *hlsRuntime) runGeneratedGraphPreparation(session *hlsSession, pending *
 		acquired = true
 	case <-pending.ctx.Done():
 	}
-	if acquired {
-		defer func() { <-gate.slot }()
+	releaseGateSlot := func() {
+		if acquired {
+			acquired = false
+			<-gate.slot
+		}
 	}
+	defer releaseGateSlot()
 	var graph *hlsGeneratedWindowGraph
 	attached := false
 	defer func() {
@@ -372,11 +376,35 @@ func (h *hlsRuntime) runGeneratedGraphPreparation(session *hlsSession, pending *
 			sharedKey, sharedHex, shareable := h.generatedWindowSharedKeyFor(session, graph.endpoint.SourceIdentity, plan)
 			var sharedEntry *hlsGeneratedWindowSharedEntry
 			var sharedFlight *hlsGeneratedWindowSharedInflight
-			var coalesced, handedOff bool
+			waitedShared := false
 			if shareable {
-				sharedEntry, sharedFlight, coalesced, handedOff, err = h.windowSharedCache.acquireOrWait(pending.ctx, session.ctx, sharedKey)
-				if handedOff {
-					h.windowMetrics.sharedLeaderHandoffs.Add(1)
+				for {
+					var active *hlsGeneratedWindowSharedInflight
+					sharedEntry, sharedFlight, active = h.windowSharedCache.tryClaimInflight(sharedKey)
+					if sharedEntry != nil || sharedFlight != nil || active == nil {
+						break
+					}
+					// Never wait on a shared flight while holding gate.slot: a
+					// sibling registration under the same playback key may hold
+					// the flight while waiting for this gate.slot.
+					releaseGateSlot()
+					waitedShared = true
+					if waitErr := waitSharedInflight(pending.ctx, session.ctx, active.done); waitErr != nil {
+						err = waitErr
+						break
+					}
+					if !h.windowSharedCache.has(sharedKey) {
+						h.windowMetrics.sharedLeaderHandoffs.Add(1)
+					}
+					select {
+					case gate.slot <- struct{}{}:
+						acquired = true
+					case <-pending.ctx.Done():
+						err = pending.ctx.Err()
+					}
+					if err != nil {
+						break
+					}
 				}
 				if err == nil && sharedEntry != nil {
 					if verifyErr := transcode.ValidateGeneratedMP4SourceEndpointIdentity(input, graph.endpoint); verifyErr != nil {
@@ -384,7 +412,7 @@ func (h *hlsRuntime) runGeneratedGraphPreparation(session *hlsSession, pending *
 					} else {
 						binding = sharedEntry.adaptBinding(plan)
 						usedShared = true
-						h.windowMetrics.recordSharedHit(plan, coalesced)
+						h.windowMetrics.recordSharedHit(plan, waitedShared)
 					}
 				}
 			}

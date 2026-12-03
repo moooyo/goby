@@ -42,7 +42,22 @@ type PlaySession struct {
 
 const progressUserDataCoalesceTicks = 15 * media.TicksPerSecond
 
-func shouldCoalesceProgressUserData(event string, report PlaybackReport, previousSession PlaySession, nextState string, countNow bool, nextPosition int64, data UserData) bool {
+func playbackResumeBucket(position, duration int64) int {
+	if duration < 120*media.TicksPerSecond || position <= 0 {
+		return 0
+	}
+	minimum := duration/100*2 + (duration%100*2+99)/100
+	completion := duration/100*90 + (duration%100*90+99)/100
+	if position >= completion {
+		return 2
+	}
+	if position >= minimum {
+		return 1
+	}
+	return 0
+}
+
+func shouldCoalesceProgressUserData(event string, report PlaybackReport, previousSession PlaySession, nextState string, countNow bool, nextPosition, duration int64, data UserData) bool {
 	if event != "Progress" || !strings.EqualFold(report.EventName, "TimeUpdate") {
 		return false
 	}
@@ -50,6 +65,11 @@ func shouldCoalesceProgressUserData(event string, report PlaybackReport, previou
 		return false
 	}
 	if report.PlayerState != nil && (report.PlayerState.AudioStreamIndex != nil || report.PlayerState.SubtitleStreamIndex != nil) {
+		return false
+	}
+	// Never coalesce across the 2% Resume entry or 90% completion thresholds so
+	// an abrupt client disconnect still preserves accurate Resume visibility.
+	if playbackResumeBucket(data.PlaybackPositionTicks, duration) != playbackResumeBucket(nextPosition, duration) {
 		return false
 	}
 	delta := nextPosition - data.PlaybackPositionTicks
@@ -930,7 +950,7 @@ func (s *Store) reportPlaybackAttempt(ctx context.Context, owner PlaybackOwner, 
 		return PlaySession{}, UserData{}, false, fmt.Errorf("persist playback report: %w", err)
 	}
 	if event != "Ping" && !owner.ApplicationKey && !session.IsDynamic {
-		if shouldCoalesceProgressUserData(event, report, previousSession, state, countNow, position, data) {
+		if shouldCoalesceProgressUserData(event, report, previousSession, state, countNow, position, duration, data) {
 			session.CoalescedUserData = true
 		} else {
 			if countNow && data.PlayCount < math.MaxInt32 {
