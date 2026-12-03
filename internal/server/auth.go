@@ -21,6 +21,8 @@ import (
 
 const sessionCookie = "goby_session"
 
+type embyAuthEpochKey struct{}
+
 func csrfToken(token string) string {
 	sum := sha256.Sum256([]byte("goby:admin:csrf:" + token))
 	return hex.EncodeToString(sum[:])
@@ -105,6 +107,7 @@ func (s *Server) requireEmby(next http.HandlerFunc) http.HandlerFunc {
 			s.identityError(w, r, err)
 			return
 		}
+		authEpoch := s.originals.currentAuthEpoch()
 		principal, err := users.ResolveEmbyForClientWithPeer(r.Context(), token, client, peer)
 		if err != nil {
 			if errors.Is(err, identity.ErrInvalidInput) {
@@ -135,7 +138,9 @@ func (s *Server) requireEmby(next http.HandlerFunc) http.HandlerFunc {
 				return
 			}
 		}
-		next(w, r.WithContext(context.WithValue(r.Context(), principalKey, principal)))
+		ctx := context.WithValue(r.Context(), principalKey, principal)
+		ctx = context.WithValue(ctx, embyAuthEpochKey{}, authEpoch)
+		next(w, r.WithContext(ctx))
 	}
 }
 

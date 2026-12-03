@@ -99,6 +99,7 @@ type Manager struct {
 	startupAt               time.Time
 	schedulesInitialized    bool
 	nextScheduleAttempt     time.Time
+	scheduleThrottled       bool
 	nextDue                 *time.Time
 	lastScheduleErrorLog    time.Time
 	runtimeDeadlines        map[string]time.Time
@@ -286,11 +287,19 @@ func (m *Manager) loop() {
 		// Initialization can fail or consume its own database budget. Admitted
 		// manual runs still receive a separate reconciliation opportunity.
 		ctx, cancel := context.WithTimeout(m.ctx, managerCycleTimeout)
-		_, err := m.reconcilePass(ctx, false, ownerProbed)
+		_, completedRun, err := m.reconcilePassWithProgress(ctx, false, ownerProbed)
 		cancel()
 		m.observeFailure(err)
 		if err != nil && m.ctx.Err() == nil {
 			m.logRetry(err)
+		}
+		if completedRun && scheduleErr == nil {
+			// A task run (such as library.scan) just reached a terminal state.
+			// Immediately re-run scheduling so system-event follow-up tasks
+			// dispatch without waiting for ReconcileInterval.
+			m.nextScheduleAttempt = time.Time{}
+			m.scheduleThrottled = false
+			m.Wake()
 		}
 		updates = consumeScanHint(updates)
 		if !timer.Stop() {
@@ -363,8 +372,10 @@ func (m *Manager) schedule(ctx context.Context) error {
 // explicit probe may cover the later idle reconciliation in this loop pass.
 func (m *Manager) schedulePass(ctx context.Context) (ownerProbed bool, err error) {
 	if time.Now().Before(m.nextScheduleAttempt) {
+		m.scheduleThrottled = true
 		return false, nil
 	}
+	m.scheduleThrottled = false
 	deferred := []AnalysisDeferral{}
 	backoff := m.analysisAdmissionBackoff()
 	for _, id := range backoff.exclusions() {
@@ -471,6 +482,15 @@ func (m *Manager) schedulePass(ctx context.Context) (ownerProbed bool, err error
 // scanner notifications, regardless of wall-clock offset or a stale hint.
 func (m *Manager) nextDelay() time.Duration {
 	delay := m.options.ReconcileInterval
+	if m.scheduleThrottled {
+		cooldown := time.Until(m.nextScheduleAttempt)
+		if cooldown < 10*time.Millisecond {
+			cooldown = 10 * time.Millisecond
+		}
+		if cooldown < delay {
+			delay = cooldown
+		}
+	}
 	if m.nextDue != nil && m.schedulesInitialized {
 		dueIn := time.Until(*m.nextDue)
 		if dueIn < minimumScheduleRetry {
@@ -559,48 +579,54 @@ func (m *Manager) reconcile(ctx context.Context, shutdown bool) (bool, error) {
 }
 
 func (m *Manager) reconcilePass(ctx context.Context, shutdown, ownerProbed bool) (bool, error) {
+	idle, _, err := m.reconcilePassWithProgress(ctx, shutdown, ownerProbed)
+	return idle, err
+}
+
+func (m *Manager) reconcilePassWithProgress(ctx context.Context, shutdown, ownerProbed bool) (bool, bool, error) {
 	// Active workers and shutdown retain a fresh check before any result is
 	// reaped. Only an idle pass may reuse scheduling's explicit observation;
 	// an unobserved disconnect between phases is detected by the next probe.
 	checked := !ownerProbed || shutdown || len(m.executions) != 0
 	if checked {
 		if err := m.checkOwnership(ctx); err != nil {
-			return false, err
+			return false, false, err
 		}
 	} else if !m.scans.Available() {
-		return false, library.ErrUnavailable
+		return false, false, library.ErrUnavailable
 	}
 	if err := m.reapExecutions(ctx, shutdown); err != nil {
-		return false, err
+		return false, false, err
 	}
 	page, err := m.store.ListActiveRuns(ctx, Page{StartIndex: m.runOffset, Limit: m.options.BatchSize})
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	if page.TotalRecordCount == 0 {
 		m.runOffset = 0
 		clear(m.childOffsets)
 		clear(m.runtimeDeadlines)
-		return true, nil
+		return true, false, nil
 	}
 	if !checked {
 		// A schedule or manual caller may have admitted durable work since
 		// the earlier probe. Check again before coordinating those runs.
 		if err := m.checkOwnership(ctx); err != nil {
-			return false, err
+			return false, false, err
 		}
 	}
 	if len(page.Items) == 0 {
 		m.runOffset = 0
-		return false, nil
+		return false, false, nil
 	}
+	completedRun := false
 	budget := m.options.BatchSize
 	for index, listed := range page.Items {
 		if budget == 0 {
 			break
 		}
 		if err := ctx.Err(); err != nil {
-			return false, err
+			return false, completedRun, err
 		}
 		m.runOffset = page.StartIndex + index + 1
 		var run Run
@@ -615,19 +641,20 @@ func (m *Manager) reconcilePass(ctx context.Context, shutdown, ownerProbed bool)
 			run = listed
 		}
 		if err != nil {
-			return false, err
+			return false, completedRun, err
 		}
 		run, err = m.store.RefreshRun(ctx, run.ID)
 		if err != nil {
-			return false, err
+			return false, completedRun, err
 		}
 		if !shutdown {
 			run, err = m.enforceRuntime(ctx, run)
 			if err != nil {
-				return false, err
+				return false, completedRun, err
 			}
 		}
 		if !run.State.Active() {
+			completedRun = true
 			delete(m.childOffsets, run.ID)
 			delete(m.runtimeDeadlines, run.ID)
 			budget--
@@ -635,7 +662,7 @@ func (m *Manager) reconcilePass(ctx context.Context, shutdown, ownerProbed bool)
 		}
 		children, err := m.store.listDispatchableChildren(ctx, run.ID, Page{StartIndex: m.childOffsets[run.ID], Limit: budget})
 		if err != nil {
-			return false, err
+			return false, completedRun, err
 		}
 		if len(children.Items) == 0 {
 			m.childOffsets[run.ID] = 0
@@ -644,7 +671,7 @@ func (m *Manager) reconcilePass(ctx context.Context, shutdown, ownerProbed bool)
 		queueFull, deferRun := false, false
 		for childIndex, child := range children.Items {
 			if err := ctx.Err(); err != nil {
-				return false, err
+				return false, completedRun, err
 			}
 			// Only waiting dispatch is deferred. A mixed page must still expose
 			// queued/running children without an owned worker. Skipped waiting
@@ -658,9 +685,10 @@ func (m *Manager) reconcilePass(ctx context.Context, shutdown, ownerProbed bool)
 			if !shutdown {
 				run, err = m.enforceRuntime(ctx, run)
 				if err != nil {
-					return false, err
+					return false, completedRun, err
 				}
 				if !run.State.Active() {
+					completedRun = true
 					break
 				}
 			}
@@ -673,7 +701,7 @@ func (m *Manager) reconcilePass(ctx context.Context, shutdown, ownerProbed bool)
 				err = m.scans.CancelTaskScan(ctx, child.ID)
 			} else if child.State == ChildWaiting {
 				if !m.enter() {
-					return false, context.Canceled
+					return false, completedRun, context.Canceled
 				}
 				var admission library.ScanAdmission
 				admission, err = m.scans.AdmitTaskScan(ctx, child.ID)
@@ -686,12 +714,12 @@ func (m *Manager) reconcilePass(ctx context.Context, shutdown, ownerProbed bool)
 					case library.ScanQueueFull:
 						queueFull = true
 					default:
-						return false, fmt.Errorf("%w: scanner returned an unknown task admission outcome", ErrInconsistent)
+						return false, completedRun, fmt.Errorf("%w: scanner returned an unknown task admission outcome", ErrInconsistent)
 					}
 				}
 			}
 			if err != nil && !errors.Is(err, library.ErrTaskScanInactive) && !errors.Is(err, library.ErrNotFound) {
-				return false, err
+				return false, completedRun, err
 			}
 			if queueFull {
 				break
@@ -702,9 +730,10 @@ func (m *Manager) reconcilePass(ctx context.Context, shutdown, ownerProbed bool)
 		}
 		refreshed, err := m.store.RefreshRun(ctx, run.ID)
 		if err != nil {
-			return false, err
+			return false, completedRun, err
 		}
 		if !refreshed.State.Active() {
+			completedRun = true
 			delete(m.childOffsets, run.ID)
 			delete(m.runtimeDeadlines, run.ID)
 		}
@@ -715,5 +744,5 @@ func (m *Manager) reconcilePass(ctx context.Context, shutdown, ownerProbed bool)
 	if int64(m.runOffset) >= page.TotalRecordCount {
 		m.runOffset = 0
 	}
-	return false, nil
+	return false, completedRun, nil
 }

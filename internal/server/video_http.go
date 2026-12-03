@@ -53,10 +53,32 @@ func (s *Server) videoStream(w http.ResponseWriter, r *http.Request) {
 	}
 	prepare, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
-	// Direct Play requests open and verify the media file once without
-	// planning subtitles or probing hardware transcoding devices.
+	// Direct Play requests register their original-stream lease before opening
+	// and verifying the media file once, preserving the revocation/publication
+	// barrier without duplicating session or catalog queries before headers.
 	if fast, fastErr := classifyVideoOriginalRequest(values, container); fastErr == nil && fast.eligible {
-		if fast.forced {
+		var preLease *preRegisteredOriginalLease
+		if authEpoch, hasEpoch := r.Context().Value(embyAuthEpochKey{}).(uint64); hasEpoch && !principal.IsApplicationKey() {
+			var leaseErr error
+			preLease, leaseErr = s.originals.enterSourcePreRegistered(principal, r.PathValue("Id"), values["mediasourceid"], authEpoch)
+			if leaseErr != nil {
+				if fast.forced {
+					if errors.Is(leaseErr, identity.ErrUnauthorized) {
+						s.identityError(w, r, leaseErr)
+					} else if errors.Is(leaseErr, library.ErrBusy) {
+						w.Header().Set("Retry-After", "2")
+						apiError(w, r, http.StatusTooManyRequests, "stream_limit", "The authenticated owner has reached its active media stream limit.")
+					} else if errors.Is(leaseErr, context.Canceled) {
+						if r.Context().Err() == nil {
+							apiError(w, r, http.StatusServiceUnavailable, "media_cancelled", "The original media response was cancelled.")
+						}
+					} else {
+						s.libraryError(w, r, leaseErr)
+					}
+					return
+				}
+			}
+		} else if fast.forced {
 			if capErr := s.originals.checkOwnerCapacity(principal); capErr != nil {
 				if errors.Is(capErr, identity.ErrUnauthorized) {
 					s.identityError(w, r, capErr)
@@ -75,6 +97,9 @@ func (s *Server) videoStream(w http.ResponseWriter, r *http.Request) {
 		}
 		file, source, content, err := s.library.OpenDirectOriginalMediaFor(prepare, r.Context(), librarySubject(principal, principal.User.ID), r.PathValue("Id"), values["mediasourceid"])
 		if err != nil {
+			if preLease != nil {
+				preLease.leave()
+			}
 			if errors.Is(err, library.ErrBusy) {
 				w.Header().Set("Retry-After", "2")
 				apiError(w, r, http.StatusTooManyRequests, "stream_limit", "The active original media response limit has been reached.")
@@ -84,14 +109,23 @@ func (s *Server) videoStream(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if strings.EqualFold(source.Item.Type, "Audio") {
+			if preLease != nil {
+				preLease.leave()
+			}
 			_ = content.Close()
 			s.videoError(w, r, library.ErrNotFound)
 			return
 		}
 		originalContainer := videoContainer(media.CanonicalContainer(playbackMediaInfo(source.Item), source.Item.Path))
 		if fast.container == "" || fast.container == originalContainer {
-			s.serveOriginalMedia(w, r, file, source, content)
+			if preLease != nil {
+				preLease.bindSource(source.Item.ID, source.SourceID)
+			}
+			s.serveOriginalMediaWithLease(w, r, file, source, content, preLease)
 			return
+		}
+		if preLease != nil {
+			preLease.leave()
 		}
 		_ = content.Close()
 		if fast.forced {

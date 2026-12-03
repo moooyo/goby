@@ -33,6 +33,11 @@ type mediaSourceRootHint struct {
 }
 
 type mediaSourceRootContextKey struct{}
+type mediaSourceRootVerifiedContextKey struct{}
+
+func mediaSourceRootVerifiedContext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, mediaSourceRootVerifiedContextKey{}, true)
+}
 
 func (s *Store) readMediaSourceRootHint(ctx context.Context, itemID string) (mediaSourceRootHint, error) {
 	var hint mediaSourceRootHint
@@ -238,6 +243,9 @@ func (s *Store) checkMediaSourceRootAdmission(ctx context.Context, source indexe
 	}
 	if hint.root != source.root {
 		return fmt.Errorf("%w: %w: source root changed while queued", ErrUnavailable, ErrSourceChanged)
+	}
+	if verified, _ := ctx.Value(mediaSourceRootVerifiedContextKey{}).(bool); verified && source.rootBindingRevision == hint.bindingRevision {
+		return ctx.Err()
 	}
 	current, err := s.readMediaSourceRootHint(ctx, source.mediaFile.Item.ID)
 	if err != nil {

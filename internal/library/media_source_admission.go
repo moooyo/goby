@@ -9,10 +9,10 @@ import (
 )
 
 const (
-	mediaSourceOwnerLimit            = 12
+	mediaSourceOwnerLimit            = 16
 	analysisSourceOwnerLimit         = 3
 	mediaSourceQueueRetainedCapacity = 64
-	mediaSourceRootOwnerLimit        = 8
+	mediaSourceRootOwnerLimit        = 14
 	analysisSourceRootOwnerLimit     = 2
 	mediaSourceScopedQueueLimit      = 128
 )

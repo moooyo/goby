@@ -146,7 +146,7 @@ func newOriginalMediaReadRuntime() (*primaryio.Governor, *primaryio.OwnerRuntime
 		Owners: originalMediaReadOwnersLimit, BackgroundOwners: originalMediaReadBackgroundOwnersLimit,
 		RootOwners: originalMediaReadRootOwnersLimit, RootBackgroundOwners: originalMediaReadRootBackgroundLimit,
 		DomainOwners: originalMediaReadDomainOwnersLimit, DomainBackgroundOwners: originalMediaReadDomainBackgroundLimit,
-		Queued: 128, RootQueued: 32, DomainQueued: 32,
+		Queued: 128, RootQueued: 64, DomainQueued: 64,
 	})
 	if err != nil {
 		panic("invalid original media read governor defaults")
@@ -315,6 +315,15 @@ func (s *Store) openPreparedOriginalReadFor(prepare, ctx context.Context, subjec
 		snapshot, err := readSnapshot(ctx, subject, itemID, sourceID)
 		if err != nil {
 			return nil, MediaFile{}, err
+		}
+		if hint, governed := ctx.Value(mediaSourceRootContextKey{}).(mediaSourceRootHint); governed {
+			if snapshot.root != hint.root {
+				return nil, MediaFile{}, fmt.Errorf("%w: %w: source root changed while queued", ErrUnavailable, ErrSourceChanged)
+			}
+			if snapshot.rootBindingRevision != hint.bindingRevision {
+				return nil, MediaFile{}, fmt.Errorf("%w: %w: source binding changed while queued", ErrUnavailable, ErrSourceChanged)
+			}
+			ctx = mediaSourceRootVerifiedContext(ctx)
 		}
 		if requireETag && snapshot.mediaFile.ETag != expectedETag {
 			return nil, MediaFile{}, fmt.Errorf("%w: %w: original media snapshot changed before delivery", ErrUnavailable, ErrSourceChanged)

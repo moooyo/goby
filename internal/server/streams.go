@@ -59,13 +59,17 @@ func streamAlias(name string) (container string, original bool, valid bool) {
 // snapshot. Universal and legacy responses use the same bounded reader and retain
 // Store ownership until actual reads, cancellation cleanup and FD Close finish.
 func (s *Server) serveOriginalMedia(w http.ResponseWriter, r *http.Request, file *os.File, source library.MediaFile, content *primaryio.ReadSeeker) {
+	s.serveOriginalMediaWithLease(w, r, file, source, content, nil)
+}
+
+func (s *Server) serveOriginalMediaWithLease(w http.ResponseWriter, r *http.Request, file *os.File, source library.MediaFile, content *primaryio.ReadSeeker, pre *preRegisteredOriginalLease) {
 	defer func() {
 		if err := content.Close(); err != nil {
 			panic(http.ErrAbortHandler)
 		}
 	}()
 	r = r.WithContext(content.Context())
-	work, finish, err := s.guardOriginalMedia(w, r, file, source)
+	work, finish, err := s.guardOriginalMediaWithLease(w, r, file, source, pre)
 	if err != nil {
 		if errors.Is(err, identity.ErrUnauthorized) {
 			s.identityError(w, r, err)

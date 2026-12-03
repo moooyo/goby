@@ -1,6 +1,10 @@
 package server
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/moooyo/goby/internal/identity"
+)
 
 func TestClassifyVideoOriginalRequest(t *testing.T) {
 	cases := []struct {
@@ -75,5 +79,57 @@ func TestClassifyVideoOriginalRequest(t *testing.T) {
 				t.Fatalf("got %+v, want eligible=%t forced=%t container=%q", got, tc.wantOK, tc.wantForce, tc.wantCont)
 			}
 		})
+	}
+}
+
+func TestOriginalStreamPreRegisteredLeaseRetiresEmptySourceAndBumpsAuthEpoch(t *testing.T) {
+	runtime := newOriginalStreamRuntime()
+	t.Cleanup(func() {
+		runtime.stop()
+		runtime.wait()
+	})
+	principal := identity.Principal{
+		User:      identity.User{ID: "user-1"},
+		SessionID: "sess-1",
+	}
+
+	epoch0 := runtime.currentAuthEpoch()
+	lease, err := runtime.enterSourcePreRegistered(principal, "item-1", "", epoch0)
+	if err != nil {
+		t.Fatalf("enterSourcePreRegistered: %v", err)
+	}
+	// Empty sourceID must match any publication targeting item-1 before bindSource runs.
+	pending := runtime.retireSource("item-1", "src-resolved")
+	if len(pending) != 1 {
+		t.Fatalf("retireSource matched %d leases, want 1", len(pending))
+	}
+	if lease.lifetime.Err() == nil {
+		t.Fatal("pre-registered lease with empty sourceID was not cancelled by retireSource")
+	}
+	lease.leave()
+	<-pending[0]
+
+	lease2, err := runtime.enterSourcePreRegistered(principal, "item-2", "", runtime.currentAuthEpoch())
+	if err != nil {
+		t.Fatalf("enterSourcePreRegistered(2): %v", err)
+	}
+	lease2.bindSource("item-2", "src-2")
+	if unmatched := runtime.retireSource("item-2", "src-other"); len(unmatched) != 0 {
+		t.Fatalf("bound lease should not match different sourceID, got %d", len(unmatched))
+	}
+	if lease2.lifetime.Err() != nil {
+		t.Fatal("bound lease cancelled by unrelated sourceID")
+	}
+	lease2.leave()
+
+	e1 := runtime.currentAuthEpoch()
+	runtime.recheckUser("user-1")
+	e2 := runtime.currentAuthEpoch()
+	runtime.recheckAll()
+	e3 := runtime.currentAuthEpoch()
+	runtime.retireSession("sess-1")
+	e4 := runtime.currentAuthEpoch()
+	if !(e1 < e2 && e2 < e3 && e3 < e4) {
+		t.Fatalf("authEpoch did not monotonically increase: %d, %d, %d, %d", e1, e2, e3, e4)
 	}
 }
