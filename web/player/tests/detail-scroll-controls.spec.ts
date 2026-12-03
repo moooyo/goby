@@ -84,6 +84,14 @@ test('keeps overflowing season and episode controls reachable with a narrow mous
   await page.route('**/emby/Shows/deep/Seasons?*', route => route.fulfill({ json: {
     Items: Array.from({ length: 12 }, (_, index) => ({ Id: `deep-season-${index + 1}`, Name: `第 ${index + 1} 季`, Type: 'Season', SeriesId: 'deep', IndexNumber: index + 1 })), TotalRecordCount: 12,
   } }));
+  await page.route('**/emby/Shows/deep/Episodes?*', async route => {
+    const response = await route.fetch();
+    const data = await response.json();
+    const extra = Array.from({ length: 10 }, (_, index) => ({
+      Id: `deep-extra-${index + 3}-1`, Name: `第 ${index + 3} 季第 1 集`, Type: 'Episode', SeriesId: 'deep', SeasonId: `deep-season-${index + 3}`, ParentIndexNumber: index + 3, IndexNumber: 1, RunTimeTicks: 600_000_000,
+    }));
+    await route.fulfill({ response, json: { Items: [...data.Items, ...extra], TotalRecordCount: data.Items.length + extra.length } });
+  });
   await openSection(page, 'deep', '剧集');
   const episodes = activePanel(page).locator('.detail-episode-rail');
   const before = await episodes.evaluate(element => element.scrollLeft);

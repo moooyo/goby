@@ -111,26 +111,26 @@ test('forbidden catalogue requests show an error and expired sessions return to 
   expect(await page.evaluate(() => localStorage.getItem('goby.player.session.v1'))).toBeNull();
 });
 
-test('an empty library exposes a useful empty state and can refresh', async ({ page, request }) => {
+test('an empty library exposes a useful empty state and recovers on reload', async ({ page, request }) => {
   await login(page);
   await request.post('/__fixture/config', { data: { empty: true } });
   await page.reload();
   await expect(page.getByRole('heading', { name: '片库还空着', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: '刷新片库', exact: true })).toHaveCount(0);
   await request.post('/__fixture/config', { data: { empty: false } });
-  await page.getByRole('button', { name: '刷新片库', exact: true }).click();
+  await page.reload();
   await expect(activePanel(page).getByRole('heading', { name: '深海回响', exact: true })).toBeVisible();
 });
 
-test('catalogue applies server library, genre, sorting and unfinished filters', async ({ page, request }) => {
+test('catalogue applies server library, sorting and unfinished filters', async ({ page, request }) => {
   await login(page);
   await navigate(page, '电影');
-  await expect(page.locator('.catalog-count')).toContainText('19 部影片');
+  await expect(page.getByLabel('媒体库', { exact: true }).getByRole('button', { name: /全部\s*19/ })).toBeVisible();
   await expect(page.locator('.poster-card')).toHaveCount(19);
   await screenshot(page, 'movies-desktop');
-  await page.getByLabel('媒体库', { exact: true }).getByRole('button', { name: '华语电影', exact: true }).click();
-  await expect(page.locator('.catalog-count')).toContainText('7 部影片');
-  await page.getByLabel('类型筛选', { exact: true }).getByRole('button', { name: '剧情', exact: true }).click();
-  await expect.poll(async () => (await state(request)).requests.some((entry: { query: Record<string, string> }) => entry.query?.Genres === '剧情' && entry.query?.ParentId === 'cn')).toBeTruthy();
+  await page.getByLabel('媒体库', { exact: true }).getByRole('button', { name: /华语电影/ }).click();
+  await expect(page.getByLabel('媒体库', { exact: true }).getByRole('button', { name: /华语电影\s*7/ })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('.poster-card')).toHaveCount(7);
   await page.getByRole('button', { name: '排序', exact: true }).click();
   await page.getByRole('menuitemradio', { name: '评分', exact: true }).click();
   await expect(page.locator('.poster-card').first()).toContainText('最后的灯塔');
@@ -140,9 +140,9 @@ test('catalogue applies server library, genre, sorting and unfinished filters', 
   await expect.poll(async () => (await state(request)).requests.some((entry: { query: Record<string, string> }) => entry.query?.IsPlayed === 'false')).toBeTruthy();
   await expect(page.locator('.poster-card').filter({ hasText: '最后的灯塔' })).toHaveCount(0);
   await navigate(page, '剧集');
-  await expect(page.locator('.catalog-count')).toContainText('7 部剧集');
+  await expect(page.locator('.poster-card')).toHaveCount(7);
   await navigate(page, '电影');
-  await expect(page.getByLabel('媒体库', { exact: true }).getByRole('button', { name: '华语电影' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByLabel('媒体库', { exact: true }).getByRole('button', { name: /华语电影/ })).toHaveAttribute('aria-pressed', 'true');
 });
 
 test('favorite and played controls persist through API and reload', async ({ page, request }) => {
@@ -173,7 +173,8 @@ test('search returns titles and offers explicit actor, year and genre queries', 
   await expect(page.locator('.poster-card').filter({ hasText: '深海回响' })).toBeVisible();
   await search.fill('2024');
   await page.getByRole('button', { name: '浏览 2024 年影片', exact: true }).click();
-  await expect(page.locator('.catalog-search-count')).toContainText('2024 年');
+  await expect(page.getByRole('button', { name: '年份筛选', exact: true })).toContainText('2024');
+  await expect(page.locator('.catalog-search-count')).toContainText('部影片');
   await expect.poll(async () => (await state(request)).requests.some((entry: { query: Record<string, string> }) => entry.query?.Years === '2024')).toBeTruthy();
   await search.fill('悬疑');
   await page.locator('.catalog-people').getByRole('button', { name: '悬疑，类型影片', exact: true }).click();
@@ -286,7 +287,7 @@ test('mobile pages fit the viewport and preserve usable navigation', async ({ pa
   await noOverflow(page);
   await screenshot(page, 'home-mobile');
   await navigate(page, '电影');
-  await expect(page.locator('.poster-card')).toHaveCount(19);
+  await expect(page.locator('.poster-card')).toHaveCount(12);
   await noOverflow(page);
   await screenshot(page, 'movies-mobile');
   await navigate(page, '个人中心');

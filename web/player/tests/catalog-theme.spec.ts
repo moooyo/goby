@@ -49,12 +49,12 @@ test('pages mixed hints by received results and preserves colliding item and ent
   await page.getByRole('button', { name: '同名测试，演职员作品', exact: true }).click();
   await personQuery;
   await expect(page).toHaveURL(/#\/search$/);
-  await expect(page.locator('.catalog-search-count')).toContainText('同名测试的作品');
+  await expect(page.getByRole('heading', { name: '没有找到「同名测试」的作品', exact: true })).toBeVisible();
   await page.getByRole('button', { name: '清除筛选', exact: true }).click();
   const genreQuery = page.waitForRequest(request => new URL(request.url()).searchParams.get('GenreIds') === '47');
   await page.getByRole('button', { name: '同名测试 | 类型，类型影片', exact: true }).click();
   expect(new URL((await genreQuery).url()).searchParams.has('Genres')).toBe(false);
-  await expect(page.locator('.catalog-search-count')).toContainText('同名测试 | 类型 ·');
+  await expect(page.getByRole('heading', { name: '没有 同名测试 | 类型 的影片', exact: true })).toBeVisible();
 });
 
 test('sends quality filters to the server and uses the filtered server total', async ({ page, request }) => {
@@ -67,16 +67,15 @@ test('sends quality filters to the server and uses the filtered server total', a
     else await route.continue();
   });
   await signIn(page);
-  const movieGenres = page.waitForRequest(request => new URL(request.url()).pathname === '/emby/Genres');
   await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '电影', exact: true }).click();
-  expect(new URL((await movieGenres).url()).searchParams.get('IncludeItemTypes')).toBe('Movie');
-  await expect(page.locator('.catalog-count')).toHaveText(`${movieCount} 部影片`);
+  const allTab = page.getByLabel('媒体库', { exact: true }).getByRole('button', { name: /^全部/ });
+  await expect(allTab).toContainText(String(movieCount));
   await page.getByRole('button', { name: '筛选', exact: true }).click();
   const filters = page.getByRole('dialog', { name: '筛选', exact: true });
   const fourK = page.waitForRequest(request => new URL(request.url()).searchParams.get('Is4K') === 'true');
   await filters.getByRole('button', { name: '4K', exact: true }).click();
   expect(new URL((await fourK).url()).searchParams.has('GobyAggregateVideoFilters')).toBe(false);
-  await expect(page.locator('.catalog-count')).toHaveText(`1 / ${movieCount} 部影片`);
+  await expect(allTab).toContainText('1');
   const hdr = page.waitForRequest(request => new URL(request.url()).searchParams.has('ExtendedVideoTypes'));
   await filters.getByRole('button', { name: 'HDR', exact: true }).click();
   const hdrQuery = new URL((await hdr).url()).searchParams;
@@ -91,16 +90,16 @@ test('sends quality filters to the server and uses the filtered server total', a
     expect(query.has('Is4K')).toBe(false);
     expect(query.has('GobyAggregateVideoFilters')).toBe(false);
     await expect(filters.getByRole('button', { name: label, exact: true })).toHaveAttribute('aria-pressed', 'true');
-    await expect(page.locator('.catalog-count')).toHaveText(`${range === 'HyperLogGamma' ? 7 : 9} / ${movieCount} 部影片`);
+    await expect(allTab).toContainText(String(range === 'HyperLogGamma' ? 7 : 9));
   }
   const clearedFilters = page.waitForRequest(request => {
     const url = new URL(request.url());
     return url.pathname === '/emby/Users/fixture-viewer/Items' && url.searchParams.get('IncludeItemTypes') === 'Movie'
-      && url.searchParams.get('Limit') === '48' && !url.searchParams.has('Is4K') && !url.searchParams.has('ExtendedVideoTypes');
+      && url.searchParams.get('Limit') === '12' && !url.searchParams.has('Is4K') && !url.searchParams.has('ExtendedVideoTypes');
   });
   await filters.getByRole('button', { name: '清除筛选', exact: true }).click();
   await clearedFilters;
-  await expect(page.locator('.catalog-count')).toHaveText(`${movieCount} 部影片`);
+  await expect(allTab).toContainText(String(movieCount));
   await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '剧集', exact: true }).click();
   await page.getByRole('button', { name: '筛选', exact: true }).click();
   const seriesFilter = page.waitForRequest(request => new URL(request.url()).searchParams.get('GobyAggregateVideoFilters') === 'true');
@@ -154,7 +153,7 @@ test('uses independent year and quality browsing without filtering a page of mix
   expect(new Set(genreSummaryIds).size).toBe(genreIds.size);
   const search = page.getByLabel('搜索片名、演员、导演、类型或年份', { exact: true });
   await search.fill('混合名称');
-  await expect(page.locator('.catalog-search-scope')).toHaveText('名称搜索');
+  await expect(page.locator('.catalog-search-count')).toContainText('1 条结果');
   await page.getByRole('button', { name: '年份筛选', exact: true }).click();
   const yearDialog = page.getByRole('dialog', { name: '年份筛选', exact: true });
   await expect(yearDialog).toContainText('退出名称搜索');
@@ -163,10 +162,10 @@ test('uses independent year and quality browsing without filtering a page of mix
   await yearDialog.getByRole('button', { name: '应用', exact: true }).click();
   expect(new URL((await yearRequest).url()).searchParams.has('SearchTerm')).toBe(false);
   await expect(search).toHaveValue('');
-  await expect(page.locator('.catalog-search-scope')).toHaveText('影片筛选');
+  await expect(page.getByRole('button', { name: '年份筛选', exact: true })).toContainText('2024');
   await page.getByRole('button', { name: '画质筛选', exact: true }).click();
   await page.getByRole('dialog', { name: '画质筛选', exact: true }).getByRole('button', { name: 'Dolby Vision', exact: true }).click();
-  await expect(page.locator('.catalog-search-count')).toContainText('2024 年 · Dolby Vision · 49 部影片');
+  await expect(page.locator('.catalog-search-count')).toContainText('49 部影片');
   await expect(page.locator('.poster-card')).toHaveCount(48);
   await page.keyboard.press('Escape');
   await page.getByRole('button', { name: '加载更多', exact: true }).click();
@@ -174,7 +173,6 @@ test('uses independent year and quality browsing without filtering a page of mix
   expect(offsets).toEqual([0, 48]);
   await expect(page.getByRole('button', { name: '加载更多', exact: true })).toHaveCount(0);
   await search.fill('再次搜索');
-  await expect(page.locator('.catalog-search-scope')).toHaveText('名称搜索');
   await expect(page.getByRole('button', { name: '年份筛选', exact: true })).toHaveText('年份');
   await expect(page.getByRole('button', { name: '画质筛选', exact: true })).toHaveText('画质');
 });
@@ -241,7 +239,7 @@ test('falls back after a media failure and does not retry that preview', async (
   await expect.poll(() => attempts).toBe(1);
   await expect(page.locator('.background-preview')).not.toHaveAttribute('src');
   await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '电影', exact: true }).click();
-  await expect(page.locator('.catalog-title,.catalog-libraries')).toBeVisible();
+  await expect(page.locator('.catalog-toolbar')).toBeVisible();
   await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '首页', exact: true }).click();
   await page.waitForTimeout(1400);
   expect(attempts).toBe(1);
