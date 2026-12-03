@@ -264,6 +264,9 @@ func (s *Store) PutRegistration(ctx context.Context, actor identity.Principal, i
 	if tx.QueryRow(ctx, `SELECT credential_ciphertext IS NOT NULL AND endpoint<>'' FROM notification_transport WHERE id=1 FOR SHARE`).Scan(&configured) != nil || !configured {
 		return Registration{}, ErrUnavailable
 	}
+	if err = lockUserRegistration(ctx, tx, actor.User.ID); err != nil {
+		return Registration{}, err
+	}
 	if err = lockJournalControl(ctx, tx); err != nil {
 		return Registration{}, err
 	}

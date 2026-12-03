@@ -209,6 +209,83 @@ func TestNotificationDisabledTransportDoesNotWaitForJournalLock(t *testing.T) {
 	}
 }
 
+func TestNotificationEnabledTransportUnsubscribedUserDataDoesNotWaitForJournalLock(t *testing.T) {
+	f, cookie, csrf, headers, _ := notificationHTTPFixture(t)
+	configureNotificationFixture(t, f, cookie, csrf)
+	registerNotificationFixture(t, f, headers)
+
+	other, err := f.users.CreateUser(f.ctx, "Unsubscribed viewer", "unsubscribed-viewer-password", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherLogin := f.embyLogin(t, other.Name, "unsubscribed-viewer-password")
+	otherHeaders := http.Header{"X-Emby-Token": {stringValue(t, otherLogin, "AccessToken")}}
+
+	// 1. Even with notification transport enabled and another user registered,
+	// holding the global journal lock must not block RecordUserData for an
+	// unsubscribed user.
+	locked, err := f.pool.Begin(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = locked.Exec(f.ctx, `SELECT id FROM notification_journal_state WHERE id=1 FOR UPDATE`); err != nil {
+		locked.Rollback(f.ctx)
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(f.ctx, 2*time.Second)
+	defer cancel()
+	if err = notificationjournal.RecordUserData(ctx, f.pool, other.ID, notificationjournal.Reference{Kind: "Item", ID: "unsubscribed-item"}, false); err != nil {
+		locked.Rollback(f.ctx)
+		t.Fatalf("unsubscribed UserDataInvalidated waited for global journal lock: %v", err)
+	}
+	if err := locked.Rollback(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	var events int
+	if err = f.pool.QueryRow(f.ctx, `SELECT count(*) FROM notification_source_events`).Scan(&events); err != nil || events != 0 {
+		t.Fatalf("unsubscribed UserDataInvalidated wrote unexpected source events: count=%d error=%v", events, err)
+	}
+
+	// 2. A concurrent PutRegistration for the same user must serialize behind an
+	// in-flight unsubscribed RecordUserData transaction so its source_cursor is
+	// never established before that transaction commits.
+	inFlight, err := f.pool.Begin(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inFlight.Rollback(f.ctx)
+	if err = notificationjournal.RecordUserData(f.ctx, inFlight, other.ID, notificationjournal.Reference{Kind: "Item", ID: "in-flight-item"}, false); err != nil {
+		t.Fatalf("in-flight unsubscribed RecordUserData failed: %v", err)
+	}
+	regDone := make(chan struct{})
+	go func() {
+		defer close(regDone)
+		registerNotificationFixture(t, f, otherHeaders)
+	}()
+	select {
+	case <-regDone:
+		t.Fatal("PutRegistration committed before in-flight same-user RecordUserData released its per-user lock")
+	case <-time.After(150 * time.Millisecond):
+	}
+	if err := inFlight.Commit(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-regDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("PutRegistration did not finish after in-flight RecordUserData committed")
+	}
+
+	// 3. After registration commits, RecordUserData for that user must record a
+	// source event normally.
+	if err = notificationjournal.RecordUserData(f.ctx, f.pool, other.ID, notificationjournal.Reference{Kind: "Item", ID: "subscribed-item"}, false); err != nil {
+		t.Fatalf("subscribed RecordUserData failed: %v", err)
+	}
+	if err = f.pool.QueryRow(f.ctx, `SELECT count(*) FROM notification_source_events WHERE user_id=$1`, other.ID).Scan(&events); err != nil || events != 1 {
+		t.Fatalf("subscribed UserDataInvalidated did not persist source event: count=%d error=%v", events, err)
+	}
+}
+
 func TestNotificationFilteredSourceAdvancesOnceAndIdlePagesDoNotWrite(t *testing.T) {
 	f, cookie, csrf, headers, _ := notificationHTTPFixture(t)
 	configureNotificationFixture(t, f, cookie, csrf)

@@ -16,6 +16,20 @@ import (
 
 const queueLock int64 = 4919415424202458298
 
+// userRegistrationLockNamespace coordinates per-user registration creation or
+// re-enablement (exclusive) with UserDataInvalidated eligibility checks
+// (shared) inside goby_record_notification_source, strictly after
+// notification_transport FOR SHARE and strictly before
+// notification_journal_state FOR UPDATE.
+const userRegistrationLockNamespace int32 = 1735352916
+
+func lockUserRegistration(ctx context.Context, tx pgx.Tx, userID string) error {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1::integer, hashtext($2))`, userRegistrationLockNamespace, userID); err != nil {
+		return ErrUnavailable
+	}
+	return nil
+}
+
 func lockJournalControl(ctx context.Context, tx pgx.Tx) error {
 	var id int
 	if tx.QueryRow(ctx, `SELECT id FROM notification_journal_state WHERE id=1 FOR UPDATE`).Scan(&id) != nil {
