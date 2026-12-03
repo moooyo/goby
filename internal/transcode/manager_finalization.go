@@ -172,18 +172,35 @@ func (m *Manager) finalizeJobInspection(j *managedJob, runErr error) error {
 		defer m.mu.Unlock()
 		if j.running {
 			j.running = false
-			m.running--
+			if j.remuxPool {
+				m.runningRemux--
+			} else {
+				m.running--
+			}
 		}
 		if j.subjectOwnershipHeld {
-			if !j.record.Spec.Scope.ApplicationKey {
-				m.runningUsers[j.record.Spec.Scope.UserID]--
-				if m.runningUsers[j.record.Spec.Scope.UserID] == 0 {
-					delete(m.runningUsers, j.record.Spec.Scope.UserID)
+			if j.remuxPool {
+				if !j.record.Spec.Scope.ApplicationKey {
+					m.runningRemuxUsers[j.record.Spec.Scope.UserID]--
+					if m.runningRemuxUsers[j.record.Spec.Scope.UserID] == 0 {
+						delete(m.runningRemuxUsers, j.record.Spec.Scope.UserID)
+					}
 				}
-			}
-			m.runningAuth[j.record.Spec.Scope.AuthSessionID]--
-			if m.runningAuth[j.record.Spec.Scope.AuthSessionID] == 0 {
-				delete(m.runningAuth, j.record.Spec.Scope.AuthSessionID)
+				m.runningRemuxAuth[j.record.Spec.Scope.AuthSessionID]--
+				if m.runningRemuxAuth[j.record.Spec.Scope.AuthSessionID] == 0 {
+					delete(m.runningRemuxAuth, j.record.Spec.Scope.AuthSessionID)
+				}
+			} else {
+				if !j.record.Spec.Scope.ApplicationKey {
+					m.runningUsers[j.record.Spec.Scope.UserID]--
+					if m.runningUsers[j.record.Spec.Scope.UserID] == 0 {
+						delete(m.runningUsers, j.record.Spec.Scope.UserID)
+					}
+				}
+				m.runningAuth[j.record.Spec.Scope.AuthSessionID]--
+				if m.runningAuth[j.record.Spec.Scope.AuthSessionID] == 0 {
+					delete(m.runningAuth, j.record.Spec.Scope.AuthSessionID)
+				}
 			}
 			j.subjectOwnershipHeld = false
 		}

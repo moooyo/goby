@@ -54,7 +54,9 @@ func (s *Server) adminTranscodingMetrics() adminTranscodingMetrics {
 	}
 	metrics := reporter.Metrics()
 	if metrics.Running < 0 || metrics.Hardware < 0 || metrics.Software < 0 || metrics.MaxJobs <= 0 ||
-		metrics.Running > metrics.MaxJobs || metrics.Running-metrics.Hardware != metrics.Software {
+		metrics.Running > metrics.MaxJobs || metrics.Running-metrics.Hardware != metrics.Software ||
+		metrics.RemuxRunning < 0 || metrics.MaxRemuxJobs < 0 ||
+		(metrics.MaxRemuxJobs > 0 && metrics.RemuxRunning > metrics.MaxRemuxJobs) {
 		return adminTranscodingMetrics{}
 	}
 	return adminTranscodingMetrics{Available: true, Active: &metrics.Running, Limit: &metrics.MaxJobs,

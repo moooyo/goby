@@ -51,6 +51,9 @@ type Options struct {
 	MaxJobs             int
 	MaxUserJobs         int
 	MaxSessionJobs      int
+	MaxRemuxJobs        int
+	MaxRemuxUserJobs    int
+	MaxRemuxSessionJobs int
 	MaxQueueJobs        int
 	MaxUserQueueJobs    int
 	MaxSessionQueueJobs int
@@ -143,6 +146,7 @@ type managedJob struct {
 	completion           *completionTicket
 	finalizationQueued   bool
 	subjectOwnershipHeld bool
+	remuxPool            bool
 }
 
 // Manager owns every input accepted by Ensure and every process it starts.
@@ -164,6 +168,9 @@ type Manager struct {
 	diagnosticReservation int
 	runningUsers          map[string]int
 	runningAuth           map[string]int
+	runningRemux          int
+	runningRemuxUsers     map[string]int
+	runningRemuxAuth      map[string]int
 	bytes                 int64
 	unaccountedJobs       int
 	pendingAccountingJobs int
@@ -222,6 +229,7 @@ func NewManager(startupCtx context.Context, options Options) (*Manager, error) {
 	m := &Manager{options: options, cache: cache, ctx: ctx, cancel: cancel,
 		jobs: make(map[string]*managedJob), bySpec: make(map[Spec]*managedJob),
 		runningUsers: make(map[string]int), runningAuth: make(map[string]int),
+		runningRemuxUsers: make(map[string]int), runningRemuxAuth: make(map[string]int),
 		wake: make(chan struct{}, 1), loopDone: make(chan struct{}), closed: make(chan struct{})}
 	m.completions, err = newCompletionTicketPool(options.MaxRetainedJobs, m.signal)
 	if err != nil {
@@ -229,7 +237,11 @@ func NewManager(startupCtx context.Context, options Options) (*Manager, error) {
 		_ = cache.Close()
 		return nil, err
 	}
-	m.finalizers, err = newFinalizationExecutor(m.completions, min(2, options.MaxJobs))
+	finalizerWorkers := min(2, options.MaxJobs)
+	if options.MaxRemuxJobs > 0 {
+		finalizerWorkers = min(4, options.MaxJobs+options.MaxRemuxJobs)
+	}
+	m.finalizers, err = newFinalizationExecutor(m.completions, finalizerWorkers)
 	if err != nil {
 		m.completions.close()
 		cancel()
@@ -263,6 +275,21 @@ func normalizeManagerOptions(o Options) (Options, error) {
 	}
 	if o.MaxSessionJobs == 0 {
 		o.MaxSessionJobs = 1
+	}
+	if o.MaxRemuxJobs < 0 || o.MaxRemuxJobs > 64 {
+		return o, ErrInvalidOptions
+	}
+	if o.MaxRemuxJobs == 0 {
+		if o.MaxRemuxUserJobs != 0 || o.MaxRemuxSessionJobs != 0 {
+			return o, ErrInvalidOptions
+		}
+	} else {
+		if o.MaxRemuxUserJobs == 0 {
+			o.MaxRemuxUserJobs = min(4, o.MaxRemuxJobs)
+		}
+		if o.MaxRemuxSessionJobs == 0 {
+			o.MaxRemuxSessionJobs = min(2, o.MaxRemuxUserJobs)
+		}
 	}
 	if o.MaxQueueJobs == 0 {
 		o.MaxQueueJobs = 16
@@ -311,7 +338,8 @@ func normalizeManagerOptions(o Options) (Options, error) {
 	}
 	if o.Threads < 1 || o.Threads > 64 || o.MaxJobs < 1 || o.MaxJobs > 64 ||
 		o.MaxUserJobs < 1 || o.MaxUserJobs > o.MaxJobs || o.MaxSessionJobs < 1 || o.MaxSessionJobs > o.MaxJobs ||
-		o.MaxQueueJobs < 1 || o.MaxQueueJobs > 1024 || o.MaxRetainedJobs < o.MaxJobs || o.MaxRetainedJobs > 4096 ||
+		(o.MaxRemuxJobs > 0 && (o.MaxRemuxUserJobs < 1 || o.MaxRemuxUserJobs > o.MaxRemuxJobs || o.MaxRemuxSessionJobs < 1 || o.MaxRemuxSessionJobs > o.MaxRemuxJobs)) ||
+		o.MaxQueueJobs < 1 || o.MaxQueueJobs > 1024 || o.MaxRetainedJobs < o.MaxJobs+o.MaxRemuxJobs || o.MaxRetainedJobs > 4096 ||
 		o.MaxUserQueueJobs < 1 || o.MaxUserQueueJobs > o.MaxQueueJobs ||
 		o.MaxSessionQueueJobs < 1 || o.MaxSessionQueueJobs > o.MaxQueueJobs ||
 		o.MaxReaders < 1 || o.MaxReaders > 4096 || o.MaxJobReaders < 1 || o.MaxJobReaders > o.MaxReaders ||
@@ -545,8 +573,8 @@ func (m *Manager) ensureInputs(ctx context.Context, spec Spec, inputs StreamInpu
 			}
 			goto retryAdmission
 		}
-		if !m.admissionAvailableLocked(spec.Scope) {
-			workAvailable := m.workAdmissionAvailableLocked(spec.Scope)
+		if !m.admissionAvailableLocked(spec) {
+			workAvailable := m.workAdmissionAvailableLocked(spec)
 			unlock()
 			if !workAvailable {
 				return Record{}, ErrBusy
@@ -590,7 +618,7 @@ func (m *Manager) ensureInputs(ctx context.Context, spec Spec, inputs StreamInpu
 		now := time.Now().UTC()
 		j := &managedJob{record: Record{ID: hex.EncodeToString(randomID[:]), Spec: spec, State: "queued", CreatedAt: now, UpdatedAt: now, LastAccessAt: now},
 			input: input, bitmap: inputs.Bitmap, sourceRead: sourceRead, ctx: jobCtx, cancel: cancel, created: make(chan struct{}), launch: make(chan struct{}), done: make(chan struct{}), changed: make(chan struct{}),
-			bufferThrottle: newPlaybackBufferController(spec.Plan, bufferAdmission)}
+			bufferThrottle: newPlaybackBufferController(spec.Plan, bufferAdmission), remuxPool: m.usesRemuxPool(spec.Plan)}
 		lock()
 		if err := ctx.Err(); err != nil {
 			unlock()
@@ -625,8 +653,8 @@ func (m *Manager) ensureInputs(ctx context.Context, spec Spec, inputs StreamInpu
 			}
 			goto retryAdmission
 		}
-		if !m.admissionAvailableLocked(spec.Scope) {
-			workAvailable := m.workAdmissionAvailableLocked(spec.Scope)
+		if !m.admissionAvailableLocked(spec) {
+			workAvailable := m.workAdmissionAvailableLocked(spec)
 			unlock()
 			if !workAvailable {
 				return Record{}, ErrBusy
@@ -752,20 +780,31 @@ func (m *Manager) releasePlaybackAdmission(release func()) {
 	returned = true
 }
 
+func (m *Manager) usesRemuxPool(plan Plan) bool {
+	return m.options.MaxRemuxJobs > 0 && IsRemuxPlan(plan)
+}
+
 // Admission reserves each subject's execution allowance as well as its waiting
 // allowance. Counting every accepted, unfinished job includes creation and
 // scheduling races without making idle execution slots unavailable merely
 // because another subject has filled its queue. Application clients sharing a
 // credential share the credential allowance; user sessions also share a user
-// allowance. Stopping jobs remain bounded by MaxRetainedJobs until reaped.
-func (m *Manager) admissionAvailableLocked(scope Scope) bool {
-	return len(m.jobs) < m.options.MaxRetainedJobs && m.workAdmissionAvailableLocked(scope)
+// allowance. When a dedicated remux pool is configured, remux and encoding jobs
+// are admitted independently so neither pool's queue starves the other. Stopping
+// jobs remain bounded by MaxRetainedJobs until reaped.
+func (m *Manager) admissionAvailableLocked(spec Spec) bool {
+	return len(m.jobs) < m.options.MaxRetainedJobs && m.workAdmissionAvailableLocked(spec)
 }
 
-func (m *Manager) workAdmissionAvailableLocked(scope Scope) bool {
+func (m *Manager) workAdmissionAvailableLocked(spec Spec) bool {
+	scope := spec.Scope
+	remux := m.usesRemuxPool(spec.Plan)
 	active, user, auth := 0, 0, 0
 	for _, j := range m.jobs {
 		if j.finished || j.stopCode != "" {
+			continue
+		}
+		if m.options.MaxRemuxJobs > 0 && j.remuxPool != remux {
 			continue
 		}
 		active++
@@ -777,14 +816,19 @@ func (m *Manager) workAdmissionAvailableLocked(scope Scope) bool {
 			auth++
 		}
 	}
+	maxJobs, maxUserJobs, maxSessionJobs := m.options.MaxJobs, m.options.MaxUserJobs, m.options.MaxSessionJobs
+	if remux {
+		maxJobs, maxUserJobs, maxSessionJobs = m.options.MaxRemuxJobs, m.options.MaxRemuxUserJobs, m.options.MaxRemuxSessionJobs
+	}
 	// A small retained-record budget must not erase the execution capacity
-	// reserved for other subjects. Completed history is still independently
-	// bounded by the global retention limit and reclaimed under admission pressure.
-	userLimit := min(m.options.MaxUserJobs+m.options.MaxUserQueueJobs,
-		m.options.MaxRetainedJobs-m.options.MaxJobs+m.options.MaxUserJobs)
-	authLimit := min(m.options.MaxSessionJobs+m.options.MaxSessionQueueJobs,
-		m.options.MaxRetainedJobs-m.options.MaxJobs+m.options.MaxSessionJobs)
-	return active < m.options.MaxJobs+m.options.MaxQueueJobs &&
+	// reserved for other subjects or the sibling pool. Completed history is still
+	// independently bounded by the global retention limit and reclaimed under
+	// admission pressure.
+	retainedSlack := m.options.MaxRetainedJobs - (m.options.MaxJobs + m.options.MaxRemuxJobs)
+	poolLimit := min(maxJobs+m.options.MaxQueueJobs, retainedSlack+maxJobs)
+	userLimit := min(maxUserJobs+m.options.MaxUserQueueJobs, retainedSlack+maxUserJobs)
+	authLimit := min(maxSessionJobs+m.options.MaxSessionQueueJobs, retainedSlack+maxSessionJobs)
+	return active < poolLimit &&
 		(scope.ApplicationKey || user < userLimit) && auth < authLimit
 }
 
@@ -826,7 +870,7 @@ func (m *Manager) reclaimForAdmission(ctx context.Context, spec Spec, waitForAcc
 	if change, err := m.accountingAdmissionLocked(ctx, waitForAccounting); err != nil || change != nil {
 		return false, change, err
 	}
-	if !m.workAdmissionAvailableLocked(spec.Scope) {
+	if !m.workAdmissionAvailableLocked(spec) {
 		return false, nil, nil
 	}
 	if len(m.jobs) < m.options.MaxRetainedJobs {
@@ -874,7 +918,7 @@ func (m *Manager) reclaimForAdmission(ctx context.Context, spec Spec, waitForAcc
 	if change, err := m.accountingAdmissionLocked(ctx, waitForAccounting); err != nil || change != nil {
 		return false, change, err
 	}
-	if !m.workAdmissionAvailableLocked(spec.Scope) {
+	if !m.workAdmissionAvailableLocked(spec) {
 		return false, nil, nil
 	}
 	if len(m.jobs) < m.options.MaxRetainedJobs || m.jobs[victim.record.ID] != victim {
@@ -1452,22 +1496,43 @@ func (m *Manager) schedule() {
 			remaining = append(remaining, j)
 			continue
 		}
-		if !j.durable || m.running+m.diagnosticReservation >= m.options.MaxJobs ||
-			(!j.record.Spec.Scope.ApplicationKey && m.runningUsers[j.record.Spec.Scope.UserID] >= m.options.MaxUserJobs) ||
-			m.runningAuth[j.record.Spec.Scope.AuthSessionID] >= m.options.MaxSessionJobs || m.bytes >= m.options.MaxBytes {
+		if !j.durable || m.bytes >= m.options.MaxBytes {
 			remaining = append(remaining, j)
 			continue
+		}
+		if j.remuxPool {
+			if m.runningRemux >= m.options.MaxRemuxJobs ||
+				(!j.record.Spec.Scope.ApplicationKey && m.runningRemuxUsers[j.record.Spec.Scope.UserID] >= m.options.MaxRemuxUserJobs) ||
+				m.runningRemuxAuth[j.record.Spec.Scope.AuthSessionID] >= m.options.MaxRemuxSessionJobs {
+				remaining = append(remaining, j)
+				continue
+			}
+		} else {
+			if m.running+m.diagnosticReservation >= m.options.MaxJobs ||
+				(!j.record.Spec.Scope.ApplicationKey && m.runningUsers[j.record.Spec.Scope.UserID] >= m.options.MaxUserJobs) ||
+				m.runningAuth[j.record.Spec.Scope.AuthSessionID] >= m.options.MaxSessionJobs {
+				remaining = append(remaining, j)
+				continue
+			}
 		}
 		j.running = true
 		j.subjectOwnershipHeld = true
 		j.started = time.Now().UTC()
 		j.lastProgress = j.started
 		j.record.State, j.record.UpdatedAt = "running", j.started
-		m.running++
-		if !j.record.Spec.Scope.ApplicationKey {
-			m.runningUsers[j.record.Spec.Scope.UserID]++
+		if j.remuxPool {
+			m.runningRemux++
+			if !j.record.Spec.Scope.ApplicationKey {
+				m.runningRemuxUsers[j.record.Spec.Scope.UserID]++
+			}
+			m.runningRemuxAuth[j.record.Spec.Scope.AuthSessionID]++
+		} else {
+			m.running++
+			if !j.record.Spec.Scope.ApplicationKey {
+				m.runningUsers[j.record.Spec.Scope.UserID]++
+			}
+			m.runningAuth[j.record.Spec.Scope.AuthSessionID]++
 		}
-		m.runningAuth[j.record.Spec.Scope.AuthSessionID]++
 		close(j.launch)
 		m.notifyLocked(j)
 	}

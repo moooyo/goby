@@ -277,7 +277,7 @@ func TestManagerRetentionPressureReservesSlotWhileRemovingFiles(t *testing.T) {
 	for {
 		m.mu.Lock()
 		reclaiming := job.reclaiming
-		reserved := len(m.jobs) == 1 && !m.admissionAvailableLocked(managerTestSpec(2).Scope)
+		reserved := len(m.jobs) == 1 && !m.admissionAvailableLocked(managerTestSpec(2))
 		unpublished := m.bySpec[completed.Spec] == nil
 		m.mu.Unlock()
 		if reclaiming {

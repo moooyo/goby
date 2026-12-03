@@ -15,7 +15,8 @@ func transcodingConfigEnvironment(t *testing.T) {
 	for _, name := range []string{
 		"GOBY_STARTUP_TIMEOUT", "GOBY_TRANSCODING_ENABLED", "GOBY_NATIVE_HLS_3S_PILOT", "GOBY_GENERATED_HLS_WINDOWS", "GOBY_TRANSCODE_CACHE",
 		"GOBY_TRANSCODE_THREADS", "GOBY_TRANSCODE_MAX_JOBS", "GOBY_TRANSCODE_MAX_USER_JOBS",
-		"GOBY_TRANSCODE_MAX_SESSION_JOBS", "GOBY_TRANSCODE_MAX_QUEUE_JOBS", "GOBY_TRANSCODE_MAX_RETAINED_JOBS",
+		"GOBY_TRANSCODE_MAX_SESSION_JOBS", "GOBY_TRANSCODE_MAX_REMUX_JOBS", "GOBY_TRANSCODE_MAX_REMUX_USER_JOBS",
+		"GOBY_TRANSCODE_MAX_REMUX_SESSION_JOBS", "GOBY_TRANSCODE_MAX_QUEUE_JOBS", "GOBY_TRANSCODE_MAX_RETAINED_JOBS",
 		"GOBY_TRANSCODE_MAX_CACHE_BYTES", "GOBY_TRANSCODE_MAX_JOB_BYTES", "GOBY_TRANSCODE_MIN_FREE_BYTES",
 		"GOBY_TRANSCODE_MAX_BITRATE", "GOBY_TRANSCODE_MAX_WIDTH", "GOBY_TRANSCODE_MAX_HEIGHT",
 		"GOBY_TRANSCODE_MAX_AUDIO_CHANNELS", "GOBY_HW_DECODER", "GOBY_HW_ENCODER", "GOBY_HW_DEVICE", "GOBY_ALLOWED_AMD_DEVICES",
@@ -33,6 +34,7 @@ func TestTranscodingEnvironmentDefaultsAndExplicitDisable(t *testing.T) {
 	c := cfg.Transcoding
 	if !c.Enabled || c.NativeHLS3SPilot || c.GeneratedHLSWindows || c.CacheDirectory != "/var/cache/goby/transcodes" ||
 		c.Threads != 2 || c.MaxJobs != 2 || c.MaxUserJobs != 1 || c.MaxSessionJobs != 1 ||
+		c.MaxRemuxJobs != 8 || c.MaxRemuxUserJobs != 4 || c.MaxRemuxSessionJobs != 2 ||
 		c.MaxQueueJobs != 16 || c.MaxRetainedJobs != 128 || c.MaxCacheBytes != 20<<30 ||
 		c.MaxJobBytes != 8<<30 || c.MinFreeBytes != 512<<20 || c.MaxBitrate != 20_000_000 ||
 		c.MaxWidth != 1920 || c.MaxHeight != 1080 || c.MaxAudioChannels != 8 ||
@@ -93,8 +95,11 @@ func TestTranscodingEnvironmentRejectsMalformedAndOutOfRangeSettings(t *testing.
 		{"GOBY_TRANSCODE_MAX_JOBS", []string{"0", "65"}},
 		{"GOBY_TRANSCODE_MAX_USER_JOBS", []string{"0", "3"}},
 		{"GOBY_TRANSCODE_MAX_SESSION_JOBS", []string{"0", "3"}},
+		{"GOBY_TRANSCODE_MAX_REMUX_JOBS", []string{"-1", "65"}},
+		{"GOBY_TRANSCODE_MAX_REMUX_USER_JOBS", []string{"0", "9"}},
+		{"GOBY_TRANSCODE_MAX_REMUX_SESSION_JOBS", []string{"0", "9"}},
 		{"GOBY_TRANSCODE_MAX_QUEUE_JOBS", []string{"0", "1025"}},
-		{"GOBY_TRANSCODE_MAX_RETAINED_JOBS", []string{"1", "4097"}},
+		{"GOBY_TRANSCODE_MAX_RETAINED_JOBS", []string{"1", "9", "4097"}},
 		{"GOBY_TRANSCODE_MAX_CACHE_BYTES", []string{"0", "-1", "8GiB", "1125899906842625", "9223372036854775808"}},
 		{"GOBY_TRANSCODE_MAX_JOB_BYTES", []string{"0", "21474836481"}},
 		{"GOBY_TRANSCODE_MIN_FREE_BYTES", []string{"0", "-1", "1125899906842625"}},
@@ -167,6 +172,8 @@ func TestTranscodingEnvironmentPreservesExplicitManagerAndPlannerLimits(t *testi
 		"GOBY_TRANSCODE_CACHE":   "/dev/shm/goby-config-test",
 		"GOBY_TRANSCODE_THREADS": "4", "GOBY_TRANSCODE_MAX_JOBS": "8",
 		"GOBY_TRANSCODE_MAX_USER_JOBS": "3", "GOBY_TRANSCODE_MAX_SESSION_JOBS": "2",
+		"GOBY_TRANSCODE_MAX_REMUX_JOBS": "12", "GOBY_TRANSCODE_MAX_REMUX_USER_JOBS": "5",
+		"GOBY_TRANSCODE_MAX_REMUX_SESSION_JOBS": "3",
 		"GOBY_TRANSCODE_MAX_QUEUE_JOBS": "24", "GOBY_TRANSCODE_MAX_RETAINED_JOBS": "256",
 		"GOBY_TRANSCODE_MAX_CACHE_BYTES": "134217728", "GOBY_TRANSCODE_MAX_JOB_BYTES": "33554432",
 		"GOBY_TRANSCODE_MIN_FREE_BYTES": "16777216", "GOBY_TRANSCODE_MAX_BITRATE": "900000",
@@ -185,7 +192,9 @@ func TestTranscodingEnvironmentPreservesExplicitManagerAndPlannerLimits(t *testi
 	options := c.ManagerOptions("/opt/ffmpeg/bin/ffmpeg", repository)
 	if options.Root != "/dev/shm/goby-config-test" || options.FFmpegPath != "/opt/ffmpeg/bin/ffmpeg" ||
 		options.Repository != repository || options.Threads != 4 || options.MaxJobs != 8 ||
-		options.MaxUserJobs != 3 || options.MaxSessionJobs != 2 || options.MaxQueueJobs != 24 ||
+		options.MaxUserJobs != 3 || options.MaxSessionJobs != 2 ||
+		options.MaxRemuxJobs != 12 || options.MaxRemuxUserJobs != 5 || options.MaxRemuxSessionJobs != 3 ||
+		options.MaxQueueJobs != 24 ||
 		options.MaxRetainedJobs != 256 || options.MaxBytes != 128<<20 || options.MaxJobBytes != 32<<20 ||
 		options.MinFreeBytes != 16<<20 {
 		t.Fatalf("explicit manager policy was altered: %+v", options)
@@ -193,5 +202,31 @@ func TestTranscodingEnvironmentPreservesExplicitManagerAndPlannerLimits(t *testi
 	if c.MaxBitrate != 900_000 || c.MaxWidth != 640 || c.MaxHeight != 480 || c.MaxAudioChannels != 1 ||
 		c.Hardware != (transcode.Hardware{Decode: "cuda", Encode: "nvenc", Device: "1"}) {
 		t.Fatalf("explicit planner policy was altered: %+v", c)
+	}
+}
+
+func TestTranscodingEnvironmentRemuxPoolSharedModeAndCappedDefaults(t *testing.T) {
+	transcodingConfigEnvironment(t)
+	t.Setenv("GOBY_TRANSCODE_MAX_REMUX_JOBS", "0")
+	shared, err := Load()
+	if err != nil {
+		t.Fatalf("shared remux mode failed: %v", err)
+	}
+	if shared.Transcoding.MaxRemuxJobs != 0 || shared.Transcoding.MaxRemuxUserJobs != 0 || shared.Transcoding.MaxRemuxSessionJobs != 0 {
+		t.Fatalf("unexpected shared remux defaults: %+v", shared.Transcoding)
+	}
+	t.Setenv("GOBY_TRANSCODE_MAX_REMUX_USER_JOBS", "1")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "GOBY_TRANSCODE_MAX_REMUX_USER_JOBS") {
+		t.Fatalf("expected error when remux user limit is non-zero in shared mode, got %v", err)
+	}
+
+	transcodingConfigEnvironment(t)
+	t.Setenv("GOBY_TRANSCODE_MAX_REMUX_JOBS", "2")
+	capped, err := Load()
+	if err != nil {
+		t.Fatalf("small remux pool failed: %v", err)
+	}
+	if capped.Transcoding.MaxRemuxJobs != 2 || capped.Transcoding.MaxRemuxUserJobs != 2 || capped.Transcoding.MaxRemuxSessionJobs != 2 {
+		t.Fatalf("expected capped remux defaults (2/2/2), got %+v", capped.Transcoding)
 	}
 }

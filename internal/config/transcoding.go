@@ -24,6 +24,9 @@ type TranscodingConfig struct {
 	MaxJobs               int
 	MaxUserJobs           int
 	MaxSessionJobs        int
+	MaxRemuxJobs          int
+	MaxRemuxUserJobs      int
+	MaxRemuxSessionJobs   int
 	MaxQueueJobs          int
 	MaxRetainedJobs       int
 	MaxCacheBytes         int64
@@ -91,11 +94,31 @@ func loadTranscoding() (TranscodingConfig, error) {
 		{"GOBY_TRANSCODE_MAX_JOBS", &c.MaxJobs, 2},
 		{"GOBY_TRANSCODE_MAX_USER_JOBS", &c.MaxUserJobs, 1},
 		{"GOBY_TRANSCODE_MAX_SESSION_JOBS", &c.MaxSessionJobs, 1},
+		{"GOBY_TRANSCODE_MAX_REMUX_JOBS", &c.MaxRemuxJobs, 8},
 		{"GOBY_TRANSCODE_MAX_QUEUE_JOBS", &c.MaxQueueJobs, 16},
 		{"GOBY_TRANSCODE_MAX_RETAINED_JOBS", &c.MaxRetainedJobs, 128},
 		{"GOBY_TRANSCODE_MAX_WIDTH", &c.MaxWidth, DefaultMaxWidth},
 		{"GOBY_TRANSCODE_MAX_HEIGHT", &c.MaxHeight, DefaultMaxHeight},
 		{"GOBY_TRANSCODE_MAX_AUDIO_CHANNELS", &c.MaxAudioChannels, DefaultMaxAudioChannels},
+	} {
+		*field.value, err = strconv.Atoi(env(field.name, strconv.Itoa(field.fallback)))
+		if err != nil {
+			return TranscodingConfig{}, fmt.Errorf("%s must be a decimal integer", field.name)
+		}
+	}
+	defaultRemuxUserJobs := 0
+	defaultRemuxSessionJobs := 0
+	if c.MaxRemuxJobs > 0 {
+		defaultRemuxUserJobs = min(4, c.MaxRemuxJobs)
+		defaultRemuxSessionJobs = min(2, defaultRemuxUserJobs)
+	}
+	for _, field := range []struct {
+		name     string
+		value    *int
+		fallback int
+	}{
+		{"GOBY_TRANSCODE_MAX_REMUX_USER_JOBS", &c.MaxRemuxUserJobs, defaultRemuxUserJobs},
+		{"GOBY_TRANSCODE_MAX_REMUX_SESSION_JOBS", &c.MaxRemuxSessionJobs, defaultRemuxSessionJobs},
 	} {
 		*field.value, err = strconv.Atoi(env(field.name, strconv.Itoa(field.fallback)))
 		if err != nil {
@@ -151,14 +174,30 @@ func (c TranscodingConfig) Validate() error {
 		{"GOBY_TRANSCODE_MAX_JOBS", int64(c.MaxJobs), 1, 64},
 		{"GOBY_TRANSCODE_MAX_USER_JOBS", int64(c.MaxUserJobs), 1, int64(c.MaxJobs)},
 		{"GOBY_TRANSCODE_MAX_SESSION_JOBS", int64(c.MaxSessionJobs), 1, int64(c.MaxJobs)},
+		{"GOBY_TRANSCODE_MAX_REMUX_JOBS", int64(c.MaxRemuxJobs), 0, 64},
 		{"GOBY_TRANSCODE_MAX_QUEUE_JOBS", int64(c.MaxQueueJobs), 1, 1024},
-		{"GOBY_TRANSCODE_MAX_RETAINED_JOBS", int64(c.MaxRetainedJobs), int64(c.MaxJobs), 4096},
+		{"GOBY_TRANSCODE_MAX_RETAINED_JOBS", int64(c.MaxRetainedJobs), int64(c.MaxJobs + c.MaxRemuxJobs), 4096},
 		{"GOBY_TRANSCODE_MAX_CACHE_BYTES", c.MaxCacheBytes, 1, maxConfiguredCacheBytes},
 		{"GOBY_TRANSCODE_MAX_JOB_BYTES", c.MaxJobBytes, 1, c.MaxCacheBytes},
 		{"GOBY_TRANSCODE_MIN_FREE_BYTES", c.MinFreeBytes, 1, maxConfiguredCacheBytes},
 	} {
 		if field.value < field.lowerBound || field.value > field.upperBound {
 			return fmt.Errorf("%s must be between %d and %d", field.name, field.lowerBound, field.upperBound)
+		}
+	}
+	if c.MaxRemuxJobs == 0 {
+		if c.MaxRemuxUserJobs != 0 {
+			return fmt.Errorf("GOBY_TRANSCODE_MAX_REMUX_USER_JOBS must be 0 when GOBY_TRANSCODE_MAX_REMUX_JOBS is 0")
+		}
+		if c.MaxRemuxSessionJobs != 0 {
+			return fmt.Errorf("GOBY_TRANSCODE_MAX_REMUX_SESSION_JOBS must be 0 when GOBY_TRANSCODE_MAX_REMUX_JOBS is 0")
+		}
+	} else {
+		if c.MaxRemuxUserJobs < 1 || c.MaxRemuxUserJobs > c.MaxRemuxJobs {
+			return fmt.Errorf("GOBY_TRANSCODE_MAX_REMUX_USER_JOBS must be between 1 and %d", c.MaxRemuxJobs)
+		}
+		if c.MaxRemuxSessionJobs < 1 || c.MaxRemuxSessionJobs > c.MaxRemuxJobs {
+			return fmt.Errorf("GOBY_TRANSCODE_MAX_REMUX_SESSION_JOBS must be between 1 and %d", c.MaxRemuxJobs)
 		}
 	}
 	if err := ValidateOutputPlanningLimits(c.MaxBitrate, c.MaxWidth, c.MaxHeight, c.MaxAudioChannels); err != nil {
@@ -264,8 +303,9 @@ func (c TranscodingConfig) ManagerOptions(ffmpegPath string, repository transcod
 	return transcode.Options{
 		Root: c.CacheDirectory, FFmpegPath: ffmpegPath, Repository: repository,
 		Threads: c.Threads, MaxJobs: c.MaxJobs, MaxUserJobs: c.MaxUserJobs,
-		MaxSessionJobs: c.MaxSessionJobs, MaxQueueJobs: c.MaxQueueJobs,
-		MaxRetainedJobs: c.MaxRetainedJobs, MaxBytes: c.MaxCacheBytes,
-		MaxJobBytes: c.MaxJobBytes, MinFreeBytes: c.MinFreeBytes,
+		MaxSessionJobs: c.MaxSessionJobs, MaxRemuxJobs: c.MaxRemuxJobs,
+		MaxRemuxUserJobs: c.MaxRemuxUserJobs, MaxRemuxSessionJobs: c.MaxRemuxSessionJobs,
+		MaxQueueJobs: c.MaxQueueJobs, MaxRetainedJobs: c.MaxRetainedJobs,
+		MaxBytes: c.MaxCacheBytes, MaxJobBytes: c.MaxJobBytes, MinFreeBytes: c.MinFreeBytes,
 	}
 }

@@ -140,3 +140,11 @@ type RunResult struct {
 	// successful process retirement revalidated the unchanged source descriptor.
 	WindowInputEvidence *[MaxHLSRenditions]GeneratedInputEvidence
 }
+
+// IsRemuxPlan reports whether a conversion plan copies every active media
+// stream without re-encoding video or audio.
+func IsRemuxPlan(plan Plan) bool {
+	videoEncoded := plan.VideoStreamIndex >= 0 && plan.VideoCodec != "" && plan.VideoCodec != "copy"
+	audioEncoded := plan.AudioStreamIndex >= 0 && plan.AudioCodec != "" && plan.AudioCodec != "copy"
+	return !videoEncoded && !audioEncoded
+}
