@@ -107,6 +107,7 @@ func (s *Server) updateLibraryEditing(w http.ResponseWriter, r *http.Request) {
 		s.libraryError(w, r, err)
 		return
 	}
+	s.originals.recheckAll()
 	response := map[string]any{"Library": libraryEditingDTO(value)}
 	if body.Scan {
 		scanOptions := library.ScanOptions{}

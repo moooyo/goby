@@ -151,6 +151,7 @@ func (s *Server) deleteLibrary(w http.ResponseWriter, r *http.Request) {
 		s.libraryError(w, r, err)
 		return
 	}
+	s.originals.recheckAll()
 	s.log.Info("library removed", "actor_id", principal.User.ID, "library_id", id)
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -291,6 +292,7 @@ func (s *Server) embyDeleteLibrary(w http.ResponseWriter, r *http.Request) {
 		s.libraryError(w, r, err)
 		return
 	}
+	s.originals.recheckAll()
 	w.WriteHeader(http.StatusOK)
 }
 

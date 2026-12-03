@@ -21,6 +21,7 @@ func (s *Server) cancelPlaybackCredential(authID string) {
 		return
 	}
 	s.cancelMediaPolicy(authID, "")
+	s.originals.retireSession(authID)
 	s.cancelDynamicStreams(authID, "")
 	s.hls.cancelCredential(authID)
 }

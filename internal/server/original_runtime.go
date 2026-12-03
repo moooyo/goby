@@ -33,13 +33,19 @@ type originalStreamRuntime struct {
 }
 
 type originalSourceLease struct {
+	owner            originalStreamOwner
+	sessionID        string
 	itemID, sourceID string
 	cancel           context.CancelFunc
+	recheck          chan struct{}
 	done             chan struct{}
 	resource         originalResourceRecord
 }
 
-const maxOriginalOwnerStreams = 8
+const (
+	maxOriginalOwnerStreams       = 8
+	originalGuardFallbackInterval = 30 * time.Second
+)
 
 type originalStreamOwner struct {
 	application bool
@@ -69,32 +75,46 @@ func (runtime *originalStreamRuntime) enter(principal identity.Principal) (conte
 // Source registration precedes the final catalog check. A publication either
 // cancels this lease or is observed by that check before any response headers.
 func (runtime *originalStreamRuntime) enterSource(principal identity.Principal, itemID, sourceID string) (context.Context, func(), error) {
+	lifetime, _, leave, err := runtime.enterSourceWatched(principal, itemID, sourceID)
+	return lifetime, leave, err
+}
+
+func (runtime *originalStreamRuntime) enterSourceWatched(principal identity.Principal, itemID, sourceID string) (context.Context, <-chan struct{}, func(), error) {
 	if runtime == nil {
-		return nil, nil, context.Canceled
+		return nil, nil, nil, context.Canceled
 	}
 	runtime.mu.Lock()
 	defer runtime.mu.Unlock()
 	if runtime.closing {
-		return nil, nil, context.Canceled
+		return nil, nil, nil, context.Canceled
 	}
 	owner := originalStreamOwner{id: principal.User.ID}
 	if principal.IsApplicationKey() {
 		owner.application, owner.id = true, principal.SessionID
 	}
 	if owner.id == "" {
-		return nil, nil, identity.ErrUnauthorized
+		return nil, nil, nil, identity.ErrUnauthorized
 	}
 	if runtime.owners[owner] >= maxOriginalOwnerStreams {
-		return nil, nil, library.ErrBusy
+		return nil, nil, nil, library.ErrBusy
 	}
 	record, err := runtime.nextResourceLease(itemID, sourceID)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	runtime.owners[owner]++
 	runtime.requests.Add(1)
 	lifetime, cancel := context.WithCancel(runtime.ctx)
-	lease := &originalSourceLease{itemID: itemID, sourceID: sourceID, cancel: cancel, done: make(chan struct{}), resource: record}
+	lease := &originalSourceLease{
+		owner:     owner,
+		sessionID: principal.SessionID,
+		itemID:    itemID,
+		sourceID:  sourceID,
+		cancel:    cancel,
+		recheck:   make(chan struct{}, 1),
+		done:      make(chan struct{}),
+		resource:  record,
+	}
 	if runtime.sources == nil {
 		runtime.sources = make(map[*originalSourceLease]struct{})
 	}
@@ -118,7 +138,7 @@ func (runtime *originalStreamRuntime) enterSource(principal identity.Principal, 
 			runtime.requests.Done()
 		})
 	}
-	return lifetime, leave, nil
+	return lifetime, lease.recheck, leave, nil
 }
 
 func (runtime *originalStreamRuntime) retireSource(itemID, sourceID string) []<-chan struct{} {
@@ -135,6 +155,49 @@ func (runtime *originalStreamRuntime) retireSource(itemID, sourceID string) []<-
 		}
 	}
 	return pending
+}
+
+func (runtime *originalStreamRuntime) retireSession(sessionID string) {
+	if runtime == nil || sessionID == "" {
+		return
+	}
+	runtime.mu.Lock()
+	defer runtime.mu.Unlock()
+	for lease := range runtime.sources {
+		if lease.sessionID == sessionID {
+			lease.cancel()
+		}
+	}
+}
+
+func (runtime *originalStreamRuntime) recheckUser(userID string) {
+	if runtime == nil || userID == "" {
+		return
+	}
+	runtime.mu.Lock()
+	defer runtime.mu.Unlock()
+	for lease := range runtime.sources {
+		if !lease.owner.application && lease.owner.id == userID {
+			select {
+			case lease.recheck <- struct{}{}:
+			default:
+			}
+		}
+	}
+}
+
+func (runtime *originalStreamRuntime) recheckAll() {
+	if runtime == nil {
+		return
+	}
+	runtime.mu.Lock()
+	defer runtime.mu.Unlock()
+	for lease := range runtime.sources {
+		select {
+		case lease.recheck <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (runtime *originalStreamRuntime) stop() {
@@ -168,11 +231,10 @@ func (s *Server) authorizeOriginalPolicy(ctx context.Context, principal identity
 		fresh.SessionID != principal.SessionID || fresh.Client.DeviceID != principal.Client.DeviceID {
 		return fresh, library.ErrNotFound
 	}
-	verified, current, err := s.library.RevalidateMediaSourceFor(ctx, librarySubject(fresh, fresh.User.ID), source.Item.ID, source.SourceID, false)
+	current, err := s.library.VerifyMediaSourceFor(ctx, librarySubject(fresh, fresh.User.ID), source.Item.ID, source.SourceID, false, source)
 	if err != nil {
 		return fresh, err
 	}
-	_ = verified.Close()
 	if current.ETag != source.ETag {
 		return fresh, library.ErrSourceChanged
 	}
@@ -183,13 +245,16 @@ func (s *Server) authorizeOriginalPolicy(ctx context.Context, principal identity
 }
 
 // guardOriginalMedia rechecks access before headers and during long responses.
-// Permanent revocation closes the source and interrupts a blocked HTTP write;
-// transient database or storage observations do not erase an existing grant.
-// Its known credential expiry remains a hard bound during those observations.
-// Cleanup joins the watcher before the connection can serve another request.
+// Revocations, policy mutations, and library changes wake or cancel watchers
+// immediately via events, backed by a long fallback ticker for out-of-band
+// catalog/filesystem drift. Permanent revocation closes the source and
+// interrupts a blocked HTTP write; transient database or storage observations
+// do not erase an existing grant. Its known credential expiry remains a hard
+// bound during those observations. Cleanup joins the watcher before the
+// connection can serve another request.
 func (s *Server) guardOriginalMedia(w http.ResponseWriter, r *http.Request, file *os.File, source library.MediaFile) (context.Context, func(), error) {
 	principal := r.Context().Value(principalKey).(identity.Principal)
-	lifetime, leave, err := s.originals.enterSource(principal, source.Item.ID, source.SourceID)
+	lifetime, recheck, leave, err := s.originals.enterSourceWatched(principal, source.Item.ID, source.SourceID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -247,11 +312,26 @@ func (s *Server) guardOriginalMedia(w http.ResponseWriter, r *http.Request, file
 	finished, watched := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(watched)
-		ticker := time.NewTicker(5 * time.Second)
+		ticker := time.NewTicker(originalGuardFallbackInterval)
 		defer ticker.Stop()
 		abort := func() {
 			cancel()
 			_ = file.Close()
+		}
+		revalidate := func() bool {
+			check, stopCheck := context.WithTimeout(work, 750*time.Millisecond)
+			fresh, err := s.authorizeOriginalPolicy(check, principal, source)
+			tightenExpiry(fresh)
+			if err == nil {
+				err = s.checkMediaPolicy(fresh, scope)
+			}
+			stopCheck()
+			if permanentHLSError(err) {
+				s.releaseMediaPolicy(scope)
+				abort()
+				return false
+			}
+			return true
 		}
 		for {
 			select {
@@ -260,17 +340,13 @@ func (s *Server) guardOriginalMedia(w http.ResponseWriter, r *http.Request, file
 			case <-work.Done():
 				abort()
 				return
-			case <-ticker.C:
-				check, stopCheck := context.WithTimeout(work, 750*time.Millisecond)
-				fresh, err := s.authorizeOriginalPolicy(check, principal, source)
-				tightenExpiry(fresh)
-				if err == nil {
-					err = s.checkMediaPolicy(fresh, scope)
+			case <-recheck:
+				if !revalidate() {
+					return
 				}
-				stopCheck()
-				if permanentHLSError(err) {
-					s.releaseMediaPolicy(scope)
-					abort()
+				ticker.Reset(originalGuardFallbackInterval)
+			case <-ticker.C:
+				if !revalidate() {
 					return
 				}
 			}

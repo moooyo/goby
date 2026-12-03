@@ -193,6 +193,7 @@ func (s *Server) applyEmbyLibraryEdit(w http.ResponseWriter, r *http.Request, id
 		s.libraryError(w, r, err)
 		return
 	}
+	s.originals.recheckAll()
 	if refresh {
 		scanOptions := library.ScanOptions{}
 		if len(value.AddedRootScanPaths) > 0 {

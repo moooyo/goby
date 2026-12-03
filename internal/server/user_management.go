@@ -533,6 +533,7 @@ func (s *Server) updateEmbyUserPolicy(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) finishEmbyUserMutation(w http.ResponseWriter, r *http.Request, actor identity.Principal, action string, result identity.ManagedUserMutation) {
 	s.retireManagedUserSessions(result.RevokedSessionIDs)
+	s.originals.recheckUser(result.User.User.ID)
 	if action == "reset_user_password" || !result.User.User.IsAdministrator || result.User.User.IsDisabled {
 		s.mediaDiagnostics.cancelActor(result.User.User.ID, "")
 	}

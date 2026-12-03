@@ -30,6 +30,63 @@ func (s *Store) RevalidateBackgroundMediaSourceFor(ctx context.Context, subject 
 	return s.revalidateMediaSourceFor(ctx, subject, itemID, sourceID, false, true)
 }
 
+// VerifyMediaSourceFor revalidates subject access, catalog metadata, and
+// physical file identity on disk via warm-root Lstat without opening a new
+// source descriptor, spawning a handoff worker, or running a duplicate
+// post-open catalog query. Falls back to RevalidateMediaSourceFor on cold roots.
+func (s *Store) VerifyMediaSourceFor(ctx context.Context, subject Subject, itemID, sourceID string, includeSubtitles bool, hinted MediaFile) (MediaFile, error) {
+	if strings.TrimSpace(itemID) == "" || strings.ContainsRune(itemID, '\x00') || strings.ContainsRune(sourceID, '\x00') {
+		return MediaFile{}, ErrInvalidInput
+	}
+	if s == nil || s.pool == nil || s.closing.Load() {
+		return MediaFile{}, ErrUnavailable
+	}
+	worker, finish, err := s.beginMediaSourceLifetime(ctx)
+	if err != nil {
+		return MediaFile{}, err
+	}
+	defer finish()
+	var root mediaSourceRootKey
+	var domain string
+	classified := false
+	if proof := hinted.primaryReadProof; proof != nil && proof.store == s {
+		if r, d, laneErr := s.mediaSourceRootLane(proof.hint); laneErr == nil {
+			root, domain, classified = r, d, true
+		}
+	}
+	if !classified {
+		hint, err := s.prepareMediaSourceRoot(worker, false, func(ctx context.Context) (mediaSourceRootHint, error) { return s.readMediaSourceRootHint(ctx, itemID) })
+		if err != nil {
+			return MediaFile{}, err
+		}
+		root, domain, err = s.mediaSourceRootLane(hint)
+		if err != nil {
+			return MediaFile{}, err
+		}
+	}
+	worker = mediaSourceAuthorizationContext(worker, root, domain, false)
+	snapshot, err := s.readMediaRevalidationFor(worker, subject, itemID, sourceID, includeSubtitles)
+	if err != nil {
+		return MediaFile{}, err
+	}
+	warm, err := s.borrowWarmMediaSourceRoot(snapshot.root)
+	if err != nil {
+		return MediaFile{}, err
+	}
+	if warm == nil {
+		file, current, err := s.RevalidateMediaSourceFor(ctx, subject, itemID, sourceID, includeSubtitles)
+		if err != nil {
+			return MediaFile{}, err
+		}
+		_ = file.Close()
+		return current, nil
+	}
+	if err := warm.verifyMediaSourceAndRelease(worker, snapshot); err != nil {
+		return MediaFile{}, err
+	}
+	return snapshot.mediaFile, nil
+}
+
 func (s *Store) revalidateMediaSourceFor(ctx context.Context, subject Subject, itemID, sourceID string, includeSubtitles, background bool) (*os.File, MediaFile, error) {
 	if strings.TrimSpace(itemID) == "" || strings.ContainsRune(itemID, '\x00') || strings.ContainsRune(sourceID, '\x00') {
 		return nil, MediaFile{}, ErrInvalidInput
