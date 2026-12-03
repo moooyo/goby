@@ -23,6 +23,9 @@ func TestLocalNFOExecutionGetsASlotWhileArtworkIsStillRunning(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(collection.path, "Fixture.nfo"), []byte(`<movie><title>Accepted</title><mpaa>PG</mpaa></movie>`), 0o600); err != nil {
 					t.Fatal(err)
 				}
+				if err := os.WriteFile(filepath.Join(collection.path, "poster.jpg"), []byte("poster"), 0o600); err != nil {
+					t.Fatal(err)
+				}
 				scan, err := f.catalog.StartScan(f.ctx, collection.id)
 				if err != nil {
 					t.Fatal(err)

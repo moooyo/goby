@@ -399,6 +399,9 @@ func TestManagerWaitsForLocalBackdropLockWithoutBlockingAnotherLibrary(t *testin
 	if err := os.WriteFile(filepath.Join(directory, "Show.S01E01.mp4"), []byte("held series"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(f.root, "TV", "Series", "poster.jpg"), []byte("series poster"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	tv, err := f.catalog.CreateLibrary(f.ctx, "Held series", "tvshows", []string{filepath.Join(f.root, "TV")})
 	if err != nil {
 		t.Fatal(err)

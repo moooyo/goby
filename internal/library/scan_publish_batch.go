@@ -325,7 +325,7 @@ func (state *scanState) prepareBatchMediaItem(entry readyProbeWork) (*preparedBa
 						knownNoDiskSubtitles = true
 					}
 				}
-				if scanIngestMusicOrMixedLibrary(state.library) && dirLease != nil && dirLease.walkImages != nil && sameSubtitleDirectoryInfo(dirLease.walkImages.info, dirStat) {
+				if EffectiveLibraryOptions(state.library).EnableLocalImages && dirLease != nil && dirLease.walkImages != nil && sameSubtitleDirectoryInfo(dirLease.walkImages.info, dirStat) {
 					if state.imageDirectories == nil {
 						state.imageDirectories = make(map[string]*imageDirectoryIndex)
 					}
@@ -394,7 +394,7 @@ func (state *scanState) prepareBatchMediaItem(entry readyProbeWork) (*preparedBa
 			}
 		}
 	}
-	if knownNoDiskImages && !deferEmbeddedArtwork && scanIngestMusicOrMixedLibrary(state.library) {
+	if knownNoDiskImages && !deferEmbeddedArtwork {
 		deferred.images = false
 	}
 	return &preparedBatchMedia{
@@ -594,25 +594,24 @@ func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (com
 			return false, false, err
 		}
 	}
-	// Run the final storage and NFO proof for every item in the batch before commit.
-	// Any source/NFO/admission failure rolls back the entire batch cleanly and falls
-	// back to individual publication so healthy siblings remain isolated.
-	for _, item := range items {
-		if err := state.task.ctx.Err(); err != nil {
-			return false, false, err
+	// Run the final storage and NFO proof across the batch with shared root
+	// topology revalidation before commit. Any source/NFO/admission failure rolls
+	// back the entire batch cleanly and falls back to individual publication so
+	// healthy siblings remain isolated.
+	if err := state.task.ctx.Err(); err != nil {
+		return false, false, err
+	}
+	if state.store.closing.Load() {
+		return false, false, ErrUnavailable
+	}
+	if err := state.revalidateBatchProbeStorageWithNFO(tx, items); err != nil {
+		if state.task.ctx.Err() != nil {
+			return false, false, state.task.ctx.Err()
 		}
 		if state.store.closing.Load() {
 			return false, false, ErrUnavailable
 		}
-		if err := state.revalidateScanProbeStorageWithNFO(tx, item.path, item.ready.work.input, item.nfoProof); err != nil {
-			if state.task.ctx.Err() != nil {
-				return false, false, state.task.ctx.Err()
-			}
-			if state.store.closing.Load() {
-				return false, false, ErrUnavailable
-			}
-			return false, false, errScanBatchFallback
-		}
+		return false, false, errScanBatchFallback
 	}
 	if err := state.task.ctx.Err(); err != nil {
 		return false, false, err

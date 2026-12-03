@@ -527,7 +527,7 @@ func (state *scanState) walkWithParent(relative string, current hierarchy, depth
 		walkSubtitles = newSubtitleDirectoryIndex(entries, state.library.CollectionType, info)
 	}
 	var walkImages *imageDirectoryIndex
-	if scanIngestMusicOrMixedLibrary(state.library) || !state.emptyAtStart {
+	if EffectiveLibraryOptions(state.library).EnableLocalImages || !state.emptyAtStart {
 		walkImages = newImageDirectoryIndexFromEntries(entries, info)
 	}
 	// Keep the raw listing in reconciliation evidence. Exclusion is a scan
@@ -969,7 +969,7 @@ func (state *scanState) publishScannedMediaAttempt(path, kind string, current hi
 						knownNoDiskSubtitles = true
 					}
 				}
-				if scanIngestMusicOrMixedLibrary(state.library) && dirLease != nil && dirLease.walkImages != nil && sameSubtitleDirectoryInfo(dirLease.walkImages.info, dirStat) {
+				if EffectiveLibraryOptions(state.library).EnableLocalImages && dirLease != nil && dirLease.walkImages != nil && sameSubtitleDirectoryInfo(dirLease.walkImages.info, dirStat) {
 					if state.imageDirectories == nil {
 						state.imageDirectories = make(map[string]*imageDirectoryIndex)
 					}
@@ -1328,7 +1328,7 @@ func (state *scanState) publishScannedMediaAttempt(path, kind string, current hi
 			}
 		}
 	}
-	if freshInsert && knownNoDiskImages && !deferEmbeddedArtwork && scanIngestMusicOrMixedLibrary(state.library) {
+	if freshInsert && knownNoDiskImages && !deferEmbeddedArtwork {
 		deferred.images = false
 	}
 	if freshInsert {
@@ -1582,7 +1582,7 @@ func (state *scanState) folderAttempt(relative, path, name, itemType, parentID s
 		return "", err
 	}
 	var knownNoDiskFolderImages bool
-	if scanIngestMusicOrMixedLibrary(state.library) && source != nil && source.observedInfo != nil &&
+	if EffectiveLibraryOptions(state.library).EnableLocalImages && source != nil && source.observedInfo != nil &&
 		metadataPath != "" && !strings.HasPrefix(relative, "//") && state.activeDirs != nil {
 		dirKey := filepath.Clean(metadataPath)
 		if lease := state.activeDirs[dirKey]; lease != nil && lease.walkImages != nil &&

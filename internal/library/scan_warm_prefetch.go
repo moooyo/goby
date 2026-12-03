@@ -65,7 +65,7 @@ type prefetchedFile struct {
 	audioDurationExact       bool
 	audioDurationReason      string
 	hasVideoSeekIndexes      bool
-	hasVideoSeekQueued       bool
+	hasVideoSeekSettled      bool
 	hasAttachedPicture       bool
 	hasDolbyVision           bool
 	hasEmbeddedArtRow        bool
@@ -78,6 +78,7 @@ type prefetchedFile struct {
 	hasLocalImages           bool
 	pendingNFO               bool
 	pendingImages            bool
+	hasOnlineSettled         bool
 	hasActiveSubtitles       bool
 	hasActiveBitmapSubtitles bool
 }
@@ -94,13 +95,13 @@ func (state *scanState) prefetchDirectoryCatalog(parentID string, hasSubdirs, ha
 	if hasSubdirs {
 		rows, err := state.store.pool.Query(state.task.ctx, `SELECT i.id, i.relative_path, i.type, i.path, i.index_number,
 			i.local_metadata_hash, i.local_metadata_path, i.local_metadata IS NOT NULL,
-			COALESCE(ms.automatic->>'Name', i.name),
-			COALESCE(ms.automatic->>'SortName', i.sort_name),
-			COALESCE(ms.automatic->>'Overview', i.overview),
+			COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'Name', i.name),
+			COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'SortName', i.sort_name),
+			COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'Overview', i.overview),
 			COALESCE(ms.automatic_sort_name_explicit, false),
 			CASE WHEN COALESCE(ms.automatic_sort_name_explicit, false)
-				THEN COALESCE(ms.automatic->>'SortName', i.sort_name)
-				ELSE (SELECT goby_generated_sort_name(COALESCE(ms.automatic->>'Name', i.name), sort_remove_words, false)
+				THEN COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'SortName', i.sort_name)
+				ELSE (SELECT goby_generated_sort_name(COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'Name', i.name), sort_remove_words, false)
 					FROM managed_settings WHERE id = 1) END,
 			EXISTS(SELECT 1 FROM item_images im WHERE im.item_id = i.id),
 			EXISTS(SELECT 1 FROM local_metadata_ingest q WHERE q.item_id = i.id AND q.import_nfo),
@@ -111,27 +112,24 @@ func (state *scanState) prefetchDirectoryCatalog(parentID string, hasSubdirs, ha
 			LEFT JOIN item_metadata_state ms ON ms.item_id = i.id
 			WHERE i.root_id = $1 AND i.parent_id = $2 AND i.is_folder AND i.relative_path NOT LIKE '//%'
 			AND `+database.OrdinaryItemRoleSQL("i")+`
-			LIMIT $3`, state.root.id, parentID, maxWarmPrefetchEntries+1)
+			ORDER BY i.relative_path
+			LIMIT $3`, state.root.id, parentID, maxWarmPrefetchEntries)
 		if err == nil {
 			m := make(map[string]prefetchedFolder)
-			overflow := false
+			scanFailed := false
 			for rows.Next() {
-				if len(m) >= maxWarmPrefetchEntries {
-					overflow = true
-					break
-				}
 				var f prefetchedFolder
 				if scanErr := rows.Scan(&f.id, &f.relativePath, &f.itemType, &f.path, &f.indexNumber,
 					&f.localHash, &f.localPath, &f.hasLocalNFO,
 					&f.autoName, &f.autoSortName, &f.autoOverview, &f.sortExplicit, &f.expectedSortName,
 					&f.hasLocalImages, &f.pendingNFO, &f.pendingImages, &f.hasActiveThemes, &f.hasActiveExtras); scanErr != nil {
-					overflow = true
+					scanFailed = true
 					break
 				}
 				m[f.relativePath] = f
 			}
 			rows.Close()
-			if !overflow && rows.Err() == nil && len(m) > 0 {
+			if !scanFailed && rows.Err() == nil && len(m) > 0 {
 				folders = m
 			}
 		}
@@ -155,7 +153,10 @@ func (state *scanState) prefetchDirectoryCatalog(parentID string, hasSubdirs, ha
 			COALESCE((i.media->>'AudioDurationExact')::boolean, false),
 			COALESCE(i.media->>'AudioDurationReason', ''),
 			COALESCE(i.media->'VideoSeekIndexes', 'null'::jsonb) NOT IN ('null'::jsonb, '[]'::jsonb),
-			EXISTS(SELECT 1 FROM video_seek_ingest vs WHERE vs.item_id = i.id AND vs.index_version = $4),
+			EXISTS(SELECT 1 FROM video_seek_ingest vs WHERE vs.item_id = i.id
+				AND vs.index_version = $4
+				AND vs.indexes IS NOT NULL
+				AND vs.source_revision = `+MediaOperationSourceRevisionSQL+`),
 			CASE WHEN jsonb_typeof(i.media->'Streams') = 'array' THEN
 				EXISTS(SELECT 1 FROM jsonb_array_elements(i.media->'Streams') s
 					WHERE s->>'CodecType' = 'video' AND s->'IsAttachedPicture' = 'true'::jsonb)
@@ -172,49 +173,51 @@ func (state *scanState) prefetchDirectoryCatalog(parentID string, hasSubdirs, ha
 				AND e.probe_version = COALESCE((i.media->>'ProbeVersion')::integer, 0)
 				AND e.status IN ('ready', 'none')
 				AND e.source_revision = `+embeddedArtworkSourceRevisionSQL+`),
-			COALESCE(ms.automatic->>'Name', i.name),
-			COALESCE(ms.automatic->>'SortName', i.sort_name),
-			COALESCE(ms.automatic->>'Overview', i.overview),
+			COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'Name', i.name),
+			COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'SortName', i.sort_name),
+			COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'Overview', i.overview),
 			COALESCE(ms.automatic_sort_name_explicit, false),
 			CASE WHEN COALESCE(ms.automatic_sort_name_explicit, false)
-				THEN COALESCE(ms.automatic->>'SortName', i.sort_name)
-				ELSE (SELECT goby_generated_sort_name(COALESCE(ms.automatic->>'Name', i.name), sort_remove_words, false)
+				THEN COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'SortName', i.sort_name)
+				ELSE (SELECT goby_generated_sort_name(COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'Name', i.name), sort_remove_words, false)
 					FROM managed_settings WHERE id = 1) END,
 			EXISTS(SELECT 1 FROM item_images im WHERE im.item_id = i.id),
 			CASE WHEN i.type IN ('Episode','Movie') THEN EXISTS(SELECT 1 FROM local_metadata_ingest q WHERE q.item_id = i.id AND q.import_nfo) ELSE false END,
 			EXISTS(SELECT 1 FROM local_metadata_ingest q WHERE q.item_id = i.id AND q.import_images),
+			CASE WHEN i.type IN ('Episode','Movie') THEN
+				ms.online_type = i.type
+				AND EXISTS(SELECT 1 FROM item_provider_sources p WHERE p.item_id = i.id AND p.provider = 'tmdb')
+				AND NOT EXISTS(SELECT 1 FROM local_metadata_ingest q WHERE q.item_id = i.id AND q.enrich_online)
+			ELSE true END,
 			EXISTS(SELECT 1 FROM item_subtitles sub WHERE sub.item_id = i.id AND sub.active),
 			EXISTS(SELECT 1 FROM item_bitmap_subtitles bsub WHERE bsub.item_id = i.id AND bsub.active)
 			FROM items i
 			LEFT JOIN item_metadata_state ms ON ms.item_id = i.id
 			WHERE i.root_id = $1 AND i.parent_id = $2 AND NOT i.is_folder
 			AND `+database.OrdinaryItemRoleSQL("i")+`
-			LIMIT $3`, state.root.id, parentID, maxWarmPrefetchEntries+1, media.VideoSeekIndexVersion, media.EmbeddedArtworkVersion)
+			ORDER BY i.relative_path
+			LIMIT $3`, state.root.id, parentID, maxWarmPrefetchEntries, media.VideoSeekIndexVersion, media.EmbeddedArtworkVersion)
 		if err == nil {
 			m := make(map[string]prefetchedFile)
-			overflow := false
+			scanFailed := false
 			for rows.Next() {
-				if len(m) >= maxWarmPrefetchEntries {
-					overflow = true
-					break
-				}
 				var f prefetchedFile
 				if scanErr := rows.Scan(&f.id, &f.relativePath, &f.identity, &f.size, &f.modified,
 					&f.path, &f.itemType, &f.indexNumber, &f.parentIndexNumber,
 					&f.localHash, &f.localPath, &f.hasLocalNFO,
 					&f.probeVersion, &f.fileChangeTimeNs, &f.musicMetadataVersion,
 					&f.embeddedTitle, &f.embeddedTrack, &f.embeddedDisc,
-					&f.audioDurationExact, &f.audioDurationReason, &f.hasVideoSeekIndexes, &f.hasVideoSeekQueued,
+					&f.audioDurationExact, &f.audioDurationReason, &f.hasVideoSeekIndexes, &f.hasVideoSeekSettled,
 					&f.hasAttachedPicture, &f.hasDolbyVision, &f.hasEmbeddedArtRow, &f.hasCachedEmbeddedArt,
 					&f.autoName, &f.autoSortName, &f.autoOverview, &f.sortExplicit, &f.expectedSortName,
-					&f.hasLocalImages, &f.pendingNFO, &f.pendingImages, &f.hasActiveSubtitles, &f.hasActiveBitmapSubtitles); scanErr != nil {
-					overflow = true
+					&f.hasLocalImages, &f.pendingNFO, &f.pendingImages, &f.hasOnlineSettled, &f.hasActiveSubtitles, &f.hasActiveBitmapSubtitles); scanErr != nil {
+					scanFailed = true
 					break
 				}
 				m[f.relativePath] = f
 			}
 			rows.Close()
-			if !overflow && rows.Err() == nil && len(m) > 0 {
+			if !scanFailed && rows.Err() == nil && len(m) > 0 {
 				files = m
 			}
 		}
@@ -366,11 +369,16 @@ func (state *scanState) tryUnchangedFolderFastPath(relative, metadataPath, path,
 // fingerprint proves an incoming regular file is unchanged without running
 // findStoredFileForRole or unmarshaling media/metadata JSON blobs.
 func (state *scanState) matchWarmPrefetchedFile(path, kind string, current hierarchy, info os.FileInfo) (storedFile, *prefetchedFile, bool) {
-	if state.emptyAtStart || state.task.job.ForceProbe || state.recheckLocalMetadata || state.store.enrichOnlineMetadata {
+	if state.emptyAtStart || state.task.job.ForceProbe || state.recheckLocalMetadata {
 		return storedFile{}, nil, false
 	}
 	fp, ok := state.lookupPrefetchedFile(path)
 	if !ok {
+		return storedFile{}, nil, false
+	}
+	// Online enrichment only applies to unsettled video items in video-capable
+	// libraries. Audio tracks and already-enriched video items retain the warm fast path.
+	if state.store.enrichOnlineMetadata && kind != "audio" && scanIngestVideoLibrary(state.library) && !fp.hasOnlineSettled {
 		return storedFile{}, nil, false
 	}
 	relative := filepath.ToSlash(path)
@@ -456,7 +464,7 @@ func (state *scanState) matchWarmPrefetchedFile(path, kind string, current hiera
 		}
 	}
 	if state.store.deferVideoSeek && scanIngestVideoLibrary(state.library) &&
-		(itemType == "Movie" || itemType == "Episode") && !fp.hasVideoSeekIndexes && !fp.hasVideoSeekQueued {
+		(itemType == "Movie" || itemType == "Episode") && !fp.hasVideoSeekIndexes && !fp.hasVideoSeekSettled {
 		return storedFile{}, nil, false
 	}
 	fullPath := filepath.Join(state.root.path, path)
@@ -616,11 +624,14 @@ func (state *scanState) publishWarmPrefetchedFile(path, kind string, current hie
 	_, extractorEnabled := state.store.prober.(embeddedArtworkExtractor)
 	needsDeferredEmbeddedArt := itemType == "Audio" && fp.hasAttachedPicture && !fp.hasCachedEmbeddedArt &&
 		extractorEnabled && options.EnableLocalImages && options.EnableEmbeddedArtwork
+	if deferred.online && fp.hasOnlineSettled {
+		deferred.online = false
+	}
 	if deferred.images && !fp.pendingImages && !fp.hasLocalImages && knownNoDiskImages && !needsDeferredEmbeddedArt {
 		deferred.images = false
 	}
 	seek := state.store.deferVideoSeek && scanIngestVideoLibrary(state.library) &&
-		(itemType == "Movie" || itemType == "Episode") && !fp.hasVideoSeekIndexes
+		(itemType == "Movie" || itemType == "Episode") && !fp.hasVideoSeekIndexes && !fp.hasVideoSeekSettled
 	audioTiming := itemType == "Audio" && state.store.deferAudioTiming &&
 		!fp.audioDurationExact && fp.audioDurationReason == "deferred"
 	// If disk or catalog has active subtitles, fall back to full path which holds
@@ -628,7 +639,9 @@ func (state *scanState) publishWarmPrefetchedFile(path, kind string, current hie
 	if !knownNoDiskSubtitles || fp.hasActiveSubtitles || fp.hasActiveBitmapSubtitles {
 		return false, nil
 	}
-	if nfoKind == "" {
+	// When no deferred work needs to be queued and NFO absence is already proven
+	// with no pending NFO row to clear, skip the owned write session completely.
+	if nfoKind == "" || (provedAbsentNFO && !fp.pendingNFO && !deferred.needed() && !seek && !audioTiming) {
 		nfoProof = nil
 	}
 	if deferred.needed() || nfoProof != nil || seek || audioTiming {
@@ -659,12 +672,6 @@ func (state *scanState) publishWarmPrefetchedFile(path, kind string, current hie
 	state.recordThemePrimary(path, fp.id, itemType)
 	if err := state.recordScanSeen(fp.id); err != nil {
 		return true, err
-	}
-	if state.task.job.TaskChildID != "" {
-		if err := state.store.checkCachedTaskScanProgress(state.task); err != nil {
-			return true, err
-		}
-		return true, nil
 	}
 	return true, state.store.maybePersistProgress(state.task)
 }

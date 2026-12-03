@@ -814,6 +814,92 @@ func (state *scanState) revalidateScanProbeStorageWithNFO(tx pgx.Tx, path string
 	return nil
 }
 
+// revalidateBatchProbeStorageWithNFO shares root topology revalidation across a
+// same-root batch inside the owned publication transaction while preserving
+// every item's individual file descriptor, named-path, and NFO proof checks.
+func (state *scanState) revalidateBatchProbeStorageWithNFO(tx pgx.Tx, items []*preparedBatchMedia) error {
+	if len(items) == 0 {
+		return nil
+	}
+	if len(items) == 1 {
+		return state.revalidateScanProbeStorageWithNFO(tx, items[0].path, items[0].ready.work.input, items[0].nfoProof)
+	}
+	owned, ok := tx.(*ownedTx)
+	if !ok || owned.ctx == nil {
+		return ErrUnavailable
+	}
+	deadline, ok := owned.ctx.Deadline()
+	if !ok {
+		return ErrUnavailable
+	}
+	firstInput := items[0].ready.work.input
+	if firstInput == nil || firstInput.authority == nil || firstInput.authority.capture == nil {
+		return ErrRootBindingConflict
+	}
+	if firstInput.primary == nil || firstInput.primary.publicationIO == nil {
+		return scanReadFailure(ErrUnavailable)
+	}
+	capture := firstInput.authority.capture
+	rootID := firstInput.authority.root.id
+	lifetimes := make([]*storageObservationLifetime, 0, len(items)+1)
+	lifetimes = append(lifetimes, &capture.observation)
+	type batchCheck struct {
+		path     string
+		file     *os.File
+		expected os.FileInfo
+		proof    *scannedNFOProof
+	}
+	checks := make([]batchCheck, 0, len(items))
+	hasNFO := false
+	for _, item := range items {
+		in := item.ready.work.input
+		if in == nil || in.authority == nil || in.authority.capture != capture || in.authority.root.id != rootID {
+			return ErrRootBindingConflict
+		}
+		if in.primary == nil || in.primary.publicationIO == nil {
+			return scanReadFailure(ErrUnavailable)
+		}
+		lifetimes = append(lifetimes, &in.authority.observation)
+		if item.nfoProof != nil && len(item.nfoProof.nfo.entries) > 0 {
+			hasNFO = true
+		}
+		checks = append(checks, batchCheck{
+			path:     item.path,
+			file:     in.file,
+			expected: in.info,
+			proof:    item.nfoProof,
+		})
+	}
+	ctx, cancel := context.WithDeadline(state.task.ctx, deadline.Add(-scanReconciliationRollbackSpace))
+	defer cancel()
+	root := state.opened
+	err := firstInput.primary.publicationIO.RunImmediate(ctx, rootID, primaryio.Background, func(work context.Context) error {
+		return runStorageObservation(work, lifetimes, func(observation context.Context) error {
+			if err := capture.Revalidate(observation); err != nil {
+				return err
+			}
+			for _, c := range checks {
+				if c.proof != nil && len(c.proof.nfo.entries) > 0 {
+					if err := c.proof.verify(observation, root); err != nil {
+						return err
+					}
+				}
+				if err := checkScanProbeFileAt(observation, root, c.file, c.expected, c.path); err != nil {
+					return err
+				}
+			}
+			if hasNFO {
+				return capture.Revalidate(observation)
+			}
+			return nil
+		})
+	})
+	if err != nil {
+		return fmt.Errorf("revalidate cold probe batch storage: %w", err)
+	}
+	return nil
+}
+
 // An automatic source projection separates editable display columns from the
 // captured source facts. Publishing still reads current overrides and locks;
 // concurrent edits must not discard the independently completed probe.
