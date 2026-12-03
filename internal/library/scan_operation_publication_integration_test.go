@@ -50,7 +50,7 @@ func scanOperationPublicationFixtureAt(t *testing.T, prober Prober, collectionTy
 	}
 	t.Cleanup(func() { _ = opened.Close() })
 	state := &scanState{store: store, task: task, library: library, root: root, opened: opened,
-		directoryIdentities: make(map[string]os.FileInfo)}
+		scanWalkContext: scanWalkContext{directoryIdentities: make(map[string]os.FileInfo)}}
 	for _, directory := range []string{".", "Show"} {
 		info, err := opened.Lstat(directory)
 		if err != nil {

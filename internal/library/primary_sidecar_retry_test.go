@@ -96,7 +96,7 @@ func TestSidecarAdmissionRetriesWrappedCapacityWithoutRetryingUnknownRetirement(
 }
 
 func TestSidecarSourceChangeWarningDoesNotHideUnknownRetirement(t *testing.T) {
-	state := &scanState{warnings: 3}
+	state := &scanState{scanPublicationContext: scanPublicationContext{warnings: 3}}
 	err := state.retrySidecarScan(func() error {
 		return fmt.Errorf("%w: final sidecar proof: %w", ErrUnavailable, ErrSourceChanged)
 	})

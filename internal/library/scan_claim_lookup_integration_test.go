@@ -65,7 +65,7 @@ func scanClaimLookupState(t *testing.T, ctx context.Context, store *Store, libra
 		}
 	})
 	return &scanState{store: store, task: &scanTask{ctx: ctx}, library: library, root: root, opened: opened,
-		themes: &themeScan{claimed: make(map[string]string)}}
+		scanAuxiliaryContext: scanAuxiliaryContext{themes: &themeScan{claimed: make(map[string]string)}}}
 }
 
 func scanClaimLookupAuthorize(t *testing.T, state *scanState) {

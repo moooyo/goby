@@ -195,7 +195,8 @@ func scanFolderSourcePrepare(t *testing.T) *scanFolderSourceFixture {
 		t.Fatal(err)
 	}
 	state := &scanState{store: store, task: task, library: library, root: root, opened: opened, sourceRoot: sourceRoot,
-		reconciliationPass: pass, walkRow: capture.row, directoryIdentities: map[string]os.FileInfo{"Show": show}}
+		scanPublicationContext: scanPublicationContext{reconciliationPass: pass},
+		scanWalkContext:        scanWalkContext{walkRow: capture.row, directoryIdentities: map[string]os.FileInfo{"Show": show}}}
 	scanProgressBatchHoldWindow(task)
 	id, err := state.folder("Show", filepath.Join(root.path, "Show"), "Show", "Series", library.ID, 0)
 	if err != nil || id == "" {

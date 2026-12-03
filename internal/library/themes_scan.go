@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -90,16 +91,97 @@ type themeDirectoryOwner struct {
 }
 
 type themeScan struct {
-	markers      map[string]bool
-	directories  map[string]os.FileInfo
-	groups       map[string]*themeDirectoryScan
-	owners       map[string]themeDirectoryOwner
-	movies       map[string]map[string]bool
-	seen         map[string]bool
-	claimed      map[string]string
-	pending      map[string]*themeDirectoryScan
-	walkComplete bool
-	issues       map[string]int
+	markers           map[string]bool
+	directories       map[string]os.FileInfo
+	auxSubdirs        map[string][]string
+	sealedDirectories map[string]os.FileInfo
+	groups            map[string]*themeDirectoryScan
+	owners            map[string]themeDirectoryOwner
+	movies            map[string]map[string]bool
+	seen              map[string]bool
+	claimed           map[string]string
+	pending           map[string]*themeDirectoryScan
+	walkComplete      bool
+	issues            map[string]int
+}
+
+func (ts *themeScan) recordDirectory(relative string, info os.FileInfo) {
+	if ts == nil {
+		return
+	}
+	if ts.directories == nil {
+		ts.directories = make(map[string]os.FileInfo)
+	}
+	ts.directories[relative] = info
+	ts.sealedDirectories = nil
+	if relative == "." {
+		return
+	}
+	base := filepath.Base(relative)
+	if themePathDirectoryLayout(base) == themePathLayoutNone && extraDirectoryKind(base) == "" {
+		return
+	}
+	parent := filepath.ToSlash(filepath.Dir(relative))
+	if ts.auxSubdirs == nil {
+		ts.auxSubdirs = make(map[string][]string)
+	}
+	if !slices.Contains(ts.auxSubdirs[parent], relative) {
+		ts.auxSubdirs[parent] = append(ts.auxSubdirs[parent], relative)
+	}
+}
+
+// sealDirectories returns a shared immutable snapshot of all walked directory
+// stamps once the root walk is complete, avoiding O(owners * dirs) map cloning.
+func (ts *themeScan) sealDirectories() map[string]os.FileInfo {
+	if ts == nil {
+		return nil
+	}
+	if ts.walkComplete && ts.sealedDirectories != nil {
+		return ts.sealedDirectories
+	}
+	snapshot := make(map[string]os.FileInfo, len(ts.directories))
+	for relative, info := range ts.directories {
+		snapshot[relative] = info
+	}
+	if ts.walkComplete {
+		ts.sealedDirectories = snapshot
+	}
+	return snapshot
+}
+
+// snapshotDirectoriesForOwners copies only the root stamp plus the specified
+// owner directories and their direct theme/extra subdirectories.
+func (ts *themeScan) snapshotDirectoriesForOwners(ownerDirs map[string]bool) map[string]os.FileInfo {
+	if ts == nil {
+		return nil
+	}
+	snapshot := make(map[string]os.FileInfo, len(ownerDirs)*2+1)
+	if rootInfo, ok := ts.directories["."]; ok {
+		snapshot["."] = rootInfo
+	}
+	for ownerDir := range ownerDirs {
+		if info, ok := ts.directories[ownerDir]; ok {
+			snapshot[ownerDir] = info
+		}
+		if ts.auxSubdirs != nil {
+			for _, sub := range ts.auxSubdirs[ownerDir] {
+				if info, ok := ts.directories[sub]; ok {
+					snapshot[sub] = info
+				}
+			}
+		} else {
+			for relative, info := range ts.directories {
+				if filepath.ToSlash(filepath.Dir(relative)) != ownerDir {
+					continue
+				}
+				base := filepath.Base(relative)
+				if themePathDirectoryLayout(base) != themePathLayoutNone || extraDirectoryKind(base) != "" {
+					snapshot[relative] = info
+				}
+			}
+		}
+	}
+	return snapshot
 }
 
 // A CollectionFolder is the only supported semantic owner shared across
@@ -314,7 +396,7 @@ func (state *scanState) classifyThemeDirectory(relative string, entries []os.Dir
 		return entries, nil
 	}
 	key := filepath.ToSlash(relative)
-	state.themes.directories[key] = info
+	state.themes.recordDirectory(key, info)
 	// Pre-screen in memory so ordinary directories with no theme or retained
 	// paths avoid acquiring primaryio.Background and re-statting the directory.
 	needsInspection := false
@@ -455,7 +537,7 @@ func (state *scanState) enumerateThemeDirectoryObserved(ctx context.Context, roo
 	if err != nil || currentErr != nil || !themeSnapshotEqual(before, after) || !themeSnapshotEqual(before, current) {
 		return fmt.Errorf("theme directory changed during enumeration")
 	}
-	state.themes.directories[relative] = before
+	state.themes.recordDirectory(relative, before)
 	return nil
 }
 
@@ -858,13 +940,7 @@ func (state *scanState) verifyThemeDirectoriesAt(root *os.Root, ownerDirectory s
 		all && !themeSnapshotEqual(beforeRoot, rootInfo) {
 		return fmt.Errorf("registered theme root changed during scanning")
 	}
-	for relative, before := range state.themes.directories {
-		if !all && relative != ownerDirectory {
-			if filepath.ToSlash(filepath.Dir(relative)) != ownerDirectory ||
-				themePathDirectoryLayout(filepath.Base(relative)) == themePathLayoutNone {
-				continue
-			}
-		}
+	verifyOne := func(relative string, before os.FileInfo) error {
 		directory, err := openRegisteredRoot(root, filepath.FromSlash(relative))
 		if err != nil {
 			return err
@@ -875,6 +951,34 @@ func (state *scanState) verifyThemeDirectoriesAt(root *os.Root, ownerDirectory s
 		}
 		if err != nil || !themeSnapshotEqual(before, after) {
 			return fmt.Errorf("an enumerated theme source directory changed during scanning")
+		}
+		return nil
+	}
+	if !all && state.themes.auxSubdirs != nil {
+		if before, ok := state.themes.directories[ownerDirectory]; ok {
+			if err := verifyOne(ownerDirectory, before); err != nil {
+				return err
+			}
+		}
+		for _, sub := range state.themes.auxSubdirs[ownerDirectory] {
+			if before, ok := state.themes.directories[sub]; ok {
+				if err := verifyOne(sub, before); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	for relative, before := range state.themes.directories {
+		if !all && relative != ownerDirectory {
+			base := filepath.Base(relative)
+			if filepath.ToSlash(filepath.Dir(relative)) != ownerDirectory ||
+				(themePathDirectoryLayout(base) == themePathLayoutNone && extraDirectoryKind(base) == "") {
+				continue
+			}
+		}
+		if err := verifyOne(relative, before); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -1271,6 +1375,30 @@ func (s *Store) prepareAuxiliaryPublicationWitness(task *scanTask, library Libra
 			resultErr = errors.Join(resultErr, witness.Close())
 		}
 	}()
+	ownerDirsByRoot := make(map[string]map[string]bool)
+	for _, file := range files {
+		if file == nil || file.state == nil {
+			continue
+		}
+		var ownerDir string
+		if file.role == scannedRoleExtra {
+			if classification, err := classifyExtraPath(file.candidate.relative, 0); err == nil && classification.Kind != "" {
+				ownerDir = classification.OwnerDirectory
+			}
+		} else {
+			if classification, err := classifyThemePath(file.candidate.relative, 0); err == nil && classification.Kind == file.candidate.kind {
+				ownerDir = classification.OwnerDirectory
+			}
+		}
+		if ownerDir != "" {
+			set := ownerDirsByRoot[file.state.root.id]
+			if set == nil {
+				set = make(map[string]bool)
+				ownerDirsByRoot[file.state.root.id] = set
+			}
+			set[ownerDir] = true
+		}
+	}
 	add := func(rootID string) (*auxiliaryPublicationSource, error) {
 		if source := witness.sources[rootID]; source != nil {
 			return source, nil
@@ -1296,11 +1424,13 @@ func (s *Store) prepareAuxiliaryPublicationWitness(task *scanTask, library Libra
 		if initial.root.id != "" && !initial.same(row) {
 			return nil, ErrRootBindingConflict
 		}
-		directories := make(map[string]os.FileInfo, len(state.themes.directories))
-		for relative, info := range state.themes.directories {
-			directories[relative] = info
+		var directories map[string]os.FileInfo
+		if completedRoots[rootID] {
+			directories = state.themes.sealDirectories()
+		} else {
+			directories = state.themes.snapshotDirectoriesForOwners(ownerDirsByRoot[rootID])
 		}
-		observed := &scanState{store: s, library: library, task: task, root: state.root, primaryReadParent: state, themes: &themeScan{directories: directories}}
+		observed := &scanState{store: s, library: library, task: task, root: state.root, primaryReadParent: state, scanAuxiliaryContext: scanAuxiliaryContext{themes: &themeScan{directories: directories}}}
 		source := &auxiliaryPublicationSource{state: observed, directories: make(map[string]bool), complete: completedRoots[rootID], row: row}
 		witness.sources[rootID] = source
 		return source, nil
@@ -1902,6 +2032,12 @@ func (state *scanState) finishThemeScan() (resultErr error) {
 	// Unknown, present, or uninspectable active resources are not absence.
 	// In particular, historical nested layouts cannot be retired merely because
 	// the new classifier declines to promote them as direct candidates.
+	// Collect active rows and close the database cursor before performing
+	// storage I/O so slow/network filesystems never pin a pooled DB connection.
+	type activeThemeRow struct {
+		id, relative, ownerID, itemType string
+	}
+	var activeRows []activeThemeRow
 	rows, err := state.store.pool.Query(state.task.ctx, `SELECT i.id,i.relative_path,r.owner_item_id,owner.type
 		FROM item_theme_resources r JOIN items i ON i.id=r.resource_item_id JOIN items owner ON owner.id=r.owner_item_id
 		WHERE i.root_id=$1 AND r.active AND r.owner_item_id<>$2
@@ -1910,38 +2046,40 @@ func (state *scanState) finishThemeScan() (resultErr error) {
 	if err != nil {
 		return err
 	}
+	for rows.Next() {
+		var row activeThemeRow
+		if err := rows.Scan(&row.id, &row.relative, &row.ownerID, &row.itemType); err != nil {
+			rows.Close()
+			return err
+		}
+		activeRows = append(activeRows, row)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
 	type retainedOwner struct {
 		owner themeDirectoryOwner
 		ids   []string
 	}
 	owners := make(map[string]*retainedOwner)
-	for rows.Next() {
-		var id, relative, ownerID, itemType string
-		if err := rows.Scan(&id, &relative, &ownerID, &itemType); err != nil {
-			rows.Close()
-			return err
+	for _, row := range activeRows {
+		if owners[row.ownerID] == nil {
+			owners[row.ownerID] = &retainedOwner{owner: themeDirectoryOwner{id: row.ownerID, itemType: row.itemType}}
 		}
-		if owners[ownerID] == nil {
-			owners[ownerID] = &retainedOwner{owner: themeDirectoryOwner{id: ownerID, itemType: itemType}}
-		}
-		if state.themes.seen[id] {
-			owners[ownerID].ids = append(owners[ownerID].ids, id)
+		if state.themes.seen[row.id] {
+			owners[row.ownerID].ids = append(owners[row.ownerID].ids, row.id)
 			continue
 		}
-		classification, classificationErr := classifyThemePath(relative, 0)
-		absent, pathErr := state.store.scanAuxiliaryPathAbsent(state.task, state.root, relative)
+		classification, classificationErr := classifyThemePath(row.relative, 0)
+		absent, pathErr := state.store.scanAuxiliaryPathAbsent(state.task, state.root, row.relative)
 		if pathErr != nil && !auxiliaryInputWarning(pathErr) {
-			rows.Close()
 			return pathErr
 		}
 		if classificationErr != nil || classification.Kind == themePathKindNone || pathErr != nil || !absent {
 			state.warnings++
 			state.noteThemeIssue("an unobserved active resource was present, unknown, or unavailable")
 		}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
 	}
 	if state.warnings != 0 {
 		return nil
@@ -1951,7 +2089,7 @@ func (state *scanState) finishThemeScan() (resultErr error) {
 		keys = append(keys, ownerID)
 	}
 	sort.Strings(keys)
-	for _, ownerID := range keys {
+	if len(keys) > 0 {
 		if err := state.verifyThemeDirectories(".", true); err != nil {
 			if !auxiliaryInputWarning(err) {
 				return err
@@ -1959,6 +2097,8 @@ func (state *scanState) finishThemeScan() (resultErr error) {
 			state.warnings++
 			return nil
 		}
+	}
+	for _, ownerID := range keys {
 		owner := owners[ownerID]
 		deferred, err := state.store.publishThemeOwner(state.task, state.library, owner.owner, nil,
 			map[string]bool{state.root.id: true}, map[string]*scanState{state.root.id: state}, owner.ids...)

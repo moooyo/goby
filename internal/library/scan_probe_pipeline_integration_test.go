@@ -635,7 +635,7 @@ func TestScanProbePipelineIntegrationTimedOutProofCancelsSiblingAndRetainsBorrow
 		t.Fatal(err)
 	}
 	state := &scanState{store: store, task: task, library: library, root: registered, opened: opened,
-		reconciliationPass: pass, reconciliation: pass.collector()}
+		scanPublicationContext: scanPublicationContext{reconciliationPass: pass, reconciliation: pass.collector()}}
 	if err := state.startThemeScan(); err != nil {
 		_ = opened.Close()
 		_ = pass.Close()

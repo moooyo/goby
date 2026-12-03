@@ -12,11 +12,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/moooyo/goby/internal/artwork"
 	"github.com/moooyo/goby/internal/database"
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/primaryio"
@@ -31,57 +29,6 @@ type hierarchy struct {
 	seasonNumber                          int
 	folderType                            string
 	folderIndex                           int
-}
-
-type scannedDirectoryLease struct {
-	key               string
-	relative          string
-	parent            *scannedDirectoryLease
-	file              *os.File
-	info              os.FileInfo
-	nfoNames          map[string]struct{}
-	walkSubtitles     *subtitleDirectoryIndex
-	walkImages        *imageDirectoryIndex
-	prefetchedFolders map[string]prefetchedFolder
-	prefetchedFiles   map[string]prefetchedFile
-	childLookahead    map[string]cachedDirLookahead
-	walkFinished      bool
-	pendingFiles      int
-	pendingChildren   int
-	resourcesReleased bool
-	completed         bool
-}
-
-type scanState struct {
-	store                *Store
-	task                 *scanTask
-	library              Library
-	root                 libraryRoot
-	opened               *os.Root
-	warnings             int
-	numberingConflicts   int
-	directoryIdentities  map[string]os.FileInfo
-	imageDirectories     map[string]*imageDirectoryIndex
-	imageInspection      *artwork.InspectionCache
-	recheckLocalMetadata bool
-	subtitleDirectories  map[string]*subtitleDirectoryIndex
-	activeDirs           map[string]*scannedDirectoryLease
-	probePool            *scanProbeWindow
-	musicParents         map[string]bool
-	virtualFolders       map[string]scannedVirtualFolder
-	themes               *themeScan
-	themeLibrary         *themeLibraryScan
-	extras               *extraScan
-	reconciliation       *scanReconciliationEvidence
-	reconciliationPass   *scanReconciliationPass
-	seenIDs              map[string]bool
-	emptyAtStart         bool
-	sourceRoot           *scanSourceRootWitness
-	walkIO               *PrimaryRootIO
-	walkRow              rootBindingRow
-	primaryReadMu        sync.Mutex
-	primaryReadErr       error
-	primaryReadParent    *scanState
 }
 
 type storedFile struct {
@@ -179,9 +126,25 @@ func (s *Store) scanLibrary(task *scanTask) (message string, resultErr error) {
 			failedRoots++
 			continue
 		}
-		state := &scanState{store: s, task: task, library: library, root: root, opened: opened, sourceRoot: sourceRoot,
-			themeLibrary: themeOwners, reconciliation: reconciliation.collector(), reconciliationPass: reconciliation,
-			seenIDs: targetedSeen, emptyAtStart: emptyAtStart, imageInspection: imageInspection, recheckLocalMetadata: recheckLocalMetadata}
+		state := &scanState{
+			store:      s,
+			task:       task,
+			library:    library,
+			root:       root,
+			opened:     opened,
+			sourceRoot: sourceRoot,
+			scanPublicationContext: scanPublicationContext{
+				reconciliation:       reconciliation.collector(),
+				reconciliationPass:   reconciliation,
+				seenIDs:              targetedSeen,
+				emptyAtStart:         emptyAtStart,
+				recheckLocalMetadata: recheckLocalMetadata,
+			},
+			scanAuxiliaryContext: scanAuxiliaryContext{
+				themeLibrary:    themeOwners,
+				imageInspection: imageInspection,
+			},
+		}
 		err = state.startThemeScan()
 		if err == nil {
 			err = state.startExtraScan()
@@ -956,29 +919,11 @@ func (state *scanState) publishScannedMediaAttempt(path, kind string, current hi
 					nfoProof.nfo = nfoIngestProof{directory: dirStat, entries: entries}
 					provedAbsentNFO = true
 				}
-				if dirLease != nil && dirLease.walkSubtitles != nil && sameSubtitleDirectoryInfo(dirLease.walkSubtitles.info, dirStat) {
-					if state.subtitleDirectories == nil {
-						state.subtitleDirectories = make(map[string]*subtitleDirectoryIndex)
-					}
-					if state.subtitleDirectories[directoryPath] == nil {
-						state.subtitleDirectories[directoryPath] = dirLease.walkSubtitles
-					}
-					subCandidates, subOverflow := dirLease.walkSubtitles.candidates(path)
-					bitmapSelection := dirLease.walkSubtitles.bitmap.selection(path)
-					if !subOverflow && len(subCandidates) == 0 && !bitmapSelection.overflow && len(bitmapSelection.present) == 0 {
-						knownNoDiskSubtitles = true
-					}
+				if state.cacheWalkSubtitlesAbsent(directoryPath, dirStat, path) {
+					knownNoDiskSubtitles = true
 				}
-				if EffectiveLibraryOptions(state.library).EnableLocalImages && dirLease != nil && dirLease.walkImages != nil && sameSubtitleDirectoryInfo(dirLease.walkImages.info, dirStat) {
-					if state.imageDirectories == nil {
-						state.imageDirectories = make(map[string]*imageDirectoryIndex)
-					}
-					if state.imageDirectories[directoryPath] == nil {
-						state.imageDirectories[directoryPath] = dirLease.walkImages
-					}
-					if !dirLease.walkImages.hasSelectedImages(itemType, path, false) {
-						knownNoDiskImages = true
-					}
+				if EffectiveLibraryOptions(state.library).EnableLocalImages && state.cacheWalkImagesAbsent(directoryPath, dirStat, itemType, path, false) {
+					knownNoDiskImages = true
 				}
 			}
 		}
@@ -1076,10 +1021,6 @@ func (state *scanState) publishScannedMediaAttempt(path, kind string, current hi
 		local, indexNumber, parentIndex = state.episodeNumbering(local, indexNumber, parentIndex, parentNumberDefined)
 	}
 	name, sortName, overview := describeFromLocal(name, local)
-	if itemType == "Audio" || stored.itemType == "Audio" {
-		state.queueMusicParent(stored.parentID)
-		state.queueMusicParent(parentID)
-	}
 	previousName, previousSort, previousOverview := stored.name, stored.sortName, stored.overview
 	previousIndex, previousParentIndex := stored.indexNumber, stored.parentIndexNumber
 	if stored.automatic != nil {
@@ -1180,6 +1121,10 @@ func (state *scanState) publishScannedMediaAttempt(path, kind string, current hi
 		}
 		completionChecked = true
 		return state.store.maybePersistProgress(state.task)
+	}
+	if itemType == "Audio" || stored.itemType == "Audio" {
+		state.queueMusicParent(stored.parentID)
+		state.queueMusicParent(parentID)
 	}
 	mediaJSON, err := json.Marshal(probe)
 	if err != nil {
@@ -1583,20 +1528,8 @@ func (state *scanState) folderAttempt(relative, path, name, itemType, parentID s
 	}
 	var knownNoDiskFolderImages bool
 	if EffectiveLibraryOptions(state.library).EnableLocalImages && source != nil && source.observedInfo != nil &&
-		metadataPath != "" && !strings.HasPrefix(relative, "//") && state.activeDirs != nil {
-		dirKey := filepath.Clean(metadataPath)
-		if lease := state.activeDirs[dirKey]; lease != nil && lease.walkImages != nil &&
-			sameSubtitleDirectoryInfo(lease.walkImages.info, source.observedInfo) {
-			if state.imageDirectories == nil {
-				state.imageDirectories = make(map[string]*imageDirectoryIndex)
-			}
-			if state.imageDirectories[dirKey] == nil {
-				state.imageDirectories[dirKey] = lease.walkImages
-			}
-			if !lease.walkImages.hasSelectedImages(itemType, metadataPath, true) {
-				knownNoDiskFolderImages = true
-			}
-		}
+		metadataPath != "" && !strings.HasPrefix(relative, "//") {
+		knownNoDiskFolderImages = state.cacheWalkImagesAbsent(filepath.Clean(metadataPath), source.observedInfo, itemType, metadataPath, true)
 	}
 	name, sortName, overview := describeFromLocal(name, local)
 	localJSON, err := encodeLocalMetadata(local)
@@ -1729,6 +1662,7 @@ func (state *scanState) folderAttempt(relative, path, name, itemType, parentID s
 	}); err != nil {
 		return "", err
 	}
+	var afterCatalog scanCatalogSnapshot
 	if freshFolder {
 		if err := recordCatalogChanges(tx, CatalogChange{
 			Kind:               CatalogAdded,
@@ -1744,7 +1678,7 @@ func (state *scanState) folderAttempt(relative, path, name, itemType, parentID s
 		if err := deactivateInvalidThemeChildren(state.task.ctx, tx, []string{id}); err != nil {
 			return "", err
 		}
-		afterCatalog, err := readScanCatalogItem(state.task.ctx, tx, id)
+		afterCatalog, err = readScanCatalogItem(state.task.ctx, tx, id)
 		if err != nil {
 			return "", err
 		}
@@ -1784,11 +1718,24 @@ func (state *scanState) folderAttempt(relative, path, name, itemType, parentID s
 	if state.store.closing.Load() {
 		return "", ErrUnavailable
 	}
+	queueAlbumRefresh := false
+	if itemType == "MusicAlbum" {
+		queueAlbumRefresh = freshFolder || !beforeCatalog.present || beforeCatalog.change.ItemID != id || state.task.job.ForceProbe ||
+			beforeCatalog.folderItemType != itemType || beforeCatalog.properties != afterCatalog.properties
+		if !queueAlbumRefresh {
+			var hasMusicSource bool
+			if err := tx.QueryRow(state.task.ctx, `SELECT COALESCE(music_source IS NOT NULL AND music_source <> '{}'::jsonb, false)
+				FROM item_metadata_state WHERE item_id = $1`, id).Scan(&hasMusicSource); err != nil {
+				return "", err
+			}
+			queueAlbumRefresh = !hasMusicSource
+		}
+	}
 	if err := tx.Commit(state.task.ctx); err != nil {
 		return "", err
 	}
 	*committed = true
-	if itemType == "MusicAlbum" {
+	if queueAlbumRefresh {
 		state.queueMusicParent(id)
 	}
 	if metadataPath != "" && !deferred.images && !(knownNoDiskFolderImages && !beforeCatalog.present && id == insertID) {

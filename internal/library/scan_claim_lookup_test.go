@@ -53,7 +53,7 @@ func TestScannedIDAvailabilityScalesWithoutCopy(t *testing.T) {
 	for index := 0; index < 20000; index++ {
 		claims[fmt.Sprintf("item-%05d", index)] = fmt.Sprintf("ordinary:root-a:Film-%05d.mp4", index)
 	}
-	state := &scanState{root: libraryRoot{id: "root-a"}, themes: &themeScan{}, themeLibrary: &themeLibraryScan{claimed: claims}}
+	state := &scanState{root: libraryRoot{id: "root-a"}, scanAuxiliaryContext: scanAuxiliaryContext{themes: &themeScan{}, themeLibrary: &themeLibraryScan{claimed: claims}}}
 	if !state.scannedIDAvailable("item-12345", "Film-12345.mp4", scannedRoleOrdinary) ||
 		!state.scannedIDAvailable("brand-new", "Film-99999.mp4", scannedRoleOrdinary) ||
 		state.scannedIDAvailable("item-00001", "Film-12345.mp4", scannedRoleOrdinary) {

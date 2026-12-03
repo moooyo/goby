@@ -125,7 +125,7 @@ func (s *Store) inspectLocalBackdropSelection(ctx context.Context, directory *os
 	}
 	observed.backdrops = newImageScanReplacement(len(backdrops))
 	observed.other = newImageScanReplacement(otherCount)
-	inspector := &scanState{root: root, imageInspection: &s.imageInspection}
+	inspector := &scanState{root: root, scanAuxiliaryContext: scanAuxiliaryContext{imageInspection: &s.imageInspection}}
 	inspect := func(imageType, name string) (*scannedImage, error) {
 		image, err := inspector.inspectLocalImageContext(ctx, directory, path, name)
 		if err != nil {

@@ -312,29 +312,11 @@ func (state *scanState) prepareBatchMediaItem(entry readyProbeWork) (*preparedBa
 					nfoProof.nfo = nfoIngestProof{directory: dirStat, entries: entries}
 					provedAbsentNFO = true
 				}
-				if dirLease != nil && dirLease.walkSubtitles != nil && sameSubtitleDirectoryInfo(dirLease.walkSubtitles.info, dirStat) {
-					if state.subtitleDirectories == nil {
-						state.subtitleDirectories = make(map[string]*subtitleDirectoryIndex)
-					}
-					if state.subtitleDirectories[directoryPath] == nil {
-						state.subtitleDirectories[directoryPath] = dirLease.walkSubtitles
-					}
-					subCandidates, subOverflow := dirLease.walkSubtitles.candidates(path)
-					bitmapSelection := dirLease.walkSubtitles.bitmap.selection(path)
-					if !subOverflow && len(subCandidates) == 0 && !bitmapSelection.overflow && len(bitmapSelection.present) == 0 {
-						knownNoDiskSubtitles = true
-					}
+				if state.cacheWalkSubtitlesAbsent(directoryPath, dirStat, path) {
+					knownNoDiskSubtitles = true
 				}
-				if EffectiveLibraryOptions(state.library).EnableLocalImages && dirLease != nil && dirLease.walkImages != nil && sameSubtitleDirectoryInfo(dirLease.walkImages.info, dirStat) {
-					if state.imageDirectories == nil {
-						state.imageDirectories = make(map[string]*imageDirectoryIndex)
-					}
-					if state.imageDirectories[directoryPath] == nil {
-						state.imageDirectories[directoryPath] = dirLease.walkImages
-					}
-					if !dirLease.walkImages.hasSelectedImages(itemType, path, false) {
-						knownNoDiskImages = true
-					}
+				if EffectiveLibraryOptions(state.library).EnableLocalImages && state.cacheWalkImagesAbsent(directoryPath, dirStat, itemType, path, false) {
+					knownNoDiskImages = true
 				}
 			}
 		}

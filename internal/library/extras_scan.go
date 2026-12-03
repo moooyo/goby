@@ -228,7 +228,7 @@ func (state *scanState) enumerateExtraDirectoryObserved(ctx context.Context, roo
 	if err != nil || currentErr != nil || !themeSnapshotEqual(before, after) || !themeSnapshotEqual(before, current) {
 		return fmt.Errorf("extra directory changed during enumeration")
 	}
-	state.themes.directories[relative] = before
+	state.themes.recordDirectory(relative, before)
 	return nil
 }
 
@@ -300,8 +300,20 @@ func (state *scanState) publishExtraOwner(ownerID string, files []*preparedTheme
 }
 
 func (state *scanState) publishExtraOwnerAttempt(ownerID string, files []*preparedThemeFile, kinds map[string]string, committed *bool) (resultErr error) {
-	if err := state.verifyThemeDirectories(".", true); err != nil {
-		return fmt.Errorf("%w: extra source directories changed before publication: %w", ErrUnavailable, err)
+	ownerDir := ""
+	if len(files) > 0 {
+		if classification, err := classifyExtraPath(files[0].candidate.relative, 0); err == nil && classification.Kind != "" {
+			ownerDir = classification.OwnerDirectory
+		}
+	}
+	if ownerDir != "" {
+		if err := state.verifyThemeDirectories(ownerDir, false); err != nil {
+			return fmt.Errorf("%w: extra source directories changed before publication: %w", ErrUnavailable, err)
+		}
+	} else {
+		if err := state.verifyThemeDirectories(".", true); err != nil {
+			return fmt.Errorf("%w: extra source directories changed before publication: %w", ErrUnavailable, err)
+		}
 	}
 	if err := verifyPreparedThemeFiles(files); err != nil {
 		return fmt.Errorf("%w: extra sources changed before publication: %w", ErrUnavailable, err)
@@ -340,10 +352,16 @@ func (state *scanState) publishExtraOwnerAttempt(ownerID string, files []*prepar
 		}
 		retire = append(retire, resource.ID)
 	}
+	// When no unobserved extras are retiring, validate only the movie's own
+	// directory and extra subdirectories instead of re-statting the entire root.
+	var completedRoots map[string]bool
+	if len(retire) > 0 || ownerDir == "" {
+		completedRoots = map[string]bool{state.root.id: true}
+	}
 	// The witness owns independent descriptors so a bounded final observation
 	// can outlive a timed-out transaction without using the caller's scan files.
 	witness, err := state.store.prepareAuxiliaryPublicationWitness(state.task, state.library, files,
-		map[string]bool{state.root.id: true}, map[string]*scanState{state.root.id: state},
+		completedRoots, map[string]*scanState{state.root.id: state},
 		themePublicationPlan{active: active, retire: retire})
 	if err != nil {
 		return err

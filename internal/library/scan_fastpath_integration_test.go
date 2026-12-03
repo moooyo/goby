@@ -281,8 +281,10 @@ func TestClassifyExtraAndThemeDirectoryZeroHitSkipsPrimaryIO(t *testing.T) {
 	for _, collectionType := range []string{"movies", "tvshows", "music"} {
 		state := &scanState{
 			library: Library{CollectionType: collectionType},
-			extras:  &extraScan{markers: map[string]bool{}, groups: map[string]*extraDirectoryScan{}},
-			themes:  &themeScan{markers: map[string]bool{}, directories: map[string]os.FileInfo{}, groups: map[string]*themeDirectoryScan{}},
+			scanAuxiliaryContext: scanAuxiliaryContext{
+				extras: &extraScan{markers: map[string]bool{}, groups: map[string]*extraDirectoryScan{}},
+				themes: &themeScan{markers: map[string]bool{}, directories: map[string]os.FileInfo{}, groups: map[string]*themeDirectoryScan{}},
+			},
 		}
 		got, err := state.classifyExtraDirectory("Feature", entries, info)
 		if err != nil || len(got) != len(entries) {

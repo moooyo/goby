@@ -41,6 +41,7 @@ type prefetchedFolder struct {
 	pendingImages    bool
 	hasActiveThemes  bool
 	hasActiveExtras  bool
+	hasMusicSource   bool
 }
 
 type prefetchedFile struct {
@@ -107,7 +108,8 @@ func (state *scanState) prefetchDirectoryCatalog(parentID string, hasSubdirs, ha
 			EXISTS(SELECT 1 FROM local_metadata_ingest q WHERE q.item_id = i.id AND q.import_nfo),
 			EXISTS(SELECT 1 FROM local_metadata_ingest q WHERE q.item_id = i.id AND q.import_images),
 			EXISTS(SELECT 1 FROM item_theme_resources tr WHERE tr.owner_item_id = i.id AND tr.active),
-			EXISTS(SELECT 1 FROM item_extra_resources er WHERE er.owner_item_id = i.id AND er.active)
+			EXISTS(SELECT 1 FROM item_extra_resources er WHERE er.owner_item_id = i.id AND er.active),
+			COALESCE(ms.music_source IS NOT NULL AND ms.music_source <> '{}'::jsonb, false)
 			FROM items i
 			LEFT JOIN item_metadata_state ms ON ms.item_id = i.id
 			WHERE i.root_id = $1 AND i.parent_id = $2 AND i.is_folder AND i.relative_path NOT LIKE '//%'
@@ -122,7 +124,7 @@ func (state *scanState) prefetchDirectoryCatalog(parentID string, hasSubdirs, ha
 				if scanErr := rows.Scan(&f.id, &f.relativePath, &f.itemType, &f.path, &f.indexNumber,
 					&f.localHash, &f.localPath, &f.hasLocalNFO,
 					&f.autoName, &f.autoSortName, &f.autoOverview, &f.sortExplicit, &f.expectedSortName,
-					&f.hasLocalImages, &f.pendingNFO, &f.pendingImages, &f.hasActiveThemes, &f.hasActiveExtras); scanErr != nil {
+					&f.hasLocalImages, &f.pendingNFO, &f.pendingImages, &f.hasActiveThemes, &f.hasActiveExtras, &f.hasMusicSource); scanErr != nil {
 					scanFailed = true
 					break
 				}
@@ -257,11 +259,16 @@ func (state *scanState) lookupPrefetchedFile(path string) (prefetchedFile, bool)
 func (state *scanState) tryUnchangedFolderFastPath(relative, metadataPath, path, name, itemType, parentID string, indexNumber int,
 	rejectNFO bool) (string, bool, error) {
 	if state.emptyAtStart || state.task.job.ForceProbe || state.recheckLocalMetadata || rejectNFO ||
-		metadataPath == "" || strings.HasPrefix(relative, "//") || itemType == "MusicAlbum" || state.walkIO == nil {
+		metadataPath == "" || strings.HasPrefix(relative, "//") || state.walkIO == nil {
 		return "", false, nil
 	}
 	cached, ok := state.lookupPrefetchedFolder(relative)
 	if !ok {
+		return "", false, nil
+	}
+	// Unsettled MusicAlbum folders fall through to folderAttempt so incomplete
+	// prior scans still enqueue an album refresh; settled unchanged albums skip it.
+	if itemType == "MusicAlbum" && !cached.hasMusicSource {
 		return "", false, nil
 	}
 	if cached.itemType != itemType || cached.path != path || cached.indexNumber != indexNumber ||
@@ -302,18 +309,7 @@ func (state *scanState) tryUnchangedFolderFastPath(relative, metadataPath, path,
 	if statErr != nil || !sameSubtitleDirectoryInfo(lease.info, dirStat) {
 		return "", false, nil
 	}
-	knownNoDiskFolderImages := false
-	if lease.walkImages != nil && sameSubtitleDirectoryInfo(lease.walkImages.info, dirStat) {
-		if state.imageDirectories == nil {
-			state.imageDirectories = make(map[string]*imageDirectoryIndex)
-		}
-		if state.imageDirectories[dirKey] == nil {
-			state.imageDirectories[dirKey] = lease.walkImages
-		}
-		if !lease.walkImages.hasSelectedImages(itemType, metadataPath, true) {
-			knownNoDiskFolderImages = true
-		}
-	}
+	knownNoDiskFolderImages := state.cacheWalkImagesAbsent(dirKey, dirStat, itemType, metadataPath, true)
 	// Prove local artwork requires no synchronous or queued work when images are
 	// absent both in the catalog and on disk and no prior artwork import is still
 	// pending in local_metadata_ingest.
@@ -581,30 +577,8 @@ func (state *scanState) publishWarmPrefetchedFile(path, kind string, current hie
 				nfoProof.nfo = nfoIngestProof{directory: dirStat, entries: entries}
 				provedAbsentNFO = true
 			}
-			if dirLease.walkSubtitles != nil && sameSubtitleDirectoryInfo(dirLease.walkSubtitles.info, dirStat) {
-				if state.subtitleDirectories == nil {
-					state.subtitleDirectories = make(map[string]*subtitleDirectoryIndex)
-				}
-				if state.subtitleDirectories[directoryPath] == nil {
-					state.subtitleDirectories[directoryPath] = dirLease.walkSubtitles
-				}
-				subCandidates, subOverflow := dirLease.walkSubtitles.candidates(path)
-				bitmapSelection := dirLease.walkSubtitles.bitmap.selection(path)
-				if !subOverflow && len(subCandidates) == 0 && !bitmapSelection.overflow && len(bitmapSelection.present) == 0 {
-					knownNoDiskSubtitles = true
-				}
-			}
-			if dirLease.walkImages != nil && sameSubtitleDirectoryInfo(dirLease.walkImages.info, dirStat) {
-				if state.imageDirectories == nil {
-					state.imageDirectories = make(map[string]*imageDirectoryIndex)
-				}
-				if state.imageDirectories[directoryPath] == nil {
-					state.imageDirectories[directoryPath] = dirLease.walkImages
-				}
-				if !dirLease.walkImages.hasSelectedImages(itemType, path, false) {
-					knownNoDiskImages = true
-				}
-			}
+			knownNoDiskSubtitles = state.cacheWalkSubtitlesAbsent(directoryPath, dirStat, path)
+			knownNoDiskImages = state.cacheWalkImagesAbsent(directoryPath, dirStat, itemType, path, false)
 		}
 		currentInfo, pathErr = state.opened.Lstat(path)
 		return ctx.Err()
@@ -666,9 +640,8 @@ func (state *scanState) publishWarmPrefetchedFile(path, kind string, current hie
 			}
 		}
 	}
-	if itemType == "Audio" {
-		state.queueMusicParent(input.stored.parentID)
-	}
+	// Unchanged warm audio tracks do not mark their album dirty; album refreshes
+	// are driven only by actual track additions, updates, moves, or deletions.
 	state.recordThemePrimary(path, fp.id, itemType)
 	if err := state.recordScanSeen(fp.id); err != nil {
 		return true, err

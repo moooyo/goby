@@ -103,7 +103,7 @@ func imageScanTestState(t *testing.T, ctx context.Context, pool *pgxpool.Pool, s
 		t.Fatal(err)
 	}
 	return &scanState{store: store, task: task, library: library, root: root,
-		opened: opened, directoryIdentities: map[string]os.FileInfo{filepath.Clean(directory): info}}
+		opened: opened, scanWalkContext: scanWalkContext{directoryIdentities: map[string]os.FileInfo{filepath.Clean(directory): info}}}
 }
 
 func imageScanTestList(t *testing.T, ctx context.Context, store *Store, userID, itemID, imageType string) []Image {

@@ -230,7 +230,7 @@ func TestAuxiliaryPublicationWitnessRetainsIndependentFilesAfterObservationTimeo
 		delete(store.active, task.job.ID)
 		store.mu.Unlock()
 	})
-	state := &scanState{store: store, task: task, library: lib, root: record, themes: &themeScan{directories: make(map[string]os.FileInfo)}}
+	state := &scanState{store: store, task: task, library: lib, root: record, scanAuxiliaryContext: scanAuxiliaryContext{themes: &themeScan{directories: make(map[string]os.FileInfo)}}}
 	row, err := state.readPrimaryScanAuthority(ctx)
 	if err != nil {
 		t.Fatal(err)

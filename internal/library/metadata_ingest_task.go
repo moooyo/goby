@@ -376,7 +376,7 @@ func (s *Store) importLocalMetadataTarget(ctx context.Context, grant *internalTa
 	verify := func(work context.Context) error {
 		return verifyMetadataIngestSource(work, lease, opened, target, directoryPath, path, directoryInfo)
 	}
-	state := &scanState{store: s, library: library, root: row.root, imageInspection: &s.imageInspection}
+	state := &scanState{store: s, library: library, root: row.root, scanAuxiliaryContext: scanAuxiliaryContext{imageInspection: &s.imageInspection}}
 	var observation localNFOObservation
 	var proof nfoIngestProof
 	var rootIdentity string

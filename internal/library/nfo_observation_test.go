@@ -25,7 +25,7 @@ func TestLocalNFOObservationOwnsBytesAndDefersStateChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = root.Close() })
-	state := &scanState{opened: root, warnings: 7}
+	state := &scanState{opened: root, scanPublicationContext: scanPublicationContext{warnings: 7}}
 	observation, err := state.observeLocalNFO(context.Background(), []string{"Film.nfo", "movie.nfo"}, "movie")
 	if err != nil || state.warnings != 7 {
 		t.Fatalf("observation changed scanner state: warnings=%d error=%v", state.warnings, err)
@@ -53,7 +53,7 @@ func TestLocalNFOObservationRetainsInvalidPreferredAndClearsOnlyAbsence(t *testi
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = root.Close() })
-			state := &scanState{opened: root, warnings: 3}
+			state := &scanState{opened: root, scanPublicationContext: scanPublicationContext{warnings: 3}}
 			previous := localMetadata{value: &metadata.Metadata{Kind: "movie", Name: "Accepted title"}, hash: "accepted", path: "Film.nfo"}
 			fallback := `<movie><title>Unwanted fallback</title></movie>`
 			if scenario != "absent" {
