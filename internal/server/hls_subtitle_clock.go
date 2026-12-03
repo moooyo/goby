@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/identity"
+	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/playback"
 	"github.com/moooyo/goby/internal/subtitle"
 	"github.com/moooyo/goby/internal/transcode"
@@ -33,7 +34,7 @@ func hlsSubtitleExtractionWait(header http.Header) time.Duration {
 	return subtitleExtractionNativeWait
 }
 
-func (s *Server) serveGeneratedHLSSubtitle(w http.ResponseWriter, r *http.Request, session *hlsSession, input *os.File, slot int, sequence int64, view playback.HLSSubtitleView, producerIDs ...string) (delivered, subtitleOnlyFailure bool, admissionErr error) {
+func (s *Server) serveGeneratedHLSSubtitle(w http.ResponseWriter, r *http.Request, session *hlsSession, input *os.File, sourceInfo media.Info, start int64, slot int, sequence int64, view playback.HLSSubtitleView, producerID, graphID string) (delivered, subtitleOnlyFailure bool, admissionErr error) {
 	select {
 	case s.subtitleSlots <- struct{}{}:
 		defer func() { <-s.subtitleSlots }()
@@ -52,7 +53,17 @@ func (s *Server) serveGeneratedHLSSubtitle(w http.ResponseWriter, r *http.Reques
 	if timing != nil {
 		timing.window.begin()
 	}
-	_, windows, delta, err := s.hls.subtitleMediaWindow(ctx, session, input, producerIDs...)
+	window, delta, usedGraph, err := s.hls.generatedWindowSubtitleSlot(ctx, session, input, sourceInfo, start, sequence, producerID, graphID)
+	var exists bool
+	if err == nil && usedGraph {
+		exists = sequence < 0 || window.End > window.Start
+	} else if err == nil {
+		var windows map[int64]hlsSubtitleWindow
+		_, windows, delta, err = s.hls.subtitleMediaWindow(ctx, session, input, producerID)
+		if err == nil {
+			window, exists = windows[sequence]
+		}
+	}
 	if timing != nil {
 		timing.window.endNow()
 	}
@@ -64,7 +75,6 @@ func (s *Server) serveGeneratedHLSSubtitle(w http.ResponseWriter, r *http.Reques
 		s.hlsError(w, r, transcode.ErrJobNotFound)
 		return false, false, nil
 	}
-	window, exists := windows[sequence]
 	if sequence >= 0 && !exists {
 		s.hlsError(w, r, transcode.ErrJobNotFound)
 		return false, false, nil

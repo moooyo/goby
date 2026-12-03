@@ -35,7 +35,8 @@ func measureGeneratedWindowSegment(ctx context.Context, ffprobe string, plan Pla
 	if err := ctx.Err(); err != nil {
 		return empty, err
 	}
-	if segment == nil || plan.HLS.SegmentType == "fmp4" && initialization == nil || plan.HLS.SegmentType == "mpegts" && initialization != nil {
+	segType := GeneratedWindowSegmentType(plan)
+	if segment == nil || segType == "fmp4" && initialization == nil || segType == "mpegts" && initialization != nil {
 		return empty, ErrInvalidInput
 	}
 	borrowed := []*os.File{segment}
@@ -81,7 +82,9 @@ func measureGeneratedWindowSegment(ctx context.Context, ffprobe string, plan Pla
 	if err := ctx.Err(); err != nil {
 		return empty, err
 	}
-	bounds, err := MeasureGeneratedSegmentBounds(ctx, ffprobe, init, media, true)
+	allowCopyAudioTSJitter := plan.HLS.Window.NativeClockVersion == GeneratedWindowNativeClockV3 &&
+		plan.AudioCodec == "copy" && segType == "mpegts"
+	bounds, err := measureGeneratedSegmentBounds(ctx, ffprobe, init, media, true, allowCopyAudioTSJitter)
 	if err != nil {
 		return empty, err
 	}

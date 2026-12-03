@@ -59,10 +59,11 @@ func (h *hlsRuntime) generatedAVGraphSourceEvidence(ctx context.Context, session
 		return nil, transcode.Plan{}, err
 	}
 	graph := &hlsGeneratedWindowGraph{
-		endpoint: endpoint,
-		timeline: timeline,
-		basePlan: base,
-		slots:    make(map[int]hlsGeneratedWindowBinding),
+		endpoint:     endpoint,
+		timeline:     timeline,
+		basePlan:     base,
+		clockVersion: transcode.GeneratedWindowNativeClockV3,
+		slots:        make(map[int]hlsGeneratedWindowBinding),
 	}
 	if base.HLS.SegmentType == "fmp4" {
 		session.mu.Lock()
@@ -105,6 +106,9 @@ func hlsGeneratedAVWindowTimeline(plan transcode.Plan, info media.Info, sourceId
 		}
 		if plan.AudioStreamIndex >= 0 && stream.Index == plan.AudioStreamIndex {
 			if haveAudio || stream.CodecType != "audio" || stream.IsExternal {
+				return unsupported()
+			}
+			if plan.AudioCodec == "copy" && !transcode.GeneratedWindowAudioCopyCodecSupported(strings.ToLower(stream.Codec), plan.HLS.SegmentType) {
 				return unsupported()
 			}
 			haveAudio = true

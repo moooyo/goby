@@ -243,6 +243,12 @@ func (s *Server) registerAdminRuntimeResourcesRoutes(mux *http.ServeMux) {
 		w.Header().Set("Pragma", "no-cache")
 		authorized(w, r)
 	})
+	hlsWindowsAuthorized := s.requireAdmin(s.adminRuntimeHLSWindows)
+	mux.HandleFunc("GET /admin/v1/runtime/hls-windows", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Pragma", "no-cache")
+		hlsWindowsAuthorized(w, r)
+	})
 }
 
 func (s *Server) adminRuntimeResources(w http.ResponseWriter, r *http.Request) {

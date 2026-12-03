@@ -89,7 +89,7 @@ func (history *hlsGeneratedWindowBudgetHistory) release() {
 // publication. Compact proof consistency never substitutes for the publisher's
 // independent source, input, native fragment or final file identity checks.
 func (graph *hlsGeneratedWindowGraph) rememberBinding(graphID string, binding hlsGeneratedWindowBinding) error {
-	if binding.plan.HLS.SegmentType == "mpegts" {
+	if transcode.GeneratedWindowSegmentType(binding.plan) == "mpegts" {
 		return nil
 	}
 	if graph == nil || graph.initialization == nil {

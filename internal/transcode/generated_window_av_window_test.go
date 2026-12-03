@@ -413,12 +413,132 @@ func TestGeneratedWindowAVHardwareCodecsAndVideoFilters(t *testing.T) {
 		"burn subtitles": func(p *Plan) {
 			p.Subtitle = SubtitlePlan{Mode: "burn", StreamIndex: 2, Codec: "subrip"}
 		},
+		"audio copy with transcode bitrate": func(p *Plan) {
+			p.AudioCodec = "copy"
+			p.AudioBitrate = 128_000
+		},
+		"audio mp3 transcode": func(p *Plan) {
+			p.Container, p.HLS.SegmentType = "ts", "mpegts"
+			p.AudioCodec = "mp3"
+		},
 	} {
 		t.Run("reject_"+name, func(t *testing.T) {
 			p := generatedAVWindowTestPlan("fmp4", 0, 900_900_000, 960_960_000, 15, 24000.0/1001.0, true)
 			mutate(&p)
 			if GeneratedWindowAVEligible(p) {
 				t.Fatalf("unsupported V3 plan was accepted: %+v", p)
+			}
+		})
+	}
+}
+
+func TestGeneratedWindowAVAudioCopyAndSidecarSubtitles(t *testing.T) {
+	makeAudioCopyPlan := func(segmentType string, start, end int64, startNum int) Plan {
+		p := generatedAVWindowTestPlan(segmentType, 0, start, end, startNum, 24000.0/1001.0, false)
+		p.AudioStreamIndex = 1
+		p.AudioCodec = "copy"
+		p.HLS.Subtitles = HLSSubtitlePlan{
+			Count: 2,
+			Tracks: [MaxHLSSubtitleTracks]HLSSubtitleTrack{
+				{StreamIndex: 2, Codec: "subrip"},
+				{StreamIndex: 3, Codec: "ass"},
+			},
+		}
+		return p
+	}
+
+	// Slot 0 audio copy + HLS sidecar subtitles: keeps +40ms output offset, -c:a copy, -sn, no -af.
+	slot0 := makeAudioCopyPlan("fmp4", 0, 60_060_000, 0)
+	if !GeneratedWindowAVEligible(slot0) || !GeneratedWindowAVNativeClockEligible(slot0) || GeneratedWindowClosureEligible(slot0) {
+		t.Fatalf("expected V3 eligibility for audio copy + sidecar subtitles: %+v", slot0)
+	}
+	args0, err := BuildArgs(slot0, 1)
+	if err != nil {
+		t.Fatalf("BuildArgs slot 0 audio copy failed: %v", err)
+	}
+	if !hasArgumentPair(args0, "-c:a", "copy") || !hasArgumentPair(args0, "-output_ts_offset", "0.0400000") ||
+		!slices.Contains(args0, "-sn") || slices.Contains(args0, "-af") {
+		t.Fatalf("unexpected slot 0 audio copy args: %v", args0)
+	}
+
+	// Slot 15 audio copy + legacy Subtitle.Mode="hls" on MPEG-TS.
+	slot15TS := generatedAVWindowTestPlan("mpegts", 0, 900_900_000, 960_960_000, 15, 24000.0/1001.0, false)
+	slot15TS.AudioStreamIndex = 1
+	slot15TS.AudioCodec = "copy"
+	slot15TS.Subtitle = SubtitlePlan{Mode: "hls", StreamIndex: 2, Codec: "subrip"}
+	if !GeneratedWindowAVEligible(slot15TS) || !GeneratedWindowAVNativeClockEligible(slot15TS) {
+		t.Fatalf("expected V3 eligibility for MPEG-TS audio copy + legacy HLS subtitle: %+v", slot15TS)
+	}
+	args15TS, err := BuildArgs(slot15TS, 1)
+	if err != nil {
+		t.Fatalf("BuildArgs slot 15 TS audio copy failed: %v", err)
+	}
+	if !hasArgumentPair(args15TS, "-c:a", "copy") || !hasArgumentPair(args15TS, "-output_ts_offset", "90.0900000") ||
+		!slices.Contains(args15TS, "-sn") || slices.Contains(args15TS, "-af") {
+		t.Fatalf("unexpected slot 15 TS audio copy args: %v", args15TS)
+	}
+
+	// ValidateGeneratedAVWindowClosure with audio copy across compatible codecs & 44.1kHz TS dither.
+	for _, tc := range []struct {
+		name        string
+		segmentType string
+		audioCodec  string
+		sampleRate  int64
+		gapTicks    int64
+		wantOK      bool
+	}{
+		{"fmp4_aac_48k", "fmp4", "aac", 48000, 0, true},
+		{"fmp4_eac3_48k", "fmp4", "eac3", 48000, 0, true},
+		{"fmp4_mp3_rejected", "fmp4", "mp3", 48000, 0, false},
+		{"ts_mp3_44k_dither", "mpegts", "mp3", 44100, 1, true},
+		{"ts_mkv_aac_1ms_jitter", "mpegts", "aac", 48000, 60, true},
+		{"ts_mkv_aac_dropped_frame_rejected", "mpegts", "aac", 48000, 1920, false},
+		{"ts_ac3_48k", "mpegts", "ac3", 48000, 0, true},
+		{"ts_pcm_rejected", "mpegts", "pcm_s16le", 48000, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := makeAudioCopyPlan(tc.segmentType, 900_900_000, 960_960_000, 15)
+			var mux [MaxHLSRenditions]HLSMuxClock
+			var out [MaxHLSRenditions]GeneratedSegmentBounds
+			var lists [MaxHLSRenditions]MediaPlaylist
+			mux[0] = HLSMuxClock{Rendition: 0, TimeBaseNumerator: 1, TimeBaseDenominator: 24000, PTS: 0}
+			segName := "segment-000015.m4s"
+			initName := "init.mp4"
+			if tc.segmentType == "mpegts" {
+				segName, initName = "segment-000015.ts", ""
+			}
+			lists[0] = MediaPlaylist{
+				Type: "EVENT", Sequence: 15, Ended: true, InitName: initName,
+				Segments: []MediaSegment{{Number: 15, DurationTicks: 60_060_000, Discontinuity: true, Name: segName}},
+			}
+			audioTB := tc.sampleRate
+			firstAudioPTS := (900_900_000 * audioTB) / 10_000_000
+			endAudioPTS := (960_960_000 * audioTB) / 10_000_000
+			out[0] = GeneratedSegmentBounds{
+				InitializationSHA256: [32]byte{1},
+				SegmentSHA256:        [32]byte{2},
+				Video: GeneratedTrackBounds{
+					Present: true, Kind: "video", Codec: "h264",
+					TimeBase: GeneratedRational{Num: 1, Den: 24000},
+					FirstPTS: 2_162_160, LastPTS: 2_305_303, EndPTS: 2_306_304,
+					FirstPacketPTS: 2_162_160, LastPacketPTS: 2_305_303,
+					FirstDTS: 2_162_160, LastDTS: 2_305_303, EndDTS: 2_306_304,
+					MinPacketDuration: 1001, MaxPacketDuration: 1001,
+					PresentationDecodeAligned: true, PacketCount: 144, FirstKey: true,
+				},
+				Audio: GeneratedTrackBounds{
+					Present: true, Kind: "audio", Codec: tc.audioCodec,
+					TimeBase: GeneratedRational{Num: 1, Den: audioTB}, SampleRate: tc.sampleRate,
+					FirstPTS: firstAudioPTS, EndPTS: endAudioPTS, PacketCount: 250,
+					MaxPresentationGapTicks: tc.gapTicks, TotalPresentationGapTicks: tc.gapTicks * 10,
+				},
+			}
+			_, err := ValidateGeneratedAVWindowClosure(p, mux, out, lists)
+			if tc.wantOK && err != nil {
+				t.Fatalf("expected valid audio copy closure, got %v", err)
+			}
+			if !tc.wantOK && !errors.Is(err, ErrInvalidTimeline) {
+				t.Fatalf("expected ErrInvalidTimeline for %s, got %v", tc.name, err)
 			}
 		})
 	}

@@ -24,7 +24,7 @@ func hlsGeneratedWindowResourceName(plan transcode.Plan, resource hlsGeneratedWi
 		return ""
 	}
 	stem, extension := "window-segment", "ts"
-	switch plan.HLS.SegmentType {
+	switch transcode.GeneratedWindowSegmentType(plan) {
 	case "mpegts":
 		if resource.initialization {
 			return ""

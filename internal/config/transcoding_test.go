@@ -13,7 +13,7 @@ func transcodingConfigEnvironment(t *testing.T) {
 	t.Helper()
 	startupConfigEnvironment(t)
 	for _, name := range []string{
-		"GOBY_STARTUP_TIMEOUT", "GOBY_TRANSCODING_ENABLED", "GOBY_NATIVE_HLS_3S_PILOT", "GOBY_TRANSCODE_CACHE",
+		"GOBY_STARTUP_TIMEOUT", "GOBY_TRANSCODING_ENABLED", "GOBY_NATIVE_HLS_3S_PILOT", "GOBY_GENERATED_HLS_WINDOWS", "GOBY_TRANSCODE_CACHE",
 		"GOBY_TRANSCODE_THREADS", "GOBY_TRANSCODE_MAX_JOBS", "GOBY_TRANSCODE_MAX_USER_JOBS",
 		"GOBY_TRANSCODE_MAX_SESSION_JOBS", "GOBY_TRANSCODE_MAX_QUEUE_JOBS", "GOBY_TRANSCODE_MAX_RETAINED_JOBS",
 		"GOBY_TRANSCODE_MAX_CACHE_BYTES", "GOBY_TRANSCODE_MAX_JOB_BYTES", "GOBY_TRANSCODE_MIN_FREE_BYTES",
@@ -31,7 +31,7 @@ func TestTranscodingEnvironmentDefaultsAndExplicitDisable(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := cfg.Transcoding
-	if !c.Enabled || c.NativeHLS3SPilot || c.CacheDirectory != "/var/cache/goby/transcodes" ||
+	if !c.Enabled || c.NativeHLS3SPilot || c.GeneratedHLSWindows || c.CacheDirectory != "/var/cache/goby/transcodes" ||
 		c.Threads != 2 || c.MaxJobs != 2 || c.MaxUserJobs != 1 || c.MaxSessionJobs != 1 ||
 		c.MaxQueueJobs != 16 || c.MaxRetainedJobs != 128 || c.MaxCacheBytes != 20<<30 ||
 		c.MaxJobBytes != 8<<30 || c.MinFreeBytes != 512<<20 || c.MaxBitrate != 20_000_000 ||
@@ -70,6 +70,15 @@ func TestTranscodingEnvironmentEnablesNativeHLS3SPilotExplicitly(t *testing.T) {
 	}
 }
 
+func TestTranscodingEnvironmentEnablesGeneratedHLSWindowsExplicitly(t *testing.T) {
+	transcodingConfigEnvironment(t)
+	t.Setenv("GOBY_GENERATED_HLS_WINDOWS", "true")
+	cfg, err := Load()
+	if err != nil || !cfg.Transcoding.GeneratedHLSWindows {
+		t.Fatalf("explicit generated HLS windows: enabled=%v, error=%v", cfg.Transcoding.GeneratedHLSWindows, err)
+	}
+}
+
 func TestTranscodingEnvironmentRejectsMalformedAndOutOfRangeSettings(t *testing.T) {
 	transcodingConfigEnvironment(t)
 	for _, test := range []struct {
@@ -78,6 +87,7 @@ func TestTranscodingEnvironmentRejectsMalformedAndOutOfRangeSettings(t *testing.
 	}{
 		{"GOBY_TRANSCODING_ENABLED", []string{"yes", "enabled", " true "}},
 		{"GOBY_NATIVE_HLS_3S_PILOT", []string{"yes", "3", " true "}},
+		{"GOBY_GENERATED_HLS_WINDOWS", []string{"yes", "3", " true "}},
 		{"GOBY_TRANSCODE_CACHE", []string{".", "relative/cache", "/", "/var/cache/../transcodes", "/cache/", "//cache", `C:\cache`, "/cache\\child", "/cache\nchild", strings.Repeat("/a", 2049)}},
 		{"GOBY_TRANSCODE_THREADS", []string{"0", "-1", "65", "2.0", " 2 ", "9223372036854775808"}},
 		{"GOBY_TRANSCODE_MAX_JOBS", []string{"0", "65"}},

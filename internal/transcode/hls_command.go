@@ -197,7 +197,7 @@ func buildGeneratedHLSArgs(p Plan, threads int) ([]string, error) {
 			} else {
 				avoidNegative, segmentOptions = "disabled", "mpegts_copyts=1:avoid_negative_ts=disabled"
 			}
-			args = append(args, "-output_ts_offset", tickSeconds(generatedWindowAVOutputOffsetTicks(p)))
+			args = append(args, "-output_ts_offset", tickSeconds(GeneratedWindowAVOutputOffsetTicks(p)))
 		}
 		args = append(args, "-avoid_negative_ts", avoidNegative, "-max_muxing_queue_size", "1024", "-f", "hls", "-hls_segment_type", segmentType,
 			"-hls_time", strconv.Itoa(hlsTime), "-hls_list_size", "0", "-hls_playlist_type", "event", "-hls_flags", flags, "-start_number", strconv.Itoa(generatedHLSStartNumber(p)))

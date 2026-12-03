@@ -22,6 +22,7 @@ type hlsGeneratedWindowGraph struct {
 	endpoint        transcode.GeneratedSourceEndpointCertificate
 	timeline        transcode.Timeline
 	basePlan        transcode.Plan
+	clockVersion    uint8
 	fallback        bool
 	published       bool
 	slots           map[int]hlsGeneratedWindowBinding
@@ -282,7 +283,7 @@ func hlsGeneratedWindowVariantCount(plan transcode.Plan) (int, bool) {
 	if count < 0 || count == 1 || count > transcode.MaxHLSRenditions {
 		return 0, false
 	}
-	if plan.HLS.SegmentType == "mpegts" {
+	if transcode.GeneratedWindowSegmentType(plan) == "mpegts" {
 		return max(1, count), true
 	}
 	if plan.HLS.SegmentType == "fmp4" &&
@@ -331,7 +332,7 @@ func hlsGeneratedWindowBindingVariant(binding hlsGeneratedWindowBinding, variant
 // MAP and media share the already proved producer, but each role owns its
 // separate canonical artifact identity. Neither selection starts production.
 func hlsGeneratedWindowBindingResource(binding hlsGeneratedWindowBinding, resource hlsGeneratedWindowResource) (hlsGeneratedWindowBinding, bool) {
-	if !resource.initialization && binding.plan.HLS.SegmentType == "mpegts" {
+	if !resource.initialization && transcode.GeneratedWindowSegmentType(binding.plan) == "mpegts" {
 		if resource.number != planNumber(binding.plan) {
 			return hlsGeneratedWindowBinding{}, false
 		}

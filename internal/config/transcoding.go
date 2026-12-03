@@ -18,6 +18,7 @@ import (
 type TranscodingConfig struct {
 	Enabled               bool
 	NativeHLS3SPilot      bool
+	GeneratedHLSWindows   bool
 	CacheDirectory        string
 	Threads               int
 	MaxJobs               int
@@ -74,6 +75,10 @@ func loadTranscoding() (TranscodingConfig, error) {
 	c.NativeHLS3SPilot, err = strconv.ParseBool(env("GOBY_NATIVE_HLS_3S_PILOT", "false"))
 	if err != nil {
 		return TranscodingConfig{}, fmt.Errorf("GOBY_NATIVE_HLS_3S_PILOT must be a boolean")
+	}
+	c.GeneratedHLSWindows, err = strconv.ParseBool(env("GOBY_GENERATED_HLS_WINDOWS", "false"))
+	if err != nil {
+		return TranscodingConfig{}, fmt.Errorf("GOBY_GENERATED_HLS_WINDOWS must be a boolean")
 	}
 	for _, field := range []struct {
 		name     string

@@ -125,20 +125,22 @@ func (b *generatedBoundsBudget) failure() error {
 type generatedBoundsInterval struct{ start, end int64 }
 
 type generatedBoundsTrack struct {
-	index       int64
-	bounds      GeneratedTrackBounds
-	streamSeen  bool
-	minDuration int64
-	intervals   [maxGeneratedBoundsIntervals]generatedBoundsInterval
-	intervalsN  int
+	index        int64
+	bounds       GeneratedTrackBounds
+	streamSeen   bool
+	minDuration  int64
+	usedTSJitter bool
+	intervals    [maxGeneratedBoundsIntervals]generatedBoundsInterval
+	intervalsN   int
 }
 
 // generatedBoundsOutput parses an envelope incrementally. Only one bounded
 // object and at most two tracks of bounded reordered intervals are retained.
 // All JSON is consumed, including after the final packet and stream records.
 type generatedBoundsOutput struct {
-	budget   *generatedBoundsBudget
-	state    uint8
+	budget                 *generatedBoundsBudget
+	allowCopyAudioTSJitter bool
+	state                  uint8
 	section  string
 	seen     uint8
 	key      [32]byte
@@ -501,7 +503,7 @@ func (w *generatedBoundsOutput) consumeRecord(data []byte) error {
 		if err != nil {
 			return err
 		}
-		return track.addPacket(packet)
+		return track.addPacket(packet, w.allowCopyAudioTSJitter)
 	case "streams":
 		var stream generatedBoundsStream
 		if err := generatedBoundsDecodeRecord(data, &stream, "index", "codec_type", "codec_name", "time_base", "sample_rate", "avg_frame_rate", "r_frame_rate", "start_time", "duration"); err != nil || stream.Index == nil || stream.Kind != "video" && stream.Kind != "audio" ||
@@ -571,7 +573,9 @@ func generatedBoundsTimeBase(value string) (GeneratedRational, error) {
 	return GeneratedRational{Num: num, Den: den}, nil
 }
 
-func (t *generatedBoundsTrack) addPacket(packet generatedBoundsPacket) error {
+const generatedBoundsCopyAudioTSJitterMax int64 = 90 // 1ms at 90kHz MPEG-TS clock
+
+func (t *generatedBoundsTrack) addPacket(packet generatedBoundsPacket, allowCopyAudioTSJitter bool) error {
 	b := &t.bounds
 	pts, dts, duration := *packet.PTS, *packet.DTS, *packet.Duration
 	key, discard, corrupt := false, false, false
@@ -630,12 +634,25 @@ func (t *generatedBoundsTrack) addPacket(packet generatedBoundsPacket) error {
 		b.PresentationDecodeAligned = pts == dts
 		t.minDuration = duration
 	} else {
-		if skip != 0 || dts <= b.LastDTS || dts < b.EndDTS || dts > b.EndDTS && (b.EndDTS == math.MaxInt64 || dts != b.EndDTS+1) {
+		if skip != 0 || dts <= b.LastDTS {
 			return ErrTimelineProbe
 		}
 		if dts != b.EndDTS {
-			b.MaxDecodeGapTicks = 1
-			b.TotalDecodeGapTicks++
+			diff := dts - b.EndDTS
+			absDiff := diff
+			if absDiff < 0 {
+				absDiff = -absDiff
+			}
+			if diff == 1 {
+				b.MaxDecodeGapTicks = max(b.MaxDecodeGapTicks, 1)
+				b.TotalDecodeGapTicks++
+			} else if allowCopyAudioTSJitter && absDiff <= generatedBoundsCopyAudioTSJitterMax && absDiff < t.minDuration/2 {
+				t.usedTSJitter = true
+				b.MaxDecodeGapTicks = max(b.MaxDecodeGapTicks, absDiff)
+				b.TotalDecodeGapTicks += absDiff
+			} else {
+				return ErrTimelineProbe
+			}
 		}
 		b.FirstPTS = min(b.FirstPTS, pts)
 		b.LastPTS = max(b.LastPTS, pts)
@@ -649,41 +666,67 @@ func (t *generatedBoundsTrack) addPacket(packet generatedBoundsPacket) error {
 	b.PacketCount++
 	b.LastPacketPTS, b.LastPacketDuration, b.LastFlags = pts, duration, *packet.Flags
 	b.DiscardPadding, b.HasDiscard, b.HasCorrupt = padding, b.HasDiscard || discard, b.HasCorrupt || corrupt
-	return t.addPresentationInterval(pts, pts+duration)
+	return t.addPresentationInterval(pts, pts+duration, allowCopyAudioTSJitter)
 }
 
-func (t *generatedBoundsTrack) addPresentationInterval(start, end int64) error {
+func (t *generatedBoundsTrack) addPresentationInterval(start, end int64, allowCopyAudioTSJitter bool) error {
 	position := 0
 	for position < t.intervalsN && t.intervals[position].start < start {
 		position++
 	}
-	if position > 0 && t.intervals[position-1].end > start || position < t.intervalsN && end > t.intervals[position].start {
-		return ErrTimelineProbe
+	maxJitter := int64(0)
+	if allowCopyAudioTSJitter && t.minDuration > 2 {
+		maxJitter = min(generatedBoundsCopyAudioTSJitterMax, t.minDuration/2-1)
+	}
+	var leftDiff, rightDiff int64
+	if position > 0 {
+		leftDiff = start - t.intervals[position-1].end
+		if leftDiff < 0 && (-leftDiff > maxJitter || !allowCopyAudioTSJitter) {
+			return ErrTimelineProbe
+		}
+	}
+	if position < t.intervalsN {
+		rightDiff = t.intervals[position].start - end
+		if rightDiff < 0 && (-rightDiff > maxJitter || !allowCopyAudioTSJitter) {
+			return ErrTimelineProbe
+		}
 	}
 	// Merge adjacent presentation intervals, allowing only a one-clock-unit
-	// rounding difference. The final minimum-duration check prevents this
-	// allowance from hiding a complete one-unit frame or sample packet.
+	// rounding difference (or bounded <=1ms jitter for MPEG-TS stream-copied audio).
 	allowRounding := t.minDuration > 1
-	left := position > 0 && (t.intervals[position-1].end == start || allowRounding && t.intervals[position-1].end < math.MaxInt64 && t.intervals[position-1].end+1 == start)
-	right := position < t.intervalsN && (end == t.intervals[position].start || allowRounding && end < math.MaxInt64 && end+1 == t.intervals[position].start)
-	if left && t.intervals[position-1].end != start || right && end != t.intervals[position].start {
-		t.bounds.MaxPresentationGapTicks = 1
+	leftAbs := leftDiff
+	if leftAbs < 0 {
+		leftAbs = -leftAbs
 	}
-	if left && t.intervals[position-1].end != start {
-		t.bounds.TotalPresentationGapTicks++
+	rightAbs := rightDiff
+	if rightAbs < 0 {
+		rightAbs = -rightAbs
 	}
-	if right && end != t.intervals[position].start {
-		t.bounds.TotalPresentationGapTicks++
+	left := position > 0 && (leftDiff == 0 || allowRounding && leftDiff == 1 || allowCopyAudioTSJitter && leftAbs <= maxJitter)
+	right := position < t.intervalsN && (rightDiff == 0 || allowRounding && rightDiff == 1 || allowCopyAudioTSJitter && rightAbs <= maxJitter)
+	if left && leftDiff != 0 {
+		if leftDiff < 0 || leftDiff > 1 {
+			t.usedTSJitter = true
+		}
+		t.bounds.MaxPresentationGapTicks = max(t.bounds.MaxPresentationGapTicks, leftAbs)
+		t.bounds.TotalPresentationGapTicks += leftAbs
+	}
+	if right && rightDiff != 0 {
+		if rightDiff < 0 || rightDiff > 1 {
+			t.usedTSJitter = true
+		}
+		t.bounds.MaxPresentationGapTicks = max(t.bounds.MaxPresentationGapTicks, rightAbs)
+		t.bounds.TotalPresentationGapTicks += rightAbs
 	}
 	switch {
 	case left && right:
-		t.intervals[position-1].end = t.intervals[position].end
+		t.intervals[position-1].end = max(t.intervals[position-1].end, max(end, t.intervals[position].end))
 		copy(t.intervals[position:], t.intervals[position+1:t.intervalsN])
 		t.intervalsN--
 	case left:
-		t.intervals[position-1].end = end
+		t.intervals[position-1].end = max(t.intervals[position-1].end, end)
 	case right:
-		t.intervals[position].start = start
+		t.intervals[position].start = min(t.intervals[position].start, start)
 	default:
 		if t.intervalsN == len(t.intervals) {
 			return ErrTimelineLimit
@@ -712,7 +755,7 @@ func (w *generatedBoundsOutput) finish(video bool) (GeneratedSegmentBounds, erro
 		}
 		switch bounds.Kind {
 		case "video":
-			if result.Video.Present || !bounds.FirstKey || bounds.HasDiscard || bounds.SkipSamples != 0 || bounds.DiscardPadding != 0 {
+			if track.usedTSJitter || result.Video.Present || !bounds.FirstKey || bounds.HasDiscard || bounds.SkipSamples != 0 || bounds.DiscardPadding != 0 {
 				return GeneratedSegmentBounds{}, ErrTimelineProbe
 			}
 			result.Video = bounds

@@ -95,6 +95,7 @@ func (h *hlsRuntime) selectManualGeneratedMode(session *hlsSession) error {
 	}
 	if h.generatedWindowsEnabled && session.windowGraph == nil {
 		session.windowGraph = &hlsGeneratedWindowGraph{fallback: true}
+		h.windowMetrics.fallbacksManual.Add(1)
 	}
 	return nil
 }

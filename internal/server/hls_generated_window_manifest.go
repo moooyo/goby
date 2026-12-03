@@ -30,7 +30,7 @@ func hlsGeneratedWindowManifest(session *hlsSession, graph *hlsGeneratedWindowGr
 		return nil, errInvalidHLSManifest
 	}
 	version := 3
-	switch plan.HLS.SegmentType {
+	switch transcode.GeneratedWindowSegmentType(plan) {
 	case "mpegts":
 	case "fmp4":
 		version = 7
@@ -93,6 +93,9 @@ func (h *hlsRuntime) publishGeneratedWindowGraph(session *hlsSession, graph *hls
 	if session.closed || session.ctx.Err() != nil || session.windowGraph != graph || graph == nil || graph.fallback {
 		return false
 	}
-	graph.published = true
+	if !graph.published {
+		graph.published = true
+		h.windowMetrics.recordPublished(graph.clockVersion)
+	}
 	return true
 }

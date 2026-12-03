@@ -75,10 +75,12 @@ func (h *hlsRuntime) prepareGeneratedWindowGraph(ctx context.Context, session *h
 		}
 		eligible := transcode.GeneratedWindowClosureEligible(session.key.plan) ||
 			(transcode.GeneratedWindowAVEligible(session.key.plan) && h.supportsGeneratedAVWindowWaiter())
+		segType := transcode.GeneratedWindowSegmentType(session.key.plan)
 		if _, supported := h.manager.(hlsGeneratedWindowJobs); !supported ||
 			!eligible ||
-			(session.key.plan.HLS.SegmentType != "mpegts" && session.key.plan.HLS.SegmentType != "fmp4") {
+			(segType != "mpegts" && segType != "fmp4") {
 			session.windowGraph = &hlsGeneratedWindowGraph{fallback: true}
+			h.windowMetrics.fallbacksIneligible.Add(1)
 			session.mu.Unlock()
 			return nil, nil
 		}
@@ -86,6 +88,7 @@ func (h *hlsRuntime) prepareGeneratedWindowGraph(ctx context.Context, session *h
 			// A presentation with an already advertised complete-source producer
 			// retains that mode for this immutable output revision.
 			session.windowGraph = &hlsGeneratedWindowGraph{fallback: true}
+			h.windowMetrics.fallbacksProducer.Add(1)
 			session.mu.Unlock()
 			return nil, nil
 		}
@@ -304,6 +307,7 @@ func (h *hlsRuntime) generatedGraphSourceEvidence(ctx context.Context, session *
 		endpoint:        endpoint,
 		timeline:        timeline,
 		basePlan:        base,
+		clockVersion:    initial.HLS.Window.NativeClockVersion,
 		slots:           make(map[int]hlsGeneratedWindowBinding),
 		zeroRange:       evidence.zeroRange,
 		tailRange:       evidence.tailRange,
@@ -364,7 +368,9 @@ func (h *hlsRuntime) runGeneratedGraphPreparation(session *hlsSession, pending *
 			session.mu.Lock()
 			pending.anchorTicks, pending.anchorEndTicks = plan.StartTicks, plan.HLS.Window.EndTicks
 			session.mu.Unlock()
+			started := time.Now()
 			record, binding, err = h.closedGeneratedWindow(pending.ctx, session, graph, input, graph.endpoint, plan, sourceInfo)
+			h.windowMetrics.recordSlotProduce(time.Since(started), err)
 		}
 	}
 	session.mu.Lock()
@@ -399,6 +405,7 @@ func (h *hlsRuntime) runGeneratedGraphPreparation(session *hlsSession, pending *
 			session.windowGraph = graph
 			attached = true
 			session.accessed = time.Now()
+			h.windowMetrics.graphsPrepared.Add(1)
 		}
 	}
 	if (err != nil || fallback) && record.ID != "" && !cleanupHandled {
@@ -412,6 +419,7 @@ func (h *hlsRuntime) runGeneratedGraphPreparation(session *hlsSession, pending *
 		current = session.admission == pending && !session.closed && session.ctx.Err() == nil && pending.ctx.Err() == nil && !session.demand.paused
 		if current {
 			session.windowGraph = &hlsGeneratedWindowGraph{fallback: true}
+			h.windowMetrics.fallbacksEvidence.Add(1)
 			err = nil
 		} else {
 			err = pending.ctx.Err()

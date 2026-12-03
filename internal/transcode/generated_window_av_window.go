@@ -8,24 +8,56 @@ import (
 
 // GeneratedWindowNativeClockV3 binds bounded generated HLS windows across
 // supported software/hardware video encoders (H.264, HEVC, and fMP4-only AV1),
-// optional AAC audio, scaling, validated software/VAAPI/Vulkan video filters,
-// and integer or standard NTSC rational CFR (24000/1001, 30000/1001, 60000/1001)
+// optional AAC audio transcode or compatible audio stream copy, HLS sidecar
+// text subtitles, scaling, validated software/VAAPI/Vulkan video filters, and
+// integer or standard NTSC rational CFR (24000/1001, 30000/1001, 60000/1001)
 // for both MPEG-TS and fMP4 outputs.
 // Versions 1 and 2 retain their stricter silent integer-CFR contracts.
 const GeneratedWindowNativeClockV3 uint8 = 3
 
 // generatedWindowAVZeroOffsetTicks is an exact 40ms positive clock offset used
-// at slot 0 when AAC audio is present. 40ms exceeds 1024-sample AAC priming at
+// at slot 0 when audio is present. 40ms exceeds 1024-sample AAC priming at
 // both 48kHz (21.33ms) and 44.1kHz (23.22ms) while dividing evenly into 90kHz,
 // 24kHz, 30kHz, 60kHz, 48kHz, and 44.1kHz timebases, avoiding both 33-bit
 // MPEG-TS PTS wrap and negative fMP4 tfdt without distorting frame-0 duration.
 const generatedWindowAVZeroOffsetTicks int64 = 400_000
 
-func generatedWindowAVOutputOffsetTicks(p Plan) int64 {
+// GeneratedWindowAVOutputOffsetTicks returns the exact post-mux output clock
+// origin in ticks for a NativeClockV3 window slot. Slot 0 with audio shifts by
+// +40ms to accommodate AAC encoder or source priming; all other slots align
+// directly to p.StartTicks.
+func GeneratedWindowAVOutputOffsetTicks(p Plan) int64 {
 	if p.StartTicks == 0 && p.AudioStreamIndex >= 0 {
 		return generatedWindowAVZeroOffsetTicks
 	}
 	return p.StartTicks
+}
+
+// GeneratedWindowSegmentType resolves an omitted HLS.SegmentType on a TS plan
+// to "mpegts", preserving explicit "mpegts" and "fmp4" values.
+func GeneratedWindowSegmentType(p Plan) string {
+	if p.HLS.SegmentType == "" && (p.Container == "ts" || p.Container == "mpegts") {
+		return "mpegts"
+	}
+	return p.HLS.SegmentType
+}
+
+// GeneratedWindowAudioCopyCodecSupported reports whether codec is an accepted
+// stream-copied audio codec for NativeClockV3 HLS segmentType output.
+func GeneratedWindowAudioCopyCodecSupported(codec, segmentType string) bool {
+	if segmentType == "" {
+		segmentType = "mpegts"
+	}
+	switch codec {
+	case "aac", "ac3", "eac3":
+		return segmentType == "mpegts" || segmentType == "fmp4"
+	case "mp3":
+		return segmentType == "mpegts"
+	case "opus", "flac":
+		return segmentType == "fmp4"
+	default:
+		return false
+	}
 }
 
 // GeneratedWindowFrameRate resolves an integer (1..60) or standard NTSC
@@ -153,20 +185,23 @@ func BuildGeneratedAVWindowTimeline(durationTicks int64, segmentSeconds int, fps
 // GeneratedWindowAVEligible identifies finite generated HLS plans eligible for
 // NativeClockV3 bounded window production: software or hardware video encoding
 // (H.264, HEVC, and fMP4-only AV1 across software/VAAPI/QSV/NVENC), optional
-// AAC audio transcode, integer or standard NTSC rational CFR, scaling, and
-// validated software/VAAPI/Vulkan video filters (deinterlace and HDR/DV tone mapping).
+// AAC audio transcode or compatible audio stream copy, HLS sidecar text
+// subtitles, integer or standard NTSC rational CFR, scaling, and validated
+// software/VAAPI/Vulkan video filters (deinterlace and HDR/DV tone mapping).
 func GeneratedWindowAVEligible(p Plan) bool {
 	if _, err := validateHardwarePlan(p); err != nil {
 		return false
 	}
 	_, encode := hardwareSelection(p.Hardware)
+	segType := GeneratedWindowSegmentType(p)
 	if p.OutputMode != "" || p.SourceMode != "" || p.SegmentMode != "" || !GeneratedHLS(p) ||
 		p.VideoStreamIndex < 0 || !VideoEncodingSupported(p.VideoCodec) ||
 		VideoEncoder(p.VideoCodec, encode) == "" ||
 		validateVideoEncoding(p) != nil || ValidateVideoFilters(p) != nil ||
-		p.Subtitle.Mode != "" || HasHLSSubtitles(p) ||
-		(p.HLS.SegmentType != "mpegts" && p.HLS.SegmentType != "fmp4") ||
-		(p.VideoCodec == "av1" && p.HLS.SegmentType != "fmp4") ||
+		(p.Subtitle.Mode != "" && p.Subtitle.Mode != "hls") ||
+		ValidateHLSSubtitlePlan(p) != nil ||
+		(segType != "mpegts" && segType != "fmp4") ||
+		(p.VideoCodec == "av1" && segType != "fmp4") ||
 		p.AudioSampleSeek || p.CopyTimestamps ||
 		(p.HLS.RenditionCount != 0 && (p.HLS.RenditionCount < 2 || p.HLS.RenditionCount > MaxHLSRenditions)) {
 		return false
@@ -175,17 +210,26 @@ func GeneratedWindowAVEligible(p Plan) bool {
 		return false
 	}
 	if p.AudioStreamIndex >= 0 {
-		if p.AudioStreamIndex == p.VideoStreamIndex || p.AudioCodec != "aac" {
+		if p.AudioStreamIndex == p.VideoStreamIndex {
 			return false
 		}
-		sampleRate := p.AudioSampleRate
-		if sampleRate == 0 {
-			sampleRate = 48000
-		}
-		if sampleRate != 48000 && sampleRate != 44100 {
-			return false
-		}
-		if p.AudioChannels < 0 || p.AudioChannels > 6 {
+		switch p.AudioCodec {
+		case "aac":
+			sampleRate := p.AudioSampleRate
+			if sampleRate == 0 {
+				sampleRate = 48000
+			}
+			if sampleRate != 48000 && sampleRate != 44100 {
+				return false
+			}
+			if p.AudioChannels < 0 || p.AudioChannels > 6 {
+				return false
+			}
+		case "copy":
+			if p.AudioBitrate != 0 || p.AudioChannels != 0 || p.AudioSampleRate != 0 {
+				return false
+			}
+		default:
 			return false
 		}
 	} else if p.AudioCodec != "" {
@@ -207,7 +251,7 @@ func GeneratedWindowAVNativeClockEligible(p Plan) bool {
 	if err != nil || p.HLS.Window.EndTicks-p.StartTicks > slotTicks {
 		return false
 	}
-	if p.HLS.SegmentType == "mpegts" && p.DurationTicks*generatedWindowNativeClockRate >= generatedWindowNativeClockHalfWrap*ticksPerSecond {
+	if GeneratedWindowSegmentType(p) == "mpegts" && p.DurationTicks*generatedWindowNativeClockRate >= generatedWindowNativeClockHalfWrap*ticksPerSecond {
 		return false
 	}
 	return true
@@ -245,19 +289,15 @@ func ValidateGeneratedAVWindowClosure(plan Plan, mux [MaxHLSRenditions]HLSMuxClo
 	isTail := plan.HLS.Window.EndTicks == plan.DurationTicks
 	framePeriod := new(big.Rat).SetFrac64(fpsDen, fpsNum)
 	framePeriodTicks := (ticksPerSecond*fpsDen + fpsNum - 1) / fpsNum
-	outputOriginTicks := generatedWindowAVOutputOffsetTicks(plan)
+	outputOriginTicks := GeneratedWindowAVOutputOffsetTicks(plan)
 	startSec := generatedTicksSeconds(outputOriginTicks)
 	endSec := generatedTicksSeconds(outputOriginTicks + spanTicks)
 	spanSec := generatedTicksSeconds(spanTicks)
 
-	sampleRate := int64(plan.AudioSampleRate)
-	if sampleRate == 0 {
-		sampleRate = 48000
+	planSampleRate := int64(plan.AudioSampleRate)
+	if planSampleRate == 0 {
+		planSampleRate = 48000
 	}
-	// AAC encoder priming is 1024 samples (~21.33ms at 48kHz); allow 2048 samples
-	// of priming/shift envelope on start and 4096 samples on frame-quantized end.
-	audioStartTol := new(big.Rat).SetFrac64(2048, sampleRate)
-	audioEndTol := new(big.Rat).SetFrac64(4096, sampleRate)
 	videoStartTol := new(big.Rat).SetFrac64(1, 1000) // <=1ms tolerance for 90kHz quantization
 	videoSpanTol := new(big.Rat).Mul(framePeriod, big.NewRat(2, 1))
 	renditionTol := new(big.Rat).SetFrac64(1, 1000) // 1ms cross-rendition tolerance
@@ -281,12 +321,13 @@ func ValidateGeneratedAVWindowClosure(plan Plan, mux [MaxHLSRenditions]HLSMuxClo
 			}
 			continue
 		}
+		segType := GeneratedWindowSegmentType(plan)
 		list := lists[index]
 		if !list.Ended || list.Type != "EVENT" || list.Sequence != int64(closure.Number) ||
 			len(list.Segments) != 1 || list.Segments[0].Number != int64(closure.Number) ||
 			!list.Segments[0].Discontinuity ||
-			plan.HLS.SegmentType == "fmp4" && list.InitName == "" ||
-			plan.HLS.SegmentType == "mpegts" && list.InitName != "" {
+			segType == "fmp4" && list.InitName == "" ||
+			segType == "mpegts" && list.InitName != "" {
 			return invalid()
 		}
 		listDiff := list.Segments[0].DurationTicks - spanTicks
@@ -303,11 +344,11 @@ func ValidateGeneratedAVWindowClosure(plan Plan, mux [MaxHLSRenditions]HLSMuxClo
 		}
 
 		bounds := outputs[index]
-		if bounds.SegmentSHA256 == ([32]byte{}) || plan.HLS.SegmentType == "fmp4" && bounds.InitializationSHA256 == ([32]byte{}) {
+		if bounds.SegmentSHA256 == ([32]byte{}) || segType == "fmp4" && bounds.InitializationSHA256 == ([32]byte{}) {
 			return invalid()
 		}
 		video := bounds.Video
-		allowMPEGTSClockDither := plan.HLS.SegmentType == "mpegts" && fpsDen == 1001
+		allowMPEGTSClockDither := segType == "mpegts" && fpsDen == 1001
 		videoGapsOK := video.TotalPresentationGapTicks == 0 && video.TotalDecodeGapTicks == 0
 		if allowMPEGTSClockDither {
 			// In 90kHz MPEG-TS, 1001/24000s = 3753.75 ticks (and 1001/30000s = 3003,
@@ -367,15 +408,41 @@ func ValidateGeneratedAVWindowClosure(plan Plan, mux [MaxHLSRenditions]HLSMuxClo
 				return invalid()
 			}
 		} else {
-			if !audio.Present || audio.Kind != "audio" || audio.Codec != "aac" ||
+			audioCodecOK := audio.Codec == "aac"
+			sampleRate := planSampleRate
+			startTolSamples, endTolSamples := int64(2048), int64(4096)
+			if plan.AudioCodec == "copy" {
+				audioCodecOK = GeneratedWindowAudioCopyCodecSupported(audio.Codec, segType)
+				if audio.SampleRate <= 0 {
+					return invalid()
+				}
+				sampleRate = audio.SampleRate
+				// Stream-copied audio keeps source packet boundaries around the
+				// seek cut (e.g. 1024-sample AAC, 1536-sample AC-3/EAC-3, 1152-sample MP3).
+				startTolSamples, endTolSamples = 4096, 8192
+			} else if audio.SampleRate > 0 && audio.SampleRate != sampleRate {
+				return invalid()
+			}
+			audioGapsOK := audio.TotalPresentationGapTicks == 0
+			if segType == "mpegts" {
+				if plan.AudioCodec == "copy" {
+					// Stream-copied audio from 1ms-resolution containers (e.g. MKV)
+					// carries up to 1ms (90 ticks @ 90kHz) PTS quantization jitter
+					// per packet while preserving every frame (1920+ ticks/frame).
+					audioGapsOK = audio.MaxPresentationGapTicks <= 90 && audio.TotalPresentationGapTicks <= audio.PacketCount*45
+				} else if sampleRate > 0 && (90000%sampleRate != 0 && sampleRate%90000 != 0) {
+					// 44.1kHz packets in 90kHz MPEG-TS can dither by 1 clock tick (11.1us).
+					audioGapsOK = audio.MaxPresentationGapTicks <= 1 && audio.TotalPresentationGapTicks <= audio.PacketCount
+				}
+			}
+			if !audio.Present || audio.Kind != "audio" || !audioCodecOK ||
 				audio.PacketCount < 1 || audio.HasCorrupt ||
 				audio.TimeBase.Num <= 0 || audio.TimeBase.Den <= 0 ||
-				audio.TotalPresentationGapTicks != 0 {
+				!audioGapsOK {
 				return invalid()
 			}
-			if audio.SampleRate > 0 && audio.SampleRate != sampleRate {
-				return invalid()
-			}
+			audioStartTol := new(big.Rat).SetFrac64(startTolSamples, sampleRate)
+			audioEndTol := new(big.Rat).SetFrac64(endTolSamples, sampleRate)
 			audioFirst := generatedClockSeconds(audio.FirstPTS, audio.TimeBase.Num, audio.TimeBase.Den)
 			audioEnd := generatedClockSeconds(audio.EndPTS, audio.TimeBase.Num, audio.TimeBase.Den)
 			if generatedRatAbs(new(big.Rat).Sub(audioFirst, startSec)).Cmp(audioStartTol) > 0 ||

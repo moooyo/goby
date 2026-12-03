@@ -18,7 +18,10 @@ func (h *hlsRuntime) checkGeneratedWindowHead(ctx context.Context, session *hlsS
 		owned := !session.closed && session.ctx.Err() == nil && graphID == session.id && graph != nil && !graph.fallback && graph.published
 		if owned {
 			if _, playlist := hlsGeneratedWindowPlaylistVariant(session.key.plan, name); !playlist {
-				owned = false
+				_, seq, subPlaylist, subAllowed := hlsSubtitleArtifact(session.key.plan, name, session.subtitleView)
+				if !subAllowed || (!subPlaylist && seq >= int64(len(graph.timeline.Segments))) {
+					owned = false
+				}
 			}
 		}
 		nativeDuration := int64(0)

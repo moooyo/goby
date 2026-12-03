@@ -29,6 +29,10 @@ const generatedBoundsProbeTimeout = 30 * time.Second
 // copier EOF, successful group retirement and unchanged input identities.
 // The evidence does not replace a physical-container or source-coverage proof.
 func MeasureGeneratedSegmentBounds(ctx context.Context, ffprobe string, initialization, segment *os.File, video bool) (GeneratedSegmentBounds, error) {
+	return measureGeneratedSegmentBounds(ctx, ffprobe, initialization, segment, video, false)
+}
+
+func measureGeneratedSegmentBounds(ctx context.Context, ffprobe string, initialization, segment *os.File, video, allowCopyAudioTSJitter bool) (GeneratedSegmentBounds, error) {
 	var result GeneratedSegmentBounds
 	if err := ctx.Err(); err != nil {
 		return result, err
@@ -81,7 +85,7 @@ func MeasureGeneratedSegmentBounds(ctx context.Context, ffprobe string, initiali
 	defer cancel()
 	input.ctx = processCtx
 	budget := &generatedBoundsBudget{cancel: cancel}
-	output := &generatedBoundsOutput{budget: budget}
+	output := &generatedBoundsOutput{budget: budget, allowCopyAudioTSJitter: allowCopyAudioTSJitter}
 	diagnostics := &generatedBoundsDiagnostics{budget: budget}
 	command := exec.CommandContext(processCtx, executable,
 		"-v", "error", "-threads", "1", "-err_detect", "crccheck+bitstream+buffer+explode",

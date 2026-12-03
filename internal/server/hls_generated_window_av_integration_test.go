@@ -418,3 +418,240 @@ func TestHTTPGeneratedAVWindowScaledAndDeinterlacedDistantSeek(t *testing.T) {
 		t.Fatalf("missing video/audio stream in slot 15 probe: %+v", probed.Streams)
 	}
 }
+
+func TestHTTPGeneratedAVWindowAudioCopySubtitlesConfigAndObservability(t *testing.T) {
+	ffmpeg, ffprobe := os.Getenv("GOBY_FFMPEG"), os.Getenv("GOBY_FFPROBE")
+	if ffmpeg == "" || ffprobe == "" {
+		t.Skip("GOBY_FFMPEG and GOBY_FFPROBE are required for audio-copy/subtitle/observability V3 verification")
+	}
+	f, accounts := newClientSessionHTTPAccounts(t, 8*time.Minute)
+	root := t.TempDir()
+	srtPath := filepath.Join(t.TempDir(), "cues.srt")
+	srtContent := "1\n00:00:02,000 --> 00:00:04,000\nSlot zero cue\n\n2\n00:01:31,500 --> 00:01:33,500\nDistant slot fifteen cue\n"
+	if err := os.WriteFile(srtPath, []byte(srtContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Build a real 24000/1001 H.264 + 48kHz stereo AAC + embedded SubRip MKV (100.1s).
+	path := filepath.Join(root, "Generated.AV.AudioCopy.Subtitles.mkv")
+	hlsHTTPMediaCommand(t, ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-filter_threads", "1",
+		"-f", "lavfi", "-i", "color=c=teal:s=160x96:r=24000/1001:d=100.1",
+		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=100.1",
+		"-i", srtPath,
+		"-map", "0:v:0", "-map", "1:a:0", "-map", "2:s:0",
+		"-c:v", "libx264", "-threads:v", "1", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+		"-bf", "0", "-g", "24", "-keyint_min", "24", "-sc_threshold", "0",
+		"-b:v", "512k", "-minrate", "512k", "-maxrate", "512k", "-bufsize", "1024k",
+		"-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "128k",
+		"-c:s", "srt", "-metadata:s:s:0", "language=eng", "-metadata:s:s:0", "title=English",
+		path)
+	f.app.notifier.Close()
+	closeFixtureCatalogForReplacement(t, f)
+	catalog, err := library.New(f.pool, media.Prober{FFprobePath: ffprobe, Timeout: 30 * time.Second}, []string{root})
+	if err != nil {
+		t.Fatalf("create audio-copy/subtitle catalog: %v", err)
+	}
+	installFixtureCatalog(t, f, catalog)
+	f.app.notifier = newUserDataNotifier(catalog, f.app.eventHub)
+	t.Cleanup(func() { f.app.notifier.Close() })
+	f.app.cfg.FFmpegPath, f.app.cfg.FFprobePath = ffmpeg, ffprobe
+	f.app.cfg.MediaRoots = []string{root}
+	// Enable generated HLS windows strictly through the production config field.
+	f.app.cfg.Transcoding = config.TranscodingConfig{
+		Enabled: true, GeneratedHLSWindows: true, CacheDirectory: t.TempDir(), Threads: 1,
+		MaxJobs: 2, MaxUserJobs: 2, MaxSessionJobs: 2, MaxQueueJobs: 8, MaxRetainedJobs: 32,
+		MaxCacheBytes: 64 << 20, MaxJobBytes: 16 << 20, MinFreeBytes: 1 << 20,
+		MaxBitrate: 2_000_000, MaxWidth: 1920, MaxHeight: 1080, MaxAudioChannels: 2,
+	}
+	f.cfg = f.app.cfg
+	initializeFixtureSettings(t, f)
+	runtime, err := newHLSRuntime(f.ctx, f.app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !runtime.generatedWindowsEnabled {
+		t.Fatal("TranscodingConfig.GeneratedHLSWindows=true did not enable generated windows on hlsRuntime")
+	}
+	f.app.hls = runtime
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := runtime.Close(ctx); err != nil {
+			t.Errorf("close runtime: %v", err)
+		}
+	})
+	collection, err := catalog.CreateLibrary(f.ctx, "V3 AudioCopy Sub Movies", "movies", []string{root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	(&streamHTTPFixture{f: f}).rescan(t, collection.ID)
+	listed, err := catalog.QueryItems(f.ctx, library.Query{UserID: accounts.admin.userID, ParentID: collection.ID, Recursive: true, Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var item library.Item
+	for _, candidate := range listed.Items {
+		if candidate.Path == path && !candidate.IsFolder {
+			item = candidate
+			break
+		}
+	}
+	if item.ID == "" {
+		t.Fatal("MKV with audio and subtitle was not scanned")
+	}
+	h := &hlsHTTPFixture{f: f, accounts: accounts, ffmpeg: ffmpeg, ffprobe: ffprobe, path: path, libraryID: collection.ID, item: item}
+	h.policy(t, true)
+	f.handler = f.app.Handler()
+	h.server = httptest.NewServer(f.handler)
+	t.Cleanup(h.server.Close)
+
+	// Verify admin observability endpoint auth & query-param guard before playback.
+	unauthMetrics := f.request(t, http.MethodGet, "/admin/v1/runtime/hls-windows", nil, nil)
+	expectStatus(t, unauthMetrics, http.StatusUnauthorized)
+	adminCookie, _ := f.adminLogin(t)
+	badQueryMetrics := f.request(t, http.MethodGet, "/admin/v1/runtime/hls-windows?foo=bar", nil, nil, adminCookie)
+	expectStatus(t, badQueryMetrics, http.StatusBadRequest)
+
+	owner := h.accounts.viewer
+	for _, container := range []string{"mp4", "ts"} {
+		t.Run(container, func(t *testing.T) {
+			body := map[string]any{
+				"EnableDirectPlay": false, "EnableDirectStream": false, "EnableTranscoding": true,
+				"AllowVideoStreamCopy": false, "AllowAudioStreamCopy": true,
+				"StartTimeTicks": 900_900_000, "MaxStreamingBitrate": 2_000_000,
+				"AudioStreamIndex": 1, "SubtitleStreamIndex": 2,
+				"DeviceProfile": map[string]any{
+					"TranscodingProfiles": []map[string]any{{
+						"Type": "Video", "Container": container, "Protocol": "hls",
+						"VideoCodec": "h264", "AudioCodec": "aac",
+						"EnableAdaptiveBitrate": false, "MaxWidth": 160, "MaxHeight": 96, "SegmentLength": 6,
+					}},
+					"SubtitleProfiles": []map[string]any{{
+						"Format": "vtt", "Method": "Hls",
+					}},
+				},
+			}
+			response := h.request(t, http.MethodPost, "/emby/Items/"+h.item.ID+"/PlaybackInfo", body, owner.headers)
+			expectHLSHTTPStatus(t, response, http.StatusOK)
+			var negotiation struct {
+				PlayID       string           `json:"PlaySessionId"`
+				MediaSources []map[string]any `json:"MediaSources"`
+			}
+			if err := json.Unmarshal(response.body, &negotiation); err != nil || negotiation.PlayID == "" || len(negotiation.MediaSources) != 1 {
+				t.Fatalf("unexpected PlaybackInfo: %s %v", string(response.body), err)
+			}
+			masterURL, _ := negotiation.MediaSources[0]["TranscodingUrl"].(string)
+			parsed := hlsHTTPURL(t, masterURL, owner.headers.Get("X-Emby-Token"))
+			h.f.app.hls.mu.Lock()
+			session := h.f.app.hls.sessions[parsed.Query().Get("GobyHlsId")]
+			h.f.app.hls.mu.Unlock()
+			if session == nil {
+				t.Fatal("missing HLS session")
+			}
+			plan := session.key.plan
+			if plan.AudioCodec != "copy" || !transcode.HasHLSSubtitles(plan) || !transcode.GeneratedWindowAVEligible(plan) {
+				t.Fatalf("expected V3 audio-copy + HLS sidecar subtitle plan, got %+v", plan)
+			}
+
+			master := h.request(t, http.MethodGet, masterURL, nil, nil)
+			expectHLSHTTPStatus(t, master, http.StatusOK)
+			masterText := string(master.body)
+			if !strings.Contains(masterText, "#EXT-X-MEDIA:TYPE=SUBTITLES") || !strings.Contains(masterText, "SUBTITLES=\"subs\"") {
+				t.Fatalf("master playlist missing HLS subtitle rendition:\n%s", masterText)
+			}
+			var subPlaylistURL string
+			for _, line := range strings.Split(masterText, "\n") {
+				if strings.HasPrefix(line, "#EXT-X-MEDIA:TYPE=SUBTITLES") {
+					idx := strings.Index(line, "URI=\"")
+					if idx >= 0 {
+						rest := line[idx+len("URI=\""):]
+						if end := strings.IndexByte(rest, '"'); end >= 0 {
+							subPlaylistURL = rest[:end]
+						}
+					}
+				}
+			}
+			if subPlaylistURL == "" {
+				t.Fatalf("failed to parse subtitle playlist URI from master:\n%s", masterText)
+			}
+
+			// Fetch subtitle playlist first (exercises direct graph preparation via subtitle playlist too).
+			subPlaylist := h.request(t, http.MethodGet, subPlaylistURL, nil, nil)
+			expectHLSHTTPStatus(t, subPlaylist, http.StatusOK)
+			subText := string(subPlaylist.body)
+			if !strings.Contains(subText, "#EXT-X-PLAYLIST-TYPE:VOD\n") ||
+				!strings.Contains(subText, "#EXT-X-TARGETDURATION:7\n") ||
+				!strings.Contains(subText, "#EXT-X-ENDLIST\n") {
+				t.Fatalf("subtitle playlist did not publish VOD generated-window timeline:\n%s", subText)
+			}
+			subURLs := hlsHTTPManifestChildren(subPlaylist.body)
+			if len(subURLs) != 17 {
+				t.Fatalf("expected 17 subtitle slots, got %d", len(subURLs))
+			}
+
+			// Verify HEAD on subtitle segment URL with GobyHlsWindowGraphId succeeds.
+			subHead := h.request(t, http.MethodHead, subURLs[15], nil, nil)
+			expectHLSHTTPStatus(t, subHead, http.StatusOK)
+
+			// Verify slot 0 subtitle carries 40ms MPEGTS:3600 clock map and slot-0 cue.
+			sub0 := h.request(t, http.MethodGet, subURLs[0], nil, nil)
+			expectHLSHTTPStatus(t, sub0, http.StatusOK)
+			if !strings.Contains(string(sub0.body), "X-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:3600") ||
+				!strings.Contains(string(sub0.body), "Slot zero cue") ||
+				strings.Contains(string(sub0.body), "Distant slot fifteen cue") {
+				t.Fatalf("unexpected slot 0 WebVTT:\n%s", string(sub0.body))
+			}
+
+			// Verify slot 15 subtitle carries MPEGTS:0 clock map and slot-15 cue.
+			sub15 := h.request(t, http.MethodGet, subURLs[15], nil, nil)
+			expectHLSHTTPStatus(t, sub15, http.StatusOK)
+			if !strings.Contains(string(sub15.body), "X-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:0") ||
+				!strings.Contains(string(sub15.body), "Distant slot fifteen cue") ||
+				strings.Contains(string(sub15.body), "Slot zero cue") {
+				t.Fatalf("unexpected slot 15 WebVTT:\n%s", string(sub15.body))
+			}
+
+			// Fetch video playlist & exercise audio-copy slots 0, 15, and tail 16.
+			variants := hlsHTTPManifestChildren(master.body)
+			if len(variants) != 1 {
+				t.Fatalf("expected 1 video variant, got %d", len(variants))
+			}
+			manifestResp := h.request(t, http.MethodGet, variants[0], nil, nil)
+			expectHLSHTTPStatus(t, manifestResp, http.StatusOK)
+			mediaURLs := hlsHTTPManifestChildren(manifestResp.body)
+			if len(mediaURLs) != 17 {
+				t.Fatalf("expected 17 video slots, got %d", len(mediaURLs))
+			}
+			for _, slotNum := range []int{0, 15, 16} {
+				redirect, err := hlsGeneratedWindowHTTPDo(h.f.ctx, h, http.MethodGet, mediaURLs[slotNum], nil, nil)
+				if err != nil {
+					t.Fatalf("slot %d logical GET error: %v", slotNum, err)
+				}
+				expectHLSHTTPStatus(t, redirect, http.StatusTemporaryRedirect)
+				mediaBytes, err := hlsGeneratedWindowHTTPDo(h.f.ctx, h, http.MethodGet, redirect.header.Get("Location"), nil, nil)
+				if err != nil {
+					t.Fatalf("slot %d exact GET error: %v", slotNum, err)
+				}
+				expectHLSHTTPStatus(t, mediaBytes, http.StatusOK)
+				if len(mediaBytes.body) == 0 {
+					t.Fatalf("slot %d returned empty media bytes", slotNum)
+				}
+			}
+		})
+	}
+
+	// Verify GET /admin/v1/runtime/hls-windows reports accurate V3 metrics.
+	metricsResp := f.request(t, http.MethodGet, "/admin/v1/runtime/hls-windows", nil, nil, adminCookie)
+	expectStatus(t, metricsResp, http.StatusOK)
+	if metricsResp.Header().Get("Cache-Control") != "no-store" || metricsResp.Header().Get("Pragma") != "no-cache" {
+		t.Fatal("HLS windows metrics response was cacheable")
+	}
+	var metrics hlsGeneratedWindowMetricsDTO
+	if err := json.Unmarshal(metricsResp.Body.Bytes(), &metrics); err != nil {
+		t.Fatalf("unmarshal hls-windows metrics: %v", err)
+	}
+	if !metrics.Enabled || metrics.GraphsPrepared < 2 || metrics.GraphsPublishedV3 < 2 ||
+		metrics.SlotProductions < 6 || metrics.SlotCacheHits < 2 || metrics.SlotFailures != 0 ||
+		metrics.SubtitleManifests < 2 || metrics.SubtitleSegments < 4 {
+		t.Fatalf("unexpected hls-windows metrics snapshot: %+v", metrics)
+	}
+}

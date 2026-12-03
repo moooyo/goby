@@ -414,7 +414,7 @@ func (s *Server) hlsArtifact(audioOnly bool) http.HandlerFunc {
 			s.serveGeneratedWindowResourceAdmission(w, r.WithContext(work), session, input, playbackMediaInfo(source.Item), values["gobyhlswindowgraphid"], windowResource, resource, token, start)
 			return
 		}
-		if values["gobyhlswindowgraphid"] != "" && !strings.HasSuffix(name, ".m3u8") {
+		if values["gobyhlswindowgraphid"] != "" && !strings.HasSuffix(name, ".m3u8") && !strings.HasSuffix(name, ".vtt") {
 			s.hlsError(w, r, errHLSRequestInvalid)
 			return
 		}
@@ -492,14 +492,14 @@ func (s *Server) hlsArtifact(audioOnly bool) http.HandlerFunc {
 		if allowedSubtitle {
 			if !subtitlePlaylist {
 				var admissionErr error
-				policyDelivered, subtitleOnlyFailure, admissionErr = s.serveGeneratedHLSSubtitle(w, r.WithContext(admissionCtx), session, input, slot, sequence, view, producerID)
+				policyDelivered, subtitleOnlyFailure, admissionErr = s.serveGeneratedHLSSubtitle(w, r.WithContext(admissionCtx), session, input, playbackMediaInfo(source.Item), start, slot, sequence, view, producerID, values["gobyhlswindowgraphid"])
 				if admissionErr != nil && !handleAccounting(admissionErr, "hls_subtitle_manifest") {
 					s.logPlaybackFailure(work, "hls_subtitle_manifest", admissionErr)
 					s.hlsError(w, r, admissionErr)
 				}
 				return
 			}
-			proof, err := s.hls.subtitleMediaWindowProof(admissionCtx, session, input, producerID)
+			body, usedGraph, err := s.hls.generatedWindowSubtitleManifest(admissionCtx, session, input, playbackMediaInfo(source.Item), resource, token, start, slot, producerID, values["gobyhlswindowgraphid"], view)
 			if err != nil {
 				if !handleAccounting(err, "hls_subtitle_manifest") {
 					s.logPlaybackFailure(work, "hls_subtitle_manifest", err)
@@ -507,11 +507,21 @@ func (s *Server) hlsArtifact(audioOnly bool) http.HandlerFunc {
 				}
 				return
 			}
-			body, err := hlsSubtitleManifest(session, resource, token, start, slot, view, proof.list, proof.producerID)
-			if err != nil {
-				s.logPlaybackFailure(work, "hls_subtitle_manifest", err)
-				s.hlsError(w, r, err)
-				return
+			if !usedGraph {
+				proof, err := s.hls.subtitleMediaWindowProof(admissionCtx, session, input, producerID)
+				if err != nil {
+					if !handleAccounting(err, "hls_subtitle_manifest") {
+						s.logPlaybackFailure(work, "hls_subtitle_manifest", err)
+						s.hlsError(w, r, err)
+					}
+					return
+				}
+				body, err = hlsSubtitleManifest(session, resource, token, start, slot, view, proof.list, proof.producerID)
+				if err != nil {
+					s.logPlaybackFailure(work, "hls_subtitle_manifest", err)
+					s.hlsError(w, r, err)
+					return
+				}
 			}
 			if !s.revalidateGeneratedHLS(work, w, r, session) {
 				return

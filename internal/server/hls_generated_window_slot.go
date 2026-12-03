@@ -78,6 +78,7 @@ func (h *hlsRuntime) generatedWindowSlotResource(ctx context.Context, session *h
 			pin, openErr := h.generatedWindowExactArtifact(ctx, session, selected.producer.id, selected.artifactName)
 			if openErr == nil {
 				releaseReservation()
+				h.windowMetrics.slotCacheHits.Add(1)
 				return selected, pin, nil
 			}
 			if !generatedWindowCacheMiss(openErr) {
@@ -240,7 +241,9 @@ func (h *hlsRuntime) runGeneratedWindowSlotAdmission(session *hlsSession, graph 
 	var binding hlsGeneratedWindowBinding
 	err := pending.ctx.Err()
 	if acquired && err == nil {
+		started := time.Now()
 		record, binding, err = h.closedGeneratedWindow(pending.ctx, session, graph, source, graph.endpoint, pending.spec.Plan, sourceInfo)
+		h.windowMetrics.recordSlotProduce(time.Since(started), err)
 	}
 	session.mu.Lock()
 	current := session.admission == pending && session.admissionRevision == pending.revision && session.windowGraph == graph &&
