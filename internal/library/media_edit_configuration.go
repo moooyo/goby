@@ -44,12 +44,12 @@ func readMediaEditExecution(operation MediaOperation, ffmpeg, ffprobe, container
 
 func verifyMediaEditTools(ctx context.Context, execution mediaEditExecutionSnapshot) error {
 	for _, tool := range []struct{ path, hash string }{{execution.FFmpegPath, execution.FFmpegSHA256}, {execution.FFprobePath, execution.FFprobeSHA256}} {
-		if err := mediaEditTrustedToolPath(tool.path); err != nil {
+		before, err := mediaEditTrustedToolPath(tool.path)
+		if err != nil {
 			return err
 		}
-		before, err := os.Lstat(tool.path)
-		if err != nil || !before.Mode().IsRegular() || before.Mode().Perm()&0111 == 0 || before.Size() <= 0 || before.Size() > 512<<20 {
-			return errors.Join(ErrUnavailable, err)
+		if before.Size() <= 0 || before.Size() > 512<<20 {
+			return ErrUnavailable
 		}
 		file, err := os.Open(tool.path)
 		if err != nil {

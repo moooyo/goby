@@ -212,12 +212,41 @@ func (s *Store) captureDeletionTopology(ctx context.Context, target fileDeletion
 	return capture, nil
 }
 
+func sameFileDeletionSpec(first, second fileDeletionSpec, ignoreStage bool) bool {
+	if first.RelativePath != second.RelativePath || first.Identity != second.Identity ||
+		first.Size != second.Size || !first.ModifiedAt.Equal(second.ModifiedAt) ||
+		first.ChangeTimeNs != second.ChangeTimeNs {
+		return false
+	}
+	if !ignoreStage && (first.StageName != second.StageName || first.StageIdentity != second.StageIdentity ||
+		first.StagedChangeTimeNs != second.StagedChangeTimeNs) {
+		return false
+	}
+	return true
+}
+
 func sameFileDeletionTarget(first, second fileDeletionTarget) bool {
-	first.File.StageName, first.File.StageIdentity, first.File.StagedChangeTimeNs = "", "", 0
-	second.File.StageName, second.File.StageIdentity, second.File.StagedChangeTimeNs = "", "", 0
-	a, _ := encodeDeletionTarget(first)
-	b, _ := encodeDeletionTarget(second)
-	return string(a) == string(b)
+	if first.Kind != second.Kind || first.ItemID != second.ItemID || first.LibraryID != second.LibraryID ||
+		first.ParentID != second.ParentID || first.SubtitleIndex != second.SubtitleIndex ||
+		first.BindingRevision != second.BindingRevision || first.BindingFingerprint != second.BindingFingerprint ||
+		first.SourceTag != second.SourceTag || first.SourceHash != second.SourceHash {
+		return false
+	}
+	if first.File.Root.id != second.File.Root.id || first.File.Root.libraryID != second.File.Root.libraryID ||
+		first.File.Root.path != second.File.Root.path || first.File.Root.allowedPath != second.File.Root.allowedPath ||
+		first.File.Root.relativePath != second.File.Root.relativePath {
+		return false
+	}
+	if !sameFileDeletionSpec(first.File, second.File, true) {
+		return false
+	}
+	if (first.PrimaryFile == nil) != (second.PrimaryFile == nil) {
+		return false
+	}
+	if first.PrimaryFile != nil && !sameFileDeletionSpec(*first.PrimaryFile, *second.PrimaryFile, false) {
+		return false
+	}
+	return true
 }
 
 type mediaDeletionOperation struct {

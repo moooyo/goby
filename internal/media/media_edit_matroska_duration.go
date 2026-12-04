@@ -202,7 +202,7 @@ func restoreMediaEditMatroskaDurations(ctx context.Context, sourceFile, candidat
 	if len(patches) == 0 || len(patches) > mediaEditMaxStreams {
 		return nil, mediaEditContainerError("DURATION restoration has no bounded target")
 	}
-	if _, _, err := compareMediaEditDocuments(source, predicted, "mkv", removedIndex); err != nil {
+	if err := validateMediaEditDocuments(source, predicted, "mkv", removedIndex); err != nil {
 		return nil, err
 	}
 	if err := mediaEditCheckUnchanged(candidate, baseline); err != nil {
@@ -263,7 +263,9 @@ func restoreMediaEditMatroskaDurations(ctx context.Context, sourceFile, candidat
 			return nil, mediaEditDurationIOError(err)
 		}
 	}
-	if err := rewriteMediaEditMatroskaCRCs(ctx, candidate, candidateCRCs); err != nil {
+	// Skip the helper's intermediate verification pass; proveMediaEditMatroskaDurationRestoration
+	// immediately verifies all CRC scopes under the authoritative post-write snapshot.
+	if err := rewriteMediaEditMatroskaCRCsUnverified(ctx, candidate, candidateCRCs); err != nil {
 		return nil, err
 	}
 	after, err := candidate.Stat()

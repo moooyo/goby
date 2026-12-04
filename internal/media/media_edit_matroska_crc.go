@@ -60,6 +60,14 @@ func verifyMediaEditMatroskaCRCs(ctx context.Context, file *os.File, scopes []me
 // bytes per value are written. A failure can leave a partially repaired
 // candidate, which the caller must not publish. All values are verified again.
 func rewriteMediaEditMatroskaCRCs(ctx context.Context, file *os.File, scopes []mediaEditMatroskaCRC) error {
+	return rewriteMediaEditMatroskaCRCsMode(ctx, file, scopes, true)
+}
+
+func rewriteMediaEditMatroskaCRCsUnverified(ctx context.Context, file *os.File, scopes []mediaEditMatroskaCRC) error {
+	return rewriteMediaEditMatroskaCRCsMode(ctx, file, scopes, false)
+}
+
+func rewriteMediaEditMatroskaCRCsMode(ctx context.Context, file *os.File, scopes []mediaEditMatroskaCRC, verifyAfter bool) error {
 	ordered, size, err := prepareMediaEditMatroskaCRCs(ctx, file, scopes)
 	if err != nil {
 		return err
@@ -91,6 +99,9 @@ func rewriteMediaEditMatroskaCRCs(ctx context.Context, file *os.File, scopes []m
 	}
 	if err := checkMediaEditMatroskaCRCExtent(ctx, file, size); err != nil {
 		return err
+	}
+	if !verifyAfter {
+		return nil
 	}
 	if err := verifyMediaEditMatroskaCRCs(ctx, file, ordered); err != nil {
 		return err

@@ -248,6 +248,10 @@ func (s *Store) StageEmbeddedSubtitleRemoval(ctx context.Context, work MediaOper
 		}
 		progress(MediaOperationProgress{Stage: stage, Total: target.File.Size})
 	}
+	sourceBeforeRemux, err := capture.base.source.Stat()
+	if err != nil || sourceBeforeRemux.Size() != target.File.Size {
+		return MediaOperationResult{}, errors.Join(ErrSourceChanged, err)
+	}
 	proof, err := media.RemuxSubtitleRemoval(ctx, capture.base.source, candidate, media.SubtitleRemovalOptions{FFmpegPath: ffmpeg, FFprobePath: ffprobe, Container: container, StreamIndex: op.StreamIndex, MaxOutputBytes: outputBudget, Timeout: timeout})
 	if err != nil {
 		return MediaOperationResult{}, err
@@ -277,11 +281,15 @@ func (s *Store) StageEmbeddedSubtitleRemoval(ctx context.Context, work MediaOper
 	if err != nil {
 		return MediaOperationResult{}, err
 	}
-	sourceDigest, err := mediaEditDigest(ctx, capture.base.source, target.File.Size)
-	if err != nil {
-		return MediaOperationResult{}, err
+	// RemuxSubtitleRemoval already computed proof.SourceSHA256 on capture.base.source.
+	// Reuse it when the read-only source descriptor is completely unchanged since
+	// before remuxing, avoiding a redundant multi-GB source reread.
+	sourceAfter, err := capture.base.source.Stat()
+	if err != nil || !sameMediaSourceFile(sourceBeforeRemux, sourceAfter) || mediaEditStatChanged(sourceBeforeRemux, sourceAfter) {
+		return MediaOperationResult{}, errors.Join(ErrSourceChanged, err)
 	}
-	if proof.SourceSHA256 != sourceDigest || proof.CandidateSHA256 != digest {
+	sourceDigest := proof.SourceSHA256
+	if proof.CandidateSHA256 != digest {
 		return MediaOperationResult{}, ErrSourceChanged
 	}
 	if err := topology.Revalidate(ctx); err != nil {
@@ -384,19 +392,19 @@ func (s *Store) ApplyEmbeddedSubtitleRemoval(ctx context.Context, work MediaOper
 		}
 	}
 	if !published {
-		if _, err := capture.publish(ctx, journal.Candidate); err != nil {
+		if err := capture.publishForApply(ctx, journal.Candidate); err != nil {
 			if capture.attempted {
 				return MediaOperationResult{}, errors.Join(ErrMediaOperationRecovery, err)
 			}
 			return MediaOperationResult{}, err
 		}
-	}
-	// Once the prepared journal exists every error retains the source barrier.
-	if err := topology.Revalidate(ctx); err != nil {
-		return MediaOperationResult{}, errors.Join(ErrMediaOperationRecovery, err)
-	}
-	if err := verifyMediaEditDigests(ctx, capture, journal, true); err != nil {
-		return MediaOperationResult{}, errors.Join(ErrMediaOperationRecovery, err)
+		// Once the prepared journal exists every error retains the source barrier.
+		if err := topology.Revalidate(ctx); err != nil {
+			return MediaOperationResult{}, errors.Join(ErrMediaOperationRecovery, err)
+		}
+		if err := verifyMediaEditDigests(ctx, capture, journal, true); err != nil {
+			return MediaOperationResult{}, errors.Join(ErrMediaOperationRecovery, err)
+		}
 	}
 	if err := fileDeletionSyncDirectory(capture.base.stage); err != nil {
 		return MediaOperationResult{}, errors.Join(ErrMediaOperationRecovery, err)

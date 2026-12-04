@@ -377,33 +377,48 @@ func (s *Store) persistRegistry(ctx context.Context) error {
 	return nil
 }
 
+type verifiedLifecycle struct {
+	current State
+	plan    *Plan
+}
+
 func (s *Store) verify(ctx context.Context) error {
-	_, err := s.verifyState(ctx)
+	_, err := s.verifyLifecycle(ctx)
 	return err
 }
 
 func (s *Store) verifyState(ctx context.Context) (State, error) {
+	verified, err := s.verifyLifecycle(ctx)
+	return verified.current, err
+}
+
+func (s *Store) verifyLifecycle(ctx context.Context) (verifiedLifecycle, error) {
+	verified, _, err := s.verifyCapture(ctx, "", false)
+	return verified, err
+}
+
+func (s *Store) verifyCapture(ctx context.Context, captureID string, captureActive bool) (verifiedLifecycle, *GenerationFiles, error) {
 	if err := s.checkRoot(ctx); err != nil {
-		return State{}, err
+		return verifiedLifecycle{}, nil, err
 	}
 	for name, expected := range map[string]trackedFile{registryName: s.registryFile, activeName: s.activeFile, journalName: s.journalFile} {
 		if err := s.checkTracked(ctx, name, expected); err != nil {
-			return State{}, err
+			return verifiedLifecycle{}, nil, err
 		}
 	}
 	if err := s.validateRegistry(); err != nil {
-		return State{}, err
+		return verifiedLifecycle{}, nil, err
 	}
 	if err := s.validateManifest(s.active); err != nil {
-		return State{}, err
+		return verifiedLifecycle{}, nil, err
 	}
-	current, err := s.validateJournal()
+	verified, err := s.validateJournal()
 	if err != nil {
-		return State{}, err
+		return verifiedLifecycle{}, nil, err
 	}
 	names, err := listNames(s.directory)
 	if err != nil {
-		return State{}, err
+		return verifiedLifecycle{}, nil, err
 	}
 	allowed := map[string]bool{markerName: true, lockName: true, registryName: true, activeName: s.activeFile.Present, journalName: s.journalFile.Present}
 	for _, entry := range s.registry.Generations {
@@ -416,21 +431,51 @@ func (s *Store) verifyState(ctx context.Context) (State, error) {
 		if temporaryName(name) {
 			present, err := inspectInertRegular(ctx, s.directory, name, maxMetadataBytes)
 			if err != nil {
-				return State{}, err
+				return verifiedLifecycle{}, nil, err
 			}
 			if !present {
-				return State{}, ErrUnavailable
+				return verifiedLifecycle{}, nil, ErrUnavailable
 			}
 			continue
 		}
-		return State{}, ErrRecoveryRequired
+		return verifiedLifecycle{}, nil, ErrRecoveryRequired
 	}
-	for _, entry := range s.registry.Generations {
-		if err := s.verifyGeneration(ctx, entry); err != nil {
-			return State{}, err
+	targetID := captureID
+	if captureActive {
+		targetID = verified.current.GenerationID
+	}
+	var captured *GenerationFiles
+	var capturedEntry registeredGeneration
+	clearCaptured := func() {
+		if captured != nil {
+			clear(captured.Config)
+			clear(captured.Master)
+			captured = nil
 		}
 	}
-	return current, nil
+	for _, entry := range s.registry.Generations {
+		wantCapture := targetID != "" && entry.ID == targetID && entry.Complete
+		files, err := s.verifyGenerationCapture(ctx, entry, wantCapture)
+		if err != nil {
+			clearCaptured()
+			return verifiedLifecycle{}, nil, err
+		}
+		if wantCapture {
+			captured = files
+			capturedEntry = entry
+		}
+	}
+	if captured != nil {
+		if err := s.checkRoot(ctx); err != nil {
+			clearCaptured()
+			return verifiedLifecycle{}, nil, err
+		}
+		if err := checkNamed(s.directory, generationName(capturedEntry.ID), capturedEntry.Directory, true); err != nil {
+			clearCaptured()
+			return verifiedLifecycle{}, nil, err
+		}
+	}
+	return verified, captured, nil
 }
 
 func generationName(id string) string { return "generation-" + id }
@@ -456,32 +501,39 @@ func (s *Store) validateManifest(manifest *activeManifest) error {
 	return nil
 }
 
-func (s *Store) validateJournal() (State, error) {
+func (s *Store) validateJournal() (verifiedLifecycle, error) {
 	current := s.stateOf(s.active)
 	if s.journal == nil {
 		if s.registry.BaselineDigest != current.Digest {
-			return State{}, ErrRecoveryRequired
+			return verifiedLifecycle{}, ErrRecoveryRequired
 		}
-		return current, nil
+		return verifiedLifecycle{current: current}, nil
 	}
 	j := s.journal
 	if j.Version != 1 || j.DeploymentID != s.marker.DeploymentID || !validHex(j.ID, 32) {
-		return State{}, ErrRecoveryRequired
+		return verifiedLifecycle{}, ErrRecoveryRequired
 	}
 	if s.validateManifest(j.Before) != nil || s.validateManifest(&j.After) != nil {
-		return State{}, ErrRecoveryRequired
+		return verifiedLifecycle{}, ErrRecoveryRequired
 	}
 	before, after := s.stateOf(j.Before), s.stateOf(&j.After)
 	if before.Digest != j.BeforeDigest || after.Digest != j.AfterDigest || before.Revision == ^uint64(0) || after.Revision != before.Revision+1 {
-		return State{}, ErrRecoveryRequired
+		return verifiedLifecycle{}, ErrRecoveryRequired
 	}
 	if current != before && current != after {
-		return State{}, ErrRecoveryRequired
+		return verifiedLifecycle{}, ErrRecoveryRequired
 	}
 	if s.registry.BaselineDigest != before.Digest && (current != after || s.registry.BaselineDigest != after.Digest) {
-		return State{}, ErrRecoveryRequired
+		return verifiedLifecycle{}, ErrRecoveryRequired
 	}
-	return current, nil
+	status := PlanPrepared
+	if current == after {
+		status = PlanActivated
+	}
+	return verifiedLifecycle{
+		current: current,
+		plan:    &Plan{ID: j.ID, Before: before, After: after, Status: status},
+	}, nil
 }
 
 func (s *Store) findGeneration(id string) (registeredGeneration, bool) {

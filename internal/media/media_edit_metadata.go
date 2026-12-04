@@ -198,6 +198,15 @@ func mediaEditDispositionArgument(value any) (string, error) {
 }
 
 func compareMediaEditDocuments(source, candidate mediaEditDocument, container string, removedIndex int) (string, []MediaEditStreamEvidence, error) {
+	return compareMediaEditDocumentsWithDigest(source, candidate, container, removedIndex, true)
+}
+
+func validateMediaEditDocuments(source, candidate mediaEditDocument, container string, removedIndex int) error {
+	_, _, err := compareMediaEditDocumentsWithDigest(source, candidate, container, removedIndex, false)
+	return err
+}
+
+func compareMediaEditDocumentsWithDigest(source, candidate mediaEditDocument, container string, removedIndex int, computeDigest bool) (string, []MediaEditStreamEvidence, error) {
 	if err := source.admit(container, removedIndex); err != nil {
 		return "", nil, err
 	}
@@ -222,14 +231,15 @@ func compareMediaEditDocuments(source, candidate mediaEditDocument, container st
 	}
 	var pairs []MediaEditStreamEvidence
 	var signatures []map[string]any
+	outputOrdinal := 0
 	for _, stream := range source.Streams {
 		index, _ := mediaEditInteger(stream["index"])
 		if int(index) == removedIndex {
 			continue
 		}
-		output := candidate.Streams[len(pairs)]
+		output := candidate.Streams[outputOrdinal]
 		outputIndex, err := mediaEditInteger(output["index"])
-		if err != nil || outputIndex != int64(len(pairs)) {
+		if err != nil || outputIndex != int64(outputOrdinal) {
 			return "", nil, fmt.Errorf("%w: candidate stream mapping differs", ErrSubtitleRemovalUnsupported)
 		}
 		originalSignature, err := mediaEditStreamSignature(stream)
@@ -240,10 +250,16 @@ func compareMediaEditDocuments(source, candidate mediaEditDocument, container st
 		if err != nil || !reflect.DeepEqual(originalSignature, outputSignature) {
 			return "", nil, fmt.Errorf("%w: retained stream %d metadata differs", ErrSubtitleRemovalUnsupported, index)
 		}
-		codecType, _ := stream["codec_type"].(string)
-		extradata, _ := stream["extradata_hash"].(string)
-		pairs = append(pairs, MediaEditStreamEvidence{SourceIndex: int(index), CandidateIndex: int(outputIndex), CodecType: codecType, ExtradataSHA256: strings.TrimPrefix(extradata, "SHA256:")})
-		signatures = append(signatures, originalSignature)
+		outputOrdinal++
+		if computeDigest {
+			codecType, _ := stream["codec_type"].(string)
+			extradata, _ := stream["extradata_hash"].(string)
+			pairs = append(pairs, MediaEditStreamEvidence{SourceIndex: int(index), CandidateIndex: int(outputIndex), CodecType: codecType, ExtradataSHA256: strings.TrimPrefix(extradata, "SHA256:")})
+			signatures = append(signatures, originalSignature)
+		}
+	}
+	if !computeDigest {
+		return "", nil, nil
 	}
 	digest, err := mediaEditJSONDigest(map[string]any{"version": mediaEditProofVersion, "format": sourceFormat, "chapters": sourceChapters, "streams": signatures})
 	return digest, pairs, err

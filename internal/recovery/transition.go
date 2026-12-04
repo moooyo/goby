@@ -2,8 +2,8 @@ package recovery
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -533,13 +533,14 @@ func sameRetained(first, second *recoverydb.Retained) bool {
 		return false
 	}
 	// Minor PostgreSQL upgrades do not change the PG17 canonical serializer.
-	a, b := *first, *second
-	a.Facts.PostgreSQLVersion, b.Facts.PostgreSQLVersion = "", ""
-	a.Facts.PostgreSQLVersionNum /= 10000
-	b.Facts.PostgreSQLVersionNum /= 10000
-	x, err := json.Marshal(a)
-	y, other := json.Marshal(b)
-	return err == nil && other == nil && string(x) == string(y)
+	a, b := first.Facts, second.Facts
+	return first.Marker == second.Marker && first.RawMarker == second.RawMarker &&
+		first.Database == second.Database && first.Role == second.Role &&
+		a.SchemaVersion == b.SchemaVersion && a.SchemaSHA256 == b.SchemaSHA256 &&
+		a.ProbeVersion == b.ProbeVersion && a.PostgreSQLVersionNum/10000 == b.PostgreSQLVersionNum/10000 &&
+		a.DatabaseSchema == b.DatabaseSchema && a.ServerID == b.ServerID &&
+		(a.MigrationChecksums == nil) == (b.MigrationChecksums == nil) && slices.Equal(a.MigrationChecksums, b.MigrationChecksums) &&
+		(a.Tables == nil) == (b.Tables == nil) && slices.Equal(a.Tables, b.Tables)
 }
 
 func validateSwitchData(ctx context.Context, tx pgx.Tx, master []byte, cfg config.Config) error {

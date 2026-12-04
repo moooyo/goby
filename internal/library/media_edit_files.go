@@ -236,7 +236,7 @@ func (capture *mediaEditCapture) createCandidateWithIO(ctx context.Context, stat
 	return capture.candidate, nil
 }
 
-func (capture *mediaEditCapture) validateCandidate(ctx context.Context, expected mediaEditFile, renamed bool) error {
+func (capture *mediaEditCapture) validateCandidateIdentity(ctx context.Context, expected mediaEditFile, renamed bool) error {
 	if capture == nil || capture.base == nil || capture.candidate == nil || !expected.valid() {
 		return ErrUnavailable
 	}
@@ -253,6 +253,13 @@ func (capture *mediaEditCapture) validateCandidate(ctx context.Context, expected
 	if err != nil || openErr != nil || !expected.matches(named, renamed) || !expected.matches(opened, renamed) || !sameMediaSourceFile(named, opened) {
 		return ErrSourceChanged
 	}
+	return nil
+}
+
+func (capture *mediaEditCapture) validateCandidate(ctx context.Context, expected mediaEditFile, renamed bool) error {
+	if err := capture.validateCandidateIdentity(ctx, expected, renamed); err != nil {
+		return err
+	}
 	digest, err := mediaEditDigest(ctx, capture.candidate, expected.Size)
 	if err != nil {
 		return err
@@ -268,12 +275,29 @@ func (capture *mediaEditCapture) validateCandidate(ctx context.Context, expected
 // The old source remains at the private payload name after success; no cleanup
 // routine is permitted to interpret that name as a disposable candidate.
 func (capture *mediaEditCapture) publish(ctx context.Context, expected mediaEditFile) (os.FileInfo, error) {
+	return capture.publishMode(ctx, expected, true)
+}
+
+// publishForApply exchanges an already digest-verified candidate and lets the
+// apply coordinator run the single post-exchange verification and directory sync.
+func (capture *mediaEditCapture) publishForApply(ctx context.Context, expected mediaEditFile) error {
+	_, err := capture.publishMode(ctx, expected, false)
+	return err
+}
+
+func (capture *mediaEditCapture) publishMode(ctx context.Context, expected mediaEditFile, fullVerifyAndSync bool) (os.FileInfo, error) {
 	if capture == nil || capture.base == nil || capture.attempted {
 		return nil, ErrUnavailable
 	}
 	base := capture.base
-	if err := capture.validateCandidate(ctx, expected, false); err != nil {
-		return nil, err
+	if fullVerifyAndSync {
+		if err := capture.validateCandidate(ctx, expected, false); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := capture.validateCandidateIdentity(ctx, expected, false); err != nil {
+			return nil, err
+		}
 	}
 	name := filepath.Base(filepath.FromSlash(base.spec.RelativePath))
 	if err := base.verifyPayload(base.parent, name, base.spec.ChangeTimeNs); err != nil {
@@ -290,6 +314,9 @@ func (capture *mediaEditCapture) publish(ctx context.Context, expected mediaEdit
 	held, heldErr := base.source.Stat()
 	if err != nil || heldErr != nil || !base.spec.matches(original, 0) || !base.spec.matches(held, 0) || !sameMediaSourceFile(original, held) {
 		return nil, ErrSourceChanged
+	}
+	if !fullVerifyAndSync {
+		return nil, nil
 	}
 	if err := capture.validateCandidate(ctx, expected, true); err != nil {
 		return nil, err

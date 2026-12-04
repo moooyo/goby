@@ -230,7 +230,7 @@ func restoreTarget(ctx context.Context, target *pgxpool.Pool, archive io.Reader,
 	if err != nil {
 		return result, err
 	}
-	if !equalJSON(tables, facts.Tables) {
+	if !sameTables(tables, facts.Tables) {
 		return result, ErrArchive
 	}
 	var serverID string

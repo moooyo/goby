@@ -1,9 +1,9 @@
 package backuppg
 
 import (
-	"bytes"
 	"context"
 	"io"
+	"slices"
 
 	"github.com/moooyo/goby/internal/backupformat"
 )
@@ -41,11 +41,18 @@ func ValidateDump(ctx context.Context, archive io.Reader, facts backupformat.Sou
 	for _, table := range facts.Tables {
 		expected[table.Name] = table.Rows
 	}
-	sink := &dumpValidationSink{expected: expected}
 	return decodeCommand(ctx, options, archive, func(decoded io.Reader) error {
-		return Decode(ctx, decoded, catalog, sink, DecodeOptions{MaxBytes: options.MaxDumpBytes,
+		return decodeValidateRows(ctx, decoded, catalog, expected, DecodeOptions{MaxBytes: options.MaxDumpBytes,
 			AllowEmptyManagedArtwork: factsOmitManagedArtwork(facts)})
 	})
+}
+
+func sameMigrations(a, b []backupformat.MigrationFact) bool {
+	return (a == nil) == (b == nil) && slices.Equal(a, b)
+}
+
+func sameTables(a, b []backupformat.TableFact) bool {
+	return (a == nil) == (b == nil) && slices.Equal(a, b)
 }
 
 // Both preflight and restoration accept the same compiled catalog and source
@@ -58,7 +65,7 @@ func archiveCatalog(facts backupformat.SourceFacts, options Options) (Catalog, [
 	if err != nil {
 		return Catalog{}, nil, err
 	}
-	if facts.SchemaSHA256 != catalog.SHA256 || !equalJSON(facts.MigrationChecksums, migrations) || len(facts.Tables) != len(catalog.Tables) {
+	if facts.SchemaSHA256 != catalog.SHA256 || !sameMigrations(facts.MigrationChecksums, migrations) || len(facts.Tables) != len(catalog.Tables) {
 		return Catalog{}, nil, ErrArchive
 	}
 	for index, table := range catalog.Tables {
@@ -67,43 +74,4 @@ func archiveCatalog(facts backupformat.SourceFacts, options Options) (Catalog, [
 		}
 	}
 	return catalog, migrations, nil
-}
-
-type dumpValidationSink struct {
-	expected map[string]int64
-}
-
-func (sink *dumpValidationSink) Copy(ctx context.Context, table TableSpec, data io.Reader) (int64, error) {
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	var counter dumpRowCounter
-	if _, err := io.CopyBuffer(&counter, data, make([]byte, 64<<10)); err != nil {
-		return 0, err
-	}
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	expected, exists := sink.expected[table.Name]
-	if !exists || counter.rows != expected {
-		return 0, ErrArchive
-	}
-	return counter.rows, nil
-}
-
-func (*dumpValidationSink) SetSequence(ctx context.Context, _ SequenceSpec, _ int64, _ bool) error {
-	// Decode already validates the trusted sequence identity and value range.
-	// Consumer maxima require the restored database and remain Restore's job.
-	return ctx.Err()
-}
-
-type dumpRowCounter struct {
-	rows int64
-}
-
-func (counter *dumpRowCounter) Write(data []byte) (int, error) {
-	// The shared decoder rejects raw embedded newlines and returns only bytes
-	// from canonical COPY records, so each LF represents one validated row.
-	counter.rows += int64(bytes.Count(data, []byte{'\n'}))
-	return len(data), nil
 }
