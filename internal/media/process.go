@@ -219,6 +219,9 @@ func startConventionalMediaProcessWithCapability(ctx context.Context, command *e
 		process.probeChild.notStarted()
 		return nil, err
 	}
+	if backgroundMediaProcess(ctx) && command.Process != nil {
+		lowerBackgroundProcessPriority(command.Process.Pid)
+	}
 	process.probeChild.started()
 	// Capture the original direct child before launching any retirement worker.
 	// A capture failure retains the actual permit and the registered owner.
