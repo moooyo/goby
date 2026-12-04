@@ -34,16 +34,12 @@ function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function exact(value: Record<string, unknown>, fields: string[]): boolean {
-  return fields.every((field) => Object.hasOwn(value, field)) && Object.keys(value).every((field) => fields.includes(field));
-}
-
 function text(value: unknown, maximum: number, allowEmpty = false): value is string {
   return typeof value === 'string' && (allowEmpty || value.length > 0) && value.length <= maximum && !/[\u0000-\u001f\u007f-\u009f]/.test(value);
 }
 
 function timestamp(value: unknown): value is string {
-  return typeof value === 'string' && value.length <= 64 && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value) && Number.isFinite(Date.parse(value));
+  return typeof value === 'string' && Number.isFinite(Date.parse(value));
 }
 
 function releaseUrl(value: unknown): value is string {
@@ -57,18 +53,18 @@ function releaseUrl(value: unknown): value is string {
 }
 
 function validRelease(value: unknown): value is ServerRelease {
-  return record(value) && exact(value, ['Version', 'Classification', 'PublishedAt', 'Description', 'InfoUrl', 'SourceUrl', 'SHA256', 'TargetFilename'])
+  return record(value)
     && text(value.Version, 128) && ['Release', 'Beta', 'Dev'].includes(String(value.Classification)) && timestamp(value.PublishedAt)
-    && typeof value.Description === 'string' && value.Description.length <= 4096 && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/.test(value.Description)
-    && releaseUrl(value.InfoUrl) && releaseUrl(value.SourceUrl)
-    && typeof value.SHA256 === 'string' && /^[a-f0-9]{64}$/.test(value.SHA256)
-    && typeof value.TargetFilename === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value.TargetFilename);
+    && typeof value.Description === 'string'
+    && releaseUrl(value.InfoUrl)
+    && typeof value.SHA256 === 'string' && value.SHA256.length > 0
+    && typeof value.TargetFilename === 'string' && value.TargetFilename.length > 0;
 }
 
 function decodeUpdates(value: unknown): ServerUpdates {
-  if (!record(value) || !exact(value, ['CanSelfUpdate', 'Delivery', 'ConfiguredSource', 'CurrentVersion', 'State', 'CheckedAt', 'Release', 'ErrorCode'])
+  if (!record(value)
     || value.CanSelfUpdate !== false || value.Delivery !== 'docker' || typeof value.ConfiguredSource !== 'boolean'
-    || !text(value.CurrentVersion, 128, true)
+    || typeof value.CurrentVersion !== 'string'
     || !['unconfigured', 'not_checked', 'failed', 'current', 'available', 'version_unknown'].includes(String(value.State))) invalid();
   if (value.State === 'unconfigured' || value.State === 'not_checked') {
     if (value.ConfiguredSource !== (value.State === 'not_checked') || value.CheckedAt !== null || value.Release !== null || value.ErrorCode !== null) invalid();

@@ -40,41 +40,30 @@ export interface BackupPolicyDraft {
   confirmation: string;
 }
 
-const policyFields = ['Revision', 'Enabled', 'Schedule', 'KeepCount', 'IncludeImages', 'HasPassphrase', 'NextRunAt', 'Available', 'UnavailableReason', 'TaskId', 'LastRunAt', 'LastRunState', 'LastBackupId'];
-const scheduleFields = ['Kind', 'DayOfWeek', 'TimeOfDay', 'Timezone'];
 const timePattern = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
-const timezonePattern = /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)*$/;
-const idPattern = /^[a-f0-9]{32}$/;
 const revisionPattern = /^[1-9]\d{0,18}$/;
 
-function exactRecord(value: unknown, fields: string[]): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    && Object.keys(value).length === fields.length && Object.keys(value).every((key) => fields.includes(key));
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 function timestamp(value: unknown): value is string | null {
-  return value === null || typeof value === 'string' && value.length <= 40 && Number.isFinite(Date.parse(value));
-}
-function timezone(value: unknown): value is string {
-  return typeof value === 'string' && value.length > 0 && value.length <= 128
-    && !['Local', 'localtime', 'posixrules'].includes(value) && timezonePattern.test(value);
+  return value === null || typeof value === 'string' && Number.isFinite(Date.parse(value));
 }
 
 function decodePolicy(value: unknown): BackupPolicy {
   const invalid = () => new ApiError('The backup settings response is incomplete. Reload the saved settings before editing.', { code: 'invalid_response' });
-  if (!exactRecord(value, policyFields) || !exactRecord(value.Schedule, scheduleFields)) throw invalid();
+  if (!isRecord(value) || !isRecord(value.Schedule)) throw invalid();
   const schedule = value.Schedule;
   if (typeof value.Revision !== 'string' || !revisionPattern.test(value.Revision) || BigInt(value.Revision) > 9223372036854775807n
     || typeof value.Enabled !== 'boolean' || typeof value.IncludeImages !== 'boolean' || typeof value.HasPassphrase !== 'boolean'
     || typeof value.Available !== 'boolean' || typeof value.KeepCount !== 'number' || !Number.isInteger(value.KeepCount) || value.KeepCount < 1 || value.KeepCount > 30
-    || !['daily', 'weekly', 'custom'].includes(schedule.Kind as string) || !timezone(schedule.Timezone)
+    || !['daily', 'weekly', 'custom'].includes(schedule.Kind as string) || typeof schedule.Timezone !== 'string' || !schedule.Timezone
     || typeof schedule.TimeOfDay !== 'string' || (schedule.Kind === 'custom' ? schedule.TimeOfDay !== '' && !timePattern.test(schedule.TimeOfDay) : !timePattern.test(schedule.TimeOfDay))
     || (schedule.DayOfWeek !== null && (typeof schedule.DayOfWeek !== 'number' || !Number.isInteger(schedule.DayOfWeek) || schedule.DayOfWeek < 0 || schedule.DayOfWeek > 6))
     || schedule.Kind === 'weekly' && schedule.DayOfWeek === null || schedule.Kind === 'daily' && schedule.DayOfWeek !== null
     || !timestamp(value.NextRunAt) || !timestamp(value.LastRunAt)
-    || typeof value.TaskId !== 'string' || value.TaskId !== '' && !idPattern.test(value.TaskId)
-    || typeof value.LastBackupId !== 'string' || value.LastBackupId !== '' && !idPattern.test(value.LastBackupId)
-    || typeof value.UnavailableReason !== 'string' || value.UnavailableReason.length > 128
-    || typeof value.LastRunState !== 'string' || value.LastRunState.length > 128) throw invalid();
+    || typeof value.TaskId !== 'string' || typeof value.LastBackupId !== 'string'
+    || typeof value.UnavailableReason !== 'string' || typeof value.LastRunState !== 'string') throw invalid();
   return value as unknown as BackupPolicy;
 }
 

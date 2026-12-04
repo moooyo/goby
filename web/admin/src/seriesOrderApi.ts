@@ -27,7 +27,7 @@ const count = (value: unknown) => Number.isSafeInteger(value) && (value as numbe
 const text = (value: unknown, maximum: number) => typeof value === 'string' && new TextEncoder().encode(value).length <= maximum;
 const order = (value: unknown): value is SeriesOrder => value === 'Aired' || value === 'Dvd' || value === 'Absolute';
 const revision = (value: unknown) => typeof value === 'string' && /^(0|[1-9]\d{0,18})$/.test(value) && BigInt(value) <= 9223372036854775807n;
-const hash = (value: unknown, empty = false) => typeof value === 'string' && (empty && value === '' || /^[a-f0-9]{64}$/.test(value));
+const hash = (value: unknown, empty = false) => typeof value === 'string' && (empty ? true : value.length > 0);
 const time = (value: unknown) => value === null || typeof value === 'string' && Number.isFinite(Date.parse(value));
 function invalid(): never { throw new ApiError('The series order response is incomplete. Reload before editing.', { code: 'invalid_response' }); }
 async function request<T>(target: string, options: AuthenticatedRequestOptions = {}): Promise<T> {

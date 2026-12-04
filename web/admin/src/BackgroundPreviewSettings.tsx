@@ -4,7 +4,7 @@ import { Alert, Box, Button, CircularProgress, Dialog, DialogActions, DialogCont
 import { ApiError, isAbortError } from './api';
 import { ErrorNotice } from './components';
 import { fieldError } from './formFields';
-import { backgroundPreviewApi, validBackgroundPreviewProfile } from './backgroundPreviewApi';
+import { backgroundPreviewApi } from './backgroundPreviewApi';
 import type { BackgroundPreviewConfiguration, BackgroundPreviewProfile } from './backgroundPreviewApi';
 import { mediaPanelSx } from './MediaPagePrimitives';
 
@@ -22,7 +22,7 @@ function parse(draft: Draft) {
   const errors: Partial<Record<keyof BackgroundPreviewProfile, string>> = {};
   for (const { key, min, max } of fields) if (!/^\d+$/.test(draft[key]) || !Number.isSafeInteger(profile[key]) || profile[key] < min || profile[key] > max) errors[key] = `请输入 ${min.toLocaleString(adminLocale())}–${max.toLocaleString(adminLocale())} 之间的整数。`;
   if (![640, 960, 1280, 1920].includes(profile.MaxWidth)) errors.MaxWidth = '请选择支持的画面宽度。';
-  return { profile: Object.keys(errors).length === 0 && validBackgroundPreviewProfile(profile) ? profile : undefined, errors };
+  return { profile: Object.keys(errors).length === 0 ? profile : undefined, errors };
 }
 
 export function BackgroundPreviewSettings({ onStateChange, onLibraries, onTasks }: {

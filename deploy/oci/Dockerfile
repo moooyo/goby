@@ -103,16 +103,16 @@ RUN chmod 0755 /usr/local/bin/goby-entrypoint \
       -t 6 -ac 2 -f chromaprint -fp_format raw /usr/share/goby/toolchain/runtime-chromaprint.raw \
     && test -s /usr/share/goby/toolchain/runtime-chromaprint.raw \
     && /opt/goby-intro-fingerprint/bin/goby-intro-fingerprint --describe > /usr/share/goby/toolchain/runtime-fingerprint-description.json \
-    && fingerprint_sha256=$(sha256sum /opt/goby-intro-fingerprint/bin/goby-intro-fingerprint | cut -d ' ' -f 1) \
-    && printf '{"enabled":true,"cacheDirectory":"/var/cache/goby/analysis","fingerprintPath":"/opt/goby-intro-fingerprint/bin/goby-intro-fingerprint","fingerprintSHA256":"%s"}\n' "$fingerprint_sha256" > /usr/share/goby/media-analysis.json \
-    && chmod 0644 /usr/share/goby/media-analysis.json \
     && /usr/lib/postgresql/17/bin/pg_dump --version > /usr/share/goby/toolchain/pg-dump-version.txt \
     && grep -Eq '^pg_dump \(PostgreSQL\) 17\.' /usr/share/goby/toolchain/pg-dump-version.txt \
     && /usr/lib/postgresql/17/bin/pg_restore --version > /usr/share/goby/toolchain/pg-restore-version.txt \
     && grep -Eq '^pg_restore \(PostgreSQL\) 17\.' /usr/share/goby/toolchain/pg-restore-version.txt \
     && sha256sum /usr/local/bin/goby /opt/ffmpeg/9.0.1/bin/ffmpeg /opt/ffmpeg/9.0.1/bin/ffprobe \
       /usr/lib/postgresql/17/bin/pg_dump /usr/lib/postgresql/17/bin/pg_restore \
-      /opt/goby-intro-fingerprint/bin/goby-intro-fingerprint > /usr/share/goby/runtime-executables.sha256
+      /opt/goby-intro-fingerprint/bin/goby-intro-fingerprint > /usr/share/goby/runtime-executables.sha256 \
+    && fingerprint_sha256=$(awk '$2 == "/opt/goby-intro-fingerprint/bin/goby-intro-fingerprint" { print $1 }' /usr/share/goby/runtime-executables.sha256) \
+    && printf '{"enabled":true,"cacheDirectory":"/var/cache/goby/analysis","fingerprintPath":"/opt/goby-intro-fingerprint/bin/goby-intro-fingerprint","fingerprintSHA256":"%s"}\n' "$fingerprint_sha256" > /usr/share/goby/media-analysis.json \
+    && chmod 0644 /usr/share/goby/media-analysis.json
 ENV GOBY_FFMPEG=/opt/ffmpeg/9.0.1/bin/ffmpeg \
     GOBY_FFPROBE=/opt/ffmpeg/9.0.1/bin/ffprobe \
     GOBY_PG_DUMP=/usr/lib/postgresql/17/bin/pg_dump \

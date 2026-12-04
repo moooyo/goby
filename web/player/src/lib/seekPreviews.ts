@@ -10,7 +10,7 @@ export async function seekThumbnails(itemId: string, mediaSourceId: string, sign
   if (!Array.isArray(result?.Thumbnails) || result.Thumbnails.length > 20_000) throw new ApiError(200, 'invalid_response', 'The seek preview index is invalid.');
   let previous = -1;
   for (const frame of result.Thumbnails) {
-    if (!frame || !Number.isSafeInteger(frame.PositionTicks) || frame.PositionTicks <= previous || typeof frame.ImageTag !== 'string' || !frame.ImageTag.trim() || frame.ImageTag.length > 256 || /[\u0000-\u001f\u007f]/.test(frame.ImageTag)) {
+    if (!frame || !Number.isSafeInteger(frame.PositionTicks) || frame.PositionTicks <= previous || typeof frame.ImageTag !== 'string' || !frame.ImageTag.trim()) {
       throw new ApiError(200, 'invalid_response', 'The seek preview index is invalid.');
     }
     previous = frame.PositionTicks;

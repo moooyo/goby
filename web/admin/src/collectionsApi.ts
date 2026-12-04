@@ -15,7 +15,7 @@ export interface CollectionCreate { Name: string; MediaType?: string; IsPublic: 
 
 function invalid(): never { throw new ApiError('The server returned an invalid collection response.', { code: 'invalid_response' }); }
 function validEmptyResult(value: unknown): void {
-  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 0) invalid();
+  if (!value || typeof value !== 'object' || Array.isArray(value)) invalid();
 }
 function validCollection(value: ManagedCollection, kind: CollectionKind, id?: string): ManagedCollection {
   if (!value || ![value.Id, value.Name, value.Type, value.OwnerId, value.ParentId, value.MediaType].every((entry) => typeof entry === 'string')

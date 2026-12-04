@@ -468,23 +468,32 @@ def compose(directory, metadata, arguments, **kwargs):
     return command(invocation + arguments, cwd=directory, **kwargs)
 
 
-def configured_value(directory, key):
-    environment = raw_environment(read_file(directory / "deployment.env", private=True).decode("utf-8"))
+def deployment_environment(directory):
+    return raw_environment(read_file(directory / "deployment.env", private=True).decode("utf-8"))
+
+
+def configured_value(directory, key, environment=None):
+    if environment is None:
+        environment = deployment_environment(directory)
+    elif isinstance(environment, list):
+        if not environment:
+            environment.append(deployment_environment(directory))
+        environment = environment[0]
     value = environment.get(key, "")
     if len(value) > 1 and value[0] == value[-1] and value[0] in ("'", '"'):
         value = value[1:-1]
     return value
 
 
-def configured_image(directory, service="goby"):
-    value = configured_value(directory, "GOBY_PLAYER_IMAGE" if service == "player" else "GOBY_OCI_IMAGE")
+def configured_image(directory, service="goby", environment=None):
+    value = configured_value(directory, "GOBY_PLAYER_IMAGE" if service == "player" else "GOBY_OCI_IMAGE", environment)
     need(IMAGE_ID.fullmatch(value), "configured_image_invalid",
          "Each selected service image must contain an explicit immutable image ID from the selected release receipt.")
     return value
 
 
-def configured_port(directory, service="goby"):
-    value = configured_value(directory, "GOBY_PLAYER_HOST_PORT" if service == "player" else "GOBY_HOST_PORT")
+def configured_port(directory, service="goby", environment=None):
+    value = configured_value(directory, "GOBY_PLAYER_HOST_PORT" if service == "player" else "GOBY_HOST_PORT", environment)
     need(value.isascii() and value.isdecimal() and 1 <= int(value) <= 65535,
          "configured_port_invalid", "Each selected service must have an explicit port between 1 and 65535.")
     return int(value)
@@ -565,17 +574,18 @@ def container_check(directory, metadata, service, script, extra):
 
 
 def check_installation(directory, metadata):
+    environment = []
     for service in selected_services(metadata):
-        need(inspect_image(configured_image(directory, service), "101:101" if service == "player" else "10001:10001") is not None,
+        need(inspect_image(configured_image(directory, service, environment), "101:101" if service == "player" else "10001:10001") is not None,
              "configured_image_missing", "Load each configured image archive before checking or starting this installation.")
     if metadata.get("player"):
-        need(configured_port(directory) != configured_port(directory, "player"), "player_host_port_invalid",
+        need(configured_port(directory, environment=environment) != configured_port(directory, "player", environment), "player_host_port_invalid",
              "The player and backend host ports must differ.")
-        need(configured_value(directory, "GOBY_PLAYER_API_UPSTREAM") in ("", "http://goby:8096"),
+        need(configured_value(directory, "GOBY_PLAYER_API_UPSTREAM", environment) in ("", "http://goby:8096"),
              "player_upstream_invalid", "The managed player must proxy this installation's goby service at http://goby:8096.")
     if metadata["profile"] == "amd":
-        render, group = amd_device(configured_value(directory, "GOBY_AMD_RENDER_NODE"))
-        need(group == configured_value(directory, "GOBY_AMD_RENDER_GID"), "amd_render_group_changed",
+        render, group = amd_device(configured_value(directory, "GOBY_AMD_RENDER_NODE", environment))
+        need(group == configured_value(directory, "GOBY_AMD_RENDER_GID", environment), "amd_render_group_changed",
              "The selected render device group changed. Update GOBY_AMD_RENDER_GID before checking or starting.")
     result = compose(directory, metadata, ["config", "--quiet"], check=False)
     need(result.returncode == 0, "compose_configuration_invalid",
@@ -726,13 +736,14 @@ def service_status(directory, metadata, service):
         raise OperationError("container_inventory_invalid", "Docker returned an invalid container state.") from None
     need(isinstance(details, dict) and isinstance(details.get("State"), dict),
          "container_inventory_invalid", "Docker returned an invalid container state.")
-    need(details.get("Image") == configured_image(directory, service), "container_image_mismatch",
+    environment = []
+    need(details.get("Image") == configured_image(directory, service, environment), "container_image_mismatch",
          "The existing container uses a different image from deployment.env. Start after completing the selected update or rollback steps.")
     state = details.get("State", {})
     if state.get("Status") == "running":
-        port = published_loopback_port(details, configured_port(directory, service), service)
+        port = published_loopback_port(details, configured_port(directory, service, environment), service)
         if service == "player":
-            observation, code = player_readiness(port, configured_port(directory))
+            observation, code = player_readiness(port, configured_port(directory, environment=environment))
         else:
             observation, code = readiness(port)
     else:

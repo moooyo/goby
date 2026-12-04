@@ -37,19 +37,27 @@ def record(path):
 
 def copy_file(source, destination):
     need(source.is_file() and not source.is_symlink(), f"Missing regular input: {source}")
-    before = record(source)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(source, destination)
+    digest = hashlib.sha256()
+    size = 0
+    with source.open("rb") as stream, destination.open("wb") as output:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            output.write(block)
+            digest.update(block)
+            size += len(block)
     destination.chmod(0o644)
-    need(record(source) == before == record(destination), f"Input changed: {source}")
+    return {"bytes": size, "sha256": digest.hexdigest()}
 
 
-def copy_tree(source, destination):
+def copy_tree(source, destination, records=None, base=None):
     need(source.is_dir() and not source.is_symlink(), f"Missing source directory: {source}")
     for entry in sorted(source.rglob("*")):
         need(not entry.is_symlink(), f"Symbolic link in build inputs: {entry}")
         if entry.is_file():
-            copy_file(entry, destination / entry.relative_to(source))
+            target = destination / entry.relative_to(source)
+            item = copy_file(entry, target)
+            if records is not None:
+                records[str(target.relative_to(base))] = item
 
 
 def run(command, log):
@@ -85,34 +93,36 @@ def main():
     context = output / "context"
     context.mkdir()
 
+    context_records = {}
     for name in ("Dockerfile", ".dockerignore", "build-ffmpeg.sh", "build-fingerprint.sh",
                  "check-artifact.py", "entrypoint.sh", "source-pins.json"):
-        copy_file(RECIPE / name, context / name)
+        context_records[name] = copy_file(RECIPE / name, context / name)
     for name in ("goby", "manifest.json"):
-        copy_file(release / name, context / name)
+        context_records[name] = copy_file(release / name, context / name)
     for patch in ("ffmpeg-progress-copyts-nopts.patch", "ffmpeg-decoder-queue-wakeup.patch"):
-        copy_file(PATCHES / patch, context / "toolchain-patches" / patch)
+        target = context / "toolchain-patches" / patch
+        context_records[str(target.relative_to(context))] = copy_file(PATCHES / patch, target)
     for directory in ("progress-copyts-nopts", "decoder-queue-wakeup"):
-        copy_tree(PATCHES / directory, context / "toolchain-patches" / directory)
-    copy_tree(REPOSITORY / "tools" / "intro-fingerprint", context / "intro-fingerprint")
+        copy_tree(PATCHES / directory, context / "toolchain-patches" / directory, context_records, context)
+    copy_tree(REPOSITORY / "tools" / "intro-fingerprint", context / "intro-fingerprint", context_records, context)
     notices = context / "application-notices"
-    copy_file(REPOSITORY / "THIRD_PARTY_NOTICES.md", notices / "THIRD_PARTY_NOTICES.md")
-    copy_file(REPOSITORY / "docs" / "development" / "third-party-notices-inventory.json",
-              notices / "docs" / "development" / "third-party-notices-inventory.json")
-    copy_tree(REPOSITORY / "third_party" / "licenses", notices / "third_party" / "licenses")
+    for src, dst in ((REPOSITORY / "THIRD_PARTY_NOTICES.md", notices / "THIRD_PARTY_NOTICES.md"),
+                     (REPOSITORY / "docs" / "development" / "third-party-notices-inventory.json",
+                      notices / "docs" / "development" / "third-party-notices-inventory.json")):
+        context_records[str(dst.relative_to(context))] = copy_file(src, dst)
+    copy_tree(REPOSITORY / "third_party" / "licenses", notices / "third_party" / "licenses", context_records, context)
 
-    binary = record(context / "goby")
-    manifest = record(context / "manifest.json")
+    binary = context_records["goby"]
+    manifest = context_records["manifest.json"]
     # Keep the checker output outside the Docker context. The Docker artifact
     # stage repeats its input check before compiling the media toolchain.
     checked = output / "checked-release"
     checked.mkdir()
     for name in ("goby", "manifest.json"):
-        copy_file(context / name, checked / name)
+        shutil.copyfile(context / name, checked / name)
     run([sys.executable, str(context / "check-artifact.py"), str(checked),
          binary["sha256"], manifest["sha256"]], output / "artifact-check.log")
-    inputs = [{"name": str(path.relative_to(context)), **record(path)}
-              for path in sorted(context.rglob("*")) if path.is_file()]
+    inputs = [{"name": name, **context_records[name]} for name in sorted(context_records)]
     receipt = {"kind": "goby-oci-build", "version": 1, "status": "prepared",
                "applicationRevision": args.revision, "platform": "linux/amd64",
                "imageReference": args.image, "applicationBinary": binary,

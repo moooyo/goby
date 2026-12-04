@@ -29,18 +29,26 @@ def need(value, message):
 
 def record(path):
     digest = hashlib.sha256()
+    size = 0
     with path.open("rb") as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(block)
-    return {"bytes": path.stat().st_size, "sha256": digest.hexdigest()}
+            size += len(block)
+    return {"bytes": size, "sha256": digest.hexdigest()}
 
 
 def copy_file(source, destination):
     need(source.is_file() and not source.is_symlink(), f"Missing regular input: {source}")
-    before = record(source)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(source, destination)
-    need(record(source) == before == record(destination), f"Changed input: {source}")
+    digest = hashlib.sha256()
+    size = 0
+    with source.open("rb") as stream, destination.open("wb") as output:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            output.write(block)
+            digest.update(block)
+            size += len(block)
+    shutil.copystat(source, destination)
+    return {"bytes": size, "sha256": digest.hexdigest()}
 
 
 def copy_tree(source, destination):

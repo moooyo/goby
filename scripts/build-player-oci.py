@@ -61,27 +61,49 @@ def record(path, maximum=None):
     return {"bytes": size, "sha256": digest.hexdigest()}
 
 
-def copy_file(source, destination, epoch=None):
-    before = record(source, MAXIMUM_INPUT)
+def copy_file(source, destination, epoch=None, expected=None):
+    before = source.lstat()
+    need(stat.S_ISREG(before.st_mode) and source.resolve(strict=True) == source,
+         f"Expected an unlinked regular input: {source}")
+    need(before.st_size <= MAXIMUM_INPUT, f"Input exceeds its size limit: {source}")
     destination.parent.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256()
+    size = 0
     with source.open("rb") as stream, destination.open("xb") as output:
-        shutil.copyfileobj(stream, output)
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            output.write(block)
+            digest.update(block)
+            size += len(block)
     destination.chmod(0o644)
     if epoch is not None:
         os.utime(destination, (epoch, epoch))
-    need(record(source, MAXIMUM_INPUT) == before == record(destination, MAXIMUM_INPUT), f"Input changed: {source}")
+    copied = {"bytes": size, "sha256": digest.hexdigest()}
+    need(size == before.st_size and (expected is None or copied == expected), f"Input changed: {source}")
+    return copied
 
 
-def inventory(root):
+def inventory(root, retain=None):
     need(root.is_dir() and root.resolve(strict=True) == root, f"Expected an unlinked directory: {root}")
     result = []
+    retained = {}
     for path in sorted(root.rglob("*"), key=lambda item: item.relative_to(root).as_posix()):
         need(not path.is_symlink(), f"Linked directory member is unsupported: {path}")
         if path.is_dir():
             continue
-        result.append({"name": path.relative_to(root).as_posix(), **record(path, MAXIMUM_INPUT)})
+        rel = path.relative_to(root).as_posix()
+        if retain and rel in retain:
+            before = path.lstat()
+            need(stat.S_ISREG(before.st_mode) and path.resolve(strict=True) == path,
+                 f"Expected an unlinked regular input: {path}")
+            need(before.st_size <= MAXIMUM_INPUT, f"Input exceeds its size limit: {path}")
+            raw = path.read_bytes()
+            need(len(raw) == before.st_size, f"Input changed while being read: {path}")
+            retained[rel] = raw
+            result.append({"name": rel, "bytes": len(raw), "sha256": sha256(raw)})
+        else:
+            result.append({"name": rel, **record(path, MAXIMUM_INPUT)})
     need(sum(entry["bytes"] for entry in result) <= MAXIMUM_CONTEXT, "Input inventory exceeds its size limit.")
-    return result
+    return (result, retained) if retain is not None else result
 
 
 def source_inventory(source):
@@ -117,11 +139,11 @@ class EntryParser(HTMLParser):
 
 
 def bundle_inventory(root):
-    files = inventory(root)
+    files, retained = inventory(root, retain={"index.html"})
     by_name = {entry["name"]: entry for entry in files}
     need(by_name.get("index.html", {}).get("bytes", 0) > 0, "Player bundle lacks index.html.")
     parser = EntryParser()
-    parser.feed((root / "index.html").read_text(encoding="utf-8"))
+    parser.feed(retained["index.html"].decode("utf-8"))
     parser.close()
     entries = []
     for kind, url in parser.references:
@@ -146,7 +168,7 @@ def save_json(path, value):
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def image_readback(image_id, output, source, expected_lock):
+def image_readback(image_id, output, expected_nginx, expected_lock):
     name = "goby-player-package-" + uuid.uuid4().hex
     container_id = subprocess.check_output(["docker", "create", "--name", name, "--network", "none",
         "--label", "io.goby.package-readback=" + name, "--entrypoint", "/bin/true", image_id], text=True).strip()
@@ -158,10 +180,11 @@ def image_readback(image_id, output, source, expected_lock):
             output / "notices-readback.log")
         run(["docker", "cp", container_id + ":/etc/nginx/templates/nginx.conf.template", str(output / "nginx.conf")],
             output / "nginx-readback.log")
-        need(record(output / "nginx.conf") == record(source / "nginx.conf"), "Packaged nginx template differs from its source.")
+        need(record(output / "nginx.conf") == expected_nginx, "Packaged nginx template differs from its source.")
         assets = bundle_inventory(output / "player-dist")
-        notices = inventory(output / "player-notices")
-        manifest = json.loads((output / "player-notices" / "manifest.json").read_text(encoding="utf-8"))
+        notices, retained_notices = inventory(output / "player-notices", retain={"manifest.json"})
+        need("manifest.json" in retained_notices, "Packaged notices lack manifest.json.")
+        manifest = json.loads(retained_notices["manifest.json"].decode("utf-8"))
         need(manifest.get("kind") == "goby-player-package-notices" and manifest.get("version") == 1
              and manifest.get("packageLock") == expected_lock and len(manifest.get("packages", [])) > 0,
              "Packaged notices do not match the selected player lockfile.")
@@ -211,8 +234,9 @@ def main():
     context = output / "context"
     context.mkdir()
     for entry in inputs:
-        copy_file(source / entry["name"], context / entry["name"], args.source_date_epoch)
-    need(inventory(context) == inputs == source_inventory(source), "Player sources changed while freezing the build context.")
+        expected = {"bytes": entry["bytes"], "sha256": entry["sha256"]}
+        copy_file(source / entry["name"], context / entry["name"], args.source_date_epoch, expected=expected)
+    need(inventory(context) == inputs, "Player sources changed while freezing the build context.")
     for directory in sorted(context.rglob("*"), reverse=True):
         if directory.is_dir():
             os.utime(directory, (args.source_date_epoch, args.source_date_epoch))
@@ -250,20 +274,26 @@ def main():
              and labels.get("io.goby.player.source.sha256") == source_digest, "Player image source labels do not match.")
         save_json(output / "image-inspect.json", details)
         lock = next({key: item[key] for key in ("bytes", "sha256")} for item in inputs if item["name"] == "package-lock.json")
-        readback = image_readback(image_id, output, context, lock)
+        nginx_record = next({key: item[key] for key in ("bytes", "sha256")} for item in inputs if item["name"] == "nginx.conf")
+        readback = image_readback(image_id, output, nginx_record, lock)
         save_json(output / "player-bundle-manifest.json", {"kind": "goby-player-bundle", "version": 1, **readback})
         archive = output / "goby-player-linux-amd64-image.tar"
         run(["docker", "image", "save", "--output", str(archive), image_id], output / "image-save.log")
-        for name in ("compose.player.yaml", "README.player.md"):
-            copy_file(RECIPE / name, output / name)
+        companions = [{"name": name, **copy_file(RECIPE / name, output / name)} for name in ("compose.player.yaml", "README.player.md")]
         need(inventory(context) == inputs == source_inventory(source), "Player build inputs changed before export completed.")
-        receipt.update(status="built_and_exported", imageId=image_id, archive={"name": archive.name, **record(archive)},
-            bundleManifest={"name": "player-bundle-manifest.json", **record(output / "player-bundle-manifest.json")},
-            sourceInputsUnchanged=True, imageFilesReadBack=True,
-            companions=[{"name": name, **record(output / name)} for name in ("compose.player.yaml", "README.player.md")])
+        archive_record = {"name": archive.name, **record(archive)}
+        bundle_record = {"name": "player-bundle-manifest.json", **record(output / "player-bundle-manifest.json")}
+        receipt.update(status="built_and_exported", imageId=image_id, archive=archive_record,
+            bundleManifest=bundle_record, sourceInputsUnchanged=True, imageFilesReadBack=True, companions=companions)
         save_json(receipt_path, receipt)
+        checksum_records = {
+            archive.name: archive_record["sha256"],
+            "build-receipt.json": record(receipt_path)["sha256"],
+            "player-bundle-manifest.json": bundle_record["sha256"],
+            **{item["name"]: item["sha256"] for item in companions},
+        }
         checksum_files = [archive.name, "build-receipt.json", "player-bundle-manifest.json", "compose.player.yaml", "README.player.md"]
-        (output / "SHA256SUMS").write_text("".join(record(output / name)["sha256"] + "  " + name + "\n" for name in checksum_files), encoding="ascii")
+        (output / "SHA256SUMS").write_text("".join(checksum_records[name] + "  " + name + "\n" for name in checksum_files), encoding="ascii")
         print(json.dumps({"status": receipt["status"], "imageId": image_id, "archive": receipt["archive"], "output": str(output)}))
     except BaseException as error:
         receipt.update(status="failed", failure=str(error))
