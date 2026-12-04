@@ -48,20 +48,19 @@ func TestImageExtractionThreadPolicyPreservesLegacyAndNativeProcessorThreshold(t
 }
 
 func TestImageExtractionThreadPolicyChangesOnlyPreviewInputDecoderArguments(t *testing.T) {
-	_, stream, plan, limits, _ := previewHoldTestSetup(t, 4*TicksPerSecond, TicksPerSecond)
-	proof := &analysisPreviewHoldProof{points: []analysisPreviewHoldPoint{{ordinal: 0, firstSlot: 0, slotCount: 4}}}
+	_, stream, plan, limits := previewStreamTestSetup(t, 4*TicksPerSecond, TicksPerSecond)
 	policies := []ImageExtractionThreads{{}, {Configured: true}, {Count: 1, Configured: true}, {Count: 16, Configured: true}}
 	if runtime.NumCPU() > 2 {
 		policies = append(policies, ImageExtractionThreads{Count: 2, Configured: true})
 	}
-	for _, selected := range []*analysisPreviewHoldProof{nil, proof} {
-		legacy, err := buildAnalysisPreviewHoldArgs(stream, plan, limits, selected)
+	for _, keyFramesOnly := range []bool{true, false} {
+		legacy, err := buildAnalysisPreviewArgs(stream, plan, limits, keyFramesOnly)
 		if err != nil {
 			t.Fatal(err)
 		}
 		legacyDecoder, legacyOutput := imageExtractionTestSplitCommand(t, legacy)
 		for _, policy := range policies {
-			args, err := buildAnalysisPreviewHoldArgs(stream, plan, limits, selected, policy)
+			args, err := buildAnalysisPreviewArgs(stream, plan, limits, keyFramesOnly, policy)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -78,11 +77,11 @@ func TestImageExtractionThreadPolicyChangesOnlyPreviewInputDecoderArguments(t *t
 			}
 		}
 		for _, policy := range []ImageExtractionThreads{{Count: 1}, {Count: -1, Configured: true}, {Count: 17, Configured: true}} {
-			if args, err := buildAnalysisPreviewHoldArgs(stream, plan, limits, selected, policy); !errors.Is(err, ErrInvalidImageExtractionThreads) || args != nil {
+			if args, err := buildAnalysisPreviewArgs(stream, plan, limits, keyFramesOnly, policy); !errors.Is(err, ErrInvalidImageExtractionThreads) || args != nil {
 				t.Fatal("invalid image decoder policy produced a partial command")
 			}
 		}
-		if args, err := buildAnalysisPreviewHoldArgs(stream, plan, limits, selected, policies[0], policies[1]); !errors.Is(err, ErrInvalidImageExtractionThreads) || args != nil {
+		if args, err := buildAnalysisPreviewArgs(stream, plan, limits, keyFramesOnly, policies[0], policies[1]); !errors.Is(err, ErrInvalidImageExtractionThreads) || args != nil {
 			t.Fatal("more than one image decoder policy was accepted")
 		}
 	}
