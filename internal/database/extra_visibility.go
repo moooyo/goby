@@ -26,7 +26,7 @@ func CatalogOrdinaryItemSQL(alias string) string {
 func OrdinaryItemRoleSQL(alias string) string {
 	item, link := pgx.Identifier{alias}.Sanitize(), pgx.Identifier{alias + "_extra_membership"}.Sanitize()
 	return `(` + ThemeOrdinaryItemSQL(alias) + ` AND NOT EXISTS (SELECT 1 FROM item_extra_resources AS ` + link +
-		` WHERE ` + link + `.resource_item_id = ` + item + `.id) AND NOT ` + ExtraReservedItemSQL(alias) + `)`
+		` WHERE ` + link + `.resource_item_id = ` + item + `.id) AND ` + notReservedPathItemSQL(alias, "extra_reserved_paths", "extra_reserved") + `)`
 }
 
 // CatalogDirectItemSQL permits visible ordinary items and valid active
