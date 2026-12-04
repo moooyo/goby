@@ -5,11 +5,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -113,6 +115,154 @@ func (s *Store) ImagesForItems(ctx context.Context, userID string, ids []string)
 	return s.ImagesForItemsFor(ctx, Subject{UserID: userID}, ids)
 }
 
+var imagesForItemsSingleQuerySQL = `WITH actor AS (
+	SELECT is_administrator, is_disabled, policy FROM users WHERE id = $1
+),
+matched AS (
+	SELECT i.id, i.library_id, i.type, i.is_folder, i.root_id
+	FROM items i
+	WHERE i.id = ANY($2::text[]) AND ` + directItemSQL("i") + `
+),
+flags AS (
+	SELECT
+		EXISTS(SELECT 1 FROM item_extra_resources WHERE resource_item_id = ANY($2::text[]) AND active)
+		OR EXISTS(SELECT 1 FROM item_theme_resources WHERE resource_item_id = ANY($2::text[]) AND active)
+		OR EXISTS(SELECT 1 FROM matched m WHERE m.library_id = ` + policySQLString(collectionLibraryID) + `
+			OR m.type = 'CollectionFolder'
+			OR (NOT m.is_folder AND m.type = 'Audio'))
+		OR EXISTS(SELECT 1 FROM item_provider_images pi WHERE pi.item_id IN (SELECT id FROM matched))
+		OR EXISTS(SELECT 1 FROM artwork_state st WHERE st.item_id IN (SELECT id FROM matched)) AS fallback_needed
+),
+img_rows AS (
+	SELECT i.id AS item_id, i.library_id AS item_library_id,
+		im.image_type, im.image_index, im.relative_path, im.file_identity,
+		im.source_hash, im.file_size,
+		to_char(im.modified_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS modified_at,
+		im.width, im.height, im.mime_type,
+		r.id AS root_id, r.library_id AS root_library_id, r.path AS root_path,
+		r.allowed_path AS root_allowed_path, r.relative_path AS root_relative_path
+	FROM matched m
+	JOIN items i ON i.id = m.id
+	JOIN item_images im ON im.item_id = i.id
+	JOIN library_roots r ON r.id = im.root_id AND r.id = i.root_id AND r.library_id = i.library_id
+	WHERE NOT (SELECT fallback_needed FROM flags)
+	ORDER BY i.id, CASE im.image_type
+		WHEN 'Primary' THEN 0 WHEN 'Backdrop' THEN 1 WHEN 'Thumb' THEN 2
+		WHEN 'Banner' THEN 3 WHEN 'Logo' THEN 4 WHEN 'Art' THEN 5 ELSE 6 END,
+		im.image_index
+)
+SELECT a.is_administrator, a.is_disabled, a.policy,
+	(SELECT fallback_needed FROM flags),
+	COALESCE((SELECT json_agg(row_to_json(img_rows)) FROM img_rows), '[]'::json)
+FROM actor a`
+
+type fastStoredImageRow struct {
+	ItemID           string `json:"item_id"`
+	ItemLibraryID    string `json:"item_library_id"`
+	ImageType        string `json:"image_type"`
+	ImageIndex       int    `json:"image_index"`
+	RelativePath     string `json:"relative_path"`
+	FileIdentity     string `json:"file_identity"`
+	SourceHash       string `json:"source_hash"`
+	FileSize         int64  `json:"file_size"`
+	ModifiedAt       string `json:"modified_at"`
+	Width            int    `json:"width"`
+	Height           int    `json:"height"`
+	MIMEType         string `json:"mime_type"`
+	RootID           string `json:"root_id"`
+	RootLibraryID    string `json:"root_library_id"`
+	RootPath         string `json:"root_path"`
+	RootAllowedPath  string `json:"root_allowed_path"`
+	RootRelativePath string `json:"root_relative_path"`
+}
+
+func (s *Store) imagesForItemsSingleQuery(ctx context.Context, subject Subject, ids []string) (map[string][]Image, bool, error) {
+	if s == nil || s.pool == nil || len(ids) == 0 || subject.ApplicationCredentialID != "" || !validSubject(subject) {
+		return nil, false, nil
+	}
+	for _, id := range ids {
+		if parsed, err := strconv.ParseInt(id, 10, 64); err == nil && parsed > 0 && strconv.FormatInt(parsed, 10) == id {
+			return nil, false, nil
+		}
+	}
+	var (
+		administrator, disabled, fallback bool
+		policyRaw, rowsRaw                []byte
+	)
+	var row pgx.Row
+	if usePoolCachedStatement(s.pool) {
+		row = s.pool.QueryRow(ctx, imagesForItemsSingleQuerySQL, pgx.QueryExecModeCacheStatement, subject.UserID, ids)
+	} else {
+		row = s.pool.QueryRow(ctx, imagesForItemsSingleQuerySQL, subject.UserID, ids)
+	}
+	err := row.Scan(&administrator, &disabled, &policyRaw, &fallback, &rowsRaw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, true, ErrForbidden
+	}
+	if err != nil {
+		return nil, true, fmt.Errorf("%w: query item image batch: %w", ErrUnavailable, err)
+	}
+	if disabled {
+		return nil, true, ErrForbidden
+	}
+	access, err := parseLibraryPolicy(policyRaw)
+	if err != nil {
+		return nil, true, err
+	}
+	access.userID, access.administrator = subject.UserID, administrator
+	if administrator {
+		access.all = true
+	}
+	p := access.policy
+	if fallback || len(p.ExcludedSubFolders) != 0 || p.MaxParentalRating != nil ||
+		len(p.BlockUnratedItems) != 0 || len(p.BlockedTags) != 0 || len(p.IncludeTags) != 0 {
+		return nil, false, nil
+	}
+	result := make(map[string][]Image)
+	if len(rowsRaw) <= 2 { // "[]"
+		return result, true, nil
+	}
+	var decoded []fastStoredImageRow
+	if err := json.Unmarshal(rowsRaw, &decoded); err != nil {
+		return nil, true, fmt.Errorf("%w: decode item image batch: %w", ErrUnavailable, err)
+	}
+	for _, entry := range decoded {
+		if !access.all && !slices.Contains(access.folders, entry.ItemLibraryID) {
+			continue
+		}
+		modTime, err := time.Parse(time.RFC3339Nano, entry.ModifiedAt)
+		if err != nil {
+			return nil, true, fmt.Errorf("%w: invalid stored image timestamp: %w", ErrUnavailable, err)
+		}
+		stored := storedImage{
+			Image: Image{
+				ImageType:  entry.ImageType,
+				ImageIndex: entry.ImageIndex,
+				Tag:        entry.SourceHash,
+				Size:       entry.FileSize,
+				ModifiedAt: modTime.UTC(),
+				Width:      entry.Width,
+				Height:     entry.Height,
+				MIMEType:   entry.MIMEType,
+			},
+			root: libraryRoot{
+				id:           entry.RootID,
+				libraryID:    entry.RootLibraryID,
+				path:         entry.RootPath,
+				allowedPath:  entry.RootAllowedPath,
+				relativePath: entry.RootRelativePath,
+			},
+			relativePath: entry.RelativePath,
+			identity:     entry.FileIdentity,
+		}
+		if err := validateStoredImage(&stored); err != nil {
+			return nil, true, err
+		}
+		result[entry.ItemID] = append(result[entry.ItemID], stored.Image)
+	}
+	return result, true, nil
+}
+
 // ImagesForItemsFor batches image metadata in one authorized catalog snapshot.
 func (s *Store) ImagesForItemsFor(ctx context.Context, subject Subject, ids []string) (map[string][]Image, error) {
 	if len(ids) > 1000 {
@@ -122,6 +272,9 @@ func (s *Store) ImagesForItemsFor(ctx context.Context, subject Subject, ids []st
 		if !validImageItemID(id) {
 			return nil, ErrInvalidInput
 		}
+	}
+	if result, handled, err := s.imagesForItemsSingleQuery(ctx, subject, ids); handled {
+		return result, err
 	}
 	tx, access, err := s.beginSubjectRead(ctx, subject)
 	if err != nil {

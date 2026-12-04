@@ -111,17 +111,64 @@ func (s *Store) BuildIngestedVideoSeekIndexes(ctx context.Context, childID, libr
 	if executable == "" {
 		return ErrInvalidInput
 	}
+	var toolMu sync.Mutex
 	var tool *media.VideoSeekTool
 	return s.buildIngestedVideoSeekIndexes(ctx, childID, libraryID, fence, report, func(work context.Context, file *os.File, info media.Info) ([]media.VideoSeekIndex, error) {
-		if tool == nil || tool.VerifyUnchanged() != nil {
+		toolMu.Lock()
+		current := tool
+		if current == nil || current.VerifyUnchanged() != nil {
 			resolved, err := media.ResolveVideoSeekTool(media.WithBackgroundProcess(work), executable)
 			if err != nil {
+				toolMu.Unlock()
 				return nil, err
 			}
 			tool = resolved
+			current = resolved
 		}
-		return media.AnalyzeProgressiveSeekIngestWithTool(work, tool, file, info)
+		toolMu.Unlock()
+		return media.AnalyzeProgressiveSeekIngestWithTool(work, current, file, info)
 	})
+}
+
+const videoSeekIngestWindowLimit = 4
+
+type preparedVideoSeekIngest struct {
+	target       videoSeekIngestTarget
+	snapshot     indexedMediaSource
+	operation    *PrimaryRootIO
+	lease        *libraryRootLease
+	file         *os.File
+	before       os.FileInfo
+	path         string
+	encoded      any
+	proofWorkers sync.WaitGroup
+}
+
+func (p *preparedVideoSeekIngest) close(ctx context.Context) error {
+	if p == nil {
+		return nil
+	}
+	p.proofWorkers.Wait()
+	var resultErr error
+	if p.operation != nil {
+		cleanup := p.operation.Context(ctx)
+		if p.file != nil {
+			resultErr = errors.Join(resultErr, closePrimarySidecarResource(cleanup, p.file))
+			p.file = nil
+		}
+		if p.lease != nil {
+			resultErr = errors.Join(resultErr, closeDirectoryPrimaryResource(cleanup, p.lease.Close))
+			p.lease = nil
+		}
+		resultErr = errors.Join(resultErr, p.operation.Close())
+		p.operation = nil
+	}
+	return resultErr
+}
+
+type preparedVideoSeekResult struct {
+	prepared *preparedVideoSeekIngest
+	err      error
 }
 
 func (s *Store) buildIngestedVideoSeekIndexes(ctx context.Context, childID, libraryID string, fence AnalysisFence,
@@ -176,43 +223,8 @@ func (s *Store) buildIngestedVideoSeekIndexes(ctx context.Context, childID, libr
 				return err
 			}
 		}
-		for _, target := range page {
-			after = target.itemID
-			if dispatch != nil {
-				dispatch.after = &target.queued
-			}
-			written, err := s.indexIngestedVideoSeek(ctx, grant, target, analyze, dispatch, automatic)
-			if until, _, cleanYield := SeekIndexRetryOutcome(err); cleanYield {
-				if retry.until.IsZero() || until.Before(retry.until) {
-					retry.until = until
-				}
-				continue
-			}
-			if errors.Is(err, errSeekIndexPublicationBusy) {
-				if singleSeekIndexCause(err) != errSeekIndexPublicationBusy {
-					return err
-				}
-				// The publication was rolled back and all actual readers joined.
-				// Leave the row due and let other files in this child progress.
-				retry.publicationBusy = true
-				continue
-			}
-			if err != nil {
-				if !videoSeekIngestDeferred(err) {
-					return err
-				}
-				// Automatic retries revisit pending rows; count only settled work.
-				if automatic {
-					continue
-				}
-			}
-			if written {
-				progress.Updated++
-			}
-			progress.Processed++
-			if err := report(progress); err != nil {
-				return err
-			}
+		if err := s.processVideoSeekIngestPage(ctx, grant, page, analyze, dispatch, automatic, &after, &retry, &progress, report); err != nil {
+			return err
 		}
 		if len(page) < pageSize {
 			if err := ctx.Err(); err != nil {
@@ -224,6 +236,119 @@ func (s *Store) buildIngestedVideoSeekIndexes(ctx context.Context, childID, libr
 			return nil
 		}
 	}
+}
+
+func (s *Store) processVideoSeekIngestPage(ctx context.Context, grant *internalTaskSourceGrant,
+	page []videoSeekIngestTarget, analyze videoSeekIngestAnalyzer, dispatch *seekIndexDispatch, automatic bool,
+	after *string, retry *seekIndexRetry, progress *ProviderProgress, report func(ProviderProgress) error) error {
+	handleOutcome := func(written bool, err error) error {
+		if until, _, cleanYield := SeekIndexRetryOutcome(err); cleanYield {
+			if retry.until.IsZero() || until.Before(retry.until) {
+				retry.until = until
+			}
+			return nil
+		}
+		if errors.Is(err, errSeekIndexPublicationBusy) {
+			if singleSeekIndexCause(err) != errSeekIndexPublicationBusy {
+				return err
+			}
+			// The publication was rolled back and all actual readers joined.
+			// Leave the row due and let other files in this child progress.
+			retry.publicationBusy = true
+			return nil
+		}
+		if err != nil {
+			if !videoSeekIngestDeferred(err) {
+				return err
+			}
+			// Automatic retries revisit pending rows; count only settled work.
+			if automatic {
+				return nil
+			}
+		}
+		if written {
+			progress.Updated++
+		}
+		progress.Processed++
+		return report(*progress)
+	}
+
+	if len(page) <= 1 {
+		for _, target := range page {
+			*after = target.itemID
+			if dispatch != nil {
+				queued := target.queued
+				dispatch.after = &queued
+			}
+			written, err := s.indexIngestedVideoSeek(ctx, grant, target, analyze, dispatch, automatic)
+			if err := handleOutcome(written, err); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	window := min(len(page), videoSeekIngestWindowLimit)
+	pageCtx, cancelPage := context.WithCancel(ctx)
+	slots := make([]chan preparedVideoSeekResult, len(page))
+	for i := range slots {
+		slots[i] = make(chan preparedVideoSeekResult, 1)
+	}
+	jobs := make(chan int, window)
+	var wg sync.WaitGroup
+	for range window {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				prepared, err := s.prepareVideoSeekIngest(pageCtx, grant, page[idx], analyze, dispatch)
+				slots[idx] <- preparedVideoSeekResult{prepared: prepared, err: err}
+			}
+		}()
+	}
+
+	nextEnqueue := 0
+	for nextEnqueue < window {
+		jobs <- nextEnqueue
+		nextEnqueue++
+	}
+
+	var fatalErr error
+	var cleanupErr error
+	for i, target := range page {
+		res := <-slots[i]
+		if nextEnqueue < len(page) {
+			jobs <- nextEnqueue
+			nextEnqueue++
+		}
+		*after = target.itemID
+		if dispatch != nil {
+			queued := target.queued
+			dispatch.after = &queued
+		}
+		var written bool
+		var err error
+		if res.err != nil {
+			err = res.err
+		} else {
+			written, err = s.publishVideoSeekIngest(ctx, grant, res.prepared, automatic)
+		}
+		if outcomeErr := handleOutcome(written, err); outcomeErr != nil {
+			fatalErr = outcomeErr
+			cancelPage()
+			close(jobs)
+			for j := i + 1; j < nextEnqueue; j++ {
+				rem := <-slots[j]
+				cleanupErr = errors.Join(cleanupErr, rem.prepared.close(ctx))
+			}
+			wg.Wait()
+			return errors.Join(fatalErr, cleanupErr)
+		}
+	}
+	close(jobs)
+	wg.Wait()
+	cancelPage()
+	return nil
 }
 
 func videoSeekIngestDeferred(err error) bool {
@@ -297,48 +422,53 @@ func checkVideoSeekIngestTarget(ctx context.Context, tx pgx.Tx, grant *internalT
 }
 
 func (s *Store) indexIngestedVideoSeek(ctx context.Context, grant *internalTaskSourceGrant, target videoSeekIngestTarget,
-	analyze videoSeekIngestAnalyzer, dispatch *seekIndexDispatch, automatic bool) (_ bool, resultErr error) {
-	snapshot, err := s.readVideoSeekIngestSource(ctx, grant, target)
+	analyze videoSeekIngestAnalyzer, dispatch *seekIndexDispatch, automatic bool) (bool, error) {
+	prepared, err := s.prepareVideoSeekIngest(ctx, grant, target, analyze, dispatch)
 	if err != nil {
 		return false, err
+	}
+	return s.publishVideoSeekIngest(ctx, grant, prepared, automatic)
+}
+
+func (s *Store) prepareVideoSeekIngest(ctx context.Context, grant *internalTaskSourceGrant, target videoSeekIngestTarget,
+	analyze videoSeekIngestAnalyzer, dispatch *seekIndexDispatch) (preparedResult *preparedVideoSeekIngest, resultErr error) {
+	snapshot, err := s.readVideoSeekIngestSource(ctx, grant, target)
+	if err != nil {
+		return nil, err
 	}
 	hint := mediaSourceRootHint{root: snapshot.root, bindingRevision: snapshot.rootBindingRevision}
 	var domain string
 	if dispatch != nil {
 		route, granted, err := s.taskSourceRoute(ctx, hint)
 		if err != nil {
-			return false, err
+			return nil, err
 		}
 		if !granted {
-			return false, ErrUnavailable
+			return nil, ErrUnavailable
 		}
 		domain = route.domain
 		if err := dispatch.check(domain, target); err != nil {
-			return false, err
+			return nil, err
 		}
 	}
 	operation, err := s.preparePrimaryRootIO(ctx, []mediaSourceRootHint{hint})
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	var lease *libraryRootLease
-	var file *os.File
-	var before os.FileInfo
-	var proofWorkers sync.WaitGroup
+	prepared := &preparedVideoSeekIngest{
+		target:    target,
+		snapshot:  snapshot,
+		operation: operation,
+		path:      filepath.FromSlash(snapshot.relativePath),
+	}
+	handedOff := false
 	defer func() {
-		proofWorkers.Wait()
-		cleanup := operation.Context(ctx)
-		if file != nil {
-			resultErr = errors.Join(resultErr, closePrimarySidecarResource(cleanup, file))
+		if !handedOff {
+			resultErr = errors.Join(resultErr, prepared.close(ctx))
 		}
-		if lease != nil {
-			resultErr = errors.Join(resultErr, closeDirectoryPrimaryResource(cleanup, lease.Close))
-		}
-		resultErr = errors.Join(resultErr, operation.Close())
 	}()
-	path := filepath.FromSlash(snapshot.relativePath)
 	verify := func(work context.Context) error {
-		return verifyVideoSeekIngestSource(work, snapshot, lease, path, file, before)
+		return verifyVideoSeekIngestSource(work, prepared.snapshot, prepared.lease, prepared.path, prepared.file, prepared.before)
 	}
 	var indexes []media.VideoSeekIndex
 	if err := operation.Run(ctx, snapshot.root.id, primaryio.Background, func(work context.Context) (readErr error) {
@@ -347,29 +477,29 @@ func (s *Store) indexIngestedVideoSeek(ctx context.Context, grant *internalTaskS
 			return err
 		}
 		var err error
-		lease, err = s.leaseLibraryRootContext(work, snapshot.root)
+		prepared.lease, err = s.leaseLibraryRootContext(work, snapshot.root)
 		if err != nil {
 			return err
 		}
-		root, err := lease.Open()
+		root, err := prepared.lease.Open()
 		if err != nil {
 			return err
 		}
 		defer func() { readErr = errors.Join(readErr, closeDirectoryPrimaryRoot(work, root)) }()
-		parent, err := openRegisteredRoot(root, filepath.Dir(path))
+		parent, err := openRegisteredRoot(root, filepath.Dir(prepared.path))
 		if err != nil {
 			return errors.Join(ErrSourceChanged, err)
 		}
 		defer func() { readErr = errors.Join(readErr, closeDirectoryPrimaryRoot(work, parent)) }()
-		name := filepath.Base(path)
-		before, err = parent.Lstat(name)
-		if err != nil || !snapshot.matches(before) {
+		name := filepath.Base(prepared.path)
+		prepared.before, err = parent.Lstat(name)
+		if err != nil || !snapshot.matches(prepared.before) {
 			return errors.Join(ErrSourceChanged, err)
 		}
-		file, err = openScanFile(parent, name)
+		prepared.file, err = openScanFile(parent, name)
 		if err != nil {
 			current, statErr := parent.Lstat(name)
-			if statErr != nil || !sameMediaSourceFile(before, current) {
+			if statErr != nil || !sameMediaSourceFile(prepared.before, current) {
 				return errors.Join(ErrSourceChanged, err, statErr)
 			}
 			return err
@@ -377,11 +507,11 @@ func (s *Store) indexIngestedVideoSeek(ctx context.Context, grant *internalTaskS
 		if err := verify(work); err != nil {
 			return err
 		}
-		indexes, err = analyze(work, file, *snapshot.mediaFile.Item.Media)
+		indexes, err = analyze(work, prepared.file, *snapshot.mediaFile.Item.Media)
 		if errors.Is(err, media.ErrProcessRetirementUnknown) {
 			// The actual child and its inherited descriptor may still be alive.
-			retained := media.SourceReadRetirementError(err, file)
-			file = nil
+			retained := media.SourceReadRetirementError(err, prepared.file)
+			prepared.file = nil
 			return operation.MarkUnknown(retained)
 		}
 		if err != nil {
@@ -389,40 +519,49 @@ func (s *Store) indexIngestedVideoSeek(ctx context.Context, grant *internalTaskS
 		}
 		return verify(work)
 	}); err != nil {
-		return false, err
+		return nil, err
 	}
-	var encoded any
 	if len(indexes) != 0 {
-		identity, err := media.VideoSeekSourceIdentity(before)
+		identity, err := media.VideoSeekSourceIdentity(prepared.before)
 		if err != nil || len(indexes) != 1 || indexes[0].SourceIdentity != identity || media.ValidateVideoSeekIndex(indexes[0]) != nil {
-			return false, ErrSourceChanged
+			return nil, ErrSourceChanged
 		}
 		data, err := json.Marshal(indexes)
 		// PostgreSQL's canonical JSON includes spaces. Leave room for them without
 		// accepting a larger payload than the planner's existing byte budget.
 		if err == nil && len(data) <= media.MaxVideoSeekIndexBytes*3/4 {
-			encoded = data
+			prepared.encoded = data
 		}
 	}
+	handedOff = true
+	return prepared, nil
+}
+
+func (s *Store) publishVideoSeekIngest(ctx context.Context, grant *internalTaskSourceGrant,
+	prepared *preparedVideoSeekIngest, automatic bool) (_ bool, resultErr error) {
+	defer func() { resultErr = errors.Join(resultErr, prepared.close(ctx)) }()
 	tx, err := s.beginOwnedTx(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer func() { resultErr = errors.Join(resultErr, rollbackSidecarTransaction(tx, resultErr)) }()
-	if err := checkVideoSeekIngestTarget(ctx, tx, grant, target, snapshot, true); err != nil {
+	if err := checkVideoSeekIngestTarget(ctx, tx, grant, prepared.target, prepared.snapshot, true); err != nil {
 		return false, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE video_seek_ingest SET indexes=$2,retry_at=CASE WHEN $2::jsonb IS NULL
-		THEN clock_timestamp()+interval '24 hours' ELSE 'infinity' END WHERE item_id=$1`, target.itemID, encoded); err != nil {
+		THEN clock_timestamp()+interval '24 hours' ELSE 'infinity' END WHERE item_id=$1`, prepared.target.itemID, prepared.encoded); err != nil {
 		return false, err
 	}
 	deadline, _ := tx.(*ownedTx).ctx.Deadline()
 	bounded, cancel := context.WithDeadline(ctx, deadline.Add(-scanReconciliationRollbackSpace))
 	defer cancel()
+	verify := func(work context.Context) error {
+		return verifyVideoSeekIngestSource(work, prepared.snapshot, prepared.lease, prepared.path, prepared.file, prepared.before)
+	}
 	proofEntered := false
-	if err := operation.RunImmediate(bounded, snapshot.root.id, primaryio.Background, func(work context.Context) error {
+	if err := prepared.operation.RunImmediate(bounded, prepared.snapshot.root.id, primaryio.Background, func(work context.Context) error {
 		proofEntered = true
-		return runIngestSourceProof(work, &proofWorkers, verify)
+		return runIngestSourceProof(work, &prepared.proofWorkers, verify)
 	}); err != nil {
 		// Only a refusal by the governor before the final proof starts is a
 		// publication retry. Deferred rollback and reader cleanup must still
@@ -435,7 +574,7 @@ func (s *Store) indexIngestedVideoSeek(ctx context.Context, grant *internalTaskS
 	if err := checkTaskIngestFence(ctx, tx, grant); err != nil {
 		return false, err
 	}
-	return encoded != nil, tx.Commit(ctx)
+	return prepared.encoded != nil, tx.Commit(ctx)
 }
 
 func verifyVideoSeekIngestSource(ctx context.Context, snapshot indexedMediaSource, lease *libraryRootLease,

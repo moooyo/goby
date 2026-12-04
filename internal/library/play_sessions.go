@@ -462,11 +462,59 @@ func (s *Store) preparePlayback(ctx context.Context, owner PlaybackOwner, itemID
 	return s.preparePlaybackMode(ctx, owner, itemID, mediaSourceID, currentPlaySessionID, createReference, false)
 }
 
+var playbackCleanupNeededSQL = `SELECT
+	u.is_administrator, u.is_disabled, u.policy,
+	(EXISTS(SELECT 1 FROM play_sessions p
+		WHERE p.user_id = $1 AND p.state IN ('Prepared','Playing','Paused')
+		AND (p.expires_at <= clock_timestamp()
+			OR p.auth_session_id <> $2
+			OR p.device_id <> $3
+			OR p.application_client_id IS NOT NULL
+			OR NOT EXISTS(SELECT 1 FROM items i WHERE i.id = p.item_id AND ` + directItemSQL("i") + `)))
+	OR EXISTS(SELECT 1 FROM play_sessions p
+		WHERE p.user_id = $1 AND p.state IN ('Stopped','Expired')
+		AND p.expires_at < clock_timestamp() - interval '7 days')
+	OR (SELECT count(*) FROM (SELECT 1 FROM play_sessions p
+		WHERE p.user_id = $1 AND p.state IN ('Stopped','Expired') LIMIT 257) excess) > 256
+	OR EXISTS(SELECT 1 FROM client_playback_references r
+		WHERE r.user_id = $1 AND r.auth_session_id <> $2))
+	FROM users u WHERE u.id = $1`
+
+// cleanupPlaybackIfNeeded avoids opening a separate write transaction with
+// FOR UPDATE SKIP LOCKED CTEs when a single read-only probe proves the owner
+// has no expired/foreign/orphaned playback sessions, excess history, or stale
+// client references to clean up.
+func (s *Store) cleanupPlaybackIfNeeded(ctx context.Context, owner PlaybackOwner) error {
+	if s != nil && s.pool != nil && !owner.ApplicationKey && validPlaybackOwner(owner) {
+		var administrator, disabled, needed bool
+		var policyRaw []byte
+		var row pgx.Row
+		if usePoolCachedStatement(s.pool) {
+			row = s.pool.QueryRow(ctx, playbackCleanupNeededSQL, pgx.QueryExecModeCacheStatement, owner.UserID, owner.SessionID, owner.DeviceID)
+		} else {
+			row = s.pool.QueryRow(ctx, playbackCleanupNeededSQL, owner.UserID, owner.SessionID, owner.DeviceID)
+		}
+		if err := row.Scan(&administrator, &disabled, &policyRaw, &needed); err == nil && !disabled && !needed {
+			if access, parseErr := parseLibraryPolicy(policyRaw); parseErr == nil {
+				if administrator {
+					access.all = true
+				}
+				p := access.policy
+				if access.all && len(p.ExcludedSubFolders) == 0 && p.MaxParentalRating == nil &&
+					len(p.BlockUnratedItems) == 0 && len(p.BlockedTags) == 0 && len(p.IncludeTags) == 0 {
+					return nil
+				}
+			}
+		}
+	}
+	return s.cleanupPlayback(ctx, owner)
+}
+
 func (s *Store) preparePlaybackMode(ctx context.Context, owner PlaybackOwner, itemID, mediaSourceID, currentPlaySessionID string, createReference, dynamic bool) (PlaySession, error) {
 	if (currentPlaySessionID != "" || createReference) && !validClientPlaybackReference(currentPlaySessionID) {
 		return PlaySession{}, ErrInvalidInput
 	}
-	if err := s.cleanupPlayback(ctx, owner); err != nil {
+	if err := s.cleanupPlaybackIfNeeded(ctx, owner); err != nil {
 		return PlaySession{}, err
 	}
 	tx, access, err := s.beginPlaybackWrite(ctx, owner)
@@ -811,7 +859,7 @@ func (s *Store) reportPlaybackValidatedStop(ctx context.Context, owner PlaybackO
 		}
 	}
 	if event == "Started" && report.PlaySessionID == "" {
-		if err := s.cleanupPlayback(ctx, owner); err != nil {
+		if err := s.cleanupPlaybackIfNeeded(ctx, owner); err != nil {
 			return PlaySession{}, UserData{}, err
 		}
 	}

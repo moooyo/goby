@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/moooyo/goby/internal/identity"
@@ -30,11 +31,102 @@ const playbackSelectionStampSQL = `md5(COALESCE(i.media::text,'null') || COALESC
 	FROM item_owned_subtitles s WHERE s.item_id=i.id AND s.root_id=i.root_id AND s.active
 		AND s.source_revision=` + ownedSubtitleSourceRevisionSQL + `),'[]'))`
 
+var getPlaybackPreferencesSingleQuerySQL = `SELECT
+	u.is_administrator, u.is_disabled, u.policy,
+	m.id, m.library_id, m.resume_ticks, m.stored_source, m.stored_stamp, m.current_stamp,
+	m.remembered_audio_stream_index, m.remembered_subtitle_stream_index, m.has_extra_or_theme
+	FROM users u
+	LEFT JOIN LATERAL (
+		SELECT i.id, i.library_id,
+			COALESCE(d.playback_position_ticks, 0) AS resume_ticks,
+			COALESCE(d.remembered_media_source_id, '') AS stored_source,
+			COALESCE(d.remembered_media_stamp, '') AS stored_stamp,
+			CASE WHEN d.remembered_audio_stream_index IS NULL AND d.remembered_subtitle_stream_index IS NULL THEN ''
+				ELSE ` + playbackSelectionStampSQL + ` END AS current_stamp,
+			d.remembered_audio_stream_index, d.remembered_subtitle_stream_index,
+			(EXISTS(SELECT 1 FROM item_extra_resources pe WHERE pe.resource_item_id=i.id AND pe.active)
+				OR EXISTS(SELECT 1 FROM item_theme_resources pt WHERE pt.resource_item_id=i.id AND pt.active)) AS has_extra_or_theme
+		FROM items i LEFT JOIN user_item_data d ON d.item_id=i.id AND d.user_id=$1
+		WHERE i.id=$2 AND ` + directItemSQL("i") + `
+	) m ON true
+	WHERE u.id=$1`
+
+func (s *Store) getPlaybackPreferencesSingleQuery(ctx context.Context, subject Subject, itemID, sourceID string) (PlaybackPreferences, bool, error) {
+	if s == nil || s.pool == nil || subject.ApplicationCredentialID != "" || !validSubject(subject) {
+		return PlaybackPreferences{}, false, nil
+	}
+	var (
+		administrator, disabled bool
+		policyRaw               []byte
+		foundItemID             *string
+		itemLibraryID           *string
+		resumeTicks             *int64
+		storedSource            *string
+		storedStamp             *string
+		currentStamp            *string
+		audioIdx                *int
+		subtitleIdx             *int
+		hasExtraOrTheme         *bool
+	)
+	var row pgx.Row
+	if usePoolCachedStatement(s.pool) {
+		row = s.pool.QueryRow(ctx, getPlaybackPreferencesSingleQuerySQL, pgx.QueryExecModeCacheStatement, subject.UserID, itemID)
+	} else {
+		row = s.pool.QueryRow(ctx, getPlaybackPreferencesSingleQuerySQL, subject.UserID, itemID)
+	}
+	err := row.Scan(&administrator, &disabled, &policyRaw,
+		&foundItemID, &itemLibraryID, &resumeTicks, &storedSource, &storedStamp, &currentStamp,
+		&audioIdx, &subtitleIdx, &hasExtraOrTheme)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return PlaybackPreferences{}, true, ErrForbidden
+	}
+	if err != nil {
+		return PlaybackPreferences{}, true, err
+	}
+	if disabled {
+		return PlaybackPreferences{}, true, ErrForbidden
+	}
+	access, err := parseLibraryPolicy(policyRaw)
+	if err != nil {
+		return PlaybackPreferences{}, true, err
+	}
+	access.userID, access.administrator = subject.UserID, administrator
+	if administrator {
+		access.all = true
+	}
+	p := access.policy
+	if len(p.ExcludedSubFolders) != 0 || p.MaxParentalRating != nil || len(p.BlockUnratedItems) != 0 ||
+		len(p.BlockedTags) != 0 || len(p.IncludeTags) != 0 {
+		return PlaybackPreferences{}, false, nil
+	}
+	if foundItemID == nil {
+		return PlaybackPreferences{}, true, ErrNotFound
+	}
+	if *itemLibraryID == collectionLibraryID || (hasExtraOrTheme != nil && *hasExtraOrTheme) {
+		return PlaybackPreferences{}, false, nil
+	}
+	if !access.all && !slices.Contains(access.folders, *itemLibraryID) {
+		return PlaybackPreferences{}, true, ErrNotFound
+	}
+	result := PlaybackPreferences{
+		ResumeTicks:         *resumeTicks,
+		AudioStreamIndex:    audioIdx,
+		SubtitleStreamIndex: subtitleIdx,
+	}
+	if sourceID != *storedSource || *currentStamp == "" || *currentStamp != *storedStamp {
+		result.AudioStreamIndex, result.SubtitleStreamIndex = nil, nil
+	}
+	return result, true, nil
+}
+
 // GetPlaybackPreferencesFor reads only the currently visible item and current
 // media snapshot. The stamp is an invalidation key, not an authorization token.
 func (s *Store) GetPlaybackPreferencesFor(ctx context.Context, subject Subject, itemID, sourceID string) (PlaybackPreferences, error) {
 	if subject.UserID == "" {
 		return PlaybackPreferences{}, nil
+	}
+	if result, handled, err := s.getPlaybackPreferencesSingleQuery(ctx, subject, itemID, sourceID); handled {
+		return result, err
 	}
 	tx, access, err := s.beginSubjectRead(ctx, subject)
 	if err != nil {
@@ -44,7 +136,10 @@ func (s *Store) GetPlaybackPreferencesFor(ctx context.Context, subject Subject, 
 	var result PlaybackPreferences
 	var storedSource, storedStamp, currentStamp string
 	err = tx.QueryRow(ctx, `SELECT COALESCE(d.playback_position_ticks,0),COALESCE(d.remembered_media_source_id,''),
-		COALESCE(d.remembered_media_stamp,''),`+playbackSelectionStampSQL+`,d.remembered_audio_stream_index,d.remembered_subtitle_stream_index
+		COALESCE(d.remembered_media_stamp,''),
+		CASE WHEN d.remembered_audio_stream_index IS NULL AND d.remembered_subtitle_stream_index IS NULL THEN ''
+			ELSE `+playbackSelectionStampSQL+` END,
+		d.remembered_audio_stream_index,d.remembered_subtitle_stream_index
 		FROM items i LEFT JOIN user_item_data d ON d.item_id=i.id AND d.user_id=$1
 		WHERE i.id=$2 AND `+access.directSQL("i"), subject.UserID, itemID).
 		Scan(&result.ResumeTicks, &storedSource, &storedStamp, &currentStamp, &result.AudioStreamIndex, &result.SubtitleStreamIndex)

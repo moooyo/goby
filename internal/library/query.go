@@ -13,7 +13,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/moooyo/goby/internal/database"
 	"github.com/moooyo/goby/internal/identity"
-	"github.com/moooyo/goby/internal/media"
 )
 
 const itemMetadataColumn = `COALESCE((SELECT ms.effective FROM item_metadata_state ms WHERE ms.item_id = i.id), i.local_metadata)`
@@ -291,14 +290,20 @@ func (s *Store) getItemForOnPool(ctx context.Context, subject Subject, id string
 	columns := access.scopeSQLWithParameters(itemColumnsForItem(itemType, isFolder), parameters)
 	direct := access.directSQLForResources("i", hasActiveExtra, hasActiveTheme, parameters)
 	var analysisSourceRevision string
-	var hasDetectedIntro, hasDetectedCredits bool
+	var hasDetectedIntro, hasDetectedCredits, hasActiveTrailer, hasAnySubtitle bool
 	item, err := scanItem(tx.QueryRow(ctx, "SELECT "+columns+`,
 		CASE WHEN i.type IN ('Movie','Episode') AND NOT i.is_folder AND jsonb_typeof(i.media)='object' THEN `+introSourceRevisionSQL+` ELSE '' END,
 		CASE WHEN i.type='Episode' AND NOT i.is_folder AND jsonb_typeof(i.media)='object' THEN EXISTS(SELECT 1 FROM analysis_detections ad WHERE ad.item_id=i.id AND ad.auto_published) ELSE false END,
-		CASE WHEN i.type IN ('Movie','Episode') AND NOT i.is_folder AND jsonb_typeof(i.media)='object' THEN EXISTS(SELECT 1 FROM analysis_credits_detections acd WHERE acd.item_id=i.id AND acd.auto_published) ELSE false END
+		CASE WHEN i.type IN ('Movie','Episode') AND NOT i.is_folder AND jsonb_typeof(i.media)='object' THEN EXISTS(SELECT 1 FROM analysis_credits_detections acd WHERE acd.item_id=i.id AND acd.auto_published) ELSE false END,
+		EXISTS(SELECT 1 FROM item_extra_resources e WHERE e.owner_item_id=i.id AND e.kind='trailer' AND e.active),
+		CASE WHEN NOT i.is_folder AND i.media IS NOT NULL THEN (
+			EXISTS(SELECT 1 FROM item_subtitles s WHERE s.item_id=i.id AND s.root_id=i.root_id AND s.active)
+			OR EXISTS(SELECT 1 FROM item_owned_subtitles s WHERE s.item_id=i.id AND s.root_id=i.root_id AND s.active)
+			OR EXISTS(SELECT 1 FROM item_bitmap_subtitles s WHERE s.item_id=i.id AND s.root_id=i.root_id AND s.active)
+		) ELSE false END
 		FROM items i
 		WHERE i.id = $1 AND ($2::boolean OR i.library_id = ANY($3::text[]) OR i.library_id = `+policySQLString(collectionLibraryID)+`) AND `+direct,
-		parameters.arguments...), &analysisSourceRevision, &hasDetectedIntro, &hasDetectedCredits)
+		parameters.arguments...), &analysisSourceRevision, &hasDetectedIntro, &hasDetectedCredits, &hasActiveTrailer, &hasAnySubtitle)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Item{}, ErrNotFound
 	}
@@ -310,6 +315,9 @@ func (s *Store) getItemForOnPool(ctx context.Context, subject Subject, id string
 	item.AnalysisProjectionChecked = analysisSourceRevision != ""
 	item.HasDetectedIntro = hasDetectedIntro
 	item.HasDetectedCredits = hasDetectedCredits
+	item.Subtitles = []Subtitle{}
+	item.BitmapSubtitles = []BitmapSubtitle{}
+	item.bitmapSubtitleFacts = []storedBitmapSubtitle{}
 	items := []Item{item}
 	if hasActiveTheme {
 		if err := attachThemeItemAttributes(ctx, tx, items, access); err != nil {
@@ -320,16 +328,20 @@ func (s *Store) getItemForOnPool(ctx context.Context, subject Subject, id string
 		if err := attachExtraItemAttributes(ctx, tx, items, access); err != nil {
 			return Item{}, err
 		}
-	} else if err := attachExtraParentCounts(ctx, tx, items, map[string][]int{item.ID: {0}}, []string{item.ID}, access); err != nil {
-		return Item{}, err
+	} else if hasActiveTrailer {
+		if err := attachExtraParentCounts(ctx, tx, items, map[string][]int{item.ID: {0}}, []string{item.ID}, access); err != nil {
+			return Item{}, err
+		}
 	}
 	if !projection.UserDataDisabled {
 		if err := attachUserData(ctx, tx, subject.UserID, items, access); err != nil {
 			return Item{}, err
 		}
 	}
-	if err := attachSubtitles(ctx, tx, items); err != nil {
-		return Item{}, err
+	if hasAnySubtitle {
+		if err := attachSubtitles(ctx, tx, items); err != nil {
+			return Item{}, err
+		}
 	}
 	if err := attachCollectionInfo(ctx, tx, access, items); err != nil {
 		return Item{}, err
@@ -832,10 +844,11 @@ func scanItem(row rowScanner, additional ...any) (Item, error) {
 		return Item{}, err
 	}
 	if len(encoded) != 0 && string(encoded) != "null" {
-		item.Media = &media.Info{}
-		if err := json.Unmarshal(encoded, item.Media); err != nil {
+		decoded, err := decodeMediaInfoCached(encoded)
+		if err != nil {
 			return Item{}, fmt.Errorf("decode item media: %w", err)
 		}
+		item.Media = decoded
 	}
 	if len(encodedMetadata) != 0 {
 		if err := json.Unmarshal(encodedMetadata, &item.Metadata); err != nil {

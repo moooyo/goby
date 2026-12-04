@@ -173,12 +173,15 @@ func (s *Store) readMediaSourceFor(ctx context.Context, subject Subject, itemID,
 	if !access.canPlay {
 		return indexedMediaSource{}, ErrForbidden
 	}
-	snapshot, err := readIndexedMediaSource(ctx, tx, access, itemID, sourceID)
+	captureInline := taskSourceGrant(ctx) == nil
+	snapshot, err := readIndexedMediaSourceMode(ctx, tx, access, itemID, sourceID, captureInline)
 	if err != nil {
 		return indexedMediaSource{}, err
 	}
-	if err := captureMediaPublicationRead(ctx, tx, &snapshot); err != nil {
-		return indexedMediaSource{}, err
+	if !captureInline {
+		if err := captureMediaPublicationRead(ctx, tx, &snapshot); err != nil {
+			return indexedMediaSource{}, err
+		}
 	}
 	// Release the policy snapshot before potentially blocking filesystem calls;
 	// unavailable NFS storage must not retain a database connection indefinitely.
@@ -194,28 +197,47 @@ func (s *Store) readMediaSourceFor(ctx context.Context, subject Subject, itemID,
 // readIndexedMediaSource shares visibility and source identity checks between
 // playback and downloading after each caller has checked its own permission.
 func readIndexedMediaSource(ctx context.Context, tx pgx.Tx, access libraryAccess, itemID, sourceID string) (indexedMediaSource, error) {
+	return readIndexedMediaSourceMode(ctx, tx, access, itemID, sourceID, false)
+}
+
+func readIndexedMediaSourceMode(ctx context.Context, tx pgx.Tx, access libraryAccess, itemID, sourceID string, capturePublication bool) (indexedMediaSource, error) {
 	var snapshot indexedMediaSource
 	var modified *time.Time
 	var analysisSourceRevision string
 	var hasDetectedIntro, hasDetectedCredits bool
+	var publicationRevision string
+	var publishing bool
+	pubColumns := `''::text, false`
+	if capturePublication {
+		pubColumns = MediaOperationSourceRevisionSQL + `,
+			EXISTS (SELECT 1 FROM media_operations publication WHERE publication.source_item_id=i.id
+				AND publication.publication_phase IN ('prepared','catalog_committed'))`
+	}
 	item, err := scanItem(tx.QueryRow(ctx, "SELECT "+access.itemColumnsSQL()+`,
 		i.relative_path, i.file_identity, i.file_size, i.modified_at,
 		r.id, r.library_id, r.path, r.allowed_path, r.relative_path, r.binding_revision,
 		CASE WHEN i.type IN ('Movie','Episode') THEN `+introSourceRevisionSQL+` ELSE '' END,
 		CASE WHEN i.type='Episode' THEN EXISTS(SELECT 1 FROM analysis_detections ad WHERE ad.item_id=i.id AND ad.auto_published) ELSE false END,
-		CASE WHEN i.type IN ('Movie','Episode') THEN EXISTS(SELECT 1 FROM analysis_credits_detections acd WHERE acd.item_id=i.id AND acd.auto_published) ELSE false END
+		CASE WHEN i.type IN ('Movie','Episode') THEN EXISTS(SELECT 1 FROM analysis_credits_detections acd WHERE acd.item_id=i.id AND acd.auto_published) ELSE false END,
+		`+pubColumns+`
 		FROM items i JOIN library_roots r ON r.id = i.root_id AND r.library_id = i.library_id
 		WHERE i.id = $1 AND NOT i.is_folder AND i.media IS NOT NULL
 		AND i.type IN ('Movie', 'Episode', 'Video', 'Audio')
 		AND ($2::boolean OR i.library_id = ANY($3::text[])) AND `+access.directSQL("i"), itemID, access.all, access.folders),
 		&snapshot.relativePath, &snapshot.identity, &snapshot.mediaFile.Size, &modified,
 		&snapshot.root.id, &snapshot.root.libraryID, &snapshot.root.path, &snapshot.root.allowedPath, &snapshot.root.relativePath, &snapshot.rootBindingRevision,
-		&analysisSourceRevision, &hasDetectedIntro, &hasDetectedCredits)
+		&analysisSourceRevision, &hasDetectedIntro, &hasDetectedCredits, &publicationRevision, &publishing)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return indexedMediaSource{}, ErrNotFound
 	}
 	if err != nil {
 		return indexedMediaSource{}, fmt.Errorf("%w: read media source: %w", ErrUnavailable, err)
+	}
+	if capturePublication {
+		if publishing {
+			return indexedMediaSource{}, fmt.Errorf("%w: this media source is being published", ErrBusy)
+		}
+		snapshot.publicationRevision = publicationRevision
 	}
 	item.AnalysisSourceRevision = analysisSourceRevision
 	item.AnalysisProjectionChecked = analysisSourceRevision != ""
