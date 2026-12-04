@@ -163,13 +163,12 @@ func (s *Server) readSubtitleContentFor(ctx context.Context, principal identity.
 				return s.extractBackgroundSubtitleBundle(lifetime, work, timing)
 			}
 		}
-		toolDigest, _ := subtitleExtractionToolDigest(toolPath, tool)
 		if timing != nil {
 			timing.source.endNow()
 			timing.cache.begin()
 		}
 		var observation subtitleCacheObservation
-		data, observation, err = s.subtitleExtractions.readBundle(ctx, key, tool, toolDigest, wait, load)
+		data, observation, err = s.subtitleExtractions.readBundle(ctx, key, tool, "", wait, load)
 		if timing != nil {
 			timing.cache.endNow()
 			timing.noteCache(observation, err)

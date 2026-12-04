@@ -26,7 +26,7 @@ var videoSeekToolHashes = videoSeekToolHashCache{bufferBytes: videoSeekToolCache
 
 type videoSeekToolHashSlot struct {
 	data      []byte
-	key       [sha256.Size]byte
+	key       string
 	size      int64
 	state     [videoSeekToolCacheStateBytes]byte
 	stateSize int
@@ -61,15 +61,14 @@ func (cache *videoSeekToolHashCache) acquire(path string, size int64) *videoSeek
 		size <= 0 || size > int64(cache.bufferBytes) || !cache.mu.TryLock() {
 		return nil
 	}
-	key := sha256.Sum256([]byte(path))
 	selected, hit := -1, false
 	for number := range cache.slots {
 		slot := &cache.slots[number]
-		if slot.key == key && slot.busy {
+		if slot.key == path && slot.busy {
 			cache.mu.Unlock()
 			return nil
 		}
-		if !slot.busy && slot.ready && slot.key == key && slot.size == size &&
+		if !slot.busy && slot.ready && slot.key == path && slot.size == size &&
 			len(slot.data) == cache.bufferBytes && slot.stateSize > 0 && slot.stateSize <= len(slot.state) {
 			selected, hit = number, true
 			break
@@ -97,7 +96,7 @@ func (cache *videoSeekToolHashCache) acquire(path string, size int64) *videoSeek
 		return nil
 	}
 	slot := &cache.slots[selected]
-	slot.busy, slot.ready, slot.key = true, false, key
+	slot.busy, slot.ready, slot.key = true, false, path
 	cache.next = (selected + 1) % len(cache.slots)
 	cache.mu.Unlock()
 	if slot.data == nil {

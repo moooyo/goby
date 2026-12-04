@@ -213,7 +213,7 @@ func loadEntry(root *os.Root, rootDev uint64, owner, key string) (Entry, error) 
 		return Entry{}, ErrUnsafe
 	}
 	expected := []string{ownerName, manifestName, sealName}
-	entry := Entry{Key: key, Seal: seal, Bytes: ownerBytes + int64(len(encoded)) + int64(len(sealed)), Artifacts: append([]Artifact(nil), record.Artifacts...)}
+	entry := Entry{Key: key, Seal: seal, Bytes: ownerBytes + int64(len(encoded)) + int64(len(sealed)), Artifacts: record.Artifacts}
 	previous := ""
 	missing := false
 	for i, artifact := range record.Artifacts {

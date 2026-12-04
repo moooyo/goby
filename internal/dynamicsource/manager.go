@@ -107,6 +107,7 @@ type leaseState struct {
 	lease           Lease
 	key             leaseKey
 	definition      Definition
+	subtitleTags    []string
 	ctx             context.Context
 	cancel          context.CancelFunc
 	ready           chan struct{}
@@ -325,8 +326,9 @@ func (m *Manager) Open(ctx context.Context, owner Owner, request OpenRequest) (L
 		return Lease{}, ErrUnavailable
 	}
 	lifetime, cancel := context.WithCancel(m.ctx)
+	definition := m.definitions[itemID]
 	state := &leaseState{lease: Lease{Description: description, ID: id, PlaySessionID: request.PlaySessionID, Generation: 1, Stamp: id + "-1"},
-		key: key, definition: m.definitions[itemID], ctx: lifetime, cancel: cancel, ready: make(chan struct{}), opening: true, accessed: time.Now()}
+		key: key, definition: definition, subtitleTags: subtitleTags(id, definition.Subtitles), ctx: lifetime, cancel: cancel, ready: make(chan struct{}), opening: true, accessed: time.Now()}
 	m.leases[id], m.byKey[key] = state, state
 	m.workers.Add(1)
 	m.mu.Unlock()
@@ -347,7 +349,7 @@ func (m *Manager) Open(ctx context.Context, owner Owner, request OpenRequest) (L
 		m.closeLocked(state)
 	} else {
 		state.connection = connection
-		state.lease.Info = sourceInfo(connection.Info, state.lease.ID, state.definition.Subtitles)
+		state.lease.Info = sourceInfo(connection.Info, state.definition.Subtitles, state.subtitleTags)
 		state.lease.ItemType = streamItemType(connection.Info)
 	}
 	close(state.ready)
@@ -520,7 +522,7 @@ func (m *Manager) Acquire(ctx context.Context, owner Owner, id string) (*Input, 
 		}
 		state.lease.Generation++
 		state.lease.Stamp = fmt.Sprintf("%s-%d", state.lease.ID, state.lease.Generation)
-		state.lease.Info = sourceInfo(connection.Info, state.lease.ID, state.definition.Subtitles)
+		state.lease.Info = sourceInfo(connection.Info, state.definition.Subtitles, state.subtitleTags)
 		state.lease.ItemType = streamItemType(connection.Info)
 	}
 	state.connection = nil

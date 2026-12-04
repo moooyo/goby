@@ -320,9 +320,21 @@ func readImageData(ctx context.Context, reader io.Reader) ([]byte, error) {
 	return data, nil
 }
 
-// data has passed readImageData's byte bound. A supplied tag is the complete
-// digest computed by the inspection cache; ordinary loads compute it below.
 func decodeImageData(ctx context.Context, data []byte, tag string) (loadedImage, error) {
+	return decodeImageDataWithHash(ctx, data, tag, true)
+}
+
+func decodeImageDataNoHash(ctx context.Context, data []byte) (loadedImage, error) {
+	return decodeImageDataWithHash(ctx, data, "", false)
+}
+
+// data has passed readImageData's byte bound. A supplied tag is the complete
+// digest computed by the inspection cache; ordinary loads compute it below
+// unless computeHash is false (e.g., collage input tiles whose source tag is unused).
+func decodeImageDataWithHash(ctx context.Context, data []byte, tag string, computeHash bool) (loadedImage, error) {
+	if err := ctx.Err(); err != nil {
+		return loadedImage{}, err
+	}
 	config, format, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
 		if errors.Is(err, image.ErrFormat) {
@@ -342,7 +354,7 @@ func decodeImageData(ctx context.Context, data []byte, tag string) (loadedImage,
 	if err := ctx.Err(); err != nil {
 		return loadedImage{}, err
 	}
-	if tag == "" {
+	if computeHash && tag == "" {
 		tag = contentHash(data)
 	}
 	source := loadedImage{

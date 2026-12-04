@@ -113,13 +113,24 @@ func subtitleTag(leaseID string, definition SubtitleDefinition) string {
 	return hex.EncodeToString(binding.Sum(nil))
 }
 
-func sourceInfo(info media.Info, leaseID string, definitions []SubtitleDefinition) media.Info {
+func subtitleTags(leaseID string, definitions []SubtitleDefinition) []string {
+	if len(definitions) == 0 {
+		return nil
+	}
+	tags := make([]string, len(definitions))
+	for i, definition := range definitions {
+		tags[i] = subtitleTag(leaseID, definition)
+	}
+	return tags
+}
+
+func sourceInfo(info media.Info, definitions []SubtitleDefinition, tags []string) media.Info {
 	info = cloneInfo(info)
 	for ordinal, definition := range definitions {
 		info.Streams = append(info.Streams, media.Stream{Index: ExternalSubtitleIndexBase + ordinal,
 			Codec: definition.Format, CodecType: "subtitle", Language: definition.Language, Title: definition.Name,
 			IsDefault: definition.Default, IsForced: definition.Forced, IsExternal: true, IsTextSubtitleStream: true,
-			SubtitleTag: subtitleTag(leaseID, definition)})
+			SubtitleTag: tags[ordinal]})
 	}
 	return info
 }
@@ -156,7 +167,7 @@ func (m *Manager) Subtitle(ctx context.Context, owner Owner, leaseID string, gen
 		return SubtitleDefinition{}, ErrNotFound
 	}
 	definition := state.definition.Subtitles[ordinal]
-	expected := subtitleTag(leaseID, definition)
+	expected := state.subtitleTags[ordinal]
 	if len(tag) != len(expected) || subtle.ConstantTimeCompare([]byte(tag), []byte(expected)) != 1 {
 		return SubtitleDefinition{}, ErrNotFound
 	}

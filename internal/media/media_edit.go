@@ -207,9 +207,6 @@ func RemuxSubtitleRemoval(ctx context.Context, input, candidate *os.File, option
 			return evidence, err
 		}
 	}
-	if err := candidate.Sync(); err != nil {
-		return evidence, fmt.Errorf("sync subtitle removal candidate: %w", err)
-	}
 	outputAfter, err := candidate.Stat()
 	if err != nil || !os.SameFile(outputBefore, outputAfter) || outputAfter.Size() <= 0 || outputAfter.Size() > options.MaxOutputBytes {
 		return evidence, ErrSubtitleRemovalBudget

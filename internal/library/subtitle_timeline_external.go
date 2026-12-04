@@ -38,17 +38,17 @@ func validateSubtitleTimelineBitmapBinding(snapshot indexedMediaSource) error {
 }
 
 func subtitleTimelineBitmapFacts(tracks []BitmapSubtitle) ([]BitmapSubtitle, error) {
+	return subtitleTimelineBitmapFactsValidated(tracks, false)
+}
+
+func subtitleTimelineBitmapFactsValidated(tracks []BitmapSubtitle, prevalidated bool) ([]BitmapSubtitle, error) {
 	if len(tracks) > media.MaxSubtitleTimelineTracks {
 		return nil, media.ErrSubtitleTimelineUnsupported
 	}
 	result := slices.Clone(tracks)
 	for index := range result {
-		if err := ValidateBitmapSubtitle(result[index]); err != nil {
-			return nil, ErrUnavailable
-		}
-		if result[index].Format == "vobsub" {
-			components := result[index].Components
-			if components[0].Identity == components[1].Identity || components[0].Size > media.MaxExternalBitmapSubtitleBytes-components[1].Size {
+		if !prevalidated {
+			if err := ValidateBitmapSubtitle(result[index]); err != nil {
 				return nil, ErrUnavailable
 			}
 		}
@@ -166,7 +166,7 @@ func (s *Store) openSubtitleTimelineExternalFiles(ctx context.Context, parent *o
 	if err := validateSubtitleTimelineBitmapBinding(snapshot); err != nil {
 		return nil, err
 	}
-	facts, err := subtitleTimelineBitmapFacts(subtitleTimelineSnapshotBitmap(snapshot))
+	facts, err := subtitleTimelineBitmapFactsValidated(subtitleTimelineSnapshotBitmap(snapshot), len(snapshot.mediaFile.Item.bitmapSubtitleFacts) > 0)
 	if err != nil {
 		return nil, err
 	}

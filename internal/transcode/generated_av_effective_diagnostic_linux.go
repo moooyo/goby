@@ -37,38 +37,43 @@ func generatedAVDiagnosticOuterFence(files []*os.File) (func() error, error) {
 	if len(files) < 1 || len(files) > 8 {
 		return nil, ErrInvalidOptions
 	}
-	var before []os.FileInfo
-	var identities []string
-	var offsets []int64
+	type fileSnapshot struct {
+		info   os.FileInfo
+		stat   syscall.Stat_t
+		offset int64
+	}
+	snapshots := make([]fileSnapshot, 0, len(files))
 	for _, file := range files {
 		if file == nil {
 			return nil, ErrInvalidInput
 		}
 		info, err := file.Stat()
-		if err != nil {
+		if err != nil || !info.Mode().IsRegular() || info.Size() < 0 || media.FileChangeTime(info) == 0 {
 			return nil, ErrInvalidInput
 		}
-		identity, err := media.VideoSeekSourceIdentity(info)
-		if err != nil {
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !ok || stat == nil {
 			return nil, ErrInvalidInput
 		}
 		offset, err := file.Seek(0, io.SeekCurrent)
 		if err != nil {
 			return nil, ErrInvalidInput
 		}
-		before = append(before, info)
-		identities = append(identities, identity)
-		offsets = append(offsets, offset)
+		snapshots = append(snapshots, fileSnapshot{info: info, stat: *stat, offset: offset})
 	}
 	return func() error {
 		for index, file := range files {
 			info, err := file.Stat()
 			offset, offsetErr := file.Seek(0, io.SeekCurrent)
-			if err != nil || offsetErr != nil || offset != offsets[index] || !transcodeSourceUnchanged(file, before[index]) {
+			if err != nil || offsetErr != nil || offset != snapshots[index].offset {
 				return ErrInvalidInput
 			}
-			identity, err := media.VideoSeekSourceIdentity(info)
-			if err != nil || identity != identities[index] {
+			before := &snapshots[index]
+			if !info.Mode().IsRegular() || info.Size() != before.info.Size() || !os.SameFile(before.info, info) || !before.info.ModTime().Equal(info.ModTime()) || media.FileChangeTime(info) == 0 {
+				return ErrInvalidInput
+			}
+			after, ok := info.Sys().(*syscall.Stat_t)
+			if !ok || after == nil || after.Dev != before.stat.Dev || after.Ino != before.stat.Ino || after.Mode != before.stat.Mode || after.Mtim != before.stat.Mtim || after.Ctim != before.stat.Ctim {
 				return ErrInvalidInput
 			}
 		}

@@ -212,7 +212,13 @@ func (c *subtitleExtractionCache) readBundle(ctx context.Context, key subtitleEx
 	}
 
 	// Fast path 2: durable on-disk bundle cache checked outside cache.mu.
-	diskKey := subtitleDiskKey(key.item, key.source, key.version, toolDigest)
+	var diskKey string
+	if c.disk != nil {
+		if toolDigest == "" && key.tool != "" && tool != nil {
+			toolDigest, _ = subtitleExtractionToolDigest(key.tool, tool)
+		}
+		diskKey = subtitleDiskKey(key.item, key.source, key.version, toolDigest)
+	}
 	if c.disk != nil && diskKey != "" {
 		if diskData, ok := c.disk.Get(diskKey, key.index, key.codec, key.format); ok {
 			if _, parseErr := subtitle.Parse(diskData, subtitle.Format(key.format)); parseErr != nil {

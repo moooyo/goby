@@ -162,9 +162,6 @@ func (extractor AnalysisExtractor) extractPreviews(ctx context.Context, file *os
 					if err := emit(frame); err != nil {
 						return PreviewAnalysisSummary{}, err
 					}
-					if sha256.Sum256(slot.jpeg) != slot.digest {
-						return PreviewAnalysisSummary{}, fmt.Errorf("%w: callback modified borrowed preview bytes", ErrAnalysisUnproven)
-					}
 					summary.FrameCount++
 					summary.JPEGBytes += int64(len(slot.jpeg))
 				}

@@ -323,17 +323,30 @@ func checkUnpublishedSubtitleTimelines(directory *os.Root, force bool) error {
 	return nil
 }
 
+type subtitleTimelineReadResult struct {
+	artifact SubtitleTimelineArtifact
+	data     media.SubtitleTimelineData
+}
+
 func readSubtitleTimelinePayload(ctx context.Context, directory *os.Root, name string, size int64, digest string) (*os.File, media.SubtitleTimelineSummary, error) {
+	file, data, err := readSubtitleTimelinePayloadData(ctx, directory, name, size, digest)
+	if err != nil {
+		return nil, media.SubtitleTimelineSummary{}, err
+	}
+	return file, data.Summary(size), nil
+}
+
+func readSubtitleTimelinePayloadData(ctx context.Context, directory *os.Root, name string, size int64, digest string) (*os.File, media.SubtitleTimelineData, error) {
 	if size <= 52 || size > media.MaxSubtitleTimelineBytes || !backgroundClipHex(digest, 64) {
-		return nil, media.SubtitleTimelineSummary{}, ErrSubtitleTimelineStorageConflict
+		return nil, media.SubtitleTimelineData{}, ErrSubtitleTimelineStorageConflict
 	}
 	before, err := directory.Lstat(name)
 	if err != nil || !before.Mode().IsRegular() || before.Size() != size {
-		return nil, media.SubtitleTimelineSummary{}, ErrSubtitleTimelineStorageConflict
+		return nil, media.SubtitleTimelineData{}, ErrSubtitleTimelineStorageConflict
 	}
 	file, err := openScanFile(directory, name)
 	if err != nil {
-		return nil, media.SubtitleTimelineSummary{}, ErrSubtitleTimelineStorageConflict
+		return nil, media.SubtitleTimelineData{}, ErrSubtitleTimelineStorageConflict
 	}
 	ok := false
 	defer func() {
@@ -343,73 +356,79 @@ func readSubtitleTimelinePayload(ctx context.Context, directory *os.Root, name s
 	}()
 	opened, err := file.Stat()
 	if err != nil || !sameMediaSourceFile(before, opened) {
-		return nil, media.SubtitleTimelineSummary{}, ErrSubtitleTimelineStorageConflict
+		return nil, media.SubtitleTimelineData{}, ErrSubtitleTimelineStorageConflict
 	}
 	data := make([]byte, int(size))
 	for offset := 0; offset < len(data); {
 		if err := ctx.Err(); err != nil {
-			return nil, media.SubtitleTimelineSummary{}, err
+			return nil, media.SubtitleTimelineData{}, err
 		}
 		end := min(offset+64*1024, len(data))
 		n, err := file.ReadAt(data[offset:end], int64(offset))
 		if err != nil || n != end-offset {
-			return nil, media.SubtitleTimelineSummary{}, ErrSubtitleTimelineStorageConflict
+			return nil, media.SubtitleTimelineData{}, ErrSubtitleTimelineStorageConflict
 		}
 		offset = end
 	}
 	hash := sha256.Sum256(data)
 	if hex.EncodeToString(hash[:]) != digest {
-		return nil, media.SubtitleTimelineSummary{}, ErrSubtitleTimelineStorageConflict
+		return nil, media.SubtitleTimelineData{}, ErrSubtitleTimelineStorageConflict
 	}
 	decoded, err := media.ParseSubtitleTimelines(data)
 	if err != nil {
-		return nil, media.SubtitleTimelineSummary{}, fmt.Errorf("%w: %w", ErrSubtitleTimelineStorageConflict, err)
+		return nil, media.SubtitleTimelineData{}, fmt.Errorf("%w: %w", ErrSubtitleTimelineStorageConflict, err)
 	}
 	after, err := directory.Lstat(name)
 	current, statErr := file.Stat()
 	if err != nil || statErr != nil || !sameMediaSourceFile(opened, after) || !sameMediaSourceFile(opened, current) {
-		return nil, media.SubtitleTimelineSummary{}, ErrSubtitleTimelineStorageConflict
+		return nil, media.SubtitleTimelineData{}, ErrSubtitleTimelineStorageConflict
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, media.SubtitleTimelineSummary{}, err
+		return nil, media.SubtitleTimelineData{}, err
 	}
 	ok = true
-	return file, decoded.Summary(size), nil
+	return file, decoded, nil
 }
 
 func readSubtitleTimeline(ctx context.Context, directory *os.Root, sourceName, sourceStamp string, sourceCurrent bool) (*os.File, subtitleTimelineManifest, SubtitleTimelineArtifact, error) {
+	file, manifest, result, err := readSubtitleTimelineData(ctx, directory, sourceName, sourceStamp, sourceCurrent)
+	return file, manifest, result.artifact, err
+}
+
+func readSubtitleTimelineData(ctx context.Context, directory *os.Root, sourceName, sourceStamp string, sourceCurrent bool) (*os.File, subtitleTimelineManifest, subtitleTimelineReadResult, error) {
 	var manifest subtitleTimelineManifest
 	var owner subtitleTimelineOwner
 	if _, err := readSubtitleTimelineJSON(directory, ".owner.json", &owner); err != nil {
-		return nil, manifest, SubtitleTimelineArtifact{}, err
+		return nil, manifest, subtitleTimelineReadResult{}, err
 	}
 	if owner.Format != subtitleTimelineFileFormat || owner.SourceName != sourceName {
-		return nil, manifest, SubtitleTimelineArtifact{}, ErrSubtitleTimelineStorageConflict
+		return nil, manifest, subtitleTimelineReadResult{}, ErrSubtitleTimelineStorageConflict
 	}
 	if _, err := readSubtitleTimelineJSON(directory, "manifest.json", &manifest); err != nil {
-		return nil, manifest, SubtitleTimelineArtifact{}, err
+		return nil, manifest, subtitleTimelineReadResult{}, err
 	}
 	if !validSubtitleTimelineManifest(manifest, sourceName) {
-		return nil, manifest, SubtitleTimelineArtifact{}, ErrSubtitleTimelineStorageConflict
+		return nil, manifest, subtitleTimelineReadResult{}, ErrSubtitleTimelineStorageConflict
 	}
-	file, summary, err := readSubtitleTimelinePayload(ctx, directory, manifest.Generation, manifest.Summary.Bytes, manifest.SHA256)
+	file, decoded, err := readSubtitleTimelinePayloadData(ctx, directory, manifest.Generation, manifest.Summary.Bytes, manifest.SHA256)
 	if err != nil {
-		return nil, manifest, SubtitleTimelineArtifact{}, err
+		return nil, manifest, subtitleTimelineReadResult{}, err
 	}
+	summary := decoded.Summary(manifest.Summary.Bytes)
 	if !sameSubtitleTimelineSummary(summary, manifest.Summary) {
 		file.Close()
-		return nil, manifest, SubtitleTimelineArtifact{}, ErrSubtitleTimelineStorageConflict
+		return nil, manifest, subtitleTimelineReadResult{}, ErrSubtitleTimelineStorageConflict
 	}
 	info, err := file.Stat()
 	if err != nil {
 		file.Close()
-		return nil, manifest, SubtitleTimelineArtifact{}, err
+		return nil, manifest, subtitleTimelineReadResult{}, err
 	}
 	artifact := SubtitleTimelineArtifact{Available: true, Stale: !sourceCurrent || manifest.SourceStamp != sourceStamp,
 		Profile: summary.Profile, Generation: manifest.Generation, DurationTicks: summary.DurationTicks, Size: summary.Bytes,
 		Tracks: cloneSubtitleTimelineTracks(summary.Tracks), OperationID: manifest.OperationID, SourceStamp: manifest.SourceStamp,
 		ETag: `"subtitle-timeline-` + manifest.Generation + "-" + manifest.SHA256 + `"`, ModifiedAt: info.ModTime().UTC()}
-	return file, manifest, artifact, nil
+	return file, manifest, subtitleTimelineReadResult{artifact: artifact, data: decoded}, nil
 }
 
 func (s *Store) recheckSubtitleTimelineDirectory(snapshot indexedMediaSource, heldParent, heldDirectory *os.Root) error {
@@ -443,22 +462,31 @@ func subtitleTimelineSourceCurrent(parent *os.Root, snapshot indexedMediaSource)
 }
 
 func (s *Store) OpenSubtitleTimelineFor(ctx context.Context, subject Subject, itemID string) (*os.File, SubtitleTimelineArtifact, error) {
-	return s.openSubtitleTimelineFor(ctx, subject, itemID, false)
+	file, result, err := s.openSubtitleTimelineFor(ctx, subject, itemID, false, true)
+	return file, result.artifact, err
 }
 
 func (s *Store) GetSubtitleTimelineFor(ctx context.Context, subject Subject, itemID string) (SubtitleTimelineArtifact, error) {
-	file, artifact, err := s.openSubtitleTimelineFor(ctx, subject, itemID, true)
+	_, result, err := s.openSubtitleTimelineFor(ctx, subject, itemID, true, false)
 	if err != nil {
 		return SubtitleTimelineArtifact{}, err
 	}
-	return artifact, file.Close()
+	return result.artifact, nil
 }
 
-func (s *Store) openSubtitleTimelineFor(ctx context.Context, subject Subject, itemID string, allowStale bool) (*os.File, SubtitleTimelineArtifact, error) {
+// ReadSubtitleTimelineFor returns owned decoded timelines only after current
+// access and source checks. Its worker closes all descriptors before retiring,
+// so a track response can reuse the validated data without reopening or rereading it.
+func (s *Store) ReadSubtitleTimelineFor(ctx context.Context, subject Subject, itemID string) (media.SubtitleTimelineData, SubtitleTimelineArtifact, error) {
+	_, result, err := s.openSubtitleTimelineFor(ctx, subject, itemID, false, false)
+	return result.data, result.artifact, err
+}
+
+func (s *Store) openSubtitleTimelineFor(ctx context.Context, subject Subject, itemID string, allowStale, keepFile bool) (*os.File, subtitleTimelineReadResult, error) {
 	if ctx == nil || s == nil || !analysisOpaque(itemID, 128) {
-		return nil, SubtitleTimelineArtifact{}, ErrInvalidInput
+		return nil, subtitleTimelineReadResult{}, ErrInvalidInput
 	}
-	var artifact SubtitleTimelineArtifact
+	var result subtitleTimelineReadResult
 	file, _, err := s.runPreparedMediaSourceWorker(ctx, false, func(work context.Context) (mediaSourceRootHint, error) {
 		return s.readMediaSourceRootHint(work, itemID)
 	}, func(work context.Context) (*os.File, MediaFile, error) {
@@ -495,7 +523,7 @@ func (s *Store) openSubtitleTimelineFor(ctx context.Context, subject Subject, it
 		if err != nil {
 			return nil, MediaFile{}, err
 		}
-		opened, _, found, err := readSubtitleTimeline(work, directory, filepath.Base(snapshot.relativePath), stamp, currentSource)
+		opened, _, readResult, err := readSubtitleTimelineData(work, directory, filepath.Base(snapshot.relativePath), stamp, currentSource)
 		if err != nil {
 			return nil, MediaFile{}, err
 		}
@@ -520,11 +548,17 @@ func (s *Store) openSubtitleTimelineFor(ctx context.Context, subject Subject, it
 			opened.Close()
 			return nil, MediaFile{}, err
 		}
-		found.Stale = found.Stale || found.SourceStamp != currentStamp || !currentSource
-		artifact = found
-		if found.Stale && !allowStale {
+		readResult.artifact.Stale = readResult.artifact.Stale || readResult.artifact.SourceStamp != currentStamp || !currentSource
+		result = readResult
+		if readResult.artifact.Stale && !allowStale {
 			opened.Close()
 			return nil, MediaFile{}, ErrSubtitleTimelineStale
+		}
+		if !keepFile {
+			if closeErr := opened.Close(); closeErr != nil {
+				return nil, MediaFile{}, closeErr
+			}
+			return nil, snapshot.mediaFile, nil
 		}
 		return opened, snapshot.mediaFile, nil
 	}, func(work context.Context) error {
@@ -533,9 +567,9 @@ func (s *Store) openSubtitleTimelineFor(ctx context.Context, subject Subject, it
 	})
 	if err != nil {
 		if errors.Is(err, ErrSubtitleTimelineStale) {
-			return nil, artifact, err
+			return nil, subtitleTimelineReadResult{artifact: result.artifact}, err
 		}
-		return nil, SubtitleTimelineArtifact{}, subtitleTimelineStorageError(err)
+		return nil, subtitleTimelineReadResult{}, subtitleTimelineStorageError(err)
 	}
-	return file, artifact, nil
+	return file, result, nil
 }

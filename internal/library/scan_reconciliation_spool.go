@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"os"
 	"path/filepath"
@@ -20,14 +21,21 @@ import (
 )
 
 const (
-	scanSpoolEntrySize           = 384
+	scanSpoolChecksumSize        = crc32.Size
+	scanSpoolEntrySize           = 352
 	scanSpoolVersionSize         = 80
 	scanSpoolIdentitySize        = 144
 	scanSpoolHeaderFixed         = 8 + 1 + 4 + 2 + 2 + 2*scanSpoolVersionSize + scanSpoolIdentitySize + 4
-	scanSpoolMaxHeader           = scanSpoolHeaderFixed + 2*scanReconciliationMaxPathBytes + sha256.Size
+	scanSpoolMaxHeader           = scanSpoolHeaderFixed + 2*scanReconciliationMaxPathBytes + scanSpoolChecksumSize
 	scanSpoolMaxDirectoryEntries = 262144
 	scanSpoolWriteBatchEntries   = 64
 )
+
+var scanSpoolCRC32Table = crc32.MakeTable(crc32.Castagnoli)
+
+func scanSpoolHeaderSize(rootIDLen, relativeLen int) int {
+	return scanSpoolHeaderFixed + rootIDLen + relativeLen + scanSpoolChecksumSize
+}
 
 // Directory is an independently owned writable location outside media roots.
 // Each pass uses one private child and at most MaxDirectories regular files.
@@ -582,7 +590,7 @@ func scanSpoolDecodeVersion(data []byte) (scanSpoolVersion, error) {
 }
 
 func scanSpoolEncodeHeader(record *scanSpoolDirectory) []byte {
-	data := make([]byte, scanSpoolHeaderFixed+len(record.rootID)+len(record.relative)+sha256.Size)
+	data := make([]byte, scanSpoolHeaderSize(len(record.rootID), len(record.relative)))
 	copy(data, "GOBYSP01")
 	if record.complete {
 		data[8] = 1
@@ -601,8 +609,8 @@ func scanSpoolEncodeHeader(record *scanSpoolDirectory) []byte {
 	binary.LittleEndian.PutUint32(data[scanSpoolHeaderFixed-4:scanSpoolHeaderFixed], uint32(record.ordinal))
 	copy(data[scanSpoolHeaderFixed:], record.rootID)
 	copy(data[scanSpoolHeaderFixed+len(record.rootID):], record.relative)
-	digest := sha256.Sum256(data[:len(data)-sha256.Size])
-	copy(data[len(data)-sha256.Size:], digest[:])
+	checksum := crc32.Checksum(data[:len(data)-scanSpoolChecksumSize], scanSpoolCRC32Table)
+	binary.LittleEndian.PutUint32(data[len(data)-scanSpoolChecksumSize:], checksum)
 	return data
 }
 
@@ -644,20 +652,20 @@ func scanSpoolReadHeader(file *os.File) (*scanSpoolDirectory, error) {
 		return nil, err
 	}
 	size := int(binary.LittleEndian.Uint32(length[:]))
-	if size < scanSpoolHeaderFixed+sha256.Size || size > scanSpoolMaxHeader {
+	if size < scanSpoolHeaderFixed+scanSpoolChecksumSize || size > scanSpoolMaxHeader {
 		return nil, errScanReconciliationEvidenceUnavailable
 	}
 	data := make([]byte, size)
 	if _, err := file.ReadAt(data, 4); err != nil {
 		return nil, err
 	}
-	digest := sha256.Sum256(data[:size-sha256.Size])
-	if string(data[:8]) != "GOBYSP01" || data[8] > 1 || string(digest[:]) != string(data[size-sha256.Size:]) {
+	checksum := crc32.Checksum(data[:size-scanSpoolChecksumSize], scanSpoolCRC32Table)
+	if string(data[:8]) != "GOBYSP01" || data[8] > 1 || checksum != binary.LittleEndian.Uint32(data[size-scanSpoolChecksumSize:]) {
 		return nil, errScanReconciliationEvidenceUnavailable
 	}
 	rootLength, pathLength := int(binary.LittleEndian.Uint16(data[13:15])), int(binary.LittleEndian.Uint16(data[15:17]))
 	count := int(binary.LittleEndian.Uint32(data[9:13]))
-	if rootLength < 1 || rootLength > scanReconciliationMaxPathBytes || pathLength < 1 || pathLength > scanReconciliationMaxPathBytes || count > scanSpoolMaxDirectoryEntries || size != scanSpoolHeaderFixed+rootLength+pathLength+sha256.Size {
+	if rootLength < 1 || rootLength > scanReconciliationMaxPathBytes || pathLength < 1 || pathLength > scanReconciliationMaxPathBytes || count > scanSpoolMaxDirectoryEntries || size != scanSpoolHeaderSize(rootLength, pathLength) {
 		return nil, errScanReconciliationEvidenceUnavailable
 	}
 	root, err := scanSpoolDecodeVersion(data[17 : 17+scanSpoolVersionSize])
@@ -696,8 +704,8 @@ func scanSpoolEncodeEntry(entry scanSpoolEntry) [scanSpoolEntrySize]byte {
 	copy(data[2:257], entry.name)
 	binary.LittleEndian.PutUint32(data[257:261], uint32(entry.mode))
 	scanSpoolEncodeVersion(data[261:341], entry.version)
-	digest := sha256.Sum256(data[:scanSpoolEntrySize-sha256.Size])
-	copy(data[scanSpoolEntrySize-sha256.Size:], digest[:])
+	checksum := crc32.Checksum(data[:scanSpoolEntrySize-scanSpoolChecksumSize], scanSpoolCRC32Table)
+	binary.LittleEndian.PutUint32(data[scanSpoolEntrySize-scanSpoolChecksumSize:], checksum)
 	return data
 }
 
@@ -750,9 +758,9 @@ func scanSpoolDecodeEntry(data []byte) (scanSpoolEntry, error) {
 	if len(data) != scanSpoolEntrySize {
 		return scanSpoolEntry{}, errScanReconciliationEvidenceUnavailable
 	}
-	digest := sha256.Sum256(data[:scanSpoolEntrySize-sha256.Size])
+	checksum := crc32.Checksum(data[:scanSpoolEntrySize-scanSpoolChecksumSize], scanSpoolCRC32Table)
 	length := int(binary.LittleEndian.Uint16(data[:2]))
-	if length < 1 || length > 255 || string(digest[:]) != string(data[scanSpoolEntrySize-sha256.Size:]) {
+	if length < 1 || length > 255 || checksum != binary.LittleEndian.Uint32(data[scanSpoolEntrySize-scanSpoolChecksumSize:]) {
 		return scanSpoolEntry{}, errScanReconciliationEvidenceUnavailable
 	}
 	version, err := scanSpoolDecodeVersion(data[261:341])
@@ -832,8 +840,8 @@ func (evidence *scanReconciliationEvidence) recordSpoolDirectory(ctx context.Con
 	spool.pending = nil
 	rootVersion, _ := scanSpoolInfo(root.info)
 	record := &scanSpoolDirectory{rootID: rootID, relative: relative, root: rootVersion, version: version, count: len(raw), ordinal: spool.directories + 1}
-	header := scanSpoolEncodeHeader(record)
-	charge := int64(4+len(header)) + int64(len(raw))*scanSpoolEntrySize
+	headerSize := scanSpoolHeaderSize(len(rootID), len(relative))
+	charge := int64(4+headerSize) + int64(len(raw))*scanSpoolEntrySize
 	if len(raw) > scanSpoolMaxDirectoryEntries || spool.directories >= spool.options.MaxDirectories || len(raw) > spool.options.MaxEntries-spool.entries || charge > spool.options.MaxBytes-spool.bytes {
 		return evidence.Disable(errScanReconciliationEvidenceBudget)
 	}
@@ -871,7 +879,7 @@ func (evidence *scanReconciliationEvidence) recordSpoolDirectory(ctx context.Con
 			result = errors.Join(result, evidence.Disable(err))
 		}
 	}()
-	record.file, record.offset = file, int64(4+len(header))
+	record.file, record.offset = file, int64(4+headerSize)
 	// Charge ownership immediately: a short write still owns this file and all
 	// of its reserved space until cleanup reports the actual disposition.
 	spool.bytes += charge

@@ -2,8 +2,6 @@ package server
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -191,7 +189,7 @@ func (s *Server) adminMediaOperationCueImage(w http.ResponseWriter, r *http.Requ
 		adminMediaOperationInputError(w, r, map[string]string{"Ordinal": "Supply a canonical nonnegative cue ordinal."})
 		return
 	}
-	data, err := s.library.GetMediaOperationCueImage(r.Context(), adminMediaOperationActor(r), id, int(ordinal))
+	data, digest, err := s.library.GetMediaOperationCueImageWithDigest(r.Context(), adminMediaOperationActor(r), id, int(ordinal))
 	if err != nil {
 		s.mediaOperationError(w, r, err)
 		return
@@ -200,8 +198,6 @@ func (s *Server) adminMediaOperationCueImage(w http.ResponseWriter, r *http.Requ
 		s.mediaOperationError(w, r, library.ErrUnavailable)
 		return
 	}
-	sum := sha256.Sum256(data)
-	digest := hex.EncodeToString(sum[:])
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "image/png")
 	w.Header().Set("X-Content-Type-Options", "nosniff")

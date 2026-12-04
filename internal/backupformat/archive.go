@@ -193,13 +193,24 @@ func writeMember(ctx context.Context, destination io.Writer, name string, size i
 		return creationError(ctx, err, ErrSink)
 	}
 	guarded := &contextReader{ctx: ctx, source: source}
-	hash := sha256.New()
-	written, err := io.CopyBuffer(io.MultiWriter(destination, hash), io.LimitReader(guarded, size), make([]byte, 64<<10))
-	if err != nil {
-		return creationError(ctx, err, ErrSource)
-	}
-	if written != size || digest != "" && hex.EncodeToString(hash.Sum(nil)) != digest {
-		return creationError(ctx, ErrSourceChanged, ErrSourceChanged)
+	var written int64
+	if digest == "" {
+		written, err = io.CopyBuffer(destination, io.LimitReader(guarded, size), make([]byte, 64<<10))
+		if err != nil {
+			return creationError(ctx, err, ErrSource)
+		}
+		if written != size {
+			return creationError(ctx, ErrSourceChanged, ErrSourceChanged)
+		}
+	} else {
+		hash := sha256.New()
+		written, err = io.CopyBuffer(io.MultiWriter(destination, hash), io.LimitReader(guarded, size), make([]byte, 64<<10))
+		if err != nil {
+			return creationError(ctx, err, ErrSource)
+		}
+		if written != size || hex.EncodeToString(hash.Sum(nil)) != digest {
+			return creationError(ctx, ErrSourceChanged, ErrSourceChanged)
+		}
 	}
 	if err := requireEOF(guarded); err != nil {
 		if errors.Is(err, ErrInvalidArchive) {

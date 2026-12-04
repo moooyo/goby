@@ -271,12 +271,24 @@ func (disk *scanEvidenceDisk) check() error {
 	if err != nil {
 		return err
 	}
-	expected, _ := json.Marshal(disk.document)
-	actual, _ := json.Marshal(document)
-	if !bytes.Equal(actual, expected) {
+	if !sameScanEvidenceDocument(disk.document, document) {
 		return fmt.Errorf("%w: scan evidence ownership changed", ErrUnavailable)
 	}
 	return disk.checkInventory()
+}
+
+func sameScanEvidenceDocument(a, b scanEvidenceDocument) bool {
+	if a.Marker != b.Marker || a.Scope != b.Scope || a.Owner != b.Owner || a.Filesystem != b.Filesystem || len(a.Leases) != len(b.Leases) {
+		return false
+	}
+	for i := range a.Leases {
+		la, lb := a.Leases[i], b.Leases[i]
+		if la.Name != lb.Name || la.Bytes != lb.Bytes || la.Device != lb.Device || la.Inode != lb.Inode ||
+			la.Created != lb.Created || la.HandleType != lb.HandleType || !bytes.Equal(la.Handle, lb.Handle) {
+			return false
+		}
+	}
+	return true
 }
 
 func (disk *scanEvidenceDisk) checkInventory() error {

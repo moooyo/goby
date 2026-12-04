@@ -25,12 +25,15 @@ func (s *Store) QueueBackgroundPreviews(ctx context.Context, actor identity.Prin
 	if requestID != "" && !analysisOpaque(requestID, 128) {
 		return BackgroundPreviewQueueResult{}, ErrInvalidInput
 	}
-	raw, _ := json.Marshal(struct {
-		Actor     string
-		Selection AnalysisSelection
-	}{actor.User.ID, selection})
-	hash := sha256.Sum256(raw)
-	fingerprint := hex.EncodeToString(hash[:])
+	var fingerprint string
+	if requestID != "" {
+		raw, _ := json.Marshal(struct {
+			Actor     string
+			Selection AnalysisSelection
+		}{actor.User.ID, selection})
+		hash := sha256.Sum256(raw)
+		fingerprint = hex.EncodeToString(hash[:])
+	}
 	var result BackgroundPreviewQueueResult
 	err = s.withBackgroundAdministrator(ctx, actor, func(tx OwnedTx) error {
 		// WithOwnedTx holds the catalog's unique owner-session mutex for this whole

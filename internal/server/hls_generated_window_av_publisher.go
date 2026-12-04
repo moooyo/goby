@@ -315,7 +315,7 @@ func (h *hlsRuntime) closedGeneratedAVWindow(ctx context.Context, session *hlsSe
 				return terminal, empty, err
 			}
 			afterIdentity, err := media.VideoSeekSourceIdentity(after)
-			if err != nil || afterIdentity != identities[variant][index] || !os.SameFile(stats[variant][index], after) {
+			if err != nil || afterIdentity != identities[variant][index] {
 				return terminal, empty, transcode.ErrInvalidInput
 			}
 		}

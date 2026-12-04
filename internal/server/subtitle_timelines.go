@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -232,7 +231,7 @@ func (s *Server) embySubtitleTimelineTrack(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	subject, id := requestLibrarySubject(r, userID), r.PathValue("Id")
-	file, artifact, err := s.library.OpenSubtitleTimelineFor(r.Context(), subject, id)
+	data, artifact, err := s.library.ReadSubtitleTimelineFor(r.Context(), subject, id)
 	if err != nil {
 		if unavailableSubtitleTimeline(err) {
 			apiError(w, r, http.StatusNotFound, "subtitle_timeline_unavailable", "No current subtitle timeline is available.")
@@ -241,19 +240,8 @@ func (s *Server) embySubtitleTimelineTrack(w http.ResponseWriter, r *http.Reques
 		}
 		return
 	}
-	defer file.Close()
 	if artifact.ETag != query.Get("tag") {
 		apiError(w, r, http.StatusNotFound, "subtitle_timeline_changed", "Reload the current subtitle timeline descriptor.")
-		return
-	}
-	encoded, err := io.ReadAll(io.LimitReader(file, media.MaxSubtitleTimelineBytes+1))
-	if err != nil || int64(len(encoded)) > media.MaxSubtitleTimelineBytes {
-		apiError(w, r, http.StatusNotFound, "subtitle_timeline_unavailable", "No current subtitle timeline is available.")
-		return
-	}
-	data, err := media.ParseSubtitleTimelines(encoded)
-	if err != nil {
-		apiError(w, r, http.StatusNotFound, "subtitle_timeline_unavailable", "No current subtitle timeline is available.")
 		return
 	}
 	for _, track := range data.Tracks {
@@ -263,20 +251,6 @@ func (s *Server) embySubtitleTimelineTrack(w http.ResponseWriter, r *http.Reques
 		payload, err := json.Marshal(subtitleTimelineTrackDTO{media.SourceID(id), artifact.SourceStamp, index, data.DurationTicks, track.Intervals})
 		if err != nil || len(payload) > 1<<20 {
 			apiError(w, r, http.StatusInternalServerError, "subtitle_timeline_invalid", "The subtitle timeline exceeds its response budget.")
-			return
-		}
-		// Reopen current authority and the source-bound manifest before exposing data.
-		current, err := s.library.GetSubtitleTimelineFor(r.Context(), subject, id)
-		if err != nil {
-			if unavailableSubtitleTimeline(err) {
-				apiError(w, r, http.StatusNotFound, "subtitle_timeline_unavailable", "No current subtitle timeline is available.")
-			} else {
-				s.subtitleTimelineError(w, r, err)
-			}
-			return
-		}
-		if !current.Available || current.Stale || current.ETag != artifact.ETag || current.SourceStamp != artifact.SourceStamp {
-			apiError(w, r, http.StatusNotFound, "subtitle_timeline_changed", "Reload the current subtitle timeline descriptor.")
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")

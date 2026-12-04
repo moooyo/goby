@@ -185,13 +185,8 @@ func mediaOCRReviewResult(operation MediaOperation, result media.SubtitleOCRResu
 	if err != nil {
 		return MediaOperationResult{}, err
 	}
-	// Images are already covered by their content hashes in the review record.
-	operation.ResultSummary = summary
-	digest, err := mediaOperationReviewHash(operation, cues)
-	if err != nil {
-		return MediaOperationResult{}, err
-	}
-	return MediaOperationResult{Summary: summary, ResultHash: digest, Cues: cues}, nil
+	// ReadyMediaOperation normalizes cues and computes the authoritative review hash.
+	return MediaOperationResult{Summary: summary, Cues: cues}, nil
 }
 
 // renderMediaOCRCues treats recognized and corrected text as plain caption text,

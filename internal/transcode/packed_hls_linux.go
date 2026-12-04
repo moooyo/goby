@@ -285,9 +285,6 @@ func publishPackedSegmentTag(dir *os.File, name, extension string, timestampTag 
 			writeErr = ErrProcess
 		}
 	}
-	if writeErr == nil {
-		writeErr = publication.Sync()
-	}
 	closeErr := publication.Close()
 	if writeErr != nil || closeErr != nil {
 		return errors.Join(writeErr, closeErr)
@@ -306,9 +303,6 @@ func publishPackedManifest(dir *os.File, content string) error {
 	}
 	defer syscall.Unlinkat(int(dir.Fd()), stageName)
 	_, writeErr := io.WriteString(publication, content)
-	if writeErr == nil {
-		writeErr = publication.Sync()
-	}
 	closeErr := publication.Close()
 	if writeErr != nil || closeErr != nil {
 		return errors.Join(writeErr, closeErr)

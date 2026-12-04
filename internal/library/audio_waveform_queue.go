@@ -24,12 +24,15 @@ func (s *Store) QueueAudioWaveforms(ctx context.Context, actor identity.Principa
 	if requestID != "" && !analysisOpaque(requestID, 128) {
 		return AudioWaveformQueueResult{}, ErrInvalidInput
 	}
-	raw, _ := json.Marshal(struct {
-		Actor     string
-		Selection AnalysisSelection
-	}{actor.User.ID, selection})
-	hash := sha256.Sum256(raw)
-	fingerprint := hex.EncodeToString(hash[:])
+	var fingerprint string
+	if requestID != "" {
+		raw, _ := json.Marshal(struct {
+			Actor     string
+			Selection AnalysisSelection
+		}{actor.User.ID, selection})
+		hash := sha256.Sum256(raw)
+		fingerprint = hex.EncodeToString(hash[:])
+	}
 	var result AudioWaveformQueueResult
 	err = s.withAudioWaveformAdministrator(ctx, actor, func(tx OwnedTx) error {
 		// The unique catalog owner session serializes all receipt admissions.

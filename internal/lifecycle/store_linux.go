@@ -378,26 +378,32 @@ func (s *Store) persistRegistry(ctx context.Context) error {
 }
 
 func (s *Store) verify(ctx context.Context) error {
+	_, err := s.verifyState(ctx)
+	return err
+}
+
+func (s *Store) verifyState(ctx context.Context) (State, error) {
 	if err := s.checkRoot(ctx); err != nil {
-		return err
+		return State{}, err
 	}
 	for name, expected := range map[string]trackedFile{registryName: s.registryFile, activeName: s.activeFile, journalName: s.journalFile} {
 		if err := s.checkTracked(ctx, name, expected); err != nil {
-			return err
+			return State{}, err
 		}
 	}
 	if err := s.validateRegistry(); err != nil {
-		return err
+		return State{}, err
 	}
 	if err := s.validateManifest(s.active); err != nil {
-		return err
+		return State{}, err
 	}
-	if err := s.validateJournal(); err != nil {
-		return err
+	current, err := s.validateJournal()
+	if err != nil {
+		return State{}, err
 	}
 	names, err := listNames(s.directory)
 	if err != nil {
-		return err
+		return State{}, err
 	}
 	allowed := map[string]bool{markerName: true, lockName: true, registryName: true, activeName: s.activeFile.Present, journalName: s.journalFile.Present}
 	for _, entry := range s.registry.Generations {
@@ -410,21 +416,21 @@ func (s *Store) verify(ctx context.Context) error {
 		if temporaryName(name) {
 			present, err := inspectInertRegular(ctx, s.directory, name, maxMetadataBytes)
 			if err != nil {
-				return err
+				return State{}, err
 			}
 			if !present {
-				return ErrUnavailable
+				return State{}, ErrUnavailable
 			}
 			continue
 		}
-		return ErrRecoveryRequired
+		return State{}, ErrRecoveryRequired
 	}
 	for _, entry := range s.registry.Generations {
 		if err := s.verifyGeneration(ctx, entry); err != nil {
-			return err
+			return State{}, err
 		}
 	}
-	return nil
+	return current, nil
 }
 
 func generationName(id string) string { return "generation-" + id }
@@ -450,32 +456,32 @@ func (s *Store) validateManifest(manifest *activeManifest) error {
 	return nil
 }
 
-func (s *Store) validateJournal() error {
+func (s *Store) validateJournal() (State, error) {
 	current := s.stateOf(s.active)
 	if s.journal == nil {
 		if s.registry.BaselineDigest != current.Digest {
-			return ErrRecoveryRequired
+			return State{}, ErrRecoveryRequired
 		}
-		return nil
+		return current, nil
 	}
 	j := s.journal
 	if j.Version != 1 || j.DeploymentID != s.marker.DeploymentID || !validHex(j.ID, 32) {
-		return ErrRecoveryRequired
+		return State{}, ErrRecoveryRequired
 	}
 	if s.validateManifest(j.Before) != nil || s.validateManifest(&j.After) != nil {
-		return ErrRecoveryRequired
+		return State{}, ErrRecoveryRequired
 	}
 	before, after := s.stateOf(j.Before), s.stateOf(&j.After)
 	if before.Digest != j.BeforeDigest || after.Digest != j.AfterDigest || before.Revision == ^uint64(0) || after.Revision != before.Revision+1 {
-		return ErrRecoveryRequired
+		return State{}, ErrRecoveryRequired
 	}
 	if current != before && current != after {
-		return ErrRecoveryRequired
+		return State{}, ErrRecoveryRequired
 	}
 	if s.registry.BaselineDigest != before.Digest && (current != after || s.registry.BaselineDigest != after.Digest) {
-		return ErrRecoveryRequired
+		return State{}, ErrRecoveryRequired
 	}
-	return nil
+	return current, nil
 }
 
 func (s *Store) findGeneration(id string) (registeredGeneration, bool) {
@@ -498,10 +504,7 @@ func (s *Store) CurrentContext(ctx context.Context) (State, error) {
 		return State{}, err
 	}
 	defer s.leave()
-	if err := s.verify(ctx); err != nil {
-		return State{}, err
-	}
-	return s.stateOf(s.active), nil
+	return s.verifyState(ctx)
 }
 
 func (s *Store) stateOf(manifest *activeManifest) State {

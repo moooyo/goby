@@ -226,7 +226,7 @@ func MeasureGeneratedAVAssociationProjection(ctx context.Context, source, segmen
 	if err := fence(); err != nil {
 		return result, err
 	}
-	envelope, err := ParseGeneratedAVAssociationProjectionEnvelope(ctx, output.Bytes())
+	envelope, err := parseGeneratedAVAssociationProjectionEnvelope(ctx, output.Bytes(), &result.JSONSHA256)
 	if err != nil {
 		return result, err
 	}

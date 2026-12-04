@@ -15,10 +15,12 @@ func scanSpoolEntryCacheEligible(count int) bool {
 }
 
 type scanSpoolEntryReadBlock struct {
-	data  [scanSpoolReadBlockBytes]byte
-	start int
-	count int
-	used  uint64
+	data    [scanSpoolReadBlockBytes]byte
+	decoded [scanSpoolReadBlockEntries]scanSpoolEntry
+	valid   [scanSpoolReadBlockEntries]bool
+	start   int
+	count   int
+	used    uint64
 }
 
 // A verification retains at most 48 KiB of raw record blocks. Reusing the upper
@@ -61,6 +63,7 @@ func (block *scanSpoolEntryReadBlock) read(source io.ReaderAt, offset int64, sta
 	// A failed refill cannot publish a partially read block or preserve a stale
 	// accepted range in this slot.
 	block.count, block.used = 0, 0
+	block.valid = [scanSpoolReadBlockEntries]bool{}
 	length := min(scanSpoolReadBlockEntries, count-start) * scanSpoolEntrySize
 	n, err := source.ReadAt(block.data[:length], offset+int64(start)*scanSpoolEntrySize)
 	if err != nil {
@@ -74,6 +77,15 @@ func (block *scanSpoolEntryReadBlock) read(source io.ReaderAt, offset int64, sta
 }
 
 func (block *scanSpoolEntryReadBlock) entry(index int) (scanSpoolEntry, error) {
-	start := (index - block.start) * scanSpoolEntrySize
-	return scanSpoolDecodeEntry(block.data[start : start+scanSpoolEntrySize])
+	slot := index - block.start
+	if block.valid[slot] {
+		return block.decoded[slot], nil
+	}
+	start := slot * scanSpoolEntrySize
+	entry, err := scanSpoolDecodeEntry(block.data[start : start+scanSpoolEntrySize])
+	if err != nil {
+		return scanSpoolEntry{}, err
+	}
+	block.decoded[slot], block.valid[slot] = entry, true
+	return entry, nil
 }

@@ -83,6 +83,7 @@ type migration struct {
 	version int64
 	name    string
 	sql     string
+	sha256  string
 }
 
 func migrations() ([]migration, error) {

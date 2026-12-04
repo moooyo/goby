@@ -145,6 +145,6 @@ func remeasureVisualConsensus(group VisualSequenceGroup, episodes []Episode, com
 	measured.boundaryGuarded = true
 	measured.Calibration = group.Calibration
 	measured.Metrics.MeasurementPolicy = VisualMeasurementCalibrated
-	measured.Metrics.CalibrationDigest = visualCalibrationDigest(measured)
+	measured.Metrics.CalibrationDigest = group.Metrics.CalibrationDigest
 	return measured, true, nil
 }

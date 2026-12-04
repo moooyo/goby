@@ -827,9 +827,6 @@ func (p *vodPublisher) publish(finished bool) error {
 		return err
 	}
 	_, writeErr := io.WriteString(publication, output.String())
-	if writeErr == nil {
-		writeErr = publication.Sync()
-	}
 	closeErr := publication.Close()
 	if writeErr != nil || closeErr != nil {
 		return errors.Join(writeErr, closeErr)

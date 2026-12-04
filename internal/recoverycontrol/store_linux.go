@@ -121,7 +121,7 @@ func Open(ctx context.Context, directory, deploymentID string) (*Store, error) {
 		}
 		s.lock = file
 		s.lockID = statIdentity(stat)
-		created[lockName] = trackedFile{Present: true, Identity: s.lockID, Digest: hash(nil)}
+		created[lockName] = trackedFile{Present: true, Identity: s.lockID}
 		storeID, err := newID()
 		if err != nil {
 			return nil, err

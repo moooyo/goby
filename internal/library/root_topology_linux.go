@@ -95,7 +95,7 @@ func captureRootTopologyPlatform(ctx context.Context, lease *libraryRootLease, m
 			RelativePath: strings.Clone(relative), Witness: point.observation.Live})
 	}
 	capture.records = cloneRootTopologyRecords(plan.Records)
-	if _, err := capture.snapshot.Fingerprint(); err != nil {
+	if err := capture.snapshot.Validate(); err != nil {
 		return nil, err
 	}
 	if err := revalidateRootTopologyLockedThread(ctx, capture); err != nil {

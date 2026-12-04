@@ -40,6 +40,7 @@ type subtitleDiskTrack struct {
 	Codec  string
 	Format string
 	Data   []byte
+	SHA256 string
 }
 
 type subtitleBundleManifest struct {
@@ -449,7 +450,7 @@ func (c *subtitleDiskCache) readAllTracksLocked(name, expectedKey string) []subt
 		}
 		cp := make([]byte, len(slice))
 		copy(cp, slice)
-		out = append(out, subtitleDiskTrack{Index: tr.Index, Codec: tr.Codec, Format: tr.Format, Data: cp})
+		out = append(out, subtitleDiskTrack{Index: tr.Index, Codec: tr.Codec, Format: tr.Format, Data: cp, SHA256: tr.SHA256})
 	}
 	return out
 }
@@ -513,14 +514,18 @@ func (c *subtitleDiskCache) Put(key, item, source string, tracks []subtitleDiskT
 		if tr.Index < 0 || tr.Index > 4095 || len(tr.Data) == 0 || len(tr.Data) > media.MaxSubtitleExtractionBytes {
 			return errors.New("invalid subtitle track for disk bundle")
 		}
-		sum := sha256.Sum256(tr.Data)
+		digest := tr.SHA256
+		if digest == "" {
+			sum := sha256.Sum256(tr.Data)
+			digest = hex.EncodeToString(sum[:])
+		}
 		manifest.Tracks = append(manifest.Tracks, subtitleBundleTrackRecord{
 			Index:  tr.Index,
 			Codec:  tr.Codec,
 			Format: tr.Format,
 			Offset: totalPayload,
 			Length: int64(len(tr.Data)),
-			SHA256: hex.EncodeToString(sum[:]),
+			SHA256: digest,
 		})
 		totalPayload += int64(len(tr.Data))
 	}
