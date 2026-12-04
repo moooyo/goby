@@ -316,8 +316,8 @@ func diagnosticCheckInput(file *os.File, plan DiagnosticPlan, expectedHash strin
 		return "", ErrDiagnosticInput
 	}
 	if !plan.Input.RequiresPreparation {
-		raw, err := GenerateDiagnosticSample(plan.Input.Kind)
-		if err != nil || raw.SHA256 != digest {
+		expectedRaw, err := diagnosticRawSampleDigest(plan.Input.Kind)
+		if err != nil || expectedRaw != digest {
 			return "", ErrDiagnosticInput
 		}
 	}

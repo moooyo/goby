@@ -102,6 +102,10 @@ func (buffer *generatedAVDiagnosticBuffer) Write(data []byte) (int, error) {
 // its WNOWAIT callback joins group retirement before Wait joins exec copiers.
 // Parsing and final borrowed-file fences follow that joined process result.
 func generatedAVDiagnosticDecode(ctx context.Context, executable string, files []*os.File, args []string, stdout io.Writer) (int64, [][32]byte, error) {
+	return generatedAVDiagnosticDecodeWithHash(ctx, executable, files, args, stdout, true)
+}
+
+func generatedAVDiagnosticDecodeWithHash(ctx context.Context, executable string, files []*os.File, args []string, stdout io.Writer, hashInputs bool) (int64, [][32]byte, error) {
 	if ctx == nil || len(files) < 1 || len(files) > 8 {
 		return 0, nil, ErrInvalidOptions
 	}
@@ -125,7 +129,7 @@ func generatedAVDiagnosticDecode(ctx context.Context, executable string, files [
 		}
 	}()
 	var before []os.FileInfo
-	var identities []string
+	var beforeStats []syscall.Stat_t
 	var offsets []int64
 	var total int64
 	for _, file := range files {
@@ -133,21 +137,17 @@ func generatedAVDiagnosticDecode(ctx context.Context, executable string, files [
 			return 0, nil, ErrInvalidInput
 		}
 		info, err := file.Stat()
-		if err != nil || !info.Mode().IsRegular() || info.Size() < 1 {
+		if err != nil || !info.Mode().IsRegular() || info.Size() < 1 || media.FileChangeTime(info) == 0 {
 			return 0, nil, ErrInvalidInput
 		}
 		stat, ok := info.Sys().(*syscall.Stat_t)
-		if !ok || stat.Nlink != 1 {
+		if !ok || stat == nil || stat.Nlink != 1 {
 			return 0, nil, ErrInvalidInput
 		}
 		for _, prior := range before {
 			if os.SameFile(info, prior) {
 				return 0, nil, ErrInvalidInput
 			}
-		}
-		identity, err := media.VideoSeekSourceIdentity(info)
-		if err != nil {
-			return 0, nil, ErrInvalidInput
 		}
 		offset, err := file.Seek(0, io.SeekCurrent)
 		if err != nil {
@@ -163,9 +163,13 @@ func generatedAVDiagnosticDecode(ctx context.Context, executable string, files [
 		}
 		owned = append(owned, duplicate)
 		before = append(before, info)
-		identities = append(identities, identity)
+		beforeStats = append(beforeStats, *stat)
 		offsets = append(offsets, offset)
-		input.parts = append(input.parts, generatedBoundsInputPart{reader: io.NewSectionReader(duplicate, 0, info.Size()), sum: sha256.New()})
+		part := generatedBoundsInputPart{reader: io.NewSectionReader(duplicate, 0, info.Size())}
+		if hashInputs {
+			part.sum = sha256.New()
+		}
+		input.parts = append(input.parts, part)
 	}
 	command := exec.CommandContext(processCtx, resolved, args...)
 	command.Env, command.Dir = processEnvironment(), "/"
@@ -211,13 +215,21 @@ func generatedAVDiagnosticDecode(ctx context.Context, executable string, files [
 	for index, file := range files {
 		info, err := file.Stat()
 		offset, offsetErr := file.Seek(0, io.SeekCurrent)
-		if err != nil || offsetErr != nil || offset != offsets[index] || !transcodeSourceUnchanged(file, before[index]) {
+		if err != nil || offsetErr != nil || offset != offsets[index] ||
+			!info.Mode().IsRegular() || !os.SameFile(before[index], info) ||
+			info.Size() != before[index].Size() || !info.ModTime().Equal(before[index].ModTime()) ||
+			media.FileChangeTime(info) == 0 {
 			return 0, nil, ErrInvalidInput
 		}
-		identity, err := media.VideoSeekSourceIdentity(info)
-		if err != nil || identity != identities[index] {
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		prior := beforeStats[index]
+		if !ok || stat == nil || stat.Dev != prior.Dev || stat.Ino != prior.Ino ||
+			stat.Mode != prior.Mode || stat.Mtim != prior.Mtim || stat.Ctim != prior.Ctim {
 			return 0, nil, ErrInvalidInput
 		}
+	}
+	if !hashInputs {
+		return total, nil, nil
 	}
 	var hashes [][32]byte
 	for _, part := range input.parts {
@@ -274,7 +286,7 @@ func MeasureGeneratedAVPCMDiagnostic(ctx context.Context, ffmpeg string, files [
 	args := []string{"-hide_banner", "-nostdin", "-v", "error", "-threads", "1", "-fflags", "+nofillin-genpts", "-err_detect", "crccheck+bitstream+buffer+explode",
 		"-max_alloc", strconv.Itoa(media.MaxVideoSeekAllocationBytes), "-max_pixels", strconv.FormatInt(media.MaxVideoSeekPixels, 10),
 		"-protocol_whitelist", "pipe", "-format_whitelist", inputFormats, "-i", "pipe:0", "-map", "0:a:0", "-vn", "-sn", "-dn", "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1"}
-	_, _, err = generatedAVDiagnosticDecode(processCtx, ffmpeg, files, args, writer)
+	_, _, err = generatedAVDiagnosticDecodeWithHash(processCtx, ffmpeg, files, args, writer, false)
 	if err := errors.Join(err, writer.err); err != nil {
 		return empty, err
 	}

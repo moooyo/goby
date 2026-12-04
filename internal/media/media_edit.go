@@ -183,22 +183,25 @@ func RemuxSubtitleRemoval(ctx context.Context, input, candidate *os.File, option
 			return evidence, fmt.Errorf("subtitle removal source AAC CodecDelay proof: %w", err)
 		}
 	}
-	sourceDigest, err := mediaEditFileDigest(operationContext, input, before.Size())
+	sourcePackets, err := probeMediaEditPacketsWithSkip(operationContext, options.FFprobePath, input, source.timeBases(), options.StreamIndex)
 	if err != nil {
 		return evidence, err
 	}
-	sourcePackets, err := probeMediaEditPackets(operationContext, options.FFprobePath, input, source.timeBases())
-	if err != nil {
-		return evidence, err
-	}
+	sourceDigest, stagedDigest := "", ""
+	var outputAfter os.FileInfo
 	engine, preservedBytes := "ffmpeg_remux", ""
 	if options.Container == "mp4" {
-		preservedBytes, err = runMediaEditMP4StructuralCopy(operationContext, input, candidate, mp4Plan, options.MaxOutputBytes)
+		copied, err := runMediaEditMP4StructuralCopyWithDigests(operationContext, input, candidate, mp4Plan, options.MaxOutputBytes)
 		if err != nil {
 			return evidence, err
 		}
+		preservedBytes, sourceDigest, stagedDigest, outputAfter = copied.PreservedSHA256, copied.SourceSHA256, copied.CandidateSHA256, copied.CandidateSnapshot
 		engine = "structural_edit"
 	} else {
+		sourceDigest, err = mediaEditFileDigest(operationContext, input, before.Size())
+		if err != nil {
+			return evidence, err
+		}
 		args, err := buildMediaEditRemuxArgs(source, options)
 		if err != nil {
 			return evidence, err
@@ -206,9 +209,12 @@ func RemuxSubtitleRemoval(ctx context.Context, input, candidate *os.File, option
 		if err := runMediaEditRemux(operationContext, options.FFmpegPath, input, candidate, options.MaxOutputBytes, args); err != nil {
 			return evidence, err
 		}
+		outputAfter, err = candidate.Stat()
+		if err != nil || !os.SameFile(outputBefore, outputAfter) || outputAfter.Size() <= 0 || outputAfter.Size() > options.MaxOutputBytes {
+			return evidence, ErrSubtitleRemovalBudget
+		}
 	}
-	outputAfter, err := candidate.Stat()
-	if err != nil || !os.SameFile(outputBefore, outputAfter) || outputAfter.Size() <= 0 || outputAfter.Size() > options.MaxOutputBytes {
+	if !os.SameFile(outputBefore, outputAfter) || outputAfter.Size() <= 0 || outputAfter.Size() > options.MaxOutputBytes {
 		return evidence, ErrSubtitleRemovalBudget
 	}
 	candidateContainer, err := mediaEditReadContainerProof(operationContext, candidate, outputAfter.Size(), options.Container)
@@ -220,7 +226,6 @@ func RemuxSubtitleRemoval(ctx context.Context, input, candidate *os.File, option
 		return evidence, err
 	}
 	var durationRestoration *mediaEditDurationRestoration
-	stagedDigest := ""
 	if options.Container != "mp4" {
 		durationRestoration, err = restoreMediaEditMatroskaDurations(operationContext, input, candidate, sourceContainer, candidateContainer, source, staged, options.StreamIndex, outputAfter)
 		if err != nil {
@@ -314,12 +319,15 @@ func RemuxSubtitleRemoval(ctx context.Context, input, candidate *os.File, option
 			return evidence, err
 		}
 	}
+	var finalDigest string
 	if options.Container == "mp4" {
-		if err := verifyMediaEditMP4StructuralCandidate(operationContext, candidate, mp4Plan, preservedBytes); err != nil {
+		finalDigest, err = verifyMediaEditMP4StructuralCandidateDigest(operationContext, candidate, mp4Plan, preservedBytes)
+		if err != nil {
 			return evidence, err
 		}
+	} else {
+		finalDigest, err = mediaEditFileDigest(operationContext, candidate, outputAfter.Size())
 	}
-	finalDigest, err := mediaEditFileDigest(operationContext, candidate, outputAfter.Size())
 	if err != nil || finalDigest != stagedDigest {
 		return evidence, fmt.Errorf("%w: candidate changed during proof", ErrSubtitleRemovalUnsupported)
 	}

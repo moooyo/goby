@@ -44,7 +44,10 @@ func HardBoundaries(candidates []Segment, windowEnd float64) []float64 {
 // Combine ports CreditsCandidateCombiner. Gaps remain separate segments; this
 // neither labels intervening content as a coda nor assumes it is safe to skip.
 func Combine(candidates []Segment, windowEnd float64, minimumDuration int) []Segment {
-	boundaries := HardBoundaries(candidates, windowEnd)
+	return combineWithBoundaries(candidates, HardBoundaries(candidates, windowEnd), windowEnd, minimumDuration)
+}
+
+func combineWithBoundaries(candidates []Segment, boundaries []float64, windowEnd float64, minimumDuration int) []Segment {
 	var ordered []Segment
 	for _, c := range candidates {
 		if !c.Valid() {

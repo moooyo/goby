@@ -120,10 +120,11 @@ type leaseState struct {
 }
 
 type Manager struct {
-	mu             sync.Mutex
-	options        Options
-	definitions    map[string]Definition
-	descriptions   map[string]Description
+	mu              sync.Mutex
+	options         Options
+	definitions     map[string]Definition
+	subtitleDigests map[string][][32]byte
+	descriptions    map[string]Description
 	byToken        map[string]string
 	leases         map[string]*leaseState
 	byKey          map[leaseKey]*leaseState
@@ -198,7 +199,7 @@ func New(ctx context.Context, definitions []Definition, options Options) (*Manag
 		options.Connector = ownedConnector
 	}
 	lifetime, cancel := context.WithCancel(ctx)
-	m := &Manager{options: options, definitions: make(map[string]Definition), descriptions: make(map[string]Description),
+	m := &Manager{options: options, definitions: make(map[string]Definition), subtitleDigests: make(map[string][][32]byte), descriptions: make(map[string]Description),
 		byToken: make(map[string]string), leases: make(map[string]*leaseState), byKey: make(map[leaseKey]*leaseState),
 		ctx: lifetime, cancel: cancel, slots: make(chan struct{}, options.MaxOpening), done: make(chan struct{}), ownedConnector: ownedConnector}
 	for _, definition := range definitions {
@@ -218,6 +219,7 @@ func New(ctx context.Context, definitions []Definition, options Options) (*Manag
 			return nil, err
 		}
 		m.definitions[definition.ItemID] = definition
+		m.subtitleDigests[definition.ItemID] = subtitleDeclarationDigests(definition.Subtitles)
 		m.descriptions[definition.ItemID] = Description{ItemID: definition.ItemID, SourceID: media.SourceID(definition.ItemID),
 			OpenToken: token, Name: definition.Name, Protocol: "Http", Infinite: definition.Infinite}
 		m.byToken[token] = definition.ItemID
@@ -328,7 +330,7 @@ func (m *Manager) Open(ctx context.Context, owner Owner, request OpenRequest) (L
 	lifetime, cancel := context.WithCancel(m.ctx)
 	definition := m.definitions[itemID]
 	state := &leaseState{lease: Lease{Description: description, ID: id, PlaySessionID: request.PlaySessionID, Generation: 1, Stamp: id + "-1"},
-		key: key, definition: definition, subtitleTags: subtitleTags(id, definition.Subtitles), ctx: lifetime, cancel: cancel, ready: make(chan struct{}), opening: true, accessed: time.Now()}
+		key: key, definition: definition, subtitleTags: subtitleTags(id, definition.Subtitles, m.subtitleDigests[itemID]), ctx: lifetime, cancel: cancel, ready: make(chan struct{}), opening: true, accessed: time.Now()}
 	m.leases[id], m.byKey[key] = state, state
 	m.workers.Add(1)
 	m.mu.Unlock()

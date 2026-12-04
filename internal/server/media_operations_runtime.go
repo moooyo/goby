@@ -3,10 +3,8 @@ package server
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -52,6 +50,7 @@ type mediaOperationsRuntime struct {
 	processingEnabled bool
 	configuration     config.MediaOperationsConfig
 	inventory         mediaOperationExecutionSnapshot
+	inventoryJSON     json.RawMessage
 	toolsReady        bool
 	ocrReady          bool
 	ctx               context.Context
@@ -86,6 +85,9 @@ func newMediaOperationsRuntime(ctx context.Context, s *Server) (*mediaOperations
 		r.inventory.FFmpegPath, r.inventory.FFmpegSHA256 = ffmpeg, ffmpegHash
 		r.toolsReady = probeErr == nil && ffmpegErr == nil
 		r.ocrReady = probeErr == nil && mediaOperationOCRInventory(ctx, s.cfg.MediaOperations.OCR) == nil
+	}
+	if encodedInventory, err := json.Marshal(r.inventory); err == nil {
+		r.inventoryJSON = encodedInventory
 	}
 	r.executors[library.MediaOperationRemoveSubtitle] = mediaOperationBuiltinExecutor{runtime: r, kind: library.MediaOperationRemoveSubtitle}
 	r.executors[library.MediaOperationOCR] = mediaOperationBuiltinExecutor{runtime: r, kind: library.MediaOperationOCR}
@@ -245,9 +247,13 @@ func (r *mediaOperationsRuntime) Start(ctx context.Context, actor identity.Princ
 	default:
 		return result, library.ErrInvalidInput
 	}
-	encoded, err := json.Marshal(r.inventory)
-	if err != nil {
-		return result, err
+	encoded := r.inventoryJSON
+	if len(encoded) == 0 {
+		var err error
+		encoded, err = json.Marshal(r.inventory)
+		if err != nil {
+			return result, err
+		}
 	}
 	request.ExecutionSnapshot = encoded
 	request.MaxQueued = r.configuration.MaxQueued
@@ -411,6 +417,7 @@ func (r *mediaOperationsRuntime) reconcile(ctx context.Context) bool {
 			continue
 		}
 		deadline := 5 * time.Minute
+		var decodedSnapshot *mediaOperationExecutionSnapshot
 		if !work.Discard {
 			configuration, decodeErr := decodeMediaOperationExecution(work.Operation.ExecutionSnapshot)
 			if !r.processingEnabled {
@@ -425,6 +432,7 @@ func (r *mediaOperationsRuntime) reconcile(ctx context.Context) bool {
 				r.Wake()
 				continue
 			}
+			decodedSnapshot = &configuration
 			deadline = time.Duration(configuration.Configuration.MaxRuntimeSeconds) * time.Second
 		}
 		workCtx, cancel := context.WithTimeout(r.ctx, deadline)
@@ -437,13 +445,17 @@ func (r *mediaOperationsRuntime) reconcile(ctx context.Context) bool {
 					execution.err = library.ErrUnavailable
 				}
 			}()
-			execution.err = r.execute(workCtx, execution.work)
+			execution.err = r.executeWithSnapshot(workCtx, execution.work, decodedSnapshot)
 		}()
 	}
 	return retryNeeded
 }
 
 func (r *mediaOperationsRuntime) execute(ctx context.Context, work library.MediaOperationWork) error {
+	return r.executeWithSnapshot(ctx, work, nil)
+}
+
+func (r *mediaOperationsRuntime) executeWithSnapshot(ctx context.Context, work library.MediaOperationWork, decoded *mediaOperationExecutionSnapshot) error {
 	executor := r.executors[work.Operation.Kind]
 	if executor == nil {
 		return library.ErrUnavailable
@@ -454,9 +466,15 @@ func (r *mediaOperationsRuntime) execute(ctx context.Context, work library.Media
 		}
 		return nil
 	}
-	snapshot, err := decodeMediaOperationExecution(work.Operation.ExecutionSnapshot)
-	if err != nil {
-		return err
+	var snapshot mediaOperationExecutionSnapshot
+	var err error
+	if decoded != nil {
+		snapshot = *decoded
+	} else {
+		snapshot, err = decodeMediaOperationExecution(work.Operation.ExecutionSnapshot)
+		if err != nil {
+			return err
+		}
 	}
 	if !work.Apply {
 		if err = r.verifyInventory(ctx, snapshot, work.Operation.Kind); err != nil {
@@ -650,32 +668,17 @@ func mediaOperationFileHash(ctx context.Context, name string, maximum int64, exe
 	if err != nil || !before.Mode().IsRegular() || before.Size() < 1 || before.Size() > maximum || executable && before.Mode().Perm()&0111 == 0 {
 		return "", library.ErrUnavailable
 	}
-	hash := sha256.New()
-	buffer := make([]byte, 64<<10)
-	var total int64
-	for {
-		if err := ctx.Err(); err != nil {
-			return "", err
+	digest, err := media.SettledFileSHA256(ctx, file, before)
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
 		}
-		n, readErr := file.Read(buffer)
-		total += int64(n)
-		if total > maximum {
-			return "", library.ErrUnavailable
-		}
-		if n > 0 {
-			_, _ = hash.Write(buffer[:n])
-		}
-		if errors.Is(readErr, io.EOF) {
-			break
-		}
-		if readErr != nil {
-			return "", library.ErrUnavailable
-		}
+		return "", library.ErrUnavailable
 	}
 	after, err := file.Stat()
 	named, namedErr := os.Stat(name)
-	if err != nil || namedErr != nil || !os.SameFile(before, after) || !os.SameFile(before, named) || before.Size() != after.Size() || before.Size() != total || !before.ModTime().Equal(after.ModTime()) || media.FileChangeTime(before) != media.FileChangeTime(after) {
+	if err != nil || namedErr != nil || !os.SameFile(before, after) || !os.SameFile(before, named) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) || media.FileChangeTime(before) != media.FileChangeTime(after) {
 		return "", library.ErrUnavailable
 	}
-	return hex.EncodeToString(hash.Sum(nil)), nil
+	return digest, nil
 }

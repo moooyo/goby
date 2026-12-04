@@ -433,11 +433,27 @@ func rootBindingProjection(row rootBindingRow, approved *RootTopologySnapshot, o
 	return result, nil
 }
 
+func rootBindingVerifiedProjection(row rootBindingRow, observed RootTopologySnapshot, fingerprint string) RootBindingInfo {
+	result := RootBindingInfo{RegisteredRootInfo: row.info(), Status: RootBindingVerified}
+	boundAt := *row.boundAt
+	result.BoundAt, result.BoundBy = &boundAt, *row.boundBy
+	projected := rootBindingTopologyProjection(observed)
+	approvedCopy := *projected
+	approvedCopy.Boundaries = append([]RootBindingBoundaryInfo(nil), projected.Boundaries...)
+	result.Approved, result.ApprovedFingerprint = &approvedCopy, fingerprint
+	result.Observed, result.ObservedFingerprint = projected, fingerprint
+	return result
+}
+
 func rootBindingTopologyInfo(snapshot RootTopologySnapshot) (*RootBindingTopologyInfo, string, error) {
 	fingerprint, err := snapshot.Fingerprint()
 	if err != nil {
 		return nil, "", err
 	}
+	return rootBindingTopologyProjection(snapshot), fingerprint, nil
+}
+
+func rootBindingTopologyProjection(snapshot RootTopologySnapshot) *RootBindingTopologyInfo {
 	result := &RootBindingTopologyInfo{Anchor: rootBindingIdentityInfo(snapshot.Anchor),
 		RegisteredRoot: rootBindingIdentityInfo(snapshot.RegisteredRoot), Boundaries: make([]RootBindingBoundaryInfo, 0, len(snapshot.Boundaries))}
 	for _, boundary := range snapshot.Boundaries {
@@ -445,7 +461,7 @@ func rootBindingTopologyInfo(snapshot RootTopologySnapshot) (*RootBindingTopolog
 			RelativePath: boundary.RelativePath, Identity: rootBindingIdentityInfo(boundary.Identity)})
 	}
 	sort.Slice(result.Boundaries, func(i, j int) bool { return result.Boundaries[i].RelativePath < result.Boundaries[j].RelativePath })
-	return result, fingerprint, nil
+	return result
 }
 
 func rootBindingIdentityInfo(value RootStorageIdentity) RootBindingIdentityInfo {

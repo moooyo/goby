@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"os"
 	"sort"
 	"strconv"
@@ -292,16 +293,12 @@ func proveMediaEditMatroskaDurationRestoration(ctx context.Context, candidate *o
 			return nil, mediaEditContainerError("DURATION restoration did not retain the exact source bytes")
 		}
 	}
-	got, err := mediaEditDurationUnchangedDigest(ctx, candidate, after.Size(), ranges)
+	got, full, err := mediaEditDurationDigests(ctx, candidate, after.Size(), ranges, true)
 	if err != nil {
 		return nil, err
 	}
 	if got != preserved {
 		return nil, mediaEditContainerError("DURATION restoration changed bytes outside its declared tag and CRC ranges")
-	}
-	full, err := mediaEditFileDigest(ctx, candidate, after.Size())
-	if err != nil {
-		return nil, err
 	}
 	if err := mediaEditCheckUnchanged(candidate, after); err != nil {
 		return nil, err
@@ -312,22 +309,31 @@ func proveMediaEditMatroskaDurationRestoration(ctx context.Context, candidate *o
 type mediaEditDurationRange struct{ Start, End int64 }
 
 func mediaEditDurationUnchangedDigest(ctx context.Context, file *os.File, size int64, excluded []mediaEditDurationRange) (string, error) {
+	preserved, _, err := mediaEditDurationDigests(ctx, file, size, excluded, false)
+	return preserved, err
+}
+
+func mediaEditDurationDigests(ctx context.Context, file *os.File, size int64, excluded []mediaEditDurationRange, computeFull bool) (string, string, error) {
 	if ctx == nil || file == nil || size <= 0 || size > MaxSubtitleRemovalInputBytes+mediaEditOutputAllowance || len(excluded) > mediaEditMaxStreams+mediaEditMatroskaCRCMaxScopes {
-		return "", mediaEditContainerError("invalid DURATION preservation digest extent")
+		return "", "", mediaEditContainerError("invalid DURATION preservation digest extent")
 	}
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return "", "", err
 	}
 	ranges := append([]mediaEditDurationRange(nil), excluded...)
 	sort.Slice(ranges, func(i, j int) bool { return ranges[i].Start < ranges[j].Start })
 	previous := int64(0)
 	for _, interval := range ranges {
 		if interval.Start < previous || interval.End <= interval.Start || interval.End > size {
-			return "", mediaEditContainerError("invalid DURATION restoration range")
+			return "", "", mediaEditContainerError("invalid DURATION restoration range")
 		}
 		previous = interval.End
 	}
 	digest := sha256.New()
+	var fullDigest hash.Hash
+	if computeFull {
+		fullDigest = sha256.New()
+	}
 	_, _ = digest.Write([]byte("goby-matroska-duration-restoration-v1\x00"))
 	var frame [16]byte
 	binary.BigEndian.PutUint64(frame[:8], uint64(size))
@@ -342,18 +348,39 @@ func mediaEditDurationUnchangedDigest(ctx context.Context, file *os.File, size i
 		_, _ = digest.Write(frame[:])
 		for position < interval.Start {
 			if err := ctx.Err(); err != nil {
-				return "", err
+				return "", "", err
 			}
 			chunk := buffer[:min(int64(len(buffer)), interval.Start-position)]
 			if _, err := file.ReadAt(chunk, position); err != nil {
-				return "", mediaEditDurationIOError(err)
+				return "", "", mediaEditDurationIOError(err)
 			}
 			_, _ = digest.Write(chunk)
+			if fullDigest != nil {
+				_, _ = fullDigest.Write(chunk)
+			}
 			position += int64(len(chunk))
 		}
-		position = interval.End
+		if fullDigest != nil {
+			for position < interval.End {
+				if err := ctx.Err(); err != nil {
+					return "", "", err
+				}
+				chunk := buffer[:min(int64(len(buffer)), interval.End-position)]
+				if _, err := file.ReadAt(chunk, position); err != nil {
+					return "", "", mediaEditDurationIOError(err)
+				}
+				_, _ = fullDigest.Write(chunk)
+				position += int64(len(chunk))
+			}
+		} else {
+			position = interval.End
+		}
 	}
-	return hex.EncodeToString(digest.Sum(nil)), nil
+	full := ""
+	if fullDigest != nil {
+		full = hex.EncodeToString(fullDigest.Sum(nil))
+	}
+	return hex.EncodeToString(digest.Sum(nil)), full, nil
 }
 
 func mediaEditDurationIOError(err error) error {

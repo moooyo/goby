@@ -108,7 +108,15 @@ func newManagedHardwareInventoryWithInspector(cfg config.TranscodingConfig, insp
 		if device == "" {
 			device = "/dev/dri/renderD128"
 		}
-		inventory.defaults.DeviceID = managedHardwareDeviceID(device)
+		for _, entry := range inventory.entries {
+			if entry.path == device {
+				inventory.defaults.DeviceID = entry.id
+				break
+			}
+		}
+		if inventory.defaults.DeviceID == "" {
+			inventory.defaults.DeviceID = managedHardwareDeviceID(device)
+		}
 	}
 	return inventory
 }

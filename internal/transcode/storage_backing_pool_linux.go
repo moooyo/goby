@@ -529,47 +529,70 @@ type fixedPoolFiemapRequest struct {
 	Extents  [maxFixedPoolExtents]fixedPoolFiemapExtent
 }
 
-func fixedPoolInitializedMap(file *os.File, bytes int64) (string, error) {
+func fixedPoolInitializedExtents(file *os.File, bytes int64) ([]fixedPoolFiemapExtent, error) {
 	if bytes <= 0 || bytes%fixedVolumeBlockSize != 0 || unsafe.Offsetof(fixedPoolFiemapRequest{}.Extents) != 32 ||
 		unsafe.Sizeof(fixedPoolFiemapExtent{}) != 56 {
-		return "", errFixedBackingPoolUnsafe
+		return nil, errFixedBackingPoolUnsafe
 	}
 	request := &fixedPoolFiemapRequest{Length: uint64(bytes), Flags: fixedPoolFiemapSync, Count: maxFixedPoolExtents}
 	_, _, errno := unix.Syscall(unix.SYS_IOCTL, file.Fd(), uintptr(fixedPoolFiemapIOCTL), uintptr(unsafe.Pointer(request)))
 	if errno != 0 || request.Mapped == 0 || request.Mapped > maxFixedPoolExtents || request.Start != 0 ||
 		request.Length != uint64(bytes) || request.Count != maxFixedPoolExtents || request.Reserved != 0 || request.Flags != fixedPoolFiemapSync {
-		return "", errFixedBackingPoolUnsafe
+		return nil, errFixedBackingPoolUnsafe
 	}
-	return fixedPoolMapDigest(request.Extents[:request.Mapped], uint64(bytes))
+	extents := request.Extents[:request.Mapped]
+	if err := fixedPoolValidateExtents(extents, uint64(bytes), 0); err != nil {
+		return nil, err
+	}
+	return extents, nil
 }
 
-func fixedPoolMapDigest(extents []fixedPoolFiemapExtent, bytes uint64) (string, error) {
-	if len(extents) == 0 || len(extents) > maxFixedPoolExtents || bytes == 0 || bytes%uint64(fixedVolumeBlockSize) != 0 {
-		return "", errFixedBackingPoolUnsafe
+func fixedPoolInitializedMap(file *os.File, bytes int64) (string, error) {
+	extents, err := fixedPoolInitializedExtents(file, bytes)
+	if err != nil {
+		return "", err
 	}
+	return fixedPoolHashExtents(extents, uint64(bytes)), nil
+}
+
+func fixedPoolValidateExtents(extents []fixedPoolFiemapExtent, bytes uint64, extraAllowedFlags uint32) error {
+	if len(extents) == 0 || len(extents) > maxFixedPoolExtents || bytes == 0 || bytes%uint64(fixedVolumeBlockSize) != 0 {
+		return errFixedBackingPoolUnsafe
+	}
+	allowedFlags := uint32(fixedPoolFiemapLast) | extraAllowedFlags
+	var covered uint64
+	for index, extent := range extents {
+		// Only LAST (plus any caller-permitted preparation flag) is accepted.
+		// UNKNOWN, DELALLOC, ENCODED, encrypted, inline, tail-packed, MERGED and
+		// SHARED mappings are all rejected.
+		if extent.Logical != covered || extent.Physical == 0 || extent.Length == 0 || extent.Length%uint64(fixedVolumeBlockSize) != 0 ||
+			extent.Logical%uint64(fixedVolumeBlockSize) != 0 || extent.Physical%uint64(fixedVolumeBlockSize) != 0 ||
+			extent.Flags&^allowedFlags != 0 || extent.Reserved64 != ([2]uint64{}) || extent.Reserved != ([3]uint32{}) ||
+			extent.Length > bytes-covered || extent.Physical > math.MaxUint64-extent.Length ||
+			(index == len(extents)-1) != (extent.Flags&fixedPoolFiemapLast != 0) {
+			return errFixedBackingPoolUnsafe
+		}
+		for _, earlier := range extents[:index] {
+			if extent.Physical < earlier.Physical+earlier.Length && earlier.Physical < extent.Physical+extent.Length {
+				return errFixedBackingPoolUnsafe
+			}
+		}
+		covered += extent.Length
+	}
+	if covered != bytes {
+		return errFixedBackingPoolUnsafe
+	}
+	return nil
+}
+
+func fixedPoolHashExtents(extents []fixedPoolFiemapExtent, bytes uint64) string {
 	hash := sha256.New()
 	_, _ = hash.Write([]byte("goby-fixed-backing-fiemap-v1\n"))
 	var header [12]byte
 	binary.LittleEndian.PutUint64(header[:8], bytes)
 	binary.LittleEndian.PutUint32(header[8:], uint32(len(extents)))
 	_, _ = hash.Write(header[:])
-	var covered uint64
-	for index, extent := range extents {
-		// Only LAST is accepted. UNKNOWN, DELALLOC, ENCODED, encrypted, inline,
-		// tail-packed, UNWRITTEN, MERGED and SHARED mappings are all rejected.
-		if extent.Logical != covered || extent.Physical == 0 || extent.Length == 0 || extent.Length%uint64(fixedVolumeBlockSize) != 0 ||
-			extent.Logical%uint64(fixedVolumeBlockSize) != 0 || extent.Physical%uint64(fixedVolumeBlockSize) != 0 ||
-			extent.Flags&^uint32(fixedPoolFiemapLast) != 0 || extent.Reserved64 != ([2]uint64{}) || extent.Reserved != ([3]uint32{}) ||
-			extent.Length > bytes-covered || extent.Physical > math.MaxUint64-extent.Length ||
-			(index == len(extents)-1) != (extent.Flags&fixedPoolFiemapLast != 0) {
-			return "", errFixedBackingPoolUnsafe
-		}
-		for _, earlier := range extents[:index] {
-			if extent.Physical < earlier.Physical+earlier.Length && earlier.Physical < extent.Physical+extent.Length {
-				return "", errFixedBackingPoolUnsafe
-			}
-		}
-		covered += extent.Length
+	for _, extent := range extents {
 		var encoded [28]byte
 		binary.LittleEndian.PutUint64(encoded[:8], extent.Logical)
 		binary.LittleEndian.PutUint64(encoded[8:16], extent.Physical)
@@ -577,10 +600,14 @@ func fixedPoolMapDigest(extents []fixedPoolFiemapExtent, bytes uint64) (string, 
 		binary.LittleEndian.PutUint32(encoded[24:], extent.Flags)
 		_, _ = hash.Write(encoded[:])
 	}
-	if covered != bytes {
-		return "", errFixedBackingPoolUnsafe
+	return hex.EncodeToString(hash.Sum(nil))
+}
+
+func fixedPoolMapDigest(extents []fixedPoolFiemapExtent, bytes uint64) (string, error) {
+	if err := fixedPoolValidateExtents(extents, bytes, 0); err != nil {
+		return "", err
 	}
-	return hex.EncodeToString(hash.Sum(nil)), nil
+	return fixedPoolHashExtents(extents, bytes), nil
 }
 
 func fixedPoolCheckMountInfo(root string, expected fixedBackingPoolIdentity) error {

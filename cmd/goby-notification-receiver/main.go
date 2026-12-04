@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -49,8 +50,13 @@ func id(value string) bool {
 	if len(value) != 32 {
 		return false
 	}
-	raw, err := hex.DecodeString(value)
-	return err == nil && len(raw) == 16 && strings.ToLower(value) == value
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 func secret(path string) ([]byte, error) {
 	stat, err := os.Lstat(path)
@@ -119,7 +125,7 @@ func (r *receiver) serve(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	var msg message
-	decoder := json.NewDecoder(strings.NewReader(string(raw)))
+	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&msg) != nil || msg.Version != 1 || !id(msg.EventId) || !id(msg.RegistrationId) || len(msg.References) > 4096 {
 		http.Error(w, "Invalid payload", 400)

@@ -89,10 +89,11 @@ type Options struct {
 }
 
 type snapshotSource struct {
-	options  Options
-	catalog  Catalog
-	version  int64
-	identity databaseIdentity
+	options    Options
+	catalog    Catalog
+	migrations []backupformat.MigrationFact
+	version    int64
+	identity   databaseIdentity
 }
 
 // Snapshot owns one bounded, repeatable-read transaction. Tx is available for

@@ -40,10 +40,10 @@ func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		name = "index.html"
-	}
-	if _, err := fs.Stat(assets, name); err != nil {
-		apiError(w, r, 503, "dashboard_unavailable", "The administrator dashboard is unavailable.")
-		return
+		if _, err := fs.Stat(assets, name); err != nil {
+			apiError(w, r, 503, "dashboard_unavailable", "The administrator dashboard is unavailable.")
+			return
+		}
 	}
 	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'")
 	if strings.HasPrefix(name, "assets/") {

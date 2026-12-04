@@ -46,7 +46,7 @@ func (s *Server) serveArtworkImage(w http.ResponseWriter, r *http.Request, open 
 	etag, keyHash := imageETagForKey(source.Tag, key, request.options)
 	result, found := s.images.getWithHash(key, keyHash)
 	if !found {
-		rendered, renderErr := artwork.RenderJoined(ctx, reader, request.options)
+		rendered, renderErr := artwork.RenderJoinedInputTagged(ctx, reader, request.options)
 		renderErr = errors.Join(renderErr, reader.Close())
 		if renderErr != nil {
 			s.artworkManagementError(w, r, renderErr)

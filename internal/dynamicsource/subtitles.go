@@ -98,28 +98,50 @@ func cloneSubtitles(definitions []SubtitleDefinition) []SubtitleDefinition {
 	return result
 }
 
-func subtitleTag(leaseID string, definition SubtitleDefinition) string {
+func subtitleDeclarationDigest(definition SubtitleDefinition) [sha256.Size]byte {
 	// encoding/json deterministically orders map keys. The declaration digest
 	// binds its private request and timing settings without disclosing them.
 	descriptor, _ := json.Marshal(definition)
-	digest := sha256.Sum256(descriptor)
+	return sha256.Sum256(descriptor)
+}
+
+func subtitleDeclarationDigests(definitions []SubtitleDefinition) [][sha256.Size]byte {
+	if len(definitions) == 0 {
+		return nil
+	}
+	digests := make([][sha256.Size]byte, len(definitions))
+	for i, definition := range definitions {
+		digests[i] = subtitleDeclarationDigest(definition)
+	}
+	return digests
+}
+
+func subtitleTagWithDigest(leaseID, definitionID string, digest [sha256.Size]byte) string {
 	binding := sha256.New()
 	_, _ = binding.Write([]byte("goby-dynamic-subtitle-v1\x00"))
 	_, _ = binding.Write([]byte(leaseID))
 	_, _ = binding.Write([]byte{0})
-	_, _ = binding.Write([]byte(definition.ID))
+	_, _ = binding.Write([]byte(definitionID))
 	_, _ = binding.Write([]byte{0})
 	_, _ = binding.Write(digest[:])
 	return hex.EncodeToString(binding.Sum(nil))
 }
 
-func subtitleTags(leaseID string, definitions []SubtitleDefinition) []string {
+func subtitleTag(leaseID string, definition SubtitleDefinition) string {
+	return subtitleTagWithDigest(leaseID, definition.ID, subtitleDeclarationDigest(definition))
+}
+
+func subtitleTags(leaseID string, definitions []SubtitleDefinition, digests [][sha256.Size]byte) []string {
 	if len(definitions) == 0 {
 		return nil
 	}
 	tags := make([]string, len(definitions))
 	for i, definition := range definitions {
-		tags[i] = subtitleTag(leaseID, definition)
+		if i < len(digests) {
+			tags[i] = subtitleTagWithDigest(leaseID, definition.ID, digests[i])
+		} else {
+			tags[i] = subtitleTag(leaseID, definition)
+		}
 	}
 	return tags
 }

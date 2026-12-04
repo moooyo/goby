@@ -230,9 +230,6 @@ func ReadManagedImageMeta(ctx context.Context, tx pgx.Tx, target Target, imageTy
 		if image.ImageType != imageType || image.ImageIndex != index {
 			continue
 		}
-		if !validStoredManagedImage(image, false) {
-			return StoredImage{}, true, ErrManagedStorage
-		}
 		return image, true, nil
 	}
 	return StoredImage{}, true, nil

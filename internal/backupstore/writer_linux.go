@@ -350,15 +350,24 @@ func (w *Writer) Publish(ctx context.Context, proof Prepared, summary *SourceSum
 	return copyMetadata(rec.Metadata), nil
 }
 
-func (s *Store) checkObject(rec record) error {
+func (s *Store) openCheckedObject(rec record) (*os.File, error) {
 	f, st, err := s.openFile(basename(rec.Metadata.ID, rec.FinalName), unix.O_RDONLY)
 	if err != nil {
-		return ErrUnavailable
+		return nil, ErrUnavailable
 	}
-	defer f.Close()
 	if identity(st) != rec.Identity || st.Size != rec.Metadata.Size || stamp(st) != rec.Stamp {
-		return ErrIntegrity
+		f.Close()
+		return nil, ErrIntegrity
 	}
+	return f, nil
+}
+
+func (s *Store) checkObject(rec record) error {
+	f, err := s.openCheckedObject(rec)
+	if err != nil {
+		return err
+	}
+	f.Close()
 	return nil
 }
 
@@ -391,14 +400,10 @@ func (s *Store) ReopenPrepared(ctx context.Context, id, expectedDigest string) (
 		s.mu.Unlock()
 		return nil, ErrBusy
 	}
-	if err := s.checkObject(rec); err != nil {
-		s.mu.Unlock()
-		return nil, err
-	}
-	f, _, err := s.openFile(basename(id, rec.FinalName), unix.O_RDONLY)
+	f, err := s.openCheckedObject(rec)
 	if err != nil {
 		s.mu.Unlock()
-		return nil, ErrUnavailable
+		return nil, err
 	}
 	w := &Writer{store: s, ctx: ctx, file: f, id: id, prepared: true}
 	w.proof = Prepared{ID: id, Size: rec.Metadata.Size, Digest: rec.Metadata.Digest, writer: w}

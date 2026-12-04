@@ -30,11 +30,24 @@ type analysisPreviewDecodedFrame struct {
 	inRange   bool
 }
 
+type analysisPreviewHeldJPEG struct {
+	bytes  []byte
+	digest [sha256.Size]byte
+	hashed bool
+}
+
+func (held *analysisPreviewHeldJPEG) sha256() [sha256.Size]byte {
+	if !held.hashed {
+		held.digest = sha256.Sum256(held.bytes)
+		held.hashed = true
+	}
+	return held.digest
+}
+
 type analysisPreviewCachedSlot struct {
 	nominal int64
 	actual  int64
-	digest  [sha256.Size]byte
-	jpeg    []byte
+	jpeg    *analysisPreviewHeldJPEG
 }
 
 type analysisPreviewCachedVariant struct {
@@ -190,7 +203,7 @@ func (sink *previewSlotSink) accept(ctx context.Context, actualTicks int64, firs
 		if err != nil {
 			return err
 		}
-		vDigest := sha256.Sum256(encoded)
+		held := &analysisPreviewHeldJPEG{bytes: encoded}
 		for offset := 0; offset < slotCount; offset++ {
 			if int64(len(encoded)) > sink.limits.MaxOutputBytes-variant.jpegBytes {
 				return fmt.Errorf("%w: held preview JPEG bytes", ErrAnalysisBudget)
@@ -198,8 +211,7 @@ func (sink *previewSlotSink) accept(ctx context.Context, actualTicks int64, firs
 			variant.slots = append(variant.slots, analysisPreviewCachedSlot{
 				nominal: int64(firstSlot+offset) * sink.interval,
 				actual:  actualTicks,
-				digest:  vDigest,
-				jpeg:    encoded,
+				jpeg:    held,
 			})
 			variant.jpegBytes += int64(len(encoded))
 		}

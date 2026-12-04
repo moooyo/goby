@@ -161,14 +161,14 @@ func (extractor AnalysisExtractor) extractPreviews(ctx context.Context, file *os
 						ActualTicks:  slot.actual,
 						Width:        cached.width,
 						Height:       cached.height,
-						SHA256:       slot.digest,
-						JPEG:         slot.jpeg,
+						SHA256:       slot.jpeg.sha256(),
+						JPEG:         slot.jpeg.bytes,
 					}
 					if err := emit(frame); err != nil {
 						return PreviewAnalysisSummary{}, err
 					}
 					summary.FrameCount++
-					summary.JPEGBytes += int64(len(slot.jpeg))
+					summary.JPEGBytes += int64(len(slot.jpeg.bytes))
 				}
 				if summary.FrameCount != plan.frames {
 					return PreviewAnalysisSummary{}, fmt.Errorf("%w: incomplete held preview slots", ErrAnalysisUnproven)

@@ -289,7 +289,7 @@ func (store *Store) Capture(ctx context.Context) (Retained, error) {
 	if !store.lease.ProtectsTransaction(store.pool, snapshot.Tx()) {
 		return Retained{}, ErrLeaseLost
 	}
-	inspection, err := backuppg.InspectRecoveryTransaction(snapshot.Context(), snapshot.Tx(), "public")
+	inspection, err := snapshot.InspectRecovery(snapshot.Context())
 	if err != nil {
 		return Retained{}, store.operationError(bound, err)
 	}

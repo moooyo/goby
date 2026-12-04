@@ -34,10 +34,11 @@ type mediaEditPacketDigest struct {
 }
 
 type mediaEditPacketState struct {
-	base    *big.Rat
-	payload hash.Hash
-	timing  hash.Hash
-	digest  mediaEditPacketDigest
+	base     *big.Rat
+	skipHash bool
+	payload  hash.Hash
+	timing   hash.Hash
+	digest   mediaEditPacketDigest
 }
 
 // parseMediaEditPackets consumes the complete ffprobe packet document without
@@ -47,6 +48,10 @@ type mediaEditPacketState struct {
 // remuxed stream can be compared after its index changes. Nil time bases are
 // allowed only for streams with no packets, such as ordinary attachments.
 func parseMediaEditPackets(reader io.Reader, timeBases map[int]*big.Rat, maxPackets int64) (map[int]mediaEditPacketDigest, error) {
+	return parseMediaEditPacketsWithSkip(reader, timeBases, maxPackets, -1)
+}
+
+func parseMediaEditPacketsWithSkip(reader io.Reader, timeBases map[int]*big.Rat, maxPackets int64, skipHashStream int) (map[int]mediaEditPacketDigest, error) {
 	if reader == nil || len(timeBases) == 0 || len(timeBases) > maxMediaEditPacketStreams ||
 		maxPackets <= 0 || maxPackets > maxMediaEditPacketRecords {
 		return nil, fmt.Errorf("invalid media edit packet parser configuration")
@@ -57,7 +62,7 @@ func parseMediaEditPackets(reader io.Reader, timeBases map[int]*big.Rat, maxPack
 			(base.Sign() <= 0 || !base.Num().IsInt64() || !base.Denom().IsInt64()) {
 			return nil, fmt.Errorf("invalid media edit stream time base")
 		}
-		state := &mediaEditPacketState{}
+		state := &mediaEditPacketState{skipHash: index == skipHashStream}
 		if base != nil {
 			state.base = new(big.Rat).Set(base)
 		}
@@ -128,7 +133,7 @@ func parseMediaEditPackets(reader io.Reader, timeBases map[int]*big.Rat, maxPack
 
 	digests := make(map[int]mediaEditPacketDigest, len(states))
 	for index, state := range states {
-		if state.digest.Packets != 0 {
+		if state.digest.Packets != 0 && !state.skipHash {
 			for _, sum := range []hash.Hash{state.payload, state.timing} {
 				mediaEditPacketHashField(sum, []byte("end"))
 				mediaEditPacketHashInt(sum, state.digest.Packets)
@@ -213,6 +218,11 @@ func appendMediaEditPacket(states map[int]*mediaEditPacketState, raw []byte) err
 			}
 		}
 	}
+	state.digest.Packets++
+	state.digest.MaxPacketBytes = max(state.digest.MaxPacketBytes, size)
+	if state.skipHash {
+		return nil
+	}
 	canonicalSideData, err := json.Marshal(sideData)
 	if err != nil {
 		return fmt.Errorf("cannot canonicalize packet side data: %w", err)
@@ -222,8 +232,6 @@ func appendMediaEditPacket(states map[int]*mediaEditPacketState, raw []byte) err
 		mediaEditPacketHashField(state.payload, []byte("goby-media-edit-payload-v1"))
 		mediaEditPacketHashField(state.timing, []byte("goby-media-edit-timing-v1"))
 	}
-	state.digest.Packets++
-	state.digest.MaxPacketBytes = max(state.digest.MaxPacketBytes, size)
 	mediaEditPacketHashInt(state.payload, state.digest.Packets)
 	mediaEditPacketHashInt(state.payload, size)
 	mediaEditPacketHashField(state.payload, payload)

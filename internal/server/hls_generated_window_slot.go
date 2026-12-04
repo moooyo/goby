@@ -41,7 +41,6 @@ func (h *hlsRuntime) generatedWindowSlotResource(ctx context.Context, session *h
 	var bufferDeadline time.Time
 	deliveryCredit := false
 	var sharedKey hlsGeneratedWindowSharedKey
-	var sharedHex string
 	var sharedFlight *hlsGeneratedWindowSharedInflight
 	waitedShared := false
 	releaseSharedFlight := func() {
@@ -171,7 +170,7 @@ func (h *hlsRuntime) generatedWindowSlotResource(ctx context.Context, session *h
 		// a new FFmpeg process. Skip once gate is already reserved since
 		// tryClaimInflight below performs the final atomic check before launch.
 		if gate == nil && sharedFlight == nil {
-			if key, _, shareable := h.generatedWindowSharedKeyFor(session, graph.endpoint.SourceIdentity, plan); shareable {
+			if key, shareable := h.generatedWindowSharedKeyFor(session, graph.endpoint.SourceIdentity, plan); shareable {
 				session.mu.Unlock()
 				entry, coalesced, handedOff, waitErr := h.windowSharedCache.lookupOrWait(ctx, session.ctx, key)
 				if waitErr != nil {
@@ -303,7 +302,7 @@ func (h *hlsRuntime) generatedWindowSlotResource(ctx context.Context, session *h
 		// or published the same slot, release our admission gate immediately and
 		// coalesce without consuming a duplicate transcode slot.
 		if sharedFlight == nil {
-			if key, keyHex, shareable := h.generatedWindowSharedKeyFor(session, graph.endpoint.SourceIdentity, plan); shareable {
+			if key, shareable := h.generatedWindowSharedKeyFor(session, graph.endpoint.SourceIdentity, plan); shareable {
 				existing, claimed, active := h.windowSharedCache.tryClaimInflight(key)
 				if existing != nil {
 					session.mu.Unlock()
@@ -323,7 +322,7 @@ func (h *hlsRuntime) generatedWindowSlotResource(ctx context.Context, session *h
 					continue
 				}
 				if claimed != nil {
-					sharedKey, sharedHex, sharedFlight = key, keyHex, claimed
+					sharedKey, sharedFlight = key, claimed
 				}
 			}
 		}
@@ -342,9 +341,9 @@ func (h *hlsRuntime) generatedWindowSlotResource(ctx context.Context, session *h
 		session.mu.Unlock()
 		workerGate := gate
 		gate = nil
-		workerSharedKey, workerSharedHex, workerSharedFlight := sharedKey, sharedHex, sharedFlight
+		workerSharedKey, workerSharedFlight := sharedKey, sharedFlight
 		sharedFlight = nil
-		go h.runGeneratedWindowSlotAdmission(session, graph, pending, workerGate, owned, sourceInfo, workerSharedKey, workerSharedHex, workerSharedFlight)
+		go h.runGeneratedWindowSlotAdmission(session, graph, pending, workerGate, owned, sourceInfo, workerSharedKey, workerSharedFlight)
 		if retry, waitErr := waitGeneratedWindowAdmission(ctx, session, pending); waitErr != nil {
 			if retry && !retried {
 				retried, retryFrom = true, pending
@@ -366,7 +365,7 @@ func generatedWindowCacheMiss(err error) bool {
 
 // The gate remains owned through exact orphan cancellation, before another
 // admission can reuse the same manager spec. No partial producer is attached.
-func (h *hlsRuntime) runGeneratedWindowSlotAdmission(session *hlsSession, graph *hlsGeneratedWindowGraph, pending *hlsAdmission, gate *hlsAdmissionGate, source *os.File, sourceInfo media.Info, sharedKey hlsGeneratedWindowSharedKey, sharedHex string, sharedFlight *hlsGeneratedWindowSharedInflight) {
+func (h *hlsRuntime) runGeneratedWindowSlotAdmission(session *hlsSession, graph *hlsGeneratedWindowGraph, pending *hlsAdmission, gate *hlsAdmissionGate, source *os.File, sourceInfo media.Info, sharedKey hlsGeneratedWindowSharedKey, sharedFlight *hlsGeneratedWindowSharedInflight) {
 	defer h.windowSharedCache.finishInflight(sharedKey, sharedFlight)
 	defer h.releaseAdmission(session.key, gate)
 	defer pending.playbackReference.release()
@@ -389,8 +388,8 @@ func (h *hlsRuntime) runGeneratedWindowSlotAdmission(session *hlsSession, graph 
 		started := time.Now()
 		record, binding, err = h.closedGeneratedWindow(pending.ctx, session, graph, source, graph.endpoint, pending.spec.Plan, sourceInfo)
 		h.windowMetrics.recordSlotProduce(time.Since(started), err)
-		if err == nil && sharedHex != "" && record.ID != "" {
-			h.publishGeneratedWindowSharedSlot(session.key.scope, sharedKey, sharedHex, record.ID, binding)
+		if err == nil && sharedKey.schemaVersion != 0 && record.ID != "" {
+			h.publishGeneratedWindowSharedSlot(session.key.scope, sharedKey, record.ID, binding)
 		}
 	}
 	session.mu.Lock()
@@ -571,7 +570,7 @@ func (h *hlsRuntime) hasCachedGeneratedWindowSlot(session *hlsSession, graphID s
 		return duration, true
 	}
 	if checkShared {
-		if key, _, ok := h.generatedWindowSharedKeyFor(session, sourceIdentity, sharedPlan); ok && h.windowSharedCache.has(key) {
+		if key, ok := h.generatedWindowSharedKeyFor(session, sourceIdentity, sharedPlan); ok && h.windowSharedCache.has(key) {
 			return duration, true
 		}
 	}
@@ -614,7 +613,7 @@ func (h *hlsRuntime) openCachedGeneratedWindowResource(ctx context.Context, sess
 		if !checkShared {
 			return empty, nil, false, nil
 		}
-		key, _, shareable := h.generatedWindowSharedKeyFor(session, sourceIdentity, sharedPlan)
+		key, shareable := h.generatedWindowSharedKeyFor(session, sourceIdentity, sharedPlan)
 		if !shareable {
 			return empty, nil, false, nil
 		}

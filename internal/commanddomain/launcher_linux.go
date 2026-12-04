@@ -225,12 +225,9 @@ func checkLauncherTool(digest string) error {
 		// setting during secureexec. It is outside the approved tool contract.
 		return ErrLauncherConfig
 	}
-	header := make([]byte, 64)
-	if n, err := unix.Pread(LauncherToolFD, header, 0); err != nil || n != len(header) ||
-		string(header[:4]) != "\x7fELF" || header[4] != 2 || header[5] != 1 || header[6] != 1 ||
-		(header[16] != 2 && header[16] != 3) || header[17] != 0 || header[18] != 62 || header[19] != 0 {
-		return ErrLauncherConfig
-	}
+	var header [64]byte
+	headerLen := 0
+	headerChecked := false
 	hash := sha256.New()
 	buffer := make([]byte, 32<<10)
 	for offset := int64(0); offset < stat.Size; {
@@ -239,8 +236,22 @@ func checkLauncherTool(digest string) error {
 		if err != nil || n == 0 {
 			return ErrLauncherConfig
 		}
+		if !headerChecked {
+			copied := copy(header[headerLen:], buffer[:n])
+			headerLen += copied
+			if headerLen == len(header) {
+				if string(header[:4]) != "\x7fELF" || header[4] != 2 || header[5] != 1 || header[6] != 1 ||
+					(header[16] != 2 && header[16] != 3) || header[17] != 0 || header[18] != 62 || header[19] != 0 {
+					return ErrLauncherConfig
+				}
+				headerChecked = true
+			}
+		}
 		_, _ = hash.Write(buffer[:n])
 		offset += int64(n)
+	}
+	if !headerChecked {
+		return ErrLauncherConfig
 	}
 	var after unix.Stat_t
 	if unix.Fstat(LauncherToolFD, &after) != nil || after.Dev != stat.Dev || after.Ino != stat.Ino ||

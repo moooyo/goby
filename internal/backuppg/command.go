@@ -3,7 +3,10 @@ package backuppg
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"hash"
 	"io"
 	"net"
 	"net/url"
@@ -203,30 +206,35 @@ func checkToolVersion(ctx context.Context, options Options, path, name string) e
 // The caller owns output storage, must not concurrently close or write it, and
 // must discard any partial output unless the entire backup operation succeeds.
 func dumpCommand(ctx context.Context, options Options, exportedSnapshot string, out io.Writer) error {
+	_, _, err := dumpCommandDigest(ctx, options, exportedSnapshot, out, false)
+	return err
+}
+
+func dumpCommandDigest(ctx context.Context, options Options, exportedSnapshot string, out io.Writer, computeDigest bool) (int64, string, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return 0, "", err
 	}
 	timeout, limit, err := commandBounds(options)
 	if err != nil {
-		return err
+		return 0, "", err
 	}
 	if !backupSnapshot.MatchString(exportedSnapshot) || !commandSchema(options.Schema) || !ownedCommandWriter(out) {
-		return ErrConfiguration
+		return 0, "", ErrConfiguration
 	}
 	values, err := sourceCommandConfig(options)
 	if err != nil {
-		return err
+		return 0, "", err
 	}
 	if options.sourceHostAddress != "" {
 		if net.ParseIP(options.sourceHostAddress) == nil {
-			return ErrConfiguration
+			return 0, "", ErrConfiguration
 		}
 		// The snapshot owner pins this to its already connected backend.
 		// Keep PGHOST for certificate host-name checks and authentication.
 		values["PGHOSTADDR"] = options.sourceHostAddress
 	}
 	if err := checkBackupExecutable(options.PGDump); err != nil {
-		return err
+		return 0, "", err
 	}
 	arguments := []string{
 		"--format=custom", "--quote-all-identifiers", "--no-owner", "--no-acl", "--no-password", "--strict-names",
@@ -237,7 +245,7 @@ func dumpCommand(ctx context.Context, options Options, exportedSnapshot string, 
 			arguments = append(arguments, "--exclude-table-data="+pgx.Identifier{options.Schema, table}.Sanitize())
 		}
 	}
-	return runBackupOutput(ctx, timeout, limit, options.PGDump, commandEnvironment(values), nil, out, arguments...)
+	return runBackupOutputDigest(ctx, timeout, limit, options.PGDump, commandEnvironment(values), nil, out, computeDigest, arguments...)
 }
 
 // decodeCommand never supplies a database connection to pg_restore. It only
@@ -429,6 +437,7 @@ func ownedCommandReader(reader io.Reader, limit int64) error {
 
 type backupOutput struct {
 	destination io.Writer
+	hash        hash.Hash
 	limit       int64
 	written     int64
 	exceeded    bool
@@ -444,6 +453,9 @@ func (w *backupOutput) Write(p []byte) (int, error) {
 	}
 	n, err := w.destination.Write(p)
 	w.written += int64(n)
+	if w.hash != nil && n > 0 {
+		_, _ = w.hash.Write(p[:n])
+	}
 	if err != nil || n != len(p) {
 		w.failed = true
 		w.cancel()
@@ -495,9 +507,17 @@ func (r *backupReader) state() (eof, exceeded bool) {
 }
 
 func runBackupOutput(ctx context.Context, timeout time.Duration, limit int64, path string, env []string, input io.Reader, output io.Writer, args ...string) error {
+	_, _, err := runBackupOutputDigest(ctx, timeout, limit, path, env, input, output, false, args...)
+	return err
+}
+
+func runBackupOutputDigest(ctx context.Context, timeout time.Duration, limit int64, path string, env []string, input io.Reader, output io.Writer, computeDigest bool, args ...string) (int64, string, error) {
 	processContext, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	stdout := &backupOutput{destination: output, limit: limit, cancel: cancel}
+	if computeDigest {
+		stdout.hash = sha256.New()
+	}
 	stderr := &backupOutput{destination: io.Discard, limit: commandStderrBytes, cancel: cancel}
 	command := exec.CommandContext(processContext, path, args...)
 	command.Env, command.Stdin, command.Stdout, command.Stderr = env, input, stdout, stderr
@@ -507,12 +527,19 @@ func runBackupOutput(ctx context.Context, timeout time.Duration, limit int64, pa
 		err = errors.Join(<-retired, command.Wait())
 	}
 	if stdout.exceeded || stderr.exceeded {
-		return ErrLimit
+		return 0, "", ErrLimit
 	}
 	if stdout.failed || stderr.failed {
-		return ErrCommand
+		return 0, "", ErrCommand
 	}
-	return backupCommandError(processContext, err)
+	if err := backupCommandError(processContext, err); err != nil {
+		return 0, "", err
+	}
+	digest := ""
+	if stdout.hash != nil {
+		digest = hex.EncodeToString(stdout.hash.Sum(nil))
+	}
+	return stdout.written, digest, nil
 }
 
 func backupCommandError(ctx context.Context, err error) error {

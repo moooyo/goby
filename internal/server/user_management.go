@@ -427,6 +427,30 @@ var deferredEmbyPolicy = map[string]any{
 	"AuthenticationProviderId": "",
 }
 
+func equalReadOnlyEmbyPolicy(actual *int64, expected any) bool {
+	if expected == nil {
+		return actual == nil
+	}
+	value, ok := expected.(int64)
+	return ok && actual != nil && *actual == value
+}
+
+func equalInertEmbyPolicy(actual, inert any) bool {
+	switch want := inert.(type) {
+	case bool:
+		got, ok := actual.(bool)
+		return ok && got == want
+	case string:
+		got, ok := actual.(string)
+		return ok && got == want
+	case []string:
+		got, ok := actual.([]any)
+		return ok && len(got) == 0 && len(want) == 0
+	default:
+		return false
+	}
+}
+
 func readOnlyEmbyPolicy(user identity.User) map[string]any {
 	result := map[string]any{"LockedOutDate": int64(0), "InvalidLoginAttemptCount": int64(0)}
 	var values map[string]json.RawMessage
@@ -478,14 +502,8 @@ func (s *Server) updateEmbyUserPolicy(w http.ResponseWriter, r *http.Request) {
 		if raw, found := values[name]; found {
 			var actual *int64
 			expected, known := readOnly[name]
-			if json.Unmarshal(raw, &actual) != nil || !known {
+			if json.Unmarshal(raw, &actual) != nil || !known || !equalReadOnlyEmbyPolicy(actual, expected) {
 				invalid[name] = "This policy state is read-only."
-			} else {
-				canonical, _ := json.Marshal(actual)
-				stored, _ := json.Marshal(expected)
-				if !bytes.Equal(canonical, stored) {
-					invalid[name] = "This policy state is read-only."
-				}
 			}
 			delete(values, name)
 		}
@@ -504,12 +522,8 @@ func (s *Server) updateEmbyUserPolicy(w http.ResponseWriter, r *http.Request) {
 			var actual any
 			if json.Unmarshal(raw, &actual) != nil {
 				invalid[name] = "Supply the inert value for this unsupported capability."
-			} else {
-				canonical, _ := json.Marshal(actual)
-				expected, _ := json.Marshal(inert)
-				if !bytes.Equal(canonical, expected) {
-					invalid[name] = "This capability is not supported."
-				}
+			} else if !equalInertEmbyPolicy(actual, inert) {
+				invalid[name] = "This capability is not supported."
 			}
 			delete(values, name)
 		}

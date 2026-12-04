@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -86,8 +87,17 @@ type migration struct {
 	sha256  string
 }
 
+var (
+	embeddedMigrationsOnce sync.Once
+	embeddedMigrations     []migration
+	embeddedMigrationsErr  error
+)
+
 func migrations() ([]migration, error) {
-	return readMigrations(migrationFiles)
+	embeddedMigrationsOnce.Do(func() {
+		embeddedMigrations, embeddedMigrationsErr = readMigrations(migrationFiles)
+	})
+	return embeddedMigrations, embeddedMigrationsErr
 }
 
 func readMigrations(source fs.FS) ([]migration, error) {

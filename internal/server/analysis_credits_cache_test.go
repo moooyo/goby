@@ -1,7 +1,6 @@
 package server
 
 import (
-	"crypto/sha256"
 	"fmt"
 	"reflect"
 	"strings"
@@ -17,7 +16,7 @@ func TestCreditsFingerprintCacheBoundsAndDetachedOwnership(t *testing.T) {
 	for _, points := range []int{1, introskipper.MaxFingerprintPoints} {
 		t.Run(fmt.Sprintf("points-%d", points), func(t *testing.T) {
 			var cache creditsFingerprintCache
-			first := sha256.Sum256([]byte("first"))
+			first := creditsFingerprintCacheKey{run: "first"}
 			raw := make([]uint32, points)
 			raw[0] = 27
 			cache.put(first, raw)
@@ -31,7 +30,7 @@ func TestCreditsFingerprintCacheBoundsAndDetachedOwnership(t *testing.T) {
 				t.Fatal("a cache reader mutated an immutable entry")
 			}
 			for index := 0; index < creditsFingerprintCacheEntries*3; index++ {
-				cache.put(sha256.Sum256([]byte(fmt.Sprint(index))), raw)
+				cache.put(creditsFingerprintCacheKey{run: fmt.Sprint(index)}, raw)
 				if cache.count > creditsFingerprintCacheEntries || cache.bytes > creditsFingerprintCacheBytes || len(cache.entries) != cache.count {
 					t.Fatal("cache exceeded the entry or combined key and fingerprint byte bound")
 				}
@@ -40,8 +39,8 @@ func TestCreditsFingerprintCacheBoundsAndDetachedOwnership(t *testing.T) {
 				t.Fatal("FIFO did not evict an inactive entry")
 			}
 			accounted := 0
-			for _, words := range cache.entries {
-				accounted += sha256.Size + len(words)*4
+			for key, words := range cache.entries {
+				accounted += key.sizeBytes() + len(words)*4
 			}
 			if accounted != cache.bytes {
 				t.Fatal("eviction lost key or payload byte accounting")
@@ -49,7 +48,7 @@ func TestCreditsFingerprintCacheBoundsAndDetachedOwnership(t *testing.T) {
 		})
 	}
 	var cache creditsFingerprintCache
-	key := sha256.Sum256([]byte("unavailable"))
+	key := creditsFingerprintCacheKey{run: "unavailable"}
 	cache.put(key, nil)
 	cache.put(key, []uint32{})
 	cache.put(key, make([]uint32, introskipper.MaxFingerprintPoints+1))
@@ -66,7 +65,7 @@ func TestCreditsFingerprintCacheConcurrentOwnership(t *testing.T) {
 		go func(worker int) {
 			defer workers.Done()
 			for index := 0; index < 100; index++ {
-				key := sha256.Sum256([]byte(fmt.Sprintf("%d/%d", worker, index)))
+				key := creditsFingerprintCacheKey{run: fmt.Sprintf("%d/%d", worker, index)}
 				raw := []uint32{uint32(worker), uint32(index)}
 				cache.put(key, raw)
 				if got := cache.get(key); len(got) != 0 && !reflect.DeepEqual(got, raw) {

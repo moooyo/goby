@@ -110,9 +110,10 @@ func Detect(ctx context.Context, request Request, probe Probe) (Result, error) {
 		candidates = append(candidates, *visual)
 	}
 	result.Evidence.RawCandidates = append([]Segment(nil), candidates...)
-	combined := Combine(candidates, window.End, options.MinimumCreditsDuration)
+	boundaries := HardBoundaries(candidates, window.End)
+	combined := combineWithBoundaries(candidates, boundaries, window.End, options.MinimumCreditsDuration)
 	result.Evidence.CombinedCandidates = append([]Segment(nil), combined...)
-	result.Evidence.HardBoundaries = HardBoundaries(candidates, window.End)
+	result.Evidence.HardBoundaries = boundaries
 	for _, candidate := range combined {
 		plan := PlanTimeAdjustment(candidate, request.DurationSeconds, request.Chapters, options)
 		var silence []Range

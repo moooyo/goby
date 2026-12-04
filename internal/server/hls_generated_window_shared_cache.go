@@ -83,31 +83,27 @@ func canonicalSharedWindowPlan(plan transcode.Plan) transcode.Plan {
 	return plan
 }
 
-// hlsGeneratedWindowSharedKeyFor builds a content-addressed key for cross-user
-// V3 window reuse covering pure remux, standard video/audio transcode, and
-// embedded or external subtitle burn-in slots. External burn-in subtitles are
-// already content-pinned by Subtitle.ExternalTag and re-verified on every read
-// by authorizeHLSCached / authorizeHLS.
-func hlsGeneratedWindowSharedKeyFor(itemID, sourceID, sourceStamp, sourceIdentity string, plan transcode.Plan, ffmpeg string) (hlsGeneratedWindowSharedKey, string, bool) {
+// hlsGeneratedWindowSharedLookupKeyFor builds the comparable in-memory key for
+// cross-user V3 window reuse without marshaling or hashing the plan.
+func hlsGeneratedWindowSharedLookupKeyFor(itemID, sourceID, sourceStamp, sourceIdentity string, plan transcode.Plan, ffmpeg string) (hlsGeneratedWindowSharedKey, bool) {
 	if itemID == "" || sourceID == "" || sourceStamp == "" || sourceIdentity == "" {
-		return hlsGeneratedWindowSharedKey{}, "", false
+		return hlsGeneratedWindowSharedKey{}, false
 	}
 	if !isGeneratedWindowSlotPlan(plan) {
-		return hlsGeneratedWindowSharedKey{}, "", false
+		return hlsGeneratedWindowSharedKey{}, false
 	}
 	if plan.Subtitle != (transcode.SubtitlePlan{}) {
 		if plan.Subtitle.Mode != "burn" || plan.Subtitle.Codec == "" || plan.Subtitle.StreamIndex < 0 {
-			return hlsGeneratedWindowSharedKey{}, "", false
+			return hlsGeneratedWindowSharedKey{}, false
 		}
 	}
-	canonical := canonicalSharedWindowPlan(plan)
 	key := hlsGeneratedWindowSharedKey{
 		schemaVersion:  hlsGeneratedWindowSharedSchemaVersion,
 		itemID:         itemID,
 		sourceID:       sourceID,
 		sourceStamp:    sourceStamp,
 		sourceIdentity: sourceIdentity,
-		plan:           canonical,
+		plan:           canonicalSharedWindowPlan(plan),
 	}
 	if ffmpeg != "" {
 		if resolved, err := exec.LookPath(ffmpeg); err == nil && filepath.IsAbs(resolved) {
@@ -119,16 +115,37 @@ func hlsGeneratedWindowSharedKeyFor(itemID, sourceID, sourceStamp, sourceIdentit
 			}
 		}
 	}
-	encodedPlan, err := json.Marshal(canonical)
+	return key, true
+}
+
+func (key hlsGeneratedWindowSharedKey) hexDigest() (string, bool) {
+	encodedPlan, err := json.Marshal(key.plan)
 	if err != nil {
-		return hlsGeneratedWindowSharedKey{}, "", false
+		return "", false
 	}
 	sum := sha256.New()
 	_, _ = fmt.Fprintf(sum, "v%d\x00%s\x00%s\x00%s\x00%s\x00%s\x00%d\x00%d\x00%d\x00",
 		key.schemaVersion, key.itemID, key.sourceID, key.sourceStamp, key.sourceIdentity,
 		key.toolPath, key.toolSize, key.toolModUnixNano, key.toolChangeTimeNs)
 	_, _ = sum.Write(encodedPlan)
-	return key, hex.EncodeToString(sum.Sum(nil)), true
+	return hex.EncodeToString(sum.Sum(nil)), true
+}
+
+// hlsGeneratedWindowSharedKeyFor builds a content-addressed key for cross-user
+// V3 window reuse covering pure remux, standard video/audio transcode, and
+// embedded or external subtitle burn-in slots. External burn-in subtitles are
+// already content-pinned by Subtitle.ExternalTag and re-verified on every read
+// by authorizeHLSCached / authorizeHLS.
+func hlsGeneratedWindowSharedKeyFor(itemID, sourceID, sourceStamp, sourceIdentity string, plan transcode.Plan, ffmpeg string) (hlsGeneratedWindowSharedKey, string, bool) {
+	key, ok := hlsGeneratedWindowSharedLookupKeyFor(itemID, sourceID, sourceStamp, sourceIdentity, plan, ffmpeg)
+	if !ok {
+		return hlsGeneratedWindowSharedKey{}, "", false
+	}
+	digest, ok := key.hexDigest()
+	if !ok {
+		return hlsGeneratedWindowSharedKey{}, "", false
+	}
+	return key, digest, true
 }
 
 type hlsGeneratedWindowSharedInflight struct {
@@ -523,7 +540,7 @@ func randomSharedSuffix() string {
 // cache using zero-copy hardlinks when on the same filesystem (falling back to
 // bounded file copies).
 func (c *hlsGeneratedWindowSharedCache) publish(key hlsGeneratedWindowSharedKey, keyHex string, binding hlsGeneratedWindowBinding, srcJobDir string, tryOpen func(name string) (*transcode.ReadHandle, error)) (*hlsGeneratedWindowSharedEntry, error) {
-	if c == nil || keyHex == "" {
+	if c == nil || key.schemaVersion == 0 {
 		return nil, nil
 	}
 	names := sharedWindowBindingArtifactNames(binding)
@@ -566,6 +583,13 @@ func (c *hlsGeneratedWindowSharedCache) publish(key hlsGeneratedWindowSharedKey,
 			if avail-estimatedBytes < c.minFreeBytes {
 				return nil, nil
 			}
+		}
+	}
+	if keyHex == "" {
+		var ok bool
+		keyHex, ok = key.hexDigest()
+		if !ok {
+			return nil, nil
 		}
 	}
 	reservedBytes := estimatedBytes

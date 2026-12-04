@@ -133,6 +133,12 @@ func visualPublicationGroup(value VisualSequenceGroup, cohort string, episodes [
 			break
 		}
 	}
+	for _, member := range group.Members {
+		candidate := Candidate{Interval: member.Interval, Status: Qualified, Reasons: []Reason{}, Support: group.Members, VisualEvidence: &metrics}
+		if !ValidateCandidateEvidence(candidate, o) {
+			return Group{}, false
+		}
+	}
 	calibrationDigest := metrics.CalibrationDigest
 	if calibrationDigest == "" && value.Calibration != nil {
 		calibrationDigest = visualCalibrationDigest(value)
@@ -145,12 +151,6 @@ func visualPublicationGroup(value VisualSequenceGroup, cohort string, episodes [
 	}{Version, VisualSequenceVersion, cohort, group.AlgorithmProfile, calibrationDigest, group.Members, metrics})
 	digest := sha256.Sum256(identity)
 	group.ID = "intro-visual-v5-" + hex.EncodeToString(digest[:])
-	for _, member := range group.Members {
-		candidate := Candidate{Interval: member.Interval, Status: Qualified, Reasons: []Reason{}, Support: group.Members, VisualEvidence: &metrics}
-		if !ValidateCandidateEvidence(candidate, o) {
-			return Group{}, false
-		}
-	}
 	return group, true
 }
 

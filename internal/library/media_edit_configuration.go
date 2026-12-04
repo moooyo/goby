@@ -60,7 +60,7 @@ func verifyMediaEditTools(ctx context.Context, execution mediaEditExecutionSnaps
 			_ = file.Close()
 			return ErrSourceChanged
 		}
-		digest, hashErr := mediaEditDigest(ctx, file, held.Size())
+		digest, hashErr := media.SettledFileSHA256(ctx, file, held)
 		current, currentErr := os.Lstat(tool.path)
 		closeErr := file.Close()
 		if hashErr != nil || currentErr != nil || closeErr != nil || !sameMediaSourceFile(held, current) || digest != tool.hash {

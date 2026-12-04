@@ -183,7 +183,7 @@ func (b *Builder) WriteFile(ctx context.Context, name string, producer func(cont
 	if name == "manifest.json" {
 		limit = min(limit, maxSmallManifestBytes)
 	}
-	artifact, err := b.write(ctx, name, limit, producer)
+	artifact, err := b.write(ctx, name, limit, producer, true)
 	if err != nil {
 		b.cancel()
 		return Artifact{}, err
@@ -213,7 +213,7 @@ func (b *Builder) WriteTemporary(ctx context.Context, name string, producer func
 	if full {
 		return Artifact{}, ErrLimit
 	}
-	artifact, err := b.write(ctx, name, min(b.store.config.MaxFileBytes, 8<<20), producer)
+	artifact, err := b.write(ctx, name, min(b.store.config.MaxFileBytes, 8<<20), producer, false)
 	if err != nil {
 		b.cancel()
 		return Artifact{}, err
@@ -224,7 +224,7 @@ func (b *Builder) WriteTemporary(ctx context.Context, name string, producer func
 	return artifact, nil
 }
 
-func (b *Builder) write(ctx context.Context, name string, limit int64, producer func(context.Context, io.Writer) error) (Artifact, error) {
+func (b *Builder) write(ctx context.Context, name string, limit int64, producer func(context.Context, io.Writer) error, syncFile bool) (Artifact, error) {
 	operationCtx, cancel := context.WithCancel(b.ctx)
 	defer cancel()
 	stop := context.AfterFunc(ctx, cancel)
@@ -244,7 +244,7 @@ func (b *Builder) write(ctx context.Context, name string, limit int64, producer 
 	if produceErr == nil {
 		produceErr = operationCtx.Err()
 	}
-	artifact, closeErr := writer.finish(name, produceErr == nil)
+	artifact, closeErr := writer.finish(name, syncFile && produceErr == nil)
 	if err := errors.Join(produceErr, closeErr); err != nil {
 		return Artifact{}, err
 	}

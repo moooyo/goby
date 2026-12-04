@@ -34,7 +34,7 @@ func (opened *liveOpenedSegment) closeAndRemove(directory *os.File) error {
 }
 
 func openLiveSegment(directory *os.File, p Plan, rendition int, record liveJournalRecord, limit int64, first bool, expectedInit [32]byte) (opened liveOpenedSegment, err error) {
-	file, err := cacheOpenRegular(directory, record.name, syscall.O_RDONLY, 0)
+	file, before, err := cacheOpenRegularInfo(directory, record.name, syscall.O_RDONLY, 0)
 	if err != nil {
 		return opened, err
 	}
@@ -44,8 +44,7 @@ func openLiveSegment(directory *os.File, p Plan, rendition int, record liveJourn
 			_ = opened.closeAndRemove(directory)
 		}
 	}()
-	before, err := file.Stat()
-	if err != nil || before.Size() <= 0 || before.Size() > limit {
+	if before.Size() <= 0 || before.Size() > limit {
 		return opened, ErrQuota
 	}
 	if p.HLS.SegmentType != "fmp4" {

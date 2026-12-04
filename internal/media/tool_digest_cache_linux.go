@@ -57,10 +57,14 @@ func toolDigestKey(info os.FileInfo) (toolDigestCacheKey, bool) {
 	}, true
 }
 
-// cachedToolFileDigest returns the SHA-256 hex digest of an opened regular
+// SettledFileSHA256 returns the SHA-256 hex digest of an opened regular
 // executable or model file, reusing an in-process cache keyed by immutable
 // stat identity for settled files. Callers still verify descriptor invariance
 // after returning.
+func SettledFileSHA256(ctx context.Context, file *os.File, before os.FileInfo) (string, error) {
+	return cachedToolFileDigest(ctx, file, before)
+}
+
 func cachedToolFileDigest(ctx context.Context, file *os.File, before os.FileInfo) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"unicode"
 	"unicode/utf8"
@@ -157,24 +158,28 @@ func validatePreviewManifestWithValidatedRefs(raw []byte, references []library.A
 		}
 		variants[variant.Width] = variant
 	}
-	for _, reference := range references {
+	for refIndex, reference := range references {
 		variant := variants[reference.Width]
 		if reference.Height != variant.Height || reference.FrameCount != variant.FrameCount || reference.Bytes != variant.Bytes ||
 			reference.SHA256 != variant.SHA256 || reference.IntervalTicks != manifest.IntervalTicks ||
 			len(reference.NominalTicks) != variant.FrameCount || len(reference.ActualTicks) != variant.FrameCount {
 			return invalidPreviewManifest("preview reference differs from sealed variant metadata")
 		}
-		packed, err := library.EncodeAnalysisPreviewTimeline(reference.NominalTicks, reference.ActualTicks)
-		if err != nil {
-			return invalidPreviewManifest("invalid reference timeline")
-		}
-		for index, nominal := range reference.NominalTicks {
-			if nominal != int64(index)*manifest.IntervalTicks {
-				return invalidPreviewManifest("reference timeline differs from its interval")
+		if refIndex == 0 {
+			packed, err := library.EncodeAnalysisPreviewTimeline(reference.NominalTicks, reference.ActualTicks)
+			if err != nil {
+				return invalidPreviewManifest("invalid reference timeline")
 			}
-		}
-		digest := sha256.Sum256(packed)
-		if hex.EncodeToString(digest[:]) != variant.TimelineSHA256 {
+			for index, nominal := range reference.NominalTicks {
+				if nominal != int64(index)*manifest.IntervalTicks {
+					return invalidPreviewManifest("reference timeline differs from its interval")
+				}
+			}
+			digest := sha256.Sum256(packed)
+			if hex.EncodeToString(digest[:]) != variant.TimelineSHA256 {
+				return invalidPreviewManifest("reference timeline differs from sealed generation")
+			}
+		} else if !slices.Equal(reference.NominalTicks, first.NominalTicks) || !slices.Equal(reference.ActualTicks, first.ActualTicks) {
 			return invalidPreviewManifest("reference timeline differs from sealed generation")
 		}
 	}
@@ -192,11 +197,9 @@ func validatePreviewManifestWithValidatedRefs(raw []byte, references []library.A
 		if err != nil || interval != manifest.IntervalTicks || int64(firstVariant.FrameCount) != (work.Sources[0].DurationTicks-1)/interval+1 {
 			return invalidPreviewManifest("manifest does not cover the admitted source duration")
 		}
-		for _, reference := range references {
-			for _, actual := range reference.ActualTicks {
-				if actual >= work.Sources[0].DurationTicks {
-					return invalidPreviewManifest("manifest timeline exceeds the admitted source")
-				}
+		for _, actual := range first.ActualTicks {
+			if actual >= work.Sources[0].DurationTicks {
+				return invalidPreviewManifest("manifest timeline exceeds the admitted source")
 			}
 		}
 	}
