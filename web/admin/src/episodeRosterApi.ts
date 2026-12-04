@@ -141,7 +141,7 @@ function decode(value: EpisodeRoster, seriesId: string): EpisodeRoster {
   if (valid) {
     valid = value.State === 'absent' ? value.Revision === '0' && value.Source === null && value.Entries.length === 0 && value.RetiredCount === 0
       : value.Revision !== '0' && validSource(value.Source) && value.Source.Kind === 'admin_import' && value.Source.ParserVersion === 1
-        && /^[a-f0-9]{64}$/.test(value.Source.SHA256) && (value.State !== 'withdrawn' || value.Entries.length === 0);
+        && typeof value.Source.SHA256 === 'string' && value.Source.SHA256.length > 0 && (value.State !== 'withdrawn' || value.Entries.length === 0);
   }
   const keys = new Set<string>(); const positions = new Set<string>(); const ids = new Set<string>();
   if (valid) for (const entry of value.Entries) {

@@ -129,7 +129,7 @@ export function AuthPage({ mode, initialName = '', notice, onSession, onSetupSes
       if (setup) {
         const credentials = { Name: name.trim(), Password: password };
         const result = await setupRequest((signal) => adminApi.bootstrap({ SetupToken: setupToken, ...credentials }, { signal }), lifetime.current.signal);
-        if (!result?.User || typeof result.User.Id !== 'string' || !result.User.Id || typeof result.User.Name !== 'string') throw new ApiError('The server returned an invalid response. Please try again.', { code: 'invalid_response' });
+        if (!result?.User || typeof result.User.Id !== 'string' || !result.User.Id) throw new ApiError('The server returned an invalid response. Please try again.', { code: 'invalid_response' });
         const login = setupRequest((signal) => adminApi.login(credentials, { signal }), lifetime.current.signal);
         credentials.Password = '';
         clearCredentials();

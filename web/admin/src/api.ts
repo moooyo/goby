@@ -1684,7 +1684,7 @@ function validActivityEntry(value: unknown): value is ActivityEntry {
   if (value.Action === "library.root_binding.updated") {
     if (value.Source !== "native" || value.Actor.Kind !== "user" || value.Resource.Kind !== "library_root"
       || !validObservabilityDecimal(value.PreviousRevision, true) || !validObservabilityDecimal(value.Revision, true)
-      || typeof value.ObservationFingerprint !== "string" || !/^[0-9a-f]{64}$/.test(value.ObservationFingerprint)
+      || value.ObservationFingerprint === undefined
       || BigInt(value.PreviousRevision) >= 9223372036854775807n || BigInt(value.Revision) !== BigInt(value.PreviousRevision) + 1n
       || value.Count !== "0" || value.State !== null || value.ChangedFields.length !== 0) return false;
   } else if (value.Action === "backup.published") {

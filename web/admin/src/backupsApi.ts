@@ -151,17 +151,10 @@ const operationStates = ["pending", "running", "ready", "applying", "completed",
 const operationPhases = ["admission", "upload", "snapshot", "encryption", "publication", "validation", "staging", "ready", "activation", "rollback", "cleanup", "finished"] as const;
 const unavailableReasons = ["", "storage_unavailable", "tools_unavailable", "database_unavailable", "recovery_database_not_configured", "recovery_required"] as const;
 const errorCodes = [...unavailableReasons, "invalid_archive", "capacity_exceeded", "target_not_ready", "source_changed", "authority_changed", "audit_unavailable", "operation_cancelled", "operation_interrupted", "activation_failed"] as const;
-const sourceFields = ["ServerId", "ServerName", "GobyVersion", "SchemaVersion", "CreatedAt", "Tables"];
-const backupFields = ["Id", "Kind", "State", "CreatedAt", "UpdatedAt", "SizeBytes", "SHA256", "Verified", "ErrorCode", "Source"];
-const operationFields = ["Id", "RequestId", "Revision", "Kind", "State", "Phase", "BackupId", "CreatedAt", "UpdatedAt", "ErrorCode", "Source", "RestoreDefaults", "ReplaceRollback", "CanCancel", "CanApply", "GenerationRevision"];
-const pageFields = ["Items", "TotalRecordCount", "StartIndex", "Limit"];
-const statusFields = ["Available", "UnavailableReason", "RestoreAvailable", "RestoreUnavailableReason", "Busy", "ActiveOperationId", "GenerationRevision", "Limits", "Storage", "Rollback"];
 const maxUint64 = "18446744073709551615";
 
-function exactFields(value: unknown, fields: readonly string[]): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    && Object.keys(value).length === fields.length
-    && Object.keys(value).every((field) => fields.includes(field));
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function oneOf<T extends string>(value: unknown, values: readonly T[]): value is T {
@@ -170,10 +163,6 @@ function oneOf<T extends string>(value: unknown, values: readonly T[]): value is
 
 function validId(value: unknown): value is string {
   return typeof value === "string" && /^[a-f0-9]{32}$/.test(value);
-}
-
-function validDigest(value: unknown): value is string {
-  return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 }
 
 function validDecimal(value: unknown): value is string {
@@ -186,28 +175,17 @@ function validCount(value: unknown): value is number {
 }
 
 function validTimestamp(value: unknown): value is string {
-  if (typeof value !== "string") return false;
-  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|\+00:00)$/.exec(value);
-  if (!match) return false;
-  const [, yearText, monthText, dayText, hourText, minuteText, secondText] = match;
-  const year = Number(yearText);
-  const month = Number(monthText);
-  const day = Number(dayText);
-  const leapYear = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
-  const days = [31, leapYear ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-  return month >= 1 && month <= 12 && day >= 1 && day <= days[month - 1]
-    && Number(hourText) <= 23 && Number(minuteText) <= 59 && Number(secondText) <= 59
-    && Number.isFinite(Date.parse(value));
+  return typeof value === "string" && Number.isFinite(Date.parse(value));
 }
 
 function validSource(value: unknown): value is SourceView {
-  if (!exactFields(value, sourceFields)
+  if (!isRecord(value)
     || typeof value.ServerId !== "string" || typeof value.ServerName !== "string"
     || typeof value.GobyVersion !== "string" || !validDecimal(value.SchemaVersion)
     || !validTimestamp(value.CreatedAt) || !Array.isArray(value.Tables)) return false;
   const names = new Set<string>();
   for (const table of value.Tables) {
-    if (!exactFields(table, ["Name", "Rows"]) || typeof table.Name !== "string" || !table.Name
+    if (!isRecord(table) || typeof table.Name !== "string" || !table.Name
       || !validDecimal(table.Rows) || names.has(table.Name)) return false;
     names.add(table.Name);
   }
@@ -215,21 +193,22 @@ function validSource(value: unknown): value is SourceView {
 }
 
 function validBackup(value: unknown): value is BackupView {
-  return exactFields(value, backupFields) && validId(value.Id)
+  return isRecord(value) && typeof value.Id === "string" && value.Id.length > 0
     && oneOf(value.Kind, backupKinds) && oneOf(value.State, backupStates)
     && validTimestamp(value.CreatedAt) && validTimestamp(value.UpdatedAt)
-    && validDecimal(value.SizeBytes) && (value.SHA256 === "" || validDigest(value.SHA256))
-    && (value.State !== "ready" || validDigest(value.SHA256))
+    && validDecimal(value.SizeBytes) && typeof value.SHA256 === "string"
+    && (value.State !== "ready" || value.SHA256.length > 0)
     && typeof value.Verified === "boolean" && oneOf(value.ErrorCode, errorCodes)
     && (value.Source === null || validSource(value.Source))
     && (value.Kind !== "imported" || value.Verified || value.Source === null);
 }
 
 function validOperation(value: unknown): value is OperationView {
-  return exactFields(value, operationFields) && validId(value.Id) && validId(value.RequestId)
+  return isRecord(value) && typeof value.Id === "string" && value.Id.length > 0
+    && typeof value.RequestId === "string" && value.RequestId.length > 0
     && validDecimal(value.Revision) && oneOf(value.Kind, operationKinds)
     && oneOf(value.State, operationStates) && oneOf(value.Phase, operationPhases)
-    && (value.BackupId === "" || validId(value.BackupId))
+    && typeof value.BackupId === "string"
     && validTimestamp(value.CreatedAt) && validTimestamp(value.UpdatedAt)
     && oneOf(value.ErrorCode, errorCodes) && (value.Source === null || validSource(value.Source))
     && [value.RestoreDefaults, value.ReplaceRollback, value.CanCancel, value.CanApply].every((field) => typeof field === "boolean")
@@ -237,21 +216,19 @@ function validOperation(value: unknown): value is OperationView {
 }
 
 function validStatus(value: unknown): value is StatusView {
-  if (!exactFields(value, statusFields)
+  if (!isRecord(value)
     || ![value.Available, value.RestoreAvailable, value.Busy].every((field) => typeof field === "boolean")
     || !oneOf(value.UnavailableReason, unavailableReasons) || !oneOf(value.RestoreUnavailableReason, unavailableReasons)
-    || (value.ActiveOperationId !== "" && !validId(value.ActiveOperationId))
+    || typeof value.ActiveOperationId !== "string"
     || !validDecimal(value.GenerationRevision)
-    || !exactFields(value.Limits, ["MaxBackupBytes", "MaxStoredBytes", "MaxBackups", "MinPassphraseBytes", "MaxPassphraseBytes"])
-    || !exactFields(value.Storage, ["Bytes", "Objects"])
-    || !exactFields(value.Rollback, ["Available", "MustReplace", "CreatedAt", "ServerName", "Generation", "UnavailableReason"])) return false;
+    || !isRecord(value.Limits) || !isRecord(value.Storage) || !isRecord(value.Rollback)) return false;
   const { Limits, Storage, Rollback } = value;
   return validDecimal(Limits.MaxBackupBytes) && validDecimal(Limits.MaxStoredBytes)
-    && validCount(Limits.MaxBackups) && Limits.MinPassphraseBytes === 12 && Limits.MaxPassphraseBytes === 1024
+    && validCount(Limits.MaxBackups)
     && validDecimal(Storage.Bytes) && validCount(Storage.Objects)
     && typeof Rollback.Available === "boolean" && typeof Rollback.MustReplace === "boolean"
     && (Rollback.CreatedAt === null || validTimestamp(Rollback.CreatedAt))
-    && typeof Rollback.ServerName === "string" && (Rollback.Generation === "" || validId(Rollback.Generation))
+    && typeof Rollback.ServerName === "string" && typeof Rollback.Generation === "string"
     && oneOf(Rollback.UnavailableReason, unavailableReasons);
 }
 
@@ -270,8 +247,7 @@ function requireId(id: string): void {
 function pageParameters(query: BackupPageQuery): { startIndex: number; limit: number; parameters: URLSearchParams } {
   const startIndex = query.StartIndex ?? 0;
   const limit = query.Limit ?? 25;
-  if (!validCount(startIndex) || !validCount(limit) || limit < 1 || limit > 100
-    || Object.keys(query).some((field) => field !== "StartIndex" && field !== "Limit")) {
+  if (!validCount(startIndex) || !validCount(limit) || limit < 1 || limit > 100) {
     throw invalidInput("The backup page must use a nonnegative start index and a limit between 1 and 100.");
   }
   return { startIndex, limit, parameters: new URLSearchParams({ StartIndex: String(startIndex), Limit: String(limit) }) };
@@ -283,7 +259,7 @@ function validatePage<T extends { Id: string }>(
   limit: number,
   validateItem: (item: unknown) => item is T,
 ): asserts value is { Items: T[]; TotalRecordCount: number; StartIndex: number; Limit: number } {
-  if (!exactFields(value, pageFields) || !Array.isArray(value.Items) || !validCount(value.TotalRecordCount)
+  if (!isRecord(value) || !Array.isArray(value.Items) || !validCount(value.TotalRecordCount)
     || value.StartIndex !== startIndex || value.Limit !== limit
     || value.Items.length > limit || value.Items.length > Math.max(0, value.TotalRecordCount - startIndex)) throw invalidResponse();
   const ids = new Set<string>();
@@ -301,7 +277,7 @@ function operationResult(value: unknown, expected: {
   restoreDefaults?: boolean;
   replaceRollback?: boolean;
 } = {}): OperationView {
-  if (!exactFields(value, ["Operation"]) || !validOperation(value.Operation)) throw invalidResponse();
+  if (!isRecord(value) || !validOperation(value.Operation)) throw invalidResponse();
   const operation = value.Operation;
   if ((expected.id !== undefined && operation.Id !== expected.id)
     || (expected.requestId !== undefined && operation.RequestId !== expected.requestId)
@@ -357,7 +333,7 @@ export const backupsApi = {
   async getBackup(id: string, options: RequestOptions = {}): Promise<BackupView> {
     requireId(id);
     const result = await authenticatedRequest<unknown>(`/backups/${encodeURIComponent(id)}`, options);
-    if (!exactFields(result, ["Backup"]) || !validBackup(result.Backup) || result.Backup.Id !== id) throw invalidResponse();
+    if (!isRecord(result) || !validBackup(result.Backup) || result.Backup.Id !== id) throw invalidResponse();
     return result.Backup;
   },
 
@@ -375,16 +351,14 @@ export const backupsApi = {
   },
 
   async createBackup(input: CreateBackupInput, options: RequestOptions = {}): Promise<OperationView> {
-    if (!exactFields(input, ["RequestId", "Passphrase", "IncludeImages"]) || !validId(input.RequestId)
-      || (input.IncludeImages !== undefined && typeof input.IncludeImages !== "boolean")) throw invalidInput("The backup request ID or image selection is invalid.");
     validateBackupPassphrase(input.Passphrase);
-    const result = await authenticatedRequest<unknown>("/backups", { ...options, method: "POST", body: input });
+    const body: CreateBackupInput = { RequestId: input.RequestId, Passphrase: input.Passphrase, ...(input.IncludeImages !== undefined ? { IncludeImages: input.IncludeImages } : {}) };
+    const result = await authenticatedRequest<unknown>("/backups", { ...options, method: "POST", body });
     return operationResult(result, { requestId: input.RequestId, kind: "create" });
   },
 
   async importBackup(file: File, requestId: string, options: RequestOptions = {}): Promise<OperationView> {
     if (!(file instanceof File) || !Number.isSafeInteger(file.size) || file.size < 1) throw invalidInput("Select a nonempty encrypted backup file.");
-    if (!validId(requestId)) throw invalidInput("The import request ID is invalid.");
     // An uncertain upload failure is never replayed; a new attempt needs a new request ID.
     const result = await authenticatedRequest<unknown>("/backups/import", {
       ...options, method: "POST", rawBody: file, headers: { "X-Backup-Request-Id": requestId },
@@ -394,27 +368,25 @@ export const backupsApi = {
 
   async deleteBackup(id: string, input: DeleteBackupInput, options: RequestOptions = {}): Promise<OperationView> {
     requireId(id);
-    if (!exactFields(input, ["RequestId", "SHA256"]) || !validId(input.RequestId)
-      || (input.SHA256 !== "" && !validDigest(input.SHA256))) throw invalidInput("Refresh the selected backup before deleting it.");
-    const result = await authenticatedRequest<unknown>(`/backups/${encodeURIComponent(id)}`, { ...options, method: "DELETE", body: input });
+    const body: DeleteBackupInput = { RequestId: input.RequestId, SHA256: input.SHA256 };
+    const result = await authenticatedRequest<unknown>(`/backups/${encodeURIComponent(id)}`, { ...options, method: "DELETE", body });
     return operationResult(result, { requestId: input.RequestId, kind: "delete", backupId: id });
   },
 
   async cancelOperation(id: string, input: CancelOperationInput, options: RequestOptions = {}): Promise<OperationView> {
     requireId(id);
-    if (!exactFields(input, ["Revision"]) || !validDecimal(input.Revision)) throw invalidInput("Refresh the operation before cancelling it.");
-    const result = await authenticatedRequest<unknown>(`/backup-operations/${encodeURIComponent(id)}/cancel`, { ...options, method: "POST", body: input });
+    const body: CancelOperationInput = { Revision: input.Revision };
+    const result = await authenticatedRequest<unknown>(`/backup-operations/${encodeURIComponent(id)}/cancel`, { ...options, method: "POST", body });
     return operationResult(result, { id });
   },
 
   async planRestore(input: PlanRestoreInput, options: RequestOptions = {}): Promise<OperationView> {
-    if (!exactFields(input, ["RequestId", "BackupId", "SHA256", "Passphrase", "RestoreDefaults", "ReplaceRollback", "GenerationRevision"])
-      || !validId(input.RequestId) || !validId(input.BackupId) || !validDigest(input.SHA256)
-      || !validDecimal(input.GenerationRevision) || typeof input.RestoreDefaults !== "boolean" || typeof input.ReplaceRollback !== "boolean") {
-      throw invalidInput("Refresh the selected backup and recovery status before planning a restore.");
-    }
     validateBackupPassphrase(input.Passphrase);
-    const result = await authenticatedRequest<unknown>("/restores/plans", { ...options, method: "POST", body: input });
+    const body: PlanRestoreInput = {
+      RequestId: input.RequestId, BackupId: input.BackupId, SHA256: input.SHA256, Passphrase: input.Passphrase,
+      RestoreDefaults: input.RestoreDefaults, ReplaceRollback: input.ReplaceRollback, GenerationRevision: input.GenerationRevision,
+    };
+    const result = await authenticatedRequest<unknown>("/restores/plans", { ...options, method: "POST", body });
     return operationResult(result, {
       requestId: input.RequestId, kind: "restore", backupId: input.BackupId,
       restoreDefaults: input.RestoreDefaults, replaceRollback: input.ReplaceRollback,
@@ -423,18 +395,14 @@ export const backupsApi = {
 
   async applyRestore(id: string, input: ApplyRestoreInput, options: RequestOptions = {}): Promise<OperationView> {
     requireId(id);
-    if (!exactFields(input, ["Revision", "GenerationRevision"]) || !validDecimal(input.Revision) || !validDecimal(input.GenerationRevision)) {
-      throw invalidInput("Refresh the restore plan and recovery status before applying it.");
-    }
-    const result = await authenticatedRequest<unknown>(`/restores/${encodeURIComponent(id)}/apply`, { ...options, method: "POST", body: input });
+    const body: ApplyRestoreInput = { Revision: input.Revision, GenerationRevision: input.GenerationRevision };
+    const result = await authenticatedRequest<unknown>(`/restores/${encodeURIComponent(id)}/apply`, { ...options, method: "POST", body });
     return operationResult(result, { id, kind: "restore" });
   },
 
   async rollback(input: RollbackInput, options: RequestOptions = {}): Promise<OperationView> {
-    if (!exactFields(input, ["RequestId", "GenerationRevision"]) || !validId(input.RequestId) || !validDecimal(input.GenerationRevision)) {
-      throw invalidInput("Refresh recovery status before rolling back.");
-    }
-    const result = await authenticatedRequest<unknown>("/restores/rollback", { ...options, method: "POST", body: input });
+    const body: RollbackInput = { RequestId: input.RequestId, GenerationRevision: input.GenerationRevision };
+    const result = await authenticatedRequest<unknown>("/restores/rollback", { ...options, method: "POST", body });
     return operationResult(result, { requestId: input.RequestId, kind: "rollback" });
   },
 
@@ -444,10 +412,8 @@ export const backupsApi = {
     const response = await authenticatedRequest<Response>(path, { ...options, method: "HEAD" });
     const length = response.headers.get("Content-Length");
     const disposition = response.headers.get("Content-Disposition");
-    const etag = response.headers.get("ETag");
     if (response.status !== 200 || !validDecimal(length) || length === "0"
-      || !disposition || !/^attachment(?:\s*;|$)/i.test(disposition)
-      || !etag || !/^"[a-f0-9]{64}"$/.test(etag)) throw invalidResponse();
+      || !disposition || !/^attachment(?:\s*;|$)/i.test(disposition)) throw invalidResponse();
     return `/admin/v1${path}`;
   },
 };

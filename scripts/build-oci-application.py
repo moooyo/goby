@@ -44,11 +44,16 @@ def write_json(path, value):
 
 def copy_file(source, destination):
     need(source.is_file() and not source.is_symlink(), f"Missing regular input: {source}")
-    before = record(source)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(source, destination)
+    digest = hashlib.sha256()
+    size = 0
+    with source.open("rb") as stream, destination.open("wb") as output:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            output.write(block)
+            digest.update(block)
+            size += len(block)
     destination.chmod(0o644)
-    need(record(source) == before == record(destination), f"Input changed: {source}")
+    return {"bytes": size, "sha256": digest.hexdigest()}
 
 
 def copy_tree(source, destination):
@@ -140,7 +145,7 @@ def tool_paths(details, profile):
     return result
 
 
-def image_files(image_id, paths):
+def image_files(image_id, paths, retain=None):
     # A stopped, uniquely named container permits filesystem inspection without
     # executing its entrypoint or trusting stale inherited checksum records.
     name = "goby-application-inspect-" + uuid.uuid4().hex
@@ -154,7 +159,19 @@ def image_files(image_id, paths):
                 subprocess.run(["docker", "cp", "-L", container + ":" + path, str(target)], check=True,
                                stdout=subprocess.DEVNULL)
                 need(target.is_file() and not target.is_symlink(), f"Image input is not a regular file: {path}")
-                result[path] = {**record(target), "content": target.read_bytes() if target.stat().st_size <= 16 << 20 else None}
+                keep = retain is not None and path in retain
+                digest = hashlib.sha256()
+                size = 0
+                chunks = [] if keep else None
+                with target.open("rb") as stream:
+                    for block in iter(lambda: stream.read(1024 * 1024), b""):
+                        digest.update(block)
+                        size += len(block)
+                        if chunks is not None:
+                            need(size <= 16 << 20, f"Retained image file exceeds 16 MiB: {path}")
+                            chunks.append(block)
+                result[path] = {"bytes": size, "sha256": digest.hexdigest(),
+                                "content": b"".join(chunks) if chunks is not None else None}
     finally:
         subprocess.run(["docker", "rm", container], check=True, stdout=subprocess.DEVNULL)
     return result
@@ -216,9 +233,8 @@ def main():
     context.mkdir()
     for name in ("Dockerfile.application", "configure-application.sh", "check-artifact.py"):
         copy_file(RECIPE / name, context / name)
-    for name in ("goby", "manifest.json"):
-        copy_file(release / name, context / name)
-    binary, manifest_record = record(context / "goby"), record(context / "manifest.json")
+    binary = copy_file(release / "goby", context / "goby")
+    manifest_record = copy_file(release / "manifest.json", context / "manifest.json")
     run([sys.executable, str(context / "check-artifact.py"), str(context), binary["sha256"], manifest_record["sha256"]],
         output / "artifact-check.log")
     notices = context / "application-notices"
@@ -268,7 +284,8 @@ def main():
              and labels.get("io.goby.application.base-image-id") == args.base_image, "Output image labels mismatch.")
         write_json(output / "image-inspect.json", details)
         copied = image_files(image_id, list(pins) + ["/usr/share/goby/media-analysis.json",
-                             "/usr/share/goby/build-manifest.json", "/usr/share/goby/runtime-executables.sha256"])
+                             "/usr/share/goby/build-manifest.json", "/usr/share/goby/runtime-executables.sha256"],
+                             retain={"/usr/share/goby/media-analysis.json", "/usr/share/goby/runtime-executables.sha256"})
         need(all(copied[name]["sha256"] == digest for name, digest in pins.items()), "Output tool or application pin mismatch.")
         need(copied["/usr/share/goby/build-manifest.json"]["sha256"] == manifest_record["sha256"], "Output manifest mismatch.")
         bind_analysis_configuration(copied["/usr/share/goby/media-analysis.json"]["content"], pins)

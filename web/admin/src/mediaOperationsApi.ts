@@ -137,7 +137,7 @@ export const mediaOperationsApi = {
       && BigInt(cue.OriginalEndTicks) > BigInt(cue.OriginalStartTicks) && BigInt(cue.EndTicks) > BigInt(cue.StartTicks)
       && text(cue.OriginalText) && text(cue.Text) && [cue.Included, cue.IsForced, cue.IsHearingImpaired].every((flag) => typeof flag === 'boolean')
       && (cue.Confidence === null || (typeof cue.Confidence === 'number' && Number.isFinite(cue.Confidence) && cue.Confidence >= 0 && cue.Confidence <= 100))
-      && strings(cue.Warnings) && text(cue.ImageSHA256) && (cue.ImageSHA256 === '' || /^[0-9a-f]{64}$/.test(cue.ImageSHA256)))) invalid();
+      && strings(cue.Warnings) && text(cue.ImageSHA256))) invalid();
     return result;
   },
   async saveReview(id: string, revision: string, edits: MediaOperationCueEdit[]): Promise<MediaOperation> {

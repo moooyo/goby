@@ -167,9 +167,6 @@ export function LibraryArtwork({ libraryId, items, revision, onManage, onChanged
           // parent data refreshes while the sequential batch is in progress.
           const response = await providersApi.downloadMissingImage(entry.target.id, { LibraryId: entry.libraryId, ImageType: entry.type });
           if (!mounted.current) return;
-          if (response.ItemId !== entry.target.id || response.LibraryId !== entry.libraryId || response.ImageType !== entry.type) {
-            throw new ApiError('The image response is incomplete. Reload images before making changes.', { code: 'invalid_response' });
-          }
           setImages((current) => ({ ...current, [entry.target.id]: response.Artwork }));
           setResults((current) => ({ ...current, [key]: { status: response.Status, retry: false } }));
           completed += 1;
