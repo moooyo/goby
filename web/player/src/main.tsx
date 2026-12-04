@@ -1,6 +1,5 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
-import '@fontsource-variable/noto-sans-sc';
 import '@fontsource-variable/noto-serif-sc';
 import '@fontsource-variable/league-gothic';
 import '@fontsource/ibm-plex-mono/400.css';

@@ -17,8 +17,8 @@
   --accent-line: hsl(36 70% 64% / .55);
   --on-accent: #16130e;
   --gutter: clamp(16px,5vw,72px);
-  --serif: 'Noto Serif SC Variable','Noto Serif SC',serif;
-  --sans: 'Noto Sans SC Variable','Noto Sans SC',system-ui,-apple-system,'PingFang SC',sans-serif;
+  --serif: 'Noto Serif SC Variable','Noto Serif SC','Songti SC','STSong',serif;
+  --sans: 'PingFang SC','Hiragino Sans GB','Microsoft YaHei',system-ui,-apple-system,sans-serif;
   --display: 'League Gothic Variable','League Gothic',sans-serif;
   --mono: 'IBM Plex Mono',monospace;
   --rail-width: clamp(168px,14vw,250px);
@@ -64,20 +64,26 @@ img { display: block; max-width: 100%; }
 .mode-blur .background-scrim { opacity: 0; }
 .mode-blur .background-ambient { opacity: 1; }
 .mode-blur .background-glow { opacity: .4; }
-.mode-catalog .background-images { inset: -120px 0 -120px; overflow: hidden; transition: none; }
+.mode-catalog .background-images { inset: -120px 0 -120px; overflow: hidden; transition: none; will-change: transform; }
 .mode-catalog .background-layer { inset: -16px; filter: blur(4px); background-position: center 68%; }
 .mode-catalog .background-scrim,
 .mode-catalog .background-vignette,
 .mode-catalog .background-ambient,
 .mode-catalog .background-glow { opacity: 0; }
 .background-catalog-shade { position: absolute; inset: 0; background: linear-gradient(90deg,rgba(10,10,11,.58) 0,rgba(10,10,11,.14) 38%,rgba(10,10,11,0) 62%),linear-gradient(180deg,rgba(10,10,11,.38) 0,rgba(10,10,11,0) 20%,rgba(10,10,11,.18) 46%,rgba(10,10,11,.5) 100%); }
-.background-catalog-veil { position: absolute; inset: 0; background: rgba(10,10,11,.4); backdrop-filter: blur(18px) saturate(1.25); -webkit-backdrop-filter: blur(18px) saturate(1.25); -webkit-mask-image: linear-gradient(180deg,transparent 0,transparent 17%,#000 32%); mask-image: linear-gradient(180deg,transparent 0,transparent 17%,#000 32%); -webkit-mask-size: 100% 200%; mask-size: 100% 200%; -webkit-mask-repeat: no-repeat; mask-repeat: no-repeat; -webkit-mask-position: 0 0; mask-position: 0 0; }
+.background-catalog-veil,
+.background-catalog-veil-scroll { position: absolute; inset: 0; overflow: hidden; }
+.background-catalog-veil { -webkit-mask-image: linear-gradient(180deg,transparent 0,transparent 17%,#000 32%); mask-image: linear-gradient(180deg,transparent 0,transparent 17%,#000 32%); }
+.background-catalog-veil-scroll { opacity: 0; will-change: opacity; }
+.background-catalog-veil::after,
+.background-catalog-veil-scroll::after { content: ''; position: absolute; inset: 0; background: rgba(10,10,11,.46); }
+.background-catalog-veil-art { position: absolute; inset: -48px; background-size: cover; background-position: center 68%; filter: blur(18px) saturate(1.25); transform: scale(1.06) translateZ(0); }
 @supports (animation-timeline: scroll()) {
-  .mode-catalog .background-catalog-veil { animation: catalog-veil-rise linear both; animation-timeline: scroll(root); animation-range: 0 360px; }
+  .mode-catalog .background-catalog-veil-scroll { animation: catalog-veil-rise linear both; animation-timeline: scroll(root); animation-range: 0 360px; }
   .mode-catalog .background-images { animation: catalog-art-parallax linear both; animation-timeline: scroll(root); animation-range: 0 600px; }
 }
-@keyframes catalog-veil-rise { to { -webkit-mask-position: 0 100%; mask-position: 0 100%; } }
-@keyframes catalog-art-parallax { to { transform: translateY(-80px); } }
+@keyframes catalog-veil-rise { to { opacity: 1; } }
+@keyframes catalog-art-parallax { to { transform: translate3d(0, -80px, 0); } }
 body:has(.route-detail) .mode-blur .background-vignette { opacity: .3; }
 .background-focus { position: absolute; inset: 0; background: #08080a; opacity: var(--focus-dim); transition: opacity .3s linear; }
 .background-rail-gradient { position: absolute; bottom: 0; left: 0; right: 0; height: 64%; background: linear-gradient(0deg,rgba(8,8,9,.9),rgba(8,8,9,.5) 34%,transparent); transition: opacity .6s; }
@@ -127,9 +133,9 @@ body:has(.catalog-page--series) .top-scrim { opacity: 0; }
 .rating svg { color: var(--accent); }
 .spec-badge { border: 1px solid rgba(243,242,240,.45); border-radius: 5px; font-size: 12px; line-height: 18px; padding: 0 5px; font-weight: 700; }
 .stage-deck { height: 100dvh; position: relative; overflow: hidden; }
-.deck-panel { position: absolute; inset: 0; visibility: hidden; opacity: 0; transform: scale(.94); pointer-events: none; transition: opacity .45s ease-in,transform 1s cubic-bezier(.45,0,.25,1),visibility 0s .5s; }
+.deck-panel { position: absolute; inset: 0; visibility: hidden; opacity: 0; transform: scale(.94); pointer-events: none; transition: opacity .32s ease-in,transform .6s cubic-bezier(.45,0,.25,1),visibility 0s .35s; }
 .deck-panel.passed { transform: scale(1.06); }
-.deck-panel[data-active="true"] { visibility: visible; opacity: 1; transform: none; pointer-events: auto; transition: opacity .7s ease .18s,transform 1.3s cubic-bezier(.16,1,.3,1) .05s,visibility 0s; }
+.deck-panel[data-active="true"] { visibility: visible; opacity: 1; transform: none; pointer-events: auto; transition: opacity .45s ease .08s,transform .75s cubic-bezier(.16,1,.3,1) .02s,visibility 0s; }
 .deck-panel:focus { outline: none; }
 .stage-page { position: relative; height: 100%; min-height: 0; padding: clamp(96px,13vh,128px) var(--gutter) clamp(72px,12vh,128px); }
 .stage-scroll { overflow-y: auto; overscroll-behavior: contain; }
@@ -225,7 +231,7 @@ body:has(.catalog-page--series) .top-scrim { opacity: 0; }
 .es-glow { position: fixed; inset: 0; z-index: 0; pointer-events: none; background: radial-gradient(46% 40% at 50% 47%, hsl(36 70% 64% / .09), transparent 70%); }
 .es-page { position: relative; z-index: 2; min-height: 100dvh; justify-content: center; padding: 0 24px; }
 .poster-grid { display: grid; grid-template-columns: repeat(auto-fill,minmax(clamp(118px,13vw,184px),1fr)); gap: 26px 20px; }
-.poster-card { --accent: #e3b46a; display: flex; flex-direction: column; width: 100%; padding: 0; border: 0; background: none; min-width: 0; text-align: left; }
+.poster-card { --accent: #e3b46a; display: flex; flex-direction: column; width: 100%; padding: 0; border: 0; background: none; min-width: 0; text-align: left; contain: layout style; }
 .poster-art { position: relative; width: 100%; aspect-ratio: 2/3; display: block; border-radius: 14px; overflow: hidden; background: #18181a; box-shadow: 0 10px 30px rgba(0,0,0,.35); transition: transform .3s,box-shadow .3s; }
 .poster-art img,.poster-art .image-placeholder { width: 100%; height: 100%; object-fit: cover; }
 .poster-card:hover .poster-art { transform: translateY(-4px); box-shadow: 0 12px 30px #0006; }

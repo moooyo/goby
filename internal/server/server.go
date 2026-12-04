@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -104,7 +105,11 @@ func New(ctx context.Context, cfg config.Config, db *pgxpool.Pool, users *identi
 	if err != nil {
 		return nil, err
 	}
-	app := &Server{cfg: cfg, db: db, identity: users, log: logger, version: version, serverID: id, limiter: newLoginLimiter(), images: newImageCache(), streamSlots: make(chan struct{}, 64), subtitleSlots: make(chan struct{}, 4), sockets: newSocketRuntime()}
+	var imageDisk *imageDiskCache
+	if cfg.Transcoding.CacheDirectory != "" {
+		imageDisk = newImageDiskCache(filepath.Join(filepath.Dir(cfg.Transcoding.CacheDirectory), "images"))
+	}
+	app := &Server{cfg: cfg, db: db, identity: users, log: logger, version: version, serverID: id, limiter: newLoginLimiter(), images: newImageCacheWithDisk(imageDisk), streamSlots: make(chan struct{}, 64), subtitleSlots: make(chan struct{}, 4), sockets: newSocketRuntime()}
 	app.updates, err = updates.New(updates.Options{CurrentVersion: version, FeedURL: cfg.Updates.FeedURL})
 	if err != nil {
 		return nil, fmt.Errorf("configure update source: %w", err)

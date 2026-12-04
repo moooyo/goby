@@ -95,7 +95,7 @@ test('sends quality filters to the server and uses the filtered server total', a
   const clearedFilters = page.waitForRequest(request => {
     const url = new URL(request.url());
     return url.pathname === '/emby/Users/fixture-viewer/Items' && url.searchParams.get('IncludeItemTypes') === 'Movie'
-      && url.searchParams.get('Limit') === '12' && !url.searchParams.has('Is4K') && !url.searchParams.has('ExtendedVideoTypes');
+      && url.searchParams.get('Limit') === '36' && !url.searchParams.has('Is4K') && !url.searchParams.has('ExtendedVideoTypes');
   });
   await filters.getByRole('button', { name: '清除筛选', exact: true }).click();
   await clearedFilters;

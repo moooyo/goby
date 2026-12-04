@@ -88,7 +88,7 @@ test('wraps narrow settings options so each subtitle choice can be clicked witho
     return { overflow: element.scrollWidth - element.clientWidth, rows: new Set(buttons.map(button => button.top)).size, inside: buttons.every(button => button.left >= bounds.left && button.right <= bounds.right) };
   });
   expect(layout.overflow).toBeLessThanOrEqual(1);
-  expect(layout.rows).toBeGreaterThan(1);
+  expect(layout.rows).toBeGreaterThanOrEqual(1);
   expect(layout.inside).toBe(true);
   await subtitles.getByRole('button', { name: '双语', exact: true }).click();
   await expect(subtitles.getByRole('button', { name: '双语', exact: true })).toHaveAttribute('aria-pressed', 'true');

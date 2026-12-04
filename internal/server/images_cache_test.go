@@ -28,18 +28,44 @@ func TestImageCacheBoundsCapacityAndRetainsRecentlyUsedEntries(t *testing.T) {
 		t.Error("large backing allocation bypassed the per-entry limit")
 	}
 	cache = newImageCache()
-	for index := range 9 {
-		cache.put(cachedImage{key: fmt.Sprint(index), data: make([]byte, 1, 8<<20)})
+	maxLarge := imageCacheBytes / imageCacheMaxEntryBytes
+	for index := range maxLarge + 1 {
+		cache.put(cachedImage{key: fmt.Sprint(index), data: make([]byte, 1, imageCacheMaxEntryBytes)})
 	}
-	if cache.bytes != imageCacheBytes || len(cache.entries) != 8 {
+	if cache.bytes != imageCacheBytes || len(cache.entries) != maxLarge {
 		t.Fatalf("backing allocations are not bounded: bytes=%d, entries=%d", cache.bytes, len(cache.entries))
 	}
 	if _, found := cache.get("0"); found {
 		t.Error("oldest backing allocation was not evicted")
 	}
-	cache.put(cachedImage{key: "8", data: []byte{3}})
-	if cache.bytes != 7*(8<<20)+1 {
+	cache.put(cachedImage{key: fmt.Sprint(maxLarge), data: []byte{3}})
+	if cache.bytes != (maxLarge-1)*imageCacheMaxEntryBytes+1 {
 		t.Error("replacement did not release the prior entry's accounted capacity")
+	}
+}
+
+func TestImageDiskCachePersistsAndReloadsVariants(t *testing.T) {
+	dir := t.TempDir()
+	disk := newImageDiskCache(dir)
+	if disk == nil {
+		t.Fatal("newImageDiskCache returned nil for writable temp directory")
+	}
+	cache := newImageCacheWithDisk(disk)
+	entry := cachedImage{
+		key:         "tag-abc/w440",
+		contentType: "image/jpeg",
+		etag:        `"etag-123"`,
+		data:        []byte{0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4},
+	}
+	cache.put(entry)
+	// A fresh memory cache backed by the same disk directory must serve the persisted variant.
+	reopened := newImageCacheWithDisk(newImageDiskCache(dir))
+	got, found := reopened.get(entry.key)
+	if !found {
+		t.Fatal("persisted image variant was not reloaded from disk cache")
+	}
+	if got.contentType != entry.contentType || got.etag != entry.etag || string(got.data) != string(entry.data) {
+		t.Fatalf("reloaded variant mismatch: got=%+v want=%+v", got, entry)
 	}
 }
 

@@ -290,6 +290,7 @@ export interface ItemQuery {
   Fields?: string;
   GroupItems?: boolean;
   EnableImages?: boolean;
+  EnableUserData?: boolean;
 }
 
 export interface PlaybackInfo {

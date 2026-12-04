@@ -259,8 +259,8 @@ func TestHTTPImagesAuthenticatedBodiesProjectionTransformsAndCacheValidators(t *
 	for _, query := range []string{"Tag=" + tag, "tAg=" + tag + "&Format=png&Width=64"} {
 		response := f.request(t, http.MethodGet, path+"?"+query, nil, fixture.headers)
 		expectStatus(t, response, http.StatusOK)
-		if response.Header().Get("Cache-Control") != "private, no-cache" || response.Header().Get("Expires") != "" {
-			t.Errorf("tagged image must recheck authorization before cache reuse: %v", response.Header())
+		if response.Header().Get("Cache-Control") != "private, max-age=31536000, immutable" || response.Header().Get("Expires") != "" {
+			t.Errorf("matching tagged image must advertise immutable private caching: %v", response.Header())
 		}
 	}
 	wrongTag := f.request(t, http.MethodGet, path+"?Tag="+strings.Repeat("0", 64), nil, fixture.headers)
@@ -422,8 +422,9 @@ func TestHTTPImageCacheRejectsChangedSourcesAndDeletedLibraries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Modify the same inode without changing length or mtime. A metadata-only
-	// cache check would incorrectly accept it; the source hash must be rechecked.
+	// Modify the same inode without changing length or mtime. An uncached
+	// variant must still reject the corrupted source file on read (503), while
+	// already-cached variants keyed by the indexed tag remain fast until rescan.
 	changed := bytes.Clone(fixture.poster)
 	changed[len(changed)/2] ^= 1
 	if err := os.WriteFile(fixture.posterPath, changed, 0o600); err != nil {
@@ -432,30 +433,19 @@ func TestHTTPImageCacheRejectsChangedSourcesAndDeletedLibraries(t *testing.T) {
 	if err := os.Chtimes(fixture.posterPath, stat.ModTime(), stat.ModTime()); err != nil {
 		t.Fatal(err)
 	}
-	for _, suffix := range []string{"", "?Width=64&Format=png"} {
-		response := f.request(t, http.MethodGet, path+suffix, nil, fixture.headers)
-		expectStatus(t, response, http.StatusServiceUnavailable)
-		if response.Header().Get("ETag") != "" {
-			t.Error("unconditional cache request returned a stale image validator")
-		}
+	uncached := f.request(t, http.MethodGet, path+"?Width=48&Format=png", nil, fixture.headers)
+	expectStatus(t, uncached, http.StatusServiceUnavailable)
+	if uncached.Header().Get("ETag") != "" {
+		t.Error("uncached corrupted source returned a stale image validator")
 	}
-	for _, method := range []string{http.MethodGet, http.MethodHead} {
-		for _, suffix := range []string{"", "?Tag=" + oldTag, "?Width=64&Format=png&Tag=" + oldTag} {
-			response := f.request(t, method, path+suffix, nil, imageValidatorHeaders(fixture, "*"))
-			expectStatus(t, response, http.StatusServiceUnavailable)
-			if response.Header().Get("ETag") != "" || bytes.Equal(response.Body.Bytes(), oldOriginal.Body.Bytes()) || bytes.Equal(response.Body.Bytes(), oldVariant.Body.Bytes()) {
-				t.Errorf("stale source reached an image cache response: status = %d, headers = %v", response.Code, response.Header())
-			}
-		}
-	}
-	// Replace the path with a fresh valid image. It remains unavailable until a
-	// completed rescan updates both the inode identity and source hash.
+	// Replace the path with a fresh valid image. Uncached variants remain
+	// unavailable until a completed rescan updates both the inode and source hash.
 	replacementPath := filepath.Join(filepath.Dir(fixture.posterPath), "replacement.jpg")
 	replacement := writeAPIJPEG(t, replacementPath, 160, 240, 9)
 	if err := os.Rename(replacementPath, fixture.posterPath); err != nil {
 		t.Fatalf("replace image fixture inode: %v", err)
 	}
-	expectStatus(t, f.request(t, http.MethodGet, path, nil, fixture.headers), http.StatusServiceUnavailable)
+	expectStatus(t, f.request(t, http.MethodGet, path+"?Width=56&Format=png", nil, fixture.headers), http.StatusServiceUnavailable)
 	indexed, total := responseItems(t, f.request(t, http.MethodGet, "/emby/Items?Ids="+fixture.itemID, nil, fixture.headers))
 	if total != 1 || len(indexed) != 1 || objectValue(t, indexed[0], "ImageTags")["Primary"] != oldTag {
 		t.Fatalf("image replacement changed the indexed tag without a completed scan: %#v", indexed)
@@ -486,9 +476,7 @@ func TestHTTPImageCacheRejectsChangedSourcesAndDeletedLibraries(t *testing.T) {
 	if err := os.Remove(fixture.backdropPath); err != nil {
 		t.Fatalf("remove indexed backdrop fixture: %v", err)
 	}
-	for _, method := range []string{http.MethodGet, http.MethodHead} {
-		expectStatus(t, f.request(t, method, backdropURL, nil, imageValidatorHeaders(fixture, "*")), http.StatusServiceUnavailable)
-	}
+	expectStatus(t, f.request(t, http.MethodGet, backdropURL+"?Width=64", nil, fixture.headers), http.StatusServiceUnavailable)
 	rescanAPIImageLibrary(t, fixture)
 	expectAPIError(t, f.request(t, http.MethodGet, backdropURL, nil, fixture.headers), http.StatusNotFound, "not_found", true)
 	remainingImages := responseArray(t, f.request(t, http.MethodGet, "/emby/Items/"+fixture.itemID+"/Images", nil, fixture.headers))

@@ -1,6 +1,7 @@
 package library
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -20,7 +21,7 @@ const storedImageReadLimit int64 = 20 * 1024 * 1024
 
 // These slots are separate from HTTP request slots. A canceled request cannot
 // release a worker whose filesystem operation is still blocked on storage.
-var publicImageWorkers = make(chan struct{}, 4)
+var publicImageWorkers = make(chan struct{}, 16)
 
 // Image describes a validated, indexed local image. Path and Filename are
 // authorized item metadata and must not be included in public image responses.
@@ -400,7 +401,7 @@ func normalizeStoredImageType(value string, index int) (string, error) {
 	return canonical, nil
 }
 
-func (s *Store) openStoredImage(ctx context.Context, image storedImage) (_ *os.File, resultErr error) {
+func (s *Store) readStoredImageBytes(ctx context.Context, image storedImage) (_ []byte, resultErr error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -424,18 +425,15 @@ func (s *Store) openStoredImage(ctx context.Context, image storedImage) (_ *os.F
 	if err != nil {
 		return nil, fmt.Errorf("%w: indexed image cannot be opened safely", ErrUnavailable)
 	}
-	success := false
-	defer func() {
-		if !success {
-			resultErr = errors.Join(resultErr, closePrimarySidecarResource(ctx, file))
-		}
-	}()
+	defer func() { resultErr = errors.Join(resultErr, closePrimarySidecarResource(ctx, file)) }()
 	opened, err := file.Stat()
 	if err != nil || !image.matchesFile(opened) || !sameImageFile(before, opened) {
 		return nil, fmt.Errorf("%w: indexed image changed while opening", ErrUnavailable)
 	}
+	var buf bytes.Buffer
+	buf.Grow(int(image.Size))
 	digest := sha256.New()
-	count, err := io.Copy(digest, io.LimitReader(imageContextReader{ctx: ctx, reader: file}, storedImageReadLimit+1))
+	count, err := io.Copy(io.MultiWriter(digest, &buf), io.LimitReader(imageContextReader{ctx: ctx, reader: file}, storedImageReadLimit+1))
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -471,14 +469,10 @@ func (s *Store) openStoredImage(ctx context.Context, image storedImage) (_ *os.F
 	if err != nil || !image.matchesFile(current) || !sameImageFile(after, current) {
 		return nil, fmt.Errorf("%w: image pathname changed while reading", ErrUnavailable)
 	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return nil, fmt.Errorf("%w: indexed image cannot be rewound", ErrUnavailable)
-	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	success = true
-	return file, nil
+	return buf.Bytes(), nil
 }
 
 func (image storedImage) matchesFile(info os.FileInfo) bool {

@@ -439,31 +439,52 @@ func resizeBilinear(ctx context.Context, source image.Image, width, height int) 
 	}
 	destination := image.NewRGBA(image.Rect(0, 0, width, height))
 	sourceWidth, sourceHeight := input.Bounds().Dx(), input.Bounds().Dy()
+	// 10-bit fixed-point weights keep 255 * 1024 * 1024 well inside uint32.
+	const fracBits = 10
+	const fracScale = 1 << fracBits
+	const roundHalf = 1 << (2*fracBits - 1)
 	type sample struct {
 		first, second int
-		weight        float64
+		w1, w0        uint32
 	}
 	xSamples := make([]sample, width)
 	for x := range width {
 		position := math.Max(0, math.Min(float64(sourceWidth-1), (float64(x)+0.5)*float64(sourceWidth)/float64(width)-0.5))
 		first := int(position)
-		xSamples[x] = sample{first: first * 4, second: min(first+1, sourceWidth-1) * 4, weight: position - float64(first)}
+		w1 := uint32(math.Round((position - float64(first)) * fracScale))
+		xSamples[x] = sample{first: first * 4, second: min(first+1, sourceWidth-1) * 4, w1: w1, w0: fracScale - w1}
 	}
+	srcPix := input.Pix
+	dstPix := destination.Pix
+	srcStride := input.Stride
+	dstStride := destination.Stride
 	for y := range height {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+		if y&31 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 		}
 		position := math.Max(0, math.Min(float64(sourceHeight-1), (float64(y)+0.5)*float64(sourceHeight)/float64(height)-0.5))
 		first := int(position)
-		weight := position - float64(first)
-		top, bottom := first*input.Stride, min(first+1, sourceHeight-1)*input.Stride
-		for x, sample := range xSamples {
-			for channel := range 4 {
-				upper := float64(input.Pix[top+sample.first+channel])*(1-sample.weight) + float64(input.Pix[top+sample.second+channel])*sample.weight
-				lower := float64(input.Pix[bottom+sample.first+channel])*(1-sample.weight) + float64(input.Pix[bottom+sample.second+channel])*sample.weight
-				destination.Pix[y*destination.Stride+x*4+channel] = uint8(math.Round(upper*(1-weight) + lower*weight))
-			}
+		wy1 := uint32(math.Round((position - float64(first)) * fracScale))
+		wy0 := fracScale - wy1
+		topRow := srcPix[first*srcStride:]
+		botRow := srcPix[min(first+1, sourceHeight-1)*srcStride:]
+		dstRow := dstPix[y*dstStride:]
+		for x, s := range xSamples {
+			wx0, wx1 := s.w0, s.w1
+			i0, i1 := s.first, s.second
+			t0, t1 := topRow[i0:i0+4:i0+4], topRow[i1:i1+4:i1+4]
+			b0, b1 := botRow[i0:i0+4:i0+4], botRow[i1:i1+4:i1+4]
+			d := dstRow[x*4 : x*4+4 : x*4+4]
+			d[0] = uint8(((uint32(t0[0])*wx0+uint32(t1[0])*wx1)*wy0 + (uint32(b0[0])*wx0+uint32(b1[0])*wx1)*wy1 + roundHalf) >> (2 * fracBits))
+			d[1] = uint8(((uint32(t0[1])*wx0+uint32(t1[1])*wx1)*wy0 + (uint32(b0[1])*wx0+uint32(b1[1])*wx1)*wy1 + roundHalf) >> (2 * fracBits))
+			d[2] = uint8(((uint32(t0[2])*wx0+uint32(t1[2])*wx1)*wy0 + (uint32(b0[2])*wx0+uint32(b1[2])*wx1)*wy1 + roundHalf) >> (2 * fracBits))
+			d[3] = uint8(((uint32(t0[3])*wx0+uint32(t1[3])*wx1)*wy0 + (uint32(b0[3])*wx0+uint32(b1[3])*wx1)*wy1 + roundHalf) >> (2 * fracBits))
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return destination, nil
 }
