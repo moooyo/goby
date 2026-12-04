@@ -643,9 +643,15 @@ func (m *Manager) reconcilePassWithProgress(ctx context.Context, shutdown, owner
 		if err != nil {
 			return false, completedRun, err
 		}
-		run, err = m.store.RefreshRun(ctx, run.ID)
-		if err != nil {
-			return false, completedRun, err
+		_, scanTask := library.TaskScanOptions(run.TaskKey)
+		// Non-scan execution tasks atomically call refreshLockedRun on every child
+		// progress, completion, yield, or stop transition, so rescanning all
+		// children on every coordinator tick is unnecessary.
+		if scanTask {
+			run, err = m.store.RefreshRun(ctx, run.ID)
+			if err != nil {
+				return false, completedRun, err
+			}
 		}
 		if !shutdown {
 			run, err = m.enforceRuntime(ctx, run)
@@ -692,7 +698,7 @@ func (m *Manager) reconcilePassWithProgress(ctx context.Context, shutdown, owner
 					break
 				}
 			}
-			if _, scanTask := library.TaskScanOptions(run.TaskKey); !scanTask {
+			if !scanTask {
 				var disposition executionDisposition
 				disposition, err = m.reconcileExecution(ctx, run, child, shutdown)
 				queueFull = disposition == executionQueueFull
@@ -728,7 +734,12 @@ func (m *Manager) reconcilePassWithProgress(ctx context.Context, shutdown, owner
 		if int64(m.childOffsets[run.ID]) >= children.TotalRecordCount {
 			m.childOffsets[run.ID] = 0
 		}
-		refreshed, err := m.store.RefreshRun(ctx, run.ID)
+		var refreshed Run
+		if scanTask {
+			refreshed, err = m.store.RefreshRun(ctx, run.ID)
+		} else {
+			refreshed, err = m.store.GetRun(ctx, run.ID)
+		}
 		if err != nil {
 			return false, completedRun, err
 		}

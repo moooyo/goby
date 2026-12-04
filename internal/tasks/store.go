@@ -333,22 +333,24 @@ func (s *Store) listChildren(ctx context.Context, runID string, page Page, activ
 	var raw []byte
 	// Split activeOnly into two static queries so PostgreSQL's generic prepared
 	// statement plan keeps using task_run_children_dispatch_idx instead of
-	// scanning every historical/completed child of the run.
+	// scanning every historical/completed child of the run. Dispatch paging uses
+	// LIMIT + 1 rather than a full count(*) over every waiting child.
 	query := `SELECT EXISTS(SELECT 1 FROM task_runs WHERE id = $1),
         (SELECT count(*) FROM task_run_children WHERE run_id = $1),
         COALESCE((SELECT jsonb_agg(to_jsonb(p) ORDER BY p.ordinal, p.id)
             FROM (SELECT * FROM task_run_children WHERE run_id = $1
                 ORDER BY ordinal, id LIMIT $2 OFFSET $3) p), '[]'::jsonb)`
+	limitArg := page.Limit
 	if activeOnly {
+		limitArg = page.Limit + 1
 		query = `SELECT EXISTS(SELECT 1 FROM task_runs WHERE id = $1),
-        (SELECT count(*) FROM task_run_children WHERE run_id = $1
-            AND state IN ('waiting','queued','running') AND (seek_not_before IS NULL OR seek_not_before<=statement_timestamp())),
+        0::bigint,
         COALESCE((SELECT jsonb_agg(to_jsonb(p) ORDER BY p.ordinal, p.id)
             FROM (SELECT * FROM task_run_children WHERE run_id = $1
                 AND state IN ('waiting','queued','running') AND (seek_not_before IS NULL OR seek_not_before<=statement_timestamp())
                 ORDER BY ordinal, id LIMIT $2 OFFSET $3) p), '[]'::jsonb)`
 	}
-	err = s.pool.QueryRow(ctx, query, runID, page.Limit, page.StartIndex).
+	err = s.pool.QueryRow(ctx, query, runID, limitArg, page.StartIndex).
 		Scan(&exists, &result.TotalRecordCount, &raw)
 	if err != nil {
 		return ChildPage{}, fmt.Errorf("list task children: %w", err)
@@ -358,6 +360,14 @@ func (s *Store) listChildren(ctx context.Context, runID string, page Page, activ
 	}
 	if err := json.Unmarshal(raw, &result.Items); err != nil {
 		return ChildPage{}, fmt.Errorf("decode task children: %w", err)
+	}
+	if activeOnly {
+		if len(result.Items) > page.Limit {
+			result.Items = result.Items[:page.Limit]
+			result.TotalRecordCount = int64(page.StartIndex + page.Limit + 1)
+		} else {
+			result.TotalRecordCount = int64(page.StartIndex + len(result.Items))
+		}
 	}
 	for index := range result.Items {
 		normalizeChild(&result.Items[index])

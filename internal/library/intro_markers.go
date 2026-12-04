@@ -51,9 +51,14 @@ var ErrIntroRevisionConflict = errors.New("intro revision conflict")
 // This is an invalidation stamp, not a credential or a content hash. Include
 // root binding, indexed file identity and complete probe facts so a rebind,
 // replacement, edit or reprobe cannot inherit an old administrator interval.
-const introSourceRevisionSQL = `('intro-source-v1-' || md5(jsonb_build_array(i.root_id,
+// Reuse the cached media_operation_source_revision digest whenever its recorded
+// root binding still matches so callers avoid detoasting and hashing i.media.
+const introSourceRevisionSQL = `(CASE WHEN i.media_operation_source_revision IS NOT NULL
+	AND i.media_operation_source_binding_revision IS NOT DISTINCT FROM (SELECT ir.binding_revision FROM library_roots ir WHERE ir.id=i.root_id)
+	THEN 'intro-source-v1-' || substring(i.media_operation_source_revision FROM 27)
+	ELSE ('intro-source-v1-' || md5(jsonb_build_array(i.root_id,
 	i.relative_path, i.file_identity, i.file_size, extract(epoch FROM i.modified_at), i.media,
-	(SELECT ir.binding_revision FROM library_roots ir WHERE ir.id=i.root_id))::text))`
+	(SELECT ir.binding_revision FROM library_roots ir WHERE ir.id=i.root_id))::text)) END)`
 
 const itemIntroColumn = `CASE WHEN i.type IN ('Movie','Episode') AND NOT i.is_folder THEN (
 	SELECT jsonb_build_object('StartTicks', intro.start_ticks, 'EndTicks', intro.end_ticks,
