@@ -47,6 +47,36 @@ type TemporaryLease struct {
 	builder    *Builder
 	state      *temporaryState
 	retirement *closeResult
+	digest     hash.Hash
+	readBytes  int64
+	verified   bool
+}
+
+func (lease *TemporaryLease) Read(p []byte) (int, error) {
+	if lease == nil || lease.ownedFile == nil {
+		return 0, ErrInvalidInput
+	}
+	n, err := lease.ownedFile.Read(p)
+	if n > 0 {
+		lease.readBytes += int64(n)
+		if lease.readBytes > lease.Artifact.Size {
+			return 0, ErrUnsafe
+		}
+		_, _ = lease.digest.Write(p[:n])
+	}
+	if err == io.EOF && !lease.verified {
+		if lease.readBytes != lease.Artifact.Size || hex.EncodeToString(lease.digest.Sum(nil)) != lease.Artifact.SHA256 {
+			return n, ErrUnsafe
+		}
+		lease.verified = true
+	}
+	return n, err
+}
+
+// WriteTo shadows the embedded *os.File.WriteTo so io.Copy routes through Read
+// and performs streaming SHA-256 verification.
+func (lease *TemporaryLease) WriteTo(w io.Writer) (int64, error) {
+	return io.Copy(w, struct{ io.Reader }{lease})
 }
 
 func (lease *TemporaryLease) Close() error {
@@ -350,24 +380,13 @@ func (b *Builder) OpenTemporary(ctx context.Context, name string) (*TemporaryLea
 	if err != nil {
 		return nil, err
 	}
-	digest := sha256.New()
-	count, err := copyWithContext(ctx, digest, io.LimitReader(file, state.artifact.Size+1))
-	if err != nil {
-		return nil, err
-	}
-	if count != state.artifact.Size || hex.EncodeToString(digest.Sum(nil)) != state.artifact.SHA256 {
-		return nil, ErrUnsafe
-	}
 	info, err := file.Stat()
 	if err != nil {
 		return nil, err
 	}
 	identity, err := fileIdentity(info)
-	if err != nil || identity != state.artifact.Identity {
+	if err != nil || info.Size() != state.artifact.Size || identity != state.artifact.Identity {
 		return nil, ErrUnsafe
-	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return nil, err
 	}
 	if err := b.ctx.Err(); err != nil {
 		return nil, err
@@ -379,7 +398,7 @@ func (b *Builder) OpenTemporary(ctx context.Context, name string) (*TemporaryLea
 		return nil, err
 	}
 	delivered = true
-	return &TemporaryLease{File: file, ownedFile: file, Artifact: state.artifact, builder: b, state: state, retirement: &closeResult{}}, nil
+	return &TemporaryLease{File: file, ownedFile: file, Artifact: state.artifact, builder: b, state: state, retirement: &closeResult{}, digest: sha256.New()}, nil
 }
 
 func (b *Builder) DeleteTemporary(ctx context.Context, name string) error {

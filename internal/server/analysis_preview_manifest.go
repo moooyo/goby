@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"strconv"
 	"unicode"
 	"unicode/utf8"
@@ -35,7 +34,7 @@ func (r *mediaAnalysisRuntime) acquirePreviewManifest(ctx context.Context, refer
 		return nil, err
 	}
 	first := references[0]
-	lease, err := r.cache.Acquire(ctx, first.CacheKey, first.Seal, "manifest.json")
+	lease, raw, err := r.cache.AcquireBytes(ctx, first.CacheKey, first.Seal, "manifest.json", analysisPreviewManifestLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -46,18 +45,9 @@ func (r *mediaAnalysisRuntime) acquirePreviewManifest(ctx context.Context, refer
 		}
 	}()
 	if lease.File == nil || lease.Seal != first.Seal || lease.Artifact.Name != "manifest.json" ||
-		lease.Artifact.Size < 1 || lease.Artifact.Size > analysisPreviewManifestLimit || !analysisPreviewHash(lease.Artifact.SHA256) {
+		lease.Artifact.Size < 1 || lease.Artifact.Size > analysisPreviewManifestLimit || !analysisPreviewHash(lease.Artifact.SHA256) ||
+		int64(len(raw)) != lease.Artifact.Size {
 		return nil, invalidPreviewManifest("invalid manifest artifact")
-	}
-	// SectionReader leaves the independently owned descriptor at its original
-	// offset. A bounded extra byte also rejects a changed file length.
-	raw, err := io.ReadAll(io.NewSectionReader(lease.File, 0, lease.Artifact.Size+1))
-	if err != nil {
-		return nil, errors.Join(analysiscache.ErrUnsafe, err)
-	}
-	digest := sha256.Sum256(raw)
-	if int64(len(raw)) != lease.Artifact.Size || hex.EncodeToString(digest[:]) != lease.Artifact.SHA256 {
-		return nil, invalidPreviewManifest("manifest bytes changed after acquisition")
 	}
 	if err := validatePreviewManifestWithValidatedRefs(raw, references, work); err != nil {
 		return nil, err
