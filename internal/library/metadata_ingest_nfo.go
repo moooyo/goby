@@ -139,6 +139,67 @@ func (proof nfoIngestProof) verifyAt(ctx context.Context, dir nfoProofDirectory)
 	return ctx.Err()
 }
 
+// verifyMetadataIngestNFOProof proves root identity, target directory & file
+// identity, and the observed NFO sidecar proof in a single lease.Open() +
+// openRegisteredRoot() cycle instead of three separate open/close cycles.
+func verifyMetadataIngestNFOProof(ctx context.Context, lease *libraryRootLease, opened *os.Root, target metadataIngestTarget,
+	directoryPath, path string, expected os.FileInfo, proof nfoIngestProof) (resultErr error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	root, err := lease.Open()
+	if err != nil {
+		return err
+	}
+	defer func() { resultErr = errors.Join(resultErr, closeDirectoryPrimaryRoot(ctx, root)) }()
+	if !sameMediaSourceDirectory(opened, root) {
+		return errMetadataIngestChanged
+	}
+	dir, err := openRegisteredRoot(root, directoryPath)
+	if err != nil {
+		return errors.Join(errMetadataIngestChanged, err)
+	}
+	defer func() { resultErr = errors.Join(resultErr, closeDirectoryPrimaryRoot(ctx, dir)) }()
+	return verifyMetadataIngestNFOProofAt(ctx, root, dir, target, directoryPath, path, expected, proof)
+}
+
+func verifyMetadataIngestNFOProofAt(ctx context.Context, root, dir *os.Root, target metadataIngestTarget,
+	directoryPath, path string, expected os.FileInfo, proof nfoIngestProof) error {
+	current, err := dir.Stat(".")
+	if err != nil || !sameSubtitleDirectoryInfo(expected, current) {
+		return errors.Join(errMetadataIngestChanged, err)
+	}
+	if !target.folder {
+		file, err := dir.Lstat(filepath.Base(path))
+		if err != nil || !target.matchesFile(file) {
+			return errors.Join(errMetadataIngestChanged, err)
+		}
+	}
+	if err := proof.verifyAt(ctx, dir); err != nil {
+		return err
+	}
+	if proof.recoveryDirectory != nil {
+		rec, err := root.Lstat(directoryPath)
+		if err != nil {
+			return errors.Join(errMetadataIngestChanged, err, ctx.Err())
+		}
+		if err := proof.verifyRecoveryDirectory(rec); err != nil {
+			return errors.Join(errMetadataIngestChanged, err)
+		}
+	}
+	if !target.folder {
+		file, err := dir.Lstat(filepath.Base(path))
+		if err != nil || !target.matchesFile(file) {
+			return errors.Join(errMetadataIngestChanged, err)
+		}
+	}
+	after, err := dir.Stat(".")
+	if err != nil || !sameSubtitleDirectoryInfo(expected, after) {
+		return errors.Join(errMetadataIngestChanged, err)
+	}
+	return ctx.Err()
+}
+
 func (s *Store) publishMetadataIngestNFO(ctx context.Context, operation *PrimaryRootIO,
 	check func(context.Context, pgx.Tx) error, grant *internalTaskSourceGrant, verify func(context.Context) error, lease *libraryRootLease,
 	target metadataIngestTarget, path, directory, kind, rootIdentity string, candidates []string, observation localNFOObservation,
@@ -274,13 +335,7 @@ func (s *Store) publishMetadataIngestNFO(ctx context.Context, operation *Primary
 	defer cancel()
 	if err := operation.RunImmediate(bounded, target.rootID, primaryio.Background, func(work context.Context) error {
 		return runIngestSourceProof(work, &proofWorkers, func(work context.Context) error {
-			if err := verify(work); err != nil {
-				return err
-			}
-			if err := proof.verify(work, lease.Open, directory); err != nil {
-				return err
-			}
-			return verify(work)
+			return verifyMetadataIngestNFOProof(work, lease, state.opened, target, directory, path, state.directoryIdentities[directory], proof)
 		})
 	}); err != nil {
 		return false, err
