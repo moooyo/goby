@@ -90,8 +90,8 @@ func TestPlaybackStopRecoveryBoundAndFinalOwnerChecks(t *testing.T) {
 		stop.finish(false)
 	}
 	candidates := gate.recoveryCandidates()
-	if gate.usage().StopReservations != 4 || len(candidates) != 4 {
-		t.Fatal("failed intents escaped the existing four-slot bound")
+	if gate.usage().StopReservations != maxPlaybackStopReservations || len(candidates) != maxPlaybackStopReservations {
+		t.Fatal("failed intents escaped the bounded stop reservation limit")
 	}
 	for _, candidate := range candidates {
 		if candidate.entry == nil {
@@ -112,7 +112,7 @@ func TestPlaybackStopRecoveryBoundAndFinalOwnerChecks(t *testing.T) {
 	if gate.recoverTerminal(foreign) {
 		t.Fatal("a foreign witness retired an exact scoped entry")
 	}
-	if !gate.recoverTerminal(first) || gate.usage().StopReservations != 3 {
+	if !gate.recoverTerminal(first) || gate.usage().StopReservations != maxPlaybackStopReservations-1 {
 		t.Fatal("an actual ownerless terminal witness did not recover its one slot")
 	}
 	if gate.recoverTerminal(first) {
