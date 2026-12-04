@@ -85,6 +85,7 @@ test('movies catalog supports immersive backdrop, auto-load, pinyin A-Z jump and
   await expect(page.locator('.catalog-title')).toHaveClass(/is-sr/);
   await expect(page.locator('.catalog-more')).toHaveCount(0);
   await expect(page.locator('.poster-card')).toHaveCount(19);
+  await expect(page.locator('.catalog-toolbar')).toHaveCSS('position', 'relative');
   await page.evaluate(() => window.scrollTo(0, 320));
   await expect(page.locator('.top-scrim')).toHaveCSS('opacity', '0');
   await page.evaluate(() => window.scrollTo(0, 0));
