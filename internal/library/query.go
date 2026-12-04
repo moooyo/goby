@@ -166,7 +166,19 @@ func (s *Store) queryCatalogItems(ctx context.Context, query Query, resumeOrder,
 		args = append(args, query.UserID)
 		userOrderParameter = len(args)
 	}
-	order := itemOrderSQL(query, userOrderParameter)
+	useDisplayOrder := seriesDisplayOrderBrowseQuery(query)
+	if useDisplayOrder {
+		var hasCustomOrder bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (
+			SELECT 1 FROM series_display_orders d
+			WHERE d.display_order IN ('Dvd','Absolute')
+			  AND (d.series_id = $1 OR d.series_id = (SELECT p.parent_id FROM items p WHERE p.id = $1))
+		)`, query.ParentID).Scan(&hasCustomOrder); err != nil {
+			return ItemResult{}, fmt.Errorf("check series display order: %w", err)
+		}
+		useDisplayOrder = hasCustomOrder
+	}
+	order := itemOrderSQLWithDisplayOrder(query, userOrderParameter, useDisplayOrder)
 	if resumeOrder {
 		args = append(args, query.UserID)
 		order = fmt.Sprintf(`(SELECT user_data.last_played_at FROM user_item_data user_data

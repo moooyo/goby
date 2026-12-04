@@ -11,11 +11,7 @@ import (
 // ExtraReservedItemSQL matches exact registered-root reservations and their
 // descendant directories. The alias is trusted internal SQL, never user input.
 func ExtraReservedItemSQL(alias string) string {
-	item, marker := pgx.Identifier{alias}.Sanitize(), pgx.Identifier{alias + "_extra_reserved"}.Sanitize()
-	return `(EXISTS (SELECT 1 FROM extra_reserved_paths AS ` + marker +
-		` WHERE ` + marker + `.root_id = ` + item + `.root_id AND (` + item + `.relative_path COLLATE "C" = ` + marker + `.relative_path
-		OR (` + marker + `.is_directory AND left(` + item + `.relative_path, length(` + marker + `.relative_path) + 1) COLLATE "C"
-		= ` + marker + `.relative_path || '/'))))`
+	return reservedPathItemSQL(alias, "extra_reserved_paths", "extra_reserved")
 }
 
 // CatalogOrdinaryItemSQL excludes skipped paths, permanent auxiliary

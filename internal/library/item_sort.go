@@ -60,10 +60,14 @@ func itemSortUsesUserData(fields string) bool {
 }
 
 func itemOrderSQL(query Query, userParameter int) string {
+	return itemOrderSQLWithDisplayOrder(query, userParameter, seriesDisplayOrderBrowseQuery(query))
+}
+
+func itemOrderSQLWithDisplayOrder(query Query, userParameter int, useDisplayOrder bool) string {
 	fields, directions := strings.Split(query.SortBy, ","), strings.Split(query.SortOrder, ",")
 	clauses := make([]string, 0, len(fields)+2)
 	displayRank := ""
-	if seriesDisplayOrderBrowseQuery(query) {
+	if useDisplayOrder {
 		displayRank = seriesDisplayOrderBrowseRankSQL()
 		clauses = append(clauses, "NULLIF("+displayRank+","+seriesDisplayOrderUnmappedRank+") "+directions[0]+" NULLS LAST")
 	}

@@ -29,6 +29,6 @@ func CatalogPathExcluded(relative string, directory bool) bool {
 // This is a read/scan policy, not a stored-role validation or absence proof.
 func CatalogPathVisibleSQL(alias string) string {
 	item := pgx.Identifier{alias}.Sanitize()
-	return `(left(` + item + `.relative_path,2)='//' OR (` + item + `.relative_path || CASE WHEN ` + item +
+	return `(left(` + item + `.relative_path,2)='//' OR (strpos(` + item + `.relative_path,'#recycle')=0 AND strpos(` + item + `.relative_path,'@eaDir')=0 AND strpos(` + item + `.relative_path,'$RECYCLE.BIN')=0) OR (` + item + `.relative_path || CASE WHEN ` + item +
 		`.is_folder THEN '/' ELSE '' END) COLLATE "C" !~ '` + systemDirectoryPattern + `')`
 }
