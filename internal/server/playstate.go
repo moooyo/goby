@@ -1,13 +1,118 @@
 package server
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
+	"io"
+	"mime"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/moooyo/goby/internal/identity"
 	"github.com/moooyo/goby/internal/library"
 )
+
+type playbackReportBody struct {
+	library.PlayerStateUpdate
+	PlaySessionID string `json:"PlaySessionId"`
+	ItemID        string `json:"ItemId"`
+	MediaSourceID string `json:"MediaSourceId"`
+	SessionID     string `json:"SessionId"`
+	EventName     string `json:"EventName"`
+	PositionTicks *int64
+	IsPaused      bool
+}
+
+const maxFastProgressBodyBytes = 8192
+
+func (s *Server) playbackProgressWithFastPath(standard http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		token, _, err := parseEmbyCredentials(r)
+		if err != nil || token == "" {
+			standard(w, r)
+			return
+		}
+		digest, ok := identity.EmbyTokenDigest(token)
+		if !ok {
+			standard(w, r)
+			return
+		}
+		if len(r.Header.Values("Content-Type")) != 1 {
+			standard(w, r)
+			return
+		}
+		mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if err != nil || (mediaType != "application/json" && mediaType != "text/plain") {
+			standard(w, r)
+			return
+		}
+		origBody := r.Body
+		peek, readErr := io.ReadAll(io.LimitReader(origBody, maxFastProgressBodyBytes+1))
+		restoreBody := func() {
+			r.Body = struct {
+				io.Reader
+				io.Closer
+			}{Reader: io.MultiReader(bytes.NewReader(peek), origBody), Closer: origBody}
+		}
+		if readErr != nil || len(peek) > maxFastProgressBodyBytes {
+			restoreBody()
+			standard(w, r)
+			return
+		}
+		var body playbackReportBody
+		dec := json.NewDecoder(bytes.NewReader(peek))
+		if err := dec.Decode(&body); err != nil {
+			restoreBody()
+			standard(w, r)
+			return
+		}
+		var extra any
+		if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+			restoreBody()
+			standard(w, r)
+			return
+		}
+		if !strings.EqualFold(body.EventName, "TimeUpdate") || body.IsPaused || body.PlaySessionID == "" {
+			restoreBody()
+			standard(w, r)
+			return
+		}
+		peer := s.policyClientAddress(r)
+		report := library.PlaybackReport{
+			PlaySessionID: body.PlaySessionID, ItemID: body.ItemID, MediaSourceID: body.MediaSourceID,
+			Event: "Progress", EventName: body.EventName, PositionTicks: body.PositionTicks, IsPaused: body.IsPaused,
+			PlayerState: &body.PlayerStateUpdate,
+		}
+		play, data, userPolicy, handled, err := s.library.ReportTokenTimeUpdateFastPath(r.Context(), digest, peer, body.SessionID, report)
+		if err != nil {
+			s.playbackError(w, r, err)
+			return
+		}
+		if !handled {
+			restoreBody()
+			standard(w, r)
+			return
+		}
+		principal := identity.Principal{
+			Kind:      "emby",
+			SessionID: play.AuthSessionID,
+			PeerIP:    peer,
+			User:      identity.User{ID: play.UserID, Policy: userPolicy},
+			Client:    identity.Client{DeviceID: play.DeviceID},
+		}
+		if principal.User.ID != "" && !play.IsDynamic && !play.CoalescedUserData {
+			s.notifier.Enqueue(principal.User.ID, data.ItemID, false)
+		}
+		s.hls.applyPlaybackSnapshot(play)
+		s.hls.touchMatching(principal.SessionID, play.ID)
+		if s.heartbeatPlaybackMediaPolicy(principal, play) && play.IsDynamic {
+			s.heartbeatDynamicPlayback(r.Context(), principal, play)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
 
 func userDataDTO(data library.UserData, includeItemID bool) map[string]any {
 	result := map[string]any{"PlaybackPositionTicks": data.PlaybackPositionTicks, "PlayCount": data.PlayCount,

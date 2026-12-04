@@ -180,6 +180,10 @@ var coalescedTimeUpdateFastPathSQL = `WITH candidate AS (
 		false,
 		false
 	) AS _notif
+), async_commit AS MATERIALIZED (
+	SELECT set_config('synchronous_commit', 'off', true) AS mode
+	FROM upd_play up
+	WHERE NOT up.should_flush
 )
 SELECT
 	up.id, up.user_id, up.auth_session_id, up.device_id, up.item_id, up.media_source_id, up.state,
@@ -196,10 +200,200 @@ SELECT
 	COALESCE(u.rating, up.ud_rating),
 	COALESCE(u.likes, up.ud_likes),
 	COALESCE(u.hide_from_resume, up.ud_hide_from_resume),
-	COALESCE(n.recorded, true)
+	COALESCE(n.recorded, true),
+	COALESCE(ac.mode, 'on')
 FROM upd_play up
 LEFT JOIN upd_ud u ON true
-LEFT JOIN rec_notif n ON true`
+LEFT JOIN rec_notif n ON true
+LEFT JOIN async_commit ac ON true`
+
+func buildTokenTimeUpdateFastPathSQL(localPeer, hasPatch bool) string {
+	localAuthCheck := "AND NOT auth.local_auth"
+	localPolicy := "false"
+	if localPeer {
+		localAuthCheck = ""
+		localPolicy = "true"
+	}
+	patchAssign := ""
+	if hasPatch {
+		patchAssign = "player_state = p.player_state || $7::jsonb,\n\t\t"
+	}
+	return `WITH candidate AS (
+	SELECT
+		p.id AS play_id,
+		i.id AS item_id,
+		auth.user_id AS auth_user_id,
+		auth.id AS auth_session_id,
+		auth.device_id AS auth_device_id,
+		u.policy AS user_policy,
+		CASE
+			WHEN NOT (i.media ? 'DurationTicks') THEN 0::bigint
+			WHEN jsonb_typeof(i.media->'DurationTicks') = 'number'
+				AND (i.media->>'DurationTicks') ~ '^[0-9]+$'
+				AND length(i.media->>'DurationTicks') <= 18
+			THEN (i.media->>'DurationTicks')::bigint
+			ELSE -1::bigint
+		END AS duration,
+		COALESCE($5::bigint, p.position_ticks) AS raw_pos,
+		ud.item_id AS ud_item_id,
+		ud.playback_position_ticks AS ud_playback_position_ticks,
+		ud.play_count AS ud_play_count,
+		ud.is_favorite AS ud_is_favorite,
+		ud.played AS ud_played,
+		ud.last_played_at AS ud_last_played_at,
+		ud.rating AS ud_rating,
+		ud.likes AS ud_likes,
+		ud.hide_from_resume AS ud_hide_from_resume
+	FROM sessions auth
+	JOIN users u ON u.id = auth.user_id
+	JOIN play_sessions p ON p.id = $2
+		AND p.user_id = auth.user_id
+		AND p.auth_session_id = auth.id
+		AND p.device_id = auth.device_id
+	JOIN items i ON i.id = p.item_id
+	JOIN user_item_data ud ON ud.user_id = auth.user_id AND ud.item_id = i.id
+	WHERE auth.token_hash = $1
+		AND auth.kind = 'emby'
+		AND auth.revoked_at IS NULL
+		AND auth.expires_at > clock_timestamp()
+		` + localAuthCheck + `
+		AND auth.last_seen_at IS NOT NULL
+		AND auth.last_seen_at > clock_timestamp() - interval '14 seconds'
+		AND NOT u.is_disabled
+		AND ` + defaultUnrestrictedPlaybackPolicySQL(localPolicy) + `
+		AND p.application_client_id IS NULL
+		AND p.state = 'Playing'
+		AND p.counted
+		AND NOT p.is_dynamic
+		AND p.position_ticks >= 0
+		AND p.expires_at > clock_timestamp()
+		AND p.item_id = $3
+		AND p.media_source_id = 'mediasource_' || i.id
+		AND p.media_source_id = $4
+		AND NOT i.is_folder
+		AND i.media IS NOT NULL
+		AND jsonb_typeof(i.media) = 'object'
+		AND i.type IN ('Movie', 'Series', 'Season', 'Episode', 'Video', 'Audio', 'MusicVideo', 'MusicAlbum', 'MusicArtist', 'Playlist', 'BoxSet')
+		AND i.library_id <> ` + policySQLString(collectionLibraryID) + `
+		AND ` + ordinaryItemSQL("i") + `
+		AND ud.playback_position_ticks >= 0
+), eligible AS (
+	SELECT
+		play_id,
+		item_id,
+		auth_user_id,
+		auth_session_id,
+		auth_device_id,
+		user_policy,
+		duration,
+		LEAST(raw_pos, duration) AS next_pos,
+		NOT (
+			abs(LEAST(raw_pos, duration) - ud_playback_position_ticks) < 150000000
+			AND ` + playbackResumeBucketSQL("ud_playback_position_ticks", "duration") + ` = ` + playbackResumeBucketSQL("LEAST(raw_pos, duration)", "duration") + `
+		) AS should_flush,
+		ud_item_id,
+		ud_playback_position_ticks,
+		ud_play_count,
+		ud_is_favorite,
+		ud_played,
+		ud_last_played_at,
+		ud_rating,
+		ud_likes,
+		ud_hide_from_resume
+	FROM candidate
+	WHERE duration >= 0
+		AND raw_pos >= 0
+), lock_ud AS MATERIALIZED (
+	SELECT ud.item_id
+	FROM eligible e
+	JOIN user_item_data ud ON ud.user_id = e.auth_user_id AND ud.item_id = e.item_id
+	WHERE e.should_flush
+	FOR UPDATE OF ud
+), upd_play AS MATERIALIZED (
+	UPDATE play_sessions p
+	SET position_ticks = e.next_pos,
+		duration_ticks = e.duration,
+		playback_revision = p.playback_revision + 1,
+		expires_at = CASE WHEN p.expires_at < clock_timestamp() + interval '25 minutes'
+			THEN clock_timestamp() + interval '30 minutes' ELSE p.expires_at END,
+		` + patchAssign + `updated_at = clock_timestamp()
+	FROM eligible e
+	LEFT JOIN lock_ud lu ON true
+	WHERE p.id = e.play_id
+		AND (NOT e.should_flush OR lu.item_id IS NOT NULL)
+		AND p.user_id = e.auth_user_id
+		AND p.auth_session_id = e.auth_session_id
+		AND p.device_id = e.auth_device_id
+		AND p.application_client_id IS NULL
+		AND p.state = 'Playing'
+		AND p.counted
+		AND NOT p.is_dynamic
+		AND p.expires_at > clock_timestamp()
+	RETURNING
+		p.id, p.user_id, p.auth_session_id, p.device_id, p.item_id, p.media_source_id, p.state,
+		p.position_ticks, p.duration_ticks, p.created_at, p.updated_at, p.expires_at, p.started_at, p.stopped_at,
+		p.player_state, p.counted, p.expires_at > clock_timestamp() AS live, p.application_client_id, p.client_correlated,
+		p.is_dynamic, p.playback_revision,
+		e.user_policy, e.should_flush, e.next_pos,
+		e.ud_item_id, e.ud_playback_position_ticks, e.ud_play_count, e.ud_is_favorite, e.ud_played,
+		e.ud_last_played_at, e.ud_rating, e.ud_likes, e.ud_hide_from_resume
+), upd_ud AS MATERIALIZED (
+	UPDATE user_item_data ud
+	SET playback_position_ticks = up.next_pos,
+		updated_at = clock_timestamp()
+	FROM upd_play up
+	WHERE up.should_flush
+		AND ud.user_id = up.user_id
+		AND ud.item_id = up.item_id
+	RETURNING ud.item_id, ud.playback_position_ticks, ud.play_count, ud.is_favorite,
+		ud.played, ud.last_played_at, ud.rating, ud.likes, ud.hide_from_resume
+), rec_notif AS MATERIALIZED (
+	SELECT true AS recorded
+	FROM upd_ud u
+	JOIN upd_play up ON true
+	CROSS JOIN LATERAL goby_record_notification_source(
+		$6::text,
+		'UserDataInvalidated',
+		up.user_id,
+		jsonb_build_array(jsonb_build_object('Kind', 'Item', 'ID', u.item_id)),
+		false,
+		false
+	) AS _notif
+), async_commit AS MATERIALIZED (
+	SELECT set_config('synchronous_commit', 'off', true) AS mode
+	FROM upd_play up
+	WHERE NOT up.should_flush
+)
+SELECT
+	up.id, up.user_id, up.auth_session_id, up.device_id, up.item_id, up.media_source_id, up.state,
+	up.position_ticks, up.duration_ticks, up.created_at, up.updated_at, up.expires_at, up.started_at, up.stopped_at,
+	up.player_state, up.counted, up.live, up.application_client_id, up.client_correlated,
+	up.is_dynamic, up.playback_revision,
+	up.user_policy,
+	NOT up.should_flush AS coalesced,
+	COALESCE(u.item_id, up.ud_item_id),
+	COALESCE(u.playback_position_ticks, up.ud_playback_position_ticks),
+	COALESCE(u.play_count, up.ud_play_count),
+	COALESCE(u.is_favorite, up.ud_is_favorite),
+	COALESCE(u.played, up.ud_played),
+	COALESCE(u.last_played_at, up.ud_last_played_at),
+	COALESCE(u.rating, up.ud_rating),
+	COALESCE(u.likes, up.ud_likes),
+	COALESCE(u.hide_from_resume, up.ud_hide_from_resume),
+	COALESCE(n.recorded, true),
+	COALESCE(ac.mode, 'on')
+FROM upd_play up
+LEFT JOIN upd_ud u ON true
+LEFT JOIN rec_notif n ON true
+LEFT JOIN async_commit ac ON true`
+}
+
+var (
+	tokenTimeUpdateLocalNoPatchSQL  = buildTokenTimeUpdateFastPathSQL(true, false)
+	tokenTimeUpdateLocalPatchSQL    = buildTokenTimeUpdateFastPathSQL(true, true)
+	tokenTimeUpdateRemoteNoPatchSQL = buildTokenTimeUpdateFastPathSQL(false, false)
+	tokenTimeUpdateRemotePatchSQL   = buildTokenTimeUpdateFastPathSQL(false, true)
+)
 
 func defaultUnrestrictedPlaybackPolicySQL(localPeerParam string) string {
 	return `(
@@ -380,6 +574,7 @@ func (s *Store) tryCoalescedTimeUpdateFastPath(ctx context.Context, owner Playba
 	var rawPlayerState []byte
 	var userID, applicationClientID *string
 	var coalesced, notifRecorded bool
+	var commitMode string
 	var data UserData
 	var row pgx.Row
 	if usePoolCachedStatement(s.pool) {
@@ -407,7 +602,7 @@ func (s *Store) tryCoalescedTimeUpdateFastPath(ctx context.Context, owner Playba
 		&coalesced,
 		&data.ItemID, &data.PlaybackPositionTicks, &data.PlayCount, &data.IsFavorite,
 		&data.Played, &data.LastPlayedDate, &data.Rating, &data.Likes, &data.HideFromResume,
-		&notifRecorded,
+		&notifRecorded, &commitMode,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return PlaySession{}, UserData{}, false, nil
@@ -443,4 +638,115 @@ func (s *Store) tryCoalescedTimeUpdateFastPath(ctx context.Context, owner Playba
 	}
 	session.CoalescedUserData = coalesced
 	return session, data, true, nil
+}
+
+// ReportTokenTimeUpdateFastPath authenticates an ordinary Emby token and
+// persists a steady-state Progress (TimeUpdate) heartbeat in one atomic cached
+// SQL round-trip. Pure coalesced (<15s) updates commit asynchronously via
+// transaction-local synchronous_commit=off while >=15s user_item_data flushes
+// retain full synchronous WAL durability. Any non-standard policy, expired or
+// due-for-touch credential, application key, track selection change, or error
+// condition returns (handled=false, err=nil) so the caller falls back cleanly
+// to standard requireEmby + ReportPlayback.
+func (s *Store) ReportTokenTimeUpdateFastPath(ctx context.Context, tokenDigest [32]byte, peerIP, sessionID string, report PlaybackReport) (PlaySession, UserData, []byte, bool, error) {
+	if s == nil || s.pool == nil || sessionID != "" || report.PlaySessionID == "" || report.ItemID == "" ||
+		!validClientPlaybackReference(report.PlaySessionID) {
+		return PlaySession{}, UserData{}, nil, false, nil
+	}
+	if report.PositionTicks != nil && *report.PositionTicks < 0 {
+		return PlaySession{}, UserData{}, nil, false, nil
+	}
+	if playbackReportPaused("Progress", report.EventName, report.IsPaused) {
+		return PlaySession{}, UserData{}, nil, false, nil
+	}
+	if report.PlayerState != nil && (report.PlayerState.AudioStreamIndex != nil || report.PlayerState.SubtitleStreamIndex != nil) {
+		return PlaySession{}, UserData{}, nil, false, nil
+	}
+	playerStatePatch, err := encodePlayerStateUpdate(report.PlayerState)
+	if err != nil {
+		return PlaySession{}, UserData{}, nil, false, nil
+	}
+	s.mu.Lock()
+	closed := s.closed || s.closing.Load()
+	s.mu.Unlock()
+	if closed {
+		return PlaySession{}, UserData{}, nil, false, ErrUnavailable
+	}
+	sourceID := report.MediaSourceID
+	if sourceID == "" {
+		sourceID = "mediasource_" + report.ItemID
+	}
+	hasPatch := report.PlayerState != nil && len(playerStatePatch) > 2
+	localPeer := identity.IsLocalPeer(peerIP)
+	var querySQL string
+	switch {
+	case localPeer && !hasPatch:
+		querySQL = tokenTimeUpdateLocalNoPatchSQL
+	case localPeer && hasPatch:
+		querySQL = tokenTimeUpdateLocalPatchSQL
+	case !localPeer && !hasPatch:
+		querySQL = tokenTimeUpdateRemoteNoPatchSQL
+	default:
+		querySQL = tokenTimeUpdateRemotePatchSQL
+	}
+	notifID := notificationjournal.NewID()
+	args := make([]any, 0, 7)
+	args = append(args, tokenDigest[:], report.PlaySessionID, report.ItemID, sourceID, report.PositionTicks, notifID)
+	if hasPatch {
+		args = append(args, playerStatePatch)
+	}
+	var session PlaySession
+	var rawPlayerState, userPolicy []byte
+	var userID, applicationClientID *string
+	var coalesced, notifRecorded bool
+	var commitMode string
+	var data UserData
+	row := poolQueryRowCached(ctx, s.pool, querySQL, args...)
+	err = row.Scan(
+		&session.ID, &userID, &session.AuthSessionID, &session.DeviceID,
+		&session.ItemID, &session.MediaSourceID, &session.State,
+		&session.PositionTicks, &session.DurationTicks, &session.CreatedAt,
+		&session.UpdatedAt, &session.ExpiresAt, &session.StartedAt, &session.StoppedAt,
+		&rawPlayerState, &session.counted, &session.live, &applicationClientID,
+		&session.clientCorrelated, &session.IsDynamic, &session.PlaybackRevision,
+		&userPolicy,
+		&coalesced,
+		&data.ItemID, &data.PlaybackPositionTicks, &data.PlayCount, &data.IsFavorite,
+		&data.Played, &data.LastPlayedDate, &data.Rating, &data.Likes, &data.HideFromResume,
+		&notifRecorded, &commitMode,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return PlaySession{}, UserData{}, nil, false, nil
+	}
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "P0001" &&
+			(pgErr.Message == "notification_source_capacity" || pgErr.Message == "notification_source_scope_required") {
+			return PlaySession{}, UserData{}, nil, true, notificationjournal.ErrCapacity
+		}
+		return PlaySession{}, UserData{}, nil, false, fmt.Errorf("persist playback report: %w", err)
+	}
+	if session.PlaybackRevision < 0 {
+		return PlaySession{}, UserData{}, nil, false, fmt.Errorf("%w: playback revision is invalid", ErrUnavailable)
+	}
+	session.ApplicationKey = userID == nil
+	if userID != nil {
+		session.UserID = *userID
+	}
+	if session.ApplicationKey != (applicationClientID != nil) {
+		return PlaySession{}, UserData{}, nil, false, fmt.Errorf("%w: playback credential and client scopes are inconsistent", ErrUnavailable)
+	}
+	if applicationClientID != nil {
+		session.ApplicationClientID = *applicationClientID
+	}
+	session.PlayerState, err = decodePlayerState(rawPlayerState)
+	if err != nil {
+		return PlaySession{}, UserData{}, nil, false, err
+	}
+	if data.LastPlayedDate != nil {
+		utc := data.LastPlayedDate.UTC()
+		data.LastPlayedDate = &utc
+	}
+	session.CoalescedUserData = coalesced
+	return session, data, userPolicy, true, nil
 }
