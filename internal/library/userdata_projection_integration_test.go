@@ -20,7 +20,8 @@ func userDataOutputQueryTrace(trace *itemCountTracer) (int, []string) {
 	for _, statement := range trace.statements {
 		statement = strings.TrimSpace(statement)
 		if strings.HasPrefix(statement, "SELECT "+userDataColumns+" FROM user_item_data") ||
-			strings.HasPrefix(statement, "WITH RECURSIVE roots AS (") {
+			strings.HasPrefix(statement, "WITH RECURSIVE roots AS (") ||
+			strings.Contains(statement, "LEFT JOIN user_item_data d ON d.user_id = $1 AND d.item_id = i.id") {
 			attachments++
 		} else if strings.Contains(statement, "user_item_data") {
 			selection = append(selection, statement)

@@ -261,7 +261,28 @@ func (s *Store) GetItemProjectionFor(ctx context.Context, subject Subject, id st
 	return s.getItemForOnPool(ctx, subject, id, s.pool, projection)
 }
 
-var getItemSingleQuerySQL = `WITH actor AS (
+var (
+	getItemSingleQuerySQL           = buildGetItemSingleQuerySQL(true)
+	getItemSingleQueryNoUserDataSQL = buildGetItemSingleQuerySQL(false)
+)
+
+func buildGetItemSingleQuerySQL(includeUserData bool) string {
+	userDataSelect := `0::bigint AS ud_pos, 0::integer AS ud_plays, false AS ud_fav, false AS ud_played,
+		NULL::timestamptz AS ud_last_played, NULL::double precision AS ud_rating, NULL::boolean AS ud_likes, false AS ud_hide_resume`
+	userDataJoin := ""
+	if includeUserData {
+		userDataSelect = `d.playback_position_ticks AS ud_pos,
+		d.play_count AS ud_plays,
+		d.is_favorite AS ud_fav,
+		d.played AS ud_played,
+		d.last_played_at AS ud_last_played,
+		d.rating AS ud_rating,
+		d.likes AS ud_likes,
+		d.hide_from_resume AS ud_hide_resume`
+		userDataJoin = `
+	LEFT JOIN user_item_data d ON d.user_id = $1 AND d.item_id = i.id`
+	}
+	return `WITH actor AS (
 	SELECT is_administrator, is_disabled, policy FROM users WHERE id = $1
 ),
 target AS (
@@ -313,17 +334,10 @@ LEFT JOIN LATERAL (
 		CASE WHEN i.type IN ('Movie','Episode') AND jsonb_typeof(i.media)='object' THEN ` + introSourceRevisionSQL + ` ELSE '' END AS analysis_rev,
 		CASE WHEN i.type='Episode' AND jsonb_typeof(i.media)='object' THEN EXISTS(SELECT 1 FROM analysis_detections ad WHERE ad.item_id=i.id AND ad.auto_published) ELSE false END AS has_intro,
 		CASE WHEN i.type IN ('Movie','Episode') AND jsonb_typeof(i.media)='object' THEN EXISTS(SELECT 1 FROM analysis_credits_detections acd WHERE acd.item_id=i.id AND acd.auto_published) ELSE false END AS has_credits,
-		d.playback_position_ticks AS ud_pos,
-		d.play_count AS ud_plays,
-		d.is_favorite AS ud_fav,
-		d.played AS ud_played,
-		d.last_played_at AS ud_last_played,
-		d.rating AS ud_rating,
-		d.likes AS ud_likes,
-		d.hide_from_resume AS ud_hide_resume
-	FROM eligible i
-	LEFT JOIN user_item_data d ON d.user_id = $1 AND d.item_id = i.id
+		` + userDataSelect + `
+	FROM eligible i` + userDataJoin + `
 ) p ON true`
+}
 
 func (s *Store) getItemSingleQueryOnPool(ctx context.Context, subject Subject, id string, pool *pgxpool.Pool, projection QueryProjection) (Item, bool, error) {
 	if s == nil || pool == nil || subject.ApplicationCredentialID != "" || !validSubject(subject) || IsExpectedEpisodeID(id) {
@@ -340,7 +354,11 @@ func (s *Store) getItemSingleQueryOnPool(ctx context.Context, subject Subject, i
 		hasDetectedIntro, hasDetectedCredits              bool
 		ud                                                UserData
 	)
-	err := poolQueryRowCached(ctx, pool, getItemSingleQuerySQL, subject.UserID, id).Scan(
+	querySQL := getItemSingleQuerySQL
+	if projection.UserDataDisabled {
+		querySQL = getItemSingleQueryNoUserDataSQL
+	}
+	err := poolQueryRowCached(ctx, pool, querySQL, subject.UserID, id).Scan(
 		&administrator, &disabled, &policyRaw, &itemExists, &itemEligible,
 		&item.ID, &item.LibraryID, &item.ParentID, &item.Name,
 		&item.SortName, &item.Type, &item.Path, &item.Overview,
