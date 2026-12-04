@@ -41,18 +41,22 @@ func openPool(ctx context.Context, url string, maxConns int32, application strin
 	config.MinConns = 1
 	config.MaxConnLifetime = time.Hour
 	config.MaxConnLifetimeJitter = 5 * time.Minute
-	config.MaxConnIdleTime = 5 * time.Minute
+	config.MaxConnIdleTime = time.Minute
 	config.HealthCheckPeriod = time.Minute
 	config.ConnConfig.ConnectTimeout = 5 * time.Second
 	config.ConnConfig.RuntimeParams["application_name"] = application
 	config.ConnConfig.RuntimeParams["statement_timeout"] = "15000"
 	config.ConnConfig.RuntimeParams["idle_in_transaction_session_timeout"] = "30000"
-	// Reuse type descriptions without retaining named server-side query plans.
+	// Reuse type descriptions without retaining unbounded server-side query plans.
 	// Parameter type inference is required by callers that pass []byte as JSON.
-	// Preserve an explicit opt-out from the driver's description cache.
+	// Preserve an explicit opt-out from the driver's description cache, and bound
+	// per-connection prepared statement retention so PG backend memory stays low.
 	config.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeCacheDescribe
 	if config.ConnConfig.DescriptionCacheCapacity <= 0 {
 		config.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeDescribeExec
+	}
+	if config.ConnConfig.StatementCacheCapacity > 64 {
+		config.ConnConfig.StatementCacheCapacity = 64
 	}
 	// Repeated JIT compilation of wide catalog projections adds latency and
 	// private backend memory. Apply this policy to every Goby session at startup.

@@ -155,7 +155,7 @@ func deriveTypedUserDataFoldersCached(ctx context.Context, tx pgx.Tx, cacheStmt 
 		}
 		rootQuery := `SELECT i.id, i.library_id FROM items i WHERE i.id = ANY($1::text[])
 			AND i.is_folder AND i.type IN (` + userDataPhysicalTypesSQL + `) AND ` + access.ordinarySQL("i")
-		rows, err := txQueryCached(ctx, tx, cacheStmt && access.hasUnrestrictedContentPolicy(), folderUserDataCountsSQL(rootQuery, 2, access), ids, userID)
+		rows, err := txQueryCached(ctx, tx, cacheStmt && access.hasShareablePolicySQL(), folderUserDataCountsSQL(rootQuery, 2, access), ids, userID)
 		if err != nil {
 			return fmt.Errorf("query folder user data: %w", err)
 		}

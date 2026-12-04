@@ -86,9 +86,11 @@ type libraryAccess struct {
 	administrator bool
 	policy        identity.ManagedPolicy
 	// Snapshot-exact flags proved inside a RepeatableRead transaction:
-	// true only when both theme tables or both extra tables are empty.
-	noThemes bool
-	noExtras bool
+	// true only when both theme tables, both extra tables, or media_collections
+	// are empty in the current MVCC snapshot.
+	noThemes      bool
+	noExtras      bool
+	noCollections bool
 }
 
 func queryHasCacheableShape(query Query) bool {
@@ -169,7 +171,7 @@ func (s *Store) queryCatalogItems(ctx context.Context, query Query, resumeOrder,
 		population, columns = "discovery_items", columns+", i.expected_episode"
 	}
 	cacheStmt := usePoolCachedStatement(s.pool)
-	cacheQuery := cacheStmt && access.hasUnrestrictedContentPolicy() && queryHasCacheableShape(query)
+	cacheQuery := cacheStmt && access.hasShareablePolicySQL() && queryHasCacheableShape(query)
 	result := ItemResult{Items: make([]Item, 0)}
 	if err := txQueryRowCached(ctx, tx, cacheQuery, prefix+"SELECT count(*) FROM "+population+" i WHERE "+filter,
 		args...).Scan(&result.TotalRecordCount); err != nil {
@@ -705,7 +707,8 @@ func (s *Store) beginUserRead(ctx context.Context, userID string) (pgx.Tx, libra
 
 const beginUserReadSQL = `SELECT is_administrator, is_disabled, policy,
 	NOT (EXISTS(SELECT 1 FROM item_theme_resources LIMIT 1) OR EXISTS(SELECT 1 FROM theme_reserved_paths LIMIT 1)),
-	NOT (EXISTS(SELECT 1 FROM item_extra_resources LIMIT 1) OR EXISTS(SELECT 1 FROM extra_reserved_paths LIMIT 1))
+	NOT (EXISTS(SELECT 1 FROM item_extra_resources LIMIT 1) OR EXISTS(SELECT 1 FROM extra_reserved_paths LIMIT 1)),
+	NOT EXISTS(SELECT 1 FROM media_collections LIMIT 1)
 	FROM users WHERE id = $1`
 
 func (s *Store) beginUserReadOnPool(ctx context.Context, userID string, pool *pgxpool.Pool) (pgx.Tx, libraryAccess, error) {
@@ -719,10 +722,10 @@ func (s *Store) beginUserReadOnPool(ctx context.Context, userID string, pool *pg
 	if err != nil {
 		return nil, libraryAccess{}, fmt.Errorf("begin authorized library read: %w", err)
 	}
-	var administrator, disabled, noThemes, noExtras bool
+	var administrator, disabled, noThemes, noExtras, noCollections bool
 	var policy []byte
 	err = txQueryRowCached(ctx, tx, usePoolCachedStatement(pool), beginUserReadSQL, userID).
-		Scan(&administrator, &disabled, &policy, &noThemes, &noExtras)
+		Scan(&administrator, &disabled, &policy, &noThemes, &noExtras, &noCollections)
 	if err != nil {
 		tx.Rollback(ctx)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -740,7 +743,7 @@ func (s *Store) beginUserReadOnPool(ctx context.Context, userID string, pool *pg
 		return nil, libraryAccess{}, err
 	}
 	access.userID, access.administrator = userID, administrator
-	access.noThemes, access.noExtras = noThemes, noExtras
+	access.noThemes, access.noExtras, access.noCollections = noThemes, noExtras, noCollections
 	if administrator {
 		access.all = true
 	}

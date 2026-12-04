@@ -74,12 +74,13 @@ func (s *Store) beginSubjectReadOnPool(ctx context.Context, subject Subject, poo
 		return nil, libraryAccess{}, err
 	}
 	if subject.UserID != "" {
-		var administrator, noThemes, noExtras bool
+		var administrator, noThemes, noExtras, noCollections bool
 		var policy []byte
 		if err := txQueryRowCached(ctx, tx, usePoolCachedStatement(pool), `SELECT is_administrator, policy,
 			NOT (EXISTS(SELECT 1 FROM item_theme_resources LIMIT 1) OR EXISTS(SELECT 1 FROM theme_reserved_paths LIMIT 1)),
-			NOT (EXISTS(SELECT 1 FROM item_extra_resources LIMIT 1) OR EXISTS(SELECT 1 FROM extra_reserved_paths LIMIT 1))
-			FROM users WHERE id = $1`, subject.UserID).Scan(&administrator, &policy, &noThemes, &noExtras); err != nil {
+			NOT (EXISTS(SELECT 1 FROM item_extra_resources LIMIT 1) OR EXISTS(SELECT 1 FROM extra_reserved_paths LIMIT 1)),
+			NOT EXISTS(SELECT 1 FROM media_collections LIMIT 1)
+			FROM users WHERE id = $1`, subject.UserID).Scan(&administrator, &policy, &noThemes, &noExtras, &noCollections); err != nil {
 			rollback(tx)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil, libraryAccess{}, ErrNotFound
@@ -92,7 +93,7 @@ func (s *Store) beginSubjectReadOnPool(ctx context.Context, subject Subject, poo
 			return nil, libraryAccess{}, err
 		}
 		access.userID, access.administrator, access.canPlay = subject.UserID, administrator, true
-		access.noThemes, access.noExtras = noThemes, noExtras
+		access.noThemes, access.noExtras, access.noCollections = noThemes, noExtras, noCollections
 		// Feature privileges belong to the server credential; UserID selects
 		// catalog content and user state without borrowing account authority.
 		access.policy.RestrictedFeatures = nil
@@ -101,15 +102,16 @@ func (s *Store) beginSubjectReadOnPool(ctx context.Context, subject Subject, poo
 		}
 		return tx, access, nil
 	}
-	var noThemes, noExtras bool
+	var noThemes, noExtras, noCollections bool
 	if err := txQueryRowCached(ctx, tx, usePoolCachedStatement(pool), `SELECT
 		NOT (EXISTS(SELECT 1 FROM item_theme_resources LIMIT 1) OR EXISTS(SELECT 1 FROM theme_reserved_paths LIMIT 1)),
-		NOT (EXISTS(SELECT 1 FROM item_extra_resources LIMIT 1) OR EXISTS(SELECT 1 FROM extra_reserved_paths LIMIT 1))`).
-		Scan(&noThemes, &noExtras); err != nil {
+		NOT (EXISTS(SELECT 1 FROM item_extra_resources LIMIT 1) OR EXISTS(SELECT 1 FROM extra_reserved_paths LIMIT 1)),
+		NOT EXISTS(SELECT 1 FROM media_collections LIMIT 1)`).
+		Scan(&noThemes, &noExtras, &noCollections); err != nil {
 		rollback(tx)
 		return nil, libraryAccess{}, fmt.Errorf("read application auxiliary visibility: %w", err)
 	}
-	return tx, libraryAccess{all: true, folders: []string{}, canPlay: true, administrator: true, noThemes: noThemes, noExtras: noExtras}, nil
+	return tx, libraryAccess{all: true, folders: []string{}, canPlay: true, administrator: true, noThemes: noThemes, noExtras: noExtras, noCollections: noCollections}, nil
 }
 
 // Target account locks precede credential locks throughout state writes. The

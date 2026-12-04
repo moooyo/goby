@@ -100,11 +100,16 @@ func (access libraryAccess) itemPolicySQL(alias string) string {
 }
 
 func (access libraryAccess) itemPolicySQLWithParameters(alias string, parameters *policySQLParameters) string {
-	user := ""
-	if !access.administrator {
-		user = parameters.text("user", access.userID)
+	var conditions []string
+	if access.noCollections {
+		conditions = []string{"(" + alias + ".type NOT IN ('Playlist','BoxSet'))"}
+	} else {
+		user := ""
+		if !access.administrator {
+			user = parameters.text("user", access.userID)
+		}
+		conditions = []string{collectionAccessSQLWithUser(alias, user, access.administrator)}
 	}
-	conditions := []string{collectionAccessSQLWithUser(alias, user, access.administrator)}
 	if !access.policy.AllowsFeature(identity.FeaturePlaylists) {
 		conditions = append(conditions, alias+".type <> 'Playlist'")
 	}
@@ -214,6 +219,13 @@ func (access libraryAccess) hasUnrestrictedContentPolicy() bool {
 	p := access.policy
 	return len(p.ExcludedSubFolders) == 0 && p.MaxParentalRating == nil &&
 		len(p.BlockUnratedItems) == 0 && len(p.BlockedTags) == 0 && len(p.IncludeTags) == 0
+}
+
+// hasShareablePolicySQL reports whether the SQL emitted for access contains no
+// per-user or per-folder literals and is therefore safe to share across all
+// users in pgx's per-connection prepared statement cache without memory bloat.
+func (access libraryAccess) hasShareablePolicySQL() bool {
+	return access.all && access.hasUnrestrictedContentPolicy() && (access.administrator || access.noCollections)
 }
 
 func (access libraryAccess) ordinaryItemVisibilitySQL(alias string) string {
