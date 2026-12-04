@@ -203,7 +203,7 @@ func (inspection *RecoveryInspection) EmptyTrustedSchema(ctx context.Context, ex
 func sameRecoveryFacts(actual, expected backupformat.SourceFacts) bool {
 	return actual.SchemaVersion == expected.SchemaVersion && actual.ProbeVersion == expected.ProbeVersion && actual.DatabaseSchema == expected.DatabaseSchema &&
 		actual.ServerID == expected.ServerID && actual.SchemaSHA256 == expected.SchemaSHA256 && actual.PostgreSQLVersionNum/10000 == expected.PostgreSQLVersionNum/10000 &&
-		equalJSON(actual.MigrationChecksums, expected.MigrationChecksums) && equalJSON(actual.Tables, expected.Tables)
+		sameMigrations(actual.MigrationChecksums, expected.MigrationChecksums) && sameTables(actual.Tables, expected.Tables)
 }
 
 // InspectEmptyRecoveryTransaction accepts a preconfigured empty schema without

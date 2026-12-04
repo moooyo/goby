@@ -32,32 +32,42 @@ func (s *Store) openGeneration(entry registeredGeneration) (*os.File, error) {
 	return file, nil
 }
 
-func (s *Store) verifyGeneration(ctx context.Context, entry registeredGeneration) error {
+func (s *Store) verifyGenerationCapture(ctx context.Context, entry registeredGeneration, capture bool) (*GenerationFiles, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	if entry.Directory == (identity{}) {
 		var stat unix.Stat_t
 		err := unix.Fstatat(int(s.directory.Fd()), generationName(entry.ID), &stat, unix.AT_SYMLINK_NOFOLLOW)
 		if errors.Is(err, unix.ENOENT) {
-			return nil
+			return nil, nil
 		}
 		// A crash between mkdir and durable identity registration is not
 		// permission to claim an existing directory, even when it is empty.
-		return ErrRecoveryRequired
+		return nil, ErrRecoveryRequired
 	}
 	directory, err := s.openGeneration(entry)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer directory.Close()
 	names, err := listNames(directory)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for _, name := range names {
 		if name != configName && (entry.Master == nil || name != masterName) {
-			return ErrRecoveryRequired
+			return nil, ErrRecoveryRequired
+		}
+	}
+	var result *GenerationFiles
+	if capture {
+		result = &GenerationFiles{Generation: publicGeneration(entry)}
+	}
+	clearResult := func() {
+		if result != nil {
+			clear(result.Config)
+			clear(result.Master)
 		}
 	}
 	files := []registeredFile{entry.Config}
@@ -71,25 +81,46 @@ func (s *Store) verifyGeneration(ctx context.Context, entry registeredGeneration
 				continue
 			}
 			if err != nil {
-				return ErrUnavailable
+				clearResult()
+				return nil, ErrUnavailable
 			}
 			file.Close()
 			if stat.Size < 0 || stat.Size > expected.Size {
-				return ErrUnavailable
+				clearResult()
+				return nil, ErrUnavailable
 			}
 			// Incomplete files remain inert. Their current inode or contents
 			// are never imported into the registry, exposed, or activated.
 			continue
 		}
-		_, actual, err := readRegular(ctx, directory, expected.Name, expected.Size)
+		data, actual, err := readRegular(ctx, directory, expected.Name, expected.Size)
 		if err != nil {
-			return err
+			clear(data)
+			clearResult()
+			return nil, err
 		}
 		if !actual.Present || actual.Identity != expected.Identity || actual.Digest != expected.SHA256 {
-			return ErrUnavailable
+			clear(data)
+			clearResult()
+			return nil, ErrUnavailable
+		}
+		if capture {
+			if expected.Name == configName {
+				result.Config = data
+			} else if expected.Name == masterName {
+				result.Master = data
+			} else {
+				clear(data)
+			}
+		} else {
+			clear(data)
 		}
 	}
-	return checkNamed(s.directory, generationName(entry.ID), entry.Directory, true)
+	if err := checkNamed(s.directory, generationName(entry.ID), entry.Directory, true); err != nil {
+		clearResult()
+		return nil, err
+	}
+	return result, nil
 }
 
 // StageGeneration registers intention before creating files. A partial stage
@@ -175,7 +206,7 @@ func (s *Store) StageGeneration(ctx context.Context, id string, config, master [
 			return publicGeneration(entry), err
 		}
 	}
-	if err := s.verifyGeneration(ctx, entry); err != nil {
+	if _, err := s.verifyGenerationCapture(ctx, entry, false); err != nil {
 		return publicGeneration(entry), err
 	}
 	entry.Complete = true
@@ -245,14 +276,13 @@ func (s *Store) ReadGeneration(ctx context.Context, id string) (GenerationFiles,
 		return GenerationFiles{}, err
 	}
 	defer s.leave()
-	if err := s.verify(ctx); err != nil {
+	_, files, err := s.verifyCapture(ctx, id, false)
+	if err != nil {
 		return GenerationFiles{}, err
 	}
-	return s.readGenerationLocked(ctx, id)
-}
-
-// readGenerationLocked requires the gate and a successful full verification.
-func (s *Store) readGenerationLocked(ctx context.Context, id string) (GenerationFiles, error) {
+	if files != nil {
+		return *files, nil
+	}
 	entry, ok := s.findGeneration(id)
 	if !ok {
 		return GenerationFiles{}, ErrNotFound
@@ -260,44 +290,7 @@ func (s *Store) readGenerationLocked(ctx context.Context, id string) (Generation
 	if !entry.Complete {
 		return GenerationFiles{}, ErrIncomplete
 	}
-	directory, err := s.openGeneration(entry)
-	if err != nil {
-		return GenerationFiles{}, err
-	}
-	defer directory.Close()
-	config, actual, err := readRegular(ctx, directory, configName, MaxConfigBytes)
-	if err != nil {
-		return GenerationFiles{}, err
-	}
-	if actual.Identity != entry.Config.Identity || actual.Digest != entry.Config.SHA256 {
-		return GenerationFiles{}, ErrUnavailable
-	}
-	result := GenerationFiles{Generation: publicGeneration(entry), Config: config}
-	returned := false
-	defer func() {
-		if !returned {
-			clear(result.Config)
-			clear(result.Master)
-		}
-	}()
-	if entry.Master != nil {
-		master, actual, err := readRegular(ctx, directory, masterName, 32)
-		if err != nil {
-			return GenerationFiles{}, err
-		}
-		result.Master = master
-		if actual.Identity != entry.Master.Identity || actual.Digest != entry.Master.SHA256 {
-			return GenerationFiles{}, ErrUnavailable
-		}
-	}
-	if err := s.checkRoot(ctx); err != nil {
-		return GenerationFiles{}, err
-	}
-	if err := checkNamed(s.directory, generationName(id), entry.Directory, true); err != nil {
-		return GenerationFiles{}, err
-	}
-	returned = true
-	return result, nil
+	return GenerationFiles{}, ErrUnavailable
 }
 
 // MasterKeyPath is a compatibility adapter for the existing vault loader.

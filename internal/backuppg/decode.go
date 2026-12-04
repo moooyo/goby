@@ -43,10 +43,24 @@ type DecodeOptions struct {
 // A context cannot interrupt an arbitrary blocked io.Reader: the caller must
 // also cancel or close the process pipe that supplies input.
 func Decode(ctx context.Context, input io.Reader, catalog Catalog, sink CopySink, options DecodeOptions) error {
+	if sink == nil {
+		return ErrArchive
+	}
+	return decodeStream(ctx, input, catalog, sink, nil, options)
+}
+
+func decodeValidateRows(ctx context.Context, input io.Reader, catalog Catalog, expectedRows map[string]int64, options DecodeOptions) error {
+	if expectedRows == nil {
+		return ErrArchive
+	}
+	return decodeStream(ctx, input, catalog, nil, expectedRows, options)
+}
+
+func decodeStream(ctx context.Context, input io.Reader, catalog Catalog, sink CopySink, expectedRows map[string]int64, options DecodeOptions) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if input == nil || sink == nil {
+	if input == nil || (sink == nil && expectedRows == nil) {
 		return ErrArchive
 	}
 	if options.MaxBytes == 0 {
@@ -63,7 +77,7 @@ func Decode(ctx context.Context, input io.Reader, catalog Catalog, sink CopySink
 		return err
 	}
 	d := dumpDecoder{
-		ctx: ctx, sink: sink, tables: tables, sequences: sequences,
+		ctx: ctx, sink: sink, expectedRows: expectedRows, tables: tables, sequences: sequences,
 		rowsMax:                  options.MaxRowBytes,
 		reader:                   bufio.NewReaderSize(&decodeInput{ctx: ctx, input: input, remaining: options.MaxBytes}, 32<<10),
 		allowEmptyManagedArtwork: options.AllowEmptyManagedArtwork,
@@ -107,6 +121,7 @@ type dumpDecoder struct {
 	ctx                      context.Context
 	reader                   *bufio.Reader
 	sink                     CopySink
+	expectedRows             map[string]int64
 	tables                   map[string]*decodeTable
 	sequences                map[string]*decodeSequence
 	rowsMax                  int64
@@ -238,6 +253,18 @@ func (d *dumpDecoder) entries() error {
 			if table.seen || d.sequenceOn || statement != table.header {
 				return ErrArchive
 			}
+			if d.sink == nil {
+				rows, err := d.validateCopyBlock(len(table.spec.Columns))
+				if err != nil {
+					return err
+				}
+				expected, exists := d.expectedRows[table.spec.Name]
+				if !exists || rows != expected {
+					return ErrArchive
+				}
+				table.seen = true
+				continue
+			}
 			data := &decodeCopyReader{decoder: d, columnCount: len(table.spec.Columns)}
 			data.active.Store(true)
 			rows, err := d.sink.Copy(d.ctx, table.spec, data)
@@ -274,10 +301,14 @@ func (d *dumpDecoder) entries() error {
 			if err != nil {
 				return err
 			}
-			if err := d.sink.SetSequence(d.ctx, sequence.spec, value, called); err != nil {
-				if contextErr := d.ctx.Err(); contextErr != nil {
-					return contextErr
+			if d.sink != nil {
+				if err := d.sink.SetSequence(d.ctx, sequence.spec, value, called); err != nil {
+					if contextErr := d.ctx.Err(); contextErr != nil {
+						return contextErr
+					}
+					return err
 				}
+			} else if err := d.ctx.Err(); err != nil {
 				return err
 			}
 			d.sequenceOn = true
@@ -331,6 +362,33 @@ func (d *dumpDecoder) footer() error {
 	}
 }
 
+func (d *dumpDecoder) validateCopyBlock(columnCount int) (int64, error) {
+	var rows int64
+	limit := max(d.rowsMax, 3)
+	for {
+		if err := d.ctx.Err(); err != nil {
+			return 0, err
+		}
+		line, err := d.line(limit)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return 0, ErrArchive
+			}
+			return 0, err
+		}
+		if bytes.Equal(line, []byte("\\.\n")) {
+			return rows, nil
+		}
+		if int64(len(line)) > d.rowsMax {
+			return 0, ErrLimit
+		}
+		if !decodeCopyRow(line, columnCount) {
+			return 0, ErrArchive
+		}
+		rows++
+	}
+}
+
 func (d *dumpDecoder) completeOmittedArtwork() error {
 	if !d.allowEmptyManagedArtwork {
 		return nil
@@ -341,6 +399,14 @@ func (d *dumpDecoder) completeOmittedArtwork() error {
 		}
 		if err := d.ctx.Err(); err != nil {
 			return err
+		}
+		if d.sink == nil {
+			expected, exists := d.expectedRows[table.spec.Name]
+			if !exists || expected != 0 {
+				return ErrArchive
+			}
+			table.seen = true
+			continue
 		}
 		rows, err := d.sink.Copy(d.ctx, table.spec, strings.NewReader(""))
 		if contextErr := d.ctx.Err(); contextErr != nil {

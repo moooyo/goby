@@ -98,7 +98,7 @@ func TestPostgreSQLPhase3MaximumManagedArtworkDumpValidatesAndRestores(t *testin
 		expectedRows[table.Name] = table.Rows
 	}
 	err = decodeCommand(ctx, options, archive, func(decoded io.Reader) error {
-		return Decode(ctx, decoded, catalog, &dumpValidationSink{expected: expectedRows}, DecodeOptions{
+		return decodeValidateRows(ctx, decoded, catalog, expectedRows, DecodeOptions{
 			MaxBytes: options.MaxDumpBytes, MaxRowBytes: 32 << 20,
 		})
 	})

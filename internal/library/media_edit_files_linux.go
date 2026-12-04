@@ -25,28 +25,30 @@ func mediaEditSameFilesystem(a, b os.FileInfo) bool {
 	return ok && other && first.Dev == second.Dev
 }
 
-func mediaEditTrustedToolPath(path string) error {
+func mediaEditTrustedToolPath(path string) (os.FileInfo, error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
-		return ErrUnavailable
+		return nil, ErrUnavailable
 	}
+	var leaf os.FileInfo
 	for current := path; ; current = filepath.Dir(current) {
 		info, err := os.Lstat(current)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		stat, ok := info.Sys().(*syscall.Stat_t)
 		if !ok || stat.Uid != 0 || info.Mode().Perm()&0022 != 0 || info.Mode()&os.ModeSymlink != 0 {
-			return ErrUnavailable
+			return nil, ErrUnavailable
 		}
 		if current == path {
 			if !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
-				return ErrUnavailable
+				return nil, ErrUnavailable
 			}
+			leaf = info
 		} else if !info.IsDir() {
-			return ErrUnavailable
+			return nil, ErrUnavailable
 		}
 		if current == string(filepath.Separator) {
-			return nil
+			return leaf, nil
 		}
 	}
 }

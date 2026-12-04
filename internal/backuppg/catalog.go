@@ -89,7 +89,7 @@ func decodeCatalogBaseline(version int64, data []byte) (Catalog, []backupformat.
 		return Catalog{}, nil, ErrSchema
 	}
 	expected, err := compiledMigrations(version)
-	if err != nil || !equalJSON(expected, baseline.Migrations) {
+	if err != nil || !sameMigrations(expected, baseline.Migrations) {
 		return Catalog{}, nil, ErrSchema
 	}
 	// JSON string escapes and indentation are transport details. Normalize

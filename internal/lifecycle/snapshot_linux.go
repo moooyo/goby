@@ -15,14 +15,21 @@ func (s *Store) ReadGenerationSnapshot(ctx context.Context, id string) (Generati
 		return GenerationSnapshot{}, err
 	}
 	defer s.leave()
-	if err := s.verify(ctx); err != nil {
-		return GenerationSnapshot{}, err
-	}
-	files, err := s.readGenerationLocked(ctx, id)
+	_, files, err := s.verifyCapture(ctx, id, false)
 	if err != nil {
 		return GenerationSnapshot{}, err
 	}
-	result := GenerationSnapshot{Files: files}
+	if files == nil {
+		entry, ok := s.findGeneration(id)
+		if !ok {
+			return GenerationSnapshot{}, ErrNotFound
+		}
+		if !entry.Complete {
+			return GenerationSnapshot{}, ErrIncomplete
+		}
+		return GenerationSnapshot{}, ErrUnavailable
+	}
+	result := GenerationSnapshot{Files: *files}
 	returned := false
 	defer func() {
 		if !returned {
@@ -51,21 +58,21 @@ func (s *Store) ReadCurrent(ctx context.Context) (Snapshot, error) {
 		return Snapshot{}, err
 	}
 	defer s.leave()
-	if err := s.verify(ctx); err != nil {
+	verified, files, err := s.verifyCapture(ctx, "", true)
+	if err != nil {
 		return Snapshot{}, err
 	}
-	result := Snapshot{State: s.stateOf(s.active)}
+	result := Snapshot{State: verified.current}
 	if result.State.GenerationID == "" {
 		if err := ctx.Err(); err != nil {
 			return Snapshot{}, err
 		}
 		return result, nil
 	}
-	files, err := s.readGenerationLocked(ctx, result.State.GenerationID)
-	if err != nil {
-		return Snapshot{}, err
+	if files == nil {
+		return Snapshot{}, ErrUnavailable
 	}
-	result.Files = files
+	result.Files = *files
 	returned := false
 	defer func() {
 		if !returned {

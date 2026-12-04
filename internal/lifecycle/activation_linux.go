@@ -12,10 +12,11 @@ func (s *Store) Plan(ctx context.Context, expected State, candidate Candidate) (
 		return Plan{}, err
 	}
 	defer s.leave()
-	if err := s.verify(ctx); err != nil {
+	verified, err := s.verifyLifecycle(ctx)
+	if err != nil {
 		return Plan{}, err
 	}
-	if s.journal != nil || expected != s.stateOf(s.active) || expected.Revision == ^uint64(0) {
+	if s.journal != nil || expected != verified.current || expected.Revision == ^uint64(0) {
 		return Plan{}, ErrConflict
 	}
 	entry, ok := s.findGeneration(candidate.GenerationID)
@@ -37,7 +38,8 @@ func (s *Store) Plan(ctx context.Context, expected State, candidate Candidate) (
 	if err != nil {
 		return Plan{}, err
 	}
-	journal := activationJournal{Version: 1, DeploymentID: s.marker.DeploymentID, ID: id, Before: s.active, BeforeDigest: expected.Digest, After: manifest, AfterDigest: s.stateOf(&manifest).Digest}
+	afterState := s.stateOf(&manifest)
+	journal := activationJournal{Version: 1, DeploymentID: s.marker.DeploymentID, ID: id, Before: s.active, BeforeDigest: expected.Digest, After: manifest, AfterDigest: afterState.Digest}
 	data, _ := encode(journal)
 	file, err := s.atomicWrite(ctx, journalName, data, s.journalFile)
 	if err != nil {
@@ -45,18 +47,7 @@ func (s *Store) Plan(ctx context.Context, expected State, candidate Candidate) (
 	}
 	s.journal = &journal
 	s.journalFile = file
-	return *s.plan(), nil
-}
-
-func (s *Store) plan() *Plan {
-	if s.journal == nil {
-		return nil
-	}
-	value := &Plan{ID: s.journal.ID, Before: s.stateOf(s.journal.Before), After: s.stateOf(&s.journal.After), Status: PlanPrepared}
-	if s.stateOf(s.active) == value.After {
-		value.Status = PlanActivated
-	}
-	return value
+	return Plan{ID: id, Before: verified.current, After: afterState, Status: PlanPrepared}, nil
 }
 
 func (s *Store) Pending(ctx context.Context) (*Plan, error) {
@@ -64,10 +55,11 @@ func (s *Store) Pending(ctx context.Context) (*Plan, error) {
 		return nil, err
 	}
 	defer s.leave()
-	if err := s.verify(ctx); err != nil {
+	verified, err := s.verifyLifecycle(ctx)
+	if err != nil {
 		return nil, err
 	}
-	return s.plan(), nil
+	return verified.plan, nil
 }
 
 // Activate publishes a prepared manifest with an exact current-state CAS.
@@ -81,17 +73,17 @@ func (s *Store) Activate(ctx context.Context, planID string) (State, error) {
 		return State{}, err
 	}
 	defer s.leave()
-	if err := s.verify(ctx); err != nil {
+	verified, err := s.verifyLifecycle(ctx)
+	if err != nil {
 		return State{}, err
 	}
-	if s.journal == nil || s.journal.ID != planID {
+	if verified.plan == nil || verified.plan.ID != planID {
 		return State{}, ErrConflict
 	}
-	plan := s.plan()
-	if plan.Status == PlanActivated {
-		return plan.After, nil
+	if verified.plan.Status == PlanActivated {
+		return verified.plan.After, nil
 	}
-	if s.stateOf(s.active) != plan.Before {
+	if verified.current != verified.plan.Before {
 		return State{}, ErrConflict
 	}
 	data, _ := encode(s.journal.After)
@@ -102,7 +94,7 @@ func (s *Store) Activate(ctx context.Context, planID string) (State, error) {
 	manifest := s.journal.After
 	s.active = &manifest
 	s.activeFile = file
-	return s.stateOf(s.active), nil
+	return verified.plan.After, nil
 }
 
 // Finish acknowledges only filesystem publication. It says nothing about
@@ -115,13 +107,14 @@ func (s *Store) Finish(ctx context.Context, planID string) error {
 		return err
 	}
 	defer s.leave()
-	if err := s.verify(ctx); err != nil {
+	verified, err := s.verifyLifecycle(ctx)
+	if err != nil {
 		return err
 	}
-	if s.journal == nil || s.journal.ID != planID || s.plan().Status != PlanActivated {
+	if verified.plan == nil || verified.plan.ID != planID || verified.plan.Status != PlanActivated {
 		return ErrConflict
 	}
-	s.registry.BaselineDigest = s.stateOf(s.active).Digest
+	s.registry.BaselineDigest = verified.current.Digest
 	if err := s.persistRegistry(ctx); err != nil {
 		return err
 	}
@@ -143,10 +136,11 @@ func (s *Store) Abort(ctx context.Context, planID string) error {
 		return err
 	}
 	defer s.leave()
-	if err := s.verify(ctx); err != nil {
+	verified, err := s.verifyLifecycle(ctx)
+	if err != nil {
 		return err
 	}
-	if s.journal == nil || s.journal.ID != planID || s.plan().Status != PlanPrepared {
+	if verified.plan == nil || verified.plan.ID != planID || verified.plan.Status != PlanPrepared {
 		return ErrConflict
 	}
 	if err := s.removeTracked(ctx, journalName, s.journalFile); err != nil {
