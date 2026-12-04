@@ -190,6 +190,10 @@ func (s *Store) TouchClientSessionFromAddress(ctx context.Context, principal Pri
 		} else if steady {
 			return nil
 		}
+	} else if handled, err := s.tryTouchEmbySessionFastPath(ctx, principal, peerIP); err != nil {
+		return err
+	} else if handled {
+		return nil
 	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
