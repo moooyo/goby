@@ -104,6 +104,29 @@ func TestP9TokenTimeUpdateSingleRTTAsyncWALAndReversion(t *testing.T) {
 		t.Fatalf("expected 1 SQL statement for auth+write flush TimeUpdate, got %d", got)
 	}
 
+	// 2b. Users updated via UpdateManagedUser carry IsAdministrator and IsDisabled
+	//     mirror keys inside users.policy; they must still hit the 1-statement fast path.
+	if _, err := singlePool.Exec(ctx, `UPDATE users SET policy = COALESCE(policy, '{}'::jsonb) || '{"IsAdministrator":false,"IsDisabled":false,"EnablePlaybackRemuxing":false}'::jsonb WHERE id = $1`, owner.UserID); err != nil {
+		t.Fatalf("inject managed policy mirror keys: %v", err)
+	}
+	tracer.reset()
+	tracer.enabled.Store(true)
+	_, _, _, handled, err = store.ReportTokenTimeUpdateFastPath(ctx, digest, "127.0.0.1", "", PlaybackReport{
+		PlaySessionID: started.ID,
+		ItemID:        ids[0],
+		MediaSourceID: media.SourceID(ids[0]),
+		Event:         "Progress",
+		EventName:     "TimeUpdate",
+		PositionTicks: playSessionPosition(56 * media.TicksPerSecond),
+	})
+	tracer.enabled.Store(false)
+	if err != nil || !handled {
+		t.Fatalf("managed-policy user with IsAdministrator/IsDisabled keys missed fast path: handled=%v err=%v", handled, err)
+	}
+	if got := len(tracer.snapshot()); got != 1 {
+		t.Fatalf("expected 1 SQL statement for managed-policy user, got %d", got)
+	}
+
 	// 3. Mismatched SessionID, stale last_seen_at (>14s), and revoked session must return handled=false.
 	_, _, _, handled, err = store.ReportTokenTimeUpdateFastPath(ctx, digest, "127.0.0.1", "wrong-session", PlaybackReport{
 		PlaySessionID: started.ID, ItemID: ids[0], Event: "Progress", EventName: "TimeUpdate", PositionTicks: playSessionPosition(56 * media.TicksPerSecond),

@@ -409,7 +409,8 @@ func defaultUnrestrictedPlaybackPolicySQL(localPeerParam string) string {
 						WHEN kv.k = 'EnableAllFolders' THEN NOT (kv.v = 'true'::jsonb OR (u.is_administrator AND jsonb_typeof(kv.v) = 'boolean'))
 						WHEN kv.k = 'EnableAllDevices' THEN kv.v <> 'true'::jsonb
 						WHEN kv.k = 'EnableRemoteAccess' THEN NOT (kv.v = 'true'::jsonb OR (jsonb_typeof(kv.v) = 'boolean' AND (auth.kind = 'admin' OR ` + localPeerParam + `::boolean)))
-						WHEN kv.k IN ('IsHidden', 'IsHiddenRemotely', 'IsHiddenFromUnusedDevices',
+						WHEN kv.k IN ('IsAdministrator', 'IsDisabled',
+							'IsHidden', 'IsHiddenRemotely', 'IsHiddenFromUnusedDevices',
 							'AllowTagOrRating', 'IsTagBlockingModeInclusive',
 							'EnableUserPreferenceAccess', 'EnableRemoteControlOfOtherUsers',
 							'EnableSharedDeviceControl', 'EnableAudioPlaybackTranscoding',
