@@ -47,6 +47,20 @@ func (phase localIngestPhase) predicate() string {
 	return `q.import_images`
 }
 
+func (phase localIngestPhase) duePredicate() string {
+	if phase == localIngestNFO {
+		return `(q.nfo_retry_at<=clock_timestamp() OR run.source IN ('manual','compatibility','startup'))`
+	}
+	return `(q.images_retry_at<=clock_timestamp() OR run.source IN ('manual','compatibility','startup'))`
+}
+
+func (phase localIngestPhase) libraryPredicate() string {
+	if phase == localIngestNFO {
+		return `AND COALESCE((l.options->>'EnableLocalMetadata')::boolean,true)`
+	}
+	return ``
+}
+
 func (phase localIngestPhase) pending(request scanMetadataImport) bool {
 	if phase == localIngestNFO {
 		return request.nfo
@@ -79,10 +93,10 @@ func SnapshotLocalMetadataIngestChildrenForLibraries(tx OwnedTx, runID, key stri
 		query += ` AND l.id=ANY($3::text[])`
 		args = append(args, libraryIDs)
 	}
-	query += ` AND EXISTS(
+	query += ` ` + phase.libraryPredicate() + ` AND EXISTS(
 		SELECT 1 FROM scan_jobs j JOIN local_metadata_ingest q ON q.scan_job_id=j.id JOIN items i ON i.id=q.item_id
 		WHERE j.library_id=l.id AND i.library_id=l.id AND j.status='Completed' AND j.finished_at<=run.created_at
-		AND ` + phase.predicate() + ` AND ` + database.CatalogPathVisibleSQL("i") + `
+		AND ` + phase.predicate() + ` AND ` + phase.duePredicate() + ` AND ` + database.CatalogPathVisibleSQL("i") + `
 		AND ` + scanIngestAutomaticGenerationSQL + `)`
 	tag, err := tx.Exec(query, args...)
 	return tag.RowsAffected(), err
@@ -126,6 +140,7 @@ var (
 func (phase localIngestPhase) pageSQL() string {
 	return metadataIngestTargetBase + ` AND ` + phase.predicate() + ` AND q.item_id>$2 AND EXISTS(
 		SELECT 1 FROM task_runs run WHERE run.id=$4 AND j.finished_at<=run.created_at
+		AND ` + phase.duePredicate() + `
 		AND ` + scanIngestAutomaticGenerationSQL + `) ORDER BY q.item_id LIMIT $3`
 }
 
@@ -294,6 +309,7 @@ func (s *Store) importLocalScanPhase(ctx context.Context, childID, libraryID str
 					if sidecarAdmissionRetryable(err) {
 						if attempt == 2 {
 							warnings = true
+							_ = s.recordLocalMetadataIngestRetry(ctx, grant, target, phase)
 							break
 						}
 						if err := waitSidecarRetryBackoff(ctx); err != nil {
@@ -318,6 +334,7 @@ func (s *Store) importLocalScanPhase(ctx context.Context, childID, libraryID str
 						}
 						if metadataIngestUncertainOnly(err) {
 							warnings = true
+							_ = s.recordLocalMetadataIngestRetry(ctx, grant, target, phase)
 						} else {
 							return err
 						}
@@ -593,6 +610,33 @@ func (s *Store) retireLocalMetadataImport(ctx context.Context, tx pgx.Tx,
 		}
 	}
 	return nil
+}
+
+const localMetadataIngestMaxAttempts = 3
+
+func (s *Store) recordLocalMetadataIngestRetry(ctx context.Context, grant *internalTaskSourceGrant, target metadataIngestTarget, phase localIngestPhase) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	statement := `UPDATE local_metadata_ingest
+		SET images_attempts=LEAST(images_attempts+1,$3),
+			images_retry_at=CASE WHEN images_attempts+1>=$3 THEN 'infinity' ELSE clock_timestamp()+((images_attempts+1)*interval '15 minutes') END
+		WHERE item_id=$1 AND scan_job_id=$2 AND import_images`
+	if phase == localIngestNFO {
+		statement = `UPDATE local_metadata_ingest
+		SET nfo_attempts=LEAST(nfo_attempts+1,$3),
+			nfo_retry_at=CASE WHEN nfo_attempts+1>=$3 THEN 'infinity' ELSE clock_timestamp()+((nfo_attempts+1)*interval '15 minutes') END
+		WHERE item_id=$1 AND scan_job_id=$2 AND import_nfo`
+	}
+	return s.WithOwnedTx(ctx, func(tx OwnedTx) error {
+		if err := grant.fence(tx); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(statement, target.id, target.jobID, localMetadataIngestMaxAttempts); err != nil {
+			return err
+		}
+		return grant.fence(tx)
+	})
 }
 
 func (s *Store) finishMetadataIngest(ctx context.Context, check, finish func(context.Context, pgx.Tx) error) (resultErr error) {

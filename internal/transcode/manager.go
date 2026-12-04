@@ -139,6 +139,7 @@ type managedJob struct {
 	stopCode             string
 	started              time.Time
 	lastProgress         time.Time
+	lastAuditAt          time.Time
 	outputTicks          int64
 	progressSize         int64
 	hlsClocks            [MaxHLSRenditions]HLSMuxClock
@@ -1487,7 +1488,7 @@ func (m *Manager) loop() {
 		// Reader releases and queue changes must not turn every HTTP artifact
 		// request into a full scan of every retained output directory.
 		m.schedule()
-		m.maintainJobs(periodic)
+		m.maintainJobsWithThrottle(periodic, true)
 		m.schedule()
 	}
 }
@@ -1767,13 +1768,24 @@ func runnerErrorCode(err error) string {
 
 func (m *Manager) maintain() { m.maintainJobs(true) }
 
-func (m *Manager) maintainJobs(periodic bool) {
+func (m *Manager) maintainJobs(periodic bool) { m.maintainJobsWithThrottle(periodic, false) }
+
+func (m *Manager) maintainJobsWithThrottle(periodic, throttleCompleted bool) {
+	nowAudit := time.Now()
 	m.mu.Lock()
 	var jobs []*managedJob
+	hasUnfinished := false
 	for _, j := range m.jobs {
+		if !j.finished {
+			hasUnfinished = true
+		}
 		if !j.reclaiming && j.directory &&
 			(j.running || j.record.State == "completed" || readableSealedProduction(j)) &&
 			(periodic || j.mediaReady && !j.ready) {
+			if throttleCompleted && !j.running && j.record.State == "completed" && !j.accountingPending && j.ready &&
+				!j.lastAuditAt.IsZero() && nowAudit.Sub(j.lastAuditAt) < completedCacheAuditInterval {
+				continue
+			}
 			jobs = append(jobs, j)
 		}
 	}
@@ -1871,6 +1883,11 @@ func (m *Manager) maintainJobs(periodic bool) {
 			if changed {
 				m.notifyLocked(j)
 			}
+			if inspection.auditComplete && !j.running && j.record.State == "completed" && ready {
+				j.lastAuditAt = time.Now()
+			} else if !inspection.auditComplete {
+				j.lastAuditAt = time.Time{}
+			}
 		}
 		m.mu.Unlock()
 		j.filesMu.Unlock()
@@ -1878,7 +1895,7 @@ func (m *Manager) maintainJobs(periodic bool) {
 	}
 	var free int64
 	var freeErr error
-	if periodic {
+	if periodic && hasUnfinished {
 		m.filesMu.RLock()
 		free, freeErr = m.cache.FreeBytes()
 		m.filesMu.RUnlock()

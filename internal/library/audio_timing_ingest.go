@@ -34,6 +34,8 @@ func (state *scanState) queueAudioTimingIngest(tx pgx.Tx, itemID string, probeVe
 		SELECT i.id,$2,`+MediaOperationSourceRevisionSQL+`,$3 FROM items i WHERE i.id=$1
 		ON CONFLICT(item_id) DO UPDATE SET scan_job_id=EXCLUDED.scan_job_id,source_revision=EXCLUDED.source_revision,
 		probe_version=EXCLUDED.probe_version,completed_at=NULL,
+		attempts=CASE WHEN `+sameAudioTimingRevisionSQL+`
+			THEN audio_timing_ingest.attempts ELSE 0 END,
 		retry_at=CASE WHEN `+sameAudioTimingRevisionSQL+`
 			THEN audio_timing_ingest.retry_at ELSE '-infinity' END,
 		queued_at=CASE WHEN `+sameAudioTimingRevisionSQL+`
@@ -119,10 +121,11 @@ func (s *Store) buildIngestedAudioTiming(ctx context.Context, childID, libraryID
 			after = target.itemID
 			written, err := s.indexIngestedAudioTiming(ctx, grant, target, analyze)
 			if err != nil {
-				if !videoSeekIngestDeferred(err) {
-					return err
+				if audioTimingIngestRetryable(ctx, err) {
+					_ = s.recordAudioTimingRetry(ctx, grant, target)
+					continue
 				}
-				continue
+				return err
 			}
 			if written {
 				progress.Updated++
@@ -339,4 +342,42 @@ func (s *Store) indexIngestedAudioTiming(ctx context.Context, grant *internalTas
 	}
 	committed = true
 	return true, nil
+}
+
+const audioTimingMaxAttempts = 3
+
+func audioTimingIngestRetryable(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, ErrUnavailable) || errors.Is(err, ErrForbidden) ||
+		errors.Is(err, errSidecarRetirementUnknown) || errors.Is(err, errSidecarRollbackUnknown) ||
+		errors.Is(err, media.ErrProcessRetirementUnknown) {
+		return false
+	}
+	var retirement *storageObservationRetirementFailure
+	if errors.As(err, &retirement) {
+		return false
+	}
+	return true
+}
+
+func (s *Store) recordAudioTimingRetry(ctx context.Context, grant *internalTaskSourceGrant, target audioTimingIngestTarget) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return s.WithOwnedTx(ctx, func(tx OwnedTx) error {
+		if err := grant.fence(tx); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`UPDATE audio_timing_ingest
+			SET attempts=LEAST(attempts+1,$4),
+				retry_at=CASE WHEN attempts+1>=$4 THEN 'infinity' ELSE clock_timestamp()+((attempts+1)*interval '15 minutes') END,
+				completed_at=CASE WHEN attempts+1>=$4 THEN clock_timestamp() ELSE completed_at END
+			WHERE item_id=$1 AND scan_job_id=$2 AND source_revision=$3 AND completed_at IS NULL`,
+			target.itemID, target.jobID, target.revision, audioTimingMaxAttempts)
+		if err != nil {
+			return err
+		}
+		return grant.fence(tx)
+	})
 }

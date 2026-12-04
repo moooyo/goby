@@ -53,7 +53,7 @@ func (r *mediaAnalysisRuntime) reusePreview(ctx context.Context, task tasks.Work
 			return false, library.ErrAnalysisSourceChanged
 		}
 		seen[reference.Width] = true
-		lease, err := r.cache.Acquire(ctx, reference.CacheKey, reference.Seal, strconv.Itoa(reference.Width)+".bif")
+		lease, err := r.cache.AcquireVerified(ctx, reference.CacheKey, reference.Seal, strconv.Itoa(reference.Width)+".bif")
 		if errors.Is(err, analysiscache.ErrNotFound) || errors.Is(err, analysiscache.ErrBusy) {
 			return false, nil
 		}

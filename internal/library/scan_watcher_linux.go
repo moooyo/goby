@@ -325,7 +325,7 @@ func (w *localDirectoryWatcher) watchDirectoryTree(libraryID, rootPath, startDir
 		clean := filepath.Clean(path)
 		if clean != rootPath {
 			base := filepath.Base(clean)
-			if ignoredName(base) || database.CatalogPathExcluded(base, true) {
+			if ignoredName(base) || database.CatalogPathExcluded(base, true) || watcherManagedSidecarSubdir(filepath.Dir(clean), base) {
 				return fs.SkipDir
 			}
 		}
@@ -428,7 +428,7 @@ func (w *localDirectoryWatcher) handleEvent(wd int32, mask uint32, name string, 
 		}
 		return
 	}
-	if watcherIgnoredFilename(name) {
+	if watcherIgnoredFilename(name) || watcherManagedSidecarSubdir(dir.path, name) {
 		return
 	}
 	isDir := mask&unix.IN_ISDIR != 0

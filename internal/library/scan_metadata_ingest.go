@@ -185,6 +185,8 @@ const metadataIngestSourceKeySQL = `jsonb_build_array(i.root_id,i.relative_path,
 	i.file_identity,i.file_size,extract(epoch FROM i.modified_at),i.media_operation_source_revision,
 	r.binding_revision)::text`
 
+const sameMetadataIngestSourceSQL = `(local_metadata_ingest.source_key,local_metadata_ingest.directory_identity)=(EXCLUDED.source_key,EXCLUDED.directory_identity)`
+
 const queueScanMetadataImportSQL = `INSERT INTO local_metadata_ingest
 	(item_id,scan_job_id,directory_identity,source_key,index_number,parent_index_number,parent_number_defined,import_nfo,import_images,enrich_online)
 	SELECT i.id,$2,$3,` + metadataIngestSourceKeySQL + `,$4,$5,$6,$7,$8,$9
@@ -193,7 +195,11 @@ const queueScanMetadataImportSQL = `INSERT INTO local_metadata_ingest
 	source_key=EXCLUDED.source_key,index_number=EXCLUDED.index_number,parent_index_number=EXCLUDED.parent_index_number,
 	parent_number_defined=EXCLUDED.parent_number_defined,
 	import_nfo=EXCLUDED.import_nfo OR ($10::boolean AND local_metadata_ingest.import_nfo),
-	import_images=EXCLUDED.import_images,enrich_online=EXCLUDED.enrich_online`
+	import_images=EXCLUDED.import_images,enrich_online=EXCLUDED.enrich_online,
+	nfo_attempts=CASE WHEN `+sameMetadataIngestSourceSQL+` THEN local_metadata_ingest.nfo_attempts ELSE 0 END,
+	nfo_retry_at=CASE WHEN `+sameMetadataIngestSourceSQL+` THEN local_metadata_ingest.nfo_retry_at ELSE '-infinity' END,
+	images_attempts=CASE WHEN `+sameMetadataIngestSourceSQL+` THEN local_metadata_ingest.images_attempts ELSE 0 END,
+	images_retry_at=CASE WHEN `+sameMetadataIngestSourceSQL+` THEN local_metadata_ingest.images_retry_at ELSE '-infinity' END`
 
 // A request is visible to background work only after the same scan's terminal
 // checkpoint. Item writes and their request share the original scan transaction.
@@ -365,7 +371,8 @@ func (s *Store) finishScanIngestWork(tx OwnedTx, job Job) error {
 		return nil
 	}
 	var local, online, seek, audioTiming, dolbyVision bool
-	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM local_metadata_ingest WHERE scan_job_id=$1 AND (import_nfo OR import_images)),
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM local_metadata_ingest WHERE scan_job_id=$1
+			AND ((import_nfo AND nfo_retry_at<=clock_timestamp()) OR (import_images AND images_retry_at<=clock_timestamp()))),
 		EXISTS(SELECT 1 FROM local_metadata_ingest WHERE scan_job_id=$1 AND enrich_online AND NOT import_nfo AND NOT import_images),
 		EXISTS(SELECT 1 FROM video_seek_ingest WHERE scan_job_id=$1 AND indexes IS NULL AND retry_at<=clock_timestamp()),
 		EXISTS(SELECT 1 FROM audio_timing_ingest WHERE scan_job_id=$1 AND completed_at IS NULL AND retry_at<=clock_timestamp()),

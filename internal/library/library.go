@@ -174,12 +174,13 @@ type storeOptions struct {
 type Option func(*storeOptions) error
 
 type scanTask struct {
-	job         Job
-	ctx         context.Context
-	cancel      context.CancelFunc
-	authorityMu sync.Mutex
-	authority   atomic.Pointer[scanOperationAuthority]
-	progress    scanProgressCheckpoint
+	job            Job
+	ctx            context.Context
+	cancel         context.CancelFunc
+	authorityMu    sync.Mutex
+	authority      atomic.Pointer[scanOperationAuthority]
+	progress       scanProgressCheckpoint
+	catalogDeleted bool
 }
 
 // Store runs exactly two scan workers. Administrators must be authorized by the

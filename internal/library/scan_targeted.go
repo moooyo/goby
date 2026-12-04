@@ -728,6 +728,7 @@ func (s *Store) reconcileTargetedMissingItems(task *scanTask, library Library, c
 	}
 	var affectedAlbums []string
 	abortedObservation := false
+	deletedAny := false
 	err = s.withOwnedTxCallback(raw, func(tx OwnedTx) error {
 		proofCtx, cancelProof, err := scanReconciliationProofContext(task.ctx, tx)
 		if err != nil {
@@ -821,6 +822,7 @@ func (s *Store) reconcileTargetedMissingItems(task *scanTask, library Library, c
 			deleteIDs, library.ID, rootIDs); err != nil {
 			return err
 		}
+		deletedAny = true
 		if err := before.record(task.ctx, raw, nil); err != nil {
 			return err
 		}
@@ -846,6 +848,9 @@ func (s *Store) reconcileTargetedMissingItems(task *scanTask, library Library, c
 	})
 	if errors.Is(err, errTargetedReconciliationRetain) || abortedObservation {
 		return nil, nil
+	}
+	if err == nil && deletedAny {
+		task.catalogDeleted = true
 	}
 	if err != nil {
 		return nil, err

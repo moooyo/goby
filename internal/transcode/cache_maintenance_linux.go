@@ -685,6 +685,7 @@ func (c *cacheRoot) MaintainPlanJob(id string, plan Plan, budget int) (result ca
 	if !s.seeded {
 		result.pending = true
 	}
+	result.auditComplete = err == nil && !result.pending && !s.membershipActive && s.audit == nil && len(s.dirty) == 0
 	return result, err
 }
 

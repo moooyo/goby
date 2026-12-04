@@ -36,6 +36,7 @@ type scannedMediaInput struct {
 	probe          *media.Info
 	unchanged      bool
 	warmPrefetched *prefetchedFile
+	warmImageHint  *prefetchedFile
 	authority      *scanProbeAuthority
 	primary        *primaryScanRead
 }

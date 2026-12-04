@@ -318,9 +318,38 @@ func decodeCurrentAnalysisAdmission(profileRaw, executionRaw []byte, revision, e
 	return profile, execution, nil
 }
 
+// AnalysisAdmissionOptions controls optional admission filtering without
+// changing the immutable snapshot contract for admitted children.
+type AnalysisAdmissionOptions struct {
+	// SkipSettled omits targets that already have a complete, current published
+	// result bound to the same source revision, configuration fingerprint,
+	// profile revision, publication epoch, and (for cohort tasks) cohort
+	// revision. Ignored when selection.Force is true or execution is unavailable.
+	SkipSettled bool
+	// PreviewCached optionally reports whether a sealed preview generation is
+	// still live in memory without performing filesystem I/O. When non-nil, a
+	// preview item is considered settled only when every required width variant
+	// references a currently live cache generation.
+	PreviewCached func(cacheKey, seal string) bool
+}
+
+type analysisSettledContext struct {
+	fingerprint   string
+	revision      int64
+	epoch         int64
+	previewWidths []int
+	options       AnalysisAdmissionOptions
+}
+
 // PrepareAnalysis performs only SQL and pure computation. Both returned closures
 // must run inside the same task admission transaction that called this method.
 func PrepareAnalysis(tx OwnedTx, taskKey string, selection AnalysisSelection, execution AnalysisExecutionProfile) (AnalysisAdmissionBinding, error) {
+	return PrepareAnalysisWithOptions(tx, taskKey, selection, execution, AnalysisAdmissionOptions{})
+}
+
+// PrepareAnalysisWithOptions behaves like PrepareAnalysis and optionally skips
+// already-settled targets on non-forced automatic runs.
+func PrepareAnalysisWithOptions(tx OwnedTx, taskKey string, selection AnalysisSelection, execution AnalysisExecutionProfile, options AnalysisAdmissionOptions) (AnalysisAdmissionBinding, error) {
 	if tx == nil || taskKey != TaskIntroAnalysisKey && taskKey != TaskCreditsAnalysisKey && taskKey != TaskPreviewGenerationKey {
 		return AnalysisAdmissionBinding{}, ErrInvalidInput
 	}
@@ -360,11 +389,21 @@ func PrepareAnalysis(tx OwnedTx, taskKey string, selection AnalysisSelection, ex
 		_, err := target.Exec(`INSERT INTO analysis_run_profiles(run_id,configuration_revision,publication_epoch,fingerprint,profile,execution) VALUES($1,$2,$3,$4,$5,$6)`, runID, revision, epoch, fingerprint, profileRaw, executionRaw)
 		return err
 	}
+	settled := analysisSettledContext{
+		fingerprint:   fingerprint,
+		revision:      revision,
+		epoch:         epoch,
+		previewWidths: execution.PreviewWidths,
+		options:       options,
+	}
+	if !execution.Available || selection.Force {
+		settled.options.SkipSettled = false
+	}
 	binding.SnapshotChildren = func(target OwnedTx, runID string) (int64, error) {
 		if target != tx {
 			return 0, ErrInvalidInput
 		}
-		return snapshotAnalysisChildren(target, runID, taskKey, selection, configuration.Profile)
+		return snapshotAnalysisChildrenWithSettled(target, runID, taskKey, selection, configuration.Profile, settled)
 	}
 	return binding, nil
 }
@@ -389,7 +428,104 @@ func analysisCohortKey(source AnalysisSource) string {
 	return string(raw)
 }
 
-func snapshotAnalysisChildren(tx OwnedTx, runID, taskKey string, selection AnalysisSelection, profile AnalysisProfile) (total int64, resultErr error) {
+type settledDetectionRecord struct {
+	sourceRevision string
+	cohortRevision string
+}
+
+func loadSettledAnalysisTargets(tx OwnedTx, refresh func() error, taskKey string, settled analysisSettledContext, targetIDs []string) (detections map[string]settledDetectionRecord, previews map[string]string, err error) {
+	if !settled.options.SkipSettled || len(targetIDs) == 0 {
+		return nil, nil, nil
+	}
+	if err := refresh(); err != nil {
+		return nil, nil, err
+	}
+	switch taskKey {
+	case TaskIntroAnalysisKey, TaskCreditsAnalysisKey:
+		table := "analysis_detections"
+		if taskKey == TaskCreditsAnalysisKey {
+			table = "analysis_credits_detections"
+		}
+		rows, err := tx.Query(`SELECT item_id,source_revision,cohort_revision FROM `+table+`
+			WHERE item_id=ANY($1::text[]) AND profile_fingerprint=$2 AND profile_revision=$3 AND publication_epoch=$4`,
+			targetIDs, settled.fingerprint, settled.revision, settled.epoch)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer rows.Close()
+		detections = make(map[string]settledDetectionRecord, len(targetIDs))
+		for rows.Next() {
+			var itemID string
+			var record settledDetectionRecord
+			if err := rows.Scan(&itemID, &record.sourceRevision, &record.cohortRevision); err != nil {
+				return nil, nil, err
+			}
+			detections[itemID] = record
+		}
+		return detections, nil, rows.Err()
+	case TaskPreviewGenerationKey:
+		if len(settled.previewWidths) == 0 {
+			return nil, nil, nil
+		}
+		allowedWidths := make(map[int]bool, len(settled.previewWidths))
+		for _, width := range settled.previewWidths {
+			allowedWidths[width] = true
+		}
+		rows, err := tx.Query(`SELECT item_id,width,source_revision,cache_key,seal FROM analysis_previews
+			WHERE item_id=ANY($1::text[]) AND profile_fingerprint=$2 AND profile_revision=$3 AND publication_epoch=$4`,
+			targetIDs, settled.fingerprint, settled.revision, settled.epoch)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer rows.Close()
+		type previewTrack struct {
+			sourceRevision string
+			widths         map[int]bool
+			mismatch       bool
+		}
+		tracks := make(map[string]*previewTrack, len(targetIDs))
+		for rows.Next() {
+			var itemID, sourceRevision, cacheKey, seal string
+			var width int
+			if err := rows.Scan(&itemID, &width, &sourceRevision, &cacheKey, &seal); err != nil {
+				return nil, nil, err
+			}
+			if !allowedWidths[width] {
+				continue
+			}
+			if settled.options.PreviewCached != nil && !settled.options.PreviewCached(cacheKey, seal) {
+				continue
+			}
+			track := tracks[itemID]
+			if track == nil {
+				track = &previewTrack{sourceRevision: sourceRevision, widths: make(map[int]bool, len(settled.previewWidths))}
+				tracks[itemID] = track
+			} else if track.sourceRevision != sourceRevision {
+				track.mismatch = true
+				continue
+			}
+			track.widths[width] = true
+		}
+		if err := rows.Err(); err != nil {
+			return nil, nil, err
+		}
+		previews = make(map[string]string, len(tracks))
+		for itemID, track := range tracks {
+			if !track.mismatch && len(track.widths) == len(allowedWidths) {
+				previews[itemID] = track.sourceRevision
+			}
+		}
+		return nil, previews, nil
+	default:
+		return nil, nil, nil
+	}
+}
+
+func snapshotAnalysisChildren(tx OwnedTx, runID, taskKey string, selection AnalysisSelection, profile AnalysisProfile) (int64, error) {
+	return snapshotAnalysisChildrenWithSettled(tx, runID, taskKey, selection, profile, analysisSettledContext{})
+}
+
+func snapshotAnalysisChildrenWithSettled(tx OwnedTx, runID, taskKey string, selection AnalysisSelection, profile AnalysisProfile, settled analysisSettledContext) (total int64, resultErr error) {
 	refresh, restore, err := analysisAdmissionSQLBudget(tx)
 	if err != nil {
 		return 0, err
@@ -473,6 +609,23 @@ func snapshotAnalysisChildren(tx OwnedTx, runID, taskKey string, selection Analy
 			return 0, ErrNotFound
 		}
 	}
+	var settledDetections map[string]settledDetectionRecord
+	var settledPreviews map[string]string
+	if settled.options.SkipSettled {
+		targetIDs := make([]string, 0, len(sources))
+		for _, key := range order {
+			for _, source := range groups[key] {
+				if source.Target {
+					targetIDs = append(targetIDs, source.ItemID)
+				}
+			}
+		}
+		var err error
+		settledDetections, settledPreviews, err = loadSettledAnalysisTargets(tx, refresh, taskKey, settled, targetIDs)
+		if err != nil {
+			return 0, err
+		}
+	}
 	ordinal := int64(0)
 	batch := make([]analysisAdmissionChild, 0, analysisAdmissionBatchSize)
 	for _, key := range order {
@@ -480,9 +633,20 @@ func snapshotAnalysisChildren(tx OwnedTx, runID, taskKey string, selection Analy
 		cohort := analysisCohortHash(population)
 		targets := []int{}
 		for index, source := range population {
-			if source.Target {
-				targets = append(targets, index)
+			if !source.Target {
+				continue
 			}
+			if settled.options.SkipSettled {
+				if taskKey == TaskPreviewGenerationKey {
+					if rev, ok := settledPreviews[source.ItemID]; ok && rev == source.SourceRevision {
+						continue
+					}
+				} else if record, ok := settledDetections[source.ItemID]; ok &&
+					record.sourceRevision == source.SourceRevision && record.cohortRevision == cohort {
+					continue
+				}
+			}
+			targets = append(targets, index)
 		}
 		for first := 0; first < len(targets); {
 			last := first + 1

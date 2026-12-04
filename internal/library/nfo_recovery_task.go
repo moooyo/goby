@@ -400,6 +400,10 @@ func (s *Store) regenerateNFOTarget(ctx context.Context, grant *internalTaskSour
 			return err
 		}
 		if status == "awaiting_import" {
+			if _, err := tx.Exec(work, `UPDATE local_metadata_ingest SET nfo_attempts=0, nfo_retry_at='-infinity'
+				WHERE item_id=$1 AND scan_job_id=$2 AND import_nfo`, target.id, target.jobID); err != nil {
+				return err
+			}
 			if err := systemevents.RecordForLibrary(taskSourcePublicationTx{ctx: work, tx: tx}.Exec, systemevents.LocalMetadataIngestRequested, grant.libraryID); err != nil {
 				return err
 			}
