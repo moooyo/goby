@@ -56,10 +56,20 @@ func (s *Store) NextUp(ctx context.Context, query NextUpQuery) (ItemResult, erro
 		return ItemResult{}, err
 	}
 	cacheStmt := usePoolCachedStatement(s.pool)
-	unrestrictedPolicy := len(access.policy.ExcludedSubFolders) == 0 && access.policy.MaxParentalRating == nil &&
-		len(access.policy.BlockUnratedItems) == 0 && len(access.policy.BlockedTags) == 0 && len(access.policy.IncludeTags) == 0
-	args := []any{query.UserID, access.all, access.folders, query.SeriesID, query.ParentID}
-	prefix := nextUpScopeSQLFor(query.SeriesID == "", query.ParentID != "", access) + nextUpCandidateSQL()
+	unrestrictedPolicy := access.hasUnrestrictedContentPolicy()
+	globalAllFolders := access.all && query.SeriesID == "" && query.ParentID == ""
+	var args []any
+	var prefix string
+	var limitParam, offsetParam int
+	if globalAllFolders {
+		args = []any{query.UserID}
+		prefix = nextUpGlobalAllFoldersSQL(access)
+		limitParam, offsetParam = 2, 3
+	} else {
+		args = []any{query.UserID, access.all, access.folders, query.SeriesID, query.ParentID}
+		prefix = nextUpScopeSQLFor(query.SeriesID == "", query.ParentID != "", access) + nextUpCandidateSQL()
+		limitParam, offsetParam = 6, 7
+	}
 	result := ItemResult{Items: make([]Item, 0)}
 	if query.CountOnly {
 		if err := txQueryRowCached(ctx, tx, cacheStmt && unrestrictedPolicy, prefix+"SELECT count(*) FROM next_up WHERE candidate_rank = 1", args...).Scan(&result.TotalRecordCount); err != nil {
@@ -75,14 +85,14 @@ func (s *Store) NextUp(ctx context.Context, query NextUpQuery) (ItemResult, erro
 	// selection share this evaluation; full item projections remain behind the
 	// page boundary in the same repeatable-read authorization snapshot.
 	var ids []string
-	if err := txQueryRowCached(ctx, tx, cacheStmt && unrestrictedPolicy, prefix+`, selected_next_up AS MATERIALIZED (
+	if err := txQueryRowCached(ctx, tx, cacheStmt && unrestrictedPolicy, prefix+fmt.Sprintf(`, selected_next_up AS MATERIALIZED (
 		SELECT id, last_activity, series_sort_name, series_id, episode_order
 		FROM next_up WHERE candidate_rank = 1
 	) SELECT (SELECT count(*) FROM selected_next_up), ARRAY(
 		SELECT id FROM selected_next_up
 		ORDER BY last_activity DESC NULLS LAST, lower(series_sort_name), series_id, episode_order, id
-		LIMIT $6 OFFSET $7
-	)`, args...).Scan(&result.TotalRecordCount, &ids); err != nil {
+		LIMIT $%d OFFSET $%d
+	)`, limitParam, offsetParam), args...).Scan(&result.TotalRecordCount, &ids); err != nil {
 		return ItemResult{}, fmt.Errorf("select next-up episodes: %w", err)
 	}
 	if len(ids) == 0 {
@@ -91,7 +101,7 @@ func (s *Store) NextUp(ctx context.Context, query NextUpQuery) (ItemResult, erro
 		}
 		return result, nil
 	}
-	rows, err := tx.Query(ctx, "SELECT "+access.scopeSQL(projectBrowseColumnsSQL(nextUpItemColumns, query.Projection, false))+`
+	rows, err := txQueryCached(ctx, tx, cacheStmt && unrestrictedPolicy, "SELECT "+access.scopeSQL(projectBrowseColumnsSQL(nextUpItemColumns, query.Projection, false))+`
 		FROM unnest($1::text[]) WITH ORDINALITY AS page(id, ordinal)
 		JOIN items i ON i.id = page.id ORDER BY page.ordinal`, ids)
 	if err != nil {
@@ -111,7 +121,7 @@ func (s *Store) NextUp(ctx context.Context, query NextUpQuery) (ItemResult, erro
 	}
 	rows.Close()
 	if !query.Projection.UserDataDisabled {
-		if err := attachUserDataCached(ctx, tx, cacheStmt, query.UserID, result.Items); err != nil {
+		if err := attachUserDataCached(ctx, tx, cacheStmt, query.UserID, result.Items, access); err != nil {
 			return ItemResult{}, err
 		}
 	}
@@ -271,5 +281,87 @@ func nextUpCandidateSQL() string {
 				OR ($4::text = '' AND activity.has_history AND (
 					(activity.last_played_order IS NOT NULL AND episode.episode_order > activity.last_played_order)
 					OR (activity.last_played_order IS NULL AND episode.episode_order >= COALESCE(activity.partial_start_order,1)))))
+	) `
+}
+
+// nextUpGlobalAllFoldersSQL emits a monomorphic global NextUp query for
+// all-folder subjects with no SeriesId or ParentId parameters, allowing
+// PostgreSQL's statement cache to lock onto a generic plan instead of
+// re-planning polymorphic ($2::boolean OR ...) predicates on every bind.
+func nextUpGlobalAllFoldersSQL(access libraryAccess) string {
+	return `WITH RECURSIVE history_episodes AS (
+		SELECT ep.id, ep.parent_id, ep.library_id
+		FROM user_item_data d
+		JOIN items ep ON ep.id = d.item_id
+		WHERE d.user_id = $1::text
+			AND (d.played OR d.play_count > 0 OR d.playback_position_ticks > 0 OR d.last_played_at IS NOT NULL)
+			AND ep.type = 'Episode' AND NOT ep.is_folder
+			AND ` + access.ordinarySQL("ep") + `
+	), active_series_walk AS (
+		SELECT ep.parent_id AS id, ep.library_id, ARRAY[ep.id, ep.parent_id] AS visited
+		FROM history_episodes ep
+		WHERE ep.parent_id IS NOT NULL AND ep.parent_id <> ep.id
+		UNION
+		SELECT parent.parent_id, parent.library_id, walk.visited || parent.parent_id
+		FROM active_series_walk walk
+		JOIN items parent ON parent.id = walk.id AND parent.library_id = walk.library_id
+		WHERE parent.type <> 'Series' AND parent.parent_id IS NOT NULL
+			AND NOT parent.parent_id = ANY(walk.visited) AND ` + access.ordinarySQL("parent") + `
+	), active_series AS (
+		SELECT DISTINCT s.id
+		FROM active_series_walk walk
+		JOIN items s ON s.id = walk.id AND s.library_id = walk.library_id
+		WHERE s.type = 'Series' AND s.is_folder
+			AND ` + access.ordinarySQL("s") + `
+	), series_tree AS (
+		SELECT series.id AS series_id, series.id AS item_id, series.library_id, NULL::integer AS season_number
+		FROM items series WHERE series.type = 'Series' AND series.is_folder
+			AND series.id IN (SELECT id FROM active_series)
+			AND ` + access.ordinarySQL("series") + `
+		UNION
+		SELECT parent.series_id, child.id, child.library_id,
+			CASE WHEN child.type = 'Season' THEN child.index_number ELSE parent.season_number END
+		FROM series_tree parent JOIN items child
+			ON child.parent_id = parent.item_id AND child.library_id = parent.library_id
+		WHERE child.type <> 'Series' AND ` + access.ordinarySQL("child") + `
+	), episode_state AS (
+		SELECT episode.id, episode.library_id, tree.series_id, series.sort_name AS series_sort_name,
+			COALESCE(episode.parent_index_number, tree.season_number) AS season_number,
+			episode.index_number AS episode_number, episode.sort_name,
+			` + seriesDisplayOrderRankSQL("display_order.display_order", "display_entry.ordinal") + ` AS display_rank,
+			COALESCE(data.played, false) AS played,
+			(NOT COALESCE(data.played, false) AND COALESCE(data.playback_position_ticks, 0) > 0) AS has_partial,
+			(COALESCE(data.played, false) OR COALESCE(data.play_count, 0) > 0
+				OR COALESCE(data.playback_position_ticks, 0) > 0 OR data.last_played_at IS NOT NULL) AS has_history,
+			CASE WHEN COALESCE(data.played, false) OR COALESCE(data.play_count, 0) > 0
+				OR COALESCE(data.playback_position_ticks, 0) > 0 OR data.last_played_at IS NOT NULL
+				THEN COALESCE(data.last_played_at, data.updated_at) END AS activity_at
+		FROM series_tree tree JOIN items episode ON episode.id = tree.item_id AND episode.library_id = tree.library_id
+		JOIN items series ON series.id = tree.series_id AND series.library_id = tree.library_id
+		LEFT JOIN series_display_orders display_order ON display_order.series_id=tree.series_id
+		LEFT JOIN series_display_order_entries display_entry ON display_entry.series_id=tree.series_id
+			AND display_order.display_order IN ('Dvd','Absolute')
+			AND display_order.provider_series_id=` + seriesDisplayOrderProviderSQL("series") + `
+			AND display_entry.season_number=COALESCE(episode.parent_index_number,tree.season_number)
+			AND display_entry.episode_number=episode.index_number
+		LEFT JOIN user_item_data data ON data.item_id = episode.id AND data.user_id = $1::text
+		WHERE episode.type = 'Episode' AND NOT episode.is_folder AND ` + access.ordinarySQL("episode") + `
+	), ordered_episodes AS (
+		SELECT episode_state.*, row_number() OVER (PARTITION BY series_id
+			ORDER BY ` + seriesDisplayOrderSequenceSQL("display_rank", "season_number", "episode_number", "lower(sort_name)", "id", "ASC") + `) AS episode_order
+		FROM episode_state
+	), series_activity AS (
+		SELECT series_id, bool_or(has_history) AS has_history, max(activity_at) AS last_activity,
+			max(episode_order) FILTER (WHERE played) AS last_played_order,
+			(array_agg(episode_order ORDER BY activity_at DESC NULLS LAST, episode_order)
+				FILTER (WHERE has_partial))[1] AS partial_start_order
+		FROM ordered_episodes GROUP BY series_id
+	), next_up AS (
+		SELECT episode.*, activity.last_activity,
+			row_number() OVER (PARTITION BY episode.series_id ORDER BY episode.episode_order) AS candidate_rank
+		FROM ordered_episodes episode JOIN series_activity activity ON activity.series_id = episode.series_id
+		WHERE NOT episode.played AND activity.has_history AND (
+			(activity.last_played_order IS NOT NULL AND episode.episode_order > activity.last_played_order)
+			OR (activity.last_played_order IS NULL AND episode.episode_order >= COALESCE(activity.partial_start_order, 1)))
 	) `
 }

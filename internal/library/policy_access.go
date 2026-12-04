@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/moooyo/goby/internal/database"
 	"github.com/moooyo/goby/internal/identity"
 )
 
@@ -209,12 +210,35 @@ func (access libraryAccess) itemPolicySQLWithParameters(alias string, parameters
 	return "(" + strings.Join(conditions, " AND ") + ")"
 }
 
+func (access libraryAccess) hasUnrestrictedContentPolicy() bool {
+	p := access.policy
+	return len(p.ExcludedSubFolders) == 0 && p.MaxParentalRating == nil &&
+		len(p.BlockUnratedItems) == 0 && len(p.BlockedTags) == 0 && len(p.IncludeTags) == 0
+}
+
+func (access libraryAccess) ordinaryItemVisibilitySQL(alias string) string {
+	if access.noThemes && access.noExtras {
+		return database.CatalogPathVisibleSQL(alias)
+	}
+	if access.noExtras {
+		return "(" + database.CatalogPathVisibleSQL(alias) + " AND " + database.ThemeOrdinaryItemSQL(alias) + ")"
+	}
+	return ordinaryItemSQL(alias)
+}
+
+func (access libraryAccess) directItemVisibilitySQL(alias string) string {
+	if access.noThemes && access.noExtras {
+		return database.CatalogPathVisibleSQL(alias)
+	}
+	return directItemSQL(alias)
+}
+
 func (access libraryAccess) ordinarySQL(alias string) string {
 	return access.ordinarySQLWithParameters(alias, nil)
 }
 
 func (access libraryAccess) ordinarySQLWithParameters(alias string, parameters *policySQLParameters) string {
-	return "(" + ordinaryItemSQL(alias) + " AND " + access.itemPolicySQLWithParameters(alias, parameters) + ")"
+	return "(" + access.ordinaryItemVisibilitySQL(alias) + " AND " + access.itemPolicySQLWithParameters(alias, parameters) + ")"
 }
 
 func (access libraryAccess) directSQL(alias string) string {
@@ -229,8 +253,14 @@ func (access libraryAccess) directSQLWithParameters(alias string, parameters *po
 // row can be an active extra or theme resource in the current snapshot, and
 // omits provably empty owner subqueries otherwise.
 func (access libraryAccess) directSQLForResources(alias string, hasExtra, hasTheme bool, parameters *policySQLParameters) string {
+	if access.noExtras {
+		hasExtra = false
+	}
+	if access.noThemes {
+		hasTheme = false
+	}
 	parts := make([]string, 0, 4)
-	parts = append(parts, directItemSQL(alias), access.itemPolicySQLWithParameters(alias, parameters))
+	parts = append(parts, access.directItemVisibilitySQL(alias), access.itemPolicySQLWithParameters(alias, parameters))
 	if hasExtra {
 		parts = append(parts, `NOT EXISTS (
 		SELECT 1 FROM item_extra_resources policy_extra JOIN items policy_owner ON policy_owner.id=policy_extra.owner_item_id

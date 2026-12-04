@@ -60,8 +60,11 @@ func (s *Store) QueryLatest(ctx context.Context, query Query, group bool, prefer
 		statement = appendItemQueryCTE(prefix, selected) + "SELECT " + access.itemColumnsSQL() + ", 1" +
 			" FROM latest_page page JOIN items i ON i.id = page.id ORDER BY page.page_ord"
 	}
+	cacheStmt := usePoolCachedStatement(s.pool)
+	cacheLatest := cacheStmt && access.hasUnrestrictedContentPolicy() && queryHasCacheableShape(query) &&
+		(len(preferences) == 0 || len(preferences[0].ExcludedLibraryIDs) == 0)
 	statement = projectBrowseColumnsSQL(statement, query.Projection, queryCanIncludeMusicEntities(query))
-	rows, err := tx.Query(ctx, statement, args...)
+	rows, err := txQueryCached(ctx, tx, cacheLatest, statement, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query latest library items: %w", err)
 	}
@@ -84,9 +87,8 @@ func (s *Store) QueryLatest(ctx context.Context, query Query, group bool, prefer
 	for index := range items {
 		selectedItems[index] = items[index].Item
 	}
-	cacheStmt := usePoolCachedStatement(s.pool)
 	if !query.Projection.UserDataDisabled {
-		if err := attachUserDataCached(ctx, tx, cacheStmt, query.UserID, selectedItems); err != nil {
+		if err := attachUserDataCached(ctx, tx, cacheStmt, query.UserID, selectedItems, access); err != nil {
 			return nil, err
 		}
 	}
@@ -113,6 +115,10 @@ func latestGroupedSQL(prefix, filter, pagination string, scopes ...libraryAccess
 		prefix = "WITH RECURSIVE "
 	} else {
 		prefix = strings.TrimSpace(prefix) + ", "
+	}
+	latestLibraryFilter := `($1::boolean OR i.library_id = ANY($2::text[])) AND `
+	if access.all {
+		latestLibraryFilter = ""
 	}
 	// Deduplicate distinct parent folders before walking ancestors so episodes in
 	// the same season and tracks in the same album share one parent traversal.
@@ -158,7 +164,7 @@ func latestGroupedSQL(prefix, filter, pagination string, scopes ...libraryAccess
 			SELECT latest.group_id, latest.library_id, latest.child_count
 			FROM latest_groups latest
 			JOIN items i ON i.id = latest.group_id AND i.library_id = latest.library_id
-			WHERE ($1::boolean OR i.library_id = ANY($2::text[])) AND ` + access.ordinarySQL("i") + `
+			WHERE ` + latestLibraryFilter + access.ordinarySQL("i") + `
 			ORDER BY latest.newest_created_at DESC, i.id ASC` + pagination + `
 		) ordered_latest
 	)

@@ -93,7 +93,7 @@ func attachUserDataCached(ctx context.Context, tx pgx.Tx, cacheStmt bool, userID
 		}
 	}
 	if len(physicalFolders) != 0 || len(collectionFolders) != 0 {
-		if err := deriveTypedUserDataFolders(ctx, tx, userID, physicalFolders, collectionFolders, scopes...); err != nil {
+		if err := deriveTypedUserDataFoldersCached(ctx, tx, cacheStmt, userID, physicalFolders, collectionFolders, scopes...); err != nil {
 			return err
 		}
 		for id, data := range physicalFolders {
@@ -129,6 +129,10 @@ func deriveUserDataFolders(ctx context.Context, tx pgx.Tx, userID string, data m
 }
 
 func deriveTypedUserDataFolders(ctx context.Context, tx pgx.Tx, userID string, physical, collections map[string]UserData, scopes ...libraryAccess) error {
+	return deriveTypedUserDataFoldersCached(ctx, tx, false, userID, physical, collections, scopes...)
+}
+
+func deriveTypedUserDataFoldersCached(ctx context.Context, tx pgx.Tx, cacheStmt bool, userID string, physical, collections map[string]UserData, scopes ...libraryAccess) error {
 	if len(physical) == 0 && len(collections) == 0 {
 		return nil
 	}
@@ -151,7 +155,7 @@ func deriveTypedUserDataFolders(ctx context.Context, tx pgx.Tx, userID string, p
 		}
 		rootQuery := `SELECT i.id, i.library_id FROM items i WHERE i.id = ANY($1::text[])
 			AND i.is_folder AND i.type IN (` + userDataPhysicalTypesSQL + `) AND ` + access.ordinarySQL("i")
-		rows, err := tx.Query(ctx, folderUserDataCountsSQL(rootQuery, 2, access), ids, userID)
+		rows, err := txQueryCached(ctx, tx, cacheStmt && access.hasUnrestrictedContentPolicy(), folderUserDataCountsSQL(rootQuery, 2, access), ids, userID)
 		if err != nil {
 			return fmt.Errorf("query folder user data: %w", err)
 		}
