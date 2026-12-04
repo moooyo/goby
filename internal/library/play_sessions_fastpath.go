@@ -2,12 +2,21 @@ package library
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/moooyo/goby/internal/identity"
 )
+
+var defaultManagedPolicyJSONBLiteral = func() string {
+	raw, err := json.Marshal(identity.DefaultManagedPolicy())
+	if err != nil {
+		panic(err)
+	}
+	return policySQLString(string(raw)) + "::jsonb"
+}()
 
 func playbackResumeBucketSQL(posExpr, durationExpr string) string {
 	return fmt.Sprintf(`CASE
@@ -73,36 +82,42 @@ var coalescedTimeUpdateFastPathSQL = `WITH candidate AS (
 		AND auth.revoked_at IS NULL
 		AND auth.expires_at > clock_timestamp()
 		AND (auth.kind <> 'admin' OR u.is_administrator)
-		AND jsonb_typeof(u.policy) = 'object'
-		AND octet_length(u.policy::text) <= 131072
-		AND NOT EXISTS (
-			SELECT 1 FROM jsonb_each(u.policy) AS kv(k, v)
-			WHERE CASE
-				WHEN kv.k = 'EnableMediaPlayback' THEN kv.v <> 'true'::jsonb
-				WHEN kv.k = 'EnableAllFolders' THEN NOT (kv.v = 'true'::jsonb OR (u.is_administrator AND jsonb_typeof(kv.v) = 'boolean'))
-				WHEN kv.k = 'EnableAllDevices' THEN kv.v <> 'true'::jsonb
-				WHEN kv.k = 'EnableRemoteAccess' THEN NOT (kv.v = 'true'::jsonb OR (jsonb_typeof(kv.v) = 'boolean' AND (auth.kind = 'admin' OR $8::boolean)))
-				WHEN kv.k IN ('IsHidden', 'IsHiddenRemotely', 'IsHiddenFromUnusedDevices',
-					'AllowTagOrRating', 'IsTagBlockingModeInclusive',
-					'EnableUserPreferenceAccess', 'EnableRemoteControlOfOtherUsers',
-					'EnableSharedDeviceControl', 'EnableAudioPlaybackTranscoding',
-					'EnableVideoPlaybackTranscoding', 'EnablePlaybackRemuxing',
-					'EnableContentDeletion', 'EnableContentDownloading',
-					'EnableSubtitleDownloading', 'EnableSubtitleManagement')
-					THEN jsonb_typeof(kv.v) <> 'boolean'
-				WHEN kv.k IN ('AutoRemoteQuality', 'RemoteClientBitrateLimit', 'SimultaneousStreamLimit', 'InvalidLoginAttemptCount')
-					THEN NOT (jsonb_typeof(kv.v) = 'number' AND kv.v::text ~ '^[0-9]+$' AND length(kv.v::text) <= 9)
-				WHEN kv.k = 'LockedOutDate'
-					THEN NOT (kv.v = 'null'::jsonb OR (jsonb_typeof(kv.v) = 'number' AND kv.v::text = '0')
-						OR (auth.kind = 'admin' AND jsonb_typeof(kv.v) = 'number' AND kv.v::text ~ '^[0-9]+$' AND length(kv.v::text) <= 18))
-				WHEN kv.k = 'MaxParentalRating'
-					THEN kv.v <> 'null'::jsonb
-				WHEN kv.k IN ('AccessSchedules', 'BlockedTags', 'IncludeTags', 'BlockUnratedItems',
-					'RestrictedFeatures', 'ExcludedSubFolders', 'EnabledDevices',
-					'EnableContentDeletionFromFolders', 'EnabledFolders')
-					THEN kv.v <> '[]'::jsonb
-				ELSE true
-			END
+		AND (
+			u.policy = '{}'::jsonb
+			OR u.policy = ` + defaultManagedPolicyJSONBLiteral + `
+			OR (
+				jsonb_typeof(u.policy) = 'object'
+				AND octet_length(u.policy::text) <= 131072
+				AND NOT EXISTS (
+					SELECT 1 FROM jsonb_each(u.policy) AS kv(k, v)
+					WHERE CASE
+						WHEN kv.k = 'EnableMediaPlayback' THEN kv.v <> 'true'::jsonb
+						WHEN kv.k = 'EnableAllFolders' THEN NOT (kv.v = 'true'::jsonb OR (u.is_administrator AND jsonb_typeof(kv.v) = 'boolean'))
+						WHEN kv.k = 'EnableAllDevices' THEN kv.v <> 'true'::jsonb
+						WHEN kv.k = 'EnableRemoteAccess' THEN NOT (kv.v = 'true'::jsonb OR (jsonb_typeof(kv.v) = 'boolean' AND (auth.kind = 'admin' OR $8::boolean)))
+						WHEN kv.k IN ('IsHidden', 'IsHiddenRemotely', 'IsHiddenFromUnusedDevices',
+							'AllowTagOrRating', 'IsTagBlockingModeInclusive',
+							'EnableUserPreferenceAccess', 'EnableRemoteControlOfOtherUsers',
+							'EnableSharedDeviceControl', 'EnableAudioPlaybackTranscoding',
+							'EnableVideoPlaybackTranscoding', 'EnablePlaybackRemuxing',
+							'EnableContentDeletion', 'EnableContentDownloading',
+							'EnableSubtitleDownloading', 'EnableSubtitleManagement')
+							THEN jsonb_typeof(kv.v) <> 'boolean'
+						WHEN kv.k IN ('AutoRemoteQuality', 'RemoteClientBitrateLimit', 'SimultaneousStreamLimit', 'InvalidLoginAttemptCount')
+							THEN NOT (jsonb_typeof(kv.v) = 'number' AND kv.v::text ~ '^[0-9]+$' AND length(kv.v::text) <= 9)
+						WHEN kv.k = 'LockedOutDate'
+							THEN NOT (kv.v = 'null'::jsonb OR (jsonb_typeof(kv.v) = 'number' AND kv.v::text = '0')
+								OR (auth.kind = 'admin' AND jsonb_typeof(kv.v) = 'number' AND kv.v::text ~ '^[0-9]+$' AND length(kv.v::text) <= 18))
+						WHEN kv.k = 'MaxParentalRating'
+							THEN kv.v <> 'null'::jsonb
+						WHEN kv.k IN ('AccessSchedules', 'BlockedTags', 'IncludeTags', 'BlockUnratedItems',
+							'RestrictedFeatures', 'ExcludedSubFolders', 'EnabledDevices',
+							'EnableContentDeletionFromFolders', 'EnabledFolders')
+							THEN kv.v <> '[]'::jsonb
+						ELSE true
+					END
+				)
+			)
 		)
 		AND NOT i.is_folder
 		AND i.media IS NOT NULL
@@ -187,12 +202,23 @@ func (s *Store) tryCoalescedTimeUpdateFastPath(ctx context.Context, owner Playba
 	var rawPlayerState []byte
 	var userID, applicationClientID *string
 	var data UserData
-	err := s.pool.QueryRow(ctx, coalescedTimeUpdateFastPathSQL,
-		owner.UserID, owner.SessionID, owner.DeviceID,
-		report.PlaySessionID, report.ItemID, report.MediaSourceID,
-		report.PositionTicks, identity.IsLocalPeer(owner.PeerIP),
-		audioIdx, subIdx, report.PlayerState != nil, playerStatePatch,
-	).Scan(
+	var row pgx.Row
+	if usePoolCachedStatement(s.pool) {
+		row = s.pool.QueryRow(ctx, coalescedTimeUpdateFastPathSQL, pgx.QueryExecModeCacheStatement,
+			owner.UserID, owner.SessionID, owner.DeviceID,
+			report.PlaySessionID, report.ItemID, report.MediaSourceID,
+			report.PositionTicks, identity.IsLocalPeer(owner.PeerIP),
+			audioIdx, subIdx, report.PlayerState != nil, playerStatePatch,
+		)
+	} else {
+		row = s.pool.QueryRow(ctx, coalescedTimeUpdateFastPathSQL,
+			owner.UserID, owner.SessionID, owner.DeviceID,
+			report.PlaySessionID, report.ItemID, report.MediaSourceID,
+			report.PositionTicks, identity.IsLocalPeer(owner.PeerIP),
+			audioIdx, subIdx, report.PlayerState != nil, playerStatePatch,
+		)
+	}
+	err := row.Scan(
 		&session.ID, &userID, &session.AuthSessionID, &session.DeviceID,
 		&session.ItemID, &session.MediaSourceID, &session.State,
 		&session.PositionTicks, &session.DurationTicks, &session.CreatedAt,

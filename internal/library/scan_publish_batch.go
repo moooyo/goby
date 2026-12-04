@@ -496,62 +496,163 @@ func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (com
 		return false, false, err
 	}
 	changes := make([]CatalogChange, 0, len(items))
+	allPipelineable := true
 	for _, item := range items {
-		info := item.ready.work.input.info
-		if _, err := tx.Exec(state.task.ctx, `INSERT INTO items
-			(id, library_id, root_id, parent_id, name, sort_name, type, path, relative_path,
-			 index_number, parent_index_number, media, file_identity, file_size, modified_at,
-			 overview, local_metadata, local_metadata_hash, local_metadata_path)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
-			item.id, state.library.ID, state.root.id,
-			item.parentID, item.name, item.sortName, item.itemType, item.fullPath, item.relative,
-			item.indexNumber, item.parentIndex, item.mediaJSON, fileIdentity(info), info.Size(),
-			catalogModifiedTime(info), item.overview, []byte(nil), item.local.hash, item.local.path); err != nil {
-			return false, false, errScanBatchFallback
+		if (item.itemType == "Audio" && item.hasMusicSource) || item.inlineAbsentEmbedded ||
+			item.deferred.nfoRecovery != nil || item.deferred.nfoCheck != scanNFOUnchanged ||
+			item.deferred.recheckOnly || !item.deferred.pending() ||
+			item.audioTiming || len(item.dolbyVision) != 0 {
+			allPipelineable = false
+			break
 		}
-		if item.itemType == "Audio" && item.hasMusicSource {
-			if err := writeScannedMusicSource(state.task.ctx, tx, item.id, item.itemType, item.ready.work.input.probe); err != nil {
+	}
+	if allPipelineable {
+		batch := &pgx.Batch{}
+		stmtCounts := make([]int, len(items))
+		for idx, item := range items {
+			info := item.ready.work.input.info
+			batch.Queue(`INSERT INTO items
+				(id, library_id, root_id, parent_id, name, sort_name, type, path, relative_path,
+				 index_number, parent_index_number, media, file_identity, file_size, modified_at,
+				 overview, local_metadata, local_metadata_hash, local_metadata_path)
+				VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
+				item.id, state.library.ID, state.root.id,
+				item.parentID, item.name, item.sortName, item.itemType, item.fullPath, item.relative,
+				item.indexNumber, item.parentIndex, item.mediaJSON, fileIdentity(info), info.Size(),
+				catalogModifiedTime(info), item.overview, []byte(nil), item.local.hash, item.local.path)
+			batch.Queue(`WITH generated AS (
+				SELECT goby_generated_sort_name($2, sort_remove_words, false) AS sort_name
+				FROM managed_settings WHERE id = 1
+			), updated_meta AS (
+				UPDATE item_metadata_state ms
+				SET automatic = jsonb_set(ms.automatic, '{SortName}', to_jsonb(generated.sort_name)),
+					automatic_sort_name_explicit = false,
+					revision = ms.revision + CASE WHEN ms.automatic->>'SortName' IS DISTINCT FROM generated.sort_name THEN 1 ELSE 0 END,
+					updated_at = CASE WHEN ms.automatic->>'SortName' IS DISTINCT FROM generated.sort_name THEN clock_timestamp() ELSE ms.updated_at END
+				FROM generated
+				WHERE ms.item_id = $1
+				  AND (ms.automatic->>'SortName' IS DISTINCT FROM generated.sort_name OR ms.automatic_sort_name_explicit)
+			), updated_item AS (
+				UPDATE items i
+				SET sort_name = generated.sort_name,
+					updated_at = clock_timestamp()
+				FROM generated
+				WHERE i.id = $1 AND i.sort_name IS DISTINCT FROM generated.sort_name
+			)
+			SELECT sort_name FROM generated`, item.id, item.name)
+			batch.Queue(queueScanMetadataImportSQL, item.id, state.task.job.ID, item.deferred.directoryIdentity,
+				item.deferred.index, item.deferred.parentIndex, item.deferred.parentDefined,
+				item.deferred.nfo, item.deferred.images, item.deferred.online, item.deferred.preserveNFO)
+			count := 3
+			if item.seek {
+				batch.Queue(`INSERT INTO video_seek_ingest(item_id,scan_job_id,source_revision,index_version)
+					SELECT i.id,$2,`+MediaOperationSourceRevisionSQL+`,$3 FROM items i WHERE i.id=$1
+					ON CONFLICT(item_id) DO UPDATE SET scan_job_id=EXCLUDED.scan_job_id,source_revision=EXCLUDED.source_revision,
+					index_version=EXCLUDED.index_version,indexes=NULL,
+					retry_at=CASE WHEN `+sameVideoSeekRevisionSQL+`
+						THEN video_seek_ingest.retry_at ELSE '-infinity' END,
+					queued_at=CASE WHEN `+sameVideoSeekRevisionSQL+`
+						THEN video_seek_ingest.queued_at ELSE EXCLUDED.queued_at END,
+					first_completed_at=CASE WHEN `+sameVideoSeekRevisionSQL+`
+						THEN COALESCE(video_seek_ingest.first_completed_at,
+							(SELECT finished_at FROM scan_jobs WHERE id=video_seek_ingest.scan_job_id AND status='Completed')) END
+					WHERE video_seek_ingest.indexes IS NULL OR (video_seek_ingest.source_revision,video_seek_ingest.index_version)
+						IS DISTINCT FROM (EXCLUDED.source_revision,EXCLUDED.index_version)`,
+					item.id, state.task.job.ID, media.VideoSeekIndexVersion)
+				count++
+			}
+			stmtCounts[idx] = count
+			changes = append(changes, CatalogChange{
+				Kind:      CatalogAdded,
+				ItemID:    item.id,
+				LibraryID: state.library.ID,
+				ParentID:  item.parentID,
+				IsFolder:  false,
+			})
+		}
+		results := tx.SendBatch(state.task.ctx, batch)
+		for idx := range items {
+			if _, err := results.Exec(); err != nil {
+				_ = results.Close()
+				return false, false, errScanBatchFallback
+			}
+			var generated string
+			if err := results.QueryRow().Scan(&generated); err != nil {
+				_ = results.Close()
 				return false, false, err
 			}
-			if err := syncScannedMetadata(state.task.ctx, tx, item.id, scannedMetadataOptions{ForceEntities: true}); err != nil {
+			if _, err := results.Exec(); err != nil {
+				_ = results.Close()
 				return false, false, err
 			}
-		} else {
-			if err := syncFreshOrdinaryNoNFOMetadata(state.task.ctx, tx, item.id, item.name); err != nil {
-				return false, false, err
+			if stmtCounts[idx] == 4 {
+				if _, err := results.Exec(); err != nil {
+					_ = results.Close()
+					return false, false, err
+				}
 			}
 		}
-		if item.inlineAbsentEmbedded {
-			if _, err := tx.Exec(state.task.ctx, `INSERT INTO item_embedded_artwork
-				(item_id, source_revision, probe_version, extraction_version, status, failure_code)
-				SELECT i.id, `+embeddedArtworkSourceRevisionSQL+`, $2, $3, 'none', ''
-				FROM items i WHERE i.id = $1`, item.id, item.ready.work.input.probe.ProbeVersion, media.EmbeddedArtworkVersion); err != nil {
-				return false, false, err
-			}
-		}
-		if err := state.queueScannedNFOImport(tx, item.id, item.parentID, false, item.deferred); err != nil {
+		if err := results.Close(); err != nil {
 			return false, false, err
 		}
-		if item.seek {
-			if err := state.queueVideoSeekIngest(tx, item.id); err != nil {
+	} else {
+		for _, item := range items {
+			info := item.ready.work.input.info
+			if _, err := tx.Exec(state.task.ctx, `INSERT INTO items
+				(id, library_id, root_id, parent_id, name, sort_name, type, path, relative_path,
+				 index_number, parent_index_number, media, file_identity, file_size, modified_at,
+				 overview, local_metadata, local_metadata_hash, local_metadata_path)
+				VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
+				item.id, state.library.ID, state.root.id,
+				item.parentID, item.name, item.sortName, item.itemType, item.fullPath, item.relative,
+				item.indexNumber, item.parentIndex, item.mediaJSON, fileIdentity(info), info.Size(),
+				catalogModifiedTime(info), item.overview, []byte(nil), item.local.hash, item.local.path); err != nil {
+				return false, false, errScanBatchFallback
+			}
+			if item.itemType == "Audio" && item.hasMusicSource {
+				if err := writeScannedMusicSource(state.task.ctx, tx, item.id, item.itemType, item.ready.work.input.probe); err != nil {
+					return false, false, err
+				}
+				if err := syncScannedMetadata(state.task.ctx, tx, item.id, scannedMetadataOptions{ForceEntities: true}); err != nil {
+					return false, false, err
+				}
+			} else {
+				if err := syncFreshOrdinaryNoNFOMetadata(state.task.ctx, tx, item.id, item.name); err != nil {
+					return false, false, err
+				}
+			}
+			if item.inlineAbsentEmbedded {
+				if _, err := tx.Exec(state.task.ctx, `INSERT INTO item_embedded_artwork
+					(item_id, source_revision, probe_version, extraction_version, status, failure_code)
+					SELECT i.id, `+embeddedArtworkSourceRevisionSQL+`, $2, $3, 'none', ''
+					FROM items i WHERE i.id = $1`, item.id, item.ready.work.input.probe.ProbeVersion, media.EmbeddedArtworkVersion); err != nil {
+					return false, false, err
+				}
+			}
+			if err := state.queueScannedNFOImport(tx, item.id, item.parentID, false, item.deferred); err != nil {
 				return false, false, err
 			}
-		}
-		if item.audioTiming && item.ready.work.input.probe != nil {
-			if err := state.queueAudioTimingIngest(tx, item.id, item.ready.work.input.probe.ProbeVersion); err != nil {
+			if item.seek {
+				if err := state.queueVideoSeekIngest(tx, item.id); err != nil {
+					return false, false, err
+				}
+			}
+			if item.audioTiming && item.ready.work.input.probe != nil {
+				if err := state.queueAudioTimingIngest(tx, item.id, item.ready.work.input.probe.ProbeVersion); err != nil {
+					return false, false, err
+				}
+			}
+			if err := state.queueDolbyVisionVerification(tx, item.id, item.dolbyVision); err != nil {
 				return false, false, err
 			}
+			changes = append(changes, CatalogChange{
+				Kind:      CatalogAdded,
+				ItemID:    item.id,
+				LibraryID: state.library.ID,
+				ParentID:  item.parentID,
+				IsFolder:  false,
+			})
 		}
-		if err := state.queueDolbyVisionVerification(tx, item.id, item.dolbyVision); err != nil {
-			return false, false, err
-		}
-		changes = append(changes, CatalogChange{
-			Kind:      CatalogAdded,
-			ItemID:    item.id,
-			LibraryID: state.library.ID,
-			ParentID:  item.parentID,
-			IsFolder:  false,
-		})
 	}
 	if err := recordCatalogChanges(tx, changes...); err != nil {
 		return false, false, err

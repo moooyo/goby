@@ -11,9 +11,46 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/primaryio"
 )
+
+func usePoolCachedStatement(pool *pgxpool.Pool) bool {
+	if pool == nil {
+		return false
+	}
+	cfg := pool.Config()
+	if cfg == nil || cfg.ConnConfig == nil || cfg.BeforeConnect != nil {
+		return false
+	}
+	cc := cfg.ConnConfig
+	return cc.DefaultQueryExecMode == pgx.QueryExecModeCacheDescribe && cc.StatementCacheCapacity > 0
+}
+
+var readMediaRevalidationSingleQuerySQL = `SELECT
+	u.is_administrator, u.is_disabled, u.policy,
+	m.id, m.library_id, m.type, m.path, m.media,
+	m.relative_path, m.file_identity, m.file_size, m.modified_at,
+	m.root_id, m.root_library_id, m.root_path, m.root_allowed_path, m.root_relative_path, m.binding_revision,
+	m.pub_revision, m.publishing, m.has_extra_or_theme
+	FROM users u
+	LEFT JOIN LATERAL (
+		SELECT i.id, i.library_id, i.type, i.path, i.media,
+			i.relative_path, i.file_identity, i.file_size, i.modified_at,
+			r.id AS root_id, r.library_id AS root_library_id, r.path AS root_path,
+			r.allowed_path AS root_allowed_path, r.relative_path AS root_relative_path, r.binding_revision,
+			` + MediaOperationSourceRevisionSQL + ` AS pub_revision,
+			EXISTS (SELECT 1 FROM media_operations publication WHERE publication.source_item_id=i.id
+				AND publication.publication_phase IN ('prepared','catalog_committed')) AS publishing,
+			(EXISTS (SELECT 1 FROM item_extra_resources pe WHERE pe.resource_item_id=i.id AND pe.active)
+				OR EXISTS (SELECT 1 FROM item_theme_resources pt WHERE pt.resource_item_id=i.id AND pt.active)) AS has_extra_or_theme
+		FROM items i JOIN library_roots r ON r.id = i.root_id AND r.library_id = i.library_id
+		WHERE i.id = $2 AND NOT i.is_folder AND i.media IS NOT NULL
+		AND i.type IN ('Movie', 'Episode', 'Video', 'Audio')
+		AND ` + directItemSQL("i") + `
+	) m ON true
+	WHERE u.id = $1`
 
 // RevalidateMediaSourceFor opens a fresh authorized source for an already
 // captured delivery plan. Item contains only ID, LibraryID, Type, Path, CanPlay,
@@ -193,34 +230,17 @@ func (s *Store) readMediaRevalidationSingleQuery(ctx context.Context, subject Su
 		publishing              *bool
 		hasExtraOrTheme         *bool
 	)
-	err := s.pool.QueryRow(ctx, `SELECT
-		u.is_administrator, u.is_disabled, u.policy,
-		m.id, m.library_id, m.type, m.path, m.media,
-		m.relative_path, m.file_identity, m.file_size, m.modified_at,
-		m.root_id, m.root_library_id, m.root_path, m.root_allowed_path, m.root_relative_path, m.binding_revision,
-		m.pub_revision, m.publishing, m.has_extra_or_theme
-		FROM users u
-		LEFT JOIN LATERAL (
-			SELECT i.id, i.library_id, i.type, i.path, i.media,
-				i.relative_path, i.file_identity, i.file_size, i.modified_at,
-				r.id AS root_id, r.library_id AS root_library_id, r.path AS root_path,
-				r.allowed_path AS root_allowed_path, r.relative_path AS root_relative_path, r.binding_revision,
-				`+MediaOperationSourceRevisionSQL+` AS pub_revision,
-				EXISTS (SELECT 1 FROM media_operations publication WHERE publication.source_item_id=i.id
-					AND publication.publication_phase IN ('prepared','catalog_committed')) AS publishing,
-				(EXISTS (SELECT 1 FROM item_extra_resources pe WHERE pe.resource_item_id=i.id AND pe.active)
-					OR EXISTS (SELECT 1 FROM item_theme_resources pt WHERE pt.resource_item_id=i.id AND pt.active)) AS has_extra_or_theme
-			FROM items i JOIN library_roots r ON r.id = i.root_id AND r.library_id = i.library_id
-			WHERE i.id = $2 AND NOT i.is_folder AND i.media IS NOT NULL
-			AND i.type IN ('Movie', 'Episode', 'Video', 'Audio')
-			AND `+directItemSQL("i")+`
-		) m ON true
-		WHERE u.id = $1`, subject.UserID, itemID).
-		Scan(&administrator, &disabled, &policyRaw,
-			&foundItemID, &itemLibraryID, &itemType, &itemPath, &encodedMedia,
-			&relativePath, &fileIdentity, &fileSize, &modified,
-			&rootID, &rootLibraryID, &rootPath, &rootAllowedPath, &rootRelativePath, &rootBindingRevision,
-			&publicationRevision, &publishing, &hasExtraOrTheme)
+	var row pgx.Row
+	if usePoolCachedStatement(s.pool) {
+		row = s.pool.QueryRow(ctx, readMediaRevalidationSingleQuerySQL, pgx.QueryExecModeCacheStatement, subject.UserID, itemID)
+	} else {
+		row = s.pool.QueryRow(ctx, readMediaRevalidationSingleQuerySQL, subject.UserID, itemID)
+	}
+	err := row.Scan(&administrator, &disabled, &policyRaw,
+		&foundItemID, &itemLibraryID, &itemType, &itemPath, &encodedMedia,
+		&relativePath, &fileIdentity, &fileSize, &modified,
+		&rootID, &rootLibraryID, &rootPath, &rootAllowedPath, &rootRelativePath, &rootBindingRevision,
+		&publicationRevision, &publishing, &hasExtraOrTheme)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return indexedMediaSource{}, true, ErrForbidden
 	}

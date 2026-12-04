@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/moooyo/goby/internal/activity"
 )
 
@@ -73,17 +74,19 @@ func (s *Store) ResolveEmby(ctx context.Context, token string) (Principal, error
 	return s.resolveEmbyWithPeer(ctx, token, "")
 }
 
-func (s *Store) resolveEmbyWithPeer(ctx context.Context, token, peerIP string) (Principal, error) {
-	digest, ok := tokenDigest(token)
-	if !ok {
-		return Principal{}, ErrUnauthorized
+func useIdentityCachedStatement(pool *pgxpool.Pool) bool {
+	if pool == nil {
+		return false
 	}
-	var principal Principal
-	var createdAt, expiresAt *time.Time
-	var observedAt time.Time
-	// The hash is globally unique. Materialize its one credential once, then
-	// project only the matching kind without treating a failed login as a key.
-	err := s.pool.QueryRow(ctx, `WITH credential AS MATERIALIZED (
+	cfg := pool.Config()
+	if cfg == nil || cfg.ConnConfig == nil || cfg.BeforeConnect != nil {
+		return false
+	}
+	cc := cfg.ConnConfig
+	return cc.DefaultQueryExecMode == pgx.QueryExecModeCacheDescribe && cc.StatementCacheCapacity > 0
+}
+
+const resolveEmbyWithPeerSQL = `WITH credential AS MATERIALIZED (
 		SELECT id, user_id, kind, client_name, device_id, device_name, client_version,
 			device_registry_id, expires_at, last_seen_at, local_auth
 		FROM sessions WHERE token_hash = $1 AND revoked_at IS NULL
@@ -105,13 +108,31 @@ func (s *Store) resolveEmbyWithPeer(ctx context.Context, token, peerIP string) (
 	FROM credential s JOIN application_keys k ON k.credential_id = s.id
 	JOIN application_key_clients c ON c.credential_id = s.id
 		AND c.client_name = s.client_name AND c.device_id = s.device_id
-	WHERE s.kind = 'application_key' AND s.user_id IS NULL AND s.expires_at IS NULL`, digest[:], IsLocalPeer(peerIP)).
-		Scan(&principal.User.ID, &principal.User.Name, &principal.User.IsAdministrator,
-			&principal.User.IsDisabled, &principal.User.HasPassword, &createdAt, &principal.User.Policy,
-			&principal.User.Configuration, &principal.User.HasLocalPassword, &principal.User.HasProfilePin,
-			&principal.SessionID, &principal.Client.Name, &principal.Client.DeviceID,
-			&principal.Client.Device, &principal.Client.Version, &principal.Kind, &expiresAt,
-			&principal.LastSeenAt, &principal.ApplicationKeyID, &principal.ClientSessionID, &observedAt)
+	WHERE s.kind = 'application_key' AND s.user_id IS NULL AND s.expires_at IS NULL`
+
+func (s *Store) resolveEmbyWithPeer(ctx context.Context, token, peerIP string) (Principal, error) {
+	digest, ok := tokenDigest(token)
+	if !ok {
+		return Principal{}, ErrUnauthorized
+	}
+	var principal Principal
+	var createdAt, expiresAt *time.Time
+	var observedAt time.Time
+	// The hash is globally unique. Materialize its one credential once, then
+	// project only the matching kind without treating a failed login as a key.
+	localPeer := IsLocalPeer(peerIP)
+	var row pgx.Row
+	if useIdentityCachedStatement(s.pool) {
+		row = s.pool.QueryRow(ctx, resolveEmbyWithPeerSQL, pgx.QueryExecModeCacheStatement, digest[:], localPeer)
+	} else {
+		row = s.pool.QueryRow(ctx, resolveEmbyWithPeerSQL, digest[:], localPeer)
+	}
+	err := row.Scan(&principal.User.ID, &principal.User.Name, &principal.User.IsAdministrator,
+		&principal.User.IsDisabled, &principal.User.HasPassword, &createdAt, &principal.User.Policy,
+		&principal.User.Configuration, &principal.User.HasLocalPassword, &principal.User.HasProfilePin,
+		&principal.SessionID, &principal.Client.Name, &principal.Client.DeviceID,
+		&principal.Client.Device, &principal.Client.Version, &principal.Kind, &expiresAt,
+		&principal.LastSeenAt, &principal.ApplicationKeyID, &principal.ClientSessionID, &observedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Principal{}, ErrUnauthorized
 	}
@@ -125,9 +146,9 @@ func (s *Store) resolveEmbyWithPeer(ctx context.Context, token, peerIP string) (
 		principal.ExpiresAt = *expiresAt
 	}
 	if principal.Kind == "emby" {
-		policy, err := ParseRuntimePolicy(principal.User.Policy)
-		if err != nil || !parsedLoginPolicyAllows(policy, principal.User.Policy, principal.Client.DeviceID, observedAt) ||
-			(!policy.EnableRemoteAccess && !IsLocalPeer(peerIP)) {
+		policy, lockedOut, err := parseRuntimePolicyCached(principal.User.Policy)
+		if err != nil || lockedOut || !policy.AllowsDevice(principal.Client.DeviceID) ||
+			!policy.AllowsAccessAt(observedAt) || (!policy.EnableRemoteAccess && !localPeer) {
 			return Principal{}, ErrUnauthorized
 		}
 	}
