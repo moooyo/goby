@@ -69,10 +69,11 @@ def phase(evidence: Path, name: str, command: list[str], timeout: int) -> None:
 
 
 def check_progress(path: Path, mode: str, case: str) -> dict:
-    if not 0 < path.stat().st_size <= 64 * 1024:
+    raw = path.read_bytes()
+    if not 0 < len(raw) <= 64 * 1024:
         raise RuntimeError("missing or excessive progress output: " + case)
     blocks, block = [], {}
-    for line in path.read_text(encoding="ascii").splitlines():
+    for line in raw.decode("ascii").splitlines():
         key, separator, value = line.partition("=")
         if not separator or not key or key in block:
             raise RuntimeError("invalid progress record: " + case)
@@ -97,7 +98,7 @@ def check_progress(path: Path, mode: str, case: str) -> dict:
             raise RuntimeError("incorrect progress lifecycle: " + case)
     reproduced = mode == "baseline" and case in DEFECT_POSITIONS
     return {"case": case, "reports": len(blocks), "reproduced_overflow": reproduced,
-            "progress_sha256": digest(path), "result": "DEFECT_REPRODUCED" if reproduced else "PASS"}
+            "progress_sha256": hashlib.sha256(raw).hexdigest(), "result": "DEFECT_REPRODUCED" if reproduced else "PASS"}
 
 
 def main() -> None:
