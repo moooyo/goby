@@ -148,6 +148,9 @@ func runProcessWithRetirement(ctx context.Context, command *exec.Cmd, retireProc
 		process.probeChild.notStarted()
 		return err
 	}
+	if backgroundMediaProcess(ctx) && command.Process != nil {
+		lowerBackgroundProcessPriority(command.Process.Pid)
+	}
 	process.probeChild.started()
 	owned = true
 	captureErr := process.ensureConventionalOwner()
