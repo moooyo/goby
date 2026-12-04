@@ -140,33 +140,48 @@ func readCollageManifest(ctx context.Context, tx pgx.Tx, access libraryAccess, t
 	if set.Manages("Primary") {
 		return nil, nil
 	}
-	rows, err := tx.Query(ctx, `WITH eligible AS (
-		SELECT i.id,lower(i.sort_name) COLLATE "C" AS sort_name,selected.source,selected.source_hash,
-		jsonb_build_array(i.updated_at,selected.version)::text AS version,selected.modified_at
-		FROM items i `+collageMemberImageSQL+` WHERE `+filter+` AND i.type<>'CollectionFolder' AND `+access.ordinarySQL("i")+`
-	), representatives AS (
-		SELECT DISTINCT ON (source_hash) * FROM eligible ORDER BY source_hash,sort_name,id COLLATE "C"
-	) SELECT id,source,source_hash,version,modified_at FROM representatives ORDER BY sort_name,id COLLATE "C" LIMIT 4`, argument)
-	if err != nil {
-		return nil, fmt.Errorf("select authorized collage members: %w", err)
+	const collagePrefixLimit = 64
+	scanMembers := func(limit int) (int, error) {
+		manifest.Members = manifest.Members[:0]
+		manifest.Changed = time.Time{}
+		eligibleSQL := `SELECT i.id,lower(i.sort_name) COLLATE "C" AS sort_name,selected.source,selected.source_hash,
+			jsonb_build_array(i.updated_at,selected.version)::text AS version,selected.modified_at
+			FROM items i ` + collageMemberImageSQL + ` WHERE ` + filter + ` AND i.type<>'CollectionFolder' AND ` + access.ordinarySQL("i")
+		if limit > 0 {
+			eligibleSQL += fmt.Sprintf(` ORDER BY lower(i.sort_name) COLLATE "C",i.id COLLATE "C" LIMIT %d`, limit)
+		}
+		rows, err := tx.Query(ctx, `WITH eligible AS (`+eligibleSQL+`), representatives AS (
+			SELECT DISTINCT ON (source_hash) * FROM eligible ORDER BY source_hash,sort_name,id COLLATE "C"
+		) SELECT id,source,source_hash,version,modified_at,(SELECT count(*) FROM eligible) FROM representatives ORDER BY sort_name,id COLLATE "C" LIMIT 4`, argument)
+		if err != nil {
+			return 0, fmt.Errorf("select authorized collage members: %w", err)
+		}
+		defer rows.Close()
+		eligibleCount := 0
+		for rows.Next() {
+			var member collageMember
+			var version string
+			var modified time.Time
+			if err := rows.Scan(&member.ItemID, &member.Source, &member.Tag, &version, &modified, &eligibleCount); err != nil {
+				return 0, err
+			}
+			digest := sha256.Sum256([]byte(version))
+			member.Revision = hex.EncodeToString(digest[:])
+			if modified.After(manifest.Changed) {
+				manifest.Changed = modified
+			}
+			manifest.Members = append(manifest.Members, member)
+		}
+		return eligibleCount, rows.Err()
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var member collageMember
-		var version string
-		var modified time.Time
-		if err := rows.Scan(&member.ItemID, &member.Source, &member.Tag, &version, &modified); err != nil {
+	eligibleCount, err := scanMembers(collagePrefixLimit)
+	if err != nil {
+		return nil, err
+	}
+	if len(manifest.Members) < 4 && eligibleCount >= collagePrefixLimit {
+		if _, err := scanMembers(0); err != nil {
 			return nil, err
 		}
-		digest := sha256.Sum256([]byte(version))
-		member.Revision = hex.EncodeToString(digest[:])
-		if modified.After(manifest.Changed) {
-			manifest.Changed = modified
-		}
-		manifest.Members = append(manifest.Members, member)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
 	}
 	encoded, err := json.Marshal(manifest)
 	if err != nil {

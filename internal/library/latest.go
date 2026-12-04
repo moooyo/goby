@@ -46,7 +46,15 @@ func (s *Store) QueryLatest(ctx context.Context, query Query, group bool, prefer
 	statement := prefix + "SELECT " + access.itemColumnsSQL() + ", 1 FROM items i WHERE " + filter +
 		" ORDER BY i.created_at DESC, i.id ASC" + pagination
 	if group {
-		statement = latestGroupedSQL(prefix, filter, access) + pagination
+		statement = latestGroupedSQL(prefix, filter, pagination, access)
+	} else {
+		selected := `latest_page AS MATERIALIZED (
+			SELECT id, row_number() OVER () AS page_ord FROM (
+				SELECT i.id FROM items i WHERE ` + filter + ` ORDER BY i.created_at DESC, i.id ASC` + pagination + `
+			) ordered_latest
+		)`
+		statement = appendItemQueryCTE(prefix, selected) + "SELECT " + access.itemColumnsSQL() + ", 1" +
+			" FROM latest_page page JOIN items i ON i.id = page.id ORDER BY page.page_ord"
 	}
 	statement = projectBrowseMediaSQL(statement, query.Projection)
 	rows, err := tx.Query(ctx, statement, args...)
@@ -89,7 +97,7 @@ func (s *Store) QueryLatest(ctx context.Context, query Query, group bool, prefer
 	return items, nil
 }
 
-func latestGroupedSQL(prefix, filter string, scopes ...libraryAccess) string {
+func latestGroupedSQL(prefix, filter, pagination string, scopes ...libraryAccess) string {
 	access := unrestrictedLibraryAccess()
 	if len(scopes) != 0 {
 		access = scopes[0]
@@ -123,10 +131,17 @@ func latestGroupedSQL(prefix, filter string, scopes ...libraryAccess) string {
 		FROM source_items source
 		LEFT JOIN ancestors ancestor ON ancestor.source_id = source.id AND ancestor.type = ancestor.target_type
 		GROUP BY COALESCE(ancestor.id, source.id), source.library_id
+	), latest_page AS MATERIALIZED (
+		SELECT group_id, library_id, child_count, row_number() OVER () AS page_ord FROM (
+			SELECT latest.group_id, latest.library_id, latest.child_count
+			FROM latest_groups latest
+			JOIN items i ON i.id = latest.group_id AND i.library_id = latest.library_id
+			WHERE ($1::boolean OR i.library_id = ANY($2::text[])) AND ` + access.ordinarySQL("i") + `
+			ORDER BY latest.newest_created_at DESC, i.id ASC` + pagination + `
+		) ordered_latest
 	)
-	SELECT ` + access.itemColumnsSQL() + `, latest.child_count
-	FROM latest_groups latest
-	JOIN items i ON i.id = latest.group_id AND i.library_id = latest.library_id
-	WHERE ($1::boolean OR i.library_id = ANY($2::text[])) AND ` + access.ordinarySQL("i") + `
-	ORDER BY latest.newest_created_at DESC, i.id ASC`
+	SELECT ` + access.itemColumnsSQL() + `, page.child_count
+	FROM latest_page page
+	JOIN items i ON i.id = page.group_id AND i.library_id = page.library_id
+	ORDER BY page.page_ord`
 }

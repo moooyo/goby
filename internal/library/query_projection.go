@@ -111,36 +111,20 @@ func projectBrowseMediaSQL(statement string, projection QueryProjection) string 
 	return strings.Replace(statement, "i.created_at, i.media,", "i.created_at, "+browseItemMediaColumn+",", 1)
 }
 
-// itemPageQuerySQL keeps result-only subqueries behind the pagination boundary
-// for explicit movie, episode, and audio pages. The candidate query retains all
-// visibility and filter clauses with the exact ordering. A primary-key join in
-// the same snapshot avoids projecting skipped rows, including nested TV and
-// album fields on mixed pages.
+// itemPageQuerySQL keeps result-only subqueries and TOASTed media projection
+// behind the pagination boundary for ordinary items queries. The candidate
+// query retains all visibility, filter, and ordering clauses; a primary-key
+// join in the same snapshot avoids projecting skipped rows.
 func itemPageQuerySQL(query Query, prefix, population, columns, filter, order, pagination string) string {
-	const nameOrder = "lower(i.sort_name) ASC NULLS LAST, i.id ASC"
-	if population != "items" || query.expectedEpisodePopulation || query.Resumable || len(query.Ids) != 0 ||
-		!pagedMediaItemTypes(query.IncludeItemTypes) || query.SortBy != "SortName" || query.SortOrder != "ASC" || order != nameOrder {
+	if population != "items" || query.expectedEpisodePopulation || len(query.Ids) != 0 {
 		return prefix + "SELECT " + columns + " FROM " + population + " i WHERE " + filter +
 			" ORDER BY " + order + pagination
 	}
 	selected := `selected_page AS MATERIALIZED (
-		SELECT i.id, lower(i.sort_name) AS page_sort FROM items i WHERE ` + filter +
-		" ORDER BY " + order + pagination + ")"
+		SELECT id, row_number() OVER () AS page_ord FROM (
+			SELECT i.id FROM items i WHERE ` + filter + " ORDER BY " + order + pagination + `
+		) ordered_page
+	)`
 	return appendItemQueryCTE(prefix, selected) + "SELECT " + columns +
-		" FROM selected_page page JOIN items i ON i.id = page.id" +
-		" ORDER BY page.page_sort ASC NULLS LAST, page.id ASC"
-}
-
-func pagedMediaItemTypes(itemTypes []string) bool {
-	if len(itemTypes) == 0 {
-		return false
-	}
-	for _, itemType := range itemTypes {
-		switch itemType {
-		case "Movie", "Episode", "Audio":
-		default:
-			return false
-		}
-	}
-	return true
+		" FROM selected_page page JOIN items i ON i.id = page.id ORDER BY page.page_ord"
 }
