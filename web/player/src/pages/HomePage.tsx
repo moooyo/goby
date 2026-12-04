@@ -135,7 +135,7 @@ export function HomePage() {
     for (const section of sections) {
       const item = section.key === 'featured' ? section.items[0] : section.items[focus[section.key] ?? 0];
       const src = item ? api.imageUrl(item, 'Backdrop', 1920) : '';
-      if (src) { const img = new Image(); img.src = src; }
+      if (src) { const img = new Image(); img.crossOrigin = 'anonymous'; img.src = src; }
     }
   }, [catalog]);
   if (!catalog) return <PageState loading={!error} error={error} onRetry={() => setRetry(n => n + 1)}/>;
