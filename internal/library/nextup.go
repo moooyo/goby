@@ -55,11 +55,14 @@ func (s *Store) NextUp(ctx context.Context, query NextUpQuery) (ItemResult, erro
 	if _, err := readOrdinaryQueryParent(ctx, tx, query.ParentID, access); err != nil {
 		return ItemResult{}, err
 	}
+	cacheStmt := usePoolCachedStatement(s.pool)
+	unrestrictedPolicy := len(access.policy.ExcludedSubFolders) == 0 && access.policy.MaxParentalRating == nil &&
+		len(access.policy.BlockUnratedItems) == 0 && len(access.policy.BlockedTags) == 0 && len(access.policy.IncludeTags) == 0
 	args := []any{query.UserID, access.all, access.folders, query.SeriesID, query.ParentID}
-	prefix := nextUpScopeSQL(access) + nextUpCandidateSQL()
+	prefix := nextUpScopeSQLFor(query.SeriesID == "", query.ParentID != "", access) + nextUpCandidateSQL()
 	result := ItemResult{Items: make([]Item, 0)}
 	if query.CountOnly {
-		if err := tx.QueryRow(ctx, prefix+"SELECT count(*) FROM next_up WHERE candidate_rank = 1", args...).Scan(&result.TotalRecordCount); err != nil {
+		if err := txQueryRowCached(ctx, tx, cacheStmt && unrestrictedPolicy, prefix+"SELECT count(*) FROM next_up WHERE candidate_rank = 1", args...).Scan(&result.TotalRecordCount); err != nil {
 			return ItemResult{}, fmt.Errorf("count next-up episodes: %w", err)
 		}
 		if err := tx.Commit(ctx); err != nil {
@@ -72,7 +75,7 @@ func (s *Store) NextUp(ctx context.Context, query NextUpQuery) (ItemResult, erro
 	// selection share this evaluation; full item projections remain behind the
 	// page boundary in the same repeatable-read authorization snapshot.
 	var ids []string
-	if err := tx.QueryRow(ctx, prefix+`, selected_next_up AS MATERIALIZED (
+	if err := txQueryRowCached(ctx, tx, cacheStmt && unrestrictedPolicy, prefix+`, selected_next_up AS MATERIALIZED (
 		SELECT id, last_activity, series_sort_name, series_id, episode_order
 		FROM next_up WHERE candidate_rank = 1
 	) SELECT (SELECT count(*) FROM selected_next_up), ARRAY(
@@ -108,11 +111,11 @@ func (s *Store) NextUp(ctx context.Context, query NextUpQuery) (ItemResult, erro
 	}
 	rows.Close()
 	if !query.Projection.UserDataDisabled {
-		if err := attachUserData(ctx, tx, query.UserID, result.Items); err != nil {
+		if err := attachUserDataCached(ctx, tx, cacheStmt, query.UserID, result.Items); err != nil {
 			return ItemResult{}, err
 		}
 	}
-	if err := attachSubtitles(ctx, tx, result.Items); err != nil {
+	if err := attachCatalogSubtitles(ctx, tx, cacheStmt, result.Items); err != nil {
 		return ItemResult{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -141,18 +144,65 @@ func nextUpScopeSQL(scopes ...libraryAccess) string {
 	if len(scopes) != 0 {
 		access = scopes[0]
 	}
-	return `WITH RECURSIVE parent_scope AS (
+	return nextUpScopeSQLFor(false, true, access)
+}
+
+func nextUpScopeSQLFor(globalOnly, hasParent bool, access libraryAccess) string {
+	var b strings.Builder
+	b.WriteString("WITH RECURSIVE ")
+	if hasParent {
+		b.WriteString(`parent_scope AS (
 		SELECT i.id, i.library_id FROM items i WHERE i.id = $5::text
 			AND ($2::boolean OR i.library_id = ANY($3::text[])) AND ` + access.ordinarySQL("i") + `
 		UNION
 		SELECT child.id, child.library_id FROM items child JOIN parent_scope parent
 			ON child.parent_id = parent.id AND child.library_id = parent.library_id
 		WHERE ` + access.ordinarySQL("child") + `
-	), series_tree AS (
+	), `)
+	}
+	seriesFilter := `AND ($4::text = '' OR series.id = $4)`
+	if globalOnly {
+		// Global NextUp requires activity.has_history = true, so prune to only the
+		// series that contain at least one episode with user playback history
+		// before expanding series_tree across the catalog.
+		b.WriteString(`history_episodes AS (
+		SELECT ep.id, ep.parent_id, ep.library_id
+		FROM user_item_data d
+		JOIN items ep ON ep.id = d.item_id
+		WHERE d.user_id = $1::text
+			AND (d.played OR d.play_count > 0 OR d.playback_position_ticks > 0 OR d.last_played_at IS NOT NULL)
+			AND ep.type = 'Episode' AND NOT ep.is_folder
+			AND ($2::boolean OR ep.library_id = ANY($3::text[]))
+			AND ` + access.ordinarySQL("ep") + `
+	), active_series_walk AS (
+		SELECT ep.parent_id AS id, ep.library_id, ARRAY[ep.id, ep.parent_id] AS visited
+		FROM history_episodes ep
+		WHERE ep.parent_id IS NOT NULL AND ep.parent_id <> ep.id
+		UNION
+		SELECT parent.parent_id, parent.library_id, walk.visited || parent.parent_id
+		FROM active_series_walk walk
+		JOIN items parent ON parent.id = walk.id AND parent.library_id = walk.library_id
+		WHERE parent.type <> 'Series' AND parent.parent_id IS NOT NULL
+			AND NOT parent.parent_id = ANY(walk.visited) AND ` + access.ordinarySQL("parent") + `
+	), active_series AS (
+		SELECT DISTINCT s.id
+		FROM active_series_walk walk
+		JOIN items s ON s.id = walk.id AND s.library_id = walk.library_id
+		WHERE s.type = 'Series' AND s.is_folder
+			AND ($2::boolean OR s.library_id = ANY($3::text[]))
+			AND ` + access.ordinarySQL("s") + `
+	), `)
+		seriesFilter = `AND series.id IN (SELECT id FROM active_series)`
+	}
+	inScopeExpr := `($5::text = '')`
+	if hasParent {
+		inScopeExpr = `($5::text = '' OR episode.id IN (SELECT id FROM parent_scope))`
+	}
+	b.WriteString(`series_tree AS (
 		SELECT series.id AS series_id, series.id AS item_id, series.library_id, NULL::integer AS season_number
 		FROM items series WHERE series.type = 'Series' AND series.is_folder
 			AND ($2::boolean OR series.library_id = ANY($3::text[]))
-			AND ($4::text = '' OR series.id = $4) AND ` + access.ordinarySQL("series") + `
+			` + seriesFilter + ` AND ` + access.ordinarySQL("series") + `
 		UNION
 		SELECT parent.series_id, child.id, child.library_id,
 			CASE WHEN child.type = 'Season' THEN child.index_number ELSE parent.season_number END
@@ -171,7 +221,7 @@ func nextUpScopeSQL(scopes ...libraryAccess) string {
 			CASE WHEN COALESCE(data.played, false) OR COALESCE(data.play_count, 0) > 0
 				OR COALESCE(data.playback_position_ticks, 0) > 0 OR data.last_played_at IS NOT NULL
 				THEN COALESCE(data.last_played_at, data.updated_at) END AS activity_at,
-			($5::text = '' OR episode.id IN (SELECT id FROM parent_scope)) AS in_scope
+			` + inScopeExpr + ` AS in_scope
 		FROM series_tree tree JOIN items episode ON episode.id = tree.item_id AND episode.library_id = tree.library_id
 		JOIN items series ON series.id = tree.series_id AND series.library_id = tree.library_id
 		LEFT JOIN series_display_orders display_order ON display_order.series_id=tree.series_id
@@ -192,7 +242,8 @@ func nextUpScopeSQL(scopes ...libraryAccess) string {
 			(array_agg(episode_order ORDER BY activity_at DESC NULLS LAST, episode_order)
 				FILTER (WHERE has_partial))[1] AS partial_start_order
 		FROM ordered_episodes GROUP BY series_id
-	), `
+	), `)
+	return b.String()
 }
 
 // Candidate policy is deliberately isolated from ACL and tree traversal.

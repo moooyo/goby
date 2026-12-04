@@ -24,9 +24,16 @@ func (s *Store) QueryResume(ctx context.Context, query Query) (ItemResult, error
 	return s.queryItems(ctx, query, true)
 }
 
+const attachUserDataBatchSQL = "SELECT " + userDataColumns + ` FROM user_item_data
+	WHERE user_id = $1 AND item_id = ANY($2::text[])`
+
 // attachUserData loads one user's data for items already filtered by the caller's
 // ACL query. Stored state and folder summaries use batched reads in that transaction.
 func attachUserData(ctx context.Context, tx pgx.Tx, userID string, items []Item, scopes ...libraryAccess) error {
+	return attachUserDataCached(ctx, tx, false, userID, items, scopes...)
+}
+
+func attachUserDataCached(ctx context.Context, tx pgx.Tx, cacheStmt bool, userID string, items []Item, scopes ...libraryAccess) error {
 	if userID == "" {
 		for index := range items {
 			items[index].UserData = nil
@@ -46,8 +53,7 @@ func attachUserData(ctx context.Context, tx pgx.Tx, userID string, items []Item,
 	if len(ids) == 0 {
 		return nil
 	}
-	rows, err := tx.Query(ctx, "SELECT "+userDataColumns+` FROM user_item_data
-		WHERE user_id = $1 AND item_id = ANY($2::text[])`, userID, ids)
+	rows, err := txQueryCached(ctx, tx, cacheStmt, attachUserDataBatchSQL, userID, ids)
 	if err != nil {
 		return fmt.Errorf("query item user data: %w", err)
 	}

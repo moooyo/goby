@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -201,12 +202,13 @@ func (s *Store) queryCatalogItems(ctx context.Context, query Query, resumeOrder,
 		return ItemResult{}, fmt.Errorf("read library items: %w", err)
 	}
 	rows.Close()
+	cacheStmt := usePoolCachedStatement(s.pool)
 	if !query.Projection.UserDataDisabled {
-		if err := attachUserData(ctx, tx, query.UserID, result.Items, access); err != nil {
+		if err := attachUserDataCached(ctx, tx, cacheStmt, query.UserID, result.Items, access); err != nil {
 			return ItemResult{}, err
 		}
 	}
-	if err := attachSubtitles(ctx, tx, result.Items); err != nil {
+	if err := attachCatalogSubtitles(ctx, tx, cacheStmt, result.Items); err != nil {
 		return ItemResult{}, err
 	}
 	if explicitExtras {
@@ -245,6 +247,175 @@ func (s *Store) GetItemProjectionFor(ctx context.Context, subject Subject, id st
 	return s.getItemForOnPool(ctx, subject, id, s.pool, projection)
 }
 
+var getItemSingleQuerySQL = `WITH actor AS (
+	SELECT is_administrator, is_disabled, policy FROM users WHERE id = $1
+),
+target AS (
+	SELECT i.*,
+		(` + directItemSQL("i") + `) AS is_direct,
+		(EXISTS(SELECT 1 FROM item_extra_resources e WHERE e.resource_item_id=i.id AND e.active)
+			OR EXISTS(SELECT 1 FROM item_theme_resources t WHERE t.resource_item_id=i.id AND t.active)) AS has_extra_or_theme,
+		EXISTS(SELECT 1 FROM item_extra_resources e WHERE e.owner_item_id=i.id AND e.kind='trailer' AND e.active) AS has_active_trailer,
+		(CASE WHEN NOT i.is_folder AND i.media IS NOT NULL THEN (
+			EXISTS(SELECT 1 FROM item_subtitles s WHERE s.item_id=i.id AND s.root_id=i.root_id AND s.active)
+			OR EXISTS(SELECT 1 FROM item_owned_subtitles s WHERE s.item_id=i.id AND s.root_id=i.root_id AND s.active)
+			OR EXISTS(SELECT 1 FROM item_bitmap_subtitles s WHERE s.item_id=i.id AND s.root_id=i.root_id AND s.active)
+		) ELSE false END) AS has_any_subtitle
+	FROM items i WHERE i.id = $2
+),
+eligible AS (
+	SELECT i.* FROM target i
+	WHERE NOT i.is_folder
+		AND i.type IN ('Movie', 'Episode', 'Video')
+		AND i.library_id <> ` + policySQLString(collectionLibraryID) + `
+		AND i.is_direct
+		AND NOT i.has_extra_or_theme
+		AND NOT i.has_active_trailer
+		AND NOT i.has_any_subtitle
+)
+SELECT
+	a.is_administrator, a.is_disabled, a.policy,
+	EXISTS(SELECT 1 FROM target) AS item_exists,
+	EXISTS(SELECT 1 FROM eligible) AS item_eligible,
+	COALESCE(p.id, ''), COALESCE(p.library_id, ''), COALESCE(p.parent_id, ''), COALESCE(p.name, ''),
+	COALESCE(p.sort_name, ''), COALESCE(p.type, ''), COALESCE(p.path, ''), COALESCE(p.overview, ''),
+	COALESCE(p.is_folder, false), COALESCE(p.index_number, 0), COALESCE(p.parent_index_number, 0), COALESCE(p.created_at, 'epoch'::timestamptz),
+	p.media, p.metadata, COALESCE(p.entities, '{}'::jsonb), p.child_count, p.album, p.tv_parents, p.intro, p.credits,
+	COALESCE(p.analysis_rev, ''), COALESCE(p.has_intro, false), COALESCE(p.has_credits, false),
+	COALESCE(p.ud_pos, 0), COALESCE(p.ud_plays, 0), COALESCE(p.ud_fav, false), COALESCE(p.ud_played, false),
+	p.ud_last_played, p.ud_rating, p.ud_likes, COALESCE(p.ud_hide_resume, false)
+FROM actor a
+LEFT JOIN LATERAL (
+	SELECT i.id, i.library_id, COALESCE(i.parent_id, '') AS parent_id, i.name,
+		i.sort_name, i.type, i.path, i.overview, i.is_folder, i.index_number,
+		i.parent_index_number, i.created_at, i.media,
+		` + itemProjectedMetadataColumn + ` AS metadata,
+		` + itemEntitiesColumn + ` AS entities,
+		NULL::bigint AS child_count,
+		NULL::jsonb AS album,
+		` + itemTVParentsColumn + ` AS tv_parents,
+		` + itemIntroColumn + ` AS intro,
+		` + itemCreditsColumn + ` AS credits,
+		CASE WHEN i.type IN ('Movie','Episode') AND jsonb_typeof(i.media)='object' THEN ` + introSourceRevisionSQL + ` ELSE '' END AS analysis_rev,
+		CASE WHEN i.type='Episode' AND jsonb_typeof(i.media)='object' THEN EXISTS(SELECT 1 FROM analysis_detections ad WHERE ad.item_id=i.id AND ad.auto_published) ELSE false END AS has_intro,
+		CASE WHEN i.type IN ('Movie','Episode') AND jsonb_typeof(i.media)='object' THEN EXISTS(SELECT 1 FROM analysis_credits_detections acd WHERE acd.item_id=i.id AND acd.auto_published) ELSE false END AS has_credits,
+		d.playback_position_ticks AS ud_pos,
+		d.play_count AS ud_plays,
+		d.is_favorite AS ud_fav,
+		d.played AS ud_played,
+		d.last_played_at AS ud_last_played,
+		d.rating AS ud_rating,
+		d.likes AS ud_likes,
+		d.hide_from_resume AS ud_hide_resume
+	FROM eligible i
+	LEFT JOIN user_item_data d ON d.user_id = $1 AND d.item_id = i.id
+) p ON true`
+
+func (s *Store) getItemSingleQueryOnPool(ctx context.Context, subject Subject, id string, pool *pgxpool.Pool, projection QueryProjection) (Item, bool, error) {
+	if s == nil || pool == nil || subject.ApplicationCredentialID != "" || !validSubject(subject) || IsExpectedEpisodeID(id) {
+		return Item{}, false, nil
+	}
+	var (
+		administrator, disabled, itemExists, itemEligible bool
+		policyRaw                                         []byte
+		item                                              Item
+		encoded, encodedMetadata, encodedEntities         []byte
+		encodedAlbum, encodedTVParents                    []byte
+		encodedIntro, encodedCredits                      []byte
+		analysisSourceRevision                            string
+		hasDetectedIntro, hasDetectedCredits              bool
+		ud                                                UserData
+	)
+	err := poolQueryRowCached(ctx, pool, getItemSingleQuerySQL, subject.UserID, id).Scan(
+		&administrator, &disabled, &policyRaw, &itemExists, &itemEligible,
+		&item.ID, &item.LibraryID, &item.ParentID, &item.Name,
+		&item.SortName, &item.Type, &item.Path, &item.Overview,
+		&item.IsFolder, &item.IndexNumber, &item.ParentIndexNumber, &item.CreatedAt,
+		&encoded, &encodedMetadata, &encodedEntities, &item.ChildCount, &encodedAlbum, &encodedTVParents, &encodedIntro, &encodedCredits,
+		&analysisSourceRevision, &hasDetectedIntro, &hasDetectedCredits,
+		&ud.PlaybackPositionTicks, &ud.PlayCount, &ud.IsFavorite, &ud.Played,
+		&ud.LastPlayedDate, &ud.Rating, &ud.Likes, &ud.HideFromResume,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Item{}, true, ErrForbidden
+	}
+	if err != nil {
+		return Item{}, true, fmt.Errorf("read library item: %w", err)
+	}
+	if disabled {
+		return Item{}, true, ErrForbidden
+	}
+	access, err := parseLibraryPolicy(policyRaw)
+	if err != nil {
+		return Item{}, true, err
+	}
+	access.userID, access.administrator = subject.UserID, administrator
+	if administrator {
+		access.all = true
+	}
+	p := access.policy
+	if len(p.ExcludedSubFolders) != 0 || p.MaxParentalRating != nil ||
+		len(p.BlockUnratedItems) != 0 || len(p.BlockedTags) != 0 || len(p.IncludeTags) != 0 {
+		return Item{}, false, nil
+	}
+	if !itemExists {
+		return Item{}, true, ErrNotFound
+	}
+	if !itemEligible {
+		return Item{}, false, nil
+	}
+	if !access.all && !slices.Contains(access.folders, item.LibraryID) {
+		return Item{}, true, ErrNotFound
+	}
+	if len(encoded) != 0 && string(encoded) != "null" {
+		decoded, err := decodeMediaInfoCached(encoded)
+		if err != nil {
+			return Item{}, true, fmt.Errorf("decode item media: %w", err)
+		}
+		item.Media = decoded
+	}
+	if len(encodedMetadata) != 0 {
+		if err := json.Unmarshal(encodedMetadata, &item.Metadata); err != nil {
+			return Item{}, true, fmt.Errorf("decode item local metadata: %w", err)
+		}
+	}
+	if err := json.Unmarshal(encodedEntities, &item.Entities); err != nil {
+		return Item{}, true, fmt.Errorf("decode item entities: %w", err)
+	}
+	if len(encodedTVParents) != 0 {
+		var parents struct {
+			Series, Season *TVParentRef
+		}
+		if err := json.Unmarshal(encodedTVParents, &parents); err != nil {
+			return Item{}, true, fmt.Errorf("decode item television parents: %w", err)
+		}
+		item.Series, item.Season = parents.Series, parents.Season
+	}
+	if err := projectItemIntro(&item, encodedIntro); err != nil {
+		return Item{}, true, err
+	}
+	if err := projectItemCredits(&item, encodedCredits); err != nil {
+		return Item{}, true, err
+	}
+	item.CanPlay = access.canPlay
+	item.AnalysisSourceRevision = analysisSourceRevision
+	item.AnalysisProjectionChecked = analysisSourceRevision != ""
+	item.HasDetectedIntro = hasDetectedIntro
+	item.HasDetectedCredits = hasDetectedCredits
+	item.Subtitles = []Subtitle{}
+	item.BitmapSubtitles = []BitmapSubtitle{}
+	item.bitmapSubtitleFacts = []storedBitmapSubtitle{}
+	if !projection.UserDataDisabled && subject.UserID != "" && supportsUserData(item.Type) {
+		ud.ItemID = item.ID
+		if ud.LastPlayedDate != nil {
+			utc := ud.LastPlayedDate.UTC()
+			ud.LastPlayedDate = &utc
+		}
+		item.UserData = &ud
+	}
+	return item, true, nil
+}
+
 func (s *Store) getItemForOnPool(ctx context.Context, subject Subject, id string, pool *pgxpool.Pool, projections ...QueryProjection) (Item, error) {
 	if strings.TrimSpace(id) == "" || strings.ContainsRune(id, '\x00') {
 		return Item{}, ErrInvalidInput
@@ -252,6 +423,9 @@ func (s *Store) getItemForOnPool(ctx context.Context, subject Subject, id string
 	projection := QueryProjection{}
 	if len(projections) != 0 {
 		projection = projections[0]
+	}
+	if item, handled, err := s.getItemSingleQueryOnPool(ctx, subject, id, pool, projection); handled {
+		return item, err
 	}
 	tx, access, err := s.beginSubjectReadOnPool(ctx, subject, pool)
 	if err != nil {
@@ -478,6 +652,8 @@ func (s *Store) beginUserRead(ctx context.Context, userID string) (pgx.Tx, libra
 	return s.beginUserReadOnPool(ctx, userID, s.pool)
 }
 
+const beginUserReadSQL = `SELECT is_administrator, is_disabled, policy FROM users WHERE id = $1`
+
 func (s *Store) beginUserReadOnPool(ctx context.Context, userID string, pool *pgxpool.Pool) (pgx.Tx, libraryAccess, error) {
 	if strings.TrimSpace(userID) == "" || strings.ContainsRune(userID, '\x00') {
 		return nil, libraryAccess{}, ErrInvalidInput
@@ -491,8 +667,8 @@ func (s *Store) beginUserReadOnPool(ctx context.Context, userID string, pool *pg
 	}
 	var administrator, disabled bool
 	var policy []byte
-	err = tx.QueryRow(ctx, `SELECT is_administrator, is_disabled, policy
-		FROM users WHERE id = $1`, userID).Scan(&administrator, &disabled, &policy)
+	err = txQueryRowCached(ctx, tx, usePoolCachedStatement(pool), beginUserReadSQL, userID).
+		Scan(&administrator, &disabled, &policy)
 	if err != nil {
 		tx.Rollback(ctx)
 		if errors.Is(err, pgx.ErrNoRows) {
