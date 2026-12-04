@@ -22,6 +22,10 @@ func (s *Store) QueryLatest(ctx context.Context, query Query, group bool, prefer
 		return nil, ErrInvalidInput
 	}
 	query.Recursive = true
+	if query.IsFolder == nil {
+		leafOnly := false
+		query.IsFolder = &leafOnly
+	}
 	query, err := normalizeItemQuery(query)
 	if err != nil {
 		return nil, err
