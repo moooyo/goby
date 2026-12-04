@@ -653,6 +653,7 @@ function CatalogView({ kind }: { kind: CatalogKind }) {
       const src = api.imageUrl(item, 'Backdrop', 1280);
       if (!src) return;
       const img = new Image();
+      img.crossOrigin = 'anonymous';
       const apply = () => {
         if (hoverPreloadToken.current !== token) return;
         currentHero.current = item;
