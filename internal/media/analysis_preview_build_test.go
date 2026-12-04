@@ -16,7 +16,7 @@ func TestAnalysisPreviewBuildChecksCancellationAfterCallback(t *testing.T) {
 		cancel()
 		return nil
 	})
-	if !errors.Is(err, context.Canceled) || !state.closed || state.proof != nil {
+	if !errors.Is(err, context.Canceled) || !state.closed || state.variants != nil {
 		t.Fatalf("callback cancellation retained a successful build: %v", err)
 	}
 }

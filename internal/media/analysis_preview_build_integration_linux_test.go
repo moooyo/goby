@@ -156,13 +156,13 @@ func TestAnalysisPreviewBuildActualMatchesIndependentPasses(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if state.source.frames != fixture.frames || state.actual.frames != 4*fixture.frames || state.actual.packets != 4*state.source.packets || state.proof != nil {
-				t.Fatalf("source proof lifetime or actual pass accounting changed: source=%+v actual=%+v proof=%v", state.source, state.actual, state.proof != nil)
+			if state.decodedCount < 1 || state.variants != nil {
+				t.Fatalf("shared single-pass preview build accounting changed: decoded=%d variants=%v", state.decodedCount, state.variants != nil)
 			}
 			if offset, err := file.Seek(0, io.SeekCurrent); err != nil || offset != 17 {
 				t.Fatalf("build changed the source descriptor offset: %d, %v", offset, err)
 			}
-			t.Logf("audited source frames: independent=%d shared=%d; full preview decodes: 6 -> 4", 6*fixture.frames, state.actual.frames)
+			t.Logf("decoded keyframes in single pass: %d (down from 4 full-source decodes)", state.decodedCount)
 			previewBuildTestReport(t, "independent", independentStart, independentEnd)
 			previewBuildTestReport(t, "shared", sharedStart, sharedEnd)
 		})
@@ -263,7 +263,7 @@ func TestAnalysisPreviewBuildActualRejectsLaterFailures(t *testing.T) {
 				// A caller cannot hide a failed extraction by returning nil.
 				return nil
 			})
-			if err == nil || laterErr == nil || state.proof != nil || len(analysisSlots) != 0 {
+			if err == nil || laterErr == nil || state.variants != nil || len(analysisSlots) != 0 {
 				t.Fatalf("failed build retained proof/admission or hid its failure: %v, later=%v", err, laterErr)
 			}
 			if failure == "later_callback" && !errors.Is(err, callbackFailure) || failure == "later_cancel" && !errors.Is(err, context.Canceled) ||

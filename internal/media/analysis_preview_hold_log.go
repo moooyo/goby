@@ -3,67 +3,83 @@ package media
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"fmt"
-	"hash"
 	"io"
 	"math/big"
+	"strconv"
 	"strings"
 	"sync"
 )
 
-type analysisPreviewHoldLog struct {
+const analysisPreviewFrameChannelBuffer = 1024
+
+type analysisPreviewStreamLog struct {
 	mu               sync.Mutex
 	plan             analysisVisualPlan
-	budget           *analysisPreviewHoldBudget
-	audit            *analysisVisualLog
-	planner          analysisPreviewHoldPlanner
-	proof            *analysisPreviewHoldProof
-	trace            hash.Hash
-	firstKey         string
-	matched, outputs int
-	frames           chan analysisPreviewHoldPoint
+	limits           AnalysisLimits
+	origin           int64
+	sarNumerator     int64
+	sarDenominator   int64
+	sourceSARUnknown bool
+	timeBase         *big.Rat
+	lastPTS          int64
+	lastTick         int64
+	bytes            int64
+	decoded          int
+	frames           chan analysisPreviewDecodedFrame
+	stop             chan struct{}
+	stopMu           sync.Once
 	done             chan struct{}
 	lineBuf          []byte
 	err              error
 	closed           bool
 }
 
-func newAnalysisPreviewHoldLog(info Info, stream Stream, plan analysisVisualPlan, limits AnalysisLimits, budget *analysisPreviewHoldBudget, proof *analysisPreviewHoldProof) (*analysisPreviewHoldLog, error) {
-	// Reuse the existing source-only PTS, packet, raster and SAR audit. Setting
-	// its sample count to zero disables its intro-specific slot policy; preview
-	// output records and nominal slots are handled only by this separate sink.
-	auditPlan := plan
-	auditPlan.frames = 0
-	audit, err := newAnalysisVisualLog(info, stream, auditPlan, limits)
-	if err != nil {
-		return nil, err
+func newAnalysisPreviewStreamLog(info Info, stream Stream, plan analysisVisualPlan, limits AnalysisLimits) (*analysisPreviewStreamLog, error) {
+	if !info.FormatStartKnown {
+		return nil, fmt.Errorf("%w: unknown source start timestamp", ErrAnalysisUnproven)
 	}
-	capacity := 0
-	if proof != nil {
-		capacity = len(proof.points)
-		if capacity < 1 || capacity > plan.frames || proof.sourceFrames < capacity {
-			return nil, ErrAnalysisUnproven
-		}
+	geometry := plan.geometry
+	if geometry.width <= 0 || geometry.height <= 0 {
+		geometry = analysisSquareGeometry(stream)
 	}
-	return &analysisPreviewHoldLog{plan: plan, budget: budget, audit: audit, proof: proof, trace: sha256.New(),
-		planner: analysisPreviewHoldPlanner{plan: plan, origin: info.FormatStartTicks},
-		frames:  make(chan analysisPreviewHoldPoint, capacity), done: make(chan struct{})}, nil
+	return &analysisPreviewStreamLog{
+		plan:             plan,
+		limits:           limits,
+		origin:           info.FormatStartTicks,
+		sarNumerator:     geometry.sarNumerator,
+		sarDenominator:   geometry.sarDenominator,
+		sourceSARUnknown: geometry.sourceSARUnknown,
+		frames:           make(chan analysisPreviewDecodedFrame, analysisPreviewFrameChannelBuffer),
+		stop:             make(chan struct{}),
+		done:             make(chan struct{}),
+	}, nil
 }
 
-func (log *analysisPreviewHoldLog) Write(data []byte) (int, error) {
+func (log *analysisPreviewStreamLog) stopWaiting() {
+	log.stopMu.Do(func() { close(log.stop) })
+}
+
+func (log *analysisPreviewStreamLog) Write(data []byte) (int, error) {
 	log.mu.Lock()
-	defer log.mu.Unlock()
 	if log.err != nil {
-		return 0, log.err
-	}
-	if log.closed {
-		return 0, io.ErrClosedPipe
-	}
-	if err := log.budget.addBytes(len(data)); err != nil {
-		log.err = err
+		err := log.err
+		log.mu.Unlock()
 		return 0, err
 	}
+	if log.closed {
+		log.mu.Unlock()
+		return 0, io.ErrClosedPipe
+	}
+	if int64(len(data)) > log.limits.MaxStderrBytes-log.bytes {
+		log.err = fmt.Errorf("%w: preview operation diagnostics", ErrAnalysisBudget)
+		err := log.err
+		log.mu.Unlock()
+		return 0, err
+	}
+	log.bytes += int64(len(data))
+
+	var pending []analysisPreviewDecodedFrame
 	consumed := 0
 	for len(data) > 0 {
 		end := bytes.IndexByte(data, '\n')
@@ -73,7 +89,9 @@ func (log *analysisPreviewHoldLog) Write(data []byte) (int, error) {
 		}
 		if len(log.lineBuf)+end > maxAnalysisVisualLogLine {
 			log.err = fmt.Errorf("%w: preview diagnostic line", ErrAnalysisBudget)
-			return consumed, log.err
+			err := log.err
+			log.mu.Unlock()
+			return consumed, err
 		}
 		log.lineBuf = append(log.lineBuf, data[:end]...)
 		consumed += end
@@ -83,121 +101,92 @@ func (log *analysisPreviewHoldLog) Write(data []byte) (int, error) {
 		}
 		consumed++
 		data = data[1:]
-		if err := log.line(string(log.lineBuf)); err != nil {
+		frame, emitted, err := log.lineLocked(string(log.lineBuf))
+		log.lineBuf = log.lineBuf[:0]
+		if err != nil {
 			log.err = err
+			log.mu.Unlock()
 			return consumed, err
 		}
-		log.lineBuf = log.lineBuf[:0]
+		if emitted {
+			pending = append(pending, frame)
+		}
+	}
+	log.mu.Unlock()
+
+	for _, frame := range pending {
+		select {
+		case log.frames <- frame:
+		case <-log.stop:
+			return consumed, io.ErrClosedPipe
+		}
 	}
 	return consumed, nil
 }
 
-func (log *analysisPreviewHoldLog) line(line string) error {
+func (log *analysisPreviewStreamLog) lineLocked(line string) (analysisPreviewDecodedFrame, bool, error) {
 	if strings.Contains(line, "[error]") || strings.Contains(line, "[fatal]") || strings.Contains(line, "[panic]") {
-		return fmt.Errorf("%w: preview decoder reported an error", ErrAnalysisUnproven)
+		return analysisPreviewDecodedFrame{}, false, fmt.Errorf("%w: preview decoder reported an error", ErrAnalysisUnproven)
 	}
-	beforePackets := log.audit.packets.packets
-	if _, err := log.audit.packets.line(line); err != nil {
-		return fmt.Errorf("%w: %w", ErrAnalysisUnproven, err)
-	}
-	if err := log.budget.addRecords(0, log.audit.packets.packets-beforePackets); err != nil {
-		return err
-	}
-	// Each complete body is atomic in the pinned FFmpeg source, while log
-	// prefixes and physical newlines can be shared with other pipeline threads.
 	if strings.Contains(line, "config in time_base:") {
 		fields := analysisShowInfoConfig.FindStringSubmatch(line)
-		if fields == nil || log.audit.source.timeBase != nil {
-			return fmt.Errorf("%w: preview source filter was reconfigured", ErrAnalysisUnproven)
+		if fields == nil || log.timeBase != nil {
+			return analysisPreviewDecodedFrame{}, false, fmt.Errorf("%w: preview source filter was reconfigured", ErrAnalysisUnproven)
 		}
 		base, err := analysisTimeBase(fields[1])
 		if err != nil {
-			return fmt.Errorf("%w: invalid preview source time base", ErrAnalysisUnproven)
+			return analysisPreviewDecodedFrame{}, false, fmt.Errorf("%w: invalid preview source time base", ErrAnalysisUnproven)
 		}
-		log.audit.source.timeBase = base
+		log.timeBase = base
 	}
 	if analysisShowInfoStart.MatchString(line) {
 		fields := analysisShowInfoFrame.FindStringSubmatch(line)
-		if err := log.audit.sourceFrame(fields); err != nil {
-			return err
+		if fields == nil || log.timeBase == nil {
+			return analysisPreviewDecodedFrame{}, false, fmt.Errorf("%w: unknown visual frame metadata", ErrAnalysisUnproven)
 		}
-		if err := log.budget.addRecords(1, 0); err != nil {
-			return err
+		number, numberErr := strconv.Atoi(fields[1])
+		pts, ptsErr := analysisPTSInteger(fields[2])
+		sarNum, sarNumErr := strconv.ParseInt(fields[4], 10, 32)
+		sarDen, sarDenErr := strconv.ParseInt(fields[5], 10, 32)
+		width, widthErr := strconv.Atoi(fields[6])
+		height, heightErr := strconv.Atoi(fields[7])
+		if numberErr != nil || ptsErr != nil || widthErr != nil || heightErr != nil ||
+			number != log.decoded || width <= 0 || height <= 0 ||
+			log.decoded > 0 && pts <= log.lastPTS {
+			return analysisPreviewDecodedFrame{}, false, fmt.Errorf("%w: missing, duplicate, or unordered preview PTS", ErrAnalysisUnproven)
 		}
-		if err := log.source(fields); err != nil {
-			return err
+		matchedSAR := sarNumErr == nil && sarDenErr == nil && sarNum > 0 && sarDen > 0 &&
+			sarNum*log.sarDenominator == sarDen*log.sarNumerator
+		if log.sourceSARUnknown {
+			matchedSAR = fields[4] == "0" && fields[5] == "1"
 		}
+		if !matchedSAR {
+			return analysisPreviewDecodedFrame{}, false, fmt.Errorf("%w: source display pixel ratio differs from its geometry proof", ErrAnalysisUnproven)
+		}
+		ticks, err := analysisVisualTicks(pts, log.timeBase, log.origin)
+		if err != nil {
+			return analysisPreviewDecodedFrame{}, false, fmt.Errorf("%w: visual PTS is outside the tick grid", ErrAnalysisUnproven)
+		}
+		if log.decoded >= log.limits.MaxSourceFrames {
+			return analysisPreviewDecodedFrame{}, false, fmt.Errorf("%w: preview operation source records", ErrAnalysisBudget)
+		}
+		if log.decoded > 0 && ticks < log.lastTick {
+			ticks = log.lastTick
+		}
+		log.decoded++
+		log.lastPTS, log.lastTick = pts, ticks
+		ts := new(big.Rat).Mul(new(big.Rat).SetInt64(pts), log.timeBase)
+		inRange := ticks >= 0 && ticks < log.plan.end
+		return analysisPreviewDecodedFrame{
+			actual:    ticks,
+			timestamp: ts,
+			inRange:   inRange,
+		}, true, nil
 	}
-	if strings.Contains(line, "filter_raw ->") {
-		fields := analysisFilterRawPTS.FindStringSubmatch(line)
-		if fields == nil {
-			return fmt.Errorf("%w: malformed preview output timestamp", ErrAnalysisUnproven)
-		}
-		pts, ptsErr := analysisPTSInteger(fields[1])
-		base, baseErr := analysisTimeBase(fields[2])
-		if ptsErr != nil || baseErr != nil {
-			return fmt.Errorf("%w: unknown preview output timestamp", ErrAnalysisUnproven)
-		}
-		return log.output(analysisPTSKey(pts, base))
-	}
-	return nil
+	return analysisPreviewDecodedFrame{}, false, nil
 }
 
-func (log *analysisPreviewHoldLog) source(fields []string) error {
-	state := log.audit.source
-	if state.lastTick >= log.plan.end {
-		return fmt.Errorf("%w: preview picture is outside the admitted item duration", ErrAnalysisUnproven)
-	}
-	point := analysisPreviewHoldPoint{ordinal: state.count - 1, actual: state.lastTick, key: analysisPTSKey(state.lastPTS, state.timeBase)}
-	if point.ordinal == 0 {
-		log.firstKey = point.key
-	}
-	// This is a complete source-metadata trace, not a decoded-image checksum.
-	// Include frames after the last selected picture so a truncated or changed
-	// second pass cannot inherit the first pass's successful EOF evidence.
-	fmt.Fprintf(log.trace, "%d\x00%s\x00%d\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\n",
-		point.ordinal, state.timeBase.RatString(), state.lastPTS, point.key,
-		fields[3], fields[4], fields[5], fields[6], fields[7])
-	if log.proof == nil {
-		timestamp := new(big.Rat).Mul(new(big.Rat).SetInt64(state.lastPTS), state.timeBase)
-		log.planner.source(point, timestamp)
-		return nil
-	}
-	if log.matched < len(log.proof.points) && point.ordinal == log.proof.points[log.matched].ordinal {
-		want := log.proof.points[log.matched]
-		if point.key != want.key || point.actual != want.actual {
-			return fmt.Errorf("%w: selected preview source timestamp changed between passes", ErrAnalysisUnproven)
-		}
-		log.matched++
-	}
-	return nil
-}
-
-func (log *analysisPreviewHoldLog) output(key string) error {
-	if log.proof == nil {
-		if log.outputs != 0 || log.firstKey == "" || key != log.firstKey {
-			return fmt.Errorf("%w: first preview pass did not preserve its first picture", ErrAnalysisUnproven)
-		}
-		log.outputs++
-		return nil
-	}
-	if log.outputs >= len(log.proof.points) || log.outputs >= log.matched {
-		return fmt.Errorf("%w: unexpected selected preview output", ErrAnalysisUnproven)
-	}
-	point := log.proof.points[log.outputs]
-	if key != point.key {
-		return fmt.Errorf("%w: preview output PTS does not match its selected source ordinal", ErrAnalysisUnproven)
-	}
-	log.outputs++
-	select {
-	case log.frames <- point:
-		return nil
-	default:
-		return fmt.Errorf("%w: pending preview output metadata", ErrAnalysisBudget)
-	}
-}
-
-func (log *analysisPreviewHoldLog) Close(processErr error) {
+func (log *analysisPreviewStreamLog) Close(processErr error) {
 	log.mu.Lock()
 	defer log.mu.Unlock()
 	if log.closed {
@@ -210,43 +199,35 @@ func (log *analysisPreviewHoldLog) Close(processErr error) {
 	if log.err == nil && len(log.lineBuf) != 0 {
 		log.err = fmt.Errorf("%w: truncated preview diagnostics", ErrAnalysisUnproven)
 	}
-	if log.err == nil && (log.audit.source.count == 0 || log.audit.packets.packets == 0) {
-		log.err = fmt.Errorf("%w: missing preview source evidence", ErrAnalysisUnproven)
-	}
-	if log.err == nil && log.proof == nil && log.outputs != 1 {
-		log.err = fmt.Errorf("%w: incomplete first preview pass", ErrAnalysisUnproven)
-	}
-	if log.err == nil && log.proof != nil {
-		if log.outputs != len(log.proof.points) || log.matched != len(log.proof.points) ||
-			log.audit.source.count != log.proof.sourceFrames || log.audit.packets.packets != log.proof.packets ||
-			!bytes.Equal(log.trace.Sum(nil), log.proof.trace[:]) {
-			log.err = fmt.Errorf("%w: preview second full-source trace differs", ErrAnalysisUnproven)
-		}
-	}
 	close(log.done)
 }
 
-// finishPlan is private to the successful, source-checked command path above.
-// Closing stderr alone is deliberately insufficient to call it in production.
-func (log *analysisPreviewHoldLog) finishPlan() (analysisPreviewHoldProof, error) {
-	log.mu.Lock()
-	defer log.mu.Unlock()
-	if !log.closed || log.proof != nil {
-		return analysisPreviewHoldProof{}, ErrAnalysisUnproven
+func (log *analysisPreviewStreamLog) next(ctx context.Context) (analysisPreviewDecodedFrame, bool, error) {
+	select {
+	case frame := <-log.frames:
+		return frame, true, nil
+	case <-ctx.Done():
+		return analysisPreviewDecodedFrame{}, false, ctx.Err()
+	case <-log.done:
+		select {
+		case frame := <-log.frames:
+			return frame, true, nil
+		default:
+			log.mu.Lock()
+			err := log.err
+			log.mu.Unlock()
+			return analysisPreviewDecodedFrame{}, false, err
+		}
 	}
-	if log.err != nil {
-		return analysisPreviewHoldProof{}, log.err
-	}
-	if err := log.planner.eof(); err != nil {
-		return analysisPreviewHoldProof{}, err
-	}
-	proof := analysisPreviewHoldProof{points: append([]analysisPreviewHoldPoint(nil), log.planner.points...),
-		sourceFrames: log.audit.source.count, packets: log.audit.packets.packets}
-	copy(proof.trace[:], log.trace.Sum(nil))
-	return proof, nil
 }
 
-func (log *analysisPreviewHoldLog) result() error {
+func (log *analysisPreviewStreamLog) decodedCount() int {
+	log.mu.Lock()
+	defer log.mu.Unlock()
+	return log.decoded
+}
+
+func (log *analysisPreviewStreamLog) result() error {
 	log.mu.Lock()
 	defer log.mu.Unlock()
 	if log.err != nil {
@@ -256,25 +237,4 @@ func (log *analysisPreviewHoldLog) result() error {
 		return fmt.Errorf("%w: unconsumed preview metadata", ErrAnalysisUnproven)
 	}
 	return nil
-}
-
-func (log *analysisPreviewHoldLog) next(ctx context.Context) (analysisPreviewHoldPoint, error) {
-	select {
-	case point := <-log.frames:
-		return point, nil
-	case <-ctx.Done():
-		return analysisPreviewHoldPoint{}, ctx.Err()
-	case <-log.done:
-		select {
-		case point := <-log.frames:
-			return point, nil
-		default:
-		}
-		log.mu.Lock()
-		defer log.mu.Unlock()
-		if log.err != nil {
-			return analysisPreviewHoldPoint{}, log.err
-		}
-		return analysisPreviewHoldPoint{}, io.EOF
-	}
 }

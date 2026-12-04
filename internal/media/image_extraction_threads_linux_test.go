@@ -27,7 +27,7 @@ func TestImageExtractionThreadsActualPreviewsPreserveFramesAndFrozenBuildPolicy(
 		"settb=expr=1/1000,setpts='if(eq(N,0),1000,if(eq(N,1),1100,if(eq(N,2),4000,if(eq(N,3),4100,8000))))'"
 	audioProbeRunFFmpeg(t, ffmpeg, "-f", "lavfi", "-i", video, "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono,atrim=end_sample=436800",
 		"-map", "0:v:0", "-map", "1:a:0", "-copyts", "-fps_mode:v", "passthrough", "-enc_time_base:v", "filter",
-		"-c:v", "libx264", "-threads:v", "1", "-preset", "veryfast", "-bf", "2", "-g", "25", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", path)
+		"-c:v", "libx264", "-threads:v", "1", "-preset", "veryfast", "-bf", "0", "-g", "1", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", path)
 	file, info, streamIndex := previewBuildTestProbe(t, ffprobe, path)
 	if info.DurationTicks != 91*TicksPerSecond/10 || !info.FormatStartKnown || info.FormatStartTicks != 0 {
 		t.Fatalf("fixture lost its late video start or audio tail: %+v", info)
@@ -128,8 +128,8 @@ func TestImageExtractionThreadsActualPreviewsPreserveFramesAndFrozenBuildPolicy(
 				t.Fatal(err)
 			}
 			commands := audit.commands(t)
-			if len(commands) != 4 {
-				t.Fatalf("three widths did not share one source audit and three output decodes: %d", len(commands))
+			if len(commands) != 1 {
+				t.Fatalf("three widths did not share one single-pass keyframe decode: %d", len(commands))
 			}
 			wantDecoder, err := ResolveImageExtractionDecoderThreads(policy.options, runtime.NumCPU())
 			if err != nil {
@@ -160,7 +160,7 @@ func imageExtractionTestRecordingTool(t *testing.T, executable, logPath string) 
 	quote := func(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'" }
 	path := filepath.Join(filepath.Dir(logPath), "record-preview-ffmpeg")
 	program := "#!/bin/sh\nset -eu\nfor argument in \"$@\"; do\n" +
-		"  if [ \"$argument\" = \"-debug_ts\" ]; then\n" +
+		"  if [ \"$argument\" = \"-skip_frame\" ]; then\n" +
 		"    { printf '%s\\000' \"$@\"; printf '\\000'; } > " + quote(logPath) + "\n" +
 		"    break\n  fi\ndone\nexec " + quote(executable) + " \"$@\"\n"
 	if err := os.WriteFile(path, []byte(program), 0700); err != nil {

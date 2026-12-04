@@ -9,7 +9,6 @@ import (
 	"image"
 	"image/color"
 	"image/jpeg"
-	"io"
 	"os"
 )
 
@@ -52,9 +51,8 @@ type PreviewAnalysisSummary struct {
 	JPEGBytes     int64
 }
 
-// ExtractPreviews audits one complete decode, then emits each uniquely selected
-// picture from a second complete decode and reuses its JPEG for held slots.
-// Both passes share one deadline and cumulative source/diagnostic budgets.
+// ExtractPreviews decodes video keyframes in a single -skip_frame nokey pass
+// and emits each fixed nominal slot using preceding-frame hold.
 // Emission is provisional: the caller must stage bytes in owned storage and publish
 // only after this method succeeds. Any decoder, callback, identity, timestamp,
 // or cancellation error invalidates all frames emitted by this invocation.
@@ -85,7 +83,7 @@ func (extractor AnalysisExtractor) extractPreviews(ctx context.Context, file *os
 	if err != nil {
 		return summary, err
 	}
-	if build != nil && build.proof != nil {
+	if build != nil && build.variants != nil {
 		if err := videoSeekCheckSource(file, build.before); err != nil {
 			return summary, err
 		}
@@ -106,9 +104,7 @@ func (extractor AnalysisExtractor) extractPreviews(ctx context.Context, file *os
 		return summary, err
 	}
 	finalContext, release = processContext, operationRelease
-	if build != nil && build.proof != nil {
-		// Pin both executable byte identities even when the standalone caller
-		// did not supply expected digests for the first extraction.
+	if build != nil && build.variants != nil {
 		extractor.ExpectedFFmpegSHA256 = build.ffmpegSHA
 		extractor.ExpectedFFprobeSHA256 = build.geometry.ffprobeSHA
 	}
@@ -133,88 +129,119 @@ func (extractor AnalysisExtractor) extractPreviews(ctx context.Context, file *os
 	if err != nil {
 		return summary, err
 	}
-	budget := &analysisPreviewHoldBudget{limits: limits}
-	var proof analysisPreviewHoldProof
-	if build != nil {
-		budget.actual = &build.actual
+	summary = PreviewAnalysisSummary{
+		Profile:       PreviewAnalysisProfile,
+		FFmpegSHA256:  tool.sha,
+		FFprobeSHA256: geometry.ffprobeSHA,
+		IntervalTicks: plan.interval,
+		Width:         plan.width,
+		Height:        plan.height,
+		Quality:       quality,
 	}
-	if build != nil && build.proof != nil {
+
+	// Serve subsequent widths in WithPreviewBuild directly from the single decode pass.
+	if build != nil && build.variants != nil {
 		if tool.sha != build.ffmpegSHA || geometry != build.geometry || plan.interval != build.interval {
-			return summary, fmt.Errorf("%w: preview build source or tool facts changed", ErrAnalysisUnproven)
+			return PreviewAnalysisSummary{}, fmt.Errorf("%w: preview build source or tool facts changed", ErrAnalysisUnproven)
 		}
-		proof = *build.proof
-		budget.bytes, budget.frames, budget.packets = build.source.bytes, build.source.frames, build.source.packets
-		if err := budget.admitRepeat(proof.sourceFrames, proof.packets); err != nil {
-			return summary, err
-		}
-	} else {
-		proof, err = runAnalysisPreviewHoldPlan(processContext, tool, file, before, info, stream, plan, limits, budget, extractor.ImageExtractionThreads)
-		if err != nil {
-			return summary, err
-		}
-		if build != nil {
-			build.proof, build.before, build.geometry = &proof, before, geometry
-			build.ffmpegSHA, build.interval = tool.sha, plan.interval
-			build.source = analysisPreviewHoldUsage{bytes: budget.bytes, frames: budget.frames, packets: budget.packets}
-		}
-	}
-	log, err := newAnalysisPreviewHoldLog(info, stream, plan, limits, budget, &proof)
-	if err != nil {
-		return summary, err
-	}
-	args, err := buildAnalysisPreviewHoldArgs(stream, plan, limits, &proof, extractor.ImageExtractionThreads)
-	if err != nil {
-		return summary, err
-	}
-	summary = PreviewAnalysisSummary{Profile: PreviewAnalysisProfile, FFmpegSHA256: tool.sha, FFprobeSHA256: geometry.ffprobeSHA, IntervalTicks: plan.interval, Width: plan.width, Height: plan.height, Quality: quality}
-	rawLimit := int64(len(proof.points)) * int64(plan.width) * int64(plan.height) * 3
-	err = runAnalysisStream(processContext, "/proc/self/fd/4", file, args, limits.Timeout, rawLimit, log,
-		func(reader io.Reader) error {
-			return readAnalysisPreviewHeldFrames(processContext, reader, log, func(point analysisPreviewHoldPoint, pixels []byte) error {
-				if err := processContext.Err(); err != nil {
-					return err
-				}
-				frameLimit := min(limits.MaxJPEGBytes, limits.MaxOutputBytes-summary.JPEGBytes)
-				jpegBytes, err := analysisEncodePreviewJPEG(pixels, plan.width, plan.height, quality, frameLimit)
-				if err != nil {
-					return err
-				}
-				if err := processContext.Err(); err != nil {
-					return err
-				}
-				digest := sha256.Sum256(jpegBytes)
-				for offset := 0; offset < point.slotCount; offset++ {
+		if quality == build.quality {
+			if cached, ok := build.variants[plan.width]; ok {
+				delete(build.variants, plan.width)
+				for _, slot := range cached.slots {
 					if err := processContext.Err(); err != nil {
-						return err
+						return PreviewAnalysisSummary{}, err
 					}
-					if int64(len(jpegBytes)) > limits.MaxOutputBytes-summary.JPEGBytes {
-						return fmt.Errorf("%w: held preview JPEG bytes", ErrAnalysisBudget)
+					frame := PreviewFrame{
+						NominalTicks: slot.nominal,
+						ActualTicks:  slot.actual,
+						Width:        cached.width,
+						Height:       cached.height,
+						SHA256:       slot.digest,
+						JPEG:         slot.jpeg,
 					}
-					frame := PreviewFrame{NominalTicks: int64(point.firstSlot+offset) * plan.interval, ActualTicks: point.actual,
-						Width: plan.width, Height: plan.height, SHA256: digest, JPEG: jpegBytes}
 					if err := emit(frame); err != nil {
-						return err
+						return PreviewAnalysisSummary{}, err
 					}
-					if sha256.Sum256(jpegBytes) != digest {
-						return fmt.Errorf("%w: callback modified borrowed preview bytes", ErrAnalysisUnproven)
+					if sha256.Sum256(slot.jpeg) != slot.digest {
+						return PreviewAnalysisSummary{}, fmt.Errorf("%w: callback modified borrowed preview bytes", ErrAnalysisUnproven)
 					}
 					summary.FrameCount++
-					summary.JPEGBytes += int64(len(jpegBytes))
+					summary.JPEGBytes += int64(len(slot.jpeg))
 				}
-				return processContext.Err()
-			})
-		}, tool.file)
-	if err == nil {
-		err = log.result()
+				if summary.FrameCount != plan.frames {
+					return PreviewAnalysisSummary{}, fmt.Errorf("%w: incomplete held preview slots", ErrAnalysisUnproven)
+				}
+				return summary, nil
+			}
+		}
 	}
-	if err == nil {
-		err = processContext.Err()
+
+	// Decode at base width 400 when admitted so standalone ExtractPreviews and
+	// WithPreviewBuild emit bit-for-bit identical JPEGs from a single FFmpeg pass.
+	decodePlan := plan
+	if plan.width < previewDecodeBaseWidth {
+		if basePlan, baseErr := analysisPreviewGeometryOptions(info, stream, geometry, PreviewAnalysisOptions{
+			IntervalTicks: plan.interval,
+			Width:         previewDecodeBaseWidth,
+			Quality:       quality,
+		}, limits); baseErr == nil {
+			decodePlan = basePlan
+		}
 	}
-	if err == nil && summary.FrameCount != plan.frames {
-		err = fmt.Errorf("%w: incomplete held preview slots", ErrAnalysisUnproven)
+
+	var extraWidths map[int]*analysisPreviewCachedVariant
+	if build != nil && build.variants == nil && decodePlan.width == previewDecodeBaseWidth {
+		extraWidths = make(map[int]*analysisPreviewCachedVariant, 2)
+		for _, candidate := range []int{240, 320, 400} {
+			if candidate == plan.width {
+				continue
+			}
+			if h, hErr := geometry.previewHeight(candidate, limits); hErr == nil {
+				extraWidths[candidate] = &analysisPreviewCachedVariant{
+					width:  candidate,
+					height: h,
+					slots:  make([]analysisPreviewCachedSlot, 0, plan.frames),
+				}
+			}
+		}
+	}
+
+	sink := &previewSlotSink{
+		targetWidth:  plan.width,
+		targetHeight: plan.height,
+		decodeWidth:  decodePlan.width,
+		decodeHeight: decodePlan.height,
+		interval:     plan.interval,
+		quality:      quality,
+		limits:       limits,
+		emit:         emit,
+		summary:      &summary,
+		extraWidths:  extraWidths,
+	}
+
+	decodedCount, err := runAnalysisPreviewSinglePass(processContext, tool, file, before, info, stream, decodePlan, limits, true, extractor.ImageExtractionThreads, sink)
+	if err != nil && decodedCount == 0 && errors.Is(err, ErrAnalysisUnproven) && processContext.Err() == nil {
+		// Rare malformed containers with no keyframe flags: fall back to single-pass full decode.
+		summary.FrameCount, summary.JPEGBytes = 0, 0
+		for _, v := range extraWidths {
+			v.slots, v.jpegBytes = v.slots[:0], 0
+		}
+		decodedCount, err = runAnalysisPreviewSinglePass(processContext, tool, file, before, info, stream, decodePlan, limits, false, extractor.ImageExtractionThreads, sink)
 	}
 	if err != nil {
 		return PreviewAnalysisSummary{}, err
+	}
+	if summary.FrameCount != plan.frames {
+		return PreviewAnalysisSummary{}, fmt.Errorf("%w: incomplete held preview slots", ErrAnalysisUnproven)
+	}
+	if build != nil && build.variants == nil {
+		build.before, build.geometry = before, geometry
+		build.ffmpegSHA, build.interval, build.quality = tool.sha, plan.interval, quality
+		build.decodedCount = decodedCount
+		build.variants = extraWidths
+		if build.variants == nil {
+			build.variants = map[int]*analysisPreviewCachedVariant{}
+		}
 	}
 	return summary, nil
 }
