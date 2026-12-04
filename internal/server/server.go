@@ -80,6 +80,7 @@ type Server struct {
 	mediaOperations               *mediaOperationsRuntime
 	mediaAnalysis                 *mediaAnalysisRuntime
 	backgroundPreviews            *backgroundPreviewRuntime
+	backgroundPreviewCacheTTL     time.Duration
 	audioWaveforms                *audioWaveformRuntime
 	subtitleTimelines             *subtitleTimelineRuntime
 	notificationStore             *notifications.Store
@@ -98,6 +99,10 @@ type Option func(*Server)
 
 func WithDiagnostics(store *diagnostics.Store) Option {
 	return func(server *Server) { server.diagnostics = store }
+}
+
+func WithBackgroundPreviewMetadataCache(ttl time.Duration) Option {
+	return func(server *Server) { server.backgroundPreviewCacheTTL = ttl }
 }
 
 func New(ctx context.Context, cfg config.Config, db *pgxpool.Pool, users *identity.Store, logger *slog.Logger, version string, options ...Option) (*Server, error) {
@@ -135,6 +140,9 @@ func New(ctx context.Context, cfg config.Config, db *pgxpool.Pool, users *identi
 		catalogOptions = append(catalogOptions, library.WithPlaybackControlPool(app.playbackControlDB))
 	}
 	catalogOptions = append(catalogOptions, library.WithNFORecoveryRoots(cfg.NFORecoveryRoots))
+	if app.backgroundPreviewCacheTTL > 0 {
+		catalogOptions = append(catalogOptions, library.WithBackgroundPreviewMetadataCache(app.backgroundPreviewCacheTTL))
+	}
 	// Keep declaration probing in the fast path. Optional whole-file evidence
 	// belongs to a separate source operation after a successful scan.
 	basicProbe := media.Prober{FFprobePath: cfg.FFprobePath, FFmpegPath: cfg.FFmpegPath, Timeout: 30 * time.Second}

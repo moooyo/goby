@@ -50,6 +50,7 @@ func New(pool *pgxpool.Pool, prober Prober, allowedRoots []string, options ...Op
 	}
 	s.dolbyVisionVerifier = settings.dolbyVisionVerifier
 	s.libraryStorageDirectoryHook = settings.libraryStorageDirectoryHook
+	s.backgroundPreviewCache = newBackgroundPreviewMetadataCache(settings.backgroundPreviewCacheTTL)
 	seen := make(map[string]bool)
 	for _, path := range allowedRoots {
 		if strings.TrimSpace(path) == "" || strings.ContainsRune(path, '\x00') {

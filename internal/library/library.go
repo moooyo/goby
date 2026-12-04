@@ -163,8 +163,9 @@ type storeOptions struct {
 	deferAudioTiming     bool
 	seekIndexYield       bool
 	dolbyVisionVerifier  dolbyVisionVerifier
-	nfoRecoveryPaths     []string
-	localWatcher         *LocalDirectoryWatcherOptions
+	nfoRecoveryPaths          []string
+	localWatcher              *LocalDirectoryWatcherOptions
+	backgroundPreviewCacheTTL time.Duration
 
 	libraryStorageDirectoryHook libraryStorageDirectoryObservationHook
 }
@@ -199,8 +200,9 @@ type Store struct {
 	dolbyVisionVerifier  dolbyVisionVerifier
 	nfoRecoveryRoots     map[string]struct{}
 	localWatcher         *localDirectoryWatcher
-	imageInspection      artwork.InspectionCache
-	onlineIngestNegative onlineIngestNegativeCache
+	imageInspection        artwork.InspectionCache
+	onlineIngestNegative   onlineIngestNegativeCache
+	backgroundPreviewCache *backgroundPreviewMetadataCache
 	roots                []approvedRoot
 	configuredRoots      []configuredStorageRoot
 	ctx                  context.Context
