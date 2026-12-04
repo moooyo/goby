@@ -43,7 +43,8 @@ func (s *Server) serveArtworkImage(w http.ResponseWriter, r *http.Request, open 
 		return
 	}
 	key := imageVariantKey(source.Tag, request.options)
-	result, found := s.images.get(key)
+	etag, keyHash := imageETagForKey(source.Tag, key, request.options)
+	result, found := s.images.getWithHash(key, keyHash)
 	if !found {
 		rendered, renderErr := artwork.RenderJoined(ctx, reader, request.options)
 		renderErr = errors.Join(renderErr, reader.Close())
@@ -55,7 +56,7 @@ func (s *Server) serveArtworkImage(w http.ResponseWriter, r *http.Request, open 
 			s.artworkManagementError(w, r, library.ErrUnavailable)
 			return
 		}
-		result = cachedImage{key: key, contentType: rendered.MIMEType, etag: imageETag(source.Tag, request.options), data: rendered.Bytes}
+		result = cachedImage{key: key, keyHash: keyHash, contentType: rendered.MIMEType, etag: etag, data: rendered.Bytes}
 		s.images.put(result)
 	} else {
 		if err := reader.Close(); err != nil {

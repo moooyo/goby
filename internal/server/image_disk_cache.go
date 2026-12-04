@@ -2,8 +2,6 @@ package server
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -53,18 +51,24 @@ func newImageDiskCache(dir string) *imageDiskCache {
 	return &imageDiskCache{dir: dir}
 }
 
-func (c *imageDiskCache) entryPath(key string) (subdir, full string) {
-	sum := sha256.Sum256([]byte(key))
-	name := hex.EncodeToString(sum[:])
+func (c *imageDiskCache) entryPath(key, keyHash string) (subdir, full string) {
+	name := keyHash
+	if name == "" {
+		name = imageVariantDigest(key)
+	}
 	subdir = filepath.Join(c.dir, name[:2])
 	return subdir, filepath.Join(subdir, name+imageDiskCacheSuffix)
 }
 
 func (c *imageDiskCache) get(key string) (cachedImage, bool) {
+	return c.getWithHash(key, "")
+}
+
+func (c *imageDiskCache) getWithHash(key, keyHash string) (cachedImage, bool) {
 	if c == nil {
 		return cachedImage{}, false
 	}
-	_, path := c.entryPath(key)
+	_, path := c.entryPath(key, keyHash)
 	raw, err := os.ReadFile(path)
 	if err != nil || !bytes.HasPrefix(raw, []byte(imageDiskCacheMagic)) {
 		return cachedImage{}, false
@@ -87,7 +91,7 @@ func (c *imageDiskCache) get(key string) (cachedImage, bool) {
 	}
 	data := make([]byte, len(body))
 	copy(data, body)
-	return cachedImage{key: key, contentType: contentType, etag: etag, data: data}, true
+	return cachedImage{key: key, keyHash: keyHash, contentType: contentType, etag: etag, data: data}, true
 }
 
 func (c *imageDiskCache) put(value cachedImage) {
@@ -97,7 +101,7 @@ func (c *imageDiskCache) put(value cachedImage) {
 	if strings.ContainsAny(value.contentType, "\r\n") || strings.ContainsAny(value.etag, "\r\n") {
 		return
 	}
-	subdir, path := c.entryPath(value.key)
+	subdir, path := c.entryPath(value.key, value.keyHash)
 	if err := os.MkdirAll(subdir, 0o700); err != nil {
 		return
 	}

@@ -3,11 +3,9 @@ package media
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"image/png"
 	"io"
 	"math/big"
 	"os"
@@ -17,33 +15,6 @@ import (
 )
 
 var bitmapSubtitleSlots = make(chan struct{}, 2)
-
-// DecodeBitmapSubtitles obtains actual demuxed packets from an authorized held
-// descriptor. Display times are decoded from PGS compositions or DVD commands,
-// never from sampled video frames. It does not mutate the source or publish text.
-func DecodeBitmapSubtitles(ctx context.Context, config BitmapSubtitleConfig, input *os.File, stream Stream, source Info) ([]BitmapSubtitleCue, []string, error) {
-	var result []BitmapSubtitleCue
-	pixels := 0
-	warnings, err := walkBitmapSubtitles(ctx, config, input, stream, source, func(cue BitmapSubtitleCue) error {
-		count := cue.Image.Bounds().Dx() * cue.Image.Bounds().Dy()
-		if count > maxBitmapSubtitleTotalPixels-pixels {
-			return fmt.Errorf("%w: batch bitmap pixel limit", ErrBitmapSubtitle)
-		}
-		pixels += count
-		var original bytes.Buffer
-		if err := png.Encode(&original, cue.Image); err != nil {
-			return err
-		}
-		digest := sha256.Sum256(original.Bytes())
-		cue.ImageSHA256 = hex.EncodeToString(digest[:])
-		result = append(result, cue)
-		return nil
-	})
-	if err != nil {
-		return nil, nil, err
-	}
-	return result, warnings, nil
-}
 
 // walkBitmapSubtitles retains only the bounded demuxed packet inventory and
 // decoder working set. The synchronous consumer must release the raster before

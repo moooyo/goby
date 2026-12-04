@@ -25,8 +25,8 @@ const imageTransferBytes = 128 << 20
 const imageTransferCount = 32
 
 type cachedImage struct {
-	key, contentType, etag string
-	data                   []byte
+	key, keyHash, contentType, etag string
+	data                            []byte
 }
 
 type inflightImage struct {
@@ -85,6 +85,10 @@ func newImageCacheWithDisk(disk *imageDiskCache) *imageCache {
 }
 
 func (c *imageCache) get(key string) (cachedImage, bool) {
+	return c.getWithHash(key, "")
+}
+
+func (c *imageCache) getWithHash(key, keyHash string) (cachedImage, bool) {
 	c.mu.Lock()
 	entry, ok := c.entries[key]
 	if ok {
@@ -95,7 +99,7 @@ func (c *imageCache) get(key string) (cachedImage, bool) {
 	}
 	c.mu.Unlock()
 	if c.disk != nil {
-		if value, found := c.disk.get(key); found {
+		if value, found := c.disk.getWithHash(key, keyHash); found {
 			c.putMemory(value)
 			return value, true
 		}
@@ -366,12 +370,22 @@ func imageVariantKey(tag string, options artwork.Options) string {
 	return tag + "/" + key
 }
 
-func imageETag(tag string, options artwork.Options) string {
+func imageVariantDigest(key string) string {
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:])
+}
+
+func imageETagForKey(tag, key string, options artwork.Options) (etag, keyHash string) {
 	if options == (artwork.Options{}) {
-		return `"` + tag + `"`
+		return `"` + tag + `"`, ""
 	}
-	sum := sha256.Sum256([]byte(imageVariantKey(tag, options)))
-	return `"` + hex.EncodeToString(sum[:]) + `"`
+	keyHash = imageVariantDigest(key)
+	return `"` + keyHash + `"`, keyHash
+}
+
+func imageETag(tag string, options artwork.Options) string {
+	etag, _ := imageETagForKey(tag, imageVariantKey(tag, options), options)
+	return etag
 }
 
 func matchesImageETag(header, tag string) bool {
@@ -429,17 +443,17 @@ func (s *Server) embyImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if fastOK {
-		etag := imageETag(source.Tag, request.options)
+		key := imageVariantKey(source.Tag, request.options)
+		etag, keyHash := imageETagForKey(source.Tag, key, request.options)
 		if matchesImageETag(ifNoneMatch, etag) {
 			s.writeImageResponse(w, r, request, source, cachedImage{contentType: imageResponseMIMEType(source.MIMEType, request.options.Format), etag: etag}, true)
 			return
 		}
-		key := imageVariantKey(source.Tag, request.options)
-		if result, found := s.images.get(key); found {
+		if result, found := s.images.getWithHash(key, keyHash); found {
 			s.writeImageResponse(w, r, request, source, result, false)
 			return
 		}
-		result, renderedSource, renderErr := s.renderCoalescedImage(ctx, subject, itemID, request, source, key)
+		result, renderedSource, renderErr := s.renderCoalescedImage(ctx, subject, itemID, request, source, key, keyHash)
 		if renderErr != nil {
 			s.imageError(w, r, renderErr)
 			return
@@ -475,7 +489,8 @@ func (s *Server) embyImage(w http.ResponseWriter, r *http.Request) {
 	}
 	defer file.Close()
 	key := imageVariantKey(openedSource.Tag, request.options)
-	result, found := s.images.get(key)
+	etag, keyHash := imageETagForKey(openedSource.Tag, key, request.options)
+	result, found := s.images.getWithHash(key, keyHash)
 	if !found {
 		rendered, renderErr := artwork.RenderJoined(ctx, file, request.options)
 		if renderErr != nil {
@@ -488,7 +503,7 @@ func (s *Server) embyImage(w http.ResponseWriter, r *http.Request) {
 			s.imageError(w, r, library.ErrUnavailable)
 			return
 		}
-		result = cachedImage{key: key, contentType: rendered.MIMEType, etag: imageETag(openedSource.Tag, request.options), data: rendered.Bytes}
+		result = cachedImage{key: key, keyHash: keyHash, contentType: rendered.MIMEType, etag: etag, data: rendered.Bytes}
 		s.images.put(result)
 	}
 	if err := file.Close(); err != nil {
@@ -518,7 +533,7 @@ func (s *Server) embyImage(w http.ResponseWriter, r *http.Request) {
 	s.writeImageResponse(w, r, request, openedSource, result, false)
 }
 
-func (s *Server) renderCoalescedImage(ctx context.Context, subject library.Subject, itemID string, request imageRequest, inspected library.Image, key string) (cachedImage, library.Image, error) {
+func (s *Server) renderCoalescedImage(ctx context.Context, subject library.Subject, itemID string, request imageRequest, inspected library.Image, key, keyHash string) (cachedImage, library.Image, error) {
 	for {
 		flight, leader := s.images.startOrJoin(key)
 		if !leader {
@@ -530,7 +545,7 @@ func (s *Server) renderCoalescedImage(ctx context.Context, subject library.Subje
 				if err := ctx.Err(); err != nil {
 					return cachedImage{}, library.Image{}, err
 				}
-				if cached, found := s.images.get(key); found {
+				if cached, found := s.images.getWithHash(key, keyHash); found {
 					return cached, inspected, nil
 				}
 				continue
@@ -538,20 +553,20 @@ func (s *Server) renderCoalescedImage(ctx context.Context, subject library.Subje
 				return cachedImage{}, library.Image{}, ctx.Err()
 			}
 		}
-		result, openedSource, err := s.renderUncachedImage(ctx, subject, itemID, request, inspected, key)
+		result, openedSource, err := s.renderUncachedImage(ctx, subject, itemID, request, inspected, key, keyHash)
 		s.images.finishInflight(key, flight, result, err)
 		return result, openedSource, err
 	}
 }
 
-func (s *Server) renderUncachedImage(ctx context.Context, subject library.Subject, itemID string, request imageRequest, inspected library.Image, key string) (cachedImage, library.Image, error) {
+func (s *Server) renderUncachedImage(ctx context.Context, subject library.Subject, itemID string, request imageRequest, inspected library.Image, key, keyHash string) (cachedImage, library.Image, error) {
 	select {
 	case s.images.slots <- struct{}{}:
 		defer func() { <-s.images.slots }()
 	case <-ctx.Done():
 		return cachedImage{}, library.Image{}, ctx.Err()
 	}
-	if cached, found := s.images.get(key); found {
+	if cached, found := s.images.getWithHash(key, keyHash); found {
 		return cached, inspected, nil
 	}
 	file, openedSource, err := s.library.OpenImageContentFor(ctx, subject, itemID, request.typeName, request.index)
@@ -560,7 +575,11 @@ func (s *Server) renderUncachedImage(ctx context.Context, subject library.Subjec
 	}
 	defer file.Close()
 	actualKey := imageVariantKey(openedSource.Tag, request.options)
-	if cached, found := s.images.get(actualKey); found {
+	actualETag, actualKeyHash := imageETagForKey(openedSource.Tag, actualKey, request.options)
+	if actualKey == key && keyHash != "" {
+		actualKeyHash = keyHash
+	}
+	if cached, found := s.images.getWithHash(actualKey, actualKeyHash); found {
 		return cached, openedSource, nil
 	}
 	rendered, renderErr := artwork.RenderJoinedBytes(ctx, file, request.options)
@@ -569,8 +588,9 @@ func (s *Server) renderUncachedImage(ctx context.Context, subject library.Subjec
 	}
 	result := cachedImage{
 		key:         actualKey,
+		keyHash:     actualKeyHash,
 		contentType: rendered.MIMEType,
-		etag:        imageETag(openedSource.Tag, request.options),
+		etag:        actualETag,
 		data:        rendered.Bytes,
 	}
 	s.images.put(result)

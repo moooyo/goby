@@ -1,6 +1,7 @@
 package analysiscache
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -318,7 +319,17 @@ func (s *Store) Begin(ctx context.Context, key string, reserveBytes int64) (*Bui
 // Acquire verifies the caller's expected seal and selected content hash before
 // handing out an independent read-only descriptor positioned at byte zero.
 func (s *Store) Acquire(ctx context.Context, key, expectedSeal, name string) (*Lease, error) {
-	return s.acquire(ctx, key, expectedSeal, name, true)
+	lease, _, err := s.acquire(ctx, key, expectedSeal, name, true, 0)
+	return lease, err
+}
+
+// AcquireBytes behaves like Acquire and also returns the verified artifact bytes
+// captured during the single SHA-256 pass when the artifact size is within maxBytes.
+func (s *Store) AcquireBytes(ctx context.Context, key, expectedSeal, name string, maxBytes int64) (*Lease, []byte, error) {
+	if maxBytes <= 0 {
+		return nil, nil, ErrInvalidInput
+	}
+	return s.acquire(ctx, key, expectedSeal, name, true, maxBytes)
 }
 
 // AcquireVerified verifies the caller's expected seal, directory ownership,
@@ -327,37 +338,38 @@ func (s *Store) Acquire(ctx context.Context, key, expectedSeal, name string) (*L
 // recovered artifact identity (or is already established when published by this
 // store), avoiding repeated multi-megabyte archive hashes on hot preview reads.
 func (s *Store) AcquireVerified(ctx context.Context, key, expectedSeal, name string) (*Lease, error) {
-	return s.acquire(ctx, key, expectedSeal, name, false)
+	lease, _, err := s.acquire(ctx, key, expectedSeal, name, false, 0)
+	return lease, err
 }
 
-func (s *Store) acquire(ctx context.Context, key, expectedSeal, name string, forceHash bool) (*Lease, error) {
+func (s *Store) acquire(ctx context.Context, key, expectedSeal, name string, forceHash bool, maxCaptureBytes int64) (*Lease, []byte, error) {
 	if !keyPattern.MatchString(key) || !keyPattern.MatchString(expectedSeal) || !allowedArtifact(name) {
-		return nil, ErrInvalidInput
+		return nil, nil, ErrInvalidInput
 	}
 	if err := s.admit(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	s.mu.Lock()
 	state := s.entries[key]
 	if state == nil {
 		s.mu.Unlock()
 		s.finish()
-		return nil, ErrNotFound
+		return nil, nil, ErrNotFound
 	}
 	if state.deleting {
 		s.mu.Unlock()
 		s.finish()
-		return nil, ErrBusy
+		return nil, nil, ErrBusy
 	}
 	if state.invalid {
 		s.mu.Unlock()
 		s.finish()
-		return nil, ErrUnsafe
+		return nil, nil, ErrUnsafe
 	}
 	if state.entry.Seal != expectedSeal {
 		s.mu.Unlock()
 		s.finish()
-		return nil, ErrSealMismatch
+		return nil, nil, ErrSealMismatch
 	}
 	state.refs++
 	s.clock++
@@ -378,48 +390,48 @@ func (s *Store) acquire(ctx context.Context, key, expectedSeal, name string, for
 		}
 	}()
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := s.disk.check(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	root, err := openChild(s.disk.root, state.directory)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			if err := s.disk.check(); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			if _, currentErr := s.disk.root.Lstat(state.directory); errors.Is(currentErr, os.ErrNotExist) {
 				s.noteMissing(state)
-				return nil, ErrNotFound
+				return nil, nil, ErrNotFound
 			}
 		}
-		return nil, err
+		return nil, nil, err
 	}
 	defer root.Close()
 	beforeDirectory, err := root.Stat(".")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	entry, err := loadEntry(root, s.disk.dev, s.disk.owner, key)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			currentDirectory, directoryErr := s.disk.root.Lstat(state.directory)
 			if entry.Seal != expectedSeal || directoryErr != nil || !os.SameFile(beforeDirectory, currentDirectory) {
-				return nil, ErrUnsafe
+				return nil, nil, ErrUnsafe
 			}
 			if err := s.disk.check(); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			if closeErr := root.Close(); closeErr != nil {
-				return nil, errors.Join(ErrUnsafe, closeErr)
+				return nil, nil, errors.Join(ErrUnsafe, closeErr)
 			}
 			s.noteMissing(state)
 		}
-		return nil, err
+		return nil, nil, err
 	}
 	if entry.Seal != expectedSeal {
-		return nil, ErrSealMismatch
+		return nil, nil, ErrSealMismatch
 	}
 	var selected *Artifact
 	for _, artifact := range entry.Artifacts {
@@ -431,9 +443,9 @@ func (s *Store) acquire(ctx context.Context, key, expectedSeal, name string, for
 	}
 	if selected == nil {
 		if closeErr := root.Close(); closeErr != nil {
-			return nil, errors.Join(ErrUnsafe, closeErr)
+			return nil, nil, errors.Join(ErrUnsafe, closeErr)
 		}
-		return nil, ErrNotFound
+		return nil, nil, ErrNotFound
 	}
 	file, err = openRegular(root, name, os.O_RDONLY, 0)
 	if err != nil {
@@ -444,54 +456,67 @@ func (s *Store) acquire(ctx context.Context, key, expectedSeal, name string, for
 			if errors.Is(readErr, ErrNotFound) && current.Seal == expectedSeal {
 				currentDirectory, directoryErr := s.disk.root.Lstat(state.directory)
 				if directoryErr != nil || !os.SameFile(beforeDirectory, currentDirectory) {
-					return nil, ErrUnsafe
+					return nil, nil, ErrUnsafe
 				}
 				if err := s.disk.check(); err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 				if closeErr := root.Close(); closeErr != nil {
-					return nil, errors.Join(ErrUnsafe, closeErr)
+					return nil, nil, errors.Join(ErrUnsafe, closeErr)
 				}
 				s.noteMissing(state)
-				return nil, ErrNotFound
+				return nil, nil, ErrNotFound
 			}
-			return nil, errors.Join(ErrUnsafe, readErr)
+			return nil, nil, errors.Join(ErrUnsafe, readErr)
 		}
-		return nil, err
+		return nil, nil, err
 	}
 	info, err := file.Stat()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	identity, err := fileIdentity(info)
 	if err != nil || info.Size() != selected.Size || identity != selected.Identity {
-		return nil, ErrUnsafe
+		return nil, nil, ErrUnsafe
+	}
+	if maxCaptureBytes > 0 && selected.Size > maxCaptureBytes {
+		return nil, nil, ErrUnsafe
 	}
 	alreadyVerified := false
-	if !forceHash {
+	if !forceHash && maxCaptureBytes == 0 {
 		s.mu.Lock()
 		alreadyVerified = state.verified != nil && state.verified[name] == identity
 		s.mu.Unlock()
 	}
+	var captured []byte
 	if !alreadyVerified {
 		digest := sha256.New()
-		count, err := copyWithContext(ctx, digest, io.LimitReader(file, selected.Size+1))
+		var dst io.Writer = digest
+		var buf bytes.Buffer
+		if maxCaptureBytes > 0 {
+			buf.Grow(int(selected.Size))
+			dst = io.MultiWriter(digest, &buf)
+		}
+		count, err := copyWithContext(ctx, dst, io.LimitReader(file, selected.Size+1))
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if count != selected.Size || hex.EncodeToString(digest.Sum(nil)) != selected.SHA256 {
-			return nil, ErrUnsafe
+			return nil, nil, ErrUnsafe
 		}
 		afterInfo, err := file.Stat()
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		afterIdentity, err := fileIdentity(afterInfo)
 		if err != nil || afterIdentity != selected.Identity {
-			return nil, ErrUnsafe
+			return nil, nil, ErrUnsafe
 		}
 		if _, err := file.Seek(0, io.SeekStart); err != nil {
-			return nil, err
+			return nil, nil, err
+		}
+		if maxCaptureBytes > 0 {
+			captured = buf.Bytes()
 		}
 		s.mu.Lock()
 		if state.verified == nil {
@@ -502,25 +527,25 @@ func (s *Store) acquire(ctx context.Context, key, expectedSeal, name string, for
 	}
 	currentDirectory, err := s.disk.root.Lstat(state.directory)
 	if err != nil || !os.SameFile(beforeDirectory, currentDirectory) {
-		return nil, ErrUnsafe
+		return nil, nil, ErrUnsafe
 	}
 	if err := s.disk.check(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := root.Close(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	s.mu.Lock()
 	closing := s.closing
 	s.mu.Unlock()
 	if closing {
-		return nil, ErrClosed
+		return nil, nil, ErrClosed
 	}
 	delivered = true
-	return &Lease{File: file, ownedFile: file, Artifact: *selected, Seal: entry.Seal, store: s, state: state, retirement: &closeResult{}}, nil
+	return &Lease{File: file, ownedFile: file, Artifact: *selected, Seal: entry.Seal, store: s, state: state, retirement: &closeResult{}}, captured, nil
 }
 
 func (s *Store) noteMissing(state *entryState) {

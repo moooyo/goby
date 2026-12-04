@@ -121,9 +121,14 @@ func (extractor AnalysisExtractor) extractPreviews(ctx context.Context, file *os
 			summary, resultErr = PreviewAnalysisSummary{}, err
 		}
 	}()
-	geometry, err := extractor.analysisGeometry(processContext, file, stream, limits)
-	if err != nil {
-		return summary, err
+	var geometry analysisDisplayGeometry
+	if build != nil && build.variants != nil {
+		geometry = build.geometry
+	} else {
+		geometry, err = extractor.analysisGeometry(processContext, file, stream, limits)
+		if err != nil {
+			return summary, err
+		}
 	}
 	plan, err := analysisPreviewGeometryOptions(info, stream, geometry, options, limits)
 	if err != nil {
