@@ -1,6 +1,7 @@
 package library
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -20,6 +21,7 @@ type subtitleTimelineOutput struct {
 	ctx    context.Context
 	file   *os.File
 	digest hash.Hash
+	buf    bytes.Buffer
 	bytes  int64
 }
 
@@ -32,6 +34,7 @@ func (output *subtitleTimelineOutput) Write(data []byte) (int, error) {
 	}
 	n, err := output.file.Write(data)
 	_, _ = output.digest.Write(data[:n])
+	_, _ = output.buf.Write(data[:n])
 	output.bytes += int64(n)
 	return n, err
 }
@@ -318,13 +321,14 @@ func (s *Store) generateSubtitleTimelineFile(ctx context.Context, snapshot index
 		return artifact, err
 	}
 	digest := hex.EncodeToString(writer.digest.Sum(nil))
-	staged, parsed, err := readSubtitleTimelinePayload(ctx, directory, temporary, writer.bytes, digest)
+	if writer.bytes <= 52 || writer.bytes > media.MaxSubtitleTimelineBytes || outputIdentity == nil || outputIdentity.Size() != writer.bytes {
+		return artifact, ErrSubtitleTimelineStorageConflict
+	}
+	parsedData, err := media.ParseSubtitleTimelines(writer.buf.Bytes())
 	if err != nil {
-		return artifact, err
+		return artifact, fmt.Errorf("%w: %w", ErrSubtitleTimelineStorageConflict, err)
 	}
-	if err := staged.Close(); err != nil {
-		return artifact, err
-	}
+	parsed := parsedData.Summary(writer.bytes)
 	if !sameSubtitleTimelineSummary(summary, parsed) || !subtitleTimelineSummaryMatchesSource(summary, snapshot.mediaFile.Item.Media, subtitleTimelineSnapshotBitmap(snapshot)) {
 		return artifact, ErrSubtitleTimelineStorageConflict
 	}

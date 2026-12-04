@@ -120,7 +120,7 @@ func analysisOpenTool(ctx context.Context, path string) (*analysisTool, error) {
 		file.Close()
 		return nil, ErrAnalysisUnavailable
 	}
-	digest, err := mediaEditFileDigest(ctx, file, before.Size())
+	digest, err := cachedToolFileDigest(ctx, file, before)
 	if err != nil {
 		file.Close()
 		return nil, err

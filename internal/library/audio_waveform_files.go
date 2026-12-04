@@ -283,25 +283,22 @@ func checkUnpublishedAudioWaveforms(directory *os.Root, force bool) error {
 	return nil
 }
 
-func readAudioWaveformPayload(ctx context.Context, directory *os.Root, name string, size int64, digest string) (*os.File, media.AudioWaveformSummary, error) {
-	file, data, err := readAudioWaveformPayloadData(ctx, directory, name, size, digest)
-	if err != nil {
-		return nil, media.AudioWaveformSummary{}, err
-	}
-	return file, data.Summary(size), nil
+func readAudioWaveformPayloadData(ctx context.Context, directory *os.Root, name string, size int64, digest string) (*os.File, media.AudioWaveformData, error) {
+	file, _, data, err := readAudioWaveformPayloadDataInfo(ctx, directory, name, size, digest)
+	return file, data, err
 }
 
-func readAudioWaveformPayloadData(ctx context.Context, directory *os.Root, name string, size int64, digest string) (*os.File, media.AudioWaveformData, error) {
+func readAudioWaveformPayloadDataInfo(ctx context.Context, directory *os.Root, name string, size int64, digest string) (*os.File, os.FileInfo, media.AudioWaveformData, error) {
 	if size <= 52 || size > media.MaxAudioWaveformBytes || !backgroundClipHex(digest, 64) {
-		return nil, media.AudioWaveformData{}, ErrAudioWaveformStorageConflict
+		return nil, nil, media.AudioWaveformData{}, ErrAudioWaveformStorageConflict
 	}
 	before, err := directory.Lstat(name)
 	if err != nil || !before.Mode().IsRegular() || before.Size() != size {
-		return nil, media.AudioWaveformData{}, ErrAudioWaveformStorageConflict
+		return nil, nil, media.AudioWaveformData{}, ErrAudioWaveformStorageConflict
 	}
 	file, err := openScanFile(directory, name)
 	if err != nil {
-		return nil, media.AudioWaveformData{}, ErrAudioWaveformStorageConflict
+		return nil, nil, media.AudioWaveformData{}, ErrAudioWaveformStorageConflict
 	}
 	ok := false
 	defer func() {
@@ -311,38 +308,38 @@ func readAudioWaveformPayloadData(ctx context.Context, directory *os.Root, name 
 	}()
 	opened, err := file.Stat()
 	if err != nil || !sameMediaSourceFile(before, opened) {
-		return nil, media.AudioWaveformData{}, ErrAudioWaveformStorageConflict
+		return nil, nil, media.AudioWaveformData{}, ErrAudioWaveformStorageConflict
 	}
 	data := make([]byte, int(size))
 	for offset := 0; offset < len(data); {
 		if err := ctx.Err(); err != nil {
-			return nil, media.AudioWaveformData{}, err
+			return nil, nil, media.AudioWaveformData{}, err
 		}
 		end := min(offset+64*1024, len(data))
 		n, err := file.ReadAt(data[offset:end], int64(offset))
 		if err != nil || n != end-offset {
-			return nil, media.AudioWaveformData{}, ErrAudioWaveformStorageConflict
+			return nil, nil, media.AudioWaveformData{}, ErrAudioWaveformStorageConflict
 		}
 		offset = end
 	}
 	hash := sha256.Sum256(data)
 	if hex.EncodeToString(hash[:]) != digest {
-		return nil, media.AudioWaveformData{}, ErrAudioWaveformStorageConflict
+		return nil, nil, media.AudioWaveformData{}, ErrAudioWaveformStorageConflict
 	}
 	decoded, err := media.ParseAudioWaveforms(data)
 	if err != nil {
-		return nil, media.AudioWaveformData{}, fmt.Errorf("%w: %w", ErrAudioWaveformStorageConflict, err)
+		return nil, nil, media.AudioWaveformData{}, fmt.Errorf("%w: %w", ErrAudioWaveformStorageConflict, err)
 	}
 	after, err := directory.Lstat(name)
 	current, statErr := file.Stat()
 	if err != nil || statErr != nil || !sameMediaSourceFile(opened, after) || !sameMediaSourceFile(opened, current) {
-		return nil, media.AudioWaveformData{}, ErrAudioWaveformStorageConflict
+		return nil, nil, media.AudioWaveformData{}, ErrAudioWaveformStorageConflict
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, media.AudioWaveformData{}, err
+		return nil, nil, media.AudioWaveformData{}, err
 	}
 	ok = true
-	return file, decoded, nil
+	return file, current, decoded, nil
 }
 
 func readAudioWaveform(ctx context.Context, directory *os.Root, sourceName, sourceStamp string, sourceCurrent bool) (*os.File, audioWaveformManifest, AudioWaveformArtifact, error) {
@@ -358,7 +355,7 @@ func readAudioWaveformData(ctx context.Context, directory *os.Root, sourceName, 
 	if !validAudioWaveformManifest(manifest, sourceName) {
 		return nil, manifest, audioWaveformReadResult{}, ErrAudioWaveformStorageConflict
 	}
-	file, data, err := readAudioWaveformPayloadData(ctx, directory, manifest.Generation, manifest.Summary.Bytes, manifest.SHA256)
+	file, info, data, err := readAudioWaveformPayloadDataInfo(ctx, directory, manifest.Generation, manifest.Summary.Bytes, manifest.SHA256)
 	if err != nil {
 		return nil, manifest, audioWaveformReadResult{}, err
 	}
@@ -366,11 +363,6 @@ func readAudioWaveformData(ctx context.Context, directory *os.Root, sourceName, 
 	if !sameAudioWaveformSummary(summary, manifest.Summary) {
 		file.Close()
 		return nil, manifest, audioWaveformReadResult{}, ErrAudioWaveformStorageConflict
-	}
-	info, err := file.Stat()
-	if err != nil {
-		file.Close()
-		return nil, manifest, audioWaveformReadResult{}, err
 	}
 	artifact := AudioWaveformArtifact{Available: true, Stale: !sourceCurrent || manifest.SourceStamp != sourceStamp,
 		Profile: summary.Profile, Generation: manifest.Generation, DurationTicks: summary.DurationTicks, Size: summary.Bytes,
