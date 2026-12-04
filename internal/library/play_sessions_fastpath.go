@@ -1,0 +1,234 @@
+package library
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/moooyo/goby/internal/identity"
+)
+
+func playbackResumeBucketSQL(posExpr, durationExpr string) string {
+	return fmt.Sprintf(`CASE
+		WHEN %s < 1200000000 OR %s <= 0 THEN 0
+		WHEN %s >= (%s / 100) * 90 + ((%s %% 100) * 90 + 99) / 100 THEN 2
+		WHEN %s >= (%s / 100) * 2 + ((%s %% 100) * 2 + 99) / 100 THEN 1
+		ELSE 0
+	END`, durationExpr, posExpr, posExpr, durationExpr, durationExpr, posExpr, durationExpr, durationExpr)
+}
+
+func streamIndexMatchesSQL(column, key, param string) string {
+	return fmt.Sprintf(`(%s::integer IS NULL OR (CASE
+		WHEN %s ? '%s' AND jsonb_typeof(%s->'%s') = 'number'
+			AND (%s->>'%s') ~ '^-?[0-9]+$' AND length(%s->>'%s') <= 10
+		THEN (%s->>'%s')::integer
+		ELSE NULL
+	END) = %s::integer)`, param, column, key, column, key, column, key, column, key, column, key, param)
+}
+
+var coalescedTimeUpdateFastPathSQL = `WITH candidate AS (
+	SELECT
+		p.id AS play_id,
+		CASE
+			WHEN NOT (i.media ? 'DurationTicks') THEN 0::bigint
+			WHEN jsonb_typeof(i.media->'DurationTicks') = 'number'
+				AND (i.media->>'DurationTicks') ~ '^[0-9]+$'
+				AND length(i.media->>'DurationTicks') <= 18
+			THEN (i.media->>'DurationTicks')::bigint
+			ELSE -1::bigint
+		END AS duration,
+		COALESCE($7::bigint, p.position_ticks) AS raw_pos,
+		ud.item_id AS ud_item_id,
+		ud.playback_position_ticks AS ud_playback_position_ticks,
+		ud.play_count AS ud_play_count,
+		ud.is_favorite AS ud_is_favorite,
+		ud.played AS ud_played,
+		ud.last_played_at AS ud_last_played_at,
+		ud.rating AS ud_rating,
+		ud.likes AS ud_likes,
+		ud.hide_from_resume AS ud_hide_from_resume
+	FROM play_sessions p
+	JOIN users u ON u.id = $1
+	JOIN sessions auth ON auth.id = $2
+	JOIN items i ON i.id = p.item_id
+	JOIN user_item_data ud ON ud.user_id = $1 AND ud.item_id = i.id
+	WHERE p.id = $4
+		AND p.user_id = $1
+		AND p.auth_session_id = $2
+		AND p.device_id = $3
+		AND p.application_client_id IS NULL
+		AND p.state = 'Playing'
+		AND p.counted
+		AND NOT p.is_dynamic
+		AND p.position_ticks >= 0
+		AND p.expires_at > clock_timestamp()
+		AND ($5 = '' OR p.item_id = $5)
+		AND p.media_source_id = 'mediasource_' || i.id
+		AND ($6 = '' OR p.media_source_id = $6 OR (p.client_correlated AND i.type = 'Audio' AND $6 = i.id))
+		AND NOT u.is_disabled
+		AND auth.user_id = $1
+		AND auth.device_id = $3
+		AND auth.kind IN ('emby', 'admin')
+		AND auth.revoked_at IS NULL
+		AND auth.expires_at > clock_timestamp()
+		AND (auth.kind <> 'admin' OR u.is_administrator)
+		AND jsonb_typeof(u.policy) = 'object'
+		AND octet_length(u.policy::text) <= 131072
+		AND NOT EXISTS (
+			SELECT 1 FROM jsonb_each(u.policy) AS kv(k, v)
+			WHERE CASE
+				WHEN kv.k = 'EnableMediaPlayback' THEN kv.v <> 'true'::jsonb
+				WHEN kv.k = 'EnableAllFolders' THEN NOT (kv.v = 'true'::jsonb OR (u.is_administrator AND jsonb_typeof(kv.v) = 'boolean'))
+				WHEN kv.k = 'EnableAllDevices' THEN kv.v <> 'true'::jsonb
+				WHEN kv.k = 'EnableRemoteAccess' THEN NOT (kv.v = 'true'::jsonb OR (jsonb_typeof(kv.v) = 'boolean' AND (auth.kind = 'admin' OR $8::boolean)))
+				WHEN kv.k IN ('IsHidden', 'IsHiddenRemotely', 'IsHiddenFromUnusedDevices',
+					'AllowTagOrRating', 'IsTagBlockingModeInclusive',
+					'EnableUserPreferenceAccess', 'EnableRemoteControlOfOtherUsers',
+					'EnableSharedDeviceControl', 'EnableAudioPlaybackTranscoding',
+					'EnableVideoPlaybackTranscoding', 'EnablePlaybackRemuxing',
+					'EnableContentDeletion', 'EnableContentDownloading',
+					'EnableSubtitleDownloading', 'EnableSubtitleManagement')
+					THEN jsonb_typeof(kv.v) <> 'boolean'
+				WHEN kv.k IN ('AutoRemoteQuality', 'RemoteClientBitrateLimit', 'SimultaneousStreamLimit', 'InvalidLoginAttemptCount')
+					THEN NOT (jsonb_typeof(kv.v) = 'number' AND kv.v::text ~ '^[0-9]+$' AND length(kv.v::text) <= 9)
+				WHEN kv.k = 'LockedOutDate'
+					THEN NOT (kv.v = 'null'::jsonb OR (jsonb_typeof(kv.v) = 'number' AND kv.v::text = '0')
+						OR (auth.kind = 'admin' AND jsonb_typeof(kv.v) = 'number' AND kv.v::text ~ '^[0-9]+$' AND length(kv.v::text) <= 18))
+				WHEN kv.k = 'MaxParentalRating'
+					THEN kv.v <> 'null'::jsonb
+				WHEN kv.k IN ('AccessSchedules', 'BlockedTags', 'IncludeTags', 'BlockUnratedItems',
+					'RestrictedFeatures', 'ExcludedSubFolders', 'EnabledDevices',
+					'EnableContentDeletionFromFolders', 'EnabledFolders')
+					THEN kv.v <> '[]'::jsonb
+				ELSE true
+			END
+		)
+		AND NOT i.is_folder
+		AND i.media IS NOT NULL
+		AND jsonb_typeof(i.media) = 'object'
+		AND i.type IN ('Movie', 'Series', 'Season', 'Episode', 'Video', 'Audio', 'MusicVideo', 'MusicAlbum', 'MusicArtist', 'Playlist', 'BoxSet')
+		AND i.library_id <> ` + policySQLString(collectionLibraryID) + `
+		AND ` + directItemSQL("i") + `
+		AND NOT EXISTS (SELECT 1 FROM item_extra_resources pe WHERE pe.resource_item_id = i.id AND pe.active)
+		AND NOT EXISTS (SELECT 1 FROM item_theme_resources pt WHERE pt.resource_item_id = i.id AND pt.active)
+		AND ud.playback_position_ticks >= 0
+		AND ` + streamIndexMatchesSQL("p.player_state", "AudioStreamIndex", "$9") + `
+		AND ` + streamIndexMatchesSQL("p.player_state", "SubtitleStreamIndex", "$10") + `
+), eligible AS (
+	SELECT
+		play_id,
+		duration,
+		LEAST(raw_pos, duration) AS next_pos,
+		ud_item_id,
+		ud_playback_position_ticks,
+		ud_play_count,
+		ud_is_favorite,
+		ud_played,
+		ud_last_played_at,
+		ud_rating,
+		ud_likes,
+		ud_hide_from_resume
+	FROM candidate
+	WHERE duration >= 0
+		AND raw_pos >= 0
+		AND abs(LEAST(raw_pos, duration) - ud_playback_position_ticks) < 150000000
+		AND ` + playbackResumeBucketSQL("ud_playback_position_ticks", "duration") + ` = ` + playbackResumeBucketSQL("LEAST(raw_pos, duration)", "duration") + `
+)
+UPDATE play_sessions p
+SET position_ticks = e.next_pos,
+	duration_ticks = e.duration,
+	playback_revision = p.playback_revision + 1,
+	expires_at = clock_timestamp() + interval '30 minutes',
+	player_state = CASE WHEN $11::boolean THEN p.player_state || $12::jsonb ELSE p.player_state END,
+	updated_at = clock_timestamp()
+FROM eligible e
+WHERE p.id = e.play_id
+	AND p.user_id = $1
+	AND p.auth_session_id = $2
+	AND p.device_id = $3
+	AND p.application_client_id IS NULL
+	AND p.state = 'Playing'
+	AND p.counted
+	AND NOT p.is_dynamic
+	AND p.expires_at > clock_timestamp()
+	AND ` + streamIndexMatchesSQL("p.player_state", "AudioStreamIndex", "$9") + `
+	AND ` + streamIndexMatchesSQL("p.player_state", "SubtitleStreamIndex", "$10") + `
+RETURNING
+	p.id, p.user_id, p.auth_session_id, p.device_id, p.item_id, p.media_source_id, p.state,
+	p.position_ticks, p.duration_ticks, p.created_at, p.updated_at, p.expires_at, p.started_at, p.stopped_at,
+	p.player_state, p.counted, p.expires_at > clock_timestamp(), p.application_client_id, p.client_correlated,
+	p.is_dynamic, p.playback_revision,
+	e.ud_item_id, e.ud_playback_position_ticks, e.ud_play_count, e.ud_is_favorite, e.ud_played,
+	e.ud_last_played_at, e.ud_rating, e.ud_likes, e.ud_hide_from_resume`
+
+// tryCoalescedTimeUpdateFastPath executes a coalesced Progress (TimeUpdate)
+// heartbeat in one atomic SQL statement without BEGIN/COMMIT or locking users,
+// sessions, items, or user_item_data. Any non-standard policy, revoked/expired
+// credential, non-Playing state, track change, resume-bucket crossing, or >=15s
+// delta returns (handled=false, err=nil) so the caller falls back transparently
+// to the full transactional reportPlaybackAttempt path.
+func (s *Store) tryCoalescedTimeUpdateFastPath(ctx context.Context, owner PlaybackOwner, report PlaybackReport, playerStatePatch []byte) (PlaySession, UserData, bool, error) {
+	if s == nil || s.pool == nil {
+		return PlaySession{}, UserData{}, false, ErrInvalidInput
+	}
+	s.mu.Lock()
+	closed := s.closed || s.closing.Load()
+	s.mu.Unlock()
+	if closed {
+		return PlaySession{}, UserData{}, false, ErrUnavailable
+	}
+	var audioIdx, subIdx *int
+	if report.PlayerState != nil {
+		audioIdx = report.PlayerState.AudioStreamIndex
+		subIdx = report.PlayerState.SubtitleStreamIndex
+	}
+	var session PlaySession
+	var rawPlayerState []byte
+	var userID, applicationClientID *string
+	var data UserData
+	err := s.pool.QueryRow(ctx, coalescedTimeUpdateFastPathSQL,
+		owner.UserID, owner.SessionID, owner.DeviceID,
+		report.PlaySessionID, report.ItemID, report.MediaSourceID,
+		report.PositionTicks, identity.IsLocalPeer(owner.PeerIP),
+		audioIdx, subIdx, report.PlayerState != nil, playerStatePatch,
+	).Scan(
+		&session.ID, &userID, &session.AuthSessionID, &session.DeviceID,
+		&session.ItemID, &session.MediaSourceID, &session.State,
+		&session.PositionTicks, &session.DurationTicks, &session.CreatedAt,
+		&session.UpdatedAt, &session.ExpiresAt, &session.StartedAt, &session.StoppedAt,
+		&rawPlayerState, &session.counted, &session.live, &applicationClientID,
+		&session.clientCorrelated, &session.IsDynamic, &session.PlaybackRevision,
+		&data.ItemID, &data.PlaybackPositionTicks, &data.PlayCount, &data.IsFavorite,
+		&data.Played, &data.LastPlayedDate, &data.Rating, &data.Likes, &data.HideFromResume,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return PlaySession{}, UserData{}, false, nil
+	}
+	if err != nil {
+		return PlaySession{}, UserData{}, false, fmt.Errorf("persist playback report: %w", err)
+	}
+	if session.PlaybackRevision < 0 {
+		return PlaySession{}, UserData{}, false, fmt.Errorf("%w: playback revision is invalid", ErrUnavailable)
+	}
+	session.ApplicationKey = userID == nil
+	if userID != nil {
+		session.UserID = *userID
+	}
+	if session.ApplicationKey != (applicationClientID != nil) {
+		return PlaySession{}, UserData{}, false, fmt.Errorf("%w: playback credential and client scopes are inconsistent", ErrUnavailable)
+	}
+	if applicationClientID != nil {
+		session.ApplicationClientID = *applicationClientID
+	}
+	session.PlayerState, err = decodePlayerState(rawPlayerState)
+	if err != nil {
+		return PlaySession{}, UserData{}, false, err
+	}
+	if data.LastPlayedDate != nil {
+		utc := data.LastPlayedDate.UTC()
+		data.LastPlayedDate = &utc
+	}
+	session.CoalescedUserData = true
+	return session, data, true, nil
+}

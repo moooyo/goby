@@ -469,20 +469,36 @@ func applyEffectiveMetadata(ctx context.Context, tx pgx.Tx, itemID string, effec
 // administrator/provider publication keeps its existing updated_at semantics,
 // and requested entity repair still runs even when the item needs no update.
 func writeEffectiveMetadata(ctx context.Context, tx pgx.Tx, itemID string, effective MetadataValues, projection []byte, onlyChanged bool, synchronize ...bool) error {
-	_, err := tx.Exec(ctx, `UPDATE items SET name = $2, sort_name = $3, overview = $4,
+	updateSQL := `UPDATE items SET name = $2, sort_name = $3, overview = $4,
 		index_number = CASE WHEN type IN ('Episode', 'Audio') THEN COALESCE($5::integer, 0) ELSE index_number END,
 		parent_index_number = CASE WHEN type = 'Audio' THEN COALESCE($6::integer, 0) ELSE parent_index_number END,
 		updated_at = clock_timestamp() WHERE id = $1 AND (NOT $7::boolean OR
 		ROW(name, sort_name, overview, index_number, parent_index_number) IS DISTINCT FROM
 		ROW($2::text, $3::text, $4::text,
 			CASE WHEN type IN ('Episode', 'Audio') THEN COALESCE($5::integer, 0) ELSE index_number END,
-			CASE WHEN type = 'Audio' THEN COALESCE($6::integer, 0) ELSE parent_index_number END))`, itemID, effective.Name, effective.SortName,
-		effective.Overview, effective.IndexNumber, effective.ParentIndexNumber, onlyChanged)
-	if err != nil {
-		return fmt.Errorf("apply effective metadata values: %w", err)
-	}
+			CASE WHEN type = 'Audio' THEN COALESCE($6::integer, 0) ELSE parent_index_number END))`
 	if len(synchronize) != 0 && !synchronize[0] {
+		if _, err := tx.Exec(ctx, updateSQL, itemID, effective.Name, effective.SortName,
+			effective.Overview, effective.IndexNumber, effective.ParentIndexNumber, onlyChanged); err != nil {
+			return fmt.Errorf("apply effective metadata values: %w", err)
+		}
 		return nil
 	}
-	return syncItemEntities(ctx, tx, itemID, projection)
+	batch := &pgx.Batch{}
+	batch.Queue(updateSQL, itemID, effective.Name, effective.SortName,
+		effective.Overview, effective.IndexNumber, effective.ParentIndexNumber, onlyChanged)
+	batch.Queue("SELECT sync_catalog_item_entities($1, $2::jsonb)", itemID, projection)
+	results := tx.SendBatch(ctx, batch)
+	if _, err := results.Exec(); err != nil {
+		_ = results.Close()
+		return fmt.Errorf("apply effective metadata values: %w", err)
+	}
+	if _, err := results.Exec(); err != nil {
+		_ = results.Close()
+		return fmt.Errorf("synchronize item entities: %w", err)
+	}
+	if err := results.Close(); err != nil {
+		return fmt.Errorf("synchronize item entities: %w", err)
+	}
+	return nil
 }

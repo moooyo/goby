@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/moooyo/goby/internal/database"
+	"github.com/moooyo/goby/internal/identity"
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/notificationjournal"
 )
@@ -165,15 +166,69 @@ func (s *Store) beginPlaybackWriteOnPool(ctx context.Context, owner PlaybackOwne
 	if !validPlaybackOwner(owner) {
 		return nil, libraryAccess{}, ErrInvalidInput
 	}
-	subject := Subject{UserID: owner.UserID}
 	if owner.ApplicationKey {
-		subject.ApplicationCredentialID = owner.SessionID
+		subject := Subject{UserID: owner.UserID, ApplicationCredentialID: owner.SessionID}
+		tx, access, err := s.beginStateWriteOnPool(ctx, subject, true, pool)
+		if err != nil {
+			return nil, libraryAccess{}, err
+		}
+		if err := checkPlaybackStateWrite(ctx, tx, owner, true); err != nil {
+			rollback(tx)
+			return nil, libraryAccess{}, err
+		}
+		return tx, access, nil
 	}
-	tx, access, err := s.beginStateWriteOnPool(ctx, subject, true, pool)
+	if s == nil || pool == nil {
+		return nil, libraryAccess{}, ErrInvalidInput
+	}
+	s.mu.Lock()
+	closed := s.closed || s.closing.Load()
+	s.mu.Unlock()
+	if closed {
+		return nil, libraryAccess{}, ErrUnavailable
+	}
+	tx, err := pool.Begin(ctx)
 	if err != nil {
-		return nil, libraryAccess{}, err
+		return nil, libraryAccess{}, fmt.Errorf("begin user state update: %w", err)
 	}
-	if err := checkPlaybackStateWrite(ctx, tx, owner, true); err != nil {
+	// Preserve canonical lock order (users -> sessions) in one round-trip, then
+	// validate both account policy and live session once against the post-lock snapshot.
+	batch := &pgx.Batch{}
+	batch.Queue("SELECT id FROM users WHERE id = $1 FOR SHARE", owner.UserID)
+	batch.Queue("SELECT kind FROM sessions WHERE id = $1 AND user_id = $2 AND device_id = $3 AND kind IN ('emby', 'admin') FOR SHARE",
+		owner.SessionID, owner.UserID, owner.DeviceID)
+	results := tx.SendBatch(ctx, batch)
+	var lockedUserID, kind string
+	userErr := results.QueryRow().Scan(&lockedUserID)
+	sessionErr := results.QueryRow().Scan(&kind)
+	closeErr := results.Close()
+	if userErr != nil && !errors.Is(userErr, pgx.ErrNoRows) {
+		rollback(tx)
+		return nil, libraryAccess{}, fmt.Errorf("lock user state accounts: %w", userErr)
+	}
+	if errors.Is(userErr, pgx.ErrNoRows) || errors.Is(sessionErr, pgx.ErrNoRows) {
+		rollback(tx)
+		return nil, libraryAccess{}, ErrForbidden
+	}
+	if sessionErr != nil {
+		rollback(tx)
+		return nil, libraryAccess{}, fmt.Errorf("authorize playback authentication session: %w", sessionErr)
+	}
+	if closeErr != nil {
+		rollback(tx)
+		return nil, libraryAccess{}, fmt.Errorf("complete playback authorization locks: %w", closeErr)
+	}
+	subject := Subject{
+		UserID: owner.UserID,
+		Actor: &identity.Principal{
+			User:      identity.User{ID: owner.UserID},
+			SessionID: owner.SessionID,
+			Kind:      kind,
+			PeerIP:    owner.PeerIP,
+		},
+	}
+	access, err := checkSubjectStateWrite(ctx, tx, subject, true, false)
+	if err != nil {
 		rollback(tx)
 		return nil, libraryAccess{}, err
 	}
@@ -758,6 +813,14 @@ func (s *Store) reportPlaybackValidatedStop(ctx context.Context, owner PlaybackO
 	if event == "Started" && report.PlaySessionID == "" {
 		if err := s.cleanupPlayback(ctx, owner); err != nil {
 			return PlaySession{}, UserData{}, err
+		}
+	}
+	if event == "Progress" && strings.EqualFold(report.EventName, "TimeUpdate") && !report.IsPaused &&
+		!owner.ApplicationKey && report.PlaySessionID != "" && pool == s.pool && validPlaybackOwner(owner) {
+		if session, data, handled, err := s.tryCoalescedTimeUpdateFastPath(ctx, owner, report, playerStatePatch); err != nil {
+			return PlaySession{}, UserData{}, err
+		} else if handled {
+			return session, data, nil
 		}
 	}
 	for attempt := 0; attempt < 2; attempt++ {

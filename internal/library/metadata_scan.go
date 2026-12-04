@@ -96,9 +96,37 @@ func syncScannedMetadata(ctx context.Context, tx pgx.Tx, itemID string, options 
 	if err != nil {
 		return err
 	}
-	if err := tx.QueryRow(ctx, "SELECT catalog_metadata_automatic_values($1, $2, $3, $4, $5, $6, $7::jsonb)",
-		name, sortName, overview, itemType, indexNumber, parentIndexNumber, mergedSource).Scan(&automatic); err != nil {
-		return fmt.Errorf("compose scanned automatic metadata: %w", err)
+	automaticSorted := false
+	if string(onlineSource) == "{}" && !sortNameExplicit {
+		fields, fieldErr := metadataSourceObject(mergedSource)
+		if fieldErr != nil {
+			return fieldErr
+		}
+		var sortTitle string
+		if raw, present := fields["SortName"]; present {
+			if json.Unmarshal(raw, &sortTitle) != nil {
+				return ErrInvalidInput
+			}
+		}
+		if sortTitle == "" {
+			if err := tx.QueryRow(ctx, `WITH base AS (
+				SELECT catalog_metadata_automatic_values($1, $2, $3, $4, $5, $6, $7::jsonb) AS val
+			)
+			SELECT jsonb_set(base.val, '{SortName}', to_jsonb(goby_generated_sort_name(base.val->>'Name', sort_remove_words,
+				$9 OR EXISTS(SELECT 1 FROM item_theme_resources role WHERE role.resource_item_id=$8)
+				OR EXISTS(SELECT 1 FROM item_extra_resources role WHERE role.resource_item_id=$8))))
+			FROM base, managed_settings WHERE id = 1`,
+				name, sortName, overview, itemType, indexNumber, parentIndexNumber, mergedSource, itemID, selected.Auxiliary).Scan(&automatic); err != nil {
+				return fmt.Errorf("compose scanned automatic metadata: %w", err)
+			}
+			automaticSorted = true
+		}
+	}
+	if !automaticSorted {
+		if err := tx.QueryRow(ctx, "SELECT catalog_metadata_automatic_values($1, $2, $3, $4, $5, $6, $7::jsonb)",
+			name, sortName, overview, itemType, indexNumber, parentIndexNumber, mergedSource).Scan(&automatic); err != nil {
+			return fmt.Errorf("compose scanned automatic metadata: %w", err)
+		}
 	}
 	if string(onlineSource) != "{}" {
 		prunedOnline, onlinePruned, err := pruneSupersededOnlineProviderIDs(automatic, previousOnlineBase, onlineSource)
@@ -136,9 +164,11 @@ func syncScannedMetadata(ctx context.Context, tx pgx.Tx, itemID string, options 
 	}
 	activeOverrides := activeMetadataControls(itemType, overrides)
 	activeLocks := activeMetadataControls(itemType, locks)
-	automatic, err = applyAutomaticSorting(ctx, tx, itemID, automatic, mergedSource, selected.Auxiliary, &sortNameExplicit)
-	if err != nil {
-		return err
+	if !automaticSorted {
+		automatic, err = applyAutomaticSorting(ctx, tx, itemID, automatic, mergedSource, selected.Auxiliary, &sortNameExplicit)
+		if err != nil {
+			return err
+		}
 	}
 	effective, _, err := composeMetadataValues(automatic, activeOverrides, activeLocks)
 	if err != nil {
@@ -149,18 +179,21 @@ func syncScannedMetadata(ctx context.Context, tx pgx.Tx, itemID string, options 
 		return err
 	}
 	var changed, projectionChanged bool
-	if err := tx.QueryRow(ctx, `SELECT automatic IS DISTINCT FROM $2::jsonb OR source_key IS DISTINCT FROM $3::jsonb,
-		effective IS DISTINCT FROM $4::jsonb FROM item_metadata_state WHERE item_id = $1`,
+	if err := tx.QueryRow(ctx, `WITH current AS (
+		SELECT automatic IS DISTINCT FROM $2::jsonb OR source_key IS DISTINCT FROM $3::jsonb AS changed,
+			effective IS DISTINCT FROM $4::jsonb AS projection_changed
+		FROM item_metadata_state WHERE item_id = $1
+	), updated AS (
+		UPDATE item_metadata_state ms
+		SET automatic = $2, source_key = $3, effective = $4,
+			revision = ms.revision + CASE WHEN current.changed THEN 1 ELSE 0 END,
+			updated_at = CASE WHEN current.changed THEN clock_timestamp() ELSE ms.updated_at END
+		FROM current
+		WHERE ms.item_id = $1 AND (current.changed OR current.projection_changed)
+	)
+	SELECT changed, projection_changed FROM current`,
 		itemID, automatic, sourceKey, projection).Scan(&changed, &projectionChanged); err != nil {
-		return fmt.Errorf("compare scanned metadata state: %w", err)
-	}
-	if changed || projectionChanged {
-		if _, err := tx.Exec(ctx, `UPDATE item_metadata_state SET automatic = $2, source_key = $3,
-			effective = $4, revision = revision + CASE WHEN $5 THEN 1 ELSE 0 END,
-			updated_at = CASE WHEN $5 THEN clock_timestamp() ELSE updated_at END WHERE item_id = $1`,
-			itemID, automatic, sourceKey, projection, changed); err != nil {
-			return fmt.Errorf("update scanned metadata state: %w", err)
-		}
+		return fmt.Errorf("update scanned metadata state: %w", err)
 	}
 	return writeEffectiveMetadata(ctx, tx, itemID, effective, projection, true, projectionChanged || selected.ForceEntities)
 }

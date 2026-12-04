@@ -252,53 +252,85 @@ func (s *Store) importLocalScanPhase(ctx context.Context, childID, libraryID str
 				return left.directoryPath() < right.directoryPath()
 			})
 		}
-		for _, target := range page {
+		for start := 0; start < len(page); {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			itemChanged := false
-			for attempt := 0; ; attempt++ {
-				changed, err := s.importLocalMetadataTarget(ctx, grant, library, target, phase, &images)
-				itemChanged = itemChanged || changed
-				if sidecarAdmissionRetryable(err) {
-					if attempt == 2 {
-						warnings = true
-						break
-					}
-					if err := waitSidecarRetryBackoff(ctx); err != nil {
+			end := start + 1
+			for end < len(page) && end-start < localMetadataIngestBatchSize && page[end].rootID == page[start].rootID {
+				end++
+			}
+			chunk := page[start:end]
+			start = end
+			if len(chunk) > 1 {
+				var batchProcessed, batchUpdated int
+				var ok bool
+				var batchErr error
+				if phase == localIngestNFO {
+					batchProcessed, batchUpdated, ok, batchErr = s.importLocalMetadataNFOBatch(ctx, grant, library, chunk)
+				} else {
+					batchProcessed, batchUpdated, ok, batchErr = s.importLocalMetadataArtworkBatch(ctx, grant, library, chunk, &images)
+				}
+				if batchErr != nil {
+					return batchErr
+				}
+				if ok {
+					progress.Processed += int64(batchProcessed)
+					progress.Updated += int64(batchUpdated)
+					if err := report(progress); err != nil {
 						return err
 					}
-					current, err := readMetadataIngestTarget(s.pool.QueryRow(ctx, metadataIngestTargetReadOne, libraryID, target.id, target.jobID))
-					if errors.Is(err, pgx.ErrNoRows) {
-						break
-					}
-					if err != nil {
-						return err
-					}
-					if !phase.pending(current.request) {
-						break
-					}
-					target = current
 					continue
 				}
-				if err != nil {
-					if ctx.Err() != nil {
-						return ctx.Err()
-					}
-					if metadataIngestUncertainOnly(err) {
-						warnings = true
-					} else {
-						return err
-					}
+			}
+			for _, target := range chunk {
+				if err := ctx.Err(); err != nil {
+					return err
 				}
-				break
-			}
-			progress.Processed++
-			if itemChanged {
-				progress.Updated++
-			}
-			if err := report(progress); err != nil {
-				return err
+				itemChanged := false
+				for attempt := 0; ; attempt++ {
+					changed, err := s.importLocalMetadataTarget(ctx, grant, library, target, phase, &images)
+					itemChanged = itemChanged || changed
+					if sidecarAdmissionRetryable(err) {
+						if attempt == 2 {
+							warnings = true
+							break
+						}
+						if err := waitSidecarRetryBackoff(ctx); err != nil {
+							return err
+						}
+						current, err := readMetadataIngestTarget(s.pool.QueryRow(ctx, metadataIngestTargetReadOne, libraryID, target.id, target.jobID))
+						if errors.Is(err, pgx.ErrNoRows) {
+							break
+						}
+						if err != nil {
+							return err
+						}
+						if !phase.pending(current.request) {
+							break
+						}
+						target = current
+						continue
+					}
+					if err != nil {
+						if ctx.Err() != nil {
+							return ctx.Err()
+						}
+						if metadataIngestUncertainOnly(err) {
+							warnings = true
+						} else {
+							return err
+						}
+					}
+					break
+				}
+				progress.Processed++
+				if itemChanged {
+					progress.Updated++
+				}
+				if err := report(progress); err != nil {
+					return err
+				}
 			}
 		}
 		if len(page) < pageSize {
@@ -420,8 +452,11 @@ func (s *Store) importLocalMetadataTarget(ctx context.Context, grant *internalTa
 		if err != nil || directoryInfo == nil || fileIdentity(directoryInfo) != target.request.directoryIdentity {
 			return errors.Join(errMetadataIngestChanged, err)
 		}
-		if err := verify(work); err != nil {
-			return err
+		if !target.folder {
+			file, err := dir.Lstat(filepath.Base(path))
+			if err != nil || !target.matchesFile(file) {
+				return errors.Join(errMetadataIngestChanged, err)
+			}
 		}
 		if phase == localIngestNFO {
 			info, err := opened.Stat(".")
@@ -437,12 +472,14 @@ func (s *Store) importLocalMetadataTarget(ctx context.Context, grant *internalTa
 			if err != nil {
 				return err
 			}
+			return verify(work)
 		}
-		return verify(work)
+		return ctx.Err()
 	}); err != nil {
 		return false, err
 	}
 	if phase == localIngestNFO {
+		state.directoryIdentities = map[string]os.FileInfo{directoryPath: directoryInfo}
 		var pairSource episodePairSource
 		var binding *episodePairBinding
 		if target.kind == "Episode" {
@@ -504,33 +541,48 @@ func (s *Store) importLocalMetadataTarget(ctx context.Context, grant *internalTa
 // completed phase, never the other phase's possibly stale observed value.
 func (s *Store) completeLocalMetadataImport(ctx context.Context, tx pgx.Tx, grant *internalTaskSourceGrant,
 	library Library, target metadataIngestTarget, phase localIngestPhase) error {
+	if err := s.retireLocalMetadataImport(ctx, tx, library, target, phase); err != nil {
+		return err
+	}
+	return checkTaskIngestFence(ctx, tx, grant)
+}
+
+func (s *Store) retireLocalMetadataImport(ctx context.Context, tx pgx.Tx,
+	library Library, target metadataIngestTarget, phase localIngestPhase) error {
+	isNFO := phase == localIngestNFO
 	var pending scanMetadataImport
-	err := tx.QueryRow(ctx, `SELECT import_nfo,import_images,enrich_online FROM local_metadata_ingest
-		WHERE item_id=$1 AND scan_job_id=$2 FOR UPDATE`, target.id, target.jobID).
+	err := tx.QueryRow(ctx, `WITH deleted AS (
+		DELETE FROM local_metadata_ingest
+		WHERE item_id=$1 AND scan_job_id=$2
+			AND NOT enrich_online
+			AND (($3 AND import_nfo AND NOT import_images) OR (NOT $3 AND import_images AND NOT import_nfo))
+		RETURNING false AS import_nfo, false AS import_images, enrich_online
+	), updated AS (
+		UPDATE local_metadata_ingest
+		SET import_nfo = CASE WHEN $3 THEN false ELSE import_nfo END,
+			import_images = CASE WHEN NOT $3 THEN false ELSE import_images END
+		WHERE item_id=$1 AND scan_job_id=$2
+			AND (($3 AND import_nfo AND (import_images OR enrich_online))
+				OR (NOT $3 AND import_images AND (import_nfo OR enrich_online)))
+		RETURNING import_nfo, import_images, enrich_online
+	)
+	SELECT import_nfo, import_images, enrich_online FROM deleted
+	UNION ALL
+	SELECT import_nfo, import_images, enrich_online FROM updated`,
+		target.id, target.jobID, isNFO).
 		Scan(&pending.nfo, &pending.images, &pending.online)
-	if errors.Is(err, pgx.ErrNoRows) || err == nil && !phase.pending(pending) {
+	if errors.Is(err, pgx.ErrNoRows) {
 		return errMetadataIngestChanged
 	}
 	if err != nil {
 		return err
 	}
-	if phase == localIngestNFO {
-		pending.nfo = false
+	if isNFO {
 		if err := recordMetadataIngestVisibility(ctx, tx, target, library.ID, false); err != nil {
 			return err
 		}
-	} else {
-		pending.images = false
 	}
-	if pending.pending() {
-		if _, err := tx.Exec(ctx, `UPDATE local_metadata_ingest SET import_nfo=$3,import_images=$4
-			WHERE item_id=$1 AND scan_job_id=$2`, target.id, target.jobID, pending.nfo, pending.images); err != nil {
-			return err
-		}
-	} else if _, err := tx.Exec(ctx, `DELETE FROM local_metadata_ingest WHERE item_id=$1 AND scan_job_id=$2`, target.id, target.jobID); err != nil {
-		return err
-	}
-	if !pending.nfo && pending.online && s.enrichOnlineMetadata && phase == localIngestNFO {
+	if !pending.nfo && pending.online && s.enrichOnlineMetadata && isNFO {
 		if err := systemevents.RecordForLibrary(taskSourcePublicationTx{ctx: ctx, tx: tx}.Exec, systemevents.OnlineMetadataIngestRequested, library.ID); err != nil {
 			return err
 		}
@@ -540,7 +592,7 @@ func (s *Store) completeLocalMetadataImport(ctx context.Context, tx pgx.Tx, gran
 			return err
 		}
 	}
-	return checkTaskIngestFence(ctx, tx, grant)
+	return nil
 }
 
 func (s *Store) finishMetadataIngest(ctx context.Context, check, finish func(context.Context, pgx.Tx) error) (resultErr error) {
@@ -615,27 +667,72 @@ func checkTaskIngestFence(ctx context.Context, tx pgx.Tx, grant *internalTaskSou
 	return grant.fence(taskSourcePublicationTx{ctx: ctx, tx: tx})
 }
 
-func (s *Store) checkMetadataIngestTarget(ctx context.Context, tx pgx.Tx, grant *internalTaskSourceGrant,
-	library Library, row rootBindingRow, target metadataIngestTarget, phase localIngestPhase) error {
+func (s *Store) checkMetadataIngestScope(ctx context.Context, tx pgx.Tx, grant *internalTaskSourceGrant,
+	library Library, row rootBindingRow) error {
 	if err := checkTaskIngestFence(ctx, tx, grant); err != nil {
 		return err
 	}
+	batch := &pgx.Batch{}
+	batch.Queue(`SELECT revision::text FROM libraries WHERE id=$1 FOR SHARE`, library.ID)
+	batch.Queue(`SELECT
+		CASE WHEN octet_length(id) <= 256 THEN id ELSE '' END,
+		CASE WHEN octet_length(library_id) <= 256 THEN library_id ELSE '' END,
+		CASE WHEN octet_length(path) <= 4096 THEN path ELSE '' END,
+		CASE WHEN octet_length(allowed_path) <= 4096 THEN allowed_path ELSE '' END,
+		CASE WHEN octet_length(relative_path) <= 4096 THEN relative_path ELSE '..' END
+		FROM library_roots WHERE id=$1 AND library_id=$2 FOR UPDATE`, row.root.id, row.root.libraryID)
+	batch.Queue(`SELECT EXISTS(SELECT 1 FROM scan_jobs WHERE library_id=$1 AND status IN ('Queued','Running'))`, library.ID)
+	results := tx.SendBatch(ctx, batch)
 	var revision string
-	if err := tx.QueryRow(ctx, `SELECT revision::text FROM libraries WHERE id=$1 FOR SHARE`, library.ID).Scan(&revision); err != nil {
-		return err
+	revErr := results.QueryRow().Scan(&revision)
+	var currentRoot libraryRoot
+	rootErr := results.QueryRow().Scan(&currentRoot.id, &currentRoot.libraryID, &currentRoot.path, &currentRoot.allowedPath, &currentRoot.relativePath)
+	var scanning bool
+	scanErr := results.QueryRow().Scan(&scanning)
+	closeErr := results.Close()
+	if revErr != nil {
+		return revErr
 	}
 	if revision != library.Revision {
 		return errMetadataIngestChanged
 	}
-	if err := checkScanOperationRootMappingTx(ctx, tx, row.root); err != nil {
-		return err
+	if errors.Is(rootErr, pgx.ErrNoRows) {
+		return ErrRootBindingConflict
 	}
-	var scanning bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM scan_jobs WHERE library_id=$1 AND status IN ('Queued','Running'))`, library.ID).Scan(&scanning); err != nil {
-		return err
+	if rootErr != nil {
+		return rootErr
+	}
+	if currentRoot != row.root {
+		return ErrRootBindingConflict
+	}
+	if scanErr != nil {
+		return scanErr
+	}
+	if closeErr != nil {
+		return closeErr
 	}
 	if scanning {
 		return errMetadataIngestChanged
+	}
+	return nil
+}
+
+func matchMetadataIngestTarget(expected, current metadataIngestTarget, phase localIngestPhase) bool {
+	// The other phase may have committed against this same generation since
+	// the page was read. Only its flag may differ; its result cannot grant
+	// authority over this phase or a different source.
+	if phase == localIngestNFO {
+		expected.request.images = current.request.images
+	} else {
+		expected.request.nfo = current.request.nfo
+	}
+	return expected.matches(current)
+}
+
+func (s *Store) checkMetadataIngestTarget(ctx context.Context, tx pgx.Tx, grant *internalTaskSourceGrant,
+	library Library, row rootBindingRow, target metadataIngestTarget, phase localIngestPhase) error {
+	if err := s.checkMetadataIngestScope(ctx, tx, grant, library, row); err != nil {
+		return err
 	}
 	current, err := readMetadataIngestTarget(tx.QueryRow(ctx, metadataIngestTargetLock, library.ID, target.id, target.jobID))
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -644,15 +741,7 @@ func (s *Store) checkMetadataIngestTarget(ctx context.Context, tx pgx.Tx, grant 
 	if err != nil {
 		return err
 	}
-	// The other phase may have committed against this same generation since
-	// the page was read. Only its flag may differ; its result cannot grant
-	// authority over this phase or a different source.
-	if phase == localIngestNFO {
-		target.request.images = current.request.images
-	} else {
-		target.request.nfo = current.request.nfo
-	}
-	if !target.matches(current) {
+	if !matchMetadataIngestTarget(target, current, phase) {
 		return errMetadataIngestChanged
 	}
 	return nil
