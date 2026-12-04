@@ -31,7 +31,8 @@ export async function recentViewing(session: AuthSession, signal?: AbortSignal):
       if (!item?.Id || seenItems.has(item.Id)) continue;
       seenItems.add(item.Id);
       newItems += 1;
-      if (!item.UserData?.LastPlayedDate || !['Movie', 'Episode'].includes(item.Type)) continue;
+      if (!item.UserData?.LastPlayedDate) return recent;
+      if (!['Movie', 'Episode'].includes(item.Type)) continue;
       const work = item.Type === 'Episode' && item.SeriesId ? `series:${item.SeriesId}` : `item:${item.Id}`;
       if (seenWorks.has(work)) continue;
       seenWorks.add(work);

@@ -189,3 +189,25 @@ test('bounds history work and ignores an abandoned page response', async ({ page
   await first!.fulfill({ json: { Items: [episode(0, 'old-series')], TotalRecordCount: 1 } }).catch(() => {});
   await expect(page.locator('.settings-recent-card')).toContainText('Series current-series');
 });
+
+test('stops paging history once unplayed items without LastPlayedDate appear', async ({ page }) => {
+  const offsets: number[] = [];
+  await page.route(historyPath, async route => {
+    const query = new URL(route.request().url()).searchParams;
+    if (!query.get('SortBy')?.startsWith('DatePlayed')) { await route.continue(); return; }
+    const offset = Number(query.get('StartIndex'));
+    offsets.push(offset);
+    const items = offset === 0
+      ? [
+        { Id: 'watched-1', Name: 'Watched Movie', Type: 'Movie', UserData: { LastPlayedDate: '2026-12-04T06:00:00Z' } },
+        ...Array.from({ length: 47 }, (_, index) => ({ Id: `unplayed-${index}`, Name: `Unplayed ${index}`, Type: 'Movie', UserData: {} })),
+      ]
+      : Array.from({ length: 48 }, (_, index) => ({ Id: `unplayed-${offset + index}`, Name: `Unplayed ${offset + index}`, Type: 'Movie', UserData: {} }));
+    await route.fulfill({ json: { Items: items, TotalRecordCount: 8000 } });
+  });
+  await signIn(page);
+  await settings(page);
+  await expect(page.locator('.settings-recent-card')).toHaveCount(1);
+  await expect(page.locator('.settings-recent-card > span')).toHaveText(['Watched Movie']);
+  expect(offsets).toEqual([0]);
+});
