@@ -42,8 +42,12 @@ func analysisOperationSourceColumns(taskKey, bindings string, parameters ...any)
 		return analysisSourceColumnsForTask(taskKey), parameters
 	}
 	placeholder := "$" + strconv.Itoa(len(parameters)+1)
-	revision := `('intro-source-v1-' || md5(jsonb_build_array(i.root_id,
+	binding := `COALESCE((` + placeholder + `::jsonb->>i.root_id)::bigint,0)`
+	revision := `(CASE WHEN i.media_operation_source_revision IS NOT NULL
+		AND i.media_operation_source_binding_revision IS NOT DISTINCT FROM ` + binding + `
+		THEN 'intro-source-v1-' || substring(i.media_operation_source_revision FROM 27)
+		ELSE ('intro-source-v1-' || md5(jsonb_build_array(i.root_id,
 		i.relative_path,i.file_identity,i.file_size,extract(epoch FROM i.modified_at),i.media,
-		COALESCE((` + placeholder + `::jsonb->>i.root_id)::bigint,0))::text))`
+		` + binding + `)::text)) END)`
 	return analysisSourceColumnsPrefix + revision + analysisSourceColumnsSuffixForTask(taskKey), append(parameters, bindings)
 }
