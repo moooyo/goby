@@ -63,9 +63,57 @@ func scanStoredSubtitle(row rowScanner, additional ...any) (storedSubtitle, erro
 	return source, nil
 }
 
-// attachSubtitles uses the caller's authorized transaction and the same item
-// snapshot as the surrounding projection. No filesystem work is done here.
-func attachSubtitles(ctx context.Context, tx pgx.Tx, items []Item) error {
+const (
+	catalogSubtitleExistsSQL = `SELECT
+		EXISTS(SELECT 1 FROM item_subtitles s WHERE s.item_id = ANY($1::text[]) AND s.active),
+		EXISTS(SELECT 1 FROM item_owned_subtitles s WHERE s.item_id = ANY($1::text[]) AND s.active),
+		EXISTS(SELECT 1 FROM item_bitmap_subtitles s WHERE s.item_id = ANY($1::text[]) AND s.active)`
+	catalogSubtitleRowsSQL = "SELECT " + subtitleColumns + `, s.item_id FROM item_subtitles s
+		JOIN items i ON i.id = s.item_id AND i.root_id = s.root_id
+		JOIN library_roots r ON r.id = i.root_id AND r.library_id = i.library_id
+		WHERE s.item_id = ANY($1::text[]) AND s.active
+		ORDER BY s.item_id, s.stream_index`
+)
+
+// attachCatalogSubtitles checks all three subtitle tables in one cached query
+// and skips empty namespaces, avoiding three sequential round-trips on browse,
+// resume, latest, and next-up pages whose items have no external captions.
+func attachCatalogSubtitles(ctx context.Context, tx pgx.Tx, cacheStmt bool, items []Item) error {
+	ids, positions := initSubtitleAttachment(items)
+	if len(ids) == 0 {
+		return nil
+	}
+	var hasExternal, hasOwned, hasBitmap bool
+	if err := txQueryRowCached(ctx, tx, cacheStmt, catalogSubtitleExistsSQL, ids).
+		Scan(&hasExternal, &hasOwned, &hasBitmap); err != nil {
+		return fmt.Errorf("check item subtitle availability: %w", err)
+	}
+	if !hasExternal && !hasOwned && !hasBitmap {
+		return nil
+	}
+	if hasExternal {
+		if err := attachExternalSubtitleRows(ctx, tx, cacheStmt, items, ids, positions); err != nil {
+			return err
+		}
+	}
+	if hasOwned {
+		if err := attachOwnedSubtitles(ctx, tx, items, ids, positions); err != nil {
+			return err
+		}
+	}
+	if hasBitmap {
+		if err := attachBitmapSubtitles(ctx, tx, items, ids, positions); err != nil {
+			return err
+		}
+	}
+	for index := range items {
+		sort.Slice(items[index].Subtitles, func(a, b int) bool { return items[index].Subtitles[a].Index < items[index].Subtitles[b].Index })
+		trimSubtitleProjection(&items[index])
+	}
+	return nil
+}
+
+func initSubtitleAttachment(items []Item) ([]string, map[string][]subtitleProjectionPosition) {
 	ids := make([]string, 0, len(items))
 	positions := make(map[string][]subtitleProjectionPosition, len(items))
 	for index := range items {
@@ -80,14 +128,11 @@ func attachSubtitles(ctx context.Context, tx pgx.Tx, items []Item) error {
 		}
 		positions[items[index].ID] = append(positions[items[index].ID], subtitleProjectionPosition{index: index, embedded: -2})
 	}
-	if len(ids) == 0 {
-		return nil
-	}
-	rows, err := tx.Query(ctx, "SELECT "+subtitleColumns+`, s.item_id FROM item_subtitles s
-		JOIN items i ON i.id = s.item_id AND i.root_id = s.root_id
-		JOIN library_roots r ON r.id = i.root_id AND r.library_id = i.library_id
-		WHERE s.item_id = ANY($1::text[]) AND s.active
-		ORDER BY s.item_id, s.stream_index`, ids)
+	return ids, positions
+}
+
+func attachExternalSubtitleRows(ctx context.Context, tx pgx.Tx, cacheStmt bool, items []Item, ids []string, positions map[string][]subtitleProjectionPosition) error {
+	rows, err := txQueryCached(ctx, tx, cacheStmt, catalogSubtitleRowsSQL, ids)
 	if err != nil {
 		return fmt.Errorf("read item subtitles: %w", err)
 	}
@@ -113,6 +158,19 @@ func attachSubtitles(ctx context.Context, tx pgx.Tx, items []Item) error {
 		return fmt.Errorf("read item subtitle rows: %w", err)
 	}
 	rows.Close()
+	return nil
+}
+
+// attachSubtitles uses the caller's authorized transaction and the same item
+// snapshot as the surrounding projection. No filesystem work is done here.
+func attachSubtitles(ctx context.Context, tx pgx.Tx, items []Item) error {
+	ids, positions := initSubtitleAttachment(items)
+	if len(ids) == 0 {
+		return nil
+	}
+	if err := attachExternalSubtitleRows(ctx, tx, false, items, ids, positions); err != nil {
+		return err
+	}
 	if err := attachOwnedSubtitles(ctx, tx, items, ids, positions); err != nil {
 		return err
 	}

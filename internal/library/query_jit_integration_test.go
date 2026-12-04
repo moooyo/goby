@@ -147,7 +147,7 @@ func TestLatestQueryJITPreservesScopedResultsAndSessionSetting(t *testing.T) {
 						if group {
 							reads = append(reads, "folder-user-data")
 						}
-						reads = append(reads, "subtitles", "owned-subtitles")
+						reads = append(reads, "subtitles")
 						assertCatalogQueryJITReadKinds(t, trace, reads, pid)
 						assertCatalogQueryJITSession(t, ctx, store.pool, incoming, pid)
 					}
@@ -197,7 +197,7 @@ func TestLatestQueryJITRestoresSessionAfterProjectionFailure(t *testing.T) {
 					want[1] = latestExpectation{"series-b", 1}
 				}
 				assertLatestItems(t, result, want)
-				assertCatalogQueryJITReadKinds(t, trace, append(reads, "owned-subtitles"), pid)
+				assertCatalogQueryJITReadKinds(t, trace, reads, pid)
 				assertCatalogQueryJITSession(t, ctx, store.pool, incoming, pid)
 			})
 		}

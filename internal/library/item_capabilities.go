@@ -1,9 +1,12 @@
 package library
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -40,6 +43,185 @@ type itemCapabilityFact struct {
 	collection      CollectionInfo
 }
 
+var (
+	itemCapabilityResourceFlagsSQL = `SELECT
+		EXISTS(SELECT 1 FROM item_extra_resources WHERE resource_item_id=ANY($1::text[]) AND active),
+		EXISTS(SELECT 1 FROM item_theme_resources WHERE resource_item_id=ANY($1::text[]) AND active)`
+
+	itemCapabilitiesSingleQuerySQL = `WITH actor AS (
+		SELECT u.is_disabled, u.is_administrator,
+			CASE WHEN octet_length(u.policy::text) <= 131072 THEN u.policy END AS policy,
+			s.id IS NOT NULL AS has_session,
+			COALESCE(s.revoked_at IS NULL AND s.expires_at > clock_timestamp(), false) AS session_live,
+			COALESCE(s.device_id, '') AS device_id,
+			clock_timestamp() AS db_now
+		FROM users u
+		LEFT JOIN sessions s ON s.id = $2 AND s.user_id = u.id AND s.kind = $3
+		WHERE u.id = $1
+	),
+	matched AS (
+		SELECT i.id, i.library_id, COALESCE(i.parent_id, '') AS parent_id, i.type, i.path, i.is_folder,
+			i.media, i.relative_path, i.file_identity, i.file_size, i.modified_at, i.root_id
+		FROM items i
+		WHERE i.id = ANY($4::text[]) AND ` + directItemSQL("i") + `
+	),
+	flags AS (
+		SELECT
+			EXISTS(SELECT 1 FROM item_extra_resources WHERE resource_item_id = ANY($4::text[]) AND active)
+			OR EXISTS(SELECT 1 FROM item_theme_resources WHERE resource_item_id = ANY($4::text[]) AND active)
+			OR EXISTS(SELECT 1 FROM matched m WHERE m.type IN ('Playlist', 'BoxSet') OR m.library_id = ` + policySQLString(collectionLibraryID) + `) AS fallback_needed
+	),
+	cap_rows AS (
+		SELECT i.id, i.library_id, i.parent_id, i.type, i.path, i.is_folder,
+			CASE WHEN octet_length((jsonb_build_object('ProbeVersion', i.media->'ProbeVersion', 'FileChangeTimeNs', i.media->'FileChangeTimeNs', 'Size', i.media->'Size'))::text) <= 256
+				THEN jsonb_build_object('ProbeVersion', i.media->'ProbeVersion', 'FileChangeTimeNs', i.media->'FileChangeTimeNs', 'Size', i.media->'Size') END AS media_facts,
+			CASE WHEN jsonb_typeof(i.media->'Streams') = 'array' THEN jsonb_array_length(i.media->'Streams') > 0 ELSE false END AS has_streams,
+			COALESCE(i.relative_path, '') AS relative_path,
+			COALESCE(i.file_identity, '') AS file_identity,
+			COALESCE(i.file_size, 0) AS file_size,
+			CASE WHEN i.modified_at IS NOT NULL THEN to_char(i.modified_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') ELSE '' END AS modified_at,
+			COALESCE(r.id, '') AS root_id,
+			COALESCE(r.library_id, '') AS root_library_id,
+			COALESCE(r.path, '') AS root_path,
+			COALESCE(r.allowed_path, '') AS root_allowed_path,
+			COALESCE(r.relative_path, '') AS root_relative_path,
+			EXISTS(SELECT 1 FROM media_deletion_operations operation WHERE operation.item_id = i.id) AS deletion_pending,
+			EXISTS(SELECT 1 FROM media_operations publication WHERE publication.source_item_id = i.id
+				AND publication.publication_phase IN ('prepared', 'catalog_committed')) AS publishing
+		FROM matched i
+		LEFT JOIN library_roots r ON r.id = i.root_id AND r.library_id = i.library_id
+		WHERE NOT (SELECT fallback_needed FROM flags)
+		ORDER BY i.id
+	)
+	SELECT a.is_disabled, a.is_administrator, a.policy, a.has_session, a.session_live, a.device_id, a.db_now,
+		(SELECT fallback_needed FROM flags),
+		COALESCE((SELECT json_agg(row_to_json(cap_rows)) FROM cap_rows), '[]'::json)
+	FROM actor a`
+)
+
+type fastItemCapabilityRow struct {
+	ID               string          `json:"id"`
+	LibraryID        string          `json:"library_id"`
+	ParentID         string          `json:"parent_id"`
+	Type             string          `json:"type"`
+	Path             string          `json:"path"`
+	IsFolder         bool            `json:"is_folder"`
+	MediaFacts       json.RawMessage `json:"media_facts"`
+	HasStreams       bool            `json:"has_streams"`
+	RelativePath     string          `json:"relative_path"`
+	FileIdentity     string          `json:"file_identity"`
+	FileSize         int64           `json:"file_size"`
+	ModifiedAt       string          `json:"modified_at"`
+	RootID           string          `json:"root_id"`
+	RootLibraryID    string          `json:"root_library_id"`
+	RootPath         string          `json:"root_path"`
+	RootAllowedPath  string          `json:"root_allowed_path"`
+	RootRelativePath string          `json:"root_relative_path"`
+	DeletionPending  bool            `json:"deletion_pending"`
+	Publishing       bool            `json:"publishing"`
+}
+
+func (s *Store) itemCapabilitiesSingleQuery(ctx context.Context, actor identity.Principal, selected []string, result map[string]ItemCapabilities) (bool, error) {
+	if actor.IsApplicationKey() {
+		return false, nil
+	}
+	if (actor.Kind != "admin" && actor.Kind != "emby") || actor.ApplicationKeyID != 0 || actor.ClientSessionID != "" ||
+		!metadataIdentifier(actor.User.ID) || !metadataIdentifier(actor.SessionID) {
+		return true, ErrForbidden
+	}
+	var (
+		disabled, administrator, hasSession, live, fallback bool
+		policyJSON, rowsRaw                                 []byte
+		deviceID                                            string
+		now                                                 time.Time
+	)
+	err := poolQueryRowCached(ctx, s.pool, itemCapabilitiesSingleQuerySQL,
+		actor.User.ID, actor.SessionID, actor.Kind, selected).
+		Scan(&disabled, &administrator, &policyJSON, &hasSession, &live, &deviceID, &now, &fallback, &rowsRaw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return true, ErrForbidden
+	}
+	if err != nil {
+		return true, fmt.Errorf("query item capabilities: %w", err)
+	}
+	if disabled || (actor.Kind == "admin" && !administrator) || !hasSession {
+		return true, ErrForbidden
+	}
+	access, err := parseLibraryPolicy(policyJSON)
+	if err != nil {
+		return true, err
+	}
+	if !live {
+		return true, ErrForbidden
+	}
+	if bytes.Contains(policyJSON, []byte("LockedOutDate")) {
+		var loginState struct{ LockedOutDate *int64 }
+		if json.Unmarshal(policyJSON, &loginState) != nil || (loginState.LockedOutDate != nil && *loginState.LockedOutDate != 0) {
+			return true, ErrForbidden
+		}
+	}
+	if actor.Kind == "emby" && (!access.policy.AllowsDevice(deviceID) || !access.policy.AllowsAccessAt(now) || !access.policy.EnableRemoteAccess && !identity.IsLocalPeer(actor.PeerIP)) {
+		return true, ErrForbidden
+	}
+	access.userID, access.administrator = actor.User.ID, administrator
+	if administrator {
+		access.all = true
+	}
+	p := access.policy
+	// Fall back whenever deletion permissions, collections, extras/themes, or
+	// restricted content filters require the full recursive capability query.
+	if fallback || p.EnableContentDeletion || len(p.EnableContentDeletionFromFolders) != 0 ||
+		len(p.ExcludedSubFolders) != 0 || p.MaxParentalRating != nil ||
+		len(p.BlockUnratedItems) != 0 || len(p.BlockedTags) != 0 || len(p.IncludeTags) != 0 {
+		return false, nil
+	}
+	if len(rowsRaw) <= 2 { // "[]"
+		return true, nil
+	}
+	var decoded []fastItemCapabilityRow
+	if err := json.Unmarshal(rowsRaw, &decoded); err != nil {
+		return true, fmt.Errorf("decode item capability facts: %w", err)
+	}
+	canDownloadPolicy := p.EnableContentDownloading && p.AllowsFeature(identity.FeatureDownloads)
+	for _, entry := range decoded {
+		if !access.all && !slices.Contains(access.folders, entry.LibraryID) {
+			continue
+		}
+		var fact itemCapabilityFact
+		item, source, root := &fact.source.mediaFile.Item, &fact.source, &fact.source.root
+		item.ID = entry.ID
+		item.LibraryID = entry.LibraryID
+		item.ParentID = entry.ParentID
+		item.Type = entry.Type
+		item.Path = entry.Path
+		item.IsFolder = entry.IsFolder
+		fact.mediaFacts = entry.MediaFacts
+		fact.hasStreams = entry.HasStreams
+		source.relativePath = entry.RelativePath
+		source.identity = entry.FileIdentity
+		source.mediaFile.Size = entry.FileSize
+		if entry.ModifiedAt != "" {
+			if parsed, parseErr := time.Parse(time.RFC3339Nano, entry.ModifiedAt); parseErr == nil {
+				utc := parsed.UTC()
+				fact.modified = &utc
+			}
+		}
+		root.id = entry.RootID
+		root.libraryID = entry.RootLibraryID
+		root.path = entry.RootPath
+		root.allowedPath = entry.RootAllowedPath
+		root.relativePath = entry.RootRelativePath
+		fact.deletionPending = entry.DeletionPending
+		fact.publishing = entry.Publishing
+		if itemCapabilitySourceEligible(fact) {
+			result[item.ID] = ItemCapabilities{
+				CanDownload: !fact.deletionPending && !fact.publishing && canDownloadPolicy,
+			}
+		}
+	}
+	return true, nil
+}
+
 // ItemCapabilitiesFor uses the credential that would perform Download/Delete,
 // independently from a UserId chosen for another account's catalog projection.
 // A bounded batch uses one authorization snapshot and at most two data queries.
@@ -65,6 +247,12 @@ func (s *Store) ItemCapabilitiesFor(ctx context.Context, actor identity.Principa
 	if s == nil || s.pool == nil {
 		return nil, ErrUnavailable
 	}
+	if handled, err := s.itemCapabilitiesSingleQuery(ctx, actor, selected, result); handled {
+		if err != nil {
+			return nil, err
+		}
+		return result, nil
+	}
 	// Authorization helpers may evolve to acquire credential locks. This
 	// transaction performs no writes without requiring PostgreSQL READ ONLY.
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
@@ -76,7 +264,7 @@ func (s *Store) ItemCapabilitiesFor(ctx context.Context, actor identity.Principa
 	if err != nil {
 		return nil, err
 	}
-	facts, err := readItemCapabilityFacts(ctx, tx, access, selected)
+	facts, err := readItemCapabilityFacts(ctx, tx, usePoolCachedStatement(s.pool), access, selected)
 	if err != nil {
 		return nil, err
 	}
@@ -113,11 +301,9 @@ func (s *Store) ItemCapabilitiesFor(ctx context.Context, actor identity.Principa
 	return result, nil
 }
 
-func readItemCapabilityFacts(ctx context.Context, tx pgx.Tx, access libraryAccess, ids []string) ([]itemCapabilityFact, error) {
+func readItemCapabilityFacts(ctx context.Context, tx pgx.Tx, cacheStmt bool, access libraryAccess, ids []string) ([]itemCapabilityFact, error) {
 	var hasActiveExtra, hasActiveTheme bool
-	if err := tx.QueryRow(ctx, `SELECT
-		EXISTS(SELECT 1 FROM item_extra_resources WHERE resource_item_id=ANY($1::text[]) AND active),
-		EXISTS(SELECT 1 FROM item_theme_resources WHERE resource_item_id=ANY($1::text[]) AND active)`, ids).
+	if err := txQueryRowCached(ctx, tx, cacheStmt, itemCapabilityResourceFlagsSQL, ids).
 		Scan(&hasActiveExtra, &hasActiveTheme); err != nil {
 		return nil, fmt.Errorf("check item capability resource flags: %w", err)
 	}

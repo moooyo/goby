@@ -80,12 +80,13 @@ func (s *Store) QueryLatest(ctx context.Context, query Query, group bool, prefer
 	for index := range items {
 		selectedItems[index] = items[index].Item
 	}
+	cacheStmt := usePoolCachedStatement(s.pool)
 	if !query.Projection.UserDataDisabled {
-		if err := attachUserData(ctx, tx, query.UserID, selectedItems); err != nil {
+		if err := attachUserDataCached(ctx, tx, cacheStmt, query.UserID, selectedItems); err != nil {
 			return nil, err
 		}
 	}
-	if err := attachSubtitles(ctx, tx, selectedItems); err != nil {
+	if err := attachCatalogSubtitles(ctx, tx, cacheStmt, selectedItems); err != nil {
 		return nil, err
 	}
 	for index := range items {
@@ -107,30 +108,45 @@ func latestGroupedSQL(prefix, filter, pagination string, scopes ...libraryAccess
 	} else {
 		prefix = strings.TrimSpace(prefix) + ", "
 	}
+	// Deduplicate distinct parent folders before walking ancestors so episodes in
+	// the same season and tracks in the same album share one parent traversal.
 	// The ancestor walk never leaves a source's library, stops at the first
 	// matching container, and rejects repeated IDs in a corrupt parent cycle.
 	return prefix + `source_items AS (
 		SELECT i.id, i.library_id, i.parent_id, i.type, i.created_at
 		FROM items i WHERE ` + filter + `
-	), ancestors AS (
-		SELECT source.id AS source_id, source.library_id, parent.id, parent.parent_id, parent.type,
-			CASE WHEN source.type = 'Episode' THEN 'Series' ELSE 'MusicAlbum' END AS target_type,
-			ARRAY[source.id, parent.id] AS visited
+	), parent_candidates AS (
+		SELECT DISTINCT source.parent_id, source.library_id,
+			CASE WHEN source.type = 'Episode' THEN 'Series' ELSE 'MusicAlbum' END AS target_type
 		FROM source_items source
-		JOIN items parent ON parent.id = source.parent_id AND parent.library_id = source.library_id
-		WHERE source.type IN ('Episode', 'Audio') AND parent.id <> source.id AND ` + access.ordinarySQL("parent") + `
+		WHERE source.type IN ('Episode', 'Audio') AND source.parent_id IS NOT NULL AND source.parent_id <> source.id
+	), ancestors AS (
+		SELECT candidate.parent_id AS start_parent_id, candidate.library_id, candidate.target_type,
+			parent.id, parent.parent_id, parent.type, ARRAY[parent.id] AS visited
+		FROM parent_candidates candidate
+		JOIN items parent ON parent.id = candidate.parent_id AND parent.library_id = candidate.library_id
+		WHERE ` + access.ordinarySQL("parent") + `
 		UNION ALL
-		SELECT ancestor.source_id, ancestor.library_id, parent.id, parent.parent_id, parent.type,
-			ancestor.target_type, ancestor.visited || parent.id
+		SELECT ancestor.start_parent_id, ancestor.library_id, ancestor.target_type,
+			parent.id, parent.parent_id, parent.type, ancestor.visited || parent.id
 		FROM ancestors ancestor
 		JOIN items parent ON parent.id = ancestor.parent_id AND parent.library_id = ancestor.library_id
 		WHERE ancestor.type <> ancestor.target_type AND NOT parent.id = ANY(ancestor.visited) AND ` + access.ordinarySQL("parent") + `
+	), parent_targets AS (
+		SELECT start_parent_id, library_id, target_type, id AS container_id
+		FROM ancestors
+		WHERE type = target_type
 	), latest_groups AS (
-		SELECT COALESCE(ancestor.id, source.id) AS group_id, source.library_id,
+		SELECT COALESCE(target.container_id, source.id) AS group_id, source.library_id,
 			count(*) AS child_count, max(source.created_at) AS newest_created_at
 		FROM source_items source
-		LEFT JOIN ancestors ancestor ON ancestor.source_id = source.id AND ancestor.type = ancestor.target_type
-		GROUP BY COALESCE(ancestor.id, source.id), source.library_id
+		LEFT JOIN parent_targets target
+			ON source.type IN ('Episode', 'Audio')
+			AND source.parent_id IS DISTINCT FROM source.id
+			AND target.start_parent_id = source.parent_id
+			AND target.library_id = source.library_id
+			AND target.target_type = CASE WHEN source.type = 'Episode' THEN 'Series' ELSE 'MusicAlbum' END
+		GROUP BY COALESCE(target.container_id, source.id), source.library_id
 	), latest_page AS MATERIALIZED (
 		SELECT group_id, library_id, child_count, row_number() OVER () AS page_ord FROM (
 			SELECT latest.group_id, latest.library_id, latest.child_count
