@@ -238,7 +238,44 @@ func (s *Store) OpenBackgroundPreviewFor(ctx context.Context, subject Subject, i
 	return s.readBackgroundPreviewFor(ctx, subject, itemID, true)
 }
 
+func backgroundPreviewKey(snapshot indexedMediaSource) backgroundPreviewCacheKey {
+	return backgroundPreviewCacheKey{
+		itemID:       snapshot.mediaFile.Item.ID,
+		rootPath:     snapshot.root.path,
+		relativePath: snapshot.relativePath,
+		sourceETag:   snapshot.mediaFile.ETag,
+	}
+}
+
 func (s *Store) GetBackgroundPreviewFor(ctx context.Context, subject Subject, itemID string) (BackgroundClipArtifact, error) {
+	if ctx == nil || s == nil || !analysisOpaque(itemID, 128) {
+		return BackgroundClipArtifact{}, ErrInvalidInput
+	}
+	if s.backgroundPreviewCache != nil {
+		snapshot, err := s.readMediaSourceFor(ctx, subject, itemID, "")
+		if err != nil {
+			return BackgroundClipArtifact{}, err
+		}
+		if snapshot.mediaFile.Item.Type != "Movie" && snapshot.mediaFile.Item.Type != "Episode" {
+			return BackgroundClipArtifact{}, ErrNotFound
+		}
+		key := backgroundPreviewKey(snapshot)
+		if artifact, found, hit := s.backgroundPreviewCache.get(key, time.Now()); hit {
+			if !found {
+				return BackgroundClipArtifact{}, ErrNotFound
+			}
+			return artifact, nil
+		}
+		_, artifact, err := s.readBackgroundPreviewFor(ctx, subject, itemID, false)
+		if err == nil {
+			s.backgroundPreviewCache.put(key, artifact, true, time.Now())
+			return artifact, nil
+		}
+		if errors.Is(err, ErrNotFound) {
+			s.backgroundPreviewCache.put(key, BackgroundClipArtifact{}, false, time.Now())
+		}
+		return BackgroundClipArtifact{}, err
+	}
 	_, artifact, err := s.readBackgroundPreviewFor(ctx, subject, itemID, false)
 	if err != nil {
 		return BackgroundClipArtifact{}, err
@@ -289,8 +326,12 @@ func (s *Store) readBackgroundPreviewFor(ctx context.Context, subject Subject, i
 		}
 		opened, _, found, err := readBackgroundClip(directory, filepath.Base(snapshot.relativePath), snapshot.mediaFile.ETag)
 		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				s.backgroundPreviewCache.invalidateItem(itemID)
+			}
 			return nil, MediaFile{}, err
 		}
+		s.backgroundPreviewCache.put(backgroundPreviewKey(snapshot), found, true, time.Now())
 		artifact = found
 		return opened, snapshot.mediaFile, nil
 	}, func(work context.Context) error {
@@ -792,6 +833,9 @@ func (s *Store) generateBackgroundClipFile(ctx context.Context, snapshot indexed
 	})
 	published = publication.retainGeneration
 	manifestTemporaryOwned, manifestTemporaryIdentity = publication.temporaryOwned, publication.temporaryIdentity
+	if published {
+		s.backgroundPreviewCache.invalidateItem(job.ItemID)
+	}
 	if err != nil {
 		return BackgroundClipArtifact{}, err
 	}

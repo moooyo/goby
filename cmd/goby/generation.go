@@ -229,7 +229,8 @@ func prepareGeneration(ctx context.Context, runtime *recovery.Runtime, logger *s
 	}
 	g.app, err = server.New(startup, cfg, g.pool, users, logger, version,
 		server.WithDiagnostics(diag), server.WithRecovery(g.manager), server.WithDashboardAssets(assets),
-		server.WithPlaybackControlPool(g.playbackControlPool), server.WithAdministratorRestart(g.requestAdministratorRestart))
+		server.WithPlaybackControlPool(g.playbackControlPool), server.WithAdministratorRestart(g.requestAdministratorRestart),
+		server.WithBackgroundPreviewMetadataCache(5*time.Minute))
 	if err != nil {
 		return nil, generationError("application generation initialization failed", err)
 	}
