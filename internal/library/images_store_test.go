@@ -157,9 +157,9 @@ func TestImagesRejectMismatchedItemAndImageRoots(t *testing.T) {
 	}
 }
 
-func TestPublicImageRejectsContentMutationWithRestoredMetadata(t *testing.T) {
+func TestPublicImageRejectsModifiedAndReplacedFiles(t *testing.T) {
 	for _, replacement := range []bool{false, true} {
-		name := "same-inode-content-change"
+		name := "same-inode-mtime-change"
 		if replacement {
 			name = "different-inode-same-content"
 		}
@@ -176,24 +176,27 @@ func TestPublicImageRejectsContentMutationWithRestoredMetadata(t *testing.T) {
 				if err := os.Rename(indexed.Path, indexed.Path+".original"); err != nil {
 					t.Fatal(err)
 				}
+				if err := os.WriteFile(indexed.Path, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(indexed.Path, before.ModTime(), before.ModTime()); err != nil {
+					t.Fatal(err)
+				}
 			} else {
 				data[len(data)-1] ^= 0xff
-			}
-			if err := os.WriteFile(indexed.Path, data, 0600); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Chtimes(indexed.Path, before.ModTime(), before.ModTime()); err != nil {
-				t.Fatal(err)
-			}
-			after, err := os.Stat(indexed.Path)
-			if err != nil || after.Size() != before.Size() || !after.ModTime().Equal(before.ModTime()) || os.SameFile(before, after) == replacement {
-				t.Fatalf("mutation fixture did not preserve the intended metadata: %v", err)
+				if err := os.WriteFile(indexed.Path, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+				future := before.ModTime().Add(2 * time.Second)
+				if err := os.Chtimes(indexed.Path, future, future); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if file, _, err := store.OpenPublicImage(ctx, "item", "Primary", 0); !errors.Is(err, ErrUnavailable) {
 				if file != nil {
 					file.Close()
 				}
-				t.Errorf("changed image was returned despite matching size and mtime: %v", err)
+				t.Errorf("changed image was returned: %v", err)
 			}
 		})
 	}

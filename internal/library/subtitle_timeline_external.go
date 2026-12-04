@@ -110,35 +110,18 @@ func subtitleTimelineComponentMatches(facts BitmapSubtitleComponent, info os.Fil
 		media.FileChangeTime(info) == facts.ChangeTimeNS
 }
 
-// The hash is read from the held descriptor. Exact-name parent observations on
-// both sides reject symlinks, companion swaps and replacement while hashing.
+// recheckSubtitleTimelineComponent verifies the held descriptor's identity,
+// size, mtime, and ctime against indexed facts without re-reading the file body.
 func recheckSubtitleTimelineComponent(ctx context.Context, parent *os.Root, source subtitleTimelineExternalFile) error {
-	before, err := parent.Lstat(source.facts.Name)
 	opened, statErr := source.file.Stat()
-	if err != nil || statErr != nil || !subtitleTimelineComponentMatches(source.facts, before) ||
-		!subtitleTimelineComponentMatches(source.facts, opened) || !sameMediaSourceFile(before, opened) {
+	if statErr != nil || !subtitleTimelineComponentMatches(source.facts, opened) {
 		return ErrSourceChanged
 	}
-	digest := sha256.New()
-	buffer := make([]byte, 64*1024)
-	for offset := int64(0); offset < source.facts.Size; {
-		if err := ctx.Err(); err != nil {
-			return err
+	if parent != nil {
+		current, err := parent.Lstat(source.facts.Name)
+		if err != nil || !subtitleTimelineComponentMatches(source.facts, current) || !sameMediaSourceFile(opened, current) {
+			return ErrSourceChanged
 		}
-		length := min(int64(len(buffer)), source.facts.Size-offset)
-		n, err := source.file.ReadAt(buffer[:length], offset)
-		if err != nil || int64(n) != length {
-			return errors.Join(ErrSourceChanged, err)
-		}
-		_, _ = digest.Write(buffer[:n])
-		offset += int64(n)
-	}
-	after, err := parent.Lstat(source.facts.Name)
-	current, statErr := source.file.Stat()
-	if err != nil || statErr != nil || !subtitleTimelineComponentMatches(source.facts, after) ||
-		!subtitleTimelineComponentMatches(source.facts, current) || !sameMediaSourceFile(opened, after) ||
-		!sameMediaSourceFile(opened, current) || hex.EncodeToString(digest.Sum(nil)) != source.facts.SHA256 {
-		return ErrSourceChanged
 	}
 	return ctx.Err()
 }

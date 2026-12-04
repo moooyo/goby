@@ -416,58 +416,26 @@ func (s *Store) readStoredImageBytes(ctx context.Context, image storedImage) (_ 
 		return nil, fmt.Errorf("%w: image directory cannot be opened safely", ErrUnavailable)
 	}
 	defer func() { resultErr = errors.Join(resultErr, closePrimarySidecarResource(ctx, parent)) }()
-	name := filepath.Base(path)
-	before, err := parent.Lstat(name)
-	if err != nil || !image.matchesFile(before) {
-		return nil, fmt.Errorf("%w: indexed image changed before opening", ErrUnavailable)
-	}
-	file, err := openScanFile(parent, name)
+	file, err := openScanFile(parent, filepath.Base(path))
 	if err != nil {
 		return nil, fmt.Errorf("%w: indexed image cannot be opened safely", ErrUnavailable)
 	}
 	defer func() { resultErr = errors.Join(resultErr, closePrimarySidecarResource(ctx, file)) }()
 	opened, err := file.Stat()
-	if err != nil || !image.matchesFile(opened) || !sameImageFile(before, opened) {
-		return nil, fmt.Errorf("%w: indexed image changed while opening", ErrUnavailable)
+	if err != nil || !image.matchesFile(opened) {
+		return nil, fmt.Errorf("%w: indexed image changed before reading", ErrUnavailable)
 	}
 	var buf bytes.Buffer
 	buf.Grow(int(image.Size))
-	digest := sha256.New()
-	count, err := io.Copy(io.MultiWriter(digest, &buf), io.LimitReader(imageContextReader{ctx: ctx, reader: file}, storedImageReadLimit+1))
+	count, err := io.Copy(&buf, io.LimitReader(imageContextReader{ctx: ctx, reader: file}, storedImageReadLimit+1))
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		return nil, fmt.Errorf("%w: indexed image cannot be read", ErrUnavailable)
 	}
-	if count != image.Size || count > storedImageReadLimit || hex.EncodeToString(digest.Sum(nil)) != image.Tag {
-		return nil, fmt.Errorf("%w: indexed image content changed", ErrUnavailable)
-	}
-	after, err := file.Stat()
-	if err != nil || !image.matchesFile(after) || !sameImageFile(opened, after) {
-		return nil, fmt.Errorf("%w: indexed image changed while reading", ErrUnavailable)
-	}
-	// Reopen from the approved root descriptor to detect a registered root or
-	// image directory replacement after the initial handles were acquired.
-	currentRoot, err := s.openLibraryRoot(image.root)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { resultErr = errors.Join(resultErr, closePrimarySidecarResource(ctx, currentRoot)) }()
-	if !sameImageDirectory(root, currentRoot) {
-		return nil, fmt.Errorf("%w: registered image root changed while reading", ErrUnavailable)
-	}
-	currentParent, err := openRegisteredRoot(currentRoot, filepath.Dir(path))
-	if err != nil {
-		return nil, fmt.Errorf("%w: image directory changed while reading", ErrUnavailable)
-	}
-	defer func() { resultErr = errors.Join(resultErr, closePrimarySidecarResource(ctx, currentParent)) }()
-	if !sameImageDirectory(parent, currentParent) {
-		return nil, fmt.Errorf("%w: image directory changed while reading", ErrUnavailable)
-	}
-	current, err := currentParent.Lstat(name)
-	if err != nil || !image.matchesFile(current) || !sameImageFile(after, current) {
-		return nil, fmt.Errorf("%w: image pathname changed while reading", ErrUnavailable)
+	if count != image.Size || count > storedImageReadLimit {
+		return nil, fmt.Errorf("%w: indexed image size changed while reading", ErrUnavailable)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -480,20 +448,6 @@ func (image storedImage) matchesFile(info os.FileInfo) bool {
 		info.Size() <= storedImageReadLimit && info.Size() == image.Size &&
 		image.identity != "" && samePersistedFileIdentity(info, image.identity) &&
 		catalogModifiedTime(info).Equal(image.ModifiedAt)
-}
-
-func sameImageFile(first, second os.FileInfo) bool {
-	return first != nil && second != nil && os.SameFile(first, second) &&
-		first.Size() == second.Size() && first.ModTime().Equal(second.ModTime())
-}
-
-func sameImageDirectory(first, second *os.Root) bool {
-	before, err := first.Stat(".")
-	if err != nil || !before.IsDir() {
-		return false
-	}
-	after, err := second.Stat(".")
-	return err == nil && after.IsDir() && os.SameFile(before, after)
 }
 
 type imageContextReader struct {

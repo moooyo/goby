@@ -183,14 +183,6 @@ func (s *Store) openSidecarImageContent(ctx context.Context, readSnapshot func(c
 			if err := s.checkSidecarRootHint(work, hint); err != nil {
 				return err
 			}
-			current, err := readSnapshot(work)
-			if err != nil {
-				return err
-			}
-			if current.root != stored.root {
-				return fmt.Errorf("%w: %w: artwork root changed while queued", ErrUnavailable, ErrSourceChanged)
-			}
-			stored = current
 			data, err = s.readStoredImageBytes(work, stored)
 			return err
 		})

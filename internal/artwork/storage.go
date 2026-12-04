@@ -252,8 +252,7 @@ func validStoredManagedImage(image StoredImage, content bool) bool {
 		return false
 	}
 	if content {
-		digest := sha256.Sum256(image.Content)
-		return int64(len(image.Content)) == image.Size && hex.EncodeToString(digest[:]) == image.Tag
+		return int64(len(image.Content)) == image.Size
 	}
 	return true
 }

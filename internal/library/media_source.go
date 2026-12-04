@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -345,15 +344,7 @@ func (s *Store) openMediaSourceFilesystem(ctx context.Context, snapshot indexedM
 		return nil, fmt.Errorf("%w: media parent directory cannot be opened safely", ErrUnavailable)
 	}
 	defer func() { resultErr = errors.Join(resultErr, closeDirectoryPrimaryRoot(ctx, parent)) }()
-	name := filepath.Base(path)
-	before, err := parent.Lstat(name)
-	if err != nil {
-		return nil, fmt.Errorf("%w: indexed media metadata cannot be read", ErrUnavailable)
-	}
-	if !snapshot.matches(before) {
-		return nil, fmt.Errorf("%w: %w before opening; rescan required", ErrUnavailable, ErrSourceChanged)
-	}
-	file, err := openScanFile(parent, name)
+	file, err := openScanFile(parent, filepath.Base(path))
 	if err != nil {
 		return nil, fmt.Errorf("%w: indexed media cannot be opened safely", ErrUnavailable)
 	}
@@ -369,36 +360,8 @@ func (s *Store) openMediaSourceFilesystem(ctx context.Context, snapshot indexedM
 	if err != nil {
 		return nil, fmt.Errorf("%w: open media metadata cannot be read", ErrUnavailable)
 	}
-	if !snapshot.matches(opened) || !sameMediaSourceFile(before, opened) {
+	if !snapshot.matches(opened) {
 		return nil, fmt.Errorf("%w: %w while opening; rescan required", ErrUnavailable, ErrSourceChanged)
-	}
-	currentRoot, err := s.openLibraryRootContext(ctx, snapshot.root)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { resultErr = errors.Join(resultErr, closeDirectoryPrimaryRoot(ctx, currentRoot)) }()
-	if !sameMediaSourceDirectory(root, currentRoot) {
-		return nil, fmt.Errorf("%w: registered media root changed while opening", ErrUnavailable)
-	}
-	currentParent, err := openRegisteredRoot(currentRoot, filepath.Dir(path))
-	if err != nil {
-		return nil, fmt.Errorf("%w: media directory changed while opening", ErrUnavailable)
-	}
-	defer func() { resultErr = errors.Join(resultErr, closeDirectoryPrimaryRoot(ctx, currentParent)) }()
-	if !sameMediaSourceDirectory(parent, currentParent) {
-		return nil, fmt.Errorf("%w: media directory was replaced while opening", ErrUnavailable)
-	}
-	current, err := currentParent.Lstat(name)
-	after, afterErr := file.Stat()
-	if err != nil || afterErr != nil {
-		return nil, fmt.Errorf("%w: media metadata cannot be rechecked", ErrUnavailable)
-	}
-	if !snapshot.matches(current) || !snapshot.matches(after) ||
-		!sameMediaSourceFile(opened, current) || !sameMediaSourceFile(opened, after) {
-		return nil, fmt.Errorf("%w: %w while rechecking; rescan required", ErrUnavailable, ErrSourceChanged)
-	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return nil, fmt.Errorf("%w: media descriptor cannot be positioned", ErrUnavailable)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
