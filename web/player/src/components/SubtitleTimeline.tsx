@@ -6,8 +6,10 @@ import type { MediaStream } from '../types';
 
 export function useSubtitleTimelines(itemId: string, sourceId: string | undefined, duration: number | undefined, streams: MediaStream[], active: boolean): ReadonlyMap<number, string> {
   const { session } = useApp();
-  const streamKey = JSON.stringify(streams.map(stream => [stream.Index, stream.Codec, stream.IsExternal, stream.IsTextSubtitleStream, stream.DeliveryUrl]));
-  const scope = JSON.stringify([session.serverUrl, session.ServerId, session.User.Id, session.AccessToken, itemId, sourceId, duration, streamKey]);
+  const scope = JSON.stringify([
+    session.serverUrl, session.ServerId, session.User.Id, session.AccessToken, itemId, sourceId, duration,
+    streams.map(stream => [stream.Index, stream.Codec, stream.IsExternal, stream.IsTextSubtitleStream, stream.DeliveryUrl]),
+  ]);
   const [state, setState] = useState<{ scope: string; paths: ReadonlyMap<number, string> }>({ scope: '', paths: new Map() });
   useEffect(() => {
     setState({ scope, paths: new Map() });

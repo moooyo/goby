@@ -220,12 +220,18 @@ func analysisStrictJSON(raw []byte, output any) error {
 }
 
 func analysisAdmissionFingerprint(profile AnalysisProfile, execution AnalysisExecutionProfile, revision, epoch int64) string {
+	profileRaw, _ := json.Marshal(profile)
+	executionRaw, _ := json.Marshal(execution)
+	return analysisAdmissionFingerprintFromRaw(profileRaw, executionRaw, revision, epoch)
+}
+
+func analysisAdmissionFingerprintFromRaw(profileRaw, executionRaw json.RawMessage, revision, epoch int64) string {
 	raw, _ := json.Marshal(struct {
 		Version         int
 		Revision, Epoch int64
-		Profile         AnalysisProfile
-		Execution       AnalysisExecutionProfile
-	}{AnalysisExecutionProfileVersion, revision, epoch, profile, execution})
+		Profile         json.RawMessage
+		Execution       json.RawMessage
+	}{AnalysisExecutionProfileVersion, revision, epoch, profileRaw, executionRaw})
 	digest := sha256.Sum256(raw)
 	return hex.EncodeToString(digest[:])
 }
@@ -343,9 +349,9 @@ func PrepareAnalysis(tx OwnedTx, taskKey string, selection AnalysisSelection, ex
 		return AnalysisAdmissionBinding{}, err
 	}
 	execution.PreviewWidths = append([]int(nil), execution.PreviewWidths...)
-	fingerprint := analysisAdmissionFingerprint(configuration.Profile, execution, revision, epoch)
 	profileRaw, _ := json.Marshal(configuration.Profile)
 	executionRaw, _ := json.Marshal(execution)
+	fingerprint := analysisAdmissionFingerprintFromRaw(profileRaw, executionRaw, revision, epoch)
 	binding := AnalysisAdmissionBinding{ConfigurationFingerprint: fingerprint}
 	binding.Bind = func(target OwnedTx, runID string) error {
 		if target != tx || !analysisOpaque(runID, 128) {

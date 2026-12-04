@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { adminApi } from './api';
 import type { ActivityEntry, TaskRun } from './api';
 
@@ -11,12 +11,14 @@ export interface TaskInitiatorIssue { reason: 'request' | 'timeout' | 'limit' | 
 interface InitiatorResult { byRun: Map<string, TaskInitiator>; issues: TaskInitiatorIssue[] }
 interface InitiatorSnapshot extends InitiatorResult { owner: string; refresh: number; checked: Set<string>; loading: boolean }
 
-function actorIdentity(actor: TaskInitiator) { return JSON.stringify([actor.Kind, actor.Id, actor.Name]); }
+function sameActor(a: TaskInitiator, b: TaskInitiator): boolean {
+  return a.Kind === b.Kind && a.Id === b.Id && a.Name === b.Name;
+}
 
 async function loadInitiators(targets: Set<string>, signal: AbortSignal): Promise<InitiatorResult> {
   const byRun = new Map<string, TaskInitiator>();
   const conflicts = new Set<string>();
-  const seen = new Map<string, { signature: string; runId: string }>();
+  const seen = new Map<string, { action: string; resourceKind: string; runId: string; actor: TaskInitiator }>();
   const issues: TaskInitiatorIssue[] = [];
   const minimum = Date.now() - activityWindowMilliseconds;
   const minDate = new Date(minimum).toISOString();
@@ -33,14 +35,14 @@ async function loadInitiators(targets: Set<string>, signal: AbortSignal): Promis
         const date = Date.parse(entry.Date);
         if (date > previousDate) mark('changed');
         previousDate = date;
-        const signature = JSON.stringify([entry.Action, entry.Resource.Kind, entry.Resource.Id, actorIdentity(entry.Actor)]);
         const priorEvent = seen.get(entry.Id);
         if (priorEvent !== undefined) {
           mark('changed');
-          if (priorEvent.signature === signature) continue;
+          if (priorEvent.action === entry.Action && priorEvent.resourceKind === entry.Resource.Kind &&
+            priorEvent.runId === entry.Resource.Id && sameActor(priorEvent.actor, entry.Actor)) continue;
           for (const id of [priorEvent.runId, entry.Resource.Id]) if (targets.has(id)) { conflicts.add(id); byRun.delete(id); mark('conflict'); }
         }
-        seen.set(entry.Id, { signature, runId: entry.Resource.Id });
+        seen.set(entry.Id, { action: entry.Action, resourceKind: entry.Resource.Kind, runId: entry.Resource.Id, actor: entry.Actor });
         if (entry.Action !== 'task.admitted' || entry.Resource.Kind !== 'task_run' || date < minimum) { mark('mismatch'); continue; }
         const actor = entry.Actor;
         const validActor = actor.Kind === 'system' ? actor.Id === null && actor.Name === null
@@ -48,7 +50,7 @@ async function loadInitiators(targets: Set<string>, signal: AbortSignal): Promis
         if (!validActor) { mark('mismatch'); continue; }
         if (!targets.has(entry.Resource.Id) || conflicts.has(entry.Resource.Id)) continue;
         const previous = byRun.get(entry.Resource.Id);
-        if (previous && actorIdentity(previous) !== actorIdentity(actor)) {
+        if (previous && !sameActor(previous, actor)) {
           conflicts.add(entry.Resource.Id); byRun.delete(entry.Resource.Id); mark('conflict');
         } else byRun.set(entry.Resource.Id, actor);
       }
@@ -63,8 +65,13 @@ async function loadInitiators(targets: Set<string>, signal: AbortSignal): Promis
 export function useTaskInitiators(owner: string, runs: TaskRun[], ready: boolean) {
   const [refresh, setRefresh] = useState(0);
   const reload = useCallback(() => setRefresh((value) => value + 1), []);
-  const fingerprint = JSON.stringify([...new Set(runs.map((run) => run.Id))].sort());
-  const ids = useMemo(() => JSON.parse(fingerprint) as string[], [fingerprint]);
+  const sortedIds = [...new Set(runs.map((run) => run.Id))].sort();
+  const fingerprint = sortedIds.join('\x00');
+  const idsRef = useRef<{ fingerprint: string; ids: string[] }>({ fingerprint: '\x01', ids: [] });
+  if (idsRef.current.fingerprint !== fingerprint) {
+    idsRef.current = { fingerprint, ids: sortedIds };
+  }
+  const ids = idsRef.current.ids;
   const initial: InitiatorSnapshot = { owner, refresh: -1, checked: new Set(), byRun: new Map(), issues: [], loading: false };
   const cache = useRef<InitiatorSnapshot>(initial);
   const [snapshot, setSnapshot] = useState(initial);

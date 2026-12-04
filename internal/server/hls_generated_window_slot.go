@@ -782,12 +782,9 @@ func (h *hlsRuntime) commitGeneratedWindowRedirect(ctx context.Context, session 
 	}
 	variant, initialization := -1, false
 	if root.plan.HLS.SegmentType == "fmp4" {
-		resource, found := root.artifacts.resourceForExactName(root.producer.id, root.plan, binding.artifactName)
-		if found {
-			artifact, valid := root.artifacts.selectResource(root.producer.id, root.plan, resource)
-			if valid && artifact.identity == binding.artifactIdentity {
-				variant, initialization = resource.variant, resource.initialization
-			}
+		resource, artifact, found := root.artifacts.selectExactName(root.producer.id, root.plan, binding.artifactName)
+		if found && artifact.identity == binding.artifactIdentity {
+			variant, initialization = resource.variant, resource.initialization
 		}
 	} else {
 		for index := 0; index < max(1, root.plan.HLS.RenditionCount); index++ {

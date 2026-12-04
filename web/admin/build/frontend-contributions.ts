@@ -53,6 +53,7 @@ export function frontendContributions(): Plugin {
   const files = new Map<string, FilePin>();
   const packages = new Map<string, PackagePin | null>();
   const parsed = new Map<string, ParsedModule>();
+  const packageManifests = new Map<string, { present: boolean; name?: string; version?: string }>();
   let tools: Record<string, PackagePin> = {};
 
   function rememberWithBytes(path: string): { pin: FilePin; bytes: Buffer | null } {
@@ -82,12 +83,25 @@ export function frontendContributions(): Plugin {
       const candidate = join(directory, 'package.json');
       if (existsSync(candidate)) {
         const { pin: manifest, bytes: loaded } = rememberWithBytes(candidate);
-        const bytes = loaded ?? readFileSync(manifest.realPath);
-        const metadata: unknown = JSON.parse(bytes.toString('utf8'));
-        if (metadata && typeof metadata === 'object' && ('name' in metadata || 'version' in metadata)) {
-          if ('name' in metadata && 'version' in metadata && typeof metadata.name === 'string' && metadata.name.length > 0
-            && typeof metadata.version === 'string' && metadata.version.length > 0) {
-            result = { name: metadata.name, version: metadata.version, manifest };
+        let parsedManifest = packageManifests.get(manifest.realPath);
+        if (!parsedManifest) {
+          const bytes = loaded ?? readFileSync(manifest.realPath);
+          const metadata: unknown = JSON.parse(bytes.toString('utf8'));
+          if (metadata && typeof metadata === 'object' && ('name' in metadata || 'version' in metadata)) {
+            if ('name' in metadata && 'version' in metadata && typeof metadata.name === 'string' && metadata.name.length > 0
+              && typeof metadata.version === 'string' && metadata.version.length > 0) {
+              parsedManifest = { present: true, name: metadata.name, version: metadata.version };
+            } else {
+              parsedManifest = { present: true };
+            }
+          } else {
+            parsedManifest = { present: false };
+          }
+          packageManifests.set(manifest.realPath, parsedManifest);
+        }
+        if (parsedManifest.present) {
+          if (parsedManifest.name && parsedManifest.version) {
+            result = { name: parsedManifest.name, version: parsedManifest.version, manifest };
           }
           // An incomplete package identity must not inherit an enclosing package's version.
           break;
@@ -123,6 +137,7 @@ export function frontendContributions(): Plugin {
     buildStart() {
       files.clear();
       packages.clear();
+      packageManifests.clear();
       parsed.clear();
       inputBytes = 0;
       written = false;
@@ -134,7 +149,7 @@ export function frontendContributions(): Plugin {
       need(directoryStat.isDirectory(), 'the report parent must be a directory');
       reportDirectoryIdentity = { dev: directoryStat.dev, ino: directoryStat.ino };
       if (existsSync(reportPath)) {
-        need(lstatSync(reportPath).isFile() && !lstatSync(reportPath).isSymbolicLink(), 'the old report must be a regular file');
+        need(lstatSync(reportPath).isFile(), 'the old report must be a regular file');
         unlinkSync(reportPath);
       }
       for (const path of [join(config.root, 'package.json'), join(config.root, 'package-lock.json'),

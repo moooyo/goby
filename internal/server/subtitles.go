@@ -31,23 +31,28 @@ func (s *Server) registerSubtitleRoutes(mux *http.ServeMux) {
 }
 
 func readSubtitleOptions(r *http.Request) (int, subtitle.Options, error) {
+	index, options, _, err := readSubtitleOptionsWithValues(r)
+	return index, options, err
+}
+
+func readSubtitleOptionsWithValues(r *http.Request) (int, subtitle.Options, map[string]string, error) {
 	options := subtitle.Options{PreserveSource: true}
 	name := strings.ToLower(r.PathValue("SubtitleFileName"))
 	if !strings.HasPrefix(name, "stream.") {
-		return 0, options, subtitle.ErrUnsupportedFormat
+		return 0, options, nil, subtitle.ErrUnsupportedFormat
 	}
 	format, err := subtitle.NormalizeFormat(strings.TrimPrefix(name, "stream."))
 	if err != nil {
-		return 0, options, subtitle.ErrUnsupportedFormat
+		return 0, options, nil, subtitle.ErrUnsupportedFormat
 	}
 	options.Format = format
 	index, err := strconv.ParseInt(r.PathValue("Index"), 10, 32)
 	if err != nil || index < 0 {
-		return 0, options, subtitle.ErrInvalidRange
+		return 0, options, nil, subtitle.ErrInvalidRange
 	}
 	values, err := streamValues(r)
 	if err != nil {
-		return 0, options, subtitle.ErrInvalidRange
+		return 0, options, nil, subtitle.ErrInvalidRange
 	}
 	parseTicks := func(raw string) (int64, error) {
 		ticks, err := strconv.ParseInt(raw, 10, 64)
@@ -60,13 +65,13 @@ func readSubtitleOptions(r *http.Request) (int, subtitle.Options, error) {
 	if pathStart != "" {
 		options.StartTicks, err = parseTicks(pathStart)
 		if err != nil {
-			return 0, options, err
+			return 0, options, nil, err
 		}
 	}
 	if raw, supplied := values["startpositionticks"]; supplied {
 		value, err := parseTicks(raw)
 		if err != nil {
-			return 0, options, subtitle.ErrInvalidRange
+			return 0, options, nil, subtitle.ErrInvalidRange
 		}
 		// The reference applies an explicit query value after the path value.
 		options.StartTicks = value
@@ -74,32 +79,37 @@ func readSubtitleOptions(r *http.Request) (int, subtitle.Options, error) {
 	if raw, supplied := values["endpositionticks"]; supplied {
 		value, err := parseTicks(raw)
 		if err != nil {
-			return 0, options, err
+			return 0, options, nil, err
 		}
 		options.EndTicks = &value
 	}
 	if raw, supplied := values["copytimestamps"]; supplied {
 		value, err := strconv.ParseBool(raw)
 		if err != nil {
-			return 0, options, subtitle.ErrInvalidRange
+			return 0, options, nil, subtitle.ErrInvalidRange
 		}
 		options.CopyTimestamps = value
 	}
 	if raw, supplied := values["subtitleoffsetticks"]; supplied {
 		value, err := strconv.ParseInt(raw, 10, 64)
 		if err != nil || value < -subtitle.MaxOffsetTicks || value > subtitle.MaxOffsetTicks {
-			return 0, options, subtitle.ErrInvalidRange
+			return 0, options, nil, subtitle.ErrInvalidRange
 		}
 		options.OffsetTicks = value
 	}
-	return int(index), options, nil
+	return int(index), options, values, nil
 }
 
 // Every subtitle response (including a cache hit) starts with a fresh source
 // open. A bound HLS track keeps the extraction policy captured by its plan.
 func (s *Server) readSubtitleContentFor(ctx context.Context, principal identity.Principal, itemID, sourceID string, index int, format subtitle.Format, session *hlsSession, startExtraction bool, wait time.Duration, timing *subtitleRequestTiming) (library.SubtitleContent, error) {
+	content, _, _, err := s.readSubtitleContentWithParsedFor(ctx, principal, itemID, sourceID, index, format, session, startExtraction, wait, timing)
+	return content, err
+}
+
+func (s *Server) readSubtitleContentWithParsedFor(ctx context.Context, principal identity.Principal, itemID, sourceID string, index int, format subtitle.Format, session *hlsSession, startExtraction bool, wait time.Duration, timing *subtitleRequestTiming) (library.SubtitleContent, *subtitle.Document, string, error) {
 	if index < 0 || sourceID == "" {
-		return library.SubtitleContent{}, library.ErrInvalidInput
+		return library.SubtitleContent{}, nil, "", library.ErrInvalidInput
 	}
 	if timing != nil {
 		timing.source.begin()
@@ -109,29 +119,34 @@ func (s *Server) readSubtitleContentFor(ctx context.Context, principal identity.
 	file, source, err := s.library.RevalidateMediaSourceFor(ctx, subject, itemID, sourceID, false)
 	if err != nil {
 		s.logPlaybackFailure(ctx, "subtitle_input", err)
-		return library.SubtitleContent{}, err
+		return library.SubtitleContent{}, nil, "", err
 	}
 	stream, found := embeddedSubtitleStream(source, index)
 	if !found {
 		if session != nil && session.allowsExternalHLSText(index) {
-			return library.SubtitleContent{}, errors.Join(library.ErrNotFound, file.Close())
+			return library.SubtitleContent{}, nil, "", errors.Join(library.ErrNotFound, file.Close())
 		}
 		if err := file.Close(); err != nil {
-			return library.SubtitleContent{}, err
+			return library.SubtitleContent{}, nil, "", err
 		}
 		content, err := s.library.ReadSubtitleFor(ctx, subject, itemID, sourceID, index)
 		if err != nil {
 			s.logPlaybackFailure(ctx, "subtitle_input", err)
+			return library.SubtitleContent{}, nil, "", err
 		}
-		return content, err
+		verifiedDigest := ""
+		if content.Info.Owned {
+			verifiedDigest = content.Info.Tag
+		}
+		return content, nil, verifiedDigest, nil
 	}
 	if stream.CodecType != "subtitle" {
 		_ = file.Close()
-		return library.SubtitleContent{}, library.ErrNotFound
+		return library.SubtitleContent{}, nil, "", library.ErrNotFound
 	}
 	if session != nil && (session.ctx.Err() != nil || session.key.stamp != source.ETag) {
 		_ = file.Close()
-		return library.SubtitleContent{}, library.ErrSourceChanged
+		return library.SubtitleContent{}, nil, "", library.ErrSourceChanged
 	}
 	if timing != nil {
 		timing.embedded = true
@@ -139,20 +154,22 @@ func (s *Server) readSubtitleContentFor(ctx context.Context, principal identity.
 	native := media.SubtitleExtractFormat(stream.Codec)
 	if native == "" || session == nil && !s.settingsForContext(ctx).Transcoding.EnableSubtitleExtraction {
 		_ = file.Close()
-		return library.SubtitleContent{}, subtitle.ErrUnsupportedFormat
+		return library.SubtitleContent{}, nil, "", subtitle.ErrUnsupportedFormat
 	}
 	// Always extract and cache embedded text tracks in their canonical native
 	// representation so one pass serves every sibling track and output format.
 	command := s.cfg.FFmpegPath
 	toolPath, tool := subtitleExtractionTool(command)
 	var data []byte
+	var parsed *subtitle.Document
+	var verifiedDigest string
 	if tool != nil {
 		if err := file.Close(); err != nil {
-			return library.SubtitleContent{}, err
+			return library.SubtitleContent{}, nil, "", err
 		}
 		version := source.ReadVersion()
 		if version == (library.MediaSourceReadVersion{}) {
-			return library.SubtitleContent{}, library.ErrUnavailable
+			return library.SubtitleContent{}, nil, "", library.ErrUnavailable
 		}
 		requestID, _ := ctx.Value(requestIDKey).(string)
 		key := subtitleExtractionKey{item: itemID, source: sourceID, version: version, index: index, codec: stream.Codec, format: native, tool: toolPath}
@@ -168,7 +185,7 @@ func (s *Server) readSubtitleContentFor(ctx context.Context, principal identity.
 			timing.cache.begin()
 		}
 		var observation subtitleCacheObservation
-		data, observation, err = s.subtitleExtractions.readBundle(ctx, key, tool, "", wait, load)
+		data, parsed, verifiedDigest, observation, err = s.subtitleExtractions.readBundleWithParsed(ctx, key, tool, "", wait, load)
 		if timing != nil {
 			timing.cache.endNow()
 			timing.noteCache(observation, err)
@@ -203,11 +220,11 @@ func (s *Server) readSubtitleContentFor(ctx context.Context, principal identity.
 		timing.noteCache(subtitleCacheObservation{lookup: "inline"}, err)
 	}
 	if err != nil {
-		return library.SubtitleContent{}, err
+		return library.SubtitleContent{}, nil, "", err
 	}
 	return library.SubtitleContent{Data: data, Info: library.Subtitle{Index: index, Codec: native,
 		Language: stream.Language, Title: stream.Title, IsDefault: stream.IsDefault, IsForced: stream.IsForced,
-		Size: int64(len(data)), ModifiedAt: source.ModifiedAt}, ModifiedAt: source.ModifiedAt}, nil
+		Size: int64(len(data)), ModifiedAt: source.ModifiedAt}, ModifiedAt: source.ModifiedAt}, parsed, verifiedDigest, nil
 }
 
 // Keep aliases with unwitnessed invocation dependencies out of the shared cache.
@@ -249,23 +266,29 @@ func (s *Server) validatePlaybackExternalSubtitle(ctx context.Context, principal
 	return err
 }
 
+func validLowerSHA256Hex(value string) bool {
+	if len(value) != sha256.Size*2 {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) subtitleStream(w http.ResponseWriter, r *http.Request) {
-	index, options, err := readSubtitleOptions(r)
+	index, options, values, err := readSubtitleOptionsWithValues(r)
 	if err != nil {
 		s.subtitleError(w, r, err)
 		return
 	}
-	values, err := streamValues(r)
-	if err != nil {
+	ownedTag, ownedRequested := values["gobysubtitletag"]
+	if ownedRequested && !validLowerSHA256Hex(ownedTag) {
 		s.subtitleError(w, r, subtitle.ErrInvalidRange)
 		return
-	}
-	ownedTag, ownedRequested := values["gobysubtitletag"]
-	if ownedRequested {
-		if digest, err := hex.DecodeString(ownedTag); err != nil || len(digest) != sha256.Size || strings.ToLower(ownedTag) != ownedTag {
-			s.subtitleError(w, r, subtitle.ErrInvalidRange)
-			return
-		}
 	}
 	select {
 	case s.subtitleSlots <- struct{}{}:
@@ -304,15 +327,19 @@ func (s *Server) subtitleStream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var content library.SubtitleContent
+	var parsed *subtitle.Document
+	var verifiedDigest string
 	if ownedRequested {
 		// A replaced source may introduce an embedded stream at an old external
 		// index. An issued owned-track URL must never select that new stream.
 		content, err = s.library.ReadSubtitleFor(ctx, librarySubject(principal, principal.User.ID), r.PathValue("Id"), r.PathValue("MediaSourceId"), index)
 		if err == nil && (!content.Info.Owned || content.Info.Tag != ownedTag) {
 			err = library.ErrNotFound
+		} else if err == nil {
+			verifiedDigest = content.Info.Tag
 		}
 	} else {
-		content, err = s.readSubtitleContentFor(ctx, principal, r.PathValue("Id"), r.PathValue("MediaSourceId"), index, options.Format, textSession, r.Method == http.MethodGet, subtitleExtractionFastWait, timing)
+		content, parsed, verifiedDigest, err = s.readSubtitleContentWithParsedFor(ctx, principal, r.PathValue("Id"), r.PathValue("MediaSourceId"), index, options.Format, textSession, r.Method == http.MethodGet, subtitleExtractionFastWait, timing)
 	}
 	if err != nil {
 		if textSession != nil && (textSession.ctx.Err() != nil || errors.Is(err, library.ErrSourceChanged)) {
@@ -327,7 +354,12 @@ func (s *Server) subtitleStream(w http.ResponseWriter, r *http.Request) {
 	if timing != nil {
 		timing.parse.begin()
 	}
-	document, err := subtitle.Parse(content.Data, subtitle.Format(content.Info.Codec))
+	var document subtitle.Document
+	if parsed != nil {
+		document = *parsed
+	} else {
+		document, err = subtitle.Parse(content.Data, subtitle.Format(content.Info.Codec))
+	}
 	if timing != nil {
 		timing.parse.endNow()
 	}
@@ -374,8 +406,12 @@ func (s *Server) subtitleStream(w http.ResponseWriter, r *http.Request) {
 		panic(http.ErrAbortHandler)
 	}
 	defer writer.finish()
-	digest := sha256.Sum256(result.Data)
-	w.Header().Set("ETag", strconv.Quote(hex.EncodeToString(digest[:])))
+	etagDigest := verifiedDigest
+	if etagDigest == "" || !bytes.Equal(result.Data, content.Data) {
+		digest := sha256.Sum256(result.Data)
+		etagDigest = hex.EncodeToString(digest[:])
+	}
+	w.Header().Set("ETag", strconv.Quote(etagDigest))
 	w.Header().Set("Content-Type", result.ContentType)
 	w.Header().Set("Cache-Control", "private, no-cache, no-transform")
 	w.Header().Set("Access-Control-Expose-Headers", "Accept-Ranges, Content-Length, Content-Range, ETag, Last-Modified")

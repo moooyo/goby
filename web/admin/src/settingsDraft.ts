@@ -160,8 +160,20 @@ export function parseSettingsDraft(draft: SettingsDraft): {
   return { input: Object.keys(errors).length ? undefined : input, errors };
 }
 
-export function settingsDraftKey(draft: SettingsDraft): string {
-  const { input, errors } = parseDraft(draft);
+export function parseSettingsDraftWithKey(draft: SettingsDraft): {
+  input: SettingsDraftInput | undefined;
+  errors: SettingsDraftErrors;
+  key: string;
+} {
+  const parsed = parseDraft(draft);
+  return {
+    input: Object.keys(parsed.errors).length ? undefined : parsed.input,
+    errors: parsed.errors,
+    key: settingsDraftKeyFromParsed(draft, parsed),
+  };
+}
+
+function settingsDraftKeyFromParsed(draft: SettingsDraft, { input, errors }: { input: SettingsDraftInput; errors: SettingsDraftErrors }): string {
   const output = outputSettingsFields.map((field) => {
     if (!draft[field].override) return [field, false];
     // Invalid edits remain distinguishable while valid numeric spelling and
@@ -178,4 +190,8 @@ export function settingsDraftKey(draft: SettingsDraft): string {
     ['Runtime', draft.Runtime ? runtimeDraftKey(draft.Runtime) : undefined],
     ['Sorting', sortingDraftKey(draft.Sorting)],
   ]);
+}
+
+export function settingsDraftKey(draft: SettingsDraft): string {
+  return settingsDraftKeyFromParsed(draft, parseDraft(draft));
 }

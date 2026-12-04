@@ -36,15 +36,15 @@ function digest(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
-function fileRecordWithBytes(path) {
-  const stat = lstatSync(path);
-  need(stat.isFile(), `Expected a regular build input: ${path}`);
+function fileRecordWithBytes(path, stat = null) {
+  const info = stat ?? lstatSync(path);
+  need(info.isFile(), `Expected a regular build input: ${path}`);
   const bytes = readFileSync(path);
   return { bytes, record: { bytes: bytes.length, sha256: digest(bytes) } };
 }
 
-function fileRecord(path) {
-  return fileRecordWithBytes(path).record;
+function fileRecord(path, stat = null) {
+  return fileRecordWithBytes(path, stat).record;
 }
 
 function viteEntryReferences(entries, indexBytes) {
@@ -121,7 +121,7 @@ function assetInventory() {
         visit(path);
       } else {
         const rel = relative(bundle, path).split(sep).join('/');
-        const loaded = fileRecordWithBytes(path);
+        const loaded = fileRecordWithBytes(path, value);
         if (rel === 'index.html') indexBytes = loaded.bytes;
         entries.push({ name: rel, ...loaded.record });
       }
@@ -145,7 +145,7 @@ function sourceInventory() {
       if (value.isDirectory()) {
         visit(path);
       } else {
-        entries.push({ name: relative(repository, path).split(sep).join('/'), ...fileRecord(path) });
+        entries.push({ name: relative(repository, path).split(sep).join('/'), ...fileRecord(path, value) });
       }
     }
   }
@@ -321,7 +321,7 @@ function systemdPackage(output, buildManifest, deploymentInputs, assertBuildInpu
   const archivePath = join(output, archiveName);
   writeFileSync(archivePath, compressed, { flag: 'wx', mode: 0o644 });
   const savedArchive = packageFile(archivePath, packageLimit);
-  need(savedArchive.record.sha256 === digest(compressed), 'Written package archive changed.');
+  need(savedArchive.bytes.equals(compressed), 'Written package archive changed.');
   const expanded = gunzipSync(savedArchive.bytes, { maxOutputLength: packageLimit });
   need(expanded.equals(tar), 'Saved package archive failed complete readback.');
   need(JSON.stringify(readdirSync(top).sort()) === JSON.stringify(files.map(([name]) => name)), 'Package staging membership changed.');
@@ -346,8 +346,9 @@ function systemdPackage(output, buildManifest, deploymentInputs, assertBuildInpu
     boundary: 'Internal amd64 embedded systemd payload only; no install, upgrade, runtime or distribution acceptance.',
   };
   const name = 'package-manifest.json';
-  writeFileSync(join(output, name), `${JSON.stringify(packageManifest, null, 2)}\n`, { flag: 'wx' });
-  return { manifest: { name, ...fileRecord(join(output, name)) }, archive: packageManifest.archive };
+  const manifestBytes = Buffer.from(`${JSON.stringify(packageManifest, null, 2)}\n`, 'utf8');
+  writeFileSync(join(output, name), manifestBytes, { flag: 'wx' });
+  return { manifest: { name, bytes: manifestBytes.length, sha256: digest(manifestBytes) }, archive: packageManifest.archive };
 }
 
 function main() {

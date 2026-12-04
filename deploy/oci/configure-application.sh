@@ -38,8 +38,21 @@ for filter in blackframe blackdetect entropy signalstats silencedetect; do
   grep -Eq "[[:space:]]$filter[[:space:]]" "$evidence/ffmpeg-filters.txt"
 done
 fingerprint=/opt/goby-intro-fingerprint/bin/goby-intro-fingerprint
-sha256sum /usr/local/bin/goby "$GOBY_FFMPEG" "$GOBY_FFPROBE" /usr/bin/ffmpeg "$fingerprint" \
-  "$GOBY_PG_DUMP" "$GOBY_PG_RESTORE" > /usr/share/goby/runtime-executables.sha256
+awk -v goby=/usr/local/bin/goby -v ffmpeg="$GOBY_FFMPEG" -v ffprobe="$GOBY_FFPROBE" \
+  -v analysis=/usr/bin/ffmpeg -v fp="$fingerprint" -v pgdump="$GOBY_PG_DUMP" -v pgrestore="$GOBY_PG_RESTORE" '
+  BEGIN {
+    order[1] = goby; order[2] = ffmpeg; order[3] = ffprobe; order[4] = analysis;
+    order[5] = fp; order[6] = pgdump; order[7] = pgrestore;
+  }
+  { digest[$2] = $1 }
+  END {
+    for (i = 1; i <= 7; i++) {
+      path = order[i]
+      if (!(path in digest)) { exit 1 }
+      printf "%s  %s\n", digest[path], path
+    }
+  }
+' /usr/share/goby/application-expected-executables.sha256 > /usr/share/goby/runtime-executables.sha256
 fingerprint_sha256=$(awk -v target="$fingerprint" '$2 == target { print $1 }' /usr/share/goby/runtime-executables.sha256)
 analysis_sha256=$(awk '$2 == "/usr/bin/ffmpeg" { print $1 }' /usr/share/goby/runtime-executables.sha256)
 printf '{"enabled":true,"cacheDirectory":"/var/cache/goby/analysis","fingerprintPath":"%s","fingerprintSHA256":"%s","introFFmpegPath":"/usr/bin/ffmpeg","introFFmpegSHA256":"%s"}\n' \

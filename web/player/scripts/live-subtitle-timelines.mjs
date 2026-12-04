@@ -225,10 +225,11 @@ async function disk() {
   const owner = JSON.parse(await readFile(resolve(sidecar, '.owner.json'), 'utf8'));
   assert.equal(owner.Format, artifactFormat); assert.equal(owner.SourceName, basename(source));
   const manifestPath = resolve(sidecar, 'manifest.json');
-  const exists = await lstat(manifestPath).catch(error => { if (error.code === 'ENOENT') return undefined; throw error; });
+  const exists = await lstat(manifestPath, { bigint: true }).catch(error => { if (error.code === 'ENOENT') return undefined; throw error; });
   if (!exists) return null;
-  assert(exists.isFile() && !exists.isSymbolicLink());
-  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+  assert(exists.isFile());
+  const manifestBytes = await readFile(manifestPath);
+  const manifest = JSON.parse(manifestBytes.toString('utf8'));
   assert.equal(manifest.Format, artifactFormat); assert.equal(manifest.SourceName, basename(source));
   assert(/^gen-[a-f0-9]{32}\.gstl$/.test(manifest.Generation));
   const file = resolve(sidecar, manifest.Generation);
@@ -254,7 +255,7 @@ async function disk() {
   }
   assert.equal(offset, data.length);
   return { generation: manifest.Generation, sha256: manifest.SHA256, size: data.length, fileMtimeNs: String((await stat(file, { bigint: true })).mtimeNs),
-    manifestMtimeNs: String((await stat(manifestPath, { bigint: true })).mtimeNs), manifestSHA256: await digest(manifestPath), manifest };
+    manifestMtimeNs: String(exists.mtimeNs), manifestSHA256: createHash('sha256').update(manifestBytes).digest('hex'), manifest };
 }
 const unchanged = async previous => assert.deepEqual(await disk(), previous, 'Persistent subtitle data changed without explicit regeneration.');
 async function checkTracks(value) {

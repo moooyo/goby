@@ -57,13 +57,16 @@ function backupVerification(result: TaskBackupResult, t: (key: string, values?: 
   return t(result.Verified === true && result.State === 'ready' ? 'Archive verified' : result.Verified === false ? 'Archive not verified' : 'Backup verification not recorded');
 }
 
-export function taskBackupResultLabel(value: TaskBackupResult | undefined, t: (key: string, values?: TranslationValues) => string, locale: string): string {
-  const result = normalizeTaskBackupResult(value);
+function formatNormalizedBackupResultLabel(result: TaskBackupResult | undefined, sizeBytes: bigint | null | undefined, t: (key: string, values?: TranslationValues) => string, locale: string): string {
   if (!result) return t('Backup result unknown');
   if (result.Status !== 'available') return t(backupResultLabels[result.Status] ?? 'Backup result unknown');
-  const size = taskBackupBytes(capacityBytes(result.SizeBytes)!, locale);
+  const size = taskBackupBytes(sizeBytes ?? capacityBytes(result.SizeBytes)!, locale);
   const state = result.State && result.State !== 'ready' ? [t(archiveStateLabels[result.State] ?? 'Archive state unknown')] : [];
   return [size, ...state, backupVerification(result, t)].join(' · ');
+}
+
+export function taskBackupResultLabel(value: TaskBackupResult | undefined, t: (key: string, values?: TranslationValues) => string, locale: string): string {
+  return formatNormalizedBackupResultLabel(normalizeTaskBackupResult(value), undefined, t, locale);
 }
 
 function TaskBackupResultDetails({ result: value }: { result?: TaskBackupResult }) {
@@ -80,7 +83,7 @@ function TaskBackupResultDetails({ result: value }: { result?: TaskBackupResult 
   };
   return <Paper component="section" variant="outlined" aria-label={t('Backup result')} sx={{ p: 2.5, minWidth: 0 }}>
     <Typography variant="h4" component="h3">{t('Backup result')}</Typography>
-    <Typography variant="body2" data-backup-result={result?.Status ?? 'unknown'} sx={{ mt: 1, overflowWrap: 'anywhere' }}>{taskBackupResultLabel(result, t, locale)}</Typography>
+    <Typography variant="body2" data-backup-result={result?.Status ?? 'unknown'} sx={{ mt: 1, overflowWrap: 'anywhere' }}>{formatNormalizedBackupResultLabel(result, size, t, locale)}</Typography>
     {!recorded && <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>{t(explanations[result?.Status ?? ''] ?? 'The backup result for this run is unknown.')}</Typography>}
     {(recorded || result?.BackupId) && <Box component="dl" sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: 'repeat(2, minmax(0, 1fr))' }, m: 0, mt: 2, gap: 1.5 }}>
       {result?.BackupId && <Box sx={{ minWidth: 0 }}><Typography component="dt" variant="caption" color="text.secondary">{t('Backup id')}</Typography><Typography component="dd" variant="body2" className="mono" sx={{ m: 0, overflowWrap: 'anywhere' }}>{result.BackupId}</Typography></Box>}

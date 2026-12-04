@@ -400,11 +400,42 @@ func hlsGeneratedWindowBindingResource(binding hlsGeneratedWindowBinding, resour
 	if !valid {
 		return hlsGeneratedWindowBinding{}, false
 	}
+	return hlsGeneratedWindowBindingArtifact(binding, artifact)
+}
+
+func hlsGeneratedWindowBindingArtifact(binding hlsGeneratedWindowBinding, artifact hlsGeneratedWindowExactResource) (hlsGeneratedWindowBinding, bool) {
 	binding.artifactName, binding.artifactIdentity = artifact.name, artifact.identity
 	binding.redirectPin = nil
 	binding.redirectPins = [transcode.MaxHLSRenditions]*transcode.ReadHandle{}
 	binding.initializationPins = [transcode.MaxHLSRenditions]*transcode.ReadHandle{}
 	return binding, true
+}
+
+func hlsGeneratedWindowBindingCheckNativeFMP4(binding hlsGeneratedWindowBinding) bool {
+	if binding.plan.HLS.SegmentType != "fmp4" || binding.closure.NativeClockVersion != transcode.GeneratedWindowNativeClockV2 ||
+		binding.plan.HLS.Window.NativeClockVersion != transcode.GeneratedWindowNativeClockV2 ||
+		!transcode.GeneratedWindowFMP4NativeClockEligible(binding.plan) ||
+		binding.closure.StartTicks != binding.plan.StartTicks || binding.closure.EndTicks != binding.plan.HLS.Window.EndTicks ||
+		binding.closure.Number != planNumber(binding.plan) || binding.closure.RenditionCount != max(1, binding.plan.HLS.RenditionCount) ||
+		binding.nativeEmission.StartTicks != binding.plan.StartTicks || binding.nativeEmission.EndTicks != binding.plan.HLS.Window.EndTicks ||
+		binding.nativeEmission.RenditionCount != max(1, binding.plan.HLS.RenditionCount) {
+		return false
+	}
+	for index := 0; index < transcode.MaxHLSRenditions; index++ {
+		initSHA, mediaSHA := binding.nativeEmission.InitializationSHA256[index], binding.nativeEmission.SegmentSHA256[index]
+		if index >= binding.nativeEmission.RenditionCount {
+			if initSHA != ([32]byte{}) || mediaSHA != ([32]byte{}) || binding.nativeEmission.TrackIDs[index] != 0 ||
+				binding.nativeEmission.MediaTimeScales[index] != 0 || binding.closure.Output[index] != (transcode.GeneratedSegmentBounds{}) ||
+				binding.closure.Input[index] != (transcode.GeneratedInputEvidence{}) {
+				return false
+			}
+		} else if binding.nativeEmission.TrackIDs[index] != 1 || binding.nativeEmission.MediaTimeScales[index] <= 0 ||
+			initSHA == ([32]byte{}) || mediaSHA == ([32]byte{}) || binding.closure.Output[index].InitializationSHA256 != initSHA ||
+			binding.closure.Output[index].SegmentSHA256 != mediaSHA {
+			return false
+		}
+	}
+	return true
 }
 
 // generatedWindowBindingLocked requires session.mu. Only a retained complete
@@ -423,13 +454,13 @@ func (h *hlsRuntime) generatedWindowBindingLocked(session *hlsSession, id, name 
 			continue
 		}
 		if binding.plan.HLS.SegmentType == "fmp4" {
-			resource, found := binding.artifacts.resourceForExactName(id, binding.plan, name)
 			if name == "" {
-				resource, found = hlsGeneratedWindowResource{number: planNumber(binding.plan)}, true
-			}
-			if found {
-				if selected, valid := hlsGeneratedWindowBindingResource(binding, resource); valid {
+				if selected, valid := hlsGeneratedWindowBindingResource(binding, hlsGeneratedWindowResource{number: planNumber(binding.plan)}); valid {
 					return selected, true
+				}
+			} else if hlsGeneratedWindowBindingCheckNativeFMP4(binding) {
+				if _, artifact, found := binding.artifacts.selectExactName(id, binding.plan, name); found {
+					return hlsGeneratedWindowBindingArtifact(binding, artifact)
 				}
 			}
 			continue
