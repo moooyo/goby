@@ -85,6 +85,9 @@ test('movies catalog supports immersive backdrop, auto-load, pinyin A-Z jump and
   await expect(page.locator('.catalog-title')).toHaveClass(/is-sr/);
   await expect(page.locator('.catalog-more')).toHaveCount(0);
   await expect(page.locator('.poster-card')).toHaveCount(19);
+  await page.evaluate(() => window.scrollTo(0, 320));
+  await expect(page.locator('.top-scrim')).toHaveCSS('opacity', '0');
+  await page.evaluate(() => window.scrollTo(0, 0));
 
   // A-Z rail is visible; clicking an empty or enabled letter auto-switches to 名称 sort and shows bubble briefly
   const azRail = page.getByRole('navigation', { name: '按首字母跳转' });
