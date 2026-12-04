@@ -49,6 +49,29 @@ func analysisPreviewImageTag(metadata analysisPreviewMetadata, position int64) s
 	return "goby-preview-" + strconv.Itoa(metadata.Width) + "-" + analysisPreviewIdentity(metadata, "frame", analysisPreviewRequest{positionTicks: position})
 }
 
+// newAnalysisPreviewImageTagBuilder pre-encodes the invariant JSON prefix once
+// so ThumbnailSet responses produce identical SHA-256 tags without re-marshaling
+// the struct on every frame.
+func newAnalysisPreviewImageTagBuilder(metadata analysisPreviewMetadata) func(position int64) string {
+	base, _ := json.Marshal(struct {
+		Version, Item, Source, Revision, Content, Kind string
+		Width, MaxWidth, Quality                       int
+		Position                                       int64
+	}{"seek-preview-v1", metadata.ItemID, metadata.MediaSourceID, metadata.SourceRevision, metadata.BIFSHA256,
+		"frame", metadata.Width, 0, 0, 0})
+	// base ends with "0}" because Position is the final field with value 0.
+	jsonPrefix := base[:len(base)-2]
+	tagPrefix := "goby-preview-" + strconv.Itoa(metadata.Width) + "-"
+	buf := make([]byte, len(jsonPrefix), len(jsonPrefix)+24)
+	copy(buf, jsonPrefix)
+	return func(position int64) string {
+		encoded := strconv.AppendInt(buf[:len(jsonPrefix)], position, 10)
+		encoded = append(encoded, '}')
+		digest := sha256.Sum256(encoded)
+		return tagPrefix + hex.EncodeToString(digest[:])
+	}
+}
+
 func validateAnalysisPreviewMetadata(metadata analysisPreviewMetadata, request analysisPreviewRequest, itemID string) bool {
 	if metadata.ItemID != itemID || !analysisPreviewOpaque(metadata.ItemID, 256) || !analysisPreviewOpaque(metadata.MediaSourceID, 256) ||
 		!analysisPreviewOpaque(metadata.SourceRevision, 512) || request.sourceID != "" && request.sourceID != metadata.MediaSourceID {
@@ -155,6 +178,7 @@ func (s *Server) serveAnalysisPreview(w http.ResponseWriter, r *http.Request, pr
 	switch kind {
 	case "set":
 		dto := analysisThumbnailSetDTO{AspectRatio: float64(metadata.Width) / float64(metadata.Height), Thumbnails: make([]analysisThumbnailDTO, index.Len())}
+		imageTag := newAnalysisPreviewImageTagBuilder(metadata)
 		for number := range dto.Thumbnails {
 			entry, err := index.Entry(number)
 			if err != nil || entry.TimestampMillis > math.MaxInt64/10000 {
@@ -162,7 +186,7 @@ func (s *Server) serveAnalysisPreview(w http.ResponseWriter, r *http.Request, pr
 				return
 			}
 			position := int64(entry.TimestampMillis) * 10000
-			dto.Thumbnails[number] = analysisThumbnailDTO{PositionTicks: position, ImageTag: analysisPreviewImageTag(metadata, position)}
+			dto.Thumbnails[number] = analysisThumbnailDTO{PositionTicks: position, ImageTag: imageTag(position)}
 		}
 		body, err = json.Marshal(dto)
 		contentType = "application/json; charset=utf-8"

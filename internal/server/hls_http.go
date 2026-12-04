@@ -2,8 +2,6 @@ package server
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"net/http"
 	"net/url"
@@ -562,10 +560,9 @@ func (s *Server) hlsSegment(audioOnly bool) http.HandlerFunc {
 			s.writeHLSError(w, r, err, "hls_segment_stat", failure)
 			return
 		}
-		digest := sha256.Sum256([]byte(session.id + ":" + name + ":" + strconv.FormatInt(info.Size(), 10) + ":" + strconv.FormatInt(info.ModTime().UnixNano(), 10)))
 		w.Header().Set("Content-Type", "video/mp2t")
 		w.Header().Set("Cache-Control", "private, no-transform")
-		w.Header().Set("ETag", "\""+hex.EncodeToString(digest[:])+"\"")
+		w.Header().Set("ETag", `"hls-`+session.id+"-"+name+"-"+strconv.FormatInt(info.Size(), 10)+"-"+strconv.FormatInt(info.ModTime().UnixNano(), 10)+`"`)
 		w.Header().Set("Access-Control-Expose-Headers", "Accept-Ranges, Content-Length, Content-Range, ETag, Last-Modified")
 		// Keep the fixed content deadline while flushing under cancellation-aware
 		// write deadlines, including errors from a concurrently closed descriptor.

@@ -375,37 +375,40 @@ func (c *subtitleDiskCache) readTrackLocked(name, expectedKey string, index int,
 	if err != nil || !info.Mode().IsRegular() || info.Size() <= subtitleBundleHeaderLen || info.Size() > subtitleBundleMaxFileBytes {
 		return nil, false, true
 	}
-	raw, err := io.ReadAll(io.LimitReader(file, subtitleBundleMaxFileBytes+1))
-	if err != nil || int64(len(raw)) != info.Size() {
+	var header [subtitleBundleHeaderLen]byte
+	if n, err := file.ReadAt(header[:], 0); err != nil || n != len(header) || string(header[:8]) != subtitleBundleMagic {
 		return nil, false, true
 	}
-	if string(raw[:8]) != subtitleBundleMagic {
+	manifestLen := binary.BigEndian.Uint32(header[8:12])
+	payloadOffset := int64(subtitleBundleHeaderLen) + int64(manifestLen)
+	if manifestLen == 0 || int64(manifestLen) > subtitleBundleMaxManifestBytes || payloadOffset > info.Size() {
 		return nil, false, true
 	}
-	manifestLen := binary.BigEndian.Uint32(raw[8:12])
-	if manifestLen == 0 || int64(manifestLen) > subtitleBundleMaxManifestBytes || int64(subtitleBundleHeaderLen)+int64(manifestLen) > int64(len(raw)) {
+	manifestRaw := make([]byte, manifestLen)
+	if n, err := file.ReadAt(manifestRaw, subtitleBundleHeaderLen); err != nil || n != len(manifestRaw) {
 		return nil, false, true
 	}
 	var manifest subtitleBundleManifest
-	if err := json.Unmarshal(raw[subtitleBundleHeaderLen:subtitleBundleHeaderLen+manifestLen], &manifest); err != nil {
+	if err := json.Unmarshal(manifestRaw, &manifest); err != nil {
 		return nil, false, true
 	}
 	if manifest.Version != subtitleBundleVersion || manifest.Key != expectedKey || len(manifest.Tracks) == 0 {
 		return nil, false, true
 	}
-	payload := raw[subtitleBundleHeaderLen+manifestLen:]
+	payloadLen := info.Size() - payloadOffset
 	for _, tr := range manifest.Tracks {
-		if tr.Offset < 0 || tr.Length <= 0 || tr.Length > int64(media.MaxSubtitleExtractionBytes) || tr.Offset+tr.Length > int64(len(payload)) {
+		if tr.Offset < 0 || tr.Length <= 0 || tr.Length > int64(media.MaxSubtitleExtractionBytes) || tr.Offset+tr.Length > payloadLen {
 			return nil, false, true
 		}
 		if tr.Index == index && tr.Codec == codec && tr.Format == format {
-			slice := payload[tr.Offset : tr.Offset+tr.Length]
-			sum := sha256.Sum256(slice)
+			out := make([]byte, tr.Length)
+			if n, err := file.ReadAt(out, payloadOffset+tr.Offset); err != nil || int64(n) != tr.Length {
+				return nil, false, true
+			}
+			sum := sha256.Sum256(out)
 			if hex.EncodeToString(sum[:]) != tr.SHA256 {
 				return nil, false, true
 			}
-			out := make([]byte, len(slice))
-			copy(out, slice)
 			return out, true, false
 		}
 	}

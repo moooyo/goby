@@ -43,6 +43,7 @@ func TestManagedHardwareEncodingDisableDoesNotRequireAnUnusedMissingDevice(t *te
 	policy.EnableHardwareEncoding = false
 	snapshot := requestSettingsSnapshot{Effective: settings.Values{MaxBitrate: 4_000_000, MaxWidth: 1920, MaxHeight: 1080, MaxAudioChannels: 8},
 		Transcoding: policy, Execution: transcode.DefaultExecutionOptions(2),
+		EnableVideoPlaybackTranscoding: true, EnableAudioPlaybackTranscoding: true, EnablePlaybackRemuxing: true,
 		hardwareFallback: transcode.Hardware{Decode: "software", Encode: "vaapi"}, hardwareFallbackUnavailable: true}
 	request := managedExecutionRequest(httptest.NewRequest(http.MethodGet, "/", nil), snapshot)
 	limits := hlsServerLimits(server.requestPlanningConfig(request))

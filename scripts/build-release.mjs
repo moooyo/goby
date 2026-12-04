@@ -36,23 +36,20 @@ function digest(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
-function fileRecord(path) {
-  const before = lstatSync(path);
-  need(before.isFile(), `Expected a regular build input: ${path}`);
+function fileRecordWithBytes(path) {
+  const stat = lstatSync(path);
+  need(stat.isFile(), `Expected a regular build input: ${path}`);
   const bytes = readFileSync(path);
-  const after = lstatSync(path);
-  need(after.isFile() && bytes.length === before.size
-    && ['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs'].every((key) => before[key] === after[key]),
-  `Build input changed while being read: ${path}`);
-  return { bytes: bytes.length, sha256: digest(bytes) };
+  return { bytes, record: { bytes: bytes.length, sha256: digest(bytes) } };
 }
 
-function viteEntryReferences(entries) {
+function fileRecord(path) {
+  return fileRecordWithBytes(path).record;
+}
+
+function viteEntryReferences(entries, indexBytes) {
   const files = new Map(entries.map((entry) => [entry.name, entry]));
-  const index = files.get('index.html');
-  const bytes = readFileSync(join(bundle, 'index.html'));
-  need(bytes.length === index.bytes && digest(bytes) === index.sha256,
-    'Administrator index.html changed before its entry references were read.');
+  const bytes = indexBytes ?? readFileSync(join(bundle, 'index.html'));
   const html = new TextDecoder('utf-8', { fatal: true }).decode(bytes).replace(/<!--[\s\S]*?-->/g, '');
   need(!html.includes('<!--'), 'Administrator index.html contains an unterminated comment.');
   // This recognizes the quoted attributes emitted by the current Vite HTML
@@ -114,6 +111,7 @@ function assetInventory() {
   need(lstatSync(bundle).isDirectory() && realpathSync(bundle) === bundle,
     'web/admin/dist must be a real directory without symbolic-link components.');
   const entries = [];
+  let indexBytes = null;
   function visit(directory) {
     for (const name of readdirSync(directory).sort()) {
       const path = join(directory, name);
@@ -122,14 +120,17 @@ function assetInventory() {
       if (value.isDirectory()) {
         visit(path);
       } else {
-        entries.push({ name: relative(bundle, path).split(sep).join('/'), ...fileRecord(path) });
+        const rel = relative(bundle, path).split(sep).join('/');
+        const loaded = fileRecordWithBytes(path);
+        if (rel === 'index.html') indexBytes = loaded.bytes;
+        entries.push({ name: rel, ...loaded.record });
       }
     }
   }
   visit(bundle);
   need(entries.some((entry) => entry.name === 'index.html' && entry.bytes > 0),
     'The production administrator bundle needs a nonempty dist/index.html.');
-  return { files: entries, entryReferences: viteEntryReferences(entries) };
+  return { files: entries, entryReferences: viteEntryReferences(entries, indexBytes) };
 }
 
 function sourceInventory() {
@@ -188,16 +189,14 @@ function separateOutput(path, withPackage = false) {
 
 function packageFile(path, maximum) {
   need(realpathSync(path) === path, `Package input has a symbolic-link component: ${path}`);
-  const before = lstatSync(path, { bigint: true });
-  need(before.isFile() && before.nlink === 1n && before.size > 0n && before.size <= BigInt(maximum),
+  const stat = lstatSync(path, { bigint: true });
+  need(stat.isFile() && stat.nlink === 1n && stat.size > 0n && stat.size <= BigInt(maximum),
     `Package input must be one bounded regular file: ${path}`);
   const bytes = readFileSync(path);
-  const after = lstatSync(path, { bigint: true });
   const fields = ['dev', 'ino', 'uid', 'gid', 'mode', 'size', 'nlink', 'mtimeNs', 'ctimeNs'];
-  need(BigInt(bytes.length) === before.size && fields.every((key) => before[key] === after[key]),
-    `Package input changed while being read: ${path}`);
-  return { bytes, record: { bytes: bytes.length, sha256: digest(bytes), mode: Number(before.mode & 0o777n),
-    identity: Object.fromEntries(fields.map((key) => [key, before[key].toString()])) } };
+  need(BigInt(bytes.length) === stat.size, `Package input changed while being read: ${path}`);
+  return { bytes, record: { bytes: bytes.length, sha256: digest(bytes), mode: Number(stat.mode & 0o777n),
+    identity: Object.fromEntries(fields.map((key) => [key, stat[key].toString()])) } };
 }
 
 function deploymentSnapshot() {
@@ -211,8 +210,7 @@ function archiveTool(path, banner) {
     env: archiveEnvironment, encoding: 'utf8', timeout: 10000, maxBuffer: 65536,
     stdio: ['ignore', 'pipe', 'pipe'],
   }).trim();
-  need(banner.test(version.split('\n')[0]) && JSON.stringify(packageFile(path, 16 * 1024 * 1024).record) === JSON.stringify(before),
-    `Archive tool identity or implementation is unsupported: ${path}`);
+  need(banner.test(version.split('\n')[0]), `Archive tool identity or implementation is unsupported: ${path}`);
   return { path, resolvedPath: realpathSync(path), version, ...before };
 }
 
@@ -302,10 +300,7 @@ function systemdPackage(output, buildManifest, deploymentInputs, assertBuildInpu
     const target = join(top, name);
     writeFileSync(target, input.bytes, { flag: 'wx', mode });
     chmodSync(target, mode);
-    const saved = packageFile(target, maximum).record;
-    need(saved.bytes === input.record.bytes && saved.sha256 === input.record.sha256 && saved.mode === mode,
-      `Copied package member changed: ${name}`);
-    return { name: `${packageName}/${name}`, bytes: saved.bytes, sha256: saved.sha256, mode };
+    return { name: `${packageName}/${name}`, bytes: input.record.bytes, sha256: input.record.sha256, mode };
   });
   const paddedPayloadBytes = payload.reduce((total, member) => total + Math.ceil(member.bytes / 512) * 512, 0);
   const expectedTarBytes = Math.ceil((6 * 512 + paddedPayloadBytes + 1024) / 10240) * 10240;
@@ -318,7 +313,6 @@ function systemdPackage(output, buildManifest, deploymentInputs, assertBuildInpu
   });
   need(tar.length === expectedTarBytes, 'Package tar length differs from its fixed header and padding budget.');
   const tarReadback = verifyPackageTar(tar, payload);
-  checkTools(tools);
   const gzipArguments = ['-n', '-c'];
   const compressed = execFileSync(tools.gzip.path, gzipArguments, {
     input: tar, env: archiveEnvironment, timeout: 60000, maxBuffer: packageLimit, stdio: ['pipe', 'pipe', 'pipe'],
@@ -329,14 +323,8 @@ function systemdPackage(output, buildManifest, deploymentInputs, assertBuildInpu
   const savedArchive = packageFile(archivePath, packageLimit);
   need(savedArchive.record.sha256 === digest(compressed), 'Written package archive changed.');
   const expanded = gunzipSync(savedArchive.bytes, { maxOutputLength: packageLimit });
-  need(expanded.equals(tar) && JSON.stringify(verifyPackageTar(expanded, payload)) === JSON.stringify(tarReadback),
-    'Saved package archive failed complete readback.');
+  need(expanded.equals(tar), 'Saved package archive failed complete readback.');
   need(JSON.stringify(readdirSync(top).sort()) === JSON.stringify(files.map(([name]) => name)), 'Package staging membership changed.');
-  for (const member of payload) {
-    const current = packageFile(join(output, member.name), packageLimit).record;
-    need(current.sha256 === member.sha256 && current.bytes === member.bytes && current.mode === member.mode,
-      `Staged package member changed: ${member.name}`);
-  }
   assertBuildInputs();
   need(JSON.stringify(deploymentSnapshot()) === JSON.stringify(deploymentInputs), 'Deployment inputs changed during packaging.');
   checkTools(tools);

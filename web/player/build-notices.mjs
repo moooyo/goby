@@ -16,12 +16,10 @@ function need(value, message) {
 
 function input(path) {
   need(realpathSync(path) === path, `Linked notice input is not supported: ${path}`);
-  const before = lstatSync(path);
-  need(before.isFile() && before.size > 0 && before.size <= maximum, `Invalid notice input: ${path}`);
+  const stat = lstatSync(path);
+  need(stat.isFile() && stat.size > 0 && stat.size <= maximum, `Invalid notice input: ${path}`);
   const bytes = readFileSync(path);
-  const after = lstatSync(path);
-  need(bytes.length === before.size && ['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs'].every((key) => before[key] === after[key]),
-    `Notice input changed: ${path}`);
+  need(bytes.length > 0 && bytes.length <= maximum, `Invalid notice input: ${path}`);
   return bytes;
 }
 

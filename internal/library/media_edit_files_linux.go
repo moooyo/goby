@@ -125,10 +125,7 @@ func mediaEditCopyAttributes(source, candidate *os.File) (string, error) {
 			return "", err
 		}
 	}
-	expected, err := mediaEditAttributeDigest(source)
-	if err != nil {
-		return "", err
-	}
+	expected := mediaEditAttributeDigestFrom(stat, attributes)
 	actual, err := mediaEditAttributeDigest(candidate)
 	if err != nil || actual != expected {
 		return "", errors.Join(ErrSourceChanged, err)
@@ -195,6 +192,10 @@ func mediaEditAttributeDigest(file *os.File) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return mediaEditAttributeDigestFrom(stat, attributes), nil
+}
+
+func mediaEditAttributeDigestFrom(stat *syscall.Stat_t, attributes map[string][]byte) string {
 	names := make([]string, 0, len(attributes))
 	for name := range attributes {
 		names = append(names, name)
@@ -212,5 +213,5 @@ func mediaEditAttributeDigest(file *os.File) (string, error) {
 		_, _ = hash.Write([]byte{byte(length >> 24), byte(length >> 16), byte(length >> 8), byte(length)})
 		_, _ = hash.Write(attributes[name])
 	}
-	return hex.EncodeToString(hash.Sum(nil)), nil
+	return hex.EncodeToString(hash.Sum(nil))
 }

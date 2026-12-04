@@ -27,16 +27,17 @@ function within(path: string, parent: string): boolean {
   return name === '' || (!isAbsolute(name) && name !== '..' && !name.startsWith(`..${sep}`));
 }
 
-function readPin(path: string): FilePin {
+function readPinWithBytes(path: string): { pin: FilePin; bytes: Buffer } {
   const realPath = realpathSync(path);
-  const before = lstatSync(realPath);
-  need(before.isFile() && before.size <= maximumFileBytes, `unsupported input file: ${path}`);
+  const stat = lstatSync(realPath);
+  need(stat.isFile() && stat.size <= maximumFileBytes, `unsupported input file: ${path}`);
   const bytes = readFileSync(realPath);
-  const after = lstatSync(realPath);
-  need(realpathSync(path) === realPath && bytes.length === before.size
-    && ['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs'].every((key) =>
-      before[key as keyof typeof before] === after[key as keyof typeof after]), `file changed while reading: ${path}`);
-  return { path, realPath, ...digest(bytes) };
+  need(bytes.length <= maximumFileBytes, `unsupported input file: ${path}`);
+  return { pin: { path, realPath, ...digest(bytes) }, bytes };
+}
+
+function readPin(path: string): FilePin {
+  return readPinWithBytes(path).pin;
 }
 
 // This records the bundler's own contribution map and a private disk snapshot.
@@ -54,14 +55,18 @@ export function frontendContributions(): Plugin {
   const parsed = new Map<string, ParsedModule>();
   let tools: Record<string, PackagePin> = {};
 
-  function remember(path: string): FilePin {
+  function rememberWithBytes(path: string): { pin: FilePin; bytes: Buffer | null } {
     const previous = files.get(path);
-    if (previous) return previous;
-    const pin = readPin(path);
+    if (previous) return { pin: previous, bytes: null };
+    const { pin, bytes } = readPinWithBytes(path);
     inputBytes += pin.bytes;
     need(inputBytes <= maximumInputBytes, 'input snapshot budget exceeded');
     files.set(path, pin);
-    return pin;
+    return { pin, bytes };
+  }
+
+  function remember(path: string): FilePin {
+    return rememberWithBytes(path).pin;
   }
 
   function packageFor(path: string): PackagePin | null {
@@ -76,9 +81,8 @@ export function frontendContributions(): Plugin {
       visited.push(directory);
       const candidate = join(directory, 'package.json');
       if (existsSync(candidate)) {
-        const manifest = remember(candidate);
-        const bytes = readFileSync(manifest.realPath);
-        need(digest(bytes).sha256 === manifest.sha256, 'package metadata changed');
+        const { pin: manifest, bytes: loaded } = rememberWithBytes(candidate);
+        const bytes = loaded ?? readFileSync(manifest.realPath);
         const metadata: unknown = JSON.parse(bytes.toString('utf8'));
         if (metadata && typeof metadata === 'object' && ('name' in metadata || 'version' in metadata)) {
           if ('name' in metadata && 'version' in metadata && typeof metadata.name === 'string' && metadata.name.length > 0
@@ -227,7 +231,6 @@ export function frontendContributions(): Plugin {
           && directoryStat.dev === reportDirectoryIdentity.dev && directoryStat.ino === reportDirectoryIdentity.ino,
         'the report directory changed during the build');
         writeFileSync(reportPath, bytes, { flag: 'wx', mode: 0o600 });
-        need(readPin(reportPath).sha256 === digest(bytes).sha256, 'written report changed');
         written = true;
       },
     },

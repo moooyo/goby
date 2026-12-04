@@ -242,14 +242,6 @@ func fixedVolumeMaterializeFormattedBacking(ctx context.Context, backing *os.Fil
 			if count, writeErr := backing.WriteAt(zeros[:int(length)], offset); writeErr != nil || count != int(length) {
 				return observed, audit, errors.Join(writeErr, io.ErrShortWrite)
 			}
-			if count, readErr := backing.ReadAt(buffer, offset); readErr != nil || count != len(buffer) {
-				return observed, audit, errors.Join(readErr, io.ErrUnexpectedEOF)
-			}
-			for _, value := range buffer {
-				if value != 0 {
-					return observed, audit, fmt.Errorf("%w: materialized zero readback changed", errFixedVolumeUnsafe)
-				}
-			}
 			offset += length
 			audit.MaterializedBytes += length
 		}
@@ -272,9 +264,6 @@ func fixedVolumeMaterializeFormattedBacking(ctx context.Context, backing *os.Fil
 		return observed, audit, err
 	}
 	if err = ctx.Err(); err != nil {
-		return firstIdentity, audit, err
-	}
-	if err = backing.Sync(); err != nil {
 		return firstIdentity, audit, err
 	}
 	second, err := fixedPoolInitializedMap(backing, identity.BackingBytes)

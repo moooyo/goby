@@ -399,6 +399,7 @@ func TestSubtitlePreparationSettlesExpiredAndRetiredTickets(t *testing.T) {
 				switch retire {
 				case "expired":
 					time.Sleep(media.BackgroundSubtitleExtractionTimeout)
+					synctest.Wait()
 				case "source_retired":
 					cache.retireSource(queued.item, queued.source)
 					if cache.retireSource(key.item, key.source) != active {
