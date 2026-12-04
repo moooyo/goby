@@ -71,7 +71,7 @@ export function MediaImage({ item, kind = 'Primary', className = '' }: { item: M
   const [failed, setFailed] = useState(false);
   const src = api.imageUrl(item, kind, kind === 'Primary' ? 440 : 640);
   useEffect(() => setFailed(false), [src]);
-  return src && !failed ? <img className={className} src={src} alt={item.Name} loading="lazy" decoding="async" onError={() => setFailed(true)} /> : <span className={`image-placeholder ${className}`} role="img" aria-label={`${item.Name}，暂无图片`}><Icon name={item.Type === 'Series' ? 'series' : 'film'} size={32}/></span>;
+  return src && !failed ? <img className={className} src={src} alt={item.Name} crossOrigin="anonymous" loading="lazy" decoding="async" onError={() => setFailed(true)} /> : <span className={`image-placeholder ${className}`} role="img" aria-label={`${item.Name}，暂无图片`}><Icon name={item.Type === 'Series' ? 'series' : 'film'} size={32}/></span>;
 }
 
 export function EmptyState({ icon, title, chips, actions, className = '', heading = 'h2' }: {

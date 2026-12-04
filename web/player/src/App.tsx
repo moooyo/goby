@@ -68,16 +68,24 @@ function Background({ item, accentItem, mode, routeKey }: { item: MediaItem | nu
   const root = useRef<HTMLDivElement>(null);
   const transition = useRef({ direction: 0, at: 0, outgoing: '' });
   const src = item && mode !== 'none' ? api.imageUrl(item, 'Backdrop', mode === 'blur' ? 192 : mode === 'catalog' ? 1280 : 1920) : '';
-  const poster = accentItem ? api.imageUrl(accentItem, 'Primary', 320) : '';
+  const poster = accentItem ? api.imageUrl(accentItem, 'Primary', 440) : '';
+  const isStageRoute = mode === 'stage' || /^(home|detail)\//.test(routeKey);
   useEffect(() => {
+    if (!isStageRoute) {
+      setRailState(old => !old.present && !old.expanded && !old.dimmed && old.page === 0 && !old.hero ? old : { present: false, expanded: false, dimmed: false, page: 0, hero: false });
+      return;
+    }
+    let frame = 0;
     const sync = () => {
+      frame = 0;
       const active = document.querySelector('.deck-panel[data-active="true"]');
       const rail = active?.querySelector('.stage-rail,.detail-episode-strip');
       const hasStrip = !!rail || !!active?.querySelector('.home-strip-page');
       const next = { present: hasStrip, expanded: hasStrip && (rail?.classList.contains('is-expanded') || matchMedia('(pointer:coarse),(max-width:719px)').matches), dimmed: !!rail && rail.classList.contains('is-expanded') && matchMedia('(min-width:720px)').matches, page: Math.max(0, Array.from(document.querySelectorAll('.stage-deck > .deck-panel')).indexOf(active!)), hero: !!active?.querySelector('.home-featured,.detail-overview-page') };
       setRailState(old => old.present === next.present && old.expanded === next.expanded && old.dimmed === next.dimmed && old.page === next.page && old.hero === next.hero ? old : next);
     };
-    const observer = new MutationObserver(sync);
+    const scheduleSync = () => { if (!frame) frame = requestAnimationFrame(sync); };
+    const observer = new MutationObserver(scheduleSync);
     observer.observe(document.getElementById('root')!, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'data-active'] });
     const depth = (event: Event) => {
       const direction = (event as CustomEvent<{ direction: number }>).detail?.direction ?? 0;
@@ -85,20 +93,20 @@ function Background({ item, accentItem, mode, routeKey }: { item: MediaItem | nu
       if (!direction || matchMedia('(prefers-reduced-motion:reduce)').matches) return;
       root.current?.querySelectorAll<HTMLElement>('.background-layer:last-child,.background-preview.is-visible').forEach(layer => {
         layer.getAnimations().filter(animation => animation.id === 'goby-depth').forEach(animation => animation.cancel());
-        const animation = layer.animate([{ transform: 'scale(1)' }, { transform: `scale(${direction > 0 ? 1.16 : 1.05})` }], { duration: 1000, easing: 'cubic-bezier(.45,0,.25,1)', composite: 'add' });
+        const animation = layer.animate([{ transform: 'scale(1)' }, { transform: `scale(${direction > 0 ? 1.16 : 1.05})` }], { duration: 650, easing: 'cubic-bezier(.45,0,.25,1)', composite: 'add' });
         animation.id = 'goby-depth';
       });
     };
-    document.addEventListener('goby:page', depth); window.addEventListener('resize', sync); sync();
-    return () => { observer.disconnect(); document.removeEventListener('goby:page', depth); window.removeEventListener('resize', sync); };
-  }, []);
+    document.addEventListener('goby:page', depth); window.addEventListener('resize', scheduleSync); sync();
+    return () => { if (frame) cancelAnimationFrame(frame); observer.disconnect(); document.removeEventListener('goby:page', depth); window.removeEventListener('resize', scheduleSync); };
+  }, [isStageRoute]);
   useEffect(() => {
     if (mode === 'catalog') return;
     const layer = root.current?.querySelector<HTMLElement>('.background-layer:last-child');
     const { direction, at, outgoing } = transition.current;
     if (layer && direction && layer.dataset.backgroundKey !== outgoing && performance.now() - at < 2500 && !matchMedia('(prefers-reduced-motion:reduce)').matches) {
       layer.getAnimations().filter(animation => animation.id === 'goby-depth').forEach(animation => animation.cancel());
-      const animation = layer.animate([{ transform: `scale(${direction > 0 ? 1.08 : 1.18})` }, { transform: 'scale(1)' }], { duration: 1300, easing: 'cubic-bezier(.16,1,.3,1)', composite: 'add' });
+      const animation = layer.animate([{ transform: `scale(${direction > 0 ? 1.08 : 1.18})` }, { transform: 'scale(1)' }], { duration: 800, easing: 'cubic-bezier(.16,1,.3,1)', composite: 'add' });
       animation.id = 'goby-depth';
       transition.current.direction = 0;
     }
@@ -120,8 +128,9 @@ function Background({ item, accentItem, mode, routeKey }: { item: MediaItem | nu
     return () => { alive = false; };
   }, [poster]);
   const hero = mode === 'stage' && railState.hero;
-  const catalogVisible = mode === 'catalog' && layers.length > 0;
-  return <div className={`background-stage mode-${mode}${hero ? ' is-hero' : ''}`} ref={root} aria-hidden="true"><div className="background-images" style={mode === 'blur' ? { transform: `translate3d(0, ${-railState.page * 1.6}%, 0)` } : undefined}>{layers.map(layer => <div className="background-layer" data-background-key={layer.key} key={layer.key} style={{ backgroundImage: `url("${layer.src}")` }}/>)}</div><ThemePreview item={item} enabled={mode === 'stage' && /^(home|detail)\//.test(routeKey)} routeKey={routeKey}/>{catalogVisible && <><div className="background-catalog-shade"/><div className="background-catalog-veil"/></>}<div className="background-scrim"/><div className="background-vignette"/><div className="background-ambient"/><div className="background-glow"/><div className="background-rail-gradient" style={{ opacity: mode === 'catalog' ? 0 : railState.present ? railState.expanded ? 1 : .3 : 0 }}/><div className="background-rail-dim" style={{ opacity: mode === 'catalog' ? 0 : railState.dimmed ? .42 : 0 }}/><div className="background-focus"/></div>;
+  const activeLayerSrc = layers.at(-1)?.src ?? '';
+  const catalogVisible = mode === 'catalog' && Boolean(activeLayerSrc);
+  return <div className={`background-stage mode-${mode}${hero ? ' is-hero' : ''}`} ref={root} aria-hidden="true"><div className="background-images" style={mode === 'blur' ? { transform: `translate3d(0, ${-railState.page * 1.6}%, 0)` } : undefined}>{layers.map(layer => <div className="background-layer" data-background-key={layer.key} key={layer.key} style={{ backgroundImage: `url("${layer.src}")` }}/>)}</div><ThemePreview item={item} enabled={mode === 'stage' && /^(home|detail)\//.test(routeKey)} routeKey={routeKey}/>{catalogVisible && <><div className="background-catalog-shade"/><div className="background-catalog-veil"><div className="background-catalog-veil-art" style={{ backgroundImage: `url("${activeLayerSrc}")` }}/></div><div className="background-catalog-veil-scroll"><div className="background-catalog-veil-art" style={{ backgroundImage: `url("${activeLayerSrc}")` }}/></div></>}<div className="background-scrim"/><div className="background-vignette"/><div className="background-ambient"/><div className="background-glow"/><div className="background-rail-gradient" style={{ opacity: mode === 'catalog' ? 0 : railState.present ? railState.expanded ? 1 : .3 : 0 }}/><div className="background-rail-dim" style={{ opacity: mode === 'catalog' ? 0 : railState.dimmed ? .42 : 0 }}/><div className="background-focus"/></div>;
 }
 
 function Navigation({ route, navigate, session }: { route: Route; navigate: (route: Route) => void; session: AuthSession }) {

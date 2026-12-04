@@ -18,18 +18,25 @@ import (
 	"github.com/moooyo/goby/internal/library"
 )
 
-const imageCacheBytes = 64 << 20
-const imageCacheEntries = 256
+const imageCacheBytes = 128 << 20
+const imageCacheEntries = 1024
+const imageCacheMaxEntryBytes = 8 << 20
 const imageTransferBytes = 128 << 20
-const imageTransferCount = 8
+const imageTransferCount = 32
 
 type cachedImage struct {
 	key, contentType, etag string
 	data                   []byte
 }
 
-// Cache entries contain immutable validated bytes. Source files are opened and
-// checked before every lookup, including a conditional request or cache hit.
+type inflightImage struct {
+	done  chan struct{}
+	value cachedImage
+	err   error
+}
+
+// Cache entries contain immutable rendered bytes keyed by indexed content digest
+// and canonical transform options. Authorization is checked on every request.
 type imageCache struct {
 	mu              sync.Mutex
 	entries         map[string]*list.Element
@@ -38,6 +45,8 @@ type imageCache struct {
 	slots           chan struct{}
 	activeTransfers int
 	activeBytes     int
+	disk            *imageDiskCache
+	inflight        map[string]*inflightImage
 }
 
 // Rendering and transmission have separate budgets. A slow transfer does not
@@ -62,25 +71,50 @@ func (c *imageCache) beginTransfer(size int) (func(), bool) {
 }
 
 func newImageCache() *imageCache {
-	return &imageCache{entries: make(map[string]*list.Element), order: list.New(), slots: make(chan struct{}, 4)}
+	return newImageCacheWithDisk(nil)
+}
+
+func newImageCacheWithDisk(disk *imageDiskCache) *imageCache {
+	return &imageCache{
+		entries:  make(map[string]*list.Element),
+		order:    list.New(),
+		slots:    make(chan struct{}, 16),
+		disk:     disk,
+		inflight: make(map[string]*inflightImage),
+	}
 }
 
 func (c *imageCache) get(key string) (cachedImage, bool) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	entry, ok := c.entries[key]
-	if !ok {
-		return cachedImage{}, false
+	if ok {
+		c.order.MoveToFront(entry)
+		value := entry.Value.(cachedImage)
+		c.mu.Unlock()
+		return value, true
 	}
-	c.order.MoveToFront(entry)
-	return entry.Value.(cachedImage), true
+	c.mu.Unlock()
+	if c.disk != nil {
+		if value, found := c.disk.get(key); found {
+			c.putMemory(value)
+			return value, true
+		}
+	}
+	return cachedImage{}, false
 }
 
 func (c *imageCache) put(value cachedImage) {
+	c.putMemory(value)
+	if c.disk != nil {
+		c.disk.put(value)
+	}
+}
+
+func (c *imageCache) putMemory(value cachedImage) {
 	// Count backing capacity rather than length: an encoder may return a slice
 	// backed by a larger allocation. Large representations bypass the cache.
 	cost := cap(value.data)
-	if cost > 8<<20 {
+	if cost > imageCacheMaxEntryBytes {
 		return
 	}
 	c.mu.Lock()
@@ -98,6 +132,28 @@ func (c *imageCache) put(value cachedImage) {
 		c.bytes -= cap(old.data)
 		c.order.Remove(oldest)
 	}
+}
+
+func (c *imageCache) startOrJoin(key string) (flight *inflightImage, leader bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if existing, ok := c.inflight[key]; ok {
+		return existing, false
+	}
+	flight = &inflightImage{done: make(chan struct{})}
+	c.inflight[key] = flight
+	return flight, true
+}
+
+func (c *imageCache) finishInflight(key string, flight *inflightImage, value cachedImage, err error) {
+	flight.value = value
+	flight.err = err
+	c.mu.Lock()
+	if c.inflight[key] == flight {
+		delete(c.inflight, key)
+	}
+	c.mu.Unlock()
+	close(flight.done)
 }
 
 func (s *Server) registerImageRoutes(mux *http.ServeMux) {
@@ -328,6 +384,26 @@ func matchesImageETag(header, tag string) bool {
 	return false
 }
 
+func imageCacheControl(requestTag, sourceTag string) string {
+	if requestTag != "" && requestTag == sourceTag {
+		return "private, max-age=31536000, immutable"
+	}
+	return "private, no-cache"
+}
+
+func imageResponseMIMEType(sourceMIME, requestedFormat string) string {
+	switch requestedFormat {
+	case "jpeg":
+		return "image/jpeg"
+	case "png":
+		return "image/png"
+	case "gif":
+		return "image/gif"
+	default:
+		return sourceMIME
+	}
+}
+
 func (s *Server) embyImage(w http.ResponseWriter, r *http.Request) {
 	userID, ok := s.itemUser(w, r)
 	if !ok {
@@ -340,6 +416,54 @@ func (s *Server) embyImage(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
+	subject := requestLibrarySubject(r, userID)
+	itemID := r.PathValue("Id")
+	ifNoneMatch := strings.Join(r.Header.Values("If-None-Match"), ",")
+
+	// Fast path for indexed managed, provider, and sidecar item artwork:
+	// authorize and resolve the current content tag in Postgres first so 304s
+	// and memory/disk cache hits never touch NAS/media roots or decode slots.
+	source, fastOK, inspectErr := s.library.InspectImageFor(ctx, subject, itemID, request.typeName, request.index)
+	if inspectErr != nil {
+		s.imageError(w, r, inspectErr)
+		return
+	}
+	if fastOK {
+		etag := imageETag(source.Tag, request.options)
+		if matchesImageETag(ifNoneMatch, etag) {
+			s.writeImageResponse(w, r, request, source, cachedImage{contentType: imageResponseMIMEType(source.MIMEType, request.options.Format), etag: etag}, true)
+			return
+		}
+		key := imageVariantKey(source.Tag, request.options)
+		if result, found := s.images.get(key); found {
+			s.writeImageResponse(w, r, request, source, result, false)
+			return
+		}
+		result, renderedSource, renderErr := s.renderCoalescedImage(ctx, subject, itemID, request, source, key)
+		if renderErr != nil {
+			s.imageError(w, r, renderErr)
+			return
+		}
+		// Recheck current authorization and tag after rendering in case policy
+		// or artwork selection changed while the render ran.
+		current, currentFast, recheckErr := s.library.InspectImageFor(ctx, subject, itemID, request.typeName, request.index)
+		if recheckErr != nil {
+			s.imageError(w, r, recheckErr)
+			return
+		}
+		if !currentFast || renderedSource.Tag != current.Tag || renderedSource.ContentDigest() != current.ContentDigest() {
+			s.imageError(w, r, library.ErrRevisionConflict)
+			return
+		}
+		if err := ctx.Err(); err != nil {
+			s.imageError(w, r, err)
+			return
+		}
+		s.writeImageResponse(w, r, request, renderedSource, result, false)
+		return
+	}
+
+	// Fallback path for entity, embedded audio, and generated collage artwork.
 	processing := false
 	releaseProcessing := func() {
 		if processing {
@@ -355,13 +479,13 @@ func (s *Server) embyImage(w http.ResponseWriter, r *http.Request) {
 		s.imageError(w, r, ctx.Err())
 		return
 	}
-	file, source, err := s.library.OpenImageContentFor(ctx, requestLibrarySubject(r, userID), r.PathValue("Id"), request.typeName, request.index)
+	file, openedSource, err := s.library.OpenImageContentFor(ctx, subject, itemID, request.typeName, request.index)
 	if err != nil {
 		s.imageError(w, r, err)
 		return
 	}
 	defer file.Close()
-	key := imageVariantKey(source.Tag, request.options)
+	key := imageVariantKey(openedSource.Tag, request.options)
 	result, found := s.images.get(key)
 	if !found {
 		rendered, renderErr := artwork.RenderJoined(ctx, file, request.options)
@@ -371,11 +495,11 @@ func (s *Server) embyImage(w http.ResponseWriter, r *http.Request) {
 		}
 		// The open inode can still be modified in place. Only content matching
 		// the indexed source tag may populate the cache or reach the response.
-		if rendered.Source.Tag != source.ContentDigest() {
+		if rendered.Source.Tag != openedSource.ContentDigest() {
 			s.imageError(w, r, library.ErrUnavailable)
 			return
 		}
-		result = cachedImage{key: key, contentType: rendered.MIMEType, etag: imageETag(source.Tag, request.options), data: rendered.Bytes}
+		result = cachedImage{key: key, contentType: rendered.MIMEType, etag: imageETag(openedSource.Tag, request.options), data: rendered.Bytes}
 		s.images.put(result)
 	}
 	if err := file.Close(); err != nil {
@@ -384,7 +508,7 @@ func (s *Server) embyImage(w http.ResponseWriter, r *http.Request) {
 	}
 	// Recompute current source selection and permissions before every response,
 	// including a generated-image cache hit or conditional 304.
-	fresh, current, err := s.library.OpenImageContentFor(ctx, requestLibrarySubject(r, userID), r.PathValue("Id"), request.typeName, request.index)
+	fresh, current, err := s.library.OpenImageContentFor(ctx, subject, itemID, request.typeName, request.index)
 	if err != nil {
 		s.imageError(w, r, err)
 		return
@@ -393,7 +517,7 @@ func (s *Server) embyImage(w http.ResponseWriter, r *http.Request) {
 		s.imageError(w, r, err)
 		return
 	}
-	if source.Tag != current.Tag || source.ContentDigest() != current.ContentDigest() {
+	if openedSource.Tag != current.Tag || openedSource.ContentDigest() != current.ContentDigest() {
 		s.imageError(w, r, library.ErrRevisionConflict)
 		return
 	}
@@ -401,28 +525,96 @@ func (s *Server) embyImage(w http.ResponseWriter, r *http.Request) {
 		s.imageError(w, r, err)
 		return
 	}
+	releaseProcessing()
+	s.writeImageResponse(w, r, request, openedSource, result, false)
+}
+
+func (s *Server) renderCoalescedImage(ctx context.Context, subject library.Subject, itemID string, request imageRequest, inspected library.Image, key string) (cachedImage, library.Image, error) {
+	for {
+		flight, leader := s.images.startOrJoin(key)
+		if !leader {
+			select {
+			case <-flight.done:
+				if flight.err == nil {
+					return flight.value, inspected, nil
+				}
+				if err := ctx.Err(); err != nil {
+					return cachedImage{}, library.Image{}, err
+				}
+				if cached, found := s.images.get(key); found {
+					return cached, inspected, nil
+				}
+				continue
+			case <-ctx.Done():
+				return cachedImage{}, library.Image{}, ctx.Err()
+			}
+		}
+		result, openedSource, err := s.renderUncachedImage(ctx, subject, itemID, request, inspected, key)
+		s.images.finishInflight(key, flight, result, err)
+		return result, openedSource, err
+	}
+}
+
+func (s *Server) renderUncachedImage(ctx context.Context, subject library.Subject, itemID string, request imageRequest, inspected library.Image, key string) (cachedImage, library.Image, error) {
+	select {
+	case s.images.slots <- struct{}{}:
+		defer func() { <-s.images.slots }()
+	case <-ctx.Done():
+		return cachedImage{}, library.Image{}, ctx.Err()
+	}
+	if cached, found := s.images.get(key); found {
+		return cached, inspected, nil
+	}
+	file, openedSource, err := s.library.OpenImageContentFor(ctx, subject, itemID, request.typeName, request.index)
+	if err != nil {
+		return cachedImage{}, library.Image{}, err
+	}
+	defer file.Close()
+	actualKey := imageVariantKey(openedSource.Tag, request.options)
+	if cached, found := s.images.get(actualKey); found {
+		return cached, openedSource, nil
+	}
+	rendered, renderErr := artwork.RenderJoined(ctx, file, request.options)
+	if renderErr != nil {
+		return cachedImage{}, library.Image{}, renderErr
+	}
+	if rendered.Source.Tag != openedSource.ContentDigest() {
+		return cachedImage{}, library.Image{}, library.ErrUnavailable
+	}
+	result := cachedImage{
+		key:         actualKey,
+		contentType: rendered.MIMEType,
+		etag:        imageETag(openedSource.Tag, request.options),
+		data:        rendered.Bytes,
+	}
+	s.images.put(result)
+	return result, openedSource, nil
+}
+
+func (s *Server) writeImageResponse(w http.ResponseWriter, r *http.Request, request imageRequest, source library.Image, result cachedImage, forceNotModified bool) {
+	notModified := forceNotModified || matchesImageETag(strings.Join(r.Header.Values("If-None-Match"), ","), result.etag)
 	transferSize := cap(result.data)
-	if r.Method == http.MethodHead || matchesImageETag(strings.Join(r.Header.Values("If-None-Match"), ","), result.etag) {
+	if r.Method == http.MethodHead || notModified {
 		transferSize = 0
 	}
 	releaseTransfer, ok := s.images.beginTransfer(transferSize)
 	if !ok {
-		releaseProcessing()
 		w.Header().Set("Retry-After", "2")
 		apiError(w, r, http.StatusTooManyRequests, "image_transfer_limit", "The active image transfer limit has been reached.")
 		return
 	}
 	defer releaseTransfer()
-	releaseProcessing()
 	writer, err := newIdleResponseWriter(w, r.Context(), mediaWriteIdle)
 	if err != nil {
 		panic(http.ErrAbortHandler)
 	}
 	defer writer.finish()
-	w.Header().Set("Content-Type", result.contentType)
+	if result.contentType != "" {
+		w.Header().Set("Content-Type", result.contentType)
+	}
 	w.Header().Set("ETag", result.etag)
-	w.Header().Set("Cache-Control", "private, no-cache")
-	if matchesImageETag(strings.Join(r.Header.Values("If-None-Match"), ","), result.etag) {
+	w.Header().Set("Cache-Control", imageCacheControl(request.tag, source.Tag))
+	if notModified {
 		// Revalidation must pass current authorization, even for unchanged bytes.
 		w.Header().Del("Content-Length")
 		writer.WriteHeader(http.StatusNotModified)

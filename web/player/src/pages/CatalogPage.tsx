@@ -17,7 +17,9 @@ interface PinyinEntry { id: string; name: string; letter: string }
 interface PinyinIndex { entries: PinyinEntry[]; firstIndex: Map<string, number>; letters: Set<string>; total: number }
 
 const PAGE_SIZE = 48;
-const WALL_PAGE_SIZE = 12;
+const WALL_PAGE_SIZE_DESKTOP = 36;
+const WALL_PAGE_SIZE_MOBILE = 12;
+const CATALOG_FIELDS = 'ProductionYear,Genres,PrimaryImageAspectRatio,ChildCount,DateCreated';
 const MAX_ITEM_LIMIT = 1000;
 const AZ_LETTERS = ['#', ...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'];
 const PINYIN_ANCHORS = ['阿', '芭', '擦', '搭', '蛾', '发', '噶', '哈', '击', '喀', '垃', '妈', '拿', '哦', '啪', '期', '然', '撒', '塌', '挖', '昔', '压', '匝'];
@@ -150,7 +152,8 @@ function CatalogView({ kind }: { kind: CatalogKind }) {
   const wall = kind === 'movies' || kind === 'series';
   const isSearch = kind === 'search';
   const isFavorites = kind === 'favorites';
-  const pageSize = wall ? WALL_PAGE_SIZE : PAGE_SIZE;
+  const wallPageSize = typeof window !== 'undefined' && window.innerWidth < 720 ? WALL_PAGE_SIZE_MOBILE : WALL_PAGE_SIZE_DESKTOP;
+  const pageSize = wall ? wallPageSize : PAGE_SIZE;
 
   const [library, setLibrary] = useState(() => readStored(`${storagePrefix}.${kind}.library`, ''));
   const [libraries, setLibraries] = useState<MediaItem[]>([]);
@@ -225,7 +228,7 @@ function CatalogView({ kind }: { kind: CatalogKind }) {
 
   const scope = `${kind}:${library}`;
   const itemTypes = kind === 'movies' ? 'Movie' : kind === 'series' ? 'Series' : 'Movie,Series';
-  const indexKey = `${kind}:${library}:${unwatched ? '1' : '0'}:${videoFilter}:${revision}`;
+  const indexKey = `${kind}:${library}:${unwatched ? '1' : '0'}:${videoFilter}`;
 
   useLayoutEffect(() => {
     setBackdrop(null, wall ? 'catalog' : 'blur');
@@ -257,11 +260,19 @@ function CatalogView({ kind }: { kind: CatalogKind }) {
         }
       }));
       reads.push(api.items({ IncludeItemTypes: itemTypes, Recursive: true, Limit: 0 }, signal).then(response => {
-        if (active()) setAllLibraryTotal(response.TotalRecordCount);
-      }).catch(reason => { if (active() && accessLost(reason)) setAllLibraryTotal(undefined); }));
-      reads.push(api.items({ ParentId: library || undefined, IncludeItemTypes: itemTypes, Recursive: true, Limit: 0 }, signal).then(response => {
-        if (active()) setLibraryTotal(response.TotalRecordCount);
-      }).catch(reason => { if (active() && accessLost(reason)) setLibraryTotal(undefined); }));
+        if (!active()) return;
+        setAllLibraryTotal(response.TotalRecordCount);
+        if (!library) setLibraryTotal(response.TotalRecordCount);
+      }).catch(reason => {
+        if (!active() || !accessLost(reason)) return;
+        setAllLibraryTotal(undefined);
+        if (!library) setLibraryTotal(undefined);
+      }));
+      if (library) {
+        reads.push(api.items({ ParentId: library, IncludeItemTypes: itemTypes, Recursive: true, Limit: 0 }, signal).then(response => {
+          if (active()) setLibraryTotal(response.TotalRecordCount);
+        }).catch(reason => { if (active() && accessLost(reason)) setLibraryTotal(undefined); }));
+      }
     }
     if (isSearch) {
       reads.push(api.genres(undefined, itemTypes, signal).then(response => {
@@ -352,6 +363,7 @@ function CatalogView({ kind }: { kind: CatalogKind }) {
           Limit: batchLimit,
           StartIndex: start,
           EnableImages: false,
+          EnableUserData: false,
           Fields: '',
           IsPlayed: unwatched ? false : undefined,
           Is4K: videoFilter === '4k' ? true : undefined,
@@ -384,13 +396,22 @@ function CatalogView({ kind }: { kind: CatalogKind }) {
 
   useEffect(() => {
     if (!wall || !api.matchesSession(session)) return;
-    let active = true;
     setAzIndex(null);
-    void getPinyinIndex().then(index => {
-      if (active) setAzIndex(index);
-    }).catch(() => {});
-    return () => { active = false; };
-  }, [wall, session, getPinyinIndex]);
+  }, [wall, session, indexKey]);
+
+  // Populate the A-Z rail index in the background once the initial poster page
+  // has landed so it never contends with first-paint artwork or list queries.
+  useEffect(() => {
+    if (!wall || loading || !items.length || azIndex || !api.matchesSession(session)) return;
+    let active = true;
+    const timer = window.setTimeout(() => {
+      if (!active) return;
+      void getPinyinIndex().then(index => {
+        if (active) setAzIndex(index);
+      }).catch(() => {});
+    }, 120);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [wall, loading, items.length, azIndex, session, getPinyinIndex]);
 
   useLayoutEffect(() => {
     if (isFavorites && !loading) {
@@ -487,7 +508,7 @@ function CatalogView({ kind }: { kind: CatalogKind }) {
       if (!current()) return;
       const slice = index.entries.slice(startIndex, startIndex + limit);
       if (!slice.length) return { Items: [], TotalRecordCount: index.total, received: 0 };
-      const details = await api.items({ Ids: slice.map(entry => entry.id).join(','), Limit: slice.length }, signal);
+      const details = await api.items({ Ids: slice.map(entry => entry.id).join(','), Limit: slice.length, Fields: CATALOG_FIELDS }, signal);
       signal.throwIfAborted();
       if (!current()) return;
       const byId = new Map(details.Items.map(item => [item.Id, item]));
@@ -497,6 +518,7 @@ function CatalogView({ kind }: { kind: CatalogKind }) {
     const parameters: ItemQuery = {
       IncludeItemTypes: isFavorites && favoriteKind !== 'all' ? favoriteKind : itemTypes,
       Recursive: true, Limit: limit, StartIndex: startIndex, ParentId: wall ? library || undefined : undefined,
+      Fields: CATALOG_FIELDS,
       Genres: isSearch && !genreFilter.id ? genre || undefined : undefined, GenreIds: isSearch ? genreFilter.id || undefined : undefined,
       PersonIds: isSearch ? personId : undefined, Years: isSearch ? year || undefined : undefined, IsPlayed: wall && unwatched ? false : undefined,
       Is4K: videoFilter === '4k' ? true : undefined, ExtendedVideoTypes: VIDEO_FILTERS.find(option => option.value === videoFilter)?.range,
@@ -594,8 +616,11 @@ function CatalogView({ kind }: { kind: CatalogKind }) {
     }
   }, [session, wall, setBackdrop, isSearch, hasSearch, showingHints, fetchPage, pageSize, sort]);
 
+  const lastReadResults = useRef<typeof readResults | null>(null);
   useLayoutEffect(() => {
-    void readResults('initial');
+    const mode: ListRead = lastReadResults.current === readResults ? 'refresh' : 'initial';
+    lastReadResults.current = readResults;
+    void readResults(mode);
     return () => listRead.current?.abort();
   }, [readResults, revision]);
   const refreshResults = useCallback((signal: AbortSignal, current: () => boolean) => readResults('refresh', signal, current), [readResults]);
@@ -666,7 +691,13 @@ function CatalogView({ kind }: { kind: CatalogKind }) {
 
   // Resolve a letter jump (auto-switching to SortName and/or loading more pages if needed).
   const jumpToLetter = useCallback((letter: string, smooth: boolean) => {
-    if (!azIndex || !azIndex.firstIndex.size) return;
+    if (!azIndex) {
+      pendingJump.current = { letter, smooth };
+      if (sort !== 'SortName') setSort('SortName');
+      void getPinyinIndex().catch(() => {});
+      return;
+    }
+    if (!azIndex.firstIndex.size) return;
     let targetLetter = letter;
     if (!azIndex.firstIndex.has(targetLetter)) {
       const start = AZ_LETTERS.indexOf(targetLetter);
@@ -692,7 +723,7 @@ function CatalogView({ kind }: { kind: CatalogKind }) {
     } else {
       scrollToItem(targetId, smooth);
     }
-  }, [azIndex, sort, pageSize, readResults, scrollToItem]);
+  }, [azIndex, sort, pageSize, readResults, scrollToItem, getPinyinIndex]);
 
   // Execute pending letter jump after SortName switch finishes initial load.
   useEffect(() => {

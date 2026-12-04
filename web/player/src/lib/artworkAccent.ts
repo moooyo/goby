@@ -91,7 +91,7 @@ function remember(url: string, style: AccentStyle | undefined): void {
 
 export function useArtworkAccent(item: MediaItem | undefined | null): CSSProperties | undefined {
   const scope = useSyncExternalStore(subscribeToSession, currentScope, currentScope);
-  const url = scope.owner && item ? api.imageUrl(item, 'Primary', 320) : '';
+  const url = scope.owner && item ? api.imageUrl(item, 'Primary', 440) : '';
   const [result, setResult] = useState<ArtworkResult>();
 
   useEffect(() => {

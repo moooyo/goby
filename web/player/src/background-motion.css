@@ -1,5 +1,5 @@
 .background-stage .background-layer {
-  animation: backdrop-appear .7s ease both, ken-burns 14s ease-out both;
+  animation: backdrop-appear .45s ease both, ken-burns 14s ease-out both;
 }
 
 .background-stage .background-layer:not(:last-child) {
@@ -12,7 +12,7 @@
 }
 
 .background-stage.mode-catalog .background-layer {
-  animation: catalog-backdrop-fade 1s ease both, catalog-backdrop-zoom 2.4s cubic-bezier(.2,.8,.2,1) both;
+  animation: catalog-backdrop-fade .55s ease both, catalog-backdrop-zoom 1.2s cubic-bezier(.2,.8,.2,1) both;
 }
 
 .background-stage.mode-catalog .background-layer:not(:last-child) {

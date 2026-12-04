@@ -1,6 +1,7 @@
 package library
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -174,17 +175,10 @@ func (s *Store) openSidecarImageContent(ctx context.Context, readSnapshot func(c
 		if err != nil {
 			return nil, Image{}, err
 		}
-		var file *os.File
-		adopted := false
 		defer func() {
-			if adopted {
-				return
-			}
-			if file != nil {
-				resultErr = errors.Join(resultErr, closePrimarySidecarResource(operation.Context(), file))
-			}
 			resultErr = errors.Join(resultErr, operation.Close())
 		}()
+		var data []byte
 		err = operation.Run(ctx, stored.root.id, primaryio.Foreground, func(work context.Context) error {
 			if err := s.checkSidecarRootHint(work, hint); err != nil {
 				return err
@@ -197,14 +191,12 @@ func (s *Store) openSidecarImageContent(ctx context.Context, readSnapshot func(c
 				return fmt.Errorf("%w: %w: artwork root changed while queued", ErrUnavailable, ErrSourceChanged)
 			}
 			stored = current
-			file, err = s.openStoredImage(work, stored)
+			data, err = s.readStoredImageBytes(work, stored)
 			return err
 		})
 		if err != nil {
 			return nil, Image{}, err
 		}
-		content := newPrimaryImageContent(ctx, operation, stored.root.id, file, stored.Size)
-		adopted = true
-		return content, stored.Image, nil
+		return io.NopCloser(bytes.NewReader(data)), stored.Image, nil
 	})
 }

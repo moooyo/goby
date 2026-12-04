@@ -120,6 +120,70 @@ func (s *Store) ReplaceProviderImageArtwork(ctx context.Context, actor identity.
 	return ProviderImageResult{}, ArtworkCollection{}, ErrUnavailable
 }
 
+// InspectImageFor authorizes access to an item's image and returns its indexed
+// descriptor from Postgres without fetching stored image blobs or opening
+// sidecar files on media roots. It returns fast=false for entity, embedded, or
+// generated collage sources that require full source opening.
+func (s *Store) InspectImageFor(ctx context.Context, subject Subject, itemID, imageType string, index int) (Image, bool, error) {
+	if !validImageItemID(itemID) {
+		return Image{}, true, ErrInvalidInput
+	}
+	imageType, err := normalizeStoredImageType(imageType, index)
+	if err != nil {
+		return Image{}, true, err
+	}
+	tx, access, err := s.beginSubjectRead(ctx, subject)
+	if err != nil {
+		return Image{}, true, err
+	}
+	defer rollback(tx)
+	if _, err := readQueryParent(ctx, tx, itemID, access); err != nil {
+		if id, parseErr := strconv.ParseInt(itemID, 10, 64); errors.Is(err, ErrNotFound) && parseErr == nil && id > 0 {
+			return Image{}, false, nil
+		}
+		return Image{}, true, err
+	}
+	managed, ownsType, err := artwork.ReadManagedImageMeta(ctx, tx, artwork.Target{Kind: "item", ID: itemID}, imageType, index)
+	if err != nil {
+		return Image{}, true, err
+	}
+	if ownsType {
+		if managed.Tag == "" {
+			return Image{}, true, ErrNotFound
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return Image{}, true, err
+		}
+		return imageFromManaged(managed), true, nil
+	}
+	var source Image
+	err = tx.QueryRow(ctx, `SELECT im.image_type,im.image_index,im.mime_type,im.width,im.height,octet_length(im.content),im.source_hash,im.fetched_at FROM item_provider_images im JOIN items i ON i.id=im.item_id WHERE i.id=$1 AND im.image_type=$2 AND im.image_index=$3 AND ($4::boolean OR i.library_id=ANY($5::text[])) AND `+access.directSQL("i"), itemID, imageType, index, access.all, access.folders).Scan(&source.ImageType, &source.ImageIndex, &source.MIMEType, &source.Width, &source.Height, &source.Size, &source.Tag, &source.ModifiedAt)
+	if err == nil {
+		if source.Size <= 0 || source.Size > storedImageReadLimit || source.Tag == "" {
+			return Image{}, true, ErrUnavailable
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return Image{}, true, err
+		}
+		return source, true, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return Image{}, true, fmt.Errorf("%w: inspect selected artwork", ErrUnavailable)
+	}
+	stored, err := scanStoredImage(tx.QueryRow(ctx, "SELECT "+storedImageColumns+storedImageSource+`
+		WHERE i.id=$1 AND im.image_type=$2 AND im.image_index=$3 AND `+access.directSQL("i"), itemID, imageType, index))
+	if err == nil {
+		if err := tx.Commit(ctx); err != nil {
+			return Image{}, true, err
+		}
+		return stored.Image, true, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return Image{}, true, err
+	}
+	return Image{}, false, nil
+}
+
 // OpenImageContentFor checks current policy in the same transaction as reading
 // selected online bytes; local artwork continues through its descriptor checks.
 func (s *Store) OpenImageContentFor(ctx context.Context, subject Subject, itemID, imageType string, index int) (io.ReadCloser, Image, error) {

@@ -217,6 +217,28 @@ func ReadManagedImage(ctx context.Context, tx pgx.Tx, target Target, imageType s
 	return StoredImage{}, true, nil
 }
 
+// ReadManagedImageMeta reads managed artwork metadata without transferring the
+// stored binary payload, preserving ownership and deletion-mask semantics.
+func ReadManagedImageMeta(ctx context.Context, tx pgx.Tx, target Target, imageType string, index int) (StoredImage, bool, error) {
+	set, err := ReadManagedSet(ctx, tx, target, false, false)
+	if err != nil {
+		return StoredImage{}, false, err
+	}
+	if !set.Manages(imageType) {
+		return StoredImage{}, false, nil
+	}
+	for _, image := range set.Images {
+		if image.ImageType != imageType || image.ImageIndex != index {
+			continue
+		}
+		if !validStoredManagedImage(image, false) {
+			return StoredImage{}, true, ErrManagedStorage
+		}
+		return image, true, nil
+	}
+	return StoredImage{}, true, nil
+}
+
 func validStoredManagedImage(image StoredImage, content bool) bool {
 	if image.ImageIndex < 0 || image.ImageIndex >= 32 || !MultipleManagedImages(image.ImageType) && image.ImageIndex != 0 ||
 		image.Size <= 0 || image.Size > ManagedUploadBytes || image.Width <= 0 || image.Height <= 0 || image.Width > 16384 || image.Height > 16384 ||

@@ -172,7 +172,7 @@ test('coalesces a burst and applies the trailing catalog change during an in-fli
   let phase: 'initial' | 'stale' | 'committed' = 'initial';
   let pending: Route | undefined;
   let refreshed = 0;
-  await page.route(url => url.pathname === itemsPath && url.searchParams.get('Limit') === '12', async route => {
+  await page.route(url => url.pathname === itemsPath && url.searchParams.get('Limit') === '36', async route => {
     if (phase === 'stale') { pending = route; return; }
     if (phase === 'committed') refreshed += 1;
     await route.fulfill({ json: results([movie(phase === 'initial' ? 'Existing snapshot' : 'Latest commit')]) });
@@ -207,7 +207,7 @@ test('ignores malformed and unrelated frames, keeps good data on failure, and re
   let count = 0;
   let fail = false;
   let name = 'Last good catalog';
-  await page.route(url => url.pathname === itemsPath && url.searchParams.get('Limit') === '12', async route => {
+  await page.route(url => url.pathname === itemsPath && url.searchParams.get('Limit') === '36', async route => {
     count += 1;
     await (fail ? route.fulfill({ status: 503 }) : route.fulfill({ json: results([{ Id: 'mock-movie', Name: name, Type: 'Movie' }]) }));
   });
@@ -248,7 +248,7 @@ test('cancels an old catalog read on navigation and refreshes the series catalog
   let holdMovie = false;
   let pending: Route | undefined;
   let seriesTitle = 'Existing show';
-  await page.route(url => url.pathname === itemsPath && url.searchParams.get('Limit') === '12', async route => {
+  await page.route(url => url.pathname === itemsPath && url.searchParams.get('Limit') === '36', async route => {
     const kind = new URL(route.request().url()).searchParams.get('IncludeItemTypes');
     if (kind === 'Movie' && holdMovie) { pending = route; return; }
     await route.fulfill({ json: results(kind === 'Movie' ? [{ Id: 'old-movie', Type: 'Movie', Name: 'Existing movie' }]
