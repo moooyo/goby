@@ -134,11 +134,11 @@ func (s *originalMediaReadSource) Close() error {
 
 const (
 	originalMediaReadOwnersLimit           = 64
-	originalMediaReadBackgroundOwnersLimit = 6
+	originalMediaReadBackgroundOwnersLimit = 8
 	originalMediaReadRootOwnersLimit       = 56
-	originalMediaReadRootBackgroundLimit   = 6
+	originalMediaReadRootBackgroundLimit   = 8
 	originalMediaReadDomainOwnersLimit     = 56
-	originalMediaReadDomainBackgroundLimit = 6
+	originalMediaReadDomainBackgroundLimit = 8
 )
 
 func newOriginalMediaReadRuntime() (*primaryio.Governor, *primaryio.OwnerRuntime) {

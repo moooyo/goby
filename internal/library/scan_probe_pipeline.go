@@ -22,11 +22,11 @@ const (
 	// The same ticket covers preparation, a running probe, a ready result,
 	// completion-order publication, and descriptor retirement. There is no
 	// separate unbounded completed-results queue behind a slow file.
-	scanProbeWindowLimit = 4
+	scanProbeWindowLimit = 6
 	// Cap active scan probe execution across all concurrent scans strictly
 	// below originalMediaReadBackgroundOwnersLimit so directory walks and
 	// immediate publication proofs always retain uncontended background I/O.
-	scanProbeExecLimit = 4
+	scanProbeExecLimit = 6
 	// This is a retained-facts budget, independent of descriptor and process
 	// limits. Process output/parser working memory belongs to the media runner.
 	scanProbeFactsBytes = 16 << 20
@@ -184,10 +184,13 @@ func (window *scanProbeWindow) submit(path, kind string, current hierarchy) (res
 	if err := window.ctx.Err(); err != nil {
 		return err
 	}
-	// Publish already-completed probes before admitting more work so ready items
-	// appear promptly and their descriptors and directory leases retire early.
-	if err := window.drainReady(); err != nil {
-		return err
+	// Publish batched completed probes before admitting more work so ready items
+	// coalesce into multi-item commits without stalling probe workers while slots
+	// remain free. Directory boundaries and full windows still drain immediately.
+	if len(window.done) >= 2 {
+		if err := window.drainReady(); err != nil {
+			return err
+		}
 	}
 	// Never wait for a ticket while the only publisher is this goroutine.
 	// Retire any completed input before opening another descriptor.

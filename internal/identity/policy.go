@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -98,34 +99,119 @@ func ParseManagedPolicy(raw json.RawMessage) (ManagedPolicy, error) {
 	return parseManagedPolicy(raw, false)
 }
 
+const (
+	runtimePolicyCacheMaxEntries = 256
+	runtimePolicyCacheMaxBytes   = 8192
+)
+
+var (
+	emptyPolicyJSONObject = []byte("{}")
+	emptyPolicyStrings    = []string{}
+	emptyPolicySchedules  = []AccessSchedule{}
+
+	runtimePolicyCacheMu sync.RWMutex
+	runtimePolicyCache   = make(map[string]cachedRuntimePolicy, 16)
+)
+
+type cachedRuntimePolicy struct {
+	policy    ManagedPolicy
+	lockedOut bool
+}
+
+func cloneManagedPolicy(p ManagedPolicy) ManagedPolicy {
+	if p.MaxParentalRating != nil {
+		v := *p.MaxParentalRating
+		p.MaxParentalRating = &v
+	}
+	cloneStrings := func(s []string) []string {
+		if len(s) == 0 {
+			return emptyPolicyStrings
+		}
+		return slices.Clone(s)
+	}
+	p.BlockedTags = cloneStrings(p.BlockedTags)
+	p.IncludeTags = cloneStrings(p.IncludeTags)
+	p.BlockUnratedItems = cloneStrings(p.BlockUnratedItems)
+	p.RestrictedFeatures = cloneStrings(p.RestrictedFeatures)
+	p.EnableContentDeletionFromFolders = cloneStrings(p.EnableContentDeletionFromFolders)
+	p.EnabledFolders = cloneStrings(p.EnabledFolders)
+	p.ExcludedSubFolders = cloneStrings(p.ExcludedSubFolders)
+	p.EnabledDevices = cloneStrings(p.EnabledDevices)
+	if len(p.AccessSchedules) == 0 {
+		p.AccessSchedules = emptyPolicySchedules
+	} else {
+		p.AccessSchedules = slices.Clone(p.AccessSchedules)
+	}
+	return p
+}
+
 // ParseRuntimePolicy keeps independently decidable catalog and login access
 // available when a stored playback permission has the wrong JSON type. Only
 // the four playback booleans are projected to false; this never repairs the
 // stored document, relaxes a write validator, or ignores malformed structure,
 // duplicate/case-aliased keys, or another access restriction.
 func ParseRuntimePolicy(raw json.RawMessage) (ManagedPolicy, error) {
-	return parseManagedPolicy(raw, true)
+	policy, _, err := parseRuntimePolicyCached(raw)
+	return policy, err
+}
+
+// parseRuntimePolicyCached memoizes the pure raw-bytes -> (ManagedPolicy, lockedOut)
+// parse in a bounded exact-byte cache. Any policy modification in storage yields
+// distinct JSON bytes and misses immediately with zero staleness.
+func parseRuntimePolicyCached(raw json.RawMessage) (ManagedPolicy, bool, error) {
+	if bytes.Equal(raw, emptyPolicyJSONObject) {
+		return DefaultManagedPolicy(), false, nil
+	}
+	if len(raw) > 0 && len(raw) <= runtimePolicyCacheMaxBytes {
+		runtimePolicyCacheMu.RLock()
+		entry, hit := runtimePolicyCache[string(raw)]
+		runtimePolicyCacheMu.RUnlock()
+		if hit {
+			return cloneManagedPolicy(entry.policy), entry.lockedOut, nil
+		}
+	}
+	policy, lockedOut, err := parseManagedPolicyWithLockout(raw, true)
+	if err != nil {
+		return ManagedPolicy{}, false, err
+	}
+	if len(raw) <= runtimePolicyCacheMaxBytes {
+		stored := cachedRuntimePolicy{policy: cloneManagedPolicy(policy), lockedOut: lockedOut}
+		key := string(raw)
+		runtimePolicyCacheMu.Lock()
+		if len(runtimePolicyCache) >= runtimePolicyCacheMaxEntries {
+			clear(runtimePolicyCache)
+		}
+		runtimePolicyCache[key] = stored
+		runtimePolicyCacheMu.Unlock()
+	}
+	return policy, lockedOut, nil
 }
 
 func parseManagedPolicy(raw json.RawMessage, runtimePlayback bool) (ManagedPolicy, error) {
+	policy, _, err := parseManagedPolicyWithLockout(raw, runtimePlayback)
+	return policy, err
+}
+
+func parseManagedPolicyWithLockout(raw json.RawMessage, runtimePlayback bool) (ManagedPolicy, bool, error) {
 	if len(raw) == 0 || len(raw) > MaxManagedPolicyBytes || !utf8.Valid(raw) {
-		return ManagedPolicy{}, managedUserFieldError("Policy", "policy must contain at most 128 KiB of UTF-8 JSON")
+		return ManagedPolicy{}, false, managedUserFieldError("Policy", "policy must contain at most 128 KiB of UTF-8 JSON")
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
 	nodes := 0
 	value, err := readPolicyValue(decoder, 0, &nodes)
 	if err != nil {
-		return ManagedPolicy{}, managedUserFieldError("Policy", "policy must contain bounded JSON with unique canonical keys")
+		return ManagedPolicy{}, false, managedUserFieldError("Policy", "policy must contain bounded JSON with unique canonical keys")
 	}
 	if _, err := decoder.Token(); err != io.EOF {
-		return ManagedPolicy{}, managedUserFieldError("Policy", "policy must contain one JSON object")
+		return ManagedPolicy{}, false, managedUserFieldError("Policy", "policy must contain one JSON object")
 	}
 	values, ok := value.(map[string]any)
 	if !ok {
-		return ManagedPolicy{}, managedUserFieldError("Policy", "policy must be a JSON object")
+		return ManagedPolicy{}, false, managedUserFieldError("Policy", "policy must be a JSON object")
 	}
 	policy := DefaultManagedPolicy()
+	lockedOut := false
 	cleaned := make(map[string]any, len(managedPolicyFieldNames))
 	for name, value := range values {
 		if strings.EqualFold(name, "LockedOutDate") || strings.EqualFold(name, "InvalidLoginAttemptCount") {
@@ -136,7 +222,10 @@ func parseManagedPolicy(raw json.RawMessage, runtimePlayback bool) (ManagedPolic
 			integer, numberErr := number.Int64()
 			if (name != "LockedOutDate" && name != "InvalidLoginAttemptCount") || !validNumber || numberErr != nil || integer < 0 ||
 				(name == "InvalidLoginAttemptCount" && integer > math.MaxInt32) {
-				return ManagedPolicy{}, managedUserFieldError("Policy."+name, "server-managed login state must use its canonical nonnegative integer type")
+				return ManagedPolicy{}, false, managedUserFieldError("Policy."+name, "server-managed login state must use its canonical nonnegative integer type")
+			}
+			if name == "LockedOutDate" && integer != 0 {
+				lockedOut = true
 			}
 			continue
 		}
@@ -153,32 +242,32 @@ func parseManagedPolicy(raw json.RawMessage, runtimePlayback bool) (ManagedPolic
 			}
 		}
 		if name != canonical || (value == nil && name != "MaxParentalRating") {
-			return ManagedPolicy{}, managedUserFieldError("Policy."+canonical, "field must use its canonical name and declared JSON type")
+			return ManagedPolicy{}, false, managedUserFieldError("Policy."+canonical, "field must use its canonical name and declared JSON type")
 		}
 		cleaned[name] = value
 	}
 	if schedules, found := cleaned["AccessSchedules"]; found {
 		list, ok := schedules.([]any)
 		if !ok {
-			return ManagedPolicy{}, managedUserFieldError("Policy.AccessSchedules", "access schedules must be an array")
+			return ManagedPolicy{}, false, managedUserFieldError("Policy.AccessSchedules", "access schedules must be an array")
 		}
 		for _, value := range list {
 			schedule, ok := value.(map[string]any)
 			if !ok || len(schedule) != 3 || schedule["DayOfWeek"] == nil || schedule["StartHour"] == nil || schedule["EndHour"] == nil {
-				return ManagedPolicy{}, managedUserFieldError("Policy.AccessSchedules", "every schedule requires DayOfWeek, StartHour, and EndHour")
+				return ManagedPolicy{}, false, managedUserFieldError("Policy.AccessSchedules", "every schedule requires DayOfWeek, StartHour, and EndHour")
 			}
 		}
 	}
 	encoded, err := json.Marshal(cleaned)
 	if err != nil || json.Unmarshal(encoded, &policy) != nil {
-		return ManagedPolicy{}, managedUserFieldError("Policy", "policy fields must use their declared JSON types")
+		return ManagedPolicy{}, false, managedUserFieldError("Policy", "policy fields must use their declared JSON types")
 	}
 	fields := make(map[string]string)
 	policy = canonicalManagedPolicy(policy, fields)
 	if len(fields) != 0 {
-		return ManagedPolicy{}, &ManagedUserValidationError{Fields: fields}
+		return ManagedPolicy{}, false, &ManagedUserValidationError{Fields: fields}
 	}
-	return policy, nil
+	return policy, lockedOut, nil
 }
 
 // ParseStoredManagedPolicy retains strict stored-document validation. Runtime
