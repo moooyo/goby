@@ -262,22 +262,29 @@ func addUserDataConditions(query Query, conditions []string, args []any, scopes 
 	if query.Resumable {
 		// The catalog's current duration is authoritative after file replacement
 		// or reprobe. Initial resume policy accepts 2% through less than 90% of
-		// media lasting at least two minutes. Numeric arithmetic avoids overflow.
-		conditions = append(conditions, "NOT i.is_folder", "i.media IS NOT NULL", fmt.Sprintf(`EXISTS (
-			SELECT 1 FROM user_item_data user_data
-			CROSS JOIN LATERAL (SELECT CASE
-				WHEN jsonb_typeof(i.media -> 'DurationTicks') = 'number'
-					AND (i.media ->> 'DurationTicks') ~ '^[0-9]{1,19}$'
-				THEN CASE WHEN (i.media ->> 'DurationTicks')::numeric <= 9223372036854775807
-					THEN (i.media ->> 'DurationTicks')::numeric ELSE 0 END
-				ELSE 0 END AS duration_ticks) runtime
-			WHERE user_data.user_id = $%d::text AND user_data.item_id = i.id
-				AND user_data.playback_position_ticks > 0 AND NOT user_data.played AND NOT user_data.hide_from_resume
-				AND runtime.duration_ticks >= %d
-				AND user_data.playback_position_ticks < runtime.duration_ticks
-				AND user_data.playback_position_ticks::numeric * 100 >= runtime.duration_ticks * 2
-				AND user_data.playback_position_ticks::numeric * 100 < runtime.duration_ticks * 90)`,
-			userParameter, minimumResumeDurationTicks))
+		// media lasting at least two minutes. Drive candidate selection from
+		// user_item_data via a de-correlated semi-join so PostgreSQL never scans
+		// the full items table, and evaluate DurationTicks once per candidate.
+		conditions = append(conditions, "NOT i.is_folder", "i.media IS NOT NULL",
+			fmt.Sprintf(`i.id IN (
+				SELECT user_data.item_id FROM user_item_data user_data
+				WHERE user_data.user_id = $%d::text
+					AND user_data.playback_position_ticks > 0 AND NOT user_data.played AND NOT user_data.hide_from_resume
+			)`, userParameter),
+			fmt.Sprintf(`EXISTS (
+				SELECT 1 FROM (SELECT CASE
+					WHEN jsonb_typeof(i.media -> 'DurationTicks') = 'number'
+						AND (i.media ->> 'DurationTicks') ~ '^[0-9]{1,19}$'
+					THEN CASE WHEN (i.media ->> 'DurationTicks')::numeric <= 9223372036854775807
+						THEN (i.media ->> 'DurationTicks')::numeric ELSE 0 END
+					ELSE 0 END AS duration_ticks OFFSET 0) runtime
+				JOIN user_item_data user_data ON user_data.user_id = $%d::text AND user_data.item_id = i.id
+				WHERE user_data.playback_position_ticks > 0 AND NOT user_data.played AND NOT user_data.hide_from_resume
+					AND runtime.duration_ticks >= %d
+					AND user_data.playback_position_ticks < runtime.duration_ticks
+					AND user_data.playback_position_ticks::numeric * 100 >= runtime.duration_ticks * 2
+					AND user_data.playback_position_ticks::numeric * 100 < runtime.duration_ticks * 90)`,
+				userParameter, minimumResumeDurationTicks))
 	}
 	return conditions, args
 }

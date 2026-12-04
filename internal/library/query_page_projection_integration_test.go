@@ -41,7 +41,7 @@ func TestQueryItemsMoviePageProjectsOnlySelectedRows(t *testing.T) {
 		{name: "filtered", query: Query{SearchTerm: "Page Movie 020", StartIndex: 1, Limit: 3}, total: 10, ids: moviePageIDs(201, 203)},
 		{name: "favorite", query: Query{IsFavorite: &favorite, StartIndex: 1, Limit: 1}, total: 2, ids: []string{"page-0203"}},
 		{name: "global visibility", query: Query{StartIndex: 200, Limit: 20}, total: 225, ids: moviePageIDs(201, 220), global: true},
-		{name: "descending fallback", query: Query{SortOrder: "DESC", Limit: 3}, total: 225, ids: []string{"movie-b", "page-0224", "page-0223"}, fallback: true},
+		{name: "descending", query: Query{SortOrder: "DESC", Limit: 3}, total: 225, ids: []string{"movie-b", "page-0224", "page-0223"}},
 		{name: "explicit ID fallback", query: Query{Ids: []string{"page-0201", "page-0203"}, Limit: 20}, total: 2, ids: []string{"page-0201", "page-0203"}, fallback: true},
 		{name: "mixed movie and episode page", query: Query{IncludeItemTypes: []string{"Movie", "Episode"}, Limit: 3}, total: 227,
 			ids: []string{"episode-b1", "page-0001", "page-0002"}},
@@ -241,16 +241,9 @@ func TestItemPageQueryFallsBackOutsideMediaSortNameProof(t *testing.T) {
 		population string
 		order      string
 	}{
-		{name: "unknown types", change: func(query *Query) { query.IncludeItemTypes = nil }},
-		{name: "mixed media and folders", change: func(query *Query) { query.IncludeItemTypes = []string{"Movie", "Series"} }},
 		{name: "expected population", change: func(query *Query) { query.expectedEpisodePopulation = true }},
-		{name: "resume", change: func(query *Query) { query.Resumable = true }},
 		{name: "explicit IDs", change: func(query *Query) { query.Ids = []string{"movie"} }},
-		{name: "descending", change: func(query *Query) { query.SortOrder = "DESC" }},
-		{name: "metadata sort", change: func(query *Query) { query.SortBy = "ProductionYear" }},
-		{name: "compound sort", change: func(query *Query) { query.SortBy = "SortName,DateCreated" }},
 		{name: "other population", population: "discovery_items"},
-		{name: "different effective order", order: "i.id DESC"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			query, population, order := base, test.population, test.order

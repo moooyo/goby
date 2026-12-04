@@ -161,8 +161,9 @@ func (s *Store) claimExecution(ctx context.Context, runID, childID, token string
 		}
 		if isMediaAnalysisExecution(run.TaskKey) {
 			var busy bool
-			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM task_run_children c JOIN task_runs r ON r.id=c.run_id
-				WHERE r.task_key=ANY($1::text[]) AND c.state IN ('queued','running') AND c.executor_token IS NOT NULL)`,
+			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM task_runs r JOIN task_run_children c ON c.run_id=r.id
+				WHERE r.state IN ('pending','running','stopping') AND r.task_key=ANY($1::text[])
+				AND c.state IN ('queued','running') AND c.executor_token IS NOT NULL)`,
 				mediaAnalysisExecutionKeys()).Scan(&busy); err != nil {
 				return err
 			}

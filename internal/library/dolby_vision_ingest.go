@@ -130,8 +130,9 @@ func SnapshotDolbyVisionVerificationChildren(tx OwnedTx, runID string) (int64, e
 		return 0, ErrInvalidInput
 	}
 	tag, err := tx.Exec(`WITH chosen AS (
-		SELECT l.id,l.name,(SELECT max(c.created_at) FROM task_run_children c JOIN task_runs previous ON previous.id=c.run_id
-			WHERE c.library_id=l.id AND previous.task_key=run.task_key) AS last_served
+		SELECT l.id,l.name,(SELECT c.created_at FROM task_runs previous JOIN task_run_children c ON c.run_id=previous.id
+			WHERE previous.task_key=run.task_key AND c.library_id=l.id
+			ORDER BY previous.created_at DESC, c.created_at DESC LIMIT 1) AS last_served
 		FROM task_runs run CROSS JOIN libraries l WHERE run.id=$1 AND l.collection_type IN ('movies','tvshows','mixed') AND EXISTS(
 			SELECT 1 FROM dolby_vision_verifications q JOIN scan_jobs j ON j.id=q.scan_job_id JOIN items i ON i.id=q.item_id
 			WHERE i.library_id=l.id AND `+dolbyVisionVerificationDueSQL+`)

@@ -331,13 +331,24 @@ func (s *Store) listChildren(ctx context.Context, runID string, page Page, activ
 	result := ChildPage{Items: []Child{}, StartIndex: page.StartIndex, Limit: page.Limit}
 	var exists bool
 	var raw []byte
-	err = s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM task_runs WHERE id = $1),
-        (SELECT count(*) FROM task_run_children WHERE run_id = $1
-            AND (NOT $4 OR state IN ('waiting','queued','running') AND (seek_not_before IS NULL OR seek_not_before<=statement_timestamp()))),
+	// Split activeOnly into two static queries so PostgreSQL's generic prepared
+	// statement plan keeps using task_run_children_dispatch_idx instead of
+	// scanning every historical/completed child of the run.
+	query := `SELECT EXISTS(SELECT 1 FROM task_runs WHERE id = $1),
+        (SELECT count(*) FROM task_run_children WHERE run_id = $1),
         COALESCE((SELECT jsonb_agg(to_jsonb(p) ORDER BY p.ordinal, p.id)
             FROM (SELECT * FROM task_run_children WHERE run_id = $1
-                AND (NOT $4 OR state IN ('waiting','queued','running') AND (seek_not_before IS NULL OR seek_not_before<=statement_timestamp()))
-                ORDER BY ordinal, id LIMIT $2 OFFSET $3) p), '[]'::jsonb)`, runID, page.Limit, page.StartIndex, activeOnly).
+                ORDER BY ordinal, id LIMIT $2 OFFSET $3) p), '[]'::jsonb)`
+	if activeOnly {
+		query = `SELECT EXISTS(SELECT 1 FROM task_runs WHERE id = $1),
+        (SELECT count(*) FROM task_run_children WHERE run_id = $1
+            AND state IN ('waiting','queued','running') AND (seek_not_before IS NULL OR seek_not_before<=statement_timestamp())),
+        COALESCE((SELECT jsonb_agg(to_jsonb(p) ORDER BY p.ordinal, p.id)
+            FROM (SELECT * FROM task_run_children WHERE run_id = $1
+                AND state IN ('waiting','queued','running') AND (seek_not_before IS NULL OR seek_not_before<=statement_timestamp())
+                ORDER BY ordinal, id LIMIT $2 OFFSET $3) p), '[]'::jsonb)`
+	}
+	err = s.pool.QueryRow(ctx, query, runID, page.Limit, page.StartIndex).
 		Scan(&exists, &result.TotalRecordCount, &raw)
 	if err != nil {
 		return ChildPage{}, fmt.Errorf("list task children: %w", err)
