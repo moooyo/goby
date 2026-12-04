@@ -322,6 +322,14 @@ func (s *Store) publishMetadataIngestNFO(ctx context.Context, operation *Primary
 			if err := recordNFORecovery(ctx, tx, target, evidence); err != nil {
 				return false, err
 			}
+			// Pause automatic hourly NFO re-reads while recovery owns this damaged
+			// sidecar. Successful recovery (or a later scan observing a changed
+			// file/directory) resets nfo_retry_at back to '-infinity'.
+			if _, err := tx.Exec(ctx, `UPDATE local_metadata_ingest SET nfo_attempts=$3, nfo_retry_at='infinity'
+				WHERE item_id=$1 AND scan_job_id=$2 AND import_nfo`,
+				target.id, target.jobID, localMetadataIngestMaxAttempts); err != nil {
+				return false, err
+			}
 			parseErr = errMetadataIngestNFOHandedOff
 		}
 		if err := checkTaskIngestFence(ctx, tx, grant); err != nil {

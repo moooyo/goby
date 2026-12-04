@@ -33,7 +33,14 @@ func (executor mediaAnalysisTaskExecutor) admission(tx library.OwnedTx, request 
 	}
 	// The task store has already checked the actor and exact target membership.
 	// This library callback snapshots only data while the SQL owner is held.
-	binding, err := library.PrepareAnalysis(tx, executor.key, request.Selection, profile)
+	automatic := request.Source == "schedule" || request.Source == "startup" || request.Source == "system_event"
+	options := library.AnalysisAdmissionOptions{
+		SkipSettled: automatic && !request.Selection.Force,
+	}
+	if options.SkipSettled && executor.key == library.TaskPreviewGenerationKey && executor.runtime != nil && executor.runtime.cache != nil {
+		options.PreviewCached = executor.runtime.cache.Has
+	}
+	binding, err := library.PrepareAnalysisWithOptions(tx, executor.key, request.Selection, profile, options)
 	if err != nil {
 		return tasks.AnalysisAdmissionBinding{}, err
 	}
@@ -148,6 +155,22 @@ func (r *mediaAnalysisRuntime) introSourceFeatures(ctx context.Context, task tas
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(work.Profile.MaxItemRuntimeSeconds)*time.Second)
 	defer cancel()
 	task = task.WithContext(ctx)
+	if source.Size <= 0 || source.Size > work.Profile.MaxSourceBytes {
+		return library.AnalysisFeatures{}, media.ErrAnalysisUnproven
+	}
+	if !work.Force {
+		value, cached, err := r.server.library.GetAnalysisFeatures(ctx, task.ChildID, source.ItemID, task.Fence)
+		if err != nil {
+			return library.AnalysisFeatures{}, err
+		}
+		if cached {
+			if value.AlgorithmProfile != work.Execution.IntroProfile || len(value.RawFingerprint) == 0 ||
+				value.FingerprintEndSeconds != introskipper.FingerprintEndSeconds(source.DurationTicks, work.Execution.IntroSkipperOptions) {
+				return library.AnalysisFeatures{}, library.ErrAnalysisSourceChanged
+			}
+			return value, nil
+		}
+	}
 	file, opened, err := r.server.library.OpenAnalysisSource(ctx, task.ChildID, source.ItemID, task.Fence)
 	if err != nil {
 		return library.AnalysisFeatures{}, err
@@ -163,22 +186,11 @@ func (r *mediaAnalysisRuntime) introSourceFeatures(ctx context.Context, task tas
 		opened.Item.Media.DurationTicks != source.DurationTicks {
 		return library.AnalysisFeatures{}, media.ErrAnalysisUnproven
 	}
-	value, cached, err := r.server.library.GetAnalysisFeatures(ctx, task.ChildID, source.ItemID, task.Fence)
-	if err != nil {
-		return library.AnalysisFeatures{}, err
-	}
-	if cached {
-		if value.AlgorithmProfile != work.Execution.IntroProfile || len(value.RawFingerprint) == 0 ||
-			value.FingerprintEndSeconds != introskipper.FingerprintEndSeconds(source.DurationTicks, work.Execution.IntroSkipperOptions) {
-			return library.AnalysisFeatures{}, library.ErrAnalysisSourceChanged
-		}
-		return value, nil
-	}
 	digest, err := analysisSourceDigest(ctx, file, source.Size, work.Profile.MaxSourceBytes)
 	if err != nil {
 		return library.AnalysisFeatures{}, err
 	}
-	value = library.AnalysisFeatures{ContentSHA256: digest, AlgorithmProfile: work.Execution.IntroProfile,
+	value := library.AnalysisFeatures{ContentSHA256: digest, AlgorithmProfile: work.Execution.IntroProfile,
 		RawFingerprint: []uint32{}}
 	info := *opened.Item.Media
 	audio, hasAudio := media.SelectIntroSkipperAudioStream(info, "", true)
@@ -218,6 +230,14 @@ func (r *mediaAnalysisRuntime) executePreviewAnalysis(ctx context.Context, task 
 	defer cancel()
 	task = task.WithContext(ctx)
 	source := work.Sources[0]
+	if source.Size <= 0 || source.Size > work.Profile.MaxSourceBytes {
+		return media.ErrAnalysisUnproven
+	}
+	if reused, err := r.reusePreview(ctx, task, work); err != nil {
+		return err
+	} else if reused {
+		return progress(tasks.Progress{Processed: 1})
+	}
 	file, opened, err := r.server.library.OpenAnalysisSource(ctx, task.ChildID, source.ItemID, task.Fence)
 	if err != nil {
 		return err
@@ -232,11 +252,6 @@ func (r *mediaAnalysisRuntime) executePreviewAnalysis(ctx context.Context, task 
 	if opened.Item.Media == nil || opened.Size != source.Size || opened.Size > work.Profile.MaxSourceBytes ||
 		opened.Item.Media.DurationTicks != source.DurationTicks {
 		return media.ErrAnalysisUnproven
-	}
-	if reused, err := r.reusePreview(ctx, task, work); err != nil {
-		return err
-	} else if reused {
-		return progress(tasks.Progress{Processed: 1})
 	}
 	publication, previews, err := r.buildPreview(ctx, work, source, file, *opened.Item.Media)
 	if err != nil {

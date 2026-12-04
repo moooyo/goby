@@ -378,59 +378,65 @@ func (s *Store) finishTask(task *scanTask, status, message string) error {
 			if _, err := tx.Exec("UPDATE libraries SET last_scan_at = clock_timestamp() WHERE id = $1", finished.LibraryID); err != nil {
 				return err
 			}
-			var detectIntros, generatePreviews, generateBackgrounds, generateWaveforms, detectCredits, generateSubtitleTimelines, downloadImages bool
-			if err := tx.QueryRow(`SELECT collection_type='tvshows'
-				AND COALESCE((options->>'EnableIntroDetection')::boolean,false),
-				collection_type IN ('movies','tvshows','mixed')
-				AND COALESCE((options->>'EnablePreviewGeneration')::boolean,false),
-				collection_type IN ('movies','tvshows','mixed')
-				AND COALESCE((options->>'EnableBackgroundPreviewGeneration')::boolean,false),
-				collection_type IN ('movies','tvshows','mixed')
-				AND COALESCE((options->>'EnableAudioWaveformGeneration')::boolean,false),
-				collection_type IN ('movies','tvshows','mixed')
-				AND COALESCE((options->>'EnableCreditsDetection')::boolean,false),
-				collection_type IN ('movies','tvshows','mixed')
-				AND COALESCE((options->>'EnableSubtitleTimelineGeneration')::boolean,false),
-				collection_type IN ('movies','tvshows','mixed')
-				AND COALESCE((options->>'EnableOnlineImages')::boolean,false)
-				FROM libraries WHERE id=$1`, finished.LibraryID).Scan(&detectIntros, &generatePreviews, &generateBackgrounds, &generateWaveforms, &detectCredits, &generateSubtitleTimelines, &downloadImages); err != nil {
-				return err
-			}
-			if detectIntros {
-				// A dedicated signal follows both independent and task-owned scans.
-				// It must not re-emit LibraryChanged and recursively schedule scans.
-				if err := systemevents.RecordForLibrary(tx.Exec, systemevents.IntroAnalysisRequested, finished.LibraryID); err != nil {
+			// A targeted scan (for example from realtime directory watch) that
+			// produced no catalog mutations must not broadcast library-wide
+			// analysis or sidecar events.
+			emitPostScanEvents := len(finished.TargetPaths) == 0 || finished.Added > 0 || finished.Updated > 0 || task.catalogDeleted
+			if emitPostScanEvents {
+				var detectIntros, generatePreviews, generateBackgrounds, generateWaveforms, detectCredits, generateSubtitleTimelines, downloadImages bool
+				if err := tx.QueryRow(`SELECT collection_type='tvshows'
+					AND COALESCE((options->>'EnableIntroDetection')::boolean,false),
+					collection_type IN ('movies','tvshows','mixed')
+					AND COALESCE((options->>'EnablePreviewGeneration')::boolean,false),
+					collection_type IN ('movies','tvshows','mixed')
+					AND COALESCE((options->>'EnableBackgroundPreviewGeneration')::boolean,false),
+					collection_type IN ('movies','tvshows','mixed')
+					AND COALESCE((options->>'EnableAudioWaveformGeneration')::boolean,false),
+					collection_type IN ('movies','tvshows','mixed')
+					AND COALESCE((options->>'EnableCreditsDetection')::boolean,false),
+					collection_type IN ('movies','tvshows','mixed')
+					AND COALESCE((options->>'EnableSubtitleTimelineGeneration')::boolean,false),
+					collection_type IN ('movies','tvshows','mixed')
+					AND COALESCE((options->>'EnableOnlineImages')::boolean,false)
+					FROM libraries WHERE id=$1`, finished.LibraryID).Scan(&detectIntros, &generatePreviews, &generateBackgrounds, &generateWaveforms, &detectCredits, &generateSubtitleTimelines, &downloadImages); err != nil {
 					return err
 				}
-			}
-			if generatePreviews {
-				if err := systemevents.RecordForLibrary(tx.Exec, systemevents.PreviewGenerationRequested, finished.LibraryID); err != nil {
-					return err
+				if detectIntros {
+					// A dedicated signal follows both independent and task-owned scans.
+					// It must not re-emit LibraryChanged and recursively schedule scans.
+					if err := systemevents.RecordForLibrary(tx.Exec, systemevents.IntroAnalysisRequested, finished.LibraryID); err != nil {
+						return err
+					}
 				}
-			}
-			if generateBackgrounds {
-				if err := systemevents.RecordForLibrary(tx.Exec, systemevents.BackgroundPreviewGenerationRequested, finished.LibraryID); err != nil {
-					return err
+				if generatePreviews {
+					if err := systemevents.RecordForLibrary(tx.Exec, systemevents.PreviewGenerationRequested, finished.LibraryID); err != nil {
+						return err
+					}
 				}
-			}
-			if generateWaveforms {
-				if err := systemevents.RecordForLibrary(tx.Exec, systemevents.AudioWaveformGenerationRequested, finished.LibraryID); err != nil {
-					return err
+				if generateBackgrounds {
+					if err := systemevents.RecordForLibrary(tx.Exec, systemevents.BackgroundPreviewGenerationRequested, finished.LibraryID); err != nil {
+						return err
+					}
 				}
-			}
-			if detectCredits {
-				if err := systemevents.RecordForLibrary(tx.Exec, systemevents.CreditsAnalysisRequested, finished.LibraryID); err != nil {
-					return err
+				if generateWaveforms {
+					if err := systemevents.RecordForLibrary(tx.Exec, systemevents.AudioWaveformGenerationRequested, finished.LibraryID); err != nil {
+						return err
+					}
 				}
-			}
-			if generateSubtitleTimelines {
-				if err := systemevents.RecordForLibrary(tx.Exec, systemevents.SubtitleTimelineGenerationRequested, finished.LibraryID); err != nil {
-					return err
+				if detectCredits {
+					if err := systemevents.RecordForLibrary(tx.Exec, systemevents.CreditsAnalysisRequested, finished.LibraryID); err != nil {
+						return err
+					}
 				}
-			}
-			if downloadImages {
-				if err := systemevents.RecordForLibrary(tx.Exec, systemevents.OnlineImagesRequested, finished.LibraryID); err != nil {
-					return err
+				if generateSubtitleTimelines {
+					if err := systemevents.RecordForLibrary(tx.Exec, systemevents.SubtitleTimelineGenerationRequested, finished.LibraryID); err != nil {
+						return err
+					}
+				}
+				if downloadImages {
+					if err := systemevents.RecordForLibrary(tx.Exec, systemevents.OnlineImagesRequested, finished.LibraryID); err != nil {
+						return err
+					}
 				}
 			}
 		}

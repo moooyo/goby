@@ -548,8 +548,17 @@ func (s *Store) publishVideoSeekIngest(ctx context.Context, grant *internalTaskS
 	if err := checkVideoSeekIngestTarget(ctx, tx, grant, prepared.target, prepared.snapshot, true); err != nil {
 		return false, err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE video_seek_ingest SET indexes=$2,retry_at=CASE WHEN $2::jsonb IS NULL
-		THEN clock_timestamp()+interval '24 hours' ELSE 'infinity' END WHERE item_id=$1`, prepared.target.itemID, prepared.encoded); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE video_seek_ingest
+		SET indexes=CASE
+				WHEN $2::jsonb IS NOT NULL THEN $2::jsonb
+				WHEN isfinite(retry_at) THEN '[]'::jsonb
+				ELSE NULL
+			END,
+			retry_at=CASE
+				WHEN $2::jsonb IS NOT NULL OR isfinite(retry_at) THEN 'infinity'
+				ELSE clock_timestamp()+interval '24 hours'
+			END
+		WHERE item_id=$1`, prepared.target.itemID, prepared.encoded); err != nil {
 		return false, err
 	}
 	deadline, _ := tx.(*ownedTx).ctx.Deadline()

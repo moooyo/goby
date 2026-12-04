@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -18,10 +20,10 @@ const (
 	defaultPreextractIdleCooldown     = 30 * time.Second
 	defaultPreextractSweepInterval    = 5 * time.Minute
 	defaultPreextractPollInterval     = 1 * time.Second
-	defaultPreextractFailureBackoff   = 6 * time.Hour
 	defaultPreextractHighWaterPercent = 85
 	defaultPreextractBatchLimit       = 256
 	maxPreextractFailureEntries       = 4096
+	preextractFailedFilename          = ".preextract-failed.json"
 )
 
 type subtitlePreextractorOptions struct {
@@ -49,8 +51,11 @@ type subtitlePreextractor struct {
 	failureBackoff   time.Duration
 	highWaterPercent int
 	batchLimit       int
+	failedPath       string
 
 	mu            sync.Mutex
+	dirty         bool
+	sweepGen      uint64
 	cooldownUntil time.Time
 	activeItem    string
 	activeSource  string
@@ -78,9 +83,6 @@ func newSubtitlePreextractorWithOptions(s *Server, opts subtitlePreextractorOpti
 	if opts.pollInterval <= 0 {
 		opts.pollInterval = defaultPreextractPollInterval
 	}
-	if opts.failureBackoff <= 0 {
-		opts.failureBackoff = defaultPreextractFailureBackoff
-	}
 	if opts.highWaterPercent <= 0 || opts.highWaterPercent > 100 {
 		opts.highWaterPercent = defaultPreextractHighWaterPercent
 	}
@@ -88,6 +90,10 @@ func newSubtitlePreextractorWithOptions(s *Server, opts subtitlePreextractorOpti
 		opts.batchLimit = defaultPreextractBatchLimit
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	var failedPath string
+	if s.subtitleExtractions.disk.dir != "" {
+		failedPath = filepath.Join(s.subtitleExtractions.disk.dir, preextractFailedFilename)
+	}
 	p := &subtitlePreextractor{
 		server:           s,
 		ctx:              ctx,
@@ -100,9 +106,12 @@ func newSubtitlePreextractorWithOptions(s *Server, opts subtitlePreextractorOpti
 		failureBackoff:   opts.failureBackoff,
 		highWaterPercent: opts.highWaterPercent,
 		batchLimit:       opts.batchLimit,
+		failedPath:       failedPath,
+		dirty:            true,
 		cooldownUntil:    time.Now().Add(opts.idleCooldown),
 		failed:           make(map[string]time.Time),
 	}
+	p.loadPersistedFailures()
 	go p.run()
 	return p
 }
@@ -138,6 +147,11 @@ func (p *subtitlePreextractor) TriggerSweep() {
 	if p == nil {
 		return
 	}
+	p.mu.Lock()
+	p.dirty = true
+	p.sweepGen++
+	p.cursor = nil
+	p.mu.Unlock()
 	select {
 	case p.wake <- struct{}{}:
 	default:
@@ -226,61 +240,100 @@ func (p *subtitlePreextractor) isSystemIdle(ctx context.Context) bool {
 
 func (p *subtitlePreextractor) run() {
 	defer close(p.done)
+	retryDelay := time.Duration(0)
 	for p.ctx.Err() == nil {
-		wait := p.nextWaitDuration()
-		timer := time.NewTimer(wait)
-		select {
-		case <-p.ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
-		case <-p.wake:
-			timer.Stop()
+		p.mu.Lock()
+		dirty := p.dirty
+		cooldown := time.Until(p.cooldownUntil)
+		p.mu.Unlock()
+
+		if !dirty {
+			retryDelay = 0
+			select {
+			case <-p.ctx.Done():
+				return
+			case <-p.wake:
+				continue
+			}
+		}
+
+		wait := cooldown
+		if retryDelay > wait {
+			wait = retryDelay
+		}
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-p.ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			case <-p.wake:
+				timer.Stop()
+				retryDelay = 0
+				continue
+			}
 		}
 		if p.ctx.Err() != nil {
 			return
 		}
-		p.sweepOnce()
+		if p.sweepOnce() {
+			retryDelay = p.sweepInterval
+		} else {
+			retryDelay = 0
+		}
 	}
 }
 
-func (p *subtitlePreextractor) nextWaitDuration() time.Duration {
-	p.mu.Lock()
-	rem := time.Until(p.cooldownUntil)
-	p.mu.Unlock()
-	if rem > 0 {
-		return rem
-	}
-	return p.sweepInterval
-}
-
-func (p *subtitlePreextractor) sweepOnce() {
+// sweepOnce drains pending embedded text subtitle candidates while the server
+// remains idle. It returns true only when work was deferred by foreground
+// activity or a transient read error and should be retried later.
+func (p *subtitlePreextractor) sweepOnce() (needsRetry bool) {
 	s := p.server
 	disk := s.subtitleExtractions.disk
+	p.mu.Lock()
+	gen := p.sweepGen
+	p.mu.Unlock()
+
+	markClean := func() {
+		p.mu.Lock()
+		if p.sweepGen == gen {
+			p.dirty = false
+		}
+		p.mu.Unlock()
+	}
+
 	if disk == nil || disk.highWaterReached(p.highWaterPercent) {
-		return
+		markClean()
+		return false
 	}
 	if !s.currentSettingsSnapshot().Transcoding.EnableSubtitleExtraction {
-		return
+		markClean()
+		return false
 	}
 	if !p.isSystemIdle(p.ctx) {
-		return
+		return true
 	}
 	toolPath, toolInfo := subtitleExtractionTool(s.cfg.FFmpegPath)
 	if toolInfo == nil {
-		return
+		markClean()
+		return false
 	}
 	toolDigest, ok := subtitleExtractionToolDigest(toolPath, toolInfo)
 	if !ok || toolDigest == "" {
-		return
+		markClean()
+		return false
 	}
-	const maxPagesPerSweep = 8
-	for page := 0; page < maxPagesPerSweep; page++ {
-		if p.ctx.Err() != nil || disk.highWaterReached(p.highWaterPercent) {
-			return
+	for {
+		if p.ctx.Err() != nil {
+			return false
 		}
-		if !s.currentSettingsSnapshot().Transcoding.EnableSubtitleExtraction || !p.isSystemIdle(p.ctx) {
-			return
+		if disk.highWaterReached(p.highWaterPercent) || !s.currentSettingsSnapshot().Transcoding.EnableSubtitleExtraction {
+			markClean()
+			return false
+		}
+		if !p.isSystemIdle(p.ctx) {
+			return true
 		}
 		p.mu.Lock()
 		cursor := p.cursor
@@ -289,18 +342,18 @@ func (p *subtitlePreextractor) sweepOnce() {
 		candidates, nextCursor, err := s.library.ListEmbeddedTextSubtitleCandidatesAfter(listCtx, cursor, p.batchLimit)
 		cancel()
 		if err != nil {
-			return
+			return true
 		}
-		attempted := false
 		for _, cand := range candidates {
-			if p.ctx.Err() != nil || disk.highWaterReached(p.highWaterPercent) {
-				return
+			if p.ctx.Err() != nil {
+				return false
 			}
-			if !s.currentSettingsSnapshot().Transcoding.EnableSubtitleExtraction {
-				return
+			if disk.highWaterReached(p.highWaterPercent) || !s.currentSettingsSnapshot().Transcoding.EnableSubtitleExtraction {
+				markClean()
+				return false
 			}
 			if !p.isSystemIdle(p.ctx) {
-				return
+				return true
 			}
 			diskKey := subtitleDiskKey(cand.ItemID, cand.SourceID, cand.Version, toolDigest)
 			if diskKey == "" || disk.Has(diskKey) {
@@ -309,17 +362,17 @@ func (p *subtitlePreextractor) sweepOnce() {
 			if p.isFailedBackedOff(diskKey) {
 				continue
 			}
-			attempted = true
 			yielded := p.preextractOne(cand, toolPath, toolInfo, toolDigest, diskKey)
 			if yielded {
-				return
+				return true
 			}
 		}
 		p.mu.Lock()
 		p.cursor = nextCursor
 		p.mu.Unlock()
-		if nextCursor == nil || attempted {
-			return
+		if nextCursor == nil {
+			markClean()
+			return false
 		}
 	}
 }
@@ -331,7 +384,7 @@ func (p *subtitlePreextractor) isFailedBackedOff(key string) bool {
 	if !ok {
 		return false
 	}
-	if time.Now().Before(exp) {
+	if exp.IsZero() || time.Now().Before(exp) {
 		return true
 	}
 	delete(p.failed, key)
@@ -340,11 +393,10 @@ func (p *subtitlePreextractor) isFailedBackedOff(key string) bool {
 
 func (p *subtitlePreextractor) recordFailure(key string) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	now := time.Now()
 	if len(p.failed) >= maxPreextractFailureEntries {
 		for k, exp := range p.failed {
-			if !now.Before(exp) {
+			if !exp.IsZero() && !now.Before(exp) {
 				delete(p.failed, k)
 			}
 		}
@@ -356,7 +408,70 @@ func (p *subtitlePreextractor) recordFailure(key string) {
 			}
 		}
 	}
-	p.failed[key] = now.Add(p.failureBackoff)
+	var exp time.Time
+	if p.failureBackoff > 0 {
+		exp = now.Add(p.failureBackoff)
+	}
+	p.failed[key] = exp
+	snapshot := make([]string, 0, len(p.failed))
+	for k, e := range p.failed {
+		if e.IsZero() || now.Before(e) {
+			snapshot = append(snapshot, k)
+		}
+	}
+	failedPath := p.failedPath
+	p.mu.Unlock()
+	if failedPath != "" && p.failureBackoff == 0 {
+		p.savePersistedFailures(failedPath, snapshot)
+	}
+}
+
+func (p *subtitlePreextractor) loadPersistedFailures() {
+	if p.failedPath == "" || p.failureBackoff > 0 {
+		return
+	}
+	raw, err := os.ReadFile(p.failedPath)
+	if err != nil || len(raw) == 0 || len(raw) > 512<<10 {
+		return
+	}
+	var keys []string
+	if json.Unmarshal(raw, &keys) != nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, key := range keys {
+		if len(p.failed) >= maxPreextractFailureEntries {
+			break
+		}
+		if len(key) == 64 {
+			p.failed[key] = time.Time{}
+		}
+	}
+}
+
+func (p *subtitlePreextractor) savePersistedFailures(path string, keys []string) {
+	encoded, err := json.Marshal(keys)
+	if err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".preextract-failed-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(encoded); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+	}
 }
 
 func randomPreextractAttemptID() string {

@@ -316,6 +316,21 @@ func (s *Store) Begin(ctx context.Context, key string, reserveBytes int64) (*Bui
 	}
 }
 
+// Has reports whether a sealed generation with the exact expected seal is
+// currently tracked as live in memory without performing filesystem I/O.
+func (s *Store) Has(key, expectedSeal string) bool {
+	if s == nil || !keyPattern.MatchString(key) || !keyPattern.MatchString(expectedSeal) {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing {
+		return false
+	}
+	state := s.entries[key]
+	return state != nil && !state.deleting && !state.invalid && !state.missing && state.entry.Seal == expectedSeal
+}
+
 // Acquire verifies the caller's expected seal and selected content hash before
 // handing out an independent read-only descriptor positioned at byte zero.
 func (s *Store) Acquire(ctx context.Context, key, expectedSeal, name string) (*Lease, error) {

@@ -690,6 +690,7 @@ func (state *scanState) publishScannedMedia(path, kind string, current hierarchy
 		}
 		// Fallback from warm prefetch: load the complete stored record so full
 		// publishScannedMediaAttempt has complete media/local/automatic snapshots.
+		input.warmImageHint = input.warmPrefetched
 		input.warmPrefetched = nil
 		stored, err := state.findStoredFileForRole(filepath.ToSlash(path), input.info, scannedRoleOrdinary)
 		if errors.Is(err, errScannedMediaRoleConflict) {
@@ -892,6 +893,11 @@ func (state *scanState) publishScannedMediaAttempt(path, kind string, current hi
 	var pathErr error
 	var provedAbsentNFO, knownNoDiskSubtitles, knownNoDiskImages bool
 	writableRecovery := scanIngestVideoLibrary(state.library) && state.store.nfoRecoveryWritable(state.root)
+	var verifiedStoredImages bool
+	warmHint := input.warmImageHint
+	if warmHint != nil && warmHint.id != stored.id {
+		warmHint = nil
+	}
 	if err := input.primary.runPublicationMetadata(input.primary.publicationIO, func(ctx context.Context) error {
 		var err error
 		switch {
@@ -923,8 +929,12 @@ func (state *scanState) publishScannedMediaAttempt(path, kind string, current hi
 				if state.cacheWalkSubtitlesAbsent(directoryPath, dirStat, path) {
 					knownNoDiskSubtitles = true
 				}
-				if EffectiveLibraryOptions(state.library).EnableLocalImages && state.cacheWalkImagesAbsent(directoryPath, dirStat, itemType, path, false) {
-					knownNoDiskImages = true
+				if EffectiveLibraryOptions(state.library).EnableLocalImages {
+					if state.cacheWalkImagesAbsent(directoryPath, dirStat, itemType, path, false) {
+						knownNoDiskImages = true
+					} else if warmHint != nil && !warmHint.pendingImages && stored.hasLocalImages && warmHint.imagesPrefetched {
+						verifiedStoredImages = state.verifyWarmLocalImagesUnchanged(directoryPath, dirStat, itemType, path, false, warmHint.storedImages)
+					}
 				}
 			}
 		}
@@ -1052,6 +1062,17 @@ func (state *scanState) publishScannedMediaAttempt(path, kind string, current hi
 		stored.local.hash != local.hash || stored.local.path != local.path || !stored.local.pair.same(local.pair) || !reflect.DeepEqual(stored.local.value, local.value)
 	if stored.id != "" && !changed {
 		completionRequired = state.task.job.TaskChildID != ""
+		var imagesProvenUnchanged bool
+		if warmHint != nil && !warmHint.pendingImages {
+			_, extractorEnabled := state.store.prober.(embeddedArtworkExtractor)
+			needsDeferredEmbeddedArt := itemType == "Audio" && warmHint.hasAttachedPicture && !warmHint.hasCachedEmbeddedArt &&
+				extractorEnabled && EffectiveLibraryOptions(state.library).EnableLocalImages && EffectiveLibraryOptions(state.library).EnableEmbeddedArtwork
+			imagesProvenUnchanged = !needsDeferredEmbeddedArt &&
+				((!stored.hasLocalImages && knownNoDiskImages) || (deferred.images && stored.hasLocalImages && verifiedStoredImages))
+			if deferred.images && imagesProvenUnchanged {
+				deferred.images = false
+			}
+		}
 		if err := state.queueCachedIngestWork(stored, path, input.primary, deferred, seek, audioTiming, dolbyVision, nfoProof, checkPair); err != nil {
 			return err
 		}
@@ -1070,9 +1091,9 @@ func (state *scanState) publishScannedMediaAttempt(path, kind string, current hi
 				return err
 			}
 		}
-		combineCompletion := !deferred.images && state.task.job.TaskChildID != "" && !stored.hasLocalImages &&
+		combineCompletion := !deferred.images && !imagesProvenUnchanged && state.task.job.TaskChildID != "" && !stored.hasLocalImages &&
 			EffectiveLibraryOptions(state.library).EnableLocalImages
-		if !deferred.images && !combineCompletion {
+		if !deferred.images && !combineCompletion && !imagesProvenUnchanged {
 			if sidecarsUnchanged {
 				if EffectiveLibraryOptions(state.library).EnableLocalImages {
 					if err := state.store.CheckOwnership(state.task.ctx); err != nil {

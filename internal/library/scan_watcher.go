@@ -59,6 +59,17 @@ func watcherIgnoredFilename(name string) bool {
 	return strings.HasSuffix(lower, ".crdownload") || strings.HasSuffix(lower, ".swp") || strings.HasSuffix(lower, ".swx")
 }
 
+// watcherManagedSidecarSubdir matches Goby-owned artifact subdirectories under
+// backdrops/ so background clip, waveform, and subtitle-timeline writes never
+// trigger self-feedback directory rescans while user theme videos in backdrops/
+// remain observed.
+func watcherManagedSidecarSubdir(parentDir, name string) bool {
+	if name == "" || !strings.EqualFold(filepath.Base(parentDir), "backdrops") {
+		return false
+	}
+	return name == "goby" || name == "goby-waveforms" || name == "goby-subtitle-timelines"
+}
+
 func (s *Store) notifyWatcherRefresh() {
 	if s == nil || s.localWatcher == nil {
 		return
