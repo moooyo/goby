@@ -14,8 +14,13 @@ func backupPublishedHex(value string, length int) bool {
 	if len(value) != length {
 		return false
 	}
-	decoded, err := hex.DecodeString(value)
-	return err == nil && hex.EncodeToString(decoded) == value
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // BackupPublicationFingerprint binds the observable completion to one exact

@@ -198,20 +198,25 @@ func statBackgroundClip(root *os.Root, sourceName, sourceSnapshot string) (backg
 }
 
 func readBackgroundClip(root *os.Root, sourceName, sourceSnapshot string) (*os.File, backgroundClipManifest, BackgroundClipArtifact, error) {
+	file, _, value, artifact, err := readBackgroundClipInfo(root, sourceName, sourceSnapshot)
+	return file, value, artifact, err
+}
+
+func readBackgroundClipInfo(root *os.Root, sourceName, sourceSnapshot string) (*os.File, os.FileInfo, backgroundClipManifest, BackgroundClipArtifact, error) {
 	var value backgroundClipManifest
 	if _, err := readBackgroundClipJSON(root, "manifest.json", &value); err != nil {
-		return nil, value, BackgroundClipArtifact{}, err
+		return nil, nil, value, BackgroundClipArtifact{}, err
 	}
 	if !validBackgroundClipManifest(value, sourceName) {
-		return nil, value, BackgroundClipArtifact{}, ErrBackgroundClipConflict
+		return nil, nil, value, BackgroundClipArtifact{}, ErrBackgroundClipConflict
 	}
 	before, err := root.Lstat(value.Generation)
 	if err != nil || !before.Mode().IsRegular() || before.Size() != value.Size {
-		return nil, value, BackgroundClipArtifact{}, ErrBackgroundClipConflict
+		return nil, nil, value, BackgroundClipArtifact{}, ErrBackgroundClipConflict
 	}
 	file, err := openScanFile(root, value.Generation)
 	if err != nil {
-		return nil, value, BackgroundClipArtifact{}, ErrBackgroundClipConflict
+		return nil, nil, value, BackgroundClipArtifact{}, ErrBackgroundClipConflict
 	}
 	ok := false
 	defer func() {
@@ -221,14 +226,14 @@ func readBackgroundClip(root *os.Root, sourceName, sourceSnapshot string) (*os.F
 	}()
 	opened, err := file.Stat()
 	if err != nil || !sameMediaSourceFile(before, opened) {
-		return nil, value, BackgroundClipArtifact{}, ErrBackgroundClipConflict
+		return nil, nil, value, BackgroundClipArtifact{}, ErrBackgroundClipConflict
 	}
 	var header [12]byte
 	if _, err := file.ReadAt(header[:], 0); err != nil || string(header[4:8]) != "ftyp" {
-		return nil, value, BackgroundClipArtifact{}, ErrBackgroundClipConflict
+		return nil, nil, value, BackgroundClipArtifact{}, ErrBackgroundClipConflict
 	}
 	ok = true
-	return file, value, backgroundClipArtifact(value, opened, sourceSnapshot), nil
+	return file, opened, value, backgroundClipArtifact(value, opened, sourceSnapshot), nil
 }
 
 // OpenBackgroundPreviewFor opens only a manifest-owned sidecar of an authorized
@@ -560,14 +565,9 @@ func (s *Store) GenerateBackgroundClip(ctx context.Context, job BackgroundPrevie
 			return nil, MediaFile{}, err
 		}
 		defer unlock()
-		previous, oldManifest, artifact, readErr := readBackgroundClip(directory, sourceName, snapshot.mediaFile.ETag)
-		var oldFileInfo os.FileInfo
+		previous, oldFileInfo, oldManifest, artifact, readErr := readBackgroundClipInfo(directory, sourceName, snapshot.mediaFile.ETag)
 		if readErr == nil {
-			oldFileInfo, err = previous.Stat()
 			previous.Close()
-			if err != nil {
-				return nil, MediaFile{}, err
-			}
 			if !job.Force || job.OperationID != "" && artifact.OperationID == job.OperationID {
 				artifact.Reused = true
 				result = artifact
@@ -820,14 +820,13 @@ func (s *Store) generateBackgroundClipFile(ctx context.Context, snapshot indexed
 		publication.displaced = manifestTemporary
 	}
 	artifact, err = publication.finish(err, func() error { return syncBackgroundClipDirectory(directory) }, func() (BackgroundClipArtifact, error) {
-		file, manifest, found, readErr := readBackgroundClip(directory, value.SourceName, snapshot.mediaFile.ETag)
+		file, info, manifest, found, readErr := readBackgroundClipInfo(directory, value.SourceName, snapshot.mediaFile.ETag)
 		if readErr != nil {
 			return BackgroundClipArtifact{}, readErr
 		}
-		info, statErr := file.Stat()
 		closeErr := file.Close()
-		if manifest != value || statErr != nil || !os.SameFile(outputIdentity, info) {
-			return BackgroundClipArtifact{}, errors.Join(ErrBackgroundClipConflict, statErr, closeErr)
+		if manifest != value || !os.SameFile(outputIdentity, info) {
+			return BackgroundClipArtifact{}, errors.Join(ErrBackgroundClipConflict, closeErr)
 		}
 		return found, errors.Join(closeErr, ctx.Err())
 	})

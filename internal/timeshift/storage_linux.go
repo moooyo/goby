@@ -83,10 +83,12 @@ func openStorage(path string) (_ *storageRoot, resultErr error) {
 		if err := writeMarker(dir, rootMarker, rootMarkerBody); err != nil {
 			return nil, err
 		}
-	} else if err := checkMarker(dir, rootMarker, rootMarkerBody); err != nil {
+		return root, nil
+	}
+	if err := checkMarker(dir, rootMarker, rootMarkerBody); err != nil {
 		return nil, err
 	}
-	if err := root.recover(); err != nil {
+	if err := root.recover(names); err != nil {
 		return nil, err
 	}
 	return root, nil
@@ -113,9 +115,14 @@ func ownedDirectory(dir *os.File) error {
 }
 
 func openOwnedFile(dir *os.File, name string, flags int) (*os.File, error) {
+	file, _, err := openOwnedFileInfo(dir, name, flags)
+	return file, err
+}
+
+func openOwnedFileInfo(dir *os.File, name string, flags int) (*os.File, os.FileInfo, error) {
 	fd, err := unix.Openat(int(dir.Fd()), name, flags|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0600)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	file := os.NewFile(uintptr(fd), name)
 	info, err := file.Stat()
@@ -127,9 +134,9 @@ func openOwnedFile(dir *os.File, name string, flags int) (*os.File, error) {
 	}
 	if err != nil {
 		_ = file.Close()
-		return nil, err
+		return nil, nil, err
 	}
-	return file, nil
+	return file, info, nil
 }
 
 func directoryNames(dir *os.File, limit int) ([]string, error) {
@@ -191,11 +198,7 @@ func windowMarkerBody(id string) string { return "goby-timeshift-window-v1:" + i
 
 // Recovery inspects every entry before deleting any media. An unfamiliar name,
 // link, owner, marker or file type stops recovery without claiming ownership.
-func (root *storageRoot) recover() error {
-	names, err := directoryNames(root.dir, hardWindows+1)
-	if err != nil {
-		return err
-	}
+func (root *storageRoot) recover(names []string) error {
 	type inspected struct {
 		window *storageWindow
 		files  []string
@@ -246,13 +249,12 @@ func (root *storageRoot) recover() error {
 				return ErrUnsafe
 			}
 			seen[base] = true
-			file, err := openOwnedFile(dir, name, unix.O_RDONLY)
+			file, info, err := openOwnedFileInfo(dir, name, unix.O_RDONLY)
 			if err != nil {
 				return ErrUnsafe
 			}
-			info, statErr := file.Stat()
 			_ = file.Close()
-			if statErr != nil || info.Size() > 256<<20 || info.Size() < 0 || strings.HasSuffix(name, ".media") && info.Size() == 0 {
+			if info.Size() > 256<<20 || info.Size() < 0 || strings.HasSuffix(name, ".media") && info.Size() == 0 {
 				return ErrUnsafe
 			}
 			windows[len(windows)-1].files = append(windows[len(windows)-1].files, name)

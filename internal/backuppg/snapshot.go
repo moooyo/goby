@@ -115,7 +115,7 @@ func OpenSnapshot(ctx context.Context, pool *pgxpool.Pool, options Options) (*Sn
 	if tx.QueryRow(jobCtx, `SELECT pg_catalog.pg_export_snapshot()`).Scan(&exported) != nil {
 		return nil, ErrDatabase
 	}
-	snapshot := &Snapshot{plan: &snapshotSource{options: options, catalog: catalog, version: version, identity: identity}, tx: tx, ctx: jobCtx, cancel: cancel, exported: exported}
+	snapshot := &Snapshot{plan: &snapshotSource{options: options, catalog: catalog, migrations: migrations, version: version, identity: identity}, tx: tx, ctx: jobCtx, cancel: cancel, exported: exported}
 	failed = false
 	return snapshot, nil
 }
@@ -151,10 +151,6 @@ func (snapshot *Snapshot) Facts(ctx context.Context) (backupformat.SourceFacts, 
 	if snapshot.facts != nil {
 		return cloneFacts(*snapshot.facts), nil
 	}
-	migrations, err := compiledMigrations(snapshot.plan.version)
-	if err != nil {
-		return backupformat.SourceFacts{}, err
-	}
 	tables, err := exportFingerprints(ctx, snapshot.tx, snapshot.plan.catalog, snapshot.plan.options.OmitManagedArtwork)
 	if err != nil {
 		return backupformat.SourceFacts{}, err
@@ -166,38 +162,85 @@ func (snapshot *Snapshot) Facts(ctx context.Context) (backupformat.SourceFacts, 
 	facts := backupformat.SourceFacts{SchemaVersion: snapshot.plan.version, ProbeVersion: snapshot.plan.options.ProbeVersion,
 		PostgreSQLVersion: snapshot.plan.identity.Version, PostgreSQLVersionNum: snapshot.plan.identity.VersionNum,
 		DatabaseSchema: snapshot.plan.options.Schema, ServerID: serverID, Tables: tables,
-		SchemaSHA256: snapshot.plan.catalog.SHA256, MigrationChecksums: migrations}
+		SchemaSHA256: snapshot.plan.catalog.SHA256, MigrationChecksums: snapshot.plan.migrations}
 	snapshot.facts = &facts
 	return cloneFacts(facts), nil
+}
+
+// InspectRecovery validates recovery-only scope constraints on an already
+// verified repeatable-read snapshot without repeating catalog and migration
+// verification.
+func (snapshot *Snapshot) InspectRecovery(ctx context.Context) (*RecoveryInspection, error) {
+	if snapshot == nil || snapshot.closed {
+		return nil, ErrConfiguration
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ctx, cancel := linkedContext(ctx, snapshot.ctx)
+	defer cancel()
+	schema := snapshot.plan.options.Schema
+	if err := validateRecoveryScope(ctx, snapshot.tx, schema); err != nil {
+		return nil, err
+	}
+	var owner string
+	var publicUsage, defaultComment bool
+	if snapshot.tx.QueryRow(ctx, `SELECT pg_catalog.pg_get_userbyid(n.nspowner),
+	 EXISTS(SELECT 1 FROM pg_catalog.aclexplode(COALESCE(n.nspacl,pg_catalog.acldefault('n',n.nspowner))) a WHERE a.grantee=0 AND a.privilege_type='USAGE'),
+	 EXISTS(SELECT 1 FROM pg_catalog.pg_description d WHERE d.classoid='pg_catalog.pg_namespace'::regclass AND d.objoid=n.oid AND d.description='standard public schema')
+	 FROM pg_catalog.pg_namespace n WHERE n.nspname=$1`, schema).Scan(&owner, &publicUsage, &defaultComment) != nil {
+		return nil, ErrDatabase
+	}
+	plan, err := compiledRecoveryDropPlan(snapshot.plan.version)
+	if err != nil {
+		return nil, err
+	}
+	return &RecoveryInspection{
+		tx: snapshot.tx, catalog: snapshot.plan.catalog, identity: snapshot.plan.identity,
+		schemaOwner: owner, publicUsage: publicUsage, defaultComment: defaultComment,
+		version: snapshot.plan.version, dropPlan: plan,
+	}, nil
 }
 
 // Dump writes a custom archive from exactly the exported snapshot retained by
 // this object. The caller must discard its private destination on any error.
 func (snapshot *Snapshot) Dump(ctx context.Context, out io.Writer) error {
+	_, _, err := snapshot.dump(ctx, out, false)
+	return err
+}
+
+// DumpWithDigest writes a custom archive like Dump and computes the exact
+// written byte count and SHA-256 hex digest inline without rereading out.
+func (snapshot *Snapshot) DumpWithDigest(ctx context.Context, out io.Writer) (int64, string, error) {
+	return snapshot.dump(ctx, out, true)
+}
+
+func (snapshot *Snapshot) dump(ctx context.Context, out io.Writer, computeDigest bool) (int64, string, error) {
 	if snapshot == nil || snapshot.closed || out == nil {
-		return ErrConfiguration
+		return 0, "", ErrConfiguration
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return 0, "", err
 	}
 	ctx, cancel := linkedContext(ctx, snapshot.ctx)
 	defer cancel()
 	if _, err := snapshot.Facts(ctx); err != nil {
-		return err
+		return 0, "", err
 	}
 	if err := checkDumpVersion(ctx, snapshot.plan.options); err != nil {
-		return err
+		return 0, "", err
 	}
-	if err := dumpCommand(ctx, snapshot.plan.options, snapshot.exported, out); err != nil {
-		return err
+	written, digest, err := dumpCommandDigest(ctx, snapshot.plan.options, snapshot.exported, out, computeDigest)
+	if err != nil {
+		return 0, "", err
 	}
 	// Confirm the exporting transaction survived the child operation. This is
 	// not a re-read of newer business state and never substitutes a new snapshot.
 	var one int
 	if snapshot.tx.QueryRow(ctx, `SELECT 1`).Scan(&one) != nil || one != 1 {
-		return ErrDatabase
+		return 0, "", ErrDatabase
 	}
-	return nil
+	return written, digest, nil
 }
 
 func fingerprints(ctx context.Context, tx pgx.Tx, catalog Catalog) ([]backupformat.TableFact, error) {

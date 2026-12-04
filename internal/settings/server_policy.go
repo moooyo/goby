@@ -58,6 +58,11 @@ func DefaultServerPolicy() ServerPolicyValues {
 }
 
 func ValidateServerPolicy(value ServerPolicyValues) error {
+	_, err := validateAndParseServerPolicy(value)
+	return err
+}
+
+func validateAndParseServerPolicy(value ServerPolicyValues) ([]netip.Prefix, error) {
 	fields := map[string]string{}
 	if value.UICulture != "zh-CN" && value.UICulture != "en-US" {
 		fields["UICulture"] = "Select zh-CN or en-US."
@@ -66,6 +71,7 @@ func ValidateServerPolicy(value ServerPolicyValues) error {
 		fields["LocalNetworkSubnets"] = "Supply an array of at most 32 distinct canonical network CIDRs."
 	}
 	seen := make(map[string]bool, len(value.LocalNetworkSubnets))
+	prefixes := make([]netip.Prefix, 0, len(value.LocalNetworkSubnets))
 	for _, entry := range value.LocalNetworkSubnets {
 		prefix, err := netip.ParsePrefix(entry)
 		if len(entry) > 64 || err != nil || prefix.Addr().Is4In6() || prefix != prefix.Masked() ||
@@ -74,27 +80,24 @@ func ValidateServerPolicy(value ServerPolicyValues) error {
 			break
 		}
 		seen[entry] = true
+		prefixes = append(prefixes, prefix)
 	}
 	if len(fields) != 0 {
-		return &ValidationError{Fields: fields}
+		return nil, &ValidationError{Fields: fields}
 	}
-	return nil
+	return prefixes, nil
 }
 
 func makeServerPolicySnapshot(revision int64, values ServerPolicyValues, updated time.Time) (ServerPolicySnapshot, error) {
 	if revision < 1 {
 		return ServerPolicySnapshot{}, ErrStoredSettings
 	}
-	if err := ValidateServerPolicy(values); err != nil {
+	prefixes, err := validateAndParseServerPolicy(values)
+	if err != nil {
 		return ServerPolicySnapshot{}, fmt.Errorf("%w: invalid server policy", ErrStoredSettings)
 	}
 	values.LocalNetworkSubnets = slices.Clone(values.LocalNetworkSubnets)
-	result := ServerPolicySnapshot{Revision: revision, Values: values, UpdatedAt: updated.UTC()}
-	result.prefixes = make([]netip.Prefix, len(values.LocalNetworkSubnets))
-	for index, entry := range values.LocalNetworkSubnets {
-		result.prefixes[index] = netip.MustParsePrefix(entry)
-	}
-	return result, nil
+	return ServerPolicySnapshot{Revision: revision, Values: values, UpdatedAt: updated.UTC(), prefixes: prefixes}, nil
 }
 
 func (snapshot ServerPolicySnapshot) IsLocal(address string) bool {
@@ -339,12 +342,10 @@ func readServerPolicy(row library.OwnedRow) (ServerPolicySnapshot, error) {
 // PreviewServerPolicy validates proposed values and computes the exact access
 // result used by the runtime boundary without writing or publishing anything.
 func PreviewServerPolicy(values ServerPolicyValues, address string) (local, allowed bool, err error) {
-	if err = ValidateServerPolicy(values); err != nil {
-		return false, false, err
-	}
-	snapshot, err := makeServerPolicySnapshot(1, values, time.Time{})
+	prefixes, err := validateAndParseServerPolicy(values)
 	if err != nil {
 		return false, false, err
 	}
+	snapshot := ServerPolicySnapshot{Revision: 1, Values: values, prefixes: prefixes}
 	return snapshot.IsLocal(address), snapshot.Allows(address), nil
 }

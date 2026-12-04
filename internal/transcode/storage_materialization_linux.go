@@ -5,13 +5,12 @@ package transcode
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"os"
+	"slices"
 	"time"
 	"unsafe"
 
@@ -131,17 +130,12 @@ func fixedVolumeValidatePreparationMap(extents []fixedPoolFiemapExtent, bytes ui
 	if len(extents) == 0 || len(extents) > maxFixedPoolExtents {
 		return errFixedVolumeUnsafe
 	}
-	initialized := make([]fixedPoolFiemapExtent, len(extents))
-	for index, extent := range extents {
+	for _, extent := range extents {
 		if extent.Flags & ^(uint32(fixedPoolFiemapLast)|fixedVolumeUnwrittenFlag) != 0 {
 			return fmt.Errorf("%w: forbidden preparation extent flags 0x%x", errFixedVolumeUnsafe, extent.Flags)
 		}
-		initialized[index] = extent
-		initialized[index].Flags &= uint32(fixedPoolFiemapLast)
 	}
-	// The frozen strict parser independently checks complete coverage, LAST,
-	// alignment, physical overlap, reserved fields and integer bounds.
-	if _, err := fixedPoolMapDigest(initialized, bytes); err != nil {
+	if err := fixedPoolValidateExtents(extents, bytes, fixedVolumeUnwrittenFlag); err != nil {
 		return errors.Join(errFixedVolumeUnsafe, err)
 	}
 	return nil
@@ -171,21 +165,7 @@ func fixedVolumePreparationMap(ctx context.Context, backing *os.File, bytes int6
 	if err := fixedVolumeValidatePreparationMap(extents, uint64(bytes)); err != nil {
 		return nil, "", err
 	}
-	hash := sha256.New()
-	_, _ = hash.Write([]byte("goby-fixed-backing-fiemap-v1\n"))
-	var header [12]byte
-	binary.LittleEndian.PutUint64(header[:8], uint64(bytes))
-	binary.LittleEndian.PutUint32(header[8:], uint32(len(extents)))
-	_, _ = hash.Write(header[:])
-	for _, extent := range extents {
-		var encoded [28]byte
-		binary.LittleEndian.PutUint64(encoded[:8], extent.Logical)
-		binary.LittleEndian.PutUint64(encoded[8:16], extent.Physical)
-		binary.LittleEndian.PutUint64(encoded[16:24], extent.Length)
-		binary.LittleEndian.PutUint32(encoded[24:], extent.Flags)
-		_, _ = hash.Write(encoded[:])
-	}
-	return extents, hex.EncodeToString(hash.Sum(nil)), nil
+	return extents, fixedPoolHashExtents(extents, uint64(bytes)), nil
 }
 
 // Caller authority is the root broker's successful formatter join followed by
@@ -255,7 +235,7 @@ func fixedVolumeMaterializeFormattedBacking(ctx context.Context, backing *os.Fil
 	if err = ctx.Err(); err != nil {
 		return observed, audit, err
 	}
-	first, err := fixedPoolInitializedMap(backing, identity.BackingBytes)
+	firstExtents, err := fixedPoolInitializedExtents(backing, identity.BackingBytes)
 	if err != nil {
 		return observed, audit, err
 	}
@@ -266,7 +246,7 @@ func fixedVolumeMaterializeFormattedBacking(ctx context.Context, backing *os.Fil
 	if err = ctx.Err(); err != nil {
 		return firstIdentity, audit, err
 	}
-	second, err := fixedPoolInitializedMap(backing, identity.BackingBytes)
+	secondExtents, err := fixedPoolInitializedExtents(backing, identity.BackingBytes)
 	if err != nil {
 		return firstIdentity, audit, err
 	}
@@ -277,10 +257,11 @@ func fixedVolumeMaterializeFormattedBacking(ctx context.Context, backing *os.Fil
 	if err = ctx.Err(); err != nil {
 		return finalIdentity, audit, err
 	}
-	if first != second || firstIdentity != finalIdentity || audit.UnwrittenBytes != audit.MaterializedBytes {
+	if !slices.Equal(firstExtents, secondExtents) || firstIdentity != finalIdentity || audit.UnwrittenBytes != audit.MaterializedBytes {
 		return finalIdentity, audit, fmt.Errorf("%w: initialized preparation mapping is not stable", errFixedVolumeUnsafe)
 	}
-	finalIdentity.BackingMapSHA256 = second
-	audit.FinalMapSHA256 = second
+	finalDigest := fixedPoolHashExtents(secondExtents, uint64(identity.BackingBytes))
+	finalIdentity.BackingMapSHA256 = finalDigest
+	audit.FinalMapSHA256 = finalDigest
 	return finalIdentity, audit, nil
 }

@@ -415,7 +415,7 @@ func (c *subtitleDiskCache) readTrackLocked(name, expectedKey string, index int,
 	return nil, false, false
 }
 
-func (c *subtitleDiskCache) readAllTracksLocked(name, expectedKey string) []subtitleDiskTrack {
+func (c *subtitleDiskCache) readUnreplacedTracksLocked(name, expectedKey string, replaced map[string]struct{}, trackID func(subtitleDiskTrack) string) []subtitleDiskTrack {
 	file, err := c.root.Open(name)
 	if err != nil {
 		return nil
@@ -425,35 +425,50 @@ func (c *subtitleDiskCache) readAllTracksLocked(name, expectedKey string) []subt
 	if err != nil || !info.Mode().IsRegular() || info.Size() <= subtitleBundleHeaderLen || info.Size() > subtitleBundleMaxFileBytes {
 		return nil
 	}
-	raw, err := io.ReadAll(io.LimitReader(file, subtitleBundleMaxFileBytes+1))
-	if err != nil || int64(len(raw)) != info.Size() || string(raw[:8]) != subtitleBundleMagic {
+	var header [subtitleBundleHeaderLen]byte
+	if n, err := file.ReadAt(header[:], 0); err != nil || n != len(header) || string(header[:8]) != subtitleBundleMagic {
 		return nil
 	}
-	manifestLen := binary.BigEndian.Uint32(raw[8:12])
-	if manifestLen == 0 || int64(manifestLen) > subtitleBundleMaxManifestBytes || int64(subtitleBundleHeaderLen)+int64(manifestLen) > int64(len(raw)) {
+	manifestLen := binary.BigEndian.Uint32(header[8:12])
+	payloadOffset := int64(subtitleBundleHeaderLen) + int64(manifestLen)
+	if manifestLen == 0 || int64(manifestLen) > subtitleBundleMaxManifestBytes || payloadOffset > info.Size() {
+		return nil
+	}
+	manifestRaw := make([]byte, manifestLen)
+	if n, err := file.ReadAt(manifestRaw, subtitleBundleHeaderLen); err != nil || n != len(manifestRaw) {
 		return nil
 	}
 	var manifest subtitleBundleManifest
-	if err := json.Unmarshal(raw[subtitleBundleHeaderLen:subtitleBundleHeaderLen+manifestLen], &manifest); err != nil {
+	if err := json.Unmarshal(manifestRaw, &manifest); err != nil {
 		return nil
 	}
 	if manifest.Version != subtitleBundleVersion || manifest.Key != expectedKey || len(manifest.Tracks) == 0 {
 		return nil
 	}
-	payload := raw[subtitleBundleHeaderLen+manifestLen:]
-	out := make([]subtitleDiskTrack, 0, len(manifest.Tracks))
+	payloadLen := info.Size() - payloadOffset
+	keep := make([]subtitleBundleTrackRecord, 0, len(manifest.Tracks))
 	for _, tr := range manifest.Tracks {
-		if tr.Offset < 0 || tr.Length <= 0 || tr.Length > int64(media.MaxSubtitleExtractionBytes) || tr.Offset+tr.Length > int64(len(payload)) {
+		if tr.Offset < 0 || tr.Length <= 0 || tr.Length > int64(media.MaxSubtitleExtractionBytes) || tr.Offset+tr.Length > payloadLen {
 			return nil
 		}
-		slice := payload[tr.Offset : tr.Offset+tr.Length]
-		sum := sha256.Sum256(slice)
+		if _, skip := replaced[trackID(subtitleDiskTrack{Index: tr.Index, Codec: tr.Codec, Format: tr.Format})]; !skip {
+			keep = append(keep, tr)
+		}
+	}
+	if len(keep) == 0 {
+		return nil
+	}
+	out := make([]subtitleDiskTrack, 0, len(keep))
+	for _, tr := range keep {
+		data := make([]byte, tr.Length)
+		if n, err := file.ReadAt(data, payloadOffset+tr.Offset); err != nil || int64(n) != tr.Length {
+			return nil
+		}
+		sum := sha256.Sum256(data)
 		if hex.EncodeToString(sum[:]) != tr.SHA256 {
 			return nil
 		}
-		cp := make([]byte, len(slice))
-		copy(cp, slice)
-		out = append(out, subtitleDiskTrack{Index: tr.Index, Codec: tr.Codec, Format: tr.Format, Data: cp, SHA256: tr.SHA256})
+		out = append(out, subtitleDiskTrack{Index: tr.Index, Codec: tr.Codec, Format: tr.Format, Data: data, SHA256: tr.SHA256})
 	}
 	return out
 }
@@ -495,7 +510,7 @@ func (c *subtitleDiskCache) Put(key, item, source string, tracks []subtitleDiskT
 		merged = append(merged, tr)
 	}
 	if _, exists := c.entries[key]; exists {
-		for _, prev := range c.readAllTracksLocked(finalName, key) {
+		for _, prev := range c.readUnreplacedTracksLocked(finalName, key, seen, trackID) {
 			id := trackID(prev)
 			if _, dup := seen[id]; dup {
 				continue

@@ -115,7 +115,7 @@ func (h *hlsRuntime) maybePrefetchNextGeneratedWindowSlot(session *hlsSession, s
 	if !h.hasPrefetchCapacity(nextPlan) {
 		return
 	}
-	sharedKey, sharedHex, shareable := h.generatedWindowSharedKeyFor(session, sourceIdentity, nextPlan)
+	sharedKey, shareable := h.generatedWindowSharedKeyFor(session, sourceIdentity, nextPlan)
 	if !shareable {
 		return
 	}
@@ -150,7 +150,7 @@ func (h *hlsRuntime) maybePrefetchNextGeneratedWindowSlot(session *hlsSession, s
 	session.mu.Unlock()
 
 	h.windowMetrics.prefetchTriggered.Add(1)
-	go h.runGeneratedWindowPrefetch(session, graph, next, nextPlan, sharedKey, sharedHex, flight, prefetchCtx, prefetchCancel, principal)
+	go h.runGeneratedWindowPrefetch(session, graph, next, nextPlan, sharedKey, flight, prefetchCtx, prefetchCancel, principal)
 }
 
 func (h *hlsRuntime) runGeneratedWindowPrefetch(
@@ -159,7 +159,6 @@ func (h *hlsRuntime) runGeneratedWindowPrefetch(
 	slotNumber int,
 	plan transcode.Plan,
 	sharedKey hlsGeneratedWindowSharedKey,
-	sharedHex string,
 	flight *hlsGeneratedWindowSharedInflight,
 	ctx context.Context,
 	cancel context.CancelFunc,
@@ -191,7 +190,7 @@ func (h *hlsRuntime) runGeneratedWindowPrefetch(
 	workCtx := loan.context(ctx)
 	record, binding, err := h.closedGeneratedWindow(workCtx, session, graph, loan.file, graph.endpoint, plan, playbackMediaInfo(source.Item))
 	if err == nil && record.ID != "" {
-		if h.publishGeneratedWindowSharedSlot(session.key.scope, sharedKey, sharedHex, record.ID, binding) {
+		if h.publishGeneratedWindowSharedSlot(session.key.scope, sharedKey, record.ID, binding) {
 			h.windowMetrics.prefetchCompleted.Add(1)
 		}
 	}

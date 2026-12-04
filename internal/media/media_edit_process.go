@@ -50,6 +50,10 @@ func runMediaEditRemux(ctx context.Context, executable string, input, candidate 
 }
 
 func probeMediaEditPackets(ctx context.Context, executable string, file *os.File, timeBases map[int]*big.Rat) (map[int]mediaEditPacketDigest, error) {
+	return probeMediaEditPacketsWithSkip(ctx, executable, file, timeBases, -1)
+}
+
+func probeMediaEditPacketsWithSkip(ctx context.Context, executable string, file *os.File, timeBases map[int]*big.Rat, skipHashStream int) (map[int]mediaEditPacketDigest, error) {
 	processContext, cancel := context.WithCancel(ctx)
 	defer cancel()
 	limiter, args, err := mediaEditLimitedTool(executable, 0)
@@ -70,7 +74,7 @@ func probeMediaEditPackets(ctx context.Context, executable string, file *os.File
 	parseErr, waitErr, startErr := runMediaStdout(processContext, command, func(reader io.Reader) error {
 		bounded := &io.LimitedReader{R: reader, N: mediaEditMaxPacketJSONBytes + 1}
 		var parseErr error
-		packets, parseErr = parseMediaEditPackets(bounded, timeBases, mediaEditMaxPackets)
+		packets, parseErr = parseMediaEditPacketsWithSkip(bounded, timeBases, mediaEditMaxPackets, skipHashStream)
 		if bounded.N <= 0 {
 			parseErr = ErrSubtitleRemovalBudget
 		}

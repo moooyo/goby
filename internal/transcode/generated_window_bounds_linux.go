@@ -192,7 +192,9 @@ func (r *generatedBoundsInput) Read(data []byte) (int, error) {
 		part := &r.parts[r.part]
 		n, err := part.reader.Read(data)
 		if n != 0 {
-			_, _ = part.sum.Write(data[:n])
+			if part.sum != nil {
+				_, _ = part.sum.Write(data[:n])
+			}
 			r.bytes += int64(n)
 		}
 		if err == io.EOF {

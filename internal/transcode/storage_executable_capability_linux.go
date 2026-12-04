@@ -21,6 +21,10 @@ import (
 // This native file check is independent of capacity/preparation authority.
 // File-helper tests may exercise it without minting a pool or executable cap.
 func fixedExecutableFile(file *os.File, digest string) (unix.Stat_t, int64, error) {
+	return fixedExecutableFileWithHash(file, digest, true)
+}
+
+func fixedExecutableFileWithHash(file *os.File, digest string, verifyHash bool) (unix.Stat_t, int64, error) {
 	var stat unix.Stat_t
 	if file == nil || !fixedVolumeHex(digest, sha256.Size) || unix.Fstat(int(file.Fd()), &stat) != nil ||
 		stat.Uid != 0 || stat.Gid != 0 || stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Mode&0o7777 != 0o555 ||
@@ -36,17 +40,19 @@ func fixedExecutableFile(file *os.File, digest string) (unix.Stat_t, int64, erro
 		(!errors.Is(capabilityErr, unix.ENODATA) && !errors.Is(capabilityErr, unix.EOPNOTSUPP)) {
 		return stat, 0, errFixedBackingPoolUnsafe
 	}
-	var magic [4]byte
-	if _, err := file.ReadAt(magic[:], 0); err != nil || magic != [4]byte{0x7f, 'E', 'L', 'F'} {
-		return stat, 0, errFixedBackingPoolUnsafe
-	}
-	image, imageErr := elf.NewFile(file)
-	if imageErr != nil || image.Version != elf.EV_CURRENT || image.Type != elf.ET_EXEC && image.Type != elf.ET_DYN {
-		return stat, 0, errFixedBackingPoolUnsafe
-	}
-	hash := sha256.New()
-	if _, err := io.Copy(hash, io.NewSectionReader(file, 0, stat.Size)); err != nil || hex.EncodeToString(hash.Sum(nil)) != digest {
-		return stat, 0, errFixedBackingPoolUnsafe
+	if verifyHash {
+		var magic [4]byte
+		if _, err := file.ReadAt(magic[:], 0); err != nil || magic != [4]byte{0x7f, 'E', 'L', 'F'} {
+			return stat, 0, errFixedBackingPoolUnsafe
+		}
+		image, imageErr := elf.NewFile(file)
+		if imageErr != nil || image.Version != elf.EV_CURRENT || image.Type != elf.ET_EXEC && image.Type != elf.ET_DYN {
+			return stat, 0, errFixedBackingPoolUnsafe
+		}
+		hash := sha256.New()
+		if _, err := io.Copy(hash, io.NewSectionReader(file, 0, stat.Size)); err != nil || hex.EncodeToString(hash.Sum(nil)) != digest {
+			return stat, 0, errFixedBackingPoolUnsafe
+		}
 	}
 	allocated, err := fixedPoolAllocatedBytes(stat)
 	return stat, allocated, err
@@ -93,7 +99,10 @@ func (preparation *fixedPoolExecutablePreparation) approve(source *os.File, path
 	// Register before rechecking or closing. Even a failed Close keeps this
 	// precise owned object reachable in the concrete native owner's bounded set.
 	p.executables = append(p.executables, capability)
-	if err = capability.check(p, file); err != nil {
+	// source was just verified with full ELF + SHA-256 above and is immutable;
+	// verify the duplicated descriptor metadata, inode identity, and path without
+	// repeating a full-binary hash pass.
+	if err = capability.checkWithHash(p, file, false); err != nil {
 		return capability, err
 	}
 	return capability, nil
@@ -125,6 +134,10 @@ func (p *pooledFixedVolumeProvider) executable(path string) *fixedPoolExecutable
 
 // Caller holds the concrete issuer lock, or is in its unpublished startup.
 func (capability *fixedPoolExecutableCapability) check(p *pooledFixedVolumeProvider, file *os.File) error {
+	return capability.checkWithHash(p, file, true)
+}
+
+func (capability *fixedPoolExecutableCapability) checkWithHash(p *pooledFixedVolumeProvider, file *os.File, verifyHash bool) error {
 	if capability == nil || capability.issuer != p || p == nil || os.Getuid() != 0 || os.Geteuid() != 0 || p.closed || capability.closed || capability.closeTried ||
 		capability.creatorPID != os.Getpid() || capability.creatorPID != p.executableCreatorPID || capability.token != p.volumeConfig.ExpectedRootToken ||
 		capability.bootID != p.config.Expected.BootID || capability.namespaceDev != p.config.Expected.MountNamespaceDevice ||
@@ -136,7 +149,7 @@ func (capability *fixedPoolExecutableCapability) check(p *pooledFixedVolumeProvi
 	if err != nil || boot != capability.bootID || uint64(ns.Dev) != capability.namespaceDev || ns.Ino != capability.namespaceIno {
 		return errFixedBackingPoolUnsafe
 	}
-	stat, allocated, err := fixedExecutableFile(file, capability.digest)
+	stat, allocated, err := fixedExecutableFileWithHash(file, capability.digest, verifyHash)
 	if err != nil || uint64(stat.Dev) != capability.device || stat.Ino != capability.inode || allocated != capability.allocated {
 		return errFixedBackingPoolUnsafe
 	}
@@ -184,7 +197,9 @@ func (capability *fixedPoolExecutableCapability) duplicate() (*fixedPoolExecutab
 	}
 	use := &fixedPoolExecutableUse{mu: &sync.Mutex{}, capability: capability, file: os.NewFile(uintptr(fd), "owned-approved-executable-use"), slot: slot}
 	capability.uses[slot] = use
-	if err = capability.check(p, use.file); err != nil {
+	// capability.file was just verified with full ELF + SHA-256 above under p.mu
+	// and is immutable; check the duplicated descriptor without re-hashing.
+	if err = capability.checkWithHash(p, use.file, false); err != nil {
 		return use, err
 	}
 	return use, nil

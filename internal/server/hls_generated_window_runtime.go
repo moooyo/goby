@@ -444,15 +444,15 @@ func (h *hlsRuntime) generatedWindowBindingLocked(session *hlsSession, id, name 
 	return hlsGeneratedWindowBinding{}, false
 }
 
-func (h *hlsRuntime) generatedWindowSharedKeyFor(session *hlsSession, sourceIdentity string, plan transcode.Plan) (hlsGeneratedWindowSharedKey, string, bool) {
+func (h *hlsRuntime) generatedWindowSharedKeyFor(session *hlsSession, sourceIdentity string, plan transcode.Plan) (hlsGeneratedWindowSharedKey, bool) {
 	if h == nil || h.windowSharedCache == nil || session == nil {
-		return hlsGeneratedWindowSharedKey{}, "", false
+		return hlsGeneratedWindowSharedKey{}, false
 	}
 	ffmpeg := ""
 	if h.server != nil {
 		ffmpeg = h.server.cfg.FFmpegPath
 	}
-	return hlsGeneratedWindowSharedKeyFor(
+	return hlsGeneratedWindowSharedLookupKeyFor(
 		session.key.scope.ItemID,
 		session.key.scope.SourceID,
 		session.key.stamp,
@@ -462,15 +462,15 @@ func (h *hlsRuntime) generatedWindowSharedKeyFor(session *hlsSession, sourceIden
 	)
 }
 
-func (h *hlsRuntime) publishGeneratedWindowSharedSlot(scope transcode.Scope, key hlsGeneratedWindowSharedKey, keyHex, jobID string, binding hlsGeneratedWindowBinding) bool {
-	if h == nil || h.windowSharedCache == nil || keyHex == "" || jobID == "" {
+func (h *hlsRuntime) publishGeneratedWindowSharedSlot(scope transcode.Scope, key hlsGeneratedWindowSharedKey, jobID string, binding hlsGeneratedWindowBinding) bool {
+	if h == nil || h.windowSharedCache == nil || key.schemaVersion == 0 || jobID == "" {
 		return false
 	}
 	srcJobDir := ""
 	if h.server != nil && h.server.activeTranscodingTempPath != "" {
 		srcJobDir = filepath.Join(h.server.activeTranscodingTempPath, jobID)
 	}
-	entry, err := h.windowSharedCache.publish(key, keyHex, binding, srcJobDir, func(name string) (*transcode.ReadHandle, error) {
+	entry, err := h.windowSharedCache.publish(key, "", binding, srcJobDir, func(name string) (*transcode.ReadHandle, error) {
 		return h.manager.TryOpen(scope, jobID, name)
 	})
 	return err == nil && entry != nil

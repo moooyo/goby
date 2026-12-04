@@ -3,6 +3,7 @@
 package library
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -125,16 +126,39 @@ func mediaEditCopyAttributes(source, candidate *os.File) (string, error) {
 			return "", err
 		}
 	}
-	expected := mediaEditAttributeDigestFrom(stat, attributes)
-	actual, err := mediaEditAttributeDigest(candidate)
-	if err != nil || actual != expected {
+	candInfo, err := candidate.Stat()
+	if err != nil {
 		return "", errors.Join(ErrSourceChanged, err)
+	}
+	candStat, ok := candInfo.Sys().(*syscall.Stat_t)
+	if !ok || !candInfo.Mode().IsRegular() || candStat.Mode != stat.Mode || candStat.Uid != stat.Uid || candStat.Gid != stat.Gid {
+		return "", ErrSourceChanged
+	}
+	candAttributes, err := mediaEditReadAttributes(candidate)
+	if err != nil {
+		return "", errors.Join(ErrSourceChanged, err)
+	}
+	if !mediaEditAttributesEqual(attributes, candAttributes) {
+		return "", ErrSourceChanged
 	}
 	after, err := source.Stat()
 	if err != nil || !sameMediaSourceFile(before, after) || mediaEditStatChanged(before, after) {
 		return "", ErrSourceChanged
 	}
-	return expected, nil
+	return mediaEditAttributeDigestFrom(stat, attributes), nil
+}
+
+func mediaEditAttributesEqual(a, b map[string][]byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for name, value := range a {
+		other, ok := b[name]
+		if !ok || !bytes.Equal(value, other) {
+			return false
+		}
+	}
+	return true
 }
 
 func mediaEditStatChanged(a, b os.FileInfo) bool {

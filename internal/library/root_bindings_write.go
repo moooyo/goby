@@ -204,10 +204,7 @@ func (s *Store) updateRootBindingAttempt(ctx context.Context, actor identity.Pri
 	}
 	boundAt := successor.boundAt.UTC()
 	successor.boundAt = &boundAt
-	result, err := rootBindingProjection(successor, &observed, observed, nil)
-	if err != nil {
-		return RootBindingInfo{}, err
-	}
+	result := rootBindingVerifiedProjection(successor, observed, fingerprint)
 	event := administrator.event(activity.ActionLibraryRootBindingUpdated,
 		activity.Resource{Kind: activity.ResourceLibraryRoot, ID: rootID})
 	event.PreviousRevision, event.Revision = current.revision, successor.revision

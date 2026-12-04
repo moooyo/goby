@@ -211,18 +211,23 @@ func (e *Engine) CreateWithOptions(ctx context.Context, writer *backupstore.Writ
 	if err != nil {
 		return manifest, err
 	}
-	if err := snapshot.Dump(ctx, scratch.File()); err != nil {
+	dumpSize, dumpSHA256, err := snapshot.DumpWithDigest(ctx, scratch.File())
+	if err != nil {
 		return manifest, err
 	}
-	// Release the exported database snapshot before hashing and the expensive
+	// Release the exported database snapshot before preflight and the expensive
 	// KDF. The copied key and deployment defaults already match that snapshot.
 	if err := snapshot.Close(); err != nil {
 		return manifest, err
 	}
-	descriptor, err := describeFile(ctx, scratch.File(), backupformat.DatabaseName, e.limits.MaxDatabaseBytes)
-	if err != nil {
-		return manifest, err
+	info, err := scratch.File().Stat()
+	if err != nil || !info.Mode().IsRegular() || dumpSize < 1 || dumpSize > e.limits.MaxDatabaseBytes || info.Size() != dumpSize {
+		return manifest, ErrUnavailable
 	}
+	if _, err := scratch.File().Seek(0, io.SeekStart); err != nil {
+		return manifest, ErrUnavailable
+	}
+	descriptor := backupformat.File{Name: backupformat.DatabaseName, Size: dumpSize, SHA256: dumpSHA256}
 	if err := backuppg.ValidateDump(ctx, scratch.File(), facts, e.options); err != nil {
 		return manifest, err
 	}
@@ -395,26 +400,6 @@ func Summary(manifest backupformat.Manifest) backupstore.SourceSummary {
 func describeBytes(name string, data []byte) backupformat.File {
 	digest := sha256.Sum256(data)
 	return backupformat.File{Name: name, Size: int64(len(data)), SHA256: hex.EncodeToString(digest[:])}
-}
-
-func describeFile(ctx context.Context, file *os.File, name string, maximum int64) (backupformat.File, error) {
-	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() < 1 || info.Size() > maximum {
-		return backupformat.File{}, ErrUnavailable
-	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return backupformat.File{}, ErrUnavailable
-	}
-	hash := sha256.New()
-	reader := &contextReader{ctx: ctx, reader: io.LimitReader(file, maximum+1)}
-	written, err := io.CopyBuffer(hash, reader, make([]byte, 64<<10))
-	if err != nil || written != info.Size() {
-		return backupformat.File{}, ErrUnavailable
-	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return backupformat.File{}, ErrUnavailable
-	}
-	return backupformat.File{Name: name, Size: written, SHA256: hex.EncodeToString(hash.Sum(nil))}, nil
 }
 
 type contextReader struct {

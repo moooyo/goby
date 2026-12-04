@@ -277,6 +277,9 @@ func readExactAt(reader io.ReaderAt, data []byte, offset int64) error {
 // Encode is the convenience wrapper for small in-memory image collections.
 // Large producers should use Write, which retains at most one JPEG at a time.
 func Encode(ctx context.Context, frames []Frame, multiplier uint32, limits Limits) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	limits, err := normalizeLimits(limits)
 	if err != nil {
 		return nil, err
@@ -290,7 +293,7 @@ func Encode(ctx context.Context, frames []Frame, multiplier uint32, limits Limit
 		sources[index] = FrameSource{Timestamp: frame.Timestamp, Size: int64(len(data)), Open: func(context.Context) (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(data)), nil }}
 	}
 	var output bytes.Buffer
-	if _, err := Write(ctx, &output, sources, multiplier, limits); err != nil {
+	if _, err := writeNormalized(ctx, &output, sources, multiplier, limits); err != nil {
 		return nil, err
 	}
 	return output.Bytes(), nil
@@ -321,6 +324,10 @@ func Write(ctx context.Context, writer io.Writer, frames []FrameSource, multipli
 	// Openers are callbacks. Freeze declarations before invoking one so a
 	// callback cannot alter a later frame's already-admitted layout or budget.
 	frames = append([]FrameSource(nil), frames...)
+	return writeNormalized(ctx, writer, frames, multiplier, limits)
+}
+
+func writeNormalized(ctx context.Context, writer io.Writer, frames []FrameSource, multiplier uint32, limits Limits) (int64, error) {
 	header, err := encodeIndex(frames, multiplier, limits)
 	if err != nil {
 		return 0, err

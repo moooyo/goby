@@ -492,7 +492,7 @@ func (s *Server) embyImage(w http.ResponseWriter, r *http.Request) {
 	etag, keyHash := imageETagForKey(openedSource.Tag, key, request.options)
 	result, found := s.images.getWithHash(key, keyHash)
 	if !found {
-		rendered, renderErr := artwork.RenderJoined(ctx, file, request.options)
+		rendered, renderErr := artwork.RenderJoinedInputTagged(ctx, file, request.options)
 		if renderErr != nil {
 			s.imageError(w, r, renderErr)
 			return

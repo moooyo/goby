@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"sync"
 )
 
 type DiagnosticSampleKind string
@@ -85,6 +86,36 @@ func DiagnosticSampleSpecification(kind DiagnosticSampleKind) (DiagnosticSampleS
 	return spec, nil
 }
 
+var (
+	diagnosticRawVideoDigestOnce sync.Once
+	diagnosticRawVideoDigest     string
+	diagnosticRawAudioDigestOnce sync.Once
+	diagnosticRawAudioDigest     string
+)
+
+func diagnosticRawSampleDigest(kind DiagnosticSampleKind) (string, error) {
+	switch kind {
+	case DiagnosticRawVideo:
+		diagnosticRawVideoDigestOnce.Do(func() {
+			data := make([]byte, DiagnosticVideoBytes)
+			generateDiagnosticVideo(data)
+			sum := sha256.Sum256(data)
+			diagnosticRawVideoDigest = hex.EncodeToString(sum[:])
+		})
+		return diagnosticRawVideoDigest, nil
+	case DiagnosticRawAudio:
+		diagnosticRawAudioDigestOnce.Do(func() {
+			data := make([]byte, DiagnosticAudioBytes)
+			generateDiagnosticAudio(data)
+			sum := sha256.Sum256(data)
+			diagnosticRawAudioDigest = hex.EncodeToString(sum[:])
+		})
+		return diagnosticRawAudioDigest, nil
+	default:
+		return "", ErrDiagnosticSample
+	}
+}
+
 // GenerateDiagnosticSample creates only uncompressed fixtures. Prepare H264
 // and AAC using an actual software encode, then retain the resulting file's
 // identity, bytes and software-decoded reference before dependent stages run.
@@ -96,11 +127,18 @@ func GenerateDiagnosticSample(kind DiagnosticSampleKind) (DiagnosticRawSample, e
 	data := make([]byte, spec.ExactBytes)
 	if kind == DiagnosticRawVideo {
 		generateDiagnosticVideo(data)
-	} else {
-		generateDiagnosticAudio(data)
+		diagnosticRawVideoDigestOnce.Do(func() {
+			sum := sha256.Sum256(data)
+			diagnosticRawVideoDigest = hex.EncodeToString(sum[:])
+		})
+		return DiagnosticRawSample{Spec: spec, Data: data, SHA256: diagnosticRawVideoDigest}, nil
 	}
-	digest := sha256.Sum256(data)
-	return DiagnosticRawSample{Spec: spec, Data: data, SHA256: hex.EncodeToString(digest[:])}, nil
+	generateDiagnosticAudio(data)
+	diagnosticRawAudioDigestOnce.Do(func() {
+		sum := sha256.Sum256(data)
+		diagnosticRawAudioDigest = hex.EncodeToString(sum[:])
+	})
+	return DiagnosticRawSample{Spec: spec, Data: data, SHA256: diagnosticRawAudioDigest}, nil
 }
 
 func generateDiagnosticVideo(data []byte) {

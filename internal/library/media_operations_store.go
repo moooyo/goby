@@ -234,10 +234,10 @@ func (s *Store) ReplayMediaOperationRequest(ctx context.Context, actor identity.
 	if err := validateMediaOperationRequest(check); err != nil {
 		return MediaOperationAdmission{}, false, err
 	}
-	fingerprint, err := mediaOperationRequestFingerprint(request)
-	if err != nil {
-		return MediaOperationAdmission{}, false, err
-	}
+	return s.replayMediaOperationRequest(ctx, actor, request, nil)
+}
+
+func (s *Store) replayMediaOperationRequest(ctx context.Context, actor identity.Principal, request MediaOperationRequest, fingerprint []byte) (MediaOperationAdmission, bool, error) {
 	tx, err := s.mediaOperationRead(ctx, actor)
 	if err != nil {
 		return MediaOperationAdmission{}, false, err
@@ -249,6 +249,12 @@ func (s *Store) ReplayMediaOperationRequest(ctx context.Context, actor identity.
 	}
 	if err != nil {
 		return MediaOperationAdmission{}, false, err
+	}
+	if len(fingerprint) == 0 {
+		fingerprint, err = mediaOperationRequestFingerprint(request)
+		if err != nil {
+			return MediaOperationAdmission{}, false, err
+		}
 	}
 	if !bytes.Equal(op.RequestFingerprint, fingerprint) {
 		return MediaOperationAdmission{}, false, ErrMediaOperationConflict
@@ -323,7 +329,7 @@ func (s *Store) StartMediaOperation(ctx context.Context, actor identity.Principa
 	}
 	target, source, snapshot, err := s.captureMediaOperationTarget(ctx, actor, request.ItemID)
 	if err != nil || target.SourceRevision != request.SourceRevision {
-		if replay, found, replayErr := s.ReplayMediaOperationRequest(ctx, actor, request); found || replayErr != nil {
+		if replay, found, replayErr := s.replayMediaOperationRequest(ctx, actor, request, fingerprint); found || replayErr != nil {
 			return replay, replayErr
 		}
 		if err != nil {

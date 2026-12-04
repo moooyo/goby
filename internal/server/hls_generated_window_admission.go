@@ -373,7 +373,7 @@ func (h *hlsRuntime) runGeneratedGraphPreparation(session *hlsSession, pending *
 			session.mu.Lock()
 			pending.anchorTicks, pending.anchorEndTicks = plan.StartTicks, plan.HLS.Window.EndTicks
 			session.mu.Unlock()
-			sharedKey, sharedHex, shareable := h.generatedWindowSharedKeyFor(session, graph.endpoint.SourceIdentity, plan)
+			sharedKey, shareable := h.generatedWindowSharedKeyFor(session, graph.endpoint.SourceIdentity, plan)
 			var sharedEntry *hlsGeneratedWindowSharedEntry
 			var sharedFlight *hlsGeneratedWindowSharedInflight
 			waitedShared := false
@@ -423,7 +423,7 @@ func (h *hlsRuntime) runGeneratedGraphPreparation(session *hlsSession, pending *
 					record, binding, err = h.closedGeneratedWindow(pending.ctx, session, graph, input, graph.endpoint, plan, sourceInfo)
 					h.windowMetrics.recordSlotProduce(time.Since(started), err)
 					if err == nil && shareable && record.ID != "" {
-						h.publishGeneratedWindowSharedSlot(session.key.scope, sharedKey, sharedHex, record.ID, binding)
+						h.publishGeneratedWindowSharedSlot(session.key.scope, sharedKey, record.ID, binding)
 					}
 				}()
 			}

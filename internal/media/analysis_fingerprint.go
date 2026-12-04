@@ -68,24 +68,34 @@ func parseAnalysisFingerprint(data []byte, mode string) (AudioFingerprintMetadat
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
-	if decoder.Decode(&value) != nil || decoder.Decode(new(any)) != io.EOF || value.ProtocolVersion != 1 || value.Mode != mode ||
+	if decoder.Decode(&value) != nil || decoder.Decode(new(any)) != io.EOF {
+		return AudioFingerprintMetadata{}, fmt.Errorf("%w: unsupported fingerprint helper protocol", ErrAnalysisUnavailable)
+	}
+	if err := validateAnalysisFingerprint(value, mode); err != nil {
+		return AudioFingerprintMetadata{}, err
+	}
+	return value, nil
+}
+
+func validateAnalysisFingerprint(value AudioFingerprintMetadata, mode string) error {
+	if value.ProtocolVersion != 1 || value.Mode != mode ||
 		value.ChromaprintVersion != "1.6.1" || value.ChromaprintRevision != analysisChromaprintRevision || value.Algorithm != 1 ||
 		value.SampleRate != 11025 || value.Channels != 1 || value.ItemDurationSamples < 1 || value.ItemDurationSamples > int64(value.SampleRate)*2 ||
 		value.DelaySamples <= 0 || value.DelaySamples > int64(value.SampleRate)*10 || value.FirstItemEndSample != value.DelaySamples+value.ItemDurationSamples ||
 		value.MaxInputSamples != 600*int64(value.SampleRate) || value.MaxInputBytes != maxAnalysisPCMBytes || value.MaxOutputBytes != 65_536 {
-		return AudioFingerprintMetadata{}, fmt.Errorf("%w: unsupported fingerprint helper protocol", ErrAnalysisUnavailable)
+		return fmt.Errorf("%w: unsupported fingerprint helper protocol", ErrAnalysisUnavailable)
 	}
 	if mode == "describe" {
 		if value.InputSamples != 0 || value.InputBytes != 0 || value.RawCount != 0 || len(value.Raw) != 0 {
-			return AudioFingerprintMetadata{}, ErrAnalysisUnproven
+			return ErrAnalysisUnproven
 		}
 	} else {
 		if mode != "fingerprint" || value.InputSamples < value.FirstItemEndSample || value.InputSamples > value.MaxInputSamples || value.InputBytes != value.InputSamples*2 || value.RawCount != len(value.Raw) ||
 			int64(value.RawCount) != (value.InputSamples-value.FirstItemEndSample)/value.ItemDurationSamples+1 {
-			return AudioFingerprintMetadata{}, fmt.Errorf("%w: incomplete fingerprint support inventory", ErrAnalysisUnproven)
+			return fmt.Errorf("%w: incomplete fingerprint support inventory", ErrAnalysisUnproven)
 		}
 	}
-	return value, nil
+	return nil
 }
 
 type analysisTool struct {
@@ -333,14 +343,10 @@ func IntroAlgorithmProfile(available AnalysisAvailability, visualIntervalTicks i
 		!analysisValidSHA256(available.FFprobeSHA256) || !analysisValidSHA256(available.FingerprintSHA256) {
 		return "", ErrAnalysisUnavailable
 	}
-	data, err := json.Marshal(available.Fingerprint)
-	if err != nil {
+	if err := validateAnalysisFingerprint(available.Fingerprint, "describe"); err != nil {
 		return "", err
 	}
-	metadata, err := parseAnalysisFingerprint(data, "describe")
-	if err != nil {
-		return "", err
-	}
+	metadata := available.Fingerprint
 	if visualIntervalTicks == 0 {
 		visualIntervalTicks = TicksPerSecond / 2
 	}
