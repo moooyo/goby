@@ -816,7 +816,6 @@ func normalizeItemQuery(query Query) (Query, error) {
 	if err != nil {
 		return Query{}, err
 	}
-	query.Ids = append([]string(nil), query.Ids...)
 	for _, id := range query.Ids {
 		if strings.TrimSpace(id) == "" || strings.ContainsRune(id, '\x00') {
 			return Query{}, ErrInvalidInput
@@ -868,14 +867,6 @@ func normalizeEntityFilters(query Query) (Query, error) {
 	}
 	// Keep names intact so filtering uses the same PostgreSQL normalization as
 	// the entity registry, including its treatment of non-ASCII whitespace.
-	query.GenreIds = append([]int64(nil), query.GenreIds...)
-	query.TagIds = append([]int64(nil), query.TagIds...)
-	query.StudioIds = append([]int64(nil), query.StudioIds...)
-	query.PersonIds = append([]string(nil), query.PersonIds...)
-	query.Genres = append([]string(nil), query.Genres...)
-	query.Tags = append([]string(nil), query.Tags...)
-	query.Studios = append([]string(nil), query.Studios...)
-	query.PersonTypes = append([]string(nil), query.PersonTypes...)
 	return query, nil
 }
 

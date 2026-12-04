@@ -98,8 +98,8 @@ func generatedFramingInvalid(reason string) error {
 }
 
 func generatedFramingTransport(file *os.File, size int64) error {
-	if err := validateLiveTransportStream(file, size); err != nil {
-		return err
+	if size < 3*188 || size%188 != 0 {
+		return ErrInvalidTimeline
 	}
 	var buffer [188 * 256]byte
 	for offset := int64(0); offset < size; {
@@ -109,6 +109,9 @@ func generatedFramingTransport(file *os.File, size int64) error {
 		}
 		for position := 0; position < int(length); position += 188 {
 			packet := buffer[position : position+188]
+			if packet[0] != 0x47 || packet[1]&0x80 != 0 || packet[3]&0x30 == 0 {
+				return ErrInvalidTimeline
+			}
 			control := packet[3] >> 4 & 3
 			if control == 1 {
 				continue

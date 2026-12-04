@@ -32,6 +32,10 @@ type DiagnosticADTS struct {
 // https://github.com/FFmpeg/FFmpeg/blob/master/libavformat/adtsenc.c
 // https://github.com/FFmpeg/FFmpeg/blob/master/libavcodec/mpeg4audio_sample_rates.h
 func ValidateDiagnosticADTS(data []byte) (DiagnosticADTS, error) {
+	return validateDiagnosticADTSWithDigest(data, "")
+}
+
+func validateDiagnosticADTSWithDigest(data []byte, digest string) (DiagnosticADTS, error) {
 	if len(data) == 0 || len(data) >= DiagnosticCompressedBytesLimit {
 		return DiagnosticADTS{}, ErrDiagnosticADTS
 	}
@@ -68,10 +72,13 @@ func ValidateDiagnosticADTS(data []byte) (DiagnosticADTS, error) {
 		}
 		offset += frameBytes
 	}
-	checksum := sha256.Sum256(data)
+	if digest == "" {
+		checksum := sha256.Sum256(data)
+		digest = hex.EncodeToString(checksum[:])
+	}
 	return DiagnosticADTS{
 		PacketCount: packets, Bytes: len(data), Codec: "aac", Profile: "LC",
 		SampleRate: DiagnosticSampleRate, Channels: DiagnosticAudioChannels,
-		SHA256: hex.EncodeToString(checksum[:]),
+		SHA256: digest,
 	}, nil
 }

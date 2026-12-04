@@ -44,6 +44,7 @@ type storedSubtitle struct {
 	relativePath, identity, rootID string
 	changeTimeNs                   int64
 	ownedData                      []byte
+	ownedValidated                 bool
 }
 
 const subtitleColumns = `s.stream_index, s.codec, s.language, s.title, s.mime_type,

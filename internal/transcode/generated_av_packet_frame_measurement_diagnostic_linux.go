@@ -139,21 +139,15 @@ func MeasureGeneratedAVPacketFrameTransportAssociation(ctx context.Context, sour
 		return result, err
 	}
 	result.Stage = "raw_envelope"
-	envelope, err := ParseGeneratedAVAssociationProjectionEnvelope(ctx, output.Bytes())
+	envelope, err := parseGeneratedAVAssociationProjectionEnvelope(ctx, output.Bytes(), &result.RawProjection.JSONSHA256)
 	if err != nil {
 		return result, err
 	}
 	result.RawProjection.EnvelopeParsed, result.RawProjection.RootFields = envelope.EnvelopeParsed, envelope.RootFields
-	if err := finalFence(); err != nil {
-		return result, err
-	}
 	result.RawProjection.SourceIdentityUnchanged, result.RawProjection.InputIdentityUnchanged, result.RawProjection.Complete = true, true, true
 	result.Stage = "strict_projection"
-	result.Projection, err = ParseGeneratedAVPacketFrameProjection(ctx, output.Bytes())
+	result.Projection, err = parseGeneratedAVPacketFrameProjectionValidated(ctx, output.Bytes(), result.RawProjection.JSONSHA256)
 	if err != nil {
-		return result, err
-	}
-	if err := finalFence(); err != nil {
 		return result, err
 	}
 	projection := &result.Projection
@@ -173,9 +167,6 @@ func MeasureGeneratedAVPacketFrameTransportAssociation(ctx context.Context, sour
 		return result, err
 	}
 	projection.measurement = seal
-	if err := finalFence(); err != nil {
-		return result, err
-	}
 	result.Stage = "association"
 	result.Association, err = AssociateGeneratedAVPacketFrameTransport(ctx, *projection, result.Transport)
 	if err != nil {

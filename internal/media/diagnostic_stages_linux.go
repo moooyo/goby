@@ -169,13 +169,16 @@ func (g *diagnosticStageGraph) interrupted() error {
 	return g.session.contextErr()
 }
 
-func (g *diagnosticStageGraph) input(kind DiagnosticSampleKind, data []byte) (diagnosticStageInput, error) {
+func (g *diagnosticStageGraph) input(kind DiagnosticSampleKind, data []byte, hash string) (diagnosticStageInput, error) {
 	file, err := newDiagnosticInput(data)
 	if err != nil {
 		return diagnosticStageInput{}, err
 	}
 	g.inputs = append(g.inputs, file)
-	return diagnosticStageInput{file: file, kind: kind, hash: diagnosticDigest(data)}, nil
+	if hash == "" {
+		hash = diagnosticDigest(data)
+	}
+	return diagnosticStageInput{file: file, kind: kind, hash: hash}, nil
 }
 
 func (g *diagnosticStageGraph) rawInput(kind DiagnosticSampleKind) (diagnosticStageInput, error) {
@@ -183,7 +186,7 @@ func (g *diagnosticStageGraph) rawInput(kind DiagnosticSampleKind) (diagnosticSt
 	if err != nil {
 		return diagnosticStageInput{}, err
 	}
-	return g.input(kind, raw.Data)
+	return g.input(kind, raw.Data, raw.SHA256)
 }
 
 func (g *diagnosticStageGraph) command(mode DiagnosticMode, input diagnosticStageInput, profile DiagnosticProfile) (diagnosticCommandObservation, *DiagnosticCommandFact, error) {
@@ -245,7 +248,7 @@ func (g *diagnosticStageGraph) prepare(index int, source diagnosticStageInput, m
 	kind := DiagnosticH264
 	if facts.Media == "audio" {
 		kind = DiagnosticAAC
-		adts, adtsErr := ValidateDiagnosticADTS(encoded.Stdout)
+		adts, adtsErr := validateDiagnosticADTSWithDigest(encoded.Stdout, command.OutputSHA256)
 		if adtsErr != nil {
 			facts.State, facts.Code = "unverified", diagnosticStageCode(adtsErr)
 			g.publish()
@@ -253,7 +256,7 @@ func (g *diagnosticStageGraph) prepare(index int, source diagnosticStageInput, m
 		}
 		facts.ADTS = &adts
 	}
-	input, err := g.input(kind, encoded.Stdout)
+	input, err := g.input(kind, encoded.Stdout, command.OutputSHA256)
 	if err != nil {
 		facts.State, facts.Code = "failed", diagnosticStageCode(err)
 		g.publish()
@@ -273,7 +276,7 @@ func (g *diagnosticStageGraph) prepare(index int, source diagnosticStageInput, m
 		g.publish()
 		return nil
 	}
-	facts.DecodedSHA256, facts.DecodedBytes, facts.State = diagnosticDigest(decoded.Stdout), len(decoded.Stdout), "ready"
+	facts.DecodedSHA256, facts.DecodedBytes, facts.State = verification.OutputSHA256, len(decoded.Stdout), "ready"
 	g.publish()
 	return &diagnosticReference{input: input, decoded: decoded.Stdout, facts: *facts}
 }
@@ -318,14 +321,14 @@ func (g *diagnosticStageGraph) stage(index int) {
 		kind := DiagnosticH264
 		if stage.Media == "audio" {
 			kind = DiagnosticAAC
-			adts, adtsErr := ValidateDiagnosticADTS(output.Stdout)
+			adts, adtsErr := validateDiagnosticADTSWithDigest(output.Stdout, fact.OutputSHA256)
 			err = adtsErr
 			if err == nil {
 				stage.ADTS = &adts
 			}
 		}
 		if err == nil {
-			input, inputErr := g.input(kind, output.Stdout)
+			input, inputErr := g.input(kind, output.Stdout, fact.OutputSHA256)
 			err = inputErr
 			if err == nil {
 				decoded, decodeFact, err = g.command(DiagnosticDecode, input, DiagnosticProfile{})
@@ -346,7 +349,7 @@ func (g *diagnosticStageGraph) stage(index int) {
 	if err != nil {
 		stage.State, stage.Code = diagnosticFailureState(err), diagnosticStageCode(err)
 	} else {
-		stage.State, stage.DecodedSHA256, stage.DecodedBytes = "passed", diagnosticDigest(decoded.Stdout), len(decoded.Stdout)
+		stage.State, stage.DecodedSHA256, stage.DecodedBytes = "passed", decodeFact.OutputSHA256, len(decoded.Stdout)
 	}
 	g.publish()
 }

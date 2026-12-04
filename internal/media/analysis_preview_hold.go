@@ -180,9 +180,6 @@ func (sink *previewSlotSink) accept(ctx context.Context, actualTicks int64, firs
 		if err := sink.emit(frame); err != nil {
 			return err
 		}
-		if sha256.Sum256(jpegBytes) != digest {
-			return fmt.Errorf("%w: callback modified borrowed preview bytes", ErrAnalysisUnproven)
-		}
 		sink.summary.FrameCount++
 		sink.summary.JPEGBytes += int64(len(jpegBytes))
 	}

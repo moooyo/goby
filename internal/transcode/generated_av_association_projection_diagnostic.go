@@ -56,6 +56,10 @@ type GeneratedAVAssociationProjection struct {
 // not assume packets_and_frames, record type tags or packet-origin fields. This
 // deliberately uncalibrated API cannot supply a DecodedObservation or clock.
 func ParseGeneratedAVAssociationProjectionEnvelope(ctx context.Context, data []byte) (GeneratedAVAssociationProjection, error) {
+	return parseGeneratedAVAssociationProjectionEnvelope(ctx, data, nil)
+}
+
+func parseGeneratedAVAssociationProjectionEnvelope(ctx context.Context, data []byte, precomputedDigest *[32]byte) (GeneratedAVAssociationProjection, error) {
 	var empty GeneratedAVAssociationProjection
 	if ctx == nil {
 		return empty, ErrInvalidOptions
@@ -77,8 +81,14 @@ func ParseGeneratedAVAssociationProjectionEnvelope(ctx context.Context, data []b
 	if json.Unmarshal(data, &root) != nil || len(root) < 1 || len(root) > 16 {
 		return empty, ErrTimelineProbe
 	}
+	var digest [32]byte
+	if precomputedDigest != nil {
+		digest = *precomputedDigest
+	} else {
+		digest = sha256.Sum256(data)
+	}
 	result := GeneratedAVAssociationProjection{
-		EnvelopeParsed: true, JSONBytes: len(data), JSONLimitBytes: generatedAVEffectiveJSONBytes, JSONSHA256: sha256.Sum256(data),
+		EnvelopeParsed: true, JSONBytes: len(data), JSONLimitBytes: generatedAVEffectiveJSONBytes, JSONSHA256: digest,
 	}
 	arrayElements := 0
 	for name, raw := range root {

@@ -133,12 +133,16 @@ func visualPublicationGroup(value VisualSequenceGroup, cohort string, episodes [
 			break
 		}
 	}
+	calibrationDigest := metrics.CalibrationDigest
+	if calibrationDigest == "" && value.Calibration != nil {
+		calibrationDigest = visualCalibrationDigest(value)
+	}
 	identity, _ := json.Marshal(struct {
 		Version, Policy, Cohort, Profile string
 		CalibrationDigest                string
 		Members                          []Support
 		Evidence                         VisualSequenceMetrics
-	}{Version, VisualSequenceVersion, cohort, group.AlgorithmProfile, visualCalibrationDigest(value), group.Members, metrics})
+	}{Version, VisualSequenceVersion, cohort, group.AlgorithmProfile, calibrationDigest, group.Members, metrics})
 	digest := sha256.Sum256(identity)
 	group.ID = "intro-visual-v5-" + hex.EncodeToString(digest[:])
 	for _, member := range group.Members {

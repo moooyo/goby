@@ -157,9 +157,15 @@ func ParseGeneratedAVPacketFrameProjection(ctx context.Context, data []byte) (Ge
 	}
 	// Enforce the existing raw envelope/entry budget before allocating the
 	// typed record slice; this call grants no clock or measured-input facts.
-	if _, err := ParseGeneratedAVAssociationProjectionEnvelope(ctx, data); err != nil {
+	envelope, err := ParseGeneratedAVAssociationProjectionEnvelope(ctx, data)
+	if err != nil {
 		return empty, err
 	}
+	return parseGeneratedAVPacketFrameProjectionValidated(ctx, data, envelope.JSONSHA256)
+}
+
+func parseGeneratedAVPacketFrameProjectionValidated(ctx context.Context, data []byte, digest [32]byte) (GeneratedAVPacketFrameProjection, error) {
+	var empty GeneratedAVPacketFrameProjection
 	var root map[string]json.RawMessage
 	if json.Unmarshal(data, &root) != nil || len(root) != 4 {
 		return empty, ErrTimelineProbe
@@ -179,7 +185,7 @@ func ParseGeneratedAVPacketFrameProjection(ctx context.Context, data []byte) (Ge
 	if generatedBoundsDecodeRecord(data, &document, "packets_and_frames", "programs", "stream_groups", "streams") != nil || len(document.Records) == 0 || len(document.Records) > generatedAVEffectiveFrames || validateGeneratedAVObservedProgram(document.Programs, document.Groups, document.Streams) != nil {
 		return empty, ErrTimelineProbe
 	}
-	result := GeneratedAVPacketFrameProjection{JSONBytes: len(data), JSONSHA256: sha256.Sum256(data)}
+	result := GeneratedAVPacketFrameProjection{JSONBytes: len(data), JSONSHA256: digest}
 	var frames []json.RawMessage
 	lastPacketRecord, lastPacketOrdinal, lastPacketStream := -2, -1, -1
 	for recordOrdinal, raw := range document.Records {

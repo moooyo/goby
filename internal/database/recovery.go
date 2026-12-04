@@ -2,8 +2,6 @@ package database
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 
@@ -26,8 +24,7 @@ func EmbeddedMigrations() ([]RecoveryMigration, error) {
 	}
 	result := make([]RecoveryMigration, len(available))
 	for i, item := range available {
-		digest := sha256.Sum256([]byte(item.sql))
-		result[i] = RecoveryMigration{Version: item.version, Name: item.name, SHA256: hex.EncodeToString(digest[:])}
+		result[i] = RecoveryMigration{Version: item.version, Name: item.name, SHA256: item.sha256}
 	}
 	return result, nil
 }

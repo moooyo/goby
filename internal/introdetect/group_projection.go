@@ -1,11 +1,10 @@
 package introdetect
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"math/bits"
 	"sort"
+	"strings"
 )
 
 // Different seed edges often construct the same complete witness. Reusing its
@@ -13,20 +12,20 @@ import (
 func groupProjectionKey(selected []int, ranges map[int]Interval, edges map[[2]int]pairMatch, budget *workBudget) (string, error) {
 	ordered := append([]int(nil), selected...)
 	sort.Ints(ordered)
-	hash := sha256.New()
+	var b strings.Builder
 	for index, left := range ordered {
 		interval := ranges[left]
-		fmt.Fprintf(hash, "node:%d:%d:%d;", left, interval.StartTicks, interval.EndTicks)
+		fmt.Fprintf(&b, "node:%d:%d:%d;", left, interval.StartTicks, interval.EndTicks)
 		for _, right := range ordered[index+1:] {
 			if err := budget.spend(); err != nil {
 				return "", err
 			}
 			edge := edges[[2]int{left, right}]
-			fmt.Fprintf(hash, "pair:%d:%d:%v:%v:%d:%d:%d:%t:%s:%v:%v:%v;", left, right, edge.a, edge.b, edge.offset,
+			fmt.Fprintf(&b, "pair:%d:%d:%v:%v:%d:%d:%d:%t:%s:%v:%v:%v;", left, right, edge.a, edge.b, edge.offset,
 				edge.visualPhase, edge.phaseAnchorOffset, edge.phaseGrouped, edge.phaseClass, edge.metrics, edge.reasons, edge.audio)
 		}
 	}
-	return hex.EncodeToString(hash.Sum(nil)), nil
+	return b.String(), nil
 }
 
 func detachedGroup(value *Group) *Group {

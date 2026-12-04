@@ -226,7 +226,7 @@ func (c *cacheRoot) Close() error {
 }
 
 func (c *cacheRoot) ensureMarker(create bool) error {
-	marker, err := cacheOpenRegular(c.dir, cacheMarkerName, syscall.O_RDONLY, 0)
+	marker, info, err := cacheOpenRegularInfo(c.dir, cacheMarkerName, syscall.O_RDONLY, 0)
 	if errors.Is(err, os.ErrNotExist) {
 		if !create {
 			return fmt.Errorf("%w: ownership marker is missing", ErrCacheUnsafe)
@@ -258,10 +258,6 @@ func (c *cacheRoot) ensureMarker(create bool) error {
 		return err
 	}
 	defer marker.Close()
-	info, err := marker.Stat()
-	if err != nil {
-		return err
-	}
 	if info.Size() != int64(len(cacheMarkerVersion)) {
 		return fmt.Errorf("%w: ownership marker has an unexpected size", ErrCacheInvalid)
 	}
@@ -487,11 +483,7 @@ func (c *cacheRoot) ScanPlanJob(id string, plan Plan) (bytes int64, ready bool, 
 		return 0, false, err
 	}
 	defer dir.Close()
-	var files []cacheFileSnapshot
-	files, bytes, ready, err = cacheInspectJobMode(dir, mode == cacheInspectHLS, mode)
-	if err == nil && mode == cacheInspectHLS {
-		ready = cacheHLSReady(files, plan)
-	}
+	_, bytes, ready, err = cacheInspectJobMode(dir, mode == cacheInspectHLS, mode, plan)
 	return bytes, ready, err
 }
 
@@ -548,15 +540,11 @@ func (c *cacheRoot) removeJob(id string, expected os.FileInfo) error {
 		return err
 	}
 	for _, snapshot := range files {
-		file, err := cacheOpenRegular(dir, snapshot.name, syscall.O_RDONLY, 0)
+		file, info, err := cacheOpenRegularInfo(dir, snapshot.name, syscall.O_RDONLY, 0)
 		if err != nil {
 			return err
 		}
-		info, statErr := file.Stat()
 		_ = file.Close()
-		if statErr != nil {
-			return statErr
-		}
 		if !os.SameFile(info, snapshot.info) {
 			return fmt.Errorf("%w: job file changed during cleanup", ErrCacheUnsafe)
 		}
@@ -592,10 +580,10 @@ func (c *cacheRoot) FreeBytes() (int64, error) {
 func cacheInspectJob(dir *os.File, tolerateRename bool) ([]cacheFileSnapshot, int64, bool, error) {
 	// Recovery is independent of a plan: every recognized owned output is
 	// removable, including a mixture left by an interrupted conversion.
-	return cacheInspectJobMode(dir, tolerateRename, cacheInspectOwned)
+	return cacheInspectJobMode(dir, tolerateRename, cacheInspectOwned, Plan{})
 }
 
-func cacheInspectJobMode(dir *os.File, tolerateRename bool, mode cacheInspectionMode) ([]cacheFileSnapshot, int64, bool, error) {
+func cacheInspectJobMode(dir *os.File, tolerateRename bool, mode cacheInspectionMode, plan Plan) ([]cacheFileSnapshot, int64, bool, error) {
 	names, err := cacheDirectoryNames(dir, maxJobFiles)
 	if err != nil {
 		return nil, 0, false, err
@@ -640,7 +628,10 @@ func cacheInspectJobMode(dir *os.File, tolerateRename bool, mode cacheInspection
 	if mode == cacheInspectProgressive {
 		return files, bytes, progressiveReady, nil
 	}
-	return files, bytes, cacheHLSReady(files, Plan{}), nil
+	if mode == cacheInspectHLS {
+		return files, bytes, cacheHLSReady(files, plan), nil
+	}
+	return files, bytes, false, nil
 }
 
 // cacheHLSReady considers only published, nonempty artifacts. Each selected

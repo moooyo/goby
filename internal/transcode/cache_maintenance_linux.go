@@ -588,15 +588,12 @@ func (c *cacheRoot) MaintainPlanJob(id string, plan Plan, budget int) (result ca
 		// This is intentionally the legacy complete scan, rather than an
 		// unobserved incremental census. Resource-limited systems keep their
 		// previous capacity and safety at the previous maintenance cost.
-		files, bytes, ready, scanErr := cacheInspectJobMode(s.directory, s.plan.OutputMode == "", func() cacheInspectionMode {
+		_, bytes, ready, scanErr := cacheInspectJobMode(s.directory, s.plan.OutputMode == "", func() cacheInspectionMode {
 			if s.plan.OutputMode == "progressive" {
 				return cacheInspectProgressive
 			}
 			return cacheInspectHLS
-		}())
-		if scanErr == nil && s.plan.OutputMode == "" {
-			ready = cacheHLSReady(files, plan)
-		}
+		}(), plan)
 		if scanErr == nil {
 			s.auditAt, s.membershipAt, s.seeded = time.Now(), time.Now(), true
 		}
@@ -789,12 +786,9 @@ func (c *cacheRoot) FinalizePlanJob(id string, plan Plan) (bytes int64, ready bo
 	if plan.OutputMode == "progressive" {
 		mode = cacheInspectProgressive
 	}
-	files, bytes, ready, err := cacheInspectJobMode(s.directory, false, mode)
+	files, bytes, ready, err := cacheInspectJobMode(s.directory, false, mode, plan)
 	if err != nil {
 		return bytes, ready, err
-	}
-	if mode == cacheInspectHLS {
-		ready = cacheHLSReady(files, plan)
 	}
 	if s.frozen {
 		if len(files) != len(s.files) {
@@ -886,9 +880,6 @@ func (c *cacheRoot) scanFinalJob(id string, plan Plan) (int64, bool, error) {
 	if plan.OutputMode == "progressive" {
 		mode = cacheInspectProgressive
 	}
-	files, bytes, ready, err := cacheInspectJobMode(directory, false, mode)
-	if err == nil && mode == cacheInspectHLS {
-		ready = cacheHLSReady(files, plan)
-	}
+	_, bytes, ready, err := cacheInspectJobMode(directory, false, mode, plan)
 	return bytes, ready, err
 }

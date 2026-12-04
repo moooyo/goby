@@ -22,7 +22,6 @@ func (s *Store) QuerySimilarArtists(ctx context.Context, seedID string, query Si
 			return EntityResult{}, ErrInvalidInput
 		}
 	}
-	query.ExcludeArtistIds = append([]int64(nil), query.ExcludeArtistIds...)
 	limit := query.Limit
 	query.Query, err = normalizeMusicEntityQuery(query.Query)
 	if err != nil {

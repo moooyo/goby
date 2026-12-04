@@ -228,6 +228,7 @@ func generateAnalysisPreview(ctx context.Context, cache *analysiscache.Store, wo
 		PreviewProfile: work.Execution.PreviewProfile, FFmpegSHA256: work.Execution.FFmpegSHA256, FFprobeSHA256: work.Execution.FFprobeSHA256,
 		Quality: work.Profile.PreviewQuality, IntervalTicks: plan.interval}
 	var firstNominal, firstActual []int64
+	var firstTimelineSHA string
 	artifacts := make(map[string]analysiscache.Artifact, 4)
 	for _, width := range plan.widths {
 		records := make([]analysisPreviewFrameRecord, 0, plan.frames)
@@ -249,7 +250,7 @@ func generateAnalysisPreview(ctx context.Context, cache *analysiscache.Store, wo
 			if frame.Width != width || frame.Height <= 0 || height != 0 && height != frame.Height || len(frame.JPEG) == 0 ||
 				frame.NominalTicks != nominal || frame.ActualTicks < 0 || frame.ActualTicks >= source.DurationTicks ||
 				index > 0 && frame.ActualTicks < records[index-1].actual ||
-				index > 0 && frame.ActualTicks > nominal && frame.ActualTicks != records[0].actual || sha256.Sum256(frame.JPEG) != frame.SHA256 {
+				index > 0 && frame.ActualTicks > nominal && frame.ActualTicks != records[0].actual {
 				return media.ErrAnalysisUnproven
 			}
 			if firstNominal != nil && (index >= len(firstNominal) || frame.NominalTicks != firstNominal[index] || frame.ActualTicks != firstActual[index]) {
@@ -332,19 +333,21 @@ func generateAnalysisPreview(ctx context.Context, cache *analysiscache.Store, wo
 		if err := builder.DeleteTemporaries(operation, temporaryNames); err != nil {
 			return nil, nil, err
 		}
-		timeline, err := library.EncodeAnalysisPreviewTimeline(nominal, actual)
-		if err != nil {
-			return nil, nil, err
+		timelineSHAHex := firstTimelineSHA
+		if firstNominal == nil {
+			timeline, err := library.EncodeAnalysisPreviewTimeline(nominal, actual)
+			if err != nil {
+				return nil, nil, err
+			}
+			timelineSHA := sha256.Sum256(timeline)
+			timelineSHAHex = hex.EncodeToString(timelineSHA[:])
+			firstNominal, firstActual, firstTimelineSHA = nominal, actual, timelineSHAHex
 		}
-		timelineSHA := sha256.Sum256(timeline)
 		manifest.Variants = append(manifest.Variants, analysisPreviewVariantManifest{Width: width, Height: height, FrameCount: len(records), Bytes: artifact.Size,
-			SHA256: artifact.SHA256, TimelineSHA256: hex.EncodeToString(timelineSHA[:])})
+			SHA256: artifact.SHA256, TimelineSHA256: timelineSHAHex})
 		values = append(values, library.AnalysisPreviewPublication{ItemID: source.ItemID, CacheKey: key, Width: width, Height: height, SHA256: artifact.SHA256,
 			Bytes: artifact.Size, FrameCount: len(records), IntervalTicks: plan.interval, NominalTicks: nominal, ActualTicks: actual})
 		artifacts[name] = artifact
-		if firstNominal == nil {
-			firstNominal, firstActual = nominal, actual
-		}
 	}
 	encoded, err := json.Marshal(manifest)
 	if err != nil {

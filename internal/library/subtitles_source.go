@@ -240,10 +240,14 @@ func (s *Store) readSubtitleSnapshotsFor(ctx context.Context, subject Subject, i
 		if err := validateSubtitleSnapshot(snapshot, track); err != nil {
 			return indexedMediaSource{}, nil, err
 		}
+		if track.Owned {
+			track.ownedValidated = true
+		}
 		// Validation-only groups consume owned payloads in the authorized
 		// snapshot, retaining metadata rather than up to eight full buffers.
 		if discardOwnedContent {
 			track.ownedData = nil
+			track.ownedValidated = false
 		}
 		tracks = append(tracks, track)
 	}
@@ -293,8 +297,10 @@ func (source storedSubtitle) matches(info os.FileInfo) bool {
 
 func (s *Store) readSubtitleSource(ctx context.Context, primary indexedMediaSource, source storedSubtitle) (_ []byte, resultErr error) {
 	if source.Owned {
-		if err := validateOwnedSubtitle(source); err != nil {
-			return nil, err
+		if !source.ownedValidated {
+			if err := validateOwnedSubtitle(source); err != nil {
+				return nil, err
+			}
 		}
 		return source.ownedData, nil
 	}

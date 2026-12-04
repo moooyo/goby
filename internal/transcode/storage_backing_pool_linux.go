@@ -732,6 +732,7 @@ func (p *pooledFixedVolumeProvider) captureStatic(source *os.File, path, digest 
 		_ = file.Close()
 		return err
 	}
+	freshlyHashed := false
 	if immutable && stat.Mode&unix.S_IFMT == unix.S_IFREG && digest == "" {
 		if stat.Size < 0 || stat.Size > 128<<20 {
 			_ = file.Close()
@@ -743,10 +744,11 @@ func (p *pooledFixedVolumeProvider) captureStatic(source *os.File, path, digest 
 			return err
 		}
 		digest = hex.EncodeToString(hash.Sum(nil))
+		freshlyHashed = true
 	}
 	snapshot := fixedPoolStaticSnapshot{file: file, path: path, stat: stat, allocatedBytes: allocated, digest: digest,
 		immutable: immutable, covered: covered, executable: p.executable(path)}
-	if err = p.checkStatic(snapshot); err != nil {
+	if err = p.checkStaticFile(snapshot, freshlyHashed); err != nil {
 		_ = file.Close()
 		return err
 	}
@@ -764,6 +766,10 @@ func (p *pooledFixedVolumeProvider) captureStatic(source *os.File, path, digest 
 }
 
 func (p *pooledFixedVolumeProvider) checkStatic(snapshot fixedPoolStaticSnapshot) error {
+	return p.checkStaticFile(snapshot, false)
+}
+
+func (p *pooledFixedVolumeProvider) checkStaticFile(snapshot fixedPoolStaticSnapshot, skipHash bool) error {
 	var stat unix.Stat_t
 	if unix.Fstat(int(snapshot.file.Fd()), &stat) != nil || !fixedVolumeSameInode(snapshot.stat, stat) || stat.Uid != 0 || stat.Mode != snapshot.stat.Mode ||
 		stat.Nlink != snapshot.stat.Nlink || stat.Size != snapshot.stat.Size || stat.Rdev != snapshot.stat.Rdev {
@@ -804,6 +810,10 @@ func (p *pooledFixedVolumeProvider) checkStatic(snapshot fixedPoolStaticSnapshot
 			if snapshot.executable.check(p, snapshot.file) != nil {
 				return errFixedBackingPoolUnsafe
 			}
+			if snapshot.digest != snapshot.executable.digest {
+				return errFixedBackingPoolUnsafe
+			}
+			skipHash = true
 		} else if stat.Mode&0o077 != 0 {
 			return errFixedBackingPoolUnsafe
 		}
@@ -811,9 +821,11 @@ func (p *pooledFixedVolumeProvider) checkStatic(snapshot fixedPoolStaticSnapshot
 			if stat.Nlink != 1 || stat.Mode&0o222 != 0 || !fixedVolumeHex(snapshot.digest, sha256.Size) || stat.Size > 128<<20 || stat.Size < 0 {
 				return errFixedBackingPoolUnsafe
 			}
-			hash := sha256.New()
-			if _, err = io.Copy(hash, io.NewSectionReader(snapshot.file, 0, stat.Size)); err != nil || hex.EncodeToString(hash.Sum(nil)) != snapshot.digest {
-				return errFixedBackingPoolUnsafe
+			if !skipHash {
+				hash := sha256.New()
+				if _, err = io.Copy(hash, io.NewSectionReader(snapshot.file, 0, stat.Size)); err != nil || hex.EncodeToString(hash.Sum(nil)) != snapshot.digest {
+					return errFixedBackingPoolUnsafe
+				}
 			}
 		}
 	}

@@ -374,16 +374,25 @@ func (s *Store) generateAudioWaveformFile(ctx context.Context, snapshot indexedM
 		publication.displaced = manifestTemporary
 	}
 	artifact, err = publication.finish(err, func() error { return syncBackgroundClipDirectory(directory) }, func() (AudioWaveformArtifact, error) {
-		file, manifest, found, readErr := readAudioWaveform(ctx, directory, value.SourceName, stamp, true)
-		if readErr != nil {
+		var manifest audioWaveformManifest
+		if _, readErr := readAudioWaveformJSON(directory, "manifest.json", &manifest); readErr != nil {
 			return AudioWaveformArtifact{}, readErr
 		}
-		info, statErr := file.Stat()
-		closeErr := file.Close()
-		if !sameAudioWaveformManifest(manifest, value) || statErr != nil || !os.SameFile(outputIdentity, info) {
-			return AudioWaveformArtifact{}, errors.Join(ErrAudioWaveformStorageConflict, statErr, closeErr)
+		if !validAudioWaveformManifest(manifest, value.SourceName) || !sameAudioWaveformManifest(manifest, value) {
+			return AudioWaveformArtifact{}, ErrAudioWaveformStorageConflict
 		}
-		return found, errors.Join(closeErr, ctx.Err())
+		named, statErr := directory.Lstat(value.Generation)
+		if statErr != nil || !sameMediaSourceFile(outputIdentity, named) {
+			return AudioWaveformArtifact{}, errors.Join(ErrAudioWaveformStorageConflict, statErr)
+		}
+		if err := ctx.Err(); err != nil {
+			return AudioWaveformArtifact{}, err
+		}
+		found := AudioWaveformArtifact{Available: true, Stale: false,
+			Profile: value.Summary.Profile, Generation: value.Generation, DurationTicks: value.Summary.DurationTicks, Size: value.Summary.Bytes,
+			Tracks: slices.Clone(value.Summary.Tracks), OperationID: value.OperationID, SourceStamp: value.SourceStamp,
+			ETag: `"waveform-` + value.Generation + "-" + value.SHA256 + `"`, ModifiedAt: named.ModTime().UTC()}
+		return found, nil
 	})
 	retainGeneration = publication.retainGeneration
 	manifestOwned, manifestIdentity = publication.temporaryOwned, publication.temporaryIdentity

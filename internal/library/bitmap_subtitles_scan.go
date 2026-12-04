@@ -115,7 +115,7 @@ func inspectLocalBitmapSubtitle(ctx context.Context, root *os.Root, candidate bi
 			Language: language, Title: language, Filename: candidate.filename, Components: append([]BitmapSubtitleComponent(nil), components...),
 			IsDefault: candidate.metadata.IsDefault, IsForced: candidate.metadata.IsForced, IsHearingImpaired: candidate.metadata.IsHearingImpaired}
 		value.Tag = BitmapSubtitleSourceHash(value.Format, value.SourceStreamIndex, value.Components)
-		if seen[value.SourceStreamIndex] || ValidateBitmapSubtitle(value) != nil {
+		if seen[value.SourceStreamIndex] || validateBitmapSubtitleShape(value) != nil {
 			return nil, fmt.Errorf("invalid bitmap subtitle track metadata")
 		}
 		seen[value.SourceStreamIndex] = true

@@ -236,7 +236,7 @@ func similarRelationSQL(seedID, seedType string, query SimilarQuery, access libr
 			AND credit.credit = 'AlbumArtist' AND credit.entity_id = ANY($%d::bigint[]))`, len(args))
 	}
 	if len(query.ExcludeArtistIds) != 0 {
-		args = append(args, append([]int64(nil), query.ExcludeArtistIds...))
+		args = append(args, query.ExcludeArtistIds)
 		// These are own Artist and effective AlbumArtist roles only. No parent's
 		// aggregate ArtistItems are imported into a track's credit population.
 		prefix += fmt.Sprintf(` AND NOT EXISTS (SELECT 1 FROM similar_credits credit WHERE credit.item_id = i.id

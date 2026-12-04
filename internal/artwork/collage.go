@@ -1,7 +1,6 @@
 package artwork
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"image"
@@ -71,7 +70,7 @@ func collageRegions(count int) []image.Rectangle {
 }
 
 func paintCollageSource(ctx context.Context, canvas *image.RGBA, region image.Rectangle, data []byte) error {
-	source, err := loadImage(ctx, bytes.NewReader(data))
+	source, err := decodeImageDataNoHash(ctx, data)
 	if err != nil {
 		return err
 	}

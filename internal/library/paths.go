@@ -139,7 +139,10 @@ func resolveApprovedDirectoryName(approved *os.Root, allowedPath, relative strin
 		if component == "" || component == "." {
 			continue
 		}
-		name := filepath.Join(append(append([]string(nil), resolved...), component)...)
+		name := component
+		if len(resolved) > 0 {
+			name = filepath.Join(filepath.Join(resolved...), component)
+		}
 		info, err := approved.Lstat(name)
 		if err != nil {
 			return "", fmt.Errorf("%w: media directory cannot be resolved safely", ErrUnavailable)

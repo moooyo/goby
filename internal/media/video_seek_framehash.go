@@ -300,6 +300,15 @@ func parseVideoSeekHashRecord(line string) (int, videoSeekHashRecord, error) {
 	return stream, videoSeekHashRecord{dts: values[0], pts: values[1], size: values[3], hash: parts[5], sideData: sideData}, nil
 }
 
+// Precomputed SHA-256 hex digests for the 16 MPEG-TS video PES stream IDs (0xe0..0xef).
+var videoSeekMPEGTSStreamIDHashes = func() map[string]struct{} {
+	hashes := make(map[string]struct{}, 16)
+	for streamID := 0xe0; streamID <= 0xef; streamID++ {
+		hashes[fmt.Sprintf("%x", sha256.Sum256([]byte{byte(streamID)}))] = struct{}{}
+	}
+	return hashes
+}()
+
 func videoSeekSupportedPacketSideData(sideData []videoSeekHashSideData) bool {
 	if len(sideData) == 0 {
 		return true
@@ -309,10 +318,6 @@ func videoSeekSupportedPacketSideData(sideData []videoSeekHashSideData) bool {
 	}
 	// MPEG-TS attaches the video PES stream identifier as a single byte. Every
 	// other side-data payload, including NEW_EXTRADATA, declines the whole index.
-	for streamID := 0xe0; streamID <= 0xef; streamID++ {
-		if sideData[0].hash == fmt.Sprintf("%x", sha256.Sum256([]byte{byte(streamID)})) {
-			return true
-		}
-	}
-	return false
+	_, ok := videoSeekMPEGTSStreamIDHashes[sideData[0].hash]
+	return ok
 }

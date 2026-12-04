@@ -265,9 +265,6 @@ func restoreMediaEditMatroskaDurations(ctx context.Context, sourceFile, candidat
 	if err := rewriteMediaEditMatroskaCRCs(ctx, candidate, candidateCRCs); err != nil {
 		return nil, err
 	}
-	if err := candidate.Sync(); err != nil {
-		return nil, mediaEditDurationIOError(err)
-	}
 	after, err := candidate.Stat()
 	if err != nil {
 		return nil, mediaEditDurationIOError(err)

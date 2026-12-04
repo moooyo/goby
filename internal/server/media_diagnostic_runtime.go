@@ -231,9 +231,6 @@ func (m *mediaDiagnosticRuntime) start(ctx context.Context, actor identity.Princ
 	if m.closing || !m.enabled {
 		return nil, false, errMediaDiagnosticUnavailable
 	}
-	if request.Mode != "software" && request.Mode != "configured" {
-		return nil, false, errMediaDiagnosticConflict
-	}
 	if m.active != "" {
 		return nil, false, errMediaDiagnosticBusy
 	}

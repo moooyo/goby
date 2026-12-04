@@ -59,7 +59,7 @@ func (r *mediaAnalysisRuntime) acquirePreviewManifest(ctx context.Context, refer
 	if int64(len(raw)) != lease.Artifact.Size || hex.EncodeToString(digest[:]) != lease.Artifact.SHA256 {
 		return nil, invalidPreviewManifest("manifest bytes changed after acquisition")
 	}
-	if err := validatePreviewManifest(raw, references, work); err != nil {
+	if err := validatePreviewManifestWithValidatedRefs(raw, references, work); err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -119,6 +119,13 @@ func validatePreviewManifest(raw []byte, references []library.AnalysisPreview, w
 	}
 	if err := validatePreviewManifestReferences(references); err != nil {
 		return err
+	}
+	return validatePreviewManifestWithValidatedRefs(raw, references, work)
+}
+
+func validatePreviewManifestWithValidatedRefs(raw []byte, references []library.AnalysisPreview, work *library.AnalysisWork) error {
+	if len(raw) == 0 || len(raw) > analysisPreviewManifestLimit {
+		return invalidPreviewManifest("manifest size is outside its bound")
 	}
 	var manifest analysisPreviewBuildManifest
 	if err := json.Unmarshal(raw, &manifest); err != nil {

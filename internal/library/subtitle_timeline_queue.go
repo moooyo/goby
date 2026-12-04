@@ -24,12 +24,15 @@ func (s *Store) QueueSubtitleTimelines(ctx context.Context, actor identity.Princ
 	if requestID != "" && !analysisOpaque(requestID, 128) {
 		return SubtitleTimelineQueueResult{}, ErrInvalidInput
 	}
-	raw, _ := json.Marshal(struct {
-		Actor     string
-		Selection AnalysisSelection
-	}{actor.User.ID, selection})
-	hash := sha256.Sum256(raw)
-	fingerprint := hex.EncodeToString(hash[:])
+	var fingerprint string
+	if requestID != "" {
+		raw, _ := json.Marshal(struct {
+			Actor     string
+			Selection AnalysisSelection
+		}{actor.User.ID, selection})
+		hash := sha256.Sum256(raw)
+		fingerprint = hex.EncodeToString(hash[:])
+	}
 	var result SubtitleTimelineQueueResult
 	err = s.withSubtitleTimelineAdministrator(ctx, actor, func(tx OwnedTx) error {
 		// The unique catalog owner session serializes all receipt admissions.

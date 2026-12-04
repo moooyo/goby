@@ -50,8 +50,9 @@ func (s *Store) Start(ctx context.Context, actor Actor, request StartRequest) (A
 		if err != nil {
 			return err
 		}
-		fingerprint := taskRequestFingerprint(request, definition.Key, source, input)
+		var fingerprint [32]byte
 		if request.RequestID != "" {
+			fingerprint = taskRequestFingerprint(request, definition.Key, source, input)
 			var priorID string
 			var priorFingerprint []byte
 			err := tx.QueryRow(`SELECT run_id, fingerprint FROM task_run_requests

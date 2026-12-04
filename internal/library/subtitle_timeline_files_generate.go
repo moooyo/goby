@@ -438,16 +438,32 @@ func (s *Store) generateSubtitleTimelineFile(ctx context.Context, snapshot index
 		if err != nil || !currentSource {
 			return SubtitleTimelineArtifact{}, errors.Join(ErrSourceChanged, err)
 		}
-		file, manifest, found, readErr := readSubtitleTimeline(ctx, directory, value.SourceName, stamp, true)
-		if readErr != nil {
+		var owner subtitleTimelineOwner
+		if _, readErr := readSubtitleTimelineJSON(directory, ".owner.json", &owner); readErr != nil {
 			return SubtitleTimelineArtifact{}, readErr
 		}
-		info, statErr := file.Stat()
-		closeErr := file.Close()
-		if !sameSubtitleTimelineManifest(manifest, value) || statErr != nil || !os.SameFile(outputIdentity, info) {
-			return SubtitleTimelineArtifact{}, errors.Join(ErrSubtitleTimelineStorageConflict, statErr, closeErr)
+		if owner.Format != subtitleTimelineFileFormat || owner.SourceName != value.SourceName {
+			return SubtitleTimelineArtifact{}, ErrSubtitleTimelineStorageConflict
 		}
-		return found, errors.Join(closeErr, ctx.Err())
+		var manifest subtitleTimelineManifest
+		if _, readErr := readSubtitleTimelineJSON(directory, "manifest.json", &manifest); readErr != nil {
+			return SubtitleTimelineArtifact{}, readErr
+		}
+		if !validSubtitleTimelineManifest(manifest, value.SourceName) || !sameSubtitleTimelineManifest(manifest, value) {
+			return SubtitleTimelineArtifact{}, ErrSubtitleTimelineStorageConflict
+		}
+		named, statErr := directory.Lstat(value.Generation)
+		if statErr != nil || !sameMediaSourceFile(outputIdentity, named) {
+			return SubtitleTimelineArtifact{}, errors.Join(ErrSubtitleTimelineStorageConflict, statErr)
+		}
+		if err := ctx.Err(); err != nil {
+			return SubtitleTimelineArtifact{}, err
+		}
+		found := SubtitleTimelineArtifact{Available: true, Stale: false,
+			Profile: value.Summary.Profile, Generation: value.Generation, DurationTicks: value.Summary.DurationTicks, Size: value.Summary.Bytes,
+			Tracks: cloneSubtitleTimelineTracks(value.Summary.Tracks), OperationID: value.OperationID, SourceStamp: value.SourceStamp,
+			ETag: `"subtitle-timeline-` + value.Generation + "-" + value.SHA256 + `"`, ModifiedAt: named.ModTime().UTC()}
+		return found, nil
 	})
 	retainGeneration = publication.retainGeneration
 	manifestOwned, manifestIdentity = publication.temporaryOwned, publication.temporaryIdentity

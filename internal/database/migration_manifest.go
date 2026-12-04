@@ -129,6 +129,7 @@ func validatePublishedMigrations(available []migration) error {
 		if hex.EncodeToString(digest[:]) != expected.sha256 {
 			return fmt.Errorf("%w: checksum mismatch at version %d", ErrMigrationIntegrity, expected.version)
 		}
+		available[index].sha256 = expected.sha256
 	}
 	return nil
 }

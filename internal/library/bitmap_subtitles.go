@@ -77,6 +77,16 @@ func BitmapSubtitleSourceHash(format string, sourceStreamIndex int, components [
 // ValidateBitmapSubtitle validates the portable indexed shape without touching
 // storage. Callers still must authorize and recheck every component descriptor.
 func ValidateBitmapSubtitle(track BitmapSubtitle) error {
+	if err := validateBitmapSubtitleShape(track); err != nil {
+		return err
+	}
+	if track.Tag != BitmapSubtitleSourceHash(track.Format, track.SourceStreamIndex, track.Components) {
+		return fmt.Errorf("%w: invalid bitmap subtitle snapshot", ErrUnavailable)
+	}
+	return nil
+}
+
+func validateBitmapSubtitleShape(track BitmapSubtitle) error {
 	bad := func() error { return fmt.Errorf("%w: invalid bitmap subtitle snapshot", ErrUnavailable) }
 	if track.Index < 0 || track.Index > maxSubtitleStreamIndex || track.SourceStreamIndex < 0 || track.SourceStreamIndex > 31 ||
 		!validOwnedSubtitleMetadata(track.Language, track.Title) || !safeSubtitleFilename(track.Filename) {
@@ -119,9 +129,6 @@ func ValidateBitmapSubtitle(track BitmapSubtitle) error {
 		if digest, err := hex.DecodeString(component.SHA256); err != nil || len(digest) != sha256.Size {
 			return bad()
 		}
-	}
-	if track.Tag != BitmapSubtitleSourceHash(track.Format, track.SourceStreamIndex, track.Components) {
-		return bad()
 	}
 	return nil
 }

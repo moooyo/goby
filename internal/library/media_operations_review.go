@@ -116,37 +116,42 @@ func (s *Store) GetMediaOperationReviewSummary(ctx context.Context, actor identi
 }
 
 func (s *Store) GetMediaOperationCueImage(ctx context.Context, actor identity.Principal, id string, ordinal int) ([]byte, error) {
+	data, _, err := s.GetMediaOperationCueImageWithDigest(ctx, actor, id, ordinal)
+	return data, err
+}
+
+func (s *Store) GetMediaOperationCueImageWithDigest(ctx context.Context, actor identity.Principal, id string, ordinal int) ([]byte, string, error) {
 	if !metadataIdentifier(id) || ordinal < 0 || ordinal >= MaxMediaOperationCues {
-		return nil, ErrInvalidInput
+		return nil, "", ErrInvalidInput
 	}
 	tx, err := s.mediaOperationRead(ctx, actor)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer rollback(tx)
 	var data []byte
 	var digest string
 	err = tx.QueryRow(ctx, `SELECT image_png,image_sha256 FROM media_operation_cues WHERE operation_id=$1 AND ordinal=$2`, id, ordinal).Scan(&data, &digest)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ErrNotFound
+		return nil, "", ErrNotFound
 	}
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if len(data) == 0 {
-		return nil, ErrNotFound
+		return nil, "", ErrNotFound
 	}
 	sum := sha256.Sum256(data)
 	if len(data) > 1<<20 || hex.EncodeToString(sum[:]) != digest {
-		return nil, ErrUnavailable
+		return nil, "", ErrUnavailable
 	}
 	if err = checkMediaOperationActor(ctx, tx, actor, false); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if err = tx.Commit(ctx); err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return data, nil
+	return data, digest, nil
 }
 
 func validMediaOperationCueEdit(edit MediaOperationCueEdit) bool {

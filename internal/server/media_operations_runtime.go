@@ -483,7 +483,12 @@ func (r *mediaOperationsRuntime) execute(ctx context.Context, work library.Media
 		}
 		return applyErr
 	}
-	result, err := executor.Execute(ctx, work, progress)
+	var result library.MediaOperationResult
+	if builtin, ok := executor.(mediaOperationBuiltinExecutor); ok {
+		result, err = builtin.executeWithSnapshot(ctx, work, snapshot, progress)
+	} else {
+		result, err = executor.Execute(ctx, work, progress)
+	}
 	if err == nil {
 		err = r.store.ReadyMediaOperation(ctx, work, result)
 	}
@@ -522,6 +527,11 @@ func (executor mediaOperationBuiltinExecutor) Execute(ctx context.Context, work 
 	if err != nil {
 		return library.MediaOperationResult{}, err
 	}
+	return executor.executeWithSnapshot(ctx, work, snapshot, progress)
+}
+
+func (executor mediaOperationBuiltinExecutor) executeWithSnapshot(ctx context.Context, work library.MediaOperationWork, snapshot mediaOperationExecutionSnapshot, progress func(library.MediaOperationProgress) error) (library.MediaOperationResult, error) {
+	var err error
 	if executor.kind == library.MediaOperationRemoveSubtitle {
 		workCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
