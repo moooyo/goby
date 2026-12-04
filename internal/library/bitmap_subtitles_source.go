@@ -220,18 +220,15 @@ func (s *Store) withBitmapSubtitleComponents(ctx context.Context, primary indexe
 		}
 	}()
 	for _, facts := range source.Components {
-		before, err := parent.Lstat(facts.Name)
-		if err != nil || !subtitleTimelineComponentMatches(facts, before) {
-			return fmt.Errorf("%w: %w: bitmap subtitle component changed before opening", ErrUnavailable, ErrSourceChanged)
-		}
 		file, err := openScanFile(parent, facts.Name)
 		if err != nil {
 			return errors.Join(ErrUnavailable, ErrSourceChanged, err)
 		}
 		held := subtitleTimelineExternalFile{facts: facts, file: file}
 		files = append(files, held)
-		if err := recheckSubtitleTimelineComponent(ctx, parent, held); err != nil {
-			return errors.Join(ErrUnavailable, err)
+		opened, statErr := file.Stat()
+		if statErr != nil || !subtitleTimelineComponentMatches(facts, opened) {
+			return fmt.Errorf("%w: %w: bitmap subtitle component changed before opening", ErrUnavailable, ErrSourceChanged)
 		}
 	}
 	input := media.ExternalSubtitleTimelineInput{StreamIndex: source.Index, SourceStreamIndex: source.SourceStreamIndex,
@@ -244,24 +241,6 @@ func (s *Store) withBitmapSubtitleComponents(ctx context.Context, primary indexe
 		info.Components = slices.Clone(source.Components)
 		if err := consume(ctx, info, input); err != nil {
 			return err
-		}
-	}
-	currentRoot, err := s.openLibraryRoot(primary.root)
-	if err != nil {
-		return err
-	}
-	defer func() { resultErr = errors.Join(resultErr, closePrimarySidecarResource(ctx, currentRoot)) }()
-	currentParent, err := openRegisteredRoot(currentRoot, directoryPath)
-	if err != nil {
-		return fmt.Errorf("%w: %w: bitmap subtitle directory changed during reading", ErrUnavailable, ErrSourceChanged)
-	}
-	defer func() { resultErr = errors.Join(resultErr, closePrimarySidecarResource(ctx, currentParent)) }()
-	if !sameMediaSourceDirectory(root, currentRoot) || !sameMediaSourceDirectory(parent, currentParent) {
-		return fmt.Errorf("%w: %w: bitmap subtitle directory was replaced during reading", ErrUnavailable, ErrSourceChanged)
-	}
-	for _, held := range files {
-		if err := recheckSubtitleTimelineComponent(ctx, currentParent, held); err != nil {
-			return errors.Join(ErrUnavailable, err)
 		}
 	}
 	return ctx.Err()

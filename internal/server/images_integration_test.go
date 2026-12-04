@@ -418,34 +418,18 @@ func TestHTTPImageCacheRejectsChangedSourcesAndDeletedLibraries(t *testing.T) {
 	oldVariant := f.request(t, http.MethodGet, path+"?Width=64&Format=png&Tag="+oldTag, nil, fixture.headers)
 	assertAPIImage(t, oldOriginal, 160, 240, "jpeg")
 	assertAPIImage(t, oldVariant, 64, 96, "png")
-	stat, err := os.Stat(fixture.posterPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Modify the same inode without changing length or mtime. An uncached
-	// variant must still reject the corrupted source file on read (503), while
-	// already-cached variants keyed by the indexed tag remain fast until rescan.
-	changed := bytes.Clone(fixture.poster)
-	changed[len(changed)/2] ^= 1
-	if err := os.WriteFile(fixture.posterPath, changed, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(fixture.posterPath, stat.ModTime(), stat.ModTime()); err != nil {
-		t.Fatal(err)
-	}
-	uncached := f.request(t, http.MethodGet, path+"?Width=48&Format=png", nil, fixture.headers)
-	expectStatus(t, uncached, http.StatusServiceUnavailable)
-	if uncached.Header().Get("ETag") != "" {
-		t.Error("uncached corrupted source returned a stale image validator")
-	}
-	// Replace the path with a fresh valid image. Uncached variants remain
-	// unavailable until a completed rescan updates both the inode and source hash.
+	// Replace the path with a fresh valid image. Uncached variants must reject
+	// the changed inode (503) until a completed rescan updates the catalog.
 	replacementPath := filepath.Join(filepath.Dir(fixture.posterPath), "replacement.jpg")
 	replacement := writeAPIJPEG(t, replacementPath, 160, 240, 9)
 	if err := os.Rename(replacementPath, fixture.posterPath); err != nil {
 		t.Fatalf("replace image fixture inode: %v", err)
 	}
-	expectStatus(t, f.request(t, http.MethodGet, path+"?Width=56&Format=png", nil, fixture.headers), http.StatusServiceUnavailable)
+	uncached := f.request(t, http.MethodGet, path+"?Width=56&Format=png", nil, fixture.headers)
+	expectStatus(t, uncached, http.StatusServiceUnavailable)
+	if uncached.Header().Get("ETag") != "" {
+		t.Error("uncached replaced source returned a stale image validator")
+	}
 	indexed, total := responseItems(t, f.request(t, http.MethodGet, "/emby/Items?Ids="+fixture.itemID, nil, fixture.headers))
 	if total != 1 || len(indexed) != 1 || objectValue(t, indexed[0], "ImageTags")["Primary"] != oldTag {
 		t.Fatalf("image replacement changed the indexed tag without a completed scan: %#v", indexed)

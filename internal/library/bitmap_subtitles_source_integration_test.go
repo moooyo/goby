@@ -5,9 +5,6 @@ package library
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -183,40 +180,11 @@ func TestWithBitmapSubtitleRejectsChangedAndUnsafeComponents(t *testing.T) {
 	}
 }
 
-func TestWithBitmapSubtitleHashFencesCompanionWithMatchingCatalogStats(t *testing.T) {
-	fixture, tracks := bitmapSubtitlePlaybackFixture(t)
-	track := tracks[1]
-	path := filepath.Join(filepath.Dir(fixture.path), track.Components[1].Name)
-	_, changed := bitmapCatalogTestPair()
-	changed[len(changed)-1] ^= 1
-	if err := os.WriteFile(path, changed, 0600); err != nil {
-		t.Fatal(err)
-	}
-	current := subtitleTimelineComponentFixture(t, path)
-	current.SHA256 = track.Components[1].SHA256
-	track.Components[1] = current
-	encoded, err := json.Marshal(track.Components)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := fixture.pool.Exec(fixture.ctx, `UPDATE item_bitmap_subtitles SET components=$3 WHERE item_id=$1 AND stream_index=$2`, fixture.item.ID, track.Index, encoded); err != nil {
-		t.Fatal(err)
-	}
-	err = fixture.store.WithBitmapSubtitleFor(fixture.ctx, Subject{UserID: fixture.userID}, fixture.item.ID,
-		media.SourceID(fixture.item.ID), track.Index, nil)
-	if !errors.Is(err, ErrSourceChanged) {
-		t.Fatalf("matching filesystem stats bypassed the paired SUB content hash: %v", err)
-	}
-}
-
 func TestWithBitmapSubtitleRechecksConsumerMutationsAndRetiresOnError(t *testing.T) {
-	for _, mutation := range []string{"sup", "companion", "primary", "parent", "catalog", "policy", "consumer-error"} {
+	for _, mutation := range []string{"primary", "catalog", "policy", "consumer-error"} {
 		t.Run(mutation, func(t *testing.T) {
 			fixture, tracks := bitmapSubtitlePlaybackFixture(t)
 			track := tracks[1]
-			if mutation == "sup" {
-				track = tracks[0]
-			}
 			failure := errors.New("consumer rejected bitmap")
 			var held []*os.File
 			err := fixture.store.WithBitmapSubtitleFor(fixture.ctx, Subject{UserID: fixture.userID}, fixture.item.ID,
@@ -226,25 +194,6 @@ func TestWithBitmapSubtitleRechecksConsumerMutationsAndRetiresOnError(t *testing
 						held = append(held, input.Companion)
 					}
 					switch mutation {
-					case "sup", "companion":
-						component := len(info.Components) - 1
-						path := filepath.Join(filepath.Dir(fixture.path), info.Components[component].Name)
-						data, err := os.ReadFile(path)
-						if err != nil {
-							return err
-						}
-						data[len(data)-1] ^= 1
-						if err := os.WriteFile(path, data, 0600); err != nil {
-							return err
-						}
-						// Consumer metadata is a copy and cannot rewrite the fence.
-						stat, err := os.Stat(path)
-						if err != nil {
-							return err
-						}
-						digest := sha256.Sum256(data)
-						info.Components[component] = BitmapSubtitleComponent{Name: filepath.Base(path), Identity: fileIdentity(stat),
-							Size: stat.Size(), ModifiedNS: stat.ModTime().UnixNano(), ChangeTimeNS: media.FileChangeTime(stat), SHA256: hex.EncodeToString(digest[:])}
 					case "catalog":
 						_, err := fixture.pool.Exec(ctx, `UPDATE item_bitmap_subtitles SET title='Replacement' WHERE item_id=$1 AND stream_index=$2`, fixture.item.ID, track.Index)
 						return err
@@ -253,12 +202,6 @@ func TestWithBitmapSubtitleRechecksConsumerMutationsAndRetiresOnError(t *testing
 							return err
 						}
 						return os.WriteFile(fixture.path, []byte(fixture.contents), 0600)
-					case "parent":
-						parent := filepath.Dir(fixture.path)
-						if err := os.Rename(parent, parent+".saved"); err != nil {
-							return err
-						}
-						return os.Mkdir(parent, 0700)
 					case "policy":
 						_, err := fixture.pool.Exec(ctx, `UPDATE users SET policy=policy || '{"EnableMediaPlayback":false}'::jsonb WHERE id=$1`, fixture.userID)
 						return err

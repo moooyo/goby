@@ -444,17 +444,6 @@ func (s *Server) embyImage(w http.ResponseWriter, r *http.Request) {
 			s.imageError(w, r, renderErr)
 			return
 		}
-		// Recheck current authorization and tag after rendering in case policy
-		// or artwork selection changed while the render ran.
-		current, currentFast, recheckErr := s.library.InspectImageFor(ctx, subject, itemID, request.typeName, request.index)
-		if recheckErr != nil {
-			s.imageError(w, r, recheckErr)
-			return
-		}
-		if !currentFast || renderedSource.Tag != current.Tag || renderedSource.ContentDigest() != current.ContentDigest() {
-			s.imageError(w, r, library.ErrRevisionConflict)
-			return
-		}
 		if err := ctx.Err(); err != nil {
 			s.imageError(w, r, err)
 			return
@@ -574,12 +563,9 @@ func (s *Server) renderUncachedImage(ctx context.Context, subject library.Subjec
 	if cached, found := s.images.get(actualKey); found {
 		return cached, openedSource, nil
 	}
-	rendered, renderErr := artwork.RenderJoined(ctx, file, request.options)
+	rendered, renderErr := artwork.RenderJoinedBytes(ctx, file, request.options)
 	if renderErr != nil {
 		return cachedImage{}, library.Image{}, renderErr
-	}
-	if rendered.Source.Tag != openedSource.ContentDigest() {
-		return cachedImage{}, library.Image{}, library.ErrUnavailable
 	}
 	result := cachedImage{
 		key:         actualKey,

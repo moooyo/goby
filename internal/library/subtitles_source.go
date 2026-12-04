@@ -2,7 +2,6 @@ package library
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -310,63 +309,27 @@ func (s *Store) readSubtitleSource(ctx context.Context, primary indexedMediaSour
 		return nil, fmt.Errorf("%w: subtitle directory cannot be opened safely", ErrUnavailable)
 	}
 	defer func() { resultErr = errors.Join(resultErr, closePrimarySidecarResource(ctx, parent)) }()
-	before, err := parent.Lstat(source.Filename)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("%w: %w: indexed subtitle was removed; rescan required", ErrUnavailable, ErrSourceChanged)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("%w: indexed subtitle metadata cannot be read", ErrUnavailable)
-	}
-	if !source.matches(before) {
-		return nil, fmt.Errorf("%w: %w: indexed subtitle changed before opening; rescan required", ErrUnavailable, ErrSourceChanged)
-	}
 	file, err := openScanFile(parent, source.Filename)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("%w: %w: indexed subtitle was removed while opening", ErrUnavailable, ErrSourceChanged)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("%w: indexed subtitle cannot be opened safely", ErrUnavailable)
+		return nil, fmt.Errorf("%w: %w: indexed subtitle cannot be opened safely", ErrUnavailable, ErrSourceChanged)
 	}
 	defer func() { resultErr = errors.Join(resultErr, closePrimarySidecarResource(ctx, file)) }()
 	opened, err := file.Stat()
 	if err != nil {
 		return nil, fmt.Errorf("%w: open subtitle metadata cannot be read", ErrUnavailable)
 	}
-	if !source.matches(opened) || !sameMediaSourceFile(before, opened) {
-		return nil, fmt.Errorf("%w: %w: indexed subtitle changed while opening", ErrUnavailable, ErrSourceChanged)
+	if !source.matches(opened) {
+		return nil, fmt.Errorf("%w: %w: indexed subtitle changed before reading; rescan required", ErrUnavailable, ErrSourceChanged)
 	}
 	data, err := readSubtitleBytes(ctx, file)
 	if err != nil {
 		return nil, fmt.Errorf("%w: read subtitle bytes: %w", ErrUnavailable, err)
 	}
-	digest := sha256.Sum256(data)
-	if int64(len(data)) != source.Size || hex.EncodeToString(digest[:]) != source.Tag {
-		return nil, fmt.Errorf("%w: %w: indexed subtitle content changed; rescan required", ErrUnavailable, ErrSourceChanged)
-	}
-	if _, err := subtitle.Parse(data, subtitle.Format(source.Codec)); err != nil {
-		return nil, fmt.Errorf("%w: indexed subtitle is invalid: %w", ErrUnavailable, err)
-	}
-	currentRoot, err := s.openLibraryRoot(primary.root)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { resultErr = errors.Join(resultErr, closePrimarySidecarResource(ctx, currentRoot)) }()
-	currentParent, err := openRegisteredRoot(currentRoot, directoryPath)
-	if err != nil {
-		return nil, fmt.Errorf("%w: subtitle directory changed during reading", ErrUnavailable)
-	}
-	defer func() { resultErr = errors.Join(resultErr, closePrimarySidecarResource(ctx, currentParent)) }()
-	current, currentErr := currentParent.Lstat(source.Filename)
-	after, afterErr := file.Stat()
-	if !sameMediaSourceDirectory(root, currentRoot) || !sameMediaSourceDirectory(parent, currentParent) || errors.Is(currentErr, os.ErrNotExist) {
-		return nil, fmt.Errorf("%w: %w: indexed subtitle was removed or its directory changed during reading", ErrUnavailable, ErrSourceChanged)
-	}
-	if currentErr != nil || afterErr != nil {
-		return nil, fmt.Errorf("%w: subtitle metadata cannot be rechecked", ErrUnavailable)
-	}
-	if !source.matches(current) || !source.matches(after) ||
-		!sameMediaSourceFile(opened, current) || !sameMediaSourceFile(opened, after) {
-		return nil, fmt.Errorf("%w: %w: indexed subtitle changed during reading; rescan required", ErrUnavailable, ErrSourceChanged)
+	if int64(len(data)) != source.Size {
+		return nil, fmt.Errorf("%w: %w: indexed subtitle size changed while reading; rescan required", ErrUnavailable, ErrSourceChanged)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err

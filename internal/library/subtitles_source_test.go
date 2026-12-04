@@ -136,19 +136,6 @@ func TestReadSubtitleChecksSnapshotsWithoutReadingPrimaryContents(t *testing.T) 
 	if _, err := fixture.store.ReadSubtitle(fixture.ctx, fixture.userID, fixture.item.ID, media.SourceID(fixture.item.ID), track.Index); !errors.Is(err, ErrUnavailable) || !errors.Is(err, ErrSourceChanged) {
 		t.Fatalf("same-size subtitle mutation with restored mtime remained readable: %v", err)
 	}
-	mutated, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Isolate the content hash guard by deliberately making the catalog's
-	// metadata snapshot match the mutation while retaining the original hash.
-	if _, err := fixture.pool.Exec(fixture.ctx, `UPDATE item_subtitles SET change_time_ns = $3
-		WHERE item_id = $1 AND stream_index = $2`, fixture.item.ID, track.Index, media.FileChangeTime(mutated)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := fixture.store.ReadSubtitle(fixture.ctx, fixture.userID, fixture.item.ID, media.SourceID(fixture.item.ID), track.Index); !errors.Is(err, ErrUnavailable) || !errors.Is(err, ErrSourceChanged) {
-		t.Fatalf("mismatched subtitle hash remained readable despite matching metadata: %v", err)
-	}
 	libraryIntegrationScan(t, fixture.ctx, fixture.store, fixture.library.ID, "Completed")
 	if _, err := fixture.store.ReadSubtitle(fixture.ctx, fixture.userID, fixture.item.ID, media.SourceID(fixture.item.ID), track.Index); err != nil {
 		t.Fatalf("valid rescanned subtitle did not become readable: %v", err)

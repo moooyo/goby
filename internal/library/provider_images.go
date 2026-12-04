@@ -3,8 +3,6 @@ package library
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -240,11 +238,7 @@ func (s *Store) OpenImageContentFor(ctx context.Context, subject Subject, itemID
 	if err != nil {
 		return nil, Image{}, fmt.Errorf("%w: read selected artwork", ErrUnavailable)
 	}
-	if len(data) == 0 || int64(len(data)) > storedImageReadLimit {
-		return nil, Image{}, ErrUnavailable
-	}
-	digest := sha256.Sum256(data)
-	if hex.EncodeToString(digest[:]) != source.Tag {
+	if len(data) == 0 || int64(len(data)) > storedImageReadLimit || source.Tag == "" {
 		return nil, Image{}, ErrUnavailable
 	}
 	source.Size = int64(len(data))

@@ -193,7 +193,7 @@ func InspectJoined(ctx context.Context, reader io.Reader) (Info, error) {
 // the Read returns. Decoding uses bounded standard-library decoders; reading,
 // row conversion/resampling, and encoding writes also check cancellation.
 func Render(ctx context.Context, reader io.Reader, options Options) (Result, error) {
-	return render(ctx, reader, options, withSlot[Result])
+	return render(ctx, reader, options, true, withSlot[Result])
 }
 
 // RenderJoined renders synchronously using Render's resource limits and shared
@@ -201,10 +201,16 @@ func Render(ctx context.Context, reader io.Reader, options Options) (Result, err
 // decode, and render to exit before returning. It never closes reader; callers
 // may safely release reader ownership after this function returns.
 func RenderJoined(ctx context.Context, reader io.Reader, options Options) (Result, error) {
-	return render(ctx, reader, options, withSlotJoined[Result])
+	return render(ctx, reader, options, true, withSlotJoined[Result])
 }
 
-func render(ctx context.Context, reader io.Reader, options Options, run func(context.Context, func() (Result, error)) (Result, error)) (Result, error) {
+// RenderJoinedBytes renders synchronously like RenderJoined but skips computing
+// input and output SHA-256 digests when the caller already tracks source identity.
+func RenderJoinedBytes(ctx context.Context, reader io.Reader, options Options) (Result, error) {
+	return render(ctx, reader, options, false, withSlotJoined[Result])
+}
+
+func render(ctx context.Context, reader io.Reader, options Options, computeDigests bool, run func(context.Context, func() (Result, error)) (Result, error)) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
@@ -214,9 +220,20 @@ func render(ctx context.Context, reader io.Reader, options Options, run func(con
 	}
 	format := options.Format
 	return run(ctx, func() (Result, error) {
-		source, err := loadImage(ctx, reader)
+		data, err := readImageData(ctx, reader)
 		if err != nil {
 			return Result{}, err
+		}
+		tag := ""
+		if !computeDigests {
+			tag = "-"
+		}
+		source, err := decodeImageData(ctx, data, tag)
+		if err != nil {
+			return Result{}, err
+		}
+		if !computeDigests {
+			source.info.Tag = ""
 		}
 		if format == "" {
 			format = source.info.Format
@@ -235,7 +252,9 @@ func render(ctx context.Context, reader io.Reader, options Options, run func(con
 		}
 		result.Width, result.Height = width, height
 		result.Bytes = encoded
-		result.ETag = contentHash(encoded)
+		if computeDigests {
+			result.ETag = contentHash(encoded)
+		}
 		return result, nil
 	})
 }
