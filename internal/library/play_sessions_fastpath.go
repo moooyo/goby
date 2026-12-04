@@ -177,6 +177,155 @@ RETURNING
 	e.ud_item_id, e.ud_playback_position_ticks, e.ud_play_count, e.ud_is_favorite, e.ud_played,
 	e.ud_last_played_at, e.ud_rating, e.ud_likes, e.ud_hide_from_resume`
 
+func defaultUnrestrictedPlaybackPolicySQL(localPeerParam string) string {
+	return `(
+			u.policy = '{}'::jsonb
+			OR u.policy = ` + defaultManagedPolicyJSONBLiteral + `
+			OR (
+				jsonb_typeof(u.policy) = 'object'
+				AND octet_length(u.policy::text) <= 131072
+				AND NOT EXISTS (
+					SELECT 1 FROM jsonb_each(u.policy) AS kv(k, v)
+					WHERE CASE
+						WHEN kv.k = 'EnableMediaPlayback' THEN kv.v <> 'true'::jsonb
+						WHEN kv.k = 'EnableAllFolders' THEN NOT (kv.v = 'true'::jsonb OR (u.is_administrator AND jsonb_typeof(kv.v) = 'boolean'))
+						WHEN kv.k = 'EnableAllDevices' THEN kv.v <> 'true'::jsonb
+						WHEN kv.k = 'EnableRemoteAccess' THEN NOT (kv.v = 'true'::jsonb OR (jsonb_typeof(kv.v) = 'boolean' AND (auth.kind = 'admin' OR ` + localPeerParam + `::boolean)))
+						WHEN kv.k IN ('IsHidden', 'IsHiddenRemotely', 'IsHiddenFromUnusedDevices',
+							'AllowTagOrRating', 'IsTagBlockingModeInclusive',
+							'EnableUserPreferenceAccess', 'EnableRemoteControlOfOtherUsers',
+							'EnableSharedDeviceControl', 'EnableAudioPlaybackTranscoding',
+							'EnableVideoPlaybackTranscoding', 'EnablePlaybackRemuxing',
+							'EnableContentDeletion', 'EnableContentDownloading',
+							'EnableSubtitleDownloading', 'EnableSubtitleManagement')
+							THEN jsonb_typeof(kv.v) <> 'boolean'
+						WHEN kv.k IN ('AutoRemoteQuality', 'RemoteClientBitrateLimit', 'SimultaneousStreamLimit', 'InvalidLoginAttemptCount')
+							THEN NOT (jsonb_typeof(kv.v) = 'number' AND kv.v::text ~ '^[0-9]+$' AND length(kv.v::text) <= 9)
+						WHEN kv.k = 'LockedOutDate'
+							THEN NOT (kv.v = 'null'::jsonb OR (jsonb_typeof(kv.v) = 'number' AND kv.v::text = '0')
+								OR (auth.kind = 'admin' AND jsonb_typeof(kv.v) = 'number' AND kv.v::text ~ '^[0-9]+$' AND length(kv.v::text) <= 18))
+						WHEN kv.k = 'MaxParentalRating'
+							THEN kv.v <> 'null'::jsonb
+						WHEN kv.k IN ('AccessSchedules', 'BlockedTags', 'IncludeTags', 'BlockUnratedItems',
+							'RestrictedFeatures', 'ExcludedSubFolders', 'EnabledDevices',
+							'EnableContentDeletionFromFolders', 'EnabledFolders')
+							THEN kv.v <> '[]'::jsonb
+						ELSE true
+					END
+				)
+			)
+		)`
+}
+
+var refreshPreparedPlaybackFastPathSQL = `WITH candidate AS (
+	SELECT
+		p.id AS play_id,
+		CASE
+			WHEN NOT (i.media ? 'DurationTicks') THEN 0::bigint
+			WHEN jsonb_typeof(i.media->'DurationTicks') = 'number'
+				AND (i.media->>'DurationTicks') ~ '^[0-9]+$'
+				AND length(i.media->>'DurationTicks') <= 18
+			THEN (i.media->>'DurationTicks')::bigint
+			ELSE -1::bigint
+		END AS duration
+	FROM play_sessions p
+	JOIN users u ON u.id = $1
+	JOIN sessions auth ON auth.id = $2
+	JOIN items i ON i.id = $4
+	WHERE p.user_id = $1
+		AND p.auth_session_id = $2
+		AND p.device_id = $3
+		AND p.item_id = $4
+		AND p.media_source_id = $5
+		AND p.application_client_id IS NULL
+		AND NOT p.client_correlated
+		AND p.state IN ('Prepared', 'Playing', 'Paused')
+		AND NOT p.is_dynamic
+		AND p.expires_at > clock_timestamp()
+		AND NOT u.is_disabled
+		AND auth.user_id = $1
+		AND auth.device_id = $3
+		AND auth.kind IN ('emby', 'admin')
+		AND auth.revoked_at IS NULL
+		AND auth.expires_at > clock_timestamp()
+		AND (auth.kind <> 'admin' OR u.is_administrator)
+		AND ` + defaultUnrestrictedPlaybackPolicySQL("$6") + `
+		AND NOT i.is_folder
+		AND i.media IS NOT NULL
+		AND jsonb_typeof(i.media) = 'object'
+		AND i.type IN ('Movie', 'Episode', 'Video', 'Audio')
+		AND i.library_id <> ` + policySQLString(collectionLibraryID) + `
+		AND ` + directItemSQL("i") + `
+		AND NOT EXISTS (SELECT 1 FROM item_extra_resources pe WHERE pe.resource_item_id = i.id AND pe.active)
+		AND NOT EXISTS (SELECT 1 FROM item_theme_resources pt WHERE pt.resource_item_id = i.id AND pt.active)
+		AND NOT EXISTS (SELECT 1 FROM play_sessions px
+			WHERE px.user_id = $1 AND px.state IN ('Prepared','Playing','Paused')
+			AND (px.expires_at <= clock_timestamp()
+				OR px.auth_session_id <> $2
+				OR px.device_id <> $3
+				OR px.application_client_id IS NOT NULL
+				OR NOT EXISTS(SELECT 1 FROM items ix WHERE ix.id = px.item_id AND ` + directItemSQL("ix") + `)))
+		AND NOT EXISTS (SELECT 1 FROM play_sessions px
+			WHERE px.user_id = $1 AND px.state IN ('Stopped','Expired')
+			AND px.expires_at < clock_timestamp() - interval '7 days')
+		AND (SELECT count(*) FROM (SELECT 1 FROM play_sessions px
+			WHERE px.user_id = $1 AND px.state IN ('Stopped','Expired') LIMIT 257) excess) <= 256
+		AND NOT EXISTS (SELECT 1 FROM client_playback_references r
+			WHERE r.user_id = $1 AND r.auth_session_id <> $2)
+	ORDER BY p.created_at DESC, p.id DESC
+	LIMIT 1
+)
+UPDATE play_sessions p
+SET updated_at = clock_timestamp(),
+	expires_at = clock_timestamp() + interval '30 minutes',
+	position_ticks = CASE WHEN p.state = 'Prepared' THEN LEAST(p.position_ticks, c.duration) ELSE p.position_ticks END,
+	duration_ticks = CASE WHEN p.state = 'Prepared' THEN c.duration ELSE p.duration_ticks END,
+	is_dynamic = false
+FROM candidate c
+WHERE p.id = c.play_id
+	AND c.duration >= 0
+	AND p.user_id = $1
+	AND p.auth_session_id = $2
+	AND p.device_id = $3
+	AND p.item_id = $4
+	AND p.media_source_id = $5
+	AND p.application_client_id IS NULL
+	AND NOT p.client_correlated
+	AND p.state IN ('Prepared', 'Playing', 'Paused')
+	AND NOT p.is_dynamic
+	AND p.expires_at > clock_timestamp()
+RETURNING ` + playSessionColumns
+
+// tryRefreshPreparedPlaybackFastPath refreshes an already-live non-dynamic play
+// session for a default-policy standard user in one atomic cached SQL statement
+// when no cleanup work is pending. Any cache miss, first-time session creation,
+// restricted policy, revoked credential, or pending cleanup falls back
+// transparently to the full preparePlaybackMode transaction.
+func (s *Store) tryRefreshPreparedPlaybackFastPath(ctx context.Context, owner PlaybackOwner, itemID, mediaSourceID string) (PlaySession, bool, error) {
+	if s == nil || s.pool == nil || owner.ApplicationKey || !validPlaybackOwner(owner) {
+		return PlaySession{}, false, nil
+	}
+	sourceID, err := sourceForItem(itemID, mediaSourceID)
+	if err != nil {
+		return PlaySession{}, false, nil
+	}
+	s.mu.Lock()
+	closed := s.closed || s.closing.Load()
+	s.mu.Unlock()
+	if closed {
+		return PlaySession{}, false, ErrUnavailable
+	}
+	session, err := scanPlaySession(poolQueryRowCached(ctx, s.pool, refreshPreparedPlaybackFastPathSQL,
+		owner.UserID, owner.SessionID, owner.DeviceID, itemID, sourceID, identity.IsLocalPeer(owner.PeerIP)))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return PlaySession{}, false, nil
+	}
+	if err != nil {
+		return PlaySession{}, false, err
+	}
+	return session, true, nil
+}
+
 // tryCoalescedTimeUpdateFastPath executes a coalesced Progress (TimeUpdate)
 // heartbeat in one atomic SQL statement without BEGIN/COMMIT or locking users,
 // sessions, items, or user_item_data. Any non-standard policy, revoked/expired

@@ -190,7 +190,7 @@ func (s *Server) playbackInfo(w http.ResponseWriter, r *http.Request) {
 	if s.tryDynamicPlaybackInfo(w, r, request) {
 		return
 	}
-	file, source, err := s.library.OpenMediaFor(ctx, librarySubject(principal, principal.User.ID), request.ID, request.MediaSourceID)
+	file, source, err := s.library.OpenPlaybackMediaFor(ctx, librarySubject(principal, principal.User.ID), request.ID, request.MediaSourceID)
 	if err != nil {
 		s.playbackError(w, r, err)
 		return
