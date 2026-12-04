@@ -153,7 +153,7 @@ func (s *Server) embyRoot(w http.ResponseWriter, r *http.Request) {
 func readItemQuery(w http.ResponseWriter, r *http.Request, userID string) (library.Query, bool) {
 	values := r.URL.Query()
 	query := library.Query{UserID: userID, ParentID: values.Get("ParentId"), SearchTerm: values.Get("SearchTerm"), SortBy: values.Get("SortBy"), SortOrder: values.Get("SortOrder"), Limit: 100,
-		Projection: requestQueryProjection(r)}
+		Projection: requestListQueryProjection(r)}
 	if query.ParentID == virtualRootID() {
 		query.ParentID = ""
 	}
@@ -766,6 +766,30 @@ func requestQueryProjection(r *http.Request) library.QueryProjection {
 	if value := values.Get("EnableUserData"); value != "" {
 		enabled, err := strconv.ParseBool(value)
 		projection.UserDataDisabled = err == nil && !enabled
+	}
+	return projection
+}
+
+// requestListQueryProjection prunes list-only catalog subqueries (entities,
+// cast/crew people, intro/credits markers, and external subtitles) when the
+// requested Fields list does not expose those DTO attributes.
+func requestListQueryProjection(r *http.Request) library.QueryProjection {
+	projection := requestQueryProjection(r)
+	fields := readItemPresentation(r).fields
+	wantPeople := hasField(fields, "People")
+	wantOtherEntities := hasField(fields, "Genres") || hasField(fields, "GenreItems") ||
+		hasField(fields, "Tags") || hasField(fields, "TagItems") || hasField(fields, "Studios")
+	if !wantPeople && !wantOtherEntities {
+		projection.EntitiesDisabled = true
+	} else if !wantPeople {
+		projection.PeopleDisabled = true
+	}
+	wantMediaSources := hasField(fields, "MediaSources")
+	if !wantMediaSources && !hasField(fields, "Chapters") {
+		projection.MarkersDisabled = true
+	}
+	if !wantMediaSources && !hasField(fields, "MediaStreams") {
+		projection.SubtitlesDisabled = true
 	}
 	return projection
 }

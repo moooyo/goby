@@ -91,7 +91,7 @@ func (s *Store) NextUp(ctx context.Context, query NextUpQuery) (ItemResult, erro
 		}
 		return result, nil
 	}
-	rows, err := tx.Query(ctx, "SELECT "+access.scopeSQL(projectBrowseMediaSQL(nextUpItemColumns, query.Projection))+`
+	rows, err := tx.Query(ctx, "SELECT "+access.scopeSQL(projectBrowseColumnsSQL(nextUpItemColumns, query.Projection, false))+`
 		FROM unnest($1::text[]) WITH ORDINALITY AS page(id, ordinal)
 		JOIN items i ON i.id = page.id ORDER BY page.ordinal`, ids)
 	if err != nil {
@@ -115,8 +115,10 @@ func (s *Store) NextUp(ctx context.Context, query NextUpQuery) (ItemResult, erro
 			return ItemResult{}, err
 		}
 	}
-	if err := attachCatalogSubtitles(ctx, tx, cacheStmt, result.Items); err != nil {
-		return ItemResult{}, err
+	if !query.Projection.SubtitlesDisabled {
+		if err := attachCatalogSubtitles(ctx, tx, cacheStmt, result.Items); err != nil {
+			return ItemResult{}, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return ItemResult{}, fmt.Errorf("complete next-up query: %w", err)

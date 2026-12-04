@@ -208,8 +208,10 @@ func (s *Store) queryCatalogItems(ctx context.Context, query Query, resumeOrder,
 			return ItemResult{}, err
 		}
 	}
-	if err := attachCatalogSubtitles(ctx, tx, cacheStmt, result.Items); err != nil {
-		return ItemResult{}, err
+	if !query.Projection.SubtitlesDisabled {
+		if err := attachCatalogSubtitles(ctx, tx, cacheStmt, result.Items); err != nil {
+			return ItemResult{}, err
+		}
 	}
 	if explicitExtras {
 		if err := attachExtraItemAttributes(ctx, tx, result.Items, access); err != nil {

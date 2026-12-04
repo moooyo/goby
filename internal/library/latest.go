@@ -56,7 +56,7 @@ func (s *Store) QueryLatest(ctx context.Context, query Query, group bool, prefer
 		statement = appendItemQueryCTE(prefix, selected) + "SELECT " + access.itemColumnsSQL() + ", 1" +
 			" FROM latest_page page JOIN items i ON i.id = page.id ORDER BY page.page_ord"
 	}
-	statement = projectBrowseMediaSQL(statement, query.Projection)
+	statement = projectBrowseColumnsSQL(statement, query.Projection, queryCanIncludeMusicEntities(query))
 	rows, err := tx.Query(ctx, statement, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query latest library items: %w", err)
@@ -86,8 +86,10 @@ func (s *Store) QueryLatest(ctx context.Context, query Query, group bool, prefer
 			return nil, err
 		}
 	}
-	if err := attachCatalogSubtitles(ctx, tx, cacheStmt, selectedItems); err != nil {
-		return nil, err
+	if !query.Projection.SubtitlesDisabled {
+		if err := attachCatalogSubtitles(ctx, tx, cacheStmt, selectedItems); err != nil {
+			return nil, err
+		}
 	}
 	for index := range items {
 		items[index].Item = selectedItems[index]

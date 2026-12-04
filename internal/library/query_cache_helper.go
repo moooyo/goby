@@ -4,8 +4,19 @@ import (
 	"context"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+func txExecCached(ctx context.Context, tx pgx.Tx, cacheStmt bool, sql string, args ...any) (pgconn.CommandTag, error) {
+	if !cacheStmt {
+		return tx.Exec(ctx, sql, args...)
+	}
+	all := make([]any, 1, len(args)+1)
+	all[0] = pgx.QueryExecModeCacheStatement
+	all = append(all, args...)
+	return tx.Exec(ctx, sql, all...)
+}
 
 func txQueryRowCached(ctx context.Context, tx pgx.Tx, cacheStmt bool, sql string, args ...any) pgx.Row {
 	if !cacheStmt {

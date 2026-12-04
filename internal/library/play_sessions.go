@@ -510,9 +510,33 @@ func (s *Store) cleanupPlaybackIfNeeded(ctx context.Context, owner PlaybackOwner
 	return s.cleanupPlayback(ctx, owner)
 }
 
+const (
+	createPlaybackSessionCountSQL = `SELECT count(*) FILTER (WHERE auth_session_id = $2),
+		count(*) FILTER (WHERE user_id = NULLIF($1, ''))
+		FROM play_sessions WHERE (user_id = NULLIF($1, '') OR auth_session_id = $2)
+		AND state IN ('Prepared','Playing','Paused') AND expires_at > clock_timestamp()`
+	createPlaybackSessionInsertSQL = `INSERT INTO play_sessions
+		(id, user_id, auth_session_id, device_id, item_id, media_source_id, state, position_ticks, duration_ticks, expires_at, client_correlated, application_client_id)
+		VALUES ($1,NULLIF($2,''),$3,$4,$5,$6,'Prepared',$7,$8,clock_timestamp() + interval '30 minutes',$9,NULLIF($10,'')) RETURNING ` + playSessionColumns
+	lockPlaybackCapacitySQL = `SELECT pg_advisory_xact_lock(hashtextextended(
+		current_schema() || chr(31) || 'goby.playback.capacity' || chr(31) || $1, 0))`
+	refreshPreparedPlaySessionSQL = `UPDATE play_sessions SET updated_at = clock_timestamp(),
+		expires_at = clock_timestamp() + interval '30 minutes',
+		position_ticks = CASE WHEN state = 'Prepared' THEN LEAST(position_ticks, $2) ELSE position_ticks END,
+		duration_ticks = CASE WHEN state = 'Prepared' THEN $2 ELSE duration_ticks END, is_dynamic = $3
+		WHERE id = $1 RETURNING ` + playSessionColumns
+)
+
 func (s *Store) preparePlaybackMode(ctx context.Context, owner PlaybackOwner, itemID, mediaSourceID, currentPlaySessionID string, createReference, dynamic bool) (PlaySession, error) {
 	if (currentPlaySessionID != "" || createReference) && !validClientPlaybackReference(currentPlaySessionID) {
 		return PlaySession{}, ErrInvalidInput
+	}
+	if !owner.ApplicationKey && !createReference && !dynamic && currentPlaySessionID == "" && validPlaybackOwner(owner) {
+		if session, handled, err := s.tryRefreshPreparedPlaybackFastPath(ctx, owner, itemID, mediaSourceID); err != nil {
+			return PlaySession{}, err
+		} else if handled {
+			return session, nil
+		}
 	}
 	if err := s.cleanupPlaybackIfNeeded(ctx, owner); err != nil {
 		return PlaySession{}, err
@@ -522,6 +546,7 @@ func (s *Store) preparePlaybackMode(ctx context.Context, owner PlaybackOwner, it
 		return PlaySession{}, err
 	}
 	defer rollback(tx)
+	cacheStmt := usePoolCachedStatement(s.pool)
 	if createReference {
 		if err := requireCorrelatedPlaybackAuthentication(ctx, tx, owner); err != nil {
 			return PlaySession{}, err
@@ -535,7 +560,7 @@ func (s *Store) preparePlaybackMode(ctx context.Context, owner PlaybackOwner, it
 	if err != nil {
 		return PlaySession{}, err
 	}
-	if err := lockPlaybackCapacity(ctx, tx, owner); err != nil {
+	if err := lockPlaybackCapacityCached(ctx, tx, cacheStmt, owner); err != nil {
 		return PlaySession{}, fmt.Errorf("lock playback session capacity: %w", err)
 	}
 	data := UserData{ItemID: itemID}
@@ -578,11 +603,7 @@ func (s *Store) preparePlaybackMode(ctx context.Context, owner PlaybackOwner, it
 	if dynamic {
 		duration = 0
 	}
-	session, err = scanPlaySession(tx.QueryRow(ctx, `UPDATE play_sessions SET updated_at = clock_timestamp(),
-		expires_at = clock_timestamp() + interval '30 minutes',
-		position_ticks = CASE WHEN state = 'Prepared' THEN LEAST(position_ticks, $2) ELSE position_ticks END,
-		duration_ticks = CASE WHEN state = 'Prepared' THEN $2 ELSE duration_ticks END, is_dynamic = $3
-		WHERE id = $1 RETURNING `+playSessionColumns, session.ID, duration, dynamic))
+	session, err = scanPlaySession(txQueryRowCached(ctx, tx, cacheStmt, refreshPreparedPlaySessionSQL, session.ID, duration, dynamic))
 	if err != nil {
 		return PlaySession{}, fmt.Errorf("refresh prepared playback session: %w", err)
 	}
@@ -590,6 +611,15 @@ func (s *Store) preparePlaybackMode(ctx context.Context, owner PlaybackOwner, it
 		return PlaySession{}, fmt.Errorf("commit prepared playback session: %w", err)
 	}
 	return session, nil
+}
+
+func lockPlaybackCapacityCached(ctx context.Context, tx pgx.Tx, cacheStmt bool, owner PlaybackOwner) error {
+	capacityID := "user:" + owner.UserID
+	if owner.ApplicationKey {
+		capacityID = "credential:" + owner.SessionID
+	}
+	_, err := txExecCached(ctx, tx, cacheStmt, lockPlaybackCapacitySQL, capacityID)
+	return err
 }
 
 // GetPlaybackSession authorizes operations that require a live prepared or

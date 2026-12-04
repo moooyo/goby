@@ -11,7 +11,36 @@ type QueryProjection struct {
 	UserDataDisabled bool
 	// EntitySourceCountsDisabled leaves Entity.Count zero without changing membership.
 	EntitySourceCountsDisabled bool
+	// EntitiesDisabled omits non-music item_entities aggregation when the caller
+	// did not request Genres, Tags, Studios, or People fields.
+	EntitiesDisabled bool
+	// PeopleDisabled omits Person entity aggregation for non-music items when
+	// Genres/Tags/Studios were requested without People.
+	PeopleDisabled bool
+	// MarkersDisabled omits item_intro_state and item_credits_state subqueries
+	// when the caller did not request MediaSources or Chapters fields.
+	MarkersDisabled bool
+	// SubtitlesDisabled skips external/owned/bitmap subtitle attachment when
+	// the caller did not request MediaSources or MediaStreams fields.
+	SubtitlesDisabled bool
 }
+
+const itemEntitiesNoPeopleColumn = `(SELECT jsonb_build_object(
+	'Genres', COALESCE(jsonb_agg(jsonb_build_object('ID', entity.id, 'Name', association.display_name)
+		ORDER BY association.position, entity.id) FILTER (WHERE entity.kind = 'Genre'), '[]'::jsonb),
+	'Tags', COALESCE(jsonb_agg(jsonb_build_object('ID', entity.id, 'Name', association.display_name)
+		ORDER BY lower(association.display_name), entity.id, association.position) FILTER (WHERE entity.kind = 'Tag'), '[]'::jsonb),
+	'Studios', COALESCE(jsonb_agg(jsonb_build_object('ID', entity.id, 'Name', association.display_name)
+		ORDER BY association.position, entity.id) FILTER (WHERE entity.kind = 'Studio'), '[]'::jsonb),
+	'Artists', '[]'::jsonb,
+	'AlbumArtists', '[]'::jsonb,
+	'People', '[]'::jsonb
+	) FROM item_entities association JOIN catalog_entities entity ON entity.id = association.entity_id
+	WHERE association.item_id = i.id AND entity.kind IN ('Genre', 'Tag', 'Studio'))`
+
+const itemEntitiesMusicOnlyColumn = `CASE WHEN i.type IN ('Audio', 'MusicAlbum') THEN ` + itemEntitiesColumn + ` ELSE '{}'::jsonb END`
+
+const itemEntitiesNoPeopleOrMusicColumn = `CASE WHEN i.type IN ('Audio', 'MusicAlbum') THEN ` + itemEntitiesColumn + ` ELSE ` + itemEntitiesNoPeopleColumn + ` END`
 
 // Source counts are response data. Grouping still retains one row per entity
 // and requires the same authorized association when the aggregate is omitted.
@@ -96,19 +125,61 @@ func itemColumnsForTypes(types []string) string {
 	return itemColumnsForCapabilities(needsAlbumCount, needsAlbum, needsTVParents)
 }
 
+func queryCanIncludeMusicEntities(query Query) bool {
+	if len(query.IncludeItemTypes) > 0 {
+		for _, kind := range query.IncludeItemTypes {
+			if kind == "Audio" || kind == "MusicAlbum" {
+				return true
+			}
+		}
+		return false
+	}
+	if len(query.MediaTypes) > 0 {
+		for _, kind := range query.MediaTypes {
+			if kind == "Audio" {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
 func itemQueryColumns(query Query) string {
 	columns := itemColumns
 	if !query.expectedEpisodePopulation && len(query.IncludeItemTypes) > 0 {
 		columns = itemColumnsForTypes(query.IncludeItemTypes)
 	}
-	return projectBrowseMediaSQL(columns, query.Projection)
+	return projectBrowseColumnsSQL(columns, query.Projection, queryCanIncludeMusicEntities(query))
 }
 
 func projectBrowseMediaSQL(statement string, projection QueryProjection) string {
+	return projectBrowseColumnsSQL(statement, projection, true)
+}
+
+func projectBrowseColumnsSQL(statement string, projection QueryProjection, mayIncludeMusic bool) string {
 	if !projection.Browse {
 		return statement
 	}
-	return strings.Replace(statement, "i.created_at, i.media,", "i.created_at, "+browseItemMediaColumn+",", 1)
+	statement = strings.Replace(statement, "i.created_at, i.media,", "i.created_at, "+browseItemMediaColumn+",", 1)
+	if projection.EntitiesDisabled {
+		replacement := itemEntitiesMusicOnlyColumn
+		if !mayIncludeMusic {
+			replacement = `'{}'::jsonb`
+		}
+		statement = strings.Replace(statement, itemEntitiesColumn, replacement, 1)
+	} else if projection.PeopleDisabled {
+		replacement := itemEntitiesNoPeopleOrMusicColumn
+		if !mayIncludeMusic {
+			replacement = itemEntitiesNoPeopleColumn
+		}
+		statement = strings.Replace(statement, itemEntitiesColumn, replacement, 1)
+	}
+	if projection.MarkersDisabled {
+		statement = strings.Replace(statement, itemIntroColumn, "NULL::jsonb", 1)
+		statement = strings.Replace(statement, itemCreditsColumn, "NULL::jsonb", 1)
+	}
+	return statement
 }
 
 // itemPageQuerySQL keeps result-only subqueries and TOASTed media projection
