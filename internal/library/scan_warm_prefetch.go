@@ -2,6 +2,8 @@ package library
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -22,26 +24,40 @@ type cachedDirLookahead struct {
 	entries []os.DirEntry
 }
 
+type prefetchedImage struct {
+	rootID       string
+	imageType    string
+	imageIndex   int
+	relativePath string
+	fileIdentity string
+	fileSize     int64
+	modifiedAt   time.Time
+}
+
 type prefetchedFolder struct {
-	id               string
-	relativePath     string
-	itemType         string
-	path             string
-	indexNumber      int
-	localHash        string
-	localPath        string
-	hasLocalNFO      bool
-	autoName         string
-	autoSortName     string
-	autoOverview     string
-	sortExplicit     bool
-	expectedSortName string
-	hasLocalImages   bool
-	pendingNFO       bool
-	pendingImages    bool
-	hasActiveThemes  bool
-	hasActiveExtras  bool
-	hasMusicSource   bool
+	id                   string
+	relativePath         string
+	itemType             string
+	path                 string
+	indexNumber          int
+	localHash            string
+	localPath            string
+	hasLocalNFO          bool
+	hasNFOPair           bool
+	hasNFORecoverySource bool
+	autoName             string
+	autoSortName         string
+	autoOverview         string
+	sortExplicit         bool
+	expectedSortName     string
+	hasLocalImages       bool
+	imagesPrefetched     bool
+	storedImages         []prefetchedImage
+	pendingNFO           bool
+	pendingImages        bool
+	hasActiveThemes      bool
+	hasActiveExtras      bool
+	hasMusicSource       bool
 }
 
 type prefetchedFile struct {
@@ -57,6 +73,8 @@ type prefetchedFile struct {
 	localHash                string
 	localPath                string
 	hasLocalNFO              bool
+	hasNFOPair               bool
+	hasNFORecoverySource     bool
 	probeVersion             int
 	fileChangeTimeNs         int64
 	musicMetadataVersion     int
@@ -77,6 +95,8 @@ type prefetchedFile struct {
 	sortExplicit             bool
 	expectedSortName         string
 	hasLocalImages           bool
+	imagesPrefetched         bool
+	storedImages             []prefetchedImage
 	pendingNFO               bool
 	pendingImages            bool
 	hasOnlineSettled         bool
@@ -84,49 +104,135 @@ type prefetchedFile struct {
 	hasActiveBitmapSubtitles bool
 }
 
+var warmPrefetchFoldersSQL = `SELECT i.id, i.relative_path, i.type, i.path, i.index_number,
+	i.local_metadata_hash, i.local_metadata_path, i.local_metadata IS NOT NULL,
+	COALESCE(i.local_metadata ? 'Pair', false),
+	EXISTS(SELECT 1 FROM local_nfo_recovery_sources rs WHERE rs.item_id = i.id AND rs.document_hash = i.local_metadata_hash),
+	COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'Name', i.name),
+	COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'SortName', i.sort_name),
+	COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'Overview', i.overview),
+	COALESCE(ms.automatic_sort_name_explicit, false),
+	CASE WHEN COALESCE(ms.automatic_sort_name_explicit, false)
+		THEN COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'SortName', i.sort_name)
+		ELSE (SELECT goby_generated_sort_name(COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'Name', i.name), sort_remove_words, false)
+			FROM managed_settings WHERE id = 1) END,
+	EXISTS(SELECT 1 FROM item_images im WHERE im.item_id = i.id),
+	EXISTS(SELECT 1 FROM local_metadata_ingest q WHERE q.item_id = i.id AND q.import_nfo),
+	EXISTS(SELECT 1 FROM local_metadata_ingest q WHERE q.item_id = i.id AND q.import_images),
+	EXISTS(SELECT 1 FROM item_theme_resources tr WHERE tr.owner_item_id = i.id AND tr.active),
+	EXISTS(SELECT 1 FROM item_extra_resources er WHERE er.owner_item_id = i.id AND er.active),
+	COALESCE(ms.music_source IS NOT NULL AND ms.music_source <> '{}'::jsonb, false)
+	FROM items i
+	LEFT JOIN item_metadata_state ms ON ms.item_id = i.id
+	WHERE i.root_id = $1 AND i.parent_id = $2 AND i.is_folder AND i.relative_path NOT LIKE '//%'
+	AND ` + database.OrdinaryItemRoleSQL("i") + `
+	ORDER BY i.relative_path
+	LIMIT $3`
+
+var warmPrefetchFilesSQL = `SELECT i.id, i.relative_path, i.file_identity, i.file_size, i.modified_at,
+	i.path, i.type,
+	CASE WHEN i.type IN ('Episode', 'Audio') AND ms.automatic IS NOT NULL
+		THEN COALESCE((ms.automatic->>'IndexNumber')::integer, 0)
+		ELSE i.index_number END,
+	CASE WHEN i.type IN ('Episode', 'Audio') AND ms.automatic IS NOT NULL
+		THEN COALESCE((ms.automatic->>'ParentIndexNumber')::integer, 0)
+		ELSE i.parent_index_number END,
+	i.local_metadata_hash, i.local_metadata_path, i.local_metadata IS NOT NULL,
+	COALESCE(i.local_metadata ? 'Pair', false),
+	EXISTS(SELECT 1 FROM local_nfo_recovery_sources rs WHERE rs.item_id = i.id AND rs.document_hash = i.local_metadata_hash),
+	COALESCE((i.media->>'ProbeVersion')::integer, 0),
+	COALESCE((i.media->>'FileChangeTimeNs')::bigint, 0),
+	COALESCE(CASE WHEN jsonb_typeof(i.media->'EmbeddedMusic') = 'object' THEN (i.media->'EmbeddedMusic'->>'Version')::integer END, 0),
+	COALESCE(CASE WHEN jsonb_typeof(i.media->'EmbeddedMusic') = 'object' THEN i.media->'EmbeddedMusic'->>'Title' END, ''),
+	COALESCE(CASE WHEN jsonb_typeof(i.media->'EmbeddedMusic') = 'object' THEN (i.media->'EmbeddedMusic'->>'TrackNumber')::integer END, 0),
+	COALESCE(CASE WHEN jsonb_typeof(i.media->'EmbeddedMusic') = 'object' THEN (i.media->'EmbeddedMusic'->>'DiscNumber')::integer END, 0),
+	COALESCE((i.media->>'AudioDurationExact')::boolean, false),
+	COALESCE(i.media->>'AudioDurationReason', ''),
+	COALESCE(i.media->'VideoSeekIndexes', 'null'::jsonb) NOT IN ('null'::jsonb, '[]'::jsonb),
+	EXISTS(SELECT 1 FROM video_seek_ingest vs WHERE vs.item_id = i.id
+		AND vs.index_version = $4
+		AND vs.indexes IS NOT NULL
+		AND vs.source_revision = ` + MediaOperationSourceRevisionSQL + `),
+	CASE WHEN jsonb_typeof(i.media->'Streams') = 'array' THEN
+		EXISTS(SELECT 1 FROM jsonb_array_elements(i.media->'Streams') s
+			WHERE s->>'CodecType' = 'video' AND s->'IsAttachedPicture' = 'true'::jsonb)
+	ELSE false END,
+	CASE WHEN jsonb_typeof(i.media->'Streams') = 'array' THEN
+		EXISTS(SELECT 1 FROM jsonb_array_elements(i.media->'Streams') s
+			WHERE s->>'CodecType' = 'video' AND s->'IsExternal' IS DISTINCT FROM 'true'::jsonb
+			AND s->'IsAttachedPicture' IS DISTINCT FROM 'true'::jsonb
+			AND jsonb_typeof(s->'DolbyVision') = 'object')
+	ELSE false END,
+	EXISTS(SELECT 1 FROM item_embedded_artwork e WHERE e.item_id = i.id),
+	EXISTS(SELECT 1 FROM item_embedded_artwork e WHERE e.item_id = i.id
+		AND e.extraction_version = $5
+		AND e.probe_version = COALESCE((i.media->>'ProbeVersion')::integer, 0)
+		AND e.status IN ('ready', 'none')
+		AND e.source_revision = ` + embeddedArtworkSourceRevisionSQL + `),
+	COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'Name', i.name),
+	COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'SortName', i.sort_name),
+	COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'Overview', i.overview),
+	COALESCE(ms.automatic_sort_name_explicit, false),
+	CASE WHEN COALESCE(ms.automatic_sort_name_explicit, false)
+		THEN COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'SortName', i.sort_name)
+		ELSE (SELECT goby_generated_sort_name(COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'Name', i.name), sort_remove_words, false)
+			FROM managed_settings WHERE id = 1) END,
+	EXISTS(SELECT 1 FROM item_images im WHERE im.item_id = i.id),
+	CASE WHEN i.type IN ('Episode','Movie') THEN EXISTS(SELECT 1 FROM local_metadata_ingest q WHERE q.item_id = i.id AND q.import_nfo) ELSE false END,
+	EXISTS(SELECT 1 FROM local_metadata_ingest q WHERE q.item_id = i.id AND q.import_images),
+	CASE WHEN i.type IN ('Episode','Movie') THEN
+		ms.online_type = i.type
+		AND EXISTS(SELECT 1 FROM item_provider_sources p WHERE p.item_id = i.id AND p.provider = 'tmdb')
+		AND NOT EXISTS(SELECT 1 FROM local_metadata_ingest q WHERE q.item_id = i.id AND q.enrich_online)
+	ELSE true END,
+	EXISTS(SELECT 1 FROM item_subtitles sub WHERE sub.item_id = i.id AND sub.active),
+	EXISTS(SELECT 1 FROM item_bitmap_subtitles bsub WHERE bsub.item_id = i.id AND bsub.active)
+	FROM items i
+	LEFT JOIN item_metadata_state ms ON ms.item_id = i.id
+	WHERE i.root_id = $1 AND i.parent_id = $2 AND NOT i.is_folder
+	AND ` + database.OrdinaryItemRoleSQL("i") + `
+	ORDER BY i.relative_path
+	LIMIT $3`
+
+const warmPrefetchImagesSQL = `SELECT item_id, COALESCE(root_id, ''), image_type, image_index, relative_path, file_identity, file_size, modified_at
+	FROM item_images
+	WHERE item_id = ANY($1::text[]) AND image_type = ANY($2::text[])
+	ORDER BY item_id, image_type, image_index`
+
 // prefetchDirectoryCatalog loads lightweight scalar fingerprints for immediate
-// child folders and files of parentID in at most two bounded pooled queries so
-// warm rescans avoid per-file JSON decoding and per-folder write transactions.
+// child folders and files of parentID in bounded pooled queries so warm rescans
+// avoid per-file JSON decoding, per-folder write transactions, and redundant
+// artwork re-queueing.
 func (state *scanState) prefetchDirectoryCatalog(parentID string, hasSubdirs, hasMedia bool) (map[string]prefetchedFolder, map[string]prefetchedFile) {
 	if state.emptyAtStart || state.task.job.ForceProbe || parentID == "" || state.store == nil || state.store.pool == nil {
 		return nil, nil
 	}
+	cachedStmt := usePoolCachedStatement(state.store.pool)
 	var folders map[string]prefetchedFolder
 	var files map[string]prefetchedFile
+	var imageItemIDs []string
 	if hasSubdirs {
-		rows, err := state.store.pool.Query(state.task.ctx, `SELECT i.id, i.relative_path, i.type, i.path, i.index_number,
-			i.local_metadata_hash, i.local_metadata_path, i.local_metadata IS NOT NULL,
-			COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'Name', i.name),
-			COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'SortName', i.sort_name),
-			COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'Overview', i.overview),
-			COALESCE(ms.automatic_sort_name_explicit, false),
-			CASE WHEN COALESCE(ms.automatic_sort_name_explicit, false)
-				THEN COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'SortName', i.sort_name)
-				ELSE (SELECT goby_generated_sort_name(COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'Name', i.name), sort_remove_words, false)
-					FROM managed_settings WHERE id = 1) END,
-			EXISTS(SELECT 1 FROM item_images im WHERE im.item_id = i.id),
-			EXISTS(SELECT 1 FROM local_metadata_ingest q WHERE q.item_id = i.id AND q.import_nfo),
-			EXISTS(SELECT 1 FROM local_metadata_ingest q WHERE q.item_id = i.id AND q.import_images),
-			EXISTS(SELECT 1 FROM item_theme_resources tr WHERE tr.owner_item_id = i.id AND tr.active),
-			EXISTS(SELECT 1 FROM item_extra_resources er WHERE er.owner_item_id = i.id AND er.active),
-			COALESCE(ms.music_source IS NOT NULL AND ms.music_source <> '{}'::jsonb, false)
-			FROM items i
-			LEFT JOIN item_metadata_state ms ON ms.item_id = i.id
-			WHERE i.root_id = $1 AND i.parent_id = $2 AND i.is_folder AND i.relative_path NOT LIKE '//%'
-			AND `+database.OrdinaryItemRoleSQL("i")+`
-			ORDER BY i.relative_path
-			LIMIT $3`, state.root.id, parentID, maxWarmPrefetchEntries)
+		var rows pgx.Rows
+		var err error
+		if cachedStmt {
+			rows, err = state.store.pool.Query(state.task.ctx, warmPrefetchFoldersSQL, pgx.QueryExecModeCacheStatement, state.root.id, parentID, maxWarmPrefetchEntries)
+		} else {
+			rows, err = state.store.pool.Query(state.task.ctx, warmPrefetchFoldersSQL, state.root.id, parentID, maxWarmPrefetchEntries)
+		}
 		if err == nil {
 			m := make(map[string]prefetchedFolder)
 			scanFailed := false
 			for rows.Next() {
 				var f prefetchedFolder
 				if scanErr := rows.Scan(&f.id, &f.relativePath, &f.itemType, &f.path, &f.indexNumber,
-					&f.localHash, &f.localPath, &f.hasLocalNFO,
+					&f.localHash, &f.localPath, &f.hasLocalNFO, &f.hasNFOPair, &f.hasNFORecoverySource,
 					&f.autoName, &f.autoSortName, &f.autoOverview, &f.sortExplicit, &f.expectedSortName,
 					&f.hasLocalImages, &f.pendingNFO, &f.pendingImages, &f.hasActiveThemes, &f.hasActiveExtras, &f.hasMusicSource); scanErr != nil {
 					scanFailed = true
 					break
+				}
+				if f.hasLocalImages && !f.pendingImages {
+					imageItemIDs = append(imageItemIDs, f.id)
 				}
 				m[f.relativePath] = f
 			}
@@ -137,68 +243,15 @@ func (state *scanState) prefetchDirectoryCatalog(parentID string, hasSubdirs, ha
 		}
 	}
 	if hasMedia {
-		rows, err := state.store.pool.Query(state.task.ctx, `SELECT i.id, i.relative_path, i.file_identity, i.file_size, i.modified_at,
-			i.path, i.type,
-			CASE WHEN i.type IN ('Episode', 'Audio') AND ms.automatic IS NOT NULL
-				THEN COALESCE((ms.automatic->>'IndexNumber')::integer, 0)
-				ELSE i.index_number END,
-			CASE WHEN i.type IN ('Episode', 'Audio') AND ms.automatic IS NOT NULL
-				THEN COALESCE((ms.automatic->>'ParentIndexNumber')::integer, 0)
-				ELSE i.parent_index_number END,
-			i.local_metadata_hash, i.local_metadata_path, i.local_metadata IS NOT NULL,
-			COALESCE((i.media->>'ProbeVersion')::integer, 0),
-			COALESCE((i.media->>'FileChangeTimeNs')::bigint, 0),
-			COALESCE(CASE WHEN jsonb_typeof(i.media->'EmbeddedMusic') = 'object' THEN (i.media->'EmbeddedMusic'->>'Version')::integer END, 0),
-			COALESCE(CASE WHEN jsonb_typeof(i.media->'EmbeddedMusic') = 'object' THEN i.media->'EmbeddedMusic'->>'Title' END, ''),
-			COALESCE(CASE WHEN jsonb_typeof(i.media->'EmbeddedMusic') = 'object' THEN (i.media->'EmbeddedMusic'->>'TrackNumber')::integer END, 0),
-			COALESCE(CASE WHEN jsonb_typeof(i.media->'EmbeddedMusic') = 'object' THEN (i.media->'EmbeddedMusic'->>'DiscNumber')::integer END, 0),
-			COALESCE((i.media->>'AudioDurationExact')::boolean, false),
-			COALESCE(i.media->>'AudioDurationReason', ''),
-			COALESCE(i.media->'VideoSeekIndexes', 'null'::jsonb) NOT IN ('null'::jsonb, '[]'::jsonb),
-			EXISTS(SELECT 1 FROM video_seek_ingest vs WHERE vs.item_id = i.id
-				AND vs.index_version = $4
-				AND vs.indexes IS NOT NULL
-				AND vs.source_revision = `+MediaOperationSourceRevisionSQL+`),
-			CASE WHEN jsonb_typeof(i.media->'Streams') = 'array' THEN
-				EXISTS(SELECT 1 FROM jsonb_array_elements(i.media->'Streams') s
-					WHERE s->>'CodecType' = 'video' AND s->'IsAttachedPicture' = 'true'::jsonb)
-			ELSE false END,
-			CASE WHEN jsonb_typeof(i.media->'Streams') = 'array' THEN
-				EXISTS(SELECT 1 FROM jsonb_array_elements(i.media->'Streams') s
-					WHERE s->>'CodecType' = 'video' AND s->'IsExternal' IS DISTINCT FROM 'true'::jsonb
-					AND s->'IsAttachedPicture' IS DISTINCT FROM 'true'::jsonb
-					AND jsonb_typeof(s->'DolbyVision') = 'object')
-			ELSE false END,
-			EXISTS(SELECT 1 FROM item_embedded_artwork e WHERE e.item_id = i.id),
-			EXISTS(SELECT 1 FROM item_embedded_artwork e WHERE e.item_id = i.id
-				AND e.extraction_version = $5
-				AND e.probe_version = COALESCE((i.media->>'ProbeVersion')::integer, 0)
-				AND e.status IN ('ready', 'none')
-				AND e.source_revision = `+embeddedArtworkSourceRevisionSQL+`),
-			COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'Name', i.name),
-			COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'SortName', i.sort_name),
-			COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'Overview', i.overview),
-			COALESCE(ms.automatic_sort_name_explicit, false),
-			CASE WHEN COALESCE(ms.automatic_sort_name_explicit, false)
-				THEN COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'SortName', i.sort_name)
-				ELSE (SELECT goby_generated_sort_name(COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'Name', i.name), sort_remove_words, false)
-					FROM managed_settings WHERE id = 1) END,
-			EXISTS(SELECT 1 FROM item_images im WHERE im.item_id = i.id),
-			CASE WHEN i.type IN ('Episode','Movie') THEN EXISTS(SELECT 1 FROM local_metadata_ingest q WHERE q.item_id = i.id AND q.import_nfo) ELSE false END,
-			EXISTS(SELECT 1 FROM local_metadata_ingest q WHERE q.item_id = i.id AND q.import_images),
-			CASE WHEN i.type IN ('Episode','Movie') THEN
-				ms.online_type = i.type
-				AND EXISTS(SELECT 1 FROM item_provider_sources p WHERE p.item_id = i.id AND p.provider = 'tmdb')
-				AND NOT EXISTS(SELECT 1 FROM local_metadata_ingest q WHERE q.item_id = i.id AND q.enrich_online)
-			ELSE true END,
-			EXISTS(SELECT 1 FROM item_subtitles sub WHERE sub.item_id = i.id AND sub.active),
-			EXISTS(SELECT 1 FROM item_bitmap_subtitles bsub WHERE bsub.item_id = i.id AND bsub.active)
-			FROM items i
-			LEFT JOIN item_metadata_state ms ON ms.item_id = i.id
-			WHERE i.root_id = $1 AND i.parent_id = $2 AND NOT i.is_folder
-			AND `+database.OrdinaryItemRoleSQL("i")+`
-			ORDER BY i.relative_path
-			LIMIT $3`, state.root.id, parentID, maxWarmPrefetchEntries, media.VideoSeekIndexVersion, media.EmbeddedArtworkVersion)
+		var rows pgx.Rows
+		var err error
+		if cachedStmt {
+			rows, err = state.store.pool.Query(state.task.ctx, warmPrefetchFilesSQL, pgx.QueryExecModeCacheStatement,
+				state.root.id, parentID, maxWarmPrefetchEntries, media.VideoSeekIndexVersion, media.EmbeddedArtworkVersion)
+		} else {
+			rows, err = state.store.pool.Query(state.task.ctx, warmPrefetchFilesSQL,
+				state.root.id, parentID, maxWarmPrefetchEntries, media.VideoSeekIndexVersion, media.EmbeddedArtworkVersion)
+		}
 		if err == nil {
 			m := make(map[string]prefetchedFile)
 			scanFailed := false
@@ -206,7 +259,7 @@ func (state *scanState) prefetchDirectoryCatalog(parentID string, hasSubdirs, ha
 				var f prefetchedFile
 				if scanErr := rows.Scan(&f.id, &f.relativePath, &f.identity, &f.size, &f.modified,
 					&f.path, &f.itemType, &f.indexNumber, &f.parentIndexNumber,
-					&f.localHash, &f.localPath, &f.hasLocalNFO,
+					&f.localHash, &f.localPath, &f.hasLocalNFO, &f.hasNFOPair, &f.hasNFORecoverySource,
 					&f.probeVersion, &f.fileChangeTimeNs, &f.musicMetadataVersion,
 					&f.embeddedTitle, &f.embeddedTrack, &f.embeddedDisc,
 					&f.audioDurationExact, &f.audioDurationReason, &f.hasVideoSeekIndexes, &f.hasVideoSeekSettled,
@@ -216,11 +269,54 @@ func (state *scanState) prefetchDirectoryCatalog(parentID string, hasSubdirs, ha
 					scanFailed = true
 					break
 				}
+				if f.hasLocalImages && !f.pendingImages {
+					imageItemIDs = append(imageItemIDs, f.id)
+				}
 				m[f.relativePath] = f
 			}
 			rows.Close()
 			if !scanFailed && rows.Err() == nil && len(m) > 0 {
 				files = m
+			}
+		}
+	}
+	if len(imageItemIDs) > 0 && EffectiveLibraryOptions(state.library).EnableLocalImages {
+		var rows pgx.Rows
+		var err error
+		if cachedStmt {
+			rows, err = state.store.pool.Query(state.task.ctx, warmPrefetchImagesSQL, pgx.QueryExecModeCacheStatement, imageItemIDs, scannedImageTypes)
+		} else {
+			rows, err = state.store.pool.Query(state.task.ctx, warmPrefetchImagesSQL, imageItemIDs, scannedImageTypes)
+		}
+		if err == nil {
+			byItem := make(map[string][]prefetchedImage, len(imageItemIDs))
+			scanFailed := false
+			for rows.Next() {
+				var itemID string
+				var img prefetchedImage
+				if scanErr := rows.Scan(&itemID, &img.rootID, &img.imageType, &img.imageIndex,
+					&img.relativePath, &img.fileIdentity, &img.fileSize, &img.modifiedAt); scanErr != nil {
+					scanFailed = true
+					break
+				}
+				byItem[itemID] = append(byItem[itemID], img)
+			}
+			rows.Close()
+			if !scanFailed && rows.Err() == nil {
+				for k, f := range folders {
+					if f.hasLocalImages && !f.pendingImages {
+						f.imagesPrefetched = true
+						f.storedImages = byItem[f.id]
+						folders[k] = f
+					}
+				}
+				for k, f := range files {
+					if f.hasLocalImages && !f.pendingImages {
+						f.imagesPrefetched = true
+						f.storedImages = byItem[f.id]
+						files[k] = f
+					}
+				}
 			}
 		}
 	}
@@ -253,9 +349,125 @@ func (state *scanState) lookupPrefetchedFile(path string) (prefetchedFile, bool)
 	return file, ok
 }
 
+// walkSelectedNFOCandidate returns the highest-priority candidate in candidates
+// whose basename exists in the cached directory listing, or "" if none exists.
+func (state *scanState) walkSelectedNFOCandidate(directory string, candidates []string) (string, bool) {
+	if len(candidates) == 0 || state.activeDirs == nil {
+		return "", false
+	}
+	lease := state.activeDirs[filepath.Clean(directory)]
+	if lease == nil || lease.info == nil || media.FileChangeTime(lease.info) <= 0 {
+		return "", false
+	}
+	for _, candidate := range candidates {
+		if _, exists := lease.nfoNames[filepath.Base(candidate)]; exists {
+			return candidate, true
+		}
+	}
+	return "", true
+}
+
+// verifyWarmLocalNFOUnchanged proves inside an active storage I/O phase that
+// the highest-priority local NFO candidate on disk is still expectedPath and
+// its exact raw bytes still match expectedHash without any directory mutation.
+func (state *scanState) verifyWarmLocalNFOUnchanged(ctx context.Context, dirKey string, dirStat os.FileInfo,
+	candidates []string, expectedPath, expectedHash string) bool {
+	if expectedPath == "" || expectedHash == "" || len(candidates) == 0 || dirStat == nil {
+		return false
+	}
+	selected, ok := state.walkSelectedNFOCandidate(dirKey, candidates)
+	if !ok || selected == "" || filepath.ToSlash(selected) != expectedPath {
+		return false
+	}
+	before, err := state.opened.Lstat(selected)
+	if err != nil || !before.Mode().IsRegular() || before.Size() > maxLocalNFOBytes || media.FileChangeTime(before) <= 0 {
+		return false
+	}
+	data, found, invalid, err := readLocalNFO(ctx, state.opened, selected)
+	if err != nil || invalid || !found {
+		return false
+	}
+	after, err := state.opened.Lstat(selected)
+	if err != nil || !sameLocalNFOFile(before, after) {
+		return false
+	}
+	afterDir, err := state.opened.Lstat(dirKey)
+	if err != nil || !sameSubtitleDirectoryInfo(dirStat, afterDir) {
+		return false
+	}
+	digest := sha256.Sum256(data)
+	return hex.EncodeToString(digest[:]) == expectedHash
+}
+
+// verifyWarmLocalImagesUnchanged proves inside an active storage I/O phase that
+// every local artwork candidate selected by the directory listing matches the
+// prefetched item_images rows 1-to-1 in type, index, path, root, inode, size,
+// and mtime. Sibling items sharing an artwork file reuse one cached Lstat per
+// directory lease.
+func (state *scanState) verifyWarmLocalImagesUnchanged(dirKey string, dirStat os.FileInfo,
+	itemType, mediaPath string, isFolder bool, stored []prefetchedImage) bool {
+	if state == nil || dirStat == nil || state.activeDirs == nil {
+		return false
+	}
+	cleanKey := filepath.Clean(dirKey)
+	lease := state.activeDirs[cleanKey]
+	if lease == nil || lease.walkImages == nil || !sameSubtitleDirectoryInfo(lease.walkImages.info, dirStat) {
+		return false
+	}
+	selected := lease.walkImages.selectedNames(itemType, mediaPath, isFolder)
+	expectedCount := 0
+	for _, imageType := range scannedImageTypes {
+		expectedCount += len(selected[imageType])
+	}
+	if expectedCount != len(stored) {
+		return false
+	}
+	if expectedCount == 0 {
+		return true
+	}
+	expected := make(map[string]prefetchedImage, len(stored))
+	for _, img := range stored {
+		if img.rootID != state.root.id {
+			return false
+		}
+		key := img.imageType + ":" + strconv.Itoa(img.imageIndex)
+		expected[key] = img
+	}
+	if len(expected) != len(stored) {
+		return false
+	}
+	if lease.verifiedImageInfo == nil {
+		lease.verifiedImageInfo = make(map[string]os.FileInfo, 4)
+	}
+	for _, imageType := range scannedImageTypes {
+		for index, filename := range selected[imageType] {
+			relPath := filepath.ToSlash(filepath.Join(cleanKey, filename))
+			row, found := expected[imageType+":"+strconv.Itoa(index)]
+			if !found || row.relativePath != relPath {
+				return false
+			}
+			fileInfo, cached := lease.verifiedImageInfo[relPath]
+			if !cached {
+				info, err := state.opened.Lstat(filepath.FromSlash(relPath))
+				if err != nil || !info.Mode().IsRegular() || info.Size() > maxLocalImageBytes {
+					return false
+				}
+				lease.verifiedImageInfo[relPath] = info
+				fileInfo = info
+			}
+			if fileInfo.Size() != row.fileSize ||
+				!catalogModifiedTime(fileInfo).Equal(row.modifiedAt) ||
+				!samePersistedFileIdentity(fileInfo, row.fileIdentity) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // tryUnchangedFolderFastPath skips the heavy 15-statement folderAttempt write
 // transaction when a directory's prefetched catalog snapshot and current
-// filesystem state prove no folder metadata, hierarchy, or NFO facts changed.
+// filesystem state prove no folder metadata, hierarchy, NFO, or artwork facts changed.
 func (state *scanState) tryUnchangedFolderFastPath(relative, metadataPath, path, name, itemType, parentID string, indexNumber int,
 	rejectNFO bool) (string, bool, error) {
 	if state.emptyAtStart || state.task.job.ForceProbe || state.recheckLocalMetadata || rejectNFO ||
@@ -271,12 +483,28 @@ func (state *scanState) tryUnchangedFolderFastPath(relative, metadataPath, path,
 	if itemType == "MusicAlbum" && !cached.hasMusicSource {
 		return "", false, nil
 	}
-	if cached.itemType != itemType || cached.path != path || cached.indexNumber != indexNumber ||
-		cached.autoName != name || cached.autoOverview != "" || cached.sortExplicit ||
-		cached.autoSortName != cached.expectedSortName ||
-		cached.hasLocalNFO || cached.localHash != "" || cached.localPath != "" ||
-		cached.pendingNFO || cached.hasActiveThemes || cached.hasActiveExtras {
-		return "", false, nil
+	options := EffectiveLibraryOptions(state.library)
+	hasExistingNFO := cached.hasLocalNFO && cached.localHash != "" && cached.localPath != ""
+	if hasExistingNFO {
+		if !options.EnableLocalMetadata || cached.hasNFOPair || cached.pendingNFO {
+			return "", false, nil
+		}
+		if scanIngestVideoLibrary(state.library) && state.store.nfoRecoveryWritable(state.root) && !cached.hasNFORecoverySource {
+			return "", false, nil
+		}
+		if cached.itemType != itemType || cached.path != path || cached.indexNumber != indexNumber ||
+			cached.autoSortName != cached.expectedSortName ||
+			cached.hasActiveThemes || cached.hasActiveExtras {
+			return "", false, nil
+		}
+	} else {
+		if cached.itemType != itemType || cached.path != path || cached.indexNumber != indexNumber ||
+			cached.autoName != name || cached.autoOverview != "" || cached.sortExplicit ||
+			cached.autoSortName != cached.expectedSortName ||
+			cached.hasLocalNFO || cached.localHash != "" || cached.localPath != "" ||
+			cached.pendingNFO || cached.hasActiveThemes || cached.hasActiveExtras {
+			return "", false, nil
+		}
 	}
 	dirKey := filepath.Clean(metadataPath)
 	lease := state.activeDirs[dirKey]
@@ -285,40 +513,62 @@ func (state *scanState) tryUnchangedFolderFastPath(relative, metadataPath, path,
 	}
 	candidates, nfoKind := folderNFOCandidate(metadataPath, itemType)
 	if nfoKind != "" {
-		if _, absent := state.walkNFOAbsent(metadataPath, candidates); !absent {
+		if hasExistingNFO {
+			selected, ok := state.walkSelectedNFOCandidate(metadataPath, candidates)
+			if !ok || filepath.ToSlash(selected) != cached.localPath {
+				return "", false, nil
+			}
+		} else if _, absent := state.walkNFOAbsent(metadataPath, candidates); !absent {
 			return "", false, nil
 		}
+	} else if hasExistingNFO {
+		return "", false, nil
 	}
 	deferred := state.metadataImport(metadataPath, itemType, true)
 	if deferred.online || deferred.recheckOnly {
 		return "", false, nil
 	}
-	// Verify the directory still matches the raw listing captured by walk().
+	// Verify the directory still matches the raw listing captured by walk(),
+	// along with any existing local NFO bytes and local artwork descriptors.
 	var dirStat os.FileInfo
 	var statErr error
+	nfoVerified := !hasExistingNFO
+	imagesVerified := false
 	if err := state.walkIO.Run(state.task.ctx, state.root.id, primaryio.Background, func(ctx context.Context) error {
 		fresh, err := state.readPrimaryScanAuthority(ctx)
 		if err != nil || !state.walkRow.same(fresh) {
 			return errors.Join(err, ErrRootBindingConflict)
 		}
 		dirStat, statErr = state.opened.Lstat(dirKey)
+		if statErr != nil || !sameSubtitleDirectoryInfo(lease.info, dirStat) {
+			return nil
+		}
+		if hasExistingNFO {
+			nfoVerified = state.verifyWarmLocalNFOUnchanged(ctx, dirKey, dirStat, candidates, cached.localPath, cached.localHash)
+		}
+		if nfoVerified && options.EnableLocalImages && !cached.pendingImages {
+			if !cached.hasLocalImages {
+				imagesVerified = state.cacheWalkImagesAbsent(dirKey, dirStat, itemType, metadataPath, true)
+			} else if cached.imagesPrefetched {
+				imagesVerified = state.verifyWarmLocalImagesUnchanged(dirKey, dirStat, itemType, metadataPath, true, cached.storedImages)
+			}
+		}
 		return nil
 	}); err != nil {
 		return "", false, err
 	}
-	if statErr != nil || !sameSubtitleDirectoryInfo(lease.info, dirStat) {
+	if statErr != nil || !sameSubtitleDirectoryInfo(lease.info, dirStat) || !nfoVerified {
 		return "", false, nil
 	}
-	knownNoDiskFolderImages := state.cacheWalkImagesAbsent(dirKey, dirStat, itemType, metadataPath, true)
 	// Prove local artwork requires no synchronous or queued work when images are
-	// absent both in the catalog and on disk and no prior artwork import is still
-	// pending in local_metadata_ingest.
+	// proven unchanged (absent or 1-to-1 matched on disk) and no prior artwork
+	// import is still pending in local_metadata_ingest.
 	if deferred.images {
-		if !cached.pendingImages && !cached.hasLocalImages && knownNoDiskFolderImages {
+		if !cached.pendingImages && imagesVerified {
 			deferred.images = false
 		}
-	} else if EffectiveLibraryOptions(state.library).EnableLocalImages {
-		if cached.hasLocalImages || !knownNoDiskFolderImages {
+	} else if options.EnableLocalImages {
+		if cached.hasLocalImages || !imagesVerified {
 			return "", false, nil
 		}
 	}
@@ -395,6 +645,7 @@ func (state *scanState) matchWarmPrefetchedFile(path, kind string, current hiera
 	} else {
 		return storedFile{}, nil, false
 	}
+	options := EffectiveLibraryOptions(state.library)
 	if kind == "audio" {
 		if versioned, ok := prober.(interface{ MusicMetadataVersion() int }); ok {
 			if fp.musicMetadataVersion != versioned.MusicMetadataVersion() {
@@ -404,7 +655,6 @@ func (state *scanState) matchWarmPrefetchedFile(path, kind string, current hiera
 		if fp.hasEmbeddedArtRow && !fp.hasCachedEmbeddedArt {
 			return storedFile{}, nil, false
 		}
-		options := EffectiveLibraryOptions(state.library)
 		if options.EnableLocalImages && options.EnableEmbeddedArtwork {
 			if _, enabled := state.store.prober.(embeddedArtworkExtractor); enabled &&
 				!state.store.defersLocalMetadata(state.library, state.task.job) {
@@ -412,7 +662,18 @@ func (state *scanState) matchWarmPrefetchedFile(path, kind string, current hiera
 			}
 		}
 	}
-	if fp.hasLocalNFO || fp.localHash != "" || fp.localPath != "" || fp.pendingNFO || fp.hasDolbyVision {
+	if fp.pendingNFO || fp.hasDolbyVision || fp.hasNFOPair {
+		return storedFile{}, nil, false
+	}
+	hasExistingNFO := fp.hasLocalNFO && fp.localHash != "" && fp.localPath != ""
+	if hasExistingNFO {
+		if !options.EnableLocalMetadata {
+			return storedFile{}, nil, false
+		}
+		if scanIngestVideoLibrary(state.library) && state.store.nfoRecoveryWritable(state.root) && !fp.hasNFORecoverySource {
+			return storedFile{}, nil, false
+		}
+	} else if fp.hasLocalNFO || fp.localHash != "" || fp.localPath != "" {
 		return storedFile{}, nil, false
 	}
 	// Compute expected item classification & display fields identically to publishScannedMediaAttempt.
@@ -464,16 +725,28 @@ func (state *scanState) matchWarmPrefetchedFile(path, kind string, current hiera
 		return storedFile{}, nil, false
 	}
 	fullPath := filepath.Join(state.root.path, path)
-	if fp.itemType != itemType || fp.path != fullPath || fp.indexNumber != indexNumber || fp.parentIndexNumber != parentIndex ||
-		fp.autoName != name || fp.autoOverview != "" || fp.sortExplicit || fp.autoSortName != fp.expectedSortName {
+	if fp.itemType != itemType || fp.path != fullPath || fp.autoSortName != fp.expectedSortName {
 		return storedFile{}, nil, false
 	}
-	// Require no NFO candidate in the directory's raw listing.
-	candidates, nfoKind := fileNFOCandidates(path, itemType)
-	if nfoKind != "" {
-		if _, absent := state.walkNFOAbsent(filepath.Dir(path), candidates); !absent {
+	if !hasExistingNFO {
+		if fp.indexNumber != indexNumber || fp.parentIndexNumber != parentIndex ||
+			fp.autoName != name || fp.autoOverview != "" || fp.sortExplicit {
 			return storedFile{}, nil, false
 		}
+	}
+	// Pre-filter NFO candidate membership against the walker's raw directory listing.
+	candidates, nfoKind := fileNFOCandidates(path, itemType)
+	if nfoKind != "" {
+		if hasExistingNFO {
+			selected, ok := state.walkSelectedNFOCandidate(filepath.Dir(path), candidates)
+			if !ok || filepath.ToSlash(selected) != fp.localPath {
+				return storedFile{}, nil, false
+			}
+		} else if _, absent := state.walkNFOAbsent(filepath.Dir(path), candidates); !absent {
+			return storedFile{}, nil, false
+		}
+	} else if hasExistingNFO {
+		return storedFile{}, nil, false
 	}
 	// Claim the matched ID identically to prepareScannedMedia.
 	if state.themes != nil {
@@ -517,9 +790,10 @@ func (state *scanState) matchWarmPrefetchedFile(path, kind string, current hiera
 
 // publishWarmPrefetchedFile finishes an unchanged warm-scan file using its
 // prefetched scalar fingerprint and cached directory listing, avoiding
-// findStoredFileForRole JSON unmarshaling and observeCachedSidecarAbsence
-// root-reopen + ReadDir overhead. Returns handled=false to fall back to the
-// full single-file path whenever any disk or catalog precondition is unproven.
+// findStoredFileForRole JSON unmarshaling, observeCachedSidecarAbsence
+// root-reopen + ReadDir overhead, and redundant local NFO/artwork re-queueing.
+// Returns handled=false to fall back to the full single-file path whenever any
+// disk or catalog precondition is unproven.
 func (state *scanState) publishWarmPrefetchedFile(path, kind string, current hierarchy, input *scannedMediaInput) (handled bool, resultErr error) {
 	fp := input.warmPrefetched
 	if fp == nil || input.primary == nil {
@@ -534,6 +808,8 @@ func (state *scanState) publishWarmPrefetchedFile(path, kind string, current hie
 		return false, nil
 	}
 	itemType := fp.itemType
+	options := EffectiveLibraryOptions(state.library)
+	hasExistingNFO := fp.hasLocalNFO && fp.localHash != "" && fp.localPath != ""
 	candidates, nfoKind := fileNFOCandidates(path, itemType)
 	deferred := state.metadataImport(path, itemType, false)
 	deferred.index, deferred.parentIndex = fp.indexNumber, fp.parentIndexNumber
@@ -543,7 +819,12 @@ func (state *scanState) publishWarmPrefetchedFile(path, kind string, current hie
 	var walkAbsentLease *scannedDirectoryLease
 	var nfoProof *scannedNFOProof
 	if deferred.nfo && validImageScanPath(path) {
-		if lease, absent := state.walkNFOAbsent(directoryPath, candidates); absent {
+		if hasExistingNFO {
+			selected, ok := state.walkSelectedNFOCandidate(directoryPath, candidates)
+			if !ok || filepath.ToSlash(selected) != fp.localPath {
+				return false, nil
+			}
+		} else if lease, absent := state.walkNFOAbsent(directoryPath, candidates); absent {
 			walkAbsentLease = lease
 			if deferred.directoryIdentity != "" {
 				nfoProof = &scannedNFOProof{directory: directoryPath, identity: deferred.directoryIdentity}
@@ -563,13 +844,15 @@ func (state *scanState) publishWarmPrefetchedFile(path, kind string, current hie
 	}()
 	var currentInfo os.FileInfo
 	var pathErr error
-	var provedAbsentNFO, knownNoDiskSubtitles, knownNoDiskImages bool
+	var provedAbsentNFO, provedUnchangedNFO, knownNoDiskSubtitles, knownNoDiskImages, verifiedStoredImages bool
 	dirUnchanged := false
 	if err := input.primary.runPublicationMetadata(operation, func(ctx context.Context) error {
 		dirStat, statErr := state.opened.Lstat(directoryPath)
 		if statErr == nil && sameSubtitleDirectoryInfo(dirLease.info, dirStat) {
 			dirUnchanged = true
-			if walkAbsentLease != nil && nfoProof != nil {
+			if hasExistingNFO {
+				provedUnchangedNFO = state.verifyWarmLocalNFOUnchanged(ctx, directoryPath, dirStat, candidates, fp.localPath, fp.localHash)
+			} else if walkAbsentLease != nil && nfoProof != nil {
 				entries := make([]nfoIngestEntry, 0, len(candidates))
 				for _, candidate := range candidates {
 					entries = append(entries, nfoIngestEntry{name: filepath.Base(candidate)})
@@ -578,7 +861,13 @@ func (state *scanState) publishWarmPrefetchedFile(path, kind string, current hie
 				provedAbsentNFO = true
 			}
 			knownNoDiskSubtitles = state.cacheWalkSubtitlesAbsent(directoryPath, dirStat, path)
-			knownNoDiskImages = state.cacheWalkImagesAbsent(directoryPath, dirStat, itemType, path, false)
+			if options.EnableLocalImages && !fp.pendingImages {
+				if !fp.hasLocalImages {
+					knownNoDiskImages = state.cacheWalkImagesAbsent(directoryPath, dirStat, itemType, path, false)
+				} else if fp.imagesPrefetched {
+					verifiedStoredImages = state.verifyWarmLocalImagesUnchanged(directoryPath, dirStat, itemType, path, false, fp.storedImages)
+				}
+			}
 		}
 		currentInfo, pathErr = state.opened.Lstat(path)
 		return ctx.Err()
@@ -588,20 +877,24 @@ func (state *scanState) publishWarmPrefetchedFile(path, kind string, current hie
 	if !dirUnchanged || pathErr != nil || !currentInfo.Mode().IsRegular() || !sameMediaSourceFile(input.info, currentInfo) {
 		return false, nil
 	}
-	if deferred.nfo && !provedAbsentNFO {
+	if hasExistingNFO && !provedUnchangedNFO {
 		return false, nil
 	}
-	if provedAbsentNFO {
+	if deferred.nfo && !provedAbsentNFO && !provedUnchangedNFO {
+		return false, nil
+	}
+	if provedAbsentNFO || provedUnchangedNFO {
 		deferred.nfo = false
 	}
-	options := EffectiveLibraryOptions(state.library)
 	_, extractorEnabled := state.store.prober.(embeddedArtworkExtractor)
 	needsDeferredEmbeddedArt := itemType == "Audio" && fp.hasAttachedPicture && !fp.hasCachedEmbeddedArt &&
 		extractorEnabled && options.EnableLocalImages && options.EnableEmbeddedArtwork
 	if deferred.online && fp.hasOnlineSettled {
 		deferred.online = false
 	}
-	if deferred.images && !fp.pendingImages && !fp.hasLocalImages && knownNoDiskImages && !needsDeferredEmbeddedArt {
+	imagesProvenUnchanged := !fp.pendingImages && !needsDeferredEmbeddedArt &&
+		((!fp.hasLocalImages && knownNoDiskImages) || (deferred.images && fp.hasLocalImages && verifiedStoredImages))
+	if deferred.images && imagesProvenUnchanged {
 		deferred.images = false
 	}
 	seek := state.store.deferVideoSeek && scanIngestVideoLibrary(state.library) &&
@@ -613,9 +906,9 @@ func (state *scanState) publishWarmPrefetchedFile(path, kind string, current hie
 	if !knownNoDiskSubtitles || fp.hasActiveSubtitles || fp.hasActiveBitmapSubtitles {
 		return false, nil
 	}
-	// When no deferred work needs to be queued and NFO absence is already proven
+	// When no deferred work needs to be queued and NFO state is already proven
 	// with no pending NFO row to clear, skip the owned write session completely.
-	if nfoKind == "" || (provedAbsentNFO && !fp.pendingNFO && !deferred.needed() && !seek && !audioTiming) {
+	if nfoKind == "" || ((provedAbsentNFO || provedUnchangedNFO) && !fp.pendingNFO && !deferred.needed() && !seek && !audioTiming) {
 		nfoProof = nil
 	}
 	if deferred.needed() || nfoProof != nil || seek || audioTiming {
@@ -628,8 +921,8 @@ func (state *scanState) publishWarmPrefetchedFile(path, kind string, current hie
 		}
 	}
 	if !deferred.images {
-		if !fp.hasLocalImages && knownNoDiskImages {
-			if state.task.job.TaskChildID == "" && EffectiveLibraryOptions(state.library).EnableLocalImages {
+		if imagesProvenUnchanged {
+			if state.task.job.TaskChildID == "" && options.EnableLocalImages && !state.store.defersLocalMetadata(state.library, state.task.job) {
 				if err := state.store.CheckOwnership(state.task.ctx); err != nil {
 					return true, err
 				}

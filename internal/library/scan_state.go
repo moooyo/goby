@@ -22,6 +22,7 @@ type scannedDirectoryLease struct {
 	walkImages        *imageDirectoryIndex
 	prefetchedFolders map[string]prefetchedFolder
 	prefetchedFiles   map[string]prefetchedFile
+	verifiedImageInfo map[string]os.FileInfo
 	childLookahead    map[string]cachedDirLookahead
 	walkFinished      bool
 	pendingFiles      int

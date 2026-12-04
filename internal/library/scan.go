@@ -304,6 +304,7 @@ func (state *scanState) releaseDirectoryResources(lease *scannedDirectoryLease) 
 	lease.walkImages = nil
 	lease.prefetchedFolders = nil
 	lease.prefetchedFiles = nil
+	lease.verifiedImageInfo = nil
 	lease.childLookahead = nil
 	var closeErr error
 	if lease.file != nil {
