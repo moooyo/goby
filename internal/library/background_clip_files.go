@@ -179,11 +179,22 @@ func readBackgroundClipJSON(root *os.Root, name string, target any) (os.FileInfo
 	if decoder.Decode(target) != nil || decoder.Decode(new(any)) != io.EOF {
 		return nil, ErrBackgroundClipConflict
 	}
-	after, err := root.Lstat(name)
-	if err != nil || !sameMediaSourceFile(opened, after) {
-		return nil, ErrBackgroundClipConflict
+	return opened, nil
+}
+
+func statBackgroundClip(root *os.Root, sourceName, sourceSnapshot string) (backgroundClipManifest, BackgroundClipArtifact, error) {
+	var value backgroundClipManifest
+	if _, err := readBackgroundClipJSON(root, "manifest.json", &value); err != nil {
+		return value, BackgroundClipArtifact{}, err
 	}
-	return after, nil
+	if !validBackgroundClipManifest(value, sourceName) {
+		return value, BackgroundClipArtifact{}, ErrBackgroundClipConflict
+	}
+	info, err := root.Lstat(value.Generation)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != value.Size {
+		return value, BackgroundClipArtifact{}, ErrBackgroundClipConflict
+	}
+	return value, backgroundClipArtifact(value, info, sourceSnapshot), nil
 }
 
 func readBackgroundClip(root *os.Root, sourceName, sourceSnapshot string) (*os.File, backgroundClipManifest, BackgroundClipArtifact, error) {
@@ -216,10 +227,6 @@ func readBackgroundClip(root *os.Root, sourceName, sourceSnapshot string) (*os.F
 	if _, err := file.ReadAt(header[:], 0); err != nil || string(header[4:8]) != "ftyp" {
 		return nil, value, BackgroundClipArtifact{}, ErrBackgroundClipConflict
 	}
-	after, err := root.Lstat(value.Generation)
-	if err != nil || !sameMediaSourceFile(opened, after) {
-		return nil, value, BackgroundClipArtifact{}, ErrBackgroundClipConflict
-	}
 	ok = true
 	return file, value, backgroundClipArtifact(value, opened, sourceSnapshot), nil
 }
@@ -228,6 +235,18 @@ func readBackgroundClip(root *os.Root, sourceName, sourceSnapshot string) (*os.F
 // Movie or Episode. It never schedules work and deliberately does not compare
 // the original source's current filesystem bytes with an old manifest.
 func (s *Store) OpenBackgroundPreviewFor(ctx context.Context, subject Subject, itemID string) (*os.File, BackgroundClipArtifact, error) {
+	return s.readBackgroundPreviewFor(ctx, subject, itemID, true)
+}
+
+func (s *Store) GetBackgroundPreviewFor(ctx context.Context, subject Subject, itemID string) (BackgroundClipArtifact, error) {
+	_, artifact, err := s.readBackgroundPreviewFor(ctx, subject, itemID, false)
+	if err != nil {
+		return BackgroundClipArtifact{}, err
+	}
+	return artifact, nil
+}
+
+func (s *Store) readBackgroundPreviewFor(ctx context.Context, subject Subject, itemID string, openFile bool) (*os.File, BackgroundClipArtifact, error) {
 	if ctx == nil || s == nil || !analysisOpaque(itemID, 128) {
 		return nil, BackgroundClipArtifact{}, ErrInvalidInput
 	}
@@ -260,20 +279,16 @@ func (s *Store) OpenBackgroundPreviewFor(ctx context.Context, subject Subject, i
 			return nil, MediaFile{}, err
 		}
 		defer directory.Close()
+		if !openFile {
+			_, found, err := statBackgroundClip(directory, filepath.Base(snapshot.relativePath), snapshot.mediaFile.ETag)
+			if err != nil {
+				return nil, MediaFile{}, err
+			}
+			artifact = found
+			return nil, snapshot.mediaFile, nil
+		}
 		opened, _, found, err := readBackgroundClip(directory, filepath.Base(snapshot.relativePath), snapshot.mediaFile.ETag)
 		if err != nil {
-			return nil, MediaFile{}, err
-		}
-		current, err := s.readMediaSourceFor(work, subject, itemID, "")
-		if err != nil || current.root != snapshot.root || current.relativePath != snapshot.relativePath {
-			opened.Close()
-			if err == nil {
-				err = ErrSourceChanged
-			}
-			return nil, MediaFile{}, err
-		}
-		if err := s.recheckBackgroundClipDirectory(current, parent, directory); err != nil {
-			opened.Close()
 			return nil, MediaFile{}, err
 		}
 		artifact = found
@@ -286,14 +301,6 @@ func (s *Store) OpenBackgroundPreviewFor(ctx context.Context, subject Subject, i
 		return nil, BackgroundClipArtifact{}, err
 	}
 	return file, artifact, nil
-}
-
-func (s *Store) GetBackgroundPreviewFor(ctx context.Context, subject Subject, itemID string) (BackgroundClipArtifact, error) {
-	file, artifact, err := s.OpenBackgroundPreviewFor(ctx, subject, itemID)
-	if err != nil {
-		return BackgroundClipArtifact{}, err
-	}
-	return artifact, file.Close()
 }
 
 func (s *Store) recheckBackgroundClipDirectory(snapshot indexedMediaSource, heldParent, heldDirectory *os.Root) error {

@@ -14,11 +14,29 @@ import (
 // also hides its entire descendant subtree. The alias is an internal SQL alias,
 // never an item identifier or a client-supplied fragment.
 func ThemeReservedItemSQL(alias string) string {
-	item, marker := pgx.Identifier{alias}.Sanitize(), pgx.Identifier{alias + "_theme_reserved"}.Sanitize()
-	return `(EXISTS (SELECT 1 FROM theme_reserved_paths AS ` + marker +
-		` WHERE ` + marker + `.root_id = ` + item + `.root_id AND (` + item + `.relative_path COLLATE "C" = ` + marker + `.relative_path
-		OR (` + marker + `.is_directory AND left(` + item + `.relative_path, length(` + marker + `.relative_path) + 1) COLLATE "C"
-		= ` + marker + `.relative_path || '/'))))`
+	return reservedPathItemSQL(alias, "theme_reserved_paths", "theme_reserved")
+}
+
+// reservedPathItemSQL partitions reserved path matching by leading slash
+// segments so PostgreSQL can hash-join on (root_id, leading segments) instead
+// of evaluating a cross-product against every reservation in a library root.
+func reservedPathItemSQL(alias, table, suffix string) string {
+	item := pgx.Identifier{alias}.Sanitize()
+	top := pgx.Identifier{alias + "_" + suffix + "_top"}.Sanitize()
+	nested := pgx.Identifier{alias + "_" + suffix}.Sanitize()
+	return `(EXISTS (SELECT 1 FROM ` + table + ` AS ` + top +
+		` WHERE ` + top + `.root_id = ` + item + `.root_id` +
+		` AND strpos(` + top + `.relative_path, '/') = 0` +
+		` AND split_part(` + top + `.relative_path, '/', 1) COLLATE "C" = split_part(` + item + `.relative_path, '/', 1) COLLATE "C"` +
+		` AND (` + item + `.relative_path COLLATE "C" = ` + top + `.relative_path` +
+		` OR (` + top + `.is_directory AND starts_with(` + item + `.relative_path, ` + top + `.relative_path || '/'))))` +
+		` OR EXISTS (SELECT 1 FROM ` + table + ` AS ` + nested +
+		` WHERE ` + nested + `.root_id = ` + item + `.root_id` +
+		` AND strpos(` + nested + `.relative_path, '/') > 0` +
+		` AND split_part(` + nested + `.relative_path, '/', 1) COLLATE "C" = split_part(` + item + `.relative_path, '/', 1) COLLATE "C"` +
+		` AND split_part(` + nested + `.relative_path, '/', 2) COLLATE "C" = split_part(` + item + `.relative_path, '/', 2) COLLATE "C"` +
+		` AND (` + item + `.relative_path COLLATE "C" = ` + nested + `.relative_path` +
+		` OR (` + nested + `.is_directory AND starts_with(` + item + `.relative_path, ` + nested + `.relative_path || '/')))))`
 }
 
 // ThemeOrdinaryItemSQL preserves schema 26 visibility for historical archives.
