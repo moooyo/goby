@@ -85,6 +85,24 @@ type libraryAccess struct {
 	userID        string
 	administrator bool
 	policy        identity.ManagedPolicy
+	// Snapshot-exact flags proved inside a RepeatableRead transaction:
+	// true only when both theme tables or both extra tables are empty.
+	noThemes bool
+	noExtras bool
+}
+
+func queryHasCacheableShape(query Query) bool {
+	return query.SearchTerm == "" && len(query.Ids) == 0 && !query.expectedEpisodePopulation &&
+		!hasEntityFilters(query) && len(query.ListItemIds) == 0 &&
+		len(query.ExcludeItemTypes) == 0 && len(query.Years) == 0 &&
+		len(query.ExcludeItemIds) == 0 && len(query.ExtendedVideoTypes) == 0 &&
+		query.MinPremiereDate == nil && query.MaxPremiereDate == nil &&
+		query.MinDateCreated == nil && query.MaxDateCreated == nil &&
+		query.MinCommunityRating == nil &&
+		query.NameStartsWith == "" && query.NameStartsWithOrGreater == "" && query.NameLessThan == "" &&
+		query.ArtistStartsWithOrGreater == "" && query.AlbumArtistStartsWithOrGreater == "" &&
+		query.HasOverview == nil && query.HasSubtitles == nil && query.IsHD == nil &&
+		query.Is4K == nil && query.GobyAggregateVideoFilters == nil
 }
 
 // QueryItems applies the current user policy before counting or paging items.
@@ -150,8 +168,10 @@ func (s *Store) queryCatalogItems(ctx context.Context, query Query, resumeOrder,
 			UNION ALL `+expectedEpisodeItemsSQL(access)+`)`)
 		population, columns = "discovery_items", columns+", i.expected_episode"
 	}
+	cacheStmt := usePoolCachedStatement(s.pool)
+	cacheQuery := cacheStmt && access.hasUnrestrictedContentPolicy() && queryHasCacheableShape(query)
 	result := ItemResult{Items: make([]Item, 0)}
-	if err := tx.QueryRow(ctx, prefix+"SELECT count(*) FROM "+population+" i WHERE "+filter,
+	if err := txQueryRowCached(ctx, tx, cacheQuery, prefix+"SELECT count(*) FROM "+population+" i WHERE "+filter,
 		args...).Scan(&result.TotalRecordCount); err != nil {
 		return ItemResult{}, fmt.Errorf("count library items: %w", err)
 	}
@@ -187,7 +207,7 @@ func (s *Store) queryCatalogItems(ctx context.Context, query Query, resumeOrder,
 	args = append(args, query.Limit, query.StartIndex)
 	statement := itemPageQuerySQL(query, prefix, population, columns, filter, access.scopeSQL(order),
 		fmt.Sprintf(" LIMIT $%d OFFSET $%d", len(args)-1, len(args)))
-	rows, err := tx.Query(ctx, statement, args...)
+	rows, err := txQueryCached(ctx, tx, cacheQuery, statement, args...)
 	if err != nil {
 		return ItemResult{}, fmt.Errorf("query library items: %w", err)
 	}
@@ -214,7 +234,6 @@ func (s *Store) queryCatalogItems(ctx context.Context, query Query, resumeOrder,
 		return ItemResult{}, fmt.Errorf("read library items: %w", err)
 	}
 	rows.Close()
-	cacheStmt := usePoolCachedStatement(s.pool)
 	if !query.Projection.UserDataDisabled {
 		if err := attachUserDataCached(ctx, tx, cacheStmt, query.UserID, result.Items, access); err != nil {
 			return ItemResult{}, err
@@ -684,7 +703,10 @@ func (s *Store) beginUserRead(ctx context.Context, userID string) (pgx.Tx, libra
 	return s.beginUserReadOnPool(ctx, userID, s.pool)
 }
 
-const beginUserReadSQL = `SELECT is_administrator, is_disabled, policy FROM users WHERE id = $1`
+const beginUserReadSQL = `SELECT is_administrator, is_disabled, policy,
+	NOT (EXISTS(SELECT 1 FROM item_theme_resources LIMIT 1) OR EXISTS(SELECT 1 FROM theme_reserved_paths LIMIT 1)),
+	NOT (EXISTS(SELECT 1 FROM item_extra_resources LIMIT 1) OR EXISTS(SELECT 1 FROM extra_reserved_paths LIMIT 1))
+	FROM users WHERE id = $1`
 
 func (s *Store) beginUserReadOnPool(ctx context.Context, userID string, pool *pgxpool.Pool) (pgx.Tx, libraryAccess, error) {
 	if strings.TrimSpace(userID) == "" || strings.ContainsRune(userID, '\x00') {
@@ -697,10 +719,10 @@ func (s *Store) beginUserReadOnPool(ctx context.Context, userID string, pool *pg
 	if err != nil {
 		return nil, libraryAccess{}, fmt.Errorf("begin authorized library read: %w", err)
 	}
-	var administrator, disabled bool
+	var administrator, disabled, noThemes, noExtras bool
 	var policy []byte
 	err = txQueryRowCached(ctx, tx, usePoolCachedStatement(pool), beginUserReadSQL, userID).
-		Scan(&administrator, &disabled, &policy)
+		Scan(&administrator, &disabled, &policy, &noThemes, &noExtras)
 	if err != nil {
 		tx.Rollback(ctx)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -718,6 +740,7 @@ func (s *Store) beginUserReadOnPool(ctx context.Context, userID string, pool *pg
 		return nil, libraryAccess{}, err
 	}
 	access.userID, access.administrator = userID, administrator
+	access.noThemes, access.noExtras = noThemes, noExtras
 	if administrator {
 		access.all = true
 	}
@@ -879,42 +902,52 @@ func itemQuerySQL(query Query, access libraryAccess, parentLibraryID string) (st
 
 func itemQuerySQLWithExtraIDs(query Query, access libraryAccess, parentLibraryID string, explicitExtras bool) (string, string, []any) {
 	explicitExtras = explicitExtras && len(query.Ids) != 0
-	args := []any{access.all, access.folders}
 	visibility := access.ordinarySQL("i")
 	if explicitExtras {
 		visibility = "(" + visibility + " OR (" + database.ExtraResourceItemSQL("i", true) + " AND " + access.directSQL("i") + ")" + ")"
 	}
-	conditions := []string{"($1::boolean OR i.library_id = ANY($2::text[]) OR i.library_id = " + policySQLString(collectionLibraryID) + ")", visibility}
+	var args []any
+	var conditions []string
+	if access.all {
+		args = []any{}
+		conditions = []string{visibility}
+	} else {
+		args = []any{access.all, access.folders}
+		conditions = []string{"($1::boolean OR i.library_id = ANY($2::text[]) OR i.library_id = " + policySQLString(collectionLibraryID) + ")", visibility}
+	}
 	prefix := ""
 	if query.ParentID != "" {
 		args = append(args, query.ParentID, parentLibraryID)
+		pParent := fmt.Sprintf("$%d", len(args)-1)
+		pLib := fmt.Sprintf("$%d", len(args))
+		childOrdinary := access.ordinaryItemVisibilitySQL("child")
 		if query.Recursive {
 			// UNION bounds traversal even if corrupt rows contain a parent cycle.
 			prefix = `WITH RECURSIVE descendants AS (
 				SELECT child.id, child.library_id FROM items child
-				WHERE child.parent_id = $3 AND child.library_id = $4 AND ` + ordinaryItemSQL("child") + `
+				WHERE child.parent_id = ` + pParent + ` AND child.library_id = ` + pLib + ` AND ` + childOrdinary + `
 				UNION
 				SELECT child.id, child.library_id FROM items child
 				JOIN descendants parent ON child.parent_id = parent.id
 					AND child.library_id = parent.library_id
-				WHERE ` + ordinaryItemSQL("child") + `
+				WHERE ` + childOrdinary + `
 			) `
 			membership := "i.id IN (SELECT id FROM descendants)"
 			if query.expectedEpisodePopulation {
 				// Expected rows are leaves of an authorized physical parent;
 				// they are deliberately absent from the physical traversal.
-				membership = "(" + membership + " OR (i.expected_episode IS NOT NULL AND (i.parent_id=$3 OR i.parent_id IN (SELECT id FROM descendants))))"
+				membership = "(" + membership + " OR (i.expected_episode IS NOT NULL AND (i.parent_id=" + pParent + " OR i.parent_id IN (SELECT id FROM descendants))))"
 			}
 			if explicitExtras {
 				// Only ordinary ancestors are traversable. An explicitly selected
 				// extra may be a leaf owned by the parent or an ordinary descendant;
 				// it cannot expand the traversal into another auxiliary subtree.
 				membership = "(" + membership + " OR (" + database.ExtraResourceItemSQL("i", true) +
-					" AND (i.parent_id = $3 OR i.parent_id IN (SELECT id FROM descendants))))"
+					" AND (i.parent_id = " + pParent + " OR i.parent_id IN (SELECT id FROM descendants))))"
 			}
-			conditions = append(conditions, membership, "i.id <> $3", "i.library_id = $4")
+			conditions = append(conditions, membership, "i.id <> "+pParent, "i.library_id = "+pLib)
 		} else {
-			conditions = append(conditions, "i.parent_id = $3", "i.library_id = $4")
+			conditions = append(conditions, "i.parent_id = "+pParent, "i.library_id = "+pLib)
 		}
 	} else if len(query.Ids) == 0 {
 		if query.Recursive {
