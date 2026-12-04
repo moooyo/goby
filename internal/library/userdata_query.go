@@ -228,12 +228,30 @@ func itemPlayedSQL(userParameter int, scopes ...libraryAccess) string {
 		END`, collectionCounts, userDataPhysicalTypesSQL, folderCounts, userParameter)
 }
 
+func queryMatchesOnlyLeafItems(query Query) bool {
+	if query.IsFolder != nil && !*query.IsFolder {
+		return true
+	}
+	if len(query.IncludeItemTypes) == 0 {
+		return false
+	}
+	for _, itemType := range query.IncludeItemTypes {
+		switch itemType {
+		case "Movie", "Episode", "Video", "Audio":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func addUserDataConditions(query Query, conditions []string, args []any, scopes ...libraryAccess) ([]string, []any) {
 	if query.IsPlayed == nil && query.IsFavorite == nil && query.IsFavoriteOrLikes == nil && query.Likes == nil && !query.Resumable {
 		return conditions, args
 	}
 	args = append(args, query.UserID)
 	userParameter := len(args)
+	leafOnly := queryMatchesOnlyLeafItems(query)
 	for _, flag := range []struct {
 		column string
 		value  *bool
@@ -244,19 +262,26 @@ func addUserDataConditions(query Query, conditions []string, args []any, scopes 
 		if flag.value == nil {
 			continue
 		}
-		args = append(args, *flag.value)
-		if flag.column == "played" {
+		if flag.column == "played" && !leafOnly {
+			args = append(args, *flag.value)
 			conditions = append(conditions, fmt.Sprintf("(%s) = $%d::boolean", itemPlayedSQL(userParameter, scopes...), len(args)))
 			continue
 		}
-		conditions = append(conditions, fmt.Sprintf(`(EXISTS (SELECT 1 FROM user_item_data user_data
-			WHERE user_data.user_id = $%d::text AND user_data.item_id = i.id AND user_data.%s)) = $%d::boolean`,
-			userParameter, flag.column, len(args)))
+		prefix := "NOT EXISTS"
+		if *flag.value {
+			prefix = "EXISTS"
+		}
+		conditions = append(conditions, fmt.Sprintf(`%s (SELECT 1 FROM user_item_data user_data
+			WHERE user_data.user_id = $%d::text AND user_data.item_id = i.id AND user_data.%s)`,
+			prefix, userParameter, flag.column))
 	}
 	if query.IsFavoriteOrLikes != nil {
-		args = append(args, *query.IsFavoriteOrLikes)
-		conditions = append(conditions, fmt.Sprintf(`(EXISTS(SELECT 1 FROM user_item_data user_data
-			WHERE user_data.user_id=$%d::text AND user_data.item_id=i.id AND (user_data.is_favorite OR user_data.likes IS TRUE)))=$%d::boolean`, userParameter, len(args)))
+		prefix := "NOT EXISTS"
+		if *query.IsFavoriteOrLikes {
+			prefix = "EXISTS"
+		}
+		conditions = append(conditions, fmt.Sprintf(`%s (SELECT 1 FROM user_item_data user_data
+			WHERE user_data.user_id=$%d::text AND user_data.item_id=i.id AND (user_data.is_favorite OR user_data.likes IS TRUE))`, prefix, userParameter))
 	}
 	if query.Likes != nil {
 		// Dislikes require an explicitly stored negative preference. Missing
