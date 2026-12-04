@@ -84,6 +84,8 @@ body:has(.route-detail) .mode-blur .background-vignette { opacity: .3; }
 .background-rail-dim { position: absolute; inset: 0; background: #08080a; transition: opacity .5s; }
 .top-scrim { position: fixed; left: 0; top: 0; right: 0; height: 112px; z-index: 29; pointer-events: none; background: linear-gradient(180deg,rgba(10,10,11,.92),rgba(10,10,11,.5) 55%,transparent); opacity: 0; }
 .top-scrim.is-visible { opacity: 1; }
+body:has(.catalog-page--movies) .top-scrim,
+body:has(.catalog-page--series) .top-scrim { opacity: 0; }
 .top-nav { position: fixed; top: 16px; left: 50%; transform: translateX(-50%); z-index: 40; display: flex; align-items: center; gap: 2px; padding: 5px; border-radius: 999px; background: rgba(24,24,27,.58); backdrop-filter: blur(22px) saturate(1.5); border: 1px solid rgba(255,255,255,.09); box-shadow: 0 10px 40px rgba(0,0,0,.35); transition: opacity .25s linear; }
 .nav-indicator { position: absolute; z-index: 1; pointer-events: none; top: 5px; left: 5px; width: 76px; height: 40px; border-radius: 999px; background: var(--ink); box-shadow: 0 2px 12px rgba(0,0,0,.25); transition: transform .55s cubic-bezier(.3,1.25,.4,1), width .55s cubic-bezier(.3,1.25,.4,1), opacity .35s ease; }
 .nav-ink { position: absolute; z-index: 2; top: 5px; left: 5px; display: flex; gap: 2px; pointer-events: none; color: #111; font-size: 15px; font-weight: 700; transition: clip-path .55s cubic-bezier(.3,1.25,.4,1), opacity .35s ease; }
