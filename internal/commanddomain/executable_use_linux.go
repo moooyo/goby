@@ -31,7 +31,8 @@ func duplicateScopeMetadata(s *commandScopeState, capability *ExecutableCapabili
 	owner.mu.Lock()
 	owner.file = file
 	owner.mu.Unlock()
-	if err = checkExecutableCapabilityFile(file, approval, capability.identity); err != nil {
+	// checkExecutableCapability just verified the immutable inode's SHA-256 on capability.file.
+	if err = checkExecutableCapabilityFileMode(file, approval, capability.identity, false); err != nil {
 		if file.Close() != nil {
 			return nil, ErrRetained
 		}
@@ -94,7 +95,8 @@ func initializeExecutableUse(use *ExecutableUse, source *os.File) error {
 	if capability.approval != use.approval || capability.issuer != use.scope.issuer || checkExecutableCapability(capability) != nil {
 		return ErrUnsafe
 	}
-	if source != nil && checkExecutableCapabilityFile(source, capability.approval, capability.identity) != nil {
+	// checkExecutableCapability just verified the immutable inode's SHA-256 on capability.file.
+	if source != nil && checkExecutableCapabilityFileMode(source, capability.approval, capability.identity, false) != nil {
 		return ErrUnsafe
 	}
 	slot := -1
@@ -139,7 +141,8 @@ func checkExecutableUse(use *ExecutableUse) error {
 		capability.approval != use.approval || capability.issuer != use.scope.issuer || checkExecutableCapability(capability) != nil {
 		return ErrUnsafe
 	}
-	return checkExecutableCapabilityFile(use.file, use.approval, capability.identity)
+	// checkExecutableCapability just verified the immutable inode's SHA-256 on capability.file.
+	return checkExecutableCapabilityFileMode(use.file, use.approval, capability.identity, false)
 }
 
 func checkExecutableUseTemplate(s *commandScopeState, use *ExecutableUse, template *exec.Cmd) error {
@@ -163,7 +166,8 @@ func checkExecutableUseTemplate(s *commandScopeState, use *ExecutableUse, templa
 		}
 		capability := use.capability
 		capability.mu.Lock()
-		err := checkExecutableCapabilityFile(borrowed, use.approval, capability.identity)
+		// checkExecutableUse just verified the immutable inode's SHA-256 on capability.file.
+		err := checkExecutableCapabilityFileMode(borrowed, use.approval, capability.identity, false)
 		capability.mu.Unlock()
 		return err
 	}
@@ -211,7 +215,8 @@ func selectDomainExecutableUse(domain *Domain, template *exec.Cmd) (*ownedExecut
 		use.mu.Lock()
 		capability := use.capability
 		capability.mu.Lock()
-		err := checkExecutableCapabilityFile(tool.file, use.approval, capability.identity)
+		// checkExecutableUseTemplate just verified the immutable inode's SHA-256 on capability.file.
+		err := checkExecutableCapabilityFileMode(tool.file, use.approval, capability.identity, false)
 		capability.mu.Unlock()
 		use.mu.Unlock()
 		return tool, err

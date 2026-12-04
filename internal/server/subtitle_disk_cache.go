@@ -563,9 +563,6 @@ func (c *subtitleDiskCache) Put(key, item, source string, tracks []subtitleDiskT
 				return err
 			}
 		}
-		if err := tmpFile.Sync(); err != nil {
-			return err
-		}
 		return tmpFile.Close()
 	}
 	if err := writeAll(); err != nil {
@@ -576,10 +573,6 @@ func (c *subtitleDiskCache) Put(key, item, source string, tracks []subtitleDiskT
 	if err := c.root.Rename(tmpName, finalName); err != nil {
 		_ = c.root.Remove(tmpName)
 		return err
-	}
-	if dirFile, err := c.root.Open("."); err == nil {
-		_ = dirFile.Sync()
-		_ = dirFile.Close()
 	}
 	now := time.Now()
 	c.addMetaLocked(&subtitleDiskEntryMeta{

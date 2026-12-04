@@ -1,6 +1,7 @@
 package library
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -21,6 +22,7 @@ type audioWaveformOutput struct {
 	ctx    context.Context
 	file   *os.File
 	digest hash.Hash
+	buf    bytes.Buffer
 	bytes  int64
 }
 
@@ -33,6 +35,7 @@ func (output *audioWaveformOutput) Write(data []byte) (int, error) {
 	}
 	n, err := output.file.Write(data)
 	_, _ = output.digest.Write(data[:n])
+	_, _ = output.buf.Write(data[:n])
 	output.bytes += int64(n)
 	return n, err
 }
@@ -279,13 +282,14 @@ func (s *Store) generateAudioWaveformFile(ctx context.Context, snapshot indexedM
 		return artifact, err
 	}
 	digest := hex.EncodeToString(writer.digest.Sum(nil))
-	staged, parsed, err := readAudioWaveformPayload(ctx, directory, temporary, writer.bytes, digest)
+	if writer.bytes <= 52 || writer.bytes > media.MaxAudioWaveformBytes || outputIdentity == nil || outputIdentity.Size() != writer.bytes {
+		return artifact, ErrAudioWaveformStorageConflict
+	}
+	parsedData, err := media.ParseAudioWaveforms(writer.buf.Bytes())
 	if err != nil {
-		return artifact, err
+		return artifact, fmt.Errorf("%w: %w", ErrAudioWaveformStorageConflict, err)
 	}
-	if err := staged.Close(); err != nil {
-		return artifact, err
-	}
+	parsed := parsedData.Summary(writer.bytes)
 	if !sameAudioWaveformSummary(summary, parsed) || !audioWaveformSummaryMatchesSource(summary, snapshot.mediaFile.Item.Media) {
 		return artifact, ErrAudioWaveformStorageConflict
 	}

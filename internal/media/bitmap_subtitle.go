@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -154,25 +153,11 @@ func openPinnedSubtitleFile(ctx context.Context, path, expected string, maxBytes
 	if err != nil || !before.Mode().IsRegular() || before.Size() <= 0 || before.Size() > maxBytes {
 		return fail(fmt.Errorf("invalid subtitle tool file"))
 	}
-	hash := sha256.New()
-	buffer := make([]byte, 64<<10)
-	reader := io.NewSectionReader(file, 0, before.Size())
-	for {
-		if err := ctx.Err(); err != nil {
-			return fail(err)
-		}
-		n, readErr := reader.Read(buffer)
-		if n > 0 {
-			_, _ = hash.Write(buffer[:n])
-		}
-		if readErr == io.EOF {
-			break
-		}
-		if readErr != nil {
-			return fail(fmt.Errorf("read subtitle tool: %w", readErr))
-		}
+	digest, err := cachedToolFileDigest(ctx, file, before)
+	if err != nil {
+		return fail(fmt.Errorf("read subtitle tool: %w", err))
 	}
-	if hex.EncodeToString(hash.Sum(nil)) != expected || !subtitleFileUnchanged(file, before) {
+	if digest != expected || !subtitleFileUnchanged(file, before) {
 		return fail(fmt.Errorf("subtitle tool identity mismatch"))
 	}
 	return file, before, nil
