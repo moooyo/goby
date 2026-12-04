@@ -56,7 +56,7 @@ func (s *Store) NextUp(ctx context.Context, query NextUpQuery) (ItemResult, erro
 		return ItemResult{}, err
 	}
 	cacheStmt := usePoolCachedStatement(s.pool)
-	unrestrictedPolicy := access.hasUnrestrictedContentPolicy()
+	unrestrictedPolicy := access.hasShareablePolicySQL()
 	globalAllFolders := access.all && query.SeriesID == "" && query.ParentID == ""
 	var args []any
 	var prefix string

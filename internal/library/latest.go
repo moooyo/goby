@@ -61,7 +61,7 @@ func (s *Store) QueryLatest(ctx context.Context, query Query, group bool, prefer
 			" FROM latest_page page JOIN items i ON i.id = page.id ORDER BY page.page_ord"
 	}
 	cacheStmt := usePoolCachedStatement(s.pool)
-	cacheLatest := cacheStmt && access.hasUnrestrictedContentPolicy() && queryHasCacheableShape(query) &&
+	cacheLatest := cacheStmt && access.hasShareablePolicySQL() && queryHasCacheableShape(query) &&
 		(len(preferences) == 0 || len(preferences[0].ExcludedLibraryIDs) == 0)
 	statement = projectBrowseColumnsSQL(statement, query.Projection, queryCanIncludeMusicEntities(query))
 	rows, err := txQueryCached(ctx, tx, cacheLatest, statement, args...)
