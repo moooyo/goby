@@ -300,7 +300,9 @@ function ActivityPanel({ onUsers }: { onUsers?: () => void }) {
   </Box>;
 }
 
-function parseLogRecord(line: string): { raw: Record<string, unknown> | null; time: string; level: string; source: string; message: string } {
+type ParsedLogRecord = { raw: Record<string, unknown> | null; time: string; level: string; source: string; message: string };
+
+function parseLogRecord(line: string): ParsedLogRecord {
   try {
     const raw: unknown = JSON.parse(line);
     if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
@@ -312,9 +314,8 @@ function parseLogRecord(line: string): { raw: Record<string, unknown> | null; ti
   return { raw: null, time: '', level: '', source: '', message: line };
 }
 
-function LogRecord({ line, index }: { line: string; index: number }) {
+function LogRecord({ line, index, record }: { line: string; index: number; record: ParsedLogRecord }) {
   const { t, locale } = useTranslation();
-  const record = parseLogRecord(line);
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
   const date = record.time ? new Date(record.time) : undefined;
   const timestamp = date && Number.isFinite(date.getTime()) ? date.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : record.time;
@@ -361,8 +362,13 @@ function LogPreview({ file, onClose, onRefreshFiles }: { file: ServerLogFile; on
     document.addEventListener('visibilitychange', resume);
     return () => { window.clearTimeout(timer); document.removeEventListener('visibilitychange', resume); };
   }, [live, loading, failed, startIndex, pageSize, revision, data]);
-  const sources = [...new Set([source, ...(data?.Items ?? []).map((line) => parseLogRecord(line).source)].filter(Boolean))];
-  const visibleLines = (data?.Items ?? []).map((line, index) => ({ line, index: startIndex + index })).filter(({ line }) => (!source || parseLogRecord(line).source === source) && (!search.trim() || line.toLowerCase().includes(search.trim().toLowerCase())));
+  const parsedLines = useMemo(
+    () => (data?.Items ?? []).map((line, index) => ({ line, index: startIndex + index, record: parseLogRecord(line) })),
+    [data?.Items, startIndex],
+  );
+  const sources = [...new Set([source, ...parsedLines.map((item) => item.record.source)].filter(Boolean))];
+  const searchNeedle = search.trim().toLowerCase();
+  const visibleLines = parsedLines.filter(({ line, record }) => (!source || record.source === source) && (!searchNeedle || line.toLowerCase().includes(searchNeedle)));
   function reload() { setStartIndex(0); setRevision((current) => current + 1); }
   return <Paper component="section" aria-labelledby="log-preview-title" aria-busy={loading} variant="outlined" sx={{ mt: 3, overflow: 'hidden' }}>
     <Stack direction="row" sx={{ px: { xs: 2.5, sm: 3 }, py: 2.2, justifyContent: 'space-between', alignItems: 'flex-start', gap: 1 }}><Box sx={{ minWidth: 0 }}><Typography variant="h4" component="h2" ref={heading} tabIndex={-1} id="log-preview-title" sx={{ overflowWrap: 'anywhere', outline: 'none' }}>{file.Name}</Typography><Typography variant="body2" color="text.secondary" sx={{ mt: 0.8 }}>The file can grow while you read. Reload to read its latest content from the beginning.</Typography></Box><IconButton aria-label="Close log preview" onClick={onClose} size="small"><CloseRounded /></IconButton></Stack>
@@ -372,7 +378,7 @@ function LogPreview({ file, onClose, onRefreshFiles }: { file: ServerLogFile; on
     {failed && !missing && <Box sx={{ px: 3, pb: 3 }}><ErrorNotice error={failure?.cause} retry={() => setRevision((current) => current + 1)} /></Box>}
     {data && <>
       <Stack direction="row" sx={{ px: { xs: 2.5, sm: 3 }, py: 1.5, borderTop: 1, borderColor: 'divider', bgcolor: 'background.default', justifyContent: 'space-between', flexWrap: 'wrap', gap: 1 }}><Typography variant="caption" color="text.secondary">{data.Items.length ? `Lines ${data.StartIndex + 1}–${data.NextIndex} of ${data.TotalRecordCount}` : 'No lines at this position'}</Typography><Typography variant="caption" color="text.secondary">Snapshot size: {byteSize(data.SnapshotSize)}</Typography></Stack>
-      {data.Items.length > 0 ? <><div className="system-activity-tools" style={{ paddingTop: 14 }}><TextField className="system-log-search" size="small" label="Search these lines" value={search} onChange={(event) => setSearch(event.target.value)} /><TextField className="system-log-source" select size="small" label="Source in these lines" value={source} onChange={(event) => setSource(event.target.value)}><MenuItem value="">All sources</MenuItem>{sources.map((name) => <MenuItem key={name} value={name}>{name}</MenuItem>)}</TextField><Button variant="outlined" aria-pressed={live} onClick={() => setLive((value) => !value)}>{live ? failed ? 'Live updates paused' : 'Live updates on' : 'Live updates off'}</Button></div><div className="system-log-summary system-log-header" aria-hidden="true"><span>{t('Time')}</span><span>{t('Severity')}</span><span>{t('Source')}</span><span>{t('Message')}</span></div><ul className="system-log-lines" aria-label={t('Log text')}>{visibleLines.map(({ line, index }) => <LogRecord key={`${index}:${line}`} line={line} index={index} />)}</ul>{visibleLines.length === 0 && <div className="system-table-empty">{t('No matching log lines on this page.')}</div>}</> : <Typography variant="body2" color="text.secondary" sx={{ p: 3 }}>{startIndex === 0 ? 'This log file has no readable lines yet. Reload the log to check for new entries.' : 'The file has no lines at this position. Reload the log to read from the beginning.'}</Typography>}
+      {data.Items.length > 0 ? <><div className="system-activity-tools" style={{ paddingTop: 14 }}><TextField className="system-log-search" size="small" label="Search these lines" value={search} onChange={(event) => setSearch(event.target.value)} /><TextField className="system-log-source" select size="small" label="Source in these lines" value={source} onChange={(event) => setSource(event.target.value)}><MenuItem value="">All sources</MenuItem>{sources.map((name) => <MenuItem key={name} value={name}>{name}</MenuItem>)}</TextField><Button variant="outlined" aria-pressed={live} onClick={() => setLive((value) => !value)}>{live ? failed ? 'Live updates paused' : 'Live updates on' : 'Live updates off'}</Button></div><div className="system-log-summary system-log-header" aria-hidden="true"><span>{t('Time')}</span><span>{t('Severity')}</span><span>{t('Source')}</span><span>{t('Message')}</span></div><ul className="system-log-lines" aria-label={t('Log text')}>{visibleLines.map(({ line, index, record }) => <LogRecord key={`${index}:${line}`} line={line} index={index} record={record} />)}</ul>{visibleLines.length === 0 && <div className="system-table-empty">{t('No matching log lines on this page.')}</div>}</> : <Typography variant="body2" color="text.secondary" sx={{ p: 3 }}>{startIndex === 0 ? 'This log file has no readable lines yet. Reload the log to check for new entries.' : 'The file has no lines at this position. Reload the log to read from the beginning.'}</Typography>}
       <Typography variant="caption" color="text.secondary" sx={{ p: 2, display: 'block' }}>Search and source filters apply to these loaded lines. Live updates follow the latest lines every 5 seconds and stop after an error.</Typography>
       <Stack direction="row" sx={{ p: 2, borderTop: 1, borderColor: 'divider', justifyContent: 'flex-end', flexWrap: 'wrap', gap: 1 }}><Button onClick={() => { setLive(false); setStartIndex(Math.max(0, startIndex - pageSize)); }} disabled={startIndex === 0}>Previous lines</Button><Button variant="outlined" onClick={() => { setLive(false); setStartIndex(data.NextIndex); }} disabled={data.NextIndex >= data.TotalRecordCount || data.NextIndex <= startIndex}>Read more</Button></Stack>
     </>}

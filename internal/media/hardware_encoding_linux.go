@@ -82,9 +82,14 @@ func HardwareEncodingIdentity(ctx context.Context, ffmpeg, ffprobe, device strin
 	if len(libraries) == 0 {
 		return "", fmt.Errorf("hardware encoding VAAPI library identity is unavailable")
 	}
+	var prevPath, prevStamp string
 	for _, path := range libraries {
 		if err := ctx.Err(); err != nil {
 			return "", err
+		}
+		if path == prevPath && prevStamp != "" {
+			parts = append(parts, path, prevStamp)
+			continue
 		}
 		info, err := os.Stat(path)
 		if err != nil {
@@ -94,6 +99,7 @@ func HardwareEncodingIdentity(ctx context.Context, ffmpeg, ffprobe, device strin
 		if err != nil {
 			return "", err
 		}
+		prevPath, prevStamp = path, stamp
 		parts = append(parts, path, stamp)
 	}
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(parts, "\x00")))), nil
@@ -136,9 +142,14 @@ func EncodingToolIdentity(ctx context.Context, executable string) (string, error
 	}
 	sort.Strings(paths)
 	parts := []string{resolved, loader}
+	var prevPath, prevStamp string
 	for _, path := range paths {
 		if err := ctx.Err(); err != nil {
 			return "", err
+		}
+		if path == prevPath && prevStamp != "" {
+			parts = append(parts, path, prevStamp)
+			continue
 		}
 		info, err := os.Stat(path)
 		if err != nil {
@@ -148,6 +159,7 @@ func EncodingToolIdentity(ctx context.Context, executable string) (string, error
 		if err != nil {
 			return "", err
 		}
+		prevPath, prevStamp = path, stamp
 		parts = append(parts, path, stamp)
 	}
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(parts, "\x00")))), nil

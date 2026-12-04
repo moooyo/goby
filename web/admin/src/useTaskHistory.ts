@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { adminApi } from './api';
 import type { TaskDefinition, TaskRun } from './api';
 import { isActiveTaskRun } from './TaskRunDialog';
@@ -62,8 +62,16 @@ function preservePartialHistory(result: TaskHistoryResult, previous?: CachedHist
 export function useTaskHistory(owner: string, tasks: TaskDefinition[] | undefined) {
   const [refresh, setRefresh] = useState(0);
   const reload = useCallback(() => setRefresh((value) => value + 1), []);
-  const fingerprint = JSON.stringify(tasks?.map((task) => ({ id: task.Id, lastRun: JSON.stringify([task.LastRun?.Id, task.LastRun?.State, task.LastRun?.FinishedAt]) })).sort((left, right) => left.id.localeCompare(right.id)) ?? null);
-  const versions = useMemo(() => JSON.parse(fingerprint) as TaskVersion[] | null, [fingerprint]);
+  const rawVersions = tasks
+    ? tasks.map((task) => ({ id: task.Id, lastRun: `${task.LastRun?.Id ?? ''}\x00${task.LastRun?.State ?? ''}\x00${task.LastRun?.FinishedAt ?? ''}` }))
+      .sort((left, right) => left.id.localeCompare(right.id))
+    : null;
+  const fingerprint = rawVersions ? rawVersions.map((v) => `${v.id}\x01${v.lastRun}`).join('\x02') : '';
+  const versionsRef = useRef<{ fingerprint: string; versions: TaskVersion[] | null }>({ fingerprint: '\x03', versions: null });
+  if (versionsRef.current.fingerprint !== fingerprint) {
+    versionsRef.current = { fingerprint, versions: rawVersions };
+  }
+  const versions = versionsRef.current.versions;
   const cache = useRef<{ owner: string; entries: Map<string, CachedHistory> }>({ owner, entries: new Map() });
   const round = useRef<Promise<void> | undefined>(undefined);
   const [state, setState] = useState<HistoryState>({ owner, fingerprint, refresh, entries: new Map(), loading: Boolean(tasks?.length) });

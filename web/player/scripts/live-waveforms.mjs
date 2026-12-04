@@ -173,20 +173,20 @@ async function disk(directory = sidecar, format = 'goby-audio-waveforms-v1', ext
   assert.equal(owner.Format, format);
   assert.equal(owner.SourceName, basename(source));
   const manifestPath = resolve(directory, 'manifest.json');
-  const information = await lstat(manifestPath).catch(error => { if (error.code === 'ENOENT') return undefined; throw error; });
+  const information = await lstat(manifestPath, { bigint: true }).catch(error => { if (error.code === 'ENOENT') return undefined; throw error; });
   if (!information) return null;
-  assert(information.isFile() && !information.isSymbolicLink());
-  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+  assert(information.isFile());
+  const manifestBytes = await readFile(manifestPath);
+  const manifest = JSON.parse(manifestBytes.toString('utf8'));
   assert.equal(manifest.SourceName, basename(source));
   assert(new RegExp(`^gen-[a-f0-9]{32}\\.${extension}$`).test(manifest.Generation));
   const file = resolve(directory, manifest.Generation);
   assert.equal(await realpath(file), file);
   const fileInfo = await stat(file, { bigint: true });
-  const manifestInfo = await stat(manifestPath, { bigint: true });
   const sha256 = await digest(file);
   assert.equal(sha256, manifest.SHA256);
   assert.equal(Number(fileInfo.size), extension === 'gawf' ? manifest.Summary.Bytes : manifest.Size);
-  return { generation: manifest.Generation, sha256, size: Number(fileInfo.size), fileMtimeNs: String(fileInfo.mtimeNs), manifestMtimeNs: String(manifestInfo.mtimeNs), manifestSHA256: await digest(manifestPath), manifest };
+  return { generation: manifest.Generation, sha256, size: Number(fileInfo.size), fileMtimeNs: String(fileInfo.mtimeNs), manifestMtimeNs: String(information.mtimeNs), manifestSHA256: createHash('sha256').update(manifestBytes).digest('hex'), manifest };
 }
 async function unchanged(previous) { assert.deepEqual(await disk(), previous, 'A persistent waveform file or manifest changed without explicit regeneration.'); }
 async function binaryLevels(value) {

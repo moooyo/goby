@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"strconv"
 	"strings"
@@ -55,7 +54,7 @@ type mediaDiagnosticRun struct {
 	revision              uint64
 	created, updated      time.Time
 	finished              *time.Time
-	fingerprint           [32]byte
+	tokenIssued           int64
 	actor                 identity.Principal
 	report                *media.DiagnosticReport
 	ctx                   context.Context
@@ -166,23 +165,32 @@ func (m *mediaDiagnosticRuntime) token(actor identity.Principal, now time.Time) 
 	return issued + "." + hex.EncodeToString(mac.Sum(nil)), now.Add(mediaDiagnosticTokenLifetime).UTC()
 }
 
-func (m *mediaDiagnosticRuntime) validToken(actor identity.Principal, token string, now time.Time) bool {
-	parts := strings.Split(token, ".")
-	if len(parts) != 2 || len(parts[0]) > 19 || len(parts[1]) != 64 {
-		return false
-	}
-	issued, err := strconv.ParseInt(parts[0], 10, 64)
-	elapsed := now.Sub(m.born).Nanoseconds()
-	if err != nil || issued < 0 || strconv.FormatInt(issued, 10) != parts[0] || elapsed < issued || elapsed-issued >= mediaDiagnosticTokenLifetime.Nanoseconds() {
+func (m *mediaDiagnosticRuntime) validTokenSignature(actor identity.Principal, token string, issued int64) bool {
+	if issued < 0 {
 		return false
 	}
 	expected, _ := m.token(actor, m.born.Add(time.Duration(issued)))
 	return hmac.Equal([]byte(expected), []byte(token))
 }
 
-func diagnosticRequestFingerprint(actor identity.Principal, request mediaDiagnosticStart) [32]byte {
-	data, _ := json.Marshal([]string{actor.User.ID, actor.SessionID, request.InstanceId, request.RequestId, request.StartToken, request.Mode})
-	return sha256.Sum256(data)
+func (m *mediaDiagnosticRuntime) tokenWithinWindow(issued int64, now time.Time) bool {
+	elapsed := now.Sub(m.born).Nanoseconds()
+	return issued >= 0 && elapsed >= issued && elapsed-issued < mediaDiagnosticTokenLifetime.Nanoseconds()
+}
+
+func (m *mediaDiagnosticRuntime) validToken(actor identity.Principal, token string, now time.Time) (int64, bool) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 2 || len(parts[0]) > 19 || len(parts[1]) != 64 {
+		return 0, false
+	}
+	issued, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil || issued < 0 || strconv.FormatInt(issued, 10) != parts[0] || !m.tokenWithinWindow(issued, now) {
+		return 0, false
+	}
+	if !m.validTokenSignature(actor, token, issued) {
+		return 0, false
+	}
+	return issued, true
 }
 
 func (m *mediaDiagnosticRuntime) purge(now time.Time) {
@@ -218,14 +226,15 @@ func (m *mediaDiagnosticRuntime) start(ctx context.Context, actor identity.Princ
 	if request.InstanceId != m.instance {
 		return nil, false, errMediaDiagnosticInstance
 	}
-	fingerprint := diagnosticRequestFingerprint(actor, request)
 	if existing := m.runs[request.RequestId]; existing != nil {
-		if existing.fingerprint != fingerprint {
+		if existing.actor.User.ID != actor.User.ID || existing.actor.SessionID != actor.SessionID ||
+			existing.mode != request.Mode || !m.validTokenSignature(actor, request.StartToken, existing.tokenIssued) {
 			return nil, false, errMediaDiagnosticConflict
 		}
 		return m.detail(existing), false, nil
 	}
-	if !m.validToken(actor, request.StartToken, now) {
+	issued, ok := m.validToken(actor, request.StartToken, now)
+	if !ok {
 		return nil, false, errMediaDiagnosticExpired
 	}
 	if m.closing || !m.enabled {
@@ -252,7 +261,7 @@ func (m *mediaDiagnosticRuntime) start(ctx context.Context, actor identity.Princ
 		release()
 		return nil, false, err
 	}
-	if !m.validToken(actor, request.StartToken, now) {
+	if !m.tokenWithinWindow(issued, now) {
 		release()
 		return nil, false, errMediaDiagnosticExpired
 	}
@@ -263,7 +272,7 @@ func (m *mediaDiagnosticRuntime) start(ctx context.Context, actor identity.Princ
 	}
 	lifetime, cancel := context.WithTimeout(m.ctx, mediaDiagnosticRunLifetime)
 	run := &mediaDiagnosticRun{id: request.RequestId, mode: request.Mode, state: "queued", revision: 1, created: now, updated: now,
-		fingerprint: fingerprint, actor: actor, ctx: lifetime, cancel: cancel, profile: profile, settingsRevision: revision}
+		tokenIssued: issued, actor: actor, ctx: lifetime, cancel: cancel, profile: profile, settingsRevision: revision}
 	m.runs[run.id], m.active = run, run.id
 	m.order = append(m.order, run.id)
 	m.wg.Add(1)

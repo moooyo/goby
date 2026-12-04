@@ -1,5 +1,5 @@
 import { confirmAction } from './i18n';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, Box, Button, Checkbox, CircularProgress, FormControlLabel, Paper, Skeleton, Stack, TablePagination, TextField, Typography } from './ui';
 import { isAbortError } from './api';
 import { ErrorNotice } from './components';
@@ -42,8 +42,19 @@ export function MediaOperationReview({ operation, reloadKey, onOperation, onChan
   const mounted = useRef(true);
   const onOperationRef = useRef(onOperation);
   onOperationRef.current = onOperation;
-  const dirty = Boolean(saved && JSON.stringify(drafts) !== JSON.stringify(saved.Items.map(draftFor)));
-  const invalid = drafts.some((draft) => Object.values(cueErrors(draft)).some(Boolean));
+  const savedDrafts = useMemo(() => saved ? saved.Items.map(draftFor) : [], [saved]);
+  const changedDrafts = useMemo(() => {
+    if (!saved) return [] as CueDraft[];
+    return drafts.filter((draft, index) => {
+      const baseline = savedDrafts[index];
+      return !baseline || draft.ordinal !== baseline.ordinal || draft.start !== baseline.start || draft.end !== baseline.end
+        || draft.text !== baseline.text || draft.included !== baseline.included;
+    });
+  }, [saved, drafts, savedDrafts]);
+  const editIndexByOrdinal = useMemo(() => new Map(changedDrafts.map((entry, idx) => [entry.ordinal, idx])), [changedDrafts]);
+  const dirty = changedDrafts.length > 0;
+  const draftErrors = useMemo(() => drafts.map(cueErrors), [drafts]);
+  const invalid = draftErrors.some((entry) => Object.values(entry).some(Boolean));
   const stale = Boolean(saved && (saved.Operation.Revision !== operation.Revision || saved.Operation.ResultHash !== operation.ResultHash));
   const disabled = loading || busy || review || stale || !operation.CanReview;
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
@@ -64,7 +75,7 @@ export function MediaOperationReview({ operation, reloadKey, onOperation, onChan
   function change(ordinal: number, patch: Partial<CueDraft>) { setDrafts((current) => current.map((draft) => draft.ordinal === ordinal ? { ...draft, ...patch } : draft)); setError(null); setNotice(''); }
   async function save() {
     if (inFlight.current || !saved || disabled || !dirty || invalid) return;
-    const edits: MediaOperationCueEdit[] = drafts.filter((draft, index) => JSON.stringify(draft) !== JSON.stringify(draftFor(saved.Items[index]))).map((draft) => ({ Ordinal: draft.ordinal, StartTicks: mediaSecondsToTicks(draft.start)!, EndTicks: mediaSecondsToTicks(draft.end)!, Text: draft.text, Included: draft.included }));
+    const edits: MediaOperationCueEdit[] = changedDrafts.map((draft) => ({ Ordinal: draft.ordinal, StartTicks: mediaSecondsToTicks(draft.start)!, EndTicks: mediaSecondsToTicks(draft.end)!, Text: draft.text, Included: draft.included }));
     inFlight.current = true; setBusy(true); setError(null); setNotice('');
     try {
       const result = await mediaOperationsApi.saveReview(operation.Id, saved.Operation.Revision, edits);
@@ -87,8 +98,8 @@ export function MediaOperationReview({ operation, reloadKey, onOperation, onChan
     {saved && saved.Items.length === 0 && <Alert severity="info">No recognized cues are available for this operation.</Alert>}
     {saved?.Items.map((cue, index) => {
       const draft = drafts[index]; if (!draft) return null;
-      const errors = cueErrors(draft);
-      const editIndex = drafts.filter((entry, draftIndex) => JSON.stringify(entry) !== JSON.stringify(draftFor(saved.Items[draftIndex]))).findIndex((entry) => entry.ordinal === cue.Ordinal);
+      const errors = draftErrors[index] ?? cueErrors(draft);
+      const editIndex = editIndexByOrdinal.get(cue.Ordinal) ?? -1;
       const serverTextError = editIndex >= 0 ? fieldError(error, `Edits[${editIndex}].Text`) : undefined;
       return <Paper key={`${operation.Id}:${cue.Ordinal}:${reloadRevision}:${reloadKey}`} variant="outlined" component="section" aria-label={`Cue ${cue.Ordinal + 1}`} sx={{ p: { xs: 2, sm: 2.5 } }}><Stack spacing={2}>
         <Stack direction="row" sx={{ justifyContent: 'space-between', gap: 1, flexWrap: 'wrap' }}><Typography component="h4" variant="h4">Cue {cue.Ordinal + 1}</Typography><Typography variant="body2" color="text.secondary">{cue.Confidence === null ? 'Confidence unavailable' : `Confidence: ${cue.Confidence.toFixed(1)}%`}{cue.IsForced ? ' · Forced' : ''}{cue.IsHearingImpaired ? ' · Hearing impaired' : ''}</Typography></Stack>

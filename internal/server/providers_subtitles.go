@@ -142,7 +142,7 @@ func (s *Server) embyProviderSubtitleSearch(w http.ResponseWriter, r *http.Reque
 		s.providerError(w, r, err)
 		return
 	}
-	_, currentTag, err := s.library.SubtitleProviderTarget(ctx, actor, r.PathValue("Id"), sourceID)
+	currentTag, err := s.library.SubtitleProviderSourceTag(ctx, actor, r.PathValue("Id"), sourceID)
 	if err != nil {
 		s.providerError(w, r, err)
 		return
@@ -183,7 +183,7 @@ func (s *Server) embyProviderSubtitleDownload(w http.ResponseWriter, r *http.Req
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
 	defer cancel()
-	_, tag, err := s.library.SubtitleProviderTarget(ctx, actor, claims.ItemID, sourceID)
+	tag, err := s.library.SubtitleProviderSourceTag(ctx, actor, claims.ItemID, sourceID)
 	if err != nil {
 		s.providerError(w, r, err)
 		return

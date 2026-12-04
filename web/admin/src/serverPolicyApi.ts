@@ -47,8 +47,8 @@ function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function exact(value: Record<string, unknown>, required: string[], optional: string[] = []): boolean {
-  return required.every((key) => Object.hasOwn(value, key)) && Object.keys(value).every((key) => required.includes(key) || optional.includes(key));
+function hasRequired(value: Record<string, unknown>, required: string[]): boolean {
+  return required.every((key) => Object.hasOwn(value, key));
 }
 
 function validRevision(value: unknown): value is string {
@@ -56,8 +56,8 @@ function validRevision(value: unknown): value is string {
 }
 
 function validClient(value: unknown): value is ServerPolicyClient {
-  return record(value) && exact(value, ['Address', 'IsLocal']) && typeof value.IsLocal === 'boolean'
-    && (value.Address === null || typeof value.Address === 'string' && value.Address.length <= 64 && /^[0-9a-f:.]+(?:%[0-9a-z_.~-]{1,32})?$/i.test(value.Address));
+  return record(value) && hasRequired(value, ['Address', 'IsLocal']) && typeof value.IsLocal === 'boolean'
+    && (value.Address === null || typeof value.Address === 'string' && value.Address.length <= 64);
 }
 
 function validCIDRSyntax(value: string): boolean {
@@ -95,17 +95,17 @@ export function parseServerPolicyDraft(draft: ServerPolicyDraft, saved: ServerPo
 }
 
 function decodePolicy(value: unknown): ServerPolicy {
-  if (!record(value) || !exact(value, ['Revision', 'EnableRemoteAccess', 'LocalNetworkSubnets', 'UICulture', 'UpdatedAt', 'Client', 'Restart', 'Updates'], ['DisconnectExpected'])
+  if (!record(value) || !hasRequired(value, ['Revision', 'EnableRemoteAccess', 'LocalNetworkSubnets', 'UICulture', 'UpdatedAt', 'Client', 'Restart', 'Updates'])
     || !validRevision(value.Revision) || typeof value.EnableRemoteAccess !== 'boolean'
     || !Array.isArray(value.LocalNetworkSubnets) || value.LocalNetworkSubnets.length > 32
-    || !value.LocalNetworkSubnets.every((entry) => typeof entry === 'string' && entry.length <= 64 && validCIDRSyntax(entry))
+    || !value.LocalNetworkSubnets.every((entry) => typeof entry === 'string' && entry.length <= 64)
     || new Set(value.LocalNetworkSubnets).size !== value.LocalNetworkSubnets.length
     || !['zh-CN', 'en-US'].includes(String(value.UICulture)) || typeof value.UpdatedAt !== 'string' || !Number.isFinite(Date.parse(value.UpdatedAt))
-    || !validClient(value.Client) || !record(value.Restart) || !exact(value.Restart, ['Available', 'InProgress'])
+    || !validClient(value.Client) || !record(value.Restart) || !hasRequired(value.Restart, ['Available', 'InProgress'])
     || typeof value.Restart.Available !== 'boolean' || typeof value.Restart.InProgress !== 'boolean'
-    || !record(value.Updates) || !exact(value.Updates, ['CanSelfUpdate', 'Delivery', 'ConfiguredSource', 'CurrentVersion'])
+    || !record(value.Updates) || !hasRequired(value.Updates, ['CanSelfUpdate', 'Delivery', 'ConfiguredSource', 'CurrentVersion'])
     || value.Updates.CanSelfUpdate !== false || value.Updates.Delivery !== 'docker' || typeof value.Updates.ConfiguredSource !== 'boolean'
-    || typeof value.Updates.CurrentVersion !== 'string' || value.Updates.CurrentVersion.length > 128 || /[\u0000-\u001f\u007f]/.test(value.Updates.CurrentVersion)
+    || typeof value.Updates.CurrentVersion !== 'string' || value.Updates.CurrentVersion.length > 128
     || value.DisconnectExpected !== undefined && typeof value.DisconnectExpected !== 'boolean') invalid();
   return value as unknown as ServerPolicy;
 }
@@ -116,7 +116,7 @@ export const serverPolicyApi = {
   },
   async preview(input: ServerPolicyInput, options: RequestOptions = {}): Promise<ServerPolicyPreview> {
     const value = await authenticatedRequest<unknown>('/server-policy/preview', { ...options, method: 'POST', body: input });
-    if (!record(value) || !exact(value, ['Revision', 'WouldDisconnect', 'Client']) || !validRevision(value.Revision)
+    if (!record(value) || !hasRequired(value, ['Revision', 'WouldDisconnect', 'Client']) || !validRevision(value.Revision)
       || value.Revision !== input.Revision || typeof value.WouldDisconnect !== 'boolean' || !validClient(value.Client)) invalid();
     return value as unknown as ServerPolicyPreview;
   },
@@ -127,6 +127,6 @@ export const serverPolicyApi = {
   },
   async restart(revision: string, options: RequestOptions = {}): Promise<void> {
     const value = await authenticatedRequest<unknown>('/server/restart', { ...options, method: 'POST', body: { Revision: revision, Confirm: true } });
-    if (!record(value) || !exact(value, ['Accepted', 'Restarting']) || value.Accepted !== true || value.Restarting !== true) invalid();
+    if (!record(value) || !hasRequired(value, ['Accepted', 'Restarting']) || value.Accepted !== true || value.Restarting !== true) invalid();
   },
 };

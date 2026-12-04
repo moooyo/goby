@@ -168,6 +168,10 @@ func (c *ExecutableCapability) borrowExecutable(owner *Domain, approval Approved
 }
 
 func checkCapabilityExecutable(tool ownedExecutable) error {
+	return checkCapabilityExecutableWithHash(tool, true)
+}
+
+func checkCapabilityExecutableWithHash(tool ownedExecutable, verifyHash bool) error {
 	c := tool.capability
 	if c == nil {
 		return ErrUnsafe
@@ -175,9 +179,15 @@ func checkCapabilityExecutable(tool ownedExecutable) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if tool.borrowOwner == nil || tool.borrowSlot < 0 || tool.borrowSlot >= len(c.borrows) || c.borrows[tool.borrowSlot] != tool.borrowOwner ||
-		c.approval != tool.approval || checkExecutableCapability(c) != nil {
+		c.approval != tool.approval {
 		return ErrUnsafe
 	}
-	// checkExecutableCapability just verified the immutable inode's SHA-256 on c.file.
+	if verifyHash {
+		if checkExecutableCapability(c) != nil {
+			return ErrUnsafe
+		}
+	} else if c.file == nil {
+		return ErrUnsafe
+	}
 	return checkExecutableCapabilityFileMode(tool.file, tool.approval, c.identity, false)
 }

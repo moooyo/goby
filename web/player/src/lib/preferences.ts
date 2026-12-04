@@ -30,11 +30,14 @@ function read<T>(suffix: string, fallback: T): T {
   try { return JSON.parse(localStorage.getItem(cacheKey) || 'null') as T ?? memory.get(cacheKey) as T ?? fallback; }
   catch { return memory.get(cacheKey) as T ?? fallback; }
 }
-function write(suffix: string, value: unknown): void {
-  memory.set(key(suffix), value);
-  revisions.set(key(suffix), (revisions.get(key(suffix)) || 0) + 1);
-  try { localStorage.setItem(key(suffix), JSON.stringify(value)); } catch { /* Preferences still work for this session. */ }
+function write(suffix: string, value: unknown, serialized?: string): string {
+  const cacheKey = key(suffix);
+  const encoded = serialized ?? JSON.stringify(value);
+  memory.set(cacheKey, value);
+  revisions.set(cacheKey, (revisions.get(cacheKey) || 0) + 1);
+  try { localStorage.setItem(cacheKey, encoded); } catch { /* Preferences still work for this session. */ }
   if (typeof window !== 'undefined') window.dispatchEvent(new Event('goby:preferences'));
+  return encoded;
 }
 
 function validItem(value: unknown): ItemPreferences {
@@ -69,13 +72,18 @@ function validPreferences(value: unknown): PlayerPreferences {
 
 export function getPreferences(): PlayerPreferences { return validPreferences(read('global', DEFAULT_PREFERENCES)); }
 
-export function applyUserConfiguration(config: UserConfiguration): PlayerPreferences {
-  const result = getPreferences();
+function mergeUserConfiguration(base: PlayerPreferences, config: UserConfiguration): PlayerPreferences {
+  const result = { ...base, backgroundSources: [...base.backgroundSources] };
   if (config.AudioLanguagePreference !== undefined) result.audioLanguage = config.AudioLanguagePreference;
   if (config.SubtitleLanguagePreference !== undefined) result.subtitleLanguage = config.SubtitleLanguagePreference;
   if (config.SubtitleMode !== undefined) result.subtitleMode = config.SubtitleMode;
   if (config.EnableNextEpisodeAutoPlay !== undefined) result.autoNext = config.EnableNextEpisodeAutoPlay;
   if (config.IntroSkipMode !== undefined) result.autoSkip = config.IntroSkipMode === 'AutoSkip';
+  return result;
+}
+
+export function applyUserConfiguration(config: UserConfiguration): PlayerPreferences {
+  const result = mergeUserConfiguration(getPreferences(), config);
   write('global', result);
   return result;
 }
@@ -86,16 +94,19 @@ export async function loadPreferences(): Promise<PlayerPreferences> {
   const requestedRevision = revisions.get(key('global')) || 0;
   const [custom, config] = await Promise.all([persistence.read('goby-player'), persistence.readConfiguration()]);
   if (requestedScope !== scope || (revisions.get(key('global')) || 0) !== requestedRevision) return getPreferences();
+  let base: PlayerPreferences | undefined;
   if (custom.preferences) {
-    try { write('global', validPreferences(JSON.parse(custom.preferences))); } catch { /* Ignore malformed client preferences. */ }
+    try { base = validPreferences(JSON.parse(custom.preferences)); } catch { /* Ignore malformed client preferences. */ }
   }
-  return applyUserConfiguration(config);
+  const result = mergeUserConfiguration(base ?? getPreferences(), config);
+  write('global', result);
+  return result;
 }
 
 export async function setPreferences(patch: Partial<PlayerPreferences>): Promise<PlayerPreferences> {
   const requestedScope = scope;
   const result = validPreferences({ ...getPreferences(), ...patch });
-  write('global', result);
+  const encoded = write('global', result);
   if (persistence) {
     const configuration: Partial<UserConfiguration> = {};
     if (patch.audioLanguage !== undefined) { configuration.AudioLanguagePreference = result.audioLanguage; configuration.PlayDefaultAudioTrack = !result.audioLanguage; }
@@ -103,7 +114,7 @@ export async function setPreferences(patch: Partial<PlayerPreferences>): Promise
     if (patch.subtitleMode !== undefined) configuration.SubtitleMode = result.subtitleMode;
     if (patch.autoNext !== undefined) configuration.EnableNextEpisodeAutoPlay = result.autoNext;
     if (patch.autoSkip !== undefined) configuration.IntroSkipMode = result.autoSkip ? 'AutoSkip' : 'ShowButton';
-    await persistence.write('goby-player', { preferences: JSON.stringify(result) });
+    await persistence.write('goby-player', { preferences: encoded });
     if (requestedScope !== scope) throw new Error('The active account changed before its preferences could be synchronized.');
     if (Object.keys(configuration).length) await persistence.writeConfiguration(configuration);
   }
@@ -123,7 +134,11 @@ export function loadItemPreferences(id: string): Promise<ItemPreferences> {
     const values = await persistence.read(`goby-player-item-${id}`);
     if (requestedScope !== scope || (revisions.get(key(`item.${id}`)) || 0) !== requestedRevision) return getItemPreferences(id);
     if (values.selection) {
-      try { write(`item.${id}`, validItem(JSON.parse(values.selection))); } catch { /* Ignore malformed client preferences. */ }
+      try {
+        const parsed = validItem(JSON.parse(values.selection));
+        write(`item.${id}`, parsed);
+        return parsed;
+      } catch { /* Ignore malformed client preferences. */ }
     }
     return getItemPreferences(id);
   })();
@@ -134,9 +149,9 @@ export function loadItemPreferences(id: string): Promise<ItemPreferences> {
 
 export async function setItemPreferences(id: string, patch: Partial<ItemPreferences>): Promise<ItemPreferences> {
   const result = validItem({ ...getItemPreferences(id), ...patch });
-  write(`item.${id}`, result);
+  const encoded = write(`item.${id}`, result);
   loadedItems.set(`${scope}:${id}`, Promise.resolve(result));
-  if (persistence) await persistence.write(`goby-player-item-${id}`, { selection: JSON.stringify(result) });
+  if (persistence) await persistence.write(`goby-player-item-${id}`, { selection: encoded });
   return result;
 }
 

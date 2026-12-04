@@ -204,9 +204,8 @@ export class GobyApi {
   setFavorite(id: string, value: boolean): Promise<UserData> { return this.request(`/emby/Users/${encodeURIComponent(this.userId())}/FavoriteItems/${encodeURIComponent(id)}`, { method: value ? 'POST' : 'DELETE' }); }
   setPlayed(id: string, value: boolean): Promise<UserData> { return this.request(`/emby/Users/${encodeURIComponent(this.userId())}/PlayedItems/${encodeURIComponent(id)}`, { method: value ? 'POST' : 'DELETE' }); }
   getPreferences(): Promise<UserConfiguration> { return this.request(`/emby/Users/${encodeURIComponent(this.userId())}/Configuration`); }
-  async savePreferences(patch: Partial<UserConfiguration>): Promise<UserConfiguration> {
+  async savePreferences(patch: Partial<UserConfiguration>): Promise<void> {
     await this.request(`/emby/Users/${encodeURIComponent(this.userId())}/Configuration/Partial`, { method: 'POST', body: patch });
-    return this.getPreferences();
   }
   displayPreferences(id = 'goby-player'): Promise<DisplayPreferences> { return this.request(`/emby/DisplayPreferences/${encodeURIComponent(id)}`, { query: { UserId: this.userId(), Client: CLIENT } }); }
   saveDisplayPreferences(id: string, values: Record<string, string>): Promise<void> {

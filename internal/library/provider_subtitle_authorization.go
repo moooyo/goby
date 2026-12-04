@@ -167,6 +167,40 @@ func (s *Store) SubtitleProviderTarget(ctx context.Context, actor identity.Princ
 	return query, tag, nil
 }
 
+// SubtitleProviderSourceTag verifies authorization and returns only the exact
+// indexed media snapshot tag without loading item metadata or parent series.
+func (s *Store) SubtitleProviderSourceTag(ctx context.Context, actor identity.Principal, itemID, sourceID string) (string, error) {
+	if ctx == nil || !metadataIdentifier(itemID) {
+		return "", ErrInvalidInput
+	}
+	if sourceID != media.SourceID(itemID) {
+		return "", ErrNotFound
+	}
+	if s == nil || s.pool == nil {
+		return "", ErrUnavailable
+	}
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return "", fmt.Errorf("begin subtitle provider target read: %w", err)
+	}
+	defer rollback(tx)
+	if err := checkSubtitleProviderActor(ctx, tx, &actor, itemID, false); err != nil {
+		return "", err
+	}
+	snapshot, err := queryProviderSubtitleSnapshot(ctx, tx, itemID, false)
+	if err != nil {
+		return "", err
+	}
+	tag := mediaSnapshotTag(snapshot.primary)
+	if err := checkSubtitleProviderActor(ctx, tx, &actor, itemID, false); err != nil {
+		return "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", fmt.Errorf("complete subtitle provider target read: %w", err)
+	}
+	return tag, nil
+}
+
 // DownloadedSubtitleIndex resolves the newest active index for a provider
 // identity within the same authorized, root-matched media snapshot.
 func (s *Store) DownloadedSubtitleIndex(ctx context.Context, actor identity.Principal, itemID, remoteID string) (int, error) {

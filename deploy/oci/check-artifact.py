@@ -88,7 +88,8 @@ def read_input(root, name, maximum, retain_content):
         require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
                 and 0 < info.st_size <= maximum, "input_file_invalid")
         before = file_identity(info)
-        assert_input(root, name, descriptor, before)
+        named = os.stat(name, dir_fd=root, follow_symlinks=False)
+        require(file_identity(named) == before, "input_identity_changed")
         digest = hashlib.sha256()
         chunks = []
         header = bytearray()

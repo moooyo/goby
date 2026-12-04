@@ -8,6 +8,7 @@ It never starts Goby, publishes images, or marks runtime acceptance complete.
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
@@ -39,7 +40,9 @@ def record(path):
 
 
 def write_json(path, value):
-    path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    raw = (json.dumps(value, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    path.write_bytes(raw)
+    return {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
 
 
 def copy_file(source, destination):
@@ -56,12 +59,17 @@ def copy_file(source, destination):
     return {"bytes": size, "sha256": digest.hexdigest()}
 
 
-def copy_tree(source, destination):
+def copy_tree(source, destination, records=None, root=None, source_records=None):
     need(source.is_dir() and not source.is_symlink(), f"Missing input directory: {source}")
     for entry in sorted(source.rglob("*")):
         need(not entry.is_symlink(), f"Symbolic link in build inputs: {entry}")
         if entry.is_file():
-            copy_file(entry, destination / entry.relative_to(source))
+            dst = destination / entry.relative_to(source)
+            rec = copy_file(entry, dst)
+            if records is not None and root is not None:
+                records[dst.relative_to(root).as_posix()] = rec
+            if source_records is not None:
+                source_records[entry.relative_to(ROOT).as_posix()] = rec
 
 
 def run(command, log):
@@ -71,30 +79,62 @@ def run(command, log):
     need(result.returncode == 0, f"Command exited {result.returncode}; inspect {log}")
 
 
+class _HashingReader:
+    def __init__(self, stream):
+        self._stream = stream
+        self._digest = hashlib.sha256()
+        self.size = 0
+
+    def read(self, count=-1):
+        data = self._stream.read(count)
+        if data:
+            self._digest.update(data)
+            self.size += len(data)
+        return data
+
+    def drain(self):
+        while self.read(1024 * 1024):
+            pass
+
+    def record(self):
+        return {"bytes": self.size, "sha256": self._digest.hexdigest()}
+
+
+def _stat_identity(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode)
+
+
 def source_archive(archive, receipt_path, revision):
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
     need(receipt.get("kind") == "goby-source-archive" and receipt.get("version") == 1
          and receipt.get("revision") == revision, "Source receipt revision or kind mismatch.")
-    before = record(archive)
-    need(receipt.get("archive") == {"name": archive.name, **before}, "Source archive binding mismatch.")
     files = {}
-    with tarfile.open(archive, "r:") as stream:
-        for entry in stream:
-            path = PurePosixPath(entry.name)
-            need(not path.is_absolute() and ".." not in path.parts
-                 and str(path) == entry.name.rstrip("/"), "Noncanonical source archive path.")
-            if entry.isdir():
-                continue
-            need(entry.isfile() and entry.name not in files, "Source archive requires unique regular files.")
-            digest = hashlib.sha256()
-            size = 0
-            with stream.extractfile(entry) as content:
-                for block in iter(lambda: content.read(1024 * 1024), b""):
-                    digest.update(block)
-                    size += len(block)
-            files[entry.name] = {"bytes": size, "sha256": digest.hexdigest()}
-        need(stream.pax_headers.get("comment") == revision, "Git archive commit marker mismatch.")
-    need(record(archive) == before, "Source archive changed while reading.")
+    with archive.open("rb") as raw:
+        before = _stat_identity(os.fstat(raw.fileno()))
+        reader = _HashingReader(raw)
+        with tarfile.open(fileobj=reader, mode="r|") as stream:
+            for entry in stream:
+                path = PurePosixPath(entry.name)
+                need(not path.is_absolute() and ".." not in path.parts
+                     and str(path) == entry.name.rstrip("/"), "Noncanonical source archive path.")
+                if entry.isdir():
+                    continue
+                need(entry.isfile() and entry.name not in files, "Source archive requires unique regular files.")
+                digest = hashlib.sha256()
+                size = 0
+                content = stream.extractfile(entry)
+                need(content is not None, "Source archive requires readable regular files.")
+                with content:
+                    for block in iter(lambda: content.read(1024 * 1024), b""):
+                        digest.update(block)
+                        size += len(block)
+                files[entry.name] = {"bytes": size, "sha256": digest.hexdigest()}
+            need(stream.pax_headers.get("comment") == revision, "Git archive commit marker mismatch.")
+        reader.drain()
+        after_fd = _stat_identity(os.fstat(raw.fileno()))
+        after_path = _stat_identity(archive.stat())
+    need(after_fd == before and after_path == before, "Source archive changed while reading.")
+    need(receipt.get("archive") == {"name": archive.name, **reader.record()}, "Source archive binding mismatch.")
     return receipt, files
 
 
@@ -213,13 +253,8 @@ def main():
     for path in (release, RECIPE, ROOT / "scripts", ROOT / "third_party" / "licenses", archive, source_receipt):
         need(not output.is_relative_to(path) and not path.is_relative_to(output), "Output and inputs must not overlap.")
     source, archive_files = source_archive(archive, source_receipt, args.revision)
-    manifest = json.loads((release / "manifest.json").read_text(encoding="utf-8"))
-    bind_manifest_source(manifest, archive_files)
-    inputs = [RECIPE / name for name in ("Dockerfile.application", "configure-application.sh", "check-artifact.py")]
-    inputs.extend([Path(__file__).resolve(), ROOT / "THIRD_PARTY_NOTICES.md",
-                   ROOT / "docs/development/third-party-notices-inventory.json"])
-    inputs.extend(path for path in (ROOT / "third_party/licenses").rglob("*") if path.is_file())
-    bind_repository_inputs(inputs, archive_files)
+    self_path = Path(__file__).resolve()
+    bind_repository_inputs([self_path], archive_files)
     base = inspect_image(args.base_image)
     paths = tool_paths(base, args.profile)
     if not args.install_analysis_ffmpeg:
@@ -231,31 +266,48 @@ def main():
     output.mkdir(mode=0o700)
     context = output / "context"
     context.mkdir()
+    context_records = {}
+    repo_records = {}
     for name in ("Dockerfile.application", "configure-application.sh", "check-artifact.py"):
-        copy_file(RECIPE / name, context / name)
+        src = RECIPE / name
+        rec = copy_file(src, context / name)
+        context_records[name] = rec
+        repo_records[src.relative_to(ROOT).as_posix()] = rec
     binary = copy_file(release / "goby", context / "goby")
+    context_records["goby"] = binary
     manifest_record = copy_file(release / "manifest.json", context / "manifest.json")
+    context_records["manifest.json"] = manifest_record
+    manifest = json.loads((context / "manifest.json").read_text(encoding="utf-8"))
+    bind_manifest_source(manifest, archive_files)
+    notices = context / "application-notices"
+    for rel_src, dst_rel in (("THIRD_PARTY_NOTICES.md", "application-notices/THIRD_PARTY_NOTICES.md"),
+                             ("docs/development/third-party-notices-inventory.json",
+                              "application-notices/third-party-notices-inventory.json")):
+        rec = copy_file(ROOT / rel_src, context / dst_rel)
+        context_records[dst_rel] = rec
+        repo_records[rel_src] = rec
+    copy_tree(ROOT / "third_party/licenses", notices / "third_party/licenses",
+              records=context_records, root=context, source_records=repo_records)
+    for name, rec in repo_records.items():
+        need(rec == archive_files.get(name), f"Recipe or notice differs from source archive: {name}")
     run([sys.executable, str(context / "check-artifact.py"), str(context), binary["sha256"], manifest_record["sha256"]],
         output / "artifact-check.log")
-    notices = context / "application-notices"
-    copy_file(ROOT / "THIRD_PARTY_NOTICES.md", notices / "THIRD_PARTY_NOTICES.md")
-    copy_file(ROOT / "docs/development/third-party-notices-inventory.json", notices / "docs/development/third-party-notices-inventory.json")
-    copy_tree(ROOT / "third_party/licenses", notices / "third_party/licenses")
-    write_json(context / "application-source.json", {"kind": "goby-application-source", "version": 1,
+    context_records["oci-artifact-binding.json"] = record(context / "oci-artifact-binding.json")
+    context_records["application-source.json"] = write_json(context / "application-source.json", {"kind": "goby-application-source", "version": 1,
                "revision": args.revision, "sourceArchive": source["archive"], "baseImageId": args.base_image,
                "inheritedTools": inherited, "analysisFFmpeg": {"path": "/usr/bin/ffmpeg", "sha256": ANALYSIS_SHA256,
                "packageVersion": "7:7.1.5-0+deb13u1", "snapshot": "20260915T000000Z"}})
     pins = {name: value["sha256"] for name, value in inherited.items()}
     pins.update({"/usr/local/bin/goby": binary["sha256"], "/usr/bin/ffmpeg": ANALYSIS_SHA256})
-    (context / "expected-runtime-executables.sha256").write_text(
-        "".join(f"{digest}  {name}\n" for name, digest in sorted(pins.items())), encoding="utf-8")
+    pins_raw = "".join(f"{digest}  {name}\n" for name, digest in sorted(pins.items())).encode("utf-8")
+    (context / "expected-runtime-executables.sha256").write_bytes(pins_raw)
+    context_records["expected-runtime-executables.sha256"] = {"bytes": len(pins_raw), "sha256": hashlib.sha256(pins_raw).hexdigest()}
     receipt = {"kind": "goby-oci-application-build", "version": 1, "status": "prepared",
                "applicationRevision": args.revision, "sourceArchive": source["archive"],
                "profile": args.profile, "baseImageId": args.base_image, "imageReference": args.image,
                "applicationBinary": binary, "applicationManifest": manifest_record, "inheritedTools": inherited,
                "installAnalysisFFmpeg": args.install_analysis_ffmpeg, "runtimeAccepted": False, "registryPublished": False,
-               "contextFiles": [{"name": path.relative_to(context).as_posix(), **record(path)}
-                                for path in sorted(context.rglob("*")) if path.is_file()]}
+               "contextFiles": [{"name": name, **context_records[name]} for name in sorted(context_records)]}
     receipt_path = output / "build-receipt.json"
     write_json(receipt_path, receipt)
     if args.prepare_only:

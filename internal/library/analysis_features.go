@@ -358,9 +358,10 @@ func (s *Store) GetAnalysisFeatures(ctx context.Context, childID, itemID string,
 			return nil
 		}
 		var err error
-		result, found, err = loadAnalysisFeatureCache(tx, source, work.ConfigurationFingerprint)
+		var key string
+		result, key, found, err = loadAnalysisFeatureCacheWithKey(tx, source, work.ConfigurationFingerprint)
 		if err == nil && found && !analysisFeaturesMatchWork(result, source, work) {
-			_, err = tx.Exec(`DELETE FROM analysis_feature_cache WHERE cache_key=$1`, analysisFeatureCacheKey(source, work.ConfigurationFingerprint))
+			_, err = tx.Exec(`DELETE FROM analysis_feature_cache WHERE cache_key=$1`, key)
 			result, found = AnalysisFeatures{}, false
 		}
 		return err
@@ -372,6 +373,11 @@ func (s *Store) GetAnalysisFeatures(ctx context.Context, childID, itemID string,
 }
 
 func loadAnalysisFeatureCache(tx OwnedTx, source AnalysisSource, profileFingerprint string) (AnalysisFeatures, bool, error) {
+	value, _, found, err := loadAnalysisFeatureCacheWithKey(tx, source, profileFingerprint)
+	return value, found, err
+}
+
+func loadAnalysisFeatureCacheWithKey(tx OwnedTx, source AnalysisSource, profileFingerprint string) (AnalysisFeatures, string, bool, error) {
 	key := analysisFeatureCacheKey(source, profileFingerprint)
 	var itemID, revision, storedProfile, content, algorithm string
 	var payload []byte
@@ -383,24 +389,29 @@ func loadAnalysisFeatureCache(tx OwnedTx, source AnalysisSource, profileFingerpr
 		FROM analysis_feature_cache WHERE cache_key=$1`, key, analysisFeaturesMaxPayloadBytes).
 		Scan(&itemID, &revision, &storedProfile, &content, &algorithm, &payload, &size, &duration)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return AnalysisFeatures{}, false, nil
+		return AnalysisFeatures{}, key, false, nil
 	}
 	if err != nil {
-		return AnalysisFeatures{}, false, err
+		return AnalysisFeatures{}, key, false, err
 	}
-	value, decodeErr := DecodeAnalysisFeatures(payload, duration)
-	if decodeErr != nil || itemID != source.ItemID || revision != source.SourceRevision || storedProfile != profileFingerprint ||
-		size != int64(len(payload)) || duration != source.DurationTicks ||
-		value.ContentSHA256 != content || value.AlgorithmProfile != algorithm {
+	var value AnalysisFeatures
+	mismatch := itemID != source.ItemID || revision != source.SourceRevision || storedProfile != profileFingerprint ||
+		size != int64(len(payload)) || duration != source.DurationTicks
+	if !mismatch {
+		var decodeErr error
+		value, decodeErr = DecodeAnalysisFeatures(payload, duration)
+		mismatch = decodeErr != nil || value.ContentSHA256 != content || value.AlgorithmProfile != algorithm
+	}
+	if mismatch {
 		if _, err := tx.Exec(`DELETE FROM analysis_feature_cache WHERE cache_key=$1`, key); err != nil {
-			return AnalysisFeatures{}, false, err
+			return AnalysisFeatures{}, key, false, err
 		}
-		return AnalysisFeatures{}, false, nil
+		return AnalysisFeatures{}, key, false, nil
 	}
 	if _, err := tx.Exec(`UPDATE analysis_feature_cache SET last_used_at=clock_timestamp() WHERE cache_key=$1`, key); err != nil {
-		return AnalysisFeatures{}, false, err
+		return AnalysisFeatures{}, key, false, err
 	}
-	return value, true, nil
+	return value, key, true, nil
 }
 
 // PutAnalysisFeatures preserves whole-content identity supplied by the bounded

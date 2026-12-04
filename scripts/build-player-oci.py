@@ -165,7 +165,23 @@ def run(command, log):
 
 
 def save_json(path, value):
-    path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    raw = (json.dumps(value, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    path.write_bytes(raw)
+    return {"bytes": len(raw), "sha256": sha256(raw)}
+
+
+def check_context_layout(root, expected_inputs):
+    need(root.is_dir() and root.resolve(strict=True) == root, f"Expected an unlinked directory: {root}")
+    found = []
+    for path in sorted(root.rglob("*"), key=lambda item: item.relative_to(root).as_posix()):
+        need(not path.is_symlink(), f"Linked directory member is unsupported: {path}")
+        if path.is_dir():
+            continue
+        info = path.lstat()
+        need(stat.S_ISREG(info.st_mode), f"Expected a regular context file: {path}")
+        found.append((path.relative_to(root).as_posix(), info.st_size))
+    need(found == [(entry["name"], entry["bytes"]) for entry in expected_inputs],
+         "Player sources changed while freezing the build context.")
 
 
 def image_readback(image_id, output, expected_nginx, expected_lock):
@@ -236,7 +252,7 @@ def main():
     for entry in inputs:
         expected = {"bytes": entry["bytes"], "sha256": entry["sha256"]}
         copy_file(source / entry["name"], context / entry["name"], args.source_date_epoch, expected=expected)
-    need(inventory(context) == inputs, "Player sources changed while freezing the build context.")
+    check_context_layout(context, inputs)
     for directory in sorted(context.rglob("*"), reverse=True):
         if directory.is_dir():
             os.utime(directory, (args.source_date_epoch, args.source_date_epoch))
@@ -276,19 +292,19 @@ def main():
         lock = next({key: item[key] for key in ("bytes", "sha256")} for item in inputs if item["name"] == "package-lock.json")
         nginx_record = next({key: item[key] for key in ("bytes", "sha256")} for item in inputs if item["name"] == "nginx.conf")
         readback = image_readback(image_id, output, nginx_record, lock)
-        save_json(output / "player-bundle-manifest.json", {"kind": "goby-player-bundle", "version": 1, **readback})
+        bundle_record = {"name": "player-bundle-manifest.json",
+            **save_json(output / "player-bundle-manifest.json", {"kind": "goby-player-bundle", "version": 1, **readback})}
         archive = output / "goby-player-linux-amd64-image.tar"
         run(["docker", "image", "save", "--output", str(archive), image_id], output / "image-save.log")
         companions = [{"name": name, **copy_file(RECIPE / name, output / name)} for name in ("compose.player.yaml", "README.player.md")]
         need(inventory(context) == inputs == source_inventory(source), "Player build inputs changed before export completed.")
         archive_record = {"name": archive.name, **record(archive)}
-        bundle_record = {"name": "player-bundle-manifest.json", **record(output / "player-bundle-manifest.json")}
         receipt.update(status="built_and_exported", imageId=image_id, archive=archive_record,
             bundleManifest=bundle_record, sourceInputsUnchanged=True, imageFilesReadBack=True, companions=companions)
-        save_json(receipt_path, receipt)
+        receipt_record = save_json(receipt_path, receipt)
         checksum_records = {
             archive.name: archive_record["sha256"],
-            "build-receipt.json": record(receipt_path)["sha256"],
+            "build-receipt.json": receipt_record["sha256"],
             "player-bundle-manifest.json": bundle_record["sha256"],
             **{item["name"]: item["sha256"] for item in companions},
         }

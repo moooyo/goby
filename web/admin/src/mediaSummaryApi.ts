@@ -87,7 +87,7 @@ const record = (value: unknown): value is Record<string, unknown> => typeof valu
 const count = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 const optionalCount = (value: unknown): value is number | null => value === null || count(value);
 const text = (value: unknown): value is string => typeof value === 'string' && value.length <= 8192;
-const optionalStatus = (value: unknown): value is string | null => value === null || typeof value === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(value);
+const optionalStatus = (value: unknown): value is string | null => value === null || typeof value === 'string' && value.length > 0 && value.length <= 64;
 
 function decimal(value: unknown): value is string {
   return typeof value === 'string' && /^(0|[1-9]\d{0,18})$/.test(value) && (value.length < 19 || value <= '9223372036854775807');
@@ -124,7 +124,7 @@ function summary(value: unknown): value is MediaTechnicalSummary {
     || !optionalDecimal(value.DurationTicks) || !optionalDecimal(value.Size) || !optionalDecimal(value.Bitrate) || !text(value.Container)
     || !(value.Video === null || stream(value.Video)) || !(value.Audio === null || stream(value.Audio))
     || !record(value.Images) || !count(value.Images.Count) || !Array.isArray(value.Images.Types) || value.Images.Types.length > 32
-    || !value.Images.Types.every((entry) => typeof entry === 'string' && /^[A-Za-z]{1,32}$/.test(entry))
+    || !value.Images.Types.every((entry) => typeof entry === 'string' && entry.length > 0 && entry.length <= 64)
     || new Set(value.Images.Types).size !== value.Images.Types.length || !indexedAnalysis(value.Analysis)) return false;
   return value.Images.Count >= value.Images.Types.length;
 }
@@ -139,7 +139,7 @@ export const mediaSummaryApi = {
   async info(itemId: string, options: RequestOptions = {}): Promise<MediaInfoResponse> {
     const result = await authenticatedRequest<MediaInfoResponse>(`/items/${encodeURIComponent(itemId)}/media-info`, options);
     if (!record(result) || result.Id !== itemId || !text(result.LibraryId) || !result.LibraryId || !summary(result.Summary)
-      || !optionalCount(result.ProbeVersion) || typeof result.UpdatedAt !== 'string' || !Number.isFinite(Date.parse(result.UpdatedAt))
+      || typeof result.UpdatedAt !== 'string' || !Number.isFinite(Date.parse(result.UpdatedAt))
       || !Array.isArray(result.Streams) || result.Streams.length > 256 || !result.Streams.every(stream)
       || new Set(result.Streams.map((entry) => entry.Index)).size !== result.Streams.length
       || (result.DolbyVisionVerification !== undefined && !validDolbyVisionVerification(result.DolbyVisionVerification, result.Streams))

@@ -198,8 +198,7 @@ int run(int argc, char **argv) {
         const uint64_t expected = input_samples > uint64_t(data.delay)
                                       ? (input_samples - data.delay) / data.step : 0;
         if (!chromaprint_get_raw_fingerprint_size(context.get(), &raw_count) || raw_count < 0 ||
-            static_cast<uint64_t>(raw_count) != expected ||
-            static_cast<uint64_t>(raw_count) > (kMaxSamples - data.delay) / data.step) {
+            static_cast<uint64_t>(raw_count) != expected) {
             throw Failure{4, "fingerprint_extent_mismatch"};
         }
         uint32_t *raw = nullptr;

@@ -347,7 +347,16 @@ func (d *Domain) startLocked(ctx context.Context, command *exec.Cmd) (*Process, 
 		}
 		argumentBytes += len(argument)
 	}
-	if checkExecutable(d.launcher) != nil || checkExecutable(*tool) != nil {
+	var toolErr error
+	if d.executableUse != nil && tool.capability != nil {
+		// selectDomainExecutableUse just verified the immutable capability SHA-256
+		// and tool.file metadata under d.mu; check borrow ownership and descriptor
+		// invariants without repeating a full-binary hash pass.
+		toolErr = checkCapabilityExecutableWithHash(*tool, false)
+	} else {
+		toolErr = checkExecutable(*tool)
+	}
+	if checkExecutable(d.launcher) != nil || toolErr != nil {
 		d.closed, d.quarantined = true, true
 		return nil, ErrRetained
 	}

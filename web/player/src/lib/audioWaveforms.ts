@@ -60,7 +60,7 @@ export function parseAudioWaveforms(value: unknown): AudioWaveforms {
     indices.add(entry.StreamIndex);
     const seen = new Set<number>();
     const levels = entry.Levels.map(level => {
-      if (!record(level) || !integer(level.BucketCount, 512, 4096) || !bucketCounts.some(count => count === level.BucketCount)
+      if (!record(level) || typeof level.BucketCount !== 'number' || !bucketCounts.some(count => count === level.BucketCount)
         || seen.has(level.BucketCount) || typeof level.Url !== 'string' || !level.Url || level.Url.length > 4096) throw invalid();
       // Resolve every URL before any fetch so a malformed response cannot start partial requests.
       const url = api.mediaUrl(level.Url);

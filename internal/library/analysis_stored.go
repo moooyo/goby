@@ -150,55 +150,58 @@ func analysisCurrentResultFacts(value AnalysisStoredResult) AnalysisStoredResult
 }
 
 func decodeAnalysisStoredResult(raw []byte) (AnalysisStoredResultFacts, *AnalysisStoredResult, error) {
+	facts, current, _, err := decodeAnalysisStoredResultWithNative(raw)
+	return facts, current, err
+}
+
+func decodeAnalysisStoredResultWithNative(raw []byte) (AnalysisStoredResultFacts, *AnalysisStoredResult, *introskipper.Candidate, error) {
 	var version struct{ Version string }
 	if len(raw) > 131072 || json.Unmarshal(raw, &version) != nil {
-		return AnalysisStoredResultFacts{}, nil, ErrInvalidInput
+		return AnalysisStoredResultFacts{}, nil, nil, ErrInvalidInput
 	}
 	if version.Version == analysisStoredDetectorVersionV1 {
 		var value analysisStoredResultV1
 		if analysisStrictJSON(raw, &value) != nil || validateAnalysisStoredResultV1(value) != nil {
-			return AnalysisStoredResultFacts{}, nil, ErrInvalidInput
+			return AnalysisStoredResultFacts{}, nil, nil, ErrInvalidInput
 		}
-		return analysisV1ResultFacts(value), nil, nil
+		return analysisV1ResultFacts(value), nil, nil, nil
 	}
 	if version.Version == analysisStoredDetectorVersionV2 {
 		var value analysisStoredResultV2
 		if analysisStrictJSON(raw, &value) != nil || validateAnalysisStoredResultV2(value) != nil {
-			return AnalysisStoredResultFacts{}, nil, ErrInvalidInput
+			return AnalysisStoredResultFacts{}, nil, nil, ErrInvalidInput
 		}
-		return analysisV2ResultFacts(value), nil, nil
+		return analysisV2ResultFacts(value), nil, nil, nil
 	}
 	if version.Version == analysisStoredDetectorVersionV3 {
 		var value analysisStoredResultV3
 		if analysisStrictJSON(raw, &value) != nil || validateAnalysisStoredResultV3(value) != nil {
-			return AnalysisStoredResultFacts{}, nil, ErrInvalidInput
+			return AnalysisStoredResultFacts{}, nil, nil, ErrInvalidInput
 		}
-		return analysisV3ResultFacts(value), nil, nil
+		return analysisV3ResultFacts(value), nil, nil, nil
 	}
 	if version.Version == analysisStoredDetectorVersionV4 {
 		var value analysisStoredResultV4
 		if analysisStrictJSON(raw, &value) != nil || validateAnalysisStoredResultV4(value) != nil {
-			return AnalysisStoredResultFacts{}, nil, ErrInvalidInput
+			return AnalysisStoredResultFacts{}, nil, nil, ErrInvalidInput
 		}
-		return analysisV4ResultFacts(value), nil, nil
+		return analysisV4ResultFacts(value), nil, nil, nil
 	}
 	if version.Version == introskipper.Version {
 		var value AnalysisStoredIntroSkipperResult
 		if analysisStrictJSON(raw, &value) != nil || validateAnalysisStoredIntroSkipperResult(value) != nil {
-			return AnalysisStoredResultFacts{}, nil, ErrInvalidInput
+			return AnalysisStoredResultFacts{}, nil, nil, ErrInvalidInput
 		}
-		// The legacy pointer represents only v5 metrics. Native facts remain
-		// independent; their active reader decodes the native candidate below.
-		return analysisIntroSkipperResultFacts(value), nil, nil
+		return analysisIntroSkipperResultFacts(value), nil, value.Episode.Candidate, nil
 	}
 	if version.Version != introdetect.Version {
-		return AnalysisStoredResultFacts{}, nil, ErrInvalidInput
+		return AnalysisStoredResultFacts{}, nil, nil, ErrInvalidInput
 	}
 	var value AnalysisStoredResult
 	if analysisStrictJSON(raw, &value) != nil || validateAnalysisStoredResult(value) != nil {
-		return AnalysisStoredResultFacts{}, nil, ErrInvalidInput
+		return AnalysisStoredResultFacts{}, nil, nil, ErrInvalidInput
 	}
-	return analysisCurrentResultFacts(value), &value, nil
+	return analysisCurrentResultFacts(value), &value, nil, nil
 }
 
 func analysisStoredFactsMatch(value AnalysisStoredResultFacts, status string, start, end *int64) bool {

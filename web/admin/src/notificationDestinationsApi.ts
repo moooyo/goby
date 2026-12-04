@@ -62,7 +62,7 @@ const safeText = (value: unknown, maximum: number): value is string => typeof va
 const record = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const count = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 const revision = (value: unknown): value is string => typeof value === 'string' && /^[1-9]\d{0,18}$/.test(value) && BigInt(value) <= maximumRevision;
-const strings = (value: unknown, maximum: number): value is string[] => Array.isArray(value) && value.length <= maximum && value.every((entry) => safeText(entry, 512)) && new Set(value).size === value.length;
+const strings = (value: unknown, maximum: number, maxBytes = 512): value is string[] => Array.isArray(value) && value.length <= maximum && value.every((entry) => safeText(entry, maxBytes)) && new Set(value).size === value.length;
 const timestamp = (value: unknown) => value === undefined || value === null || typeof value === 'string' && /^\d{4}-\d\d-\d\dT/.test(value) && Number.isFinite(Date.parse(value));
 
 function invalid(): never {
@@ -72,7 +72,7 @@ function validSMTP(value: unknown): value is NotificationSMTP {
   return record(value) && Object.keys(value).length === smtpFields.size && Object.keys(value).every((key) => smtpFields.has(key))
     && safeText(value.Host, 253) && count(value.Port) && value.Port >= 1 && value.Port <= 65535
     && ['starttls', 'tls'].includes(value.Security as string) && safeText(value.Username, 256)
-    && safeText(value.From, 254) && strings(value.To, 16) && value.To.every((address) => safeText(address, 254));
+    && safeText(value.From, 254) && strings(value.To, 16, 254);
 }
 function decodeDestination(value: unknown): NotificationDestination {
   if (!record(value) || !Object.keys(value).every((key) => destinationFields.has(key))
@@ -132,6 +132,8 @@ export function parseDestinationDraft(draft: NotificationDestinationDraft, saved
   const secretTargetChanged = destinationSecretTargetChanged(draft, saved);
   const hasSecret = draft.secretAction === 'replace' ? draft.secret.length > 0 : draft.secretAction === 'keep' && Boolean(saved?.HasSecret && !secretTargetChanged);
   if (saved?.HasSecret && secretTargetChanged && draft.secretAction === 'keep') errors.Secret = 'Changing the target address or account requires replacing or clearing the saved secret.';
+  let smtpPort = 587;
+  let recipients: string[] = [];
   if (draft.transport === 'webhook') {
     try {
       const url = new URL(draft.endpoint);
@@ -141,9 +143,10 @@ export function parseDestinationDraft(draft: NotificationDestinationDraft, saved
     if (draft.enabled && !hasSecret) errors.Secret = 'An enabled webhook requires a saved or replacement signing secret.';
   } else {
     if (!validMailHost(draft.smtpHost)) errors.SMTPHost = 'Use a mail server hostname or IP address without a scheme, port, or path.';
-    if (!/^\d{1,5}$/.test(draft.smtpPort) || Number(draft.smtpPort) < 1 || Number(draft.smtpPort) > 65535) errors.SMTPPort = 'Use a port between 1 and 65535.';
+    smtpPort = Number(draft.smtpPort);
+    if (!/^\d{1,5}$/.test(draft.smtpPort) || smtpPort < 1 || smtpPort > 65535) errors.SMTPPort = 'Use a port between 1 and 65535.';
     if (!validEmail(draft.smtpFrom)) errors.SMTPFrom = 'Use one ASCII email address without a display name. International domains can use Punycode.';
-    const recipients = draft.smtpTo.split(/\r?\n/).map((value) => value.trim()).filter(Boolean);
+    recipients = draft.smtpTo.split(/\r?\n/).map((value) => value.trim()).filter(Boolean);
     if (!recipients.length || recipients.length > 16 || new Set(recipients.map((value) => value.toLowerCase())).size !== recipients.length || !recipients.every(validEmail)) errors.SMTPTo = 'Use 1 to 16 distinct ASCII email addresses, one per line. International domains can use Punycode.';
     if (!safeText(draft.smtpUsername, 256)) errors.SMTPUsername = 'Use a username of at most 256 UTF-8 bytes without control characters.';
     if (draft.secretAction === 'replace' && (!draft.secret || byteLength(draft.secret) > 1024 || /[\p{Cc}\uD800-\uDFFF]/u.test(draft.secret))) errors.Secret = 'Use a password of at most 1,024 UTF-8 bytes without control characters.';
@@ -154,7 +157,7 @@ export function parseDestinationDraft(draft: NotificationDestinationDraft, saved
     Revision: saved?.Revision ?? '0', Name: name, Transport: draft.transport, Enabled: draft.enabled,
     EventIds: [...draft.eventIds].sort(), AllowedNetworks: networks,
     Endpoint: draft.transport === 'webhook' ? draft.endpoint : '',
-    SMTP: draft.transport === 'smtp' ? { Host: draft.smtpHost, Port: Number(draft.smtpPort), Security: draft.smtpSecurity, Username: draft.smtpUsername, From: draft.smtpFrom, To: draft.smtpTo.split(/\r?\n/).map((value) => value.trim()).filter(Boolean) }
+    SMTP: draft.transport === 'smtp' ? { Host: draft.smtpHost, Port: smtpPort, Security: draft.smtpSecurity, Username: draft.smtpUsername, From: draft.smtpFrom, To: recipients }
       : { Host: '', Port: 587, Security: 'starttls', Username: '', From: '', To: [] },
     ...(draft.secretAction === 'keep' ? {} : { Secret: draft.secretAction === 'clear' ? '' : draft.secret }),
   };

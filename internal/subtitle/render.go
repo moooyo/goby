@@ -14,6 +14,10 @@ import (
 // StartTicks selects source cue starts. EndTicks limits cue starts after any
 // offset, matching the observed subtitle delivery behavior of Emby 4.9.5.0.
 func Render(doc Document, options Options) (Result, error) {
+	return renderDocument(doc, options, false, false)
+}
+
+func renderDocument(doc Document, options Options, prevalidated, pretransformed bool) (Result, error) {
 	sourceFormat, err := NormalizeFormat(string(doc.Format))
 	if err != nil {
 		return Result{}, err
@@ -31,10 +35,12 @@ func Render(doc Document, options Options) (Result, error) {
 	if options.OffsetTicks < -MaxOffsetTicks || options.OffsetTicks > MaxOffsetTicks {
 		return Result{}, fmt.Errorf("%w: offset exceeds 24 hours", ErrInvalidRange)
 	}
-	if err := validateCues(doc.Cues); err != nil {
-		return Result{}, err
+	if !prevalidated {
+		if err := validateCues(doc.Cues); err != nil {
+			return Result{}, err
+		}
 	}
-	if options.PreserveSource && !options.SourceClockWebVTT && format == doc.sourceFormat && options.StartTicks == 0 && options.EndTicks == nil && options.OffsetTicks == 0 && unchangedCues(doc) {
+	if !pretransformed && options.PreserveSource && !options.SourceClockWebVTT && format == doc.sourceFormat && options.StartTicks == 0 && options.EndTicks == nil && options.OffsetTicks == 0 && unchangedCues(doc) {
 		return Result{Data: []byte(doc.source), ContentType: contentType(format)}, nil
 	}
 	if isASS(format) {
@@ -80,12 +86,16 @@ func Render(doc Document, options Options) (Result, error) {
 		if index == len(doc.Cues) {
 			break
 		}
-		cue, include, err := transformCue(doc.Cues[index], options)
-		if err != nil {
-			return Result{}, err
-		}
-		if !include {
-			continue
+		cue := doc.Cues[index]
+		if !pretransformed {
+			var include bool
+			cue, include, err = transformCue(cue, options)
+			if err != nil {
+				return Result{}, err
+			}
+			if !include {
+				continue
+			}
 		}
 		outputIndex++
 		var block strings.Builder

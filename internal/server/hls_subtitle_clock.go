@@ -80,7 +80,7 @@ func (s *Server) serveGeneratedHLSSubtitle(w http.ResponseWriter, r *http.Reques
 		return false, false, nil
 	}
 	w.Header().Add("Vary", "Prefer")
-	content, err := s.readSubtitleContentFor(ctx, principal, session.key.scope.ItemID, session.key.scope.SourceID, track.StreamIndex, subtitle.FormatWebVTT, session, true, hlsSubtitleExtractionWait(r.Header), timing)
+	content, parsed, _, err := s.readSubtitleContentWithParsedFor(ctx, principal, session.key.scope.ItemID, session.key.scope.SourceID, track.StreamIndex, subtitle.FormatWebVTT, session, true, hlsSubtitleExtractionWait(r.Header), timing)
 	if err != nil {
 		switch {
 		case permanentHLSError(err) || errors.Is(err, context.Canceled):
@@ -95,7 +95,12 @@ func (s *Server) serveGeneratedHLSSubtitle(w http.ResponseWriter, r *http.Reques
 	if timing != nil {
 		timing.parse.begin()
 	}
-	document, err := subtitle.Parse(content.Data, subtitle.Format(content.Info.Codec))
+	var document subtitle.Document
+	if parsed != nil {
+		document = *parsed
+	} else {
+		document, err = subtitle.Parse(content.Data, subtitle.Format(content.Info.Codec))
+	}
 	if timing != nil {
 		timing.parse.endNow()
 	}

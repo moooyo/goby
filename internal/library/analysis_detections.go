@@ -410,7 +410,7 @@ type analysisDetectionRecord struct {
 func projectAnalysisDetectionRecord(result *AnalysisDetection, decisionRevision int64, record analysisDetectionRecord) (current, allowEmpty bool, err error) {
 	result.Revision = strconv.FormatInt(max(record.revision, decisionRevision), 10)
 	result.Status, result.UpdatedAt = record.status, record.updated
-	facts, decoded, decodeErr := decodeAnalysisStoredResult(record.raw)
+	facts, decoded, nativeCandidate, decodeErr := decodeAnalysisStoredResultWithNative(record.raw)
 	if decodeErr != nil || !analysisStoredFactsMatch(facts, result.Status, record.start, record.end) {
 		return false, false, ErrUnavailable
 	}
@@ -427,11 +427,7 @@ func projectAnalysisDetectionRecord(result *AnalysisDetection, decisionRevision 
 		return false, false, nil
 	}
 	if facts.Version == introskipper.Version {
-		var native AnalysisStoredIntroSkipperResult
-		if analysisStrictJSON(record.raw, &native) != nil {
-			return false, false, ErrUnavailable
-		}
-		result.IntroSkipperCandidate = native.Episode.Candidate
+		result.IntroSkipperCandidate = nativeCandidate
 	} else if len(decoded.Episode.Candidates) > 0 {
 		candidate := decoded.Episode.Candidates[0]
 		result.Candidate = &candidate

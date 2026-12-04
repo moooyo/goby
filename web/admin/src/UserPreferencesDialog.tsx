@@ -61,7 +61,7 @@ export function UserPreferencesDialog({ userId, userName, onClose, onNavigationG
     if (dirty) {
       if (!confirmAction('Discard unsaved user preferences?')) return;
       if (saved) {
-        setDraft(structuredClone(saved.Configuration));
+        setDraft(saved.Configuration);
         setRewind(String(saved.Configuration.ResumeRewindSeconds));
       }
       setNotice('');

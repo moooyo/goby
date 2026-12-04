@@ -333,27 +333,34 @@ func (c *subtitleDiskCache) evictLocked() {
 // Get loads and verifies one track from a durable subtitle bundle. Any corrupt
 // or truncated bundle is purged so the caller transparently falls back.
 func (c *subtitleDiskCache) Get(key string, index int, codec, format string) ([]byte, bool) {
+	data, _, ok := c.GetWithDigest(key, index, codec, format)
+	return data, ok
+}
+
+// GetWithDigest loads and verifies one track from a durable subtitle bundle,
+// returning its verified SHA-256 hex digest alongside the raw bytes.
+func (c *subtitleDiskCache) GetWithDigest(key string, index int, codec, format string) ([]byte, string, bool) {
 	if c == nil || key == "" {
-		return nil, false
+		return nil, "", false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
-		return nil, false
+		return nil, "", false
 	}
 	meta, ok := c.entries[key]
 	if !ok {
-		return nil, false
+		return nil, "", false
 	}
 	name := key + subtitleBundleSuffix
-	data, matched, corrupt := c.readTrackLocked(name, key, index, codec, format)
+	data, digest, matched, corrupt := c.readTrackLocked(name, key, index, codec, format)
 	if corrupt {
 		_ = c.root.Remove(name)
 		c.removeMetaLocked(meta)
-		return nil, false
+		return nil, "", false
 	}
 	if !matched {
-		return nil, false
+		return nil, "", false
 	}
 	now := time.Now()
 	meta.used = now
@@ -362,57 +369,57 @@ func (c *subtitleDiskCache) Get(key string, index int, codec, format string) ([]
 			meta.touched = now
 		}
 	}
-	return data, true
+	return data, digest, true
 }
 
-func (c *subtitleDiskCache) readTrackLocked(name, expectedKey string, index int, codec, format string) (data []byte, matched bool, corrupt bool) {
+func (c *subtitleDiskCache) readTrackLocked(name, expectedKey string, index int, codec, format string) (data []byte, digest string, matched bool, corrupt bool) {
 	file, err := c.root.Open(name)
 	if err != nil {
-		return nil, false, true
+		return nil, "", false, true
 	}
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Size() <= subtitleBundleHeaderLen || info.Size() > subtitleBundleMaxFileBytes {
-		return nil, false, true
+		return nil, "", false, true
 	}
 	var header [subtitleBundleHeaderLen]byte
 	if n, err := file.ReadAt(header[:], 0); err != nil || n != len(header) || string(header[:8]) != subtitleBundleMagic {
-		return nil, false, true
+		return nil, "", false, true
 	}
 	manifestLen := binary.BigEndian.Uint32(header[8:12])
 	payloadOffset := int64(subtitleBundleHeaderLen) + int64(manifestLen)
 	if manifestLen == 0 || int64(manifestLen) > subtitleBundleMaxManifestBytes || payloadOffset > info.Size() {
-		return nil, false, true
+		return nil, "", false, true
 	}
 	manifestRaw := make([]byte, manifestLen)
 	if n, err := file.ReadAt(manifestRaw, subtitleBundleHeaderLen); err != nil || n != len(manifestRaw) {
-		return nil, false, true
+		return nil, "", false, true
 	}
 	var manifest subtitleBundleManifest
 	if err := json.Unmarshal(manifestRaw, &manifest); err != nil {
-		return nil, false, true
+		return nil, "", false, true
 	}
 	if manifest.Version != subtitleBundleVersion || manifest.Key != expectedKey || len(manifest.Tracks) == 0 {
-		return nil, false, true
+		return nil, "", false, true
 	}
 	payloadLen := info.Size() - payloadOffset
 	for _, tr := range manifest.Tracks {
 		if tr.Offset < 0 || tr.Length <= 0 || tr.Length > int64(media.MaxSubtitleExtractionBytes) || tr.Offset+tr.Length > payloadLen {
-			return nil, false, true
+			return nil, "", false, true
 		}
 		if tr.Index == index && tr.Codec == codec && tr.Format == format {
 			out := make([]byte, tr.Length)
 			if n, err := file.ReadAt(out, payloadOffset+tr.Offset); err != nil || int64(n) != tr.Length {
-				return nil, false, true
+				return nil, "", false, true
 			}
 			sum := sha256.Sum256(out)
 			if hex.EncodeToString(sum[:]) != tr.SHA256 {
-				return nil, false, true
+				return nil, "", false, true
 			}
-			return out, true, false
+			return out, tr.SHA256, true, false
 		}
 	}
-	return nil, false, false
+	return nil, "", false, false
 }
 
 func (c *subtitleDiskCache) readUnreplacedTracksLocked(name, expectedKey string, replaced map[string]struct{}, trackID func(subtitleDiskTrack) string) []subtitleDiskTrack {

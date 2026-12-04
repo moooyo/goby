@@ -193,12 +193,17 @@ func (c *subtitleExtractionCache) read(ctx context.Context, key subtitleExtracti
 }
 
 func (c *subtitleExtractionCache) readBundle(ctx context.Context, key subtitleExtractionKey, tool os.FileInfo, toolDigest string, wait time.Duration, load subtitleBundleLoader) ([]byte, subtitleCacheObservation, error) {
+	data, _, _, obs, err := c.readBundleWithParsed(ctx, key, tool, toolDigest, wait, load)
+	return data, obs, err
+}
+
+func (c *subtitleExtractionCache) readBundleWithParsed(ctx context.Context, key subtitleExtractionKey, tool os.FileInfo, toolDigest string, wait time.Duration, load subtitleBundleLoader) ([]byte, *subtitle.Document, string, subtitleCacheObservation, error) {
 	obs := subtitleCacheObservation{lookup: "not_admitted"}
 	if c == nil {
-		return nil, obs, library.ErrUnavailable
+		return nil, nil, "", obs, library.ErrUnavailable
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, obs, err
+		return nil, nil, "", obs, err
 	}
 	requestID, _ := ctx.Value(requestIDKey).(string)
 
@@ -206,9 +211,10 @@ func (c *subtitleExtractionCache) readBundle(ctx context.Context, key subtitleEx
 	if entry, lookup, found, err := c.lookupMemory(key, tool, load != nil); found || err != nil {
 		obs.lookup = lookup
 		if err != nil {
-			return nil, obs, err
+			return nil, nil, "", obs, err
 		}
-		return c.awaitEntry(ctx, key, entry, obs, wait)
+		data, obs, err := c.awaitEntry(ctx, key, entry, obs, wait)
+		return data, nil, "", obs, err
 	}
 
 	// Fast path 2: durable on-disk bundle cache checked outside cache.mu.
@@ -220,12 +226,12 @@ func (c *subtitleExtractionCache) readBundle(ctx context.Context, key subtitleEx
 		diskKey = subtitleDiskKey(key.item, key.source, key.version, toolDigest)
 	}
 	if c.disk != nil && diskKey != "" {
-		if diskData, ok := c.disk.Get(diskKey, key.index, key.codec, key.format); ok {
-			if _, parseErr := subtitle.Parse(diskData, subtitle.Format(key.format)); parseErr != nil {
+		if diskData, diskDigest, ok := c.disk.GetWithDigest(diskKey, key.index, key.codec, key.format); ok {
+			if parsed, parseErr := subtitle.Parse(diskData, subtitle.Format(key.format)); parseErr != nil {
 				c.disk.Remove(diskKey)
 			} else {
 				c.warmFromDisk(key, tool, diskData)
-				return diskData, subtitleCacheObservation{lookup: "disk_hit"}, nil
+				return diskData, &parsed, diskDigest, subtitleCacheObservation{lookup: "disk_hit"}, nil
 			}
 		}
 	}
@@ -234,12 +240,13 @@ func (c *subtitleExtractionCache) readBundle(ctx context.Context, key subtitleEx
 	entry, lookup, err := c.findOrQueueBundle(key, tool, diskKey, load, requestID)
 	obs.lookup = lookup
 	if err != nil {
-		return nil, obs, err
+		return nil, nil, "", obs, err
 	}
 	if lookup == "queued" {
 		c.notifyForegroundQueued()
 	}
-	return c.awaitEntry(ctx, key, entry, obs, wait)
+	data, obs, err := c.awaitEntry(ctx, key, entry, obs, wait)
+	return data, nil, "", obs, err
 }
 
 func (c *subtitleExtractionCache) awaitEntry(ctx context.Context, key subtitleExtractionKey, entry *subtitleExtractionEntry, obs subtitleCacheObservation, wait time.Duration) ([]byte, subtitleCacheObservation, error) {

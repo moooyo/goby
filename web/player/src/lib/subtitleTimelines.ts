@@ -65,7 +65,7 @@ export function parseSubtitleTimelines(value: unknown, itemId: string, sourceId:
 export function parseSubtitleTimeline(value: unknown, descriptor: SubtitleTimelines, stream: SubtitleTimelineStream): SubtitleInterval[] {
   if (!record(value) || !descriptor.available || value.MediaSourceId !== descriptor.mediaSourceId || value.SourceVersion !== descriptor.sourceVersion
     || value.StreamIndex !== stream.streamIndex || ticks(value.DurationTicks) !== descriptor.durationTicks
-    || !Array.isArray(value.Intervals) || value.Intervals.length !== stream.intervalCount || value.Intervals.length > maxIntervals) throw invalid();
+    || !Array.isArray(value.Intervals) || value.Intervals.length !== stream.intervalCount) throw invalid();
   let previousEnd = 0n;
   return value.Intervals.map(entry => {
     if (!record(entry)) throw invalid();

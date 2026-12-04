@@ -171,20 +171,20 @@ async function disk(path = source) {
   assert.equal(owner.Format, 'goby-background-clip-v1');
   assert.equal(owner.SourceName, basename(path));
   const manifestPath = resolve(directory, 'manifest.json');
-  const manifestInfo = await lstat(manifestPath).catch(error => { if (error.code === 'ENOENT') return undefined; throw error; });
+  const manifestInfo = await lstat(manifestPath, { bigint: true }).catch(error => { if (error.code === 'ENOENT') return undefined; throw error; });
   if (!manifestInfo) return null;
-  assert(manifestInfo.isFile() && !manifestInfo.isSymbolicLink());
-  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+  assert(manifestInfo.isFile());
+  const manifestBytes = await readFile(manifestPath);
+  const manifest = JSON.parse(manifestBytes.toString('utf8'));
   assert.equal(manifest.SourceName, basename(path));
   assert(/^gen-[a-f0-9]{32}\.mp4$/.test(manifest.Generation));
   const file = resolve(directory, manifest.Generation);
   assert.equal(await realpath(file), file);
   const fileStat = await stat(file, { bigint: true });
-  const manifestStat = await stat(manifestPath, { bigint: true });
   const sha256 = await digest(file);
   assert.equal(sha256, manifest.SHA256);
   assert.equal(Number(fileStat.size), manifest.Size);
-  return { generation: manifest.Generation, sha256, size: Number(fileStat.size), fileMtimeNs: String(fileStat.mtimeNs), manifestMtimeNs: String(manifestStat.mtimeNs), manifestSHA256: await digest(manifestPath), manifest };
+  return { generation: manifest.Generation, sha256, size: Number(fileStat.size), fileMtimeNs: String(fileStat.mtimeNs), manifestMtimeNs: String(manifestInfo.mtimeNs), manifestSHA256: createHash('sha256').update(manifestBytes).digest('hex'), manifest };
 }
 async function unchanged(previous, path = source) {
   const current = await disk(path);

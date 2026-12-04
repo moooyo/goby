@@ -11,10 +11,14 @@ import (
 // timestamp maps belong to the source representation and are never reused.
 // The caller supplies the post-mux minus pre-mux clock difference in ticks.
 func RenderHLS(document Document, offsetTicks, clockDeltaTicks int64) (Result, error) {
+	return renderHLS(document, offsetTicks, clockDeltaTicks, false, false)
+}
+
+func renderHLS(document Document, offsetTicks, clockDeltaTicks int64, prevalidated, pretransformed bool) (Result, error) {
 	if clockDeltaTicks < -MaxOffsetTicks || clockDeltaTicks > MaxOffsetTicks {
 		return Result{}, fmt.Errorf("%w: HLS clock difference exceeds 24 hours", ErrInvalidRange)
 	}
-	rendered, err := Render(document, Options{Format: FormatWebVTT, CopyTimestamps: true, OffsetTicks: offsetTicks})
+	rendered, err := renderDocument(document, Options{Format: FormatWebVTT, CopyTimestamps: true, OffsetTicks: offsetTicks}, prevalidated, pretransformed)
 	if err != nil {
 		return Result{}, err
 	}

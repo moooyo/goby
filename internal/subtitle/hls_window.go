@@ -37,7 +37,7 @@ func RenderHLSWindow(document Document, startTicks, endTicks, offsetTicks, clock
 			}
 		}
 		if shifted.StartTicks < shifted.EndTicks && shifted.StartTicks < endTicks && shifted.EndTicks > startTicks {
-			window.Cues = append(window.Cues, cue)
+			window.Cues = append(window.Cues, shifted)
 		}
 	}
 	before[len(document.Cues)] = len(window.Cues)
@@ -48,5 +48,5 @@ func RenderHLSWindow(document Document, startTicks, endTicks, offsetTicks, clock
 		}
 		window.blocks = append(window.blocks, metadataBlock{beforeCue: before[block.beforeCue], text: block.text})
 	}
-	return RenderHLS(window, offsetTicks, clockDeltaTicks)
+	return renderHLS(window, offsetTicks, clockDeltaTicks, true, true)
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Alert, Box, Button, Checkbox, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, InputAdornment, Skeleton, Snackbar, Stack, TextField, ToggleButton, ToggleButtonGroup, Typography } from './ui';
 import { LockOutlined } from './icons';
@@ -19,7 +19,7 @@ import { ServerPolicyFields } from './ServerPolicyFields';
 import type { ServerPolicyState } from './ServerPolicyFields';
 import { useAdminPreferences, useTranslation } from './i18n';
 import { fieldError } from './formFields';
-import { draftFromSettings, formatMbps, formatSettingValue, outputSettingsFields, parseSettingsDraft, settingLabels, settingsDraftKey, settingsResetFields } from './settingsDraft';
+import { draftFromSettings, formatMbps, formatSettingValue, outputSettingsFields, parseSettingsDraftWithKey, settingLabels, settingsDraftKey, settingsResetFields } from './settingsDraft';
 import type { OutputSettingField, ServerNameDraft, SettingDraft, SettingsDraft } from './settingsDraft';
 import { useUserDraftNavigation } from './userDraftNavigation';
 import type { UserNavigationGuard, UserNavigationGuardChange } from './userDraftNavigation';
@@ -177,9 +177,7 @@ function InterfacePreferences() {
   </SettingsGroup>;
 }
 
-function changedGroups(settings: ServerSettings, draft: SettingsDraft): number {
-  const saved = draftFromSettings(settings);
-  const savedKey = settingsDraftKey(saved);
+function changedGroups(saved: SettingsDraft, savedKey: string, draft: SettingsDraft): number {
   const candidates: SettingsDraft[] = [
     { ...saved, ServerName: draft.ServerName },
     { ...saved, ...Object.fromEntries(outputSettingsFields.map((field) => [field, draft[field]])) },
@@ -229,9 +227,11 @@ export function SettingsPage({ currentUserId, onNavigationGuardChange, section =
   const [pendingAction, setPendingAction] = useState<'reload' | 'discard'>();
   const [notice, setNotice] = useState('');
   const mutation = useRef<AbortController | undefined>(undefined);
-  const parsed = draft ? parseSettingsDraft(draft) : undefined;
-  const dirty = Boolean(settings && draft && settingsDraftKey(draft) !== settingsDraftKey(draftFromSettings(settings)));
-  const dirtyCount = settings && draft ? changedGroups(settings, draft) : 0;
+  const savedDraft = useMemo(() => settings ? draftFromSettings(settings) : undefined, [settings]);
+  const savedKey = useMemo(() => savedDraft ? settingsDraftKey(savedDraft) : '', [savedDraft]);
+  const parsed = useMemo(() => draft ? parseSettingsDraftWithKey(draft) : undefined, [draft]);
+  const dirty = Boolean(savedDraft && parsed && parsed.key !== savedKey);
+  const dirtyCount = useMemo(() => dirty && savedDraft && draft ? changedGroups(savedDraft, savedKey, draft) : 0, [dirty, savedDraft, savedKey, draft]);
   const blocked = requiresReload(mutationError);
   const disabled = loading || Boolean(busy) || blocked || diagnosticBusy || serverPolicyState.busy;
   const savedOverrides = settings ? settingsResetFields.filter((field) => hasSavedOverride(settings, field)) : [];

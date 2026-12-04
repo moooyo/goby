@@ -164,7 +164,11 @@ def main():
             receipt["archive"]["sha256"] + "  " + archive.name + "\n", encoding="utf-8")
         for name in ("compose.yaml", "compose.subtitles.yaml", "goby.env.example", "README.md",
                      "README.providers.md", "source-pins.json"):
-            copy_file(RECIPE / name, output / name)
+            source_path = RECIPE / name
+            need(source_path.is_file() and not source_path.is_symlink(), f"Missing regular input: {source_path}")
+            destination_path = output / name
+            shutil.copyfile(source_path, destination_path)
+            destination_path.chmod(0o644)
         save_receipt()
         print(json.dumps({"status": receipt["status"], "imageId": image_id, "output": str(output)}))
     except BaseException as error:

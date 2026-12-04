@@ -61,13 +61,22 @@ def copy_tree(source, destination):
     shutil.copytree(source, destination, symlinks=True)
 
 
-def inventory(root):
+def copy_plain(source, destination):
+    need(source.is_file() and not source.is_symlink(), f"Missing regular input: {source}")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, destination)
+    shutil.copystat(source, destination)
+
+
+def inventory(root, precomputed=None):
     result = []
     for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root).as_posix()
         if path.is_symlink():
-            result.append({"name": path.relative_to(root).as_posix(), "link": os.readlink(path)})
+            result.append({"name": rel, "link": os.readlink(path)})
         elif path.is_file():
-            result.append({"name": path.relative_to(root).as_posix(), **record(path)})
+            entry = precomputed.get(rel) if precomputed else None
+            result.append({"name": rel, **(entry if entry is not None else record(path))})
     return result
 
 
@@ -118,14 +127,15 @@ def main():
     output.mkdir(mode=0o700)
     context = output / "context"
     context.mkdir()
+    copied_records = {}
     for name in ("Dockerfile.amd", "build-amd-ffmpeg.sh", "source-pins.amd.json"):
-        copy_file(RECIPE / name, context / name)
+        copied_records[name] = copy_file(RECIPE / name, context / name)
     copy_tree(toolchain, context / "amd-toolchain")
     copy_tree(headers, context / "libplacebo-headers")
     copy_tree(PATCHES, context / "toolchain-patches")
     receipt = {"kind": "goby-oci-amd-build", "version": 1, "status": "prepared",
                "baseImageId": BASE, "baseImageAlias": alias, "recipeRevision": args.recipe_revision,
-               "imageReference": args.image, "contextFiles": inventory(context),
+               "imageReference": args.image, "contextFiles": inventory(context, copied_records),
                "runtimeAccepted": False, "registryPublished": False}
     receipt_path = output / "build-receipt.json"
 
@@ -159,7 +169,7 @@ def main():
         for name in ("compose.yaml", "compose.amd.yaml", "compose.subtitles.yaml", "goby.env.example",
                      "README.md", "README.amd.md", "README.providers.md",
                      "source-pins.amd.json", "seccomp.amd.json"):
-            copy_file(RECIPE / name, output / name)
+            copy_plain(RECIPE / name, output / name)
         save()
         print(json.dumps({"status": receipt["status"], "imageId": image_id, "output": str(output)}))
     except BaseException as error:
