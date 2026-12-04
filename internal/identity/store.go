@@ -553,6 +553,12 @@ func randomToken() (string, [32]byte, error) {
 	return token, sha256.Sum256([]byte(token)), nil
 }
 
+// EmbyTokenDigest validates an Emby bearer token format and returns its
+// SHA-256 digest matching sessions.token_hash.
+func EmbyTokenDigest(token string) ([32]byte, bool) {
+	return tokenDigest(token)
+}
+
 func tokenDigest(token string) ([32]byte, bool) {
 	if len(token) != base64.RawURLEncoding.EncodedLen(32) {
 		return [32]byte{}, false

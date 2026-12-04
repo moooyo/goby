@@ -37,7 +37,10 @@ func (s *Server) registerPlaybackRoutes(mux *http.ServeMux) {
 		{"/emby/Sessions/Playing/Stopped", "Stopped"},
 	} {
 		handler := s.requireEmby(s.playbackReport(event.name))
-		if event.name == "Stopped" {
+		switch event.name {
+		case "Progress":
+			handler = s.playbackProgressWithFastPath(handler)
+		case "Stopped":
 			handler = s.requirePlaybackControl(s.playbackReport(event.name))
 		}
 		mux.HandleFunc("POST "+event.route, handler)
