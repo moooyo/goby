@@ -89,6 +89,10 @@ func checkExecutableCapability(c *ExecutableCapability) error {
 }
 
 func checkExecutableCapabilityFile(file *os.File, approval ApprovedExecutable, identity Identity) error {
+	return checkExecutableCapabilityFileMode(file, approval, identity, true)
+}
+
+func checkExecutableCapabilityFileMode(file *os.File, approval ApprovedExecutable, identity Identity, verifyHash bool) error {
 	if file == nil {
 		return ErrUnsafe
 	}
@@ -97,7 +101,8 @@ func checkExecutableCapabilityFile(file *os.File, approval ApprovedExecutable, i
 	access, accessErr := unix.FcntlInt(file.Fd(), unix.F_GETFL, 0)
 	if err != nil || accessErr != nil || flags&unix.FD_CLOEXEC == 0 || access&unix.O_ACCMODE != unix.O_RDONLY || access&unix.O_PATH != 0 ||
 		unix.Fstat(int(file.Fd()), &stat) != nil || stat.Mode&unix.S_IFMT != unix.S_IFREG ||
-		stat.Dev != identity.Device || stat.Ino != identity.Inode || stat.Uid != 0 || stat.Gid != 0 || stat.Nlink != 1 || stat.Mode&07777 != 0555 {
+		stat.Dev != identity.Device || stat.Ino != identity.Inode || stat.Uid != 0 || stat.Gid != 0 || stat.Nlink != 1 || stat.Mode&07777 != 0555 ||
+		stat.Size <= 0 || stat.Size > 256*1024*1024 {
 		return ErrUnsafe
 	}
 	mountID, err := descriptorMountID(file)
@@ -113,6 +118,9 @@ func checkExecutableCapabilityFile(file *os.File, approval ApprovedExecutable, i
 	if _, err = unix.Fgetxattr(int(file.Fd()), "security.capability", nil); !errors.Is(err, unix.ENODATA) {
 		return ErrUnsafe
 	}
+	if !verifyHash {
+		return nil
+	}
 	return checkExecutable(ownedExecutable{approval: approval, file: file, device: identity.Device, inode: identity.Inode})
 }
 
@@ -121,7 +129,8 @@ func duplicateExecutableCapability(c *ExecutableCapability) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err = checkExecutableCapabilityFile(file, c.approval, c.identity); err != nil {
+	// Caller has just verified c.file's immutable inode bytes under c.mu.
+	if err = checkExecutableCapabilityFileMode(file, c.approval, c.identity, false); err != nil {
 		if file.Close() != nil {
 			return file, ErrRetained
 		}
@@ -169,5 +178,6 @@ func checkCapabilityExecutable(tool ownedExecutable) error {
 		c.approval != tool.approval || checkExecutableCapability(c) != nil {
 		return ErrUnsafe
 	}
-	return checkExecutableCapabilityFile(tool.file, tool.approval, c.identity)
+	// checkExecutableCapability just verified the immutable inode's SHA-256 on c.file.
+	return checkExecutableCapabilityFileMode(tool.file, tool.approval, c.identity, false)
 }

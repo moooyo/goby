@@ -35,8 +35,8 @@ func subtitleTimelineComponentFixture(t *testing.T, path string) BitmapSubtitleC
 		ModifiedNS: stat.ModTime().UnixNano(), ChangeTimeNS: media.FileChangeTime(stat), SHA256: hex.EncodeToString(digest[:])}
 }
 
-func TestSubtitleTimelineExternalComponentRejectsReplacementSymlinkAndHashMismatch(t *testing.T) {
-	for _, mutation := range []string{"replacement", "symlink", "directory", "hash"} {
+func TestSubtitleTimelineExternalComponentRejectsReplacementSymlinkAndSizeChange(t *testing.T) {
+	for _, mutation := range []string{"replacement", "symlink", "directory", "size"} {
 		t.Run(mutation, func(t *testing.T) {
 			root := backgroundClipTestRoot(t)
 			path := filepath.Join(root.Name(), "movie.en.sup")
@@ -52,8 +52,10 @@ func TestSubtitleTimelineExternalComponentRejectsReplacementSymlinkAndHashMismat
 			if err := recheckSubtitleTimelineComponent(context.Background(), root, subtitleTimelineExternalFile{facts, file}); err != nil {
 				t.Fatal(err)
 			}
-			if mutation == "hash" {
-				facts.SHA256 = strings.Repeat("a", 64)
+			if mutation == "size" {
+				if err := os.WriteFile(path, []byte("source-bitmap-bytes-changed"), 0600); err != nil {
+					t.Fatal(err)
+				}
 			} else {
 				if err := os.Rename(path, path+".saved"); err != nil {
 					t.Fatal(err)

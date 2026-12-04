@@ -177,6 +177,18 @@ func InspectContext(ctx context.Context, reader io.Reader) (Info, error) {
 	})
 }
 
+// InspectBytesContext validates an already buffered image slice using the shared
+// decode slots without copying the input through io.ReadAll.
+func InspectBytesContext(ctx context.Context, data []byte) (Info, error) {
+	if len(data) > maxInputBytes {
+		return Info{}, fmt.Errorf("%w: input exceeds 20 MiB", ErrLimitExceeded)
+	}
+	return withSlot(ctx, func() (Info, error) {
+		source, err := decodeImageData(ctx, data, "")
+		return source.info, err
+	})
+}
+
 // InspectJoined validates an image synchronously using the same two decode slots
 // as InspectContext and Render. Once reading has started, cancellation waits for
 // the active read and decode to exit before returning. It never closes reader;

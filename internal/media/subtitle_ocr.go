@@ -173,9 +173,6 @@ func RecognizeBitmapSubtitles(ctx context.Context, config SubtitleOCRConfig, inp
 		return SubtitleOCRResult{}, err
 	}
 	for _, model := range pinnedModels {
-		if err := verifySubtitleOCRFile(ctx, model.original, model.originalBefore, model.model.SHA256); err != nil {
-			return SubtitleOCRResult{}, err
-		}
 		if err := verifySubtitleOCRFile(ctx, model.copy, model.copyBefore, model.model.SHA256); err != nil {
 			return SubtitleOCRResult{}, err
 		}

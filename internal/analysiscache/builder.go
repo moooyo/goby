@@ -252,10 +252,6 @@ func (writer *artifactWriter) Write(data []byte) (int, error) {
 		writer.failure = ErrLimit
 		return 0, ErrLimit
 	}
-	if err := writer.builder.store.disk.check(); err != nil {
-		writer.failure = err
-		return 0, err
-	}
 	n, err := writer.file.Write(data)
 	if n < 0 || n > len(data) {
 		writer.failure = ErrUnsafe

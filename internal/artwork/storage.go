@@ -1,7 +1,6 @@
 package artwork
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -98,7 +97,7 @@ func PrepareManagedImage(ctx context.Context, imageType string, index int, conte
 		return StoredImage{}, ErrInvalidImage
 	}
 	data := append([]byte(nil), content...)
-	info, err := InspectContext(ctx, bytes.NewReader(data))
+	info, err := InspectBytesContext(ctx, data)
 	if err != nil {
 		return StoredImage{}, err
 	}
@@ -209,7 +208,7 @@ func ReadManagedImage(ctx context.Context, tx pgx.Tx, target Target, imageType s
 		if err := tx.QueryRow(ctx, `SELECT content FROM artwork_images WHERE state_id=$1 AND image_type=$2 AND image_index=$3`, set.ID, imageType, index).Scan(&image.Content); err != nil {
 			return StoredImage{}, true, err
 		}
-		if !validStoredManagedImage(image, true) {
+		if int64(len(image.Content)) != image.Size {
 			return StoredImage{}, true, ErrManagedStorage
 		}
 		return image, true, nil

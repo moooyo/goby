@@ -189,8 +189,8 @@ func TestAdminSettingsRuntimeDTOSeparatesObservedBindingAndSafeInventory(t *test
 	assertAdminSettingsDTOFields(t, value, true)
 	assertAdminSettingsSortingDTO(t, value, []string{})
 	runtime := value["Runtime"].(map[string]any)
-	if len(runtime) != 9 || len(runtime["Defaults"].(map[string]any)) != 18 ||
-		len(runtime["Overrides"].(map[string]any)) != 18 || len(runtime["Effective"].(map[string]any)) != 16 || len(runtime["Sources"].(map[string]any)) != 18 {
+	if len(runtime) != 9 || len(runtime["Defaults"].(map[string]any)) != 19 ||
+		len(runtime["Overrides"].(map[string]any)) != 19 || len(runtime["Effective"].(map[string]any)) != 17 || len(runtime["Sources"].(map[string]any)) != 19 {
 		t.Fatal("runtime settings changed their closed projection shape")
 	}
 	network := runtime["Network"].(map[string]any)
