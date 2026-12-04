@@ -113,16 +113,23 @@ func mediaSourceRootVerifiedContext(ctx context.Context) context.Context {
 	return context.WithValue(ctx, mediaSourceRootVerifiedContextKey{}, true)
 }
 
+var readMediaSourceRootHintSQL = `SELECT ` + rootBindingMetadataColumns + `
+	FROM items i JOIN library_roots r ON r.id=i.root_id AND r.library_id=i.library_id
+	WHERE i.id=$1 AND NOT i.is_folder AND i.media IS NOT NULL
+	AND i.type IN ('Movie','Episode','Video','Audio')`
+
 func (s *Store) readMediaSourceRootHint(ctx context.Context, itemID string) (mediaSourceRootHint, error) {
 	var hint mediaSourceRootHint
 	if s == nil || s.pool == nil || itemID == "" || len(itemID) > 256 || strings.ContainsRune(itemID, '\x00') {
 		return hint, ErrUnavailable
 	}
-	err := s.pool.QueryRow(ctx, `SELECT `+rootBindingMetadataColumns+`
-		FROM items i JOIN library_roots r ON r.id=i.root_id AND r.library_id=i.library_id
-		WHERE i.id=$1 AND NOT i.is_folder AND i.media IS NOT NULL
-		AND i.type IN ('Movie','Episode','Video','Audio')`, itemID).
-		Scan(&hint.root.id, &hint.root.libraryID, &hint.root.path, &hint.root.allowedPath, &hint.root.relativePath, &hint.bindingRevision)
+	var row pgx.Row
+	if usePoolCachedStatement(s.pool) {
+		row = s.pool.QueryRow(ctx, readMediaSourceRootHintSQL, pgx.QueryExecModeCacheStatement, itemID)
+	} else {
+		row = s.pool.QueryRow(ctx, readMediaSourceRootHintSQL, itemID)
+	}
+	err := row.Scan(&hint.root.id, &hint.root.libraryID, &hint.root.path, &hint.root.allowedPath, &hint.root.relativePath, &hint.bindingRevision)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return mediaSourceRootHint{}, ErrNotFound
 	}

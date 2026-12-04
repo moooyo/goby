@@ -149,7 +149,7 @@ func TestHTTPSeekIndexPublicationRetryWithoutPlaybackYield(t *testing.T) {
 			if err := file.Close(); err != nil {
 				t.Fatal(err)
 			}
-			const rootLaneCapacity = 8
+			const rootLaneCapacity = library.OriginalMediaReadRootOwnersLimit
 			readers := make([]*library.MediaSourceReadIO, 0, rootLaneCapacity)
 			for range rootLaneCapacity {
 				reader, err := f.app.library.PrepareMediaSourceIO(f.ctx, source)

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // A prepared publication may have exchanged directory entries while the
@@ -17,26 +18,46 @@ const mediaPublicationLibraryActiveSQL = `SELECT EXISTS (
 	SELECT 1 FROM media_operations WHERE source_library_id=$1
 	AND publication_phase IN ('prepared','catalog_committed'))`
 
+var (
+	readMediaPublicationRevisionDefaultSQL = `SELECT ` + MediaOperationSourceRevisionSQL + `,EXISTS (
+		SELECT 1 FROM media_operations publication WHERE publication.source_item_id=i.id
+		AND publication.publication_phase IN ('prepared','catalog_committed'))
+		FROM items i JOIN library_roots r ON r.id=i.root_id AND r.library_id=i.library_id
+		WHERE i.id=$1 AND i.root_id=$2 AND i.library_id=$3`
+	readMediaPublicationRevisionTaskSQL = `SELECT ` + strings.ReplaceAll(MediaOperationSourceRevisionSQL,
+		mediaOperationRootBindingRevisionSQL, "$4::bigint") + `,EXISTS (
+		SELECT 1 FROM media_operations publication WHERE publication.source_item_id=i.id
+		AND publication.publication_phase IN ('prepared','catalog_committed'))
+		FROM items i JOIN library_roots r ON r.id=i.root_id AND r.library_id=i.library_id
+		WHERE i.id=$1 AND i.root_id=$2 AND i.library_id=$3`
+)
+
 func readMediaPublicationRevision(ctx context.Context, query mediaOperationQuerier, source indexedMediaSource) (string, error) {
 	var revision string
 	var publishing bool
-	sourceRevision := MediaOperationSourceRevisionSQL
-	args := []any{source.mediaFile.Item.ID, source.root.id, source.root.libraryID}
+	pool, isPool := query.(*pgxpool.Pool)
+	cacheStmt := isPool && usePoolCachedStatement(pool)
+	var row pgx.Row
 	if grant := taskSourceGrant(ctx); grant != nil {
 		hint, _, err := grant.store.taskSourceRootHint(ctx, source.root)
 		if err != nil {
 			return "", err
 		}
-		sourceRevision = strings.ReplaceAll(sourceRevision,
-			mediaOperationRootBindingRevisionSQL, "$4::bigint")
-		args = append(args, hint.bindingRevision)
+		if cacheStmt {
+			row = query.QueryRow(ctx, readMediaPublicationRevisionTaskSQL, pgx.QueryExecModeCacheStatement,
+				source.mediaFile.Item.ID, source.root.id, source.root.libraryID, hint.bindingRevision)
+		} else {
+			row = query.QueryRow(ctx, readMediaPublicationRevisionTaskSQL,
+				source.mediaFile.Item.ID, source.root.id, source.root.libraryID, hint.bindingRevision)
+		}
+	} else if cacheStmt {
+		row = query.QueryRow(ctx, readMediaPublicationRevisionDefaultSQL, pgx.QueryExecModeCacheStatement,
+			source.mediaFile.Item.ID, source.root.id, source.root.libraryID)
+	} else {
+		row = query.QueryRow(ctx, readMediaPublicationRevisionDefaultSQL,
+			source.mediaFile.Item.ID, source.root.id, source.root.libraryID)
 	}
-	err := query.QueryRow(ctx, `SELECT `+sourceRevision+`,EXISTS (
-		SELECT 1 FROM media_operations publication WHERE publication.source_item_id=i.id
-		AND publication.publication_phase IN ('prepared','catalog_committed'))
-		FROM items i JOIN library_roots r ON r.id=i.root_id AND r.library_id=i.library_id
-		WHERE i.id=$1 AND i.root_id=$2 AND i.library_id=$3`, args...).
-		Scan(&revision, &publishing)
+	err := row.Scan(&revision, &publishing)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", ErrNotFound
 	}

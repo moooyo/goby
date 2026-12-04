@@ -139,6 +139,10 @@ const (
 	originalMediaReadRootBackgroundLimit   = 8
 	originalMediaReadDomainOwnersLimit     = 56
 	originalMediaReadDomainBackgroundLimit = 8
+
+	// OriginalMediaReadRootOwnersLimit exports the per-root primary I/O lane
+	// capacity so integration tests can saturate the lane without duplicating it.
+	OriginalMediaReadRootOwnersLimit = originalMediaReadRootOwnersLimit
 )
 
 func newOriginalMediaReadRuntime() (*primaryio.Governor, *primaryio.OwnerRuntime) {

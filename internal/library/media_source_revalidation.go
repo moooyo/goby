@@ -2,7 +2,6 @@ package library
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -12,7 +11,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/primaryio"
 )
 
@@ -179,12 +177,15 @@ func (s *Store) readMediaRevalidationFor(ctx context.Context, subject Subject, i
 	if !access.canPlay {
 		return indexedMediaSource{}, ErrForbidden
 	}
-	snapshot, err := readIndexedMediaRevalidation(ctx, tx, access, itemID, sourceID, includeSubtitles)
+	captureInline := taskSourceGrant(ctx) == nil
+	snapshot, err := readIndexedMediaRevalidationMode(ctx, tx, access, itemID, sourceID, includeSubtitles, captureInline)
 	if err != nil {
 		return indexedMediaSource{}, err
 	}
-	if err := captureMediaPublicationRead(ctx, tx, &snapshot); err != nil {
-		return indexedMediaSource{}, err
+	if !captureInline {
+		if err := captureMediaPublicationRead(ctx, tx, &snapshot); err != nil {
+			return indexedMediaSource{}, err
+		}
 	}
 	// A blocked storage operation must not retain the policy transaction.
 	if err := tx.Commit(ctx); err != nil {
@@ -299,10 +300,11 @@ func (s *Store) readMediaRevalidationSingleQuery(ctx context.Context, subject Su
 		snapshot.publicationRevision = *publicationRevision
 	}
 	if len(encodedMedia) != 0 && string(encodedMedia) != "null" {
-		item.Media = &media.Info{}
-		if err := json.Unmarshal(encodedMedia, item.Media); err != nil {
+		decoded, err := decodeMediaInfoCached(encodedMedia)
+		if err != nil {
 			return indexedMediaSource{}, true, fmt.Errorf("%w: decode media revalidation snapshot: %w", ErrUnavailable, err)
 		}
+		item.Media = decoded
 	}
 	snapshot, err = prepareIndexedMediaSourceSnapshot(snapshot, sourceID, modified, access.canPlay)
 	if err != nil {
@@ -319,34 +321,55 @@ func (s *Store) readMediaRevalidationSingleQuery(ctx context.Context, subject Su
 }
 
 func readIndexedMediaRevalidation(ctx context.Context, tx pgx.Tx, access libraryAccess, itemID, sourceID string, includeSubtitles bool) (indexedMediaSource, error) {
+	return readIndexedMediaRevalidationMode(ctx, tx, access, itemID, sourceID, includeSubtitles, false)
+}
+
+func readIndexedMediaRevalidationMode(ctx context.Context, tx pgx.Tx, access libraryAccess, itemID, sourceID string, includeSubtitles, capturePublication bool) (indexedMediaSource, error) {
 	var snapshot indexedMediaSource
 	var modified *time.Time
 	var encoded []byte
+	var publicationRevision string
+	var publishing bool
+	pubColumns := `''::text, false`
+	if capturePublication {
+		pubColumns = MediaOperationSourceRevisionSQL + `,
+			EXISTS (SELECT 1 FROM media_operations publication WHERE publication.source_item_id=i.id
+				AND publication.publication_phase IN ('prepared','catalog_committed'))`
+	}
 	item := &snapshot.mediaFile.Item
 	err := tx.QueryRow(ctx, `SELECT i.id, i.library_id, i.type, i.path, i.media,
 		i.relative_path, i.file_identity, i.file_size, i.modified_at,
-		r.id, r.library_id, r.path, r.allowed_path, r.relative_path, r.binding_revision
+		r.id, r.library_id, r.path, r.allowed_path, r.relative_path, r.binding_revision,
+		`+pubColumns+`
 		FROM items i JOIN library_roots r ON r.id = i.root_id AND r.library_id = i.library_id
 		WHERE i.id = $1 AND NOT i.is_folder AND i.media IS NOT NULL
 		AND i.type IN ('Movie', 'Episode', 'Video', 'Audio')
 		AND ($2::boolean OR i.library_id = ANY($3::text[])) AND `+access.directSQL("i"), itemID, access.all, access.folders).
 		Scan(&item.ID, &item.LibraryID, &item.Type, &item.Path, &encoded,
 			&snapshot.relativePath, &snapshot.identity, &snapshot.mediaFile.Size, &modified,
-			&snapshot.root.id, &snapshot.root.libraryID, &snapshot.root.path, &snapshot.root.allowedPath, &snapshot.root.relativePath, &snapshot.rootBindingRevision)
+			&snapshot.root.id, &snapshot.root.libraryID, &snapshot.root.path, &snapshot.root.allowedPath, &snapshot.root.relativePath, &snapshot.rootBindingRevision,
+			&publicationRevision, &publishing)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return indexedMediaSource{}, ErrNotFound
 	}
 	if err != nil {
 		return indexedMediaSource{}, fmt.Errorf("%w: read media revalidation snapshot: %w", ErrUnavailable, err)
 	}
+	if capturePublication {
+		if publishing {
+			return indexedMediaSource{}, fmt.Errorf("%w: this media source is being published", ErrBusy)
+		}
+		snapshot.publicationRevision = publicationRevision
+	}
 	// Retain all primary probe facts: copied-track bitrate checks and bound
 	// embedded subtitle validation must observe the same current stream facts
 	// as complete opens, including fields added by future probe versions.
 	if len(encoded) != 0 && string(encoded) != "null" {
-		item.Media = &media.Info{}
-		if err := json.Unmarshal(encoded, item.Media); err != nil {
+		decoded, err := decodeMediaInfoCached(encoded)
+		if err != nil {
 			return indexedMediaSource{}, fmt.Errorf("%w: decode media revalidation snapshot: %w", ErrUnavailable, err)
 		}
+		item.Media = decoded
 	}
 	return completeIndexedMediaSource(ctx, tx, access, snapshot, sourceID, modified, includeSubtitles)
 }

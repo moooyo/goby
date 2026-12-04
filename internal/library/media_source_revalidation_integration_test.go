@@ -136,13 +136,14 @@ func TestMediaRevalidationExecutesNarrowSQLAndOnlyRequestedSubtitleReads(t *test
 			}
 		}
 		// Each independent caption namespace is loaded only on request. The
-		// narrow path must omit all three queries, including bitmap components.
-		wantSubtitles, wantQueries := int64(0), fullQueries-captionQueries
+		// narrow path must omit all three queries, including bitmap components,
+		// and may use fewer total queries via the single-statement fast path.
+		wantSubtitles, maxQueries := int64(0), fullQueries-captionQueries
 		if includeSubtitles {
-			wantSubtitles, wantQueries = captionQueries, fullQueries
+			wantSubtitles, maxQueries = captionQueries, fullQueries
 		}
-		if trace.subtitles.Load() != wantSubtitles || trace.queries.Load() != wantQueries {
-			t.Fatalf("revalidation read unnecessary caption queries: include=%t queries=%d want=%d subtitles=%d want=%d", includeSubtitles, trace.queries.Load(), wantQueries, trace.subtitles.Load(), wantSubtitles)
+		if trace.subtitles.Load() != wantSubtitles || trace.queries.Load() > maxQueries {
+			t.Fatalf("revalidation read unnecessary caption queries: include=%t queries=%d max=%d subtitles=%d want=%d", includeSubtitles, trace.queries.Load(), maxQueries, trace.subtitles.Load(), wantSubtitles)
 		}
 	}
 }
