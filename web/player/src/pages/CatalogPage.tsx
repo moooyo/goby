@@ -184,7 +184,6 @@ function CatalogView({ kind }: { kind: CatalogKind }) {
   const loadingMore = reading === 'more';
   const [error, setError] = useState<{ message: string; retry: ListRead } | null>(null);
   const [menu, setMenu] = useState<'sort' | 'filter' | 'year' | null>(null);
-  const [scrolled, setScrolled] = useState(false);
   const [azIndex, setAzIndex] = useState<PinyinIndex | null>(null);
   const [currentLetter, setCurrentLetter] = useState('');
   const [azBubble, setAzBubble] = useState<{ letter: string; y: number } | null>(null);
@@ -238,17 +237,6 @@ function CatalogView({ kind }: { kind: CatalogKind }) {
     pinyinCache.current?.controller.abort();
     pinyinCache.current = null;
   }, []);
-
-  useEffect(() => {
-    if (!wall) return;
-    const onScroll = () => {
-      const next = window.scrollY > 4;
-      setScrolled(previous => previous === next ? previous : next);
-    };
-    onScroll();
-    window.addEventListener('scroll', onScroll, { passive: true });
-    return () => window.removeEventListener('scroll', onScroll);
-  }, [wall]);
 
   const readMetadata = useCallback(async (connection?: AbortSignal, current: () => boolean = () => true) => {
     if (!api.matchesSession(session) || connection?.aborted || !current()) return;
@@ -662,7 +650,7 @@ function CatalogView({ kind }: { kind: CatalogKind }) {
   const scrollToItem = useCallback((itemId: string, smooth: boolean) => {
     const el = document.querySelector<HTMLElement>(`[data-item-id="${CSS.escape(itemId)}"]`);
     if (!el) return false;
-    const offset = window.innerWidth < 720 ? 136 : 156;
+    const offset = window.innerWidth < 720 ? 68 : 92;
     const top = Math.max(0, window.scrollY + el.getBoundingClientRect().top - offset);
     const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
     azLockUntil.current = performance.now() + (smooth ? 700 : 120);
@@ -734,7 +722,7 @@ function CatalogView({ kind }: { kind: CatalogKind }) {
     const update = () => {
       frame = 0;
       if (performance.now() < azLockUntil.current) return;
-      const offset = (window.innerWidth < 720 ? 136 : 156) + 40;
+      const offset = (window.innerWidth < 720 ? 68 : 92) + 40;
       const cards = document.querySelectorAll<HTMLElement>('.poster-grid [data-item-id]');
       let activeId = items[0]?.Id ?? '';
       for (const card of cards) {
@@ -963,7 +951,7 @@ function CatalogView({ kind }: { kind: CatalogKind }) {
     <main className={`catalog-page catalog-page--${kind}${wholeWallEmpty ? ' is-wall-empty' : ''}`}>
       {wall && <>
         <h1 className="catalog-title is-sr">{kind === 'movies' ? '电影' : '剧集'}</h1>
-        {!wholeWallEmpty && <div className={`catalog-toolbar${scrolled ? ' is-scrolled' : ''}${currentTabEmpty ? ' no-tools' : ''}`}>
+        {!wholeWallEmpty && <div className={`catalog-toolbar${currentTabEmpty ? ' no-tools' : ''}`}>
           {libraries.length > 1 ? <div className={`catalog-genres-wrap${libraryControls.left ? ' has-left' : ''}`}>
             <div className="catalog-genres" aria-label="媒体库" ref={libraryTabsRef}>
               {[{ Id: '', Name: '全部' }, ...libraries].map((item) => {
