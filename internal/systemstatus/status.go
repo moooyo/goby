@@ -69,32 +69,71 @@ const (
 	maximumSampleAge      = 15 * time.Second
 )
 
+// Options controls whether host telemetry sampling is active and whether it
+// probes configured media roots on disk.
+type Options struct {
+	// Enabled enables on-demand OS telemetry sampling (CPU, load, memory).
+	// When false, Snapshot returns lightweight process/host metadata with null
+	// CPU, memory, and storage observations without performing OS I/O.
+	Enabled bool
+	// IncludeStorage probes configured media roots with stat/statfs during
+	// telemetry collection. Requires Enabled; disabled by default so network
+	// media mounts can stay spun down.
+	IncludeStorage bool
+	// Lazy defers the initial telemetry sample until the first Snapshot call
+	// instead of probing eagerly during server startup.
+	Lazy bool
+}
+
 // Collector keeps all operating-system I/O outside requests and its mutex.
 // At most one sampling goroutine may exist, even when a filesystem operation
 // hangs indefinitely. Requests receive a bounded-age observation or nulls.
 type Collector struct {
-	mu          sync.Mutex
-	started     time.Time
-	roots       []string
-	read        readers
-	previousCPU cpuCounters
-	cpuTime     time.Time
-	cpuValid    bool
-	cached      Snapshot
-	cachedAt    time.Time
-	hasCached   bool
-	lastStarted time.Time
-	sampling    chan struct{}
-	closed      bool
+	mu             sync.Mutex
+	started        time.Time
+	roots          []string
+	enabled        bool
+	includeStorage bool
+	read           readers
+	previousCPU    cpuCounters
+	cpuTime        time.Time
+	cpuValid       bool
+	cached         Snapshot
+	cachedAt       time.Time
+	hasCached      bool
+	lastStarted    time.Time
+	sampling       chan struct{}
+	closed         bool
 }
 
 func New(roots []string) *Collector {
-	return newCollector(roots, readers{nativeCPU, nativeMemory, nativeLoad, nativeVolume}, time.Now())
+	return NewWithOptions(roots, Options{Enabled: true, IncludeStorage: true})
+}
+
+func NewWithOptions(roots []string, options Options) *Collector {
+	return newCollectorWithOptions(roots, readers{nativeCPU, nativeMemory, nativeLoad, nativeVolume}, time.Now(), options)
 }
 
 func newCollector(roots []string, read readers, now time.Time) *Collector {
-	c := &Collector{started: now, roots: append([]string(nil), roots...), read: read}
-	c.snapshot(now)
+	return newCollectorWithOptions(roots, read, now, Options{Enabled: true, IncludeStorage: true})
+}
+
+func newCollectorWithOptions(roots []string, read readers, now time.Time, options Options) *Collector {
+	includeStorage := options.Enabled && options.IncludeStorage
+	var storedRoots []string
+	if includeStorage {
+		storedRoots = append([]string(nil), roots...)
+	}
+	c := &Collector{
+		started:        now,
+		roots:          storedRoots,
+		enabled:        options.Enabled,
+		includeStorage: includeStorage,
+		read:           read,
+	}
+	if options.Enabled && !options.Lazy {
+		c.snapshot(now)
+	}
 	return c
 }
 
@@ -111,6 +150,9 @@ func (c *Collector) Close() {
 func (c *Collector) snapshot(now time.Time) Snapshot {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if !c.enabled {
+		return c.emptySnapshot(now)
+	}
 	if !c.closed && c.sampling == nil && (c.lastStarted.IsZero() || now.Sub(c.lastStarted) >= minimumSampleInterval || now.Before(c.lastStarted)) {
 		c.lastStarted, c.sampling = now, make(chan struct{})
 		go c.collect(now)
@@ -128,10 +170,14 @@ func (c *Collector) snapshot(now time.Time) Snapshot {
 }
 
 func (c *Collector) emptySnapshot(now time.Time) Snapshot {
+	storage := Storage{Complete: false, Volumes: []Volume{}}
+	if c.includeStorage {
+		storage = sampleStorage(c.roots, func(string) (string, uint64, uint64, error) { return "", 0, 0, errObservation })
+	}
 	return Snapshot{
 		Timestamp: now.UTC(), UptimeSeconds: max(0, int64(now.Sub(c.started)/time.Second)),
 		Host:    Host{OS: runtime.GOOS, Architecture: runtime.GOARCH, CPUCount: runtime.NumCPU()},
-		Storage: sampleStorage(c.roots, func(string) (string, uint64, uint64, error) { return "", 0, 0, errObservation }),
+		Storage: storage,
 	}
 }
 
@@ -153,7 +199,9 @@ func (c *Collector) collect(now time.Time) {
 	if memory, err := c.read.memory(); err == nil {
 		result.Memory = memory
 	}
-	result.Storage = sampleStorage(c.roots, c.read.volume)
+	if c.includeStorage {
+		result.Storage = sampleStorage(c.roots, c.read.volume)
+	}
 	c.mu.Lock()
 	if !c.closed {
 		c.cached, c.cachedAt, c.hasCached = result, now, true

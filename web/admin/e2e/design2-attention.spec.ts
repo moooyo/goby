@@ -64,6 +64,8 @@ test('global directory warnings use exact registered paths rather than allowed s
   api.handlers.set('GET ' + policyPath, (route) => json(route, policy({ Enabled: true })));
   await page.goto('/admin/access/users');
   const popup = await openAttention(page);
+  expect(api.reads(directoryPath)).toHaveLength(0);
+  await popup.getByRole('button', { name: 'Check storage', exact: true }).click();
   const warnings = popup.locator('[data-check="directory"]');
   await expect(warnings).toHaveCount(2);
   await expect(warnings.locator('small').filter({ hasText: /^\/media/ })).toHaveText(['/media/archive', '/media/archive/']);
@@ -149,11 +151,15 @@ test('optional refresh failures retain stale warnings without invalidating serve
   api.handlers.set('GET ' + policyPath, (route) => json(route, policy()));
   await page.goto('/admin/');
   const popup = await openAttention(page);
+  expect(api.reads(directoryPath)).toHaveLength(0);
+  const checkStorage = popup.getByRole('button', { name: 'Check storage', exact: true });
+  await checkStorage.click();
   await expect(popup.locator('[data-check="directory"] small:first-of-type')).toHaveText('/media/archive');
   await expect(popup.locator('[data-check="backup-rules"]')).toBeVisible();
   api.handlers.set('GET ' + directoryPath, (route) => json(route, { Error: { Code: 'storage_unavailable', Message: 'Directory checks failed.' } }, 503));
   api.handlers.set('GET ' + policyPath, (route) => json(route, { Error: { Code: 'database_unavailable', Message: 'Policy checks failed.' } }, 503));
   const refresh = popup.getByRole('button', { name: 'Refresh attention checks', exact: true });
+  await checkStorage.click();
   await refresh.click();
   await expect(popup.locator('[data-check="directory"]')).toHaveAttribute('data-stale', 'true');
   await expect(popup.locator('[data-check="backup-rules"]')).toHaveAttribute('data-stale', 'true');
@@ -165,6 +171,7 @@ test('optional refresh failures retain stale warnings without invalidating serve
 
   installDirectories(api, [directory('/media/archive'), directory(library.Paths[0]), directory(seriesLibrary.Paths[0])]);
   api.handlers.set('GET ' + policyPath, (route) => json(route, policy({ Enabled: true })));
+  await checkStorage.click();
   await refresh.click();
   await expect(popup.locator('[data-check="directory"], [data-check="backup-rules"], [data-check="directory-status"], [data-check="backup-status"]')).toHaveCount(0);
   await expect(popup.getByText('No issues reported by the available server status checks.', { exact: true })).toBeVisible();

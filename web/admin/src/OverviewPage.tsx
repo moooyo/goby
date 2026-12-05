@@ -74,7 +74,7 @@ function TaskProgress({ label, run }: { label: string; run: Pick<TaskRun, 'State
 
 export function OverviewPage({ status, currentUserId, onNavigate, onNavigationGuardChange }: OverviewProps) {
   const { t, locale } = useTranslation();
-  const { overview, system, directories, backup, successfulBackup, tasks, jobs, libraries, settings, attention, refresh } = status;
+  const { overview, system, directories, backup, successfulBackup, tasks, jobs, libraries, settings, attention, refresh, checkDirectories } = status;
   const [busy, setBusy] = useState(false);
   const [issue, setIssue] = useState<unknown>();
   const [uncertain, setUncertain] = useState(false);
@@ -105,6 +105,7 @@ export function OverviewPage({ status, currentUserId, onNavigate, onNavigationGu
 
   const uptime = system.data && t('Up for {duration}', { duration: formatUptime(system.data.UptimeSeconds, locale) });
   const db = overview.data?.Database;
+  const storageChecked = directories.loading || directories.data !== undefined || directories.error != null;
   const storage = [...new Map((directories.data?.Items ?? []).map((directory) => [directory.Path, directory])).values()];
   const full = storage.filter((directory) => directoryCapacity(directory).warning).length;
   const unreadable = storage.filter((directory) => directoryReadAccess(directory) === false).length;
@@ -125,10 +126,10 @@ export function OverviewPage({ status, currentUserId, onNavigate, onNavigationGu
     { label: 'Database', value: t(db?.Status ? databaseHealthy(db.Status) ? 'Normal' : 'Database needs attention' : 'Unknown'),
       note: db ? [db.Engine, t(databaseHealthy(db.Status) ? 'Connected' : db.Status)].filter(Boolean).join(' · ') : undefined,
       tone: db?.Status ? databaseHealthy(db.Status) ? 'ok' : 'error' : 'unknown', target: { page: 'settings' }, observation: overview },
-    { label: 'Storage', value: t(full === 1 ? '{count} directory low on space' : full > 1 ? '{count} directories low on space' : unreadable ? 'Directory access needs attention'
+    { label: 'Storage', value: t(!storageChecked ? 'On demand' : full === 1 ? '{count} directory low on space' : full > 1 ? '{count} directories low on space' : unreadable ? 'Directory access needs attention'
       : !directories.data || attention.unknownDirectories ? 'Unknown' : storage.length ? 'Normal' : 'No registered media directories', { count: count(full) }),
-      note: fullest ? `${fullest.path} · ${t('Used {percent}%', { percent: count(fullest.capacity.percent!) })}` : undefined,
-      tone: full || unreadable ? 'warning' : !directories.data || attention.unknownDirectories ? 'unknown' : 'ok', target: libraryTarget, observation: directories },
+      note: !storageChecked ? t('Not checked automatically') : fullest ? `${fullest.path} · ${t('Used {percent}%', { percent: count(fullest.capacity.percent!) })}` : undefined,
+      tone: !storageChecked ? 'unknown' : full || unreadable ? 'warning' : !directories.data || attention.unknownDirectories ? 'unknown' : 'ok', target: libraryTarget, observation: directories },
     { label: 'Transcoding', value: t(transcode?.Available ? 'Available' : transcode?.Limit === 0 ? 'Disabled' : 'Not available'),
       note: transcode?.Available ? [acceleration || (transcode.HardwareActive != null && t('Hardware jobs: {count}', { count: count(transcode.HardwareActive) })),
         transcode.Active != null && (transcode.Limit != null ? t('{active} / {limit} slots', { active: count(transcode.Active), limit: count(transcode.Limit) }) : t('{count} active', { count: count(transcode.Active) }))].filter(Boolean).join(' · ') : undefined,
@@ -169,6 +170,7 @@ export function OverviewPage({ status, currentUserId, onNavigate, onNavigationGu
     <div className="ov-page-heading"><div><h1>{t('Overview')}</h1><div className="ov-server-line"><strong>{overview.data?.Server.Name ?? t(overview.error ? 'Server unavailable' : 'Connecting…')}</strong>
       {overview.data && <span className="mono">goby {overview.data.Server.Version}</span>}{uptime && <span>{uptime}</span>}</div></div>
       <div className="ov-heading-actions"><button type="button" className="ov-icon-button" aria-label={t('Refresh overview')} title={t('Refresh overview')} onClick={refresh}><RefreshRounded /></button>
+        <button type="button" className="ov-button" onClick={checkDirectories} disabled={directories.loading}>{t(directories.loading ? 'Checking storage…' : 'Check storage')}</button>
         <button type="button" className="ov-button" onClick={() => void startScan()} disabled={busy || showUnconfirmed || scanQueued || (submitted && tasks.loading) || !scanTask?.Enabled || tasks.error != null || jobs.error != null}><ScanOutlined />{t(busy ? 'Requesting…' : 'Scan all libraries')}</button></div>
     </div>
     {(issue != null || showUnconfirmed) && <div className="ov-notice" role="alert"><WarningAmberRounded /><span>{issue != null && t(errorText(issue))}{showUnconfirmed && <small>{t('The task outcome is unknown. Check task status before making another request.')}</small>}</span>{link(tasksTarget, 'Open tasks')}</div>}

@@ -1,4 +1,4 @@
-import { adminApi } from './api';
+import { adminApi } from './api.ts';
 import type { Job, Library } from './api';
 
 // The jobs endpoint returns at most this many recent admissions, with no

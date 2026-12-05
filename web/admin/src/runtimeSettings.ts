@@ -1,4 +1,4 @@
-import { normalizeX264Options } from './x264Options';
+import { normalizeX264Options } from './x264Options.ts';
 
 export const runtimeFields = ['Network', 'Hardware', 'Threads', 'H264', 'HEVC', 'SoftwareToneMapping', 'VulkanToneMapping', 'Transcoding', 'TranscodingTempPath', 'SoftwareToneMapOptions', 'CodecConfigurations', 'EnableThrottling', 'GeneratedHLSWindows', 'EnableVideoPlaybackTranscoding', 'EnableAudioPlaybackTranscoding', 'EnablePlaybackRemuxing', 'ExtractionThreadCount', 'CodecProfileLimits', 'SubtitleOptions'] as const;
 export type RuntimeField = typeof runtimeFields[number];

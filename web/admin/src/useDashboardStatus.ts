@@ -38,8 +38,8 @@ const readLibraries = async (signal: AbortSignal) => {
 };
 const readSettings = (signal: AbortSignal) => adminApi.getSettings({ signal });
 
-function useObservation<T>(load: (signal: AbortSignal) => Promise<T>, interval: number, revision: number, enabled = true) {
-  const [snapshot, setSnapshot] = useState<Observation<T>>({ loading: true });
+function useObservation<T>(load: (signal: AbortSignal) => Promise<T>, interval: number | null, revision: number, enabled = true) {
+  const [snapshot, setSnapshot] = useState<Observation<T>>(() => ({ loading: enabled }));
   useEffect(() => {
     if (!enabled) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -73,7 +73,7 @@ function useObservation<T>(load: (signal: AbortSignal) => Promise<T>, interval: 
         if (abort) request.signal.removeEventListener('abort', abort);
         if (pending === request) {
           pending = undefined;
-          if (!document.hidden) timer = setTimeout(() => void read(), interval);
+          if (interval !== null && interval > 0 && !document.hidden) timer = setTimeout(() => void read(), interval);
         }
       }
     }
@@ -81,7 +81,7 @@ function useObservation<T>(load: (signal: AbortSignal) => Promise<T>, interval: 
       if (document.hidden) {
         stop();
         setSnapshot((previous) => ({ ...previous, loading: false }));
-      } else void read();
+      } else if (interval !== null && interval > 0) void read();
     }
     document.addEventListener('visibilitychange', visibilityChanged);
     void read();
@@ -95,13 +95,15 @@ function useObservation<T>(load: (signal: AbortSignal) => Promise<T>, interval: 
 export function useDashboardStatus(isOverview: boolean, attentionOpen: boolean, needsLibraryName: boolean) {
   const { t, locale } = useTranslation();
   const [revision, setRevision] = useState(0);
+  const [directoryRevision, setDirectoryRevision] = useState(0);
   const refresh = useCallback(() => setRevision((value) => value + 1), []);
+  const checkDirectories = useCallback(() => setDirectoryRevision((value) => value + 1), []);
   const liveInterval = isOverview ? 5_000 : 30_000;
-  // Uptime and running work are live; avoid re-counting the entire catalog or
-  // enumerating every registered directory every five seconds.
+  // System status and storage directory observations are never polled on a
+  // timer so idle admin tabs do not wake mounted network storage.
   const overview = useObservation(readOverview, 30_000, revision);
-  const system = useObservation(readSystem, liveInterval, revision);
-  const directories = useObservation(readDirectories, 30_000, revision);
+  const system = useObservation(readSystem, null, revision);
+  const directories = useObservation(readDirectories, null, directoryRevision, directoryRevision > 0);
   const backup = useObservation(readBackupPolicy, 30_000, revision);
   const successfulBackup = useObservation(readSuccessfulBackup, 60_000, revision, isOverview);
   // Detailed task and scan reads are only needed with the overview or bell
@@ -113,7 +115,7 @@ export function useDashboardStatus(isOverview: boolean, attentionOpen: boolean, 
   const settings = useObservation(readSettings, 30_000, revision);
   const attention = useMemo(() => dashboardAttention({ overview, system, directories, backup, tasks, jobs, libraries, settings }, t, locale),
     [overview, system, directories, backup, tasks, jobs, libraries, settings, t, locale]);
-  return { overview, system, directories, backup, successfulBackup, tasks, jobs, libraries, settings, attention, refresh };
+  return { overview, system, directories, backup, successfulBackup, tasks, jobs, libraries, settings, attention, refresh, checkDirectories };
 }
 
 export type DashboardStatus = ReturnType<typeof useDashboardStatus>;

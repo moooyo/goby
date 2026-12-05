@@ -50,6 +50,8 @@ type Config struct {
 	RealtimeWatch             bool
 	RealtimeWatchDebounce     time.Duration
 	RealtimeWatchMaxWatches   int
+	HostStatusEnabled         bool
+	HostStatusMediaStorage    bool
 }
 
 func Load() (Config, error) {
@@ -97,6 +99,14 @@ func Load() (Config, error) {
 	c.RealtimeWatchMaxWatches, err = strconv.Atoi(env("GOBY_REALTIME_WATCH_MAX_WATCHES", "4096"))
 	if err != nil {
 		return Config{}, fmt.Errorf("GOBY_REALTIME_WATCH_MAX_WATCHES must be an integer")
+	}
+	c.HostStatusEnabled, err = strconv.ParseBool(env("GOBY_HOST_STATUS_ENABLED", "false"))
+	if err != nil {
+		return Config{}, fmt.Errorf("GOBY_HOST_STATUS_ENABLED must be a boolean")
+	}
+	c.HostStatusMediaStorage, err = strconv.ParseBool(env("GOBY_HOST_STATUS_MEDIA_STORAGE", "false"))
+	if err != nil {
+		return Config{}, fmt.Errorf("GOBY_HOST_STATUS_MEDIA_STORAGE must be a boolean")
 	}
 	c.CookieSecure, err = strconv.ParseBool(env("GOBY_COOKIE_SECURE", "true"))
 	if err != nil {
