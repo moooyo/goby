@@ -21,13 +21,14 @@ var analysisPacketLine = regexp.MustCompile(`^demuxer -> ist_index:([0-9]+):([0-
 // Membership proves an original timestamp candidate, not a packet-position
 // identity for the decoded frame. It does not rule out every decoder repair.
 type analysisPacketPTS struct {
-	streamIndex int
-	mediaType   string
-	timeBase    *big.Rat
-	maxPackets  int
-	packets     int
-	observeOnly bool
-	pending     map[string]struct{}
+	streamIndex     int
+	mediaType       string
+	timeBase        *big.Rat
+	maxPackets      int
+	packets         int
+	observeOnly     bool
+	allowMissingPTS bool
+	pending         map[string]struct{}
 }
 
 // newAnalysisPacketPTSAudit validates original packet timestamps without
@@ -70,6 +71,13 @@ func (audit *analysisPacketPTS) line(line string) (bool, error) {
 	}
 	if fields[3] != audit.mediaType {
 		return true, fmt.Errorf("analysis source packet media type changed")
+	}
+	if audit.allowMissingPTS && audit.observeOnly && fields[4] == "NOPTS" {
+		audit.packets++
+		if audit.packets > audit.maxPackets {
+			return true, fmt.Errorf("%w: source packet timestamps", ErrAnalysisBudget)
+		}
+		return true, nil
 	}
 	pts, err := analysisPTSInteger(fields[4])
 	if err != nil {
