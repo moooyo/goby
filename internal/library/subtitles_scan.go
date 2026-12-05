@@ -452,6 +452,7 @@ func (state *scanState) persistSubtitlesTx(tx pgx.Tx, itemID, relative string, p
 		return nil
 	}
 	var activeJSON []byte
+	var detachedPaths []string
 	var total, highest int
 	// QueryRow keeps every write-side query on the cancellation-shielded owned
 	// transaction, whose session also holds the scanner's advisory lock.
@@ -461,10 +462,16 @@ func (state *scanState) persistSubtitlesTx(tx pgx.Tx, itemID, relative string, p
 		'Tag', source_hash, 'Size', file_size, 'ModifiedAt', modified_at,
 		'Codec', codec, 'Language', language, 'Title', title,
 		'IsDefault', is_default, 'IsForced', is_forced, 'IsHearingImpaired', is_hearing_impaired, 'MIMEType', mime_type))
-		FILTER (WHERE active AND NOT detached), '[]'::jsonb) FROM item_subtitles WHERE item_id = $1`, itemID).
-		Scan(&activeJSON)
+		FILTER (WHERE active AND NOT detached), '[]'::jsonb),
+		COALESCE(array_agg(relative_path) FILTER (WHERE active AND detached), ARRAY[]::text[])
+		FROM item_subtitles WHERE item_id = $1`, itemID).
+		Scan(&activeJSON, &detachedPaths)
 	if err != nil {
 		return err
+	}
+	detachedSet := make(map[string]struct{}, len(detachedPaths))
+	for _, path := range detachedPaths {
+		detachedSet[path] = struct{}{}
 	}
 	var active []subtitleScanSnapshot
 	if err := json.Unmarshal(activeJSON, &active); err != nil {
@@ -496,6 +503,9 @@ func (state *scanState) persistSubtitlesTx(tx pgx.Tx, itemID, relative string, p
 	// current owned snapshot. A cached media probe or matching stat is not enough.
 	unchanged := len(retire) == 0
 	for path, entry := range inspected {
+		if _, isDetached := detachedSet[path]; isDetached {
+			continue
+		}
 		previous, exists := previousByPath[path]
 		if !exists || !previous.matches(entry.source) {
 			unchanged = false
@@ -522,6 +532,9 @@ func (state *scanState) persistSubtitlesTx(tx pgx.Tx, itemID, relative string, p
 	// tracks receive reproducible ascending indexes in their first scan.
 	paths := make([]string, 0, len(inspected))
 	for path := range inspected {
+		if _, isDetached := detachedSet[path]; isDetached {
+			continue
+		}
 		paths = append(paths, path)
 	}
 	sort.Strings(paths)

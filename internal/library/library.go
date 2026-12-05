@@ -233,6 +233,7 @@ type Store struct {
 	seriesNFOAuditRunning      atomic.Bool
 	localNFORereadRunning      atomic.Bool
 	localBackdropRereadRunning atomic.Bool
+	detachedMetadataOpRunning  atomic.Bool
 	backdropExecution          localBackdropExecution
 
 	rootBindingAnchors   map[string]rootBindingAnchor

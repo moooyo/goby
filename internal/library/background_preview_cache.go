@@ -113,6 +113,15 @@ func (c *backgroundPreviewMetadataCache) invalidateRootPath(rootPath string) {
 	}
 }
 
+func (c *backgroundPreviewMetadataCache) invalidateAll() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clear(c.entries)
+}
+
 // WithBackgroundPreviewMetadataCache enables bounded in-memory caching of
 // background preview descriptors keyed by indexed source snapshot.
 func WithBackgroundPreviewMetadataCache(ttl time.Duration) Option {
