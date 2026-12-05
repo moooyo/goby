@@ -17,7 +17,7 @@ func (s *Server) startActivityRetention() {
 	s.activityCancel, s.activityDone = cancel, make(chan struct{})
 	go func() {
 		defer close(s.activityDone)
-		ticker := time.NewTicker(time.Minute)
+		ticker := time.NewTicker(time.Hour)
 		defer ticker.Stop()
 		for {
 			select {

@@ -239,6 +239,11 @@ func (s *Store) dispatchOneSchedule(ctx context.Context, excluded ...string) (bo
 		if err != nil {
 			return pauseSchedule(tx, trigger.ID, err)
 		}
+		if skipEmpty, skipErr := s.shouldSkipEmptyScheduledRun(tx, definition.Key); skipErr != nil {
+			return skipErr
+		} else if skipEmpty {
+			return advanceSchedule(tx, trigger.ID, due)
+		}
 		if due.Count > 1 {
 			if err := recordMissedOccurrences(tx, trigger, due.First, due.Penultimate, due.Count-1); err != nil {
 				return err
@@ -253,6 +258,41 @@ func (s *Store) dispatchOneSchedule(ctx context.Context, excluded ...string) (bo
 		return false, err
 	}
 	return processed, nil
+}
+
+// shouldSkipEmptyScheduledRun avoids writing empty task_runs, task_occurrences,
+// and activity_entries rows on periodic 15m/1h scan-ingest recovery ticks when
+// the backing queue has no due work. Unavailable executors still admit normally
+// so unavailability stays visible, and system-event/startup/manual triggers are
+// unaffected.
+func (s *Store) shouldSkipEmptyScheduledRun(tx library.OwnedTx, key string) (bool, error) {
+	var query string
+	switch key {
+	case library.TaskLocalMetadataIngestKey:
+		query = `SELECT EXISTS(SELECT 1 FROM local_metadata_ingest WHERE import_nfo AND nfo_retry_at<=clock_timestamp())`
+	case library.TaskLocalArtworkIngestKey:
+		query = `SELECT EXISTS(SELECT 1 FROM local_metadata_ingest WHERE import_images AND images_retry_at<=clock_timestamp())`
+	case library.TaskOnlineMetadataIngestKey:
+		query = `SELECT EXISTS(SELECT 1 FROM local_metadata_ingest WHERE enrich_online AND NOT import_nfo)`
+	case library.TaskVideoSeekIngestKey:
+		query = `SELECT EXISTS(SELECT 1 FROM video_seek_ingest WHERE indexes IS NULL AND retry_at<=clock_timestamp())
+			OR EXISTS(SELECT 1 FROM audio_timing_ingest WHERE completed_at IS NULL AND retry_at<=clock_timestamp())`
+	case library.TaskDolbyVisionVerificationKey:
+		query = `SELECT EXISTS(SELECT 1 FROM dolby_vision_verifications WHERE evidence IS NULL AND retry_at<=clock_timestamp())`
+	case library.TaskNFORecoveryKey:
+		query = `SELECT EXISTS(SELECT 1 FROM local_nfo_recovery_work WHERE status IN ('pending','verify_outcome') AND retry_at<=clock_timestamp())`
+	default:
+		return false, nil
+	}
+	entry, ok := s.executors.lookup(key)
+	if !ok || !entry.Executor.Available() {
+		return false, nil
+	}
+	var hasDue bool
+	if err := tx.QueryRow(query).Scan(&hasDue); err != nil {
+		return false, err
+	}
+	return !hasDue, nil
 }
 
 // NextDue excludes suspended calculations while retaining their stored recovery

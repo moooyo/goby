@@ -4,9 +4,7 @@ package library
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -17,6 +15,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/moooyo/goby/internal/database"
 )
 
 type scanLookupPlanTrace struct {
@@ -123,8 +122,11 @@ func (fixture *scanLookupPlanFixture) exact(t *testing.T, state *scanState, rela
 	if !reflect.DeepEqual(queries[0].Args, wantArgs) {
 		t.Fatalf("exact lookup changed mode or scalar root/path parameters: got=%#v want=%#v", queries[0].Args, wantArgs)
 	}
-	if role == scannedRoleOrdinary && fmt.Sprintf("%x", sha256.Sum256([]byte(queries[0].SQL))) != "b7271c000186262bfd77665fe1ba1f739c88bd7d7edc9844753a31d43d2524a1" {
-		t.Fatal("ordinary lookup changed its SQL text")
+	if role == scannedRoleOrdinary {
+		wantSQL := "SELECT " + storedFileColumns + ", (" + database.OrdinaryItemRoleSQL("items") + ") FROM items WHERE root_id = $1 AND relative_path = $2"
+		if queries[0].SQL != wantSQL {
+			t.Fatalf("ordinary lookup changed its SQL text:\ngot:  %s\nwant: %s", queries[0].SQL, wantSQL)
+		}
 	}
 	return stored, queries[0]
 }
