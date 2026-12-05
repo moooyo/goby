@@ -9,6 +9,7 @@ import (
 	"os"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -184,14 +185,29 @@ func audioWaveformStreams(info Info) ([]Stream, error) {
 	return streams, nil
 }
 
+func audioWaveformContainerAllowsDTSOnly(container string) bool {
+	return strings.EqualFold(strings.TrimSpace(container), "avi")
+}
+
 func audioWaveformArgs(stream Stream) []string {
+	return audioWaveformArgsForContainer("", stream)
+}
+
+func audioWaveformArgsForContainer(container string, stream Stream) []string {
 	filter := "aformat=sample_fmts=flt,asettb=expr=1/" + strconv.Itoa(stream.SampleRate) + ",ashowinfo@audio_waveform"
-	return []string{"-hide_banner", "-nostdin", "-nostats", "-loglevel", "repeat+level+info", "-debug_ts", "-xerror", "-max_alloc", "268435456", "-copyts", "-fflags", "+nofillin-genpts", "-threads", "1", "-filter_threads", "1", "-filter_complex_threads", "1", "-reinit_filter", "0", "-protocol_whitelist", "file,pipe", "-format_whitelist", probeFormats,
-		"-vn", "-sn", "-dn", "-i", "/proc/self/fd/3", "-map", "0:" + strconv.Itoa(stream.Index), "-vn", "-sn", "-dn", "-map_metadata", "-1", "-map_chapters", "-1", "-af", filter, "-c:a", "pcm_f32le", "-threads:a", "1", "-f", "f32le", "-flush_packets", "1", "pipe:1"}
+	args := []string{"-hide_banner", "-nostdin", "-nostats", "-loglevel", "repeat+level+info", "-debug_ts"}
+	// AVI containers routinely carry leading/trailing chunk-boundary audio
+	// padding that logs a single non-fatal decoder packet error before/after
+	// clean frames; omit -xerror for AVI and bound [error] lines in the sink.
+	if !audioWaveformContainerAllowsDTSOnly(container) {
+		args = append(args, "-xerror")
+	}
+	return append(args, "-max_alloc", "268435456", "-copyts", "-fflags", "+nofillin-genpts", "-threads", "1", "-filter_threads", "1", "-filter_complex_threads", "1", "-reinit_filter", "0", "-protocol_whitelist", "file,pipe", "-format_whitelist", probeFormats,
+		"-vn", "-sn", "-dn", "-i", "/proc/self/fd/3", "-map", "0:"+strconv.Itoa(stream.Index), "-vn", "-sn", "-dn", "-map_metadata", "-1", "-map_chapters", "-1", "-af", filter, "-c:a", "pcm_f32le", "-threads:a", "1", "-f", "f32le", "-flush_packets", "1", "pipe:1")
 }
 
 func extractAudioWaveformTrack(ctx context.Context, source *os.File, info Info, stream Stream, ffmpeg *analysisTool, timeout time.Duration, progress func(int64)) (AudioWaveformTrack, error) {
-	log, err := newAudioWaveformLog(stream, info.DurationTicks)
+	log, err := newAudioWaveformLogForContainer(info.Container, stream, info.DurationTicks)
 	if err != nil {
 		return AudioWaveformTrack{}, err
 	}
@@ -204,7 +220,7 @@ func extractAudioWaveformTrack(ctx context.Context, source *os.File, info Info, 
 	// source plus a bounded leading/trailing decoder window without truncation.
 	maxFrames := ((info.DurationTicks+2*TicksPerSecond)*int64(stream.SampleRate) + TicksPerSecond - 1) / TicksPerSecond
 	limit := maxFrames * int64(stream.Channels) * 4
-	err = runAudioWaveformProcess(ctx, source, ffmpeg, audioWaveformArgs(stream), timeout, limit, log, func(reader io.Reader) error {
+	err = runAudioWaveformProcess(ctx, source, ffmpeg, audioWaveformArgsForContainer(info.Container, stream), timeout, limit, log, func(reader io.Reader) error {
 		buffer := make([]byte, audioWaveformFrameSamples*stream.Channels*4)
 		lastProgress := int64(-1)
 		for {

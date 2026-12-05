@@ -242,3 +242,71 @@ func TestAudioWaveformLogIsBoundedAndReleasesMissingMetadata(t *testing.T) {
 		t.Fatal("unbounded log line")
 	}
 }
+
+func TestAudioWaveformAVICompatibilityAndNonAVIStrictness(t *testing.T) {
+	stream := Stream{Index: 1, CodecType: "audio", Channels: 2, SampleRate: 48000, TimeBase: "1/24000"}
+	pcm := waveformTestPCM(1536, .25, -.25)
+	aviDemux := "[aist#0:1/ac3 @ 0x1] [info] demuxer -> ist_index:0:1 type:audio pkt_pts:NOPTS pkt_pts_time:NOPTS pkt_dts:0 pkt_dts_time:0 duration:768 duration_time:0.032\n"
+	decErr := "[aist#0:1/ac3 @ 0x1] [dec:ac3 @ 0x2] [error] Error submitting packet to decoder: Invalid data found when processing input\n"
+	frameLine := fmt.Sprintf("[ashowinfo@audio_waveform @ 0x3] [info] n:0 pts:0 pts_time:0 fmt:flt channels:2 chlayout:stereo rate:48000 nb_samples:1536 checksum:%08X plane_checksums: [ %08X ]\n", analysisPCMChecksum(pcm), analysisPCMChecksum(pcm))
+
+	// Non-AVI containers still reject NOPTS packet timestamps and decoder errors.
+	strict, err := newAudioWaveformLogForContainer("matroska", stream, TicksPerSecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := strict.Write([]byte(aviDemux)); !errors.Is(err, ErrAnalysisUnproven) {
+		t.Fatalf("non-AVI accepted NOPTS packet: %v", err)
+	}
+	strictErr, _ := newAudioWaveformLogForContainer("matroska", stream, TicksPerSecond)
+	if _, err := strictErr.Write([]byte(decErr)); !errors.Is(err, ErrAnalysisUnproven) {
+		t.Fatalf("non-AVI accepted decoder error: %v", err)
+	}
+
+	// AVI accepts NOPTS demuxer lines and bounded leading/trailing framing errors.
+	aviLog, err := newAudioWaveformLogForContainer("avi", stream, TicksPerSecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := aviLog.Write([]byte(aviDemux + decErr + frameLine)); err != nil {
+		t.Fatalf("AVI waveform log rejected valid stream: %v", err)
+	}
+	aviLog.Close(nil)
+	frame, err := aviLog.next(context.Background())
+	if err != nil || frame.pts != 0 || frame.samples != 1536 || frame.checksum != analysisPCMChecksum(pcm) {
+		t.Fatalf("AVI frame %+v %v", frame, err)
+	}
+	if _, err := aviLog.next(context.Background()); err != io.EOF {
+		t.Fatalf("expected EOF, got %v", err)
+	}
+	if err := aviLog.result(); err != nil {
+		t.Fatalf("AVI log result: %v", err)
+	}
+
+	// AVI still rejects excessive decoder errors and any fatal error.
+	tooMany, _ := newAudioWaveformLogForContainer("avi", stream, TicksPerSecond)
+	for i := range aviWaveformMaxDecoderErrors {
+		if _, err := tooMany.Write([]byte(decErr)); err != nil {
+			t.Fatalf("error %d within AVI bound failed: %v", i+1, err)
+		}
+	}
+	if _, err := tooMany.Write([]byte(decErr)); !errors.Is(err, ErrAnalysisUnproven) {
+		t.Fatalf("AVI accepted decoder errors past bound: %v", err)
+	}
+	fatalLog, _ := newAudioWaveformLogForContainer("avi", stream, TicksPerSecond)
+	if _, err := fatalLog.Write([]byte("[fatal] unrecoverable\n")); !errors.Is(err, ErrAnalysisUnproven) {
+		t.Fatalf("AVI accepted fatal error: %v", err)
+	}
+
+	aviArgs := strings.Join(audioWaveformArgsForContainer("avi", stream), " ")
+	if strings.Contains(aviArgs, "-xerror") {
+		t.Fatalf("AVI args should omit -xerror: %s", aviArgs)
+	}
+	if !strings.Contains(aviArgs, "-map 0:1 -vn -sn -dn") || !strings.Contains(aviArgs, "ashowinfo@audio_waveform") {
+		t.Fatalf("AVI args missing stream mapping or ashowinfo: %s", aviArgs)
+	}
+	mkvArgs := strings.Join(audioWaveformArgsForContainer("matroska", stream), " ")
+	if !strings.Contains(mkvArgs, "-xerror") {
+		t.Fatalf("non-AVI args must retain -xerror: %s", mkvArgs)
+	}
+}

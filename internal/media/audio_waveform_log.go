@@ -19,19 +19,26 @@ type audioWaveformFrame struct {
 	checksum uint32
 }
 
+const aviWaveformMaxDecoderErrors = 8
+
 type audioWaveformLog struct {
-	mu                sync.Mutex
-	stream            Stream
-	audit             *analysisPacketPTS
-	pending           []byte
-	frames            chan audioWaveformFrame
-	done              chan struct{}
-	count, frameLimit int
-	err               error
-	closed            bool
+	mu                              sync.Mutex
+	stream                          Stream
+	audit                           *analysisPacketPTS
+	pending                         []byte
+	frames                          chan audioWaveformFrame
+	done                            chan struct{}
+	count, frameLimit               int
+	decoderErrors, maxDecoderErrors int
+	err                             error
+	closed                          bool
 }
 
 func newAudioWaveformLog(stream Stream, duration int64) (*audioWaveformLog, error) {
+	return newAudioWaveformLogForContainer("", stream, duration)
+}
+
+func newAudioWaveformLogForContainer(container string, stream Stream, duration int64) (*audioWaveformLog, error) {
 	// Tiny source frames may produce more records than the usual codec block
 	// size. The finite packet and process byte budgets still bound work.
 	packets := min(int((duration/TicksPerSecond+3)*int64(stream.SampleRate)), 32_000_000)
@@ -39,7 +46,14 @@ func newAudioWaveformLog(stream Stream, duration int64) (*audioWaveformLog, erro
 	if err != nil {
 		return nil, err
 	}
-	return &audioWaveformLog{stream: stream, audit: audit, frames: make(chan audioWaveformFrame, 4096), done: make(chan struct{}), frameLimit: packets}, nil
+	maxErrors := 0
+	if audioWaveformContainerAllowsDTSOnly(container) {
+		// RIFF/AVI does not store per-packet audio PTS (demuxer emits NOPTS) and
+		// frequently carries leading/trailing chunk-boundary padding frames.
+		audit.allowMissingPTS = true
+		maxErrors = aviWaveformMaxDecoderErrors
+	}
+	return &audioWaveformLog{stream: stream, audit: audit, frames: make(chan audioWaveformFrame, 4096), done: make(chan struct{}), frameLimit: packets, maxDecoderErrors: maxErrors}, nil
 }
 
 func (log *audioWaveformLog) Write(data []byte) (int, error) {
@@ -80,8 +94,15 @@ func (log *audioWaveformLog) Write(data []byte) (int, error) {
 }
 
 func (log *audioWaveformLog) line(line string) error {
-	if strings.Contains(line, "[error]") || strings.Contains(line, "[fatal]") || strings.Contains(line, "[panic]") {
+	if strings.Contains(line, "[fatal]") || strings.Contains(line, "[panic]") {
 		return fmt.Errorf("%w: waveform decoder error", ErrAnalysisUnproven)
+	}
+	if strings.Contains(line, "[error]") {
+		log.decoderErrors++
+		if log.decoderErrors > log.maxDecoderErrors {
+			return fmt.Errorf("%w: waveform decoder error", ErrAnalysisUnproven)
+		}
+		return nil
 	}
 	if _, err := log.audit.line(line); err != nil {
 		return fmt.Errorf("%w: waveform source PTS: %v", ErrAnalysisUnproven, err)
