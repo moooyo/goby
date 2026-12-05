@@ -29,6 +29,8 @@ type Subtitle struct {
 	ModifiedAt                                      time.Time
 	// Owned tracks are database-backed derivatives without a sidecar pathname.
 	Owned bool `json:"-"`
+	// Detached tracks are stored in local GOBY_METADATA_DIR instead of beside media.
+	Detached bool `json:"-"`
 }
 
 // SubtitleContent contains a validated source, before output conversion.
@@ -49,13 +51,13 @@ type storedSubtitle struct {
 
 const subtitleColumns = `s.stream_index, s.codec, s.language, s.title, s.mime_type,
 	s.source_hash, s.is_default, s.is_forced, s.is_hearing_impaired,
-	s.file_size, s.modified_at, s.relative_path, s.file_identity, s.change_time_ns, s.root_id`
+	s.file_size, s.modified_at, s.relative_path, s.file_identity, s.change_time_ns, s.root_id, s.detached`
 
 func scanStoredSubtitle(row rowScanner, additional ...any) (storedSubtitle, error) {
 	var source storedSubtitle
 	destinations := []any{&source.Index, &source.Codec, &source.Language, &source.Title,
 		&source.MIMEType, &source.Tag, &source.IsDefault, &source.IsForced, &source.IsHearingImpaired,
-		&source.Size, &source.ModifiedAt, &source.relativePath, &source.identity, &source.changeTimeNs, &source.rootID}
+		&source.Size, &source.ModifiedAt, &source.relativePath, &source.identity, &source.changeTimeNs, &source.rootID, &source.Detached}
 	if err := row.Scan(append(destinations, additional...)...); err != nil {
 		return storedSubtitle{}, err
 	}

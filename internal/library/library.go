@@ -164,6 +164,7 @@ type storeOptions struct {
 	seekIndexYield       bool
 	dolbyVisionVerifier  dolbyVisionVerifier
 	nfoRecoveryPaths          []string
+	metadataDir               string
 	localWatcher              *LocalDirectoryWatcherOptions
 	backgroundPreviewCacheTTL time.Duration
 
@@ -200,6 +201,7 @@ type Store struct {
 	seekIndexYield       *seekIndexYieldPolicy
 	dolbyVisionVerifier  dolbyVisionVerifier
 	nfoRecoveryRoots     map[string]struct{}
+	metadataStore        *metadataStore
 	localWatcher         *localDirectoryWatcher
 	imageInspection        artwork.InspectionCache
 	onlineIngestNegative   onlineIngestNegativeCache

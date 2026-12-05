@@ -96,7 +96,12 @@ func (s *Store) GenerateSubtitleTimelineWithExternal(ctx context.Context, job Su
 		}
 		defer parent.Close()
 		sourceName := filepath.Base(snapshot.relativePath)
-		directory, err := openSubtitleTimelineDirectory(parent, sourceName, true)
+		var directory *os.Root
+		if s.metadataStore != nil {
+			directory, err = s.metadataStore.OpenItemBucket(metadataBucketSubtitleTimelines, job.ItemID, true)
+		} else {
+			directory, err = openSubtitleTimelineDirectory(parent, sourceName, true)
+		}
 		if err != nil {
 			return nil, MediaFile{}, err
 		}
@@ -159,6 +164,26 @@ func subtitleTimelineWorkerResult(artifact SubtitleTimelineArtifact, committed b
 }
 
 func (s *Store) findSubtitleTimelineForJob(ctx context.Context, childID string, expected AnalysisSource) (SubtitleTimelineArtifact, error) {
+	if s.metadataStore != nil {
+		snapshot, err := s.readAdmittedAnalysisSource(ctx, childID, expected)
+		if err != nil {
+			return SubtitleTimelineArtifact{}, err
+		}
+		directory, err := s.metadataStore.OpenItemBucket(metadataBucketSubtitleTimelines, expected.ItemID, false)
+		if err != nil {
+			return SubtitleTimelineArtifact{}, err
+		}
+		defer directory.Close()
+		stamp, err := subtitleTimelineSourceStamp(snapshot)
+		if err != nil {
+			return SubtitleTimelineArtifact{}, err
+		}
+		opened, _, found, err := readSubtitleTimeline(ctx, directory, filepath.Base(snapshot.relativePath), stamp, true)
+		if err != nil {
+			return SubtitleTimelineArtifact{}, err
+		}
+		return found, opened.Close()
+	}
 	var artifact SubtitleTimelineArtifact
 	file, _, err := s.runPreparedMediaSourceWorker(ctx, true, func(work context.Context) (mediaSourceRootHint, error) {
 		return s.readMediaSourceRootHint(work, expected.ItemID)

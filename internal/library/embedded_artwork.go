@@ -185,8 +185,10 @@ func (s *Store) OpenEmbeddedImageFor(ctx context.Context, subject Subject, itemI
 	if err := tx.Commit(ctx); err != nil {
 		return nil, Image{}, fmt.Errorf("complete embedded artwork source read: %w", err)
 	}
-	if err := s.checkEmbeddedArtworkContentSource(ctx, result); err != nil {
-		return nil, Image{}, err
+	if s.metadataStore == nil {
+		if err := s.checkEmbeddedArtworkContentSource(ctx, result); err != nil {
+			return nil, Image{}, err
+		}
 	}
 	return io.NopCloser(bytes.NewReader(result.data)), result.image, nil
 }

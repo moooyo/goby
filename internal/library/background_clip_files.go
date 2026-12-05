@@ -292,6 +292,9 @@ func (s *Store) readBackgroundPreviewFor(ctx context.Context, subject Subject, i
 	if ctx == nil || s == nil || !analysisOpaque(itemID, 128) {
 		return nil, BackgroundClipArtifact{}, ErrInvalidInput
 	}
+	if s.metadataStore != nil {
+		return s.readDetachedBackgroundPreviewFor(ctx, subject, itemID, openFile)
+	}
 	var artifact BackgroundClipArtifact
 	file, _, err := s.runPreparedMediaSourceWorker(ctx, false, func(work context.Context) (mediaSourceRootHint, error) {
 		return s.readMediaSourceRootHint(work, itemID)
@@ -349,6 +352,48 @@ func (s *Store) readBackgroundPreviewFor(ctx context.Context, subject Subject, i
 	return file, artifact, nil
 }
 
+func (s *Store) readDetachedBackgroundPreviewFor(ctx context.Context, subject Subject, itemID string, openFile bool) (*os.File, BackgroundClipArtifact, error) {
+	snapshot, err := s.readMediaSourceFor(ctx, subject, itemID, "")
+	if err != nil {
+		return nil, BackgroundClipArtifact{}, err
+	}
+	if snapshot.mediaFile.Item.Type != "Movie" && snapshot.mediaFile.Item.Type != "Episode" {
+		return nil, BackgroundClipArtifact{}, ErrNotFound
+	}
+	directory, err := s.metadataStore.OpenItemBucket(metadataBucketBackgroundClips, itemID, false)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) && openFile {
+			s.backgroundPreviewCache.invalidateItem(itemID)
+		}
+		return nil, BackgroundClipArtifact{}, err
+	}
+	defer directory.Close()
+	sourceName := filepath.Base(snapshot.relativePath)
+	if !openFile {
+		_, found, err := statBackgroundClip(directory, sourceName, snapshot.mediaFile.ETag)
+		if err != nil {
+			return nil, BackgroundClipArtifact{}, err
+		}
+		if _, err := s.readMediaSourceFor(ctx, subject, itemID, ""); err != nil {
+			return nil, BackgroundClipArtifact{}, err
+		}
+		return nil, found, nil
+	}
+	opened, _, found, err := readBackgroundClip(directory, sourceName, snapshot.mediaFile.ETag)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			s.backgroundPreviewCache.invalidateItem(itemID)
+		}
+		return nil, BackgroundClipArtifact{}, err
+	}
+	if _, err := s.readMediaSourceFor(ctx, subject, itemID, ""); err != nil {
+		_ = opened.Close()
+		return nil, BackgroundClipArtifact{}, err
+	}
+	s.backgroundPreviewCache.put(backgroundPreviewKey(snapshot), found, true, time.Now())
+	return opened, found, nil
+}
+
 func (s *Store) recheckBackgroundClipDirectory(snapshot indexedMediaSource, heldParent, heldDirectory *os.Root) error {
 	root, err := s.openLibraryRoot(snapshot.root)
 	if err != nil {
@@ -362,6 +407,9 @@ func (s *Store) recheckBackgroundClipDirectory(snapshot indexedMediaSource, held
 	defer parent.Close()
 	if !sameMediaSourceDirectory(parent, heldParent) {
 		return ErrSourceChanged
+	}
+	if s.metadataStore != nil {
+		return s.recheckDetachedArtifactDirectory(metadataBucketBackgroundClips, snapshot.mediaFile.Item.ID, heldDirectory)
 	}
 	directory, err := openBackgroundClipDirectory(parent, filepath.Base(snapshot.relativePath), false)
 	if err != nil {
@@ -552,7 +600,12 @@ func (s *Store) GenerateBackgroundClip(ctx context.Context, job BackgroundPrevie
 		}
 		defer parent.Close()
 		sourceName := filepath.Base(snapshot.relativePath)
-		directory, err := openBackgroundClipDirectory(parent, sourceName, true)
+		var directory *os.Root
+		if s.metadataStore != nil {
+			directory, err = s.metadataStore.OpenItemBucket(metadataBucketBackgroundClips, job.ItemID, true)
+		} else {
+			directory, err = openBackgroundClipDirectory(parent, sourceName, true)
+		}
 		if err != nil {
 			return nil, MediaFile{}, err
 		}
@@ -608,6 +661,22 @@ func backgroundClipWorkerResult(artifact BackgroundClipArtifact, committed bool,
 }
 
 func (s *Store) findBackgroundClipForJob(ctx context.Context, childID string, expected AnalysisSource) (BackgroundClipArtifact, error) {
+	if s.metadataStore != nil {
+		snapshot, err := s.readAdmittedAnalysisSource(ctx, childID, expected)
+		if err != nil {
+			return BackgroundClipArtifact{}, err
+		}
+		directory, err := s.metadataStore.OpenItemBucket(metadataBucketBackgroundClips, expected.ItemID, false)
+		if err != nil {
+			return BackgroundClipArtifact{}, err
+		}
+		defer directory.Close()
+		opened, _, found, err := readBackgroundClip(directory, filepath.Base(snapshot.relativePath), snapshot.mediaFile.ETag)
+		if err != nil {
+			return BackgroundClipArtifact{}, err
+		}
+		return found, opened.Close()
+	}
 	var artifact BackgroundClipArtifact
 	file, _, err := s.runPreparedMediaSourceWorker(ctx, true, func(work context.Context) (mediaSourceRootHint, error) {
 		return s.readMediaSourceRootHint(work, expected.ItemID)

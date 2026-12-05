@@ -385,6 +385,9 @@ func (s *Store) recheckAudioWaveformDirectory(snapshot indexedMediaSource, heldP
 	if !sameMediaSourceDirectory(parent, heldParent) {
 		return ErrSourceChanged
 	}
+	if s.metadataStore != nil {
+		return s.recheckDetachedArtifactDirectory(metadataBucketAudioWaveforms, snapshot.mediaFile.Item.ID, heldDirectory)
+	}
 	directory, err := openAudioWaveformDirectory(parent, filepath.Base(snapshot.relativePath), false)
 	if err != nil {
 		return err
@@ -428,6 +431,9 @@ func (s *Store) ReadAudioWaveformFor(ctx context.Context, subject Subject, itemI
 func (s *Store) openAudioWaveformFor(ctx context.Context, subject Subject, itemID string, allowStale, keepFile bool) (*os.File, audioWaveformReadResult, error) {
 	if ctx == nil || s == nil || !analysisOpaque(itemID, 128) {
 		return nil, audioWaveformReadResult{}, ErrInvalidInput
+	}
+	if s.metadataStore != nil {
+		return s.openDetachedAudioWaveformFor(ctx, subject, itemID, allowStale, keepFile)
 	}
 	// The mailbox owns only immutable data, never a descriptor. Read it only
 	// after the media worker's result handoff; cancellation may return while
@@ -507,4 +513,52 @@ func (s *Store) openAudioWaveformFor(ctx context.Context, subject Subject, itemI
 		return nil, audioWaveformReadResult{}, audioWaveformStorageError(err)
 	}
 	return file, <-completed, err
+}
+
+func (s *Store) openDetachedAudioWaveformFor(ctx context.Context, subject Subject, itemID string, allowStale, keepFile bool) (*os.File, audioWaveformReadResult, error) {
+	snapshot, err := s.readMediaSourceFor(ctx, subject, itemID, "")
+	if err != nil {
+		return nil, audioWaveformReadResult{}, err
+	}
+	if snapshot.mediaFile.Item.Type != "Movie" && snapshot.mediaFile.Item.Type != "Episode" {
+		return nil, audioWaveformReadResult{}, ErrNotFound
+	}
+	directory, err := s.metadataStore.OpenItemBucket(metadataBucketAudioWaveforms, itemID, false)
+	if err != nil {
+		return nil, audioWaveformReadResult{}, audioWaveformStorageError(err)
+	}
+	defer directory.Close()
+	stamp, err := audioWaveformSourceStamp(snapshot)
+	if err != nil {
+		return nil, audioWaveformReadResult{}, err
+	}
+	opened, _, result, err := readAudioWaveformData(ctx, directory, filepath.Base(snapshot.relativePath), stamp, true)
+	if err != nil {
+		return nil, audioWaveformReadResult{}, audioWaveformStorageError(err)
+	}
+	current, err := s.readMediaSourceFor(ctx, subject, itemID, "")
+	if err == nil && (current.root != snapshot.root || current.relativePath != snapshot.relativePath) {
+		err = ErrSourceChanged
+	}
+	if err != nil {
+		_ = opened.Close()
+		return nil, audioWaveformReadResult{}, err
+	}
+	currentStamp, err := audioWaveformSourceStamp(current)
+	if err != nil {
+		_ = opened.Close()
+		return nil, audioWaveformReadResult{}, err
+	}
+	result.artifact.Stale = result.artifact.Stale || result.artifact.SourceStamp != currentStamp
+	if result.artifact.Stale && !allowStale {
+		_ = opened.Close()
+		return nil, audioWaveformReadResult{artifact: result.artifact}, ErrAudioWaveformStale
+	}
+	if !keepFile {
+		if err := opened.Close(); err != nil {
+			return nil, audioWaveformReadResult{}, err
+		}
+		opened = nil
+	}
+	return opened, result, nil
 }

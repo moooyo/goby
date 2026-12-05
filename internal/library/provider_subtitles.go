@@ -111,6 +111,19 @@ func (s *Store) checkWritableSubtitleTarget(ctx context.Context, actor *identity
 		if expectedSourceTag != "" && tag != expectedSourceTag {
 			return SubtitleContent{}, ErrSourceChanged
 		}
+		if s.metadataStore != nil {
+			if err := s.metadataStore.ProbeWritable(ctx); err != nil {
+				return SubtitleContent{}, err
+			}
+			current, err := s.readProviderSubtitleSnapshot(ctx, actor, itemID)
+			if err != nil {
+				return SubtitleContent{}, err
+			}
+			if !snapshot.same(current) {
+				return SubtitleContent{}, ErrSourceChanged
+			}
+			return SubtitleContent{Info: Subtitle{Tag: tag}}, nil
+		}
 		prepared, err := s.openProviderSubtitleTarget(ctx, actor, snapshot, providerSubtitleIOClass(actor))
 		if err != nil {
 			return SubtitleContent{}, err
@@ -300,6 +313,9 @@ func (s *Store) registerDownloadedSubtitleWithSource(ctx context.Context, actor 
 func (s *Store) registerProviderSubtitleSnapshot(ctx context.Context, actor *identity.Principal, snapshot providerSubtitleSnapshot,
 	download providers.SubtitleDownload, language, codec string, data []byte,
 	publish func(context.Context, *identity.Principal, *preparedProviderSubtitle, providers.SubtitleDownload) error) error {
+	if s.metadataStore != nil {
+		return s.registerDetachedProviderSubtitle(ctx, actor, snapshot, download, language, codec, data)
+	}
 	class := providerSubtitleIOClass(actor)
 	hint := mediaSourceRootHint{root: snapshot.primary.root, bindingRevision: snapshot.bindingRevision}
 	for {

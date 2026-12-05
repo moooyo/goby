@@ -171,6 +171,11 @@ func (s *Store) openSidecarImageContent(ctx context.Context, readSnapshot func(c
 		if err != nil {
 			return nil, Image{}, err
 		}
+		if s.metadataStore != nil {
+			if data, ok, readErr := s.metadataStore.ReadArtwork(stored.Tag, stored.Size); readErr == nil && ok {
+				return io.NopCloser(bytes.NewReader(data)), stored.Image, nil
+			}
+		}
 		operation, hint, err := s.prepareSidecarRootIO(ctx, stored.root)
 		if err != nil {
 			return nil, Image{}, err
@@ -188,6 +193,9 @@ func (s *Store) openSidecarImageContent(ctx context.Context, readSnapshot func(c
 		})
 		if err != nil {
 			return nil, Image{}, err
+		}
+		if s.metadataStore != nil {
+			_ = s.metadataStore.PutArtwork(stored.Tag, data)
 		}
 		return io.NopCloser(bytes.NewReader(data)), stored.Image, nil
 	})
