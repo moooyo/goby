@@ -378,6 +378,15 @@ func (s *Store) generateSubtitleTimelineFile(ctx context.Context, snapshot index
 	if err := backgroundClipRenameNoReplace(directory, temporary, generation); err != nil {
 		return artifact, err
 	}
+	// POSIX rename(2) updates st_ctime on the renamed inode. Refresh
+	// outputIdentity immediately after verifying inode, size, and mtime so both
+	// post-publication validation and rollback cleanup compare against the
+	// post-rename ctime.
+	renamedInfo, renameStatErr := directory.Lstat(generation)
+	if renameStatErr != nil || !sameRenamedFileIdentity(outputIdentity, renamedInfo) {
+		return artifact, errors.Join(ErrSubtitleTimelineStorageConflict, renameStatErr)
+	}
+	outputIdentity = renamedInfo
 	retainGeneration := false
 	defer func() {
 		if !retainGeneration {

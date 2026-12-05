@@ -99,34 +99,34 @@ func (s *Store) authorizedRefs(ctx context.Context, t target, refs []notificatio
 
 // Fanout advances one registration cursor and its delivery rows atomically.
 // Hidden-only changes update only the private cursor, never public status.
-func (s *Store) fanout(ctx context.Context) error {
+func (s *Store) fanout(ctx context.Context) (bool, error) {
 	rows, err := s.pool.Query(ctx, `SELECT r.id FROM notification_registrations r CROSS JOIN notification_transport c WHERE r.enabled AND c.enabled ORDER BY r.id LIMIT 64`)
 	if err != nil {
-		return ErrUnavailable
+		return false, ErrUnavailable
 	}
 	ids := []string{}
 	for rows.Next() {
 		var id string
 		if rows.Scan(&id) != nil {
 			rows.Close()
-			return ErrUnavailable
+			return false, ErrUnavailable
 		}
 		ids = append(ids, id)
 	}
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
-		return ErrUnavailable
+		return false, ErrUnavailable
 	}
 	var capacityErr error
 	for _, id := range ids {
 		if err := s.fanoutRegistration(ctx, id); errors.Is(err, ErrLimit) {
 			capacityErr = err
 		} else if err != nil && !errors.Is(err, identity.ErrUnauthorized) {
-			return err
+			return len(ids) > 0, err
 		}
 	}
-	return capacityErr
+	return len(ids) > 0, capacityErr
 }
 func (s *Store) fanoutRegistration(ctx context.Context, id string) error {
 	// Revalidation uses this connection but must observe changes committed after
@@ -447,10 +447,19 @@ func (s *Store) finish(ctx context.Context, d delivery, state, code string, dela
 	}
 	return tx.Commit(ctx)
 }
-func (s *Store) maintain(ctx context.Context) error {
+func (s *Store) maintain(ctx context.Context) (bool, error) {
+	var active bool
+	if err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM notification_registrations WHERE enabled)
+		OR EXISTS(SELECT 1 FROM notification_deliveries WHERE state IN ('pending','sending'))
+		OR EXISTS(SELECT 1 FROM notification_source_events)`).Scan(&active); err != nil {
+		return false, err
+	}
+	if !active {
+		return false, nil
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback(ctx)
 	batch := &pgx.Batch{}
@@ -462,17 +471,17 @@ func (s *Store) maintain(ctx context.Context) error {
 	results := tx.SendBatch(ctx, batch)
 	defer results.Close()
 	if _, err := results.Exec(); err != nil {
-		return err
+		return true, err
 	}
 	changed := make(map[string]struct{})
 	for range 2 {
 		rows, err := results.Query()
 		if err != nil {
-			return err
+			return true, err
 		}
 		ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
 		if err != nil {
-			return err
+			return true, err
 		}
 		for _, id := range ids {
 			changed[id] = struct{}{}
@@ -480,11 +489,11 @@ func (s *Store) maintain(ctx context.Context) error {
 	}
 	for range 2 {
 		if _, err := results.Exec(); err != nil {
-			return err
+			return true, err
 		}
 	}
 	if err := results.Close(); err != nil {
-		return err
+		return true, err
 	}
 	ids := make([]string, 0, len(changed))
 	for id := range changed {
@@ -493,9 +502,9 @@ func (s *Store) maintain(ctx context.Context) error {
 	// Keep the changed registrations recoverable when pruning fails. Rolling
 	// back also restores their active rows for the next maintenance pass.
 	if err := pruneRegistrationHistory(ctx, tx, ids); err != nil {
-		return err
+		return true, err
 	}
-	return tx.Commit(ctx)
+	return true, tx.Commit(ctx)
 }
 
 type historyExecutor interface {

@@ -47,6 +47,14 @@ func audioWaveformCanReuse(job AudioWaveformJob, artifact AudioWaveformArtifact)
 // GenerateAudioWaveform retains existing material, including stale material,
 // until a distinct explicit Force operation successfully replaces it. A
 // completed Force operation can be replayed after a lost queue acknowledgement.
+func sameRenamedFileIdentity(before, after os.FileInfo) bool {
+	return before != nil && after != nil &&
+		before.Mode().IsRegular() && after.Mode().IsRegular() &&
+		os.SameFile(before, after) &&
+		before.Size() == after.Size() &&
+		before.ModTime().Equal(after.ModTime())
+}
+
 func (s *Store) GenerateAudioWaveform(ctx context.Context, job AudioWaveformJob, fence AnalysisFence, encode AudioWaveformEncoder) (AudioWaveformArtifact, error) {
 	if ctx == nil || fence == nil || encode == nil {
 		return AudioWaveformArtifact{}, ErrInvalidInput
@@ -329,6 +337,11 @@ func (s *Store) generateAudioWaveformFile(ctx context.Context, snapshot indexedM
 	if err := backgroundClipRenameNoReplace(directory, temporary, generation); err != nil {
 		return artifact, err
 	}
+	renamedInfo, renameStatErr := directory.Lstat(generation)
+	if renameStatErr != nil || !sameRenamedFileIdentity(outputIdentity, renamedInfo) {
+		return artifact, errors.Join(ErrAudioWaveformStorageConflict, renameStatErr)
+	}
+	outputIdentity = renamedInfo
 	retainGeneration := false
 	defer func() {
 		if !retainGeneration {

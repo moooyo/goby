@@ -187,9 +187,10 @@ func (r *Runtime) run() {
 		case <-ticker.C:
 		}
 		ctx, cancel := context.WithTimeout(r.ctx, 5*time.Second)
-		err := r.store.maintain(ctx)
-		if err == nil {
-			err = r.store.fanout(ctx)
+		active, err := r.store.maintain(ctx)
+		var fannedOut bool
+		if err == nil && active {
+			fannedOut, err = r.store.fanout(ctx)
 		}
 		if time.Now().After(nextHistory) {
 			if r.store.pruneHistory(ctx) == nil {
@@ -202,7 +203,9 @@ func (r *Runtime) run() {
 		if err != nil && !errors.Is(err, ErrLimit) {
 			continue
 		}
-		r.signal()
+		if active || fannedOut {
+			r.signal()
+		}
 	}
 }
 
