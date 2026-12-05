@@ -38,6 +38,9 @@ func (s *Server) validateStartupTranscodingTempPath(selected string, contexts ..
 		ctx = contexts[0]
 	}
 	roots := s.cfg.TranscodingTempPathExclusions()
+	if s.activeMetadataDir != "" {
+		roots = append(roots, s.activeMetadataDir)
+	}
 	if err := config.ValidateTranscodingTempPath(selected, roots); err != nil {
 		return err
 	}

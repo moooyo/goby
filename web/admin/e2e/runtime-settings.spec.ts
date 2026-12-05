@@ -13,7 +13,7 @@ const timestamp = '2026-09-20T00:00:00Z';
 const csrf = 'synthetic-runtime-settings-csrf';
 const administrator = { Id: 'runtime-admin', Name: 'Runtime administrator', IsAdministrator: true, IsDisabled: false, HasPassword: true, CreatedAt: timestamp };
 const settingsPath = '/admin/v1/settings';
-const noRuntimeOverrides: RuntimeOverrides = { Network: null, Hardware: null, Threads: null, H264: null, HEVC: null, SoftwareToneMapping: null, VulkanToneMapping: null, Transcoding: null, TranscodingTempPath: null, SoftwareToneMapOptions: null, CodecConfigurations: null, EnableThrottling: null, GeneratedHLSWindows: null, EnableVideoPlaybackTranscoding: null, EnableAudioPlaybackTranscoding: null, EnablePlaybackRemuxing: null, ExtractionThreadCount: null, CodecProfileLimits: null, SubtitleOptions: null };
+const noRuntimeOverrides: RuntimeOverrides = { Network: null, Hardware: null, Threads: null, H264: null, HEVC: null, SoftwareToneMapping: null, VulkanToneMapping: null, Transcoding: null, TranscodingTempPath: null, MetadataDir: null, HostStatusEnabled: null, HostStatusMediaStorage: null, SoftwareToneMapOptions: null, CodecConfigurations: null, EnableThrottling: null, GeneratedHLSWindows: null, EnableVideoPlaybackTranscoding: null, EnableAudioPlaybackTranscoding: null, EnablePlaybackRemuxing: null, ExtractionThreadCount: null, CodecProfileLimits: null, SubtitleOptions: null };
 
 function runtime(): RuntimeSettings {
   const defaults = {
@@ -22,6 +22,9 @@ function runtime(): RuntimeSettings {
     SoftwareToneMapping: true, VulkanToneMapping: false,
     Transcoding: { EnableHevcEncoding: true, EnableHardwareEncoding: true, DownMixAudioBoost: 1, EnableSubtitleExtraction: true, EnableOnTheFlyAttachmentExtraction: true },
     TranscodingTempPath: '/cache/goby-runtime',
+    MetadataDir: '',
+    HostStatusEnabled: false,
+    HostStatusMediaStorage: false,
     SoftwareToneMapOptions: { ToneMapSizeLimit: 'None' as const, SoftwareToneMapAlgorithm: 'Hable' as const },
     CodecConfigurations: [{ CodecId: 'V-E-libx264' as const, IsEnabled: true, Priority: 0 }, { CodecId: 'V-E-libx265' as const, IsEnabled: true, Priority: 0 }],
     EnableThrottling: false,
@@ -33,15 +36,16 @@ function runtime(): RuntimeSettings {
     CodecProfileLimits: { H264: 'high' as const, HEVC: 'main10' as const },
     SubtitleOptions: { AllowAssToText: true },
   };
-  const { Network: _network, TranscodingTempPath: _path, ...effective } = defaults;
+  const { Network: _network, TranscodingTempPath: _path, MetadataDir: _metadataDir, ...effective } = defaults;
   return {
     Defaults: defaults, Overrides: { ...noRuntimeOverrides }, Effective: effective,
-    Sources: { Network: { BindHost: 'deployment', HttpPort: 'deployment' }, Hardware: 'deployment', Threads: 'deployment', H264: 'deployment', HEVC: 'deployment', SoftwareToneMapping: 'deployment', VulkanToneMapping: 'deployment', Transcoding: 'deployment', TranscodingTempPath: 'deployment', SoftwareToneMapOptions: 'deployment', CodecConfigurations: 'deployment', EnableThrottling: 'deployment', GeneratedHLSWindows: 'deployment', EnableVideoPlaybackTranscoding: 'deployment', EnableAudioPlaybackTranscoding: 'deployment', EnablePlaybackRemuxing: 'deployment', ExtractionThreadCount: 'deployment', CodecProfileLimits: 'deployment', SubtitleOptions: 'deployment' },
+    Sources: { Network: { BindHost: 'deployment', HttpPort: 'deployment' }, Hardware: 'deployment', Threads: 'deployment', H264: 'deployment', HEVC: 'deployment', SoftwareToneMapping: 'deployment', VulkanToneMapping: 'deployment', Transcoding: 'deployment', TranscodingTempPath: 'deployment', MetadataDir: 'deployment', HostStatusEnabled: 'deployment', HostStatusMediaStorage: 'deployment', SoftwareToneMapOptions: 'deployment', CodecConfigurations: 'deployment', EnableThrottling: 'deployment', GeneratedHLSWindows: 'deployment', EnableVideoPlaybackTranscoding: 'deployment', EnableAudioPlaybackTranscoding: 'deployment', EnablePlaybackRemuxing: 'deployment', ExtractionThreadCount: 'deployment', CodecProfileLimits: 'deployment', SubtitleOptions: 'deployment' },
     Network: { Desired: { ...defaults.Network }, Active: { Configured: { ...defaults.Network }, BoundHost: '127.0.0.1', HttpPort: 8096, Revision: '1' }, RestartRequired: false, ReconnectURL: '' },
     Hardware: { Available: true, Code: '', Devices: [{ DeviceId: 'amd-device-one', Label: 'AMD fixture GPU', Available: true, Code: '' }, { DeviceId: 'amd-offline', Label: 'Offline fixture GPU', Available: false, Code: 'device_unavailable' }] },
     TranscodingTempPath: { Desired: defaults.TranscodingTempPath, Active: defaults.TranscodingTempPath, RestartRequired: false },
-    Effects: { Network: 'restart', Hardware: 'next_admission', Threads: 'next_admission', H264: 'next_admission', HEVC: 'next_admission', SoftwareToneMapping: 'next_admission', VulkanToneMapping: 'next_admission', Transcoding: 'next_admission', TranscodingTempPath: 'restart', SoftwareToneMapOptions: 'next_admission', CodecConfigurations: 'next_admission', EnableThrottling: 'next_hls_playback', GeneratedHLSWindows: 'next_hls_playback', EnableVideoPlaybackTranscoding: 'next_admission', EnableAudioPlaybackTranscoding: 'next_admission', EnablePlaybackRemuxing: 'next_admission', ExtractionThreadCount: 'next_image_extraction', CodecProfileLimits: 'next_admission', SubtitleOptions: 'next_admission' },
-    Applicability: { H264: 'software_h264_output', HEVC: 'software_hevc_output', SoftwareToneMapping: 'software_filter', VulkanToneMapping: 'vulkan_filter', Transcoding: 'encoding_and_extraction', TranscodingTempPath: 'cache_root_after_restart', SoftwareToneMapOptions: 'software_tone_mapping', CodecConfigurations: 'software_video_encoding', EnableThrottling: 'file_hls_video_encoding', GeneratedHLSWindows: 'file_hls_video_encoding', EnableVideoPlaybackTranscoding: 'video_playback_transcoding', EnableAudioPlaybackTranscoding: 'audio_playback_transcoding', EnablePlaybackRemuxing: 'playback_remuxing', ExtractionThreadCount: 'image_extraction', CodecProfileLimits: 'new_video_encoding', SubtitleOptions: 'ass_text_negotiation' },
+    MetadataDir: { Desired: defaults.MetadataDir, Active: defaults.MetadataDir, RestartRequired: false },
+    Effects: { Network: 'restart', Hardware: 'next_admission', Threads: 'next_admission', H264: 'next_admission', HEVC: 'next_admission', SoftwareToneMapping: 'next_admission', VulkanToneMapping: 'next_admission', Transcoding: 'next_admission', TranscodingTempPath: 'restart', MetadataDir: 'restart', HostStatusEnabled: 'immediate', HostStatusMediaStorage: 'immediate', SoftwareToneMapOptions: 'next_admission', CodecConfigurations: 'next_admission', EnableThrottling: 'next_hls_playback', GeneratedHLSWindows: 'next_hls_playback', EnableVideoPlaybackTranscoding: 'next_admission', EnableAudioPlaybackTranscoding: 'next_admission', EnablePlaybackRemuxing: 'next_admission', ExtractionThreadCount: 'next_image_extraction', CodecProfileLimits: 'next_admission', SubtitleOptions: 'next_admission' },
+    Applicability: { H264: 'software_h264_output', HEVC: 'software_hevc_output', SoftwareToneMapping: 'software_filter', VulkanToneMapping: 'vulkan_filter', Transcoding: 'encoding_and_extraction', TranscodingTempPath: 'cache_root_after_restart', MetadataDir: 'metadata_root_after_restart', HostStatusEnabled: 'host_status_telemetry', HostStatusMediaStorage: 'host_status_media_storage', SoftwareToneMapOptions: 'software_tone_mapping', CodecConfigurations: 'software_video_encoding', EnableThrottling: 'file_hls_video_encoding', GeneratedHLSWindows: 'file_hls_video_encoding', EnableVideoPlaybackTranscoding: 'video_playback_transcoding', EnableAudioPlaybackTranscoding: 'audio_playback_transcoding', EnablePlaybackRemuxing: 'playback_remuxing', ExtractionThreadCount: 'image_extraction', CodecProfileLimits: 'new_video_encoding', SubtitleOptions: 'ass_text_negotiation' },
   };
 }
 
@@ -85,13 +89,16 @@ class RuntimeAPI {
       const value = current.Overrides.Hardware;
       current.Overrides.Hardware = { Decode: value.Decode, DeviceId: value.DeviceId, Encode: value.Encode };
     }
-    for (const field of ['Hardware', 'Threads', 'H264', 'HEVC', 'SoftwareToneMapping', 'VulkanToneMapping', 'Transcoding', 'SoftwareToneMapOptions', 'CodecConfigurations', 'EnableThrottling', 'GeneratedHLSWindows', 'EnableVideoPlaybackTranscoding', 'EnableAudioPlaybackTranscoding', 'EnablePlaybackRemuxing', 'ExtractionThreadCount', 'CodecProfileLimits', 'SubtitleOptions'] as const) {
+    for (const field of ['Hardware', 'Threads', 'H264', 'HEVC', 'SoftwareToneMapping', 'VulkanToneMapping', 'Transcoding', 'HostStatusEnabled', 'HostStatusMediaStorage', 'SoftwareToneMapOptions', 'CodecConfigurations', 'EnableThrottling', 'GeneratedHLSWindows', 'EnableVideoPlaybackTranscoding', 'EnableAudioPlaybackTranscoding', 'EnablePlaybackRemuxing', 'ExtractionThreadCount', 'CodecProfileLimits', 'SubtitleOptions'] as const) {
       Object.assign(current.Effective, { [field]: current.Overrides[field] ?? current.Defaults[field] });
       current.Sources[field] = current.Overrides[field] === null ? 'deployment' : 'database';
     }
     current.TranscodingTempPath.Desired = current.Overrides.TranscodingTempPath || current.Defaults.TranscodingTempPath;
     current.Sources.TranscodingTempPath = current.Overrides.TranscodingTempPath === null ? 'deployment' : 'database';
     current.TranscodingTempPath.RestartRequired = current.TranscodingTempPath.Desired !== current.TranscodingTempPath.Active;
+    current.MetadataDir.Desired = current.Overrides.MetadataDir ?? current.Defaults.MetadataDir;
+    current.Sources.MetadataDir = current.Overrides.MetadataDir === null ? 'deployment' : 'database';
+    current.MetadataDir.RestartRequired = current.MetadataDir.Desired !== current.MetadataDir.Active;
   }
   async install(context: BrowserContext): Promise<void> {
     await this.shell.install(context);

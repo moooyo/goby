@@ -199,7 +199,7 @@ function changedGroups(saved: SettingsDraft, savedKey: string, draft: SettingsDr
   return candidates.filter((candidate) => settingsDraftKey(candidate) !== savedKey).length;
 }
 
-export function SettingsPage({ currentUserId, onNavigationGuardChange, section = 'general', onProviders, onBusyChange }: { currentUserId: string; onNavigationGuardChange: UserNavigationGuardChange; section?: SettingsSection; onProviders?: () => void; onBusyChange?: (busy: boolean) => void }) {
+export function SettingsPage({ currentUserId, onNavigationGuardChange, section = 'general', onProviders, onBackups, onBusyChange }: { currentUserId: string; onNavigationGuardChange: UserNavigationGuardChange; section?: SettingsSection; onProviders?: () => void; onBackups?: () => void; onBusyChange?: (busy: boolean) => void }) {
   const { t, locale, countLabel } = useTranslation();
   const form = useRef<HTMLFormElement>(null);
   const [settings, setSettings] = useState<ServerSettings>();
@@ -433,7 +433,7 @@ export function SettingsPage({ currentUserId, onNavigationGuardChange, section =
         <ServerNameField settings={settings} draft={draft.ServerName} disabled={disabled} stale={blocked}
           error={parsed?.errors.ServerName ?? fieldError(mutationError, 'ServerName') ?? fieldError(mutationError, 'Overrides.ServerName') ?? fieldError(mutationError, 'ServerNameMode')}
           onChange={(value) => change('ServerName', value)} />
-        {settings.Runtime && draft.Runtime && <RuntimeSettingsFields section="network" settings={settings.Runtime} draft={draft.Runtime} disabled={disabled} stale={blocked} errors={parsed?.errors ?? {}} mutationError={mutationError} onChange={(value) => change('Runtime', value)} />}
+        {settings.Runtime && draft.Runtime && <RuntimeSettingsFields section="network" settings={settings.Runtime} draft={draft.Runtime} disabled={disabled} stale={blocked} errors={parsed?.errors ?? {}} mutationError={mutationError} onBackups={onBackups} onChange={(value) => change('Runtime', value)} />}
         <SortingSettingsFields settings={settings.Sorting} draft={draft.Sorting} disabled={disabled} stale={blocked}
           error={parsed?.errors['Sorting.SortRemoveWords'] ?? fieldError(mutationError, 'Sorting.SortRemoveWords') ?? fieldError(mutationError, 'Sorting')}
           onChange={(value) => change('Sorting', value)} />
@@ -479,7 +479,7 @@ export function SettingsPage({ currentUserId, onNavigationGuardChange, section =
       </div>
     </form>}
     {policyMounted && <div className="settings-subpage" hidden={section !== 'general'}>
-      <ServerPolicyFields key={currentUserId} administratorId={currentUserId} disabled={loading || Boolean(busy) || diagnosticBusy || blocked} listenerRestartRequired={settings?.Runtime?.Network.RestartRequired} onStateChange={setServerPolicyState} />
+      <ServerPolicyFields key={currentUserId} administratorId={currentUserId} disabled={loading || Boolean(busy) || diagnosticBusy || blocked} listenerRestartRequired={settings?.Runtime?.Network.RestartRequired} metadataDirRestartRequired={settings?.Runtime?.MetadataDir.RestartRequired} onStateChange={setServerPolicyState} />
     </div>}
     {providersMounted && <div className="settings-subpage" hidden={section !== 'metadata'}>
       <ProvidersPage embedded onNavigationGuardChange={setProviderGuard} />

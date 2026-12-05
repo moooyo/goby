@@ -20,6 +20,7 @@ interface Props {
   administratorId: string;
   disabled?: boolean;
   listenerRestartRequired?: boolean;
+  metadataDirRestartRequired?: boolean;
   onStateChange?: (state: ServerPolicyState) => void;
 }
 type Pending = 'preview' | 'save' | 'restart' | 'message' | null;
@@ -43,7 +44,7 @@ function messageRejected(error: unknown): boolean {
     && !['invalid_response', 'session_changed'].includes(error.code) && error.code !== `http_${error.status}`;
 }
 
-export function ServerPolicyFields({ administratorId, disabled = false, listenerRestartRequired = false, onStateChange }: Props) {
+export function ServerPolicyFields({ administratorId, disabled = false, listenerRestartRequired = false, metadataDirRestartRequired = false, onStateChange }: Props) {
   const { t, locale } = useTranslation();
   const [saved, setSaved] = useState<ServerPolicy>();
   const [draft, setDraft] = useState<ServerPolicyDraft>();
@@ -323,7 +324,8 @@ export function ServerPolicyFields({ administratorId, disabled = false, listener
         <DialogTitle id="server-policy-restart-title">Restart server?</DialogTitle>
         <DialogContent>
           <p id="server-policy-restart-description" className="server-policy-dialog-copy">{t('Active playback and connections will be interrupted. The server must finish shutting down before it can start again.')}
-            {listenerRestartRequired && <> {t('Saved listener settings will take effect after the restart.')}</>}</p>
+            {listenerRestartRequired && <> {t('Saved listener settings will take effect after the restart.')}</>}
+            {metadataDirRestartRequired && <> {t('Saved detached metadata directory settings will take effect after the restart.')}</>}</p>
           <div className="server-maintenance-audience server-maintenance-restart-audience">
             <PlaybackAudienceStatus audience={audience} forRestart />
             <Button type="button" size="small" onClick={() => openMessage(true)} disabled={disabled || pending !== null || messageUnknown === 'review'}>Send reminder first</Button>

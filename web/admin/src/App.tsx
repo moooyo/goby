@@ -134,7 +134,7 @@ function Dashboard({ user, onLogout, onUserUpdated }: { user: User; onLogout: ()
           {page === 'tasks' && <TasksPage key={taskRouteRevision} onLibraries={() => navigate('libraries')} currentUserId={user.Id} onNavigationGuardChange={setNavigationGuard} onTaskQueryCleared={() => { currentTaskQuery.current = taskQuery(); }} />}
           {page === 'media-analysis' && <MediaAnalysisPage key={user.Id} currentUserId={user.Id} onTasks={() => navigate('tasks')} onTaskRun={(runId) => navigateTarget({ page: 'tasks', runId })} onLibraries={() => navigate('libraries')} onNavigationGuardChange={setNavigationGuard} />}
           {page === 'api-keys' && <ApiKeysPage onNavigationGuardChange={setNavigationGuard} />}
-          {section && <SettingsPage section={section} currentUserId={user.Id} onProviders={() => navigate('providers')} onBusyChange={onSettingsBusyChange} onNavigationGuardChange={setNavigationGuard} />}
+          {section && <SettingsPage section={section} currentUserId={user.Id} onProviders={() => navigate('providers')} onBackups={() => navigate('backups')} onBusyChange={onSettingsBusyChange} onNavigationGuardChange={setNavigationGuard} />}
           {page === 'observability' && <ObservabilityPage onUsers={() => navigate('users')} />}
           {page === 'backups' && <BackupsPage key={user.Id} currentUserId={user.Id} onNavigationGuardChange={setNavigationGuard} />}
           {page === 'providers' && <ProvidersPage onNavigationGuardChange={setNavigationGuard} />}

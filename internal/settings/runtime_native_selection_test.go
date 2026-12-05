@@ -118,8 +118,8 @@ func TestStoredRuntimeNativeSelectionReadsHistoricalShapesWithoutRewritingFacts(
 		t.Fatalf("current persistence did not retain a complete selected policy: %v", err)
 	}
 	var groups map[string]json.RawMessage
-	if json.Unmarshal(current, &groups) != nil || len(groups) != 19 {
-		t.Fatal("new persistence did not use the complete nineteen-group contract")
+	if json.Unmarshal(current, &groups) != nil || len(groups) != 22 {
+		t.Fatal("new persistence did not use the complete twenty-two-group contract")
 	}
 	for _, raw := range []string{
 		strings.Replace(string(current), `"CodecProfileLimits":{"H264":"baseline","HEVC":"main"}`, `"CodecProfileLimits":{"H264":"baseline"}`, 1),
@@ -144,13 +144,14 @@ func nativeSelectionAllResetFields() []Field {
 		FieldManagement, FieldMetadata, FieldSubtitles, FieldTasks, FieldSorting, FieldRuntime, FieldNetwork, FieldHardware, FieldThreads,
 		FieldH264, FieldHEVC, FieldSoftwareToneMapping, FieldVulkanToneMapping, FieldTranscoding, FieldTranscodingTempPath,
 		FieldSoftwareToneMapOptions, FieldCodecConfigurations, FieldEnableThrottling, FieldGeneratedHLSWindows,
-		FieldEnableVideoPlaybackTranscoding, FieldEnableAudioPlaybackTranscoding, FieldEnablePlaybackRemuxing, FieldExtractionThreadCount, FieldCodecProfileLimits, FieldRuntimeSubtitleOptions}
+		FieldEnableVideoPlaybackTranscoding, FieldEnableAudioPlaybackTranscoding, FieldEnablePlaybackRemuxing, FieldExtractionThreadCount, FieldCodecProfileLimits, FieldRuntimeSubtitleOptions,
+		FieldMetadataDir, FieldHostStatusEnabled, FieldHostStatusMediaStorage}
 }
 
 func TestRuntimeNativeSelectionResetAdmitsTheCompleteClosedRegistry(t *testing.T) {
 	fields := nativeSelectionAllResetFields()
-	if len(fields) != 31 {
-		t.Fatal("the reset fixture does not enumerate all thirty-one supported settings")
+	if len(fields) != 34 {
+		t.Fatal("the reset fixture does not enumerate all thirty-four supported settings")
 	}
 	if MaxResetFields != len(fields) {
 		t.Fatal("the reset request bound does not match the complete supported registry")

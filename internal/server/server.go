@@ -53,6 +53,8 @@ type Server struct {
 	catalogNotifier           *libraryNotifier
 	hls                       *hlsRuntime
 	activeTranscodingTempPath string
+	activeMetadataDir         string
+	activeMetadataDirKnown    bool
 	dynamicSources            *dynamicsource.Manager
 	dynamicStreams            *dynamicStreamRuntime
 	mediaPolicyOnce           sync.Once
@@ -140,9 +142,26 @@ func New(ctx context.Context, cfg config.Config, db *pgxpool.Pool, users *identi
 		catalogOptions = append(catalogOptions, library.WithPlaybackControlPool(app.playbackControlDB))
 	}
 	catalogOptions = append(catalogOptions, library.WithNFORecoveryRoots(cfg.NFORecoveryRoots))
-	if cfg.MetadataDir != "" {
-		catalogOptions = append(catalogOptions, library.WithMetadataDir(cfg.MetadataDir))
+	startupOverrides, err := settings.ReadStartupRuntimeOverrides(ctx, db)
+	if err != nil {
+		return nil, fmt.Errorf("load startup runtime settings: %w", err)
 	}
+	selectedMetadataDir := cfg.MetadataDir
+	if startupOverrides.MetadataDir != nil {
+		selectedMetadataDir = *startupOverrides.MetadataDir
+	}
+	selectedTranscodeTempPath := cfg.Transcoding.CacheDirectory
+	if startupOverrides.TranscodingTempPath != nil && *startupOverrides.TranscodingTempPath != "" {
+		selectedTranscodeTempPath = *startupOverrides.TranscodingTempPath
+	}
+	if err := validateStartupMetadataDir(ctx, cfg, selectedMetadataDir, selectedTranscodeTempPath); err != nil {
+		return nil, err
+	}
+	if selectedMetadataDir != "" {
+		catalogOptions = append(catalogOptions, library.WithMetadataDir(selectedMetadataDir))
+	}
+	app.activeMetadataDir = selectedMetadataDir
+	app.activeMetadataDirKnown = true
 	if app.backgroundPreviewCacheTTL > 0 {
 		catalogOptions = append(catalogOptions, library.WithBackgroundPreviewMetadataCache(app.backgroundPreviewCacheTTL))
 	}
@@ -273,9 +292,10 @@ func New(ctx context.Context, cfg config.Config, db *pgxpool.Pool, users *identi
 	}
 	app.startActivityRetention()
 	app.initializeNotifications()
+	runtimeSnapshot := app.settings.ValueSnapshot()
 	app.hostStatus = systemstatus.NewWithOptions(cfg.MediaRoots, systemstatus.Options{
-		Enabled:        cfg.HostStatusEnabled,
-		IncludeStorage: cfg.HostStatusMediaStorage,
+		Enabled:        runtimeSnapshot.HostStatusEnabled,
+		IncludeStorage: runtimeSnapshot.HostStatusMediaStorage,
 		Lazy:           true,
 	})
 	return app, nil
@@ -314,6 +334,10 @@ func (s *Server) initializeSettings(ctx context.Context) error {
 		Network:  settings.NetworkValues{BindHost: binding.BindHost, HttpPort: binding.HttpPort},
 		Hardware: s.managedHardware.defaultSelection(), Execution: execution,
 		Transcoding: settings.DefaultTranscodingPolicy(), TranscodingTempPath: limits.CacheDirectory,
+		MetadataDir:                    s.cfg.MetadataDir,
+		MetadataDirExclusions:          s.cfg.MetadataDirExclusions(),
+		HostStatusEnabled:              s.cfg.HostStatusEnabled,
+		HostStatusMediaStorage:         s.cfg.HostStatusMediaStorage,
 		CodecProfileLimits:             limits.CodecProfileLimits,
 		SubtitleOptions:                &settings.RuntimeSubtitleOptions{AllowAssToText: !limits.DisableAssToText},
 		EnableThrottling:               limits.EnableThrottling,

@@ -3,12 +3,19 @@ package server
 import (
 	"net/http"
 
+	"github.com/moooyo/goby/internal/settings"
 	"github.com/moooyo/goby/internal/systemstatus"
 	"github.com/moooyo/goby/internal/transcode"
 )
 
 type systemStatusReader interface {
 	Snapshot() systemstatus.Snapshot
+}
+
+func (s *Server) applyHostStatusSettings(runtime settings.RuntimeSnapshot) {
+	if configurable, ok := s.hostStatus.(interface{ Configure(bool, bool) }); ok {
+		configurable.Configure(runtime.HostStatusEnabled, runtime.HostStatusMediaStorage)
+	}
 }
 
 type adminTranscodingMetrics struct {

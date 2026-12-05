@@ -145,6 +145,14 @@ export function dashboardAttention({ overview, system, directories, backup, task
       detail: active ? t('Saved listener {desired} is not active. Currently listening on {active}.', { desired, active }) : t('Saved network settings are not active yet.'),
       action: { target: { page: 'settings' }, label: 'Go to restart' } });
   }
+  const metadataDir = settings.data?.Runtime?.MetadataDir;
+  if (metadataDir?.RestartRequired) {
+    const desired = metadataDir.Desired || t('Disabled (in-place beside media)');
+    const active = metadataDir.Active === null ? null : metadataDir.Active || t('Disabled (in-place beside media)');
+    entries.push({ id: 'metadata-dir', check: 'metadata-dir', severity: 'warning', category: 'Configuration', stale: settings.error != null, title: t('Detached metadata directory changes require a restart'),
+      detail: active !== null ? t('Saved detached metadata directory {desired} is not active. Currently using {active}.', { desired, active }) : t('Saved detached metadata directory settings are not active yet.'),
+      action: { target: { page: 'settings' }, label: 'Go to restart' } });
+  }
   if (backup.data?.Available && !backup.data.Enabled) entries.push({ id: 'backup-rules', check: 'backup-rules', severity: 'warning', category: 'Configuration', stale: backup.error != null,
     title: t('No automatic backup rules'), detail: t('The backup task has no active trigger rules. Backups must be started manually.'),
     action: { target: { page: 'tasks', taskId: backup.data.TaskId || undefined }, label: 'Set trigger rules' } });

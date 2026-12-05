@@ -59,6 +59,9 @@ type RuntimeValues struct {
 	Execution                      transcode.ExecutionOptions
 	Transcoding                    TranscodingPolicy
 	TranscodingTempPath            string
+	MetadataDir                    string
+	HostStatusEnabled              bool
+	HostStatusMediaStorage         bool
 	CodecConfigurations            transcode.CodecConfigurations
 	EnableThrottling               bool
 	GeneratedHLSWindows            bool
@@ -79,6 +82,10 @@ type RuntimeOptions struct {
 	Transcoding                    TranscodingPolicy
 	TranscodingTempPath            string
 	TranscodingTempPathExclusions  []string
+	MetadataDir                    string
+	MetadataDirExclusions          []string
+	HostStatusEnabled              bool
+	HostStatusMediaStorage         bool
 	CodecConfigurations            transcode.CodecConfigurations
 	EnableThrottling               bool
 	GeneratedHLSWindows            bool
@@ -113,6 +120,9 @@ type RuntimeOverrides struct {
 	ExtractionThreadCount          *int
 	CodecProfileLimits             *transcode.CodecProfileLimits
 	SubtitleOptions                *RuntimeSubtitleOptions
+	MetadataDir                    *string
+	HostStatusEnabled              *bool
+	HostStatusMediaStorage         *bool
 }
 
 type RuntimeSnapshot struct {
@@ -124,6 +134,9 @@ type RuntimeSnapshot struct {
 	Execution                      transcode.ExecutionOptions
 	Transcoding                    TranscodingPolicy
 	DesiredTranscodingTempPath     string
+	DesiredMetadataDir             string
+	HostStatusEnabled              bool
+	HostStatusMediaStorage         bool
 	CodecConfigurations            transcode.CodecConfigurations
 	EnableThrottling               bool
 	GeneratedHLSWindows            bool
@@ -162,6 +175,9 @@ type RuntimeUpdate struct {
 	ExtractionThreadCount          Change[int]
 	CodecProfileLimits             Change[transcode.CodecProfileLimits]
 	SubtitleOptions                Change[RuntimeSubtitleOptions]
+	MetadataDir                    Change[string]
+	HostStatusEnabled              Change[bool]
+	HostStatusMediaStorage         Change[bool]
 }
 
 const (
@@ -185,6 +201,9 @@ const (
 	FieldExtractionThreadCount          Field = "Runtime.ExtractionThreadCount"
 	FieldCodecProfileLimits             Field = "Runtime.CodecProfileLimits"
 	FieldRuntimeSubtitleOptions         Field = "Runtime.SubtitleOptions"
+	FieldMetadataDir                    Field = "Runtime.MetadataDir"
+	FieldHostStatusEnabled              Field = "Runtime.HostStatusEnabled"
+	FieldHostStatusMediaStorage         Field = "Runtime.HostStatusMediaStorage"
 )
 
 func DefaultRuntimeOptions() RuntimeOptions {
@@ -220,6 +239,9 @@ func ResetRuntimeUpdate() RuntimeUpdate {
 		ExtractionThreadCount:          Change[int]{Present: true},
 		CodecProfileLimits:             Change[transcode.CodecProfileLimits]{Present: true},
 		SubtitleOptions:                Change[RuntimeSubtitleOptions]{Present: true},
+		MetadataDir:                    Change[string]{Present: true},
+		HostStatusEnabled:              Change[bool]{Present: true},
+		HostStatusMediaStorage:         Change[bool]{Present: true},
 	}
 }
 
@@ -250,6 +272,9 @@ func cloneRuntimeOverrides(value RuntimeOverrides) RuntimeOverrides {
 	value.ExtractionThreadCount = clonePointer(value.ExtractionThreadCount)
 	value.CodecProfileLimits = clonePointer(value.CodecProfileLimits)
 	value.SubtitleOptions = clonePointer(value.SubtitleOptions)
+	value.MetadataDir = clonePointer(value.MetadataDir)
+	value.HostStatusEnabled = clonePointer(value.HostStatusEnabled)
+	value.HostStatusMediaStorage = clonePointer(value.HostStatusMediaStorage)
 	return value
 }
 
@@ -278,6 +303,9 @@ func cloneRuntimeUpdate(value RuntimeUpdate) RuntimeUpdate {
 	value.ExtractionThreadCount.Value = clonePointer(value.ExtractionThreadCount.Value)
 	value.CodecProfileLimits.Value = clonePointer(value.CodecProfileLimits.Value)
 	value.SubtitleOptions.Value = clonePointer(value.SubtitleOptions.Value)
+	value.MetadataDir.Value = clonePointer(value.MetadataDir.Value)
+	value.HostStatusEnabled.Value = clonePointer(value.HostStatusEnabled.Value)
+	value.HostStatusMediaStorage.Value = clonePointer(value.HostStatusMediaStorage.Value)
 	return value
 }
 
@@ -294,7 +322,9 @@ func equalRuntimeOverrides(first, second RuntimeOverrides) bool {
 		equalPointer(first.EnableAudioPlaybackTranscoding, second.EnableAudioPlaybackTranscoding) &&
 		equalPointer(first.EnablePlaybackRemuxing, second.EnablePlaybackRemuxing) &&
 		equalPointer(first.ExtractionThreadCount, second.ExtractionThreadCount) &&
-		equalPointer(first.CodecProfileLimits, second.CodecProfileLimits) && equalPointer(first.SubtitleOptions, second.SubtitleOptions)
+		equalPointer(first.CodecProfileLimits, second.CodecProfileLimits) && equalPointer(first.SubtitleOptions, second.SubtitleOptions) &&
+		equalPointer(first.MetadataDir, second.MetadataDir) && equalPointer(first.HostStatusEnabled, second.HostStatusEnabled) &&
+		equalPointer(first.HostStatusMediaStorage, second.HostStatusMediaStorage)
 }
 
 func applyChange[T any](target **T, change Change[T]) {
@@ -326,6 +356,9 @@ func applyRuntimeUpdate(previous RuntimeOverrides, change RuntimeUpdate) Runtime
 	applyChange(&next.ExtractionThreadCount, change.ExtractionThreadCount)
 	applyChange(&next.CodecProfileLimits, change.CodecProfileLimits)
 	applyChange(&next.SubtitleOptions, change.SubtitleOptions)
+	applyChange(&next.MetadataDir, change.MetadataDir)
+	applyChange(&next.HostStatusEnabled, change.HostStatusEnabled)
+	applyChange(&next.HostStatusMediaStorage, change.HostStatusMediaStorage)
 	if change.CodecConfigurations.Present && next.CodecConfigurations != nil {
 		if canonical, err := transcode.CanonicalCodecConfigurations(*next.CodecConfigurations); err == nil {
 			next.CodecConfigurations = &canonical
@@ -382,6 +415,12 @@ func clearRuntimeFields(value RuntimeOverrides, fields []Field) RuntimeOverrides
 			value.CodecProfileLimits = nil
 		case FieldRuntimeSubtitleOptions:
 			value.SubtitleOptions = nil
+		case FieldMetadataDir:
+			value.MetadataDir = nil
+		case FieldHostStatusEnabled:
+			value.HostStatusEnabled = nil
+		case FieldHostStatusMediaStorage:
+			value.HostStatusMediaStorage = nil
 		}
 	}
 	return value

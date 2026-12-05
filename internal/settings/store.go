@@ -27,8 +27,27 @@ type Store struct {
 	availableDevices              map[string]bool
 	legacyHardwareDefault         bool
 	transcodingTempPathExclusions []string
+	metadataDirExclusions         []string
 	publicationMu                 sync.Mutex
 	current                       atomic.Pointer[Snapshot]
+}
+
+// ReadStartupRuntimeOverrides reads persisted runtime overrides before catalog
+// ownership is acquired so startup-only paths such as MetadataDir can be
+// resolved prior to initializing the library store.
+func ReadStartupRuntimeOverrides(ctx context.Context, pool *pgxpool.Pool) (RuntimeOverrides, error) {
+	if pool == nil {
+		return RuntimeOverrides{}, fmt.Errorf("%w: settings pool is required", ErrInvalidInput)
+	}
+	var raw []byte
+	err := pool.QueryRow(ctx, `SELECT runtime_overrides FROM managed_settings WHERE id = 1`).Scan(&raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return RuntimeOverrides{}, fmt.Errorf("%w: managed settings singleton is missing", ErrStoredSettings)
+	}
+	if err != nil {
+		return RuntimeOverrides{}, fmt.Errorf("read startup runtime overrides: %w", err)
+	}
+	return decodeStoredRuntime(raw)
 }
 
 // New loads the migration-created singleton after catalog ownership has been
@@ -51,6 +70,7 @@ func New(ctx context.Context, pool *pgxpool.Pool, owner library.OwnedTransaction
 		authorizedDevices: authorized, availableDevices: available, legacyHardwareDefault: legacy}
 	if len(options) == 1 {
 		store.transcodingTempPathExclusions = append([]string(nil), options[0].TranscodingTempPathExclusions...)
+		store.metadataDirExclusions = append([]string(nil), options[0].MetadataDirExclusions...)
 	}
 	var initial Snapshot
 	err = owner.WithOwnedTx(ctx, func(tx library.OwnedTx) error {
@@ -81,7 +101,9 @@ func (s *Store) ValueSnapshot() ValueSnapshot {
 	return ValueSnapshot{Revision: snapshot.Revision, Effective: snapshot.Effective, Encoding: snapshot.Encoding,
 		DesiredNetwork: snapshot.Runtime.DesiredNetwork, Hardware: snapshot.Runtime.Hardware, Execution: snapshot.Runtime.Execution,
 		Transcoding: snapshot.Runtime.Transcoding, DesiredTranscodingTempPath: snapshot.Runtime.DesiredTranscodingTempPath,
-		CodecConfigurations: snapshot.Runtime.CodecConfigurations, CodecProfileLimits: snapshot.Runtime.CodecProfileLimits,
+		DesiredMetadataDir: snapshot.Runtime.DesiredMetadataDir, HostStatusEnabled: snapshot.Runtime.HostStatusEnabled,
+		HostStatusMediaStorage: snapshot.Runtime.HostStatusMediaStorage,
+		CodecConfigurations:    snapshot.Runtime.CodecConfigurations, CodecProfileLimits: snapshot.Runtime.CodecProfileLimits,
 		SubtitleOptions: snapshot.Runtime.SubtitleOptions, EnableThrottling: snapshot.Runtime.EnableThrottling,
 		GeneratedHLSWindows:            snapshot.Runtime.GeneratedHLSWindows,
 		EnableVideoPlaybackTranscoding: snapshot.Runtime.EnableVideoPlaybackTranscoding,
@@ -276,7 +298,7 @@ func (s *Store) changeWithPolicy(ctx context.Context, actor Actor, revision *int
 		}
 		next.Overrides = cloneOverrides(next.Overrides)
 		next.Runtime = cloneRuntimeOverrides(next.Runtime)
-		if err := s.validateRecordValues(next); err != nil {
+		if err := s.validateRecordValues(next, &previous.Runtime); err != nil {
 			return err
 		}
 		if err := s.authorizeHardwareChange(previous.Runtime, next.Runtime); err != nil {
@@ -407,7 +429,7 @@ func (s *Store) materialize(record settingsRecord) (Snapshot, error) {
 	if record.Revision < 1 {
 		return Snapshot{}, ErrStoredSettings
 	}
-	if err := s.validateRecordValues(record); err != nil {
+	if err := s.validateRecordValues(record, nil); err != nil {
 		// Invalid persisted state is an operational fault, not a bad current
 		// HTTP request. Do not make it match ErrInvalidInput through wrapping.
 		return Snapshot{}, fmt.Errorf("%w: %v", ErrStoredSettings, err)
@@ -418,7 +440,7 @@ func (s *Store) materialize(record settingsRecord) (Snapshot, error) {
 		Runtime: s.runtimeSnapshot(record.Runtime), UpdatedAt: record.UpdatedAt.UTC()}, nil
 }
 
-func (s *Store) validateRecordValues(record settingsRecord) error {
+func (s *Store) validateRecordValues(record settingsRecord, previousRuntime *RuntimeOverrides) error {
 	if err := ValidateStoredSorting(record.Sorting); err != nil {
 		return err
 	}
@@ -434,7 +456,7 @@ func (s *Store) validateRecordValues(record settingsRecord) error {
 	if err := validateRuntimeOverrides(record.Runtime); err != nil {
 		return err
 	}
-	if err := s.validateTranscodingTempPath(record.Runtime); err != nil {
+	if err := s.validateRuntimePaths(previousRuntime, record.Runtime); err != nil {
 		return err
 	}
 	return validateValues(effectiveValues(s.defaults, record.Overrides, record.ServerNameMode, s.hostName))
