@@ -45,6 +45,9 @@ func compatibilityMigrationSnapshot(t *testing.T, ctx context.Context, pool *pgx
 	if table == "item_entities" {
 		projection += " - 'credit_group'"
 	}
+	if table == "item_subtitles" {
+		projection += " - 'detached'"
+	}
 	if table == "library_roots" {
 		projection += " - 'binding_revision' - 'storage_binding' - 'bound_at' - 'bound_by'"
 	}
@@ -411,6 +414,10 @@ func TestConfigurationCompatibilityMigrationPreservesEverySchema20Field(t *testi
 				var dynamicSessions int
 				if err := pool.QueryRow(ctx, `SELECT count(*) FROM play_sessions WHERE is_dynamic IS DISTINCT FROM false`).Scan(&dynamicSessions); err != nil || dynamicSessions != 0 {
 					t.Errorf("current migration marked historical playback sessions as dynamic: count=%d error=%v", dynamicSessions, err)
+				}
+				var detachedSubtitles int
+				if err := pool.QueryRow(ctx, `SELECT count(*) FROM item_subtitles WHERE detached IS DISTINCT FROM false`).Scan(&detachedSubtitles); err != nil || detachedSubtitles != 0 {
+					t.Errorf("current migration marked historical subtitles as detached: count=%d error=%v", detachedSubtitles, err)
 				}
 				var name string
 				if err := pool.QueryRow(ctx, "SELECT name FROM schema_migrations WHERE version = 21").Scan(&name); err != nil || name != "0021_configuration_compatibility.sql" {
