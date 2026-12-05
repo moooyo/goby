@@ -422,6 +422,7 @@ func (s *Server) Handler() http.Handler {
 	s.registerCoreUpdateRoutes(mux)
 	s.registerCoreRestartRoutes(mux)
 	s.registerAdminBackupRoutes(mux)
+	s.registerAdminDetachedMetadataRoutes(mux)
 	s.registerConfigurationRoutes(mux)
 	s.registerUserSettingsRoutes(mux)
 	s.registerBrandingRoutes(mux)

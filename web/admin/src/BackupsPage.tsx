@@ -25,6 +25,7 @@ import type { BackupPolicy, BackupPolicyDraft } from './backupPolicyApi';
 import { fieldError, PasswordField } from './formFields';
 import { scheduleDate } from './taskSchedule';
 import { taskScheduleSummary, taskTriggerLabel } from './taskTriggerPresentation';
+import { DetachedMetadataPanel } from './DetachedMetadataPanel';
 import './backup-notifications.css';
 import './backup-policy.css';
 
@@ -952,6 +953,7 @@ export function BackupsPage({ currentUserId, onNavigationGuardChange }: { curren
           </Paper>
         </Box>
       </>}
+      <DetachedMetadataPanel />
     </Stack>
     {(dialog?.kind === 'create' || dialog?.kind === 'import') && snapshot && <BackupAdmissionDialog {...callbacks} kind={dialog.kind} status={snapshot.status} includeImages={dialog.kind === 'create' ? dialog.includeImages : undefined} />}
     {dialog?.kind === 'plan' && <RestorePlanDialog {...callbacks} backup={dialog.backup} status={dialog.status} />}

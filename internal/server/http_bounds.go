@@ -66,6 +66,8 @@ func separateBackupBody(r *http.Request) bool {
 	case "restores":
 		return r.Method == http.MethodPost && (len(parts) == 2 && (parts[1] == "plans" || parts[1] == "rollback") ||
 			len(parts) == 3 && parts[2] == "apply")
+	case "detached-metadata":
+		return r.Method == http.MethodPost && len(parts) == 3 && parts[1] == "backup" && parts[2] == "import"
 	default:
 		return false
 	}
