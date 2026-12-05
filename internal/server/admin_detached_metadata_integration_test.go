@@ -86,7 +86,6 @@ func TestAdminDetachedMetadataHTTPWorkflow(t *testing.T) {
 	}
 	installFixtureCatalog(t, f, catalog)
 	f.cfg.MediaRoots, f.app.cfg.MediaRoots = []string{mediaRoot}, []string{mediaRoot}
-	f.cfg.MetadataDir, f.app.cfg.MetadataDir = metaDir, metaDir
 	f.handler = f.app.Handler()
 
 	// Create and scan a library so artwork is indexed and mirrored.

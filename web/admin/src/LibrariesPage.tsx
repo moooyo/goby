@@ -140,13 +140,13 @@ export function CreateLibraryDialog({ roots, onClose, onCreated, onNavigationGua
   const [name, setName] = useState('');
   const [type, setType] = useState<LibraryInput['CollectionType']>('movies');
   const [pathsText, setPathsText] = useState('');
-  const [scan, setScan] = useState(true);
+  const [scan, setScan] = useState(false);
   const [options, setOptions] = useState<LibraryOptions>({ EnableLocalMetadata: true, EnableLocalImages: true, EnableEmbeddedArtwork: true, EnableOnlineImages: false, EnableIntroDetection: false, EnableCreditsDetection: false, EnablePreviewGeneration: false, EnableBackgroundPreviewGeneration: false, EnableAudioWaveformGeneration: false, EnableSubtitleTimelineGeneration: false });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [outcomeUnknown, setOutcomeUnknown] = useState(false);
   const [browsing, setBrowsing] = useState(false);
-  const dirty = Boolean(name || pathsText || type !== 'movies' || !scan || !options.EnableLocalMetadata || !options.EnableLocalImages || !options.EnableEmbeddedArtwork || options.EnableOnlineImages || options.EnableIntroDetection || options.EnableCreditsDetection || options.EnablePreviewGeneration || options.EnableBackgroundPreviewGeneration || options.EnableAudioWaveformGeneration || options.EnableSubtitleTimelineGeneration);
+  const dirty = Boolean(name || pathsText || type !== 'movies' || scan || !options.EnableLocalMetadata || !options.EnableLocalImages || !options.EnableEmbeddedArtwork || options.EnableOnlineImages || options.EnableIntroDetection || options.EnableCreditsDetection || options.EnablePreviewGeneration || options.EnableBackgroundPreviewGeneration || options.EnableAudioWaveformGeneration || options.EnableSubtitleTimelineGeneration);
   useUserDraftNavigation(dirty && !outcomeUnknown, busy, onNavigationGuardChange, 'Discard the new library draft and leave this page?');
   function close() { if (!busy && (outcomeUnknown || !dirty || confirmAction('Discard the new library draft?'))) onClose(outcomeUnknown); }
   const paths = [...new Set(pathsText.split(/\r?\n/).map((path) => path.trim()).filter(Boolean))];

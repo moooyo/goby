@@ -195,13 +195,13 @@ test('runtimeDraft and parseRuntimeDraft validate MetadataDir and HostStatus tog
     HostStatusMediaStorage: true,
   });
 
-  // Explicit empty override disables detached metadata
-  const disabledMeta = parseRuntimeDraft({
+  // Enabling detached metadata with empty path is rejected; toggling off disables it via null
+  const emptyMeta = parseRuntimeDraft({
     ...baseDraft,
     MetadataDir: { override: true, value: '' },
   });
-  assert.deepEqual(disabledMeta.errors, {});
-  assert.deepEqual(disabledMeta.value, { MetadataDir: '' });
+  assert.equal(emptyMeta.value, undefined);
+  assert.ok(emptyMeta.errors['Runtime.MetadataDir']);
 
   // Resetting existing overrides emits explicit nulls
   const saved = sampleRuntimeSettings();
@@ -235,6 +235,8 @@ test('runtimeDraft and parseRuntimeDraft validate MetadataDir and HostStatus tog
 
 test('serverChinese provides translations for MetadataDir and HostStatus settings copy', () => {
   for (const key of [
+    'Detached metadata storage',
+    'Enable detached metadata storage',
     'Detached metadata directory',
     'The saved detached metadata directory requires a service restart to take effect.',
     'Active metadata directory',

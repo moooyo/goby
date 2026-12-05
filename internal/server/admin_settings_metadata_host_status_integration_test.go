@@ -93,7 +93,6 @@ func TestAdminSettingsMetadataDirAndHostStatusLifecycle(t *testing.T) {
 	mediaRoot := filepath.Join(baseDir, "nas-media")
 	transcodeDir := filepath.Join(baseDir, "transcode")
 	subtitleCacheDir := filepath.Join(baseDir, "subtitles")
-	metaDirDefault := ""
 	metaDirOverride := filepath.Join(baseDir, "detached-meta")
 	metaDirNext := filepath.Join(baseDir, "detached-meta-2")
 	for _, dir := range []string{mediaRoot, transcodeDir, subtitleCacheDir} {
@@ -135,7 +134,6 @@ func TestAdminSettingsMetadataDirAndHostStatusLifecycle(t *testing.T) {
 
 	cfg := f.cfg
 	cfg.MediaRoots = []string{mediaRoot}
-	cfg.MetadataDir = metaDirDefault
 	cfg.Transcoding.CacheDirectory = transcodeDir
 	cfg.Transcoding.MaxBitrate = config.DefaultMaxBitrate
 	cfg.Transcoding.MaxWidth = config.DefaultMaxWidth
