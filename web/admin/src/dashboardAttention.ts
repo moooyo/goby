@@ -1,9 +1,9 @@
 import type { JobsResponse, LibrariesResponse, LibraryStorageDirectoriesResponse, OverviewResponse, ServerSettings, TaskDefinitionsResponse } from './api';
 import type { BackupPolicy } from './backupPolicyApi';
 import type { DashboardTarget } from './dashboardNavigation';
-import { directoryCapacity, directoryReadAccess, formatDirectoryBytes, formatDirectoryCapacity } from './directoryCapacity';
+import { directoryCapacity, directoryReadAccess, formatDirectoryBytes, formatDirectoryCapacity } from './directoryCapacity.ts';
 import type { TranslationValues } from './i18n';
-import { indexLatestLibraryScans, recentScanJobLimit, scanDirectoryFailure, scanFailed } from './latestLibraryScans';
+import { indexLatestLibraryScans, recentScanJobLimit, scanDirectoryFailure, scanFailed } from './latestLibraryScans.ts';
 import type { SystemStatus } from './systemStatusApi';
 import type { Observation } from './useDashboardStatus';
 
@@ -64,13 +64,14 @@ export function dashboardAttention({ overview, system, directories, backup, task
       else byPath.set(path, [library.Name]);
     }
   }
+  const directoriesChecked = directories.loading || directories.data !== undefined || directories.error != null;
   const unreadablePaths = new Set(storage.filter((directory) => directoryReadAccess(directory) === false).map(({ Path }) => Path));
   const knownPaths = new Set(storage.map(({ Path }) => Path));
-  const unknownDirectories = [...byPath.keys()].some((path) => !knownPaths.has(path)) || storage.some((directory) => {
+  const unknownDirectories = directoriesChecked && ([...byPath.keys()].some((path) => !knownPaths.has(path)) || storage.some((directory) => {
     const readAccess = directoryReadAccess(directory);
     const capacity = directoryCapacity(directory);
     return readAccess == null || readAccess && (!capacity.complete || capacity.percent == null);
-  });
+  }));
 
   function check(id: string, resource: Observation<unknown>, strings: { loading: string; failed: string; unknown: string }, unknown = false, details?: string) {
     if (resource.error != null) checks.push({ id, state: 'failed', title: t(strings.failed), stale: resource.data !== undefined,
@@ -81,8 +82,10 @@ export function dashboardAttention({ overview, system, directories, backup, task
 
   check('service-status', system, { loading: 'Checking service status…', failed: 'Could not check service status', unknown: 'Service status is unknown.' });
   check('database-status', overview, { loading: 'Checking database status…', failed: 'Could not check database status', unknown: 'Database status is unknown.' }, !overview.data?.Database.Status);
-  check('directory-status', directories, { loading: 'Checking registered media directories…', failed: 'Media directory checks unavailable', unknown: 'Media directory access or capacity is unknown.' }, unknownDirectories,
-    t('Some registered directories have no access or capacity observation.'));
+  if (directoriesChecked) {
+    check('directory-status', directories, { loading: 'Checking registered media directories…', failed: 'Media directory checks unavailable', unknown: 'Media directory access or capacity is unknown.' }, unknownDirectories,
+      t('Some registered directories have no access or capacity observation.'));
+  }
   check('backup-status', backup, { loading: 'Checking automatic backup rules…', failed: 'Automatic backup rules check unavailable', unknown: 'Automatic backup trigger rules are unknown.' }, backup.data?.Available === false,
     t('The automatic backup service is unavailable.'));
   check('task-status', tasks, { loading: 'Checking task outcomes…', failed: 'Could not check task outcomes', unknown: 'Task outcomes are unknown.' });

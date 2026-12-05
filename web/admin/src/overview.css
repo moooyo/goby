@@ -5,7 +5,7 @@
 .ov-server-line { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; margin-top: 8px; color: var(--ink2); font-size: 13px; }
 .ov-server-line strong { font-weight: 500; overflow-wrap: anywhere; }
 .ov-server-line .mono { font-size: 12px; }
-.ov-heading-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.ov-heading-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex-shrink: 0; }
 .ov-button, .ov-icon-button, .ov-text-button { display: inline-flex; align-items: center; justify-content: center; gap: 7px; border: 0; background: transparent; color: var(--ink2); text-decoration: none; }
 .ov-button { min-height: 34px; padding: 5px 14px; border: 1px solid var(--line2); border-radius: 999px; background: var(--s2); color: var(--ink); font-size: 13px; font-weight: 600; }
 .ov-button-small { min-height: 28px; padding: 3px 10px; font-size: 12px; text-align: center; }

@@ -91,3 +91,22 @@ func TestHTTPAdminSystemStatusReportsNativeHostAndConfiguredVolume(t *testing.T)
 		t.Fatalf("native status omitted observed host facts: %+v", value)
 	}
 }
+
+func TestHTTPAdminSystemStatusDefaultsToDisabledTelemetryAndSkipsMediaStorage(t *testing.T) {
+	f := newServerFixture(t)
+	f.bootstrap(t)
+	cookie, _ := f.adminLogin(t)
+
+	response := f.request(t, http.MethodGet, "/admin/v1/system/status", nil, nil, cookie)
+	expectStatus(t, response, http.StatusOK)
+	var value adminSystemStatusDTO
+	if err := json.Unmarshal(response.Body.Bytes(), &value); err != nil {
+		t.Fatal(err)
+	}
+	if value.Timestamp.IsZero() || value.Host.CPUCount < 1 || value.CPU.UsagePercent != nil ||
+		value.CPU.Load1 != nil || value.Memory.TotalBytes != nil || value.Storage.Complete ||
+		value.Storage.TotalBytes != nil || value.Storage.UsedBytes != nil ||
+		value.Storage.Volumes == nil || len(value.Storage.Volumes) != 0 {
+		t.Fatalf("default system status unexpectedly sampled host or media storage: %+v", value)
+	}
+}

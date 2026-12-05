@@ -1,7 +1,7 @@
-import { normalizeUserPolicy, validExpandedPolicy } from './userPolicy';
-import { validRuntimeSettings } from './runtimeSettings';
+import { normalizeUserPolicy, validExpandedPolicy } from './userPolicy.ts';
+import { validRuntimeSettings } from './runtimeSettings.ts';
 import type { RuntimeSettings, RuntimeUpdate } from './runtimeSettings';
-import { validSortingSettings } from './sortingSettings';
+import { validSortingSettings } from './sortingSettings.ts';
 import type { SortingSettings } from './sortingSettings';
 import type { LibraryOptions } from './libraryOptions';
 

@@ -298,6 +298,51 @@ func TestStorageDeduplicatesVolumesAndPreservesUnavailableRoots(t *testing.T) {
 	}
 }
 
+func TestCollectorDisabledPerformsNoHostOrVolumeProbes(t *testing.T) {
+	started := time.Now()
+	var cpuCalls, memCalls, loadCalls, volumeCalls atomic.Int32
+	reads := readers{
+		cpu:    func() (cpuCounters, error) { cpuCalls.Add(1); return cpuCounters{1000, 500}, nil },
+		memory: func() (Memory, error) { memCalls.Add(1); return Memory{TotalBytes: pointer(uint64(100))}, nil },
+		load:   func() loadStatus { loadCalls.Add(1); return loadStatus{One: pointer(1.0)} },
+		volume: func(string) (string, uint64, uint64, error) { volumeCalls.Add(1); return "disk", 100, 40, nil },
+	}
+	c := newCollectorWithOptions([]string{"/nas/movies"}, reads, started, Options{Enabled: false, IncludeStorage: true, Lazy: true})
+	t.Cleanup(c.Close)
+	got := c.snapshot(started.Add(5 * time.Second))
+	if cpuCalls.Load() != 0 || memCalls.Load() != 0 || loadCalls.Load() != 0 || volumeCalls.Load() != 0 {
+		t.Fatalf("disabled collector invoked OS readers: cpu=%d mem=%d load=%d volume=%d",
+			cpuCalls.Load(), memCalls.Load(), loadCalls.Load(), volumeCalls.Load())
+	}
+	if got.UptimeSeconds != 5 || got.Host.CPUCount != runtime.NumCPU() || got.CPU.UsagePercent != nil ||
+		got.Memory.TotalBytes != nil || got.Storage.Complete || got.Storage.TotalBytes != nil ||
+		got.Storage.Volumes == nil || len(got.Storage.Volumes) != 0 {
+		t.Fatalf("disabled collector returned unexpected snapshot: %+v", got)
+	}
+}
+
+func TestCollectorLazyWithoutStorageDefersStartupAndNeverProbesMediaRoots(t *testing.T) {
+	started := time.Now()
+	var cpuCalls, volumeCalls atomic.Int32
+	reads := testReaders()
+	reads.cpu = func() (cpuCounters, error) { cpuCalls.Add(1); return cpuCounters{1000, 500}, nil }
+	reads.volume = func(string) (string, uint64, uint64, error) { volumeCalls.Add(1); return "disk", 100, 40, nil }
+
+	c := newCollectorWithOptions([]string{"/nas/movies"}, reads, started, Options{Enabled: true, IncludeStorage: false, Lazy: true})
+	t.Cleanup(c.Close)
+	if cpuCalls.Load() != 0 || volumeCalls.Load() != 0 {
+		t.Fatalf("lazy collector probed during construction: cpu=%d volume=%d", cpuCalls.Load(), volumeCalls.Load())
+	}
+	got := completedSnapshot(t, c, started.Add(time.Second))
+	if cpuCalls.Load() != 1 || volumeCalls.Load() != 0 {
+		t.Fatalf("collector without storage probed media roots: cpu=%d volume=%d", cpuCalls.Load(), volumeCalls.Load())
+	}
+	if got.Memory.TotalBytes == nil || *got.Memory.TotalBytes != 100 || got.Storage.Complete ||
+		got.Storage.TotalBytes != nil || got.Storage.Volumes == nil || len(got.Storage.Volumes) != 0 {
+		t.Fatalf("collector without storage returned unexpected snapshot: %+v", got)
+	}
+}
+
 func TestStorageRejectsOverflowAndImpossibleCapacity(t *testing.T) {
 	for _, values := range [][2]uint64{{0, 0}, {100, 101}} {
 		got := sampleStorage([]string{"a"}, func(string) (string, uint64, uint64, error) { return "disk", values[0], values[1], nil })

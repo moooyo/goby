@@ -195,6 +195,8 @@ test('attention shares ordered issues, independent checks, and recovery between 
   api.settings.Runtime!.Network.Desired.HttpPort = 9011;
   await page.goto('/admin/');
   const todo = page.getByRole('region', { name: 'To do' });
+  expect(api.reads(directoriesPath)).toHaveLength(0);
+  await page.getByRole('button', { name: 'Check storage', exact: true }).click();
   const rows = todo.locator('[data-attention-id]');
   await expect(rows).toHaveCount(8);
   await expect(todo).toContainText('8 total, 3 critical');
@@ -215,6 +217,7 @@ test('attention shares ordered issues, independent checks, and recovery between 
   expect(api.reads('/admin/v1/activity')).toHaveLength(0);
 
   api.handlers.set('GET ' + directoriesPath, (route) => json(route, { Error: { Code: 'offline', Message: 'Observation failed.' } }, 503));
+  await bell.getByRole('button', { name: 'Check storage', exact: true }).click();
   await bell.getByRole('button', { name: 'Refresh attention checks' }).click();
   await expect(bell.locator('[data-check="directory-status"]')).toHaveAttribute('data-state', 'failed');
   await expect(todo.locator('[data-check="directory-status"]')).toHaveAttribute('data-stale', 'true');
@@ -227,6 +230,7 @@ test('attention shares ordered issues, independent checks, and recovery between 
   api.handlers.set('GET ' + policyPath, (route) => json(route, policy(true)));
   api.settings.Runtime!.Network.RestartRequired = false;
   database = 'connected';
+  await bell.getByRole('button', { name: 'Check storage', exact: true }).click();
   await bell.getByRole('button', { name: 'Refresh attention checks' }).click();
   await expect(bell.getByRole('heading', { name: 'Needs attention 0' })).toBeVisible();
   await expect(todo.getByText('Nothing needs attention')).toBeVisible();
@@ -360,5 +364,30 @@ test('old access paths and cached tabs fall back to Users; the palette offers on
   await expect(palette).not.toBeVisible();
   expect(api.reads('/admin/v1/sessions')).toHaveLength(0);
   expect(api.reads('/admin/v1/devices')).toHaveLength(0);
+  expect(api.writes()).toEqual([]);
+});
+
+test('idle overview never polls system status or storage directories until requested', async ({ page, api }) => {
+  await page.clock.install({ time: new Date('2026-12-05T10:00:00Z') });
+  await page.goto('/admin/');
+  const storageCell = page.getByRole('region', { name: 'Service status' }).getByRole('link', { name: /^Storage/ });
+  await expect(storageCell).toContainText('On demand');
+  await expect(storageCell).toContainText('Not checked automatically');
+  expect(api.reads('/admin/v1/system/status')).toHaveLength(1);
+  expect(api.reads(directoriesPath)).toHaveLength(0);
+
+  await page.clock.runFor(35_000);
+  expect(api.reads('/admin/v1/system/status')).toHaveLength(1);
+  expect(api.reads(directoriesPath)).toHaveLength(0);
+
+  await page.getByRole('button', { name: 'Refresh overview' }).click();
+  await expect.poll(() => api.reads('/admin/v1/system/status').length).toBe(2);
+  expect(api.reads(directoriesPath)).toHaveLength(0);
+
+  await page.getByRole('button', { name: 'Check storage', exact: true }).click();
+  await expect(storageCell).toContainText('Normal');
+  expect(api.reads(directoriesPath)).toHaveLength(1);
+  await page.clock.runFor(35_000);
+  expect(api.reads(directoriesPath)).toHaveLength(1);
   expect(api.writes()).toEqual([]);
 });

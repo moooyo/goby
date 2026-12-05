@@ -208,7 +208,7 @@ export function DashboardShell({ user, page, libraryId, status, onAttentionVisib
           })}
           <AttentionChecks checks={attention.checks} />
           {attentionCount === 0 && !checksIncomplete && <p className="attention-empty">{t('No issues reported by the available server status checks.')}</p>}
-          <div className="attention-footer"><button onClick={status.refresh} disabled={attention.loading && attention.checks.every((check) => check.state === 'loading')}>{t('Refresh attention checks')}<RefreshRounded /></button><button onClick={() => navigate({ page: 'notifications' })}>{t('Notification settings')}<NavigateNextRounded /></button></div>
+          <div className="attention-footer"><button onClick={status.checkDirectories} disabled={status.directories.loading}>{t(status.directories.loading ? 'Checking storage…' : 'Check storage')}</button><button onClick={status.refresh} disabled={attention.loading && attention.checks.every((check) => check.state === 'loading')}>{t('Refresh attention checks')}<RefreshRounded /></button><button onClick={() => navigate({ page: 'notifications' })}>{t('Notification settings')}<NavigateNextRounded /></button></div>
         </div>}
       </header>
       {children}

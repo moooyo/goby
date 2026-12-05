@@ -270,7 +270,11 @@ func New(ctx context.Context, cfg config.Config, db *pgxpool.Pool, users *identi
 	}
 	app.startActivityRetention()
 	app.initializeNotifications()
-	app.hostStatus = systemstatus.New(cfg.MediaRoots)
+	app.hostStatus = systemstatus.NewWithOptions(cfg.MediaRoots, systemstatus.Options{
+		Enabled:        cfg.HostStatusEnabled,
+		IncludeStorage: cfg.HostStatusMediaStorage,
+		Lazy:           true,
+	})
 	return app, nil
 }
 

@@ -11,5 +11,7 @@ export const design2AttentionChinese: Record<string, string> = {
   'Automatic backup trigger rules are unknown.': '自动备份触发规则状态未知。',
   'Checking registered media directories…': '正在检查已注册媒体目录…',
   'Checking automatic backup rules…': '正在检查自动备份规则…',
+  'Check storage': '检查存储',
+  'Checking storage…': '正在检查存储…',
   'Refresh attention checks': '刷新提醒检查',
 };
