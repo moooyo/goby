@@ -1,5 +1,29 @@
 import { ApiError, authenticatedRequest } from './api';
-import type { RequestOptions } from './api';
+import type { Job, RequestOptions } from './api';
+import {
+  isValidRelocationPath,
+  isValidRelocationRevision,
+  parseRootRelocationPreview,
+  parseRootRelocationResponse,
+} from './rootRelocation';
+import type {
+  RootRelocationInput,
+  RootRelocationPreview,
+  RootRelocationResult,
+  RootRelocationScanError,
+} from './rootRelocation';
+export type {
+  RootRelocationInput,
+  RootRelocationPreview,
+  RootRelocationResult,
+  RootRelocationScanError,
+} from './rootRelocation';
+
+export interface RootRelocationResponse {
+  Relocation: RootRelocationResult;
+  Job?: Job;
+  ScanError?: RootRelocationScanError;
+}
 
 export interface RegisteredRoot {
   Id: string;
@@ -140,6 +164,11 @@ function bindingPath(libraryId: string, rootId: string): string {
   return `/libraries/${encodeURIComponent(libraryId)}/roots/${encodeURIComponent(rootId)}/binding`;
 }
 
+function relocatePath(libraryId: string, rootId: string, suffix = ''): string {
+  if (!identifier(libraryId) || !identifier(rootId)) throw new ApiError('The registered root is invalid. Refresh the root list.', { code: 'invalid_root_binding' });
+  return `/libraries/${encodeURIComponent(libraryId)}/roots/${encodeURIComponent(rootId)}/relocate${suffix}`;
+}
+
 export const rootBindingsApi = {
   async listRoots(libraryId: string, options: RequestOptions = {}): Promise<RegisteredRootsResponse> {
     if (!identifier(libraryId)) throw new ApiError('The library is invalid. Refresh the library list.', { code: 'invalid_root_binding' });
@@ -164,5 +193,33 @@ export const rootBindingsApi = {
     if (result.Status !== 'verified' || result.ObservedFingerprint !== input.ObservedFingerprint
       || result.Revision !== (BigInt(input.Revision) + 1n).toString()) throw invalidResponse();
     return result;
+  },
+
+  async previewRelocation(libraryId: string, rootId: string, targetPath: string, options: RequestOptions = {}): Promise<RootRelocationPreview> {
+    if (!isValidRelocationPath(targetPath, true)) {
+      throw new ApiError('Supply an absolute Linux directory path.', { code: 'invalid_input' });
+    }
+    const result = await authenticatedRequest<unknown>(relocatePath(libraryId, rootId, '/preview'), {
+      ...options, method: 'POST', body: { Path: targetPath },
+    });
+    const parsed = parseRootRelocationPreview(result, libraryId, rootId);
+    if (!parsed) throw invalidResponse();
+    return parsed;
+  },
+
+  async relocateRoot(libraryId: string, rootId: string, input: RootRelocationInput, options: RequestOptions = {}): Promise<RootRelocationResponse> {
+    if (!record(input) || !isValidRelocationRevision(input.Revision) || !isValidRelocationPath(input.NewPath, true)) {
+      throw new ApiError('Check the directory relocation fields before retrying.', { code: 'invalid_input' });
+    }
+    const result = await authenticatedRequest<unknown>(relocatePath(libraryId, rootId), {
+      ...options, method: 'POST', body: { Revision: input.Revision, NewPath: input.NewPath, Scan: Boolean(input.Scan) },
+    });
+    const parsed = parseRootRelocationResponse(result, libraryId, rootId, input.Revision);
+    if (!parsed) throw invalidResponse();
+    return {
+      Relocation: parsed.Relocation,
+      Job: parsed.HasJob ? (result as { Job?: Job }).Job : undefined,
+      ScanError: parsed.ScanError,
+    };
   },
 };

@@ -1,14 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { Alert, Box, Button, Checkbox, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle, Divider, FormControlLabel, IconButton, Paper, Skeleton, Stack, Switch, TextField, Typography } from './ui';
-import { AddRounded } from './icons';
-import { DeleteOutlineRounded } from './icons';
-import { FolderOpenOutlined } from './icons';
-import { SaveOutlined } from './icons';
+import { AddRounded, CompareArrowsRounded, DeleteOutlineRounded, FolderOpenOutlined, SaveOutlined } from './icons';
 import { ApiError, isAbortError } from './api';
 import type { LibraryResponse } from './api';
 import { ErrorNotice } from './components';
 import { fieldError } from './formFields';
 import { DirectoryPickerDialog } from './DirectoryPickerDialog';
+import { RelocateRootDialog } from './RelocateRootDialog';
 import { libraryManagementApi } from './libraryManagementApi';
 import type { EditableLibrary, LibraryOptions } from './libraryManagementApi';
 import { useUserDraftNavigation } from './userDraftNavigation';
@@ -18,8 +16,8 @@ import { OnlineImagesPolicyField } from './OnlineImagesPolicyField';
 import { confirmAction, useTranslation } from './i18n';
 import './media-pages.css';
 
-interface PathDraft { key: string; original: string; path: string; preserve: boolean; count: number }
-export function LibraryEditorDialog({ libraryId, onClose, onSaved, onNavigationGuardChange }: { libraryId: string; onClose: () => void; onSaved: (result: LibraryResponse) => void; onNavigationGuardChange: UserNavigationGuardChange }) {
+interface PathDraft { key: string; rootId?: string; original: string; path: string; preserve: boolean; count: number }
+export function LibraryEditorDialog({ libraryId, onClose, onSaved, onChanged, onNavigationGuardChange }: { libraryId: string; onClose: () => void; onSaved: (result: LibraryResponse) => void; onChanged?: () => void; onNavigationGuardChange: UserNavigationGuardChange }) {
   const { t, formatCount } = useTranslation();
   const [library, setLibrary] = useState<EditableLibrary>();
   const [name, setName] = useState('');
@@ -33,6 +31,8 @@ export function LibraryEditorDialog({ libraryId, onClose, onSaved, onNavigationG
   const [review, setReview] = useState(false);
   const [revision, setRevision] = useState(0);
   const [picker, setPicker] = useState<string>();
+  const [relocatingRoot, setRelocatingRoot] = useState<{ Id: string; Path: string }>();
+  const [relocatedNotice, setRelocatedNotice] = useState<string>();
   const inFlight = useRef(false);
   const changedPaths = Boolean(library && JSON.stringify(paths.map((row) => row.path.trim())) !== JSON.stringify(library.Paths));
   const dirty = Boolean(library && (name !== library.Name || changedPaths || JSON.stringify(options) !== JSON.stringify(library.LibraryOptions) || scan));
@@ -45,7 +45,10 @@ export function LibraryEditorDialog({ libraryId, onClose, onSaved, onNavigationG
     void libraryManagementApi.get(libraryId, { signal: controller.signal }).then((result) => {
       if (controller.signal.aborted) return;
       setLibrary(result); setName(result.Name); setOptions(result.LibraryOptions);
-      setPaths(result.Paths.map((path) => ({ key: path, original: path, path, preserve: true, count: result.RegisteredPaths.find((root) => root.Path === path)?.ItemCount ?? 0 })));
+      setPaths(result.Paths.map((path) => {
+        const registered = result.RegisteredPaths.find((root) => root.Path === path);
+        return { key: registered?.Id ?? path, rootId: registered?.Id, original: path, path, preserve: true, count: registered?.ItemCount ?? 0 };
+      }));
       setScan(false); setAcknowledged(false); setReview(false);
     }).catch((cause: unknown) => { if (!isAbortError(cause)) setError(cause); }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
@@ -70,15 +73,16 @@ export function LibraryEditorDialog({ libraryId, onClose, onSaved, onNavigationG
       <DialogContent aria-busy={loading || busy}><Stack spacing={2.25} sx={{ pt: 1 }}>
         <Typography variant="body1" color="text.secondary">Update this library's name, media directories, and import preferences.</Typography>
         {error != null && <ErrorNotice error={error} />}
+        {relocatedNotice && <Alert severity="success" role="status">{relocatedNotice}</Alert>}
         {review && <Alert severity="warning" action={<Button color="inherit" onClick={reload}>Reload</Button>}>The library may have changed or the save response could not be confirmed. Reload and review the saved library before trying again.</Alert>}
         {loading && <Skeleton variant="rounded" height={220} aria-label="Loading library settings" />}
         {library && options && <>
           <TextField autoFocus fullWidth required label="Library name" value={name} disabled={disabled} onChange={(event) => setName(event.target.value)} error={Boolean(fieldError(error, 'Name'))} helperText={fieldError(error, 'Name')} />
           <Box component="section" aria-label="Library directories"><Stack spacing={2}>
             <Typography component="h3" variant="h4">Media directories</Typography>
-            <Typography variant="body2" color="text.secondary">A moved directory can keep its media records and users' playback history. Verify the new server mount before scanning.</Typography>
+            <Typography variant="body2" color="text.secondary">A moved directory can keep its item IDs, watch history, collections, manual metadata, and detached metadata artifacts. Use Relocate path for guided preview and confirmation, or verify the new server mount before saving.</Typography>
             {paths.map((row, index) => <Paper key={row.key} className="media-library-path-card" sx={{ p: 1.5, borderRadius: '10px' }}><Stack spacing={1.5}>
-              <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1}><TextField fullWidth label={`Directory ${index + 1}`} value={row.path} disabled={disabled} onChange={(event) => updatePath(row.key, { path: event.target.value })} error={Boolean(row.path && !row.path.trim().startsWith('/'))} helperText={row.original ? formatCount(row.count, 'catalog item', 'catalog items') : 'New directory'} slotProps={{ htmlInput: { spellCheck: false, autoCapitalize: 'none' } }} sx={{ '& input': { fontFamily: 'var(--mono)', fontSize: 13 } }} /><Stack direction="row" sx={{ alignItems: 'flex-start', justifyContent: 'flex-end' }}><IconButton aria-label={`Browse directory ${index + 1}`} disabled={disabled} onClick={() => setPicker(row.key)}><FolderOpenOutlined /></IconButton><IconButton aria-label={`Remove directory ${index + 1}`} disabled={disabled} onClick={() => { setPaths((rows) => rows.filter((entry) => entry.key !== row.key)); setAcknowledged(false); }}><DeleteOutlineRounded /></IconButton></Stack></Stack>
+              <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1}><TextField fullWidth label={`Directory ${index + 1}`} value={row.path} disabled={disabled} onChange={(event) => updatePath(row.key, { path: event.target.value })} error={Boolean(row.path && !row.path.trim().startsWith('/'))} helperText={row.original ? formatCount(row.count, 'catalog item', 'catalog items') : 'New directory'} slotProps={{ htmlInput: { spellCheck: false, autoCapitalize: 'none' } }} sx={{ '& input': { fontFamily: 'var(--mono)', fontSize: 13 } }} /><Stack direction="row" sx={{ alignItems: 'flex-start', justifyContent: 'flex-end' }}>{row.rootId && !dirty && <IconButton aria-label={t('Relocate path')} title={t('Relocate path')} disabled={disabled} onClick={() => setRelocatingRoot({ Id: row.rootId!, Path: row.original })}><CompareArrowsRounded /></IconButton>}<IconButton aria-label={`Browse directory ${index + 1}`} disabled={disabled} onClick={() => setPicker(row.key)}><FolderOpenOutlined /></IconButton><IconButton aria-label={`Remove directory ${index + 1}`} disabled={disabled} onClick={() => { setPaths((rows) => rows.filter((entry) => entry.key !== row.key)); setAcknowledged(false); }}><DeleteOutlineRounded /></IconButton></Stack></Stack>
               {row.original && row.original !== row.path.trim() && <><Typography variant="caption" sx={{ overflowWrap: 'anywhere' }}>Original: {row.original}</Typography><FormControlLabel control={<Checkbox checked={row.preserve} disabled={disabled} onChange={(event) => updatePath(row.key, { preserve: event.target.checked })} />} label="Move this path and preserve media records" /></>}
             </Stack></Paper>)}
             <Button sx={{ alignSelf: 'flex-start' }} startIcon={<AddRounded />} disabled={disabled || paths.length >= 32} onClick={() => { setPaths((rows) => [...rows, { key: crypto.randomUUID(), original: '', path: '', preserve: false, count: 0 }]); setAcknowledged(false); }}>Add directory</Button>
@@ -101,5 +105,22 @@ export function LibraryEditorDialog({ libraryId, onClose, onSaved, onNavigationG
       <DialogActions sx={{ px: 3, py: 1.75, flexWrap: 'wrap', gap: 1 }}><Typography variant="caption" color="text.secondary" sx={{ mr: 'auto' }}>{dirty ? 'Unsaved library changes' : 'Changes apply after saving'}</Typography><Button onClick={close} disabled={busy} color="secondary">Cancel</Button><Button onClick={reload} disabled={busy || loading}>Reload</Button><Button variant="contained" onClick={() => void save()} disabled={disabled || !library || !dirty || !name.trim() || invalidPaths || (removed.length > 0 && !acknowledged)} startIcon={busy ? <CircularProgress size={16} color="inherit" /> : <SaveOutlined />}>{busy ? 'Saving library...' : 'Save library'}</Button></DialogActions>
     </Dialog>
     {picker && <DirectoryPickerDialog onClose={() => setPicker(undefined)} onChoose={(path) => { updatePath(picker, { path }); setPicker(undefined); }} />}
+    {relocatingRoot && library && (
+      <RelocateRootDialog
+        libraryId={libraryId}
+        libraryName={library.Name}
+        root={relocatingRoot}
+        onClose={() => setRelocatingRoot(undefined)}
+        onRelocated={(response) => {
+          setRelocatingRoot(undefined);
+          setRelocatedNotice(response.ScanError
+            ? t('Directory relocated to {path}, but the scan could not start.', { path: response.Relocation.Root.Path })
+            : t('Directory relocated to {path}. Catalog identities and metadata were preserved.', { path: response.Relocation.Root.Path }));
+          setRevision((value) => value + 1);
+          onChanged?.();
+        }}
+        onNavigationGuardChange={onNavigationGuardChange}
+      />
+    )}
   </>;
 }

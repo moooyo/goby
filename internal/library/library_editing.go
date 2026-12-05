@@ -233,6 +233,7 @@ func (s *Store) updateLibraryAttempt(ctx context.Context, administrator *catalog
 	}
 	replacements := make(map[string]string)
 	replacementTargets := make(map[string]bool)
+	replacementOrigins := make(map[string]string)
 	for _, replacement := range input.PathReplacements {
 		from, err := libraryEditPath(replacement.From)
 		if err != nil {
@@ -249,7 +250,7 @@ func (s *Store) updateLibraryAttempt(ctx context.Context, administrator *catalog
 		if !exists || desired[from] || to == "" || registrations[to] == nil || replacements[from] != "" || replacementTargets[to] {
 			return LibraryEditing{}, ErrInvalidInput
 		}
-		replacements[from], replacementTargets[to] = to, true
+		replacements[from], replacementTargets[to], replacementOrigins[to] = to, true, from
 	}
 	removed := make([]RegisteredPath, 0)
 	for path, old := range oldPaths {
@@ -314,20 +315,30 @@ func (s *Store) updateLibraryAttempt(ctx context.Context, administrator *catalog
 	if currentRevision != revision {
 		return LibraryEditing{}, ErrLibraryConflict
 	}
-	var publishing bool
-	if err := tx.QueryRow(protected, mediaPublicationLibraryActiveSQL, id).Scan(&publishing); err != nil {
-		return LibraryEditing{}, err
-	}
-	if publishing {
-		return LibraryEditing{}, ErrBusy
-	}
-	var busy bool
-	if err := tx.QueryRow(protected, `SELECT EXISTS(SELECT 1 FROM scan_jobs WHERE library_id=$1 AND status IN ('Queued','Running'))
-		OR EXISTS(SELECT 1 FROM media_deletion_operations WHERE library_id=$1)`, id).Scan(&busy); err != nil {
-		return LibraryEditing{}, err
-	}
-	if busy {
-		return LibraryEditing{}, ErrBusy
+	if changedPaths {
+		busy, err := s.isLibraryRootMutationBusy(protected, tx, id)
+		if err != nil {
+			return LibraryEditing{}, err
+		}
+		if busy {
+			return LibraryEditing{}, ErrBusy
+		}
+	} else {
+		var publishing bool
+		if err := tx.QueryRow(protected, mediaPublicationLibraryActiveSQL, id).Scan(&publishing); err != nil {
+			return LibraryEditing{}, err
+		}
+		if publishing {
+			return LibraryEditing{}, ErrBusy
+		}
+		var busy bool
+		if err := tx.QueryRow(protected, `SELECT EXISTS(SELECT 1 FROM scan_jobs WHERE library_id=$1 AND status IN ('Queued','Running'))
+			OR EXISTS(SELECT 1 FROM media_deletion_operations WHERE library_id=$1)`, id).Scan(&busy); err != nil {
+			return LibraryEditing{}, err
+		}
+		if busy {
+			return LibraryEditing{}, ErrBusy
+		}
 	}
 	changed := changedPaths || name != previous.Library.Name || options != EffectiveLibraryOptions(previous.Library)
 	if changed {
@@ -415,6 +426,9 @@ func (s *Store) updateLibraryAttempt(ctx context.Context, administrator *catalog
 			if _, err := tx.Exec(protected, `DELETE FROM library_roots WHERE id=$1 AND library_id=$2`, old.ID, id); err != nil {
 				return LibraryEditing{}, err
 			}
+			if err := remapPendingScanTargetsForRoot(protected, tx, id, old.Path, ""); err != nil {
+				return LibraryEditing{}, err
+			}
 		}
 		for path, registration := range registrations {
 			root := registration.root
@@ -436,7 +450,7 @@ func (s *Store) updateLibraryAttempt(ctx context.Context, administrator *catalog
 					WHERE id=$1 AND library_id=$2`, root.id, id, root.path, root.allowedPath, root.relativePath, document, actor); err != nil {
 					return LibraryEditing{}, err
 				}
-				if err := remapLibraryRootItems(protected, tx, root); err != nil {
+				if _, err := remapLibraryRootData(protected, tx, replacementOrigins[path], root); err != nil {
 					return LibraryEditing{}, err
 				}
 			} else if _, err := tx.Exec(protected, `INSERT INTO library_roots
@@ -498,27 +512,16 @@ func (s *Store) updateLibraryAttempt(ctx context.Context, administrator *catalog
 			delete(s.rootBindingAnchors, old.ID)
 			s.retireRootAnchorLocked(anchor.approved)
 		}
+		s.rootHints.deleteRoot(old.ID)
+		s.backgroundPreviewCache.invalidateRootPath(old.Path)
 	}
-	for _, registration := range registrations {
+	for path, registration := range registrations {
 		s.installRootBindingAnchorLocked(registration.root, registration.anchor)
 		registration.anchor = nil
+		if oldPath, replaced := replacementOrigins[path]; replaced {
+			s.rootHints.deleteRoot(registration.root.id)
+			s.backgroundPreviewCache.invalidateRootPath(oldPath)
+		}
 	}
 	return result, nil
-}
-
-func remapLibraryRootItems(ctx context.Context, tx pgx.Tx, root libraryRoot) error {
-	// Relative paths are the stable catalog key, including virtual folders with
-	// an empty physical path. Only physical paths change; source controls survive.
-	separator := string(filepath.Separator)
-	base := strings.TrimSuffix(root.path, separator)
-	if _, err := tx.Exec(ctx, `UPDATE items SET path=CASE WHEN relative_path IN ('','.') THEN $3
-		ELSE $4 || $5 || replace(relative_path,'/',$5) END, updated_at=now()
-		WHERE root_id=$1 AND library_id=$2 AND path<>''`, root.id, root.libraryID, root.path, base, separator); err != nil {
-		return err
-	}
-	_, err := tx.Exec(ctx, `UPDATE item_metadata_state ms SET source_key=jsonb_set(ms.source_key,'{Path}',to_jsonb(i.path)),
-		revision=ms.revision+1, updated_at=now() FROM items i
-		WHERE i.id=ms.item_id AND i.root_id=$1 AND i.library_id=$2
-		AND ms.source_key->>'Path' IS DISTINCT FROM i.path`, root.id, root.libraryID)
-	return err
 }

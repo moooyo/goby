@@ -439,7 +439,7 @@ func rootBindingVerifiedProjection(row rootBindingRow, observed RootTopologySnap
 	result.BoundAt, result.BoundBy = &boundAt, *row.boundBy
 	projected := rootBindingTopologyProjection(observed)
 	approvedCopy := *projected
-	approvedCopy.Boundaries = append([]RootBindingBoundaryInfo(nil), projected.Boundaries...)
+	approvedCopy.Boundaries = append(make([]RootBindingBoundaryInfo, 0, len(projected.Boundaries)), projected.Boundaries...)
 	result.Approved, result.ApprovedFingerprint = &approvedCopy, fingerprint
 	result.Observed, result.ObservedFingerprint = projected, fingerprint
 	return result
