@@ -12,7 +12,8 @@ import (
 
 var adminRuntimeFields = []string{"Network", "Hardware", "Threads", "H264", "HEVC", "SoftwareToneMapping", "VulkanToneMapping",
 	"Transcoding", "TranscodingTempPath", "SoftwareToneMapOptions", "CodecConfigurations", "EnableThrottling", "GeneratedHLSWindows",
-	"EnableVideoPlaybackTranscoding", "EnableAudioPlaybackTranscoding", "EnablePlaybackRemuxing", "ExtractionThreadCount", "CodecProfileLimits", "SubtitleOptions"}
+	"EnableVideoPlaybackTranscoding", "EnableAudioPlaybackTranscoding", "EnablePlaybackRemuxing", "ExtractionThreadCount", "CodecProfileLimits", "SubtitleOptions",
+	"MetadataDir", "HostStatusEnabled", "HostStatusMediaStorage"}
 
 func adminSettingsNull(raw json.RawMessage) bool {
 	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
@@ -266,6 +267,17 @@ func decodeAdminRuntimeSettings(raw json.RawMessage, invalid map[string]string) 
 			}
 		}
 	}
+	if raw, present := values["MetadataDir"]; present {
+		result.MetadataDir.Present = true
+		if !adminSettingsNull(raw) {
+			value := adminRuntimeString(raw, "Runtime.MetadataDir", invalid)
+			if config.ValidateMetadataDir(value, nil) != nil {
+				invalid["Runtime.MetadataDir"] = "Use an empty value to disable detached metadata or a canonical absolute dedicated Linux directory."
+			} else {
+				result.MetadataDir.Value = &value
+			}
+		}
+	}
 	if raw, present := values["SoftwareToneMapOptions"]; present {
 		result.SoftwareToneMapOptions = settings.Change[transcode.SoftwareToneMapOptions]{Present: true, Value: adminRuntimeSoftwareToneMapOptions(raw, invalid)}
 	}
@@ -289,6 +301,8 @@ func decodeAdminRuntimeSettings(raw json.RawMessage, invalid map[string]string) 
 		{"EnableVideoPlaybackTranscoding", &result.EnableVideoPlaybackTranscoding},
 		{"EnableAudioPlaybackTranscoding", &result.EnableAudioPlaybackTranscoding},
 		{"EnablePlaybackRemuxing", &result.EnablePlaybackRemuxing},
+		{"HostStatusEnabled", &result.HostStatusEnabled},
+		{"HostStatusMediaStorage", &result.HostStatusMediaStorage},
 	} {
 		if raw, present := values[field.name]; present {
 			field.target.Present = true
@@ -321,7 +335,8 @@ func adminRuntimeErrorField(field string) bool {
 		"Runtime.SoftwareToneMapOptions", "Runtime.SoftwareToneMapOptions.ToneMapSizeLimit", "Runtime.SoftwareToneMapOptions.SoftwareToneMapAlgorithm",
 		"Runtime.CodecConfigurations", "Runtime.CodecProfileLimits", "Runtime.SubtitleOptions", "Runtime.SubtitleOptions.AllowAssToText",
 		"Runtime.EnableThrottling", "Runtime.GeneratedHLSWindows",
-		"Runtime.EnableVideoPlaybackTranscoding", "Runtime.EnableAudioPlaybackTranscoding", "Runtime.EnablePlaybackRemuxing", "Runtime.ExtractionThreadCount":
+		"Runtime.EnableVideoPlaybackTranscoding", "Runtime.EnableAudioPlaybackTranscoding", "Runtime.EnablePlaybackRemuxing", "Runtime.ExtractionThreadCount",
+		"Runtime.MetadataDir", "Runtime.HostStatusEnabled", "Runtime.HostStatusMediaStorage":
 		return true
 	default:
 		return false

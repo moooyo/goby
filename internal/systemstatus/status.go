@@ -89,21 +89,23 @@ type Options struct {
 // At most one sampling goroutine may exist, even when a filesystem operation
 // hangs indefinitely. Requests receive a bounded-age observation or nulls.
 type Collector struct {
-	mu             sync.Mutex
-	started        time.Time
-	roots          []string
-	enabled        bool
-	includeStorage bool
-	read           readers
-	previousCPU    cpuCounters
-	cpuTime        time.Time
-	cpuValid       bool
-	cached         Snapshot
-	cachedAt       time.Time
-	hasCached      bool
-	lastStarted    time.Time
-	sampling       chan struct{}
-	closed         bool
+	mu               sync.Mutex
+	started          time.Time
+	roots            []string
+	enabled          bool
+	includeStorage   bool
+	generation       uint64
+	read             readers
+	previousCPU      cpuCounters
+	cpuTime          time.Time
+	cpuValid         bool
+	lastCollectedGen uint64
+	cached           Snapshot
+	cachedAt         time.Time
+	hasCached        bool
+	lastStarted      time.Time
+	sampling         chan struct{}
+	closed           bool
 }
 
 func New(roots []string) *Collector {
@@ -120,10 +122,7 @@ func newCollector(roots []string, read readers, now time.Time) *Collector {
 
 func newCollectorWithOptions(roots []string, read readers, now time.Time, options Options) *Collector {
 	includeStorage := options.Enabled && options.IncludeStorage
-	var storedRoots []string
-	if includeStorage {
-		storedRoots = append([]string(nil), roots...)
-	}
+	storedRoots := append([]string(nil), roots...)
 	c := &Collector{
 		started:        now,
 		roots:          storedRoots,
@@ -139,6 +138,26 @@ func newCollectorWithOptions(roots []string, read readers, now time.Time, option
 
 func (c *Collector) Snapshot() Snapshot { return c.snapshot(time.Now()) }
 
+// Configure updates telemetry and media storage sampling switches at runtime.
+// Changes take effect immediately: disabling telemetry or storage clears cached
+// observations and prevents subsequent Snapshot calls from probing disabled OS
+// sources. Any in-flight sample from a prior configuration is discarded.
+func (c *Collector) Configure(enabled, includeStorage bool) {
+	includeStorage = enabled && includeStorage
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.enabled == enabled && c.includeStorage == includeStorage {
+		return
+	}
+	c.enabled = enabled
+	c.includeStorage = includeStorage
+	c.generation++
+	c.cached = Snapshot{}
+	c.cachedAt = time.Time{}
+	c.hasCached = false
+	c.lastStarted = time.Time{}
+}
+
 // Close stops admission and publication without waiting for an uninterruptible
 // kernel filesystem call. A previously admitted worker owns no HTTP request.
 func (c *Collector) Close() {
@@ -151,27 +170,27 @@ func (c *Collector) snapshot(now time.Time) Snapshot {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.enabled {
-		return c.emptySnapshot(now)
+		return c.emptySnapshot(now, false)
 	}
 	if !c.closed && c.sampling == nil && (c.lastStarted.IsZero() || now.Sub(c.lastStarted) >= minimumSampleInterval || now.Before(c.lastStarted)) {
 		c.lastStarted, c.sampling = now, make(chan struct{})
-		go c.collect(now)
+		go c.collect(now, c.includeStorage, c.generation)
 	}
 	if !c.closed && c.hasCached && now.Sub(c.cachedAt) >= 0 && now.Sub(c.cachedAt) <= maximumSampleAge {
 		result := cloneSnapshot(c.cached)
 		result.UptimeSeconds = max(0, int64(now.Sub(c.started)/time.Second))
 		return result
 	}
-	result := c.emptySnapshot(now)
+	result := c.emptySnapshot(now, c.includeStorage)
 	if !c.lastStarted.IsZero() {
 		result.Timestamp = c.lastStarted.UTC()
 	}
 	return result
 }
 
-func (c *Collector) emptySnapshot(now time.Time) Snapshot {
+func (c *Collector) emptySnapshot(now time.Time, includeStorage bool) Snapshot {
 	storage := Storage{Complete: false, Volumes: []Volume{}}
-	if c.includeStorage {
+	if includeStorage {
 		storage = sampleStorage(c.roots, func(string) (string, uint64, uint64, error) { return "", 0, 0, errObservation })
 	}
 	return Snapshot{
@@ -181,10 +200,14 @@ func (c *Collector) emptySnapshot(now time.Time) Snapshot {
 	}
 }
 
-func (c *Collector) collect(now time.Time) {
-	result := c.emptySnapshot(now)
+func (c *Collector) collect(now time.Time, includeStorage bool, generation uint64) {
+	result := c.emptySnapshot(now, includeStorage)
 	// Counter state belongs exclusively to the one admitted worker. The sample
 	// timestamp is its start, so slow I/O cannot make old observations look new.
+	if c.lastCollectedGen != generation {
+		c.cpuValid = false
+		c.lastCollectedGen = generation
+	}
 	current, cpuErr := c.read.cpu()
 	if cpuErr != nil || current.idle > current.total {
 		c.cpuValid = false
@@ -199,11 +222,11 @@ func (c *Collector) collect(now time.Time) {
 	if memory, err := c.read.memory(); err == nil {
 		result.Memory = memory
 	}
-	if c.includeStorage {
+	if includeStorage {
 		result.Storage = sampleStorage(c.roots, c.read.volume)
 	}
 	c.mu.Lock()
-	if !c.closed {
+	if !c.closed && c.enabled && c.generation == generation {
 		c.cached, c.cachedAt, c.hasCached = result, now, true
 	}
 	close(c.sampling)

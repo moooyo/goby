@@ -112,6 +112,9 @@ func settingsRuntimeDTO(snapshot settings.RuntimeSnapshot) map[string]any {
 	defaults["Hardware"] = settingsHardwareDTO(snapshot.Defaults.Hardware)
 	defaults["Transcoding"] = snapshot.Defaults.Transcoding
 	defaults["TranscodingTempPath"] = snapshot.Defaults.TranscodingTempPath
+	defaults["MetadataDir"] = snapshot.Defaults.MetadataDir
+	defaults["HostStatusEnabled"] = snapshot.Defaults.HostStatusEnabled
+	defaults["HostStatusMediaStorage"] = snapshot.Defaults.HostStatusMediaStorage
 	defaults["CodecConfigurations"] = snapshot.Defaults.CodecConfigurations
 	defaults["EnableThrottling"] = snapshot.Defaults.EnableThrottling
 	defaults["GeneratedHLSWindows"] = snapshot.Defaults.GeneratedHLSWindows
@@ -124,6 +127,8 @@ func settingsRuntimeDTO(snapshot settings.RuntimeSnapshot) map[string]any {
 	effective := settingsExecutionDTO(snapshot.Execution)
 	effective["Hardware"] = settingsHardwareDTO(snapshot.Hardware)
 	effective["Transcoding"] = snapshot.Transcoding
+	effective["HostStatusEnabled"] = snapshot.HostStatusEnabled
+	effective["HostStatusMediaStorage"] = snapshot.HostStatusMediaStorage
 	effective["CodecConfigurations"] = snapshot.CodecConfigurations
 	effective["EnableThrottling"] = snapshot.EnableThrottling
 	effective["GeneratedHLSWindows"] = snapshot.GeneratedHLSWindows
@@ -161,6 +166,9 @@ func settingsRuntimeDTO(snapshot settings.RuntimeSnapshot) map[string]any {
 			"ExtractionThreadCount":          settingsOverrideValue(snapshot.Overrides.ExtractionThreadCount),
 			"CodecProfileLimits":             settingsOverrideValue(snapshot.Overrides.CodecProfileLimits),
 			"SubtitleOptions":                settingsOverrideValue(snapshot.Overrides.SubtitleOptions),
+			"MetadataDir":                    settingsOverrideValue(snapshot.Overrides.MetadataDir),
+			"HostStatusEnabled":              settingsOverrideValue(snapshot.Overrides.HostStatusEnabled),
+			"HostStatusMediaStorage":         settingsOverrideValue(snapshot.Overrides.HostStatusMediaStorage),
 		},
 		"Effective": effective,
 		"Sources": map[string]any{
@@ -181,6 +189,9 @@ func settingsRuntimeDTO(snapshot settings.RuntimeSnapshot) map[string]any {
 			"ExtractionThreadCount":          settingsSource(snapshot.Overrides.ExtractionThreadCount != nil),
 			"CodecProfileLimits":             settingsSource(snapshot.Overrides.CodecProfileLimits != nil),
 			"SubtitleOptions":                settingsSource(snapshot.Overrides.SubtitleOptions != nil),
+			"MetadataDir":                    settingsSource(snapshot.Overrides.MetadataDir != nil),
+			"HostStatusEnabled":              settingsSource(snapshot.Overrides.HostStatusEnabled != nil),
+			"HostStatusMediaStorage":         settingsSource(snapshot.Overrides.HostStatusMediaStorage != nil),
 		},
 		"Effects": map[string]any{
 			"Network": "restart", "Hardware": "next_admission", "Threads": "next_admission",
@@ -189,6 +200,7 @@ func settingsRuntimeDTO(snapshot settings.RuntimeSnapshot) map[string]any {
 			"CodecProfileLimits": "next_admission", "SubtitleOptions": "next_admission",
 			"EnableVideoPlaybackTranscoding": "next_admission", "EnableAudioPlaybackTranscoding": "next_admission", "EnablePlaybackRemuxing": "next_admission",
 			"EnableThrottling": "next_hls_playback", "GeneratedHLSWindows": "next_hls_playback", "ExtractionThreadCount": "next_image_extraction",
+			"MetadataDir": "restart", "HostStatusEnabled": "immediate", "HostStatusMediaStorage": "immediate",
 		},
 		"Applicability": map[string]any{
 			"H264": "software_h264_output", "HEVC": "software_hevc_output",
@@ -199,6 +211,7 @@ func settingsRuntimeDTO(snapshot settings.RuntimeSnapshot) map[string]any {
 			"EnableVideoPlaybackTranscoding": "video_playback_transcoding", "EnableAudioPlaybackTranscoding": "audio_playback_transcoding",
 			"EnablePlaybackRemuxing": "playback_remuxing",
 			"EnableThrottling":       "file_hls_video_encoding", "GeneratedHLSWindows": "file_hls_video_encoding", "ExtractionThreadCount": "image_extraction",
+			"MetadataDir": "metadata_root_after_restart", "HostStatusEnabled": "host_status_telemetry", "HostStatusMediaStorage": "host_status_media_storage",
 		},
 	}
 }
@@ -234,6 +247,9 @@ func (s *Server) adminSettingsDTO(snapshot settings.Snapshot) map[string]any {
 	path := s.ManagedTranscodingTempPathState(snapshot.Runtime.DesiredTranscodingTempPath)
 	runtime["TranscodingTempPath"] = map[string]any{"Desired": path.Desired,
 		"Active": settingsOverrideValue(path.Active), "RestartRequired": path.RestartRequired}
+	metadataDir := s.ManagedMetadataDirState(snapshot.Runtime.DesiredMetadataDir)
+	runtime["MetadataDir"] = map[string]any{"Desired": metadataDir.Desired,
+		"Active": settingsOverrideValue(metadataDir.Active), "RestartRequired": metadataDir.RestartRequired}
 	result["Runtime"] = runtime
 	return result
 }

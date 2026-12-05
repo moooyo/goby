@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react';
-import { Alert, Box, Checkbox, Chip, FormControlLabel, MenuItem, Stack, Switch, TextField, Typography } from './ui';
-import { CheckCircleRounded } from './icons';
+import { Alert, Box, Button, Checkbox, Chip, FormControlLabel, MenuItem, Stack, Switch, TextField, Typography } from './ui';
+import { ArrowForwardRounded, CheckCircleRounded } from './icons';
 import { fieldError } from './formFields';
 import { OverrideMode, SettingsGroup, SettingsSource } from './SettingsLayout';
 import { h264ProfileLimits, hevcProfileLimits, presetsForCodec, softwareToneMapAlgorithms, softwareToneMapSizeLimits } from './runtimeSettings';
@@ -15,9 +15,9 @@ const networkLabel = (host: string, port: number) => (host || 'All interfaces') 
 const hardwareLabel = (value: RuntimeHardware) => 'Decode: ' + modeLabel(value.Decode) + ' · Encode: ' + modeLabel(value.Encode);
 const qualityLabel = (value: RuntimeQuality) => value.Preset + ' · ' + (value.RateControl === 'bitrate' ? 'Bitrate target' : 'Capped CRF ' + value.CRF);
 
-interface Props { settings: RuntimeSettings; draft: RuntimeDraft; disabled: boolean; stale: boolean; errors: Record<string, string | undefined>; mutationError: unknown; section?: 'network' | 'hardware'; onChange: (value: RuntimeDraft) => void }
+interface Props { settings: RuntimeSettings; draft: RuntimeDraft; disabled: boolean; stale: boolean; errors: Record<string, string | undefined>; mutationError: unknown; section?: 'network' | 'hardware'; onBackups?: () => void; onChange: (value: RuntimeDraft) => void }
 
-export function RuntimeSettingsFields({ settings, draft, disabled, stale, errors, mutationError, section = 'hardware', onChange }: Props) {
+export function RuntimeSettingsFields({ settings, draft, disabled, stale, errors, mutationError, section = 'hardware', onBackups, onChange }: Props) {
   const { t } = useTranslation();
   const issue = (field: string) => errors[field] ?? fieldError(mutationError, field);
   const x264Details = useRef<HTMLDetailsElement>(null);
@@ -37,6 +37,11 @@ export function RuntimeSettingsFields({ settings, draft, disabled, stale, errors
   const policyDisabled = disabled || !policy.override;
   const changePolicy = (patch: Partial<typeof policy.value>) => onChange({ ...draft, Transcoding: { ...policy, value: { ...policy.value, ...patch } } });
   const temporaryPath = draft.TranscodingTempPath;
+  const metadataDir = draft.MetadataDir;
+  const hostStatusEnabled = draft.HostStatusEnabled;
+  const hostStatusEnabledValue = hostStatusEnabled.override ? hostStatusEnabled.value : settings.Defaults.HostStatusEnabled;
+  const hostStatusMediaStorage = draft.HostStatusMediaStorage;
+  const hostStatusMediaStorageValue = hostStatusMediaStorage.override ? hostStatusMediaStorage.value : settings.Defaults.HostStatusMediaStorage;
   const toneOptions = draft.SoftwareToneMapOptions;
   const toneValue = toneOptions.override ? toneOptions.value : settings.Defaults.SoftwareToneMapOptions;
   const softwareToneMapping = draft.SoftwareToneMapping.override ? draft.SoftwareToneMapping.value : settings.Defaults.SoftwareToneMapping;
@@ -68,29 +73,81 @@ export function RuntimeSettingsFields({ settings, draft, disabled, stale, errors
   const profileLimitSummary = (value: RuntimeCodecProfileLimits) => <><span translate="no">H.264: {profileLimitLabel(value.H264)} · HEVC: {profileLimitLabel(value.HEVC)}</span></>;
   const extractionThreadSummary = (value: number) => value === 0 ? t('Automatic') : t('Thread preference: {count}', { count: value });
 
-  if (section === 'network') return <SettingsGroup title="HTTP listener" description="Saved changes update the desired listener and require a service restart. The active listener continues serving this session until then.">
-    {settings.Network.RestartRequired && <Alert severity="warning">{t('The saved listener requires a service restart.')} {settings.Network.ReconnectURL ? <>{t('Reconnect after the restart at')} <Box component="span" className="mono" sx={{ overflowWrap: 'anywhere' }}>{settings.Network.ReconnectURL}</Box>.</> : t('Reconnect after the restart using the configured server address.')}</Alert>}
-    <div className="settings-form-rows">
-      {(['BindHost', 'HttpPort'] as const).map((field) => {
-        const label = field === 'BindHost' ? 'Bind address' : 'HTTP port';
-        const value = network[field];
-        const change = (patch: Partial<typeof value>) => onChange({ ...draft, Network: { ...network, [field]: { ...value, ...patch } } });
-        const defaultLabel = field === 'BindHost'
-          ? settings.Defaults.Network.BindHost ? <span translate="no">{settings.Defaults.Network.BindHost}</span> : t('All interfaces')
-          : settings.Defaults.Network.HttpPort || t('Automatically assigned port');
-        return <section className="settings-setting-row" key={field} aria-label={t(label)}>
-          <TextField fullWidth label={label} value={value.override ? value.value : String(settings.Defaults.Network[field])} disabled={disabled || !value.override} onChange={(event) => change({ value: event.target.value })} error={Boolean(issue('Runtime.Network.' + field))} helperText={issue('Runtime.Network.' + field) ?? (field === 'BindHost' ? 'Empty means all interfaces. Use a literal IPv4 or IPv6 address, without a port or zone.' : '1–65535. A deployment value of 0 assigns a port automatically.')} slotProps={{ inputLabel: { shrink: true }, htmlInput: { spellCheck: false, autoComplete: 'off', inputMode: field === 'HttpPort' ? 'numeric' : 'text', maxLength: 128 } }} />
-          <div className="settings-default-row"><SettingsSource source={settings.Sources.Network[field]} /><FormControlLabel className="settings-default-label" control={<Checkbox checked={!value.override} disabled={disabled} onChange={(event) => change({ override: !event.target.checked })} slotProps={{ input: { 'aria-label': 'Use deployment default for ' + label.toLowerCase() } }} />} label={<>{t('Use deployment default')} ({defaultLabel})</>} /></div>
-        </section>;
-      })}
-    </div>
-    <dl className="settings-listener-status">
-      <div><dt>{t(stale ? 'Last confirmed desired listener' : 'Desired listener · next restart')}</dt><dd>{t(networkLabel(settings.Network.Desired.BindHost, settings.Network.Desired.HttpPort))}</dd></div>
-      <div><dt>{t('Active listener')}</dt><dd>{t(settings.Network.Active ? networkLabel(settings.Network.Active.BoundHost, settings.Network.Active.HttpPort) : 'No active listener reported')}</dd></div>
-    </dl>
-    {issue('Runtime.Network') && <Alert severity="error">{issue('Runtime.Network')}</Alert>}
+  if (section === 'network') return <>
+    <SettingsGroup title="HTTP listener" description="Saved changes update the desired listener and require a service restart. The active listener continues serving this session until then.">
+      {settings.Network.RestartRequired && <Alert severity="warning">{t('The saved listener requires a service restart.')} {settings.Network.ReconnectURL ? <>{t('Reconnect after the restart at')} <Box component="span" className="mono" sx={{ overflowWrap: 'anywhere' }}>{settings.Network.ReconnectURL}</Box>.</> : t('Reconnect after the restart using the configured server address.')}</Alert>}
+      <div className="settings-form-rows">
+        {(['BindHost', 'HttpPort'] as const).map((field) => {
+          const label = field === 'BindHost' ? 'Bind address' : 'HTTP port';
+          const value = network[field];
+          const change = (patch: Partial<typeof value>) => onChange({ ...draft, Network: { ...network, [field]: { ...value, ...patch } } });
+          const defaultLabel = field === 'BindHost'
+            ? settings.Defaults.Network.BindHost ? <span translate="no">{settings.Defaults.Network.BindHost}</span> : t('All interfaces')
+            : settings.Defaults.Network.HttpPort || t('Automatically assigned port');
+          return <section className="settings-setting-row" key={field} aria-label={t(label)}>
+            <TextField fullWidth label={label} value={value.override ? value.value : String(settings.Defaults.Network[field])} disabled={disabled || !value.override} onChange={(event) => change({ value: event.target.value })} error={Boolean(issue('Runtime.Network.' + field))} helperText={issue('Runtime.Network.' + field) ?? (field === 'BindHost' ? 'Empty means all interfaces. Use a literal IPv4 or IPv6 address, without a port or zone.' : '1–65535. A deployment value of 0 assigns a port automatically.')} slotProps={{ inputLabel: { shrink: true }, htmlInput: { spellCheck: false, autoComplete: 'off', inputMode: field === 'HttpPort' ? 'numeric' : 'text', maxLength: 128 } }} />
+            <div className="settings-default-row"><SettingsSource source={settings.Sources.Network[field]} /><FormControlLabel className="settings-default-label" control={<Checkbox checked={!value.override} disabled={disabled} onChange={(event) => change({ override: !event.target.checked })} slotProps={{ input: { 'aria-label': 'Use deployment default for ' + label.toLowerCase() } }} />} label={<>{t('Use deployment default')} ({defaultLabel})</>} /></div>
+          </section>;
+        })}
+      </div>
+      <dl className="settings-listener-status">
+        <div><dt>{t(stale ? 'Last confirmed desired listener' : 'Desired listener · next restart')}</dt><dd>{t(networkLabel(settings.Network.Desired.BindHost, settings.Network.Desired.HttpPort))}</dd></div>
+        <div><dt>{t('Active listener')}</dt><dd>{t(settings.Network.Active ? networkLabel(settings.Network.Active.BoundHost, settings.Network.Active.HttpPort) : 'No active listener reported')}</dd></div>
+      </dl>
+      {issue('Runtime.Network') && <Alert severity="error">{issue('Runtime.Network')}</Alert>}
+    </SettingsGroup>
+
+    <SettingsGroup title="Detached metadata directory" description="Store artwork mirrors, background clips, audio waveforms, subtitle timelines, and downloaded subtitles in a dedicated local directory so mounted NAS media roots can stay read-only and spun down. Changes apply after a service restart." source={settings.Sources.MetadataDir}>
+      {settings.MetadataDir.RestartRequired && <Alert severity="warning">The saved detached metadata directory requires a service restart to take effect.</Alert>}
+      <div className="settings-transcoding-override"><OverrideMode name="Detached metadata directory" override={metadataDir.override} disabled={disabled} onChange={(override) => onChange({ ...draft, MetadataDir: { ...metadataDir, override } })} /></div>
+      <TextField className="settings-device-field settings-touch-field" fullWidth label="Detached metadata directory" value={metadataDir.override ? metadataDir.value : settings.Defaults.MetadataDir} disabled={disabled || !metadataDir.override} onChange={(event) => onChange({ ...draft, MetadataDir: { ...metadataDir, value: event.target.value } })} error={Boolean(issue('Runtime.MetadataDir'))} helperText={issue('Runtime.MetadataDir') ?? 'Use a canonical absolute Linux directory separate from media roots and caches, or leave empty to disable detached metadata storage. Takes effect after restart.'} slotProps={{ inputLabel: { shrink: true }, htmlInput: { spellCheck: false, autoComplete: 'off', maxLength: 4096 } }} />
+      <dl className="settings-listener-status">
+        <div><dt>{t(stale ? 'Last confirmed requested directory' : 'Requested directory · next restart')}</dt><dd>{settings.MetadataDir.Desired ? <span translate="no">{settings.MetadataDir.Desired}</span> : t('Disabled (in-place beside media)')}</dd></div>
+        <div><dt>{t('Active metadata directory')}</dt><dd>{settings.MetadataDir.Active === null ? t('No active metadata directory reported') : settings.MetadataDir.Active ? <span translate="no">{settings.MetadataDir.Active}</span> : t('Disabled (in-place beside media)')}</dd></div>
+        <div><dt>{t('Deployment default')}</dt><dd>{settings.Defaults.MetadataDir ? <span translate="no">{settings.Defaults.MetadataDir}</span> : t('Disabled (in-place beside media)')}</dd></div>
+      </dl>
+      {onBackups && <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.5, pt: 0.5 }}>
+        <Typography variant="caption" color="text.secondary">Before switching or disabling the detached metadata directory, you can synchronize files with media directories or export a backup archive on the Backups &amp; restore page.</Typography>
+        <Button type="button" sx={{ alignSelf: 'flex-start', px: 0, minHeight: 32 }} endIcon={<ArrowForwardRounded />} disabled={disabled} onClick={onBackups}>Open Backups &amp; restore</Button>
+      </Box>}
+    </SettingsGroup>
+
+    <SettingsGroup title="Host telemetry & storage sampling" description="Control on-demand host CPU/memory telemetry and media volume capacity probing for the dashboard. Changes take effect immediately without restarting. Media volume capacity sampling is disabled by default to avoid waking sleeping NAS hard drives.">
+      <Box component="section" aria-label={t('Host status telemetry')} sx={{ pb: 1.5 }}>
+        <Stack direction="row" sx={{ alignItems: 'center', flexWrap: 'wrap', gap: 1, mb: 1.25 }}>
+          <Typography variant="body2" sx={{ fontWeight: 600 }}>Host status telemetry</Typography>
+          <SettingsSource source={settings.Sources.HostStatusEnabled} />
+        </Stack>
+        <div className="settings-transcoding-override"><OverrideMode name="Host status telemetry" override={hostStatusEnabled.override} disabled={disabled} onChange={(override) => onChange({ ...draft, HostStatusEnabled: { ...hostStatusEnabled, override } })} /></div>
+        <div className="settings-transcoding-toggle">
+          <FormControlLabel control={<Switch className="settings-transcoding-switch" checked={hostStatusEnabledValue} disabled={disabled || !hostStatusEnabled.override} slotProps={{ input: { 'aria-label': t('Enable host status telemetry'), 'aria-describedby': 'runtime-host-status-enabled-description' } }} onChange={(event) => onChange({ ...draft, HostStatusEnabled: { ...hostStatusEnabled, value: event.target.checked } })} />} label={<Box><Typography variant="body2">Enable host status telemetry</Typography><Typography id="runtime-host-status-enabled-description" variant="caption" color="text.secondary" component="div">Sample host CPU, load average, and memory usage on demand for the admin dashboard. Turning this off immediately stops OS probes and clears cached telemetry.</Typography></Box>} />
+        </div>
+        <dl className="settings-confirmed-values">
+          <div><dt>{t(stale ? 'Last confirmed' : 'Current value')}</dt><dd>{t(settings.Effective.HostStatusEnabled ? 'Enabled' : 'Disabled')}</dd></div>
+          <div><dt>{t('Deployment default')}</dt><dd>{t(settings.Defaults.HostStatusEnabled ? 'Enabled' : 'Disabled')}</dd></div>
+        </dl>
+        {issue('Runtime.HostStatusEnabled') && <Alert severity="error">{issue('Runtime.HostStatusEnabled')}</Alert>}
+      </Box>
+
+      <Box component="section" aria-label={t('Media volume capacity sampling')} sx={{ pt: 2, borderTop: '1px solid var(--line)' }}>
+        <Stack direction="row" sx={{ alignItems: 'center', flexWrap: 'wrap', gap: 1, mb: 1.25 }}>
+          <Typography variant="body2" sx={{ fontWeight: 600 }}>Media volume capacity sampling</Typography>
+          <SettingsSource source={settings.Sources.HostStatusMediaStorage} />
+        </Stack>
+        <div className="settings-transcoding-override"><OverrideMode name="Media volume capacity sampling" override={hostStatusMediaStorage.override} disabled={disabled} onChange={(override) => onChange({ ...draft, HostStatusMediaStorage: { ...hostStatusMediaStorage, override } })} /></div>
+        {!hostStatusEnabledValue && <Alert severity="info" sx={{ mb: 1 }}>Host status telemetry is currently disabled, so media volume capacity sampling will not take effect until host status telemetry is enabled.</Alert>}
+        <div className="settings-transcoding-toggle">
+          <FormControlLabel control={<Switch className="settings-transcoding-switch" checked={hostStatusMediaStorageValue} disabled={disabled || !hostStatusMediaStorage.override} slotProps={{ input: { 'aria-label': t('Sample media volume capacity'), 'aria-describedby': 'runtime-host-status-media-storage-description' } }} onChange={(event) => onChange({ ...draft, HostStatusMediaStorage: { ...hostStatusMediaStorage, value: event.target.checked } })} />} label={<Box><Typography variant="body2">Sample media volume capacity</Typography><Typography id="runtime-host-status-media-storage-description" variant="caption" color="text.secondary" component="div">Query configured media root mount capacity via stat/statfs during telemetry refreshes. Disabled by default to avoid waking sleeping NAS hard drives.</Typography></Box>} />
+        </div>
+        <dl className="settings-confirmed-values">
+          <div><dt>{t(stale ? 'Last confirmed' : 'Current value')}</dt><dd>{t(settings.Effective.HostStatusMediaStorage ? 'Enabled' : 'Disabled')}</dd></div>
+          <div><dt>{t('Deployment default')}</dt><dd>{t(settings.Defaults.HostStatusMediaStorage ? 'Enabled' : 'Disabled')}</dd></div>
+        </dl>
+        {issue('Runtime.HostStatusMediaStorage') && <Alert severity="error">{issue('Runtime.HostStatusMediaStorage')}</Alert>}
+      </Box>
+    </SettingsGroup>
     {issue('Runtime') && <Alert severity="error">{issue('Runtime')}</Alert>}
-  </SettingsGroup>;
+  </>;
 
   return <>
     <SettingsGroup title="Playback transcoding" description="Apply these preferences to new video encoding plans and embedded subtitle delivery. Audio boost applies only when surround audio is encoded as stereo." source={settings.Sources.Transcoding} currentValue={policySummary(settings.Effective.Transcoding)} defaultValue={policySummary(settings.Defaults.Transcoding)} stale={stale}>

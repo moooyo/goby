@@ -86,3 +86,16 @@ test('failed on-demand directory observation reports a directory-status check fa
     { id: 'directory-status', state: 'failed' },
   ]);
 });
+
+test('pending MetadataDir change surfaces a restart-required attention entry', () => {
+  const resources = healthyResources({ loading: false });
+  resources.settings.data!.Runtime = {
+    ...resources.settings.data!.Runtime!,
+    MetadataDir: { Desired: '/var/lib/goby/metadata', Active: '', RestartRequired: true },
+  } as ServerSettings['Runtime'];
+  const result = dashboardAttention(resources, t, 'en');
+  assert.equal(result.entries.length, 1);
+  assert.equal(result.entries[0]?.id, 'metadata-dir');
+  assert.equal(result.entries[0]?.severity, 'warning');
+  assert.match(result.entries[0]?.detail ?? '', /\/var\/lib\/goby\/metadata/);
+});

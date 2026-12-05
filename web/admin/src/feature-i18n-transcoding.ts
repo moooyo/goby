@@ -109,6 +109,6 @@ export const transcodingChinese: Record<string, string> = {
   "Supply a boolean value.": "\u8bf7\u9009\u62e9\u542f\u7528\u6216\u505c\u7528\u3002",
   "Supply an integer JSON number between 0 and 16.": "\u8bf7\u8f93\u5165 0\u201316 \u7684\u6574\u6570\u3002",
   "use an integer image extraction thread setting between 0 and 16": "\u8bf7\u5c06\u56fe\u50cf\u63d0\u53d6\u7ebf\u7a0b\u504f\u597d\u8bbe\u7f6e\u4e3a 0\u201316 \u7684\u6574\u6570\u3002",
-  "Select between one and thirty-one supported settings to reset.": "\u8bf7\u9009\u62e9 1\u201331 \u9879\u652f\u6301\u7684\u8bbe\u7f6e\u6062\u590d\u9ed8\u8ba4\u503c\u3002",
-  "select between one and thirty-one settings to reset": "\u8bf7\u9009\u62e9 1\u201331 \u9879\u8bbe\u7f6e\u6062\u590d\u9ed8\u8ba4\u503c\u3002"
+  "Select between one and thirty-four supported settings to reset.": "\u8bf7\u9009\u62e9 1\u201334 \u9879\u652f\u6301\u7684\u8bbe\u7f6e\u6062\u590d\u9ed8\u8ba4\u503c\u3002",
+  "select between one and thirty-four settings to reset": "\u8bf7\u9009\u62e9 1\u201334 \u9879\u8bbe\u7f6e\u6062\u590d\u9ed8\u8ba4\u503c\u3002"
 };

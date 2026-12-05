@@ -16,19 +16,22 @@ type TargetHostSettings struct {
 	Hardware            *HardwareSelection
 	Threads             *int
 	TranscodingTempPath *string
+	MetadataDir         *string
 }
 
 // ValidateTargetHostSettings validates a trusted target capture without reading
 // database state, inventory availability, devices or deployment configuration.
 func ValidateTargetHostSettings(value TargetHostSettings) error {
 	return validateRuntimeOverrides(RuntimeOverrides{Network: cloneNetworkOverrides(value.Network),
-		Hardware: clonePointer(value.Hardware), Threads: clonePointer(value.Threads), TranscodingTempPath: clonePointer(value.TranscodingTempPath)})
+		Hardware: clonePointer(value.Hardware), Threads: clonePointer(value.Threads),
+		TranscodingTempPath: clonePointer(value.TranscodingTempPath), MetadataDir: clonePointer(value.MetadataDir)})
 }
 
 func CaptureTargetHostSettings(snapshot Snapshot) TargetHostSettings {
 	return TargetHostSettings{Network: cloneNetworkOverrides(snapshot.Runtime.Overrides.Network),
 		Hardware: clonePointer(snapshot.Runtime.Overrides.Hardware), Threads: clonePointer(snapshot.Runtime.Overrides.Threads),
-		TranscodingTempPath: clonePointer(snapshot.Runtime.Overrides.TranscodingTempPath)}
+		TranscodingTempPath: clonePointer(snapshot.Runtime.Overrides.TranscodingTempPath),
+		MetadataDir:         clonePointer(snapshot.Runtime.Overrides.MetadataDir)}
 }
 
 // ReadTargetHostSettings captures target-owned choices in a coordinator-owned
@@ -58,7 +61,7 @@ func NormalizeRestoredHostSettings(ctx context.Context, tx pgx.Tx, target Target
 		return false, ErrInvalidInput
 	}
 	targetRuntime := RuntimeOverrides{Network: cloneNetworkOverrides(target.Network), Hardware: clonePointer(target.Hardware), Threads: clonePointer(target.Threads),
-		TranscodingTempPath: clonePointer(target.TranscodingTempPath)}
+		TranscodingTempPath: clonePointer(target.TranscodingTempPath), MetadataDir: clonePointer(target.MetadataDir)}
 	if err := validateRuntimeOverrides(targetRuntime); err != nil {
 		return false, err
 	}
@@ -73,7 +76,7 @@ func NormalizeRestoredHostSettings(ctx context.Context, tx pgx.Tx, target Target
 	}
 	next := cloneRuntimeOverrides(previous)
 	next.Network, next.Hardware, next.Threads = targetRuntime.Network, targetRuntime.Hardware, targetRuntime.Threads
-	next.TranscodingTempPath = targetRuntime.TranscodingTempPath
+	next.TranscodingTempPath, next.MetadataDir = targetRuntime.TranscodingTempPath, targetRuntime.MetadataDir
 	if equalRuntimeOverrides(previous, next) {
 		return false, nil
 	}

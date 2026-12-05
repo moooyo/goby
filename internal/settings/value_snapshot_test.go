@@ -24,7 +24,8 @@ func valueSnapshotTestPublication(revision int64) Snapshot {
 		Runtime: RuntimeSnapshot{DesiredNetwork: NetworkValues{BindHost: name, HttpPort: int(revision)},
 			Hardware:  HardwareSelection{Decode: "software", Encode: "software", DeviceID: name},
 			Execution: execution, Overrides: RuntimeOverrides{Threads: &threads},
-			Transcoding: policy, CodecConfigurations: codecs, DesiredTranscodingTempPath: "/cache/" + name}}
+			Transcoding: policy, CodecConfigurations: codecs, DesiredTranscodingTempPath: "/cache/" + name,
+			DesiredMetadataDir: "/meta/" + name, HostStatusEnabled: revision%2 == 0, HostStatusMediaStorage: revision%3 == 0}}
 }
 
 func TestManagedSettingsValueSnapshotKeepsOneRevisionDuringPublication(t *testing.T) {
@@ -44,7 +45,8 @@ func TestManagedSettingsValueSnapshotKeepsOneRevisionDuringPublication(t *testin
 					value.DesiredNetwork.HttpPort != int(value.Revision) || value.Hardware.DeviceID != name || value.Execution.Threads != int(value.Revision) ||
 					value.Transcoding.DownMixAudioBoost != float64(value.Revision%10+1) || value.Execution.DownMixAudioBoost != value.Transcoding.DownMixAudioBoost ||
 					value.CodecConfigurations[0].Priority != int(value.Revision) || value.CodecConfigurations[1].Priority != -int(value.Revision) ||
-					value.DesiredTranscodingTempPath != "/cache/"+name {
+					value.DesiredTranscodingTempPath != "/cache/"+name || value.DesiredMetadataDir != "/meta/"+name ||
+					value.HostStatusEnabled != (value.Revision%2 == 0) || value.HostStatusMediaStorage != (value.Revision%3 == 0) {
 					t.Error("value projection mixed independently published revisions")
 					return
 				}

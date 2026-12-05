@@ -1,6 +1,6 @@
-import { h264ProfileLimits, hevcProfileLimits, presetsForCodec, runtimeFields, softwareEncoderIds, softwareToneMapAlgorithms, softwareToneMapSizeLimits } from './runtimeSettings';
-import type { RuntimeCodecConfiguration, RuntimeField, RuntimeHardware, RuntimeOverrides, RuntimeQuality, RuntimeSettings, RuntimeUpdate } from './runtimeSettings';
-import { normalizeX264Options } from './x264Options';
+import { h264ProfileLimits, hevcProfileLimits, presetsForCodec, runtimeFields, softwareEncoderIds, softwareToneMapAlgorithms, softwareToneMapSizeLimits } from './runtimeSettings.ts';
+import type { RuntimeCodecConfiguration, RuntimeField, RuntimeHardware, RuntimeOverrides, RuntimeQuality, RuntimeSettings, RuntimeUpdate } from './runtimeSettings.ts';
+import { normalizeX264Options } from './x264Options.ts';
 
 interface OverrideDraft<T> { override: boolean; value: T }
 export interface RuntimeQualityDraft extends Omit<RuntimeQuality, 'CRF' | 'ThreadCount'> {
@@ -17,6 +17,9 @@ export interface RuntimeDraft {
   SoftwareToneMapping: OverrideDraft<boolean>; VulkanToneMapping: OverrideDraft<boolean>;
   Transcoding: OverrideDraft<Omit<NonNullable<RuntimeOverrides['Transcoding']>, 'DownMixAudioBoost'> & { DownMixAudioBoost: string }>;
   TranscodingTempPath: OverrideDraft<string>;
+  MetadataDir: OverrideDraft<string>;
+  HostStatusEnabled: OverrideDraft<boolean>;
+  HostStatusMediaStorage: OverrideDraft<boolean>;
   SoftwareToneMapOptions: OverrideDraft<NonNullable<RuntimeOverrides['SoftwareToneMapOptions']>>;
   CodecConfigurations: OverrideDraft<(Omit<RuntimeCodecConfiguration, 'Priority'> & { Priority: string })[]>;
   EnableThrottling: OverrideDraft<boolean>;
@@ -52,6 +55,9 @@ export function runtimeDraft(settings: RuntimeSettings): RuntimeDraft {
     VulkanToneMapping: { override: settings.Overrides.VulkanToneMapping !== null, value: chosen('VulkanToneMapping') },
     Transcoding: { override: settings.Overrides.Transcoding !== null, value: { ...chosen('Transcoding'), DownMixAudioBoost: String(chosen('Transcoding').DownMixAudioBoost) } },
     TranscodingTempPath: { override: settings.Overrides.TranscodingTempPath !== null, value: chosen('TranscodingTempPath') },
+    MetadataDir: { override: settings.Overrides.MetadataDir !== null, value: chosen('MetadataDir') },
+    HostStatusEnabled: { override: settings.Overrides.HostStatusEnabled !== null, value: chosen('HostStatusEnabled') },
+    HostStatusMediaStorage: { override: settings.Overrides.HostStatusMediaStorage !== null, value: chosen('HostStatusMediaStorage') },
     SoftwareToneMapOptions: { override: settings.Overrides.SoftwareToneMapOptions !== null, value: { ...chosen('SoftwareToneMapOptions') } },
     CodecConfigurations: { override: settings.Overrides.CodecConfigurations !== null, value: chosen('CodecConfigurations').map((value) => ({ ...value, Priority: String(value.Priority) })) },
     EnableThrottling: { override: settings.Overrides.EnableThrottling !== null, value: chosen('EnableThrottling') },
@@ -95,6 +101,12 @@ function temporaryPath(raw: string): boolean {
     && (raw === '' || /^(?:\/|[a-z]:[\\/]|\\\\)/i.test(raw));
 }
 
+function metadataDirectoryPath(raw: string): boolean {
+  if (raw !== raw.trim() || new TextEncoder().encode(raw).length > 4096 || /[\p{Cc}\uD800-\uDFFF]/u.test(raw)) return false;
+  if (raw === '') return true;
+  return raw.startsWith('/') && raw !== '/' && !raw.includes('\\') && !/\/\/|\/\.(?:\/|$)|\/\.\.(?:\/|$)|\/$/.test(raw);
+}
+
 function equalRuntimeValue(first: unknown, second: unknown): boolean {
   if (first === second) return true;
   if (first === null || second === null || typeof first !== 'object' || typeof second !== 'object') return false;
@@ -119,6 +131,9 @@ export function parseRuntimeDraft(draft: RuntimeDraft): { value?: RuntimeUpdate;
     VulkanToneMapping: draft.VulkanToneMapping.override ? draft.VulkanToneMapping.value : null,
     Transcoding: draft.Transcoding.override ? { ...draft.Transcoding.value, DownMixAudioBoost: audioBoost(draft.Transcoding.value.DownMixAudioBoost) ?? 1 } : null,
     TranscodingTempPath: draft.TranscodingTempPath.override ? draft.TranscodingTempPath.value : null,
+    MetadataDir: draft.MetadataDir.override ? draft.MetadataDir.value : null,
+    HostStatusEnabled: draft.HostStatusEnabled.override ? draft.HostStatusEnabled.value : null,
+    HostStatusMediaStorage: draft.HostStatusMediaStorage.override ? draft.HostStatusMediaStorage.value : null,
     SoftwareToneMapOptions: draft.SoftwareToneMapOptions.override ? { ...draft.SoftwareToneMapOptions.value } : null,
     CodecConfigurations: draft.CodecConfigurations.override ? draft.CodecConfigurations.value.map((value) => ({ ...value, Priority: encoderPriority(value.Priority) ?? 0 })) : null,
     EnableThrottling: draft.EnableThrottling.override ? draft.EnableThrottling.value : null,
@@ -133,6 +148,9 @@ export function parseRuntimeDraft(draft: RuntimeDraft): { value?: RuntimeUpdate;
   if (draft.Threads.override && overrides.Threads === null) errors['Runtime.Threads'] = 'Enter a whole number from 1 to 64.';
   if (draft.Transcoding.override && audioBoost(draft.Transcoding.value.DownMixAudioBoost) === undefined) errors['Runtime.Transcoding.DownMixAudioBoost'] = 'Enter a number from 0.1 to 10.';
   if (draft.TranscodingTempPath.override && !temporaryPath(draft.TranscodingTempPath.value)) errors['Runtime.TranscodingTempPath'] = 'Use an absolute directory path without surrounding spaces, or leave empty for the deployment default.';
+  if (draft.MetadataDir.override && !metadataDirectoryPath(draft.MetadataDir.value)) errors['Runtime.MetadataDir'] = 'Use a canonical absolute Linux directory other than /, or leave empty to disable detached metadata.';
+  if (draft.HostStatusEnabled.override && typeof draft.HostStatusEnabled.value !== 'boolean') errors['Runtime.HostStatusEnabled'] = 'Supply a boolean value.';
+  if (draft.HostStatusMediaStorage.override && typeof draft.HostStatusMediaStorage.value !== 'boolean') errors['Runtime.HostStatusMediaStorage'] = 'Supply a boolean value.';
   if (draft.EnableThrottling.override && typeof draft.EnableThrottling.value !== 'boolean') errors['Runtime.EnableThrottling'] = 'Supply a boolean value.';
   if (draft.GeneratedHLSWindows.override && typeof draft.GeneratedHLSWindows.value !== 'boolean') errors['Runtime.GeneratedHLSWindows'] = 'Supply a boolean value.';
   if (draft.EnableVideoPlaybackTranscoding.override && typeof draft.EnableVideoPlaybackTranscoding.value !== 'boolean') errors['Runtime.EnableVideoPlaybackTranscoding'] = 'Supply a boolean value.';

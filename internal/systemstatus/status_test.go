@@ -395,3 +395,89 @@ func TestNativeSnapshotReportsMemoryAndMediaVolume(t *testing.T) {
 		t.Fatalf("native temporary directory volume was unavailable or inconsistent: %+v", got.Storage)
 	}
 }
+
+func TestCollectorConfigureAppliesImmediatelyAndDiscardsInFlightSample(t *testing.T) {
+	started := time.Now()
+	var cpuCalls, memCalls, loadCalls, volumeCalls atomic.Int32
+	reads := readers{
+		cpu:    func() (cpuCounters, error) { cpuCalls.Add(1); return cpuCounters{1000, 500}, nil },
+		memory: func() (Memory, error) { memCalls.Add(1); return Memory{TotalBytes: pointer(uint64(200)), UsedBytes: pointer(uint64(50))}, nil },
+		load:   func() loadStatus { loadCalls.Add(1); return loadStatus{One: pointer(0.5)} },
+		volume: func(string) (string, uint64, uint64, error) { volumeCalls.Add(1); return "disk", 500, 125, nil },
+	}
+
+	c := newCollectorWithOptions([]string{"/nas/movies"}, reads, started, Options{Enabled: false, IncludeStorage: false, Lazy: true})
+	t.Cleanup(c.Close)
+
+	// Disabled initially: zero OS probes.
+	got := c.snapshot(started.Add(time.Second))
+	if cpuCalls.Load() != 0 || memCalls.Load() != 0 || loadCalls.Load() != 0 || volumeCalls.Load() != 0 || got.Memory.TotalBytes != nil {
+		t.Fatalf("disabled collector probed OS: cpu=%d volume=%d snap=%+v", cpuCalls.Load(), volumeCalls.Load(), got)
+	}
+
+	// Enable host status only (media storage stays disabled): CPU/mem/load probed, zero volume probes.
+	c.Configure(true, false)
+	got = completedSnapshot(t, c, started.Add(2*time.Second))
+	if cpuCalls.Load() != 1 || memCalls.Load() != 1 || loadCalls.Load() != 1 || volumeCalls.Load() != 0 {
+		t.Fatalf("host-only telemetry unexpected probe counts: cpu=%d mem=%d load=%d volume=%d",
+			cpuCalls.Load(), memCalls.Load(), loadCalls.Load(), volumeCalls.Load())
+	}
+	if got.Memory.TotalBytes == nil || *got.Memory.TotalBytes != 200 || got.Storage.Complete || len(got.Storage.Volumes) != 0 {
+		t.Fatalf("host-only telemetry unexpected snapshot: %+v", got)
+	}
+
+	// Enable media storage too: retained media roots are now probed immediately.
+	c.Configure(true, true)
+	got = completedSnapshot(t, c, started.Add(2*time.Second))
+	if volumeCalls.Load() != 1 || !got.Storage.Complete || got.Storage.TotalBytes == nil || *got.Storage.TotalBytes != 500 ||
+		len(got.Storage.Volumes) != 1 || got.Storage.Volumes[0].Path != "/nas/movies" {
+		t.Fatalf("enabled media storage did not probe retained roots: volume=%d snap=%+v", volumeCalls.Load(), got)
+	}
+
+	// Disable again: cached data is cleared immediately and no further probes run.
+	c.Configure(false, true)
+	got = c.snapshot(started.Add(3 * time.Second))
+	if got.Memory.TotalBytes != nil || got.CPU.Load1 != nil || got.Storage.Complete || got.Storage.TotalBytes != nil || len(got.Storage.Volumes) != 0 {
+		t.Fatalf("disabling collector retained stale cached telemetry: %+v", got)
+	}
+	if cpuCalls.Load() != 2 || volumeCalls.Load() != 1 {
+		t.Fatalf("disabling collector triggered extra probes: cpu=%d volume=%d", cpuCalls.Load(), volumeCalls.Load())
+	}
+}
+
+func TestCollectorConfigureDiscardsStaleInFlightSampleConcurrently(t *testing.T) {
+	started := time.Now()
+	entered, release := make(chan struct{}), make(chan struct{})
+	var volumeCalls atomic.Int32
+	reads := testReaders()
+	reads.volume = func(string) (string, uint64, uint64, error) {
+		if volumeCalls.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
+		return "disk", 100, 40, nil
+	}
+	c := newCollectorWithOptions([]string{"/nas/movies"}, reads, started, Options{Enabled: true, IncludeStorage: true, Lazy: true})
+	t.Cleanup(c.Close)
+	var released sync.Once
+	t.Cleanup(func() { released.Do(func() { close(release) }) })
+
+	_ = c.snapshot(started.Add(time.Second))
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("probe did not start")
+	}
+	// Disable while the probe is blocked in flight.
+	c.Configure(false, false)
+	released.Do(func() { close(release) })
+	waitForSample(t, c)
+
+	got := c.snapshot(started.Add(2 * time.Second))
+	if got.Memory.TotalBytes != nil || got.Storage.Complete || got.Storage.TotalBytes != nil || len(got.Storage.Volumes) != 0 {
+		t.Fatalf("stale in-flight sample leaked after Configure(false, false): %+v", got)
+	}
+	if volumeCalls.Load() != 1 {
+		t.Fatalf("unexpected volume probe count after disable: %d", volumeCalls.Load())
+	}
+}

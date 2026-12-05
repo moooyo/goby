@@ -107,6 +107,11 @@ func validateRuntimeOverrides(value RuntimeOverrides) error {
 			return runtimeInvalid("TranscodingTempPath", err.Error())
 		}
 	}
+	if value.MetadataDir != nil {
+		if err := config.ValidateMetadataDir(*value.MetadataDir, nil); err != nil {
+			return runtimeInvalid("MetadataDir", err.Error())
+		}
+	}
 	if value.SoftwareToneMapOptions != nil && transcode.ValidateSoftwareToneMapOptions(*value.SoftwareToneMapOptions) != nil {
 		return runtimeInvalid("SoftwareToneMapOptions", "select a supported software tone-map algorithm and size limit")
 	}
@@ -134,7 +139,10 @@ func ValidateRuntimeUpdate(value RuntimeUpdate) error {
 		!value.EnableAudioPlaybackTranscoding.Present && value.EnableAudioPlaybackTranscoding.Value != nil ||
 		!value.EnablePlaybackRemuxing.Present && value.EnablePlaybackRemuxing.Value != nil ||
 		!value.ExtractionThreadCount.Present && value.ExtractionThreadCount.Value != nil ||
-		!value.CodecProfileLimits.Present && value.CodecProfileLimits.Value != nil || !value.SubtitleOptions.Present && value.SubtitleOptions.Value != nil {
+		!value.CodecProfileLimits.Present && value.CodecProfileLimits.Value != nil || !value.SubtitleOptions.Present && value.SubtitleOptions.Value != nil ||
+		!value.MetadataDir.Present && value.MetadataDir.Value != nil ||
+		!value.HostStatusEnabled.Present && value.HostStatusEnabled.Value != nil ||
+		!value.HostStatusMediaStorage.Present && value.HostStatusMediaStorage.Value != nil {
 		return runtimeInvalid("Input", "a value requires its explicit presence marker")
 	}
 	return validateRuntimeOverrides(applyRuntimeUpdate(RuntimeOverrides{}, value))
@@ -163,6 +171,13 @@ func prepareRuntimeOptions(options []RuntimeOptions) (RuntimeValues, map[string]
 	}
 	if err := config.ValidateTranscodingTempPath(value.TranscodingTempPath, value.TranscodingTempPathExclusions); err != nil {
 		return RuntimeValues{}, nil, nil, false, runtimeInvalid("TranscodingTempPath", err.Error())
+	}
+	metaExclusions := value.MetadataDirExclusions
+	if value.TranscodingTempPath != "" {
+		metaExclusions = append(append([]string(nil), metaExclusions...), value.TranscodingTempPath)
+	}
+	if err := config.ValidateMetadataDir(value.MetadataDir, metaExclusions); err != nil {
+		return RuntimeValues{}, nil, nil, false, runtimeInvalid("MetadataDir", err.Error())
 	}
 	value.Execution.DownMixAudioBoost = value.Transcoding.DownMixAudioBoost
 	var codecErr error
@@ -234,6 +249,7 @@ func prepareRuntimeOptions(options []RuntimeOptions) (RuntimeValues, map[string]
 	}
 	return RuntimeValues{Network: value.Network, Hardware: value.Hardware, Execution: value.Execution,
 		Transcoding: value.Transcoding, TranscodingTempPath: value.TranscodingTempPath,
+		MetadataDir: value.MetadataDir, HostStatusEnabled: value.HostStatusEnabled, HostStatusMediaStorage: value.HostStatusMediaStorage,
 		CodecConfigurations: value.CodecConfigurations, CodecProfileLimits: value.CodecProfileLimits,
 		SubtitleOptions: subtitles, EnableThrottling: value.EnableThrottling,
 		GeneratedHLSWindows:            value.GeneratedHLSWindows,
@@ -246,7 +262,9 @@ func (s *Store) runtimeSnapshot(overrides RuntimeOverrides) RuntimeSnapshot {
 	value := RuntimeSnapshot{Defaults: s.runtimeDefaults, Overrides: cloneRuntimeOverrides(overrides),
 		DesiredNetwork: s.runtimeDefaults.Network, Hardware: s.runtimeDefaults.Hardware, Execution: s.runtimeDefaults.Execution,
 		Transcoding: s.runtimeDefaults.Transcoding, DesiredTranscodingTempPath: s.runtimeDefaults.TranscodingTempPath,
-		CodecConfigurations: s.runtimeDefaults.CodecConfigurations, CodecProfileLimits: s.runtimeDefaults.CodecProfileLimits,
+		DesiredMetadataDir: s.runtimeDefaults.MetadataDir, HostStatusEnabled: s.runtimeDefaults.HostStatusEnabled,
+		HostStatusMediaStorage: s.runtimeDefaults.HostStatusMediaStorage,
+		CodecConfigurations:    s.runtimeDefaults.CodecConfigurations, CodecProfileLimits: s.runtimeDefaults.CodecProfileLimits,
 		SubtitleOptions: s.runtimeDefaults.SubtitleOptions, EnableThrottling: s.runtimeDefaults.EnableThrottling,
 		GeneratedHLSWindows:            s.runtimeDefaults.GeneratedHLSWindows,
 		EnableVideoPlaybackTranscoding: s.runtimeDefaults.EnableVideoPlaybackTranscoding,
@@ -327,6 +345,15 @@ func (s *Store) runtimeSnapshot(overrides RuntimeOverrides) RuntimeSnapshot {
 	if overrides.SubtitleOptions != nil {
 		value.SubtitleOptions = *overrides.SubtitleOptions
 	}
+	if overrides.MetadataDir != nil {
+		value.DesiredMetadataDir = *overrides.MetadataDir
+	}
+	if overrides.HostStatusEnabled != nil {
+		value.HostStatusEnabled = *overrides.HostStatusEnabled
+	}
+	if overrides.HostStatusMediaStorage != nil {
+		value.HostStatusMediaStorage = *overrides.HostStatusMediaStorage
+	}
 	return value
 }
 
@@ -340,13 +367,42 @@ func (s *Store) authorizeHardwareChange(previous, next RuntimeOverrides) error {
 	return nil
 }
 
-func (s *Store) validateTranscodingTempPath(overrides RuntimeOverrides) error {
+func (s *Store) desiredTranscodingTempPath(overrides RuntimeOverrides) string {
 	value := s.runtimeDefaults.TranscodingTempPath
 	if overrides.TranscodingTempPath != nil && *overrides.TranscodingTempPath != "" {
 		value = *overrides.TranscodingTempPath
 	}
-	if err := config.ValidateTranscodingTempPath(value, s.transcodingTempPathExclusions); err != nil {
+	return value
+}
+
+func (s *Store) desiredMetadataDir(overrides RuntimeOverrides) string {
+	value := s.runtimeDefaults.MetadataDir
+	if overrides.MetadataDir != nil {
+		value = *overrides.MetadataDir
+	}
+	return value
+}
+
+func (s *Store) validateTranscodingTempPath(overrides RuntimeOverrides) error {
+	return s.validateRuntimePaths(nil, overrides)
+}
+
+func (s *Store) validateRuntimePaths(previous *RuntimeOverrides, next RuntimeOverrides) error {
+	transcodePath := s.desiredTranscodingTempPath(next)
+	if err := config.ValidateTranscodingTempPath(transcodePath, s.transcodingTempPathExclusions); err != nil {
 		return runtimeInvalid("TranscodingTempPath", err.Error())
+	}
+	metaPath := s.desiredMetadataDir(next)
+	if err := config.ValidateMetadataDir(metaPath, s.metadataDirExclusions); err != nil {
+		return runtimeInvalid("MetadataDir", err.Error())
+	}
+	if metaPath != "" && transcodePath != "" {
+		if err := config.ValidateMetadataDir(metaPath, []string{transcodePath}); err != nil {
+			if previous != nil && s.desiredTranscodingTempPath(*previous) != transcodePath && s.desiredMetadataDir(*previous) == metaPath {
+				return runtimeInvalid("TranscodingTempPath", "use a dedicated directory separate from media, other caches, scratch, logs, web assets, and recovery stores")
+			}
+			return runtimeInvalid("MetadataDir", err.Error())
+		}
 	}
 	return nil
 }
@@ -431,6 +487,10 @@ func decodeStoredRuntime(data []byte) (RuntimeOverrides, error) {
 					if err != nil {
 						fields = append(fields, "EnableVideoPlaybackTranscoding", "EnableAudioPlaybackTranscoding", "EnablePlaybackRemuxing")
 						values, err = exactRuntimeObject(data, fields...)
+						if err != nil {
+							fields = append(fields, "MetadataDir", "HostStatusEnabled", "HostStatusMediaStorage")
+							values, err = exactRuntimeObject(data, fields...)
+						}
 					}
 				}
 			}

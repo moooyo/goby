@@ -75,23 +75,26 @@ type Snapshot struct {
 // Readers that need overrides must use Snapshot; management options have
 // their own projections.
 type ValueSnapshot struct {
-	Revision                   int64
-	Effective                  Values
-	Encoding                   Encoding
-	DesiredNetwork             NetworkValues
-	Hardware                   HardwareSelection
-	Execution                  transcode.ExecutionOptions
-	Transcoding                TranscodingPolicy
-	DesiredTranscodingTempPath string
-	CodecConfigurations        transcode.CodecConfigurations
+	Revision                       int64
+	Effective                      Values
+	Encoding                       Encoding
+	DesiredNetwork                 NetworkValues
+	Hardware                       HardwareSelection
+	Execution                      transcode.ExecutionOptions
+	Transcoding                    TranscodingPolicy
+	DesiredTranscodingTempPath     string
+	DesiredMetadataDir             string
+	HostStatusEnabled              bool
+	HostStatusMediaStorage         bool
+	CodecConfigurations            transcode.CodecConfigurations
 	EnableThrottling               bool
 	GeneratedHLSWindows            bool
 	EnableVideoPlaybackTranscoding bool
 	EnableAudioPlaybackTranscoding bool
 	EnablePlaybackRemuxing         bool
 	ExtractionThreadCount          int
-	CodecProfileLimits         transcode.CodecProfileLimits
-	SubtitleOptions            RuntimeSubtitleOptions
+	CodecProfileLimits             transcode.CodecProfileLimits
+	SubtitleOptions                RuntimeSubtitleOptions
 }
 
 type Actor struct {
@@ -115,7 +118,7 @@ type UpdateRequest struct {
 type Field string
 
 // MaxResetFields bounds the complete closed reset registry, including Runtime.
-const MaxResetFields = 31
+const MaxResetFields = 34
 
 const (
 	FieldServerName          Field = "ServerName"
