@@ -58,7 +58,7 @@ func (s *Store) observeLocalBackdropAt(ctx context.Context, root *os.Root, witne
 	}
 	defer func() { resultErr = errors.Join(resultErr, closePrimarySidecarResource(ctx, listing)) }()
 	before, err := listing.Stat()
-	if err != nil || !before.IsDir() || fileIdentity(before) != target.queue.directoryIdentity {
+	if err != nil || !before.IsDir() || !samePersistedFileIdentity(before, target.queue.directoryIdentity) {
 		return observed, errors.Join(ErrSourceChanged, ctx.Err())
 	}
 	if previous != nil && (!previous.root.same(witness) || !sameSubtitleDirectoryInfo(previous.directory, before)) {

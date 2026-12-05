@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
-	"math/big"
 	"math/bits"
 )
 
@@ -22,22 +21,15 @@ type audioWaveformAccumulator struct {
 
 func newAudioWaveformAccumulator(duration, origin int64, stream Stream) *audioWaveformAccumulator {
 	result := &audioWaveformAccumulator{duration: duration, origin: origin, stream: stream, startTicks: duration}
-	// Matroska commonly stores millisecond PTS for 48 kHz audio. Adjacent frame
-	// timestamps may consequently differ from sample continuity by one source
-	// time-base unit. Only that declared quantization is snapped; real gaps are
-	// retained and larger backward/overlapping jumps are rejected.
-	if base, err := analysisTimeBase(stream.TimeBase); err == nil {
-		value := new(big.Rat).Mul(base, big.NewRat(int64(stream.SampleRate), 1))
-		quotient, remainder := new(big.Int).QuoRem(value.Num(), value.Denom(), new(big.Int))
-		if remainder.Sign() != 0 {
-			quotient.Add(quotient, big.NewInt(1))
-		}
-		if quotient.IsInt64() {
-			result.quantizationSamples = quotient.Int64()
-		}
+	// Container muxers and remuxes (e.g. Matroska 1 ms clocks with fractional-ms
+	// DTS/AAC frames, or MP4 files remuxed from millisecond-quantized sources)
+	// commonly round packet timestamps by up to ~2 ms before resyncing to exact
+	// sample continuity. Snap bounded jitter up to 2 ms so coarse clocks cannot
+	// invent continuous stretches, real gaps remain empty, and larger backward
+	// or overlapping jumps are still rejected.
+	if stream.SampleRate > 0 {
+		result.quantizationSamples = (int64(stream.SampleRate)*2 + 999) / 1000
 	}
-	// Coarse source clocks cannot justify inventing a long continuous stretch.
-	result.quantizationSamples = min(result.quantizationSamples, int64(stream.SampleRate)/1000+1)
 	return result
 }
 

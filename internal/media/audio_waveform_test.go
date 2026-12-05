@@ -117,6 +117,35 @@ func TestAudioWaveformRejectsOverlapNonfiniteAndDoesNotResample(t *testing.T) {
 	if err := a.add(1800, waveformTestPCM(10, .25)); !errors.Is(err, ErrAnalysisUnproven) {
 		t.Fatal("large overlap accepted")
 	}
+	// MP4 remuxed from a millisecond-quantized source declares 1/48000 timebase
+	// while adjacent 1024-sample AAC frames jitter by -16 / +32 / -16 samples.
+	remuxed := newAudioWaveformAccumulator(TicksPerSecond, 0, Stream{Channels: 2, SampleRate: 48000, TimeBase: "1/48000"})
+	for _, pts := range []int64{0, 1008, 2064, 3072, 4080, 5136} {
+		if err := remuxed.add(pts, waveformTestPCM(1024, .25, -.25)); err != nil {
+			t.Fatalf("remuxed millisecond-quantized AAC frame at pts %d rejected: %v", pts, err)
+		}
+	}
+	if remuxed.previousEnd != 6*1024 {
+		t.Fatalf("remuxed sample count drifted: got %d want %d", remuxed.previousEnd, 6*1024)
+	}
+	// Matroska 1 ms timestamps for 512-sample DTS frames can accumulate slightly
+	// more than 1 ms (-56 samples) before snapping back to sample continuity.
+	dts := newAudioWaveformAccumulator(TicksPerSecond, 0, Stream{Channels: 6, SampleRate: 48000, TimeBase: "1/1000"})
+	if err := dts.add(261120, waveformTestPCM(512, .1, .1, .1, .1, .1, .1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := dts.add(261576, waveformTestPCM(512, .1, .1, .1, .1, .1, .1)); err != nil {
+		t.Fatalf("bounded 1.17 ms DTS timestamp jitter rejected: %v", err)
+	}
+	if err := dts.add(262088, waveformTestPCM(512, .1, .1, .1, .1, .1, .1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := dts.add(262656, waveformTestPCM(512, .1, .1, .1, .1, .1, .1)); err != nil {
+		t.Fatalf("DTS resync frame rejected: %v", err)
+	}
+	if err := dts.add(263000, waveformTestPCM(512, .1, .1, .1, .1, .1, .1)); !errors.Is(err, ErrAnalysisUnproven) {
+		t.Fatal("overlap beyond 2 ms jitter bound accepted")
+	}
 	args := strings.Join(audioWaveformArgs(Stream{Index: 7, Channels: 6, SampleRate: 48000}), " ")
 	for _, forbidden := range []string{"-ac ", "-ar ", "asetnsamples", "-ss ", "aresample="} {
 		if strings.Contains(args, forbidden) {

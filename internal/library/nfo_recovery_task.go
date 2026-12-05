@@ -312,7 +312,7 @@ func (s *Store) regenerateNFOTarget(ctx context.Context, grant *internalTaskSour
 			return err
 		}
 		held, err := dir.Stat(".")
-		if err != nil || !held.IsDir() || fileIdentity(held) != claim.directory {
+		if err != nil || !held.IsDir() || !samePersistedFileIdentity(held, claim.directory) {
 			return errors.Join(errMetadataIngestChanged, err)
 		}
 		return verifyNFORecoveryLocation(work, lease, directory, path, target, claim)
@@ -509,7 +509,7 @@ func verifyNFORecoveryLocation(ctx context.Context, lease *libraryRootLease, dir
 	}
 	defer func() { resultErr = errors.Join(resultErr, closeDirectoryPrimaryRoot(ctx, root)) }()
 	rootInfo, err := root.Stat(".")
-	if err != nil || fileIdentity(rootInfo) != claim.root {
+	if err != nil || !samePersistedFileIdentity(rootInfo, claim.root) {
 		return errors.Join(errMetadataIngestChanged, err)
 	}
 	dir, err := openRegisteredRoot(root, directory)
@@ -518,7 +518,7 @@ func verifyNFORecoveryLocation(ctx context.Context, lease *libraryRootLease, dir
 	}
 	defer func() { resultErr = errors.Join(resultErr, closeDirectoryPrimaryRoot(ctx, dir)) }()
 	info, err := dir.Stat(".")
-	if err != nil || fileIdentity(info) != claim.directory {
+	if err != nil || !samePersistedFileIdentity(info, claim.directory) {
 		return errors.Join(errMetadataIngestChanged, err)
 	}
 	if !target.folder {

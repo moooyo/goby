@@ -180,7 +180,7 @@ func validFileDeletionIdentity(identity string) bool {
 }
 
 func (spec fileDeletionSpec) matches(info os.FileInfo, changeTime int64) bool {
-	return info != nil && info.Mode().IsRegular() && fileIdentity(info) == spec.Identity &&
+	return info != nil && info.Mode().IsRegular() && samePersistedFileIdentity(info, spec.Identity) &&
 		info.Size() == spec.Size && catalogModifiedTime(info).Equal(spec.ModifiedAt) &&
 		media.FileChangeTime(info) > 0 && (changeTime == 0 || media.FileChangeTime(info) == changeTime)
 }
@@ -486,7 +486,7 @@ func (capture *fileDeletionCapture) verifyNamedDirectories(ctx context.Context) 
 			return fileDeletionError("staging directory disappeared", os.ErrNotExist)
 		}
 		defer stage.Close()
-		if fileIdentity(info) != capture.stageIdentity || !sameMediaSourceDirectory(capture.stage, stage) {
+		if !samePersistedFileIdentity(info, capture.stageIdentity) || !sameMediaSourceDirectory(capture.stage, stage) {
 			return fileDeletionError("staging directory was replaced", ErrSourceChanged)
 		}
 	}

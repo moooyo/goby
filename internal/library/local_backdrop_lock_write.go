@@ -137,7 +137,7 @@ func proveLocalBackdropLockDirectory(ctx context.Context, op *PrimaryRootIO, pla
 		}
 		defer func() { resultErr = errors.Join(resultErr, closeDirectoryPrimaryRoot(work, dir)) }()
 		info, err := dir.Stat(".")
-		if err != nil || !info.IsDir() || fileIdentity(info) != target.queue.directoryIdentity {
+		if err != nil || !info.IsDir() || !samePersistedFileIdentity(info, target.queue.directoryIdentity) {
 			return nil, errors.Join(ErrSourceChanged, work.Err())
 		}
 		aliases, err := observeBackdropLockAliases(work, dir, directory)
