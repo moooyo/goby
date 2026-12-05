@@ -99,7 +99,12 @@ func (s *Store) GenerateAudioWaveform(ctx context.Context, job AudioWaveformJob,
 		}
 		defer parent.Close()
 		sourceName := filepath.Base(snapshot.relativePath)
-		directory, err := openAudioWaveformDirectory(parent, sourceName, true)
+		var directory *os.Root
+		if s.metadataStore != nil {
+			directory, err = s.metadataStore.OpenItemBucket(metadataBucketAudioWaveforms, job.ItemID, true)
+		} else {
+			directory, err = openAudioWaveformDirectory(parent, sourceName, true)
+		}
 		if err != nil {
 			return nil, MediaFile{}, err
 		}
@@ -158,6 +163,26 @@ func audioWaveformWorkerResult(artifact AudioWaveformArtifact, committed bool, e
 }
 
 func (s *Store) findAudioWaveformForJob(ctx context.Context, childID string, expected AnalysisSource) (AudioWaveformArtifact, error) {
+	if s.metadataStore != nil {
+		snapshot, err := s.readAdmittedAnalysisSource(ctx, childID, expected)
+		if err != nil {
+			return AudioWaveformArtifact{}, err
+		}
+		directory, err := s.metadataStore.OpenItemBucket(metadataBucketAudioWaveforms, expected.ItemID, false)
+		if err != nil {
+			return AudioWaveformArtifact{}, err
+		}
+		defer directory.Close()
+		stamp, err := audioWaveformSourceStamp(snapshot)
+		if err != nil {
+			return AudioWaveformArtifact{}, err
+		}
+		opened, _, found, err := readAudioWaveform(ctx, directory, filepath.Base(snapshot.relativePath), stamp, true)
+		if err != nil {
+			return AudioWaveformArtifact{}, err
+		}
+		return found, opened.Close()
+	}
 	var artifact AudioWaveformArtifact
 	file, _, err := s.runPreparedMediaSourceWorker(ctx, true, func(work context.Context) (mediaSourceRootHint, error) {
 		return s.readMediaSourceRootHint(work, expected.ItemID)

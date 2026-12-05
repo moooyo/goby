@@ -391,6 +391,9 @@ func (state *scanState) inspectLocalImageContext(ctx context.Context, root *os.R
 	if err := verifyScannedImage(root, source); err != nil {
 		return nil, err
 	}
+	if state.store != nil && state.store.metadataStore != nil {
+		_ = state.store.metadataStore.PutArtworkFromFile(ctx, source.image.Tag, source.image.Size, file)
+	}
 	keep = true
 	return source, nil
 }

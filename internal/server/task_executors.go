@@ -81,6 +81,9 @@ func (executor managementTaskExecutor) Execute(ctx context.Context, work tasks.W
 			options.Subtitles.DownloadMovieSubtitles, options.Subtitles.DownloadEpisodeSubtitles, report)
 	case tasks.CacheMaintainKey:
 		err = s.library.PruneOnlineCache(workCtx, options.Tasks.CacheRetentionDays, options.Tasks.CacheMaxEntries, work.Fence, report)
+		if err == nil && s.library.DetachedMetadataEnabled() {
+			_, _ = s.library.PruneDetachedMetadata(workCtx)
+		}
 	default:
 		return tasks.ErrUnavailable
 	}

@@ -432,6 +432,9 @@ func (s *Store) recheckSubtitleTimelineDirectory(snapshot indexedMediaSource, he
 	if !sameMediaSourceDirectory(parent, heldParent) {
 		return ErrSourceChanged
 	}
+	if s.metadataStore != nil {
+		return s.recheckDetachedArtifactDirectory(metadataBucketSubtitleTimelines, snapshot.mediaFile.Item.ID, heldDirectory)
+	}
 	directory, err := openSubtitleTimelineDirectory(parent, filepath.Base(snapshot.relativePath), false)
 	if err != nil {
 		return err
@@ -472,6 +475,9 @@ func (s *Store) ReadSubtitleTimelineFor(ctx context.Context, subject Subject, it
 func (s *Store) openSubtitleTimelineFor(ctx context.Context, subject Subject, itemID string, allowStale, keepFile bool) (*os.File, subtitleTimelineReadResult, error) {
 	if ctx == nil || s == nil || !analysisOpaque(itemID, 128) {
 		return nil, subtitleTimelineReadResult{}, ErrInvalidInput
+	}
+	if s.metadataStore != nil {
+		return s.openDetachedSubtitleTimelineFor(ctx, subject, itemID, allowStale, keepFile)
 	}
 	var result subtitleTimelineReadResult
 	file, _, err := s.runPreparedMediaSourceWorker(ctx, false, func(work context.Context) (mediaSourceRootHint, error) {
@@ -559,4 +565,52 @@ func (s *Store) openSubtitleTimelineFor(ctx context.Context, subject Subject, it
 		return nil, subtitleTimelineReadResult{}, subtitleTimelineStorageError(err)
 	}
 	return file, result, nil
+}
+
+func (s *Store) openDetachedSubtitleTimelineFor(ctx context.Context, subject Subject, itemID string, allowStale, keepFile bool) (*os.File, subtitleTimelineReadResult, error) {
+	snapshot, err := s.readMediaSourceFor(ctx, subject, itemID, "")
+	if err != nil {
+		return nil, subtitleTimelineReadResult{}, err
+	}
+	if snapshot.mediaFile.Item.Type != "Movie" && snapshot.mediaFile.Item.Type != "Episode" {
+		return nil, subtitleTimelineReadResult{}, ErrNotFound
+	}
+	directory, err := s.metadataStore.OpenItemBucket(metadataBucketSubtitleTimelines, itemID, false)
+	if err != nil {
+		return nil, subtitleTimelineReadResult{}, subtitleTimelineStorageError(err)
+	}
+	defer directory.Close()
+	stamp, err := subtitleTimelineSourceStamp(snapshot)
+	if err != nil {
+		return nil, subtitleTimelineReadResult{}, err
+	}
+	opened, _, readResult, err := readSubtitleTimelineData(ctx, directory, filepath.Base(snapshot.relativePath), stamp, true)
+	if err != nil {
+		return nil, subtitleTimelineReadResult{}, subtitleTimelineStorageError(err)
+	}
+	current, err := s.readMediaSourceFor(ctx, subject, itemID, "")
+	if err == nil && (current.root != snapshot.root || current.relativePath != snapshot.relativePath) {
+		err = ErrSourceChanged
+	}
+	if err != nil {
+		_ = opened.Close()
+		return nil, subtitleTimelineReadResult{}, err
+	}
+	currentStamp, err := subtitleTimelineSourceStamp(current)
+	if err != nil {
+		_ = opened.Close()
+		return nil, subtitleTimelineReadResult{}, err
+	}
+	readResult.artifact.Stale = readResult.artifact.Stale || readResult.artifact.SourceStamp != currentStamp
+	if readResult.artifact.Stale && !allowStale {
+		_ = opened.Close()
+		return nil, subtitleTimelineReadResult{artifact: readResult.artifact}, ErrSubtitleTimelineStale
+	}
+	if !keepFile {
+		if closeErr := opened.Close(); closeErr != nil {
+			return nil, subtitleTimelineReadResult{}, closeErr
+		}
+		return nil, readResult, nil
+	}
+	return opened, readResult, nil
 }

@@ -79,6 +79,19 @@ func New(pool *pgxpool.Pool, prober Prober, allowedRoots []string, options ...Op
 		return nil, err
 	}
 	s.nfoRecoveryRoots = nfoRecoveryRoots
+	if settings.metadataDir != "" {
+		metaStore, err := openMetadataStore(settings.metadataDir)
+		if err != nil {
+			return nil, err
+		}
+		s.metadataStore = metaStore
+	}
+	started := false
+	defer func() {
+		if !started && s.metadataStore != nil {
+			_ = s.metadataStore.Close()
+		}
+	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	ownership, err := acquireScanOwnership(ctx, pool)
@@ -119,6 +132,7 @@ func New(pool *pgxpool.Pool, prober Prober, allowedRoots []string, options ...Op
 		s.workers.Add(1)
 		go s.worker()
 	}
+	started = true
 	if settings.localWatcher != nil {
 		watcher, err := s.startLocalDirectoryWatcher(*settings.localWatcher)
 		if err != nil {
@@ -504,6 +518,11 @@ func (s *Store) Close(ctx context.Context) error {
 			s.mu.Unlock()
 			s.rootOpens.Wait()
 			s.rootClosures.Wait()
+			if s.metadataStore != nil {
+				s.mu.Lock()
+				s.shutdownErr = errors.Join(s.shutdownErr, s.metadataStore.Close())
+				s.mu.Unlock()
+			}
 			close(s.done)
 		}()
 	})

@@ -28,6 +28,7 @@ type Config struct {
 	FFprobePath           string
 	TrustedProxies        []netip.Prefix
 	MediaRoots            []string
+	MetadataDir           string
 	NFORecoveryRoots      []string `json:"-"`
 	StartupTimeout        time.Duration
 	APIKeyMasterKeyFile   string
@@ -125,6 +126,10 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	c.SubtitleCache, err = loadSubtitleCache()
+	if err != nil {
+		return Config{}, err
+	}
+	c.MetadataDir, err = loadMetadataDir()
 	if err != nil {
 		return Config{}, err
 	}
@@ -250,7 +255,10 @@ func (c Config) Validate() error {
 	if err := c.validateTimeshift(); err != nil {
 		return err
 	}
-	return c.validateSubtitleCache()
+	if err := c.validateSubtitleCache(); err != nil {
+		return err
+	}
+	return c.validateMetadataDir()
 }
 
 func env(name, fallback string) string {

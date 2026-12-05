@@ -2017,7 +2017,7 @@ const chinese: Record<string, string> = {
   'Uses Intro Skipper audio matching. The default values follow upstream. Library settings control which TV libraries are analyzed.': '使用 Intro Skipper 音频匹配，默认值沿用上游。需要分析的剧集库由媒体库设置决定。',
   'These upstream controls change how fingerprints match. The ranges shown are Goby\'s supported processing limits.': '这些上游选项控制指纹匹配方式，显示的范围是 Goby 支持的处理限制。',
   'Preview settings and resource budgets apply to newly admitted work.': '预览设置与资源上限适用于新的任务。',
-  'Background clips, waveforms, and subtitle timelines are stored beside source files and require writable media directories.': '背景短片、波形和字幕时间轴保存在片源旁，需要媒体目录可写。',
+  'Background clips, waveforms, and subtitle timelines are stored in the configured metadata directory when enabled, or beside source files otherwise.': '启用独立元数据目录时，背景短片、波形和字幕时间轴保存在本机元数据目录中；未启用时保存在片源旁。',
   'Client': '客户端',
   'Address': '地址',
   'Key': '密钥',

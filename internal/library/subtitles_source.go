@@ -81,9 +81,15 @@ func (s *Store) ReadSubtitleFor(ctx context.Context, subject Subject, itemID, me
 		return SubtitleContent{}, ErrUnavailable
 	}
 	return runSubtitleWorker(ctx, subtitleSourceWorkers, func() (SubtitleContent, error) {
-		primary, _, err := s.readSubtitleSnapshotFor(ctx, subject, itemID, mediaSourceID, index)
+		primary, initialTrack, err := s.readSubtitleSnapshotFor(ctx, subject, itemID, mediaSourceID, index)
 		if err != nil {
 			return SubtitleContent{}, err
+		}
+		if s.metadataStore != nil && initialTrack.Owned {
+			return SubtitleContent{Data: initialTrack.ownedData, Info: initialTrack.Subtitle, ModifiedAt: initialTrack.ModifiedAt}, nil
+		}
+		if initialTrack.Detached {
+			return s.readDetachedSubtitleContent(ctx, subject, itemID, mediaSourceID, index, initialTrack)
 		}
 		operation, hint, err := s.prepareSidecarRootIO(ctx, primary.root)
 		if err != nil {

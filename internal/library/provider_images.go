@@ -179,6 +179,19 @@ func (s *Store) InspectImageFor(ctx context.Context, subject Subject, itemID, im
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return Image{}, true, err
 	}
+	if s.metadataStore != nil && imageType == "Primary" && index == 0 {
+		embedded, embedErr := scanEmbeddedArtworkImage(tx.QueryRow(ctx, `SELECT `+embeddedArtworkColumns+`
+			FROM item_embedded_artwork e JOIN items i ON i.id=e.item_id WHERE i.id=$1 AND `+embeddedArtworkCurrentSQL, itemID))
+		if embedErr == nil {
+			if err := tx.Commit(ctx); err != nil {
+				return Image{}, true, err
+			}
+			return embedded, true, nil
+		}
+		if !errors.Is(embedErr, pgx.ErrNoRows) {
+			return Image{}, true, embedErr
+		}
+	}
 	return Image{}, false, nil
 }
 

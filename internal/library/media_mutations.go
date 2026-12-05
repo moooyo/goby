@@ -285,6 +285,9 @@ func (s *Store) DeleteSubtitleAsUser(ctx context.Context, actor identity.Princip
 	if handled, err := s.deleteOwnedSubtitleAsUser(ctx, actor, itemID, index); handled {
 		return err
 	}
+	if handled, err := s.deleteDetachedSubtitleAsUser(ctx, actor, itemID, index); handled {
+		return err
+	}
 	return s.deleteManagedFile(ctx, actor, itemID, "subtitle", index)
 }
 

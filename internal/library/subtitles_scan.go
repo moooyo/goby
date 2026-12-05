@@ -461,7 +461,7 @@ func (state *scanState) persistSubtitlesTx(tx pgx.Tx, itemID, relative string, p
 		'Tag', source_hash, 'Size', file_size, 'ModifiedAt', modified_at,
 		'Codec', codec, 'Language', language, 'Title', title,
 		'IsDefault', is_default, 'IsForced', is_forced, 'IsHearingImpaired', is_hearing_impaired, 'MIMEType', mime_type))
-		FILTER (WHERE active), '[]'::jsonb) FROM item_subtitles WHERE item_id = $1`, itemID).
+		FILTER (WHERE active AND NOT detached), '[]'::jsonb) FROM item_subtitles WHERE item_id = $1`, itemID).
 		Scan(&activeJSON)
 	if err != nil {
 		return err

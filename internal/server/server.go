@@ -140,6 +140,9 @@ func New(ctx context.Context, cfg config.Config, db *pgxpool.Pool, users *identi
 		catalogOptions = append(catalogOptions, library.WithPlaybackControlPool(app.playbackControlDB))
 	}
 	catalogOptions = append(catalogOptions, library.WithNFORecoveryRoots(cfg.NFORecoveryRoots))
+	if cfg.MetadataDir != "" {
+		catalogOptions = append(catalogOptions, library.WithMetadataDir(cfg.MetadataDir))
+	}
 	if app.backgroundPreviewCacheTTL > 0 {
 		catalogOptions = append(catalogOptions, library.WithBackgroundPreviewMetadataCache(app.backgroundPreviewCacheTTL))
 	}
