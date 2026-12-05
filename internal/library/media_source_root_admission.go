@@ -78,6 +78,19 @@ func (c *mediaSourceRootHintCache) delete(itemID string) {
 	c.mu.Unlock()
 }
 
+func (c *mediaSourceRootHintCache) deleteRoot(rootID string) {
+	if c == nil || rootID == "" {
+		return
+	}
+	c.mu.Lock()
+	for itemID, hint := range c.entries {
+		if hint.root.id == rootID {
+			delete(c.entries, itemID)
+		}
+	}
+	c.mu.Unlock()
+}
+
 func (c *mediaSourceRootHintCache) clear() {
 	if c == nil {
 		return

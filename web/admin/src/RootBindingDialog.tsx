@@ -1,13 +1,13 @@
 import { adminLocale, useTranslation } from './i18n';
 import { useEffect, useRef, useState } from 'react';
 import { Accordion, AccordionDetails, AccordionSummary, Alert, Box, Button, Checkbox, Chip, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, MenuItem, Paper, Skeleton, Stack, TextField, Typography } from './ui';
-import { ExpandMoreRounded } from './icons';
-import { RefreshRounded } from './icons';
+import { CompareArrowsRounded, ExpandMoreRounded, RefreshRounded } from './icons';
 import { ApiError, isAbortError } from './api';
 import type { Library } from './api';
 import { ErrorNotice } from './components';
+import { RelocateRootDialog } from './RelocateRootDialog';
 import { rootBindingsApi } from './rootBindingsApi';
-import type { RegisteredRoot, RootBinding, StorageIdentity } from './rootBindingsApi';
+import type { RegisteredRoot, RootBinding, RootRelocationResponse, StorageIdentity } from './rootBindingsApi';
 import { useUserDraftNavigation } from './userDraftNavigation';
 import type { UserNavigationGuardChange } from './userDraftNavigation';
 
@@ -134,10 +134,11 @@ function mutationRecovery(error: unknown): string {
   return 'Refresh the observation and review the current storage before approving again.';
 }
 
-export function RootBindingDialog({ library, onClose, onNavigationGuardChange }: { library: Library; onClose: () => void; onNavigationGuardChange: UserNavigationGuardChange }) {
+export function RootBindingDialog({ library, onClose, onChanged, onNavigationGuardChange }: { library: Library; onClose: () => void; onChanged?: () => void; onNavigationGuardChange: UserNavigationGuardChange }) {
   const { t } = useTranslation();
   const [roots, setRoots] = useState<RegisteredRoot[]>();
   const [rootId, setRootId] = useState('');
+  const [preferredRootId, setPreferredRootId] = useState('');
   const [rootsVersion, setRootsVersion] = useState(0);
   const [observationVersion, setObservationVersion] = useState(0);
   const [rootsError, setRootsError] = useState<unknown>(null);
@@ -148,6 +149,8 @@ export function RootBindingDialog({ library, onClose, onNavigationGuardChange }:
   const [acknowledged, setAcknowledged] = useState(false);
   const [refreshRequired, setRefreshRequired] = useState(false);
   const [saved, setSaved] = useState(false);
+  const [relocating, setRelocating] = useState(false);
+  const [relocatedNotice, setRelocatedNotice] = useState<string>();
   const mounted = useRef(true);
   const mutation = useRef<AbortController | undefined>(undefined);
   useUserDraftNavigation(false, saving, onNavigationGuardChange);
@@ -166,10 +169,11 @@ export function RootBindingDialog({ library, onClose, onNavigationGuardChange }:
     void rootBindingsApi.listRoots(library.Id, { signal: controller.signal }).then((result) => {
       if (!active) return;
       setRoots(result.Items);
-      setRootId(result.Items[0]?.Id ?? '');
+      const nextId = result.Items.some((item) => item.Id === preferredRootId) ? preferredRootId : (result.Items[0]?.Id ?? '');
+      setRootId(nextId);
     }).catch((cause: unknown) => { if (active && !isAbortError(cause)) setRootsError(cause); });
     return () => { active = false; controller.abort(); };
-  }, [library.Id, rootsVersion]);
+  }, [library.Id, rootsVersion, preferredRootId]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -198,7 +202,20 @@ export function RootBindingDialog({ library, onClose, onNavigationGuardChange }:
     if (saving || mutation.current) return;
     setBinding(undefined);
     setAcknowledged(false);
+    setRelocatedNotice(undefined);
     setRootId(id);
+  }
+
+  function handleRelocated(response: RootRelocationResponse) {
+    setRelocating(false);
+    setSaved(false);
+    setRelocatedNotice(response.ScanError
+      ? t('Directory relocated to {path}, but the scan could not start.', { path: response.Relocation.Root.Path })
+      : t('Directory relocated to {path}. Catalog identities and metadata were preserved.', { path: response.Relocation.Root.Path }));
+    setPreferredRootId(response.Relocation.Root.Id);
+    setRootsVersion((value) => value + 1);
+    setObservationVersion((value) => value + 1);
+    onChanged?.();
   }
 
   function refreshObservation() {
@@ -231,6 +248,7 @@ export function RootBindingDialog({ library, onClose, onNavigationGuardChange }:
   }
 
   return (
+    <>
     <Dialog open fullWidth maxWidth="md" onClose={saving ? undefined : onClose} aria-labelledby="root-binding-title" aria-describedby="root-binding-description">
       <DialogTitle id="root-binding-title">Storage bindings</DialogTitle>
       <DialogContent aria-busy={observing || saving} sx={{ minWidth: 0 }}>
@@ -246,6 +264,7 @@ export function RootBindingDialog({ library, onClose, onNavigationGuardChange }:
             </TextField>
             {selectedRoot && <span id="root-binding-selected-value" hidden><span translate="no">{selectedRoot.Path}</span> <span>{t('Root ID')}: <span translate="no">{selectedRoot.Id}</span></span></span>}
           </>}
+          {relocatedNotice && <Alert severity="success" role="status">{relocatedNotice}</Alert>}
           {currentBinding && <>
             {saved && <Alert severity="success" role="status">Storage binding saved.</Alert>}
             <Alert severity={currentBinding.Status === 'verified' ? 'success' : currentBinding.Status === 'unbound' ? 'info' : 'warning'}>
@@ -253,7 +272,10 @@ export function RootBindingDialog({ library, onClose, onNavigationGuardChange }:
               {statusMessages[currentBinding.Status]}
             </Alert>
           </>}
-          {selectedRoot && <Box><Button startIcon={observing ? <CircularProgress size={16} color="inherit" /> : <RefreshRounded />} onClick={refreshObservation} disabled={observing || saving}>{observing ? 'Observing storage...' : 'Refresh observation'}</Button></Box>}
+          {selectedRoot && <Stack direction="row" spacing={1} sx={{ flexWrap: 'wrap' }}>
+            <Button startIcon={observing ? <CircularProgress size={16} color="inherit" /> : <RefreshRounded />} onClick={refreshObservation} disabled={observing || saving}>{observing ? 'Observing storage...' : 'Refresh observation'}</Button>
+            <Button variant={currentBinding?.Status === 'unavailable' ? 'contained' : 'outlined'} startIcon={<CompareArrowsRounded />} onClick={() => setRelocating(true)} disabled={saving}>Relocate path</Button>
+          </Stack>}
           {error != null && <ErrorNotice error={error} />}
           {refreshRequired && <Alert severity="warning">{mutationRecovery(error)}</Alert>}
           {observing && <Skeleton variant="rounded" height={120} aria-label="Observing storage binding" />}
@@ -271,5 +293,16 @@ export function RootBindingDialog({ library, onClose, onNavigationGuardChange }:
         <Button variant="contained" onClick={() => void approve()} disabled={!canApprove} startIcon={saving ? <CircularProgress size={16} color="inherit" /> : undefined}>{saving ? 'Saving...' : currentBinding?.Approved ? 'Accept replacement' : 'Bind storage'}</Button>
       </DialogActions>
     </Dialog>
+    {relocating && selectedRoot && (
+      <RelocateRootDialog
+        libraryId={library.Id}
+        libraryName={library.Name}
+        root={selectedRoot}
+        onClose={() => setRelocating(false)}
+        onRelocated={handleRelocated}
+        onNavigationGuardChange={onNavigationGuardChange}
+      />
+    )}
+    </>
   );
 }

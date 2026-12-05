@@ -229,6 +229,7 @@ func (s *Store) updateRootBindingAttempt(ctx context.Context, actor identity.Pri
 	// still excluded. No postcommit pathname open can substitute newer storage.
 	s.installRootBindingAnchorLocked(previous.root, anchor)
 	anchor = nil
+	s.rootHints.deleteRoot(rootID)
 	// The result is the committed successor and the retained observation. A
 	// cancellable postcommit read must not turn a successful approval into error.
 	return result, nil

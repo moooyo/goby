@@ -284,8 +284,8 @@ function LibraryItemsView({ libraryId, currentUserId, onLibraries, onTasks, onNa
     {backgroundPreviewItem && <BackgroundPreviewEditorDialog key={backgroundPreviewItem.Id} itemId={backgroundPreviewItem.Id} itemName={backgroundPreviewItem.Name} currentUserId={currentUserId} onClose={() => setBackgroundPreviewItem(undefined)} onTasks={onTasks} onNavigationGuardChange={registerModalGuard} />}
     {audioWaveformItem && <AudioWaveformDialog key={audioWaveformItem.Id} itemId={audioWaveformItem.Id} itemName={audioWaveformItem.Name} currentUserId={currentUserId} onClose={() => setAudioWaveformItem(undefined)} onTasks={onTasks} onNavigationGuardChange={registerModalGuard} />}
     {subtitleTimelineItem && <SubtitleTimelineDialog key={subtitleTimelineItem.Id} itemId={subtitleTimelineItem.Id} itemName={subtitleTimelineItem.Name} currentUserId={currentUserId} onClose={() => setSubtitleTimelineItem(undefined)} onTasks={onTasks} onNavigationGuardChange={registerModalGuard} />}
-    {editingLibrary && <LibraryEditorDialog libraryId={libraryId} onClose={() => setEditingLibrary(false)} onSaved={() => { setEditingLibrary(false); refresh(); }} onNavigationGuardChange={registerModalGuard} />}
-    {bindingLibrary && library && <RootBindingDialog library={library} onClose={() => setBindingLibrary(false)} onNavigationGuardChange={registerModalGuard} />}
+    {editingLibrary && <LibraryEditorDialog libraryId={libraryId} onClose={() => setEditingLibrary(false)} onSaved={() => { setEditingLibrary(false); refresh(); }} onChanged={refresh} onNavigationGuardChange={registerModalGuard} />}
+    {bindingLibrary && library && <RootBindingDialog library={library} onChanged={refresh} onClose={() => setBindingLibrary(false)} onNavigationGuardChange={registerModalGuard} />}
   </Box>;
 }
 export function MetadataItemsPage(props: MetadataItemsPageProps) { return <LibraryItemsView key={props.libraryId} {...props} />; }
