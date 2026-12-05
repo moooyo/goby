@@ -37,7 +37,10 @@ func (executor mediaAnalysisTaskExecutor) admission(tx library.OwnedTx, request 
 	options := library.AnalysisAdmissionOptions{
 		SkipSettled: automatic && !request.Selection.Force,
 	}
-	if options.SkipSettled && executor.key == library.TaskPreviewGenerationKey && executor.runtime != nil && executor.runtime.cache != nil {
+	// On periodic schedule ticks, do not re-admit already-settled previews just
+	// because the local BIF cache evicted an older entry by LRU; otherwise a full
+	// cache would wake mounted media drives on a daily eviction-regeneration loop.
+	if options.SkipSettled && request.Source != "schedule" && executor.key == library.TaskPreviewGenerationKey && executor.runtime != nil && executor.runtime.cache != nil {
 		options.PreviewCached = executor.runtime.cache.Has
 	}
 	binding, err := library.PrepareAnalysisWithOptions(tx, executor.key, request.Selection, profile, options)

@@ -428,12 +428,20 @@ func analysisCohortKey(source AnalysisSource) string {
 	return string(raw)
 }
 
-type settledDetectionRecord struct {
+const analysisAutomaticMaxFailures = 2
+
+type settledDetectionKey struct {
+	itemID         string
 	sourceRevision string
 	cohortRevision string
 }
 
-func loadSettledAnalysisTargets(tx OwnedTx, refresh func() error, taskKey string, settled analysisSettledContext, targetIDs []string) (detections map[string]settledDetectionRecord, previews map[string]string, err error) {
+type settledPreviewKey struct {
+	itemID         string
+	sourceRevision string
+}
+
+func loadSettledAnalysisTargets(tx OwnedTx, refresh func() error, taskKey string, settled analysisSettledContext, targetIDs []string) (detections map[settledDetectionKey]bool, previews map[settledPreviewKey]bool, err error) {
 	if !settled.options.SkipSettled || len(targetIDs) == 0 {
 		return nil, nil, nil
 	}
@@ -452,17 +460,46 @@ func loadSettledAnalysisTargets(tx OwnedTx, refresh func() error, taskKey string
 		if err != nil {
 			return nil, nil, err
 		}
-		defer rows.Close()
-		detections = make(map[string]settledDetectionRecord, len(targetIDs))
+		detections = make(map[settledDetectionKey]bool, len(targetIDs))
 		for rows.Next() {
-			var itemID string
-			var record settledDetectionRecord
-			if err := rows.Scan(&itemID, &record.sourceRevision, &record.cohortRevision); err != nil {
+			var key settledDetectionKey
+			if err := rows.Scan(&key.itemID, &key.sourceRevision, &key.cohortRevision); err != nil {
+				rows.Close()
 				return nil, nil, err
 			}
-			detections[itemID] = record
+			detections[key] = true
 		}
-		return detections, nil, rows.Err()
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, nil, err
+		}
+		if err := refresh(); err != nil {
+			return nil, nil, err
+		}
+		failedRows, err := tx.Query(`SELECT ws.item_id,ws.source_revision,w.cohort_revision
+			FROM analysis_work_sources ws
+			JOIN analysis_work w ON w.child_id=ws.child_id
+			JOIN analysis_run_profiles p ON p.run_id=w.run_id
+			JOIN task_run_children c ON c.id=w.child_id
+			WHERE ws.item_id=ANY($1::text[]) AND ws.target AND w.task_key=$2
+			  AND p.fingerprint=$3 AND p.configuration_revision=$4 AND p.publication_epoch=$5
+			  AND c.state='failed'
+			GROUP BY ws.item_id,ws.source_revision,w.cohort_revision
+			HAVING count(*)>=$6`,
+			targetIDs, taskKey, settled.fingerprint, settled.revision, settled.epoch, analysisAutomaticMaxFailures)
+		if err != nil {
+			return nil, nil, err
+		}
+		for failedRows.Next() {
+			var key settledDetectionKey
+			if err := failedRows.Scan(&key.itemID, &key.sourceRevision, &key.cohortRevision); err != nil {
+				failedRows.Close()
+				return nil, nil, err
+			}
+			detections[key] = true
+		}
+		failedRows.Close()
+		return detections, nil, failedRows.Err()
 	case TaskPreviewGenerationKey:
 		if len(settled.previewWidths) == 0 {
 			return nil, nil, nil
@@ -477,7 +514,6 @@ func loadSettledAnalysisTargets(tx OwnedTx, refresh func() error, taskKey string
 		if err != nil {
 			return nil, nil, err
 		}
-		defer rows.Close()
 		type previewTrack struct {
 			sourceRevision string
 			widths         map[int]bool
@@ -488,6 +524,7 @@ func loadSettledAnalysisTargets(tx OwnedTx, refresh func() error, taskKey string
 			var itemID, sourceRevision, cacheKey, seal string
 			var width int
 			if err := rows.Scan(&itemID, &width, &sourceRevision, &cacheKey, &seal); err != nil {
+				rows.Close()
 				return nil, nil, err
 			}
 			if !allowedWidths[width] {
@@ -506,16 +543,43 @@ func loadSettledAnalysisTargets(tx OwnedTx, refresh func() error, taskKey string
 			}
 			track.widths[width] = true
 		}
+		rows.Close()
 		if err := rows.Err(); err != nil {
 			return nil, nil, err
 		}
-		previews = make(map[string]string, len(tracks))
+		previews = make(map[settledPreviewKey]bool, len(tracks))
 		for itemID, track := range tracks {
 			if !track.mismatch && len(track.widths) == len(allowedWidths) {
-				previews[itemID] = track.sourceRevision
+				previews[settledPreviewKey{itemID: itemID, sourceRevision: track.sourceRevision}] = true
 			}
 		}
-		return nil, previews, nil
+		if err := refresh(); err != nil {
+			return nil, nil, err
+		}
+		failedRows, err := tx.Query(`SELECT ws.item_id,ws.source_revision
+			FROM analysis_work_sources ws
+			JOIN analysis_work w ON w.child_id=ws.child_id
+			JOIN analysis_run_profiles p ON p.run_id=w.run_id
+			JOIN task_run_children c ON c.id=w.child_id
+			WHERE ws.item_id=ANY($1::text[]) AND ws.target AND w.task_key=$2
+			  AND p.fingerprint=$3 AND p.configuration_revision=$4 AND p.publication_epoch=$5
+			  AND c.state='failed'
+			GROUP BY ws.item_id,ws.source_revision
+			HAVING count(*)>=$6`,
+			targetIDs, taskKey, settled.fingerprint, settled.revision, settled.epoch, analysisAutomaticMaxFailures)
+		if err != nil {
+			return nil, nil, err
+		}
+		for failedRows.Next() {
+			var key settledPreviewKey
+			if err := failedRows.Scan(&key.itemID, &key.sourceRevision); err != nil {
+				failedRows.Close()
+				return nil, nil, err
+			}
+			previews[key] = true
+		}
+		failedRows.Close()
+		return nil, previews, failedRows.Err()
 	default:
 		return nil, nil, nil
 	}
@@ -609,8 +673,8 @@ func snapshotAnalysisChildrenWithSettled(tx OwnedTx, runID, taskKey string, sele
 			return 0, ErrNotFound
 		}
 	}
-	var settledDetections map[string]settledDetectionRecord
-	var settledPreviews map[string]string
+	var settledDetections map[settledDetectionKey]bool
+	var settledPreviews map[settledPreviewKey]bool
 	if settled.options.SkipSettled {
 		targetIDs := make([]string, 0, len(sources))
 		for _, key := range order {
@@ -638,11 +702,10 @@ func snapshotAnalysisChildrenWithSettled(tx OwnedTx, runID, taskKey string, sele
 			}
 			if settled.options.SkipSettled {
 				if taskKey == TaskPreviewGenerationKey {
-					if rev, ok := settledPreviews[source.ItemID]; ok && rev == source.SourceRevision {
+					if settledPreviews[settledPreviewKey{itemID: source.ItemID, sourceRevision: source.SourceRevision}] {
 						continue
 					}
-				} else if record, ok := settledDetections[source.ItemID]; ok &&
-					record.sourceRevision == source.SourceRevision && record.cohortRevision == cohort {
+				} else if settledDetections[settledDetectionKey{itemID: source.ItemID, sourceRevision: source.SourceRevision, cohortRevision: cohort}] {
 					continue
 				}
 			}
