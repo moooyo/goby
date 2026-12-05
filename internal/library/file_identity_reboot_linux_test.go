@@ -145,4 +145,31 @@ func TestMediaSnapshotTagAndMatchersSurviveCIFSRemountDeviceDrift(t *testing.T) 
 	if subtitleTimelineComponentMatches(bmp, info) {
 		t.Fatal("expected subtitleTimelineComponentMatches to reject wrong inode")
 	}
+
+	delSpec := fileDeletionSpec{
+		Identity:   drifted,
+		Size:       info.Size(),
+		ModifiedAt: catalogModifiedTime(info),
+	}
+	if !delSpec.matches(info, media.FileChangeTime(info)) {
+		t.Fatal("expected fileDeletionSpec.matches to tolerate drifted st_dev")
+	}
+	delSpec.Identity = wrongIno
+	if delSpec.matches(info, media.FileChangeTime(info)) {
+		t.Fatal("expected fileDeletionSpec.matches to reject wrong inode")
+	}
+
+	editFile := mediaEditFile{
+		Identity:     drifted,
+		Size:         info.Size(),
+		ModifiedAt:   catalogModifiedTime(info),
+		ChangeTimeNs: media.FileChangeTime(info),
+	}
+	if !editFile.matches(info, false) {
+		t.Fatal("expected mediaEditFile.matches to tolerate drifted st_dev")
+	}
+	editFile.Identity = wrongIno
+	if editFile.matches(info, false) {
+		t.Fatal("expected mediaEditFile.matches to reject wrong inode")
+	}
 }

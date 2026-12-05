@@ -35,7 +35,7 @@ func (f mediaEditFile) valid() bool {
 }
 
 func (f mediaEditFile) matches(info os.FileInfo, renamed bool) bool {
-	return info != nil && info.Mode().IsRegular() && fileIdentity(info) == f.Identity && info.Size() == f.Size && catalogModifiedTime(info).Equal(f.ModifiedAt) && media.FileChangeTime(info) > 0 && (renamed || media.FileChangeTime(info) == f.ChangeTimeNs)
+	return info != nil && info.Mode().IsRegular() && samePersistedFileIdentity(info, f.Identity) && info.Size() == f.Size && catalogModifiedTime(info).Equal(f.ModifiedAt) && media.FileChangeTime(info) > 0 && (renamed || media.FileChangeTime(info) == f.ChangeTimeNs)
 }
 
 func mediaEditDigest(ctx context.Context, file *os.File, size int64) (string, error) {
@@ -141,7 +141,7 @@ func (s *Store) openMediaEditCapture(ctx context.Context, spec fileDeletionSpec,
 		}
 		return capture, nil
 	}
-	if stage == nil || fileIdentity(info) != stageIdentity {
+	if stage == nil || !samePersistedFileIdentity(info, stageIdentity) {
 		if stage != nil {
 			_ = stage.Close()
 		}

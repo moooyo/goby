@@ -466,7 +466,7 @@ func (s *Store) importLocalMetadataTarget(ctx context.Context, grant *internalTa
 		}
 		defer func() { readErr = errors.Join(readErr, closeDirectoryPrimaryRoot(work, dir)) }()
 		directoryInfo, err = dir.Stat(".")
-		if err != nil || directoryInfo == nil || fileIdentity(directoryInfo) != target.request.directoryIdentity {
+		if err != nil || directoryInfo == nil || !samePersistedFileIdentity(directoryInfo, target.request.directoryIdentity) {
 			return errors.Join(errMetadataIngestChanged, err)
 		}
 		if !target.folder {

@@ -171,7 +171,7 @@ func (s *Store) importLocalMetadataNFOBatch(ctx context.Context, grant *internal
 				currentDirPath = item.directoryPath
 			}
 			dirInfo, err := currentDir.Stat(".")
-			if err != nil || dirInfo == nil || fileIdentity(dirInfo) != item.target.request.directoryIdentity {
+			if err != nil || dirInfo == nil || !samePersistedFileIdentity(dirInfo, item.target.request.directoryIdentity) {
 				return errors.Join(errMetadataIngestChanged, err)
 			}
 			if !item.target.folder {
@@ -618,7 +618,7 @@ func (s *Store) importLocalMetadataArtworkBatch(ctx context.Context, grant *inte
 				}
 				d.directory = dirFile
 				info, err := dirFile.Stat()
-				if err != nil || !info.IsDir() || fileIdentity(info) != item.target.request.directoryIdentity {
+				if err != nil || !info.IsDir() || !samePersistedFileIdentity(info, item.target.request.directoryIdentity) {
 					return errors.Join(errMetadataIngestChanged, err)
 				}
 				d.info = info
@@ -632,7 +632,7 @@ func (s *Store) importLocalMetadataArtworkBatch(ctx context.Context, grant *inte
 					}
 					d.index = idx
 				}
-			} else if fileIdentity(d.info) != item.target.request.directoryIdentity {
+			} else if !samePersistedFileIdentity(d.info, item.target.request.directoryIdentity) {
 				return errMetadataIngestChanged
 			}
 			item.dir = d
