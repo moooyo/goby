@@ -240,7 +240,7 @@ test('the first library reuses directory browsing, validation, scan defaults, an
   await page.getByRole('button', { name: 'Add library', exact: true }).click();
   const create = page.getByRole('dialog', { name: 'Create library', exact: true });
   await create.getByRole('textbox', { name: 'Library name', exact: true }).fill('First movie library');
-  await expect(create.getByRole('checkbox', { name: /^Scan after creating/ })).toBeChecked();
+  await expect(create.getByRole('checkbox', { name: /^Scan after creating/ })).not.toBeChecked();
   await create.getByRole('button', { name: 'Browse directories', exact: true }).click();
   const picker = page.getByRole('dialog', { name: 'Choose a media directory', exact: true });
   await picker.getByRole('list', { name: 'Subdirectories', exact: true }).getByRole('button').first().click();
@@ -259,7 +259,7 @@ test('the first library reuses directory browsing, validation, scan defaults, an
   expect(writes(api, 'POST', '/admin/v1/storage/directories/validate')).toEqual([{ method: 'POST', path: '/admin/v1/storage/directories/validate', body: { Path: '/media/movies' }, csrf }]);
   expect(writes(api, 'POST', librariesPath)).toEqual([{
     method: 'POST', path: librariesPath,
-    body: { Name: 'First movie library', CollectionType: 'movies', Paths: ['/media/movies'], Scan: true, LibraryOptions: libraryOptions }, csrf,
+    body: { Name: 'First movie library', CollectionType: 'movies', Paths: ['/media/movies'], Scan: false, LibraryOptions: libraryOptions }, csrf,
   }]);
   expect(state.libraries).toHaveLength(1);
   await page.getByRole('button', { name: 'Continue', exact: true }).click();

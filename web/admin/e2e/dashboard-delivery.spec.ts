@@ -89,7 +89,8 @@ test('dashboard delivery uses real media, durable settings, application keys, an
       await page.getByRole('option', { name: type, exact: true }).click();
     }
     await dialog.getByLabel(/^Media directories/).fill(path);
-    await expect(dialog.getByRole('checkbox', { name: /^Scan after creating/ })).toBeChecked();
+    await expect(dialog.getByRole('checkbox', { name: /^Scan after creating/ })).not.toBeChecked();
+    await dialog.getByRole('checkbox', { name: /^Scan after creating/ }).check();
     await expect(dialog.getByRole('checkbox', { name: 'Import local metadata files', exact: true })).toBeChecked();
     if (type === 'Movies') await capture('delivery-create-library-desktop.png');
     const pending = responseFor(page, 'POST', '/admin/v1/libraries');

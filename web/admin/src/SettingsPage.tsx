@@ -433,7 +433,7 @@ export function SettingsPage({ currentUserId, onNavigationGuardChange, section =
         <ServerNameField settings={settings} draft={draft.ServerName} disabled={disabled} stale={blocked}
           error={parsed?.errors.ServerName ?? fieldError(mutationError, 'ServerName') ?? fieldError(mutationError, 'Overrides.ServerName') ?? fieldError(mutationError, 'ServerNameMode')}
           onChange={(value) => change('ServerName', value)} />
-        {settings.Runtime && draft.Runtime && <RuntimeSettingsFields section="network" settings={settings.Runtime} draft={draft.Runtime} disabled={disabled} stale={blocked} errors={parsed?.errors ?? {}} mutationError={mutationError} onBackups={onBackups} onChange={(value) => change('Runtime', value)} />}
+        {settings.Runtime && draft.Runtime && <RuntimeSettingsFields section="network" settings={settings.Runtime} draft={draft.Runtime} disabled={disabled} stale={blocked} errors={parsed?.errors ?? {}} mutationError={mutationError} onChange={(value) => change('Runtime', value)} />}
         <SortingSettingsFields settings={settings.Sorting} draft={draft.Sorting} disabled={disabled} stale={blocked}
           error={parsed?.errors['Sorting.SortRemoveWords'] ?? fieldError(mutationError, 'Sorting.SortRemoveWords') ?? fieldError(mutationError, 'Sorting')}
           onChange={(value) => change('Sorting', value)} />
@@ -456,9 +456,11 @@ export function SettingsPage({ currentUserId, onNavigationGuardChange, section =
           onChange={(value) => change('TranscodingMaxWidth', value)} />
         <section className="settings-diagnostics" aria-label={t('Playback diagnostics')}><h2>{t('Playback diagnostics')}</h2><MediaDiagnosticsPanel key={currentUserId} currentUserId={currentUserId} startBlocked={dirty || loading || Boolean(busy) || blocked || loadError != null} onBusyChange={setDiagnosticBusy} /></section>
       </>}
-      {section === 'metadata' && <>{draft.Management
-        ? <ManagementSettingsFields draft={draft.Management} defaults={settings.ManagementDefaults} disabled={disabled} errors={parsed?.errors ?? {}} mutationError={mutationError} onChange={(value) => change('Management', value)} onProviders={onProviders} />
-        : <Alert severity="info">Metadata management settings are not available on this server.</Alert>}
+      {section === 'metadata' && <>
+        {settings.Runtime && draft.Runtime && <RuntimeSettingsFields section="metadata" settings={settings.Runtime} draft={draft.Runtime} disabled={disabled} stale={blocked} errors={parsed?.errors ?? {}} mutationError={mutationError} onBackups={onBackups} onChange={(value) => change('Runtime', value)} />}
+        {draft.Management
+          ? <ManagementSettingsFields draft={draft.Management} defaults={settings.ManagementDefaults} disabled={disabled} errors={parsed?.errors ?? {}} mutationError={mutationError} onChange={(value) => change('Management', value)} onProviders={onProviders} />
+          : <Alert severity="info">Metadata management settings are not available on this server.</Alert>}
       </>}
       {resetFields === undefined && mutationError != null && <Box sx={{ my: 2 }}><MutationNotice error={mutationError} reload={requestReload} /></Box>}
       {(section === 'general' || transcoding) && <div className="settings-reset"><Button startIcon={<RestartAltRounded />} onClick={openReset} disabled={disabled || savedOverrides.length === 0}>Reset saved overrides</Button></div>}

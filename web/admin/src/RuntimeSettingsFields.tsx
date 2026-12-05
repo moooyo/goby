@@ -15,7 +15,7 @@ const networkLabel = (host: string, port: number) => (host || 'All interfaces') 
 const hardwareLabel = (value: RuntimeHardware) => 'Decode: ' + modeLabel(value.Decode) + ' · Encode: ' + modeLabel(value.Encode);
 const qualityLabel = (value: RuntimeQuality) => value.Preset + ' · ' + (value.RateControl === 'bitrate' ? 'Bitrate target' : 'Capped CRF ' + value.CRF);
 
-interface Props { settings: RuntimeSettings; draft: RuntimeDraft; disabled: boolean; stale: boolean; errors: Record<string, string | undefined>; mutationError: unknown; section?: 'network' | 'hardware'; onBackups?: () => void; onChange: (value: RuntimeDraft) => void }
+interface Props { settings: RuntimeSettings; draft: RuntimeDraft; disabled: boolean; stale: boolean; errors: Record<string, string | undefined>; mutationError: unknown; section?: 'network' | 'hardware' | 'metadata'; onBackups?: () => void; onChange: (value: RuntimeDraft) => void }
 
 export function RuntimeSettingsFields({ settings, draft, disabled, stale, errors, mutationError, section = 'hardware', onBackups, onChange }: Props) {
   const { t } = useTranslation();
@@ -73,6 +73,61 @@ export function RuntimeSettingsFields({ settings, draft, disabled, stale, errors
   const profileLimitSummary = (value: RuntimeCodecProfileLimits) => <><span translate="no">H.264: {profileLimitLabel(value.H264)} · HEVC: {profileLimitLabel(value.HEVC)}</span></>;
   const extractionThreadSummary = (value: number) => value === 0 ? t('Automatic') : t('Thread preference: {count}', { count: value });
 
+  if (section === 'metadata') return <>
+    <SettingsGroup title="Detached metadata storage" description="Store artwork mirrors, background clips, audio waveforms, subtitle timelines, and downloaded subtitles in a dedicated local directory instead of beside mounted media files. Changes apply after a service restart.">
+      {settings.MetadataDir.RestartRequired && <Alert severity="warning">The saved detached metadata directory requires a service restart to take effect.</Alert>}
+      <div className="settings-transcoding-toggle">
+        <FormControlLabel
+          control={
+            <Switch
+              className="settings-transcoding-switch"
+              checked={metadataDir.override}
+              disabled={disabled}
+              slotProps={{ input: { 'aria-label': t('Enable detached metadata storage'), 'aria-describedby': 'runtime-metadata-dir-description' } }}
+              onChange={(event) => onChange({
+                ...draft,
+                MetadataDir: {
+                  override: event.target.checked,
+                  value: event.target.checked ? (metadataDir.value || '/var/lib/goby/metadata') : metadataDir.value,
+                },
+              })}
+            />
+          }
+          label={
+            <Box>
+              <Typography variant="body2">Enable detached metadata storage</Typography>
+              <Typography id="runtime-metadata-dir-description" variant="caption" color="text.secondary" component="div">
+                Keep local artwork mirrors, background clips, waveforms, subtitle timelines, and downloaded subtitles in a dedicated local directory.
+              </Typography>
+            </Box>
+          }
+        />
+      </div>
+      {metadataDir.override && (
+        <TextField
+          className="settings-device-field settings-touch-field"
+          fullWidth
+          label="Detached metadata directory"
+          value={metadataDir.value}
+          disabled={disabled}
+          onChange={(event) => onChange({ ...draft, MetadataDir: { ...metadataDir, value: event.target.value } })}
+          error={Boolean(issue('Runtime.MetadataDir'))}
+          helperText={issue('Runtime.MetadataDir') ?? 'Use a canonical absolute Linux directory separate from media roots and caches. Takes effect after restart.'}
+          slotProps={{ inputLabel: { shrink: true }, htmlInput: { spellCheck: false, autoComplete: 'off', maxLength: 4096 } }}
+        />
+      )}
+      <dl className="settings-listener-status">
+        <div><dt>{t(stale ? 'Last confirmed requested directory' : 'Requested directory · next restart')}</dt><dd>{settings.MetadataDir.Desired ? <span translate="no">{settings.MetadataDir.Desired}</span> : t('Disabled (in-place beside media)')}</dd></div>
+        <div><dt>{t('Active metadata directory')}</dt><dd>{settings.MetadataDir.Active === null ? t('No active metadata directory reported') : settings.MetadataDir.Active ? <span translate="no">{settings.MetadataDir.Active}</span> : t('Disabled (in-place beside media)')}</dd></div>
+      </dl>
+      {onBackups && <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.5, pt: 0.5 }}>
+        <Typography variant="caption" color="text.secondary">Before switching or disabling the detached metadata directory, you can synchronize files with media directories or export a backup archive on the Backups &amp; restore page.</Typography>
+        <Button type="button" sx={{ alignSelf: 'flex-start', px: 0, minHeight: 32 }} endIcon={<ArrowForwardRounded />} disabled={disabled} onClick={onBackups}>Open Backups &amp; restore</Button>
+      </Box>}
+    </SettingsGroup>
+    {issue('Runtime') && <Alert severity="error">{issue('Runtime')}</Alert>}
+  </>;
+
   if (section === 'network') return <>
     <SettingsGroup title="HTTP listener" description="Saved changes update the desired listener and require a service restart. The active listener continues serving this session until then.">
       {settings.Network.RestartRequired && <Alert severity="warning">{t('The saved listener requires a service restart.')} {settings.Network.ReconnectURL ? <>{t('Reconnect after the restart at')} <Box component="span" className="mono" sx={{ overflowWrap: 'anywhere' }}>{settings.Network.ReconnectURL}</Box>.</> : t('Reconnect after the restart using the configured server address.')}</Alert>}
@@ -95,21 +150,6 @@ export function RuntimeSettingsFields({ settings, draft, disabled, stale, errors
         <div><dt>{t('Active listener')}</dt><dd>{t(settings.Network.Active ? networkLabel(settings.Network.Active.BoundHost, settings.Network.Active.HttpPort) : 'No active listener reported')}</dd></div>
       </dl>
       {issue('Runtime.Network') && <Alert severity="error">{issue('Runtime.Network')}</Alert>}
-    </SettingsGroup>
-
-    <SettingsGroup title="Detached metadata directory" description="Store artwork mirrors, background clips, audio waveforms, subtitle timelines, and downloaded subtitles in a dedicated local directory so mounted NAS media roots can stay read-only and spun down. Changes apply after a service restart." source={settings.Sources.MetadataDir}>
-      {settings.MetadataDir.RestartRequired && <Alert severity="warning">The saved detached metadata directory requires a service restart to take effect.</Alert>}
-      <div className="settings-transcoding-override"><OverrideMode name="Detached metadata directory" override={metadataDir.override} disabled={disabled} onChange={(override) => onChange({ ...draft, MetadataDir: { ...metadataDir, override } })} /></div>
-      <TextField className="settings-device-field settings-touch-field" fullWidth label="Detached metadata directory" value={metadataDir.override ? metadataDir.value : settings.Defaults.MetadataDir} disabled={disabled || !metadataDir.override} onChange={(event) => onChange({ ...draft, MetadataDir: { ...metadataDir, value: event.target.value } })} error={Boolean(issue('Runtime.MetadataDir'))} helperText={issue('Runtime.MetadataDir') ?? 'Use a canonical absolute Linux directory separate from media roots and caches, or leave empty to disable detached metadata storage. Takes effect after restart.'} slotProps={{ inputLabel: { shrink: true }, htmlInput: { spellCheck: false, autoComplete: 'off', maxLength: 4096 } }} />
-      <dl className="settings-listener-status">
-        <div><dt>{t(stale ? 'Last confirmed requested directory' : 'Requested directory · next restart')}</dt><dd>{settings.MetadataDir.Desired ? <span translate="no">{settings.MetadataDir.Desired}</span> : t('Disabled (in-place beside media)')}</dd></div>
-        <div><dt>{t('Active metadata directory')}</dt><dd>{settings.MetadataDir.Active === null ? t('No active metadata directory reported') : settings.MetadataDir.Active ? <span translate="no">{settings.MetadataDir.Active}</span> : t('Disabled (in-place beside media)')}</dd></div>
-        <div><dt>{t('Deployment default')}</dt><dd>{settings.Defaults.MetadataDir ? <span translate="no">{settings.Defaults.MetadataDir}</span> : t('Disabled (in-place beside media)')}</dd></div>
-      </dl>
-      {onBackups && <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.5, pt: 0.5 }}>
-        <Typography variant="caption" color="text.secondary">Before switching or disabling the detached metadata directory, you can synchronize files with media directories or export a backup archive on the Backups &amp; restore page.</Typography>
-        <Button type="button" sx={{ alignSelf: 'flex-start', px: 0, minHeight: 32 }} endIcon={<ArrowForwardRounded />} disabled={disabled} onClick={onBackups}>Open Backups &amp; restore</Button>
-      </Box>}
     </SettingsGroup>
 
     <SettingsGroup title="Host telemetry & storage sampling" description="Control on-demand host CPU/memory telemetry and media volume capacity probing for the dashboard. Changes take effect immediately without restarting. Media volume capacity sampling is disabled by default to avoid waking sleeping NAS hard drives.">

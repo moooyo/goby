@@ -69,7 +69,7 @@ const issueReasonLabels: Record<string, string> = {
 };
 
 const detachedMetadataMessages: Record<string, string> = {
-  detached_metadata_disabled: 'Detached metadata storage (GOBY_METADATA_DIR) is not configured on this server.',
+  detached_metadata_disabled: 'Detached metadata storage is not enabled on this server.',
   invalid_archive: 'This detached metadata archive could not be verified. Ensure it is a complete, untampered Goby metadata archive (.tar.gz).',
   operation_busy: 'Another detached metadata synchronization or restore is currently in progress. Wait for it to finish before trying again.',
   payload_too_large: 'The uploaded metadata archive exceeds the server upload size limit.',
@@ -251,7 +251,7 @@ function DetachedMetadataSyncDialog({
         <Stack spacing={2} sx={{ pt: 1 }}>
           <Typography variant="body2" color="text.secondary">
             {t(isImport
-              ? 'Losslessly copy existing local artwork, derived media sidecars, and provider-downloaded subtitles from mounted media directories into GOBY_METADATA_DIR. Matching files are skipped and media-directory originals are never deleted.'
+              ? 'Losslessly copy existing local artwork, derived media sidecars, and provider-downloaded subtitles from mounted media directories into the detached metadata directory. Matching files are skipped and media-directory originals are never deleted.'
               : 'Losslessly copy detached background clips, audio waveforms, subtitle timelines, and managed subtitles back beside media files. Existing matching files are skipped and read-only or conflicting destinations are reported without overwriting.'
             )}
           </Typography>
@@ -265,7 +265,7 @@ function DetachedMetadataSyncDialog({
             <>
               <Alert severity="success">
                 {t(isImport
-                  ? 'Import completed: copied {count} items into GOBY_METADATA_DIR.'
+                  ? 'Import completed: copied {count} items into the detached metadata directory.'
                   : 'Export completed: copied {count} items to media directories.', { count: totalCopied })}
               </Alert>
               <SyncReportTable report={applied} />
@@ -363,7 +363,7 @@ function DetachedMetadataRestoreDialog({
         <DialogContent>
           <Stack spacing={2} sx={{ pt: 1 }}>
             <Typography variant="body2" color="text.secondary">
-              {t('Upload a Goby detached metadata archive (.tar.gz). Every file path and SHA-256 digest is verified in a staging area before any file is placed into GOBY_METADATA_DIR. No mounted media roots are accessed.')}
+              {t('Upload a Goby detached metadata archive (.tar.gz). Every file path and SHA-256 digest is verified in a staging area before any file is placed into the detached metadata directory. No mounted media roots are accessed.')}
             </Typography>
             {error != null && <ErrorNotice error={error} />}
             {report ? (
@@ -537,7 +537,7 @@ export function DetachedMetadataPanel() {
         </Stack>
 
         <Typography variant="body2" color="text.secondary">
-          {t('Keep mirrored artwork, derived media sidecars, and downloaded subtitles in GOBY_METADATA_DIR so mounted media directories can stay read-only and spun down. Database backups remain lightweight and do not embed these files.')}
+          {t('Keep mirrored artwork, derived media sidecars, and downloaded subtitles in a dedicated local directory instead of beside mounted media files. Database backups remain lightweight and do not embed these files.')}
         </Typography>
 
         {error != null && <ErrorNotice error={error} retry={() => setRefresh((v) => v + 1)} />}
@@ -552,7 +552,7 @@ export function DetachedMetadataPanel() {
 
         {status && !status.Enabled && (
           <Alert severity="info">
-            {t('Detached metadata storage is currently disabled. Set GOBY_METADATA_DIR in the server environment to enable local storage separation, mode-switch sync, and independent metadata archive backups.')}
+            {t('Detached metadata storage is currently disabled. Enable it in Settings → Metadata and restart the server to separate local metadata, sync with media directories, and export or restore metadata archives.')}
           </Alert>
         )}
 

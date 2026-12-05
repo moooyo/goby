@@ -107,7 +107,8 @@ test('an active scan can be cancelled from the task page', async ({ page, contex
   const libraryName = `Browser cancel ${Date.now()}`;
   await createDialog.getByLabel(/^Library name/).fill(libraryName);
   await createDialog.getByLabel(/^Media directories/).fill(cancelPath);
-  await expect(createDialog.getByRole('checkbox', { name: /^Scan after creating/ })).toBeChecked();
+  await expect(createDialog.getByRole('checkbox', { name: /^Scan after creating/ })).not.toBeChecked();
+  await createDialog.getByRole('checkbox', { name: /^Scan after creating/ }).check();
   const createdResponse = page.waitForResponse((response) => response.request().method() === 'POST' && new URL(response.url()).pathname === '/admin/v1/libraries');
   await createDialog.getByRole('button', { name: 'Create library', exact: true }).click();
   const created = await createdResponse;

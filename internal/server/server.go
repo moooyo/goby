@@ -146,7 +146,7 @@ func New(ctx context.Context, cfg config.Config, db *pgxpool.Pool, users *identi
 	if err != nil {
 		return nil, fmt.Errorf("load startup runtime settings: %w", err)
 	}
-	selectedMetadataDir := cfg.MetadataDir
+	selectedMetadataDir := ""
 	if startupOverrides.MetadataDir != nil {
 		selectedMetadataDir = *startupOverrides.MetadataDir
 	}
@@ -334,7 +334,7 @@ func (s *Server) initializeSettings(ctx context.Context) error {
 		Network:  settings.NetworkValues{BindHost: binding.BindHost, HttpPort: binding.HttpPort},
 		Hardware: s.managedHardware.defaultSelection(), Execution: execution,
 		Transcoding: settings.DefaultTranscodingPolicy(), TranscodingTempPath: limits.CacheDirectory,
-		MetadataDir:                    s.cfg.MetadataDir,
+		MetadataDir:                    "",
 		MetadataDirExclusions:          s.cfg.MetadataDirExclusions(),
 		HostStatusEnabled:              s.cfg.HostStatusEnabled,
 		HostStatusMediaStorage:         s.cfg.HostStatusMediaStorage,
