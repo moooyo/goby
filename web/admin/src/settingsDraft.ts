@@ -152,14 +152,6 @@ function parseDraft(draft: SettingsDraft): { input: SettingsDraftInput; errors: 
   return { input: { Overrides: overrides, ServerNameMode: name.mode, Encoding: { TranscodingMaxWidth: additionalWidth ?? 0 }, ...(management?.value ? { Management: management.value } : {}), ...(runtime?.value && Object.keys(runtime.value).length ? { Runtime: runtime.value } : {}), ...(sorting.value ? { Sorting: sorting.value } : {}) }, errors };
 }
 
-export function parseSettingsDraft(draft: SettingsDraft): {
-  input: SettingsDraftInput | undefined;
-  errors: SettingsDraftErrors;
-} {
-  const { input, errors } = parseDraft(draft);
-  return { input: Object.keys(errors).length ? undefined : input, errors };
-}
-
 export function parseSettingsDraftWithKey(draft: SettingsDraft): {
   input: SettingsDraftInput | undefined;
   errors: SettingsDraftErrors;

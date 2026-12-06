@@ -7,11 +7,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
-	"strings"
-	"sync"
-	"syscall"
 	"time"
 
 	"github.com/moooyo/goby/internal/media"
@@ -40,9 +36,6 @@ func MeasureGeneratedSourceRange(ctx context.Context, ffprobe string, source *os
 
 func measureGeneratedSourceRange(ctx context.Context, ffprobe string, source *os.File, plan Plan, formatOriginTicks int64) (_ GeneratedSourceRange, resultErr error) {
 	var empty GeneratedSourceRange
-	if ctx == nil {
-		return empty, ErrInvalidOptions
-	}
 	if err := ctx.Err(); err != nil {
 		return empty, err
 	}
@@ -58,18 +51,15 @@ func measureGeneratedSourceRange(ctx context.Context, ffprobe string, source *os
 	if err != nil || !before.Mode().IsRegular() || before.Size() <= 0 {
 		return empty, ErrInvalidInput
 	}
-	if ffprobe == "" || strings.ContainsAny(ffprobe, "\x00\r\n") {
-		return empty, ErrStart
-	}
-	executable, err := exec.LookPath(ffprobe)
-	if err != nil || !filepath.IsAbs(executable) {
-		return empty, ErrStart
+	executable, err := resolveExecutable(ffprobe)
+	if err != nil {
+		return empty, err
 	}
 	processCtx, cancel := context.WithTimeout(ctx, generatedSourceRangeTimeout)
 	defer cancel()
-	budget := &generatedSourceRangeBudget{cancel: cancel}
+	budget := &probeOutputBudget{limit: maxGeneratedSourceRangeBytes, cancel: cancel}
 	output := &generatedSourceRangeOutput{budget: budget}
-	diagnostics := &generatedSourceRangeDiagnostics{budget: budget}
+	diagnostics := &probeFailOnStderr{budget: budget}
 	// Both origins are bounded by maxDurationTicks, so their sum is safely
 	// representable. Add the format origin exactly once when asking libavformat
 	// to seek, then subtract its independently observed value from frame PTS.
@@ -85,40 +75,7 @@ func measureGeneratedSourceRange(ctx context.Context, ffprobe string, source *os
 	command.Dir, command.Stdout, command.Stderr = "/", output, diagnostics
 	command.ExtraFiles = []*os.File{file}
 	command.Env = processEnvironment()
-	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	command.WaitDelay = time.Second
-	var groupMu sync.Mutex
-	retired := false
-	command.Cancel = func() error {
-		groupMu.Lock()
-		defer groupMu.Unlock()
-		if retired {
-			return os.ErrProcessDone
-		}
-		if err := syscall.Kill(-command.Process.Pid, syscall.SIGKILL); errors.Is(err, syscall.ESRCH) {
-			return os.ErrProcessDone
-		} else {
-			return err
-		}
-	}
-	runErr := media.RunProcessWithRetirement(processCtx, command, func() error {
-		// WNOWAIT pins the leader's numeric PID until the group signal has
-		// completed. ECHILD is not a safe descendant-retirement proof.
-		if err := waitWithoutReaping(command.Process.Pid); err != nil {
-			groupMu.Lock()
-			retired = true
-			groupMu.Unlock()
-			return err
-		}
-		groupMu.Lock()
-		defer groupMu.Unlock()
-		err := syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
-		retired = true
-		if errors.Is(err, syscall.ESRCH) {
-			return nil
-		}
-		return err
-	})
+	runErr, _, _ := runRetiredProcessGroup(processCtx, command)
 	if err := ctx.Err(); err != nil {
 		return empty, errors.Join(err, runErr)
 	}

@@ -1,11 +1,9 @@
 package library
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
-	"os"
 	"sync"
 	"testing"
 	"time"
@@ -13,55 +11,6 @@ import (
 	"github.com/moooyo/goby/internal/artwork"
 	"github.com/moooyo/goby/internal/primaryio"
 )
-
-func TestPrimaryImageContentBoundsReadsPreservesEOFAndJoinsDescriptor(t *testing.T) {
-	operation, governor, owners, finished := primaryRootIOTestFixture(t, 1)
-	file, err := os.CreateTemp(t.TempDir(), "primary-image-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	data := bytes.Repeat([]byte("bounded artwork source"), primaryio.MaxReadChunkBytes/11+1)
-	if _, err := file.Write(data); err != nil {
-		_ = file.Close()
-		t.Fatal(err)
-	}
-	content := newPrimaryImageContent(context.Background(), operation, "root-0", file, int64(len(data)))
-	t.Cleanup(func() { _ = content.Close() })
-	if _, ok := any(content).(io.ReaderAt); ok {
-		t.Fatal("artwork exposed ReaderAt")
-	}
-	if _, ok := any(content).(io.WriterTo); ok {
-		t.Fatal("artwork exposed WriterTo")
-	}
-	buffer := make([]byte, 2*primaryio.MaxReadChunkBytes)
-	n, err := content.Read(buffer)
-	if err != nil || n != primaryio.MaxReadChunkBytes || !bytes.Equal(buffer[:n], data[:n]) {
-		t.Fatalf("bounded source read: n=%d error=%v", n, err)
-	}
-	if stats := governor.Stats(); stats.Active != 0 || stats.Queued != 0 {
-		t.Fatalf("read retained an actual phase between calls: %+v", stats)
-	}
-	if stats := owners.Stats(); stats.RegisteredOwners != 1 {
-		t.Fatalf("idle descriptor lost its retained owner: %+v", stats)
-	}
-	rest, err := io.ReadAll(content)
-	if err != nil || !bytes.Equal(rest, data[n:]) {
-		t.Fatalf("normal EOF did not terminate ReadAll: bytes=%d error=%v", len(rest), err)
-	}
-	if n, err := content.Read(buffer); n != 0 || err != io.EOF {
-		t.Fatalf("EOF was wrapped or changed: n=%d error=%v", n, err)
-	}
-	if err := content.Close(); err != nil {
-		t.Fatal(err)
-	}
-	primaryRootIOTestWait(t, finished, "artwork descriptor and registration retirement")
-	if err := file.Close(); !errors.Is(err, os.ErrClosed) {
-		t.Fatalf("artwork retired without closing its exact descriptor: %v", err)
-	}
-	if stats := owners.Stats(); stats.RegisteredOwners != 0 {
-		t.Fatalf("artwork descriptor registration remained: %+v", stats)
-	}
-}
 
 type primaryArtworkBlockingReader struct {
 	started chan struct{}

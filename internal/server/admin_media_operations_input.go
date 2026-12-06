@@ -24,11 +24,7 @@ const (
 )
 
 func adminMediaOperationInputError(w http.ResponseWriter, r *http.Request, fields map[string]string) {
-	requestID, _ := r.Context().Value(requestIDKey).(string)
-	jsonResponse(w, http.StatusBadRequest, map[string]any{
-		"Error":     map[string]any{"Code": "invalid_input", "Message": "Check the media operation request fields.", "Fields": fields},
-		"RequestId": requestID,
-	})
+	apiFieldError(w, r, "Check the media operation request fields.", fields)
 }
 
 func adminMediaOperationNoQuery(w http.ResponseWriter, r *http.Request) bool {

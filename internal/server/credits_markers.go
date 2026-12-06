@@ -1,10 +1,8 @@
 package server
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 
 	"github.com/moooyo/goby/internal/identity"
@@ -63,48 +61,14 @@ func (s *Server) mutateAdminItemCredits(w http.ResponseWriter, r *http.Request, 
 	jsonResponse(w, http.StatusOK, detail)
 }
 
-// Reject absent scalars, arrays and duplicate/unknown fields. Tick zero is a
-// valid explicit start and must not also mean that StartTicks was omitted.
 func decodeCreditsEdit(raw []byte, reset bool) (library.CreditsEdit, error) {
 	var edit library.CreditsEdit
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	token, err := decoder.Token()
-	if err != nil || token != json.Delim('{') {
-		return edit, library.ErrInvalidInput
-	}
-	fields := make(map[string]json.RawMessage)
-	for decoder.More() {
-		token, err := decoder.Token()
-		if err != nil {
-			return edit, library.ErrInvalidInput
-		}
-		name, ok := token.(string)
-		if !ok || fields[name] != nil {
-			return edit, library.ErrInvalidInput
-		}
-		var value json.RawMessage
-		if decoder.Decode(&value) != nil || bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
-			return edit, library.ErrInvalidInput
-		}
-		fields[name] = value
-	}
-	if _, err := decoder.Token(); err != nil {
-		return edit, library.ErrInvalidInput
-	}
-	if _, err := decoder.Token(); err != io.EOF {
-		return edit, library.ErrInvalidInput
-	}
 	required := map[string]any{"Revision": &edit.Revision, "SourceRevision": &edit.SourceRevision}
 	if !reset {
 		required["StartTicks"], required["Provenance"] = &edit.StartTicks, &edit.Provenance
 	}
-	if len(fields) != len(required) {
-		return edit, library.ErrInvalidInput
-	}
-	for name, target := range required {
-		if len(fields[name]) == 0 || json.Unmarshal(fields[name], target) != nil {
-			return edit, library.ErrInvalidInput
-		}
+	if err := decodeStrictJSONObject(raw, required); err != nil {
+		return edit, err
 	}
 	return edit, nil
 }

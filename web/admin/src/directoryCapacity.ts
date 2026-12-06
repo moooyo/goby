@@ -59,20 +59,6 @@ export function formatDirectoryCapacity(capacity: DirectoryCapacity, locale: str
   return `${usedParts.value} / ${totalParts.value} ${totalParts.unit}`;
 }
 
-export function lowestAvailableDirectory(directories: readonly LibraryStorageDirectory[]): LibraryStorageDirectory | undefined {
-  let result: LibraryStorageDirectory | undefined;
-  let minimum: bigint | null = null;
-  for (const directory of directories) {
-    const available = capacityBytes(directory.AvailableBytes);
-    // AvailableBytes includes reserved space semantics; TotalBytes - UsedBytes does not.
-    if (available != null && (minimum == null || available < minimum)) {
-      result = directory;
-      minimum = available;
-    }
-  }
-  return result;
-}
-
 export function directoryReadAccess(directory?: LibraryStorageDirectory): boolean | null {
   // The storage endpoint also sets Available to false when it could not
   // observe Readable at all. Only a known observation establishes access.

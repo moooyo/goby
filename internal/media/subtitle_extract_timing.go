@@ -37,9 +37,6 @@ func WithSubtitleExtractionTiming(ctx context.Context, timing *SubtitleExtractio
 }
 
 func subtitleExtractionTiming(ctx context.Context) *SubtitleExtractionTiming {
-	if ctx == nil {
-		return nil
-	}
 	timing, _ := ctx.Value(subtitleExtractionTimingKey{}).(*SubtitleExtractionTiming)
 	return timing
 }
@@ -47,9 +44,6 @@ func subtitleExtractionTiming(ctx context.Context) *SubtitleExtractionTiming {
 type subtitleProcessLaunchKey struct{}
 
 func subtitleProcessTiming(ctx context.Context) *SubtitleExtractionTiming {
-	if ctx == nil {
-		return nil
-	}
 	timing, _ := ctx.Value(subtitleProcessLaunchKey{}).(*SubtitleExtractionTiming)
 	return timing
 }

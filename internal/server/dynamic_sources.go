@@ -668,9 +668,6 @@ func (s *Server) maintainDynamicPresentation(session *dynamicStreamSession) {
 		session.mu.Unlock()
 	}
 }
-func dynamicMasterPlaylist(session *dynamicStreamSession, token string) ([]byte, error) {
-	return dynamicMasterPlaylistView(session, token, dynamicPlaybackView{Subtitles: session.subtitleView})
-}
 
 func dynamicMasterPlaylistView(session *dynamicStreamSession, token string, view dynamicPlaybackView) ([]byte, error) {
 	session.mu.Lock()
@@ -954,7 +951,7 @@ func (s *Server) retireDynamicSession(session *dynamicStreamSession) {
 }
 
 func (s *Server) retireDisallowedDynamicSessions(limits playback.ConversionLimits) {
-	if s == nil || s.dynamicStreams == nil {
+	if s.dynamicStreams == nil {
 		return
 	}
 	s.dynamicStreams.mu.Lock()

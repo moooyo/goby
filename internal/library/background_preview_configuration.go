@@ -24,7 +24,7 @@ func readBackgroundPreviewConfiguration(row rowScanner) (BackgroundPreviewConfig
 
 func (s *Store) GetBackgroundPreviewConfiguration(ctx context.Context, actor identity.Principal) (BackgroundPreviewConfiguration, error) {
 	var result BackgroundPreviewConfiguration
-	err := s.withBackgroundAdministrator(ctx, actor, func(tx OwnedTx) error {
+	err := s.withNativeAdministratorTx(ctx, actor, func(tx OwnedTx) error {
 		var err error
 		result, err = readBackgroundPreviewConfiguration(tx.QueryRow(`SELECT ` + backgroundConfigurationColumns + ` FROM background_preview_settings WHERE id=1`))
 		return err
@@ -40,7 +40,7 @@ func (s *Store) UpdateBackgroundPreviewConfiguration(ctx context.Context, actor 
 		return BackgroundPreviewConfiguration{}, err
 	}
 	var result BackgroundPreviewConfiguration
-	err := s.withBackgroundAdministrator(ctx, actor, func(tx OwnedTx) error {
+	err := s.withNativeAdministratorTx(ctx, actor, func(tx OwnedTx) error {
 		current, err := readBackgroundPreviewConfiguration(tx.QueryRow(`SELECT ` + backgroundConfigurationColumns + ` FROM background_preview_settings WHERE id=1 FOR UPDATE`))
 		if err != nil {
 			return err
@@ -64,24 +64,4 @@ func (s *Store) UpdateBackgroundPreviewConfiguration(ctx context.Context, actor 
 		return err
 	})
 	return result, err
-}
-
-func (s *Store) withBackgroundAdministrator(ctx context.Context, actor identity.Principal, callback func(OwnedTx) error) error {
-	if err := analysisContext(ctx); err != nil {
-		return err
-	}
-	return s.WithOwnedTx(ctx, func(tx OwnedTx) error {
-		administrator := catalogAdministrator{actor: actor, audience: identity.AdministratorNative}
-		authorization := catalogAuthorizationTx{tx: tx}
-		if err := administrator.check(ctx, authorization, true); err != nil {
-			return err
-		}
-		if err := callback(tx); err != nil {
-			return err
-		}
-		if err := administrator.check(ctx, authorization, false); err != nil {
-			return err
-		}
-		return analysisContext(ctx)
-	})
 }

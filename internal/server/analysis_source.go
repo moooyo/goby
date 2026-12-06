@@ -58,7 +58,7 @@ func analysisStream(info media.Info, kind string) (int, bool) {
 // ReadAt preserves the borrowed descriptor offset. A blocked syscall keeps the
 // caller's task slot occupied; cancellation is observed between actual reads.
 func analysisSourceDigest(ctx context.Context, file *os.File, expectedSize, maximum int64) (string, error) {
-	if ctx == nil || file == nil || expectedSize <= 0 || maximum <= 0 || maximum > 1<<40 || expectedSize > maximum {
+	if file == nil || expectedSize <= 0 || maximum <= 0 || maximum > 1<<40 || expectedSize > maximum {
 		return "", media.ErrAnalysisBudget
 	}
 	if err := ctx.Err(); err != nil {

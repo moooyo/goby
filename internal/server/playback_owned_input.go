@@ -136,7 +136,7 @@ func (input *playbackOwnedInput) ensure(ctx context.Context, consumer playbackOw
 	if input == nil {
 		return transcode.Record{}, transcode.ErrInvalidInput
 	}
-	if ctx == nil || consumer == nil {
+	if consumer == nil {
 		return transcode.Record{}, errors.Join(transcode.ErrInvalidInput, input.close())
 	}
 	if err := ctx.Err(); err != nil {

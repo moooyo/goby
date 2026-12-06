@@ -34,36 +34,11 @@ func (s *Server) subtitleTimelineError(w http.ResponseWriter, r *http.Request, e
 }
 
 func (s *Server) adminSubtitleTimelineItems(w http.ResponseWriter, r *http.Request) {
-	query, err := url.ParseQuery(r.URL.RawQuery)
-	start, limit := 0, 50
-	valid := err == nil && (!r.URL.ForceQuery || r.URL.RawQuery != "")
-	for name, values := range query {
-		if len(values) != 1 || values[0] == "" {
-			valid = false
-			break
-		}
-		switch name {
-		case "LibraryId", "SearchTerm", "State":
-		case "StartIndex", "Limit":
-			value, err := strconv.Atoi(values[0])
-			if err != nil || value < 0 || strconv.Itoa(value) != values[0] {
-				valid = false
-				break
-			}
-			if name == "Limit" {
-				limit = value
-			} else {
-				start = value
-			}
-		default:
-			valid = false
-		}
-	}
-	if !valid || limit < 1 || limit > 200 || start > 1000000 {
-		adminTaskInputError(w, r, map[string]string{"Query": "Supply supported subtitle timeline filters and pagination."})
+	libraryID, searchTerm, state, start, limit, ok := parseAdminAnalysisItemFilter(w, r, "Supply supported subtitle timeline filters and pagination.")
+	if !ok {
 		return
 	}
-	page, err := s.library.GetSubtitleTimelineItems(r.Context(), adminMediaAnalysisActor(r), query.Get("LibraryId"), query.Get("SearchTerm"), query.Get("State"), start, limit)
+	page, err := s.library.GetSubtitleTimelineItems(r.Context(), adminMediaAnalysisActor(r), libraryID, searchTerm, state, start, limit)
 	if err != nil {
 		s.mediaAnalysisError(w, r, err)
 		return

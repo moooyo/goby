@@ -592,7 +592,7 @@ SELECT
 FROM locked`
 
 func (s *Store) tryGetPlaybackSessionSingleQuery(ctx context.Context, owner PlaybackOwner, id string) (PlaySession, bool, error) {
-	if s == nil || owner.ApplicationKey || !validPlaybackOwner(owner) || !validClientPlaybackReference(id) {
+	if !validClientPlaybackReference(id) {
 		return PlaySession{}, false, nil
 	}
 	pool, err := s.playbackReadPool(ctx)
@@ -698,9 +698,6 @@ func (s *Store) tryGetPlaybackSessionSingleQuery(ctx context.Context, owner Play
 // (handled=false, err=nil) so the caller falls back transparently to the full
 // transactional reportPlaybackAttempt path.
 func (s *Store) tryCoalescedTimeUpdateFastPath(ctx context.Context, owner PlaybackOwner, report PlaybackReport, playerStatePatch []byte) (PlaySession, UserData, bool, error) {
-	if s == nil || s.pool == nil {
-		return PlaySession{}, UserData{}, false, ErrInvalidInput
-	}
 	s.mu.Lock()
 	closed := s.closed || s.closing.Load()
 	s.mu.Unlock()

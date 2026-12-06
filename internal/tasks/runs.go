@@ -482,13 +482,7 @@ func persistTotals(tx library.OwnedTx, runID string, state RunState, code, messa
 	if err != nil {
 		return Run{}, fmt.Errorf("persist task aggregate: %w", err)
 	}
-	if err := settleBackgroundPreviewQueue(tx, run); err != nil {
-		return Run{}, err
-	}
-	if err := settleAudioWaveformQueue(tx, run); err != nil {
-		return Run{}, err
-	}
-	if err := settleSubtitleTimelineQueue(tx, run); err != nil {
+	if err := settleFeatureQueue(tx, run); err != nil {
 		return Run{}, err
 	}
 	var revision int64

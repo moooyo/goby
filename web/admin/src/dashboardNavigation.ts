@@ -28,10 +28,6 @@ export function settingsSection(page: Page): SettingsSection | undefined {
   if (page === 'settings-metadata') return 'metadata';
   return undefined;
 }
-export function groupForPage(page: Page) {
-  const selected = page === 'metadata' ? 'libraries' : page;
-  return groups.find((group) => group.tabs.some((tab) => tab.page === selected)) ?? groups[0];
-}
 export function metadataLibraryFromLocation(pathname = window.location.pathname): string | undefined {
   const match = /^\/admin\/(?:media\/)?libraries\/([^/]+)\/items\/?$/.exec(pathname);
   if (!match) return undefined;

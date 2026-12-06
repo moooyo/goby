@@ -103,13 +103,6 @@ type generatedAVEffectiveFrameRecord struct {
 	Side     []json.RawMessage `json:"side_data_list"`
 }
 
-func generatedAVEffectiveRational(value *big.Rat) (GeneratedRational, error) {
-	if !value.Num().IsInt64() || !value.Denom().IsInt64() {
-		return GeneratedRational{}, ErrTimelineLimit
-	}
-	return GeneratedRational{Num: value.Num().Int64(), Den: value.Denom().Int64()}, nil
-}
-
 // ParseGeneratedAVEffectiveDecodeDiagnostic rejects missing original PTS and
 // every unknown projected field. Gaps/overlaps remain diagnostic findings rather
 // than being hidden by an endpoint-only acceptance or nominal cropping.
@@ -224,12 +217,12 @@ func ParseGeneratedAVEffectiveDecodeDiagnostic(ctx context.Context, data []byte)
 		}
 		end := new(big.Rat).Add(pts, duration)
 		var err error
-		fact.End, err = generatedAVEffectiveRational(end)
+		fact.End, err = generatedSourceRangeRational(end)
 		if err != nil {
 			return empty, err
 		}
 		if track.Frames == 0 {
-			track.First, err = generatedAVEffectiveRational(pts)
+			track.First, err = generatedSourceRangeRational(pts)
 			if err != nil {
 				return empty, err
 			}
@@ -241,7 +234,7 @@ func ParseGeneratedAVEffectiveDecodeDiagnostic(ctx context.Context, data []byte)
 				track.Overlaps++
 			}
 		}
-		track.Last, err = generatedAVEffectiveRational(pts)
+		track.Last, err = generatedSourceRangeRational(pts)
 		if err != nil {
 			return empty, err
 		}

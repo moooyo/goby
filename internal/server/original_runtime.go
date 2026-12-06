@@ -346,11 +346,6 @@ func (runtime *originalStreamRuntime) wait() {
 	}
 }
 
-func (s *Server) authorizeOriginal(ctx context.Context, principal identity.Principal, source library.MediaFile) error {
-	_, err := s.authorizeOriginalPolicy(ctx, principal, source)
-	return err
-}
-
 func (s *Server) authorizeOriginalPolicy(ctx context.Context, principal identity.Principal, source library.MediaFile) (identity.Principal, error) {
 	fresh, err := s.identity.RevalidateSessionAuthority(ctx, principal)
 	if err != nil {

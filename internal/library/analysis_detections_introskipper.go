@@ -175,15 +175,3 @@ func publishAnalysisIntroSkipperResults(tx OwnedTx, work AnalysisWork, values ma
 	}
 	return publishAnalysisResultRecords(tx, work, records)
 }
-
-// AnalysisDetectionCandidateInterval exposes a candidate's bounds without
-// projecting one algorithm's evidence into the other algorithm's metric type.
-func AnalysisDetectionCandidateInterval(value AnalysisDetection) (IntroInterval, bool) {
-	if value.Candidate != nil && value.IntroSkipperCandidate == nil {
-		return IntroInterval{StartTicks: value.Candidate.Interval.StartTicks, EndTicks: value.Candidate.Interval.EndTicks}, true
-	}
-	if value.IntroSkipperCandidate != nil && value.Candidate == nil {
-		return IntroInterval{StartTicks: value.IntroSkipperCandidate.Interval.StartTicks, EndTicks: value.IntroSkipperCandidate.Interval.EndTicks}, true
-	}
-	return IntroInterval{}, false
-}

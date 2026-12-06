@@ -90,7 +90,7 @@ func nextVisualPhase(a VisualSample, b []VisualSample, target int, offset int64)
 // alignVisual selects one phase for the entire acoustic window. It never
 // adjusts the acoustic map or the absolute clocks used by visual time bands.
 func alignVisual(a, b Episode, audio audioMatch, offset int64, o Options, budget *workBudget) (visualAlignment, error) {
-	if budget == nil || budget.ctx == nil || o.VisualAlignmentTicks < 0 || o.MaxVisualSamples < 1 {
+	if o.VisualAlignmentTicks < 0 || o.MaxVisualSamples < 1 {
 		return visualAlignment{}, fmt.Errorf("%w: visual alignment", ErrInvalidInput)
 	}
 	if err := budget.ctx.Err(); err != nil {
@@ -256,7 +256,7 @@ func alignVisual(a, b Episode, audio audioMatch, offset int64, o Options, budget
 // acoustic corridor. It does not search for a different phase or reuse a raw
 // target whose first eligible owner has low contrast.
 func materializeVisualPhase(a, b Episode, audio audioMatch, offset, phase int64, o Options, budget *workBudget) (visualAlignment, error) {
-	if budget == nil || budget.ctx == nil || o.VisualAlignmentTicks < 0 || o.MaxVisualSamples < 1 ||
+	if o.VisualAlignmentTicks < 0 || o.MaxVisualSamples < 1 ||
 		phase < -o.VisualAlignmentTicks || phase > o.VisualAlignmentTicks ||
 		audio.a.EndTicks < audio.a.StartTicks || audio.b.EndTicks < audio.b.StartTicks {
 		return visualAlignment{}, fmt.Errorf("%w: fixed visual phase", ErrInvalidInput)
@@ -303,7 +303,7 @@ func materializeVisualPhase(a, b Episode, audio audioMatch, offset, phase int64,
 // filterVisualAlignment only removes original correspondences. In particular,
 // a target whose owner falls outside the final window cannot be reassigned.
 func filterVisualAlignment(a, b Episode, audio audioMatch, offset int64, original visualAlignment, o Options, budget *workBudget) (visualAlignment, error) {
-	if budget == nil || budget.ctx == nil || original.start < 0 || original.start+len(original.targets) > len(a.Visual) {
+	if original.start < 0 || original.start+len(original.targets) > len(a.Visual) {
 		return visualAlignment{}, fmt.Errorf("%w: projected visual alignment", ErrInvalidInput)
 	}
 	if err := budget.ctx.Err(); err != nil {

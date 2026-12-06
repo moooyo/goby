@@ -1,9 +1,10 @@
 import type { Chapter, MediaItem, MediaStream } from '../types';
+import { lookupLanguageName } from '../lib/format';
 
 export const TICKS_PER_SECOND = 10_000_000;
 export const CREDITS_COUNTDOWN_SECONDS = 10;
 
-export function clamp(value: number, min: number, max: number) {
+export function clamp(value: number, min = 0, max = 1) {
   return Math.max(min, Math.min(max, Number.isFinite(value) ? value : min));
 }
 
@@ -33,37 +34,13 @@ export interface CreditsInterval {
   to: number;
 }
 
-export function creditsIntervals(chapters: Chapter[] | undefined, duration: number): CreditsInterval[] | null {
-  if (!Number.isFinite(duration) || duration <= 0) return null;
-  const markers = chapters?.filter((chapter) => chapter.MarkerType === 'CreditsStart' || chapter.MarkerType === 'CreditsEnd') ?? [];
-  if (!markers.length || markers.some(marker => !Number.isSafeInteger(marker.StartPositionTicks))) return null;
-  // A single start remains the legacy manual marker extending to the end of the file.
-  if (markers.length === 1 && markers[0].MarkerType === 'CreditsStart') {
-    const from = markers[0].StartPositionTicks / TICKS_PER_SECOND;
-    return from >= 0 && from < duration ? [{ from, to: duration }] : null;
-  }
-  if (markers.length % 2 !== 0) return null;
-  const intervals: CreditsInterval[] = [];
-  for (let index = 0; index < markers.length; index += 2) {
-    const start = markers[index];
-    const end = markers[index + 1];
-    const from = start.StartPositionTicks / TICKS_PER_SECOND;
-    const to = end.StartPositionTicks / TICKS_PER_SECOND;
-    // Preserve wire order: sorting broken pairs could skip a coda or another scene.
-    if (start.MarkerType !== 'CreditsStart' || end.MarkerType !== 'CreditsEnd' || from < 0 || from >= duration
-      || to <= from || to > duration || intervals.length > 0 && from < intervals[intervals.length - 1].to) return null;
-    intervals.push({ from, to });
-  }
-  return intervals;
-}
-
 export function creditsStart(chapters: Chapter[] | undefined, duration: number) {
   if (!Number.isFinite(duration) || duration <= 0) return null;
   const markers = chapters?.filter((chapter) => chapter.MarkerType === 'CreditsStart') ?? [];
   if (markers.length !== 1) return null;
   if (!Number.isFinite(markers[0].StartPositionTicks)) return null;
   const from = markers[0].StartPositionTicks / TICKS_PER_SECOND;
-  return Number.isFinite(from) && from >= 0 && from < duration ? from : null;
+  return from >= 0 && from < duration ? from : null;
 }
 
 export function gobyCreditsIntervals(value: unknown, duration: number): CreditsInterval[] | null {
@@ -105,13 +82,7 @@ export function episodeLabel(item: MediaItem) {
 }
 
 export function streamLabel(stream: MediaStream) {
-  const languages: Record<string, string> = {
-    chi: '中文', zho: '中文', zh: '中文', 'zh-CN': '简体中文', 'zh-TW': '繁体中文',
-    eng: '英语', en: '英语', jpn: '日语', ja: '日语', kor: '韩语', ko: '韩语',
-    fra: '法语', fre: '法语', fr: '法语', deu: '德语', ger: '德语', de: '德语',
-    spa: '西班牙语', es: '西班牙语', und: '未标注语言',
-  };
-  const language = languages[stream.Language?.toLowerCase() ?? ''] ?? stream.DisplayLanguage ?? stream.Language ?? '未标注语言';
+  const language = lookupLanguageName(stream.Language) ?? stream.DisplayLanguage ?? stream.Language ?? '未标注语言';
   const codec = stream.Codec?.toUpperCase();
   const channels = stream.Channels === 6 ? '5.1' : stream.Channels === 8 ? '7.1' : stream.Channels === 2 ? '立体声' : stream.Channels === 1 ? '单声道' : stream.Channels ? `${stream.Channels} 声道` : '';
   return stream.Title || (stream.DisplayTitle && /[\u3400-\u9fff]/.test(stream.DisplayTitle) ? stream.DisplayTitle : '')

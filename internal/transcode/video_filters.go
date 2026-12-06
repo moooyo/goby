@@ -102,26 +102,6 @@ func ValidateVideoFilters(p Plan) error {
 	return nil
 }
 
-// VideoFilterRequirements names compiled filters needed by a selected processing
-// path. A capability response may report these interfaces, but cannot claim GPU
-// execution or deployment verification from the filter names alone.
-func VideoFilterRequirements(f VideoFilters) []string {
-	result := []string{"scale", "format"}
-	if f.Backend == "vulkan" {
-		return append(result, "libplacebo", "hwdownload", "hwupload", "setparams", "sidedata")
-	}
-	if f.Backend == "vaapi" {
-		return append(result, "deinterlace_vaapi", "scale_vaapi", "hwdownload", "hwupload", "setfield")
-	}
-	if f.Deinterlace != "" {
-		result = append(result, "bwdif")
-	}
-	if f.ToneMap != "" {
-		result = append(result, "zscale", "tonemap", "setparams", "sidedata")
-	}
-	return result
-}
-
 // softwareVideoProcessingFilter preserves the source canvas. Bitmap subtitle
 // compositing can follow these pixel transforms before a shared final resize.
 func softwareVideoProcessingFilter(p Plan) string {

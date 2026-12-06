@@ -16,7 +16,7 @@ import (
 // credentials. The final check runs after business locks and aggregate queries
 // so database time, expiry, and access schedules cannot age during a lock wait.
 func checkSubjectStateWrite(ctx context.Context, tx pgx.Tx, subject Subject, requirePlayback, lock bool) (libraryAccess, error) {
-	if ctx == nil || tx == nil || !validSubject(subject) {
+	if !validSubject(subject) {
 		return libraryAccess{}, ErrInvalidInput
 	}
 	if subject.ApplicationCredentialID != "" {

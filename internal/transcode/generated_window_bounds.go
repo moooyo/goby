@@ -80,21 +80,22 @@ type GeneratedSegmentBounds struct {
 	SegmentSHA256        [32]byte
 }
 
-type generatedBoundsBudget struct {
+type probeOutputBudget struct {
 	mu     sync.Mutex
+	limit  int
 	bytes  int
 	err    error
 	cancel context.CancelFunc
 }
 
-func (b *generatedBoundsBudget) add(length int) error {
+func (b *probeOutputBudget) add(length int) error {
 	b.mu.Lock()
 	if b.err != nil {
 		err := b.err
 		b.mu.Unlock()
 		return err
 	}
-	if length > maxGeneratedBoundsOutputBytes-b.bytes {
+	if length > b.limit-b.bytes {
 		b.err = ErrTimelineLimit
 		b.mu.Unlock()
 		b.cancel()
@@ -105,7 +106,7 @@ func (b *generatedBoundsBudget) add(length int) error {
 	return nil
 }
 
-func (b *generatedBoundsBudget) fail(err error) error {
+func (b *probeOutputBudget) fail(err error) error {
 	b.mu.Lock()
 	if b.err == nil {
 		b.err = err
@@ -116,10 +117,27 @@ func (b *generatedBoundsBudget) fail(err error) error {
 	return err
 }
 
-func (b *generatedBoundsBudget) failure() error {
+func (b *probeOutputBudget) failure() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.err
+}
+
+type probeFailOnStderr struct {
+	budget     *probeOutputBudget
+	countBytes bool
+}
+
+func (w *probeFailOnStderr) Write(data []byte) (int, error) {
+	if len(data) == 0 {
+		return 0, nil
+	}
+	if w.countBytes {
+		if err := w.budget.add(len(data)); err != nil {
+			return 0, err
+		}
+	}
+	return 0, w.budget.fail(ErrTimelineProbe)
 }
 
 type generatedBoundsInterval struct{ start, end int64 }
@@ -138,7 +156,7 @@ type generatedBoundsTrack struct {
 // object and at most two tracks of bounded reordered intervals are retained.
 // All JSON is consumed, including after the final packet and stream records.
 type generatedBoundsOutput struct {
-	budget                 *generatedBoundsBudget
+	budget                 *probeOutputBudget
 	allowCopyAudioTSJitter bool
 	state                  uint8
 	section  string

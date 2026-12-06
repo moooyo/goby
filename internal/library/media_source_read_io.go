@@ -21,9 +21,6 @@ type primaryMediaReadProof struct {
 }
 
 func (s *Store) sealPrimaryMediaReadSnapshot(ctx context.Context, snapshot *indexedMediaSource) error {
-	if s == nil || snapshot == nil {
-		return ErrUnavailable
-	}
 	hint := mediaSourceRootHint{root: snapshot.root, bindingRevision: snapshot.rootBindingRevision}
 	if granted, active, err := s.taskSourceRootHint(ctx, snapshot.root); active {
 		if err != nil {

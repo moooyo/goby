@@ -14,19 +14,6 @@ import (
 	"github.com/moooyo/goby/internal/literaldial"
 )
 
-func publicAddress(address netip.Addr) bool {
-	address = address.Unmap()
-	if !address.IsGlobalUnicast() || address.IsPrivate() || address.IsLoopback() || address.IsLinkLocalUnicast() || address.IsMulticast() || address.IsUnspecified() {
-		return false
-	}
-	for _, raw := range []string{"0.0.0.0/8", "100.64.0.0/10", "192.0.0.0/24", "192.0.2.0/24", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "240.0.0.0/4", "2001:db8::/32", "64:ff9b::/96", "64:ff9b:1::/48", "2001::/32", "2002::/16"} {
-		if netip.MustParsePrefix(raw).Contains(address) {
-			return false
-		}
-	}
-	return true
-}
-
 func newFeedTransport(host string) *http.Transport {
 	dialer := &net.Dialer{KeepAlive: 30 * time.Second}
 	return newFeedTransportWithNetwork(host, net.DefaultResolver.LookupNetIP, dialer.DialContext)
@@ -47,7 +34,7 @@ func newFeedTransportWithNetwork(host string, lookup func(context.Context, strin
 				return nil, ErrCheckFailed
 			}
 			for _, address := range addresses {
-				if !publicAddress(address) {
+				if !literaldial.IsPublicAddress(address) {
 					return nil, ErrCheckFailed
 				}
 			}

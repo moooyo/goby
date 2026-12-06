@@ -2,33 +2,13 @@
 
 package creditsskipper
 
+import "slices"
+
 const MaxEvidenceRanges = 4096
 const MaxSummaryFrames = 250000
 
 func validSource(source Source) bool {
 	return source == ChapterSource || source == BlackFrameSource || source == ChromaprintSource || source == CombinedSource
-}
-func sameSegments(a, b []Segment) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-func sameNumbers(a, b []float64) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }
 func boundedSegment(segment Segment, duration float64) bool {
 	return segment.Valid() && validSource(segment.Source) && segment.Start >= 0 && segment.End <= duration
@@ -140,7 +120,7 @@ func ValidateStoredResult(result Result, duration float64, isMovie bool) error {
 		}
 	}
 	combined := Combine(e.RawCandidates, duration, result.Options.MinimumCreditsDuration)
-	if !sameSegments(combined, e.CombinedCandidates) || !sameNumbers(HardBoundaries(e.RawCandidates, duration), e.HardBoundaries) || len(e.Adjustments) != len(combined) {
+	if !slices.Equal(combined, e.CombinedCandidates) || !slices.Equal(HardBoundaries(e.RawCandidates, duration), e.HardBoundaries) || len(e.Adjustments) != len(combined) {
 		return ErrInvalidInput
 	}
 	var final []Segment
@@ -169,7 +149,7 @@ func ValidateStoredResult(result Result, duration float64, isMovie bool) error {
 			final = append(final, a.Adjusted)
 		}
 	}
-	if !sameSegments(final, result.Segments) {
+	if !slices.Equal(final, result.Segments) {
 		return ErrInvalidInput
 	}
 	for i := 1; i < len(final); i++ {

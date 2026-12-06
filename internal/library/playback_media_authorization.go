@@ -272,18 +272,6 @@ func (row playbackMediaClockRow) Scan(destinations ...any) error {
 	return row.Row.Scan(append(destinations, row.observedAt, row.isolation)...)
 }
 
-func lockPlaybackMediaAuthority(ctx context.Context, tx pgx.Tx, statement string, arguments ...any) error {
-	var id string
-	err := tx.QueryRow(ctx, statement, arguments...).Scan(&id)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return identity.ErrUnauthorized
-	}
-	if err != nil {
-		return fmt.Errorf("%w: lock playback media authority: %w", ErrUnavailable, err)
-	}
-	return nil
-}
-
 func indexedPlaybackMediaQuery(access libraryAccess, itemID string) (string, []any) {
 	folders := access.folders
 	if folders == nil {

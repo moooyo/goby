@@ -758,11 +758,11 @@ func serveAdminBackupSnapshot(w http.ResponseWriter, r *http.Request, snapshot a
 	ctx, cancel := context.WithCancelCause(r.Context())
 	defer cancel(nil)
 	controller := http.NewResponseController(w)
-	writer := &adminBackupDownloadWriter{ResponseWriter: w, ctx: ctx, controller: controller, maximum: snapshot.Size() + 1<<20}
+	writer := &guardedDownloadWriter{ResponseWriter: w, ctx: ctx, controller: controller, armWindow: 30 * time.Second, maximum: snapshot.Size() + 1<<20, unavailableErr: recovery.ErrUnavailable}
 	if err := writer.arm(); err != nil {
 		return err
 	}
-	reader := &adminBackupDownloadReader{ReadSeeker: snapshot, ctx: ctx}
+	reader := &guardedDownloadReader{ReadSeeker: snapshot, ctx: ctx}
 	callbackDone := make(chan struct{})
 	stopCallback := context.AfterFunc(ctx, func() {
 		defer close(callbackDone)
@@ -836,99 +836,4 @@ func serveAdminBackupSnapshot(w http.ResponseWriter, r *http.Request, snapshot a
 		return err
 	}
 	return controller.Flush()
-}
-
-type adminBackupDownloadWriter struct {
-	http.ResponseWriter
-	ctx              context.Context
-	controller       *http.ResponseController
-	mu               sync.Mutex
-	maximum, written int64
-	status           int
-	err              error
-}
-
-func (w *adminBackupDownloadWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
-
-func (w *adminBackupDownloadWriter) arm() error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if err := w.ctx.Err(); err != nil {
-		return err
-	}
-	deadline := time.Now().Add(30 * time.Second)
-	if bound, ok := w.ctx.Deadline(); ok && bound.Before(deadline) {
-		deadline = bound
-	}
-	if err := w.controller.SetWriteDeadline(deadline); err != nil {
-		return recovery.ErrUnavailable
-	}
-	return nil
-}
-
-func (w *adminBackupDownloadWriter) WriteHeader(status int) {
-	if w.status != 0 {
-		return
-	}
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Pragma", "no-cache")
-	w.status = status
-	w.ResponseWriter.WriteHeader(status)
-}
-
-func (w *adminBackupDownloadWriter) Write(data []byte) (int, error) {
-	if err := w.arm(); err != nil {
-		w.err = err
-		return 0, err
-	}
-	if int64(len(data)) > w.maximum-w.written {
-		w.err = recovery.ErrUnavailable
-		return 0, w.err
-	}
-	if w.status == 0 {
-		w.WriteHeader(http.StatusOK)
-	}
-	n, err := w.ResponseWriter.Write(data)
-	w.written += int64(n)
-	if err == nil && n != len(data) {
-		err = io.ErrShortWrite
-	}
-	if err != nil {
-		w.err = err
-	}
-	return n, err
-}
-
-type adminBackupDownloadReader struct {
-	io.ReadSeeker
-	ctx context.Context
-	err error
-}
-
-func (r *adminBackupDownloadReader) Read(data []byte) (int, error) {
-	if err := r.ctx.Err(); err != nil {
-		r.err = err
-		return 0, err
-	}
-	n, err := r.ReadSeeker.Read(data)
-	if err != nil && !errors.Is(err, io.EOF) {
-		r.err = err
-	}
-	if cause := r.ctx.Err(); cause != nil {
-		r.err = cause
-		return 0, cause
-	}
-	return n, err
-}
-
-func (r *adminBackupDownloadReader) Seek(offset int64, whence int) (int64, error) {
-	if err := r.ctx.Err(); err != nil {
-		r.err = err
-		return 0, err
-	}
-	position, err := r.ReadSeeker.Seek(offset, whence)
-	if err != nil {
-		r.err = err
-	}
-	return position, err
 }

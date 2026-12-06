@@ -37,19 +37,6 @@ func safeURL(raw string) (*url.URL, error) {
 	return parsed, nil
 }
 
-func publicAddress(address netip.Addr) bool {
-	address = address.Unmap()
-	if !address.IsGlobalUnicast() || address.IsPrivate() || address.IsLoopback() || address.IsLinkLocalUnicast() || address.IsMulticast() || address.IsUnspecified() {
-		return false
-	}
-	for _, raw := range []string{"0.0.0.0/8", "100.64.0.0/10", "192.0.0.0/24", "192.0.2.0/24", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "240.0.0.0/4", "2001:db8::/32", "64:ff9b::/96", "64:ff9b:1::/48", "2001::/32", "2002::/16"} {
-		if netip.MustParsePrefix(raw).Contains(address) {
-			return false
-		}
-	}
-	return true
-}
-
 func newProviderHTTPTransport() *http.Transport {
 	dialer := &net.Dialer{KeepAlive: 30 * time.Second}
 	return newProviderHTTPTransportWithNetwork(net.DefaultResolver.LookupNetIP, dialer.DialContext)
@@ -74,7 +61,7 @@ func newProviderHTTPTransportWithNetwork(lookup func(context.Context, string, st
 				return nil, ErrUnavailable
 			}
 			for _, candidate := range addresses {
-				if !publicAddress(candidate) {
+				if !literaldial.IsPublicAddress(candidate) {
 					return nil, ErrUnavailable
 				}
 			}

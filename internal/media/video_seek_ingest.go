@@ -32,19 +32,6 @@ func ProgressiveSeekIngestStream(info Info) *Stream {
 	return selected
 }
 
-// AnalyzeProgressiveSeekIngest reuses the established source, decoder,
-// executable, and retirement checks with a single video track and no audio.
-// A missing result is optional evidence, not proof the media is unplayable.
-func AnalyzeProgressiveSeekIngest(ctx context.Context, executable string, file *os.File, info Info) ([]VideoSeekIndex, error) {
-	stream := ProgressiveSeekIngestStream(info)
-	if stream == nil {
-		return nil, ctx.Err()
-	}
-	info.Streams = []Stream{*stream}
-	info.VideoSeekIndexes = nil
-	return AnalyzeVideoSeekIndexes(WithBackgroundProcess(ctx), executable, file, info)
-}
-
 // AnalyzeProgressiveSeekIngestWithTool reuses a batch-verified executable
 // identity across files while checking stat identity before and after each run.
 func AnalyzeProgressiveSeekIngestWithTool(ctx context.Context, tool *VideoSeekTool, file *os.File, info Info) ([]VideoSeekIndex, error) {

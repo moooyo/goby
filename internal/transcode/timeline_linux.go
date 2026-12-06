@@ -8,10 +8,8 @@ import (
 	"math"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -65,16 +63,12 @@ func readKeyframes(ctx context.Context, ffprobe string, input *os.File, streamIn
 	if err != nil || !before.Mode().IsRegular() {
 		return nil, ErrInvalidInput
 	}
-	beforeStat, ok := before.Sys().(*syscall.Stat_t)
-	if !ok {
+	if _, ok := before.Sys().(*syscall.Stat_t); !ok {
 		return nil, ErrInvalidInput
 	}
-	if ffprobe == "" || strings.ContainsAny(ffprobe, "\x00\r\n") {
-		return nil, ErrStart
-	}
-	executable, err := exec.LookPath(ffprobe)
-	if err != nil || !filepath.IsAbs(executable) {
-		return nil, ErrStart
+	executable, err := resolveExecutable(ffprobe)
+	if err != nil {
+		return nil, err
 	}
 	processCtx, cancel := context.WithTimeout(ctx, timelineProbeTimeout)
 	defer cancel()
@@ -89,40 +83,8 @@ func readKeyframes(ctx context.Context, ffprobe string, input *os.File, streamIn
 	cmd.Stdout = output
 	cmd.Stderr = &stderrTail{}
 	cmd.Env = processEnvironment()
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.WaitDelay = time.Second
-	var groupMu sync.Mutex
-	retired := false
-	cmd.Cancel = func() error {
-		groupMu.Lock()
-		defer groupMu.Unlock()
-		if retired {
-			return os.ErrProcessDone
-		}
-		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); errors.Is(err, syscall.ESRCH) {
-			return os.ErrProcessDone
-		} else {
-			return err
-		}
-	}
 	_, nativeRequired := commanddomain.CommandScopeFromContext(processCtx)
-	var waitErr error
-	runErr := media.RunProcessWithRetirement(processCtx, cmd, func() error {
-		// Retire the group while WNOWAIT still pins the leader's numeric PID.
-		// The runner joins this callback before Wait reaps or joins copiers.
-		waitErr = waitWithoutReaping(cmd.Process.Pid)
-		groupMu.Lock()
-		defer groupMu.Unlock()
-		var signalErr error
-		if !errors.Is(waitErr, syscall.ECHILD) {
-			signalErr = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			if errors.Is(signalErr, syscall.ESRCH) {
-				signalErr = nil
-			}
-		}
-		retired = true
-		return errors.Join(waitErr, signalErr)
-	})
+	runErr, waitErr, _ := runRetiredProcessGroup(processCtx, cmd)
 	if !nativeRequired && cmd.Process == nil && runErr != nil {
 		return nil, errors.Join(ErrStart, runErr)
 	}
@@ -139,12 +101,7 @@ func readKeyframes(ctx context.Context, ffprobe string, input *os.File, streamIn
 	if waitErr != nil || runErr != nil {
 		return nil, errors.Join(ErrTimelineProbe, runErr)
 	}
-	after, err := input.Stat()
-	if err != nil {
-		return nil, ErrInvalidInput
-	}
-	afterStat, ok := after.Sys().(*syscall.Stat_t)
-	if !ok || !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) || beforeStat.Ctim != afterStat.Ctim {
+	if !transcodeSourceUnchanged(input, before) {
 		return nil, ErrInvalidInput
 	}
 	return output.keyframes()

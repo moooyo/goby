@@ -10,10 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
-	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -74,19 +71,16 @@ func measureGeneratedSegmentBounds(ctx context.Context, ffprobe string, initiali
 		before = append(before, info)
 		input.parts = append(input.parts, generatedBoundsInputPart{reader: io.NewSectionReader(file, 0, info.Size()), sum: sha256.New()})
 	}
-	if ffprobe == "" || strings.ContainsAny(ffprobe, "\x00\r\n") {
-		return result, ErrStart
-	}
-	executable, err := exec.LookPath(ffprobe)
-	if err != nil || !filepath.IsAbs(executable) {
-		return result, ErrStart
+	executable, err := resolveExecutable(ffprobe)
+	if err != nil {
+		return result, err
 	}
 	processCtx, cancel := context.WithTimeout(ctx, generatedBoundsProbeTimeout)
 	defer cancel()
 	input.ctx = processCtx
-	budget := &generatedBoundsBudget{cancel: cancel}
+	budget := &probeOutputBudget{limit: maxGeneratedBoundsOutputBytes, cancel: cancel}
 	output := &generatedBoundsOutput{budget: budget, allowCopyAudioTSJitter: allowCopyAudioTSJitter}
-	diagnostics := &generatedBoundsDiagnostics{budget: budget}
+	diagnostics := &probeFailOnStderr{budget: budget, countBytes: true}
 	command := exec.CommandContext(processCtx, executable,
 		"-v", "error", "-threads", "1", "-err_detect", "crccheck+bitstream+buffer+explode",
 		"-max_alloc", strconv.Itoa(media.MaxVideoSeekAllocationBytes), "-max_pixels", strconv.FormatInt(media.MaxVideoSeekPixels, 10),
@@ -96,37 +90,7 @@ func measureGeneratedSegmentBounds(ctx context.Context, ffprobe string, initiali
 		"-of", "json", "-i", "pipe:0")
 	command.Dir, command.Stdin, command.Stdout, command.Stderr = "/", input, output, diagnostics
 	command.Env = processEnvironment()
-	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	command.WaitDelay = time.Second
-	var groupMu sync.Mutex
-	retired := false
-	command.Cancel = func() error {
-		groupMu.Lock()
-		defer groupMu.Unlock()
-		if retired {
-			return os.ErrProcessDone
-		}
-		if err := syscall.Kill(-command.Process.Pid, syscall.SIGKILL); errors.Is(err, syscall.ESRCH) {
-			return os.ErrProcessDone
-		} else {
-			return err
-		}
-	}
-	// Pin the leader PID with WNOWAIT until all inherited pipe holders have
-	// been killed, then reap and join every os/exec copier before inspecting.
-	var waitErr, retirementErr error
-	runErr := media.RunProcessWithRetirement(processCtx, command, func() error {
-		waitErr = waitWithoutReaping(command.Process.Pid)
-		groupMu.Lock()
-		defer groupMu.Unlock()
-		if !errors.Is(waitErr, syscall.ECHILD) {
-			if err := syscall.Kill(-command.Process.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
-				retirementErr = err
-			}
-		}
-		retired = true
-		return errors.Join(waitErr, retirementErr)
-	})
+	runErr, waitErr, retirementErr := runRetiredProcessGroup(processCtx, command)
 	if errors.Is(runErr, media.ErrProcessRetirementUnknown) {
 		return result, errors.Join(ErrTimelineProbe, runErr)
 	}
@@ -208,18 +172,4 @@ func (r *generatedBoundsInput) Read(data []byte) (int, error) {
 	}
 	r.eof = true
 	return 0, io.EOF
-}
-
-// With -v error every diagnostic is a failed evidence pass. Retain no output
-// bytes and immediately cancel the process, avoiding sensitive diagnostics.
-type generatedBoundsDiagnostics struct{ budget *generatedBoundsBudget }
-
-func (w *generatedBoundsDiagnostics) Write(data []byte) (int, error) {
-	if len(data) == 0 {
-		return 0, nil
-	}
-	if err := w.budget.add(len(data)); err != nil {
-		return 0, err
-	}
-	return 0, w.budget.fail(ErrTimelineProbe)
 }

@@ -822,26 +822,6 @@ func (r *Runtime) openTransitionSlot(ctx context.Context, cfg config.Config, slo
 	return pool, lease, binding, nil
 }
 
-// ReturnSwitch is available while the old manager still owns its source
-// resources. All target resources must already be closed. The source manager
-// becomes stale after return and must also be closed and reconstructed.
-func (m *Manager) ReturnSwitch(ctx context.Context) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed || m.fault || m.operator || !m.lease.Protects(m.pool) {
-		return ErrUnavailable
-	}
-	j, err := loadSwitchJournal(ctx, m.runtime)
-	if err != nil {
-		return err
-	}
-	defer m.adoptSwitchJournal(j)
-	if j.data.Transition == nil || j.data.Transition.Before != m.current {
-		return ErrConflict
-	}
-	return j.returnUnaccepted(ctx, m.pool, m.lease)
-}
-
 // ReturnUnaccepted may be called only after all target and source application
 // handles have been joined and closed. It opens and fences the retained source
 // itself. accepting or accepted phases are never eligible, even if their audit
@@ -852,10 +832,10 @@ func (r *Runtime) ReturnUnaccepted(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return j.returnUnaccepted(ctx, nil, nil)
+	return j.returnUnaccepted(ctx)
 }
 
-func (j *switchJournal) returnUnaccepted(ctx context.Context, suppliedPool *pgxpool.Pool, suppliedLease *database.Lease) error {
+func (j *switchJournal) returnUnaccepted(ctx context.Context) error {
 	t, op := j.data.Transition, j.operation()
 	if t == nil || op == nil || !t.CanReturn || t.BeforeRetained == nil || !hexID(t.BeforeImage, 32) ||
 		t.Phase != "activated" && t.Phase != "initializing" && !returningPhase(t.Phase) || op.ActivationAccepted {
@@ -910,23 +890,11 @@ func (j *switchJournal) returnUnaccepted(ctx context.Context, suppliedPool *pgxp
 	if masterSource != t.BeforeMaster {
 		return ErrConflict
 	}
-	pool, lease := suppliedPool, suppliedLease
-	var binding *recoverydb.Store
-	if pool == nil {
-		pool, lease, binding, err = j.runtime.openTransitionSlot(ctx, cfg, t.Before.DatabaseSlot)
-		if err != nil {
-			return err
-		}
-		defer func() { pool.Close(); _ = lease.Close() }()
-	} else {
-		options := cfg.Recovery.WithDefaults()
-		binding, err = recoverydb.New(pool, lease, recoverydb.Config{DeploymentID: t.Before.DeploymentID, Slot: t.Before.DatabaseSlot,
-			Postgres: backuppg.Options{SourceURL: cfg.DatabaseURL, Schema: "public", PGDump: options.PGDumpPath, PGRestore: options.PGRestorePath,
-				Timeout: options.OperationTimeout, MaxDumpBytes: options.Backups.MaxObjectBytes, ProbeVersion: media.CurrentProbeVersion}})
-		if err != nil {
-			return err
-		}
+	pool, lease, binding, err := j.runtime.openTransitionSlot(ctx, cfg, t.Before.DatabaseSlot)
+	if err != nil {
+		return err
 	}
+	defer func() { pool.Close(); _ = lease.Close() }()
 	bound, finish, err := binding.BoundContext(ctx)
 	if err != nil {
 		return err

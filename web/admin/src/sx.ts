@@ -121,9 +121,6 @@ export const sxTheme = {
   typography: typeStyles,
 } as const;
 
-export type SxTheme = typeof sxTheme;
-export type Sx = Record<string, unknown> | readonly Sx[] | ((theme: SxTheme) => Sx) | boolean | null | undefined;
-
 function viewportWidth(): number {
   return typeof window === 'undefined' ? 1440 : window.innerWidth;
 }

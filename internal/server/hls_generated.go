@@ -262,10 +262,6 @@ func hlsPlanArtifact(plan transcode.Plan, name string) bool {
 	return strings.HasPrefix(name, prefix+"segment-") && strings.HasSuffix(name, ext)
 }
 
-func (h *hlsRuntime) generatedPlaylist(ctx context.Context, session *hlsSession, input *os.File, name, resource, token string, start int64, views ...playback.HLSSubtitleView) ([]byte, error) {
-	return h.generatedPlaylistFromProducer(ctx, session, input, name, resource, token, start, "", views...)
-}
-
 func (h *hlsRuntime) generatedPlaylistFromProducer(ctx context.Context, session *hlsSession, input *os.File, name, resource, token string, start int64, producerID string, views ...playback.HLSSubtitleView) ([]byte, error) {
 	view, err := hlsSubtitleRequestView(nil, session)
 	if err != nil {
@@ -433,33 +429,7 @@ func (s *Server) hlsArtifact(audioOnly bool) http.HandlerFunc {
 							s.hlsError(w, r, statErr)
 							return
 						}
-						contentType := "video/mp2t"
-						if strings.HasSuffix(name, ".mp4") || strings.HasSuffix(name, ".m4s") {
-							contentType = "video/mp4"
-						}
-						if strings.HasSuffix(name, ".aac") {
-							contentType = "audio/aac"
-						}
-						if strings.HasSuffix(name, ".mp3") {
-							contentType = "audio/mpeg"
-						}
-						if audioOnly && contentType == "video/mp4" {
-							contentType = "audio/mp4"
-						}
-						w.Header().Set("Content-Type", contentType)
-						w.Header().Set("Cache-Control", "private, no-transform")
-						interrupt := context.AfterFunc(work, func() { _ = handle.Close() })
-						defer interrupt()
-						writer, writerErr := newIdleResponseWriter(w, work, mediaWriteIdle)
-						if writerErr != nil {
-							panic(http.ErrAbortHandler)
-						}
-						defer writer.finish()
-						http.ServeContent(writer, r.WithContext(work), name, info.ModTime(), handle)
-						if work.Err() != nil {
-							panic(http.ErrAbortHandler)
-						}
-						policyDelivered = writer.err == nil && (writer.status == http.StatusOK || writer.status == http.StatusPartialContent)
+						policyDelivered = serveGeneratedHLSArtifact(w, r, work, name, handle, info, audioOnly)
 						return
 					}
 				}
@@ -753,34 +723,38 @@ func (s *Server) hlsArtifact(audioOnly bool) http.HandlerFunc {
 			s.hlsError(w, r, err)
 			return
 		}
-		contentType := "video/mp2t"
-		if strings.HasSuffix(name, ".mp4") || strings.HasSuffix(name, ".m4s") {
-			contentType = "video/mp4"
-		}
-		if strings.HasSuffix(name, ".aac") {
-			contentType = "audio/aac"
-		}
-		if strings.HasSuffix(name, ".mp3") {
-			contentType = "audio/mpeg"
-		}
-		if audioOnly && contentType == "video/mp4" {
-			contentType = "audio/mp4"
-		}
-		w.Header().Set("Content-Type", contentType)
-		w.Header().Set("Cache-Control", "private, no-transform")
-		interrupt := context.AfterFunc(work, func() { _ = handle.Close() })
-		defer interrupt()
-		writer, err := newIdleResponseWriter(w, work, mediaWriteIdle)
-		if err != nil {
-			panic(http.ErrAbortHandler)
-		}
-		defer writer.finish()
-		http.ServeContent(writer, r.WithContext(work), name, info.ModTime(), handle)
-		if work.Err() != nil {
-			panic(http.ErrAbortHandler)
-		}
-		policyDelivered = writer.err == nil && (writer.status == http.StatusOK || writer.status == http.StatusPartialContent)
+		policyDelivered = serveGeneratedHLSArtifact(w, r, work, name, handle, info, audioOnly)
 	}
+}
+
+func serveGeneratedHLSArtifact(w http.ResponseWriter, r *http.Request, work context.Context, name string, handle *transcode.ReadHandle, info os.FileInfo, audioOnly bool) bool {
+	contentType := "video/mp2t"
+	if strings.HasSuffix(name, ".mp4") || strings.HasSuffix(name, ".m4s") {
+		contentType = "video/mp4"
+	}
+	if strings.HasSuffix(name, ".aac") {
+		contentType = "audio/aac"
+	}
+	if strings.HasSuffix(name, ".mp3") {
+		contentType = "audio/mpeg"
+	}
+	if audioOnly && contentType == "video/mp4" {
+		contentType = "audio/mp4"
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "private, no-transform")
+	interrupt := context.AfterFunc(work, func() { _ = handle.Close() })
+	defer interrupt()
+	writer, err := newIdleResponseWriter(w, work, mediaWriteIdle)
+	if err != nil {
+		panic(http.ErrAbortHandler)
+	}
+	defer writer.finish()
+	http.ServeContent(writer, r.WithContext(work), name, info.ModTime(), handle)
+	if work.Err() != nil {
+		panic(http.ErrAbortHandler)
+	}
+	return writer.err == nil && (writer.status == http.StatusOK || writer.status == http.StatusPartialContent)
 }
 
 func writeGeneratedHLSManifest(w http.ResponseWriter, r *http.Request, body []byte) {

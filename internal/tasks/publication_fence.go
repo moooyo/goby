@@ -84,7 +84,7 @@ func (s *Store) executionWork(ctx context.Context, run Run, child Child, token s
 		AnalysisInput: cloneAnalysisSelection(run.AnalysisInput), AnalysisScopeKey: child.AnalysisScopeKey,
 		AnalysisConfigFingerprint: run.AnalysisConfigFingerprint, publicationContexts: []context.Context{ctx}}
 	work.fence = func(tx library.OwnedTx, presented Work) error {
-		if ctx == nil || ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return context.Canceled
 		}
 		if presented.RunID != sealed.ID || presented.ChildID != child.ID || presented.LibraryID != child.LibraryID ||

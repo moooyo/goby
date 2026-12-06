@@ -47,6 +47,14 @@ func apiError(w http.ResponseWriter, r *http.Request, status int, code, message 
 	jsonResponse(w, status, map[string]any{"Error": map[string]string{"Code": code, "Message": message}, "RequestId": requestID})
 }
 
+func apiFieldError(w http.ResponseWriter, r *http.Request, message string, fields map[string]string) {
+	requestID, _ := r.Context().Value(requestIDKey).(string)
+	jsonResponse(w, http.StatusBadRequest, map[string]any{
+		"Error":     map[string]any{"Code": "invalid_input", "Message": message, "Fields": fields},
+		"RequestId": requestID,
+	})
+}
+
 func decodeBody(w http.ResponseWriter, r *http.Request, dst any) bool {
 	return decodeJSONBodyTypes(w, r, dst, false)
 }

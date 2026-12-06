@@ -9,6 +9,8 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+
+	"github.com/moooyo/goby/internal/literaldial"
 )
 
 func TestProviderTransportRejectsNonPublicDestinations(t *testing.T) {
@@ -18,11 +20,11 @@ func TestProviderTransportRejectsNonPublicDestinations(t *testing.T) {
 		}
 	}
 	for _, raw := range []string{"127.0.0.1", "10.0.0.1", "169.254.169.254", "100.64.0.1", "198.18.0.1", "::1", "fc00::1", "::ffff:192.168.0.1", "64:ff9b::a00:1", "2001:db8::1"} {
-		if publicAddress(netip.MustParseAddr(raw)) {
+		if literaldial.IsPublicAddress(netip.MustParseAddr(raw)) {
 			t.Errorf("accepted nonpublic IP %s", raw)
 		}
 	}
-	if !publicAddress(netip.MustParseAddr("1.1.1.1")) {
+	if !literaldial.IsPublicAddress(netip.MustParseAddr("1.1.1.1")) {
 		t.Fatal("rejected public IPv4")
 	}
 }

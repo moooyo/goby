@@ -8,12 +8,24 @@ import (
 // Cancellation is an explicit stop of work already requested before that stop.
 // A later request remains pending, while interruption preserves all unfinished
 // work for a fresh fenced run after restart. Files are never touched here.
-func settleAudioWaveformQueue(tx library.OwnedTx, run Run) error {
-	if run.TaskKey != library.TaskAudioWaveformGenerationKey || run.State.Active() {
+func settleFeatureQueue(tx library.OwnedTx, run Run) error {
+	if run.State.Active() {
+		return nil
+	}
+	var table string
+	var event systemevents.Event
+	switch run.TaskKey {
+	case library.TaskBackgroundPreviewGenerationKey:
+		table, event = "background_preview_queue", systemevents.BackgroundPreviewGenerationRequested
+	case library.TaskAudioWaveformGenerationKey:
+		table, event = "audio_waveform_queue", systemevents.AudioWaveformGenerationRequested
+	case library.TaskSubtitleTimelineGenerationKey:
+		table, event = "subtitle_timeline_queue", systemevents.SubtitleTimelineGenerationRequested
+	default:
 		return nil
 	}
 	if run.State == RunCancelled || run.StopRequestedAt != nil && run.StopReason != "" && run.StopReason != "shutdown" {
-		_, err := tx.Exec(`UPDATE audio_waveform_queue q SET
+		_, err := tx.Exec(`UPDATE `+table+` q SET
    completed_revision=CASE WHEN q.requested_at<=COALESCE(r.stop_requested_at,r.finished_at) THEN q.requested_revision
     ELSE GREATEST(q.completed_revision,q.claimed_revision) END,
    state=CASE WHEN q.requested_at<=COALESCE(r.stop_requested_at,r.finished_at) THEN 'cancelled' ELSE 'pending' END,
@@ -22,12 +34,12 @@ func settleAudioWaveformQueue(tx library.OwnedTx, run Run) error {
    FROM task_runs r WHERE r.id=$1 AND q.requested_revision>q.completed_revision`, run.ID)
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE audio_waveform_queue SET state='pending',error_code='server_interrupted'
+	if _, err := tx.Exec(`UPDATE `+table+` SET state='pending',error_code='server_interrupted'
   WHERE run_id=$1 AND state='running' AND requested_revision>completed_revision`, run.ID); err != nil {
 		return err
 	}
 	if run.State == RunInterrupted {
-		return systemevents.Record(tx.Exec, systemevents.AudioWaveformGenerationRequested)
+		return systemevents.Record(tx.Exec, event)
 	}
 	return nil
 }

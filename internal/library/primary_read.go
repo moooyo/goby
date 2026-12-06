@@ -144,9 +144,6 @@ const (
 	// OriginalMediaReadRootOwnersLimit exports the per-root primary I/O lane
 	// capacity so integration tests can saturate the lane without duplicating it.
 	OriginalMediaReadRootOwnersLimit = originalMediaReadRootOwnersLimit
-	// OriginalMediaRetainedOwnersLimit exports the process-wide retained
-	// original reader capacity shared across HTTP Direct Play and downloads.
-	OriginalMediaRetainedOwnersLimit = originalMediaRetainedOwnersLimit
 )
 
 func newOriginalMediaReadRuntime() (*primaryio.Governor, *primaryio.OwnerRuntime) {

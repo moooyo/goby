@@ -7,6 +7,7 @@ import (
 	"mime"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/moooyo/goby/internal/diagnostics"
@@ -93,8 +94,8 @@ func serveDiagnosticSnapshot(w http.ResponseWriter, r *http.Request, snapshot di
 		_ = snapshot.Close()
 		return diagnostics.ErrUnavailable
 	}
-	writer := &diagnosticDownloadWriter{ResponseWriter: w, ctx: ctx, maximum: diagnostics.MaxReadBytes + 1<<20}
-	reader := &diagnosticDownloadReader{ReadSeeker: snapshot, ctx: ctx}
+	writer := &guardedDownloadWriter{ResponseWriter: w, ctx: ctx, maximum: diagnostics.MaxReadBytes + 1<<20, unavailableErr: diagnostics.ErrUnavailable}
+	reader := &guardedDownloadReader{ReadSeeker: snapshot, ctx: ctx}
 	callbackDone := make(chan struct{})
 	stopCallback := context.AfterFunc(ctx, func() {
 		defer close(callbackDone)
@@ -162,44 +163,65 @@ func serveDiagnosticSnapshot(w http.ResponseWriter, r *http.Request, snapshot di
 	}
 	// Flush headers and the final buffered bytes while the authorization watcher
 	// and write deadline still belong to this handler, not after it returns.
-	if err := controller.Flush(); err != nil {
-		return err
-	}
-	return nil
+	return controller.Flush()
 }
 
 // These wrappers intentionally omit ReaderFrom and WriterTo so every transfer
 // crosses the cancellation and length checks even when io.Copy optimizes I/O.
-type diagnosticDownloadWriter struct {
+type guardedDownloadWriter struct {
 	http.ResponseWriter
-	ctx     context.Context
-	maximum int64
-	written int64
-	status  int
-	err     error
+	ctx              context.Context
+	controller       *http.ResponseController
+	armWindow        time.Duration
+	mu               sync.Mutex
+	maximum, written int64
+	unavailableErr   error
+	status           int
+	err              error
 }
 
-func (w *diagnosticDownloadWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (w *guardedDownloadWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
-func (w *diagnosticDownloadWriter) WriteHeader(status int) {
+func (w *guardedDownloadWriter) arm() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := w.ctx.Err(); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(w.armWindow)
+	if bound, ok := w.ctx.Deadline(); ok && bound.Before(deadline) {
+		deadline = bound
+	}
+	if err := w.controller.SetWriteDeadline(deadline); err != nil {
+		return w.unavailableErr
+	}
+	return nil
+}
+
+func (w *guardedDownloadWriter) WriteHeader(status int) {
 	if w.status != 0 {
 		return
 	}
 	// ServeContent removes cache headers on errors such as an invalid range.
-	// Diagnostic responses remain private on those paths as well.
+	// Protected download responses remain private on those paths as well.
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Pragma", "no-cache")
 	w.status = status
 	w.ResponseWriter.WriteHeader(status)
 }
 
-func (w *diagnosticDownloadWriter) Write(data []byte) (int, error) {
-	if err := w.ctx.Err(); err != nil {
+func (w *guardedDownloadWriter) Write(data []byte) (int, error) {
+	if w.controller != nil && w.armWindow > 0 {
+		if err := w.arm(); err != nil {
+			w.err = err
+			return 0, err
+		}
+	} else if err := w.ctx.Err(); err != nil {
 		w.err = err
 		return 0, err
 	}
 	if int64(len(data)) > w.maximum-w.written {
-		w.err = diagnostics.ErrUnavailable
+		w.err = w.unavailableErr
 		return 0, w.err
 	}
 	if w.status == 0 {
@@ -216,13 +238,13 @@ func (w *diagnosticDownloadWriter) Write(data []byte) (int, error) {
 	return n, err
 }
 
-type diagnosticDownloadReader struct {
+type guardedDownloadReader struct {
 	io.ReadSeeker
 	ctx context.Context
 	err error
 }
 
-func (r *diagnosticDownloadReader) Read(data []byte) (int, error) {
+func (r *guardedDownloadReader) Read(data []byte) (int, error) {
 	if err := r.ctx.Err(); err != nil {
 		r.err = err
 		return 0, err
@@ -231,10 +253,14 @@ func (r *diagnosticDownloadReader) Read(data []byte) (int, error) {
 	if err != nil && !errors.Is(err, io.EOF) {
 		r.err = err
 	}
+	if cause := r.ctx.Err(); cause != nil {
+		r.err = cause
+		return 0, cause
+	}
 	return n, err
 }
 
-func (r *diagnosticDownloadReader) Seek(offset int64, whence int) (int64, error) {
+func (r *guardedDownloadReader) Seek(offset int64, whence int) (int64, error) {
 	if err := r.ctx.Err(); err != nil {
 		r.err = err
 		return 0, err

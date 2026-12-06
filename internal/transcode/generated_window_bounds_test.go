@@ -22,7 +22,7 @@ func generatedBoundsDocument(packets, streams string) string {
 
 func generatedBoundsParse(t *testing.T, document string, video bool, chunk int) (GeneratedSegmentBounds, error) {
 	t.Helper()
-	budget := &generatedBoundsBudget{cancel: func() {}}
+	budget := &probeOutputBudget{limit: maxGeneratedBoundsOutputBytes, cancel: func() {}}
 	output := &generatedBoundsOutput{budget: budget}
 	for offset := 0; offset < len(document); {
 		end := min(offset+chunk, len(document))
@@ -221,7 +221,7 @@ func TestGeneratedSegmentBoundsEnforcesFixedRecordAndPacketBudgets(t *testing.T)
 	if _, err := generatedBoundsParse(t, oversized, true, 23); !errors.Is(err, ErrTimelineLimit) {
 		t.Fatalf("record budget: %v", err)
 	}
-	budget := &generatedBoundsBudget{cancel: func() {}}
+	budget := &probeOutputBudget{limit: maxGeneratedBoundsOutputBytes, cancel: func() {}}
 	output := &generatedBoundsOutput{budget: budget, section: "packets", packets: maxGeneratedBoundsPackets}
 	if err := output.consumeRecord([]byte(generatedBoundsPacketJSON(0, 0, 0, 2, "K__"))); !errors.Is(err, ErrTimelineLimit) {
 		t.Fatalf("packet budget: %v", err)
@@ -248,7 +248,7 @@ func TestGeneratedSegmentBoundsCapsUnmergedBFrameIntervals(t *testing.T) {
 
 func TestGeneratedBoundsBudgetCancellationIsShared(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	budget := &generatedBoundsBudget{cancel: cancel, bytes: maxGeneratedBoundsOutputBytes}
+	budget := &probeOutputBudget{limit: maxGeneratedBoundsOutputBytes, cancel: cancel, bytes: maxGeneratedBoundsOutputBytes}
 	if err := budget.add(1); !errors.Is(err, ErrTimelineLimit) || ctx.Err() != context.Canceled {
 		t.Fatalf("shared cancellation = %v, %v", err, ctx.Err())
 	}

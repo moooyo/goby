@@ -511,13 +511,6 @@ func (s *Store) cleanupPlaybackIfNeeded(ctx context.Context, owner PlaybackOwner
 }
 
 const (
-	createPlaybackSessionCountSQL = `SELECT count(*) FILTER (WHERE auth_session_id = $2),
-		count(*) FILTER (WHERE user_id = NULLIF($1, ''))
-		FROM play_sessions WHERE (user_id = NULLIF($1, '') OR auth_session_id = $2)
-		AND state IN ('Prepared','Playing','Paused') AND expires_at > clock_timestamp()`
-	createPlaybackSessionInsertSQL = `INSERT INTO play_sessions
-		(id, user_id, auth_session_id, device_id, item_id, media_source_id, state, position_ticks, duration_ticks, expires_at, client_correlated, application_client_id)
-		VALUES ($1,NULLIF($2,''),$3,$4,$5,$6,'Prepared',$7,$8,clock_timestamp() + interval '30 minutes',$9,NULLIF($10,'')) RETURNING ` + playSessionColumns
 	lockPlaybackCapacitySQL = `SELECT pg_advisory_xact_lock(hashtextextended(
 		current_schema() || chr(31) || 'goby.playback.capacity' || chr(31) || $1, 0))`
 	refreshPreparedPlaySessionSQL = `UPDATE play_sessions SET updated_at = clock_timestamp(),

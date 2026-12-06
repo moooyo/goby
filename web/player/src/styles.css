@@ -240,17 +240,6 @@ body:has(.catalog-page--series) .top-scrim { opacity: 0; }
 .watched-mark { position: absolute; right: 9px; top: 9px; width: 24px; height: 24px; background: rgba(10,10,11,.72); border-radius: 50%; display: grid; place-items: center; }
 .image-placeholder { display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 12px; background: linear-gradient(145deg,#25262a,#111215); color: rgba(243,242,240,.45); text-align: center; overflow: hidden; padding: 8px; }
 .image-placeholder span { font-size: 13px; font-family: var(--serif); max-width: 90%; overflow: hidden; text-overflow: ellipsis; }
-.setting-menu { position: relative; }
-.setting-trigger { padding: 8px 14px; text-align: left; border: 0; border-radius: 14px; background: transparent; }
-.setting-trigger:hover,.setting-trigger[aria-expanded="true"] { background: rgba(255,255,255,.08); }
-.setting-trigger > span { display: block; font-size: 12px; font-weight: 600; letter-spacing: .16em; color: var(--ink-55); margin-bottom: 5px; }
-.setting-trigger strong { display: flex; align-items: center; gap: 8px; font-size: 15px; }
-.menu-popover { position: absolute; left: 0; bottom: calc(100% + 8px); width: 300px; max-width: calc(100vw - 32px); max-height: min(420px,65dvh); overflow: auto; background: rgba(26,26,29,.97); border: 1px solid rgba(255,255,255,.1); border-radius: 18px; padding: 7px; box-shadow: 0 24px 60px rgba(0,0,0,.55); z-index: 50; }
-.menu-popover button { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 11px 12px; width: 100%; border: 0; background: none; border-radius: 11px; font-size: 14px; text-align: left; }
-.menu-popover { overscroll-behavior-y: contain; }
-.menu-popover button:hover { background: rgba(255,255,255,.08); }
-.menu-popover button svg { color: var(--accent); }
-.menu-popover small { display: block; margin-top: 4px; font-size: 11px; color: var(--ink-55); }
 .toast { position: fixed; z-index: 100; bottom: 28px; left: 50%; transform: translateX(-50%); width: max-content; max-width: min(540px,calc(100vw - 32px)); padding: 13px 22px; background: rgba(26,26,29,.96); border: 1px solid rgba(255,255,255,.13); border-radius: 999px; box-shadow: 0 12px 40px #0006; backdrop-filter: blur(20px); font-size: 14px; line-height: 1.7; text-align: center; }
 .external-launch-notice { position: fixed; z-index: 60; right: var(--gutter); bottom: calc(92px + env(safe-area-inset-bottom)); width: min(360px,calc(100vw - 32px)); padding: 18px; border: 1px solid rgba(255,255,255,.1); border-radius: 18px; background: rgba(26,26,29,.97); box-shadow: 0 24px 60px #0008; }
 .external-launch-notice p { margin: 0 24px 14px 0; font-size: 14px; }

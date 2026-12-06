@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -102,16 +101,13 @@ func MeasureHLSMuxClock(ctx context.Context, ffprobe string, initialization, seg
 		before = append(before, info)
 		readers = append(readers, io.NewSectionReader(file, 0, info.Size()))
 	}
-	if ffprobe == "" || strings.ContainsAny(ffprobe, "\x00\r\n") {
-		return 0, ErrStart
-	}
-	executable, err := exec.LookPath(ffprobe)
-	if err != nil || !filepath.IsAbs(executable) {
-		return 0, ErrStart
+	executable, err := resolveExecutable(ffprobe)
+	if err != nil {
+		return 0, err
 	}
 	processCtx, cancel := context.WithTimeout(ctx, hlsMuxClockTimeout)
 	defer cancel()
-	budget := &hlsMuxClockBudget{cancel: cancel}
+	budget := &probeOutputBudget{limit: maxHLSMuxClockOutputBytes, cancel: cancel}
 	output := &hlsMuxClockWriter{budget: budget, inspect: true, video: video}
 	diagnostics := &hlsMuxClockWriter{budget: budget}
 	stream := "a:0"
@@ -177,54 +173,10 @@ func MeasureHLSMuxClock(ctx context.Context, ffprobe string, initialization, seg
 	return output.firstPTS, nil
 }
 
-// hlsMuxClockBudget bounds combined stdout and stderr, whose copy goroutines
-// run independently. Only the first failure is retained, without diagnostics.
-type hlsMuxClockBudget struct {
-	mu     sync.Mutex
-	bytes  int
-	err    error
-	cancel context.CancelFunc
-}
-
-func (b *hlsMuxClockBudget) add(length int) error {
-	b.mu.Lock()
-	if b.err != nil {
-		err := b.err
-		b.mu.Unlock()
-		return err
-	}
-	if length > maxHLSMuxClockOutputBytes-b.bytes {
-		b.err = ErrTimelineLimit
-		b.mu.Unlock()
-		b.cancel()
-		return ErrTimelineLimit
-	}
-	b.bytes += length
-	b.mu.Unlock()
-	return nil
-}
-
-func (b *hlsMuxClockBudget) fail(err error) error {
-	b.mu.Lock()
-	if b.err == nil {
-		b.err = err
-	}
-	err = b.err
-	b.mu.Unlock()
-	b.cancel()
-	return err
-}
-
-func (b *hlsMuxClockBudget) failure() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.err
-}
-
 // hlsMuxClockWriter retains one bounded line and the first packet timestamp.
 // Later packet data is discarded, but every byte and line remains bounded.
 type hlsMuxClockWriter struct {
-	budget         *hlsMuxClockBudget
+	budget         *probeOutputBudget
 	inspect, video bool
 	line           [maxHLSMuxClockLineBytes]byte
 	length         int

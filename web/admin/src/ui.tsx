@@ -31,11 +31,11 @@ export interface TextFieldProps extends UIProps {
 }
 export interface ChipProps extends UIProps { color?: 'default' | 'primary' | 'secondary' | 'success' | 'warning' | 'error' | 'info'; }
 
-const ignored = new Set(['sx', 'component', 'variant', 'color', 'size', 'align', 'alignItems', 'justifyContent', 'direction', 'spacing', 'divider', 'useFlexGap', 'elevation', 'square', 'fullWidth', 'maxWidth', 'fullScreen', 'disableElevation', 'disableRipple', 'disableFocusRipple', 'edge', 'startIcon', 'endIcon', 'slotProps', 'slots', 'InputProps', 'inputProps', 'InputLabelProps', 'FormHelperTextProps', 'margin', 'noWrap', 'gutterBottom', 'paragraph', 'fontSize', 'label', 'helperText', 'error', 'select', 'multiline', 'minRows', 'maxRows', 'inputRef', 'loading', 'valueLabelDisplay', 'exclusive', 'selectionFollowsFocus', 'scrollButtons', 'allowScrollButtonsMobile', 'icon', 'iconPosition', 'disableGutters', 'disablePadding', 'dense', 'inset', 'secondaryAction', 'primary', 'secondary', 'secondaryTypographyProps', 'primaryTypographyProps', 'keepMounted', 'TransitionProps', 'TransitionComponent', 'PaperProps', 'BackdropProps', 'disableEscapeKeyDown', 'disableEnforceFocus', 'disableRestoreFocus', 'hideBackdrop', 'container', 'anchorEl', 'anchorOrigin', 'transformOrigin', 'anchorReference', 'anchorPosition', 'MenuProps', 'displayEmpty', 'renderValue', 'labelId', 'native', 'onDelete', 'deleteIcon', 'autoHideDuration', 'resumeHideDuration', 'action', 'severity', 'iconMapping', 'in', 'timeout', 'unmountOnExit', 'mountOnEnter', 'orientation', 'expanded', 'defaultExpanded', 'expandIcon', 'disableSticky', 'stickyHeader', 'rowsPerPageOptions', 'labelRowsPerPage', 'labelDisplayedRows', 'getItemAriaLabel', 'onPageChange', 'onRowsPerPageChange', 'showFirstButton', 'showLastButton', 'count', 'page', 'rowsPerPage', 'SelectProps', 'ActionsComponent', 'ToolbarProps', 'TabIndicatorProps', 'TabScrollButtonProps', 'visibleScrollbar', 'wrapped', 'focusVisibleClassName', 'touchRippleRef', 'centerRipple', 'titleAccess', 'htmlColor']);
+const ignored = new Set(['sx', 'component', 'variant', 'color', 'size', 'align', 'alignItems', 'justifyContent', 'direction', 'spacing', 'divider', 'useFlexGap', 'elevation', 'square', 'fullWidth', 'maxWidth', 'fullScreen', 'disableElevation', 'disableRipple', 'disableFocusRipple', 'edge', 'startIcon', 'endIcon', 'slotProps', 'slots', 'InputProps', 'inputProps', 'InputLabelProps', 'FormHelperTextProps', 'margin', 'noWrap', 'gutterBottom', 'paragraph', 'fontSize', 'label', 'helperText', 'error', 'select', 'multiline', 'minRows', 'maxRows', 'inputRef', 'loading', 'valueLabelDisplay', 'exclusive', 'selectionFollowsFocus', 'scrollButtons', 'allowScrollButtonsMobile', 'icon', 'iconPosition', 'disableGutters', 'disablePadding', 'dense', 'inset', 'secondaryAction', 'primary', 'secondary', 'secondaryTypographyProps', 'primaryTypographyProps', 'keepMounted', 'TransitionProps', 'TransitionComponent', 'PaperProps', 'BackdropProps', 'disableEscapeKeyDown', 'disableEnforceFocus', 'disableRestoreFocus', 'hideBackdrop', 'container', 'anchorEl', 'anchorOrigin', 'transformOrigin', 'anchorReference', 'anchorPosition', 'MenuProps', 'displayEmpty', 'renderValue', 'labelId', 'native', 'onDelete', 'deleteIcon', 'autoHideDuration', 'resumeHideDuration', 'action', 'severity', 'iconMapping', 'in', 'timeout', 'unmountOnExit', 'mountOnEnter', 'orientation', 'expanded', 'defaultExpanded', 'expandIcon', 'disableSticky', 'stickyHeader', 'rowsPerPageOptions', 'labelRowsPerPage', 'labelDisplayedRows', 'getItemAriaLabel', 'onPageChange', 'onRowsPerPageChange', 'showFirstButton', 'showLastButton', 'count', 'page', 'rowsPerPage', 'SelectProps', 'ActionsComponent', 'ToolbarProps', 'TabIndicatorProps', 'TabScrollButtonProps', 'visibleScrollbar', 'wrapped', 'focusVisibleClassName', 'touchRippleRef', 'centerRipple', 'titleAccess', 'htmlColor', 'children', 'control', 'labelPlacement', 'selected', 'hover', 'input', 'indeterminate', 'describeChild', 'placement', 'arrow', 'enterDelay', 'leaveDelay']);
 function nativeProps(props: UIProps): Record<string, any> {
   const result: Record<string, any> = {};
   for (const [key, value] of Object.entries(props)) {
-    if (!ignored.has(key) && !['control', 'labelPlacement', 'selected', 'hover', 'input', 'indeterminate', 'describeChild', 'placement', 'arrow', 'enterDelay', 'leaveDelay'].includes(key) && key !== 'children' && value !== undefined) result[key] = value;
+    if (!ignored.has(key) && value !== undefined) result[key] = value;
   }
   return result;
 }
@@ -129,14 +129,6 @@ export function Paper(props: UIProps) {
   const { attributes, content } = usePresentation(props, cx('goby-paper MuiPaper-root', props.variant === 'outlined' && 'goby-paper-outlined', props.square && 'goby-square'));
   return createElement(props.component ?? 'div', { ...attributes, ref: props.ref }, content);
 }
-export function ButtonBase(props: UIProps) {
-  const { attributes, content } = usePresentation(props, 'goby-button-base MuiButtonBase-root');
-  const component = props.component ?? (props.href ? 'a' : 'button');
-  if (component === 'button') attributes.type ??= 'button';
-  if (component === 'label') labelButtonProps(props, attributes);
-  if (props.disabled && component === 'a') { attributes['aria-disabled'] = true; attributes.tabIndex = -1; attributes.onClick = (event: React.MouseEvent) => event.preventDefault(); }
-  return createElement(component, { ...attributes, ref: props.ref }, content);
-}
 export function Button(props: UIProps) {
   const { attributes, content } = usePresentation(props, cx('goby-button MuiButton-root', `goby-button-${props.variant ?? 'text'}`, `goby-tone-${props.color ?? 'primary'}`, props.size === 'small' && 'goby-small', props.fullWidth && 'goby-full-width'));
   const component = props.component ?? (props.href ? 'a' : 'button');
@@ -157,10 +149,6 @@ export function Chip(props: ChipProps) {
   const { attributes, content, t, language, preserveContent } = usePresentation(props, cx('goby-chip MuiChip-root', `goby-tone-${props.color ?? 'default'}`, props.size === 'small' && 'goby-small', props.variant === 'outlined' && 'goby-chip-outlined'));
   const label = props.label === undefined ? content : preserveContent ? props.label : translateNode(props.label, language);
   return <span {...attributes}>{props.icon && <span className="goby-chip-icon" aria-hidden="true">{props.icon}</span>}<span className="MuiChip-label">{label}</span>{props.onDelete && <button className="goby-chip-delete" type="button" disabled={props.disabled} aria-label={t(`Remove ${plainText(props.label)}`)} onClick={props.onDelete}>{props.deleteIcon ?? '×'}</button>}</span>;
-}
-export function Avatar(props: UIProps) {
-  const { attributes, content, t, preserveContent } = usePresentation(props, 'goby-avatar MuiAvatar-root');
-  return <span {...attributes}>{props.src ? <img src={props.src} alt={preserveContent ? props.alt ?? '' : t(props.alt ?? '')} /> : content}</span>;
 }
 export function InputAdornment(props: UIProps) {
   const { attributes, content } = usePresentation(props, cx('goby-input-adornment MuiInputAdornment-root', props.position === 'end' && 'goby-adornment-end'));
@@ -217,11 +205,6 @@ export function FormLabel(props: UIProps) {
   const { attributes, content } = usePresentation(props, 'goby-field-label MuiFormLabel-root');
   return createElement(props.component ?? 'div', attributes, content);
 }
-export function InputLabel(props: UIProps) {
-  const { attributes, content } = usePresentation(props, 'goby-field-label MuiInputLabel-root');
-  return <label {...attributes}>{content}</label>;
-}
-export function OutlinedInput(props: UIProps) { return <TextField {...props} />; }
 export function FormControlLabel(props: UIProps) {
   const { attributes, language, preserveContent } = usePresentation(props, cx('goby-control-label MuiFormControlLabel-root', props.disabled && 'Mui-disabled'));
   const control = isValidElement<UIProps>(props.control) ? cloneElement(props.control, { disabled: props.control.props.disabled ?? props.disabled }) : props.control;
@@ -492,11 +475,6 @@ export function ListItemText(props: UIProps) {
 export function Link(props: UIProps) {
   const { attributes, content } = usePresentation(props, 'goby-link MuiLink-root');
   return createElement(props.component ?? 'a', attributes, content);
-}
-export function Breadcrumbs(props: UIProps) {
-  const { attributes, content } = usePresentation(props, 'goby-breadcrumbs MuiBreadcrumbs-root');
-  delete attributes.separator;
-  return <nav {...attributes}><ol>{Children.toArray(content).map((child, i) => <li key={i}>{i > 0 && <span className="goby-breadcrumb-separator" aria-hidden="true">{props.separator ?? '›'}</span>}{child}</li>)}</ol></nav>;
 }
 
 interface SelectProps<T> extends UIProps { value?: T; onChange?: (event: { target: { value: T | string } }) => void; renderValue?: (value: T) => ReactNode; }

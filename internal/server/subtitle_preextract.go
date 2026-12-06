@@ -71,7 +71,7 @@ func newSubtitlePreextractor(s *Server) *subtitlePreextractor {
 }
 
 func newSubtitlePreextractorWithOptions(s *Server, opts subtitlePreextractorOptions) *subtitlePreextractor {
-	if s == nil || s.subtitleExtractions == nil || s.subtitleExtractions.disk == nil {
+	if s.subtitleExtractions == nil || s.subtitleExtractions.disk == nil {
 		return nil
 	}
 	if opts.idleCooldown <= 0 {
@@ -232,10 +232,7 @@ func (p *subtitlePreextractor) isSystemIdle(ctx context.Context) bool {
 	checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	busy, err := s.library.HasActiveForegroundMediaWork(checkCtx)
-	if err != nil || busy {
-		return false
-	}
-	return true
+	return err == nil && !busy
 }
 
 func (p *subtitlePreextractor) run() {

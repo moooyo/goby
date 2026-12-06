@@ -7,7 +7,6 @@ import (
 )
 
 const TaskBackgroundPreviewGenerationKey = "media.background_preview_generation"
-const BackgroundPreviewRuleVersion = 1
 const backgroundTicksPerSecond int64 = 10000000
 
 var ErrBackgroundPreviewConflict = errors.New("background preview revision conflict")

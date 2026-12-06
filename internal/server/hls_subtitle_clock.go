@@ -160,11 +160,3 @@ func (s *Server) serveGeneratedHLSSubtitle(w http.ResponseWriter, r *http.Reques
 type hlsClockJobs interface {
 	HLSClock(context.Context, transcode.Scope, string, int) (transcode.HLSMuxClock, error)
 }
-
-// subtitleClock measures the container's translation of the producer's source
-// clock. Pairing the very same first reference packet before and after muxing
-// avoids guesses about decoder reorder delay, AAC priming, and MP4 timescales.
-func (h *hlsRuntime) subtitleClock(ctx context.Context, session *hlsSession, input *os.File, producerIDs ...string) (int64, error) {
-	evidence, err := h.producerSubtitleClock(ctx, session, input, producerIDs...)
-	return evidence.delta, err
-}

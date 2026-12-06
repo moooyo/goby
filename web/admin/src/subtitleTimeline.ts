@@ -1,4 +1,3 @@
-export const subtitleTimelineTaskKey = 'media.subtitle_timeline_generation';
 export const subtitleTimelineStates = ['missing', 'pending', 'running', 'ready', 'failed', 'cancelled'] as const;
 export type SubtitleTimelineState = typeof subtitleTimelineStates[number];
 export const subtitleTimelineStateLabels: Record<SubtitleTimelineState, string> = { missing: '尚未生成', pending: '等待生成', running: '正在生成', ready: '任务完成', failed: '生成失败', cancelled: '已取消' };

@@ -35,7 +35,7 @@ func (s *Store) QueueBackgroundPreviews(ctx context.Context, actor identity.Prin
 		fingerprint = hex.EncodeToString(hash[:])
 	}
 	var result BackgroundPreviewQueueResult
-	err = s.withBackgroundAdministrator(ctx, actor, func(tx OwnedTx) error {
+	err = s.withNativeAdministratorTx(ctx, actor, func(tx OwnedTx) error {
 		// WithOwnedTx holds the catalog's unique owner-session mutex for this whole
 		// transaction, serializing receipt admission across administrators. The
 		// shared settings lock fixes lock ordering; it is not the receipt mutex.
@@ -116,27 +116,6 @@ func (s *Store) QueueBackgroundPreviews(ctx context.Context, actor identity.Prin
 	return result, err
 }
 
-func withBackgroundFence(ctx context.Context, s *Store, fence AnalysisFence, callback func(OwnedTx) error) error {
-	if fence == nil || callback == nil {
-		return ErrInvalidInput
-	}
-	if err := analysisContext(ctx); err != nil {
-		return err
-	}
-	return s.WithOwnedTx(ctx, func(tx OwnedTx) error {
-		if err := fence(tx); err != nil {
-			return err
-		}
-		if err := callback(tx); err != nil {
-			return err
-		}
-		if err := fence(tx); err != nil {
-			return err
-		}
-		return analysisContext(ctx)
-	})
-}
-
 // PrepareAutomaticBackgroundPreviews only inserts absent records. Neither
 // scans nor configuration/source changes reset a completed or failed artifact.
 func (s *Store) PrepareAutomaticBackgroundPreviews(ctx context.Context, fence AnalysisFence, libraryID string) error {
@@ -151,7 +130,7 @@ func (s *Store) PrepareAutomaticBackgroundPreviews(ctx context.Context, fence An
 // dedicated event remains unconsumed while this run is active and schedules a
 // fresh child snapshot after completion, without creating a private goroutine.
 func (s *Store) RequestBackgroundPreviewContinuation(ctx context.Context, fence AnalysisFence, libraryID string) error {
-	return withBackgroundFence(ctx, s, fence, func(tx OwnedTx) error {
+	return s.withAnalysisFence(ctx, fence, func(tx OwnedTx) error {
 		var pending bool
 		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM background_preview_queue q JOIN items i ON i.id=q.item_id
    JOIN libraries l ON l.id=i.library_id WHERE i.library_id=$1 AND q.requested_revision>q.completed_revision
@@ -169,7 +148,7 @@ func (s *Store) RequestBackgroundPreviewContinuation(ctx context.Context, fence 
 // must then drain its accepted queue instead of yielding to an absent trigger.
 func (s *Store) BackgroundPreviewBatchCanYield(ctx context.Context, fence AnalysisFence) (bool, error) {
 	var allowed bool
-	err := withBackgroundFence(ctx, s, fence, func(tx OwnedTx) error {
+	err := s.withAnalysisFence(ctx, fence, func(tx OwnedTx) error {
 		return tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM task_definitions d JOIN task_triggers t ON t.task_id=d.id
    WHERE d.key=$1 AND d.enabled AND t.retired_at IS NULL AND t.calculation_error=''
     AND t.kind='system_event' AND t.system_event=$2)`, TaskBackgroundPreviewGenerationKey, string(systemevents.BackgroundPreviewGenerationRequested)).Scan(&allowed)
@@ -182,7 +161,7 @@ func (s *Store) ClaimBackgroundPreview(ctx context.Context, fence AnalysisFence,
 		return nil, ErrInvalidInput
 	}
 	var job *BackgroundPreviewJob
-	err := withBackgroundFence(ctx, s, fence, func(tx OwnedTx) error {
+	err := s.withAnalysisFence(ctx, fence, func(tx OwnedTx) error {
 		value := BackgroundPreviewJob{LibraryID: libraryID, RunID: runID, ChildID: childID}
 		err := tx.QueryRow(`SELECT q.item_id,q.requested_revision,q.operation_id,q.force,i.name,settings.manual_start_ticks,q.actor_user_id,q.actor_session_id
    FROM background_preview_queue q JOIN items i ON i.id=q.item_id JOIN libraries l ON l.id=i.library_id
@@ -198,7 +177,7 @@ func (s *Store) ClaimBackgroundPreview(ctx context.Context, fence AnalysisFence,
 		if err != nil {
 			return err
 		}
-		if err := checkBackgroundPreviewActor(ctx, tx, value, true); err != nil {
+		if err := checkSidecarQueueActor(ctx, tx, value.ActorUserID, value.ActorSessionID, false, true); err != nil {
 			if !errors.Is(err, ErrForbidden) {
 				return err
 			}
@@ -259,19 +238,10 @@ func (s *Store) ClaimBackgroundPreview(ctx context.Context, fence AnalysisFence,
 	return job, err
 }
 
-func checkBackgroundPreviewActor(ctx context.Context, tx OwnedTx, job BackgroundPreviewJob, lock bool) error {
-	if job.ActorUserID == "" && job.ActorSessionID == "" {
-		return nil
-	}
-	actor := identity.Principal{Kind: "admin", SessionID: job.ActorSessionID, User: identity.User{ID: job.ActorUserID}}
-	administrator := catalogAdministrator{actor: actor, audience: identity.AdministratorNative}
-	return administrator.check(ctx, catalogAuthorizationTx{tx: tx}, lock)
-}
-
 func validateBackgroundPreviewJob(tx OwnedTx, job BackgroundPreviewJob) (AnalysisSource, error) {
 	var revision, claimed int64
 	var state, runID, childID, sourceRevision, operationID, actorUserID, actorSessionID string
-	if err := checkBackgroundPreviewActor(context.Background(), tx, job, true); err != nil {
+	if err := checkSidecarQueueActor(context.Background(), tx, job.ActorUserID, job.ActorSessionID, false, true); err != nil {
 		return AnalysisSource{}, err
 	}
 	if err := tx.QueryRow(`SELECT requested_revision,claimed_revision,state,run_id,child_id,source_revision,operation_id,actor_user_id,actor_session_id FROM background_preview_queue
@@ -288,7 +258,7 @@ func validateBackgroundPreviewJob(tx OwnedTx, job BackgroundPreviewJob) (Analysi
 	if source.LibraryID != job.LibraryID || source.SourceRevision != job.SourceRevision || source.MediaSourceID != job.MediaSourceID {
 		return AnalysisSource{}, ErrAnalysisSourceChanged
 	}
-	if err := checkBackgroundPreviewActor(context.Background(), tx, job, false); err != nil {
+	if err := checkSidecarQueueActor(context.Background(), tx, job.ActorUserID, job.ActorSessionID, false, false); err != nil {
 		return AnalysisSource{}, err
 	}
 	return source, nil
@@ -296,7 +266,7 @@ func validateBackgroundPreviewJob(tx OwnedTx, job BackgroundPreviewJob) (Analysi
 
 func (s *Store) ValidateBackgroundPreviewJob(ctx context.Context, fence AnalysisFence, job BackgroundPreviewJob) (AnalysisSource, error) {
 	var result AnalysisSource
-	err := withBackgroundFence(ctx, s, fence, func(tx OwnedTx) error { var err error; result, err = validateBackgroundPreviewJob(tx, job); return err })
+	err := s.withAnalysisFence(ctx, fence, func(tx OwnedTx) error { var err error; result, err = validateBackgroundPreviewJob(tx, job); return err })
 	return result, err
 }
 
@@ -307,14 +277,14 @@ func (s *Store) WithBackgroundPreviewPublication(ctx context.Context, fence Anal
 	if publish == nil {
 		return ErrInvalidInput
 	}
-	return withBackgroundFence(ctx, s, fence, func(tx OwnedTx) error {
+	return s.withAnalysisFence(ctx, fence, func(tx OwnedTx) error {
 		if _, err := validateBackgroundPreviewJob(tx, job); err != nil {
 			return err
 		}
 		if err := publish(); err != nil {
 			return err
 		}
-		return checkBackgroundPreviewActor(ctx, tx, job, false)
+		return checkSidecarQueueActor(ctx, tx, job.ActorUserID, job.ActorSessionID, false, false)
 	})
 }
 
@@ -322,7 +292,7 @@ func (s *Store) CompleteBackgroundPreview(ctx context.Context, fence AnalysisFen
 	if len(result.ErrorCode) > 128 || strings.ContainsAny(result.ErrorCode, "\r\n\x00") {
 		return ErrInvalidInput
 	}
-	return withBackgroundFence(ctx, s, fence, func(tx OwnedTx) error {
+	return s.withAnalysisFence(ctx, fence, func(tx OwnedTx) error {
 		// A newer request survives completion of the old claim. In particular a
 		// Force request arriving during generation cannot be erased by this result.
 		state := "ready"

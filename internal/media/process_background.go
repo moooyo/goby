@@ -39,12 +39,6 @@ func processCapacityStatsFor(governor *mediaProcessGovernor, unknown *atomic.Uin
 	}
 }
 
-// RunBackgroundProcess forces background classification for one fresh command.
-// It shares the strict retirement contract of RunProcessWithRetirement.
-func RunBackgroundProcess(ctx context.Context, command *exec.Cmd, retireProcessGroup func() error) error {
-	return RunProcessWithRetirement(WithBackgroundProcess(ctx), command, retireProcessGroup)
-}
-
 // RunProcessWithRetirement owns admission, Start and Wait for one fresh command.
 // Classification comes from the trusted caller's background context marker;
 // ordinary playback proof uses foreground capacity. Request metadata must never

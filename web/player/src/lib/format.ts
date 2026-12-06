@@ -1,13 +1,6 @@
 import type { MediaItem, MediaStream } from '../types';
 
-export function ticksToSeconds(ticks: number | undefined): number { return Math.max(0, (ticks || 0) / 10_000_000); }
-export function secondsToTicks(seconds: number): number { return Math.max(0, Math.round((Number.isFinite(seconds) ? seconds : 0) * 10_000_000)); }
-export function formatTime(seconds: number): string {
-  const total = Math.max(0, Math.floor(Number.isFinite(seconds) ? seconds : 0));
-  const hours = Math.floor(total / 3600);
-  const minutes = Math.floor(total / 60) % 60;
-  return `${hours ? `${hours}:` : ''}${hours ? String(minutes).padStart(2, '0') : minutes}:${String(total % 60).padStart(2, '0')}`;
-}
+function ticksToSeconds(ticks: number | undefined): number { return Math.max(0, (ticks || 0) / 10_000_000); }
 export function formatDuration(ticks: number | undefined): string {
   if (!ticks) return '';
   const minutes = Math.max(1, Math.round(ticksToSeconds(ticks) / 60));
@@ -32,12 +25,22 @@ export function mediaBadges(item: MediaItem): string[] {
   if (audio?.Profile?.toLowerCase().includes('atmos')) result.push('Dolby Atmos');
   return result;
 }
-export function languageLabel(language?: string): string {
-  return ({ chi: '\u4e2d\u6587', zho: '\u4e2d\u6587', zh: '\u4e2d\u6587', cmn: '\u56fd\u8bed', 'zh-cn': '\u7b80\u4f53\u4e2d\u6587', 'zh-tw': '\u7e41\u4f53\u4e2d\u6587', eng: '\u82f1\u8bed', en: '\u82f1\u8bed', jpn: '\u65e5\u8bed', ja: '\u65e5\u8bed', kor: '\u97e9\u8bed', ko: '\u97e9\u8bed', fre: '\u6cd5\u8bed', fra: '\u6cd5\u8bed', ger: '\u5fb7\u8bed', deu: '\u5fb7\u8bed', spa: '\u897f\u73ed\u7259\u8bed', rus: '\u4fc4\u8bed', und: '\u672a\u6807\u6ce8\u8bed\u8a00' } as Record<string, string>)[(language || '').toLowerCase()] || language || '\u672a\u6807\u6ce8\u8bed\u8a00';
+const languageNames: Record<string, string> = {
+  chi: '\u4e2d\u6587', zho: '\u4e2d\u6587', zh: '\u4e2d\u6587', cmn: '\u56fd\u8bed',
+  'zh-cn': '\u7b80\u4f53\u4e2d\u6587', 'zh-tw': '\u7e41\u4f53\u4e2d\u6587',
+  eng: '\u82f1\u8bed', en: '\u82f1\u8bed',
+  jpn: '\u65e5\u8bed', ja: '\u65e5\u8bed',
+  kor: '\u97e9\u8bed', ko: '\u97e9\u8bed',
+  fre: '\u6cd5\u8bed', fra: '\u6cd5\u8bed', fr: '\u6cd5\u8bed',
+  ger: '\u5fb7\u8bed', deu: '\u5fb7\u8bed', de: '\u5fb7\u8bed',
+  spa: '\u897f\u73ed\u7259\u8bed', es: '\u897f\u73ed\u7259\u8bed',
+  rus: '\u4fc4\u8bed', und: '\u672a\u6807\u6ce8\u8bed\u8a00',
+};
+export function lookupLanguageName(language?: string): string | undefined {
+  return languageNames[(language || '').toLowerCase()];
 }
-export function audioLabel(stream: MediaStream): string {
-  const channels = stream.Channels ? ({ 1: '1.0', 2: '2.0', 6: '5.1', 8: '7.1' } as Record<number, string>)[stream.Channels] || String(stream.Channels) : '';
-  return `${languageLabel(stream.Language)}${stream.Codec ? ` \u00b7 ${stream.Codec.toUpperCase()}` : ''}${channels ? ` ${channels}` : ''}`;
+export function languageLabel(language?: string): string {
+  return lookupLanguageName(language) || language || '\u672a\u6807\u6ce8\u8bed\u8a00';
 }
 
 const languageCode = (value: string) => /^[a-z]{2,3}(?:[-_][a-z0-9]{2,8})*$/i.test(value);

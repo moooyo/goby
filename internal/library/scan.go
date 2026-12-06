@@ -1836,10 +1836,6 @@ func readStoredFileAccepted(row rowScanner, acceptID func(string) bool) (storedF
 	return item, nil
 }
 
-func (state *scanState) findStoredFile(relative string, info os.FileInfo) (storedFile, error) {
-	return state.findStoredFileForRole(relative, info, scannedRoleOrdinary)
-}
-
 func (state *scanState) findStoredFileForRole(relative string, info os.FileInfo, role scannedMediaRole) (storedFile, error) {
 	// The exact lookup already has a scanner-approved path. Keep attachment
 	// role compatibility here; only the inode fallback needs a path filter.

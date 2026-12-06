@@ -355,10 +355,7 @@ func audioTimingIngestRetryable(ctx context.Context, err error) bool {
 		return false
 	}
 	var retirement *storageObservationRetirementFailure
-	if errors.As(err, &retirement) {
-		return false
-	}
-	return true
+	return !errors.As(err, &retirement)
 }
 
 func (s *Store) recordAudioTimingRetry(ctx context.Context, grant *internalTaskSourceGrant, target audioTimingIngestTarget) error {

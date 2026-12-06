@@ -24,18 +24,15 @@ func PlaybackFingerprint(action Action, playSessionID string) (string, error) {
 // The playback owner records it only after persisting the observed transition
 // in the same transaction, before that transaction's final authorization check.
 func ValidPlaybackObservation(event Event) bool {
-	if event.Action != ActionPlaybackStarted && event.Action != ActionPlaybackStopped ||
-		event.Severity != "" && event.Severity != SeverityInfo ||
-		event.Source != SourceNative && event.Source != SourceEmby ||
-		!validActor(event.Actor) || event.Actor.Kind == ActorSystem ||
-		!validIdentifier(event.Actor.CredentialID, false) ||
-		event.Source == SourceNative && event.Actor.Kind != ActorUser ||
-		event.Resource.Kind != ResourceItem || !validIdentifier(event.Resource.ID, false) ||
-		!validIdentifier(event.RequestID, true) ||
-		event.Revision != 0 || event.PreviousRevision != 0 || event.Count != 0 ||
-		event.State != "" || len(event.ChangedFields) != 0 ||
-		!validObservationFingerprint(event.ObservationFingerprint) {
-		return false
-	}
-	return true
+	return (event.Action == ActionPlaybackStarted || event.Action == ActionPlaybackStopped) &&
+		(event.Severity == "" || event.Severity == SeverityInfo) &&
+		(event.Source == SourceNative || event.Source == SourceEmby) &&
+		validActor(event.Actor) && event.Actor.Kind != ActorSystem &&
+		validIdentifier(event.Actor.CredentialID, false) &&
+		(event.Source != SourceNative || event.Actor.Kind == ActorUser) &&
+		event.Resource.Kind == ResourceItem && validIdentifier(event.Resource.ID, false) &&
+		validIdentifier(event.RequestID, true) &&
+		event.Revision == 0 && event.PreviousRevision == 0 && event.Count == 0 &&
+		event.State == "" && len(event.ChangedFields) == 0 &&
+		validObservationFingerprint(event.ObservationFingerprint)
 }

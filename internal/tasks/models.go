@@ -18,7 +18,6 @@ const (
 	MaxStartIndex          = 2147483647
 	MaxTriggers            = 32
 	MaxRequestIDBytes      = 128
-	MaxErrorBytes          = 2048
 )
 
 var (

@@ -61,8 +61,5 @@ func generatedAVCaptureEffectiveJSON(ctx context.Context, data []byte, inputs []
 	if err := file.Sync(); err != nil {
 		return err
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return nil
+	return ctx.Err()
 }

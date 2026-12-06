@@ -363,8 +363,5 @@ func seriesDisplayOrderCoverage(ctx context.Context, tx pgx.Tx, seriesID string,
 	if err != nil {
 		return coverage, fmt.Errorf("check series order coverage: %w", err)
 	}
-	if err := json.Unmarshal(unmappedJSON, &coverage.Unmapped); err != nil {
-		return coverage, err
-	}
-	return coverage, nil
+	return coverage, json.Unmarshal(unmappedJSON, &coverage.Unmapped)
 }

@@ -21,8 +21,6 @@ const (
 	MaximumSceneMergeGapSeconds   = 20.0
 	MinimumIntervalOverlapSeconds = 0.25
 	MinimumBoundaryProbeWindow    = 0.50
-	MinimumBlackIntervalDuration  = 0.1
-	DefaultChapterPattern         = `(^|\s)(Credits?|ED|Ending|Outro)(?![\s:]+End)(\s|:|$)`
 )
 
 var ErrInvalidInput = errors.New("invalid credits skipper input")

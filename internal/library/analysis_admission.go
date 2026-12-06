@@ -260,22 +260,16 @@ func ValidateStoredAnalysisAdmission(profileRaw, executionRaw []byte, revision, 
 		}
 		return nil
 	}
-	if wire.Version == analysisStoredExecutionVersionV2 {
+	if wire.Version == analysisStoredExecutionVersionV2 || wire.Version == analysisStoredExecutionVersionV3 {
+		detectorVersion := analysisStoredDetectorVersionV2
+		if wire.Version == analysisStoredExecutionVersionV3 {
+			detectorVersion = analysisStoredDetectorVersionV3
+		}
 		var profile analysisStoredProfileV2
 		var execution analysisStoredExecutionV2
 		if analysisStrictJSON(profileRaw, &profile) != nil || analysisStrictJSON(executionRaw, &execution) != nil ||
-			validateAnalysisProfileV2(profile) != nil || validateAnalysisExecutionProfileV2(execution) != nil ||
-			analysisAdmissionFingerprintV2(profile, execution, revision, epoch) != fingerprint {
-			return ErrInvalidInput
-		}
-		return nil
-	}
-	if wire.Version == analysisStoredExecutionVersionV3 {
-		var profile analysisStoredProfileV3
-		var execution analysisStoredExecutionV3
-		if analysisStrictJSON(profileRaw, &profile) != nil || analysisStrictJSON(executionRaw, &execution) != nil ||
-			validateAnalysisProfileV3(profile) != nil || validateAnalysisExecutionProfileV3(execution) != nil ||
-			analysisAdmissionFingerprintV3(profile, execution, revision, epoch) != fingerprint {
+			validateAnalysisProfileV2(profile) != nil || validateAnalysisExecutionProfileV2OrV3(execution, wire.Version, detectorVersion) != nil ||
+			analysisAdmissionFingerprintV2OrV3(wire.Version, profile, execution, revision, epoch) != fingerprint {
 			return ErrInvalidInput
 		}
 		return nil

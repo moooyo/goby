@@ -405,10 +405,7 @@ func (s *Store) StartMediaOperation(ctx context.Context, actor identity.Principa
 	if err = checkMediaOperationActor(protected, tx, actor, false); err != nil {
 		return result, err
 	}
-	if err = tx.Commit(protected); err != nil {
-		return result, err
-	}
-	return result, nil
+	return result, tx.Commit(protected)
 }
 
 func (s *Store) GetMediaOperation(ctx context.Context, actor identity.Principal, id string) (MediaOperation, error) {

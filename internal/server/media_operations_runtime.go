@@ -66,7 +66,7 @@ type mediaOperationsRuntime struct {
 }
 
 func newMediaOperationsRuntime(ctx context.Context, s *Server) (*mediaOperationsRuntime, error) {
-	if s == nil || s.library == nil {
+	if s.library == nil {
 		return nil, library.ErrUnavailable
 	}
 	if err := s.cfg.MediaOperations.Validate(); err != nil {

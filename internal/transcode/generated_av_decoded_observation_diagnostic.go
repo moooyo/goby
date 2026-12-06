@@ -179,7 +179,7 @@ func ParseGeneratedAVDecodedObservation(ctx context.Context, data []byte) (Gener
 		if fact.PTSKnown && fact.DurationKnown {
 			end := new(big.Rat).Add(generatedClockSeconds(fact.PTS, track.TimeBase.Num, track.TimeBase.Den), generatedClockSeconds(fact.Duration, track.TimeBase.Num, track.TimeBase.Den))
 			var err error
-			fact.End, err = generatedAVEffectiveRational(end)
+			fact.End, err = generatedSourceRangeRational(end)
 			if err != nil {
 				return empty, err
 			}

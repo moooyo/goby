@@ -54,12 +54,6 @@ const onlineImageKnownIdentitySQL = `EXISTS (SELECT 1 FROM jsonb_each_text(CASE 
 			series_ms.effective->'ProviderIds') ELSE '{}'::jsonb END) provider
 			WHERE lower(provider.key)='tmdb' AND btrim(provider.value)<>'')))`
 
-// SnapshotOnlineImageTaskChildren admits only opted-in video libraries with an
-// actual missing image and an existing provider identity. It performs no HTTP.
-func SnapshotOnlineImageTaskChildren(tx OwnedTx, runID string) (int64, error) {
-	return SnapshotOnlineImageTaskChildrenForLibraries(tx, runID, nil)
-}
-
 // SnapshotOnlineImageTaskChildrenForLibraries restricts online-image child
 // snapshotting to libraryIDs when non-nil, avoiding item scans on clean libraries.
 func SnapshotOnlineImageTaskChildrenForLibraries(tx OwnedTx, runID string, libraryIDs []string) (int64, error) {
@@ -385,10 +379,6 @@ func (s *Store) fillOnlineImageItem(ctx context.Context, client OnlineImageProvi
 
 type onlineImageListDownloader interface {
 	DownloadImageFromList(context.Context, providers.RemoteImage, []providers.RemoteImage) ([]byte, error)
-}
-
-func (s *Store) downloadMissingOnlineImage(ctx context.Context, client OnlineImageProvider, itemID string, before onlineImageSnapshot, selected providers.RemoteImage, fence AnalysisFence) (bool, error) {
-	return s.downloadMissingOnlineImageGuarded(ctx, client, itemID, before, selected, nil, onlineImagePublicationGuard{fence: fence})
 }
 
 func (s *Store) downloadMissingOnlineImageWithList(ctx context.Context, client OnlineImageProvider, itemID string, before onlineImageSnapshot, selected providers.RemoteImage, verified []providers.RemoteImage, fence AnalysisFence) (bool, error) {

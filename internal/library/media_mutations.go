@@ -243,10 +243,7 @@ func sameFileDeletionTarget(first, second fileDeletionTarget) bool {
 	if (first.PrimaryFile == nil) != (second.PrimaryFile == nil) {
 		return false
 	}
-	if first.PrimaryFile != nil && !sameFileDeletionSpec(*first.PrimaryFile, *second.PrimaryFile, false) {
-		return false
-	}
-	return true
+	return first.PrimaryFile == nil || sameFileDeletionSpec(*first.PrimaryFile, *second.PrimaryFile, false)
 }
 
 type mediaDeletionOperation struct {

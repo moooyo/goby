@@ -497,30 +497,6 @@ func (s *Server) appendDynamicSubtitle(ctx context.Context, spec transcode.Spec,
 	return nil
 }
 
-func (s *Server) completeDynamicSubtitleTrack(ctx context.Context, spec transcode.Spec, jobID string, slot int, watermark int64) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	session, generation, err := s.dynamicSessionForSpec(spec, jobID)
-	if err != nil {
-		return err
-	}
-	track, ok := transcode.HLSSubtitleTrackAt(spec.Plan, slot)
-	if !ok || track.ExternalTag != "" {
-		return subtitle.ErrLiveTrack
-	}
-	session.mu.Lock()
-	defer session.mu.Unlock()
-	if session.closed || session.generation != generation || session.jobID != jobID || session.subtitles == nil {
-		return dynamicsource.ErrStaleGeneration
-	}
-	if err := session.subtitles.CompleteTrack(generation, track.StreamIndex, watermark); err != nil {
-		return err
-	}
-	signalDynamicSessionLocked(session)
-	return nil
-}
-
 func (s *Server) receiveDynamicSubtitles(ctx context.Context, spec transcode.Spec, jobID string, slot int, reader io.Reader) error {
 	return subtitle.ReadLiveWebVTT(reader, subtitle.LiveParserOptions{}, func(batch subtitle.LiveBatch) error {
 		if batch.Header.TimestampMap != nil {

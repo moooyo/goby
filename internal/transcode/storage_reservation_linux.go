@@ -244,10 +244,7 @@ func (j *fileStorageReservationJournal) store(state storageReservationState) err
 	if err := syscall.Renameat(int(j.dir.Fd()), storageJournalNext, int(j.dir.Fd()), storageJournalName); err != nil {
 		return err
 	}
-	if err := j.dir.Sync(); err != nil {
-		return err
-	}
-	return nil
+	return j.dir.Sync()
 }
 
 func (j *fileStorageReservationJournal) close() error {

@@ -29,26 +29,6 @@ const subtitleTimelineDetailColumns = `i.id,i.library_id,i.name,` + introSourceR
  COALESCE(queue.run_id,''),COALESCE(queue.reused,false),COALESCE(queue.error_code,''),queue.requested_at,queue.started_at,queue.finished_at`
 const subtitleTimelineDetailJoins = ` LEFT JOIN subtitle_timeline_queue queue ON queue.item_id=i.id `
 
-func (s *Store) withSubtitleTimelineAdministrator(ctx context.Context, actor identity.Principal, callback func(OwnedTx) error) error {
-	if err := analysisContext(ctx); err != nil {
-		return err
-	}
-	return s.WithOwnedTx(ctx, func(tx OwnedTx) error {
-		administrator := catalogAdministrator{actor: actor, audience: identity.AdministratorNative}
-		authorization := catalogAuthorizationTx{tx: tx}
-		if err := administrator.check(ctx, authorization, true); err != nil {
-			return err
-		}
-		if err := callback(tx); err != nil {
-			return err
-		}
-		if err := administrator.check(ctx, authorization, false); err != nil {
-			return err
-		}
-		return analysisContext(ctx)
-	})
-}
-
 func scanSubtitleTimelineDetail(row rowScanner) (SubtitleTimelineDetail, error) {
 	var value SubtitleTimelineDetail
 	err := row.Scan(&value.ItemID, &value.LibraryID, &value.Name, &value.SourceRevision, &value.DurationTicks, &value.SubtitleStreamCount,
@@ -64,7 +44,7 @@ func (s *Store) GetSubtitleTimelineItem(ctx context.Context, actor identity.Prin
 		return SubtitleTimelineDetail{}, ErrInvalidInput
 	}
 	var result SubtitleTimelineDetail
-	err := s.withSubtitleTimelineAdministrator(ctx, actor, func(tx OwnedTx) error {
+	err := s.withNativeAdministratorTx(ctx, actor, func(tx OwnedTx) error {
 		var err error
 		result, err = scanSubtitleTimelineDetail(tx.QueryRow(`SELECT `+subtitleTimelineDetailColumns+` FROM items i `+subtitleTimelineDetailJoins+` WHERE i.id=$1 AND `+subtitleTimelineItemSQL, itemID))
 		return err
@@ -82,7 +62,7 @@ func (s *Store) GetSubtitleTimelineItems(ctx context.Context, actor identity.Pri
 		return SubtitleTimelinePage{}, ErrInvalidInput
 	}
 	result := SubtitleTimelinePage{Items: []SubtitleTimelineDetail{}, StartIndex: start, Limit: limit}
-	err := s.withSubtitleTimelineAdministrator(ctx, actor, func(tx OwnedTx) error {
+	err := s.withNativeAdministratorTx(ctx, actor, func(tx OwnedTx) error {
 		population := ` FROM items i ` + subtitleTimelineDetailJoins + ` WHERE ` + subtitleTimelineItemSQL + ` AND ($1='' OR i.library_id=$1)
    AND ($2='' OR strpos(lower(i.name),$2)>0) AND ($3='' OR COALESCE(queue.state,'missing')=$3)`
 		if err := tx.QueryRow(`SELECT count(*)`+population, libraryID, strings.ToLower(search), state).Scan(&result.TotalRecordCount); err != nil {

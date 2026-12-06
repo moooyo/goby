@@ -36,7 +36,7 @@ func (s *Store) backgroundPreviewDolbyVisionCondition() string {
 // request, force flag, and already published artifact intact. A newer request
 // may try again immediately, including checking for an already saved artifact.
 func (s *Store) DeferBackgroundPreview(ctx context.Context, fence AnalysisFence, job BackgroundPreviewJob) error {
-	return withBackgroundFence(ctx, s, fence, func(tx OwnedTx) error {
+	return s.withAnalysisFence(ctx, fence, func(tx OwnedTx) error {
 		tag, err := tx.Exec(`UPDATE background_preview_queue SET state='pending',run_id='',child_id='',started_at=NULL,finished_at=NULL,
 			error_code=CASE WHEN requested_revision=claimed_revision THEN 'dolby_vision_pending' ELSE '' END
 			WHERE item_id=$1 AND claimed_revision=$2 AND run_id=$3 AND child_id=$4 AND state='running'`,

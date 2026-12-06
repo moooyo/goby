@@ -2,12 +2,6 @@ import type { ReactNode } from 'react';
 import { translateNode, useTranslation } from './i18n';
 import './settings-pages.css';
 
-export const settingsFieldSx = {
-  '& .MuiOutlinedInput-root': { borderRadius: '10px', backgroundColor: 'var(--s1)', minHeight: 34 },
-  '& .MuiInputLabel-root': { fontSize: 12 },
-  '& .MuiFormHelperText-root': { mx: 0, mt: 0.75, fontSize: 12, lineHeight: '18px' },
-};
-
 export function SettingsSource({ source }: { source: string }) {
   const { t } = useTranslation();
   return <span className={'settings-source' + (source === 'database' ? ' settings-source-custom' : '')}>

@@ -131,7 +131,7 @@ func (s *Store) preparePrimaryRootIO(ctx context.Context, hints []mediaSourceRoo
 // resolution. Client paths, canonicalization and filesystem observations never
 // choose a new domain or create a routing identity.
 func (s *Store) prepareConfiguredPrimaryRootIO(ctx context.Context, configuredAnchor string) (*PrimaryRootIO, error) {
-	if ctx == nil || s == nil || configuredAnchor == "" {
+	if configuredAnchor == "" {
 		return nil, ErrInvalidInput
 	}
 	if err := ctx.Err(); err != nil {
@@ -346,22 +346,6 @@ func PrimaryRootIOFromContext(ctx context.Context) *PrimaryRootIO {
 		return nil
 	}
 	return capability.operation
-}
-
-func RetainPrimaryRootIO(ctx context.Context) (*PrimaryRootIO, error) {
-	operation := PrimaryRootIOFromContext(ctx)
-	if operation == nil {
-		return nil, ErrUnavailable
-	}
-	return operation.Fork(ctx)
-}
-
-func RunPrimaryRootIO(ctx context.Context, class primaryio.Class, work func(context.Context) error) error {
-	operation := PrimaryRootIOFromContext(ctx)
-	if operation == nil {
-		return ErrUnavailable
-	}
-	return operation.Run(ctx, "", class, work)
 }
 
 func (operation *PrimaryRootIO) Run(ctx context.Context, rootID string, class primaryio.Class, work func(context.Context) error) error {

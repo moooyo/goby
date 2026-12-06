@@ -289,7 +289,6 @@ function operationResult(value: unknown, expected: {
 }
 
 export function validateBackupPassphrase(passphrase: string): number {
-  if (typeof passphrase !== "string") throw invalidInput("Enter a backup passphrase.");
   for (let index = 0; index < passphrase.length; index += 1) {
     const code = passphrase.charCodeAt(index);
     if (code >= 0xd800 && code <= 0xdbff) {
@@ -310,10 +309,6 @@ export function newBackupRequestId(): string {
     throw new ApiError("Secure request IDs are unavailable. Open the administrator page over HTTPS.", { code: "secure_random_unavailable" });
   }
   return globalThis.crypto.randomUUID().replaceAll("-", "");
-}
-
-export function isTerminalOperation(operation: OperationView): boolean {
-  return ["completed", "failed", "cancelled", "interrupted"].includes(operation.State);
 }
 
 export const backupsApi = {

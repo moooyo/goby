@@ -23,26 +23,6 @@ const audioWaveformDetailColumns = `i.id,i.library_id,i.name,` + introSourceRevi
  COALESCE(queue.run_id,''),COALESCE(queue.reused,false),COALESCE(queue.error_code,''),queue.requested_at,queue.started_at,queue.finished_at`
 const audioWaveformDetailJoins = ` LEFT JOIN audio_waveform_queue queue ON queue.item_id=i.id `
 
-func (s *Store) withAudioWaveformAdministrator(ctx context.Context, actor identity.Principal, callback func(OwnedTx) error) error {
-	if err := analysisContext(ctx); err != nil {
-		return err
-	}
-	return s.WithOwnedTx(ctx, func(tx OwnedTx) error {
-		administrator := catalogAdministrator{actor: actor, audience: identity.AdministratorNative}
-		authorization := catalogAuthorizationTx{tx: tx}
-		if err := administrator.check(ctx, authorization, true); err != nil {
-			return err
-		}
-		if err := callback(tx); err != nil {
-			return err
-		}
-		if err := administrator.check(ctx, authorization, false); err != nil {
-			return err
-		}
-		return analysisContext(ctx)
-	})
-}
-
 func scanAudioWaveformDetail(row rowScanner) (AudioWaveformDetail, error) {
 	var value AudioWaveformDetail
 	err := row.Scan(&value.ItemID, &value.LibraryID, &value.Name, &value.SourceRevision, &value.DurationTicks, &value.AudioStreamCount,
@@ -58,7 +38,7 @@ func (s *Store) GetAudioWaveformItem(ctx context.Context, actor identity.Princip
 		return AudioWaveformDetail{}, ErrInvalidInput
 	}
 	var result AudioWaveformDetail
-	err := s.withAudioWaveformAdministrator(ctx, actor, func(tx OwnedTx) error {
+	err := s.withNativeAdministratorTx(ctx, actor, func(tx OwnedTx) error {
 		var err error
 		result, err = scanAudioWaveformDetail(tx.QueryRow(`SELECT `+audioWaveformDetailColumns+` FROM items i `+audioWaveformDetailJoins+` WHERE i.id=$1 AND `+audioWaveformItemSQL, itemID))
 		return err
@@ -76,7 +56,7 @@ func (s *Store) GetAudioWaveformItems(ctx context.Context, actor identity.Princi
 		return AudioWaveformPage{}, ErrInvalidInput
 	}
 	result := AudioWaveformPage{Items: []AudioWaveformDetail{}, StartIndex: start, Limit: limit}
-	err := s.withAudioWaveformAdministrator(ctx, actor, func(tx OwnedTx) error {
+	err := s.withNativeAdministratorTx(ctx, actor, func(tx OwnedTx) error {
 		population := ` FROM items i ` + audioWaveformDetailJoins + ` WHERE ` + audioWaveformItemSQL + ` AND ($1='' OR i.library_id=$1)
    AND ($2='' OR strpos(lower(i.name),$2)>0) AND ($3='' OR COALESCE(queue.state,'missing')=$3)`
 		if err := tx.QueryRow(`SELECT count(*)`+population, libraryID, strings.ToLower(search), state).Scan(&result.TotalRecordCount); err != nil {

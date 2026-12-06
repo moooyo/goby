@@ -130,7 +130,7 @@ func TestGeneratedSourceRangeRejectsAmbiguousOrSynthesizedClocks(t *testing.T) {
 func TestGeneratedSourceRangeStopsFrameOutputBeforeCompleteDocument(t *testing.T) {
 	for _, key := range []string{`"frames"`, `"\u0066rames"`} {
 		ctx, cancel := context.WithCancel(context.Background())
-		budget := &generatedSourceRangeBudget{cancel: cancel}
+		budget := &probeOutputBudget{limit: maxGeneratedSourceRangeBytes, cancel: cancel}
 		output := &generatedSourceRangeOutput{budget: budget}
 		if _, err := output.Write([]byte("{" + key + ":[")); err != nil {
 			t.Fatal(err)
@@ -180,7 +180,7 @@ func TestGeneratedSourceRangeBoundsAllPrerollAndOutputBytes(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	budget := &generatedSourceRangeBudget{cancel: cancel}
+	budget := &probeOutputBudget{limit: maxGeneratedSourceRangeBytes, cancel: cancel}
 	output := &generatedSourceRangeOutput{budget: budget}
 	if _, err := output.Write([]byte(strings.Repeat(" ", maxGeneratedSourceRangeBytes))); err != nil {
 		t.Fatal(err)

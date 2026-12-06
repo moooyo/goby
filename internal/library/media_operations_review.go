@@ -270,26 +270,3 @@ func validateMediaOperationReview(op MediaOperation, cues []MediaOperationCue, a
 	_, err := renderMediaOCRCues(cues, op.Parameters.OutputFormat, snapshot.Media.DurationTicks)
 	return err
 }
-
-func (s *Store) ReadMediaOperationCuesForWork(ctx context.Context, work MediaOperationWork) ([]MediaOperationCue, error) {
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
-	if err != nil {
-		return nil, err
-	}
-	defer rollback(tx)
-	op, err := readMediaOperation(ctx, tx, work.Operation.ID, false)
-	if err != nil {
-		return nil, err
-	}
-	if op.WorkerToken != work.Token || work.Token == "" || op.Kind != MediaOperationOCR || op.State != "applying" || op.CancelRequestedAt != nil {
-		return nil, ErrMediaOperationState
-	}
-	if err = checkMediaOperationActor(ctx, tx, op.ApplyActor, false); err != nil {
-		return nil, err
-	}
-	cues, err := readMediaOperationCues(ctx, tx, op.ID)
-	if err != nil {
-		return nil, err
-	}
-	return cues, tx.Commit(ctx)
-}

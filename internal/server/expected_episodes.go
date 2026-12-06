@@ -24,11 +24,7 @@ func (s *Server) registerExpectedEpisodeRoutes(mux *http.ServeMux) {
 }
 
 func episodeRosterInputError(w http.ResponseWriter, r *http.Request, fields map[string]string) {
-	requestID, _ := r.Context().Value(requestIDKey).(string)
-	jsonResponse(w, http.StatusBadRequest, map[string]any{
-		"Error":     map[string]any{"Code": "invalid_input", "Message": "Check the episode roster fields.", "Fields": fields},
-		"RequestId": requestID,
-	})
+	apiFieldError(w, r, "Check the episode roster fields.", fields)
 }
 
 func episodeRosterNoQuery(w http.ResponseWriter, r *http.Request) bool {

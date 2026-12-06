@@ -811,10 +811,7 @@ func publishDerivedArtifactCopy(ctx context.Context, srcDir, dstDir *os.Root, so
 	if err := writeBytesAtomicallyNoReplace(dstDir, "manifest.json", src.manifestBytes); err != nil {
 		return false, err
 	}
-	if err := syncBackgroundClipDirectory(dstDir); err != nil {
-		return false, err
-	}
-	return false, nil
+	return false, syncBackgroundClipDirectory(dstDir)
 }
 
 type derivedSyncSpec struct {
