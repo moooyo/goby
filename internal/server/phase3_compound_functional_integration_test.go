@@ -430,15 +430,15 @@ func TestHTTPPhase3CompoundFunctionalMedia(t *testing.T) {
 			t.Fatalf("intro did not persist actual extracted features for %s: %v", itemID, err)
 		}
 		features, err := library.DecodeAnalysisFeatures(payload, duration)
-		if err != nil || len(features.Audio) == 0 || len(features.Visual) == 0 {
-			t.Fatalf("intro omitted real audio/visual extraction for %s: %v", itemID, err)
+		if err != nil || len(features.RawFingerprint) == 0 {
+			t.Fatalf("intro omitted real raw fingerprint extraction for %s: %v", itemID, err)
 		}
 		detail := requestJSON(http.MethodGet, "/admin/v1/media-analysis/items/"+itemID, nil, adminHeaders, http.StatusOK)
 		detection := objectValue(t, detail, "Detection")
-		if detection["Status"] != "qualified" && detection["Status"] != "review" && detection["Status"] != "no_result" {
+		if detection["Status"] != "qualified" && detection["Status"] != "no_result" {
 			t.Fatalf("intro lacks a completed result: %#v", detection)
 		}
-		t.Logf("intro item=%s status=%v reasons=%v audio_samples=%d visual_samples=%d", itemID, detection["Status"], detection["Reasons"], len(features.Audio), len(features.Visual))
+		t.Logf("intro item=%s status=%v reasons=%v fingerprint_points=%d", itemID, detection["Status"], detection["Reasons"], len(features.RawFingerprint))
 		response := h.request(t, http.MethodGet, "/emby/Videos/"+itemID+"/index.bif?Width=240", nil, accounts.admin.headers)
 		expectHLSHTTPStatus(t, response, http.StatusOK)
 		archive, err := bif.Open(bytes.NewReader(response.body), int64(len(response.body)), bif.DefaultLimits())

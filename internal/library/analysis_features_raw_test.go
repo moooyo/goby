@@ -10,10 +10,19 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/moooyo/goby/internal/introdetect"
 	"github.com/moooyo/goby/internal/introskipper"
 	"github.com/moooyo/goby/internal/media"
 )
+
+func assertAnalysisFeaturesPayloadRejected(t *testing.T, payload []byte, sourceDuration int64) {
+	t.Helper()
+	if _, err := DecodeAnalysisFeatures(payload, sourceDuration); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("invalid analysis feature payload decoded: %v", err)
+	}
+	if err := ValidateStoredAnalysisFeatures(payload, sourceDuration); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("invalid analysis feature payload validated: %v", err)
+	}
+}
 
 func analysisRawFeaturesFixture() AnalysisFeatures {
 	return AnalysisFeatures{
@@ -46,9 +55,6 @@ func TestAnalysisFeaturesCodecPreservesRawSequenceAndHorizon(t *testing.T) {
 	}
 	if err := ValidateStoredAnalysisFeatures(want, duration); err != nil || !bytes.Equal(before, want) {
 		t.Fatalf("version 4 validation changed or rejected the payload: %v", err)
-	}
-	if decoded.Audio != nil || decoded.Visual != nil || decoded.Refinement != nil || decoded.AudioBoundaryUncertaintyTicks != 0 {
-		t.Fatal("raw fingerprints acquired legacy feature evidence")
 	}
 	decoded.RawFingerprint[0] = 1
 	if !bytes.Equal(before, want) {
@@ -125,10 +131,6 @@ func TestAnalysisFeaturesCodecRejectsMixedAndIncompleteRawEvidence(t *testing.T)
 		name   string
 		mutate func(*AnalysisFeatures)
 	}{
-		{"legacy audio", func(v *AnalysisFeatures) { v.Audio = []introdetect.AudioSample{{StartTicks: 0, EndTicks: 1}} }},
-		{"legacy visual", func(v *AnalysisFeatures) { v.Visual = []introdetect.VisualSample{{Ticks: 0}} }},
-		{"legacy refinement", func(v *AnalysisFeatures) { v.Refinement = []introdetect.RefinementSample{{Ticks: 0}} }},
-		{"legacy uncertainty", func(v *AnalysisFeatures) { v.AudioBoundaryUncertaintyTicks = 1 }},
 		{"missing words", func(v *AnalysisFeatures) { v.RawFingerprint = nil }},
 		{"empty words", func(v *AnalysisFeatures) { v.RawFingerprint = []uint32{} }},
 		{"missing horizon", func(v *AnalysisFeatures) { v.FingerprintEndSeconds = 0 }},
@@ -169,31 +171,23 @@ func TestAnalysisFeaturesCodecBoundsRawWindowAndCounts(t *testing.T) {
 	assertAnalysisFeaturesPayloadRejected(t, payload, media.MaxAnalysisDurationTicks)
 }
 
-func TestAnalysisFeaturesCodecVersionSupportsHistoricalBackupGuards(t *testing.T) {
-	for _, version := range []uint16{1, 2, 3, 4} {
-		headerSize := 56
-		if version == 3 {
-			headerSize = 60
-		} else if version == 4 {
-			headerSize = 72
-		}
-		payload := make([]byte, headerSize)
-		copy(payload, "GAFB")
-		binary.LittleEndian.PutUint16(payload[4:6], version)
-		got, err := AnalysisFeaturesCodecVersion(payload)
-		if err != nil || got != version {
-			t.Fatalf("supported version %d returned %d, %v", version, got, err)
-		}
-		if _, err := AnalysisFeaturesCodecVersion(payload[:headerSize-1]); !errors.Is(err, ErrInvalidInput) {
-			t.Fatalf("incomplete version %d header accepted: %v", version, err)
-		}
-		payload[0] = 'X'
-		if _, err := AnalysisFeaturesCodecVersion(payload); !errors.Is(err, ErrInvalidInput) {
-			t.Fatalf("invalid magic accepted: %v", err)
-		}
+func TestAnalysisFeaturesCodecVersionRequiresV4(t *testing.T) {
+	payload := make([]byte, analysisFeaturesRawHeaderSize)
+	copy(payload, "GAFB")
+	binary.LittleEndian.PutUint16(payload[4:6], analysisFeaturesVersionV4)
+	got, err := AnalysisFeaturesCodecVersion(payload)
+	if err != nil || got != analysisFeaturesVersionV4 {
+		t.Fatalf("supported version 4 returned %d, %v", got, err)
 	}
-	for _, version := range []uint16{0, 5, math.MaxUint16} {
-		payload := make([]byte, 72)
+	if _, err := AnalysisFeaturesCodecVersion(payload[:analysisFeaturesRawHeaderSize-1]); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("incomplete version 4 header accepted: %v", err)
+	}
+	payload[0] = 'X'
+	if _, err := AnalysisFeaturesCodecVersion(payload); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("invalid magic accepted: %v", err)
+	}
+	for _, version := range []uint16{0, 1, 2, 3, 5, math.MaxUint16} {
+		payload := make([]byte, analysisFeaturesRawHeaderSize)
 		copy(payload, "GAFB")
 		binary.LittleEndian.PutUint16(payload[4:6], version)
 		if _, err := AnalysisFeaturesCodecVersion(payload); !errors.Is(err, ErrInvalidInput) {
@@ -220,17 +214,17 @@ func TestAnalysisFeaturesCacheRepresentationBindsNativeExecution(t *testing.T) {
 		t.Fatal("native execution reused a different extraction horizon")
 	}
 	work.Execution.IntroSkipperOptions = options
-	legacy := AnalysisFeatures{AlgorithmProfile: "p"}
-	if analysisFeaturesMatchWork(legacy, source, work) {
-		t.Fatal("native execution reused legacy or absent raw evidence")
+	empty := AnalysisFeatures{AlgorithmProfile: "p"}
+	if analysisFeaturesMatchWork(empty, source, work) {
+		t.Fatal("native execution reused absent raw evidence")
 	}
 	value.AlgorithmProfile = "different-profile"
 	if analysisFeaturesMatchWork(value, source, work) {
 		t.Fatal("native execution reused a different extraction identity")
 	}
 	value.AlgorithmProfile = "p"
-	work.Execution.DetectorVersion = introdetect.Version
-	if analysisFeaturesMatchWork(value, source, work) || !analysisFeaturesMatchWork(legacy, source, work) {
-		t.Fatal("historical execution confused raw and legacy evidence")
+	work.Execution.DetectorVersion = "unsupported-detector"
+	if analysisFeaturesMatchWork(value, source, work) {
+		t.Fatal("unsupported detector reused raw evidence")
 	}
 }

@@ -2,7 +2,6 @@ package library
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -41,8 +40,8 @@ func TestStoredIntroSkipperResultKeepsPairFactsWithoutLegacyMetrics(t *testing.T
 	value := values[work.Sources[0].ItemID]
 	raw := analysisDetectionTestJSON(t, value)
 	interval := value.Episode.Candidate.Interval
-	facts, current, err := decodeAnalysisStoredResult(raw)
-	if err != nil || current != nil || facts.Version != introskipper.Version || len(facts.Episode.Candidates) != 1 ||
+	facts, candidate, err := decodeAnalysisStoredResultWithNative(raw)
+	if err != nil || candidate == nil || facts.Version != introskipper.Version || len(facts.Episode.Candidates) != 1 ||
 		len(facts.Episode.Candidates[0].Support) != 2 || facts.Episode.Candidates[0].GroupID != "" {
 		t.Fatalf("native pair facts were lost or projected into legacy metrics: %+v %v", facts, err)
 	}
@@ -70,7 +69,7 @@ func TestIntroSkipperPublicationBindsOptionsIdentityOrderAndSourceBounds(t *test
 		name   string
 		mutate func(*AnalysisWork, *introskipper.Result)
 	}{
-		{"old execution", func(w *AnalysisWork, _ *introskipper.Result) { w.Execution = analysisLegacyTestIntroExecution() }},
+		{"old execution", func(w *AnalysisWork, _ *introskipper.Result) { w.Execution.Version = 5 }},
 		{"unavailable", func(w *AnalysisWork, _ *introskipper.Result) { w.Execution.Available = false }},
 		{"wrong task", func(w *AnalysisWork, _ *introskipper.Result) { w.TaskKey = TaskPreviewGenerationKey }},
 		{"wrong scope", func(_ *AnalysisWork, r *introskipper.Result) { r.CohortKey += "-other" }},
@@ -126,14 +125,6 @@ func TestStoredIntroSkipperResultRejectsCorruptNativeEvidence(t *testing.T) {
 		if bytes.Equal(malformed, raw) || !errors.Is(ValidateStoredAnalysisResult(malformed, introskipper.Qualified, &interval.StartTicks, &interval.EndTicks), ErrInvalidInput) {
 			t.Fatal("invalid native wire or pair acquired stored-result validity")
 		}
-	}
-	var legacy map[string]json.RawMessage
-	if json.Unmarshal(analysisDetectionTestJSON(t, analysisDetectionTestValue("qualified")), &legacy) != nil {
-		t.Fatal("legacy fixture could not be decoded")
-	}
-	legacy["Version"] = json.RawMessage(`"` + introskipper.Version + `"`)
-	if !errors.Is(ValidateStoredAnalysisResult(analysisDetectionTestJSON(t, legacy), introskipper.Qualified, &interval.StartTicks, &interval.EndTicks), ErrInvalidInput) {
-		t.Fatal("changing only a legacy version granted native result semantics")
 	}
 }
 

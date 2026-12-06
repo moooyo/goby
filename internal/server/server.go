@@ -348,10 +348,10 @@ func (s *Server) initializeSettings(ctx context.Context) error {
 		EnableAudioPlaybackTranscoding: &allowAudioTranscoding,
 		EnablePlaybackRemuxing:         &allowRemuxing,
 		ExtractionThreadCount:          &extractionThreads,
-		TranscodingTempPathExclusions: s.cfg.TranscodingTempPathExclusions(),
-		AuthorizedDeviceIDs:           s.managedHardware.authorizedDeviceIDs(),
-		AvailableDeviceIDs:            s.managedHardware.availableDeviceIDs(),
-		LegacyHardwareDefault:         s.managedHardware.legacyDefault(),
+		TranscodingTempPathExclusions:  s.cfg.TranscodingTempPathExclusions(),
+		AuthorizedDeviceIDs:            s.managedHardware.authorizedDeviceIDs(),
+		AvailableDeviceIDs:             s.managedHardware.availableDeviceIDs(),
+		LegacyHardwareDefault:          s.managedHardware.legacyDefault(),
 	}
 	store, err := settings.New(ctx, s.db, s.library, settings.Values{
 		ServerName: s.cfg.ServerName, MaxBitrate: limits.MaxBitrate,

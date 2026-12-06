@@ -11,74 +11,57 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/moooyo/goby/internal/commanddomain"
 )
 
 func TestBackgroundClipHardwareCheckRunsAfterProcessCapacity(t *testing.T) {
-	for _, native := range []bool{false, true} {
-		name := "conventional"
-		if native {
-			name = "native"
+	governor := newMediaProcessAdmission(1, 1, 4)
+	ctx, cancel := context.WithTimeout(WithBackgroundProcess(context.Background()), 10*time.Second)
+	defer cancel()
+	release := mediaProcessAdmissionTestAcquire(t, governor, ctx)
+	var releaseOnce sync.Once
+	defer releaseOnce.Do(release)
+	var available atomic.Bool
+	available.Store(true)
+	var checks atomic.Int32
+	rejected := errors.New("captured device was replaced")
+	ctx = backgroundClipHardwareContext(ctx, true, func(work context.Context) error {
+		checks.Add(1)
+		if err := work.Err(); err != nil {
+			return err
 		}
-		t.Run(name, func(t *testing.T) {
-			governor := newMediaProcessAdmission(1, 1, 4)
-			ctx, cancel := context.WithTimeout(WithBackgroundProcess(context.Background()), 10*time.Second)
-			defer cancel()
-			release := mediaProcessAdmissionTestAcquire(t, governor, ctx)
-			var releaseOnce sync.Once
-			defer releaseOnce.Do(release)
-			var available atomic.Bool
-			available.Store(true)
-			var checks atomic.Int32
-			rejected := errors.New("captured device was replaced")
-			ctx = backgroundClipHardwareContext(ctx, true, func(work context.Context) error {
-				checks.Add(1)
-				if err := work.Err(); err != nil {
-					return err
-				}
-				if !available.Load() {
-					return rejected
-				}
-				return nil
-			})
-			command := exec.CommandContext(ctx, "/must-never-spawn")
-			var unknown atomic.Uint64
-			done := make(chan error, 1)
-			go func() {
-				var process *mediaProcess
-				var err error
-				if native {
-					process, err = startNativeMediaProcessWithCounter(ctx, command, governor, &commanddomain.CommandScope{}, &unknown)
-				} else {
-					process, err = startMediaProcessWithAdmission(ctx, command, governor, false)
-				}
-				if process != nil {
-					err = errors.Join(err, errors.New("rejected hardware created a process owner"), process.Close())
-				}
-				done <- err
-			}()
-			defer func() {
-				cancel()
-				releaseOnce.Do(release)
-			}()
-			mediaProcessAdmissionTestWait(t, governor, 1, 1, 1)
-			if checks.Load() != 0 {
-				t.Fatal("hardware was checked before the process capacity wait")
-			}
-			available.Store(false)
-			releaseOnce.Do(release)
-			select {
-			case err := <-done:
-				if !errors.Is(err, rejected) || command.Process != nil || checks.Load() != 1 || unknown.Load() != 0 {
-					t.Fatalf("hardware rejection did not prevent process start: checks=%d error=%v", checks.Load(), err)
-				}
-			case <-ctx.Done():
-				t.Fatal("hardware rejection did not retire its pending process admission")
-			}
-			mediaProcessAdmissionTestWait(t, governor, 0, 0, 0)
-		})
+		if !available.Load() {
+			return rejected
+		}
+		return nil
+	})
+	command := exec.CommandContext(ctx, "/must-never-spawn")
+	done := make(chan error, 1)
+	go func() {
+		process, err := startMediaProcessWithAdmission(ctx, command, governor, false)
+		if process != nil {
+			err = errors.Join(err, errors.New("rejected hardware created a process owner"), process.Close())
+		}
+		done <- err
+	}()
+	defer func() {
+		cancel()
+		releaseOnce.Do(release)
+	}()
+	mediaProcessAdmissionTestWait(t, governor, 1, 1, 1)
+	if checks.Load() != 0 {
+		t.Fatal("hardware was checked before the process capacity wait")
 	}
+	available.Store(false)
+	releaseOnce.Do(release)
+	select {
+	case err := <-done:
+		if !errors.Is(err, rejected) || command.Process != nil || checks.Load() != 1 {
+			t.Fatalf("hardware rejection did not prevent process start: checks=%d error=%v", checks.Load(), err)
+		}
+	case <-ctx.Done():
+		t.Fatal("hardware rejection did not retire its pending process admission")
+	}
+	mediaProcessAdmissionTestWait(t, governor, 0, 0, 0)
 }
 
 func TestBackgroundClipHardwareCheckRunsAfterSourceAndCapacityWaits(t *testing.T) {

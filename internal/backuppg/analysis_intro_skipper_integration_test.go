@@ -193,7 +193,7 @@ func TestPostgreSQLAnalysisIntroSkipperHistorySurvivesRawRestore(t *testing.T) {
 		AND (SELECT evidence->'Result'=$1::jsonb FROM analysis_intro_audit WHERE item_id='native-item-1')
 		AND (SELECT count(*)=2 FROM analysis_detection_sources WHERE item_id='native-item-1')
 		AND (SELECT get_byte(payload,4)=4 FROM analysis_feature_cache WHERE item_id='native-item-1')
-		AND (SELECT execution->>'Version'='5' AND NOT (profile ? 'IntroSkipper') FROM analysis_run_profiles WHERE run_id=repeat('b',32))`, result).Scan(&exact); err != nil || !exact {
-		t.Fatalf("restore changed native pair evidence or reinterpreted v5 history: %v", err)
+		AND (SELECT execution->>'Version'='6' AND (profile ? 'IntroSkipper') FROM analysis_run_profiles WHERE run_id=repeat('b',32))`, result).Scan(&exact); err != nil || !exact {
+		t.Fatalf("restore changed native pair evidence or analysis run profile: %v", err)
 	}
 }

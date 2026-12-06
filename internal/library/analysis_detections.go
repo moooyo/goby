@@ -10,20 +10,11 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/moooyo/goby/internal/identity"
-	"github.com/moooyo/goby/internal/introdetect"
 	"github.com/moooyo/goby/internal/introskipper"
-	"github.com/moooyo/goby/internal/media"
 )
 
-// AnalysisStoredResult is an audit fact, not worker authority. A library-level
-// abstention has a Reason and deliberately has no invented content identity.
-type AnalysisStoredResult struct {
-	Version string
-	Episode introdetect.EpisodeResult
-	Reason  string
-}
 type AnalysisAuditEvidence struct {
-	Result   *AnalysisStoredResult
+	Result   *AnalysisStoredIntroSkipperResult
 	Decision *AnalysisDecision
 }
 
@@ -37,122 +28,6 @@ func analysisAbstentionReason(reason string) bool {
 		return true
 	}
 	return false
-}
-func analysisMatcherReason(reason introdetect.Reason) bool {
-	switch reason {
-	case introdetect.DuplicateIdentity, introdetect.InsufficientEpisodes, introdetect.MissingAudio, introdetect.MissingVisual, introdetect.IncompatibleProfile, introdetect.NoRepeatedInterval, introdetect.LowAudioEntropy, introdetect.InsufficientAudio, introdetect.InsufficientVisual, introdetect.LowVisualDiversity, introdetect.AudioWithoutVisual, introdetect.InsufficientConsensus, introdetect.WeakAudioEvidence, introdetect.WeakVisualEvidence, introdetect.ShortInterval, introdetect.CompetingIntervals, introdetect.AnalysisBoundary, introdetect.OverlongRepeat, introdetect.CandidateSearchLimited, "source_timeline_unproven":
-		return true
-	case introdetect.InsufficientVisualAnchors, introdetect.PeriodicVisualEvidence, introdetect.InconsistentTimeAlignment:
-		return true
-	}
-	return false
-}
-func validateAnalysisReasons(reasons []introdetect.Reason) bool {
-	if reasons == nil {
-		return false
-	}
-	seen := map[introdetect.Reason]bool{}
-	for _, reason := range reasons {
-		if !analysisMatcherReason(reason) || seen[reason] {
-			return false
-		}
-		seen[reason] = true
-	}
-	return true
-}
-func analysisInterval(interval introdetect.Interval, duration int64) bool {
-	return interval.StartTicks >= 0 && interval.EndTicks > interval.StartTicks && interval.EndTicks <= min(duration, 600*media.TicksPerSecond)
-}
-func validateAnalysisCandidate(candidate introdetect.Candidate) bool {
-	options := introdetect.DefaultOptions()
-	minimum, maximum, window := options.MinDurationTicks, options.MaxDurationTicks, options.WindowTicks
-	pairs := candidate.Metrics.PairCount
-	if candidate.VisualEvidence != nil {
-		minimum, maximum, window = 8*media.TicksPerSecond, 90*media.TicksPerSecond, 120*media.TicksPerSecond
-		pairs = candidate.VisualEvidence.PairCount
-		if candidate.Metrics != (introdetect.Metrics{}) {
-			return false
-		}
-	} else if candidate.Metrics.AudioDistinct < 12 || candidate.Metrics.AudioSamples < candidate.Metrics.AudioDistinct {
-		return false
-	}
-	duration := candidate.Interval.EndTicks - candidate.Interval.StartTicks
-	if !analysisInterval(candidate.Interval, window) || duration < minimum || duration > maximum || !analysisOpaque(candidate.GroupID, 256) || candidate.Status != introdetect.Qualified && candidate.Status != introdetect.Review || !validateAnalysisReasons(candidate.Reasons) || !introdetect.ValidateCandidateEvidence(candidate, options) || len(candidate.Support) < options.MinSupport || len(candidate.Support) > 32 || pairs != len(candidate.Support)*(len(candidate.Support)-1)/2 {
-		return false
-	}
-	episodes, sources, contents := map[string]bool{}, map[string]bool{}, map[string]bool{}
-	for _, reason := range candidate.Reasons {
-		if reason == "source_timeline_unproven" {
-			return false
-		}
-	}
-	for _, support := range candidate.Support {
-		span := support.Interval.EndTicks - support.Interval.StartTicks
-		if candidate.VisualEvidence != nil && span != duration {
-			return false
-		}
-		if !analysisOpaque(support.EpisodeKey, 512) || !analysisOpaque(support.SourceKey, 256) || !analysisSHA(support.ContentIdentity) || !analysisInterval(support.Interval, window) || span < minimum || span > maximum || (candidate.VisualEvidence == nil && candidate.Status == introdetect.Qualified && span < options.AutoMinDurationTicks) || episodes[support.EpisodeKey] || sources[support.SourceKey] || contents[support.ContentIdentity] {
-			return false
-		}
-		episodes[support.EpisodeKey] = true
-		sources[support.SourceKey] = true
-		contents[support.ContentIdentity] = true
-	}
-	return true
-}
-
-func validateAnalysisStoredResult(value AnalysisStoredResult) error {
-	episode := value.Episode
-	if value.Version != introdetect.Version || !analysisOpaque(episode.SourceKey, 256) || (episode.EpisodeKey != "" && !analysisOpaque(episode.EpisodeKey, 512)) || !validateAnalysisReasons(episode.Reasons) || episode.Candidates == nil || len(episode.Candidates) > 128 {
-		return ErrInvalidInput
-	}
-	if value.Reason != "" {
-		if !analysisAbstentionReason(value.Reason) || episode.Status != introdetect.NoResult || len(episode.Candidates) != 0 || len(episode.Reasons) != 0 || episode.ContentIdentity != "" {
-			return ErrInvalidInput
-		}
-		return nil
-	}
-	if !analysisOpaque(episode.EpisodeKey, 512) || !analysisSHA(episode.ContentIdentity) {
-		return ErrInvalidInput
-	}
-	switch episode.Status {
-	case introdetect.Qualified:
-		if len(episode.Candidates) != 1 || len(episode.Reasons) != 0 || episode.Candidates[0].Status != introdetect.Qualified {
-			return ErrInvalidInput
-		}
-	case introdetect.Review:
-		if len(episode.Candidates) == 0 {
-			return ErrInvalidInput
-		}
-	case introdetect.NoResult:
-		if len(episode.Candidates) != 0 {
-			return ErrInvalidInput
-		}
-	default:
-		return ErrInvalidInput
-	}
-	for _, reason := range episode.Reasons {
-		if reason == "source_timeline_unproven" && (episode.Status != introdetect.NoResult || len(episode.Candidates) != 0) {
-			return ErrInvalidInput
-		}
-	}
-	groups := map[string]bool{}
-	for _, candidate := range episode.Candidates {
-		if !validateAnalysisCandidate(candidate) || groups[candidate.GroupID] {
-			return ErrInvalidInput
-		}
-		groups[candidate.GroupID] = true
-		found := false
-		for _, support := range candidate.Support {
-			if support.SourceKey == episode.SourceKey {
-				found = support.EpisodeKey == episode.EpisodeKey && support.ContentIdentity == episode.ContentIdentity && support.Interval == candidate.Interval
-			}
-		}
-		if !found {
-			return ErrInvalidInput
-		}
-	}
-	return nil
 }
 
 func ValidateStoredAnalysisResult(raw []byte, status string, start, end *int64) error {
@@ -299,7 +174,7 @@ type analysisDetectionRecord struct {
 func projectAnalysisDetectionRecord(result *AnalysisDetection, decisionRevision int64, record analysisDetectionRecord) (current, allowEmpty bool, err error) {
 	result.Revision = strconv.FormatInt(max(record.revision, decisionRevision), 10)
 	result.Status, result.UpdatedAt = record.status, record.updated
-	facts, decoded, nativeCandidate, decodeErr := decodeAnalysisStoredResultWithNative(record.raw)
+	facts, nativeCandidate, decodeErr := decodeAnalysisStoredResultWithNative(record.raw)
 	if decodeErr != nil || !analysisStoredFactsMatch(facts, result.Status, record.start, record.end) {
 		return false, false, ErrUnavailable
 	}
@@ -310,17 +185,7 @@ func projectAnalysisDetectionRecord(result *AnalysisDetection, decisionRevision 
 	if facts.Reason != "" {
 		result.Reasons = append(result.Reasons, facts.Reason)
 	}
-	if decoded == nil && facts.Version != introskipper.Version {
-		result.Status = "stale"
-		result.Reasons = append(result.Reasons, "algorithm_changed")
-		return false, false, nil
-	}
-	if facts.Version == introskipper.Version {
-		result.IntroSkipperCandidate = nativeCandidate
-	} else if len(decoded.Episode.Candidates) > 0 {
-		candidate := decoded.Episode.Candidates[0]
-		result.Candidate = &candidate
-	}
+	result.IntroSkipperCandidate = nativeCandidate
 	return true, facts.Reason != "", nil
 }
 

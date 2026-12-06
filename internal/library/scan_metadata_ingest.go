@@ -196,10 +196,10 @@ const queueScanMetadataImportSQL = `INSERT INTO local_metadata_ingest
 	parent_number_defined=EXCLUDED.parent_number_defined,
 	import_nfo=EXCLUDED.import_nfo OR ($10::boolean AND local_metadata_ingest.import_nfo),
 	import_images=EXCLUDED.import_images,enrich_online=EXCLUDED.enrich_online,
-	nfo_attempts=CASE WHEN `+sameMetadataIngestSourceSQL+` THEN local_metadata_ingest.nfo_attempts ELSE 0 END,
-	nfo_retry_at=CASE WHEN `+sameMetadataIngestSourceSQL+` THEN local_metadata_ingest.nfo_retry_at ELSE '-infinity' END,
-	images_attempts=CASE WHEN `+sameMetadataIngestSourceSQL+` THEN local_metadata_ingest.images_attempts ELSE 0 END,
-	images_retry_at=CASE WHEN `+sameMetadataIngestSourceSQL+` THEN local_metadata_ingest.images_retry_at ELSE '-infinity' END`
+	nfo_attempts=CASE WHEN ` + sameMetadataIngestSourceSQL + ` THEN local_metadata_ingest.nfo_attempts ELSE 0 END,
+	nfo_retry_at=CASE WHEN ` + sameMetadataIngestSourceSQL + ` THEN local_metadata_ingest.nfo_retry_at ELSE '-infinity' END,
+	images_attempts=CASE WHEN ` + sameMetadataIngestSourceSQL + ` THEN local_metadata_ingest.images_attempts ELSE 0 END,
+	images_retry_at=CASE WHEN ` + sameMetadataIngestSourceSQL + ` THEN local_metadata_ingest.images_retry_at ELSE '-infinity' END`
 
 // A request is visible to background work only after the same scan's terminal
 // checkpoint. Item writes and their request share the original scan transaction.

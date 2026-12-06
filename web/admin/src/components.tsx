@@ -26,7 +26,7 @@ export function ErrorNotice({ error, retry }: { error: unknown; retry?: () => vo
   return (
     <Alert
       severity="error"
-      sx={{ alignItems: 'flex-start', '& .MuiAlert-message': { minWidth: 0, overflowWrap: 'anywhere' } }}
+      sx={{ alignItems: 'flex-start' }}
       action={retry ? <Button color="inherit" size="small" onClick={retry} startIcon={<RefreshRounded fontSize="small" />}>Retry</Button> : undefined}
     >
       {errorText(error)}

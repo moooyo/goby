@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/moooyo/goby/internal/introdetect"
 	"github.com/moooyo/goby/internal/introskipper"
 	"github.com/moooyo/goby/internal/media"
 )
@@ -17,13 +16,6 @@ func analysisAdmissionTestIntroExecution() AnalysisExecutionProfile {
 	return AnalysisExecutionProfile{Version: AnalysisExecutionProfileVersion, Available: true,
 		FFmpegSHA256: strings.Repeat("a1", 32), FingerprintSHA256: strings.Repeat("a1", 32),
 		DetectorVersion: introskipper.Version, IntroSkipperOptions: introskipper.DefaultOptions(), IntroProfile: "intro-skipper-extraction-v1"}
-}
-
-func analysisLegacyTestIntroExecution() AnalysisExecutionProfile {
-	return AnalysisExecutionProfile{Version: 5, Available: true,
-		FFmpegSHA256: strings.Repeat("a1", 32), FFprobeSHA256: strings.Repeat("b2", 32), FingerprintSHA256: strings.Repeat("c3", 32),
-		DetectorVersion: introdetect.Version, DetectorOptions: introdetect.DefaultOptions(),
-		VisualIntervalTicks: media.TicksPerSecond / 2, IntroProfile: "intro-extraction-v5"}
 }
 
 func analysisAdmissionTestPreviewExecution() AnalysisExecutionProfile {
@@ -64,10 +56,8 @@ func TestAnalysisExecutionProfileRequiresTheClosedAvailableContract(t *testing.T
 		func(p *AnalysisExecutionProfile) { p.FingerprintSHA256 = strings.Repeat("c3", 32) },
 		func(p *AnalysisExecutionProfile) { p.FFprobeSHA256 = strings.Repeat("b2", 32) },
 		func(p *AnalysisExecutionProfile) { p.DetectorVersion = "different-detector" },
-		func(p *AnalysisExecutionProfile) { p.DetectorOptions.MaxComparisons-- },
 		func(p *AnalysisExecutionProfile) { p.IntroSkipperOptions = introskipper.Options{} },
 		func(p *AnalysisExecutionProfile) { p.IntroSkipperOptions.MaximumIntroDuration = 0 },
-		func(p *AnalysisExecutionProfile) { p.VisualIntervalTicks = media.TicksPerSecond },
 		func(p *AnalysisExecutionProfile) { p.IntroProfile = " leading-profile" },
 		func(p *AnalysisExecutionProfile) { p.IntroProfile = "profile\u0085" },
 		func(p *AnalysisExecutionProfile) { p.IntroProfile = string([]byte{0xff}) },
@@ -83,10 +73,8 @@ func TestAnalysisExecutionProfileRequiresTheClosedAvailableContract(t *testing.T
 	}
 	for _, mutate := range []func(*AnalysisExecutionProfile){
 		func(p *AnalysisExecutionProfile) { p.FingerprintSHA256 = strings.Repeat("c3", 32) },
-		func(p *AnalysisExecutionProfile) { p.DetectorVersion = introdetect.Version },
-		func(p *AnalysisExecutionProfile) { p.DetectorOptions = introdetect.DefaultOptions() },
+		func(p *AnalysisExecutionProfile) { p.DetectorVersion = introskipper.Version },
 		func(p *AnalysisExecutionProfile) { p.IntroSkipperOptions = introskipper.DefaultOptions() },
-		func(p *AnalysisExecutionProfile) { p.VisualIntervalTicks = media.TicksPerSecond / 2 },
 		func(p *AnalysisExecutionProfile) { p.IntroProfile = "intro-extraction-v1" },
 		func(p *AnalysisExecutionProfile) { p.PreviewProfile = "" },
 		func(p *AnalysisExecutionProfile) { p.PreviewProfile = "different-preview-profile" },
@@ -118,10 +106,8 @@ func TestAnalysisExecutionUnavailableProfilesCarryOnlyAReason(t *testing.T) {
 			func(p *AnalysisExecutionProfile) { p.IntroProfile = "fabricated-profile" },
 			func(p *AnalysisExecutionProfile) { p.PreviewProfile = media.PreviewAnalysisProfile },
 			func(p *AnalysisExecutionProfile) { p.PreviewWidths = []int{} },
-			func(p *AnalysisExecutionProfile) { p.DetectorVersion = introdetect.Version },
-			func(p *AnalysisExecutionProfile) { p.DetectorOptions.MinSupport = 3 },
+			func(p *AnalysisExecutionProfile) { p.DetectorVersion = introskipper.Version },
 			func(p *AnalysisExecutionProfile) { p.IntroSkipperOptions = introskipper.DefaultOptions() },
-			func(p *AnalysisExecutionProfile) { p.VisualIntervalTicks = 1 },
 		} {
 			invalid := profile
 			mutate(&invalid)
@@ -165,11 +151,11 @@ func TestStoredAnalysisAdmissionRequiresExactCompleteJSON(t *testing.T) {
 		{"execution duplicate", profileRaw, bytes.Replace(executionRaw, []byte(`"Available":true`), []byte(`"Available":true,"Available":true`), 1)},
 		{"execution missing", profileRaw, bytes.Replace(executionRaw, []byte(`"UnavailableReason":"",`), nil, 1)},
 		{"execution unknown", profileRaw, append([]byte(`{"Unknown":0,`), executionRaw[1:]...)},
-		{"nested detector case", profileRaw, bytes.Replace(executionRaw, []byte(`"MaxEpisodes"`), []byte(`"maxEpisodes"`), 1)},
-		{"nested detector duplicate", profileRaw, bytes.Replace(executionRaw, []byte(`"MaxEpisodes":0`), []byte(`"MaxEpisodes":0,"MaxEpisodes":0`), 1)},
-		{"nested detector missing", profileRaw, bytes.Replace(executionRaw, []byte(`"MaxEpisodes":0,`), nil, 1)},
-		{"nested detector unknown", profileRaw, bytes.Replace(executionRaw, []byte(`"DetectorOptions":{`), []byte(`"DetectorOptions":{"Unknown":0,`), 1)},
-		{"nested detector null", profileRaw, bytes.Replace(executionRaw, []byte(`"MaxEpisodes":0`), []byte(`"MaxEpisodes":null`), 1)},
+		{"nested detector case", profileRaw, bytes.Replace(executionRaw, []byte(`"AnalysisPercent"`), []byte(`"analysisPercent"`), 1)},
+		{"nested detector duplicate", profileRaw, bytes.Replace(executionRaw, []byte(`"AnalysisPercent":25`), []byte(`"AnalysisPercent":25,"AnalysisPercent":25`), 1)},
+		{"nested detector missing", profileRaw, bytes.Replace(executionRaw, []byte(`"AnalysisPercent":25,`), nil, 1)},
+		{"nested detector unknown", profileRaw, bytes.Replace(executionRaw, []byte(`"IntroSkipperOptions":{`), []byte(`"IntroSkipperOptions":{"Unknown":0,`), 1)},
+		{"nested detector null", profileRaw, bytes.Replace(executionRaw, []byte(`"AnalysisPercent":25`), []byte(`"AnalysisPercent":null`), 1)},
 		{"null profile", []byte(`null`), executionRaw},
 		{"null execution", profileRaw, []byte(`null`)},
 		{"trailing JSON", profileRaw, append(append([]byte(nil), executionRaw...), []byte(` {}`)...)},

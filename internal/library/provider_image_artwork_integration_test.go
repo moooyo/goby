@@ -235,4 +235,3 @@ func TestInspectImageForSingleQueryFastPathAndFallbacks(t *testing.T) {
 		t.Fatalf("managed artwork fallback inspect = %+v fast=%t err=%v (want tag %s)", managedImg, fast, err, wantTag)
 	}
 }
-

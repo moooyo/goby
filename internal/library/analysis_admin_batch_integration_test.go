@@ -4,6 +4,8 @@ package library
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,7 +19,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/moooyo/goby/internal/introdetect"
+	"github.com/moooyo/goby/internal/introskipper"
 	"github.com/moooyo/goby/internal/media"
 )
 
@@ -49,33 +51,60 @@ func analysisAdminBatchSerialItems(t *testing.T, f analysisAdminFixture, ids []s
 
 func analysisAdminBatchSeedReview(t *testing.T, f analysisAdminFixture, index int) {
 	t.Helper()
-	var raw []byte
-	var episode, source, content string
-	if err := f.pool.QueryRow(f.ctx, `SELECT d.result,s.episode_key,s.source_revision,s.content_sha256
-		FROM analysis_detections d JOIN analysis_detection_sources s ON s.item_id=d.item_id
-		WHERE d.item_id=$1 AND s.source_item_id=$2`, f.ids[0], f.ids[index]).Scan(&raw, &episode, &source, &content); err != nil {
+	tx, err := f.store.beginAnalysisAdminRead(f.ctx, f.actor)
+	if err != nil {
 		t.Fatal(err)
 	}
-	var value AnalysisStoredResult
+	defer rollback(tx)
+	peerIdx := 0
+	if index == 0 {
+		peerIdx = 1
+	}
+	targetSource, err := readAnalysisSourceUsing(f.ctx, tx, unrestrictedLibraryAccess(), f.ids[index], false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerSource, err := readAnalysisSourceUsing(f.ctx, tx, unrestrictedLibraryAccess(), f.ids[peerIdx], false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	var raw []byte
+	if err := f.pool.QueryRow(f.ctx, `SELECT result FROM analysis_detections WHERE item_id=$1`, f.ids[0]).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	var value AnalysisStoredIntroSkipperResult
 	if err := json.Unmarshal(raw, &value); err != nil {
 		t.Fatal(err)
 	}
-	value.Episode.EpisodeKey, value.Episode.SourceKey, value.Episode.ContentIdentity = episode, source, content
-	raw, err := json.Marshal(value)
+	targetDigest := sha256.Sum256([]byte(fmt.Sprintf("video:analysis-source-%d", index+1)))
+	peerDigest := sha256.Sum256([]byte(fmt.Sprintf("video:analysis-source-%d", peerIdx+1)))
+	interval := value.Episode.Candidate.Interval
+	pair := []introskipper.Support{
+		{EpisodeKey: targetSource.EpisodeKey, SourceKey: targetSource.SourceRevision, ContentIdentity: hex.EncodeToString(targetDigest[:]), AlgorithmProfile: "intro-skipper-extraction-v1", Interval: interval},
+		{EpisodeKey: peerSource.EpisodeKey, SourceKey: peerSource.SourceRevision, ContentIdentity: hex.EncodeToString(peerDigest[:]), AlgorithmProfile: "intro-skipper-extraction-v1", Interval: interval},
+	}
+	value.Episode.EpisodeKey, value.Episode.SourceKey, value.Episode.ContentIdentity, value.Episode.DurationTicks =
+		targetSource.EpisodeKey, targetSource.SourceRevision, pair[0].ContentIdentity, targetSource.DurationTicks
+	value.Episode.Candidate.Support = pair
+	raw, err = json.Marshal(value)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.pool.Exec(f.ctx, `INSERT INTO analysis_detections(item_id,revision,source_revision,profile_fingerprint,
-		profile_revision,publication_epoch,child_id,cohort_revision,status,result,start_ticks,end_ticks)
-		SELECT $2,revision,$3,profile_fingerprint,profile_revision,publication_epoch,child_id,cohort_revision,status,$4,start_ticks,end_ticks
-		FROM analysis_detections WHERE item_id=$1`, f.ids[0], f.ids[index], source, raw); err != nil {
+		profile_revision,publication_epoch,child_id,cohort_revision,status,result,start_ticks,end_ticks,auto_published)
+		SELECT $2,revision,$3,profile_fingerprint,profile_revision,publication_epoch,child_id,cohort_revision,status,$4,start_ticks,end_ticks,auto_published
+		FROM analysis_detections WHERE item_id=$1`, f.ids[0], f.ids[index], targetSource.SourceRevision, raw); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.pool.Exec(f.ctx, `INSERT INTO analysis_detection_sources(item_id,source_item_id,library_id,root_id,
-		source_revision,hierarchy_revision,episode_key,content_sha256)
-		SELECT $2,source_item_id,library_id,root_id,source_revision,hierarchy_revision,episode_key,content_sha256
-		FROM analysis_detection_sources WHERE item_id=$1`, f.ids[0], f.ids[index]); err != nil {
-		t.Fatal(err)
+	for i, src := range []AnalysisSource{targetSource, peerSource} {
+		if _, err := f.pool.Exec(f.ctx, `INSERT INTO analysis_detection_sources(item_id,source_item_id,library_id,root_id,
+			source_revision,hierarchy_revision,episode_key,content_sha256)
+			VALUES($1,$2,$3,$4,$5,$6,$7,$8)`, f.ids[index], src.ItemID, src.LibraryID, src.RootID, src.SourceRevision, src.HierarchyRevision, src.EpisodeKey, pair[i].ContentIdentity); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -141,7 +170,7 @@ func TestAnalysisAdminBatchInventoryMatchesSerialProjectionAcrossMixedItems(t *t
 		t.Fatalf("mixed inventory differs from ordered serial projection: got=%+v want=%+v error=%v", page, want, err)
 	}
 	if want[0].Type != "Video" || want[2].Type != "Movie" || want[3].Type != "Episode" ||
-		want[0].Detection.Status != "not_analyzed" || want[3].Detection.Candidate == nil || !want[3].Detection.Suppressed ||
+		want[0].Detection.Status != "not_analyzed" || want[3].Detection.IntroSkipperCandidate == nil || !want[3].Detection.Suppressed ||
 		want[3].Detection.Revision != "9007199254740994" || want[3].Detection.ManualRevision != "9007199254740993" ||
 		want[3].Detection.Effective == nil || want[3].Detection.Effective.Provenance != "Manual" ||
 		want[1].Detection.Effective == nil || want[1].Detection.Effective.Provenance != "Chapter" {
@@ -166,27 +195,8 @@ func TestAnalysisAdminBatchInventoryMatchesSerialProjectionAcrossMixedItems(t *t
 
 func TestAnalysisAdminBatchInventoryRetainsQualifiedEvidenceWithoutDetectedAuthority(t *testing.T) {
 	f := newAnalysisAdminFixture(t)
-	review := f.seedReview(t)
-	value := analysisDetectionTestValue(introdetect.Qualified)
-	support := value.Episode.Candidates[0].Support
-	if len(support) != len(review.Detection.Candidate.Support) {
-		t.Fatal("qualified fixture requires the same independent support population")
-	}
-	for index := range support {
-		original := review.Detection.Candidate.Support[index]
-		support[index].EpisodeKey, support[index].SourceKey, support[index].ContentIdentity = original.EpisodeKey, original.SourceKey, original.ContentIdentity
-	}
-	value.Episode.EpisodeKey, value.Episode.SourceKey, value.Episode.ContentIdentity = support[0].EpisodeKey, support[0].SourceKey, support[0].ContentIdentity
-	raw, err := json.Marshal(value)
-	if err != nil {
-		t.Fatal(err)
-	}
-	interval := value.Episode.Candidates[0].Interval
-	if err := ValidateStoredAnalysisResult(raw, "qualified", &interval.StartTicks, &interval.EndTicks); err != nil {
-		t.Fatal("qualified fixture violates the stored result contract", err)
-	}
-	if _, err := f.pool.Exec(f.ctx, `UPDATE analysis_detections SET status='qualified',result=$2,start_ticks=$3,end_ticks=$4,auto_published=true
-		WHERE item_id=$1`, f.ids[0], raw, interval.StartTicks, interval.EndTicks); err != nil {
+	f.seedReview(t)
+	if _, err := f.pool.Exec(f.ctx, `UPDATE analysis_detections SET auto_published=true WHERE item_id=$1`, f.ids[0]); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.pool.Exec(f.ctx, `UPDATE libraries SET options=jsonb_set(options,'{EnableIntroDetection}','true'::jsonb) WHERE id=$1`, f.libraryID); err != nil {
@@ -198,7 +208,7 @@ func TestAnalysisAdminBatchInventoryRetainsQualifiedEvidenceWithoutDetectedAutho
 	}
 	want, err := readAnalysisAdminItem(f.ctx, tx, f.ids[0])
 	rollback(tx)
-	if err != nil || want.Detection.Status != "qualified" || want.Detection.Candidate == nil ||
+	if err != nil || want.Detection.Status != "qualified" || want.Detection.IntroSkipperCandidate == nil ||
 		want.Detection.Effective == nil || want.Detection.Effective.Provenance != "Detected" {
 		t.Fatalf("serial fixture did not expose qualified detected authority: %+v %v", want.Detection, err)
 	}
@@ -257,7 +267,7 @@ func TestAnalysisAdminBatchInventoryKeepsInterleavedSeasonCohortsIndependent(t *
 	}
 	want := analysisAdminBatchSerialItems(t, f, ordered)
 	for _, item := range want {
-		if item.Detection.Status != "review" || item.Detection.Candidate == nil || len(item.Detection.Candidate.Support) != 3 {
+		if item.Detection.Status != "qualified" || item.Detection.IntroSkipperCandidate == nil || len(item.Detection.IntroSkipperCandidate.Support) != 2 {
 			t.Fatalf("season fixture did not retain its current independent support: %+v", item.Detection)
 		}
 	}
@@ -313,7 +323,7 @@ func TestAnalysisAdminBatchInventoryPreservesIndexedStaleness(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := analysisAdminBatchSerialItems(t, f, f.ids[:1])[0]
-			if want.Detection.Status != "stale" || want.Detection.Candidate == nil ||
+			if want.Detection.Status != "stale" || want.Detection.IntroSkipperCandidate == nil ||
 				len(want.Detection.Reasons) == 0 || want.Detection.Reasons[len(want.Detection.Reasons)-1] != test.reason {
 				t.Fatalf("fixture did not produce the expected indexed staleness: %+v", want.Detection)
 			}
@@ -479,7 +489,7 @@ func TestAnalysisAdminBatchInventoryQueryCountDoesNotGrowWithinOneSeason(t *test
 			t.Fatalf("read page of %d current shared-season detections: %+v %v", limit, page, err)
 		}
 		for _, item := range page.Items {
-			if item.Detection.Status != "review" || item.Detection.Candidate == nil || len(item.Previews) != 3 {
+			if item.Detection.Status != "qualified" || item.Detection.IntroSkipperCandidate == nil || len(item.Previews) != 3 {
 				t.Fatalf("query count fixture did not hydrate current evidence and previews: %+v", item)
 			}
 		}

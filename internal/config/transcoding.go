@@ -19,8 +19,8 @@ type TranscodingConfig struct {
 	Enabled bool
 	// ExplicitlyDisabled distinguishes an explicit GOBY_TRANSCODING_ENABLED=false
 	// deployment from an uninitialized zero-valued TranscodingConfig struct.
-	ExplicitlyDisabled  bool
-	NativeHLS3SPilot    bool
+	ExplicitlyDisabled    bool
+	NativeHLS3SPilot      bool
 	GeneratedHLSWindows   bool
 	CacheDirectory        string
 	Threads               int
@@ -50,13 +50,13 @@ type TranscodingConfig struct {
 	DisableVideoPlaybackTranscoding bool
 	DisableAudioPlaybackTranscoding bool
 	DisablePlaybackRemuxing         bool
-	DisableHevcEncoding         bool
-	DisableHardwareEncoding     bool
-	DisableSubtitleExtraction   bool
-	DisableAttachmentExtraction bool
-	CodecConfigurations         transcode.CodecConfigurations
-	EnableThrottling            bool
-	ExtractionThreadCount       int
+	DisableHevcEncoding             bool
+	DisableHardwareEncoding         bool
+	DisableSubtitleExtraction       bool
+	DisableAttachmentExtraction     bool
+	CodecConfigurations             transcode.CodecConfigurations
+	EnableThrottling                bool
+	ExtractionThreadCount           int
 	// The presence bit distinguishes a legacy omitted value from explicit
 	// automatic decoder threads without entering managed settings or output IDs.
 	ExtractionThreadCountSet bool

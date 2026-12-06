@@ -31,11 +31,7 @@ import './backup-policy.css';
 
 const pageSize = 25;
 const sectionSpacing = { p: { xs: 2, sm: 2.5 } };
-const paginationStyles = {
-  borderTop: 1, borderColor: 'divider',
-  '& .MuiTablePagination-toolbar': { flexWrap: 'wrap', justifyContent: 'flex-end', px: 2 },
-  '& .MuiTablePagination-spacer': { display: { xs: 'none', sm: 'block' } },
-};
+const paginationStyles = { borderTop: 1, borderColor: 'divider' };
 const recoveryMessages: Record<string, string> = {
   storage_unavailable: 'Backup storage is unavailable. Ask the server operator to check the backup storage configuration.',
   tools_unavailable: 'Backup tools are unavailable. Ask the server operator to install the required recovery tools.',
@@ -927,10 +923,10 @@ export function BackupsPage({ currentUserId, onNavigationGuardChange }: { curren
               {operations.map((operation) => <Box component="li" key={operation.Id} data-testid={`operation-${operation.Id}`} sx={{ ...sectionSpacing, borderTop: 1, borderColor: 'divider' }}>
                 <Stack direction="row" sx={{ gap: 1, justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap' }}><Typography variant="h4" component="h3" sx={{ fontSize: 14 }}>{kindLabels[operation.Kind]}</Typography><StateChip state={operation.State} /></Stack>
                 <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>{phaseLabels[operation.Phase]}</Typography>
-                {activeOperation(operation) && <LinearProgress aria-label={`${kindLabels[operation.Kind]} in progress`} sx={{ mt: 1.25, mb: 1.5, '@media (prefers-reduced-motion: reduce)': { '& .MuiLinearProgress-bar': { animation: 'none' } } }} />}
+                {activeOperation(operation) && <LinearProgress aria-label={`${kindLabels[operation.Kind]} in progress`} sx={{ mt: 1.25, mb: 1.5 }} />}
                 <Typography variant="caption" component="div" color="text.secondary" sx={{ mt: 0.5 }}>Updated {dateTime(operation.UpdatedAt)}</Typography>
                 <Typography variant="caption" component="div" className="mono" color="text.secondary" sx={{ mt: 0.5, overflowWrap: 'anywhere' }}>{operation.Id}</Typography>
-                {(operation.Kind === 'restore' || operation.CanCancel) && <Stack direction="row" sx={{ flexWrap: 'wrap', gap: 0.5, mt: 1, mx: -1.25, '& .MuiButton-root': { px: 1.25 } }}>
+                {(operation.Kind === 'restore' || operation.CanCancel) && <Stack direction="row" sx={{ flexWrap: 'wrap', gap: 0.5, mt: 1, mx: -1.25 }}>
                   {operation.Kind === 'restore' && <Button size="small" disabled={Boolean(actionBusy)} onClick={() => setDialog({ kind: 'inspect', operationId: operation.Id })}>Inspect plan</Button>}
                   {operation.CanCancel && <Button size="small" color="error" disabled={Boolean(actionBusy) || Boolean(loadError) || loading} onClick={() => void cancel(operation)}>Cancel job</Button>}
                 </Stack>}

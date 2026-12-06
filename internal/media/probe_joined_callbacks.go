@@ -4,18 +4,12 @@ import (
 	"context"
 	"errors"
 	"os"
-
-	"github.com/moooyo/goby/internal/commanddomain"
 )
 
 // ProbeFileOwnershipAvailable is a static dispatch gate only. A true result
 // still requires the actual opaque callback/child retirement receipt.
 func ProbeFileOwnershipAvailable(ctx context.Context) bool {
-	if ctx == nil {
-		return false
-	}
-	_, required := commanddomain.CommandScopeFromContext(ctx)
-	return !required || nativeProbeRetirementCohortReady()
+	return ctx != nil
 }
 
 // ProbeFileJoinedCallbacks accepts an explicit synchronous borrowing contract.
@@ -29,9 +23,6 @@ func ProbeFileJoinedCallbacks(ctx context.Context, file *os.File, callback func(
 	}
 	if err := ctx.Err(); err != nil {
 		return probeWithRetirement(ctx, file, func(context.Context) (Info, error) { return Info{}, err })
-	}
-	if _, required := commanddomain.CommandScopeFromContext(ctx); required && !nativeProbeRetirementCohortReady() {
-		return Info{}, nil, commanddomain.ErrUnavailable
 	}
 	cohort := &probeRetirementCohort{source: file, pending: make(map[*probeRetirementChild]struct{}), drained: make(chan struct{})}
 	receipt := &ProbeRetirementReceipt{cohort: cohort}

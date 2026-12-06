@@ -235,7 +235,7 @@ func TestHTTPAdminMediaAnalysisIndexedInventoryAndDecisionUseOneCurrentItemScope
 	body := map[string]any{"Revision": detection["Revision"], "SourceRevision": detail["SourceRevision"], "ManualRevision": detection["ManualRevision"], "Action": "reject"}
 	headers := http.Header{"X-CSRF-Token": {csrf}}
 	decision := analysisHTTPObject(t, f.request(t, http.MethodPost, base+"/items/"+itemID+"/decision", body, headers, cookie), http.StatusOK)
-	if decision["ItemId"] != itemID || decision["Revision"] != "1" || decision["Suppressed"] != true || decision["Candidate"] != nil {
+	if decision["ItemId"] != itemID || decision["Revision"] != "1" || decision["Suppressed"] != true || decision["IntroSkipperCandidate"] != nil {
 		t.Fatal("initial HTTP decision did not create a real source-bound tombstone")
 	}
 	expectAPIError(t, f.request(t, http.MethodPost, base+"/items/"+itemID+"/decision", body, headers, cookie), http.StatusConflict, "analysis_conflict", false)

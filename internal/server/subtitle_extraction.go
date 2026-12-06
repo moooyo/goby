@@ -43,7 +43,7 @@ func embeddedSubtitleStream(source library.MediaFile, index int) (media.Stream, 
 
 // embeddedTextSubtitleTargets selects the requested stream plus up to 30
 // sibling embedded text subtitle streams so one FFmpeg pass populates all of
-// them within commanddomain's 32-ExtraFiles limit.
+// them within the 32-ExtraFiles budget.
 func embeddedTextSubtitleTargets(source library.MediaFile, requested media.Stream, requestedFormat string) []media.SubtitleExtractTarget {
 	targets := []media.SubtitleExtractTarget{{Stream: requested, Format: requestedFormat}}
 	if source.Item.Media == nil {

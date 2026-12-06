@@ -169,7 +169,6 @@ function SecretValue({ accessToken }: { accessToken: string }) {
         autoFocus
         onFocus={(event) => event.target.select()}
         slotProps={{ input: { readOnly: true }, htmlInput: { autoComplete: 'off', spellCheck: false, autoCapitalize: 'none' } }}
-        sx={{ '& textarea': { fontFamily: 'monospace', overflowWrap: 'anywhere' } }}
       />
       <Stack direction="row" sx={{ flexWrap: 'wrap', gap: 1 }}>
         <Button variant="outlined" startIcon={<ContentCopyRounded />} onClick={() => void copyKey()} disabled={copying}>Copy key</Button>
@@ -408,7 +407,7 @@ export function ApiKeysPage({ onNavigationGuardChange }: { onNavigationGuardChan
             const pageSize = Number(event.target.value);
             if ([25, 50, 100, 200].includes(pageSize)) setQuery((current) => ({ ...current, pageSize, page: 0 }));
           }}
-          sx={{ borderTop: 1, borderColor: 'divider', '& .MuiTablePagination-toolbar': { flexWrap: 'wrap', justifyContent: 'flex-end', px: { xs: 2, sm: 3 }, py: 1, gap: 0.5 }, '& .MuiTablePagination-spacer': { display: { xs: 'none', sm: 'block' } }, '& .MuiTablePagination-actions': { ml: { xs: 1, sm: 2 } } }}
+          sx={{ borderTop: 1, borderColor: 'divider' }}
         />}
       </Paper>
       <Box sx={{ mt: 2 }}><AccessDetails label="About application access"><Typography variant="caption">API keys grant server-wide access independently of user accounts. The complete key appears only after creation. Last used records activity, not a live connection.</Typography></AccessDetails></Box>

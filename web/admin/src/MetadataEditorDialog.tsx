@@ -100,7 +100,7 @@ function MetadataImagesDraftDialog({ saving, disabled, onKeep, onDiscard, onSave
 
 function ReviewNotice({ reason, error, disabled, onReload }: { reason: 'conflict' | 'unknown'; error: unknown; disabled: boolean; onReload: () => void }) {
   return (
-    <Alert severity="warning" sx={{ '& .MuiAlert-message': { minWidth: 0 } }}>
+    <Alert severity="warning">
       <Typography variant="body2">
         {reason === 'conflict'
           ? 'This metadata changed after you opened it. Your draft is still here. Reload the latest metadata and review it before saving again.'

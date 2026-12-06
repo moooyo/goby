@@ -45,16 +45,16 @@ const selectedPhase1OriginalWebDirectory = "/opt/goby-test/exec-work-m3e/core-av
 const selectedPhase1OriginalHostExecutable = "/opt/goby-test/exec-work-m3e/core-av-original-client-hosting-01/package/opt/emby-server/system/EmbyServer"
 
 type selectedPhase1ClientHostConfig struct {
-	Marker            string
-	Origin            string
-	PID               int
-	StartTicks        uint64
-	BootID            string `json:"BootId"`
-	NetworkNamespace  string
-	Executable        string
-	ExecutableSHA256  string
-	ServerID          string `json:"ServerId"`
-	Version           string
+	Marker           string
+	Origin           string
+	PID              int
+	StartTicks       uint64
+	BootID           string `json:"BootId"`
+	NetworkNamespace string
+	Executable       string
+	ExecutableSHA256 string
+	ServerID         string `json:"ServerId"`
+	Version          string
 }
 
 type selectedPhase1ExecutableStamp struct {
@@ -66,33 +66,33 @@ type selectedPhase1ExecutableStamp struct {
 
 type selectedPhase1AssetRecord struct {
 	Method, Path, MIME, SHA256 string
-	Status                   int
-	Bytes                    int64
-	Complete                 bool
-	ErrorCode                string `json:",omitempty"`
+	Status                     int
+	Bytes                      int64
+	Complete                   bool
+	ErrorCode                  string `json:",omitempty"`
 }
 
 // This transport never starts, stops, or mutates the retained host. Only the
 // original static client routes reach it; Goby owns all browser API traffic.
 type selectedPhase1ClientHost struct {
-	config     selectedPhase1ClientHostConfig
-	origin     *url.URL
-	stamp      selectedPhase1ExecutableStamp
-	transport  *http.Transport
-	proxy      *httputil.ReverseProxy
-	output     string
-	runID      string
-	mu         sync.Mutex
-	records    []selectedPhase1AssetRecord
-	bytes      int64
-	reserved   int64
+	config        selectedPhase1ClientHostConfig
+	origin        *url.URL
+	stamp         selectedPhase1ExecutableStamp
+	transport     *http.Transport
+	proxy         *httputil.ReverseProxy
+	output        string
+	runID         string
+	mu            sync.Mutex
+	records       []selectedPhase1AssetRecord
+	bytes         int64
+	reserved      int64
 	budgetChanged chan struct{}
-	failure    string
-	publicRead bool
+	failure       string
+	publicRead    bool
 }
 
 const (
-	selectedPhase1AssetLimit = int64(32 << 20)
+	selectedPhase1AssetLimit      = int64(32 << 20)
 	selectedPhase1TotalAssetLimit = int64(512 << 20)
 	selectedPhase1AssetCountLimit = 4096
 )
@@ -223,7 +223,7 @@ func (host *selectedPhase1ClientHost) flushLocked() error {
 	if err := refreshBrowserWriteJSON(temporary, map[string]any{"Marker": "goby-selected-phase1-original-assets-v1",
 		"RunId": host.runID, "Host": host.config, "PublicIdentityPinned": host.publicRead,
 		"CompleteMeaning": "upstream response reached EOF with stable pinned host identity",
-		"Bytes": host.bytes, "FailureCode": host.failure, "Assets": host.records}); err != nil {
+		"Bytes":           host.bytes, "FailureCode": host.failure, "Assets": host.records}); err != nil {
 		return err
 	}
 	return os.Rename(temporary, file)
@@ -491,7 +491,10 @@ func selectedPhase1OpenClientHost(configPath, output, runID string) (*selectedPh
 	public, readErr := io.ReadAll(io.LimitReader(response.Body, (64<<10)+1))
 	closeErr := response.Body.Close()
 	identityErr := host.verify(false)
-	var identity struct { ID string `json:"Id"`; Version string }
+	var identity struct {
+		ID      string `json:"Id"`
+		Version string
+	}
 	if readErr != nil || closeErr != nil || response.StatusCode != http.StatusOK || len(public) > 64<<10 ||
 		json.Unmarshal(public, &identity) != nil || identity.ID != config.ServerID || identity.Version != config.Version || identityErr != nil {
 		host.transport.CloseIdleConnections()
@@ -583,23 +586,23 @@ type selectedPhase1BrowserContext struct {
 }
 
 type selectedPhase1BrowserResult struct {
-	Marker          string
-	RunID           string `json:"RunId"`
-	Complete        bool
-	Checks          map[string]bool
-	PageErrors      *int
-	ForeignRequests *int
+	Marker                               string
+	RunID                                string `json:"RunId"`
+	Complete                             bool
+	Checks                               map[string]bool
+	PageErrors                           *int
+	ForeignRequests                      *int
 	ExpectedExternalRegistrationRequests *int
-	BlockedNetworkOverflow *int
-	BlockedNetwork []struct {
+	BlockedNetworkOverflow               *int
+	BlockedNetwork                       []struct {
 		Phase, Transport, Scheme, Host, Port, Path string
-		NormalizedOwnedOrigin, HasUserInfo bool
+		NormalizedOwnedOrigin, HasUserInfo         bool
 	}
 	ExternalRegistration struct {
-		Disposition string
+		Disposition           string
 		AuthorizationVerified *bool
 	}
-	Stages          []struct{ Phase, State string }
+	Stages []struct{ Phase, State string }
 }
 
 func selectedPhase1ExpectedExternalRequests(result selectedPhase1BrowserResult) bool {

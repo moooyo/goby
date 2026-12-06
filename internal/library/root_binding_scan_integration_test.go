@@ -360,8 +360,15 @@ func TestRootBindingScanIntegrationRejectsUnownedJobsAndChangedInputMapping(t *t
 		want   error
 	}{
 		{"different task pointer", func(fixture *rootBindingScanFixture) {
-			copy := *fixture.task
-			fixture.task = &copy
+			cloned := &scanTask{
+				job:            fixture.task.job,
+				ctx:            fixture.task.ctx,
+				cancel:         fixture.task.cancel,
+				progress:       fixture.task.progress,
+				catalogDeleted: fixture.task.catalogDeleted,
+			}
+			cloned.authority.Store(fixture.task.authority.Load())
+			fixture.task = cloned
 		}, ErrTaskScanInactive},
 		{"cached queued status", func(fixture *rootBindingScanFixture) { fixture.task.job.Status = "Queued" }, ErrTaskScanInactive},
 		{"cached cancellation", func(fixture *rootBindingScanFixture) { fixture.task.job.CancelRequested = true }, context.Canceled},

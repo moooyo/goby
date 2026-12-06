@@ -7,8 +7,6 @@ import (
 	"os/exec"
 	"sync"
 	"sync/atomic"
-
-	"github.com/moooyo/goby/internal/commanddomain"
 )
 
 var (
@@ -72,15 +70,6 @@ func runBackgroundProcess(ctx context.Context, command *exec.Cmd, retireProcessG
 func runProcessWithRetirement(ctx context.Context, command *exec.Cmd, retireProcessGroup func() error, governor *mediaProcessGovernor, unknown *atomic.Uint64) error {
 	if ctx == nil || command == nil || command.Process != nil || retireProcessGroup == nil {
 		return errBackgroundProcessInput
-	}
-	if scope, required := commanddomain.CommandScopeFromContext(ctx); required {
-		// The immutable template has no native PID. Its legacy callback must
-		// never signal or reap a process owned only by the concrete native leaf.
-		process, startErr := startNativeMediaProcessWithCounter(ctx, command, governor, scope, unknown)
-		if process == nil {
-			return startErr
-		}
-		return errors.Join(startErr, process.Wait())
 	}
 	release, err := governor.acquire(ctx)
 	if err != nil {

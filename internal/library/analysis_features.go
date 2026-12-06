@@ -12,127 +12,23 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/moooyo/goby/internal/introdetect"
 	"github.com/moooyo/goby/internal/media"
 )
 
 const (
 	analysisFeaturesMagic           = "GAFB"
-	analysisFeaturesVersion         = 3
-	analysisFeaturesVersionV1       = 1
-	analysisFeaturesVersionV2       = 2
-	analysisFeaturesHeaderSizeV1V2  = 56
-	analysisFeaturesHeaderSize      = 60
-	analysisFeaturesAudioSize       = 20
-	analysisFeaturesVisualSizeV1    = 18
-	analysisFeaturesVisualSize      = 83
-	analysisFeaturesRefinementSize  = 264
-	analysisFeaturesMaxPayloadV1V2  = 256 << 10
 	analysisFeaturesMaxPayloadBytes = 512 << 10
 	analysisFeaturesMaxProfileBytes = 512
-	analysisFeaturesMaxAudio        = 8192
-	analysisFeaturesMaxVisual       = 4096
-	analysisFeaturesMaxRefinement   = 1200
+	analysisFeatureCacheMaxRows     = 8192
 )
 
-// EncodeAnalysisFeatures encodes a bounded feature snapshot for the supplied
-// source duration. Raw Intro Skipper fingerprints use version 4. Historical
-// features use version 3, which appends a refinement count to the version 2 header,
-// then stores the UTF-8 profile, audio bins, visual samples, and refinement
-// samples in that order, with little-endian numeric fields. Refinement records
-// contain an original source-relative timestamp and 256 raw grayscale bytes.
+// EncodeAnalysisFeatures encodes a bounded raw Intro Skipper feature snapshot
+// (GAFB v4) for the supplied source duration.
 func EncodeAnalysisFeatures(value AnalysisFeatures, sourceDuration int64) ([]byte, error) {
-	if len(value.RawFingerprint) != 0 || value.FingerprintEndSeconds != 0 {
-		return encodeRawAnalysisFeatures(value, sourceDuration)
-	}
-	window, err := analysisFeaturesWindow(sourceDuration)
-	if err != nil {
-		return nil, err
-	}
-	if err := validateAnalysisFeaturesMetadata(value.AlgorithmProfile, value.AudioBoundaryUncertaintyTicks); err != nil {
-		return nil, err
-	}
-	if len(value.ContentSHA256) != 64 || strings.ToLower(value.ContentSHA256) != value.ContentSHA256 {
-		return nil, fmt.Errorf("%w: analysis content hash must be 64 lowercase hexadecimal characters", ErrInvalidInput)
-	}
-	var digest [32]byte
-	if _, err := hex.Decode(digest[:], []byte(value.ContentSHA256)); err != nil {
-		return nil, fmt.Errorf("%w: invalid analysis content hash", ErrInvalidInput)
-	}
-	if len(value.Audio) > analysisFeaturesMaxAudio || len(value.Visual) > analysisFeaturesMaxVisual || len(value.Refinement) > analysisFeaturesMaxRefinement {
-		return nil, fmt.Errorf("%w: analysis feature counts exceed their limits", ErrInvalidInput)
-	}
-	size := analysisFeaturesHeaderSize + len(value.AlgorithmProfile) +
-		len(value.Audio)*analysisFeaturesAudioSize + len(value.Visual)*analysisFeaturesVisualSize +
-		len(value.Refinement)*analysisFeaturesRefinementSize
-	if size > analysisFeaturesMaxPayloadBytes {
-		return nil, fmt.Errorf("%w: analysis feature payload exceeds its limit", ErrInvalidInput)
-	}
-	var previousEnd int64
-	for index, sample := range value.Audio {
-		if !validAnalysisAudioSample(sample, previousEnd, window) {
-			return nil, fmt.Errorf("%w: invalid analysis audio sample %d", ErrInvalidInput, index)
-		}
-		previousEnd = sample.EndTicks
-	}
-	var previousTick int64 = -1
-	for index, sample := range value.Visual {
-		if !validAnalysisVisualSample(sample, previousTick, window) {
-			return nil, fmt.Errorf("%w: invalid analysis visual sample %d", ErrInvalidInput, index)
-		}
-		previousTick = sample.Ticks
-	}
-	previousTick = -1
-	for index, sample := range value.Refinement {
-		if !validAnalysisRefinementSample(sample, previousTick, min(sourceDuration, 120*introdetect.TicksPerSecond)) {
-			return nil, fmt.Errorf("%w: invalid analysis refinement sample %d", ErrInvalidInput, index)
-		}
-		previousTick = sample.Ticks
-	}
-
-	payload := make([]byte, size)
-	copy(payload[:4], analysisFeaturesMagic)
-	binary.LittleEndian.PutUint16(payload[4:6], analysisFeaturesVersion)
-	binary.LittleEndian.PutUint16(payload[6:8], uint16(len(value.AlgorithmProfile)))
-	binary.LittleEndian.PutUint32(payload[8:12], uint32(len(value.Audio)))
-	binary.LittleEndian.PutUint32(payload[12:16], uint32(len(value.Visual)))
-	binary.LittleEndian.PutUint64(payload[16:24], uint64(value.AudioBoundaryUncertaintyTicks))
-	copy(payload[24:56], digest[:])
-	binary.LittleEndian.PutUint32(payload[56:60], uint32(len(value.Refinement)))
-	offset := analysisFeaturesHeaderSize
-	copy(payload[offset:], value.AlgorithmProfile)
-	offset += len(value.AlgorithmProfile)
-	for _, sample := range value.Audio {
-		binary.LittleEndian.PutUint64(payload[offset:offset+8], uint64(sample.StartTicks))
-		binary.LittleEndian.PutUint64(payload[offset+8:offset+16], uint64(sample.EndTicks))
-		binary.LittleEndian.PutUint32(payload[offset+16:offset+20], sample.Fingerprint)
-		offset += analysisFeaturesAudioSize
-	}
-	for _, sample := range value.Visual {
-		binary.LittleEndian.PutUint64(payload[offset:offset+8], uint64(sample.Ticks))
-		binary.LittleEndian.PutUint64(payload[offset+8:offset+16], sample.Hash)
-		binary.LittleEndian.PutUint16(payload[offset+16:offset+18], sample.Contrast)
-		if sample.LumaKnown {
-			payload[offset+18] = 1
-		}
-		for index, cell := range sample.Luma {
-			payload[offset+19+index] = byte(cell)
-		}
-		offset += analysisFeaturesVisualSize
-	}
-	for _, sample := range value.Refinement {
-		binary.LittleEndian.PutUint64(payload[offset:offset+8], uint64(sample.Ticks))
-		copy(payload[offset+8:offset+analysisFeaturesRefinementSize], sample.Raster[:])
-		offset += analysisFeaturesRefinementSize
-	}
-	return payload, nil
+	return encodeRawAnalysisFeatures(value, sourceDuration)
 }
 
-// DecodeAnalysisFeatures validates and decodes a complete feature snapshot.
-// Historical missing evidence uses nonnil empty audio and visual slices.
-// Versions 1 and 2 remain readable without acquiring refinement evidence;
-// version 4 contains only raw fingerprints and leaves legacy slices nil.
-// Reading historical bytes never promotes their extraction profile.
+// DecodeAnalysisFeatures validates and decodes a complete GAFB v4 snapshot.
 func DecodeAnalysisFeatures(payload []byte, sourceDuration int64) (AnalysisFeatures, error) {
 	return readAnalysisFeatures(payload, sourceDuration, true)
 }
@@ -145,143 +41,23 @@ func ValidateStoredAnalysisFeatures(payload []byte, sourceDuration int64) error 
 }
 
 func readAnalysisFeatures(payload []byte, sourceDuration int64, materialize bool) (AnalysisFeatures, error) {
-	window, err := analysisFeaturesWindow(sourceDuration)
-	if err != nil {
+	if _, err := analysisFeaturesWindow(sourceDuration); err != nil {
 		return AnalysisFeatures{}, err
 	}
-	if len(payload) < analysisFeaturesHeaderSizeV1V2 || len(payload) > analysisFeaturesMaxPayloadBytes {
+	if len(payload) < analysisFeaturesRawHeaderSize || len(payload) > analysisFeaturesMaxPayloadBytes {
 		return AnalysisFeatures{}, fmt.Errorf("%w: invalid analysis feature payload size", ErrInvalidInput)
 	}
-	if string(payload[:4]) != analysisFeaturesMagic {
+	if string(payload[:4]) != analysisFeaturesMagic || binary.LittleEndian.Uint16(payload[4:6]) != analysisFeaturesVersionV4 {
 		return AnalysisFeatures{}, fmt.Errorf("%w: unsupported analysis feature format", ErrInvalidInput)
 	}
-	version := binary.LittleEndian.Uint16(payload[4:6])
-	if version == analysisFeaturesVersionV4 {
-		return readRawAnalysisFeatures(payload, sourceDuration, materialize)
-	}
-	visualSize := analysisFeaturesVisualSize
-	headerSize := analysisFeaturesHeaderSizeV1V2
-	maximumPayload := analysisFeaturesMaxPayloadV1V2
-	var refinementCount uint32
-	switch version {
-	case analysisFeaturesVersionV1:
-		visualSize = analysisFeaturesVisualSizeV1
-	case analysisFeaturesVersionV2:
-	case analysisFeaturesVersion:
-		headerSize = analysisFeaturesHeaderSize
-		maximumPayload = analysisFeaturesMaxPayloadBytes
-		if len(payload) < headerSize {
-			return AnalysisFeatures{}, fmt.Errorf("%w: incomplete analysis feature header", ErrInvalidInput)
-		}
-		refinementCount = binary.LittleEndian.Uint32(payload[56:60])
-	default:
-		return AnalysisFeatures{}, fmt.Errorf("%w: unsupported analysis feature format", ErrInvalidInput)
-	}
-	if len(payload) > maximumPayload {
-		return AnalysisFeatures{}, fmt.Errorf("%w: analysis feature payload exceeds its version limit", ErrInvalidInput)
-	}
-	profileBytes := binary.LittleEndian.Uint16(payload[6:8])
-	audioCount := binary.LittleEndian.Uint32(payload[8:12])
-	visualCount := binary.LittleEndian.Uint32(payload[12:16])
-	// Bound all declared lengths before converting counts, calculating a size,
-	// slicing the profile, or allocating output arrays.
-	if profileBytes == 0 || profileBytes > analysisFeaturesMaxProfileBytes ||
-		audioCount > analysisFeaturesMaxAudio || visualCount > analysisFeaturesMaxVisual || refinementCount > analysisFeaturesMaxRefinement {
-		return AnalysisFeatures{}, fmt.Errorf("%w: invalid analysis feature lengths", ErrInvalidInput)
-	}
-	size := headerSize + int(profileBytes) +
-		int(audioCount)*analysisFeaturesAudioSize + int(visualCount)*visualSize +
-		int(refinementCount)*analysisFeaturesRefinementSize
-	if len(payload) != size {
-		return AnalysisFeatures{}, fmt.Errorf("%w: analysis feature payload length does not match its header", ErrInvalidInput)
-	}
-	uncertainty := int64(binary.LittleEndian.Uint64(payload[16:24]))
-	offset := headerSize
-	profile := string(payload[offset : offset+int(profileBytes)])
-	if err := validateAnalysisFeaturesMetadata(profile, uncertainty); err != nil {
-		return AnalysisFeatures{}, err
-	}
-	offset += int(profileBytes)
-	var value AnalysisFeatures
-	if materialize {
-		value = AnalysisFeatures{
-			ContentSHA256:                 hex.EncodeToString(payload[24:56]),
-			AlgorithmProfile:              profile,
-			AudioBoundaryUncertaintyTicks: uncertainty,
-			Audio:                         make([]introdetect.AudioSample, int(audioCount)),
-			Visual:                        make([]introdetect.VisualSample, int(visualCount)),
-		}
-		if refinementCount > 0 {
-			value.Refinement = make([]introdetect.RefinementSample, int(refinementCount))
-		}
-	}
-	var previousEnd int64
-	for index := 0; index < int(audioCount); index++ {
-		sample := introdetect.AudioSample{
-			StartTicks:  int64(binary.LittleEndian.Uint64(payload[offset : offset+8])),
-			EndTicks:    int64(binary.LittleEndian.Uint64(payload[offset+8 : offset+16])),
-			Fingerprint: binary.LittleEndian.Uint32(payload[offset+16 : offset+20]),
-		}
-		if !validAnalysisAudioSample(sample, previousEnd, window) {
-			return AnalysisFeatures{}, fmt.Errorf("%w: invalid analysis audio sample %d", ErrInvalidInput, index)
-		}
-		previousEnd = sample.EndTicks
-		if materialize {
-			value.Audio[index] = sample
-		}
-		offset += analysisFeaturesAudioSize
-	}
-	var previousTick int64 = -1
-	for index := 0; index < int(visualCount); index++ {
-		sample := introdetect.VisualSample{
-			Ticks:    int64(binary.LittleEndian.Uint64(payload[offset : offset+8])),
-			Hash:     binary.LittleEndian.Uint64(payload[offset+8 : offset+16]),
-			Contrast: binary.LittleEndian.Uint16(payload[offset+16 : offset+18]),
-		}
-		if version >= analysisFeaturesVersionV2 {
-			if payload[offset+18] > 1 {
-				return AnalysisFeatures{}, fmt.Errorf("%w: invalid analysis luminance flag %d", ErrInvalidInput, index)
-			}
-			sample.LumaKnown = payload[offset+18] == 1
-			for cell := range sample.Luma {
-				sample.Luma[cell] = int8(payload[offset+19+cell])
-			}
-		}
-		if !validAnalysisVisualSample(sample, previousTick, window) {
-			return AnalysisFeatures{}, fmt.Errorf("%w: invalid analysis visual sample %d", ErrInvalidInput, index)
-		}
-		previousTick = sample.Ticks
-		if materialize {
-			value.Visual[index] = sample
-		}
-		offset += visualSize
-	}
-	previousTick = -1
-	refinementWindow := min(sourceDuration, 120*introdetect.TicksPerSecond)
-	for index := 0; index < int(refinementCount); index++ {
-		sample := introdetect.RefinementSample{Ticks: int64(binary.LittleEndian.Uint64(payload[offset : offset+8]))}
-		if !validAnalysisRefinementSample(sample, previousTick, refinementWindow) {
-			return AnalysisFeatures{}, fmt.Errorf("%w: invalid analysis refinement sample %d", ErrInvalidInput, index)
-		}
-		previousTick = sample.Ticks
-		if materialize {
-			copy(sample.Raster[:], payload[offset+8:offset+analysisFeaturesRefinementSize])
-			value.Refinement[index] = sample
-		}
-		offset += analysisFeaturesRefinementSize
-	}
-	return value, nil
-}
-
-func validAnalysisRefinementSample(sample introdetect.RefinementSample, previousTick, window int64) bool {
-	return sample.Ticks >= 0 && sample.Ticks > previousTick && sample.Ticks < window
+	return readRawAnalysisFeatures(payload, sourceDuration, materialize)
 }
 
 func analysisFeaturesWindow(sourceDuration int64) (int64, error) {
 	if sourceDuration <= 0 || sourceDuration > media.MaxAnalysisDurationTicks {
 		return 0, fmt.Errorf("%w: analysis source duration must be positive and at most 12 hours", ErrInvalidInput)
 	}
-	return min(sourceDuration, 600*introdetect.TicksPerSecond), nil
+	return min(sourceDuration, 600*media.TicksPerSecond), nil
 }
 
 func validateAnalysisFeaturesMetadata(profile string, uncertainty int64) error {
@@ -294,31 +70,11 @@ func validateAnalysisFeaturesMetadata(profile string, uncertainty int64) error {
 			return fmt.Errorf("%w: analysis algorithm profile contains a control character", ErrInvalidInput)
 		}
 	}
-	if uncertainty < 0 || uncertainty > 30*introdetect.TicksPerSecond {
+	if uncertainty < 0 || uncertainty > 30*media.TicksPerSecond {
 		return fmt.Errorf("%w: invalid analysis audio boundary uncertainty", ErrInvalidInput)
 	}
 	return nil
 }
-
-func validAnalysisAudioSample(sample introdetect.AudioSample, previousEnd, window int64) bool {
-	return sample.StartTicks >= 0 && sample.StartTicks >= previousEnd &&
-		sample.EndTicks > sample.StartTicks && sample.EndTicks <= window &&
-		sample.EndTicks-sample.StartTicks <= 2*introdetect.TicksPerSecond
-}
-
-func validAnalysisVisualSample(sample introdetect.VisualSample, previousTick, window int64) bool {
-	if !sample.LumaKnown && sample.Luma != ([64]int8{}) {
-		return false
-	}
-	for _, cell := range sample.Luma {
-		if cell == -128 {
-			return false
-		}
-	}
-	return sample.Ticks >= 0 && sample.Ticks > previousTick && sample.Ticks < window && sample.Contrast <= 1000
-}
-
-const analysisFeatureCacheMaxRows = 8192
 
 func analysisFeatureCacheKey(source AnalysisSource, profileFingerprint string) string {
 	hash := sha256.New()

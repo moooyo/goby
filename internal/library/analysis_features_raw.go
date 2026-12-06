@@ -21,36 +21,21 @@ const (
 // and source duration. Historical backup schemas can reject newer formats before
 // accepting a snapshot that the current reader understands.
 func AnalysisFeaturesCodecVersion(payload []byte) (uint16, error) {
-	if len(payload) < analysisFeaturesHeaderSizeV1V2 || string(payload[:4]) != analysisFeaturesMagic {
+	if len(payload) < analysisFeaturesRawHeaderSize || string(payload[:4]) != analysisFeaturesMagic {
 		return 0, fmt.Errorf("%w: invalid analysis feature header", ErrInvalidInput)
 	}
 	version := binary.LittleEndian.Uint16(payload[4:6])
-	headerSize := analysisFeaturesHeaderSizeV1V2
-	switch version {
-	case analysisFeaturesVersionV1, analysisFeaturesVersionV2:
-	case analysisFeaturesVersion:
-		headerSize = analysisFeaturesHeaderSize
-	case analysisFeaturesVersionV4:
-		headerSize = analysisFeaturesRawHeaderSize
-	default:
+	if version != analysisFeaturesVersionV4 {
 		return 0, fmt.Errorf("%w: unsupported analysis feature format", ErrInvalidInput)
-	}
-	if len(payload) < headerSize {
-		return 0, fmt.Errorf("%w: incomplete analysis feature header", ErrInvalidInput)
 	}
 	return version, nil
 }
 
-// Version 4 preserves the legacy 60-byte header but requires its audio, visual,
-// refinement, and uncertainty fields to be zero. It appends a uint32 raw count
-// and the exact IEEE 754 extraction horizon, followed by the profile and uint32
-// fingerprint words. Raw positions remain contiguous and receive no PTS offset.
+// Version 4 stores raw Chromaprint fingerprint words with the exact IEEE 754
+// extraction horizon and profile string.
 func encodeRawAnalysisFeatures(value AnalysisFeatures, sourceDuration int64) ([]byte, error) {
 	if _, err := analysisFeaturesWindow(sourceDuration); err != nil {
 		return nil, err
-	}
-	if len(value.Audio) != 0 || len(value.Visual) != 0 || len(value.Refinement) != 0 || value.AudioBoundaryUncertaintyTicks != 0 {
-		return nil, fmt.Errorf("%w: raw analysis fingerprints cannot contain legacy features", ErrInvalidInput)
 	}
 	if err := validateAnalysisFeaturesMetadata(value.AlgorithmProfile, 0); err != nil {
 		return nil, err
@@ -142,13 +127,8 @@ func validateRawAnalysisFeatures(count int, horizon float64, sourceDuration int6
 }
 
 func analysisFeaturesMatchWork(value AnalysisFeatures, source AnalysisSource, work AnalysisWork) bool {
-	if value.AlgorithmProfile != work.Execution.IntroProfile {
-		return false
-	}
-	if work.Execution.DetectorVersion == introskipper.Version {
-		return len(value.RawFingerprint) > 0 &&
-			value.FingerprintEndSeconds == introskipper.FingerprintEndSeconds(source.DurationTicks, work.Execution.IntroSkipperOptions) &&
-			len(value.Audio) == 0 && len(value.Visual) == 0 && len(value.Refinement) == 0 && value.AudioBoundaryUncertaintyTicks == 0
-	}
-	return len(value.RawFingerprint) == 0 && value.FingerprintEndSeconds == 0
+	return value.AlgorithmProfile == work.Execution.IntroProfile &&
+		work.Execution.DetectorVersion == introskipper.Version &&
+		len(value.RawFingerprint) > 0 &&
+		value.FingerprintEndSeconds == introskipper.FingerprintEndSeconds(source.DurationTicks, work.Execution.IntroSkipperOptions)
 }

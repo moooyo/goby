@@ -404,8 +404,11 @@ func TestCollectorConfigureAppliesImmediatelyAndDiscardsInFlightSample(t *testin
 	started := time.Now()
 	var cpuCalls, memCalls, loadCalls, volumeCalls atomic.Int32
 	reads := readers{
-		cpu:    func() (cpuCounters, error) { cpuCalls.Add(1); return cpuCounters{1000, 500}, nil },
-		memory: func() (Memory, error) { memCalls.Add(1); return Memory{TotalBytes: pointer(uint64(200)), UsedBytes: pointer(uint64(50))}, nil },
+		cpu: func() (cpuCounters, error) { cpuCalls.Add(1); return cpuCounters{1000, 500}, nil },
+		memory: func() (Memory, error) {
+			memCalls.Add(1)
+			return Memory{TotalBytes: pointer(uint64(200)), UsedBytes: pointer(uint64(50))}, nil
+		},
 		load:   func() loadStatus { loadCalls.Add(1); return loadStatus{One: pointer(0.5)} },
 		volume: func(string) (string, uint64, uint64, error) { volumeCalls.Add(1); return "disk", 500, 125, nil },
 	}

@@ -270,12 +270,12 @@ func (f *adminSMTPFixture) wait(t *testing.T) {
 
 func adminSMTPTestInput(security string) (AdminSMTPConfig, AdminMessage) {
 	return AdminSMTPConfig{
-			Host: "smtp.example.test", Port: 587, Security: security, Username: "notification-user",
-			From: "goby@example.test", To: []string{"owner@example.test", "operator@example.test"},
-		}, AdminMessage{
-			EventID: "test-event", Kind: "Test", Title: "Goby \u901a\u77e5",
-			Summary: "Committed event\nSecond line", OccurredAt: time.Date(2026, 11, 6, 1, 2, 3, 0, time.UTC),
-		}
+		Host: "smtp.example.test", Port: 587, Security: security, Username: "notification-user",
+		From: "goby@example.test", To: []string{"owner@example.test", "operator@example.test"},
+	}, AdminMessage{
+		EventID: "test-event", Kind: "Test", Title: "Goby \u901a\u77e5",
+		Summary: "Committed event\nSecond line", OccurredAt: time.Date(2026, 11, 6, 1, 2, 3, 0, time.UTC),
+	}
 }
 
 func TestAdminSMTPDeliversOnlyAfterVerifiedTLS(t *testing.T) {

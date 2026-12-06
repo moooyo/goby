@@ -514,8 +514,14 @@ func TestScanReconciliationCommitIntegrationRejectsEvidenceFromAnotherDirectory(
 	}
 	t.Cleanup(func() { _ = emptyRoot.Close() })
 	// The root ID matches, but the complete listing belongs to another directory.
-	observation := *capture
-	observation.opened = emptyRoot
+	observation := rootBindingScanCapture{
+		primaryIO: capture.primaryIO,
+		row:       capture.row,
+		status:    capture.status,
+		opened:    emptyRoot,
+		capture:   capture.capture,
+		closed:    capture.closed,
+	}
 	evidence := scanReconciliationCommitEvidence(t, &observation)
 	absent, err := evidence.PathAbsent(fixture.ctx, fixture.scanRoot.id, "Alive.mkv")
 	if err != nil || !absent {

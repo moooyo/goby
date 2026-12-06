@@ -13,7 +13,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/moooyo/goby/internal/commanddomain"
 	"github.com/moooyo/goby/internal/media"
 )
 
@@ -83,9 +82,8 @@ func readKeyframes(ctx context.Context, ffprobe string, input *os.File, streamIn
 	cmd.Stdout = output
 	cmd.Stderr = &stderrTail{}
 	cmd.Env = processEnvironment()
-	_, nativeRequired := commanddomain.CommandScopeFromContext(processCtx)
 	runErr, waitErr, _ := runRetiredProcessGroup(processCtx, cmd)
-	if !nativeRequired && cmd.Process == nil && runErr != nil {
+	if cmd.Process == nil && runErr != nil {
 		return nil, errors.Join(ErrStart, runErr)
 	}
 	output.finish()

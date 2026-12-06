@@ -448,4 +448,3 @@ func TestStoreSearchHintsSingleCTECountAndMediaSummary(t *testing.T) {
 		t.Fatalf("limit=0 search hints = %+v, err=%v", zero, err)
 	}
 }
-

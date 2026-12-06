@@ -17,45 +17,34 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/moooyo/goby/internal/backuppg"
 	"github.com/moooyo/goby/internal/database"
-	"github.com/moooyo/goby/internal/introdetect"
+	"github.com/moooyo/goby/internal/introskipper"
 	"github.com/moooyo/goby/internal/library"
 	"github.com/moooyo/goby/internal/media"
 )
 
-// Retained v5 history must not acquire current v6 admission fields. The
-// introdetect package remains frozen, and this envelope keeps its wire order.
-type analysisRecoveryV5Execution struct {
-	Version             int
-	Available           bool
-	UnavailableReason   string
-	FFmpegSHA256        string
-	FFprobeSHA256       string
-	FingerprintSHA256   string
-	DetectorVersion     string
-	DetectorOptions     introdetect.Options
-	VisualIntervalTicks int64
-	PreviewProfile      string
-	PreviewWidths       []int
-	IntroProfile        string
-}
-
-func analysisRecoveryV5Fingerprint(t *testing.T, execution analysisRecoveryV5Execution) string {
+func analysisRecoveryFingerprint(t *testing.T, profile library.AnalysisProfile, execution library.AnalysisExecutionProfile) string {
 	t.Helper()
-	profile := json.RawMessage(analysisRecoveryV1Profile)
+	profileRaw, err := json.Marshal(profile)
+	if err != nil {
+		t.Fatal("encode analysis profile", err)
+	}
+	executionRaw, err := json.Marshal(execution)
+	if err != nil {
+		t.Fatal("encode analysis execution", err)
+	}
 	raw, err := json.Marshal(struct {
 		Version         int
 		Revision, Epoch int64
 		Profile         json.RawMessage
-		Execution       analysisRecoveryV5Execution
-	}{5, 1, 1, profile, execution})
+		Execution       json.RawMessage
+	}{library.AnalysisExecutionProfileVersion, 1, 1, profileRaw, executionRaw})
 	if err != nil {
-		t.Fatal("encode frozen v5 analysis admission", err)
+		t.Fatal("encode analysis admission", err)
 	}
 	digest := sha256.Sum256(raw)
 	fingerprint := hex.EncodeToString(digest[:])
-	executionRaw, err := json.Marshal(execution)
-	if err != nil || library.ValidateStoredAnalysisAdmission(profile, executionRaw, 1, 1, fingerprint) != nil {
-		t.Fatal("retained v5 analysis fixture violated its frozen admission contract")
+	if library.ValidateStoredAnalysisAdmission(profileRaw, executionRaw, 1, 1, fingerprint) != nil {
+		t.Fatal("analysis fixture violated its admission contract")
 	}
 	return fingerprint
 }
@@ -73,12 +62,28 @@ func seedAnalysisRecoveryFixture(t *testing.T, f *engineRecoveryFixture) {
 			t.Fatal("seed reclassified retained analysis item")
 		}
 	}
-	profileRaw := []byte(analysisRecoveryV1Profile)
-	intro := analysisRecoveryV5Execution{Version: 5, Available: true, FFmpegSHA256: strings.Repeat("a", 64), FFprobeSHA256: strings.Repeat("b", 64), FingerprintSHA256: strings.Repeat("c", 64), DetectorVersion: introdetect.Version, DetectorOptions: introdetect.DefaultOptions(), VisualIntervalTicks: media.TicksPerSecond / 2, IntroProfile: "archive-intro-v1"}
-	preview := analysisRecoveryV5Execution{Version: 5, Available: true, FFmpegSHA256: strings.Repeat("a", 64), FFprobeSHA256: strings.Repeat("b", 64), PreviewProfile: "source-pts-display-preceding-hold-jpeg-v3;geometry=orthogonal-display-sar-v2", PreviewWidths: []int{240, 320, 400}}
+	profile := library.DefaultAnalysisProfile()
+	profileRaw, _ := json.Marshal(profile)
+	intro := library.AnalysisExecutionProfile{
+		Version:             library.AnalysisExecutionProfileVersion,
+		Available:           true,
+		FFmpegSHA256:        strings.Repeat("a", 64),
+		FingerprintSHA256:   strings.Repeat("a", 64),
+		DetectorVersion:     introskipper.Version,
+		IntroSkipperOptions: introskipper.DefaultOptions(),
+		IntroProfile:        "archive-intro-v1",
+	}
+	preview := library.AnalysisExecutionProfile{
+		Version:        library.AnalysisExecutionProfileVersion,
+		Available:      true,
+		FFmpegSHA256:   strings.Repeat("a", 64),
+		FFprobeSHA256:  strings.Repeat("b", 64),
+		PreviewProfile: media.PreviewAnalysisProfile,
+		PreviewWidths:  []int{240, 320, 400},
+	}
 	children := make([]string, 2)
 	fingerprints := make([]string, 2)
-	for index, execution := range []analysisRecoveryV5Execution{intro, preview} {
+	for index, execution := range []library.AnalysisExecutionProfile{intro, preview} {
 		key := library.TaskIntroAnalysisKey
 		if index == 1 {
 			key = library.TaskPreviewGenerationKey
@@ -89,7 +94,7 @@ func seedAnalysisRecoveryFixture(t *testing.T, f *engineRecoveryFixture) {
 		}
 		childDigest := sha256.Sum256([]byte(run + ":" + scope))
 		children[index] = hex.EncodeToString(childDigest[:16])
-		fingerprints[index] = analysisRecoveryV5Fingerprint(t, execution)
+		fingerprints[index] = analysisRecoveryFingerprint(t, profile, execution)
 		encoded, _ := json.Marshal(execution)
 		if _, err := f.source.Exec(f.ctx, `INSERT INTO task_definitions(id,key,name)VALUES($1,$2,$2)`, definition, key); err != nil {
 			t.Fatal("seed analysis task definition")
@@ -108,7 +113,7 @@ func seedAnalysisRecoveryFixture(t *testing.T, f *engineRecoveryFixture) {
 		if _, err := f.source.Exec(f.ctx, `INSERT INTO analysis_work(child_id,run_id,task_key,library_id,scope_key,cohort_revision,force)VALUES($1,$2,$3,$4,$5,$6,false)`, children[index], run, key, f.libraryID, scope, strings.Repeat("c", 64)); err != nil {
 			t.Fatal("seed immutable analysis work")
 		}
-		count := 3
+		count := 2
 		if index == 1 {
 			count = 1
 		}
@@ -119,15 +124,21 @@ func seedAnalysisRecoveryFixture(t *testing.T, f *engineRecoveryFixture) {
 			}
 		}
 	}
-	interval := introdetect.Interval{StartTicks: 50000000, EndTicks: 400000000}
-	support := []introdetect.Support{}
-	for index := range items {
-		support = append(support, introdetect.Support{EpisodeKey: episodes[index], SourceKey: sources[index], ContentIdentity: contents[index], Interval: interval})
+	interval := introskipper.Interval{StartTicks: 50000000, EndTicks: 400000000}
+	support := []introskipper.Support{
+		{EpisodeKey: episodes[0], SourceKey: sources[0], ContentIdentity: contents[0], AlgorithmProfile: intro.IntroProfile, Interval: interval},
+		{EpisodeKey: episodes[1], SourceKey: sources[1], ContentIdentity: contents[1], AlgorithmProfile: intro.IntroProfile, Interval: interval},
 	}
-	metrics := introdetect.Metrics{AudioAgreementPermille: 1000, AudioInformativePermille: 1000, AudioSimilarityPermille: 1000, AudioSamples: 100, AudioDistinct: 100, VisualAgreementPermille: 1000, VisualSimilarityPermille: 1000, VisualCoveragePermille: 1000, VisualSamples: 30, VisualTransitions: 10, VisualChangeCoveragePermille: 1000, PairCount: 3}
-	metrics.VisualAnchorCount, metrics.VisualMinBandMatchedPermille, metrics.VisualMatchedTimePermille = 35, 1000, 1000
-	metrics.VisualDistinctStates, metrics.VisualDominantStatePermille = 8, 125
-	stored := library.AnalysisStoredResult{Version: introdetect.Version, Episode: introdetect.EpisodeResult{EpisodeKey: episodes[0], SourceKey: sources[0], ContentIdentity: contents[0], Status: introdetect.Qualified, Reasons: []introdetect.Reason{}, Candidates: []introdetect.Candidate{{Interval: interval, GroupID: "retained-group", Status: introdetect.Qualified, Reasons: []introdetect.Reason{}, Metrics: metrics, Support: support}}}}
+	stored := library.AnalysisStoredIntroSkipperResult{
+		Version: introskipper.Version,
+		Options: introskipper.DefaultOptions(),
+		Episode: introskipper.EpisodeResult{
+			EpisodeKey: episodes[0], SourceKey: sources[0], ContentIdentity: contents[0],
+			AlgorithmProfile: intro.IntroProfile, DurationTicks: 600000000,
+			Status: introskipper.Qualified, Reasons: []string{},
+			Candidate: &introskipper.Candidate{Interval: interval, UpstreamCommit: introskipper.UpstreamCommit, Support: support},
+		},
+	}
 	resultRaw, _ := json.Marshal(stored)
 	if library.ValidateStoredAnalysisResult(resultRaw, "qualified", &interval.StartTicks, &interval.EndTicks) != nil {
 		t.Fatal("logical detection fixture violated its typed evidence contract")
@@ -136,7 +147,7 @@ func seedAnalysisRecoveryFixture(t *testing.T, f *engineRecoveryFixture) {
 		VALUES($1,2,$2,$3,1,1,$4,$5,'qualified',$6,$7,$8,true)`, items[0], sources[0], fingerprints[0], children[0], strings.Repeat("c", 64), resultRaw, interval.StartTicks, interval.EndTicks); err != nil {
 		t.Fatal("seed retained automatic result")
 	}
-	for index := range items {
+	for index := range support {
 		if _, err := f.source.Exec(f.ctx, `INSERT INTO analysis_detection_sources(item_id,source_item_id,library_id,root_id,source_revision,hierarchy_revision,episode_key,content_sha256)VALUES($1,$2,$3,'retired-root',$4,'retired-hierarchy',$5,$6)`, items[0], items[index], f.libraryID, sources[index], episodes[index], contents[index]); err != nil {
 			t.Fatal("seed exact target and support references")
 		}
@@ -158,7 +169,12 @@ func seedAnalysisRecoveryFixture(t *testing.T, f *engineRecoveryFixture) {
 	if _, err := f.source.Exec(f.ctx, `INSERT INTO analysis_intro_audit(item_id,revision,source_revision,profile_fingerprint,action,evidence,actor_id)VALUES($1,1,$2,'','reset',$3,$4)`, items[0], sources[0], decisionEvidence, f.actor.User.ID); err != nil {
 		t.Fatal("seed explicit decision audit with nullable result evidence")
 	}
-	feature := library.AnalysisFeatures{ContentSHA256: contents[0], AlgorithmProfile: intro.IntroProfile}
+	feature := library.AnalysisFeatures{
+		ContentSHA256:         contents[0],
+		AlgorithmProfile:      intro.IntroProfile,
+		RawFingerprint:        []uint32{1, 2, 3, 4},
+		FingerprintEndSeconds: 15,
+	}
 	payload, err := library.EncodeAnalysisFeatures(feature, 600000000)
 	if err != nil {
 		t.Fatal("encode retained feature fixture")

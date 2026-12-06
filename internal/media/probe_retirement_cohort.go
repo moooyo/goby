@@ -6,8 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"sync"
-
-	"github.com/moooyo/goby/internal/commanddomain"
 )
 
 // ProbeRetirementReceipt is an opaque, live ownership receipt. Semantic probe
@@ -35,13 +33,6 @@ type probeRetirementChild struct {
 }
 
 type probeRetirementContextKey struct{}
-
-// The native gateway sets this once at package initialization only after both
-// its base and parser-pipe routes install actual cohort ownership hooks. This
-// feature fence is not a native backend or retirement certificate.
-var nativeProbeRetirementHooksInstalled bool
-
-func nativeProbeRetirementCohortReady() bool { return nativeProbeRetirementHooksInstalled }
 
 func beginProbeRetirementChild(ctx context.Context, command *exec.Cmd) (*probeRetirementChild, error) {
 	if ctx == nil || command == nil {
@@ -243,9 +234,6 @@ func probeWithRetirement(ctx context.Context, file *os.File, probe func(context.
 func (p Prober) ProbeFileOwned(ctx context.Context, file *os.File) (Info, *ProbeRetirementReceipt, error) {
 	if ctx == nil || file == nil {
 		return Info{}, nil, ErrProcessRetirementUnknown
-	}
-	if _, required := commanddomain.CommandScopeFromContext(ctx); required && !nativeProbeRetirementCohortReady() {
-		return Info{}, nil, commanddomain.ErrUnavailable
 	}
 	return probeWithRetirement(ctx, file, func(work context.Context) (Info, error) { return p.ProbeFile(work, file) })
 }

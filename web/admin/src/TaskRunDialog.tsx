@@ -139,15 +139,14 @@ export function RunProgress({ run, compact = false }: { run: TaskRun; compact?: 
 function RunMessage({ run }: { run: TaskRun }) {
   return <>
     {run.State === 'stopping' && <Alert severity="info">Stopping the remaining work. The run stays in Stopping until all work items have ended.</Alert>}
-    {(run.ErrorMessage || run.State === 'failed') && <Alert severity={run.State === 'failed' ? 'error' : 'warning'} sx={{ '& .MuiAlert-message': { overflowWrap: 'anywhere', whiteSpace: 'pre-wrap' } }}>{run.ErrorMessage || 'This run failed without an error message.'}{run.ErrorCode && <Typography variant="caption" component="div">Code: {run.ErrorCode}</Typography>}</Alert>}
+    {(run.ErrorMessage || run.State === 'failed') && <Alert severity={run.State === 'failed' ? 'error' : 'warning'}>{run.ErrorMessage || 'This run failed without an error message.'}{run.ErrorCode && <Typography variant="caption" component="div">Code: {run.ErrorCode}</Typography>}</Alert>}
     {run.StopReason && <Typography variant="body2" color="text.secondary">Stop reason: {run.StopReason.replaceAll('_', ' ')}</Typography>}
   </>;
 }
 
 function TaskPagination({ total, page, limit, label, loading, onPage, onLimit }: { total: number; page: number; limit: number; label: string; loading: boolean; onPage: (page: number) => void; onLimit: (limit: number) => void }) {
   return <TablePagination component="div" count={total} page={page} rowsPerPage={limit} rowsPerPageOptions={[25, 50, 100, 200]} labelRowsPerPage={label} disabled={loading}
-    onPageChange={(_event, value) => onPage(value)} onRowsPerPageChange={(event) => { const value = Number(event.target.value); if ([25, 50, 100, 200].includes(value)) onLimit(value); }}
-    sx={{ '& .MuiTablePagination-toolbar': { flexWrap: 'wrap', justifyContent: 'flex-end', gap: 0.5, px: { xs: 0, sm: 1 } }, '& .MuiTablePagination-spacer': { display: 'none' }, '& .MuiTablePagination-actions': { ml: 1 } }} />;
+    onPageChange={(_event, value) => onPage(value)} onRowsPerPageChange={(event) => { const value = Number(event.target.value); if ([25, 50, 100, 200].includes(value)) onLimit(value); }} />;
 }
 
 function ChildRecord({ child }: { child: TaskChild }) {
@@ -157,7 +156,7 @@ function ChildRecord({ child }: { child: TaskChild }) {
     <Box component="dl" sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: 'repeat(3, minmax(0, 1fr))' }, gap: 1.5, m: 0, mt: 1.5 }}>
       {([['Created', child.CreatedAt], ['Started', child.StartedAt], ['Finished', child.FinishedAt]] as const).map(([label, value]) => <Box key={label}><Typography component="dt" variant="caption" color="text.secondary">{label}</Typography><Typography component="dd" variant="caption" sx={{ m: 0 }}><TaskTimestamp value={value} /></Typography></Box>)}
     </Box>
-    {child.ErrorMessage && <Alert severity={child.State === 'failed' ? 'error' : 'warning'} sx={{ mt: 1.5, '& .MuiAlert-message': { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }}>{child.ErrorMessage}{child.ErrorCode && <Typography variant="caption" component="div">Code: {child.ErrorCode}</Typography>}</Alert>}
+    {child.ErrorMessage && <Alert severity={child.State === 'failed' ? 'error' : 'warning'} sx={{ mt: 1.5 }}>{child.ErrorMessage}{child.ErrorCode && <Typography variant="caption" component="div">Code: {child.ErrorCode}</Typography>}</Alert>}
   </Box>;
 }
 
@@ -214,7 +213,7 @@ function RunDetails({ task, initialRun, onChanged, onBusyChange }: { task: TaskD
     <Box><Typography variant="h4" component="h3">Work items</Typography><Typography variant="caption" color="text.secondary">{resource.paused ? 'Updates pause while this tab is hidden.' : isActiveTaskRun(run) && resource.error == null ? 'Updates every 5 seconds while the run is active.' : 'Counts describe recorded work items.'}</Typography></Box>
     {!resource.data && resource.loading && <Stack role="status" aria-label="Loading work items"><Skeleton height={75} /><Skeleton height={75} /></Stack>}
     {resource.data && resource.data.Children.Items.length === 0 && <Typography variant="body2" color="text.secondary">{run.State === 'pending' ? 'Work items are being prepared.' : 'No work items were recorded for this run.'}</Typography>}
-    {resource.data && resource.data.Children.Items.length > 0 && <Paper variant="outlined" component="ul" aria-label="Task work items" sx={{ listStyle: 'none', p: 0, m: 0, overflow: 'hidden', '& > li:first-of-type': { borderTop: 0 } }}>{resource.data.Children.Items.map((child) => <ChildRecord key={child.Id} child={child} />)}</Paper>}
+    {resource.data && resource.data.Children.Items.length > 0 && <Paper variant="outlined" component="ul" aria-label="Task work items" sx={{ listStyle: 'none', p: 0, m: 0, overflow: 'hidden' }}>{resource.data.Children.Items.map((child) => <ChildRecord key={child.Id} child={child} />)}</Paper>}
     {resource.data && <TaskPagination total={resource.data.Children.TotalRecordCount} page={page} limit={limit} label="Work items per page:" loading={resource.loading || busy} onPage={setPage} onLimit={(value) => { setLimit(value); setPage(0); }} />}
     <Typography variant="caption" color="text.secondary" sx={{ overflowWrap: 'anywhere' }}>Run <span className="mono">{run.Id}</span> · Times use your local time zone.</Typography>
     {confirming && <Dialog open onClose={busy ? undefined : () => setConfirming(false)} fullWidth maxWidth="sm" aria-labelledby="stop-run-title"><DialogTitle id="stop-run-title">Stop this run?</DialogTitle><DialogContent><Stack spacing={2}><Typography variant="body2" color="text.secondary">Stops the remaining work items. Changes from completed work remain in the catalog.</Typography>{!isActiveTaskRun(run) && <Alert severity="info">This run has already ended.</Alert>}{cancelError != null && <><ErrorNotice error={cancelError} /><Typography variant="body2" color="text.secondary">The stop request could not be confirmed. Retry for this same run, or close and refresh its status.</Typography></>}</Stack></DialogContent><DialogActions sx={{ px: 3, pb: 3, flexWrap: 'wrap', gap: 1 }}><Button color="secondary" disabled={busy} onClick={() => setConfirming(false)}>{isActiveTaskRun(run) ? 'Keep run' : 'Close'}</Button><Button color="error" variant="contained" disabled={busy || !isActiveTaskRun(run) || run.State === 'stopping'} startIcon={busy ? <CircularProgress size={16} color="inherit" /> : <CancelOutlined />} onClick={() => void stopRun()}>{busy ? 'Requesting stop...' : 'Stop run'}</Button></DialogActions></Dialog>}

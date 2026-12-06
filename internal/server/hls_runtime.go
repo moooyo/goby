@@ -216,7 +216,7 @@ func newHLSRuntime(ctx context.Context, server *Server) (*hlsRuntime, error) {
 	runtime = &hlsRuntime{server: server, manager: manager, ctx: lifetime, cancel: cancel, sessions: make(map[string]*hlsSession),
 		byKey: make(map[hlsKey]*hlsSession), byScope: make(map[transcode.Scope]map[string]*hlsSession),
 		byPlay: make(map[hlsPlayKey]map[string]*hlsSession),
-		done: make(chan struct{}), probes: make(chan struct{}, 2), slots: make(chan struct{}, 32),
+		done:   make(chan struct{}), probes: make(chan struct{}, 2), slots: make(chan struct{}, 32),
 		keyframes: newHLSKeyframeCache(), windowSourceCache: newHLSGeneratedWindowSourceCache(),
 		windowSharedCache:       newHLSGeneratedWindowSharedCache(managerOptions.Root, managerOptions.MaxBytes, managerOptions.MinFreeBytes),
 		generatedWindowsEnabled: server.cfg.Transcoding.GeneratedHLSWindows}
@@ -766,7 +766,9 @@ func (h *hlsRuntime) retireDisallowedPlans(limits playback.ConversionLimits) {
 	for _, session := range matching {
 		h.retire(session)
 	}
-	if scoped, ok := manager.(interface{ CancelMatchingPlans(func(transcode.Plan) bool) }); ok {
+	if scoped, ok := manager.(interface {
+		CancelMatchingPlans(func(transcode.Plan) bool)
+	}); ok {
 		scoped.CancelMatchingPlans(func(plan transcode.Plan) bool {
 			return !hlsPlanAllowed(plan, limits)
 		})

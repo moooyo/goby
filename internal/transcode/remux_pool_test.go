@@ -351,7 +351,6 @@ func TestManagerCancelMatchingPlansStopsOnlyDisallowedJobs(t *testing.T) {
 	}
 }
 
-
 func TestNormalizeManagerOptionsRemuxPoolValidation(t *testing.T) {
 	base := func() Options {
 		return Options{

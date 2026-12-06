@@ -74,16 +74,16 @@ func TestAdminTranscodingMetricsKeepDisabledUnknownAndOccupiedDistinct(t *testin
 	zero, active, hardware, software, limit := 0, 3, 1, 2, 7
 	for _, test := range []struct {
 		name   string
-		server Server
+		server *Server
 		want   adminTranscodingMetrics
 	}{
-		{name: "disabled", want: adminTranscodingMetrics{Active: &zero, Limit: &zero, HardwareActive: &zero, SoftwareActive: &zero}},
-		{name: "enabled engine missing", server: Server{cfg: config.Config{Transcoding: config.TranscodingConfig{Enabled: true}}}},
-		{name: "unreported metrics", server: Server{hls: &hlsRuntime{}}},
-		{name: "occupied slots", server: Server{hls: &hlsRuntime{manager: &systemStatusTestJobs{metrics: transcode.Metrics{Running: 3, Hardware: 1, Software: 2, MaxJobs: 7}}}},
+		{name: "disabled", server: &Server{}, want: adminTranscodingMetrics{Active: &zero, Limit: &zero, HardwareActive: &zero, SoftwareActive: &zero}},
+		{name: "enabled engine missing", server: &Server{cfg: config.Config{Transcoding: config.TranscodingConfig{Enabled: true}}}},
+		{name: "unreported metrics", server: &Server{hls: &hlsRuntime{}}},
+		{name: "occupied slots", server: &Server{hls: &hlsRuntime{manager: &systemStatusTestJobs{metrics: transcode.Metrics{Running: 3, Hardware: 1, Software: 2, MaxJobs: 7}}}},
 			want: adminTranscodingMetrics{Available: true, Active: &active, Limit: &limit, HardwareActive: &hardware, SoftwareActive: &software}},
-		{name: "inconsistent counters", server: Server{hls: &hlsRuntime{manager: &systemStatusTestJobs{metrics: transcode.Metrics{Running: 3, Hardware: 3, Software: 3, MaxJobs: 7}}}}},
-		{name: "unknown capacity", server: Server{hls: &hlsRuntime{manager: &systemStatusTestJobs{}}}},
+		{name: "inconsistent counters", server: &Server{hls: &hlsRuntime{manager: &systemStatusTestJobs{metrics: transcode.Metrics{Running: 3, Hardware: 3, Software: 3, MaxJobs: 7}}}}},
+		{name: "unknown capacity", server: &Server{hls: &hlsRuntime{manager: &systemStatusTestJobs{}}}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if got := test.server.adminTranscodingMetrics(); !reflect.DeepEqual(got, test.want) {

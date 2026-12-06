@@ -159,19 +159,19 @@ type generatedBoundsOutput struct {
 	budget                 *probeOutputBudget
 	allowCopyAudioTSJitter bool
 	state                  uint8
-	section  string
-	seen     uint8
-	key      [32]byte
-	keyN     int
-	record   [maxGeneratedBoundsRecordBytes]byte
-	recordN  int
-	depth    int
-	inString bool
-	escaped  bool
-	tracks   [2]generatedBoundsTrack
-	tracksN  int
-	packets  int64
-	err      error
+	section                string
+	seen                   uint8
+	key                    [32]byte
+	keyN                   int
+	record                 [maxGeneratedBoundsRecordBytes]byte
+	recordN                int
+	depth                  int
+	inString               bool
+	escaped                bool
+	tracks                 [2]generatedBoundsTrack
+	tracksN                int
+	packets                int64
+	err                    error
 }
 
 const (

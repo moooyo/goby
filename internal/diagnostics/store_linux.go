@@ -57,22 +57,22 @@ type Store struct {
 	directory    *os.File
 	directoryDev uint64
 	lock         *os.File
-	lockID     identity
-	markerID   identity
-	registry   manifest
-	active     *os.File
-	activeName string
-	activeSize int64
-	activeDay  string
-	degraded   bool
-	closed     bool
-	closeDone  chan struct{}
-	closeErr   error
-	readers    map[*Snapshot]struct{}
-	now        func() time.Time
-	write      func(*os.File, []byte) (int, error)
-	syncFile   func(*os.File) error
-	freeBytes  func(int) (uint64, error)
+	lockID       identity
+	markerID     identity
+	registry     manifest
+	active       *os.File
+	activeName   string
+	activeSize   int64
+	activeDay    string
+	degraded     bool
+	closed       bool
+	closeDone    chan struct{}
+	closeErr     error
+	readers      map[*Snapshot]struct{}
+	now          func() time.Time
+	write        func(*os.File, []byte) (int, error)
+	syncFile     func(*os.File) error
+	freeBytes    func(int) (uint64, error)
 
 	writerMu     sync.Mutex
 	writeQueue   []*diagnosticWrite

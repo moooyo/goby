@@ -8,17 +8,17 @@ import (
 
 func TestCodecConfigurationsDecodeRejectsAmbiguousPolicies(t *testing.T) {
 	for name, data := range map[string]string{
-		"empty":        `[]`,
-		"missing item": `[{"CodecId":"V-E-libx264","IsEnabled":true,"Priority":0}]`,
-		"extra item":   `[{"CodecId":"V-E-libx264","IsEnabled":true,"Priority":0},{"CodecId":"V-E-libx265","IsEnabled":true,"Priority":0},{"CodecId":"V-E-libx264","IsEnabled":true,"Priority":0}]`,
-		"duplicate id": `[{"CodecId":"V-E-libx264","IsEnabled":true,"Priority":0},{"CodecId":"V-E-libx264","IsEnabled":false,"Priority":1}]`,
-		"unknown id":   `[{"CodecId":"h264","IsEnabled":true,"Priority":0},{"CodecId":"V-E-libx265","IsEnabled":true,"Priority":0}]`,
-		"missing key":  `[{"CodecId":"V-E-libx264","IsEnabled":true},{"CodecId":"V-E-libx265","IsEnabled":true,"Priority":0}]`,
-		"unknown key":  `[{"CodecId":"V-E-libx264","IsEnabled":true,"Priority":0,"Encoder":"libx264"},{"CodecId":"V-E-libx265","IsEnabled":true,"Priority":0}]`,
-		"duplicate key": `[{"CodecId":"V-E-libx264","IsEnabled":true,"Priority":0,"Priority":1},{"CodecId":"V-E-libx265","IsEnabled":true,"Priority":0}]`,
-		"null key":      `[{"CodecId":"V-E-libx264","IsEnabled":null,"Priority":0},{"CodecId":"V-E-libx265","IsEnabled":true,"Priority":0}]`,
-		"quoted flag":   `[{"CodecId":"V-E-libx264","IsEnabled":"true","Priority":0},{"CodecId":"V-E-libx265","IsEnabled":true,"Priority":0}]`,
-		"fraction":      `[{"CodecId":"V-E-libx264","IsEnabled":true,"Priority":0.5},{"CodecId":"V-E-libx265","IsEnabled":true,"Priority":0}]`,
+		"empty":           `[]`,
+		"missing item":    `[{"CodecId":"V-E-libx264","IsEnabled":true,"Priority":0}]`,
+		"extra item":      `[{"CodecId":"V-E-libx264","IsEnabled":true,"Priority":0},{"CodecId":"V-E-libx265","IsEnabled":true,"Priority":0},{"CodecId":"V-E-libx264","IsEnabled":true,"Priority":0}]`,
+		"duplicate id":    `[{"CodecId":"V-E-libx264","IsEnabled":true,"Priority":0},{"CodecId":"V-E-libx264","IsEnabled":false,"Priority":1}]`,
+		"unknown id":      `[{"CodecId":"h264","IsEnabled":true,"Priority":0},{"CodecId":"V-E-libx265","IsEnabled":true,"Priority":0}]`,
+		"missing key":     `[{"CodecId":"V-E-libx264","IsEnabled":true},{"CodecId":"V-E-libx265","IsEnabled":true,"Priority":0}]`,
+		"unknown key":     `[{"CodecId":"V-E-libx264","IsEnabled":true,"Priority":0,"Encoder":"libx264"},{"CodecId":"V-E-libx265","IsEnabled":true,"Priority":0}]`,
+		"duplicate key":   `[{"CodecId":"V-E-libx264","IsEnabled":true,"Priority":0,"Priority":1},{"CodecId":"V-E-libx265","IsEnabled":true,"Priority":0}]`,
+		"null key":        `[{"CodecId":"V-E-libx264","IsEnabled":null,"Priority":0},{"CodecId":"V-E-libx265","IsEnabled":true,"Priority":0}]`,
+		"quoted flag":     `[{"CodecId":"V-E-libx264","IsEnabled":"true","Priority":0},{"CodecId":"V-E-libx265","IsEnabled":true,"Priority":0}]`,
+		"fraction":        `[{"CodecId":"V-E-libx264","IsEnabled":true,"Priority":0.5},{"CodecId":"V-E-libx265","IsEnabled":true,"Priority":0}]`,
 		"excess priority": `[{"CodecId":"V-E-libx264","IsEnabled":true,"Priority":1001},{"CodecId":"V-E-libx265","IsEnabled":true,"Priority":0}]`,
 		"trailing input":  `[{"CodecId":"V-E-libx264","IsEnabled":true,"Priority":0},{"CodecId":"V-E-libx265","IsEnabled":true,"Priority":0}] {}`,
 	} {

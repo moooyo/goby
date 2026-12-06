@@ -125,17 +125,17 @@ type Manager struct {
 	definitions     map[string]Definition
 	subtitleDigests map[string][][32]byte
 	descriptions    map[string]Description
-	byToken        map[string]string
-	leases         map[string]*leaseState
-	byKey          map[leaseKey]*leaseState
-	ctx            context.Context
-	cancel         context.CancelFunc
-	closing        bool
-	slots          chan struct{}
-	workers        sync.WaitGroup
-	done           chan struct{}
-	ownedConnector *HTTPConnector
-	fanoutBytes    int
+	byToken         map[string]string
+	leases          map[string]*leaseState
+	byKey           map[leaseKey]*leaseState
+	ctx             context.Context
+	cancel          context.CancelFunc
+	closing         bool
+	slots           chan struct{}
+	workers         sync.WaitGroup
+	done            chan struct{}
+	ownedConnector  *HTTPConnector
+	fanoutBytes     int
 }
 
 func validID(value string, optional bool) bool {

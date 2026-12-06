@@ -209,7 +209,7 @@ func (s *Store) GetAnalysisItem(ctx context.Context, actor identity.Principal, i
 		return AnalysisItem{}, err
 	}
 	stale = stale || before.SourceRevision != result.SourceRevision || before.Detection.Revision != result.Detection.Revision
-	if stale && (result.Detection.Candidate != nil || result.Detection.IntroSkipperCandidate != nil) {
+	if stale && result.Detection.IntroSkipperCandidate != nil {
 		result.Detection.Status = "stale"
 		result.Detection.Reasons = append(result.Detection.Reasons, "source_changed")
 		if result.Detection.Effective != nil && result.Detection.Effective.Provenance == "Detected" {
@@ -346,19 +346,14 @@ func (s *Store) DecideAnalysisIntro(ctx context.Context, actor identity.Principa
 		return AnalysisDetection{}, ErrAnalysisConflict
 	}
 	if input.Action == "accept" {
-		if current.ItemType != "Episode" || detection.Candidate == nil && detection.IntroSkipperCandidate == nil || detection.Status != "qualified" && detection.Status != "review" {
+		if current.ItemType != "Episode" || detection.IntroSkipperCandidate == nil || detection.Status != "qualified" && detection.Status != "review" {
 			return AnalysisDetection{}, ErrAnalysisConflict
 		}
 		record, err := readIntroRecord(ctx, tx, itemID, false)
 		if err != nil {
 			return AnalysisDetection{}, err
 		}
-		var start, end int64
-		if detection.IntroSkipperCandidate != nil {
-			start, end = detection.IntroSkipperCandidate.Interval.StartTicks, detection.IntroSkipperCandidate.Interval.EndTicks
-		} else {
-			start, end = detection.Candidate.Interval.StartTicks, detection.Candidate.Interval.EndTicks
-		}
+		start, end := detection.IntroSkipperCandidate.Interval.StartTicks, detection.IntroSkipperCandidate.Interval.EndTicks
 		err = writeItemIntroEditCAS(ctx, tx, actor, record, IntroEdit{Revision: input.ManualRevision, SourceRevision: input.SourceRevision,
 			StartTicks: start, EndTicks: end, Provenance: "Manual"}, false)
 		if errors.Is(err, ErrIntroRevisionConflict) {

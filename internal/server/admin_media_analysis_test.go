@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/moooyo/goby/internal/introdetect"
+	"github.com/moooyo/goby/internal/introskipper"
 	"github.com/moooyo/goby/internal/library"
 	"github.com/moooyo/goby/internal/tasks"
 )
@@ -151,7 +151,7 @@ func TestAdminMediaAnalysisDTOsUseClosedSafeShapesAndEmptyArrays(t *testing.T) {
 	stamp := time.Date(2026, 9, 21, 12, 0, 0, 0, time.FixedZone("fixture", 8*60*60))
 	item := library.AnalysisItem{ID: "item", Name: "Episode", Type: "Episode", LibraryID: "library", MediaSourceID: "source", SourceRevision: "revision",
 		Detection: library.AnalysisDetection{ItemID: "item", Revision: "0", ManualRevision: "0", SourceRevision: "revision", Status: "none", UpdatedAt: stamp,
-			Candidate: &introdetect.Candidate{GroupID: "group"}}}
+			IntroSkipperCandidate: &introskipper.Candidate{UpstreamCommit: introskipper.UpstreamCommit}}}
 	encoded, err := json.Marshal(adminMediaAnalysisItemDTO(item))
 	if err != nil {
 		t.Fatal(err)
@@ -170,7 +170,7 @@ func TestAdminMediaAnalysisDTOsUseClosedSafeShapesAndEmptyArrays(t *testing.T) {
 		}
 	}
 	detection := object["Detection"].(map[string]any)
-	for _, value := range []any{object["Previews"], detection["Reasons"], detection["Candidate"].(map[string]any)["Reasons"], detection["Candidate"].(map[string]any)["Support"]} {
+	for _, value := range []any{object["Previews"], detection["Reasons"], detection["IntroSkipperCandidate"].(map[string]any)["Support"]} {
 		if array, ok := value.([]any); !ok || len(array) != 0 {
 			t.Fatal("empty array was serialized as null")
 		}

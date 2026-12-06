@@ -18,7 +18,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/moooyo/goby/internal/identity"
-	"github.com/moooyo/goby/internal/introdetect"
+	"github.com/moooyo/goby/internal/introskipper"
 	"github.com/moooyo/goby/internal/media"
 )
 
@@ -68,48 +68,50 @@ func (f analysisAdminFixture) seedReview(t *testing.T) AnalysisItem {
 	}
 	defer rollback(tx)
 	sources := make([]AnalysisSource, 0, len(f.ids))
-	support := make([]introdetect.Support, 0, len(f.ids))
-	interval := introdetect.Interval{StartTicks: 10 * media.TicksPerSecond, EndTicks: 25 * media.TicksPerSecond}
+	pair := make([]introskipper.Support, 0, 2)
+	interval := introskipper.Interval{StartTicks: 10 * media.TicksPerSecond, EndTicks: 35 * media.TicksPerSecond}
 	for index, id := range f.ids {
 		source, err := readAnalysisSourceUsing(f.ctx, tx, unrestrictedLibraryAccess(), id, false)
 		if err != nil {
 			t.Fatal(err)
 		}
 		sources = append(sources, source)
-		digest := sha256.Sum256([]byte(fmt.Sprintf("video:analysis-source-%d", index+1)))
-		support = append(support, introdetect.Support{EpisodeKey: source.EpisodeKey, SourceKey: source.SourceRevision, ContentIdentity: hex.EncodeToString(digest[:]), Interval: interval})
+		if index < 2 {
+			digest := sha256.Sum256([]byte(fmt.Sprintf("video:analysis-source-%d", index+1)))
+			pair = append(pair, introskipper.Support{EpisodeKey: source.EpisodeKey, SourceKey: source.SourceRevision,
+				ContentIdentity: hex.EncodeToString(digest[:]), AlgorithmProfile: "intro-skipper-extraction-v1", Interval: interval})
+		}
 	}
 	if err := tx.Commit(f.ctx); err != nil {
 		t.Fatal(err)
 	}
-	candidate := introdetect.Candidate{Interval: interval, GroupID: "review-group", Status: introdetect.Review,
-		Reasons: []introdetect.Reason{introdetect.ShortInterval}, Support: support,
-		Metrics: introdetect.Metrics{AudioSamples: 50, AudioDistinct: 50, PairCount: 3,
-			VisualUnobservableTimePermille: 1000, VisualMaxUnconfirmedGapTicks: 15 * media.TicksPerSecond,
-			VisualStartAnchorGapTicks: 15 * media.TicksPerSecond, VisualEndAnchorGapTicks: 15 * media.TicksPerSecond}}
-	value := AnalysisStoredResult{Version: introdetect.Version, Episode: introdetect.EpisodeResult{EpisodeKey: sources[0].EpisodeKey, SourceKey: sources[0].SourceRevision,
-		ContentIdentity: support[0].ContentIdentity, Status: introdetect.Review, Reasons: []introdetect.Reason{introdetect.ShortInterval}, Candidates: []introdetect.Candidate{candidate}}}
+	candidate := &introskipper.Candidate{Interval: interval, UpstreamCommit: introskipper.UpstreamCommit, Support: pair}
+	value := AnalysisStoredIntroSkipperResult{Version: introskipper.Version, Options: introskipper.DefaultOptions(),
+		Episode: introskipper.EpisodeResult{EpisodeKey: sources[0].EpisodeKey, SourceKey: sources[0].SourceRevision,
+			ContentIdentity: pair[0].ContentIdentity, AlgorithmProfile: "intro-skipper-extraction-v1",
+			DurationTicks: sources[0].DurationTicks, Status: introskipper.Qualified, Reasons: []string{}, Candidate: candidate}}
 	raw, err := json.Marshal(value)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := ValidateStoredAnalysisResult(raw, "review", &interval.StartTicks, &interval.EndTicks); err != nil {
-		t.Fatal("review fixture violates the stored result contract")
+	if err := ValidateStoredAnalysisResult(raw, "qualified", &interval.StartTicks, &interval.EndTicks); err != nil {
+		t.Fatalf("detection fixture violates the stored result contract: %v", err)
 	}
-	if _, err := f.pool.Exec(f.ctx, `INSERT INTO analysis_detections(item_id,revision,source_revision,profile_fingerprint,profile_revision,publication_epoch,child_id,cohort_revision,status,result,start_ticks,end_ticks)
-		SELECT $1,1,$2,$3,revision,publication_epoch,'analysis-admin-fixture',$4,'review',$5,$6,$7 FROM analysis_settings WHERE id=1`,
+	if _, err := f.pool.Exec(f.ctx, `INSERT INTO analysis_detections(item_id,revision,source_revision,profile_fingerprint,profile_revision,publication_epoch,child_id,cohort_revision,status,result,start_ticks,end_ticks,auto_published)
+		SELECT $1,1,$2,$3,revision,publication_epoch,'analysis-admin-fixture',$4,'qualified',$5,$6,$7,false FROM analysis_settings WHERE id=1`,
 		f.ids[0], sources[0].SourceRevision, strings.Repeat("a", 64), analysisCohortHash(sources), raw, interval.StartTicks, interval.EndTicks); err != nil {
 		t.Fatal(err)
 	}
-	for index, source := range sources {
+	for index := range pair {
+		source := sources[index]
 		if _, err := f.pool.Exec(f.ctx, `INSERT INTO analysis_detection_sources(item_id,source_item_id,library_id,root_id,source_revision,hierarchy_revision,episode_key,content_sha256)
-			VALUES($1,$2,$3,$4,$5,$6,$7,$8)`, f.ids[0], source.ItemID, source.LibraryID, source.RootID, source.SourceRevision, source.HierarchyRevision, source.EpisodeKey, support[index].ContentIdentity); err != nil {
+			VALUES($1,$2,$3,$4,$5,$6,$7,$8)`, f.ids[0], source.ItemID, source.LibraryID, source.RootID, source.SourceRevision, source.HierarchyRevision, source.EpisodeKey, pair[index].ContentIdentity); err != nil {
 			t.Fatal(err)
 		}
 	}
 	item := f.item(t, 0)
-	if item.Detection.Status != "review" || item.Detection.Candidate == nil {
-		t.Fatal("current physical review fixture was not available")
+	if item.Detection.Status != "qualified" || item.Detection.IntroSkipperCandidate == nil {
+		t.Fatal("current physical detection fixture was not available")
 	}
 	return item
 }
@@ -157,7 +159,7 @@ func TestAnalysisAdminInitialDecisionTombstoneCASAndManualLayerRemainIndependent
 	}
 	request := analysisDecisionForTest(item, "reject")
 	rejected, err := f.store.DecideAnalysisIntro(f.ctx, f.actor, item.ID, request)
-	if err != nil || rejected.Revision != "1" || !rejected.Suppressed || rejected.Candidate != nil {
+	if err != nil || rejected.Revision != "1" || !rejected.Suppressed || rejected.IntroSkipperCandidate != nil {
 		t.Fatalf("initial rejection: %+v %v", rejected, err)
 	}
 	if _, err := f.store.DecideAnalysisIntro(f.ctx, f.actor, item.ID, request); !errors.Is(err, ErrAnalysisConflict) {
@@ -188,7 +190,7 @@ func TestAnalysisAdminAcceptUsesSharedManualCASAndPreservesExactLargeRevision(t 
 	item := f.seedReview(t)
 	request := analysisDecisionForTest(item, "accept")
 	accepted, err := f.store.DecideAnalysisIntro(f.ctx, f.actor, item.ID, request)
-	if err != nil || accepted.Revision != "2" || accepted.ManualRevision != "1" || accepted.Effective == nil || accepted.Effective.Provenance != "Manual" || accepted.Effective.StartTicks != item.Detection.Candidate.Interval.StartTicks {
+	if err != nil || accepted.Revision != "2" || accepted.ManualRevision != "1" || accepted.Effective == nil || accepted.Effective.Provenance != "Manual" || accepted.Effective.StartTicks != item.Detection.IntroSkipperCandidate.Interval.StartTicks {
 		t.Fatalf("accept did not publish a manual CAS: %+v %v", accepted, err)
 	}
 	if _, err := f.store.DecideAnalysisIntro(f.ctx, f.actor, item.ID, request); !errors.Is(err, ErrAnalysisConflict) {
@@ -218,7 +220,7 @@ func TestAnalysisAdminChangedSupportCannotBeAcceptedOrAdvertisedAsCurrent(t *tes
 		t.Fatal(err)
 	}
 	changed := f.item(t, 0)
-	if changed.Detection.Status != "stale" || changed.Detection.Candidate == nil || changed.Detection.Effective != nil {
+	if changed.Detection.Status != "stale" || changed.Detection.IntroSkipperCandidate == nil || changed.Detection.Effective != nil {
 		t.Fatal("changed physical support retained current detection authority")
 	}
 	if _, err := f.store.DecideAnalysisIntro(f.ctx, f.actor, item.ID, analysisDecisionForTest(item, "accept")); err == nil {

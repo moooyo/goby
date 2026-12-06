@@ -11,8 +11,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/moooyo/goby/internal/commanddomain"
 )
 
 var ErrOutputLimit = errors.New("media process output exceeded the configured limit")
@@ -125,7 +123,6 @@ func mediaProbeEnvironment() []string {
 }
 
 type mediaProcess struct {
-	native           *nativeMediaProcess
 	command          *exec.Cmd
 	retired          <-chan error
 	release          func()
@@ -181,16 +178,6 @@ func startMediaProcessHeld(ctx context.Context, command *exec.Cmd) (*mediaProces
 }
 
 func startMediaProcessWithAdmission(ctx context.Context, command *exec.Cmd, governor *mediaProcessGovernor, retainForCleanup bool) (*mediaProcess, error) {
-	if scope, required := commanddomain.CommandScopeFromContext(ctx); required {
-		return startNativeMediaProcess(ctx, command, governor, scope)
-	}
-	return startConventionalMediaProcessWithCapability(ctx, command, governor, retainForCleanup, true)
-}
-
-func startConventionalMediaProcessWithCapability(ctx context.Context, command *exec.Cmd, governor *mediaProcessGovernor, retainForCleanup, supported bool) (*mediaProcess, error) {
-	if cohort, _ := ctx.Value(probeRetirementContextKey{}).(*probeRetirementCohort); cohort != nil && !supported {
-		return nil, commanddomain.ErrUnavailable
-	}
 	release, err := acquireSubtitleTimedMediaProcess(ctx, governor)
 	if err != nil {
 		return nil, err
@@ -228,10 +215,7 @@ func startConventionalMediaProcessWithCapability(ctx context.Context, command *e
 	owned = true
 	done := make(chan error, 1)
 	process.retired = done
-	var captureErr error
-	if supported {
-		captureErr = process.ensureConventionalOwner()
-	}
+	captureErr := process.ensureConventionalOwner()
 	go func() { done <- retire() }()
 	if captureErr != nil {
 		process.observeProbeRetirement(false, true)
@@ -241,9 +225,6 @@ func startConventionalMediaProcessWithCapability(ctx context.Context, command *e
 }
 
 func (process *mediaProcess) Retire() error {
-	if process.native != nil {
-		return process.native.wait()
-	}
 	process.retireOnce.Do(func() { process.retireErr = <-process.retired })
 	return process.retireErr
 }
@@ -252,9 +233,6 @@ func (process *mediaProcess) Retire() error {
 // retirement, then joins exec's pipe-copy writers before returning capacity.
 // Repeated or concurrent Wait and Close calls share the same join and result.
 func (process *mediaProcess) Wait() error {
-	if process.native != nil {
-		return process.native.wait()
-	}
 	process.waitOnce.Do(func() {
 		completed := false
 		defer func() {
@@ -302,12 +280,6 @@ func (process *mediaProcess) ExitCode() (int, bool) {
 	if process == nil {
 		return -1, false
 	}
-	if process.native != nil {
-		if process.native.process == nil {
-			return -1, false
-		}
-		return process.native.process.ExitCode()
-	}
 	if process.command == nil || process.command.ProcessState == nil {
 		return -1, false
 	}
@@ -317,9 +289,6 @@ func (process *mediaProcess) ExitCode() (int, bool) {
 func (process *mediaProcess) Close() error {
 	if process == nil {
 		return nil
-	}
-	if process.native != nil {
-		return process.native.close()
 	}
 	process.closeOnce.Do(func() {
 		if err := process.ensureConventionalOwner(); err != nil {
@@ -378,10 +347,6 @@ func (process *mediaProcess) Close() error {
 // lease while command output writers or the leader are still owned.
 func (process *mediaProcess) completeCleanup() {
 	if process != nil {
-		if process.native != nil {
-			_ = process.native.wait()
-			return
-		}
 		_ = process.Wait()
 		if process.conventional != nil {
 			process.conventional.returnKnownCapacity()

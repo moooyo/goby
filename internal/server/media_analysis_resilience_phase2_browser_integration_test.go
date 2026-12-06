@@ -695,7 +695,7 @@ func TestMediaAnalysisResiliencePhase2BrowserIntegration(t *testing.T) {
 			if err != nil {
 				t.Fatal("bind real source to native analysis identity")
 			}
-			if item.Detection.Effective != nil || item.Detection.Candidate != nil || item.Detection.Suppressed {
+			if item.Detection.Effective != nil || item.Detection.IntroSkipperCandidate != nil || item.Detection.Suppressed {
 				t.Fatal("automatic corpus cases must not already have manual, imported, chapter or detected intro markers")
 			}
 			processed, err := selectedPhase2Fact(paths[sample.ID], 1<<40)
