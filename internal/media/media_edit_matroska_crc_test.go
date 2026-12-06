@@ -14,6 +14,10 @@ import (
 	"testing"
 )
 
+func rewriteMediaEditMatroskaCRCs(ctx context.Context, file *os.File, scopes []mediaEditMatroskaCRC) error {
+	return rewriteMediaEditMatroskaCRCsMode(ctx, file, scopes, true)
+}
+
 func TestMediaEditMatroskaCRCKnownIEEEVectors(t *testing.T) {
 	for _, vector := range []struct {
 		text string

@@ -11,6 +11,10 @@ import (
 	"github.com/moooyo/goby/internal/identity"
 )
 
+func (s *Store) authorizePath(path string) (*rootBindingRegistration, error) {
+	return s.authorizePathContext(context.Background(), path)
+}
+
 func rootBindingRegistrationDirectory(t *testing.T) (*Store, string, string) {
 	t.Helper()
 	approved := filepath.Join(t.TempDir(), "approved")

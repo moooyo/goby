@@ -97,10 +97,6 @@ type subtitleExtractionEntry struct {
 	err               error
 }
 
-func newSubtitleExtractionCache(observe func(subtitlePreparationSettlement)) *subtitleExtractionCache {
-	return newSubtitleExtractionCacheWithDisk(observe, nil)
-}
-
 func newSubtitleExtractionCacheWithDisk(observe func(subtitlePreparationSettlement), disk *subtitleDiskCache) *subtitleExtractionCache {
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &subtitleExtractionCache{
@@ -190,11 +186,6 @@ func (c *subtitleExtractionCache) read(ctx context.Context, key subtitleExtracti
 		c.notifyForegroundQueued()
 	}
 	return c.awaitEntry(ctx, key, entry, obs, wait)
-}
-
-func (c *subtitleExtractionCache) readBundle(ctx context.Context, key subtitleExtractionKey, tool os.FileInfo, toolDigest string, wait time.Duration, load subtitleBundleLoader) ([]byte, subtitleCacheObservation, error) {
-	data, _, _, obs, err := c.readBundleWithParsed(ctx, key, tool, toolDigest, wait, load)
-	return data, obs, err
 }
 
 func (c *subtitleExtractionCache) readBundleWithParsed(ctx context.Context, key subtitleExtractionKey, tool os.FileInfo, toolDigest string, wait time.Duration, load subtitleBundleLoader) ([]byte, *subtitle.Document, string, subtitleCacheObservation, error) {

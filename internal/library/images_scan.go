@@ -24,14 +24,11 @@ type scannedImage struct {
 	info     os.FileInfo
 }
 
-// scanImages runs on every successful media/folder visit, including a cached
-// media probe. Validation happens before the short owned catalog transaction.
-// One invalid candidate retains the entire previous image type; a complete,
-// stable directory listing without candidates removes that type's old rows.
-func (state *scanState) scanImages(itemID, itemType, relative string, isFolder bool) error {
-	return state.scanImagesWithKnownAbsence(itemID, itemType, relative, isFolder, false)
-}
-
+// scanImagesWithKnownAbsence runs on every successful media/folder visit,
+// including a cached media probe. Validation happens before the short owned
+// catalog transaction. One invalid candidate retains the entire previous image
+// type; a complete, stable directory listing without candidates removes that
+// type's old rows.
 func (state *scanState) scanImagesWithKnownAbsence(itemID, itemType, relative string, isFolder, knownNoLocalImages bool, completionCheck ...func() error) error {
 	return state.retrySidecarScan(func() error {
 		return state.scanImagesAttempt(itemID, itemType, relative, isFolder, knownNoLocalImages, completionCheck...)
@@ -343,10 +340,6 @@ func (state *scanState) refreshLocalImages(ctx context.Context, authority *image
 
 func validImageScanPath(path string) bool {
 	return path != "" && !filepath.IsAbs(path) && !hasTraversal(path) && !strings.ContainsAny(path, "\\\x00")
-}
-
-func (state *scanState) inspectLocalImage(root *os.Root, directoryPath, filename string) (*scannedImage, error) {
-	return state.inspectLocalImageContext(state.task.ctx, root, directoryPath, filename)
 }
 
 func (state *scanState) inspectLocalImageContext(ctx context.Context, root *os.Root, directoryPath, filename string) (_ *scannedImage, resultErr error) {

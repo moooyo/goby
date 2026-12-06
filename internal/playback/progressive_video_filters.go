@@ -7,12 +7,9 @@ import (
 	"github.com/moooyo/goby/internal/transcode"
 )
 
-// videoProcessingPlan derives a closed processing graph from probed source
-// facts. Unknown HDR colorimetry cannot be repaired by guessing source tags.
-func videoProcessingPlan(source media.Stream) (transcode.VideoFilters, *Reason) {
-	return videoProcessingPlanForRange(source, "")
-}
-
+// videoProcessingPlanForRange derives a closed processing graph from probed
+// source facts. Unknown HDR colorimetry cannot be repaired by guessing source
+// tags.
 func videoProcessingPlanForRange(source media.Stream, outputRange string) (transcode.VideoFilters, *Reason) {
 	var filters transcode.VideoFilters
 	if media.VideoBitDepthConflict(source) {

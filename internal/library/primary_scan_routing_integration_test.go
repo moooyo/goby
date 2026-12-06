@@ -92,7 +92,7 @@ func TestPrimaryScanRoutingPreparationUsesOperationAuthority(t *testing.T) {
 			}
 			beforeIO, beforeOwners := originalMediaReadGovernor.Stats(), originalMediaReadOwners.Stats().RegisteredOwners
 			trace.reset()
-			input, err := state.prepareScannedMedia("Film.mp4", "video", scannedRoleOrdinary)
+			input, err := state.prepareScannedMediaWithHierarchy("Film.mp4", "video", scannedRoleOrdinary, nil)
 			if err != nil || input == nil {
 				t.Fatalf("prepare cached source under exact routing: input=%v error=%v", input, err)
 			}
@@ -202,7 +202,7 @@ func TestPrimaryScanRoutingMetadataQueuedOperationAuthority(t *testing.T) {
 						var err error
 						if phase == "prepare_source" {
 							var input *scannedMediaInput
-							input, err = candidate.state.prepareScannedMedia("Feature.mp4", "video", scannedRoleOrdinary)
+							input, err = candidate.state.prepareScannedMediaWithHierarchy("Feature.mp4", "video", scannedRoleOrdinary, nil)
 							if input != nil {
 								called.Store(true)
 								err = errors.Join(err, input.close())
@@ -310,7 +310,7 @@ func TestPrimaryScanRoutingRejectsInvalidRetainedMapping(t *testing.T) {
 	primaryScanRoutingRetainWalk(t, f.state)
 	beforeIO, beforeOwners := originalMediaReadGovernor.Stats(), originalMediaReadOwners.Stats().RegisteredOwners
 	f.state.walkRow.revision = 0
-	if input, err := f.state.prepareScannedMedia("Feature.mp4", "video", scannedRoleOrdinary); !errors.Is(err, ErrRootBindingConflict) || input != nil || scanProbeOpenDescriptors(t, []string{f.path})[0] != 0 {
+	if input, err := f.state.prepareScannedMediaWithHierarchy("Feature.mp4", "video", scannedRoleOrdinary, nil); !errors.Is(err, ErrRootBindingConflict) || input != nil || scanProbeOpenDescriptors(t, []string{f.path})[0] != 0 {
 		t.Fatalf("invalid retained mapping reached source preparation: input=%v error=%v", input, err)
 	}
 	if stats := originalMediaReadGovernor.Stats(); stats != beforeIO || originalMediaReadOwners.Stats().RegisteredOwners != beforeOwners {

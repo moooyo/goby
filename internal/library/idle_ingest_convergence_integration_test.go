@@ -111,7 +111,7 @@ func TestIdleIngestBackoffAndNoChangeTargetedScanEvents(t *testing.T) {
 			VALUES($1,(SELECT id FROM task_definitions WHERE key=$2),$2,$2,'NFO ingest','pending','schedule','system',(SELECT id FROM task_triggers WHERE task_id=(SELECT id FROM task_definitions WHERE key=$2) AND kind='interval' LIMIT 1),1,clock_timestamp())`, runID, TaskLocalMetadataIngestKey); err != nil {
 			return err
 		}
-		admitted, err = SnapshotLocalMetadataIngestChildren(tx, runID, TaskLocalMetadataIngestKey)
+		admitted, err = SnapshotLocalMetadataIngestChildrenForLibraries(tx, runID, TaskLocalMetadataIngestKey, nil)
 		return err
 	}); err != nil {
 		t.Fatal(err)

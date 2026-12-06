@@ -96,7 +96,7 @@ func (store *Store) Read(ctx context.Context) (ReadResult, error) {
 	if err != nil {
 		return ReadResult{}, store.operationError(bound, err)
 	}
-	defer rollback(tx)
+	defer database.Rollback(tx)
 	if !store.lease.ProtectsTransaction(store.pool, tx) {
 		return ReadResult{}, ErrLeaseLost
 	}
@@ -142,7 +142,7 @@ func (store *Store) BindInitial(ctx context.Context, state lifecycle.State) (Mar
 	if err != nil {
 		return Marker{}, store.operationError(bound, err)
 	}
-	defer rollback(tx)
+	defer database.Rollback(tx)
 	if err := store.prepareWrite(bound, tx); err != nil {
 		return Marker{}, err
 	}
@@ -183,7 +183,7 @@ func (store *Store) Stamp(ctx context.Context, desired Marker, expected RawMarke
 	if err != nil {
 		return Marker{}, store.operationError(bound, err)
 	}
-	defer rollback(tx)
+	defer database.Rollback(tx)
 	marker, err := store.StampTx(bound, tx, desired, expected)
 	if err != nil {
 		return Marker{}, err
@@ -325,7 +325,7 @@ func (store *Store) InspectEmpty(ctx context.Context) (Empty, error) {
 	if err != nil {
 		return Empty{}, store.operationError(bound, err)
 	}
-	defer rollback(tx)
+	defer database.Rollback(tx)
 	if !store.lease.ProtectsTransaction(store.pool, tx) {
 		return Empty{}, ErrLeaseLost
 	}
@@ -373,7 +373,7 @@ func (store *Store) ResetOwnedTarget(ctx context.Context, active lifecycle.State
 	if err != nil {
 		return store.operationError(bound, err)
 	}
-	defer rollback(tx)
+	defer database.Rollback(tx)
 	if !store.lease.ProtectsTransaction(store.pool, tx) {
 		return ErrLeaseLost
 	}
@@ -482,10 +482,4 @@ func readRaw(ctx context.Context, tx pgx.Tx) (ReadResult, error) {
 		return ReadResult{}, ErrConflict
 	}
 	return result, nil
-}
-
-func rollback(tx pgx.Tx) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = tx.Rollback(ctx)
 }

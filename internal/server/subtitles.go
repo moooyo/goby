@@ -30,11 +30,6 @@ func (s *Server) registerSubtitleRoutes(mux *http.ServeMux) {
 	}
 }
 
-func readSubtitleOptions(r *http.Request) (int, subtitle.Options, error) {
-	index, options, _, err := readSubtitleOptionsWithValues(r)
-	return index, options, err
-}
-
 func readSubtitleOptionsWithValues(r *http.Request) (int, subtitle.Options, map[string]string, error) {
 	options := subtitle.Options{PreserveSource: true}
 	name := strings.ToLower(r.PathValue("SubtitleFileName"))

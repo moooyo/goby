@@ -102,13 +102,13 @@ func TestGeneratedWindowGraphAdaptiveSlotsShareSourceCutsAndVariantNames(t *test
 		t.Fatalf("adaptive source slot did not retain one output graph: %+v, %v", window, err)
 	}
 	for variant := 0; variant < 2; variant++ {
-		name := hlsGeneratedWindowVariantName(15, variant, 2)
-		number, parsedVariant, valid := hlsGeneratedWindowVariantNumber(name, 2)
-		if !valid || number != 15 || parsedVariant != variant {
-			t.Fatalf("variant admission mixed source slots: %q, %d, %d, %v", name, number, parsedVariant, valid)
+		name := hlsGeneratedWindowResourceName(plan, hlsGeneratedWindowResource{number: 15, variant: variant})
+		resource, valid := hlsGeneratedWindowResourceFromName(plan, name)
+		if !valid || resource.number != 15 || resource.variant != variant {
+			t.Fatalf("variant admission mixed source slots: %q, %+v, %v", name, resource, valid)
 		}
 	}
-	if _, _, valid := hlsGeneratedWindowVariantNumber("window-segment-000015.ts", 2); valid {
+	if _, valid := hlsGeneratedWindowResourceFromName(plan, "window-segment-000015.ts"); valid {
 		t.Fatal("unqualified admission bypassed the adaptive variant binding")
 	}
 }
@@ -170,18 +170,19 @@ func TestGeneratedWindowGraphPlanRejectsMetadataOnlyOrUnsupportedCertificates(t 
 }
 
 func TestGeneratedWindowGraphLogicalNamesKeepAdmissionSeparateFromExactBytes(t *testing.T) {
+	plan, _, _ := generatedWindowGraphPlanFixture()
 	for _, number := range []int{0, 15, transcode.MaxPlaylistSegments - 1} {
-		name := hlsGeneratedWindowLogicalName(number)
-		parsed, valid := hlsGeneratedWindowLogicalNumber(name)
-		if !valid || parsed != number {
-			t.Fatalf("canonical logical admission URI: %q, %d, %v", name, parsed, valid)
+		name := hlsGeneratedWindowResourceName(plan, hlsGeneratedWindowResource{number: number})
+		resource, valid := hlsGeneratedWindowResourceFromName(plan, name)
+		if !valid || resource.number != number {
+			t.Fatalf("canonical logical admission URI: %q, %+v, %v", name, resource, valid)
 		}
 		if _, valid := transcode.HLSArtifact(name); valid {
 			t.Fatalf("logical admission URI also names exact job bytes: %q", name)
 		}
 	}
 	for _, name := range []string{"window-segment-15.ts", "window-segment-+00015.ts", "window-segment-016384.ts", "window-segment-000015.m4s", "segment-000015.ts", "../window-segment-000015.ts"} {
-		if _, valid := hlsGeneratedWindowLogicalNumber(name); valid {
+		if _, valid := hlsGeneratedWindowResourceFromName(plan, name); valid {
 			t.Fatalf("noncanonical admission URI was accepted: %q", name)
 		}
 	}

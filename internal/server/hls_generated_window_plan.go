@@ -2,9 +2,7 @@ package server
 
 import (
 	"encoding/hex"
-	"fmt"
 	"math/big"
-	"strconv"
 	"strings"
 
 	"github.com/moooyo/goby/internal/media"
@@ -171,49 +169,4 @@ func hlsGeneratedWindowNativeClockVersion(plan transcode.Plan) uint8 {
 func hlsGeneratedWindowProductionBase(plan transcode.Plan, endpoint transcode.GeneratedSourceEndpointCertificate) transcode.Plan {
 	plan.DurationTicks = endpoint.DurationTicks
 	return plan
-}
-
-func hlsGeneratedWindowVariantName(number, variant, count int) string {
-	name := hlsGeneratedWindowLogicalName(number)
-	if name == "" || variant < 0 || variant >= max(1, count) {
-		return ""
-	}
-	if count == 0 {
-		return name
-	}
-	return fmt.Sprintf("v%d-%s", variant, name)
-}
-
-func hlsGeneratedWindowVariantNumber(name string, count int) (number, variant int, valid bool) {
-	for index := 0; index < max(1, count); index++ {
-		candidate := name
-		if count != 0 {
-			var prefixed bool
-			candidate, prefixed = strings.CutPrefix(name, fmt.Sprintf("v%d-", index))
-			if !prefixed {
-				continue
-			}
-		}
-		if parsed, found := hlsGeneratedWindowLogicalNumber(candidate); found && hlsGeneratedWindowVariantName(parsed, index, count) == name {
-			return parsed, index, true
-		}
-	}
-	return 0, 0, false
-}
-
-func hlsGeneratedWindowLogicalName(number int) string {
-	if number < 0 || number >= transcode.MaxPlaylistSegments {
-		return ""
-	}
-	return fmt.Sprintf("window-segment-%06d.ts", number)
-}
-
-func hlsGeneratedWindowLogicalNumber(name string) (int, bool) {
-	value, prefixed := strings.CutPrefix(name, "window-segment-")
-	value, suffixed := strings.CutSuffix(value, ".ts")
-	if !prefixed || !suffixed || len(value) != 6 {
-		return 0, false
-	}
-	number, err := strconv.Atoi(value)
-	return number, err == nil && hlsGeneratedWindowLogicalName(number) == name
 }

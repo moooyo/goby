@@ -1,7 +1,6 @@
 package library
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -222,105 +221,19 @@ func openSubtitleTimelineDirectory(parent *os.Root, sourceName string, create bo
 }
 
 func readSubtitleTimelineJSON(directory *os.Root, name string, target any) (os.FileInfo, error) {
-	before, err := directory.Lstat(name)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, ErrNotFound
-	}
-	if err != nil || !before.Mode().IsRegular() || before.Size() <= 0 || before.Size() > subtitleTimelineManifestBytes {
-		return nil, ErrSubtitleTimelineStorageConflict
-	}
-	file, err := openScanFile(directory, name)
-	if err != nil {
-		return nil, ErrSubtitleTimelineStorageConflict
-	}
-	defer file.Close()
-	opened, err := file.Stat()
-	if err != nil || !sameMediaSourceFile(before, opened) {
-		return nil, ErrSubtitleTimelineStorageConflict
-	}
-	data, err := io.ReadAll(io.LimitReader(file, subtitleTimelineManifestBytes+1))
-	if err != nil || int64(len(data)) != opened.Size() {
-		return nil, ErrSubtitleTimelineStorageConflict
-	}
-	if _, err := metadataJSONObject(data); err != nil {
-		return nil, ErrSubtitleTimelineStorageConflict
-	}
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(target) != nil || decoder.Decode(new(any)) != io.EOF {
-		return nil, ErrSubtitleTimelineStorageConflict
-	}
-	after, err := directory.Lstat(name)
-	if err != nil || !sameMediaSourceFile(opened, after) {
-		return nil, ErrSubtitleTimelineStorageConflict
-	}
-	return after, nil
+	return readDerivedJSON(directory, name, subtitleTimelineManifestBytes, ErrSubtitleTimelineStorageConflict, true, target)
 }
 
 func writeSubtitleTimelineJSON(directory *os.Root, name string, value any) (os.FileInfo, error) {
-	encoded, err := json.MarshalIndent(value, "", "  ")
-	if err != nil || len(encoded) >= subtitleTimelineManifestBytes {
-		return nil, ErrSubtitleTimelineStorageConflict
-	}
-	file, err := directory.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return nil, err
-	}
-	_, writeErr := file.Write(append(encoded, '\n'))
-	created, statErr := file.Stat()
-	err = errors.Join(writeErr, statErr, file.Sync(), file.Close())
-	if err != nil && created != nil {
-		_ = removeOwnedBackgroundClipFile(directory, name, created)
-	}
-	return created, err
+	return writeDerivedJSON(directory, name, subtitleTimelineManifestBytes, ErrSubtitleTimelineStorageConflict, value)
 }
 
 func claimSubtitleTimelineDirectory(directory *os.Root, sourceName string) error {
-	var owner subtitleTimelineOwner
-	_, err := readSubtitleTimelineJSON(directory, ".owner.json", &owner)
-	if err == nil {
-		if owner.Format != subtitleTimelineFileFormat || owner.SourceName != sourceName {
-			return ErrSubtitleTimelineStorageConflict
-		}
-		return nil
-	}
-	if !errors.Is(err, ErrNotFound) {
-		return err
-	}
-	file, err := directory.Open(".")
-	if err != nil {
-		return err
-	}
-	names, readErr := file.Readdirnames(1)
-	if err := errors.Join(file.Close()); err != nil || len(names) != 0 || readErr != io.EOF {
-		return ErrSubtitleTimelineStorageConflict
-	}
-	if _, err := writeSubtitleTimelineJSON(directory, ".owner.json", subtitleTimelineOwner{subtitleTimelineFileFormat, sourceName}); err != nil {
-		return err
-	}
-	return syncBackgroundClipDirectory(directory)
+	return claimDerivedDirectory(directory, subtitleTimelineFileFormat, sourceName, subtitleTimelineManifestBytes, ErrSubtitleTimelineStorageConflict, true)
 }
 
 func checkUnpublishedSubtitleTimelines(directory *os.Root, force bool) error {
-	file, err := directory.Open(".")
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	names, err := file.Readdirnames(1025)
-	if err != nil && err != io.EOF || len(names) > 1024 {
-		return ErrSubtitleTimelineStorageConflict
-	}
-	for _, name := range names {
-		if name == ".owner.json" || name == ".generation.lock" || subtitleTimelineGeneration(name) && force {
-			continue
-		}
-		if strings.HasPrefix(name, ".subtitle-timeline-") && strings.HasSuffix(name, ".part") || strings.HasPrefix(name, ".manifest-") && strings.HasSuffix(name, ".part") {
-			continue
-		}
-		return ErrSubtitleTimelineStorageConflict
-	}
-	return nil
+	return checkUnpublishedDerived(directory, force, ErrSubtitleTimelineStorageConflict, subtitleTimelineGeneration, ".subtitle-timeline-")
 }
 
 type subtitleTimelineReadResult struct {

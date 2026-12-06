@@ -22,11 +22,9 @@ func generatedWindowRuntimeBindingFixture(count int) hlsGeneratedWindowBinding {
 		}
 		binding.artifactNames[index] = prefix + "segment-000015.ts"
 		binding.artifactIdentities[index] = fmt.Sprintf("identity-%d", index)
-		binding.redirectPins[index] = &transcode.ReadHandle{}
 		binding.closure.Output[index].SegmentSHA256[0] = byte(index + 1)
 	}
 	binding.artifactName, binding.artifactIdentity = binding.artifactNames[0], binding.artifactIdentities[0]
-	binding.redirectPin = binding.redirectPins[0]
 	return binding
 }
 
@@ -100,7 +98,6 @@ func TestGeneratedWindowBindingVariantRetainsWholeProofAndExactIdentity(t *testi
 	for variant := 0; variant < transcode.MaxHLSRenditions; variant++ {
 		selected, valid := hlsGeneratedWindowBindingVariant(binding, variant)
 		if !valid || selected.artifactName != binding.artifactNames[variant] || selected.artifactIdentity != binding.artifactIdentities[variant] ||
-			selected.redirectPin != nil || selected.redirectPins != ([transcode.MaxHLSRenditions]*transcode.ReadHandle{}) ||
 			selected.producer != binding.producer || selected.plan != binding.plan || selected.closure != binding.closure ||
 			selected.artifactNames != binding.artifactNames || selected.artifactIdentities != binding.artifactIdentities {
 			t.Fatalf("selection detached a rendition from its closed job and proof: variant=%d, selected=%+v", variant, selected)
@@ -128,7 +125,6 @@ func TestGeneratedWindowBindingVariantRetainsWholeProofAndExactIdentity(t *testi
 func TestGeneratedWindowBindingVariantCannotAuthorizeScalarOrPartialArrays(t *testing.T) {
 	binding := generatedWindowRuntimeBindingFixture(0)
 	binding.artifactNames, binding.artifactIdentities = [transcode.MaxHLSRenditions]string{}, [transcode.MaxHLSRenditions]string{}
-	binding.redirectPins = [transcode.MaxHLSRenditions]*transcode.ReadHandle{}
 	if _, valid := hlsGeneratedWindowBindingVariant(binding, 0); valid {
 		t.Fatal("scalar fields authorized an artifact without the minted variant array")
 	}

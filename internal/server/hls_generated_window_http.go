@@ -102,10 +102,6 @@ func (h *hlsRuntime) selectManualGeneratedMode(session *hlsSession) error {
 	return nil
 }
 
-func (s *Server) serveGeneratedWindowAdmission(w http.ResponseWriter, r *http.Request, session *hlsSession, source *os.File, sourceInfo media.Info, graphID string, number, variant int, resource, token string, start int64) {
-	s.serveGeneratedWindowResourceAdmission(w, r, session, source, sourceInfo, graphID, hlsGeneratedWindowResource{number: number, variant: variant}, resource, token, start)
-}
-
 func (s *Server) serveGeneratedWindowResourceAdmission(w http.ResponseWriter, r *http.Request, session *hlsSession, source *os.File, sourceInfo media.Info, graphID string, windowResource hlsGeneratedWindowResource, resource, token string, start int64) {
 	if graphID == "" {
 		s.hlsError(w, r, errHLSRequestInvalid)

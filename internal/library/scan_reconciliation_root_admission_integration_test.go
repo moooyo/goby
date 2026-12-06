@@ -15,6 +15,16 @@ import (
 	"github.com/moooyo/goby/internal/primaryio"
 )
 
+func openScanReconciliationRoot(ctx context.Context, operation *PrimaryRootIO, rootID string,
+	open func(context.Context) (*os.Root, error), retire func() error) (opened *os.Root, resultErr error) {
+	opened, _, resultErr = openScanReconciliationSource(ctx, operation, rootID,
+		func(work context.Context) (*os.Root, *scanSourceRootWitness, error) {
+			root, err := open(work)
+			return root, nil, err
+		}, retire)
+	return opened, resultErr
+}
+
 func TestScanReconciliationFallbackRootUsesActualAdmissionAndStartupGrant(t *testing.T) {
 	for _, mode := range []string{"individual_unbound", "missing_capture", "retained_unverified"} {
 		for _, scenario := range []string{"read", "approval_edit", "cancel"} {

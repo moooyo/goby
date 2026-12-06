@@ -8,16 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"time"
 
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/transcode"
 )
 
-const (
-	hlsGeneratedWindowProducer = -2
-	hlsGeneratedWindowGrace    = 5 * time.Second
-)
+const hlsGeneratedWindowProducer = -2
 
 type hlsGeneratedWindowGraph struct {
 	endpoint        transcode.GeneratedSourceEndpointCertificate
@@ -54,10 +50,6 @@ type hlsGeneratedWindowBinding struct {
 	artifactIdentities [transcode.MaxHLSRenditions]string
 	artifacts          hlsGeneratedWindowArtifactSet
 	nativeEmission     transcode.GeneratedFMP4NativeEmission
-	redirectedUntil    time.Time
-	redirectPin        *transcode.ReadHandle
-	redirectPins       [transcode.MaxHLSRenditions]*transcode.ReadHandle
-	initializationPins [transcode.MaxHLSRenditions]*transcode.ReadHandle
 }
 
 type hlsGeneratedWindowJobs interface {
@@ -281,10 +273,6 @@ func (h *hlsRuntime) closedGeneratedWindow(ctx context.Context, session *hlsSess
 	return terminal, binding, nil
 }
 
-func hlsGeneratedWindowPlaylistArtifact(plan transcode.Plan, list transcode.MediaPlaylist) bool {
-	return hlsGeneratedWindowVariantArtifact(plan, list, 0)
-}
-
 func hlsGeneratedWindowVariantCount(plan transcode.Plan) (int, bool) {
 	count := plan.HLS.RenditionCount
 	if count < 0 || count == 1 || count > transcode.MaxHLSRenditions {
@@ -330,9 +318,6 @@ func hlsGeneratedWindowBindingVariant(binding hlsGeneratedWindowBinding, variant
 		return hlsGeneratedWindowBinding{}, false
 	}
 	binding.artifactName, binding.artifactIdentity = name, identity
-	binding.redirectPin = nil
-	binding.redirectPins = [transcode.MaxHLSRenditions]*transcode.ReadHandle{}
-	binding.initializationPins = [transcode.MaxHLSRenditions]*transcode.ReadHandle{}
 	return binding, true
 }
 
@@ -367,34 +352,10 @@ func hlsGeneratedWindowBindingResource(binding hlsGeneratedWindowBinding, resour
 		if !valid {
 			return hlsGeneratedWindowBinding{}, false
 		}
-		binding.artifactName, binding.artifactIdentity = artifact.name, artifact.identity
-		binding.redirectPin = nil
-		binding.redirectPins = [transcode.MaxHLSRenditions]*transcode.ReadHandle{}
-		binding.initializationPins = [transcode.MaxHLSRenditions]*transcode.ReadHandle{}
-		return binding, true
+		return hlsGeneratedWindowBindingArtifact(binding, artifact)
 	}
-	if binding.plan.HLS.SegmentType != "fmp4" || binding.closure.NativeClockVersion != transcode.GeneratedWindowNativeClockV2 ||
-		binding.plan.HLS.Window.NativeClockVersion != transcode.GeneratedWindowNativeClockV2 ||
-		!transcode.GeneratedWindowFMP4NativeClockEligible(binding.plan) ||
-		binding.closure.StartTicks != binding.plan.StartTicks || binding.closure.EndTicks != binding.plan.HLS.Window.EndTicks ||
-		binding.closure.Number != planNumber(binding.plan) || binding.closure.RenditionCount != max(1, binding.plan.HLS.RenditionCount) ||
-		binding.nativeEmission.StartTicks != binding.plan.StartTicks || binding.nativeEmission.EndTicks != binding.plan.HLS.Window.EndTicks ||
-		binding.nativeEmission.RenditionCount != max(1, binding.plan.HLS.RenditionCount) {
+	if !hlsGeneratedWindowBindingCheckNativeFMP4(binding) {
 		return hlsGeneratedWindowBinding{}, false
-	}
-	for index := 0; index < transcode.MaxHLSRenditions; index++ {
-		initSHA, mediaSHA := binding.nativeEmission.InitializationSHA256[index], binding.nativeEmission.SegmentSHA256[index]
-		if index >= binding.nativeEmission.RenditionCount {
-			if initSHA != ([32]byte{}) || mediaSHA != ([32]byte{}) || binding.nativeEmission.TrackIDs[index] != 0 ||
-				binding.nativeEmission.MediaTimeScales[index] != 0 || binding.closure.Output[index] != (transcode.GeneratedSegmentBounds{}) ||
-				binding.closure.Input[index] != (transcode.GeneratedInputEvidence{}) {
-				return hlsGeneratedWindowBinding{}, false
-			}
-		} else if binding.nativeEmission.TrackIDs[index] != 1 || binding.nativeEmission.MediaTimeScales[index] <= 0 ||
-			initSHA == ([32]byte{}) || mediaSHA == ([32]byte{}) || binding.closure.Output[index].InitializationSHA256 != initSHA ||
-			binding.closure.Output[index].SegmentSHA256 != mediaSHA {
-			return hlsGeneratedWindowBinding{}, false
-		}
 	}
 	artifact, valid := binding.artifacts.selectResource(binding.producer.id, binding.plan, resource)
 	if !valid {
@@ -405,9 +366,6 @@ func hlsGeneratedWindowBindingResource(binding hlsGeneratedWindowBinding, resour
 
 func hlsGeneratedWindowBindingArtifact(binding hlsGeneratedWindowBinding, artifact hlsGeneratedWindowExactResource) (hlsGeneratedWindowBinding, bool) {
 	binding.artifactName, binding.artifactIdentity = artifact.name, artifact.identity
-	binding.redirectPin = nil
-	binding.redirectPins = [transcode.MaxHLSRenditions]*transcode.ReadHandle{}
-	binding.initializationPins = [transcode.MaxHLSRenditions]*transcode.ReadHandle{}
 	return binding, true
 }
 
@@ -562,31 +520,4 @@ func (h *hlsRuntime) generatedWindowExactArtifact(ctx context.Context, session *
 		return nil, err
 	}
 	return handle, nil
-}
-
-// removeGeneratedWindowBindingsLocked runs with session.mu after producer
-// eviction. Proof metadata shares the bounded artifact-lease lifetime.
-func (h *hlsRuntime) removeGeneratedWindowBindingsLocked(session *hlsSession) {
-	if session.windowGraph == nil {
-		return
-	}
-	for number, binding := range session.windowGraph.slots {
-		if h.producerReleased(binding.producer) {
-			for _, pin := range binding.initializationPins {
-				if pin != nil {
-					h.releaseGeneratedWindowPinLocked(session, pin)
-				}
-			}
-			for _, pin := range binding.redirectPins {
-				if pin != nil {
-					h.releaseGeneratedWindowPinLocked(session, pin)
-				}
-			}
-			if binding.redirectPin != nil {
-				h.releaseGeneratedWindowPinLocked(session, binding.redirectPin)
-			}
-			delete(session.windowGraph.slots, number)
-			notifyHLSBufferThrottleLocked(session)
-		}
-	}
 }

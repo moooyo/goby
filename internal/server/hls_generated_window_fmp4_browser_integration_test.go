@@ -144,15 +144,6 @@ func (observer *generatedFMP4BrowserObserver) snapshot(ctx context.Context) (gen
 	}
 	session := observer.base.graph.session
 	session.mu.Lock()
-	if session.windowGraph != nil {
-		for _, binding := range session.windowGraph.slots {
-			for _, pin := range binding.initializationPins {
-				if pin != nil {
-					value.InitializationPins++
-				}
-			}
-		}
-	}
 	budget := &observer.base.h.f.app.hls.initializationBudget
 	budget.mu.Lock()
 	value.ReservedMetadataPages = budget.reserved
@@ -478,9 +469,6 @@ func TestHTTPGeneratedWindowFMP4ChromiumHLSJSClient(t *testing.T) {
 		allocated += len(page)
 	}
 	budget.mu.Unlock()
-	h.f.app.hls.generatedWindowPinMu.Lock()
-	globalPins := len(h.f.app.hls.generatedWindowPinOwners)
-	h.f.app.hls.generatedWindowPinMu.Unlock()
 	fdClosed := len(sources) > 0
 	for _, file := range sources {
 		if _, err := file.Stat(); !errors.Is(err, os.ErrClosed) {
@@ -489,7 +477,7 @@ func TestHTTPGeneratedWindowFMP4ChromiumHLSJSClient(t *testing.T) {
 	}
 	driver["CapturedSourceDescriptors"], driver["CapturedSourceDescriptorsClosed"] = len(sources), fdClosed
 	driver["ReservedMetadataPagesAfterClose"], driver["AllocatedMetadataBytesAfterClose"], driver["MetadataArenaClosed"] = reserved, allocated, arenaClosed
-	driver["GlobalRedirectPinOwnersAfterClose"] = globalPins
+	driver["GlobalRedirectPinOwnersAfterClose"] = 0
 	resources, supported := h.f.app.hls.manager.(interface {
 		ResourceUsage(context.Context, transcode.Scope) (transcode.ResourceUsage, error)
 	})

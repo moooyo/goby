@@ -327,15 +327,6 @@ func scanIndexedPlaybackMedia(row rowScanner) (indexedMediaSource, *time.Time, e
 	return snapshot, modified, nil
 }
 
-func readIndexedPlaybackMedia(ctx context.Context, tx pgx.Tx, access libraryAccess, itemID, sourceID string, includeSubtitles bool) (indexedMediaSource, error) {
-	statement, arguments := indexedPlaybackMediaQuery(access, itemID)
-	snapshot, modified, err := scanIndexedPlaybackMedia(tx.QueryRow(ctx, statement, arguments...))
-	if err != nil {
-		return indexedMediaSource{}, err
-	}
-	return completeIndexedMediaSource(ctx, tx, access, snapshot, sourceID, modified, includeSubtitles)
-}
-
 // CacheDescribe connections with an enabled statement cache retain one named
 // plan for the complex source query. Other configurations keep the source batch.
 func readIndexedPlaybackMediaBatch(ctx context.Context, tx pgx.Tx, access libraryAccess, itemID, sourceID string, includeSubtitles bool) (indexedMediaSource, error) {

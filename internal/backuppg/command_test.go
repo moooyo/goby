@@ -18,6 +18,11 @@ import (
 	"time"
 )
 
+func dumpCommand(ctx context.Context, options Options, exportedSnapshot string, out io.Writer) error {
+	_, _, err := dumpCommandDigest(ctx, options, exportedSnapshot, out, false)
+	return err
+}
+
 const commandFixtureURI = "postgresql://backup_user:backup_password@db.example:5433/goby?sslmode=disable"
 const commandFixtureSnapshot = "00000003-0000001B-1"
 

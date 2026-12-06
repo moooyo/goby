@@ -209,33 +209,17 @@ func sameRecoveryFacts(actual, expected backupformat.SourceFacts) bool {
 // InspectEmptyRecoveryTransaction accepts a preconfigured empty schema without
 // creating a claim, database, role, or application table.
 func InspectEmptyRecoveryTransaction(ctx context.Context, tx pgx.Tx, schema string) (RecoveryIdentity, error) {
-	if tx == nil || !identifierPattern.MatchString(schema) {
-		return RecoveryIdentity{}, ErrConfiguration
-	}
-	if err := configureTransaction(ctx, tx, schema); err != nil {
-		return RecoveryIdentity{}, err
-	}
-	identity, err := readIdentity(ctx, tx, schema)
-	if err != nil {
-		return RecoveryIdentity{}, err
-	}
-	if err := validateRecoveryScope(ctx, tx, schema); err != nil {
-		return RecoveryIdentity{}, err
-	}
-	if err := validateEmptyTarget(ctx, tx, schema); err != nil {
-		return RecoveryIdentity{}, err
-	}
-	var owner string
-	if tx.QueryRow(ctx, `SELECT pg_catalog.pg_get_userbyid(nspowner) FROM pg_catalog.pg_namespace WHERE nspname=$1`, schema).Scan(&owner) != nil {
-		return RecoveryIdentity{}, ErrDatabase
-	}
-	return RecoveryIdentity{Database: identity.Database, Role: identity.User, Schema: schema, SchemaOwner: owner}, nil
+	return inspectRecoveryIdentity(ctx, tx, schema, false)
 }
 
 // InspectBindingTransaction is the pre-migration ownership boundary. It does
 // not require a current Goby schema and performs no DDL. Callers can inspect an
 // existing binding before deciding whether any migration is authorized.
 func InspectBindingTransaction(ctx context.Context, tx pgx.Tx, schema string) (RecoveryIdentity, error) {
+	return inspectRecoveryIdentity(ctx, tx, schema, true)
+}
+
+func inspectRecoveryIdentity(ctx context.Context, tx pgx.Tx, schema string, binding bool) (RecoveryIdentity, error) {
 	if tx == nil || !identifierPattern.MatchString(schema) {
 		return RecoveryIdentity{}, ErrConfiguration
 	}
@@ -246,11 +230,18 @@ func InspectBindingTransaction(ctx context.Context, tx pgx.Tx, schema string) (R
 	if err != nil {
 		return RecoveryIdentity{}, err
 	}
-	if err := validateOwnership(ctx, tx, schema); err != nil {
-		return RecoveryIdentity{}, err
+	if binding {
+		if err := validateOwnership(ctx, tx, schema); err != nil {
+			return RecoveryIdentity{}, err
+		}
 	}
 	if err := validateRecoveryScope(ctx, tx, schema); err != nil {
 		return RecoveryIdentity{}, err
+	}
+	if !binding {
+		if err := validateEmptyTarget(ctx, tx, schema); err != nil {
+			return RecoveryIdentity{}, err
+		}
 	}
 	var owner string
 	if tx.QueryRow(ctx, `SELECT pg_catalog.pg_get_userbyid(nspowner) FROM pg_catalog.pg_namespace WHERE nspname=$1`, schema).Scan(&owner) != nil {

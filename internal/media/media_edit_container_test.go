@@ -11,6 +11,14 @@ import (
 	"testing"
 )
 
+func mediaEditContainerAdmission(ctx context.Context, file *os.File, size int64, container string) (map[string]string, error) {
+	proof, err := mediaEditReadContainerProof(ctx, file, size, container)
+	if err != nil {
+		return nil, err
+	}
+	return proof.Writer, nil
+}
+
 func TestMediaEditContainerAdmissionMatroskaProfile(t *testing.T) {
 	chapter := containerTestEBML(0x1043A770, containerTestEBML(0x45B9,
 		containerTestEBML(0xB6, containerTestUint(0x73C4, 99), containerTestUint(0x91, 0), containerTestUint(0x92, 1000),

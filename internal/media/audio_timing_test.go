@@ -12,6 +12,10 @@ import (
 	"testing"
 )
 
+func parseAudioTiming(reader io.Reader, info Info) (Info, error) {
+	return parseAudioTimingWithOgg(reader, info, nil)
+}
+
 func TestAudioTimingSupport(t *testing.T) {
 	tests := []struct {
 		name      string

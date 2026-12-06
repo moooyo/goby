@@ -266,7 +266,7 @@ func TestScanSubtitlesBoundsLifetimeIdentitiesAndCascadesDeletion(t *testing.T) 
 
 func TestAttachSubtitlesKeepsTheAuthorizedItemSnapshot(t *testing.T) {
 	fixture, track, _ := subtitleTestCatalog(t)
-	tx, _, err := fixture.store.beginUserRead(fixture.ctx, fixture.userID)
+	tx, _, err := fixture.store.beginSubjectRead(fixture.ctx, Subject{UserID: fixture.userID})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -155,12 +155,12 @@ func TestRuntimeTranscodingPathValidationUsesFrozenExcludedRoots(t *testing.T) {
 		transcodingTempPathExclusions: []string{"/srv/media", "/srv/scratch", "/var/log/goby"},
 	}
 	for _, path := range []string{"/srv/media", "/srv/media/child", "/srv", "/var/log/goby/child"} {
-		if err := store.validateTranscodingTempPath(RuntimeOverrides{TranscodingTempPath: &path}); !errors.Is(err, ErrInvalidInput) {
+		if err := store.validateRuntimePaths(nil, RuntimeOverrides{TranscodingTempPath: &path}); !errors.Is(err, ErrInvalidInput) {
 			t.Fatal("a requested cache could overlap a reserved deployment root")
 		}
 	}
 	for _, path := range []string{"", "/srv/media-copy", "/srv/private-cache"} {
-		if err := store.validateTranscodingTempPath(RuntimeOverrides{TranscodingTempPath: &path}); err != nil {
+		if err := store.validateRuntimePaths(nil, RuntimeOverrides{TranscodingTempPath: &path}); err != nil {
 			t.Fatalf("a distinct or inherited cache path was rejected: %v", err)
 		}
 	}

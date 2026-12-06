@@ -84,12 +84,12 @@ func TestVideoFiltersHLGFullRangeAndDeinterlaceCadence(t *testing.T) {
 	if err := ValidatePlan(p); err != nil {
 		t.Fatal(err)
 	}
-	filter := softwareVideoFilter(p)
+	filter := softwareVideoProcessingFilter(p)
 	if !strings.Contains(filter, "transferin=arib-std-b67:primariesin=2020:matrixin=2020_cl:rangein=full") || !strings.Contains(filter, "mode=send_frame:parity=tff") {
 		t.Fatalf("the source transfer, range, or field order was replaced: %s", filter)
 	}
 	p.VideoFilters = VideoFilters{Deinterlace: "auto"}
-	if got := softwareVideoFilter(p); got != "bwdif=mode=send_frame:parity=auto:deint=all,scale=w=160:h=90,format=yuv420p" {
+	if got := softwareVideoProcessingFilter(p); got != "bwdif=mode=send_frame:parity=auto:deint=all" {
 		t.Fatalf("ordinary deinterlacing changed colorimetry or cadence: %s", got)
 	}
 	args := AppendVideoColorArgs(nil, p)

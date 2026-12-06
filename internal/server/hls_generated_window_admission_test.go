@@ -49,11 +49,11 @@ func TestGeneratedWindowPrivatePlaylistCannotChangeArtifactType(t *testing.T) {
 	plan.HLS.Window = transcode.HLSWindow{StartNumber: 15, EndTicks: 96 * media.TicksPerSecond, RequireInputEvidence: true}
 	for _, name := range []string{"segment-000015.aac", "segment-15.ts", "v0-segment-000015.ts", "segment-000016.ts"} {
 		list := transcode.MediaPlaylist{Segments: []transcode.MediaSegment{{Name: name}}}
-		if hlsGeneratedWindowPlaylistArtifact(plan, list) {
+		if hlsGeneratedWindowVariantArtifact(plan, list, 0) {
 			t.Fatalf("internal playlist changed the TS-only exact URI contract: %q", name)
 		}
 	}
-	if !hlsGeneratedWindowPlaylistArtifact(plan, transcode.MediaPlaylist{Segments: []transcode.MediaSegment{{Name: "segment-000015.ts"}}}) {
+	if !hlsGeneratedWindowVariantArtifact(plan, transcode.MediaPlaylist{Segments: []transcode.MediaSegment{{Name: "segment-000015.ts"}}}, 0) {
 		t.Fatal("canonical private artifact was rejected")
 	}
 }

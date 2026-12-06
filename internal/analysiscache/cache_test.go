@@ -103,7 +103,7 @@ func TestCacheStreamsTemporaryFramesAndPublishesOnlySealedArtifacts(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := builder.DeleteTemporary(ctx, "frame-000002.jpg"); !errors.Is(err, ErrBusy) {
+	if err := builder.DeleteTemporaries(ctx, []string{"frame-000002.jpg"}); !errors.Is(err, ErrBusy) {
 		t.Fatalf("deleted scratch with a reader: %v", err)
 	}
 	if _, err := builder.Publish(ctx); !errors.Is(err, ErrBusy) {
@@ -292,7 +292,7 @@ func TestCacheTotalWorkspaceAndTemporaryCountBounds(t *testing.T) {
 	if _, err := builder.WriteTemporary(ctx, "frame-000001.jpg", cacheTestProducer(bytes.Repeat([]byte{1}, 3000))); err != nil {
 		t.Fatal(err)
 	}
-	if err := builder.DeleteTemporary(ctx, "frame-000001.jpg"); err != nil {
+	if err := builder.DeleteTemporaries(ctx, []string{"frame-000001.jpg"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := builder.WriteFile(ctx, "240.bif", cacheTestProducer(bytes.Repeat([]byte{2}, 3000))); err != nil {

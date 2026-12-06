@@ -18,12 +18,12 @@ func TestSubtitleOptionsSupportASSAndSignedOffset(t *testing.T) {
 	r := httptest.NewRequest("GET", "/?SubtitleOffsetTicks=-10000000&CopyTimestamps=true", nil)
 	r.SetPathValue("SubtitleFileName", "Stream.ass")
 	r.SetPathValue("Index", "5")
-	index, options, err := readSubtitleOptions(r)
+	index, options, _, err := readSubtitleOptionsWithValues(r)
 	if err != nil || index != 5 || options.Format != subtitle.FormatASS || options.OffsetTicks != -subtitle.TicksPerSecond || !options.CopyTimestamps {
 		t.Fatalf("ASS request options = %d, %+v, %v", index, options, err)
 	}
 	r.URL.RawQuery = "SubtitleOffsetTicks=864000000001"
-	if _, _, err := readSubtitleOptions(r); err == nil {
+	if _, _, _, err := readSubtitleOptionsWithValues(r); err == nil {
 		t.Fatal("unbounded subtitle offset was accepted")
 	}
 }

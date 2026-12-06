@@ -1,6 +1,7 @@
 import { ApiError, authenticatedRequest } from './api';
 import type { RequestOptions } from './api';
 import { validateBackupPassphrase } from './backupsApi';
+import { isPositiveInt64Decimal, isRecord, isTimestamp } from './validation.ts';
 
 export interface BackupPolicySchedule {
   Kind: 'daily' | 'weekly' | 'custom';
@@ -41,20 +42,16 @@ export interface BackupPolicyDraft {
 }
 
 const timePattern = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
-const revisionPattern = /^[1-9]\d{0,18}$/;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
 function timestamp(value: unknown): value is string | null {
-  return value === null || typeof value === 'string' && Number.isFinite(Date.parse(value));
+  return value === null || isTimestamp(value);
 }
 
 function decodePolicy(value: unknown): BackupPolicy {
   const invalid = () => new ApiError('The backup settings response is incomplete. Reload the saved settings before editing.', { code: 'invalid_response' });
   if (!isRecord(value) || !isRecord(value.Schedule)) throw invalid();
   const schedule = value.Schedule;
-  if (typeof value.Revision !== 'string' || !revisionPattern.test(value.Revision) || BigInt(value.Revision) > 9223372036854775807n
+  if (!isPositiveInt64Decimal(value.Revision)
     || typeof value.Enabled !== 'boolean' || typeof value.IncludeImages !== 'boolean' || typeof value.HasPassphrase !== 'boolean'
     || typeof value.Available !== 'boolean' || typeof value.KeepCount !== 'number' || !Number.isInteger(value.KeepCount) || value.KeepCount < 1 || value.KeepCount > 30
     || !['daily', 'weekly', 'custom'].includes(schedule.Kind as string) || typeof schedule.Timezone !== 'string' || !schedule.Timezone

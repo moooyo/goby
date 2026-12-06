@@ -1,12 +1,56 @@
 package introdetect
 
+const (
+	visualSequencePrefix  = 120 * TicksPerSecond
+	visualSequenceMinimum = 8 * TicksPerSecond
+	visualSequenceMaximum = 90 * TicksPerSecond
+	visualSequenceGap     = 21 * TicksPerSecond / 10
+)
+
+func normalizeOptions(o Options) (Options, bool) {
+	if o == (Options{}) {
+		o = DefaultOptions()
+	}
+	if o.MaxEpisodes < 3 || o.MaxEpisodes > 32 || o.MinSupport < 3 || o.MinSupport > o.MaxEpisodes ||
+		o.MaxAudioSamples < 1 || o.MaxAudioSamples > 8192 || o.MaxVisualSamples < 1 || o.MaxVisualSamples > 4096 ||
+		o.MaxFeatureBytes < 1024 || o.MaxFeatureBytes > 768<<10 || o.MaxComparisons < 1 || o.MaxComparisons > 200_000_000 ||
+		o.MaxOffsetCandidates < 1 || o.MaxOffsetCandidates > 12 || o.MaxCandidatesPerPair < 1 || o.MaxCandidatesPerPair > 32 ||
+		o.MaxGroups < 1 || o.MaxGroups > 256 || o.WindowTicks < 15*TicksPerSecond || o.WindowTicks > 600*TicksPerSecond ||
+		o.MinDurationTicks < 5*TicksPerSecond || o.MaxDurationTicks < o.MinDurationTicks || o.MaxDurationTicks > o.WindowTicks ||
+		o.AutoMinDurationTicks < o.MinDurationTicks || o.AutoMinDurationTicks > o.MaxDurationTicks ||
+		o.OffsetBinTicks < TicksPerSecond/20 || o.OffsetBinTicks > 2*TicksPerSecond ||
+		o.AudioAlignmentTicks < 1 || o.AudioAlignmentTicks > 2*TicksPerSecond ||
+		o.MaxAudioGapTicks < 0 || o.MaxAudioGapTicks > 2*TicksPerSecond ||
+		o.VisualAlignmentTicks < 1 || o.VisualAlignmentTicks > 2*TicksPerSecond ||
+		o.MaxVisualGapTicks < o.VisualAlignmentTicks || o.MaxVisualGapTicks > 5*TicksPerSecond ||
+		o.BoundaryToleranceTicks < 1 || o.BoundaryToleranceTicks > 10*TicksPerSecond ||
+		o.MaxAudioHamming < 0 || o.MaxAudioHamming > 8 || o.MaxVisualHamming < 0 || o.MaxVisualHamming > 24 ||
+		o.MinAudioAgreement < 800 || o.MinAudioAgreement > 1000 || o.MinVisualAgreement < 650 || o.MinVisualAgreement > 1000 ||
+		o.MinAudioInformation < 400 || o.MinAudioInformation > 1000 ||
+		o.MinAudioSimilarity < 750 || o.MinAudioSimilarity > 1000 || o.MinVisualSimilarity < 750 || o.MinVisualSimilarity > 1000 ||
+		o.MinVisualContrast < 1 || o.MinVisualContrast > 1000 || o.MinVisualSamples < 4 || o.MinVisualSamples > 128 ||
+		o.MinVisualTransitions < 2 || o.MinVisualTransitions > 32 ||
+		o.MinVisualChangeCoverage < 100 || o.MinVisualChangeCoverage > 1000 || o.MaxVisualDominance < 200 || o.MaxVisualDominance > 900 ||
+		o.VisualBandTicks < TicksPerSecond || o.VisualBandTicks > 10*TicksPerSecond ||
+		o.MinVisualBandMatchedPermille < 1 || o.MinVisualBandMatchedPermille > 1000 ||
+		o.MinVisualAnchorTicks < TicksPerSecond/2 || o.MinVisualAnchorTicks > o.VisualBandTicks ||
+		o.MaxVisualUnconfirmedGapTicks < 0 || o.MaxVisualUnconfirmedGapTicks > 5*TicksPerSecond ||
+		o.MaxVisualAnchorEdgeGapTicks < 0 || o.MaxVisualAnchorEdgeGapTicks > 5*TicksPerSecond ||
+		o.VisualStateRadius < 0 || o.VisualStateRadius > 16 || o.MinVisualStates < 4 || o.MinVisualStates > 32 ||
+		o.MinVisualStateAnchorTicks < TicksPerSecond/2 || o.MinVisualStateAnchorTicks > 10*TicksPerSecond ||
+		o.MaxVisualStateDominancePermille < 200 || o.MaxVisualStateDominancePermille > 900 {
+		return Options{}, false
+	}
+	return o, true
+}
+
 // ValidateCandidateEvidence validates the current-version metric domain for
 // both review and qualified observations. Only qualified observations must
 // satisfy the joint evidence policy. It does not validate identities, clique
 // membership, group IDs or a caller's publication authority.
 func ValidateCandidateEvidence(candidate Candidate, options Options) bool {
-	o, err := normalizeOptions(options)
-	if err != nil || candidate.Status != Qualified && candidate.Status != Review || !validEvidenceMetrics(candidate.Metrics) {
+	o, ok := normalizeOptions(options)
+	if !ok || candidate.Status != Qualified && candidate.Status != Review || !validEvidenceMetrics(candidate.Metrics) {
 		return false
 	}
 	if candidate.VisualEvidence != nil {

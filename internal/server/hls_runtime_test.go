@@ -16,6 +16,15 @@ import (
 	"github.com/moooyo/goby/internal/transcode"
 )
 
+func (h *hlsRuntime) register(principal identity.Principal, source library.MediaFile, playID string, decision playback.ConversionDecision, start int64) (*hlsSession, error) {
+	session, _, err := h.registerWithStatus(principal, source, playID, decision, start)
+	return session, err
+}
+
+func (h *hlsRuntime) registerWithStatus(principal identity.Principal, source library.MediaFile, playID string, decision playback.ConversionDecision, start int64) (*hlsSession, bool, error) {
+	return h.registerWithPlaybackOwner(principal, source, playID, decision, start, nil)
+}
+
 var errHLSRuntimeTestReleased = errors.New("controlled HLS output release")
 
 type hlsRuntimeOpenCall struct {

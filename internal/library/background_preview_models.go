@@ -100,12 +100,8 @@ func ValidateBackgroundPreviewProfile(profile BackgroundPreviewProfile) error {
 	return nil
 }
 
-// SelectBackgroundPreviewInterval uses explicit editorial input before marker
+// selectBackgroundPreviewInterval uses explicit editorial input before marker
 // evidence and a deterministic early-film fallback. No shot quality is inferred.
-func SelectBackgroundPreviewInterval(durationTicks int64, manual *int64, intro *IntroInterval, credits *CreditsPoint) (int64, int64, error) {
-	return selectBackgroundPreviewInterval(durationTicks, manual, intro, credits, 25*backgroundTicksPerSecond)
-}
-
 func selectBackgroundPreviewInterval(durationTicks int64, manual *int64, intro *IntroInterval, credits *CreditsPoint, desired int64) (int64, int64, error) {
 	if durationTicks <= 0 || desired <= 0 {
 		return 0, 0, ErrInvalidInput

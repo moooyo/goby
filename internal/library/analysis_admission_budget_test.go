@@ -56,7 +56,7 @@ func TestAnalysisSnapshotCancellationKeepsCauseAndChecksOwnership(t *testing.T) 
 			}
 			return nil, cancelled
 		}
-		_, err := snapshotAnalysisChildren(tx, "unused-run", TaskPreviewGenerationKey, AnalysisSelection{}, DefaultAnalysisProfile())
+		_, err := snapshotAnalysisChildrenWithSettled(tx, "unused-run", TaskPreviewGenerationKey, AnalysisSelection{}, DefaultAnalysisProfile(), analysisSettledContext{})
 		err = tx.finish(err)
 		if !errors.Is(err, cancelled) || errors.Is(err, ErrUnavailable) != lost || errors.Is(err, ErrAnalysisAdmissionBudget) == lost || !slices.Equal(*events, []string{"rollback"}) {
 			t.Fatalf("unexpected classification after cancellation (owner lost=%t): events=%v error=%v", lost, *events, err)

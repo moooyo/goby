@@ -24,8 +24,6 @@ var sampleDuration = func() float64 {
 
 type configuration = Options
 
-func defaultConfiguration() configuration { return DefaultOptions() }
-
 type episode struct {
 	ID                      string   `json:"id"`
 	Fingerprint             []uint32 `json:"fingerprint"`

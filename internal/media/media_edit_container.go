@@ -21,20 +21,12 @@ const (
 	mediaEditContainerMaxMetadata = 64 << 20
 )
 
-// mediaEditContainerAdmission rejects structures whose meaning is not fully
+// mediaEditReadContainerProof rejects structures whose meaning is not fully
 // represented by the separate stream, chapter, tag and packet proofs. It is
 // deliberately a smaller profile than either container specification. It
 // borrows the descriptor, uses only ReadAt, and never reads media payloads.
 // Container instance IDs, indexes, padding and writer provenance may be
 // regenerated. The latter is returned for explicit before/after evidence.
-func mediaEditContainerAdmission(ctx context.Context, file *os.File, size int64, container string) (map[string]string, error) {
-	proof, err := mediaEditReadContainerProof(ctx, file, size, container)
-	if err != nil {
-		return nil, err
-	}
-	return proof.Writer, nil
-}
-
 func mediaEditReadContainerProof(ctx context.Context, file *os.File, size int64, container string) (mediaEditContainerProof, error) {
 	if err := ctx.Err(); err != nil {
 		return mediaEditContainerProof{}, err

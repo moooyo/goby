@@ -12,6 +12,54 @@ import (
 	"github.com/moooyo/goby/internal/transcode"
 )
 
+func hlsGeneratedWindowSharedKeyFor(itemID, sourceID, sourceStamp, sourceIdentity string, plan transcode.Plan, ffmpeg string) (hlsGeneratedWindowSharedKey, string, bool) {
+	key, ok := hlsGeneratedWindowSharedLookupKeyFor(itemID, sourceID, sourceStamp, sourceIdentity, plan, ffmpeg)
+	if !ok {
+		return hlsGeneratedWindowSharedKey{}, "", false
+	}
+	digest, ok := key.hexDigest()
+	if !ok {
+		return hlsGeneratedWindowSharedKey{}, "", false
+	}
+	return key, digest, true
+}
+
+func (c *hlsGeneratedWindowSharedCache) acquireOrWait(ctx, sessionCtx context.Context, key hlsGeneratedWindowSharedKey) (entry *hlsGeneratedWindowSharedEntry, flight *hlsGeneratedWindowSharedInflight, coalesced, handedOff bool, err error) {
+	if c == nil {
+		return nil, nil, false, false, nil
+	}
+	waited := false
+	for {
+		existing, waitedNow, handoffNow, waitErr := c.lookupOrWait(ctx, sessionCtx, key)
+		if waitErr != nil {
+			return nil, nil, false, false, waitErr
+		}
+		if waitedNow {
+			waited = true
+		}
+		if existing != nil {
+			return existing, nil, waited, false, nil
+		}
+		if handoffNow {
+			handedOff = true
+		}
+		existing, claimed, active := c.tryClaimInflight(key)
+		if existing != nil {
+			return existing, nil, waited, false, nil
+		}
+		if claimed != nil {
+			return nil, claimed, false, handedOff, nil
+		}
+		if active == nil {
+			return nil, nil, false, handedOff, nil
+		}
+		waited = true
+		if waitErr := waitSharedInflight(ctx, sessionCtx, active.done); waitErr != nil {
+			return nil, nil, false, false, waitErr
+		}
+	}
+}
+
 func sharedCacheTestPlan(number int, segmentType string) transcode.Plan {
 	return transcode.Plan{
 		Container:        "mpegts",

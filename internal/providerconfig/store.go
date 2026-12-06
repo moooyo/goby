@@ -12,12 +12,12 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/moooyo/goby/internal/activity"
 	"github.com/moooyo/goby/internal/config"
+	"github.com/moooyo/goby/internal/database"
 	"github.com/moooyo/goby/internal/identity"
 )
 
@@ -85,7 +85,7 @@ func New(ctx context.Context, pool *pgxpool.Pool, users *identity.Store, default
 	if err != nil {
 		return nil, ErrUnavailable
 	}
-	defer rollback(tx)
+	defer database.Rollback(tx)
 	initial, err := store.read(ctx, tx, false)
 	if err != nil {
 		return nil, err
@@ -137,7 +137,7 @@ func (s *Store) observe(ctx context.Context, actor identity.Principal, expected 
 	if err != nil {
 		return nil, ErrUnavailable
 	}
-	defer rollback(tx)
+	defer database.Rollback(tx)
 	if err := identity.CheckAdministrator(ctx, tx, actor, identity.AdministratorNative, true); err != nil {
 		return nil, err
 	}
@@ -169,7 +169,7 @@ func (s *Store) Update(ctx context.Context, actor identity.Principal, providerID
 	if err != nil {
 		return View{}, ErrUnavailable
 	}
-	defer rollback(tx)
+	defer database.Rollback(tx)
 	if err := identity.LockProviderConfigurationMutation(ctx, tx, actor); err != nil {
 		return View{}, err
 	}
@@ -420,9 +420,4 @@ func equal(first, second map[string]string) bool {
 		}
 	}
 	return true
-}
-func rollback(tx pgx.Tx) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = tx.Rollback(ctx)
 }

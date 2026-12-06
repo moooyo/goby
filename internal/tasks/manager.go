@@ -181,21 +181,14 @@ func (m *Manager) Start(ctx context.Context, actor Actor, request StartRequest) 
 }
 
 func (m *Manager) Stop(ctx context.Context, actor Actor, runID string) (Run, error) {
-	if !m.enter() {
-		return Run{}, ErrUnavailable
-	}
-	defer m.operations.Done()
-	defer m.Wake()
-	if err := m.checkOwnership(ctx); err != nil {
-		m.observeFailure(err)
-		return Run{}, err
-	}
-	result, err := m.store.Stop(ctx, actor, runID)
-	m.observeFailure(err)
-	return result, err
+	return m.stopWith(ctx, func() (Run, error) { return m.store.Stop(ctx, actor, runID) })
 }
 
 func (m *Manager) StopByDefinition(ctx context.Context, actor Actor, taskID string) (Run, error) {
+	return m.stopWith(ctx, func() (Run, error) { return m.store.StopByDefinition(ctx, actor, taskID) })
+}
+
+func (m *Manager) stopWith(ctx context.Context, stop func() (Run, error)) (Run, error) {
 	if !m.enter() {
 		return Run{}, ErrUnavailable
 	}
@@ -205,7 +198,7 @@ func (m *Manager) StopByDefinition(ctx context.Context, actor Actor, taskID stri
 		m.observeFailure(err)
 		return Run{}, err
 	}
-	result, err := m.store.StopByDefinition(ctx, actor, taskID)
+	result, err := stop()
 	m.observeFailure(err)
 	return result, err
 }

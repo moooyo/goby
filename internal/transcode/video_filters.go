@@ -2,7 +2,6 @@ package transcode
 
 import (
 	"fmt"
-	"strconv"
 	"strings"
 )
 
@@ -133,19 +132,6 @@ func softwareVideoProcessingFilter(p Plan) string {
 			"sidedata=mode=delete:type=DYNAMIC_HDR_PLUS",
 			"setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709")
 	}
-	return strings.Join(filters, ",")
-}
-
-func softwareVideoFilter(p Plan) string {
-	filters := []string{}
-	if processing := softwareVideoProcessingFilter(p); processing != "" {
-		filters = append(filters, processing)
-	}
-	width, height := "trunc(iw/2)*2", "trunc(ih/2)*2"
-	if p.Width > 0 {
-		width, height = strconv.Itoa(p.Width), strconv.Itoa(p.Height)
-	}
-	filters = append(filters, "scale=w="+width+":h="+height, "format="+videoSoftwareFormat(p))
 	return strings.Join(filters, ",")
 }
 

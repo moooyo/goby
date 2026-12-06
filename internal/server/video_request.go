@@ -145,10 +145,6 @@ func classifyVideoOriginalRequest(values map[string]string, suffix string) (vide
 	return videoOriginalFastPath{}, nil
 }
 
-func videoRequestDecision(source playback.Source, values map[string]string, suffix string, limits playback.ConversionLimits) (videoRequestResult, error) {
-	return videoRequestDecisionWithPlanningInfo(source, values, suffix, limits, nil)
-}
-
 // videoRequestDecisionWithPlanningInfo maps declared output settings to a
 // concrete MP4 plan. Legacy unconstrained requests and Static=true retain
 // original-file delivery and never request enrichment. Only the facts used to

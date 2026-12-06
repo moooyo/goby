@@ -12,6 +12,10 @@ import (
 	"time"
 )
 
+func newCollector(roots []string, read readers, now time.Time) *Collector {
+	return newCollectorWithOptions(roots, read, now, Options{Enabled: true, IncludeStorage: true})
+}
+
 func TestCPUUsageUsesCounterDifferences(t *testing.T) {
 	for _, test := range []struct {
 		name              string

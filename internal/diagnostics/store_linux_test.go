@@ -371,11 +371,11 @@ func TestSnapshotCloseWaitsForCancellationReaderSlotRelease(t *testing.T) {
 		var allowOnce sync.Once
 		allow := func() { allowOnce.Do(func() { close(allowRelease) }) }
 		defer allow()
-		originalRelease := reader.release
-		reader.release = func(snapshot *Snapshot, err error) {
+		originalRelease := reader.Release
+		reader.Release = func(err error) {
 			close(releaseEntered)
 			<-allowRelease
-			originalRelease(snapshot, err)
+			originalRelease(err)
 		}
 		cancel()
 		<-releaseEntered
@@ -427,11 +427,11 @@ func TestStoreCloseWaitsForConcurrentSnapshotRelease(t *testing.T) {
 		var allowOnce sync.Once
 		allow := func() { allowOnce.Do(func() { close(allowRelease) }) }
 		defer allow()
-		originalRelease := reader.release
-		reader.release = func(snapshot *Snapshot, err error) {
+		originalRelease := reader.Release
+		reader.Release = func(err error) {
 			close(releaseEntered)
 			<-allowRelease
-			originalRelease(snapshot, err)
+			originalRelease(err)
 		}
 		readerClose := make(chan error, 1)
 		go func() { readerClose <- reader.Close() }()
@@ -461,7 +461,7 @@ func TestSnapshotRepeatedClosePreservesFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reader.file.Close(); err != nil {
+	if err := reader.File.Close(); err != nil {
 		t.Fatal(err)
 	}
 	for index := 0; index < 2; index++ {

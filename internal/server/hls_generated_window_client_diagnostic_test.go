@@ -73,8 +73,8 @@ func TestHTTPGeneratedWindowFFmpegNativeSeekDiagnostic(t *testing.T) {
 	clientServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		name := filepath.Base(r.URL.Path)
 		fact := generatedWindowSeekDiagnosticHTTP{Number: -1, Variant: -1}
-		if number, variant, logical := hlsGeneratedWindowVariantNumber(name, len(graph.mainURLs)); logical {
-			fact.Kind, fact.Number, fact.Variant = "logical", number, variant
+		if resource, logical := hlsGeneratedWindowResourceFromName(graph.session.key.plan, name); logical {
+			fact.Kind, fact.Number, fact.Variant = "logical", resource.number, resource.variant
 		} else if id := r.URL.Query().Get(hlsProducerQuery); id != "" && hlsPlanArtifact(graph.session.key.plan, name) {
 			fact.Kind, fact.ProducerID = "exact", id
 		}

@@ -383,10 +383,6 @@ func (s *Store) desiredMetadataDir(overrides RuntimeOverrides) string {
 	return value
 }
 
-func (s *Store) validateTranscodingTempPath(overrides RuntimeOverrides) error {
-	return s.validateRuntimePaths(nil, overrides)
-}
-
 func (s *Store) validateRuntimePaths(previous *RuntimeOverrides, next RuntimeOverrides) error {
 	transcodePath := s.desiredTranscodingTempPath(next)
 	if err := config.ValidateTranscodingTempPath(transcodePath, s.transcodingTempPathExclusions); err != nil {

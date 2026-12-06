@@ -154,18 +154,3 @@ func analysisAdmissionFingerprintV5(profile analysisStoredProfileV5, execution a
 	digest := sha256.Sum256(raw)
 	return hex.EncodeToString(digest[:])
 }
-
-// validateAnalysisLegacyResultExecution serves only the retained v5 result
-// writer and fixtures. Current task admission and work readers require v6.
-func validateAnalysisLegacyResultExecution(value AnalysisExecutionProfile) error {
-	if value.IntroSkipperOptions != (AnalysisExecutionProfile{}).IntroSkipperOptions {
-		return ErrInvalidInput
-	}
-	return validateAnalysisExecutionProfileV5(analysisStoredExecutionV5{
-		Version: value.Version, Available: value.Available, UnavailableReason: value.UnavailableReason,
-		FFmpegSHA256: value.FFmpegSHA256, FFprobeSHA256: value.FFprobeSHA256, FingerprintSHA256: value.FingerprintSHA256,
-		DetectorVersion: value.DetectorVersion, DetectorOptions: analysisStoredOptionsV5(value.DetectorOptions),
-		VisualIntervalTicks: value.VisualIntervalTicks, PreviewProfile: value.PreviewProfile,
-		PreviewWidths: value.PreviewWidths, IntroProfile: value.IntroProfile,
-	})
-}

@@ -4,9 +4,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
+	"os"
 	"slices"
 	"testing"
 )
+
+func GenerateSubtitleTimelines(ctx context.Context, config BitmapSubtitleConfig, input *os.File, info Info, output io.Writer, progress func(SubtitleTimelineProgress)) (SubtitleTimelineSummary, error) {
+	return GenerateSubtitleTimelinesWithExternal(ctx, config, input, info, nil, output, progress)
+}
 
 func TestSubtitleTimelineAdmitsOnlyInternalBitmapStreams(t *testing.T) {
 	info := Info{Streams: []Stream{

@@ -335,14 +335,10 @@ type analysisSettledContext struct {
 	options       AnalysisAdmissionOptions
 }
 
-// PrepareAnalysis performs only SQL and pure computation. Both returned closures
-// must run inside the same task admission transaction that called this method.
-func PrepareAnalysis(tx OwnedTx, taskKey string, selection AnalysisSelection, execution AnalysisExecutionProfile) (AnalysisAdmissionBinding, error) {
-	return PrepareAnalysisWithOptions(tx, taskKey, selection, execution, AnalysisAdmissionOptions{})
-}
-
-// PrepareAnalysisWithOptions behaves like PrepareAnalysis and optionally skips
-// already-settled targets on non-forced automatic runs.
+// PrepareAnalysisWithOptions performs only SQL and pure computation, and
+// optionally skips already-settled targets on non-forced automatic runs. Both
+// returned closures must run inside the same task admission transaction that
+// called this method.
 func PrepareAnalysisWithOptions(tx OwnedTx, taskKey string, selection AnalysisSelection, execution AnalysisExecutionProfile, options AnalysisAdmissionOptions) (AnalysisAdmissionBinding, error) {
 	if tx == nil || taskKey != TaskIntroAnalysisKey && taskKey != TaskCreditsAnalysisKey && taskKey != TaskPreviewGenerationKey {
 		return AnalysisAdmissionBinding{}, ErrInvalidInput
@@ -577,10 +573,6 @@ func loadSettledAnalysisTargets(tx OwnedTx, refresh func() error, taskKey string
 	default:
 		return nil, nil, nil
 	}
-}
-
-func snapshotAnalysisChildren(tx OwnedTx, runID, taskKey string, selection AnalysisSelection, profile AnalysisProfile) (int64, error) {
-	return snapshotAnalysisChildrenWithSettled(tx, runID, taskKey, selection, profile, analysisSettledContext{})
 }
 
 func snapshotAnalysisChildrenWithSettled(tx OwnedTx, runID, taskKey string, selection AnalysisSelection, profile AnalysisProfile, settled analysisSettledContext) (total int64, resultErr error) {

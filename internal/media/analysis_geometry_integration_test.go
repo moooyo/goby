@@ -93,16 +93,6 @@ func TestAnalysisGeometryActualOrthogonalRotationAndSAR(t *testing.T) {
 			if err != nil || callbacks != 2 || summary.FrameCount != 2 || summary.FFmpegSHA256 == "" || summary.FFprobeSHA256 == "" {
 				t.Fatalf("display normalization = %+v, callbacks=%d, error=%v", summary, callbacks, err)
 			}
-			extractor.ExpectedFFmpegSHA256, extractor.ExpectedFFprobeSHA256 = summary.FFmpegSHA256, summary.FFprobeSHA256
-			visual, err := extractor.ExtractVisual(context.Background(), file, info, streamIndex, VisualAnalysisOptions{EndTicks: 2 * TicksPerSecond})
-			if err != nil || len(visual) != 4 {
-				t.Fatalf("visual geometry normalization = %+v, %v", visual, err)
-			}
-			for _, sample := range visual {
-				if sample.Contrast == 0 {
-					t.Fatal("normalized color grid lost its contrast")
-				}
-			}
 		})
 	}
 }
@@ -207,16 +197,6 @@ func TestAnalysisGeometryActualUnknownSARUsesSquareDisplayFallback(t *testing.T)
 		})
 	if err != nil || callbacks != 2 || summary.FrameCount != 2 {
 		t.Fatalf("actual unknown-SAR preview: %+v, callbacks=%d, error=%v", summary, callbacks, err)
-	}
-	visual, err := extractor.ExtractVisual(context.Background(), file, info, stream.Index,
-		VisualAnalysisOptions{EndTicks: 2 * TicksPerSecond})
-	if err != nil || len(visual) != 4 {
-		t.Fatalf("actual unknown-SAR visual analysis: %+v, %v", visual, err)
-	}
-	for _, sample := range visual {
-		if sample.Contrast == 0 {
-			t.Fatal("unknown-SAR display fallback lost the actual test pattern")
-		}
 	}
 }
 

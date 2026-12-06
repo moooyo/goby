@@ -320,31 +320,3 @@ func TestAnalysisCurrentUnavailableAdmissionCanPublishOnlyTruthfulAbstention(t *
 		})
 	}
 }
-
-func TestAnalysisLegacyResultValidationBindsEachCandidateToItsExactGroupEvidence(t *testing.T) {
-	f := newAnalysisWorkFixture(t, 3)
-	run, children := f.admit(t, TaskIntroAnalysisKey, nil)
-	f.claim(t, run, children[0])
-	work, err := f.store.GetAnalysisWork(f.ctx, children[0], f.fence(children[0]))
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Validate the retained v5 result contract without admitting a v5 worker.
-	work.Execution = analysisLegacyTestIntroExecution()
-	for _, field := range []string{"metrics", "reasons"} {
-		t.Run(field, func(t *testing.T) {
-			result := analysisFixtureLegacyQualifiedResult(t, f, work)
-			if _, err := validateAnalysisResultForWork(work, result); err != nil {
-				t.Fatal("complete current fixture must be valid before changing its group evidence")
-			}
-			if field == "metrics" {
-				result.Groups[0].Metrics.VisualMinBandMatchedPermille--
-			} else {
-				result.Groups[0].Reasons = append(result.Groups[0].Reasons, "weak_visual_evidence")
-			}
-			if _, err := validateAnalysisResultForWork(work, result); !errors.Is(err, ErrInvalidInput) {
-				t.Fatal("candidate evidence diverged from its referenced qualified group")
-			}
-		})
-	}
-}

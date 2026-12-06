@@ -9,6 +9,11 @@ import (
 	"github.com/moooyo/goby/internal/transcode"
 )
 
+func (set hlsGeneratedWindowArtifactSet) resourceForExactName(producerID string, plan transcode.Plan, name string) (hlsGeneratedWindowResource, bool) {
+	resource, _, found := set.selectExactName(producerID, plan, name)
+	return resource, found
+}
+
 func generatedWindowArtifactSetFixture(segmentType string, count int) (transcode.Plan, [transcode.MaxHLSRenditions]transcode.MediaPlaylist,
 	[transcode.MaxHLSRenditions][hlsGeneratedWindowResourcesPerRendition]string) {
 	plan, _, _ := generatedWindowGraphPlanFixture()

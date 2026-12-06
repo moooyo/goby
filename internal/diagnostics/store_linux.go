@@ -17,6 +17,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/moooyo/goby/internal/pinnedfs"
 )
 
 const (
@@ -838,21 +840,19 @@ func (s *Store) Snapshot(ctx context.Context, name string) (*Snapshot, error) {
 		}
 		return nil, s.degradeLocked()
 	}
-	snapshot := &Snapshot{file: file, ctx: ctx, name: name, size: stat.Size, modTime: time.Unix(int64(stat.Mtim.Sec), int64(stat.Mtim.Nsec)).UTC(), failure: s.markDegraded}
-	snapshot.release = func(reader *Snapshot, err error) {
+	snapshot := &Snapshot{Snapshot: pinnedfs.NewSnapshot(file, ctx, name, stat.Size, time.Unix(int64(stat.Mtim.Sec), int64(stat.Mtim.Nsec)).UTC(), ErrUnavailable, ErrInvalid, ErrUnavailable, false, s.markDegraded)}
+	snapshot.Release = func(err error) {
 		s.mu.Lock()
 		// Publish a close failure before retiring the reader so Store.Close
 		// cannot miss both the reader and its failure.
 		if err != nil {
 			s.degraded = true
 		}
-		delete(s.readers, reader)
+		delete(s.readers, snapshot)
 		s.mu.Unlock()
 	}
 	s.readers[snapshot] = struct{}{}
-	snapshot.mu.Lock()
-	snapshot.stop = context.AfterFunc(ctx, func() { _ = snapshot.Close() })
-	snapshot.mu.Unlock()
+	snapshot.Arm(ctx)
 	return snapshot, nil
 }
 

@@ -1,3 +1,5 @@
+import { hasOnlyFields as hasAllowedFields, isNonNegativeInt, isPositiveInt64Decimal, isRecord } from './validation.ts';
+
 export interface RootRelocationRegisteredRoot {
   Id: string;
   LibraryId: string;
@@ -45,7 +47,6 @@ export interface RootRelocationScanError {
   Message: string;
 }
 
-const maximumRevision = '9223372036854775807';
 const rootFields = ['Id', 'LibraryId', 'Path', 'AllowedPath', 'RelativePath', 'Revision'];
 const previewFields = [
   'RootId', 'LibraryId', 'Revision', 'LibraryRevision',
@@ -56,14 +57,6 @@ const previewFields = [
 const resultFields = [
   'Root', 'LibraryRevision', 'PreviousPath', 'RemappedItems', 'PreservedItems', 'DetachedMetadataEnabled',
 ];
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function hasAllowedFields(value: Record<string, unknown>, allowed: string[]): boolean {
-  return Object.keys(value).every((key) => allowed.includes(key));
-}
 
 function isBoundedText(value: unknown, maximum: number): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= maximum
@@ -76,18 +69,13 @@ function isIdentifier(value: unknown): value is string {
 }
 
 export function isValidRelocationRevision(value: unknown): value is string {
-  return typeof value === 'string' && /^[1-9][0-9]*$/.test(value) && value.length <= maximumRevision.length
-    && (value.length < maximumRevision.length || value <= maximumRevision);
+  return isPositiveInt64Decimal(value);
 }
 
 export function isValidRelocationPath(value: unknown, absolute: boolean): value is string {
   if (!isBoundedText(value, 4096) || value.includes('\0') || value.startsWith('/') !== absolute) return false;
   if (value === (absolute ? '/' : '.')) return true;
   return (absolute ? value.slice(1) : value).split('/').every((part) => part !== '' && part !== '.' && part !== '..');
-}
-
-function isNonNegativeInt(value: unknown): value is number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
 function isRegisteredRoot(value: unknown): value is RootRelocationRegisteredRoot {

@@ -122,11 +122,6 @@ func (set hlsGeneratedWindowArtifactSet) selectResource(producerID string, plan 
 	return set.resources[resource.variant][hlsGeneratedWindowResourceIndex(resource)], true
 }
 
-func (set hlsGeneratedWindowArtifactSet) resourceForExactName(producerID string, plan transcode.Plan, name string) (hlsGeneratedWindowResource, bool) {
-	resource, _, found := set.selectExactName(producerID, plan, name)
-	return resource, found
-}
-
 func (set hlsGeneratedWindowArtifactSet) selectExactName(producerID string, plan transcode.Plan, name string) (hlsGeneratedWindowResource, hlsGeneratedWindowExactResource, bool) {
 	if name == "" || !set.valid(producerID, plan) {
 		return hlsGeneratedWindowResource{}, hlsGeneratedWindowExactResource{}, false

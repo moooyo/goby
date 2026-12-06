@@ -3,9 +3,7 @@
 package library
 
 import (
-	"encoding/binary"
 	"encoding/json"
-	"errors"
 	"reflect"
 	"testing"
 
@@ -18,8 +16,7 @@ func TestAnalysisHistoricalVisualEvidenceRemainsEffectiveAndHonorsLibraryPolicy(
 	f.setIntroDetection(t, true)
 	run, children := f.admit(t, TaskIntroAnalysisKey, nil)
 	f.claim(t, run, children[0])
-	fence := f.fence(children[0])
-	work, err := f.store.GetAnalysisWork(f.ctx, children[0], fence)
+	work, err := f.store.GetAnalysisWork(f.ctx, children[0], f.fence(children[0]))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,16 +35,7 @@ func TestAnalysisHistoricalVisualEvidenceRemainsEffectiveAndHonorsLibraryPolicy(
 		copy := visual
 		candidate.VisualEvidence = &copy
 	}
-	rejecting := func(tx OwnedTx) error {
-		if err := fence(tx); err != nil {
-			return err
-		}
-		return ErrForbidden
-	}
-	if err := f.store.PublishIntroAnalysis(f.ctx, children[0], rejecting, result); !errors.Is(err, ErrForbidden) {
-		t.Fatalf("visual publication bypassed its worker fence: %v", err)
-	}
-	seedAnalysisHistoricalVisualResult(t, f, children[0], fence, work, result)
+	seedAnalysisHistoricalVisualResult(t, f, children[0], work, result)
 	for _, source := range work.Sources {
 		item, err := f.store.GetAnalysisItem(f.ctx, f.actor, source.ItemID)
 		if err != nil || item.Detection.Candidate == nil || !reflect.DeepEqual(item.Detection.Candidate.VisualEvidence, &visual) ||
@@ -67,9 +55,7 @@ func TestAnalysisHistoricalVisualEvidenceRemainsEffectiveAndHonorsLibraryPolicy(
 	}
 }
 
-// These helpers restore validated historical evidence only inside tests. The
-// current task remains native v6, so production cache and publication APIs must
-// reject the retired visual execution before its historical rows are seeded.
+// These helpers restore validated historical evidence only inside tests.
 func analysisHistoricalVisualWork(t *testing.T, current AnalysisWork) AnalysisWork {
 	t.Helper()
 	current.Execution = analysisLegacyTestIntroExecution()
@@ -104,52 +90,11 @@ func analysisHistoricalVisualWork(t *testing.T, current AnalysisWork) AnalysisWo
 	return current
 }
 
-func analysisHistoricalVisualCache(t *testing.T, f analysisWorkFixture, work AnalysisWork, source AnalysisSource, features AnalysisFeatures) AnalysisFeatures {
+func seedAnalysisHistoricalVisualResult(t *testing.T, f analysisWorkFixture, child string, work AnalysisWork, result introdetect.Result) {
 	t.Helper()
-	if err := f.store.PutAnalysisFeatures(f.ctx, work.ChildID, source.ItemID, f.fence(work.ChildID), features); !errors.Is(err, ErrInvalidInput) {
-		t.Fatalf("native worker accepted retired visual cache evidence: %v", err)
-	}
-	var cached AnalysisFeatures
-	if err := f.store.WithOwnedTx(f.ctx, func(tx OwnedTx) error {
-		if err := putAnalysisFeatureCache(tx, source, work.ConfigurationFingerprint, work.Profile, features); err != nil {
-			return err
-		}
-		var found bool
-		var err error
-		cached, found, err = loadAnalysisFeatureCache(tx, source, work.ConfigurationFingerprint)
-		if err == nil && !found {
-			return ErrUnavailable
-		}
-		return err
-	}); err != nil || !reflect.DeepEqual(cached, features) {
-		t.Fatalf("historical cache changed measured evidence or source identity: %v", err)
-	}
-	var payload []byte
-	if err := f.pool.QueryRow(f.ctx, `SELECT payload FROM analysis_feature_cache WHERE item_id=$1 AND profile_fingerprint=$2`,
-		source.ItemID, work.ConfigurationFingerprint).Scan(&payload); err != nil {
-		t.Fatal(err)
-	}
-	if len(payload) < 6 || string(payload[:4]) != "GAFB" || binary.LittleEndian.Uint16(payload[4:6]) != 3 {
-		t.Fatal("historical visual cache was promoted out of GAFB v3")
-	}
-	if _, found, err := f.store.GetAnalysisFeatures(f.ctx, work.ChildID, source.ItemID, f.fence(work.ChildID)); err != nil || found {
-		t.Fatalf("native worker acquired a historical visual snapshot: found=%v error=%v", found, err)
-	}
-	return cached
-}
-
-func seedAnalysisHistoricalVisualResult(t *testing.T, f analysisWorkFixture, child string, fence AnalysisFence, work AnalysisWork, result introdetect.Result) {
-	t.Helper()
-	values, err := validateAnalysisResultForWork(work, result)
-	if err != nil {
-		t.Fatalf("actual visual matcher output fails historical evidence validation: %v", err)
-	}
-	if err := f.store.PublishIntroAnalysis(f.ctx, child, fence, result); !errors.Is(err, ErrInvalidInput) {
-		t.Fatalf("native worker published retired visual matcher output: %v", err)
-	}
-	var detections, audits int
-	if err := f.pool.QueryRow(f.ctx, `SELECT (SELECT count(*) FROM analysis_detections),(SELECT count(*) FROM analysis_intro_audit)`).Scan(&detections, &audits); err != nil || detections != 0 || audits != 0 {
-		t.Fatalf("rejected retired publication changed durable evidence: detections=%d audits=%d error=%v", detections, audits, err)
+	bySource := map[string]introdetect.EpisodeResult{}
+	for _, episode := range result.Episodes {
+		bySource[episode.SourceKey] = episode
 	}
 	// Model rows restored from an earlier installation. This does not create or
 	// resume a v5 task; each serialized result and audit is checked by the frozen
@@ -159,12 +104,12 @@ func seedAnalysisHistoricalVisualResult(t *testing.T, f analysisWorkFixture, chi
 			if !source.Target {
 				continue
 			}
-			value := values[source.ItemID]
+			value := AnalysisStoredResult{Version: result.Version, Episode: bySource[source.SourceRevision]}
 			raw, err := json.Marshal(value)
 			if err != nil {
 				return err
 			}
-			start, end := analysisStoredInterval(value)
+			start, end := analysisDetectionTestInterval(value)
 			if err := ValidateStoredAnalysisResult(raw, string(value.Episode.Status), start, end); err != nil {
 				return err
 			}

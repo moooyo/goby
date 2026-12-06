@@ -11,6 +11,10 @@ import (
 	"github.com/moooyo/goby/internal/transcode"
 )
 
+func videoRequestDecision(source playback.Source, values map[string]string, suffix string, limits playback.ConversionLimits) (videoRequestResult, error) {
+	return videoRequestDecisionWithPlanningInfo(source, values, suffix, limits, nil)
+}
+
 func videoRequestTestSource() playback.Source {
 	return playback.Source{
 		ItemID: "video-query-item", MediaSourceID: media.SourceID("video-query-item"), ItemType: "Movie", Path: "/media/movie.mkv",

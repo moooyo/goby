@@ -424,12 +424,8 @@ func (input *scannedMediaInput) close() error {
 	return closeFile()
 }
 
-// prepareScannedMedia is owned by the serial walker. Claim ordering remains
-// the directory order even if probes finish in the opposite order.
-func (state *scanState) prepareScannedMedia(path, kind string, role scannedMediaRole) (*scannedMediaInput, error) {
-	return state.prepareScannedMediaWithHierarchy(path, kind, role, nil)
-}
-
+// prepareScannedMediaWithHierarchy is owned by the serial walker. Claim ordering
+// remains the directory order even if probes finish in the opposite order.
 func (state *scanState) prepareScannedMediaWithHierarchy(path, kind string, role scannedMediaRole, current *hierarchy) (_ *scannedMediaInput, resultErr error) {
 	primary, err := state.preparePrimaryScanRead()
 	if err != nil {

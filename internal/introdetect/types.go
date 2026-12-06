@@ -1,20 +1,32 @@
-// Package introdetect matches repeated audiovisual intervals in bounded,
-// caller-authorized episode cohorts. It performs no I/O or media extraction.
+// Package introdetect retains the frozen historical wire types and evidence
+// validator for stored introdetect-v5 records. Active intro detection runs
+// exclusively through internal/introskipper.
 package introdetect
-
-import "errors"
 
 const (
 	TicksPerSecond        int64 = 10_000_000
 	Version                     = "introdetect-v5"
 	RefinementPrefixTicks       = 120 * TicksPerSecond
 	MaxRefinementSamples        = 1200
+
+	VisualMeasurementCoarse     = "coarse-v1"
+	VisualMeasurementCalibrated = "calibrated-r16-v1"
 )
 
-var (
-	ErrInvalidInput = errors.New("invalid intro detection input")
-	ErrLimit        = errors.New("intro detection resource limit exceeded")
-)
+// VisualSequenceMetrics retain visual evidence without inventing audio support.
+type VisualSequenceMetrics struct {
+	MeasurementPolicy     string
+	CalibrationDigest     string
+	Samples               int
+	CoveragePermille      int
+	Transitions           int
+	DistinctStates        int
+	DominantStatePermille int
+	MaxLumaRMSPermille    int
+	MaxCenterRMSPermille  int
+	MaxGapTicks           int64
+	PairCount             int
+}
 
 // AudioSample describes an extraction-time bin on the original media timeline.
 // Its fingerprint can have a wider acoustic support than the bin itself.
@@ -44,32 +56,6 @@ type VisualSample struct {
 type RefinementSample struct {
 	Ticks  int64
 	Raster [256]byte
-}
-
-// Identities are trusted caller facts, not inferred from names or fingerprints.
-// EpisodeKey identifies the episode across encodes. SourceKey binds its indexed
-// source revision. ContentIdentity identifies the complete media content, not
-// just the analyzed prefix. Any shared identity prevents independent support.
-// AlgorithmProfile includes extraction versions, audio normalization/time mapping,
-// visual hash construction and sample policy. Unlike identities, its value must
-// be equal across members of a match.
-type Episode struct {
-	EpisodeKey                    string
-	SourceKey                     string
-	ContentIdentity               string
-	AlgorithmProfile              string
-	DurationTicks                 int64
-	AudioBoundaryUncertaintyTicks int64
-	Audio                         []AudioSample
-	Visual                        []VisualSample
-	Refinement                    []RefinementSample
-}
-
-// Cohort is an explicit complete window selected by the caller from one
-// series/season. Analyze rejects oversized windows instead of truncating them.
-type Cohort struct {
-	Key      string
-	Episodes []Episode
 }
 
 // Options contains bounded search budgets and provisional thresholds. Zero
@@ -246,11 +232,6 @@ type Group struct {
 	Members          []Support
 	Metrics          Metrics
 	VisualEvidence   *VisualSequenceMetrics `json:",omitempty"`
-	// Only the in-process matcher needs the chosen global source-clock map.
-	// Group IDs bind it; it is not reconstructed from untrusted JSON.
-	alignmentOffsets []int64
-	phaseAnchors     map[[2]string]int64
-	phaseClasses     map[[2]string]string
 }
 
 type Result struct {

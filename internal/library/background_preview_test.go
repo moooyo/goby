@@ -28,20 +28,20 @@ func TestBackgroundPreviewIntervalEditorialPriorityAndBounds(t *testing.T) {
 	}
 	for _, entry := range cases {
 		t.Run(entry.name, func(t *testing.T) {
-			start, length, err := SelectBackgroundPreviewInterval(ticks(entry.total), entry.manual, entry.intro, entry.credits)
+			start, length, err := selectBackgroundPreviewInterval(ticks(entry.total), entry.manual, entry.intro, entry.credits, 25*backgroundTicksPerSecond)
 			if err != nil || start != ticks(entry.start) || length != ticks(entry.length) {
 				t.Fatalf("got %d..%d: %v", start, start+length, err)
 			}
 		})
 	}
 	late := ticks(43)
-	if _, _, err := SelectBackgroundPreviewInterval(ticks(90), &late, nil, &CreditsPoint{StartTicks: ticks(42)}); !errors.Is(err, ErrInvalidInput) {
+	if _, _, err := selectBackgroundPreviewInterval(ticks(90), &late, nil, &CreditsPoint{StartTicks: ticks(42)}, 25*backgroundTicksPerSecond); !errors.Is(err, ErrInvalidInput) {
 		t.Fatal("manual start after credits accepted")
 	}
-	if _, _, err := SelectBackgroundPreviewInterval(ticks(90), nil, nil, &CreditsPoint{StartTicks: 0}); !errors.Is(err, ErrInvalidInput) {
+	if _, _, err := selectBackgroundPreviewInterval(ticks(90), nil, nil, &CreditsPoint{StartTicks: 0}, 25*backgroundTicksPerSecond); !errors.Is(err, ErrInvalidInput) {
 		t.Fatal("clip entered an all-credits source")
 	}
-	if _, _, err := SelectBackgroundPreviewInterval(ticks(90), nil, &IntroInterval{StartTicks: 0, EndTicks: ticks(80)}, &CreditsPoint{StartTicks: ticks(82)}); !errors.Is(err, ErrInvalidInput) {
+	if _, _, err := selectBackgroundPreviewInterval(ticks(90), nil, &IntroInterval{StartTicks: 0, EndTicks: ticks(80)}, &CreditsPoint{StartTicks: ticks(82)}, 25*backgroundTicksPerSecond); !errors.Is(err, ErrInvalidInput) {
 		t.Fatal("conflicting markers selected the intro as fallback")
 	}
 }

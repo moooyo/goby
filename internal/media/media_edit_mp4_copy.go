@@ -28,14 +28,6 @@ type mediaEditMP4CopyResult struct {
 	CandidateSnapshot os.FileInfo
 }
 
-func runMediaEditMP4StructuralCopy(ctx context.Context, input, candidate *os.File, plan mediaEditMP4RemovalPlan, maxBytes int64) (string, error) {
-	result, err := runMediaEditMP4StructuralCopyWithDigests(ctx, input, candidate, plan, maxBytes)
-	if err != nil {
-		return "", err
-	}
-	return result.PreservedSHA256, nil
-}
-
 func runMediaEditMP4StructuralCopyWithDigests(ctx context.Context, input, candidate *os.File, plan mediaEditMP4RemovalPlan, maxBytes int64) (result mediaEditMP4CopyResult, resultErr error) {
 	if ctx == nil || input == nil || candidate == nil {
 		return mediaEditMP4CopyResult{}, mediaEditMP4CopyReject("missing context or descriptor")
@@ -141,11 +133,6 @@ func runMediaEditMP4StructuralCopyWithDigests(ctx context.Context, input, candid
 // A successful copy alone does not authorize a later candidate snapshot: even
 // a changed unreferenced payload or appended free box must invalidate the
 // source-preserved digest associated with that snapshot's complete file hash.
-func verifyMediaEditMP4StructuralCandidate(ctx context.Context, candidate *os.File, plan mediaEditMP4RemovalPlan, expectedDigest string) error {
-	_, err := verifyMediaEditMP4StructuralCandidateDigest(ctx, candidate, plan, expectedDigest)
-	return err
-}
-
 func verifyMediaEditMP4StructuralCandidateDigest(ctx context.Context, candidate *os.File, plan mediaEditMP4RemovalPlan, expectedDigest string) (string, error) {
 	if ctx == nil || candidate == nil || len(expectedDigest) != 64 {
 		return "", mediaEditMP4CopyReject("final preservation proof is missing")

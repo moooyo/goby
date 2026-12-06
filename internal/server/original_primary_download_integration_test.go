@@ -25,6 +25,20 @@ import (
 	"github.com/moooyo/goby/internal/primaryio"
 )
 
+func (s *Server) serveOriginalDownloadSnapshot(w http.ResponseWriter, r *http.Request, planning *os.File, expected library.MediaFile) {
+	if planning == nil {
+		s.downloadMediaError(w, r, library.ErrUnavailable)
+		return
+	}
+	if err := planning.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
+		s.downloadMediaError(w, r, library.ErrUnavailable)
+		return
+	}
+	prepare, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	s.servePreparedOriginalDownloadSnapshot(w, r, prepare, expected)
+}
+
 const originalPrimaryDownloadAllowedPolicy = `{"EnableAllFolders":true,"EnableContentDownloading":true,"EnableMediaPlayback":false,"EnablePlaybackRemuxing":false,"EnableAudioPlaybackTranscoding":false,"EnableVideoPlaybackTranscoding":false,"RemoteClientBitrateLimit":1,"SimultaneousStreamLimit":1}`
 
 func TestHTTPPrimaryDownloadsOwnedProtocols(t *testing.T) {

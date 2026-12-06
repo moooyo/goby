@@ -11,7 +11,25 @@ import (
 	"sync"
 )
 
-var audioWaveformFrameLine = regexp.MustCompile(`\bn:([0-9]+) pts:([^ ]+) pts_time:[^ ]+ fmt:flt channels:([0-9]+) chlayout:.*? rate:([0-9]+) nb_samples:([0-9]+) checksum:([0-9A-Fa-f]{8})(?: |$)`)
+var (
+	audioWaveformFrameLine  = regexp.MustCompile(`\bn:([0-9]+) pts:([^ ]+) pts_time:[^ ]+ fmt:flt channels:([0-9]+) chlayout:.*? rate:([0-9]+) nb_samples:([0-9]+) checksum:([0-9A-Fa-f]{8})(?: |$)`)
+	analysisAudioFrameStart = regexp.MustCompile(`(?:^|\s)n:`)
+)
+
+func analysisPCMChecksum(data []byte) uint32 {
+	var first, second uint64
+	for len(data) != 0 {
+		count := min(len(data), 5552)
+		for _, value := range data[:count] {
+			first += uint64(value)
+			second += first
+		}
+		first %= 65521
+		second %= 65521
+		data = data[count:]
+	}
+	return uint32(second<<16 | first)
+}
 
 type audioWaveformFrame struct {
 	pts      int64
@@ -32,10 +50,6 @@ type audioWaveformLog struct {
 	decoderErrors, maxDecoderErrors int
 	err                             error
 	closed                          bool
-}
-
-func newAudioWaveformLog(stream Stream, duration int64) (*audioWaveformLog, error) {
-	return newAudioWaveformLogForContainer("", stream, duration)
 }
 
 func newAudioWaveformLogForContainer(container string, stream Stream, duration int64) (*audioWaveformLog, error) {

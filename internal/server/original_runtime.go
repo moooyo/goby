@@ -369,18 +369,14 @@ func (s *Server) authorizeOriginalPolicy(ctx context.Context, principal identity
 	return fresh, nil
 }
 
-// guardOriginalMedia rechecks access before headers and during long responses.
-// Revocations, policy mutations, and library changes wake or cancel watchers
-// immediately via events, backed by a long fallback ticker for out-of-band
-// catalog/filesystem drift. Permanent revocation closes the source and
-// interrupts a blocked HTTP write; transient database or storage observations
-// do not erase an existing grant. Its known credential expiry remains a hard
-// bound during those observations. Cleanup joins the watcher before the
-// connection can serve another request.
-func (s *Server) guardOriginalMedia(w http.ResponseWriter, r *http.Request, file *os.File, source library.MediaFile) (context.Context, func(), error) {
-	return s.guardOriginalMediaWithLease(w, r, file, source, nil)
-}
-
+// guardOriginalMediaWithLease rechecks access before headers and during long
+// responses. Revocations, policy mutations, and library changes wake or cancel
+// watchers immediately via events, backed by a long fallback ticker for
+// out-of-band catalog/filesystem drift. Permanent revocation closes the source
+// and interrupts a blocked HTTP write; transient database or storage
+// observations do not erase an existing grant. Its known credential expiry
+// remains a hard bound during those observations. Cleanup joins the watcher
+// before the connection can serve another request.
 func (s *Server) guardOriginalMediaWithLease(w http.ResponseWriter, r *http.Request, file *os.File, source library.MediaFile, pre *preRegisteredOriginalLease) (context.Context, func(), error) {
 	principal := r.Context().Value(principalKey).(identity.Principal)
 	var (

@@ -100,35 +100,16 @@ func (s *Store) Activate(ctx context.Context, planID string) (State, error) {
 // Finish acknowledges only filesystem publication. It says nothing about
 // database health and must not be used as a business rollback authorization.
 func (s *Store) Finish(ctx context.Context, planID string) error {
-	if !validHex(planID, 32) {
-		return ErrInvalid
-	}
-	if err := s.enter(ctx); err != nil {
-		return err
-	}
-	defer s.leave()
-	verified, err := s.verifyLifecycle(ctx)
-	if err != nil {
-		return err
-	}
-	if verified.plan == nil || verified.plan.ID != planID || verified.plan.Status != PlanActivated {
-		return ErrConflict
-	}
-	s.registry.BaselineDigest = verified.current.Digest
-	if err := s.persistRegistry(ctx); err != nil {
-		return err
-	}
-	if err := s.removeTracked(ctx, journalName, s.journalFile); err != nil {
-		return err
-	}
-	s.journal = nil
-	s.journalFile = trackedFile{}
-	return nil
+	return s.completeJournal(ctx, planID, PlanActivated, true)
 }
 
 // Abort discards an intention only while the exact before-manifest remains
 // current. It retains all staged generations and never restores old files.
 func (s *Store) Abort(ctx context.Context, planID string) error {
+	return s.completeJournal(ctx, planID, PlanPrepared, false)
+}
+
+func (s *Store) completeJournal(ctx context.Context, planID string, expectedStatus PlanStatus, updateRegistry bool) error {
 	if !validHex(planID, 32) {
 		return ErrInvalid
 	}
@@ -140,8 +121,14 @@ func (s *Store) Abort(ctx context.Context, planID string) error {
 	if err != nil {
 		return err
 	}
-	if verified.plan == nil || verified.plan.ID != planID || verified.plan.Status != PlanPrepared {
+	if verified.plan == nil || verified.plan.ID != planID || verified.plan.Status != expectedStatus {
 		return ErrConflict
+	}
+	if updateRegistry {
+		s.registry.BaselineDigest = verified.current.Digest
+		if err := s.persistRegistry(ctx); err != nil {
+			return err
+		}
 	}
 	if err := s.removeTracked(ctx, journalName, s.journalFile); err != nil {
 		return err

@@ -131,23 +131,6 @@ func (key hlsGeneratedWindowSharedKey) hexDigest() (string, bool) {
 	return hex.EncodeToString(sum.Sum(nil)), true
 }
 
-// hlsGeneratedWindowSharedKeyFor builds a content-addressed key for cross-user
-// V3 window reuse covering pure remux, standard video/audio transcode, and
-// embedded or external subtitle burn-in slots. External burn-in subtitles are
-// already content-pinned by Subtitle.ExternalTag and re-verified on every read
-// by authorizeHLSCached / authorizeHLS.
-func hlsGeneratedWindowSharedKeyFor(itemID, sourceID, sourceStamp, sourceIdentity string, plan transcode.Plan, ffmpeg string) (hlsGeneratedWindowSharedKey, string, bool) {
-	key, ok := hlsGeneratedWindowSharedLookupKeyFor(itemID, sourceID, sourceStamp, sourceIdentity, plan, ffmpeg)
-	if !ok {
-		return hlsGeneratedWindowSharedKey{}, "", false
-	}
-	digest, ok := key.hexDigest()
-	if !ok {
-		return hlsGeneratedWindowSharedKey{}, "", false
-	}
-	return key, digest, true
-}
-
 type hlsGeneratedWindowSharedInflight struct {
 	done chan struct{}
 }
@@ -414,45 +397,6 @@ func (c *hlsGeneratedWindowSharedCache) tryClaimInflight(key hlsGeneratedWindowS
 	return nil, leader, nil
 }
 
-// acquireOrWait looks up an already-published shared slot, waits on an active
-// same-key producer (singleflight), or claims leadership for producing key.
-// When flight != nil, the caller MUST invoke finishInflight(key, flight).
-func (c *hlsGeneratedWindowSharedCache) acquireOrWait(ctx, sessionCtx context.Context, key hlsGeneratedWindowSharedKey) (entry *hlsGeneratedWindowSharedEntry, flight *hlsGeneratedWindowSharedInflight, coalesced, handedOff bool, err error) {
-	if c == nil {
-		return nil, nil, false, false, nil
-	}
-	waited := false
-	for {
-		existing, waitedNow, handoffNow, waitErr := c.lookupOrWait(ctx, sessionCtx, key)
-		if waitErr != nil {
-			return nil, nil, false, false, waitErr
-		}
-		if waitedNow {
-			waited = true
-		}
-		if existing != nil {
-			return existing, nil, waited, false, nil
-		}
-		if handoffNow {
-			handedOff = true
-		}
-		existing, claimed, active := c.tryClaimInflight(key)
-		if existing != nil {
-			return existing, nil, waited, false, nil
-		}
-		if claimed != nil {
-			return nil, claimed, false, handedOff, nil
-		}
-		if active == nil {
-			return nil, nil, false, handedOff, nil
-		}
-		waited = true
-		if waitErr := waitSharedInflight(ctx, sessionCtx, active.done); waitErr != nil {
-			return nil, nil, false, false, waitErr
-		}
-	}
-}
-
 func (c *hlsGeneratedWindowSharedCache) finishInflight(key hlsGeneratedWindowSharedKey, flight *hlsGeneratedWindowSharedInflight) {
 	if c == nil || flight == nil {
 		return
@@ -680,10 +624,6 @@ func (c *hlsGeneratedWindowSharedCache) publish(key hlsGeneratedWindowSharedKey,
 	sharedBinding := binding
 	sharedBinding.sharedKey = keyHex
 	sharedBinding.producer = hlsProducer{id: sharedProducerID, first: hlsGeneratedWindowProducer, last: hlsGeneratedWindowProducer}
-	sharedBinding.redirectedUntil = time.Time{}
-	sharedBinding.redirectPin = nil
-	sharedBinding.redirectPins = [transcode.MaxHLSRenditions]*transcode.ReadHandle{}
-	sharedBinding.initializationPins = [transcode.MaxHLSRenditions]*transcode.ReadHandle{}
 	if id, ok := identities[sharedBinding.artifactName]; ok {
 		sharedBinding.artifactIdentity = id
 	}

@@ -16,6 +16,15 @@ import (
 	"github.com/moooyo/goby/internal/media"
 )
 
+func newSubtitleExtractionCache(observe func(subtitlePreparationSettlement)) *subtitleExtractionCache {
+	return newSubtitleExtractionCacheWithDisk(observe, nil)
+}
+
+func (c *subtitleExtractionCache) readBundle(ctx context.Context, key subtitleExtractionKey, tool os.FileInfo, toolDigest string, wait time.Duration, load subtitleBundleLoader) ([]byte, subtitleCacheObservation, error) {
+	data, _, _, obs, err := c.readBundleWithParsed(ctx, key, tool, toolDigest, wait, load)
+	return data, obs, err
+}
+
 func subtitleCacheFixture(t *testing.T) (*subtitleExtractionCache, string, os.FileInfo) {
 	t.Helper()
 	cache := newSubtitleExtractionCache(nil)

@@ -201,15 +201,10 @@ func checkToolVersion(ctx context.Context, options Options, path, name string) e
 	return nil
 }
 
-// dumpCommand accepts an owned regular file or a bytes.Buffer. Arbitrary
+// dumpCommandDigest accepts an owned regular file or a bytes.Buffer. Arbitrary
 // writers can block inside Write indefinitely and cannot be cancelled by Go.
 // The caller owns output storage, must not concurrently close or write it, and
 // must discard any partial output unless the entire backup operation succeeds.
-func dumpCommand(ctx context.Context, options Options, exportedSnapshot string, out io.Writer) error {
-	_, _, err := dumpCommandDigest(ctx, options, exportedSnapshot, out, false)
-	return err
-}
-
 func dumpCommandDigest(ctx context.Context, options Options, exportedSnapshot string, out io.Writer, computeDigest bool) (int64, string, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, "", err

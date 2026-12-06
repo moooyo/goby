@@ -101,16 +101,6 @@ func validatePreviewManifestReferences(references []library.AnalysisPreview) err
 	return nil
 }
 
-func validatePreviewManifest(raw []byte, references []library.AnalysisPreview, work *library.AnalysisWork) error {
-	if len(raw) == 0 || len(raw) > analysisPreviewManifestLimit {
-		return invalidPreviewManifest("manifest size is outside its bound")
-	}
-	if err := validatePreviewManifestReferences(references); err != nil {
-		return err
-	}
-	return validatePreviewManifestWithValidatedRefs(raw, references, work)
-}
-
 func validatePreviewManifestWithValidatedRefs(raw []byte, references []library.AnalysisPreview, work *library.AnalysisWork) error {
 	if len(raw) == 0 || len(raw) > analysisPreviewManifestLimit {
 		return invalidPreviewManifest("manifest size is outside its bound")

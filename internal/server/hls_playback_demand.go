@@ -216,7 +216,7 @@ func hlsProductionLast(timeline transcode.Timeline, first int) int {
 // retained terminal window, but cannot evict a newer active production demand.
 func (h *hlsRuntime) makeProducerRoomLocked(session *hlsSession, retainedIDs ...string) bool {
 	if session.windowGraph != nil && !session.windowGraph.fallback && session.windowGraph.published {
-		return h.makeGeneratedWindowRoomLocked(session, time.Now())
+		return h.makeGeneratedWindowRoomLocked(session)
 	}
 	if len(session.producers) < maxHLSProducers {
 		return true

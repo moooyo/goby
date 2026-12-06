@@ -475,19 +475,7 @@ func hlsWallPauseCapture(t *testing.T, h *hlsHTTPFixture, graph hlsGeneratedWind
 	}
 	graph.session.mu.Lock()
 	sample.TargetPaused, sample.TargetClosed = graph.session.demand.paused, graph.session.closed
-	if graph.session.windowGraph != nil {
-		for _, binding := range graph.session.windowGraph.slots {
-			for _, pin := range binding.redirectPins {
-				if pin != nil {
-					sample.TargetPins++
-				}
-			}
-		}
-	}
 	graph.session.mu.Unlock()
-	h.f.app.hls.generatedWindowPinMu.Lock()
-	sample.AllPins = len(h.f.app.hls.generatedWindowPinOwners)
-	h.f.app.hls.generatedWindowPinMu.Unlock()
 	fdEntries, err := os.ReadDir(filepath.Join("/proc", strconv.Itoa(os.Getpid()), "fd"))
 	if err != nil {
 		t.Fatalf("read server descriptor inventory: error_type=%T", err)

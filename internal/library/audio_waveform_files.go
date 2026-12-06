@@ -1,7 +1,6 @@
 package library
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -182,110 +181,19 @@ func openAudioWaveformDirectory(parent *os.Root, sourceName string, create bool)
 }
 
 func readAudioWaveformJSON(directory *os.Root, name string, target any) (os.FileInfo, error) {
-	before, err := directory.Lstat(name)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, ErrNotFound
-	}
-	if err != nil || !before.Mode().IsRegular() || before.Size() <= 0 || before.Size() > audioWaveformManifestBytes {
-		return nil, ErrAudioWaveformStorageConflict
-	}
-	file, err := openScanFile(directory, name)
-	if err != nil {
-		return nil, ErrAudioWaveformStorageConflict
-	}
-	defer file.Close()
-	opened, err := file.Stat()
-	if err != nil || !sameMediaSourceFile(before, opened) {
-		return nil, ErrAudioWaveformStorageConflict
-	}
-	data, err := io.ReadAll(io.LimitReader(file, audioWaveformManifestBytes+1))
-	if err != nil || int64(len(data)) != opened.Size() {
-		return nil, ErrAudioWaveformStorageConflict
-	}
-	if _, err := metadataJSONObject(data); err != nil {
-		return nil, ErrAudioWaveformStorageConflict
-	}
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(target) != nil || decoder.Decode(new(any)) != io.EOF {
-		return nil, ErrAudioWaveformStorageConflict
-	}
-	after, err := directory.Lstat(name)
-	if err != nil || !sameMediaSourceFile(opened, after) {
-		return nil, ErrAudioWaveformStorageConflict
-	}
-	return after, nil
+	return readDerivedJSON(directory, name, audioWaveformManifestBytes, ErrAudioWaveformStorageConflict, true, target)
 }
 
 func writeAudioWaveformJSON(directory *os.Root, name string, value any) (os.FileInfo, error) {
-	encoded, err := json.MarshalIndent(value, "", "  ")
-	if err != nil || len(encoded) >= audioWaveformManifestBytes {
-		return nil, ErrAudioWaveformStorageConflict
-	}
-	file, err := directory.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return nil, err
-	}
-	_, writeErr := file.Write(append(encoded, '\n'))
-	created, statErr := file.Stat()
-	err = errors.Join(writeErr, statErr, file.Sync(), file.Close())
-	if err != nil && created != nil {
-		_ = removeOwnedBackgroundClipFile(directory, name, created)
-	}
-	return created, err
+	return writeDerivedJSON(directory, name, audioWaveformManifestBytes, ErrAudioWaveformStorageConflict, value)
 }
 
 func claimAudioWaveformDirectory(directory *os.Root, sourceName string) error {
-	var owner audioWaveformOwner
-	_, err := readAudioWaveformJSON(directory, ".owner.json", &owner)
-	if err == nil {
-		if owner.Format != audioWaveformFileFormat || owner.SourceName != sourceName {
-			return ErrAudioWaveformStorageConflict
-		}
-		return nil
-	}
-	if !errors.Is(err, ErrNotFound) {
-		return err
-	}
-	file, err := directory.Open(".")
-	if err != nil {
-		return err
-	}
-	names, readErr := file.Readdirnames(1)
-	if err := errors.Join(file.Close()); err != nil || len(names) != 0 || readErr != io.EOF {
-		return ErrAudioWaveformStorageConflict
-	}
-	if _, err := writeAudioWaveformJSON(directory, ".owner.json", audioWaveformOwner{audioWaveformFileFormat, sourceName}); err != nil {
-		return err
-	}
-	return syncBackgroundClipDirectory(directory)
+	return claimDerivedDirectory(directory, audioWaveformFileFormat, sourceName, audioWaveformManifestBytes, ErrAudioWaveformStorageConflict, true)
 }
 
 func checkUnpublishedAudioWaveforms(directory *os.Root, force bool) error {
-	file, err := directory.Open(".")
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	names, err := file.Readdirnames(1025)
-	if err != nil && err != io.EOF || len(names) > 1024 {
-		return ErrAudioWaveformStorageConflict
-	}
-	for _, name := range names {
-		if name == ".owner.json" || name == ".generation.lock" || audioWaveformGeneration(name) && force {
-			continue
-		}
-		if strings.HasPrefix(name, ".waveform-") && strings.HasSuffix(name, ".part") || strings.HasPrefix(name, ".manifest-") && strings.HasSuffix(name, ".part") {
-			continue
-		}
-		return ErrAudioWaveformStorageConflict
-	}
-	return nil
-}
-
-func readAudioWaveformPayloadData(ctx context.Context, directory *os.Root, name string, size int64, digest string) (*os.File, media.AudioWaveformData, error) {
-	file, _, data, err := readAudioWaveformPayloadDataInfo(ctx, directory, name, size, digest)
-	return file, data, err
+	return checkUnpublishedDerived(directory, force, ErrAudioWaveformStorageConflict, audioWaveformGeneration, ".waveform-")
 }
 
 func readAudioWaveformPayloadDataInfo(ctx context.Context, directory *os.Root, name string, size int64, digest string) (*os.File, os.FileInfo, media.AudioWaveformData, error) {

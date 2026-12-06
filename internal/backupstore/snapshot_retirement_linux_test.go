@@ -28,7 +28,7 @@ func TestSnapshotRetirementPublishesCloseFailure(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := snapshot.file.Close(); err != nil {
+				if err := snapshot.File.Close(); err != nil {
 					t.Fatal(err)
 				}
 				retired := make(chan struct{})
@@ -36,9 +36,9 @@ func TestSnapshotRetirementPublishesCloseFailure(t *testing.T) {
 				var once sync.Once
 				unblock := func() { once.Do(func() { close(allowReturn) }) }
 				defer unblock()
-				release := snapshot.release
-				snapshot.release = func(reader *Snapshot, closeErr error) {
-					release(reader, closeErr)
+				release := snapshot.Release
+				snapshot.Release = func(closeErr error) {
+					release(closeErr)
 					close(retired)
 					<-allowReturn
 				}
@@ -80,7 +80,7 @@ func TestStoreCloseWaitsForPendingSnapshotCloseFailure(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := snapshot.file.Close(); err != nil {
+		if err := snapshot.File.Close(); err != nil {
 			t.Fatal(err)
 		}
 		entered := make(chan struct{})
@@ -88,11 +88,11 @@ func TestStoreCloseWaitsForPendingSnapshotCloseFailure(t *testing.T) {
 		var once sync.Once
 		unblock := func() { once.Do(func() { close(allowRelease) }) }
 		defer unblock()
-		release := snapshot.release
-		snapshot.release = func(reader *Snapshot, closeErr error) {
+		release := snapshot.Release
+		snapshot.Release = func(closeErr error) {
 			close(entered)
 			<-allowRelease
-			release(reader, closeErr)
+			release(closeErr)
 		}
 		snapshotClosed := make(chan error, 1)
 		storeClosed := make(chan error, 2)
@@ -141,8 +141,8 @@ func TestStoreCloseWaitsForPendingSnapshotReadFailure(t *testing.T) {
 		var once sync.Once
 		unblock := func() { once.Do(func() { close(allowFailure) }) }
 		defer unblock()
-		failure := snapshot.failure
-		snapshot.failure = func() {
+		failure := snapshot.Failure
+		snapshot.Failure = func() {
 			close(entered)
 			<-allowFailure
 			failure()
@@ -158,8 +158,8 @@ func TestStoreCloseWaitsForPendingSnapshotReadFailure(t *testing.T) {
 		// The paused failure must still exclude reader retirement. A mutex
 		// waiter is not durably blocked for synctest.Wait, so observe the fence
 		// directly before launching shutdown and releasing the failure gate.
-		if snapshot.mu.TryLock() {
-			snapshot.mu.Unlock()
+		if snapshot.Mu.TryLock() {
+			snapshot.Mu.Unlock()
 			t.Fatal("reader retirement was allowed before integrity publication")
 		}
 		go func() {

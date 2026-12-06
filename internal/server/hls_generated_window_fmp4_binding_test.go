@@ -30,7 +30,6 @@ func generatedWindowFMP4BindingFixture(t *testing.T, count int) hlsGeneratedWind
 		binding.nativeEmission.SegmentSHA256[variant][0] = byte(variant + 11)
 		binding.closure.Output[variant].InitializationSHA256 = binding.nativeEmission.InitializationSHA256[variant]
 		binding.closure.Output[variant].SegmentSHA256 = binding.nativeEmission.SegmentSHA256[variant]
-		binding.redirectPins[variant], binding.initializationPins[variant] = &transcode.ReadHandle{}, &transcode.ReadHandle{}
 	}
 	binding.artifactName, binding.artifactIdentity = binding.artifactNames[0], binding.artifactIdentities[0]
 	return binding
@@ -48,9 +47,7 @@ func TestGeneratedWindowFMP4BindingSelectsIndependentRolesWithoutBorrowingPins(t
 				artifact := binding.artifacts.resources[variant][hlsGeneratedWindowResourceIndex(resource)]
 				if !valid || selected.artifactName != artifact.name || selected.artifactIdentity != artifact.identity ||
 					selected.producer != binding.producer || selected.plan != binding.plan || selected.closure != binding.closure ||
-					selected.artifacts != binding.artifacts || selected.nativeEmission != binding.nativeEmission || selected.redirectPin != nil ||
-					selected.redirectPins != ([transcode.MaxHLSRenditions]*transcode.ReadHandle{}) ||
-					selected.initializationPins != ([transcode.MaxHLSRenditions]*transcode.ReadHandle{}) {
+					selected.artifacts != binding.artifacts || selected.nativeEmission != binding.nativeEmission {
 					t.Fatal("one resource detached its independent identity from the complete proof or borrowed a retained reader")
 				}
 				session.mu.Lock()

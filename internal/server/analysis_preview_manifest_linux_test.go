@@ -264,7 +264,7 @@ func TestAnalysisPreviewManifestCanonicalJSONFailuresReleaseActualCacheLeases(t 
 func TestAnalysisPreviewManifestOversizeFailsBeforePublication(t *testing.T) {
 	runtime, work, refs, raw := previewManifestTestFixture(t)
 	oversized := append(append([]byte(nil), raw...), bytes.Repeat([]byte(" "), analysisPreviewManifestLimit+1-len(raw))...)
-	if err := validatePreviewManifest(oversized, refs, &work); !errors.Is(err, analysiscache.ErrUnsafe) {
+	if err := validatePreviewManifestWithValidatedRefs(oversized, refs, &work); !errors.Is(err, analysiscache.ErrUnsafe) {
 		t.Fatal("oversized manifest passed the pure stored contract")
 	}
 	builder, err := runtime.cache.Begin(context.Background(), fmt.Sprintf("%064x", 100), 1<<20)

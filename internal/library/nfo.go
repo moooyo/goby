@@ -300,18 +300,6 @@ func normalizeEpisodeNumbering(local localMetadata, index, parent int, parentDef
 	return local, index, parent, conflict
 }
 
-func (state *scanState) folderLocalMetadata(relative, metadataPath, itemType string, index int) (_ localMetadata, resultErr error) {
-	if metadataPath == "" {
-		return localMetadata{}, nil
-	}
-	source, err := state.prepareFolderSource(metadataPath)
-	if err != nil {
-		return localMetadata{}, scanReadFailure(err)
-	}
-	defer func() { resultErr = errors.Join(resultErr, source.Close()) }()
-	return state.folderLocalMetadataWithSource(relative, metadataPath, itemType, index, source, nil, false)
-}
-
 func (state *scanState) folderLocalMetadataWithSource(relative, metadataPath, itemType string, index int, source *scanFolderSource,
 	request *scanMetadataImport, skipNFORecovery bool) (localMetadata, error) {
 	if metadataPath == "" {

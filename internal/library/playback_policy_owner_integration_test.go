@@ -14,6 +14,15 @@ import (
 	"github.com/moooyo/goby/internal/media"
 )
 
+func readIndexedPlaybackMedia(ctx context.Context, tx pgx.Tx, access libraryAccess, itemID, sourceID string, includeSubtitles bool) (indexedMediaSource, error) {
+	statement, arguments := indexedPlaybackMediaQuery(access, itemID)
+	snapshot, modified, err := scanIndexedPlaybackMedia(tx.QueryRow(ctx, statement, arguments...))
+	if err != nil {
+		return indexedMediaSource{}, err
+	}
+	return completeIndexedMediaSource(ctx, tx, access, snapshot, sourceID, modified, includeSubtitles)
+}
+
 func TestPlaybackSourcePlanReusesCurrentPrivateThemeOwnerUser(t *testing.T) {
 	fixture := mediaSourceTestCatalog(t, nil)
 	const ownerID = "playback-policy-box"

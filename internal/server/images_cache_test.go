@@ -8,6 +8,15 @@ import (
 	"github.com/moooyo/goby/internal/artwork"
 )
 
+func newImageCache() *imageCache {
+	return newImageCacheWithDisk(nil)
+}
+
+func imageETag(tag string, options artwork.Options) string {
+	etag, _ := imageETagForKey(tag, imageVariantKey(tag, options), options)
+	return etag
+}
+
 func TestImageCacheBoundsCapacityAndRetainsRecentlyUsedEntries(t *testing.T) {
 	cache := newImageCache()
 	for index := range imageCacheEntries {

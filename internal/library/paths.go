@@ -25,10 +25,6 @@ func hasTraversal(path string) bool {
 	return false
 }
 
-func (s *Store) authorizePath(path string) (*rootBindingRegistration, error) {
-	return s.authorizePathContext(context.Background(), path)
-}
-
 func (s *Store) authorizePathContext(ctx context.Context, path string) (*rootBindingRegistration, error) {
 	if ctx == nil {
 		return nil, ErrInvalidInput

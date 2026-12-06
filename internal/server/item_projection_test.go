@@ -55,7 +55,7 @@ func TestItemProjectionExclusionWinsAndCoversNestedSourceFacts(t *testing.T) {
 		"MediaSources": []map[string]any{source}, "Overview": "retained", "PrimaryImageAspectRatio": 1.5,
 	}
 	r := httptest.NewRequest(http.MethodGet, "/emby/Items/item-id?Fields=MediaStreams,Chapters,Path&ExcludeFields=mediastreams,Chapters,Path,PrimaryImageAspectRatio,Id,Name,UnsupportedField", nil)
-	applyItemFieldExclusions(item, r)
+	(itemPresentation{excludedFields: queryValues(r.URL.Query()["ExcludeFields"])}).applyFieldExclusions(item)
 	for _, name := range []string{"MediaStreams", "Chapters", "Path"} {
 		if _, present := item[name]; present {
 			t.Fatalf("excluded top-level %s remains", name)
@@ -68,7 +68,7 @@ func TestItemProjectionExclusionWinsAndCoversNestedSourceFacts(t *testing.T) {
 		t.Fatal("exclusion did not preserve identity and unrelated fields")
 	}
 	r.URL.RawQuery = "ExcludeFields=MediaSources"
-	applyItemFieldExclusions(item, r)
+	(itemPresentation{excludedFields: queryValues(r.URL.Query()["ExcludeFields"])}).applyFieldExclusions(item)
 	if _, present := item["MediaSources"]; present {
 		t.Fatal("the excluded media source collection remains")
 	}

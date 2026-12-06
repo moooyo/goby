@@ -1,5 +1,6 @@
 import { ApiError, authenticatedRequest } from "./api";
 import type { RequestOptions } from "./api";
+import { isRecord, isTimestamp as validTimestamp } from "./validation.ts";
 
 export type BackupKind = "generated" | "imported";
 export type BackupState = "writing" | "ready" | "failed" | "cancelled" | "interrupted" | "deleting";
@@ -153,10 +154,6 @@ const unavailableReasons = ["", "storage_unavailable", "tools_unavailable", "dat
 const errorCodes = [...unavailableReasons, "invalid_archive", "capacity_exceeded", "target_not_ready", "source_changed", "authority_changed", "audit_unavailable", "operation_cancelled", "operation_interrupted", "activation_failed"] as const;
 const maxUint64 = "18446744073709551615";
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function oneOf<T extends string>(value: unknown, values: readonly T[]): value is T {
   return typeof value === "string" && values.includes(value as T);
 }
@@ -172,10 +169,6 @@ function validDecimal(value: unknown): value is string {
 
 function validCount(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 2147483647;
-}
-
-function validTimestamp(value: unknown): value is string {
-  return typeof value === "string" && Number.isFinite(Date.parse(value));
 }
 
 function validSource(value: unknown): value is SourceView {

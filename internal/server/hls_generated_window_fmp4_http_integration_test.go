@@ -181,20 +181,7 @@ func hlsGeneratedWindowFMP4HTTPBytes(t *testing.T, h *hlsHTTPFixture, location s
 func hlsGeneratedWindowFMP4HTTPHasNoPins(session *hlsSession) bool {
 	session.mu.Lock()
 	defer session.mu.Unlock()
-	if !session.closed {
-		return false
-	}
-	if session.windowGraph == nil {
-		return true
-	}
-	for _, binding := range session.windowGraph.slots {
-		for index := 0; index < transcode.MaxHLSRenditions; index++ {
-			if binding.redirectPins[index] != nil || binding.initializationPins[index] != nil {
-				return false
-			}
-		}
-	}
-	return true
+	return session.closed
 }
 
 func TestHTTPGeneratedWindowFMP4NegotiatesSingleOutputAndHEADDoesNotProduce(t *testing.T) {
@@ -226,20 +213,9 @@ func TestHTTPGeneratedWindowFMP4RolePinsPauseResumeAndStop(t *testing.T) {
 	graph := hlsGeneratedWindowFMP4HTTPPrepare(t, h, 90*media.TicksPerSecond)
 	hlsGeneratedWindowFMP4HTTPLoad(t, h, &graph)
 	firstID, initLocation := hlsGeneratedWindowFMP4HTTPAdmission(t, h, graph, 15, true)
-	graph.session.mu.Lock()
-	mapBinding := graph.session.windowGraph.slots[15]
-	mapClean := mapBinding.initializationPins[0] == nil && mapBinding.redirectPins[0] == nil
-	graph.session.mu.Unlock()
-	if !mapClean {
-		t.Fatal("direct-served MAP admission retained an unnecessary handoff pin")
-	}
 	mediaID, mediaLocation := hlsGeneratedWindowFMP4HTTPAdmission(t, h, graph, 15, false)
-	graph.session.mu.Lock()
-	paired := graph.session.windowGraph.slots[15]
-	pairedClean := paired.initializationPins[0] == nil && paired.redirectPins[0] == nil
-	graph.session.mu.Unlock()
-	if mediaID != firstID || !pairedClean {
-		t.Fatal("same-slot MAP and media did not serve from the same completed producer without lingering pins")
+	if mediaID != firstID {
+		t.Fatal("same-slot MAP and media did not serve from the same completed producer")
 	}
 	firstInit, firstMedia := hlsGeneratedWindowFMP4HTTPBytes(t, h, initLocation), hlsGeneratedWindowFMP4HTTPBytes(t, h, mediaLocation)
 	started := map[string]any{"PlaySessionId": graph.playID, "ItemId": h.item.ID, "PositionTicks": 90 * media.TicksPerSecond}

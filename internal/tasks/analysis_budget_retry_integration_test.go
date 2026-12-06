@@ -48,9 +48,9 @@ func TestPreviewBudgetFailureDoesNotBlockLocalArtworkImport(t *testing.T) {
 		ExecutorRegistration{Key: library.TaskLocalArtworkIngestKey, Name: "Local import", AutomaticDisabled: true, Executor: localArtworkTestExecutor{f.catalog}},
 		ExecutorRegistration{Key: library.TaskPreviewGenerationKey, Name: "Seek previews", Executor: &analysisTestExecutor{},
 			AnalysisAdmission: func(tx library.OwnedTx, request AnalysisAdmissionRequest) (AnalysisAdmissionBinding, error) {
-				actual, err := library.PrepareAnalysis(tx, request.TaskKey, request.Selection, library.AnalysisExecutionProfile{
+				actual, err := library.PrepareAnalysisWithOptions(tx, request.TaskKey, request.Selection, library.AnalysisExecutionProfile{
 					Version: library.AnalysisExecutionProfileVersion, UnavailableReason: "disabled",
-				})
+				}, library.AnalysisAdmissionOptions{})
 				if err != nil {
 					return AnalysisAdmissionBinding{}, err
 				}

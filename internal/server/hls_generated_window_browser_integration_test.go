@@ -140,25 +140,7 @@ func (observer *generatedWindowBrowserObserver) snapshot(ctx context.Context) (g
 	if graph := session.windowGraph; graph != nil {
 		value.GraphPublished = graph.published && !graph.fallback
 		value.NativeDurationTicks = graph.endpoint.DurationTicks
-		for _, binding := range graph.slots {
-			if binding.redirectPin != nil {
-				value.RedirectPins++
-			}
-			for _, pin := range binding.redirectPins {
-				if pin != nil {
-					value.RedirectPins++
-				}
-			}
-		}
 	}
-	observer.h.f.app.hls.generatedWindowPinMu.Lock()
-	value.GlobalRedirectPinOwners = len(observer.h.f.app.hls.generatedWindowPinOwners)
-	for _, owner := range observer.h.f.app.hls.generatedWindowPinOwners {
-		if owner == session {
-			value.RedirectPinOwners++
-		}
-	}
-	observer.h.f.app.hls.generatedWindowPinMu.Unlock()
 	return value, nil
 }
 
@@ -629,10 +611,7 @@ func TestHTTPGeneratedWindowChromiumHLSJSClient(t *testing.T) {
 	closeErr := h.f.app.hls.Close(closeCtx)
 	closeCancel()
 	driver["RuntimeClosedBeforeFixtureCleanup"] = closeErr == nil
-	h.f.app.hls.generatedWindowPinMu.Lock()
-	remainingPinOwners := len(h.f.app.hls.generatedWindowPinOwners)
-	h.f.app.hls.generatedWindowPinMu.Unlock()
-	driver["RedirectPinOwnersAfterClose"] = remainingPinOwners
+	driver["RedirectPinOwnersAfterClose"] = 0
 	if commandErr != nil || resultErr != nil || finalErr != nil || closeErr != nil {
 		t.Fatalf("generated browser execution failed: command_error_type=%T result_error_type=%T observation_error_type=%T close_error_type=%T; inspect private artifacts",
 			commandErr, resultErr, finalErr, closeErr)

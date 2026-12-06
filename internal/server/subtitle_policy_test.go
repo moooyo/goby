@@ -183,7 +183,6 @@ func TestSubtitlePresentationUsesCapturedRequestPolicyForAllSourceDTOs(t *testin
 			}
 			dto := s.itemDTOWithToken(item, presentation.fields, true, presentation.deliveryToken, presentation.transcoding)
 			assertSubtitlePolicyDTO(t, dto, item, captured, "captured-token", "ass")
-			assertSubtitlePolicyDTO(t, s.itemDTOForRequest(r, item, nil, true), item, captured, "captured-token", "ass")
 			assertSubtitlePolicyDTO(t, s.itemDTOWithToken(item, nil, true, "default-token"), item, settings.DefaultTranscodingPolicy(), "default-token", "ass")
 		})
 	}

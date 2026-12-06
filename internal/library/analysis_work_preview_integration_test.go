@@ -53,7 +53,7 @@ func (f analysisWorkFixture) admitPreviewSelection(t *testing.T, selection Analy
 	}
 	var child string
 	err = f.store.WithOwnedTx(f.ctx, func(tx OwnedTx) error {
-		binding, err := PrepareAnalysis(tx, TaskPreviewGenerationKey, selection, analysisAdmissionTestPreviewExecution())
+		binding, err := PrepareAnalysisWithOptions(tx, TaskPreviewGenerationKey, selection, analysisAdmissionTestPreviewExecution(), AnalysisAdmissionOptions{})
 		if err != nil {
 			return err
 		}

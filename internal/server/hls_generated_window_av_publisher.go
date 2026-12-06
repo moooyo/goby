@@ -3,11 +3,8 @@ package server
 import (
 	"context"
 	"encoding/hex"
-	"errors"
-	"io"
 	"os"
 	"strings"
-	"sync"
 
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/transcode"
@@ -166,92 +163,12 @@ func (h *hlsRuntime) closedGeneratedAVWindow(ctx context.Context, session *hlsSe
 	if err != nil {
 		return terminal, empty, err
 	}
-	count := max(1, plan.HLS.RenditionCount)
 	isFMP4 := plan.HLS.SegmentType == "fmp4"
-	var clocks [transcode.MaxHLSRenditions]transcode.HLSMuxClock
-	var outputs [transcode.MaxHLSRenditions]transcode.GeneratedSegmentBounds
-	var lists [transcode.MaxHLSRenditions]transcode.MediaPlaylist
-	var held [transcode.MaxHLSRenditions][hlsGeneratedWindowResourcesPerRendition]*transcode.ReadHandle
-	var stats [transcode.MaxHLSRenditions][hlsGeneratedWindowResourcesPerRendition]os.FileInfo
-	var identities [transcode.MaxHLSRenditions][hlsGeneratedWindowResourcesPerRendition]string
-	binding := hlsGeneratedWindowBinding{plan: plan}
-	defer func() {
-		for _, resources := range held {
-			for _, handle := range resources {
-				if handle != nil {
-					_ = handle.Close()
-				}
-			}
-		}
-	}()
-	for variant := 0; variant < count; variant++ {
-		clocks[variant], err = jobs.HLSClock(ctx, session.key.scope, terminal.ID, variant)
-		if err != nil {
-			return terminal, empty, err
-		}
-		playlist, err := h.manager.Open(ctx, session.key.scope, terminal.ID, transcode.HLSPlaylistName(variant, plan.HLS.RenditionCount))
-		if err != nil {
-			return terminal, empty, err
-		}
-		data, readErr := io.ReadAll(io.LimitReader(playlist, transcode.MaxPlaylistBytes+1))
-		closeErr := playlist.Close()
-		if err := errors.Join(readErr, closeErr); err != nil {
-			return terminal, empty, err
-		}
-		if len(data) > transcode.MaxPlaylistBytes {
-			return terminal, empty, transcode.ErrTimelineLimit
-		}
-		list, err := transcode.ParseMediaPlaylist(data)
-		if err != nil {
-			return terminal, empty, err
-		}
-		resource := hlsGeneratedWindowResource{number: plan.HLS.Window.StartNumber, variant: variant}
-		mediaName := hlsGeneratedWindowExactResourceName(plan, resource)
-		var initName string
-		if isFMP4 {
-			resource.initialization = true
-			initName = hlsGeneratedWindowExactResourceName(plan, resource)
-		}
-		if !list.Ended || len(list.Segments) != 1 || mediaName == "" || list.Segments[0].Name != mediaName ||
-			isFMP4 && (initName == "" || list.InitName != initName) || !isFMP4 && list.InitName != "" {
-			return terminal, empty, transcode.ErrInvalidTimeline
-		}
-		lists[variant] = list
-		names := []string{mediaName}
-		if isFMP4 {
-			names = append(names, initName)
-		}
-		for index, name := range names {
-			held[variant][index], err = h.manager.Open(ctx, session.key.scope, terminal.ID, name)
-			if err != nil {
-				return terminal, empty, err
-			}
-			stat, err := held[variant][index].Stat()
-			if err != nil {
-				return terminal, empty, err
-			}
-			identity, err := media.VideoSeekSourceIdentity(stat)
-			if err != nil || os.SameFile(stat, sourceStat) {
-				return terminal, empty, transcode.ErrInvalidInput
-			}
-			for _, resources := range stats {
-				for _, prior := range resources {
-					if prior != nil && os.SameFile(stat, prior) {
-						return terminal, empty, transcode.ErrInvalidInput
-					}
-				}
-			}
-			stats[variant][index], identities[variant][index] = stat, identity
-		}
-		binding.artifactNames[variant], binding.artifactIdentities[variant] = mediaName, identities[variant][0]
+	opened, err := h.openGeneratedWindowPublishedArtifacts(ctx, session, sourceStat, terminal.ID, plan, isFMP4, jobs)
+	if err != nil {
+		return terminal, empty, err
 	}
-	var artifacts hlsGeneratedWindowArtifactSet
-	if isFMP4 {
-		artifacts, err = hlsGeneratedWindowArtifactSetFromPlaylists(terminal.ID, plan, lists, identities)
-		if err != nil {
-			return terminal, empty, err
-		}
-	}
+	defer opened.close()
 	select {
 	case h.probes <- struct{}{}:
 	case <-ctx.Done():
@@ -260,65 +177,27 @@ func (h *hlsRuntime) closedGeneratedAVWindow(ctx context.Context, session *hlsSe
 		return terminal, empty, transcode.ErrJobNotFound
 	}
 	defer func() { <-h.probes }()
-	measureVariant := func(workCtx context.Context, variant int) (transcode.GeneratedSegmentBounds, error) {
+	var outputs [transcode.MaxHLSRenditions]transcode.GeneratedSegmentBounds
+	if err := runGeneratedWindowVariants(ctx, opened.count, func(workCtx context.Context, variant int) error {
 		var initFile *os.File
 		if isFMP4 {
-			initFile = held[variant][1].File
+			initFile = opened.held[variant][1].File
 		}
-		return transcode.MeasureGeneratedAVWindowSegment(workCtx, h.server.cfg.FFprobePath, plan, initFile, held[variant][0].File)
+		bounds, probeErr := transcode.MeasureGeneratedAVWindowSegment(workCtx, h.server.cfg.FFprobePath, plan, initFile, opened.held[variant][0].File)
+		if probeErr != nil {
+			return probeErr
+		}
+		outputs[variant] = bounds
+		return nil
+	}); err != nil {
+		return terminal, empty, err
 	}
-	if count == 1 {
-		outputs[0], err = measureVariant(ctx, 0)
-		if err != nil {
-			return terminal, empty, err
-		}
-	} else {
-		workCtx, cancelWork := context.WithCancel(ctx)
-		var firstErr error
-		var errMu sync.Mutex
-		var wg sync.WaitGroup
-		for index := 0; index < count; index++ {
-			wg.Add(1)
-			go func(variant int) {
-				defer wg.Done()
-				bounds, probeErr := measureVariant(workCtx, variant)
-				if probeErr != nil {
-					errMu.Lock()
-					if firstErr == nil {
-						firstErr = probeErr
-						cancelWork()
-					}
-					errMu.Unlock()
-					return
-				}
-				outputs[variant] = bounds
-			}(index)
-		}
-		wg.Wait()
-		cancelWork()
-		if firstErr != nil {
-			return terminal, empty, firstErr
-		}
-	}
-	closure, err := transcode.ValidateGeneratedAVWindowClosure(plan, clocks, outputs, lists)
+	closure, err := transcode.ValidateGeneratedAVWindowClosure(plan, opened.clocks, outputs, opened.lists)
 	if err != nil {
 		return terminal, empty, err
 	}
-	for variant := 0; variant < count; variant++ {
-		roles := 1
-		if isFMP4 {
-			roles = hlsGeneratedWindowResourcesPerRendition
-		}
-		for index := 0; index < roles; index++ {
-			after, err := held[variant][index].Stat()
-			if err != nil {
-				return terminal, empty, err
-			}
-			afterIdentity, err := media.VideoSeekSourceIdentity(after)
-			if err != nil || afterIdentity != identities[variant][index] {
-				return terminal, empty, transcode.ErrInvalidInput
-			}
-		}
+	if err := opened.verifyIdentities(); err != nil {
+		return terminal, empty, err
 	}
 	if err := transcode.ValidateGeneratedMP4SourceEndpointIdentity(source, endpoint); err != nil {
 		return terminal, empty, err
@@ -329,10 +208,16 @@ func (h *hlsRuntime) closedGeneratedAVWindow(ctx context.Context, session *hlsSe
 	if err := session.ctx.Err(); err != nil {
 		return terminal, empty, transcode.ErrJobNotFound
 	}
-	binding.closure = closure
-	if isFMP4 {
-		binding.artifacts = artifacts
+	binding := hlsGeneratedWindowBinding{
+		plan:               plan,
+		closure:            closure,
+		artifactName:       opened.artifactNames[0],
+		artifactIdentity:   opened.artifactIdentities[0],
+		artifactNames:      opened.artifactNames,
+		artifactIdentities: opened.artifactIdentities,
 	}
-	binding.artifactName, binding.artifactIdentity = binding.artifactNames[0], binding.artifactIdentities[0]
+	if isFMP4 {
+		binding.artifacts = opened.artifacts
+	}
 	return terminal, binding, nil
 }

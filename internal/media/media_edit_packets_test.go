@@ -13,6 +13,10 @@ import (
 	"testing/iotest"
 )
 
+func parseMediaEditPackets(reader io.Reader, timeBases map[int]*big.Rat, maxPackets int64) (map[int]mediaEditPacketDigest, error) {
+	return parseMediaEditPacketsWithSkip(reader, timeBases, maxPackets, -1)
+}
+
 func TestMediaEditPacketsPreserveExactClocksAndIndependentStreamOrder(t *testing.T) {
 	source := mediaEditPacketsDocument(
 		mediaEditPacketFixture(5, -1000, -1001, 20, 8, 'a'),

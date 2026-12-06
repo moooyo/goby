@@ -154,10 +154,6 @@ func (s *Store) OpenMediaFor(ctx context.Context, subject Subject, itemID, media
 	})
 }
 
-func (s *Store) readMediaSource(ctx context.Context, userID, itemID, sourceID string) (indexedMediaSource, error) {
-	return s.readMediaSourceFor(ctx, Subject{UserID: userID}, itemID, sourceID)
-}
-
 func (s *Store) readMediaSourceFor(ctx context.Context, subject Subject, itemID, sourceID string) (indexedMediaSource, error) {
 	ctx, release, err := beginMediaSourceAuthorization(ctx)
 	if err != nil {

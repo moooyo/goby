@@ -70,10 +70,6 @@ func (c *imageCache) beginTransfer(size int) (func(), bool) {
 	}, true
 }
 
-func newImageCache() *imageCache {
-	return newImageCacheWithDisk(nil)
-}
-
 func newImageCacheWithDisk(disk *imageDiskCache) *imageCache {
 	return &imageCache{
 		entries:  make(map[string]*list.Element),
@@ -381,11 +377,6 @@ func imageETagForKey(tag, key string, options artwork.Options) (etag, keyHash st
 	}
 	keyHash = imageVariantDigest(key)
 	return `"` + keyHash + `"`, keyHash
-}
-
-func imageETag(tag string, options artwork.Options) string {
-	etag, _ := imageETagForKey(tag, imageVariantKey(tag, options), options)
-	return etag
 }
 
 func matchesImageETag(header, tag string) bool {

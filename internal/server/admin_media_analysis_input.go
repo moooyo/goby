@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bytes"
 	"encoding/json"
 	"io"
 	"math"
@@ -25,11 +24,7 @@ func adminMediaAnalysisInputError(w http.ResponseWriter, r *http.Request, fields
 }
 
 func adminMediaAnalysisNoQuery(w http.ResponseWriter, r *http.Request) bool {
-	if r.URL.RawQuery != "" || r.URL.ForceQuery {
-		adminMediaAnalysisInputError(w, r, map[string]string{"Query": "This operation does not accept query parameters."})
-		return false
-	}
-	return true
+	return adminStrictNoQuery(w, r, "Check the media analysis request fields.")
 }
 
 func adminMediaAnalysisBody(w http.ResponseWriter, r *http.Request, fields []string) (map[string]json.RawMessage, bool) {
@@ -60,18 +55,11 @@ func adminMediaAnalysisBody(w http.ResponseWriter, r *http.Request, fields []str
 }
 
 func adminMediaAnalysisValue(raw json.RawMessage, name string, destination any, invalid map[string]string) {
-	if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, destination) != nil {
-		invalid[name] = "Supply the required value using its documented JSON type."
-	}
+	adminStrictJSONValue(raw, name, destination, invalid)
 }
 
 func adminMediaAnalysisText(raw json.RawMessage, name string, maximum int, empty bool, invalid map[string]string) string {
-	var value string
-	adminMediaAnalysisValue(raw, name, &value, invalid)
-	if !empty && value == "" || len(value) > maximum || !utf8.ValidString(value) || strings.TrimSpace(value) != value || strings.IndexFunc(value, unicode.IsControl) >= 0 {
-		invalid[name] = "Supply a bounded UTF-8 string without controls or surrounding whitespace."
-	}
-	return value
+	return adminStrictText(raw, name, maximum, empty, invalid, "Supply a bounded UTF-8 string without controls or surrounding whitespace.")
 }
 
 func adminMediaAnalysisRevision(raw json.RawMessage, name string, allowZero bool, invalid map[string]string) string {

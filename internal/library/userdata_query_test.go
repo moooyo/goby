@@ -130,7 +130,7 @@ func TestLibraryUserDataDefaultsAreIndependentForSupportedItems(t *testing.T) {
 func TestAttachUserDataKeepsRepeatedItemsAndDatesIndependent(t *testing.T) {
 	ctx, store := libraryQueryTestStore(t)
 	seedLibraryUserDataQueryFixture(t, ctx, store.pool)
-	tx, _, err := store.beginUserRead(ctx, "restricted")
+	tx, _, err := store.beginSubjectRead(ctx, Subject{UserID: "restricted"})
 	if err != nil {
 		t.Fatal(err)
 	}

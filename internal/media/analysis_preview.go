@@ -248,10 +248,6 @@ func (extractor AnalysisExtractor) extractPreviews(ctx context.Context, file *os
 	return summary, nil
 }
 
-func analysisPreviewOptions(info Info, stream Stream, options PreviewAnalysisOptions, limits AnalysisLimits) (analysisVisualPlan, error) {
-	return analysisPreviewGeometryOptions(info, stream, analysisSquareGeometry(stream), options, limits)
-}
-
 func analysisPreviewGeometryOptions(info Info, stream Stream, geometry analysisDisplayGeometry, options PreviewAnalysisOptions, limits AnalysisLimits) (analysisVisualPlan, error) {
 	if _, err := analysisPreviewQuality(options.Quality); err != nil {
 		return analysisVisualPlan{}, err

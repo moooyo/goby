@@ -75,11 +75,21 @@ func TestAdminDestinationRejectsUnsafeNetworkAndEmailConfiguration(t *testing.T)
 }
 
 func TestAdminNotificationEventsDoNotDuplicateBackupLifecycleActions(t *testing.T) {
-	if adminEventKind("backup.published") != "BackupFinished" {
+	eventKind := func(action string) string {
+		for _, event := range adminNotificationEvents {
+			for _, candidate := range event.Actions {
+				if candidate == action {
+					return event.Id
+				}
+			}
+		}
+		return ""
+	}
+	if eventKind("backup.published") != "BackupFinished" {
 		t.Fatal("committed backup publication was not subscribed")
 	}
 	for _, action := range []string{"backup.finished", "backup.requested", "backup.imported", "backup.downloaded", "restore.applied", "task.admitted"} {
-		if adminEventKind(action) != "" {
+		if eventKind(action) != "" {
 			t.Fatalf("nonterminal action produced an unintended notification: %s", action)
 		}
 	}

@@ -184,11 +184,6 @@ func validItemProjectionField(value string) bool {
 // Item identity remains present. Exclusions select optional DTO projections,
 // never catalog membership, authorization, original media or playback planning.
 // Unknown names remain forward-compatible hints, like unknown Fields values.
-func applyItemFieldExclusions(item map[string]any, r *http.Request) {
-	presentation := itemPresentation{excludedFields: queryValues(r.URL.Query()["ExcludeFields"])}
-	presentation.applyFieldExclusions(item)
-}
-
 func (presentation itemPresentation) applyFieldExclusions(item map[string]any) {
 	fields := presentation.excludedFields
 	if len(fields) == 0 {

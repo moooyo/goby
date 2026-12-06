@@ -274,8 +274,4 @@ func validRestoredRoot(full, allowed, relative string, approved map[string]bool)
 		path.Clean(relative) == relative && path.Join(allowed, relative) == full
 }
 
-func rollbackRestore(tx pgx.Tx) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = tx.Rollback(ctx)
-}
+func rollbackRestore(tx pgx.Tx) { database.Rollback(tx) }
