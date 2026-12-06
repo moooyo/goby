@@ -1,0 +1,1271 @@
+{
+  "benchmark": "goby-vs-emby-2000user-seek-stress",
+  "date": "2026-12-06",
+  "goby_commit": "a0dcab84",
+  "goby_base_image": "goby/backend:0.1.0-dev.5c12f835",
+  "postgres_image": "postgres:17-bookworm",
+  "emby_image": "emby/embyserver:latest",
+  "emby_version": "4.10.3.0",
+  "priorities": [
+    "1. Large-media ingest, scan, and playback CPU and memory overhead",
+    "2. Playback CPU and memory overhead under very large user counts",
+    "3. High-concurrency multi-user playback CPU and memory overhead",
+    "4. Multi-user continuous seek scrubbing CPU and memory overhead",
+    "Weighting: CPU overhead takes priority over memory overhead"
+  ],
+  "host": {
+    "alias": "homelab-pve",
+    "hostname": "docker-gpu",
+    "vcpus": 10,
+    "memory_gib": 12,
+    "virtualization": "Proxmox unprivileged LXC (cgroup v2)",
+    "local_storage_device": "/dev/mapper/pve-vm--110--disk--0",
+    "local_storage_fstype": "ext4",
+    "nas_mounts_touched": false
+  },
+  "methodology": {
+    "execution_mode": "serial",
+    "resource_quotas": {
+      "goby": {
+        "cpus": 6,
+        "memory_gib": 4
+      },
+      "postgres": {
+        "cpus": 2,
+        "memory_gib": 2
+      },
+      "goby_stack_total": {
+        "cpus": 8,
+        "memory_gib": 6
+      },
+      "emby": {
+        "cpus": 8,
+        "memory_gib": 6
+      }
+    },
+    "client_driver": "Static Go linux/amd64 HTTP client with keep-alive pooling (MaxIdleConnsPerHost=512), connecting over 127.0.0.1 with unique RFC1918 X-Forwarded-For per user",
+    "goby_trusted_proxies": "127.0.0.1/32,172.16.0.0/12,10.0.0.0/8",
+    "page_cache_eviction": "posix_fadvise(POSIX_FADV_DONTNEED) before cold scan, Phase A1, Phase A2, each Phase C1 tier, and Phase D new large movie",
+    "cgroup_sampling_interval_ms": 200,
+    "pg_activity_sampling_interval_ms": 1000,
+    "io_stat_accounting": "max-device per container to avoid LVM dm + NVMe double-counting",
+    "scan_polling_interval_ms": 50,
+    "users": {
+      "total": 2000,
+      "authenticated_active_with_history": 200,
+      "concurrent_pool": 80
+    },
+    "corpus_source": "100% locally generated via ffmpeg on local ext4; zero NAS access",
+    "corpus": {
+      "real_movies": "4 large synthetic movies (~12 GiB total: 4K MP4, 1080p MKV, 1080p MP4, 720p MKV)",
+      "scale_movies": "250 movies (109 MiB) with NFO/poster/SRT",
+      "scale_tv": "20 series / 750 episodes (320 MiB) with NFO/poster/SRT",
+      "phase_d_delta": "1 new 3.0 GiB 4K MP4 + 50 new scale movies (22 MiB)"
+    },
+    "phases": {
+      "phase_a1": "16-user DB baseline: 16 concurrent users x 20 Mbps x 20s + 5 random 2 MiB seeks + progress",
+      "phase_a2": "2,000-user DB control: identical 16 concurrent users x 20 Mbps x 20s + 5 random 2 MiB seeks + progress",
+      "phase_b": "2,000-user DB multi-user concurrent playback: 16/32/56/64/80 distinct users x 15 Mbps x 30s + progress",
+      "phase_c1": "2,000-user DB clean cancel-then-seek: 16/32/56 distinct users x ~1 seek/s (0.7-1.3s dwell @ 15 Mbps, 2 MiB burst) x 30s",
+      "phase_c2": "2,000-user DB overlapping scrubbing seek: 32/56/64 distinct users with 50ms old-stream overlap x 20s",
+      "phase_d": "New 3.0 GiB 4K movie + 50 movies incremental scan running concurrently with 16-user C1 continuous seek x 30s"
+    }
+  },
+  "disk_footprint_mib": {
+    "goby_total": 105,
+    "goby_breakdown": {
+      "pg": "101M",
+      "logs": "3.4M",
+      "state": "44K",
+      "cache": "20K"
+    },
+    "emby_total": 63,
+    "emby_breakdown": {
+      "config": "24M",
+      "data": "20M",
+      "logs": "12M",
+      "cache": "4.6M",
+      "plugins": "3.2M"
+    }
+  },
+  "results": {
+    "goby": {
+      "containers": [
+        "bench-goby",
+        "bench-goby-pg"
+      ],
+      "idle_16_users": {
+        "bench-goby": 16.5,
+        "bench-goby-pg": 238.9,
+        "pg_conns": {
+          "active": 1,
+          "idle": 8,
+          "total_conns": 9
+        },
+        "total_anon_mib": 255.4
+      },
+      "idle_2000_users": {
+        "bench-goby": 41.5,
+        "bench-goby-pg": 213.8,
+        "pg_conns": {
+          "active": 1,
+          "idle": 9,
+          "total_conns": 10
+        },
+        "total_anon_mib": 255.3
+      },
+      "idle_final_25s": {
+        "bench-goby": 36.3,
+        "bench-goby-pg": 215.7,
+        "pg_conns": {
+          "active": 1,
+          "idle": 9,
+          "total_conns": 10
+        },
+        "total_anon_mib": 252
+      },
+      "initial_movies": 254,
+      "phase_a1_16_users": {
+        "agg_mbps": 317.7,
+        "avg_cores": 0.139,
+        "end_anon_mib": 355.7,
+        "peak_anon_mib": 360.6,
+        "per_container": {
+          "bench-goby": {
+            "cpu_avg_cores": 0.031,
+            "cpu_s": 0.625,
+            "end_anon_mib": 30.1,
+            "peak_anon_mib": 30.1,
+            "read_mib": 1039.4,
+            "write_mib": 0.3
+          },
+          "bench-goby-pg": {
+            "cpu_avg_cores": 0.109,
+            "cpu_s": 2.2,
+            "end_anon_mib": 325.7,
+            "peak_anon_mib": 333.7,
+            "read_mib": 0,
+            "write_mib": 1.2
+          }
+        },
+        "pg_peak_active_conns": 6,
+        "pg_peak_total_conns": 19,
+        "pg_wait_events": {
+          "IO:WalSync": 1,
+          "LWLock:WALWrite": 1
+        },
+        "playback_info_p50_ms": 28,
+        "playback_info_p95_ms": 47.92,
+        "read_mib": 1039.4,
+        "seek_2mib_p50_ms": 29.17,
+        "seek_2mib_p95_ms": 104.73,
+        "seek_ttfb_p50_ms": 23.79,
+        "seek_ttfb_p95_ms": 92.39,
+        "startup_ttfb_p50_ms": 68.63,
+        "startup_ttfb_p95_ms": 77.8,
+        "status_counts": {
+          "2xx": 96
+        },
+        "total_cpu_s": 2.825,
+        "wall_s": 20.249,
+        "write_mib": 1.5
+      },
+      "phase_a2_2000_users": {
+        "agg_mbps": 319.8,
+        "avg_cores": 0.122,
+        "end_anon_mib": 349.9,
+        "peak_anon_mib": 349.9,
+        "per_container": {
+          "bench-goby": {
+            "cpu_avg_cores": 0.032,
+            "cpu_s": 0.643,
+            "end_anon_mib": 41.7,
+            "peak_anon_mib": 41.7,
+            "read_mib": 1239.5,
+            "write_mib": 0.3
+          },
+          "bench-goby-pg": {
+            "cpu_avg_cores": 0.09,
+            "cpu_s": 1.814,
+            "end_anon_mib": 308.2,
+            "peak_anon_mib": 308.2,
+            "read_mib": 0,
+            "write_mib": 1.6
+          }
+        },
+        "pg_peak_active_conns": 4,
+        "pg_peak_total_conns": 19,
+        "playback_info_p50_ms": 8.95,
+        "playback_info_p95_ms": 10.16,
+        "read_mib": 1239.5,
+        "seek_2mib_p50_ms": 30.52,
+        "seek_2mib_p95_ms": 44.37,
+        "seek_ttfb_p50_ms": 19.86,
+        "seek_ttfb_p95_ms": 38.31,
+        "startup_ttfb_p50_ms": 38.35,
+        "startup_ttfb_p95_ms": 45.43,
+        "status_counts": {
+          "2xx": 96
+        },
+        "total_cpu_s": 2.457,
+        "wall_s": 20.156,
+        "write_mib": 1.8
+      },
+      "phase_b_concurrent_play": {
+        "16": {
+          "agg_mbps": 241.1,
+          "avg_cores": 0.085,
+          "concurrency": 16,
+          "cpu_ms_per_stream_sec": 5.34,
+          "end_anon_mib": 380.1,
+          "peak_anon_mib": 380.1,
+          "per_container": {
+            "bench-goby": {
+              "cpu_avg_cores": 0.018,
+              "cpu_s": 0.548,
+              "end_anon_mib": 41.5,
+              "peak_anon_mib": 41.5,
+              "read_mib": 916.5,
+              "write_mib": 0.1
+            },
+            "bench-goby-pg": {
+              "cpu_avg_cores": 0.067,
+              "cpu_s": 2.021,
+              "end_anon_mib": 338.7,
+              "peak_anon_mib": 338.7,
+              "read_mib": 0,
+              "write_mib": 0.3
+            }
+          },
+          "pg_peak_active_conns": 0,
+          "pg_peak_total_conns": 19,
+          "read_mib": 916.5,
+          "startup_ttfb_p50_ms": 10.76,
+          "startup_ttfb_p95_ms": 11.9,
+          "startup_ttfb_p99_ms": 12.02,
+          "status_counts": {
+            "2xx": 16
+          },
+          "total_cpu_s": 2.569,
+          "wall_s": 30.059,
+          "write_mib": 0.4
+        },
+        "32": {
+          "agg_mbps": 480.7,
+          "avg_cores": 0.096,
+          "concurrency": 32,
+          "cpu_ms_per_stream_sec": 3.01,
+          "end_anon_mib": 356.4,
+          "peak_anon_mib": 426.8,
+          "per_container": {
+            "bench-goby": {
+              "cpu_avg_cores": 0.022,
+              "cpu_s": 0.676,
+              "end_anon_mib": 44.2,
+              "peak_anon_mib": 44.2,
+              "read_mib": 496.5,
+              "write_mib": 0.2
+            },
+            "bench-goby-pg": {
+              "cpu_avg_cores": 0.074,
+              "cpu_s": 2.223,
+              "end_anon_mib": 312.1,
+              "peak_anon_mib": 382.6,
+              "read_mib": 0.2,
+              "write_mib": 0.6
+            }
+          },
+          "pg_peak_active_conns": 5,
+          "pg_peak_total_conns": 24,
+          "pg_wait_events": {
+            "Client:ClientRead": 1,
+            "IO:WalSync": 1
+          },
+          "read_mib": 496.6,
+          "startup_ttfb_p50_ms": 28.9,
+          "startup_ttfb_p95_ms": 44.95,
+          "startup_ttfb_p99_ms": 47.86,
+          "status_counts": {
+            "2xx": 32
+          },
+          "total_cpu_s": 2.899,
+          "wall_s": 30.072,
+          "write_mib": 0.8
+        },
+        "56": {
+          "agg_mbps": 842.1,
+          "avg_cores": 0.12,
+          "concurrency": 56,
+          "cpu_ms_per_stream_sec": 2.15,
+          "end_anon_mib": 354.7,
+          "peak_anon_mib": 420,
+          "per_container": {
+            "bench-goby": {
+              "cpu_avg_cores": 0.037,
+              "cpu_s": 1.126,
+              "end_anon_mib": 49.2,
+              "peak_anon_mib": 49.2,
+              "read_mib": 1223.6,
+              "write_mib": 0.4
+            },
+            "bench-goby-pg": {
+              "cpu_avg_cores": 0.083,
+              "cpu_s": 2.489,
+              "end_anon_mib": 305.4,
+              "peak_anon_mib": 370.7,
+              "read_mib": 0,
+              "write_mib": 0.6
+            }
+          },
+          "pg_peak_active_conns": 2,
+          "pg_peak_total_conns": 26,
+          "read_mib": 1223.6,
+          "startup_ttfb_p50_ms": 116.03,
+          "startup_ttfb_p95_ms": 136.12,
+          "startup_ttfb_p99_ms": 139.33,
+          "status_counts": {
+            "2xx": 56
+          },
+          "total_cpu_s": 3.615,
+          "wall_s": 30.075,
+          "write_mib": 1.1
+        },
+        "64": {
+          "agg_mbps": 962.2,
+          "avg_cores": 0.128,
+          "concurrency": 64,
+          "cpu_ms_per_stream_sec": 2,
+          "end_anon_mib": 232.1,
+          "peak_anon_mib": 393.8,
+          "per_container": {
+            "bench-goby": {
+              "cpu_avg_cores": 0.039,
+              "cpu_s": 1.169,
+              "end_anon_mib": 59.2,
+              "peak_anon_mib": 59.2,
+              "read_mib": 538.6,
+              "write_mib": 0.5
+            },
+            "bench-goby-pg": {
+              "cpu_avg_cores": 0.089,
+              "cpu_s": 2.684,
+              "end_anon_mib": 172.9,
+              "peak_anon_mib": 335.2,
+              "read_mib": 0.1,
+              "write_mib": 0.6
+            }
+          },
+          "pg_peak_active_conns": 4,
+          "pg_peak_total_conns": 26,
+          "pg_wait_events": {
+            "Client:ClientRead": 1
+          },
+          "read_mib": 538.7,
+          "startup_ttfb_p50_ms": 112.23,
+          "startup_ttfb_p95_ms": 131.97,
+          "startup_ttfb_p99_ms": 135.18,
+          "status_counts": {
+            "2xx": 64
+          },
+          "total_cpu_s": 3.853,
+          "wall_s": 30.075,
+          "write_mib": 1.1
+        },
+        "80": {
+          "agg_mbps": 963.3,
+          "avg_cores": 0.145,
+          "concurrency": 80,
+          "cpu_ms_per_stream_sec": 2.27,
+          "end_anon_mib": 385,
+          "peak_anon_mib": 385,
+          "per_container": {
+            "bench-goby": {
+              "cpu_avg_cores": 0.042,
+              "cpu_s": 1.27,
+              "end_anon_mib": 63.9,
+              "peak_anon_mib": 63.9,
+              "read_mib": 1066.9,
+              "write_mib": 0.5
+            },
+            "bench-goby-pg": {
+              "cpu_avg_cores": 0.103,
+              "cpu_s": 3.097,
+              "end_anon_mib": 321,
+              "peak_anon_mib": 321,
+              "read_mib": 0.2,
+              "write_mib": 4
+            }
+          },
+          "pg_peak_active_conns": 5,
+          "pg_peak_total_conns": 26,
+          "read_mib": 1067,
+          "startup_ttfb_p50_ms": 206.39,
+          "startup_ttfb_p95_ms": 229.85,
+          "startup_ttfb_p99_ms": 231.15,
+          "status_counts": {
+            "2xx": 64,
+            "429": 16
+          },
+          "total_cpu_s": 4.367,
+          "wall_s": 30.067,
+          "write_mib": 4.5
+        }
+      },
+      "phase_c1_clean_seek": {
+        "16": {
+          "agg_mbps": 548.3,
+          "avg_cores": 0.205,
+          "concurrency": 16,
+          "cpu_ms_per_100_seeks": 1295.91,
+          "end_anon_mib": 219.1,
+          "first_2mib_p50_ms": 6.79,
+          "first_2mib_p95_ms": 13.27,
+          "first_2mib_p99_ms": 37.21,
+          "mode": "C1_clean_cancel_then_seek",
+          "peak_anon_mib": 389.9,
+          "per_container": {
+            "bench-goby": {
+              "cpu_avg_cores": 0.104,
+              "cpu_s": 3.216,
+              "end_anon_mib": 35.3,
+              "peak_anon_mib": 64.1,
+              "read_mib": 4943.2,
+              "write_mib": 2.7
+            },
+            "bench-goby-pg": {
+              "cpu_avg_cores": 0.101,
+              "cpu_s": 3.122,
+              "end_anon_mib": 183.8,
+              "peak_anon_mib": 325.8,
+              "read_mib": 0,
+              "write_mib": 8.5
+            }
+          },
+          "pg_peak_active_conns": 0,
+          "pg_peak_total_conns": 26,
+          "read_mib": 4943.2,
+          "seeks_ok": 489,
+          "seeks_per_sec": 15.83,
+          "status_counts": {
+            "2xx": 489
+          },
+          "total_cpu_s": 6.337,
+          "ttfb_p50_ms": 4.68,
+          "ttfb_p95_ms": 10.28,
+          "ttfb_p99_ms": 25.78,
+          "wall_s": 30.898,
+          "write_mib": 11.2
+        },
+        "32": {
+          "agg_mbps": 1091.3,
+          "avg_cores": 0.331,
+          "concurrency": 32,
+          "cpu_ms_per_100_seeks": 1052,
+          "end_anon_mib": 224.4,
+          "first_2mib_p50_ms": 6.52,
+          "first_2mib_p95_ms": 14.46,
+          "first_2mib_p99_ms": 120.81,
+          "mode": "C1_clean_cancel_then_seek",
+          "peak_anon_mib": 338.7,
+          "per_container": {
+            "bench-goby": {
+              "cpu_avg_cores": 0.192,
+              "cpu_s": 5.96,
+              "end_anon_mib": 44.2,
+              "peak_anon_mib": 45.9,
+              "read_mib": 8686.1,
+              "write_mib": 5.3
+            },
+            "bench-goby-pg": {
+              "cpu_avg_cores": 0.138,
+              "cpu_s": 4.276,
+              "end_anon_mib": 180.2,
+              "peak_anon_mib": 292.9,
+              "read_mib": 0,
+              "write_mib": 13.8
+            }
+          },
+          "pg_peak_active_conns": 1,
+          "pg_peak_total_conns": 26,
+          "pg_wait_events": {
+            "IO:WalSync": 1
+          },
+          "read_mib": 8686.1,
+          "seeks_ok": 973,
+          "seeks_per_sec": 31.42,
+          "status_counts": {
+            "2xx": 973
+          },
+          "total_cpu_s": 10.236,
+          "ttfb_p50_ms": 4.61,
+          "ttfb_p95_ms": 10.33,
+          "ttfb_p99_ms": 109.43,
+          "wall_s": 30.967,
+          "write_mib": 19.1
+        },
+        "56": {
+          "agg_mbps": 1912.9,
+          "avg_cores": 0.474,
+          "concurrency": 56,
+          "cpu_ms_per_100_seeks": 858.39,
+          "end_anon_mib": 244.9,
+          "first_2mib_p50_ms": 6.84,
+          "first_2mib_p95_ms": 17.25,
+          "first_2mib_p99_ms": 188.91,
+          "mode": "C1_clean_cancel_then_seek",
+          "peak_anon_mib": 383.1,
+          "per_container": {
+            "bench-goby": {
+              "cpu_avg_cores": 0.295,
+              "cpu_s": 9.127,
+              "end_anon_mib": 60.9,
+              "peak_anon_mib": 60.9,
+              "read_mib": 14305.4,
+              "write_mib": 9.2
+            },
+            "bench-goby-pg": {
+              "cpu_avg_cores": 0.179,
+              "cpu_s": 5.56,
+              "end_anon_mib": 184,
+              "peak_anon_mib": 322.4,
+              "read_mib": 0,
+              "write_mib": 21.2
+            }
+          },
+          "pg_peak_active_conns": 2,
+          "pg_peak_total_conns": 26,
+          "pg_wait_events": {
+            "IO:WalSync": 1,
+            "LWLock:WALWrite": 1
+          },
+          "read_mib": 14305.4,
+          "seeks_ok": 1711,
+          "seeks_per_sec": 55.21,
+          "status_counts": {
+            "2xx": 1711
+          },
+          "total_cpu_s": 14.687,
+          "ttfb_p50_ms": 4.67,
+          "ttfb_p95_ms": 12.41,
+          "ttfb_p99_ms": 139.93,
+          "wall_s": 30.991,
+          "write_mib": 30.4
+        }
+      },
+      "phase_c2_overlap_seek": {
+        "32": {
+          "avg_cores": 0.319,
+          "concurrency": 32,
+          "cpu_ms_per_100_seeks": 1024.54,
+          "end_anon_mib": 337.8,
+          "first_2mib_p50_ms": 6.55,
+          "first_2mib_p95_ms": 18.37,
+          "first_2mib_p99_ms": 97.72,
+          "mode": "C2_overlapping_scrubbing",
+          "peak_anon_mib": 338.4,
+          "per_container": {
+            "bench-goby": {
+              "cpu_avg_cores": 0.19,
+              "cpu_s": 3.973,
+              "end_anon_mib": 57.2,
+              "peak_anon_mib": 60.9,
+              "read_mib": 4406.2,
+              "write_mib": 2.7
+            },
+            "bench-goby-pg": {
+              "cpu_avg_cores": 0.129,
+              "cpu_s": 2.708,
+              "end_anon_mib": 280.6,
+              "peak_anon_mib": 280.6,
+              "read_mib": 0,
+              "write_mib": 7.3
+            }
+          },
+          "pg_peak_active_conns": 0,
+          "pg_peak_total_conns": 26,
+          "read_mib": 4406.2,
+          "seeks_ok": 652,
+          "seeks_per_sec": 31.16,
+          "status_counts": {
+            "2xx": 652
+          },
+          "total_cpu_s": 6.68,
+          "ttfb_p50_ms": 4.62,
+          "ttfb_p95_ms": 16,
+          "ttfb_p99_ms": 95.25,
+          "wall_s": 20.924,
+          "write_mib": 10
+        },
+        "56": {
+          "avg_cores": 0.5,
+          "concurrency": 56,
+          "cpu_ms_per_100_seeks": 925.22,
+          "end_anon_mib": 213.7,
+          "first_2mib_p50_ms": 7.25,
+          "first_2mib_p95_ms": 19.38,
+          "first_2mib_p99_ms": 160.01,
+          "mode": "C2_overlapping_scrubbing",
+          "peak_anon_mib": 326.7,
+          "per_container": {
+            "bench-goby": {
+              "cpu_avg_cores": 0.322,
+              "cpu_s": 6.805,
+              "end_anon_mib": 63.6,
+              "peak_anon_mib": 63.6,
+              "read_mib": 7410.3,
+              "write_mib": 4.7
+            },
+            "bench-goby-pg": {
+              "cpu_avg_cores": 0.178,
+              "cpu_s": 3.762,
+              "end_anon_mib": 150.1,
+              "peak_anon_mib": 263.1,
+              "read_mib": 0,
+              "write_mib": 11.3
+            }
+          },
+          "pg_peak_active_conns": 1,
+          "pg_peak_total_conns": 26,
+          "pg_wait_events": {
+            "Client:ClientRead": 2
+          },
+          "read_mib": 7410.3,
+          "seeks_ok": 1142,
+          "seeks_per_sec": 54.07,
+          "status_counts": {
+            "2xx": 1142,
+            "429": 24
+          },
+          "total_cpu_s": 10.566,
+          "ttfb_p50_ms": 4.97,
+          "ttfb_p95_ms": 15.17,
+          "ttfb_p99_ms": 152.06,
+          "wall_s": 21.12,
+          "write_mib": 16.1
+        },
+        "64": {
+          "avg_cores": 0.535,
+          "concurrency": 64,
+          "cpu_ms_per_100_seeks": 931.05,
+          "end_anon_mib": 321.2,
+          "first_2mib_p50_ms": 7.09,
+          "first_2mib_p95_ms": 29.1,
+          "first_2mib_p99_ms": 204.28,
+          "mode": "C2_overlapping_scrubbing",
+          "peak_anon_mib": 321.2,
+          "per_container": {
+            "bench-goby": {
+              "cpu_avg_cores": 0.35,
+              "cpu_s": 7.38,
+              "end_anon_mib": 65.3,
+              "peak_anon_mib": 65.3,
+              "read_mib": 7837.3,
+              "write_mib": 6.8
+            },
+            "bench-goby-pg": {
+              "cpu_avg_cores": 0.186,
+              "cpu_s": 3.923,
+              "end_anon_mib": 255.9,
+              "peak_anon_mib": 255.9,
+              "read_mib": 0,
+              "write_mib": 11.6
+            }
+          },
+          "pg_peak_active_conns": 1,
+          "pg_peak_total_conns": 26,
+          "pg_wait_events": {
+            "IO:WalSync": 1
+          },
+          "read_mib": 7837.3,
+          "seeks_ok": 1214,
+          "seeks_per_sec": 57.51,
+          "status_counts": {
+            "2xx": 1214,
+            "429": 467
+          },
+          "total_cpu_s": 11.303,
+          "ttfb_p50_ms": 4.8,
+          "ttfb_p95_ms": 21.95,
+          "ttfb_p99_ms": 187.02,
+          "wall_s": 21.11,
+          "write_mib": 18.4
+        }
+      },
+      "phase_d_large_ingest_and_16_seek": {
+        "agg_mbps": 548.2,
+        "avg_cores": 0.48,
+        "concurrency": 16,
+        "cpu_ms_per_100_seeks": 3036.4,
+        "end_anon_mib": 263.6,
+        "first_2mib_p50_ms": 6.68,
+        "first_2mib_p95_ms": 14.62,
+        "first_2mib_p99_ms": 51,
+        "mode": "C1_clean_cancel_then_seek",
+        "movies_after": 305,
+        "peak_anon_mib": 360,
+        "per_container": {
+          "bench-goby": {
+            "cpu_avg_cores": 0.175,
+            "cpu_s": 5.406,
+            "end_anon_mib": 36.3,
+            "peak_anon_mib": 66.7,
+            "read_mib": 3769.3,
+            "write_mib": 2.7
+          },
+          "bench-goby-pg": {
+            "cpu_avg_cores": 0.306,
+            "cpu_s": 9.442,
+            "end_anon_mib": 227.3,
+            "peak_anon_mib": 319.4,
+            "read_mib": 0,
+            "write_mib": 15
+          }
+        },
+        "pg_peak_active_conns": 2,
+        "pg_peak_total_conns": 19,
+        "pg_wait_events": {
+          "IO:WalSync": 1
+        },
+        "read_mib": 3769.4,
+        "scan_fg_wall_s": 3.294,
+        "scan_full_wall_s": 5.004,
+        "seeks_ok": 489,
+        "seeks_per_sec": 15.82,
+        "status_counts": {
+          "2xx": 489
+        },
+        "total_cpu_s": 14.848,
+        "ttfb_p50_ms": 4.75,
+        "ttfb_p95_ms": 12.11,
+        "ttfb_p99_ms": 47.72,
+        "wall_s": 30.901,
+        "write_mib": 17.7
+      },
+      "system": "goby",
+      "timestamp": "2026-12-06T23:00:13+08:00",
+      "user_seeding_2000": {
+        "avg_cores": 3.686,
+        "end_anon_mib": 409.6,
+        "peak_anon_mib": 409.6,
+        "per_container": {
+          "bench-goby": {
+            "cpu_avg_cores": 3.356,
+            "cpu_s": 131.939,
+            "end_anon_mib": 41.3,
+            "peak_anon_mib": 41.3,
+            "read_mib": 0,
+            "write_mib": 11.4
+          },
+          "bench-goby-pg": {
+            "cpu_avg_cores": 0.33,
+            "cpu_s": 12.981,
+            "end_anon_mib": 368.3,
+            "peak_anon_mib": 368.3,
+            "read_mib": 0,
+            "write_mib": 29.5
+          }
+        },
+        "pg_peak_active_conns": 7,
+        "pg_peak_total_conns": 19,
+        "pg_wait_events": {
+          "Client:ClientRead": 1,
+          "IO:WalSync": 4,
+          "IO:WalWrite": 1,
+          "LWLock:WALWrite": 2
+        },
+        "read_mib": 0,
+        "seed_wall_s": 39.34,
+        "total_cpu_s": 144.92,
+        "wall_s": 39.312,
+        "write_mib": 40.9
+      }
+    },
+    "emby": {
+      "containers": [
+        "bench-emby"
+      ],
+      "idle_16_users": {
+        "bench-emby": 118.2,
+        "total_anon_mib": 118.2
+      },
+      "idle_2000_users": {
+        "bench-emby": 144.3,
+        "total_anon_mib": 144.3
+      },
+      "idle_final_25s": {
+        "bench-emby": 160.2,
+        "total_anon_mib": 160.2
+      },
+      "initial_movies": 254,
+      "phase_a1_16_users": {
+        "agg_mbps": 321,
+        "avg_cores": 0.086,
+        "end_anon_mib": 126.7,
+        "peak_anon_mib": 126.7,
+        "per_container": {
+          "bench-emby": {
+            "cpu_avg_cores": 0.086,
+            "cpu_s": 1.721,
+            "end_anon_mib": 126.7,
+            "peak_anon_mib": 126.7,
+            "read_mib": 1016,
+            "write_mib": 4.9
+          }
+        },
+        "playback_info_p50_ms": 1.32,
+        "playback_info_p95_ms": 19.54,
+        "read_mib": 1016,
+        "seek_2mib_p50_ms": 21.66,
+        "seek_2mib_p95_ms": 27.56,
+        "seek_ttfb_p50_ms": 3.28,
+        "seek_ttfb_p95_ms": 9.59,
+        "startup_ttfb_p50_ms": 35.33,
+        "startup_ttfb_p95_ms": 36.67,
+        "status_counts": {
+          "2xx": 96
+        },
+        "total_cpu_s": 1.721,
+        "wall_s": 20.096,
+        "write_mib": 4.9
+      },
+      "phase_a2_2000_users": {
+        "agg_mbps": 319.8,
+        "avg_cores": 1.035,
+        "end_anon_mib": 161.8,
+        "peak_anon_mib": 161.8,
+        "per_container": {
+          "bench-emby": {
+            "cpu_avg_cores": 1.035,
+            "cpu_s": 20.868,
+            "end_anon_mib": 161.8,
+            "peak_anon_mib": 161.8,
+            "read_mib": 1289.2,
+            "write_mib": 10.4
+          }
+        },
+        "playback_info_p50_ms": 1.03,
+        "playback_info_p95_ms": 2.45,
+        "read_mib": 1289.2,
+        "seek_2mib_p50_ms": 25.94,
+        "seek_2mib_p95_ms": 51.59,
+        "seek_ttfb_p50_ms": 4.44,
+        "seek_ttfb_p95_ms": 9.75,
+        "startup_ttfb_p50_ms": 14.52,
+        "startup_ttfb_p95_ms": 18.35,
+        "status_counts": {
+          "2xx": 96
+        },
+        "total_cpu_s": 20.868,
+        "wall_s": 20.157,
+        "write_mib": 10.4
+      },
+      "phase_b_concurrent_play": {
+        "16": {
+          "agg_mbps": 241.7,
+          "avg_cores": 0.06,
+          "concurrency": 16,
+          "cpu_ms_per_stream_sec": 3.72,
+          "end_anon_mib": 159.4,
+          "peak_anon_mib": 160.1,
+          "per_container": {
+            "bench-emby": {
+              "cpu_avg_cores": 0.06,
+              "cpu_s": 1.788,
+              "end_anon_mib": 159.4,
+              "peak_anon_mib": 160.1,
+              "read_mib": 930.9,
+              "write_mib": 8.4
+            }
+          },
+          "read_mib": 930.9,
+          "startup_ttfb_p50_ms": 3.56,
+          "startup_ttfb_p95_ms": 4.63,
+          "startup_ttfb_p99_ms": 4.7,
+          "status_counts": {
+            "2xx": 16
+          },
+          "total_cpu_s": 1.788,
+          "wall_s": 30.005,
+          "write_mib": 8.4
+        },
+        "32": {
+          "agg_mbps": 481.7,
+          "avg_cores": 0.069,
+          "concurrency": 32,
+          "cpu_ms_per_stream_sec": 2.15,
+          "end_anon_mib": 159.8,
+          "peak_anon_mib": 159.8,
+          "per_container": {
+            "bench-emby": {
+              "cpu_avg_cores": 0.069,
+              "cpu_s": 2.061,
+              "end_anon_mib": 159.8,
+              "peak_anon_mib": 159.8,
+              "read_mib": 447.5,
+              "write_mib": 9.8
+            }
+          },
+          "read_mib": 447.5,
+          "startup_ttfb_p50_ms": 9.06,
+          "startup_ttfb_p95_ms": 19.65,
+          "startup_ttfb_p99_ms": 20.39,
+          "status_counts": {
+            "2xx": 32
+          },
+          "total_cpu_s": 2.061,
+          "wall_s": 30.002,
+          "write_mib": 9.8
+        },
+        "56": {
+          "agg_mbps": 843.1,
+          "avg_cores": 0.129,
+          "concurrency": 56,
+          "cpu_ms_per_stream_sec": 2.31,
+          "end_anon_mib": 165.4,
+          "peak_anon_mib": 165.4,
+          "per_container": {
+            "bench-emby": {
+              "cpu_avg_cores": 0.129,
+              "cpu_s": 3.874,
+              "end_anon_mib": 165.4,
+              "peak_anon_mib": 165.4,
+              "read_mib": 1220.3,
+              "write_mib": 5.7
+            }
+          },
+          "read_mib": 1220.3,
+          "startup_ttfb_p50_ms": 13.21,
+          "startup_ttfb_p95_ms": 20.48,
+          "startup_ttfb_p99_ms": 24.33,
+          "status_counts": {
+            "2xx": 56
+          },
+          "total_cpu_s": 3.874,
+          "wall_s": 30.011,
+          "write_mib": 5.7
+        },
+        "64": {
+          "agg_mbps": 964.9,
+          "avg_cores": 0.124,
+          "concurrency": 64,
+          "cpu_ms_per_stream_sec": 1.94,
+          "end_anon_mib": 167.5,
+          "peak_anon_mib": 167.5,
+          "per_container": {
+            "bench-emby": {
+              "cpu_avg_cores": 0.124,
+              "cpu_s": 3.735,
+              "end_anon_mib": 167.5,
+              "peak_anon_mib": 167.5,
+              "read_mib": 462.7,
+              "write_mib": 2.2
+            }
+          },
+          "read_mib": 462.7,
+          "startup_ttfb_p50_ms": 20.8,
+          "startup_ttfb_p95_ms": 30.62,
+          "startup_ttfb_p99_ms": 33.71,
+          "status_counts": {
+            "2xx": 64
+          },
+          "total_cpu_s": 3.735,
+          "wall_s": 30.005,
+          "write_mib": 2.2
+        },
+        "80": {
+          "agg_mbps": 1204.7,
+          "avg_cores": 0.14,
+          "concurrency": 80,
+          "cpu_ms_per_stream_sec": 1.75,
+          "end_anon_mib": 169.1,
+          "peak_anon_mib": 169.1,
+          "per_container": {
+            "bench-emby": {
+              "cpu_avg_cores": 0.14,
+              "cpu_s": 4.197,
+              "end_anon_mib": 169.1,
+              "peak_anon_mib": 169.1,
+              "read_mib": 853.7,
+              "write_mib": 3.8
+            }
+          },
+          "read_mib": 853.7,
+          "startup_ttfb_p50_ms": 34.27,
+          "startup_ttfb_p95_ms": 45.83,
+          "startup_ttfb_p99_ms": 47.52,
+          "status_counts": {
+            "2xx": 80
+          },
+          "total_cpu_s": 4.197,
+          "wall_s": 30.004,
+          "write_mib": 3.8
+        }
+      },
+      "phase_c1_clean_seek": {
+        "16": {
+          "agg_mbps": 548.3,
+          "avg_cores": 0.251,
+          "concurrency": 16,
+          "cpu_ms_per_100_seeks": 1583.23,
+          "end_anon_mib": 166.3,
+          "first_2mib_p50_ms": 6.05,
+          "first_2mib_p95_ms": 10.22,
+          "first_2mib_p99_ms": 25.44,
+          "mode": "C1_clean_cancel_then_seek",
+          "peak_anon_mib": 172.3,
+          "per_container": {
+            "bench-emby": {
+              "cpu_avg_cores": 0.251,
+              "cpu_s": 7.742,
+              "end_anon_mib": 166.3,
+              "peak_anon_mib": 172.3,
+              "read_mib": 4300,
+              "write_mib": 6.9
+            }
+          },
+          "read_mib": 4300,
+          "seeks_ok": 489,
+          "seeks_per_sec": 15.83,
+          "status_counts": {
+            "2xx": 489
+          },
+          "total_cpu_s": 7.742,
+          "ttfb_p50_ms": 2.31,
+          "ttfb_p95_ms": 4.02,
+          "ttfb_p99_ms": 5.5,
+          "wall_s": 30.9,
+          "write_mib": 6.9
+        },
+        "32": {
+          "agg_mbps": 1093.7,
+          "avg_cores": 0.44,
+          "concurrency": 32,
+          "cpu_ms_per_100_seeks": 1398.66,
+          "end_anon_mib": 164.1,
+          "first_2mib_p50_ms": 5.71,
+          "first_2mib_p95_ms": 12.15,
+          "first_2mib_p99_ms": 56.66,
+          "mode": "C1_clean_cancel_then_seek",
+          "peak_anon_mib": 168.4,
+          "per_container": {
+            "bench-emby": {
+              "cpu_avg_cores": 0.44,
+              "cpu_s": 13.609,
+              "end_anon_mib": 164.1,
+              "peak_anon_mib": 168.4,
+              "read_mib": 6677.1,
+              "write_mib": 13.6
+            }
+          },
+          "read_mib": 6677.1,
+          "seeks_ok": 973,
+          "seeks_per_sec": 31.43,
+          "status_counts": {
+            "2xx": 973
+          },
+          "total_cpu_s": 13.609,
+          "ttfb_p50_ms": 2.13,
+          "ttfb_p95_ms": 5.98,
+          "ttfb_p99_ms": 19.75,
+          "wall_s": 30.962,
+          "write_mib": 13.6
+        },
+        "56": {
+          "agg_mbps": 1915,
+          "avg_cores": 0.704,
+          "concurrency": 56,
+          "cpu_ms_per_100_seeks": 1276.04,
+          "end_anon_mib": 168.1,
+          "first_2mib_p50_ms": 5.51,
+          "first_2mib_p95_ms": 12.58,
+          "first_2mib_p99_ms": 127.31,
+          "mode": "C1_clean_cancel_then_seek",
+          "peak_anon_mib": 168.3,
+          "per_container": {
+            "bench-emby": {
+              "cpu_avg_cores": 0.704,
+              "cpu_s": 21.833,
+              "end_anon_mib": 168.1,
+              "peak_anon_mib": 168.3,
+              "read_mib": 10221.3,
+              "write_mib": 21.8
+            }
+          },
+          "read_mib": 10221.3,
+          "seeks_ok": 1711,
+          "seeks_per_sec": 55.2,
+          "status_counts": {
+            "2xx": 1711
+          },
+          "total_cpu_s": 21.833,
+          "ttfb_p50_ms": 2.07,
+          "ttfb_p95_ms": 5.83,
+          "ttfb_p99_ms": 28.76,
+          "wall_s": 30.995,
+          "write_mib": 21.8
+        }
+      },
+      "phase_c2_overlap_seek": {
+        "32": {
+          "avg_cores": 0.392,
+          "concurrency": 32,
+          "cpu_ms_per_100_seeks": 1256.44,
+          "end_anon_mib": 170.3,
+          "first_2mib_p50_ms": 4.22,
+          "first_2mib_p95_ms": 12.6,
+          "first_2mib_p99_ms": 22.5,
+          "mode": "C2_overlapping_scrubbing",
+          "peak_anon_mib": 170.4,
+          "per_container": {
+            "bench-emby": {
+              "cpu_avg_cores": 0.392,
+              "cpu_s": 8.192,
+              "end_anon_mib": 170.3,
+              "peak_anon_mib": 170.4,
+              "read_mib": 2479.5,
+              "write_mib": 8
+            }
+          },
+          "read_mib": 2479.5,
+          "seeks_ok": 652,
+          "seeks_per_sec": 31.16,
+          "status_counts": {
+            "2xx": 652
+          },
+          "total_cpu_s": 8.192,
+          "ttfb_p50_ms": 2.18,
+          "ttfb_p95_ms": 7.03,
+          "ttfb_p99_ms": 10.22,
+          "wall_s": 20.922,
+          "write_mib": 8
+        },
+        "56": {
+          "avg_cores": 0.585,
+          "concurrency": 56,
+          "cpu_ms_per_100_seeks": 1071.08,
+          "end_anon_mib": 172.3,
+          "first_2mib_p50_ms": 3.19,
+          "first_2mib_p95_ms": 15.13,
+          "first_2mib_p99_ms": 38.46,
+          "mode": "C2_overlapping_scrubbing",
+          "peak_anon_mib": 176.3,
+          "per_container": {
+            "bench-emby": {
+              "cpu_avg_cores": 0.585,
+              "cpu_s": 12.296,
+              "end_anon_mib": 172.3,
+              "peak_anon_mib": 176.3,
+              "read_mib": 3080.5,
+              "write_mib": 9.5
+            }
+          },
+          "read_mib": 3080.5,
+          "seeks_ok": 1148,
+          "seeks_per_sec": 54.61,
+          "status_counts": {
+            "2xx": 1148
+          },
+          "total_cpu_s": 12.296,
+          "ttfb_p50_ms": 2.04,
+          "ttfb_p95_ms": 6.99,
+          "ttfb_p99_ms": 16.96,
+          "wall_s": 21.022,
+          "write_mib": 9.5
+        },
+        "64": {
+          "avg_cores": 0.635,
+          "concurrency": 64,
+          "cpu_ms_per_100_seeks": 1019.71,
+          "end_anon_mib": 169.2,
+          "first_2mib_p50_ms": 4.27,
+          "first_2mib_p95_ms": 29.78,
+          "first_2mib_p99_ms": 38.38,
+          "mode": "C2_overlapping_scrubbing",
+          "peak_anon_mib": 176.5,
+          "per_container": {
+            "bench-emby": {
+              "cpu_avg_cores": 0.635,
+              "cpu_s": 13.348,
+              "end_anon_mib": 169.2,
+              "peak_anon_mib": 176.5,
+              "read_mib": 4630.5,
+              "write_mib": 10.9
+            }
+          },
+          "read_mib": 4630.5,
+          "seeks_ok": 1309,
+          "seeks_per_sec": 62.26,
+          "status_counts": {
+            "2xx": 1309
+          },
+          "total_cpu_s": 13.348,
+          "ttfb_p50_ms": 1.91,
+          "ttfb_p95_ms": 8.89,
+          "ttfb_p99_ms": 17.86,
+          "wall_s": 21.025,
+          "write_mib": 10.9
+        }
+      },
+      "phase_d_large_ingest_and_16_seek": {
+        "agg_mbps": 549.4,
+        "avg_cores": 0.279,
+        "concurrency": 16,
+        "cpu_ms_per_100_seeks": 1765.85,
+        "emby_server_dur_s": 0.966,
+        "end_anon_mib": 160.6,
+        "first_2mib_p50_ms": 4.62,
+        "first_2mib_p95_ms": 8.76,
+        "first_2mib_p99_ms": 15.39,
+        "mode": "C1_clean_cancel_then_seek",
+        "movies_after": 305,
+        "peak_anon_mib": 200.5,
+        "per_container": {
+          "bench-emby": {
+            "cpu_avg_cores": 0.279,
+            "cpu_s": 8.635,
+            "end_anon_mib": 160.6,
+            "peak_anon_mib": 200.5,
+            "read_mib": 2148.7,
+            "write_mib": 26.7
+          }
+        },
+        "read_mib": 2148.7,
+        "scan_fg_wall_s": 0.979,
+        "scan_full_wall_s": 0.981,
+        "seeks_ok": 489,
+        "seeks_per_sec": 15.82,
+        "status_counts": {
+          "2xx": 489
+        },
+        "total_cpu_s": 8.635,
+        "ttfb_p50_ms": 2.25,
+        "ttfb_p95_ms": 4.73,
+        "ttfb_p99_ms": 8.11,
+        "wall_s": 30.902,
+        "write_mib": 26.7
+      },
+      "system": "emby",
+      "timestamp": "2026-12-06T23:09:57+08:00",
+      "user_seeding_2000": {
+        "avg_cores": 2.662,
+        "end_anon_mib": 135.1,
+        "peak_anon_mib": 135.1,
+        "per_container": {
+          "bench-emby": {
+            "cpu_avg_cores": 2.662,
+            "cpu_s": 4.695,
+            "end_anon_mib": 135.1,
+            "peak_anon_mib": 135.1,
+            "read_mib": 0,
+            "write_mib": 53.9
+          }
+        },
+        "read_mib": 0,
+        "seed_wall_s": 1.78,
+        "total_cpu_s": 4.695,
+        "wall_s": 1.763,
+        "write_mib": 53.9
+      }
+    }
+  }
+}
