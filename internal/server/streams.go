@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -125,7 +126,25 @@ func (s *Server) serveOriginalMediaWithLease(w http.ResponseWriter, r *http.Requ
 	// Linux ctime invalidates date validators when a writer restores mtime;
 	// ETags remain the precise validator because HTTP dates have second precision.
 	counted := &originalPrimaryResponseWriter{writer: writer}
-	if err := serveOriginalPrimaryContent(counted, r, "original."+source.Container, modified, source.MIMEType, source.Size, content); err != nil {
+	var sf *originalPrimarySendFile
+	if file != nil && r.Method == http.MethodGet && r.TLS == nil && r.ProtoMajor == 1 {
+		base := w
+		var logWriter *requestLogWriter
+		if lw, ok := base.(*requestLogWriter); ok {
+			logWriter = lw
+			base = lw.writer
+		}
+		if rf, ok := base.(io.ReaderFrom); ok {
+			sf = &originalPrimarySendFile{
+				file:      file,
+				rf:        rf,
+				idle:      writer,
+				counted:   counted,
+				logWriter: logWriter,
+			}
+		}
+	}
+	if err := serveOriginalPrimaryContentWithSendFile(counted, r, "original."+source.Container, modified, source.MIMEType, source.Size, content, sf); err != nil {
 		s.failOriginalMediaPolicy(work)
 		panic(http.ErrAbortHandler)
 	}

@@ -83,6 +83,27 @@ func (w *requestLogWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 
 func (w *requestLogWriter) markAborted() { w.aborted = true }
 
+// recordExternalWrite keeps request byte/error accounting accurate when the
+// direct-play sendfile path writes directly through the underlying ReaderFrom.
+func (w *requestLogWriter) recordExternalWrite(status int, written int64, err error) {
+	if w == nil {
+		return
+	}
+	if w.status == 0 && !w.hijacked && status != 0 {
+		w.status = status
+	}
+	if written > 0 {
+		if written > math.MaxInt64-w.bytes {
+			w.bytes = math.MaxInt64
+		} else {
+			w.bytes += written
+		}
+	}
+	if err != nil {
+		w.failed = true
+	}
+}
+
 // beginRequestLogging is called after middleware creates its request context,
 // but before any early response or recovery defer. The returned completion
 // function must itself be deferred so escaped panic values are rethrown intact.

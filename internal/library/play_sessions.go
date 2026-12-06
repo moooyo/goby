@@ -36,6 +36,7 @@ type PlaySession struct {
 	ApplicationClientID                                               string
 	IsDynamic                                                         bool
 	CoalescedUserData                                                 bool `json:"-"`
+	SessionTouchDue                                                   bool `json:"-"`
 	counted                                                           bool
 	live                                                              bool
 	clientCorrelated                                                  bool

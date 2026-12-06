@@ -1,5 +1,5 @@
 {
-  "version": 94,
+  "version": 95,
   "postgresql_major": 17,
   "migrations": [
     {
@@ -471,6 +471,11 @@
       "version": 94,
       "name": "0094_search_hints_ngram_indexes.sql",
       "sha256": "f7e3f7578427363d611ef774eb943e3073ac7fd49fbc7b67c655ae23ad8b305f"
+    },
+    {
+      "version": 95,
+      "name": "0095_runtime_invalidation_epochs.sql",
+      "sha256": "54f4a2f5203665d84b5176a5e2a3fa69f8e40b552b7dc1f8ac1035f006637d67"
     }
   ],
   "catalog": {
@@ -2149,6 +2154,20 @@
         ]
       },
       {
+        "Name": "runtime_invalidation_epochs",
+        "Columns": [
+          "id",
+          "auth_epoch",
+          "catalog_epoch"
+        ],
+        "PrimaryKey": [
+          "id"
+        ],
+        "SortKey": [
+          "id"
+        ]
+      },
+      {
         "Name": "scan_jobs",
         "Columns": [
           "id",
@@ -2857,6 +2876,34 @@
         ]
       },
       {
+        "Name": "runtime_invalidation_epochs_auth_epoch_seq",
+        "Table": "runtime_invalidation_epochs",
+        "Column": "auth_epoch",
+        "MinValue": 1,
+        "MaxValue": 9223372036854775807,
+        "Increment": 1,
+        "Consumers": [
+          {
+            "Table": "runtime_invalidation_epochs",
+            "Column": "auth_epoch"
+          }
+        ]
+      },
+      {
+        "Name": "runtime_invalidation_epochs_catalog_epoch_seq",
+        "Table": "runtime_invalidation_epochs",
+        "Column": "catalog_epoch",
+        "MinValue": 1,
+        "MaxValue": 9223372036854775807,
+        "Increment": 1,
+        "Consumers": [
+          {
+            "Table": "runtime_invalidation_epochs",
+            "Column": "catalog_epoch"
+          }
+        ]
+      },
+      {
         "Name": "theme_owner_ids_id_seq",
         "Table": "theme_owner_ids",
         "Column": "id",
@@ -2871,7 +2918,7 @@
         ]
       }
     ],
-    "SHA256": "9b64518405d29bdbad6a6438567a779e44fdf3ff74285b25c7f9d8a935878ef0",
+    "SHA256": "e3d2923f98a4e1cb9e5e17ade13432f3ff5a15749bc3d3ab268635830b0388ea",
     "Constraints": [
       {
         "Table": "admin_notification_deliveries",
@@ -21548,6 +21595,166 @@
     },
     {
       "kind": "column",
+      "name": "runtime_invalidation_epochs.00001",
+      "value": {
+        "collation": null,
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "id",
+        "not_null": true,
+        "storage": "p",
+        "type": "smallint"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "runtime_invalidation_epochs.00002",
+      "value": {
+        "collation": null,
+        "compression": "",
+        "default": "nextval('runtime_invalidation_epochs_auth_epoch_seq'::regclass)",
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "auth_epoch",
+        "not_null": true,
+        "storage": "p",
+        "type": "bigint"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "runtime_invalidation_epochs.00003",
+      "value": {
+        "collation": null,
+        "compression": "",
+        "default": "nextval('runtime_invalidation_epochs_catalog_epoch_seq'::regclass)",
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "catalog_epoch",
+        "not_null": true,
+        "storage": "p",
+        "type": "bigint"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "runtime_invalidation_epochs_auth_epoch_seq.00001",
+      "value": {
+        "collation": null,
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "last_value",
+        "not_null": true,
+        "storage": "p",
+        "type": "bigint"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "runtime_invalidation_epochs_auth_epoch_seq.00002",
+      "value": {
+        "collation": null,
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "log_cnt",
+        "not_null": true,
+        "storage": "p",
+        "type": "bigint"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "runtime_invalidation_epochs_auth_epoch_seq.00003",
+      "value": {
+        "collation": null,
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "is_called",
+        "not_null": true,
+        "storage": "p",
+        "type": "boolean"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "runtime_invalidation_epochs_catalog_epoch_seq.00001",
+      "value": {
+        "collation": null,
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "last_value",
+        "not_null": true,
+        "storage": "p",
+        "type": "bigint"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "runtime_invalidation_epochs_catalog_epoch_seq.00002",
+      "value": {
+        "collation": null,
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "log_cnt",
+        "not_null": true,
+        "storage": "p",
+        "type": "bigint"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "runtime_invalidation_epochs_catalog_epoch_seq.00003",
+      "value": {
+        "collation": null,
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "is_called",
+        "not_null": true,
+        "storage": "p",
+        "type": "boolean"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "runtime_invalidation_epochs_pkey.00001",
+      "value": {
+        "collation": null,
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "id",
+        "not_null": false,
+        "storage": "p",
+        "type": "smallint"
+      }
+    },
+    {
+      "kind": "column",
       "name": "scan_jobs.00001",
       "value": {
         "collation": "\"default\"",
@@ -35904,6 +36111,30 @@
     },
     {
       "kind": "constraint",
+      "name": "runtime_invalidation_epochs.runtime_invalidation_epochs_id_check",
+      "value": {
+        "deferrable": false,
+        "deferred": false,
+        "definition": "CHECK (id = 1)",
+        "no_inherit": false,
+        "type": "c",
+        "validated": true
+      }
+    },
+    {
+      "kind": "constraint",
+      "name": "runtime_invalidation_epochs.runtime_invalidation_epochs_pkey",
+      "value": {
+        "deferrable": false,
+        "deferred": false,
+        "definition": "PRIMARY KEY (id)",
+        "no_inherit": true,
+        "type": "p",
+        "validated": true
+      }
+    },
+    {
+      "kind": "constraint",
       "name": "scan_jobs.scan_jobs_library_id_fkey",
       "value": {
         "deferrable": false,
@@ -38957,6 +39188,72 @@
         "rows": 0,
         "security_definer": false,
         "source": "\nDECLARE analysis boolean;\nBEGIN\n SELECT task_key IN ('media.intro_analysis','media.preview_generation','media.credits_analysis') INTO STRICT analysis FROM task_runs WHERE id=NEW.run_id;\n IF analysis \u003c\u003e (NEW.analysis_scope_key\u003c\u003e'') THEN RAISE EXCEPTION 'task analysis scope key mismatch'; END IF;\n RETURN NEW;\nEND ",
+        "strict": false,
+        "support": null,
+        "volatility": "v"
+      }
+    },
+    {
+      "kind": "function",
+      "name": "goby_bump_auth_epoch()",
+      "value": {
+        "arguments": "",
+        "binary": null,
+        "config": null,
+        "cost": 100,
+        "kind": "f",
+        "language": "plpgsql",
+        "leakproof": false,
+        "parallel": "u",
+        "return_type": "trigger",
+        "returns_set": false,
+        "rows": 0,
+        "security_definer": false,
+        "source": "\nBEGIN\n    PERFORM pg_catalog.nextval(pg_catalog.quote_ident(TG_TABLE_SCHEMA) || '.runtime_invalidation_epochs_auth_epoch_seq');\n    RETURN NULL;\nEND\n",
+        "strict": false,
+        "support": null,
+        "volatility": "v"
+      }
+    },
+    {
+      "kind": "function",
+      "name": "goby_bump_auth_epoch_on_play_expiry_shrink()",
+      "value": {
+        "arguments": "",
+        "binary": null,
+        "config": null,
+        "cost": 100,
+        "kind": "f",
+        "language": "plpgsql",
+        "leakproof": false,
+        "parallel": "u",
+        "return_type": "trigger",
+        "returns_set": false,
+        "rows": 0,
+        "security_definer": false,
+        "source": "\nBEGIN\n    IF NEW.expires_at IS DISTINCT FROM OLD.expires_at AND (NEW.expires_at IS NULL OR OLD.expires_at IS NULL OR NEW.expires_at \u003c OLD.expires_at) THEN\n        PERFORM pg_catalog.nextval(pg_catalog.quote_ident(TG_TABLE_SCHEMA) || '.runtime_invalidation_epochs_auth_epoch_seq');\n    END IF;\n    RETURN NULL;\nEND\n",
+        "strict": false,
+        "support": null,
+        "volatility": "v"
+      }
+    },
+    {
+      "kind": "function",
+      "name": "goby_bump_catalog_epoch()",
+      "value": {
+        "arguments": "",
+        "binary": null,
+        "config": null,
+        "cost": 100,
+        "kind": "f",
+        "language": "plpgsql",
+        "leakproof": false,
+        "parallel": "u",
+        "return_type": "trigger",
+        "returns_set": false,
+        "rows": 0,
+        "security_definer": false,
+        "source": "\nBEGIN\n    PERFORM pg_catalog.nextval(pg_catalog.quote_ident(TG_TABLE_SCHEMA) || '.runtime_invalidation_epochs_catalog_epoch_seq');\n    RETURN NULL;\nEND\n",
         "strict": false,
         "support": null,
         "volatility": "v"
@@ -44737,6 +45034,34 @@
     },
     {
       "kind": "index",
+      "name": "runtime_invalidation_epochs_pkey",
+      "value": {
+        "collations": [
+          null
+        ],
+        "columns": [
+          "id"
+        ],
+        "exclusion": false,
+        "immediate": true,
+        "key_count": 1,
+        "live": true,
+        "method": "btree",
+        "nulls_not_distinct": false,
+        "operator_classes": [
+          "pg_catalog.int2_ops"
+        ],
+        "options": "0",
+        "predicate": null,
+        "primary": true,
+        "ready": true,
+        "table": "runtime_invalidation_epochs",
+        "unique": true,
+        "valid": true
+      }
+    },
+    {
+      "kind": "index",
       "name": "scan_jobs_created_idx",
       "value": {
         "collations": [
@@ -50140,6 +50465,58 @@
     },
     {
       "kind": "relation",
+      "name": "runtime_invalidation_epochs",
+      "value": {
+        "force_row_security": false,
+        "kind": "r",
+        "options": null,
+        "partition": false,
+        "persistence": "p",
+        "replica_identity": "d",
+        "row_security": false
+      }
+    },
+    {
+      "kind": "relation",
+      "name": "runtime_invalidation_epochs_auth_epoch_seq",
+      "value": {
+        "force_row_security": false,
+        "kind": "S",
+        "options": null,
+        "partition": false,
+        "persistence": "p",
+        "replica_identity": "n",
+        "row_security": false
+      }
+    },
+    {
+      "kind": "relation",
+      "name": "runtime_invalidation_epochs_catalog_epoch_seq",
+      "value": {
+        "force_row_security": false,
+        "kind": "S",
+        "options": null,
+        "partition": false,
+        "persistence": "p",
+        "replica_identity": "n",
+        "row_security": false
+      }
+    },
+    {
+      "kind": "relation",
+      "name": "runtime_invalidation_epochs_pkey",
+      "value": {
+        "force_row_security": false,
+        "kind": "i",
+        "options": null,
+        "partition": false,
+        "persistence": "p",
+        "replica_identity": "n",
+        "row_security": false
+      }
+    },
+    {
+      "kind": "relation",
       "name": "scan_jobs",
       "value": {
         "force_row_security": false,
@@ -51499,6 +51876,34 @@
     },
     {
       "kind": "sequence",
+      "name": "runtime_invalidation_epochs_auth_epoch_seq",
+      "value": {
+        "cache": 1,
+        "cycle": false,
+        "increment": 1,
+        "max": 9223372036854775807,
+        "min": 1,
+        "owned_by": "runtime_invalidation_epochs.auth_epoch",
+        "start": 1,
+        "type": "bigint"
+      }
+    },
+    {
+      "kind": "sequence",
+      "name": "runtime_invalidation_epochs_catalog_epoch_seq",
+      "value": {
+        "cache": 1,
+        "cycle": false,
+        "increment": 1,
+        "max": 9223372036854775807,
+        "min": 1,
+        "owned_by": "runtime_invalidation_epochs.catalog_epoch",
+        "start": 1,
+        "type": "bigint"
+      }
+    },
+    {
+      "kind": "sequence",
       "name": "theme_owner_ids_id_seq",
       "value": {
         "cache": 1,
@@ -51583,6 +51988,90 @@
     },
     {
       "kind": "trigger",
+      "name": "client_playback_references.client_playback_references_bump_auth_epoch",
+      "value": {
+        "arguments": "",
+        "columns": "",
+        "enabled": "O",
+        "function": "goby_bump_auth_epoch()",
+        "new_table": null,
+        "old_table": null,
+        "type": 60,
+        "when": null
+      }
+    },
+    {
+      "kind": "trigger",
+      "name": "devices.devices_change_bump_auth_epoch",
+      "value": {
+        "arguments": "",
+        "columns": "",
+        "enabled": "O",
+        "function": "goby_bump_auth_epoch()",
+        "new_table": null,
+        "old_table": null,
+        "type": 44,
+        "when": null
+      }
+    },
+    {
+      "kind": "trigger",
+      "name": "devices.devices_update_bump_auth_epoch",
+      "value": {
+        "arguments": "",
+        "columns": "4 12",
+        "enabled": "O",
+        "function": "goby_bump_auth_epoch()",
+        "new_table": null,
+        "old_table": null,
+        "type": 16,
+        "when": null
+      }
+    },
+    {
+      "kind": "trigger",
+      "name": "extra_reserved_paths.extra_reserved_paths_bump_catalog_epoch",
+      "value": {
+        "arguments": "",
+        "columns": "",
+        "enabled": "O",
+        "function": "goby_bump_catalog_epoch()",
+        "new_table": null,
+        "old_table": null,
+        "type": 60,
+        "when": null
+      }
+    },
+    {
+      "kind": "trigger",
+      "name": "item_extra_resources.item_extra_resources_bump_catalog_epoch",
+      "value": {
+        "arguments": "",
+        "columns": "",
+        "enabled": "O",
+        "function": "goby_bump_catalog_epoch()",
+        "new_table": null,
+        "old_table": null,
+        "type": 60,
+        "when": null
+      }
+    },
+    {
+      "kind": "trigger",
+      "name": "item_theme_resources.item_theme_resources_bump_catalog_epoch",
+      "value": {
+        "arguments": "",
+        "columns": "",
+        "enabled": "O",
+        "function": "goby_bump_catalog_epoch()",
+        "new_table": null,
+        "old_table": null,
+        "type": 60,
+        "when": null
+      }
+    },
+    {
+      "kind": "trigger",
       "name": "items.items_assign_theme_owner_id",
       "value": {
         "arguments": "",
@@ -51592,6 +52081,20 @@
         "new_table": null,
         "old_table": null,
         "type": 5,
+        "when": null
+      }
+    },
+    {
+      "kind": "trigger",
+      "name": "items.items_bump_catalog_epoch",
+      "value": {
+        "arguments": "",
+        "columns": "",
+        "enabled": "O",
+        "function": "goby_bump_catalog_epoch()",
+        "new_table": null,
+        "old_table": null,
+        "type": 60,
         "when": null
       }
     },
@@ -51653,6 +52156,20 @@
     },
     {
       "kind": "trigger",
+      "name": "library_roots.library_roots_bump_catalog_epoch",
+      "value": {
+        "arguments": "",
+        "columns": "",
+        "enabled": "O",
+        "function": "goby_bump_catalog_epoch()",
+        "new_table": null,
+        "old_table": null,
+        "type": 60,
+        "when": null
+      }
+    },
+    {
+      "kind": "trigger",
       "name": "library_roots.library_roots_edit_revision",
       "value": {
         "arguments": "",
@@ -51709,6 +52226,20 @@
     },
     {
       "kind": "trigger",
+      "name": "media_operations.media_operations_bump_catalog_epoch",
+      "value": {
+        "arguments": "",
+        "columns": "",
+        "enabled": "O",
+        "function": "goby_bump_catalog_epoch()",
+        "new_table": null,
+        "old_table": null,
+        "type": 60,
+        "when": null
+      }
+    },
+    {
+      "kind": "trigger",
       "name": "media_operations.media_operations_immutable_request",
       "value": {
         "arguments": "",
@@ -51732,6 +52263,48 @@
         "new_table": null,
         "old_table": null,
         "type": 23,
+        "when": null
+      }
+    },
+    {
+      "kind": "trigger",
+      "name": "play_sessions.play_sessions_delete_bump_auth_epoch",
+      "value": {
+        "arguments": "",
+        "columns": "",
+        "enabled": "O",
+        "function": "goby_bump_auth_epoch()",
+        "new_table": null,
+        "old_table": null,
+        "type": 40,
+        "when": null
+      }
+    },
+    {
+      "kind": "trigger",
+      "name": "play_sessions.play_sessions_expiry_shrink_bump_auth_epoch",
+      "value": {
+        "arguments": "",
+        "columns": "13",
+        "enabled": "O",
+        "function": "goby_bump_auth_epoch_on_play_expiry_shrink()",
+        "new_table": null,
+        "old_table": null,
+        "type": 17,
+        "when": null
+      }
+    },
+    {
+      "kind": "trigger",
+      "name": "play_sessions.play_sessions_update_bump_auth_epoch",
+      "value": {
+        "arguments": "",
+        "columns": "7 5 6 2 3 4 18 19",
+        "enabled": "O",
+        "function": "goby_bump_auth_epoch()",
+        "new_table": null,
+        "old_table": null,
+        "type": 16,
         "when": null
       }
     },
@@ -51765,6 +52338,34 @@
     },
     {
       "kind": "trigger",
+      "name": "sessions.sessions_change_bump_auth_epoch",
+      "value": {
+        "arguments": "",
+        "columns": "",
+        "enabled": "O",
+        "function": "goby_bump_auth_epoch()",
+        "new_table": null,
+        "old_table": null,
+        "type": 44,
+        "when": null
+      }
+    },
+    {
+      "kind": "trigger",
+      "name": "sessions.sessions_update_bump_auth_epoch",
+      "value": {
+        "arguments": "",
+        "columns": "12 10 2 6 7 14 4 15 3",
+        "enabled": "O",
+        "function": "goby_bump_auth_epoch()",
+        "new_table": null,
+        "old_table": null,
+        "type": 16,
+        "when": null
+      }
+    },
+    {
+      "kind": "trigger",
       "name": "task_run_children.task_children_analysis_scope_key",
       "value": {
         "arguments": "",
@@ -51774,6 +52375,34 @@
         "new_table": null,
         "old_table": null,
         "type": 23,
+        "when": null
+      }
+    },
+    {
+      "kind": "trigger",
+      "name": "theme_reserved_paths.theme_reserved_paths_bump_catalog_epoch",
+      "value": {
+        "arguments": "",
+        "columns": "",
+        "enabled": "O",
+        "function": "goby_bump_catalog_epoch()",
+        "new_table": null,
+        "old_table": null,
+        "type": 60,
+        "when": null
+      }
+    },
+    {
+      "kind": "trigger",
+      "name": "users.users_bump_auth_epoch",
+      "value": {
+        "arguments": "",
+        "columns": "",
+        "enabled": "O",
+        "function": "goby_bump_auth_epoch()",
+        "new_table": null,
+        "old_table": null,
+        "type": 60,
         "when": null
       }
     },
