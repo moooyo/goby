@@ -36,11 +36,13 @@ type originalStreamRuntime struct {
 }
 
 type preRegisteredOriginalLease struct {
-	lifetime   context.Context
-	recheck    <-chan struct{}
-	leave      func()
-	bindSource func(itemID, sourceID string)
-	authEpoch  uint64
+	lifetime            context.Context
+	recheck             <-chan struct{}
+	leave               func()
+	bindSource          func(itemID, sourceID string)
+	authEpoch           uint64
+	playSessionID       string
+	playSessionResolved bool
 }
 
 func (runtime *originalStreamRuntime) currentAuthEpoch() uint64 {
@@ -394,7 +396,20 @@ func (s *Server) guardOriginalMediaWithLease(w http.ResponseWriter, r *http.Requ
 	tightenExpiry(fresh)
 	var scope transcode.Scope
 	if err == nil {
-		scope, err = s.originalMediaPolicyScope(check, r, fresh, source)
+		if fastVerified && pre.playSessionResolved && r.Method != http.MethodHead {
+			scope = transcode.Scope{
+				ApplicationKey:      fresh.IsApplicationKey(),
+				ApplicationClientID: fresh.ClientSessionID,
+				UserID:              fresh.User.ID,
+				AuthSessionID:       fresh.SessionID,
+				DeviceID:            fresh.Client.DeviceID,
+				PlaySessionID:       pre.playSessionID,
+				ItemID:              source.Item.ID,
+				SourceID:            source.SourceID,
+			}
+		} else {
+			scope, err = s.originalMediaPolicyScope(check, r, fresh, source)
+		}
 	}
 	stopCheck()
 	if err != nil {

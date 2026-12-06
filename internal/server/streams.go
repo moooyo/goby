@@ -20,13 +20,15 @@ import (
 // A filename here is a delivery alias, never a filesystem lookup argument.
 func (s *Server) registerStreamRoutes(mux *http.ServeMux) {
 	for _, resource := range []string{"Videos", "Audio"} {
-		handler := s.videoStream
-		if resource == "Audio" {
-			handler = s.audioStream
+		handler := s.requireEmby(s.videoStream)
+		if resource == "Videos" {
+			handler = s.directVideoStreamWithFastPath(handler)
+		} else {
+			handler = s.requireEmby(s.audioStream)
 		}
 		for _, base := range []string{"/emby/" + resource, "/emby/" + strings.ToLower(resource), "/" + resource, "/" + strings.ToLower(resource)} {
-			mux.HandleFunc("GET "+base+"/{Id}/stream", s.requireEmby(handler))
-			mux.HandleFunc("GET "+base+"/{Id}/{StreamFileName}", s.requireEmby(handler))
+			mux.HandleFunc("GET "+base+"/{Id}/stream", handler)
+			mux.HandleFunc("GET "+base+"/{Id}/{StreamFileName}", handler)
 		}
 	}
 }
@@ -68,7 +70,13 @@ func (s *Server) serveOriginalMediaWithLease(w http.ResponseWriter, r *http.Requ
 			panic(http.ErrAbortHandler)
 		}
 	}()
-	r = r.WithContext(content.Context())
+	ctx := content.Context()
+	if ctx.Value(principalKey) == nil {
+		if principal := r.Context().Value(principalKey); principal != nil {
+			ctx = context.WithValue(ctx, principalKey, principal)
+		}
+	}
+	r = r.WithContext(ctx)
 	work, finish, err := s.guardOriginalMediaWithLease(w, r, file, source, pre)
 	if err != nil {
 		if errors.Is(err, identity.ErrUnauthorized) {
