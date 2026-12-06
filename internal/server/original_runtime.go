@@ -33,6 +33,8 @@ type originalStreamRuntime struct {
 	completedHead      int
 	completedCount     int
 	authEpoch          atomic.Uint64
+	touchInFlight      map[string]struct{}
+	touchSlots         chan struct{}
 }
 
 type preRegisteredOriginalLease struct {
@@ -75,8 +77,58 @@ type originalStreamOwner struct {
 func newOriginalStreamRuntime() *originalStreamRuntime {
 	ctx, cancel := context.WithCancel(context.Background())
 	instanceID, resourceErr := newOriginalResourceInstanceID()
-	return &originalStreamRuntime{ctx: ctx, cancel: cancel, owners: make(map[originalStreamOwner]int),
-		instanceID: instanceID, resourceErr: resourceErr}
+	return &originalStreamRuntime{
+		ctx:           ctx,
+		cancel:        cancel,
+		owners:        make(map[originalStreamOwner]int),
+		instanceID:    instanceID,
+		resourceErr:   resourceErr,
+		touchInFlight: make(map[string]struct{}),
+		touchSlots:    make(chan struct{}, 4),
+	}
+}
+
+// enqueueSessionTouch records due Emby presence timestamps asynchronously off
+// the Direct Play first-byte critical path. Concurrency is bounded and
+// deduplicated per session ID, and shutdown joins any active touch via requests.
+func (runtime *originalStreamRuntime) enqueueSessionTouch(users *identity.Store, principal identity.Principal, peer string) {
+	if runtime == nil || users == nil || principal.IsApplicationKey() || principal.SessionID == "" {
+		return
+	}
+	runtime.mu.Lock()
+	if runtime.closing || runtime.touchSlots == nil {
+		runtime.mu.Unlock()
+		return
+	}
+	if _, active := runtime.touchInFlight[principal.SessionID]; active {
+		runtime.mu.Unlock()
+		return
+	}
+	select {
+	case runtime.touchSlots <- struct{}{}:
+	default:
+		runtime.mu.Unlock()
+		return
+	}
+	if runtime.touchInFlight == nil {
+		runtime.touchInFlight = make(map[string]struct{})
+	}
+	runtime.touchInFlight[principal.SessionID] = struct{}{}
+	runtime.requests.Add(1)
+	runtime.mu.Unlock()
+
+	go func() {
+		defer func() {
+			<-runtime.touchSlots
+			runtime.mu.Lock()
+			delete(runtime.touchInFlight, principal.SessionID)
+			runtime.mu.Unlock()
+			runtime.requests.Done()
+		}()
+		touchCtx, cancel := context.WithTimeout(runtime.ctx, 3*time.Second)
+		defer cancel()
+		_ = users.TouchClientSessionFromAddress(touchCtx, principal, peer)
+	}()
 }
 
 func (runtime *originalStreamRuntime) hasActiveStreams() bool {

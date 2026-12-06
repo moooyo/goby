@@ -157,6 +157,9 @@ func (s *Server) directVideoStreamWithFastPath(standard http.HandlerFunc) http.H
 		if preLease != nil {
 			preLease.bindSource(source.Item.ID, source.SourceID)
 		}
+		if tokenRes.TouchDue && s.identity != nil {
+			s.originals.enqueueSessionTouch(s.identity, tokenRes.Principal, peer)
+		}
 		ctx := context.WithValue(r.Context(), principalKey, tokenRes.Principal)
 		ctx = context.WithValue(ctx, embyAuthEpochKey{}, authEpoch)
 		s.serveOriginalMediaWithLease(w, r.WithContext(ctx), file, source, content, preLease)

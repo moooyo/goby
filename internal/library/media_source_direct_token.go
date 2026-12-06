@@ -23,6 +23,7 @@ type DirectOriginalStreamTokenResult struct {
 	Principal           identity.Principal
 	PlaySessionID       string
 	PlaySessionResolved bool
+	TouchDue            bool
 }
 
 var readDirectOriginalMediaByTokenSQL = `WITH auth AS MATERIALIZED (
@@ -33,8 +34,6 @@ var readDirectOriginalMediaByTokenSQL = `WITH auth AS MATERIALIZED (
 		AND s.kind = 'emby'
 		AND s.revoked_at IS NULL
 		AND s.expires_at > clock_timestamp()
-		AND s.last_seen_at IS NOT NULL
-		AND s.last_seen_at > clock_timestamp() - interval '14 seconds'
 		AND (NOT s.local_auth OR $2::boolean)
 )
 SELECT
@@ -44,6 +43,7 @@ SELECT
 	a.id, a.client_name, a.device_id,
 	COALESCE(d.custom_name, a.device_name), a.client_version,
 	a.expires_at, a.last_seen_at,
+	(a.last_seen_at IS NULL OR a.last_seen_at <= clock_timestamp() - interval '15 seconds') AS touch_due,
 	m.id, m.library_id, m.type, m.path, m.media,
 	m.relative_path, m.file_identity, m.file_size, m.modified_at,
 	m.root_id, m.root_library_id, m.root_path, m.root_allowed_path, m.root_relative_path, m.binding_revision,
@@ -140,6 +140,7 @@ func (s *Store) OpenDirectOriginalMediaByToken(
 			hasExtraOrTheme     *bool
 			matchedPlayID       *string
 			hasClientPlayRef    bool
+			touchDue            bool
 			observedAt          time.Time
 		)
 		var row pgx.Row
@@ -156,7 +157,7 @@ func (s *Store) OpenDirectOriginalMediaByToken(
 			&principal.User.HasLocalPassword, &principal.User.HasProfilePin,
 			&principal.SessionID, &principal.Client.Name, &principal.Client.DeviceID,
 			&principal.Client.Device, &principal.Client.Version,
-			&expiresAt, &principal.LastSeenAt,
+			&expiresAt, &principal.LastSeenAt, &touchDue,
 			&foundItemID, &itemLibraryID, &itemType, &itemPath, &encodedMedia,
 			&relativePath, &fileIdentity, &fileSize, &modified,
 			&rootID, &rootLibraryID, &rootPath, &rootAllowedPath, &rootRelativePath, &rootBindingRevision,
@@ -257,6 +258,7 @@ func (s *Store) OpenDirectOriginalMediaByToken(
 		res := DirectOriginalStreamTokenResult{
 			Principal:           principal,
 			PlaySessionResolved: true,
+			TouchDue:            touchDue,
 		}
 		if matchedPlayID != nil {
 			res.PlaySessionID = *matchedPlayID
