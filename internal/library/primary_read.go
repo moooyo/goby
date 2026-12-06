@@ -43,7 +43,7 @@ func (r *originalMediaReadDomainRegistry) acquire(domain string) (*originalMedia
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if len(r.claims) >= 64 {
+	if len(r.claims) >= originalMediaRetainedOwnersLimit {
 		return nil, ErrBusy
 	}
 	for claim := range r.claims {
@@ -81,7 +81,7 @@ func (r *originalMediaReadDomainRegistry) acquireShared(domain string) (*origina
 		backing.refs++
 		return &originalMediaReadDomainClaim{registry: r, domain: domain, backing: backing}, nil
 	}
-	if len(r.claims) >= 64 {
+	if len(r.claims) >= originalMediaRetainedOwnersLimit {
 		return nil, ErrBusy
 	}
 	claim := &originalMediaReadDomainClaim{registry: r, domain: domain, refs: 1}
@@ -133,6 +133,7 @@ func (s *originalMediaReadSource) Close() error {
 }
 
 const (
+	originalMediaRetainedOwnersLimit       = 256
 	originalMediaReadOwnersLimit           = 64
 	originalMediaReadBackgroundOwnersLimit = 8
 	originalMediaReadRootOwnersLimit       = 56
@@ -143,6 +144,9 @@ const (
 	// OriginalMediaReadRootOwnersLimit exports the per-root primary I/O lane
 	// capacity so integration tests can saturate the lane without duplicating it.
 	OriginalMediaReadRootOwnersLimit = originalMediaReadRootOwnersLimit
+	// OriginalMediaRetainedOwnersLimit exports the process-wide retained
+	// original reader capacity shared across HTTP Direct Play and downloads.
+	OriginalMediaRetainedOwnersLimit = originalMediaRetainedOwnersLimit
 )
 
 func newOriginalMediaReadRuntime() (*primaryio.Governor, *primaryio.OwnerRuntime) {
@@ -150,12 +154,12 @@ func newOriginalMediaReadRuntime() (*primaryio.Governor, *primaryio.OwnerRuntime
 		Owners: originalMediaReadOwnersLimit, BackgroundOwners: originalMediaReadBackgroundOwnersLimit,
 		RootOwners: originalMediaReadRootOwnersLimit, RootBackgroundOwners: originalMediaReadRootBackgroundLimit,
 		DomainOwners: originalMediaReadDomainOwnersLimit, DomainBackgroundOwners: originalMediaReadDomainBackgroundLimit,
-		Queued: 192, RootQueued: 96, DomainQueued: 96,
+		Queued: 512, RootQueued: 256, DomainQueued: 256,
 	})
 	if err != nil {
 		panic("invalid original media read governor defaults")
 	}
-	owners, err := primaryio.NewOwnerRuntime(governor, 64)
+	owners, err := primaryio.NewOwnerRuntime(governor, originalMediaRetainedOwnersLimit)
 	if err != nil {
 		panic("invalid original media retained owner defaults")
 	}

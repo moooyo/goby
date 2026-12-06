@@ -277,15 +277,15 @@ func TestOriginalDownloadReadSharesOriginalRetainedOwnerLimitUntilClose(t *testi
 	fixture.ctx = ctx
 	snapshot := primaryDownloadReadTestSnapshot(t, fixture)
 	beforeOwners := originalMediaReadOwners.Stats().RegisteredOwners
-	if originalMediaReadOwners.Stats().MaximumOwners != 64 || beforeOwners > 62 {
-		t.Fatalf("original consumer runtime lacks the expected shared 64-owner budget: %+v", originalMediaReadOwners.Stats())
+	if originalMediaReadOwners.Stats().MaximumOwners != originalMediaRetainedOwnersLimit || beforeOwners > originalMediaRetainedOwnersLimit-2 {
+		t.Fatalf("original consumer runtime lacks the expected shared %d-owner budget: %+v", originalMediaRetainedOwnersLimit, originalMediaReadOwners.Stats())
 	}
 	beforeIO := originalMediaReadGovernor.Stats()
 	originalCaller, cancelOriginal := context.WithCancel(ctx)
 	defer cancelOriginal()
 	original := primaryReadTestOpenOwned(t, originalCaller, fixture, snapshot)
-	releases := make([]func(), 0, 62-beforeOwners)
-	for range 62 - beforeOwners {
+	releases := make([]func(), 0, originalMediaRetainedOwnersLimit-2-beforeOwners)
+	for range originalMediaRetainedOwnersLimit - 2 - beforeOwners {
 		owner, err := originalMediaReadOwners.Register(ctx)
 		if err != nil {
 			t.Fatalf("fill the shared retained consumer budget: %v", err)
@@ -303,7 +303,7 @@ func TestOriginalDownloadReadSharesOriginalRetainedOwnerLimitUntilClose(t *testi
 	}
 	download := primaryReadTestReceiveOpen(t, ctx, primaryDownloadReadTestStartOpen(t, ctx, fixture, snapshot.ETag))
 	primaryDownloadReadTestRequireOwned(t, download, fixture, snapshot)
-	if owners := originalMediaReadOwners.Stats().RegisteredOwners; owners != 64 {
+	if owners := originalMediaReadOwners.Stats().RegisteredOwners; owners != originalMediaRetainedOwnersLimit {
 		t.Fatalf("original and download consumers did not share all retained registrations: %d", owners)
 	}
 	if after := originalMediaReadGovernor.Stats(); after != beforeIO {
@@ -312,7 +312,7 @@ func TestOriginalDownloadReadSharesOriginalRetainedOwnerLimitUntilClose(t *testi
 	cancelOriginal()
 	blocked := primaryReadTestReceiveOpen(t, ctx, primaryDownloadReadTestStartOpen(t, ctx, fixture, snapshot.ETag))
 	primaryReadTestOpenFailure(t, blocked, ErrBusy)
-	if owners := originalMediaReadOwners.Stats().RegisteredOwners; owners != 64 {
+	if owners := originalMediaReadOwners.Stats().RegisteredOwners; owners != originalMediaRetainedOwnersLimit {
 		t.Fatalf("cancellation or refused download released a live original consumer: %d", owners)
 	}
 	if !primaryReadTestClose(t, original.reader) {
@@ -321,7 +321,7 @@ func TestOriginalDownloadReadSharesOriginalRetainedOwnerLimitUntilClose(t *testi
 	if _, err := original.file.Stat(); !errors.Is(err, os.ErrClosed) {
 		t.Fatalf("original consumer registration retired before its descriptor closed: %v", err)
 	}
-	primaryReadTestWaitOwners(t, ctx, 63)
+	primaryReadTestWaitOwners(t, ctx, originalMediaRetainedOwnersLimit-1)
 	retried := primaryReadTestReceiveOpen(t, ctx, primaryDownloadReadTestStartOpen(t, ctx, fixture, snapshot.ETag))
 	primaryDownloadReadTestRequireOwned(t, retried, fixture, snapshot)
 	read := primaryReadTestReceiveRead(t, ctx, primaryReadTestStartRead(retried.reader, 8))

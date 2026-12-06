@@ -605,7 +605,7 @@ func (state *scanState) walkWithParent(relative string, current hierarchy, depth
 		}
 		path := filepath.Join(relative, entry.Name())
 		if entry.IsDir() {
-			if probes != nil {
+			if probes != nil && len(probes.done) >= 2 {
 				if err := probes.drainReady(); err != nil {
 					return err
 				}
@@ -654,8 +654,10 @@ func (state *scanState) walkWithParent(relative string, current hierarchy, depth
 		}
 		return nil
 	}
-	if err := probes.drainReady(); err != nil {
-		return err
+	if len(probes.done) >= 2 {
+		if err := probes.drainReady(); err != nil {
+			return err
+		}
 	}
 	if err := state.tryFinalizeDirectory(lease); err != nil {
 		return err
@@ -1852,6 +1854,11 @@ func (state *scanState) findStoredFileForRole(relative string, info os.FileInfo,
 		return storedFile{}, fmt.Errorf("%w: unknown scanned media role", ErrInvalidInput)
 	}
 	// Read role compatibility and metadata in one snapshot of the unique path.
+	if state.emptyAtStart && role == scannedRoleOrdinary {
+		// An initially empty library has no pre-existing ordinary items at this
+		// path or inode; skip both guaranteed-miss pooled lookups on cold scans.
+		return storedFile{}, nil
+	}
 	// Reject a permanent opposite role before claims or JSON decoding, including
 	// inactive resources whose pathname must never acquire a fresh identity.
 	var mode pgx.QueryExecMode

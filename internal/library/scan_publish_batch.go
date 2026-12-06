@@ -507,8 +507,13 @@ func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (com
 		}
 	}
 	if allPipelineable {
+		var emptySortRemoveWords bool
+		if err := tx.QueryRow(state.task.ctx, `SELECT cardinality(sort_remove_words) = 0 FROM managed_settings WHERE id = 1`).Scan(&emptySortRemoveWords); err != nil {
+			return false, false, err
+		}
 		batch := &pgx.Batch{}
-		stmtCounts := make([]int, len(items))
+		hasSyncSort := make([]bool, len(items))
+		hasSeek := make([]bool, len(items))
 		for idx, item := range items {
 			info := item.ready.work.input.info
 			batch.Queue(`INSERT INTO items
@@ -520,31 +525,34 @@ func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (com
 				item.parentID, item.name, item.sortName, item.itemType, item.fullPath, item.relative,
 				item.indexNumber, item.parentIndex, item.mediaJSON, fileIdentity(info), info.Size(),
 				catalogModifiedTime(info), item.overview, []byte(nil), item.local.hash, item.local.path)
-			batch.Queue(`WITH generated AS (
-				SELECT goby_generated_sort_name($2, sort_remove_words, false) AS sort_name
-				FROM managed_settings WHERE id = 1
-			), updated_meta AS (
-				UPDATE item_metadata_state ms
-				SET automatic = jsonb_set(ms.automatic, '{SortName}', to_jsonb(generated.sort_name)),
-					automatic_sort_name_explicit = false,
-					revision = ms.revision + CASE WHEN ms.automatic->>'SortName' IS DISTINCT FROM generated.sort_name THEN 1 ELSE 0 END,
-					updated_at = CASE WHEN ms.automatic->>'SortName' IS DISTINCT FROM generated.sort_name THEN clock_timestamp() ELSE ms.updated_at END
-				FROM generated
-				WHERE ms.item_id = $1
-				  AND (ms.automatic->>'SortName' IS DISTINCT FROM generated.sort_name OR ms.automatic_sort_name_explicit)
-			), updated_item AS (
-				UPDATE items i
-				SET sort_name = generated.sort_name,
-					updated_at = clock_timestamp()
-				FROM generated
-				WHERE i.id = $1 AND i.sort_name IS DISTINCT FROM generated.sort_name
-			)
-			SELECT sort_name FROM generated`, item.id, item.name)
+			if !(emptySortRemoveWords && item.sortName == strings.ToLower(item.name)) {
+				hasSyncSort[idx] = true
+				batch.Queue(`WITH generated AS (
+					SELECT goby_generated_sort_name($2, sort_remove_words, false) AS sort_name
+					FROM managed_settings WHERE id = 1
+				), updated_meta AS (
+					UPDATE item_metadata_state ms
+					SET automatic = jsonb_set(ms.automatic, '{SortName}', to_jsonb(generated.sort_name)),
+						automatic_sort_name_explicit = false,
+						revision = ms.revision + CASE WHEN ms.automatic->>'SortName' IS DISTINCT FROM generated.sort_name THEN 1 ELSE 0 END,
+						updated_at = CASE WHEN ms.automatic->>'SortName' IS DISTINCT FROM generated.sort_name THEN clock_timestamp() ELSE ms.updated_at END
+					FROM generated
+					WHERE ms.item_id = $1
+					  AND (ms.automatic->>'SortName' IS DISTINCT FROM generated.sort_name OR ms.automatic_sort_name_explicit)
+				), updated_item AS (
+					UPDATE items i
+					SET sort_name = generated.sort_name,
+						updated_at = clock_timestamp()
+					FROM generated
+					WHERE i.id = $1 AND i.sort_name IS DISTINCT FROM generated.sort_name
+				)
+				SELECT sort_name FROM generated`, item.id, item.name)
+			}
 			batch.Queue(queueScanMetadataImportSQL, item.id, state.task.job.ID, item.deferred.directoryIdentity,
 				item.deferred.index, item.deferred.parentIndex, item.deferred.parentDefined,
 				item.deferred.nfo, item.deferred.images, item.deferred.online, item.deferred.preserveNFO)
-			count := 3
 			if item.seek {
+				hasSeek[idx] = true
 				batch.Queue(`INSERT INTO video_seek_ingest(item_id,scan_job_id,source_revision,index_version)
 					SELECT i.id,$2,`+MediaOperationSourceRevisionSQL+`,$3 FROM items i WHERE i.id=$1
 					ON CONFLICT(item_id) DO UPDATE SET scan_job_id=EXCLUDED.scan_job_id,source_revision=EXCLUDED.source_revision,
@@ -559,9 +567,7 @@ func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (com
 					WHERE video_seek_ingest.indexes IS NULL OR (video_seek_ingest.source_revision,video_seek_ingest.index_version)
 						IS DISTINCT FROM (EXCLUDED.source_revision,EXCLUDED.index_version)`,
 					item.id, state.task.job.ID, media.VideoSeekIndexVersion)
-				count++
 			}
-			stmtCounts[idx] = count
 			changes = append(changes, CatalogChange{
 				Kind:      CatalogAdded,
 				ItemID:    item.id,
@@ -576,16 +582,18 @@ func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (com
 				_ = results.Close()
 				return false, false, errScanBatchFallback
 			}
-			var generated string
-			if err := results.QueryRow().Scan(&generated); err != nil {
-				_ = results.Close()
-				return false, false, err
+			if hasSyncSort[idx] {
+				var generated string
+				if err := results.QueryRow().Scan(&generated); err != nil {
+					_ = results.Close()
+					return false, false, err
+				}
 			}
 			if _, err := results.Exec(); err != nil {
 				_ = results.Close()
 				return false, false, err
 			}
-			if stmtCounts[idx] == 4 {
+			if hasSeek[idx] {
 				if _, err := results.Exec(); err != nil {
 					_ = results.Close()
 					return false, false, err

@@ -184,7 +184,7 @@ func (s *Store) dispatchOneSchedule(ctx context.Context, excluded ...string) (bo
             AND NOT (t.task_id = ANY(COALESCE($2::text[], '{}'::text[])))
             AND t.retired_at IS NULL AND t.calculation_error = ''
             AND t.kind <> 'startup' AND t.next_fire_at <= statement_timestamp())`,
-		s.scheduledExecutorKeys(), excluded).Scan(&available); err != nil {
+		pgx.QueryExecModeCacheStatement, s.scheduledExecutorKeys(), excluded).Scan(&available); err != nil {
 		return false, fmt.Errorf("check due task schedules: %w", err)
 	}
 	if !available {
@@ -307,7 +307,7 @@ func (s *Store) nextEligibleDue(ctx context.Context, excluded []string) (*time.T
         JOIN task_definitions d ON d.id = t.task_id
         WHERE d.key = ANY($1::text[]) AND d.enabled AND t.retired_at IS NULL
             AND NOT (t.task_id = ANY(COALESCE($2::text[], '{}'::text[])))
-            AND t.calculation_error = '' AND t.kind <> 'startup'`, s.scheduledExecutorKeys(), excluded).Scan(&next); err != nil {
+            AND t.calculation_error = '' AND t.kind <> 'startup'`, pgx.QueryExecModeCacheStatement, s.scheduledExecutorKeys(), excluded).Scan(&next); err != nil {
 		return nil, fmt.Errorf("read next task occurrence: %w", err)
 	}
 	utcPointer(&next)

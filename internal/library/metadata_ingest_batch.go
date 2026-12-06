@@ -299,18 +299,22 @@ func (s *Store) importLocalMetadataNFOBatch(ctx context.Context, grant *internal
 		return 0, 0, false, nil
 	}
 
-	// Lock and verify all targets + read existing local_metadata in one pgx.Batch.
+	// Lock and verify all targets + read existing local_metadata and recovery row presence in one pgx.Batch.
 	lockQuery := metadataIngestTargetLock
 	lockBatch := &pgx.Batch{}
 	for _, idx := range lockOrder {
 		t := items[idx].target
 		lockBatch.Queue(lockQuery, library.ID, t.id, t.jobID)
-		lockBatch.Queue(`SELECT local_metadata,local_metadata_hash,local_metadata_path,parent_index_number FROM items WHERE id=$1`, t.id)
+		lockBatch.Queue(`SELECT local_metadata,local_metadata_hash,local_metadata_path,parent_index_number,
+			(EXISTS(SELECT 1 FROM local_nfo_recovery_work WHERE item_id=$1)
+			 OR EXISTS(SELECT 1 FROM local_nfo_recovery_sources WHERE item_id=$1))
+			FROM items WHERE id=$1`, t.id)
 	}
 	type existingLocal struct {
-		raw               []byte
-		hash, path        string
-		currentParentIdx  int
+		raw              []byte
+		hash, path       string
+		currentParentIdx int
+		hasRecoveryRows  bool
 	}
 	existing := make([]existingLocal, len(items))
 	lockResults := tx.SendBatch(ctx, lockBatch)
@@ -323,7 +327,7 @@ func (s *Store) importLocalMetadataNFOBatch(ctx context.Context, grant *internal
 			lockErr = errMetadataIngestChanged
 		}
 		var ex existingLocal
-		if err := lockResults.QueryRow().Scan(&ex.raw, &ex.hash, &ex.path, &ex.currentParentIdx); err != nil && lockErr == nil {
+		if err := lockResults.QueryRow().Scan(&ex.raw, &ex.hash, &ex.path, &ex.currentParentIdx, &ex.hasRecoveryRows); err != nil && lockErr == nil {
 			lockErr = err
 		}
 		existing[idx] = ex
@@ -336,6 +340,14 @@ func (s *Store) importLocalMetadataNFOBatch(ctx context.Context, grant *internal
 			return 0, 0, false, ctx.Err()
 		}
 		return 0, 0, false, nil
+	}
+
+	// Defer notification journal upsert across the 16-item loop so
+	// goby_record_notification_source executes once per batch instead of 32x.
+	owned, _ := tx.(*ownedTx)
+	if owned != nil {
+		owned.deferNotificationJournal = true
+		defer func() { owned.deferNotificationJournal = false }()
 	}
 
 	checkedSeasons := make(map[seasonBindingKey]bool)
@@ -387,13 +399,24 @@ func (s *Store) importLocalMetadataNFOBatch(ctx context.Context, grant *internal
 		if item.trusted {
 			data = item.observation.data
 		}
-		if err := finishNFORecoveryObservation(ctx, tx, row, item.target.id, item.target.jobID, item.source, data, item.local.hash); err != nil {
+		if ex.hasRecoveryRows || (item.source.valid() && len(data) > 0 && item.local.hash != "") {
+			if err := finishNFORecoveryObservation(ctx, tx, row, item.target.id, item.target.jobID, item.source, data, item.local.hash); err != nil {
+				if ctx.Err() != nil {
+					return 0, 0, false, ctx.Err()
+				}
+				return 0, 0, false, nil
+			}
+		}
+		if err := s.retireLocalMetadataImport(ctx, tx, library, item.target, localIngestNFO); err != nil {
 			if ctx.Err() != nil {
 				return 0, 0, false, ctx.Err()
 			}
 			return 0, 0, false, nil
 		}
-		if err := s.retireLocalMetadataImport(ctx, tx, library, item.target, localIngestNFO); err != nil {
+	}
+	if owned != nil {
+		owned.deferNotificationJournal = false
+		if err := owned.recordNotificationJournal(); err != nil {
 			if ctx.Err() != nil {
 				return 0, 0, false, ctx.Err()
 			}
@@ -757,6 +780,11 @@ func (s *Store) importLocalMetadataArtworkBatch(ctx context.Context, grant *inte
 		return 0, 0, false, nil
 	}
 
+	owned, _ := tx.(*ownedTx)
+	if owned != nil {
+		owned.deferNotificationJournal = true
+		defer func() { owned.deferNotificationJournal = false }()
+	}
 	for _, idx := range lockOrder {
 		item := &items[idx]
 		if _, err := publishImageCatalogReplacement(ctx, tx, item.target.id, library.ID, row.root.id,
@@ -767,6 +795,15 @@ func (s *Store) importLocalMetadataArtworkBatch(ctx context.Context, grant *inte
 			return 0, 0, false, nil
 		}
 		if err := s.retireLocalMetadataImport(ctx, tx, library, item.target, localIngestArtwork); err != nil {
+			if ctx.Err() != nil {
+				return 0, 0, false, ctx.Err()
+			}
+			return 0, 0, false, nil
+		}
+	}
+	if owned != nil {
+		owned.deferNotificationJournal = false
+		if err := owned.recordNotificationJournal(); err != nil {
 			if ctx.Err() != nil {
 				return 0, 0, false, ctx.Err()
 			}

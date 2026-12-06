@@ -233,6 +233,13 @@ type taskScanRelation struct {
 }
 
 func lockTaskScanRelation(tx OwnedTx, jobID, expectedChildID string) (taskScanRelation, error) {
+	if expectedChildID != "" {
+		if rel, ok, err := lockTaskScanRelationSingleQuery(tx, jobID, expectedChildID); err != nil {
+			return taskScanRelation{}, err
+		} else if ok {
+			return rel, nil
+		}
+	}
 	var childID string
 	err := tx.QueryRow("SELECT COALESCE(task_child_id, '') FROM scan_jobs WHERE id = $1", jobID).Scan(&childID)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -273,6 +280,74 @@ func lockTaskScanRelation(tx OwnedTx, jobID, expectedChildID string) (taskScanRe
 		return taskScanRelation{}, taskScanAssociationError()
 	}
 	return taskScanRelation{job: job, child: child}, nil
+}
+
+// lockTaskScanRelationSingleQuery acquires FOR UPDATE locks in the exact
+// canonical order (task_runs -> task_run_children -> scan_jobs) in one
+// statement-cached round-trip for the common linked task-managed scan path.
+// Any missing row or mismatched link returns ok=false so lockTaskScanRelation
+// executes its exact diagnostic error/missing-job fallback.
+var lockTaskScanRelationSingleQuerySQL = `WITH child_ref AS MATERIALIZED (
+	SELECT run_id FROM task_run_children WHERE id = $2
+), locked_run AS MATERIALIZED (
+	SELECT r.id, r.state, r.stop_reason, r.task_key
+	FROM task_runs r
+	JOIN child_ref cr ON cr.run_id = r.id
+	FOR UPDATE OF r
+), locked_child AS MATERIALIZED (
+	SELECT c.id, c.run_id, c.library_id, c.state, COALESCE(c.scan_job_id, '') AS scan_job_id,
+		c.scanned, c.added, c.updated, c.error_code, c.error_message, c.started_at, c.finished_at
+	FROM task_run_children c
+	JOIN locked_run lr ON lr.id = c.run_id
+	WHERE c.id = $2
+	FOR UPDATE OF c
+), locked_job AS MATERIALIZED (
+	SELECT j.id, j.library_id, j.status, j.scanned, j.added, j.updated, j.error,
+		j.created_at, j.started_at, j.finished_at, j.force_probe, j.task_child_id
+	FROM scan_jobs j
+	JOIN locked_child lc ON lc.id = j.task_child_id
+	WHERE j.id = $1
+	FOR UPDATE OF j
+)
+SELECT
+	lr.state, lr.stop_reason, lr.task_key,
+	lc.run_id, lc.library_id, lc.state, lc.scan_job_id,
+	lc.scanned, lc.added, lc.updated, lc.error_code, lc.error_message, lc.started_at, lc.finished_at,
+	lj.id, lj.library_id, lj.status, lj.scanned, lj.added, lj.updated, lj.error,
+	lj.created_at, lj.started_at, lj.finished_at, lj.force_probe, lj.task_child_id
+FROM locked_run lr
+JOIN locked_child lc ON lc.run_id = lr.id
+JOIN locked_job lj ON lj.task_child_id = lc.id`
+
+func lockTaskScanRelationSingleQuery(tx OwnedTx, jobID, expectedChildID string) (taskScanRelation, bool, error) {
+	child := &taskScanChild{id: expectedChildID}
+	var job Job
+	var taskChildID *string
+	err := tx.QueryRow(lockTaskScanRelationSingleQuerySQL, pgx.QueryExecModeCacheStatement, jobID, expectedChildID).Scan(
+		&child.runState, &child.stopReason, &child.runKey,
+		&child.runID, &child.libraryID, &child.state, &child.scanID,
+		&child.scanned, &child.added, &child.updated, &child.errorCode, &child.errorMessage, &child.startedAt, &child.finishedAt,
+		&job.ID, &job.LibraryID, &job.Status, &job.Scanned, &job.Added, &job.Updated, &job.Error,
+		&job.CreatedAt, &job.StartedAt, &job.FinishedAt, &job.ForceProbe, &taskChildID,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return taskScanRelation{}, false, nil
+	}
+	if err != nil {
+		return taskScanRelation{}, false, err
+	}
+	if taskChildID != nil {
+		job.TaskChildID = *taskChildID
+	}
+	options, supported := TaskScanOptions(child.runKey)
+	if !supported {
+		return taskScanRelation{}, false, taskScanAssociationError()
+	}
+	child.forceProbe = options.ForceProbe
+	if err := validateTaskScanLink(child, job); err != nil {
+		return taskScanRelation{}, false, err
+	}
+	return taskScanRelation{job: job, child: child}, true, nil
 }
 
 func validateRetainedTaskSnapshot(child *taskScanChild, cached Job) error {

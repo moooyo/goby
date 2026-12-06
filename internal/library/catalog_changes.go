@@ -129,7 +129,7 @@ func recordCatalogChanges(tx pgx.Tx, changes ...CatalogChange) (resultErr error)
 		return pgx.ErrTxClosed
 	}
 	defer func() {
-		if resultErr == nil {
+		if resultErr == nil && !owned.deferNotificationJournal {
 			resultErr = owned.recordNotificationJournal()
 		}
 	}()

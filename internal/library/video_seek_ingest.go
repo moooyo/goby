@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -360,25 +361,52 @@ func videoSeekIngestDeferred(err error) bool {
 		errors.Is(err, ErrRootBindingConflict) || sidecarAdmissionRetryable(err)
 }
 
+var readVideoSeekIngestSourceSQL = `SELECT
+	i.id, i.library_id, i.type, i.path, i.relative_path, i.file_identity, i.file_size, i.modified_at, i.media,
+	r.id, r.library_id, r.path, r.allowed_path, r.relative_path, r.binding_revision
+FROM video_seek_ingest q
+JOIN items i ON i.id = q.item_id
+JOIN scan_jobs j ON j.id = q.scan_job_id
+JOIN library_roots r ON r.id = i.root_id AND r.library_id = i.library_id
+WHERE q.item_id = $1 AND q.scan_job_id = $2 AND q.source_revision = $3 AND q.index_version = $4
+	AND q.indexes IS NULL AND j.status = 'Completed' AND j.library_id = $5 AND i.library_id = $5
+	AND q.source_revision = ` + MediaOperationSourceRevisionSQL + `
+	AND ` + ordinaryItemSQL("i") + ` AND NOT i.is_folder AND i.media IS NOT NULL AND i.type IN ('Movie','Episode')
+	AND COALESCE(i.media->'VideoSeekIndexes','null'::jsonb) IN ('null'::jsonb,'[]'::jsonb)
+	AND NOT EXISTS(SELECT 1 FROM scan_jobs active WHERE active.library_id = $5 AND active.status IN ('Queued','Running'))
+	AND NOT EXISTS(SELECT 1 FROM media_operations p WHERE p.source_item_id = i.id AND p.publication_phase IN ('prepared','catalog_committed'))`
+
 func (s *Store) readVideoSeekIngestSource(ctx context.Context, grant *internalTaskSourceGrant, target videoSeekIngestTarget) (indexedMediaSource, error) {
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
-	if err != nil {
-		return indexedMediaSource{}, err
+	var (
+		snapshot indexedMediaSource
+		modified *time.Time
+		mediaRaw []byte
+	)
+	err := s.pool.QueryRow(ctx, readVideoSeekIngestSourceSQL, pgx.QueryExecModeCacheStatement,
+		target.itemID, target.jobID, target.revision, media.VideoSeekIndexVersion, grant.libraryID).Scan(
+		&snapshot.mediaFile.Item.ID, &snapshot.mediaFile.Item.LibraryID, &snapshot.mediaFile.Item.Type,
+		&snapshot.mediaFile.Item.Path, &snapshot.relativePath, &snapshot.identity, &snapshot.mediaFile.Size,
+		&modified, &mediaRaw,
+		&snapshot.root.id, &snapshot.root.libraryID, &snapshot.root.path, &snapshot.root.allowedPath,
+		&snapshot.root.relativePath, &snapshot.rootBindingRevision,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return indexedMediaSource{}, ErrSourceChanged
 	}
-	defer rollback(tx)
-	snapshot, err := readIndexedMediaSource(ctx, tx, unrestrictedLibraryAccess(), target.itemID, "")
 	if err != nil {
-		return indexedMediaSource{}, err
+		return indexedMediaSource{}, fmt.Errorf("%w: read video seek ingest source: %w", ErrUnavailable, err)
 	}
+	if modified != nil {
+		snapshot.mediaFile.ModifiedAt = modified.UTC()
+	}
+	var info media.Info
+	if err := json.Unmarshal(mediaRaw, &info); err != nil {
+		return indexedMediaSource{}, fmt.Errorf("%w: decode video seek ingest media: %w", ErrUnavailable, err)
+	}
+	snapshot.mediaFile.Item.Media = &info
 	row := grant.roots[snapshot.root.id]
 	if row.root != snapshot.root || row.revision != snapshot.rootBindingRevision || row.root.libraryID != grant.libraryID {
 		return indexedMediaSource{}, ErrSourceChanged
-	}
-	if err := checkVideoSeekIngestTarget(ctx, tx, grant, target, snapshot, false); err != nil {
-		return indexedMediaSource{}, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return indexedMediaSource{}, err
 	}
 	return snapshot, nil
 }

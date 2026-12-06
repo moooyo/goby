@@ -518,9 +518,12 @@ func (state *scanState) persistSubtitlesTx(tx pgx.Tx, itemID, relative string, p
 		}
 		return tx.Commit(ctx)
 	}
-	beforeProjection, err := readSubtitleCatalogProjection(ctx, tx, itemID, embedded)
-	if err != nil {
-		return err
+	beforeProjection := "[]"
+	if combinedTotal > 0 {
+		beforeProjection, err = readSubtitleCatalogProjection(ctx, tx, itemID, embedded)
+		if err != nil {
+			return err
+		}
 	}
 	if len(retire) != 0 {
 		if _, err := tx.Exec(ctx, `UPDATE item_subtitles SET active = false

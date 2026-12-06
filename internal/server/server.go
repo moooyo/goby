@@ -107,6 +107,8 @@ func WithBackgroundPreviewMetadataCache(ttl time.Duration) Option {
 	return func(server *Server) { server.backgroundPreviewCacheTTL = ttl }
 }
 
+const defaultStreamSlotLimit = 256
+
 func New(ctx context.Context, cfg config.Config, db *pgxpool.Pool, users *identity.Store, logger *slog.Logger, version string, options ...Option) (*Server, error) {
 	id, err := users.ServerID(ctx)
 	if err != nil {
@@ -116,7 +118,7 @@ func New(ctx context.Context, cfg config.Config, db *pgxpool.Pool, users *identi
 	if cfg.Transcoding.CacheDirectory != "" {
 		imageDisk = newImageDiskCache(filepath.Join(filepath.Dir(cfg.Transcoding.CacheDirectory), "images"))
 	}
-	app := &Server{cfg: cfg, db: db, identity: users, log: logger, version: version, serverID: id, limiter: newLoginLimiter(), images: newImageCacheWithDisk(imageDisk), streamSlots: make(chan struct{}, 64), subtitleSlots: make(chan struct{}, 4), sockets: newSocketRuntime()}
+	app := &Server{cfg: cfg, db: db, identity: users, log: logger, version: version, serverID: id, limiter: newLoginLimiter(), images: newImageCacheWithDisk(imageDisk), streamSlots: make(chan struct{}, defaultStreamSlotLimit), subtitleSlots: make(chan struct{}, 4), sockets: newSocketRuntime()}
 	app.updates, err = updates.New(updates.Options{CurrentVersion: version, FeedURL: cfg.Updates.FeedURL})
 	if err != nil {
 		return nil, fmt.Errorf("configure update source: %w", err)

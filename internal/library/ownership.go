@@ -255,6 +255,7 @@ type ownedTx struct {
 	notificationJournalLength   int
 	notificationJournalResync   bool
 	notificationJournalRecorded bool
+	deferNotificationJournal    bool
 	notificationReferences      []notificationjournal.Reference
 	notificationReferenceSet    map[notificationjournal.Reference]struct{}
 }
@@ -300,6 +301,7 @@ func (tx *ownedTx) Commit(_ context.Context) error {
 	if tx.finished {
 		return pgx.ErrTxClosed
 	}
+	tx.deferNotificationJournal = false
 	if err := tx.flushSystemEvent(); err != nil {
 		return tx.rollbackBeforeCommit(err)
 	}
@@ -332,8 +334,10 @@ func (tx *ownedTx) rollbackBeforeCommit(cause error) error {
 // after the event write. Unauthenticated/internal transactions may instead
 // flush at commit. One signal covers all catalog facts in this transaction.
 func (tx *ownedTx) flushSystemEvent() error {
-	if err := tx.recordNotificationJournal(); err != nil {
-		return err
+	if !tx.deferNotificationJournal {
+		if err := tx.recordNotificationJournal(); err != nil {
+			return err
+		}
 	}
 	if tx.systemEventRecorded || (!tx.catalogChanges.resync && len(tx.catalogChanges.changes) == 0) || systemevents.IsDerived(tx.ctx) {
 		return nil
