@@ -103,6 +103,7 @@ type prefetchedFile struct {
 	audioDurationReason      string
 	hasVideoSeekIndexes      bool
 	hasVideoSeekSettled      bool
+	maybeNeedsVideoSeek      bool
 	hasAttachedPicture       bool
 	hasDolbyVision           bool
 	hasEmbeddedArtRow        bool
@@ -124,7 +125,7 @@ type prefetchedFile struct {
 	storedSubtitles          []prefetchedSubtitle
 }
 
-var warmPrefetchFoldersSQL = `SELECT i.id, i.relative_path, i.type, i.path, i.index_number,
+var warmPrefetchFoldersColumns = `i.id, i.relative_path, i.type, i.path, i.index_number,
 	i.local_metadata_hash, i.local_metadata_path, i.local_metadata IS NOT NULL,
 	COALESCE(i.local_metadata ? 'Pair', false),
 	EXISTS(SELECT 1 FROM local_nfo_recovery_sources rs WHERE rs.item_id = i.id AND rs.document_hash = i.local_metadata_hash),
@@ -141,7 +142,9 @@ var warmPrefetchFoldersSQL = `SELECT i.id, i.relative_path, i.type, i.path, i.in
 	EXISTS(SELECT 1 FROM local_metadata_ingest q WHERE q.item_id = i.id AND q.import_images),
 	EXISTS(SELECT 1 FROM item_theme_resources tr WHERE tr.owner_item_id = i.id AND tr.active),
 	EXISTS(SELECT 1 FROM item_extra_resources er WHERE er.owner_item_id = i.id AND er.active),
-	COALESCE(ms.music_source IS NOT NULL AND ms.music_source <> '{}'::jsonb, false)
+	COALESCE(ms.music_source IS NOT NULL AND ms.music_source <> '{}'::jsonb, false)`
+
+var warmPrefetchFoldersSQL = `SELECT ` + warmPrefetchFoldersColumns + `
 	FROM items i
 	LEFT JOIN item_metadata_state ms ON ms.item_id = i.id
 	WHERE i.root_id = $1 AND i.parent_id = $2 AND i.is_folder AND i.relative_path NOT LIKE '//%'
@@ -149,7 +152,15 @@ var warmPrefetchFoldersSQL = `SELECT i.id, i.relative_path, i.type, i.path, i.in
 	ORDER BY i.relative_path
 	LIMIT $3`
 
-var warmPrefetchFilesSQL = `SELECT i.id, i.relative_path, i.file_identity, i.file_size, i.modified_at,
+var warmPrefetchRootFoldersSQL = `SELECT COALESCE(i.parent_id, ''), ` + warmPrefetchFoldersColumns + `
+	FROM items i
+	LEFT JOIN item_metadata_state ms ON ms.item_id = i.id
+	WHERE i.root_id = $1 AND i.is_folder AND i.relative_path NOT LIKE '//%'
+	AND ` + database.OrdinaryItemRoleSQL("i") + `
+	ORDER BY i.relative_path
+	LIMIT $2`
+
+var warmPrefetchFilesColumns = `i.id, i.relative_path, i.file_identity, i.file_size, i.modified_at,
 	i.path, i.type,
 	CASE WHEN i.type IN ('Episode', 'Audio') AND ms.automatic IS NOT NULL
 		THEN COALESCE((ms.automatic->>'IndexNumber')::integer, 0)
@@ -170,9 +181,21 @@ var warmPrefetchFilesSQL = `SELECT i.id, i.relative_path, i.file_identity, i.fil
 	COALESCE(i.media->>'AudioDurationReason', ''),
 	COALESCE(i.media->'VideoSeekIndexes', 'null'::jsonb) NOT IN ('null'::jsonb, '[]'::jsonb),
 	EXISTS(SELECT 1 FROM video_seek_ingest vs WHERE vs.item_id = i.id
-		AND vs.index_version = $4
+		AND vs.index_version = $2
 		AND (vs.indexes IS NOT NULL OR EXISTS(SELECT 1 FROM scan_jobs sj WHERE sj.id = vs.scan_job_id AND sj.status = 'Completed'))
 		AND vs.source_revision = ` + MediaOperationSourceRevisionSQL + `),
+	(COALESCE((i.media->>'FormatStartKnown')::boolean, false)
+		AND COALESCE((i.media->>'DurationTicks')::bigint, 0) > 0
+		AND COALESCE((i.media->>'DurationTicks')::bigint, 0) <= $4
+		AND jsonb_typeof(i.media->'Streams') = 'array'
+		AND EXISTS(SELECT 1 FROM jsonb_array_elements(i.media->'Streams') s
+			WHERE s->>'CodecType' = 'video'
+			AND s->'IsAttachedPicture' IS DISTINCT FROM 'true'::jsonb
+			AND s->'IsExternal' IS DISTINCT FROM 'true'::jsonb
+			AND COALESCE((s->>'Index')::integer, -1) >= 0
+			AND s->>'Codec' IN ('h264', 'hevc')
+			AND COALESCE(s->>'PixelFormat', '') <> ''
+			AND COALESCE(s->>'TimeBase', '') <> '')),
 	CASE WHEN jsonb_typeof(i.media->'Streams') = 'array' THEN
 		EXISTS(SELECT 1 FROM jsonb_array_elements(i.media->'Streams') s
 			WHERE s->>'CodecType' = 'video' AND s->'IsAttachedPicture' = 'true'::jsonb)
@@ -185,7 +208,7 @@ var warmPrefetchFilesSQL = `SELECT i.id, i.relative_path, i.file_identity, i.fil
 	ELSE false END,
 	EXISTS(SELECT 1 FROM item_embedded_artwork e WHERE e.item_id = i.id),
 	EXISTS(SELECT 1 FROM item_embedded_artwork e WHERE e.item_id = i.id
-		AND e.extraction_version = $5
+		AND e.extraction_version = $3
 		AND e.probe_version = COALESCE((i.media->>'ProbeVersion')::integer, 0)
 		AND e.status IN ('ready', 'none')
 		AND e.source_revision = ` + embeddedArtworkSourceRevisionSQL + `),
@@ -206,13 +229,23 @@ var warmPrefetchFilesSQL = `SELECT i.id, i.relative_path, i.file_identity, i.fil
 		AND NOT EXISTS(SELECT 1 FROM local_metadata_ingest q WHERE q.item_id = i.id AND q.enrich_online)
 	ELSE true END,
 	EXISTS(SELECT 1 FROM item_subtitles sub WHERE sub.item_id = i.id AND sub.active),
-	EXISTS(SELECT 1 FROM item_bitmap_subtitles bsub WHERE bsub.item_id = i.id AND bsub.active)
+	EXISTS(SELECT 1 FROM item_bitmap_subtitles bsub WHERE bsub.item_id = i.id AND bsub.active)`
+
+var warmPrefetchFilesSQL = `SELECT ` + warmPrefetchFilesColumns + `
 	FROM items i
 	LEFT JOIN item_metadata_state ms ON ms.item_id = i.id
-	WHERE i.root_id = $1 AND i.parent_id = $2 AND NOT i.is_folder
+	WHERE i.root_id = $1 AND i.parent_id = $5 AND NOT i.is_folder
 	AND ` + database.OrdinaryItemRoleSQL("i") + `
 	ORDER BY i.relative_path
-	LIMIT $3`
+	LIMIT $6`
+
+var warmPrefetchRootFilesSQL = `SELECT COALESCE(i.parent_id, ''), ` + warmPrefetchFilesColumns + `
+	FROM items i
+	LEFT JOIN item_metadata_state ms ON ms.item_id = i.id
+	WHERE i.root_id = $1 AND NOT i.is_folder
+	AND ` + database.OrdinaryItemRoleSQL("i") + `
+	ORDER BY i.relative_path
+	LIMIT $5`
 
 const warmPrefetchImagesSQL = `SELECT item_id, COALESCE(root_id, ''), image_type, image_index, relative_path, file_identity, file_size, modified_at
 	FROM item_images
@@ -225,12 +258,269 @@ const warmPrefetchSubtitlesSQL = `SELECT item_id, COALESCE(root_id, ''), relativ
 	WHERE item_id = ANY($1::text[]) AND active
 	ORDER BY item_id, relative_path`
 
+func scanPrefetchedFolder(rows pgx.Rows, parentID *string) (prefetchedFolder, error) {
+	var f prefetchedFolder
+	dest := make([]any, 0, 22)
+	if parentID != nil {
+		dest = append(dest, parentID)
+	}
+	dest = append(dest,
+		&f.id, &f.relativePath, &f.itemType, &f.path, &f.indexNumber,
+		&f.localHash, &f.localPath, &f.hasLocalNFO, &f.hasNFOPair, &f.hasNFORecoverySource,
+		&f.autoName, &f.autoSortName, &f.autoOverview, &f.sortExplicit, &f.expectedSortName,
+		&f.hasLocalImages, &f.pendingNFO, &f.pendingImages, &f.hasActiveThemes, &f.hasActiveExtras, &f.hasMusicSource,
+	)
+	if err := rows.Scan(dest...); err != nil {
+		return prefetchedFolder{}, err
+	}
+	return f, nil
+}
+
+func scanPrefetchedFile(rows pgx.Rows, parentID *string) (prefetchedFile, error) {
+	var f prefetchedFile
+	dest := make([]any, 0, 41)
+	if parentID != nil {
+		dest = append(dest, parentID)
+	}
+	dest = append(dest,
+		&f.id, &f.relativePath, &f.identity, &f.size, &f.modified,
+		&f.path, &f.itemType, &f.indexNumber, &f.parentIndexNumber,
+		&f.localHash, &f.localPath, &f.hasLocalNFO, &f.hasNFOPair, &f.hasNFORecoverySource,
+		&f.probeVersion, &f.fileChangeTimeNs, &f.musicMetadataVersion,
+		&f.embeddedTitle, &f.embeddedTrack, &f.embeddedDisc,
+		&f.audioDurationExact, &f.audioDurationReason, &f.hasVideoSeekIndexes, &f.hasVideoSeekSettled, &f.maybeNeedsVideoSeek,
+		&f.hasAttachedPicture, &f.hasDolbyVision, &f.hasEmbeddedArtRow, &f.hasCachedEmbeddedArt,
+		&f.autoName, &f.autoSortName, &f.autoOverview, &f.sortExplicit, &f.expectedSortName,
+		&f.hasLocalImages, &f.pendingNFO, &f.pendingImages, &f.hasOnlineSettled, &f.hasActiveSubtitles, &f.hasActiveBitmapSubtitles,
+	)
+	if err := rows.Scan(dest...); err != nil {
+		return prefetchedFile{}, err
+	}
+	return f, nil
+}
+
+func (state *scanState) queryPrefetchedImages(cachedStmt bool, itemIDs []string) (map[string][]prefetchedImage, bool) {
+	var rows pgx.Rows
+	var err error
+	if cachedStmt {
+		rows, err = state.store.pool.Query(state.task.ctx, warmPrefetchImagesSQL, pgx.QueryExecModeCacheStatement, itemIDs, scannedImageTypes)
+	} else {
+		rows, err = state.store.pool.Query(state.task.ctx, warmPrefetchImagesSQL, itemIDs, scannedImageTypes)
+	}
+	if err != nil {
+		return nil, false
+	}
+	byItem := make(map[string][]prefetchedImage, len(itemIDs))
+	scanFailed := false
+	for rows.Next() {
+		var itemID string
+		var img prefetchedImage
+		if scanErr := rows.Scan(&itemID, &img.rootID, &img.imageType, &img.imageIndex,
+			&img.relativePath, &img.fileIdentity, &img.fileSize, &img.modifiedAt); scanErr != nil {
+			scanFailed = true
+			break
+		}
+		byItem[itemID] = append(byItem[itemID], img)
+	}
+	rows.Close()
+	if scanFailed || rows.Err() != nil {
+		return nil, false
+	}
+	return byItem, true
+}
+
+func (state *scanState) queryPrefetchedSubtitles(cachedStmt bool, itemIDs []string) (map[string][]prefetchedSubtitle, bool) {
+	var rows pgx.Rows
+	var err error
+	if cachedStmt {
+		rows, err = state.store.pool.Query(state.task.ctx, warmPrefetchSubtitlesSQL, pgx.QueryExecModeCacheStatement, itemIDs)
+	} else {
+		rows, err = state.store.pool.Query(state.task.ctx, warmPrefetchSubtitlesSQL, itemIDs)
+	}
+	if err != nil {
+		return nil, false
+	}
+	byItem := make(map[string][]prefetchedSubtitle, len(itemIDs))
+	scanFailed := false
+	for rows.Next() {
+		var itemID string
+		var sub prefetchedSubtitle
+		if scanErr := rows.Scan(&itemID, &sub.rootID, &sub.relativePath, &sub.fileIdentity,
+			&sub.fileSize, &sub.modifiedAt, &sub.changeTimeNs,
+			&sub.codec, &sub.language, &sub.title, &sub.isDefault, &sub.isForced, &sub.isHearingImpaired, &sub.mimeType,
+			&sub.detached); scanErr != nil {
+			scanFailed = true
+			break
+		}
+		byItem[itemID] = append(byItem[itemID], sub)
+	}
+	rows.Close()
+	if scanFailed || rows.Err() != nil {
+		return nil, false
+	}
+	return byItem, true
+}
+
+// prefetchRootCatalog loads all lightweight folder, file, image, and subtitle
+// fingerprints for a bounded root in at most 4 pooled queries so warm rescans
+// of multi-folder movie and TV libraries avoid O(directories) prefetch round-trips.
+// Roots exceeding maxWarmPrefetchEntries folders or files fall back cleanly to
+// per-parent prefetchDirectoryCatalog queries.
+func (state *scanState) prefetchRootCatalog() {
+	state.rootPrefetchAttempted = true
+	if state.emptyAtStart || state.task.job.ForceProbe || state.store == nil || state.store.pool == nil {
+		return
+	}
+	cachedStmt := usePoolCachedStatement(state.store.pool)
+	var imageItemIDs []string
+	var subtitleItemIDs []string
+
+	// 1. Prefetch all folders for this root if within maxWarmPrefetchEntries.
+	{
+		var rows pgx.Rows
+		var err error
+		if cachedStmt {
+			rows, err = state.store.pool.Query(state.task.ctx, warmPrefetchRootFoldersSQL, pgx.QueryExecModeCacheStatement,
+				state.root.id, maxWarmPrefetchEntries+1)
+		} else {
+			rows, err = state.store.pool.Query(state.task.ctx, warmPrefetchRootFoldersSQL,
+				state.root.id, maxWarmPrefetchEntries+1)
+		}
+		if err == nil {
+			byParent := make(map[string]map[string]prefetchedFolder)
+			var folderImageIDs []string
+			count := 0
+			scanFailed := false
+			for rows.Next() {
+				count++
+				if count > maxWarmPrefetchEntries {
+					break
+				}
+				var parentID string
+				f, scanErr := scanPrefetchedFolder(rows, &parentID)
+				if scanErr != nil {
+					scanFailed = true
+					break
+				}
+				if f.hasLocalImages && !f.pendingImages {
+					folderImageIDs = append(folderImageIDs, f.id)
+				}
+				children := byParent[parentID]
+				if children == nil {
+					children = make(map[string]prefetchedFolder)
+					byParent[parentID] = children
+				}
+				children[f.relativePath] = f
+			}
+			rows.Close()
+			if !scanFailed && rows.Err() == nil && count <= maxWarmPrefetchEntries {
+				state.prefetchedFoldersByParent = byParent
+				state.rootFoldersPrefetched = true
+				imageItemIDs = append(imageItemIDs, folderImageIDs...)
+			}
+		}
+	}
+
+	// 2. Prefetch all files for this root if within maxWarmPrefetchEntries.
+	{
+		var rows pgx.Rows
+		var err error
+		if cachedStmt {
+			rows, err = state.store.pool.Query(state.task.ctx, warmPrefetchRootFilesSQL, pgx.QueryExecModeCacheStatement,
+				state.root.id, media.VideoSeekIndexVersion, media.EmbeddedArtworkVersion, media.MaxVideoSeekDurationTicks, maxWarmPrefetchEntries+1)
+		} else {
+			rows, err = state.store.pool.Query(state.task.ctx, warmPrefetchRootFilesSQL,
+				state.root.id, media.VideoSeekIndexVersion, media.EmbeddedArtworkVersion, media.MaxVideoSeekDurationTicks, maxWarmPrefetchEntries+1)
+		}
+		if err == nil {
+			byParent := make(map[string]map[string]prefetchedFile)
+			var fileImageIDs []string
+			var fileSubIDs []string
+			count := 0
+			scanFailed := false
+			for rows.Next() {
+				count++
+				if count > maxWarmPrefetchEntries {
+					break
+				}
+				var parentID string
+				f, scanErr := scanPrefetchedFile(rows, &parentID)
+				if scanErr != nil {
+					scanFailed = true
+					break
+				}
+				if f.hasLocalImages && !f.pendingImages {
+					fileImageIDs = append(fileImageIDs, f.id)
+				}
+				if f.hasActiveSubtitles && !f.hasActiveBitmapSubtitles {
+					fileSubIDs = append(fileSubIDs, f.id)
+				}
+				children := byParent[parentID]
+				if children == nil {
+					children = make(map[string]prefetchedFile)
+					byParent[parentID] = children
+				}
+				children[f.relativePath] = f
+			}
+			rows.Close()
+			if !scanFailed && rows.Err() == nil && count <= maxWarmPrefetchEntries {
+				state.prefetchedFilesByParent = byParent
+				state.rootFilesPrefetched = true
+				imageItemIDs = append(imageItemIDs, fileImageIDs...)
+				subtitleItemIDs = append(subtitleItemIDs, fileSubIDs...)
+			}
+		}
+	}
+
+	// 3. Batch-prefetch local image descriptors for all root-prefetched items.
+	if len(imageItemIDs) > 0 && EffectiveLibraryOptions(state.library).EnableLocalImages {
+		if byItem, ok := state.queryPrefetchedImages(cachedStmt, imageItemIDs); ok {
+			if state.rootFoldersPrefetched {
+				for _, folders := range state.prefetchedFoldersByParent {
+					for k, f := range folders {
+						if f.hasLocalImages && !f.pendingImages {
+							f.imagesPrefetched = true
+							f.storedImages = byItem[f.id]
+							folders[k] = f
+						}
+					}
+				}
+			}
+			if state.rootFilesPrefetched {
+				for _, files := range state.prefetchedFilesByParent {
+					for k, f := range files {
+						if f.hasLocalImages && !f.pendingImages {
+							f.imagesPrefetched = true
+							f.storedImages = byItem[f.id]
+							files[k] = f
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 4. Batch-prefetch active text subtitle descriptors for all root-prefetched files.
+	if state.rootFilesPrefetched && len(subtitleItemIDs) > 0 {
+		if byItem, ok := state.queryPrefetchedSubtitles(cachedStmt, subtitleItemIDs); ok {
+			for _, files := range state.prefetchedFilesByParent {
+				for k, f := range files {
+					if f.hasActiveSubtitles && !f.hasActiveBitmapSubtitles {
+						f.subtitlesPrefetched = true
+						f.storedSubtitles = byItem[f.id]
+						files[k] = f
+					}
+				}
+			}
+		}
+	}
+}
+
 // prefetchDirectoryCatalog loads lightweight scalar fingerprints for immediate
 // child folders and files of parentID in bounded pooled queries so warm rescans
 // avoid per-file JSON decoding, per-folder write transactions, and redundant
-// artwork/subtitle re-queueing. Results are memoized per parentID for the
-// duration of the root scan so multi-directory flat movie libraries (where many
-// movie folders share parentID=libraryID) avoid O(N^2) repeated parent queries.
+// artwork/subtitle re-queueing. When prefetchRootCatalog already loaded the full
+// root snapshot, lookups complete in memory without querying PostgreSQL.
 func (state *scanState) prefetchDirectoryCatalog(parentID string, hasSubdirs, hasMedia bool) (map[string]prefetchedFolder, map[string]prefetchedFile) {
 	if state.emptyAtStart || state.task.job.ForceProbe || parentID == "" || state.store == nil || state.store.pool == nil {
 		return nil, nil
@@ -239,16 +529,26 @@ func (state *scanState) prefetchDirectoryCatalog(parentID string, hasSubdirs, ha
 	var files map[string]prefetchedFile
 	needFolders := hasSubdirs
 	needFiles := hasMedia
-	if needFolders && state.prefetchedFoldersByParent != nil {
-		if cached, ok := state.prefetchedFoldersByParent[parentID]; ok {
-			folders = cached
+	if needFolders {
+		if state.rootFoldersPrefetched {
+			folders = state.prefetchedFoldersByParent[parentID]
 			needFolders = false
+		} else if state.prefetchedFoldersByParent != nil {
+			if cached, ok := state.prefetchedFoldersByParent[parentID]; ok {
+				folders = cached
+				needFolders = false
+			}
 		}
 	}
-	if needFiles && state.prefetchedFilesByParent != nil {
-		if cached, ok := state.prefetchedFilesByParent[parentID]; ok {
-			files = cached
+	if needFiles {
+		if state.rootFilesPrefetched {
+			files = state.prefetchedFilesByParent[parentID]
 			needFiles = false
+		} else if state.prefetchedFilesByParent != nil {
+			if cached, ok := state.prefetchedFilesByParent[parentID]; ok {
+				files = cached
+				needFiles = false
+			}
 		}
 	}
 	if !needFolders && !needFiles {
@@ -269,11 +569,8 @@ func (state *scanState) prefetchDirectoryCatalog(parentID string, hasSubdirs, ha
 			m := make(map[string]prefetchedFolder)
 			scanFailed := false
 			for rows.Next() {
-				var f prefetchedFolder
-				if scanErr := rows.Scan(&f.id, &f.relativePath, &f.itemType, &f.path, &f.indexNumber,
-					&f.localHash, &f.localPath, &f.hasLocalNFO, &f.hasNFOPair, &f.hasNFORecoverySource,
-					&f.autoName, &f.autoSortName, &f.autoOverview, &f.sortExplicit, &f.expectedSortName,
-					&f.hasLocalImages, &f.pendingNFO, &f.pendingImages, &f.hasActiveThemes, &f.hasActiveExtras, &f.hasMusicSource); scanErr != nil {
+				f, scanErr := scanPrefetchedFolder(rows, nil)
+				if scanErr != nil {
 					scanFailed = true
 					break
 				}
@@ -301,25 +598,17 @@ func (state *scanState) prefetchDirectoryCatalog(parentID string, hasSubdirs, ha
 		var err error
 		if cachedStmt {
 			rows, err = state.store.pool.Query(state.task.ctx, warmPrefetchFilesSQL, pgx.QueryExecModeCacheStatement,
-				state.root.id, parentID, maxWarmPrefetchEntries, media.VideoSeekIndexVersion, media.EmbeddedArtworkVersion)
+				state.root.id, media.VideoSeekIndexVersion, media.EmbeddedArtworkVersion, media.MaxVideoSeekDurationTicks, parentID, maxWarmPrefetchEntries)
 		} else {
 			rows, err = state.store.pool.Query(state.task.ctx, warmPrefetchFilesSQL,
-				state.root.id, parentID, maxWarmPrefetchEntries, media.VideoSeekIndexVersion, media.EmbeddedArtworkVersion)
+				state.root.id, media.VideoSeekIndexVersion, media.EmbeddedArtworkVersion, media.MaxVideoSeekDurationTicks, parentID, maxWarmPrefetchEntries)
 		}
 		if err == nil {
 			m := make(map[string]prefetchedFile)
 			scanFailed := false
 			for rows.Next() {
-				var f prefetchedFile
-				if scanErr := rows.Scan(&f.id, &f.relativePath, &f.identity, &f.size, &f.modified,
-					&f.path, &f.itemType, &f.indexNumber, &f.parentIndexNumber,
-					&f.localHash, &f.localPath, &f.hasLocalNFO, &f.hasNFOPair, &f.hasNFORecoverySource,
-					&f.probeVersion, &f.fileChangeTimeNs, &f.musicMetadataVersion,
-					&f.embeddedTitle, &f.embeddedTrack, &f.embeddedDisc,
-					&f.audioDurationExact, &f.audioDurationReason, &f.hasVideoSeekIndexes, &f.hasVideoSeekSettled,
-					&f.hasAttachedPicture, &f.hasDolbyVision, &f.hasEmbeddedArtRow, &f.hasCachedEmbeddedArt,
-					&f.autoName, &f.autoSortName, &f.autoOverview, &f.sortExplicit, &f.expectedSortName,
-					&f.hasLocalImages, &f.pendingNFO, &f.pendingImages, &f.hasOnlineSettled, &f.hasActiveSubtitles, &f.hasActiveBitmapSubtitles); scanErr != nil {
+				f, scanErr := scanPrefetchedFile(rows, nil)
+				if scanErr != nil {
 					scanFailed = true
 					break
 				}
@@ -346,80 +635,34 @@ func (state *scanState) prefetchDirectoryCatalog(parentID string, hasSubdirs, ha
 		}
 	}
 	if len(imageItemIDs) > 0 && EffectiveLibraryOptions(state.library).EnableLocalImages {
-		var rows pgx.Rows
-		var err error
-		if cachedStmt {
-			rows, err = state.store.pool.Query(state.task.ctx, warmPrefetchImagesSQL, pgx.QueryExecModeCacheStatement, imageItemIDs, scannedImageTypes)
-		} else {
-			rows, err = state.store.pool.Query(state.task.ctx, warmPrefetchImagesSQL, imageItemIDs, scannedImageTypes)
-		}
-		if err == nil {
-			byItem := make(map[string][]prefetchedImage, len(imageItemIDs))
-			scanFailed := false
-			for rows.Next() {
-				var itemID string
-				var img prefetchedImage
-				if scanErr := rows.Scan(&itemID, &img.rootID, &img.imageType, &img.imageIndex,
-					&img.relativePath, &img.fileIdentity, &img.fileSize, &img.modifiedAt); scanErr != nil {
-					scanFailed = true
-					break
-				}
-				byItem[itemID] = append(byItem[itemID], img)
-			}
-			rows.Close()
-			if !scanFailed && rows.Err() == nil {
-				if needFolders {
-					for k, f := range folders {
-						if f.hasLocalImages && !f.pendingImages {
-							f.imagesPrefetched = true
-							f.storedImages = byItem[f.id]
-							folders[k] = f
-						}
+		if byItem, ok := state.queryPrefetchedImages(cachedStmt, imageItemIDs); ok {
+			if needFolders {
+				for k, f := range folders {
+					if f.hasLocalImages && !f.pendingImages {
+						f.imagesPrefetched = true
+						f.storedImages = byItem[f.id]
+						folders[k] = f
 					}
 				}
-				if needFiles {
-					for k, f := range files {
-						if f.hasLocalImages && !f.pendingImages {
-							f.imagesPrefetched = true
-							f.storedImages = byItem[f.id]
-							files[k] = f
-						}
+			}
+			if needFiles {
+				for k, f := range files {
+					if f.hasLocalImages && !f.pendingImages {
+						f.imagesPrefetched = true
+						f.storedImages = byItem[f.id]
+						files[k] = f
 					}
 				}
 			}
 		}
 	}
 	if len(subtitleItemIDs) > 0 {
-		var rows pgx.Rows
-		var err error
-		if cachedStmt {
-			rows, err = state.store.pool.Query(state.task.ctx, warmPrefetchSubtitlesSQL, pgx.QueryExecModeCacheStatement, subtitleItemIDs)
-		} else {
-			rows, err = state.store.pool.Query(state.task.ctx, warmPrefetchSubtitlesSQL, subtitleItemIDs)
-		}
-		if err == nil {
-			byItem := make(map[string][]prefetchedSubtitle, len(subtitleItemIDs))
-			scanFailed := false
-			for rows.Next() {
-				var itemID string
-				var sub prefetchedSubtitle
-				if scanErr := rows.Scan(&itemID, &sub.rootID, &sub.relativePath, &sub.fileIdentity,
-					&sub.fileSize, &sub.modifiedAt, &sub.changeTimeNs,
-					&sub.codec, &sub.language, &sub.title, &sub.isDefault, &sub.isForced, &sub.isHearingImpaired, &sub.mimeType,
-					&sub.detached); scanErr != nil {
-					scanFailed = true
-					break
-				}
-				byItem[itemID] = append(byItem[itemID], sub)
-			}
-			rows.Close()
-			if !scanFailed && rows.Err() == nil {
-				for k, f := range files {
-					if f.hasActiveSubtitles && !f.hasActiveBitmapSubtitles {
-						f.subtitlesPrefetched = true
-						f.storedSubtitles = byItem[f.id]
-						files[k] = f
-					}
+		if byItem, ok := state.queryPrefetchedSubtitles(cachedStmt, subtitleItemIDs); ok {
+			for k, f := range files {
+				if f.hasActiveSubtitles && !f.hasActiveBitmapSubtitles {
+					f.subtitlesPrefetched = true
+					f.storedSubtitles = byItem[f.id]
+					files[k] = f
 				}
 			}
 		}
@@ -881,7 +1124,7 @@ func (state *scanState) matchWarmPrefetchedFile(path, kind string, current hiera
 		}
 	}
 	if state.store.deferVideoSeek && scanIngestVideoLibrary(state.library) &&
-		(itemType == "Movie" || itemType == "Episode") && !fp.hasVideoSeekIndexes && !fp.hasVideoSeekSettled {
+		(itemType == "Movie" || itemType == "Episode") && fp.maybeNeedsVideoSeek && !fp.hasVideoSeekIndexes && !fp.hasVideoSeekSettled {
 		return storedFile{}, nil, false
 	}
 	fullPath := filepath.Join(state.root.path, path)
@@ -1064,7 +1307,7 @@ func (state *scanState) publishWarmPrefetchedFile(path, kind string, current hie
 		deferred.images = false
 	}
 	seek := state.store.deferVideoSeek && scanIngestVideoLibrary(state.library) &&
-		(itemType == "Movie" || itemType == "Episode") && !fp.hasVideoSeekIndexes && !fp.hasVideoSeekSettled
+		(itemType == "Movie" || itemType == "Episode") && fp.maybeNeedsVideoSeek && !fp.hasVideoSeekIndexes && !fp.hasVideoSeekSettled
 	audioTiming := itemType == "Audio" && state.store.deferAudioTiming &&
 		!fp.audioDurationExact && fp.audioDurationReason == "deferred"
 	// If disk or catalog subtitles are not proven unchanged (or bitmap/detached
