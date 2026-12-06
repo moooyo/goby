@@ -6,6 +6,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -167,6 +168,39 @@ func (s *Store) SearchHints(ctx context.Context, subject Subject, query SearchHi
 	return result, nil
 }
 
+// searchHintNGrams extracts up to 32 distinct lowercased 2-rune bigrams for the
+// GIN index prefilter when every rune in term has a 1-to-1 lowercase mapping
+// (preserving exact ILIKE semantics for all ASCII, CJK, and standard Latin terms).
+func searchHintNGrams(term string) []string {
+	runes := []rune(term)
+	if len(runes) < 2 {
+		return nil
+	}
+	lowered := make([]rune, len(runes))
+	for i, r := range runes {
+		switch r {
+		case 'İ', 'ı', 'ß', 'ſ', 'K':
+			return nil
+		}
+		lr := unicode.ToLower(r)
+		if lr == unicode.ReplacementChar || len([]rune(strings.ToLower(string(r)))) != 1 {
+			return nil
+		}
+		lowered[i] = lr
+	}
+	seen := make(map[string]struct{}, min(len(lowered)-1, 32))
+	grams := make([]string, 0, min(len(lowered)-1, 32))
+	for i := 0; i < len(lowered)-1 && len(grams) < 32; i++ {
+		g := string(lowered[i : i+2])
+		if _, dup := seen[g]; dup {
+			continue
+		}
+		seen[g] = struct{}{}
+		grams = append(grams, g)
+	}
+	return grams
+}
+
 // Each branch filters its own names before proving source visibility. Entity
 // membership is independent of media titles, while MediaTypes still scopes
 // both physical matches and the authorized sources that qualify entities.
@@ -181,19 +215,27 @@ func searchHintsSQL(query SearchHintsQuery, access libraryAccess) (string, []any
 	args = append(args, query.SearchTerm, "%"+escapeLikeLiteral(query.SearchTerm)+"%", escapeLikeLiteral(query.SearchTerm)+"%")
 	term, contains, starts := len(args)-2, len(args)-1, len(args)
 	nameMatch := fmt.Sprintf("ILIKE $%d ESCAPE E'\\\\'", contains)
+	itemGramFilter := ""
+	entityGramFilter := ""
+	if grams := searchHintNGrams(query.SearchTerm); len(grams) != 0 {
+		args = append(args, grams)
+		gp := len(args)
+		itemGramFilter = fmt.Sprintf("goby_search_grams(i.name) @> $%d::text[] AND ", gp)
+		entityGramFilter = fmt.Sprintf("goby_search_grams(entity.name) @> $%d::text[] AND ", gp)
+	}
 	rank := fmt.Sprintf("CASE WHEN lower(name)=lower($%d::text) THEN 0 WHEN name ILIKE $%d ESCAPE E'\\\\' THEN 1 ELSE 2 END", term, starts)
 	branches := make([]string, 0, 2)
 	if includeMediaEnabled {
 		branches = append(branches,
 			"SELECT 'Item'::text AS owner_kind,i.id,i.name,i.type FROM items i "+
-				"WHERE i.name "+nameMatch+" AND "+sourceFilter)
+				"WHERE "+itemGramFilter+"i.name "+nameMatch+" AND "+sourceFilter)
 	}
 	if len(kinds) != 0 {
 		args = append(args, kinds)
 		entityKinds := len(args)
 		branches = append(branches,
 			"SELECT 'Entity'::text AS owner_kind,entity.id::text AS id,entity.name,entity.kind AS type "+
-				"FROM catalog_entities entity WHERE entity.name "+nameMatch+
+				"FROM catalog_entities entity WHERE "+entityGramFilter+"entity.name "+nameMatch+
 				fmt.Sprintf(" AND entity.kind=ANY($%d::text[]) AND EXISTS (", entityKinds)+
 				"SELECT 1 FROM item_entities association JOIN items i ON i.id=association.item_id "+
 				"WHERE association.entity_id=entity.id AND "+sourceFilter+" AND "+validEntityAssociationSQL+

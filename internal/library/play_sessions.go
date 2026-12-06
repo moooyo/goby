@@ -641,6 +641,11 @@ func (s *Store) getPlaybackSessionAdmitted(ctx context.Context, owner PlaybackOw
 	if s == nil || !validPlaybackOwner(owner) {
 		return PlaySession{}, ErrInvalidInput
 	}
+	if admission == nil && !owner.ApplicationKey {
+		if session, handled, err := s.tryGetPlaybackSessionSingleQuery(ctx, owner, id); handled {
+			return session, err
+		}
+	}
 	pool, err := s.playbackReadPool(ctx)
 	if err != nil {
 		return PlaySession{}, err

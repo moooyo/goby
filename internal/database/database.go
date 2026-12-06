@@ -40,10 +40,10 @@ func openPool(ctx context.Context, url string, maxConns int32, application strin
 	}
 	config.MaxConns = maxConns
 	config.MinConns = 1
-	config.MaxConnLifetime = time.Hour
-	config.MaxConnLifetimeJitter = 5 * time.Minute
-	config.MaxConnIdleTime = time.Minute
-	config.HealthCheckPeriod = time.Minute
+	config.MaxConnLifetime = 15 * time.Minute
+	config.MaxConnLifetimeJitter = 2 * time.Minute
+	config.MaxConnIdleTime = 15 * time.Second
+	config.HealthCheckPeriod = 10 * time.Second
 	config.ConnConfig.ConnectTimeout = 5 * time.Second
 	config.ConnConfig.RuntimeParams["application_name"] = application
 	config.ConnConfig.RuntimeParams["statement_timeout"] = "15000"
@@ -56,8 +56,8 @@ func openPool(ctx context.Context, url string, maxConns int32, application strin
 	if config.ConnConfig.DescriptionCacheCapacity <= 0 {
 		config.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeDescribeExec
 	}
-	if config.ConnConfig.StatementCacheCapacity > 64 {
-		config.ConnConfig.StatementCacheCapacity = 64
+	if config.ConnConfig.StatementCacheCapacity > 32 {
+		config.ConnConfig.StatementCacheCapacity = 32
 	}
 	// Repeated JIT compilation of wide catalog projections adds latency and
 	// private backend memory. Apply this policy to every Goby session at startup.
