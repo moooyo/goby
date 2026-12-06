@@ -81,12 +81,13 @@ func TestPostgreSQLMediaOperationSourceCacheRestoreRetainsStaleBinding(t *testin
 	if _, err := source.Exec(ctx, `UPDATE library_roots SET binding_revision=binding_revision+1 WHERE id='source-cache-root'`); err != nil {
 		t.Fatal(err)
 	}
-	before := historicalArchiveRows(t, ctx, source, "items", 63)
+	version := currentRecoveryVersion(t)
+	before := historicalArchiveRows(t, ctx, source, "items", version)
 	archive, facts := sourceArchive(t, ctx, source, options)
 	if _, err := RestoreOffline(ctx, target, archive, facts, options); err != nil {
 		t.Fatalf("restore a valid cache that predates a root rebind: %v", err)
 	}
-	if after := historicalArchiveRows(t, ctx, target, "items", 63); before != after {
+	if after := historicalArchiveRows(t, ctx, target, "items", version); before != after {
 		t.Fatal("restore rewrote cached source facts before preserving the archive fingerprint")
 	}
 	var cached, current int64
@@ -108,7 +109,8 @@ func TestPostgreSQLMediaOperationSourceCacheSnapshotAndRestoreRejectForgedStamp(
 	if _, err := source.Exec(ctx, `UPDATE items SET media_operation_source_revision='media-operation-source-v1-'||repeat('0',32) WHERE id='source-cache-item'`); err != nil {
 		t.Fatal(err)
 	}
-	before := historicalArchiveRows(t, ctx, source, "items", 63)
+	version := currentRecoveryVersion(t)
+	before := historicalArchiveRows(t, ctx, source, "items", version)
 	snapshot, err := OpenSnapshot(ctx, source, options)
 	if snapshot != nil {
 		_ = snapshot.Close()
@@ -122,27 +124,7 @@ func TestPostgreSQLMediaOperationSourceCacheSnapshotAndRestoreRejectForgedStamp(
 		t.Fatalf("restore trusted row fingerprints without validating the cached stamp: %v", err)
 	}
 	assertThemeRestoreTargetEmpty(t, ctx, target, options.Schema)
-	if historicalArchiveRows(t, ctx, source, "items", 63) != before {
+	if historicalArchiveRows(t, ctx, source, "items", version) != before {
 		t.Fatal("rejected restore repaired the invalid source cache")
-	}
-}
-
-func TestPostgreSQLMediaOperationSourceCacheMigrationPreservesSchema62Archive(t *testing.T) {
-	ctx, source, target, options := recoveryFixtureAtVersion(t, 62)
-	seedMediaOperationSourceArchiveState(t, ctx, source)
-	before := historicalArchiveRows(t, ctx, source, "items", 62)
-	archive, facts := sourceArchive(t, ctx, source, options)
-	result, err := RestoreOffline(ctx, target, archive, facts, options)
-	if err != nil || result.SourceVersion != 62 || result.CurrentVersion != currentRecoveryVersion(t) {
-		t.Fatalf("restore and upgrade schema62 source facts: source=%d current=%d error=%v", result.SourceVersion, result.CurrentVersion, err)
-	}
-	if after := historicalArchiveRows(t, ctx, target, "items", 62); before != after {
-		t.Fatal("source cache migration rewrote historical item facts")
-	}
-	assertMigratedMediaOperationSourceCache(t, ctx, target)
-	var populated bool
-	if err := target.QueryRow(ctx, `SELECT media_operation_source_revision IS NOT NULL
-		AND media_operation_source_binding_revision=1 FROM items WHERE id='source-cache-item'`).Scan(&populated); err != nil || !populated {
-		t.Fatalf("source cache migration did not prepare retained media: populated=%v error=%v", populated, err)
 	}
 }

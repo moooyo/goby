@@ -195,26 +195,6 @@ func TestPostgreSQLAnalysisCreditsArchiveBindsCompleteEvidenceAndPreservesHistor
 	}
 }
 
-func TestPostgreSQLAnalysisCreditsTaskCannotEnterSchema58AsGenericHistory(t *testing.T) {
-	ctx, source, _, options := recoveryFixtureAtVersion(t, 58)
-	if _, err := source.Exec(ctx, `INSERT INTO task_definitions(id,key,name) VALUES(repeat('a',32),'media.credits_analysis','Future task');
-		INSERT INTO task_runs(id,task_id,state,source,actor_user_id,actor_session_id,actor_kind,task_key,task_name,finished_at)
-		VALUES(repeat('b',32),repeat('a',32),'completed','manual','backup-admin','retired-session','admin','media.credits_analysis','Future task',clock_timestamp())`); err != nil {
-		t.Fatal(err)
-	}
-	tx, err := source.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rollback(tx)
-	if err := configureTransaction(ctx, tx, options.Schema); err != nil {
-		t.Fatal(err)
-	}
-	if err := validateAnalysisState(ctx, tx, 58); !errors.Is(err, ErrSchema) {
-		t.Fatalf("future credits task was accepted as historical generic task: %v", err)
-	}
-}
-
 func TestPostgreSQLAnalysisCreditsHistorySurvivesRawRestore(t *testing.T) {
 	ctx, source, target, options := recoveryFixture(t)
 	seedAnalysisArchiveCreditsHistory(t, ctx, source)

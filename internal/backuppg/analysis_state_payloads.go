@@ -35,10 +35,7 @@ func analysisStateDigest(value string) bool {
 
 func validateAnalysisStateProfile(profile library.AnalysisProfile, optionsRaw []byte, version int64) error {
 	if version < 54 {
-		if len(optionsRaw) != 0 {
-			return ErrSchema
-		}
-		return library.ValidateLegacyAnalysisProfile(profile)
+		return ErrSchema
 	}
 	options, err := library.DecodeAnalysisIntroSkipperOptions(optionsRaw)
 	if err != nil {

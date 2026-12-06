@@ -3,7 +3,7 @@ package backuppg
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"math"
 	"testing"
 
@@ -45,25 +45,19 @@ func assertCurrentRecoveryFacts(t *testing.T, facts backupformat.SourceFacts) Ca
 	return catalog
 }
 
-func TestPublishedRecoveryCatalogsRetainHistoricalMigrationPrefixes(t *testing.T) {
-	digests := make(map[string]int64)
-	for _, baseline := range []struct {
-		version int64
-		tables  int
-	}{{23, 29}, {24, 30}, {25, 30}, {26, 33}, {27, 35}, {28, 35}, {29, 35}} {
-		t.Run(fmt.Sprintf("schema%d", baseline.version), func(t *testing.T) {
-			catalog, migrations, err := loadCatalog(baseline.version, "published_catalog_test")
-			if err != nil {
-				t.Fatalf("load the authenticated published schema %d catalog: %v", baseline.version, err)
-			}
-			if len(catalog.Tables) != baseline.tables || len(migrations) != int(baseline.version) || migrations[len(migrations)-1].Version != baseline.version {
-				t.Fatalf("schema %d lost its historical table inventory or migration prefix", baseline.version)
-			}
-			if previous, exists := digests[catalog.SHA256]; exists {
-				t.Fatalf("schema %d reused schema %d's catalog digest", baseline.version, previous)
-			}
-			digests[catalog.SHA256] = baseline.version
-		})
+func TestPublishedRecoveryCatalogRejectsRetiredHistoricalVersions(t *testing.T) {
+	current := currentRecoveryVersion(t)
+	catalog, migrations, err := loadCatalog(current, "published_catalog_test")
+	if err != nil {
+		t.Fatalf("load the authenticated current schema %d catalog: %v", current, err)
+	}
+	if len(catalog.Tables) == 0 || len(migrations) != int(current) || migrations[len(migrations)-1].Version != current {
+		t.Fatalf("schema %d lost its table inventory or migration prefix", current)
+	}
+	for _, retired := range []int64{23, 54, current - 1} {
+		if _, _, err := loadCatalog(retired, "published_catalog_test"); !errors.Is(err, ErrUnsupported) {
+			t.Fatalf("retired schema %d catalog returned %v, want ErrUnsupported", retired, err)
+		}
 	}
 }
 

@@ -20,12 +20,13 @@ import (
 
 func validationDumpFixture(t *testing.T, payload string) (backupformat.SourceFacts, string) {
 	t.Helper()
-	catalog, migrations, err := loadCatalog(28, "public")
+	version := currentRecoveryVersion(t)
+	catalog, migrations, err := loadCatalog(version, "public")
 	if err != nil {
 		t.Fatal("load the trusted dump validation catalog")
 	}
 	facts := backupformat.SourceFacts{
-		SchemaVersion: 28, SchemaSHA256: catalog.SHA256, MigrationChecksums: migrations,
+		SchemaVersion: version, SchemaSHA256: catalog.SHA256, MigrationChecksums: migrations,
 		ProbeVersion: 6, PostgreSQLVersion: "17.11", PostgreSQLVersionNum: 170011,
 		DatabaseSchema: "public", ServerID: "dump-validation-fixture",
 	}
