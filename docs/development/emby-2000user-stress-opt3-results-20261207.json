@@ -1,4 +1,65 @@
 {
+  "cold_start_async_touch_addendum_eee8c0b2": {
+    "commit": "eee8c0b2",
+    "feature_commit": "73264d88",
+    "methodology": "All 96 sessions forced to stale last_seen_at (>2m ago) before every tier, released simultaneously via a startGate barrier (5 s paced 15 Mbps streams, zero observer tax, local ext4 only, zero NAS access).",
+    "tiers": {
+      "16": {
+        "avg_cores": 0.0493,
+        "ok": 16,
+        "peak_anon_mib": 238.9,
+        "touched_sessions": 16,
+        "ttfb_p50_ms": 42.06,
+        "ttfb_p95_ms": 49.79,
+        "ttfb_p99_ms": 51.85
+      },
+      "32": {
+        "avg_cores": 0.0732,
+        "ok": 32,
+        "peak_anon_mib": 284.1,
+        "touched_sessions": 18,
+        "ttfb_p50_ms": 23.45,
+        "ttfb_p95_ms": 37.27,
+        "ttfb_p99_ms": 40.46
+      },
+      "56": {
+        "avg_cores": 0.1023,
+        "ok": 56,
+        "peak_anon_mib": 317.1,
+        "touched_sessions": 30,
+        "ttfb_p50_ms": 36.37,
+        "ttfb_p95_ms": 51.87,
+        "ttfb_p99_ms": 59.65
+      },
+      "64": {
+        "avg_cores": 0.1068,
+        "ok": 64,
+        "peak_anon_mib": 319.0,
+        "touched_sessions": 28,
+        "ttfb_p50_ms": 22.62,
+        "ttfb_p95_ms": 35.01,
+        "ttfb_p99_ms": 39.78
+      },
+      "80": {
+        "avg_cores": 0.1337,
+        "ok": 80,
+        "peak_anon_mib": 340.1,
+        "touched_sessions": 37,
+        "ttfb_p50_ms": 30.62,
+        "ttfb_p95_ms": 57.46,
+        "ttfb_p99_ms": 65.61
+      },
+      "96": {
+        "avg_cores": 0.1246,
+        "ok": 96,
+        "peak_anon_mib": 350.9,
+        "touched_sessions": 41,
+        "ttfb_p50_ms": 27.78,
+        "ttfb_p95_ms": 57.43,
+        "ttfb_p99_ms": 60.88
+      }
+    }
+  },
   "commit": "ebba2ecd",
   "date": "2026-12-07",
   "feature_commit": "4b79f68d",
