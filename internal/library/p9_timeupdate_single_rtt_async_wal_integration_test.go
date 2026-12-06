@@ -103,6 +103,12 @@ func TestP9TokenTimeUpdateSingleRTTAsyncWALAndReversion(t *testing.T) {
 	if got := len(tracer.snapshot()); got != 1 {
 		t.Fatalf("expected 1 SQL statement for auth+write flush TimeUpdate, got %d", got)
 	}
+	if err := singlePool.QueryRow(ctx, `SHOW synchronous_commit`).Scan(&syncMode); err != nil {
+		t.Fatalf("check synchronous_commit after flush update: %v", err)
+	}
+	if syncMode != "on" {
+		t.Fatalf("synchronous_commit leaked onto session after flush: got %q, want %q", syncMode, "on")
+	}
 
 	// 2b. Users updated via UpdateManagedUser carry IsAdministrator and IsDisabled
 	//     mirror keys inside users.policy; they must still hit the 1-statement fast path.

@@ -155,6 +155,12 @@ func ParseRuntimePolicy(raw json.RawMessage) (ManagedPolicy, error) {
 	return policy, err
 }
 
+// ParseRuntimePolicyWithLockout exposes the memoized policy and lockout check
+// for single-query playback fast paths outside package identity.
+func ParseRuntimePolicyWithLockout(raw json.RawMessage) (ManagedPolicy, bool, error) {
+	return parseRuntimePolicyCached(raw)
+}
+
 // parseRuntimePolicyCached memoizes the pure raw-bytes -> (ManagedPolicy, lockedOut)
 // parse in a bounded exact-byte cache. Any policy modification in storage yields
 // distinct JSON bytes and misses immediately with zero staleness.

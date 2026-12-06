@@ -10,12 +10,158 @@ import (
 	"sync"
 	"time"
 
+	"github.com/moooyo/goby/internal/database"
 	"github.com/moooyo/goby/internal/identity"
 	"github.com/moooyo/goby/internal/library"
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/playback"
 	"github.com/moooyo/goby/internal/transcode"
 )
+
+// directVideoStreamWithFastPath collapses Emby credential authentication,
+// primary media revalidation, and optional PlaySession correlation into one
+// read-only statement-cached PG query for steady-state Direct Play video GETs.
+// Any non-standard condition falls back transparently to requireEmby + videoStream.
+func (s *Server) directVideoStreamWithFastPath(standard http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || database.IsPlaybackControl(r.Context()) {
+			standard(w, r)
+			return
+		}
+		container, original, valid := streamAlias(r.PathValue("StreamFileName"))
+		if !valid {
+			standard(w, r)
+			return
+		}
+		values, err := hlsValues(r)
+		if err != nil {
+			standard(w, r)
+			return
+		}
+		if original {
+			if value, exists := values["static"]; exists {
+				static, err := strconv.ParseBool(value)
+				if err != nil || !static {
+					standard(w, r)
+					return
+				}
+			}
+			values["static"] = "true"
+		}
+		fast, fastErr := classifyVideoOriginalRequest(values, container)
+		if fastErr != nil || !fast.eligible {
+			standard(w, r)
+			return
+		}
+		token, _, err := parseEmbyCredentials(r)
+		if err != nil || token == "" {
+			standard(w, r)
+			return
+		}
+		digest, ok := identity.EmbyTokenDigest(token)
+		if !ok {
+			standard(w, r)
+			return
+		}
+		select {
+		case s.streamSlots <- struct{}{}:
+		default:
+			standard(w, r)
+			return
+		}
+		slotHeld := true
+		releaseSlot := func() {
+			if slotHeld {
+				<-s.streamSlots
+				slotHeld = false
+			}
+		}
+		defer releaseSlot()
+
+		prepare, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+		defer cancel()
+
+		authEpoch := s.originals.currentAuthEpoch()
+		peer := s.policyClientAddress(r)
+		var preLease *preRegisteredOriginalLease
+		var leaseErr error
+		beforeOpen := func(res library.DirectOriginalStreamTokenResult, src library.MediaFile) error {
+			lease, err := s.originals.enterSourcePreRegistered(res.Principal, src.Item.ID, src.SourceID, authEpoch)
+			if err != nil {
+				leaseErr = err
+				return err
+			}
+			lease.playSessionID = res.PlaySessionID
+			lease.playSessionResolved = res.PlaySessionResolved
+			preLease = lease
+			return nil
+		}
+		tokenRes, file, source, content, handled, err := s.library.OpenDirectOriginalMediaByToken(
+			prepare, r.Context(), digest, peer, r.PathValue("Id"), values["mediasourceid"],
+			values["playsessionid"], values["userid"], values["deviceid"], beforeOpen,
+		)
+		if err != nil {
+			if preLease != nil {
+				preLease.leave()
+			}
+			if leaseErr != nil {
+				if fast.forced {
+					if errors.Is(leaseErr, identity.ErrUnauthorized) {
+						s.identityError(w, r, leaseErr)
+					} else if errors.Is(leaseErr, library.ErrBusy) {
+						w.Header().Set("Retry-After", "2")
+						apiError(w, r, http.StatusTooManyRequests, "stream_limit", "The authenticated owner has reached its active media stream limit.")
+					} else if errors.Is(leaseErr, context.Canceled) {
+						if r.Context().Err() == nil {
+							apiError(w, r, http.StatusServiceUnavailable, "media_cancelled", "The original media response was cancelled.")
+						}
+					} else {
+						s.libraryError(w, r, leaseErr)
+					}
+					return
+				}
+				releaseSlot()
+				standard(w, r)
+				return
+			}
+			if errors.Is(err, library.ErrBusy) {
+				w.Header().Set("Retry-After", "2")
+				apiError(w, r, http.StatusTooManyRequests, "stream_limit", "The active original media response limit has been reached.")
+			} else if r.Context().Err() == nil {
+				s.videoError(w, r, err)
+			}
+			return
+		}
+		if !handled {
+			if preLease != nil {
+				preLease.leave()
+			}
+			releaseSlot()
+			standard(w, r)
+			return
+		}
+		originalContainer := videoContainer(media.CanonicalContainer(playbackMediaInfo(source.Item), source.Item.Path))
+		if fast.container != "" && fast.container != originalContainer {
+			if preLease != nil {
+				preLease.leave()
+			}
+			_ = content.Close()
+			if fast.forced {
+				s.videoError(w, r, errVideoRequestUnsupported)
+				return
+			}
+			releaseSlot()
+			standard(w, r)
+			return
+		}
+		if preLease != nil {
+			preLease.bindSource(source.Item.ID, source.SourceID)
+		}
+		ctx := context.WithValue(r.Context(), principalKey, tokenRes.Principal)
+		ctx = context.WithValue(ctx, embyAuthEpochKey{}, authEpoch)
+		s.serveOriginalMediaWithLease(w, r.WithContext(ctx), file, source, content, preLease)
+	}
+}
 
 func (s *Server) videoStream(w http.ResponseWriter, r *http.Request) {
 	container, original, valid := streamAlias(r.PathValue("StreamFileName"))

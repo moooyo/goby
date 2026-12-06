@@ -185,7 +185,6 @@ var coalescedTimeUpdateFastPathSQL = `WITH candidate AS (
 ), async_commit AS MATERIALIZED (
 	SELECT set_config('synchronous_commit', 'off', true) AS mode
 	FROM upd_play up
-	WHERE NOT up.should_flush
 )
 SELECT
 	up.id, up.user_id, up.auth_session_id, up.device_id, up.item_id, up.media_source_id, up.state,
@@ -364,7 +363,6 @@ func buildTokenTimeUpdateFastPathSQL(localPeer, hasPatch bool) string {
 ), async_commit AS MATERIALIZED (
 	SELECT set_config('synchronous_commit', 'off', true) AS mode
 	FROM upd_play up
-	WHERE NOT up.should_flush
 )
 SELECT
 	up.id, up.user_id, up.auth_session_id, up.device_id, up.item_id, up.media_source_id, up.state,
