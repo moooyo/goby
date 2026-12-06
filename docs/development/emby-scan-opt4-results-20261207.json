@@ -1,0 +1,123 @@
+{
+  "commit": "ff17d136",
+  "date": "2026-12-07",
+  "feature_commit": "373406a4",
+  "host": "homelab-pve (10 vCPU, 12 GiB RAM, local ext4 only, zero NAS access)",
+  "methodology": "Zero-observer-tax host /sys/fs/cgroup accounting with persistent single pgx TCP drain verification (no docker exec psql during measurement). Full drain verified at meta_pending=0, seek_pending=0, and task_runs_active=0 on 100% locally generated ffmpeg corpus under /var/tmp.",
+  "quota": {
+    "combined": "8 vCPU / 6 GiB RAM (matching stock Emby 4.10.3.0)",
+    "goby": "6 vCPU / 4 GiB RAM",
+    "postgres_17": "2 vCPU / 2 GiB RAM"
+  },
+  "results": {
+    "cold_scan": {
+      "avg_cores": 1.716,
+      "db_verify": {
+        "entities": 8,
+        "episodes": 750,
+        "images": 528,
+        "meta_pending": 0,
+        "movies": 254,
+        "nfos": 1024,
+        "seek_pending": 0,
+        "subs": 1004
+      },
+      "end_anon_mib": 123.3,
+      "fg_wall_s": 9.851,
+      "full_wall_s": 12.774,
+      "peak_anon_mib": 136.2,
+      "per_container": {
+        "bench-goby": {
+          "cpu_avg_cores": 0.901,
+          "cpu_s": 11.51,
+          "end_anon_mib": 20.5,
+          "peak_anon_mib": 34.1,
+          "read_mib": 86.9,
+          "write_mib": 0
+        },
+        "bench-goby-pg": {
+          "cpu_avg_cores": 0.815,
+          "cpu_s": 10.418,
+          "end_anon_mib": 102.8,
+          "peak_anon_mib": 102.8,
+          "read_mib": 0,
+          "write_mib": 27.4
+        }
+      },
+      "read_mib": 86.9,
+      "total_cpu_s": 21.928,
+      "wall_s": 12.776,
+      "write_mib": 27.4
+    },
+    "incremental_scan": {
+      "avg_cores": 0.925,
+      "db_verify": {
+        "entities": 10,
+        "episodes": 750,
+        "images": 630,
+        "meta_pending": 0,
+        "movies": 305,
+        "nfos": 1075,
+        "seek_pending": 0,
+        "subs": 1055
+      },
+      "end_anon_mib": 199.5,
+      "fg_wall_s": 1.944,
+      "full_wall_s": 2.85,
+      "peak_anon_mib": 226.5,
+      "per_container": {
+        "bench-goby": {
+          "cpu_avg_cores": 0.376,
+          "cpu_s": 1.073,
+          "end_anon_mib": 21.1,
+          "peak_anon_mib": 48.5,
+          "read_mib": 2.2,
+          "write_mib": 0
+        },
+        "bench-goby-pg": {
+          "cpu_avg_cores": 0.549,
+          "cpu_s": 1.564,
+          "end_anon_mib": 178.3,
+          "peak_anon_mib": 178.3,
+          "read_mib": 0,
+          "write_mib": 3.2
+        }
+      },
+      "read_mib": 2.2,
+      "total_cpu_s": 2.638,
+      "wall_s": 2.851,
+      "write_mib": 3.2
+    },
+    "system": "goby-opt4-exact-zero-observer-tax",
+    "timestamp": "2026-12-07T01:49:53+08:00",
+    "warm_rescan": {
+      "avg_cores": 0.913,
+      "end_anon_mib": 178.9,
+      "fg_wall_s": 0.769,
+      "full_wall_s": 0.87,
+      "peak_anon_mib": 178.9,
+      "per_container": {
+        "bench-goby": {
+          "cpu_avg_cores": 0.362,
+          "cpu_s": 0.315,
+          "end_anon_mib": 23.6,
+          "peak_anon_mib": 23.6,
+          "read_mib": 0,
+          "write_mib": 0
+        },
+        "bench-goby-pg": {
+          "cpu_avg_cores": 0.551,
+          "cpu_s": 0.48,
+          "end_anon_mib": 155.3,
+          "peak_anon_mib": 155.3,
+          "read_mib": 0,
+          "write_mib": 0.8
+        }
+      },
+      "read_mib": 0,
+      "total_cpu_s": 0.795,
+      "wall_s": 0.871,
+      "write_mib": 0.8
+    }
+  }
+}
