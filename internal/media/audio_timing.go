@@ -155,12 +155,9 @@ type audioTimingScan struct {
 	pending int
 }
 
-// parseAudioTiming keeps only one JSON record and a bounded packet association
-// window. It never mutates info unless every audio stream is proven exact.
-func parseAudioTiming(reader io.Reader, info Info) (Info, error) {
-	return parseAudioTimingWithOgg(reader, info, nil)
-}
-
+// parseAudioTimingWithOgg keeps only one JSON record and a bounded packet
+// association window. It never mutates info unless every audio stream is
+// proven exact.
 func parseAudioTimingWithOgg(reader io.Reader, info Info, ogg *oggAudioEvidence) (Info, error) {
 	audioOnly, reason := audioTimingSupport(info)
 	if !audioOnly {

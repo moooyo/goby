@@ -155,6 +155,13 @@ func (s *Store) GetOwnProfilePin(ctx context.Context, actor Principal, userID st
 // GetOwnProfileConfiguration reads the configuration and decrypted profile PIN
 // under one account lock so a mixed preference patch has no torn projection.
 func (s *Store) GetOwnProfileConfiguration(ctx context.Context, actor Principal, userID string) (json.RawMessage, string, error) {
+	return s.readOwnProfileConfigurationWith(ctx, actor, userID, func(tx pgx.Tx, _ bool) error {
+		_, err := lockClientSession(ctx, tx, actor, false)
+		return err
+	})
+}
+
+func (s *Store) readOwnProfileConfigurationWith(ctx context.Context, actor Principal, userID string, authorize func(tx pgx.Tx, lock bool) error) (json.RawMessage, string, error) {
 	if !validManagedActor(actor) || actor.Kind != "emby" || actor.User.ID != userID {
 		return nil, "", ErrUnauthorized
 	}
@@ -163,14 +170,14 @@ func (s *Store) GetOwnProfileConfiguration(ctx context.Context, actor Principal,
 		return nil, "", err
 	}
 	defer rollback(tx)
-	if _, err := lockClientSession(ctx, tx, actor, false); err != nil {
+	if err := authorize(tx, true); err != nil {
 		return nil, "", err
 	}
 	configuration, pin, err := s.readProfileConfiguration(ctx, tx, userID)
 	if err != nil {
 		return nil, "", err
 	}
-	if _, err := lockClientSession(ctx, tx, actor, false); err != nil {
+	if err := authorize(tx, false); err != nil {
 		return nil, "", err
 	}
 	if err := tx.Commit(ctx); err != nil {

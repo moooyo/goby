@@ -61,18 +61,10 @@ type SubtitleTimelineProgress struct {
 	TotalTracks     int
 }
 
-// GenerateSubtitleTimelines borrows the authorized source descriptor and emits
-// one GSTL artifact only after every admitted internal bitmap track succeeds.
-// Each decoder raster is discarded synchronously after collecting its interval;
-// no PNG encoding, OCR engine, video decoder, or language model is involved.
-// The caller owns atomic publication and must discard output on any error.
-func GenerateSubtitleTimelines(ctx context.Context, config BitmapSubtitleConfig, input *os.File, info Info, output io.Writer, progress func(SubtitleTimelineProgress)) (summary SubtitleTimelineSummary, resultErr error) {
-	return GenerateSubtitleTimelinesWithExternal(ctx, config, input, info, nil, output, progress)
-}
-
-// GenerateSubtitleTimelinesWithExternal combines internal bitmap streams with
-// authorized sidecars. Every track must succeed before any output is emitted.
-// Internal-only generations retain the legacy profile and byte format.
+// GenerateSubtitleTimelinesWithExternal borrows the authorized source
+// descriptor and combines internal bitmap streams with authorized sidecars.
+// Every track must succeed before any output is emitted. Internal-only
+// generations retain the legacy profile and byte format.
 func GenerateSubtitleTimelinesWithExternal(ctx context.Context, config BitmapSubtitleConfig, input *os.File, info Info, external []ExternalSubtitleTimelineInput, output io.Writer, progress func(SubtitleTimelineProgress)) (summary SubtitleTimelineSummary, resultErr error) {
 	if ctx == nil || output == nil {
 		return summary, fmt.Errorf("%w: missing timeline context or output", ErrBitmapSubtitle)

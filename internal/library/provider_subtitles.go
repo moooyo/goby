@@ -162,10 +162,6 @@ func (s *Store) checkWritableSubtitleTarget(ctx context.Context, actor *identity
 // A real exclusive create checks mount flags and effective filesystem access,
 // including ACLs. Cleanup ignores cancellation, checks the private name against
 // the still-open inode, and contributes close or removal failures to the error.
-func probeWritableSubtitleParent(ctx context.Context, parent *os.Root) (err error) {
-	return probeWritableSubtitleParentOwned(ctx, parent, nil)
-}
-
 func probeWritableSubtitleParentOwned(ctx context.Context, parent *os.Root, prepared *preparedProviderSubtitle) (err error) {
 	if ctx == nil || parent == nil {
 		return ErrInvalidInput

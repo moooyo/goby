@@ -95,14 +95,6 @@ func TestHTTPGeneratedWindowDirectServeCachedFastPathSkipsRedirectAndEnforcesPol
 		t.Fatalf("cached V3 ranged GET verifyCached calls = %d, want 2", fastAuthCalls.Load())
 	}
 
-	// Verify no lingering redirect handoff pins were retained.
-	graph.session.mu.Lock()
-	binding := graph.session.windowGraph.slots[15]
-	graph.session.mu.Unlock()
-	if binding.redirectPins[0] != nil || !binding.redirectedUntil.IsZero() {
-		t.Fatal("direct-served V3 slot retained a redirect handoff pin")
-	}
-
 	// Revoking playback permission must immediately deny cached logical GETs.
 	h.policy(t, false)
 	denied := hlsGeneratedWindowHTTPRequest(t, h, http.MethodGet, graph.mediaURLs[0][15], nil, nil)

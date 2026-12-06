@@ -14,6 +14,18 @@ import (
 	"github.com/moooyo/goby/internal/media"
 )
 
+func (state *scanState) folderLocalMetadata(relative, metadataPath, itemType string, index int) (_ localMetadata, resultErr error) {
+	if metadataPath == "" {
+		return localMetadata{}, nil
+	}
+	source, err := state.prepareFolderSource(metadataPath)
+	if err != nil {
+		return localMetadata{}, scanReadFailure(err)
+	}
+	defer func() { resultErr = errors.Join(resultErr, source.Close()) }()
+	return state.folderLocalMetadataWithSource(relative, metadataPath, itemType, index, source, nil, false)
+}
+
 func TestLocalNFOObservationRejectsSameInodeRewriteWithRestoredModifiedTime(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "Film.nfo")
 	if err := os.WriteFile(path, []byte(`<movie><title>First</title></movie>`), 0o600); err != nil {

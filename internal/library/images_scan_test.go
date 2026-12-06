@@ -275,7 +275,7 @@ func TestInspectLocalImageDetectsChangesAndRejectsUnsupportedSources(t *testing.
 	}
 	defer root.Close()
 	state := &scanState{task: &scanTask{ctx: context.Background()}, root: libraryRoot{path: directory}}
-	source, err := state.inspectLocalImage(root, ".", "poster.png")
+	source, err := state.inspectLocalImageContext(state.task.ctx, root, ".", "poster.png")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -289,13 +289,17 @@ func TestInspectLocalImageDetectsChangesAndRejectsUnsupportedSources(t *testing.
 	if err := os.WriteFile(filepath.Join(directory, "poster.svg"), []byte(`<svg xmlns="http://www.w3.org/2000/svg"/>`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := state.inspectLocalImage(root, ".", "poster.svg"); err == nil {
+	if _, err := state.inspectLocalImageContext(state.task.ctx, root, ".", "poster.svg"); err == nil {
 		t.Fatal("an SVG candidate was accepted")
 	}
 	if err := os.Truncate(path, maxLocalImageBytes+1); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := state.inspectLocalImage(root, ".", "poster.png"); err == nil {
+	if _, err := state.inspectLocalImageContext(state.task.ctx, root, ".", "poster.png"); err == nil {
 		t.Fatal("an oversized source reached image decoding")
 	}
+}
+
+func (state *scanState) scanImages(itemID, itemType, relative string, isFolder bool) error {
+	return state.scanImagesWithKnownAbsence(itemID, itemType, relative, isFolder, false)
 }

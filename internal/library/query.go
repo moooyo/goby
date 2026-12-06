@@ -694,17 +694,6 @@ func (s *Store) ListUserLibrariesFor(ctx context.Context, subject Subject) ([]Li
 	return libraries, nil
 }
 
-// A stable snapshot keeps policy checks, total counts, and page contents aligned.
-func (s *Store) beginUserRead(ctx context.Context, userID string) (pgx.Tx, libraryAccess, error) {
-	if strings.TrimSpace(userID) == "" || strings.ContainsRune(userID, '\x00') {
-		return nil, libraryAccess{}, ErrInvalidInput
-	}
-	if s == nil {
-		return nil, libraryAccess{}, ErrUnavailable
-	}
-	return s.beginUserReadOnPool(ctx, userID, s.pool)
-}
-
 const beginUserReadSQL = `SELECT is_administrator, is_disabled, policy,
 	NOT (EXISTS(SELECT 1 FROM item_theme_resources LIMIT 1) OR EXISTS(SELECT 1 FROM theme_reserved_paths LIMIT 1)),
 	NOT (EXISTS(SELECT 1 FROM item_extra_resources LIMIT 1) OR EXISTS(SELECT 1 FROM extra_reserved_paths LIMIT 1)),

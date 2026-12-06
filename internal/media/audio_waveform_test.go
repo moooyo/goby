@@ -13,6 +13,8 @@ import (
 	"testing"
 )
 
+const analysisTestAudioPackets = "demuxer -> ist_index:0:1 type:audio pkt_pts:1000 pkt_pts_time:1 pkt_dts:1000 pkt_dts_time:1 duration:1 duration_time:0.001\n"
+
 func waveformTestPCM(frames int, values ...float32) []byte {
 	result := make([]byte, frames*len(values)*4)
 	for index := range frames {
@@ -146,7 +148,7 @@ func TestAudioWaveformRejectsOverlapNonfiniteAndDoesNotResample(t *testing.T) {
 	if err := dts.add(263000, waveformTestPCM(512, .1, .1, .1, .1, .1, .1)); !errors.Is(err, ErrAnalysisUnproven) {
 		t.Fatal("overlap beyond 2 ms jitter bound accepted")
 	}
-	args := strings.Join(audioWaveformArgs(Stream{Index: 7, Channels: 6, SampleRate: 48000}), " ")
+	args := strings.Join(audioWaveformArgsForContainer("", Stream{Index: 7, Channels: 6, SampleRate: 48000}), " ")
 	for _, forbidden := range []string{"-ac ", "-ar ", "asetnsamples", "-ss ", "aresample="} {
 		if strings.Contains(args, forbidden) {
 			t.Fatalf("waveform path loses source samples or gaps: %s", forbidden)
@@ -210,7 +212,7 @@ func TestAudioWaveformAllOriginalStreamsRemainSelected(t *testing.T) {
 
 func TestAudioWaveformLogIsBoundedAndReleasesMissingMetadata(t *testing.T) {
 	stream := Stream{Index: 1, CodecType: "audio", Channels: 2, SampleRate: 48000, TimeBase: "1/1000"}
-	log, err := newAudioWaveformLog(stream, TicksPerSecond)
+	log, err := newAudioWaveformLogForContainer("", stream, TicksPerSecond)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,12 +234,12 @@ func TestAudioWaveformLogIsBoundedAndReleasesMissingMetadata(t *testing.T) {
 	if err := log.result(); err != nil {
 		t.Fatal(err)
 	}
-	bad, _ := newAudioWaveformLog(stream, TicksPerSecond)
+	bad, _ := newAudioWaveformLogForContainer("", stream, TicksPerSecond)
 	bad.Close(context.Canceled)
 	if _, err := bad.next(context.Background()); !errors.Is(err, context.Canceled) {
 		t.Fatal("closed waiter blocked or ignored cancellation")
 	}
-	bad, _ = newAudioWaveformLog(stream, TicksPerSecond)
+	bad, _ = newAudioWaveformLogForContainer("", stream, TicksPerSecond)
 	if _, err := bad.Write(bytes.Repeat([]byte{'x'}, (16<<10)+1)); !errors.Is(err, ErrAnalysisBudget) {
 		t.Fatal("unbounded log line")
 	}

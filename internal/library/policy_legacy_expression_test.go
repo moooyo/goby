@@ -11,7 +11,7 @@ import (
 // oracle. Keep it separate from the production builder so equivalence tests
 // cannot accidentally compare the optimized predicate with itself.
 func legacyItemPolicySQL(access libraryAccess, alias string) string {
-	conditions := []string{collectionAccessSQL(alias, access.userID, access.administrator)}
+	conditions := []string{collectionAccessSQLWithUser(alias, policySQLString(access.userID), access.administrator)}
 	if !access.policy.AllowsFeature(identity.FeaturePlaylists) {
 		conditions = append(conditions, alias+".type <> 'Playlist'")
 	}

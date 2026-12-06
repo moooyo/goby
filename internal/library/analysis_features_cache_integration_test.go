@@ -10,6 +10,11 @@ import (
 	"github.com/moooyo/goby/internal/introdetect"
 )
 
+func loadAnalysisFeatureCache(tx OwnedTx, source AnalysisSource, profileFingerprint string) (AnalysisFeatures, bool, error) {
+	value, _, found, err := loadAnalysisFeatureCacheWithKey(tx, source, profileFingerprint)
+	return value, found, err
+}
+
 func analysisCacheTestFeatures() AnalysisFeatures {
 	return AnalysisFeatures{ContentSHA256: strings.Repeat("a1", 32), AlgorithmProfile: "analysis-cache-test-v1",
 		Audio:  []introdetect.AudioSample{{StartTicks: 0, EndTicks: introdetect.TicksPerSecond, Fingerprint: 0xa55aa55a}},

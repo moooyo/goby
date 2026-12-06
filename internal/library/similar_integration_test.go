@@ -37,7 +37,7 @@ func similarInsert(t *testing.T, ctx context.Context, store *Store, id, kind, pa
 		id, libraryID, parent, kind, folder, raw); err != nil {
 		t.Fatalf("insert similar catalog fixture: %v", err)
 	}
-	if err := syncItemEntities(ctx, tx, id, raw); err != nil {
+	if _, err := tx.Exec(ctx, "SELECT sync_catalog_item_entities($1, $2::jsonb)", id, raw); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Commit(ctx); err != nil {

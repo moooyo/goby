@@ -30,14 +30,6 @@ func hlsArtifactURL(session *hlsSession, resource, name, token string, start int
 	return hlsSessionURL(session, resource, "hls2/"+session.id+"/"+name, token, start)
 }
 
-func hlsGeneratedMaster(session *hlsSession, resource, token string, start int64) ([]byte, error) {
-	view, err := hlsSubtitleRequestView(nil, session)
-	if err != nil {
-		return nil, err
-	}
-	return hlsGeneratedMasterView(session, resource, token, start, view, "")
-}
-
 func hlsGeneratedMasterView(session *hlsSession, resource, token string, start int64, view playback.HLSSubtitleView, startupAttempt string) ([]byte, error) {
 	plan := session.key.plan
 	var result strings.Builder

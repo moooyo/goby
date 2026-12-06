@@ -2,7 +2,6 @@ package media
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -283,41 +282,6 @@ func TestAnalysisGeometryDistinguishesSourceAndFinalPixelBudgets(t *testing.T) {
 		geometry := analysisDisplayGeometry{width: 1920, height: 1080, sarNumerator: ratio[0], sarDenominator: ratio[1]}
 		if _, err := geometry.previewHeight(400, DefaultAnalysisLimits()); !errors.Is(err, ErrAnalysisBudget) {
 			t.Fatalf("extreme SAR %v was not budget-rejected: %v", ratio, err)
-		}
-	}
-}
-
-func TestAnalysisGeometryBindsRotatedSourceSARAndExplicitFilter(t *testing.T) {
-	info, stream := visualAnalysisTestInfo()
-	limits := DefaultAnalysisLimits()
-	geometry, err := parseAnalysisGeometry(bytes.NewReader(analysisGeometryTestDocument(t, stream, "4:3", 90)), stream, limits)
-	if err != nil {
-		t.Fatal(err)
-	}
-	plan, err := analysisVisualOptions(info, VisualAnalysisOptions{}, limits)
-	if err != nil {
-		t.Fatal(err)
-	}
-	plan.geometry = geometry
-	log, err := newAnalysisVisualLog(info, stream, plan, limits)
-	if err != nil {
-		t.Fatal(err)
-	}
-	text := visualAnalysisTestTranscript()
-	text = strings.ReplaceAll(text, "s:1920x1080", "s:1080x1920")
-	text = strings.ReplaceAll(text, "sar:1/1", "sar:3/4")
-	if _, err := log.Write([]byte(text)); err != nil {
-		t.Fatal(err)
-	}
-	log.Close(nil)
-	if err := readAnalysisVisualFrames(context.Background(), bytes.NewReader(make([]byte, 3*32*32)), log,
-		func(analysisVisualFrame, []byte) error { return nil }); err != nil || log.result() != nil {
-		t.Fatalf("proved rotated SAR was rejected: %v / %v", err, log.result())
-	}
-	args := strings.Join(buildAnalysisVisualArgs(info, stream, plan, limits), " ")
-	for _, required := range []string{"-noautorotate", "transpose=clock,sidedata=mode=delete,showinfo@analysis_source", "scale=32:32:flags=area,setsar=1,format=gray"} {
-		if !strings.Contains(args, required) {
-			t.Errorf("missing explicit display transform %q", required)
 		}
 	}
 }

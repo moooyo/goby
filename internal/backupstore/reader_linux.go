@@ -6,6 +6,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/moooyo/goby/internal/pinnedfs"
 	"golang.org/x/sys/unix"
 )
 
@@ -51,8 +52,8 @@ func (s *Store) snapshot(ctx context.Context, id, expectedDigest string) (*Snaps
 		f.Close()
 		return nil, s.unhealthy(ErrIntegrity)
 	}
-	snapshot := &Snapshot{file: f, ctx: ctx, name: id + ".age", size: rec.Metadata.Size, modTime: time.Unix(int64(st.Mtim.Sec), int64(st.Mtim.Nsec)).UTC(), failure: s.markDegraded}
-	snapshot.release = func(reader *Snapshot, closeErr error) {
+	snapshot := &Snapshot{Snapshot: pinnedfs.NewSnapshot(f, ctx, id+".age", rec.Metadata.Size, time.Unix(int64(st.Mtim.Sec), int64(st.Mtim.Nsec)).UTC(), ErrUnavailable, ErrInvalid, ErrIntegrity, true, s.markDegraded)}
+	snapshot.Release = func(closeErr error) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		// Reader retirement and its failure become visible in one observation.
@@ -60,12 +61,10 @@ func (s *Store) snapshot(ctx context.Context, id, expectedDigest string) (*Snaps
 		if closeErr != nil {
 			s.degraded = true
 		}
-		delete(s.readers, reader)
+		delete(s.readers, snapshot)
 	}
 	s.readers[snapshot] = id
-	snapshot.mu.Lock()
-	snapshot.stop = context.AfterFunc(ctx, func() { _ = snapshot.Close() })
-	snapshot.mu.Unlock()
+	snapshot.Arm(ctx)
 	return snapshot, nil
 }
 
@@ -80,7 +79,7 @@ func (s *Store) Verify(ctx context.Context, id, expectedDigest string, summary S
 		return Metadata{}, err
 	}
 	defer snapshot.Close()
-	digest, err := hashFile(ctx, snapshot.file, snapshot.size)
+	digest, err := hashFile(ctx, snapshot.File, snapshot.Size())
 	if err != nil {
 		return Metadata{}, err
 	}

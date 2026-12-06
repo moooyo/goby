@@ -149,7 +149,7 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	if err != nil {
 		return fmt.Errorf("begin schema migration: %w", err)
 	}
-	defer rollback(tx)
+	defer Rollback(tx)
 	// Data backfills may exceed the ordinary pool statement timeout. SET LOCAL
 	// limits this exception to the transaction; the context still bounds every
 	// query and lock wait, and COMMIT or ROLLBACK restores connection settings.
@@ -225,7 +225,9 @@ func SchemaVersion(ctx context.Context, pool *pgxpool.Pool) (int64, error) {
 	return version, nil
 }
 
-func rollback(tx pgx.Tx) {
+// Rollback aborts a transaction with a bounded timeout, ignoring any error
+// (such as pgx.ErrTxClosed after a preceding Commit).
+func Rollback(tx pgx.Tx) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = tx.Rollback(ctx)

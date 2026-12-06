@@ -35,7 +35,7 @@ func TestBackgroundClipWindowAndDisplayGeometry(t *testing.T) {
 		{analysisDisplayGeometry{width: 1080, height: 1920, sarNumerator: 1, sarDenominator: 1}, 404, 720},
 		{analysisDisplayGeometry{width: 720, height: 576, sarNumerator: 16, sarDenominator: 15}, 960, 720},
 	} {
-		width, height, err := backgroundClipDimensions(test.geometry, DefaultAnalysisLimits())
+		width, height, err := backgroundClipDimensionsWithWidth(test.geometry, 1280, DefaultAnalysisLimits())
 		if err != nil || width != test.width || height != test.height {
 			t.Fatalf("display geometry = %d x %d, %v", width, height, err)
 		}
@@ -156,7 +156,7 @@ func TestBackgroundClipDecodedPicturesRejectBlackStaticAndIncomplete(t *testing.
 
 func TestBackgroundClipArgsKeepSourceAndOutputBounded(t *testing.T) {
 	stream := backgroundClipTestStream()
-	plan, err := planBackgroundClip(Info{DurationTicks: 180 * TicksPerSecond}, stream, analysisSquareGeometry(stream), 30*TicksPerSecond, 25*TicksPerSecond, DefaultAnalysisLimits())
+	plan, err := planBackgroundClipWithOptions(Info{DurationTicks: 180 * TicksPerSecond}, stream, analysisSquareGeometry(stream), 30*TicksPerSecond, 25*TicksPerSecond, BackgroundClipOptions{}, DefaultAnalysisLimits())
 	if err != nil {
 		t.Fatal(err)
 	}

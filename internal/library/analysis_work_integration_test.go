@@ -74,7 +74,7 @@ func (f analysisWorkFixture) admit(t *testing.T, key string, items []string, exe
 		execution = executions[0]
 	}
 	err = f.store.WithOwnedTx(f.ctx, func(tx OwnedTx) error {
-		binding, err := PrepareAnalysis(tx, key, selection, execution)
+		binding, err := PrepareAnalysisWithOptions(tx, key, selection, execution, AnalysisAdmissionOptions{})
 		if err != nil {
 			return err
 		}

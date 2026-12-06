@@ -210,10 +210,6 @@ func backgroundClipWindow(info Info, start, duration int64) error {
 	return nil
 }
 
-func planBackgroundClip(info Info, stream Stream, geometry analysisDisplayGeometry, start, duration int64, limits AnalysisLimits) (backgroundClipPlan, error) {
-	return planBackgroundClipWithOptions(info, stream, geometry, start, duration, BackgroundClipOptions{}, limits)
-}
-
 func planBackgroundClipWithOptions(info Info, stream Stream, geometry analysisDisplayGeometry, start, duration int64, options BackgroundClipOptions, limits AnalysisLimits) (backgroundClipPlan, error) {
 	if err := backgroundClipWindow(info, start, duration); err != nil {
 		return backgroundClipPlan{}, err
@@ -258,10 +254,6 @@ func planBackgroundClipWithOptions(info Info, stream Stream, geometry analysisDi
 		}
 	}
 	return plan, nil
-}
-
-func backgroundClipDimensions(geometry analysisDisplayGeometry, limits AnalysisLimits) (int, int, error) {
-	return backgroundClipDimensionsWithWidth(geometry, 1280, limits)
 }
 
 func backgroundClipDimensionsWithWidth(geometry analysisDisplayGeometry, maxWidth int, limits AnalysisLimits) (int, int, error) {

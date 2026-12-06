@@ -84,7 +84,6 @@ func (h *hlsRuntime) generatedWindowSlotResource(ctx context.Context, session *h
 			session.mu.Unlock()
 			return empty, nil, errHLSRequestInvalid
 		}
-		h.releaseExpiredGeneratedWindowPinsLocked(session, time.Now())
 		// A foreground request for a different slot immediately supersedes any
 		// speculative background prefetch so user/session quota frees at once.
 		if graph.prefetchCancel != nil && graph.prefetchSlot != number {
@@ -112,12 +111,6 @@ func (h *hlsRuntime) generatedWindowSlotResource(ctx context.Context, session *h
 			}
 			session.mu.Lock()
 			if session.windowGraph == graph {
-				if current, found := graph.slots[number]; found && current.producer.ownership == binding.producer.ownership && current.sharedKey == binding.sharedKey && time.Now().Before(current.redirectedUntil) {
-					// A missing sibling cannot revoke an already issued redirect
-					// for another rendition of this same complete job.
-					session.mu.Unlock()
-					return empty, nil, openErr
-				}
 				h.discardGeneratedWindowBindingLocked(session, number, binding)
 			}
 			session.mu.Unlock()
@@ -196,7 +189,7 @@ func (h *hlsRuntime) generatedWindowSlotResource(ctx context.Context, session *h
 								if _, exists := graph.slots[number]; !exists {
 									attachErr = graph.rememberBinding(session.id, sharedBinding)
 									if attachErr == nil {
-										if !h.makeGeneratedWindowSharedRoomLocked(session, time.Now()) {
+										if !h.makeGeneratedWindowSharedRoomLocked(session) {
 											attachErr = transcode.ErrBusy
 										} else {
 											graph.slots[number] = sharedBinding
@@ -281,7 +274,7 @@ func (h *hlsRuntime) generatedWindowSlotResource(ctx context.Context, session *h
 				continue
 			}
 		}
-		if !h.generatedWindowRoomAvailableLocked(session, time.Now()) {
+		if !h.generatedWindowRoomAvailableLocked(session) {
 			session.mu.Unlock()
 			return empty, nil, transcode.ErrBusy
 		}
@@ -409,7 +402,7 @@ func (h *hlsRuntime) runGeneratedWindowSlotAdmission(session *hlsSession, graph 
 		producer, ownershipErr := h.ownProducer(session.key.scope, record.ID, hlsGeneratedWindowProducer, hlsGeneratedWindowProducer)
 		if ownershipErr != nil {
 			err = ownershipErr
-		} else if producer.ownership.production || !h.makeGeneratedWindowRoomLocked(session, time.Now()) {
+		} else if producer.ownership.production || !h.makeGeneratedWindowRoomLocked(session) {
 			h.releaseProducer(session.key.scope, producer)
 			cleanupHandled = true
 			err = transcode.ErrBusy
@@ -443,19 +436,6 @@ func (h *hlsRuntime) discardGeneratedWindowBindingLocked(session *hlsSession, nu
 	if !found || current.producer.id != expected.producer.id || current.producer.ownership != expected.producer.ownership || current.sharedKey != expected.sharedKey {
 		return
 	}
-	for _, pin := range current.redirectPins {
-		if pin != nil {
-			h.releaseGeneratedWindowPinLocked(session, pin)
-		}
-	}
-	for _, pin := range current.initializationPins {
-		if pin != nil {
-			h.releaseGeneratedWindowPinLocked(session, pin)
-		}
-	}
-	if current.redirectPin != nil {
-		h.releaseGeneratedWindowPinLocked(session, current.redirectPin)
-	}
 	delete(graph.slots, number)
 	notifyHLSBufferThrottleLocked(session)
 	if current.sharedKey != "" {
@@ -472,13 +452,13 @@ func (h *hlsRuntime) discardGeneratedWindowBindingLocked(session *hlsSession, nu
 	}
 }
 
-func (h *hlsRuntime) generatedWindowEvictionCandidateLocked(session *hlsSession, now time.Time) (int, bool) {
+func (h *hlsRuntime) generatedWindowEvictionCandidateLocked(session *hlsSession) (int, bool) {
 	graph := session.windowGraph
 	if graph == nil {
 		return 0, false
 	}
-	// Shared-cache bindings hold no per-session producer lease or redirect pin
-	// and can always be detached from the session slot table first.
+	// Shared-cache bindings hold no per-session producer lease and can always
+	// be detached from the session slot table first.
 	for number, binding := range graph.slots {
 		if binding.sharedKey != "" {
 			return number, true
@@ -493,7 +473,7 @@ func (h *hlsRuntime) generatedWindowEvictionCandidateLocked(session *hlsSession,
 			continue
 		}
 		for number, binding := range graph.slots {
-			if binding.producer.ownership == producer.ownership && !now.Before(binding.redirectedUntil) {
+			if binding.producer.ownership == producer.ownership {
 				return number, true
 			}
 		}
@@ -501,23 +481,22 @@ func (h *hlsRuntime) generatedWindowEvictionCandidateLocked(session *hlsSession,
 	return 0, false
 }
 
-func (h *hlsRuntime) generatedWindowRoomAvailableLocked(session *hlsSession, now time.Time) bool {
+func (h *hlsRuntime) generatedWindowRoomAvailableLocked(session *hlsSession) bool {
 	if session.windowGraph == nil {
 		return false
 	}
 	if len(session.producers) < maxHLSProducers && len(session.windowGraph.slots) < maxHLSProducers {
 		return true
 	}
-	_, available := h.generatedWindowEvictionCandidateLocked(session, now)
+	_, available := h.generatedWindowEvictionCandidateLocked(session)
 	return available
 }
 
-func (h *hlsRuntime) makeGeneratedWindowRoomLocked(session *hlsSession, now time.Time) bool {
-	h.releaseExpiredGeneratedWindowPinsLocked(session, now)
+func (h *hlsRuntime) makeGeneratedWindowRoomLocked(session *hlsSession) bool {
 	if len(session.producers) < maxHLSProducers && len(session.windowGraph.slots) < maxHLSProducers {
 		return true
 	}
-	number, available := h.generatedWindowEvictionCandidateLocked(session, now)
+	number, available := h.generatedWindowEvictionCandidateLocked(session)
 	if !available {
 		return false
 	}
@@ -528,12 +507,11 @@ func (h *hlsRuntime) makeGeneratedWindowRoomLocked(session *hlsSession, now time
 // makeGeneratedWindowSharedRoomLocked ensures room in graph.slots for a shared
 // cache binding. Shared bindings consume no per-session producer slot, so a
 // full session.producers list never blocks attaching a shared cache hit.
-func (h *hlsRuntime) makeGeneratedWindowSharedRoomLocked(session *hlsSession, now time.Time) bool {
-	h.releaseExpiredGeneratedWindowPinsLocked(session, now)
+func (h *hlsRuntime) makeGeneratedWindowSharedRoomLocked(session *hlsSession) bool {
 	if len(session.windowGraph.slots) < maxHLSProducers {
 		return true
 	}
-	number, available := h.generatedWindowEvictionCandidateLocked(session, now)
+	number, available := h.generatedWindowEvictionCandidateLocked(session)
 	if !available {
 		return false
 	}
@@ -597,7 +575,6 @@ func (h *hlsRuntime) openCachedGeneratedWindowResource(ctx context.Context, sess
 		session.mu.Unlock()
 		return empty, nil, false, errHLSRequestInvalid
 	}
-	h.releaseExpiredGeneratedWindowPinsLocked(session, time.Now())
 	binding, cached := graph.slots[resource.number]
 	paused := session.demand.paused
 	var sharedPlan transcode.Plan
@@ -638,7 +615,7 @@ func (h *hlsRuntime) openCachedGeneratedWindowResource(ctx context.Context, sess
 			if _, exists := graph.slots[resource.number]; !exists {
 				attachErr = graph.rememberBinding(session.id, sharedBinding)
 				if attachErr == nil {
-					if !h.makeGeneratedWindowSharedRoomLocked(session, time.Now()) {
+					if !h.makeGeneratedWindowSharedRoomLocked(session) {
 						attachErr = transcode.ErrBusy
 					} else {
 						graph.slots[resource.number] = sharedBinding
@@ -673,10 +650,6 @@ func (h *hlsRuntime) openCachedGeneratedWindowResource(ctx context.Context, sess
 	}
 	session.mu.Lock()
 	if session.windowGraph == graph {
-		if current, found := graph.slots[resource.number]; found && current.producer.ownership == binding.producer.ownership && current.sharedKey == binding.sharedKey && time.Now().Before(current.redirectedUntil) {
-			session.mu.Unlock()
-			return empty, nil, false, openErr
-		}
 		h.discardGeneratedWindowBindingLocked(session, resource.number, binding)
 	}
 	session.mu.Unlock()
@@ -726,153 +699,4 @@ func (h *hlsRuntime) verifyGeneratedWindowDirectPin(ctx context.Context, session
 	}
 	session.accessed = time.Now()
 	return stat, nil
-}
-
-// commitGeneratedWindowRedirect consumes a caller-owned pin on every outcome.
-// A previously retained alias carries no new ownership and remains its graph's
-// responsibility even when a malformed alias request is rejected. At most one
-// pin per rendition of a bounded slot survives the response. Maintenance releases
-// expired pins; no per-redirect goroutine or timer is created here.
-func (h *hlsRuntime) commitGeneratedWindowRedirect(ctx context.Context, session *hlsSession, graphID string, binding hlsGeneratedWindowBinding, pin *transcode.ReadHandle) error {
-	if pin == nil {
-		return transcode.ErrOutputUnavailable
-	}
-	transferred := false
-	defer func() {
-		if !transferred {
-			h.closeUnretainedGeneratedWindowPin(session, pin)
-		}
-	}()
-	if ctx == nil || session == nil {
-		return transcode.ErrInvalidOptions
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if pin.EncodingID() != binding.producer.id {
-		return transcode.ErrJobNotFound
-	}
-	stat, err := pin.Stat()
-	if err != nil {
-		return err
-	}
-	identity, err := media.VideoSeekSourceIdentity(stat)
-	if err != nil || identity != binding.artifactIdentity {
-		return transcode.ErrInvalidInput
-	}
-	session.mu.Lock()
-	defer session.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if session.closed || session.ctx.Err() != nil || graphID != session.id {
-		return transcode.ErrJobNotFound
-	}
-	current, owned := h.generatedWindowBindingLocked(session, binding.producer.id, binding.artifactName)
-	if !owned || current.producer.ownership != binding.producer.ownership || current.plan != binding.plan ||
-		current.artifactIdentity != binding.artifactIdentity || current.closure != binding.closure ||
-		current.artifactNames != binding.artifactNames || current.artifactIdentities != binding.artifactIdentities ||
-		current.artifacts != binding.artifacts || current.nativeEmission != binding.nativeEmission {
-		return transcode.ErrJobNotFound
-	}
-	number := planNumber(current.plan)
-	root, owned := session.windowGraph.slots[number]
-	if !owned || root.producer.ownership != binding.producer.ownership {
-		return transcode.ErrJobNotFound
-	}
-	variant, initialization := -1, false
-	if root.plan.HLS.SegmentType == "fmp4" {
-		resource, artifact, found := root.artifacts.selectExactName(root.producer.id, root.plan, binding.artifactName)
-		if found && artifact.identity == binding.artifactIdentity {
-			variant, initialization = resource.variant, resource.initialization
-		}
-	} else {
-		for index := 0; index < max(1, root.plan.HLS.RenditionCount); index++ {
-			if root.artifactNames[index] == binding.artifactName && root.artifactIdentities[index] == binding.artifactIdentity {
-				variant = index
-			}
-		}
-	}
-	if variant < 0 {
-		return transcode.ErrJobNotFound
-	}
-	now := time.Now()
-	if owner := h.generatedWindowPinOwner(pin); owner != nil {
-		if owner == session {
-			h.releaseExpiredGeneratedWindowPinsLocked(session, now)
-		}
-		return transcode.ErrOutputUnavailable
-	}
-	h.releaseExpiredGeneratedWindowPinsLocked(session, now)
-	root = session.windowGraph.slots[number]
-	target := &root.redirectPins[variant]
-	if initialization {
-		target = &root.initializationPins[variant]
-	}
-	if *target == nil {
-		if err := h.retainGeneratedWindowPinLocked(session, pin, binding.artifactIdentity); err != nil {
-			return err
-		}
-		*target = pin
-		transferred = true
-	} else if *target == pin {
-		return transcode.ErrOutputUnavailable
-	}
-	root.redirectedUntil = now.Add(hlsGeneratedWindowGrace)
-	session.windowGraph.slots[number] = root
-	session.accessed = time.Now()
-	return nil
-}
-
-func (h *hlsRuntime) releaseExpiredGeneratedWindowPinsLocked(session *hlsSession, now time.Time) {
-	if session.windowGraph == nil {
-		return
-	}
-	for number, binding := range session.windowGraph.slots {
-		if !now.Before(binding.redirectedUntil) {
-			for index, pin := range binding.initializationPins {
-				if pin != nil {
-					h.releaseGeneratedWindowPinLocked(session, pin)
-					binding.initializationPins[index] = nil
-				}
-			}
-			for index, pin := range binding.redirectPins {
-				if pin != nil {
-					h.releaseGeneratedWindowPinLocked(session, pin)
-					binding.redirectPins[index] = nil
-				}
-			}
-			if binding.redirectPin != nil {
-				h.releaseGeneratedWindowPinLocked(session, binding.redirectPin)
-				binding.redirectPin = nil
-			}
-			session.windowGraph.slots[number] = binding
-		}
-	}
-}
-
-func (h *hlsRuntime) releaseGeneratedWindowPinsLocked(session *hlsSession) {
-	if session.windowGraph == nil {
-		return
-	}
-	for number, binding := range session.windowGraph.slots {
-		for index, pin := range binding.initializationPins {
-			if pin != nil {
-				h.releaseGeneratedWindowPinLocked(session, pin)
-				binding.initializationPins[index] = nil
-			}
-		}
-		for index, pin := range binding.redirectPins {
-			if pin != nil {
-				h.releaseGeneratedWindowPinLocked(session, pin)
-				binding.redirectPins[index] = nil
-			}
-		}
-		if binding.redirectPin != nil {
-			h.releaseGeneratedWindowPinLocked(session, binding.redirectPin)
-			binding.redirectPin = nil
-		}
-		binding.redirectedUntil = time.Time{}
-		session.windowGraph.slots[number] = binding
-	}
 }

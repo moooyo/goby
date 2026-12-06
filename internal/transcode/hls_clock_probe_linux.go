@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 )
@@ -122,35 +121,10 @@ func MeasureHLSMuxClock(ctx context.Context, ffprobe string, initialization, seg
 	cmd.Stdin = io.MultiReader(readers...)
 	cmd.Stdout, cmd.Stderr = output, diagnostics
 	cmd.Env = processEnvironment()
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.WaitDelay = time.Second
-	var groupMu sync.Mutex
-	retired := false
-	cmd.Cancel = func() error {
-		groupMu.Lock()
-		defer groupMu.Unlock()
-		if retired {
-			return os.ErrProcessDone
-		}
-		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); errors.Is(err, syscall.ESRCH) {
-			return os.ErrProcessDone
-		} else {
-			return err
-		}
-	}
-	if err := cmd.Start(); err != nil {
+	runErr, waitErr, _ := runRetiredProcessGroup(processCtx, cmd)
+	if runErr != nil && cmd.Process == nil {
 		return 0, ErrStart
 	}
-	// WNOWAIT keeps the leader PID pinned while the entire group is retired,
-	// including descendants that inherited one of the probe's pipe endpoints.
-	waitErr := waitWithoutReaping(cmd.Process.Pid)
-	groupMu.Lock()
-	if !errors.Is(waitErr, syscall.ECHILD) {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
-	retired = true
-	groupMu.Unlock()
-	runErr := cmd.Wait()
 	output.finish()
 	diagnostics.finish()
 	if err := ctx.Err(); err != nil {

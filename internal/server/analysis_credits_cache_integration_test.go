@@ -215,7 +215,7 @@ func newCreditsCacheFixture(t *testing.T, options creditsCacheFixtureOptions) *c
 		IntroSkipperOptions: introskipper.DefaultOptions(), IntroProfile: "credits-cache-integration-v1;" + toolHash}
 	registry, err := tasks.NewExecutorRegistry(tasks.ExecutorRegistration{Key: library.TaskCreditsAnalysisKey, Name: "Credits cache fingerprint stage", Executor: fixture.executor,
 		AnalysisAdmission: func(tx library.OwnedTx, request tasks.AnalysisAdmissionRequest) (tasks.AnalysisAdmissionBinding, error) {
-			binding, err := library.PrepareAnalysis(tx, request.TaskKey, request.Selection, execution)
+			binding, err := library.PrepareAnalysisWithOptions(tx, request.TaskKey, request.Selection, execution, library.AnalysisAdmissionOptions{})
 			return tasks.AnalysisAdmissionBinding{ConfigurationFingerprint: binding.ConfigurationFingerprint, Bind: binding.Bind, SnapshotChildren: binding.SnapshotChildren}, err
 		}})
 	if err != nil {

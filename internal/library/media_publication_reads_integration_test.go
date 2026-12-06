@@ -97,7 +97,7 @@ func TestPublicationBarrierBlocksNewReadersOnlyForThePublishingItem(t *testing.T
 
 func TestPublicationBarrierRechecksAfterTheAuthorizedSnapshot(t *testing.T) {
 	fixture := mediaSourceTestCatalog(t, nil)
-	snapshot, err := fixture.store.readMediaSource(fixture.ctx, fixture.userID, fixture.item.ID, "")
+	snapshot, err := fixture.store.readMediaSourceFor(fixture.ctx, Subject{UserID: fixture.userID}, fixture.item.ID, "")
 	if err != nil {
 		t.Fatal(err)
 	}

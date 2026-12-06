@@ -2,10 +2,10 @@ package lifecycle
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"io"
+
+	"github.com/moooyo/goby/internal/pinnedfs"
 )
 
 const (
@@ -19,10 +19,7 @@ const (
 	maxMetadataBytes = 8 << 20
 )
 
-type identity struct {
-	Device uint64 `json:"device"`
-	Inode  uint64 `json:"inode"`
-}
+type identity = pinnedfs.Identity
 
 type marker struct {
 	Version      int      `json:"version"`
@@ -71,22 +68,8 @@ type activationJournal struct {
 	AfterDigest  string          `json:"afterDigest"`
 }
 
-func digest(data []byte) string {
-	value := sha256.Sum256(data)
-	return hex.EncodeToString(value[:])
-}
-
-func validHex(value string, size int) bool {
-	if len(value) != size {
-		return false
-	}
-	for _, ch := range value {
-		if !(ch >= '0' && ch <= '9') && !(ch >= 'a' && ch <= 'f') {
-			return false
-		}
-	}
-	return true
-}
+func digest(data []byte) string            { return pinnedfs.Digest(data) }
+func validHex(value string, size int) bool { return pinnedfs.ValidLowerHex(value, size) }
 
 func encode(value any) ([]byte, error) {
 	data, err := json.Marshal(value)

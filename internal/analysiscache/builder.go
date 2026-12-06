@@ -401,10 +401,6 @@ func (b *Builder) OpenTemporary(ctx context.Context, name string) (*TemporaryLea
 	return &TemporaryLease{File: file, ownedFile: file, Artifact: state.artifact, builder: b, state: state, retirement: &closeResult{}, digest: sha256.New()}, nil
 }
 
-func (b *Builder) DeleteTemporary(ctx context.Context, name string) error {
-	return b.DeleteTemporaries(ctx, []string{name})
-}
-
 // DeleteTemporaries removes one closed scratch batch and durably commits its
 // directory changes once. Names can be reused only after a successful return.
 // Failed I/O or cancellation aborts the builder without releasing its reservation.

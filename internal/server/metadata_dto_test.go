@@ -472,7 +472,7 @@ func TestMetadataDTORespectsPathProjectionAndImageSwitches(t *testing.T) {
 		t.Run("images_"+enabled, func(t *testing.T) {
 			dto := api.itemDTO(item, nil, true)
 			request := httptest.NewRequest(http.MethodGet, "/emby/Items?EnableImages="+enabled, nil)
-			applyItemSwitches(dto, request)
+			readItemPresentation(request).applySwitches(dto)
 			wire, encoded := metadataDTOJSON(t, dto)
 			for _, field := range []string{"ImageTags", "BackdropImageTags"} {
 				_, exists := wire[field]

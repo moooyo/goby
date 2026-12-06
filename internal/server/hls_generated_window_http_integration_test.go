@@ -579,12 +579,6 @@ func TestHTTPGeneratedWindowRedirectGraceStopAndOwnedReaderDrain(t *testing.T) {
 	graph := hlsGeneratedWindowHTTPPrepare(t, h, 90*media.TicksPerSecond)
 	hlsGeneratedWindowHTTPLoad(t, h, &graph)
 	id, location, _ := hlsGeneratedWindowHTTPExact(t, h, graph, 0, 15)
-	graph.session.mu.Lock()
-	binding := graph.session.windowGraph.slots[15]
-	graph.session.mu.Unlock()
-	if !binding.redirectedUntil.IsZero() || binding.redirectPins[0] != nil {
-		t.Fatal("direct-served logical window retained an unnecessary redirect handoff pin")
-	}
 	reader, err := h.f.app.hls.manager.TryOpen(graph.session.key.scope, id, fmt.Sprintf("v0-segment-%06d.ts", 15))
 	if err != nil {
 		t.Fatal(err)
@@ -654,15 +648,8 @@ func TestHTTPGeneratedWindowCachedRedirectRechecksCurrentPolicy(t *testing.T) {
 		if graph.session.windowGraph == nil {
 			return true
 		}
-		for _, binding := range graph.session.windowGraph.slots {
-			for _, pin := range binding.redirectPins {
-				if pin != nil {
-					return false
-				}
-			}
-		}
 		return true
-	}, "fresh authorization denial retained the registration or redirect handoff pins")
+	}, "fresh authorization denial retained the registration")
 }
 
 func TestHTTPGeneratedWindowFFmpegClientSeeksThroughLogicalRedirects(t *testing.T) {
@@ -675,8 +662,8 @@ func TestHTTPGeneratedWindowFFmpegClientSeeksThroughLogicalRedirects(t *testing.
 	clientServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		name := filepath.Base(r.URL.Path)
 		traceMu.Lock()
-		if number, _, logical := hlsGeneratedWindowVariantNumber(name, len(graph.mainURLs)); logical {
-			logicalRequests = append(logicalRequests, number)
+		if resource, logical := hlsGeneratedWindowResourceFromName(graph.session.key.plan, name); logical {
+			logicalRequests = append(logicalRequests, resource.number)
 		} else if strings.HasSuffix(name, ".ts") && r.URL.Query().Get(hlsProducerQuery) != "" {
 			exactRequests++
 		}

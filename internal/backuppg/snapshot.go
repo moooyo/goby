@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/moooyo/goby/internal/backupformat"
+	"github.com/moooyo/goby/internal/database"
 )
 
 func normalizeOptions(options Options) (Options, error) {
@@ -352,8 +353,4 @@ func linkedContext(ctx, parent context.Context) (context.Context, context.Cancel
 	return child, func() { stop(); cancel() }
 }
 
-func rollback(tx pgx.Tx) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = tx.Rollback(ctx)
-}
+func rollback(tx pgx.Tx) { database.Rollback(tx) }

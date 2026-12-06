@@ -45,7 +45,7 @@ func TestAudioWaveformDecodedReadsOwnMaximumTrackInventory(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	payloadFile, payload, err := readAudioWaveformPayloadData(context.Background(), root, manifest.Generation, manifest.Summary.Bytes, manifest.SHA256)
+	payloadFile, _, payload, err := readAudioWaveformPayloadDataInfo(context.Background(), root, manifest.Generation, manifest.Summary.Bytes, manifest.SHA256)
 	if payloadFile != nil {
 		t.Cleanup(func() { payloadFile.Close() })
 	}
@@ -101,7 +101,7 @@ func TestAudioWaveformDecodedReadsReturnNoDataOnCancellation(t *testing.T) {
 		}
 	})
 	t.Run("payload", func(t *testing.T) {
-		file, data, err := readAudioWaveformPayloadData(ctx, root, manifest.Generation, manifest.Summary.Bytes, manifest.SHA256)
+		file, _, data, err := readAudioWaveformPayloadDataInfo(ctx, root, manifest.Generation, manifest.Summary.Bytes, manifest.SHA256)
 		if file != nil {
 			defer file.Close()
 		}

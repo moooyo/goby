@@ -41,7 +41,7 @@ func scanPrimaryPublicationFixture(t *testing.T, update bool) (context.Context, 
 		t.Fatal(err)
 	}
 	state.directoryIdentities = map[string]os.FileInfo{".": info}
-	input, err := state.prepareScannedMedia(name, "video", scannedRoleOrdinary)
+	input, err := state.prepareScannedMediaWithHierarchy(name, "video", scannedRoleOrdinary, nil)
 	if err != nil || input == nil {
 		t.Fatalf("prepare publication input: input=%v error=%v", input, err)
 	}

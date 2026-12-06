@@ -1,3 +1,5 @@
+import { hasOnlyFields, isNonNegativeInt as nonNegativeInt, isRecord, isTimestamp as validTimestamp } from './validation.ts';
+
 export type DetachedMetadataSyncDirection = 'import' | 'export';
 export type DetachedMetadataRestoreConflictPolicy = 'skip' | 'overwrite';
 
@@ -60,22 +62,6 @@ export interface DetachedMetadataRestoreReport {
   AudioWaveforms: DetachedMetadataBucketStats;
   SubtitleTimelines: DetachedMetadataBucketStats;
   Subtitles: DetachedMetadataBucketStats;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function hasOnlyFields(value: Record<string, unknown>, allowed: readonly string[]): boolean {
-  return Object.keys(value).every((key) => allowed.includes(key));
-}
-
-function nonNegativeInt(value: unknown): value is number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
-}
-
-function validTimestamp(value: unknown): value is string {
-  return typeof value === 'string' && value.length > 0 && Number.isFinite(Date.parse(value));
 }
 
 const bucketStatsFields = ['Files', 'Bytes'] as const;

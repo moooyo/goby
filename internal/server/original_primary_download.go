@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"errors"
 	"mime"
 	"net/http"
 	"os"
@@ -14,22 +13,6 @@ import (
 	"github.com/moooyo/goby/internal/library"
 	"github.com/moooyo/goby/internal/primaryio"
 )
-
-// serveOriginalDownloadSnapshot preserves ownership for internal callers that
-// already hold a planning descriptor. HTTP requests plan without opening a file.
-func (s *Server) serveOriginalDownloadSnapshot(w http.ResponseWriter, r *http.Request, planning *os.File, expected library.MediaFile) {
-	if planning == nil {
-		s.downloadMediaError(w, r, library.ErrUnavailable)
-		return
-	}
-	if err := planning.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
-		s.downloadMediaError(w, r, library.ErrUnavailable)
-		return
-	}
-	prepare, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-	defer cancel()
-	s.servePreparedOriginalDownloadSnapshot(w, r, prepare, expected)
-}
 
 // Fresh download authority and the planning ETag are checked after admission.
 // Only preparation observes its deadline; delivery retains the request lifetime.

@@ -28,11 +28,30 @@ func adminMediaOperationInputError(w http.ResponseWriter, r *http.Request, field
 }
 
 func adminMediaOperationNoQuery(w http.ResponseWriter, r *http.Request) bool {
+	return adminStrictNoQuery(w, r, "Check the media operation request fields.")
+}
+
+func adminStrictNoQuery(w http.ResponseWriter, r *http.Request, message string) bool {
 	if r.URL.RawQuery != "" || r.URL.ForceQuery {
-		adminMediaOperationInputError(w, r, map[string]string{"Query": "This operation does not accept query parameters."})
+		apiFieldError(w, r, message, map[string]string{"Query": "This operation does not accept query parameters."})
 		return false
 	}
 	return true
+}
+
+func adminStrictJSONValue(raw json.RawMessage, name string, destination any, invalid map[string]string) {
+	if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, destination) != nil {
+		invalid[name] = "Supply the required value using its documented JSON type."
+	}
+}
+
+func adminStrictText(raw json.RawMessage, name string, maximum int, empty bool, invalid map[string]string, message string) string {
+	var value string
+	adminStrictJSONValue(raw, name, &value, invalid)
+	if !empty && value == "" || len(value) > maximum || !utf8.ValidString(value) || strings.TrimSpace(value) != value || strings.IndexFunc(value, unicode.IsControl) >= 0 {
+		invalid[name] = message
+	}
+	return value
 }
 
 func adminMediaOperationID(w http.ResponseWriter, r *http.Request) (string, bool) {
@@ -68,18 +87,11 @@ func adminMediaOperationBody(w http.ResponseWriter, r *http.Request, allowed, re
 }
 
 func adminMediaOperationValue(raw json.RawMessage, name string, destination any, invalid map[string]string) {
-	if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, destination) != nil {
-		invalid[name] = "Supply the required value using its documented JSON type."
-	}
+	adminStrictJSONValue(raw, name, destination, invalid)
 }
 
 func adminMediaOperationString(raw json.RawMessage, name string, maximum int, empty bool, invalid map[string]string) string {
-	var value string
-	adminMediaOperationValue(raw, name, &value, invalid)
-	if (!empty && value == "") || len(value) > maximum || !utf8.ValidString(value) || strings.TrimSpace(value) != value || strings.IndexFunc(value, unicode.IsControl) >= 0 {
-		invalid[name] = "Supply a bounded string without control characters or surrounding whitespace."
-	}
-	return value
+	return adminStrictText(raw, name, maximum, empty, invalid, "Supply a bounded string without control characters or surrounding whitespace.")
 }
 
 func adminMediaOperationDecimal(raw json.RawMessage, name string, minimum int64, invalid map[string]string) int64 {

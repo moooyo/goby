@@ -27,11 +27,11 @@ func TestStoreCloseIncludesPendingSnapshotReadFailure(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := reader.file.Close(); err != nil {
+		if err := reader.File.Close(); err != nil {
 			writeOnly.Close()
 			t.Fatal(err)
 		}
-		reader.file = writeOnly
+		reader.File = writeOnly
 
 		gate := newDiagnosticSyncGate()
 		defer gate.allow()
@@ -43,8 +43,8 @@ func TestStoreCloseIncludesPendingSnapshotReadFailure(t *testing.T) {
 			return file.Sync()
 		}
 		failureEntered := make(chan struct{})
-		originalFailure := reader.failure
-		reader.failure = func() {
+		originalFailure := reader.Failure
+		reader.Failure = func() {
 			close(failureEntered)
 			originalFailure()
 		}
@@ -69,7 +69,7 @@ func TestStoreCloseIncludesPendingSnapshotReadFailure(t *testing.T) {
 		if err := reader.Close(); err != nil {
 			t.Fatalf("snapshot descriptor Close unexpectedly failed: %v", err)
 		}
-		if _, err := reader.file.Stat(); !errors.Is(err, os.ErrClosed) {
+		if _, err := reader.File.Stat(); !errors.Is(err, os.ErrClosed) {
 			t.Fatalf("snapshot descriptor survived store Close: %v", err)
 		}
 		if err := store.Close(); !errors.Is(err, ErrUnavailable) {
@@ -90,14 +90,14 @@ func TestStoreCloseIncludesRetiredSnapshotCloseFailure(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer reader.Close()
-		if err := reader.file.Close(); err != nil {
+		if err := reader.File.Close(); err != nil {
 			t.Fatal(err)
 		}
 		gate := newDiagnosticSyncGate()
 		defer gate.allow()
-		originalRelease := reader.release
-		reader.release = func(snapshot *Snapshot, err error) {
-			originalRelease(snapshot, err)
+		originalRelease := reader.Release
+		reader.Release = func(err error) {
+			originalRelease(err)
 			gate.block()
 		}
 		readerClose := make(chan error, 1)
@@ -115,7 +115,7 @@ func TestStoreCloseIncludesRetiredSnapshotCloseFailure(t *testing.T) {
 			t.Fatalf("store Close lost the retired snapshot failure: %v", err)
 		}
 		select {
-		case <-reader.closeDone:
+		case <-reader.CloseDone():
 			t.Fatal("snapshot Close completed before its release callback returned")
 		default:
 		}
@@ -138,15 +138,15 @@ func TestStoreConcurrentClosePreservesSnapshotFailure(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer reader.Close()
-		if err := reader.file.Close(); err != nil {
+		if err := reader.File.Close(); err != nil {
 			t.Fatal(err)
 		}
 		gate := newDiagnosticSyncGate()
 		defer gate.allow()
-		originalRelease := reader.release
-		reader.release = func(snapshot *Snapshot, err error) {
+		originalRelease := reader.Release
+		reader.Release = func(err error) {
 			gate.block()
-			originalRelease(snapshot, err)
+			originalRelease(err)
 		}
 		readerClose := make(chan error, 1)
 		go func() { readerClose <- reader.Close() }()

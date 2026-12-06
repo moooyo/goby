@@ -372,11 +372,6 @@ func (s *Store) GetAnalysisFeatures(ctx context.Context, childID, itemID string,
 	return result, found, nil
 }
 
-func loadAnalysisFeatureCache(tx OwnedTx, source AnalysisSource, profileFingerprint string) (AnalysisFeatures, bool, error) {
-	value, _, found, err := loadAnalysisFeatureCacheWithKey(tx, source, profileFingerprint)
-	return value, found, err
-}
-
 func loadAnalysisFeatureCacheWithKey(tx OwnedTx, source AnalysisSource, profileFingerprint string) (AnalysisFeatures, string, bool, error) {
 	key := analysisFeatureCacheKey(source, profileFingerprint)
 	var itemID, revision, storedProfile, content, algorithm string

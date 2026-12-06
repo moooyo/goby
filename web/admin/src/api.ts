@@ -1,4 +1,5 @@
 import { normalizeUserPolicy, validExpandedPolicy } from './userPolicy.ts';
+import { isRecord } from './validation.ts';
 import { validRuntimeSettings } from './runtimeSettings.ts';
 import type { RuntimeSettings, RuntimeUpdate } from './runtimeSettings';
 import { validSortingSettings } from './sortingSettings.ts';
@@ -823,10 +824,6 @@ function expireSession(revision: number): void {
       // A listener must not replace the original API error.
     }
   }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function nonemptyString(value: unknown): string | undefined {

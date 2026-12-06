@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"errors"
 	"image/jpeg"
-	"strings"
 	"testing"
 )
+
+func analysisPreviewOptions(info Info, stream Stream, options PreviewAnalysisOptions, limits AnalysisLimits) (analysisVisualPlan, error) {
+	return analysisPreviewGeometryOptions(info, stream, analysisSquareGeometry(stream), options, limits)
+}
 
 func TestAnalysisPreviewPlanAdmitsOnlyFixedBoundedVariants(t *testing.T) {
 	info, stream := visualAnalysisTestInfo()
@@ -44,36 +47,6 @@ func TestAnalysisPreviewPlanAdmitsOnlyFixedBoundedVariants(t *testing.T) {
 				t.Fatal("preview budget was ignored")
 			}
 		})
-	}
-}
-
-func TestAnalysisVisualWindowPlanAndDescriptorOnlyArguments(t *testing.T) {
-	info, stream := visualAnalysisTestInfo()
-	info.DurationTicks = 1000 * TicksPerSecond
-	limits := DefaultAnalysisLimits()
-	plan, err := analysisVisualOptions(info, VisualAnalysisOptions{}, limits)
-	if err != nil || plan.end != 600*TicksPerSecond || plan.frames != 1200 {
-		t.Fatalf("default prefix = %+v, %v", plan, err)
-	}
-	plan, err = analysisVisualOptions(info, VisualAnalysisOptions{StartTicks: 125 * TicksPerSecond, EndTicks: 130 * TicksPerSecond, IntervalTicks: TicksPerSecond / 10}, limits)
-	if err != nil || plan.frames != 50 {
-		t.Fatalf("refinement window = %+v, %v", plan, err)
-	}
-	args := strings.Join(buildAnalysisVisualArgs(info, stream, plan, limits), " ")
-	for _, fragment := range []string{"-copyts", "-debug_ts", "+nofillin-genpts", "-i /proc/self/fd/3", "-map 0:2", "trim=end=131.0000000", "gte(t,126.0000000+selected_n*0.1000000)", "-fps_mode:v passthrough", "-enc_time_base:v filter", "-threads 1", "-threads:v 1"} {
-		if !strings.Contains(args, fragment) {
-			t.Errorf("missing command constraint %q: %s", fragment, args)
-		}
-	}
-	for _, forbidden := range []string{"setpts", "fps=", "-start_at_zero", "-ss ", "-r "} {
-		if strings.Contains(args, forbidden) {
-			t.Errorf("timestamp-changing argument %q is present", forbidden)
-		}
-	}
-	for _, options := range []VisualAnalysisOptions{{StartTicks: -1}, {EndTicks: 601 * TicksPerSecond}, {StartTicks: TicksPerSecond, EndTicks: TicksPerSecond}, {IntervalTicks: TicksPerSecond/10 - 1}} {
-		if _, err := analysisVisualOptions(info, options, limits); err == nil {
-			t.Fatalf("invalid visual options %+v were admitted", options)
-		}
 	}
 }
 

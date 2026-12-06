@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/moooyo/goby/internal/activity"
+	"github.com/moooyo/goby/internal/database"
 	"github.com/moooyo/goby/internal/identity"
 	"github.com/moooyo/goby/internal/systemevents"
 )
@@ -557,8 +558,4 @@ func randomID() (string, error) {
 	return hex.EncodeToString(bytes[:]), nil
 }
 
-func rollback(tx pgx.Tx) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = tx.Rollback(ctx)
-}
+func rollback(tx pgx.Tx) { database.Rollback(tx) }

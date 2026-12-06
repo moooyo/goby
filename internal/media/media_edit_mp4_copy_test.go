@@ -14,6 +14,19 @@ import (
 	"testing"
 )
 
+func runMediaEditMP4StructuralCopy(ctx context.Context, input, candidate *os.File, plan mediaEditMP4RemovalPlan, maxBytes int64) (string, error) {
+	result, err := runMediaEditMP4StructuralCopyWithDigests(ctx, input, candidate, plan, maxBytes)
+	if err != nil {
+		return "", err
+	}
+	return result.PreservedSHA256, nil
+}
+
+func verifyMediaEditMP4StructuralCandidate(ctx context.Context, candidate *os.File, plan mediaEditMP4RemovalPlan, expectedDigest string) error {
+	_, err := verifyMediaEditMP4StructuralCandidateDigest(ctx, candidate, plan, expectedDigest)
+	return err
+}
+
 func TestMediaEditMP4StructuralCopyPreservesUnselectedBytes(t *testing.T) {
 	for _, test := range []struct {
 		name     string

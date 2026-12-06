@@ -152,8 +152,6 @@ type hlsRuntime struct {
 	producerMu               sync.Mutex
 	producerOwners           map[hlsProducerKey]int
 	producerDemands          map[hlsProducerKey]int
-	generatedWindowPinMu     sync.Mutex
-	generatedWindowPinOwners map[*transcode.ReadHandle]*hlsSession
 	initializationBudget     hlsInitializationBudget
 	requests                 sync.WaitGroup
 	workers                  sync.WaitGroup
@@ -264,15 +262,6 @@ func (h *hlsRuntime) enter() bool {
 	}
 	h.requests.Add(1)
 	return true
-}
-
-func (h *hlsRuntime) register(principal identity.Principal, source library.MediaFile, playID string, decision playback.ConversionDecision, start int64) (*hlsSession, error) {
-	session, _, err := h.registerWithStatus(principal, source, playID, decision, start)
-	return session, err
-}
-
-func (h *hlsRuntime) registerWithStatus(principal identity.Principal, source library.MediaFile, playID string, decision playback.ConversionDecision, start int64) (*hlsSession, bool, error) {
-	return h.registerWithPlaybackOwner(principal, source, playID, decision, start, nil)
 }
 
 func (h *hlsRuntime) registerWithPlaybackOwner(principal identity.Principal, source library.MediaFile, playID string, decision playback.ConversionDecision, start int64, parent *playbackAdmissionReference, enableThrottling ...bool) (*hlsSession, bool, error) {
@@ -448,7 +437,6 @@ func (h *hlsRuntime) retireLocked(session *hlsSession) {
 	if session.admission != nil {
 		session.admission.cancel()
 	}
-	h.releaseGeneratedWindowPinsLocked(session)
 	// CancelJob immediately fences manager deduplication without waiting for
 	// process exit. Complete that fence before the same registry key can be
 	// registered again, or a replacement could inherit the retiring producer.
@@ -1089,7 +1077,6 @@ func (h *hlsRuntime) maintainSessions(cycle context.Context, sessions []*hlsSess
 	candidates := make([]maintenanceCandidate, 0, len(sessions))
 	for _, session := range sessions {
 		session.mu.Lock()
-		h.releaseExpiredGeneratedWindowPinsLocked(session, time.Now())
 		idle := time.Since(session.accessed) > hlsIdleTTL
 		active := !session.closed && (len(session.producers) > 0 ||
 			(session.windowGraph != nil && !session.windowGraph.fallback && session.windowGraph.published && len(session.windowGraph.slots) > 0))

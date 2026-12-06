@@ -49,7 +49,7 @@ func newDynamicLifecycleFixture(t *testing.T) dynamicLifecycleFixture {
 }
 
 func (fixture dynamicLifecycleFixture) httpRequest(ctx context.Context, name string) *http.Request {
-	address := dynamicArtifactURL(fixture.session, name, "owned-token")
+	address := dynamicArtifactURLView(fixture.session, name, "owned-token", dynamicPlaybackView{Subtitles: fixture.session.subtitleView}, strings.HasSuffix(name, ".m3u8"))
 	request := dynamicTestRequest(fixture.principal, http.MethodGet, address)
 	request = request.WithContext(context.WithValue(ctx, principalKey, fixture.principal))
 	request.SetPathValue("LiveStreamId", fixture.lease.ID)

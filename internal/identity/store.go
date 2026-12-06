@@ -20,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/moooyo/goby/internal/activity"
+	"github.com/moooyo/goby/internal/database"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -570,8 +571,4 @@ func tokenDigest(token string) ([32]byte, bool) {
 	return sha256.Sum256([]byte(token)), true
 }
 
-func rollback(tx pgx.Tx) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = tx.Rollback(ctx)
-}
+func rollback(tx pgx.Tx) { database.Rollback(tx) }

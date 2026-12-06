@@ -88,16 +88,6 @@ func mergeAcceptedMusicMetadata(localSource []byte, music musicMetadataSource, e
 	return merged, nil
 }
 
-// acceptedMusicSourceHash distinguishes extracted empty facts from an unread
-// source, without depending on JSON formatting or object key ordering.
-func acceptedMusicSourceHash(musicSource []byte) (string, error) {
-	music, extracted, err := decodeAcceptedMusicSource(musicSource)
-	if err != nil {
-		return "", err
-	}
-	return acceptedMusicMetadataHash(music, extracted)
-}
-
 func acceptedMusicMetadataHash(music musicMetadataSource, extracted bool) (string, error) {
 	if !extracted {
 		return "", nil
@@ -108,16 +98,6 @@ func acceptedMusicMetadataHash(music musicMetadataSource, extracted bool) (strin
 	}
 	digest := sha256.Sum256(encoded)
 	return hex.EncodeToString(digest[:]), nil
-}
-
-// acceptedMusicName preserves accepted text exactly. NFO names retain priority
-// over embedded names, and missing names retain the caller's scanner fallback.
-func acceptedMusicName(localSource, musicSource []byte, fallback string) (string, error) {
-	music, _, err := decodeAcceptedMusicSource(musicSource)
-	if err != nil {
-		return "", err
-	}
-	return acceptedMusicMetadataName(localSource, music, fallback)
 }
 
 func acceptedMusicMetadataName(localSource []byte, music musicMetadataSource, fallback string) (string, error) {

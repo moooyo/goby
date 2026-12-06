@@ -377,10 +377,6 @@ func (s *Server) tryDynamicPlaybackInfo(w http.ResponseWriter, r *http.Request, 
 	return true
 }
 
-func dynamicArtifactURL(session *dynamicStreamSession, name, token string) string {
-	return dynamicArtifactURLView(session, name, token, dynamicPlaybackView{Subtitles: session.subtitleView}, strings.HasSuffix(name, ".m3u8"))
-}
-
 func (s *Server) dynamicMediaInfoDTO(r *http.Request, principal identity.Principal, lease dynamicsource.Lease) (map[string]any, error) {
 	if s.dynamicStreams == nil {
 		return dynamicSourceDTO(lease), nil

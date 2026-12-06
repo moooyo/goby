@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/moooyo/goby/internal/database"
 )
 
 var (
@@ -78,7 +79,7 @@ func (r *PGRepository) Create(ctx context.Context, record Record) error {
 		captureEncodingCreateFailure(ctx, "hls_job_begin", err)
 		return fmt.Errorf("begin encoding creation: %w", err)
 	}
-	defer rollbackEncoding(tx)
+	defer database.Rollback(tx)
 	scope := record.Spec.Scope
 	var id string
 	if !scope.ApplicationKey {
@@ -168,7 +169,7 @@ func (r *PGRepository) Update(ctx context.Context, record Record) error {
 	if err != nil {
 		return fmt.Errorf("begin encoding update: %w", err)
 	}
-	defer rollbackEncoding(tx)
+	defer database.Rollback(tx)
 	scope := record.Spec.Scope
 	var current string
 	var unchanged bool
@@ -301,10 +302,4 @@ func encodingErrorCode(value string) bool {
 		}
 	}
 	return true
-}
-
-func rollbackEncoding(tx pgx.Tx) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = tx.Rollback(ctx)
 }

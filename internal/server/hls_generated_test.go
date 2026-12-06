@@ -10,6 +10,14 @@ import (
 	"github.com/moooyo/goby/internal/transcode"
 )
 
+func hlsGeneratedMaster(session *hlsSession, resource, token string, start int64) ([]byte, error) {
+	view, err := hlsSubtitleRequestView(nil, session)
+	if err != nil {
+		return nil, err
+	}
+	return hlsGeneratedMasterView(session, resource, token, start, view, "")
+}
+
 func TestGeneratedHLSMasterUsesDistinctScopedVariantURLs(t *testing.T) {
 	plan := transcode.Plan{Container: "mp4", HLS: transcode.HLSPlan{SegmentType: "fmp4", RenditionCount: 2}, VideoBitrate: 2000000, AudioBitrate: 128000, FrameRate: 24}
 	plan.HLS.Renditions[0] = transcode.HLSRendition{Width: 1280, Height: 720, VideoBitrate: 2000000}

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
-	"reflect"
 	"strconv"
 	"time"
 
@@ -156,15 +155,6 @@ func validateAnalysisStoredResult(value AnalysisStoredResult) error {
 	return nil
 }
 
-func analysisStoredInterval(value AnalysisStoredResult) (*int64, *int64) {
-	if len(value.Episode.Candidates) == 0 {
-		return nil, nil
-	}
-	candidate := value.Episode.Candidates[0]
-	start, end := candidate.Interval.StartTicks, candidate.Interval.EndTicks
-	return &start, &end
-}
-
 func ValidateStoredAnalysisResult(raw []byte, status string, start, end *int64) error {
 	_, err := ReadStoredAnalysisResult(raw, status, start, end)
 	return err
@@ -173,88 +163,6 @@ func ValidateStoredAnalysisResult(raw []byte, status string, start, end *int64) 
 func ValidateStoredAnalysisAudit(raw []byte, action string) error {
 	_, err := ReadStoredAnalysisAudit(raw, action)
 	return err
-}
-
-func normalizeAnalysisEpisode(episode introdetect.EpisodeResult) introdetect.EpisodeResult {
-	episode.Reasons = append([]introdetect.Reason{}, episode.Reasons...)
-	episode.Candidates = append([]introdetect.Candidate{}, episode.Candidates...)
-	for index := range episode.Candidates {
-		episode.Candidates[index].Reasons = append([]introdetect.Reason{}, episode.Candidates[index].Reasons...)
-		episode.Candidates[index].Support = append([]introdetect.Support{}, episode.Candidates[index].Support...)
-		if episode.Candidates[index].VisualEvidence != nil {
-			visual := *episode.Candidates[index].VisualEvidence
-			episode.Candidates[index].VisualEvidence = &visual
-		}
-	}
-	return episode
-}
-
-func validateAnalysisResultForWork(work AnalysisWork, result introdetect.Result) (map[string]AnalysisStoredResult, error) {
-	if work.TaskKey != TaskIntroAnalysisKey || !work.Execution.Available || validateAnalysisLegacyResultExecution(work.Execution) != nil || result.Version != work.Execution.DetectorVersion || result.CohortKey != work.ScopeKey || result.Options != work.Execution.DetectorOptions || result.Comparisons < 0 || result.Comparisons > result.Options.MaxComparisons || len(result.Episodes) != len(work.Sources) || len(result.Groups) > result.Options.MaxGroups {
-		return nil, ErrInvalidInput
-	}
-	expected := map[string]AnalysisSource{}
-	for _, source := range work.Sources {
-		expected[source.SourceRevision] = source
-	}
-	groups := map[string]introdetect.Group{}
-	for _, group := range result.Groups {
-		if _, exists := groups[group.ID]; exists {
-			return nil, ErrInvalidInput
-		}
-		groups[group.ID] = group
-	}
-	values := map[string]AnalysisStoredResult{}
-	for _, episode := range result.Episodes {
-		source, exists := expected[episode.SourceKey]
-		if !exists || episode.EpisodeKey != source.EpisodeKey {
-			return nil, ErrInvalidInput
-		}
-		if _, duplicate := values[source.ItemID]; duplicate {
-			return nil, ErrInvalidInput
-		}
-		value := AnalysisStoredResult{Version: result.Version, Episode: normalizeAnalysisEpisode(episode)}
-		if validateAnalysisStoredResult(value) != nil {
-			return nil, ErrInvalidInput
-		}
-		for _, candidate := range episode.Candidates {
-			group, exists := groups[candidate.GroupID]
-			if !exists || group.Status != candidate.Status || group.AlgorithmProfile != work.Execution.IntroProfile ||
-				group.Metrics != candidate.Metrics || !reflect.DeepEqual(group.VisualEvidence, candidate.VisualEvidence) || !reflect.DeepEqual(group.Reasons, candidate.Reasons) || !reflect.DeepEqual(group.Members, candidate.Support) {
-				return nil, ErrInvalidInput
-			}
-			if !analysisCandidateSourceInterval(candidate, candidate.Interval, source.DurationTicks) {
-				return nil, ErrInvalidInput
-			}
-			for _, support := range candidate.Support {
-				member, exists := expected[support.SourceKey]
-				if !exists || member.EpisodeKey != support.EpisodeKey || !analysisCandidateSourceInterval(candidate, support.Interval, member.DurationTicks) {
-					return nil, ErrInvalidInput
-				}
-			}
-		}
-		values[source.ItemID] = value
-	}
-	return values, nil
-}
-
-func analysisCandidateSourceInterval(candidate introdetect.Candidate, interval introdetect.Interval, duration int64) bool {
-	if candidate.VisualEvidence != nil {
-		duration = min(duration/2, 120*media.TicksPerSecond)
-	}
-	return analysisInterval(interval, duration)
-}
-
-func (s *Store) PublishIntroAnalysis(ctx context.Context, childID string, fence AnalysisFence, result introdetect.Result) error {
-	work, err := s.RevalidateAnalysisWork(ctx, childID, fence)
-	if err != nil {
-		return err
-	}
-	values, err := validateAnalysisResultForWork(work, result)
-	if err != nil {
-		return err
-	}
-	return s.withAnalysisWork(ctx, childID, fence, func(tx OwnedTx, current AnalysisWork) error { return publishAnalysisResults(tx, current, values) })
 }
 
 func (s *Store) PublishAnalysisAbstention(ctx context.Context, childID string, fence AnalysisFence, reason string) error {
@@ -276,25 +184,6 @@ func (s *Store) PublishAnalysisAbstention(ctx context.Context, childID string, f
 		}
 		return publishAnalysisIntroSkipperResults(tx, work, values)
 	})
-}
-
-func publishAnalysisResults(tx OwnedTx, work AnalysisWork, values map[string]AnalysisStoredResult) error {
-	if work.TaskKey != TaskIntroAnalysisKey || validateAnalysisLegacyResultExecution(work.Execution) != nil ||
-		work.Execution.Available && work.Execution.DetectorVersion != introdetect.Version {
-		return ErrInvalidInput
-	}
-	records := make(map[string]analysisPublicationResult, len(values))
-	for itemID, value := range values {
-		if validateAnalysisStoredResult(value) != nil || !work.Execution.Available && value.Reason == "" {
-			return ErrInvalidInput
-		}
-		raw, err := json.Marshal(value)
-		if err != nil {
-			return ErrInvalidInput
-		}
-		records[itemID] = analysisPublicationResult{Raw: raw, Facts: analysisCurrentResultFacts(value)}
-	}
-	return publishAnalysisResultRecords(tx, work, records)
 }
 
 type analysisPublicationResult struct {

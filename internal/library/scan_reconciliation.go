@@ -293,16 +293,6 @@ func cloneScanReconciliationSource(ctx context.Context, capture *rootBindingScan
 
 // A successful clone is not handed off until the admitted callback and its
 // branch-specific retirement succeed. Run may add cancellation after cloning.
-func openScanReconciliationRoot(ctx context.Context, operation *PrimaryRootIO, rootID string,
-	open func(context.Context) (*os.Root, error), retire func() error) (opened *os.Root, resultErr error) {
-	opened, _, resultErr = openScanReconciliationSource(ctx, operation, rootID,
-		func(work context.Context) (*os.Root, *scanSourceRootWitness, error) {
-			root, err := open(work)
-			return root, nil, err
-		}, retire)
-	return opened, resultErr
-}
-
 func openScanReconciliationSource(ctx context.Context, operation *PrimaryRootIO, rootID string,
 	open func(context.Context) (*os.Root, *scanSourceRootWitness, error), retire func() error) (opened *os.Root, witness *scanSourceRootWitness, resultErr error) {
 	returned := false

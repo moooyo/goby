@@ -26,7 +26,7 @@ func filled(count int, point uint32) []uint32 {
 }
 
 func TestIndexKeepsFirstKeyOrderAndLastPosition(t *testing.T) {
-	a := newAnalyzer(defaultConfiguration())
+	a := newAnalyzer(DefaultOptions())
 	index := a.createInvertedIndex(episode{ID: "a", Fingerprint: []uint32{7, 3, 7, 9, 3}})
 	if !reflect.DeepEqual(index.keys, []uint32{7, 3, 9}) || index.positions[7] != 2 || index.positions[3] != 4 || index.positions[9] != 3 {
 		t.Fatalf("unexpected ordered index: %#v", index)
@@ -39,7 +39,7 @@ func TestIndexKeepsFirstKeyOrderAndLastPosition(t *testing.T) {
 }
 
 func TestMinimumDurationUsesPointDistanceWithoutExtraHop(t *testing.T) {
-	a := newAnalyzer(defaultConfiguration())
+	a := newAnalyzer(DefaultOptions())
 	for _, count := range []int{122, 123} {
 		left, right := a.findContiguous(filled(count, 0), filled(count, 63), 0)
 		if count == 122 && (left.End != 0 || right.End != 0) {
@@ -56,7 +56,7 @@ func TestMinimumDurationUsesPointDistanceWithoutExtraHop(t *testing.T) {
 }
 
 func TestMaximumTimeSkipUsesGapBetweenMatchedPoints(t *testing.T) {
-	a := newAnalyzer(defaultConfiguration())
+	a := newAnalyzer(DefaultOptions())
 	for _, gap := range []int{28, 29} {
 		leftPoints, rightPoints := filled(180, 0), filled(180, ^uint32(0))
 		for position := 0; position < len(rightPoints); position += gap {
@@ -73,7 +73,7 @@ func TestMaximumTimeSkipUsesGapBetweenMatchedPoints(t *testing.T) {
 }
 
 func TestContiguousTieKeepsEarlierRun(t *testing.T) {
-	a := newAnalyzer(defaultConfiguration())
+	a := newAnalyzer(DefaultOptions())
 	right := filled(320, ^uint32(0))
 	for i := 0; i <= 122; i++ {
 		right[i], right[i+180] = 0, 0
@@ -85,7 +85,7 @@ func TestContiguousTieKeepsEarlierRun(t *testing.T) {
 }
 
 func TestUnequalLengthsPreserveUpstreamUpperLimit(t *testing.T) {
-	a := newAnalyzer(defaultConfiguration())
+	a := newAnalyzer(DefaultOptions())
 	left, right := a.findContiguous(filled(200, 0), filled(300, 0), 50)
 	if left != (timeRange{0, 149 * sampleDuration}) || right != (timeRange{50 * sampleDuration, 199 * sampleDuration}) {
 		t.Fatalf("positive shift changed upstream upper limit: %#v %#v", left, right)
@@ -118,7 +118,7 @@ func TestCandidateReplacementIsStrictlyLonger(t *testing.T) {
 }
 
 func TestIndexShiftWrapsUint32(t *testing.T) {
-	a := newAnalyzer(defaultConfiguration())
+	a := newAnalyzer(DefaultOptions())
 	// The last exact key contributes shift +1 only through unchecked uint wrap.
 	// Hamming comparison still uses the original, unshifted 32-bit words.
 	lhs := episode{ID: "a", Fingerprint: filled(200, 0)}
@@ -141,7 +141,7 @@ func TestIndexShiftWrapsUint32(t *testing.T) {
 }
 
 func TestIndexShiftWrapsUint32BelowZero(t *testing.T) {
-	a := newAnalyzer(defaultConfiguration())
+	a := newAnalyzer(DefaultOptions())
 	lhs := episode{ID: "a", Fingerprint: filled(200, 17)}
 	rhs := episode{ID: "b", Fingerprint: filled(200, 17)}
 	lhs.Fingerprint[198] = 0
@@ -166,7 +166,7 @@ func TestEqualDurationShiftsKeepFirstInsertion(t *testing.T) {
 	for i := 0; i <= 150; i++ {
 		left[100+i], right[40+i], right[210+i] = 8, 7, 9
 	}
-	a := newAnalyzer(defaultConfiguration())
+	a := newAnalyzer(DefaultOptions())
 	lhsRanges, rhsRanges, err := a.searchInvertedIndex(context.Background(), episode{ID: "a", Fingerprint: left}, episode{ID: "b", Fingerprint: right})
 	if err != nil {
 		t.Fatal(err)
@@ -181,7 +181,7 @@ func TestEqualDurationShiftsKeepFirstInsertion(t *testing.T) {
 }
 
 func TestFirstValidPairBreakAndSavedInsertionOrder(t *testing.T) {
-	a := newAnalyzer(defaultConfiguration())
+	a := newAnalyzer(DefaultOptions())
 	points := filled(200, 17)
 	candidates, trace, err := a.findCandidates(context.Background(), []episode{
 		{ID: "first", Fingerprint: points}, {ID: "second", Fingerprint: points}, {ID: "third", Fingerprint: points},
@@ -198,7 +198,7 @@ func TestFirstValidPairBreakAndSavedInsertionOrder(t *testing.T) {
 }
 
 func TestMaximumDurationRejectsOnlyAfterStartSnap(t *testing.T) {
-	a := newAnalyzer(defaultConfiguration())
+	a := newAnalyzer(DefaultOptions())
 	// A full shared run lasts over the default maximum and must not settle a pair.
 	candidates, trace, err := a.findCandidates(context.Background(), []episode{
 		{ID: "a", Fingerprint: filled(1000, 17)}, {ID: "b", Fingerprint: filled(1000, 17)},
@@ -217,7 +217,7 @@ func TestMaximumDurationPreservesRHSOnlyCheck(t *testing.T) {
 		point := uint32(i+1)*4096 + 0x555
 		left[30+i], right[60+i] = point, point
 	}
-	candidates, trace, err := newAnalyzer(defaultConfiguration()).findCandidates(context.Background(), []episode{
+	candidates, trace, err := newAnalyzer(DefaultOptions()).findCandidates(context.Background(), []episode{
 		{ID: "a", Fingerprint: left}, {ID: "b", Fingerprint: right},
 	})
 	if err != nil {
@@ -233,14 +233,14 @@ func TestMaximumDurationPreservesRHSOnlyCheck(t *testing.T) {
 
 func TestEmptySingleAndCanceledQueues(t *testing.T) {
 	for _, episodes := range [][]episode{nil, {{ID: "a", Fingerprint: filled(200, 17)}}, {{ID: "a", Fingerprint: []uint32{}}, {ID: "b", Fingerprint: []uint32{}}}} {
-		candidates, _, err := newAnalyzer(defaultConfiguration()).findCandidates(context.Background(), episodes)
+		candidates, _, err := newAnalyzer(DefaultOptions()).findCandidates(context.Background(), episodes)
 		if err != nil || len(candidates) != 0 {
 			t.Fatalf("invalid empty/single outcome: %#v %v", candidates, err)
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, _, err := newAnalyzer(defaultConfiguration()).findCandidates(ctx, []episode{{ID: "a"}, {ID: "b"}})
+	_, _, err := newAnalyzer(DefaultOptions()).findCandidates(ctx, []episode{{ID: "a"}, {ID: "b"}})
 	if err != context.Canceled {
 		t.Fatalf("cancellation not returned: %v", err)
 	}

@@ -41,16 +41,12 @@ type mediaEditPacketState struct {
 	digest   mediaEditPacketDigest
 }
 
-// parseMediaEditPackets consumes the complete ffprobe packet document without
-// retaining the media's packet list. Each record and nesting depth have limits
-// before JSON decoding, including records for streams a caller will remove.
-// Stream indexes identify input records but are excluded from hashes so a
-// remuxed stream can be compared after its index changes. Nil time bases are
+// parseMediaEditPacketsWithSkip consumes the complete ffprobe packet document
+// without retaining the media's packet list. Each record and nesting depth have
+// limits before JSON decoding, including records for streams a caller will
+// remove. Stream indexes identify input records but are excluded from hashes so
+// a remuxed stream can be compared after its index changes. Nil time bases are
 // allowed only for streams with no packets, such as ordinary attachments.
-func parseMediaEditPackets(reader io.Reader, timeBases map[int]*big.Rat, maxPackets int64) (map[int]mediaEditPacketDigest, error) {
-	return parseMediaEditPacketsWithSkip(reader, timeBases, maxPackets, -1)
-}
-
 func parseMediaEditPacketsWithSkip(reader io.Reader, timeBases map[int]*big.Rat, maxPackets int64, skipHashStream int) (map[int]mediaEditPacketDigest, error) {
 	if reader == nil || len(timeBases) == 0 || len(timeBases) > maxMediaEditPacketStreams ||
 		maxPackets <= 0 || maxPackets > maxMediaEditPacketRecords {

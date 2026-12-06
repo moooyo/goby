@@ -2,11 +2,11 @@ package recoverycontrol
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"io"
 	"unicode/utf8"
+
+	"github.com/moooyo/goby/internal/pinnedfs"
 )
 
 const (
@@ -19,10 +19,7 @@ const (
 	maxDirectoryEntries = 128
 )
 
-type identity struct {
-	Device uint64 `json:"device"`
-	Inode  uint64 `json:"inode"`
-}
+type identity = pinnedfs.Identity
 
 type ownerMarker struct {
 	Version      int      `json:"version"`
@@ -55,18 +52,8 @@ type publicationProof struct {
 	Candidate    recordReference  `json:"candidate"`
 }
 
-func hash(data []byte) string { value := sha256.Sum256(data); return hex.EncodeToString(value[:]) }
-func validHex(value string, size int) bool {
-	if len(value) != size {
-		return false
-	}
-	for _, ch := range value {
-		if !(ch >= '0' && ch <= '9') && !(ch >= 'a' && ch <= 'f') {
-			return false
-		}
-	}
-	return true
-}
+func hash(data []byte) string              { return pinnedfs.Digest(data) }
+func validHex(value string, size int) bool { return pinnedfs.ValidLowerHex(value, size) }
 
 func encode(value any) ([]byte, error) {
 	var buffer bytes.Buffer

@@ -227,7 +227,7 @@ func TestHLSBufferThrottleRemainsReachableAcrossWindowEviction(t *testing.T) {
 					room := func() bool {
 						session.mu.Lock()
 						defer session.mu.Unlock()
-						room := h.makeGeneratedWindowRoomLocked(session, time.Now())
+						room := h.makeGeneratedWindowRoomLocked(session)
 						if room {
 							hlsBufferThrottleTestPublishLocked(t, h, session, next)
 						}

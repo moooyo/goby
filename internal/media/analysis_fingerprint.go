@@ -329,38 +329,3 @@ func analysisValidateFFprobe(ctx context.Context, tool *analysisTool) error {
 	}
 	return tool.check()
 }
-
-// IntroVisualSamplingProfile distinguishes complete-interval intro sampling
-// from the historical request for every partial terminal interval. It belongs
-// to the extraction identity even when the tools and raster hash are unchanged.
-const IntroVisualSamplingProfile = "intro-visual-complete-slots-v1"
-
-// IntroAlgorithmProfile derives the cache/matcher profile from admission facts
-// without launching a tool or reading a source. It intentionally excludes file
-// names, stream indexes, source timestamps and other per-episode identity.
-func IntroAlgorithmProfile(available AnalysisAvailability, visualIntervalTicks int64) (string, error) {
-	if !available.AudioAvailable || !available.VisualAvailable || !analysisValidSHA256(available.FFmpegSHA256) ||
-		!analysisValidSHA256(available.FFprobeSHA256) || !analysisValidSHA256(available.FingerprintSHA256) {
-		return "", ErrAnalysisUnavailable
-	}
-	if err := validateAnalysisFingerprint(available.Fingerprint, "describe"); err != nil {
-		return "", err
-	}
-	metadata := available.Fingerprint
-	if visualIntervalTicks == 0 {
-		visualIntervalTicks = TicksPerSecond / 2
-	}
-	if visualIntervalTicks < TicksPerSecond/10 || visualIntervalTicks > 10*TicksPerSecond {
-		return "", ErrAnalysisUnproven
-	}
-	return fmt.Sprintf("%s:ffmpeg=%s:helper=%s;visual=%s;geometry=%s;ffprobe=%s;visual_interval_ticks=%d;visual_sampling=%s;refinement=%s",
-		analysisAudioProfile(metadata), available.FFmpegSHA256, available.FingerprintSHA256, VisualHashProfile, AnalysisGeometryProfile,
-		available.FFprobeSHA256, visualIntervalTicks, IntroVisualSamplingProfile, IntroRefinementProfile), nil
-}
-
-func analysisAudioProfile(metadata AudioFingerprintMetadata) string {
-	descriptor := fmt.Sprintf("chromaprint:%s:%s:test2:pcm-s16le:mono:rate=%d:step=%d:delay=%d:left-support-anchor:v1",
-		metadata.ChromaprintVersion, metadata.ChromaprintRevision, metadata.SampleRate, metadata.ItemDurationSamples, metadata.DelaySamples)
-	digest := sha256.Sum256([]byte(descriptor))
-	return "intro-audio-v1-" + hex.EncodeToString(digest[:])
-}

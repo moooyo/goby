@@ -488,15 +488,6 @@ func (s *Store) TestAdminDestination(ctx context.Context, actor identity.Princip
 	return deliveryID, nil
 }
 
-func adminEventKind(action string) string {
-	for _, event := range adminNotificationEvents {
-		if slices.Contains(event.Actions, action) {
-			return event.Id
-		}
-	}
-	return ""
-}
-
 func adminDestinationSafeError(err error) string {
 	if errors.Is(err, identity.ErrUnauthorized) || errors.Is(err, ErrDestinationNotFound) {
 		return "authority_revoked"

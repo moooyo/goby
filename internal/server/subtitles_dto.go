@@ -1,7 +1,6 @@
 package server
 
 import (
-	"net/http"
 	"net/url"
 	"path/filepath"
 	"sort"
@@ -245,11 +244,6 @@ func subtitleAttachmentURL(itemID string, index int, token string) string {
 		path += "?" + url.Values{"api_key": {token}}.Encode()
 	}
 	return path
-}
-
-func (s *Server) itemDTOForRequest(r *http.Request, item library.Item, fields []string, detail bool) map[string]any {
-	token, _, _ := parseEmbyCredentials(r)
-	return s.itemDTOWithToken(item, fields, detail, token, s.requestSettings(r).Transcoding)
 }
 
 func (s *Server) itemDTOWithToken(item library.Item, fields []string, detail bool, token string, policies ...settings.TranscodingPolicy) map[string]any {

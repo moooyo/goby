@@ -223,7 +223,7 @@ func TestAttachUserDataDerivesOnlyReturnedFolders(t *testing.T) {
 			trace := &catalogQueryJITTracer{projections: true}
 			store := catalogQueryJITStore(t, ctx, fixture, "off", trace)
 			pid := assertCatalogQueryJITSession(t, ctx, store.pool, "off", 0)
-			tx, access, err := store.beginUserRead(ctx, "restricted")
+			tx, access, err := store.beginSubjectRead(ctx, Subject{UserID: "restricted"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -293,7 +293,7 @@ func TestAttachUserDataFolderSubsetKeepsReadSnapshot(t *testing.T) {
 	trace := &catalogQueryJITTracer{projections: true}
 	store := catalogQueryJITStore(t, ctx, fixture, "off", trace)
 	pid := assertCatalogQueryJITSession(t, ctx, store.pool, "off", 0)
-	tx, access, err := store.beginUserRead(ctx, "restricted")
+	tx, access, err := store.beginSubjectRead(ctx, Subject{UserID: "restricted"})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -9,6 +9,22 @@ import (
 	"testing"
 )
 
+func acceptedMusicSourceHash(musicSource []byte) (string, error) {
+	music, extracted, err := decodeAcceptedMusicSource(musicSource)
+	if err != nil {
+		return "", err
+	}
+	return acceptedMusicMetadataHash(music, extracted)
+}
+
+func acceptedMusicName(localSource, musicSource []byte, fallback string) (string, error) {
+	music, _, err := decodeAcceptedMusicSource(musicSource)
+	if err != nil {
+		return "", err
+	}
+	return acceptedMusicMetadataName(localSource, music, fallback)
+}
+
 func TestMergeAcceptedMusicSourceRetainsUnextractedLocalBytes(t *testing.T) {
 	musicSources := []struct {
 		name string

@@ -97,7 +97,7 @@ func TestProviderCacheBatchRecordsOrderedChangesOnceAndRetainsAuxiliaryMerge(t *
 			}
 			notifications := catalogChangesTestListener(t, store)
 			trace.reset()
-			removed, err := store.pruneProviderCacheBatch(ctx, time.Now().Add(-24*time.Hour), 1000)
+			removed, err := store.pruneProviderCacheBatchFenced(ctx, time.Now().Add(-24*time.Hour), 1000, nil)
 			if err != nil || removed != 4 {
 				t.Fatalf("cache batch removed %d entries: %v", removed, err)
 			}
@@ -136,7 +136,7 @@ func TestProviderCacheBatchRecordsOrderedChangesOnceAndRetainsAuxiliaryMerge(t *
 				t.Fatalf("committed journal lost its ordered scopes or final cursor coverage: id=%q sequence=%d state=%d resync=%t refs=%+v", eventID, eventSequence, sequence, resync, refs)
 			}
 			trace.reset()
-			if removed, err := store.pruneProviderCacheBatch(ctx, time.Now().Add(time.Hour), 1000); err != nil || removed != 1 {
+			if removed, err := store.pruneProviderCacheBatchFenced(ctx, time.Now().Add(time.Hour), 1000, nil); err != nil || removed != 1 {
 				t.Fatalf("second cache batch failed: removed=%d error=%v", removed, err)
 			}
 			nextCatalogTestNotification(t, notifications)
@@ -161,7 +161,7 @@ func TestProviderCacheBatchRollsBackDeletionOnNotificationCapacity(t *testing.T)
 	}
 	notifications := catalogChangesTestListener(t, store)
 	trace.reset()
-	removed, err := store.pruneProviderCacheBatch(ctx, time.Now().Add(-24*time.Hour), 1000)
+	removed, err := store.pruneProviderCacheBatchFenced(ctx, time.Now().Add(-24*time.Hour), 1000, nil)
 	if !errors.Is(err, notificationjournal.ErrCapacity) || removed != 0 {
 		t.Fatalf("capacity failure did not reject the cache transaction: removed=%d error=%v", removed, err)
 	}
@@ -178,7 +178,7 @@ func TestProviderCacheBatchRollsBackDeletionOnNotificationCapacity(t *testing.T)
 	if _, err := pool.Exec(ctx, `UPDATE notification_registrations SET source_cursor=512`); err != nil {
 		t.Fatal(err)
 	}
-	if removed, err := store.pruneProviderCacheBatch(ctx, time.Now().Add(-24*time.Hour), 1000); err != nil || removed != 4 {
+	if removed, err := store.pruneProviderCacheBatchFenced(ctx, time.Now().Add(-24*time.Hour), 1000, nil); err != nil || removed != 4 {
 		t.Fatalf("retry after capacity recovery failed: removed=%d error=%v", removed, err)
 	}
 	assertCatalogTestChanges(t, nextCatalogTestNotification(t, notifications), providerCacheBatchChanges())
@@ -198,7 +198,7 @@ func TestProviderCacheBatchKeepsBoundedResyncScopeForThousandItems(t *testing.T)
 	}
 	notifications := catalogChangesTestListener(t, store)
 	trace.reset()
-	removed, err := store.pruneProviderCacheBatch(ctx, time.Now().Add(-24*time.Hour), 1000)
+	removed, err := store.pruneProviderCacheBatchFenced(ctx, time.Now().Add(-24*time.Hour), 1000, nil)
 	if err != nil || removed != 1000 {
 		t.Fatalf("bounded cache batch failed: removed=%d error=%v", removed, err)
 	}

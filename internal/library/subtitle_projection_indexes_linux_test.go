@@ -34,7 +34,7 @@ func TestSubtitleProjectionUsesEachPositionsMediaSnapshot(t *testing.T) {
 	}
 	items[3].Media = &media.Info{}
 	items[4].Media = nil
-	tx, _, err := fixture.store.beginUserRead(fixture.ctx, fixture.userID)
+	tx, _, err := fixture.store.beginSubjectRead(fixture.ctx, Subject{UserID: fixture.userID})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -277,10 +277,3 @@ func normalizeEntityKind(kind string) (string, error) {
 		return "", ErrInvalidInput
 	}
 }
-
-func syncItemEntities(ctx context.Context, tx pgx.Tx, itemID string, metadataJSON []byte) error {
-	if _, err := tx.Exec(ctx, "SELECT sync_catalog_item_entities($1, $2::jsonb)", itemID, metadataJSON); err != nil {
-		return fmt.Errorf("synchronize item entities: %w", err)
-	}
-	return nil
-}

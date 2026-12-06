@@ -387,11 +387,8 @@ func hlsWallPauseRun(t *testing.T, testCase hlsWallPauseCase, directory string) 
 	if descendants, err := hlsWallPauseOwnedDescendants(h.f.app.cfg.Transcoding.CacheDirectory, ids); err != nil || descendants != 0 {
 		t.Fatal("stopped runtime retained a process cwd into an owned cache directory")
 	}
-	h.f.app.hls.generatedWindowPinMu.Lock()
-	pins := len(h.f.app.hls.generatedWindowPinOwners)
-	h.f.app.hls.generatedWindowPinMu.Unlock()
-	if pins != 0 || h.f.app.hls.manager.(interface{ Metrics() transcode.Metrics }).Metrics().Running != 0 {
-		t.Fatal("stopped runtime retained a redirect reader pin or conversion slot")
+	if h.f.app.hls.manager.(interface{ Metrics() transcode.Metrics }).Metrics().Running != 0 {
+		t.Fatal("stopped runtime retained a conversion slot")
 	}
 	stoppedSample := hlsWallPauseCapture(t, h, graph, observer, roles, started, paused, "stopped_resources_drained")
 	for _, scope := range stoppedSample.ManagerScopes {

@@ -189,10 +189,6 @@ func audioWaveformContainerAllowsDTSOnly(container string) bool {
 	return strings.EqualFold(strings.TrimSpace(container), "avi")
 }
 
-func audioWaveformArgs(stream Stream) []string {
-	return audioWaveformArgsForContainer("", stream)
-}
-
 func audioWaveformArgsForContainer(container string, stream Stream) []string {
 	filter := "aformat=sample_fmts=flt,asettb=expr=1/" + strconv.Itoa(stream.SampleRate) + ",ashowinfo@audio_waveform"
 	args := []string{"-hide_banner", "-nostdin", "-nostats", "-loglevel", "repeat+level+info", "-debug_ts"}

@@ -56,7 +56,7 @@ func TestOriginalExpiryBoundsBlockedInitialAuthorization(t *testing.T) {
 	request = request.WithContext(context.WithValue(fixture.f.ctx, principalKey, principal))
 	result := make(chan error, 1)
 	go func() {
-		_, finish, err := fixture.f.app.guardOriginalMedia(httptest.NewRecorder(), request, file, source)
+		_, finish, err := fixture.f.app.guardOriginalMediaWithLease(httptest.NewRecorder(), request, file, source, nil)
 		if finish != nil {
 			finish()
 		}
@@ -160,7 +160,7 @@ func TestOriginalExpiryUsesEarliestAuthenticatedDeadline(t *testing.T) {
 			}
 			request := httptest.NewRequest(http.MethodGet, "/emby/Videos/"+fixture.video.id+"/original.mp4", nil)
 			request = request.WithContext(context.WithValue(fixture.f.ctx, principalKey, principal))
-			work, finish, err := fixture.f.app.guardOriginalMedia(httptest.NewRecorder(), request, file, source)
+			work, finish, err := fixture.f.app.guardOriginalMediaWithLease(httptest.NewRecorder(), request, file, source, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

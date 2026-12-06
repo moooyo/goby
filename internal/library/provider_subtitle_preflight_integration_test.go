@@ -208,7 +208,7 @@ func TestProviderSubtitlePreflightActualReadOnlyMount(t *testing.T) {
 		t.Fatalf("selected fixture is not on an actual read-only mount: %v", err)
 	}
 	before := providerSubtitlePreflightNames(t, directory)
-	err = probeWritableSubtitleParent(context.Background(), parent)
+	err = probeWritableSubtitleParentOwned(context.Background(), parent, nil)
 	if !errors.Is(err, ErrSubtitleTargetNotWritable) || !errors.Is(err, unix.EROFS) {
 		t.Fatalf("read-only mount did not reject the actual exclusive create: %v", err)
 	}

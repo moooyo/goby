@@ -30,15 +30,15 @@ func TestGeneratedWindowLogicalHEADAndGETRejectMetadataOnlyStart(t *testing.T) {
 		for _, start := range []int64{100 * media.TicksPerSecond, 101 * media.TicksPerSecond} {
 			response := httptest.NewRecorder()
 			request := httptest.NewRequest(method, "/controlled-logical-window", nil)
-			server.serveGeneratedWindowAdmission(response, request, session, nil, media.Info{}, session.id, 15, 0, "Videos", "", start)
+			server.serveGeneratedWindowResourceAdmission(response, request, session, nil, media.Info{}, session.id, hlsGeneratedWindowResource{number: 15, variant: 0}, "Videos", "", start)
 			if response.Code != http.StatusBadRequest {
 				t.Fatalf("logical %s admitted a metadata-only source position %d: %d", method, start, response.Code)
 			}
 		}
 	}
 	response := httptest.NewRecorder()
-	server.serveGeneratedWindowAdmission(response, httptest.NewRequest(http.MethodHead, "/controlled-logical-window", nil),
-		session, nil, media.Info{}, session.id, 15, 0, "Videos", "", 90*media.TicksPerSecond)
+	server.serveGeneratedWindowResourceAdmission(response, httptest.NewRequest(http.MethodHead, "/controlled-logical-window", nil),
+		session, nil, media.Info{}, session.id, hlsGeneratedWindowResource{number: 15, variant: 0}, "Videos", "", 90*media.TicksPerSecond)
 	if response.Code != http.StatusOK || len(jobs.ensured) != 0 || len(jobs.opens) != 0 || session.admission != nil {
 		t.Fatal("valid logical HEAD changed production or acquired a reader")
 	}

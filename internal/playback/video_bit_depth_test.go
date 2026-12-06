@@ -8,6 +8,10 @@ import (
 	"github.com/moooyo/goby/internal/transcode"
 )
 
+func videoProcessingPlan(source media.Stream) (transcode.VideoFilters, *Reason) {
+	return videoProcessingPlanForRange(source, "")
+}
+
 func TestModernVideoDepthConditionsUseProbeShapedDecodedFormats(t *testing.T) {
 	for _, codec := range []string{"hevc", "av1"} {
 		for _, depth := range []int{8, 10} {

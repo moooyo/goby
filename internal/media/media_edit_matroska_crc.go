@@ -53,16 +53,8 @@ func verifyMediaEditMatroskaCRCs(ctx context.Context, file *os.File, scopes []me
 	return checkMediaEditMatroskaCRCExtent(ctx, file, size)
 }
 
-// rewriteMediaEditMatroskaCRCs repairs an exclusively owned candidate after a
-// separately verified edit. Old checksum values are intentionally not checked:
-// the edit has already invalidated them. All layouts are admitted before the
-// first write, and children are repaired before their ancestors. Only four
-// bytes per value are written. A failure can leave a partially repaired
-// candidate, which the caller must not publish. All values are verified again.
-func rewriteMediaEditMatroskaCRCs(ctx context.Context, file *os.File, scopes []mediaEditMatroskaCRC) error {
-	return rewriteMediaEditMatroskaCRCsMode(ctx, file, scopes, true)
-}
-
+// rewriteMediaEditMatroskaCRCsUnverified repairs an exclusively owned candidate
+// after a separately verified edit without re-reading the written CRCs.
 func rewriteMediaEditMatroskaCRCsUnverified(ctx context.Context, file *os.File, scopes []mediaEditMatroskaCRC) error {
 	return rewriteMediaEditMatroskaCRCsMode(ctx, file, scopes, false)
 }

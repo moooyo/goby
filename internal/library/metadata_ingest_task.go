@@ -65,15 +65,10 @@ func (phase localIngestPhase) pending(request scanMetadataImport) bool {
 	return request.images
 }
 
-// SnapshotLocalMetadataIngestChildren admits NFO and artwork independently,
-// including when both phases are pending on the same accepted item.
-// An unsuccessful scan cannot authorize either source operation.
-func SnapshotLocalMetadataIngestChildren(tx OwnedTx, runID, key string) (int64, error) {
-	return SnapshotLocalMetadataIngestChildrenForLibraries(tx, runID, key, nil)
-}
-
-// SnapshotLocalMetadataIngestChildrenForLibraries restricts local metadata
-// ingest child snapshotting to libraryIDs when non-nil.
+// SnapshotLocalMetadataIngestChildrenForLibraries admits NFO and artwork
+// independently, including when both phases are pending on the same accepted
+// item, restricted to libraryIDs when non-nil. An unsuccessful scan cannot
+// authorize either source operation.
 func SnapshotLocalMetadataIngestChildrenForLibraries(tx OwnedTx, runID, key string, libraryIDs []string) (int64, error) {
 	phase := localIngestPhase(key)
 	if tx == nil || !validTaskChildID(runID) || phase != localIngestNFO && phase != localIngestArtwork {

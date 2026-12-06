@@ -498,10 +498,6 @@ func (s *Store) PruneOnlineCache(ctx context.Context, retentionDays, maxEntries 
 	}
 }
 
-func (s *Store) pruneProviderCacheBatch(ctx context.Context, cutoff time.Time, maxEntries int) (int64, error) {
-	return s.pruneProviderCacheBatchFenced(ctx, cutoff, maxEntries, nil)
-}
-
 func (s *Store) pruneProviderCacheBatchFenced(ctx context.Context, cutoff time.Time, maxEntries int, fence AnalysisFence) (int64, error) {
 	var removed int64
 	err := s.WithOwnedTx(ctx, func(view OwnedTx) error {

@@ -39,7 +39,7 @@ func TestLocalMetadataIngestSkipsHistoricalSystemDirectories(t *testing.T) {
 		if err := tx.QueryRow(`SELECT run_id FROM task_run_children WHERE id=$1`, child).Scan(&run); err != nil {
 			return err
 		}
-		count, err := SnapshotLocalMetadataIngestChildren(tx, run, TaskLocalMetadataIngestKey)
+		count, err := SnapshotLocalMetadataIngestChildrenForLibraries(tx, run, TaskLocalMetadataIngestKey, nil)
 		if err != nil || count != 0 {
 			t.Fatalf("excluded work entered task admission: %d %v", count, err)
 		}

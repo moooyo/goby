@@ -95,7 +95,7 @@ func newAnalysisProjectionFixture(t *testing.T) analysisProjectionFixture {
 		DetectorVersion: introskipper.Version, IntroSkipperOptions: introskipper.DefaultOptions(), IntroProfile: analysisProjectionIntroProfile}
 	registry, err := tasks.NewExecutorRegistry(tasks.ExecutorRegistration{Key: library.TaskIntroAnalysisKey, Name: "Projection evidence fixture", Executor: analysisHTTPNoWorkExecutor{},
 		AnalysisAdmission: func(tx library.OwnedTx, request tasks.AnalysisAdmissionRequest) (tasks.AnalysisAdmissionBinding, error) {
-			binding, err := library.PrepareAnalysis(tx, request.TaskKey, request.Selection, execution)
+			binding, err := library.PrepareAnalysisWithOptions(tx, request.TaskKey, request.Selection, execution, library.AnalysisAdmissionOptions{})
 			return tasks.AnalysisAdmissionBinding{ConfigurationFingerprint: binding.ConfigurationFingerprint, Bind: binding.Bind, SnapshotChildren: binding.SnapshotChildren}, err
 		}})
 	if err != nil {

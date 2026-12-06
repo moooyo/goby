@@ -65,10 +65,8 @@ func (f *storeFixture) crash() {
 		}
 	}
 	for reader := range f.store.readers {
-		if reader.stop != nil {
-			reader.stop()
-		}
-		if err := reader.file.Close(); err != nil {
+		reader.Disarm()
+		if err := reader.File.Close(); err != nil {
 			f.t.Fatalf("crash close reader: %v", err)
 		}
 	}
@@ -757,11 +755,11 @@ func TestSnapshotConcurrentCloseWaitsForReaderRelease(t *testing.T) {
 		var releaseOnce sync.Once
 		unblockRelease := func() { releaseOnce.Do(func() { close(allowRelease) }) }
 		defer unblockRelease()
-		release := snapshot.release
-		snapshot.release = func(reader *Snapshot, closeErr error) {
+		release := snapshot.Release
+		snapshot.Release = func(closeErr error) {
 			close(entered)
 			<-allowRelease
-			release(reader, closeErr)
+			release(closeErr)
 		}
 		first := make(chan error, 1)
 		second := make(chan error, 1)

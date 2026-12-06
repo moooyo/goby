@@ -794,10 +794,6 @@ func requestListQueryProjection(r *http.Request) library.QueryProjection {
 	return projection
 }
 
-func applyItemSwitches(item map[string]any, r *http.Request) {
-	readItemPresentation(r).applySwitches(item)
-}
-
 func hasField(fields []string, name string) bool {
 	for _, field := range fields {
 		if strings.EqualFold(field, name) {

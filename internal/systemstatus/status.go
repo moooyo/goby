@@ -116,10 +116,6 @@ func NewWithOptions(roots []string, options Options) *Collector {
 	return newCollectorWithOptions(roots, readers{nativeCPU, nativeMemory, nativeLoad, nativeVolume}, time.Now(), options)
 }
 
-func newCollector(roots []string, read readers, now time.Time) *Collector {
-	return newCollectorWithOptions(roots, read, now, Options{Enabled: true, IncludeStorage: true})
-}
-
 func newCollectorWithOptions(roots []string, read readers, now time.Time, options Options) *Collector {
 	includeStorage := options.Enabled && options.IncludeStorage
 	storedRoots := append([]string(nil), roots...)

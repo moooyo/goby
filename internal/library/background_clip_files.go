@@ -150,36 +150,117 @@ func openBackgroundClipDirectory(parent *os.Root, sourceName string, create bool
 	return current, nil
 }
 
-func readBackgroundClipJSON(root *os.Root, name string, target any) (os.FileInfo, error) {
-	before, err := root.Lstat(name)
+func readDerivedJSON(directory *os.Root, name string, maxBytes int64, conflictErr error, recheckAfter bool, target any) (os.FileInfo, error) {
+	before, err := directory.Lstat(name)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, ErrNotFound
 	}
-	if err != nil || !before.Mode().IsRegular() || before.Size() <= 0 || before.Size() > 16<<10 {
-		return nil, ErrBackgroundClipConflict
+	if err != nil || !before.Mode().IsRegular() || before.Size() <= 0 || before.Size() > maxBytes {
+		return nil, conflictErr
 	}
-	file, err := openScanFile(root, name)
+	file, err := openScanFile(directory, name)
 	if err != nil {
-		return nil, ErrBackgroundClipConflict
+		return nil, conflictErr
 	}
 	defer file.Close()
 	opened, err := file.Stat()
 	if err != nil || !sameMediaSourceFile(before, opened) {
-		return nil, ErrBackgroundClipConflict
+		return nil, conflictErr
 	}
-	data, err := io.ReadAll(io.LimitReader(file, (16<<10)+1))
+	data, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
 	if err != nil || int64(len(data)) != opened.Size() {
-		return nil, ErrBackgroundClipConflict
+		return nil, conflictErr
 	}
 	if _, err := metadataJSONObject(data); err != nil {
-		return nil, ErrBackgroundClipConflict
+		return nil, conflictErr
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(target) != nil || decoder.Decode(new(any)) != io.EOF {
-		return nil, ErrBackgroundClipConflict
+		return nil, conflictErr
+	}
+	if recheckAfter {
+		after, err := directory.Lstat(name)
+		if err != nil || !sameMediaSourceFile(opened, after) {
+			return nil, conflictErr
+		}
+		return after, nil
 	}
 	return opened, nil
+}
+
+func writeDerivedJSON(directory *os.Root, name string, maxBytes int, conflictErr error, value any) (os.FileInfo, error) {
+	encoded, err := json.MarshalIndent(value, "", "  ")
+	if err != nil || len(encoded) >= maxBytes {
+		return nil, conflictErr
+	}
+	file, err := directory.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return nil, err
+	}
+	_, writeErr := file.Write(append(encoded, '\n'))
+	created, statErr := file.Stat()
+	err = errors.Join(writeErr, statErr, file.Sync(), file.Close())
+	if err != nil && created != nil {
+		_ = removeOwnedBackgroundClipFile(directory, name, created)
+	}
+	return created, err
+}
+
+func claimDerivedDirectory(directory *os.Root, format, sourceName string, maxBytes int, conflictErr error, recheckAfter bool) error {
+	var owner struct {
+		Format     string `json:"Format"`
+		SourceName string `json:"SourceName"`
+	}
+	_, err := readDerivedJSON(directory, ".owner.json", int64(maxBytes), conflictErr, recheckAfter, &owner)
+	if err == nil {
+		if owner.Format != format || owner.SourceName != sourceName {
+			return conflictErr
+		}
+		return nil
+	}
+	if !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	file, err := directory.Open(".")
+	if err != nil {
+		return err
+	}
+	names, readErr := file.Readdirnames(1)
+	if err := errors.Join(file.Close()); err != nil || len(names) != 0 || readErr != io.EOF {
+		return conflictErr
+	}
+	owner.Format, owner.SourceName = format, sourceName
+	if _, err := writeDerivedJSON(directory, ".owner.json", maxBytes, conflictErr, owner); err != nil {
+		return err
+	}
+	return syncBackgroundClipDirectory(directory)
+}
+
+func checkUnpublishedDerived(directory *os.Root, force bool, conflictErr error, isGeneration func(string) bool, partPrefix string) error {
+	file, err := directory.Open(".")
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	names, err := file.Readdirnames(1025)
+	if err != nil && err != io.EOF || len(names) > 1024 {
+		return conflictErr
+	}
+	for _, name := range names {
+		if name == ".owner.json" || name == ".generation.lock" || isGeneration(name) && force {
+			continue
+		}
+		if strings.HasPrefix(name, partPrefix) && strings.HasSuffix(name, ".part") || strings.HasPrefix(name, ".manifest-") && strings.HasSuffix(name, ".part") {
+			continue
+		}
+		return conflictErr
+	}
+	return nil
+}
+
+func readBackgroundClipJSON(root *os.Root, name string, target any) (os.FileInfo, error) {
+	return readDerivedJSON(root, name, 16<<10, ErrBackgroundClipConflict, false, target)
 }
 
 func statBackgroundClip(root *os.Root, sourceName, sourceSnapshot string) (backgroundClipManifest, BackgroundClipArtifact, error) {
@@ -423,31 +504,7 @@ func (s *Store) recheckBackgroundClipDirectory(snapshot indexedMediaSource, held
 }
 
 func claimBackgroundClipDirectory(directory *os.Root, sourceName string) error {
-	var owner backgroundClipOwner
-	_, err := readBackgroundClipJSON(directory, ".owner.json", &owner)
-	if err == nil {
-		if owner.Format != backgroundClipFormat || owner.SourceName != sourceName {
-			return ErrBackgroundClipConflict
-		}
-		return nil
-	}
-	if !errors.Is(err, ErrNotFound) {
-		return err
-	}
-	file, err := directory.Open(".")
-	if err != nil {
-		return err
-	}
-	names, readErr := file.Readdirnames(1)
-	closeErr := file.Close()
-	if len(names) != 0 || readErr != io.EOF || closeErr != nil {
-		return ErrBackgroundClipConflict
-	}
-	owner = backgroundClipOwner{Format: backgroundClipFormat, SourceName: sourceName}
-	if err := writeBackgroundClipJSON(directory, ".owner.json", owner); err != nil {
-		return err
-	}
-	return syncBackgroundClipDirectory(directory)
+	return claimDerivedDirectory(directory, backgroundClipFormat, sourceName, 16<<10, ErrBackgroundClipConflict, false)
 }
 
 func checkUnpublishedBackgroundClips(directory *os.Root, force bool) error {
