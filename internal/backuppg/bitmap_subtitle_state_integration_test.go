@@ -167,7 +167,7 @@ func TestPostgreSQLBitmapSubtitleSnapshotAndRestoreRejectUnknownSourceEvidence(t
 	if _, err := source.Exec(ctx, `UPDATE item_bitmap_subtitles SET components=jsonb_set(components,'{0,Unknown}','true') WHERE stream_index=4`); err != nil {
 		t.Fatal(err)
 	}
-	before := historicalArchiveRows(t, ctx, source, "item_bitmap_subtitles", 61)
+	before := historicalArchiveRows(t, ctx, source, "item_bitmap_subtitles", currentRecoveryVersion(t))
 	snapshot, err := OpenSnapshot(ctx, source, options)
 	if snapshot != nil {
 		_ = snapshot.Close()
@@ -184,29 +184,7 @@ func TestPostgreSQLBitmapSubtitleSnapshotAndRestoreRejectUnknownSourceEvidence(t
 		t.Fatalf("restore trusted row hashes without valid bitmap source evidence: %v", err)
 	}
 	assertThemeRestoreTargetEmpty(t, ctx, target, options.Schema)
-	if historicalArchiveRows(t, ctx, source, "item_bitmap_subtitles", 61) != before {
+	if historicalArchiveRows(t, ctx, source, "item_bitmap_subtitles", currentRecoveryVersion(t)) != before {
 		t.Fatal("backup or rejected restore repaired the invalid source inventory")
 	}
-}
-
-func TestPostgreSQLBitmapSubtitleMigrationKeepsSchema60TimelineHistory(t *testing.T) {
-	ctx, source, target, options := recoveryFixtureAtVersion(t, 60)
-	seedSubtitleTimelineArchiveState(t, ctx, source)
-	archive, facts := sourceArchive(t, ctx, source, options)
-	before, sequences := unchangedSourceWitness(t, ctx, source, options)
-	offline := options
-	offline.SourceURL = unavailableSourceURL(t, options.SourceURL)
-	result, err := RestoreOffline(ctx, target, archive, facts, offline)
-	if err != nil || result.SourceVersion != 60 || result.CurrentVersion != currentRecoveryVersion(t) {
-		t.Fatalf("restore schema 60 before bitmap inventory migration: %v", err)
-	}
-	targetOptions := options
-	targetOptions.SourceURL = target.Config().ConnString()
-	after, targetSequences := unchangedSourceWitness(t, ctx, target, targetOptions)
-	assertHistoricalRecoveryFacts(t, ctx, source, target, facts, after, sequences, targetSequences)
-	var empty bool
-	if err := target.QueryRow(ctx, `SELECT NOT EXISTS(SELECT 1 FROM item_bitmap_subtitles)`).Scan(&empty); err != nil || !empty {
-		t.Fatalf("historical restore invented external subtitle evidence: %v", err)
-	}
-	assertSourceWitness(t, ctx, source, options, before, sequences)
 }

@@ -18,20 +18,28 @@ import (
 const sidecarAdminItemSQL = `NOT i.is_folder AND i.type IN ('Movie','Episode') AND i.root_id IS NOT NULL`
 
 type sidecarQueueSpec struct {
-	queueTable      string
-	requestsTable   string
-	optionKey       string
-	taskKey         string
-	event           systemevents.Event
-	eligibleSQL     string
-	streamCountSQL  string
-	conflictErr     error
-	conflictLabel   string
-	loadExtraClaim  func(tx OwnedTx, itemID, rootID string) (string, error)
-	effectiveSource func(sourceRevision, extra string) string
+	queueTable             string
+	requestsTable          string
+	optionKey              string
+	taskKey                string
+	event                  systemevents.Event
+	eligibleSQL            string
+	streamCountSQL         string
+	detailColumnsOverride  string
+	detailJoinsOverride    string
+	conflictErr            error
+	conflictLabel          string
+	allowForceWithoutActor bool
+	beforeQueue            func(tx OwnedTx) error
+	extraQueueWhere        func(*Store) string
+	loadExtraClaim         func(tx OwnedTx, itemID, rootID string) (string, error)
+	effectiveSource        func(sourceRevision, extra string) string
 }
 
 func (s sidecarQueueSpec) detailColumns() string {
+	if s.detailColumnsOverride != "" {
+		return s.detailColumnsOverride
+	}
 	return `i.id,i.library_id,i.name,` + introSourceRevisionSQL + `,
  COALESCE((i.media->>'DurationTicks')::bigint,0),` + s.streamCountSQL + `,
  COALESCE(queue.state,'missing'),COALESCE(queue.requested_revision,0)::text,COALESCE(queue.completed_revision,0)::text,
@@ -39,6 +47,9 @@ func (s sidecarQueueSpec) detailColumns() string {
 }
 
 func (s sidecarQueueSpec) detailJoins() string {
+	if s.detailJoinsOverride != "" {
+		return s.detailJoinsOverride
+	}
 	return ` LEFT JOIN ` + s.queueTable + ` queue ON queue.item_id=i.id `
 }
 
@@ -124,6 +135,11 @@ func (s *Store) queueSidecars(ctx context.Context, actor identity.Principal, spe
 	var queued int64
 	var replayed bool
 	err = s.withNativeAdministratorTx(ctx, actor, func(tx OwnedTx) error {
+		if spec.beforeQueue != nil {
+			if err := spec.beforeQueue(tx); err != nil {
+				return err
+			}
+		}
 		if requestID != "" {
 			var previous string
 			err := tx.QueryRow(`SELECT fingerprint,queued FROM `+spec.requestsTable+` WHERE request_id=$1`, requestID).Scan(&previous, &queued)
@@ -208,10 +224,14 @@ func (s *Store) prepareAutomaticSidecarQueue(ctx context.Context, fence Analysis
 
 func (s *Store) requestSidecarContinuation(ctx context.Context, fence AnalysisFence, spec sidecarQueueSpec, libraryID string) error {
 	return s.withAnalysisFence(ctx, fence, func(tx OwnedTx) error {
+		extra := ""
+		if spec.extraQueueWhere != nil {
+			extra = ` AND ` + spec.extraQueueWhere(s)
+		}
 		var pending bool
 		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM `+spec.queueTable+` q JOIN items i ON i.id=q.item_id
    JOIN libraries l ON l.id=i.library_id WHERE i.library_id=$1 AND q.requested_revision>q.completed_revision
-    AND (q.manual OR l.options->'`+spec.optionKey+`'='true'::jsonb))`, libraryID).Scan(&pending); err != nil {
+    AND (q.manual OR l.options->'`+spec.optionKey+`'='true'::jsonb)`+extra+`)`, libraryID).Scan(&pending); err != nil {
 			return err
 		}
 		if pending {
@@ -293,14 +313,15 @@ func validateSidecarJobRecord(tx OwnedTx, spec sidecarQueueSpec, job sidecarJobR
 	var revision, claimed int64
 	var forced bool
 	var state, runID, childID, sourceRevision, operationID, actorUserID, actorSessionID string
-	if err := checkSidecarQueueActor(context.Background(), tx, job.actorUserID, job.actorSessionID, job.force, true); err != nil {
+	requireActor := job.force && !spec.allowForceWithoutActor
+	if err := checkSidecarQueueActor(context.Background(), tx, job.actorUserID, job.actorSessionID, requireActor, true); err != nil {
 		return AnalysisSource{}, err
 	}
 	if err := tx.QueryRow(`SELECT requested_revision,claimed_revision,state,run_id,child_id,source_revision,operation_id,actor_user_id,actor_session_id,force FROM `+spec.queueTable+`
   WHERE item_id=$1 FOR UPDATE`, job.itemID).Scan(&revision, &claimed, &state, &runID, &childID, &sourceRevision, &operationID, &actorUserID, &actorSessionID, &forced); err != nil {
 		return AnalysisSource{}, err
 	}
-	if state != "running" || revision != job.revision || claimed != job.revision || runID != job.runID || childID != job.childID || sourceRevision != spec.revisionString(job.sourceRevision, job.extraRevision) || operationID != job.operationID || actorUserID != job.actorUserID || actorSessionID != job.actorSessionID || forced != job.force {
+	if state != "running" || revision != job.revision || claimed != job.revision || runID != job.runID || childID != job.childID || sourceRevision != spec.revisionString(job.sourceRevision, job.extraRevision) || operationID != job.operationID || actorUserID != job.actorUserID || actorSessionID != job.actorSessionID || (!spec.allowForceWithoutActor && forced != job.force) {
 		return AnalysisSource{}, spec.conflictErr
 	}
 	source, err := readAnalysisSource(tx, job.itemID, true)
@@ -319,7 +340,7 @@ func validateSidecarJobRecord(tx OwnedTx, spec sidecarQueueSpec, job sidecarJobR
 			return AnalysisSource{}, ErrAnalysisSourceChanged
 		}
 	}
-	if err := checkSidecarQueueActor(context.Background(), tx, job.actorUserID, job.actorSessionID, job.force, false); err != nil {
+	if err := checkSidecarQueueActor(context.Background(), tx, job.actorUserID, job.actorSessionID, requireActor, false); err != nil {
 		return AnalysisSource{}, err
 	}
 	return source, nil
@@ -329,6 +350,7 @@ func (s *Store) withSidecarPublication(ctx context.Context, fence AnalysisFence,
 	if publish == nil {
 		return ErrInvalidInput
 	}
+	requireActor := job.force && !spec.allowForceWithoutActor
 	return s.withAnalysisFence(ctx, fence, func(tx OwnedTx) error {
 		if _, err := validateSidecarJobRecord(tx, spec, job); err != nil {
 			return err
@@ -336,7 +358,7 @@ func (s *Store) withSidecarPublication(ctx context.Context, fence AnalysisFence,
 		if err := publish(); err != nil {
 			return err
 		}
-		return checkSidecarQueueActor(ctx, tx, job.actorUserID, job.actorSessionID, job.force, false)
+		return checkSidecarQueueActor(ctx, tx, job.actorUserID, job.actorSessionID, requireActor, false)
 	})
 }
 

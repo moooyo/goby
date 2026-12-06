@@ -5,7 +5,6 @@ package backuppg
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -143,78 +142,4 @@ func TestPostgreSQLSubtitleTimelineRawRestoreRetainsQueueAndExplicitRegeneration
 			t.Fatalf("database recovery changed source-side subtitle-timeline file %s: %v", name, err)
 		}
 	}
-}
-
-func TestPostgreSQLSubtitleTimelineTaskCannotEnterHistoricalGenericTasks(t *testing.T) {
-	for _, version := range []int64{23, 49, 59} {
-		t.Run(fmt.Sprintf("schema_%d", version), func(t *testing.T) {
-			ctx, source, _, options := recoveryFixtureAtVersion(t, version)
-			if _, err := source.Exec(ctx, `INSERT INTO task_definitions(id,key,name) VALUES(repeat('a',32),'plugin.retained_unknown_task','Historical unknown task');
-				INSERT INTO task_runs(id,task_id,state,source,actor_user_id,actor_session_id,actor_kind,task_key,task_name,finished_at)
-				VALUES(repeat('b',32),repeat('a',32),'completed','manual','backup-admin','retired-session','admin','plugin.retained_unknown_task','Historical unknown task',clock_timestamp())`); err != nil {
-				t.Fatal(err)
-			}
-			for _, test := range []struct {
-				name, mutation string
-				valid          bool
-			}{
-				{"other_unknown_name", "", true},
-				{"future_definition", `UPDATE task_definitions SET key='media.subtitle_timeline_generation' WHERE id=repeat('a',32)`, false},
-				{"future_run", `UPDATE task_runs SET task_key='media.subtitle_timeline_generation' WHERE id=repeat('b',32)`, false},
-			} {
-				t.Run(test.name, func(t *testing.T) {
-					tx, err := source.Begin(ctx)
-					if err != nil {
-						t.Fatal(err)
-					}
-					defer rollback(tx)
-					if err := configureTransaction(ctx, tx, options.Schema); err != nil {
-						t.Fatal(err)
-					}
-					if test.mutation != "" {
-						if _, err := tx.Exec(ctx, test.mutation); err != nil {
-							t.Fatal(err)
-						}
-					}
-					err = validateResourceState(ctx, tx, version)
-					if test.valid && err != nil || !test.valid && !errors.Is(err, ErrSchema) {
-						t.Fatalf("schema %d future task key boundary: valid=%v error=%v", version, test.valid, err)
-					}
-				})
-			}
-		})
-	}
-}
-
-func TestPostgreSQLSubtitleTimelineMigrationKeepsOlderPolicyAndCreditsHistory(t *testing.T) {
-	ctx, source, target, options := recoveryFixtureAtVersion(t, 59)
-	seedAnalysisArchiveCreditsHistory(t, ctx, source)
-	if _, err := source.Exec(ctx, `UPDATE libraries SET options=options||'{"EnableAudioWaveformGeneration":true}'::jsonb WHERE id='credits-library';
-		UPDATE task_system_events SET sequence=17,occurred_at='2026-10-01T00:00:00Z' WHERE name='CreditsAnalysisRequested';
-		UPDATE task_system_events SET sequence=23,occurred_at='2026-10-02T00:00:00Z' WHERE name='AudioWaveformGenerationRequested'`); err != nil {
-		t.Fatal("seed original independent generation policies", err)
-	}
-	archive, facts := sourceArchive(t, ctx, source, options)
-	before, sequences := unchangedSourceWitness(t, ctx, source, options)
-	offline := options
-	offline.SourceURL = unavailableSourceURL(t, options.SourceURL)
-	result, err := RestoreOffline(ctx, target, archive, facts, offline)
-	if err != nil || result.SourceVersion != 59 || result.CurrentVersion != currentRecoveryVersion(t) {
-		t.Fatalf("restore schema 59 before subtitle timeline migration: %v", err)
-	}
-	targetOptions := options
-	targetOptions.SourceURL = target.Config().ConnString()
-	after, targetSequences := unchangedSourceWitness(t, ctx, target, targetOptions)
-	assertHistoricalRecoveryFacts(t, ctx, source, target, facts, after, sequences, targetSequences)
-	var preserved bool
-	if err := target.QueryRow(ctx, `SELECT
-		NOT EXISTS(SELECT 1 FROM libraries WHERE options ? 'EnableSubtitleTimelineGeneration')
-		AND (SELECT count(*)=0 FROM subtitle_timeline_queue)
-		AND (SELECT count(*)=0 FROM subtitle_timeline_requests)
-		AND EXISTS(SELECT 1 FROM task_system_events WHERE name='SubtitleTimelineGenerationRequested' AND sequence=0 AND lifecycle_key='')
-		AND (SELECT count(*)=2 FROM analysis_credits_detections)
-		AND (SELECT count(*)=3 FROM analysis_credits_detection_sources)`).Scan(&preserved); err != nil || !preserved {
-		t.Fatalf("subtitle timeline migration rewrote policy, work, or retained credits evidence: %v", err)
-	}
-	assertSourceWitness(t, ctx, source, options, before, sequences)
 }

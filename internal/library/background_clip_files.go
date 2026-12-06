@@ -110,7 +110,7 @@ func backgroundClipArtifact(value backgroundClipManifest, info os.FileInfo, sour
 		ETag: `"background-` + value.Generation + "-" + value.SHA256 + `"`, ModifiedAt: info.ModTime().UTC()}
 }
 
-func openBackgroundClipDirectory(parent *os.Root, sourceName string, create bool) (*os.Root, error) {
+func openDerivedDirectory(parent *os.Root, bucket, sourceName, label string, conflictErr error, create bool) (*os.Root, error) {
 	if sourceName == "" || sourceName == "." || sourceName == ".." || filepath.Base(sourceName) != sourceName || !utf8.ValidString(sourceName) {
 		return nil, ErrInvalidInput
 	}
@@ -118,7 +118,7 @@ func openBackgroundClipDirectory(parent *os.Root, sourceName string, create bool
 	if err != nil {
 		return nil, err
 	}
-	for _, component := range []string{"backdrops", "goby", backgroundClipDirectoryName(sourceName)} {
+	for _, component := range []string{"backdrops", bucket, backgroundClipDirectoryName(sourceName)} {
 		if create {
 			mode := os.FileMode(0700)
 			if component == "backdrops" {
@@ -127,7 +127,7 @@ func openBackgroundClipDirectory(parent *os.Root, sourceName string, create bool
 			mkdirErr := current.Mkdir(component, mode)
 			if mkdirErr != nil && !errors.Is(mkdirErr, os.ErrExist) {
 				current.Close()
-				return nil, fmt.Errorf("%w: background clip directory is not writable: %w", ErrUnavailable, mkdirErr)
+				return nil, fmt.Errorf("%w: %s is not writable: %w", ErrUnavailable, label, mkdirErr)
 			}
 			if mkdirErr == nil {
 				if err := syncBackgroundClipDirectory(current); err != nil {
@@ -143,11 +143,71 @@ func openBackgroundClipDirectory(parent *os.Root, sourceName string, create bool
 			if !create {
 				return nil, ErrNotFound
 			}
-			return nil, fmt.Errorf("%w: background clip directory is unsafe", ErrBackgroundClipConflict)
+			return nil, conflictErr
 		}
 		current = next
 	}
 	return current, nil
+}
+
+func openBackgroundClipDirectory(parent *os.Root, sourceName string, create bool) (*os.Root, error) {
+	return openDerivedDirectory(parent, "goby", sourceName, "background clip directory",
+		fmt.Errorf("%w: background clip directory is unsafe", ErrBackgroundClipConflict), create)
+}
+
+func readDerivedPayloadData[T any](ctx context.Context, directory *os.Root, name string, minSize, maxSize, size int64, digest string, conflictErr error, parse func([]byte) (T, error)) (*os.File, os.FileInfo, T, error) {
+	var zero T
+	if size <= minSize || size > maxSize || !backgroundClipHex(digest, 64) {
+		return nil, nil, zero, conflictErr
+	}
+	before, err := directory.Lstat(name)
+	if err != nil || !before.Mode().IsRegular() || before.Size() != size {
+		return nil, nil, zero, conflictErr
+	}
+	file, err := openScanFile(directory, name)
+	if err != nil {
+		return nil, nil, zero, conflictErr
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			file.Close()
+		}
+	}()
+	opened, err := file.Stat()
+	if err != nil || !sameMediaSourceFile(before, opened) {
+		return nil, nil, zero, conflictErr
+	}
+	data := make([]byte, int(size))
+	for offset := 0; offset < len(data); {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, zero, err
+		}
+		end := min(offset+64*1024, len(data))
+		n, err := file.ReadAt(data[offset:end], int64(offset))
+		if err != nil || n != end-offset {
+			return nil, nil, zero, conflictErr
+		}
+		offset = end
+	}
+	hash := sha256.Sum256(data)
+	if hex.EncodeToString(hash[:]) != digest {
+		return nil, nil, zero, conflictErr
+	}
+	decoded, err := parse(data)
+	if err != nil {
+		return nil, nil, zero, fmt.Errorf("%w: %w", conflictErr, err)
+	}
+	after, err := directory.Lstat(name)
+	current, statErr := file.Stat()
+	if err != nil || statErr != nil || !sameMediaSourceFile(opened, after) || !sameMediaSourceFile(opened, current) {
+		return nil, nil, zero, conflictErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, zero, err
+	}
+	ok = true
+	return file, current, decoded, nil
 }
 
 func readDerivedJSON(directory *os.Root, name string, maxBytes int64, conflictErr error, recheckAfter bool, target any) (os.FileInfo, error) {

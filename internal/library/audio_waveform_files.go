@@ -14,7 +14,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/moooyo/goby/internal/media"
 )
@@ -142,42 +141,7 @@ func audioWaveformSourceStamp(snapshot indexedMediaSource) (string, error) {
 }
 
 func openAudioWaveformDirectory(parent *os.Root, sourceName string, create bool) (*os.Root, error) {
-	if sourceName == "" || sourceName == "." || sourceName == ".." || filepath.Base(sourceName) != sourceName || !utf8.ValidString(sourceName) {
-		return nil, ErrInvalidInput
-	}
-	current, err := parent.OpenRoot(".")
-	if err != nil {
-		return nil, err
-	}
-	for _, component := range []string{"backdrops", "goby-waveforms", backgroundClipDirectoryName(sourceName)} {
-		if create {
-			mode := os.FileMode(0700)
-			if component == "backdrops" {
-				mode = 0755
-			}
-			mkdirErr := current.Mkdir(component, mode)
-			if mkdirErr != nil && !errors.Is(mkdirErr, os.ErrExist) {
-				current.Close()
-				return nil, fmt.Errorf("%w: waveform destination is not writable: %w", ErrUnavailable, mkdirErr)
-			}
-			if mkdirErr == nil {
-				if err := syncBackgroundClipDirectory(current); err != nil {
-					current.Close()
-					return nil, err
-				}
-			}
-		}
-		next, err := openRegisteredRoot(current, component)
-		current.Close()
-		if err != nil {
-			if !create {
-				return nil, ErrNotFound
-			}
-			return nil, ErrAudioWaveformStorageConflict
-		}
-		current = next
-	}
-	return current, nil
+	return openDerivedDirectory(parent, "goby-waveforms", sourceName, "waveform destination", ErrAudioWaveformStorageConflict, create)
 }
 
 func readAudioWaveformJSON(directory *os.Root, name string, target any) (os.FileInfo, error) {
@@ -197,57 +161,7 @@ func checkUnpublishedAudioWaveforms(directory *os.Root, force bool) error {
 }
 
 func readAudioWaveformPayloadDataInfo(ctx context.Context, directory *os.Root, name string, size int64, digest string) (*os.File, os.FileInfo, media.AudioWaveformData, error) {
-	if size <= 52 || size > media.MaxAudioWaveformBytes || !backgroundClipHex(digest, 64) {
-		return nil, nil, media.AudioWaveformData{}, ErrAudioWaveformStorageConflict
-	}
-	before, err := directory.Lstat(name)
-	if err != nil || !before.Mode().IsRegular() || before.Size() != size {
-		return nil, nil, media.AudioWaveformData{}, ErrAudioWaveformStorageConflict
-	}
-	file, err := openScanFile(directory, name)
-	if err != nil {
-		return nil, nil, media.AudioWaveformData{}, ErrAudioWaveformStorageConflict
-	}
-	ok := false
-	defer func() {
-		if !ok {
-			file.Close()
-		}
-	}()
-	opened, err := file.Stat()
-	if err != nil || !sameMediaSourceFile(before, opened) {
-		return nil, nil, media.AudioWaveformData{}, ErrAudioWaveformStorageConflict
-	}
-	data := make([]byte, int(size))
-	for offset := 0; offset < len(data); {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, media.AudioWaveformData{}, err
-		}
-		end := min(offset+64*1024, len(data))
-		n, err := file.ReadAt(data[offset:end], int64(offset))
-		if err != nil || n != end-offset {
-			return nil, nil, media.AudioWaveformData{}, ErrAudioWaveformStorageConflict
-		}
-		offset = end
-	}
-	hash := sha256.Sum256(data)
-	if hex.EncodeToString(hash[:]) != digest {
-		return nil, nil, media.AudioWaveformData{}, ErrAudioWaveformStorageConflict
-	}
-	decoded, err := media.ParseAudioWaveforms(data)
-	if err != nil {
-		return nil, nil, media.AudioWaveformData{}, fmt.Errorf("%w: %w", ErrAudioWaveformStorageConflict, err)
-	}
-	after, err := directory.Lstat(name)
-	current, statErr := file.Stat()
-	if err != nil || statErr != nil || !sameMediaSourceFile(opened, after) || !sameMediaSourceFile(opened, current) {
-		return nil, nil, media.AudioWaveformData{}, ErrAudioWaveformStorageConflict
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, nil, media.AudioWaveformData{}, err
-	}
-	ok = true
-	return file, current, decoded, nil
+	return readDerivedPayloadData(ctx, directory, name, 52, media.MaxAudioWaveformBytes, size, digest, ErrAudioWaveformStorageConflict, media.ParseAudioWaveforms)
 }
 
 func readAudioWaveform(ctx context.Context, directory *os.Root, sourceName, sourceStamp string, sourceCurrent bool) (*os.File, audioWaveformManifest, AudioWaveformArtifact, error) {

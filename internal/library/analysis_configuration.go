@@ -26,27 +26,14 @@ func DefaultAnalysisProfile() AnalysisProfile {
 // ValidateAnalysisProfile is shared by configuration writes and archive validation.
 // The complete profile is required; zero values never imply omitted defaults.
 func ValidateAnalysisProfile(profile AnalysisProfile) error {
-	if err := validateAnalysisProfileLimits(profile); err != nil {
+	if err := validateAnalysisProfileBounds(profile.PreviewIntervalSeconds, profile.PreviewQuality,
+		profile.MaxSourceBytes, profile.MaxItemRuntimeSeconds, profile.FeatureCacheMaxBytes); err != nil {
 		return err
 	}
 	if err := introskipper.ValidateOptions(profile.IntroSkipper); err != nil {
 		return fmt.Errorf("%w: invalid Intro Skipper options: %v", ErrInvalidInput, err)
 	}
 	return nil
-}
-
-// ValidateLegacyAnalysisProfile validates the frozen pre-Intro-Skipper profile.
-// Historical archives must not acquire defaults that change admission hashes.
-func ValidateLegacyAnalysisProfile(profile AnalysisProfile) error {
-	if profile.IntroSkipper != (introskipper.Options{}) {
-		return fmt.Errorf("%w: unexpected Intro Skipper options in a historical profile", ErrInvalidInput)
-	}
-	return validateAnalysisProfileLimits(profile)
-}
-
-func validateAnalysisProfileLimits(profile AnalysisProfile) error {
-	return validateAnalysisProfileBounds(profile.PreviewIntervalSeconds, profile.PreviewQuality,
-		profile.MaxSourceBytes, profile.MaxItemRuntimeSeconds, profile.FeatureCacheMaxBytes)
 }
 
 func validateAnalysisProfileBounds(previewIntervalSeconds, previewQuality int, maxSourceBytes int64, maxItemRuntimeSeconds int, featureCacheMaxBytes int64) error {

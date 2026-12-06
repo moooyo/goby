@@ -76,12 +76,9 @@ func TestAnalysisIntroSkipperOptionsRequireExactStoredFields(t *testing.T) {
 			t.Fatalf("invalid settings JSON passed durable validation: %s: %v", raw, err)
 		}
 	}
-	legacy := DefaultAnalysisProfile()
-	if ValidateLegacyAnalysisProfile(legacy) == nil {
-		t.Fatal("a current profile was accepted as historical wire data")
-	}
-	legacy.IntroSkipper = introskipper.Options{}
-	if ValidateLegacyAnalysisProfile(legacy) != nil || ValidateAnalysisProfile(legacy) == nil {
-		t.Fatal("historical validation injected current defaults or lost the old contract")
+	missing := DefaultAnalysisProfile()
+	missing.IntroSkipper = introskipper.Options{}
+	if ValidateAnalysisProfile(missing) == nil {
+		t.Fatal("profile missing Intro Skipper options was accepted")
 	}
 }

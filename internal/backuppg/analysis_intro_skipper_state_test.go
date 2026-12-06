@@ -53,11 +53,8 @@ func TestAnalysisArchiveIntroSkipperSettingsRequireExactNewFieldsOnlyAtSchema54(
 		t.Fatal(err)
 	}
 	for _, schema := range []int64{50, 51, 52, 53} {
-		if err := validateAnalysisStateProfile(legacy, nil, schema); err != nil {
-			t.Fatalf("schema %d lost its original profile: %v", schema, err)
-		}
-		if validateAnalysisStateProfile(current, nil, schema) == nil || validateAnalysisStateProfile(legacy, options, schema) == nil {
-			t.Fatalf("schema %d silently accepted a future profile", schema)
+		if validateAnalysisStateProfile(legacy, nil, schema) == nil || validateAnalysisStateProfile(current, nil, schema) == nil || validateAnalysisStateProfile(legacy, options, schema) == nil {
+			t.Fatalf("schema %d silently accepted an unsupported pre-Intro-Skipper profile", schema)
 		}
 	}
 	if err := validateAnalysisStateProfile(legacy, options, 54); err != nil {
@@ -82,7 +79,7 @@ func TestAnalysisArchiveIntroSkipperSettingsRequireExactNewFieldsOnlyAtSchema54(
 		}
 	}
 	legacy.PreviewIntervalSeconds = 1
-	if validateAnalysisStateProfile(legacy, options, 54) == nil || validateAnalysisStateProfile(legacy, nil, 53) == nil {
+	if validateAnalysisStateProfile(legacy, options, 54) == nil {
 		t.Fatal("new options bypassed existing profile bounds")
 	}
 }

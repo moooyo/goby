@@ -426,3 +426,122 @@ func logFixtureCatalogDifference(t *testing.T, ctx context.Context, pool *pgxpoo
 	}
 	t.Log("Catalog diagnostic found matching metadata after the failed operation")
 }
+
+// Compare exact PostgreSQL JSON text under the same canonical output settings
+// as restoration, including timestamps when a database defaults to another zone.
+func historicalArchiveRows(t *testing.T, ctx context.Context, pool *pgxpool.Pool, table string, version int64) string {
+	t.Helper()
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		t.Fatalf("begin schema %d archive table %s snapshot: %v", version, table, err)
+	}
+	defer rollback(tx)
+	var schema string
+	if err := tx.QueryRow(ctx, `SELECT current_schema()`).Scan(&schema); err != nil {
+		t.Fatalf("read schema %d archive table %s snapshot schema: %v", version, table, err)
+	}
+	if err := configureTransaction(ctx, tx, schema); err != nil {
+		t.Fatalf("configure schema %d archive table %s snapshot: %v", version, table, err)
+	}
+	var rows string
+	if err := tx.QueryRow(ctx, historicalArchiveRowsStatement(t, table, version)).Scan(&rows); err != nil {
+		t.Fatalf("snapshot schema %d archive table %s: %v", version, table, err)
+	}
+	return rows
+}
+
+func historicalArchiveRowsStatement(t *testing.T, table string, version int64) string {
+	t.Helper()
+	catalog, _, err := loadCatalog(version, "historical_rows_test")
+	if err != nil {
+		t.Fatalf("load schema %d row projection catalog: %v", version, err)
+	}
+	var columns []string
+	for _, spec := range catalog.Tables {
+		if spec.Name == table {
+			for _, column := range spec.Columns {
+				columns = append(columns, "original."+pgx.Identifier{column}.Sanitize())
+			}
+			break
+		}
+	}
+	if len(columns) == 0 {
+		t.Fatalf("schema %d catalog omitted table %s", version, table)
+	}
+	data, err := catalogFiles.ReadFile(fmt.Sprintf("catalogs/schema-%d-postgresql-17.json", version))
+	var baseline catalogBaseline
+	if err != nil || json.Unmarshal(data, &baseline) != nil {
+		t.Fatalf("read authenticated schema %d column metadata: %v", version, err)
+	}
+	var objects []struct {
+		Kind  string `json:"kind"`
+		Name  string `json:"name"`
+		Value struct {
+			Name      string `json:"name"`
+			Generated string `json:"generated"`
+			Dropped   bool   `json:"dropped"`
+		} `json:"value"`
+	}
+	if err := json.Unmarshal(baseline.Objects, &objects); err != nil {
+		t.Fatalf("decode schema %d generated columns: %v", version, err)
+	}
+	for _, object := range objects {
+		if object.Kind == "column" && strings.HasPrefix(object.Name, table+".") && object.Value.Generated != "" && !object.Value.Dropped {
+			columns = append(columns, "original."+pgx.Identifier{object.Value.Name}.Sanitize())
+		}
+	}
+	projection := "(SELECT to_jsonb(historical) FROM (SELECT " + strings.Join(columns, ",") + ") historical)"
+	statement := `SELECT COALESCE(jsonb_agg(` + projection + ` ORDER BY (` + projection + `)::text), '[]'::jsonb)::text FROM ` + pgx.Identifier{table}.Sanitize() + ` original`
+	if table == "schema_migrations" {
+		statement += fmt.Sprintf(" WHERE version <= %d", version)
+	}
+	return statement
+}
+
+func assertThemeRestoreTargetEmpty(t *testing.T, ctx context.Context, target *pgxpool.Pool, schema string) {
+	t.Helper()
+	var count int
+	if err := target.QueryRow(ctx, `SELECT
+		(SELECT count(*) FROM pg_class WHERE relnamespace=$1::regnamespace)+
+		(SELECT count(*) FROM pg_proc WHERE pronamespace=$1::regnamespace)+
+		(SELECT count(*) FROM pg_type WHERE typnamespace=$1::regnamespace)`, schema).Scan(&count); err != nil || count != 0 {
+		t.Fatal("rejected restoration retained target tables, sequences, functions, or types")
+	}
+}
+
+func uncheckedThemeArchive(t *testing.T, ctx context.Context, source *pgxpool.Pool, plan *snapshotSource) (*os.File, backupformat.SourceFacts) {
+	t.Helper()
+	tx, err := source.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		t.Fatal("begin intentionally invalid archive fixture")
+	}
+	defer rollback(tx)
+	if err := configureTransaction(ctx, tx, plan.options.Schema); err != nil {
+		t.Fatal("configure the private exported archive fixture")
+	}
+	actual, _, err := inspectCatalog(ctx, tx, plan.options.Schema)
+	if err != nil || !equalJSON(actual, plan.catalog) {
+		t.Fatal("the invalid-data fixture changed its trusted catalog")
+	}
+	var exported string
+	if tx.QueryRow(ctx, "SELECT pg_export_snapshot()").Scan(&exported) != nil {
+		t.Fatal("export the real invalid-data fixture snapshot")
+	}
+	snapshot := &Snapshot{plan: plan, tx: tx, ctx: ctx, cancel: func() {}, exported: exported}
+	facts, err := snapshot.Facts(ctx)
+	if err != nil {
+		t.Fatal("fingerprint the intentionally invalid rows")
+	}
+	file, err := os.OpenFile(filepath.Join(t.TempDir(), "invalid-archive.dump"), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal("create the private invalid-data archive")
+	}
+	t.Cleanup(func() { _ = file.Close() })
+	if err := snapshot.Dump(ctx, file); err != nil {
+		t.Fatalf("dump the actual invalid fixture: %v", err)
+	}
+	if _, err := file.Seek(0, 0); err != nil {
+		t.Fatal("rewind actual invalid archive")
+	}
+	return file, facts
+}

@@ -14,7 +14,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/moooyo/goby/internal/media"
 )
@@ -182,42 +181,7 @@ func subtitleTimelineSourceStamp(snapshot indexedMediaSource) (string, error) {
 }
 
 func openSubtitleTimelineDirectory(parent *os.Root, sourceName string, create bool) (*os.Root, error) {
-	if sourceName == "" || sourceName == "." || sourceName == ".." || filepath.Base(sourceName) != sourceName || !utf8.ValidString(sourceName) {
-		return nil, ErrInvalidInput
-	}
-	current, err := parent.OpenRoot(".")
-	if err != nil {
-		return nil, err
-	}
-	for _, component := range []string{"backdrops", "goby-subtitle-timelines", backgroundClipDirectoryName(sourceName)} {
-		if create {
-			mode := os.FileMode(0700)
-			if component == "backdrops" {
-				mode = 0755
-			}
-			mkdirErr := current.Mkdir(component, mode)
-			if mkdirErr != nil && !errors.Is(mkdirErr, os.ErrExist) {
-				current.Close()
-				return nil, fmt.Errorf("%w: subtitle timeline destination is not writable: %w", ErrUnavailable, mkdirErr)
-			}
-			if mkdirErr == nil {
-				if err := syncBackgroundClipDirectory(current); err != nil {
-					current.Close()
-					return nil, err
-				}
-			}
-		}
-		next, err := openRegisteredRoot(current, component)
-		current.Close()
-		if err != nil {
-			if !create {
-				return nil, ErrNotFound
-			}
-			return nil, ErrSubtitleTimelineStorageConflict
-		}
-		current = next
-	}
-	return current, nil
+	return openDerivedDirectory(parent, "goby-subtitle-timelines", sourceName, "subtitle timeline destination", ErrSubtitleTimelineStorageConflict, create)
 }
 
 func readSubtitleTimelineJSON(directory *os.Root, name string, target any) (os.FileInfo, error) {
@@ -242,57 +206,7 @@ type subtitleTimelineReadResult struct {
 }
 
 func readSubtitleTimelinePayloadData(ctx context.Context, directory *os.Root, name string, size int64, digest string) (*os.File, os.FileInfo, media.SubtitleTimelineData, error) {
-	if size <= 52 || size > media.MaxSubtitleTimelineBytes || !backgroundClipHex(digest, 64) {
-		return nil, nil, media.SubtitleTimelineData{}, ErrSubtitleTimelineStorageConflict
-	}
-	before, err := directory.Lstat(name)
-	if err != nil || !before.Mode().IsRegular() || before.Size() != size {
-		return nil, nil, media.SubtitleTimelineData{}, ErrSubtitleTimelineStorageConflict
-	}
-	file, err := openScanFile(directory, name)
-	if err != nil {
-		return nil, nil, media.SubtitleTimelineData{}, ErrSubtitleTimelineStorageConflict
-	}
-	ok := false
-	defer func() {
-		if !ok {
-			file.Close()
-		}
-	}()
-	opened, err := file.Stat()
-	if err != nil || !sameMediaSourceFile(before, opened) {
-		return nil, nil, media.SubtitleTimelineData{}, ErrSubtitleTimelineStorageConflict
-	}
-	data := make([]byte, int(size))
-	for offset := 0; offset < len(data); {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, media.SubtitleTimelineData{}, err
-		}
-		end := min(offset+64*1024, len(data))
-		n, err := file.ReadAt(data[offset:end], int64(offset))
-		if err != nil || n != end-offset {
-			return nil, nil, media.SubtitleTimelineData{}, ErrSubtitleTimelineStorageConflict
-		}
-		offset = end
-	}
-	hash := sha256.Sum256(data)
-	if hex.EncodeToString(hash[:]) != digest {
-		return nil, nil, media.SubtitleTimelineData{}, ErrSubtitleTimelineStorageConflict
-	}
-	decoded, err := media.ParseSubtitleTimelines(data)
-	if err != nil {
-		return nil, nil, media.SubtitleTimelineData{}, fmt.Errorf("%w: %w", ErrSubtitleTimelineStorageConflict, err)
-	}
-	after, err := directory.Lstat(name)
-	current, statErr := file.Stat()
-	if err != nil || statErr != nil || !sameMediaSourceFile(opened, after) || !sameMediaSourceFile(opened, current) {
-		return nil, nil, media.SubtitleTimelineData{}, ErrSubtitleTimelineStorageConflict
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, nil, media.SubtitleTimelineData{}, err
-	}
-	ok = true
-	return file, current, decoded, nil
+	return readDerivedPayloadData(ctx, directory, name, 52, media.MaxSubtitleTimelineBytes, size, digest, ErrSubtitleTimelineStorageConflict, media.ParseSubtitleTimelines)
 }
 
 func readSubtitleTimeline(ctx context.Context, directory *os.Root, sourceName, sourceStamp string, sourceCurrent bool) (*os.File, subtitleTimelineManifest, SubtitleTimelineArtifact, error) {

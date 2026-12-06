@@ -66,38 +66,33 @@ func tracedRestoreTarget(t *testing.T, ctx context.Context, target *pgxpool.Pool
 }
 
 func TestRestoreValidatesRawMigratedAndFinalizedResourcesAtTheirBoundaries(t *testing.T) {
-	for _, version := range []int64{0, 28} {
-		for _, finalized := range []bool{false, true} {
-			t.Run(fmt.Sprintf("schema_%d/finalizer_%t", version, finalized), func(t *testing.T) {
-				ctx, source, target, options := recoveryFixtureAtVersion(t, version)
-				archive, facts := sourceArchive(t, ctx, source, options)
-				trace := &restoreValidationTrace{}
-				observedTarget := tracedRestoreTarget(t, ctx, target, trace)
-				var finalizer Finalizer
-				called := false
-				if finalized {
-					finalizer = func(ctx context.Context, tx pgx.Tx, _ RestoreResult) error {
-						called = true
-						_, err := tx.Exec(ctx, "UPDATE users SET name='Finalized user',normalized_name='finalized user' WHERE id='backup-admin'")
-						return err
-					}
+	for _, finalized := range []bool{false, true} {
+		t.Run(fmt.Sprintf("finalizer_%t", finalized), func(t *testing.T) {
+			ctx, source, target, options := recoveryFixture(t)
+			archive, facts := sourceArchive(t, ctx, source, options)
+			trace := &restoreValidationTrace{}
+			observedTarget := tracedRestoreTarget(t, ctx, target, trace)
+			var finalizer Finalizer
+			called := false
+			if finalized {
+				finalizer = func(ctx context.Context, tx pgx.Tx, _ RestoreResult) error {
+					called = true
+					_, err := tx.Exec(ctx, "UPDATE users SET name='Finalized user',normalized_name='finalized user' WHERE id='backup-admin'")
+					return err
 				}
-				result, err := restoreWithSource(ctx, source, observedTarget, archive, facts, options, finalizer)
-				if err != nil || called != finalized || result.SourceVersion != facts.SchemaVersion || result.CurrentVersion != currentRecoveryVersion(t) {
-					t.Fatalf("resource validation changed restoration or finalization: %v", err)
-				}
-				wantFinal := 0
-				if facts.SchemaVersion < result.CurrentVersion {
-					wantFinal++
-				}
-				if finalized {
-					wantFinal++
-				}
-				if trace.rawChecks != 1 || trace.finalChecks != wantFinal || trace.ownershipChecks != 3 {
-					t.Fatalf("resource validation passes: raw=%d final=%d ownership=%d, want 1/%d/3", trace.rawChecks, trace.finalChecks, trace.ownershipChecks, wantFinal)
-				}
-			})
-		}
+			}
+			result, err := restoreWithSource(ctx, source, observedTarget, archive, facts, options, finalizer)
+			if err != nil || called != finalized || result.SourceVersion != facts.SchemaVersion || result.CurrentVersion != currentRecoveryVersion(t) {
+				t.Fatalf("resource validation changed restoration or finalization: %v", err)
+			}
+			wantFinal := 0
+			if finalized {
+				wantFinal++
+			}
+			if trace.rawChecks != 1 || trace.finalChecks != wantFinal || trace.ownershipChecks != 3 {
+				t.Fatalf("resource validation passes: raw=%d final=%d ownership=%d, want 1/%d/3", trace.rawChecks, trace.finalChecks, trace.ownershipChecks, wantFinal)
+			}
+		})
 	}
 }
 
