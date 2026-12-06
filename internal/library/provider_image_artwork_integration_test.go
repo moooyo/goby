@@ -180,3 +180,59 @@ func TestReplaceProviderImageArtworkRollsBackFinalAuthorityDenial(t *testing.T) 
 		t.Fatalf("denied publication retained managed bytes: collection=%+v error=%v", after, err)
 	}
 }
+
+func TestInspectImageForSingleQueryFastPathAndFallbacks(t *testing.T) {
+	ctx, pool, fullStore, _, _ := catalogBatchTestStore(t)
+	seedLibraryQueryFixture(t, ctx, pool)
+	providerMetadataTargetFixture(t, ctx, pool)
+	tracedStore, trace := countItemsTestStore(t, ctx, fullStore)
+
+	actor := metadataEditTestActor(t, ctx, pool, "inspect-img-admin")
+	data := imageStoreTestPNG(t)
+	selected := providers.RemoteImage{Selection: providers.Selection{Provider: "tmdb", ID: "99", Type: "Movie"}, ImageID: "inspect-primary", ImageType: "Primary"}
+	provRes, err := fullStore.SelectProviderImage(ctx, actor, "provider-target-item", "1", selected, 0, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Admin inspecting provider image should execute exactly 1 SQL statement (no BEGIN/COMMIT).
+	trace.reset()
+	img, fast, err := tracedStore.InspectImageFor(ctx, Subject{UserID: actor.User.ID}, "provider-target-item", "Primary", 0)
+	if err != nil || !fast || img.Tag != provRes.Tag {
+		t.Fatalf("single-query provider inspect = %+v fast=%t err=%v", img, fast, err)
+	}
+	trace.mu.Lock()
+	stmtCount := len(trace.statements)
+	trace.mu.Unlock()
+	if stmtCount != 1 {
+		t.Fatalf("expected 1 SQL statement on single-query InspectImageFor fast path, got %d", stmtCount)
+	}
+
+	// Standard user without access to library receives ErrNotFound.
+	if _, _, err := tracedStore.InspectImageFor(ctx, Subject{UserID: "restricted"}, "provider-target-item", "Primary", 0); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("restricted user without library access got %v, want ErrNotFound", err)
+	}
+
+	// Positive decimal entity ID still falls back with fast=false, err=nil.
+	if _, fast, err := tracedStore.InspectImageFor(ctx, Subject{UserID: actor.User.ID}, "999999", "Primary", 0); err != nil || fast {
+		t.Fatalf("decimal entity ID inspect = fast=%t err=%v, want fast=false err=nil", fast, err)
+	}
+
+	// Managed artwork upload falls back cleanly and overrides provider image.
+	target := ArtworkTarget{ItemID: "provider-target-item"}
+	before, err := fullStore.GetArtwork(ctx, actor, identity.AdministratorNative, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	managedBytes := append(bytes.Clone(data), 'M')
+	uploaded, err := fullStore.UploadArtwork(ctx, actor, identity.AdministratorNative, target, before.Revision, "Primary", 0, managedBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantTag := managedArtworkImage(t, uploaded, "Primary", 0).Tag
+	managedImg, fast, err := tracedStore.InspectImageFor(ctx, Subject{UserID: actor.User.ID}, "provider-target-item", "Primary", 0)
+	if err != nil || !fast || managedImg.Tag != wantTag {
+		t.Fatalf("managed artwork fallback inspect = %+v fast=%t err=%v (want tag %s)", managedImg, fast, err, wantTag)
+	}
+}
+

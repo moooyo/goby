@@ -23,6 +23,9 @@ type QueryProjection struct {
 	// SubtitlesDisabled skips external/owned/bitmap subtitle attachment when
 	// the caller did not request MediaSources or MediaStreams fields.
 	SubtitlesDisabled bool
+	// MediaSummaryOnly projects only DurationTicks from i.media instead of
+	// copying and stripping the full streams/chapters JSONB payload.
+	MediaSummaryOnly bool
 }
 
 const itemEntitiesNoPeopleColumn = `(SELECT jsonb_build_object(
@@ -55,6 +58,9 @@ func entitySourceCountSQL(projection QueryProjection) string {
 // NULL, JSON null, and invalid non-object snapshots for the normal scan decoder.
 const browseItemMediaColumn = `CASE WHEN jsonb_typeof(i.media) = 'object'
 	THEN i.media - 'VideoSeekIndexes' ELSE i.media END`
+
+const browseSummaryMediaColumn = `CASE WHEN jsonb_typeof(i.media) = 'object'
+	THEN jsonb_build_object('DurationTicks', i.media->'DurationTicks') ELSE i.media END`
 
 var specializedItemColumns = func() [8]string {
 	var table [8]string
@@ -161,7 +167,11 @@ func projectBrowseColumnsSQL(statement string, projection QueryProjection, mayIn
 	if !projection.Browse {
 		return statement
 	}
-	statement = strings.Replace(statement, "i.created_at, i.media,", "i.created_at, "+browseItemMediaColumn+",", 1)
+	mediaColumn := browseItemMediaColumn
+	if projection.MediaSummaryOnly {
+		mediaColumn = browseSummaryMediaColumn
+	}
+	statement = strings.Replace(statement, "i.created_at, i.media,", "i.created_at, "+mediaColumn+",", 1)
 	if projection.EntitiesDisabled {
 		replacement := itemEntitiesMusicOnlyColumn
 		if !mayIncludeMusic {

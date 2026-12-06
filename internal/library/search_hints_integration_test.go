@@ -386,3 +386,66 @@ func TestStoreSearchHintsKeepsOneAuthorizedSnapshot(t *testing.T) {
 		t.Fatalf("next snapshot did not observe the committed projection: %+v", updated)
 	}
 }
+
+func TestStoreSearchHintsSingleCTECountAndMediaSummary(t *testing.T) {
+	ctx, fixture := libraryQueryTestStore(t)
+	seedLibraryQueryFixture(t, ctx, fixture.pool)
+	item := searchHintTestItem(t, ctx, fixture, "summary-movie", "Summary Hint Movie", "Movie", "library-b", "library-b")
+	searchHintTestExec(t, ctx, fixture, `UPDATE items SET media=$1::jsonb WHERE id=$2`,
+		`{"DurationTicks":54000000000,"Streams":[{"Index":0,"Type":"Video","Codec":"h264"}]}`, item.ID)
+
+	store, trace := countItemsTestStore(t, ctx, fixture)
+	subject := Subject{UserID: "default"}
+	query := SearchHintsQuery{
+		SearchTerm: "Summary Hint",
+		Limit:      20,
+		Projection: QueryProjection{
+			Browse:            true,
+			UserDataDisabled:  true,
+			EntitiesDisabled:  true,
+			MarkersDisabled:   true,
+			SubtitlesDisabled: true,
+			MediaSummaryOnly:  true,
+		},
+	}
+
+	trace.reset()
+	page, err := store.SearchHints(ctx, subject, query)
+	if err != nil || page.TotalRecordCount != 1 || len(page.SearchHints) != 1 {
+		t.Fatalf("single-CTE search hints = %+v, err=%v", page, err)
+	}
+	gotItem := page.SearchHints[0].Item
+	if gotItem == nil || gotItem.Media == nil || gotItem.Media.DurationTicks != 54000000000 || len(gotItem.Media.Streams) != 0 {
+		t.Fatalf("MediaSummaryOnly did not project slim duration: %+v", gotItem)
+	}
+	trace.mu.Lock()
+	cteQueries := 0
+	for _, stmt := range trace.statements {
+		if strings.Contains(stmt, "eligible_hints") {
+			cteQueries++
+		}
+		if strings.Contains(stmt, "item_embedded_artwork") {
+			t.Fatalf("non-audio search hint queried embedded artwork: %s", stmt)
+		}
+	}
+	trace.mu.Unlock()
+	if cteQueries != 1 {
+		t.Fatalf("expected 1 eligible_hints query for non-empty page, got %d", cteQueries)
+	}
+
+	// Past-the-end StartIndex still reports exact TotalRecordCount via count fallback.
+	query.StartIndex = 5
+	past, err := store.SearchHints(ctx, subject, query)
+	if err != nil || past.TotalRecordCount != 1 || len(past.SearchHints) != 0 {
+		t.Fatalf("past-the-end search hints = %+v, err=%v", past, err)
+	}
+
+	// Limit=0 still reports exact TotalRecordCount with no rows.
+	query.StartIndex = 0
+	query.Limit = 0
+	zero, err := store.SearchHints(ctx, subject, query)
+	if err != nil || zero.TotalRecordCount != 1 || len(zero.SearchHints) != 0 {
+		t.Fatalf("limit=0 search hints = %+v, err=%v", zero, err)
+	}
+}
+
