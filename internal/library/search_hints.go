@@ -77,6 +77,22 @@ func normalizeSearchHintsQuery(subject Subject, query SearchHintsQuery) (SearchH
 
 func searchHintEnabled(value *bool) bool { return value == nil || *value }
 
+func searchHintEntityKinds(query SearchHintsQuery) []string {
+	kinds := make([]string, 0, 4)
+	for _, entry := range []struct {
+		kind string
+		flag *bool
+	}{
+		{"Person", query.IncludePeople}, {"Genre", query.IncludeGenres},
+		{"Studio", query.IncludeStudios}, {"MusicArtist", query.IncludeArtists},
+	} {
+		if searchHintEnabled(entry.flag) {
+			kinds = append(kinds, entry.kind)
+		}
+	}
+	return kinds
+}
+
 // SearchHints authorizes the complete mixed population before ranking, counting
 // and paging it. All returned identities, metadata and artwork are projected in
 // the same read transaction as the Subject's current policy.
@@ -91,39 +107,58 @@ func (s *Store) SearchHints(ctx context.Context, subject Subject, query SearchHi
 	}
 	defer rollback(tx)
 	result := SearchHintResult{SearchHints: []SearchHint{}}
-	if query.SearchTerm == "" {
+	if query.SearchTerm == "" || (!searchHintEnabled(query.IncludeMedia) && len(searchHintEntityKinds(query)) == 0) {
 		if err := tx.Commit(ctx); err != nil {
 			return SearchHintResult{}, fmt.Errorf("complete empty hint search: %w", err)
 		}
 		return result, nil
 	}
+	cacheStmt := usePoolCachedStatement(s.pool)
+	cacheSearch := cacheStmt && access.hasShareablePolicySQL()
 	prefix, args := searchHintsSQL(query, access)
-	if err := tx.QueryRow(ctx, prefix+"SELECT count(*) FROM eligible_hints", args...).Scan(&result.TotalRecordCount); err != nil {
-		return SearchHintResult{}, fmt.Errorf("count search hints: %w", err)
-	}
-	if query.Limit != 0 && query.StartIndex < result.TotalRecordCount {
-		args = append(args, query.Limit, query.StartIndex)
-		rows, err := tx.Query(ctx, prefix+"SELECT owner_kind,id FROM eligible_hints "+
+	if query.Limit == 0 {
+		if err := txQueryRowCached(ctx, tx, cacheSearch, prefix+"SELECT count(*) FROM eligible_hints", args...).Scan(&result.TotalRecordCount); err != nil {
+			return SearchHintResult{}, fmt.Errorf("count search hints: %w", err)
+		}
+	} else {
+		pageArgs := append(append([]any(nil), args...), query.Limit, query.StartIndex)
+		rows, err := txQueryCached(ctx, tx, cacheSearch, prefix+"SELECT owner_kind,id,type,count(*) OVER() AS total_count FROM eligible_hints "+
 			"ORDER BY match_rank,lower(name) COLLATE \"C\",name COLLATE \"C\",owner_kind COLLATE \"C\",type COLLATE \"C\",id COLLATE \"C\""+
-			fmt.Sprintf(" LIMIT $%d OFFSET $%d", len(args)-1, len(args)), args...)
+			fmt.Sprintf(" LIMIT $%d OFFSET $%d", len(pageArgs)-1, len(pageArgs)), pageArgs...)
 		if err != nil {
 			return SearchHintResult{}, fmt.Errorf("page search hints: %w", err)
 		}
+		itemTypes := make([]string, 0, 4)
+		seenTypes := make(map[string]bool, 4)
 		for rows.Next() {
 			var reference SearchHintReference
-			if err := rows.Scan(&reference.Kind, &reference.ID); err != nil {
+			var rowType string
+			var total int
+			if err := rows.Scan(&reference.Kind, &reference.ID, &rowType, &total); err != nil {
 				rows.Close()
 				return SearchHintResult{}, fmt.Errorf("read search hint reference: %w", err)
 			}
+			result.TotalRecordCount = total
 			result.SearchHints = append(result.SearchHints, SearchHint{Reference: reference, Images: []Image{}})
+			if reference.Kind == "Item" && rowType != "" && !seenTypes[rowType] {
+				seenTypes[rowType] = true
+				itemTypes = append(itemTypes, rowType)
+			}
 		}
 		err = rows.Err()
 		rows.Close()
 		if err != nil {
 			return SearchHintResult{}, fmt.Errorf("finish search hint references: %w", err)
 		}
-		if err := populateSearchHints(ctx, tx, subject, access, result.SearchHints, query.Projection); err != nil {
-			return SearchHintResult{}, err
+		if len(result.SearchHints) == 0 && query.StartIndex > 0 {
+			if err := txQueryRowCached(ctx, tx, cacheSearch, prefix+"SELECT count(*) FROM eligible_hints", args...).Scan(&result.TotalRecordCount); err != nil {
+				return SearchHintResult{}, fmt.Errorf("count search hints: %w", err)
+			}
+		}
+		if len(result.SearchHints) != 0 {
+			if err := populateSearchHints(ctx, tx, subject, access, result.SearchHints, itemTypes, query.Projection, cacheStmt, cacheSearch); err != nil {
+				return SearchHintResult{}, err
+			}
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -136,35 +171,36 @@ func (s *Store) SearchHints(ctx context.Context, subject Subject, query SearchHi
 // membership is independent of media titles, while MediaTypes still scopes
 // both physical matches and the authorized sources that qualify entities.
 func searchHintsSQL(query SearchHintsQuery, access libraryAccess) (string, []any) {
+	includeMediaEnabled := searchHintEnabled(query.IncludeMedia)
+	kinds := searchHintEntityKinds(query)
+	if !includeMediaEnabled && len(kinds) == 0 {
+		return "WITH eligible_hints AS (SELECT ''::text AS owner_kind,''::text AS id,''::text AS name,''::text AS type,0 AS match_rank WHERE false) ", nil
+	}
 	_, sourceFilter, args := itemQuerySQL(Query{Recursive: true, MediaTypes: query.MediaTypes}, access, "")
 	sourceFilter += " AND i.type<>'CollectionFolder'"
 	args = append(args, query.SearchTerm, "%"+escapeLikeLiteral(query.SearchTerm)+"%", escapeLikeLiteral(query.SearchTerm)+"%")
 	term, contains, starts := len(args)-2, len(args)-1, len(args)
 	nameMatch := fmt.Sprintf("ILIKE $%d ESCAPE E'\\\\'", contains)
 	rank := fmt.Sprintf("CASE WHEN lower(name)=lower($%d::text) THEN 0 WHEN name ILIKE $%d ESCAPE E'\\\\' THEN 1 ELSE 2 END", term, starts)
-	kinds := []string{}
-	for _, entry := range []struct {
-		kind string
-		flag *bool
-	}{
-		{"Person", query.IncludePeople}, {"Genre", query.IncludeGenres},
-		{"Studio", query.IncludeStudios}, {"MusicArtist", query.IncludeArtists},
-	} {
-		if searchHintEnabled(entry.flag) {
-			kinds = append(kinds, entry.kind)
-		}
+	branches := make([]string, 0, 2)
+	if includeMediaEnabled {
+		branches = append(branches,
+			"SELECT 'Item'::text AS owner_kind,i.id,i.name,i.type FROM items i "+
+				"WHERE i.name "+nameMatch+" AND "+sourceFilter)
 	}
-	args = append(args, kinds, searchHintEnabled(query.IncludeMedia))
-	entityKinds, includeMedia := len(args)-1, len(args)
-	prefix := "WITH mixed_hints AS (SELECT 'Item'::text AS owner_kind,i.id,i.name,i.type FROM items i " +
-		fmt.Sprintf("WHERE $%d::boolean AND i.name ", includeMedia) + nameMatch + " AND " + sourceFilter + " UNION ALL " +
-		"SELECT 'Entity'::text,entity.id::text,entity.name,entity.kind " +
-		"FROM catalog_entities entity WHERE entity.name " + nameMatch +
-		fmt.Sprintf(" AND entity.kind=ANY($%d::text[]) AND EXISTS (", entityKinds) +
-		"SELECT 1 FROM item_entities association JOIN items i ON i.id=association.item_id " +
-		"WHERE association.entity_id=entity.id AND " + sourceFilter + " AND " + validEntityAssociationSQL +
-		" AND (entity.kind<>'MusicArtist' OR i.type IN ('Audio','MusicAlbum','MusicVideo'))" +
-		")), eligible_hints AS (SELECT owner_kind,id,name,type," + rank + " AS match_rank FROM mixed_hints"
+	if len(kinds) != 0 {
+		args = append(args, kinds)
+		entityKinds := len(args)
+		branches = append(branches,
+			"SELECT 'Entity'::text AS owner_kind,entity.id::text AS id,entity.name,entity.kind AS type "+
+				"FROM catalog_entities entity WHERE entity.name "+nameMatch+
+				fmt.Sprintf(" AND entity.kind=ANY($%d::text[]) AND EXISTS (", entityKinds)+
+				"SELECT 1 FROM item_entities association JOIN items i ON i.id=association.item_id "+
+				"WHERE association.entity_id=entity.id AND "+sourceFilter+" AND "+validEntityAssociationSQL+
+				" AND (entity.kind<>'MusicArtist' OR i.type IN ('Audio','MusicAlbum','MusicVideo'))"+
+				")")
+	}
+	prefix := "WITH mixed_hints AS (" + strings.Join(branches, " UNION ALL ") + "), eligible_hints AS (SELECT owner_kind,id,name,type," + rank + " AS match_rank FROM mixed_hints"
 	conditions := []string{}
 	for _, field := range []struct {
 		values []string
@@ -196,7 +232,7 @@ func searchHintsSQL(query SearchHintsQuery, access libraryAccess) (string, []any
 	return prefix + ") ", args
 }
 
-func populateSearchHints(ctx context.Context, tx pgx.Tx, subject Subject, access libraryAccess, hints []SearchHint, projection QueryProjection) error {
+func populateSearchHints(ctx context.Context, tx pgx.Tx, subject Subject, access libraryAccess, hints []SearchHint, itemTypes []string, projection QueryProjection, cacheStmt, cacheSearch bool) error {
 	itemIDs := []string{}
 	entityIDs := []int64{}
 	itemPositions, entityPositions := map[string]int{}, map[string]int{}
@@ -217,10 +253,16 @@ func populateSearchHints(ctx context.Context, tx pgx.Tx, subject Subject, access
 		}
 	}
 	if len(itemIDs) != 0 {
-		rows, err := tx.Query(ctx, "SELECT "+access.scopeSQL(itemQueryColumns(Query{Projection: projection}))+" FROM items i WHERE i.id=ANY($1::text[]) AND "+access.ordinarySQL("i"), itemIDs)
+		// itemIDs were just selected with access.ordinarySQL("i") in this exact
+		// repeatable-read snapshot; re-applying ordinarySQL here is redundant.
+		// Passing the observed page itemTypes lets specializedItemColumns prune
+		// unrelated parent/album recursive subqueries from the query plan.
+		rows, err := txQueryCached(ctx, tx, cacheSearch, "SELECT "+access.scopeSQL(itemQueryColumns(Query{IncludeItemTypes: itemTypes, Projection: projection}))+" FROM items i WHERE i.id=ANY($1::text[])", itemIDs)
 		if err != nil {
 			return fmt.Errorf("project item search hints: %w", err)
 		}
+		nonCollectionIDs := make([]string, 0, len(itemIDs))
+		audioIDs := make([]string, 0)
 		for rows.Next() {
 			item, err := scanItem(rows)
 			if err != nil {
@@ -234,6 +276,12 @@ func populateSearchHints(ctx context.Context, tx pgx.Tx, subject Subject, access
 			}
 			item.CanPlay = access.canPlay
 			hints[index].Item, hints[index].LegacyImageReference = &item, true
+			if item.LibraryID != collectionLibraryID {
+				nonCollectionIDs = append(nonCollectionIDs, item.ID)
+			}
+			if item.Type == "Audio" {
+				audioIDs = append(audioIDs, item.ID)
+			}
 		}
 		err = rows.Err()
 		rows.Close()
@@ -241,7 +289,7 @@ func populateSearchHints(ctx context.Context, tx pgx.Tx, subject Subject, access
 			return fmt.Errorf("finish item search hints: %w", err)
 		}
 		if !projection.ImagesDisabled {
-			images, err := searchHintItemImages(ctx, tx, access, itemIDs)
+			images, err := searchHintAuthorizedItemImages(ctx, tx, itemIDs, nonCollectionIDs, audioIDs, cacheStmt)
 			if err != nil {
 				return err
 			}
@@ -297,6 +345,45 @@ func populateSearchHints(ctx context.Context, tx pgx.Tx, subject Subject, access
 		}
 	}
 	return nil
+}
+
+// Only already-authorized physical item references reach this helper in the
+// caller's repeatable-read snapshot. CollectionFolder rows are excluded by
+// searchHintsSQL, so aggregate collage lookup cannot apply here.
+func searchHintAuthorizedItemImages(ctx context.Context, tx pgx.Tx, allIDs, nonCollectionIDs, audioIDs []string, cacheStmt bool) (map[string][]Image, error) {
+	result := make(map[string][]Image, len(allIDs))
+	if len(nonCollectionIDs) != 0 {
+		rows, err := txQueryCached(ctx, tx, cacheStmt, "SELECT i.id,"+storedImageColumns+storedImageSource+
+			" WHERE i.id=ANY($1::text[])"+
+			strings.Replace(storedImageOrder, " ORDER BY ", " ORDER BY i.id,", 1), nonCollectionIDs)
+		if err != nil {
+			return nil, fmt.Errorf("query search hint images: %w", err)
+		}
+		for rows.Next() {
+			var id string
+			stored, err := scanStoredImage(rows, &id)
+			if err != nil {
+				rows.Close()
+				return nil, err
+			}
+			result[id] = append(result[id], stored.Image)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, fmt.Errorf("read search hint images: %w", err)
+		}
+	}
+	if err := mergeAuthorizedEmbeddedImageListing(ctx, tx, audioIDs, result); err != nil {
+		return nil, err
+	}
+	if err := mergeAuthorizedProviderImageListing(ctx, tx, nonCollectionIDs, result); err != nil {
+		return nil, err
+	}
+	if err := mergeAuthorizedManagedImageListing(ctx, tx, allIDs, result); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 // Only physical item references reach this helper. It deliberately omits the

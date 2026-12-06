@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strconv"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/moooyo/goby/internal/artwork"
@@ -118,6 +120,171 @@ func (s *Store) ReplaceProviderImageArtwork(ctx context.Context, actor identity.
 	return ProviderImageResult{}, ArtworkCollection{}, ErrUnavailable
 }
 
+var inspectImageSingleQuerySQL = `SELECT
+	u.is_administrator, u.is_disabled, u.policy,
+	it.id, it.library_id, it.has_extra_or_theme,
+	CASE WHEN it.id IS NULL THEN false ELSE EXISTS (SELECT 1 FROM artwork_state a WHERE a.item_id = it.id) END AS has_managed,
+	pi.image_type, pi.image_index, pi.mime_type, pi.width, pi.height,
+	octet_length(pi.content), pi.source_hash, pi.fetched_at,
+	si.image_type, si.image_index, si.relative_path,
+	si.file_identity, si.source_hash, si.file_size, si.modified_at,
+	si.width, si.height, si.mime_type,
+	sr.id, sr.library_id, sr.path, sr.allowed_path, sr.relative_path
+FROM users u
+LEFT JOIN LATERAL (
+	SELECT i.id, i.library_id, i.root_id,
+		(EXISTS (SELECT 1 FROM item_extra_resources pe WHERE pe.resource_item_id = i.id AND pe.active)
+		 OR EXISTS (SELECT 1 FROM item_theme_resources pt WHERE pt.resource_item_id = i.id AND pt.active)) AS has_extra_or_theme
+	FROM items i
+	WHERE i.id = $2 AND ` + directItemSQL("i") + `
+) it ON true
+LEFT JOIN item_provider_images pi
+	ON pi.item_id = it.id AND pi.image_type = $3 AND pi.image_index = $4
+LEFT JOIN item_images si
+	ON si.item_id = it.id AND si.image_type = $3 AND si.image_index = $4
+LEFT JOIN library_roots sr
+	ON sr.id = si.root_id AND sr.id = it.root_id AND sr.library_id = it.library_id
+WHERE u.id = $1`
+
+// inspectImageSingleQuery collapses user authorization, item visibility check,
+// managed-artwork presence check, and provider/sidecar image descriptor lookup
+// into one atomic auto-commit SELECT for unrestricted standard users. Restricted
+// policies, collections, auxiliary resources, managed artwork, and embedded
+// audio artwork fall back transparently to the full transactional path.
+func (s *Store) inspectImageSingleQuery(ctx context.Context, subject Subject, itemID, imageType string, index int) (Image, bool, bool, error) {
+	if !validSubject(subject) {
+		return Image{}, true, true, ErrInvalidInput
+	}
+	if s == nil || s.pool == nil {
+		return Image{}, true, true, ErrUnavailable
+	}
+	var (
+		administrator, disabled bool
+		policyRaw               []byte
+		foundItemID             *string
+		itemLibraryID           *string
+		hasExtraOrTheme         *bool
+		hasManaged              bool
+		piType                  *string
+		piIndex                 *int
+		piMIME                  *string
+		piWidth, piHeight       *int
+		piSize                  *int64
+		piTag                   *string
+		piFetchedAt             *time.Time
+		siType                  *string
+		siIndex                 *int
+		siRelPath               *string
+		siIdentity              *string
+		siTag                   *string
+		siSize                  *int64
+		siModAt                 *time.Time
+		siWidth, siHeight       *int
+		siMIME                  *string
+		srID                    *string
+		srLibraryID             *string
+		srPath                  *string
+		srAllowedPath           *string
+		srRelPath               *string
+	)
+	var row pgx.Row
+	if usePoolCachedStatement(s.pool) {
+		row = s.pool.QueryRow(ctx, inspectImageSingleQuerySQL, pgx.QueryExecModeCacheStatement, subject.UserID, itemID, imageType, index)
+	} else {
+		row = s.pool.QueryRow(ctx, inspectImageSingleQuerySQL, subject.UserID, itemID, imageType, index)
+	}
+	err := row.Scan(
+		&administrator, &disabled, &policyRaw,
+		&foundItemID, &itemLibraryID, &hasExtraOrTheme, &hasManaged,
+		&piType, &piIndex, &piMIME, &piWidth, &piHeight, &piSize, &piTag, &piFetchedAt,
+		&siType, &siIndex, &siRelPath, &siIdentity, &siTag, &siSize, &siModAt, &siWidth, &siHeight, &siMIME,
+		&srID, &srLibraryID, &srPath, &srAllowedPath, &srRelPath,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Image{}, true, true, ErrForbidden
+	}
+	if err != nil {
+		return Image{}, true, true, fmt.Errorf("%w: inspect image: %w", ErrUnavailable, err)
+	}
+	if disabled {
+		return Image{}, true, true, ErrForbidden
+	}
+	access, err := parseLibraryPolicy(policyRaw)
+	if err != nil {
+		return Image{}, true, true, err
+	}
+	access.userID, access.administrator = subject.UserID, administrator
+	if administrator {
+		access.all = true
+	}
+	p := access.policy
+	if len(p.ExcludedSubFolders) != 0 || p.MaxParentalRating != nil || len(p.BlockUnratedItems) != 0 ||
+		len(p.BlockedTags) != 0 || len(p.IncludeTags) != 0 {
+		return Image{}, false, false, nil
+	}
+	if foundItemID == nil || (!access.all && *itemLibraryID != collectionLibraryID && !slices.Contains(access.folders, *itemLibraryID)) {
+		if id, parseErr := strconv.ParseInt(itemID, 10, 64); parseErr == nil && id > 0 {
+			return Image{}, false, true, nil
+		}
+		return Image{}, true, true, ErrNotFound
+	}
+	if *itemLibraryID == collectionLibraryID || (hasExtraOrTheme != nil && *hasExtraOrTheme) || hasManaged {
+		return Image{}, false, false, nil
+	}
+	if piType != nil {
+		if piSize == nil || *piSize <= 0 || *piSize > storedImageReadLimit || piTag == nil || *piTag == "" ||
+			piIndex == nil || piMIME == nil || piWidth == nil || piHeight == nil || piFetchedAt == nil {
+			return Image{}, true, true, ErrUnavailable
+		}
+		return Image{
+			ImageType:  *piType,
+			ImageIndex: *piIndex,
+			MIMEType:   *piMIME,
+			Width:      *piWidth,
+			Height:     *piHeight,
+			Size:       *piSize,
+			Tag:        *piTag,
+			ModifiedAt: *piFetchedAt,
+		}, true, true, nil
+	}
+	if siType != nil && srID != nil {
+		if siIndex == nil || siRelPath == nil || siIdentity == nil || siTag == nil || siSize == nil ||
+			siModAt == nil || siWidth == nil || siHeight == nil || siMIME == nil ||
+			srLibraryID == nil || srPath == nil || srAllowedPath == nil || srRelPath == nil {
+			return Image{}, true, true, fmt.Errorf("%w: read stored image: unexpected null column", ErrUnavailable)
+		}
+		stored := storedImage{
+			Image: Image{
+				ImageType:  *siType,
+				ImageIndex: *siIndex,
+				Tag:        *siTag,
+				Size:       *siSize,
+				ModifiedAt: siModAt.UTC(),
+				Width:      *siWidth,
+				Height:     *siHeight,
+				MIMEType:   *siMIME,
+			},
+			relativePath: *siRelPath,
+			identity:     *siIdentity,
+			root: libraryRoot{
+				id:           *srID,
+				libraryID:    *srLibraryID,
+				path:         *srPath,
+				allowedPath:  *srAllowedPath,
+				relativePath: *srRelPath,
+			},
+		}
+		if err := validateStoredImage(&stored); err != nil {
+			return Image{}, true, true, err
+		}
+		return stored.Image, true, true, nil
+	}
+	if s.metadataStore != nil && imageType == "Primary" && index == 0 {
+		return Image{}, false, false, nil
+	}
+	return Image{}, false, true, nil
+}
+
 // InspectImageFor authorizes access to an item's image and returns its indexed
 // descriptor from Postgres without fetching stored image blobs or opening
 // sidecar files on media roots. It returns fast=false for entity, embedded, or
@@ -129,6 +296,11 @@ func (s *Store) InspectImageFor(ctx context.Context, subject Subject, itemID, im
 	imageType, err := normalizeStoredImageType(imageType, index)
 	if err != nil {
 		return Image{}, true, err
+	}
+	if subject.ApplicationCredentialID == "" {
+		if source, fast, handled, err := s.inspectImageSingleQuery(ctx, subject, itemID, imageType, index); handled {
+			return source, fast, err
+		}
 	}
 	tx, access, err := s.beginSubjectRead(ctx, subject)
 	if err != nil {

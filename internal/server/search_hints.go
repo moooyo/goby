@@ -111,6 +111,10 @@ func (s *Server) embySearchHints(w http.ResponseWriter, r *http.Request) {
 	}
 	query.Projection = requestQueryProjection(r)
 	query.Projection.UserDataDisabled = true
+	query.Projection.EntitiesDisabled = true
+	query.Projection.MarkersDisabled = true
+	query.Projection.SubtitlesDisabled = true
+	query.Projection.MediaSummaryOnly = true
 	result, err := s.library.SearchHints(r.Context(), requestLibrarySubject(r, userID), query)
 	if err != nil {
 		s.libraryError(w, r, err)
