@@ -15,7 +15,7 @@ func TestSourceMetadataSharedDomainPreserves64IndependentBodyClaims(t *testing.T
 	registry := &originalMediaReadDomainRegistry{}
 	domain := filepath.Clean(t.TempDir())
 	var originals []*originalMediaReadDomainClaim
-	for range 64 {
+	for range originalMediaRetainedOwnersLimit {
 		claim, err := registry.acquire(domain)
 		if err != nil {
 			t.Fatal(err)
@@ -23,11 +23,11 @@ func TestSourceMetadataSharedDomainPreserves64IndependentBodyClaims(t *testing.T
 		originals = append(originals, claim)
 	}
 	alias, err := registry.acquireShared(domain)
-	if err != nil || len(registry.claims) != 64 {
+	if err != nil || len(registry.claims) != originalMediaRetainedOwnersLimit {
 		t.Fatalf("metadata alias consumed a body claim: entries=%d error=%v", len(registry.claims), err)
 	}
 	if claim, err := registry.acquire(domain); claim != nil || !errors.Is(err, ErrBusy) {
-		t.Fatal("ordinary body admission exceeded its independent 64-entry limit")
+		t.Fatalf("ordinary body admission exceeded its independent %d-entry limit", originalMediaRetainedOwnersLimit)
 	}
 	if claim, err := registry.acquireShared(filepath.Clean(t.TempDir())); claim != nil || !errors.Is(err, ErrBusy) {
 		t.Fatal("a nonmatching metadata domain bypassed full registry capacity")

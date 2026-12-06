@@ -180,7 +180,7 @@ func (runtime *adminDestinationRuntime) run() {
 }
 
 func (s *Store) retireAdminDestinationOwners(ctx context.Context) error {
-	rows, err := s.pool.Query(ctx, `SELECT d.id FROM admin_notification_destinations d JOIN users u ON u.id=d.owner_user_id WHERE d.enabled AND (NOT u.is_administrator OR u.is_disabled) ORDER BY d.id LIMIT 16`)
+	rows, err := s.pool.Query(ctx, `SELECT d.id FROM admin_notification_destinations d JOIN users u ON u.id=d.owner_user_id WHERE d.enabled AND (NOT u.is_administrator OR u.is_disabled) ORDER BY d.id LIMIT 16`, pgx.QueryExecModeCacheStatement)
 	if err != nil {
 		return ErrUnavailable
 	}
@@ -239,6 +239,17 @@ func (s *Store) pruneAdminDeliveries(ctx context.Context) error {
 
 func (s *Store) claimAdminDelivery(ctx context.Context, occupied []string) (adminDelivery, error) {
 	var delivery adminDelivery
+	// Avoid opening and rolling back a Read Committed transaction every 500ms
+	// when no admin notification deliveries are due.
+	var hasWork bool
+	if err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM admin_notification_deliveries
+		WHERE (state='pending' AND due_at<=clock_timestamp())
+		OR (state='sending' AND lease_until<=clock_timestamp()))`, pgx.QueryExecModeCacheStatement).Scan(&hasWork); err != nil {
+		return delivery, ErrUnavailable
+	}
+	if !hasWork {
+		return delivery, pgx.ErrNoRows
+	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return delivery, ErrUnavailable

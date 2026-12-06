@@ -532,7 +532,7 @@ func TestPrimaryScanReadStoreCloseRetainsActualFD(t *testing.T) {
 		t.Fatalf("Store cancellation released an actual callback phase: %+v", stats)
 	}
 	owners := originalMediaReadOwners.Stats()
-	if owners.RegisteredOwners != beforeOwners+1 || owners.MaximumOwners != 64 {
+	if owners.RegisteredOwners != beforeOwners+1 || owners.MaximumOwners != originalMediaRetainedOwnersLimit {
 		t.Fatalf("canceled actual FD lost its finite retained owner: %+v", owners)
 	}
 	select {

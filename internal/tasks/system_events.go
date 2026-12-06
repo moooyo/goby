@@ -101,7 +101,7 @@ func (s *Store) dispatchSystemEvent(ctx context.Context, excluded ...string) (bo
             AND NOT (t.task_id = ANY(COALESCE($2::text[], '{}'::text[])))
             AND t.kind = 'system_event' AND t.retired_at IS NULL
             AND t.calculation_error = '' AND t.last_event_sequence < e.sequence)`,
-		s.scheduledExecutorKeys(), excluded).Scan(&available); err != nil {
+		pgx.QueryExecModeCacheStatement, s.scheduledExecutorKeys(), excluded).Scan(&available); err != nil {
 		return false, fmt.Errorf("check pending task system events: %w", err)
 	}
 	if !available {

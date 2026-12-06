@@ -94,6 +94,7 @@ func revalidateSessionObservation(ctx context.Context, query sessionRevalidation
 		AND authentication.kind = 'emby' AND authentication.revoked_at IS NULL
 		AND authentication.expires_at > clock_timestamp() AND NOT u.is_disabled
 		AND (NOT authentication.local_auth OR $3)`,
+		pgx.QueryExecModeCacheStatement,
 		previouslyAuthenticated.SessionID, previouslyAuthenticated.User.ID, IsLocalPeer(previouslyAuthenticated.PeerIP)).
 		Scan(destinations...)
 	if errors.Is(err, pgx.ErrNoRows) {

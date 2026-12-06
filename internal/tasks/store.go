@@ -301,7 +301,7 @@ func (s *Store) ListActiveRuns(ctx context.Context, page Page) (RunPage, error) 
         (SELECT count(*) FROM task_runs WHERE state IN ('pending','running','stopping')),
         COALESCE((SELECT jsonb_agg(to_jsonb(p) - 'request_fingerprint' ORDER BY p.created_at, p.id)
             FROM (SELECT * FROM task_runs WHERE state IN ('pending','running','stopping')
-                ORDER BY created_at, id LIMIT $1 OFFSET $2) p), '[]'::jsonb)`, page.Limit, page.StartIndex).
+                ORDER BY created_at, id LIMIT $1 OFFSET $2) p), '[]'::jsonb)`, pgx.QueryExecModeCacheStatement, page.Limit, page.StartIndex).
 		Scan(&result.TotalRecordCount, &raw)
 	if err != nil {
 		return RunPage{}, fmt.Errorf("list active task runs: %w", err)

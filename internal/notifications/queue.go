@@ -400,7 +400,7 @@ func (s *Store) claim(ctx context.Context, occupied []string) (delivery, error) 
 	var raw []byte
 	d.lease = notificationjournal.NewID()
 	err := s.pool.QueryRow(ctx, `WITH chosen AS(SELECT d.id,r.session_id,r.user_id FROM notification_deliveries d JOIN notification_registrations r ON r.id=d.registration_id JOIN notification_transport c ON c.id=1 WHERE d.state='pending' AND d.due_at<=clock_timestamp() AND NOT (d.registration_id=ANY(COALESCE($2::text[],'{}'::text[]))) AND r.enabled AND c.enabled AND d.registration_revision=r.revision AND d.transport_revision=c.revision AND NOT EXISTS(SELECT 1 FROM notification_deliveries earlier WHERE earlier.registration_id=d.registration_id AND earlier.state IN ('pending','sending') AND (earlier.source_sequence,earlier.id)<(d.source_sequence,d.id)) ORDER BY d.source_sequence,d.id LIMIT 1 FOR UPDATE OF d SKIP LOCKED)
-	UPDATE notification_deliveries d SET state='sending',attempts=attempts+1,lease_id=$1,lease_until=clock_timestamp()+interval '30 seconds',updated_at=clock_timestamp() FROM chosen WHERE d.id=chosen.id AND d.attempts<5 RETURNING d.id,d.registration_id,d.kind,d.registration_revision,d.transport_revision,d.refs,d.recursive,d.attempts,d.created_at,chosen.session_id,chosen.user_id`, d.lease, occupied).Scan(&d.id, &d.registration, &d.kind, &d.regRevision, &d.configRevision, &raw, &d.recursive, &d.attempt, &d.created, &d.session, &d.user)
+	UPDATE notification_deliveries d SET state='sending',attempts=attempts+1,lease_id=$1,lease_until=clock_timestamp()+interval '30 seconds',updated_at=clock_timestamp() FROM chosen WHERE d.id=chosen.id AND d.attempts<5 RETURNING d.id,d.registration_id,d.kind,d.registration_revision,d.transport_revision,d.refs,d.recursive,d.attempts,d.created_at,chosen.session_id,chosen.user_id`, pgx.QueryExecModeCacheStatement, d.lease, occupied).Scan(&d.id, &d.registration, &d.kind, &d.regRevision, &d.configRevision, &raw, &d.recursive, &d.attempt, &d.created, &d.session, &d.user)
 	if err != nil {
 		return d, err
 	}
@@ -451,7 +451,7 @@ func (s *Store) maintain(ctx context.Context) (bool, error) {
 	var active bool
 	if err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM notification_registrations WHERE enabled)
 		OR EXISTS(SELECT 1 FROM notification_deliveries WHERE state IN ('pending','sending'))
-		OR EXISTS(SELECT 1 FROM notification_source_events)`).Scan(&active); err != nil {
+		OR EXISTS(SELECT 1 FROM notification_source_events)`, pgx.QueryExecModeCacheStatement).Scan(&active); err != nil {
 		return false, err
 	}
 	if !active {

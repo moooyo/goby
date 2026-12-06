@@ -61,7 +61,7 @@ type originalSourceLease struct {
 }
 
 const (
-	maxOriginalOwnerStreams       = 8
+	maxOriginalOwnerStreams       = 16
 	originalGuardFallbackInterval = 30 * time.Second
 )
 

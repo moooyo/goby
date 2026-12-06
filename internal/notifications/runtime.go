@@ -7,6 +7,7 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -43,8 +44,9 @@ type Runtime struct {
 	closed   bool
 	active   map[string]*activeAttempt
 	claiming chan struct{}
-	options  RuntimeOptions
-	admin    *adminDestinationRuntime
+	options    RuntimeOptions
+	admin      *adminDestinationRuntime
+	activeHint atomic.Bool
 }
 
 // RootCAs is explicit deployment trust. Nil uses system roots; custom roots
@@ -54,6 +56,7 @@ type RuntimeOptions struct{ RootCAs *x509.CertPool }
 func NewRuntime(store *Store, options ...RuntimeOptions) *Runtime {
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &Runtime{store: store, ctx: ctx, cancel: cancel, done: make(chan struct{}), ready: make(chan struct{}, 1), active: map[string]*activeAttempt{}}
+	r.activeHint.Store(true)
 	if len(options) > 0 && options[0].RootCAs != nil {
 		r.options.RootCAs = options[0].RootCAs.Clone()
 	}
@@ -203,6 +206,7 @@ func (r *Runtime) run() {
 		if err != nil && !errors.Is(err, ErrLimit) {
 			continue
 		}
+		r.activeHint.Store(active || fannedOut)
 		if active || fannedOut {
 			r.signal()
 		}
@@ -218,11 +222,16 @@ func (r *Runtime) send() {
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 	for {
+		fromTimer := false
 		select {
 		case <-r.ctx.Done():
 			return
 		case <-r.ready:
 		case <-ticker.C:
+			fromTimer = true
+		}
+		if fromTimer && !r.activeHint.Load() {
+			continue
 		}
 		for {
 			r.mu.Lock()

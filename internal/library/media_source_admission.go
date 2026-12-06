@@ -14,7 +14,7 @@ const (
 	mediaSourceQueueRetainedCapacity = 64
 	mediaSourceRootOwnerLimit        = 14
 	analysisSourceRootOwnerLimit     = 2
-	mediaSourceScopedQueueLimit      = 128
+	mediaSourceScopedQueueLimit      = 256
 )
 
 // The process-wide budget limits source-open and warm-root verification work,

@@ -23,7 +23,7 @@ func primaryRootIOTestFixture(t *testing.T, rootCount int) (*PrimaryRootIO, *pri
 	if err != nil {
 		t.Fatal(err)
 	}
-	owners, err := primaryio.NewOwnerRuntime(governor, 64)
+	owners, err := primaryio.NewOwnerRuntime(governor, originalMediaRetainedOwnersLimit)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -806,7 +806,7 @@ func TestPrimaryRootIOCustomClaimFactoryShares64EntriesWithoutBodyReservation(t 
 			_ = owner.Complete()
 		}
 	}()
-	for range 63 {
+	for range originalMediaRetainedOwnersLimit - 1 {
 		owner, err := bodyOwners.Register(context.Background())
 		if err != nil {
 			t.Fatal(err)
@@ -819,7 +819,7 @@ func TestPrimaryRootIOCustomClaimFactoryShares64EntriesWithoutBodyReservation(t 
 		claims = append(claims, claim)
 	}
 	if claim, err := state.domains.acquire(domain); claim != nil || !errors.Is(err, ErrBusy) {
-		t.Fatalf("ordinary claim changed its full-64 semantics: %v", err)
+		t.Fatalf("ordinary claim changed its full-%d semantics: %v", originalMediaRetainedOwnersLimit, err)
 	}
 	metadataOwners := primaryRootIOMetadataTestRuntime(t, governor)
 	metadataFinished := make(chan struct{})
@@ -829,7 +829,7 @@ func TestPrimaryRootIOCustomClaimFactoryShares64EntriesWithoutBodyReservation(t 
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = metadata.Close() })
-	if bodyOwners.Stats().RegisteredOwners != 64 || metadataOwners.Stats().RegisteredOwners != 1 {
+	if bodyOwners.Stats().RegisteredOwners != originalMediaRetainedOwnersLimit || metadataOwners.Stats().RegisteredOwners != 1 {
 		t.Fatal("metadata construction reserved or reduced body owner capacity")
 	}
 	started, allowActual := make(chan struct{}), make(chan struct{})
@@ -856,7 +856,7 @@ func TestPrimaryRootIOCustomClaimFactoryShares64EntriesWithoutBodyReservation(t 
 	_, live := state.domains.claims[alias.backing]
 	entries := len(state.domains.claims)
 	state.domains.mu.Unlock()
-	if !live || entries != 64 || metadataOwners.Stats().RegisteredOwners != 1 {
+	if !live || entries != originalMediaRetainedOwnersLimit || metadataOwners.Stats().RegisteredOwners != 1 {
 		t.Fatal("original close or caller cancellation released the active metadata alias")
 	}
 	allowOnce.Do(func() { close(allowActual) })
@@ -873,7 +873,7 @@ func TestPrimaryRootIOCustomClaimFactoryShares64EntriesWithoutBodyReservation(t 
 	_, live = state.domains.claims[alias.backing]
 	entries = len(state.domains.claims)
 	state.domains.mu.Unlock()
-	if live || entries != 63 || metadataOwners.Stats().RegisteredOwners != 0 || bodyOwners.Stats().RegisteredOwners != 64 {
+	if live || entries != originalMediaRetainedOwnersLimit-1 || metadataOwners.Stats().RegisteredOwners != 0 || bodyOwners.Stats().RegisteredOwners != originalMediaRetainedOwnersLimit {
 		t.Fatal("known metadata retirement changed body capacity or retained its alias")
 	}
 }

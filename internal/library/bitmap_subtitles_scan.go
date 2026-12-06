@@ -163,6 +163,9 @@ func (state *scanState) scanBitmapSubtitlesAttempt(itemID, relative string, prob
 	if index := state.subtitleDirectories[directoryPath]; index != nil {
 		selected := index.bitmap.selection(relative)
 		if len(selected.present) == 0 && !selected.overflow {
+			if state.emptyAtStart {
+				return nil
+			}
 			var active bool
 			args := []any{state.store.scanPooledReadMode, itemID}
 			if state.store.scanPooledReadMode == 0 {
