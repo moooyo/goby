@@ -3,7 +3,6 @@ package server
 import (
 	"time"
 
-	"github.com/moooyo/goby/internal/introdetect"
 	"github.com/moooyo/goby/internal/introskipper"
 	"github.com/moooyo/goby/internal/library"
 )
@@ -70,12 +69,6 @@ func adminMediaAnalysisConfigurationDTO(value library.AnalysisConfiguration) lib
 func adminMediaAnalysisDetectionDTO(value library.AnalysisDetection) library.AnalysisDetection {
 	value.Reasons = append([]string{}, value.Reasons...)
 	value.UpdatedAt = value.UpdatedAt.UTC()
-	if value.Candidate != nil {
-		candidate := *value.Candidate
-		candidate.Reasons = append([]introdetect.Reason{}, candidate.Reasons...)
-		candidate.Support = append([]introdetect.Support{}, candidate.Support...)
-		value.Candidate = &candidate
-	}
 	if value.IntroSkipperCandidate != nil {
 		candidate := *value.IntroSkipperCandidate
 		candidate.Support = append([]introskipper.Support{}, candidate.Support...)

@@ -13,7 +13,7 @@ func TestAnalysisArchiveIntroSkipperFormatsRespectSchemaBoundary(t *testing.T) {
 	for _, schema := range []int64{50, 51, 52, 53, 54} {
 		for _, execution := range []int{1, 2, 3, 4, 5, 6, 7} {
 			raw, _ := json.Marshal(struct{ Version int }{execution})
-			want := execution <= 5 || schema >= 54 && execution == 6
+			want := schema >= 54 && execution == 6
 			if validAnalysisStateExecutionVersion(raw, schema) != want {
 				t.Fatalf("schema %d changed its execution version boundary for %d", schema, execution)
 			}
@@ -21,14 +21,14 @@ func TestAnalysisArchiveIntroSkipperFormatsRespectSchemaBoundary(t *testing.T) {
 		if validAnalysisStateResultVersion(introskipper.Version, schema) != (schema >= 54) {
 			t.Fatalf("schema %d changed its native result boundary", schema)
 		}
-		if !validAnalysisStateResultVersion("introdetect-v5", schema) {
-			t.Fatalf("schema %d lost the retained v5 result format", schema)
+		if validAnalysisStateResultVersion("introdetect-v5", schema) {
+			t.Fatalf("schema %d admitted retired v5 result format", schema)
 		}
 		for codec := uint16(1); codec <= 5; codec++ {
 			payload := make([]byte, 72)
 			copy(payload, "GAFB")
 			binary.LittleEndian.PutUint16(payload[4:6], codec)
-			want := codec <= 2 || schema >= 53 && codec == 3 || schema >= 54 && codec == 4
+			want := schema >= 54 && codec == 4
 			if validAnalysisStateFeatureVersion(payload, schema) != want {
 				t.Fatalf("schema %d changed its feature codec boundary for %d", schema, codec)
 			}

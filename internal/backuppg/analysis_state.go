@@ -130,11 +130,6 @@ const analysisStateRelationsSQL = `SELECT
 		OR detection.publication_epoch<>profile.publication_epoch
 		OR detection.result->>'Version' IS DISTINCT FROM CASE
 			WHEN profile.execution->'Available'='true'::jsonb THEN profile.execution->>'DetectorVersion'
-			WHEN profile.execution->>'Version'='1' THEN 'introdetect-v1'
-			WHEN profile.execution->>'Version'='2' THEN 'introdetect-v2'
-			WHEN profile.execution->>'Version'='3' THEN 'introdetect-v3'
-			WHEN profile.execution->>'Version'='4' THEN 'introdetect-v4'
-			WHEN profile.execution->>'Version'='5' THEN 'introdetect-v5'
 			WHEN profile.execution->>'Version'='6' THEN 'intro-skipper-v1' ELSE '' END
 		OR (detection.result->>'Version'='intro-skipper-v1' AND
 			(detection.result->'Options' IS DISTINCT FROM profile.profile->'IntroSkipper'

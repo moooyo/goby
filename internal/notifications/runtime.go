@@ -35,15 +35,15 @@ type activeAttempt struct {
 const notificationSenderLimit = 4
 
 type Runtime struct {
-	store    *Store
-	ctx      context.Context
-	cancel   context.CancelFunc
-	done     chan struct{}
-	ready    chan struct{}
-	mu       sync.Mutex
-	closed   bool
-	active   map[string]*activeAttempt
-	claiming chan struct{}
+	store      *Store
+	ctx        context.Context
+	cancel     context.CancelFunc
+	done       chan struct{}
+	ready      chan struct{}
+	mu         sync.Mutex
+	closed     bool
+	active     map[string]*activeAttempt
+	claiming   chan struct{}
 	options    RuntimeOptions
 	admin      *adminDestinationRuntime
 	activeHint atomic.Bool

@@ -19,7 +19,6 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/moooyo/goby/internal/commanddomain"
 	"github.com/moooyo/goby/internal/media"
 )
 
@@ -56,11 +55,6 @@ func Run(ctx context.Context, executable, directory string, input *os.File, plan
 	}
 	if err := ctx.Err(); err != nil {
 		return result, err
-	}
-	if _, required := commanddomain.CommandScopeFromContext(ctx); required {
-		// Observer startup requires the conventional runner's post-Start
-		// retirement callback, which native command templates do not invoke.
-		return result, errors.Join(ErrStart, commanddomain.ErrUnavailable)
 	}
 	var err error
 	threads, err = ExecutionThreads(plan, threads)

@@ -792,4 +792,3 @@ func TestCacheAcquireVerifiedReusesIdentityAndRejectsTampering(t *testing.T) {
 		t.Fatalf("AcquireVerified admitted mutated file: %v", err)
 	}
 }
-

@@ -3,11 +3,10 @@ package library
 import (
 	"context"
 	"errors"
-	"strings"
-	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/moooyo/goby/internal/identity"
+	"github.com/moooyo/goby/internal/systemevents"
 )
 
 const subtitleTimelineStreamCountSQL = `((SELECT count(*) FROM jsonb_array_elements(
@@ -22,12 +21,21 @@ var subtitleTimelineEligibleSQL = analysisPhysicalSQL + `
  AND EXISTS(SELECT 1 FROM library_roots root WHERE root.id=i.root_id AND root.library_id=i.library_id)
  AND ` + subtitleTimelineStreamCountSQL + `>0`
 
-const subtitleTimelineItemSQL = `NOT i.is_folder AND i.type IN ('Movie','Episode') AND i.root_id IS NOT NULL`
-const subtitleTimelineDetailColumns = `i.id,i.library_id,i.name,` + introSourceRevisionSQL + `,
- COALESCE((i.media->>'DurationTicks')::bigint,0),` + subtitleTimelineStreamCountSQL + `,
- COALESCE(queue.state,'missing'),COALESCE(queue.requested_revision,0)::text,COALESCE(queue.completed_revision,0)::text,
- COALESCE(queue.run_id,''),COALESCE(queue.reused,false),COALESCE(queue.error_code,''),queue.requested_at,queue.started_at,queue.finished_at`
-const subtitleTimelineDetailJoins = ` LEFT JOIN subtitle_timeline_queue queue ON queue.item_id=i.id `
+var subtitleTimelineQueueSpec = sidecarQueueSpec{
+	queueTable:     "subtitle_timeline_queue",
+	requestsTable:  "subtitle_timeline_requests",
+	optionKey:      "EnableSubtitleTimelineGeneration",
+	taskKey:        TaskSubtitleTimelineGenerationKey,
+	event:          systemevents.SubtitleTimelineGenerationRequested,
+	eligibleSQL:    subtitleTimelineEligibleSQL,
+	streamCountSQL: subtitleTimelineStreamCountSQL,
+	conflictErr:    ErrSubtitleTimelineConflict,
+	conflictLabel:  "subtitle timeline",
+	loadExtraClaim: readSubtitleTimelineBitmapRevision,
+	effectiveSource: func(sourceRevision, bitmapRevision string) string {
+		return subtitleTimelineJobRevision(SubtitleTimelineJob{SourceRevision: sourceRevision, BitmapRevision: bitmapRevision})
+	},
+}
 
 func scanSubtitleTimelineDetail(row rowScanner) (SubtitleTimelineDetail, error) {
 	var value SubtitleTimelineDetail
@@ -40,47 +48,15 @@ func scanSubtitleTimelineDetail(row rowScanner) (SubtitleTimelineDetail, error) 
 }
 
 func (s *Store) GetSubtitleTimelineItem(ctx context.Context, actor identity.Principal, itemID string) (SubtitleTimelineDetail, error) {
-	if !metadataIdentifier(itemID) {
-		return SubtitleTimelineDetail{}, ErrInvalidInput
-	}
-	var result SubtitleTimelineDetail
-	err := s.withNativeAdministratorTx(ctx, actor, func(tx OwnedTx) error {
-		var err error
-		result, err = scanSubtitleTimelineDetail(tx.QueryRow(`SELECT `+subtitleTimelineDetailColumns+` FROM items i `+subtitleTimelineDetailJoins+` WHERE i.id=$1 AND `+subtitleTimelineItemSQL, itemID))
-		return err
-	})
-	return result, err
+	return getSidecarAdminItem(s, ctx, actor, subtitleTimelineQueueSpec, itemID, scanSubtitleTimelineDetail)
 }
 
 // This inventory contains indexed facts only. Missing/changed local files never
 // silently delete a previously generated bundle or trigger regeneration.
 func (s *Store) GetSubtitleTimelineItems(ctx context.Context, actor identity.Principal, libraryID, search, state string, start, limit int) (SubtitleTimelinePage, error) {
-	if start < 0 || start > 1000000 || limit < 1 || limit > 200 || len(search) > 256 || !utf8.ValidString(search) || strings.ContainsRune(search, 0) || libraryID != "" && !metadataIdentifier(libraryID) {
-		return SubtitleTimelinePage{}, ErrInvalidInput
+	items, total, err := getSidecarAdminPage(s, ctx, actor, subtitleTimelineQueueSpec, libraryID, search, state, start, limit, scanSubtitleTimelineDetail)
+	if err != nil {
+		return SubtitleTimelinePage{}, err
 	}
-	if state != "" && state != "missing" && state != "pending" && state != "running" && state != "ready" && state != "failed" && state != "cancelled" {
-		return SubtitleTimelinePage{}, ErrInvalidInput
-	}
-	result := SubtitleTimelinePage{Items: []SubtitleTimelineDetail{}, StartIndex: start, Limit: limit}
-	err := s.withNativeAdministratorTx(ctx, actor, func(tx OwnedTx) error {
-		population := ` FROM items i ` + subtitleTimelineDetailJoins + ` WHERE ` + subtitleTimelineItemSQL + ` AND ($1='' OR i.library_id=$1)
-   AND ($2='' OR strpos(lower(i.name),$2)>0) AND ($3='' OR COALESCE(queue.state,'missing')=$3)`
-		if err := tx.QueryRow(`SELECT count(*)`+population, libraryID, strings.ToLower(search), state).Scan(&result.TotalRecordCount); err != nil {
-			return err
-		}
-		rows, err := tx.Query(`SELECT `+subtitleTimelineDetailColumns+population+` ORDER BY i.sort_name COLLATE "C",i.id LIMIT $4 OFFSET $5`, libraryID, strings.ToLower(search), state, limit, start)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			value, err := scanSubtitleTimelineDetail(rows)
-			if err != nil {
-				return err
-			}
-			result.Items = append(result.Items, value)
-		}
-		return rows.Err()
-	})
-	return result, err
+	return SubtitleTimelinePage{Items: items, TotalRecordCount: total, StartIndex: start, Limit: limit}, nil
 }

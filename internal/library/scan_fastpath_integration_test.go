@@ -448,15 +448,15 @@ func (p *musicFastIngestProber) ProbeFile(ctx context.Context, file *os.File) (m
 	}
 	base := filepath.Base(file.Name())
 	info.EmbeddedMusic = &media.MusicMetadata{
-		Version:     media.CurrentMusicMetadataVersion,
-		Title:       strings.TrimSuffix(base, filepath.Ext(base)) + " Tag",
-		Album:       "Tagged Album",
-		Artist:      "Synth Artist",
-		AlbumArtist: "Synth Ensemble",
-		Artists:     []string{"Synth Artist"},
+		Version:      media.CurrentMusicMetadataVersion,
+		Title:        strings.TrimSuffix(base, filepath.Ext(base)) + " Tag",
+		Album:        "Tagged Album",
+		Artist:       "Synth Artist",
+		AlbumArtist:  "Synth Ensemble",
+		Artists:      []string{"Synth Artist"},
 		AlbumArtists: []string{"Synth Ensemble"},
-		Genres:      []string{"Electronic"},
-		TrackNumber: 1,
+		Genres:       []string{"Electronic"},
+		TrackNumber:  1,
 	}
 	if base == "01 Covered.flac" {
 		info.Streams = append(info.Streams, media.Stream{

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"time"
 
-	"github.com/moooyo/goby/internal/introdetect"
 	"github.com/moooyo/goby/internal/introskipper"
 )
 
@@ -54,8 +53,6 @@ type AnalysisExecutionProfile struct {
 	FFprobeSHA256       string
 	FingerprintSHA256   string
 	DetectorVersion     string
-	DetectorOptions     introdetect.Options
-	VisualIntervalTicks int64
 	PreviewProfile      string
 	PreviewWidths       []int
 	IntroProfile        string
@@ -106,14 +103,10 @@ type AnalysisWork struct {
 }
 
 type AnalysisFeatures struct {
-	ContentSHA256                 string
-	AlgorithmProfile              string
-	AudioBoundaryUncertaintyTicks int64
-	Audio                         []introdetect.AudioSample
-	Visual                        []introdetect.VisualSample
-	Refinement                    []introdetect.RefinementSample
-	RawFingerprint                []uint32
-	FingerprintEndSeconds         float64
+	ContentSHA256         string
+	AlgorithmProfile      string
+	RawFingerprint        []uint32
+	FingerprintEndSeconds float64
 }
 
 type AnalysisPreview struct {
@@ -157,7 +150,6 @@ type AnalysisDetection struct {
 	SourceRevision        string
 	Status                string
 	Reasons               []string
-	Candidate             *introdetect.Candidate
 	IntroSkipperCandidate *introskipper.Candidate
 	Effective             *IntroInterval
 	Suppressed            bool

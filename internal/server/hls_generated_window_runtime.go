@@ -16,17 +16,17 @@ import (
 const hlsGeneratedWindowProducer = -2
 
 type hlsGeneratedWindowGraph struct {
-	endpoint        transcode.GeneratedSourceEndpointCertificate
-	timeline        transcode.Timeline
-	basePlan        transcode.Plan
-	clockVersion    uint8
-	fallback        bool
-	published       bool
-	slots           map[int]hlsGeneratedWindowBinding
-	initialization  *hlsGeneratedWindowBudgetHistory
-	zeroRange       transcode.GeneratedSourceRange
-	tailRange       transcode.GeneratedSourceRange
-	hasSourceRanges bool
+	endpoint          transcode.GeneratedSourceEndpointCertificate
+	timeline          transcode.Timeline
+	basePlan          transcode.Plan
+	clockVersion      uint8
+	fallback          bool
+	published         bool
+	slots             map[int]hlsGeneratedWindowBinding
+	initialization    *hlsGeneratedWindowBudgetHistory
+	zeroRange         transcode.GeneratedSourceRange
+	tailRange         transcode.GeneratedSourceRange
+	hasSourceRanges   bool
 	sourceCacheKey    hlsGeneratedWindowSourceCacheKey
 	sourceCacheable   bool
 	hasLastServedSlot bool

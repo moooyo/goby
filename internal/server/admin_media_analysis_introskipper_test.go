@@ -139,8 +139,8 @@ func TestAdminMediaAnalysisIntroSkipperDTOClonesSupportAndRetainsNullAlternative
 	if !reflect.DeepEqual(candidate["Support"], []any{}) || candidate["UpstreamCommit"] != introskipper.UpstreamCommit {
 		t.Fatalf("the new candidate omitted its safe empty support array: %s", data)
 	}
-	if value, present := object["Candidate"]; !present || value != nil {
-		t.Fatal("the unused legacy candidate must remain an explicit null field")
+	if _, present := object["Candidate"]; present {
+		t.Fatal("removed legacy candidate field was serialized")
 	}
 	data, err = json.Marshal(adminMediaAnalysisDetectionDTO(library.AnalysisDetection{}))
 	if err != nil || !strings.Contains(string(data), `"IntroSkipperCandidate":null`) {

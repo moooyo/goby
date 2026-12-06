@@ -94,8 +94,8 @@ function TopologyComparison({ binding }: { binding: RootBinding }) {
           const after = observedBoundaries.get(path);
           const change = difference(before, after, observed);
           return (
-            <Accordion key={path} disableGutters defaultExpanded={change !== 'Unchanged'} sx={{ '&:before': { display: 'none' }, border: 1, borderColor: 'divider', boxShadow: 'none', mb: 1, minWidth: 0 }}>
-              <AccordionSummary expandIcon={<ExpandMoreRounded />} sx={{ '& .MuiAccordionSummary-content': { minWidth: 0, alignItems: 'center', gap: 1.5 }, '& .MuiAccordionSummary-expandIconWrapper': { flexShrink: 0 } }}>
+            <Accordion key={path} disableGutters defaultExpanded={change !== 'Unchanged'} sx={{ border: 1, borderColor: 'divider', boxShadow: 'none', mb: 1, minWidth: 0 }}>
+              <AccordionSummary expandIcon={<ExpandMoreRounded />}>
                 <Typography variant="body2" sx={{ ...mono, flex: 1 }}>{path}</Typography>
                 <Chip size="small" variant="outlined" label={change} color={['Added', 'Removed', 'Changed'].includes(change) ? 'warning' : 'default'} sx={{ flexShrink: 0 }} />
               </AccordionSummary>
@@ -283,7 +283,7 @@ export function RootBindingDialog({ library, onClose, onChanged, onNavigationGua
           {currentBinding && <>
             <TopologyComparison key={`${currentBinding.Id}:${currentBinding.Revision}:${currentBinding.ObservedFingerprint ?? 'unavailable'}`} binding={currentBinding} />
             {['unbound', 'mismatch'].includes(currentBinding.Status) && <Paper variant="outlined" sx={{ p: 2, bgcolor: 'background.default' }}>
-              <FormControlLabel control={<Checkbox checked={acknowledged} onChange={(event) => setAcknowledged(event.target.checked)} disabled={saving || observing || refreshRequired} />} label={acknowledgement} sx={{ alignItems: 'flex-start', m: 0, '& .MuiCheckbox-root': { pt: 0, pl: 0 }, '& .MuiFormControlLabel-label': { fontSize: 14 } }} />
+              <FormControlLabel control={<Checkbox checked={acknowledged} onChange={(event) => setAcknowledged(event.target.checked)} disabled={saving || observing || refreshRequired} />} label={acknowledgement} sx={{ alignItems: 'flex-start', m: 0 }} />
             </Paper>}
           </>}
         </Stack>

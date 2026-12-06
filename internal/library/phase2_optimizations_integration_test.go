@@ -131,11 +131,11 @@ func TestOnlineMetadataIngestRunsWithoutWaitingForLocalImagesAndCachesNegatives(
 }
 
 type phase2OnlineImageListMock struct {
-	images           []providers.RemoteImage
-	validPNG         []byte
-	downloadCalls    int
-	listDownloads    int
-	badImageID       string
+	images        []providers.RemoteImage
+	validPNG      []byte
+	downloadCalls int
+	listDownloads int
+	badImageID    string
 }
 
 func (m *phase2OnlineImageListMock) Status() []providers.Status {

@@ -179,7 +179,6 @@ export function RelocateRootDialog({
                   error={Boolean(newPath.trim() && draftError)}
                   helperText={newPath.trim() && draftError ? draftError : 'Enter or browse the new absolute Linux path inside configured media roots.'}
                   slotProps={{ htmlInput: { spellCheck: false, autoCapitalize: 'none' } }}
-                  sx={{ '& input': { fontFamily: 'var(--mono)', fontSize: 13 } }}
                 />
                 <Stack direction="row" spacing={0.5} sx={{ pt: { sm: 0.5 }, justifyContent: 'flex-end' }}>
                   <IconButton
@@ -252,7 +251,7 @@ export function RelocateRootDialog({
                       <FormControlLabel
                         control={<Checkbox checked={confirmed} disabled={submitting || previewing || reviewRequired} onChange={(event) => setConfirmed(event.target.checked)} />}
                         label="I confirm the media files are already accessible at the new path and want to remap catalog paths in place."
-                        sx={{ alignItems: 'flex-start', m: 0, '& .MuiCheckbox-root': { pt: 0, pl: 0 }, '& .MuiFormControlLabel-label': { fontSize: 14 } }}
+                        sx={{ alignItems: 'flex-start', m: 0 }}
                       />
                     </Stack>
                   </Paper>

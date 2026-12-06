@@ -17,7 +17,6 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/moooyo/goby/internal/identity"
-	"github.com/moooyo/goby/internal/introdetect"
 	"github.com/moooyo/goby/internal/introskipper"
 	"github.com/moooyo/goby/internal/media"
 )
@@ -219,33 +218,6 @@ func TestAnalysisLeafSelectionUsesSupportWithoutPublishingOtherEpisodes(t *testi
 	}
 }
 
-func analysisFixtureLegacyQualifiedResult(t *testing.T, f analysisWorkFixture, work AnalysisWork) introdetect.Result {
-	t.Helper()
-	interval := introdetect.Interval{StartTicks: 10 * media.TicksPerSecond, EndTicks: 45 * media.TicksPerSecond}
-	supports := []introdetect.Support{}
-	for _, source := range work.Sources {
-		var path string
-		if err := f.pool.QueryRow(f.ctx, `SELECT path FROM items WHERE id=$1`, source.ItemID).Scan(&path); err != nil {
-			t.Fatal(err)
-		}
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		digest := sha256.Sum256(raw)
-		supports = append(supports, introdetect.Support{EpisodeKey: source.EpisodeKey, SourceKey: source.SourceRevision, ContentIdentity: hex.EncodeToString(digest[:]), Interval: interval})
-	}
-	metrics := introdetect.Metrics{AudioAgreementPermille: 1000, AudioInformativePermille: 1000, AudioSimilarityPermille: 1000, AudioSamples: 100, AudioDistinct: 100, VisualAgreementPermille: 1000, VisualSimilarityPermille: 1000, VisualCoveragePermille: 1000, VisualSamples: 35, VisualTransitions: 34, VisualChangeCoveragePermille: 1000, VisualDominancePermille: 100, PairCount: len(supports) * (len(supports) - 1) / 2}
-	metrics.VisualAnchorCount, metrics.VisualMinBandMatchedPermille, metrics.VisualMatchedTimePermille = 35, 1000, 1000
-	metrics.VisualDistinctStates, metrics.VisualDominantStatePermille = 8, 125
-	group := introdetect.Group{ID: "fixture-independent-evidence", AlgorithmProfile: work.Execution.IntroProfile, Status: introdetect.Qualified, Reasons: []introdetect.Reason{}, Members: supports, Metrics: metrics}
-	result := introdetect.Result{Version: introdetect.Version, CohortKey: work.ScopeKey, Options: introdetect.DefaultOptions(), Groups: []introdetect.Group{group}, Episodes: []introdetect.EpisodeResult{}}
-	for _, support := range supports {
-		result.Episodes = append(result.Episodes, introdetect.EpisodeResult{EpisodeKey: support.EpisodeKey, SourceKey: support.SourceKey, ContentIdentity: support.ContentIdentity, Status: introdetect.Qualified, Reasons: []introdetect.Reason{}, Candidates: []introdetect.Candidate{{Interval: interval, GroupID: group.ID, Status: group.Status, Reasons: []introdetect.Reason{}, Metrics: metrics, Support: supports}}})
-	}
-	return result
-}
-
 func analysisFixtureQualifiedResult(t *testing.T, f analysisWorkFixture, work AnalysisWork) introskipper.Result {
 	t.Helper()
 	interval := introskipper.Interval{StartTicks: 10 * media.TicksPerSecond, EndTicks: 45 * media.TicksPerSecond}
@@ -354,8 +326,8 @@ func TestAnalysisNativePairAdmissionAndAdministrativeAcceptance(t *testing.T) {
 		t.Fatal(err)
 	}
 	item, err := f.store.GetAnalysisItem(f.ctx, f.actor, work.Sources[0].ItemID)
-	if err != nil || item.Detection.Candidate != nil || item.Detection.IntroSkipperCandidate == nil || len(item.Detection.IntroSkipperCandidate.Support) != 2 {
-		t.Fatalf("native candidate borrowed legacy evidence: %+v %v", item.Detection, err)
+	if err != nil || item.Detection.IntroSkipperCandidate == nil || len(item.Detection.IntroSkipperCandidate.Support) != 2 {
+		t.Fatalf("native candidate missing pair evidence: %+v %v", item.Detection, err)
 	}
 	accepted, err := f.store.DecideAnalysisIntro(f.ctx, f.actor, item.ID, analysisDecisionForTest(item, "accept"))
 	if err != nil || accepted.Effective == nil || accepted.Effective.Provenance != "Manual" ||

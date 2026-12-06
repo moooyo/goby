@@ -23,18 +23,8 @@ const stateLabels: Record<NonNullable<ActivityEntry['State']>, string> = { compl
 const pageSizes = [25, 50, 100, 200];
 const panelSx = { overflow: 'hidden', borderRadius: '14px', bgcolor: 'var(--s2)', borderColor: 'var(--line)' };
 const sectionHeaderSx = { alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 1, px: 2, py: 1.25 };
-const tableSx = {
-  tableLayout: 'fixed',
-  '& .MuiTableCell-root': { px: 2, py: 0.75, height: 52, boxSizing: 'border-box', fontSize: 13, verticalAlign: 'middle' },
-  '& .MuiTableCell-head': { height: 38, py: 1, fontSize: 12 },
-  '& .MuiTableRow-root:last-child .MuiTableCell-root': { borderBottom: 0 },
-};
-const paginationSx = {
-  borderTop: 1, borderColor: 'divider',
-  '& .MuiTablePagination-toolbar': { flexWrap: 'wrap', justifyContent: 'flex-end', px: { xs: 2, sm: 3 }, py: 1, gap: 0.5 },
-  '& .MuiTablePagination-spacer': { display: { xs: 'none', sm: 'block' } },
-  '& .MuiTablePagination-actions': { ml: { xs: 1, sm: 2 } },
-};
+const tableSx = { tableLayout: 'fixed' };
+const paginationSx = { borderTop: 1, borderColor: 'divider' };
 
 function localTime(value: string): string {
   return new Date(value).toLocaleString(document.documentElement.lang || undefined, { dateStyle: 'medium', timeStyle: 'short' });
@@ -57,7 +47,7 @@ function LoadingRows({ label }: { label: string }) {
 
 function Severity({ severity }: { severity: ActivitySeverity }) {
   const color = severity === 'Warn' ? 'warning' : severity === 'Error' || severity === 'Fatal' ? 'error' : severity === 'Info' ? 'info' : 'default';
-  return <Chip size="small" label={severity === 'Warn' ? 'Warning' : severity} color={color} sx={{ height: 22, borderRadius: '6px', fontSize: 11, '& .MuiChip-label': { px: 0.9 } }} />;
+  return <Chip size="small" label={severity === 'Warn' ? 'Warning' : severity} color={color} sx={{ height: 22, borderRadius: '6px', fontSize: 11 }} />;
 }
 
 function actorName(actor: ActivityEntry['Actor']): string {

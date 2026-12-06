@@ -14,22 +14,22 @@ type settingsSnapshotContextKey struct{}
 // A request carries only committed effective values and their revision. The
 // override pointers and deployment configuration never enter this snapshot.
 type requestSettingsSnapshot struct {
-	Revision                  int64
-	Effective                 settings.Values
-	DesiredNetwork            settings.NetworkValues
-	TranscodingMaxWidth       int
-	HardwareSelection         settings.HardwareSelection
-	Execution                 transcode.ExecutionOptions
-	Transcoding               settings.TranscodingPolicy
-	CodecConfigurations       transcode.CodecConfigurations
+	Revision                       int64
+	Effective                      settings.Values
+	DesiredNetwork                 settings.NetworkValues
+	TranscodingMaxWidth            int
+	HardwareSelection              settings.HardwareSelection
+	Execution                      transcode.ExecutionOptions
+	Transcoding                    settings.TranscodingPolicy
+	CodecConfigurations            transcode.CodecConfigurations
 	EnableThrottling               bool
 	GeneratedHLSWindows            bool
 	EnableVideoPlaybackTranscoding bool
 	EnableAudioPlaybackTranscoding bool
 	EnablePlaybackRemuxing         bool
 	ExtractionThreadCount          int
-	CodecProfileLimits        transcode.CodecProfileLimits
-	DisableAssToText          bool
+	CodecProfileLimits             transcode.CodecProfileLimits
+	DisableAssToText               bool
 	// Direct handler fixtures without managed settings capture their deployment
 	// profile here. Production snapshots carry only the opaque selection above.
 	hardwareFallback            transcode.Hardware

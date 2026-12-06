@@ -295,12 +295,12 @@ func TestAnalysisIntroSkipperProductionExecutorCachePublicationAndConfigurationF
 			t.Fatal("production extraction did not persist GAFB4 raw fingerprints")
 		}
 		cached, err := library.DecodeAnalysisFeatures(payload, source.DurationTicks)
-		if err != nil || len(cached.RawFingerprint) == 0 || len(cached.Audio) != 0 || len(cached.Visual) != 0 || len(cached.Refinement) != 0 || cached.FingerprintEndSeconds != introskipper.FingerprintEndSeconds(source.DurationTicks, cold.Work.Profile.IntroSkipper) {
-			t.Fatalf("production raw cache lost its sequence/window or acquired visual evidence: %+v %v", cached, err)
+		if err != nil || len(cached.RawFingerprint) == 0 || cached.FingerprintEndSeconds != introskipper.FingerprintEndSeconds(source.DurationTicks, cold.Work.Profile.IntroSkipper) {
+			t.Fatalf("production raw cache lost its sequence or window: %+v %v", cached, err)
 		}
 		cachedFingerprints = append(cachedFingerprints, cached.RawFingerprint)
 		item, err := f.app.library.GetAnalysisItem(f.ctx, f.actor, source.ItemID)
-		if err != nil || item.Detection.Status != introskipper.Qualified || item.Detection.Candidate != nil || item.Detection.IntroSkipperCandidate == nil || item.Detection.Effective == nil {
+		if err != nil || item.Detection.Status != introskipper.Qualified || item.Detection.IntroSkipperCandidate == nil || item.Detection.Effective == nil {
 			t.Fatalf("production publication did not expose native qualified evidence: %+v %v", item.Detection, err)
 		}
 		candidate := item.Detection.IntroSkipperCandidate

@@ -17,8 +17,9 @@ import (
 )
 
 const (
-	// MaxMultiTrackSubtitleExtractionTracks leaves FD 3 for the read-only source
-	// descriptor and stays within commanddomain's 32-ExtraFiles limit.
+	// MaxMultiTrackSubtitleExtractionTracks caps the number of subtitle tracks
+	// extracted in a single FFmpeg pass, leaving FD 3 for the read-only source
+	// descriptor within a 32-ExtraFiles budget.
 	MaxMultiTrackSubtitleExtractionTracks = 31
 
 	// MaxMultiTrackSubtitleExtractionTotalBytes caps total subtitle payload across

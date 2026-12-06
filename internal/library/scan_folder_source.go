@@ -15,11 +15,11 @@ import (
 // When retaining accepted NFO bytes, publication also checks their path stamp
 // and the directory generation used to prove unique ownership.
 type scanFolderSource struct {
-	observation storageObservationLifetime
-	operation   *PrimaryRootIO
-	sourceRoot  *scanSourceRootWitness
-	row         rootBindingRow
-	relative    string
+	observation  storageObservationLifetime
+	operation    *PrimaryRootIO
+	sourceRoot   *scanSourceRootWitness
+	row          rootBindingRow
+	relative     string
 	expected     os.FileInfo
 	observedInfo os.FileInfo
 	directory    *os.Root

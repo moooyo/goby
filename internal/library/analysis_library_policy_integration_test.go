@@ -118,22 +118,6 @@ func TestAnalysisEnabledLibraryDoesNotPublishNativeNoResult(t *testing.T) {
 	}
 }
 
-func TestAnalysisEnabledLibraryDoesNotPublishRetainedV5Review(t *testing.T) {
-	f := newAnalysisAdminFixture(t)
-	if _, err := f.pool.Exec(f.ctx, `UPDATE libraries SET options=jsonb_set(options,'{EnableIntroDetection}','true'::jsonb) WHERE id=$1`, f.libraryID); err != nil {
-		t.Fatal(err)
-	}
-	item := f.seedReview(t)
-	const viewer = "legacy-review-policy-viewer"
-	libraryIntegrationUser(t, f.ctx, f.pool, viewer, false, false, []string{f.libraryID})
-	if value, err := f.store.ResolveAnalysisIntroFor(f.ctx, Subject{UserID: viewer}, item.ID, ""); err != nil || value != nil {
-		t.Fatalf("retained v5 review reached playback: %+v %v", value, err)
-	}
-	if item.Detection.Status != "review" || item.Detection.Candidate == nil || item.Detection.IntroSkipperCandidate != nil {
-		t.Fatal("retained review lost its original v5 evidence")
-	}
-}
-
 func TestAnalysisLibraryReenableRetiresLegacyRejectionBeforeFreshPublication(t *testing.T) {
 	f := newAnalysisWorkFixture(t, 3)
 	f.setIntroDetection(t, true)

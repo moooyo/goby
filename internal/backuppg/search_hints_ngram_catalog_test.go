@@ -33,12 +33,12 @@ func TestSearchHintsNGramCatalogPreservesSchema93AndAddsPureSQLGINIndexes(t *tes
 		}
 	}
 	wantAdded := map[string]bool{
-		"function:goby_search_grams(input text)":          true,
-		"relation:items_name_grams_gin_idx":               true,
-		"index:items_name_grams_gin_idx":                  true,
-		"column:items_name_grams_gin_idx.00001":           true,
-		"relation:catalog_entities_name_grams_gin_idx":    true,
-		"index:catalog_entities_name_grams_gin_idx":       true,
+		"function:goby_search_grams(input text)":           true,
+		"relation:items_name_grams_gin_idx":                true,
+		"index:items_name_grams_gin_idx":                   true,
+		"column:items_name_grams_gin_idx.00001":            true,
+		"relation:catalog_entities_name_grams_gin_idx":     true,
+		"index:catalog_entities_name_grams_gin_idx":        true,
 		"column:catalog_entities_name_grams_gin_idx.00001": true,
 	}
 	if len(added) != len(wantAdded) {

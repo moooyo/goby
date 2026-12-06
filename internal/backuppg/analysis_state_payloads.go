@@ -56,11 +56,7 @@ func validAnalysisStateExecutionVersion(raw []byte, schemaVersion int64) bool {
 	if len(raw) == 0 || len(raw) > 131072 || json.Unmarshal(raw, &wire) != nil {
 		return false
 	}
-	maximum := 5
-	if schemaVersion >= 54 {
-		maximum = 6
-	}
-	return wire.Version >= 1 && wire.Version <= maximum &&
+	return schemaVersion >= 54 && wire.Version == library.AnalysisExecutionProfileVersion &&
 		(schemaVersion >= 59 || wire.DetectorVersion != introskipper.CreditsVersion)
 }
 
@@ -68,7 +64,7 @@ func validAnalysisStateResultVersion(version string, schemaVersion int64) bool {
 	if version == library.AnalysisCreditsResultVersion || version == introskipper.CreditsVersion {
 		return schemaVersion >= 59
 	}
-	return schemaVersion >= 54 || version != "intro-skipper-v1"
+	return schemaVersion >= 54 && version == introskipper.Version
 }
 
 func validAnalysisStateAdmission(taskKey string, profile, execution []byte, revision, epoch int64, fingerprint string, version int64) bool {
@@ -78,30 +74,13 @@ func validAnalysisStateAdmission(taskKey string, profile, execution []byte, revi
 		library.ValidateStoredAnalysisAdmission(profile, execution, revision, epoch, fingerprint) != nil {
 		return false
 	}
-	var wire struct{ Version int }
-	if json.Unmarshal(execution, &wire) != nil {
-		return false
-	}
-	if wire.Version < library.AnalysisExecutionProfileVersion {
-		// Earlier envelopes are validated by their frozen codec above; they
-		// cannot authorize a task introduced only with the credits detector.
-		return taskKey != library.TaskCreditsAnalysisKey
-	}
-	// The strict stored codec already proved the complete v6 wire shape. The
-	// task-specific validator prevents reinterpreting that shape as a new mode.
 	var current library.AnalysisExecutionProfile
 	return json.Unmarshal(execution, &current) == nil && library.ValidateAnalysisExecutionForTask(taskKey, current) == nil
 }
 
 func validAnalysisStateFeatureVersion(payload []byte, schemaVersion int64) bool {
 	codec, err := library.AnalysisFeaturesCodecVersion(payload)
-	maximum := uint16(2)
-	if schemaVersion >= 54 {
-		maximum = 4
-	} else if schemaVersion >= 53 {
-		maximum = 3
-	}
-	return err == nil && codec <= maximum
+	return err == nil && schemaVersion >= 54 && codec == 4
 }
 
 func decodeAnalysisStateSelection(raw []byte) (library.AnalysisSelection, bool) {

@@ -20,7 +20,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/moooyo/goby/internal/commanddomain"
 	"golang.org/x/sys/unix"
 )
 
@@ -634,33 +633,5 @@ func TestProbeRetirementCohortProbeFileOwnedCallsActualFDProbe(t *testing.T) {
 	}
 	if _, err := source.Stat(); err != nil {
 		t.Fatalf("probe cohort took ownership of its caller's borrowed source FD: %v", err)
-	}
-}
-
-func TestProbeRetirementCohortUnsupportedCapabilityRejectsBeforeStart(t *testing.T) {
-	governor := newMediaProcessAdmission(1, 1, 8)
-	source := retirementCohortSource(t)
-	marker := filepath.Join(t.TempDir(), "must-not-spawn")
-	var command *exec.Cmd
-	_, receipt, err := probeWithRetirement(context.Background(), source, func(work context.Context) (Info, error) {
-		command = exec.CommandContext(work, "/bin/sh", "-c", "printf spawned > \"$1\"", "capability-fixture", marker)
-		command.ExtraFiles = []*os.File{source}
-		process, err := startConventionalMediaProcessWithCapability(work, command, governor, false, false)
-		if process != nil || command.Process != nil || !errors.Is(err, commanddomain.ErrUnavailable) {
-			t.Fatalf("unsupported owned cohort crossed the pre-Start boundary: process=%v child=%v err=%v", process != nil, command.Process != nil, err)
-		}
-		return Info{}, err
-	})
-	if !errors.Is(err, commanddomain.ErrUnavailable) || command == nil || command.Process != nil {
-		t.Fatalf("unsupported owned probe did not preserve its closed capability boundary: %v", err)
-	}
-	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("unsupported owned probe created its real spawn marker: %v", err)
-	}
-	mediaProcessAdmissionTestWait(t, governor, 0, 0, 0)
-	// No child was started. Vacuous completion here is a no-spawn fact, never
-	// an operating-system retirement certificate for a hypothetical child.
-	if receipt == nil || !receipt.RetirementComplete() || receipt.UnknownObserved() {
-		t.Fatal("pre-Start rejection retained a fabricated or incomplete child claim")
 	}
 }

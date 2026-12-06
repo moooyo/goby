@@ -27,19 +27,10 @@ export interface AnalysisOverview {
 }
 export interface AnalysisInterval { StartTicks: number; EndTicks: number }
 export interface AnalysisSupport { EpisodeKey: string; SourceKey: string; ContentIdentity: string; Interval: AnalysisInterval }
-export interface AnalysisMetrics {
-  AudioAgreementPermille: number; AudioInformativePermille: number; AudioSimilarityPermille: number; AudioSamples: number; AudioDistinct: number;
-  VisualAgreementPermille: number; VisualSimilarityPermille: number; VisualCoveragePermille: number; VisualSamples: number; VisualTransitions: number;
-  VisualChangeCoveragePermille: number; VisualDominancePermille: number; BoundaryUncertaintyTicks: number; PairCount: number;
-  VisualAnchorCount: number; VisualMinBandMatchedPermille: number; VisualMatchedTimePermille: number;
-  VisualContradictedTimePermille: number; VisualUnobservableTimePermille: number; VisualMaxUnconfirmedGapTicks: number;
-  VisualStartAnchorGapTicks: number; VisualEndAnchorGapTicks: number; VisualDistinctStates: number; VisualDominantStatePermille: number;
-}
-export interface AnalysisCandidate { Interval: AnalysisInterval; GroupID: string; Status: string; Reasons: string[]; Metrics: AnalysisMetrics; Support: AnalysisSupport[] }
 export interface IntroSkipperCandidate { Interval: AnalysisInterval; UpstreamCommit: string; Support: (AnalysisSupport & { AlgorithmProfile: string })[] }
 export interface AnalysisDetection {
   ItemId: string; Revision: string; ManualRevision: string; SourceRevision: string; Status: string; Reasons: string[];
-  Candidate: AnalysisCandidate | null; IntroSkipperCandidate: IntroSkipperCandidate | null;
+  IntroSkipperCandidate: IntroSkipperCandidate | null;
   Effective: (AnalysisInterval & { Provenance: string }) | null; Suppressed: boolean; UpdatedAt: string;
 }
 export interface AnalysisItem {
@@ -112,30 +103,17 @@ export function validAnalysisOverview(value: unknown): value is AnalysisOverview
     && (runtime.Cache === null || record(runtime.Cache) && ['ReadyEntries', 'BuildingEntries', 'PendingPublications', 'Readers', 'ReadyBytes', 'ReservedBytes', 'ControlBytes', 'TotalBytes', 'MaxBytes'].every((key) => count((runtime.Cache as Record<string, unknown>)[key])));
 }
 function interval(value: unknown): value is AnalysisInterval { return record(value) && count(value.StartTicks) && count(value.EndTicks) && value.EndTicks > value.StartTicks; }
-function metrics(value: unknown): value is AnalysisMetrics {
-  return record(value)
-    && ['AudioAgreementPermille', 'AudioInformativePermille', 'AudioSimilarityPermille', 'VisualAgreementPermille', 'VisualSimilarityPermille', 'VisualCoveragePermille', 'VisualChangeCoveragePermille', 'VisualDominancePermille', 'VisualMinBandMatchedPermille', 'VisualMatchedTimePermille', 'VisualContradictedTimePermille', 'VisualUnobservableTimePermille', 'VisualDominantStatePermille'].every((key) => count(value[key]) && value[key] <= 1000)
-    && ['AudioSamples', 'AudioDistinct', 'VisualSamples', 'VisualTransitions', 'BoundaryUncertaintyTicks', 'PairCount'].every((key) => count(value[key]))
-    && ['VisualAnchorCount', 'VisualDistinctStates'].every((key) => count(value[key]) && value[key] <= 4096)
-    && ['VisualMaxUnconfirmedGapTicks', 'VisualStartAnchorGapTicks', 'VisualEndAnchorGapTicks'].every((key) => count(value[key]) && value[key] <= 6_000_000_000);
-}
 export function validAnalysisDetection(value: unknown): value is AnalysisDetection {
   if (!record(value) || !nonempty(value.ItemId) || !analysisRevision(value.Revision, true) || !analysisRevision(value.ManualRevision, true) || !nonempty(value.SourceRevision)
     || !nonempty(value.Status) || !strings(value.Reasons) || typeof value.Suppressed !== 'boolean' || !timestamp(value.UpdatedAt)
     || value.Effective !== null && (!interval(value.Effective) || !record(value.Effective) || !nonempty(value.Effective.Provenance))) return false;
-  if (value.IntroSkipperCandidate !== null) {
-    const candidate = value.IntroSkipperCandidate;
-    if (value.Candidate !== null || !record(candidate) || !interval(candidate.Interval) || !text(candidate.UpstreamCommit) || !/^[0-9a-f]{40}$/.test(candidate.UpstreamCommit)
-      || !Array.isArray(candidate.Support) || candidate.Support.length !== 2
-      || !candidate.Support.every((support) => record(support) && nonempty(support.EpisodeKey) && nonempty(support.SourceKey) && nonempty(support.ContentIdentity) && nonempty(support.AlgorithmProfile) && interval(support.Interval))
-      || new Set(candidate.Support.map((support) => support.EpisodeKey)).size !== 2
-      || new Set(candidate.Support.map((support) => support.SourceKey)).size !== 2) return false;
-  }
-  if (value.Candidate === null) return true;
-  const candidate = value.Candidate;
-  return record(candidate) && interval(candidate.Interval) && nonempty(candidate.GroupID) && nonempty(candidate.Status) && strings(candidate.Reasons)
-    && metrics(candidate.Metrics)
-    && Array.isArray(candidate.Support) && candidate.Support.every((support) => record(support) && nonempty(support.EpisodeKey) && nonempty(support.SourceKey) && nonempty(support.ContentIdentity) && interval(support.Interval));
+  if (value.IntroSkipperCandidate === null) return true;
+  const candidate = value.IntroSkipperCandidate;
+  return record(candidate) && interval(candidate.Interval) && text(candidate.UpstreamCommit) && /^[0-9a-f]{40}$/.test(candidate.UpstreamCommit)
+    && Array.isArray(candidate.Support) && candidate.Support.length === 2
+    && candidate.Support.every((support) => record(support) && nonempty(support.EpisodeKey) && nonempty(support.SourceKey) && nonempty(support.ContentIdentity) && nonempty(support.AlgorithmProfile) && interval(support.Interval))
+    && new Set(candidate.Support.map((support) => support.EpisodeKey)).size === 2
+    && new Set(candidate.Support.map((support) => support.SourceKey)).size === 2;
 }
 export function validAnalysisItem(value: unknown): value is AnalysisItem {
   return record(value) && nonempty(value.Id) && text(value.Name) && nonempty(value.Type) && nonempty(value.LibraryId) && nonempty(value.MediaSourceId) && nonempty(value.SourceRevision)

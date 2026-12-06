@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/moooyo/goby/internal/introdetect"
+	"github.com/moooyo/goby/internal/introskipper"
 	"github.com/moooyo/goby/internal/library"
 )
 
@@ -91,21 +91,25 @@ func TestAnalysisArchiveFeatureKeyBindsItemSourceAndProfileIndependently(t *test
 }
 
 func TestAnalysisArchiveDetectionBindsCompleteSupportAndSourceTimeline(t *testing.T) {
-	interval := introdetect.Interval{StartTicks: 50000000, EndTicks: 400000000}
-	support := []introdetect.Support{
-		{EpisodeKey: "episode-one", SourceKey: "source-one", ContentIdentity: strings.Repeat("a", 64), Interval: interval},
-		{EpisodeKey: "episode-two", SourceKey: "source-two", ContentIdentity: strings.Repeat("b", 64), Interval: interval},
-		{EpisodeKey: "episode-three", SourceKey: "source-three", ContentIdentity: strings.Repeat("c", 64), Interval: interval},
+	interval := introskipper.Interval{StartTicks: 50000000, EndTicks: 400000000}
+	support := []introskipper.Support{
+		{EpisodeKey: "episode-one", SourceKey: "source-one", ContentIdentity: strings.Repeat("a", 64), AlgorithmProfile: "intro-skipper-extraction-v1", Interval: interval},
+		{EpisodeKey: "episode-two", SourceKey: "source-two", ContentIdentity: strings.Repeat("b", 64), AlgorithmProfile: "intro-skipper-extraction-v1", Interval: interval},
 	}
-	metrics := introdetect.Metrics{AudioAgreementPermille: 1000, AudioInformativePermille: 1000, AudioSimilarityPermille: 1000, AudioSamples: 100, AudioDistinct: 100, VisualAgreementPermille: 1000, VisualSimilarityPermille: 1000, VisualCoveragePermille: 1000, VisualSamples: 30, VisualTransitions: 10, VisualChangeCoveragePermille: 1000, PairCount: 3}
-	metrics.VisualAnchorCount, metrics.VisualMinBandMatchedPermille, metrics.VisualMatchedTimePermille = 35, 1000, 1000
-	metrics.VisualDistinctStates, metrics.VisualDominantStatePermille = 8, 125
-	value := library.AnalysisStoredResult{Version: introdetect.Version, Episode: introdetect.EpisodeResult{EpisodeKey: "episode-one", SourceKey: "source-one", ContentIdentity: strings.Repeat("a", 64), Status: introdetect.Qualified, Reasons: []introdetect.Reason{}, Candidates: []introdetect.Candidate{{Interval: interval, GroupID: "group", Status: introdetect.Qualified, Reasons: []introdetect.Reason{}, Metrics: metrics, Support: support}}}}
+	value := library.AnalysisStoredIntroSkipperResult{
+		Version: introskipper.Version,
+		Options: introskipper.DefaultOptions(),
+		Episode: introskipper.EpisodeResult{
+			EpisodeKey: "episode-one", SourceKey: "source-one", ContentIdentity: strings.Repeat("a", 64),
+			AlgorithmProfile: "intro-skipper-extraction-v1", DurationTicks: 600000000,
+			Status: introskipper.Qualified, Reasons: []string{},
+			Candidate: &introskipper.Candidate{Interval: interval, UpstreamCommit: introskipper.UpstreamCommit, Support: support},
+		},
+	}
 	raw, _ := json.Marshal(value)
 	base := []analysisStateEvidence{
 		{ItemID: "item-one", SourceRevision: "source-one", EpisodeKey: "episode-one", ContentSHA256: strings.Repeat("a", 64), DurationTicks: 600000000},
 		{ItemID: "item-two", SourceRevision: "source-two", EpisodeKey: "episode-two", ContentSHA256: strings.Repeat("b", 64), DurationTicks: 600000000},
-		{ItemID: "item-three", SourceRevision: "source-three", EpisodeKey: "episode-three", ContentSHA256: strings.Repeat("c", 64), DurationTicks: 600000000},
 	}
 	for _, test := range []struct {
 		name   string
@@ -113,7 +117,7 @@ func TestAnalysisArchiveDetectionBindsCompleteSupportAndSourceTimeline(t *testin
 		valid  bool
 	}{
 		{"complete", func(value []analysisStateEvidence) []analysisStateEvidence { return value }, true},
-		{"missing_support", func(value []analysisStateEvidence) []analysisStateEvidence { return value[:2] }, false},
+		{"missing_support", func(value []analysisStateEvidence) []analysisStateEvidence { return value[:1] }, false},
 		{"short_support_source", func(value []analysisStateEvidence) []analysisStateEvidence {
 			value[1].DurationTicks = 100000000
 			return value
@@ -146,7 +150,12 @@ func TestAnalysisArchiveDetectionBindsCompleteSupportAndSourceTimeline(t *testin
 }
 
 func TestAnalysisArchiveAbstentionCannotAcquireFabricatedSupport(t *testing.T) {
-	value := library.AnalysisStoredResult{Version: introdetect.Version, Reason: "source_unavailable", Episode: introdetect.EpisodeResult{SourceKey: "source", Status: introdetect.NoResult, Reasons: []introdetect.Reason{}, Candidates: []introdetect.Candidate{}}}
+	value := library.AnalysisStoredIntroSkipperResult{
+		Version: introskipper.Version,
+		Options: introskipper.DefaultOptions(),
+		Reason:  "source_unavailable",
+		Episode: introskipper.EpisodeResult{SourceKey: "source", DurationTicks: 600000000, Status: introskipper.NoResult, Reasons: []string{}},
+	}
 	raw, _ := json.Marshal(value)
 	if !validAnalysisStateDetection("item", "source", "", 600000000, "no_result", raw, nil, nil, []byte(`[]`)) {
 		t.Fatal("historical source abstention required invented media evidence")

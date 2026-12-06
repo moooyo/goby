@@ -9,8 +9,8 @@ import (
 )
 
 const (
-	mediaInfoDecodeCacheLimit     = 512
-	mediaInfoDecodeCacheMaxBytes  = 64 * 1024
+	mediaInfoDecodeCacheLimit    = 512
+	mediaInfoDecodeCacheMaxBytes = 64 * 1024
 )
 
 type mediaInfoDecodeCache struct {

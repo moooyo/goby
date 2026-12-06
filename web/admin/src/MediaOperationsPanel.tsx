@@ -22,7 +22,7 @@ function Identifier({ value }: { value: string }) {
 }
 
 function OperationRow({ operation, onOpen }: { operation: MediaOperation; onOpen: () => void }) {
-  return <Box component="li" data-operation-id={operation.Id} sx={{ display: 'grid', gridTemplateColumns: { xs: '48px minmax(0, 1fr)', lg: '48px minmax(0, 1.4fr) minmax(0, 1.2fr) minmax(190px, 1fr) auto' }, alignItems: 'center', gap: { xs: 1.5, lg: 2.5 }, px: { xs: 2.5, sm: 3 }, py: 2.5, borderBottom: '1px solid', borderColor: 'divider', '&:last-child': { borderBottom: 0 }, '&:hover': { bgcolor: colors.surface } }}>
+  return <Box component="li" data-operation-id={operation.Id} sx={{ display: 'grid', gridTemplateColumns: { xs: '48px minmax(0, 1fr)', lg: '48px minmax(0, 1.4fr) minmax(0, 1.2fr) minmax(190px, 1fr) auto' }, alignItems: 'center', gap: { xs: 1.5, lg: 2.5 }, px: { xs: 2.5, sm: 3 }, py: 2.5, borderBottom: '1px solid', borderColor: 'divider' }}>
     <Box sx={{ width: 48, height: 48, display: 'grid', placeItems: 'center', borderRadius: '14px', bgcolor: colors.iconContainer, color: 'primary.main', alignSelf: 'start' }}><VideoSettingsRounded aria-hidden="true" /></Box>
     <Box sx={{ minWidth: 0 }}>
       <Typography component="h3" variant="h4">{mediaOperationKindLabel(operation.Kind)}</Typography>
@@ -32,7 +32,7 @@ function OperationRow({ operation, onOpen }: { operation: MediaOperation; onOpen
         <Typography variant="caption">Operation <Identifier value={operation.Id} /></Typography>
       </Stack>
     </Box>
-    <Stack spacing={1.25} sx={{ gridColumn: { xs: '1 / -1', lg: 'auto' }, minWidth: 0, overflowWrap: 'anywhere', '& > .MuiChip-root': { alignSelf: 'flex-start' } }}>
+    <Stack spacing={1.25} sx={{ gridColumn: { xs: '1 / -1', lg: 'auto' }, minWidth: 0, overflowWrap: 'anywhere' }}>
       <MediaOperationStatusChip operation={operation} />
       <MediaOperationProgress operation={operation} />
     </Stack>
@@ -80,10 +80,10 @@ export function MediaOperationsPanel({ onNavigationGuardChange, onStatusChange }
   return <Stack spacing={2.5} aria-busy={resource.loading}>
     {showToolbar && <Stack direction={{ xs: 'column', md: 'row' }} sx={{ alignItems: { md: 'center' }, gap: 1.5, flexWrap: 'wrap' }}>
       <Stack direction={{ xs: 'column', sm: 'row' }} sx={{ gap: 1.5, flex: 1, flexWrap: 'wrap', alignItems: { sm: 'center' } }}>
-        <TextField select size="small" label="Operation kind" value={query.kind} onChange={(event) => filterKind(event.target.value)} slotProps={{ select: { displayEmpty: true }, inputLabel: { shrink: true } }} sx={{ minWidth: { sm: 190 }, '& .MuiOutlinedInput-root': { borderRadius: '8px' } }}>
+        <TextField select size="small" label="Operation kind" value={query.kind} onChange={(event) => filterKind(event.target.value)} slotProps={{ select: { displayEmpty: true }, inputLabel: { shrink: true } }} sx={{ minWidth: { sm: 190 } }}>
           <MenuItem value="">All kinds</MenuItem>{mediaOperationKinds.map((kind) => <MenuItem key={kind} value={kind}>{mediaOperationKindLabel(kind)}</MenuItem>)}
         </TextField>
-        <TextField select size="small" label="Operation state" value={query.state} onChange={(event) => filterState(event.target.value)} slotProps={{ select: { displayEmpty: true }, inputLabel: { shrink: true } }} sx={{ minWidth: { sm: 180 }, '& .MuiOutlinedInput-root': { borderRadius: '8px' } }}>
+        <TextField select size="small" label="Operation state" value={query.state} onChange={(event) => filterState(event.target.value)} slotProps={{ select: { displayEmpty: true }, inputLabel: { shrink: true } }} sx={{ minWidth: { sm: 180 } }}>
           <MenuItem value="">All states</MenuItem>{mediaOperationStates.map((state) => <MenuItem key={state} value={state}>{mediaOperationStateLabel(state)}</MenuItem>)}
         </TextField>
         <Button size="small" onClick={() => setQuery((current) => ({ ...current, kind: '', state: '', page: 0 }))} disabled={!hasFilters} sx={{ alignSelf: 'flex-start' }}>Clear filters</Button>
@@ -104,8 +104,7 @@ export function MediaOperationsPanel({ onNavigationGuardChange, onStatusChange }
       </Paper>}
       {resource.data.TotalRecordCount > 0 && <TablePagination component="div" count={resource.data.TotalRecordCount} page={Math.min(query.page, Math.max(0, Math.ceil(resource.data.TotalRecordCount / query.limit) - 1))} rowsPerPage={query.limit} rowsPerPageOptions={pageSizes} labelRowsPerPage="Operations per page" disabled={resource.loading}
         onPageChange={(_event, page) => setQuery((current) => ({ ...current, page }))}
-        onRowsPerPageChange={(event) => { const limit = Number(event.target.value); if (pageSizes.includes(limit)) setQuery((current) => ({ ...current, limit, page: 0 })); }}
-        sx={{ '& .MuiTablePagination-toolbar': { flexWrap: 'wrap', justifyContent: 'flex-end', px: { xs: 0, sm: 1 }, gap: 0.5 }, '& .MuiTablePagination-spacer': { display: { xs: 'none', sm: 'block' } }, '& .MuiTablePagination-actions': { ml: 1 } }} />}
+        onRowsPerPageChange={(event) => { const limit = Number(event.target.value); if (pageSizes.includes(limit)) setQuery((current) => ({ ...current, limit, page: 0 })); }} />}
     </>}
     {selected && <MediaOperationDialog key={selected} operationId={selected} onClose={() => { setSelected(undefined); resource.reload(); }} onChanged={resource.reload} onNavigationGuardChange={onNavigationGuardChange} />}
   </Stack>;

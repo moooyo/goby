@@ -9,22 +9,83 @@ import (
 	"sync"
 )
 
-type generatedInputPipe struct {
+type generatedPipeParser interface {
+	io.Writer
+	finish() error
+	fail(error) error
+}
+
+type generatedPipe struct {
 	read, write *os.File
-	parser      *generatedInputWriter
+	parser      generatedPipeParser
 	err         error
 }
 
-type generatedInputObserver struct {
+type generatedPipeObserver[T any] struct {
 	ctx         context.Context
-	pipes       []*generatedInputPipe
+	pipes       []*generatedPipe
 	done        chan struct{}
 	mu          sync.Mutex
-	latest      [MaxHLSRenditions]GeneratedInputEvidence
+	latest      [MaxHLSRenditions]T
 	err         error
 	startOnce   sync.Once
 	closeOnce   sync.Once
 	stopContext func() bool
+}
+
+type generatedInputObserver = generatedPipeObserver[GeneratedInputEvidence]
+
+func newGeneratedPipeObserver[T any](
+	ctx context.Context,
+	count int,
+	cancel func(),
+	makeParser func(index int, onEvidence func(rendition int, value T), onFail func(error)) (generatedPipeParser, error),
+) (*generatedPipeObserver[T], error) {
+	if ctx == nil || count < 1 || count > MaxHLSRenditions {
+		return nil, ErrInvalidOptions
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	observer := &generatedPipeObserver[T]{ctx: ctx, done: make(chan struct{})}
+	fail := func(err error) {
+		// Preserve the originating fault before closing siblings so a lower-indexed
+		// reader cannot mask the actual report or parser failure with ErrClosed.
+		if err != nil {
+			observer.mu.Lock()
+			if observer.err == nil {
+				observer.err = err
+			}
+			observer.mu.Unlock()
+		}
+		// Close every reader even when the caller supplied no cancellation callback
+		// or that callback panics / ends this goroutine with Goexit.
+		observer.closePipes()
+		if cancel != nil {
+			cancel()
+		}
+	}
+	onEvidence := func(rendition int, value T) {
+		observer.mu.Lock()
+		observer.latest[rendition] = value
+		observer.mu.Unlock()
+	}
+	for index := 0; index < count; index++ {
+		parser, err := makeParser(index, onEvidence, fail)
+		if err != nil {
+			observer.close()
+			return nil, err
+		}
+		read, write, err := os.Pipe()
+		if err != nil {
+			observer.close()
+			return nil, err
+		}
+		// Every output has a private stats path so FFmpeg's AVIO buffers never interleave.
+		observer.pipes = append(observer.pipes, &generatedPipe{read: read, write: write, parser: parser})
+	}
+	observer.stopContext = context.AfterFunc(ctx, observer.closePipes)
+	return observer, nil
 }
 
 func newGeneratedInputObserver(ctx context.Context, plan Plan, report func(GeneratedInputEvidence), cancel func()) (*generatedInputObserver, error) {
@@ -38,53 +99,26 @@ func newGeneratedInputObserver(ctx context.Context, plan Plan, report func(Gener
 	if count > MaxHLSRenditions {
 		return nil, ErrInvalidPlan
 	}
-	observer := &generatedInputObserver{ctx: ctx, done: make(chan struct{})}
-	fail := func() {
-		// Invalid evidence invalidates the whole output set. Close every
-		// reader even when the caller supplied no cancellation callback, so
-		// a foreign or incomplete record cannot leave finish waiting on a
-		// different child's still-open descriptor.
-		observer.closePipes()
-		if cancel != nil {
-			cancel()
-		}
-	}
-	for index := 0; index < count; index++ {
-		parser, err := newGeneratedInputWriter(plan, index, func(evidence GeneratedInputEvidence) {
-			observer.mu.Lock()
-			observer.latest[evidence.Rendition] = evidence
-			observer.mu.Unlock()
+	return newGeneratedPipeObserver(ctx, count, cancel, func(index int, onEvidence func(int, GeneratedInputEvidence), onFail func(error)) (generatedPipeParser, error) {
+		return newGeneratedInputWriter(plan, index, func(evidence GeneratedInputEvidence) {
+			onEvidence(evidence.Rendition, evidence)
 			if report != nil {
 				report(evidence)
 			}
-		}, fail)
-		if err != nil {
-			observer.close()
-			return nil, err
-		}
-		read, write, err := os.Pipe()
-		if err != nil {
-			observer.close()
-			return nil, err
-		}
-		// Every output has a private stats path. FFmpeg's shared AVIO buffer
-		// for identical paths must never interleave different output records.
-		observer.pipes = append(observer.pipes, &generatedInputPipe{read: read, write: write, parser: parser})
-	}
-	observer.stopContext = context.AfterFunc(ctx, observer.closePipes)
-	return observer, nil
+		}, func() { onFail(nil) })
+	})
 }
 
 // start releases the parent's write ends after the child inherited them and
 // drains each private pipe until actual EOF. A bounded line buffer and one
 // snapshot per output keep memory independent of job duration or frame count.
-func (observer *generatedInputObserver) start() {
+func (observer *generatedPipeObserver[T]) start() {
 	observer.startOnce.Do(func() {
 		var readers sync.WaitGroup
 		for _, pipe := range observer.pipes {
 			_ = pipe.write.Close()
 			readers.Add(1)
-			go func(pipe *generatedInputPipe) {
+			go func(pipe *generatedPipe) {
 				defer readers.Done()
 				defer pipe.read.Close()
 				completed := false
@@ -109,10 +143,12 @@ func (observer *generatedInputObserver) start() {
 		go func() {
 			readers.Wait()
 			observer.mu.Lock()
-			for _, pipe := range observer.pipes {
-				if pipe.err != nil {
-					observer.err = pipe.err
-					break
+			if observer.err == nil {
+				for _, pipe := range observer.pipes {
+					if pipe.err != nil {
+						observer.err = pipe.err
+						break
+					}
 				}
 			}
 			observer.mu.Unlock()
@@ -121,14 +157,14 @@ func (observer *generatedInputObserver) start() {
 	})
 }
 
-func (observer *generatedInputObserver) closePipes() {
+func (observer *generatedPipeObserver[T]) closePipes() {
 	for _, pipe := range observer.pipes {
 		_ = pipe.write.Close()
 		_ = pipe.read.Close()
 	}
 }
 
-func (observer *generatedInputObserver) close() {
+func (observer *generatedPipeObserver[T]) close() {
 	observer.closeOnce.Do(func() {
 		if observer.stopContext != nil {
 			observer.stopContext()
@@ -137,7 +173,9 @@ func (observer *generatedInputObserver) close() {
 	})
 }
 
-func (observer *generatedInputObserver) finish() error {
+// finish follows start. A caller whose child failed to Start must close the
+// observer without waiting for readers that were never started.
+func (observer *generatedPipeObserver[T]) finish() error {
 	<-observer.done
 	observer.mu.Lock()
 	err := observer.err
@@ -150,7 +188,7 @@ func (observer *generatedInputObserver) finish() error {
 
 // snapshot is progress evidence only. The caller must wait for finish and
 // successful process reaping before treating these snapshots as complete.
-func (observer *generatedInputObserver) snapshot() [MaxHLSRenditions]GeneratedInputEvidence {
+func (observer *generatedPipeObserver[T]) snapshot() [MaxHLSRenditions]T {
 	observer.mu.Lock()
 	defer observer.mu.Unlock()
 	return observer.latest

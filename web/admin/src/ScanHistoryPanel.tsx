@@ -36,7 +36,7 @@ function statusDetails(job: Job) {
 
 function StatusChip({ job }: { job: Job }) {
   const status = statusDetails(job);
-  return <Chip label={status.label} title={status.label} color={status.color as ChipProps['color']} size="small" sx={{ maxWidth: '100%', '& .MuiChip-label': { whiteSpace: 'nowrap' } }} />;
+  return <Chip label={status.label} title={status.label} color={status.color as ChipProps['color']} size="small" sx={{ maxWidth: '100%' }} />;
 }
 
 function taskDate(value: string | null): string {
@@ -67,7 +67,7 @@ function TaskRow({ job, library, onCancel, onDetails, busy }: { job: Job; librar
   const duration = taskDuration(job);
 
   return (
-    <Box component="li" data-job-id={job.Id} sx={{ display: 'grid', gridTemplateColumns: { xs: 'minmax(0, 1fr) auto', md: 'minmax(0, 1.05fr) minmax(0, 0.9fr) minmax(0, 1.55fr) 136px' }, alignItems: 'center', gap: { xs: 1.5, md: 2.5 }, px: { xs: 2, sm: 3 }, py: 2, borderTop: 1, borderColor: 'divider', '&:hover': { bgcolor: colors.surface } }}>
+    <Box component="li" data-job-id={job.Id} sx={{ display: 'grid', gridTemplateColumns: { xs: 'minmax(0, 1fr) auto', md: 'minmax(0, 1.05fr) minmax(0, 0.9fr) minmax(0, 1.55fr) 136px' }, alignItems: 'center', gap: { xs: 1.5, md: 2.5 }, px: { xs: 2, sm: 3 }, py: 2, borderTop: 1, borderColor: 'divider' }}>
       <Box sx={{ minWidth: 0 }}>
         <Typography component="h3" sx={{ fontSize: 14, fontWeight: 600, overflowWrap: 'anywhere' }}>{name}</Typography>
         <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.25 }}>{job.ForceProbe ? 'Media details refresh' : 'Library scan'}</Typography>
@@ -76,7 +76,7 @@ function TaskRow({ job, library, onCancel, onDetails, busy }: { job: Job; librar
       <Box sx={{ minWidth: 0, gridColumn: { xs: '1 / -1', md: 'auto' } }}>
         {status === 'running' ? (
           <>
-            <LinearProgress aria-label={`Scan progress for ${name}`} aria-valuetext="Processing files" sx={{ mb: 1, '@media (prefers-reduced-motion: reduce)': { '& .MuiLinearProgress-bar': { animation: 'none', left: '32.5%', right: 'auto', width: '35%', transform: 'none' } } }} />
+            <LinearProgress aria-label={`Scan progress for ${name}`} aria-valuetext="Processing files" sx={{ mb: 1 }} />
             <Typography variant="caption" color="text.secondary"><TaskCounts job={job} /></Typography>
           </>
         ) : (
@@ -149,7 +149,7 @@ function TaskDetails({ job, library }: { job: Job; library?: Library }) {
       {status === 'pending' && <Typography variant="body2" color="text.secondary" sx={{ mt: 2 }}>Waiting to start.</Typography>}
       {status === 'interrupted' && <Typography variant="body2" color="text.secondary" sx={{ mt: 2 }}>{job.ForceProbe ? 'The refresh stopped before it finished. Use Refresh media details in Libraries to start again when ready.' : 'The scan stopped before it finished. Start another scan from Libraries when ready.'}</Typography>}
       {job.ForceProbe && status === 'completed' && <Typography variant="body2" color="text.secondary" sx={{ mt: 2 }}>Refresh complete. Some formats do not support playback indexes.</Typography>}
-      {failure && <Alert severity={status === 'failed' ? 'error' : 'warning'} role="note" sx={{ mt: 2, '& .MuiAlert-message': { minWidth: 0, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }}>{failure}</Alert>}
+      {failure && <Alert severity={status === 'failed' ? 'error' : 'warning'} role="note" sx={{ mt: 2 }}>{failure}</Alert>}
     </Box>
   );
 }
@@ -312,7 +312,7 @@ export function ScanHistoryPanel({ onLibraries, onStatusChange }: { onLibraries:
     <Box>
       {error != null && <Stack sx={{ mb: 3, gap: 1 }}><ErrorNotice error={error} retry={refresh} /><Typography variant="body2" color="text.secondary">Automatic updates stopped. Refresh to load the latest tasks.</Typography></Stack>}
       {libraryError != null && (
-        <Alert severity="warning" sx={{ mb: 3, '& .MuiAlert-message': { minWidth: 0, overflowWrap: 'anywhere' } }} action={<Button color="inherit" size="small" disabled={libraryLoading} onClick={() => setLibraryRevision((value) => value + 1)}>Retry names</Button>}>
+        <Alert severity="warning" sx={{ mb: 3 }} action={<Button color="inherit" size="small" disabled={libraryLoading} onClick={() => setLibraryRevision((value) => value + 1)}>Retry names</Button>}>
           Library names could not be refreshed. Missing names use library IDs.
           <Typography variant="body2" sx={{ mt: 0.5 }}>{errorText(libraryError)}</Typography>
         </Alert>

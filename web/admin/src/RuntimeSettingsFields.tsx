@@ -368,7 +368,7 @@ export function RuntimeSettingsFields({ settings, draft, disabled, stale, errors
       {(['SoftwareToneMapping', 'VulkanToneMapping'] as const).map((field) => {
         const label = field === 'SoftwareToneMapping' ? 'Software tone mapping' : 'Vulkan tone mapping';
         const value = draft[field].override ? draft[field].value : settings.Defaults[field];
-        return <Box key={field} component="section" aria-label={label} sx={{ pb: 1.5, '& + section': { pt: 2, borderTop: '1px solid var(--line)' } }}>
+        return <Box key={field} component="section" aria-label={label} sx={{ pb: 1.5 }}>
           <Stack direction="row" sx={{ alignItems: 'center', flexWrap: 'wrap', gap: 1, mb: 1.25 }}><Typography variant="body2" sx={{ fontWeight: 600 }}>{label}</Typography><SettingsSource source={settings.Sources[field]} /><Typography variant="caption" color="text.secondary">{stale ? 'Last confirmed' : 'Current'}: {settings.Effective[field] ? 'Enabled' : 'Disabled'}</Typography></Stack>
           <Stack direction="row" sx={{ alignItems: 'center', flexWrap: 'wrap', gap: 1.5 }}>
             <OverrideMode name={label} override={draft[field].override} disabled={disabled} onChange={(override) => onChange({ ...draft, [field]: { ...draft[field], override } })} />

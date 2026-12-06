@@ -18,7 +18,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/moooyo/goby/internal/introdetect"
 	"github.com/moooyo/goby/internal/introskipper"
 	"github.com/moooyo/goby/internal/media"
 )
@@ -73,13 +72,13 @@ func ValidateAnalysisExecutionProfile(value AnalysisExecutionProfile) error {
 		if value.DetectorVersion == introskipper.CreditsVersion {
 			// Credits combine the main visual tools and the independently pinned
 			// Chromaprint-capable FFmpeg. Their identities need not be equal.
-			if !analysisSHA(value.FingerprintSHA256) || !analysisSHA(value.FFprobeSHA256) || !analysisOpaque(value.IntroProfile, 512) || value.DetectorOptions != (introdetect.Options{}) || introskipper.ValidateOptions(value.IntroSkipperOptions) != nil || value.VisualIntervalTicks != 0 || value.PreviewProfile != "" || len(value.PreviewWidths) != 0 {
+			if !analysisSHA(value.FingerprintSHA256) || !analysisSHA(value.FFprobeSHA256) || !analysisOpaque(value.IntroProfile, 512) || introskipper.ValidateOptions(value.IntroSkipperOptions) != nil || value.PreviewProfile != "" || len(value.PreviewWidths) != 0 {
 				return ErrInvalidInput
 			}
-		} else if value.FingerprintSHA256 != value.FFmpegSHA256 || value.FFprobeSHA256 != "" || !analysisOpaque(value.IntroProfile, 512) || value.DetectorVersion != introskipper.Version || value.DetectorOptions != (introdetect.Options{}) || introskipper.ValidateOptions(value.IntroSkipperOptions) != nil || value.VisualIntervalTicks != 0 || value.PreviewProfile != "" || len(value.PreviewWidths) != 0 {
+		} else if value.FingerprintSHA256 != value.FFmpegSHA256 || value.FFprobeSHA256 != "" || !analysisOpaque(value.IntroProfile, 512) || value.DetectorVersion != introskipper.Version || introskipper.ValidateOptions(value.IntroSkipperOptions) != nil || value.PreviewProfile != "" || len(value.PreviewWidths) != 0 {
 			return ErrInvalidInput
 		}
-	} else if !analysisSHA(value.FFprobeSHA256) || value.FingerprintSHA256 != "" || value.DetectorVersion != "" || value.DetectorOptions != (introdetect.Options{}) || value.IntroSkipperOptions != (introskipper.Options{}) || value.VisualIntervalTicks != 0 || value.PreviewProfile != media.PreviewAnalysisProfile || !reflect.DeepEqual(value.PreviewWidths, []int{240, 320, 400}) {
+	} else if !analysisSHA(value.FFprobeSHA256) || value.FingerprintSHA256 != "" || value.DetectorVersion != "" || value.IntroSkipperOptions != (introskipper.Options{}) || value.PreviewProfile != media.PreviewAnalysisProfile || !reflect.DeepEqual(value.PreviewWidths, []int{240, 320, 400}) {
 		return ErrInvalidInput
 	}
 	return nil
@@ -236,65 +235,11 @@ func analysisAdmissionFingerprintFromRaw(profileRaw, executionRaw json.RawMessag
 	return hex.EncodeToString(digest[:])
 }
 
-// ValidateStoredAnalysisAdmission validates preserved historical profiles without
-// consulting current tool paths or requiring an old worker to remain authorized.
+// ValidateStoredAnalysisAdmission validates stored v6 analysis profiles without
+// consulting current tool paths.
 func ValidateStoredAnalysisAdmission(profileRaw, executionRaw []byte, revision, epoch int64, fingerprint string) error {
-	var wire struct{ Version int }
-	if len(profileRaw) > 32768 || len(executionRaw) > 32768 || json.Unmarshal(executionRaw, &wire) != nil {
-		return ErrInvalidInput
-	}
-	if wire.Version == AnalysisExecutionProfileVersion {
-		_, _, err := decodeCurrentAnalysisAdmission(profileRaw, executionRaw, revision, epoch, fingerprint)
-		return err
-	}
-	if revision < 1 || epoch < 1 || !analysisSHA(fingerprint) {
-		return ErrInvalidInput
-	}
-	if wire.Version == analysisStoredExecutionVersionV1 {
-		var profile analysisStoredProfileV1
-		var execution analysisStoredExecutionV1
-		if analysisStrictJSON(profileRaw, &profile) != nil || analysisStrictJSON(executionRaw, &execution) != nil ||
-			validateAnalysisProfileV1(profile) != nil || validateAnalysisExecutionProfileV1(execution) != nil ||
-			analysisAdmissionFingerprintV1(profile, execution, revision, epoch) != fingerprint {
-			return ErrInvalidInput
-		}
-		return nil
-	}
-	if wire.Version == analysisStoredExecutionVersionV2 || wire.Version == analysisStoredExecutionVersionV3 {
-		detectorVersion := analysisStoredDetectorVersionV2
-		if wire.Version == analysisStoredExecutionVersionV3 {
-			detectorVersion = analysisStoredDetectorVersionV3
-		}
-		var profile analysisStoredProfileV2
-		var execution analysisStoredExecutionV2
-		if analysisStrictJSON(profileRaw, &profile) != nil || analysisStrictJSON(executionRaw, &execution) != nil ||
-			validateAnalysisProfileV2(profile) != nil || validateAnalysisExecutionProfileV2OrV3(execution, wire.Version, detectorVersion) != nil ||
-			analysisAdmissionFingerprintV2OrV3(wire.Version, profile, execution, revision, epoch) != fingerprint {
-			return ErrInvalidInput
-		}
-		return nil
-	}
-	if wire.Version == analysisStoredExecutionVersionV4 {
-		var profile analysisStoredProfileV4
-		var execution analysisStoredExecutionV4
-		if analysisStrictJSON(profileRaw, &profile) != nil || analysisStrictJSON(executionRaw, &execution) != nil ||
-			validateAnalysisProfileV4(profile) != nil || validateAnalysisExecutionProfileV4(execution) != nil ||
-			analysisAdmissionFingerprintV4(profile, execution, revision, epoch) != fingerprint {
-			return ErrInvalidInput
-		}
-		return nil
-	}
-	if wire.Version == analysisStoredExecutionVersionV5 {
-		var profile analysisStoredProfileV5
-		var execution analysisStoredExecutionV5
-		if analysisStrictJSON(profileRaw, &profile) != nil || analysisStrictJSON(executionRaw, &execution) != nil ||
-			validateAnalysisProfileV5(profile) != nil || validateAnalysisExecutionProfileV5(execution) != nil ||
-			analysisAdmissionFingerprintV5(profile, execution, revision, epoch) != fingerprint {
-			return ErrInvalidInput
-		}
-		return nil
-	}
-	return ErrInvalidInput
+	_, _, err := decodeCurrentAnalysisAdmission(profileRaw, executionRaw, revision, epoch, fingerprint)
+	return err
 }
 
 // decodeCurrentAnalysisAdmission returns the validated worker profiles from one

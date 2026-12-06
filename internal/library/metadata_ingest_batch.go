@@ -453,20 +453,20 @@ func (s *Store) importLocalMetadataNFOBatch(ctx context.Context, grant *internal
 
 	checkedSeasons := make(map[seasonBindingKey]bool)
 	type nfoFastWork struct {
-		idx               int
-		changed           bool
-		fastEligible      bool
-		localJSON         []byte
-		parentNumber      *int
-		effectiveIndex    int
-		effectiveParent   int
+		idx                int
+		changed            bool
+		fastEligible       bool
+		localJSON          []byte
+		parentNumber       *int
+		effectiveIndex     int
+		effectiveParent    int
 		needsGeneratedSort bool
-		automatic         []byte
-		effective         MetadataValues
-		projection        []byte
-		syncEntities      bool
-		needsRecovery     bool
-		recoveryData      []byte
+		automatic          []byte
+		effective          MetadataValues
+		projection         []byte
+		syncEntities       bool
+		needsRecovery      bool
+		recoveryData       []byte
 	}
 	works := make([]nfoFastWork, 0, len(lockOrder))
 	autoBatch := &pgx.Batch{}

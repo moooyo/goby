@@ -7,7 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/moooyo/goby/internal/introdetect"
+	"github.com/moooyo/goby/internal/introskipper"
+	"github.com/moooyo/goby/internal/media"
 )
 
 func loadAnalysisFeatureCache(tx OwnedTx, source AnalysisSource, profileFingerprint string) (AnalysisFeatures, bool, error) {
@@ -16,15 +17,18 @@ func loadAnalysisFeatureCache(tx OwnedTx, source AnalysisSource, profileFingerpr
 }
 
 func analysisCacheTestFeatures() AnalysisFeatures {
-	return AnalysisFeatures{ContentSHA256: strings.Repeat("a1", 32), AlgorithmProfile: "analysis-cache-test-v1",
-		Audio:  []introdetect.AudioSample{{StartTicks: 0, EndTicks: introdetect.TicksPerSecond, Fingerprint: 0xa55aa55a}},
-		Visual: []introdetect.VisualSample{{Ticks: 0, Hash: 0x12345678, Contrast: 400}}}
+	return AnalysisFeatures{
+		ContentSHA256:         strings.Repeat("a1", 32),
+		AlgorithmProfile:      "analysis-cache-test-v1",
+		RawFingerprint:        []uint32{0xa55aa55a, 0x12345678, 0xdeadbeef, 0x01020304},
+		FingerprintEndSeconds: 120,
+	}
 }
 
 func TestAnalysisFeatureCachePreservesRawSequenceAndExtractionHorizon(t *testing.T) {
 	ctx, pool, store, root, _ := libraryIntegrationStore(t, &libraryFixtureProber{})
 	collection := libraryIntegrationCreate(t, ctx, store, "Raw analysis cache", "mixed", root)
-	source := AnalysisSource{ItemID: "analysis-raw-cache-item", SourceRevision: strings.Repeat("b2", 32), DurationTicks: 120 * introdetect.TicksPerSecond}
+	source := AnalysisSource{ItemID: "analysis-raw-cache-item", SourceRevision: strings.Repeat("b2", 32), DurationTicks: 120 * media.TicksPerSecond}
 	if _, err := pool.Exec(ctx, `INSERT INTO items(id,library_id,name,sort_name,type) VALUES($1,$2,'Raw cache source','raw cache source','Video')`, source.ItemID, collection.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +71,7 @@ func TestAnalysisFeatureCachePreservesRawSequenceAndExtractionHorizon(t *testing
 func TestAnalysisFeatureCacheBindsSourceProfileAndImmutableContent(t *testing.T) {
 	ctx, pool, store, root, _ := libraryIntegrationStore(t, &libraryFixtureProber{})
 	collection := libraryIntegrationCreate(t, ctx, store, "Analysis cache", "mixed", root)
-	source := AnalysisSource{ItemID: "analysis-cache-item", SourceRevision: strings.Repeat("b2", 32), DurationTicks: 120 * introdetect.TicksPerSecond}
+	source := AnalysisSource{ItemID: "analysis-cache-item", SourceRevision: strings.Repeat("b2", 32), DurationTicks: 120 * media.TicksPerSecond}
 	if _, err := pool.Exec(ctx, `INSERT INTO items(id,library_id,name,sort_name,type) VALUES($1,$2,'Cache source','cache source','Video')`, source.ItemID, collection.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -166,18 +170,18 @@ func TestAnalysisFeatureCacheEvictsLeastRecentlyUsedBytesAndBoundsRows(t *testin
 	profile, fingerprint := DefaultAnalysisProfile(), strings.Repeat("c3", 32)
 	profile.FeatureCacheMaxBytes = 1 << 20
 	value := analysisCacheTestFeatures()
-	value.Audio = make([]introdetect.AudioSample, analysisFeaturesMaxAudio)
-	for index := range value.Audio {
-		start := int64(index) * (introdetect.TicksPerSecond / 100)
-		value.Audio[index] = introdetect.AudioSample{StartTicks: start, EndTicks: start + introdetect.TicksPerSecond/100, Fingerprint: uint32(index)}
+	// Each max-sized GAFB v4 entry is 20,094 bytes, so 52 fit in 1 MiB and the 53rd evicts LRU.
+	value.RawFingerprint = make([]uint32, introskipper.MaxFingerprintPoints)
+	for index := range value.RawFingerprint {
+		value.RawFingerprint[index] = uint32(index + 1)
 	}
-	sources := make([]AnalysisSource, 7)
+	sources := make([]AnalysisSource, 53)
 	for index := range sources {
-		sources[index] = AnalysisSource{ItemID: fmt.Sprintf("analysis-cache-lru-%d", index), SourceRevision: strings.Repeat("b2", 32), DurationTicks: 120 * introdetect.TicksPerSecond}
+		sources[index] = AnalysisSource{ItemID: fmt.Sprintf("analysis-cache-lru-%d", index), SourceRevision: strings.Repeat("b2", 32), DurationTicks: 120 * media.TicksPerSecond}
 		if _, err := pool.Exec(ctx, `INSERT INTO items(id,library_id,name,sort_name,type) VALUES($1,$2,$1,$1,'Video')`, sources[index].ItemID, collection.ID); err != nil {
 			t.Fatal(err)
 		}
-		if index == 6 {
+		if index == 52 {
 			if err := store.WithOwnedTx(ctx, func(tx OwnedTx) error {
 				_, found, err := loadAnalysisFeatureCache(tx, sources[0], fingerprint)
 				if err == nil && !found {
@@ -199,10 +203,10 @@ func TestAnalysisFeatureCacheEvictsLeastRecentlyUsedBytesAndBoundsRows(t *testin
 	var oldest, touched bool
 	if err := pool.QueryRow(ctx, `SELECT count(*),COALESCE(sum(bytes),0),
 		bool_or(item_id='analysis-cache-lru-1'),bool_or(item_id='analysis-cache-lru-0') FROM analysis_feature_cache`).
-		Scan(&count, &size, &oldest, &touched); err != nil || count != 6 || size > profile.FeatureCacheMaxBytes || oldest || !touched {
+		Scan(&count, &size, &oldest, &touched); err != nil || count != 52 || size > profile.FeatureCacheMaxBytes || oldest || !touched {
 		t.Fatalf("LRU byte budget evicted the wrong source: count%d bytes%d oldest%v touched%v: %v", count, size, oldest, touched, err)
 	}
-	minimal := AnalysisFeatures{ContentSHA256: strings.Repeat("a1", 32), AlgorithmProfile: "p"}
+	minimal := AnalysisFeatures{ContentSHA256: strings.Repeat("a1", 32), AlgorithmProfile: "p", RawFingerprint: []uint32{1}, FingerprintEndSeconds: 1}
 	payload, err := EncodeAnalysisFeatures(minimal, sources[0].DurationTicks)
 	if err != nil {
 		t.Fatal(err)

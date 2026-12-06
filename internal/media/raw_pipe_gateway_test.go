@@ -13,8 +13,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/moooyo/goby/internal/commanddomain"
 )
 
 const rawPipeGatewayHelperSelector = "goby-media-raw-pipe-v1"
@@ -200,20 +198,4 @@ func TestRawPipeGatewayPacketProbeKeepsTrailingDiagnosticsAndBudgetFailures(t *t
 			}
 		})
 	}
-}
-
-func TestRawPipeGatewayRequiredMissingScopeRejectsBeforeParserOrSpawn(t *testing.T) {
-	before := rawPipeGatewayCapacityBefore(t)
-	ctx, cancel := context.WithTimeout(commanddomain.WithCommandScope(context.Background(), nil), 5*time.Second)
-	defer cancel()
-	file := rawPipeGatewayInput(t)
-	index, err := runVideoSeekFrameHash(ctx, "/must-never-spawn", file, nil, videoSeekHashTestBase(), MaxVideoSeekEntries, 1<<20)
-	if !errors.Is(err, commanddomain.ErrUnavailable) || len(index.Entries) != 0 {
-		t.Fatalf("video native missing-owner boundary changed: %v", err)
-	}
-	packets, err := probeMediaEditPackets(ctx, "/must-never-spawn", file, map[int]*big.Rat{0: big.NewRat(1, 1000)})
-	if !errors.Is(err, commanddomain.ErrUnavailable) || packets != nil {
-		t.Fatalf("packet native missing-owner boundary changed: %v", err)
-	}
-	rawPipeGatewayAssertCapacityReturned(t, before)
 }

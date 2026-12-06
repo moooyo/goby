@@ -33,7 +33,7 @@ export function AnalysisConfigurationFields({ draft, errors, mutationError, disa
         <Typography variant="body2" color="text.secondary" sx={{ mt: 0.75 }}>Uses Intro Skipper audio matching. The default values follow upstream. Library settings control which TV libraries are analyzed.</Typography></Box>
       <Box sx={fieldGrid}>{introFields(false)}</Box>
       <Accordion expanded={advancedOpen || advancedErrors} onChange={(_, expanded) => setAdvancedOpen(expanded)} disableGutters elevation={0}
-        sx={{ bgcolor: 'transparent', border: 1, borderColor: 'divider', borderRadius: '12px', '&::before': { display: 'none' } }}>
+        sx={{ bgcolor: 'transparent', border: 1, borderColor: 'divider', borderRadius: '12px' }}>
         <AccordionSummary expandIcon={<ExpandMoreRounded />} id="analysis-intro-advanced-heading" aria-controls="analysis-intro-advanced-content">
           <Typography variant="body2" sx={{ fontWeight: 600 }}>Advanced audio matching{advancedErrors ? ' · Check values' : ''}</Typography>
         </AccordionSummary>

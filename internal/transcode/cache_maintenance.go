@@ -6,11 +6,11 @@ import (
 )
 
 const (
-	cacheMaintenanceGlobalBudget     = 8192
-	cacheMaintenanceJobBudget        = 512
-	cacheMaintenanceMaxFacts         = 1 << 18
-	cacheMaintenanceAuditLimit       = 5 * time.Minute
-	completedCacheAuditInterval      = 30 * time.Second
+	cacheMaintenanceGlobalBudget = 8192
+	cacheMaintenanceJobBudget    = 512
+	cacheMaintenanceMaxFacts     = 1 << 18
+	cacheMaintenanceAuditLimit   = 5 * time.Minute
+	completedCacheAuditInterval  = 30 * time.Second
 )
 
 var errCacheCreationUnaccounted = errors.New("created cache directory could not be rolled back")

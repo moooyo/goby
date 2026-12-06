@@ -153,16 +153,16 @@ type libraryRoot struct {
 }
 
 type storeOptions struct {
-	scanEvidence         *ScanEvidenceOptions
-	playbackControlPool  *pgxpool.Pool
-	basicVideoScanProbe  Prober
-	basicAudioScanProbe  Prober
-	deferLocalMetadata   bool
-	enrichOnlineMetadata bool
-	deferVideoSeek       bool
-	deferAudioTiming     bool
-	seekIndexYield       bool
-	dolbyVisionVerifier  dolbyVisionVerifier
+	scanEvidence              *ScanEvidenceOptions
+	playbackControlPool       *pgxpool.Pool
+	basicVideoScanProbe       Prober
+	basicAudioScanProbe       Prober
+	deferLocalMetadata        bool
+	enrichOnlineMetadata      bool
+	deferVideoSeek            bool
+	deferAudioTiming          bool
+	seekIndexYield            bool
+	dolbyVisionVerifier       dolbyVisionVerifier
 	nfoRecoveryPaths          []string
 	metadataDir               string
 	localWatcher              *LocalDirectoryWatcherOptions
@@ -187,40 +187,40 @@ type scanTask struct {
 // Store runs exactly two scan workers. Administrators must be authorized by the
 // caller before using management methods; item methods enforce user policies.
 type Store struct {
-	pool                 *pgxpool.Pool
-	playbackControlPool  *pgxpool.Pool
-	ownership            *scanOwnership
-	scanEvidence         *scanEvidenceManager
-	prober               Prober
-	basicVideoScanProbe  Prober
-	basicAudioScanProbe  Prober
-	deferLocalMetadata   bool
-	enrichOnlineMetadata bool
-	deferVideoSeek       bool
-	deferAudioTiming     bool
-	seekIndexYield       *seekIndexYieldPolicy
-	dolbyVisionVerifier  dolbyVisionVerifier
-	nfoRecoveryRoots     map[string]struct{}
-	metadataStore        *metadataStore
-	localWatcher         *localDirectoryWatcher
+	pool                   *pgxpool.Pool
+	playbackControlPool    *pgxpool.Pool
+	ownership              *scanOwnership
+	scanEvidence           *scanEvidenceManager
+	prober                 Prober
+	basicVideoScanProbe    Prober
+	basicAudioScanProbe    Prober
+	deferLocalMetadata     bool
+	enrichOnlineMetadata   bool
+	deferVideoSeek         bool
+	deferAudioTiming       bool
+	seekIndexYield         *seekIndexYieldPolicy
+	dolbyVisionVerifier    dolbyVisionVerifier
+	nfoRecoveryRoots       map[string]struct{}
+	metadataStore          *metadataStore
+	localWatcher           *localDirectoryWatcher
 	imageInspection        artwork.InspectionCache
 	onlineIngestNegative   onlineIngestNegativeCache
 	backgroundPreviewCache *backgroundPreviewMetadataCache
-	roots                []approvedRoot
-	configuredRoots      []configuredStorageRoot
-	ctx                  context.Context
-	cancel               context.CancelFunc
-	mu                   sync.Mutex
-	closed               bool
-	closing              atomic.Bool
-	closeOnce            sync.Once
-	shutdownErr          error
-	active               map[string]*scanTask
-	queue                chan *scanTask
-	scanUpdates          chan struct{}
-	workers              sync.WaitGroup
-	fileDeletions        sync.WaitGroup
-	done                 chan struct{}
+	roots                  []approvedRoot
+	configuredRoots        []configuredStorageRoot
+	ctx                    context.Context
+	cancel                 context.CancelFunc
+	mu                     sync.Mutex
+	closed                 bool
+	closing                atomic.Bool
+	closeOnce              sync.Once
+	shutdownErr            error
+	active                 map[string]*scanTask
+	queue                  chan *scanTask
+	scanUpdates            chan struct{}
+	workers                sync.WaitGroup
+	fileDeletions          sync.WaitGroup
+	done                   chan struct{}
 
 	// Zero preserves the physical connection's default mode. These owner/pool read
 	// choices are fixed at construction and never cache source or presence data.
