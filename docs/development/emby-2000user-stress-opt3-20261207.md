@@ -50,3 +50,23 @@ Goby now beats stock Emby `4.10.3.0` on total CPU across **every tested concurre
 | **C2: 80-user overlap seek (77.8/s)** | `0.549 cores` (`706 ms/100sk`) | **`0.453 cores` (`582 ms/100sk`)**, 0 err | `1.762 s` (**-52.7%**) / `3.2 MiB` (**-78.8%**) | **`9.05 ms`** | Not run | **-28.7% below Emby 64-user** |
 
 Eliminating `FOR SHARE` row locks on Direct Play Range GETs and synchronous WAL commits on periodic `TimeUpdate` flushes cut PostgreSQL seek WAL writes by **64%–79%**, cut PostgreSQL seek CPU by **49%–72%**, and lowered 80-user seek p95 TTFB from `22.03 ms` down to **`9.05 ms`**.
+
+---
+
+## 3. Addendum (`eee8c0b2` / `73264d88`): Simultaneous cold-start startup TTFB p95
+
+In `ebba2ecd`, when 16–96 users started streaming at the exact same millisecond after `>14 s` idle, `readDirectOriginalMediaByTokenSQL` fell back to `requireEmby` + synchronous `TouchClientSessionFromAddress` + `GetPlaybackSession (FOR SHARE)`, causing a `76.6–317.3 ms` startup TTFB p95 spike.
+
+Commit `eee8c0b2` keeps stale-`last_seen_at` Direct Play requests on the single lock-free query fast path and dispatches due Emby session activity touches asynchronously via a bounded (max 4 concurrent), per-session deduplicated queue (`originalStreamRuntime.enqueueSessionTouch`) drained cleanly on shutdown.
+
+Measured with all 96 sessions forced to `last_seen_at = now() - 2 minutes` before every tier and released simultaneously through a barrier (`startGate`, 100% local `ext4`, zero NAS access, zero observer tax):
+
+| Simultaneous Cold-Start Streams | `ebba2ecd` Startup TTFB p95 | **`eee8c0b2` Startup TTFB p95 (p50 / p99)** | Improvement | Emby `4.10.3.0` |
+| :--- | :--- | :--- | :--- | :--- |
+| **16 streams (16/16 OK)** | `198.93 ms` | **`49.79 ms`** (`42.06 / 51.85 ms`) | **-75.0% (4.0× faster)** | `4.63 ms` |
+| **32 streams (32/32 OK)** | `76.60 ms` | **`37.27 ms`** (`23.45 / 40.46 ms`) | **-51.3% (2.1× faster)** | `19.65 ms` |
+| **56 streams (56/56 OK)** | `232.84 ms` | **`51.87 ms`** (`36.37 / 59.65 ms`) | **-77.7% (4.5× faster)** | `20.48 ms` |
+| **64 streams (64/64 OK)** | `198.74 ms` | **`35.01 ms`** (`22.62 / 39.78 ms`) | **-82.4% (5.7× faster)** | `30.62 ms` |
+| **80 streams (80/80 OK)** | `317.28 ms` | **`57.46 ms`** (`30.62 / 65.61 ms`) | **-81.9% (5.5× faster)** | `45.83 ms` |
+| **96 streams (96/96 OK)** | `143.49 ms` | **`57.43 ms`** (`27.78 / 60.88 ms`) | **-60.0% (2.5× faster)** | Not run |
+
