@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -21,44 +22,71 @@ type readyProbeWork struct {
 	result scanProbeResult
 }
 
+type preparedInlineSubtitle struct {
+	entry *scannedSubtitle
+	path  string // OS-native path relative to library root (state.opened)
+}
+
 type preparedBatchMedia struct {
-	ready                readyProbeWork
-	pubIO                *PrimaryRootIO
-	id                   string
-	path                 string
-	relative             string
-	fullPath             string
-	itemType             string
-	parentID             string
-	name                 string
-	sortName             string
-	overview             string
-	indexNumber          int
-	parentIndex          int
-	mediaJSON            []byte
-	local                localMetadata
-	deferred             scanMetadataImport
-	nfoProof             *scannedNFOProof
-	seek                 bool
-	audioTiming          bool
-	dolbyVision          []int
-	hasMusicSource       bool
-	deferEmbeddedArtwork bool
-	inlineAbsentEmbedded bool
-	knownNoDiskSubtitles bool
-	knownNoDiskImages    bool
+	ready                    readyProbeWork
+	pubIO                    *PrimaryRootIO
+	id                       string
+	path                     string
+	relative                 string
+	fullPath                 string
+	itemType                 string
+	parentID                 string
+	name                     string
+	sortName                 string
+	overview                 string
+	indexNumber              int
+	parentIndex              int
+	mediaJSON                []byte
+	local                    localMetadata
+	deferred                 scanMetadataImport
+	nfoProof                 *scannedNFOProof
+	seek                     bool
+	audioTiming              bool
+	dolbyVision              []int
+	hasMusicSource           bool
+	deferEmbeddedArtwork     bool
+	inlineAbsentEmbedded     bool
+	knownNoDiskSubtitles     bool
+	knownNoDiskImages        bool
+	inlineSubtitleDir        string
+	inlineSubtitleDirInfo    os.FileInfo
+	inlineSubtitles          []preparedInlineSubtitle
+	inlineSubtitlesPublished bool
+}
+
+func (item *preparedBatchMedia) closeInlineSubtitles() error {
+	if len(item.inlineSubtitles) == 0 {
+		return nil
+	}
+	var closeErr error
+	for _, sub := range item.inlineSubtitles {
+		if sub.entry != nil && sub.entry.file != nil {
+			if err := sub.entry.file.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
+				closeErr = errors.Join(closeErr, err)
+			}
+			sub.entry.file = nil
+		}
+	}
+	item.inlineSubtitles = nil
+	return closeErr
 }
 
 func (item *preparedBatchMedia) closePubIO() error {
+	subErr := item.closeInlineSubtitles()
 	if item.pubIO == nil {
-		return nil
+		return subErr
 	}
 	err := closeScanPublicationIO(item.pubIO)
 	item.pubIO = nil
 	if item.ready.work != nil && item.ready.work.input != nil && item.ready.work.input.primary != nil {
 		item.ready.work.input.primary.publicationIO = nil
 	}
-	return err
+	return errors.Join(subErr, err)
 }
 
 // acceptWorkBatch publishes one or more completed probes from the bounded window.
@@ -291,6 +319,20 @@ func (state *scanState) prepareBatchMediaItem(entry readyProbeWork) (*preparedBa
 	var currentInfo os.FileInfo
 	var pathErr error
 	var provedAbsentNFO, knownNoDiskSubtitles, knownNoDiskImages bool
+	var inlineSubDir string
+	var inlineSubDirInfo os.FileInfo
+	var inlineSubs []preparedInlineSubtitle
+	closeInlineSubs := func() {
+		for _, sub := range inlineSubs {
+			if sub.entry != nil && sub.entry.file != nil {
+				_ = sub.entry.file.Close()
+				sub.entry.file = nil
+			}
+		}
+		inlineSubs = nil
+		inlineSubDir = ""
+		inlineSubDirInfo = nil
+	}
 	if err := input.primary.runPublicationMetadata(pubIO, func(ctx context.Context) error {
 		var err error
 		switch {
@@ -314,6 +356,45 @@ func (state *scanState) prepareBatchMediaItem(entry readyProbeWork) (*preparedBa
 				}
 				if state.cacheWalkSubtitlesAbsent(directoryPath, dirStat, path) {
 					knownNoDiskSubtitles = true
+				} else if probe != nil && validMediaSourceRelativePath(path) &&
+					dirLease != nil && dirLease.walkSubtitles != nil &&
+					sameSubtitleDirectoryInfo(dirLease.walkSubtitles.info, dirStat) {
+					subCandidates, overflow := dirLease.walkSubtitles.candidates(path)
+					if !overflow && len(subCandidates) > 0 && len(subCandidates) <= maxActiveSubtitles {
+						if subRoot, openErr := openRegisteredRoot(state.opened, directoryPath); openErr == nil {
+							inspected := make([]preparedInlineSubtitle, 0, len(subCandidates))
+							allOK := true
+							for _, cand := range subCandidates {
+								subEntry, subErr := inspectLocalSubtitle(ctx, subRoot, cand)
+								if subErr != nil {
+									allOK = false
+									break
+								}
+								subRel := filepath.Join(directoryPath, cand.filename)
+								subEntry.source.relativePath = filepath.ToSlash(subRel)
+								subEntry.source.rootID = state.root.id
+								inspected = append(inspected, preparedInlineSubtitle{
+									entry: subEntry,
+									path:  subRel,
+								})
+							}
+							_ = subRoot.Close()
+							if allOK && len(inspected) == len(subCandidates) {
+								sort.Slice(inspected, func(i, j int) bool {
+									return inspected[i].entry.source.relativePath < inspected[j].entry.source.relativePath
+								})
+								inlineSubs = inspected
+								inlineSubDir = directoryPath
+								inlineSubDirInfo = dirStat
+							} else {
+								for _, sub := range inspected {
+									if sub.entry != nil && sub.entry.file != nil {
+										_ = sub.entry.file.Close()
+									}
+								}
+							}
+						}
+					}
 				}
 				if EffectiveLibraryOptions(state.library).EnableLocalImages && state.cacheWalkImagesAbsent(directoryPath, dirStat, itemType, path, false) {
 					knownNoDiskImages = true
@@ -323,10 +404,12 @@ func (state *scanState) prepareBatchMediaItem(entry readyProbeWork) (*preparedBa
 		currentInfo, pathErr = state.opened.Lstat(path)
 		return ctx.Err()
 	}); err != nil {
+		closeInlineSubs()
 		cleanupPubIO()
 		return nil, false, nil
 	}
 	if pathErr != nil || !currentInfo.Mode().IsRegular() || !sameMediaSourceFile(info, currentInfo) {
+		closeInlineSubs()
 		cleanupPubIO()
 		return nil, false, nil
 	}
@@ -336,6 +419,7 @@ func (state *scanState) prepareBatchMediaItem(entry readyProbeWork) (*preparedBa
 	local, rejected := state.applyScannedNFO(nfoObservation, nfoKind, localMetadata{}, nil)
 	if rejected || local.value != nil {
 		// Items with inline or rejected NFO stay on the single-item path.
+		closeInlineSubs()
 		cleanupPubIO()
 		return nil, false, nil
 	}
@@ -348,11 +432,13 @@ func (state *scanState) prepareBatchMediaItem(entry readyProbeWork) (*preparedBa
 	name, sortName, overview := describeFromLocal(name, local)
 	mediaJSON, err := json.Marshal(probe)
 	if err != nil {
+		closeInlineSubs()
 		cleanupPubIO()
 		return nil, false, err
 	}
 	id, err := randomID()
 	if err != nil {
+		closeInlineSubs()
 		cleanupPubIO()
 		return nil, false, err
 	}
@@ -402,9 +488,12 @@ func (state *scanState) prepareBatchMediaItem(entry readyProbeWork) (*preparedBa
 		dolbyVision:          dolbyVision,
 		hasMusicSource:       hasMusicSource,
 		deferEmbeddedArtwork: deferEmbeddedArtwork,
-		inlineAbsentEmbedded: inlineAbsentEmbedded,
-		knownNoDiskSubtitles: knownNoDiskSubtitles,
-		knownNoDiskImages:    knownNoDiskImages,
+		inlineAbsentEmbedded:  inlineAbsentEmbedded,
+		knownNoDiskSubtitles:  knownNoDiskSubtitles,
+		knownNoDiskImages:     knownNoDiskImages,
+		inlineSubtitleDir:     inlineSubDir,
+		inlineSubtitleDirInfo: inlineSubDirInfo,
+		inlineSubtitles:       inlineSubs,
 	}, true, nil
 }
 
@@ -499,21 +588,33 @@ func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (com
 	allPipelineable := true
 	for _, item := range items {
 		if (item.itemType == "Audio" && item.hasMusicSource) || item.inlineAbsentEmbedded ||
-			item.deferred.nfoRecovery != nil || item.deferred.nfoCheck != scanNFOUnchanged ||
+			item.deferred.nfoRecovery != nil ||
+			(item.deferred.nfoCheck != scanNFOUnchanged && item.deferred.nfoCheck != scanNFOPending) ||
 			item.deferred.recheckOnly || !item.deferred.pending() ||
 			item.audioTiming || len(item.dolbyVision) != 0 {
 			allPipelineable = false
 			break
 		}
 	}
+	owned, _ := tx.(*ownedTx)
+	if owned != nil {
+		owned.deferNotificationJournal = true
+		defer func() { owned.deferNotificationJournal = false }()
+	}
+	var emptySortRemoveWords bool
+	if err := tx.QueryRow(state.task.ctx, `SELECT cardinality(sort_remove_words) = 0 FROM managed_settings WHERE id = 1`).Scan(&emptySortRemoveWords); err != nil {
+		return false, false, err
+	}
+	const insertInlineSubtitleSQL = `INSERT INTO item_subtitles
+		(item_id, root_id, stream_index, active, relative_path, file_identity, source_hash,
+		 file_size, modified_at, change_time_ns, codec, language, title,
+		 is_default, is_forced, is_hearing_impaired, mime_type)
+		VALUES ($1,$2,$3,true,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`
 	if allPipelineable {
-		var emptySortRemoveWords bool
-		if err := tx.QueryRow(state.task.ctx, `SELECT cardinality(sort_remove_words) = 0 FROM managed_settings WHERE id = 1`).Scan(&emptySortRemoveWords); err != nil {
-			return false, false, err
-		}
 		batch := &pgx.Batch{}
 		hasSyncSort := make([]bool, len(items))
 		hasSeek := make([]bool, len(items))
+		subCounts := make([]int, len(items))
 		for idx, item := range items {
 			info := item.ready.work.input.info
 			batch.Queue(`INSERT INTO items
@@ -548,9 +649,15 @@ func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (com
 				)
 				SELECT sort_name FROM generated`, item.id, item.name)
 			}
+			nfoFlag := item.deferred.nfo
+			preserveNFO := item.deferred.preserveNFO
+			if item.deferred.nfoCheck == scanNFOPending {
+				nfoFlag = true
+				preserveNFO = false
+			}
 			batch.Queue(queueScanMetadataImportSQL, item.id, state.task.job.ID, item.deferred.directoryIdentity,
 				item.deferred.index, item.deferred.parentIndex, item.deferred.parentDefined,
-				item.deferred.nfo, item.deferred.images, item.deferred.online, item.deferred.preserveNFO)
+				nfoFlag, item.deferred.images, item.deferred.online, preserveNFO)
 			if item.seek {
 				hasSeek[idx] = true
 				batch.Queue(`INSERT INTO video_seek_ingest(item_id,scan_job_id,source_revision,index_version)
@@ -567,6 +674,26 @@ func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (com
 					WHERE video_seek_ingest.indexes IS NULL OR (video_seek_ingest.source_revision,video_seek_ingest.index_version)
 						IS DISTINCT FROM (EXCLUDED.source_revision,EXCLUDED.index_version)`,
 					item.id, state.task.job.ID, media.VideoSeekIndexVersion)
+			}
+			if len(item.inlineSubtitles) > 0 {
+				nextIdx := highestEmbeddedStreamIndex(item.ready.work.input.probe)
+				queuedSubs := 0
+				for _, sub := range item.inlineSubtitles {
+					if nextIdx >= maxSubtitleStreamIndex {
+						break
+					}
+					nextIdx++
+					src := sub.entry.source
+					batch.Queue(insertInlineSubtitleSQL,
+						item.id, src.rootID, nextIdx, src.relativePath, src.identity, src.Tag,
+						src.Size, src.ModifiedAt, src.changeTimeNs, src.Codec, src.Language, src.Title,
+						src.IsDefault, src.IsForced, src.IsHearingImpaired, src.MIMEType)
+					queuedSubs++
+				}
+				subCounts[idx] = queuedSubs
+				if queuedSubs == len(item.inlineSubtitles) {
+					item.inlineSubtitlesPublished = true
+				}
 			}
 			changes = append(changes, CatalogChange{
 				Kind:      CatalogAdded,
@@ -599,9 +726,22 @@ func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (com
 					return false, false, err
 				}
 			}
+			for range subCounts[idx] {
+				if _, err := results.Exec(); err != nil {
+					_ = results.Close()
+					return false, false, err
+				}
+			}
 		}
 		if err := results.Close(); err != nil {
 			return false, false, err
+		}
+		for _, item := range items {
+			if item.deferred.nfoCheck == scanNFOPending {
+				if err := recordMetadataIngestVisibility(state.task.ctx, tx, metadataIngestTarget{id: item.id, parentID: item.parentID, folder: false}, state.library.ID, true); err != nil {
+					return false, false, err
+				}
+			}
 		}
 	} else {
 		for _, item := range items {
@@ -624,7 +764,7 @@ func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (com
 				if err := syncScannedMetadata(state.task.ctx, tx, item.id, scannedMetadataOptions{ForceEntities: true}); err != nil {
 					return false, false, err
 				}
-			} else {
+			} else if !(emptySortRemoveWords && item.sortName == strings.ToLower(item.name)) {
 				if err := syncFreshOrdinaryNoNFOMetadata(state.task.ctx, tx, item.id, item.name); err != nil {
 					return false, false, err
 				}
@@ -653,6 +793,27 @@ func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (com
 			if err := state.queueDolbyVisionVerification(tx, item.id, item.dolbyVision); err != nil {
 				return false, false, err
 			}
+			if len(item.inlineSubtitles) > 0 {
+				nextIdx := highestEmbeddedStreamIndex(item.ready.work.input.probe)
+				insertedSubs := 0
+				for _, sub := range item.inlineSubtitles {
+					if nextIdx >= maxSubtitleStreamIndex {
+						break
+					}
+					nextIdx++
+					src := sub.entry.source
+					if _, err := tx.Exec(state.task.ctx, insertInlineSubtitleSQL,
+						item.id, src.rootID, nextIdx, src.relativePath, src.identity, src.Tag,
+						src.Size, src.ModifiedAt, src.changeTimeNs, src.Codec, src.Language, src.Title,
+						src.IsDefault, src.IsForced, src.IsHearingImpaired, src.MIMEType); err != nil {
+						return false, false, err
+					}
+					insertedSubs++
+				}
+				if insertedSubs == len(item.inlineSubtitles) {
+					item.inlineSubtitlesPublished = true
+				}
+			}
 			changes = append(changes, CatalogChange{
 				Kind:      CatalogAdded,
 				ItemID:    item.id,
@@ -664,6 +825,12 @@ func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (com
 	}
 	if err := recordCatalogChanges(tx, changes...); err != nil {
 		return false, false, err
+	}
+	if owned != nil {
+		owned.deferNotificationJournal = false
+		if err := owned.recordNotificationJournal(); err != nil {
+			return false, false, err
+		}
 	}
 	candidateProgress := state.task.job
 	candidateProgress.Added += len(items)
@@ -741,7 +908,11 @@ func (window *scanProbeWindow) finishCommittedBatch(items []*preparedBatchMedia)
 			state.queueMusicParent(item.parentID)
 		}
 		if !item.knownNoDiskSubtitles {
-			itemErr = state.scanSubtitles(item.id, item.path, input.probe)
+			if item.inlineSubtitlesPublished {
+				itemErr = state.retrySidecarScan(func() error { return state.scanBitmapSubtitlesAttempt(item.id, item.path, input.probe) })
+			} else {
+				itemErr = state.scanSubtitles(item.id, item.path, input.probe)
+			}
 		}
 		if itemErr == nil && !item.deferred.images && !item.knownNoDiskImages {
 			itemErr = state.scanImagesWithKnownAbsence(item.id, item.itemType, item.path, false, true)

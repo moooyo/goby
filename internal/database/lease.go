@@ -89,7 +89,7 @@ func (l *Lease) signal() { l.signalOnce.Do(func() { close(l.done) }) }
 func (l *Lease) watch(ctx context.Context) {
 	defer close(l.watchDone)
 	defer l.signal()
-	ticker := time.NewTicker(time.Second)
+	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
@@ -104,7 +104,7 @@ func (l *Lease) watch(ctx context.Context) {
 			AND pid=pg_backend_pid() AND database=(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database())
 			AND classid=$1::oid AND objid=$2::oid AND objsubid=1
 			AND mode='ExclusiveLock' AND granted
-		)`, uint32(uint64(deploymentLeaseID)>>32), uint32(uint64(deploymentLeaseID)&0xffffffff)).Scan(&held)
+		)`, pgx.QueryExecModeCacheStatement, uint32(uint64(deploymentLeaseID)>>32), uint32(uint64(deploymentLeaseID)&0xffffffff)).Scan(&held)
 		cancel()
 		if err != nil || !held {
 			l.signal()

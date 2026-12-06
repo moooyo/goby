@@ -107,6 +107,7 @@ type Manager struct {
 	lastAnalysisTaskKey     string
 	pendingAnalysisStartups []AnalysisDeferral
 	analysisBudgetRetries   map[string]analysisBudgetRetry
+	idlePasses              int
 }
 
 func NewManager(store *Store, scans ScanExecutor, options ManagerOptions) (*Manager, error) {
@@ -280,26 +281,48 @@ func (m *Manager) loop() {
 	defer timer.Stop()
 	updates := m.scans.ScanUpdates()
 	for {
-		scheduleCtx, stopSchedule := context.WithTimeout(m.ctx, managerCycleTimeout)
-		ownerProbed, scheduleErr := m.schedulePass(scheduleCtx)
-		stopSchedule()
-		m.observeFailure(scheduleErr)
-		// Initialization can fail or consume its own database budget. Admitted
-		// manual runs still receive a separate reconciliation opportunity.
-		ctx, cancel := context.WithTimeout(m.ctx, managerCycleTimeout)
-		_, completedRun, err := m.reconcilePassWithProgress(ctx, false, ownerProbed)
-		cancel()
-		m.observeFailure(err)
-		if err != nil && m.ctx.Err() == nil {
-			m.logRetry(err)
+		fastIdle := false
+		if m.canUseFastIdlePoll() {
+			idleCtx, stopIdle := context.WithTimeout(m.ctx, managerCycleTimeout)
+			handled, idleErr := m.tryFastIdlePass(idleCtx)
+			stopIdle()
+			m.observeFailure(idleErr)
+			if idleErr != nil && m.ctx.Err() == nil {
+				m.logRetry(idleErr)
+			}
+			if handled {
+				fastIdle = true
+				m.idlePasses++
+			}
 		}
-		if completedRun && scheduleErr == nil {
-			// A task run (such as library.scan) just reached a terminal state.
-			// Immediately re-run scheduling so system-event follow-up tasks
-			// dispatch without waiting for ReconcileInterval.
-			m.nextScheduleAttempt = time.Time{}
-			m.scheduleThrottled = false
-			m.Wake()
+		if !fastIdle {
+			scheduleCtx, stopSchedule := context.WithTimeout(m.ctx, managerCycleTimeout)
+			ownerProbed, scheduleErr := m.schedulePass(scheduleCtx)
+			stopSchedule()
+			m.observeFailure(scheduleErr)
+			// Initialization can fail or consume its own database budget. Admitted
+			// manual runs still receive a separate reconciliation opportunity.
+			ctx, cancel := context.WithTimeout(m.ctx, managerCycleTimeout)
+			reconcileIdle, completedRun, err := m.reconcilePassWithProgress(ctx, false, ownerProbed)
+			cancel()
+			m.observeFailure(err)
+			if err != nil && m.ctx.Err() == nil {
+				m.logRetry(err)
+			}
+			if completedRun && scheduleErr == nil {
+				// A task run (such as library.scan) just reached a terminal state.
+				// Immediately re-run scheduling so system-event follow-up tasks
+				// dispatch without waiting for ReconcileInterval.
+				m.nextScheduleAttempt = time.Time{}
+				m.scheduleThrottled = false
+				m.idlePasses = 0
+				m.Wake()
+			} else if scheduleErr == nil && err == nil && reconcileIdle && m.schedulesInitialized &&
+				len(m.pendingAnalysisStartups) == 0 && len(m.executions) == 0 && !m.scheduleThrottled {
+				m.idlePasses++
+			} else {
+				m.idlePasses = 0
+			}
 		}
 		updates = consumeScanHint(updates)
 		if !timer.Stop() {
@@ -313,13 +336,41 @@ func (m *Manager) loop() {
 		case <-m.ctx.Done():
 			return
 		case <-m.wake:
+			m.idlePasses = 0
 		case _, open := <-updates:
+			m.idlePasses = 0
 			if !open {
 				updates = nil
 			}
 		case <-timer.C:
 		}
 	}
+}
+
+func (m *Manager) canUseFastIdlePoll() bool {
+	return m.schedulesInitialized && len(m.pendingAnalysisStartups) == 0 &&
+		len(m.executions) == 0 && !m.scheduleThrottled &&
+		time.Now().After(m.nextScheduleAttempt)
+}
+
+func (m *Manager) tryFastIdlePass(ctx context.Context) (bool, error) {
+	if err := m.checkOwnership(ctx); err != nil {
+		return true, err
+	}
+	backoff := m.analysisAdmissionBackoff()
+	snap, err := m.store.idlePollSnapshot(ctx, backoff.exclusions())
+	if err != nil {
+		return true, err
+	}
+	if snap.hasDue || snap.hasEvent || snap.hasActive {
+		return false, nil
+	}
+	m.nextDue = snap.nextDue
+	m.nextScheduleAttempt = time.Now().Add(minimumScheduleRetry)
+	m.runOffset = 0
+	clear(m.childOffsets)
+	clear(m.runtimeDeadlines)
+	return true, nil
 }
 
 func (m *Manager) shutdown() {
@@ -482,6 +533,23 @@ func (m *Manager) schedulePass(ctx context.Context) (ownerProbed bool, err error
 // scanner notifications, regardless of wall-clock offset or a stale hint.
 func (m *Manager) nextDelay() time.Duration {
 	delay := m.options.ReconcileInterval
+	if m.schedulesInitialized && !m.scheduleThrottled && m.idlePasses >= 2 {
+		// Step back idle polling progressively (up to min(4s, 8*ReconcileInterval))
+		// while retaining immediate Wake() / scan-update responsiveness and exact
+		// nextDue clamping below.
+		maxIdle := 8 * m.options.ReconcileInterval
+		if maxIdle > 4*time.Second {
+			maxIdle = 4 * time.Second
+		}
+		shift := min(m.idlePasses-1, 3)
+		backed := m.options.ReconcileInterval << shift
+		if backed > maxIdle {
+			backed = maxIdle
+		}
+		if backed > delay {
+			delay = backed
+		}
+	}
 	if m.scheduleThrottled {
 		cooldown := time.Until(m.nextScheduleAttempt)
 		if cooldown < 10*time.Millisecond {

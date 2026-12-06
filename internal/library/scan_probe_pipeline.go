@@ -847,10 +847,13 @@ func (state *scanState) revalidateBatchProbeStorageWithNFO(tx pgx.Tx, items []*p
 	lifetimes := make([]*storageObservationLifetime, 0, len(items)+1)
 	lifetimes = append(lifetimes, &capture.observation)
 	type batchCheck struct {
-		path     string
-		file     *os.File
-		expected os.FileInfo
-		proof    *scannedNFOProof
+		path            string
+		file            *os.File
+		expected        os.FileInfo
+		proof           *scannedNFOProof
+		subtitleDir     string
+		subtitleDirInfo os.FileInfo
+		subtitles       []preparedInlineSubtitle
 	}
 	checks := make([]batchCheck, 0, len(items))
 	hasNFO := false
@@ -866,11 +869,23 @@ func (state *scanState) revalidateBatchProbeStorageWithNFO(tx pgx.Tx, items []*p
 		if item.nfoProof != nil && len(item.nfoProof.nfo.entries) > 0 {
 			hasNFO = true
 		}
+		var subDir string
+		var subDirInfo os.FileInfo
+		var subs []preparedInlineSubtitle
+		if item.inlineSubtitlesPublished && len(item.inlineSubtitles) > 0 {
+			subDir = item.inlineSubtitleDir
+			subDirInfo = item.inlineSubtitleDirInfo
+			subs = item.inlineSubtitles
+			hasNFO = true // trigger final topology capture.Revalidate after sidecar stat checks
+		}
 		checks = append(checks, batchCheck{
-			path:     item.path,
-			file:     in.file,
-			expected: in.info,
-			proof:    item.nfoProof,
+			path:            item.path,
+			file:            in.file,
+			expected:        in.info,
+			proof:           item.nfoProof,
+			subtitleDir:     subDir,
+			subtitleDirInfo: subDirInfo,
+			subtitles:       subs,
 		})
 	}
 	ctx, cancel := context.WithDeadline(state.task.ctx, deadline.Add(-scanReconciliationRollbackSpace))
@@ -889,6 +904,17 @@ func (state *scanState) revalidateBatchProbeStorageWithNFO(tx pgx.Tx, items []*p
 				}
 				if err := checkScanProbeFileAt(observation, root, c.file, c.expected, c.path); err != nil {
 					return err
+				}
+				if c.subtitleDir != "" && c.subtitleDirInfo != nil {
+					dirStat, err := root.Lstat(c.subtitleDir)
+					if err != nil || !sameSubtitleDirectoryInfo(c.subtitleDirInfo, dirStat) {
+						return errScanProbeSourceChanged
+					}
+					for _, sub := range c.subtitles {
+						if err := checkScanProbeFileAt(observation, root, sub.entry.file, sub.entry.info, sub.path); err != nil {
+							return err
+						}
+					}
 				}
 			}
 			if hasNFO {

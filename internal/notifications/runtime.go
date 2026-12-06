@@ -180,14 +180,19 @@ func (r *Runtime) run() {
 		r.cancel()
 		<-senderDone
 	}()
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
+	const (
+		baseMaintainInterval = 500 * time.Millisecond
+		maxIdleMaintainDelay = 3 * time.Second
+	)
+	delay := baseMaintainInterval
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
 	var nextHistory time.Time
 	for {
 		select {
 		case <-r.ctx.Done():
 			return
-		case <-ticker.C:
+		case <-timer.C:
 		}
 		ctx, cancel := context.WithTimeout(r.ctx, 5*time.Second)
 		active, err := r.store.maintain(ctx)
@@ -204,12 +209,21 @@ func (r *Runtime) run() {
 		// Backpressure must let committed deliveries drain, including a
 		// prefix committed by this fanout pass. Other failures still retry.
 		if err != nil && !errors.Is(err, ErrLimit) {
+			delay = baseMaintainInterval
+			timer.Reset(delay)
 			continue
 		}
 		r.activeHint.Store(active || fannedOut)
 		if active || fannedOut {
 			r.signal()
+			delay = baseMaintainInterval
+		} else {
+			delay *= 2
+			if delay > maxIdleMaintainDelay {
+				delay = maxIdleMaintainDelay
+			}
 		}
+		timer.Reset(delay)
 	}
 }
 

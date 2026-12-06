@@ -109,15 +109,20 @@ func (runtime *adminDestinationRuntime) run() {
 	defer close(runtime.done)
 	var workers sync.WaitGroup
 	defer workers.Wait()
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
+	const (
+		baseAdminPollInterval = 500 * time.Millisecond
+		maxIdleAdminPollDelay = 3 * time.Second
+	)
+	delay := baseAdminPollInterval
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
 	var nextPrune time.Time
 	var nextAuthority time.Time
 	for {
 		select {
 		case <-runtime.ctx.Done():
 			return
-		case <-ticker.C:
+		case <-timer.C:
 		}
 		if time.Now().After(nextPrune) {
 			ctx, cancel := context.WithTimeout(runtime.ctx, 3*time.Second)
@@ -133,6 +138,8 @@ func (runtime *adminDestinationRuntime) run() {
 			}
 			cancel()
 		}
+		claimedAny := false
+		hadError := false
 		for {
 			runtime.mu.Lock()
 			if len(runtime.active) >= 2 || runtime.ctx.Err() != nil {
@@ -156,11 +163,15 @@ func (runtime *adminDestinationRuntime) run() {
 				deliveryContext, stop = context.WithTimeout(runtime.ctx, 10*time.Second)
 				attempt = &adminDestinationAttempt{id: delivery.destination, owner: delivery.owner, revision: delivery.revision, cancel: stop, done: make(chan struct{})}
 				runtime.active[delivery.destination] = attempt
+				claimedAny = true
 			}
 			close(runtime.claiming)
 			runtime.claiming = nil
 			runtime.mu.Unlock()
 			if err != nil {
+				if !errors.Is(err, pgx.ErrNoRows) {
+					hadError = true
+				}
 				break
 			}
 			workers.Add(1)
@@ -176,6 +187,18 @@ func (runtime *adminDestinationRuntime) run() {
 				runtime.deliver(deliveryContext, delivery, attempt.cancel)
 			}()
 		}
+		runtime.mu.Lock()
+		activeCount := len(runtime.active)
+		runtime.mu.Unlock()
+		if claimedAny || activeCount > 0 || hadError {
+			delay = baseAdminPollInterval
+		} else {
+			delay *= 2
+			if delay > maxIdleAdminPollDelay {
+				delay = maxIdleAdminPollDelay
+			}
+		}
+		timer.Reset(delay)
 	}
 }
 
