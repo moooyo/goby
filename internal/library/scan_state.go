@@ -34,13 +34,15 @@ type scannedDirectoryLease struct {
 // scanWalkContext owns directory-traversal state, active directory leases,
 // per-directory sidecar indexes, virtual folder caches, and walk I/O authority.
 type scanWalkContext struct {
-	directoryIdentities map[string]os.FileInfo
-	imageDirectories    map[string]*imageDirectoryIndex
-	subtitleDirectories map[string]*subtitleDirectoryIndex
-	activeDirs          map[string]*scannedDirectoryLease
-	virtualFolders      map[string]scannedVirtualFolder
-	walkIO              *PrimaryRootIO
-	walkRow             rootBindingRow
+	directoryIdentities       map[string]os.FileInfo
+	imageDirectories          map[string]*imageDirectoryIndex
+	subtitleDirectories       map[string]*subtitleDirectoryIndex
+	activeDirs                map[string]*scannedDirectoryLease
+	virtualFolders            map[string]scannedVirtualFolder
+	prefetchedFoldersByParent map[string]map[string]prefetchedFolder
+	prefetchedFilesByParent   map[string]map[string]prefetchedFile
+	walkIO                    *PrimaryRootIO
+	walkRow                   rootBindingRow
 }
 
 // cacheWalkSubtitlesAbsent reuses the active directory lease's subtitle index

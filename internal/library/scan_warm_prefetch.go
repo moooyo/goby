@@ -18,6 +18,7 @@ import (
 )
 
 const maxWarmPrefetchEntries = 4096
+const maxWarmPrefetchCachedParents = 64
 
 type cachedDirLookahead struct {
 	info    os.FileInfo
@@ -32,6 +33,23 @@ type prefetchedImage struct {
 	fileIdentity string
 	fileSize     int64
 	modifiedAt   time.Time
+}
+
+type prefetchedSubtitle struct {
+	rootID            string
+	relativePath      string
+	fileIdentity      string
+	fileSize          int64
+	modifiedAt        time.Time
+	changeTimeNs      int64
+	codec             string
+	language          string
+	title             string
+	isDefault         bool
+	isForced          bool
+	isHearingImpaired bool
+	mimeType          string
+	detached          bool
 }
 
 type prefetchedFolder struct {
@@ -102,6 +120,8 @@ type prefetchedFile struct {
 	hasOnlineSettled         bool
 	hasActiveSubtitles       bool
 	hasActiveBitmapSubtitles bool
+	subtitlesPrefetched      bool
+	storedSubtitles          []prefetchedSubtitle
 }
 
 var warmPrefetchFoldersSQL = `SELECT i.id, i.relative_path, i.type, i.path, i.index_number,
@@ -151,7 +171,7 @@ var warmPrefetchFilesSQL = `SELECT i.id, i.relative_path, i.file_identity, i.fil
 	COALESCE(i.media->'VideoSeekIndexes', 'null'::jsonb) NOT IN ('null'::jsonb, '[]'::jsonb),
 	EXISTS(SELECT 1 FROM video_seek_ingest vs WHERE vs.item_id = i.id
 		AND vs.index_version = $4
-		AND vs.indexes IS NOT NULL
+		AND (vs.indexes IS NOT NULL OR EXISTS(SELECT 1 FROM scan_jobs sj WHERE sj.id = vs.scan_job_id AND sj.status = 'Completed'))
 		AND vs.source_revision = ` + MediaOperationSourceRevisionSQL + `),
 	CASE WHEN jsonb_typeof(i.media->'Streams') = 'array' THEN
 		EXISTS(SELECT 1 FROM jsonb_array_elements(i.media->'Streams') s
@@ -199,19 +219,45 @@ const warmPrefetchImagesSQL = `SELECT item_id, COALESCE(root_id, ''), image_type
 	WHERE item_id = ANY($1::text[]) AND image_type = ANY($2::text[])
 	ORDER BY item_id, image_type, image_index`
 
+const warmPrefetchSubtitlesSQL = `SELECT item_id, COALESCE(root_id, ''), relative_path, file_identity, file_size, modified_at, change_time_ns,
+	codec, language, title, is_default, is_forced, is_hearing_impaired, mime_type, detached
+	FROM item_subtitles
+	WHERE item_id = ANY($1::text[]) AND active
+	ORDER BY item_id, relative_path`
+
 // prefetchDirectoryCatalog loads lightweight scalar fingerprints for immediate
 // child folders and files of parentID in bounded pooled queries so warm rescans
 // avoid per-file JSON decoding, per-folder write transactions, and redundant
-// artwork re-queueing.
+// artwork/subtitle re-queueing. Results are memoized per parentID for the
+// duration of the root scan so multi-directory flat movie libraries (where many
+// movie folders share parentID=libraryID) avoid O(N^2) repeated parent queries.
 func (state *scanState) prefetchDirectoryCatalog(parentID string, hasSubdirs, hasMedia bool) (map[string]prefetchedFolder, map[string]prefetchedFile) {
 	if state.emptyAtStart || state.task.job.ForceProbe || parentID == "" || state.store == nil || state.store.pool == nil {
 		return nil, nil
 	}
-	cachedStmt := usePoolCachedStatement(state.store.pool)
 	var folders map[string]prefetchedFolder
 	var files map[string]prefetchedFile
+	needFolders := hasSubdirs
+	needFiles := hasMedia
+	if needFolders && state.prefetchedFoldersByParent != nil {
+		if cached, ok := state.prefetchedFoldersByParent[parentID]; ok {
+			folders = cached
+			needFolders = false
+		}
+	}
+	if needFiles && state.prefetchedFilesByParent != nil {
+		if cached, ok := state.prefetchedFilesByParent[parentID]; ok {
+			files = cached
+			needFiles = false
+		}
+	}
+	if !needFolders && !needFiles {
+		return folders, files
+	}
+	cachedStmt := usePoolCachedStatement(state.store.pool)
 	var imageItemIDs []string
-	if hasSubdirs {
+	var subtitleItemIDs []string
+	if needFolders {
 		var rows pgx.Rows
 		var err error
 		if cachedStmt {
@@ -237,12 +283,20 @@ func (state *scanState) prefetchDirectoryCatalog(parentID string, hasSubdirs, ha
 				m[f.relativePath] = f
 			}
 			rows.Close()
-			if !scanFailed && rows.Err() == nil && len(m) > 0 {
-				folders = m
+			if !scanFailed && rows.Err() == nil {
+				if len(m) > 0 {
+					folders = m
+				}
+				if state.prefetchedFoldersByParent == nil {
+					state.prefetchedFoldersByParent = make(map[string]map[string]prefetchedFolder)
+				} else if len(state.prefetchedFoldersByParent) >= maxWarmPrefetchCachedParents {
+					clear(state.prefetchedFoldersByParent)
+				}
+				state.prefetchedFoldersByParent[parentID] = folders
 			}
 		}
 	}
-	if hasMedia {
+	if needFiles {
 		var rows pgx.Rows
 		var err error
 		if cachedStmt {
@@ -272,11 +326,22 @@ func (state *scanState) prefetchDirectoryCatalog(parentID string, hasSubdirs, ha
 				if f.hasLocalImages && !f.pendingImages {
 					imageItemIDs = append(imageItemIDs, f.id)
 				}
+				if f.hasActiveSubtitles && !f.hasActiveBitmapSubtitles {
+					subtitleItemIDs = append(subtitleItemIDs, f.id)
+				}
 				m[f.relativePath] = f
 			}
 			rows.Close()
-			if !scanFailed && rows.Err() == nil && len(m) > 0 {
-				files = m
+			if !scanFailed && rows.Err() == nil {
+				if len(m) > 0 {
+					files = m
+				}
+				if state.prefetchedFilesByParent == nil {
+					state.prefetchedFilesByParent = make(map[string]map[string]prefetchedFile)
+				} else if len(state.prefetchedFilesByParent) >= maxWarmPrefetchCachedParents {
+					clear(state.prefetchedFilesByParent)
+				}
+				state.prefetchedFilesByParent[parentID] = files
 			}
 		}
 	}
@@ -303,17 +368,56 @@ func (state *scanState) prefetchDirectoryCatalog(parentID string, hasSubdirs, ha
 			}
 			rows.Close()
 			if !scanFailed && rows.Err() == nil {
-				for k, f := range folders {
-					if f.hasLocalImages && !f.pendingImages {
-						f.imagesPrefetched = true
-						f.storedImages = byItem[f.id]
-						folders[k] = f
+				if needFolders {
+					for k, f := range folders {
+						if f.hasLocalImages && !f.pendingImages {
+							f.imagesPrefetched = true
+							f.storedImages = byItem[f.id]
+							folders[k] = f
+						}
 					}
 				}
+				if needFiles {
+					for k, f := range files {
+						if f.hasLocalImages && !f.pendingImages {
+							f.imagesPrefetched = true
+							f.storedImages = byItem[f.id]
+							files[k] = f
+						}
+					}
+				}
+			}
+		}
+	}
+	if len(subtitleItemIDs) > 0 {
+		var rows pgx.Rows
+		var err error
+		if cachedStmt {
+			rows, err = state.store.pool.Query(state.task.ctx, warmPrefetchSubtitlesSQL, pgx.QueryExecModeCacheStatement, subtitleItemIDs)
+		} else {
+			rows, err = state.store.pool.Query(state.task.ctx, warmPrefetchSubtitlesSQL, subtitleItemIDs)
+		}
+		if err == nil {
+			byItem := make(map[string][]prefetchedSubtitle, len(subtitleItemIDs))
+			scanFailed := false
+			for rows.Next() {
+				var itemID string
+				var sub prefetchedSubtitle
+				if scanErr := rows.Scan(&itemID, &sub.rootID, &sub.relativePath, &sub.fileIdentity,
+					&sub.fileSize, &sub.modifiedAt, &sub.changeTimeNs,
+					&sub.codec, &sub.language, &sub.title, &sub.isDefault, &sub.isForced, &sub.isHearingImpaired, &sub.mimeType,
+					&sub.detached); scanErr != nil {
+					scanFailed = true
+					break
+				}
+				byItem[itemID] = append(byItem[itemID], sub)
+			}
+			rows.Close()
+			if !scanFailed && rows.Err() == nil {
 				for k, f := range files {
-					if f.hasLocalImages && !f.pendingImages {
-						f.imagesPrefetched = true
-						f.storedImages = byItem[f.id]
+					if f.hasActiveSubtitles && !f.hasActiveBitmapSubtitles {
+						f.subtitlesPrefetched = true
+						f.storedSubtitles = byItem[f.id]
 						files[k] = f
 					}
 				}
@@ -460,6 +564,62 @@ func (state *scanState) verifyWarmLocalImagesUnchanged(dirKey string, dirStat os
 				!samePersistedFileIdentity(fileInfo, row.fileIdentity) {
 				return false
 			}
+		}
+	}
+	return true
+}
+
+// verifyWarmLocalSubtitlesUnchanged proves inside an active storage I/O phase
+// that every text subtitle candidate selected by the directory listing matches
+// the prefetched active item_subtitles rows 1-to-1 in path, root, identity,
+// size, mtime, and ctime (and that no bitmap or detached subtitle is present).
+func (state *scanState) verifyWarmLocalSubtitlesUnchanged(dirKey string, dirStat os.FileInfo,
+	mediaPath string, stored []prefetchedSubtitle) bool {
+	if state == nil || dirStat == nil || state.activeDirs == nil || len(stored) == 0 {
+		return false
+	}
+	cleanKey := filepath.Clean(dirKey)
+	lease := state.activeDirs[cleanKey]
+	if lease == nil || lease.walkSubtitles == nil || !sameSubtitleDirectoryInfo(lease.walkSubtitles.info, dirStat) {
+		return false
+	}
+	subCandidates, subOverflow := lease.walkSubtitles.candidates(mediaPath)
+	bitmapSelection := lease.walkSubtitles.bitmap.selection(mediaPath)
+	if subOverflow || bitmapSelection.overflow || len(bitmapSelection.present) != 0 || len(subCandidates) != len(stored) {
+		return false
+	}
+	expected := make(map[string]prefetchedSubtitle, len(stored))
+	for _, sub := range stored {
+		if sub.detached || sub.rootID != state.root.id || sub.changeTimeNs <= 0 || sub.relativePath == "" {
+			return false
+		}
+		expected[sub.relativePath] = sub
+	}
+	if len(expected) != len(stored) {
+		return false
+	}
+	for _, cand := range subCandidates {
+		relPath := filepath.ToSlash(filepath.Join(cleanKey, cand.filename))
+		row, found := expected[relPath]
+		if !found {
+			return false
+		}
+		fileInfo, err := state.opened.Lstat(filepath.FromSlash(relPath))
+		if err != nil || !fileInfo.Mode().IsRegular() || fileInfo.Size() <= 0 || fileInfo.Size() > maxOwnedSubtitleBytes {
+			return false
+		}
+		if fileInfo.Size() != row.fileSize ||
+			!catalogModifiedTime(fileInfo).Equal(row.modifiedAt) ||
+			!samePersistedFileIdentity(fileInfo, row.fileIdentity) ||
+			media.FileChangeTime(fileInfo) != row.changeTimeNs ||
+			row.codec != cand.info.Codec ||
+			row.language != cand.info.Language ||
+			row.title != cand.info.Title ||
+			row.isDefault != cand.info.IsDefault ||
+			row.isForced != cand.info.IsForced ||
+			row.isHearingImpaired != cand.info.IsHearingImpaired ||
+			row.mimeType != cand.info.MIMEType {
+			return false
 		}
 	}
 	return true
@@ -844,7 +1004,7 @@ func (state *scanState) publishWarmPrefetchedFile(path, kind string, current hie
 	}()
 	var currentInfo os.FileInfo
 	var pathErr error
-	var provedAbsentNFO, provedUnchangedNFO, knownNoDiskSubtitles, knownNoDiskImages, verifiedStoredImages bool
+	var provedAbsentNFO, provedUnchangedNFO, knownNoDiskSubtitles, verifiedStoredSubtitles, knownNoDiskImages, verifiedStoredImages bool
 	dirUnchanged := false
 	if err := input.primary.runPublicationMetadata(operation, func(ctx context.Context) error {
 		dirStat, statErr := state.opened.Lstat(directoryPath)
@@ -860,7 +1020,13 @@ func (state *scanState) publishWarmPrefetchedFile(path, kind string, current hie
 				nfoProof.nfo = nfoIngestProof{directory: dirStat, entries: entries}
 				provedAbsentNFO = true
 			}
-			knownNoDiskSubtitles = state.cacheWalkSubtitlesAbsent(directoryPath, dirStat, path)
+			if !fp.hasActiveBitmapSubtitles {
+				if !fp.hasActiveSubtitles {
+					knownNoDiskSubtitles = state.cacheWalkSubtitlesAbsent(directoryPath, dirStat, path)
+				} else if fp.subtitlesPrefetched {
+					verifiedStoredSubtitles = state.verifyWarmLocalSubtitlesUnchanged(directoryPath, dirStat, path, fp.storedSubtitles)
+				}
+			}
 			if options.EnableLocalImages && !fp.pendingImages {
 				if !fp.hasLocalImages {
 					knownNoDiskImages = state.cacheWalkImagesAbsent(directoryPath, dirStat, itemType, path, false)
@@ -901,9 +1067,11 @@ func (state *scanState) publishWarmPrefetchedFile(path, kind string, current hie
 		(itemType == "Movie" || itemType == "Episode") && !fp.hasVideoSeekIndexes && !fp.hasVideoSeekSettled
 	audioTiming := itemType == "Audio" && state.store.deferAudioTiming &&
 		!fp.audioDurationExact && fp.audioDurationReason == "deferred"
-	// If disk or catalog has active subtitles, fall back to full path which holds
-	// the complete decoded probe needed by scanSubtitles.
-	if !knownNoDiskSubtitles || fp.hasActiveSubtitles || fp.hasActiveBitmapSubtitles {
+	// If disk or catalog subtitles are not proven unchanged (or bitmap/detached
+	// subtitles exist), fall back to the full path which holds the decoded probe.
+	subtitlesProvenUnchanged := (!fp.hasActiveSubtitles && !fp.hasActiveBitmapSubtitles && knownNoDiskSubtitles) ||
+		(!fp.hasActiveBitmapSubtitles && fp.hasActiveSubtitles && verifiedStoredSubtitles)
+	if !subtitlesProvenUnchanged {
 		return false, nil
 	}
 	// When no deferred work needs to be queued and NFO state is already proven

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -541,6 +543,148 @@ func (s *Store) tryRefreshPreparedPlaybackFastPath(ctx context.Context, owner Pl
 	}
 	if err != nil {
 		return PlaySession{}, false, err
+	}
+	return session, true, nil
+}
+
+// getPlaybackSessionSingleQuerySQL validates a live canonical PlaySession for an
+// ordinary (non-application-key) user in one atomic auto-commit cached SELECT.
+// Acquiring FOR SHARE inside a MATERIALIZED CTE forces PostgreSQL to wait on any
+// concurrent FOR UPDATE barrier (on users, sessions, items, or play_sessions)
+// before evaluating clock_timestamp() in the outer SELECT, preserving both
+// shared-lock semantics and post-lock deadline refresh without a 12-statement
+// transaction or fetching i.media JSONB.
+var getPlaybackSessionSingleQuerySQL = `WITH locked AS MATERIALIZED (
+	SELECT
+		p.id, p.user_id, p.auth_session_id, p.device_id, p.item_id, p.media_source_id, p.state,
+		p.position_ticks, p.duration_ticks, p.created_at, p.updated_at, p.expires_at,
+		p.started_at, p.stopped_at, p.player_state, p.counted, p.application_client_id,
+		p.client_correlated, p.is_dynamic, p.playback_revision,
+		u.is_administrator, u.is_disabled, u.policy,
+		auth.kind AS auth_kind, auth.revoked_at AS auth_revoked_at, auth.expires_at AS auth_expires_at, auth.local_auth AS auth_local_auth,
+		i.library_id AS item_library_id,
+		(EXISTS (SELECT 1 FROM item_extra_resources pe WHERE pe.resource_item_id = i.id AND pe.active)
+		 OR EXISTS (SELECT 1 FROM item_theme_resources pt WHERE pt.resource_item_id = i.id AND pt.active)) AS has_extra_or_theme
+	FROM play_sessions p
+	JOIN users u ON u.id = p.user_id
+	JOIN sessions auth ON auth.id = p.auth_session_id
+	JOIN items i ON i.id = p.item_id
+	WHERE p.id = $4
+		AND p.user_id = $1
+		AND p.auth_session_id = $2
+		AND p.device_id = $3
+		AND p.application_client_id IS NULL
+		AND auth.user_id = $1
+		AND auth.device_id = $3
+		AND auth.kind IN ('emby', 'admin')
+		AND NOT i.is_folder
+		AND i.media IS NOT NULL
+		AND ` + directItemSQL("i") + `
+	FOR SHARE OF u, auth, i, p
+)
+SELECT
+	id, user_id, auth_session_id, device_id, item_id, media_source_id, state,
+	position_ticks, duration_ticks, created_at, updated_at, expires_at,
+	started_at, stopped_at, player_state, counted, application_client_id,
+	client_correlated, is_dynamic, playback_revision,
+	is_administrator, is_disabled, policy,
+	auth_kind, auth_revoked_at, auth_expires_at, auth_local_auth,
+	item_library_id, has_extra_or_theme,
+	clock_timestamp() AS observed_at
+FROM locked`
+
+func (s *Store) tryGetPlaybackSessionSingleQuery(ctx context.Context, owner PlaybackOwner, id string) (PlaySession, bool, error) {
+	if s == nil || owner.ApplicationKey || !validPlaybackOwner(owner) || !validClientPlaybackReference(id) {
+		return PlaySession{}, false, nil
+	}
+	pool, err := s.playbackReadPool(ctx)
+	if err != nil {
+		return PlaySession{}, true, err
+	}
+	var (
+		session             PlaySession
+		userID              *string
+		applicationClientID *string
+		rawPlayerState      []byte
+		isAdmin, isDisabled bool
+		policyRaw           []byte
+		authKind            string
+		authRevokedAt       *time.Time
+		authExpiresAt       time.Time
+		authLocalAuth       bool
+		itemLibraryID       string
+		hasExtraOrTheme     bool
+		observedAt          time.Time
+	)
+	err = poolQueryRowCached(ctx, pool, getPlaybackSessionSingleQuerySQL,
+		owner.UserID, owner.SessionID, owner.DeviceID, id).Scan(
+		&session.ID, &userID, &session.AuthSessionID, &session.DeviceID,
+		&session.ItemID, &session.MediaSourceID, &session.State,
+		&session.PositionTicks, &session.DurationTicks, &session.CreatedAt,
+		&session.UpdatedAt, &session.ExpiresAt, &session.StartedAt, &session.StoppedAt,
+		&rawPlayerState, &session.counted, &applicationClientID,
+		&session.clientCorrelated, &session.IsDynamic, &session.PlaybackRevision,
+		&isAdmin, &isDisabled, &policyRaw,
+		&authKind, &authRevokedAt, &authExpiresAt, &authLocalAuth,
+		&itemLibraryID, &hasExtraOrTheme, &observedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// Fall back for client aliases, missing/revoked ownership differentiation, or dynamic items.
+		return PlaySession{}, false, nil
+	}
+	if err != nil {
+		return PlaySession{}, false, nil
+	}
+	if session.PlaybackRevision < 0 || userID == nil || applicationClientID != nil {
+		return PlaySession{}, false, nil
+	}
+	if session.IsDynamic || itemLibraryID == collectionLibraryID || hasExtraOrTheme {
+		return PlaySession{}, false, nil
+	}
+	localPeer := identity.IsLocalPeer(owner.PeerIP)
+	if isDisabled || authRevokedAt != nil || !authExpiresAt.After(observedAt) ||
+		(authKind == "admin" && !isAdmin) || (authLocalAuth && !localPeer) {
+		return PlaySession{}, true, ErrForbidden
+	}
+	runtimePolicy, err := identity.ParseRuntimePolicy(policyRaw)
+	if err != nil {
+		return PlaySession{}, false, nil
+	}
+	if !runtimePolicy.EnableMediaPlayback ||
+		!runtimePolicy.AllowsDevice(owner.DeviceID) || !runtimePolicy.AllowsAccessAt(observedAt) ||
+		(!runtimePolicy.EnableRemoteAccess && authKind != "admin" && !localPeer) {
+		return PlaySession{}, true, ErrForbidden
+	}
+	access, err := parseLibraryPolicy(policyRaw)
+	if err != nil {
+		return PlaySession{}, false, nil
+	}
+	access.userID, access.administrator = owner.UserID, isAdmin
+	if isAdmin {
+		access.all = true
+	}
+	if !access.canPlay {
+		return PlaySession{}, true, ErrForbidden
+	}
+	p := access.policy
+	if len(p.ExcludedSubFolders) != 0 || p.MaxParentalRating != nil || len(p.BlockUnratedItems) != 0 ||
+		len(p.BlockedTags) != 0 || len(p.IncludeTags) != 0 {
+		return PlaySession{}, false, nil
+	}
+	if !access.all && !slices.Contains(access.folders, itemLibraryID) {
+		return PlaySession{}, true, ErrNotFound
+	}
+	if _, err := sourceForItem(session.ItemID, session.MediaSourceID); err != nil {
+		return PlaySession{}, true, err
+	}
+	session.live = session.ExpiresAt.After(observedAt)
+	if session.State == "Stopped" || session.State == "Expired" || !session.live {
+		return PlaySession{}, true, ErrNotFound
+	}
+	session.UserID = *userID
+	session.PlayerState, err = decodePlayerState(rawPlayerState)
+	if err != nil {
+		return PlaySession{}, true, err
 	}
 	return session, true, nil
 }
