@@ -408,6 +408,9 @@ func (state *scanState) walkWithParent(relative string, current hierarchy, depth
 		}()
 	}
 	var rootProbes *scanProbeWindow
+	if relative == "." && !state.emptyAtStart && !state.task.job.ForceProbe && !state.rootPrefetchAttempted {
+		state.prefetchRootCatalog()
+	}
 	if state.probePool == nil && relative == "." {
 		rootProbes = state.newScanProbeWindow()
 		state.probePool = rootProbes

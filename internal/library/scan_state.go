@@ -41,6 +41,9 @@ type scanWalkContext struct {
 	virtualFolders            map[string]scannedVirtualFolder
 	prefetchedFoldersByParent map[string]map[string]prefetchedFolder
 	prefetchedFilesByParent   map[string]map[string]prefetchedFile
+	rootPrefetchAttempted     bool
+	rootFoldersPrefetched     bool
+	rootFilesPrefetched       bool
 	walkIO                    *PrimaryRootIO
 	walkRow                   rootBindingRow
 }

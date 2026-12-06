@@ -1046,16 +1046,20 @@ func TestBatchedMusicAlbumRefreshCommitsMultipleAlbums(t *testing.T) {
 }
 
 type warmScanPrefetchTrace struct {
-	mu               sync.Mutex
-	folderInserts    int
-	singleFileLookup int
-	metadataSync     int
+	mu                sync.Mutex
+	folderInserts     int
+	singleFileLookup  int
+	metadataSync      int
+	perParentPrefetch int
+	rootPrefetch      int
+	totalQueries      int
 }
 
 func (trace *warmScanPrefetchTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
 	sql := data.SQL
 	trace.mu.Lock()
 	defer trace.mu.Unlock()
+	trace.totalQueries++
 	if strings.HasPrefix(sql, "INSERT INTO items") {
 		trace.folderInserts++
 	}
@@ -1064,6 +1068,12 @@ func (trace *warmScanPrefetchTrace) TraceQueryStart(ctx context.Context, _ *pgx.
 	}
 	if strings.Contains(sql, "catalog_metadata_automatic_values(") {
 		trace.metadataSync++
+	}
+	if sql == warmPrefetchFoldersSQL || sql == warmPrefetchFilesSQL {
+		trace.perParentPrefetch++
+	}
+	if sql == warmPrefetchRootFoldersSQL || sql == warmPrefetchRootFilesSQL || sql == warmPrefetchImagesSQL || sql == warmPrefetchSubtitlesSQL {
+		trace.rootPrefetch++
 	}
 	return ctx
 }
@@ -1109,9 +1119,11 @@ func TestWarmScanPrefetchSkipsUnchangedFolderTxAndStoredFileJSON(t *testing.T) {
 		t.Fatalf("initial cold scan failed: %+v", first)
 	}
 
-	// Warm rescan with zero changes must skip folder INSERT/metadata sync and per-file stored lookup.
+	// Warm rescan with zero changes must skip folder INSERT/metadata sync, per-file stored lookup,
+	// and per-directory prefetch queries (using root-level batch prefetch instead).
 	trace.mu.Lock()
 	trace.folderInserts, trace.singleFileLookup, trace.metadataSync = 0, 0, 0
+	trace.perParentPrefetch, trace.rootPrefetch, trace.totalQueries = 0, 0, 0
 	trace.mu.Unlock()
 
 	warm := libraryIntegrationScan(t, ctx, store, lib.ID, "Completed")
@@ -1120,10 +1132,11 @@ func TestWarmScanPrefetchSkipsUnchangedFolderTxAndStoredFileJSON(t *testing.T) {
 	}
 	trace.mu.Lock()
 	inserts, lookups, metaSyncs := trace.folderInserts, trace.singleFileLookup, trace.metadataSync
+	perParent, rootPref := trace.perParentPrefetch, trace.rootPrefetch
 	trace.mu.Unlock()
-	if inserts != 0 || lookups != 0 || metaSyncs != 0 {
-		t.Fatalf("warm prefetch did not eliminate unchanged folder/file overhead: inserts=%d lookups=%d metaSyncs=%d",
-			inserts, lookups, metaSyncs)
+	if inserts != 0 || lookups != 0 || metaSyncs != 0 || perParent != 0 || rootPref != 2 {
+		t.Fatalf("warm prefetch did not eliminate unchanged folder/file/per-dir overhead: inserts=%d lookups=%d metaSyncs=%d perParent=%d rootPref=%d",
+			inserts, lookups, metaSyncs, perParent, rootPref)
 	}
 
 	// Modify 1 movie on disk and verify fallback updates ONLY that movie cleanly.
@@ -1339,5 +1352,122 @@ func TestMusicWarmScanTaggedTracksZeroFalseUpdates(t *testing.T) {
 	edited := libraryIntegrationScan(t, ctx, store, lib.ID, "Completed")
 	if edited.Error != "" || edited.Scanned != len(tracks) || edited.Added != 0 || edited.Updated != 1 {
 		t.Fatalf("warm rescan after single track edit = %+v, want Updated=1", edited)
+	}
+}
+
+func TestWarmScanRootPrefetchWithSidecarsAndMutations(t *testing.T) {
+	trace := &warmScanPrefetchTrace{}
+	prober := forceProbeVersionedFunc(versionedEpisodePairTestProbe)
+	ctx, pool, previous, approved, admin := libraryIntegrationStore(t, prober)
+	if err := previous.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cfg := pool.Config()
+	cfg.ConnConfig.Tracer = trace
+	tracedPool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	libraryIntegrationPoolCleanup(t, tracedPool)
+	store, err := New(tracedPool, prober, []string{approved}, WithDeferredLocalMetadata(), WithDeferredVideoSeek())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := store.Close(closeCtx); err != nil {
+			t.Errorf("close warm root prefetch store: %v", err)
+		}
+	})
+
+	posterBytes := embeddedArtworkTestPicture(t, 0, "Front", colorNRGBAForFastPath()).Data
+	moviesRoot := filepath.Join(approved, "movies-sidecars")
+	const movieCount = 20
+	moviePaths := make([]string, 0, movieCount)
+	nfoPaths := make([]string, 0, movieCount)
+	srtPaths := make([]string, 0, movieCount)
+	for i := 1; i <= movieCount; i++ {
+		dir := fmt.Sprintf("SidecarFilm%02d", i)
+		moviePaths = append(moviePaths, libraryIntegrationFile(t, moviesRoot, fmt.Sprintf("%s/%s.mp4", dir, dir), fmt.Sprintf("video:sidecar-%d", i)))
+		nfoPaths = append(nfoPaths, libraryIntegrationFile(t, moviesRoot, fmt.Sprintf("%s/%s.nfo", dir, dir),
+			fmt.Sprintf("<movie><title>Sidecar Film %02d</title><plot>Plot %02d</plot></movie>", i, i)))
+		srtPaths = append(srtPaths, libraryIntegrationFile(t, moviesRoot, fmt.Sprintf("%s/%s.en.srt", dir, dir),
+			fmt.Sprintf("1\n00:00:01,000 --> 00:00:02,000\nLine %02d\n", i)))
+		posterPath := filepath.Join(moviesRoot, dir, "poster.png")
+		if err := os.WriteFile(posterPath, posterBytes, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	lib := libraryIntegrationCreate(t, ctx, store, "Warm Root Prefetch Sidecars", "movies", moviesRoot)
+	cold := libraryIntegrationScan(t, ctx, store, lib.ID, "Completed")
+	if cold.Error != "" || cold.Added != movieCount {
+		t.Fatalf("cold scan failed: %+v", cold)
+	}
+	// Drain deferred local NFO and artwork ingestion to reach steady state.
+	metaChild, metaFence := metadataIngestTestWorker(t, ctx, pool, lib, TaskLocalMetadataIngestKey)
+	if err := store.ImportLocalScanMetadata(ctx, metaChild, lib.ID, metaFence, func(ProviderProgress) error { return nil }); err != nil {
+		t.Fatalf("ImportLocalScanMetadata: %v", err)
+	}
+	artChild, artFence := metadataIngestTestWorker(t, ctx, pool, lib, TaskLocalArtworkIngestKey)
+	if err := store.ImportLocalScanArtwork(ctx, artChild, lib.ID, artFence, func(ProviderProgress) error { return nil }); err != nil {
+		t.Fatalf("ImportLocalScanArtwork: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE task_runs SET state='completed', finished_at=clock_timestamp() WHERE state='running'`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Steady-state warm rescan must prefetch the whole root in <= 4 queries (folders, files, images, subtitles),
+	// with zero per-directory prefetch queries and zero folder/file/metadata fallbacks.
+	trace.mu.Lock()
+	trace.folderInserts, trace.singleFileLookup, trace.metadataSync = 0, 0, 0
+	trace.perParentPrefetch, trace.rootPrefetch, trace.totalQueries = 0, 0, 0
+	trace.mu.Unlock()
+
+	warm := libraryIntegrationScan(t, ctx, store, lib.ID, "Completed")
+	if warm.Error != "" || warm.Scanned != movieCount || warm.Added != 0 || warm.Updated != 0 {
+		t.Fatalf("steady-state warm rescan failed: %+v", warm)
+	}
+	trace.mu.Lock()
+	inserts, lookups, metaSyncs := trace.folderInserts, trace.singleFileLookup, trace.metadataSync
+	perParent, rootPref, totalQ := trace.perParentPrefetch, trace.rootPrefetch, trace.totalQueries
+	trace.mu.Unlock()
+	t.Logf("steady-state warm rescan (%d movies w/ NFO+poster+SRT): totalQueries=%d rootPrefetch=%d perParent=%d inserts=%d lookups=%d metaSync=%d",
+		movieCount, totalQ, rootPref, perParent, inserts, lookups, metaSyncs)
+	if inserts != 0 || lookups != 0 || metaSyncs != 0 || perParent != 0 || rootPref != 4 {
+		t.Fatalf("warm root prefetch unexpected SQL counts: inserts=%d lookups=%d metaSyncs=%d perParent=%d rootPref=%d totalQ=%d",
+			inserts, lookups, metaSyncs, perParent, rootPref, totalQ)
+	}
+
+	// Mutate: add 1 new movie folder, edit 1 NFO, and edit 1 subtitle.
+	time.Sleep(5 * time.Millisecond)
+	newMovie := libraryIntegrationFile(t, moviesRoot, "SidecarFilm21/SidecarFilm21.mp4", "video:sidecar-21")
+	if err := os.WriteFile(nfoPaths[0], []byte("<movie><title>Sidecar Film 01 Edited</title><plot>Updated Plot</plot></movie>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(srtPaths[1], []byte("1\n00:00:01,000 --> 00:00:03,000\nEdited Subtitle Line 02\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mutated := libraryIntegrationScan(t, ctx, store, lib.ID, "Completed")
+	if mutated.Error != "" || mutated.Scanned != movieCount+1 || mutated.Added != 1 {
+		t.Fatalf("warm rescan after mutations failed: %+v", mutated)
+	}
+	// Drain queued NFO update from movie 0.
+	metaChild2, metaFence2 := metadataIngestTestWorker(t, ctx, pool, lib, TaskLocalMetadataIngestKey)
+	if err := store.ImportLocalScanMetadata(ctx, metaChild2, lib.ID, metaFence2, func(ProviderProgress) error { return nil }); err != nil {
+		t.Fatalf("ImportLocalScanMetadata after mutation: %v", err)
+	}
+	if got := nfoCatalogItem(t, ctx, store, admin, lib.ID, moviePaths[0]); got.Name != "Sidecar Film 01 Edited" {
+		t.Fatalf("edited NFO title = %q, want %q", got.Name, "Sidecar Film 01 Edited")
+	}
+	_ = nfoCatalogItem(t, ctx, store, admin, lib.ID, newMovie)
+	subItem := nfoCatalogItem(t, ctx, store, admin, lib.ID, moviePaths[1])
+	var subSize int64
+	if err := pool.QueryRow(ctx, `SELECT file_size FROM item_subtitles WHERE item_id = $1 AND active`, subItem.ID).Scan(&subSize); err != nil {
+		t.Fatalf("read updated subtitle size: %v", err)
+	}
+	if subSize != int64(len("1\n00:00:01,000 --> 00:00:03,000\nEdited Subtitle Line 02\n")) {
+		t.Fatalf("edited subtitle file_size = %d, want updated size", subSize)
 	}
 }
