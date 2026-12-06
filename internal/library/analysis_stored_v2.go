@@ -4,16 +4,20 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"reflect"
 )
 
-// These wire types and validation values are frozen from commit 00047acfe0e1bf0fa0ec4b4ab3ab6b61b0a8e152.
-// Field order is part of the v2 admission fingerprint. Never alias current
+// These wire types and validation values are frozen from commits
+// 00047acfe0e1bf0fa0ec4b4ab3ab6b61b0a8e152 (v2) and
+// cfa12ff1d02dfe4ae3d3bd910aaadedeff16cbf7 (v3), which share identical wire
+// layouts and validation rules differing only in execution/detector version.
+// Field order is part of the admission fingerprint. Never alias current
 // matcher structs here or add new fields to historical canonical JSON.
 const (
 	analysisStoredExecutionVersionV2       = 2
 	analysisStoredDetectorVersionV2        = "introdetect-v2"
+	analysisStoredExecutionVersionV3       = 3
+	analysisStoredDetectorVersionV3        = "introdetect-v3"
 	analysisStoredTicksPerSecondV2   int64 = 10_000_000
 	analysisStoredPreviewProfileV2         = "source-pts-display-preceding-hold-jpeg-v3;geometry=orthogonal-display-sar-v2"
 )
@@ -176,18 +180,12 @@ type analysisStoredResultV2 struct {
 }
 
 func validateAnalysisProfileV2(profile analysisStoredProfileV2) error {
-	if profile.PreviewIntervalSeconds < 2 || profile.PreviewIntervalSeconds > 120 ||
-		profile.PreviewQuality < 40 || profile.PreviewQuality > 95 ||
-		profile.MaxSourceBytes < 1 || profile.MaxSourceBytes > 1<<40 ||
-		profile.MaxItemRuntimeSeconds < 1 || profile.MaxItemRuntimeSeconds > 7200 ||
-		profile.FeatureCacheMaxBytes < 1<<20 || profile.FeatureCacheMaxBytes > 512<<20 {
-		return fmt.Errorf("%w: invalid media analysis profile", ErrInvalidInput)
-	}
-	return nil
+	return validateAnalysisProfileBounds(profile.PreviewIntervalSeconds, profile.PreviewQuality,
+		profile.MaxSourceBytes, profile.MaxItemRuntimeSeconds, profile.FeatureCacheMaxBytes)
 }
 
-func validateAnalysisExecutionProfileV2(value analysisStoredExecutionV2) error {
-	if value.Version != analysisStoredExecutionVersionV2 {
+func validateAnalysisExecutionProfileV2OrV3(value analysisStoredExecutionV2, version int, detectorVersion string) error {
+	if value.Version != version {
 		return ErrInvalidInput
 	}
 	if !value.Available {
@@ -196,7 +194,7 @@ func validateAnalysisExecutionProfileV2(value analysisStoredExecutionV2) error {
 		default:
 			return ErrInvalidInput
 		}
-		expected := analysisStoredExecutionV2{Version: analysisStoredExecutionVersionV2, UnavailableReason: value.UnavailableReason}
+		expected := analysisStoredExecutionV2{Version: version, UnavailableReason: value.UnavailableReason}
 		if !reflect.DeepEqual(value, expected) {
 			return ErrInvalidInput
 		}
@@ -206,7 +204,7 @@ func validateAnalysisExecutionProfileV2(value analysisStoredExecutionV2) error {
 		return ErrInvalidInput
 	}
 	if value.IntroProfile != "" {
-		if !analysisSHA(value.FingerprintSHA256) || !analysisOpaque(value.IntroProfile, 512) || value.DetectorVersion != analysisStoredDetectorVersionV2 || value.DetectorOptions != defaultAnalysisStoredOptionsV2() || value.VisualIntervalTicks != analysisStoredTicksPerSecondV2/2 || value.PreviewProfile != "" || len(value.PreviewWidths) != 0 {
+		if !analysisSHA(value.FingerprintSHA256) || !analysisOpaque(value.IntroProfile, 512) || value.DetectorVersion != detectorVersion || value.DetectorOptions != defaultAnalysisStoredOptionsV2() || value.VisualIntervalTicks != analysisStoredTicksPerSecondV2/2 || value.PreviewProfile != "" || len(value.PreviewWidths) != 0 {
 			return ErrInvalidInput
 		}
 	} else if value.FingerprintSHA256 != "" || value.DetectorVersion != "" || value.DetectorOptions != (analysisStoredOptionsV2{}) || value.VisualIntervalTicks != 0 ||
@@ -216,13 +214,6 @@ func validateAnalysisExecutionProfileV2(value analysisStoredExecutionV2) error {
 	return nil
 }
 
-func analysisAbstentionReasonV2(reason string) bool {
-	switch reason {
-	case "insufficient_cohort", "unsupported_item_type", "unsupported_hierarchy", "source_unavailable", "analysis_limit", "comparison_budget_exceeded", "cancelled":
-		return true
-	}
-	return false
-}
 func analysisMatcherReasonV2(reason string) bool {
 	switch reason {
 	case "duplicate_identity", "insufficient_independent_episodes", "missing_audio", "missing_visual", "incompatible_profile", "no_repeated_interval", "low_audio_entropy", "insufficient_audio_coverage", "insufficient_visual_coverage", "low_visual_diversity", "audio_without_visual_confirmation", "insufficient_pairwise_consensus", "weak_audio_evidence", "weak_visual_evidence", "short_interval_requires_review", "competing_intervals", "analysis_boundary", "overlong_repeated_sequence", "candidate_search_limited", "source_timeline_unproven", "insufficient_visual_anchors", "periodic_visual_sequence", "inconsistent_time_alignment":
@@ -231,17 +222,7 @@ func analysisMatcherReasonV2(reason string) bool {
 	return false
 }
 func validateAnalysisReasonsV2(reasons []string) bool {
-	if reasons == nil {
-		return false
-	}
-	seen := map[string]bool{}
-	for _, reason := range reasons {
-		if !analysisMatcherReasonV2(reason) || seen[reason] {
-			return false
-		}
-		seen[reason] = true
-	}
-	return true
+	return validateAnalysisReasonList(reasons, analysisMatcherReasonV2)
 }
 func analysisIntervalV2(interval analysisStoredIntervalV2, duration int64) bool {
 	return interval.StartTicks >= 0 && interval.EndTicks > interval.StartTicks && interval.EndTicks <= min(duration, 600*analysisStoredTicksPerSecondV2)
@@ -307,13 +288,13 @@ func validateAnalysisCandidateV2(candidate analysisStoredCandidateV2) bool {
 	return true
 }
 
-func validateAnalysisStoredResultV2(value analysisStoredResultV2) error {
+func validateAnalysisStoredResultV2OrV3(value analysisStoredResultV2, detectorVersion string) error {
 	episode := value.Episode
-	if value.Version != analysisStoredDetectorVersionV2 || !analysisOpaque(episode.SourceKey, 256) || (episode.EpisodeKey != "" && !analysisOpaque(episode.EpisodeKey, 512)) || !validateAnalysisReasonsV2(episode.Reasons) || episode.Candidates == nil || len(episode.Candidates) > 128 {
+	if value.Version != detectorVersion || !analysisOpaque(episode.SourceKey, 256) || (episode.EpisodeKey != "" && !analysisOpaque(episode.EpisodeKey, 512)) || !validateAnalysisReasonsV2(episode.Reasons) || episode.Candidates == nil || len(episode.Candidates) > 128 {
 		return ErrInvalidInput
 	}
 	if value.Reason != "" {
-		if !analysisAbstentionReasonV2(value.Reason) || episode.Status != "no_result" || len(episode.Candidates) != 0 || len(episode.Reasons) != 0 || episode.ContentIdentity != "" {
+		if !analysisAbstentionReason(value.Reason) || episode.Status != "no_result" || len(episode.Candidates) != 0 || len(episode.Reasons) != 0 || episode.ContentIdentity != "" {
 			return ErrInvalidInput
 		}
 		return nil
@@ -361,13 +342,13 @@ func validateAnalysisStoredResultV2(value analysisStoredResultV2) error {
 	return nil
 }
 
-func analysisAdmissionFingerprintV2(profile analysisStoredProfileV2, execution analysisStoredExecutionV2, revision, epoch int64) string {
+func analysisAdmissionFingerprintV2OrV3(version int, profile analysisStoredProfileV2, execution analysisStoredExecutionV2, revision, epoch int64) string {
 	raw, _ := json.Marshal(struct {
 		Version         int
 		Revision, Epoch int64
 		Profile         analysisStoredProfileV2
 		Execution       analysisStoredExecutionV2
-	}{analysisStoredExecutionVersionV2, revision, epoch, profile, execution})
+	}{version, revision, epoch, profile, execution})
 	digest := sha256.Sum256(raw)
 	return hex.EncodeToString(digest[:])
 }

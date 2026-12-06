@@ -38,7 +38,7 @@ func (s *Store) GetBackgroundPreviewAsAdministrator(ctx context.Context, actor i
 		return BackgroundPreviewDetail{}, ErrInvalidInput
 	}
 	var result BackgroundPreviewDetail
-	err := s.withBackgroundAdministrator(ctx, actor, func(tx OwnedTx) error {
+	err := s.withNativeAdministratorTx(ctx, actor, func(tx OwnedTx) error {
 		var err error
 		result, err = readBackgroundPreviewDetail(tx, itemID)
 		return err
@@ -52,7 +52,7 @@ func (s *Store) UpdateBackgroundPreviewAsAdministrator(ctx context.Context, acto
 		return BackgroundPreviewDetail{}, ErrInvalidInput
 	}
 	var result BackgroundPreviewDetail
-	err = s.withBackgroundAdministrator(ctx, actor, func(tx OwnedTx) error {
+	err = s.withNativeAdministratorTx(ctx, actor, func(tx OwnedTx) error {
 		var id string
 		if err := tx.QueryRow(`SELECT i.id FROM items i WHERE i.id=$1 AND `+backgroundItemSQL+` FOR UPDATE`, itemID).Scan(&id); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -94,7 +94,7 @@ func (s *Store) ListBackgroundPreviewItems(ctx context.Context, actor identity.P
 		return BackgroundPreviewPage{}, ErrInvalidInput
 	}
 	result := BackgroundPreviewPage{Items: []BackgroundPreviewDetail{}, StartIndex: start, Limit: limit}
-	err := s.withBackgroundAdministrator(ctx, actor, func(tx OwnedTx) error {
+	err := s.withNativeAdministratorTx(ctx, actor, func(tx OwnedTx) error {
 		population := ` FROM items i ` + backgroundDetailJoins + ` WHERE ` + backgroundItemSQL + ` AND ($1='' OR i.library_id=$1)
    AND ($2='' OR strpos(lower(i.name),$2)>0) AND ($3='' OR COALESCE(queue.state,'missing')=$3)`
 		if err := tx.QueryRow(`SELECT count(*)`+population, libraryID, strings.ToLower(search), state).Scan(&result.TotalRecordCount); err != nil {

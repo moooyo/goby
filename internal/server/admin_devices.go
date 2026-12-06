@@ -235,11 +235,7 @@ func (s *Server) deleteAdminDevice(w http.ResponseWriter, r *http.Request) {
 }
 
 func adminDeviceInputError(w http.ResponseWriter, r *http.Request, fields map[string]string) {
-	requestID, _ := r.Context().Value(requestIDKey).(string)
-	jsonResponse(w, http.StatusBadRequest, map[string]any{
-		"Error":     map[string]any{"Code": "invalid_input", "Message": "Check the device request fields.", "Fields": fields},
-		"RequestId": requestID,
-	})
+	apiFieldError(w, r, "Check the device request fields.", fields)
 }
 
 func (s *Server) deviceError(w http.ResponseWriter, r *http.Request, err error) {

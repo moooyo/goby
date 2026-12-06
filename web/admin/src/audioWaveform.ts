@@ -1,4 +1,3 @@
-export const audioWaveformTaskKey = 'media.audio_waveform_generation';
 export const audioWaveformStates = ['missing', 'pending', 'running', 'ready', 'failed', 'cancelled'] as const;
 export type AudioWaveformState = typeof audioWaveformStates[number];
 export const audioWaveformStateLabels: Record<AudioWaveformState, string> = { missing: '尚未生成', pending: '等待生成', running: '正在生成', ready: '任务完成', failed: '生成失败', cancelled: '已取消' };

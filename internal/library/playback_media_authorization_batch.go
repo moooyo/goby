@@ -43,13 +43,6 @@ func lockPlaybackMediaAuthorityBatch(ctx context.Context, tx pgx.Tx, principal i
 	return nil
 }
 
-// Source facts are completely consumed and validated before issuing this
-// batch. Busy, malformed or unavailable sources cannot wait on a play lock.
-func readPlaybackMediaPlayBatch(ctx context.Context, tx pgx.Tx, owner PlaybackOwner, playID string) (PlaySession, time.Time, error) {
-	play, observedAt, _, _, _, err := readPlaybackMediaPlayAndBindingBatch(ctx, tx, owner, playID, "", false)
-	return play, observedAt, err
-}
-
 // Binding preparation adds only bounded catalog metadata between the play lock
 // and the final play/database-clock observation. A binding error is separate
 // from the primary play/batch error so callers can preserve fresh principal and

@@ -218,10 +218,7 @@ func parseAdminMetadataQuery(r *http.Request) (library.MetadataItemQuery, error)
 }
 
 func adminMetadataInputError(w http.ResponseWriter, r *http.Request, fields map[string]string) {
-	requestID, _ := r.Context().Value(requestIDKey).(string)
-	jsonResponse(w, http.StatusBadRequest, map[string]any{
-		"Error": map[string]any{"Code": "invalid_input", "Message": "Check the highlighted metadata fields.", "Fields": fields}, "RequestId": requestID,
-	})
+	apiFieldError(w, r, "Check the highlighted metadata fields.", fields)
 }
 
 func (s *Server) adminMetadataError(w http.ResponseWriter, r *http.Request, err error) {

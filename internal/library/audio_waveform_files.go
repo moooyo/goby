@@ -404,13 +404,8 @@ func audioWaveformSourceCurrent(parent *os.Root, snapshot indexedMediaSource) bo
 	return err == nil && snapshot.matches(info)
 }
 
-func (s *Store) OpenAudioWaveformFor(ctx context.Context, subject Subject, itemID string) (*os.File, AudioWaveformArtifact, error) {
-	file, result, err := s.openAudioWaveformFor(ctx, subject, itemID, false, true)
-	return file, result.artifact, err
-}
-
 func (s *Store) GetAudioWaveformFor(ctx context.Context, subject Subject, itemID string) (AudioWaveformArtifact, error) {
-	_, result, err := s.openAudioWaveformFor(ctx, subject, itemID, true, false)
+	result, err := s.openAudioWaveformFor(ctx, subject, itemID, true)
 	if err != nil {
 		return AudioWaveformArtifact{}, err
 	}
@@ -421,25 +416,25 @@ func (s *Store) GetAudioWaveformFor(ctx context.Context, subject Subject, itemID
 // and source checks. Its worker closes all descriptors before retiring, so a
 // level response can reuse the validated data without reopening or rereading it.
 func (s *Store) ReadAudioWaveformFor(ctx context.Context, subject Subject, itemID string) (media.AudioWaveformData, AudioWaveformArtifact, error) {
-	_, result, err := s.openAudioWaveformFor(ctx, subject, itemID, false, false)
+	result, err := s.openAudioWaveformFor(ctx, subject, itemID, false)
 	if err != nil {
 		return media.AudioWaveformData{}, AudioWaveformArtifact{}, err
 	}
 	return result.data, result.artifact, nil
 }
 
-func (s *Store) openAudioWaveformFor(ctx context.Context, subject Subject, itemID string, allowStale, keepFile bool) (*os.File, audioWaveformReadResult, error) {
+func (s *Store) openAudioWaveformFor(ctx context.Context, subject Subject, itemID string, allowStale bool) (audioWaveformReadResult, error) {
 	if ctx == nil || s == nil || !analysisOpaque(itemID, 128) {
-		return nil, audioWaveformReadResult{}, ErrInvalidInput
+		return audioWaveformReadResult{}, ErrInvalidInput
 	}
 	if s.metadataStore != nil {
-		return s.openDetachedAudioWaveformFor(ctx, subject, itemID, allowStale, keepFile)
+		return s.openDetachedAudioWaveformFor(ctx, subject, itemID, allowStale)
 	}
 	// The mailbox owns only immutable data, never a descriptor. Read it only
 	// after the media worker's result handoff; cancellation may return while
 	// that worker is still finishing its checks and descriptor cleanup.
 	completed := make(chan audioWaveformReadResult, 1)
-	file, _, err := s.runPreparedMediaSourceWorker(ctx, false, func(work context.Context) (mediaSourceRootHint, error) {
+	_, _, err := s.runPreparedMediaSourceWorker(ctx, false, func(work context.Context) (mediaSourceRootHint, error) {
 		return s.readMediaSourceRootHint(work, itemID)
 	}, func(work context.Context) (*os.File, MediaFile, error) {
 		snapshot, err := s.readMediaSourceFor(work, subject, itemID, "")
@@ -497,44 +492,41 @@ func (s *Store) openAudioWaveformFor(ctx context.Context, subject Subject, itemI
 			completed <- audioWaveformReadResult{artifact: result.artifact}
 			return nil, MediaFile{}, ErrAudioWaveformStale
 		}
-		if !keepFile {
-			if err := opened.Close(); err != nil {
-				return nil, MediaFile{}, err
-			}
-			opened = nil
+		if err := opened.Close(); err != nil {
+			return nil, MediaFile{}, err
 		}
 		completed <- result
-		return opened, snapshot.mediaFile, nil
+		return nil, snapshot.mediaFile, nil
 	}, func(work context.Context) error {
 		_, err := s.readMediaSourceFor(work, subject, itemID, "")
 		return err
 	})
 	if err != nil && !errors.Is(err, ErrAudioWaveformStale) {
-		return nil, audioWaveformReadResult{}, audioWaveformStorageError(err)
+		return audioWaveformReadResult{}, audioWaveformStorageError(err)
 	}
-	return file, <-completed, err
+	return <-completed, err
 }
 
-func (s *Store) openDetachedAudioWaveformFor(ctx context.Context, subject Subject, itemID string, allowStale, keepFile bool) (*os.File, audioWaveformReadResult, error) {
+func (s *Store) openDetachedAudioWaveformFor(ctx context.Context, subject Subject, itemID string, allowStale bool) (audioWaveformReadResult, error) {
 	snapshot, err := s.readMediaSourceFor(ctx, subject, itemID, "")
 	if err != nil {
-		return nil, audioWaveformReadResult{}, err
+		return audioWaveformReadResult{}, err
 	}
 	if snapshot.mediaFile.Item.Type != "Movie" && snapshot.mediaFile.Item.Type != "Episode" {
-		return nil, audioWaveformReadResult{}, ErrNotFound
+		return audioWaveformReadResult{}, ErrNotFound
 	}
 	directory, err := s.metadataStore.OpenItemBucket(metadataBucketAudioWaveforms, itemID, false)
 	if err != nil {
-		return nil, audioWaveformReadResult{}, audioWaveformStorageError(err)
+		return audioWaveformReadResult{}, audioWaveformStorageError(err)
 	}
 	defer directory.Close()
 	stamp, err := audioWaveformSourceStamp(snapshot)
 	if err != nil {
-		return nil, audioWaveformReadResult{}, err
+		return audioWaveformReadResult{}, err
 	}
 	opened, _, result, err := readAudioWaveformData(ctx, directory, filepath.Base(snapshot.relativePath), stamp, true)
 	if err != nil {
-		return nil, audioWaveformReadResult{}, audioWaveformStorageError(err)
+		return audioWaveformReadResult{}, audioWaveformStorageError(err)
 	}
 	current, err := s.readMediaSourceFor(ctx, subject, itemID, "")
 	if err == nil && (current.root != snapshot.root || current.relativePath != snapshot.relativePath) {
@@ -542,23 +534,20 @@ func (s *Store) openDetachedAudioWaveformFor(ctx context.Context, subject Subjec
 	}
 	if err != nil {
 		_ = opened.Close()
-		return nil, audioWaveformReadResult{}, err
+		return audioWaveformReadResult{}, err
 	}
 	currentStamp, err := audioWaveformSourceStamp(current)
 	if err != nil {
 		_ = opened.Close()
-		return nil, audioWaveformReadResult{}, err
+		return audioWaveformReadResult{}, err
 	}
 	result.artifact.Stale = result.artifact.Stale || result.artifact.SourceStamp != currentStamp
 	if result.artifact.Stale && !allowStale {
 		_ = opened.Close()
-		return nil, audioWaveformReadResult{artifact: result.artifact}, ErrAudioWaveformStale
+		return audioWaveformReadResult{artifact: result.artifact}, ErrAudioWaveformStale
 	}
-	if !keepFile {
-		if err := opened.Close(); err != nil {
-			return nil, audioWaveformReadResult{}, err
-		}
-		opened = nil
+	if err := opened.Close(); err != nil {
+		return audioWaveformReadResult{}, err
 	}
-	return opened, result, nil
+	return result, nil
 }

@@ -2,7 +2,6 @@ import { sortingWordKey } from './sortingSettingsFold.ts';
 
 export interface SortingSettings { SortRemoveWords: string[] }
 
-export const sortingWordsHelp = 'Enter up to 32 words, one per line, with no spaces. Each word can use up to 128 UTF-8 bytes. Leave empty to keep complete names when sorting.';
 const sortingWordsError = 'Use at most 32 distinct case-insensitive words, each 1–128 UTF-8 bytes without whitespace or control characters.';
 
 function validWords(value: unknown): value is string[] {

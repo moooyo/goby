@@ -201,5 +201,3 @@ export function resolveItemPreferences(item: MediaItem): ItemPreferences {
   return result;
 }
 
-export function getLibrarySelection(type: string): string { return read(`library.${type}`, ''); }
-export function setLibrarySelection(type: string, id: string): void { write(`library.${type}`, id); }

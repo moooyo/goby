@@ -6,90 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"sync"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/moooyo/goby/internal/primaryio"
 )
-
-type primaryImageContent struct {
-	mu        sync.Mutex
-	ioMu      sync.Mutex
-	methods   sync.WaitGroup
-	operation *PrimaryRootIO
-	rootID    string
-	ctx       context.Context
-	cancel    context.CancelFunc
-	stopStore func() bool
-	file      *os.File
-	reader    *io.SectionReader
-	closing   bool
-	closedFD  chan struct{}
-	closeOnce sync.Once
-	closeErr  error
-}
-
-// The descriptor is deliberately private: every body read is synchronous,
-// bounded and admitted, and no WriterTo, ReaderAt or raw-file fast path exists.
-func newPrimaryImageContent(ctx context.Context, operation *PrimaryRootIO, rootID string, file *os.File, size int64) *primaryImageContent {
-	work, cancel := context.WithCancel(ctx)
-	content := &primaryImageContent{operation: operation, rootID: rootID, ctx: work, cancel: cancel,
-		file: file, reader: io.NewSectionReader(file, 0, size), closedFD: make(chan struct{})}
-	content.stopStore = context.AfterFunc(operation.Context(), cancel)
-	context.AfterFunc(work, func() {
-		defer close(content.closedFD)
-		content.closeErr = closePrimarySidecarResource(operation.Context(), file)
-	})
-	return content
-}
-
-func (content *primaryImageContent) Read(buffer []byte) (n int, resultErr error) {
-	content.mu.Lock()
-	if content.closing {
-		content.mu.Unlock()
-		return 0, primaryio.ErrClosed
-	}
-	content.methods.Add(1)
-	content.mu.Unlock()
-	defer content.methods.Done()
-	content.ioMu.Lock()
-	defer content.ioMu.Unlock()
-	if err := content.ctx.Err(); err != nil {
-		return 0, err
-	}
-	if len(buffer) == 0 {
-		return 0, nil
-	}
-	var readErr error
-	resultErr = content.operation.Run(content.ctx, content.rootID, primaryio.Foreground, func(context.Context) error {
-		n, readErr = content.reader.Read(buffer[:min(len(buffer), primaryio.MaxReadChunkBytes)])
-		if readErr == io.EOF {
-			return nil
-		}
-		return readErr
-	})
-	if resultErr == nil {
-		return n, readErr
-	}
-	return n, resultErr
-}
-
-// Cancellation interrupts the native descriptor but completes neither the
-// actual Read nor its root phase. Close joins both before retiring the Store.
-func (content *primaryImageContent) Close() error {
-	content.closeOnce.Do(func() {
-		content.mu.Lock()
-		content.closing = true
-		content.mu.Unlock()
-		content.cancel()
-		<-content.closedFD
-		content.methods.Wait()
-		content.stopStore()
-		content.closeErr = errors.Join(content.closeErr, content.operation.Close())
-	})
-	return content.closeErr
-}
 
 type imageContentWorkResult struct {
 	reader io.ReadCloser

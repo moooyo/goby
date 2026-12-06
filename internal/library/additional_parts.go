@@ -74,10 +74,7 @@ func (s *Store) AdditionalParts(ctx context.Context, subject Subject, itemID str
 	}
 	identity, recognized := parseAdditionalPart(relative)
 	if !recognized {
-		if err := tx.Commit(ctx); err != nil {
-			return result, err
-		}
-		return result, nil
+		return result, tx.Commit(ctx)
 	}
 	// The literal prefix only narrows a bounded candidate read. Exact directory,
 	// case-sensitive stem and marker-kind equality are checked below.

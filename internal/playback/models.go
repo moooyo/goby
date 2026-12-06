@@ -27,9 +27,6 @@ type Request struct {
 	hlsExternalText bool // Set only on the server-derived finite HLS candidate.
 }
 
-// PlaybackInfoRequest retains the official schema name for Request.
-type PlaybackInfoRequest = Request
-
 // DeviceProfile describes the media capabilities declared by a client.
 type DeviceProfile struct {
 	Name                             string               `json:"Name,omitempty"`

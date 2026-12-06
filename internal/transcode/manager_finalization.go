@@ -16,7 +16,7 @@ var errJobResourceOwnership = errors.New("transcode resource ownership transitio
 // This legacy path does not attest a native command domain or all-writer policy;
 // execution capacity remains charged until complete cache inspection returns.
 func (m *Manager) enqueueFinalization(j *managedJob, runErr error, progressFailure *ProgressFailure) (err error) {
-	if m == nil || j == nil {
+	if j == nil {
 		return errManagerFinalization
 	}
 	returned := false
@@ -277,9 +277,6 @@ func (m *Manager) finalizeJobTerminal(j *managedJob, runErr, inspectionErr error
 // accounting floor. It does not certify process retirement, writer drain or
 // safe deletion.
 func (m *Manager) quarantineJobFinalization(j *managedJob, _ error) {
-	if m == nil {
-		return
-	}
 	func() {
 		m.mu.Lock()
 		defer m.mu.Unlock()

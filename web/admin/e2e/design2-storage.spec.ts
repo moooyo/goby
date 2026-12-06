@@ -3,7 +3,7 @@ import { expect, json, library, seriesLibrary, test } from './dashboard-fixture'
 import { evidence } from './dashboard-review';
 import type { DashboardAPI } from './dashboard-fixture';
 import type { LibraryStorageDirectory } from '../src/api';
-import { capacityBytes, directoryCapacity, formatDirectoryCapacity, lowestAvailableDirectory, uniqueDirectoryPaths } from '../src/directoryCapacity';
+import { capacityBytes, directoryCapacity, formatDirectoryCapacity, uniqueDirectoryPaths } from '../src/directoryCapacity';
 
 const directoryPath = '/admin/v1/storage/library-directories';
 const GiB = 1024n ** 3n;
@@ -32,7 +32,6 @@ test('capacity arithmetic preserves uint64 values, exact paths, and the 90 perce
   expect(directoryCapacity(first)).toMatchObject({ total, used: below, available: 9007199254740993n, percent: 89.9, warning: false });
   expect(directoryCapacity(second)).toMatchObject({ used: below + 1n, percent: 90, warning: true });
   expect(formatDirectoryCapacity(directoryCapacity(first), 'en-US')).toBe('14.4 / 16 EiB');
-  expect(lowestAvailableDirectory([first, second])?.Path).toBe(second.Path);
   expect(uniqueDirectoryPaths(['/media/movies', '/media/movies/', '/media/movies', '/Media/movies'])).toEqual(['/media/movies', '/media/movies/', '/Media/movies']);
   expect(directoryCapacity(directory('/media/empty', { TotalBytes: '0', UsedBytes: '0', AvailableBytes: '0' }))).toMatchObject({ percent: null, warning: false });
 });

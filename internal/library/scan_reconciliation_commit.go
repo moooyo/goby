@@ -42,9 +42,6 @@ func scanReconciliationProofContext(ctx context.Context, tx OwnedTx) (context.Co
 	// withOwnedTxCallback supplies this view for every production call. A
 	// different transaction cannot prove the protected owner's deadline.
 	view, ok := tx.(*ownedCallbackTx)
-	if ctx == nil {
-		return nil, nil, ErrInvalidInput
-	}
 	if !ok || view.catalog == nil || view.catalog.ctx == nil {
 		return nil, nil, ErrUnavailable
 	}

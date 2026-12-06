@@ -130,10 +130,6 @@ func (e subtitleTimelineTaskExecutor) Execute(ctx context.Context, work tasks.Wo
 	return nil
 }
 
-func (e subtitleTimelineTaskExecutor) encode(ctx context.Context, file *os.File, source library.MediaFile, job library.SubtitleTimelineJob, output io.Writer) (media.SubtitleTimelineSummary, error) {
-	return e.encodeExternal(ctx, file, source, job, nil, output)
-}
-
 func (e subtitleTimelineTaskExecutor) encodeExternal(ctx context.Context, file *os.File, source library.MediaFile, job library.SubtitleTimelineJob, external []media.ExternalSubtitleTimelineInput, output io.Writer) (media.SubtitleTimelineSummary, error) {
 	if source.Item.Media == nil {
 		return media.SubtitleTimelineSummary{}, library.ErrUnavailable

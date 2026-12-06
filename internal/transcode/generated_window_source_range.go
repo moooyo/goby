@@ -2,11 +2,9 @@ package transcode
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"math/big"
 	"strings"
-	"sync"
 )
 
 const (
@@ -199,50 +197,8 @@ func parseGeneratedSourceRange(data []byte, plan Plan, formatOriginTicks int64) 
 	return result, nil
 }
 
-// The two exec copiers share only this bounded failure state. The stdout
-// buffer is owned by one copier and inspected only after Wait has joined it.
-type generatedSourceRangeBudget struct {
-	mu     sync.Mutex
-	bytes  int
-	err    error
-	cancel context.CancelFunc
-}
-
-func (budget *generatedSourceRangeBudget) add(length int) error {
-	budget.mu.Lock()
-	if budget.err == nil && length > maxGeneratedSourceRangeBytes-budget.bytes {
-		budget.err = ErrTimelineLimit
-	}
-	if budget.err == nil {
-		budget.bytes += length
-	}
-	err := budget.err
-	budget.mu.Unlock()
-	if err != nil {
-		budget.cancel()
-	}
-	return err
-}
-
-func (budget *generatedSourceRangeBudget) fail(err error) error {
-	budget.mu.Lock()
-	if budget.err == nil {
-		budget.err = err
-	}
-	err = budget.err
-	budget.mu.Unlock()
-	budget.cancel()
-	return err
-}
-
-func (budget *generatedSourceRangeBudget) failure() error {
-	budget.mu.Lock()
-	defer budget.mu.Unlock()
-	return budget.err
-}
-
 type generatedSourceRangeOutput struct {
-	budget *generatedSourceRangeBudget
+	budget *probeOutputBudget
 	buffer bytes.Buffer
 	frames generatedSourceRangeFrameBudget
 }
@@ -329,13 +285,4 @@ func (counter *generatedSourceRangeFrameBudget) write(data []byte) error {
 		}
 	}
 	return nil
-}
-
-type generatedSourceRangeDiagnostics struct{ budget *generatedSourceRangeBudget }
-
-func (diagnostics *generatedSourceRangeDiagnostics) Write(data []byte) (int, error) {
-	if len(data) == 0 {
-		return 0, nil
-	}
-	return 0, diagnostics.budget.fail(ErrTimelineProbe)
 }

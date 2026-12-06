@@ -15,7 +15,6 @@ import (
 const (
 	Version                    = "intro-skipper-v1"
 	UpstreamCommit             = "6e0cb179007ac4c16cd9f358e9a617e791e9bf06"
-	UpstreamRelease            = "12.0.4.0"
 	TicksPerSecond       int64 = 10_000_000
 	MaxEpisodes                = 32
 	MaxFingerprintPoints       = 5000

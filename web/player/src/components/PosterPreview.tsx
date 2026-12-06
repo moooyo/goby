@@ -5,13 +5,13 @@ import { useApp } from '../context';
 import { api } from '../lib/api';
 import { useArtworkAccent } from '../lib/artworkAccent';
 import { formatDuration, mediaBadges, progressPercent } from '../lib/format';
+import { clamp } from '../pages/playerUtils';
 import type { AuthSession, MediaItem, UserData } from '../types';
 import './poster-preview.css';
 
 const OPEN_DELAY = 620;
 const INFO_HEIGHT = 188;
 const POINTER_QUERY = '(min-width: 720px) and (hover: hover) and (pointer: fine)';
-const clamp = (value: number, minimum: number, maximum: number) => Math.max(minimum, Math.min(maximum, value));
 
 type InputKind = 'pointer' | 'keyboard';
 type Geometry = { left: number; top: number; width: number; height: number; imageHeight: number; ghost: { left: number; top: number; width: number; height: number } };

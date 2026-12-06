@@ -159,10 +159,7 @@ func waitDirectoryPrimaryError(ctx context.Context, err error) (bool, error) {
 	if !directoryPrimaryRetryOnly(err) {
 		return false, err
 	}
-	if err := waitDirectoryPrimaryRetry(ctx, retry.operation, retry.rootID, retry.class); err != nil {
-		return true, err
-	}
-	return true, nil
+	return true, waitDirectoryPrimaryRetry(ctx, retry.operation, retry.rootID, retry.class)
 }
 
 func directoryPrimaryRetryOnly(err error) bool {

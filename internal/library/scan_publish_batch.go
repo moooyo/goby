@@ -118,10 +118,8 @@ func (window *scanProbeWindow) acceptWorkBatch(ready []readyProbeWork) (resultEr
 		}
 	}
 	defer func() {
-		if len(batch) > 0 {
-			for _, p := range batch {
-				resultErr = errors.Join(resultErr, p.closePubIO())
-			}
+		for _, p := range batch {
+			resultErr = errors.Join(resultErr, p.closePubIO())
 		}
 		if len(unretired) > 0 {
 			if resultErr != nil {

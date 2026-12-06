@@ -160,7 +160,7 @@ func TestStoredAnalysisV3ResultsKeepHistoricalSemanticsAndAuditFacts(t *testing.
 }
 
 func TestStoredAnalysisV3ReviewAndAbstentionDoNotBecomeCurrentCandidates(t *testing.T) {
-	var qualified analysisStoredResultV3
+	var qualified analysisStoredResultV2
 	if err := json.Unmarshal(analysisV3Literal(t, "analysis-result-v3-qualified"), &qualified); err != nil {
 		t.Fatal(err)
 	}
@@ -171,12 +171,12 @@ func TestStoredAnalysisV3ReviewAndAbstentionDoNotBecomeCurrentCandidates(t *test
 	review.Episode.Candidates[0].Reasons = review.Episode.Reasons
 	review.Episode.Candidates[0].Metrics.AudioAgreementPermille = 857
 	review.Episode.Candidates[0].Metrics.VisualMinBandMatchedPermille = 294
-	noResult := analysisStoredResultV3{Version: "introdetect-v3", Episode: analysisStoredEpisodeV3{
+	noResult := analysisStoredResultV2{Version: "introdetect-v3", Episode: analysisStoredEpisodeV2{
 		EpisodeKey: "episode-1", SourceKey: "source-1", ContentIdentity: strings.Repeat("1", 64), Status: "no_result",
-		Reasons: []string{"no_repeated_interval"}, Candidates: []analysisStoredCandidateV3{}}}
-	unavailable := analysisStoredResultV3{Version: "introdetect-v3", Reason: "source_unavailable", Episode: analysisStoredEpisodeV3{
-		SourceKey: "source-1", Status: "no_result", Reasons: []string{}, Candidates: []analysisStoredCandidateV3{}}}
-	for _, value := range []analysisStoredResultV3{review, noResult, unavailable} {
+		Reasons: []string{"no_repeated_interval"}, Candidates: []analysisStoredCandidateV2{}}}
+	unavailable := analysisStoredResultV2{Version: "introdetect-v3", Reason: "source_unavailable", Episode: analysisStoredEpisodeV2{
+		SourceKey: "source-1", Status: "no_result", Reasons: []string{}, Candidates: []analysisStoredCandidateV2{}}}
+	for _, value := range []analysisStoredResultV2{review, noResult, unavailable} {
 		raw := analysisDetectionTestJSON(t, value)
 		facts, current, err := decodeAnalysisStoredResult(raw)
 		if err != nil || current != nil || facts.Episode.Status != value.Episode.Status || facts.Reason != value.Reason {

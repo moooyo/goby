@@ -13,7 +13,6 @@ const (
 	MaxStartIndex      = 2147483647
 	MaxIdentifierBytes = 256
 	MaxChangedFields   = 40
-	PruneBatchSize     = 1000
 	DefaultRetention   = 30 * 24 * time.Hour
 )
 

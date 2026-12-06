@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"reflect"
 )
 
@@ -111,14 +110,8 @@ type analysisStoredExecutionV5 struct {
 }
 
 func validateAnalysisProfileV5(profile analysisStoredProfileV5) error {
-	if profile.PreviewIntervalSeconds < 2 || profile.PreviewIntervalSeconds > 120 ||
-		profile.PreviewQuality < 40 || profile.PreviewQuality > 95 ||
-		profile.MaxSourceBytes < 1 || profile.MaxSourceBytes > 1<<40 ||
-		profile.MaxItemRuntimeSeconds < 1 || profile.MaxItemRuntimeSeconds > 7200 ||
-		profile.FeatureCacheMaxBytes < 1<<20 || profile.FeatureCacheMaxBytes > 512<<20 {
-		return fmt.Errorf("%w: invalid media analysis profile", ErrInvalidInput)
-	}
-	return nil
+	return validateAnalysisProfileBounds(profile.PreviewIntervalSeconds, profile.PreviewQuality,
+		profile.MaxSourceBytes, profile.MaxItemRuntimeSeconds, profile.FeatureCacheMaxBytes)
 }
 
 func validateAnalysisExecutionProfileV5(value analysisStoredExecutionV5) error {

@@ -39,9 +39,6 @@ func MeasureGeneratedMP4SourceEndpoint(ctx context.Context, source *os.File, vid
 
 func measureGeneratedMP4SourceEndpoint(ctx context.Context, source *os.File, videoStreamIndex int) (_ GeneratedSourceEndpointCertificate, resultErr error) {
 	var empty GeneratedSourceEndpointCertificate
-	if ctx == nil {
-		return empty, ErrInvalidOptions
-	}
 	if err := ctx.Err(); err != nil {
 		return empty, err
 	}
@@ -81,16 +78,5 @@ func measureGeneratedMP4SourceEndpoint(ctx context.Context, source *os.File, vid
 // the version captured by its certificate. It never refreshes a certificate or
 // upgrades separately observed source frames into evidence for another version.
 func ValidateGeneratedMP4SourceEndpointIdentity(source *os.File, certificate GeneratedSourceEndpointCertificate) error {
-	if source == nil || certificate.SourceIdentity == "" {
-		return ErrInvalidInput
-	}
-	info, err := source.Stat()
-	if err != nil {
-		return ErrInvalidInput
-	}
-	identity, err := media.VideoSeekSourceIdentity(info)
-	if err != nil || identity != certificate.SourceIdentity {
-		return ErrInvalidInput
-	}
-	return nil
+	return validateSourceEndpointIdentity(source, certificate.SourceIdentity)
 }

@@ -1,7 +1,8 @@
-import { useEffect, useId, useRef, useState, type CSSProperties, type ReactNode, type SVGProps } from 'react';
+import { useEffect, useRef, useState, type ReactNode, type SVGProps } from 'react';
 import type { MediaItem } from './types';
 import { api } from './lib/api';
-import { formatDuration, mediaBadges, progressPercent } from './lib/format';
+import { formatDuration, progressPercent } from './lib/format';
+import { clamp } from './pages/playerUtils';
 import { useApp } from './context';
 import iinaIcon from './assets/players/iina.png';
 import infuseIcon from './assets/players/infuse.png';
@@ -21,7 +22,6 @@ const paths: Record<string, ReactNode> = {
   movie: <><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M7.5 4v16M16.5 4v16M3 9.5h4.5M3 14.5h4.5M16.5 9.5H21M16.5 14.5H21"/></>,
   film: <><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M7 3v18M17 3v18M3 8h4M3 16h4M17 8h4M17 16h4"/></>,
   series: <><rect x="3" y="6" width="18" height="13" rx="2.5"/><path d="M8.5 2.5L12 6l3.5-3.5"/></>,
-  tv: <><rect x="3" y="6" width="18" height="15" rx="2"/><path d="m8 2 4 4 4-4"/></>,
   heart: <path d="M12 20s-7.5-4.6-7.5-10.2A4.3 4.3 0 0 1 12 7a4.3 4.3 0 0 1 7.5 2.8C19.5 15.4 12 20 12 20z"/>,
   check: <path d="m5 12 4.5 4.5L19 7"/>,
   play: <path d="m8 4 13 8-13 8Z"/>,
@@ -31,28 +31,18 @@ const paths: Record<string, ReactNode> = {
   chevronUp: <path d="m6 15 6-6 6 6"/>,
   chevronLeft: <path d="m15 5-7 7 7 7"/>,
   chevronRight: <path d="m9 5 7 7-7 7"/>,
-  down: <path d="m6 9 6 6 6-6"/>,
-  back: <path d="m15 5-7 7 7 7"/>,
   close: <path d="m6 6 12 12M6 18 18 6"/>,
   volume: <><path d="m11 4-6 5H2v6h3l6 5Z"/><path d="M15 8a6 6 0 0 1 0 8M18 4a11 11 0 0 1 0 16"/></>,
   muted: <><path d="m11 4-6 5H2v6h3l6 5Z"/><path d="m16 9 5 6m0-6-5 6"/></>,
-  fullscreen: <path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"/>,
-  subtitles: <><rect x="2" y="4" width="20" height="16" rx="3"/><path d="M6 10h4m4 0h4M6 15h6m3 0h3"/></>,
   settings: <><path d="M4 7h9m4 0h3M4 17h3m4 0h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></>,
-  filter: <><path d="M4 7h16M7 12h10M10 17h4"/></>,
   sort: <path d="M4 7h16M7 12h10M10 17h4"/>,
   star: <path d="m12 2 3 6.5 7 1-5 5 1.2 7L12 18l-6.2 3.5L7 14.5l-5-5 7-1Z"/>,
   external: <><path d="M14 3h7v7m0-7L10 14"/><path d="M10 3H3v18h18v-7"/></>,
   copy: <><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V3H3v13h5"/></>,
-  user: <><circle cx="12" cy="8" r="4"/><path d="M4 21v-2a8 8 0 0 1 16 0v2"/></>,
   users: <><circle cx="9" cy="8.5" r="3.5"/><path d="M2.8 19.5c.9-3 3.3-4.6 6.2-4.6s5.3 1.6 6.2 4.6M16 5.2a3.4 3.4 0 0 1 0 6.6M18.4 14.9c1.5.7 2.5 2.2 2.9 4.6"/></>,
   monitor: <><rect x="3.5" y="4" width="17" height="12.5" rx="2"/><path d="M8.5 20h7M12 16.5V20"/></>,
-  episodes: <><rect x="3" y="5" width="18" height="15" rx="2"/><path d="M7 2h10M7 10h10M7 15h7"/></>,
   restart: <><path d="M3 4v6h6"/><path d="M3 10a9 9 0 1 1 2 8"/></>,
-  skip: <><path d="m5 4 11 8-11 8ZM20 4v16"/></>,
   logout: <><path d="M14.5 4.5h3a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2h-3M10 16.5L5.5 12 10 7.5M5.5 12H15"/></>,
-  audio: <><path d="M5 15V5l14-2v12M5 8l14-2"/><ellipse cx="3" cy="18" rx="3" ry="3"/><ellipse cx="17" cy="18" rx="3" ry="3"/></>,
-  refresh: <><path d="M20 7v5h-5M4 17v-5h5"/><path d="M5 8a8 8 0 0 1 13-3l2 2M4 17l2 2a8 8 0 0 0 13-3"/></>,
   clock: <><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></>,
   checkCircle: <><circle cx="12" cy="12" r="9"/><path d="m8 12.2 2.8 2.8L16.2 9.4"/></>,
 };
@@ -91,11 +81,6 @@ export function EmptyState({ icon, title, chips, actions, className = '', headin
   </div>;
 }
 
-export function Meta({ item }: { item: MediaItem }) {
-  const bits = [item.ProductionYear, item.Genres?.slice(0, 2).join(' / '), item.Type === 'Series' ? (item.ChildCount ? `${item.ChildCount} 季` : '剧集') : item.RunTimeTicks ? formatDuration(item.RunTimeTicks) : undefined].filter(Boolean);
-  return <div className="media-meta"><span>{bits.join(' · ')}</span>{item.CommunityRating != null && <span className="rating"><Icon name="star" size={15} fill="currentColor"/>{item.CommunityRating.toFixed(1)}</span>}{mediaBadges(item).map(b => <span key={b} className="spec-badge">{b}</span>)}</div>;
-}
-
 type PosterGridVariant = 'catalog' | 'favorites' | 'search';
 
 function PosterCard({ item, variant, onPosterEnter, onPosterLeave }: { item: MediaItem; variant: PosterGridVariant; onPosterEnter?: (item: MediaItem) => void; onPosterLeave?: () => void }) {
@@ -116,21 +101,6 @@ export function PageState({ loading, error, onRetry, children }: { loading?: boo
   return <div className="page-state" role={error ? 'alert' : 'status'}>{loading ? <><span className="spinner"/><p>正在加载片库</p></> : error ? <><Icon name="info" size={34}/><p>{error}</p>{onRetry && <button className="glass-button" onClick={onRetry}>重试</button>}</> : children}</div>;
 }
 
-export function SettingMenu({ label, value, options, onChange }: { label: string; value: string; options: { value: string; label: string; description?: string }[]; onChange: (value: string) => void }) {
-  const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLDivElement>(null);
-  const id = useId();
-  useEffect(() => {
-    if (!open) return;
-    const down = (e: PointerEvent) => { if (!ref.current?.contains(e.target as Node)) setOpen(false); };
-    const key = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.stopPropagation(); setOpen(false); ref.current?.querySelector('button')?.focus(); } };
-    document.addEventListener('pointerdown', down); document.addEventListener('keydown', key);
-    return () => { document.removeEventListener('pointerdown', down); document.removeEventListener('keydown', key); };
-  }, [open]);
-  return <div className="setting-menu" ref={ref} data-menu><button className="setting-trigger" aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)}><span>{label}</span><strong>{options.find(o => o.value === value)?.label ?? value}<Icon name="chevronDown" size={15}/></strong></button>{open && <div className="menu-popover" id={id}>{options.map(option => <button key={option.value} aria-pressed={option.value === value} onClick={() => { onChange(option.value); setOpen(false); ref.current?.querySelector('button')?.focus(); }}><span>{option.label}{option.description && <small>{option.description}</small>}</span>{option.value === value && <Icon name="check" size={16}/>}</button>)}</div>}</div>;
-}
-
-const clamp = (value: number, low: number, high: number) => Math.max(low, Math.min(high, value));
 const smooth = (value: number) => value * value * (3 - 2 * value);
 
 export function useStageFocus(routeKey: string) {
@@ -155,7 +125,7 @@ export function useStageFocus(routeKey: string) {
       const info = stage.querySelector<HTMLElement>('[data-stage-info]');
       const disc = play?.querySelector<HTMLElement>('.play-disc');
       let proximityToPlay = 0;
-      if (disc && play && !stage.querySelector('.stage-rail:hover,.detail-episode-strip:hover')) {
+      if (disc && play) {
         const bounds = disc.getBoundingClientRect();
         const radius = bounds.width / 2;
         const dx = point.x - (bounds.left + radius), dy = point.y - (bounds.top + bounds.height / 2);

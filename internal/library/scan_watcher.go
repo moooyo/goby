@@ -71,7 +71,7 @@ func watcherManagedSidecarSubdir(parentDir, name string) bool {
 }
 
 func (s *Store) notifyWatcherRefresh() {
-	if s == nil || s.localWatcher == nil {
+	if s.localWatcher == nil {
 		return
 	}
 	s.localWatcher.requestRefresh()

@@ -9,7 +9,6 @@ import (
 	"math/big"
 	"os"
 	"strconv"
-	"strings"
 )
 
 const previewDecodeBaseWidth = 400
@@ -331,9 +330,4 @@ func runAnalysisPreviewSinglePass(
 		}
 	}
 	return decodedCount, nil
-}
-
-// Keep a small test/diagnostic helper so callers checking filter syntax can inspect arguments.
-func isPreviewKeyFrameCommand(args []string) bool {
-	return strings.Contains(strings.Join(args, " "), "-skip_frame nokey")
 }

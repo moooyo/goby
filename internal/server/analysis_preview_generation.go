@@ -40,7 +40,7 @@ type analysisPreviewExtract func(context.Context, media.PreviewAnalysisOptions, 
 // publish a database reference. The caller must Keep after a committed or
 // uncertain database transaction, or Discard after a definite failure.
 func (r *mediaAnalysisRuntime) buildPreview(ctx context.Context, work library.AnalysisWork, source library.AnalysisSource, file *os.File, info media.Info) (*analysiscache.Publication, []library.AnalysisPreviewPublication, error) {
-	if r == nil || r.cache == nil || ctx == nil || file == nil {
+	if r == nil || r.cache == nil || file == nil {
 		return nil, nil, library.ErrUnavailable
 	}
 	if err := ctx.Err(); err != nil {
@@ -191,7 +191,7 @@ type analysisPreviewBuildManifest struct {
 // callback cannot outlive this call; source/process completion precedes BIF
 // assembly. Tests can exercise disk/pin failures without decoding fake media.
 func generateAnalysisPreview(ctx context.Context, cache *analysiscache.Store, work library.AnalysisWork, source library.AnalysisSource, plan analysisPreviewBuildPlan, extract analysisPreviewExtract) (publication *analysiscache.Publication, values []library.AnalysisPreviewPublication, resultErr error) {
-	if ctx == nil || cache == nil || extract == nil {
+	if cache == nil || extract == nil {
 		return nil, nil, library.ErrUnavailable
 	}
 	if plan.frames < 1 || plan.frames > analysisPreviewFrameLimit || len(plan.widths) != 3 || plan.interval < 2*media.TicksPerSecond || plan.interval%media.TicksPerSecond != 0 ||

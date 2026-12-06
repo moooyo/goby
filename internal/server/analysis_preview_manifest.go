@@ -22,9 +22,6 @@ import (
 // that produced its BIFs. The caller owns a successful lease and must retain it
 // until its final source/task check completes. This method performs no extraction.
 func (r *mediaAnalysisRuntime) acquirePreviewManifest(ctx context.Context, references []library.AnalysisPreview, work *library.AnalysisWork) (result *analysiscache.Lease, resultErr error) {
-	if ctx == nil {
-		return nil, library.ErrInvalidInput
-	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

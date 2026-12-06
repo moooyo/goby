@@ -1011,7 +1011,7 @@ func (s *Store) dispatchPendingTargetedScan(libraryID string) {
 // deferred due to queue capacity or transient publication barriers.
 func (s *Store) dispatchPendingTargetedScans(completedLibraryID string) {
 	s.dispatchPendingTargetedScan(completedLibraryID)
-	if s == nil || s.closing.Load() || s.ctx.Err() != nil || s.pool == nil {
+	if s.closing.Load() || s.ctx.Err() != nil || s.pool == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, 2*time.Second)

@@ -31,13 +31,6 @@ type SubtitlePreextractCursor struct {
 	ItemID    string
 }
 
-// ListEmbeddedTextSubtitleCandidates returns newest-first video items that
-// contain embedded text subtitle streams eligible for durable pre-extraction.
-func (s *Store) ListEmbeddedTextSubtitleCandidates(ctx context.Context, limit int) ([]SubtitlePreextractCandidate, error) {
-	candidates, _, err := s.ListEmbeddedTextSubtitleCandidatesAfter(ctx, nil, limit)
-	return candidates, err
-}
-
 // ListEmbeddedTextSubtitleCandidatesAfter returns one newest-first page of
 // eligible video items strictly after cursor (when non-nil) together with the
 // cursor for the next page (nil when the catalog end is reached).

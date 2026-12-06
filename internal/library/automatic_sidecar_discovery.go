@@ -4,6 +4,8 @@ import (
 	"context"
 	"strings"
 	"sync"
+
+	"github.com/moooyo/goby/internal/identity"
 )
 
 const maxAutomaticDiscoveryHints = 512
@@ -64,20 +66,70 @@ func (hints *automaticDiscoveryHints) invalidate() {
 	}
 }
 
-func (s *Store) prepareAutomaticSidecars(ctx context.Context, fence AnalysisFence, libraryID, taskKey, statement string) error {
-	if !metadataIdentifier(libraryID) || fence == nil {
+func (s *Store) withAnalysisFence(ctx context.Context, fence AnalysisFence, callback func(OwnedTx) error) error {
+	if fence == nil || callback == nil {
 		return ErrInvalidInput
 	}
 	if err := analysisContext(ctx); err != nil {
 		return err
 	}
-	key := automaticDiscoveryKey{libraryID: libraryID, taskKey: taskKey}
-	var generation uint64
-	prepared := false
-	err := s.WithOwnedTx(ctx, func(tx OwnedTx) error {
+	return s.WithOwnedTx(ctx, func(tx OwnedTx) error {
 		if err := fence(tx); err != nil {
 			return err
 		}
+		if err := callback(tx); err != nil {
+			return err
+		}
+		if err := fence(tx); err != nil {
+			return err
+		}
+		return analysisContext(ctx)
+	})
+}
+
+func (s *Store) withNativeAdministratorTx(ctx context.Context, actor identity.Principal, callback func(OwnedTx) error) error {
+	if err := analysisContext(ctx); err != nil {
+		return err
+	}
+	return s.WithOwnedTx(ctx, func(tx OwnedTx) error {
+		administrator := catalogAdministrator{actor: actor, audience: identity.AdministratorNative}
+		authorization := catalogAuthorizationTx{tx: tx}
+		if err := administrator.check(ctx, authorization, true); err != nil {
+			return err
+		}
+		if err := callback(tx); err != nil {
+			return err
+		}
+		if err := administrator.check(ctx, authorization, false); err != nil {
+			return err
+		}
+		return analysisContext(ctx)
+	})
+}
+
+func checkSidecarQueueActor(ctx context.Context, tx OwnedTx, actorUserID, actorSessionID string, requireActor, lock bool) error {
+	if actorUserID == "" && actorSessionID == "" {
+		if requireActor {
+			return ErrForbidden
+		}
+		return nil
+	}
+	if actorUserID == "" || actorSessionID == "" {
+		return ErrForbidden
+	}
+	actor := identity.Principal{Kind: "admin", SessionID: actorSessionID, User: identity.User{ID: actorUserID}}
+	administrator := catalogAdministrator{actor: actor, audience: identity.AdministratorNative}
+	return administrator.check(ctx, catalogAuthorizationTx{tx: tx}, lock)
+}
+
+func (s *Store) prepareAutomaticSidecars(ctx context.Context, fence AnalysisFence, libraryID, taskKey, statement string) error {
+	if !metadataIdentifier(libraryID) || fence == nil {
+		return ErrInvalidInput
+	}
+	key := automaticDiscoveryKey{libraryID: libraryID, taskKey: taskKey}
+	var generation uint64
+	prepared := false
+	err := s.withAnalysisFence(ctx, fence, func(tx OwnedTx) error {
 		var known bool
 		generation, known = s.automaticDiscovery.lookup(key)
 		if !known {
@@ -86,10 +138,7 @@ func (s *Store) prepareAutomaticSidecars(ctx context.Context, fence AnalysisFenc
 			}
 			prepared = true
 		}
-		if err := fence(tx); err != nil {
-			return err
-		}
-		return analysisContext(ctx)
+		return nil
 	})
 	if err == nil && prepared {
 		s.automaticDiscovery.remember(key, generation)

@@ -21,11 +21,7 @@ import (
 const maxAdminMediaAnalysisBodyBytes = 64 << 10
 
 func adminMediaAnalysisInputError(w http.ResponseWriter, r *http.Request, fields map[string]string) {
-	requestID, _ := r.Context().Value(requestIDKey).(string)
-	jsonResponse(w, http.StatusBadRequest, map[string]any{
-		"Error":     map[string]any{"Code": "invalid_input", "Message": "Check the media analysis request fields.", "Fields": fields},
-		"RequestId": requestID,
-	})
+	apiFieldError(w, r, "Check the media analysis request fields.", fields)
 }
 
 func adminMediaAnalysisNoQuery(w http.ResponseWriter, r *http.Request) bool {

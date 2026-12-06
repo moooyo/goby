@@ -56,7 +56,7 @@ export function BackgroundPreviewEditorDialog({ itemId, itemName, currentUserId,
   const startTicks = draft === '' ? null : secondsToTicks(draft);
   const startError = startTicks === undefined ? '请输入非负秒数，最多保留 7 位小数；留空使用自动规则。'
     : saved && startTicks !== null && startTicks >= saved.DurationTicks ? '起点必须早于影片结束时间。' : fieldError(error, 'StartTicks');
-  const invalid = startTicks === undefined || Boolean(saved && startTicks !== null && startTicks !== undefined && startTicks >= saved.DurationTicks);
+  const invalid = startTicks === undefined || Boolean(saved && startTicks !== null && startTicks >= saved.DurationTicks);
   const disabled = Boolean(busy) || loading || review || Boolean(pending) || active(current);
   const canGenerate = !disabled && !dirty && Boolean(saved && saved.DurationTicks > 0) && !invalid;
   useUserDraftNavigation(dirty || Boolean(pending), Boolean(busy), onNavigationGuardChange, '离开背景短片编辑？未保存的起点将被丢弃，尚未确认的生成请求会保留供下次核对。');

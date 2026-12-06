@@ -21,10 +21,6 @@ const (
 
 var ErrSubtitleTimelineUnsupported = errors.New("subtitle timeline source is unsupported")
 
-func IsSubtitleTimelineProfile(profile string) bool {
-	return profile == SubtitleTimelineProfile || profile == SubtitleTimelineExternalProfile
-}
-
 // SubtitleTimelineInterval is visible subtitle coverage on the source playback
 // clock. Intervals are half-open and never contain invented gap coverage.
 type SubtitleTimelineInterval struct {

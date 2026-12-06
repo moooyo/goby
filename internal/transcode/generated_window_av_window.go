@@ -232,10 +232,9 @@ func GeneratedWindowAVEligible(p Plan) bool {
 		default:
 			return false
 		}
-	} else if p.AudioCodec != "" {
-		return false
+		return true
 	}
-	return true
+	return p.AudioCodec == ""
 }
 
 // GeneratedWindowAVNativeClockEligible checks that a concrete window Plan
@@ -251,10 +250,7 @@ func GeneratedWindowAVNativeClockEligible(p Plan) bool {
 	if err != nil || p.HLS.Window.EndTicks-p.StartTicks > slotTicks {
 		return false
 	}
-	if GeneratedWindowSegmentType(p) == "mpegts" && p.DurationTicks*generatedWindowNativeClockRate >= generatedWindowNativeClockHalfWrap*ticksPerSecond {
-		return false
-	}
-	return true
+	return GeneratedWindowSegmentType(p) != "mpegts" || p.DurationTicks*generatedWindowNativeClockRate < generatedWindowNativeClockHalfWrap*ticksPerSecond
 }
 
 func generatedWindowAVSourceAnchor(p Plan, clock HLSMuxClock) (*big.Rat, error) {

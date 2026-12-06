@@ -363,7 +363,7 @@ func (g *Governor) acquire(ctx context.Context, route Route, class Class) (*requ
 // The private prepared route changes only key preparation. Every chunk still
 // enters the same cancellation, capacity, queue, and fairness checks.
 func (g *Governor) acquirePrepared(ctx context.Context, route preparedRoute, class Class) (*request, error) {
-	if g == nil || ctx == nil || (class != Foreground && class != Background) || len(route.value.Roots) == 0 || len(route.value.Domains) == 0 {
+	if len(route.value.Roots) == 0 || len(route.value.Domains) == 0 {
 		return nil, ErrInvalid
 	}
 	if err := ctx.Err(); err != nil {

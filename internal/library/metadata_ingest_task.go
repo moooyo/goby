@@ -27,10 +27,7 @@ func metadataIngestUncertainOnly(err error) bool {
 	if errors.As(err, &retirement) {
 		return false
 	}
-	if errors.Is(err, errMetadataIngestChanged) || ordinarySidecarSourceChange(err) {
-		return true
-	}
-	return false
+	return errors.Is(err, errMetadataIngestChanged) || ordinarySidecarSourceChange(err)
 }
 
 type localIngestPhase string

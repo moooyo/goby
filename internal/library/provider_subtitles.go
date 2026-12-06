@@ -238,14 +238,6 @@ func (s *Store) RegisterDownloadedSubtitle(ctx context.Context, actor identity.P
 	return s.registerDownloadedSubtitle(ctx, &actor, itemID, download)
 }
 
-// RegisterDownloadedSubtitleAsUser preserves ordinary login policy checks.
-func (s *Store) RegisterDownloadedSubtitleAsUser(ctx context.Context, actor identity.Principal, itemID string, download providers.SubtitleDownload) error {
-	if actor.Kind != "emby" || actor.ApplicationKeyID != 0 || actor.ClientSessionID != "" {
-		return ErrForbidden
-	}
-	return s.registerDownloadedSubtitle(ctx, &actor, itemID, download)
-}
-
 // RegisterDownloadedSubtitleForSource binds a selected remote result to the
 // exact media snapshot that was authorized when its selection token was issued.
 func (s *Store) RegisterDownloadedSubtitleForSource(ctx context.Context, actor identity.Principal, itemID, expectedSourceTag string, download providers.SubtitleDownload) error {

@@ -88,10 +88,6 @@ func implementedFeatures() map[string]bool {
 	return map[string]bool{"UserManagement": true, "SessionManagement": true, "ApplicationKeys": true, "LibraryManagement": true, "MetadataEditing": true, "Playback": true, "Transcoding": false, "HardwareDecoding": false, "HardwareEncoding": false}
 }
 
-func (s *Server) runtimeFeatures() map[string]bool {
-	return featuresForTranscoding(s.transcodingStatus())
-}
-
 func featuresForTranscoding(status transcodingStatus) map[string]bool {
 	features := implementedFeatures()
 	features["Transcoding"] = status.Available

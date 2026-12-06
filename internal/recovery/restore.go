@@ -123,10 +123,6 @@ func (a *Archive) restoreIntoWithHost(ctx context.Context, target *pgxpool.Pool,
 	return result, nil
 }
 
-func normalizeRestoredIdentity(ctx context.Context, tx pgx.Tx, master []byte, targetConfig config.Config) (RestoredDatabase, error) {
-	return normalizeRestoredIdentityWithHost(ctx, tx, master, targetConfig, settings.TargetHostSettings{})
-}
-
 func normalizeRestoredIdentityWithHost(ctx context.Context, tx pgx.Tx, master []byte, targetConfig config.Config, host settings.TargetHostSettings) (RestoredDatabase, error) {
 	var result RestoredDatabase
 	if _, err := identity.ValidateApplicationKeyRecovery(ctx, tx, master); err != nil {

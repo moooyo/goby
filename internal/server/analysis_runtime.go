@@ -45,7 +45,7 @@ type mediaAnalysisOperation struct {
 }
 
 func newMediaAnalysisRuntime(ctx context.Context, server *Server) (*mediaAnalysisRuntime, error) {
-	if ctx == nil || server == nil || server.library == nil {
+	if server.library == nil {
 		return nil, library.ErrUnavailable
 	}
 	if err := server.cfg.MediaAnalysis.Validate(); err != nil {
@@ -227,7 +227,7 @@ func (r *mediaAnalysisRuntime) Status() adminMediaAnalysisRuntimeStatus {
 }
 
 func (r *mediaAnalysisRuntime) enter(ctx context.Context) (context.Context, func(), error) {
-	if r == nil || ctx == nil {
+	if r == nil {
 		return nil, nil, library.ErrUnavailable
 	}
 	if err := ctx.Err(); err != nil {

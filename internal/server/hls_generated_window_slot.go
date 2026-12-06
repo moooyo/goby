@@ -30,7 +30,7 @@ func (h *hlsRuntime) generatedWindowSlot(ctx context.Context, session *hlsSessio
 func (h *hlsRuntime) generatedWindowSlotResource(ctx context.Context, session *hlsSession, source *os.File, sourceInfo media.Info, graphID string, resource hlsGeneratedWindowResource) (hlsGeneratedWindowBinding, hlsArtifactReader, error) {
 	number, variant := resource.number, resource.variant
 	var empty hlsGeneratedWindowBinding
-	if ctx == nil || session == nil {
+	if session == nil {
 		return empty, nil, transcode.ErrInvalidOptions
 	}
 	var gate *hlsAdmissionGate
@@ -579,7 +579,7 @@ func (h *hlsRuntime) hasCachedGeneratedWindowSlot(session *hlsSession, graphID s
 
 func (h *hlsRuntime) openCachedGeneratedWindowResource(ctx context.Context, session *hlsSession, graphID string, resource hlsGeneratedWindowResource) (hlsGeneratedWindowBinding, hlsArtifactReader, bool, error) {
 	var empty hlsGeneratedWindowBinding
-	if h == nil || ctx == nil || session == nil || graphID == "" {
+	if h == nil || session == nil || graphID == "" {
 		return empty, nil, false, transcode.ErrInvalidOptions
 	}
 	session.mu.Lock()
@@ -687,7 +687,7 @@ func (h *hlsRuntime) verifyGeneratedWindowDirectPin(ctx context.Context, session
 	if pin == nil {
 		return nil, transcode.ErrOutputUnavailable
 	}
-	if ctx == nil || session == nil {
+	if session == nil {
 		return nil, transcode.ErrInvalidOptions
 	}
 	if err := ctx.Err(); err != nil {

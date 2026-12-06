@@ -173,10 +173,6 @@ func (s *Store) withSubtitlePrimarySource(ctx context.Context, primary indexedMe
 	return ctx.Err()
 }
 
-func (s *Store) readSubtitleSnapshot(ctx context.Context, userID, itemID, sourceID string, index int) (indexedMediaSource, storedSubtitle, error) {
-	return s.readSubtitleSnapshotFor(ctx, Subject{UserID: userID}, itemID, sourceID, index)
-}
-
 func (s *Store) readSubtitleSnapshotFor(ctx context.Context, subject Subject, itemID, sourceID string, index int) (indexedMediaSource, storedSubtitle, error) {
 	primary, tracks, err := s.readSubtitleSnapshotsFor(ctx, subject, itemID, sourceID, []int{index}, false)
 	if err != nil {

@@ -391,9 +391,6 @@ func providerQuery(detail ItemMetadataDetail) providers.Query {
 	return query
 }
 
-// OnlineQuery exposes only the facts required for a remote search.
-func OnlineQuery(detail ItemMetadataDetail) providers.Query { return providerQuery(detail) }
-
 func resolveProviderQuery(ctx context.Context, tx pgx.Tx, detail ItemMetadataDetail) (providers.Query, error) {
 	query := providerQuery(detail)
 	if detail.Type != "Season" && detail.Type != "Episode" {

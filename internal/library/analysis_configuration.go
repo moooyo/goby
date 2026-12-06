@@ -45,14 +45,33 @@ func ValidateLegacyAnalysisProfile(profile AnalysisProfile) error {
 }
 
 func validateAnalysisProfileLimits(profile AnalysisProfile) error {
-	if profile.PreviewIntervalSeconds < 2 || profile.PreviewIntervalSeconds > 120 ||
-		profile.PreviewQuality < 40 || profile.PreviewQuality > 95 ||
-		profile.MaxSourceBytes < 1 || profile.MaxSourceBytes > 1<<40 ||
-		profile.MaxItemRuntimeSeconds < 1 || profile.MaxItemRuntimeSeconds > 7200 ||
-		profile.FeatureCacheMaxBytes < 1<<20 || profile.FeatureCacheMaxBytes > 512<<20 {
+	return validateAnalysisProfileBounds(profile.PreviewIntervalSeconds, profile.PreviewQuality,
+		profile.MaxSourceBytes, profile.MaxItemRuntimeSeconds, profile.FeatureCacheMaxBytes)
+}
+
+func validateAnalysisProfileBounds(previewIntervalSeconds, previewQuality int, maxSourceBytes int64, maxItemRuntimeSeconds int, featureCacheMaxBytes int64) error {
+	if previewIntervalSeconds < 2 || previewIntervalSeconds > 120 ||
+		previewQuality < 40 || previewQuality > 95 ||
+		maxSourceBytes < 1 || maxSourceBytes > 1<<40 ||
+		maxItemRuntimeSeconds < 1 || maxItemRuntimeSeconds > 7200 ||
+		featureCacheMaxBytes < 1<<20 || featureCacheMaxBytes > 512<<20 {
 		return fmt.Errorf("%w: invalid media analysis profile", ErrInvalidInput)
 	}
 	return nil
+}
+
+func validateAnalysisReasonList(reasons []string, allowed func(string) bool) bool {
+	if reasons == nil {
+		return false
+	}
+	seen := make(map[string]bool, len(reasons))
+	for _, reason := range reasons {
+		if !allowed(reason) || seen[reason] {
+			return false
+		}
+		seen[reason] = true
+	}
+	return true
 }
 
 // DecodeAnalysisIntroSkipperOptions preserves the exact closed settings shape

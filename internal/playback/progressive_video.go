@@ -398,10 +398,8 @@ func progressiveVideoExactFrameRate(value float64) bool {
 		return false
 	}
 	text := strconv.FormatFloat(value, 'f', -1, 64)
-	if position := strings.IndexByte(text, '.'); position >= 0 && len(text)-position-1 > 6 {
-		return false
-	}
-	return true
+	position := strings.IndexByte(text, '.')
+	return position < 0 || len(text)-position-1 <= 6
 }
 
 type progressiveVideoAudio struct {

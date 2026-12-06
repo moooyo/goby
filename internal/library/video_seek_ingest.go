@@ -60,13 +60,6 @@ const videoSeekIngestEligibleSQL = `q.indexes IS NULL AND q.index_version=$2 AND
 	AND i.type IN ('Movie','Episode') AND NOT i.is_folder AND i.media IS NOT NULL
 	AND COALESCE(i.media->'VideoSeekIndexes','null'::jsonb) IN ('null'::jsonb,'[]'::jsonb)`
 
-// SnapshotVideoSeekIngestChildren sees only current, due work from completed
-// movie and TV scans. Playback yields are deliberately not a snapshot filter;
-// the same durable child must be able to retry. The task shares one analysis slot.
-func SnapshotVideoSeekIngestChildren(tx OwnedTx, runID string) (int64, error) {
-	return SnapshotVideoSeekIngestChildrenForLibraries(tx, runID, nil)
-}
-
 // SnapshotVideoSeekIngestChildrenForLibraries restricts video-seek / audio-timing
 // child snapshotting to libraryIDs when non-nil.
 func SnapshotVideoSeekIngestChildrenForLibraries(tx OwnedTx, runID string, libraryIDs []string) (int64, error) {

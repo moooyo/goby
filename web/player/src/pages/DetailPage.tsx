@@ -7,14 +7,14 @@ import { PosterPreviewTarget } from '../components/PosterPreview';
 import { useApp } from '../context';
 import { api, ApiError } from '../lib/api';
 import { useLibraryRefresh } from '../lib/libraryRefresh';
-import { subtitleLabel } from '../lib/format';
+import { formatDuration, lookupLanguageName, subtitleLabel } from '../lib/format';
 import { useArtworkAccent } from '../lib/artworkAccent';
 import { savedPage, savePage } from '../lib/navigation';
 import { availablePlayers, effectivePlayer } from '../lib/players';
 import { mediaFormatMarks, videoDynamicRange, videoHUD, videoResolution } from '../lib/mediaFormat';
 import { getItemPreferences, isPlayableSubtitle, loadItemPreferences, resolveItemPreferences, setItemPreferences } from '../lib/preferences';
 import type { ItemPreferences, MediaItem, MediaPerson, MediaStream, Quality } from '../types';
-import { clock } from './playerUtils';
+import { clamp, clock } from './playerUtils';
 import './detail.css';
 
 const ticksPerSecond = 10_000_000;
@@ -23,19 +23,12 @@ const loadError = '无法载入影片，请检查服务器连接或访问权限�
 const episodeLoadError = '无法载入剧集，请检查服务器连接后重试。';
 const inSeason = (episode: MediaItem, season: string) => !season || episode.SeasonId === season || episode.ParentId === season;
 const playableEpisode = (episode: MediaItem | undefined): episode is MediaItem => !!episode && !episode.IsMissing && episode.CanPlay !== false;
-const clamp = (value: number, min = 0, max = 1) => Math.min(max, Math.max(min, value));
 const progressOf = (item: MediaItem) => clamp(item.UserData?.PlayedPercentage != null
   ? item.UserData.PlayedPercentage / 100
-  : (item.UserData?.PlaybackPositionTicks ?? 0) / (item.RunTimeTicks || 1));
+  : (item.UserData?.PlaybackPositionTicks ?? 0) / (item.RunTimeTicks || 1), 0, 1);
 const settle = <T,>(promise: Promise<T>): Promise<{ ok: true; value: T } | { ok: false; reason: unknown }> =>
   promise.then(value => ({ ok: true as const, value }), reason => ({ ok: false as const, reason }));
 const runtime = (ticks?: number) => ticks ? `${Math.round(ticks / ticksPerSecond / 60)} 分钟` : '';
-const movieRuntime = (ticks?: number) => {
-  if (!ticks) return '';
-  const minutes = Math.max(1, Math.round(ticks / ticksPerSecond / 60));
-  const hours = Math.floor(minutes / 60);
-  return hours ? `${hours} 小时${minutes % 60 ? ` ${String(minutes % 60).padStart(2, '0')} 分` : ''}` : `${minutes} 分钟`;
-};
 const timecode = (seconds: number) => {
   const value = Math.max(0, Math.floor(seconds));
   return [Math.floor(value / 3600), Math.floor(value / 60) % 60, value % 60].map(part => String(part).padStart(2, '0')).join(':');
@@ -44,9 +37,7 @@ const bitrate = (value?: number) => value ? `${Number((value / 1_000_000).toFixe
 const subtitleCodecNames: Record<string, string> = { hdmv_pgs_subtitle: 'PGS', pgssub: 'PGS', pgs: 'PGS', dvd_subtitle: 'DVD', dvdsub: 'DVD', subrip: 'SRT', webvtt: 'WebVTT', mov_text: 'TX3G' };
 const subtitleCodec = (codec = '') => subtitleCodecNames[codec.toLowerCase()] ?? codec.toUpperCase();
 const streamList = (item: MediaItem) => item.MediaSources?.[0]?.MediaStreams ?? item.MediaStreams ?? [];
-const resolution = videoResolution;
-const languageNames: Record<string, string> = { chi: '中文', zho: '中文', zh: '中文', 'zh-cn': '简体中文', 'zh-tw': '繁體中文', eng: '英语', en: '英语', jpn: '日语', ja: '日语', kor: '韩语', ko: '韩语', fre: '法语', fra: '法语', fr: '法语', ger: '德语', deu: '德语', de: '德语', spa: '西班牙语', es: '西班牙语', und: '未标注语言' };
-const language = (stream: MediaStream) => stream.DisplayLanguage || languageNames[(stream.Language ?? '').toLowerCase()] || stream.Language || '未标注语言';
+const language = (stream: MediaStream) => stream.DisplayLanguage || lookupLanguageName(stream.Language) || stream.Language || '未标注语言';
 const channels = (stream: MediaStream) => stream.ChannelLayout ?? (stream.Channels === 6 ? '5.1' : stream.Channels === 8 ? '7.1' : stream.Channels === 2 ? '立体声' : stream.Channels ? `${stream.Channels} 声道` : '');
 const timelineAudioSpec = (stream: MediaStream) => {
   const codec = stream.Codec?.toLowerCase() === 'truehd'
@@ -682,7 +673,7 @@ export function DetailPage({ id }: { id: string }) {
   if (!item) return <div className="detail-loading" role="status">{error ? <><h1>{error === unavailableError ? '影片不可用' : '无法载入影片'}</h1><p>{error}</p><button onClick={() => setReload(value => value + 1)}>重试</button><button onClick={() => navigate({ page: 'home' })}>返回首页</button></> : <><span className="detail-loading-ring" /><p>正在载入影片</p></>}</div>;
 
   const qualityOptions: MenuOption[] = [
-    { value: 'original', label: '原画', selectedLabel: ['原画', [resolution(video), videoDynamicRange(video)].filter(Boolean).join(' ')].filter(Boolean).join(' · '), description: [[resolution(video), videoDynamicRange(video)].filter(Boolean).join(' '), bitrate(source?.Bitrate)].filter(Boolean).join(' · ') || '保留片源画质，按设备能力匹配播放方式', isDefault: prefs.quality === 'original' },
+    { value: 'original', label: '原画', selectedLabel: ['原画', [videoResolution(video), videoDynamicRange(video)].filter(Boolean).join(' ')].filter(Boolean).join(' · '), description: [[videoResolution(video), videoDynamicRange(video)].filter(Boolean).join(' '), bitrate(source?.Bitrate)].filter(Boolean).join(' · ') || '保留片源画质，按设备能力匹配播放方式', isDefault: prefs.quality === 'original' },
     ...(((video?.Width ?? 0) >= 3800 || (video?.Height ?? 0) >= 2100 || quality === '1080p') ? [{ value: '1080p', label: '1080p', selectedLabel: '1080p · 20 Mbps', description: '20 Mbps · 服务器转码', isDefault: prefs.quality === '1080p' }] : []),
     { value: '720p', label: '720p', selectedLabel: '720p · 8 Mbps', description: '8 Mbps · 服务器转码', isDefault: prefs.quality === '720p' },
     { value: '480p', label: '480p', selectedLabel: '480p · 3 Mbps', description: '3 Mbps · 服务器转码', isDefault: prefs.quality === '480p' },
@@ -703,7 +694,7 @@ export function DetailPage({ id }: { id: string }) {
         <div className="detail-meta">
           {item.CommunityRating != null && <span className="detail-rating"><Icon name="star" size={17} />{item.CommunityRating.toFixed(1)}</span>}
           {item.ProductionYear && <span>{item.ProductionYear}</span>}
-          <span>{series ? effectiveSeasons.length ? `${effectiveSeasons.length} 季` : '' : movieRuntime(item.RunTimeTicks)}</span>
+          <span>{series ? effectiveSeasons.length ? `${effectiveSeasons.length} 季` : '' : formatDuration(item.RunTimeTicks)}</span>
           {item.OfficialRating && <span className="detail-certificate">{item.OfficialRating}</span>}
           {finishTime && <span className="detail-finish">预计 {finishTime} 结束</span>}
         </div>

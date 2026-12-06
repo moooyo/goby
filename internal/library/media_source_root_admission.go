@@ -101,7 +101,7 @@ func (c *mediaSourceRootHintCache) clear() {
 }
 
 func (s *Store) readMediaSourceRootHintCached(ctx context.Context, itemID string) (mediaSourceRootHint, bool, error) {
-	if s == nil || s.pool == nil || itemID == "" || len(itemID) > 256 || strings.ContainsRune(itemID, '\x00') {
+	if itemID == "" || len(itemID) > 256 || strings.ContainsRune(itemID, '\x00') {
 		return mediaSourceRootHint{}, false, ErrUnavailable
 	}
 	if taskSourceGrant(ctx) == nil {

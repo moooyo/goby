@@ -13,16 +13,6 @@ import (
 	"github.com/moooyo/goby/internal/identity"
 )
 
-func checkEpisodeRosterActor(ctx context.Context, tx pgx.Tx, actor identity.Principal, lock bool) error {
-	if err := identity.CheckAdministrator(ctx, tx, actor, identity.AdministratorNative, lock); err != nil {
-		if errors.Is(err, identity.ErrUnauthorized) {
-			return errors.Join(ErrForbidden, err)
-		}
-		return err
-	}
-	return nil
-}
-
 func (s *Store) GetEpisodeRoster(ctx context.Context, actor identity.Principal, seriesID string) (EpisodeRosterDetail, error) {
 	if s == nil || s.pool == nil {
 		return EpisodeRosterDetail{}, ErrUnavailable
@@ -35,14 +25,14 @@ func (s *Store) GetEpisodeRoster(ctx context.Context, actor identity.Principal, 
 		return EpisodeRosterDetail{}, err
 	}
 	defer rollback(tx)
-	if err := checkEpisodeRosterActor(ctx, tx, actor, false); err != nil {
+	if err := checkMediaOperationActor(ctx, tx, actor, false); err != nil {
 		return EpisodeRosterDetail{}, err
 	}
 	detail, _, err := readEpisodeRoster(ctx, tx, seriesID, false)
 	if err != nil {
 		return EpisodeRosterDetail{}, err
 	}
-	if err := checkEpisodeRosterActor(ctx, tx, actor, false); err != nil {
+	if err := checkMediaOperationActor(ctx, tx, actor, false); err != nil {
 		return EpisodeRosterDetail{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -174,7 +164,7 @@ func (s *Store) mutateEpisodeRoster(ctx context.Context, actor identity.Principa
 		return EpisodeRosterDetail{}, err
 	}
 	defer rollback(tx)
-	if err := checkEpisodeRosterActor(ctx, tx, actor, true); err != nil {
+	if err := checkMediaOperationActor(ctx, tx, actor, true); err != nil {
 		return EpisodeRosterDetail{}, err
 	}
 	// Lock the physical series first, then read the optional roster in a fresh
@@ -191,7 +181,7 @@ func (s *Store) mutateEpisodeRoster(ctx context.Context, actor identity.Principa
 		return EpisodeRosterDetail{}, ErrRevisionConflict
 	}
 	if withdraw && detail.State != "active" || !withdraw && detail.State == "active" && detail.Source.SHA256 == digest {
-		if err := checkEpisodeRosterActor(ctx, tx, actor, false); err != nil {
+		if err := checkMediaOperationActor(ctx, tx, actor, false); err != nil {
 			return EpisodeRosterDetail{}, err
 		}
 		if err := tx.Commit(ctx); err != nil {
@@ -286,7 +276,7 @@ func (s *Store) mutateEpisodeRoster(ctx context.Context, actor identity.Principa
 	if detail.Revision != strconv.FormatInt(next, 10) {
 		return EpisodeRosterDetail{}, ErrUnavailable
 	}
-	if err := checkEpisodeRosterActor(ctx, tx, actor, false); err != nil {
+	if err := checkMediaOperationActor(ctx, tx, actor, false); err != nil {
 		return EpisodeRosterDetail{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {

@@ -157,11 +157,7 @@ func (s *Server) revokeAdminSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func adminSessionInputError(w http.ResponseWriter, r *http.Request, fields map[string]string) {
-	requestID, _ := r.Context().Value(requestIDKey).(string)
-	jsonResponse(w, http.StatusBadRequest, map[string]any{
-		"Error":     map[string]any{"Code": "invalid_input", "Message": "Check the session request fields.", "Fields": fields},
-		"RequestId": requestID,
-	})
+	apiFieldError(w, r, "Check the session request fields.", fields)
 }
 
 func (s *Server) adminSessionError(w http.ResponseWriter, r *http.Request, err error) {

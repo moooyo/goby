@@ -13,14 +13,6 @@ const (
 	ApplicationMaxConns           = DataMaxConns + PlaybackControlMaxConns
 )
 
-// OpenPlaybackControl reserves application capacity for authenticated playback
-// Ping and Stopped routes. The catalog owner remains inside DataMaxConns; the
-// generation's hijacked deployment lease adds one physical connection outside
-// these application pools, as it did before capacity was partitioned.
-func OpenPlaybackControl(ctx context.Context, url string) (*pgxpool.Pool, error) {
-	return openPool(ctx, url, PlaybackControlMaxConns, "goby-playback-control")
-}
-
 // OpenPlaybackControlFor derives the reserved pool from the generation's
 // already-bound data configuration, including a recovery candidate's database,
 // schema, TLS, and connection policy. It never reinterprets a deployment URL.

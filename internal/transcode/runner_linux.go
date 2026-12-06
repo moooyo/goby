@@ -498,6 +498,66 @@ func transcodeSourceUnchanged(input *os.File, before os.FileInfo) bool {
 	return ok && a.Ctim == b.Ctim
 }
 
+func resolveExecutable(path string) (string, error) {
+	if path == "" || strings.ContainsAny(path, "\x00\r\n") {
+		return "", ErrStart
+	}
+	executable, err := exec.LookPath(path)
+	if err != nil || !filepath.IsAbs(executable) {
+		return "", ErrStart
+	}
+	return executable, nil
+}
+
+func validateSourceEndpointIdentity(source *os.File, expected string) error {
+	if source == nil || expected == "" {
+		return ErrInvalidInput
+	}
+	info, err := source.Stat()
+	if err != nil {
+		return ErrInvalidInput
+	}
+	identity, err := media.VideoSeekSourceIdentity(info)
+	if err != nil || identity != expected {
+		return ErrInvalidInput
+	}
+	return nil
+}
+
+// runRetiredProcessGroup runs cmd in its own process group and pins the leader
+// PID with WNOWAIT until all descendants have been signalled before Wait reaps.
+func runRetiredProcessGroup(ctx context.Context, cmd *exec.Cmd) (runErr, waitErr, signalErr error) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = time.Second
+	var groupMu sync.Mutex
+	retired := false
+	cmd.Cancel = func() error {
+		groupMu.Lock()
+		defer groupMu.Unlock()
+		if retired {
+			return os.ErrProcessDone
+		}
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
+	runErr = media.RunProcessWithRetirement(ctx, cmd, func() error {
+		waitErr = waitWithoutReaping(cmd.Process.Pid)
+		groupMu.Lock()
+		defer groupMu.Unlock()
+		if !errors.Is(waitErr, syscall.ECHILD) {
+			if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+				signalErr = err
+			}
+		}
+		retired = true
+		return errors.Join(waitErr, signalErr)
+	})
+	return runErr, waitErr, signalErr
+}
+
 func waitWithoutReaping(pid int) error {
 	// Linux siginfo_t is 128 bytes on every supported Linux architecture.
 	// We only need the syscall's completion and intentionally do not decode

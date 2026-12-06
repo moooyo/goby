@@ -34,7 +34,7 @@ func (s *Store) QueueSubtitleTimelines(ctx context.Context, actor identity.Princ
 		fingerprint = hex.EncodeToString(hash[:])
 	}
 	var result SubtitleTimelineQueueResult
-	err = s.withSubtitleTimelineAdministrator(ctx, actor, func(tx OwnedTx) error {
+	err = s.withNativeAdministratorTx(ctx, actor, func(tx OwnedTx) error {
 		// The unique catalog owner session serializes all receipt admissions.
 		if requestID != "" {
 			var previous string
@@ -109,27 +109,6 @@ func (s *Store) QueueSubtitleTimelines(ctx context.Context, actor identity.Princ
 	return result, err
 }
 
-func withSubtitleTimelineFence(ctx context.Context, s *Store, fence AnalysisFence, callback func(OwnedTx) error) error {
-	if fence == nil || callback == nil {
-		return ErrInvalidInput
-	}
-	if err := analysisContext(ctx); err != nil {
-		return err
-	}
-	return s.WithOwnedTx(ctx, func(tx OwnedTx) error {
-		if err := fence(tx); err != nil {
-			return err
-		}
-		if err := callback(tx); err != nil {
-			return err
-		}
-		if err := fence(tx); err != nil {
-			return err
-		}
-		return analysisContext(ctx)
-	})
-}
-
 // PrepareAutomaticSubtitleTimelines only inserts absent records. Neither
 // scans nor configuration/source changes reset a completed or failed artifact.
 func (s *Store) PrepareAutomaticSubtitleTimelines(ctx context.Context, fence AnalysisFence, libraryID string) error {
@@ -144,7 +123,7 @@ func (s *Store) PrepareAutomaticSubtitleTimelines(ctx context.Context, fence Ana
 // dedicated event remains unconsumed while this run is active and schedules a
 // fresh child snapshot after completion, without creating a private goroutine.
 func (s *Store) RequestSubtitleTimelineContinuation(ctx context.Context, fence AnalysisFence, libraryID string) error {
-	return withSubtitleTimelineFence(ctx, s, fence, func(tx OwnedTx) error {
+	return s.withAnalysisFence(ctx, fence, func(tx OwnedTx) error {
 		var pending bool
 		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM subtitle_timeline_queue q JOIN items i ON i.id=q.item_id
    JOIN libraries l ON l.id=i.library_id WHERE i.library_id=$1 AND q.requested_revision>q.completed_revision
@@ -162,7 +141,7 @@ func (s *Store) RequestSubtitleTimelineContinuation(ctx context.Context, fence A
 // must then drain its accepted queue instead of yielding to an absent trigger.
 func (s *Store) SubtitleTimelineBatchCanYield(ctx context.Context, fence AnalysisFence) (bool, error) {
 	var allowed bool
-	err := withSubtitleTimelineFence(ctx, s, fence, func(tx OwnedTx) error {
+	err := s.withAnalysisFence(ctx, fence, func(tx OwnedTx) error {
 		return tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM task_definitions d JOIN task_triggers t ON t.task_id=d.id
    WHERE d.key=$1 AND d.enabled AND t.retired_at IS NULL AND t.calculation_error=''
     AND t.kind='system_event' AND t.system_event=$2)`, TaskSubtitleTimelineGenerationKey, string(systemevents.SubtitleTimelineGenerationRequested)).Scan(&allowed)
@@ -175,7 +154,7 @@ func (s *Store) ClaimSubtitleTimeline(ctx context.Context, fence AnalysisFence, 
 		return nil, ErrInvalidInput
 	}
 	var job *SubtitleTimelineJob
-	err := withSubtitleTimelineFence(ctx, s, fence, func(tx OwnedTx) error {
+	err := s.withAnalysisFence(ctx, fence, func(tx OwnedTx) error {
 		value := SubtitleTimelineJob{LibraryID: libraryID, RunID: runID, ChildID: childID}
 		err := tx.QueryRow(`SELECT q.item_id,q.requested_revision,q.operation_id,q.force,i.name,q.actor_user_id,q.actor_session_id
    FROM subtitle_timeline_queue q JOIN items i ON i.id=q.item_id JOIN libraries l ON l.id=i.library_id
@@ -190,7 +169,7 @@ func (s *Store) ClaimSubtitleTimeline(ctx context.Context, fence AnalysisFence, 
 		if err != nil {
 			return err
 		}
-		if err := checkSubtitleTimelineActor(ctx, tx, value, true); err != nil {
+		if err := checkSidecarQueueActor(ctx, tx, value.ActorUserID, value.ActorSessionID, value.Force, true); err != nil {
 			if !errors.Is(err, ErrForbidden) {
 				return err
 			}
@@ -228,26 +207,11 @@ func (s *Store) ClaimSubtitleTimeline(ctx context.Context, fence AnalysisFence, 
 	return job, err
 }
 
-func checkSubtitleTimelineActor(ctx context.Context, tx OwnedTx, job SubtitleTimelineJob, lock bool) error {
-	if job.ActorUserID == "" && job.ActorSessionID == "" {
-		if job.Force {
-			return ErrForbidden
-		}
-		return nil
-	}
-	if job.ActorUserID == "" || job.ActorSessionID == "" {
-		return ErrForbidden
-	}
-	actor := identity.Principal{Kind: "admin", SessionID: job.ActorSessionID, User: identity.User{ID: job.ActorUserID}}
-	administrator := catalogAdministrator{actor: actor, audience: identity.AdministratorNative}
-	return administrator.check(ctx, catalogAuthorizationTx{tx: tx}, lock)
-}
-
 func validateSubtitleTimelineJob(tx OwnedTx, job SubtitleTimelineJob) (AnalysisSource, error) {
 	var revision, claimed int64
 	var forced bool
 	var state, runID, childID, sourceRevision, operationID, actorUserID, actorSessionID string
-	if err := checkSubtitleTimelineActor(context.Background(), tx, job, true); err != nil {
+	if err := checkSidecarQueueActor(context.Background(), tx, job.ActorUserID, job.ActorSessionID, job.Force, true); err != nil {
 		return AnalysisSource{}, err
 	}
 	if err := tx.QueryRow(`SELECT requested_revision,claimed_revision,state,run_id,child_id,source_revision,operation_id,actor_user_id,actor_session_id,force FROM subtitle_timeline_queue
@@ -271,7 +235,7 @@ func validateSubtitleTimelineJob(tx OwnedTx, job SubtitleTimelineJob) (AnalysisS
 	if bitmapRevision != job.BitmapRevision {
 		return AnalysisSource{}, ErrAnalysisSourceChanged
 	}
-	if err := checkSubtitleTimelineActor(context.Background(), tx, job, false); err != nil {
+	if err := checkSidecarQueueActor(context.Background(), tx, job.ActorUserID, job.ActorSessionID, job.Force, false); err != nil {
 		return AnalysisSource{}, err
 	}
 	return source, nil
@@ -279,7 +243,7 @@ func validateSubtitleTimelineJob(tx OwnedTx, job SubtitleTimelineJob) (AnalysisS
 
 func (s *Store) ValidateSubtitleTimelineJob(ctx context.Context, fence AnalysisFence, job SubtitleTimelineJob) (AnalysisSource, error) {
 	var result AnalysisSource
-	err := withSubtitleTimelineFence(ctx, s, fence, func(tx OwnedTx) error { var err error; result, err = validateSubtitleTimelineJob(tx, job); return err })
+	err := s.withAnalysisFence(ctx, fence, func(tx OwnedTx) error { var err error; result, err = validateSubtitleTimelineJob(tx, job); return err })
 	return result, err
 }
 
@@ -290,14 +254,14 @@ func (s *Store) WithSubtitleTimelinePublication(ctx context.Context, fence Analy
 	if publish == nil {
 		return ErrInvalidInput
 	}
-	return withSubtitleTimelineFence(ctx, s, fence, func(tx OwnedTx) error {
+	return s.withAnalysisFence(ctx, fence, func(tx OwnedTx) error {
 		if _, err := validateSubtitleTimelineJob(tx, job); err != nil {
 			return err
 		}
 		if err := publish(); err != nil {
 			return err
 		}
-		return checkSubtitleTimelineActor(ctx, tx, job, false)
+		return checkSidecarQueueActor(ctx, tx, job.ActorUserID, job.ActorSessionID, job.Force, false)
 	})
 }
 
@@ -305,7 +269,7 @@ func (s *Store) CompleteSubtitleTimeline(ctx context.Context, fence AnalysisFenc
 	if len(result.ErrorCode) > 128 || strings.ContainsAny(result.ErrorCode, "\r\n\x00") {
 		return ErrInvalidInput
 	}
-	return withSubtitleTimelineFence(ctx, s, fence, func(tx OwnedTx) error {
+	return s.withAnalysisFence(ctx, fence, func(tx OwnedTx) error {
 		// A newer request survives completion of the old claim. In particular a
 		// Force request arriving during generation cannot be erased by this result.
 		state := "ready"

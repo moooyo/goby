@@ -192,9 +192,6 @@ func projectGroup(episodes []Episode, selected []int, ranges map[int]Interval, e
 // one complete clock witness. It never searches metrics or band positions.
 // Each mapped interval must stay inside its immutable source cap.
 func intersectClockRanges(selected []int, caps map[int]Interval, clocks map[int]int64, o Options, budget *workBudget) (map[int]Interval, error) {
-	if budget == nil || budget.ctx == nil {
-		return nil, fmt.Errorf("%w: clock intersection budget", ErrInvalidInput)
-	}
 	if err := budget.ctx.Err(); err != nil {
 		return nil, err
 	}

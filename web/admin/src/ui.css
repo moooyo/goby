@@ -12,7 +12,6 @@
 .goby-paper-outlined{border:1px solid var(--line)}
 .goby-square{border-radius:0}
 .goby-full-width{width:100%}
-.goby-button-base{appearance:none;display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;font:inherit;color:inherit;border:0;background:transparent;text-decoration:none;cursor:pointer;vertical-align:middle;-webkit-tap-highlight-color:transparent}
 .goby-button,.goby-icon-button,.goby-menu-item,.goby-tab,.goby-segment,.goby-list-button{appearance:none;box-sizing:border-box;font-family:inherit;text-decoration:none;cursor:pointer;transition:background-color .15s ease,border-color .15s ease,color .15s ease;flex-shrink:0}
 .goby-button{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:34px;padding:6px 15px;border:1px solid transparent;border-radius:999px;background:transparent;color:var(--acc-ink);font-size:12.5px;font-weight:650;line-height:20px;white-space:nowrap;text-align:center}
 .goby-button.goby-small{min-height:30px;padding:4px 12px;font-size:12px}
@@ -36,8 +35,8 @@
 .goby-icon-button>svg{width:18px;height:18px}
 .goby-icon-button.goby-tone-primary{color:var(--acc-ink)}
 .goby-icon-button.goby-tone-error{color:var(--err)}
-.goby-button:disabled,.goby-button-base:disabled,.goby-icon-button:disabled,.goby-button[aria-disabled=true],.goby-button-base[aria-disabled=true],.goby-menu-item:disabled,.goby-tab:disabled,.goby-segment:disabled,.goby-list-button:disabled{opacity:.42;cursor:default;filter:none;pointer-events:none}
-.goby-button:focus-visible,.goby-button-base:focus-visible,.goby-icon-button:focus-visible,.goby-menu-item:focus-visible,.goby-tab:focus-visible,.goby-segment:focus-visible,.goby-list-button:focus-visible{outline:2px solid var(--acc);outline-offset:3px}
+.goby-button:disabled,.goby-icon-button:disabled,.goby-button[aria-disabled=true],.goby-menu-item:disabled,.goby-tab:disabled,.goby-segment:disabled,.goby-list-button:disabled{opacity:.42;cursor:default;filter:none;pointer-events:none}
+.goby-button:focus-visible,.goby-icon-button:focus-visible,.goby-menu-item:focus-visible,.goby-tab:focus-visible,.goby-segment:focus-visible,.goby-list-button:focus-visible{outline:2px solid var(--acc);outline-offset:3px}
 .goby-divider{height:0;width:100%;margin:0;border:0;border-top:1px solid var(--line);align-self:stretch;flex-shrink:0}
 .goby-divider-vertical{width:0;height:auto;border-top:0;border-left:1px solid var(--line)}
 .goby-chip{display:inline-flex;align-items:center;gap:5px;width:fit-content;max-width:100%;padding:2px 7px;border:1px solid transparent;border-radius:5px;background:var(--s3);color:var(--ink2);font-size:11px;line-height:18px;font-weight:500;vertical-align:middle;white-space:nowrap}
@@ -52,8 +51,6 @@
 .goby-chip-icon>svg{width:13px;height:13px}
 .goby-chip-delete{display:grid;place-items:center;flex:none;width:18px;height:18px;padding:0;border:0;border-radius:50%;background:transparent;color:inherit;font-size:17px;cursor:pointer}
 .goby-chip-delete:hover{background:var(--line)}
-.goby-avatar{display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;width:32px;height:32px;overflow:hidden;border-radius:50%;background:var(--acc-soft);color:var(--acc-ink);font-weight:700;font-size:13px}
-.goby-avatar img{width:100%;height:100%;object-fit:cover}
 .goby-field,.goby-form-control{display:flex;flex-direction:column;gap:6px;min-width:0}
 .goby-field-label{display:block;color:var(--ink2);font-size:12px;font-weight:600;line-height:18px}
 .goby-field-label.Mui-error,.goby-field-help.Mui-error{color:var(--err)}
@@ -193,9 +190,6 @@ select.goby-input option{background:var(--s2);color:var(--ink);font-size:13px}
 .MuiListItemText-secondary{font-size:11.5px;color:var(--ink3)}
 .goby-link{color:var(--acc-ink);text-decoration:none;font:inherit;cursor:pointer}
 .goby-link:hover{text-decoration:underline}
-.goby-breadcrumbs ol{display:flex;align-items:center;gap:8px;list-style:none;padding:0;margin:0;font-size:12px;color:var(--ink3);flex-wrap:wrap}
-.goby-breadcrumbs li{display:flex;align-items:center;gap:8px;min-width:0}
-.goby-breadcrumb-separator{opacity:.7}
 .goby-standalone-select{display:flex;flex-direction:column;gap:6px;min-width:0}
 .goby-standalone-select>.goby-input{border:1px solid var(--line2);border-radius:10px;background-color:var(--s2)}
 .goby-standalone-select>.goby-input:focus{border-color:var(--acc);box-shadow:0 0 0 3px var(--acc-soft)}

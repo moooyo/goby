@@ -9,12 +9,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
-	"syscall"
-	"time"
 
 	"github.com/moooyo/goby/internal/media"
 )
@@ -88,12 +84,9 @@ func ValidateLiveVideoRestart(ctx context.Context, ffprobe string, initializatio
 			return ErrTimelineProbe
 		}
 	}
-	if ffprobe == "" || strings.ContainsAny(ffprobe, "\x00\r\n") {
-		return ErrStart
-	}
-	executable, err := exec.LookPath(ffprobe)
-	if err != nil || !filepath.IsAbs(executable) {
-		return ErrStart
+	executable, err := resolveExecutable(ffprobe)
+	if err != nil {
+		return err
 	}
 	processCtx, cancel := context.WithTimeout(ctx, hlsMuxClockTimeout)
 	defer cancel()
@@ -112,35 +105,7 @@ func ValidateLiveVideoRestart(ctx context.Context, ffprobe string, initializatio
 		"-of", "json", "-i", "pipe:0")
 	command.Dir, command.Stdin, command.Stdout, command.Stderr = "/", inputReader(), output, diagnostics
 	command.Env = processEnvironment()
-	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	command.WaitDelay = time.Second
-	var groupMu sync.Mutex
-	retired := false
-	command.Cancel = func() error {
-		groupMu.Lock()
-		defer groupMu.Unlock()
-		if retired {
-			return os.ErrProcessDone
-		}
-		if err := syscall.Kill(-command.Process.Pid, syscall.SIGKILL); errors.Is(err, syscall.ESRCH) {
-			return os.ErrProcessDone
-		} else {
-			return err
-		}
-	}
-	var waitErr, retirementErr error
-	runErr := media.RunProcessWithRetirement(processCtx, command, func() error {
-		waitErr = waitWithoutReaping(command.Process.Pid)
-		groupMu.Lock()
-		defer groupMu.Unlock()
-		if !errors.Is(waitErr, syscall.ECHILD) {
-			if err := syscall.Kill(-command.Process.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
-				retirementErr = err
-			}
-		}
-		retired = true
-		return errors.Join(waitErr, retirementErr)
-	})
+	runErr, waitErr, retirementErr := runRetiredProcessGroup(processCtx, command)
 	if errors.Is(runErr, media.ErrProcessRetirementUnknown) {
 		return errors.Join(ErrTimelineProbe, runErr)
 	}

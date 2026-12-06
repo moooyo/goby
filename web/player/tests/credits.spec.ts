@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import type { Chapter, GobyCreditsInterval } from '../src/types';
-import { creditsIntervals, creditsStart, gobyCreditsIntervals, resolveCreditsIntervals, TICKS_PER_SECOND } from '../src/pages/playerUtils';
+import { creditsStart, gobyCreditsIntervals, resolveCreditsIntervals, TICKS_PER_SECOND } from '../src/pages/playerUtils';
 
 const marker = (seconds: number): Chapter => ({ MarkerType: 'CreditsStart', StartPositionTicks: seconds * TICKS_PER_SECOND });
 const endMarker = (seconds: number): Chapter => ({ MarkerType: 'CreditsEnd', StartPositionTicks: seconds * TICKS_PER_SECOND });
@@ -66,28 +66,7 @@ test('requires one finite credits marker strictly inside the active duration', (
   for (const duration of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) expect(creditsStart([marker(5)], duration)).toBeNull();
   expect(creditsStart([marker(0)], 30)).toBe(0);
   expect(creditsStart([marker(5)], 30)).toBe(5);
-});
-
-test('parses ordered credits pairs without merging the scenes between them', () => {
-  expect(creditsIntervals([marker(5), endMarker(9), marker(18), endMarker(25)], 30)).toEqual([{ from: 5, to: 9 }, { from: 18, to: 25 }]);
-  expect(creditsIntervals([marker(0), { MarkerType: 'Chapter', StartPositionTicks: 2 * TICKS_PER_SECOND }, endMarker(5), marker(5), endMarker(30)], 30)).toEqual([{ from: 0, to: 5 }, { from: 5, to: 30 }]);
-  expect(creditsIntervals([marker(5)], 30)).toEqual([{ from: 5, to: 30 }]);
-  expect(creditsIntervals([marker(5), endMarker(12)], 30)).toEqual([{ from: 5, to: 12 }]);
   expect(creditsStart([marker(5), endMarker(12)], 30)).toBe(5);
-});
-
-test('rejects incomplete, duplicated, reordered, overlapping, and out-of-range credits pairs', () => {
-  const invalid = [
-    [], [endMarker(9)], [marker(5), marker(18)], [marker(5), endMarker(9), marker(18)],
-    [marker(5), endMarker(9), endMarker(25)], [marker(5), marker(5), endMarker(9), endMarker(9)],
-    [endMarker(9), marker(5)], [marker(18), endMarker(25), marker(5), endMarker(9)],
-    [marker(5), endMarker(19), marker(18), endMarker(25)], [marker(5), endMarker(5)],
-    [marker(5), endMarker(4)], [marker(-1), endMarker(9)], [marker(5), endMarker(31)],
-    [marker(5), endMarker(Number.NaN)], [marker(5), endMarker(Number.POSITIVE_INFINITY)],
-    [{ ...marker(5), StartPositionTicks: .5 }, endMarker(9)],
-  ];
-  for (const chapters of invalid) expect(creditsIntervals(chapters, 30), JSON.stringify(chapters)).toBeNull();
-  for (const duration of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) expect(creditsIntervals([marker(5), endMarker(9)], duration)).toBeNull();
 });
 
 test('validates the Goby interval extension and preserves negotiated-source authority', () => {

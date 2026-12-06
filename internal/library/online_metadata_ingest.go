@@ -92,12 +92,6 @@ const onlineMetadataIngestEligibleSQL = `q.enrich_online AND NOT q.import_nfo
 	AND j.status='Completed' AND j.finished_at<=run.created_at AND j.library_id=i.library_id
 	AND q.source_key=` + metadataIngestSourceKeySQL + ` AND i.type IN ('Movie','Series','Season','Episode')`
 
-// SnapshotOnlineMetadataIngestChildren admits libraries with local work already
-// accepted. The worker rechecks ancestry and matching facts before publication.
-func SnapshotOnlineMetadataIngestChildren(tx OwnedTx, runID string) (int64, error) {
-	return SnapshotOnlineMetadataIngestChildrenForLibraries(tx, runID, nil)
-}
-
 // SnapshotOnlineMetadataIngestChildrenForLibraries restricts online metadata
 // ingest child snapshotting to libraryIDs when non-nil.
 func SnapshotOnlineMetadataIngestChildrenForLibraries(tx OwnedTx, runID string, libraryIDs []string) (int64, error) {

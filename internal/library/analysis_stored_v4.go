@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"reflect"
 )
 
@@ -191,14 +190,8 @@ type analysisStoredResultV4 struct {
 }
 
 func validateAnalysisProfileV4(profile analysisStoredProfileV4) error {
-	if profile.PreviewIntervalSeconds < 2 || profile.PreviewIntervalSeconds > 120 ||
-		profile.PreviewQuality < 40 || profile.PreviewQuality > 95 ||
-		profile.MaxSourceBytes < 1 || profile.MaxSourceBytes > 1<<40 ||
-		profile.MaxItemRuntimeSeconds < 1 || profile.MaxItemRuntimeSeconds > 7200 ||
-		profile.FeatureCacheMaxBytes < 1<<20 || profile.FeatureCacheMaxBytes > 512<<20 {
-		return fmt.Errorf("%w: invalid media analysis profile", ErrInvalidInput)
-	}
-	return nil
+	return validateAnalysisProfileBounds(profile.PreviewIntervalSeconds, profile.PreviewQuality,
+		profile.MaxSourceBytes, profile.MaxItemRuntimeSeconds, profile.FeatureCacheMaxBytes)
 }
 
 func validateAnalysisExecutionProfileV4(value analysisStoredExecutionV4) error {
@@ -231,32 +224,8 @@ func validateAnalysisExecutionProfileV4(value analysisStoredExecutionV4) error {
 	return nil
 }
 
-func analysisAbstentionReasonV4(reason string) bool {
-	switch reason {
-	case "insufficient_cohort", "unsupported_item_type", "unsupported_hierarchy", "source_unavailable", "analysis_limit", "comparison_budget_exceeded", "cancelled":
-		return true
-	}
-	return false
-}
-func analysisMatcherReasonV4(reason string) bool {
-	switch reason {
-	case "duplicate_identity", "insufficient_independent_episodes", "missing_audio", "missing_visual", "incompatible_profile", "no_repeated_interval", "low_audio_entropy", "insufficient_audio_coverage", "insufficient_visual_coverage", "low_visual_diversity", "audio_without_visual_confirmation", "insufficient_pairwise_consensus", "weak_audio_evidence", "weak_visual_evidence", "short_interval_requires_review", "competing_intervals", "analysis_boundary", "overlong_repeated_sequence", "candidate_search_limited", "source_timeline_unproven", "insufficient_visual_anchors", "periodic_visual_sequence", "inconsistent_time_alignment":
-		return true
-	}
-	return false
-}
 func validateAnalysisReasonsV4(reasons []string) bool {
-	if reasons == nil {
-		return false
-	}
-	seen := map[string]bool{}
-	for _, reason := range reasons {
-		if !analysisMatcherReasonV4(reason) || seen[reason] {
-			return false
-		}
-		seen[reason] = true
-	}
-	return true
+	return validateAnalysisReasonList(reasons, analysisMatcherReasonV2)
 }
 func analysisIntervalV4(interval analysisStoredIntervalV4, duration int64) bool {
 	return interval.StartTicks >= 0 && interval.EndTicks > interval.StartTicks && interval.EndTicks <= min(duration, 600*analysisStoredTicksPerSecondV4)
@@ -363,7 +332,7 @@ func validateAnalysisStoredResultV4(value analysisStoredResultV4) error {
 		return ErrInvalidInput
 	}
 	if value.Reason != "" {
-		if !analysisAbstentionReasonV4(value.Reason) || episode.Status != "no_result" || len(episode.Candidates) != 0 || len(episode.Reasons) != 0 || episode.ContentIdentity != "" {
+		if !analysisAbstentionReason(value.Reason) || episode.Status != "no_result" || len(episode.Candidates) != 0 || len(episode.Reasons) != 0 || episode.ContentIdentity != "" {
 			return ErrInvalidInput
 		}
 		return nil

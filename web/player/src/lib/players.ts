@@ -20,7 +20,6 @@ export function getPlatform(): Platform {
   if (/Macintosh|Mac OS X/.test(ua)) return 'mac';
   return 'linux';
 }
-export const platformName = (): string => ({ win: 'Windows', mac: 'macOS', linux: 'Linux', ios: 'iOS', android: 'Android' })[getPlatform()];
 
 const DIRECT_DESCRIPTION = '\u5916\u90e8\u5e94\u7528 \u00b7 \u76f4\u8fde\u539f\u59cb\u6587\u4ef6';
 const MANUAL_DESCRIPTION = '\u590d\u5236\u4e32\u6d41\u94fe\u63a5\u5230\u64ad\u653e\u5668';

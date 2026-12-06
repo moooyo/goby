@@ -33,9 +33,6 @@ func validateStartupMetadataDir(ctx context.Context, cfg config.Config, selected
 	if selected == "" {
 		return nil
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	roots := cfg.MetadataDirExclusions()
 	if desiredTranscodeTempPath != "" {
 		roots = append(roots, desiredTranscodeTempPath)

@@ -323,18 +323,6 @@ func (window *scanProbeWindow) removePending(target *scanProbePending) {
 	}
 }
 
-func (window *scanProbeWindow) acceptWork(work *scanProbePending) error {
-	window.removePending(work)
-	result := <-work.result
-	if err := window.publishWork(work, result); err != nil {
-		return err
-	}
-	if work.dir != nil {
-		return window.state.tryFinalizeDirectory(work.dir)
-	}
-	return nil
-}
-
 func (window *scanProbeWindow) publishWork(work *scanProbePending, result scanProbeResult) (resultErr error) {
 	defer func() {
 		if resultErr != nil {
@@ -663,10 +651,6 @@ func (tx scanProbeAuthorityTx) QueryRow(statement string, args ...any) OwnedRow 
 
 func (tx scanProbeAuthorityTx) Query(statement string, args ...any) (OwnedRows, error) {
 	return tx.tx.Query(tx.ctx, statement, args...)
-}
-
-func (state *scanState) checkScanProbeAuthority(tx pgx.Tx, path string, input *scannedMediaInput) error {
-	return state.checkScanProbeAuthorityWithRelation(tx, path, input, nil, false)
 }
 
 // A publication may supply task rows already locked before any root or item

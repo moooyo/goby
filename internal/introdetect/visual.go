@@ -20,9 +20,6 @@ type pairMatch struct {
 }
 
 func visualConfirm(a, b Episode, audio audioMatch, offset int64, o Options, budget *workBudget) (*pairMatch, Reason, error) {
-	if budget == nil || budget.ctx == nil {
-		return nil, "", fmt.Errorf("%w: visual confirmation budget", ErrInvalidInput)
-	}
 	if err := budget.ctx.Err(); err != nil {
 		return nil, "", err
 	}
@@ -65,9 +62,6 @@ func visualConfirm(a, b Episode, audio audioMatch, offset int64, o Options, budg
 // correspondence. Boundary discovery happens once; edge observations lost by
 // projection remain unobservable instead of repeatedly shrinking the window.
 func projectVisualEvidence(a, b Episode, audio audioMatch, offset int64, original pairMatch, o Options, budget *workBudget) (*pairMatch, Reason, error) {
-	if budget == nil || budget.ctx == nil {
-		return nil, "", fmt.Errorf("%w: visual projection budget", ErrInvalidInput)
-	}
 	if err := budget.ctx.Err(); err != nil {
 		return nil, "", err
 	}

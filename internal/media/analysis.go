@@ -111,7 +111,7 @@ func (e AnalysisExtractor) analysisLimits() (AnalysisLimits, error) {
 }
 
 func analysisAcquire(ctx context.Context, timeout time.Duration) (context.Context, func(), error) {
-	if ctx == nil || timeout <= 0 || timeout > 2*time.Hour {
+	if timeout <= 0 || timeout > 2*time.Hour {
 		return nil, nil, ErrAnalysisBudget
 	}
 	bounded, cancel := context.WithTimeout(WithBackgroundProcess(ctx), timeout)

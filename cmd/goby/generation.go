@@ -262,9 +262,6 @@ func prepareGeneration(ctx context.Context, runtime *recovery.Runtime, logger *s
 // A restart rebuilds the owned application generation in the process loop. It
 // does not depend on Docker restart policy or release a live generation early.
 func (g *generation) requestAdministratorRestart() {
-	if g == nil {
-		return
-	}
 	select {
 	case <-g.ctx.Done():
 	case g.restartRequests <- struct{}{}:

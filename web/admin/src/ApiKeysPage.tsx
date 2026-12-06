@@ -17,7 +17,7 @@ import { ErrorNotice, PageHeading } from './components';
 import { fieldError } from './formFields';
 import { useUserDraftNavigation } from './userDraftNavigation';
 import type { UserNavigationGuardChange } from './userDraftNavigation';
-import { AccessBadge, AccessDetails, AccessIconTile, AccessTableHeader, accessSearchSx, accessTableSx } from './accessVisuals';
+import { AccessBadge, AccessDetails, AccessIconTile, AccessTableHeader, accessSearchSx } from './accessVisuals';
 import { useTranslation } from './i18n';
 
 function dateTime(value: string, locale: string): string {
@@ -102,7 +102,7 @@ function KeysList({ items, onRevoke }: { items: ApplicationKey[]; onRevoke: (api
         ))}
       </Box>
       <TableContainer className="access-record-table" sx={{ display: { xs: 'none', lg: 'block' } }}>
-        <Table className="access-data-table" aria-label="Application API keys" sx={{ minWidth: 900, tableLayout: 'fixed', ...accessTableSx }}>
+        <Table className="access-data-table" aria-label="Application API keys" sx={{ minWidth: 900, tableLayout: 'fixed' }}>
           <TableHead><TableRow><TableCell sx={{ width: '25%' }}>Name</TableCell><TableCell sx={{ width: '13%' }}>Key</TableCell><TableCell sx={{ width: '18%' }}>Created</TableCell><TableCell sx={{ width: '20%' }}>Last used</TableCell><TableCell sx={{ width: '14%' }}>Source</TableCell><TableCell align="right" sx={{ width: '10%' }}><span className="visually-hidden">Actions</span></TableCell></TableRow></TableHead>
           <TableBody>
             {items.map((apiKey) => (

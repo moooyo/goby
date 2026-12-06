@@ -102,11 +102,6 @@ func readSubtitleOptionsWithValues(r *http.Request) (int, subtitle.Options, map[
 
 // Every subtitle response (including a cache hit) starts with a fresh source
 // open. A bound HLS track keeps the extraction policy captured by its plan.
-func (s *Server) readSubtitleContentFor(ctx context.Context, principal identity.Principal, itemID, sourceID string, index int, format subtitle.Format, session *hlsSession, startExtraction bool, wait time.Duration, timing *subtitleRequestTiming) (library.SubtitleContent, error) {
-	content, _, _, err := s.readSubtitleContentWithParsedFor(ctx, principal, itemID, sourceID, index, format, session, startExtraction, wait, timing)
-	return content, err
-}
-
 func (s *Server) readSubtitleContentWithParsedFor(ctx context.Context, principal identity.Principal, itemID, sourceID string, index int, format subtitle.Format, session *hlsSession, startExtraction bool, wait time.Duration, timing *subtitleRequestTiming) (library.SubtitleContent, *subtitle.Document, string, error) {
 	if index < 0 || sourceID == "" {
 		return library.SubtitleContent{}, nil, "", library.ErrInvalidInput

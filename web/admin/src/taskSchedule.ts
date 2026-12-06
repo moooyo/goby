@@ -90,29 +90,6 @@ export function scheduleInput(draft: ScheduleDraft): TaskScheduleInput {
   return { ScheduleTimezone: timezone, Triggers: triggers };
 }
 
-export function describeTrigger(trigger: TaskTrigger): string {
-  switch (trigger.Kind) {
-    case 'interval': {
-      const duration = durationFromTicks(trigger.IntervalTicks ?? '0');
-      const unit = Number(duration.value) === 1 ? duration.unit.replace(/s$/, '') : duration.unit;
-      return `Every ${duration.value} ${unit}`;
-    }
-    case 'daily': return `Daily at ${timeFromTicks(trigger.TimeOfDayTicks ?? '0')}`;
-    case 'weekly': return `${weekdays[trigger.DayOfWeek ?? 0]} at ${timeFromTicks(trigger.TimeOfDayTicks ?? '0')}`;
-    case 'startup': return 'At server startup';
-    case 'system_event': {
-      if (trigger.SystemEvent === 'BackgroundPreviewGenerationRequested') return '请求生成背景短片时';
-      if (trigger.SystemEvent === 'AudioWaveformGenerationRequested') return '请求生成音轨波形时';
-      if (trigger.SystemEvent === 'CreditsAnalysisRequested') return '请求识别片尾时';
-      if (trigger.SystemEvent === 'SubtitleTimelineGenerationRequested') return '请求生成字幕时间轴时';
-      if (trigger.SystemEvent === 'OnlineImagesRequested') return 'When online image download is requested';
-      if (trigger.SystemEvent === 'DolbyVisionVerificationRequested') return 'When Dolby Vision verification is requested';
-      if (trigger.SystemEvent === 'NFORecoveryRequested') return 'When NFO regeneration is requested';
-      return `When ${systemEvents.find((event) => event.value === trigger.SystemEvent)?.label.toLowerCase() ?? 'a system event occurs'}`;
-    }
-  }
-}
-
 export function scheduleDate(value: string, timezone: string): string {
   try {
     const fraction = /\.(\d+)Z$/.exec(value)?.[1].replace(/0+$/, '');

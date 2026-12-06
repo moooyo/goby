@@ -37,12 +37,6 @@ const nfoRecoveryTables = `local_nfo_recovery_work w JOIN local_metadata_ingest 
 
 var nfoRecoveryDueItem = nfoRecoveryDueSQL + ` AND ` + ordinaryItemSQL("i")
 
-// SnapshotNFORecoveryChildren admits only confirmed, due work from completed
-// scans. The new executor gets its own live source grant, not the scan's.
-func SnapshotNFORecoveryChildren(tx OwnedTx, runID string) (int64, error) {
-	return SnapshotNFORecoveryChildrenForLibraries(tx, runID, nil)
-}
-
 // SnapshotNFORecoveryChildrenForLibraries restricts NFO recovery child
 // snapshotting to libraryIDs when non-nil.
 func SnapshotNFORecoveryChildrenForLibraries(tx OwnedTx, runID string, libraryIDs []string) (int64, error) {

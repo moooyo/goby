@@ -33,9 +33,9 @@ func (s *Server) audioWaveformError(w http.ResponseWriter, r *http.Request, err 
 	s.libraryError(w, r, err)
 }
 
-func (s *Server) adminAudioWaveformItems(w http.ResponseWriter, r *http.Request) {
+func parseAdminAnalysisItemFilter(w http.ResponseWriter, r *http.Request, message string) (libraryID, searchTerm, state string, start, limit int, ok bool) {
 	query, err := url.ParseQuery(r.URL.RawQuery)
-	start, limit := 0, 50
+	start, limit = 0, 50
 	valid := err == nil && (!r.URL.ForceQuery || r.URL.RawQuery != "")
 	for name, values := range query {
 		if len(values) != 1 || values[0] == "" {
@@ -60,10 +60,18 @@ func (s *Server) adminAudioWaveformItems(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	if !valid || limit < 1 || limit > 200 || start > 1000000 {
-		adminTaskInputError(w, r, map[string]string{"Query": "Supply supported waveform filters and pagination."})
+		adminTaskInputError(w, r, map[string]string{"Query": message})
+		return "", "", "", 0, 0, false
+	}
+	return query.Get("LibraryId"), query.Get("SearchTerm"), query.Get("State"), start, limit, true
+}
+
+func (s *Server) adminAudioWaveformItems(w http.ResponseWriter, r *http.Request) {
+	libraryID, searchTerm, state, start, limit, ok := parseAdminAnalysisItemFilter(w, r, "Supply supported waveform filters and pagination.")
+	if !ok {
 		return
 	}
-	page, err := s.library.GetAudioWaveformItems(r.Context(), adminMediaAnalysisActor(r), query.Get("LibraryId"), query.Get("SearchTerm"), query.Get("State"), start, limit)
+	page, err := s.library.GetAudioWaveformItems(r.Context(), adminMediaAnalysisActor(r), libraryID, searchTerm, state, start, limit)
 	if err != nil {
 		s.mediaAnalysisError(w, r, err)
 		return

@@ -60,10 +60,6 @@ func (c *imageDiskCache) entryPath(key, keyHash string) (subdir, full string) {
 	return subdir, filepath.Join(subdir, name+imageDiskCacheSuffix)
 }
 
-func (c *imageDiskCache) get(key string) (cachedImage, bool) {
-	return c.getWithHash(key, "")
-}
-
 func (c *imageDiskCache) getWithHash(key, keyHash string) (cachedImage, bool) {
 	if c == nil {
 		return cachedImage{}, false

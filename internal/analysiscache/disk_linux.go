@@ -128,7 +128,7 @@ func openDiskRoot(path string) (_ *diskRoot, err error) {
 }
 
 func (d *diskRoot) check() error {
-	if d == nil || d.root == nil || d.lock == nil {
+	if d.root == nil || d.lock == nil {
 		return os.ErrClosed
 	}
 	if err := d.checkPath(); err != nil {

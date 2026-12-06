@@ -10,10 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
-	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -106,18 +103,15 @@ func generatedAVDiagnosticDecode(ctx context.Context, executable string, files [
 }
 
 func generatedAVDiagnosticDecodeWithHash(ctx context.Context, executable string, files []*os.File, args []string, stdout io.Writer, hashInputs bool) (int64, [][32]byte, error) {
-	if ctx == nil || len(files) < 1 || len(files) > 8 {
+	if len(files) < 1 || len(files) > 8 {
 		return 0, nil, ErrInvalidOptions
 	}
 	if err := ctx.Err(); err != nil {
 		return 0, nil, err
 	}
-	if executable == "" || strings.ContainsAny(executable, "\x00\r\n") {
-		return 0, nil, ErrStart
-	}
-	resolved, err := exec.LookPath(executable)
-	if err != nil || !filepath.IsAbs(resolved) {
-		return 0, nil, ErrStart
+	resolved, err := resolveExecutable(executable)
+	if err != nil {
+		return 0, nil, err
 	}
 	processCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -176,36 +170,7 @@ func generatedAVDiagnosticDecodeWithHash(ctx context.Context, executable string,
 	command.Stdin, command.Stdout = input, stdout
 	stderr := &generatedAVDiagnosticBuffer{limit: 64 << 10, cancel: cancel, failNonempty: true}
 	command.Stderr = stderr
-	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	command.WaitDelay = time.Second
-	var groupMu sync.Mutex
-	retired := false
-	command.Cancel = func() error {
-		groupMu.Lock()
-		defer groupMu.Unlock()
-		if retired {
-			return os.ErrProcessDone
-		}
-		err := syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
-		if errors.Is(err, syscall.ESRCH) {
-			return os.ErrProcessDone
-		}
-		return err
-	}
-	runErr := media.RunProcessWithRetirement(processCtx, command, func() error {
-		waitErr := waitWithoutReaping(command.Process.Pid)
-		groupMu.Lock()
-		defer groupMu.Unlock()
-		retired = true
-		if waitErr != nil {
-			return waitErr
-		}
-		err := syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
-		if errors.Is(err, syscall.ESRCH) {
-			return nil
-		}
-		return err
-	})
+	runErr, _, _ := runRetiredProcessGroup(processCtx, command)
 	if err := errors.Join(runErr, stderr.err, processCtx.Err(), ctx.Err()); err != nil {
 		return 0, nil, err
 	}

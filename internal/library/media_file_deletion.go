@@ -54,11 +54,8 @@ type fileDeletionCapture struct {
 }
 
 func (s *Store) prepareFileDeletion(ctx context.Context, spec fileDeletionSpec) (_ *fileDeletionCapture, resultErr error) {
-	if ctx == nil || !validFileDeletionSpec(spec) {
+	if !validFileDeletionSpec(spec) {
 		return nil, ErrInvalidInput
-	}
-	if s == nil {
-		return nil, ErrUnavailable
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -213,11 +210,8 @@ func (capture *fileDeletionCapture) HasStagedPayload() bool {
 // through this observation and journal cleanup. A private directory containing
 // any entry, including an unexpected payload type, retains its recovery intent.
 func (s *Store) deletionStageIsEmpty(ctx context.Context, spec fileDeletionSpec) (bool, error) {
-	if ctx == nil || !validFileDeletionSpec(spec) {
+	if !validFileDeletionSpec(spec) {
 		return false, ErrInvalidInput
-	}
-	if s == nil {
-		return false, ErrUnavailable
 	}
 	if err := ctx.Err(); err != nil {
 		return false, err

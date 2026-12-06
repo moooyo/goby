@@ -242,11 +242,6 @@ func (playlist MediaPlaylist) RewriteURLs(segmentURL func(MediaSegment) string, 
 	return []byte(result.String()), nil
 }
 
-func segmentNumber(name string) (int64, bool) {
-	number, _, _, ok := generatedHLSSegment(name)
-	return number, ok
-}
-
 func playlistDurationTicks(value string) (int64, bool) {
 	whole, fraction, _ := strings.Cut(value, ".")
 	if whole == "" || len(fraction) > 7 || len(whole) > 6 {
