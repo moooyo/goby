@@ -193,34 +193,39 @@ func trustedNFORecoveryDocument(path string, folder bool, itemType string, reque
 	}
 }
 
-func finishNFORecoveryObservation(ctx context.Context, tx pgx.Tx, row rootBindingRow, itemID, jobID string,
-	binding nfoRecoveryBinding, data []byte, digest string) error {
-	batch := &pgx.Batch{}
+func queueNFORecoveryObservation(batch *pgx.Batch, row rootBindingRow, itemID, jobID string,
+	binding nfoRecoveryBinding, data []byte, digest string) {
 	batch.Queue(`DELETE FROM local_nfo_recovery_work WHERE item_id=$1`, itemID)
 	if !binding.valid() || len(data) == 0 || digest == "" {
 		batch.Queue(`DELETE FROM local_nfo_recovery_sources WHERE item_id=$1`, itemID)
-	} else {
-		// Only newly accepted original bytes are retained, not an export of edited
-		// or provider metadata. Pending media operations can hide a competing leaf.
-		directoryAbs := filepath.Join(row.root.path, filepath.Dir(filepath.FromSlash(binding.path)))
-		batch.Queue(`INSERT INTO local_nfo_recovery_sources
-			(item_id,scan_job_id,source_key,directory_identity,root_identity,relative_path,media_change_ns,document,document_hash)
-			SELECT i.id,$2,`+nfoRecoveryPhysicalSourceKeySQL+`,$3,$4,$5,$6,$7,$8 FROM items i
-			JOIN library_roots r ON r.id=i.root_id AND r.library_id=i.library_id
-			WHERE i.id=$1 AND i.root_id=$9 AND r.binding_revision=$10 AND i.local_metadata_hash=$8 AND i.local_metadata_path=$5
-			AND `+nfoRecoveryStableRootSQL+`
-			AND NOT EXISTS(SELECT 1 FROM library_roots other
-				WHERE other.id<>$9 AND ($11=other.path OR starts_with($11,rtrim(other.path,'/')||'/')))
-			ON CONFLICT(item_id) DO UPDATE SET scan_job_id=EXCLUDED.scan_job_id,source_key=EXCLUDED.source_key,
-			directory_identity=EXCLUDED.directory_identity,root_identity=EXCLUDED.root_identity,relative_path=EXCLUDED.relative_path,
-			media_change_ns=EXCLUDED.media_change_ns,document=EXCLUDED.document,document_hash=EXCLUDED.document_hash
-			WHERE (local_nfo_recovery_sources.source_key,local_nfo_recovery_sources.directory_identity,
-			local_nfo_recovery_sources.root_identity,local_nfo_recovery_sources.relative_path,local_nfo_recovery_sources.media_change_ns,
-			local_nfo_recovery_sources.document_hash) IS DISTINCT FROM (EXCLUDED.source_key,EXCLUDED.directory_identity,
-			EXCLUDED.root_identity,EXCLUDED.relative_path,EXCLUDED.media_change_ns,EXCLUDED.document_hash)
-			OR NOT EXISTS(SELECT 1 FROM scan_jobs j WHERE j.id=local_nfo_recovery_sources.scan_job_id AND j.status='Completed')`,
-			itemID, jobID, binding.directory, binding.root, binding.path, binding.changeNS, data, digest, row.root.id, row.revision, directoryAbs)
+		return
 	}
+	// Only newly accepted original bytes are retained, not an export of edited
+	// or provider metadata. Pending media operations can hide a competing leaf.
+	directoryAbs := filepath.Join(row.root.path, filepath.Dir(filepath.FromSlash(binding.path)))
+	batch.Queue(`INSERT INTO local_nfo_recovery_sources
+		(item_id,scan_job_id,source_key,directory_identity,root_identity,relative_path,media_change_ns,document,document_hash)
+		SELECT i.id,$2,`+nfoRecoveryPhysicalSourceKeySQL+`,$3,$4,$5,$6,$7,$8 FROM items i
+		JOIN library_roots r ON r.id=i.root_id AND r.library_id=i.library_id
+		WHERE i.id=$1 AND i.root_id=$9 AND r.binding_revision=$10 AND i.local_metadata_hash=$8 AND i.local_metadata_path=$5
+		AND `+nfoRecoveryStableRootSQL+`
+		AND NOT EXISTS(SELECT 1 FROM library_roots other
+			WHERE other.id<>$9 AND ($11=other.path OR starts_with($11,rtrim(other.path,'/')||'/')))
+		ON CONFLICT(item_id) DO UPDATE SET scan_job_id=EXCLUDED.scan_job_id,source_key=EXCLUDED.source_key,
+		directory_identity=EXCLUDED.directory_identity,root_identity=EXCLUDED.root_identity,relative_path=EXCLUDED.relative_path,
+		media_change_ns=EXCLUDED.media_change_ns,document=EXCLUDED.document,document_hash=EXCLUDED.document_hash
+		WHERE (local_nfo_recovery_sources.source_key,local_nfo_recovery_sources.directory_identity,
+		local_nfo_recovery_sources.root_identity,local_nfo_recovery_sources.relative_path,local_nfo_recovery_sources.media_change_ns,
+		local_nfo_recovery_sources.document_hash) IS DISTINCT FROM (EXCLUDED.source_key,EXCLUDED.directory_identity,
+		EXCLUDED.root_identity,EXCLUDED.relative_path,EXCLUDED.media_change_ns,EXCLUDED.document_hash)
+		OR NOT EXISTS(SELECT 1 FROM scan_jobs j WHERE j.id=local_nfo_recovery_sources.scan_job_id AND j.status='Completed')`,
+		itemID, jobID, binding.directory, binding.root, binding.path, binding.changeNS, data, digest, row.root.id, row.revision, directoryAbs)
+}
+
+func finishNFORecoveryObservation(ctx context.Context, tx pgx.Tx, row rootBindingRow, itemID, jobID string,
+	binding nfoRecoveryBinding, data []byte, digest string) error {
+	batch := &pgx.Batch{}
+	queueNFORecoveryObservation(batch, row, itemID, jobID, binding, data, digest)
 	results := tx.SendBatch(ctx, batch)
 	if _, err := results.Exec(); err != nil {
 		_ = results.Close()
