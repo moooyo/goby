@@ -70,19 +70,18 @@ memory (`memory.stat` `anon`) accounting. No network storage mounts are touched.
 | `197` | `128.4` | `0.65` | Bulk `UNNEST` `INSERT INTO local_metadata_ingest` |
 | `162` | `117.8` | `0.73` | `local_metadata_ingest` `LATERAL` page scan (`phase.pageSQL()`) |
 
-### Cold-Scan Trigger Optimization Evaluation (PostgreSQL 17 A/B Micro-Benchmark, `2026-12-07`)
+### Cold-Scan Trigger Optimization (`0096_statement_item_triggers.sql`, PostgreSQL 17 A/B, `2026-12-07`)
 
-Controlled A/B on freshly migrated v95 schema inserting `12,950` items (`2,950` folders + `10,000` movies with media JSONB; `80%` ASCII + `20%` Unicode/CJK titles) in `64`-row bulk batches (`203` statements) plus a `1,000`-row single-row regression check:
+Controlled A/B on freshly migrated PostgreSQL 17 schema inserting `12,950` items (`2,950` folders + `10,000` movies with media JSONB; `80%` ASCII + `20%` Unicode/CJK titles) in `64`-row bulk batches (`203` statements) plus a `1,000`-row single-row regression check:
 
 | Variant | `64`-row Bulk (`12,950` items) Wall / PG CPU | Bulk CPU Delta | `1`-row Single (`1,000` items) PG CPU |
 | --- | ---: | ---: | ---: |
-| **A**: Current v95 row-level `AFTER INSERT` triggers (`items_initialize_metadata_state`, `items_assign_theme_owner_id`) + full Unicode `goby_sort_fold` | `4,253.6 ms` / `4,194.6 ms` | baseline | `614.2 ms` |
-| **B**: Statement-level `AFTER INSERT ... REFERENCING NEW TABLE AS new_items` triggers + ASCII fast path in `goby_sort_fold` | **`1,345.9 ms` / `1,364.5 ms`** | **`-2,830.1 ms` (-67.5%, 3.07×)** | **`567.8 ms`** (-7.6%) |
-| **B2**: Variant B + inlined JSONB builders inside trigger body | `1,786.1 ms` / `1,591.8 ms` | `-2,602.9 ms` (-62.1%) | `361.1 ms` (-41.2%) |
-| **C**: Variant B2 with `BEFORE INSERT` `items_media_operation_source_revision` disabled (measurement only) | `1,151.8 ms` / `1,168.7 ms` | `BEFORE` trigger share: `423.1 ms` | — |
+| **A**: v95 row-level `AFTER INSERT` triggers (`items_initialize_metadata_state`, `items_assign_theme_owner_id`) + full Unicode `goby_sort_fold` | `4,253.6 ms` / `4,194.6 ms` | baseline | `614.2 ms` |
+| **Landed (`0096`)**: Statement-level `AFTER INSERT ... REFERENCING NEW TABLE AS new_items` triggers + self-contained ASCII fast path in `goby_sort_fold` | **`1,249.1 ms` / `1,301.5 ms`** | **`-2,893.1 ms` (-69.0%, 3.22×)** | **`567.8 ms`** (-7.6%) |
+| **C**: `BEFORE INSERT` `items_media_operation_source_revision` disabled (measurement only; kept unchanged) | `1,151.8 ms` / `1,168.7 ms` | `BEFORE` trigger share: `423.1 ms` | — |
 
-- `ON CONFLICT DO UPDATE` upserts and Unicode/ASCII `goby_sort_fold` parity verified on PostgreSQL 17.
-- Applying Variant B requires a schema migration (`0096`) and regenerating the single compiled `internal/backuppg/catalogs/schema-96-postgresql-17.json` recovery catalog (not yet applied; recorded for follow-up sign-off).
+- Implemented in `internal/database/migrations/0096_statement_item_triggers.sql` with compiled recovery catalog `internal/backuppg/catalogs/schema-96-postgresql-17.json`.
+- Verified with full PostgreSQL 17 integration tests across `internal/settings` (all Go 1.27.1 Unicode 17.0.0 `CaseRanges`), `internal/database`, `internal/backuppg`, and `internal/library`.
 
 ---
 

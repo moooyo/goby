@@ -119,6 +119,7 @@ var publishedMigrations = [...]publishedMigration{
 	{93, "0093_managed_metadata_and_host_status.sql", "1687b28a7f9cd69beecaa0e4d1124844d7acd76adfb08ae57d720751fb3b3da2"},
 	{94, "0094_search_hints_ngram_indexes.sql", "f7e3f7578427363d611ef774eb943e3073ac7fd49fbc7b67c655ae23ad8b305f"},
 	{95, "0095_runtime_invalidation_epochs.sql", "54f4a2f5203665d84b5176a5e2a3fa69f8e40b552b7dc1f8ac1035f006637d67"},
+	{96, "0096_statement_item_triggers.sql", "216732f64e68cb295763e869325d2dbadabcb2e9b85f660dde3b24a429c341cd"},
 }
 
 func validatePublishedMigrations(available []migration) error {
