@@ -48,3 +48,23 @@ jobs:
           python3 scripts/test-goby-docker.py
       - name: Release CLI contract tests
         run: node --test scripts/build-release-contributions.test.mjs
+
+  frontend-typecheck:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [web/admin, web/player]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ${{ matrix.app }}/package-lock.json
+      - name: Install dependencies (${{ matrix.app }})
+        working-directory: ${{ matrix.app }}
+        run: npm ci --ignore-scripts
+      - name: TypeScript typecheck (${{ matrix.app }})
+        working-directory: ${{ matrix.app }}
+        run: npm run typecheck
