@@ -201,7 +201,7 @@ func (s *Store) buildIngestedVideoSeekIndexes(ctx context.Context, childID, libr
 		dispatch = &seekIndexDispatch{policy: s.seekIndexYield}
 	}
 	var retry seekIndexRetry
-	const pageSize = 32
+	const pageSize = 256
 	for after := ""; ; {
 		rows, err := dispatch.queryPage(ctx, s, runID, libraryID, after, pageSize)
 		if err != nil {

@@ -89,7 +89,7 @@ func revalidateSessionObservation(ctx context.Context, query sessionRevalidation
 	}
 	err := query.QueryRow(ctx, `SELECT `+columns+`
 		FROM sessions authentication JOIN users u ON u.id = authentication.user_id
-		LEFT JOIN devices d ON d.id = authentication.device_registry_id AND d.deleted_at IS NULL
+		LEFT JOIN devices d ON authentication.device_registry_id IS NOT NULL AND d.id = authentication.device_registry_id AND d.deleted_at IS NULL
 		WHERE authentication.id = $1 AND authentication.user_id = $2
 		AND authentication.kind = 'emby' AND authentication.revoked_at IS NULL
 		AND authentication.expires_at > clock_timestamp() AND NOT u.is_disabled
