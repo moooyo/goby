@@ -605,8 +605,8 @@ func (state *scanState) walkWithParent(relative string, current hierarchy, depth
 		}
 		path := filepath.Join(relative, entry.Name())
 		if entry.IsDir() {
-			if probes != nil && len(probes.done) >= 2 {
-				if err := probes.drainReady(); err != nil {
+			if probes != nil {
+				if err := probes.collectAndFlushIfFull(); err != nil {
 					return err
 				}
 			}
@@ -654,10 +654,8 @@ func (state *scanState) walkWithParent(relative string, current hierarchy, depth
 		}
 		return nil
 	}
-	if len(probes.done) >= 2 {
-		if err := probes.drainReady(); err != nil {
-			return err
-		}
+	if err := probes.collectAndFlushIfFull(); err != nil {
+		return err
 	}
 	if err := state.tryFinalizeDirectory(lease); err != nil {
 		return err

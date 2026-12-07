@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/moooyo/goby/internal/primaryio"
@@ -20,46 +21,68 @@ const (
 	localMetadataIngestBatchSize  = 32
 	localArtworkBatchMaxOpenFiles = 128
 
-	retireLocalMetadataImportBatchSQL = `WITH deleted AS (
-	DELETE FROM local_metadata_ingest
-	WHERE item_id=$1 AND scan_job_id=$2
-		AND NOT enrich_online
-		AND (($3 AND import_nfo AND NOT import_images) OR (NOT $3 AND import_images AND NOT import_nfo))
-	RETURNING false AS import_nfo, false AS import_images, enrich_online
+	retireLocalMetadataImportBulkSQL = `WITH targets AS (
+	SELECT u.item_id, u.scan_job_id
+	FROM unnest($1::text[], $2::text[]) AS u(item_id, scan_job_id)
+), deleted AS (
+	DELETE FROM local_metadata_ingest q
+	USING targets t
+	WHERE q.item_id = t.item_id AND q.scan_job_id = t.scan_job_id
+		AND NOT q.enrich_online
+		AND (($3 AND q.import_nfo AND NOT q.import_images) OR (NOT $3 AND q.import_images AND NOT q.import_nfo))
+	RETURNING q.item_id, false AS import_nfo, false AS import_images, q.enrich_online
 ), updated AS (
-	UPDATE local_metadata_ingest
-	SET import_nfo = CASE WHEN $3 THEN false ELSE import_nfo END,
-		import_images = CASE WHEN NOT $3 THEN false ELSE import_images END
-	WHERE item_id=$1 AND scan_job_id=$2
-		AND (($3 AND import_nfo AND (import_images OR enrich_online))
-			OR (NOT $3 AND import_images AND (import_nfo OR enrich_online)))
-	RETURNING import_nfo, import_images, enrich_online
+	UPDATE local_metadata_ingest q
+	SET import_nfo = CASE WHEN $3 THEN false ELSE q.import_nfo END,
+		import_images = CASE WHEN NOT $3 THEN false ELSE q.import_images END
+	FROM targets t
+	WHERE q.item_id = t.item_id AND q.scan_job_id = t.scan_job_id
+		AND (($3 AND q.import_nfo AND (q.import_images OR q.enrich_online))
+			OR (NOT $3 AND q.import_images AND (q.import_nfo OR q.enrich_online)))
+	RETURNING q.item_id, q.import_nfo, q.import_images, q.enrich_online
 )
-SELECT import_nfo, import_images, enrich_online FROM deleted
+SELECT item_id, import_nfo, import_images, enrich_online FROM deleted
 UNION ALL
-SELECT import_nfo, import_images, enrich_online FROM updated`
+SELECT item_id, import_nfo, import_images, enrich_online FROM updated`
 
-	mergedLocalNFOUpdateSQL = `WITH updated_item AS (
-	UPDATE items SET
-		local_metadata = $2, local_metadata_hash = $3, local_metadata_path = $4,
-		parent_index_number = COALESCE($5::integer, parent_index_number),
-		name = $6, sort_name = $7, overview = $8,
-		index_number = CASE WHEN type IN ('Episode', 'Audio') THEN COALESCE($9::integer, 0) ELSE index_number END,
-		updated_at = CASE WHEN ROW(name, sort_name, overview, index_number) IS DISTINCT FROM
-			ROW($6::text, $7::text, $8::text, CASE WHEN type IN ('Episode', 'Audio') THEN COALESCE($9::integer, 0) ELSE index_number END)
-			THEN clock_timestamp() ELSE updated_at END
-	WHERE id = $1
-	RETURNING *
-), next_key AS (
-	SELECT catalog_metadata_source_key(ui) AS source_key FROM updated_item ui
+	mergedLocalNFOUpdateBulkSQL = `WITH inputs AS (
+	SELECT u.item_id, u.local_metadata, u.local_metadata_hash, u.local_metadata_path,
+		u.parent_index_number, u.name, u.sort_name, u.overview, u.index_number,
+		u.automatic, u.effective
+	FROM unnest($1::text[], $2::jsonb[], $3::text[], $4::text[], $5::integer[],
+		$6::text[], $7::text[], $8::text[], $9::integer[], $10::jsonb[], $11::jsonb[])
+		AS u(item_id, local_metadata, local_metadata_hash, local_metadata_path,
+			parent_index_number, name, sort_name, overview, index_number, automatic, effective)
+), updated_item AS (
+	UPDATE items i SET
+		local_metadata = inp.local_metadata,
+		local_metadata_hash = inp.local_metadata_hash,
+		local_metadata_path = inp.local_metadata_path,
+		parent_index_number = COALESCE(inp.parent_index_number, i.parent_index_number),
+		name = inp.name,
+		sort_name = inp.sort_name,
+		overview = inp.overview,
+		index_number = CASE WHEN i.type IN ('Episode', 'Audio') THEN COALESCE(inp.index_number, 0) ELSE i.index_number END,
+		updated_at = CASE WHEN ROW(i.name, i.sort_name, i.overview, i.index_number) IS DISTINCT FROM
+			ROW(inp.name, inp.sort_name, inp.overview, CASE WHEN i.type IN ('Episode', 'Audio') THEN COALESCE(inp.index_number, 0) ELSE i.index_number END)
+			THEN clock_timestamp() ELSE i.updated_at END
+	FROM inputs inp
+	WHERE i.id = inp.item_id
+	RETURNING i.*
+), next_keys AS (
+	SELECT ui.id AS item_id, catalog_metadata_source_key(ui) AS source_key, inp.automatic, inp.effective
+	FROM updated_item ui
+	JOIN inputs inp ON inp.item_id = ui.id
 )
 UPDATE item_metadata_state ms
-SET automatic = $10, source_key = nk.source_key, effective = $11,
-	revision = ms.revision + CASE WHEN (ms.automatic IS DISTINCT FROM $10::jsonb OR ms.source_key IS DISTINCT FROM nk.source_key) THEN 1 ELSE 0 END,
-	updated_at = CASE WHEN (ms.automatic IS DISTINCT FROM $10::jsonb OR ms.source_key IS DISTINCT FROM nk.source_key) THEN clock_timestamp() ELSE ms.updated_at END
-FROM next_key nk
-WHERE ms.item_id = $1
-  AND (ms.automatic IS DISTINCT FROM $10::jsonb OR ms.source_key IS DISTINCT FROM nk.source_key OR ms.effective IS DISTINCT FROM $11::jsonb)`
+SET automatic = nk.automatic,
+	source_key = nk.source_key,
+	effective = nk.effective,
+	revision = ms.revision + CASE WHEN (ms.automatic IS DISTINCT FROM nk.automatic OR ms.source_key IS DISTINCT FROM nk.source_key) THEN 1 ELSE 0 END,
+	updated_at = CASE WHEN (ms.automatic IS DISTINCT FROM nk.automatic OR ms.source_key IS DISTINCT FROM nk.source_key) THEN clock_timestamp() ELSE ms.updated_at END
+FROM next_keys nk
+WHERE ms.item_id = nk.item_id
+  AND (ms.automatic IS DISTINCT FROM nk.automatic OR ms.source_key IS DISTINCT FROM nk.source_key OR ms.effective IS DISTINCT FROM nk.effective)`
 )
 
 func projectionHasCatalogEntities(projection []byte) bool {
@@ -363,11 +386,20 @@ func (s *Store) importLocalMetadataNFOBatch(ctx context.Context, grant *internal
 
 	// Lock and verify all targets, read managed sort settings once, and fetch
 	// existing local metadata, metadata controls, auxiliary/entity presence, and
-	// before-catalog snapshots in one pgx.Batch round-trip.
-	lockQuery := metadataIngestTargetLock
+	// before-catalog snapshots in one pgx.Batch round-trip using bulk queries.
+	lockItemIDs := make([]string, len(lockOrder))
+	lockJobIDs := make([]string, len(lockOrder))
+	idxByItemID := make(map[string]int, len(lockOrder))
+	for pos, idx := range lockOrder {
+		t := items[idx].target
+		lockItemIDs[pos] = t.id
+		lockJobIDs[pos] = t.jobID
+		idxByItemID[t.id] = idx
+	}
 	lockBatch := &pgx.Batch{}
 	lockBatch.Queue(`SELECT sort_remove_words FROM managed_settings WHERE id = 1`)
-	itemLockReadSQL := `SELECT i.local_metadata, i.local_metadata_hash, i.local_metadata_path,
+	lockBatch.Queue(metadataIngestTargetBulkLock, library.ID, lockItemIDs, lockJobIDs)
+	itemLockReadBulkSQL := `SELECT i.id, i.local_metadata, i.local_metadata_hash, i.local_metadata_path,
 		i.parent_index_number, i.index_number, i.type,
 		ms.music_source, CASE WHEN ms.online_type=i.type THEN ms.online_source ELSE '{}'::jsonb END,
 		ms.overrides, ms.locked_values, ms.automatic_sort_name_explicit,
@@ -379,13 +411,11 @@ func (s *Store) importLocalMetadataNFOBatch(ctx context.Context, grant *internal
 		 OR EXISTS(SELECT 1 FROM item_extra_resources WHERE resource_item_id=i.id)),
 		EXISTS(SELECT 1 FROM item_entities WHERE item_id=i.id),
 		` + scanCatalogSnapshotColumns + `
-		FROM items i JOIN item_metadata_state ms ON ms.item_id = i.id
-		WHERE i.id = $1 FOR UPDATE OF i, ms`
-	for _, idx := range lockOrder {
-		t := items[idx].target
-		lockBatch.Queue(lockQuery, library.ID, t.id, t.jobID)
-		lockBatch.Queue(itemLockReadSQL, t.id)
-	}
+		FROM unnest($1::text[]) AS u(id)
+		JOIN items i ON i.id = u.id
+		JOIN item_metadata_state ms ON ms.item_id = i.id
+		ORDER BY i.id ASC FOR UPDATE OF i, ms`
+	lockBatch.Queue(itemLockReadBulkSQL, lockItemIDs)
 	type existingLocal struct {
 		raw                 []byte
 		hash, path          string
@@ -410,28 +440,78 @@ func (s *Store) importLocalMetadataNFOBatch(ctx context.Context, grant *internal
 	if err := lockResults.QueryRow().Scan(&sortRemoveWords); err != nil {
 		lockErr = err
 	}
-	for _, idx := range lockOrder {
-		current, err := readMetadataIngestTarget(lockResults.QueryRow())
-		if err != nil && lockErr == nil {
+	if rows, err := lockResults.Query(); err != nil {
+		if lockErr == nil {
 			lockErr = err
-		} else if err == nil && lockErr == nil && !matchMetadataIngestTarget(items[idx].target, current, localIngestNFO) {
+		}
+	} else {
+		matched := 0
+		for rows.Next() {
+			current, err := readMetadataIngestTarget(rows)
+			if err != nil {
+				if lockErr == nil {
+					lockErr = err
+				}
+				break
+			}
+			idx, found := idxByItemID[current.id]
+			if !found || !matchMetadataIngestTarget(items[idx].target, current, localIngestNFO) {
+				if lockErr == nil {
+					lockErr = errMetadataIngestChanged
+				}
+				break
+			}
+			matched++
+		}
+		if err := rows.Err(); err != nil && lockErr == nil {
+			lockErr = err
+		}
+		rows.Close()
+		if lockErr == nil && matched != len(lockOrder) {
 			lockErr = errMetadataIngestChanged
 		}
-		var ex existingLocal
-		var snap scanCatalogSnapshot
-		if err := lockResults.QueryRow().Scan(
-			&ex.raw, &ex.hash, &ex.path, &ex.currentParentIdx, &ex.currentIdx, &ex.itemType,
-			&ex.musicSource, &ex.onlineSource, &ex.rawOverrides, &ex.rawLocks, &ex.sortNameExplicit,
-			&ex.hasRecoveryRows, &ex.hasAuxChildren, &ex.isAuxRole, &ex.hasExistingEntities,
-			&snap.change.ItemID, &snap.change.LibraryID, &snap.change.ParentID,
-			&snap.change.IsFolder, &snap.change.IsCollectionFolder, &snap.properties,
-		); err != nil && lockErr == nil {
+	}
+	if rows, err := lockResults.Query(); err != nil {
+		if lockErr == nil {
 			lockErr = err
-		} else if err == nil {
+		}
+	} else {
+		locked := 0
+		for rows.Next() {
+			var itemID string
+			var ex existingLocal
+			var snap scanCatalogSnapshot
+			if err := rows.Scan(
+				&itemID, &ex.raw, &ex.hash, &ex.path, &ex.currentParentIdx, &ex.currentIdx, &ex.itemType,
+				&ex.musicSource, &ex.onlineSource, &ex.rawOverrides, &ex.rawLocks, &ex.sortNameExplicit,
+				&ex.hasRecoveryRows, &ex.hasAuxChildren, &ex.isAuxRole, &ex.hasExistingEntities,
+				&snap.change.ItemID, &snap.change.LibraryID, &snap.change.ParentID,
+				&snap.change.IsFolder, &snap.change.IsCollectionFolder, &snap.properties,
+			); err != nil {
+				if lockErr == nil {
+					lockErr = err
+				}
+				break
+			}
+			idx, found := idxByItemID[itemID]
+			if !found {
+				if lockErr == nil {
+					lockErr = errMetadataIngestChanged
+				}
+				break
+			}
 			snap.present = true
 			ex.before = snap
+			existing[idx] = ex
+			locked++
 		}
-		existing[idx] = ex
+		if err := rows.Err(); err != nil && lockErr == nil {
+			lockErr = err
+		}
+		rows.Close()
+		if lockErr == nil && locked != len(lockOrder) {
+			lockErr = errMetadataIngestChanged
+		}
 	}
 	if closeErr := lockResults.Close(); closeErr != nil && lockErr == nil {
 		lockErr = closeErr
@@ -469,8 +549,14 @@ func (s *Store) importLocalMetadataNFOBatch(ctx context.Context, grant *internal
 		recoveryData       []byte
 	}
 	works := make([]nfoFastWork, 0, len(lockOrder))
-	autoBatch := &pgx.Batch{}
-	autoCount := 0
+	autoOrds := make([]int, 0, len(lockOrder))
+	autoNames := make([]string, 0, len(lockOrder))
+	autoSortNames := make([]string, 0, len(lockOrder))
+	autoOverviews := make([]string, 0, len(lockOrder))
+	autoTypes := make([]string, 0, len(lockOrder))
+	autoIndices := make([]int, 0, len(lockOrder))
+	autoParents := make([]int, 0, len(lockOrder))
+	autoLocals := make([]*string, 0, len(lockOrder))
 	for _, idx := range lockOrder {
 		item := &items[idx]
 		if item.binding != nil {
@@ -543,51 +629,68 @@ func (s *Store) importLocalMetadataNFOBatch(ctx context.Context, grant *internal
 			}
 			if !ex.sortNameExplicit && sortTitle == "" {
 				w.needsGeneratedSort = true
-				autoBatch.Queue(`WITH base AS (
-					SELECT catalog_metadata_automatic_values($1, $2, $3, $4, $5, $6, $7::jsonb) AS val
-				)
-				SELECT jsonb_set(base.val, '{SortName}', to_jsonb(goby_generated_sort_name(base.val->>'Name', $8::text[], false)))
-				FROM base`,
-					item.name, item.sortName, item.overview, ex.itemType, w.effectiveIndex, w.effectiveParent, localJSON, sortRemoveWords)
+				autoOrds = append(autoOrds, len(works))
+				autoNames = append(autoNames, item.name)
+				autoSortNames = append(autoSortNames, item.sortName)
+				autoOverviews = append(autoOverviews, item.overview)
+				autoTypes = append(autoTypes, ex.itemType)
+				autoIndices = append(autoIndices, w.effectiveIndex)
+				autoParents = append(autoParents, w.effectiveParent)
+				if len(localJSON) > 0 {
+					s := string(localJSON)
+					autoLocals = append(autoLocals, &s)
+				} else {
+					autoLocals = append(autoLocals, nil)
+				}
 			} else {
-				autoBatch.Queue(`SELECT catalog_metadata_automatic_values($1, $2, $3, $4, $5, $6, $7::jsonb)`,
-					item.name, item.sortName, item.overview, ex.itemType, w.effectiveIndex, w.effectiveParent, localJSON)
+				// Fallback to single-item path when explicit/custom SortName requires applyAutomaticSorting.
+				w.fastEligible = false
 			}
-			autoCount++
 		}
 		works = append(works, w)
 	}
 
-	if autoCount > 0 {
-		autoResults := tx.SendBatch(ctx, autoBatch)
-		var autoErr error
-		for i := range works {
-			if !works[i].fastEligible || !works[i].changed {
-				continue
-			}
-			if err := autoResults.QueryRow().Scan(&works[i].automatic); err != nil && autoErr == nil {
-				autoErr = err
-			}
-		}
-		if closeErr := autoResults.Close(); closeErr != nil && autoErr == nil {
-			autoErr = closeErr
-		}
-		if autoErr != nil {
+	if len(autoOrds) > 0 {
+		const autoBulkSQL = `WITH base AS (
+			SELECT u.ord,
+				catalog_metadata_automatic_values(u.name, u.sort_name, u.overview, u.item_type, u.eff_index, u.eff_parent, u.local_json) AS val
+			FROM unnest($1::integer[], $2::text[], $3::text[], $4::text[], $5::text[], $6::integer[], $7::integer[], $8::jsonb[])
+				AS u(ord, name, sort_name, overview, item_type, eff_index, eff_parent, local_json)
+		)
+		SELECT ord, jsonb_set(val, '{SortName}', to_jsonb(goby_generated_sort_name(val->>'Name', $9::text[], false)))
+		FROM base
+		ORDER BY ord`
+		rows, err := tx.Query(ctx, autoBulkSQL, autoOrds, autoNames, autoSortNames, autoOverviews, autoTypes, autoIndices, autoParents, autoLocals, sortRemoveWords)
+		if err != nil {
 			if ctx.Err() != nil {
 				return 0, 0, false, ctx.Err()
 			}
 			return 0, 0, false, nil
 		}
-		for i := range works {
-			w := &works[i]
-			if !w.fastEligible || !w.changed {
-				continue
+		got := 0
+		for rows.Next() {
+			var ord int
+			var autoVal []byte
+			if err := rows.Scan(&ord, &autoVal); err != nil {
+				rows.Close()
+				return 0, 0, false, nil
 			}
-			if !w.needsGeneratedSort {
-				// Fallback to single-item path when explicit/custom SortName requires applyAutomaticSorting.
-				w.fastEligible = false
-				continue
+			works[ord].automatic = autoVal
+			got++
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			if ctx.Err() != nil {
+				return 0, 0, false, ctx.Err()
 			}
+			return 0, 0, false, nil
+		}
+		rows.Close()
+		if got != len(autoOrds) {
+			return 0, 0, false, nil
+		}
+		for _, ord := range autoOrds {
+			w := &works[ord]
 			effective, _, err := composeMetadataValues(w.automatic, nil, nil)
 			if err != nil {
 				return 0, 0, false, nil
@@ -602,91 +705,190 @@ func (s *Store) importLocalMetadataNFOBatch(ctx context.Context, grant *internal
 		}
 	}
 
-	// Pipeline all fast-eligible writes (merged item+metadata update, optional
-	// entity sync, after-snapshot read, optional recovery rows, and ingest row
+	// Pipeline all fast-eligible writes (bulk item+metadata update, bulk entity
+	// sync, bulk after-snapshot read, optional recovery rows, and bulk ingest row
 	// retirement) in one single pgx.Batch round-trip.
-	writeBatch := &pgx.Batch{}
-	afterReadSQL := "SELECT " + scanCatalogSnapshotColumns + `
-		FROM items i LEFT JOIN item_metadata_state ms ON ms.item_id = i.id WHERE i.id = $1`
-	hasFastWrite := false
+	updIDs := make([]string, 0, len(works))
+	updLocals := make([]*string, 0, len(works))
+	updHashes := make([]string, 0, len(works))
+	updPaths := make([]string, 0, len(works))
+	updParents := make([]*int, 0, len(works))
+	updNames := make([]string, 0, len(works))
+	updSortNames := make([]string, 0, len(works))
+	updOverviews := make([]string, 0, len(works))
+	updIndices := make([]*int, 0, len(works))
+	updAutos := make([]string, 0, len(works))
+	updEffective := make([]string, 0, len(works))
+	syncIDs := make([]string, 0, len(works))
+	syncProjections := make([]string, 0, len(works))
+	retireIDs := make([]string, 0, len(works))
+	retireJobIDs := make([]string, 0, len(works))
+	recoveryCount := 0
+	workPosByItemID := make(map[string]int, len(works))
+
 	for i := range works {
 		w := &works[i]
 		if !w.fastEligible {
 			continue
 		}
-		hasFastWrite = true
 		item := &items[w.idx]
+		workPosByItemID[item.target.id] = i
 		if w.changed {
-			writeBatch.Queue(mergedLocalNFOUpdateSQL,
-				item.target.id, w.localJSON, item.local.hash, item.local.path, w.parentNumber,
-				w.effective.Name, w.effective.SortName, w.effective.Overview, w.effective.IndexNumber,
-				w.automatic, w.projection)
-			if w.syncEntities {
-				writeBatch.Queue("SELECT sync_catalog_item_entities($1, $2::jsonb)", item.target.id, w.projection)
+			updIDs = append(updIDs, item.target.id)
+			if len(w.localJSON) > 0 {
+				s := string(w.localJSON)
+				updLocals = append(updLocals, &s)
+			} else {
+				updLocals = append(updLocals, nil)
 			}
-			writeBatch.Queue(afterReadSQL, item.target.id)
+			updHashes = append(updHashes, item.local.hash)
+			updPaths = append(updPaths, item.local.path)
+			updParents = append(updParents, w.parentNumber)
+			updNames = append(updNames, w.effective.Name)
+			updSortNames = append(updSortNames, w.effective.SortName)
+			updOverviews = append(updOverviews, w.effective.Overview)
+			updIndices = append(updIndices, w.effective.IndexNumber)
+			updAutos = append(updAutos, string(w.automatic))
+			updEffective = append(updEffective, string(w.projection))
+			if w.syncEntities {
+				syncIDs = append(syncIDs, item.target.id)
+				syncProjections = append(syncProjections, string(w.projection))
+			}
 		}
 		if w.needsRecovery {
-			queueNFORecoveryObservation(writeBatch, row, item.target.id, item.target.jobID, item.source, w.recoveryData, item.local.hash)
+			recoveryCount++
 		}
-		writeBatch.Queue(retireLocalMetadataImportBatchSQL, item.target.id, item.target.jobID, true)
+		retireIDs = append(retireIDs, item.target.id)
+		retireJobIDs = append(retireJobIDs, item.target.jobID)
 	}
 
 	batchUpdated := 0
 	needOnlineMetaEvent := false
 	needOnlineImagesEvent := false
 	enableOnlineImages := EffectiveLibraryOptions(library).EnableOnlineImages
-	fastTargets := make([]metadataIngestTarget, 0, len(works))
+	fastTargets := make([]metadataIngestTarget, 0, len(retireIDs))
 
-	if hasFastWrite {
+	if len(retireIDs) > 0 {
+		writeBatch := &pgx.Batch{}
+		if len(updIDs) > 0 {
+			writeBatch.Queue(mergedLocalNFOUpdateBulkSQL,
+				updIDs, updLocals, updHashes, updPaths, updParents,
+				updNames, updSortNames, updOverviews, updIndices, updAutos, updEffective)
+		}
+		if len(syncIDs) > 0 {
+			writeBatch.Queue(`SELECT sync_catalog_item_entities(u.item_id, u.projection)
+				FROM unnest($1::text[], $2::jsonb[]) AS u(item_id, projection)`,
+				syncIDs, syncProjections)
+		}
+		if len(updIDs) > 0 {
+			afterReadBulkSQL := "SELECT " + scanCatalogSnapshotColumns + `
+				FROM items i LEFT JOIN item_metadata_state ms ON ms.item_id = i.id
+				WHERE i.id = ANY($1::text[])`
+			writeBatch.Queue(afterReadBulkSQL, updIDs)
+		}
+		if recoveryCount > 0 {
+			for i := range works {
+				w := &works[i]
+				if !w.fastEligible || !w.needsRecovery {
+					continue
+				}
+				item := &items[w.idx]
+				queueNFORecoveryObservation(writeBatch, row, item.target.id, item.target.jobID, item.source, w.recoveryData, item.local.hash)
+			}
+		}
+		writeBatch.Queue(retireLocalMetadataImportBulkSQL, retireIDs, retireJobIDs, true)
+
 		writeResults := tx.SendBatch(ctx, writeBatch)
 		var writeErr error
 		afterSnaps := make([]scanCatalogSnapshot, len(works))
-		for i := range works {
-			w := &works[i]
-			if !w.fastEligible {
-				continue
+		if len(updIDs) > 0 {
+			if _, err := writeResults.Exec(); err != nil && writeErr == nil {
+				writeErr = err
 			}
-			item := &items[w.idx]
-			if w.changed {
-				if _, err := writeResults.Exec(); err != nil && writeErr == nil {
+		}
+		if len(syncIDs) > 0 {
+			if rows, err := writeResults.Query(); err != nil {
+				if writeErr == nil {
 					writeErr = err
 				}
-				if w.syncEntities {
-					if _, err := writeResults.Exec(); err != nil && writeErr == nil {
-						writeErr = err
+			} else {
+				for rows.Next() {
+				}
+				if err := rows.Err(); err != nil && writeErr == nil {
+					writeErr = err
+				}
+				rows.Close()
+			}
+		}
+		if len(updIDs) > 0 {
+			if rows, err := writeResults.Query(); err != nil {
+				if writeErr == nil {
+					writeErr = err
+				}
+			} else {
+				gotSnaps := 0
+				for rows.Next() {
+					snap, err := scanCatalogSnapshotRow(rows)
+					if err != nil {
+						if writeErr == nil {
+							writeErr = err
+						}
+						break
+					}
+					if pos, found := workPosByItemID[snap.change.ItemID]; found {
+						afterSnaps[pos] = snap
+						gotSnaps++
 					}
 				}
-				snap, err := scanCatalogSnapshotRow(writeResults.QueryRow())
-				if err != nil && writeErr == nil {
-					writeErr = err
-				} else if err == nil {
-					afterSnaps[i] = snap
-				}
-			}
-			if w.needsRecovery {
-				if _, err := writeResults.Exec(); err != nil && writeErr == nil {
+				if err := rows.Err(); err != nil && writeErr == nil {
 					writeErr = err
 				}
-				if _, err := writeResults.Exec(); err != nil && writeErr == nil {
-					writeErr = err
-				}
-			}
-			var pending scanMetadataImport
-			if err := writeResults.QueryRow().Scan(&pending.nfo, &pending.images, &pending.online); err != nil && writeErr == nil {
-				if errors.Is(err, pgx.ErrNoRows) {
+				rows.Close()
+				if writeErr == nil && gotSnaps != len(updIDs) {
 					writeErr = errMetadataIngestChanged
-				} else {
-					writeErr = err
 				}
-			} else if err == nil {
+			}
+		}
+		for r := 0; r < recoveryCount; r++ {
+			if _, err := writeResults.Exec(); err != nil && writeErr == nil {
+				writeErr = err
+			}
+			if _, err := writeResults.Exec(); err != nil && writeErr == nil {
+				writeErr = err
+			}
+		}
+		if rows, err := writeResults.Query(); err != nil {
+			if writeErr == nil {
+				writeErr = err
+			}
+		} else {
+			retired := 0
+			for rows.Next() {
+				var itemID string
+				var pending scanMetadataImport
+				if err := rows.Scan(&itemID, &pending.nfo, &pending.images, &pending.online); err != nil {
+					if writeErr == nil {
+						writeErr = err
+					}
+					break
+				}
 				if !pending.nfo && pending.online && s.enrichOnlineMetadata {
 					needOnlineMetaEvent = true
 				}
 				if !pending.nfo && !pending.images && enableOnlineImages {
 					needOnlineImagesEvent = true
 				}
-				fastTargets = append(fastTargets, item.target)
+				if pos, found := workPosByItemID[itemID]; found {
+					fastTargets = append(fastTargets, items[works[pos].idx].target)
+				}
+				retired++
+			}
+			if err := rows.Err(); err != nil && writeErr == nil {
+				writeErr = err
+			}
+			rows.Close()
+			if writeErr == nil && retired != len(retireIDs) {
+				writeErr = errMetadataIngestChanged
 			}
 		}
 		if closeErr := writeResults.Close(); closeErr != nil && writeErr == nil {
@@ -1168,24 +1370,41 @@ func (s *Store) importLocalMetadataArtworkBatch(ctx context.Context, grant *inte
 		}
 		return 0, 0, false, nil
 	}
-	// Pipeline target lock + image comparison + existing-row check for all items in one pgx.Batch.
+	// Pipeline bulk target lock + bulk item lock/before-snapshot + bulk existing
+	// item_images fetch for all items in one pgx.Batch round-trip.
+	lockItemIDs := make([]string, len(lockOrder))
+	lockJobIDs := make([]string, len(lockOrder))
+	posByItemID := make(map[string]int, len(lockOrder))
+	for pos, idx := range lockOrder {
+		t := items[idx].target
+		lockItemIDs[pos] = t.id
+		lockJobIDs[pos] = t.jobID
+		posByItemID[t.id] = pos
+	}
 	lockBatch := &pgx.Batch{}
-	compareSQL := imageCatalogReplacementComparisonSQL + `
-		SELECT i.id, i.library_id, COALESCE(i.parent_id, ''), i.is_folder,
-			i.type = 'CollectionFolder', comparison.changed,
-			CASE WHEN comparison.changed THEN ` + imageCatalogSnapshotProjection + ` ELSE '' END,
-			EXISTS(SELECT 1 FROM item_images im WHERE im.item_id = i.id)
+	lockBatch.Queue(metadataIngestTargetBulkLock, library.ID, lockItemIDs, lockJobIDs)
+	lockItemsSQL := `SELECT i.id, i.library_id, COALESCE(i.parent_id, ''), i.is_folder,
+		i.type = 'CollectionFolder', ` + imageCatalogSnapshotProjection + `
 		FROM items i JOIN library_roots r ON r.id = i.root_id AND r.library_id = i.library_id
-		CROSS JOIN comparison
-		WHERE i.id = $1 AND i.library_id = $2 AND i.root_id = $3 FOR UPDATE OF i`
-	for _, idx := range lockOrder {
-		item := &items[idx]
-		t := item.target
-		lockBatch.Queue(metadataIngestTargetLock, library.ID, t.id, t.jobID)
-		lockBatch.Queue(compareSQL, t.id, library.ID, row.root.id, item.replaceTypes,
-			item.replacement.types, item.replacement.indexes, item.replacement.paths,
-			item.replacement.identities, item.replacement.hashes, item.replacement.sizes,
-			item.replacement.modified, item.replacement.widths, item.replacement.heights, item.replacement.mimes)
+		WHERE i.id = ANY($1::text[]) AND i.library_id = $2 AND i.root_id = $3
+		ORDER BY i.id ASC FOR UPDATE OF i`
+	lockBatch.Queue(lockItemsSQL, lockItemIDs, library.ID, row.root.id)
+	lockBatch.Queue(`SELECT item_id, root_id, image_type, image_index, relative_path, file_identity,
+		source_hash, file_size, modified_at, width, height, mime_type
+		FROM item_images WHERE item_id = ANY($1::text[])`, lockItemIDs)
+
+	type storedImageRow struct {
+		rootID       string
+		imageType    string
+		imageIndex   int
+		relativePath string
+		fileIdentity string
+		sourceHash   string
+		fileSize     int64
+		modifiedAt   time.Time
+		width        int
+		height       int
+		mimeType     string
 	}
 	type artworkLockState struct {
 		before      imageCatalogSnapshot
@@ -1193,24 +1412,98 @@ func (s *Store) importLocalMetadataArtworkBatch(ctx context.Context, grant *inte
 		hasExisting bool
 	}
 	artStates := make([]artworkLockState, len(lockOrder))
+	existingByPos := make([][]storedImageRow, len(lockOrder))
 	lockResults := tx.SendBatch(ctx, lockBatch)
 	var lockErr error
-	for pos, idx := range lockOrder {
-		current, err := readMetadataIngestTarget(lockResults.QueryRow())
-		if err != nil && lockErr == nil {
+	if rows, err := lockResults.Query(); err != nil {
+		lockErr = err
+	} else {
+		matched := 0
+		for rows.Next() {
+			current, err := readMetadataIngestTarget(rows)
+			if err != nil {
+				if lockErr == nil {
+					lockErr = err
+				}
+				break
+			}
+			pos, found := posByItemID[current.id]
+			if !found || !matchMetadataIngestTarget(items[lockOrder[pos]].target, current, localIngestArtwork) {
+				if lockErr == nil {
+					lockErr = errMetadataIngestChanged
+				}
+				break
+			}
+			matched++
+		}
+		if err := rows.Err(); err != nil && lockErr == nil {
 			lockErr = err
-		} else if err == nil && lockErr == nil && !matchMetadataIngestTarget(items[idx].target, current, localIngestArtwork) {
+		}
+		rows.Close()
+		if lockErr == nil && matched != len(lockOrder) {
 			lockErr = errMetadataIngestChanged
 		}
-		st := artworkLockState{before: imageCatalogSnapshot{owner: CatalogChange{Kind: CatalogUpdated}}}
-		if err := lockResults.QueryRow().Scan(
-			&st.before.owner.ItemID, &st.before.owner.LibraryID, &st.before.owner.ParentID,
-			&st.before.owner.IsFolder, &st.before.owner.IsCollectionFolder,
-			&st.changed, &st.before.properties, &st.hasExisting,
-		); err != nil && lockErr == nil {
+	}
+	if rows, err := lockResults.Query(); err != nil {
+		if lockErr == nil {
 			lockErr = err
 		}
-		artStates[pos] = st
+	} else {
+		locked := 0
+		for rows.Next() {
+			st := artworkLockState{before: imageCatalogSnapshot{owner: CatalogChange{Kind: CatalogUpdated}}}
+			if err := rows.Scan(
+				&st.before.owner.ItemID, &st.before.owner.LibraryID, &st.before.owner.ParentID,
+				&st.before.owner.IsFolder, &st.before.owner.IsCollectionFolder, &st.before.properties,
+			); err != nil {
+				if lockErr == nil {
+					lockErr = err
+				}
+				break
+			}
+			pos, found := posByItemID[st.before.owner.ItemID]
+			if !found {
+				if lockErr == nil {
+					lockErr = errMetadataIngestChanged
+				}
+				break
+			}
+			artStates[pos] = st
+			locked++
+		}
+		if err := rows.Err(); err != nil && lockErr == nil {
+			lockErr = err
+		}
+		rows.Close()
+		if lockErr == nil && locked != len(lockOrder) {
+			lockErr = errMetadataIngestChanged
+		}
+	}
+	if rows, err := lockResults.Query(); err != nil {
+		if lockErr == nil {
+			lockErr = err
+		}
+	} else {
+		for rows.Next() {
+			var itemID string
+			var r storedImageRow
+			if err := rows.Scan(
+				&itemID, &r.rootID, &r.imageType, &r.imageIndex, &r.relativePath, &r.fileIdentity,
+				&r.sourceHash, &r.fileSize, &r.modifiedAt, &r.width, &r.height, &r.mimeType,
+			); err != nil {
+				if lockErr == nil {
+					lockErr = err
+				}
+				break
+			}
+			if pos, found := posByItemID[itemID]; found {
+				existingByPos[pos] = append(existingByPos[pos], r)
+			}
+		}
+		if err := rows.Err(); err != nil && lockErr == nil {
+			lockErr = err
+		}
+		rows.Close()
 	}
 	if closeErr := lockResults.Close(); closeErr != nil && lockErr == nil {
 		lockErr = closeErr
@@ -1222,23 +1515,94 @@ func (s *Store) importLocalMetadataArtworkBatch(ctx context.Context, grant *inte
 		return 0, 0, false, nil
 	}
 
-	// Pipeline all item_images updates, after-snapshot reads, and ingest row
-	// retirements across the entire batch in one pgx.Batch round-trip.
-	const deleteItemImagesSQL = `DELETE FROM item_images im
-		USING unnest($2::text[], $3::integer[]) AS replacement(image_type, image_count)
-		WHERE im.item_id = $1 AND im.image_type = replacement.image_type
-		AND im.image_index >= replacement.image_count`
-	const upsertItemImagesSQL = `INSERT INTO item_images
+	// Compare stored item_images against each item's candidate replacement in memory.
+	type imageKey struct {
+		imageType  string
+		imageIndex int
+	}
+	delItemIDs := make([]string, 0)
+	delTypes := make([]string, 0)
+	delCounts := make([]int, 0)
+	insItemIDs := make([]string, 0, len(lockOrder))
+	insTypes := make([]string, 0, len(lockOrder))
+	insIndexes := make([]int, 0, len(lockOrder))
+	insPaths := make([]string, 0, len(lockOrder))
+	insIdentities := make([]string, 0, len(lockOrder))
+	insHashes := make([]string, 0, len(lockOrder))
+	insSizes := make([]int64, 0, len(lockOrder))
+	insModified := make([]time.Time, 0, len(lockOrder))
+	insWidths := make([]int, 0, len(lockOrder))
+	insHeights := make([]int, 0, len(lockOrder))
+	insMimes := make([]string, 0, len(lockOrder))
+	changedIDs := make([]string, 0, len(lockOrder))
+
+	for pos, idx := range lockOrder {
+		item := &items[idx]
+		stored := existingByPos[pos]
+		st := &artStates[pos]
+		st.hasExisting = len(stored) > 0
+		rep := item.replacement
+		changed := len(stored) != len(rep.types)
+		if !changed && len(stored) > 0 {
+			byKey := make(map[imageKey]storedImageRow, len(stored))
+			for _, r := range stored {
+				byKey[imageKey{r.imageType, r.imageIndex}] = r
+			}
+			for j := range rep.types {
+				r, ok := byKey[imageKey{rep.types[j], rep.indexes[j]}]
+				if !ok || r.rootID != row.root.id || r.relativePath != rep.paths[j] ||
+					r.fileIdentity != rep.identities[j] || r.sourceHash != rep.hashes[j] ||
+					r.fileSize != rep.sizes[j] ||
+					!r.modifiedAt.UTC().Truncate(time.Microsecond).Equal(rep.modified[j].UTC().Truncate(time.Microsecond)) ||
+					r.width != rep.widths[j] || r.height != rep.heights[j] || r.mimeType != rep.mimes[j] {
+					changed = true
+					break
+				}
+			}
+		}
+		st.changed = changed
+		if changed {
+			changedIDs = append(changedIDs, item.target.id)
+			if st.hasExisting {
+				for tIdx, imgType := range item.replaceTypes {
+					delItemIDs = append(delItemIDs, item.target.id)
+					delTypes = append(delTypes, imgType)
+					delCounts = append(delCounts, item.replaceCounts[tIdx])
+				}
+			}
+			for j := range rep.types {
+				insItemIDs = append(insItemIDs, item.target.id)
+				insTypes = append(insTypes, rep.types[j])
+				insIndexes = append(insIndexes, rep.indexes[j])
+				insPaths = append(insPaths, rep.paths[j])
+				insIdentities = append(insIdentities, rep.identities[j])
+				insHashes = append(insHashes, rep.hashes[j])
+				insSizes = append(insSizes, rep.sizes[j])
+				insModified = append(insModified, rep.modified[j])
+				insWidths = append(insWidths, rep.widths[j])
+				insHeights = append(insHeights, rep.heights[j])
+				insMimes = append(insMimes, rep.mimes[j])
+			}
+		}
+	}
+
+	// Pipeline bulk item_images deletes, bulk upserts, bulk after-snapshots, and
+	// bulk ingest row retirements in one single pgx.Batch round-trip.
+	const deleteItemImagesBulkSQL = `DELETE FROM item_images im
+		USING unnest($1::text[], $2::text[], $3::integer[]) AS r(item_id, image_type, image_count)
+		WHERE im.item_id = r.item_id AND im.image_type = r.image_type
+		AND im.image_index >= r.image_count
+		RETURNING im.item_id`
+	const upsertItemImagesBulkSQL = `INSERT INTO item_images
 		(item_id, root_id, image_type, image_index, relative_path, file_identity, source_hash,
 		 file_size, modified_at, width, height, mime_type)
-		SELECT $1,$2,replacement.image_type,replacement.image_index,replacement.relative_path,
-		 replacement.file_identity,replacement.source_hash,replacement.file_size,replacement.modified_at,
-		 replacement.width,replacement.height,replacement.mime_type
-		FROM unnest($3::text[],$4::integer[],$5::text[],$6::text[],$7::text[],$8::bigint[],
-		 $9::timestamptz[],$10::integer[],$11::integer[],$12::text[])
-		AS replacement(image_type,image_index,relative_path,file_identity,source_hash,file_size,
-		 modified_at,width,height,mime_type)
-		WHERE true
+		SELECT r.item_id, $1, r.image_type, r.image_index, r.relative_path,
+		 r.file_identity, r.source_hash, r.file_size, r.modified_at,
+		 r.width, r.height, r.mime_type
+		FROM unnest($2::text[], $3::text[], $4::integer[], $5::text[], $6::text[], $7::text[],
+		 $8::bigint[], $9::timestamptz[], $10::integer[], $11::integer[], $12::text[])
+		AS r(item_id, image_type, image_index, relative_path, file_identity, source_hash,
+		 file_size, modified_at, width, height, mime_type)
 		ON CONFLICT (item_id, image_type, image_index) DO UPDATE SET
 		 root_id = EXCLUDED.root_id, relative_path = EXCLUDED.relative_path,
 		 file_identity = EXCLUDED.file_identity, source_hash = EXCLUDED.source_hash,
@@ -1249,75 +1613,136 @@ func (s *Store) importLocalMetadataArtworkBatch(ctx context.Context, grant *inte
 		 item_images.width, item_images.height, item_images.mime_type)
 		IS DISTINCT FROM (EXCLUDED.root_id, EXCLUDED.relative_path, EXCLUDED.file_identity,
 		 EXCLUDED.source_hash, EXCLUDED.file_size, EXCLUDED.modified_at,
-		 EXCLUDED.width, EXCLUDED.height, EXCLUDED.mime_type)`
-	afterImageSQL := `SELECT i.id, i.library_id, COALESCE(i.parent_id, ''), i.is_folder,
+		 EXCLUDED.width, EXCLUDED.height, EXCLUDED.mime_type)
+		RETURNING item_id`
+	afterImageBulkSQL := `SELECT i.id, i.library_id, COALESCE(i.parent_id, ''), i.is_folder,
 		i.type = 'CollectionFolder', ` + imageCatalogSnapshotProjection + `
 		FROM items i JOIN library_roots r ON r.id = i.root_id AND r.library_id = i.library_id
-		WHERE i.id = $1 AND i.library_id = $2 AND i.root_id = $3`
+		WHERE i.id = ANY($1::text[]) AND i.library_id = $2 AND i.root_id = $3`
 
 	writeBatch := &pgx.Batch{}
-	for pos, idx := range lockOrder {
-		item := &items[idx]
-		st := artStates[pos]
-		if st.changed {
-			if st.hasExisting {
-				writeBatch.Queue(deleteItemImagesSQL, item.target.id, item.replaceTypes, item.replaceCounts)
-			}
-			if len(item.replacement.types) != 0 {
-				writeBatch.Queue(upsertItemImagesSQL,
-					item.target.id, row.root.id,
-					item.replacement.types, item.replacement.indexes, item.replacement.paths,
-					item.replacement.identities, item.replacement.hashes, item.replacement.sizes,
-					item.replacement.modified, item.replacement.widths, item.replacement.heights, item.replacement.mimes)
-			}
-			writeBatch.Queue(afterImageSQL, item.target.id, library.ID, row.root.id)
-		}
-		writeBatch.Queue(retireLocalMetadataImportBatchSQL, item.target.id, item.target.jobID, false)
+	if len(delItemIDs) > 0 {
+		writeBatch.Queue(deleteItemImagesBulkSQL, delItemIDs, delTypes, delCounts)
 	}
+	if len(insItemIDs) > 0 {
+		writeBatch.Queue(upsertItemImagesBulkSQL, row.root.id,
+			insItemIDs, insTypes, insIndexes, insPaths, insIdentities, insHashes,
+			insSizes, insModified, insWidths, insHeights, insMimes)
+	}
+	if len(changedIDs) > 0 {
+		writeBatch.Queue(afterImageBulkSQL, changedIDs, library.ID, row.root.id)
+	}
+	writeBatch.Queue(retireLocalMetadataImportBulkSQL, lockItemIDs, lockJobIDs, false)
 
 	writeResults := tx.SendBatch(ctx, writeBatch)
 	var writeErr error
-	catalogChanges := make([]CatalogChange, 0, len(lockOrder))
+	changedRowItems := make(map[string]bool, len(changedIDs))
+	catalogChanges := make([]CatalogChange, 0, len(changedIDs))
 	needOnlineImagesEvent := false
 	enableOnlineImages := EffectiveLibraryOptions(library).EnableOnlineImages
-	for pos, idx := range lockOrder {
-		item := &items[idx]
-		st := artStates[pos]
-		if st.changed {
-			var changedRows int64
-			if st.hasExisting {
-				tag, err := writeResults.Exec()
-				if err != nil && writeErr == nil {
-					writeErr = err
+
+	if len(delItemIDs) > 0 {
+		if rows, err := writeResults.Query(); err != nil {
+			writeErr = err
+		} else {
+			for rows.Next() {
+				var id string
+				if err := rows.Scan(&id); err != nil {
+					if writeErr == nil {
+						writeErr = err
+					}
+					break
 				}
-				changedRows += tag.RowsAffected()
+				changedRowItems[id] = true
 			}
-			if len(item.replacement.types) != 0 {
-				tag, err := writeResults.Exec()
-				if err != nil && writeErr == nil {
-					writeErr = err
-				}
-				changedRows += tag.RowsAffected()
-			}
-			after := imageCatalogSnapshot{owner: CatalogChange{Kind: CatalogUpdated}}
-			if err := writeResults.QueryRow().Scan(
-				&after.owner.ItemID, &after.owner.LibraryID, &after.owner.ParentID,
-				&after.owner.IsFolder, &after.owner.IsCollectionFolder, &after.properties,
-			); err != nil && writeErr == nil {
+			if err := rows.Err(); err != nil && writeErr == nil {
 				writeErr = err
-			} else if err == nil && changedRows > 0 && st.before.properties != after.properties {
-				catalogChanges = append(catalogChanges, after.owner)
+			}
+			rows.Close()
+		}
+	}
+	if len(insItemIDs) > 0 {
+		if rows, err := writeResults.Query(); err != nil {
+			if writeErr == nil {
+				writeErr = err
+			}
+		} else {
+			for rows.Next() {
+				var id string
+				if err := rows.Scan(&id); err != nil {
+					if writeErr == nil {
+						writeErr = err
+					}
+					break
+				}
+				changedRowItems[id] = true
+			}
+			if err := rows.Err(); err != nil && writeErr == nil {
+				writeErr = err
+			}
+			rows.Close()
+		}
+	}
+	if len(changedIDs) > 0 {
+		if rows, err := writeResults.Query(); err != nil {
+			if writeErr == nil {
+				writeErr = err
+			}
+		} else {
+			gotAfter := 0
+			for rows.Next() {
+				after := imageCatalogSnapshot{owner: CatalogChange{Kind: CatalogUpdated}}
+				if err := rows.Scan(
+					&after.owner.ItemID, &after.owner.LibraryID, &after.owner.ParentID,
+					&after.owner.IsFolder, &after.owner.IsCollectionFolder, &after.properties,
+				); err != nil {
+					if writeErr == nil {
+						writeErr = err
+					}
+					break
+				}
+				if pos, found := posByItemID[after.owner.ItemID]; found {
+					gotAfter++
+					if changedRowItems[after.owner.ItemID] && artStates[pos].before.properties != after.properties {
+						catalogChanges = append(catalogChanges, after.owner)
+					}
+				}
+			}
+			if err := rows.Err(); err != nil && writeErr == nil {
+				writeErr = err
+			}
+			rows.Close()
+			if writeErr == nil && gotAfter != len(changedIDs) {
+				writeErr = errMetadataIngestChanged
 			}
 		}
-		var pending scanMetadataImport
-		if err := writeResults.QueryRow().Scan(&pending.nfo, &pending.images, &pending.online); err != nil && writeErr == nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				writeErr = errMetadataIngestChanged
-			} else {
-				writeErr = err
+	}
+	if rows, err := writeResults.Query(); err != nil {
+		if writeErr == nil {
+			writeErr = err
+		}
+	} else {
+		retired := 0
+		for rows.Next() {
+			var itemID string
+			var pending scanMetadataImport
+			if err := rows.Scan(&itemID, &pending.nfo, &pending.images, &pending.online); err != nil {
+				if writeErr == nil {
+					writeErr = err
+				}
+				break
 			}
-		} else if err == nil && !pending.nfo && !pending.images && enableOnlineImages {
-			needOnlineImagesEvent = true
+			if !pending.nfo && !pending.images && enableOnlineImages {
+				needOnlineImagesEvent = true
+			}
+			retired++
+		}
+		if err := rows.Err(); err != nil && writeErr == nil {
+			writeErr = err
+		}
+		rows.Close()
+		if writeErr == nil && retired != len(lockOrder) {
+			writeErr = errMetadataIngestChanged
 		}
 	}
 	if closeErr := writeResults.Close(); closeErr != nil && writeErr == nil {
