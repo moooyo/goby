@@ -93,30 +93,39 @@ func readCollageManifest(ctx context.Context, tx pgx.Tx, access libraryAccess, t
 		return nil, err
 	}
 	manifest := &collageManifest{Version: collageManifestVersion, Kind: stored.Kind, ID: stored.ID, Members: []collageMember{}}
+	cacheCollage := access.hasShareablePolicySQL()
 	var filter string
 	var argument any
+	var sidecarOnly bool
 	if target.ItemID != "" {
 		var libraryID string
-		err := tx.QueryRow(ctx, `SELECT i.library_id,i.updated_at FROM items i WHERE i.id=$1 AND i.type='CollectionFolder' AND `+access.directSQL("i"), target.ItemID).Scan(&libraryID, &manifest.Changed)
+		var automatic, managedPrimary bool
+		var hasArtworkState, hasProviderImages, hasEmbeddedArtwork bool
+		err := txQueryRowCached(ctx, tx, cacheCollage, `SELECT i.library_id, i.updated_at,
+			(EXISTS (SELECT 1 FROM item_provider_images WHERE item_id=i.id AND image_type='Primary' AND image_index=0)
+			 OR EXISTS (SELECT 1 FROM item_images im JOIN library_roots r ON r.id=im.root_id AND r.id=i.root_id AND r.library_id=i.library_id
+				WHERE im.item_id=i.id AND im.image_type='Primary' AND im.image_index=0)),
+			EXISTS (SELECT 1 FROM artwork_state state WHERE state.item_id=i.id AND 'Primary'=ANY(state.managed_types)),
+			EXISTS (SELECT 1 FROM artwork_state WHERE item_id IS NOT NULL LIMIT 1),
+			EXISTS (SELECT 1 FROM item_provider_images WHERE image_type='Primary' AND image_index=0 LIMIT 1),
+			EXISTS (SELECT 1 FROM item_embedded_artwork WHERE status='ready' LIMIT 1)
+			FROM items i WHERE i.id=$1 AND i.type='CollectionFolder' AND `+access.directSQL("i"),
+			target.ItemID).Scan(&libraryID, &manifest.Changed, &automatic, &managedPrimary,
+			&hasArtworkState, &hasProviderImages, &hasEmbeddedArtwork)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, nil
 		}
 		if err != nil {
 			return nil, err
 		}
-		var automatic bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM item_provider_images WHERE item_id=$1 AND image_type='Primary' AND image_index=0)
-			OR EXISTS (SELECT 1 FROM item_images im JOIN items i ON i.id=im.item_id JOIN library_roots r ON r.id=im.root_id AND r.id=i.root_id AND r.library_id=i.library_id
-			WHERE i.id=$1 AND im.image_type='Primary' AND im.image_index=0)`, target.ItemID).Scan(&automatic); err != nil {
-			return nil, err
-		}
-		if automatic {
+		if automatic || managedPrimary {
 			return nil, nil
 		}
 		filter, argument = "i.library_id=$1", libraryID
+		sidecarOnly = !hasArtworkState && !hasProviderImages && !hasEmbeddedArtwork
 	} else {
 		var kind string
-		if err := tx.QueryRow(ctx, `SELECT kind FROM catalog_entities WHERE id=$1`, target.EntityID).Scan(&kind); err != nil {
+		if err := txQueryRowCached(ctx, tx, true, `SELECT kind FROM catalog_entities WHERE id=$1`, target.EntityID).Scan(&kind); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil, nil
 			}
@@ -131,14 +140,14 @@ func readCollageManifest(ctx context.Context, tx pgx.Tx, access libraryAccess, t
 			}
 			return nil, err
 		}
+		set, err := artwork.ReadManagedSet(ctx, tx, stored, false, false)
+		if err != nil {
+			return nil, err
+		}
+		if set.Manages("Primary") {
+			return nil, nil
+		}
 		filter, argument = "EXISTS (SELECT 1 FROM item_entities association WHERE association.item_id=i.id AND association.entity_id=$1)", target.EntityID
-	}
-	set, err := artwork.ReadManagedSet(ctx, tx, stored, false, false)
-	if err != nil {
-		return nil, err
-	}
-	if set.Manages("Primary") {
-		return nil, nil
 	}
 	const collagePrefixLimit = 64
 	scanMembers := func(mode string, limit int) (int, error) {
@@ -150,6 +159,56 @@ func readCollageManifest(ctx context.Context, tx pgx.Tx, access libraryAccess, t
 		}
 		var querySQL string
 		switch mode {
+		case "library-index-prefix-sidecar":
+			// Fast path for sidecar-only libraries: walk items_library_sort_idx
+			// for 64 rows and probe item_images_pkey per item (avoiding a full
+			// item_images Seq Scan).
+			querySQL = `WITH prefix_items AS MATERIALIZED (
+				SELECT i.id, i.root_id, i.library_id, i.updated_at, lower(i.sort_name) COLLATE "C" AS norm_sort_name
+				FROM items i
+				WHERE i.library_id=$1 AND i.type<>'CollectionFolder' AND ` + access.ordinarySQL("i") + `
+				ORDER BY lower(i.sort_name) COLLATE "C", i.id COLLATE "C"` + limitClause + `
+			), eligible AS (
+				SELECT i.id, i.norm_sort_name AS sort_name, 'sidecar'::text AS source, im.source_hash,
+					jsonb_build_array(i.updated_at, jsonb_build_array(to_jsonb(im), r.binding_revision, r.storage_binding)::text)::text AS version,
+					im.modified_at
+				FROM prefix_items i
+				JOIN LATERAL (
+					SELECT im.* FROM item_images im
+					WHERE im.item_id=i.id AND im.root_id=i.root_id AND im.image_type='Primary' AND im.image_index=0
+					LIMIT 1
+				) im ON true
+				JOIN library_roots r ON r.id=im.root_id AND r.library_id=i.library_id
+			), representatives AS (
+				SELECT DISTINCT ON (source_hash) * FROM eligible ORDER BY source_hash,sort_name,id COLLATE "C"
+			) SELECT id,source,source_hash,version,modified_at,(SELECT count(*) FROM prefix_items) FROM representatives ORDER BY sort_name,id COLLATE "C" LIMIT 4`
+		case "library-imaged-sidecar":
+			// Fast path for sidecar-only TV/mixed libraries whose sort-order
+			// prefix consists of image-less episodes/seasons: materialize the
+			// root's Primary sidecar rows and probe items_pkey via LATERAL so
+			// PostgreSQL neither walks image-less episodes nor Seq-Scans items.
+			querySQL = `WITH root_images AS MATERIALIZED (
+				SELECT im.item_id, im.root_id, r.library_id, im.source_hash, im.modified_at,
+					jsonb_build_array(to_jsonb(im), r.binding_revision, r.storage_binding)::text AS img_version
+				FROM library_roots r
+				JOIN item_images im ON im.root_id=r.id AND im.image_type='Primary' AND im.image_index=0
+				WHERE r.library_id=$1
+			), eligible AS (
+				SELECT i.id, i.norm_sort_name AS sort_name, 'sidecar'::text AS source, rim.source_hash,
+					jsonb_build_array(i.updated_at, rim.img_version)::text AS version,
+					rim.modified_at
+				FROM root_images rim
+				JOIN LATERAL (
+					SELECT i.id, i.updated_at, lower(i.sort_name) COLLATE "C" AS norm_sort_name
+					FROM items i
+					WHERE i.id=rim.item_id AND i.root_id=rim.root_id AND i.library_id=rim.library_id
+						AND i.type<>'CollectionFolder' AND ` + access.ordinarySQL("i") + `
+					LIMIT 1
+				) i ON true
+				ORDER BY i.norm_sort_name COLLATE "C", i.id COLLATE "C"` + limitClause + `
+			), representatives AS (
+				SELECT DISTINCT ON (source_hash) * FROM eligible ORDER BY source_hash,sort_name,id COLLATE "C"
+			) SELECT id,source,source_hash,version,modified_at,(SELECT count(*) FROM eligible) FROM representatives ORDER BY sort_name,id COLLATE "C" LIMIT 4`
 		case "library-index-prefix":
 			// Fast path: walk items_library_sort_idx for the first 64 visible items
 			// and evaluate collageMemberImageSQL only on those 64 rows. Movie
@@ -218,7 +277,7 @@ func readCollageManifest(ctx context.Context, tx pgx.Tx, access libraryAccess, t
 				SELECT DISTINCT ON (source_hash) * FROM eligible ORDER BY source_hash,sort_name,id COLLATE "C"
 			) SELECT id,source,source_hash,version,modified_at,(SELECT count(*) FROM eligible) FROM representatives ORDER BY sort_name,id COLLATE "C" LIMIT 4`
 		}
-		rows, err := tx.Query(ctx, querySQL, argument)
+		rows, err := txQueryCached(ctx, tx, cacheCollage, querySQL, argument)
 		if err != nil {
 			return 0, fmt.Errorf("select authorized collage members: %w", err)
 		}
@@ -241,17 +300,21 @@ func readCollageManifest(ctx context.Context, tx pgx.Tx, access libraryAccess, t
 		return eligibleCount, rows.Err()
 	}
 	if target.ItemID != "" {
-		prefixCount, err := scanMembers("library-index-prefix", collagePrefixLimit)
+		prefixMode, imagedMode := "library-index-prefix", "library-imaged"
+		if sidecarOnly {
+			prefixMode, imagedMode = "library-index-prefix-sidecar", "library-imaged-sidecar"
+		}
+		prefixCount, err := scanMembers(prefixMode, collagePrefixLimit)
 		if err != nil {
 			return nil, err
 		}
 		if len(manifest.Members) < 4 && (prefixCount >= collagePrefixLimit || len(manifest.Members) == 0) {
-			imagedCount, err := scanMembers("library-imaged", collagePrefixLimit)
+			imagedCount, err := scanMembers(imagedMode, collagePrefixLimit)
 			if err != nil {
 				return nil, err
 			}
 			if len(manifest.Members) < 4 && imagedCount >= collagePrefixLimit {
-				if _, err := scanMembers("library-imaged", 0); err != nil {
+				if _, err := scanMembers(imagedMode, 0); err != nil {
 					return nil, err
 				}
 			}

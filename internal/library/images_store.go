@@ -264,6 +264,17 @@ func (s *Store) imagesForItemsSingleQuery(ctx context.Context, subject Subject, 
 
 // ImagesForItemsFor batches image metadata in one authorized catalog snapshot.
 func (s *Store) ImagesForItemsFor(ctx context.Context, subject Subject, ids []string) (map[string][]Image, error) {
+	return s.imagesForItemsFor(ctx, subject, ids, true)
+}
+
+// ImagesForCollectionFoldersFor loads images (including generated library
+// collages) for CollectionFolder batches without paying the guaranteed-fallback
+// single-query probe that excludes CollectionFolder rows.
+func (s *Store) ImagesForCollectionFoldersFor(ctx context.Context, subject Subject, ids []string) (map[string][]Image, error) {
+	return s.imagesForItemsFor(ctx, subject, ids, false)
+}
+
+func (s *Store) imagesForItemsFor(ctx context.Context, subject Subject, ids []string, trySingleQuery bool) (map[string][]Image, error) {
 	if len(ids) > 1000 {
 		return nil, ErrInvalidInput
 	}
@@ -272,8 +283,10 @@ func (s *Store) ImagesForItemsFor(ctx context.Context, subject Subject, ids []st
 			return nil, ErrInvalidInput
 		}
 	}
-	if result, handled, err := s.imagesForItemsSingleQuery(ctx, subject, ids); handled {
-		return result, err
+	if trySingleQuery {
+		if result, handled, err := s.imagesForItemsSingleQuery(ctx, subject, ids); handled {
+			return result, err
+		}
 	}
 	tx, access, err := s.beginSubjectRead(ctx, subject)
 	if err != nil {
@@ -311,7 +324,7 @@ func authorizeImageItems(ctx context.Context, tx pgx.Tx, access libraryAccess, i
 		}
 	}
 	var hasActiveExtra, hasActiveTheme bool
-	if err := tx.QueryRow(ctx, `SELECT
+	if err := txQueryRowCached(ctx, tx, true, `SELECT
 		EXISTS(SELECT 1 FROM item_extra_resources WHERE resource_item_id = ANY($1::text[]) AND active),
 		EXISTS(SELECT 1 FROM item_theme_resources WHERE resource_item_id = ANY($1::text[]) AND active)`, ids).
 		Scan(&hasActiveExtra, &hasActiveTheme); err != nil {
@@ -319,7 +332,8 @@ func authorizeImageItems(ctx context.Context, tx pgx.Tx, access libraryAccess, i
 	}
 	parameters := &policySQLParameters{arguments: []any{ids}}
 	direct := access.directSQLForResources("i", hasActiveExtra, hasActiveTheme, parameters)
-	rows, err := tx.Query(ctx, `SELECT i.id, i.type, i.is_folder, i.library_id = `+policySQLString(collectionLibraryID)+`
+	cacheStmt := access.hasShareablePolicySQL()
+	rows, err := txQueryCached(ctx, tx, cacheStmt, `SELECT i.id, i.type, i.is_folder, i.library_id = `+policySQLString(collectionLibraryID)+`
 		FROM items i WHERE i.id = ANY($1::text[]) AND `+direct+` ORDER BY i.id`, parameters.arguments...)
 	if err != nil {
 		return authorizedImageItems{}, fmt.Errorf("%w: authorize item image batch: %w", ErrUnavailable, err)
@@ -360,7 +374,7 @@ func loadAuthorizedItemImages(ctx context.Context, tx pgx.Tx, access libraryAcce
 		return nil, err
 	}
 	if len(auth.nonCollectionIDs) != 0 {
-		rows, err := tx.Query(ctx, "SELECT i.id, "+storedImageColumns+storedImageSource+`
+		rows, err := txQueryCached(ctx, tx, true, "SELECT i.id, "+storedImageColumns+storedImageSource+`
 			WHERE i.id = ANY($1::text[])`+strings.Replace(storedImageOrder, " ORDER BY ", " ORDER BY i.id, ", 1),
 			auth.nonCollectionIDs)
 		if err != nil {

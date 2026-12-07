@@ -135,9 +135,15 @@ func (s *Server) applyStaticPlaybackPreferences(ctx context.Context, r *http.Req
 		return nil
 	}
 	configuration := identity.ProjectUserConfiguration(principal.User.Configuration)
-	remembered, err := s.library.GetPlaybackPreferencesFor(ctx, librarySubject(principal, principal.User.ID), source.Item.ID, source.SourceID)
-	if err != nil {
-		return err
+	var remembered library.PlaybackPreferences
+	if source.PlaybackPreferences != nil {
+		remembered = *source.PlaybackPreferences
+	} else {
+		var err error
+		remembered, err = s.library.GetPlaybackPreferencesFor(ctx, librarySubject(principal, principal.User.ID), source.Item.ID, source.SourceID)
+		if err != nil {
+			return err
+		}
 	}
 	applyPreferredStreams(configuration, playbackMediaInfo(source.Item), remembered, request)
 	if request.StartTimeTicks == nil && request.IsPlayback != nil && *request.IsPlayback && configuration.ResumeRewindSeconds > 0 &&

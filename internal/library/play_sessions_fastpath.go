@@ -714,10 +714,35 @@ func defaultUnrestrictedPlaybackPolicySQL(localPeerParam string) string {
 		)`
 }
 
-var refreshPreparedPlaybackFastPathSQL = `WITH candidate AS (
+var refreshPreparedPlaybackFastPathSQL = `WITH user_play_stats AS MATERIALIZED (
 	SELECT
-		p.id AS play_id,
-		CASE
+		COALESCE(bool_or(px.state IN ('Prepared','Playing','Paused') AND (
+			px.expires_at <= clock_timestamp()
+			OR px.auth_session_id <> $2
+			OR px.device_id <> $3
+			OR px.application_client_id IS NOT NULL
+			OR NOT EXISTS(SELECT 1 FROM items ix WHERE ix.id = px.item_id AND ` + directItemSQL("ix") + `)
+		)), false) AS has_dirty_live,
+		COALESCE(bool_or(px.state IN ('Stopped','Expired') AND px.expires_at < clock_timestamp() - interval '7 days'), false) AS has_expired_old,
+		count(*) FILTER (WHERE px.state IN ('Stopped','Expired')) AS closed_count
+	FROM play_sessions px
+	WHERE px.user_id = $1
+), candidate AS MATERIALIZED (
+	SELECT
+		p.id, p.user_id, p.auth_session_id, p.device_id, p.item_id, p.media_source_id, p.state,
+		p.position_ticks, p.duration_ticks, p.created_at, p.updated_at, p.expires_at,
+		p.started_at, p.stopped_at, p.player_state, p.counted,
+		p.application_client_id, p.client_correlated, p.is_dynamic, p.playback_revision,
+		dur.duration,
+		(p.expires_at < clock_timestamp() + interval '25 minutes'
+			OR (p.state = 'Prepared' AND (p.duration_ticks IS DISTINCT FROM dur.duration OR p.position_ticks > dur.duration))) AS needs_update
+	FROM user_play_stats stats
+	JOIN play_sessions p ON p.user_id = $1
+	JOIN users u ON u.id = $1
+	JOIN sessions auth ON auth.id = $2
+	JOIN items i ON i.id = $4
+	CROSS JOIN LATERAL (
+		SELECT CASE
 			WHEN NOT (i.media ? 'DurationTicks') THEN 0::bigint
 			WHEN jsonb_typeof(i.media->'DurationTicks') = 'number'
 				AND (i.media->>'DurationTicks') ~ '^[0-9]+$'
@@ -725,11 +750,10 @@ var refreshPreparedPlaybackFastPathSQL = `WITH candidate AS (
 			THEN (i.media->>'DurationTicks')::bigint
 			ELSE -1::bigint
 		END AS duration
-	FROM play_sessions p
-	JOIN users u ON u.id = $1
-	JOIN sessions auth ON auth.id = $2
-	JOIN items i ON i.id = $4
-	WHERE p.user_id = $1
+	) dur
+	WHERE NOT stats.has_dirty_live
+		AND NOT stats.has_expired_old
+		AND stats.closed_count <= 256
 		AND p.auth_session_id = $2
 		AND p.device_id = $3
 		AND p.item_id = $4
@@ -755,43 +779,38 @@ var refreshPreparedPlaybackFastPathSQL = `WITH candidate AS (
 		AND ` + directItemSQL("i") + `
 		AND NOT EXISTS (SELECT 1 FROM item_extra_resources pe WHERE pe.resource_item_id = i.id AND pe.active)
 		AND NOT EXISTS (SELECT 1 FROM item_theme_resources pt WHERE pt.resource_item_id = i.id AND pt.active)
-		AND NOT EXISTS (SELECT 1 FROM play_sessions px
-			WHERE px.user_id = $1 AND px.state IN ('Prepared','Playing','Paused')
-			AND (px.expires_at <= clock_timestamp()
-				OR px.auth_session_id <> $2
-				OR px.device_id <> $3
-				OR px.application_client_id IS NOT NULL
-				OR NOT EXISTS(SELECT 1 FROM items ix WHERE ix.id = px.item_id AND ` + directItemSQL("ix") + `)))
-		AND NOT EXISTS (SELECT 1 FROM play_sessions px
-			WHERE px.user_id = $1 AND px.state IN ('Stopped','Expired')
-			AND px.expires_at < clock_timestamp() - interval '7 days')
-		AND (SELECT count(*) FROM (SELECT 1 FROM play_sessions px
-			WHERE px.user_id = $1 AND px.state IN ('Stopped','Expired') LIMIT 257) excess) <= 256
 		AND NOT EXISTS (SELECT 1 FROM client_playback_references r
 			WHERE r.user_id = $1 AND r.auth_session_id <> $2)
 	ORDER BY p.created_at DESC, p.id DESC
 	LIMIT 1
+), upd AS (
+	UPDATE play_sessions p
+	SET updated_at = clock_timestamp(),
+		expires_at = clock_timestamp() + interval '30 minutes',
+		position_ticks = CASE WHEN p.state = 'Prepared' THEN LEAST(p.position_ticks, c.duration) ELSE p.position_ticks END,
+		duration_ticks = CASE WHEN p.state = 'Prepared' THEN c.duration ELSE p.duration_ticks END
+	FROM candidate c
+	WHERE c.needs_update
+		AND p.id = c.id
+		AND c.duration >= 0
+		AND p.state IN ('Prepared', 'Playing', 'Paused')
+		AND NOT p.is_dynamic
+		AND p.expires_at > clock_timestamp()
+	RETURNING p.id, p.user_id, p.auth_session_id, p.device_id, p.item_id, p.media_source_id, p.state,
+		p.position_ticks, p.duration_ticks, p.created_at, p.updated_at, p.expires_at,
+		p.started_at, p.stopped_at, p.player_state, p.counted,
+		p.application_client_id, p.client_correlated, p.is_dynamic, p.playback_revision
+), async_commit AS MATERIALIZED (
+	SELECT set_config('synchronous_commit', 'off', true) AS mode
+	FROM upd
 )
-UPDATE play_sessions p
-SET updated_at = clock_timestamp(),
-	expires_at = clock_timestamp() + interval '30 minutes',
-	position_ticks = CASE WHEN p.state = 'Prepared' THEN LEAST(p.position_ticks, c.duration) ELSE p.position_ticks END,
-	duration_ticks = CASE WHEN p.state = 'Prepared' THEN c.duration ELSE p.duration_ticks END,
-	is_dynamic = false
-FROM candidate c
-WHERE p.id = c.play_id
-	AND c.duration >= 0
-	AND p.user_id = $1
-	AND p.auth_session_id = $2
-	AND p.device_id = $3
-	AND p.item_id = $4
-	AND p.media_source_id = $5
-	AND p.application_client_id IS NULL
-	AND NOT p.client_correlated
-	AND p.state IN ('Prepared', 'Playing', 'Paused')
-	AND NOT p.is_dynamic
-	AND p.expires_at > clock_timestamp()
-RETURNING ` + playSessionColumns
+SELECT ` + playSessionColumns + `
+FROM upd
+LEFT JOIN async_commit ON true
+UNION ALL
+SELECT ` + playSessionColumns + `
+FROM candidate
+WHERE NOT needs_update AND duration >= 0`
 
 // tryRefreshPreparedPlaybackFastPath refreshes an already-live non-dynamic play
 // session for a default-policy standard user in one atomic cached SQL statement
