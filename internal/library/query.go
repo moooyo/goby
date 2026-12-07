@@ -94,7 +94,7 @@ type libraryAccess struct {
 }
 
 func queryHasCacheableShape(query Query) bool {
-	return query.SearchTerm == "" && len(query.Ids) == 0 && !query.expectedEpisodePopulation &&
+	return len(query.Ids) == 0 && !query.expectedEpisodePopulation &&
 		!hasEntityFilters(query) && len(query.ListItemIds) == 0 &&
 		len(query.ExcludeItemTypes) == 0 && len(query.Years) == 0 &&
 		len(query.ExcludeItemIds) == 0 && len(query.ExtendedVideoTypes) == 0 &&
@@ -173,15 +173,20 @@ func (s *Store) queryCatalogItems(ctx context.Context, query Query, resumeOrder,
 	cacheStmt := usePoolCachedStatement(s.pool)
 	cacheQuery := cacheStmt && access.hasShareablePolicySQL() && queryHasCacheableShape(query)
 	result := ItemResult{Items: make([]Item, 0)}
-	if err := txQueryRowCached(ctx, tx, cacheQuery, prefix+"SELECT count(*) FROM "+population+" i WHERE "+filter,
-		args...).Scan(&result.TotalRecordCount); err != nil {
-		return ItemResult{}, fmt.Errorf("count library items: %w", err)
-	}
-	if countOnly {
-		if err := tx.Commit(ctx); err != nil {
-			return ItemResult{}, fmt.Errorf("complete item count: %w", err)
+	combinedSearchCount := !countOnly && query.SearchTerm != "" && population == "items" &&
+		!query.expectedEpisodePopulation && len(query.Ids) == 0
+	countArgLen := len(args)
+	if !combinedSearchCount {
+		if err := txQueryRowCached(ctx, tx, cacheQuery, prefix+"SELECT count(*) FROM "+population+" i WHERE "+filter,
+			args...).Scan(&result.TotalRecordCount); err != nil {
+			return ItemResult{}, fmt.Errorf("count library items: %w", err)
 		}
-		return result, nil
+		if countOnly {
+			if err := tx.Commit(ctx); err != nil {
+				return ItemResult{}, fmt.Errorf("complete item count: %w", err)
+			}
+			return result, nil
+		}
 	}
 	userOrderParameter := 0
 	if itemSortUsesUserData(query.SortBy) {
@@ -207,8 +212,13 @@ func (s *Store) queryCatalogItems(ctx context.Context, query Query, resumeOrder,
 			WHERE user_data.user_id = $%d::text AND user_data.item_id = i.id) DESC NULLS LAST, i.id ASC`, len(args))
 	}
 	args = append(args, query.Limit, query.StartIndex)
-	statement := itemPageQuerySQL(query, prefix, population, columns, filter, access.scopeSQL(order),
-		fmt.Sprintf(" LIMIT $%d OFFSET $%d", len(args)-1, len(args)))
+	pagination := fmt.Sprintf(" LIMIT $%d OFFSET $%d", len(args)-1, len(args))
+	var statement string
+	if combinedSearchCount {
+		statement = itemPageQuerySQLWithCount(prefix, columns, filter, access.scopeSQL(order), pagination)
+	} else {
+		statement = itemPageQuerySQL(query, prefix, population, columns, filter, access.scopeSQL(order), pagination)
+	}
 	rows, err := txQueryCached(ctx, tx, cacheQuery, statement, args...)
 	if err != nil {
 		return ItemResult{}, fmt.Errorf("query library items: %w", err)
@@ -216,13 +226,19 @@ func (s *Store) queryCatalogItems(ctx context.Context, query Query, resumeOrder,
 	defer rows.Close()
 	for rows.Next() {
 		var expected []byte
+		var totalCount int
 		var additional []any
 		if query.expectedEpisodePopulation {
 			additional = []any{&expected}
+		} else if combinedSearchCount {
+			additional = []any{&totalCount}
 		}
 		item, err := scanItem(rows, additional...)
 		if err != nil {
 			return ItemResult{}, fmt.Errorf("scan library item: %w", err)
+		}
+		if combinedSearchCount {
+			result.TotalRecordCount = totalCount
 		}
 		if len(expected) != 0 {
 			if err := json.Unmarshal(expected, &item.ExpectedEpisode); err != nil {
@@ -236,6 +252,12 @@ func (s *Store) queryCatalogItems(ctx context.Context, query Query, resumeOrder,
 		return ItemResult{}, fmt.Errorf("read library items: %w", err)
 	}
 	rows.Close()
+	if combinedSearchCount && len(result.Items) == 0 && query.StartIndex > 0 {
+		if err := txQueryRowCached(ctx, tx, cacheQuery, prefix+"SELECT count(*) FROM "+population+" i WHERE "+filter,
+			args[:countArgLen]...).Scan(&result.TotalRecordCount); err != nil {
+			return ItemResult{}, fmt.Errorf("count library items: %w", err)
+		}
+	}
 	if !query.Projection.UserDataDisabled {
 		if err := attachUserDataCached(ctx, tx, cacheStmt, query.UserID, result.Items, access); err != nil {
 			return ItemResult{}, err
@@ -860,7 +882,7 @@ func readVisibleQueryParent(ctx context.Context, tx pgx.Tx, parentID string, acc
 		return "", nil
 	}
 	var libraryID string
-	err := tx.QueryRow(ctx, `SELECT i.library_id FROM items i
+	err := txQueryRowCached(ctx, tx, access.hasShareablePolicySQL(), `SELECT i.library_id FROM items i
 		WHERE i.id = $1 AND ($2::boolean OR i.library_id = ANY($3::text[]) OR i.library_id = `+policySQLString(collectionLibraryID)+`) AND `+visibility,
 		parentID, access.all, access.folders).Scan(&libraryID)
 	if errors.Is(err, pgx.ErrNoRows) {

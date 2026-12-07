@@ -173,8 +173,14 @@ func readMovieProjectionBaseline(t *testing.T, ctx context.Context, tx pgx.Tx, a
 		t.Fatal(err)
 	}
 	items := make([]Item, 0)
+	hasTotalCount := strings.Contains(statement, ", page.total_count")
 	for rows.Next() {
-		item, err := scanItem(rows)
+		var totalCount int
+		var additional []any
+		if hasTotalCount {
+			additional = []any{&totalCount}
+		}
+		item, err := scanItem(rows, additional...)
 		if err != nil {
 			rows.Close()
 			t.Fatal(err)

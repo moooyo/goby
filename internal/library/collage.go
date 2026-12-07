@@ -347,54 +347,218 @@ func readGenreCollageManifests(ctx context.Context, tx pgx.Tx, access libraryAcc
 	if len(ids) == 0 {
 		return manifests, nil
 	}
-	rows, err := tx.Query(ctx, `WITH targets AS (
+	cacheCollage := access.hasShareablePolicySQL()
+	scanGenreManifestRows := func(rows pgx.Rows, targetMap map[int64]*collageManifest) (bool, error) {
+		defer rows.Close()
+		watermarkTruncated := false
+		for rows.Next() {
+			var id int64
+			var itemID, source, tag, version *string
+			var modified *time.Time
+			var truncated bool
+			if err := rows.Scan(&id, &itemID, &source, &tag, &version, &modified, &truncated); err != nil {
+				return false, err
+			}
+			if truncated {
+				watermarkTruncated = true
+			}
+			manifest := targetMap[id]
+			if manifest == nil {
+				manifest = &collageManifest{Version: collageManifestVersion, Kind: "entity", ID: strconv.FormatInt(id, 10), Members: []collageMember{}}
+				targetMap[id] = manifest
+			}
+			if itemID == nil {
+				continue
+			}
+			digest := sha256.Sum256([]byte(*version))
+			manifest.Members = append(manifest.Members, collageMember{
+				ItemID: *itemID, Source: *source, Tag: *tag, Revision: hex.EncodeToString(digest[:]),
+			})
+			if modified.After(manifest.Changed) {
+				manifest.Changed = *modified
+			}
+		}
+		return watermarkTruncated, rows.Err()
+	}
+	// Single-query genre collage selection: check catalog-wide artwork source
+	// flags inside the query so sidecar-only catalogs take the fast per-library
+	// items_library_sort_idx prefix path (bounded by the global 128th-row
+	// watermark across non-exhausted libraries), while mixed catalogs with
+	// managed/provider/embedded artwork evaluate collageMemberImageSQL once per
+	// distinct candidate item — both in a single SQL round-trip.
+	const genrePrefixPerLibrary = 128
+	singleQuerySQL := fmt.Sprintf(`WITH flags AS MATERIALIZED (
+		SELECT NOT (
+			EXISTS (SELECT 1 FROM artwork_state WHERE item_id IS NOT NULL LIMIT 1)
+			OR EXISTS (SELECT 1 FROM item_provider_images WHERE image_type='Primary' AND image_index=0 LIMIT 1)
+			OR EXISTS (SELECT 1 FROM item_embedded_artwork WHERE status='ready' LIMIT 1)
+		) AS sidecar_only
+	), targets AS MATERIALIZED (
 		SELECT entity.id FROM catalog_entities entity WHERE entity.id=ANY($1::bigint[]) AND entity.kind='Genre'
+		AND NOT EXISTS (SELECT 1 FROM artwork_state state WHERE state.entity_id=entity.id AND 'Primary'=ANY(state.managed_types))
 		AND EXISTS (SELECT 1 FROM item_entities association JOIN items i ON i.id=association.item_id
 			WHERE association.entity_id=entity.id AND i.type<>'CollectionFolder' AND `+access.ordinarySQL("i")+` AND `+validEntityAssociationSQL+`)
-		AND NOT EXISTS (SELECT 1 FROM artwork_state state WHERE state.entity_id=entity.id AND 'Primary'=ANY(state.managed_types))
-	), eligible AS (
-		SELECT target.id AS entity_id,i.id,lower(i.sort_name) COLLATE "C" AS sort_name,selected.source,selected.source_hash,
-			jsonb_build_array(i.updated_at,selected.version)::text AS version,selected.modified_at
-		FROM targets target JOIN item_entities association ON association.entity_id=target.id
-		JOIN items i ON i.id=association.item_id `+collageMemberImageSQL+`
+	), imaged_libs AS MATERIALIZED (
+		SELECT DISTINCT r.library_id FROM library_roots r
+		WHERE (SELECT sidecar_only FROM flags)
+		AND ($2::boolean OR r.library_id=ANY($3::text[]))
+		AND EXISTS (SELECT 1 FROM item_images im WHERE im.root_id=r.id AND im.image_type='Primary' AND im.image_index=0)
+	), per_lib_prefix AS MATERIALIZED (
+		SELECT p.id, p.root_id, p.library_id, p.updated_at, p.sort_name,
+			row_number() OVER (PARTITION BY l.library_id ORDER BY p.sort_name, p.id COLLATE "C") AS lib_rn
+		FROM imaged_libs l
+		CROSS JOIN LATERAL (
+			SELECT i.id, i.root_id, i.library_id, i.updated_at,
+				lower(i.sort_name) COLLATE "C" AS sort_name
+			FROM items i
+			WHERE i.library_id=l.library_id AND i.type<>'CollectionFolder' AND `+access.ordinarySQL("i")+`
+			ORDER BY lower(i.sort_name) COLLATE "C", i.id COLLATE "C"
+			LIMIT %d
+		) p
+	), watermark AS MATERIALIZED (
+		SELECT sort_name AS bound_sort, id AS bound_id
+		FROM per_lib_prefix
+		WHERE lib_rn=%d
+		ORDER BY sort_name, id COLLATE "C"
+		LIMIT 1
+	), bounded_sidecars AS MATERIALIZED (
+		SELECT p.id, p.root_id, p.library_id, p.updated_at, p.sort_name,
+			im.source_hash, im.modified_at
+		FROM per_lib_prefix p
+		LEFT JOIN watermark w ON true
+		JOIN LATERAL (
+			SELECT im.source_hash, im.modified_at FROM item_images im
+			WHERE im.item_id=p.id AND im.root_id=p.root_id AND im.image_type='Primary' AND im.image_index=0
+			LIMIT 1
+		) im ON true
+		WHERE w.bound_sort IS NULL OR (p.sort_name, p.id COLLATE "C") <= (w.bound_sort, w.bound_id COLLATE "C")
+	), sidecar_reps AS (
+		SELECT DISTINCT ON (association.entity_id, s.source_hash)
+			association.entity_id, s.id, s.root_id, s.library_id, s.updated_at, s.sort_name, s.source_hash, s.modified_at
+		FROM bounded_sidecars s
+		JOIN item_entities association ON association.item_id=s.id
+		JOIN targets t ON t.id=association.entity_id
+		ORDER BY association.entity_id, s.source_hash, s.sort_name, s.id COLLATE "C"
+	), sidecar_ranked AS (
+		SELECT *, row_number() OVER (PARTITION BY entity_id ORDER BY sort_name, id COLLATE "C") AS position
+		FROM sidecar_reps
+	), sidecar_winners AS MATERIALIZED (
+		SELECT entity_id, id, root_id, library_id, updated_at, source_hash, modified_at, position
+		FROM sidecar_ranked WHERE position<=4
+	), full_pairs AS MATERIALIZED (
+		SELECT DISTINCT target.id AS entity_id, association.item_id
+		FROM targets target
+		JOIN item_entities association ON association.entity_id=target.id
+		WHERE NOT (SELECT sidecar_only FROM flags)
+	), full_artwork AS MATERIALIZED (
+		SELECT i.id, lower(i.sort_name) COLLATE "C" AS sort_name, selected.source, selected.source_hash,
+			jsonb_build_array(i.updated_at, selected.version)::text AS version, selected.modified_at
+		FROM (SELECT DISTINCT item_id FROM full_pairs) d
+		JOIN items i ON i.id=d.item_id `+collageMemberImageSQL+`
 		WHERE i.type<>'CollectionFolder' AND `+access.ordinarySQL("i")+`
-	), representatives AS (
-		SELECT DISTINCT ON (entity_id,source_hash) * FROM eligible ORDER BY entity_id,source_hash,sort_name,id COLLATE "C"
-	), ranked AS (
-		SELECT *,row_number() OVER (PARTITION BY entity_id ORDER BY sort_name,id COLLATE "C") AS position FROM representatives
+	), full_reps AS (
+		SELECT DISTINCT ON (tp.entity_id, a.source_hash)
+			tp.entity_id, a.id, a.sort_name, a.source, a.source_hash, a.version, a.modified_at
+		FROM full_pairs tp
+		JOIN full_artwork a ON a.id=tp.item_id
+		ORDER BY tp.entity_id, a.source_hash, a.sort_name, a.id COLLATE "C"
+	), full_ranked AS (
+		SELECT *, row_number() OVER (PARTITION BY entity_id ORDER BY sort_name, id COLLATE "C") AS position
+		FROM full_reps
 	)
-	SELECT target.id,member.id,member.source,member.source_hash,member.version,member.modified_at
-	FROM targets target LEFT JOIN ranked member ON member.entity_id=target.id AND member.position<=4
-	ORDER BY target.id,member.position`, ids)
+	SELECT entity_id, item_id, source, source_hash, version, modified_at, truncated FROM (
+		SELECT target.id AS entity_id, w.id AS item_id,
+			CASE WHEN w.id IS NOT NULL THEN 'sidecar'::text END AS source,
+			w.source_hash,
+			CASE WHEN w.id IS NOT NULL THEN
+				jsonb_build_array(w.updated_at, jsonb_build_array(to_jsonb(im), r.binding_revision, r.storage_binding)::text)::text
+			END AS version,
+			w.modified_at,
+			EXISTS (SELECT 1 FROM watermark) AS truncated,
+			w.position
+		FROM targets target
+		LEFT JOIN sidecar_winners w ON w.entity_id=target.id
+		LEFT JOIN item_images im ON im.item_id=w.id AND im.root_id=w.root_id AND im.image_type='Primary' AND im.image_index=0
+		LEFT JOIN library_roots r ON r.id=w.root_id AND r.library_id=w.library_id
+		WHERE (SELECT sidecar_only FROM flags)
+		UNION ALL
+		SELECT target.id, member.id, member.source, member.source_hash, member.version, member.modified_at, false, member.position
+		FROM targets target
+		LEFT JOIN full_ranked member ON member.entity_id=target.id AND member.position<=4
+		WHERE NOT (SELECT sidecar_only FROM flags)
+	) combined
+	ORDER BY entity_id, position`, genrePrefixPerLibrary, genrePrefixPerLibrary)
+	rows, err := txQueryCached(ctx, tx, cacheCollage, singleQuerySQL, ids, access.all, access.folders)
 	if err != nil {
 		return nil, fmt.Errorf("select authorized genre collage members: %w", err)
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var id int64
-		var itemID, source, tag, version *string
-		var modified *time.Time
-		if err := rows.Scan(&id, &itemID, &source, &tag, &version, &modified); err != nil {
-			return nil, err
-		}
-		manifest := manifests[id]
-		if manifest == nil {
-			manifest = &collageManifest{Version: collageManifestVersion, Kind: "entity", ID: strconv.FormatInt(id, 10), Members: []collageMember{}}
-			manifests[id] = manifest
-		}
-		if itemID == nil {
-			continue
-		}
-		digest := sha256.Sum256([]byte(*version))
-		manifest.Members = append(manifest.Members, collageMember{
-			ItemID: *itemID, Source: *source, Tag: *tag, Revision: hex.EncodeToString(digest[:]),
-		})
-		if modified.After(manifest.Changed) {
-			manifest.Changed = *modified
-		}
-	}
-	if err := rows.Err(); err != nil {
+	truncated, err := scanGenreManifestRows(rows, manifests)
+	if err != nil {
 		return nil, err
+	}
+	if truncated {
+		fallbackIDs := make([]int64, 0)
+		for id, manifest := range manifests {
+			if len(manifest.Members) < 4 {
+				fallbackIDs = append(fallbackIDs, id)
+			}
+		}
+		if len(fallbackIDs) != 0 {
+			fallbackSQL := `WITH targets AS MATERIALIZED (
+				SELECT entity.id FROM catalog_entities entity WHERE entity.id=ANY($1::bigint[]) AND entity.kind='Genre'
+				AND NOT EXISTS (SELECT 1 FROM artwork_state state WHERE state.entity_id=entity.id AND 'Primary'=ANY(state.managed_types))
+				AND EXISTS (SELECT 1 FROM item_entities association JOIN items i ON i.id=association.item_id
+					WHERE association.entity_id=entity.id AND i.type<>'CollectionFolder' AND ` + access.ordinarySQL("i") + ` AND ` + validEntityAssociationSQL + `)
+			), target_pairs AS MATERIALIZED (
+				SELECT DISTINCT target.id AS entity_id, association.item_id
+				FROM targets target
+				JOIN item_entities association ON association.entity_id=target.id
+			), item_sidecars AS MATERIALIZED (
+				SELECT i.id, i.root_id, i.library_id, i.updated_at,
+					lower(i.sort_name) COLLATE "C" AS sort_name,
+					im.source_hash, im.modified_at
+				FROM (SELECT DISTINCT item_id FROM target_pairs) d
+				JOIN items i ON i.id=d.item_id
+				JOIN item_images im ON im.item_id=i.id AND im.root_id=i.root_id AND im.image_type='Primary' AND im.image_index=0
+				JOIN library_roots r ON r.id=im.root_id AND r.library_id=i.library_id
+				WHERE i.type<>'CollectionFolder' AND ` + access.ordinarySQL("i") + `
+			), representatives AS (
+				SELECT DISTINCT ON (tp.entity_id, s.source_hash)
+					tp.entity_id, s.id, s.root_id, s.library_id, s.updated_at, s.sort_name, s.source_hash, s.modified_at
+				FROM target_pairs tp
+				JOIN item_sidecars s ON s.id=tp.item_id
+				ORDER BY tp.entity_id, s.source_hash, s.sort_name, s.id COLLATE "C"
+			), ranked AS (
+				SELECT *, row_number() OVER (PARTITION BY entity_id ORDER BY sort_name, id COLLATE "C") AS position
+				FROM representatives
+			), winners AS MATERIALIZED (
+				SELECT entity_id, id, root_id, library_id, updated_at, source_hash, modified_at, position
+				FROM ranked WHERE position<=4
+			)
+			SELECT target.id, w.id,
+				CASE WHEN w.id IS NOT NULL THEN 'sidecar'::text END,
+				w.source_hash,
+				CASE WHEN w.id IS NOT NULL THEN
+					jsonb_build_array(w.updated_at, jsonb_build_array(to_jsonb(im), r.binding_revision, r.storage_binding)::text)::text
+				END,
+				w.modified_at,
+				false
+			FROM targets target
+			LEFT JOIN winners w ON w.entity_id=target.id
+			LEFT JOIN item_images im ON im.item_id=w.id AND im.root_id=w.root_id AND im.image_type='Primary' AND im.image_index=0
+			LEFT JOIN library_roots r ON r.id=w.root_id AND r.library_id=w.library_id
+			ORDER BY target.id, w.position`
+			fallbackRows, err := txQueryCached(ctx, tx, cacheCollage, fallbackSQL, fallbackIDs)
+			if err != nil {
+				return nil, fmt.Errorf("select authorized genre collage members: %w", err)
+			}
+			for _, id := range fallbackIDs {
+				delete(manifests, id)
+			}
+			if _, err := scanGenreManifestRows(fallbackRows, manifests); err != nil {
+				return nil, err
+			}
+		}
 	}
 	for _, manifest := range manifests {
 		encoded, err := json.Marshal(manifest)

@@ -122,8 +122,9 @@ func (s *Store) ReplaceProviderImageArtwork(ctx context.Context, actor identity.
 
 var inspectImageSingleQuerySQL = `SELECT
 	u.is_administrator, u.is_disabled, u.policy,
-	it.id, it.library_id, it.has_extra_or_theme,
-	CASE WHEN it.id IS NULL THEN false ELSE EXISTS (SELECT 1 FROM artwork_state a WHERE a.item_id = it.id) END AS has_managed,
+	i.id, i.library_id,
+	CASE WHEN i.id IS NULL THEN false ELSE NOT (` + ordinaryItemSQL("i") + `) END AS non_ordinary,
+	CASE WHEN i.id IS NULL THEN false ELSE EXISTS (SELECT 1 FROM artwork_state a WHERE a.item_id = i.id) END AS has_managed,
 	pi.image_type, pi.image_index, pi.mime_type, pi.width, pi.height,
 	octet_length(pi.content), pi.source_hash, pi.fetched_at,
 	si.image_type, si.image_index, si.relative_path,
@@ -131,20 +132,208 @@ var inspectImageSingleQuerySQL = `SELECT
 	si.width, si.height, si.mime_type,
 	sr.id, sr.library_id, sr.path, sr.allowed_path, sr.relative_path
 FROM users u
-LEFT JOIN LATERAL (
-	SELECT i.id, i.library_id, i.root_id,
-		(EXISTS (SELECT 1 FROM item_extra_resources pe WHERE pe.resource_item_id = i.id AND pe.active)
-		 OR EXISTS (SELECT 1 FROM item_theme_resources pt WHERE pt.resource_item_id = i.id AND pt.active)) AS has_extra_or_theme
-	FROM items i
-	WHERE i.id = $2 AND ` + directItemSQL("i") + `
-) it ON true
+LEFT JOIN items i ON i.id = $2
 LEFT JOIN item_provider_images pi
-	ON pi.item_id = it.id AND pi.image_type = $3 AND pi.image_index = $4
+	ON pi.item_id = i.id AND pi.image_type = $3 AND pi.image_index = $4
 LEFT JOIN item_images si
-	ON si.item_id = it.id AND si.image_type = $3 AND si.image_index = $4
+	ON si.item_id = i.id AND si.image_type = $3 AND si.image_index = $4
 LEFT JOIN library_roots sr
-	ON sr.id = si.root_id AND sr.id = it.root_id AND sr.library_id = it.library_id
+	ON sr.id = si.root_id AND sr.id = i.root_id AND sr.library_id = i.library_id
 WHERE u.id = $1`
+
+func buildInspectImageByTokenSQL(localPeer bool) string {
+	localAuthClause := ""
+	if !localPeer {
+		localAuthClause = "\n\tAND NOT a.local_auth"
+	}
+	return `SELECT
+	u.id, u.is_administrator, u.policy,
+	a.device_id,
+	(a.last_seen_at IS NULL OR a.last_seen_at <= clock_timestamp() - interval '15 seconds') AS touch_due,
+	clock_timestamp(),
+	i.id, i.library_id,
+	CASE WHEN i.id IS NULL THEN false ELSE NOT (` + ordinaryItemSQL("i") + `) END AS non_ordinary,
+	CASE WHEN i.id IS NULL THEN false ELSE EXISTS (SELECT 1 FROM artwork_state st WHERE st.item_id = i.id) END AS has_managed,
+	pi.image_type, pi.image_index, pi.mime_type, pi.width, pi.height,
+	octet_length(pi.content), pi.source_hash, pi.fetched_at,
+	si.image_type, si.image_index, si.relative_path,
+	si.file_identity, si.source_hash, si.file_size, si.modified_at,
+	si.width, si.height, si.mime_type,
+	sr.id, sr.library_id, sr.path, sr.allowed_path, sr.relative_path
+FROM sessions a
+JOIN users u ON u.id = a.user_id AND NOT u.is_disabled
+LEFT JOIN items i ON i.id = $2
+LEFT JOIN item_provider_images pi
+	ON pi.item_id = i.id AND pi.image_type = $3 AND pi.image_index = $4
+LEFT JOIN item_images si
+	ON si.item_id = i.id AND si.image_type = $3 AND si.image_index = $4
+LEFT JOIN library_roots sr
+	ON sr.id = si.root_id AND sr.id = i.root_id AND sr.library_id = i.library_id
+WHERE a.token_hash = $1
+	AND a.kind = 'emby'
+	AND a.revoked_at IS NULL
+	AND a.expires_at > clock_timestamp()` + localAuthClause
+}
+
+var (
+	inspectImageByTokenLocalSQL  = buildInspectImageByTokenSQL(true)
+	inspectImageByTokenRemoteSQL = buildInspectImageByTokenSQL(false)
+)
+
+// InspectImageByToken collapses Emby session authentication, policy validation,
+// and indexed provider/sidecar image descriptor inspection into one flat
+// statement-cached read-only query. Any non-standard case (invalid/application
+// credentials, session touch due, restricted policy, collection/entity/extra/
+// theme/managed/embedded/collage artwork) returns handled=false, err=nil so the
+// HTTP handler delegates cleanly to requireEmby + embyImage.
+func (s *Store) InspectImageByToken(ctx context.Context, tokenDigest [32]byte, peerIP, itemID, imageType string, index int) (Image, string, bool, error) {
+	if s == nil || s.pool == nil || !validImageItemID(itemID) {
+		return Image{}, "", false, nil
+	}
+	normalizedType, err := normalizeStoredImageType(imageType, index)
+	if err != nil {
+		return Image{}, "", false, nil
+	}
+	localPeer := identity.IsLocalPeer(peerIP)
+	querySQL := inspectImageByTokenRemoteSQL
+	if localPeer {
+		querySQL = inspectImageByTokenLocalSQL
+	}
+	var (
+		userID            string
+		administrator     bool
+		policyRaw         []byte
+		deviceID          string
+		touchDue          bool
+		observedAt        time.Time
+		foundItemID       *string
+		itemLibraryID     *string
+		nonOrdinary       bool
+		hasManaged        bool
+		piType            *string
+		piIndex           *int
+		piMIME            *string
+		piWidth, piHeight *int
+		piSize            *int64
+		piTag             *string
+		piFetchedAt       *time.Time
+		siType            *string
+		siIndex           *int
+		siRelPath         *string
+		siIdentity        *string
+		siTag             *string
+		siSize            *int64
+		siModAt           *time.Time
+		siWidth, siHeight *int
+		siMIME            *string
+		srID              *string
+		srLibraryID       *string
+		srPath            *string
+		srAllowedPath     *string
+		srRelPath         *string
+	)
+	var row pgx.Row
+	if usePoolCachedStatement(s.pool) {
+		row = s.pool.QueryRow(ctx, querySQL, pgx.QueryExecModeCacheStatement, tokenDigest[:], itemID, normalizedType, index)
+	} else {
+		row = s.pool.QueryRow(ctx, querySQL, tokenDigest[:], itemID, normalizedType, index)
+	}
+	err = row.Scan(
+		&userID, &administrator, &policyRaw,
+		&deviceID, &touchDue, &observedAt,
+		&foundItemID, &itemLibraryID, &nonOrdinary, &hasManaged,
+		&piType, &piIndex, &piMIME, &piWidth, &piHeight, &piSize, &piTag, &piFetchedAt,
+		&siType, &siIndex, &siRelPath, &siIdentity, &siTag, &siSize, &siModAt, &siWidth, &siHeight, &siMIME,
+		&srID, &srLibraryID, &srPath, &srAllowedPath, &srRelPath,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Image{}, "", false, nil
+	}
+	if err != nil {
+		return Image{}, "", false, nil
+	}
+	if touchDue {
+		return Image{}, "", false, nil
+	}
+	runtimePolicy, lockedOut, err := identity.ParseRuntimePolicyWithLockout(policyRaw)
+	if err != nil || lockedOut ||
+		!runtimePolicy.AllowsDevice(deviceID) ||
+		!runtimePolicy.AllowsAccessAt(observedAt) ||
+		(!runtimePolicy.EnableRemoteAccess && !localPeer) {
+		return Image{}, "", false, nil
+	}
+	access, err := parseLibraryPolicy(policyRaw)
+	if err != nil {
+		return Image{}, "", false, nil
+	}
+	access.userID, access.administrator = userID, administrator
+	if administrator {
+		access.all = true
+	}
+	p := access.policy
+	if len(p.ExcludedSubFolders) != 0 || p.MaxParentalRating != nil || len(p.BlockUnratedItems) != 0 ||
+		len(p.BlockedTags) != 0 || len(p.IncludeTags) != 0 {
+		return Image{}, "", false, nil
+	}
+	if foundItemID == nil || (!access.all && *itemLibraryID != collectionLibraryID && !slices.Contains(access.folders, *itemLibraryID)) {
+		if id, parseErr := strconv.ParseInt(itemID, 10, 64); parseErr == nil && id > 0 {
+			return Image{}, "", false, nil
+		}
+		return Image{}, userID, true, ErrNotFound
+	}
+	if *itemLibraryID == collectionLibraryID || nonOrdinary || hasManaged {
+		return Image{}, "", false, nil
+	}
+	if piType != nil {
+		if piSize == nil || *piSize <= 0 || *piSize > storedImageReadLimit || piTag == nil || *piTag == "" ||
+			piIndex == nil || piMIME == nil || piWidth == nil || piHeight == nil || piFetchedAt == nil {
+			return Image{}, userID, true, ErrUnavailable
+		}
+		return Image{
+			ImageType:  *piType,
+			ImageIndex: *piIndex,
+			MIMEType:   *piMIME,
+			Width:      *piWidth,
+			Height:     *piHeight,
+			Size:       *piSize,
+			Tag:        *piTag,
+			ModifiedAt: *piFetchedAt,
+		}, userID, true, nil
+	}
+	if siType != nil && srID != nil {
+		if siIndex == nil || siRelPath == nil || siIdentity == nil || siTag == nil || siSize == nil ||
+			siModAt == nil || siWidth == nil || siHeight == nil || siMIME == nil ||
+			srLibraryID == nil || srPath == nil || srAllowedPath == nil || srRelPath == nil {
+			return Image{}, userID, true, fmt.Errorf("%w: read stored image: unexpected null column", ErrUnavailable)
+		}
+		stored := storedImage{
+			Image: Image{
+				ImageType:  *siType,
+				ImageIndex: *siIndex,
+				Tag:        *siTag,
+				Size:       *siSize,
+				ModifiedAt: siModAt.UTC(),
+				Width:      *siWidth,
+				Height:     *siHeight,
+				MIMEType:   *siMIME,
+			},
+			relativePath: *siRelPath,
+			identity:     *siIdentity,
+			root: libraryRoot{
+				id:           *srID,
+				libraryID:    *srLibraryID,
+				path:         *srPath,
+				allowedPath:  *srAllowedPath,
+				relativePath: *srRelPath,
+			},
+		}
+		if err := validateStoredImage(&stored); err != nil {
+			return Image{}, userID, true, err
+		}
+		return stored.Image, userID, true, nil
+	}
+	return Image{}, "", false, nil
+}
 
 // inspectImageSingleQuery collapses user authorization, item visibility check,
 // managed-artwork presence check, and provider/sidecar image descriptor lookup
@@ -163,7 +352,7 @@ func (s *Store) inspectImageSingleQuery(ctx context.Context, subject Subject, it
 		policyRaw               []byte
 		foundItemID             *string
 		itemLibraryID           *string
-		hasExtraOrTheme         *bool
+		nonOrdinary             bool
 		hasManaged              bool
 		piType                  *string
 		piIndex                 *int
@@ -195,7 +384,7 @@ func (s *Store) inspectImageSingleQuery(ctx context.Context, subject Subject, it
 	}
 	err := row.Scan(
 		&administrator, &disabled, &policyRaw,
-		&foundItemID, &itemLibraryID, &hasExtraOrTheme, &hasManaged,
+		&foundItemID, &itemLibraryID, &nonOrdinary, &hasManaged,
 		&piType, &piIndex, &piMIME, &piWidth, &piHeight, &piSize, &piTag, &piFetchedAt,
 		&siType, &siIndex, &siRelPath, &siIdentity, &siTag, &siSize, &siModAt, &siWidth, &siHeight, &siMIME,
 		&srID, &srLibraryID, &srPath, &srAllowedPath, &srRelPath,
@@ -228,7 +417,7 @@ func (s *Store) inspectImageSingleQuery(ctx context.Context, subject Subject, it
 		}
 		return Image{}, true, true, ErrNotFound
 	}
-	if *itemLibraryID == collectionLibraryID || (hasExtraOrTheme != nil && *hasExtraOrTheme) || hasManaged {
+	if *itemLibraryID == collectionLibraryID || nonOrdinary || hasManaged {
 		return Image{}, false, false, nil
 	}
 	if piType != nil {
