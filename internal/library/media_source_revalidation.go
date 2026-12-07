@@ -262,9 +262,7 @@ func (s *Store) readMediaRevalidationSingleQuery(ctx context.Context, subject Su
 	if !access.canPlay {
 		return indexedMediaSource{}, true, ErrForbidden
 	}
-	p := access.policy
-	if len(p.ExcludedSubFolders) != 0 || p.MaxParentalRating != nil || len(p.BlockUnratedItems) != 0 ||
-		len(p.BlockedTags) != 0 || len(p.IncludeTags) != 0 {
+	if !access.hasUnrestrictedContentPolicy() {
 		return indexedMediaSource{}, false, nil
 	}
 	if foundItemID == nil {

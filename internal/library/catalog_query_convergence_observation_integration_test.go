@@ -75,9 +75,10 @@ func TestCatalogQueryConvergencePostgreSQL17Observation(t *testing.T) {
 				if phase == "current" {
 					relation = expectedEpisodeItemsFilteredSQL(access, inner)
 				}
-				statement := `SELECT i.id FROM (` + relation + `) i WHERE ` + outer + ` AND ` + access.itemPolicySQL("i")
+				parameters := &policySQLParameters{arguments: []any{argument}}
+				statement := `SELECT i.id FROM (` + relation + `) i WHERE ` + outer + ` AND ` + access.itemPolicySQLWithParameters("i", parameters)
 				var plan json.RawMessage
-				if err := tx.QueryRow(f.ctx, "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+statement, argument).Scan(&plan); err != nil {
+				if err := tx.QueryRow(f.ctx, "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+statement, parameters.arguments...).Scan(&plan); err != nil {
 					t.Fatal(err)
 				}
 				t.Logf("expected_id_observation mode=%s phase=%s trial=%d plan=%s", mode, phase, trial, plan)

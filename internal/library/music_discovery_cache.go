@@ -228,8 +228,7 @@ func (s *Store) loadMusicCatalogSnapshot(ctx context.Context, tx pgx.Tx, access 
 	// Only cache when no write transaction was in flight during our snapshot and
 	// the catalog epoch did not advance while loading.
 	if quietSnapshot {
-		var epochAfter int64
-		if err := tx.QueryRow(ctx, `SELECT last_value FROM runtime_invalidation_epochs_catalog_epoch_seq`).Scan(&epochAfter); err == nil && epochAfter == epochBefore {
+		if epochAfter, err := readCatalogEpochInTx(ctx, tx, false); err == nil && epochAfter == epochBefore {
 			s.musicCatalog.put(snap)
 		}
 	}

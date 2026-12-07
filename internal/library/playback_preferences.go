@@ -94,9 +94,7 @@ func (s *Store) getPlaybackPreferencesSingleQuery(ctx context.Context, subject S
 	if administrator {
 		access.all = true
 	}
-	p := access.policy
-	if len(p.ExcludedSubFolders) != 0 || p.MaxParentalRating != nil || len(p.BlockUnratedItems) != 0 ||
-		len(p.BlockedTags) != 0 || len(p.IncludeTags) != 0 {
+	if !access.hasUnrestrictedContentPolicy() {
 		return PlaybackPreferences{}, false, nil
 	}
 	if foundItemID == nil {

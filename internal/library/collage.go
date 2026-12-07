@@ -726,12 +726,6 @@ func (c *genreCollageManifestCache) store(epoch int64, key string, manifests map
 	c.entries[key] = cloned
 }
 
-const readCatalogEpochSnapshotSQL = `SELECT
-	(SELECT last_value FROM runtime_invalidation_epochs_catalog_epoch_seq),
-	(pg_snapshot_xmin(pg_current_snapshot()) = pg_snapshot_xmax(pg_current_snapshot()))`
-
-const readCatalogEpochOnlySQL = `SELECT last_value FROM runtime_invalidation_epochs_catalog_epoch_seq`
-
 func readGenreCollageManifestsCached(ctx context.Context, tx pgx.Tx, cache *genreCollageManifestCache, access libraryAccess, ids []int64) (map[int64]*collageManifest, error) {
 	if len(ids) == 0 {
 		return map[int64]*collageManifest{}, nil
@@ -740,9 +734,8 @@ func readGenreCollageManifestsCached(ctx context.Context, tx pgx.Tx, cache *genr
 	if cache == nil || !cacheable {
 		return readGenreCollageManifests(ctx, tx, access, ids)
 	}
-	var preEpoch int64
-	var snapshotClean bool
-	if err := txQueryRowCached(ctx, tx, true, readCatalogEpochSnapshotSQL).Scan(&preEpoch, &snapshotClean); err != nil {
+	preEpoch, snapshotClean, err := readCatalogEpochSnapshotInTx(ctx, tx, true)
+	if err != nil {
 		return nil, fmt.Errorf("read catalog epoch for genre collage: %w", err)
 	}
 	if hit, ok := cache.lookup(preEpoch, key); ok {
@@ -753,8 +746,7 @@ func readGenreCollageManifestsCached(ctx context.Context, tx pgx.Tx, cache *genr
 		return nil, err
 	}
 	if snapshotClean {
-		var postEpoch int64
-		if err := txQueryRowCached(ctx, tx, true, readCatalogEpochOnlySQL).Scan(&postEpoch); err == nil && postEpoch == preEpoch {
+		if postEpoch, err := readCatalogEpochInTx(ctx, tx, true); err == nil && postEpoch == preEpoch {
 			cache.store(preEpoch, key, manifests)
 		}
 	}

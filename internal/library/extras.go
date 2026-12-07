@@ -87,13 +87,21 @@ func (s *Store) queryExtraItems(ctx context.Context, ownerID string, subject Sub
 	if active > MaxExtraResourcesPerOwner || active != valid {
 		return nil, fmt.Errorf("%w: extra population is invalid or exceeds its owner limit", ErrUnavailable)
 	}
-	rows, err := tx.Query(ctx, "SELECT "+access.itemColumnsSQL()+`, association.kind FROM item_extra_resources association
+	folders := access.folders
+	if folders == nil {
+		folders = []string{}
+	}
+	parameters := &policySQLParameters{
+		arguments: []any{ownerID, trailers, libraryID, access.all, folders},
+		positions: map[string]string{"folders": "$5::text[]"},
+	}
+	rows, err := tx.Query(ctx, "SELECT "+access.scopeSQLWithParameters(itemColumns, parameters)+`, association.kind FROM item_extra_resources association
 		JOIN items i ON i.id=association.resource_item_id
 		WHERE association.owner_item_id=$1 AND association.active
 		AND (association.kind='trailer')=$2 AND i.library_id=$3
 		AND ($4::boolean OR i.library_id=ANY($5::text[]))
-		AND `+database.CatalogPathVisibleSQL("i")+` AND `+database.ExtraResourceItemSQL("i", true)+` AND `+access.itemPolicySQL("i")+`
-		ORDER BY lower(i.sort_name) COLLATE "C", i.id`, ownerID, trailers, libraryID, access.all, access.folders)
+		AND `+database.CatalogPathVisibleSQL("i")+` AND `+database.ExtraResourceItemSQL("i", true)+` AND `+access.itemPolicySQLWithParameters("i", parameters)+`
+		ORDER BY lower(i.sort_name) COLLATE "C", i.id`, parameters.arguments...)
 	if err != nil {
 		return nil, fmt.Errorf("query extra resources: %w", err)
 	}

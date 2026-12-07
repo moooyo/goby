@@ -434,9 +434,7 @@ func (s *Store) getItemSingleQueryOnPool(ctx context.Context, subject Subject, i
 	if administrator {
 		access.all = true
 	}
-	p := access.policy
-	if len(p.ExcludedSubFolders) != 0 || p.MaxParentalRating != nil ||
-		len(p.BlockUnratedItems) != 0 || len(p.BlockedTags) != 0 || len(p.IncludeTags) != 0 {
+	if !access.hasUnrestrictedContentPolicy() {
 		return Item{}, false, nil
 	}
 	if !itemExists {
@@ -583,9 +581,7 @@ func (s *Store) ValidateShowScopeFor(ctx context.Context, subject Subject, serie
 	if administrator {
 		access.all = true
 	}
-	p := access.policy
-	if len(p.ExcludedSubFolders) != 0 || p.MaxParentalRating != nil ||
-		len(p.BlockUnratedItems) != 0 || len(p.BlockedTags) != 0 || len(p.IncludeTags) != 0 {
+	if !access.hasUnrestrictedContentPolicy() {
 		return fallback()
 	}
 	if sFallback || seFallback {
@@ -827,10 +823,18 @@ func (s *Store) ListUserLibrariesFor(ctx context.Context, subject Subject) ([]Li
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
+	folders := access.folders
+	if folders == nil {
+		folders = []string{}
+	}
+	parameters := &policySQLParameters{
+		arguments: []any{access.all, folders},
+		positions: map[string]string{"folders": "$2::text[]"},
+	}
 	rows, err := tx.Query(ctx, "SELECT "+libraryColumns+` FROM libraries l
 		WHERE ($1::boolean OR l.id = ANY($2::text[])) AND l.id <> `+policySQLString(collectionLibraryID)+`
-		AND NOT EXISTS (SELECT 1 FROM items i WHERE i.id=l.id AND NOT `+access.itemPolicySQL("i")+`) ORDER BY lower(l.name), l.id`,
-		access.all, access.folders)
+		AND NOT EXISTS (SELECT 1 FROM items i WHERE i.id=l.id AND NOT `+access.itemPolicySQLWithParameters("i", parameters)+`) ORDER BY lower(l.name), l.id`,
+		parameters.arguments...)
 	if err != nil {
 		return nil, fmt.Errorf("query user libraries: %w", err)
 	}

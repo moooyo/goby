@@ -7,7 +7,6 @@ import (
 	"os"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -86,99 +85,6 @@ func (c *directPlayHotCache) clear() {
 	c.cache.clear()
 }
 
-type runtimeEpochResult struct {
-	authEpoch    int64
-	catalogEpoch int64
-	err          error
-}
-
-type runtimeEpochBatch struct {
-	done chan struct{}
-	res  runtimeEpochResult
-}
-
-// runtimeEpochVerifier coalesces concurrent epoch checks while preserving
-// strict linearizability: any caller that arrives while a check is already in
-// flight waits for the NEXT check, which starts strictly after the caller
-// arrived and therefore observes every DB commit preceding that arrival.
-type runtimeEpochVerifier struct {
-	mu       sync.Mutex
-	inFlight bool
-	next     *runtimeEpochBatch
-}
-
-const readRuntimeEpochsSQL = `SELECT
-	(SELECT last_value FROM runtime_invalidation_epochs_auth_epoch_seq),
-	(SELECT last_value FROM runtime_invalidation_epochs_catalog_epoch_seq)`
-
-func (s *Store) queryRuntimeEpochs(ctx context.Context) runtimeEpochResult {
-	var res runtimeEpochResult
-	var row pgx.Row
-	if usePoolCachedStatement(s.pool) {
-		row = s.pool.QueryRow(ctx, readRuntimeEpochsSQL, pgx.QueryExecModeCacheStatement)
-	} else {
-		row = s.pool.QueryRow(ctx, readRuntimeEpochsSQL)
-	}
-	res.err = row.Scan(&res.authEpoch, &res.catalogEpoch)
-	return res
-}
-
-func (s *Store) readRuntimeEpochsLinearizable(ctx context.Context) (int64, int64, error) {
-	v := &s.runtimeEpochs
-	v.mu.Lock()
-	if !v.inFlight {
-		v.inFlight = true
-		v.mu.Unlock()
-		res := s.queryRuntimeEpochs(ctx)
-		v.mu.Lock()
-		pending := v.next
-		v.next = nil
-		if pending == nil {
-			v.inFlight = false
-			v.mu.Unlock()
-		} else {
-			v.mu.Unlock()
-			go s.drainRuntimeEpochBatches(pending)
-		}
-		return res.authEpoch, res.catalogEpoch, res.err
-	}
-	batch := v.next
-	if batch == nil {
-		batch = &runtimeEpochBatch{done: make(chan struct{})}
-		v.next = batch
-	}
-	v.mu.Unlock()
-	select {
-	case <-batch.done:
-		return batch.res.authEpoch, batch.res.catalogEpoch, batch.res.err
-	case <-ctx.Done():
-		return 0, 0, ctx.Err()
-	}
-}
-
-func (s *Store) drainRuntimeEpochBatches(current *runtimeEpochBatch) {
-	v := &s.runtimeEpochs
-	for current != nil {
-		baseCtx := s.ctx
-		if baseCtx == nil {
-			baseCtx = context.Background()
-		}
-		queryCtx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
-		res := s.queryRuntimeEpochs(queryCtx)
-		cancel()
-		current.res = res
-		close(current.done)
-
-		v.mu.Lock()
-		current = v.next
-		v.next = nil
-		if current == nil {
-			v.inFlight = false
-		}
-		v.mu.Unlock()
-	}
-}
-
 var errDirectTokenFallback = errors.New("direct original token fast path fallback")
 
 // DirectOriginalStreamTokenResult carries the authenticated Emby principal and
@@ -229,8 +135,8 @@ LEFT JOIN play_sessions p ON p.id = $3
 	}
 	return `WITH pre_ep AS MATERIALIZED (
 	SELECT
-		(SELECT last_value FROM runtime_invalidation_epochs_auth_epoch_seq) AS pre_auth,
-		(SELECT last_value FROM runtime_invalidation_epochs_catalog_epoch_seq) AS pre_cat
+		` + runtimeAuthEpochExprSQL + ` AS pre_auth,
+		` + runtimeCatalogEpochExprSQL + ` AS pre_cat
 )
 SELECT
 	u.id, u.name, u.is_administrator, u.is_disabled, u.has_password,
@@ -259,8 +165,8 @@ SELECT
 	clock_timestamp(),
 	pre_ep.pre_auth,
 	pre_ep.pre_cat,
-	(SELECT last_value FROM runtime_invalidation_epochs_auth_epoch_seq),
-	(SELECT last_value FROM runtime_invalidation_epochs_catalog_epoch_seq),
+	` + runtimeAuthEpochExprSQL + `,
+	` + runtimeCatalogEpochExprSQL + `,
 	(pg_snapshot_xmin(pg_current_snapshot()) = pg_snapshot_xmax(pg_current_snapshot()))
 FROM pre_ep
 CROSS JOIN sessions a
@@ -485,9 +391,7 @@ func (s *Store) OpenDirectOriginalMediaByToken(
 		if !access.canPlay {
 			return indexedMediaSource{}, errDirectTokenFallback
 		}
-		p := access.policy
-		if len(p.ExcludedSubFolders) != 0 || p.MaxParentalRating != nil || len(p.BlockUnratedItems) != 0 ||
-			len(p.BlockedTags) != 0 || len(p.IncludeTags) != 0 {
+		if !access.hasUnrestrictedContentPolicy() {
 			return indexedMediaSource{}, errDirectTokenFallback
 		}
 		if foundItemID == nil || *itemLibraryID == collectionLibraryID {

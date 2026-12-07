@@ -514,9 +514,7 @@ func (s *Store) cleanupPlaybackIfNeeded(ctx context.Context, owner PlaybackOwner
 				if administrator {
 					access.all = true
 				}
-				p := access.policy
-				if access.all && len(p.ExcludedSubFolders) == 0 && p.MaxParentalRating == nil &&
-					len(p.BlockUnratedItems) == 0 && len(p.BlockedTags) == 0 && len(p.IncludeTags) == 0 {
+				if access.all && access.hasUnrestrictedContentPolicy() {
 					return nil
 				}
 			}

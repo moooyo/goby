@@ -23,6 +23,10 @@ func expectedEpisodeItemsSQL(access libraryAccess) string {
 // same ID parameter here and outside the virtual projection; general discovery
 // keeps its complete population and applies its existing outer predicates.
 func expectedEpisodeItemsFilteredSQL(access libraryAccess, identityFilter string) string {
+	return expectedEpisodeItemsFilteredSQLWithParameters(access, identityFilter, nil)
+}
+
+func expectedEpisodeItemsFilteredSQLWithParameters(access libraryAccess, identityFilter string, parameters *policySQLParameters) string {
 	if identityFilter != "" {
 		identityFilter += " AND "
 	}
@@ -47,8 +51,8 @@ func expectedEpisodeItemsFilteredSQL(access libraryAccess, identityFilter string
 			AND season.index_number=e.season_number AND ` + ordinaryItemSQL("season") + `) season_match ON season_match.count<=1
 		LEFT JOIN items roster_season ON roster_season.id=season_match.id
 		WHERE ` + identityFilter + `e.active AND roster.state='active' AND e.source_key=roster.source_key
-			AND s.type='Series' AND s.is_folder AND ` + access.ordinarySQL("s") + `
-			AND (season_match.count=0 OR ` + access.ordinarySQL("roster_season") + `)
+			AND s.type='Series' AND s.is_folder AND ` + access.ordinarySQLWithParameters("s", parameters) + `
+			AND (season_match.count=0 OR ` + access.ordinarySQLWithParameters("roster_season", parameters) + `)
 			AND NOT EXISTS (SELECT 1 FROM items physical LEFT JOIN items physical_parent ON physical_parent.id=physical.parent_id
 				WHERE ` + episodeRosterPhysicalMatchSQL("e", "physical", "physical_parent") + `)`
 }
@@ -57,9 +61,10 @@ func readExpectedEpisode(ctx context.Context, tx pgx.Tx, access libraryAccess, i
 	if !IsExpectedEpisodeID(id) {
 		return Item{}, ErrNotFound
 	}
+	parameters := &policySQLParameters{arguments: []any{id}}
 	var fact []byte
-	item, err := scanItem(tx.QueryRow(ctx, `SELECT `+access.itemColumnsSQL()+`,i.expected_episode FROM (`+
-		expectedEpisodeItemsFilteredSQL(access, "e.id=$1::text")+`) i WHERE i.id=$1 AND `+access.itemPolicySQL("i"), id), &fact)
+	item, err := scanItem(tx.QueryRow(ctx, `SELECT `+access.scopeSQLWithParameters(itemColumns, parameters)+`,i.expected_episode FROM (`+
+		expectedEpisodeItemsFilteredSQLWithParameters(access, "e.id=$1::text", parameters)+`) i WHERE i.id=$1 AND `+access.itemPolicySQLWithParameters("i", parameters), parameters.arguments...), &fact)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Item{}, ErrNotFound
 	}

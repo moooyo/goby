@@ -295,8 +295,8 @@ func buildTokenTimeUpdateEpochHitSQL(hasPatch bool) string {
 			AND ud.playback_position_ticks >= 0
 		LIMIT 1
 	) ud ON true
-	WHERE (SELECT last_value FROM runtime_invalidation_epochs_auth_epoch_seq) = $6::bigint
-		AND (SELECT last_value FROM runtime_invalidation_epochs_catalog_epoch_seq) = $11::bigint
+	WHERE ` + runtimeAuthEpochExprSQL + ` = $6::bigint
+		AND ` + runtimeCatalogEpochExprSQL + ` = $11::bigint
 		AND p.id = $1
 		AND p.user_id = $7::text
 		AND p.auth_session_id = $8::text
@@ -441,8 +441,8 @@ func buildTokenTimeUpdateFastPathSQL(localPeer, hasPatch bool) string {
 	}
 	return `WITH pre_ep AS MATERIALIZED (
 	SELECT
-		(SELECT last_value FROM runtime_invalidation_epochs_auth_epoch_seq) AS pre_auth,
-		(SELECT last_value FROM runtime_invalidation_epochs_catalog_epoch_seq) AS pre_cat,
+		` + runtimeAuthEpochExprSQL + ` AS pre_auth,
+		` + runtimeCatalogEpochExprSQL + ` AS pre_cat,
 		(pg_snapshot_xmin(pg_current_snapshot()) = pg_snapshot_xmax(pg_current_snapshot())) AS clean_snap
 ), auth_play AS MATERIALIZED (
 	SELECT
@@ -636,8 +636,8 @@ SELECT
 	up.auth_last_seen_at,
 	pre_ep.pre_auth,
 	pre_ep.pre_cat,
-	(SELECT last_value FROM runtime_invalidation_epochs_auth_epoch_seq),
-	(SELECT last_value FROM runtime_invalidation_epochs_catalog_epoch_seq),
+	` + runtimeAuthEpochExprSQL + `,
+	` + runtimeCatalogEpochExprSQL + `,
 	pre_ep.clean_snap,
 	COALESCE(u.item_id, up.ud_item_id),
 	COALESCE(u.playback_position_ticks, up.ud_playback_position_ticks),
@@ -1581,9 +1581,7 @@ func (s *Store) tryGetPlaybackSessionSingleQuery(ctx context.Context, owner Play
 	if !access.canPlay {
 		return PlaySession{}, true, ErrForbidden
 	}
-	p := access.policy
-	if len(p.ExcludedSubFolders) != 0 || p.MaxParentalRating != nil || len(p.BlockUnratedItems) != 0 ||
-		len(p.BlockedTags) != 0 || len(p.IncludeTags) != 0 {
+	if !access.hasUnrestrictedContentPolicy() {
 		return PlaySession{}, false, nil
 	}
 	if !access.all && !slices.Contains(access.folders, itemLibraryID) {

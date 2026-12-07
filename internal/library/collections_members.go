@@ -28,7 +28,8 @@ func resolveCollectionMembers(ctx context.Context, tx pgx.Tx, access libraryAcce
 			seen[id] = true
 		}
 	}
-	rows, err := tx.Query(ctx, `SELECT i.id,i.type,i.is_folder FROM items i WHERE i.id=ANY($1::text[]) AND `+access.itemPolicySQL("i")+` AND `+ordinaryItemSQL("i"), uniqueIDs)
+	memberParams := &policySQLParameters{arguments: []any{uniqueIDs}}
+	rows, err := tx.Query(ctx, `SELECT i.id,i.type,i.is_folder FROM items i WHERE i.id=ANY($1::text[]) AND `+access.itemPolicySQLWithParameters("i", memberParams)+` AND `+ordinaryItemSQL("i"), memberParams.arguments...)
 	if err != nil {
 		return nil, err
 	}
@@ -82,17 +83,18 @@ func resolveCollectionMembers(ctx context.Context, tx pgx.Tx, access libraryAcce
 		if collection.MediaType == "Video" {
 			mediaFilter = "i.type IN ('Movie','Episode','Video','MusicVideo')"
 		}
+		expandParams := &policySQLParameters{arguments: []any{id, collectionEntryLimit + 1}}
 		if kind == PlaylistKind {
-			statement = `SELECT i.id,i.type FROM media_collection_entries e JOIN items i ON i.id=e.item_id WHERE e.collection_id=$1 AND ` + access.itemPolicySQL("i") + ` AND ` + ordinaryItemSQL("i") + ` AND ` + mediaFilter + ` ORDER BY e.position,e.id LIMIT $2`
+			statement = `SELECT i.id,i.type FROM media_collection_entries e JOIN items i ON i.id=e.item_id WHERE e.collection_id=$1 AND ` + access.itemPolicySQLWithParameters("i", expandParams) + ` AND ` + ordinaryItemSQL("i") + ` AND ` + mediaFilter + ` ORDER BY e.position,e.id LIMIT $2`
 		} else {
 			statement = `WITH RECURSIVE descendants AS (
 				SELECT i.id,i.library_id FROM items i WHERE i.id=$1
 				UNION
 				SELECT child.id,child.library_id FROM items child JOIN descendants parent ON child.parent_id=parent.id AND child.library_id=parent.library_id
 				WHERE ` + ordinaryItemSQL("child") + `
-			) SELECT i.id,i.type FROM descendants d JOIN items i ON i.id=d.id WHERE NOT i.is_folder AND ` + mediaFilter + ` AND ` + access.itemPolicySQL("i") + ` AND ` + ordinaryItemSQL("i") + ` ORDER BY i.sort_name,i.id LIMIT $2`
+			) SELECT i.id,i.type FROM descendants d JOIN items i ON i.id=d.id WHERE NOT i.is_folder AND ` + mediaFilter + ` AND ` + access.itemPolicySQLWithParameters("i", expandParams) + ` AND ` + ordinaryItemSQL("i") + ` ORDER BY i.sort_name,i.id LIMIT $2`
 		}
-		rows, err := tx.Query(ctx, statement, id, collectionEntryLimit+1)
+		rows, err := tx.Query(ctx, statement, expandParams.arguments...)
 		if err != nil {
 			return nil, err
 		}

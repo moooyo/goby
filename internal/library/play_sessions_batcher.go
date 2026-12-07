@@ -87,8 +87,8 @@ func buildTokenTimeUpdateEpochHitNoExpirySQL() string {
 			AND ud.playback_position_ticks >= 0
 		LIMIT 1
 	) ud ON true
-	WHERE (SELECT last_value FROM runtime_invalidation_epochs_auth_epoch_seq) = $6::bigint
-		AND (SELECT last_value FROM runtime_invalidation_epochs_catalog_epoch_seq) = $11::bigint
+	WHERE ` + runtimeAuthEpochExprSQL + ` = $6::bigint
+		AND ` + runtimeCatalogEpochExprSQL + ` = $11::bigint
 		AND p.id = $1
 		AND p.user_id = $7::text
 		AND p.auth_session_id = $8::text
@@ -225,8 +225,8 @@ func buildTokenTimeUpdateEpochHitBatchSQL(omitExpiry bool) string {
 	}
 	return `WITH ep AS MATERIALIZED (
 	SELECT
-		(SELECT last_value FROM runtime_invalidation_epochs_auth_epoch_seq) AS cur_auth,
-		(SELECT last_value FROM runtime_invalidation_epochs_catalog_epoch_seq) AS cur_cat
+		` + runtimeAuthEpochExprSQL + ` AS cur_auth,
+		` + runtimeCatalogEpochExprSQL + ` AS cur_cat
 ), reqs AS MATERIALIZED (
 	SELECT *
 	FROM unnest(

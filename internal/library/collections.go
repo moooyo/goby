@@ -281,14 +281,15 @@ func readCollection(ctx context.Context, tx pgx.Tx, access libraryAccess, id, ki
 	if !collectionFeatureAllowed(access, kind) {
 		return CollectionInfo{}, ErrNotFound
 	}
+	parameters := &policySQLParameters{arguments: []any{id, kind}}
 	statement := `SELECT i.id,i.name,COALESCE(i.parent_id,''),c.owner_id,c.kind,c.media_type,c.is_public,c.is_locked
 		FROM items i JOIN media_collections c ON c.item_id=i.id
-		WHERE i.id=$1 AND c.kind=$2 AND ` + access.itemPolicySQL("i")
+		WHERE i.id=$1 AND c.kind=$2 AND ` + access.itemPolicySQLWithParameters("i", parameters)
 	if lock {
 		statement += " FOR UPDATE OF c"
 	}
 	var result CollectionInfo
-	err := tx.QueryRow(ctx, statement, id, kind).Scan(&result.ID, &result.Name, &result.ParentID, &result.OwnerID, &result.Kind, &result.MediaType, &result.IsPublic, &result.IsLocked)
+	err := tx.QueryRow(ctx, statement, parameters.arguments...).Scan(&result.ID, &result.Name, &result.ParentID, &result.OwnerID, &result.Kind, &result.MediaType, &result.IsPublic, &result.IsLocked)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return CollectionInfo{}, ErrNotFound
 	}
@@ -320,8 +321,9 @@ func canEditCollection(ctx context.Context, tx pgx.Tx, access libraryAccess, col
 }
 
 func fillCollectionInfo(ctx context.Context, tx pgx.Tx, access libraryAccess, collection *CollectionInfo) error {
+	parameters := &policySQLParameters{arguments: []any{collection.ID}}
 	if err := tx.QueryRow(ctx, `SELECT count(*) FROM media_collection_entries e JOIN items i ON i.id=e.item_id
-		WHERE e.collection_id=$1 AND `+access.itemPolicySQL("i")+` AND `+ordinaryItemSQL("i"), collection.ID).Scan(&collection.ItemCount); err != nil {
+		WHERE e.collection_id=$1 AND `+access.itemPolicySQLWithParameters("i", parameters)+` AND `+ordinaryItemSQL("i"), parameters.arguments...).Scan(&collection.ItemCount); err != nil {
 		return err
 	}
 	// The sharing roster is management data, not information for public readers.
@@ -378,7 +380,8 @@ func (s *Store) CreateCollection(ctx context.Context, subject Subject, kind stri
 	var parentCollection *CollectionInfo
 	if input.ParentID != "" {
 		var parentType string
-		err = tx.QueryRow(protected, `SELECT i.library_id,i.type FROM items i WHERE i.id=$1 AND i.is_folder AND `+access.itemPolicySQL("i")+` AND `+ordinaryItemSQL("i"), input.ParentID).Scan(&libraryID, &parentType)
+		parentParams := &policySQLParameters{arguments: []any{input.ParentID}}
+		err = tx.QueryRow(protected, `SELECT i.library_id,i.type FROM items i WHERE i.id=$1 AND i.is_folder AND `+access.itemPolicySQLWithParameters("i", parentParams)+` AND `+ordinaryItemSQL("i"), parentParams.arguments...).Scan(&libraryID, &parentType)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return CollectionInfo{}, ErrNotFound
 		}

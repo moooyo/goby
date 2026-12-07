@@ -242,17 +242,10 @@ func attachCollectionInfoCached(ctx context.Context, tx pgx.Tx, cacheStmt bool, 
 		return attachCollectionFolderInfo(ctx, tx, items)
 	}
 	cacheQuery := cacheStmt && access.hasShareableParameterizedPolicySQL()
-	metaArgs := []any{ids}
-	var metaParams *policySQLParameters
-	if access.hasShareableParameterizedPolicySQL() && !access.administrator && !access.noCollections {
-		metaArgs = append(metaArgs, access.userID)
-		metaParams = &policySQLParameters{
-			positions: map[string]string{"user": "$2::text"},
-		}
-	}
+	metaParams := &policySQLParameters{arguments: []any{ids}}
 	rows, err := txQueryCached(ctx, tx, cacheQuery, `SELECT i.id,i.name,COALESCE(i.parent_id,''),c.owner_id,c.kind,c.media_type,c.is_public,c.is_locked
 		FROM items i JOIN media_collections c ON c.item_id=i.id
-		WHERE i.id=ANY($1::text[]) AND `+access.itemPolicySQLWithParameters("i", metaParams), metaArgs...)
+		WHERE i.id=ANY($1::text[]) AND `+access.itemPolicySQLWithParameters("i", metaParams), metaParams.arguments...)
 	if err != nil {
 		return fmt.Errorf("read collections: %w", err)
 	}
@@ -279,12 +272,13 @@ func attachCollectionInfoCached(ctx context.Context, tx pgx.Tx, cacheStmt bool, 
 			return ErrNotFound
 		}
 	}
+	countParams := &policySQLParameters{arguments: []any{ids}}
 	rows, err = txQueryCached(ctx, tx, cacheQuery, `WITH entries AS MATERIALIZED (
 		SELECT e.collection_id,e.item_id FROM media_collection_entries e WHERE e.collection_id=ANY($1::text[])
 	), visible_items AS (
 		SELECT i.id FROM (SELECT DISTINCT item_id FROM entries) d JOIN items i ON i.id=d.item_id
-		WHERE `+access.ordinarySQLWithParameters("i", metaParams)+`
-	) SELECT e.collection_id,count(*) FROM entries e JOIN visible_items v ON v.id=e.item_id GROUP BY e.collection_id`, metaArgs...)
+		WHERE `+access.ordinarySQLWithParameters("i", countParams)+`
+	) SELECT e.collection_id,count(*) FROM entries e JOIN visible_items v ON v.id=e.item_id GROUP BY e.collection_id`, countParams.arguments...)
 	if err != nil {
 		return err
 	}

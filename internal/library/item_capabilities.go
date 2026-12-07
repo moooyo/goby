@@ -218,8 +218,7 @@ func (s *Store) itemCapabilitiesSingleQuery(ctx context.Context, actor identity.
 	// Fall back whenever deletion permissions, collections, extras/themes, or
 	// restricted content filters require the full recursive capability query.
 	if fallback || p.EnableContentDeletion || len(p.EnableContentDeletionFromFolders) != 0 ||
-		len(p.ExcludedSubFolders) != 0 || p.MaxParentalRating != nil ||
-		len(p.BlockUnratedItems) != 0 || len(p.BlockedTags) != 0 || len(p.IncludeTags) != 0 {
+		!access.hasUnrestrictedContentPolicy() {
 		return false, nil
 	}
 	var decoded []fastItemCapabilityRow

@@ -111,15 +111,24 @@ func (s *Store) itemPermissionsFor(ctx context.Context, subject Subject, ids []s
 		return rows.Err()
 	}
 	if len(physical) != 0 {
+		folders := access.folders
+		if folders == nil {
+			folders = []string{}
+		}
+		parameters := &policySQLParameters{
+			arguments: []any{physical, access.all, folders},
+			positions: map[string]string{"folders": "$3::text[]"},
+		}
 		if err := read(`SELECT i.id FROM items i WHERE i.id=ANY($1::text[])
 			AND ($2::boolean OR i.library_id=ANY($3::text[]) OR i.library_id=`+policySQLString(collectionLibraryID)+`)
-			AND `+access.directSQL("i"), access.canPlay, physical, access.all, access.folders); err != nil {
+			AND `+access.directSQLWithParameters("i", parameters), access.canPlay, parameters.arguments...); err != nil {
 			return nil, err
 		}
 	}
 	if len(expected) != 0 {
-		if err := read(`SELECT i.id FROM (`+expectedEpisodeItemsFilteredSQL(access, "e.id=ANY($1::text[])")+`) i
-			WHERE i.id=ANY($1::text[]) AND `+access.itemPolicySQL("i"), false, expected); err != nil {
+		parameters := &policySQLParameters{arguments: []any{expected}}
+		if err := read(`SELECT i.id FROM (`+expectedEpisodeItemsFilteredSQLWithParameters(access, "e.id=ANY($1::text[])", parameters)+`) i
+			WHERE i.id=ANY($1::text[]) AND `+access.itemPolicySQLWithParameters("i", parameters), false, parameters.arguments...); err != nil {
 			return nil, err
 		}
 	}

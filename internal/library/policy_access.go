@@ -91,14 +91,10 @@ func (parameters *policySQLParameters) integer(name string, value int) string {
 	return parameters.bind(name, "integer", value)
 }
 
-// itemPolicySQL is the single item authorization predicate used before counts,
-// paging, projections, user-state writes, and opening any media resource. Only
-// package-owned SQL aliases may be supplied. A collection's own ACL never grants
-// access to the source items it references.
-func (access libraryAccess) itemPolicySQL(alias string) string {
-	return access.itemPolicySQLWithParameters(alias, nil)
-}
-
+// itemPolicySQLWithParameters is the single item authorization predicate used
+// before counts, paging, projections, user-state writes, and opening any media
+// resource. Only package-owned SQL aliases may be supplied. A collection's own
+// ACL never grants access to the source items it references.
 func (access libraryAccess) itemPolicySQLWithParameters(alias string, parameters *policySQLParameters) string {
 	var conditions []string
 	if access.noCollections {
@@ -119,10 +115,10 @@ func (access libraryAccess) itemPolicySQLWithParameters(alias string, parameters
 	if !access.all {
 		conditions = append(conditions, "("+alias+".library_id="+policySQLString(collectionLibraryID)+" OR "+alias+".library_id=ANY("+parameters.array("folders", access.folders)+"))")
 	}
-	policy := access.policy
-	if len(policy.ExcludedSubFolders) == 0 && policy.MaxParentalRating == nil && len(policy.BlockUnratedItems) == 0 && len(policy.BlockedTags) == 0 && len(policy.IncludeTags) == 0 {
+	if access.hasUnrestrictedContentPolicy() {
 		return "(" + strings.Join(conditions, " AND ") + ")"
 	}
+	policy := access.policy
 	// The visited set makes corrupt cycles terminate. Auxiliary resources inherit
 	// their ordinary owner's restrictions through the same parent relationship.
 	ancestry := `WITH RECURSIVE policy_ancestors AS (
@@ -215,10 +211,16 @@ func (access libraryAccess) itemPolicySQLWithParameters(alias string, parameters
 	return "(" + strings.Join(conditions, " AND ") + ")"
 }
 
+// policyHasUnrestrictedContent reports whether policy imposes none of the five
+// content-filtering restrictions (excluded subfolders, parental rating ceiling,
+// unrated item blocks, blocked tags, or required include tags).
+func policyHasUnrestrictedContent(policy identity.ManagedPolicy) bool {
+	return len(policy.ExcludedSubFolders) == 0 && policy.MaxParentalRating == nil &&
+		len(policy.BlockUnratedItems) == 0 && len(policy.BlockedTags) == 0 && len(policy.IncludeTags) == 0
+}
+
 func (access libraryAccess) hasUnrestrictedContentPolicy() bool {
-	p := access.policy
-	return len(p.ExcludedSubFolders) == 0 && p.MaxParentalRating == nil &&
-		len(p.BlockUnratedItems) == 0 && len(p.BlockedTags) == 0 && len(p.IncludeTags) == 0
+	return policyHasUnrestrictedContent(access.policy)
 }
 
 // hasShareablePolicySQL reports whether the SQL emitted for access contains no

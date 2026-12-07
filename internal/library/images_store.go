@@ -223,9 +223,7 @@ func (s *Store) imagesForItemsSingleQuery(ctx context.Context, subject Subject, 
 	if administrator {
 		access.all = true
 	}
-	p := access.policy
-	if fallback || len(p.ExcludedSubFolders) != 0 || p.MaxParentalRating != nil ||
-		len(p.BlockUnratedItems) != 0 || len(p.BlockedTags) != 0 || len(p.IncludeTags) != 0 {
+	if fallback || !access.hasUnrestrictedContentPolicy() {
 		return nil, false, nil
 	}
 	result := make(map[string][]Image)

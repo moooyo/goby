@@ -107,7 +107,8 @@ func TestDescendantCountsPreserveCollectionCyclesAndDuplicateMembership(t *testi
 
 func convergenceExpectedRows(t *testing.T, ctx context.Context, tx pgx.Tx, access libraryAccess, relation, filter string, argument any) map[string]string {
 	t.Helper()
-	rows, err := tx.Query(ctx, `SELECT i.id,to_jsonb(i) FROM (`+relation+`) i WHERE `+filter+` AND `+access.itemPolicySQL("i")+` ORDER BY i.id`, argument)
+	parameters := &policySQLParameters{arguments: []any{argument}}
+	rows, err := tx.Query(ctx, `SELECT i.id,to_jsonb(i) FROM (`+relation+`) i WHERE `+filter+` AND `+access.itemPolicySQLWithParameters("i", parameters)+` ORDER BY i.id`, parameters.arguments...)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -28,9 +28,9 @@ func (node policyPlanNode) recursiveWork() (int, float64) {
 	return count, loops
 }
 
-func readPolicyCandidateIDs(t *testing.T, ctx context.Context, tx pgx.Tx, predicate string) []string {
+func readPolicyCandidateIDs(t *testing.T, ctx context.Context, tx pgx.Tx, predicate string, arguments ...any) []string {
 	t.Helper()
-	rows, err := tx.Query(ctx, "SELECT i.id FROM items i WHERE "+ordinaryItemSQL("i")+" AND "+predicate+" ORDER BY i.id")
+	rows, err := tx.Query(ctx, "SELECT i.id FROM items i WHERE "+ordinaryItemSQL("i")+" AND "+predicate+" ORDER BY i.id", arguments...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,26 +123,26 @@ func TestSharedPolicyAncestryPreservesResultsAndReducesRecursivePlans(t *testing
 				t.Fatal(err)
 			}
 			access.all, access.folders, access.userID = false, []string{"library-b"}, "restricted"
-			legacy, candidate := legacyItemPolicySQL(access, "i"), access.itemPolicySQL("i")
+			legacy := legacyItemPolicySQL(access, "i")
+			parameters := &policySQLParameters{}
+			candidate := access.itemPolicySQLWithParameters("i", parameters)
 			// Preserve SQL NULL as well as visible IDs: owner checks also use NOT
 			// around this predicate, so false and unknown are not interchangeable.
-			if !reflect.DeepEqual(readPolicyPredicateStates(t, ctx, tx, legacy), readPolicyPredicateStates(t, ctx, tx, candidate)) {
-				t.Fatal("sharing policy ancestry changed a true, false, or unknown authorization result")
-			}
-			parameters := &policySQLParameters{}
-			bound := access.itemPolicySQLWithParameters("i", parameters)
-			if !reflect.DeepEqual(readPolicyPredicateStates(t, ctx, tx, legacy), readPolicyPredicateStates(t, ctx, tx, bound, parameters.arguments...)) {
-				t.Fatal("binding policy values changed a true, false, or unknown authorization result")
+			if !reflect.DeepEqual(readPolicyPredicateStates(t, ctx, tx, legacy), readPolicyPredicateStates(t, ctx, tx, candidate, parameters.arguments...)) {
+				t.Fatal("sharing and binding policy ancestry changed a true, false, or unknown authorization result")
 			}
 			before := readPolicyCandidateIDs(t, ctx, tx, legacy)
-			after := readPolicyCandidateIDs(t, ctx, tx, candidate)
+			after := readPolicyCandidateIDs(t, ctx, tx, candidate, parameters.arguments...)
 			if !reflect.DeepEqual(before, after) {
 				t.Fatalf("sharing policy ancestry changed visibility: before=%v after=%v", before, after)
 			}
 			counts := make([]int, 2)
-			for index, predicate := range []string{legacy, candidate} {
+			for index, item := range []struct {
+				predicate string
+				arguments []any
+			}{{legacy, nil}, {candidate, parameters.arguments}} {
 				var encoded []byte
-				if err := tx.QueryRow(ctx, "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT i.id FROM items i WHERE "+ordinaryItemSQL("i")+" AND "+predicate+" ORDER BY i.id").Scan(&encoded); err != nil {
+				if err := tx.QueryRow(ctx, "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT i.id FROM items i WHERE "+ordinaryItemSQL("i")+" AND "+item.predicate+" ORDER BY i.id", item.arguments...).Scan(&encoded); err != nil {
 					t.Fatal(err)
 				}
 				var plans []struct {
@@ -155,7 +155,7 @@ func TestSharedPolicyAncestryPreservesResultsAndReducesRecursivePlans(t *testing
 				count, loops := plans[0].Plan.recursiveWork()
 				counts[index] = count
 				t.Logf("candidate=%t SQL bytes=%d recursive plans=%d recursive loops=%.0f execution_ms=%.3f visible=%d",
-					index == 1, len(predicate), count, loops, plans[0].ExecutionTime, len(after))
+					index == 1, len(item.predicate), count, loops, plans[0].ExecutionTime, len(after))
 			}
 			if test.shared && counts[1] >= counts[0] {
 				t.Fatalf("shared policy retained duplicate recursive plans: before=%d after=%d", counts[0], counts[1])

@@ -239,10 +239,6 @@ func (c *imageTokenInspectCache) storeDescriptor(catEpoch int64, key imageDescri
 	c.descriptors[key] = entry
 }
 
-const readAuthAndCatalogEpochSQL = `SELECT
-	(SELECT last_value FROM runtime_invalidation_epochs_auth_epoch_seq),
-	(SELECT last_value FROM runtime_invalidation_epochs_catalog_epoch_seq)`
-
 func buildInspectImageByTokenSQL(localPeer bool) string {
 	localAuthClause := ""
 	if !localPeer {
@@ -250,8 +246,8 @@ func buildInspectImageByTokenSQL(localPeer bool) string {
 	}
 	return `WITH pre_ep AS MATERIALIZED (
 	SELECT
-		(SELECT last_value FROM runtime_invalidation_epochs_auth_epoch_seq) AS pre_auth,
-		(SELECT last_value FROM runtime_invalidation_epochs_catalog_epoch_seq) AS pre_cat
+		` + runtimeAuthEpochExprSQL + ` AS pre_auth,
+		` + runtimeCatalogEpochExprSQL + ` AS pre_cat
 )
 SELECT
 	u.id, u.is_administrator, u.policy,
@@ -270,8 +266,8 @@ SELECT
 	si.width, si.height, si.mime_type,
 	sr.id, sr.library_id, sr.path, sr.allowed_path, sr.relative_path,
 	pre_ep.pre_auth, pre_ep.pre_cat,
-	(SELECT last_value FROM runtime_invalidation_epochs_auth_epoch_seq),
-	(SELECT last_value FROM runtime_invalidation_epochs_catalog_epoch_seq),
+	` + runtimeAuthEpochExprSQL + `,
+	` + runtimeCatalogEpochExprSQL + `,
 	(pg_snapshot_xmin(pg_current_snapshot()) = pg_snapshot_xmax(pg_current_snapshot()))
 FROM pre_ep
 CROSS JOIN sessions a
@@ -314,14 +310,7 @@ func (s *Store) InspectImageByToken(ctx context.Context, tokenDigest [32]byte, p
 	sessKey := imageSessionCacheKey{tokenDigest: tokenDigest, localPeer: localPeer}
 	descKey := imageDescriptorCacheKey{itemID: itemID, imageType: normalizedType, index: index}
 	if sess, desc, wantAuth, wantCat, ok := s.imageTokenCache.lookupCandidates(sessKey, descKey, time.Now()); ok {
-		var curAuth, curCat int64
-		var epochRow pgx.Row
-		if cacheStmt {
-			epochRow = s.pool.QueryRow(ctx, readAuthAndCatalogEpochSQL, pgx.QueryExecModeCacheStatement)
-		} else {
-			epochRow = s.pool.QueryRow(ctx, readAuthAndCatalogEpochSQL)
-		}
-		if err := epochRow.Scan(&curAuth, &curCat); err == nil && curAuth == wantAuth && curCat == wantCat {
+		if res := s.queryRuntimeEpochs(ctx); res.err == nil && res.authEpoch == wantAuth && res.catalogEpoch == wantCat {
 			if !sess.allFolders && !slices.Contains(sess.folders, desc.libraryID) {
 				return Image{}, sess.userID, true, ErrNotFound
 			}
@@ -409,9 +398,7 @@ func (s *Store) InspectImageByToken(ctx context.Context, tokenDigest [32]byte, p
 	if administrator {
 		access.all = true
 	}
-	p := access.policy
-	if len(p.ExcludedSubFolders) != 0 || p.MaxParentalRating != nil || len(p.BlockUnratedItems) != 0 ||
-		len(p.BlockedTags) != 0 || len(p.IncludeTags) != 0 {
+	if !access.hasUnrestrictedContentPolicy() {
 		return Image{}, "", false, nil
 	}
 	if foundItemID == nil || (!access.all && *itemLibraryID != collectionLibraryID && !slices.Contains(access.folders, *itemLibraryID)) {
@@ -568,9 +555,7 @@ func (s *Store) inspectImageSingleQuery(ctx context.Context, subject Subject, it
 	if administrator {
 		access.all = true
 	}
-	p := access.policy
-	if len(p.ExcludedSubFolders) != 0 || p.MaxParentalRating != nil || len(p.BlockUnratedItems) != 0 ||
-		len(p.BlockedTags) != 0 || len(p.IncludeTags) != 0 {
+	if !access.hasUnrestrictedContentPolicy() {
 		return Image{}, false, false, nil
 	}
 	if foundItemID == nil || (!access.all && *itemLibraryID != collectionLibraryID && !slices.Contains(access.folders, *itemLibraryID)) {
