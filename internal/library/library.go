@@ -241,6 +241,10 @@ type Store struct {
 	rootOpens            sync.WaitGroup
 	rootClosures         sync.WaitGroup
 	rootHints            mediaSourceRootHintCache
+	directSnapshots      directMediaSnapshotCache
+	directPlayHot        directPlayHotCache
+	timeUpdateHot        timeUpdateHotCache
+	runtimeEpochs        runtimeEpochVerifier
 
 	catalogListener      atomic.Pointer[catalogChangeListener]
 	catalogChangesClosed atomic.Bool

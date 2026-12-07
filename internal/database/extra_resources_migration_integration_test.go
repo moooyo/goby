@@ -299,6 +299,16 @@ func TestExtraMigrationPreservesSchema26AndOnlyRetiresAffectedThemes(t *testing.
 						t.Fatal("analysis audit sequence was not an independent addition to schema26")
 					}
 					expectedSequences[analysisAuditSequence] = analysisAuditAdded
+					for _, epochSeq := range []string{
+						"runtime_invalidation_epochs_auth_epoch_seq",
+						"runtime_invalidation_epochs_catalog_epoch_seq",
+					} {
+						epochAdded, epochExists := actualSequences[epochSeq]
+						if _, previouslyExisted := sequences[epochSeq]; previouslyExisted || !epochExists {
+							t.Fatalf("runtime invalidation epoch sequence %s was not an independent addition to schema26", epochSeq)
+						}
+						expectedSequences[epochSeq] = epochAdded
+					}
 				}
 				if themeReservedTableIdentities(t, ctx, pool, names) != identities {
 					t.Fatal("extra migration changed a historical table identity")

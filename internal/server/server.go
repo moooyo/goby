@@ -529,12 +529,34 @@ type contextKey int
 const requestIDKey contextKey = 1
 const principalKey contextKey = 2
 
+type requestIDBuffer struct {
+	buf [4096]byte
+	off int
+}
+
+var requestIDPool = sync.Pool{
+	New: func() any {
+		return &requestIDBuffer{off: 4096}
+	},
+}
+
+func nextRequestID() string {
+	b := requestIDPool.Get().(*requestIDBuffer)
+	if b.off+16 > len(b.buf) {
+		_, _ = rand.Read(b.buf[:])
+		b.off = 0
+	}
+	var dst [32]byte
+	hex.Encode(dst[:], b.buf[b.off:b.off+16])
+	b.off += 16
+	requestIDPool.Put(b)
+	return string(dst[:])
+}
+
 func (s *Server) middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r = compatibilityNamespace(r)
-		id := make([]byte, 16)
-		_, _ = rand.Read(id)
-		requestID := hex.EncodeToString(id)
+		requestID := nextRequestID()
 		ctx := context.WithValue(r.Context(), requestIDKey, requestID)
 		r = r.WithContext(ctx)
 		loggedRequest := r

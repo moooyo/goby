@@ -152,3 +152,24 @@ func (s *Store) openPublicMediaSourceWarm(ctx context.Context, source indexedMed
 	delivered = true
 	return file, nil
 }
+
+// openDirectOriginalMediaSourceWarm opens a verified Direct Play source via the
+// warm approved *os.Root without repeating the post-open publication query.
+// OpenDirectOriginalMediaByToken already checks media_operations in its single
+// read query, registers the originalSourceLease before calling this opener (so
+// any in-process publication retires it via retireSource), and verifies the
+// exact physical file identity (dev, ino, size, mtime, ctime) on the opened fd.
+func (s *Store) openDirectOriginalMediaSourceWarm(ctx context.Context, source indexedMediaSource) (*os.File, error) {
+	warm, err := s.borrowWarmMediaSourceRoot(source.root)
+	if err != nil {
+		return nil, err
+	}
+	if warm == nil {
+		return s.openPublicMediaSource(ctx, source)
+	}
+	if err := s.checkMediaSourceRootAdmission(ctx, source); err != nil {
+		_ = warm.releasePrimary(ctx)
+		return nil, err
+	}
+	return warm.openMediaSourceAndRelease(ctx, source)
+}

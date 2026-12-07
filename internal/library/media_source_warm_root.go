@@ -261,17 +261,25 @@ func (lease *warmMediaSourceRoot) openMediaSourceFilesystem(ctx context.Context,
 	}()
 	openedAt := time.Now()
 	defer func() { mediaSourceAdmissionMeasurement.fileOpenNS.Add(uint64(time.Since(openedAt))) }()
-	root, err := openRegisteredRoot(approved, snapshot.root.relativePath)
-	if err != nil {
-		return nil, fmt.Errorf("%w: media directory cannot be opened safely", ErrUnavailable)
+	root := approved
+	if snapshot.root.relativePath != "" && snapshot.root.relativePath != "." {
+		subRoot, err := openRegisteredRoot(approved, snapshot.root.relativePath)
+		if err != nil {
+			return nil, fmt.Errorf("%w: media directory cannot be opened safely", ErrUnavailable)
+		}
+		defer func() { resultErr = errors.Join(resultErr, closeDirectoryPrimaryRoot(ctx, subRoot)) }()
+		root = subRoot
 	}
-	defer func() { resultErr = errors.Join(resultErr, closeDirectoryPrimaryRoot(ctx, root)) }()
 	path := filepath.FromSlash(snapshot.relativePath)
-	parent, err := openRegisteredRoot(root, filepath.Dir(path))
-	if err != nil {
-		return nil, fmt.Errorf("%w: media parent directory cannot be opened safely", ErrUnavailable)
+	parent := root
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		subParent, err := openRegisteredRoot(root, dir)
+		if err != nil {
+			return nil, fmt.Errorf("%w: media parent directory cannot be opened safely", ErrUnavailable)
+		}
+		defer func() { resultErr = errors.Join(resultErr, closeDirectoryPrimaryRoot(ctx, subParent)) }()
+		parent = subParent
 	}
-	defer func() { resultErr = errors.Join(resultErr, closeDirectoryPrimaryRoot(ctx, parent)) }()
 	file, err := openScanFile(parent, filepath.Base(path))
 	if err != nil {
 		return nil, fmt.Errorf("%w: indexed media cannot be opened safely", ErrUnavailable)

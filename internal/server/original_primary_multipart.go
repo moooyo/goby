@@ -8,6 +8,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,6 +16,127 @@ import (
 
 	"github.com/moooyo/goby/internal/primaryio"
 )
+
+const originalPrimarySendFileChunk = 2 * 1024 * 1024
+
+var originalPrimaryUnixEpoch = time.Unix(0, 0)
+
+func hasConditionalRequestHeaders(h http.Header) bool {
+	return h.Get("If-Match") != "" ||
+		h.Get("If-None-Match") != "" ||
+		h.Get("If-Modified-Since") != "" ||
+		h.Get("If-Unmodified-Since") != "" ||
+		h.Get("If-Range") != ""
+}
+
+// parseFastSingleRange parses the common single byte-range (or empty Range)
+// header without cloning http.Request or running a synthetic HEAD ServeContent.
+// Any malformed, multi-range, empty-file, or unsatisfiable range returns ok=false
+// so the caller falls back cleanly to standard http.ServeContent semantics.
+func parseFastSingleRange(rangeHeader string, size int64) (status int, start, length int64, ok bool) {
+	if size <= 0 {
+		return 0, 0, 0, false
+	}
+	if rangeHeader == "" {
+		return http.StatusOK, 0, size, true
+	}
+	if !strings.HasPrefix(rangeHeader, "bytes=") {
+		return 0, 0, 0, false
+	}
+	spec := textproto.TrimString(rangeHeader[len("bytes="):])
+	if spec == "" {
+		return 0, 0, 0, false
+	}
+	first, last, found := strings.Cut(spec, "-")
+	if !found {
+		return 0, 0, 0, false
+	}
+	first, last = textproto.TrimString(first), textproto.TrimString(last)
+	if first == "" {
+		if last == "" || strings.HasPrefix(last, "-") {
+			return 0, 0, 0, false
+		}
+		suffix, err := strconv.ParseInt(last, 10, 64)
+		if err != nil || suffix <= 0 {
+			return 0, 0, 0, false
+		}
+		if suffix > size {
+			suffix = size
+		}
+		return http.StatusPartialContent, size - suffix, suffix, true
+	}
+	s, err := strconv.ParseInt(first, 10, 64)
+	if err != nil || s < 0 || s >= size {
+		return 0, 0, 0, false
+	}
+	end := size - 1
+	if last != "" {
+		e, err := strconv.ParseInt(last, 10, 64)
+		if err != nil || e < s {
+			return 0, 0, 0, false
+		}
+		if e < end {
+			end = e
+		}
+	}
+	return http.StatusPartialContent, s, end - s + 1, true
+}
+
+func formatContentRange(start, length, size int64) string {
+	var buf [64]byte
+	b := append(buf[:0], "bytes "...)
+	b = strconv.AppendInt(b, start, 10)
+	b = append(b, '-')
+	b = strconv.AppendInt(b, start+length-1, 10)
+	b = append(b, '/')
+	b = strconv.AppendInt(b, size, 10)
+	return string(b)
+}
+
+type originalPrimarySendFile struct {
+	file      *os.File
+	rf        io.ReaderFrom
+	idle      *idleResponseWriter
+	counted   *originalPrimaryResponseWriter
+	logWriter *requestLogWriter
+	status    int
+}
+
+func copyOriginalPrimarySendFile(sf *originalPrimarySendFile, content *primaryio.ReadSeeker, start, remaining int64) error {
+	seeked := false
+	for remaining > 0 {
+		if err := sf.idle.arm(); err != nil {
+			sf.idle.err = err
+			return err
+		}
+		chunk := min(remaining, int64(originalPrimarySendFileChunk))
+		n, err := content.SendChunk(func() (int64, error) {
+			if !seeked {
+				if _, seekErr := sf.file.Seek(start, io.SeekStart); seekErr != nil {
+					return 0, seekErr
+				}
+				seeked = true
+			}
+			lr := io.LimitedReader{R: sf.file, N: chunk}
+			return sf.rf.ReadFrom(&lr)
+		})
+		if n > 0 {
+			sf.counted.written += n
+			sf.logWriter.recordExternalWrite(sf.status, n, err)
+			remaining -= n
+		} else if err != nil {
+			sf.logWriter.recordExternalWrite(sf.status, 0, err)
+		}
+		if err != nil {
+			sf.idle.err = err
+			return err
+		}
+		if n == 0 {
+			return io.ErrUnexpectedEOF
+		}
+	}
+	return nil
+}
 
 var originalPrimaryCopyBuffers = sync.Pool{
 	New: func() any {
@@ -200,18 +322,48 @@ func applyOriginalPrimaryHeaders(dst, src http.Header) {
 }
 
 // Direct-play GET bodies (full, single-range, and genuine multipart) are copied
-// synchronously with a pooled mediaWriteChunk buffer rather than ServeContent's
-// hardcoded 32 KiB io.CopyN buffer, reducing per-chunk primaryio lock
-// acquisitions and syscalls while retaining standard conditional/If-Range plans.
+// synchronously with a pooled mediaWriteChunk buffer (or bounded kernel sendfile
+// when an unwrapped HTTP/1.1 ReaderFrom is available), reducing per-chunk
+// primaryio lock acquisitions and syscalls while retaining standard conditional
+// and If-Range semantics.
 func serveOriginalPrimaryContent(w http.ResponseWriter, r *http.Request, name string, modified time.Time, contentType string, size int64, content *primaryio.ReadSeeker) error {
+	return serveOriginalPrimaryContentWithSendFile(w, r, name, modified, contentType, size, content, nil)
+}
+
+func serveOriginalPrimaryContentWithSendFile(w http.ResponseWriter, r *http.Request, name string, modified time.Time, contentType string, size int64, content *primaryio.ReadSeeker, sf *originalPrimarySendFile) error {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.ServeContent(w, r, name, modified, content)
 		return nil
 	}
-	if !strings.Contains(r.Header.Get("Range"), ",") {
+	rangeHeader := r.Header.Get("Range")
+	if !strings.Contains(rangeHeader, ",") {
 		if r.Method == http.MethodHead {
 			http.ServeContent(w, r, name, modified, content)
 			return nil
+		}
+		if !hasConditionalRequestHeaders(r.Header) {
+			if status, start, length, ok := parseFastSingleRange(rangeHeader, size); ok {
+				h := w.Header()
+				h.Set("Accept-Ranges", "bytes")
+				if !modified.IsZero() && !modified.Equal(originalPrimaryUnixEpoch) {
+					h.Set("Last-Modified", modified.UTC().Format(http.TimeFormat))
+				}
+				if status == http.StatusPartialContent {
+					h.Set("Content-Range", formatContentRange(start, length, size))
+				}
+				h.Set("Content-Length", strconv.FormatInt(length, 10))
+				w.WriteHeader(status)
+				if sf != nil {
+					sf.status = status
+					return copyOriginalPrimarySendFile(sf, content, start, length)
+				}
+				if _, err := content.Seek(start, io.SeekStart); err != nil {
+					return err
+				}
+				bufPtr := originalPrimaryCopyBuffers.Get().(*[]byte)
+				defer originalPrimaryCopyBuffers.Put(bufPtr)
+				return copyOriginalPrimaryRange(w, content, length, *bufPtr)
+			}
 		}
 		head := r.Clone(r.Context())
 		head.Method = http.MethodHead
@@ -234,6 +386,10 @@ func serveOriginalPrimaryContent(w http.ResponseWriter, r *http.Request, name st
 		w.WriteHeader(plan.status)
 		if length == 0 {
 			return nil
+		}
+		if sf != nil {
+			sf.status = plan.status
+			return copyOriginalPrimarySendFile(sf, content, start, length)
 		}
 		if _, err := content.Seek(start, io.SeekStart); err != nil {
 			return err

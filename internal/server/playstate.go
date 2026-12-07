@@ -102,6 +102,9 @@ func (s *Server) playbackProgressWithFastPath(standard http.HandlerFunc) http.Ha
 			User:      identity.User{ID: play.UserID, Policy: userPolicy},
 			Client:    identity.Client{DeviceID: play.DeviceID},
 		}
+		if play.SessionTouchDue && s.identity != nil {
+			s.originals.enqueueSessionTouch(s.identity, principal, peer)
+		}
 		if principal.User.ID != "" && !play.IsDynamic && !play.CoalescedUserData {
 			s.notifier.Enqueue(principal.User.ID, data.ItemID, false)
 		}

@@ -221,18 +221,36 @@ func (s *Store) writeBatch(batch []*diagnosticWrite) {
 		s.degraded = true
 		failDiagnosticWrites(batch)
 	}
+	verifiedHealth := false
+	verifiedActiveFile := false
+	var lastPrunedDay string
+	var remainingBatchBytes int64
+	for _, r := range batch {
+		remainingBatchBytes += int64(len(r.line))
+	}
 	for _, request := range batch {
+		lineLen := int64(len(request.line))
 		request.started = true
-		if err := s.healthyWriteLocked(request.ctx); err != nil {
-			if err == context.Canceled || err == context.DeadlineExceeded {
-				request.complete(err)
-				continue
+		if err := request.ctx.Err(); err != nil {
+			request.complete(err)
+			remainingBatchBytes -= lineLen
+			continue
+		}
+		if !verifiedHealth {
+			if err := s.healthyWriteLocked(request.ctx); err != nil {
+				if err == context.Canceled || err == context.DeadlineExceeded {
+					request.complete(err)
+					remainingBatchBytes -= lineLen
+					continue
+				}
+				fail()
+				return
 			}
-			fail()
-			return
+			verifiedHealth = true
 		}
 		now := s.now().UTC()
-		if s.active == nil || s.activeSize+int64(len(request.line)) > s.cfg.MaxFileBytes || s.activeDay != now.Format("2006-01-02") {
+		day := now.Format("2006-01-02")
+		if s.active == nil || s.activeSize+lineLen > s.cfg.MaxFileBytes || s.activeDay != day {
 			// finishActiveLocked syncs this file before closing it and publishing
 			// its final registry size. No later-file failure can undo these acks.
 			if err := s.finishActiveLocked(); err != nil {
@@ -249,34 +267,47 @@ func (s *Store) writeBatch(batch []*diagnosticWrite) {
 				fail()
 				return
 			}
-		}
-		if err := s.pruneLocked(now, false); err != nil {
-			fail()
-			return
-		}
-		if err := s.ensureSpaceLocked(int64(len(request.line))); err != nil {
-			fail()
-			return
-		}
-		var current *entry
-		for index := range s.registry.Files {
-			if s.registry.Files[index].Name == s.activeName {
-				current = &s.registry.Files[index]
-				break
+			lastPrunedDay = day
+			verifiedActiveFile = false
+		} else if lastPrunedDay != day {
+			if err := s.pruneLocked(now, false); err != nil {
+				fail()
+				return
 			}
+			lastPrunedDay = day
 		}
-		if current == nil {
-			fail()
-			return
-		}
-		check, stat, err := s.registeredFile(*current, syscall.O_RDONLY)
-		if err != nil {
-			fail()
-			return
-		}
-		if err := check.Close(); err != nil || stat.Size != s.activeSize {
-			fail()
-			return
+		if !verifiedActiveFile {
+			// Check space for the remaining batch if it fits in the current file,
+			// falling back to the single-line check if rotation will split the batch.
+			need := lineLen
+			if s.activeSize+remainingBatchBytes <= s.cfg.MaxFileBytes {
+				need = remainingBatchBytes
+			}
+			if err := s.ensureSpaceLocked(need); err != nil {
+				fail()
+				return
+			}
+			var current *entry
+			for index := range s.registry.Files {
+				if s.registry.Files[index].Name == s.activeName {
+					current = &s.registry.Files[index]
+					break
+				}
+			}
+			if current == nil {
+				fail()
+				return
+			}
+			check, stat, err := s.registeredFile(*current, syscall.O_RDONLY)
+			if err != nil {
+				fail()
+				return
+			}
+			if err := check.Close(); err != nil || stat.Size != s.activeSize {
+				fail()
+				return
+			}
+			verifiedActiveFile = true
 		}
 		before := s.activeSize
 		if err := s.writeAll(s.active, request.line); err != nil {
@@ -287,7 +318,8 @@ func (s *Store) writeBatch(batch []*diagnosticWrite) {
 			fail()
 			return
 		}
-		s.activeSize += int64(len(request.line))
+		s.activeSize += lineLen
+		remainingBatchBytes -= lineLen
 		pending = append(pending, request)
 	}
 	if len(pending) != 0 {

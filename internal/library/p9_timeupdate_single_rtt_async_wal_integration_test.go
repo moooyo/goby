@@ -111,7 +111,9 @@ func TestP9TokenTimeUpdateSingleRTTAsyncWALAndReversion(t *testing.T) {
 	}
 
 	// 2b. Users updated via UpdateManagedUser carry IsAdministrator and IsDisabled
-	//     mirror keys inside users.policy; they must still hit the 1-statement fast path.
+	//     mirror keys inside users.policy; raw-SQL policy update immediately
+	//     invalidates the epoch cache (revalidating in <=2 statements), and the
+	//     following steady-state heartbeat hits the 1-statement epoch fast path.
 	if _, err := singlePool.Exec(ctx, `UPDATE users SET policy = COALESCE(policy, '{}'::jsonb) || '{"IsAdministrator":false,"IsDisabled":false,"EnablePlaybackRemuxing":false}'::jsonb WHERE id = $1`, owner.UserID); err != nil {
 		t.Fatalf("inject managed policy mirror keys: %v", err)
 	}
@@ -129,11 +131,29 @@ func TestP9TokenTimeUpdateSingleRTTAsyncWALAndReversion(t *testing.T) {
 	if err != nil || !handled {
 		t.Fatalf("managed-policy user with IsAdministrator/IsDisabled keys missed fast path: handled=%v err=%v", handled, err)
 	}
+	if got := len(tracer.snapshot()); got < 1 || got > 2 {
+		t.Fatalf("expected 1-2 SQL statements on post-mutation revalidation for managed-policy user, got %d", got)
+	}
+	tracer.reset()
+	tracer.enabled.Store(true)
+	_, _, _, handled, err = store.ReportTokenTimeUpdateFastPath(ctx, digest, "127.0.0.1", "", PlaybackReport{
+		PlaySessionID: started.ID,
+		ItemID:        ids[0],
+		MediaSourceID: media.SourceID(ids[0]),
+		Event:         "Progress",
+		EventName:     "TimeUpdate",
+		PositionTicks: playSessionPosition(57 * media.TicksPerSecond),
+	})
+	tracer.enabled.Store(false)
+	if err != nil || !handled {
+		t.Fatalf("steady-state managed-policy user missed fast path: handled=%v err=%v", handled, err)
+	}
 	if got := len(tracer.snapshot()); got != 1 {
-		t.Fatalf("expected 1 SQL statement for managed-policy user, got %d", got)
+		t.Fatalf("expected 1 SQL statement for steady-state managed-policy user, got %d", got)
 	}
 
-	// 3. Mismatched SessionID, stale last_seen_at (>14s), and revoked session must return handled=false.
+	// 3. Mismatched SessionID and revoked session must fall back; stale last_seen_at
+	//    stays on the 1-statement fast path and flags SessionTouchDue for async touch.
 	_, _, _, handled, err = store.ReportTokenTimeUpdateFastPath(ctx, digest, "127.0.0.1", "wrong-session", PlaybackReport{
 		PlaySessionID: started.ID, ItemID: ids[0], Event: "Progress", EventName: "TimeUpdate", PositionTicks: playSessionPosition(56 * media.TicksPerSecond),
 	})
@@ -143,10 +163,22 @@ func TestP9TokenTimeUpdateSingleRTTAsyncWALAndReversion(t *testing.T) {
 	if _, err := singlePool.Exec(ctx, `UPDATE sessions SET last_seen_at = clock_timestamp() - interval '20 seconds' WHERE id = $1`, owner.SessionID); err != nil {
 		t.Fatalf("age last_seen_at: %v", err)
 	}
-	_, _, _, handled, err = store.ReportTokenTimeUpdateFastPath(ctx, digest, "127.0.0.1", "", PlaybackReport{
+	store.timeUpdateHot.mu.Lock()
+	clear(store.timeUpdateHot.entries)
+	store.timeUpdateHot.mu.Unlock()
+	stalePlay, _, _, handled, err := store.ReportTokenTimeUpdateFastPath(ctx, digest, "127.0.0.1", "", PlaybackReport{
 		PlaySessionID: started.ID, ItemID: ids[0], Event: "Progress", EventName: "TimeUpdate", PositionTicks: playSessionPosition(57 * media.TicksPerSecond),
 	})
+	if err != nil || !handled || !stalePlay.SessionTouchDue {
+		t.Fatalf("stale last_seen_at must stay on fast path with SessionTouchDue=true: handled=%v touchDue=%v err=%v", handled, stalePlay.SessionTouchDue, err)
+	}
+	if _, err := singlePool.Exec(ctx, `UPDATE sessions SET revoked_at = clock_timestamp() WHERE id = $1`, owner.SessionID); err != nil {
+		t.Fatalf("revoke session: %v", err)
+	}
+	_, _, _, handled, err = store.ReportTokenTimeUpdateFastPath(ctx, digest, "127.0.0.1", "", PlaybackReport{
+		PlaySessionID: started.ID, ItemID: ids[0], Event: "Progress", EventName: "TimeUpdate", PositionTicks: playSessionPosition(58 * media.TicksPerSecond),
+	})
 	if err != nil || handled {
-		t.Fatalf("stale last_seen_at must fall back so TouchClientSession runs: handled=%v err=%v", handled, err)
+		t.Fatalf("revoked session must fall back: handled=%v err=%v", handled, err)
 	}
 }

@@ -161,6 +161,42 @@ func (r *ReadSeeker) Read(buffer []byte) (n int, err error) {
 	return n, err
 }
 
+// SendChunk runs a single bounded transfer callback (such as chunked kernel
+// sendfile) under the same method fence, serialization, cancellation check,
+// and actual-I/O admission lease as Read, without exposing WriterTo/ReaderAt.
+func (r *ReadSeeker) SendChunk(fn func() (int64, error)) (n int64, err error) {
+	if r == nil || fn == nil {
+		return 0, ErrInvalid
+	}
+	if err := r.begin(); err != nil {
+		return 0, err
+	}
+	defer r.methods.Done()
+	r.ioMu.Lock()
+	defer r.ioMu.Unlock()
+	defer func() { r.remember(err) }()
+	if err := r.owner.Context().Err(); err != nil {
+		return 0, err
+	}
+	lease, err := r.owner.acquirePrepared(r.route, r.class)
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		if releaseErr := lease.Release(); err == nil && releaseErr != nil {
+			err = releaseErr
+		}
+	}()
+	n, err = fn()
+	if n < 0 {
+		n, err = 0, ErrReadResult
+	}
+	if err != nil && r.owner.Context().Err() != nil {
+		err = r.owner.Context().Err()
+	}
+	return n, err
+}
+
 // Seek changes only the logical SectionReader offset. It is serialized with
 // reads and joined by Close, but does not consume a disk-read reservation.
 func (r *ReadSeeker) Seek(offset int64, whence int) (position int64, err error) {
