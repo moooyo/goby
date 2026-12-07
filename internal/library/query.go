@@ -179,7 +179,7 @@ func (s *Store) queryCatalogItems(ctx context.Context, query Query, resumeOrder,
 	cacheStmt := usePoolCachedStatement(s.pool)
 	cacheQuery := cacheStmt && access.hasShareableParameterizedPolicySQL() && queryHasCacheableShape(query)
 	result := ItemResult{Items: make([]Item, 0)}
-	combinedSearchCount := !countOnly && (query.SearchTerm != "" || query.Resumable || len(query.ListItemIds) != 0) && population == "items" &&
+	combinedSearchCount := !countOnly && (query.SearchTerm != "" || query.Resumable || len(query.ListItemIds) != 0 || hasEntityFilters(query)) && population == "items" &&
 		!query.expectedEpisodePopulation && len(query.Ids) == 0
 	countArgLen := len(args)
 	if !combinedSearchCount {
@@ -1060,14 +1060,15 @@ func itemQuerySQLWithExtraIDs(query Query, access libraryAccess, parentLibraryID
 				conditions = append(conditions, "i.library_id = "+pLib, "i.id <> "+pParent, "i.type <> 'CollectionFolder'")
 			} else {
 				// UNION bounds traversal even if corrupt rows contain a parent cycle.
+				// Carry is_folder so leaf rows never probe items_library_parent_idx.
 				prefix = `WITH RECURSIVE descendants AS (
-				SELECT child.id, child.library_id FROM items child
+				SELECT child.id, child.library_id, child.is_folder FROM items child
 				WHERE child.parent_id = ` + pParent + ` AND child.library_id = ` + pLib + ` AND ` + childOrdinary + `
 				UNION
-				SELECT child.id, child.library_id FROM items child
+				SELECT child.id, child.library_id, child.is_folder FROM items child
 				JOIN descendants parent ON child.parent_id = parent.id
 					AND child.library_id = parent.library_id
-				WHERE ` + childOrdinary + `
+				WHERE parent.is_folder AND ` + childOrdinary + `
 			) `
 				membership := "i.id IN (SELECT id FROM descendants)"
 				if query.expectedEpisodePopulation {
@@ -1184,7 +1185,8 @@ func addEntityConditions(query Query, conditions []string, args []any) ([]string
 		}
 		if len(facet.names) != 0 {
 			args = append(args, facet.names)
-			matches = append(matches, entityNameMatch("entity.normalized_name", len(args)))
+			param := len(args)
+			matches = append(matches, entityNormalizedHashMatch(param)+" AND "+entityNameMatch("entity.normalized_name", param))
 		}
 		for _, match := range matches {
 			conditions = append(conditions, `EXISTS (SELECT 1 FROM item_entities association
@@ -1199,11 +1201,14 @@ func addEntityConditions(query Query, conditions []string, args []any) ([]string
 	personConditions := []string{"association.item_id = i.id", "entity.kind = 'Person'"}
 	if query.Person != "" {
 		args = append(args, query.Person)
-		personConditions = append(personConditions, fmt.Sprintf("entity.normalized_name = lower(btrim($%d::text))", len(args)))
+		param := len(args)
+		personConditions = append(personConditions,
+			fmt.Sprintf("entity.normalized_hash = sha256(convert_to(lower(btrim($%d::text)), 'UTF8'))", param),
+			fmt.Sprintf("entity.normalized_name = lower(btrim($%d::text))", param))
 	}
 	if len(query.PersonIds) != 0 {
 		args = append(args, query.PersonIds)
-		personConditions = append(personConditions, fmt.Sprintf("entity.id::text = ANY($%d::text[])", len(args)))
+		personConditions = append(personConditions, fmt.Sprintf("entity.id = ANY($%d::bigint[])", len(args)))
 	}
 	if len(query.PersonTypes) != 0 {
 		args = append(args, query.PersonTypes)
@@ -1217,6 +1222,10 @@ func addEntityConditions(query Query, conditions []string, args []any) ([]string
 
 func entityNameMatch(column string, parameter int) string {
 	return fmt.Sprintf("%s IN (SELECT lower(btrim(value)) FROM unnest($%d::text[]) AS names(value))", column, parameter)
+}
+
+func entityNormalizedHashMatch(parameter int) string {
+	return fmt.Sprintf("entity.normalized_hash IN (SELECT sha256(convert_to(lower(btrim(value)), 'UTF8')) FROM unnest($%d::text[]) AS names(value))", parameter)
 }
 
 func escapeLikeLiteral(value string) string {

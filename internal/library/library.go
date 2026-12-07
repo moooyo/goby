@@ -206,6 +206,7 @@ type Store struct {
 	imageInspection        artwork.InspectionCache
 	onlineIngestNegative   onlineIngestNegativeCache
 	backgroundPreviewCache *backgroundPreviewMetadataCache
+	genreCollageCache      genreCollageManifestCache
 	roots                  []approvedRoot
 	configuredRoots        []configuredStorageRoot
 	ctx                    context.Context

@@ -203,7 +203,7 @@ func (s *Store) listEntities(ctx context.Context, kind string, query Query, acto
 				return EntityResult{}, fmt.Errorf("count visible catalog entities: %w", err)
 			}
 		}
-		if err := populateEntityProjections(ctx, tx, Subject{UserID: query.UserID, ApplicationCredentialID: query.ApplicationCredentialID}, access, result.Items, query.Projection); err != nil {
+		if err := s.populateEntityProjections(ctx, tx, Subject{UserID: query.UserID, ApplicationCredentialID: query.ApplicationCredentialID}, access, result.Items, query.Projection); err != nil {
 			return EntityResult{}, err
 		}
 	}
@@ -276,7 +276,7 @@ func (s *Store) getEntity(ctx context.Context, subject Subject, projection Query
 		return Entity{}, fmt.Errorf("get visible catalog entity: %w", err)
 	}
 	projected := []Entity{entity}
-	if err := populateEntityProjections(ctx, tx, subject, access, projected, projection); err != nil {
+	if err := s.populateEntityProjections(ctx, tx, subject, access, projected, projection); err != nil {
 		return Entity{}, err
 	}
 	entity = projected[0]

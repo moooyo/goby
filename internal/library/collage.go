@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -639,12 +641,136 @@ func mergeCollageImageListing(ctx context.Context, tx pgx.Tx, access libraryAcce
 	return nil
 }
 
+// genreCollageManifestCache stores linearizable, catalog_epoch-validated genre
+// collage manifests keyed by canonical policy scope and sorted entity IDs.
+// Every table contributing to genre collage selection bumps catalog_epoch via
+// statement triggers, and entries are populated only when the reading snapshot
+// observes zero concurrent uncommitted writers (xmin == xmax) and unchanged
+// pre/post catalog_epoch.
+type genreCollageManifestCache struct {
+	mu      sync.RWMutex
+	epoch   int64
+	entries map[string]map[int64]*collageManifest
+}
+
+const maxGenreCollageCacheEntries = 64
+
+func genreCollageCacheKey(access libraryAccess, ids []int64) (string, bool) {
+	if !access.hasUnrestrictedContentPolicy() || (!access.administrator && !access.noCollections) {
+		return "", false
+	}
+	var b strings.Builder
+	if access.all {
+		b.WriteString("all")
+	} else {
+		folders := slices.Clone(access.folders)
+		slices.Sort(folders)
+		b.WriteString("f:")
+		for _, f := range folders {
+			b.WriteString(f)
+			b.WriteByte(0)
+		}
+	}
+	if access.administrator {
+		b.WriteString("|adm")
+	}
+	sorted := slices.Clone(ids)
+	slices.Sort(sorted)
+	b.WriteString("|ids:")
+	for i, id := range sorted {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strconv.FormatInt(id, 10))
+	}
+	return b.String(), true
+}
+
+func (c *genreCollageManifestCache) lookup(epoch int64, key string) (map[int64]*collageManifest, bool) {
+	if c == nil {
+		return nil, false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.epoch != epoch || c.entries == nil {
+		return nil, false
+	}
+	hit, ok := c.entries[key]
+	if !ok {
+		return nil, false
+	}
+	out := make(map[int64]*collageManifest, len(hit))
+	for k, v := range hit {
+		out[k] = v
+	}
+	return out, true
+}
+
+func (c *genreCollageManifestCache) store(epoch int64, key string, manifests map[int64]*collageManifest) {
+	if c == nil {
+		return
+	}
+	cloned := make(map[int64]*collageManifest, len(manifests))
+	for k, v := range manifests {
+		cloned[k] = v
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if epoch < c.epoch {
+		return
+	}
+	if epoch > c.epoch || c.entries == nil || len(c.entries) >= maxGenreCollageCacheEntries {
+		c.epoch = epoch
+		c.entries = make(map[string]map[int64]*collageManifest, 8)
+	}
+	c.entries[key] = cloned
+}
+
+const readCatalogEpochSnapshotSQL = `SELECT
+	(SELECT last_value FROM runtime_invalidation_epochs_catalog_epoch_seq),
+	(pg_snapshot_xmin(pg_current_snapshot()) = pg_snapshot_xmax(pg_current_snapshot()))`
+
+const readCatalogEpochOnlySQL = `SELECT last_value FROM runtime_invalidation_epochs_catalog_epoch_seq`
+
+func readGenreCollageManifestsCached(ctx context.Context, tx pgx.Tx, cache *genreCollageManifestCache, access libraryAccess, ids []int64) (map[int64]*collageManifest, error) {
+	if len(ids) == 0 {
+		return map[int64]*collageManifest{}, nil
+	}
+	key, cacheable := genreCollageCacheKey(access, ids)
+	if cache == nil || !cacheable {
+		return readGenreCollageManifests(ctx, tx, access, ids)
+	}
+	var preEpoch int64
+	var snapshotClean bool
+	if err := txQueryRowCached(ctx, tx, true, readCatalogEpochSnapshotSQL).Scan(&preEpoch, &snapshotClean); err != nil {
+		return nil, fmt.Errorf("read catalog epoch for genre collage: %w", err)
+	}
+	if hit, ok := cache.lookup(preEpoch, key); ok {
+		return hit, nil
+	}
+	manifests, err := readGenreCollageManifests(ctx, tx, access, ids)
+	if err != nil {
+		return nil, err
+	}
+	if snapshotClean {
+		var postEpoch int64
+		if err := txQueryRowCached(ctx, tx, true, readCatalogEpochOnlySQL).Scan(&postEpoch); err == nil && postEpoch == preEpoch {
+			cache.store(preEpoch, key, manifests)
+		}
+	}
+	return manifests, nil
+}
+
 // mergeAuthorizedCollageImageListing resolves collage manifests using already
 // authorized CollectionFolder IDs and candidate numeric entity IDs in the same
 // repeatable-read snapshot.
-func mergeAuthorizedCollageImageListing(ctx context.Context, tx pgx.Tx, access libraryAccess, folderIDs []string, entityIDs []int64, result map[string][]Image) error {
+func mergeAuthorizedCollageImageListing(ctx context.Context, tx pgx.Tx, access libraryAccess, folderIDs []string, entityIDs []int64, result map[string][]Image, caches ...*genreCollageManifestCache) error {
 	if len(folderIDs) == 0 && len(entityIDs) == 0 {
 		return nil
+	}
+	var cache *genreCollageManifestCache
+	if len(caches) != 0 {
+		cache = caches[0]
 	}
 	if len(entityIDs) != 0 {
 		rows, err := tx.Query(ctx, `SELECT entity.id FROM catalog_entities entity WHERE entity.id=ANY($1::bigint[]) AND entity.kind='Genre'
@@ -670,7 +796,7 @@ func mergeAuthorizedCollageImageListing(ctx context.Context, tx pgx.Tx, access l
 		if err != nil {
 			return err
 		}
-		manifests, err := readGenreCollageManifests(ctx, tx, access, genreIDs)
+		manifests, err := readGenreCollageManifestsCached(ctx, tx, cache, access, genreIDs)
 		if err != nil {
 			return err
 		}

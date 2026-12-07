@@ -120,6 +120,7 @@ var publishedMigrations = [...]publishedMigration{
 	{94, "0094_search_hints_ngram_indexes.sql", "f7e3f7578427363d611ef774eb943e3073ac7fd49fbc7b67c655ae23ad8b305f"},
 	{95, "0095_runtime_invalidation_epochs.sql", "54f4a2f5203665d84b5176a5e2a3fa69f8e40b552b7dc1f8ac1035f006637d67"},
 	{96, "0096_statement_item_triggers.sql", "216732f64e68cb295763e869325d2dbadabcb2e9b85f660dde3b24a429c341cd"},
+	{97, "0097_artwork_entity_catalog_epoch.sql", "da6a44a46e2ba559d60bc5f4bc8beb1f996738dba897f35910a7d7c93954912f"},
 }
 
 func validatePublishedMigrations(available []migration) error {

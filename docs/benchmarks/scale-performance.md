@@ -194,6 +194,24 @@ Equal random mix across `GET /emby/Users/{UserId}/Items?SearchTerm=...&Recursive
 | `SearchHints` p50 / p95 (SQL mean) | `142.8 ms` / `176.4 ms` (`13.94 ms`) | **`70.8 ms` / `92.3 ms`** (**`9.07 ms`**) | **-50.4% (-34.9% SQL)** |
 | `items` Seq Scans (rows read) | `3,636` (`125,784,844`) | **`0`** (`0`) | **-100%** |
 
+### 3C. Catalog Drill-down, Detail & Genres Concurrency (`100` workers × `15s`, `2026-12-08`)
+
+Equal random mix across `GET /emby/Shows/{SeriesId}/Seasons`, `GET /emby/Shows/{SeriesId}/Episodes?SeasonId=...&Fields=Overview,MediaSources`, `GET /emby/Users/{UserId}/Items/{ItemId}` (50% Movie / 50% Series), `GET /emby/Users/{UserId}/Items?ParentId={TVLib}&Recursive=true&IncludeItemTypes=Series&SortBy=SortName&Limit=24`, `GET /emby/Genres?Recursive=true&IncludeItemTypes=Movie,Series`, and `GET /emby/Users/{UserId}/Items?Genres=...&Recursive=true&IncludeItemTypes=Movie,Series&SortBy=SortName&Limit=24` on `50,002` items + `61,500` `item_entities` + `10,250` `item_images` + `2,000` users (`200,000` `user_item_data`).
+
+| Metric | Baseline (`a59bcadc`) | Optimized (`perf/drilldown-genres-entities`) | Delta |
+| --- | ---: | ---: | ---: |
+| Throughput (`0` errors) | `383.4 rps` (`5,822` req) | **`1,394.6 rps`** (`20,980` req) | **+263.7% (3.64×)** |
+| Total CPU (Goby + PG) | `9.4240 cores` | **`7.2770 cores`** | **-22.8%** |
+| PostgreSQL CPU | `8.6709 cores` | **`5.0337 cores`** | **-41.9%** |
+| **PG CPU per request** | `22.62 ms/req` | **`3.61 ms/req`** | **-84.0% (6.27×)** |
+| `GenresList` p50 / p95 (collage SQL) | `343.7 ms` / `458.2 ms` (`204.92 ms`) | **`59.9 ms` / `117.9 ms`** (**`0.03 ms`**) | **-82.6% (-99.99% SQL)** |
+| `ItemsByGenre` p50 / p95 (SQL total) | `209.8 ms` / `276.2 ms` (`16.35 ms`) | **`69.4 ms` / `130.1 ms`** (**`4.33 ms`**) | **-66.9% (-73.5% SQL)** |
+| `ShowSeasons` p50 / p95 | `254.9 ms` / `334.9 ms` | **`62.7 ms` / `123.4 ms`** | **-75.4% / -63.2%** |
+| `ShowEpisodes` p50 / p95 | `260.4 ms` / `346.0 ms` | **`79.0 ms` / `143.5 ms`** | **-69.7% / -58.5%** |
+| `ItemDetail` p50 / p95 | `253.8 ms` / `340.7 ms` | **`60.8 ms` / `123.9 ms`** | **-76.0% / -63.6%** |
+| `BrowseSeries` p50 / p95 | `207.8 ms` / `276.6 ms` | **`72.7 ms` / `130.3 ms`** | **-65.0% / -52.9%** |
+| `item_images` Seq Scans (rows read) | `2,811` (`9,628,612`) | **`0`** (`0`) | **-100%** |
+
 ### Key Home & Search Optimizations
 
 - **`Items/Latest` bounded-prefix grouped fast path & `source_played` InitPlan** (`internal/library/latest.go`): probe top-`K` ungrouped items (`Movie`/`Video`/`MusicVideo`) and watermark-bounded `LATERAL` `Episode`/`Audio` prefixes via `items_type_created_idx`, unroll 2-hop parent/descendant walks (`p_hop1`/`p_hop2`, `win_h1`/`win_h2`) without recursive `ARRAY` allocations or `items` re-joins, and materialize `IsPlayed=false` played item IDs once into a `source_played` array InitPlan so every prefix scan and container leaf check uses an O(1) hashed `ScalarArrayOpExpr` instead of nested-loop anti-joins or thousands of `user_item_data_pkey` probes (`292.13 ms` → `32.22 ms` → `12.25 ms`).
@@ -201,6 +219,8 @@ Equal random mix across `GET /emby/Users/{UserId}/Items?SearchTerm=...&Recursive
 - **`Shows/NextUp` standard-order cursor fast path** (`internal/library/nextup.go`): when no custom DVD/Absolute display order exists (`nextUpGlobalStandardOrderSQL`), compute `last_played_cursor` and `partial_cursor` directly on the small `history_episodes` set, unroll 2-hop `Series -> Season -> Episode` traversal without `UNION` deduplication, prune already-passed episodes during scan via tuple cursor comparison, and select the single next episode per series via `DISTINCT ON` instead of two `WindowAgg` full sorts and `array_agg` (`21.34 ms` → `7.17 ms`).
 - **Single-type & `SortName` index alignment** (`internal/library/query.go`, `internal/library/item_sort.go`): emit `i.type = $N::text` for single-element `IncludeItemTypes` and `lower(i.sort_name) COLLATE "C", i.id COLLATE "C"` for default `SortName` sorting so PostgreSQL uses `items_type_sort_idx` / `items_library_sort_idx` (`20.60 ms` → `0.98 ms`).
 - **`Items?SearchTerm` GIN trigram prefilter** (`internal/library/query.go`): wire `searchHintNGrams` (`goby_search_grams(i.name) @> $N::text[]`) into `itemQuerySQL` so `Items` search hits `items_name_grams_gin_idx` instead of full-table `Seq Scan` (`65.31 ms` → `7.05 ms`).
+- **Linearizable `catalog_epoch`-validated Genre collage cache & artwork/entity triggers** (`0097_artwork_entity_catalog_epoch.sql`, `internal/library/collage.go`, `internal/library/entity_user_data.go`): extend lock-free `FOR EACH STATEMENT` `goby_bump_catalog_epoch()` triggers to `item_images`, `item_entities`, `catalog_entities`, `artwork_state`, `artwork_images`, `item_provider_images`, and `item_embedded_artwork`, add partial index `item_images_primary_root_idx`, and cache shareable genre collage manifests validated by `catalog_epoch` (`xmin == xmax` + pre/post epoch match) (`204.92 ms` → `0.03 ms`, `item_images` Seq Scans `2,811` → `0`).
+- **Entity filter hash index alignment & single-pass count+page** (`internal/library/query.go`): match `entity.normalized_hash` (`UNIQUE (kind, normalized_hash)`) alongside `normalized_name` in `addEntityConditions`, cast `PersonIds` to `bigint[]`, include `hasEntityFilters(query)` in single-pass `count(*) OVER ()` pagination (`16.35 ms` → `4.33 ms`), and prune leaf nodes (`WHERE parent.is_folder`) in `WITH RECURSIVE descendants`.
 
 ---
 

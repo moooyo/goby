@@ -1,5 +1,5 @@
 {
-  "version": 96,
+  "version": 97,
   "postgresql_major": 17,
   "migrations": [
     {
@@ -481,6 +481,11 @@
       "version": 96,
       "name": "0096_statement_item_triggers.sql",
       "sha256": "216732f64e68cb295763e869325d2dbadabcb2e9b85f660dde3b24a429c341cd"
+    },
+    {
+      "version": 97,
+      "name": "0097_artwork_entity_catalog_epoch.sql",
+      "sha256": "da6a44a46e2ba559d60bc5f4bc8beb1f996738dba897f35910a7d7c93954912f"
     }
   ],
   "catalog": {
@@ -2923,7 +2928,7 @@
         ]
       }
     ],
-    "SHA256": "5ea024f0c0672a138e7643c009f64230abfe4d0a5a6d634ccbba455c39aa19aa",
+    "SHA256": "7564d84908ef646a751f4c625aa6dc83e1c24e1282b9feb2b6b341b2616717a2",
     "Constraints": [
       {
         "Table": "admin_notification_deliveries",
@@ -14172,6 +14177,22 @@
         "not_null": false,
         "storage": "p",
         "type": "integer"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "item_images_primary_root_idx.00001",
+      "value": {
+        "collation": "\"default\"",
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "root_id",
+        "not_null": false,
+        "storage": "x",
+        "type": "text"
       }
     },
     {
@@ -42743,6 +42764,34 @@
     },
     {
       "kind": "index",
+      "name": "item_images_primary_root_idx",
+      "value": {
+        "collations": [
+          "\"default\""
+        ],
+        "columns": [
+          "root_id"
+        ],
+        "exclusion": false,
+        "immediate": true,
+        "key_count": 1,
+        "live": true,
+        "method": "btree",
+        "nulls_not_distinct": false,
+        "operator_classes": [
+          "pg_catalog.text_ops"
+        ],
+        "options": "0",
+        "predicate": "image_type = 'Primary'::text AND image_index = 0",
+        "primary": false,
+        "ready": true,
+        "table": "item_images",
+        "unique": false,
+        "valid": true
+      }
+    },
+    {
+      "kind": "index",
       "name": "item_images_root_idx",
       "value": {
         "collations": [
@@ -49105,6 +49154,19 @@
     },
     {
       "kind": "relation",
+      "name": "item_images_primary_root_idx",
+      "value": {
+        "force_row_security": false,
+        "kind": "i",
+        "options": null,
+        "partition": false,
+        "persistence": "p",
+        "replica_identity": "n",
+        "row_security": false
+      }
+    },
+    {
+      "kind": "relation",
       "name": "item_images_root_idx",
       "value": {
         "force_row_security": false,
@@ -51979,6 +52041,48 @@
     },
     {
       "kind": "trigger",
+      "name": "artwork_images.artwork_images_bump_catalog_epoch",
+      "value": {
+        "arguments": "",
+        "columns": "",
+        "enabled": "O",
+        "function": "goby_bump_catalog_epoch()",
+        "new_table": null,
+        "old_table": null,
+        "type": 60,
+        "when": null
+      }
+    },
+    {
+      "kind": "trigger",
+      "name": "artwork_state.artwork_state_bump_catalog_epoch",
+      "value": {
+        "arguments": "",
+        "columns": "",
+        "enabled": "O",
+        "function": "goby_bump_catalog_epoch()",
+        "new_table": null,
+        "old_table": null,
+        "type": 60,
+        "when": null
+      }
+    },
+    {
+      "kind": "trigger",
+      "name": "catalog_entities.catalog_entities_bump_catalog_epoch",
+      "value": {
+        "arguments": "",
+        "columns": "",
+        "enabled": "O",
+        "function": "goby_bump_catalog_epoch()",
+        "new_table": null,
+        "old_table": null,
+        "type": 60,
+        "when": null
+      }
+    },
+    {
+      "kind": "trigger",
       "name": "catalog_entities.catalog_entities_name_hash",
       "value": {
         "arguments": "",
@@ -52049,7 +52153,63 @@
     },
     {
       "kind": "trigger",
+      "name": "item_embedded_artwork.item_embedded_artwork_bump_catalog_epoch",
+      "value": {
+        "arguments": "",
+        "columns": "",
+        "enabled": "O",
+        "function": "goby_bump_catalog_epoch()",
+        "new_table": null,
+        "old_table": null,
+        "type": 60,
+        "when": null
+      }
+    },
+    {
+      "kind": "trigger",
+      "name": "item_entities.item_entities_bump_catalog_epoch",
+      "value": {
+        "arguments": "",
+        "columns": "",
+        "enabled": "O",
+        "function": "goby_bump_catalog_epoch()",
+        "new_table": null,
+        "old_table": null,
+        "type": 60,
+        "when": null
+      }
+    },
+    {
+      "kind": "trigger",
       "name": "item_extra_resources.item_extra_resources_bump_catalog_epoch",
+      "value": {
+        "arguments": "",
+        "columns": "",
+        "enabled": "O",
+        "function": "goby_bump_catalog_epoch()",
+        "new_table": null,
+        "old_table": null,
+        "type": 60,
+        "when": null
+      }
+    },
+    {
+      "kind": "trigger",
+      "name": "item_images.item_images_bump_catalog_epoch",
+      "value": {
+        "arguments": "",
+        "columns": "",
+        "enabled": "O",
+        "function": "goby_bump_catalog_epoch()",
+        "new_table": null,
+        "old_table": null,
+        "type": 60,
+        "when": null
+      }
+    },
+    {
+      "kind": "trigger",
+      "name": "item_provider_images.item_provider_images_bump_catalog_epoch",
       "value": {
         "arguments": "",
         "columns": "",

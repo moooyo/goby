@@ -95,7 +95,7 @@ func (s *Store) ListImagesFor(ctx context.Context, subject Subject, itemID strin
 		}
 		return nil, err
 	}
-	result, err := loadAuthorizedItemImages(ctx, tx, access, []string{itemID}, false)
+	result, err := loadAuthorizedItemImages(ctx, tx, access, []string{itemID}, false, &s.genreCollageCache)
 	if err != nil {
 		return nil, err
 	}
@@ -293,7 +293,7 @@ func (s *Store) imagesForItemsFor(ctx context.Context, subject Subject, ids []st
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
-	result, err := loadAuthorizedItemImages(ctx, tx, access, ids, true)
+	result, err := loadAuthorizedItemImages(ctx, tx, access, ids, true, &s.genreCollageCache)
 	if err != nil {
 		return nil, err
 	}
@@ -364,7 +364,7 @@ func authorizeImageItems(ctx context.Context, tx pgx.Tx, access libraryAccess, i
 
 // loadAuthorizedItemImages authorizes ids once inside the caller's repeatable-read
 // transaction and reuses that exact authorized set across all image layers.
-func loadAuthorizedItemImages(ctx context.Context, tx pgx.Tx, access libraryAccess, ids []string, includeEntities bool) (map[string][]Image, error) {
+func loadAuthorizedItemImages(ctx context.Context, tx pgx.Tx, access libraryAccess, ids []string, includeEntities bool, caches ...*genreCollageManifestCache) (map[string][]Image, error) {
 	result := make(map[string][]Image)
 	if len(ids) == 0 {
 		return result, nil
@@ -408,7 +408,7 @@ func loadAuthorizedItemImages(ctx context.Context, tx pgx.Tx, access libraryAcce
 			return nil, err
 		}
 	}
-	if err := mergeAuthorizedCollageImageListing(ctx, tx, access, auth.collageFolderIDs, auth.entityIDs, result); err != nil {
+	if err := mergeAuthorizedCollageImageListing(ctx, tx, access, auth.collageFolderIDs, auth.entityIDs, result, caches...); err != nil {
 		return nil, err
 	}
 	return result, nil

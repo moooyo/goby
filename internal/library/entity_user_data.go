@@ -145,6 +145,18 @@ func (s *Store) UpdateEntityUserDataFor(ctx context.Context, subject Subject, id
 // The entity IDs have already passed the caller's same-transaction visibility
 // query. Userless application reads have no synthetic shared user preferences.
 func populateEntityProjections(ctx context.Context, tx pgx.Tx, subject Subject, access libraryAccess, entities []Entity, projection QueryProjection) error {
+	return populateEntityProjectionsWithCache(ctx, tx, nil, subject, access, entities, projection)
+}
+
+func (s *Store) populateEntityProjections(ctx context.Context, tx pgx.Tx, subject Subject, access libraryAccess, entities []Entity, projection QueryProjection) error {
+	var cache *genreCollageManifestCache
+	if s != nil {
+		cache = &s.genreCollageCache
+	}
+	return populateEntityProjectionsWithCache(ctx, tx, cache, subject, access, entities, projection)
+}
+
+func populateEntityProjectionsWithCache(ctx context.Context, tx pgx.Tx, cache *genreCollageManifestCache, subject Subject, access libraryAccess, entities []Entity, projection QueryProjection) error {
 	if len(entities) == 0 {
 		return nil
 	}
@@ -165,7 +177,7 @@ func populateEntityProjections(ctx context.Context, tx pgx.Tx, subject Subject, 
 		ids[index], byID[entities[index].ID] = entities[index].ID, &entities[index]
 	}
 	if !projection.ImagesDisabled {
-		if err := populateEntityImages(ctx, tx, access, entities, ids, byID); err != nil {
+		if err := populateEntityImages(ctx, tx, cache, access, entities, ids, byID); err != nil {
 			return err
 		}
 	}
@@ -193,7 +205,7 @@ func populateEntityProjections(ctx context.Context, tx pgx.Tx, subject Subject, 
 	return rows.Err()
 }
 
-func populateEntityImages(ctx context.Context, tx pgx.Tx, access libraryAccess, entities []Entity, ids []int64, byID map[int64]*Entity) error {
+func populateEntityImages(ctx context.Context, tx pgx.Tx, cache *genreCollageManifestCache, access libraryAccess, entities []Entity, ids []int64, byID map[int64]*Entity) error {
 	rows, err := txQueryCached(ctx, tx, true, `SELECT state.entity_id,im.image_type,im.image_index,im.source_hash,im.mime_type,im.width,im.height,octet_length(im.content),im.modified_at
 		FROM artwork_state state JOIN artwork_images im ON im.state_id=state.id WHERE state.entity_id=ANY($1::bigint[]) ORDER BY state.entity_id,im.image_type,im.image_index`, ids)
 	if err != nil {
@@ -221,7 +233,7 @@ func populateEntityImages(ctx context.Context, tx pgx.Tx, access libraryAccess, 
 			genreIDs = append(genreIDs, entity.ID)
 		}
 	}
-	manifests, err := readGenreCollageManifests(ctx, tx, access, genreIDs)
+	manifests, err := readGenreCollageManifestsCached(ctx, tx, cache, access, genreIDs)
 	if err != nil {
 		return err
 	}
