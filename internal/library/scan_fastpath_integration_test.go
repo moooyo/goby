@@ -60,13 +60,13 @@ func TestFastIngestZeroNFOImmediatelyVisibleToRestrictedUsers(t *testing.T) {
 	ratedShowItem := nfoCatalogItem(t, ctx, store, admin, tvLib.ID, filepath.Join(tvRoot, "RatedShow"))
 	ratedEpItem := nfoCatalogItem(t, ctx, store, admin, tvLib.ID, withNFOEpisode)
 
-	assertFastIngestNFOPhases(t, ctx, pool, cleanMovieItem.ID, movieJob.ID, false, true)
-	assertFastIngestNFOPhases(t, ctx, pool, ratedMovieItem.ID, movieJob.ID, true, true)
-	assertFastIngestNFOPhases(t, ctx, pool, cleanShowItem.ID, tvJob.ID, false, true)
-	assertFastIngestNFOPhases(t, ctx, pool, cleanSeasonItem.ID, tvJob.ID, false, true)
-	assertFastIngestNFOPhases(t, ctx, pool, cleanEpItem.ID, tvJob.ID, false, true)
-	assertFastIngestNFOPhases(t, ctx, pool, ratedShowItem.ID, tvJob.ID, true, true)
-	assertFastIngestNFOPhases(t, ctx, pool, ratedEpItem.ID, tvJob.ID, false, true)
+	assertFastIngestNFOPhases(t, ctx, pool, cleanMovieItem.ID, movieJob.ID, false, false)
+	assertFastIngestNFOPhases(t, ctx, pool, ratedMovieItem.ID, movieJob.ID, true, false)
+	assertFastIngestNFOPhases(t, ctx, pool, cleanShowItem.ID, tvJob.ID, false, false)
+	assertFastIngestNFOPhases(t, ctx, pool, cleanSeasonItem.ID, tvJob.ID, false, false)
+	assertFastIngestNFOPhases(t, ctx, pool, cleanEpItem.ID, tvJob.ID, false, false)
+	assertFastIngestNFOPhases(t, ctx, pool, ratedShowItem.ID, tvJob.ID, true, false)
+	assertFastIngestNFOPhases(t, ctx, pool, ratedEpItem.ID, tvJob.ID, false, false)
 
 	for _, visibleID := range []string{cleanMovieItem.ID, cleanShowItem.ID, cleanSeasonItem.ID, cleanEpItem.ID} {
 		if _, err := store.GetItem(ctx, restricted, visibleID); err != nil {
