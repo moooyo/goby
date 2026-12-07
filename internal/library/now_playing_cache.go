@@ -239,9 +239,9 @@ func (s *Store) readCurrentAuthAndCatalogEpochs(ctx context.Context) (int64, int
 	var authEpoch, catEpoch int64
 	var row pgx.Row
 	if usePoolCachedStatement(s.pool) {
-		row = s.pool.QueryRow(ctx, readAuthAndCatalogEpochSQL, pgx.QueryExecModeCacheStatement)
+		row = s.pool.QueryRow(ctx, readRuntimeEpochsSQL, pgx.QueryExecModeCacheStatement)
 	} else {
-		row = s.pool.QueryRow(ctx, readAuthAndCatalogEpochSQL)
+		row = s.pool.QueryRow(ctx, readRuntimeEpochsSQL)
 	}
 	if err := row.Scan(&authEpoch, &catEpoch); err != nil {
 		return 0, 0, false
@@ -250,7 +250,5 @@ func (s *Store) readCurrentAuthAndCatalogEpochs(ctx context.Context) (int64, int
 }
 
 func isUnrestrictedAccess(access libraryAccess) bool {
-	p := access.policy
-	return len(p.ExcludedSubFolders) == 0 && p.MaxParentalRating == nil &&
-		len(p.BlockUnratedItems) == 0 && len(p.BlockedTags) == 0 && len(p.IncludeTags) == 0
+	return access.hasUnrestrictedContentPolicy()
 }
