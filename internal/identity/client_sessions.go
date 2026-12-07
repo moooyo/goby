@@ -289,10 +289,10 @@ func (s *Store) listClientSessionsForAudience(ctx context.Context, principal Pri
 	if summary {
 		// Optional nulls already mean omission. Remove them before the byte
 		// bound so absent fields cannot enlarge an otherwise valid document.
-		capabilityProjection = `jsonb_strip_nulls(jsonb_build_object(
+		capabilityProjection = `CASE WHEN client_capabilities = '{}'::jsonb THEN '{}'::jsonb ELSE jsonb_strip_nulls(jsonb_build_object(
 			'PlayableMediaTypes', client_capabilities->'PlayableMediaTypes',
 			'SupportedCommands', client_capabilities->'SupportedCommands',
-			'SupportsMediaControl', client_capabilities->'SupportsMediaControl'))`
+			'SupportsMediaControl', client_capabilities->'SupportsMediaControl')) END`
 	}
 	var rows pgx.Rows
 	unfilteredAdmin := filter.SessionID == "" && filter.DeviceID == "" && activeSeconds > 0 &&

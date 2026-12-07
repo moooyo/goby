@@ -24,6 +24,7 @@ type publishedMigration struct {
 var publishedMigrations = [...]publishedMigration{
 	{1, "0001_initial.sql", "b073b864220130464328037b64e29e9d7fe7a0a44d0960fdd8b8bf3f7d60bd7a"},
 	{2, "0002_activity_counts_and_session_indexes.sql", "3383dd5110eac3f97d15947c7775b33fe098407892a0481d776d807279ffa771"},
+	{3, "0003_catalog_epoch_nowplaying_triggers.sql", "a3d4f62fdda6eb1ce0cfe9d8d46bd69c00bcd5b63ddbbfd905d2f98cdde6343e"},
 }
 
 func validatePublishedMigrations(available []migration) error {

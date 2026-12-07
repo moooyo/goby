@@ -741,6 +741,18 @@ func (s *Store) getItemsByIDFor(ctx context.Context, subject Subject, ids []stri
 		seen[id] = true
 	}
 	ids = append([]string{}, ids...)
+	var (
+		preAuth, preCat int64
+		preStable       bool
+	)
+	if nowPlaying && len(ids) > 0 && subject.UserID != "" && subject.ApplicationCredentialID == "" {
+		if _, cached, wantAuth, wantCat, ok := s.nowPlayingCache.lookupItemsCandidate(subject.UserID, ids); ok {
+			if curAuth, curCat, epochOK := s.readCurrentAuthAndCatalogEpochs(ctx); epochOK && curAuth == wantAuth && curCat == wantCat {
+				return cached, nil
+			}
+		}
+		preAuth, preCat, preStable = s.readAuthAndCatalogFence(ctx)
+	}
 	tx, access, err := s.beginSubjectRead(ctx, subject)
 	if err != nil {
 		return nil, err
@@ -789,6 +801,16 @@ func (s *Store) getItemsByIDFor(ctx context.Context, subject Subject, ids []stri
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("complete direct item identities: %w", err)
+	}
+	if nowPlaying && preStable && subject.UserID != "" && subject.ApplicationCredentialID == "" && isUnrestrictedAccess(access) {
+		if postAuth, postCat, postStable := s.readAuthAndCatalogFence(ctx); postStable && postAuth == preAuth && postCat == preCat {
+			s.nowPlayingCache.storeSubject(preAuth, subject.UserID, nowPlayingSubjectEntry{
+				allFolders: access.all,
+				canPlay:    access.canPlay,
+				folders:    access.folders,
+			})
+			s.nowPlayingCache.storeItems(preCat, items)
+		}
 	}
 	return items, nil
 }

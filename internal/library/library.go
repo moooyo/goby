@@ -208,6 +208,7 @@ type Store struct {
 	backgroundPreviewCache *backgroundPreviewMetadataCache
 	genreCollageCache      genreCollageManifestCache
 	imageTokenCache        imageTokenInspectCache
+	nowPlayingCache        nowPlayingCache
 	roots                  []approvedRoot
 	configuredRoots        []configuredStorageRoot
 	ctx                    context.Context

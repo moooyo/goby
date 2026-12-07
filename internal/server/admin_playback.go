@@ -77,8 +77,9 @@ func (s *Server) adminPlaybackSnapshot(r *http.Request, actor identity.Principal
 	if err != nil {
 		return nil, err
 	}
+	transports := s.clientControlTransportSet()
 	for index, session := range sessions {
-		connected := s.hasClientControlTransport(session.SessionID)
+		connected := transports != nil && transports[session.SessionID]
 		result[index]["TransportConnected"] = connected
 		result[index]["Controls"] = nativePlaybackControls(current, session, result[index], connected)
 	}

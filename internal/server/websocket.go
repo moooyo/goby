@@ -78,6 +78,37 @@ func (s *Server) hasClientControlTransport(sessionID string) bool {
 	return ready && s.eventHub.CountForSession(sessionID) > 0
 }
 
+// clientControlTransportSet snapshots currently connected control-capable
+// sessions under one lock acquisition, returning nil without allocation when
+// no sessions have an active WebSocket control transport.
+func (s *Server) clientControlTransportSet() map[string]bool {
+	if s.sockets == nil || s.eventHub == nil {
+		return nil
+	}
+	s.sockets.mu.Lock()
+	if s.sockets.closed || len(s.sockets.ready) == 0 {
+		s.sockets.mu.Unlock()
+		return nil
+	}
+	candidates := make([]string, 0, len(s.sockets.ready))
+	for sessionID, count := range s.sockets.ready {
+		if count > 0 {
+			candidates = append(candidates, sessionID)
+		}
+	}
+	s.sockets.mu.Unlock()
+	if len(candidates) == 0 {
+		return nil
+	}
+	connected := make(map[string]bool, len(candidates))
+	for _, sessionID := range candidates {
+		if s.eventHub.CountForSession(sessionID) > 0 {
+			connected[sessionID] = true
+		}
+	}
+	return connected
+}
+
 func (s *Server) clientSocket(w http.ResponseWriter, r *http.Request) {
 	if s.sockets == nil || s.eventHub == nil {
 		embyTextError(w, r, http.StatusServiceUnavailable, "The notification service is unavailable.")

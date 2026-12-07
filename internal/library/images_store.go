@@ -152,7 +152,8 @@ img_rows AS (
 )
 SELECT a.is_administrator, a.is_disabled, a.policy,
 	(SELECT fallback_needed FROM flags),
-	COALESCE((SELECT json_agg(row_to_json(img_rows)) FROM img_rows), '[]'::json)
+	COALESCE((SELECT json_agg(row_to_json(img_rows)) FROM img_rows), '[]'::json),
+	COALESCE((SELECT json_object_agg(id, library_id) FROM matched), '{}'::json)
 FROM actor a`
 
 type fastStoredImageRow struct {
@@ -184,9 +185,15 @@ func (s *Store) imagesForItemsSingleQuery(ctx context.Context, subject Subject, 
 			return nil, false, nil
 		}
 	}
+	if cached, wantAuth, wantCat, ok := s.nowPlayingCache.lookupImagesCandidate(subject.UserID, ids); ok {
+		if curAuth, curCat, epochOK := s.readCurrentAuthAndCatalogEpochs(ctx); epochOK && curAuth == wantAuth && curCat == wantCat {
+			return cached, true, nil
+		}
+	}
+	preAuth, preCat, preStable := s.readAuthAndCatalogFence(ctx)
 	var (
 		administrator, disabled, fallback bool
-		policyRaw, rowsRaw                []byte
+		policyRaw, rowsRaw, matchedRaw    []byte
 	)
 	var row pgx.Row
 	if usePoolCachedStatement(s.pool) {
@@ -194,7 +201,7 @@ func (s *Store) imagesForItemsSingleQuery(ctx context.Context, subject Subject, 
 	} else {
 		row = s.pool.QueryRow(ctx, imagesForItemsSingleQuerySQL, subject.UserID, ids)
 	}
-	err := row.Scan(&administrator, &disabled, &policyRaw, &fallback, &rowsRaw)
+	err := row.Scan(&administrator, &disabled, &policyRaw, &fallback, &rowsRaw, &matchedRaw)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, true, ErrForbidden
 	}
@@ -218,46 +225,78 @@ func (s *Store) imagesForItemsSingleQuery(ctx context.Context, subject Subject, 
 		return nil, false, nil
 	}
 	result := make(map[string][]Image)
-	if len(rowsRaw) <= 2 { // "[]"
-		return result, true, nil
-	}
 	var decoded []fastStoredImageRow
-	if err := json.Unmarshal(rowsRaw, &decoded); err != nil {
-		return nil, true, fmt.Errorf("%w: decode item image batch: %w", ErrUnavailable, err)
+	if len(rowsRaw) > 2 { // non-empty JSON array
+		if err := json.Unmarshal(rowsRaw, &decoded); err != nil {
+			return nil, true, fmt.Errorf("%w: decode item image batch: %w", ErrUnavailable, err)
+		}
+		for _, entry := range decoded {
+			if !access.all && !slices.Contains(access.folders, entry.ItemLibraryID) {
+				continue
+			}
+			modTime, err := time.Parse(time.RFC3339Nano, entry.ModifiedAt)
+			if err != nil {
+				return nil, true, fmt.Errorf("%w: invalid stored image timestamp: %w", ErrUnavailable, err)
+			}
+			stored := storedImage{
+				Image: Image{
+					ImageType:  entry.ImageType,
+					ImageIndex: entry.ImageIndex,
+					Tag:        entry.SourceHash,
+					Size:       entry.FileSize,
+					ModifiedAt: modTime.UTC(),
+					Width:      entry.Width,
+					Height:     entry.Height,
+					MIMEType:   entry.MIMEType,
+				},
+				root: libraryRoot{
+					id:           entry.RootID,
+					libraryID:    entry.RootLibraryID,
+					path:         entry.RootPath,
+					allowedPath:  entry.RootAllowedPath,
+					relativePath: entry.RootRelativePath,
+				},
+				relativePath: entry.RelativePath,
+				identity:     entry.FileIdentity,
+			}
+			if err := validateStoredImage(&stored); err != nil {
+				return nil, true, err
+			}
+			result[entry.ItemID] = append(result[entry.ItemID], stored.Image)
+		}
 	}
-	for _, entry := range decoded {
-		if !access.all && !slices.Contains(access.folders, entry.ItemLibraryID) {
-			continue
+	if preStable && len(matchedRaw) > 2 {
+		if postAuth, postCat, postStable := s.readAuthAndCatalogFence(ctx); postStable && postAuth == preAuth && postCat == preCat {
+			var matchedLibs map[string]string
+			if json.Unmarshal(matchedRaw, &matchedLibs) == nil && len(matchedLibs) > 0 {
+				s.nowPlayingCache.storeSubject(preAuth, subject.UserID, nowPlayingSubjectEntry{
+					allFolders: access.all,
+					canPlay:    access.canPlay,
+					folders:    access.folders,
+				})
+				allImages := make(map[string][]Image, len(matchedLibs))
+				for _, entry := range decoded {
+					modTime, err := time.Parse(time.RFC3339Nano, entry.ModifiedAt)
+					if err != nil {
+						allImages = nil
+						break
+					}
+					allImages[entry.ItemID] = append(allImages[entry.ItemID], Image{
+						ImageType:  entry.ImageType,
+						ImageIndex: entry.ImageIndex,
+						Tag:        entry.SourceHash,
+						Size:       entry.FileSize,
+						ModifiedAt: modTime.UTC(),
+						Width:      entry.Width,
+						Height:     entry.Height,
+						MIMEType:   entry.MIMEType,
+					})
+				}
+				if allImages != nil {
+					s.nowPlayingCache.storeImages(preCat, matchedLibs, allImages)
+				}
+			}
 		}
-		modTime, err := time.Parse(time.RFC3339Nano, entry.ModifiedAt)
-		if err != nil {
-			return nil, true, fmt.Errorf("%w: invalid stored image timestamp: %w", ErrUnavailable, err)
-		}
-		stored := storedImage{
-			Image: Image{
-				ImageType:  entry.ImageType,
-				ImageIndex: entry.ImageIndex,
-				Tag:        entry.SourceHash,
-				Size:       entry.FileSize,
-				ModifiedAt: modTime.UTC(),
-				Width:      entry.Width,
-				Height:     entry.Height,
-				MIMEType:   entry.MIMEType,
-			},
-			root: libraryRoot{
-				id:           entry.RootID,
-				libraryID:    entry.RootLibraryID,
-				path:         entry.RootPath,
-				allowedPath:  entry.RootAllowedPath,
-				relativePath: entry.RootRelativePath,
-			},
-			relativePath: entry.RelativePath,
-			identity:     entry.FileIdentity,
-		}
-		if err := validateStoredImage(&stored); err != nil {
-			return nil, true, err
-		}
-		result[entry.ItemID] = append(result[entry.ItemID], stored.Image)
 	}
 	return result, true, nil
 }

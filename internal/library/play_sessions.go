@@ -808,17 +808,18 @@ func (s *Store) listPlaybackSessions(ctx context.Context, subject Subject, admin
 		AND authentication.device_id = play.device_id
 		AND authentication.expires_at > clock_timestamp() AND NOT account.is_disabled
 		AND (authentication.kind <> 'admin' OR account.is_administrator)
-		AND jsonb_typeof(account.policy) = 'object'
-		AND (NOT (account.policy ? 'EnableMediaPlayback') OR account.policy -> 'EnableMediaPlayback' = 'true'::jsonb)
-		AND (account.is_administrator OR NOT (account.policy ? 'EnableAllFolders')
-			OR account.policy -> 'EnableAllFolders' = 'true'::jsonb OR (
-				account.policy -> 'EnableAllFolders' = 'false'::jsonb
-				AND jsonb_typeof(account.policy -> 'EnabledFolders') = 'array'
-				AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(CASE
-					WHEN jsonb_typeof(account.policy -> 'EnabledFolders') = 'array' THEN account.policy -> 'EnabledFolders'
-					ELSE '[]'::jsonb END) AS folder(value) WHERE jsonb_typeof(folder.value) <> 'string')
-				AND (account.policy -> 'EnabledFolders') ? i.library_id
-			))))` + scopeClause + ` AND ` + access.directSQL("i") + filter
+		AND (account.policy IN ('{}'::jsonb, '{"EnableAllFolders": true}'::jsonb)
+			OR (jsonb_typeof(account.policy) = 'object'
+			AND (NOT (account.policy ? 'EnableMediaPlayback') OR account.policy -> 'EnableMediaPlayback' = 'true'::jsonb)
+			AND (account.is_administrator OR NOT (account.policy ? 'EnableAllFolders')
+				OR account.policy -> 'EnableAllFolders' = 'true'::jsonb OR (
+					account.policy -> 'EnableAllFolders' = 'false'::jsonb
+					AND jsonb_typeof(account.policy -> 'EnabledFolders') = 'array'
+					AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(CASE
+						WHEN jsonb_typeof(account.policy -> 'EnabledFolders') = 'array' THEN account.policy -> 'EnabledFolders'
+						ELSE '[]'::jsonb END) AS folder(value) WHERE jsonb_typeof(folder.value) <> 'string')
+					AND (account.policy -> 'EnabledFolders') ? i.library_id
+				))))))` + scopeClause + ` AND ` + access.directSQL("i") + filter
 	if nowPlayingOnly {
 		statement += " ORDER BY play.auth_session_id, play.application_client_id, play.updated_at DESC, play.id DESC"
 		statement = "SELECT * FROM (" + statement + ") AS current_playback ORDER BY updated_at DESC, id DESC LIMIT 256"

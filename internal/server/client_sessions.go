@@ -94,16 +94,36 @@ func idlePlayerStateDTO() map[string]any {
 		"Shuffle": false, "PlaybackRate": 1}
 }
 
+var (
+	sharedEmptyAnySlice    = []any{}
+	sharedEmptyStringSlice = []string{}
+)
+
 func (s *Server) clientSessionDTO(session identity.ClientSession) map[string]any {
+	return s.clientSessionDTOWithTransport(session, session.Capabilities.SupportsMediaControl && s.hasClientControlTransport(session.SessionID), true)
+}
+
+func (s *Server) clientSessionDTOWithTransport(session identity.ClientSession, supportsRemote, includeIdlePlayState bool) map[string]any {
+	playable := sharedEmptyStringSlice
+	if len(session.Capabilities.PlayableMediaTypes) > 0 {
+		playable = append([]string(nil), session.Capabilities.PlayableMediaTypes...)
+	}
+	commands := sharedEmptyStringSlice
+	if len(session.Capabilities.SupportedCommands) > 0 {
+		commands = append([]string(nil), session.Capabilities.SupportedCommands...)
+	}
 	result := map[string]any{
 		"Id": session.SessionID, "UserId": session.UserID, "UserName": session.UserName,
 		"Client": session.Client.Name, "DeviceId": session.Client.DeviceID,
 		"DeviceName": session.Client.Device, "ApplicationVersion": session.Client.Version,
 		"ServerId": s.serverID, "LastActivityDate": session.LastSeenAt.UTC(),
-		"PlayableMediaTypes":    append([]string{}, session.Capabilities.PlayableMediaTypes...),
-		"SupportedCommands":     append([]string{}, session.Capabilities.SupportedCommands...),
-		"SupportsRemoteControl": session.Capabilities.SupportsMediaControl && s.hasClientControlTransport(session.SessionID), "AdditionalUsers": []any{},
-		"PlayState": idlePlayerStateDTO(), "PlaylistIndex": 0, "PlaylistLength": 0,
+		"PlayableMediaTypes":    playable,
+		"SupportedCommands":     commands,
+		"SupportsRemoteControl": supportsRemote, "AdditionalUsers": sharedEmptyAnySlice,
+		"PlaylistIndex": 0, "PlaylistLength": 0,
+	}
+	if includeIdlePlayState {
+		result["PlayState"] = idlePlayerStateDTO()
 	}
 	if session.Kind == identity.ApplicationKeyKind {
 		delete(result, "UserId")
@@ -227,10 +247,14 @@ func (s *Server) clientSessionSnapshotForAudience(ctx context.Context, principal
 			items[item.ID], itemDTOs = dto, append(itemDTOs, dto)
 		}
 	}
+	transports := s.clientControlTransportSet()
 	result := make([]map[string]any, 0, len(sessions))
 	for _, session := range sessions {
-		dto := s.clientSessionDTO(session)
-		if play, exists := bySession[session.SessionID]; exists && items[play.ItemID] != nil {
+		play, exists := bySession[session.SessionID]
+		hasPlaying := exists && items[play.ItemID] != nil
+		connected := transports != nil && transports[session.SessionID]
+		dto := s.clientSessionDTOWithTransport(session, session.Capabilities.SupportsMediaControl && connected, !hasPlaying)
+		if hasPlaying {
 			dto["NowPlayingItem"] = items[play.ItemID]
 			state := idlePlayerStateDTO()
 			// Only validated, persisted client hints are projected. Position and
@@ -275,7 +299,6 @@ func (s *Server) clientSessionSnapshotForAudience(ctx context.Context, principal
 			}
 		}
 		if native {
-			connected := s.hasClientControlTransport(session.SessionID)
 			dto["TransportConnected"] = connected
 			dto["Controls"] = nativePlaybackControls(principal, session, dto, connected)
 		}

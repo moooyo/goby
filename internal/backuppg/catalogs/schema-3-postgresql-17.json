@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 3,
   "postgresql_major": 17,
   "migrations": [
     {
@@ -11,6 +11,11 @@
       "version": 2,
       "name": "0002_activity_counts_and_session_indexes.sql",
       "sha256": "3383dd5110eac3f97d15947c7775b33fe098407892a0481d776d807279ffa771"
+    },
+    {
+      "version": 3,
+      "name": "0003_catalog_epoch_nowplaying_triggers.sql",
+      "sha256": "a3d4f62fdda6eb1ce0cfe9d8d46bd69c00bcd5b63ddbbfd905d2f98cdde6343e"
     }
   ],
   "catalog": {
@@ -2466,7 +2471,7 @@
         ]
       }
     ],
-    "SHA256": "a8483e104a1c1b5ffaf8dac2296cb7126a98bc73df70789dae71bd9c7044ad98",
+    "SHA256": "a056c6a4f7d447b9639f0e855815719f355e0ab02443bb84ee2998f833c8d8ab",
     "Constraints": [
       {
         "Table": "admin_notification_deliveries",
@@ -52115,6 +52120,34 @@
     },
     {
       "kind": "trigger",
+      "name": "item_bitmap_subtitles.item_bitmap_subtitles_bump_catalog_epoch",
+      "value": {
+        "arguments": "",
+        "columns": "",
+        "enabled": "O",
+        "function": "goby_bump_catalog_epoch()",
+        "new_table": null,
+        "old_table": null,
+        "type": 60,
+        "when": null
+      }
+    },
+    {
+      "kind": "trigger",
+      "name": "item_credits_state.item_credits_state_bump_catalog_epoch",
+      "value": {
+        "arguments": "",
+        "columns": "",
+        "enabled": "O",
+        "function": "goby_bump_catalog_epoch()",
+        "new_table": null,
+        "old_table": null,
+        "type": 60,
+        "when": null
+      }
+    },
+    {
+      "kind": "trigger",
       "name": "item_embedded_artwork.item_embedded_artwork_bump_catalog_epoch",
       "value": {
         "arguments": "",
@@ -52171,7 +52204,49 @@
     },
     {
       "kind": "trigger",
+      "name": "item_intro_state.item_intro_state_bump_catalog_epoch",
+      "value": {
+        "arguments": "",
+        "columns": "",
+        "enabled": "O",
+        "function": "goby_bump_catalog_epoch()",
+        "new_table": null,
+        "old_table": null,
+        "type": 60,
+        "when": null
+      }
+    },
+    {
+      "kind": "trigger",
+      "name": "item_owned_subtitles.item_owned_subtitles_bump_catalog_epoch",
+      "value": {
+        "arguments": "",
+        "columns": "",
+        "enabled": "O",
+        "function": "goby_bump_catalog_epoch()",
+        "new_table": null,
+        "old_table": null,
+        "type": 60,
+        "when": null
+      }
+    },
+    {
+      "kind": "trigger",
       "name": "item_provider_images.item_provider_images_bump_catalog_epoch",
+      "value": {
+        "arguments": "",
+        "columns": "",
+        "enabled": "O",
+        "function": "goby_bump_catalog_epoch()",
+        "new_table": null,
+        "old_table": null,
+        "type": 60,
+        "when": null
+      }
+    },
+    {
+      "kind": "trigger",
+      "name": "item_subtitles.item_subtitles_bump_catalog_epoch",
       "value": {
         "arguments": "",
         "columns": "",
@@ -52334,6 +52409,34 @@
         "new_table": null,
         "old_table": null,
         "type": 27,
+        "when": null
+      }
+    },
+    {
+      "kind": "trigger",
+      "name": "media_collection_entries.media_collection_entries_bump_catalog_epoch",
+      "value": {
+        "arguments": "",
+        "columns": "",
+        "enabled": "O",
+        "function": "goby_bump_catalog_epoch()",
+        "new_table": null,
+        "old_table": null,
+        "type": 60,
+        "when": null
+      }
+    },
+    {
+      "kind": "trigger",
+      "name": "media_collections.media_collections_bump_catalog_epoch",
+      "value": {
+        "arguments": "",
+        "columns": "",
+        "enabled": "O",
+        "function": "goby_bump_catalog_epoch()",
+        "new_table": null,
+        "old_table": null,
+        "type": 60,
         "when": null
       }
     },
