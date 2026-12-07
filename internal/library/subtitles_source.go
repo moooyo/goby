@@ -350,7 +350,7 @@ func (s *Store) readSidecarSubtitleSingleQueryFor(ctx context.Context, subject S
 	}
 	var decoded *media.Info
 	if len(mediaRaw) != 0 && string(mediaRaw) != "null" {
-		decoded, err = decodeMediaInfoCached(mediaRaw)
+		decoded, err = s.decodeMediaInfo(mediaRaw)
 		if err != nil {
 			return indexedMediaSource{}, storedSubtitle{}, false, nil
 		}
