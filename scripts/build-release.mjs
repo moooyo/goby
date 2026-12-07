@@ -6,22 +6,12 @@ import { execFileSync } from 'node:child_process';
 import { chmodSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { gunzipSync } from 'node:zlib';
 
 const repository = realpathSync(fileURLToPath(new URL('../', import.meta.url)));
 const bundle = join(repository, 'web', 'admin', 'dist');
 const sourceDirectories = ['cmd', 'internal'];
 const embeddedSource = 'web/admin/embedded.go';
-const usage = 'Usage: node scripts/build-release.mjs --arch amd64|arm64 [--output-dir PATH] [--package systemd] [--frontend-contributions PATH]';
-const packageName = 'goby-linux-amd64-systemd';
-const packageLimit = 128 * 1024 * 1024;
-const packageSources = [
-  ['scripts/build-release.mjs', 2 * 1024 * 1024],
-  ['deploy/linux/goby.service', 64 * 1024],
-  ['deploy/linux/.env.example', 64 * 1024],
-  ['deploy/linux/INSTALL.md', 1024 * 1024],
-];
-const archiveEnvironment = { PATH: '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C', TZ: 'UTC' };
+const usage = 'Usage: node scripts/build-release.mjs --arch amd64|arm64 [--output-dir PATH] [--frontend-contributions PATH]';
 
 function need(condition, message) {
   if (!condition) throw new Error(message);
@@ -181,9 +171,8 @@ function frontendContributionInput(path, assets) {
   return { path, bytes: input.bytes, record: input.record, buildId: report.buildId };
 }
 
-function separateOutput(path, withPackage = false) {
-  const additional = withPackage ? ['deploy/linux', 'scripts', 'go.mod', 'go.sum'].map((name) => join(repository, name)) : [];
-  return [bundle, ...sourceDirectories.map((name) => join(repository, name)), ...additional]
+function separateOutput(path) {
+  return [bundle, ...sourceDirectories.map((name) => join(repository, name))]
     .every((input) => !within(path, input) && !within(input, path));
 }
 
@@ -199,158 +188,6 @@ function packageFile(path, maximum) {
     identity: Object.fromEntries(fields.map((key) => [key, stat[key].toString()])) } };
 }
 
-function deploymentSnapshot() {
-  return packageSources.map(([name, maximum]) => ({ name, ...packageFile(join(repository, name), maximum).record }));
-}
-
-function archiveTool(path, banner) {
-  const before = packageFile(path, 16 * 1024 * 1024).record;
-  need((before.mode & 0o111) !== 0, `Archive tool is not executable: ${path}`);
-  const version = execFileSync(path, ['--version'], {
-    env: archiveEnvironment, encoding: 'utf8', timeout: 10000, maxBuffer: 65536,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  }).trim();
-  need(banner.test(version.split('\n')[0]), `Archive tool identity or implementation is unsupported: ${path}`);
-  return { path, resolvedPath: realpathSync(path), version, ...before };
-}
-
-function checkTools(tools) {
-  for (const tool of Object.values(tools)) {
-    const { path, resolvedPath, version: _version, ...before } = tool;
-    need(realpathSync(path) === resolvedPath && JSON.stringify(packageFile(path, 16 * 1024 * 1024).record) === JSON.stringify(before),
-      `Archive tool changed: ${path}`);
-  }
-}
-
-function verifyPackageTar(raw, members) {
-  // This accepts only this package's six fixed USTAR headers. It never extracts
-  // an archive and rejects extension headers, links and unexpected members.
-  need(raw.length <= packageLimit && raw.length % 512 === 0, 'Invalid package tar size.');
-  const directory = `${packageName}/`;
-  const order = [directory, ...members.map((member) => member.name)];
-  const expected = new Map(members.map((member) => [member.name, member]));
-  const seen = [];
-  let offset = 0;
-  function text(field) {
-    const zero = field.indexOf(0);
-    const end = zero < 0 ? field.length : zero;
-    need(field.subarray(0, end).every((byte) => byte >= 32 && byte <= 126)
-      && (zero < 0 || field.subarray(zero).every((byte) => byte === 0)), 'Invalid package tar text field.');
-    return field.subarray(0, end).toString('ascii');
-  }
-  function octal(field, allowEmpty = false) {
-    need(field.every((byte) => byte === 0 || byte === 32 || (byte >= 48 && byte <= 55)), 'Invalid package tar numeric field.');
-    const value = field.toString('ascii').replaceAll('\0', ' ').trim();
-    need((allowEmpty && value === '') || /^[0-7]+$/.test(value), 'Invalid package tar octal value.');
-    const result = value === '' ? 0 : Number.parseInt(value, 8);
-    need(Number.isSafeInteger(result), 'Unsafe package tar number.');
-    return result;
-  }
-  while (offset < raw.length) {
-    const header = raw.subarray(offset, offset + 512);
-    if (header.every((byte) => byte === 0)) {
-      need(raw.length - offset >= 1024 && raw.subarray(offset).every((byte) => byte === 0)
-        && JSON.stringify(seen) === JSON.stringify(order), 'Incomplete or noncanonical package tar trailer.');
-      return { regularFiles: members.length, directories: 1, bytes: raw.length, sha256: digest(raw) };
-    }
-    const name = text(header.subarray(0, 100));
-    const size = octal(header.subarray(124, 136));
-    const mode = octal(header.subarray(100, 108));
-    const checksum = header.reduce((sum, byte, index) => sum + (index >= 148 && index < 156 ? 32 : byte), 0);
-    need(name === order[seen.length] && !seen.includes(name) && size <= packageLimit
-      && octal(header.subarray(148, 156)) === checksum
-      && header.subarray(257, 263).equals(Buffer.from('ustar\0')) && header.subarray(263, 265).equals(Buffer.from('00'))
-      && text(header.subarray(157, 257)) === '' && text(header.subarray(265, 297)) === ''
-      && text(header.subarray(297, 329)) === '' && text(header.subarray(345, 500)) === ''
-      && octal(header.subarray(108, 116)) === 0 && octal(header.subarray(116, 124)) === 0
-      && octal(header.subarray(136, 148)) === 0 && octal(header.subarray(329, 337), true) === 0
-      && octal(header.subarray(337, 345), true) === 0 && header.subarray(500).every((byte) => byte === 0),
-    'Package tar header does not match the fixed member contract.');
-    const end = offset + 512 + size;
-    const next = Math.ceil(end / 512) * 512;
-    need(next <= raw.length && raw.subarray(end, next).every((byte) => byte === 0), 'Invalid package tar payload padding.');
-    if (name === directory) {
-      need(header[156] === 53 && size === 0 && mode === 0o755, 'Invalid package top directory.');
-    } else {
-      const member = expected.get(name);
-      need(member !== undefined && header[156] === 48 && size === member.bytes && mode === member.mode
-        && digest(raw.subarray(offset + 512, end)) === member.sha256, 'Package member content or mode changed.');
-    }
-    seen.push(name);
-    offset = next;
-  }
-  throw new Error('Package tar is missing its complete zero trailer.');
-}
-
-function systemdPackage(output, buildManifest, deploymentInputs, assertBuildInputs) {
-  need(JSON.stringify(deploymentSnapshot()) === JSON.stringify(deploymentInputs), 'Deployment inputs changed during the build.');
-  const tools = { tar: archiveTool('/usr/bin/tar', /^tar \(GNU tar\) /), gzip: archiveTool('/usr/bin/gzip', /^gzip /) };
-  const files = [
-    ['goby', join(output, 'goby'), 0o755, packageLimit],
-    ['manifest.json', join(output, 'manifest.json'), 0o644, 16 * 1024 * 1024],
-    ['goby.service', join(repository, 'deploy/linux/goby.service'), 0o644, 64 * 1024],
-    ['goby.env.example', join(repository, 'deploy/linux/.env.example'), 0o644, 64 * 1024],
-    ['INSTALL.md', join(repository, 'deploy/linux/INSTALL.md'), 0o644, 1024 * 1024],
-  ].sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0);
-  const top = join(output, packageName);
-  mkdirSync(top, { mode: 0o755 });
-  chmodSync(top, 0o755);
-  const payload = files.map(([name, source, mode, maximum]) => {
-    const input = packageFile(source, maximum);
-    const target = join(top, name);
-    writeFileSync(target, input.bytes, { flag: 'wx', mode });
-    chmodSync(target, mode);
-    return { name: `${packageName}/${name}`, bytes: input.record.bytes, sha256: input.record.sha256, mode };
-  });
-  const paddedPayloadBytes = payload.reduce((total, member) => total + Math.ceil(member.bytes / 512) * 512, 0);
-  const expectedTarBytes = Math.ceil((6 * 512 + paddedPayloadBytes + 1024) / 10240) * 10240;
-  need(payload.find((member) => member.name === `${packageName}/goby`).sha256 === buildManifest.binary.sha256
-    && expectedTarBytes <= packageLimit, 'Package payload exceeds its bound or binary binding.');
-  const tarArguments = ['--format=ustar', '--sort=name', '--mtime=@0', '--owner=0', '--group=0', '--numeric-owner',
-    '--blocking-factor=20', '-cf', '-', '--', packageName];
-  const tar = execFileSync(tools.tar.path, tarArguments, {
-    cwd: output, env: archiveEnvironment, timeout: 60000, maxBuffer: packageLimit, stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  need(tar.length === expectedTarBytes, 'Package tar length differs from its fixed header and padding budget.');
-  const tarReadback = verifyPackageTar(tar, payload);
-  const gzipArguments = ['-n', '-c'];
-  const compressed = execFileSync(tools.gzip.path, gzipArguments, {
-    input: tar, env: archiveEnvironment, timeout: 60000, maxBuffer: packageLimit, stdio: ['pipe', 'pipe', 'pipe'],
-  });
-  const archiveName = `${packageName}.tar.gz`;
-  const archivePath = join(output, archiveName);
-  writeFileSync(archivePath, compressed, { flag: 'wx', mode: 0o644 });
-  const savedArchive = packageFile(archivePath, packageLimit);
-  need(savedArchive.bytes.equals(compressed), 'Written package archive changed.');
-  const expanded = gunzipSync(savedArchive.bytes, { maxOutputLength: packageLimit });
-  need(expanded.equals(tar), 'Saved package archive failed complete readback.');
-  need(JSON.stringify(readdirSync(top).sort()) === JSON.stringify(files.map(([name]) => name)), 'Package staging membership changed.');
-  assertBuildInputs();
-  need(JSON.stringify(deploymentSnapshot()) === JSON.stringify(deploymentInputs), 'Deployment inputs changed during packaging.');
-  checkTools(tools);
-  const manifestFile = fileRecord(join(output, 'manifest.json'));
-  const binaryFile = fileRecord(join(output, 'goby'));
-  need(binaryFile.sha256 === buildManifest.binary.sha256 && binaryFile.bytes === buildManifest.binary.bytes
-    && manifestFile.sha256 === payload.find((member) => member.name === `${packageName}/manifest.json`).sha256,
-  'Original build outputs changed during packaging.');
-  const packageManifest = {
-    version: 1, kind: 'goby-linux-systemd-package', target: buildManifest.target,
-    distribution: 'internal_candidate_only', projectLicenseResolved: false,
-    archive: { name: archiveName, bytes: savedArchive.record.bytes, sha256: savedArchive.record.sha256 },
-    topDirectory: packageName, members: payload, directoryMode: 0o755,
-    buildManifest: { name: 'manifest.json', ...manifestFile }, deploymentInputs,
-    archiveTools: tools, archiveCommands: { tar: tarArguments, gzip: gzipArguments },
-    archiveEnvironment, tarReadback, completeReadback: true,
-    buildInputsUnchanged: true, deploymentInputsUnchanged: true,
-    nativeRuntimeExecuted: false, serviceInstalled: false, ociImageBuilt: false,
-    boundary: 'Internal amd64 embedded systemd payload only; no install, upgrade, runtime or distribution acceptance.',
-  };
-  const name = 'package-manifest.json';
-  const manifestBytes = Buffer.from(`${JSON.stringify(packageManifest, null, 2)}\n`, 'utf8');
-  writeFileSync(join(output, name), manifestBytes, { flag: 'wx' });
-  return { manifest: { name, bytes: manifestBytes.length, sha256: digest(manifestBytes) }, archive: packageManifest.archive };
-}
-
 function main() {
   const args = process.argv.slice(2);
   if (args.length === 1 && args[0] === '--help') {
@@ -360,17 +197,13 @@ function main() {
   const options = {};
   for (let index = 0; index < args.length; index += 2) {
     const key = args[index];
-    need((key === '--arch' || key === '--output-dir' || key === '--package' || key === '--frontend-contributions')
+    need((key === '--arch' || key === '--output-dir' || key === '--frontend-contributions')
       && index + 1 < args.length && !Object.hasOwn(options, key), usage);
     options[key] = args[index + 1];
   }
   const arch = options['--arch'];
   need(arch === 'amd64' || arch === 'arm64', usage);
-  const withPackage = Object.hasOwn(options, '--package');
-  need(!withPackage || (options['--package'] === 'systemd' && arch === 'amd64'),
-    'Only --package systemd with --arch amd64 is supported.');
   need(process.platform === 'linux', 'Build Linux release candidates on Linux; project verification uses ssh test-env.');
-  const deploymentInputs = withPackage ? deploymentSnapshot() : null;
   let assets;
   try {
     assets = assetInventory();
@@ -380,11 +213,11 @@ function main() {
   const contributions = Object.hasOwn(options, '--frontend-contributions')
     ? frontendContributionInput(resolve(repository, options['--frontend-contributions']), assets) : null;
   const requestedOutput = resolve(repository, options['--output-dir'] ?? `bin/release-linux-${arch}`);
-  need(separateOutput(requestedOutput, withPackage),
+  need(separateOutput(requestedOutput),
     'The release output directory must be separate from administrator assets and local source trees.');
   mkdirSync(dirname(requestedOutput), { recursive: true });
   const output = join(realpathSync(dirname(requestedOutput)), basename(requestedOutput));
-  need(separateOutput(output, withPackage), 'The resolved release output must be separate from administrator assets and local source trees.');
+  need(separateOutput(output), 'The resolved release output must be separate from administrator assets and local source trees.');
   try {
     mkdirSync(output);
   } catch (error) {
@@ -484,7 +317,6 @@ function main() {
   writeFileSync(join(output, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, { flag: 'wx' });
   const result = { outputDirectory: output, target: manifest.target, binary: manifest.binary,
     administratorAssets: assets.files.length, nativeRuntimeExecuted: false };
-  if (withPackage) result.package = systemdPackage(output, manifest, deploymentInputs, assertBuildInputs);
   assertContributions();
   console.log(JSON.stringify(result));
 }

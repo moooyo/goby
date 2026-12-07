@@ -116,7 +116,7 @@ func (s *Server) adminDetachedMetadataBackupExport(w http.ResponseWriter, r *htt
 		return
 	}
 	if !status.Enabled {
-		apiError(w, r, http.StatusServiceUnavailable, "detached_metadata_disabled", "Detached metadata storage (GOBY_METADATA_DIR) is not configured on this server.")
+		apiError(w, r, http.StatusServiceUnavailable, "detached_metadata_disabled", "Detached metadata storage is not configured on this server.")
 		return
 	}
 
@@ -196,7 +196,7 @@ func (s *Server) adminDetachedMetadataBackupImport(w http.ResponseWriter, r *htt
 	}
 	actor := r.Context().Value(principalKey).(identity.Principal)
 	if !s.library.DetachedMetadataEnabled() {
-		apiError(w, r, http.StatusServiceUnavailable, "detached_metadata_disabled", "Detached metadata storage (GOBY_METADATA_DIR) is not configured on this server.")
+		apiError(w, r, http.StatusServiceUnavailable, "detached_metadata_disabled", "Detached metadata storage is not configured on this server.")
 		return
 	}
 
@@ -293,7 +293,7 @@ func (s *Server) detachedMetadataError(w http.ResponseWriter, r *http.Request, e
 	case errors.Is(err, library.ErrBusy):
 		apiError(w, r, http.StatusConflict, "operation_busy", "Another detached metadata synchronization or restore operation is already in progress.")
 	case errors.Is(err, library.ErrUnavailable) && !s.library.DetachedMetadataEnabled():
-		apiError(w, r, http.StatusServiceUnavailable, "detached_metadata_disabled", "Detached metadata storage (GOBY_METADATA_DIR) is not configured on this server.")
+		apiError(w, r, http.StatusServiceUnavailable, "detached_metadata_disabled", "Detached metadata storage is not configured on this server.")
 	default:
 		s.libraryError(w, r, err)
 	}

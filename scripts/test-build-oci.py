@@ -47,7 +47,6 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         receipt = json.loads((output / "build-receipt.json").read_text())
         names = {entry["name"] for entry in receipt["contextFiles"]}
-        self.assertIn("intro-fingerprint/vendor/SHA256SUMS", names)
         self.assertIn("application-notices/THIRD_PARTY_NOTICES.md", names)
         self.assertIn("toolchain-patches/ffmpeg-decoder-queue-wakeup.patch", names)
         self.assertEqual(receipt["status"], "prepared")
@@ -66,8 +65,7 @@ class PreparationTests(unittest.TestCase):
         self.assertFalse((output / "image-build.log").exists())
 
     def test_overlapping_output_does_not_modify_inputs(self):
-        for source in (self.release, REPOSITORY / "tools" / "intro-fingerprint",
-                       REPOSITORY / "third_party" / "licenses"):
+        for source in (self.release, REPOSITORY / "third_party" / "licenses"):
             output = source / ("oci-rejected-" + uuid.uuid4().hex)
             result = self.prepare(output)
             self.assertNotEqual(result.returncode, 0)

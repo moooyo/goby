@@ -177,7 +177,7 @@ def tool_paths(details, profile):
                 "GOBY_PG_DUMP": "/usr/lib/postgresql/17/bin/pg_dump",
                 "GOBY_PG_RESTORE": "/usr/lib/postgresql/17/bin/pg_restore"}
     need(all(environment.get(key) == value for key, value in expected.items()), "Unexpected base tool paths.")
-    result = list(expected.values()) + ["/opt/goby-intro-fingerprint/bin/goby-intro-fingerprint"]
+    result = list(expected.values())
     if profile == "amd":
         result.extend(["/opt/goby-amd-ffmpeg/lib/libplacebo.so.351",
                        "/usr/lib/x86_64-linux-gnu/dri/radeonsi_drv_video.so",
@@ -218,9 +218,7 @@ def image_files(image_id, paths, retain=None):
 
 
 def bind_analysis_configuration(content, pins):
-    fingerprint = "/opt/goby-intro-fingerprint/bin/goby-intro-fingerprint"
     expected = {"enabled": True, "cacheDirectory": "/var/cache/goby/analysis",
-                "fingerprintPath": fingerprint, "fingerprintSHA256": pins[fingerprint],
                 "introFFmpegPath": "/usr/bin/ffmpeg", "introFFmpegSHA256": ANALYSIS_SHA256}
     need(json.loads(content) == expected, "Output media analysis configuration does not bind the selected tools.")
 

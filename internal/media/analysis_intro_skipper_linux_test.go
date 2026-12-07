@@ -24,9 +24,9 @@ func introSkipperTestTool(t *testing.T, output string) string {
 
 func TestIntroSkipperAvailabilityDoesNotNeedLegacyDependencies(t *testing.T) {
 	tool := introSkipperTestTool(t, "exit 1")
-	e := AnalysisExtractor{IntroFFmpegPath: tool, FFmpegPath: "/absent/legacy", FFprobePath: "/absent/probe", FingerprintPath: "/absent/helper"}
+	e := AnalysisExtractor{IntroFFmpegPath: tool, FFmpegPath: "/absent/legacy", FFprobePath: "/absent/probe"}
 	available, err := e.Availability(context.Background())
-	if err != nil || !available.IntroSkipperAvailable || available.AudioAvailable || available.VisualAvailable || available.IntroFFmpegPath != tool || len(available.IntroFFmpegSHA256) != 64 {
+	if err != nil || !available.IntroSkipperAvailable || available.PreviewAvailable || available.IntroFFmpegPath != tool || len(available.IntroFFmpegSHA256) != 64 {
 		t.Fatalf("independent intro availability: %+v %v", available, err)
 	}
 	e.ExpectedIntroFFmpegSHA256 = strings.Repeat("a", 64)

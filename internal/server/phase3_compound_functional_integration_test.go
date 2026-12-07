@@ -115,8 +115,7 @@ func TestHTTPPhase3CompoundFunctionalMedia(t *testing.T) {
 		MaxCacheBytes: 128 << 20, MaxJobBytes: 32 << 20, MinFreeBytes: 1 << 20,
 		MaxBitrate: 2_000_000, MaxWidth: 1920, MaxHeight: 1080, MaxAudioChannels: 2}
 	f.cfg.MediaAnalysis = config.MediaAnalysisConfig{Enabled: true, CacheDirectory: filepath.Join(base, "analysis"),
-		CacheMaxBytes: 512 << 20, CacheMaxEntries: 64, MaxEntryBytes: 128 << 20, MaxFileBytes: 32 << 20,
-		FingerprintPath: os.Getenv("GOBY_INTRO_FINGERPRINT")}
+		CacheMaxBytes: 512 << 20, CacheMaxEntries: 64, MaxEntryBytes: 128 << 20, MaxFileBytes: 32 << 20}
 	app, err := New(f.ctx, f.cfg, f.pool, f.users, f.log, "phase3-compound-functional")
 	if err != nil {
 		t.Fatalf("start production compound server: %v", err)

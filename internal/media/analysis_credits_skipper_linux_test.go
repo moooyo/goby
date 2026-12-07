@@ -40,7 +40,7 @@ func TestCreditsSkipperDescriptorExtractionPreservesRawAndWindow(t *testing.T) {
 	options.AnalysisPercent = 1
 	options.AnalysisLengthLimit = 1
 	info := Info{DurationTicks: 12345678901, Streams: []Stream{{Index: 2, CodecType: "audio"}}}
-	result, err := (AnalysisExtractor{IntroFFmpegPath: tool, FFmpegPath: "/absent/main", FFprobePath: "/absent/probe", FingerprintPath: "/absent/helper"}).ExtractCreditsSkipper(context.Background(), file, info, IntroSkipperAnalysisRequest{AudioStreamIndex: 2, Options: options})
+	result, err := (AnalysisExtractor{IntroFFmpegPath: tool, FFmpegPath: "/absent/main", FFprobePath: "/absent/probe"}).ExtractCreditsSkipper(context.Background(), file, info, IntroSkipperAnalysisRequest{AudioStreamIndex: 2, Options: options})
 	if err != nil || !reflect.DeepEqual(result.RawFingerprint, []uint32{0x12345678, 0xffffffff}) || result.SourceIdentity == "" || result.FFmpegSHA256 == "" {
 		t.Fatalf("descriptor extraction: %+v %v", result, err)
 	}

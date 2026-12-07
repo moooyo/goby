@@ -1,11 +1,9 @@
 package media
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -15,87 +13,17 @@ import (
 	"time"
 )
 
-const analysisChromaprintRevision = "aed8eba2202dd9d7b3b0a56c77904cc805490d72"
-
-// Integer timing values are obtained from the pinned Chromaprint API, never
-// inferred from a version's rounded millisecond display or an assumed FPS.
-type AudioFingerprintMetadata struct {
-	ProtocolVersion     int      `json:"protocol_version"`
-	Mode                string   `json:"mode"`
-	ChromaprintVersion  string   `json:"chromaprint_version"`
-	ChromaprintRevision string   `json:"chromaprint_revision"`
-	Algorithm           int      `json:"algorithm"`
-	SampleRate          int      `json:"sample_rate"`
-	Channels            int      `json:"channels"`
-	ItemDurationSamples int64    `json:"item_duration_samples"`
-	DelaySamples        int64    `json:"delay_samples"`
-	FirstItemEndSample  int64    `json:"first_item_end_sample"`
-	MaxInputSamples     int64    `json:"max_input_samples"`
-	MaxInputBytes       int64    `json:"max_input_bytes"`
-	MaxOutputBytes      int      `json:"max_output_bytes"`
-	InputSamples        int64    `json:"input_samples,omitempty"`
-	InputBytes          int64    `json:"input_bytes,omitempty"`
-	RawCount            int      `json:"raw_count,omitempty"`
-	Raw                 []uint32 `json:"raw,omitempty"`
-}
-
 type AnalysisAvailability struct {
 	IntroSkipperAvailable bool
 	IntroFFmpegPath       string
 	IntroFFmpegSHA256     string
 	IntroSkipperReason    string
-	AudioAvailable        bool
-	VisualAvailable       bool
 	PreviewAvailable      bool
 	FFmpegPath            string
 	FFmpegSHA256          string
 	FFprobePath           string
 	FFprobeSHA256         string
-	FingerprintPath       string
-	FingerprintSHA256     string
-	Fingerprint           AudioFingerprintMetadata
-	AudioReason           string
 	VideoReason           string
-}
-
-func parseAnalysisFingerprint(data []byte, mode string) (AudioFingerprintMetadata, error) {
-	var value AudioFingerprintMetadata
-	if len(data) > 65_536 {
-		return value, ErrAnalysisBudget
-	}
-	if _, err := mediaEditDecodeJSON(data); err != nil {
-		return value, fmt.Errorf("%w: malformed fingerprint metadata", ErrAnalysisUnproven)
-	}
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&value) != nil || decoder.Decode(new(any)) != io.EOF {
-		return AudioFingerprintMetadata{}, fmt.Errorf("%w: unsupported fingerprint helper protocol", ErrAnalysisUnavailable)
-	}
-	if err := validateAnalysisFingerprint(value, mode); err != nil {
-		return AudioFingerprintMetadata{}, err
-	}
-	return value, nil
-}
-
-func validateAnalysisFingerprint(value AudioFingerprintMetadata, mode string) error {
-	if value.ProtocolVersion != 1 || value.Mode != mode ||
-		value.ChromaprintVersion != "1.6.1" || value.ChromaprintRevision != analysisChromaprintRevision || value.Algorithm != 1 ||
-		value.SampleRate != 11025 || value.Channels != 1 || value.ItemDurationSamples < 1 || value.ItemDurationSamples > int64(value.SampleRate)*2 ||
-		value.DelaySamples <= 0 || value.DelaySamples > int64(value.SampleRate)*10 || value.FirstItemEndSample != value.DelaySamples+value.ItemDurationSamples ||
-		value.MaxInputSamples != 600*int64(value.SampleRate) || value.MaxInputBytes != maxAnalysisPCMBytes || value.MaxOutputBytes != 65_536 {
-		return fmt.Errorf("%w: unsupported fingerprint helper protocol", ErrAnalysisUnavailable)
-	}
-	if mode == "describe" {
-		if value.InputSamples != 0 || value.InputBytes != 0 || value.RawCount != 0 || len(value.Raw) != 0 {
-			return ErrAnalysisUnproven
-		}
-	} else {
-		if mode != "fingerprint" || value.InputSamples < value.FirstItemEndSample || value.InputSamples > value.MaxInputSamples || value.InputBytes != value.InputSamples*2 || value.RawCount != len(value.Raw) ||
-			int64(value.RawCount) != (value.InputSamples-value.FirstItemEndSample)/value.ItemDurationSamples+1 {
-			return fmt.Errorf("%w: incomplete fingerprint support inventory", ErrAnalysisUnproven)
-		}
-	}
-	return nil
 }
 
 type analysisTool struct {
@@ -174,23 +102,6 @@ func (tool *analysisTool) check() error {
 	return nil
 }
 
-func analysisDescribeFingerprint(ctx context.Context, tool *analysisTool) (AudioFingerprintMetadata, error) {
-	var data []byte
-	sink := &analysisDiscardStderr{}
-	err := runAnalysisProcess(ctx, "/proc/self/fd/3", nil, nil, []string{"--describe"}, 5*time.Second, 4096, sink,
-		func(reader io.Reader) error { var err error; data, err = io.ReadAll(reader); return err }, tool.file)
-	if err != nil {
-		return AudioFingerprintMetadata{}, err
-	}
-	if err := sink.failure(); err != nil {
-		return AudioFingerprintMetadata{}, err
-	}
-	if err := tool.check(); err != nil {
-		return AudioFingerprintMetadata{}, err
-	}
-	return parseAnalysisFingerprint(data, "describe")
-}
-
 func (e AnalysisExtractor) Availability(ctx context.Context) (AnalysisAvailability, error) {
 	var result AnalysisAvailability
 	if ctx == nil {
@@ -206,7 +117,7 @@ func (e AnalysisExtractor) Availability(ctx context.Context) (AnalysisAvailabili
 	}
 	ffmpeg, err := analysisOpenToolExpected(bounded, e.FFmpegPath, e.ExpectedFFmpegSHA256)
 	if err != nil {
-		result.AudioReason, result.VideoReason = "ffmpeg_unavailable", "ffmpeg_unavailable"
+		result.VideoReason = "ffmpeg_unavailable"
 		return result, nil
 	}
 	defer ffmpeg.file.Close()
@@ -228,7 +139,7 @@ func (e AnalysisExtractor) Availability(ctx context.Context) (AnalysisAvailabili
 		if err := bounded.Err(); err != nil {
 			return result, err
 		}
-		result.AudioReason, result.VideoReason = "ffmpeg_profile_unavailable", "ffmpeg_profile_unavailable"
+		result.VideoReason = "ffmpeg_profile_unavailable"
 		return result, nil
 	}
 	has := func(document, name string) bool {
@@ -244,9 +155,9 @@ func (e AnalysisExtractor) Availability(ctx context.Context) (AnalysisAvailabili
 	for _, name := range []string{"select", "showinfo", "scale", "format", "trim", "sidedata", "transpose", "hflip", "vflip", "setsar"} {
 		videoReady = videoReady && has(filters, name)
 	}
-	result.VisualAvailable = videoReady && has(encoders, "rawvideo")
-	result.PreviewAvailable = result.VisualAvailable && has(encoders, "wrapped_avframe")
-	if !result.VisualAvailable {
+	visualReady := videoReady && has(encoders, "rawvideo")
+	result.PreviewAvailable = visualReady && has(encoders, "wrapped_avframe")
+	if !visualReady {
 		result.VideoReason = "video_filters_unavailable"
 	} else if !result.PreviewAvailable {
 		result.VideoReason = "preview_encoder_unavailable"
@@ -260,33 +171,9 @@ func (e AnalysisExtractor) Availability(ctx context.Context) (AnalysisAvailabili
 		}
 	}
 	if probeErr != nil {
-		result.VisualAvailable, result.PreviewAvailable = false, false
+		result.PreviewAvailable = false
 		result.VideoReason = "geometry_probe_unavailable"
 	}
-	audioReady := true
-	for _, name := range []string{"atrim", "aresample", "aformat", "asettb", "ashowinfo"} {
-		audioReady = audioReady && has(filters, name)
-	}
-	if !audioReady || !has(encoders, "pcm_s16le") {
-		result.AudioReason = "audio_filters_unavailable"
-		return result, nil
-	}
-	fingerprint, err := analysisOpenToolExpected(bounded, e.FingerprintPath, e.ExpectedFingerprintSHA256)
-	if err != nil {
-		result.AudioReason = "fingerprint_unavailable"
-		return result, nil
-	}
-	defer fingerprint.file.Close()
-	result.FingerprintPath, result.FingerprintSHA256 = fingerprint.path, fingerprint.sha
-	result.Fingerprint, err = analysisDescribeFingerprint(bounded, fingerprint)
-	if err != nil {
-		if bounded.Err() != nil {
-			return result, bounded.Err()
-		}
-		result.AudioReason = "fingerprint_profile_unavailable"
-		return result, nil
-	}
-	result.AudioAvailable = true
 	return result, nil
 }
 

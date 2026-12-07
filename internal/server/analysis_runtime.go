@@ -66,7 +66,6 @@ func newMediaAnalysisRuntime(ctx context.Context, server *Server) (*mediaAnalysi
 	}
 	r.cache = cache
 	r.extractor = media.AnalysisExtractor{FFmpegPath: server.cfg.FFmpegPath, FFprobePath: server.cfg.FFprobePath,
-		FingerprintPath: r.configuration.FingerprintPath, ExpectedFingerprintSHA256: r.configuration.FingerprintSHA256,
 		IntroFFmpegPath: r.configuration.IntroFFmpegPath, ExpectedIntroFFmpegSHA256: r.configuration.IntroFFmpegSHA256}
 	availability, err := r.extractor.Availability(ctx)
 	if err != nil {
@@ -76,7 +75,6 @@ func newMediaAnalysisRuntime(ctx context.Context, server *Server) (*mediaAnalysi
 	r.availability = availability
 	r.extractor.FFmpegPath, r.extractor.ExpectedFFmpegSHA256 = availability.FFmpegPath, availability.FFmpegSHA256
 	r.extractor.FFprobePath, r.extractor.ExpectedFFprobeSHA256 = availability.FFprobePath, availability.FFprobeSHA256
-	r.extractor.FingerprintPath, r.extractor.ExpectedFingerprintSHA256 = availability.FingerprintPath, availability.FingerprintSHA256
 	r.extractor.IntroFFmpegPath, r.extractor.ExpectedIntroFFmpegSHA256 = availability.IntroFFmpegPath, availability.IntroFFmpegSHA256
 	r.setUnavailableProfiles("dependencies_unavailable")
 	if availability.PreviewAvailable {

@@ -571,7 +571,7 @@ func TestMediaAnalysisResiliencePhase2BrowserIntegration(t *testing.T) {
 	mediaRoot, cacheRoot := t.TempDir(), t.TempDir()
 	f.cfg.FFmpegPath, f.cfg.FFprobePath, f.cfg.MediaRoots = manifest.Tools.FFmpeg.Path, manifest.Tools.FFprobe.Path, []string{mediaRoot}
 	f.cfg.ListenAddress, f.cfg.CookieSecure = "127.0.0.1:0", false
-	f.cfg.MediaAnalysis = config.MediaAnalysisConfig{Enabled: true, CacheDirectory: cacheRoot, CacheMaxBytes: 2 << 30, CacheMaxEntries: 512, MaxEntryBytes: 512 << 20, MaxFileBytes: 128 << 20, FingerprintPath: execution.FingerprintPath, FingerprintSHA256: execution.FingerprintSHA256}
+	f.cfg.MediaAnalysis = config.MediaAnalysisConfig{Enabled: true, CacheDirectory: cacheRoot, CacheMaxBytes: 2 << 30, CacheMaxEntries: 512, MaxEntryBytes: 512 << 20, MaxFileBytes: 128 << 20}
 	assets, err := adminassets.Files()
 	if err != nil {
 		t.Fatal("load embedded native assets")

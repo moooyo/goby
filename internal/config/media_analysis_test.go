@@ -6,18 +6,14 @@ import (
 	"testing"
 )
 
-func TestMediaAnalysisDeploymentSeparatesPreviewAndFingerprintAvailability(t *testing.T) {
+func TestMediaAnalysisDeploymentSeparatesPreviewAndIntroFFmpegAvailability(t *testing.T) {
 	configuration, err := parseMediaAnalysis([]byte(`{"enabled":true,"cacheDirectory":"/var/cache/goby/analysis"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !configuration.Enabled || configuration.FingerprintPath != "" || configuration.CacheMaxBytes != 2<<30 ||
+	if !configuration.Enabled || configuration.IntroFFmpegPath != "" || configuration.CacheMaxBytes != 2<<30 ||
 		configuration.MaxEntryBytes != 512<<20 || configuration.MaxFileBytes != 128<<20 || configuration.CacheMaxEntries != 512 {
 		t.Fatal("explicit preview inventory did not retain its independent bounded defaults")
-	}
-	configuration, err = parseMediaAnalysis([]byte(`{"enabled":true,"cacheDirectory":"/var/cache/goby/analysis","fingerprintPath":"/opt/goby/bin/goby-intro-fingerprint","fingerprintSHA256":"` + strings.Repeat("a", 64) + `"}`))
-	if err != nil || configuration.FingerprintSHA256 != strings.Repeat("a", 64) {
-		t.Fatal("a pinned independent fingerprint helper was not retained")
 	}
 	if _, err := parseMediaAnalysis([]byte(`{}`)); err != nil {
 		t.Fatal("zero deployment inventory must remain disabled")
@@ -29,7 +25,6 @@ func TestMediaAnalysisDeploymentRetainsIndependentIntroFFmpegInventory(t *testin
 	for _, fields := range []string{
 		`"introFFmpegPath":"` + executable + `"`,
 		`"introFFmpegPath":"` + executable + `","introFFmpegSHA256":"` + strings.Repeat("b", 64) + `"`,
-		`"introFFmpegPath":"` + executable + `","introFFmpegSHA256":"` + strings.Repeat("b", 64) + `","fingerprintPath":"/opt/goby/fingerprint","fingerprintSHA256":"` + strings.Repeat("a", 64) + `"`,
 	} {
 		value, err := parseMediaAnalysis([]byte(`{"enabled":true,"cacheDirectory":"/cache",` + fields + `}`))
 		if err != nil || value.IntroFFmpegPath != executable {

@@ -2,14 +2,11 @@
 !.dockerignore
 !Dockerfile
 !build-ffmpeg.sh
-!build-fingerprint.sh
 !check-artifact.py
 !entrypoint.sh
 !source-pins.json
 !goby
 !manifest.json
-!intro-fingerprint/
-!intro-fingerprint/**
 !application-notices/
 !application-notices/**
 !toolchain-patches/

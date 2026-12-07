@@ -141,23 +141,18 @@ class ToolSelectionTests(unittest.TestCase):
             builder.tool_paths(details, "software")
 
     def test_analysis_configuration_binds_the_independent_fingerprint_tool(self):
-        fingerprint = "/opt/goby-intro-fingerprint/bin/goby-intro-fingerprint"
-        pins = {fingerprint: "a" * 64}
         configuration = {"enabled": True, "cacheDirectory": "/var/cache/goby/analysis",
-                         "fingerprintPath": fingerprint, "fingerprintSHA256": "a" * 64,
                          "introFFmpegPath": "/usr/bin/ffmpeg", "introFFmpegSHA256": builder.ANALYSIS_SHA256}
-        builder.bind_analysis_configuration(json.dumps(configuration), pins)
+        builder.bind_analysis_configuration(json.dumps(configuration), {})
         configuration.pop("introFFmpegPath")
         with self.assertRaisesRegex(ValueError, "configuration does not bind"):
-            builder.bind_analysis_configuration(json.dumps(configuration), pins)
+            builder.bind_analysis_configuration(json.dumps(configuration), {})
 
     def test_analysis_configuration_rejects_a_stale_tool_hash(self):
-        fingerprint = "/opt/goby-intro-fingerprint/bin/goby-intro-fingerprint"
         configuration = {"enabled": True, "cacheDirectory": "/var/cache/goby/analysis",
-                         "fingerprintPath": fingerprint, "fingerprintSHA256": "a" * 64,
                          "introFFmpegPath": "/usr/bin/ffmpeg", "introFFmpegSHA256": "b" * 64}
         with self.assertRaisesRegex(ValueError, "configuration does not bind"):
-            builder.bind_analysis_configuration(json.dumps(configuration), {fingerprint: "a" * 64})
+            builder.bind_analysis_configuration(json.dumps(configuration), {})
 
 
 if __name__ == "__main__":

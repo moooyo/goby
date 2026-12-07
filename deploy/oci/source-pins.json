@@ -53,18 +53,6 @@
     ],
     "boundary": "The Docker recipe verifies the recorded source hash and signer, applies both process-control patches, and runs their native regressions before installation. This software profile includes HEVC, AV1, HDR tone mapping and subtitle filters; it does not enable the separate Vulkan/libplacebo Dolby Vision profile or claim device acceptance."
   },
-  "introFingerprint": {
-    "source": "tools/intro-fingerprint",
-    "contextPath": "intro-fingerprint",
-    "chromaprintVersion": "1.6.1",
-    "chromaprintCommit": "aed8eba2202dd9d7b3b0a56c77904cc805490d72",
-    "vendoredFilePins": "intro-fingerprint/vendor/SHA256SUMS",
-    "build": "CMake Release, static selected Chromaprint and KissFFT sources",
-    "regression": "intro-fingerprint/tests/test_protocol.py",
-    "installedPrefix": "/opt/goby-intro-fingerprint",
-    "configuration": "/usr/share/goby/media-analysis.json",
-    "boundary": "The installed helper and original notices are retained. Its actual executable digest binds the image's default media-analysis configuration."
-  },
   "introSkipperExtraction": {
     "addedOn": "2026-10-01",
     "status": "source_recipe_only_not_built",

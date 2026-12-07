@@ -26,8 +26,6 @@ type MediaAnalysisConfig struct {
 	CacheMaxEntries   int    `json:"cacheMaxEntries"`
 	MaxEntryBytes     int64  `json:"maxEntryBytes"`
 	MaxFileBytes      int64  `json:"maxFileBytes"`
-	FingerprintPath   string `json:"fingerprintPath,omitempty"`
-	FingerprintSHA256 string `json:"fingerprintSHA256,omitempty"`
 	IntroFFmpegPath   string `json:"introFFmpegPath,omitempty"`
 	IntroFFmpegSHA256 string `json:"introFFmpegSHA256,omitempty"`
 }
@@ -75,7 +73,6 @@ func parseMediaAnalysis(data []byte) (MediaAnalysisConfig, error) {
 		"enabled": &value.Enabled, "cacheDirectory": &value.CacheDirectory,
 		"cacheMaxBytes": &value.CacheMaxBytes, "cacheMaxEntries": &value.CacheMaxEntries,
 		"maxEntryBytes": &value.MaxEntryBytes, "maxFileBytes": &value.MaxFileBytes,
-		"fingerprintPath": &value.FingerprintPath, "fingerprintSHA256": &value.FingerprintSHA256,
 		"introFFmpegPath": &value.IntroFFmpegPath, "introFFmpegSHA256": &value.IntroFFmpegSHA256,
 	}
 	seen := make(map[string]bool, len(fields))
@@ -131,15 +128,6 @@ func (value MediaAnalysisConfig) Validate() error {
 		value.MaxEntryBytes < 4096 || value.MaxEntryBytes > 1<<30 || value.MaxEntryBytes > value.CacheMaxBytes ||
 		value.MaxFileBytes < 72 || value.MaxFileBytes > 128<<20 || value.MaxFileBytes > value.MaxEntryBytes {
 		return errors.New("media analysis cache and artifact budgets are inconsistent or out of bounds")
-	}
-	if value.FingerprintPath != "" && (!recoveryExecutable(value.FingerprintPath) || !path.IsAbs(value.FingerprintPath)) {
-		return errors.New("fingerprintPath must be a canonical absolute executable path")
-	}
-	if value.FingerprintSHA256 != "" {
-		digest, err := hex.DecodeString(value.FingerprintSHA256)
-		if value.FingerprintPath == "" || err != nil || len(digest) != 32 || strings.ToLower(value.FingerprintSHA256) != value.FingerprintSHA256 {
-			return errors.New("fingerprintSHA256 must bind a configured tool with a lowercase SHA-256 digest")
-		}
 	}
 	if value.IntroFFmpegPath != "" && (!recoveryExecutable(value.IntroFFmpegPath) || !path.IsAbs(value.IntroFFmpegPath)) {
 		return errors.New("introFFmpegPath must be a canonical absolute executable path")

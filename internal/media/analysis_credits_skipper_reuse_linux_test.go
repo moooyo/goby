@@ -169,7 +169,7 @@ func TestCreditsSkipperReuseProofRepeatsAllCapabilitiesWithoutDecoding(t *testin
 	}
 	tool := creditsSkipperReuseTestTool(t, "printf '%s\\n' \"$probe\" > "+creditsSkipperReuseTestQuote(events.path),
 		"[ -e "+creditsSkipperReuseTestQuote(decodeAllowed)+" ]\ncat /proc/self/fd/3")
-	extractor := AnalysisExtractor{IntroFFmpegPath: tool, FFmpegPath: "/absent/main", FFprobePath: "/absent/probe", FingerprintPath: "/absent/helper"}
+	extractor := AnalysisExtractor{IntroFFmpegPath: tool, FFmpegPath: "/absent/main", FFprobePath: "/absent/probe"}
 	if _, err := file.Seek(3, io.SeekStart); err != nil {
 		t.Fatal(err)
 	}

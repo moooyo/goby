@@ -1,2 +1,0 @@
-# Preserve the upstream bytes recorded in the pinned-source manifest.
-vendor/** -text

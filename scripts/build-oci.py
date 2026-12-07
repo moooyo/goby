@@ -85,8 +85,7 @@ def main():
     need(not output.exists(), "Output already exists; use a fresh output directory.")
     output.parent.mkdir(parents=True, exist_ok=True)
     output = output.parent.resolve() / output.name
-    for source in (release, RECIPE, PATCHES, REPOSITORY / "tools" / "intro-fingerprint",
-                   REPOSITORY / "third_party" / "licenses"):
+    for source in (release, RECIPE, PATCHES, REPOSITORY / "third_party" / "licenses"):
         need(not output.is_relative_to(source) and not source.is_relative_to(output),
              "Output and build input directories must not overlap.")
     output.mkdir(mode=0o700)
@@ -94,7 +93,7 @@ def main():
     context.mkdir()
 
     context_records = {}
-    for name in ("Dockerfile", ".dockerignore", "build-ffmpeg.sh", "build-fingerprint.sh",
+    for name in ("Dockerfile", ".dockerignore", "build-ffmpeg.sh",
                  "check-artifact.py", "entrypoint.sh", "source-pins.json"):
         context_records[name] = copy_file(RECIPE / name, context / name)
     for name in ("goby", "manifest.json"):
@@ -104,7 +103,6 @@ def main():
         context_records[str(target.relative_to(context))] = copy_file(PATCHES / patch, target)
     for directory in ("progress-copyts-nopts", "decoder-queue-wakeup"):
         copy_tree(PATCHES / directory, context / "toolchain-patches" / directory, context_records, context)
-    copy_tree(REPOSITORY / "tools" / "intro-fingerprint", context / "intro-fingerprint", context_records, context)
     notices = context / "application-notices"
     for src, dst in ((REPOSITORY / "THIRD_PARTY_NOTICES.md", notices / "THIRD_PARTY_NOTICES.md"),
                      (REPOSITORY / "docs" / "development" / "third-party-notices-inventory.json",
