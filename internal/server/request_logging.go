@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/http"
 	"time"
+
+	"github.com/moooyo/goby/internal/diagnostics"
 )
 
 // requestLogWriter counts only bytes accepted by ResponseWriter. Bytes written
@@ -155,7 +157,11 @@ func (s *Server) beginRequestLogging(w http.ResponseWriter, r *http.Request) (*r
 			attrs = response.subtitle.append(attrs, response.started)
 			// Request cancellation must not suppress its final diagnostic record.
 			// No request context, URL, headers, body, or error text reaches logging.
-			s.log.LogAttrs(context.Background(), slog.LevelInfo, "request completed", attrs...)
+			logCtx := context.Background()
+			if outcome == "completed" && status >= http.StatusOK && status < http.StatusMultipleChoices && response.subtitle == nil {
+				logCtx = diagnostics.WithAsyncAccessLog(logCtx)
+			}
+			s.log.LogAttrs(logCtx, slog.LevelInfo, "request completed", attrs...)
 		}
 		if recovered != nil {
 			panic(recovered)

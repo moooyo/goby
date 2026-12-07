@@ -6,13 +6,15 @@ import (
 	"bytes"
 	"context"
 	"syscall"
+	"time"
 )
 
 const (
-	maxQueuedRecords = 64
-	maxQueuedBytes   = maxQueuedRecords * MaxRecordBytes
-	maxBatchRecords  = 32
-	maxBatchBytes    = 128 << 10
+	maxQueuedRecords       = 64
+	maxQueuedBytes         = maxQueuedRecords * MaxRecordBytes
+	maxBatchRecords        = 32
+	maxBatchBytes          = 128 << 10
+	asyncAccessBatchLinger = 25 * time.Millisecond
 )
 
 type diagnosticWrite struct {
@@ -136,10 +138,53 @@ func (s *Store) appendRecord(ctx context.Context, line []byte) error {
 	}
 }
 
+func (s *Store) hasSyncQueuedLocked() bool {
+	for _, req := range s.writeQueue {
+		if req.done != nil {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Store) nextWriteBatch() []*diagnosticWrite {
+	var lingerTimer *time.Timer
+	defer func() {
+		if lingerTimer != nil {
+			lingerTimer.Stop()
+		}
+	}()
 	for {
 		s.writerMu.Lock()
 		if len(s.writeQueue) != 0 {
+			// When only non-blocking records (done == nil, e.g. 2xx request access
+			// logs) are queued below a full batch and the store is not stopping,
+			// coalesce up to maxBatchRecords over a short window so fsync/open/fstat
+			// overhead amortizes across ~20-32 requests. Synchronous callers and
+			// shutdown flush immediately with 0 ms wait.
+			if len(s.writeQueue) < maxBatchRecords && s.queuedBytes < maxBatchBytes &&
+				!s.stoppingWrites() && !s.hasSyncQueuedLocked() {
+				if lingerTimer == nil {
+					lingerTimer = time.NewTimer(asyncAccessBatchLinger)
+				}
+				changed := s.queueChanged
+				s.writerMu.Unlock()
+				select {
+				case <-changed:
+					continue
+				case <-lingerTimer.C:
+					lingerTimer = nil
+					s.writerMu.Lock()
+					if len(s.writeQueue) == 0 {
+						s.writerMu.Unlock()
+						continue
+					}
+				}
+			}
+			if lingerTimer != nil {
+				lingerTimer.Stop()
+				lingerTimer = nil
+			}
 			count, size := 0, 0
 			for _, request := range s.writeQueue {
 				if count == maxBatchRecords || size+len(request.line) > maxBatchBytes {
