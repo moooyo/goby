@@ -244,6 +244,8 @@ type Store struct {
 	directSnapshots      directMediaSnapshotCache
 	directPlayHot        directPlayHotCache
 	timeUpdateHot        timeUpdateHotCache
+	timeUpdateCoalesced  timeUpdateBatcher
+	timeUpdateFlushed    timeUpdateBatcher
 	runtimeEpochs        runtimeEpochVerifier
 
 	catalogListener      atomic.Pointer[catalogChangeListener]

@@ -27,15 +27,17 @@ type timeUpdateHotKey struct {
 }
 
 type timeUpdateHotEntry struct {
-	authEpoch        int64
-	catalogEpoch     int64
-	userID           string
-	authSessionID    string
-	deviceID         string
-	userPolicy       []byte
-	durationTicks    int64
-	sessionExpiresAt time.Time
-	lastTouchedNano  atomic.Int64
+	authEpoch         int64
+	catalogEpoch      int64
+	userID            string
+	authSessionID     string
+	deviceID          string
+	userPolicy        []byte
+	durationTicks     int64
+	sessionExpiresAt  time.Time
+	playExpiresAtNano atomic.Int64
+	lastFlushedPos    atomic.Int64
+	lastTouchedNano   atomic.Int64
 }
 
 type timeUpdateHotCache struct {
@@ -1115,76 +1117,108 @@ func (s *Store) ReportTokenTimeUpdateFastPath(ctx context.Context, tokenDigest [
 	notifID := notificationjournal.NewID()
 	if entry, ok := s.timeUpdateHot.get(hotKey); ok {
 		if entry.sessionExpiresAt.IsZero() || time.Now().Add(time.Second).Before(entry.sessionExpiresAt) {
-			hitSQL := tokenTimeUpdateEpochHitNoPatchSQL
-			hitArgs := make([]any, 0, 12)
-			hitArgs = append(hitArgs, report.PlaySessionID, report.ItemID, sourceID, report.PositionTicks, notifID,
-				entry.authEpoch, entry.userID, entry.authSessionID, entry.deviceID, entry.durationTicks, entry.catalogEpoch)
-			if hasPatch {
-				hitSQL = tokenTimeUpdateEpochHitPatchSQL
-				hitArgs = append(hitArgs, playerStatePatch)
-			}
-			var session PlaySession
-			var rawPlayerState []byte
-			var userID, applicationClientID *string
-			var coalesced, notifRecorded bool
-			var commitMode string
-			var data UserData
-			hitErr := poolQueryRowCached(ctx, s.pool, hitSQL, hitArgs...).Scan(
-				&session.ID, &userID, &session.AuthSessionID, &session.DeviceID,
-				&session.ItemID, &session.MediaSourceID, &session.State,
-				&session.PositionTicks, &session.DurationTicks, &session.CreatedAt,
-				&session.UpdatedAt, &session.ExpiresAt, &session.StartedAt, &session.StoppedAt,
-				&rawPlayerState, &session.counted, &session.live, &applicationClientID,
-				&session.clientCorrelated, &session.IsDynamic, &session.PlaybackRevision,
-				&coalesced,
-				&data.ItemID, &data.PlaybackPositionTicks, &data.PlayCount, &data.IsFavorite,
-				&data.Played, &data.LastPlayedDate, &data.Rating, &data.Likes, &data.HideFromResume,
-				&notifRecorded, &commitMode,
-			)
-			if hitErr == nil {
-				if session.PlaybackRevision < 0 {
-					return PlaySession{}, UserData{}, nil, false, fmt.Errorf("%w: playback revision is invalid", ErrUnavailable)
-				}
-				session.ApplicationKey = userID == nil
-				if userID != nil {
-					session.UserID = *userID
-				}
-				if session.ApplicationKey != (applicationClientID != nil) {
-					return PlaySession{}, UserData{}, nil, false, fmt.Errorf("%w: playback credential and client scopes are inconsistent", ErrUnavailable)
-				}
-				if applicationClientID != nil {
-					session.ApplicationClientID = *applicationClientID
-				}
-				session.PlayerState, err = decodePlayerState(rawPlayerState)
-				if err != nil {
-					return PlaySession{}, UserData{}, nil, false, err
-				}
-				if data.LastPlayedDate != nil {
-					utc := data.LastPlayedDate.UTC()
-					data.LastPlayedDate = &utc
-				}
-				touchDue := false
+			if !hasPatch {
 				nowNano := time.Now().UnixNano()
-				prev := entry.lastTouchedNano.Load()
-				if prev == 0 || nowNano-prev >= int64(15*time.Second) {
-					if entry.lastTouchedNano.CompareAndSwap(prev, nowNano) {
-						touchDue = true
-					}
+				playExpNano := entry.playExpiresAtNano.Load()
+				omitExpiry := playExpNano > 0 && time.Duration(playExpNano-nowNano) > timeUpdateExpiryFloorGuard+time.Minute
+				reqItem := &timeUpdateBatchItem{
+					ctx:           ctx,
+					playSessionID: report.PlaySessionID,
+					itemID:        report.ItemID,
+					sourceID:      sourceID,
+					positionTicks: report.PositionTicks,
+					notifID:       notifID,
+					entry:         entry,
+					omitExpiry:    omitExpiry,
 				}
-				session.CoalescedUserData = coalesced
-				session.SessionTouchDue = touchDue
-				return session, data, entry.userPolicy, true, nil
-			}
-			if !errors.Is(hitErr, pgx.ErrNoRows) {
-				var pgErr *pgconn.PgError
-				if errors.As(hitErr, &pgErr) && pgErr.Code == "P0001" &&
-					(pgErr.Message == "notification_source_capacity" || pgErr.Message == "notification_source_scope_required") {
+				var session PlaySession
+				var data UserData
+				var hitErr error
+				if predictTimeUpdateFlush(entry.lastFlushedPos.Load(), entry.durationTicks, report.PositionTicks) {
+					session, data, hitErr = s.timeUpdateFlushed.submit(ctx, s.pool, reqItem, timeUpdateFlushedLinger)
+				} else {
+					session, data, hitErr = s.timeUpdateCoalesced.submit(ctx, s.pool, reqItem, timeUpdateCoalescedLinger)
+				}
+				if hitErr == nil {
+					if !session.ExpiresAt.IsZero() {
+						entry.playExpiresAtNano.Store(session.ExpiresAt.UnixNano())
+					}
+					entry.lastFlushedPos.Store(data.PlaybackPositionTicks)
+					touchDue := false
+					prev := entry.lastTouchedNano.Load()
+					if prev == 0 || nowNano-prev >= int64(15*time.Second) {
+						if entry.lastTouchedNano.CompareAndSwap(prev, nowNano) {
+							touchDue = true
+						}
+					}
+					session.SessionTouchDue = touchDue
+					return session, data, entry.userPolicy, true, nil
+				}
+				if errors.Is(hitErr, notificationjournal.ErrCapacity) {
 					return PlaySession{}, UserData{}, nil, true, notificationjournal.ErrCapacity
 				}
-				return PlaySession{}, UserData{}, nil, false, fmt.Errorf("persist playback report: %w", hitErr)
+				if !errors.Is(hitErr, pgx.ErrNoRows) {
+					if ctx.Err() != nil {
+						return PlaySession{}, UserData{}, nil, false, ctx.Err()
+					}
+					return PlaySession{}, UserData{}, nil, false, fmt.Errorf("persist playback report: %w", hitErr)
+				}
+				s.timeUpdateHot.delete(hotKey)
+			} else {
+				hitSQL := tokenTimeUpdateEpochHitPatchSQL
+				hitArgs := []any{
+					report.PlaySessionID, report.ItemID, sourceID, report.PositionTicks, notifID,
+					entry.authEpoch, entry.userID, entry.authSessionID, entry.deviceID, entry.durationTicks, entry.catalogEpoch,
+					playerStatePatch,
+				}
+				var session PlaySession
+				var rawPlayerState []byte
+				var userID, applicationClientID *string
+				var coalesced, notifRecorded bool
+				var commitMode string
+				var data UserData
+				hitErr := poolQueryRowCached(ctx, s.pool, hitSQL, hitArgs...).Scan(
+					&session.ID, &userID, &session.AuthSessionID, &session.DeviceID,
+					&session.ItemID, &session.MediaSourceID, &session.State,
+					&session.PositionTicks, &session.DurationTicks, &session.CreatedAt,
+					&session.UpdatedAt, &session.ExpiresAt, &session.StartedAt, &session.StoppedAt,
+					&rawPlayerState, &session.counted, &session.live, &applicationClientID,
+					&session.clientCorrelated, &session.IsDynamic, &session.PlaybackRevision,
+					&coalesced,
+					&data.ItemID, &data.PlaybackPositionTicks, &data.PlayCount, &data.IsFavorite,
+					&data.Played, &data.LastPlayedDate, &data.Rating, &data.Likes, &data.HideFromResume,
+					&notifRecorded, &commitMode,
+				)
+				if hitErr == nil {
+					session, data, err = finalizeTimeUpdateEpochHitRow(session, data, rawPlayerState, userID, applicationClientID, coalesced)
+					if err != nil {
+						return PlaySession{}, UserData{}, nil, false, err
+					}
+					if !session.ExpiresAt.IsZero() {
+						entry.playExpiresAtNano.Store(session.ExpiresAt.UnixNano())
+					}
+					touchDue := false
+					nowNano := time.Now().UnixNano()
+					prev := entry.lastTouchedNano.Load()
+					if prev == 0 || nowNano-prev >= int64(15*time.Second) {
+						if entry.lastTouchedNano.CompareAndSwap(prev, nowNano) {
+							touchDue = true
+						}
+					}
+					session.SessionTouchDue = touchDue
+					return session, data, entry.userPolicy, true, nil
+				}
+				if !errors.Is(hitErr, pgx.ErrNoRows) {
+					var pgErr *pgconn.PgError
+					if errors.As(hitErr, &pgErr) && pgErr.Code == "P0001" &&
+						(pgErr.Message == "notification_source_capacity" || pgErr.Message == "notification_source_scope_required") {
+						return PlaySession{}, UserData{}, nil, true, notificationjournal.ErrCapacity
+					}
+					return PlaySession{}, UserData{}, nil, false, fmt.Errorf("persist playback report: %w", hitErr)
+				}
+				// Epoch changed or session state no longer matches; evict and run full query.
+				s.timeUpdateHot.delete(hotKey)
 			}
-			// Epoch changed or session state no longer matches; evict and run full query.
-			s.timeUpdateHot.delete(hotKey)
 		} else {
 			s.timeUpdateHot.delete(hotKey)
 		}
@@ -1266,6 +1300,10 @@ func (s *Store) ReportTokenTimeUpdateFastPath(ctx context.Context, tokenDigest [
 		if authExpiresAt != nil {
 			entry.sessionExpiresAt = *authExpiresAt
 		}
+		if !session.ExpiresAt.IsZero() {
+			entry.playExpiresAtNano.Store(session.ExpiresAt.UnixNano())
+		}
+		entry.lastFlushedPos.Store(data.PlaybackPositionTicks)
 		if touchDue {
 			entry.lastTouchedNano.Store(time.Now().UnixNano())
 		} else if authLastSeenAt != nil {
