@@ -19,7 +19,12 @@ type Prober struct {
 	SkipAudioTiming bool
 	// AnalyzeVideoSeek enables optional, bounded seek indexing during scanning.
 	AnalyzeVideoSeek bool
-	Timeout          time.Duration
+	// NativeContainerProbe enables a pure-Go header fast path for self-contained
+	// SDR MP4/MOV and Matroska/WebM video files, falling back transparently to
+	// ffprobe for unsupported containers, HDR/Dolby Vision, audio-only, or
+	// ambiguous streams.
+	NativeContainerProbe bool
+	Timeout              time.Duration
 }
 
 type Info struct {

@@ -180,6 +180,7 @@ func New(ctx context.Context, cfg config.Config, db *pgxpool.Pool, users *identi
 	}
 	if cfg.FastLibraryIngest {
 		basicProbe.SkipAudioTiming = true
+		basicProbe.NativeContainerProbe = true
 		if cfg.FFmpegPath != "" && !cfg.Transcoding.ExplicitlyDisabled {
 			catalogOptions = append(catalogOptions, library.WithDeferredVideoSeek())
 			if cfg.Transcoding.Enabled {
