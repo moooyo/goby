@@ -295,27 +295,22 @@ func nextUpCandidateSQL() string {
 // PostgreSQL's statement cache to lock onto a generic plan instead of
 // re-planning polymorphic ($2::boolean OR ...) predicates on every bind.
 func nextUpGlobalAllFoldersSQL(access libraryAccess, hasCustomDisplayOrder bool) string {
-	displayOrderSelect := ""
-	displayOrderJoin := ""
-	displayRankExpr := "NULL::integer"
-	if hasCustomDisplayOrder {
-		displayOrderSelect = `,
+	if !hasCustomDisplayOrder {
+		return nextUpGlobalStandardOrderSQL(access)
+	}
+	displayOrderSelect := `,
 			display_order.display_order,
 			display_order.provider_series_id AS order_provider_series_id,
 			` + seriesDisplayOrderProviderSQL("s") + ` AS series_provider_id`
-		displayOrderJoin = `
+	displayOrderJoin := `
 		LEFT JOIN series_display_orders display_order ON display_order.series_id = s.id`
-		displayRankExpr = seriesDisplayOrderRankSQL("s.display_order", "display_entry.ordinal")
-	}
-	displayEntryJoin := ""
-	if hasCustomDisplayOrder {
-		displayEntryJoin = `
+	displayRankExpr := seriesDisplayOrderRankSQL("s.display_order", "display_entry.ordinal")
+	displayEntryJoin := `
 		LEFT JOIN series_display_order_entries display_entry ON display_entry.series_id = tree.series_id
 			AND s.display_order IN ('Dvd','Absolute')
 			AND s.order_provider_series_id = s.series_provider_id
 			AND display_entry.season_number = COALESCE(tree.parent_index_number, tree.season_number)
 			AND display_entry.episode_number = tree.episode_number`
-	}
 	return `WITH RECURSIVE history_episodes AS MATERIALIZED (
 		SELECT ep.id, ep.parent_id, ep.library_id,
 			d.played, d.playback_position_ticks, d.play_count, d.last_played_at, d.updated_at
@@ -407,5 +402,209 @@ func nextUpGlobalAllFoldersSQL(access libraryAccess, hasCustomDisplayOrder bool)
 		WHERE NOT episode.played AND activity.has_history AND (
 			(activity.last_played_order IS NOT NULL AND episode.episode_order > activity.last_played_order)
 			OR (activity.last_played_order IS NULL AND episode.episode_order >= COALESCE(activity.partial_start_order, 1)))
+	) `
+}
+
+// nextUpCursorCompareSQL builds a strict (strict=true, ">") or non-strict (">=")
+// tuple comparison matching seriesDisplayOrderSequenceSQL(..., "ASC"):
+// (season ASC NULLS LAST, episode ASC NULLS LAST, lower(sort_name) ASC NULLS LAST, id ASC).
+func nextUpCursorCompareSQL(sCol, eCol, kCol, idCol, csCol, ceCol, ckCol, cidCol string, strict bool) string {
+	idOp := ">="
+	if strict {
+		idOp = ">"
+	}
+	return fmt.Sprintf(`(
+		(%[1]s IS NULL AND %[5]s IS NOT NULL)
+		OR (%[1]s IS NOT NULL AND %[5]s IS NOT NULL AND %[1]s > %[5]s)
+		OR (%[1]s IS NOT DISTINCT FROM %[5]s AND (
+			(%[2]s IS NULL AND %[6]s IS NOT NULL)
+			OR (%[2]s IS NOT NULL AND %[6]s IS NOT NULL AND %[2]s > %[6]s)
+			OR (%[2]s IS NOT DISTINCT FROM %[6]s AND (
+				(%[3]s IS NULL AND %[7]s IS NOT NULL)
+				OR (%[3]s IS NOT NULL AND %[7]s IS NOT NULL AND %[3]s > %[7]s)
+				OR (%[3]s IS NOT DISTINCT FROM %[7]s AND %[4]s %[9]s %[8]s)
+			))
+		))
+	)`, sCol, eCol, kCol, idCol, csCol, ceCol, ckCol, cidCol, idOp)
+}
+
+// nextUpGlobalStandardOrderSQL executes global all-folder NextUp when no custom
+// DVD/Absolute display order exists. It computes each active series' last-played
+// and partial-playback cursors directly on the small history_episodes set,
+// unrolls the standard 2-hop Series -> Season -> Episode tree without UNION
+// deduplication, filters out already-passed episodes at scan time, and picks the
+// single next episode per series via DISTINCT ON instead of two full WindowAgg
+// sorts and array_agg over all episodes of every active series.
+func nextUpGlobalStandardOrderSQL(access libraryAccess) string {
+	epSeasonExpr := `COALESCE(c2.parent_index_number, CASE WHEN c2.type = 'Season' THEN c2.index_number ELSE l1.season_number END)`
+	l1SeasonExpr := `c1.parent_index_number`
+	deepSeasonExpr := `COALESCE(dt.parent_index_number, dt.season_number)`
+	afterCursor := func(seasonExpr, epNumExpr, sortExpr, idExpr string) string {
+		gtLP := nextUpCursorCompareSQL(seasonExpr, epNumExpr, sortExpr, idExpr,
+			"sc.lp_season", "sc.lp_episode", "sc.lp_sort_key", "sc.lp_id", true)
+		gePC := nextUpCursorCompareSQL(seasonExpr, epNumExpr, sortExpr, idExpr,
+			"sc.pc_season", "sc.pc_episode", "sc.pc_sort_key", "sc.pc_id", false)
+		return fmt.Sprintf(`(
+			(sc.has_lp AND %s)
+			OR (NOT sc.has_lp AND (NOT sc.has_pc OR %s))
+		)`, gtLP, gePC)
+	}
+	return `WITH RECURSIVE history_episodes AS MATERIALIZED (
+		SELECT ep.id, ep.parent_id, ep.library_id,
+			ep.index_number AS episode_number, ep.parent_index_number, ep.sort_name,
+			d.played, d.playback_position_ticks,
+			COALESCE(d.last_played_at, d.updated_at) AS activity_at
+		FROM user_item_data d
+		JOIN items ep ON ep.id = d.item_id
+		WHERE d.user_id = $1::text
+			AND (d.played OR d.play_count > 0 OR d.playback_position_ticks > 0 OR d.last_played_at IS NOT NULL)
+			AND ep.type = 'Episode' AND NOT ep.is_folder
+			AND ` + access.ordinarySQL("ep") + `
+	), hop1 AS MATERIALIZED (
+		SELECT ep.id AS ep_id, ep.episode_number, ep.parent_index_number, ep.sort_name,
+			ep.played, ep.playback_position_ticks, ep.activity_at,
+			p1.id AS p1_id, p1.parent_id AS p1_parent_id, p1.library_id,
+			p1.type AS p1_type, p1.sort_name AS p1_sort_name,
+			CASE WHEN p1.type = 'Season' THEN p1.index_number ELSE NULL::integer END AS seen_season
+		FROM history_episodes ep
+		JOIN items p1 ON p1.id = ep.parent_id AND p1.library_id = ep.library_id
+		WHERE ep.parent_id IS NOT NULL AND ep.parent_id <> ep.id
+			AND p1.is_folder AND ` + access.ordinarySQL("p1") + `
+	), hop2 AS MATERIALIZED (
+		SELECT h.ep_id, h.episode_number, h.parent_index_number, h.sort_name,
+			h.played, h.playback_position_ticks, h.activity_at, h.p1_id,
+			p2.id AS p2_id, p2.parent_id AS p2_parent_id, p2.library_id,
+			p2.type AS p2_type, p2.sort_name AS p2_sort_name,
+			COALESCE(h.seen_season, CASE WHEN p2.type = 'Season' THEN p2.index_number ELSE NULL::integer END) AS seen_season
+		FROM hop1 h
+		JOIN items p2 ON p2.id = h.p1_parent_id AND p2.library_id = h.library_id
+		WHERE h.p1_type <> 'Series' AND h.p1_parent_id IS NOT NULL
+			AND h.p1_parent_id <> h.ep_id AND h.p1_parent_id <> h.p1_id
+			AND p2.is_folder AND ` + access.ordinarySQL("p2") + `
+	), deep_walk AS (
+		SELECT h.ep_id, h.p2_parent_id AS id, h.library_id, h.seen_season,
+			ARRAY[h.ep_id, h.p1_id, h.p2_id, h.p2_parent_id] AS visited
+		FROM hop2 h
+		WHERE h.p2_type <> 'Series' AND h.p2_parent_id IS NOT NULL
+			AND NOT h.p2_parent_id = ANY(ARRAY[h.ep_id, h.p1_id, h.p2_id])
+		UNION
+		SELECT walk.ep_id, parent.parent_id, parent.library_id,
+			COALESCE(walk.seen_season, CASE WHEN parent.type = 'Season' THEN parent.index_number ELSE NULL::integer END),
+			walk.visited || parent.parent_id
+		FROM deep_walk walk
+		JOIN items parent ON parent.id = walk.id AND parent.library_id = walk.library_id
+		WHERE parent.type <> 'Series' AND parent.is_folder AND parent.parent_id IS NOT NULL
+			AND NOT parent.parent_id = ANY(walk.visited) AND ` + access.ordinarySQL("parent") + `
+	), history_with_series AS MATERIALIZED (
+		SELECT h.ep_id, h.p1_id AS series_id, h.library_id, h.p1_sort_name AS series_sort_name,
+			h.parent_index_number AS season_number, h.episode_number, h.sort_name,
+			h.played, h.playback_position_ticks, h.activity_at
+		FROM hop1 h
+		WHERE h.p1_type = 'Series'
+		UNION ALL
+		SELECT h.ep_id, h.p2_id AS series_id, h.library_id, h.p2_sort_name AS series_sort_name,
+			COALESCE(h.parent_index_number, h.seen_season) AS season_number, h.episode_number, h.sort_name,
+			h.played, h.playback_position_ticks, h.activity_at
+		FROM hop2 h
+		WHERE h.p2_type = 'Series'
+		UNION ALL
+		SELECT w.ep_id, s.id AS series_id, s.library_id, s.sort_name AS series_sort_name,
+			COALESCE(ep.parent_index_number, w.seen_season) AS season_number, ep.episode_number, ep.sort_name,
+			ep.played, ep.playback_position_ticks, ep.activity_at
+		FROM deep_walk w
+		JOIN items s ON s.id = w.id AND s.library_id = w.library_id
+		JOIN history_episodes ep ON ep.id = w.ep_id
+		WHERE s.type = 'Series' AND s.is_folder AND ` + access.ordinarySQL("s") + `
+	), series_summary AS MATERIALIZED (
+		SELECT series_id, library_id, series_sort_name, max(activity_at) AS last_activity
+		FROM history_with_series
+		GROUP BY series_id, library_id, series_sort_name
+	), last_played_cursor AS (
+		SELECT DISTINCT ON (series_id)
+			series_id, season_number, episode_number, lower(sort_name) AS sort_key, ep_id
+		FROM history_with_series
+		WHERE played
+		ORDER BY series_id,
+			season_number DESC NULLS FIRST, episode_number DESC NULLS FIRST,
+			lower(sort_name) DESC NULLS FIRST, ep_id DESC
+	), partial_cursor AS (
+		SELECT DISTINCT ON (series_id)
+			series_id, season_number, episode_number, lower(sort_name) AS sort_key, ep_id
+		FROM history_with_series
+		WHERE NOT played AND playback_position_ticks > 0
+		ORDER BY series_id, activity_at DESC NULLS LAST,
+			season_number ASC NULLS LAST, episode_number ASC NULLS LAST,
+			lower(sort_name) ASC NULLS LAST, ep_id ASC
+	), series_cursors AS MATERIALIZED (
+		SELECT s.series_id, s.library_id, s.series_sort_name, s.last_activity,
+			(lp.series_id IS NOT NULL) AS has_lp,
+			lp.season_number AS lp_season, lp.episode_number AS lp_episode,
+			lp.sort_key AS lp_sort_key, lp.ep_id AS lp_id,
+			(pc.series_id IS NOT NULL) AS has_pc,
+			pc.season_number AS pc_season, pc.episode_number AS pc_episode,
+			pc.sort_key AS pc_sort_key, pc.ep_id AS pc_id
+		FROM series_summary s
+		LEFT JOIN last_played_cursor lp ON lp.series_id = s.series_id
+		LEFT JOIN partial_cursor pc ON pc.series_id = s.series_id
+	), level1 AS MATERIALIZED (
+		SELECT sc.series_id, sc.library_id, c1.id AS item_id,
+			CASE WHEN c1.type = 'Season' THEN c1.index_number ELSE NULL::integer END AS season_number,
+			c1.type AS item_type, c1.is_folder,
+			c1.index_number AS episode_number, c1.parent_index_number, c1.sort_name
+		FROM series_cursors sc
+		JOIN items c1 ON c1.parent_id = sc.series_id AND c1.library_id = sc.library_id
+		WHERE c1.id <> sc.series_id AND c1.type <> 'Series'
+			AND (c1.is_folder OR (c1.type = 'Episode' AND ` + afterCursor(l1SeasonExpr, "c1.index_number", "lower(c1.sort_name)", "c1.id") + `))
+			AND ` + access.ordinarySQL("c1") + `
+	), level2 AS MATERIALIZED (
+		SELECT l1.series_id, l1.library_id, c2.id AS item_id,
+			CASE WHEN c2.type = 'Season' THEN c2.index_number ELSE l1.season_number END AS season_number,
+			c2.type AS item_type, c2.is_folder,
+			c2.index_number AS episode_number, c2.parent_index_number, c2.sort_name
+		FROM level1 l1
+		JOIN series_cursors sc ON sc.series_id = l1.series_id
+		JOIN items c2 ON c2.parent_id = l1.item_id AND c2.library_id = l1.library_id
+		WHERE l1.is_folder AND c2.id <> l1.series_id AND c2.id <> l1.item_id AND c2.type <> 'Series'
+			AND (c2.is_folder OR (c2.type = 'Episode' AND ` + afterCursor(epSeasonExpr, "c2.index_number", "lower(c2.sort_name)", "c2.id") + `))
+			AND ` + access.ordinarySQL("c2") + `
+	), deep_tree AS (
+		SELECT l2.series_id, l2.item_id, l2.library_id, l2.season_number,
+			l2.item_type, l2.is_folder, l2.episode_number, l2.parent_index_number, l2.sort_name
+		FROM level2 l2
+		WHERE l2.is_folder
+		UNION
+		SELECT parent.series_id, child.id, child.library_id,
+			CASE WHEN child.type = 'Season' THEN child.index_number ELSE parent.season_number END,
+			child.type, child.is_folder, child.index_number, child.parent_index_number, child.sort_name
+		FROM deep_tree parent
+		JOIN items child ON child.parent_id = parent.item_id AND child.library_id = parent.library_id
+		WHERE parent.is_folder AND child.id <> parent.series_id AND child.type <> 'Series'
+			AND ` + access.ordinarySQL("child") + `
+	), eligible_episodes AS (
+		SELECT l1.series_id, l1.item_id AS id,
+			l1.parent_index_number AS season_number, l1.episode_number, l1.sort_name
+		FROM level1 l1
+		WHERE NOT l1.is_folder AND l1.item_type = 'Episode'
+		UNION ALL
+		SELECT l2.series_id, l2.item_id AS id,
+			COALESCE(l2.parent_index_number, l2.season_number) AS season_number, l2.episode_number, l2.sort_name
+		FROM level2 l2
+		WHERE NOT l2.is_folder AND l2.item_type = 'Episode'
+		UNION ALL
+		SELECT dt.series_id, dt.item_id AS id,
+			` + deepSeasonExpr + ` AS season_number, dt.episode_number, dt.sort_name
+		FROM deep_tree dt
+		JOIN series_cursors sc ON sc.series_id = dt.series_id
+		WHERE NOT dt.is_folder AND dt.item_type = 'Episode'
+			AND ` + afterCursor(deepSeasonExpr, "dt.episode_number", "lower(dt.sort_name)", "dt.item_id") + `
+	), next_up AS (
+		SELECT DISTINCT ON (e.series_id)
+			e.id, sc.last_activity, sc.series_sort_name, e.series_id,
+			1::bigint AS episode_order, 1::bigint AS candidate_rank
+		FROM eligible_episodes e
+		JOIN series_cursors sc ON sc.series_id = e.series_id
+		ORDER BY e.series_id,
+			e.season_number ASC NULLS LAST, e.episode_number ASC NULLS LAST,
+			lower(e.sort_name) ASC NULLS LAST, e.id ASC
 	) `
 }

@@ -70,6 +70,20 @@ memory (`memory.stat` `anon`) accounting. No network storage mounts are touched.
 | `197` | `128.4` | `0.65` | Bulk `UNNEST` `INSERT INTO local_metadata_ingest` |
 | `162` | `117.8` | `0.73` | `local_metadata_ingest` `LATERAL` page scan (`phase.pageSQL()`) |
 
+### Cold-Scan Trigger Optimization Evaluation (PostgreSQL 17 A/B Micro-Benchmark, `2026-12-07`)
+
+Controlled A/B on freshly migrated v95 schema inserting `12,950` items (`2,950` folders + `10,000` movies with media JSONB; `80%` ASCII + `20%` Unicode/CJK titles) in `64`-row bulk batches (`203` statements) plus a `1,000`-row single-row regression check:
+
+| Variant | `64`-row Bulk (`12,950` items) Wall / PG CPU | Bulk CPU Delta | `1`-row Single (`1,000` items) PG CPU |
+| --- | ---: | ---: | ---: |
+| **A**: Current v95 row-level `AFTER INSERT` triggers (`items_initialize_metadata_state`, `items_assign_theme_owner_id`) + full Unicode `goby_sort_fold` | `4,253.6 ms` / `4,194.6 ms` | baseline | `614.2 ms` |
+| **B**: Statement-level `AFTER INSERT ... REFERENCING NEW TABLE AS new_items` triggers + ASCII fast path in `goby_sort_fold` | **`1,345.9 ms` / `1,364.5 ms`** | **`-2,830.1 ms` (-67.5%, 3.07×)** | **`567.8 ms`** (-7.6%) |
+| **B2**: Variant B + inlined JSONB builders inside trigger body | `1,786.1 ms` / `1,591.8 ms` | `-2,602.9 ms` (-62.1%) | `361.1 ms` (-41.2%) |
+| **C**: Variant B2 with `BEFORE INSERT` `items_media_operation_source_revision` disabled (measurement only) | `1,151.8 ms` / `1,168.7 ms` | `BEFORE` trigger share: `423.1 ms` | — |
+
+- `ON CONFLICT DO UPDATE` upserts and Unicode/ASCII `goby_sort_fold` parity verified on PostgreSQL 17.
+- Applying Variant B requires a schema migration (`0096`) and regenerating the single compiled `internal/backuppg/catalogs/schema-96-postgresql-17.json` recovery catalog (not yet applied; recorded for follow-up sign-off).
+
 ---
 
 ## 2. 50,000-Item × 2,000-User High-Concurrency Playback Startup
@@ -149,6 +163,23 @@ Equal random mix across `GET /emby/Users/{UserId}/Views`, `Items/Resume?Limit=12
 | `BrowseMovies` p50 / p95 (page SQL) | `343.0 ms` / `447.8 ms` (`20.60 ms`) | **`129.8 ms` / `177.8 ms`** (**`0.98 ms`**) | **-62.2% (-95.2% SQL)** |
 | `items` Seq Scans (rows read) | `2,324` (`115,344,174`) | **`0`** (`0`) | **-100%** |
 
+#### Pass 2: `Latest`, `NextUp`, and `folderUserDataCountsSQL` PG CPU Reduction (`2026-12-07`, Back-to-Back A/B on Same Seeded 50k × 2k DB)
+
+Back-to-back `100` workers × `15s` comparison between `main` (`5c779bdb`) and `perf/latest-nextup-and-trigger-eval` on the exact same `50,002`-item × `2,000`-user seeded PostgreSQL 17 instance (`10`-user full response parity verified bit-for-bit identical across `Latest`, `NextUp`, `Resume`, and `Views`):
+
+| Metric | Pass 1 (`5c779bdb`) | Pass 2 (`perf/latest-nextup-and-trigger-eval`) | Delta vs Pass 1 |
+| --- | ---: | ---: | ---: |
+| Throughput (`0` errors) | `735.3 rps` (`11,110` req) | **`1,237.7 rps`** (`18,631` req) | **+68.3% (1.68×)** |
+| Total CPU (Goby + PG) | `9.0754 cores` | **`8.4683 cores`** | -6.7% |
+| PostgreSQL CPU | `8.0857 cores` | **`6.9686 cores`** | -13.8% |
+| **PG CPU per request** | `11.00 ms/req` | **`5.63 ms/req`** | **-48.8% (1.95×)** |
+| `Latest` p50 / p95 (SQL mean) | `166.4 ms` / `201.8 ms` (`32.22 ms`) | **`87.9 ms` / `117.4 ms`** (**`12.25 ms`**) | **-47.2% (-62.0% SQL)** |
+| `folderUserDataCountsSQL` SQL mean | `12.81 ms` | **`3.24 ms`** | **-74.7% (3.95×)** |
+| `NextUp` p50 / p95 (SQL mean) | `141.2 ms` / `171.9 ms` (`21.34 ms`) | **`80.7 ms` / `105.6 ms`** (**`7.17 ms`**) | **-42.8% (-66.4% SQL)** |
+| `Views` p50 / p95 | `119.2 ms` / `144.3 ms` | **`73.5 ms` / `96.5 ms`** | **-38.3% / -33.1%** |
+| `Resume` p50 / p95 | `117.1 ms` / `142.4 ms` | **`71.6 ms` / `96.4 ms`** | **-38.9% / -32.3%** |
+| `BrowseMovies` p50 / p95 | `126.3 ms` / `153.3 ms` | **`78.8 ms` / `103.5 ms`** | **-37.6% / -32.5%** |
+
 ### 3B. Search Concurrency (`100` workers × `15s`, `2026-12-07`)
 
 Equal random mix across `GET /emby/Users/{UserId}/Items?SearchTerm=...&Recursive=true&Limit=24`, `Items?SearchTerm=...&IncludeItemTypes=Movie,Series&Recursive=true&Limit=24`, and `GET /emby/Search/Hints?SearchTerm=...&Limit=24` across 16 varied terms (3–9 chars, common words & IDs).
@@ -166,8 +197,9 @@ Equal random mix across `GET /emby/Users/{UserId}/Items?SearchTerm=...&Recursive
 
 ### Key Home & Search Optimizations
 
-- **`Items/Latest` bounded-prefix grouped fast path** (`internal/library/latest.go`): probe top-`K` ungrouped items (`Movie`/`Video`/`MusicVideo`) and watermark-bounded `LATERAL` `Episode`/`Audio` prefixes via `items_type_created_idx`, prove exact top-`K` completeness against `safe_cutoff`, and compute `child_count` only for the winning `<= Limit` containers (transparently falling back to full `latestGroupedSQL` if incomplete).
-- **Folder unplayed counts** (`internal/library/userdata_query.go`): carry `is_folder` and `type` in `folder_descendants`, stop recursive descent on leaf rows (`WHERE parent.is_folder`), and aggregate directly without re-joining `items leaf`.
+- **`Items/Latest` bounded-prefix grouped fast path & `source_played` InitPlan** (`internal/library/latest.go`): probe top-`K` ungrouped items (`Movie`/`Video`/`MusicVideo`) and watermark-bounded `LATERAL` `Episode`/`Audio` prefixes via `items_type_created_idx`, unroll 2-hop parent/descendant walks (`p_hop1`/`p_hop2`, `win_h1`/`win_h2`) without recursive `ARRAY` allocations or `items` re-joins, and materialize `IsPlayed=false` played item IDs once into a `source_played` array InitPlan so every prefix scan and container leaf check uses an O(1) hashed `ScalarArrayOpExpr` instead of nested-loop anti-joins or thousands of `user_item_data_pkey` probes (`292.13 ms` → `32.22 ms` → `12.25 ms`).
+- **Folder unplayed counts** (`internal/library/userdata_query.go`): unroll 2-hop physical folder traversal (`hop1`/`hop2` + recursive `folder_descendants` fallback only for depth > 2) and materialize `user_played` once so descendant counting performs in-memory hash probes instead of per-leaf `user_item_data_pkey` lookups (`12.81 ms` → `3.24 ms`).
+- **`Shows/NextUp` standard-order cursor fast path** (`internal/library/nextup.go`): when no custom DVD/Absolute display order exists (`nextUpGlobalStandardOrderSQL`), compute `last_played_cursor` and `partial_cursor` directly on the small `history_episodes` set, unroll 2-hop `Series -> Season -> Episode` traversal without `UNION` deduplication, prune already-passed episodes during scan via tuple cursor comparison, and select the single next episode per series via `DISTINCT ON` instead of two `WindowAgg` full sorts and `array_agg` (`21.34 ms` → `7.17 ms`).
 - **Single-type & `SortName` index alignment** (`internal/library/query.go`, `internal/library/item_sort.go`): emit `i.type = $N::text` for single-element `IncludeItemTypes` and `lower(i.sort_name) COLLATE "C", i.id COLLATE "C"` for default `SortName` sorting so PostgreSQL uses `items_type_sort_idx` / `items_library_sort_idx` (`20.60 ms` → `0.98 ms`).
 - **`Items?SearchTerm` GIN trigram prefilter** (`internal/library/query.go`): wire `searchHintNGrams` (`goby_search_grams(i.name) @> $N::text[]`) into `itemQuerySQL` so `Items` search hits `items_name_grams_gin_idx` instead of full-table `Seq Scan` (`65.31 ms` → `7.05 ms`).
 

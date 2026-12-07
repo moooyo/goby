@@ -190,31 +190,54 @@ func applyFolderUserData(data map[string]UserData, id string, total, unplayed in
 	data[id] = value
 }
 
-// A UNION of stable root/item/library identifiers terminates cycles and keeps
-// overlapping requested roots independent without counting a descendant twice.
-// The subsequent primary-key joins cannot multiply leaves; count their nullable
-// IDs directly so an empty root still has zero playable descendants.
+// A 2-hop unrolled traversal (Series -> Season -> Episode, Folder -> Movie)
+// avoids recursive UNION deduplication on standard hierarchies while
+// deep_descendants handles arbitrary depth and cycles. Materializing the user's
+// played item IDs once converts per-descendant index probes into tiny in-memory
+// hash lookups.
 func folderUserDataCountsSQL(rootQuery string, userParameter int, scopes ...libraryAccess) string {
 	access := unrestrictedLibraryAccess()
 	if len(scopes) != 0 {
 		access = scopes[0]
 	}
-	return fmt.Sprintf(`WITH RECURSIVE roots AS (%s), folder_descendants AS (
-		SELECT roots.id AS root_id, roots.id AS item_id, roots.library_id, true AS is_folder, ''::text AS item_type FROM roots
+	return fmt.Sprintf(`WITH RECURSIVE roots AS (%s),
+	user_played AS MATERIALIZED (
+		SELECT item_id FROM user_item_data WHERE user_id = $%d::text AND played
+	), hop1 AS MATERIALIZED (
+		SELECT r.id AS root_id, c1.id AS item_id, c1.library_id, c1.is_folder, c1.type AS item_type
+		FROM roots r
+		JOIN items c1 ON c1.parent_id = r.id AND c1.library_id = r.library_id
+		WHERE c1.id <> r.id AND `+access.ordinarySQL("c1")+`
+	), hop2 AS MATERIALIZED (
+		SELECT h1.root_id, c2.id AS item_id, c2.library_id, c2.is_folder, c2.type AS item_type
+		FROM hop1 h1
+		JOIN items c2 ON c2.parent_id = h1.item_id AND c2.library_id = h1.library_id
+		WHERE h1.is_folder AND c2.id <> h1.root_id AND c2.id <> h1.item_id AND `+access.ordinarySQL("c2")+`
+	), folder_descendants AS (
+		SELECT h2.root_id, h2.item_id, h2.library_id, h2.is_folder, h2.item_type
+		FROM hop2 h2
+		WHERE h2.is_folder
 		UNION
 		SELECT parent.root_id, child.id, child.library_id, child.is_folder, child.type
-		FROM folder_descendants parent JOIN items child
-			ON child.parent_id = parent.item_id AND child.library_id = parent.library_id
-		WHERE parent.is_folder AND `+access.ordinarySQL("child")+`
+		FROM folder_descendants parent
+		JOIN items child ON child.parent_id = parent.item_id AND child.library_id = parent.library_id
+		WHERE parent.is_folder AND child.id <> parent.root_id AND `+access.ordinarySQL("child")+`
+	), playable_leaves AS (
+		SELECT root_id, item_id FROM hop1
+		WHERE NOT is_folder AND item_type IN (`+userDataPlayableTypesSQL+`)
+		UNION ALL
+		SELECT root_id, item_id FROM hop2
+		WHERE NOT is_folder AND item_type IN (`+userDataPlayableTypesSQL+`)
+		UNION ALL
+		SELECT root_id, item_id FROM folder_descendants
+		WHERE NOT is_folder AND item_type IN (`+userDataPlayableTypesSQL+`)
 	)
 	SELECT roots.id,
-		count(descendant.item_id) FILTER (WHERE descendant.item_id <> roots.id AND NOT descendant.is_folder AND descendant.item_type IN (`+userDataPlayableTypesSQL+`)) AS total_count,
-		count(descendant.item_id) FILTER (WHERE descendant.item_id <> roots.id AND NOT descendant.is_folder AND descendant.item_type IN (`+userDataPlayableTypesSQL+`) AND NOT COALESCE(user_data.played, false)) AS unplayed_count
+		count(leaf.item_id) AS total_count,
+		count(leaf.item_id) FILTER (WHERE up.item_id IS NULL) AS unplayed_count
 	FROM roots
-	LEFT JOIN folder_descendants descendant ON descendant.root_id = roots.id
-	LEFT JOIN user_item_data user_data ON user_data.item_id = descendant.item_id
-		AND descendant.item_id <> roots.id AND NOT descendant.is_folder AND descendant.item_type IN (`+userDataPlayableTypesSQL+`)
-		AND user_data.user_id = $%d::text
+	LEFT JOIN playable_leaves leaf ON leaf.root_id = roots.id
+	LEFT JOIN user_played up ON up.item_id = leaf.item_id
 	GROUP BY roots.id`, rootQuery, userParameter)
 }
 

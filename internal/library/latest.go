@@ -135,7 +135,22 @@ func (s *Store) QueryLatest(ctx context.Context, query Query, group bool, prefer
 	cacheLatest := cacheStmt && access.hasShareablePolicySQL() && queryHasCacheableShape(query) &&
 		(len(preferences) == 0 || len(preferences[0].ExcludedLibraryIDs) == 0)
 	if group && latestGroupedFastPathEligible(query) {
-		items, handled, err := s.tryLatestGroupedFastPath(ctx, tx, cacheLatest, prefix, filter, args, query, access)
+		fastPrefix, fastFilter, fastArgs := prefix, filter, args
+		excludePlayed := query.IsPlayed != nil && !*query.IsPlayed && query.UserID != ""
+		if excludePlayed {
+			noPlayedQuery := query
+			noPlayedQuery.IsPlayed = nil
+			fastPrefix, fastFilter, fastArgs = itemQuerySQL(noPlayedQuery, access, parentLibraryID)
+			if singleTypeConstraint != "" {
+				fastFilter += " AND i.type = " + policySQLString(singleTypeConstraint)
+			}
+			if len(preferences) == 1 && len(preferences[0].ExcludedLibraryIDs) > 0 {
+				fastArgs = append(fastArgs, preferences[0].ExcludedLibraryIDs)
+				fastFilter += fmt.Sprintf(" AND NOT i.library_id=ANY($%d::text[])", len(fastArgs))
+			}
+			fastFilter += " AND NOT i.is_folder AND i.type <> 'CollectionFolder'"
+		}
+		items, handled, err := s.tryLatestGroupedFastPath(ctx, tx, cacheLatest, fastPrefix, fastFilter, fastArgs, query, access, excludePlayed)
 		if err != nil {
 			return nil, fmt.Errorf("query latest library items: %w", err)
 		}
@@ -303,10 +318,10 @@ func latestGroupedFastPathEligible(query Query) bool {
 	return true
 }
 
-func (s *Store) tryLatestGroupedFastPath(ctx context.Context, tx pgx.Tx, cacheStmt bool, prefix, filter string, baseArgs []any, query Query, access libraryAccess) ([]LatestItem, bool, error) {
+func (s *Store) tryLatestGroupedFastPath(ctx context.Context, tx pgx.Tx, cacheStmt bool, prefix, filter string, baseArgs []any, query Query, access libraryAccess, excludePlayed bool) ([]LatestItem, bool, error) {
 	k := query.StartIndex + query.Limit
 	p := max(k*64, 512)
-	args := make([]any, 0, len(baseArgs)+4)
+	args := make([]any, 0, len(baseArgs)+5)
 	args = append(args, baseArgs...)
 	args = append(args, query.Limit, query.StartIndex, k, p)
 	limitParam, offsetParam, kParam, pParam := len(args)-3, len(args)-2, len(args)-1, len(args)
@@ -317,15 +332,29 @@ func (s *Store) tryLatestGroupedFastPath(ctx context.Context, tx pgx.Tx, cacheSt
 	} else {
 		ctePrefix = strings.TrimSpace(ctePrefix) + ", "
 	}
+	if excludePlayed {
+		// Materialize the user's played item IDs once into a single array so every
+		// index-ordered prefix scan and winning-container leaf check uses an O(1)
+		// hashed ScalarArrayOpExpr InitPlan instead of nested-loop anti-joins or
+		// thousands of per-episode user_item_data_pkey probes.
+		args = append(args, query.UserID)
+		userParam := len(args)
+		ctePrefix += fmt.Sprintf(`source_played AS MATERIALIZED (
+		SELECT COALESCE(array_agg(item_id), '{}'::text[]) AS ids
+		FROM user_item_data
+		WHERE user_id = $%d::text AND played
+	), `, userParam)
+		filter += ` AND NOT (i.id = ANY(COALESCE((SELECT ids FROM source_played), '{}'::text[])))`
+	}
 	latestLibraryFilter := `($1::boolean OR i.library_id = ANY($2::text[])) AND `
 	if access.all {
 		latestLibraryFilter = ""
 	}
 
 	// Step 1: Resolve exact top-K winning groups via bounded index-ordered prefixes
-	// on items_type_created_idx / items_library_type_created_idx. If the watermark
-	// proves >= K distinct groups strictly newer than any unseen Episode/Audio row,
-	// compute exact child_count only for the <= Limit winning containers.
+	// on items_type_created_idx / items_library_type_created_idx. Unroll the common
+	// 2-hop parent/descendant walks without recursive ARRAY allocations and evaluate
+	// child_count directly during descendant traversal (no items re-join).
 	fastSQL := ctePrefix + fmt.Sprintf(`ungrouped_raw AS MATERIALIZED (
 		SELECT id, library_id, created_at FROM (
 			(SELECT i.id, i.library_id, i.created_at FROM items i WHERE i.type = 'Movie' AND %s ORDER BY i.created_at DESC, i.id ASC LIMIT $%d)
@@ -368,27 +397,41 @@ func (s *Store) tryLatestGroupedFastPath(ctx context.Context, tx pgx.Tx, cacheSt
 			CASE WHEN (SELECT count(*) FROM ep_prefix) >= $%d THEN (SELECT min(created_at) FROM ep_prefix) ELSE '-infinity'::timestamptz END,
 			CASE WHEN (SELECT count(*) FROM audio_prefix) >= $%d THEN (SELECT min(created_at) FROM audio_prefix) ELSE '-infinity'::timestamptz END
 		) AS safe_cutoff
-	), parent_candidates AS (
+	), parent_candidates AS MATERIALIZED (
 		SELECT DISTINCT source.parent_id, source.library_id,
 			CASE WHEN source.type = 'Episode' THEN 'Series' ELSE 'MusicAlbum' END AS target_type
 		FROM grouped_source source
 		WHERE source.parent_id IS NOT NULL AND source.parent_id <> source.id
-	), ancestors AS (
-		SELECT candidate.parent_id AS start_parent_id, candidate.library_id, candidate.target_type,
-			parent.id, parent.parent_id, parent.type, ARRAY[parent.id] AS visited
-		FROM parent_candidates candidate
-		JOIN items parent ON parent.id = candidate.parent_id AND parent.library_id = candidate.library_id
+	), p_hop1 AS MATERIALIZED (
+		SELECT c.parent_id AS start_parent_id, c.library_id, c.target_type,
+			p1.id, p1.parent_id, p1.type
+		FROM parent_candidates c
+		JOIN items p1 ON p1.id = c.parent_id AND p1.library_id = c.library_id
 		WHERE %s
+	), p_hop2 AS MATERIALIZED (
+		SELECT h1.start_parent_id, h1.library_id, h1.target_type,
+			h1.id AS prev_id, p2.id, p2.parent_id, p2.type
+		FROM p_hop1 h1
+		JOIN items p2 ON p2.id = h1.parent_id AND p2.library_id = h1.library_id
+		WHERE h1.type <> h1.target_type AND p2.id <> h1.id AND %s
+	), deep_ancestors AS (
+		SELECT h2.start_parent_id, h2.library_id, h2.target_type,
+			p3.id, p3.parent_id, p3.type, ARRAY[h2.prev_id, h2.id, p3.id] AS visited
+		FROM p_hop2 h2
+		JOIN items p3 ON p3.id = h2.parent_id AND p3.library_id = h2.library_id
+		WHERE h2.type <> h2.target_type AND p3.id <> h2.prev_id AND p3.id <> h2.id AND %s
 		UNION ALL
-		SELECT ancestor.start_parent_id, ancestor.library_id, ancestor.target_type,
-			parent.id, parent.parent_id, parent.type, ancestor.visited || parent.id
-		FROM ancestors ancestor
-		JOIN items parent ON parent.id = ancestor.parent_id AND parent.library_id = ancestor.library_id
-		WHERE ancestor.type <> ancestor.target_type AND NOT parent.id = ANY(ancestor.visited) AND %s
+		SELECT a.start_parent_id, a.library_id, a.target_type,
+			p.id, p.parent_id, p.type, a.visited || p.id
+		FROM deep_ancestors a
+		JOIN items p ON p.id = a.parent_id AND p.library_id = a.library_id
+		WHERE a.type <> a.target_type AND NOT p.id = ANY(a.visited) AND %s
 	), parent_targets AS (
-		SELECT start_parent_id, library_id, target_type, id AS container_id
-		FROM ancestors
-		WHERE type = target_type
+		SELECT start_parent_id, library_id, target_type, id AS container_id FROM p_hop1 WHERE type = target_type
+		UNION ALL
+		SELECT start_parent_id, library_id, target_type, id AS container_id FROM p_hop2 WHERE type = target_type
+		UNION ALL
+		SELECT start_parent_id, library_id, target_type, id AS container_id FROM deep_ancestors WHERE type = target_type
 	), grouped_candidates AS (
 		SELECT COALESCE(target.container_id, source.id) AS group_id, source.library_id,
 			(target.container_id IS NOT NULL) AS is_container,
@@ -429,28 +472,43 @@ func (s *Store) tryLatestGroupedFastPath(ctx context.Context, tx pgx.Tx, cacheSt
 			ORDER BY a.newest_created_at DESC, a.group_id ASC
 			LIMIT $%d OFFSET $%d
 		) p
-	), win_descendants AS (
-		SELECT w.group_id AS root_id, w.library_id, w.container_type, w.group_id AS item_id,
-			true AS is_folder, w.container_type AS item_type, ARRAY[w.group_id] AS visited
+	), win_h1 AS MATERIALIZED (
+		SELECT w.group_id AS root_id, w.library_id, w.container_type,
+			i.id AS item_id, i.is_folder,
+			(NOT i.is_folder AND i.type = CASE WHEN w.container_type = 'Series' THEN 'Episode' ELSE 'Audio' END AND (%s)) AS matched
 		FROM winning_page w
-		WHERE w.is_container
+		JOIN items i ON i.parent_id = w.group_id AND i.library_id = w.library_id
+		WHERE w.is_container AND i.id <> w.group_id AND i.type <> w.container_type AND %s
+	), win_h2 AS MATERIALIZED (
+		SELECT h1.root_id, h1.library_id, h1.container_type,
+			i.id AS item_id, i.is_folder,
+			(NOT i.is_folder AND i.type = CASE WHEN h1.container_type = 'Series' THEN 'Episode' ELSE 'Audio' END AND (%s)) AS matched
+		FROM win_h1 h1
+		JOIN items i ON i.parent_id = h1.item_id AND i.library_id = h1.library_id
+		WHERE h1.is_folder AND i.id <> h1.root_id AND i.id <> h1.item_id AND i.type <> h1.container_type AND %s
+	), win_deep AS (
+		SELECT h2.root_id, h2.library_id, h2.container_type, h2.item_id,
+			h2.is_folder, false AS matched, ARRAY[h2.root_id, h2.item_id] AS visited
+		FROM win_h2 h2
+		WHERE h2.is_folder
 		UNION ALL
-		SELECT d.root_id, d.library_id, d.container_type, child.id,
-			child.is_folder, child.type, d.visited || child.id
-		FROM win_descendants d
-		JOIN items child ON child.parent_id = d.item_id AND child.library_id = d.library_id
-		WHERE d.is_folder
-			AND NOT child.id = ANY(d.visited)
-			AND child.type <> d.container_type
-			AND %s
+		SELECT d.root_id, d.library_id, d.container_type, i.id,
+			i.is_folder,
+			(NOT i.is_folder AND i.type = CASE WHEN d.container_type = 'Series' THEN 'Episode' ELSE 'Audio' END AND (%s)),
+			d.visited || i.id
+		FROM win_deep d
+		JOIN items i ON i.parent_id = d.item_id AND i.library_id = d.library_id
+		WHERE d.is_folder AND NOT i.id = ANY(d.visited) AND i.type <> d.container_type AND %s
 	), win_counts AS MATERIALIZED (
-		SELECT d.root_id AS group_id, count(*) AS child_count
-		FROM win_descendants d
-		JOIN items i ON i.id = d.item_id AND i.library_id = d.library_id
-		WHERE NOT d.is_folder
-			AND d.item_type = CASE WHEN d.container_type = 'Series' THEN 'Episode' ELSE 'Audio' END
-			AND %s
-		GROUP BY d.root_id
+		SELECT root_id AS group_id, count(*) AS child_count
+		FROM (
+			SELECT root_id FROM win_h1 WHERE matched
+			UNION ALL
+			SELECT root_id FROM win_h2 WHERE matched
+			UNION ALL
+			SELECT root_id FROM win_deep WHERE matched
+		) matched_children
+		GROUP BY root_id
 	)
 	SELECT comp.ok, page.group_id, COALESCE(wc.child_count, 1)::integer
 	FROM completeness comp
@@ -464,11 +522,12 @@ func (s *Store) tryLatestGroupedFastPath(ctx context.Context, tx pgx.Tx, cacheSt
 		filter, pParam,
 		filter, pParam,
 		pParam, pParam,
-		access.ordinarySQL("parent"), access.ordinarySQL("parent"),
+		access.ordinarySQL("p1"), access.ordinarySQL("p2"), access.ordinarySQL("p3"), access.ordinarySQL("p"),
 		latestLibraryFilter, access.ordinarySQL("i"),
 		kParam, limitParam, offsetParam,
-		access.ordinarySQL("child"),
-		filter,
+		filter, access.ordinarySQL("i"),
+		filter, access.ordinarySQL("i"),
+		filter, access.ordinarySQL("i"),
 	)
 
 	rows, err := txQueryCached(ctx, tx, cacheStmt, fastSQL, args...)
