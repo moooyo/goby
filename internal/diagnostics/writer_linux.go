@@ -91,6 +91,21 @@ func (s *Store) canQueueRecordLocked(line []byte) bool {
 	return len(s.writeQueue) < maxQueuedRecords && s.queuedBytes+len(line) <= maxQueuedBytes
 }
 
+// enqueueAsyncRecord appends a best-effort async access log record without
+// waiting on disk I/O or dropping records on brief writerMu handoffs.
+func (s *Store) enqueueAsyncRecord(line []byte) bool {
+	if s == nil || !validDiagnosticLine(line) {
+		return false
+	}
+	s.writerMu.Lock()
+	defer s.writerMu.Unlock()
+	if s.writerDone == nil || s.stoppingWrites() || !s.canQueueRecordLocked(line) {
+		return false
+	}
+	s.queueRecordLocked(context.Background(), line, nil)
+	return true
+}
+
 // tryAppendRecord adds a best-effort record to the same bounded writer, with
 // no mutex wait, acknowledgement, fallback write, or new goroutine.
 func (s *Store) tryAppendRecord(line []byte) bool {

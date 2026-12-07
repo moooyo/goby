@@ -85,7 +85,7 @@ func (h *diagnosticHandler) Handle(ctx context.Context, record slog.Record) erro
 	var storeErr error
 	if h.store != nil {
 		if ctx.Value(diagnosticAsyncAccessKey{}) != nil && record.Level == slog.LevelInfo && record.Message == "request completed" {
-			h.store.tryAppendRecord(line)
+			h.store.enqueueAsyncRecord(line)
 		} else {
 			storeErr = h.store.appendRecord(ctx, line)
 		}
