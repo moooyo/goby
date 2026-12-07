@@ -501,120 +501,14 @@ func (state *scanState) prepareBatchMediaItem(entry readyProbeWork) (*preparedBa
 	}, true, nil
 }
 
-func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (committed bool, fallback bool, resultErr error) {
-	if len(items) < 2 {
-		return false, true, errScanBatchFallback
-	}
-	tx, err := state.store.beginOwnedTx(state.task.ctx)
-	if err != nil {
-		return false, false, err
-	}
-	defer func() {
-		if !committed {
-			rbErr := rollbackSidecarTransaction(tx, resultErr)
-			fallback = rbErr == nil && errors.Is(resultErr, errScanBatchFallback)
-			resultErr = errors.Join(resultErr, rbErr)
-		}
-	}()
-	relation, err := lockScanPublicationProgress(scanProbeAuthorityTx{ctx: state.task.ctx, tx: tx}, state.task)
-	if err != nil {
-		return false, false, err
-	}
-	var publicationProgress *taskScanRelation
-	if state.task.job.TaskChildID != "" {
-		publicationProgress = &relation
-	}
-	granted, err := state.readPrimaryScanAuthority(state.task.ctx)
-	if err != nil {
-		return false, false, err
-	}
-	for _, item := range items {
-		authority := item.ready.work.input.authority
-		if authority == nil || authority.root != state.root || authority.libraryID != state.library.ID ||
-			authority.jobID != state.task.job.ID || authority.childID != state.task.job.TaskChildID {
-			return false, false, ErrTaskScanInactive
-		}
-		capture := authority.capture
-		if capture == nil || capture.closed || capture.status != RootBindingVerified || capture.capture == nil ||
-			!capture.row.same(granted) || granted.root != authority.root {
-			return false, false, ErrRootBindingConflict
-		}
-	}
-	if relation.missing || relation.job.ID != state.task.job.ID || relation.job.LibraryID != state.library.ID ||
-		relation.job.Status != "Running" || relation.job.TaskChildID != state.task.job.TaskChildID ||
-		relation.job.ForceProbe != state.task.job.ForceProbe {
-		return false, false, ErrTaskScanInactive
-	}
-	if relation.job.CancelRequested || relation.child != nil && (!activeTaskRun(relation.child.runState) || relation.child.state != "running") {
-		return false, false, context.Canceled
-	}
-	if err := state.store.checkScanOperationRootTx(state.task.ctx, tx, state.task, granted); err != nil {
-		return false, false, err
-	}
-	// Batch reserved-path and occupant checks across all items in the batch.
-	ancestorSet := make(map[string]struct{}, len(items)*2)
-	relatives := make([]string, 0, len(items))
-	for _, item := range items {
-		relatives = append(relatives, item.relative)
-		ancestorSet[item.relative] = struct{}{}
-		for parent := item.relative; strings.LastIndexByte(parent, '/') >= 0; {
-			parent = parent[:strings.LastIndexByte(parent, '/')]
-			ancestorSet[parent] = struct{}{}
-		}
-	}
-	ancestors := make([]string, 0, len(ancestorSet))
-	for a := range ancestorSet {
-		ancestors = append(ancestors, a)
-	}
-	var reserved bool
-	if err := tx.QueryRow(state.task.ctx, `SELECT EXISTS (
-		SELECT 1 FROM theme_reserved_paths WHERE root_id=$1
-		  AND ((is_directory AND relative_path=ANY($2::text[])) OR relative_path=ANY($3::text[]))
-		UNION ALL
-		SELECT 1 FROM extra_reserved_paths WHERE root_id=$1
-		  AND ((is_directory AND relative_path=ANY($2::text[])) OR relative_path=ANY($3::text[])))`,
-		state.root.id, ancestors, relatives).Scan(&reserved); err != nil {
-		return false, false, err
-	}
-	if reserved {
-		return false, false, errScanBatchFallback
-	}
-	var occupant string
-	err = tx.QueryRow(state.task.ctx, `SELECT id FROM items WHERE root_id=$1 AND relative_path=ANY($2::text[]) LIMIT 1 FOR UPDATE`,
-		state.root.id, relatives).Scan(&occupant)
-	if err == nil {
-		return false, false, errScanBatchFallback
-	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		return false, false, err
-	}
-	changes := make([]CatalogChange, 0, len(items))
-	allPipelineable := true
-	for _, item := range items {
-		if (item.itemType == "Audio" && item.hasMusicSource) || item.inlineAbsentEmbedded ||
-			item.deferred.nfoRecovery != nil ||
-			(item.deferred.nfoCheck != scanNFOUnchanged && item.deferred.nfoCheck != scanNFOPending) ||
-			item.deferred.recheckOnly ||
-			item.audioTiming || len(item.dolbyVision) != 0 {
-			allPipelineable = false
-			break
-		}
-	}
-	owned, _ := tx.(*ownedTx)
-	if owned != nil {
-		owned.deferNotificationJournal = true
-		defer func() { owned.deferNotificationJournal = false }()
-	}
-	var emptySortRemoveWords bool
-	if err := tx.QueryRow(state.task.ctx, `SELECT cardinality(sort_remove_words) = 0 FROM managed_settings WHERE id = 1`).Scan(&emptySortRemoveWords); err != nil {
-		return false, false, err
-	}
-	const insertInlineSubtitleSQL = `INSERT INTO item_subtitles
+const (
+	insertFreshInlineSubtitleSQL = `INSERT INTO item_subtitles
 		(item_id, root_id, stream_index, active, relative_path, file_identity, source_hash,
 		 file_size, modified_at, change_time_ns, codec, language, title,
 		 is_default, is_forced, is_hearing_impaired, mime_type)
 		VALUES ($1,$2,$3,true,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`
-	const insertBulkItemsSQL = `INSERT INTO items
+
+	insertFreshBulkItemsSQL = `INSERT INTO items
 		(id, library_id, root_id, parent_id, name, sort_name, type, path, relative_path,
 		 index_number, parent_index_number, media, file_identity, file_size, modified_at,
 		 overview, local_metadata, local_metadata_hash, local_metadata_path)
@@ -628,7 +522,30 @@ func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (com
 		) AS u(id, parent_id, name, sort_name, item_type, full_path, relative_path,
 		       index_number, parent_index_number, media, file_identity, file_size, modified_at,
 		       overview, local_metadata_hash, local_metadata_path)`
-	const insertBulkLocalMetadataSQL = `INSERT INTO local_metadata_ingest
+
+	syncFreshBulkSortNamesSQL = `WITH words AS MATERIALIZED (
+		SELECT sort_remove_words FROM managed_settings WHERE id = 1
+	), generated AS MATERIALIZED (
+		SELECT u.id, goby_generated_sort_name(u.name, words.sort_remove_words, false) AS sort_name
+		FROM unnest($1::text[], $2::text[]) AS u(id, name)
+		CROSS JOIN words
+	), updated_meta AS (
+		UPDATE item_metadata_state ms
+		SET automatic = jsonb_set(ms.automatic, '{SortName}', to_jsonb(generated.sort_name)),
+			automatic_sort_name_explicit = false,
+			revision = ms.revision + CASE WHEN ms.automatic->>'SortName' IS DISTINCT FROM generated.sort_name THEN 1 ELSE 0 END,
+			updated_at = CASE WHEN ms.automatic->>'SortName' IS DISTINCT FROM generated.sort_name THEN clock_timestamp() ELSE ms.updated_at END
+		FROM generated
+		WHERE ms.item_id = generated.id
+		  AND (ms.automatic->>'SortName' IS DISTINCT FROM generated.sort_name OR ms.automatic_sort_name_explicit)
+	)
+	UPDATE items i
+	SET sort_name = generated.sort_name,
+		updated_at = clock_timestamp()
+	FROM generated
+	WHERE i.id = generated.id AND i.sort_name IS DISTINCT FROM generated.sort_name`
+
+	insertFreshBulkLocalMetadataSQL = `INSERT INTO local_metadata_ingest
 		(item_id, scan_job_id, directory_identity, source_key, index_number, parent_index_number,
 		 parent_number_defined, import_nfo, import_images, enrich_online)
 		SELECT i.id, $1, u.directory_identity, ` + metadataIngestSourceKeySQL + `,
@@ -655,7 +572,8 @@ func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (com
 			nfo_retry_at = CASE WHEN ` + sameMetadataIngestSourceSQL + ` THEN local_metadata_ingest.nfo_retry_at ELSE '-infinity' END,
 			images_attempts = CASE WHEN ` + sameMetadataIngestSourceSQL + ` THEN local_metadata_ingest.images_attempts ELSE 0 END,
 			images_retry_at = CASE WHEN ` + sameMetadataIngestSourceSQL + ` THEN local_metadata_ingest.images_retry_at ELSE '-infinity' END`
-	const insertBulkVideoSeekSQL = `INSERT INTO video_seek_ingest(item_id, scan_job_id, source_revision, index_version)
+
+	insertFreshBulkVideoSeekSQL = `INSERT INTO video_seek_ingest(item_id, scan_job_id, source_revision, index_version)
 		SELECT i.id, $2, ` + MediaOperationSourceRevisionSQL + `, $3
 		FROM items i WHERE i.id = ANY($1::text[])
 		ON CONFLICT(item_id) DO UPDATE SET
@@ -670,7 +588,8 @@ func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (com
 					(SELECT finished_at FROM scan_jobs WHERE id = video_seek_ingest.scan_job_id AND status = 'Completed')) END
 		WHERE video_seek_ingest.indexes IS NULL OR (video_seek_ingest.source_revision, video_seek_ingest.index_version)
 			IS DISTINCT FROM (EXCLUDED.source_revision, EXCLUDED.index_version)`
-	const insertBulkInlineSubtitlesSQL = `INSERT INTO item_subtitles
+
+	insertFreshBulkInlineSubtitlesSQL = `INSERT INTO item_subtitles
 		(item_id, root_id, stream_index, active, relative_path, file_identity, source_hash,
 		 file_size, modified_at, change_time_ns, codec, language, title,
 		 is_default, is_forced, is_hearing_impaired, mime_type)
@@ -684,292 +603,424 @@ func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (com
 		) AS u(item_id, root_id, stream_index, relative_path, file_identity, source_hash,
 		       file_size, modified_at, change_time_ns, codec, language, title,
 		       is_default, is_forced, is_hearing_impaired, mime_type)`
-	if allPipelineable {
-		n := len(items)
-		itemIDs := make([]string, n)
-		parentIDs := make([]string, n)
-		names := make([]string, n)
-		sortNames := make([]string, n)
-		itemTypes := make([]string, n)
-		fullPaths := make([]string, n)
-		relPaths := make([]string, n)
-		indexNums := make([]int32, n)
-		parentIndexNums := make([]int32, n)
-		mediaJSONs := make([]string, n)
-		fileIDs := make([]string, n)
-		fileSizes := make([]int64, n)
-		modTimes := make([]time.Time, n)
-		overviews := make([]string, n)
-		localHashes := make([]string, n)
-		localPaths := make([]string, n)
+)
 
-		var metaItemIDs []string
-		var metaDirIDs []string
-		var metaIndexes []int32
-		var metaParentIndexes []int32
-		var metaParentDefs []bool
-		var metaNFOFlags []bool
-		var metaImageFlags []bool
-		var metaOnlineFlags []bool
-		var metaPreserveFlags []bool
+type freshBatchPipelineData struct {
+	itemIDs           []string
+	parentIDs         []string
+	names             []string
+	sortNames         []string
+	itemTypes         []string
+	fullPaths         []string
+	relPaths          []string
+	indexNums         []int32
+	parentIndexNums   []int32
+	mediaJSONs        []string
+	fileIDs           []string
+	fileSizes         []int64
+	modTimes          []time.Time
+	overviews         []string
+	localHashes       []string
+	localPaths        []string
+	metaItemIDs       []string
+	metaDirIDs        []string
+	metaIndexes       []int32
+	metaParentIndexes []int32
+	metaParentDefs    []bool
+	metaNFOFlags      []bool
+	metaImageFlags    []bool
+	metaOnlineFlags   []bool
+	metaPreserveFlags []bool
+	seekItemIDs       []string
+	syncSortIDs       []string
+	syncSortNames     []string
+	pendingNFOTargets []metadataIngestTarget
+	subItemIDs        []string
+	subRootIDs        []string
+	subRelPaths       []string
+	subFileIDs        []string
+	subHashes         []string
+	subStreamIdx      []int32
+	subSizes          []int64
+	subChangeNS       []int64
+	subModTimes       []time.Time
+	subCodecs         []string
+	subLangs          []string
+	subTitles         []string
+	subMIMEs          []string
+	subDefault        []bool
+	subForced         []bool
+	subHI             []bool
+	changes           []CatalogChange
+}
 
-		var seekItemIDs []string
-		var syncSortIDs []string
-		var syncSortNames []string
-		var pendingNFOTargets []metadataIngestTarget
+func (state *scanState) validateFreshBatchAuthorityAndOccupancy(tx pgx.Tx, items []*preparedBatchMedia) (*taskScanRelation, error) {
+	relation, err := lockScanPublicationProgress(scanProbeAuthorityTx{ctx: state.task.ctx, tx: tx}, state.task)
+	if err != nil {
+		return nil, err
+	}
+	var publicationProgress *taskScanRelation
+	if state.task.job.TaskChildID != "" {
+		publicationProgress = &relation
+	}
+	granted, err := state.readPrimaryScanAuthority(state.task.ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range items {
+		authority := item.ready.work.input.authority
+		if authority == nil || authority.root != state.root || authority.libraryID != state.library.ID ||
+			authority.jobID != state.task.job.ID || authority.childID != state.task.job.TaskChildID {
+			return nil, ErrTaskScanInactive
+		}
+		capture := authority.capture
+		if capture == nil || capture.closed || capture.status != RootBindingVerified || capture.capture == nil ||
+			!capture.row.same(granted) || granted.root != authority.root {
+			return nil, ErrRootBindingConflict
+		}
+	}
+	if relation.missing || relation.job.ID != state.task.job.ID || relation.job.LibraryID != state.library.ID ||
+		relation.job.Status != "Running" || relation.job.TaskChildID != state.task.job.TaskChildID ||
+		relation.job.ForceProbe != state.task.job.ForceProbe {
+		return nil, ErrTaskScanInactive
+	}
+	if relation.job.CancelRequested || relation.child != nil && (!activeTaskRun(relation.child.runState) || relation.child.state != "running") {
+		return nil, context.Canceled
+	}
+	if err := state.store.checkScanOperationRootTx(state.task.ctx, tx, state.task, granted); err != nil {
+		return nil, err
+	}
+	// Batch reserved-path and occupant checks across all items in the batch.
+	ancestorSet := make(map[string]struct{}, len(items)*2)
+	relatives := make([]string, 0, len(items))
+	for _, item := range items {
+		relatives = append(relatives, item.relative)
+		ancestorSet[item.relative] = struct{}{}
+		for parent := item.relative; strings.LastIndexByte(parent, '/') >= 0; {
+			parent = parent[:strings.LastIndexByte(parent, '/')]
+			ancestorSet[parent] = struct{}{}
+		}
+	}
+	ancestors := make([]string, 0, len(ancestorSet))
+	for a := range ancestorSet {
+		ancestors = append(ancestors, a)
+	}
+	var reserved bool
+	if err := tx.QueryRow(state.task.ctx, `SELECT EXISTS (
+		SELECT 1 FROM theme_reserved_paths WHERE root_id=$1
+		  AND ((is_directory AND relative_path=ANY($2::text[])) OR relative_path=ANY($3::text[]))
+		UNION ALL
+		SELECT 1 FROM extra_reserved_paths WHERE root_id=$1
+		  AND ((is_directory AND relative_path=ANY($2::text[])) OR relative_path=ANY($3::text[])))`,
+		state.root.id, ancestors, relatives).Scan(&reserved); err != nil {
+		return nil, err
+	}
+	if reserved {
+		return nil, errScanBatchFallback
+	}
+	var occupant string
+	err = tx.QueryRow(state.task.ctx, `SELECT id FROM items WHERE root_id=$1 AND relative_path=ANY($2::text[]) LIMIT 1 FOR UPDATE`,
+		state.root.id, relatives).Scan(&occupant)
+	if err == nil {
+		return nil, errScanBatchFallback
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, err
+	}
+	return publicationProgress, nil
+}
 
-		var subItemIDs, subRootIDs, subRelPaths, subFileIDs, subHashes []string
-		var subStreamIdx []int32
-		var subSizes, subChangeNS []int64
-		var subModTimes []time.Time
-		var subCodecs, subLangs, subTitles, subMIMEs []string
-		var subDefault, subForced, subHI []bool
+func freshBatchPipelineable(items []*preparedBatchMedia) bool {
+	for _, item := range items {
+		if (item.itemType == "Audio" && item.hasMusicSource) || item.inlineAbsentEmbedded ||
+			item.deferred.nfoRecovery != nil ||
+			(item.deferred.nfoCheck != scanNFOUnchanged && item.deferred.nfoCheck != scanNFOPending) ||
+			item.deferred.recheckOnly ||
+			item.audioTiming || len(item.dolbyVision) != 0 {
+			return false
+		}
+	}
+	return true
+}
 
-		for idx, item := range items {
-			info := item.ready.work.input.info
-			itemIDs[idx] = item.id
-			parentIDs[idx] = item.parentID
-			names[idx] = item.name
-			sortNames[idx] = item.sortName
-			itemTypes[idx] = item.itemType
-			fullPaths[idx] = item.fullPath
-			relPaths[idx] = item.relative
-			indexNums[idx] = int32(item.indexNumber)
-			parentIndexNums[idx] = int32(item.parentIndex)
-			mediaJSONs[idx] = string(item.mediaJSON)
-			fileIDs[idx] = fileIdentity(info)
-			fileSizes[idx] = info.Size()
-			modTimes[idx] = catalogModifiedTime(info)
-			overviews[idx] = item.overview
-			localHashes[idx] = item.local.hash
-			localPaths[idx] = item.local.path
+func (state *scanState) buildFreshBatchPipelineData(items []*preparedBatchMedia, emptySortRemoveWords bool) freshBatchPipelineData {
+	n := len(items)
+	d := freshBatchPipelineData{
+		itemIDs:         make([]string, n),
+		parentIDs:       make([]string, n),
+		names:           make([]string, n),
+		sortNames:       make([]string, n),
+		itemTypes:       make([]string, n),
+		fullPaths:       make([]string, n),
+		relPaths:        make([]string, n),
+		indexNums:       make([]int32, n),
+		parentIndexNums: make([]int32, n),
+		mediaJSONs:      make([]string, n),
+		fileIDs:         make([]string, n),
+		fileSizes:       make([]int64, n),
+		modTimes:        make([]time.Time, n),
+		overviews:       make([]string, n),
+		localHashes:     make([]string, n),
+		localPaths:      make([]string, n),
+		changes:         make([]CatalogChange, 0, n),
+	}
+	for idx, item := range items {
+		info := item.ready.work.input.info
+		d.itemIDs[idx] = item.id
+		d.parentIDs[idx] = item.parentID
+		d.names[idx] = item.name
+		d.sortNames[idx] = item.sortName
+		d.itemTypes[idx] = item.itemType
+		d.fullPaths[idx] = item.fullPath
+		d.relPaths[idx] = item.relative
+		d.indexNums[idx] = int32(item.indexNumber)
+		d.parentIndexNums[idx] = int32(item.parentIndex)
+		d.mediaJSONs[idx] = string(item.mediaJSON)
+		d.fileIDs[idx] = fileIdentity(info)
+		d.fileSizes[idx] = info.Size()
+		d.modTimes[idx] = catalogModifiedTime(info)
+		d.overviews[idx] = item.overview
+		d.localHashes[idx] = item.local.hash
+		d.localPaths[idx] = item.local.path
 
-			if !(emptySortRemoveWords && item.sortName == strings.ToLower(item.name)) {
-				syncSortIDs = append(syncSortIDs, item.id)
-				syncSortNames = append(syncSortNames, item.name)
-			}
-
-			nfoFlag := item.deferred.nfo
-			preserveNFO := item.deferred.preserveNFO
-			if item.deferred.nfoCheck == scanNFOPending {
-				nfoFlag = true
-				preserveNFO = false
-				pendingNFOTargets = append(pendingNFOTargets, metadataIngestTarget{id: item.id, parentID: item.parentID, folder: false})
-			}
-			if nfoFlag || item.deferred.images || item.deferred.online {
-				metaItemIDs = append(metaItemIDs, item.id)
-				metaDirIDs = append(metaDirIDs, item.deferred.directoryIdentity)
-				metaIndexes = append(metaIndexes, int32(item.deferred.index))
-				metaParentIndexes = append(metaParentIndexes, int32(item.deferred.parentIndex))
-				metaParentDefs = append(metaParentDefs, item.deferred.parentDefined)
-				metaNFOFlags = append(metaNFOFlags, nfoFlag)
-				metaImageFlags = append(metaImageFlags, item.deferred.images)
-				metaOnlineFlags = append(metaOnlineFlags, item.deferred.online)
-				metaPreserveFlags = append(metaPreserveFlags, preserveNFO)
-			}
-
-			if item.seek {
-				seekItemIDs = append(seekItemIDs, item.id)
-			}
-			if len(item.inlineSubtitles) > 0 {
-				nextIdx := highestEmbeddedStreamIndex(item.ready.work.input.probe)
-				queuedSubs := 0
-				for _, sub := range item.inlineSubtitles {
-					if nextIdx >= maxSubtitleStreamIndex {
-						break
-					}
-					nextIdx++
-					src := sub.entry.source
-					subItemIDs = append(subItemIDs, item.id)
-					subRootIDs = append(subRootIDs, src.rootID)
-					subStreamIdx = append(subStreamIdx, int32(nextIdx))
-					subRelPaths = append(subRelPaths, src.relativePath)
-					subFileIDs = append(subFileIDs, src.identity)
-					subHashes = append(subHashes, src.Tag)
-					subSizes = append(subSizes, src.Size)
-					subModTimes = append(subModTimes, src.ModifiedAt)
-					subChangeNS = append(subChangeNS, src.changeTimeNs)
-					subCodecs = append(subCodecs, src.Codec)
-					subLangs = append(subLangs, src.Language)
-					subTitles = append(subTitles, src.Title)
-					subDefault = append(subDefault, src.IsDefault)
-					subForced = append(subForced, src.IsForced)
-					subHI = append(subHI, src.IsHearingImpaired)
-					subMIMEs = append(subMIMEs, src.MIMEType)
-					queuedSubs++
+		if !(emptySortRemoveWords && item.sortName == strings.ToLower(item.name)) {
+			d.syncSortIDs = append(d.syncSortIDs, item.id)
+			d.syncSortNames = append(d.syncSortNames, item.name)
+		}
+		nfoFlag := item.deferred.nfo
+		preserveNFO := item.deferred.preserveNFO
+		if item.deferred.nfoCheck == scanNFOPending {
+			nfoFlag = true
+			preserveNFO = false
+			d.pendingNFOTargets = append(d.pendingNFOTargets, metadataIngestTarget{id: item.id, parentID: item.parentID, folder: false})
+		}
+		if nfoFlag || item.deferred.images || item.deferred.online {
+			d.metaItemIDs = append(d.metaItemIDs, item.id)
+			d.metaDirIDs = append(d.metaDirIDs, item.deferred.directoryIdentity)
+			d.metaIndexes = append(d.metaIndexes, int32(item.deferred.index))
+			d.metaParentIndexes = append(d.metaParentIndexes, int32(item.deferred.parentIndex))
+			d.metaParentDefs = append(d.metaParentDefs, item.deferred.parentDefined)
+			d.metaNFOFlags = append(d.metaNFOFlags, nfoFlag)
+			d.metaImageFlags = append(d.metaImageFlags, item.deferred.images)
+			d.metaOnlineFlags = append(d.metaOnlineFlags, item.deferred.online)
+			d.metaPreserveFlags = append(d.metaPreserveFlags, preserveNFO)
+		}
+		if item.seek {
+			d.seekItemIDs = append(d.seekItemIDs, item.id)
+		}
+		if len(item.inlineSubtitles) > 0 {
+			nextIdx := highestEmbeddedStreamIndex(item.ready.work.input.probe)
+			queuedSubs := 0
+			for _, sub := range item.inlineSubtitles {
+				if nextIdx >= maxSubtitleStreamIndex {
+					break
 				}
-				if queuedSubs == len(item.inlineSubtitles) {
-					item.inlineSubtitlesPublished = true
-				}
+				nextIdx++
+				src := sub.entry.source
+				d.subItemIDs = append(d.subItemIDs, item.id)
+				d.subRootIDs = append(d.subRootIDs, src.rootID)
+				d.subStreamIdx = append(d.subStreamIdx, int32(nextIdx))
+				d.subRelPaths = append(d.subRelPaths, src.relativePath)
+				d.subFileIDs = append(d.subFileIDs, src.identity)
+				d.subHashes = append(d.subHashes, src.Tag)
+				d.subSizes = append(d.subSizes, src.Size)
+				d.subModTimes = append(d.subModTimes, src.ModifiedAt)
+				d.subChangeNS = append(d.subChangeNS, src.changeTimeNs)
+				d.subCodecs = append(d.subCodecs, src.Codec)
+				d.subLangs = append(d.subLangs, src.Language)
+				d.subTitles = append(d.subTitles, src.Title)
+				d.subDefault = append(d.subDefault, src.IsDefault)
+				d.subForced = append(d.subForced, src.IsForced)
+				d.subHI = append(d.subHI, src.IsHearingImpaired)
+				d.subMIMEs = append(d.subMIMEs, src.MIMEType)
+				queuedSubs++
 			}
-			changes = append(changes, CatalogChange{
-				Kind:      CatalogAdded,
-				ItemID:    item.id,
-				LibraryID: state.library.ID,
-				ParentID:  item.parentID,
-				IsFolder:  false,
-			})
+			if queuedSubs == len(item.inlineSubtitles) {
+				item.inlineSubtitlesPublished = true
+			}
 		}
+		d.changes = append(d.changes, CatalogChange{
+			Kind:      CatalogAdded,
+			ItemID:    item.id,
+			LibraryID: state.library.ID,
+			ParentID:  item.parentID,
+			IsFolder:  false,
+		})
+	}
+	return d
+}
 
-		batch := &pgx.Batch{}
-		batch.Queue(insertBulkItemsSQL,
-			state.library.ID, state.root.id,
-			itemIDs, parentIDs, names, sortNames, itemTypes, fullPaths, relPaths,
-			indexNums, parentIndexNums, mediaJSONs, fileIDs, fileSizes, modTimes,
-			overviews, localHashes, localPaths)
-		if len(syncSortIDs) > 0 {
-			batch.Queue(`WITH words AS MATERIALIZED (
-				SELECT sort_remove_words FROM managed_settings WHERE id = 1
-			), generated AS MATERIALIZED (
-				SELECT u.id, goby_generated_sort_name(u.name, words.sort_remove_words, false) AS sort_name
-				FROM unnest($1::text[], $2::text[]) AS u(id, name)
-				CROSS JOIN words
-			), updated_meta AS (
-				UPDATE item_metadata_state ms
-				SET automatic = jsonb_set(ms.automatic, '{SortName}', to_jsonb(generated.sort_name)),
-					automatic_sort_name_explicit = false,
-					revision = ms.revision + CASE WHEN ms.automatic->>'SortName' IS DISTINCT FROM generated.sort_name THEN 1 ELSE 0 END,
-					updated_at = CASE WHEN ms.automatic->>'SortName' IS DISTINCT FROM generated.sort_name THEN clock_timestamp() ELSE ms.updated_at END
-				FROM generated
-				WHERE ms.item_id = generated.id
-				  AND (ms.automatic->>'SortName' IS DISTINCT FROM generated.sort_name OR ms.automatic_sort_name_explicit)
-			)
-			UPDATE items i
-			SET sort_name = generated.sort_name,
-				updated_at = clock_timestamp()
-			FROM generated
-			WHERE i.id = generated.id AND i.sort_name IS DISTINCT FROM generated.sort_name`, syncSortIDs, syncSortNames)
-		}
-		if len(metaItemIDs) > 0 {
-			batch.Queue(insertBulkLocalMetadataSQL,
-				state.task.job.ID, metaItemIDs, metaDirIDs, metaIndexes, metaParentIndexes,
-				metaParentDefs, metaNFOFlags, metaImageFlags, metaOnlineFlags, metaPreserveFlags)
-		}
-		if len(seekItemIDs) > 0 {
-			batch.Queue(insertBulkVideoSeekSQL, seekItemIDs, state.task.job.ID, media.VideoSeekIndexVersion)
-		}
-		if len(subItemIDs) > 0 {
-			batch.Queue(insertBulkInlineSubtitlesSQL,
-				subItemIDs, subRootIDs, subStreamIdx, subRelPaths, subFileIDs, subHashes,
-				subSizes, subModTimes, subChangeNS, subCodecs, subLangs, subTitles,
-				subDefault, subForced, subHI, subMIMEs)
-		}
-
-		results := tx.SendBatch(state.task.ctx, batch)
+func (state *scanState) execFreshBatchPipeline(tx pgx.Tx, d *freshBatchPipelineData) error {
+	batch := &pgx.Batch{}
+	batch.Queue(insertFreshBulkItemsSQL,
+		state.library.ID, state.root.id,
+		d.itemIDs, d.parentIDs, d.names, d.sortNames, d.itemTypes, d.fullPaths, d.relPaths,
+		d.indexNums, d.parentIndexNums, d.mediaJSONs, d.fileIDs, d.fileSizes, d.modTimes,
+		d.overviews, d.localHashes, d.localPaths)
+	execSteps := 0
+	if len(d.syncSortIDs) > 0 {
+		batch.Queue(syncFreshBulkSortNamesSQL, d.syncSortIDs, d.syncSortNames)
+		execSteps++
+	}
+	if len(d.metaItemIDs) > 0 {
+		batch.Queue(insertFreshBulkLocalMetadataSQL,
+			state.task.job.ID, d.metaItemIDs, d.metaDirIDs, d.metaIndexes, d.metaParentIndexes,
+			d.metaParentDefs, d.metaNFOFlags, d.metaImageFlags, d.metaOnlineFlags, d.metaPreserveFlags)
+		execSteps++
+	}
+	if len(d.seekItemIDs) > 0 {
+		batch.Queue(insertFreshBulkVideoSeekSQL, d.seekItemIDs, state.task.job.ID, media.VideoSeekIndexVersion)
+		execSteps++
+	}
+	if len(d.subItemIDs) > 0 {
+		batch.Queue(insertFreshBulkInlineSubtitlesSQL,
+			d.subItemIDs, d.subRootIDs, d.subStreamIdx, d.subRelPaths, d.subFileIDs, d.subHashes,
+			d.subSizes, d.subModTimes, d.subChangeNS, d.subCodecs, d.subLangs, d.subTitles,
+			d.subDefault, d.subForced, d.subHI, d.subMIMEs)
+		execSteps++
+	}
+	results := tx.SendBatch(state.task.ctx, batch)
+	if _, err := results.Exec(); err != nil {
+		_ = results.Close()
+		return errScanBatchFallback
+	}
+	for step := 0; step < execSteps; step++ {
 		if _, err := results.Exec(); err != nil {
 			_ = results.Close()
-			return false, false, errScanBatchFallback
+			return err
 		}
-		if len(syncSortIDs) > 0 {
-			if _, err := results.Exec(); err != nil {
-				_ = results.Close()
-				return false, false, err
+	}
+	if err := results.Close(); err != nil {
+		return err
+	}
+	if len(d.pendingNFOTargets) > 0 {
+		return recordMetadataIngestVisibilityBatch(state.task.ctx, tx, d.pendingNFOTargets, state.library.ID)
+	}
+	return nil
+}
+
+func (state *scanState) execFreshBatchSequential(tx pgx.Tx, items []*preparedBatchMedia, emptySortRemoveWords bool) ([]CatalogChange, error) {
+	changes := make([]CatalogChange, 0, len(items))
+	for _, item := range items {
+		info := item.ready.work.input.info
+		if _, err := tx.Exec(state.task.ctx, `INSERT INTO items
+			(id, library_id, root_id, parent_id, name, sort_name, type, path, relative_path,
+			 index_number, parent_index_number, media, file_identity, file_size, modified_at,
+			 overview, local_metadata, local_metadata_hash, local_metadata_path)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
+			item.id, state.library.ID, state.root.id,
+			item.parentID, item.name, item.sortName, item.itemType, item.fullPath, item.relative,
+			item.indexNumber, item.parentIndex, item.mediaJSON, fileIdentity(info), info.Size(),
+			catalogModifiedTime(info), item.overview, []byte(nil), item.local.hash, item.local.path); err != nil {
+			return nil, errScanBatchFallback
+		}
+		if item.itemType == "Audio" && item.hasMusicSource {
+			if err := writeScannedMusicSource(state.task.ctx, tx, item.id, item.itemType, item.ready.work.input.probe); err != nil {
+				return nil, err
+			}
+			if err := syncScannedMetadata(state.task.ctx, tx, item.id, scannedMetadataOptions{ForceEntities: true}); err != nil {
+				return nil, err
+			}
+		} else if !(emptySortRemoveWords && item.sortName == strings.ToLower(item.name)) {
+			if err := syncFreshOrdinaryNoNFOMetadata(state.task.ctx, tx, item.id, item.name); err != nil {
+				return nil, err
 			}
 		}
-		if len(metaItemIDs) > 0 {
-			if _, err := results.Exec(); err != nil {
-				_ = results.Close()
-				return false, false, err
+		if item.inlineAbsentEmbedded {
+			if _, err := tx.Exec(state.task.ctx, `INSERT INTO item_embedded_artwork
+				(item_id, source_revision, probe_version, extraction_version, status, failure_code)
+				SELECT i.id, `+embeddedArtworkSourceRevisionSQL+`, $2, $3, 'none', ''
+				FROM items i WHERE i.id = $1`, item.id, item.ready.work.input.probe.ProbeVersion, media.EmbeddedArtworkVersion); err != nil {
+				return nil, err
 			}
 		}
-		if len(seekItemIDs) > 0 {
-			if _, err := results.Exec(); err != nil {
-				_ = results.Close()
-				return false, false, err
+		if err := state.queueScannedNFOImport(tx, item.id, item.parentID, false, item.deferred); err != nil {
+			return nil, err
+		}
+		if item.seek {
+			if err := state.queueVideoSeekIngest(tx, item.id); err != nil {
+				return nil, err
 			}
 		}
-		if len(subItemIDs) > 0 {
-			if _, err := results.Exec(); err != nil {
-				_ = results.Close()
-				return false, false, err
+		if item.audioTiming && item.ready.work.input.probe != nil {
+			if err := state.queueAudioTimingIngest(tx, item.id, item.ready.work.input.probe.ProbeVersion); err != nil {
+				return nil, err
 			}
 		}
-		if err := results.Close(); err != nil {
+		if err := state.queueDolbyVisionVerification(tx, item.id, item.dolbyVision); err != nil {
+			return nil, err
+		}
+		if len(item.inlineSubtitles) > 0 {
+			nextIdx := highestEmbeddedStreamIndex(item.ready.work.input.probe)
+			insertedSubs := 0
+			for _, sub := range item.inlineSubtitles {
+				if nextIdx >= maxSubtitleStreamIndex {
+					break
+				}
+				nextIdx++
+				src := sub.entry.source
+				if _, err := tx.Exec(state.task.ctx, insertFreshInlineSubtitleSQL,
+					item.id, src.rootID, nextIdx, src.relativePath, src.identity, src.Tag,
+					src.Size, src.ModifiedAt, src.changeTimeNs, src.Codec, src.Language, src.Title,
+					src.IsDefault, src.IsForced, src.IsHearingImpaired, src.MIMEType); err != nil {
+					return nil, err
+				}
+				insertedSubs++
+			}
+			if insertedSubs == len(item.inlineSubtitles) {
+				item.inlineSubtitlesPublished = true
+			}
+		}
+		changes = append(changes, CatalogChange{
+			Kind:      CatalogAdded,
+			ItemID:    item.id,
+			LibraryID: state.library.ID,
+			ParentID:  item.parentID,
+			IsFolder:  false,
+		})
+	}
+	return changes, nil
+}
+
+func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (committed bool, fallback bool, resultErr error) {
+	if len(items) < 2 {
+		return false, true, errScanBatchFallback
+	}
+	tx, err := state.store.beginOwnedTx(state.task.ctx)
+	if err != nil {
+		return false, false, err
+	}
+	defer func() {
+		if !committed {
+			rbErr := rollbackSidecarTransaction(tx, resultErr)
+			fallback = rbErr == nil && errors.Is(resultErr, errScanBatchFallback)
+			resultErr = errors.Join(resultErr, rbErr)
+		}
+	}()
+	publicationProgress, err := state.validateFreshBatchAuthorityAndOccupancy(tx, items)
+	if err != nil {
+		return false, false, err
+	}
+	owned, _ := tx.(*ownedTx)
+	if owned != nil {
+		owned.deferNotificationJournal = true
+		defer func() { owned.deferNotificationJournal = false }()
+	}
+	var emptySortRemoveWords bool
+	if err := tx.QueryRow(state.task.ctx, `SELECT cardinality(sort_remove_words) = 0 FROM managed_settings WHERE id = 1`).Scan(&emptySortRemoveWords); err != nil {
+		return false, false, err
+	}
+	var changes []CatalogChange
+	if freshBatchPipelineable(items) {
+		data := state.buildFreshBatchPipelineData(items, emptySortRemoveWords)
+		if err := state.execFreshBatchPipeline(tx, &data); err != nil {
 			return false, false, err
 		}
-		if len(pendingNFOTargets) > 0 {
-			if err := recordMetadataIngestVisibilityBatch(state.task.ctx, tx, pendingNFOTargets, state.library.ID); err != nil {
-				return false, false, err
-			}
-		}
+		changes = data.changes
 	} else {
-		for _, item := range items {
-			info := item.ready.work.input.info
-			if _, err := tx.Exec(state.task.ctx, `INSERT INTO items
-				(id, library_id, root_id, parent_id, name, sort_name, type, path, relative_path,
-				 index_number, parent_index_number, media, file_identity, file_size, modified_at,
-				 overview, local_metadata, local_metadata_hash, local_metadata_path)
-				VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
-				item.id, state.library.ID, state.root.id,
-				item.parentID, item.name, item.sortName, item.itemType, item.fullPath, item.relative,
-				item.indexNumber, item.parentIndex, item.mediaJSON, fileIdentity(info), info.Size(),
-				catalogModifiedTime(info), item.overview, []byte(nil), item.local.hash, item.local.path); err != nil {
-				return false, false, errScanBatchFallback
-			}
-			if item.itemType == "Audio" && item.hasMusicSource {
-				if err := writeScannedMusicSource(state.task.ctx, tx, item.id, item.itemType, item.ready.work.input.probe); err != nil {
-					return false, false, err
-				}
-				if err := syncScannedMetadata(state.task.ctx, tx, item.id, scannedMetadataOptions{ForceEntities: true}); err != nil {
-					return false, false, err
-				}
-			} else if !(emptySortRemoveWords && item.sortName == strings.ToLower(item.name)) {
-				if err := syncFreshOrdinaryNoNFOMetadata(state.task.ctx, tx, item.id, item.name); err != nil {
-					return false, false, err
-				}
-			}
-			if item.inlineAbsentEmbedded {
-				if _, err := tx.Exec(state.task.ctx, `INSERT INTO item_embedded_artwork
-					(item_id, source_revision, probe_version, extraction_version, status, failure_code)
-					SELECT i.id, `+embeddedArtworkSourceRevisionSQL+`, $2, $3, 'none', ''
-					FROM items i WHERE i.id = $1`, item.id, item.ready.work.input.probe.ProbeVersion, media.EmbeddedArtworkVersion); err != nil {
-					return false, false, err
-				}
-			}
-			if err := state.queueScannedNFOImport(tx, item.id, item.parentID, false, item.deferred); err != nil {
-				return false, false, err
-			}
-			if item.seek {
-				if err := state.queueVideoSeekIngest(tx, item.id); err != nil {
-					return false, false, err
-				}
-			}
-			if item.audioTiming && item.ready.work.input.probe != nil {
-				if err := state.queueAudioTimingIngest(tx, item.id, item.ready.work.input.probe.ProbeVersion); err != nil {
-					return false, false, err
-				}
-			}
-			if err := state.queueDolbyVisionVerification(tx, item.id, item.dolbyVision); err != nil {
-				return false, false, err
-			}
-			if len(item.inlineSubtitles) > 0 {
-				nextIdx := highestEmbeddedStreamIndex(item.ready.work.input.probe)
-				insertedSubs := 0
-				for _, sub := range item.inlineSubtitles {
-					if nextIdx >= maxSubtitleStreamIndex {
-						break
-					}
-					nextIdx++
-					src := sub.entry.source
-					if _, err := tx.Exec(state.task.ctx, insertInlineSubtitleSQL,
-						item.id, src.rootID, nextIdx, src.relativePath, src.identity, src.Tag,
-						src.Size, src.ModifiedAt, src.changeTimeNs, src.Codec, src.Language, src.Title,
-						src.IsDefault, src.IsForced, src.IsHearingImpaired, src.MIMEType); err != nil {
-						return false, false, err
-					}
-					insertedSubs++
-				}
-				if insertedSubs == len(item.inlineSubtitles) {
-					item.inlineSubtitlesPublished = true
-				}
-			}
-			changes = append(changes, CatalogChange{
-				Kind:      CatalogAdded,
-				ItemID:    item.id,
-				LibraryID: state.library.ID,
-				ParentID:  item.parentID,
-				IsFolder:  false,
-			})
+		changes, err = state.execFreshBatchSequential(tx, items, emptySortRemoveWords)
+		if err != nil {
+			return false, false, err
 		}
 	}
 	if err := recordCatalogChanges(tx, changes...); err != nil {
@@ -983,23 +1034,9 @@ func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (com
 	}
 	candidateProgress := state.task.job
 	candidateProgress.Added += len(items)
-	progressInItemTx := false
-	var committedProgress Job
-	if publicationProgress != nil {
-		committedProgress, err = writeScanPublicationProgress(scanProbeAuthorityTx{ctx: state.task.ctx, tx: tx}, *publicationProgress, candidateProgress)
-		if err != nil {
-			return false, false, err
-		}
-		progressInItemTx = true
-	} else {
-		err = tx.QueryRow(state.task.ctx, `UPDATE scan_jobs SET scanned = $2, added = $3, updated = $4
-			WHERE id = $1 AND task_child_id IS NULL AND status = 'Running' AND NOT cancel_requested
-			RETURNING true`, state.task.job.ID, candidateProgress.Scanned, candidateProgress.Added, candidateProgress.Updated).Scan(&progressInItemTx)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return false, false, ErrUnavailable
-		} else if err != nil {
-			return false, false, err
-		}
+	progressInItemTx, committedProgress, err := state.writeScannedMediaProgress(tx, publicationProgress, candidateProgress)
+	if err != nil {
+		return false, false, err
 	}
 	// Run the final storage and NFO proof across the batch with shared root
 	// topology revalidation before commit. Any source/NFO/admission failure rolls

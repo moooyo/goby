@@ -33,8 +33,8 @@ func (source *scanSpoolReadTestSource) ReadAt(data []byte, offset int64) (int, e
 func scanSpoolReadTestEntries(names []string, offset int) *scanSpoolReadTestSource {
 	source := &scanSpoolReadTestSource{data: make([]byte, offset)}
 	for index, name := range names {
-		data := scanSpoolEncodeEntry(scanSpoolEntry{name: name, version: scanSpoolVersion{
-			identity: fmt.Sprintf("1:%d", index), size: int64(index), ctime: 1, mtimeSeconds: 1,
+		data := scanSpoolEncodeEntry(scanSpoolEntry{Name: name, Version: scanSpoolVersion{
+			Identity: fmt.Sprintf("1:%d", index), Size: int64(index), Ctime: 1, MtimeSeconds: 1,
 		}})
 		source.data = append(source.data, data[:]...)
 	}
@@ -60,20 +60,20 @@ func TestScanSpoolEntryReadCachePreservesNamesAndBoundaries(t *testing.T) {
 				names[index] = fmt.Sprintf("Film-%04d.mp4", index)
 			}
 			source := scanSpoolReadTestEntries(names, 97)
-			reader := scanSpoolEntryBlockReader{source: source, offset: 97, count: count}
+			reader := scanSpoolEntryBlockReader{Source: source, Offset: 97, Count: count}
 			for _, index := range []int{0, count - 1, count / 2, 0} {
-				entry, position, found, err := scanSpoolLookup(names[index], count, reader.entry)
-				if err != nil || !found || position != index || entry.name != names[index] || entry.version.size != int64(index) {
+				entry, position, found, err := scanSpoolLookup(names[index], count, reader.Entry)
+				if err != nil || !found || position != index || entry.Name != names[index] || entry.Version.Size != int64(index) {
 					t.Fatalf("cached member %q differs: entry=%+v position=%d found=%t err=%v", names[index], entry, position, found, err)
 				}
 			}
 			for _, name := range []string{"Before", "Film-0000.mp3", "ZZZ"} {
-				if _, _, found, err := scanSpoolLookup(name, count, reader.entry); err != nil || found {
+				if _, _, found, err := scanSpoolLookup(name, count, reader.Entry); err != nil || found {
 					t.Fatalf("cached lookup accepted an absent member %q: %t, %v", name, found, err)
 				}
 			}
 			for _, index := range []int{-1, count} {
-				if _, err := reader.entry(index); !errors.Is(err, errScanReconciliationEvidenceUnavailable) {
+				if _, err := reader.Entry(index); !errors.Is(err, errScanReconciliationEvidenceUnavailable) {
 					t.Fatalf("cached lookup accepted out-of-range index %d: %v", index, err)
 				}
 			}
@@ -82,11 +82,11 @@ func TestScanSpoolEntryReadCachePreservesNamesAndBoundaries(t *testing.T) {
 	names := []string{"a\xff", "a\xfe", "a\ufffd", "a\\b", "line\nbreak", strings.Repeat("n", 255)}
 	sort.Strings(names)
 	source := scanSpoolReadTestEntries(names, 97)
-	reader := scanSpoolEntryBlockReader{source: source, offset: 97, count: len(names)}
+	reader := scanSpoolEntryBlockReader{Source: source, Offset: 97, Count: len(names)}
 	for index, name := range names {
-		entry, position, found, err := scanSpoolLookup(name, len(names), reader.entry)
-		if err != nil || !found || position != index || entry.name != name {
-			t.Fatalf("cached raw name %q changed: %q, %d, %t, %v", name, entry.name, position, found, err)
+		entry, position, found, err := scanSpoolLookup(name, len(names), reader.Entry)
+		if err != nil || !found || position != index || entry.Name != name {
+			t.Fatalf("cached raw name %q changed: %q, %d, %t, %v", name, entry.Name, position, found, err)
 		}
 	}
 }
@@ -102,13 +102,13 @@ func TestScanSpoolEntryReadCacheRejectsFailedRefillsAndCorruption(t *testing.T) 
 		t.Run(scenario.name, func(t *testing.T) {
 			source := scanSpoolReadTestEntries([]string{"first", "second"}, 97)
 			source.short, source.err = scenario.short, scenario.err
-			reader := scanSpoolEntryBlockReader{source: source, offset: 97, count: 2}
-			if _, err := reader.entry(0); !errors.Is(err, scenario.want) {
+			reader := scanSpoolEntryBlockReader{Source: source, Offset: 97, Count: 2}
+			if _, err := reader.Entry(0); !errors.Is(err, scenario.want) {
 				t.Fatalf("failed refill was accepted: %v", err)
 			}
 			source.short, source.err = false, nil
-			entry, err := reader.entry(1)
-			if err != nil || entry.name != "second" || source.reads != 2 {
+			entry, err := reader.Entry(1)
+			if err != nil || entry.Name != "second" || source.reads != 2 {
 				t.Fatalf("failed refill retained a cache hit: entry=%+v reads=%d err=%v", entry, source.reads, err)
 			}
 		})
@@ -119,30 +119,30 @@ func TestScanSpoolEntryReadCacheRejectsFailedRefillsAndCorruption(t *testing.T) 
 				names[index] = fmt.Sprintf("Film-%04d.mp4", index)
 			}
 			source := scanSpoolReadTestEntries(names, 97)
-			reader := scanSpoolEntryBlockReader{source: source, offset: 97, count: count}
+			reader := scanSpoolEntryBlockReader{Source: source, Offset: 97, Count: count}
 			for slot := 0; slot < scanSpoolReadCacheBlocks; slot++ {
-				if _, err := reader.entry(slot * scanSpoolReadBlockEntries); err != nil {
+				if _, err := reader.Entry(slot * scanSpoolReadBlockEntries); err != nil {
 					t.Fatal(err)
 				}
 			}
 			source.short, source.err = scenario.short, scenario.err
-			if _, err := reader.entry(count - 1); !errors.Is(err, scenario.want) {
+			if _, err := reader.Entry(count - 1); !errors.Is(err, scenario.want) {
 				t.Fatalf("failed occupied-slot refill was accepted: %v", err)
 			}
 			source.short, source.err = false, nil
-			entry, err := reader.entry(0)
-			if err != nil || entry.name != names[0] || source.reads != scanSpoolReadCacheBlocks+2 {
+			entry, err := reader.Entry(0)
+			if err != nil || entry.Name != names[0] || source.reads != scanSpoolReadCacheBlocks+2 {
 				t.Fatalf("failed eviction retained its previous accepted range: entry=%+v reads=%d err=%v", entry, source.reads, err)
 			}
 		})
 	}
 	source := scanSpoolReadTestEntries([]string{"first", "second"}, 97)
 	source.data[97+scanSpoolEntrySize-1] ^= 0x80
-	reader := scanSpoolEntryBlockReader{source: source, offset: 97, count: 2}
-	if _, err := reader.entry(0); !errors.Is(err, errScanReconciliationEvidenceUnavailable) {
+	reader := scanSpoolEntryBlockReader{Source: source, Offset: 97, Count: 2}
+	if _, err := reader.Entry(0); !errors.Is(err, errScanReconciliationEvidenceUnavailable) {
 		t.Fatalf("corrupt cached record was accepted: %v", err)
 	}
-	if _, err := reader.entry(0); !errors.Is(err, errScanReconciliationEvidenceUnavailable) || source.reads != 1 {
+	if _, err := reader.Entry(0); !errors.Is(err, errScanReconciliationEvidenceUnavailable) || source.reads != 1 {
 		t.Fatalf("cache hit bypassed checksum decoding: reads=%d err=%v", source.reads, err)
 	}
 }
@@ -155,7 +155,7 @@ func TestScanSpoolEntryReadCacheReducesBinarySearchReads(t *testing.T) {
 	}
 	cachedSource := scanSpoolReadTestEntries(names, 97)
 	directSource := &scanSpoolReadTestSource{data: cachedSource.data}
-	reader := scanSpoolEntryBlockReader{source: cachedSource, offset: 97, count: count}
+	reader := scanSpoolEntryBlockReader{Source: cachedSource, Offset: 97, Count: count}
 	direct := func(index int) (scanSpoolEntry, error) {
 		var data [scanSpoolEntrySize]byte
 		if _, err := directSource.ReadAt(data[:], 97+int64(index)*scanSpoolEntrySize); err != nil {
@@ -167,7 +167,7 @@ func TestScanSpoolEntryReadCacheReducesBinarySearchReads(t *testing.T) {
 		// An odd stride permutes every member without granting sorted-enumeration
 		// locality to the cache.
 		index := visit * 4051 % count
-		cached, cachedPosition, cachedFound, cachedErr := scanSpoolLookup(names[index], count, reader.entry)
+		cached, cachedPosition, cachedFound, cachedErr := scanSpoolLookup(names[index], count, reader.Entry)
 		fresh, freshPosition, freshFound, freshErr := scanSpoolLookup(names[index], count, direct)
 		if cachedErr != nil || freshErr != nil || cached != fresh || cachedPosition != freshPosition ||
 			!cachedFound || !freshFound || cachedPosition != index {

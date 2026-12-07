@@ -775,6 +775,740 @@ func (state *scanState) publishScannedMedia(path, kind string, current hierarchy
 	}
 }
 
+type scannedMediaClassification struct {
+	name                string
+	itemType            string
+	parentID            string
+	indexNumber         int
+	parentIndex         int
+	parentNumberDefined bool
+	virtualSeriesID     string
+	virtualSeriesName   string
+	needVirtualSeries   bool
+	needVirtualSeason   bool
+}
+
+type scannedMediaSidecarObs struct {
+	nfoObservation       localNFOObservation
+	sidecarObservation   cachedSidecarObservation
+	currentInfo          os.FileInfo
+	pathErr              error
+	provedAbsentNFO      bool
+	knownNoDiskSubtitles bool
+	knownNoDiskImages    bool
+	verifiedStoredImages bool
+	writableRecovery     bool
+}
+
+type scannedMediaResolved struct {
+	parentID    string
+	name        string
+	sortName    string
+	overview    string
+	indexNumber int
+	parentIndex int
+	local       localMetadata
+	changed     bool
+	nfoProof    *scannedNFOProof
+}
+
+type scannedMediaCommitResult struct {
+	id                  string
+	beforeCatalog       scanCatalogSnapshot
+	inlineAbsentEmbed   bool
+	publicationProgress *taskScanRelation
+}
+
+func (state *scanState) classifyScannedMedia(path, kind string, current hierarchy, probe *media.Info) scannedMediaClassification {
+	cls := scannedMediaClassification{
+		name:     cleanName(strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))),
+		itemType: "Movie",
+		parentID: current.parentID,
+	}
+	if kind == "audio" {
+		cls.itemType = "Audio"
+		if current.albumID != "" {
+			cls.parentID = current.albumID
+		}
+		if matches := trackPattern.FindStringSubmatch(cls.name); len(matches) != 0 {
+			cls.indexNumber, _ = strconv.Atoi(matches[1])
+			cls.name = matches[2]
+		}
+		if probe.EmbeddedMusic != nil && probe.EmbeddedMusic.Version == media.CurrentMusicMetadataVersion {
+			if probe.EmbeddedMusic.Title != "" {
+				cls.name = probe.EmbeddedMusic.Title
+			}
+			if validTrackMusic(*probe.EmbeddedMusic) {
+				if probe.EmbeddedMusic.TrackNumber > 0 {
+					cls.indexNumber = probe.EmbeddedMusic.TrackNumber
+				}
+				if probe.EmbeddedMusic.DiscNumber > 0 {
+					cls.parentIndex = probe.EmbeddedMusic.DiscNumber
+				}
+			}
+		}
+		return cls
+	}
+	matches := episodePattern.FindStringSubmatch(strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)))
+	if state.library.CollectionType == "tvshows" || (state.library.CollectionType == "mixed" && len(matches) != 0) {
+		cls.itemType = "Episode"
+		if len(matches) != 0 {
+			cls.parentNumberDefined = true
+			cls.parentIndex, _ = strconv.Atoi(matches[2])
+			cls.indexNumber, _ = strconv.Atoi(matches[3])
+			cls.virtualSeriesID = current.seriesID
+			cls.needVirtualSeries = cls.virtualSeriesID == ""
+			if cls.needVirtualSeries {
+				cls.virtualSeriesName = cleanName(matches[1])
+				if cls.virtualSeriesName == "" {
+					cls.virtualSeriesName = filepath.Base(state.root.path)
+				}
+			}
+			cls.parentID = current.seasonID
+			cls.needVirtualSeason = cls.parentID == "" || current.seasonNumber != cls.parentIndex
+		} else if current.seasonID != "" {
+			cls.parentID, cls.parentIndex = current.seasonID, current.seasonNumber
+			cls.parentNumberDefined = true
+		}
+	}
+	return cls
+}
+
+func (state *scanState) shouldDeferEmbeddedArtwork(path, itemType string, probe *media.Info) bool {
+	if itemType != "Audio" || probe == nil || !probeHasAttachedPicture(*probe) || state.task.job.ForceProbe ||
+		!state.store.defersLocalMetadata(state.library, state.task.job) || !validImageScanPath(path) {
+		return false
+	}
+	options := EffectiveLibraryOptions(state.library)
+	if !options.EnableLocalImages || !options.EnableEmbeddedArtwork {
+		return false
+	}
+	_, enabled := state.store.prober.(embeddedArtworkExtractor)
+	return enabled
+}
+
+func (state *scanState) observeScannedMediaSidecars(path, directoryPath, itemType, nfoKind string, candidates []string,
+	input *scannedMediaInput, deferred scanMetadataImport, nfoProof *scannedNFOProof,
+	checkDeferredNFO, rejectNFO, skipNFORecovery bool,
+	walkAbsentLease, dirLease *scannedDirectoryLease, warmHint *prefetchedFile) (scannedMediaSidecarObs, error) {
+	obs := scannedMediaSidecarObs{
+		writableRecovery: scanIngestVideoLibrary(state.library) && state.store.nfoRecoveryWritable(state.root),
+	}
+	info, stored, probe := input.info, input.stored, input.probe
+	err := input.primary.runPublicationMetadata(input.primary.publicationIO, func(ctx context.Context) error {
+		var err error
+		switch {
+		case checkDeferredNFO && nfoProof != nil:
+			obs.nfoObservation, err = nfoProof.observe(ctx, state.opened, candidates, path, itemType, obs.writableRecovery && !skipNFORecovery)
+		case deferred.nfo || !EffectiveLibraryOptions(state.library).EnableLocalMetadata:
+			// Pending or disabled is not evidence of absence.
+			obs.nfoObservation.disabled = true
+		case rejectNFO:
+			obs.nfoObservation.invalid = true
+		case nfoProof != nil:
+			obs.nfoObservation, err = nfoProof.observe(ctx, state.opened, candidates, path, itemType, obs.writableRecovery && !skipNFORecovery)
+		default:
+			obs.nfoObservation, err = state.observeLocalNFO(ctx, candidates, nfoKind)
+		}
+		if err != nil {
+			return err
+		}
+		if walkAbsentLease != nil || (dirLease != nil && (dirLease.walkSubtitles != nil || dirLease.walkImages != nil)) {
+			if dirStat, statErr := state.opened.Lstat(directoryPath); statErr == nil {
+				if walkAbsentLease != nil && nfoProof != nil && sameSubtitleDirectoryInfo(walkAbsentLease.info, dirStat) {
+					entries := make([]nfoIngestEntry, 0, len(candidates))
+					for _, candidate := range candidates {
+						entries = append(entries, nfoIngestEntry{name: filepath.Base(candidate)})
+					}
+					nfoProof.nfo = nfoIngestProof{directory: dirStat, entries: entries}
+					obs.provedAbsentNFO = true
+				}
+				if state.cacheWalkSubtitlesAbsent(directoryPath, dirStat, path) {
+					obs.knownNoDiskSubtitles = true
+				}
+				if EffectiveLibraryOptions(state.library).EnableLocalImages {
+					if state.cacheWalkImagesAbsent(directoryPath, dirStat, itemType, path, false) {
+						obs.knownNoDiskImages = true
+					} else if warmHint != nil && !warmHint.pendingImages && stored.hasLocalImages && warmHint.imagesPrefetched {
+						obs.verifiedStoredImages = state.verifyWarmLocalImagesUnchanged(directoryPath, dirStat, itemType, path, false, warmHint.storedImages)
+					}
+				}
+			}
+		}
+		obs.currentInfo, obs.pathErr = state.opened.Lstat(path)
+		if input.unchanged && stored.id != "" && (deferred.images || !stored.hasLocalImages) && obs.pathErr == nil && sameMediaSourceFile(info, obs.currentInfo) {
+			obs.sidecarObservation, err = state.observeCachedSidecarAbsence(ctx, path, itemType, probe, obs.currentInfo, deferred.images)
+			if err != nil {
+				return err
+			}
+			// Sidecar observation may have overlapped a media replacement; re-stat
+			// only when that observation actually ran.
+			obs.currentInfo, obs.pathErr = state.opened.Lstat(path)
+		}
+		return ctx.Err()
+	})
+	if err != nil {
+		if scanProbeSourceChangedOnly(err) || scanPublicationErrorOnly(err, errScannedNFOChanged) {
+			return obs, err
+		}
+		return obs, scanReadFailure(err)
+	}
+	return obs, nil
+}
+
+func (state *scanState) resolveScannedMediaMetadata(path, relative, fullPath, nfoKind string, cls scannedMediaClassification,
+	input *scannedMediaInput, binding *episodePairBinding, deferred *scanMetadataImport, nfoProof *scannedNFOProof,
+	obs scannedMediaSidecarObs, checkDeferredNFO, skipNFORecovery bool) (scannedMediaResolved, error) {
+	stored, info := input.stored, input.info
+	parentID := cls.parentID
+	virtualSeriesID := cls.virtualSeriesID
+	var err error
+	// Hierarchy selection is computed above, but source rejection must precede
+	// every virtual-folder write for cached and newly probed media alike.
+	if cls.needVirtualSeries {
+		virtualSeriesID, err = state.folder(tvVirtualSeriesPath(cls.virtualSeriesName), "", cls.virtualSeriesName, "Series", state.library.ID, 0)
+		if err != nil {
+			return scannedMediaResolved{}, err
+		}
+	}
+	if cls.needVirtualSeason {
+		parentID, err = state.folder(fmt.Sprintf("//season/%s/%d", virtualSeriesID, cls.parentIndex), "", fmt.Sprintf("Season %d", cls.parentIndex), "Season", virtualSeriesID, cls.parentIndex)
+		if err != nil {
+			return scannedMediaResolved{}, err
+		}
+	}
+	nfoObservation := obs.nfoObservation
+	if checkDeferredNFO && nfoProof != nil {
+		// A flat episode's virtual parent is known only after hierarchy publication.
+		accepted, reuse := reusableScannedNFO(stored.local, nfoObservation, nfoProof.nfo, nfoKind, cls.itemType, binding, *deferred)
+		if stored.parentID == parentID && reuse {
+			deferred.nfoReuse = &scannedNFOReuse{id: stored.id, relative: relative, path: stored.path,
+				itemType: cls.itemType, parentID: parentID, local: stored.local}
+			deferred.reuseAcceptedNFO()
+			if obs.writableRecovery && !skipNFORecovery {
+				state.captureScannedNFORecovery(deferred, input.primary.row, path, cls.itemType, false, nfoObservation, &nfoProof.nfo, accepted, media.FileChangeTime(info))
+			}
+		}
+		// The fast visit either keeps the accepted layer or queues its import;
+		// it does not apply the re-read NFO as new metadata.
+		nfoObservation = localNFOObservation{disabled: true}
+	}
+	local, rejected := state.applyScannedNFO(nfoObservation, nfoKind, stored.local, binding)
+	if rejected && nfoKind != "" && scanIngestVideoLibrary(state.library) && nfoProof == nil && validImageScanPath(path) {
+		// A synchronous scan can detect a reject on its first ordinary visit.
+		// The completed scan authorizes the importer to independently confirm
+		// damage. This transaction asserts the directory, not the rejected bytes.
+		directory := filepath.Dir(path)
+		if dirInfo := state.directoryIdentities[directory]; dirInfo != nil && dirInfo.IsDir() {
+			deferred.directoryIdentity = fileIdentity(dirInfo)
+			if deferred.directoryIdentity != "" {
+				nfoProof = &scannedNFOProof{directory: directory, identity: deferred.directoryIdentity}
+			}
+		}
+	}
+	if deferred.nfo && stored.id != "" && !stored.pendingNFO {
+		deferred.nfoCheck = scanNFOPending
+	}
+	if nfoProof != nil && nfoKind != "" {
+		switch {
+		case deferred.nfo:
+			deferred.nfoCheck = scanNFOPending
+		case rejected || nfoObservation.disabled && (stored.pendingNFO || stored.local.pair != nil && local.pair == nil):
+			deferred.nfoCheck = scanNFOPending
+		case !nfoObservation.disabled && (stored.pendingNFO || local.pair != nil || stored.local.pair != nil):
+			deferred.nfoCheck = scanNFOVerified
+		}
+		if !nfoObservation.disabled && !rejected && scanIngestVideoLibrary(state.library) && (stored.pendingNFO || obs.writableRecovery) {
+			state.captureScannedNFORecovery(deferred, input.primary.row, path, cls.itemType, false, nfoObservation, &nfoProof.nfo, local, media.FileChangeTime(info))
+		}
+	}
+	if nfoProof != nil && deferred.nfoReuse == nil && !obs.provedAbsentNFO && (nfoObservation.disabled || rejected) {
+		// No candidate identity is asserted on a pending scan. The directory
+		// still has to be the one captured by the walker and queued for retry.
+		nfoProof.nfo = nfoIngestProof{}
+	}
+	indexNumber, parentIndex := cls.indexNumber, cls.parentIndex
+	if cls.itemType == "Episode" {
+		local, indexNumber, parentIndex = state.episodeNumbering(local, indexNumber, parentIndex, cls.parentNumberDefined)
+	}
+	name, sortName, overview := describeFromLocal(cls.name, local)
+	changed := scannedMediaHasChanged(stored, input.unchanged, fullPath, parentID, cls.itemType, name, sortName, overview, indexNumber, parentIndex, local)
+	return scannedMediaResolved{
+		parentID: parentID, name: name, sortName: sortName, overview: overview,
+		indexNumber: indexNumber, parentIndex: parentIndex, local: local, changed: changed, nfoProof: nfoProof,
+	}, nil
+}
+
+func scannedMediaHasChanged(stored storedFile, unchanged bool, fullPath, parentID, itemType, name, sortName, overview string,
+	indexNumber, parentIndex int, local localMetadata) bool {
+	previousName, previousSort, previousOverview := stored.name, stored.sortName, stored.overview
+	previousIndex, previousParentIndex := stored.indexNumber, stored.parentIndexNumber
+	if stored.automatic != nil {
+		previousName, previousSort, previousOverview = stored.automatic.Name, stored.automatic.SortName, stored.automatic.Overview
+		if stored.itemType == "Episode" || stored.itemType == "Audio" {
+			previousIndex, previousParentIndex = 0, 0
+			if stored.automatic.IndexNumber != nil {
+				previousIndex = *stored.automatic.IndexNumber
+			}
+			if stored.automatic.ParentIndexNumber != nil {
+				previousParentIndex = *stored.automatic.ParentIndexNumber
+			}
+		}
+	}
+	// Compare accepted automatic facts, not the overlaid display fields. A
+	// manual title or episode number must not make every cached scan a write.
+	// The existing stored-file query captures the generated or retained explicit
+	// key with the same snapshot as automatic metadata and settings. Compare it
+	// only when the source Name is unchanged and has no explicit NFO sort title.
+	// Publication still derives from the complete incoming name under the current
+	// owner transaction.
+	comparisonSortName := sortName
+	if previousName == name && (local.value == nil || local.value.SortName == "") && stored.scanSortName != nil {
+		comparisonSortName = *stored.scanSortName
+	}
+	return !unchanged || stored.path != fullPath || stored.parentID != parentID || previousName != name || stored.itemType != itemType ||
+		previousSort != comparisonSortName || previousOverview != overview || previousIndex != indexNumber || previousParentIndex != parentIndex ||
+		stored.local.hash != local.hash || stored.local.path != local.path || !stored.local.pair.same(local.pair) || !reflect.DeepEqual(stored.local.value, local.value)
+}
+
+func (state *scanState) finishUnchangedScannedMedia(path, itemType string, input *scannedMediaInput, deferred scanMetadataImport,
+	obs scannedMediaSidecarObs, warmHint *prefetchedFile, seek, audioTiming bool, dolbyVision []int, deferEmbeddedArtwork bool,
+	nfoProof *scannedNFOProof, checkPair func(pgx.Tx) error, completionRequired, completionChecked *bool) error {
+	stored, probe := input.stored, input.probe
+	*completionRequired = state.task.job.TaskChildID != ""
+	var imagesProvenUnchanged bool
+	if warmHint != nil && !warmHint.pendingImages {
+		_, extractorEnabled := state.store.prober.(embeddedArtworkExtractor)
+		needsDeferredEmbeddedArt := itemType == "Audio" && warmHint.hasAttachedPicture && !warmHint.hasCachedEmbeddedArt &&
+			extractorEnabled && EffectiveLibraryOptions(state.library).EnableLocalImages && EffectiveLibraryOptions(state.library).EnableEmbeddedArtwork
+		imagesProvenUnchanged = !needsDeferredEmbeddedArt &&
+			((!stored.hasLocalImages && obs.knownNoDiskImages) || (deferred.images && stored.hasLocalImages && obs.verifiedStoredImages))
+		if deferred.images && imagesProvenUnchanged {
+			deferred.images = false
+		}
+	}
+	if err := state.queueCachedIngestWork(stored, path, input.primary, deferred, seek, audioTiming, dolbyVision, nfoProof, checkPair); err != nil {
+		return err
+	}
+	sidecarsUnchanged := false
+	var err error
+	if obs.sidecarObservation.absent {
+		state.retainCachedSidecarObservation(obs.sidecarObservation)
+		// The observation has released its phase and every new descriptor.
+		// Any active subtitle row needs the ordinary deletion transaction.
+		sidecarsUnchanged, err = state.cachedSubtitleScanEmpty(stored.id, path, obs.sidecarObservation.primary)
+		if err != nil {
+			return err
+		}
+	}
+	if !sidecarsUnchanged {
+		if err := state.scanSubtitles(stored.id, path, probe); err != nil {
+			return err
+		}
+	}
+	combineCompletion := !deferred.images && !imagesProvenUnchanged && state.task.job.TaskChildID != "" && !stored.hasLocalImages &&
+		EffectiveLibraryOptions(state.library).EnableLocalImages
+	if !deferred.images && !combineCompletion && !imagesProvenUnchanged {
+		if sidecarsUnchanged {
+			if EffectiveLibraryOptions(state.library).EnableLocalImages {
+				if err := state.store.CheckOwnership(state.task.ctx); err != nil {
+					return err
+				}
+			}
+		} else {
+			if err := state.scanImagesWithKnownAbsence(stored.id, itemType, path, false, !stored.hasLocalImages); err != nil {
+				return err
+			}
+		}
+	}
+	if probe != nil && !(deferEmbeddedArtwork && deferred.images) {
+		if err := state.scanEmbeddedArtwork(stored.id, itemType, path, input.file, *probe); err != nil {
+			return err
+		}
+	}
+	state.recordThemePrimary(path, stored.id, itemType)
+	if err := state.recordScanSeen(stored.id); err != nil {
+		return err
+	}
+	checked := false
+	if combineCompletion {
+		// Only a task-owned visit with no stored local images moves images
+		// last. Apply the checkpoint policy after complete stable absence;
+		// no sidecar or staging write follows this completion boundary.
+		completionCheck := func() error {
+			*completionChecked = true
+			err := state.store.maybePersistProgress(state.task)
+			checked = err == nil
+			return err
+		}
+		if sidecarsUnchanged {
+			if err := completionCheck(); err != nil {
+				return err
+			}
+		} else {
+			if err := state.scanImagesWithKnownAbsence(stored.id, itemType, path, false, true, completionCheck); err != nil {
+				return err
+			}
+		}
+	}
+	// Long sidecar observations can make the checkpoint due after entry.
+	// Cached visits otherwise retain their counters in memory.
+	if checked {
+		return state.task.ctx.Err()
+	}
+	*completionChecked = true
+	return state.store.maybePersistProgress(state.task)
+}
+
+func (state *scanState) writeScannedMediaPrimaryRow(tx pgx.Tx, id, itemType, fullPath, relative string,
+	resolved scannedMediaResolved, info os.FileInfo, mediaJSON, localJSON []byte, freshInsert bool) error {
+	if freshInsert {
+		// Plain INSERT proves via the primary key that id was absent before this
+		// write, guaranteeing empty prior catalog, auxiliary, entity, and sidecar state.
+		_, err := tx.Exec(state.task.ctx, `INSERT INTO items
+			(id, library_id, root_id, parent_id, name, sort_name, type, path, relative_path,
+			 index_number, parent_index_number, media, file_identity, file_size, modified_at,
+			 overview, local_metadata, local_metadata_hash, local_metadata_path)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
+			id, state.library.ID, state.root.id,
+			resolved.parentID, resolved.name, resolved.sortName, itemType, fullPath, relative,
+			resolved.indexNumber, resolved.parentIndex,
+			mediaJSON, fileIdentity(info), info.Size(), catalogModifiedTime(info),
+			resolved.overview, localJSON, resolved.local.hash, resolved.local.path)
+		return err
+	}
+	// Repeating the same facts need not change the item version. A successful
+	// forced probe still repairs associations and publishes accepted progress below.
+	_, err := tx.Exec(state.task.ctx, `INSERT INTO items
+		(id, library_id, root_id, parent_id, name, sort_name, type, path, relative_path,
+		 index_number, parent_index_number, media, file_identity, file_size, modified_at,
+		 overview, local_metadata, local_metadata_hash, local_metadata_path)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+		ON CONFLICT (id) DO UPDATE SET root_id = EXCLUDED.root_id, parent_id = EXCLUDED.parent_id,
+		 name = EXCLUDED.name, sort_name = EXCLUDED.sort_name, type = EXCLUDED.type, path = EXCLUDED.path,
+		 is_folder = false,
+		 relative_path = EXCLUDED.relative_path, index_number = EXCLUDED.index_number,
+		 parent_index_number = EXCLUDED.parent_index_number, media = EXCLUDED.media,
+		 overview = EXCLUDED.overview, local_metadata = EXCLUDED.local_metadata,
+		 local_metadata_hash = EXCLUDED.local_metadata_hash, local_metadata_path = EXCLUDED.local_metadata_path,
+		 file_identity = EXCLUDED.file_identity, file_size = EXCLUDED.file_size,
+		 modified_at = EXCLUDED.modified_at, updated_at = now()
+		WHERE ROW(items.root_id, items.parent_id, items.name, items.sort_name, items.type, items.path,
+			items.is_folder, items.relative_path, items.index_number, items.parent_index_number, items.media,
+			items.overview, items.local_metadata, items.local_metadata_hash, items.local_metadata_path,
+			items.file_identity, items.file_size, items.modified_at)
+		IS DISTINCT FROM ROW(EXCLUDED.root_id, EXCLUDED.parent_id, EXCLUDED.name, EXCLUDED.sort_name,
+			EXCLUDED.type, EXCLUDED.path, false, EXCLUDED.relative_path, EXCLUDED.index_number,
+			EXCLUDED.parent_index_number, EXCLUDED.media, EXCLUDED.overview, EXCLUDED.local_metadata,
+			EXCLUDED.local_metadata_hash, EXCLUDED.local_metadata_path, EXCLUDED.file_identity,
+			EXCLUDED.file_size, EXCLUDED.modified_at)`, id, state.library.ID, state.root.id,
+		resolved.parentID, resolved.name, resolved.sortName, itemType, fullPath, relative,
+		resolved.indexNumber, resolved.parentIndex,
+		mediaJSON, fileIdentity(info), info.Size(), catalogModifiedTime(info),
+		resolved.overview, localJSON, resolved.local.hash, resolved.local.path)
+	return err
+}
+
+func (state *scanState) writeScannedMediaPostRowMetadata(tx pgx.Tx, id, path, itemType, nfoKind string,
+	stored storedFile, probe *media.Info, resolved scannedMediaResolved, localJSON []byte,
+	deferred *scanMetadataImport, freshInsert, knownNoDiskImages, deferEmbeddedArtwork, seek, audioTiming bool, dolbyVision []int,
+	beforeCatalog scanCatalogSnapshot, beforeAuxiliary auxiliaryCatalogSnapshot) (bool, error) {
+	_, hasMusicSource := musicSourceFromProbe(probe)
+	if !freshInsert || (itemType == "Audio" && hasMusicSource) {
+		if err := writeScannedMusicSource(state.task.ctx, tx, id, itemType, probe); err != nil {
+			return false, err
+		}
+	}
+	// A successful explicit refresh also repairs derived entity associations
+	// from the accepted projection, retaining the current overrides and locks.
+	if freshInsert && (!hasMusicSource || itemType != "Audio") && len(localJSON) == 0 {
+		if err := syncFreshOrdinaryNoNFOMetadata(state.task.ctx, tx, id, resolved.name); err != nil {
+			return false, err
+		}
+	} else if err := syncScannedMetadata(state.task.ctx, tx, id, scannedMetadataOptions{ForceEntities: stored.id == "" || state.task.job.ForceProbe}); err != nil {
+		return false, err
+	}
+	// A freshly inserted Audio item whose verified probe contains no attached
+	// picture stream can record its explicit 'none' embedded-artwork cache state
+	// inside the primary transaction instead of taking a second sidecar read and
+	// owned write transaction after commit.
+	inlineAbsentEmbedded := false
+	if freshInsert && itemType == "Audio" && probe != nil && probe.ProbeVersion >= media.CurrentProbeVersion &&
+		!probeHasAttachedPicture(*probe) && state.store.defersLocalMetadata(state.library, state.task.job) && validImageScanPath(path) {
+		options := EffectiveLibraryOptions(state.library)
+		if options.EnableLocalImages && options.EnableEmbeddedArtwork {
+			if _, enabled := state.store.prober.(embeddedArtworkExtractor); enabled {
+				if _, err := tx.Exec(state.task.ctx, `INSERT INTO item_embedded_artwork
+					(item_id, source_revision, probe_version, extraction_version, status, failure_code)
+					SELECT i.id, `+embeddedArtworkSourceRevisionSQL+`, $2, $3, 'none', ''
+					FROM items i WHERE i.id = $1`, id, probe.ProbeVersion, media.EmbeddedArtworkVersion); err != nil {
+					return false, err
+				}
+				inlineAbsentEmbedded = true
+			}
+		}
+	}
+	if freshInsert && knownNoDiskImages && !deferEmbeddedArtwork {
+		deferred.images = false
+	}
+	if freshInsert {
+		if err := recordCatalogChanges(tx, CatalogChange{
+			Kind:               CatalogAdded,
+			ItemID:             id,
+			LibraryID:          state.library.ID,
+			ParentID:           resolved.parentID,
+			IsFolder:           false,
+			IsCollectionFolder: itemType == "CollectionFolder",
+		}); err != nil {
+			return false, err
+		}
+	} else {
+		if err := deactivateInvalidThemeChildren(state.task.ctx, tx, []string{id}); err != nil {
+			return false, err
+		}
+		afterCatalog, err := readScanCatalogItem(state.task.ctx, tx, id)
+		if err != nil {
+			return false, err
+		}
+		if err := recordScanCatalogChange(tx, state.library.ID, beforeCatalog, afterCatalog, state.task.job.ForceProbe); err != nil {
+			return false, err
+		}
+		if err := beforeAuxiliary.record(state.task.ctx, tx, nil); err != nil {
+			return false, err
+		}
+	}
+	if stored.pendingNFO && nfoKind == "" {
+		if _, err := tx.Exec(state.task.ctx, `DELETE FROM local_metadata_ingest WHERE item_id=$1`, id); err != nil {
+			return false, err
+		}
+	} else if err := state.queueScannedNFOImport(tx, id, resolved.parentID, false, *deferred); err != nil {
+		return false, err
+	}
+	if seek {
+		if err := state.queueVideoSeekIngest(tx, id); err != nil {
+			return false, err
+		}
+	}
+	if audioTiming && probe != nil {
+		if err := state.queueAudioTimingIngest(tx, id, probe.ProbeVersion); err != nil {
+			return false, err
+		}
+	}
+	if err := state.queueDolbyVisionVerification(tx, id, dolbyVision); err != nil {
+		return false, err
+	}
+	return inlineAbsentEmbedded, nil
+}
+
+func (state *scanState) commitScannedMediaPrimaryTx(path, relative, fullPath, itemType, nfoKind string,
+	input *scannedMediaInput, resolved scannedMediaResolved, deferred *scanMetadataImport,
+	knownNoDiskImages, deferEmbeddedArtwork, seek, audioTiming bool, dolbyVision []int,
+	checkPair func(pgx.Tx) error, committed *bool) (res scannedMediaCommitResult, resultErr error) {
+	stored, info, probe := input.stored, input.info, input.probe
+	mediaJSON, err := json.Marshal(probe)
+	if err != nil {
+		return res, err
+	}
+	localJSON, err := encodeLocalMetadata(resolved.local)
+	if err != nil {
+		return res, err
+	}
+	id := stored.id
+	if id == "" {
+		id, err = randomID()
+		if err != nil {
+			return res, err
+		}
+	}
+	res.id = id
+	tx, err := state.store.beginOwnedTx(state.task.ctx)
+	if err != nil {
+		return res, err
+	}
+	defer func() {
+		if !*committed {
+			resultErr = errors.Join(resultErr, rollbackSidecarTransaction(tx, resultErr))
+		}
+	}()
+	// Every primary write fences the immutable operation identity before root
+	// or item locks, including independent scans using the synchronous path.
+	relation, err := lockScanPublicationProgress(scanProbeAuthorityTx{ctx: state.task.ctx, tx: tx}, state.task)
+	if err != nil {
+		return res, err
+	}
+	if state.task.job.TaskChildID != "" {
+		res.publicationProgress = &relation
+	}
+	freshInsert := stored.id == "" && input.authority != nil && deferred.nfoReuse == nil
+	if input.authority != nil {
+		// Fresh inserts skip the early storage proof because this transaction
+		// unconditionally executes revalidateScanProbeStorageWithNFO before commit.
+		if err := state.checkScanProbeAuthorityWithRelation(tx, path, input, &relation, freshInsert); err != nil {
+			return res, err
+		}
+	} else if err := state.store.checkScanOperationRootTx(state.task.ctx, tx, state.task, input.primary.row); err != nil {
+		return res, err
+	}
+	var beforeAuxiliary auxiliaryCatalogSnapshot
+	if !freshInsert {
+		res.beforeCatalog, err = readScanCatalogItem(state.task.ctx, tx, id)
+		if err != nil {
+			return res, err
+		}
+		if res.beforeCatalog.present && res.beforeCatalog.change.LibraryID != state.library.ID {
+			return res, fmt.Errorf("%w: scanned item belongs to another library", ErrUnavailable)
+		}
+		if deferred.nfoReuse != nil {
+			if err := deferred.nfoReuse.check(state.task.ctx, tx, input.primary.row); err != nil {
+				return res, err
+			}
+		}
+	}
+	if err := checkPair(tx); err != nil {
+		return res, err
+	}
+	if !freshInsert {
+		beforeAuxiliary, err = readAuxiliaryChildCatalogSnapshot(state.task.ctx, tx, id)
+		if err != nil {
+			return res, err
+		}
+	}
+	if err := state.writeScannedMediaPrimaryRow(tx, id, itemType, fullPath, relative, resolved, info, mediaJSON, localJSON, freshInsert); err != nil {
+		return res, err
+	}
+	res.inlineAbsentEmbed, err = state.writeScannedMediaPostRowMetadata(tx, id, path, itemType, nfoKind, stored, probe, resolved, localJSON,
+		deferred, freshInsert, knownNoDiskImages, deferEmbeddedArtwork, seek, audioTiming, dolbyVision, res.beforeCatalog, beforeAuxiliary)
+	if err != nil {
+		return res, err
+	}
+	candidateProgress := state.task.job
+	if stored.id == "" {
+		candidateProgress.Added++
+	} else {
+		candidateProgress.Updated++
+	}
+	progressInItemTx, committedProgress, err := state.writeScannedMediaProgress(tx, res.publicationProgress, candidateProgress)
+	if err != nil {
+		return res, err
+	}
+	if err := state.revalidateScannedMediaBeforeCommit(tx, path, input, resolved.nfoProof); err != nil {
+		return res, err
+	}
+	if err := tx.Commit(state.task.ctx); err != nil {
+		return res, err
+	}
+	*committed = true
+	savedProgress := candidateProgress
+	if res.publicationProgress != nil {
+		// Probe workers may still read the immutable operation identity. Refresh
+		// accepted progress without rewriting those shared identity fields.
+		state.task.job.Scanned, state.task.job.Added, state.task.job.Updated =
+			committedProgress.Scanned, committedProgress.Added, committedProgress.Updated
+		savedProgress = committedProgress
+	} else {
+		state.task.job.Added, state.task.job.Updated = candidateProgress.Added, candidateProgress.Updated
+	}
+	state.task.recordSavedProgress(savedProgress, time.Now())
+	if progressInItemTx {
+		state.store.notifyScanUpdate()
+	}
+	return res, nil
+}
+
+func (state *scanState) writeScannedMediaProgress(tx pgx.Tx, publicationProgress *taskScanRelation, candidateProgress Job) (bool, Job, error) {
+	if publicationProgress != nil {
+		// The task rows were locked before catalog rows. Publish their accepted
+		// counters atomically with this primary item, without changing memory
+		// until its transaction has actually committed.
+		committedProgress, err := writeScanPublicationProgress(scanProbeAuthorityTx{ctx: state.task.ctx, tx: tx}, *publicationProgress, candidateProgress)
+		if err != nil {
+			return false, Job{}, err
+		}
+		return true, committedProgress, nil
+	}
+	// Independent scans retain their existing primary-item checkpoint.
+	progressInItemTx := false
+	err := tx.QueryRow(state.task.ctx, `UPDATE scan_jobs SET scanned = $2, added = $3, updated = $4
+		WHERE id = $1 AND task_child_id IS NULL AND status = 'Running' AND NOT cancel_requested
+		RETURNING true`, state.task.job.ID, candidateProgress.Scanned, candidateProgress.Added, candidateProgress.Updated).Scan(&progressInItemTx)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// Do not commit a primary item after its scan job stopped accepting
+		// progress; finalization will resolve the terminal job state.
+		return false, Job{}, ErrUnavailable
+	}
+	return progressInItemTx, Job{}, err
+}
+
+func (state *scanState) revalidateScannedMediaBeforeCommit(tx pgx.Tx, path string, input *scannedMediaInput, nfoProof *scannedNFOProof) error {
+	if input.authority != nil {
+		if err := state.task.ctx.Err(); err != nil {
+			return err
+		}
+		if state.store.closing.Load() {
+			return ErrUnavailable
+		}
+		if err := state.revalidateScanProbeStorageWithNFO(tx, path, input, nfoProof); err != nil {
+			return err
+		}
+		if err := state.task.ctx.Err(); err != nil {
+			return err
+		}
+		if state.store.closing.Load() {
+			return ErrUnavailable
+		}
+	} else if err := input.primary.revalidatePublicationNFO(tx, nfoProof); err != nil {
+		return err
+	}
+	if err := state.task.ctx.Err(); err != nil {
+		return err
+	}
+	if state.store.closing.Load() {
+		return ErrUnavailable
+	}
+	return nil
+}
+
+func (state *scanState) finishCommittedScannedMediaSidecars(path, itemType string, input *scannedMediaInput,
+	commitRes scannedMediaCommitResult, deferred scanMetadataImport, obs scannedMediaSidecarObs,
+	deferEmbeddedArtwork bool, completionChecked *bool) error {
+	stored, probe := input.stored, input.probe
+	// A newly allocated ID absent before the successful primary write has no
+	// older subtitle or image rows because both sidecar tables reference items(id).
+	// When the directory listing also verified no subtitle candidates, skip the
+	// redundant empty-subtitle scan, ownership lock, and bitmap existence query.
+	knownNoExistingSubtitles := stored.id == "" && !commitRes.beforeCatalog.present
+	if !(obs.knownNoDiskSubtitles && knownNoExistingSubtitles) {
+		if err := state.scanSubtitles(commitRes.id, path, probe); err != nil {
+			return err
+		}
+	}
+	// A newly allocated ID absent before the successful primary write had no
+	// older image rows: item_images requires an existing item through its FK.
+	// Renames reuse stored.id and must retain that item's captured image state.
+	knownNoLocalImages := stored.id != "" && !stored.hasLocalImages || stored.id == "" && !commitRes.beforeCatalog.present
+	if !deferred.images && !(obs.knownNoDiskImages && stored.id == "" && !commitRes.beforeCatalog.present) {
+		if err := state.scanImagesWithKnownAbsence(commitRes.id, itemType, path, false, knownNoLocalImages); err != nil {
+			return err
+		}
+	}
+	if probe != nil && !commitRes.inlineAbsentEmbed && !deferEmbeddedArtwork {
+		if err := state.scanEmbeddedArtwork(commitRes.id, itemType, path, input.file, *probe); err != nil {
+			return err
+		}
+	}
+	state.recordThemePrimary(path, commitRes.id, itemType)
+	if err := state.recordScanSeen(commitRes.id); err != nil {
+		return err
+	}
+	*completionChecked = true
+	if commitRes.publicationProgress != nil {
+		// A committed primary followed by sidecars has a distinct final task
+		// fence. Keep accepted counters atomic and repair a later cancellation.
+		return state.store.checkCachedTaskScanProgress(state.task)
+	}
+	return state.store.maybePersistProgress(state.task)
+}
+
 func (state *scanState) publishScannedMediaAttempt(path, kind string, current hierarchy, input *scannedMediaInput, committed *bool,
 	rejectNFO, skipNFORecovery bool) (resultErr error) {
 	completionRequired, completionChecked := false, false
@@ -790,74 +1524,22 @@ func (state *scanState) publishScannedMediaAttempt(path, kind string, current hi
 		}
 	}()
 	info, stored, probe := input.info, input.stored, input.probe
-	var err error
-	unchanged := input.unchanged
 	relative := filepath.ToSlash(path)
-	name := cleanName(strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)))
-	itemType, parentID, indexNumber, parentIndex := "Movie", current.parentID, 0, 0
-	parentNumberDefined := false
-	virtualSeriesID, virtualSeriesName := "", ""
-	needVirtualSeries, needVirtualSeason := false, false
-	if kind == "audio" {
-		itemType = "Audio"
-		if current.albumID != "" {
-			parentID = current.albumID
-		}
-		if matches := trackPattern.FindStringSubmatch(name); len(matches) != 0 {
-			indexNumber, _ = strconv.Atoi(matches[1])
-			name = matches[2]
-		}
-		if probe.EmbeddedMusic != nil && probe.EmbeddedMusic.Version == media.CurrentMusicMetadataVersion {
-			if probe.EmbeddedMusic.Title != "" {
-				name = probe.EmbeddedMusic.Title
-			}
-			if validTrackMusic(*probe.EmbeddedMusic) {
-				if probe.EmbeddedMusic.TrackNumber > 0 {
-					indexNumber = probe.EmbeddedMusic.TrackNumber
-				}
-				if probe.EmbeddedMusic.DiscNumber > 0 {
-					parentIndex = probe.EmbeddedMusic.DiscNumber
-				}
-			}
-		}
-	} else {
-		matches := episodePattern.FindStringSubmatch(strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)))
-		if state.library.CollectionType == "tvshows" || (state.library.CollectionType == "mixed" && len(matches) != 0) {
-			itemType = "Episode"
-			if len(matches) != 0 {
-				parentNumberDefined = true
-				parentIndex, _ = strconv.Atoi(matches[2])
-				indexNumber, _ = strconv.Atoi(matches[3])
-				virtualSeriesID = current.seriesID
-				needVirtualSeries = virtualSeriesID == ""
-				if needVirtualSeries {
-					virtualSeriesName = cleanName(matches[1])
-					if virtualSeriesName == "" {
-						virtualSeriesName = filepath.Base(state.root.path)
-					}
-				}
-				parentID = current.seasonID
-				needVirtualSeason = parentID == "" || current.seasonNumber != parentIndex
-			} else if current.seasonID != "" {
-				parentID, parentIndex = current.seasonID, current.seasonNumber
-				parentNumberDefined = true
-			}
-		}
-	}
-	candidates, nfoKind := fileNFOCandidates(path, itemType)
-	deferred := state.metadataImport(path, itemType, false)
-	deferred.index, deferred.parentIndex, deferred.parentDefined = indexNumber, parentIndex, parentNumberDefined
-	pairParent := parentID
-	if needVirtualSeason {
+	cls := state.classifyScannedMedia(path, kind, current, probe)
+	candidates, nfoKind := fileNFOCandidates(path, cls.itemType)
+	deferred := state.metadataImport(path, cls.itemType, false)
+	deferred.index, deferred.parentIndex, deferred.parentDefined = cls.indexNumber, cls.parentIndex, cls.parentNumberDefined
+	pairParent := cls.parentID
+	if cls.needVirtualSeason {
 		pairParent = ""
 	}
 	fullPath := filepath.Join(state.root.path, path)
-	checkDeferredNFO := deferred.nfo && !rejectNFO && unchanged && stored.id != "" && !stored.pendingNFO &&
+	checkDeferredNFO := deferred.nfo && !rejectNFO && input.unchanged && stored.id != "" && !stored.pendingNFO &&
 		stored.rootID == state.root.id && stored.relativePath == relative && stored.path == fullPath &&
-		stored.itemType == itemType && (needVirtualSeason || stored.parentID == parentID) &&
+		stored.itemType == cls.itemType && (cls.needVirtualSeason || stored.parentID == cls.parentID) &&
 		stored.identity != "" && samePersistedFileIdentity(info, stored.identity) &&
 		probe.FileChangeTimeNs > 0 && probe.FileChangeTimeNs == media.FileChangeTime(info)
-	pairSource, nfoProof, err := state.prepareScannedNFO(input, path, itemType, pairParent, &deferred, checkDeferredNFO)
+	pairSource, nfoProof, err := state.prepareScannedNFO(input, path, cls.itemType, pairParent, &deferred, checkDeferredNFO)
 	if err != nil {
 		return err
 	}
@@ -885,589 +1567,53 @@ func (state *scanState) publishScannedMediaAttempt(path, kind string, current hi
 	if err != nil {
 		return err
 	}
-	seek := state.defersVideoSeek(itemType, probe)
-	audioTiming := state.defersAudioTiming(itemType, probe)
-	dolbyVision := state.pendingDolbyVision(itemType, probe)
-	deferEmbeddedArtwork := false
-	if itemType == "Audio" && probe != nil && probeHasAttachedPicture(*probe) && !state.task.job.ForceProbe &&
-		state.store.defersLocalMetadata(state.library, state.task.job) && validImageScanPath(path) {
-		options := EffectiveLibraryOptions(state.library)
-		if options.EnableLocalImages && options.EnableEmbeddedArtwork {
-			if _, enabled := state.store.prober.(embeddedArtworkExtractor); enabled {
-				deferEmbeddedArtwork = true
-			}
-		}
-	}
-	// Sidecar absence is authoritative only while this media pathname still
-	// names the opened file. A concurrent directory move is not NFO deletion.
-	var nfoObservation localNFOObservation
-	var sidecarObservation cachedSidecarObservation
-	var currentInfo os.FileInfo
-	var pathErr error
-	var provedAbsentNFO, knownNoDiskSubtitles, knownNoDiskImages bool
-	writableRecovery := scanIngestVideoLibrary(state.library) && state.store.nfoRecoveryWritable(state.root)
-	var verifiedStoredImages bool
+	seek := state.defersVideoSeek(cls.itemType, probe)
+	audioTiming := state.defersAudioTiming(cls.itemType, probe)
+	dolbyVision := state.pendingDolbyVision(cls.itemType, probe)
+	deferEmbeddedArtwork := state.shouldDeferEmbeddedArtwork(path, cls.itemType, probe)
 	warmHint := input.warmImageHint
 	if warmHint != nil && warmHint.id != stored.id {
 		warmHint = nil
 	}
-	if err := input.primary.runPublicationMetadata(input.primary.publicationIO, func(ctx context.Context) error {
-		var err error
-		switch {
-		case checkDeferredNFO && nfoProof != nil:
-			nfoObservation, err = nfoProof.observe(ctx, state.opened, candidates, path, itemType, writableRecovery && !skipNFORecovery)
-		case deferred.nfo || !EffectiveLibraryOptions(state.library).EnableLocalMetadata:
-			// Pending or disabled is not evidence of absence.
-			nfoObservation.disabled = true
-		case rejectNFO:
-			nfoObservation.invalid = true
-		case nfoProof != nil:
-			nfoObservation, err = nfoProof.observe(ctx, state.opened, candidates, path, itemType, writableRecovery && !skipNFORecovery)
-		default:
-			nfoObservation, err = state.observeLocalNFO(ctx, candidates, nfoKind)
-		}
-		if err != nil {
-			return err
-		}
-		if walkAbsentLease != nil || (dirLease != nil && (dirLease.walkSubtitles != nil || dirLease.walkImages != nil)) {
-			if dirStat, statErr := state.opened.Lstat(directoryPath); statErr == nil {
-				if walkAbsentLease != nil && nfoProof != nil && sameSubtitleDirectoryInfo(walkAbsentLease.info, dirStat) {
-					entries := make([]nfoIngestEntry, 0, len(candidates))
-					for _, candidate := range candidates {
-						entries = append(entries, nfoIngestEntry{name: filepath.Base(candidate)})
-					}
-					nfoProof.nfo = nfoIngestProof{directory: dirStat, entries: entries}
-					provedAbsentNFO = true
-				}
-				if state.cacheWalkSubtitlesAbsent(directoryPath, dirStat, path) {
-					knownNoDiskSubtitles = true
-				}
-				if EffectiveLibraryOptions(state.library).EnableLocalImages {
-					if state.cacheWalkImagesAbsent(directoryPath, dirStat, itemType, path, false) {
-						knownNoDiskImages = true
-					} else if warmHint != nil && !warmHint.pendingImages && stored.hasLocalImages && warmHint.imagesPrefetched {
-						verifiedStoredImages = state.verifyWarmLocalImagesUnchanged(directoryPath, dirStat, itemType, path, false, warmHint.storedImages)
-					}
-				}
-			}
-		}
-		currentInfo, pathErr = state.opened.Lstat(path)
-		if unchanged && stored.id != "" && (deferred.images || !stored.hasLocalImages) && pathErr == nil && sameMediaSourceFile(info, currentInfo) {
-			sidecarObservation, err = state.observeCachedSidecarAbsence(ctx, path, itemType, probe, currentInfo, deferred.images)
-			if err != nil {
-				return err
-			}
-			// Sidecar observation may have overlapped a media replacement; re-stat
-			// only when that observation actually ran.
-			currentInfo, pathErr = state.opened.Lstat(path)
-		}
-		return ctx.Err()
-	}); err != nil {
-		if scanProbeSourceChangedOnly(err) || scanPublicationErrorOnly(err, errScannedNFOChanged) {
-			return err
-		}
-		return scanReadFailure(err)
+	// Sidecar absence is authoritative only while this media pathname still
+	// names the opened file. A concurrent directory move is not NFO deletion.
+	obs, err := state.observeScannedMediaSidecars(path, directoryPath, cls.itemType, nfoKind, candidates,
+		input, deferred, nfoProof, checkDeferredNFO, rejectNFO, skipNFORecovery, walkAbsentLease, dirLease, warmHint)
+	if err != nil {
+		return err
 	}
-	if sidecarObservation.sourceChanged || pathErr != nil || !currentInfo.Mode().IsRegular() || !sameMediaSourceFile(info, currentInfo) {
+	if obs.sidecarObservation.sourceChanged || obs.pathErr != nil || !obs.currentInfo.Mode().IsRegular() || !sameMediaSourceFile(info, obs.currentInfo) {
 		state.warnings++
 		return state.store.persistProgress(state.task)
 	}
-	if provedAbsentNFO {
+	if obs.provedAbsentNFO {
 		deferred.nfo = false
 	}
-	// Hierarchy selection is computed above, but source rejection must precede
-	// every virtual-folder write for cached and newly probed media alike.
-	if needVirtualSeries {
-		virtualSeriesID, err = state.folder(tvVirtualSeriesPath(virtualSeriesName), "", virtualSeriesName, "Series", state.library.ID, 0)
-		if err != nil {
-			return err
-		}
-	}
-	if needVirtualSeason {
-		parentID, err = state.folder(fmt.Sprintf("//season/%s/%d", virtualSeriesID, parentIndex), "", fmt.Sprintf("Season %d", parentIndex), "Season", virtualSeriesID, parentIndex)
-		if err != nil {
-			return err
-		}
-	}
-	if checkDeferredNFO && nfoProof != nil {
-		// A flat episode's virtual parent is known only after hierarchy publication.
-		accepted, reuse := reusableScannedNFO(stored.local, nfoObservation, nfoProof.nfo, nfoKind, itemType, binding, deferred)
-		if stored.parentID == parentID && reuse {
-			deferred.nfoReuse = &scannedNFOReuse{id: stored.id, relative: relative, path: stored.path,
-				itemType: itemType, parentID: parentID, local: stored.local}
-			deferred.reuseAcceptedNFO()
-			if writableRecovery && !skipNFORecovery {
-				state.captureScannedNFORecovery(&deferred, input.primary.row, path, itemType, false, nfoObservation, &nfoProof.nfo, accepted, media.FileChangeTime(info))
-			}
-		}
-		// The fast visit either keeps the accepted layer or queues its import;
-		// it does not apply the re-read NFO as new metadata.
-		nfoObservation = localNFOObservation{disabled: true}
-	}
-	local, rejected := state.applyScannedNFO(nfoObservation, nfoKind, stored.local, binding)
-	if rejected && nfoKind != "" && scanIngestVideoLibrary(state.library) && nfoProof == nil && validImageScanPath(path) {
-		// A synchronous scan can detect a reject on its first ordinary visit.
-		// The completed scan authorizes the importer to independently confirm
-		// damage. This transaction asserts the directory, not the rejected bytes.
-		directory := filepath.Dir(path)
-		if info := state.directoryIdentities[directory]; info != nil && info.IsDir() {
-			deferred.directoryIdentity = fileIdentity(info)
-			if deferred.directoryIdentity != "" {
-				nfoProof = &scannedNFOProof{directory: directory, identity: deferred.directoryIdentity}
-			}
-		}
-	}
-	if deferred.nfo && stored.id != "" && !stored.pendingNFO {
-		deferred.nfoCheck = scanNFOPending
-	}
-	if nfoProof != nil && nfoKind != "" {
-		switch {
-		case deferred.nfo:
-			deferred.nfoCheck = scanNFOPending
-		case rejected || nfoObservation.disabled && (stored.pendingNFO || stored.local.pair != nil && local.pair == nil):
-			deferred.nfoCheck = scanNFOPending
-		case !nfoObservation.disabled && (stored.pendingNFO || local.pair != nil || stored.local.pair != nil):
-			deferred.nfoCheck = scanNFOVerified
-		}
-		if !nfoObservation.disabled && !rejected && scanIngestVideoLibrary(state.library) && (stored.pendingNFO || writableRecovery) {
-			state.captureScannedNFORecovery(&deferred, input.primary.row, path, itemType, false, nfoObservation, &nfoProof.nfo, local, media.FileChangeTime(info))
-		}
-	}
-	if nfoProof != nil && deferred.nfoReuse == nil && !provedAbsentNFO && (nfoObservation.disabled || rejected) {
-		// No candidate identity is asserted on a pending scan. The directory
-		// still has to be the one captured by the walker and queued for retry.
-		nfoProof.nfo = nfoIngestProof{}
+	resolved, err := state.resolveScannedMediaMetadata(path, relative, fullPath, nfoKind, cls,
+		input, binding, &deferred, nfoProof, obs, checkDeferredNFO, skipNFORecovery)
+	if err != nil {
+		return err
 	}
 	checkPair := func(tx pgx.Tx) error {
-		return pairSource.checkBinding(state.task.ctx, tx, local.pair, errScannedNFOChanged)
+		return pairSource.checkBinding(state.task.ctx, tx, resolved.local.pair, errScannedNFOChanged)
 	}
-	if itemType == "Episode" {
-		local, indexNumber, parentIndex = state.episodeNumbering(local, indexNumber, parentIndex, parentNumberDefined)
+	if stored.id != "" && !resolved.changed {
+		return state.finishUnchangedScannedMedia(path, cls.itemType, input, deferred, obs, warmHint,
+			seek, audioTiming, dolbyVision, deferEmbeddedArtwork, resolved.nfoProof, checkPair, &completionRequired, &completionChecked)
 	}
-	name, sortName, overview := describeFromLocal(name, local)
-	previousName, previousSort, previousOverview := stored.name, stored.sortName, stored.overview
-	previousIndex, previousParentIndex := stored.indexNumber, stored.parentIndexNumber
-	if stored.automatic != nil {
-		previousName, previousSort, previousOverview = stored.automatic.Name, stored.automatic.SortName, stored.automatic.Overview
-		if stored.itemType == "Episode" || stored.itemType == "Audio" {
-			previousIndex, previousParentIndex = 0, 0
-			if stored.automatic.IndexNumber != nil {
-				previousIndex = *stored.automatic.IndexNumber
-			}
-			if stored.automatic.ParentIndexNumber != nil {
-				previousParentIndex = *stored.automatic.ParentIndexNumber
-			}
-		}
-	}
-	// Compare accepted automatic facts, not the overlaid display fields. A
-	// manual title or episode number must not make every cached scan a write.
-	// The existing stored-file query captures the generated or retained explicit
-	// key with the same snapshot as automatic metadata and settings. Compare it
-	// only when the source Name is unchanged and has no explicit NFO sort title.
-	// Publication still derives from the complete incoming name under the current
-	// owner transaction.
-	comparisonSortName := sortName
-	if previousName == name && (local.value == nil || local.value.SortName == "") && stored.scanSortName != nil {
-		comparisonSortName = *stored.scanSortName
-	}
-	changed := !unchanged || stored.path != fullPath || stored.parentID != parentID || previousName != name || stored.itemType != itemType ||
-		previousSort != comparisonSortName || previousOverview != overview || previousIndex != indexNumber || previousParentIndex != parentIndex ||
-		stored.local.hash != local.hash || stored.local.path != local.path || !stored.local.pair.same(local.pair) || !reflect.DeepEqual(stored.local.value, local.value)
-	if stored.id != "" && !changed {
-		completionRequired = state.task.job.TaskChildID != ""
-		var imagesProvenUnchanged bool
-		if warmHint != nil && !warmHint.pendingImages {
-			_, extractorEnabled := state.store.prober.(embeddedArtworkExtractor)
-			needsDeferredEmbeddedArt := itemType == "Audio" && warmHint.hasAttachedPicture && !warmHint.hasCachedEmbeddedArt &&
-				extractorEnabled && EffectiveLibraryOptions(state.library).EnableLocalImages && EffectiveLibraryOptions(state.library).EnableEmbeddedArtwork
-			imagesProvenUnchanged = !needsDeferredEmbeddedArt &&
-				((!stored.hasLocalImages && knownNoDiskImages) || (deferred.images && stored.hasLocalImages && verifiedStoredImages))
-			if deferred.images && imagesProvenUnchanged {
-				deferred.images = false
-			}
-		}
-		if err := state.queueCachedIngestWork(stored, path, input.primary, deferred, seek, audioTiming, dolbyVision, nfoProof, checkPair); err != nil {
-			return err
-		}
-		sidecarsUnchanged := false
-		if sidecarObservation.absent {
-			state.retainCachedSidecarObservation(sidecarObservation)
-			// The observation has released its phase and every new descriptor.
-			// Any active subtitle row needs the ordinary deletion transaction.
-			sidecarsUnchanged, err = state.cachedSubtitleScanEmpty(stored.id, path, sidecarObservation.primary)
-			if err != nil {
-				return err
-			}
-		}
-		if !sidecarsUnchanged {
-			if err := state.scanSubtitles(stored.id, path, probe); err != nil {
-				return err
-			}
-		}
-		combineCompletion := !deferred.images && !imagesProvenUnchanged && state.task.job.TaskChildID != "" && !stored.hasLocalImages &&
-			EffectiveLibraryOptions(state.library).EnableLocalImages
-		if !deferred.images && !combineCompletion && !imagesProvenUnchanged {
-			if sidecarsUnchanged {
-				if EffectiveLibraryOptions(state.library).EnableLocalImages {
-					if err := state.store.CheckOwnership(state.task.ctx); err != nil {
-						return err
-					}
-				}
-			} else {
-				if err := state.scanImagesWithKnownAbsence(stored.id, itemType, path, false, !stored.hasLocalImages); err != nil {
-					return err
-				}
-			}
-		}
-		if probe != nil && !(deferEmbeddedArtwork && deferred.images) {
-			if err := state.scanEmbeddedArtwork(stored.id, itemType, path, input.file, *probe); err != nil {
-				return err
-			}
-		}
-		state.recordThemePrimary(path, stored.id, itemType)
-		if err := state.recordScanSeen(stored.id); err != nil {
-			return err
-		}
-		checked := false
-		if combineCompletion {
-			// Only a task-owned visit with no stored local images moves images
-			// last. Apply the checkpoint policy after complete stable absence;
-			// no sidecar or staging write follows this completion boundary.
-			completionCheck := func() error {
-				completionChecked = true
-				err := state.store.maybePersistProgress(state.task)
-				checked = err == nil
-				return err
-			}
-			if sidecarsUnchanged {
-				if err := completionCheck(); err != nil {
-					return err
-				}
-			} else {
-				if err := state.scanImagesWithKnownAbsence(stored.id, itemType, path, false, true, completionCheck); err != nil {
-					return err
-				}
-			}
-		}
-		// Long sidecar observations can make the checkpoint due after entry.
-		// Cached visits otherwise retain their counters in memory.
-		if checked {
-			return state.task.ctx.Err()
-		}
-		completionChecked = true
-		return state.store.maybePersistProgress(state.task)
-	}
-	if itemType == "Audio" || stored.itemType == "Audio" {
+	if cls.itemType == "Audio" || stored.itemType == "Audio" {
 		state.queueMusicParent(stored.parentID)
-		state.queueMusicParent(parentID)
+		state.queueMusicParent(resolved.parentID)
 	}
-	mediaJSON, err := json.Marshal(probe)
+	commitRes, err := state.commitScannedMediaPrimaryTx(path, relative, fullPath, cls.itemType, nfoKind,
+		input, resolved, &deferred, obs.knownNoDiskImages, deferEmbeddedArtwork, seek, audioTiming, dolbyVision, checkPair, committed)
 	if err != nil {
 		return err
 	}
-	localJSON, err := encodeLocalMetadata(local)
-	if err != nil {
-		return err
-	}
-	id := stored.id
-	if id == "" {
-		id, err = randomID()
-		if err != nil {
-			return err
-		}
-	}
-	tx, err := state.store.beginOwnedTx(state.task.ctx)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if !*committed {
-			resultErr = errors.Join(resultErr, rollbackSidecarTransaction(tx, resultErr))
-		}
-	}()
-	// Every primary write fences the immutable operation identity before root
-	// or item locks, including independent scans using the synchronous path.
-	relation, err := lockScanPublicationProgress(scanProbeAuthorityTx{ctx: state.task.ctx, tx: tx}, state.task)
-	if err != nil {
-		return err
-	}
-	var publicationProgress *taskScanRelation
-	if state.task.job.TaskChildID != "" {
-		publicationProgress = &relation
-	}
-	freshInsert := stored.id == "" && input.authority != nil && deferred.nfoReuse == nil
-	if input.authority != nil {
-		// Fresh inserts skip the early storage proof because this transaction
-		// unconditionally executes revalidateScanProbeStorageWithNFO before commit.
-		if err := state.checkScanProbeAuthorityWithRelation(tx, path, input, &relation, freshInsert); err != nil {
-			return err
-		}
-	} else if err := state.store.checkScanOperationRootTx(state.task.ctx, tx, state.task, input.primary.row); err != nil {
-		return err
-	}
-	var beforeCatalog scanCatalogSnapshot
-	var beforeAuxiliary auxiliaryCatalogSnapshot
-	if !freshInsert {
-		beforeCatalog, err = readScanCatalogItem(state.task.ctx, tx, id)
-		if err != nil {
-			return err
-		}
-		if beforeCatalog.present && beforeCatalog.change.LibraryID != state.library.ID {
-			return fmt.Errorf("%w: scanned item belongs to another library", ErrUnavailable)
-		}
-		if deferred.nfoReuse != nil {
-			if err := deferred.nfoReuse.check(state.task.ctx, tx, input.primary.row); err != nil {
-				return err
-			}
-		}
-	}
-	if err := checkPair(tx); err != nil {
-		return err
-	}
-	if !freshInsert {
-		beforeAuxiliary, err = readAuxiliaryChildCatalogSnapshot(state.task.ctx, tx, id)
-		if err != nil {
-			return err
-		}
-	}
-	if freshInsert {
-		// Plain INSERT proves via the primary key that id was absent before this
-		// write, guaranteeing empty prior catalog, auxiliary, entity, and sidecar state.
-		_, err = tx.Exec(state.task.ctx, `INSERT INTO items
-			(id, library_id, root_id, parent_id, name, sort_name, type, path, relative_path,
-			 index_number, parent_index_number, media, file_identity, file_size, modified_at,
-			 overview, local_metadata, local_metadata_hash, local_metadata_path)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
-			id, state.library.ID, state.root.id,
-			parentID, name, sortName, itemType, fullPath, relative, indexNumber, parentIndex,
-			mediaJSON, fileIdentity(info), info.Size(), catalogModifiedTime(info), overview, localJSON, local.hash, local.path)
-	} else {
-		// Repeating the same facts need not change the item version. A successful
-		// forced probe still repairs associations and publishes accepted progress below.
-		_, err = tx.Exec(state.task.ctx, `INSERT INTO items
-			(id, library_id, root_id, parent_id, name, sort_name, type, path, relative_path,
-			 index_number, parent_index_number, media, file_identity, file_size, modified_at,
-			 overview, local_metadata, local_metadata_hash, local_metadata_path)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
-			ON CONFLICT (id) DO UPDATE SET root_id = EXCLUDED.root_id, parent_id = EXCLUDED.parent_id,
-			 name = EXCLUDED.name, sort_name = EXCLUDED.sort_name, type = EXCLUDED.type, path = EXCLUDED.path,
-			 is_folder = false,
-			 relative_path = EXCLUDED.relative_path, index_number = EXCLUDED.index_number,
-			 parent_index_number = EXCLUDED.parent_index_number, media = EXCLUDED.media,
-			 overview = EXCLUDED.overview, local_metadata = EXCLUDED.local_metadata,
-			 local_metadata_hash = EXCLUDED.local_metadata_hash, local_metadata_path = EXCLUDED.local_metadata_path,
-			 file_identity = EXCLUDED.file_identity, file_size = EXCLUDED.file_size,
-			 modified_at = EXCLUDED.modified_at, updated_at = now()
-			WHERE ROW(items.root_id, items.parent_id, items.name, items.sort_name, items.type, items.path,
-				items.is_folder, items.relative_path, items.index_number, items.parent_index_number, items.media,
-				items.overview, items.local_metadata, items.local_metadata_hash, items.local_metadata_path,
-				items.file_identity, items.file_size, items.modified_at)
-			IS DISTINCT FROM ROW(EXCLUDED.root_id, EXCLUDED.parent_id, EXCLUDED.name, EXCLUDED.sort_name,
-				EXCLUDED.type, EXCLUDED.path, false, EXCLUDED.relative_path, EXCLUDED.index_number,
-				EXCLUDED.parent_index_number, EXCLUDED.media, EXCLUDED.overview, EXCLUDED.local_metadata,
-				EXCLUDED.local_metadata_hash, EXCLUDED.local_metadata_path, EXCLUDED.file_identity,
-				EXCLUDED.file_size, EXCLUDED.modified_at)`, id, state.library.ID, state.root.id,
-			parentID, name, sortName, itemType, fullPath, relative, indexNumber, parentIndex,
-			mediaJSON, fileIdentity(info), info.Size(), catalogModifiedTime(info), overview, localJSON, local.hash, local.path)
-	}
-	if err != nil {
-		return err
-	}
-	_, hasMusicSource := musicSourceFromProbe(probe)
-	if !freshInsert || (itemType == "Audio" && hasMusicSource) {
-		if err := writeScannedMusicSource(state.task.ctx, tx, id, itemType, probe); err != nil {
-			return err
-		}
-	}
-	// A successful explicit refresh also repairs derived entity associations
-	// from the accepted projection, retaining the current overrides and locks.
-	if freshInsert && (!hasMusicSource || itemType != "Audio") && len(localJSON) == 0 {
-		if err := syncFreshOrdinaryNoNFOMetadata(state.task.ctx, tx, id, name); err != nil {
-			return err
-		}
-	} else if err := syncScannedMetadata(state.task.ctx, tx, id, scannedMetadataOptions{ForceEntities: stored.id == "" || state.task.job.ForceProbe}); err != nil {
-		return err
-	}
-	// A freshly inserted Audio item whose verified probe contains no attached
-	// picture stream can record its explicit 'none' embedded-artwork cache state
-	// inside the primary transaction instead of taking a second sidecar read and
-	// owned write transaction after commit.
-	inlineAbsentEmbedded := false
-	if freshInsert && itemType == "Audio" && probe != nil && probe.ProbeVersion >= media.CurrentProbeVersion &&
-		!probeHasAttachedPicture(*probe) && state.store.defersLocalMetadata(state.library, state.task.job) && validImageScanPath(path) {
-		options := EffectiveLibraryOptions(state.library)
-		if options.EnableLocalImages && options.EnableEmbeddedArtwork {
-			if _, enabled := state.store.prober.(embeddedArtworkExtractor); enabled {
-				if _, err := tx.Exec(state.task.ctx, `INSERT INTO item_embedded_artwork
-					(item_id, source_revision, probe_version, extraction_version, status, failure_code)
-					SELECT i.id, `+embeddedArtworkSourceRevisionSQL+`, $2, $3, 'none', ''
-					FROM items i WHERE i.id = $1`, id, probe.ProbeVersion, media.EmbeddedArtworkVersion); err != nil {
-					return err
-				}
-				inlineAbsentEmbedded = true
-			}
-		}
-	}
-	if freshInsert && knownNoDiskImages && !deferEmbeddedArtwork {
-		deferred.images = false
-	}
-	if freshInsert {
-		if err := recordCatalogChanges(tx, CatalogChange{
-			Kind:               CatalogAdded,
-			ItemID:             id,
-			LibraryID:          state.library.ID,
-			ParentID:           parentID,
-			IsFolder:           false,
-			IsCollectionFolder: itemType == "CollectionFolder",
-		}); err != nil {
-			return err
-		}
-	} else {
-		if err := deactivateInvalidThemeChildren(state.task.ctx, tx, []string{id}); err != nil {
-			return err
-		}
-		afterCatalog, err := readScanCatalogItem(state.task.ctx, tx, id)
-		if err != nil {
-			return err
-		}
-		if err := recordScanCatalogChange(tx, state.library.ID, beforeCatalog, afterCatalog, state.task.job.ForceProbe); err != nil {
-			return err
-		}
-		if err := beforeAuxiliary.record(state.task.ctx, tx, nil); err != nil {
-			return err
-		}
-	}
-	if stored.pendingNFO && nfoKind == "" {
-		if _, err := tx.Exec(state.task.ctx, `DELETE FROM local_metadata_ingest WHERE item_id=$1`, id); err != nil {
-			return err
-		}
-	} else if err := state.queueScannedNFOImport(tx, id, parentID, false, deferred); err != nil {
-		return err
-	}
-	if seek {
-		if err := state.queueVideoSeekIngest(tx, id); err != nil {
-			return err
-		}
-	}
-	if audioTiming && probe != nil {
-		if err := state.queueAudioTimingIngest(tx, id, probe.ProbeVersion); err != nil {
-			return err
-		}
-	}
-	if err := state.queueDolbyVisionVerification(tx, id, dolbyVision); err != nil {
-		return err
-	}
-	candidateProgress := state.task.job
-	if stored.id == "" {
-		candidateProgress.Added++
-	} else {
-		candidateProgress.Updated++
-	}
-	progressInItemTx := false
-	var committedProgress Job
-	if publicationProgress != nil {
-		// The task rows were locked before catalog rows. Publish their accepted
-		// counters atomically with this primary item, without changing memory
-		// until its transaction has actually committed.
-		committedProgress, err = writeScanPublicationProgress(scanProbeAuthorityTx{ctx: state.task.ctx, tx: tx}, *publicationProgress, candidateProgress)
-		if err != nil {
-			return err
-		}
-		progressInItemTx = true
-	} else {
-		// Independent scans retain their existing primary-item checkpoint.
-		err = tx.QueryRow(state.task.ctx, `UPDATE scan_jobs SET scanned = $2, added = $3, updated = $4
-			WHERE id = $1 AND task_child_id IS NULL AND status = 'Running' AND NOT cancel_requested
-			RETURNING true`, state.task.job.ID, candidateProgress.Scanned, candidateProgress.Added, candidateProgress.Updated).Scan(&progressInItemTx)
-		if errors.Is(err, pgx.ErrNoRows) {
-			// Do not commit a primary item after its scan job stopped accepting
-			// progress; finalization will resolve the terminal job state.
-			return ErrUnavailable
-		} else if err != nil {
-			return err
-		}
-	}
-	if input.authority != nil {
-		if err := state.task.ctx.Err(); err != nil {
-			return err
-		}
-		if state.store.closing.Load() {
-			return ErrUnavailable
-		}
-		if err := state.revalidateScanProbeStorageWithNFO(tx, path, input, nfoProof); err != nil {
-			return err
-		}
-		if err := state.task.ctx.Err(); err != nil {
-			return err
-		}
-		if state.store.closing.Load() {
-			return ErrUnavailable
-		}
-	} else if err := input.primary.revalidatePublicationNFO(tx, nfoProof); err != nil {
-		return err
-	}
-	if err := state.task.ctx.Err(); err != nil {
-		return err
-	}
-	if state.store.closing.Load() {
-		return ErrUnavailable
-	}
-	if err := tx.Commit(state.task.ctx); err != nil {
-		return err
-	}
-	*committed = true
-	savedProgress := candidateProgress
-	if publicationProgress != nil {
-		// Probe workers may still read the immutable operation identity. Refresh
-		// accepted progress without rewriting those shared identity fields.
-		state.task.job.Scanned, state.task.job.Added, state.task.job.Updated =
-			committedProgress.Scanned, committedProgress.Added, committedProgress.Updated
-		savedProgress = committedProgress
-	} else {
-		state.task.job.Added, state.task.job.Updated = candidateProgress.Added, candidateProgress.Updated
-	}
-	state.task.recordSavedProgress(savedProgress, time.Now())
-	if progressInItemTx {
-		state.store.notifyScanUpdate()
-	}
-	if publicationProgress != nil {
+	if commitRes.publicationProgress != nil {
 		completionRequired = true
 	}
-	// A newly allocated ID absent before the successful primary write has no
-	// older subtitle or image rows because both sidecar tables reference items(id).
-	// When the directory listing also verified no subtitle candidates, skip the
-	// redundant empty-subtitle scan, ownership lock, and bitmap existence query.
-	knownNoExistingSubtitles := stored.id == "" && !beforeCatalog.present
-	if !(knownNoDiskSubtitles && knownNoExistingSubtitles) {
-		if err := state.scanSubtitles(id, path, probe); err != nil {
-			return err
-		}
-	}
-	// A newly allocated ID absent before the successful primary write had no
-	// older image rows: item_images requires an existing item through its FK.
-	// Renames reuse stored.id and must retain that item's captured image state.
-	knownNoLocalImages := stored.id != "" && !stored.hasLocalImages || stored.id == "" && !beforeCatalog.present
-	if !deferred.images && !(knownNoDiskImages && stored.id == "" && !beforeCatalog.present) {
-		if err := state.scanImagesWithKnownAbsence(id, itemType, path, false, knownNoLocalImages); err != nil {
-			return err
-		}
-	}
-	if probe != nil && !inlineAbsentEmbedded && !deferEmbeddedArtwork {
-		if err := state.scanEmbeddedArtwork(id, itemType, path, input.file, *probe); err != nil {
-			return err
-		}
-	}
-	state.recordThemePrimary(path, id, itemType)
-	if err := state.recordScanSeen(id); err != nil {
-		return err
-	}
-	completionChecked = true
-	if publicationProgress != nil {
-		// A committed primary followed by sidecars has a distinct final task
-		// fence. Keep accepted counters atomic and repair a later cancellation.
-		return state.store.checkCachedTaskScanProgress(state.task)
-	}
-	return state.store.maybePersistProgress(state.task)
+	return state.finishCommittedScannedMediaSidecars(path, cls.itemType, input, commitRes, deferred, obs, deferEmbeddedArtwork, &completionChecked)
 }
 
 func (state *scanState) folder(relative, path, name, itemType, parentID string, indexNumber int, nfoRelative ...string) (string, error) {

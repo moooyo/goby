@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/moooyo/goby/internal/library/storagepaths"
 	"github.com/moooyo/goby/internal/media"
 )
 
@@ -320,13 +321,13 @@ func validateMediaSource(snapshot indexedMediaSource) error {
 }
 
 func validMediaSourceRelativePath(path string) bool {
-	return path != "" && filepath.IsLocal(path) && !hasTraversal(path) && !strings.ContainsAny(path, "\\\x00")
+	return storagepaths.ValidMediaSourceRelative(path)
 }
 
 // Registered roots use Linux path components, where a backslash is a literal
 // name character. Media item paths retain their separate catalog restrictions.
 func validLibraryRootRelativePath(path string) bool {
-	return path != "" && filepath.IsLocal(path) && !hasTraversal(path) && !strings.ContainsRune(path, '\x00')
+	return storagepaths.ValidLibraryRootRelative(path)
 }
 
 func mediaSnapshotTag(snapshot indexedMediaSource) string {

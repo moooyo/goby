@@ -34,7 +34,7 @@ func TestScanSpoolEntryBatchPreservesBytesAndOffsets(t *testing.T) {
 	for _, count := range []int{0, 1, 63, 64, 65, 128, 135} {
 		t.Run(strconv.Itoa(count), func(t *testing.T) {
 			destination := &scanSpoolBatchTestWriter{}
-			writer := scanSpoolEntryBatchWriter{writer: destination, offset: 97}
+			writer := scanSpoolEntryBatchWriter{Writer: destination, Offset: 97}
 			var expected []byte
 			for index := 0; index < count; index++ {
 				var entry [scanSpoolEntrySize]byte
@@ -42,14 +42,14 @@ func TestScanSpoolEntryBatchPreservesBytesAndOffsets(t *testing.T) {
 					entry[position] = byte(index + position)
 				}
 				expected = append(expected, entry[:]...)
-				if err := writer.write(entry); err != nil {
+				if err := writer.Write(entry); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if err := writer.flush(); err != nil {
+			if err := writer.Flush(); err != nil {
 				t.Fatal(err)
 			}
-			if err := writer.flush(); err != nil {
+			if err := writer.Flush(); err != nil {
 				t.Fatal(err)
 			}
 			if want := (count + scanSpoolWriteBatchEntries - 1) / scanSpoolWriteBatchEntries; len(destination.writes) != want {
@@ -57,12 +57,12 @@ func TestScanSpoolEntryBatchPreservesBytesAndOffsets(t *testing.T) {
 			}
 			var actual []byte
 			for _, written := range destination.writes {
-				if written.offset != 97+int64(len(actual)) || len(written.data) > len(writer.buffer) || len(written.data)%scanSpoolEntrySize != 0 {
+				if written.offset != 97+int64(len(actual)) || len(written.data) > len(writer.Buffer) || len(written.data)%scanSpoolEntrySize != 0 {
 					t.Fatalf("invalid bounded write at %d with %d bytes", written.offset, len(written.data))
 				}
 				actual = append(actual, written.data...)
 			}
-			if !bytes.Equal(actual, expected) || writer.offset != 97+int64(len(expected)) || writer.used != 0 {
+			if !bytes.Equal(actual, expected) || writer.Offset != 97+int64(len(expected)) || writer.Used != 0 {
 				t.Fatal("batching changed entry bytes or final write position")
 			}
 		})
@@ -80,16 +80,16 @@ func TestScanSpoolEntryBatchRejectsShortAndFailedWrites(t *testing.T) {
 		for _, count := range []int{1, scanSpoolWriteBatchEntries} {
 			t.Run(scenario.name+"/"+strconv.Itoa(count), func(t *testing.T) {
 				destination := &scanSpoolBatchTestWriter{short: scenario.short, err: scenario.err}
-				writer := scanSpoolEntryBatchWriter{writer: destination, offset: 97}
+				writer := scanSpoolEntryBatchWriter{Writer: destination, Offset: 97}
 				var err error
 				for index := 0; index < count && err == nil; index++ {
-					err = writer.write([scanSpoolEntrySize]byte{})
+					err = writer.Write([scanSpoolEntrySize]byte{})
 				}
 				if err == nil {
-					err = writer.flush()
+					err = writer.Flush()
 				}
-				if !errors.Is(err, scenario.want) || len(destination.writes) != 1 || writer.offset != 97 {
-					t.Fatalf("failed write advanced its accepted position: offset=%d, writes=%d, error=%v", writer.offset, len(destination.writes), err)
+				if !errors.Is(err, scenario.want) || len(destination.writes) != 1 || writer.Offset != 97 {
+					t.Fatalf("failed write advanced its accepted position: offset=%d, writes=%d, error=%v", writer.Offset, len(destination.writes), err)
 				}
 			})
 		}

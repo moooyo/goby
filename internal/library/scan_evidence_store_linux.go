@@ -96,5 +96,5 @@ func scanEvidencePersistentHandle(root *os.Root) (int32, []byte, error) {
 	if !supported {
 		return 0, nil, nil
 	}
-	return identity.handleType, []byte(identity.bytes), nil
+	return identity.HandleType, []byte(identity.Bytes), nil
 }

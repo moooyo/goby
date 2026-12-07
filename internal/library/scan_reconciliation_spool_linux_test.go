@@ -77,31 +77,31 @@ func TestScanReconciliationSpoolPreservesExactRawNames(t *testing.T) {
 	root := scanEvidenceTestAttach(t, evidence, "root", directory)
 	scanEvidenceTestRecord(t, evidence, "root", ".", root)
 	scanEvidenceTestComplete(t, evidence, "root", ".")
-	record, err := evidence.spool.open("root", ".", os.O_RDONLY)
+	record, err := evidence.spool.Open("root", ".", os.O_RDONLY)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer record.file.Close()
+	defer record.File.Close()
 	sort.Strings(names)
-	if record.count != len(names) {
-		t.Fatalf("raw member count = %d, want %d", record.count, len(names))
+	if record.Count != len(names) {
+		t.Fatalf("raw member count = %d, want %d", record.Count, len(names))
 	}
 	for index, name := range names {
-		entry, err := record.entry(index)
-		if err != nil || entry.name != name {
-			t.Fatalf("raw member %d = %q, want %q: %v", index, entry.name, name, err)
+		entry, err := record.Entry(index)
+		if err != nil || entry.Name != name {
+			t.Fatalf("raw member %d = %q, want %q: %v", index, entry.Name, name, err)
 		}
-		entry, position, found, err := record.lookup(name)
-		if err != nil || !found || position != index || entry.name != name {
-			t.Fatalf("exact lookup %q changed its bytes or index: %q, %d, %v, %v", name, entry.name, position, found, err)
+		entry, position, found, err := record.Lookup(name)
+		if err != nil || !found || position != index || entry.Name != name {
+			t.Fatalf("exact lookup %q changed its bytes or index: %q, %d, %v, %v", name, entry.Name, position, found, err)
 		}
 	}
 	for _, name := range []string{"a\xfd", "a\ufffd\ufffd", "line", strings.Repeat("n", 254)} {
-		if _, _, found, err := record.lookup(name); err != nil || found {
+		if _, _, found, err := record.Lookup(name); err != nil || found {
 			t.Fatalf("distinct raw name %q collided with a recorded member: %v, %v", name, found, err)
 		}
 	}
-	if err := record.file.Close(); err != nil {
+	if err := record.File.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err := evidence.Revalidate(context.Background()); err != nil {
@@ -132,15 +132,15 @@ func TestScanReconciliationSpoolCorruptionDisablesWholePass(t *testing.T) {
 			root := scanEvidenceTestAttach(t, evidence, "root", directory)
 			scanEvidenceTestRecord(t, evidence, "root", ".", root)
 			scanEvidenceTestComplete(t, evidence, "root", ".")
-			record, err := evidence.spool.open("root", ".", os.O_RDONLY)
+			record, err := evidence.spool.Open("root", ".", os.O_RDONLY)
 			if err != nil {
 				t.Fatal(err)
 			}
-			offset := record.offset
-			if err := record.file.Close(); err != nil {
+			offset := record.Offset
+			if err := record.File.Close(); err != nil {
 				t.Fatal(err)
 			}
-			filename := filepath.Join(evidence.spool.path, scanSpoolFileName("root", "."))
+			filename := filepath.Join(evidence.spool.Path(), scanSpoolFileName("root", "."))
 			file, err := os.OpenFile(filename, os.O_RDWR, 0)
 			if err != nil {
 				t.Fatal(err)
@@ -149,7 +149,7 @@ func TestScanReconciliationSpoolCorruptionDisablesWholePass(t *testing.T) {
 			case "truncated header":
 				err = file.Truncate(5)
 			case "truncated entry":
-				err = file.Truncate(offset + int64(record.count)*scanSpoolEntrySize - 1)
+				err = file.Truncate(offset + int64(record.Count)*scanSpoolEntrySize - 1)
 			default:
 				position := int64(4)
 				switch scenario {
@@ -197,29 +197,29 @@ func TestScanReconciliationSpoolRequiresEveryDistinctDirectoryRecord(t *testing.
 				scanEvidenceTestRecord(t, evidence, "root", relative, root)
 			}
 			scanEvidenceTestComplete(t, evidence, "root", "left", "rght", ".")
-			left := filepath.Join(evidence.spool.path, scanSpoolFileName("root", "left"))
-			right := filepath.Join(evidence.spool.path, scanSpoolFileName("root", "rght"))
+			left := filepath.Join(evidence.spool.Path(), scanSpoolFileName("root", "left"))
+			right := filepath.Join(evidence.spool.Path(), scanSpoolFileName("root", "rght"))
 			switch scenario {
 			case "missing record":
 				if err := os.Remove(left); err != nil {
 					t.Fatal(err)
 				}
 			case "duplicate ordinal":
-				first, err := evidence.spool.open("root", "left", os.O_RDONLY)
+				first, err := evidence.spool.Open("root", "left", os.O_RDONLY)
 				if err != nil {
 					t.Fatal(err)
 				}
-				ordinal := first.ordinal
-				if err := first.file.Close(); err != nil {
+				ordinal := first.Ordinal
+				if err := first.File.Close(); err != nil {
 					t.Fatal(err)
 				}
-				second, err := evidence.spool.open("root", "rght", os.O_RDWR)
+				second, err := evidence.spool.Open("root", "rght", os.O_RDWR)
 				if err != nil {
 					t.Fatal(err)
 				}
-				second.ordinal = ordinal
+				second.Ordinal = ordinal
 				writeErr := scanSpoolWriteHeader(second)
-				closeErr := second.file.Close()
+				closeErr := second.File.Close()
 				if writeErr != nil || closeErr != nil {
 					t.Fatalf("duplicate directory ordinal fixture: %v, %v", writeErr, closeErr)
 				}
@@ -250,7 +250,7 @@ func TestScanReconciliationSpoolRejectsLinkedAndSpecialRecordFiles(t *testing.T)
 			scanEvidenceTestRecord(t, evidence, "root", ".", root)
 			scanEvidenceTestComplete(t, evidence, "root", ".")
 			name := scanSpoolFileName("root", ".")
-			filename := filepath.Join(evidence.spool.path, name)
+			filename := filepath.Join(evidence.spool.Path(), name)
 			if err := os.Rename(filename, filename+".saved"); err != nil {
 				t.Fatal(err)
 			}
@@ -278,9 +278,9 @@ func TestScanReconciliationSpoolRejectsLinkedAndSpecialRecordFiles(t *testing.T)
 			result := make(chan error, 1)
 			go func() {
 				for _, flags := range []int{os.O_RDONLY, os.O_RDWR} {
-					record, err := evidence.spool.open("root", ".", flags)
+					record, err := evidence.spool.Open("root", ".", flags)
 					if record != nil {
-						_ = record.file.Close()
+						_ = record.File.Close()
 					}
 					if err == nil {
 						result <- nil
@@ -323,7 +323,7 @@ func TestScanReconciliationSpoolBudgetFailureProducesOneCleanupReceipt(t *testin
 					}
 				}
 				child = "child-00"
-				header := scanSpoolEncodeHeader(&scanSpoolDirectory{rootID: "root", relative: ".", count: 32})
+				header := scanSpoolEncodeHeader(&scanSpoolDirectory{RootID: "root", Relative: ".", Count: 32})
 				options.MaxBytes = int64(4+len(header)) + 32*scanSpoolEntrySize
 			} else {
 				scanEvidenceTestFiles(t, directory, map[string]string{"child/movie.mp4": "video"})
@@ -378,7 +378,7 @@ func TestScanReconciliationSpoolRetirementWaitsForBlockedWorker(t *testing.T) {
 			scanEvidenceTestRecord(t, evidence, "root", ".", root)
 			scanEvidenceTestComplete(t, evidence, "root", ".")
 			before := evidence.SpoolStats()
-			spoolPath := evidence.spool.path
+			spoolPath := evidence.spool.Path()
 			anchor := evidence.roots["root"].anchor
 			entered, unblock := make(chan struct{}), make(chan struct{})
 			var releaseOnce sync.Once
@@ -401,9 +401,9 @@ func TestScanReconciliationSpoolRetirementWaitsForBlockedWorker(t *testing.T) {
 					[]*storageObservationLifetime{&evidence.observation}, func(workContext context.Context) error {
 						close(entered)
 						<-unblock
-						record, err := evidence.spool.open("root", ".", os.O_RDONLY)
+						record, err := evidence.spool.Open("root", ".", os.O_RDONLY)
 						if err == nil {
-							err = record.file.Close()
+							err = record.File.Close()
 						}
 						if _, statErr := anchor.Stat("."); err == nil {
 							err = statErr
@@ -500,7 +500,7 @@ func TestScanReconciliationSpoolCleanupFailurePreservesReceiptAndForeignDirector
 	scanEvidenceTestRecord(t, evidence, "root", ".", root)
 	scanEvidenceTestComplete(t, evidence, "root", ".")
 	before := evidence.SpoolStats()
-	original := evidence.spool.path
+	original := evidence.spool.Path()
 	retained := original + "-retained"
 	if err := os.Rename(original, retained); err != nil {
 		t.Fatal(err)
@@ -552,14 +552,14 @@ func TestScanReconciliationSpoolDirectoryCountDoesNotRetainDescriptors(t *testin
 	evidence := scanSpoolTestCollector(t, scanReconciliationSpoolOptions{
 		MaxDirectories:     directoryCount + 1,
 		MaxFallbackHandles: 1,
-		directoryIdentity: func(file *os.File) (scanSpoolIdentity, bool, error) {
+		DirectoryIdentity: func(file *os.File) (scanSpoolIdentity, bool, error) {
 			// This deterministic fixture isolates descriptor accounting. The
 			// exported-handle generation contract has separate identity tests.
 			info, err := file.Stat()
 			if err != nil {
 				return scanSpoolIdentity{}, false, err
 			}
-			return scanSpoolIdentity{kind: 1, mountID: 1, handleType: 1, bytes: fileIdentity(info)}, true, nil
+			return scanSpoolIdentity{Kind: 1, MountID: 1, HandleType: 1, Bytes: fileIdentity(info)}, true, nil
 		},
 	})
 	root := scanEvidenceTestAttach(t, evidence, "root", directory)

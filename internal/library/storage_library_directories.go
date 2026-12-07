@@ -5,13 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/moooyo/goby/internal/identity"
+	"github.com/moooyo/goby/internal/library/storagepaths"
 	"github.com/moooyo/goby/internal/primaryio"
 )
 
@@ -171,8 +170,7 @@ func (s *Store) readLibraryStorageDirectoryRoots(ctx context.Context, administra
 }
 
 func validLibraryStorageDirectoryPath(path string) bool {
-	return path != "" && len(path) <= 4096 && filepath.IsAbs(path) && filepath.Clean(path) == path &&
-		!strings.ContainsRune(path, '\x00') && !hasTraversal(path)
+	return storagepaths.ValidStorageDirectoryPath(path)
 }
 
 func groupLibraryStorageDirectoryRoots(roots []mediaSourceRootHint) []libraryStorageDirectoryGroup {
@@ -201,10 +199,7 @@ func groupLibraryStorageDirectoryRoots(roots []mediaSourceRootHint) []librarySto
 }
 
 func libraryStorageDirectoryRelative(root libraryRoot) string {
-	if root.relativePath == "" && root.path == root.allowedPath {
-		return "."
-	}
-	return root.relativePath
+	return storagepaths.NormalizeRootRelative(root.path, root.allowedPath, root.relativePath)
 }
 
 func sameLibraryStorageDirectoryGroup(before, after libraryStorageDirectoryGroup) bool {

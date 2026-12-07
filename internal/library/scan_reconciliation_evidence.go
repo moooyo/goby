@@ -6,18 +6,18 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path"
-	"path/filepath"
 	"sort"
 	"strings"
 
+	"github.com/moooyo/goby/internal/library/spool"
+	"github.com/moooyo/goby/internal/library/storagepaths"
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/primaryio"
 )
 
 var (
-	errScanReconciliationEvidenceUnavailable = errors.New("scan reconciliation evidence changed or is unavailable")
-	errScanReconciliationEvidenceBudget      = errors.New("scan reconciliation evidence exceeds its budget")
+	errScanReconciliationEvidenceUnavailable = spool.ErrUnavailable
+	errScanReconciliationEvidenceBudget      = spool.ErrBudget
 )
 
 const (
@@ -269,8 +269,8 @@ func (evidence *scanReconciliationEvidence) completeDirectoryObserved(ctx contex
 }
 
 func (evidence *scanReconciliationEvidence) directoryObservationContext() context.Context {
-	if evidence != nil && evidence.spool != nil && evidence.spool.ctx != nil {
-		return evidence.spool.ctx
+	if evidence != nil && evidence.spool != nil && evidence.spool.Context() != nil {
+		return evidence.spool.Context()
 	}
 	return context.Background()
 }
@@ -485,7 +485,7 @@ func (evidence *scanReconciliationEvidence) release() error {
 	evidence.roots = nil
 	evidence.seen = nil
 	if evidence.spool != nil {
-		result = evidence.spool.close(result)
+		result = evidence.spool.Close(result)
 	}
 	return result
 }
@@ -521,7 +521,7 @@ func (evidence *scanReconciliationEvidence) requireComplete(ctx context.Context)
 	if len(evidence.roots) == 0 || evidence.completeRoots != len(evidence.roots) || evidence.incompleteDirectories != 0 {
 		return evidence.unavailable("not every root and observed directory completed its walk")
 	}
-	if evidence.spool != nil && evidence.spool.pending != nil {
+	if evidence.spool != nil && evidence.spool.HasPending() {
 		return evidence.unavailable("a raw directory observation was not recorded")
 	}
 	return nil
@@ -677,32 +677,11 @@ func (evidence *scanReconciliationEvidence) verifyDirectory(ctx context.Context,
 }
 
 func scanReconciliationRelative(relative string, allowRoot bool) (string, bool) {
-	if relative == "" || len(relative) > scanReconciliationMaxPathBytes || strings.ContainsRune(relative, '\x00') ||
-		filepath.IsAbs(relative) {
-		return "", false
-	}
-	relative = filepath.ToSlash(relative)
-	if relative == "." {
-		return relative, allowRoot
-	}
-	if strings.Contains(relative, "\\") || strings.HasPrefix(relative, "/") || path.Clean(relative) != relative {
-		return "", false
-	}
-	remaining, components := relative, 0
-	for remaining != "" {
-		components++
-		component, rest, _ := strings.Cut(remaining, "/")
-		if components > MaxThemeAncestorDepth+1 || !scanReconciliationEntryName(component) {
-			return "", false
-		}
-		remaining = rest
-	}
-	return relative, true
+	return storagepaths.CanonicalRelative(relative, allowRoot, MaxThemeAncestorDepth+1)
 }
 
 func scanReconciliationEntryName(name string) bool {
-	return name != "" && name != "." && name != ".." && len(name) <= 255 &&
-		!strings.ContainsAny(name, "/\\\x00")
+	return storagepaths.ValidEntryName(name)
 }
 
 func scanReconciliationInfo(info os.FileInfo) bool {

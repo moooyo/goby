@@ -85,6 +85,13 @@ WHERE ms.item_id = nk.item_id
   AND (ms.automatic IS DISTINCT FROM nk.automatic OR ms.source_key IS DISTINCT FROM nk.source_key OR ms.effective IS DISTINCT FROM nk.effective)`
 )
 
+func metadataBatchFallbackResult(ctx context.Context) (int, int, bool, error) {
+	if ctx.Err() != nil {
+		return 0, 0, false, ctx.Err()
+	}
+	return 0, 0, false, nil
+}
+
 func projectionHasCatalogEntities(projection []byte) bool {
 	if len(projection) == 0 {
 		return false
@@ -125,6 +132,85 @@ type preparedNFOBatchItem struct {
 	binding       *episodePairBinding
 }
 
+type nfoSeasonBindingKey struct {
+	seasonID string
+	dir      string
+	season   int
+}
+
+type nfoExistingLocal struct {
+	raw                 []byte
+	hash, path          string
+	currentParentIdx    int
+	currentIdx          int
+	itemType            string
+	musicSource         []byte
+	onlineSource        []byte
+	rawOverrides        []byte
+	rawLocks            []byte
+	sortNameExplicit    bool
+	hasRecoveryRows     bool
+	hasAuxChildren      bool
+	isAuxRole           bool
+	hasExistingEntities bool
+	before              scanCatalogSnapshot
+}
+
+type nfoFastWork struct {
+	idx                int
+	changed            bool
+	fastEligible       bool
+	localJSON          []byte
+	parentNumber       *int
+	effectiveIndex     int
+	effectiveParent    int
+	needsGeneratedSort bool
+	automatic          []byte
+	effective          MetadataValues
+	projection         []byte
+	syncEntities       bool
+	needsRecovery      bool
+	recoveryData       []byte
+}
+
+type nfoAutoInputs struct {
+	ords      []int
+	names     []string
+	sortNames []string
+	overviews []string
+	types     []string
+	indices   []int
+	parents   []int
+	locals    []*string
+}
+
+type nfoFastWritePlan struct {
+	updIDs          []string
+	updLocals       []*string
+	updHashes       []string
+	updPaths        []string
+	updParents      []*int
+	updNames        []string
+	updSortNames    []string
+	updOverviews    []string
+	updIndices      []*int
+	updAutos        []string
+	updEffective    []string
+	syncIDs         []string
+	syncProjections []string
+	retireIDs       []string
+	retireJobIDs    []string
+	recoveryCount   int
+	workPosByItemID map[string]int
+}
+
+type nfoFastWriteOutcome struct {
+	updated               int
+	needOnlineMetaEvent   bool
+	needOnlineImagesEvent bool
+	fastTargets           []metadataIngestTarget
+}
+
 // importLocalMetadataNFOBatch observes, parses, publishes, and proves a bounded
 // chunk of clean NFO targets sharing one library root in a single owned
 // transaction. Any invalid source, parse error, recovery handoff, or uncertain
@@ -140,26 +226,121 @@ func (s *Store) importLocalMetadataNFOBatch(ctx context.Context, grant *internal
 	if !exists {
 		return 0, 0, false, nil
 	}
-	items := make([]preparedNFOBatchItem, 0, len(targets))
-	releases := make([]func(), 0, len(targets))
+	items, releases, skipped, admitted := s.admitNFOBatchTargets(rootID, row, targets)
 	var retired <-chan struct{}
 	defer func() {
 		for i := len(releases) - 1; i >= 0; i-- {
 			releaseAfterSourceOperationRetires(retired, releases[i])
 		}
 	}()
+	if !admitted {
+		return 0, 0, false, nil
+	}
+	operation, err := s.preparePrimaryRootIO(ctx, []mediaSourceRootHint{{root: row.root, bindingRevision: row.revision}})
+	if err != nil {
+		return metadataBatchFallbackResult(ctx)
+	}
+	retired = operation.handle.state.done
+	var lease *libraryRootLease
+	var opened *os.Root
+	defer func() {
+		cleanup := operation.Context(ctx)
+		if opened != nil {
+			resultErr = errors.Join(resultErr, closeDirectoryPrimaryRoot(cleanup, opened))
+		}
+		if lease != nil {
+			resultErr = errors.Join(resultErr, closeDirectoryPrimaryResource(cleanup, lease.Close))
+		}
+		resultErr = errors.Join(resultErr, operation.Close())
+	}()
+
+	// Group observation order by directory so sibling episodes share one openRegisteredRoot.
+	dirOrder := nfoBatchDirectoryOrder(items)
+	var rootIdentity string
+	lease, opened, rootIdentity, err = s.observeNFOBatchSidecars(ctx, operation, library, row, items, dirOrder)
+	if err != nil {
+		return metadataBatchFallbackResult(ctx)
+	}
+	if err := s.parseNFOBatchItems(ctx, library, row, opened, rootIdentity, items); err != nil {
+		return metadataBatchFallbackResult(ctx)
+	}
+
+	// Lock items in deterministic item_id ascending order.
+	lockOrder := nfoBatchLockOrder(items)
+	var proofWorkers sync.WaitGroup
+	defer proofWorkers.Wait()
+	tx, err := s.beginOwnedTx(ctx)
+	if err != nil {
+		return metadataBatchFallbackResult(ctx)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			resultErr = errors.Join(resultErr, rollbackSidecarTransaction(tx, resultErr))
+		}
+	}()
+	if err := s.checkMetadataIngestScope(ctx, tx, grant, library, row); err != nil {
+		return metadataBatchFallbackResult(ctx)
+	}
+	sortRemoveWords, existing, err := lockAndLoadNFOBatchState(ctx, tx, library, items, lockOrder)
+	if err != nil {
+		return metadataBatchFallbackResult(ctx)
+	}
+
+	// Defer notification journal upsert across the batch so
+	// goby_record_notification_source executes once per batch instead of 2x per item.
+	owned, _ := tx.(*ownedTx)
+	if owned != nil {
+		owned.deferNotificationJournal = true
+		defer func() { owned.deferNotificationJournal = false }()
+	}
+
+	works, autoInputs, err := classifyNFOBatchWorks(ctx, tx, library, items, lockOrder, existing)
+	if err != nil {
+		return metadataBatchFallbackResult(ctx)
+	}
+	if err := computeNFOBatchAutomaticValues(ctx, tx, existing, works, autoInputs, sortRemoveWords); err != nil {
+		return metadataBatchFallbackResult(ctx)
+	}
+	fastOutcome, err := s.publishFastNFOBatchWrites(ctx, tx, library, row, items, existing, works)
+	if err != nil {
+		return metadataBatchFallbackResult(ctx)
+	}
+	if err := recordNFOBatchVisibility(ctx, tx, library, fastOutcome.fastTargets); err != nil {
+		return metadataBatchFallbackResult(ctx)
+	}
+	fallbackUpdated, err := s.publishFallbackNFOBatchItems(ctx, tx, library, row, items, works)
+	if err != nil {
+		return metadataBatchFallbackResult(ctx)
+	}
+	if err := recordNFOBatchFinalEventsAndFence(ctx, tx, grant, library, owned, fastOutcome.needOnlineMetaEvent, fastOutcome.needOnlineImagesEvent); err != nil {
+		return metadataBatchFallbackResult(ctx)
+	}
+	if err := proveNFOBatchSidecars(ctx, tx, operation, rootID, lease, opened, items, dirOrder, &proofWorkers); err != nil {
+		return metadataBatchFallbackResult(ctx)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return metadataBatchFallbackResult(ctx)
+	}
+	committed = true
+	return len(items) + skipped, fastOutcome.updated + fallbackUpdated, true, nil
+}
+
+func (s *Store) admitNFOBatchTargets(rootID string, row rootBindingRow, targets []metadataIngestTarget) ([]preparedNFOBatchItem, []func(), int, bool) {
+	items := make([]preparedNFOBatchItem, 0, len(targets))
+	releases := make([]func(), 0, len(targets))
 	skipped := 0
 	for _, target := range targets {
 		if target.rootID != rootID {
-			return 0, 0, false, nil
+			return nil, releases, 0, false
 		}
 		path, valid := target.sourcePath(row.root)
 		if !valid {
-			return 0, 0, false, nil
+			return nil, releases, 0, false
 		}
 		candidates, kind := target.nfoCandidates(path)
 		if kind == "" {
-			return 0, 0, false, nil
+			return nil, releases, 0, false
 		}
 		dirPath := target.directoryPath()
 		release, admitted := s.backdropExecution.beginWork(localBackdropWorkScope{
@@ -179,30 +360,12 @@ func (s *Store) importLocalMetadataNFOBatch(ctx context.Context, grant *internal
 		})
 	}
 	if len(items) <= 1 {
-		return 0, 0, false, nil
+		return nil, releases, skipped, false
 	}
-	operation, err := s.preparePrimaryRootIO(ctx, []mediaSourceRootHint{{root: row.root, bindingRevision: row.revision}})
-	if err != nil {
-		if ctx.Err() != nil {
-			return 0, 0, false, ctx.Err()
-		}
-		return 0, 0, false, nil
-	}
-	retired = operation.handle.state.done
-	var lease *libraryRootLease
-	var opened *os.Root
-	defer func() {
-		cleanup := operation.Context(ctx)
-		if opened != nil {
-			resultErr = errors.Join(resultErr, closeDirectoryPrimaryRoot(cleanup, opened))
-		}
-		if lease != nil {
-			resultErr = errors.Join(resultErr, closeDirectoryPrimaryResource(cleanup, lease.Close))
-		}
-		resultErr = errors.Join(resultErr, operation.Close())
-	}()
+	return items, releases, skipped, true
+}
 
-	// Group observation order by directory so sibling episodes share one openRegisteredRoot.
+func nfoBatchDirectoryOrder(items []preparedNFOBatchItem) []int {
 	dirOrder := make([]int, len(items))
 	for i := range dirOrder {
 		dirOrder[i] = i
@@ -210,22 +373,36 @@ func (s *Store) importLocalMetadataNFOBatch(ctx context.Context, grant *internal
 	sort.SliceStable(dirOrder, func(i, j int) bool {
 		return items[dirOrder[i]].directoryPath < items[dirOrder[j]].directoryPath
 	})
+	return dirOrder
+}
 
-	var rootIdentity string
+func nfoBatchLockOrder(items []preparedNFOBatchItem) []int {
+	lockOrder := make([]int, len(items))
+	for i := range lockOrder {
+		lockOrder[i] = i
+	}
+	sort.Slice(lockOrder, func(i, j int) bool {
+		return items[lockOrder[i]].target.id < items[lockOrder[j]].target.id
+	})
+	return lockOrder
+}
+
+func (s *Store) observeNFOBatchSidecars(ctx context.Context, operation *PrimaryRootIO, library Library,
+	row rootBindingRow, items []preparedNFOBatchItem, dirOrder []int) (lease *libraryRootLease, opened *os.Root, rootIdentity string, err error) {
 	useRecovery := scanIngestVideoLibrary(library) && s.nfoRecoveryWritable(row.root)
-	if err := operation.Run(ctx, row.root.id, primaryio.Background, func(work context.Context) (readErr error) {
-		var err error
-		lease, err = s.leaseLibraryRootContext(work, row.root)
-		if err != nil {
-			return err
+	err = operation.Run(ctx, row.root.id, primaryio.Background, func(work context.Context) (readErr error) {
+		var opErr error
+		lease, opErr = s.leaseLibraryRootContext(work, row.root)
+		if opErr != nil {
+			return opErr
 		}
-		opened, err = lease.Open()
-		if err != nil {
-			return err
+		opened, opErr = lease.Open()
+		if opErr != nil {
+			return opErr
 		}
-		info, err := opened.Stat(".")
-		if err != nil {
-			return errors.Join(errMetadataIngestChanged, err)
+		info, opErr := opened.Stat(".")
+		if opErr != nil {
+			return errors.Join(errMetadataIngestChanged, opErr)
 		}
 		rootIdentity = fileIdentity(info)
 		var currentDirPath string
@@ -280,28 +457,22 @@ func (s *Store) importLocalMetadataNFOBatch(ctx context.Context, grant *internal
 			item.proof = proof
 		}
 		return work.Err()
-	}); err != nil {
-		if ctx.Err() != nil {
-			return 0, 0, false, ctx.Err()
-		}
-		return 0, 0, false, nil
-	}
+	})
+	return lease, opened, rootIdentity, err
+}
 
+func (s *Store) parseNFOBatchItems(ctx context.Context, library Library, row rootBindingRow,
+	opened *os.Root, rootIdentity string, items []preparedNFOBatchItem) error {
 	state := &scanState{store: s, library: library, root: row.root, opened: opened,
 		scanAuxiliaryContext: scanAuxiliaryContext{imageInspection: &s.imageInspection}}
-	type seasonBindingKey struct {
-		seasonID string
-		dir      string
-		season   int
-	}
-	seasonBindings := make(map[seasonBindingKey]*episodePairBinding)
+	seasonBindings := make(map[nfoSeasonBindingKey]*episodePairBinding)
 	for i := range items {
 		item := &items[i]
 		if item.target.kind == "Episode" {
 			file := episodePairFile{Identity: item.target.fileIdentity, Size: item.target.fileSize,
 				ModifiedNS: item.target.modified.UnixNano(), ChangeNS: item.target.changeNS}
 			item.pairSource = newEpisodePairSource(row, item.path, item.target.parentID, rootIdentity, item.target.request, file)
-			key := seasonBindingKey{
+			key := nfoSeasonBindingKey{
 				seasonID: item.pairSource.binding.SeasonID,
 				dir:      filepath.Dir(item.pairSource.path),
 				season:   item.pairSource.binding.Numbers.Season,
@@ -316,10 +487,7 @@ func (s *Store) importLocalMetadataNFOBatch(ctx context.Context, grant *internal
 			} else {
 				binding, err := item.pairSource.readBinding(ctx, s.pool, false)
 				if err != nil {
-					if ctx.Err() != nil {
-						return 0, 0, false, ctx.Err()
-					}
-					return 0, 0, false, nil
+					return err
 				}
 				seasonBindings[key] = binding
 				item.binding = binding
@@ -328,7 +496,7 @@ func (s *Store) importLocalMetadataNFOBatch(ctx context.Context, grant *internal
 		local, parseErr := parseObservedNFO(item.observation, item.kind, item.binding)
 		if parseErr != nil {
 			// Fall back to single-item path so NFO recovery/handoff runs with exact isolation.
-			return 0, 0, false, nil
+			return parseErr
 		}
 		item.local = local
 		item.source = nfoRecoveryBinding{item.target.request.directoryIdentity, rootIdentity, item.observation.path, item.target.changeNS}
@@ -352,41 +520,14 @@ func (s *Store) importLocalMetadataNFOBatch(ctx context.Context, grant *internal
 		}
 		item.name, item.sortName, item.overview = describeFromLocal(cleanName(base), item.local)
 	}
+	return nil
+}
 
-	// Lock items in deterministic item_id ascending order.
-	lockOrder := make([]int, len(items))
-	for i := range lockOrder {
-		lockOrder[i] = i
-	}
-	sort.Slice(lockOrder, func(i, j int) bool {
-		return items[lockOrder[i]].target.id < items[lockOrder[j]].target.id
-	})
-
-	var proofWorkers sync.WaitGroup
-	defer proofWorkers.Wait()
-	tx, err := s.beginOwnedTx(ctx)
-	if err != nil {
-		if ctx.Err() != nil {
-			return 0, 0, false, ctx.Err()
-		}
-		return 0, 0, false, nil
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			resultErr = errors.Join(resultErr, rollbackSidecarTransaction(tx, resultErr))
-		}
-	}()
-	if err := s.checkMetadataIngestScope(ctx, tx, grant, library, row); err != nil {
-		if ctx.Err() != nil {
-			return 0, 0, false, ctx.Err()
-		}
-		return 0, 0, false, nil
-	}
-
-	// Lock and verify all targets, read managed sort settings once, and fetch
-	// existing local metadata, metadata controls, auxiliary/entity presence, and
-	// before-catalog snapshots in one pgx.Batch round-trip using bulk queries.
+// lockAndLoadNFOBatchState locks and verifies all targets, reads managed sort
+// settings once, and fetches existing local metadata, metadata controls,
+// auxiliary/entity presence, and before-catalog snapshots in one pgx.Batch round-trip.
+func lockAndLoadNFOBatchState(ctx context.Context, tx pgx.Tx, library Library,
+	items []preparedNFOBatchItem, lockOrder []int) ([]string, []nfoExistingLocal, error) {
 	lockItemIDs := make([]string, len(lockOrder))
 	lockJobIDs := make([]string, len(lockOrder))
 	idxByItemID := make(map[string]int, len(lockOrder))
@@ -416,161 +557,119 @@ func (s *Store) importLocalMetadataNFOBatch(ctx context.Context, grant *internal
 		JOIN item_metadata_state ms ON ms.item_id = i.id
 		ORDER BY i.id ASC FOR UPDATE OF i, ms`
 	lockBatch.Queue(itemLockReadBulkSQL, lockItemIDs)
-	type existingLocal struct {
-		raw                 []byte
-		hash, path          string
-		currentParentIdx    int
-		currentIdx          int
-		itemType            string
-		musicSource         []byte
-		onlineSource        []byte
-		rawOverrides        []byte
-		rawLocks            []byte
-		sortNameExplicit    bool
-		hasRecoveryRows     bool
-		hasAuxChildren      bool
-		isAuxRole           bool
-		hasExistingEntities bool
-		before              scanCatalogSnapshot
-	}
-	existing := make([]existingLocal, len(items))
+
+	existing := make([]nfoExistingLocal, len(items))
 	var sortRemoveWords []string
 	lockResults := tx.SendBatch(ctx, lockBatch)
 	var lockErr error
 	if err := lockResults.QueryRow().Scan(&sortRemoveWords); err != nil {
 		lockErr = err
 	}
-	if rows, err := lockResults.Query(); err != nil {
-		if lockErr == nil {
-			lockErr = err
-		}
-	} else {
-		matched := 0
-		for rows.Next() {
-			current, err := readMetadataIngestTarget(rows)
-			if err != nil {
-				if lockErr == nil {
-					lockErr = err
-				}
-				break
-			}
-			idx, found := idxByItemID[current.id]
-			if !found || !matchMetadataIngestTarget(items[idx].target, current, localIngestNFO) {
-				if lockErr == nil {
-					lockErr = errMetadataIngestChanged
-				}
-				break
-			}
-			matched++
-		}
-		if err := rows.Err(); err != nil && lockErr == nil {
-			lockErr = err
-		}
-		rows.Close()
-		if lockErr == nil && matched != len(lockOrder) {
-			lockErr = errMetadataIngestChanged
-		}
+	if err := scanLockedNFOTargets(lockResults, items, idxByItemID, len(lockOrder)); err != nil && lockErr == nil {
+		lockErr = err
 	}
-	if rows, err := lockResults.Query(); err != nil {
-		if lockErr == nil {
-			lockErr = err
-		}
-	} else {
-		locked := 0
-		for rows.Next() {
-			var itemID string
-			var ex existingLocal
-			var snap scanCatalogSnapshot
-			if err := rows.Scan(
-				&itemID, &ex.raw, &ex.hash, &ex.path, &ex.currentParentIdx, &ex.currentIdx, &ex.itemType,
-				&ex.musicSource, &ex.onlineSource, &ex.rawOverrides, &ex.rawLocks, &ex.sortNameExplicit,
-				&ex.hasRecoveryRows, &ex.hasAuxChildren, &ex.isAuxRole, &ex.hasExistingEntities,
-				&snap.change.ItemID, &snap.change.LibraryID, &snap.change.ParentID,
-				&snap.change.IsFolder, &snap.change.IsCollectionFolder, &snap.properties,
-			); err != nil {
-				if lockErr == nil {
-					lockErr = err
-				}
-				break
-			}
-			idx, found := idxByItemID[itemID]
-			if !found {
-				if lockErr == nil {
-					lockErr = errMetadataIngestChanged
-				}
-				break
-			}
-			snap.present = true
-			ex.before = snap
-			existing[idx] = ex
-			locked++
-		}
-		if err := rows.Err(); err != nil && lockErr == nil {
-			lockErr = err
-		}
-		rows.Close()
-		if lockErr == nil && locked != len(lockOrder) {
-			lockErr = errMetadataIngestChanged
-		}
+	if err := scanLockedNFOExistingItems(lockResults, existing, idxByItemID, len(lockOrder)); err != nil && lockErr == nil {
+		lockErr = err
 	}
 	if closeErr := lockResults.Close(); closeErr != nil && lockErr == nil {
 		lockErr = closeErr
 	}
 	if lockErr != nil {
-		if ctx.Err() != nil {
-			return 0, 0, false, ctx.Err()
+		return nil, nil, lockErr
+	}
+	return sortRemoveWords, existing, nil
+}
+
+func scanLockedNFOTargets(lockResults pgx.BatchResults, items []preparedNFOBatchItem, idxByItemID map[string]int, wantCount int) error {
+	rows, err := lockResults.Query()
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	matched := 0
+	for rows.Next() {
+		current, err := readMetadataIngestTarget(rows)
+		if err != nil {
+			return err
 		}
-		return 0, 0, false, nil
+		idx, found := idxByItemID[current.id]
+		if !found || !matchMetadataIngestTarget(items[idx].target, current, localIngestNFO) {
+			return errMetadataIngestChanged
+		}
+		matched++
 	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if matched != wantCount {
+		return errMetadataIngestChanged
+	}
+	return nil
+}
 
-	// Defer notification journal upsert across the batch so
-	// goby_record_notification_source executes once per batch instead of 2x per item.
-	owned, _ := tx.(*ownedTx)
-	if owned != nil {
-		owned.deferNotificationJournal = true
-		defer func() { owned.deferNotificationJournal = false }()
+func scanLockedNFOExistingItems(lockResults pgx.BatchResults, existing []nfoExistingLocal, idxByItemID map[string]int, wantCount int) error {
+	rows, err := lockResults.Query()
+	if err != nil {
+		return err
 	}
+	defer rows.Close()
+	locked := 0
+	for rows.Next() {
+		var itemID string
+		var ex nfoExistingLocal
+		var snap scanCatalogSnapshot
+		if err := rows.Scan(
+			&itemID, &ex.raw, &ex.hash, &ex.path, &ex.currentParentIdx, &ex.currentIdx, &ex.itemType,
+			&ex.musicSource, &ex.onlineSource, &ex.rawOverrides, &ex.rawLocks, &ex.sortNameExplicit,
+			&ex.hasRecoveryRows, &ex.hasAuxChildren, &ex.isAuxRole, &ex.hasExistingEntities,
+			&snap.change.ItemID, &snap.change.LibraryID, &snap.change.ParentID,
+			&snap.change.IsFolder, &snap.change.IsCollectionFolder, &snap.properties,
+		); err != nil {
+			return err
+		}
+		idx, found := idxByItemID[itemID]
+		if !found {
+			return errMetadataIngestChanged
+		}
+		snap.present = true
+		ex.before = snap
+		existing[idx] = ex
+		locked++
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if locked != wantCount {
+		return errMetadataIngestChanged
+	}
+	return nil
+}
 
-	checkedSeasons := make(map[seasonBindingKey]bool)
-	type nfoFastWork struct {
-		idx                int
-		changed            bool
-		fastEligible       bool
-		localJSON          []byte
-		parentNumber       *int
-		effectiveIndex     int
-		effectiveParent    int
-		needsGeneratedSort bool
-		automatic          []byte
-		effective          MetadataValues
-		projection         []byte
-		syncEntities       bool
-		needsRecovery      bool
-		recoveryData       []byte
-	}
+func classifyNFOBatchWorks(ctx context.Context, tx pgx.Tx, library Library, items []preparedNFOBatchItem,
+	lockOrder []int, existing []nfoExistingLocal) ([]nfoFastWork, nfoAutoInputs, error) {
+	checkedSeasons := make(map[nfoSeasonBindingKey]bool)
 	works := make([]nfoFastWork, 0, len(lockOrder))
-	autoOrds := make([]int, 0, len(lockOrder))
-	autoNames := make([]string, 0, len(lockOrder))
-	autoSortNames := make([]string, 0, len(lockOrder))
-	autoOverviews := make([]string, 0, len(lockOrder))
-	autoTypes := make([]string, 0, len(lockOrder))
-	autoIndices := make([]int, 0, len(lockOrder))
-	autoParents := make([]int, 0, len(lockOrder))
-	autoLocals := make([]*string, 0, len(lockOrder))
+	auto := nfoAutoInputs{
+		ords:      make([]int, 0, len(lockOrder)),
+		names:     make([]string, 0, len(lockOrder)),
+		sortNames: make([]string, 0, len(lockOrder)),
+		overviews: make([]string, 0, len(lockOrder)),
+		types:     make([]string, 0, len(lockOrder)),
+		indices:   make([]int, 0, len(lockOrder)),
+		parents:   make([]int, 0, len(lockOrder)),
+		locals:    make([]*string, 0, len(lockOrder)),
+	}
 	for _, idx := range lockOrder {
 		item := &items[idx]
 		if item.binding != nil {
-			key := seasonBindingKey{
+			key := nfoSeasonBindingKey{
 				seasonID: item.pairSource.binding.SeasonID,
 				dir:      filepath.Dir(item.pairSource.path),
 				season:   item.pairSource.binding.Numbers.Season,
 			}
 			if !checkedSeasons[key] {
 				if err := item.pairSource.checkBinding(ctx, tx, item.binding, errMetadataIngestChanged); err != nil {
-					if ctx.Err() != nil {
-						return 0, 0, false, ctx.Err()
-					}
-					return 0, 0, false, nil
+					return nil, auto, err
 				}
 				checkedSeasons[key] = true
 			}
@@ -578,7 +677,7 @@ func (s *Store) importLocalMetadataNFOBatch(ctx context.Context, grant *internal
 		ex := existing[idx]
 		previous := localMetadata{hash: ex.hash, path: ex.path}
 		if err := decodeLocalMetadata(ex.raw, &previous); err != nil {
-			return 0, 0, false, nil
+			return nil, auto, err
 		}
 		if previous.pair == nil || previous.pair.same(item.binding) {
 			item.local.raw = previous.raw
@@ -604,7 +703,7 @@ func (s *Store) importLocalMetadataNFOBatch(ctx context.Context, grant *internal
 		if fastEligible && changed {
 			localJSON, err := encodeLocalMetadata(item.local)
 			if err != nil {
-				return 0, 0, false, nil
+				return nil, auto, err
 			}
 			w.localJSON = localJSON
 			w.effectiveIndex = ex.currentIdx
@@ -619,28 +718,28 @@ func (s *Store) importLocalMetadataNFOBatch(ctx context.Context, grant *internal
 			if len(localJSON) > 0 {
 				fields, fieldErr := metadataSourceObject(localJSON)
 				if fieldErr != nil {
-					return 0, 0, false, nil
+					return nil, auto, fieldErr
 				}
 				if raw, present := fields["SortName"]; present {
-					if json.Unmarshal(raw, &sortTitle) != nil {
-						return 0, 0, false, nil
+					if err := json.Unmarshal(raw, &sortTitle); err != nil {
+						return nil, auto, err
 					}
 				}
 			}
 			if !ex.sortNameExplicit && sortTitle == "" {
 				w.needsGeneratedSort = true
-				autoOrds = append(autoOrds, len(works))
-				autoNames = append(autoNames, item.name)
-				autoSortNames = append(autoSortNames, item.sortName)
-				autoOverviews = append(autoOverviews, item.overview)
-				autoTypes = append(autoTypes, ex.itemType)
-				autoIndices = append(autoIndices, w.effectiveIndex)
-				autoParents = append(autoParents, w.effectiveParent)
+				auto.ords = append(auto.ords, len(works))
+				auto.names = append(auto.names, item.name)
+				auto.sortNames = append(auto.sortNames, item.sortName)
+				auto.overviews = append(auto.overviews, item.overview)
+				auto.types = append(auto.types, ex.itemType)
+				auto.indices = append(auto.indices, w.effectiveIndex)
+				auto.parents = append(auto.parents, w.effectiveParent)
 				if len(localJSON) > 0 {
 					s := string(localJSON)
-					autoLocals = append(autoLocals, &s)
+					auto.locals = append(auto.locals, &s)
 				} else {
-					autoLocals = append(autoLocals, nil)
+					auto.locals = append(auto.locals, nil)
 				}
 			} else {
 				// Fallback to single-item path when explicit/custom SortName requires applyAutomaticSorting.
@@ -649,333 +748,346 @@ func (s *Store) importLocalMetadataNFOBatch(ctx context.Context, grant *internal
 		}
 		works = append(works, w)
 	}
+	return works, auto, nil
+}
 
-	if len(autoOrds) > 0 {
-		const autoBulkSQL = `WITH base AS (
-			SELECT u.ord,
-				catalog_metadata_automatic_values(u.name, u.sort_name, u.overview, u.item_type, u.eff_index, u.eff_parent, u.local_json) AS val
-			FROM unnest($1::integer[], $2::text[], $3::text[], $4::text[], $5::text[], $6::integer[], $7::integer[], $8::jsonb[])
-				AS u(ord, name, sort_name, overview, item_type, eff_index, eff_parent, local_json)
-		)
-		SELECT ord, jsonb_set(val, '{SortName}', to_jsonb(goby_generated_sort_name(val->>'Name', $9::text[], false)))
-		FROM base
-		ORDER BY ord`
-		rows, err := tx.Query(ctx, autoBulkSQL, autoOrds, autoNames, autoSortNames, autoOverviews, autoTypes, autoIndices, autoParents, autoLocals, sortRemoveWords)
-		if err != nil {
-			if ctx.Err() != nil {
-				return 0, 0, false, ctx.Err()
-			}
-			return 0, 0, false, nil
-		}
-		got := 0
-		for rows.Next() {
-			var ord int
-			var autoVal []byte
-			if err := rows.Scan(&ord, &autoVal); err != nil {
-				rows.Close()
-				return 0, 0, false, nil
-			}
-			works[ord].automatic = autoVal
-			got++
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			if ctx.Err() != nil {
-				return 0, 0, false, ctx.Err()
-			}
-			return 0, 0, false, nil
-		}
-		rows.Close()
-		if got != len(autoOrds) {
-			return 0, 0, false, nil
-		}
-		for _, ord := range autoOrds {
-			w := &works[ord]
-			effective, _, err := composeMetadataValues(w.automatic, nil, nil)
-			if err != nil {
-				return 0, 0, false, nil
-			}
-			projection, err := buildMetadataProjection(w.localJSON, nil, nil, effective)
-			if err != nil {
-				return 0, 0, false, nil
-			}
-			w.effective = effective
-			w.projection = projection
-			w.syncEntities = existing[w.idx].hasExistingEntities || projectionHasCatalogEntities(projection)
-		}
+func computeNFOBatchAutomaticValues(ctx context.Context, tx pgx.Tx, existing []nfoExistingLocal,
+	works []nfoFastWork, auto nfoAutoInputs, sortRemoveWords []string) error {
+	if len(auto.ords) == 0 {
+		return nil
 	}
+	const autoBulkSQL = `WITH base AS (
+		SELECT u.ord,
+			catalog_metadata_automatic_values(u.name, u.sort_name, u.overview, u.item_type, u.eff_index, u.eff_parent, u.local_json) AS val
+		FROM unnest($1::integer[], $2::text[], $3::text[], $4::text[], $5::text[], $6::integer[], $7::integer[], $8::jsonb[])
+			AS u(ord, name, sort_name, overview, item_type, eff_index, eff_parent, local_json)
+	)
+	SELECT ord, jsonb_set(val, '{SortName}', to_jsonb(goby_generated_sort_name(val->>'Name', $9::text[], false)))
+	FROM base
+	ORDER BY ord`
+	rows, err := tx.Query(ctx, autoBulkSQL, auto.ords, auto.names, auto.sortNames, auto.overviews, auto.types, auto.indices, auto.parents, auto.locals, sortRemoveWords)
+	if err != nil {
+		return err
+	}
+	got := 0
+	for rows.Next() {
+		var ord int
+		var autoVal []byte
+		if err := rows.Scan(&ord, &autoVal); err != nil {
+			rows.Close()
+			return err
+		}
+		works[ord].automatic = autoVal
+		got++
+	}
+	rowsErr := rows.Err()
+	rows.Close()
+	if rowsErr != nil {
+		return rowsErr
+	}
+	if got != len(auto.ords) {
+		return errMetadataIngestChanged
+	}
+	for _, ord := range auto.ords {
+		w := &works[ord]
+		effective, _, err := composeMetadataValues(w.automatic, nil, nil)
+		if err != nil {
+			return err
+		}
+		projection, err := buildMetadataProjection(w.localJSON, nil, nil, effective)
+		if err != nil {
+			return err
+		}
+		w.effective = effective
+		w.projection = projection
+		w.syncEntities = existing[w.idx].hasExistingEntities || projectionHasCatalogEntities(projection)
+	}
+	return nil
+}
 
-	// Pipeline all fast-eligible writes (bulk item+metadata update, bulk entity
-	// sync, bulk after-snapshot read, optional recovery rows, and bulk ingest row
-	// retirement) in one single pgx.Batch round-trip.
-	updIDs := make([]string, 0, len(works))
-	updLocals := make([]*string, 0, len(works))
-	updHashes := make([]string, 0, len(works))
-	updPaths := make([]string, 0, len(works))
-	updParents := make([]*int, 0, len(works))
-	updNames := make([]string, 0, len(works))
-	updSortNames := make([]string, 0, len(works))
-	updOverviews := make([]string, 0, len(works))
-	updIndices := make([]*int, 0, len(works))
-	updAutos := make([]string, 0, len(works))
-	updEffective := make([]string, 0, len(works))
-	syncIDs := make([]string, 0, len(works))
-	syncProjections := make([]string, 0, len(works))
-	retireIDs := make([]string, 0, len(works))
-	retireJobIDs := make([]string, 0, len(works))
-	recoveryCount := 0
-	workPosByItemID := make(map[string]int, len(works))
-
+func buildFastNFOWritePlan(items []preparedNFOBatchItem, works []nfoFastWork) nfoFastWritePlan {
+	plan := nfoFastWritePlan{
+		updIDs:          make([]string, 0, len(works)),
+		updLocals:       make([]*string, 0, len(works)),
+		updHashes:       make([]string, 0, len(works)),
+		updPaths:        make([]string, 0, len(works)),
+		updParents:      make([]*int, 0, len(works)),
+		updNames:        make([]string, 0, len(works)),
+		updSortNames:    make([]string, 0, len(works)),
+		updOverviews:    make([]string, 0, len(works)),
+		updIndices:      make([]*int, 0, len(works)),
+		updAutos:        make([]string, 0, len(works)),
+		updEffective:    make([]string, 0, len(works)),
+		syncIDs:         make([]string, 0, len(works)),
+		syncProjections: make([]string, 0, len(works)),
+		retireIDs:       make([]string, 0, len(works)),
+		retireJobIDs:    make([]string, 0, len(works)),
+		workPosByItemID: make(map[string]int, len(works)),
+	}
 	for i := range works {
 		w := &works[i]
 		if !w.fastEligible {
 			continue
 		}
 		item := &items[w.idx]
-		workPosByItemID[item.target.id] = i
+		plan.workPosByItemID[item.target.id] = i
 		if w.changed {
-			updIDs = append(updIDs, item.target.id)
+			plan.updIDs = append(plan.updIDs, item.target.id)
 			if len(w.localJSON) > 0 {
 				s := string(w.localJSON)
-				updLocals = append(updLocals, &s)
+				plan.updLocals = append(plan.updLocals, &s)
 			} else {
-				updLocals = append(updLocals, nil)
+				plan.updLocals = append(plan.updLocals, nil)
 			}
-			updHashes = append(updHashes, item.local.hash)
-			updPaths = append(updPaths, item.local.path)
-			updParents = append(updParents, w.parentNumber)
-			updNames = append(updNames, w.effective.Name)
-			updSortNames = append(updSortNames, w.effective.SortName)
-			updOverviews = append(updOverviews, w.effective.Overview)
-			updIndices = append(updIndices, w.effective.IndexNumber)
-			updAutos = append(updAutos, string(w.automatic))
-			updEffective = append(updEffective, string(w.projection))
+			plan.updHashes = append(plan.updHashes, item.local.hash)
+			plan.updPaths = append(plan.updPaths, item.local.path)
+			plan.updParents = append(plan.updParents, w.parentNumber)
+			plan.updNames = append(plan.updNames, w.effective.Name)
+			plan.updSortNames = append(plan.updSortNames, w.effective.SortName)
+			plan.updOverviews = append(plan.updOverviews, w.effective.Overview)
+			plan.updIndices = append(plan.updIndices, w.effective.IndexNumber)
+			plan.updAutos = append(plan.updAutos, string(w.automatic))
+			plan.updEffective = append(plan.updEffective, string(w.projection))
 			if w.syncEntities {
-				syncIDs = append(syncIDs, item.target.id)
-				syncProjections = append(syncProjections, string(w.projection))
+				plan.syncIDs = append(plan.syncIDs, item.target.id)
+				plan.syncProjections = append(plan.syncProjections, string(w.projection))
 			}
 		}
 		if w.needsRecovery {
-			recoveryCount++
+			plan.recoveryCount++
 		}
-		retireIDs = append(retireIDs, item.target.id)
-		retireJobIDs = append(retireJobIDs, item.target.jobID)
+		plan.retireIDs = append(plan.retireIDs, item.target.id)
+		plan.retireJobIDs = append(plan.retireJobIDs, item.target.jobID)
 	}
+	return plan
+}
 
-	batchUpdated := 0
-	needOnlineMetaEvent := false
-	needOnlineImagesEvent := false
-	enableOnlineImages := EffectiveLibraryOptions(library).EnableOnlineImages
-	fastTargets := make([]metadataIngestTarget, 0, len(retireIDs))
-
-	if len(retireIDs) > 0 {
-		writeBatch := &pgx.Batch{}
-		if len(updIDs) > 0 {
-			writeBatch.Queue(mergedLocalNFOUpdateBulkSQL,
-				updIDs, updLocals, updHashes, updPaths, updParents,
-				updNames, updSortNames, updOverviews, updIndices, updAutos, updEffective)
-		}
-		if len(syncIDs) > 0 {
-			writeBatch.Queue(`SELECT sync_catalog_item_entities(u.item_id, u.projection)
-				FROM unnest($1::text[], $2::jsonb[]) AS u(item_id, projection)`,
-				syncIDs, syncProjections)
-		}
-		if len(updIDs) > 0 {
-			afterReadBulkSQL := "SELECT " + scanCatalogSnapshotColumns + `
-				FROM items i LEFT JOIN item_metadata_state ms ON ms.item_id = i.id
-				WHERE i.id = ANY($1::text[])`
-			writeBatch.Queue(afterReadBulkSQL, updIDs)
-		}
-		if recoveryCount > 0 {
-			for i := range works {
-				w := &works[i]
-				if !w.fastEligible || !w.needsRecovery {
-					continue
-				}
-				item := &items[w.idx]
-				queueNFORecoveryObservation(writeBatch, row, item.target.id, item.target.jobID, item.source, w.recoveryData, item.local.hash)
-			}
-		}
-		writeBatch.Queue(retireLocalMetadataImportBulkSQL, retireIDs, retireJobIDs, true)
-
-		writeResults := tx.SendBatch(ctx, writeBatch)
-		var writeErr error
-		afterSnaps := make([]scanCatalogSnapshot, len(works))
-		if len(updIDs) > 0 {
-			if _, err := writeResults.Exec(); err != nil && writeErr == nil {
-				writeErr = err
-			}
-		}
-		if len(syncIDs) > 0 {
-			if rows, err := writeResults.Query(); err != nil {
-				if writeErr == nil {
-					writeErr = err
-				}
-			} else {
-				for rows.Next() {
-				}
-				if err := rows.Err(); err != nil && writeErr == nil {
-					writeErr = err
-				}
-				rows.Close()
-			}
-		}
-		if len(updIDs) > 0 {
-			if rows, err := writeResults.Query(); err != nil {
-				if writeErr == nil {
-					writeErr = err
-				}
-			} else {
-				gotSnaps := 0
-				for rows.Next() {
-					snap, err := scanCatalogSnapshotRow(rows)
-					if err != nil {
-						if writeErr == nil {
-							writeErr = err
-						}
-						break
-					}
-					if pos, found := workPosByItemID[snap.change.ItemID]; found {
-						afterSnaps[pos] = snap
-						gotSnaps++
-					}
-				}
-				if err := rows.Err(); err != nil && writeErr == nil {
-					writeErr = err
-				}
-				rows.Close()
-				if writeErr == nil && gotSnaps != len(updIDs) {
-					writeErr = errMetadataIngestChanged
-				}
-			}
-		}
-		for r := 0; r < recoveryCount; r++ {
-			if _, err := writeResults.Exec(); err != nil && writeErr == nil {
-				writeErr = err
-			}
-			if _, err := writeResults.Exec(); err != nil && writeErr == nil {
-				writeErr = err
-			}
-		}
-		if rows, err := writeResults.Query(); err != nil {
-			if writeErr == nil {
-				writeErr = err
-			}
-		} else {
-			retired := 0
-			for rows.Next() {
-				var itemID string
-				var pending scanMetadataImport
-				if err := rows.Scan(&itemID, &pending.nfo, &pending.images, &pending.online); err != nil {
-					if writeErr == nil {
-						writeErr = err
-					}
-					break
-				}
-				if !pending.nfo && pending.online && s.enrichOnlineMetadata {
-					needOnlineMetaEvent = true
-				}
-				if !pending.nfo && !pending.images && enableOnlineImages {
-					needOnlineImagesEvent = true
-				}
-				if pos, found := workPosByItemID[itemID]; found {
-					fastTargets = append(fastTargets, items[works[pos].idx].target)
-				}
-				retired++
-			}
-			if err := rows.Err(); err != nil && writeErr == nil {
-				writeErr = err
-			}
-			rows.Close()
-			if writeErr == nil && retired != len(retireIDs) {
-				writeErr = errMetadataIngestChanged
-			}
-		}
-		if closeErr := writeResults.Close(); closeErr != nil && writeErr == nil {
-			writeErr = closeErr
-		}
-		if writeErr != nil {
-			if ctx.Err() != nil {
-				return 0, 0, false, ctx.Err()
-			}
-			return 0, 0, false, nil
-		}
+// publishFastNFOBatchWrites pipelines all fast-eligible writes (bulk
+// item+metadata update, bulk entity sync, bulk after-snapshot read, optional
+// recovery rows, and bulk ingest row retirement) in one single pgx.Batch round-trip.
+func (s *Store) publishFastNFOBatchWrites(ctx context.Context, tx pgx.Tx, library Library, row rootBindingRow,
+	items []preparedNFOBatchItem, existing []nfoExistingLocal, works []nfoFastWork) (nfoFastWriteOutcome, error) {
+	plan := buildFastNFOWritePlan(items, works)
+	outcome := nfoFastWriteOutcome{fastTargets: make([]metadataIngestTarget, 0, len(plan.retireIDs))}
+	if len(plan.retireIDs) == 0 {
+		return outcome, nil
+	}
+	writeBatch := &pgx.Batch{}
+	if len(plan.updIDs) > 0 {
+		writeBatch.Queue(mergedLocalNFOUpdateBulkSQL,
+			plan.updIDs, plan.updLocals, plan.updHashes, plan.updPaths, plan.updParents,
+			plan.updNames, plan.updSortNames, plan.updOverviews, plan.updIndices, plan.updAutos, plan.updEffective)
+	}
+	if len(plan.syncIDs) > 0 {
+		writeBatch.Queue(`SELECT sync_catalog_item_entities(u.item_id, u.projection)
+			FROM unnest($1::text[], $2::jsonb[]) AS u(item_id, projection)`,
+			plan.syncIDs, plan.syncProjections)
+	}
+	if len(plan.updIDs) > 0 {
+		afterReadBulkSQL := "SELECT " + scanCatalogSnapshotColumns + `
+			FROM items i LEFT JOIN item_metadata_state ms ON ms.item_id = i.id
+			WHERE i.id = ANY($1::text[])`
+		writeBatch.Queue(afterReadBulkSQL, plan.updIDs)
+	}
+	if plan.recoveryCount > 0 {
 		for i := range works {
 			w := &works[i]
-			if !w.fastEligible || !w.changed {
+			if !w.fastEligible || !w.needsRecovery {
 				continue
 			}
-			if err := recordScanCatalogChange(tx, library.ID, existing[w.idx].before, afterSnaps[i], false); err != nil {
-				if ctx.Err() != nil {
-					return 0, 0, false, ctx.Err()
-				}
-				return 0, 0, false, nil
-			}
-			batchUpdated++
+			item := &items[w.idx]
+			queueNFORecoveryObservation(writeBatch, row, item.target.id, item.target.jobID, item.source, w.recoveryData, item.local.hash)
 		}
 	}
+	writeBatch.Queue(retireLocalMetadataImportBulkSQL, plan.retireIDs, plan.retireJobIDs, true)
 
-	// Deduplicate visibility parent lookups across all fast-path items in one query.
-	if len(fastTargets) > 0 {
-		parentSeen := make(map[string]struct{}, len(fastTargets))
-		parentIDs := make([]string, 0, len(fastTargets))
-		for _, t := range fastTargets {
-			if t.parentID != "" {
-				if _, ok := parentSeen[t.parentID]; !ok {
-					parentSeen[t.parentID] = struct{}{}
-					parentIDs = append(parentIDs, t.parentID)
-				}
+	afterSnaps, err := s.consumeFastNFOWriteBatch(ctx, tx, library, items, works, &plan, writeBatch, &outcome)
+	if err != nil {
+		return nfoFastWriteOutcome{}, err
+	}
+	for i := range works {
+		w := &works[i]
+		if !w.fastEligible || !w.changed {
+			continue
+		}
+		if err := recordScanCatalogChange(tx, library.ID, existing[w.idx].before, afterSnaps[i], false); err != nil {
+			return nfoFastWriteOutcome{}, err
+		}
+		outcome.updated++
+	}
+	return outcome, nil
+}
+
+func (s *Store) consumeFastNFOWriteBatch(ctx context.Context, tx pgx.Tx, library Library, items []preparedNFOBatchItem,
+	works []nfoFastWork, plan *nfoFastWritePlan, writeBatch *pgx.Batch, outcome *nfoFastWriteOutcome) ([]scanCatalogSnapshot, error) {
+	enableOnlineImages := EffectiveLibraryOptions(library).EnableOnlineImages
+	writeResults := tx.SendBatch(ctx, writeBatch)
+	var writeErr error
+	afterSnaps := make([]scanCatalogSnapshot, len(works))
+	if len(plan.updIDs) > 0 {
+		if _, err := writeResults.Exec(); err != nil && writeErr == nil {
+			writeErr = err
+		}
+	}
+	if len(plan.syncIDs) > 0 {
+		if err := drainBatchRows(writeResults); err != nil && writeErr == nil {
+			writeErr = err
+		}
+	}
+	if len(plan.updIDs) > 0 {
+		if err := scanFastNFOAfterSnaps(writeResults, plan.workPosByItemID, afterSnaps, len(plan.updIDs)); err != nil && writeErr == nil {
+			writeErr = err
+		}
+	}
+	for r := 0; r < plan.recoveryCount; r++ {
+		if _, err := writeResults.Exec(); err != nil && writeErr == nil {
+			writeErr = err
+		}
+		if _, err := writeResults.Exec(); err != nil && writeErr == nil {
+			writeErr = err
+		}
+	}
+	if err := s.scanRetiredNFOBatchRows(writeResults, items, works, plan, enableOnlineImages, outcome); err != nil && writeErr == nil {
+		writeErr = err
+	}
+	if closeErr := writeResults.Close(); closeErr != nil && writeErr == nil {
+		writeErr = closeErr
+	}
+	return afterSnaps, writeErr
+}
+
+func drainBatchRows(results pgx.BatchResults) error {
+	rows, err := results.Query()
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+	}
+	return rows.Err()
+}
+
+func scanFastNFOAfterSnaps(results pgx.BatchResults, workPosByItemID map[string]int, afterSnaps []scanCatalogSnapshot, wantCount int) error {
+	rows, err := results.Query()
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	gotSnaps := 0
+	for rows.Next() {
+		snap, err := scanCatalogSnapshotRow(rows)
+		if err != nil {
+			return err
+		}
+		if pos, found := workPosByItemID[snap.change.ItemID]; found {
+			afterSnaps[pos] = snap
+			gotSnaps++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if gotSnaps != wantCount {
+		return errMetadataIngestChanged
+	}
+	return nil
+}
+
+func (s *Store) scanRetiredNFOBatchRows(results pgx.BatchResults, items []preparedNFOBatchItem, works []nfoFastWork,
+	plan *nfoFastWritePlan, enableOnlineImages bool, outcome *nfoFastWriteOutcome) error {
+	rows, err := results.Query()
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	retired := 0
+	for rows.Next() {
+		var itemID string
+		var pending scanMetadataImport
+		if err := rows.Scan(&itemID, &pending.nfo, &pending.images, &pending.online); err != nil {
+			return err
+		}
+		if !pending.nfo && pending.online && s.enrichOnlineMetadata {
+			outcome.needOnlineMetaEvent = true
+		}
+		if !pending.nfo && !pending.images && enableOnlineImages {
+			outcome.needOnlineImagesEvent = true
+		}
+		if pos, found := plan.workPosByItemID[itemID]; found {
+			outcome.fastTargets = append(outcome.fastTargets, items[works[pos].idx].target)
+		}
+		retired++
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if retired != len(plan.retireIDs) {
+		return errMetadataIngestChanged
+	}
+	return nil
+}
+
+// recordNFOBatchVisibility deduplicates visibility parent lookups across all
+// fast-path items in one query.
+func recordNFOBatchVisibility(ctx context.Context, tx pgx.Tx, library Library, fastTargets []metadataIngestTarget) error {
+	if len(fastTargets) == 0 {
+		return nil
+	}
+	parentSeen := make(map[string]struct{}, len(fastTargets))
+	parentIDs := make([]string, 0, len(fastTargets))
+	for _, t := range fastTargets {
+		if t.parentID != "" {
+			if _, ok := parentSeen[t.parentID]; !ok {
+				parentSeen[t.parentID] = struct{}{}
+				parentIDs = append(parentIDs, t.parentID)
 			}
 		}
-		parentInfo := make(map[string]CatalogChange, len(parentIDs))
-		if len(parentIDs) > 0 {
-			rows, err := tx.Query(ctx, `SELECT id, COALESCE(parent_id,''), type='CollectionFolder'
-				FROM items WHERE id = ANY($1::text[]) AND library_id = $2 AND is_folder`, parentIDs, library.ID)
-			if err != nil {
-				if ctx.Err() != nil {
-					return 0, 0, false, ctx.Err()
-				}
-				return 0, 0, false, nil
-			}
-			for rows.Next() {
-				var pid, grandParent string
-				var isCollection bool
-				if err := rows.Scan(&pid, &grandParent, &isCollection); err != nil {
-					rows.Close()
-					return 0, 0, false, nil
-				}
-				parentInfo[pid] = CatalogChange{
-					Kind: CatalogUpdated, ItemID: pid, LibraryID: library.ID,
-					ParentID: grandParent, IsFolder: true, IsCollectionFolder: isCollection, ChildrenRemoved: true,
-				}
-			}
-			if err := rows.Err(); err != nil {
+	}
+	parentInfo := make(map[string]CatalogChange, len(parentIDs))
+	if len(parentIDs) > 0 {
+		rows, err := tx.Query(ctx, `SELECT id, COALESCE(parent_id,''), type='CollectionFolder'
+			FROM items WHERE id = ANY($1::text[]) AND library_id = $2 AND is_folder`, parentIDs, library.ID)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var pid, grandParent string
+			var isCollection bool
+			if err := rows.Scan(&pid, &grandParent, &isCollection); err != nil {
 				rows.Close()
-				return 0, 0, false, nil
+				return err
 			}
-			rows.Close()
-		}
-		visChanges := make([]CatalogChange, 0, len(fastTargets)+len(parentInfo))
-		for _, t := range fastTargets {
-			visChanges = append(visChanges, CatalogChange{
-				Kind: CatalogUpdated, ItemID: t.id, LibraryID: library.ID,
-				ParentID: t.parentID, IsFolder: t.folder, ChildrenAdded: t.folder,
-			})
-		}
-		for _, pid := range parentIDs {
-			if parent, ok := parentInfo[pid]; ok {
-				visChanges = append(visChanges, parent)
+			parentInfo[pid] = CatalogChange{
+				Kind: CatalogUpdated, ItemID: pid, LibraryID: library.ID,
+				ParentID: grandParent, IsFolder: true, IsCollectionFolder: isCollection, ChildrenRemoved: true,
 			}
 		}
-		if err := mergeAuxiliaryCatalogChanges(tx, visChanges, false); err != nil {
-			if ctx.Err() != nil {
-				return 0, 0, false, ctx.Err()
-			}
-			return 0, 0, false, nil
+		rowsErr := rows.Err()
+		rows.Close()
+		if rowsErr != nil {
+			return rowsErr
 		}
 	}
+	visChanges := make([]CatalogChange, 0, len(fastTargets)+len(parentInfo))
+	for _, t := range fastTargets {
+		visChanges = append(visChanges, CatalogChange{
+			Kind: CatalogUpdated, ItemID: t.id, LibraryID: library.ID,
+			ParentID: t.parentID, IsFolder: t.folder, ChildrenAdded: t.folder,
+		})
+	}
+	for _, pid := range parentIDs {
+		if parent, ok := parentInfo[pid]; ok {
+			visChanges = append(visChanges, parent)
+		}
+	}
+	return mergeAuxiliaryCatalogChanges(tx, visChanges, false)
+}
 
-	// Execute any non-fast items (overrides/locks/online/music/custom sort/aux) via the full path.
+// publishFallbackNFOBatchItems executes any non-fast items
+// (overrides/locks/online/music/custom sort/aux) via the full per-item path.
+func (s *Store) publishFallbackNFOBatchItems(ctx context.Context, tx pgx.Tx, library Library, row rootBindingRow,
+	items []preparedNFOBatchItem, works []nfoFastWork) (int, error) {
+	updated := 0
 	for i := range works {
 		w := &works[i]
 		if w.fastEligible {
@@ -990,67 +1102,52 @@ func (s *Store) importLocalMetadataNFOBatch(ctx context.Context, grant *internal
 				parentNumber = &item.parentIndex
 			}
 			if err := publishLocalNFOProjection(ctx, tx, library.ID, item.target.id, item.local, base, parentNumber); err != nil {
-				if ctx.Err() != nil {
-					return 0, 0, false, ctx.Err()
-				}
-				return 0, 0, false, nil
+				return 0, err
 			}
-			batchUpdated++
+			updated++
 		}
 		if w.needsRecovery {
 			if err := finishNFORecoveryObservation(ctx, tx, row, item.target.id, item.target.jobID, item.source, w.recoveryData, item.local.hash); err != nil {
-				if ctx.Err() != nil {
-					return 0, 0, false, ctx.Err()
-				}
-				return 0, 0, false, nil
+				return 0, err
 			}
 		}
 		if err := s.retireLocalMetadataImport(ctx, tx, library, item.target, localIngestNFO); err != nil {
-			if ctx.Err() != nil {
-				return 0, 0, false, ctx.Err()
-			}
-			return 0, 0, false, nil
+			return 0, err
 		}
 	}
+	return updated, nil
+}
 
+func recordNFOBatchFinalEventsAndFence(ctx context.Context, tx pgx.Tx, grant *internalTaskSourceGrant,
+	library Library, owned *ownedTx, needOnlineMetaEvent, needOnlineImagesEvent bool) error {
 	if needOnlineMetaEvent {
 		if err := systemevents.RecordForLibrary(taskSourcePublicationTx{ctx: ctx, tx: tx}.Exec, systemevents.OnlineMetadataIngestRequested, library.ID); err != nil {
-			if ctx.Err() != nil {
-				return 0, 0, false, ctx.Err()
-			}
-			return 0, 0, false, nil
+			return err
 		}
 	}
 	if needOnlineImagesEvent {
 		if err := systemevents.RecordForLibrary(taskSourcePublicationTx{ctx: ctx, tx: tx}.Exec, systemevents.OnlineImagesRequested, library.ID); err != nil {
-			if ctx.Err() != nil {
-				return 0, 0, false, ctx.Err()
-			}
-			return 0, 0, false, nil
+			return err
 		}
 	}
 	if owned != nil {
 		owned.deferNotificationJournal = false
 		if err := owned.recordNotificationJournal(); err != nil {
-			if ctx.Err() != nil {
-				return 0, 0, false, ctx.Err()
-			}
-			return 0, 0, false, nil
+			return err
 		}
 	}
-	if err := checkTaskIngestFence(ctx, tx, grant); err != nil {
-		if ctx.Err() != nil {
-			return 0, 0, false, ctx.Err()
-		}
-		return 0, 0, false, nil
-	}
+	return checkTaskIngestFence(ctx, tx, grant)
+}
 
-	// Prove every observed sidecar in one single lease.Open() + per-directory pass.
+// proveNFOBatchSidecars proves every observed sidecar in one single
+// lease.Open() + per-directory pass.
+func proveNFOBatchSidecars(ctx context.Context, tx pgx.Tx, operation *PrimaryRootIO, rootID string,
+	lease *libraryRootLease, opened *os.Root, items []preparedNFOBatchItem, dirOrder []int, proofWorkers *sync.WaitGroup) error {
 	deadline, _ := tx.(*ownedTx).ctx.Deadline()
 	bounded, cancel := context.WithDeadline(ctx, deadline.Add(-scanReconciliationRollbackSpace))
 	defer cancel()
-	if err := operation.RunImmediate(bounded, rootID, primaryio.Background, func(work context.Context) error {
-		return runIngestSourceProof(work, &proofWorkers, func(work context.Context) (proofErr error) {
+	return operation.RunImmediate(bounded, rootID, primaryio.Background, func(work context.Context) error {
+		return runIngestSourceProof(work, proofWorkers, func(work context.Context) (proofErr error) {
 			if err := work.Err(); err != nil {
 				return err
 			}
@@ -1092,20 +1189,7 @@ func (s *Store) importLocalMetadataNFOBatch(ctx context.Context, grant *internal
 			}
 			return work.Err()
 		})
-	}); err != nil {
-		if ctx.Err() != nil {
-			return 0, 0, false, ctx.Err()
-		}
-		return 0, 0, false, nil
-	}
-	if err := tx.Commit(ctx); err != nil {
-		if ctx.Err() != nil {
-			return 0, 0, false, ctx.Err()
-		}
-		return 0, 0, false, nil
-	}
-	committed = true
-	return len(items) + skipped, batchUpdated, true, nil
+	})
 }
 
 type preparedArtworkDir struct {
@@ -1127,6 +1211,47 @@ type preparedArtworkBatchItem struct {
 	replacement   imageScanReplacement
 }
 
+type artworkStoredImageRow struct {
+	rootID       string
+	imageType    string
+	imageIndex   int
+	relativePath string
+	fileIdentity string
+	sourceHash   string
+	fileSize     int64
+	modifiedAt   time.Time
+	width        int
+	height       int
+	mimeType     string
+}
+
+type artworkLockState struct {
+	before      imageCatalogSnapshot
+	isDirect    bool
+	changed     bool
+	hasExisting bool
+	hasNew      bool
+}
+
+type artworkBatchDiff struct {
+	delItemIDs         []string
+	delTypes           []string
+	delCounts          []int
+	insItemIDs         []string
+	insTypes           []string
+	insIndexes         []int
+	insPaths           []string
+	insIdentities      []string
+	insHashes          []string
+	insSizes           []int64
+	insModified        []time.Time
+	insWidths          []int
+	insHeights         []int
+	insMimes           []string
+	changedIDs         []string
+	existingChangedIDs []string
+}
+
 // importLocalMetadataArtworkBatch inspects, publishes, and proves a bounded
 // chunk of local artwork targets sharing one library root in a single owned
 // transaction. Sibling items in the same directory share one ReadDir index and
@@ -1143,56 +1268,24 @@ func (s *Store) importLocalMetadataArtworkBatch(ctx context.Context, grant *inte
 	if !exists {
 		return 0, 0, false, nil
 	}
-	items := make([]preparedArtworkBatchItem, 0, len(targets))
-	releases := make([]func(), 0, len(targets))
+	items, releases, skipped, admitted := s.admitArtworkBatchTargets(options, rootID, row, targets)
 	var retired <-chan struct{}
 	defer func() {
 		for i := len(releases) - 1; i >= 0; i-- {
 			releaseAfterSourceOperationRetires(retired, releases[i])
 		}
 	}()
-	skipped := 0
-	for _, target := range targets {
-		if target.rootID != rootID {
-			return 0, 0, false, nil
-		}
-		if target.kind == "Audio" && !target.folder && options.EnableEmbeddedArtwork {
-			return 0, 0, false, nil
-		}
-		path, valid := target.sourcePath(row.root)
-		if !valid || !validImageScanPath(path) || strings.HasPrefix(path, "//") {
-			return 0, 0, false, nil
-		}
-		dirPath := target.directoryPath()
-		release, admitted := s.backdropExecution.beginWork(localBackdropWorkScope{
-			itemID: target.id, directory: filepath.Join(row.root.path, dirPath), inode: target.request.directoryIdentity,
-		})
-		if !admitted {
-			skipped++
-			continue
-		}
-		releases = append(releases, release)
-		items = append(items, preparedArtworkBatchItem{
-			target:        target,
-			path:          path,
-			directoryPath: dirPath,
-		})
-	}
-	if len(items) <= 1 {
+	if !admitted {
 		return 0, 0, false, nil
 	}
 
 	operation, err := s.preparePrimaryRootIO(ctx, []mediaSourceRootHint{{root: row.root, bindingRevision: row.revision}})
 	if err != nil {
-		if ctx.Err() != nil {
-			return 0, 0, false, ctx.Err()
-		}
-		return 0, 0, false, nil
+		return metadataBatchFallbackResult(ctx)
 	}
 	retired = operation.handle.state.done
 	var lease *libraryRootLease
 	var opened *os.Root
-	dirsByPath := make(map[string]*preparedArtworkDir)
 	dirList := make([]*preparedArtworkDir, 0, len(items))
 	var proofWorkers sync.WaitGroup
 	defer func() {
@@ -1218,18 +1311,136 @@ func (s *Store) importLocalMetadataArtworkBatch(ctx context.Context, grant *inte
 		resultErr = errors.Join(resultErr, operation.Close())
 	}()
 
+	lease, opened, dirList, err = s.observeArtworkBatchDirs(ctx, operation, library, rootID, row, items, listing)
+	if err != nil {
+		return metadataBatchFallbackResult(ctx)
+	}
+
+	// Lock targets in deterministic item_id ascending order.
+	lockOrder := artworkBatchLockOrder(items)
+	tx, err := s.beginOwnedTx(ctx)
+	if err != nil {
+		return metadataBatchFallbackResult(ctx)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			resultErr = errors.Join(resultErr, rollbackSidecarTransaction(tx, resultErr))
+		}
+	}()
+	if err := s.checkMetadataIngestScope(ctx, tx, grant, library, row); err != nil {
+		return metadataBatchFallbackResult(ctx)
+	}
+
+	lockItemIDs, lockJobIDs, posByItemID, artStates, existingByPos, err := lockAndLoadArtworkBatchState(ctx, tx, library, row, items, lockOrder)
+	if err != nil {
+		return metadataBatchFallbackResult(ctx)
+	}
+	diff := diffArtworkBatchReplacements(row, items, lockOrder, artStates, existingByPos)
+	snapshotBulkSQL := `SELECT i.id, i.library_id, COALESCE(i.parent_id, ''), i.is_folder,
+		i.type = 'CollectionFolder', ` + imageCatalogSnapshotProjection + `
+		FROM items i JOIN library_roots r ON r.id = i.root_id AND r.library_id = i.library_id
+		WHERE i.id = ANY($1::text[]) AND i.library_id = $2 AND i.root_id = $3`
+	if err := loadArtworkBeforeSnapshots(ctx, tx, snapshotBulkSQL, library, row, diff.existingChangedIDs, posByItemID, artStates); err != nil {
+		return metadataBatchFallbackResult(ctx)
+	}
+	catalogChanges, needOnlineImagesEvent, err := publishArtworkBatchWrites(
+		ctx, tx, snapshotBulkSQL, library, row, lockOrder, lockItemIDs, lockJobIDs, posByItemID, artStates, &diff)
+	if err != nil {
+		return metadataBatchFallbackResult(ctx)
+	}
+
+	owned, _ := tx.(*ownedTx)
+	if owned != nil {
+		owned.deferNotificationJournal = true
+		defer func() { owned.deferNotificationJournal = false }()
+	}
+	if len(catalogChanges) > 0 {
+		if err := recordCatalogChanges(tx, catalogChanges...); err != nil {
+			return metadataBatchFallbackResult(ctx)
+		}
+	}
+	if err := recordNFOBatchFinalEventsAndFence(ctx, tx, grant, library, owned, false, needOnlineImagesEvent); err != nil {
+		return metadataBatchFallbackResult(ctx)
+	}
+	if err := proveArtworkBatchSources(ctx, tx, operation, rootID, lease, opened, dirList, items, &proofWorkers); err != nil {
+		return metadataBatchFallbackResult(ctx)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return metadataBatchFallbackResult(ctx)
+	}
+	committed = true
+	if last := dirList[len(dirList)-1]; last != nil {
+		*listing = metadataIngestImageListing{rootID: rootID, directory: last.directoryPath, index: last.index}
+	}
+	return len(items) + skipped, len(items), true, nil
+}
+
+func (s *Store) admitArtworkBatchTargets(options LibraryOptions, rootID string, row rootBindingRow,
+	targets []metadataIngestTarget) ([]preparedArtworkBatchItem, []func(), int, bool) {
+	items := make([]preparedArtworkBatchItem, 0, len(targets))
+	releases := make([]func(), 0, len(targets))
+	skipped := 0
+	for _, target := range targets {
+		if target.rootID != rootID {
+			return nil, releases, 0, false
+		}
+		if target.kind == "Audio" && !target.folder && options.EnableEmbeddedArtwork {
+			return nil, releases, 0, false
+		}
+		path, valid := target.sourcePath(row.root)
+		if !valid || !validImageScanPath(path) || strings.HasPrefix(path, "//") {
+			return nil, releases, 0, false
+		}
+		dirPath := target.directoryPath()
+		release, admitted := s.backdropExecution.beginWork(localBackdropWorkScope{
+			itemID: target.id, directory: filepath.Join(row.root.path, dirPath), inode: target.request.directoryIdentity,
+		})
+		if !admitted {
+			skipped++
+			continue
+		}
+		releases = append(releases, release)
+		items = append(items, preparedArtworkBatchItem{
+			target:        target,
+			path:          path,
+			directoryPath: dirPath,
+		})
+	}
+	if len(items) <= 1 {
+		return nil, releases, skipped, false
+	}
+	return items, releases, skipped, true
+}
+
+func artworkBatchLockOrder(items []preparedArtworkBatchItem) []int {
+	lockOrder := make([]int, len(items))
+	for i := range lockOrder {
+		lockOrder[i] = i
+	}
+	sort.Slice(lockOrder, func(i, j int) bool {
+		return items[lockOrder[i]].target.id < items[lockOrder[j]].target.id
+	})
+	return lockOrder
+}
+
+func (s *Store) observeArtworkBatchDirs(ctx context.Context, operation *PrimaryRootIO, library Library,
+	rootID string, row rootBindingRow, items []preparedArtworkBatchItem,
+	listing *metadataIngestImageListing) (lease *libraryRootLease, opened *os.Root, dirList []*preparedArtworkDir, err error) {
+	dirsByPath := make(map[string]*preparedArtworkDir)
+	dirList = make([]*preparedArtworkDir, 0, len(items))
 	state := &scanState{store: s, library: library, root: row.root,
 		scanAuxiliaryContext: scanAuxiliaryContext{imageInspection: &s.imageInspection}}
 	totalInspectedFiles := 0
-	if err := operation.Run(ctx, row.root.id, primaryio.Background, func(work context.Context) error {
-		var err error
-		lease, err = s.leaseLibraryRootContext(work, row.root)
-		if err != nil {
-			return err
+	err = operation.Run(ctx, row.root.id, primaryio.Background, func(work context.Context) error {
+		var opErr error
+		lease, opErr = s.leaseLibraryRootContext(work, row.root)
+		if opErr != nil {
+			return opErr
 		}
-		opened, err = lease.Open()
-		if err != nil {
-			return err
+		opened, opErr = lease.Open()
+		if opErr != nil {
+			return opErr
 		}
 		state.opened = opened
 		for i := range items {
@@ -1237,41 +1448,9 @@ func (s *Store) importLocalMetadataArtworkBatch(ctx context.Context, grant *inte
 				return err
 			}
 			item := &items[i]
-			d := dirsByPath[item.directoryPath]
-			if d == nil {
-				dirRoot, err := openRegisteredRoot(opened, item.directoryPath)
-				if err != nil {
-					return errors.Join(errMetadataIngestChanged, err)
-				}
-				d = &preparedArtworkDir{
-					directoryPath: item.directoryPath,
-					directoryRoot: dirRoot,
-					inspected:     make(map[string]*scannedImage),
-				}
-				dirsByPath[item.directoryPath] = d
-				dirList = append(dirList, d)
-				dirFile, err := openScanFile(dirRoot, ".")
-				if err != nil {
-					return errors.Join(errMetadataIngestChanged, err)
-				}
-				d.directory = dirFile
-				info, err := dirFile.Stat()
-				if err != nil || !info.IsDir() || !samePersistedFileIdentity(info, item.target.request.directoryIdentity) {
-					return errors.Join(errMetadataIngestChanged, err)
-				}
-				d.info = info
-				if listing.rootID == rootID && listing.directory == item.directoryPath && listing.index != nil &&
-					sameSubtitleDirectoryInfo(info, listing.index.info) {
-					d.index = listing.index
-				} else {
-					idx, err := readImageDirectoryIndex(work, dirFile, info)
-					if err != nil {
-						return errors.Join(errMetadataIngestChanged, err)
-					}
-					d.index = idx
-				}
-			} else if !samePersistedFileIdentity(d.info, item.target.request.directoryIdentity) {
-				return errMetadataIngestChanged
+			d, err := openOrReuseArtworkDir(work, opened, rootID, item, listing, dirsByPath, &dirList)
+			if err != nil {
+				return err
 			}
 			item.dir = d
 			if !item.target.folder {
@@ -1280,44 +1459,9 @@ func (s *Store) importLocalMetadataArtworkBatch(ctx context.Context, grant *inte
 					return errors.Join(errMetadataIngestChanged, err)
 				}
 			}
-			candidates := d.index.selectedNames(item.target.kind, item.path, item.target.folder)
-			selected := make(map[string][]*scannedImage, len(scannedImageTypes))
-			for _, imageType := range scannedImageTypes {
-				for _, filename := range candidates[imageType] {
-					img := d.inspected[filename]
-					if img == nil {
-						if totalInspectedFiles >= localArtworkBatchMaxOpenFiles {
-							return errMetadataIngestChanged
-						}
-						img, err = state.inspectLocalImageContext(work, d.directoryRoot, item.directoryPath, filename)
-						if err != nil {
-							return err
-						}
-						d.inspected[filename] = img
-						totalInspectedFiles++
-					}
-					selected[imageType] = append(selected[imageType], img)
-				}
+			if err := inspectArtworkItemCandidates(work, state, d, item, &totalInspectedFiles); err != nil {
+				return err
 			}
-			replaceTypes := make([]string, len(scannedImageTypes))
-			copy(replaceTypes, scannedImageTypes)
-			replaceCounts := make([]int, len(replaceTypes))
-			rowCount := 0
-			for idx, imageType := range replaceTypes {
-				replaceCounts[idx] = len(selected[imageType])
-				rowCount += replaceCounts[idx]
-			}
-			replacement := newImageScanReplacement(rowCount)
-			pos := 0
-			for _, imageType := range replaceTypes {
-				for idx, src := range selected[imageType] {
-					replacement.set(pos, imageType, idx, item.directoryPath, src)
-					pos++
-				}
-			}
-			item.replaceTypes = replaceTypes
-			item.replaceCounts = replaceCounts
-			item.replacement = replacement
 		}
 		// Verify directory & inspected image stability before acquiring catalog ownership.
 		for _, d := range dirList {
@@ -1335,43 +1479,101 @@ func (s *Store) importLocalMetadataArtworkBatch(ctx context.Context, grant *inte
 			}
 		}
 		return work.Err()
-	}); err != nil {
-		if ctx.Err() != nil {
-			return 0, 0, false, ctx.Err()
-		}
-		return 0, 0, false, nil
-	}
-
-	// Lock targets in deterministic item_id ascending order.
-	lockOrder := make([]int, len(items))
-	for i := range lockOrder {
-		lockOrder[i] = i
-	}
-	sort.Slice(lockOrder, func(i, j int) bool {
-		return items[lockOrder[i]].target.id < items[lockOrder[j]].target.id
 	})
+	return lease, opened, dirList, err
+}
 
-	tx, err := s.beginOwnedTx(ctx)
+func openOrReuseArtworkDir(work context.Context, opened *os.Root, rootID string, item *preparedArtworkBatchItem,
+	listing *metadataIngestImageListing, dirsByPath map[string]*preparedArtworkDir,
+	dirList *[]*preparedArtworkDir) (*preparedArtworkDir, error) {
+	if d := dirsByPath[item.directoryPath]; d != nil {
+		if !samePersistedFileIdentity(d.info, item.target.request.directoryIdentity) {
+			return nil, errMetadataIngestChanged
+		}
+		return d, nil
+	}
+	dirRoot, err := openRegisteredRoot(opened, item.directoryPath)
 	if err != nil {
-		if ctx.Err() != nil {
-			return 0, 0, false, ctx.Err()
-		}
-		return 0, 0, false, nil
+		return nil, errors.Join(errMetadataIngestChanged, err)
 	}
-	committed := false
-	defer func() {
-		if !committed {
-			resultErr = errors.Join(resultErr, rollbackSidecarTransaction(tx, resultErr))
-		}
-	}()
-	if err := s.checkMetadataIngestScope(ctx, tx, grant, library, row); err != nil {
-		if ctx.Err() != nil {
-			return 0, 0, false, ctx.Err()
-		}
-		return 0, 0, false, nil
+	d := &preparedArtworkDir{
+		directoryPath: item.directoryPath,
+		directoryRoot: dirRoot,
+		inspected:     make(map[string]*scannedImage),
 	}
-	// Pipeline bulk target lock + bulk item lock/before-snapshot + bulk existing
-	// item_images fetch for all items in one pgx.Batch round-trip.
+	dirsByPath[item.directoryPath] = d
+	*dirList = append(*dirList, d)
+	dirFile, err := openScanFile(dirRoot, ".")
+	if err != nil {
+		return nil, errors.Join(errMetadataIngestChanged, err)
+	}
+	d.directory = dirFile
+	info, err := dirFile.Stat()
+	if err != nil || !info.IsDir() || !samePersistedFileIdentity(info, item.target.request.directoryIdentity) {
+		return nil, errors.Join(errMetadataIngestChanged, err)
+	}
+	d.info = info
+	if listing.rootID == rootID && listing.directory == item.directoryPath && listing.index != nil &&
+		sameSubtitleDirectoryInfo(info, listing.index.info) {
+		d.index = listing.index
+	} else {
+		idx, err := readImageDirectoryIndex(work, dirFile, info)
+		if err != nil {
+			return nil, errors.Join(errMetadataIngestChanged, err)
+		}
+		d.index = idx
+	}
+	return d, nil
+}
+
+func inspectArtworkItemCandidates(work context.Context, state *scanState, d *preparedArtworkDir,
+	item *preparedArtworkBatchItem, totalInspectedFiles *int) error {
+	candidates := d.index.selectedNames(item.target.kind, item.path, item.target.folder)
+	selected := make(map[string][]*scannedImage, len(scannedImageTypes))
+	for _, imageType := range scannedImageTypes {
+		for _, filename := range candidates[imageType] {
+			img := d.inspected[filename]
+			if img == nil {
+				if *totalInspectedFiles >= localArtworkBatchMaxOpenFiles {
+					return errMetadataIngestChanged
+				}
+				var err error
+				img, err = state.inspectLocalImageContext(work, d.directoryRoot, item.directoryPath, filename)
+				if err != nil {
+					return err
+				}
+				d.inspected[filename] = img
+				*totalInspectedFiles++
+			}
+			selected[imageType] = append(selected[imageType], img)
+		}
+	}
+	replaceTypes := make([]string, len(scannedImageTypes))
+	copy(replaceTypes, scannedImageTypes)
+	replaceCounts := make([]int, len(replaceTypes))
+	rowCount := 0
+	for idx, imageType := range replaceTypes {
+		replaceCounts[idx] = len(selected[imageType])
+		rowCount += replaceCounts[idx]
+	}
+	replacement := newImageScanReplacement(rowCount)
+	pos := 0
+	for _, imageType := range replaceTypes {
+		for idx, src := range selected[imageType] {
+			replacement.set(pos, imageType, idx, item.directoryPath, src)
+			pos++
+		}
+	}
+	item.replaceTypes = replaceTypes
+	item.replaceCounts = replaceCounts
+	item.replacement = replacement
+	return nil
+}
+
+// lockAndLoadArtworkBatchState pipelines bulk target lock, bulk item
+// lock/before-snapshot, and bulk existing item_images fetch in one pgx.Batch.
+func lockAndLoadArtworkBatchState(ctx context.Context, tx pgx.Tx, library Library, row rootBindingRow,
+	items []preparedArtworkBatchItem, lockOrder []int) ([]string, []string, map[string]int, []artworkLockState, [][]artworkStoredImageRow, error) {
 	lockItemIDs := make([]string, len(lockOrder))
 	lockJobIDs := make([]string, len(lockOrder))
 	posByItemID := make(map[string]int, len(lockOrder))
@@ -1398,152 +1600,130 @@ func (s *Store) importLocalMetadataArtworkBatch(ctx context.Context, grant *inte
 			FROM item_images WHERE item_id = u.id
 		) im`, lockItemIDs)
 
-	type storedImageRow struct {
-		rootID       string
-		imageType    string
-		imageIndex   int
-		relativePath string
-		fileIdentity string
-		sourceHash   string
-		fileSize     int64
-		modifiedAt   time.Time
-		width        int
-		height       int
-		mimeType     string
-	}
-	type artworkLockState struct {
-		before      imageCatalogSnapshot
-		isDirect    bool
-		changed     bool
-		hasExisting bool
-		hasNew      bool
-	}
 	artStates := make([]artworkLockState, len(lockOrder))
-	existingByPos := make([][]storedImageRow, len(lockOrder))
+	existingByPos := make([][]artworkStoredImageRow, len(lockOrder))
 	lockResults := tx.SendBatch(ctx, lockBatch)
 	var lockErr error
-	if rows, err := lockResults.Query(); err != nil {
+	if err := scanLockedArtworkTargets(lockResults, items, lockOrder, posByItemID); err != nil {
 		lockErr = err
-	} else {
-		matched := 0
-		for rows.Next() {
-			current, err := readMetadataIngestTarget(rows)
-			if err != nil {
-				if lockErr == nil {
-					lockErr = err
-				}
-				break
-			}
-			pos, found := posByItemID[current.id]
-			if !found || !matchMetadataIngestTarget(items[lockOrder[pos]].target, current, localIngestArtwork) {
-				if lockErr == nil {
-					lockErr = errMetadataIngestChanged
-				}
-				break
-			}
-			matched++
-		}
-		if err := rows.Err(); err != nil && lockErr == nil {
-			lockErr = err
-		}
-		rows.Close()
-		if lockErr == nil && matched != len(lockOrder) {
-			lockErr = errMetadataIngestChanged
-		}
 	}
-	if rows, err := lockResults.Query(); err != nil {
-		if lockErr == nil {
-			lockErr = err
-		}
-	} else {
-		locked := 0
-		for rows.Next() {
-			st := artworkLockState{before: imageCatalogSnapshot{owner: CatalogChange{Kind: CatalogUpdated}}}
-			if err := rows.Scan(
-				&st.before.owner.ItemID, &st.before.owner.LibraryID, &st.before.owner.ParentID,
-				&st.before.owner.IsFolder, &st.before.owner.IsCollectionFolder, &st.isDirect,
-			); err != nil {
-				if lockErr == nil {
-					lockErr = err
-				}
-				break
-			}
-			pos, found := posByItemID[st.before.owner.ItemID]
-			if !found {
-				if lockErr == nil {
-					lockErr = errMetadataIngestChanged
-				}
-				break
-			}
-			artStates[pos] = st
-			locked++
-		}
-		if err := rows.Err(); err != nil && lockErr == nil {
-			lockErr = err
-		}
-		rows.Close()
-		if lockErr == nil && locked != len(lockOrder) {
-			lockErr = errMetadataIngestChanged
-		}
+	if err := scanLockedArtworkItems(lockResults, artStates, posByItemID, len(lockOrder)); err != nil && lockErr == nil {
+		lockErr = err
 	}
-	if rows, err := lockResults.Query(); err != nil {
-		if lockErr == nil {
-			lockErr = err
-		}
-	} else {
-		for rows.Next() {
-			var itemID string
-			var r storedImageRow
-			if err := rows.Scan(
-				&itemID, &r.rootID, &r.imageType, &r.imageIndex, &r.relativePath, &r.fileIdentity,
-				&r.sourceHash, &r.fileSize, &r.modifiedAt, &r.width, &r.height, &r.mimeType,
-			); err != nil {
-				if lockErr == nil {
-					lockErr = err
-				}
-				break
-			}
-			if pos, found := posByItemID[itemID]; found {
-				existingByPos[pos] = append(existingByPos[pos], r)
-			}
-		}
-		if err := rows.Err(); err != nil && lockErr == nil {
-			lockErr = err
-		}
-		rows.Close()
+	if err := scanLockedArtworkExistingImages(lockResults, existingByPos, posByItemID); err != nil && lockErr == nil {
+		lockErr = err
 	}
 	if closeErr := lockResults.Close(); closeErr != nil && lockErr == nil {
 		lockErr = closeErr
 	}
 	if lockErr != nil {
-		if ctx.Err() != nil {
-			return 0, 0, false, ctx.Err()
-		}
-		return 0, 0, false, nil
+		return nil, nil, nil, nil, nil, lockErr
 	}
+	return lockItemIDs, lockJobIDs, posByItemID, artStates, existingByPos, nil
+}
 
-	// Compare stored item_images against each item's candidate replacement in memory.
+func scanLockedArtworkTargets(results pgx.BatchResults, items []preparedArtworkBatchItem, lockOrder []int, posByItemID map[string]int) error {
+	rows, err := results.Query()
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	matched := 0
+	for rows.Next() {
+		current, err := readMetadataIngestTarget(rows)
+		if err != nil {
+			return err
+		}
+		pos, found := posByItemID[current.id]
+		if !found || !matchMetadataIngestTarget(items[lockOrder[pos]].target, current, localIngestArtwork) {
+			return errMetadataIngestChanged
+		}
+		matched++
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if matched != len(lockOrder) {
+		return errMetadataIngestChanged
+	}
+	return nil
+}
+
+func scanLockedArtworkItems(results pgx.BatchResults, artStates []artworkLockState, posByItemID map[string]int, wantCount int) error {
+	rows, err := results.Query()
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	locked := 0
+	for rows.Next() {
+		st := artworkLockState{before: imageCatalogSnapshot{owner: CatalogChange{Kind: CatalogUpdated}}}
+		if err := rows.Scan(
+			&st.before.owner.ItemID, &st.before.owner.LibraryID, &st.before.owner.ParentID,
+			&st.before.owner.IsFolder, &st.before.owner.IsCollectionFolder, &st.isDirect,
+		); err != nil {
+			return err
+		}
+		pos, found := posByItemID[st.before.owner.ItemID]
+		if !found {
+			return errMetadataIngestChanged
+		}
+		artStates[pos] = st
+		locked++
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if locked != wantCount {
+		return errMetadataIngestChanged
+	}
+	return nil
+}
+
+func scanLockedArtworkExistingImages(results pgx.BatchResults, existingByPos [][]artworkStoredImageRow, posByItemID map[string]int) error {
+	rows, err := results.Query()
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var itemID string
+		var r artworkStoredImageRow
+		if err := rows.Scan(
+			&itemID, &r.rootID, &r.imageType, &r.imageIndex, &r.relativePath, &r.fileIdentity,
+			&r.sourceHash, &r.fileSize, &r.modifiedAt, &r.width, &r.height, &r.mimeType,
+		); err != nil {
+			return err
+		}
+		if pos, found := posByItemID[itemID]; found {
+			existingByPos[pos] = append(existingByPos[pos], r)
+		}
+	}
+	return rows.Err()
+}
+
+// diffArtworkBatchReplacements compares stored item_images against each item's
+// candidate replacement in memory.
+func diffArtworkBatchReplacements(row rootBindingRow, items []preparedArtworkBatchItem, lockOrder []int,
+	artStates []artworkLockState, existingByPos [][]artworkStoredImageRow) artworkBatchDiff {
 	type imageKey struct {
 		imageType  string
 		imageIndex int
 	}
-	delItemIDs := make([]string, 0)
-	delTypes := make([]string, 0)
-	delCounts := make([]int, 0)
-	insItemIDs := make([]string, 0, len(lockOrder))
-	insTypes := make([]string, 0, len(lockOrder))
-	insIndexes := make([]int, 0, len(lockOrder))
-	insPaths := make([]string, 0, len(lockOrder))
-	insIdentities := make([]string, 0, len(lockOrder))
-	insHashes := make([]string, 0, len(lockOrder))
-	insSizes := make([]int64, 0, len(lockOrder))
-	insModified := make([]time.Time, 0, len(lockOrder))
-	insWidths := make([]int, 0, len(lockOrder))
-	insHeights := make([]int, 0, len(lockOrder))
-	insMimes := make([]string, 0, len(lockOrder))
-	changedIDs := make([]string, 0, len(lockOrder))
-	existingChangedIDs := make([]string, 0)
-
+	diff := artworkBatchDiff{
+		insItemIDs:    make([]string, 0, len(lockOrder)),
+		insTypes:      make([]string, 0, len(lockOrder)),
+		insIndexes:    make([]int, 0, len(lockOrder)),
+		insPaths:      make([]string, 0, len(lockOrder)),
+		insIdentities: make([]string, 0, len(lockOrder)),
+		insHashes:     make([]string, 0, len(lockOrder)),
+		insSizes:      make([]int64, 0, len(lockOrder)),
+		insModified:   make([]time.Time, 0, len(lockOrder)),
+		insWidths:     make([]int, 0, len(lockOrder)),
+		insHeights:    make([]int, 0, len(lockOrder)),
+		insMimes:      make([]string, 0, len(lockOrder)),
+		changedIDs:    make([]string, 0, len(lockOrder)),
+	}
 	for pos, idx := range lockOrder {
 		item := &items[idx]
 		stored := existingByPos[pos]
@@ -1553,7 +1733,7 @@ func (s *Store) importLocalMetadataArtworkBatch(ctx context.Context, grant *inte
 		st.hasNew = len(rep.types) > 0
 		changed := len(stored) != len(rep.types)
 		if !changed && len(stored) > 0 {
-			byKey := make(map[imageKey]storedImageRow, len(stored))
+			byKey := make(map[imageKey]artworkStoredImageRow, len(stored))
 			for _, r := range stored {
 				byKey[imageKey{r.imageType, r.imageIndex}] = r
 			}
@@ -1570,74 +1750,78 @@ func (s *Store) importLocalMetadataArtworkBatch(ctx context.Context, grant *inte
 			}
 		}
 		st.changed = changed
-		if changed {
-			changedIDs = append(changedIDs, item.target.id)
-			if st.hasExisting {
-				existingChangedIDs = append(existingChangedIDs, item.target.id)
-				for tIdx, imgType := range item.replaceTypes {
-					delItemIDs = append(delItemIDs, item.target.id)
-					delTypes = append(delTypes, imgType)
-					delCounts = append(delCounts, item.replaceCounts[tIdx])
-				}
+		if !changed {
+			continue
+		}
+		diff.changedIDs = append(diff.changedIDs, item.target.id)
+		if st.hasExisting {
+			diff.existingChangedIDs = append(diff.existingChangedIDs, item.target.id)
+			for tIdx, imgType := range item.replaceTypes {
+				diff.delItemIDs = append(diff.delItemIDs, item.target.id)
+				diff.delTypes = append(diff.delTypes, imgType)
+				diff.delCounts = append(diff.delCounts, item.replaceCounts[tIdx])
 			}
-			for j := range rep.types {
-				insItemIDs = append(insItemIDs, item.target.id)
-				insTypes = append(insTypes, rep.types[j])
-				insIndexes = append(insIndexes, rep.indexes[j])
-				insPaths = append(insPaths, rep.paths[j])
-				insIdentities = append(insIdentities, rep.identities[j])
-				insHashes = append(insHashes, rep.hashes[j])
-				insSizes = append(insSizes, rep.sizes[j])
-				insModified = append(insModified, rep.modified[j])
-				insWidths = append(insWidths, rep.widths[j])
-				insHeights = append(insHeights, rep.heights[j])
-				insMimes = append(insMimes, rep.mimes[j])
-			}
+		}
+		for j := range rep.types {
+			diff.insItemIDs = append(diff.insItemIDs, item.target.id)
+			diff.insTypes = append(diff.insTypes, rep.types[j])
+			diff.insIndexes = append(diff.insIndexes, rep.indexes[j])
+			diff.insPaths = append(diff.insPaths, rep.paths[j])
+			diff.insIdentities = append(diff.insIdentities, rep.identities[j])
+			diff.insHashes = append(diff.insHashes, rep.hashes[j])
+			diff.insSizes = append(diff.insSizes, rep.sizes[j])
+			diff.insModified = append(diff.insModified, rep.modified[j])
+			diff.insWidths = append(diff.insWidths, rep.widths[j])
+			diff.insHeights = append(diff.insHeights, rep.heights[j])
+			diff.insMimes = append(diff.insMimes, rep.mimes[j])
 		}
 	}
+	return diff
+}
 
-	// Only items that already had stored images need SQL before/after property
-	// snapshot comparison; cold-scan items with 0 prior rows are guaranteed to
-	// transition from "[]" to non-empty when visible and updated.
-	snapshotBulkSQL := `SELECT i.id, i.library_id, COALESCE(i.parent_id, ''), i.is_folder,
-		i.type = 'CollectionFolder', ` + imageCatalogSnapshotProjection + `
-		FROM items i JOIN library_roots r ON r.id = i.root_id AND r.library_id = i.library_id
-		WHERE i.id = ANY($1::text[]) AND i.library_id = $2 AND i.root_id = $3`
-	if len(existingChangedIDs) > 0 {
-		beforeRows, err := tx.Query(ctx, snapshotBulkSQL, existingChangedIDs, library.ID, row.root.id)
-		if err != nil {
-			if ctx.Err() != nil {
-				return 0, 0, false, ctx.Err()
-			}
-			return 0, 0, false, nil
+// loadArtworkBeforeSnapshots loads SQL before property snapshots only for items
+// that already had stored images; cold-scan items with 0 prior rows are
+// guaranteed to transition from "[]" to non-empty when visible and updated.
+func loadArtworkBeforeSnapshots(ctx context.Context, tx pgx.Tx, snapshotBulkSQL string, library Library,
+	row rootBindingRow, existingChangedIDs []string, posByItemID map[string]int, artStates []artworkLockState) error {
+	if len(existingChangedIDs) == 0 {
+		return nil
+	}
+	beforeRows, err := tx.Query(ctx, snapshotBulkSQL, existingChangedIDs, library.ID, row.root.id)
+	if err != nil {
+		return err
+	}
+	gotBefore := 0
+	for beforeRows.Next() {
+		var snap imageCatalogSnapshot
+		if err := beforeRows.Scan(
+			&snap.owner.ItemID, &snap.owner.LibraryID, &snap.owner.ParentID,
+			&snap.owner.IsFolder, &snap.owner.IsCollectionFolder, &snap.properties,
+		); err != nil {
+			beforeRows.Close()
+			return err
 		}
-		gotBefore := 0
-		for beforeRows.Next() {
-			var snap imageCatalogSnapshot
-			if err := beforeRows.Scan(
-				&snap.owner.ItemID, &snap.owner.LibraryID, &snap.owner.ParentID,
-				&snap.owner.IsFolder, &snap.owner.IsCollectionFolder, &snap.properties,
-			); err != nil {
-				beforeRows.Close()
-				return 0, 0, false, nil
-			}
-			if pos, found := posByItemID[snap.owner.ItemID]; found {
-				artStates[pos].before.properties = snap.properties
-				gotBefore++
-			}
-		}
-		rowsErr := beforeRows.Err()
-		beforeRows.Close()
-		if rowsErr != nil || gotBefore != len(existingChangedIDs) {
-			if ctx.Err() != nil {
-				return 0, 0, false, ctx.Err()
-			}
-			return 0, 0, false, nil
+		if pos, found := posByItemID[snap.owner.ItemID]; found {
+			artStates[pos].before.properties = snap.properties
+			gotBefore++
 		}
 	}
+	rowsErr := beforeRows.Err()
+	beforeRows.Close()
+	if rowsErr != nil {
+		return rowsErr
+	}
+	if gotBefore != len(existingChangedIDs) {
+		return errMetadataIngestChanged
+	}
+	return nil
+}
 
-	// Pipeline bulk item_images deletes, bulk upserts, bulk after-snapshots, and
-	// bulk ingest row retirements in one single pgx.Batch round-trip.
+// publishArtworkBatchWrites pipelines bulk item_images deletes, bulk upserts,
+// bulk after-snapshots, and bulk ingest row retirements in one single pgx.Batch.
+func publishArtworkBatchWrites(ctx context.Context, tx pgx.Tx, snapshotBulkSQL string, library Library,
+	row rootBindingRow, lockOrder []int, lockItemIDs, lockJobIDs []string, posByItemID map[string]int,
+	artStates []artworkLockState, diff *artworkBatchDiff) ([]CatalogChange, bool, error) {
 	const deleteItemImagesBulkSQL = `DELETE FROM item_images im
 		USING unnest($1::text[], $2::text[], $3::integer[]) AS r(item_id, image_type, image_count)
 		WHERE im.item_id = r.item_id AND im.image_type = r.image_type
@@ -1666,66 +1850,34 @@ func (s *Store) importLocalMetadataArtworkBatch(ctx context.Context, grant *inte
 		 EXCLUDED.width, EXCLUDED.height, EXCLUDED.mime_type)
 		RETURNING item_id`
 	writeBatch := &pgx.Batch{}
-	if len(delItemIDs) > 0 {
-		writeBatch.Queue(deleteItemImagesBulkSQL, delItemIDs, delTypes, delCounts)
+	if len(diff.delItemIDs) > 0 {
+		writeBatch.Queue(deleteItemImagesBulkSQL, diff.delItemIDs, diff.delTypes, diff.delCounts)
 	}
-	if len(insItemIDs) > 0 {
+	if len(diff.insItemIDs) > 0 {
 		writeBatch.Queue(upsertItemImagesBulkSQL, row.root.id,
-			insItemIDs, insTypes, insIndexes, insPaths, insIdentities, insHashes,
-			insSizes, insModified, insWidths, insHeights, insMimes)
+			diff.insItemIDs, diff.insTypes, diff.insIndexes, diff.insPaths, diff.insIdentities, diff.insHashes,
+			diff.insSizes, diff.insModified, diff.insWidths, diff.insHeights, diff.insMimes)
 	}
-	if len(existingChangedIDs) > 0 {
-		writeBatch.Queue(snapshotBulkSQL, existingChangedIDs, library.ID, row.root.id)
+	if len(diff.existingChangedIDs) > 0 {
+		writeBatch.Queue(snapshotBulkSQL, diff.existingChangedIDs, library.ID, row.root.id)
 	}
 	writeBatch.Queue(retireLocalMetadataImportBulkSQL, lockItemIDs, lockJobIDs, false)
 
 	writeResults := tx.SendBatch(ctx, writeBatch)
 	var writeErr error
-	changedRowItems := make(map[string]bool, len(changedIDs))
-	catalogChanges := make([]CatalogChange, 0, len(changedIDs))
+	changedRowItems := make(map[string]bool, len(diff.changedIDs))
+	catalogChanges := make([]CatalogChange, 0, len(diff.changedIDs))
 	needOnlineImagesEvent := false
 	enableOnlineImages := EffectiveLibraryOptions(library).EnableOnlineImages
 
-	if len(delItemIDs) > 0 {
-		if rows, err := writeResults.Query(); err != nil {
+	if len(diff.delItemIDs) > 0 {
+		if err := scanChangedArtworkItemIDs(writeResults, changedRowItems); err != nil {
 			writeErr = err
-		} else {
-			for rows.Next() {
-				var id string
-				if err := rows.Scan(&id); err != nil {
-					if writeErr == nil {
-						writeErr = err
-					}
-					break
-				}
-				changedRowItems[id] = true
-			}
-			if err := rows.Err(); err != nil && writeErr == nil {
-				writeErr = err
-			}
-			rows.Close()
 		}
 	}
-	if len(insItemIDs) > 0 {
-		if rows, err := writeResults.Query(); err != nil {
-			if writeErr == nil {
-				writeErr = err
-			}
-		} else {
-			for rows.Next() {
-				var id string
-				if err := rows.Scan(&id); err != nil {
-					if writeErr == nil {
-						writeErr = err
-					}
-					break
-				}
-				changedRowItems[id] = true
-			}
-			if err := rows.Err(); err != nil && writeErr == nil {
-				writeErr = err
-			}
-			rows.Close()
+	if len(diff.insItemIDs) > 0 {
+		if err := scanChangedArtworkItemIDs(writeResults, changedRowItems); err != nil && writeErr == nil {
+			writeErr = err
 		}
 	}
 	for pos := range artStates {
@@ -1734,122 +1886,112 @@ func (s *Store) importLocalMetadataArtworkBatch(ctx context.Context, grant *inte
 			catalogChanges = append(catalogChanges, st.before.owner)
 		}
 	}
-	if len(existingChangedIDs) > 0 {
-		if rows, err := writeResults.Query(); err != nil {
-			if writeErr == nil {
-				writeErr = err
-			}
-		} else {
-			gotAfter := 0
-			for rows.Next() {
-				after := imageCatalogSnapshot{owner: CatalogChange{Kind: CatalogUpdated}}
-				if err := rows.Scan(
-					&after.owner.ItemID, &after.owner.LibraryID, &after.owner.ParentID,
-					&after.owner.IsFolder, &after.owner.IsCollectionFolder, &after.properties,
-				); err != nil {
-					if writeErr == nil {
-						writeErr = err
-					}
-					break
-				}
-				if pos, found := posByItemID[after.owner.ItemID]; found {
-					gotAfter++
-					if changedRowItems[after.owner.ItemID] && artStates[pos].before.properties != after.properties {
-						catalogChanges = append(catalogChanges, after.owner)
-					}
-				}
-			}
-			if err := rows.Err(); err != nil && writeErr == nil {
-				writeErr = err
-			}
-			rows.Close()
-			if writeErr == nil && gotAfter != len(existingChangedIDs) {
-				writeErr = errMetadataIngestChanged
-			}
+	if len(diff.existingChangedIDs) > 0 {
+		if err := scanArtworkAfterSnapshots(writeResults, posByItemID, artStates, changedRowItems, len(diff.existingChangedIDs), &catalogChanges); err != nil && writeErr == nil {
+			writeErr = err
 		}
 	}
-	if rows, err := writeResults.Query(); err != nil {
-		if writeErr == nil {
-			writeErr = err
-		}
-	} else {
-		retired := 0
-		for rows.Next() {
-			var itemID string
-			var pending scanMetadataImport
-			if err := rows.Scan(&itemID, &pending.nfo, &pending.images, &pending.online); err != nil {
-				if writeErr == nil {
-					writeErr = err
-				}
-				break
-			}
-			if !pending.nfo && !pending.images && enableOnlineImages {
-				needOnlineImagesEvent = true
-			}
-			retired++
-		}
-		if err := rows.Err(); err != nil && writeErr == nil {
-			writeErr = err
-		}
-		rows.Close()
-		if writeErr == nil && retired != len(lockOrder) {
-			writeErr = errMetadataIngestChanged
-		}
+	if needOnline, err := scanRetiredArtworkBatchRows(writeResults, len(lockOrder), enableOnlineImages); err != nil && writeErr == nil {
+		writeErr = err
+	} else if needOnline {
+		needOnlineImagesEvent = true
 	}
 	if closeErr := writeResults.Close(); closeErr != nil && writeErr == nil {
 		writeErr = closeErr
 	}
 	if writeErr != nil {
-		if ctx.Err() != nil {
-			return 0, 0, false, ctx.Err()
-		}
-		return 0, 0, false, nil
+		return nil, false, writeErr
 	}
+	return catalogChanges, needOnlineImagesEvent, nil
+}
 
-	owned, _ := tx.(*ownedTx)
-	if owned != nil {
-		owned.deferNotificationJournal = true
-		defer func() { owned.deferNotificationJournal = false }()
+func scanChangedArtworkItemIDs(results pgx.BatchResults, changedRowItems map[string]bool) error {
+	rows, err := results.Query()
+	if err != nil {
+		return err
 	}
-	if len(catalogChanges) > 0 {
-		if err := recordCatalogChanges(tx, catalogChanges...); err != nil {
-			if ctx.Err() != nil {
-				return 0, 0, false, ctx.Err()
-			}
-			return 0, 0, false, nil
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return err
 		}
+		changedRowItems[id] = true
 	}
-	if needOnlineImagesEvent {
-		if err := systemevents.RecordForLibrary(taskSourcePublicationTx{ctx: ctx, tx: tx}.Exec, systemevents.OnlineImagesRequested, library.ID); err != nil {
-			if ctx.Err() != nil {
-				return 0, 0, false, ctx.Err()
-			}
-			return 0, 0, false, nil
-		}
-	}
-	if owned != nil {
-		owned.deferNotificationJournal = false
-		if err := owned.recordNotificationJournal(); err != nil {
-			if ctx.Err() != nil {
-				return 0, 0, false, ctx.Err()
-			}
-			return 0, 0, false, nil
-		}
-	}
-	if err := checkTaskIngestFence(ctx, tx, grant); err != nil {
-		if ctx.Err() != nil {
-			return 0, 0, false, ctx.Err()
-		}
-		return 0, 0, false, nil
-	}
+	return rows.Err()
+}
 
-	// Prove root, every unique directory, every non-folder target file, and every
-	// inspected image descriptor in one single lease.Open() pass.
+func scanArtworkAfterSnapshots(results pgx.BatchResults, posByItemID map[string]int, artStates []artworkLockState,
+	changedRowItems map[string]bool, wantCount int, catalogChanges *[]CatalogChange) error {
+	rows, err := results.Query()
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	gotAfter := 0
+	for rows.Next() {
+		after := imageCatalogSnapshot{owner: CatalogChange{Kind: CatalogUpdated}}
+		if err := rows.Scan(
+			&after.owner.ItemID, &after.owner.LibraryID, &after.owner.ParentID,
+			&after.owner.IsFolder, &after.owner.IsCollectionFolder, &after.properties,
+		); err != nil {
+			return err
+		}
+		if pos, found := posByItemID[after.owner.ItemID]; found {
+			gotAfter++
+			if changedRowItems[after.owner.ItemID] && artStates[pos].before.properties != after.properties {
+				*catalogChanges = append(*catalogChanges, after.owner)
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if gotAfter != wantCount {
+		return errMetadataIngestChanged
+	}
+	return nil
+}
+
+func scanRetiredArtworkBatchRows(results pgx.BatchResults, wantCount int, enableOnlineImages bool) (bool, error) {
+	rows, err := results.Query()
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	retired := 0
+	needOnlineImagesEvent := false
+	for rows.Next() {
+		var itemID string
+		var pending scanMetadataImport
+		if err := rows.Scan(&itemID, &pending.nfo, &pending.images, &pending.online); err != nil {
+			return false, err
+		}
+		if !pending.nfo && !pending.images && enableOnlineImages {
+			needOnlineImagesEvent = true
+		}
+		retired++
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	if retired != wantCount {
+		return false, errMetadataIngestChanged
+	}
+	return needOnlineImagesEvent, nil
+}
+
+// proveArtworkBatchSources proves root, every unique directory, every
+// non-folder target file, and every inspected image descriptor in one single
+// lease.Open() pass.
+func proveArtworkBatchSources(ctx context.Context, tx pgx.Tx, operation *PrimaryRootIO, rootID string,
+	lease *libraryRootLease, opened *os.Root, dirList []*preparedArtworkDir,
+	items []preparedArtworkBatchItem, proofWorkers *sync.WaitGroup) error {
 	deadline, _ := tx.(*ownedTx).ctx.Deadline()
 	bounded, cancel := context.WithDeadline(ctx, deadline.Add(-scanReconciliationRollbackSpace))
 	defer cancel()
-	if err := operation.RunImmediate(bounded, rootID, primaryio.Background, func(work context.Context) error {
-		return runIngestSourceProof(work, &proofWorkers, func(work context.Context) (proofErr error) {
+	return operation.RunImmediate(bounded, rootID, primaryio.Background, func(work context.Context) error {
+		return runIngestSourceProof(work, proofWorkers, func(work context.Context) (proofErr error) {
 			if err := work.Err(); err != nil {
 				return err
 			}
@@ -1894,21 +2036,5 @@ func (s *Store) importLocalMetadataArtworkBatch(ctx context.Context, grant *inte
 			}
 			return work.Err()
 		})
-	}); err != nil {
-		if ctx.Err() != nil {
-			return 0, 0, false, ctx.Err()
-		}
-		return 0, 0, false, nil
-	}
-	if err := tx.Commit(ctx); err != nil {
-		if ctx.Err() != nil {
-			return 0, 0, false, ctx.Err()
-		}
-		return 0, 0, false, nil
-	}
-	committed = true
-	if last := dirList[len(dirList)-1]; last != nil {
-		*listing = metadataIngestImageListing{rootID: rootID, directory: last.directoryPath, index: last.index}
-	}
-	return len(items) + skipped, len(items), true, nil
+	})
 }

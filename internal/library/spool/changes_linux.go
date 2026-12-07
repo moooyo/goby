@@ -1,6 +1,6 @@
 //go:build linux
 
-package library
+package spool
 
 import (
 	"errors"
@@ -11,29 +11,43 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// One queue belongs to one evidence pass, not to a library or a process-wide
-// watcher. No goroutine or directory map is retained. Registration attempts
-// (including aliases of an existing watch) consume the frozen directory/root
-// allowance; the kernel may refuse a smaller per-user watch allowance.
-type scanSpoolDirectoryChanges struct {
+// ChangeTracker tracks directory mutation notifications for one spool pass.
+type ChangeTracker interface {
+	Watch(*os.File) error
+	Check() error
+	Close() error
+}
+
+// DirectoryChanges owns one non-blocking Linux inotify queue scoped to a single
+// spool pass. Registration attempts consume the frozen directory/root allowance;
+// any queued event permanently invalidates the pass.
+type DirectoryChanges struct {
 	mu          sync.Mutex
 	descriptor  int
 	remaining   int
 	unavailable bool
 }
 
-func newScanSpoolChangeTracker(limit int) (scanSpoolChangeTracker, error) {
-	if limit < 1 || limit > 131072+scanReconciliationMaxRoots {
-		return nil, errScanReconciliationEvidenceBudget
+// NewChangeTracker creates a bounded Linux inotify tracker for one pass.
+func NewChangeTracker(limit int) (ChangeTracker, error) {
+	if limit < 1 || limit > 131072+MaxRoots {
+		return nil, ErrBudget
 	}
 	descriptor, err := unix.InotifyInit1(unix.IN_NONBLOCK | unix.IN_CLOEXEC)
 	if err != nil {
-		return nil, errors.Join(errScanReconciliationEvidenceUnavailable, err)
+		return nil, errors.Join(ErrUnavailable, err)
 	}
-	return &scanSpoolDirectoryChanges{descriptor: descriptor, remaining: limit}, nil
+	return &DirectoryChanges{descriptor: descriptor, remaining: limit}, nil
 }
 
-func (changes *scanSpoolDirectoryChanges) watch(directory *os.File) error {
+// NewDirectoryChangesWithDescriptor wraps an existing non-blocking read FD
+// (intended for deterministic pipe-based queue tests).
+func NewDirectoryChangesWithDescriptor(descriptor, limit int) *DirectoryChanges {
+	return &DirectoryChanges{descriptor: descriptor, remaining: limit}
+}
+
+// Watch registers an inotify watch on the already-open directory descriptor.
+func (changes *DirectoryChanges) Watch(directory *os.File) error {
 	changes.mu.Lock()
 	defer changes.mu.Unlock()
 	if err := changes.checkLocked(); err != nil {
@@ -41,12 +55,12 @@ func (changes *scanSpoolDirectoryChanges) watch(directory *os.File) error {
 	}
 	if changes.remaining == 0 {
 		changes.unavailable = true
-		return errScanReconciliationEvidenceBudget
+		return ErrBudget
 	}
 	var filesystem unix.Statfs_t
-	if err := unix.Fstatfs(int(directory.Fd()), &filesystem); err != nil || !scanSpoolLocalNotificationFilesystem(int64(filesystem.Type)) {
+	if err := unix.Fstatfs(int(directory.Fd()), &filesystem); err != nil || !LocalNotificationFilesystem(int64(filesystem.Type)) {
 		changes.unavailable = true
-		return errors.Join(errScanReconciliationEvidenceUnavailable, err)
+		return errors.Join(ErrUnavailable, err)
 	}
 	changes.remaining--
 	// The magic link names the already-held directory. There is no reopen by
@@ -58,20 +72,21 @@ func (changes *scanSpoolDirectoryChanges) watch(directory *os.File) error {
 	_, err := unix.InotifyAddWatch(changes.descriptor, "/proc/self/fd/"+strconv.Itoa(int(directory.Fd())), mask)
 	if err != nil {
 		changes.unavailable = true
-		return errors.Join(errScanReconciliationEvidenceUnavailable, err)
+		return errors.Join(ErrUnavailable, err)
 	}
 	return changes.checkLocked()
 }
 
-func (changes *scanSpoolDirectoryChanges) check() error {
+// Check verifies that no mutation, overflow, or unmount events have been queued.
+func (changes *DirectoryChanges) Check() error {
 	changes.mu.Lock()
 	defer changes.mu.Unlock()
 	return changes.checkLocked()
 }
 
-func (changes *scanSpoolDirectoryChanges) checkLocked() error {
+func (changes *DirectoryChanges) checkLocked() error {
 	if changes.unavailable || changes.descriptor < 0 {
-		return errScanReconciliationEvidenceUnavailable
+		return ErrUnavailable
 	}
 	// Any queued byte invalidates the whole pass. In particular, overflow,
 	// IN_IGNORED and unmount are never confused with an empty clean queue.
@@ -86,17 +101,16 @@ func (changes *scanSpoolDirectoryChanges) checkLocked() error {
 			return nil
 		}
 		changes.unavailable = true
-		return errors.Join(errScanReconciliationEvidenceUnavailable, err)
+		return errors.Join(ErrUnavailable, err)
 	}
 	changes.unavailable = true
-	return errScanReconciliationEvidenceUnavailable
+	return ErrUnavailable
 }
 
-func scanSpoolLocalNotificationFilesystem(kind int64) bool {
-	// inotify(7) explicitly excludes remote changes to network filesystems.
-	// Successful registration is not enough: restrict this history witness to
-	// these local filesystems. NFS, CIFS, FUSE, overlay and unknown filesystems
-	// retain catalog entries instead of falling back to timestamp-only proof.
+// LocalNotificationFilesystem reports whether filesystem magic kind supports
+// trustworthy local inotify change history. Network and overlay filesystems
+// return false so catalog entries are conservatively retained.
+func LocalNotificationFilesystem(kind int64) bool {
 	switch kind {
 	case unix.EXT4_SUPER_MAGIC, unix.XFS_SUPER_MAGIC, unix.BTRFS_SUPER_MAGIC, unix.TMPFS_MAGIC:
 		return true
@@ -105,7 +119,8 @@ func scanSpoolLocalNotificationFilesystem(kind int64) bool {
 	}
 }
 
-func (changes *scanSpoolDirectoryChanges) close() error {
+// Close closes the inotify descriptor and marks the tracker unavailable.
+func (changes *DirectoryChanges) Close() error {
 	changes.mu.Lock()
 	defer changes.mu.Unlock()
 	if changes.descriptor < 0 {
@@ -114,7 +129,5 @@ func (changes *scanSpoolDirectoryChanges) close() error {
 	descriptor := changes.descriptor
 	changes.descriptor = -1
 	changes.unavailable = true
-	// The evidence observation lifetime calls this only after its final worker
-	// returns. Closing this one FD removes every watch owned by the pass.
 	return unix.Close(descriptor)
 }

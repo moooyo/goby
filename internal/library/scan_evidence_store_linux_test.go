@@ -159,7 +159,7 @@ func TestScanEvidenceStoreCleanupFailureKeepsChargeLockAndRestartResponsibility(
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := manager.disk.root.Rename(pass.spool.name, "unexpected-moved-pass"); err != nil {
+	if err := manager.disk.root.Rename(pass.spool.Name(), "unexpected-moved-pass"); err != nil {
 		t.Fatal(err)
 	}
 	if err := pass.Close(); err == nil {

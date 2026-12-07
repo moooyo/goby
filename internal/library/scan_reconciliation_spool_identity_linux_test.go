@@ -17,10 +17,10 @@ import (
 func TestScanReconciliationSpoolRejectsChangedHandleWithIdenticalStat(t *testing.T) {
 	mediaDirectory := t.TempDir()
 	scanEvidenceTestFiles(t, mediaDirectory, map[string]string{"child/movie.mp4": "movie"})
-	identity := scanSpoolIdentity{kind: 1, mountID: 17, handleType: 1, bytes: "original-generation"}
+	identity := scanSpoolIdentity{Kind: 1, MountID: 17, HandleType: 1, Bytes: "original-generation"}
 	evidence := newScanReconciliationSpoolEvidence(context.Background(), scanReconciliationSpoolOptions{
 		Directory:         t.TempDir(),
-		directoryIdentity: func(*os.File) (scanSpoolIdentity, bool, error) { return identity, true, nil },
+		DirectoryIdentity: func(*os.File) (scanSpoolIdentity, bool, error) { return identity, true, nil },
 	})
 	t.Cleanup(func() { _ = evidence.Close() })
 	root := scanEvidenceTestAttach(t, evidence, "root", mediaDirectory)
@@ -31,7 +31,7 @@ func TestScanReconciliationSpoolRejectsChangedHandleWithIdenticalStat(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	identity.bytes = "replacement-generation"
+	identity.Bytes = "replacement-generation"
 	after, err := root.Stat("child")
 	if err != nil || !scanReconciliationSameInfo(before, after) {
 		t.Fatal("the controlled identity change modified the stat tuple")
@@ -47,16 +47,16 @@ func TestScanReconciliationSpoolUnsupportedHandlesRetainBoundedOriginals(t *test
 	scanEvidenceTestFiles(t, mediaDirectory, map[string]string{"a/movie.mp4": "a", "b/movie.mp4": "b"})
 	evidence := newScanReconciliationSpoolEvidence(context.Background(), scanReconciliationSpoolOptions{
 		Directory: t.TempDir(), MaxFallbackHandles: 1,
-		directoryIdentity: func(*os.File) (scanSpoolIdentity, bool, error) { return scanSpoolIdentity{}, false, nil },
+		DirectoryIdentity: func(*os.File) (scanSpoolIdentity, bool, error) { return scanSpoolIdentity{}, false, nil },
 	})
 	t.Cleanup(func() { _ = evidence.Close() })
 	root := scanEvidenceTestAttach(t, evidence, "root", mediaDirectory)
 	scanEvidenceTestRecord(t, evidence, "root", ".", root)
 	scanEvidenceTestRecord(t, evidence, "root", "a", root)
-	if evidence.SpoolStats().FallbackHandles != 1 || len(evidence.spool.fallbacks) != 1 {
+	if evidence.SpoolStats().FallbackHandles != 1 || len(evidence.spool.Fallbacks()) != 1 {
 		t.Fatal("the unsupported filesystem did not retain the original directory")
 	}
-	held := evidence.spool.fallbacks[0]
+	held := evidence.spool.Fallbacks()[0]
 	directory, err := openScanFile(root, "b")
 	if err != nil {
 		t.Fatal(err)
@@ -93,7 +93,7 @@ func TestScanReconciliationSpoolFallbackRejectsReplacedAndRestoredChains(t *test
 func TestScanReconciliationSpoolNativeHandlesRejectReplacedAndRestoredChains(t *testing.T) {
 	scanSpoolTestRejectReplacedAndRestoredChains(t, func(*os.File) (scanSpoolIdentity, bool, error) {
 		// Rename and restoration do not change an inode's exported generation.
-		return scanSpoolIdentity{kind: 1, mountID: 17, handleType: 1, bytes: "stable-generation"}, true, nil
+		return scanSpoolIdentity{Kind: 1, MountID: 17, HandleType: 1, Bytes: "stable-generation"}, true, nil
 	})
 }
 
@@ -105,7 +105,7 @@ func scanSpoolTestRejectReplacedAndRestoredChains(t *testing.T, identity scanSpo
 			scanEvidenceTestFiles(t, mediaDirectory, map[string]string{"ancestor/child/movie.mp4": "movie"})
 			evidence := newScanReconciliationSpoolEvidence(context.Background(), scanReconciliationSpoolOptions{
 				Directory:         t.TempDir(),
-				directoryIdentity: identity,
+				DirectoryIdentity: identity,
 			})
 			t.Cleanup(func() { _ = evidence.Close() })
 			root := scanEvidenceTestAttach(t, evidence, "root", mediaDirectory)
@@ -153,7 +153,7 @@ func TestScanReconciliationSpoolNativeHandleComesFromHeldDescriptor(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if identity.kind != 1 || identity.mountID != int32(mountID) || identity.handleType != handle.Type() || identity.bytes != string(handle.Bytes()) {
+	if identity.Kind != 1 || identity.MountID != int32(mountID) || identity.HandleType != handle.Type() || identity.Bytes != string(handle.Bytes()) {
 		t.Fatal("the stored exportable handle differs from the held descriptor")
 	}
 }
@@ -236,7 +236,7 @@ func TestScanReconciliationSpoolCreatesOnlyThroughBorrowedParentAnchor(t *testin
 	if err := evidence.Err(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(parked, evidence.spool.name)); err != nil {
+	if _, err := os.Stat(filepath.Join(parked, evidence.spool.Name())); err != nil {
 		t.Fatalf("the private spool was not created through the retained parent: %v", err)
 	}
 	entries, err := os.ReadDir(original)
@@ -338,8 +338,8 @@ func TestScanReconciliationSpoolRenamedChildRetainsCleanupResponsibility(t *test
 	scanEvidenceTestRecord(t, evidence, "root", ".", root)
 	scanEvidenceTestComplete(t, evidence, "root", ".")
 	before := evidence.SpoolStats()
-	parked := evidence.spool.path + "-parked"
-	if err := os.Rename(evidence.spool.path, parked); err != nil {
+	parked := evidence.spool.Path() + "-parked"
+	if err := os.Rename(evidence.spool.Path(), parked); err != nil {
 		t.Fatal(err)
 	}
 	if err := evidence.Close(); err == nil {
@@ -360,7 +360,7 @@ func TestScanReconciliationSpoolCleanupNeverDescendsIntoUnexpectedDirectory(t *t
 	root := scanEvidenceTestAttach(t, evidence, "root", t.TempDir())
 	scanEvidenceTestRecord(t, evidence, "root", ".", root)
 	scanEvidenceTestComplete(t, evidence, "root", ".")
-	nested := filepath.Join(evidence.spool.path, "unexpected-directory")
+	nested := filepath.Join(evidence.spool.Path(), "unexpected-directory")
 	if err := os.Mkdir(nested, 0o700); err != nil {
 		t.Fatal(err)
 	}

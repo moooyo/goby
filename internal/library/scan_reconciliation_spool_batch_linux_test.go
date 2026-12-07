@@ -23,19 +23,19 @@ func TestScanReconciliationSpoolBatchedEntriesRemainProvable(t *testing.T) {
 	root := scanEvidenceTestAttach(t, evidence, "root", directory)
 	scanEvidenceTestRecord(t, evidence, "root", ".", root)
 	scanEvidenceTestComplete(t, evidence, "root", ".")
-	record, err := evidence.spool.open("root", ".", os.O_RDONLY)
+	record, err := evidence.spool.Open("root", ".", os.O_RDONLY)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer record.file.Close()
-	if record.count != count {
-		t.Fatalf("batched entry count = %d, want %d", record.count, count)
+	defer record.File.Close()
+	if record.Count != count {
+		t.Fatalf("batched entry count = %d, want %d", record.Count, count)
 	}
 	for index := 0; index < count; index++ {
 		want := fmt.Sprintf("Film-%03d.mp4", index)
-		entry, position, found, err := record.lookup(want)
-		if err != nil || !found || position != index || entry.name != want {
-			t.Fatalf("batched lookup %q = %q at %d, found=%t: %v", want, entry.name, position, found, err)
+		entry, position, found, err := record.Lookup(want)
+		if err != nil || !found || position != index || entry.Name != want {
+			t.Fatalf("batched lookup %q = %q at %d, found=%t: %v", want, entry.Name, position, found, err)
 		}
 	}
 	if err := evidence.Revalidate(context.Background()); err != nil {

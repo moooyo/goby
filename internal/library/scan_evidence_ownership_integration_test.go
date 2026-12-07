@@ -79,7 +79,7 @@ func TestScanEvidenceFailedCleanupDetachesPoolButRetainsCatalogAndFilesystemFenc
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.scanEvidence.disk.root.Rename(pass.spool.name, "retained-failed-pass"); err != nil {
+	if err := store.scanEvidence.disk.root.Rename(pass.spool.Name(), "retained-failed-pass"); err != nil {
 		t.Fatal(err)
 	}
 	if err := pass.Close(); err == nil {

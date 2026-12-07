@@ -8,21 +8,16 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/moooyo/goby/internal/library/storagepaths"
 	"github.com/moooyo/goby/internal/primaryio"
 )
 
 func pathWithin(parent, child string) bool {
-	relative, err := filepath.Rel(parent, child)
-	return err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)) && !filepath.IsAbs(relative)
+	return storagepaths.Within(parent, child)
 }
 
 func hasTraversal(path string) bool {
-	for _, component := range strings.FieldsFunc(path, func(r rune) bool { return r == '/' || r == '\\' }) {
-		if component == ".." {
-			return true
-		}
-	}
-	return false
+	return storagepaths.HasTraversal(path)
 }
 
 func (s *Store) authorizePathContext(ctx context.Context, path string) (*rootBindingRegistration, error) {
@@ -73,7 +68,7 @@ func (s *Store) authorizePathObserved(ctx context.Context, path string) (*rootBi
 }
 
 func (s *Store) authorizePathAtAnchor(ctx context.Context, path, allowedPath string, remaining int) (*rootBindingRegistration, error) {
-	if strings.TrimSpace(path) == "" || len(path) > 4096 || strings.ContainsRune(path, '\x00') || !filepath.IsAbs(path) || hasTraversal(path) {
+	if !storagepaths.ValidAbsoluteMediaPath(path) {
 		return nil, fmt.Errorf("%w: media paths must be absolute directories without traversal", ErrInvalidInput)
 	}
 	relative, err := filepath.Rel(allowedPath, path)
@@ -158,25 +153,15 @@ func resolveApprovedDirectoryName(approved *os.Root, allowedPath, relative strin
 		if err != nil {
 			return "", fmt.Errorf("%w: media directory cannot be resolved safely", ErrUnavailable)
 		}
-		if len(target) > 4096 || strings.ContainsRune(target, '\x00') {
+		resolution, err := storagepaths.ResolveSymlinkTarget(allowedPath, name, target, pending)
+		if err != nil {
 			return "", fmt.Errorf("%w: media directory link is outside its observation budget", ErrUnavailable)
 		}
-		if filepath.IsAbs(target) {
-			if !pathWithin(allowedPath, target) {
-				redirected := filepath.Join(append([]string{target}, pending...)...)
-				return "", &primaryDirectoryRedirect{path: redirected, spent: symlinks}
-			}
-			target, err = filepath.Rel(allowedPath, target)
-		} else {
-			target = filepath.Join(filepath.Dir(name), target)
-		}
-		target = filepath.Clean(target)
-		if err != nil || len(target) > 4096 || filepath.IsAbs(target) || hasTraversal(target) {
-			redirected := filepath.Join(append([]string{filepath.Join(allowedPath, target)}, pending...)...)
-			return "", &primaryDirectoryRedirect{path: redirected, spent: symlinks}
+		if !resolution.Inside {
+			return "", &primaryDirectoryRedirect{path: resolution.Redirected, spent: symlinks}
 		}
 		resolved = resolved[:0]
-		pending = append(strings.Split(target, string(filepath.Separator)), pending...)
+		pending = append(strings.Split(resolution.Relative, string(filepath.Separator)), pending...)
 	}
 	if len(resolved) == 0 {
 		return ".", nil

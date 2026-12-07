@@ -24,21 +24,21 @@ func TestScanReconciliationSpoolReadCacheRetainsFreshFinalRecords(t *testing.T) 
 	root := scanEvidenceTestAttach(t, evidence, "root", directory)
 	scanEvidenceTestRecord(t, evidence, "root", ".", root)
 	scanEvidenceTestComplete(t, evidence, "root", ".")
-	record, err := evidence.spool.open("root", ".", os.O_RDWR)
+	record, err := evidence.spool.Open("root", ".", os.O_RDWR)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer record.file.Close()
+	defer record.File.Close()
 	ctx := &scanEvidenceMutationContext{Context: context.Background(), at: 7, mutate: func() {
 		// The first membership enumeration already loaded the final block. Damage
 		// a later record before its fresh final read, after lookup cache admission.
-		position := record.offset + int64(count-1)*scanSpoolEntrySize + scanSpoolEntrySize - 1
+		position := record.Offset + int64(count-1)*scanSpoolEntrySize + scanSpoolEntrySize - 1
 		var data [1]byte
-		if _, err := record.file.ReadAt(data[:], position); err != nil {
+		if _, err := record.File.ReadAt(data[:], position); err != nil {
 			t.Fatal(err)
 		}
 		data[0] ^= 0x80
-		if _, err := record.file.WriteAt(data[:], position); err != nil {
+		if _, err := record.File.WriteAt(data[:], position); err != nil {
 			t.Fatal(err)
 		}
 	}}
@@ -98,11 +98,11 @@ func BenchmarkScanReconciliationSpoolDirectoryVerification(b *testing.B) {
 			if err := evidence.CompleteDirectory("root", "."); err != nil {
 				b.Fatal(err)
 			}
-			record, err := evidence.spool.open("root", ".", os.O_RDONLY)
+			record, err := evidence.spool.Open("root", ".", os.O_RDONLY)
 			if err != nil {
 				b.Fatal(err)
 			}
-			defer record.file.Close()
+			defer record.File.Close()
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {

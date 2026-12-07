@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/moooyo/goby/internal/library/spool"
 	"golang.org/x/sys/unix"
 )
 
@@ -28,8 +29,8 @@ func TestScanReconciliationSpoolChangesRejectRestoredNamesWithoutTimestampEviden
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tracker.close()
-	if err := tracker.watch(held); err != nil {
+	defer tracker.Close()
+	if err := tracker.Watch(held); err != nil {
 		t.Fatal(err)
 	}
 	before, err := os.Stat(child)
@@ -49,7 +50,7 @@ func TestScanReconciliationSpoolChangesRejectRestoredNamesWithoutTimestampEviden
 	// No sleep, artificial ctime change or changed inode supplies this proof.
 	// A coalesced kernel timestamp must not hide the observed rename history.
 	for attempt := 0; attempt < 2; attempt++ {
-		if err := tracker.check(); !errors.Is(err, errScanReconciliationEvidenceUnavailable) {
+		if err := tracker.Check(); !errors.Is(err, errScanReconciliationEvidenceUnavailable) {
 			t.Fatalf("restored directory history was not sticky: %v", err)
 		}
 	}
@@ -66,10 +67,10 @@ func TestScanReconciliationSpoolChangesRejectLostQueues(t *testing.T) {
 			if err := unix.Pipe2(descriptors[:], unix.O_NONBLOCK|unix.O_CLOEXEC); err != nil {
 				t.Fatal(err)
 			}
-			tracker := &scanSpoolDirectoryChanges{descriptor: descriptors[0], remaining: 1}
-			defer tracker.close()
+			tracker := spool.NewDirectoryChangesWithDescriptor(descriptors[0], 1)
+			defer tracker.Close()
 			defer unix.Close(descriptors[1])
-			if err := tracker.check(); err != nil {
+			if err := tracker.Check(); err != nil {
 				t.Fatalf("an empty nonblocking queue was unavailable: %v", err)
 			}
 			// Supply the kernel event layout through a controlled read descriptor.
@@ -80,7 +81,7 @@ func TestScanReconciliationSpoolChangesRejectLostQueues(t *testing.T) {
 				t.Fatal(err)
 			}
 			for attempt := 0; attempt < 2; attempt++ {
-				if err := tracker.check(); !errors.Is(err, errScanReconciliationEvidenceUnavailable) {
+				if err := tracker.Check(); !errors.Is(err, errScanReconciliationEvidenceUnavailable) {
 					t.Fatalf("a lost observation queue became reusable: %v", err)
 				}
 			}
@@ -98,17 +99,17 @@ func TestScanReconciliationSpoolChangesBoundRegistrationsAndClosedState(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tracker.close()
-	if err := tracker.watch(held); err != nil {
+	defer tracker.Close()
+	if err := tracker.Watch(held); err != nil {
 		t.Fatal(err)
 	}
-	if err := tracker.watch(held); !errors.Is(err, errScanReconciliationEvidenceBudget) {
+	if err := tracker.Watch(held); !errors.Is(err, errScanReconciliationEvidenceBudget) {
 		t.Fatalf("a duplicate registration bypassed the finite budget: %v", err)
 	}
-	if err := tracker.close(); err != nil {
+	if err := tracker.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := tracker.check(); !errors.Is(err, errScanReconciliationEvidenceUnavailable) {
+	if err := tracker.Check(); !errors.Is(err, errScanReconciliationEvidenceUnavailable) {
 		t.Fatalf("a closed history witness remained usable: %v", err)
 	}
 }
@@ -171,7 +172,7 @@ func TestScanReconciliationSpoolChangeQueueRetiresWithActualWorker(t *testing.T)
 	root := scanEvidenceTestAttach(t, evidence, "root", t.TempDir())
 	scanEvidenceTestRecord(t, evidence, "root", ".", root)
 	scanEvidenceTestComplete(t, evidence, "root", ".")
-	tracker := evidence.spool.changes.(*scanSpoolDirectoryChanges)
+	tracker := evidence.spool.Changes().(*scanSpoolDirectoryChanges)
 	if !evidence.observation.retain() {
 		t.Fatal("the observation worker was not retained")
 	}
@@ -179,12 +180,12 @@ func TestScanReconciliationSpoolChangeQueueRetiresWithActualWorker(t *testing.T)
 		evidence.observation.release()
 		t.Fatal(err)
 	}
-	if err := tracker.check(); err != nil {
+	if err := tracker.Check(); err != nil {
 		evidence.observation.release()
 		t.Fatalf("retirement closed the live worker's change queue: %v", err)
 	}
 	evidence.observation.release()
-	if err := tracker.check(); !errors.Is(err, errScanReconciliationEvidenceUnavailable) {
+	if err := tracker.Check(); !errors.Is(err, errScanReconciliationEvidenceUnavailable) {
 		t.Fatalf("the last worker did not retire its change queue: %v", err)
 	}
 	if done, receipt := evidence.CleanupStatus(); !done || receipt.Err != nil {
