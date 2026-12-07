@@ -10,6 +10,10 @@ const (
 	mediaProcessOwnerLimit      = 8
 	mediaProcessBackgroundLimit = 4
 	mediaProcessQueueLimit      = 128
+	// conventionalMediaOwnerLimit bounds the kernel retirement registry across
+	// both the helper admission pool and managed callers (such as transcode
+	// workers with separate encode and remux pools up to 64+64 concurrent jobs).
+	conventionalMediaOwnerLimit = 256
 )
 
 var ErrProcessCapacity = errors.New("media process admission queue is full")

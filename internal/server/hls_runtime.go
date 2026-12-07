@@ -216,7 +216,7 @@ func newHLSRuntime(ctx context.Context, server *Server) (*hlsRuntime, error) {
 	runtime = &hlsRuntime{server: server, manager: manager, ctx: lifetime, cancel: cancel, sessions: make(map[string]*hlsSession),
 		byKey: make(map[hlsKey]*hlsSession), byScope: make(map[transcode.Scope]map[string]*hlsSession),
 		byPlay: make(map[hlsPlayKey]map[string]*hlsSession),
-		done:   make(chan struct{}), probes: make(chan struct{}, 2), slots: make(chan struct{}, 32),
+		done:   make(chan struct{}), probes: make(chan struct{}, 2), slots: make(chan struct{}, maxHLSSessions*2),
 		keyframes: newHLSKeyframeCache(), windowSourceCache: newHLSGeneratedWindowSourceCache(),
 		windowSharedCache:       newHLSGeneratedWindowSharedCache(managerOptions.Root, managerOptions.MaxBytes, managerOptions.MinFreeBytes),
 		generatedWindowsEnabled: server.cfg.Transcoding.GeneratedHLSWindows}

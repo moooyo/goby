@@ -13,7 +13,7 @@ import (
 
 // Admission work can outlive a cancelled HTTP request while a filesystem or
 // repository operation returns. Bound that work independently of request slots.
-const maxHLSAdmissions = 32
+const maxHLSAdmissions = maxHLSSessions
 
 var errHLSAdmissionStale = errors.New("deduplicated HLS producer retired before attachment")
 

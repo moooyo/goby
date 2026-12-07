@@ -5,11 +5,12 @@ import (
 	"sync"
 )
 
-// The registry shares the existing media admission budget. An uncertain owner
-// remains reachable with its unreaped leader and strong kernel handle.
+// The registry tracks live kernel retirement handles across both helper probes
+// and managed callers (which enforce their own execution budgets). An uncertain
+// owner remains reachable with its unreaped leader and strong kernel handle.
 var conventionalMediaOwners struct {
 	mu      sync.Mutex
-	entries [mediaProcessOwnerLimit]*conventionalMediaProcessOwner
+	entries [conventionalMediaOwnerLimit]*conventionalMediaProcessOwner
 }
 
 type conventionalMediaProcessOwner struct {

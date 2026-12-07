@@ -427,7 +427,7 @@ func runAdmittedSource(ctx context.Context, executable, directory string, input 
 	if progressive != nil {
 		progressiveErr = progressive.finish(err == nil && waitErr == nil && ctx.Err() == nil && !stderr.failed && unchanged)
 	}
-	if publish != nil {
+	if publish != nil && publishStop != nil {
 		close(publishStop)
 		<-publishDone
 		if publicationErr == nil && err == nil && waitErr == nil && ctx.Err() == nil && !stderr.failed && unchanged {

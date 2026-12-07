@@ -296,3 +296,46 @@ Measured on `2,000` users, `300` registered devices, `250` active Emby sessions,
 - **Typed unfiltered device eligibility & SQL simple-policy counting** (`internal/identity/device_eligibility.go`, `internal/identity/devices.go`): scan `devices_current_activity_idx` directly without sorting or `to_jsonb`/`json.Unmarshal`, evaluate strict canonical boolean user policies directly in SQL with exact credential count and byte budget forwarding (falling back to Go `loginPolicyAllows` for any custom/restricted/locked-out policy), and eliminate `user_activity` Seq Scans in `ListUserActivity` (`2.87M` rows → `0`).
 - **Session & active playback indexes + zero-JSON PlayerState projection** (`0002_activity_counts_and_session_indexes.sql`, `internal/library/play_sessions.go`, `internal/server/client_sessions.go`): add `play_sessions_active_state_idx` and `sessions_created_id_idx`, rewrite `COALESCE(application_client_id, auth_session_id) = ANY(...)` into indexable union predicates, and assign `PlayerState` fields directly onto session DTOs without `json.Marshal`/`json.Unmarshal`.
 
+---
+
+## 7. Dedicated `EmbySessions` & `AdminPlayback` Snapshot Optimization (`2026-12-08`)
+
+Measured on `homelab-pve` (`2,000` users, `300` devices, `250` active Emby sessions, `50` active playing sessions across `20` scanned real MKV movies on local `ext4`) under `100` concurrent workers × `15s` (`0` errors) across an equal random mix of `GET /emby/Sessions` and `GET /admin/v1/playback/sessions`.
+
+| Metric | Baseline (`cf047b1a`) | Optimized (`perf/hls-sessions-activity-cleanup`) | Delta |
+| --- | ---: | ---: | ---: |
+| Throughput (`0` errors) | `546.7 rps` (`8,274` req) | **`795.4 rps`** (`12,001` req) | **+45.5% (1.45×)** |
+| PostgreSQL CPU | `4.2412 cores` | **`3.3233 cores`** | **-21.6%** |
+| **PG CPU per request** | `7.76 ms/req` | **`4.18 ms/req`** | **-46.1% (1.86×)** |
+| **App CPU per request** | `9.20 ms/req` | **`5.83 ms/req`** | **-36.6% (1.58×)** |
+| `EmbySessions` p50 / p95 | `164.0` / `190.4 ms` | **`111.1`** / **`148.4 ms`** | **-32.3% / -22.1%** |
+| `AdminPlayback` p50 / p95 | `189.2` / `270.4 ms` | **`131.5`** / **`175.4 ms`** | **-30.5% / -35.1%** |
+| `GetNowPlayingItemsByIDFor` + `ImagesForItemsFor` SQL | `1.19` + `1.04 ms` | **`0.02 ms`** (`100%` cache hit) | **-99.1%** |
+
+### Key `EmbySessions` & `AdminPlayback` Optimizations
+
+- **Linearizable factored `(auth_epoch, catalog_epoch)` `nowPlayingCache` & complete catalog triggers** (`0003_catalog_epoch_nowplaying_triggers.sql`, `internal/library/now_playing_cache.go`, `internal/library/query.go`, `internal/library/images_store.go`): extend `FOR EACH STATEMENT` `goby_bump_catalog_epoch()` triggers to `item_subtitles`, `item_owned_subtitles`, `item_bitmap_subtitles`, `item_intro_state`, `item_credits_state`, `media_collections`, and `media_collection_entries`; cache unrestricted subjects, ordinary `NowPlayingItem` rows, and item artwork slices (including items with zero artwork) only when `pg_snapshot_xmin(pg_current_snapshot()) = pg_snapshot_xmax(pg_current_snapshot())` before and after loading and pre/post sequence epochs match, verified on every hit by a `0.02 ms` 2-sequence read.
+- **Single-lock transport snapshot & zero-waste session DTO construction** (`internal/server/websocket.go`, `internal/server/client_sessions.go`, `internal/server/admin_playback.go`): replace `250`–`500` per-session `s.sockets.mu` lock acquisitions per request with one `clientControlTransportSet()` snapshot, skip redundant `idlePlayerStateDTO()` allocations for playing sessions, and reuse shared empty slice constants.
+- **JSONB short-circuits in `listClientSessions` & `listPlaybackSessions`** (`internal/identity/client_sessions.go`, `internal/library/play_sessions.go`): bypass `jsonb_strip_nulls` for empty `{}` capability objects and short-circuit canonical unrestricted policies (`'{}'::jsonb`, `'{"EnableAllFolders": true}'::jsonb`) in SQL.
+
+---
+
+## 8. 100-Concurrency Live HLS Remux, CPU Transcode & AMD Radeon VA-API GPU Transcode (`2026-12-08`)
+
+Measured on `homelab-pve` (10 CPU cores, 12 GiB RAM, AMD Radeon VA-API `/dev/dri/renderD128`, FFmpeg `9.0.1`, `20` real local `ext4` H.264/AAC 30s MKVs, `--ulimit nofile=65536:65536`, zero NAS access). Each benchmark launches `100` distinct authenticated users **simultaneously** through the full cold-start live playback path: `POST /emby/Items/{Id}/PlaybackInfo` → `GET master.m3u8` → `GET main.m3u8` → `GET seg0.ts` (Time-To-First-Segment, TTFS) → `POST /emby/Sessions/Playing/Stopped`.
+
+| Scenario (100 simultaneous cold starts) | Success / Errors | Wall Time | TTFS p50 / p95 / max | PG CPU | App + FFmpeg CPU |
+| --- | --- | ---: | --- | ---: | ---: |
+| Baseline (`cf047b1a`, CPU `MaxJobs=8`, hardcoded 32 HLS slots) | `18 / 100` (`82 × 429`) | `4.70 s` | `1,303` / `4,650` / `4,661 ms` | `0.85 s` (`0.18 c`) | `22.97 s` (`4.89 c`) |
+| **Optimized Live HLS Remux** (`MaxRemuxJobs=32`) | **`100 / 100`** (`0` err) | **`6.11 s`** | **`4,102` / `5,844` / `6,079 ms`** | **`8.95 s`** (`1.47 c`) | **`40.97 s`** (`6.71 c`) |
+| **Optimized CPU H.264 Transcode** (`MaxJobs=8`, `Threads=2`) | **`100 / 100`** (`0` err) | **`20.74 s`** | **`11,012` / `19,828` / `20,730 ms`** | **`9.13 s`** (`0.44 c`) | **`210.89 s`** (`10.17 c`) |
+| **Optimized AMD VA-API GPU Transcode** (`MaxJobs=16`, `vaapi` dec+enc) | **`100 / 100`** (`0` err) | **`15.72 s`** | **`9,430` / `14,665` / `15,671 ms`** | **`6.87 s`** (`0.44 c`) | **`63.30 s`** (`4.03 c`) |
+| **Optimized AMD VA-API GPU Transcode** (`MaxJobs=32`, `vaapi` dec+enc) | **`100 / 100`** (`0` err) | **`15.46 s`** | **`9,430` / `14,638` / `15,433 ms`** | **`7.28 s`** (`0.47 c`) | **`60.31 s`** (`3.90 c`) |
+
+### Key 100-Concurrency HLS Scalability Fixes Uncovered & Resolved
+
+- **Lift hardcoded 32-slot HLS runtime & admission caps to align with `maxHLSSessions = 128`** (`internal/server/hls_runtime.go`, `internal/server/hls_admission.go`): previously both `hlsRuntime.slots` and `maxHLSAdmissions` were hardcoded to `32`, causing `82 / 100` simultaneous live stream startups to fail immediately with HTTP `429` despite `maxHLSSessions = 128` and open queue capacity; aligning `slots` to `maxHLSSessions * 2` (`256`) and `maxHLSAdmissions` to `maxHLSSessions` (`128`) raised success rate from `18%` to **`100%` (`0` errors)** across remux, CPU transcode, and AMD VA-API GPU transcode.
+- **Decouple kernel process-retirement registry capacity from the 8-slot helper pool** (`internal/media/process_admission.go`, `internal/media/process_retirement_owner.go`, `internal/transcode/runner_linux.go`): `RunManagedProcessWithRetirement` intentionally bypasses the 8-slot `mediaProcessAdmission` helper budget for `transcode.Manager`, but `conventionalMediaOwners.entries` remained sized to `mediaProcessOwnerLimit` (`8`), causing the 9th concurrent FFmpeg job (even under default `MaxJobs=2 + MaxRemuxJobs=8 = 10`, or high-concurrency `MaxRemuxJobs=32` / `MaxJobs=16`) to fail with `ErrProcessCapacity`, race against nil `publishStop` in `runAdmittedSource`, and permanently quarantine the entire transcode cache (`503 cache_unavailable`). Raising `conventionalMediaOwnerLimit` to `256` (while keeping `mediaProcessOwnerLimit = 8` for helper probes) and guarding `publishStop != nil` eliminated the failure completely.
+- **AMD Radeon VA-API GPU offloading efficiency**: true `vaapi` hardware decode + `h264_vaapi` encode (`--cap-add SYS_PTRACE` in Docker so `libdrm-amdgpu`'s `kcmp(2)` check produces clean stderr for `ProbeHardwareEncoding`) completed all `100` concurrent live H.264 transcodes in `15.46 s` (`-25.5%` wall time vs CPU) while cutting total App + FFmpeg CPU from `210.89 s` (`10.17` saturated cores) down to **`60.31 s`** (`3.90` cores, **`-71.4%` CPU**).
+
+
