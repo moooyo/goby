@@ -33,8 +33,9 @@ type originalStreamRuntime struct {
 	completedHead      int
 	completedCount     int
 	authEpoch          atomic.Uint64
-	touchInFlight      map[string]struct{}
-	touchSlots         chan struct{}
+	touchPending       map[string]identity.ClientSessionTouch
+	touchFlusherActive bool
+	touchWake          chan struct{}
 	sweeperStarted     bool
 	sweeperWake        chan struct{}
 	sweeperDone        chan struct{}
@@ -92,57 +93,117 @@ func newOriginalStreamRuntime() *originalStreamRuntime {
 	ctx, cancel := context.WithCancel(context.Background())
 	instanceID, resourceErr := newOriginalResourceInstanceID()
 	return &originalStreamRuntime{
-		ctx:           ctx,
-		cancel:        cancel,
-		owners:        make(map[originalStreamOwner]int),
-		instanceID:    instanceID,
-		resourceErr:   resourceErr,
-		touchInFlight: make(map[string]struct{}),
-		touchSlots:    make(chan struct{}, 4),
+		ctx:          ctx,
+		cancel:       cancel,
+		owners:       make(map[originalStreamOwner]int),
+		instanceID:   instanceID,
+		resourceErr:  resourceErr,
+		touchPending: make(map[string]identity.ClientSessionTouch),
+		touchWake:    make(chan struct{}, 1),
 	}
 }
 
-// enqueueSessionTouch records due Emby presence timestamps asynchronously off
-// the Direct Play first-byte critical path. Concurrency is bounded and
-// deduplicated per session ID, and shutdown joins any active touch via requests.
+const (
+	sessionTouchMaxPending = 1024
+	sessionTouchBatchLimit = 64
+	sessionTouchBatchDelay = 250 * time.Millisecond
+)
+
+// enqueueSessionTouch coalesces due Emby presence timestamps asynchronously off
+// the Direct Play and TimeUpdate critical paths into bulk UNNEST batches.
+// Concurrency is bounded to one background flusher joined on shutdown via requests.
 func (runtime *originalStreamRuntime) enqueueSessionTouch(users *identity.Store, principal identity.Principal, peer string) {
 	if runtime == nil || users == nil || principal.IsApplicationKey() || principal.SessionID == "" {
 		return
 	}
 	runtime.mu.Lock()
-	if runtime.closing || runtime.touchSlots == nil {
+	if runtime.closing {
 		runtime.mu.Unlock()
 		return
 	}
-	if _, active := runtime.touchInFlight[principal.SessionID]; active {
+	if runtime.touchPending == nil {
+		runtime.touchPending = make(map[string]identity.ClientSessionTouch)
+	}
+	if _, exists := runtime.touchPending[principal.SessionID]; !exists && len(runtime.touchPending) >= sessionTouchMaxPending {
 		runtime.mu.Unlock()
 		return
 	}
-	select {
-	case runtime.touchSlots <- struct{}{}:
-	default:
+	runtime.touchPending[principal.SessionID] = identity.ClientSessionTouch{
+		Principal: principal,
+		PeerIP:    peer,
+	}
+	flushNow := len(runtime.touchPending) >= sessionTouchBatchLimit
+	if flushNow && runtime.touchWake != nil {
+		select {
+		case runtime.touchWake <- struct{}{}:
+		default:
+		}
+	}
+	if runtime.touchFlusherActive {
 		runtime.mu.Unlock()
 		return
 	}
-	if runtime.touchInFlight == nil {
-		runtime.touchInFlight = make(map[string]struct{})
+	runtime.touchFlusherActive = true
+	if runtime.touchWake == nil {
+		runtime.touchWake = make(chan struct{}, 1)
 	}
-	runtime.touchInFlight[principal.SessionID] = struct{}{}
+	wake := runtime.touchWake
 	runtime.requests.Add(1)
 	runtime.mu.Unlock()
 
-	go func() {
-		defer func() {
-			<-runtime.touchSlots
-			runtime.mu.Lock()
-			delete(runtime.touchInFlight, principal.SessionID)
+	go runtime.runSessionTouchFlusher(users, wake)
+}
+
+func (runtime *originalStreamRuntime) runSessionTouchFlusher(users *identity.Store, wake <-chan struct{}) {
+	defer runtime.requests.Done()
+	for {
+		runtime.mu.Lock()
+		if runtime.closing || len(runtime.touchPending) == 0 {
+			runtime.touchFlusherActive = false
 			runtime.mu.Unlock()
-			runtime.requests.Done()
-		}()
+			return
+		}
+		needWait := len(runtime.touchPending) < sessionTouchBatchLimit
+		runtime.mu.Unlock()
+
+		if needWait {
+			timer := time.NewTimer(sessionTouchBatchDelay)
+			select {
+			case <-runtime.ctx.Done():
+				timer.Stop()
+				runtime.mu.Lock()
+				clear(runtime.touchPending)
+				runtime.touchFlusherActive = false
+				runtime.mu.Unlock()
+				return
+			case <-wake:
+				timer.Stop()
+			case <-timer.C:
+			}
+		}
+
+		runtime.mu.Lock()
+		if runtime.closing || len(runtime.touchPending) == 0 {
+			clear(runtime.touchPending)
+			runtime.touchFlusherActive = false
+			runtime.mu.Unlock()
+			return
+		}
+		limit := min(len(runtime.touchPending), sessionTouchBatchLimit)
+		batch := make([]identity.ClientSessionTouch, 0, limit)
+		for sid, item := range runtime.touchPending {
+			batch = append(batch, item)
+			delete(runtime.touchPending, sid)
+			if len(batch) >= sessionTouchBatchLimit {
+				break
+			}
+		}
+		runtime.mu.Unlock()
+
 		touchCtx, cancel := context.WithTimeout(runtime.ctx, 3*time.Second)
-		defer cancel()
-		_ = users.TouchClientSessionFromAddress(touchCtx, principal, peer)
-	}()
+		_ = users.TouchClientSessionsBatch(touchCtx, batch)
+		cancel()
+	}
 }
 
 func (runtime *originalStreamRuntime) hasActiveStreams() bool {

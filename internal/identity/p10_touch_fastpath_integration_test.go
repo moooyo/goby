@@ -122,3 +122,74 @@ func TestP10TouchClientSessionFastPathSingleQueryAndSyncCommitReversion(t *testi
 		t.Fatalf("expected ErrUnauthorized after revocation, got %v", err)
 	}
 }
+
+func TestP10TouchClientSessionsBatchSingleQuery(t *testing.T) {
+	ctx, pool, _ := identityTestStore(t)
+	tracer := &p10QueryCounter{}
+	cfg := pool.Config()
+	cfg.MaxConns = 1
+	cfg.MinConns = 1
+	cfg.ConnConfig.Tracer = tracer
+	singlePool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatalf("create single-conn pool: %v", err)
+	}
+	t.Cleanup(singlePool.Close)
+	if _, err := singlePool.Exec(ctx, `SET synchronous_commit = 'on'`); err != nil {
+		t.Fatalf("set baseline synchronous_commit: %v", err)
+	}
+
+	store := identity.New(singlePool)
+	admin := bootstrapTestAdmin(t, ctx, store)
+	var batch []identity.ClientSessionTouch
+	for _, devID := range []string{"p10-batch-dev-1", "p10-batch-dev-2", "p10-batch-dev-3"} {
+		client := identity.Client{Name: "Web", Device: "Browser", DeviceID: devID, Version: "1.0"}
+		creds, err := store.Authenticate(ctx, admin.Name, "administrator-password", client, "emby")
+		if err != nil {
+			t.Fatalf("authenticate emby %s: %v", devID, err)
+		}
+		resolved, err := store.ResolveEmbyForClientWithPeer(ctx, creds.Token, client, "127.0.0.1")
+		if err != nil {
+			t.Fatalf("resolve emby %s: %v", devID, err)
+		}
+		batch = append(batch, identity.ClientSessionTouch{Principal: resolved, PeerIP: "127.0.0.1"})
+	}
+
+	past := time.Now().Add(-30 * time.Second).UTC()
+	if _, err := singlePool.Exec(ctx, `UPDATE sessions SET last_seen_at = $1`, past); err != nil {
+		t.Fatalf("backdate sessions: %v", err)
+	}
+	if _, err := singlePool.Exec(ctx, `UPDATE devices SET last_seen_at = $1`, past); err != nil {
+		t.Fatalf("backdate devices: %v", err)
+	}
+	if _, err := singlePool.Exec(ctx, `UPDATE user_activity SET last_login_at = $1, last_activity_at = $1 WHERE user_id = $2`, past, admin.ID); err != nil {
+		t.Fatalf("backdate user_activity: %v", err)
+	}
+
+	tracer.reset()
+	tracer.enabled.Store(true)
+	if err := store.TouchClientSessionsBatch(ctx, batch); err != nil {
+		t.Fatalf("TouchClientSessionsBatch failed: %v", err)
+	}
+	tracer.enabled.Store(false)
+	if got := tracer.count(); got != 1 {
+		t.Fatalf("expected 1 bulk SQL statement for 3 sessions, got %d", got)
+	}
+
+	for _, item := range batch {
+		var seen time.Time
+		if err := singlePool.QueryRow(ctx, `SELECT last_seen_at FROM sessions WHERE id = $1`, item.Principal.SessionID).Scan(&seen); err != nil {
+			t.Fatalf("read session %s: %v", item.Principal.SessionID, err)
+		}
+		if !seen.After(past) {
+			t.Fatalf("session %s last_seen_at was not updated: %v <= %v", item.Principal.SessionID, seen, past)
+		}
+	}
+	var syncMode string
+	if err := singlePool.QueryRow(ctx, `SHOW synchronous_commit`).Scan(&syncMode); err != nil {
+		t.Fatalf("read synchronous_commit: %v", err)
+	}
+	if syncMode != "on" {
+		t.Fatalf("synchronous_commit leaked onto session: got %q, want on", syncMode)
+	}
+}

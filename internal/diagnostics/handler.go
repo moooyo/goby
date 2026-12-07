@@ -26,6 +26,18 @@ var (
 )
 
 type diagnosticContextKey struct{}
+type diagnosticAsyncAccessKey struct{}
+
+// WithAsyncAccessLog marks a successful 2xx HTTP request completion record so
+// diagnosticHandler enqueues it onto Store's bounded writer without stalling
+// HTTP/1.1 keep-alive connections on a per-request log fsync. Errors, aborts,
+// and state-change events remain strictly synchronous and durable.
+func WithAsyncAccessLog(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, diagnosticAsyncAccessKey{}, true)
+}
 
 type diagnosticBinding struct {
 	depth int
@@ -72,7 +84,11 @@ func (h *diagnosticHandler) Handle(ctx context.Context, record slog.Record) erro
 	}
 	var storeErr error
 	if h.store != nil {
-		storeErr = h.store.appendRecord(ctx, line)
+		if ctx.Value(diagnosticAsyncAccessKey{}) != nil && record.Level == slog.LevelInfo && record.Message == "request completed" {
+			h.store.tryAppendRecord(line)
+		} else {
+			storeErr = h.store.appendRecord(ctx, line)
+		}
 	}
 	var fallbackErr error
 	if h.fallback != nil {
