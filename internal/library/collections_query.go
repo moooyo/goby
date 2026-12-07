@@ -29,7 +29,7 @@ func (s *Store) CollectionItems(ctx context.Context, subject Subject, id, kind s
 	if len(projections) != 0 {
 		query.Projection = projections[0]
 	}
-	result, err := queryCollectionMembers(ctx, tx, query, access, collection, false)
+	result, err := queryCollectionMembers(ctx, tx, query, access, collection, false, usePoolCachedStatement(s.pool))
 	if err != nil {
 		return ItemResult{}, err
 	}
@@ -42,12 +42,12 @@ func (s *Store) CollectionItems(ctx context.Context, subject Subject, id, kind s
 // queryCollectionItems shares the caller's read snapshot and accepts the same
 // filters as normal Items queries. A playlist result counts ordered entries,
 // including repeated media identities; pagination therefore preserves repeats.
-func queryCollectionItems(ctx context.Context, tx pgx.Tx, query Query, access libraryAccess, countOnly bool) (ItemResult, bool, error) {
+func queryCollectionItems(ctx context.Context, tx pgx.Tx, query Query, access libraryAccess, countOnly, cacheStmt bool) (ItemResult, bool, error) {
 	if query.ParentID == "" {
 		return ItemResult{}, false, nil
 	}
 	var kind string
-	err := tx.QueryRow(ctx, `SELECT kind FROM media_collections WHERE item_id=$1`, query.ParentID).Scan(&kind)
+	err := txQueryRowCached(ctx, tx, cacheStmt, `SELECT kind FROM media_collections WHERE item_id=$1`, query.ParentID).Scan(&kind)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ItemResult{}, false, nil
 	}
@@ -58,17 +58,24 @@ func queryCollectionItems(ctx context.Context, tx pgx.Tx, query Query, access li
 	if err != nil {
 		return ItemResult{}, true, err
 	}
-	result, err := queryCollectionMembers(ctx, tx, query, access, collection, countOnly)
+	result, err := queryCollectionMembers(ctx, tx, query, access, collection, countOnly, cacheStmt)
 	return result, true, err
 }
 
 // queryCollectionMembers reuses a parent authorized in the caller's current
 // read snapshot. Member visibility and response projections remain independent.
-func queryCollectionMembers(ctx context.Context, tx pgx.Tx, query Query, access libraryAccess, collection CollectionInfo, countOnly bool) (ItemResult, error) {
+func queryCollectionMembers(ctx context.Context, tx pgx.Tx, query Query, access libraryAccess, collection CollectionInfo, countOnly, cacheStmt bool) (ItemResult, error) {
 	memberQuery := query
 	memberQuery.ParentID = ""
 	memberQuery.Recursive = true
 	prefix, filter, args := itemQuerySQL(memberQuery, access, "")
+	var policyParams *policySQLParameters
+	if access.hasShareableParameterizedPolicySQL() && !access.administrator && !access.noCollections {
+		// itemQuerySQL already bound access.userID as $1::text when shareable.
+		policyParams = &policySQLParameters{
+			positions: map[string]string{"user": "$1::text"},
+		}
+	}
 	args = append(args, collection.ID)
 	containerParameter := fmt.Sprintf("$%d", len(args))
 	from := " FROM media_collection_entries e JOIN items i ON i.id=e.item_id WHERE " + filter + " AND e.collection_id=" + containerParameter
@@ -76,25 +83,41 @@ func queryCollectionMembers(ctx context.Context, tx pgx.Tx, query Query, access 
 	if recursiveBoxSet {
 		// UNION bounds both corrupt physical cycles and repeated membership.
 		// Collection edges remain references; they never rewrite source parents.
-		prefix = `WITH RECURSIVE collection_descendants AS (
-			SELECT i.id FROM media_collection_entries seed JOIN items i ON i.id=seed.item_id
-			WHERE seed.collection_id=` + containerParameter + ` AND ` + access.ordinarySQL("i") + `
-			UNION SELECT child.id FROM collection_descendants descendant JOIN items ancestor ON ancestor.id=descendant.id
+		// Carrying (library_id, type, is_folder) avoids re-joining items for
+		// ancestors and skips expanding non-folder leaves.
+		ordinarySeed := access.ordinarySQLWithParameters("i", policyParams)
+		ordinaryChild := access.ordinarySQLWithParameters("child", policyParams)
+		descendantsCTE := `collection_descendants AS (
+			SELECT i.id, i.library_id, i.type, i.is_folder
+			FROM media_collection_entries seed JOIN items i ON i.id=seed.item_id
+			WHERE seed.collection_id=` + containerParameter + ` AND ` + ordinarySeed + `
+			UNION
+			SELECT child.id, child.library_id, child.type, child.is_folder
+			FROM collection_descendants descendant
 			JOIN LATERAL (
-				SELECT physical.id FROM items physical WHERE physical.parent_id=ancestor.id AND physical.library_id=ancestor.library_id AND ancestor.type NOT IN ('Playlist','BoxSet')
-				UNION SELECT nested.item_id FROM media_collection_entries nested WHERE nested.collection_id=ancestor.id
-			) relationship ON true JOIN items child ON child.id=relationship.id
-			WHERE child.id<>` + containerParameter + ` AND ` + access.ordinarySQL("ancestor") + ` AND ` + access.ordinarySQL("child") + `
-		) `
+				SELECT physical.id FROM items physical
+				WHERE descendant.type NOT IN ('Playlist','BoxSet')
+					AND physical.parent_id=descendant.id AND physical.library_id=descendant.library_id
+				UNION ALL
+				SELECT nested.item_id FROM media_collection_entries nested
+				WHERE descendant.type IN ('Playlist','BoxSet')
+					AND nested.collection_id=descendant.id
+			) relationship ON true
+			JOIN items child ON child.id=relationship.id
+			WHERE descendant.is_folder AND child.id<>` + containerParameter + ` AND ` + ordinaryChild + `
+		)`
+		prefix = appendItemQueryCTE(prefix, descendantsCTE)
 		from = ` FROM (SELECT id AS item_id,0::bigint AS id,0::integer AS position FROM collection_descendants) e JOIN items i ON i.id=e.item_id WHERE ` + filter
 	}
+	cacheQuery := cacheStmt && access.hasShareableParameterizedPolicySQL() && queryHasCacheableShape(memberQuery)
 	result := ItemResult{Items: []Item{}}
-	if err := tx.QueryRow(ctx, prefix+"SELECT count(*)"+from, args...).Scan(&result.TotalRecordCount); err != nil {
-		return ItemResult{}, err
-	}
 	if countOnly {
+		if err := txQueryRowCached(ctx, tx, cacheQuery, prefix+"SELECT count(*)"+from, args...).Scan(&result.TotalRecordCount); err != nil {
+			return ItemResult{}, err
+		}
 		return result, nil
 	}
+	countArgLen := len(args)
 	order := "e.position,e.id"
 	if recursiveBoxSet {
 		order = "i.sort_name,i.id"
@@ -108,17 +131,27 @@ func queryCollectionMembers(ctx context.Context, tx pgx.Tx, query Query, access 
 		order = itemOrderSQL(query, userOrderParameter) + ", e.position,e.id"
 	}
 	args = append(args, query.Limit, query.StartIndex)
-	rows, err := tx.Query(ctx, prefix+"SELECT "+access.scopeSQL(itemQueryColumns(query))+",e.id::text"+from+" ORDER BY "+access.scopeSQL(order)+fmt.Sprintf(" LIMIT $%d OFFSET $%d", len(args)-1, len(args)), args...)
+	pagination := fmt.Sprintf(" LIMIT $%d OFFSET $%d", len(args)-1, len(args))
+	selected := `selected_page AS MATERIALIZED (
+		SELECT item_id, entry_id, total_count, row_number() OVER () AS page_ord FROM (
+			SELECT i.id AS item_id, e.id::text AS entry_id, count(*) OVER () AS total_count` + from + ` ORDER BY ` + access.scopeSQLWithParameters(order, policyParams) + pagination + `
+		) ordered_page
+	)`
+	pageSQL := appendItemQueryCTE(prefix, selected) + `SELECT ` + access.scopeSQLWithParameters(itemQueryColumns(query), policyParams) + `, page.entry_id, page.total_count
+		FROM selected_page page JOIN items i ON i.id=page.item_id ORDER BY page.page_ord`
+	rows, err := txQueryCached(ctx, tx, cacheQuery, pageSQL, args...)
 	if err != nil {
 		return ItemResult{}, err
 	}
 	for rows.Next() {
 		var entryID string
-		item, err := scanItem(rows, &entryID)
+		var totalCount int
+		item, err := scanItem(rows, &entryID, &totalCount)
 		if err != nil {
 			rows.Close()
 			return ItemResult{}, err
 		}
+		result.TotalRecordCount = totalCount
 		item.CanPlay = access.canPlay
 		if collection.Kind == PlaylistKind {
 			item.PlaylistItemID = entryID
@@ -130,45 +163,64 @@ func queryCollectionMembers(ctx context.Context, tx pgx.Tx, query Query, access 
 	if err != nil {
 		return ItemResult{}, err
 	}
-	if !query.Projection.UserDataDisabled {
-		if err := attachUserData(ctx, tx, query.UserID, result.Items, access); err != nil {
+	if len(result.Items) == 0 && query.StartIndex > 0 {
+		if err := txQueryRowCached(ctx, tx, cacheQuery, prefix+"SELECT count(*)"+from, args[:countArgLen]...).Scan(&result.TotalRecordCount); err != nil {
 			return ItemResult{}, err
 		}
 	}
-	if err := attachSubtitles(ctx, tx, result.Items); err != nil {
+	if !query.Projection.UserDataDisabled {
+		if err := attachUserDataCached(ctx, tx, cacheStmt, query.UserID, result.Items, access); err != nil {
+			return ItemResult{}, err
+		}
+	}
+	if err := attachCatalogSubtitles(ctx, tx, cacheStmt, result.Items); err != nil {
 		return ItemResult{}, err
 	}
-	if err := attachCollectionInfo(ctx, tx, access, result.Items); err != nil {
+	if err := attachCollectionInfoCached(ctx, tx, cacheStmt, access, result.Items); err != nil {
 		return ItemResult{}, err
 	}
 	return result, nil
 }
 
-// collectionMembershipSQL selects containers that contain requested media.
-// Both the container and the matching member retain the current subject ACL.
-func collectionMembershipSQL(alias string, listIDs []string, access libraryAccess) string {
+// collectionMembershipCTE selects containers that contain requested media by
+// expanding requested folders top-down once per query instead of running a
+// correlated upward ancestor walk per collection entry.
+func collectionMembershipCTE(prefix, alias string, listIDs []string, access libraryAccess, args []any, policyParams *policySQLParameters) (string, string, []any) {
 	if len(listIDs) == 0 {
-		return "true"
+		return prefix, "true", args
 	}
-	quoted := make([]string, len(listIDs))
-	for i, id := range listIDs {
-		quoted[i] = policySQLString(id)
-	}
-	// Playlist folder additions expand to leaves. Resolve current physical
-	// ancestors so the album detail query can still find those playlists.
-	return `EXISTS (SELECT 1 FROM media_collection_entries membership JOIN items membership_item ON membership_item.id=membership.item_id WHERE membership.collection_id=` + alias + `.id AND ` + access.ordinarySQL("membership_item") + ` AND EXISTS (
-		WITH RECURSIVE collection_member_ancestors AS (
-			SELECT membership_item.id,membership_item.parent_id,membership_item.library_id
-			UNION SELECT member_parent.id,member_parent.parent_id,member_parent.library_id
-			FROM items member_parent JOIN collection_member_ancestors descendant ON member_parent.id=descendant.parent_id AND member_parent.library_id=descendant.library_id
-			WHERE ` + ordinaryItemSQL("member_parent") + `
-		) SELECT 1 FROM collection_member_ancestors ancestor JOIN items requested_member ON requested_member.id=ancestor.id
-		WHERE requested_member.id IN (` + strings.Join(quoted, ",") + `) AND (requested_member.id=membership_item.id OR requested_member.is_folder) AND ` + access.ordinarySQL("requested_member") + `))`
+	args = append(args, listIDs)
+	listParam := fmt.Sprintf("$%d::text[]", len(args))
+	ordinaryReq := access.ordinarySQLWithParameters("req", policyParams)
+	ordinaryMember := access.ordinarySQLWithParameters("membership_item", policyParams)
+	ordinaryChild := access.ordinaryItemVisibilitySQL("child")
+	cte := `list_item_targets AS (
+		SELECT req.id, req.library_id, req.is_folder
+		FROM items req
+		WHERE req.id = ANY(` + listParam + `) AND ` + ordinaryReq + `
+		UNION
+		SELECT child.id, child.library_id, child.is_folder
+		FROM list_item_targets anc
+		JOIN items child ON child.parent_id = anc.id AND child.library_id = anc.library_id
+		WHERE anc.is_folder AND ` + ordinaryChild + `
+	), collection_membership_matches AS MATERIALIZED (
+		SELECT DISTINCT membership.collection_id
+		FROM list_item_targets target
+		JOIN items membership_item ON membership_item.id = target.id
+		JOIN media_collection_entries membership ON membership.item_id = membership_item.id
+		WHERE ` + ordinaryMember + `
+	)`
+	prefix = appendItemQueryCTE(prefix, cte)
+	return prefix, alias + `.id IN (SELECT collection_id FROM collection_membership_matches)`, args
 }
 
 // attachCollectionInfo leaves the stable scanItem column contract unchanged.
 // Call it in the same subject snapshot as the item list or item detail lookup.
 func attachCollectionInfo(ctx context.Context, tx pgx.Tx, access libraryAccess, items []Item) error {
+	return attachCollectionInfoCached(ctx, tx, false, access, items)
+}
+
+func attachCollectionInfoCached(ctx context.Context, tx pgx.Tx, cacheStmt bool, access libraryAccess, items []Item) error {
 	ids := make([]string, 0)
 	seen := make(map[string]bool)
 	for _, item := range items {
@@ -189,9 +241,18 @@ func attachCollectionInfo(ctx context.Context, tx pgx.Tx, access libraryAccess, 
 	if len(ids) == 0 {
 		return attachCollectionFolderInfo(ctx, tx, items)
 	}
-	rows, err := tx.Query(ctx, `SELECT i.id,i.name,COALESCE(i.parent_id,''),c.owner_id,c.kind,c.media_type,c.is_public,c.is_locked
+	cacheQuery := cacheStmt && access.hasShareableParameterizedPolicySQL()
+	metaArgs := []any{ids}
+	var metaParams *policySQLParameters
+	if access.hasShareableParameterizedPolicySQL() && !access.administrator && !access.noCollections {
+		metaArgs = append(metaArgs, access.userID)
+		metaParams = &policySQLParameters{
+			positions: map[string]string{"user": "$2::text"},
+		}
+	}
+	rows, err := txQueryCached(ctx, tx, cacheQuery, `SELECT i.id,i.name,COALESCE(i.parent_id,''),c.owner_id,c.kind,c.media_type,c.is_public,c.is_locked
 		FROM items i JOIN media_collections c ON c.item_id=i.id
-		WHERE i.id=ANY($1::text[]) AND `+access.itemPolicySQL("i"), ids)
+		WHERE i.id=ANY($1::text[]) AND `+access.itemPolicySQLWithParameters("i", metaParams), metaArgs...)
 	if err != nil {
 		return fmt.Errorf("read collections: %w", err)
 	}
@@ -218,8 +279,12 @@ func attachCollectionInfo(ctx context.Context, tx pgx.Tx, access libraryAccess, 
 			return ErrNotFound
 		}
 	}
-	rows, err = tx.Query(ctx, `SELECT e.collection_id,count(*) FROM media_collection_entries e JOIN items i ON i.id=e.item_id
-		WHERE e.collection_id=ANY($1::text[]) AND `+access.ordinarySQL("i")+` GROUP BY e.collection_id`, ids)
+	rows, err = txQueryCached(ctx, tx, cacheQuery, `WITH entries AS MATERIALIZED (
+		SELECT e.collection_id,e.item_id FROM media_collection_entries e WHERE e.collection_id=ANY($1::text[])
+	), visible_items AS (
+		SELECT i.id FROM (SELECT DISTINCT item_id FROM entries) d JOIN items i ON i.id=d.item_id
+		WHERE `+access.ordinarySQLWithParameters("i", metaParams)+`
+	) SELECT e.collection_id,count(*) FROM entries e JOIN visible_items v ON v.id=e.item_id GROUP BY e.collection_id`, metaArgs...)
 	if err != nil {
 		return err
 	}
@@ -240,7 +305,7 @@ func attachCollectionInfo(ctx context.Context, tx pgx.Tx, access libraryAccess, 
 	// Only owners and administrators may see sharing rosters. Limit the batch
 	// itself so public and shared readers never load that management data.
 	if len(managedIDs) != 0 {
-		rows, err = tx.Query(ctx, `SELECT collection_id,user_id,can_edit FROM media_collection_shares
+		rows, err = txQueryCached(ctx, tx, cacheStmt, `SELECT collection_id,user_id,can_edit FROM media_collection_shares
 			WHERE collection_id=ANY($1::text[]) ORDER BY collection_id,user_id`, managedIDs)
 		if err != nil {
 			return err

@@ -228,6 +228,20 @@ func (access libraryAccess) hasShareablePolicySQL() bool {
 	return access.all && access.hasUnrestrictedContentPolicy() && (access.administrator || access.noCollections)
 }
 
+// hasShareableParameterizedPolicySQL reports whether SQL emitted using
+// policySQLParameters contains no per-user or per-folder literals and is safe
+// to cache across all users even when collections exist.
+func (access libraryAccess) hasShareableParameterizedPolicySQL() bool {
+	return access.all && access.hasUnrestrictedContentPolicy()
+}
+
+// withoutCollections returns a copy of access that omits collection ACL checks.
+// Only use on queries whose type predicate already excludes Playlist and BoxSet.
+func (access libraryAccess) withoutCollections() libraryAccess {
+	access.noCollections = true
+	return access
+}
+
 func (access libraryAccess) ordinaryItemVisibilitySQL(alias string) string {
 	if access.noThemes && access.noExtras {
 		return database.CatalogPathVisibleSQL(alias)

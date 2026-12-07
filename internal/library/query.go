@@ -95,7 +95,7 @@ type libraryAccess struct {
 
 func queryHasCacheableShape(query Query) bool {
 	return len(query.Ids) == 0 && !query.expectedEpisodePopulation &&
-		!hasEntityFilters(query) && len(query.ListItemIds) == 0 &&
+		!hasEntityFilters(query) &&
 		len(query.ExcludeItemTypes) == 0 && len(query.Years) == 0 &&
 		len(query.ExcludeItemIds) == 0 && len(query.ExtendedVideoTypes) == 0 &&
 		query.MinPremiereDate == nil && query.MaxPremiereDate == nil &&
@@ -142,7 +142,7 @@ func (s *Store) queryCatalogItems(ctx context.Context, query Query, resumeOrder,
 	if !collectionSortExplicit {
 		collectionQuery.SortBy = ""
 	}
-	if result, handled, err := queryCollectionItems(ctx, tx, collectionQuery, access, countOnly); handled || err != nil {
+	if result, handled, err := queryCollectionItems(ctx, tx, collectionQuery, access, countOnly, usePoolCachedStatement(s.pool)); handled || err != nil {
 		if err != nil {
 			return ItemResult{}, err
 		}
@@ -163,7 +163,13 @@ func (s *Store) queryCatalogItems(ctx context.Context, query Query, resumeOrder,
 	query.expectedEpisodePopulation = explicitExtras && !query.Resumable && includesExpectedEpisodes(query)
 	explicitExtras = explicitExtras && len(query.Ids) != 0
 	prefix, filter, args := itemQuerySQLWithExtraIDs(query, access, parentLibraryID, explicitExtras)
-	population, columns := "items", access.scopeSQL(itemQueryColumns(query))
+	var policyParams *policySQLParameters
+	if access.hasShareableParameterizedPolicySQL() && !access.administrator && !access.noCollections {
+		policyParams = &policySQLParameters{
+			positions: map[string]string{"user": "$1::text"},
+		}
+	}
+	population, columns := "items", access.scopeSQLWithParameters(itemQueryColumns(query), policyParams)
 	if query.expectedEpisodePopulation {
 		prefix = appendItemQueryCTE(prefix, `discovery_items AS (
 			SELECT physical.*, NULL::jsonb AS expected_episode FROM items physical
@@ -171,9 +177,9 @@ func (s *Store) queryCatalogItems(ctx context.Context, query Query, resumeOrder,
 		population, columns = "discovery_items", columns+", i.expected_episode"
 	}
 	cacheStmt := usePoolCachedStatement(s.pool)
-	cacheQuery := cacheStmt && access.hasShareablePolicySQL() && queryHasCacheableShape(query)
+	cacheQuery := cacheStmt && access.hasShareableParameterizedPolicySQL() && queryHasCacheableShape(query)
 	result := ItemResult{Items: make([]Item, 0)}
-	combinedSearchCount := !countOnly && (query.SearchTerm != "" || query.Resumable) && population == "items" &&
+	combinedSearchCount := !countOnly && (query.SearchTerm != "" || query.Resumable || len(query.ListItemIds) != 0) && population == "items" &&
 		!query.expectedEpisodePopulation && len(query.Ids) == 0
 	countArgLen := len(args)
 	if !combinedSearchCount {
@@ -215,9 +221,9 @@ func (s *Store) queryCatalogItems(ctx context.Context, query Query, resumeOrder,
 	pagination := fmt.Sprintf(" LIMIT $%d OFFSET $%d", len(args)-1, len(args))
 	var statement string
 	if combinedSearchCount {
-		statement = itemPageQuerySQLWithCount(prefix, columns, filter, access.scopeSQL(order), pagination)
+		statement = itemPageQuerySQLWithCount(prefix, columns, filter, access.scopeSQLWithParameters(order, policyParams), pagination)
 	} else {
-		statement = itemPageQuerySQL(query, prefix, population, columns, filter, access.scopeSQL(order), pagination)
+		statement = itemPageQuerySQL(query, prefix, population, columns, filter, access.scopeSQLWithParameters(order, policyParams), pagination)
 	}
 	rows, err := txQueryCached(ctx, tx, cacheQuery, statement, args...)
 	if err != nil {
@@ -273,7 +279,7 @@ func (s *Store) queryCatalogItems(ctx context.Context, query Query, resumeOrder,
 			return ItemResult{}, err
 		}
 	}
-	if err := attachCollectionInfo(ctx, tx, access, result.Items); err != nil {
+	if err := attachCollectionInfoCached(ctx, tx, cacheStmt, access, result.Items); err != nil {
 		return ItemResult{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -1015,17 +1021,27 @@ func itemQuerySQL(query Query, access libraryAccess, parentLibraryID string) (st
 
 func itemQuerySQLWithExtraIDs(query Query, access libraryAccess, parentLibraryID string, explicitExtras bool) (string, string, []any) {
 	explicitExtras = explicitExtras && len(query.Ids) != 0
-	visibility := access.ordinarySQL("i")
-	if explicitExtras {
-		visibility = "(" + visibility + " OR (" + database.ExtraResourceItemSQL("i", true) + " AND " + access.directSQL("i") + ")" + ")"
-	}
 	var args []any
 	var conditions []string
+	var policyParams *policySQLParameters
 	if access.all {
 		args = []any{}
-		conditions = []string{visibility}
+		if !access.administrator && !access.noCollections && access.hasUnrestrictedContentPolicy() {
+			policyParams = &policySQLParameters{}
+		}
 	} else {
 		args = []any{access.all, access.folders}
+	}
+	visibility := access.ordinarySQLWithParameters("i", policyParams)
+	if explicitExtras {
+		visibility = "(" + visibility + " OR (" + database.ExtraResourceItemSQL("i", true) + " AND " + access.directSQLWithParameters("i", policyParams) + ")" + ")"
+	}
+	if policyParams != nil {
+		args = append(args, policyParams.arguments...)
+	}
+	if access.all {
+		conditions = []string{visibility}
+	} else {
 		conditions = []string{"($1::boolean OR i.library_id = ANY($2::text[]) OR i.library_id = " + policySQLString(collectionLibraryID) + ")", visibility}
 	}
 	prefix := ""
@@ -1138,9 +1154,11 @@ func itemQuerySQLWithExtraIDs(query Query, access libraryAccess, parentLibraryID
 	conditions, args = addNavigationConditions(query, conditions, args)
 	conditions, args = addUserDataConditions(query, conditions, args, access)
 	if len(query.ListItemIds) != 0 {
-		conditions = append(conditions, collectionMembershipSQL("i", query.ListItemIds, access))
+		var membershipCondition string
+		prefix, membershipCondition, args = collectionMembershipCTE(prefix, "i", query.ListItemIds, access, args, policyParams)
+		conditions = append(conditions, membershipCondition)
 	}
-	return access.scopeSQL(prefix), access.scopeSQL(strings.Join(conditions, " AND ")), args
+	return access.scopeSQLWithParameters(prefix, policyParams), access.scopeSQLWithParameters(strings.Join(conditions, " AND "), policyParams), args
 }
 
 func hasEntityFilters(query Query) bool {
