@@ -35,9 +35,22 @@ type originalStreamRuntime struct {
 	authEpoch          atomic.Uint64
 	touchInFlight      map[string]struct{}
 	touchSlots         chan struct{}
+	sweeperStarted     bool
+	sweeperWake        chan struct{}
+	sweeperDone        chan struct{}
+}
+
+type originalLeaseWatch struct {
+	revalidate     func() bool
+	nextCheckAt    time.Time
+	recheckPending bool
+	running        bool
+	detached       bool
+	done           chan struct{}
 }
 
 type preRegisteredOriginalLease struct {
+	lease               *originalSourceLease
 	lifetime            context.Context
 	recheck             <-chan struct{}
 	leave               func()
@@ -62,6 +75,7 @@ type originalSourceLease struct {
 	recheck          chan struct{}
 	done             chan struct{}
 	resource         originalResourceRecord
+	watch            *originalLeaseWatch
 }
 
 const (
@@ -259,12 +273,118 @@ func (runtime *originalStreamRuntime) enterSourcePreRegistered(principal identit
 		})
 	}
 	return &preRegisteredOriginalLease{
+		lease:      lease,
 		lifetime:   lifetime,
 		recheck:    lease.recheck,
 		leave:      leave,
 		bindSource: bindSource,
 		authEpoch:  authEpoch,
 	}, nil
+}
+
+func (runtime *originalStreamRuntime) ensureSweeperLocked() {
+	if runtime.sweeperStarted || runtime.closing {
+		return
+	}
+	runtime.sweeperStarted = true
+	runtime.sweeperWake = make(chan struct{}, 1)
+	runtime.sweeperDone = make(chan struct{})
+	go runtime.runWatchSweeper()
+}
+
+func (runtime *originalStreamRuntime) wakeSweeperLocked() {
+	if runtime.sweeperWake != nil {
+		select {
+		case runtime.sweeperWake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (runtime *originalStreamRuntime) attachWatch(lease *originalSourceLease, watch *originalLeaseWatch) {
+	if runtime == nil || lease == nil || watch == nil {
+		return
+	}
+	runtime.mu.Lock()
+	lease.watch = watch
+	runtime.ensureSweeperLocked()
+	// If a recheck arrived before attachWatch ran, process it immediately.
+	select {
+	case <-lease.recheck:
+		watch.recheckPending = true
+		runtime.wakeSweeperLocked()
+	default:
+	}
+	runtime.mu.Unlock()
+}
+
+func (runtime *originalStreamRuntime) detachWatch(lease *originalSourceLease, watch *originalLeaseWatch) {
+	if runtime == nil || lease == nil || watch == nil {
+		return
+	}
+	runtime.mu.Lock()
+	if lease.watch == watch {
+		lease.watch = nil
+	}
+	watch.detached = true
+	if !watch.running {
+		runtime.mu.Unlock()
+		return
+	}
+	if watch.done == nil {
+		watch.done = make(chan struct{})
+	}
+	done := watch.done
+	runtime.mu.Unlock()
+	<-done
+}
+
+func (runtime *originalStreamRuntime) runWatchSweeper() {
+	defer close(runtime.sweeperDone)
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-runtime.ctx.Done():
+			return
+		case <-runtime.sweeperWake:
+		case <-ticker.C:
+		}
+		now := time.Now()
+		var due []*originalLeaseWatch
+		runtime.mu.Lock()
+		for lease := range runtime.sources {
+			w := lease.watch
+			if w == nil || w.detached || w.running {
+				continue
+			}
+			if w.recheckPending || !now.Before(w.nextCheckAt) {
+				w.recheckPending = false
+				w.running = true
+				due = append(due, w)
+			}
+		}
+		runtime.mu.Unlock()
+		for _, w := range due {
+			go func(watch *originalLeaseWatch) {
+				keep := watch.revalidate()
+				runtime.mu.Lock()
+				watch.running = false
+				if keep && !watch.detached {
+					watch.nextCheckAt = time.Now().Add(originalGuardFallbackInterval)
+				}
+				if watch.done != nil {
+					close(watch.done)
+					watch.done = nil
+				}
+				wake := keep && !watch.detached && watch.recheckPending
+				if wake {
+					runtime.wakeSweeperLocked()
+				}
+				runtime.mu.Unlock()
+			}(w)
+		}
+	}
 }
 
 func (runtime *originalStreamRuntime) retireSource(itemID, sourceID string) []<-chan struct{} {
@@ -304,13 +424,22 @@ func (runtime *originalStreamRuntime) recheckUser(userID string) {
 	runtime.authEpoch.Add(1)
 	runtime.mu.Lock()
 	defer runtime.mu.Unlock()
+	woke := false
 	for lease := range runtime.sources {
 		if !lease.owner.application && lease.owner.id == userID {
-			select {
-			case lease.recheck <- struct{}{}:
-			default:
+			if lease.watch != nil && !lease.watch.detached {
+				lease.watch.recheckPending = true
+				woke = true
+			} else {
+				select {
+				case lease.recheck <- struct{}{}:
+				default:
+				}
 			}
 		}
+	}
+	if woke {
+		runtime.wakeSweeperLocked()
 	}
 }
 
@@ -321,11 +450,20 @@ func (runtime *originalStreamRuntime) recheckAll() {
 	runtime.authEpoch.Add(1)
 	runtime.mu.Lock()
 	defer runtime.mu.Unlock()
+	woke := false
 	for lease := range runtime.sources {
-		select {
-		case lease.recheck <- struct{}{}:
-		default:
+		if lease.watch != nil && !lease.watch.detached {
+			lease.watch.recheckPending = true
+			woke = true
+		} else {
+			select {
+			case lease.recheck <- struct{}{}:
+			default:
+			}
 		}
+	}
+	if woke {
+		runtime.wakeSweeperLocked()
 	}
 }
 
@@ -343,6 +481,12 @@ func (runtime *originalStreamRuntime) stop() {
 func (runtime *originalStreamRuntime) wait() {
 	if runtime != nil {
 		runtime.requests.Wait()
+		runtime.mu.Lock()
+		done := runtime.sweeperDone
+		runtime.mu.Unlock()
+		if done != nil {
+			<-done
+		}
 	}
 }
 
@@ -380,40 +524,55 @@ func (s *Server) authorizeOriginalPolicy(ctx context.Context, principal identity
 func (s *Server) guardOriginalMediaWithLease(w http.ResponseWriter, r *http.Request, file *os.File, source library.MediaFile, pre *preRegisteredOriginalLease) (context.Context, func(), error) {
 	principal := r.Context().Value(principalKey).(identity.Principal)
 	var (
-		lifetime context.Context
-		recheck  <-chan struct{}
-		leave    func()
-		err      error
+		sourceLease *originalSourceLease
+		lifetime    context.Context
+		recheck     <-chan struct{}
+		leave       func()
+		err         error
 	)
 	if pre != nil {
-		lifetime, recheck, leave = pre.lifetime, pre.recheck, pre.leave
+		sourceLease, lifetime, recheck, leave = pre.lease, pre.lifetime, pre.recheck, pre.leave
 	} else {
-		lifetime, recheck, leave, err = s.originals.enterSourceWatched(principal, source.Item.ID, source.SourceID)
+		var created *preRegisteredOriginalLease
+		created, err = s.originals.enterSourcePreRegistered(principal, source.Item.ID, source.SourceID, 0)
 		if err != nil {
 			return nil, nil, err
 		}
+		sourceLease, lifetime, recheck, leave = created.lease, created.lifetime, created.recheck, created.leave
 	}
 	work, cancel := context.WithCancel(r.Context())
 	stopLifetime := context.AfterFunc(lifetime, cancel)
+	var expiryMu sync.Mutex
 	var expiresAt time.Time
 	var expiryTimer *time.Timer
-	// Setup and then the watcher own this state. Cleanup joins the watcher
-	// before stopping the last timer or reading the effective deadline.
+	// Only arm a per-request timer when credential expiry is within 2 fallback
+	// intervals; longer-lived sessions (e.g. 30-day tokens) are checked by the
+	// shared sweeper without allocating a timer on every short Range GET.
 	tightenExpiry := func(current identity.Principal) {
-		if current.IsApplicationKey() || current.ExpiresAt.IsZero() ||
-			!expiresAt.IsZero() && !current.ExpiresAt.Before(expiresAt) {
+		if current.IsApplicationKey() || current.ExpiresAt.IsZero() {
+			return
+		}
+		expiryMu.Lock()
+		defer expiryMu.Unlock()
+		if !expiresAt.IsZero() && !current.ExpiresAt.Before(expiresAt) {
 			return
 		}
 		expiresAt = current.ExpiresAt
-		if expiryTimer != nil {
-			expiryTimer.Stop()
+		remaining := time.Until(expiresAt)
+		if remaining <= 2*originalGuardFallbackInterval {
+			if expiryTimer != nil {
+				expiryTimer.Stop()
+			}
+			expiryTimer = time.AfterFunc(remaining, cancel)
 		}
-		expiryTimer = time.AfterFunc(time.Until(expiresAt), cancel)
 	}
 	stopExpiry := func() {
+		expiryMu.Lock()
 		if expiryTimer != nil {
 			expiryTimer.Stop()
+			expiryTimer = nil
 		}
+		expiryMu.Unlock()
 	}
 	tightenExpiry(principal)
 	check, stopCheck := context.WithTimeout(work, 10*time.Second)
@@ -475,16 +634,18 @@ func (s *Server) guardOriginalMediaWithLease(w http.ResponseWriter, r *http.Requ
 		work, policyDone = policyWork, done
 	}
 	work = context.WithValue(work, mediaPolicyScopeContextKey{}, scope)
-	finished, watched := make(chan struct{}), make(chan struct{})
-	go func() {
-		defer close(watched)
-		ticker := time.NewTicker(originalGuardFallbackInterval)
-		defer ticker.Stop()
-		abort := func() {
-			cancel()
-			_ = file.Close()
-		}
-		revalidate := func() bool {
+	abort := func() {
+		cancel()
+		_ = file.Close()
+	}
+	stopWorkAbort := context.AfterFunc(work, abort)
+	watch := &originalLeaseWatch{
+		nextCheckAt: time.Now().Add(originalGuardFallbackInterval),
+		revalidate: func() bool {
+			if work.Err() != nil {
+				abort()
+				return false
+			}
 			check, stopCheck := context.WithTimeout(work, 750*time.Millisecond)
 			fresh, err := s.authorizeOriginalPolicy(check, principal, source)
 			tightenExpiry(fresh)
@@ -498,33 +659,19 @@ func (s *Server) guardOriginalMediaWithLease(w http.ResponseWriter, r *http.Requ
 				return false
 			}
 			return true
-		}
-		for {
-			select {
-			case <-finished:
-				return
-			case <-work.Done():
-				abort()
-				return
-			case <-recheck:
-				if !revalidate() {
-					return
-				}
-				ticker.Reset(originalGuardFallbackInterval)
-			case <-ticker.C:
-				if !revalidate() {
-					return
-				}
-			}
-		}
-	}()
+		},
+	}
+	s.originals.attachWatch(sourceLease, watch)
 	finish := func() {
-		close(finished)
+		s.originals.detachWatch(sourceLease, watch)
+		stopWorkAbort()
 		stopLifetime()
 		cancel()
-		<-watched
 		stopExpiry()
-		if !expiresAt.IsZero() && !time.Now().Before(expiresAt) {
+		expiryMu.Lock()
+		expired := !expiresAt.IsZero() && !time.Now().Before(expiresAt)
+		expiryMu.Unlock()
+		if expired {
 			// Expired credentials cannot resume an idle lease with another range.
 			s.releaseMediaPolicy(scope)
 		}

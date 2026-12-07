@@ -43,10 +43,13 @@ func (s *Server) playbackProgressWithFastPath(standard http.HandlerFunc) http.Ha
 			standard(w, r)
 			return
 		}
-		mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-		if err != nil || (mediaType != "application/json" && mediaType != "text/plain") {
-			standard(w, r)
-			return
+		rawCT := r.Header.Get("Content-Type")
+		if rawCT != "application/json" && rawCT != "text/plain" {
+			mediaType, _, err := mime.ParseMediaType(rawCT)
+			if err != nil || (mediaType != "application/json" && mediaType != "text/plain") {
+				standard(w, r)
+				return
+			}
 		}
 		origBody := r.Body
 		peek, readErr := io.ReadAll(io.LimitReader(origBody, maxFastProgressBodyBytes+1))

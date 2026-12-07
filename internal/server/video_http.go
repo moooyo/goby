@@ -18,10 +18,117 @@ import (
 	"github.com/moooyo/goby/internal/transcode"
 )
 
+type directOriginalQueryFast struct {
+	mediaSourceID string
+	playSessionID string
+	userID        string
+	deviceID      string
+	staticSet     bool
+	staticTrue    bool
+	container     string
+}
+
+// parseDirectOriginalQueryFast parses common Direct Play query strings without
+// allocating url.Values or lowercased maps. Any percent-encoding, duplicate
+// parameter, or non-Direct-Play parameter returns ok=false so the caller falls
+// back cleanly to hlsValues + classifyVideoOriginalRequest.
+func parseDirectOriginalQueryFast(rawQuery string) (directOriginalQueryFast, bool) {
+	var out directOriginalQueryFast
+	if rawQuery == "" {
+		return out, true
+	}
+	var seen uint8
+	const (
+		seenStatic uint8 = 1 << iota
+		seenMediaSource
+		seenPlaySession
+		seenUserID
+		seenDeviceID
+		seenAPIKey
+		seenContainer
+	)
+	for len(rawQuery) > 0 {
+		var part string
+		if amp := strings.IndexByte(rawQuery, '&'); amp >= 0 {
+			part = rawQuery[:amp]
+			rawQuery = rawQuery[amp+1:]
+		} else {
+			part = rawQuery
+			rawQuery = ""
+		}
+		if part == "" {
+			continue
+		}
+		eq := strings.IndexByte(part, '=')
+		if eq <= 0 {
+			return directOriginalQueryFast{}, false
+		}
+		k := part[:eq]
+		v := part[eq+1:]
+		if strings.IndexByte(k, '%') >= 0 || strings.IndexByte(k, '+') >= 0 ||
+			strings.IndexByte(v, '%') >= 0 || strings.IndexByte(v, '+') >= 0 ||
+			strings.IndexByte(v, ';') >= 0 {
+			return directOriginalQueryFast{}, false
+		}
+		switch {
+		case strings.EqualFold(k, "static"):
+			if seen&seenStatic != 0 {
+				return directOriginalQueryFast{}, false
+			}
+			seen |= seenStatic
+			b, err := strconv.ParseBool(v)
+			if err != nil {
+				return directOriginalQueryFast{}, false
+			}
+			out.staticSet = true
+			out.staticTrue = b
+		case strings.EqualFold(k, "mediasourceid"):
+			if seen&seenMediaSource != 0 {
+				return directOriginalQueryFast{}, false
+			}
+			seen |= seenMediaSource
+			out.mediaSourceID = v
+		case strings.EqualFold(k, "playsessionid"):
+			if seen&seenPlaySession != 0 {
+				return directOriginalQueryFast{}, false
+			}
+			seen |= seenPlaySession
+			out.playSessionID = v
+		case strings.EqualFold(k, "userid"):
+			if seen&seenUserID != 0 {
+				return directOriginalQueryFast{}, false
+			}
+			seen |= seenUserID
+			out.userID = v
+		case strings.EqualFold(k, "deviceid"):
+			if seen&seenDeviceID != 0 {
+				return directOriginalQueryFast{}, false
+			}
+			seen |= seenDeviceID
+			out.deviceID = v
+		case strings.EqualFold(k, "api_key") || strings.EqualFold(k, "token"):
+			if seen&seenAPIKey != 0 {
+				return directOriginalQueryFast{}, false
+			}
+			seen |= seenAPIKey
+		case strings.EqualFold(k, "container"):
+			if seen&seenContainer != 0 {
+				return directOriginalQueryFast{}, false
+			}
+			seen |= seenContainer
+			out.container = v
+		default:
+			return directOriginalQueryFast{}, false
+		}
+	}
+	return out, true
+}
+
 // directVideoStreamWithFastPath collapses Emby credential authentication,
 // primary media revalidation, and optional PlaySession correlation into one
-// read-only statement-cached PG query for steady-state Direct Play video GETs.
-// Any non-standard condition falls back transparently to requireEmby + videoStream.
+// read-only statement-cached PG query (or linearizable epoch-verified hot cache
+// hit) for steady-state Direct Play video GETs. Any non-standard condition falls
+// back transparently to requireEmby + videoStream.
 func (s *Server) directVideoStreamWithFastPath(standard http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || database.IsPlaybackControl(r.Context()) {
@@ -33,25 +140,62 @@ func (s *Server) directVideoStreamWithFastPath(standard http.HandlerFunc) http.H
 			standard(w, r)
 			return
 		}
-		values, err := hlsValues(r)
-		if err != nil {
-			standard(w, r)
-			return
-		}
-		if original {
-			if value, exists := values["static"]; exists {
-				static, err := strconv.ParseBool(value)
-				if err != nil || !static {
+		var (
+			fast          videoOriginalFastPath
+			mediaSourceID string
+			playSessionID string
+			userID        string
+			deviceID      string
+		)
+		if q, ok := parseDirectOriginalQueryFast(r.URL.RawQuery); ok && q.container == "" {
+			if original {
+				if q.staticSet && !q.staticTrue {
 					standard(w, r)
 					return
 				}
+				q.staticSet = true
+				q.staticTrue = true
 			}
-			values["static"] = "true"
-		}
-		fast, fastErr := classifyVideoOriginalRequest(values, container)
-		if fastErr != nil || !fast.eligible {
-			standard(w, r)
-			return
+			if q.staticSet && !q.staticTrue {
+				standard(w, r)
+				return
+			}
+			normContainer := videoContainer(container)
+			fast = videoOriginalFastPath{
+				eligible:  true,
+				forced:    q.staticTrue || normContainer == "",
+				container: normContainer,
+			}
+			mediaSourceID = q.mediaSourceID
+			playSessionID = q.playSessionID
+			userID = q.userID
+			deviceID = q.deviceID
+		} else {
+			values, err := hlsValues(r)
+			if err != nil {
+				standard(w, r)
+				return
+			}
+			if original {
+				if value, exists := values["static"]; exists {
+					static, err := strconv.ParseBool(value)
+					if err != nil || !static {
+						standard(w, r)
+						return
+					}
+				}
+				values["static"] = "true"
+			}
+			var fastErr error
+			fast, fastErr = classifyVideoOriginalRequest(values, container)
+			if fastErr != nil || !fast.eligible {
+				standard(w, r)
+				return
+			}
+			mediaSourceID = values["mediasourceid"]
+			playSessionID = values["playsessionid"]
+			userID = values["userid"]
+			deviceID = values["deviceid"]
 		}
 		token, _, err := parseEmbyCredentials(r)
 		if err != nil || token == "" {
@@ -97,8 +241,8 @@ func (s *Server) directVideoStreamWithFastPath(standard http.HandlerFunc) http.H
 			return nil
 		}
 		tokenRes, file, source, content, handled, err := s.library.OpenDirectOriginalMediaByToken(
-			prepare, r.Context(), digest, peer, r.PathValue("Id"), values["mediasourceid"],
-			values["playsessionid"], values["userid"], values["deviceid"], beforeOpen,
+			prepare, r.Context(), digest, peer, r.PathValue("Id"), mediaSourceID,
+			playSessionID, userID, deviceID, beforeOpen,
 		)
 		if err != nil {
 			if preLease != nil {
