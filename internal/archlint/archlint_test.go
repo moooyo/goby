@@ -216,7 +216,8 @@ func TestNoShellExecInProductionCode(t *testing.T) {
 }
 
 // TestDependencyPolicy enforces standard net/http routing on the backend and
-// native/static CSS (no MUI/Emotion) in the administrator dashboard.
+// native/static CSS with exact-pinned versions (no MUI/Emotion/floating ranges)
+// in both web/admin and web/player.
 func TestDependencyPolicy(t *testing.T) {
 	root := repoRoot(t)
 
@@ -238,26 +239,31 @@ func TestDependencyPolicy(t *testing.T) {
 		}
 	}
 
-	adminPkgBytes, err := os.ReadFile(filepath.Join(root, "web", "admin", "package.json"))
-	if err != nil {
-		t.Fatalf("read web/admin/package.json: %v", err)
-	}
-	var pkg struct {
-		Dependencies    map[string]string `json:"dependencies"`
-		DevDependencies map[string]string `json:"devDependencies"`
-	}
-	if err := json.Unmarshal(adminPkgBytes, &pkg); err != nil {
-		t.Fatalf("parse web/admin/package.json: %v", err)
-	}
-	for name := range pkg.Dependencies {
-		if strings.HasPrefix(name, "@mui/") || strings.HasPrefix(name, "@emotion/") {
-			t.Errorf("web/admin/package.json must not depend on %q (no MUI/Emotion runtime styles)", name)
+	for _, relPkg := range []string{"web/admin/package.json", "web/player/package.json"} {
+		pkgBytes, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(relPkg)))
+		if err != nil {
+			t.Fatalf("read %s: %v", relPkg, err)
 		}
-	}
-	for name := range pkg.DevDependencies {
-		if strings.HasPrefix(name, "@mui/") || strings.HasPrefix(name, "@emotion/") {
-			t.Errorf("web/admin/package.json devDependencies must not depend on %q", name)
+		var pkg struct {
+			Dependencies    map[string]string `json:"dependencies"`
+			DevDependencies map[string]string `json:"devDependencies"`
 		}
+		if err := json.Unmarshal(pkgBytes, &pkg); err != nil {
+			t.Fatalf("parse %s: %v", relPkg, err)
+		}
+		checkDeps := func(section string, deps map[string]string) {
+			for name, ver := range deps {
+				if strings.HasPrefix(name, "@mui/") || strings.HasPrefix(name, "@emotion/") || name == "styled-components" {
+					t.Errorf("%s %s must not depend on %q (no MUI/Emotion/CSS-in-JS runtime styles)", relPkg, section, name)
+				}
+				v := strings.TrimSpace(ver)
+				if v == "" || strings.HasPrefix(v, "^") || strings.HasPrefix(v, "~") || v == "*" || strings.EqualFold(v, "latest") {
+					t.Errorf("%s %s[%q] = %q must be an exact pinned version", relPkg, section, name, ver)
+				}
+			}
+		}
+		checkDeps("dependencies", pkg.Dependencies)
+		checkDeps("devDependencies", pkg.DevDependencies)
 	}
 }
 
@@ -297,8 +303,8 @@ func TestNoNASPathsInTestsOrScripts(t *testing.T) {
 		}
 	}
 
-	for _, top := range []string{"cmd", "internal", "tests", "scripts"} {
-		base := filepath.Join(root, top)
+	for _, top := range []string{"cmd", "internal", "tests", "scripts", "web/admin/e2e", "web/player/scripts", "web/player/tests"} {
+		base := filepath.Join(root, filepath.FromSlash(top))
 		if _, err := os.Stat(base); err != nil {
 			continue
 		}
@@ -307,7 +313,7 @@ func TestNoNASPathsInTestsOrScripts(t *testing.T) {
 				return err
 			}
 			if d.IsDir() {
-				if d.Name() == "testdata" || d.Name() == "vendor" {
+				if d.Name() == "testdata" || d.Name() == "vendor" || d.Name() == "node_modules" {
 					return filepath.SkipDir
 				}
 				return nil
@@ -319,7 +325,7 @@ func TestNoNASPathsInTestsOrScripts(t *testing.T) {
 				return nil
 			}
 			ext := strings.ToLower(filepath.Ext(path))
-			if ext == ".go" || ext == ".sh" || ext == ".py" || ext == ".mjs" || ext == ".js" || ext == ".ts" {
+			if ext == ".go" || ext == ".sh" || ext == ".py" || ext == ".mjs" || ext == ".js" || ext == ".ts" || ext == ".tsx" {
 				checkFile(path)
 			}
 			return nil
@@ -436,12 +442,164 @@ func TestReleaseArtifactReferencesExist(t *testing.T) {
 		"tools/intro-fingerprint/GEOMETRY.md",
 		"tools/intro-fingerprint/THIRD_PARTY_NOTICES.md",
 		"tools/intro-fingerprint/vendor/chromaprint/LICENSE.md",
+		"web/player/Dockerfile",
 		"web/player/THIRD-PARTY.md",
+		"web/player/build-notices.mjs",
+		"web/player/nginx.conf",
 	}
 	for _, rel := range required {
 		if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(rel))); err != nil {
 			t.Errorf("required release/build artifact missing: %s (%v)", rel, err)
 		}
+	}
+}
+
+// TestPlayerIsolationAndSafety enforces that the standalone consumer player
+// stays decoupled from /admin/v1, web/admin, external CDNs, unsafe DOM/eval
+// sinks, and Go binary embedding.
+func TestPlayerIsolationAndSafety(t *testing.T) {
+	root := repoRoot(t)
+	playerSrc := filepath.Join(root, "web", "player", "src")
+	if _, err := os.Stat(playerSrc); err != nil {
+		t.Fatalf("web/player/src missing: %v", err)
+	}
+
+	forbiddenCDNs := []string{
+		"fonts.googleapis.com",
+		"fonts.gstatic.com",
+		"unpkg.com",
+		"cdn.jsdelivr.net",
+		"cdnjs.cloudflare.com",
+	}
+	unsafeJSRe := regexp.MustCompile(`dangerouslySetInnerHTML|\beval\s*\(|new\s+Function\s*\(`)
+	adminImportRe := regexp.MustCompile(`(?:\.\./admin/|web/admin/)`)
+
+	checkAssetFile := func(path string, checkCode bool) {
+		rel, _ := filepath.Rel(root, path)
+		rel = filepath.ToSlash(rel)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Errorf("read %s: %v", rel, err)
+			return
+		}
+		text := string(data)
+		lower := strings.ToLower(text)
+		for _, cdn := range forbiddenCDNs {
+			if strings.Contains(lower, cdn) {
+				t.Errorf("%s references external CDN %q; bundle assets locally", rel, cdn)
+			}
+		}
+		if !checkCode {
+			return
+		}
+		if strings.Contains(text, "/admin/v1") {
+			t.Errorf("%s references /admin/v1; consumer player must use /emby APIs only", rel)
+		}
+		if adminImportRe.MatchString(text) {
+			t.Errorf("%s imports from web/admin; keep player and admin frontends decoupled", rel)
+		}
+		if m := unsafeJSRe.FindString(text); m != "" {
+			t.Errorf("%s uses forbidden unsafe pattern %q", rel, m)
+		}
+	}
+
+	checkAssetFile(filepath.Join(root, "web", "player", "index.html"), false)
+
+	err := filepath.WalkDir(playerSrc, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		ext := strings.ToLower(filepath.Ext(path))
+		switch ext {
+		case ".ts", ".tsx", ".js", ".mjs":
+			checkAssetFile(path, true)
+		case ".css", ".html":
+			checkAssetFile(path, false)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk web/player/src: %v", err)
+	}
+
+	// Verify production Go files never embed web/player assets into the backend binary.
+	embedPlayerRe := regexp.MustCompile(`(?m)^//go:embed\b.*player`)
+	for _, top := range []string{"cmd", "internal", "web"} {
+		base := filepath.Join(root, top)
+		if _, err := os.Stat(base); err != nil {
+			continue
+		}
+		_ = filepath.WalkDir(base, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				if d.Name() == "node_modules" || d.Name() == "dist" || d.Name() == "testdata" {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+				return nil
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			if embedPlayerRe.Match(data) {
+				rel, _ := filepath.Rel(root, path)
+				t.Errorf("%s embeds web/player assets in Go; consumer player must deploy independently", filepath.ToSlash(rel))
+			}
+			return nil
+		})
+	}
+}
+
+// TestPlayerNginxProxyContract enforces streaming, WebSocket, range, cache,
+// and query-string token redaction invariants in web/player/nginx.conf.
+func TestPlayerNginxProxyContract(t *testing.T) {
+	root := repoRoot(t)
+	confPath := filepath.Join(root, "web", "player", "nginx.conf")
+	data, err := os.ReadFile(confPath)
+	if err != nil {
+		t.Fatalf("read web/player/nginx.conf: %v", err)
+	}
+	text := string(data)
+
+	requiredDirectives := []string{
+		"server_tokens off;",
+		"proxy_buffering off;",
+		"proxy_request_buffering off;",
+		"proxy_cache off;",
+		"proxy_set_header Upgrade $http_upgrade;",
+		"proxy_set_header Connection $connection_upgrade;",
+		"proxy_set_header Range $http_range;",
+		"proxy_set_header If-Range $http_if_range;",
+	}
+	for _, dir := range requiredDirectives {
+		if !strings.Contains(text, dir) {
+			t.Errorf("web/player/nginx.conf missing required directive %q", dir)
+		}
+	}
+
+	// Ensure access logs redact query strings (bearer tokens in media URLs).
+	foundLogFormat := false
+	rawRequestVarRe := regexp.MustCompile(`\$(?:request\b|request_uri\b|args\b|query_string\b)`)
+	for _, rawLine := range strings.Split(text, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if !strings.HasPrefix(line, "log_format ") {
+			continue
+		}
+		foundLogFormat = true
+		if !strings.Contains(line, "$uri") {
+			t.Errorf("web/player/nginx.conf log_format should log redacted $uri: %s", line)
+		}
+		if m := rawRequestVarRe.FindString(line); m != "" {
+			t.Errorf("web/player/nginx.conf log_format must not log %s (leaks query-string bearer tokens): %s", m, line)
+		}
+	}
+	if !foundLogFormat {
+		t.Error("web/player/nginx.conf missing explicit redacted log_format directive")
 	}
 }
 
