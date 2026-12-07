@@ -470,11 +470,11 @@ func IsLocalPeer(peerIP string) bool {
 }
 
 func loginPolicyAllows(raw json.RawMessage, deviceID string, now time.Time) bool {
-	policy, err := ParseRuntimePolicy(raw)
-	if err != nil {
+	policy, lockedOut, err := parseRuntimePolicyCached(raw)
+	if err != nil || lockedOut {
 		return false
 	}
-	return parsedLoginPolicyAllows(policy, raw, deviceID, now)
+	return policy.AllowsDevice(deviceID) && policy.AllowsAccessAt(now)
 }
 
 func parsedLoginPolicyAllows(policy ManagedPolicy, raw json.RawMessage, deviceID string, now time.Time) bool {

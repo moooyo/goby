@@ -172,7 +172,71 @@ func (s *Store) ListManagedSessions(ctx context.Context, actor Principal, filter
 	// clock value also gives every status decision the same expiration boundary.
 	// Retain only ordering and status keys for the count; fetch account and client
 	// details for the selected page before the outer join preserves empty pages.
-	rows, err := tx.Query(ctx, `WITH observation AS MATERIALIZED (
+	const listManagedSessionsAllSQL = `WITH observation AS MATERIALIZED (
+		SELECT clock_timestamp() AS observed_at
+	), page AS (
+		SELECT a.id AS session_id, u.id AS user_id, u.name AS user_name,
+			u.is_administrator, u.is_disabled, a.kind, a.client_name, a.device_id,
+			a.device_name, a.client_version, a.created_at, a.last_seen_at,
+			a.expires_at, a.revoked_at,
+			CASE WHEN a.revoked_at IS NOT NULL THEN 'revoked'
+				WHEN u.is_disabled OR (a.kind = 'admin' AND NOT u.is_administrator) THEN 'disabled'
+				WHEN a.expires_at <= observation.observed_at THEN 'expired'
+				ELSE 'active' END AS status
+		FROM sessions a
+		JOIN users u ON u.id = a.user_id
+		CROSS JOIN observation
+		ORDER BY a.created_at DESC, a.id DESC
+		LIMIT $1 OFFSET $2
+	)
+	SELECT (SELECT count(*) FROM sessions WHERE user_id IS NOT NULL), page.session_id, page.user_id,
+		page.user_name, page.is_administrator, page.is_disabled, page.kind,
+		page.client_name, page.device_id, page.device_name, page.client_version,
+		page.created_at, page.last_seen_at, page.expires_at, page.revoked_at, page.status
+	FROM (SELECT 1) anchor LEFT JOIN page ON true
+	ORDER BY page.created_at DESC, page.session_id DESC`
+	const listManagedSessionsActiveSQL = `WITH observation AS MATERIALIZED (
+		SELECT clock_timestamp() AS observed_at
+	), active_sessions AS (
+		SELECT a.id AS session_id, u.id AS user_id, u.name AS user_name,
+			u.is_administrator, u.is_disabled, a.kind, a.client_name, a.device_id,
+			a.device_name, a.client_version, a.created_at, a.last_seen_at,
+			a.expires_at, a.revoked_at, 'active'::text AS status
+		FROM sessions a
+		JOIN users u ON u.id = a.user_id
+		CROSS JOIN observation
+		WHERE a.revoked_at IS NULL
+			AND a.expires_at > observation.observed_at
+			AND NOT u.is_disabled
+			AND (a.kind <> 'admin' OR u.is_administrator)
+	), page AS (
+		SELECT * FROM active_sessions
+		ORDER BY created_at DESC, session_id DESC
+		LIMIT $1 OFFSET $2
+	)
+	SELECT (SELECT count(*) FROM sessions a JOIN users u ON u.id = a.user_id CROSS JOIN observation
+			WHERE a.revoked_at IS NULL AND a.expires_at > observation.observed_at
+				AND NOT u.is_disabled AND (a.kind <> 'admin' OR u.is_administrator)),
+		page.session_id, page.user_id,
+		page.user_name, page.is_administrator, page.is_disabled, page.kind,
+		page.client_name, page.device_id, page.device_name, page.client_version,
+		page.created_at, page.last_seen_at, page.expires_at, page.revoked_at, page.status
+	FROM (SELECT 1) anchor LEFT JOIN page ON true
+	ORDER BY page.created_at DESC, page.session_id DESC`
+	var rows pgx.Rows
+	if filter.UserID == "" && filter.Kind == "" && filter.DeviceID == "" && filter.SearchTerm == "" &&
+		(filter.Status == ManagedSessionAll || filter.Status == ManagedSessionActive) {
+		statement := listManagedSessionsAllSQL
+		if filter.Status == ManagedSessionActive {
+			statement = listManagedSessionsActiveSQL
+		}
+		if useIdentityCachedStatement(s.pool) {
+			rows, err = tx.Query(ctx, statement, pgx.QueryExecModeCacheStatement, filter.Limit, filter.StartIndex)
+		} else {
+			rows, err = tx.Query(ctx, statement, filter.Limit, filter.StartIndex)
+		}
+	} else {
+		rows, err = tx.Query(ctx, `WITH observation AS MATERIALIZED (
 		SELECT clock_timestamp() AS observed_at
 	), filtered AS MATERIALIZED (
 		SELECT a.id AS session_id, a.created_at, classification.status
@@ -208,7 +272,8 @@ func (s *Store) ListManagedSessions(ctx context.Context, actor Principal, filter
 		page.created_at, page.last_seen_at, page.expires_at, page.revoked_at, page.status
 	FROM (SELECT 1) anchor LEFT JOIN page ON true
 	ORDER BY page.created_at DESC, page.session_id DESC`, filter.UserID, filter.Kind,
-		filter.DeviceID, filter.SearchTerm, filter.Status, filter.Limit, filter.StartIndex)
+			filter.DeviceID, filter.SearchTerm, filter.Status, filter.Limit, filter.StartIndex)
+	}
 	if err != nil {
 		return ManagedSessionsPage{}, fmt.Errorf("list managed sessions: %w", err)
 	}

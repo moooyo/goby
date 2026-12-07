@@ -1,11 +1,16 @@
 {
-  "version": 1,
+  "version": 2,
   "postgresql_major": 17,
   "migrations": [
     {
       "version": 1,
       "name": "0001_initial.sql",
       "sha256": "b073b864220130464328037b64e29e9d7fe7a0a44d0960fdd8b8bf3f7d60bd7a"
+    },
+    {
+      "version": 2,
+      "name": "0002_activity_counts_and_session_indexes.sql",
+      "sha256": "3383dd5110eac3f97d15947c7775b33fe098407892a0481d776d807279ffa771"
     }
   ],
   "catalog": {
@@ -37,6 +42,19 @@
         ],
         "SortKey": [
           "id"
+        ]
+      },
+      {
+        "Name": "activity_entry_counts",
+        "Columns": [
+          "shard",
+          "row_count"
+        ],
+        "PrimaryKey": [
+          "shard"
+        ],
+        "SortKey": [
+          "shard"
         ]
       },
       {
@@ -2448,7 +2466,7 @@
         ]
       }
     ],
-    "SHA256": "ee5ad7d1639400ebe3c384556150605176eca93524778172a929c292fbc1112f",
+    "SHA256": "a8483e104a1c1b5ffaf8dac2296cb7126a98bc73df70789dae71bd9c7044ad98",
     "Constraints": [
       {
         "Table": "admin_notification_deliveries",
@@ -3713,6 +3731,54 @@
         "not_null": false,
         "storage": "p",
         "type": "bigint"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "activity_entry_counts.00001",
+      "value": {
+        "collation": null,
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "shard",
+        "not_null": true,
+        "storage": "p",
+        "type": "smallint"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "activity_entry_counts.00002",
+      "value": {
+        "collation": null,
+        "compression": "",
+        "default": "0",
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "row_count",
+        "not_null": true,
+        "storage": "p",
+        "type": "bigint"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "activity_entry_counts_pkey.00001",
+      "value": {
+        "collation": null,
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "shard",
+        "not_null": false,
+        "storage": "p",
+        "type": "smallint"
       }
     },
     {
@@ -20789,6 +20855,70 @@
     },
     {
       "kind": "column",
+      "name": "play_sessions_active_state_idx.00001",
+      "value": {
+        "collation": "\"default\"",
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "auth_session_id",
+        "not_null": false,
+        "storage": "x",
+        "type": "text"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "play_sessions_active_state_idx.00002",
+      "value": {
+        "collation": "\"default\"",
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "application_client_id",
+        "not_null": false,
+        "storage": "x",
+        "type": "text"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "play_sessions_active_state_idx.00003",
+      "value": {
+        "collation": null,
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "updated_at",
+        "not_null": false,
+        "storage": "p",
+        "type": "timestamp with time zone"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "play_sessions_active_state_idx.00004",
+      "value": {
+        "collation": "\"default\"",
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "id",
+        "not_null": false,
+        "storage": "x",
+        "type": "text"
+      }
+    },
+    {
+      "kind": "column",
       "name": "play_sessions_application_client_idx.00001",
       "value": {
         "collation": "\"default\"",
@@ -22886,6 +23016,38 @@
     {
       "kind": "column",
       "name": "sessions_application_key_presence_idx.00002",
+      "value": {
+        "collation": "\"default\"",
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "id",
+        "not_null": false,
+        "storage": "x",
+        "type": "text"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "sessions_created_id_idx.00001",
+      "value": {
+        "collation": null,
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "created_at",
+        "not_null": false,
+        "storage": "p",
+        "type": "timestamp with time zone"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "sessions_created_id_idx.00002",
       "value": {
         "collation": "\"default\"",
         "compression": "",
@@ -27778,6 +27940,30 @@
         "deferrable": false,
         "deferred": false,
         "definition": "CHECK ((action = ANY (ARRAY['scan.finished'::text, 'task.finished'::text, 'backup.finished'::text])) AND (state = ANY (ARRAY['completed'::text, 'failed'::text, 'cancelled'::text, 'interrupted'::text])) OR action = 'restore.applied'::text AND state = 'completed'::text OR action = 'restore.failed'::text AND state = 'failed'::text OR (action \u003c\u003e ALL (ARRAY['scan.finished'::text, 'task.finished'::text, 'backup.finished'::text, 'restore.applied'::text, 'restore.failed'::text])) AND state = ''::text OR action = 'backup.published'::text AND state = 'completed'::text)",
+        "no_inherit": false,
+        "type": "c",
+        "validated": true
+      }
+    },
+    {
+      "kind": "constraint",
+      "name": "activity_entry_counts.activity_entry_counts_pkey",
+      "value": {
+        "deferrable": false,
+        "deferred": false,
+        "definition": "PRIMARY KEY (shard)",
+        "no_inherit": true,
+        "type": "p",
+        "validated": true
+      }
+    },
+    {
+      "kind": "constraint",
+      "name": "activity_entry_counts.activity_entry_counts_shard_check",
+      "value": {
+        "deferrable": false,
+        "deferred": false,
+        "definition": "CHECK (shard \u003e= 0 AND shard \u003c 64)",
         "no_inherit": false,
         "type": "c",
         "validated": true
@@ -38741,6 +38927,72 @@
     },
     {
       "kind": "function",
+      "name": "goby_activity_entry_counts_delete()",
+      "value": {
+        "arguments": "",
+        "binary": null,
+        "config": null,
+        "cost": 100,
+        "kind": "f",
+        "language": "plpgsql",
+        "leakproof": false,
+        "parallel": "u",
+        "return_type": "trigger",
+        "returns_set": false,
+        "rows": 0,
+        "security_definer": false,
+        "source": "\nDECLARE\n    delta bigint;\nBEGIN\n    SELECT count(*) INTO delta FROM old_rows;\n    IF delta \u003e 0 THEN\n        EXECUTE format(\n            'UPDATE %I.activity_entry_counts SET row_count = row_count - $1 WHERE shard = $2',\n            TG_TABLE_SCHEMA\n        ) USING delta, (pg_backend_pid() \u0026 63)::smallint;\n    END IF;\n    RETURN NULL;\nEND;\n",
+        "strict": false,
+        "support": null,
+        "volatility": "v"
+      }
+    },
+    {
+      "kind": "function",
+      "name": "goby_activity_entry_counts_insert()",
+      "value": {
+        "arguments": "",
+        "binary": null,
+        "config": null,
+        "cost": 100,
+        "kind": "f",
+        "language": "plpgsql",
+        "leakproof": false,
+        "parallel": "u",
+        "return_type": "trigger",
+        "returns_set": false,
+        "rows": 0,
+        "security_definer": false,
+        "source": "\nDECLARE\n    delta bigint;\nBEGIN\n    SELECT count(*) INTO delta FROM new_rows;\n    IF delta \u003e 0 THEN\n        EXECUTE format(\n            'UPDATE %I.activity_entry_counts SET row_count = row_count + $1 WHERE shard = $2',\n            TG_TABLE_SCHEMA\n        ) USING delta, (pg_backend_pid() \u0026 63)::smallint;\n    END IF;\n    RETURN NULL;\nEND;\n",
+        "strict": false,
+        "support": null,
+        "volatility": "v"
+      }
+    },
+    {
+      "kind": "function",
+      "name": "goby_activity_entry_counts_truncate()",
+      "value": {
+        "arguments": "",
+        "binary": null,
+        "config": null,
+        "cost": 100,
+        "kind": "f",
+        "language": "plpgsql",
+        "leakproof": false,
+        "parallel": "u",
+        "return_type": "trigger",
+        "returns_set": false,
+        "rows": 0,
+        "security_definer": false,
+        "source": "\nBEGIN\n    EXECUTE format('UPDATE %I.activity_entry_counts SET row_count = 0', TG_TABLE_SCHEMA);\n    RETURN NULL;\nEND;\n",
+        "strict": false,
+        "support": null,
+        "volatility": "v"
+      }
+    },
+    {
+      "kind": "function",
       "name": "goby_bump_auth_epoch()",
       "value": {
         "arguments": "",
@@ -39471,6 +39723,34 @@
         "ready": true,
         "table": "activity_entries",
         "unique": false,
+        "valid": true
+      }
+    },
+    {
+      "kind": "index",
+      "name": "activity_entry_counts_pkey",
+      "value": {
+        "collations": [
+          null
+        ],
+        "columns": [
+          "shard"
+        ],
+        "exclusion": false,
+        "immediate": true,
+        "key_count": 1,
+        "live": true,
+        "method": "btree",
+        "nulls_not_distinct": false,
+        "operator_classes": [
+          "pg_catalog.int2_ops"
+        ],
+        "options": "0",
+        "predicate": null,
+        "primary": true,
+        "ready": true,
+        "table": "activity_entry_counts",
+        "unique": true,
         "valid": true
       }
     },
@@ -44354,6 +44634,43 @@
     },
     {
       "kind": "index",
+      "name": "play_sessions_active_state_idx",
+      "value": {
+        "collations": [
+          "\"default\"",
+          "\"default\"",
+          null,
+          "\"default\""
+        ],
+        "columns": [
+          "auth_session_id",
+          "application_client_id",
+          "updated_at",
+          "id"
+        ],
+        "exclusion": false,
+        "immediate": true,
+        "key_count": 4,
+        "live": true,
+        "method": "btree",
+        "nulls_not_distinct": false,
+        "operator_classes": [
+          "pg_catalog.text_ops",
+          "pg_catalog.text_ops",
+          "pg_catalog.timestamptz_ops",
+          "pg_catalog.text_ops"
+        ],
+        "options": "0 0 3 3",
+        "predicate": "state = ANY (ARRAY['Prepared'::text, 'Playing'::text, 'Paused'::text])",
+        "primary": false,
+        "ready": true,
+        "table": "play_sessions",
+        "unique": false,
+        "valid": true
+      }
+    },
+    {
+      "kind": "index",
       "name": "play_sessions_application_client_idx",
       "value": {
         "collations": [
@@ -45099,6 +45416,37 @@
         ],
         "options": "3 0",
         "predicate": "kind = 'application_key'::text AND revoked_at IS NULL",
+        "primary": false,
+        "ready": true,
+        "table": "sessions",
+        "unique": false,
+        "valid": true
+      }
+    },
+    {
+      "kind": "index",
+      "name": "sessions_created_id_idx",
+      "value": {
+        "collations": [
+          null,
+          "\"default\""
+        ],
+        "columns": [
+          "created_at",
+          "id"
+        ],
+        "exclusion": false,
+        "immediate": true,
+        "key_count": 2,
+        "live": true,
+        "method": "btree",
+        "nulls_not_distinct": false,
+        "operator_classes": [
+          "pg_catalog.timestamptz_ops",
+          "pg_catalog.text_ops"
+        ],
+        "options": "3 3",
+        "predicate": null,
         "primary": false,
         "ready": true,
         "table": "sessions",
@@ -46790,6 +47138,32 @@
     {
       "kind": "relation",
       "name": "activity_entries_severity_date_idx",
+      "value": {
+        "force_row_security": false,
+        "kind": "i",
+        "options": null,
+        "partition": false,
+        "persistence": "p",
+        "replica_identity": "n",
+        "row_security": false
+      }
+    },
+    {
+      "kind": "relation",
+      "name": "activity_entry_counts",
+      "value": {
+        "force_row_security": false,
+        "kind": "r",
+        "options": null,
+        "partition": false,
+        "persistence": "p",
+        "replica_identity": "d",
+        "row_security": false
+      }
+    },
+    {
+      "kind": "relation",
+      "name": "activity_entry_counts_pkey",
       "value": {
         "force_row_security": false,
         "kind": "i",
@@ -49935,6 +50309,19 @@
     },
     {
       "kind": "relation",
+      "name": "play_sessions_active_state_idx",
+      "value": {
+        "force_row_security": false,
+        "kind": "i",
+        "options": null,
+        "partition": false,
+        "persistence": "p",
+        "replica_identity": "n",
+        "row_security": false
+      }
+    },
+    {
+      "kind": "relation",
       "name": "play_sessions_application_client_idx",
       "value": {
         "force_row_security": false,
@@ -50417,6 +50804,19 @@
     {
       "kind": "relation",
       "name": "sessions_application_key_presence_idx",
+      "value": {
+        "force_row_security": false,
+        "kind": "i",
+        "options": null,
+        "partition": false,
+        "persistence": "p",
+        "replica_identity": "n",
+        "row_security": false
+      }
+    },
+    {
+      "kind": "relation",
+      "name": "sessions_created_id_idx",
       "value": {
         "force_row_security": false,
         "kind": "i",
@@ -51501,6 +51901,48 @@
         "owned_by": "theme_owner_ids.id",
         "start": 1,
         "type": "bigint"
+      }
+    },
+    {
+      "kind": "trigger",
+      "name": "activity_entries.activity_entries_count_delete",
+      "value": {
+        "arguments": "",
+        "columns": "",
+        "enabled": "O",
+        "function": "goby_activity_entry_counts_delete()",
+        "new_table": null,
+        "old_table": "old_rows",
+        "type": 8,
+        "when": null
+      }
+    },
+    {
+      "kind": "trigger",
+      "name": "activity_entries.activity_entries_count_insert",
+      "value": {
+        "arguments": "",
+        "columns": "",
+        "enabled": "O",
+        "function": "goby_activity_entry_counts_insert()",
+        "new_table": "new_rows",
+        "old_table": null,
+        "type": 4,
+        "when": null
+      }
+    },
+    {
+      "kind": "trigger",
+      "name": "activity_entries.activity_entries_count_truncate",
+      "value": {
+        "arguments": "",
+        "columns": "",
+        "enabled": "O",
+        "function": "goby_activity_entry_counts_truncate()",
+        "new_table": null,
+        "old_table": null,
+        "type": 32,
+        "when": null
       }
     },
     {

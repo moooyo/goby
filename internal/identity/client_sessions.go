@@ -132,6 +132,11 @@ func (s *Store) UpdateClientCapabilities(ctx context.Context, principal Principa
 	if err != nil {
 		return fmt.Errorf("encode client capabilities: %w", err)
 	}
+	if handled, err := s.tryUpdateEmbyCapabilitiesFastPath(ctx, principal, targetSessionID, encoded); err != nil {
+		return err
+	} else if handled {
+		return nil
+	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return fmt.Errorf("begin client capability update: %w", err)
@@ -289,31 +294,70 @@ func (s *Store) listClientSessionsForAudience(ctx context.Context, principal Pri
 			'SupportedCommands', client_capabilities->'SupportedCommands',
 			'SupportsMediaControl', client_capabilities->'SupportsMediaControl'))`
 	}
-	rows, err := tx.Query(ctx, `WITH clients AS (
-		SELECT a.id, a.id AS credential_id, u.id AS user_id, u.name AS user_name,
-			a.client_name, a.device_id, COALESCE(d.custom_name, a.device_name) AS device_name, a.client_version, a.created_at,
-			a.last_seen_at, a.expires_at, a.client_capabilities, a.kind, 0::bigint AS key_id,
-			NULL::timestamptz AS last_used_at
-		FROM sessions a JOIN users u ON u.id = a.user_id
-		LEFT JOIN devices d ON d.id = a.device_registry_id AND d.deleted_at IS NULL
-		WHERE a.kind = 'emby' AND a.revoked_at IS NULL AND a.expires_at > now()
-		AND NOT u.is_disabled AND ($1::boolean OR a.user_id = $2 OR $7::boolean)
-		UNION ALL
-		SELECT c.id, a.id, '', '', c.client_name, c.device_id, c.device_name,
-			c.client_version, c.created_at, c.last_seen_at, NULL::timestamptz,
-			c.client_capabilities, a.kind, k.id,
-			CASE WHEN k.last_used_at IS NOT NULL THEN c.last_seen_at END
-		FROM application_key_clients c JOIN sessions a ON a.id = c.credential_id
-		JOIN application_keys k ON k.credential_id = a.id
-		WHERE ($1::boolean OR $8::boolean) AND a.kind = 'application_key' AND a.user_id IS NULL
-		AND a.expires_at IS NULL AND a.revoked_at IS NULL
-	)
-	SELECT id, credential_id, user_id, user_name, client_name, device_id, device_name,
-		client_version, created_at, last_seen_at, expires_at, `+capabilityProjection+`, kind, key_id, last_used_at
-	FROM clients WHERE ($3 = '' OR id = $3) AND ($4 = '' OR device_id = $4)
-	AND ($5::bigint = 0 OR last_seen_at >= now() - ($5::bigint * interval '1 second'))
-	ORDER BY last_seen_at DESC, id LIMIT $6`, authority.administrator, principal.User.ID,
-		filter.SessionID, filter.DeviceID, activeSeconds, limit, authority.controlOtherUsers, authority.controlSharedDevices)
+	var rows pgx.Rows
+	unfilteredAdmin := filter.SessionID == "" && filter.DeviceID == "" && activeSeconds > 0 &&
+		(authority.administrator || (authority.controlOtherUsers && authority.controlSharedDevices))
+	if unfilteredAdmin {
+		fastSQL := `WITH clients AS (
+			(SELECT a.id, a.id AS credential_id, u.id AS user_id, u.name AS user_name,
+				a.client_name, a.device_id, COALESCE(d.custom_name, a.device_name) AS device_name, a.client_version, a.created_at,
+				a.last_seen_at, a.expires_at, a.client_capabilities, a.kind, 0::bigint AS key_id,
+				NULL::timestamptz AS last_used_at
+			FROM sessions a JOIN users u ON u.id = a.user_id
+			LEFT JOIN devices d ON d.id = a.device_registry_id AND d.deleted_at IS NULL
+			WHERE a.kind = 'emby' AND a.revoked_at IS NULL AND a.expires_at > now()
+				AND a.last_seen_at >= now() - ($1::bigint * interval '1 second')
+				AND NOT u.is_disabled
+			ORDER BY a.last_seen_at DESC, a.id LIMIT $2)
+			UNION ALL
+			(SELECT c.id, a.id, '', '', c.client_name, c.device_id, c.device_name,
+				c.client_version, c.created_at, c.last_seen_at, NULL::timestamptz,
+				c.client_capabilities, a.kind, k.id,
+				CASE WHEN k.last_used_at IS NOT NULL THEN c.last_seen_at END
+			FROM application_key_clients c JOIN sessions a ON a.id = c.credential_id
+			JOIN application_keys k ON k.credential_id = a.id
+			WHERE a.kind = 'application_key' AND a.user_id IS NULL
+				AND a.expires_at IS NULL AND a.revoked_at IS NULL
+				AND c.last_seen_at >= now() - ($1::bigint * interval '1 second')
+			ORDER BY c.last_seen_at DESC, c.id LIMIT $2)
+		)
+		SELECT id, credential_id, user_id, user_name, client_name, device_id, device_name,
+			client_version, created_at, last_seen_at, expires_at, ` + capabilityProjection + `, kind, key_id, last_used_at
+		FROM clients
+		ORDER BY last_seen_at DESC, id LIMIT $2`
+		if useIdentityCachedStatement(s.pool) {
+			rows, err = tx.Query(ctx, fastSQL, pgx.QueryExecModeCacheStatement, activeSeconds, limit)
+		} else {
+			rows, err = tx.Query(ctx, fastSQL, activeSeconds, limit)
+		}
+	} else {
+		statement := `WITH clients AS (
+			SELECT a.id, a.id AS credential_id, u.id AS user_id, u.name AS user_name,
+				a.client_name, a.device_id, COALESCE(d.custom_name, a.device_name) AS device_name, a.client_version, a.created_at,
+				a.last_seen_at, a.expires_at, a.client_capabilities, a.kind, 0::bigint AS key_id,
+				NULL::timestamptz AS last_used_at
+			FROM sessions a JOIN users u ON u.id = a.user_id
+			LEFT JOIN devices d ON d.id = a.device_registry_id AND d.deleted_at IS NULL
+			WHERE a.kind = 'emby' AND a.revoked_at IS NULL AND a.expires_at > now()
+			AND NOT u.is_disabled AND ($1::boolean OR a.user_id = $2 OR $7::boolean)
+			UNION ALL
+			SELECT c.id, a.id, '', '', c.client_name, c.device_id, c.device_name,
+				c.client_version, c.created_at, c.last_seen_at, NULL::timestamptz,
+				c.client_capabilities, a.kind, k.id,
+				CASE WHEN k.last_used_at IS NOT NULL THEN c.last_seen_at END
+			FROM application_key_clients c JOIN sessions a ON a.id = c.credential_id
+			JOIN application_keys k ON k.credential_id = a.id
+			WHERE ($1::boolean OR $8::boolean) AND a.kind = 'application_key' AND a.user_id IS NULL
+			AND a.expires_at IS NULL AND a.revoked_at IS NULL
+		)
+		SELECT id, credential_id, user_id, user_name, client_name, device_id, device_name,
+			client_version, created_at, last_seen_at, expires_at, ` + capabilityProjection + `, kind, key_id, last_used_at
+		FROM clients WHERE ($3 = '' OR id = $3) AND ($4 = '' OR device_id = $4)
+		AND ($5::bigint = 0 OR last_seen_at >= now() - ($5::bigint * interval '1 second'))
+		ORDER BY last_seen_at DESC, id LIMIT $6`
+		rows, err = tx.Query(ctx, statement, authority.administrator, principal.User.ID,
+			filter.SessionID, filter.DeviceID, activeSeconds, limit, authority.controlOtherUsers, authority.controlSharedDevices)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("list client sessions: %w", err)
 	}
@@ -334,11 +378,7 @@ func (s *Store) listClientSessionsForAudience(ctx context.Context, principal Pri
 		}
 		// Read-time validation also prevents unsafe fields from a manual database
 		// change from reaching the session projection. JSONB adds whitespace.
-		var compact bytes.Buffer
-		if err := json.Compact(&compact, encoded); err != nil {
-			return nil, fmt.Errorf("read stored client capabilities: %w", err)
-		}
-		session.Capabilities, err = ParseClientCapabilities(compact.Bytes())
+		session.Capabilities, err = parseStoredClientCapabilitiesCached(encoded)
 		if err != nil {
 			return nil, fmt.Errorf("read stored client capabilities: %w", err)
 		}

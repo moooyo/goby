@@ -121,6 +121,69 @@ func (s *Store) ReadSubtitleFor(ctx context.Context, subject Subject, itemID, me
 	})
 }
 
+// ReadExternalSubtitleIfPresentFor serves standalone active sidecar subtitles
+// for standard unrestricted users in one atomic single-statement snapshot before
+// admission and one after admission, avoiding a redundant media revalidation
+// open and BEGIN/COMMIT overhead. Any embedded stream, owned/detached subtitle,
+// restricted policy, non-ordinary item, or missing sidecar returns handled=false
+// so the caller runs its standard RevalidateMediaSourceFor + ReadSubtitleFor flow.
+func (s *Store) ReadExternalSubtitleIfPresentFor(ctx context.Context, subject Subject, itemID, mediaSourceID string, index int) (SubtitleContent, bool, error) {
+	if strings.TrimSpace(itemID) == "" || strings.ContainsRune(itemID, '\x00') ||
+		strings.ContainsRune(mediaSourceID, '\x00') || index < 0 || index > maxSubtitleStreamIndex {
+		return SubtitleContent{}, true, ErrInvalidInput
+	}
+	if s == nil || s.pool == nil {
+		return SubtitleContent{}, true, ErrUnavailable
+	}
+	primary, _, handled, err := s.readSidecarSubtitleSingleQueryFor(ctx, subject, itemID, mediaSourceID, index)
+	if !handled {
+		return SubtitleContent{}, false, nil
+	}
+	if err != nil {
+		return SubtitleContent{}, true, err
+	}
+	content, err := runSubtitleWorker(ctx, subtitleSourceWorkers, func() (SubtitleContent, error) {
+		operation, hint, err := s.prepareSidecarRootIO(ctx, primary.root)
+		if err != nil {
+			return SubtitleContent{}, err
+		}
+		var out SubtitleContent
+		err = operation.Run(ctx, primary.root.id, primaryio.Foreground, func(work context.Context) error {
+			if err := s.checkSidecarRootHint(work, hint); err != nil {
+				return err
+			}
+			// Admission can wait for another root consumer. Repeat both policy
+			// and source selection before the first filesystem operation.
+			current, track, ok, err := s.readSidecarSubtitleSingleQueryFor(work, subject, itemID, mediaSourceID, index)
+			if !ok {
+				current, track, err = s.readSubtitleSnapshotFor(work, subject, itemID, mediaSourceID, index)
+			}
+			if err != nil {
+				return err
+			}
+			if current.root != primary.root {
+				return fmt.Errorf("%w: %w: subtitle root changed while queued", ErrUnavailable, ErrSourceChanged)
+			}
+			if s.metadataStore != nil && track.Owned {
+				out = SubtitleContent{Data: track.ownedData, Info: track.Subtitle, ModifiedAt: track.ModifiedAt}
+				return nil
+			}
+			if track.Detached {
+				out, err = s.readDetachedSubtitleContent(work, subject, itemID, mediaSourceID, index, track)
+				return err
+			}
+			out, err = s.readSubtitleContent(work, current, track)
+			return err
+		})
+		err = errors.Join(err, operation.Close())
+		if err != nil {
+			return SubtitleContent{}, err
+		}
+		return out, nil
+	})
+	return content, true, err
+}
+
 func (s *Store) readSubtitleContent(ctx context.Context, primary indexedMediaSource, source storedSubtitle) (SubtitleContent, error) {
 	var data []byte
 	err := s.withSubtitlePrimarySource(ctx, primary, func() error {
@@ -195,6 +258,178 @@ LEFT JOIN items i ON i.id = $2
 LEFT JOIN library_roots r ON r.id = i.root_id AND r.library_id = i.library_id
 LEFT JOIN item_subtitles s ON s.item_id = i.id AND s.root_id = r.id AND s.stream_index = $3 AND s.active
 WHERE u.id = $1`
+
+// readSidecarSubtitleSingleQueryFor executes readSubtitleSnapshotSingleSQL as a
+// single atomic statement directly on the pool (no BEGIN/COMMIT round-trips) for
+// active non-detached sidecar subtitles of standard unrestricted users. Embedded
+// streams, owned/detached subtitles, restricted policies, non-ordinary items, or
+// missing tracks return handled=false so callers run their standard path.
+func (s *Store) readSidecarSubtitleSingleQueryFor(ctx context.Context, subject Subject, itemID, sourceID string, index int) (indexedMediaSource, storedSubtitle, bool, error) {
+	if s == nil || s.pool == nil || subject.UserID == "" || subject.ApplicationCredentialID != "" || taskSourceGrant(ctx) != nil {
+		return indexedMediaSource{}, storedSubtitle{}, false, nil
+	}
+	var (
+		administrator, disabled bool
+		policyRaw               []byte
+		foundItemID             *string
+		itemLibraryID           *string
+		itemType                *string
+		itemPath                *string
+		mediaRaw                []byte
+		relPath                 *string
+		fileIdentity            *string
+		fileSize                *int64
+		modified                *time.Time
+		nonOrdinary             bool
+		rootID, rootLibID       *string
+		rootPath, rootAllowed   *string
+		rootRelPath             *string
+		pubRev                  string
+		publishing              bool
+		subIdx                  *int
+		subCodec, subLang       *string
+		subTitle, subMIME       *string
+		subTag                  *string
+		subDef, subForc, subHI  *bool
+		subSize                 *int64
+		subMod                  *time.Time
+		subRelPath, subIdent    *string
+		subChangeNs             *int64
+		subRootID               *string
+		subDetached             *bool
+	)
+	var row pgx.Row
+	if usePoolCachedStatement(s.pool) {
+		row = s.pool.QueryRow(ctx, readSubtitleSnapshotSingleSQL, pgx.QueryExecModeCacheStatement, subject.UserID, itemID, index)
+	} else {
+		row = s.pool.QueryRow(ctx, readSubtitleSnapshotSingleSQL, subject.UserID, itemID, index)
+	}
+	err := row.Scan(
+		&administrator, &disabled, &policyRaw,
+		&foundItemID, &itemLibraryID, &itemType, &itemPath, &mediaRaw,
+		&relPath, &fileIdentity, &fileSize, &modified, &nonOrdinary,
+		&rootID, &rootLibID, &rootPath, &rootAllowed, &rootRelPath,
+		&pubRev, &publishing,
+		&subIdx, &subCodec, &subLang, &subTitle, &subMIME,
+		&subTag, &subDef, &subForc, &subHI,
+		&subSize, &subMod, &subRelPath, &subIdent, &subChangeNs, &subRootID, &subDetached,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return indexedMediaSource{}, storedSubtitle{}, true, ErrForbidden
+	}
+	if err != nil {
+		return indexedMediaSource{}, storedSubtitle{}, false, nil
+	}
+	if disabled {
+		return indexedMediaSource{}, storedSubtitle{}, true, ErrForbidden
+	}
+	access, err := parseLibraryPolicy(policyRaw)
+	if err != nil {
+		return indexedMediaSource{}, storedSubtitle{}, false, nil
+	}
+	access.userID, access.administrator = subject.UserID, administrator
+	if administrator {
+		access.all = true
+	}
+	if !access.canPlay {
+		return indexedMediaSource{}, storedSubtitle{}, true, ErrForbidden
+	}
+	p := access.policy
+	if len(p.ExcludedSubFolders) != 0 || p.MaxParentalRating != nil || len(p.BlockUnratedItems) != 0 ||
+		len(p.BlockedTags) != 0 || len(p.IncludeTags) != 0 {
+		return indexedMediaSource{}, storedSubtitle{}, false, nil
+	}
+	if foundItemID == nil || rootID == nil {
+		return indexedMediaSource{}, storedSubtitle{}, true, ErrNotFound
+	}
+	if nonOrdinary {
+		return indexedMediaSource{}, storedSubtitle{}, false, nil
+	}
+	if !access.all && !slices.Contains(access.folders, *itemLibraryID) {
+		return indexedMediaSource{}, storedSubtitle{}, true, ErrNotFound
+	}
+	var decoded *media.Info
+	if len(mediaRaw) != 0 && string(mediaRaw) != "null" {
+		decoded, err = decodeMediaInfoCached(mediaRaw)
+		if err != nil {
+			return indexedMediaSource{}, storedSubtitle{}, false, nil
+		}
+	}
+	if decoded == nil || len(decoded.Streams) == 0 || sourceID != media.SourceID(*foundItemID) {
+		return indexedMediaSource{}, storedSubtitle{}, true, ErrNotFound
+	}
+	for _, stream := range decoded.Streams {
+		if stream.Index == index && !stream.IsExternal {
+			return indexedMediaSource{}, storedSubtitle{}, false, nil
+		}
+	}
+	if subIdx == nil || (subDetached != nil && *subDetached) {
+		return indexedMediaSource{}, storedSubtitle{}, false, nil
+	}
+	track := storedSubtitle{
+		Subtitle: Subtitle{
+			Index:             *subIdx,
+			Codec:             *subCodec,
+			Language:          *subLang,
+			Title:             *subTitle,
+			MIMEType:          *subMIME,
+			Tag:               *subTag,
+			IsDefault:         *subDef,
+			IsForced:          *subForc,
+			IsHearingImpaired: *subHI,
+			Size:              *subSize,
+			ModifiedAt:        subMod.UTC(),
+			Filename:          filepath.Base(filepath.FromSlash(*subRelPath)),
+			Detached:          *subDetached,
+		},
+		relativePath: *subRelPath,
+		identity:     *subIdent,
+		changeTimeNs: *subChangeNs,
+		rootID:       *subRootID,
+	}
+	if track.Index <= highestEmbeddedStreamIndex(decoded) {
+		return indexedMediaSource{}, storedSubtitle{}, true, ErrNotFound
+	}
+	if decoded.ProbeVersion < media.CurrentProbeVersion || decoded.FileChangeTimeNs <= 0 ||
+		modified == nil || modified.IsZero() || fileIdentity == nil || *fileIdentity == "" || fileSize == nil || *fileSize <= 0 {
+		return indexedMediaSource{}, storedSubtitle{}, true, fmt.Errorf("%w: primary media snapshot is outdated; rescan required", ErrUnavailable)
+	}
+	snapshot := indexedMediaSource{
+		mediaFile: MediaFile{
+			Item: Item{
+				ID:        *foundItemID,
+				LibraryID: *itemLibraryID,
+				Type:      *itemType,
+				Path:      *itemPath,
+				Media:     decoded,
+				CanPlay:   true,
+			},
+			SourceID:   sourceID,
+			Size:       *fileSize,
+			ModifiedAt: modified.UTC(),
+		},
+		relativePath:        *relPath,
+		identity:            *fileIdentity,
+		publicationRevision: pubRev,
+		root: libraryRoot{
+			id:           *rootID,
+			libraryID:    *rootLibID,
+			path:         *rootPath,
+			allowedPath:  *rootAllowed,
+			relativePath: *rootRelPath,
+		},
+	}
+	if err := validateMediaSource(snapshot); err != nil {
+		return indexedMediaSource{}, storedSubtitle{}, true, err
+	}
+	if err := validateSubtitleSnapshot(snapshot, track); err != nil {
+		return indexedMediaSource{}, storedSubtitle{}, true, err
+	}
+	if publishing {
+		return indexedMediaSource{}, storedSubtitle{}, true, fmt.Errorf("%w: this media source is being published", ErrBusy)
+	}
+	return snapshot, track, true, nil
+}
 
 // readSubtitleSnapshotFastFor collapses user authorization, item/root lookup,
 // active sidecar subtitle lookup, and media publication barrier capture into a

@@ -61,7 +61,7 @@ func (s *Store) ListUserActivity(ctx context.Context, actor Principal, ids []str
 	if err := CheckAdministrator(ctx, tx, actor, AdministratorNative, true); err != nil {
 		return UserActivityPage{}, err
 	}
-	rows, err := tx.Query(ctx, `WITH observation AS MATERIALIZED (
+	const userActivityBatchSQL = `WITH observation AS MATERIALIZED (
 		SELECT clock_timestamp() AS observed_at
 	), playback AS (
 		SELECT state.user_id, max(state.last_played_at) AS last_played_at,
@@ -74,8 +74,14 @@ func (s *Store) ListUserActivity(ctx context.Context, actor Principal, ids []str
 		activity.last_activity_at, playback.last_played_at,
 		COALESCE(playback.played_item_count,0)
 	FROM observation LEFT JOIN users u ON u.id=ANY($1::text[])
-	LEFT JOIN user_activity activity ON activity.user_id=u.id
-	LEFT JOIN playback ON playback.user_id=u.id ORDER BY u.id`, ids)
+	LEFT JOIN user_activity activity ON activity.user_id=u.id AND activity.user_id=ANY($1::text[])
+	LEFT JOIN playback ON playback.user_id=u.id ORDER BY u.id`
+	var rows pgx.Rows
+	if useIdentityCachedStatement(s.pool) {
+		rows, err = tx.Query(ctx, userActivityBatchSQL, pgx.QueryExecModeCacheStatement, ids)
+	} else {
+		rows, err = tx.Query(ctx, userActivityBatchSQL, ids)
+	}
 	if err != nil {
 		return UserActivityPage{}, fmt.Errorf("query user activity: %w", err)
 	}

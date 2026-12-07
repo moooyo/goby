@@ -1,9 +1,13 @@
 package identity
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -327,4 +331,170 @@ func (s *Store) TouchClientSessionsBatch(ctx context.Context, items []ClientSess
 		_ = s.TouchClientSessionFromAddress(ctx, item.Principal, item.PeerIP)
 	}
 	return firstErr
+}
+
+// buildUpdateEmbyCapabilitiesFastPathSQL collapses standard Emby capability
+// updates into one atomic CTE preserving the canonical lock order
+// (users FOR SHARE -> sessions FOR UPDATE -> devices UPDATE -> user_activity UPSERT)
+// while skipping redundant writes when capabilities and presence are unchanged.
+func buildUpdateEmbyCapabilitiesFastPathSQL(localPeer bool) string {
+	localAuthClause := "AND NOT s.local_auth"
+	if localPeer {
+		localAuthClause = ""
+	}
+	return `WITH lock_user AS MATERIALIZED (
+	SELECT u.id
+	FROM users u
+	WHERE u.id = $1
+		AND NOT u.is_disabled
+		AND u.policy = $4::jsonb
+	FOR SHARE
+), lock_sess AS MATERIALIZED (
+	SELECT s.id, s.user_id, s.device_registry_id, s.device_name, s.client_name, s.client_version, s.last_seen_at
+	FROM lock_user lu
+	JOIN sessions s ON s.id = $2 AND s.user_id = lu.id
+	WHERE s.kind = 'emby'
+		AND s.device_id = $5
+		AND s.revoked_at IS NULL
+		AND s.expires_at > clock_timestamp() + interval '60 seconds'
+		` + localAuthClause + `
+	FOR UPDATE OF s
+), upd_sess AS MATERIALIZED (
+	UPDATE sessions s
+	SET client_capabilities = $6::jsonb,
+		last_seen_at = CASE WHEN s.last_seen_at <= clock_timestamp() - ($3::bigint * interval '1 second')
+			THEN GREATEST(s.last_seen_at, clock_timestamp()) ELSE s.last_seen_at END
+	FROM lock_sess ls
+	WHERE s.id = ls.id
+		AND (s.client_capabilities IS DISTINCT FROM $6::jsonb
+			OR s.last_seen_at <= clock_timestamp() - ($3::bigint * interval '1 second'))
+	RETURNING s.id, s.user_id, s.last_seen_at
+), upd_dev AS MATERIALIZED (
+	UPDATE devices d
+	SET reported_name = ls.device_name,
+		app_name = ls.client_name,
+		app_version = ls.client_version,
+		last_user_id = ls.user_id,
+		last_seen_at = GREATEST(d.last_seen_at, clock_timestamp())
+	FROM lock_sess ls
+	WHERE ls.device_registry_id = d.id
+		AND d.id > 1
+		AND d.deleted_at IS NULL
+		AND (d.reported_name IS DISTINCT FROM ls.device_name
+			OR d.app_name IS DISTINCT FROM ls.client_name
+			OR d.app_version IS DISTINCT FROM ls.client_version
+			OR d.last_user_id IS DISTINCT FROM ls.user_id
+			OR d.last_seen_at <= clock_timestamp() - ($3::bigint * interval '1 second'))
+	RETURNING d.id
+), upd_act AS MATERIALIZED (
+	INSERT INTO user_activity(user_id, last_activity_at)
+	SELECT ls.user_id, COALESCE(us.last_seen_at, ls.last_seen_at)
+	FROM lock_sess ls
+	LEFT JOIN upd_sess us ON true
+	ON CONFLICT(user_id) DO UPDATE SET
+		last_activity_at = GREATEST(user_activity.last_activity_at, EXCLUDED.last_activity_at)
+	WHERE user_activity.last_activity_at IS NULL
+		OR user_activity.last_activity_at < EXCLUDED.last_activity_at
+	RETURNING user_id
+)
+SELECT ls.id,
+	(SELECT count(*) FROM upd_sess),
+	(SELECT count(*) FROM upd_dev),
+	(SELECT count(*) FROM upd_act)
+FROM lock_sess ls`
+}
+
+var (
+	updateEmbyCapsLocalSQL  = buildUpdateEmbyCapabilitiesFastPathSQL(true)
+	updateEmbyCapsRemoteSQL = buildUpdateEmbyCapabilitiesFastPathSQL(false)
+)
+
+func (s *Store) tryUpdateEmbyCapabilitiesFastPath(ctx context.Context, principal Principal, targetSessionID string, encoded []byte) (bool, error) {
+	if s == nil || s.pool == nil || principal.IsApplicationKey() || principal.Kind != "emby" ||
+		principal.ApplicationKeyID != 0 || principal.ClientSessionID != "" ||
+		principal.SessionID == "" || principal.User.ID == "" || principal.Client.DeviceID == "" ||
+		len(principal.User.Policy) == 0 {
+		return false, nil
+	}
+	if targetSessionID != "" && targetSessionID != principal.SessionID {
+		return false, nil
+	}
+	localPeer := IsLocalPeer(principal.PeerIP)
+	policy, lockedOut, err := parseRuntimePolicyCached(principal.User.Policy)
+	if err != nil || lockedOut || len(policy.AccessSchedules) != 0 ||
+		!policy.AllowsDevice(principal.Client.DeviceID) || (!policy.EnableRemoteAccess && !localPeer) {
+		return false, nil
+	}
+	statement := updateEmbyCapsRemoteSQL
+	if localPeer {
+		statement = updateEmbyCapsLocalSQL
+	}
+	intervalSec := int64(ClientSessionTouchInterval / time.Second)
+	args := make([]any, 0, 7)
+	if useIdentityCachedStatement(s.pool) {
+		args = append(args, pgx.QueryExecModeCacheStatement)
+	}
+	args = append(args, principal.User.ID, principal.SessionID, intervalSec, []byte(principal.User.Policy), principal.Client.DeviceID, encoded)
+	var id string
+	var sessCount, devCount, actCount int64
+	err = s.pool.QueryRow(ctx, statement, args...).Scan(&id, &sessCount, &devCount, &actCount)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("update client capabilities: %w", err)
+	}
+	return true, nil
+}
+
+const (
+	storedClientCapsCacheMaxEntries = 1024
+	storedClientCapsCacheMaxBytes   = 8192
+)
+
+var (
+	storedClientCapsCacheMu sync.RWMutex
+	storedClientCapsCache   = make(map[string]ClientCapabilities)
+)
+
+func cloneClientCapabilities(src ClientCapabilities) ClientCapabilities {
+	return ClientCapabilities{
+		PlayableMediaTypes:   slices.Clone(src.PlayableMediaTypes),
+		SupportedCommands:    slices.Clone(src.SupportedCommands),
+		SupportsMediaControl: src.SupportsMediaControl,
+		SupportsSync:         src.SupportsSync,
+		DeviceProfile:        slices.Clone(src.DeviceProfile),
+		IconURL:              src.IconURL,
+		AppID:                src.AppID,
+	}
+}
+
+func parseStoredClientCapabilitiesCached(encoded []byte) (ClientCapabilities, error) {
+	if len(encoded) > 0 && len(encoded) <= storedClientCapsCacheMaxBytes {
+		storedClientCapsCacheMu.RLock()
+		cached, hit := storedClientCapsCache[string(encoded)]
+		storedClientCapsCacheMu.RUnlock()
+		if hit {
+			return cloneClientCapabilities(cached), nil
+		}
+	}
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, encoded); err != nil {
+		return ClientCapabilities{}, err
+	}
+	parsed, err := ParseClientCapabilities(compact.Bytes())
+	if err != nil {
+		return ClientCapabilities{}, err
+	}
+	if len(encoded) > 0 && len(encoded) <= storedClientCapsCacheMaxBytes {
+		stored := cloneClientCapabilities(parsed)
+		key := string(encoded)
+		storedClientCapsCacheMu.Lock()
+		if len(storedClientCapsCache) >= storedClientCapsCacheMaxEntries {
+			clear(storedClientCapsCache)
+		}
+		storedClientCapsCache[key] = stored
+		storedClientCapsCacheMu.Unlock()
+	}
+	return parsed, nil
 }

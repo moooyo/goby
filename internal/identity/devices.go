@@ -276,7 +276,7 @@ const deviceColumns = `d.id, d.revision, d.reported_device_id, d.reported_name, 
 	d.created_at, d.last_seen_at, d.ip_address`
 
 func readManagedDevice(ctx context.Context, tx pgx.Tx, id int64) (ManagedDevice, error) {
-	page, err := readDeviceEligibility(ctx, tx, ManagedDeviceFilter{Limit: 1}, id)
+	page, err := readDeviceEligibility(ctx, tx, ManagedDeviceFilter{Limit: 1}, id, false)
 	if err != nil {
 		return ManagedDevice{}, err
 	}
@@ -300,7 +300,7 @@ func (s *Store) listManagedDevices(ctx context.Context, actor Principal, filter 
 		return ManagedDevicesPage{}, err
 	}
 	defer rollback(tx)
-	result, err := readDeviceEligibility(ctx, tx, filter, 0)
+	result, err := readDeviceEligibility(ctx, tx, filter, 0, useIdentityCachedStatement(s.pool))
 	if err != nil {
 		return ManagedDevicesPage{}, err
 	}
@@ -322,7 +322,7 @@ func (s *Store) ListEmbyDevices(ctx context.Context, actor Principal) ([]Managed
 		return nil, err
 	}
 	defer rollback(tx)
-	result, err := readDeviceEligibility(ctx, tx, ManagedDeviceFilter{Limit: maxDeviceEligibilityDevices + 1}, 0)
+	result, err := readDeviceEligibility(ctx, tx, ManagedDeviceFilter{Limit: maxDeviceEligibilityDevices + 1}, 0, useIdentityCachedStatement(s.pool))
 	if err != nil {
 		return nil, err
 	}

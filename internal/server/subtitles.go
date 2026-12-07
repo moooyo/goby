@@ -106,6 +106,20 @@ func (s *Server) readSubtitleContentWithParsedFor(ctx context.Context, principal
 		defer timing.source.endIfOpen()
 	}
 	subject := librarySubject(principal, principal.User.ID)
+	if session == nil {
+		content, handled, err := s.library.ReadExternalSubtitleIfPresentFor(ctx, subject, itemID, sourceID, index)
+		if handled {
+			if err != nil {
+				s.logPlaybackFailure(ctx, "subtitle_input", err)
+				return library.SubtitleContent{}, nil, "", err
+			}
+			verifiedDigest := ""
+			if content.Info.Owned {
+				verifiedDigest = content.Info.Tag
+			}
+			return content, nil, verifiedDigest, nil
+		}
+	}
 	file, source, err := s.library.RevalidateMediaSourceFor(ctx, subject, itemID, sourceID, false)
 	if err != nil {
 		s.logPlaybackFailure(ctx, "subtitle_input", err)

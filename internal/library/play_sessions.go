@@ -774,10 +774,20 @@ func (s *Store) listPlaybackSessions(ctx context.Context, subject Subject, admin
 		columns[index] = "play." + strings.TrimSpace(column)
 	}
 	filter := ""
-	arguments := []any{administrator, subject.UserID, access.all, access.folders}
-	if authSessionIDs != nil {
-		filter = " AND COALESCE(play.application_client_id, play.auth_session_id) = ANY($5::text[])"
-		arguments = append(arguments, authSessionIDs)
+	var arguments []any
+	scopeClause := ""
+	if administrator && access.all {
+		if authSessionIDs != nil {
+			filter = " AND ((play.application_client_id IS NULL AND play.auth_session_id = ANY($1::text[])) OR play.application_client_id = ANY($1::text[]))"
+			arguments = []any{authSessionIDs}
+		}
+	} else {
+		scopeClause = " AND ($1::boolean OR play.user_id = $2) AND ($3::boolean OR i.library_id = ANY($4::text[]))"
+		arguments = []any{administrator, subject.UserID, access.all, access.folders}
+		if authSessionIDs != nil {
+			filter = " AND ((play.application_client_id IS NULL AND play.auth_session_id = ANY($5::text[])) OR play.application_client_id = ANY($5::text[]))"
+			arguments = append(arguments, authSessionIDs)
+		}
 	}
 	selection := "SELECT "
 	states := "('Prepared','Playing','Paused')"
@@ -808,15 +818,14 @@ func (s *Store) listPlaybackSessions(ctx context.Context, subject Subject, admin
 					WHEN jsonb_typeof(account.policy -> 'EnabledFolders') = 'array' THEN account.policy -> 'EnabledFolders'
 					ELSE '[]'::jsonb END) AS folder(value) WHERE jsonb_typeof(folder.value) <> 'string')
 				AND (account.policy -> 'EnabledFolders') ? i.library_id
-			))))
-		AND ($1::boolean OR play.user_id = $2) AND ($3::boolean OR i.library_id = ANY($4::text[])) AND ` + access.directSQL("i") + filter
+			))))` + scopeClause + ` AND ` + access.directSQL("i") + filter
 	if nowPlayingOnly {
 		statement += " ORDER BY play.auth_session_id, play.application_client_id, play.updated_at DESC, play.id DESC"
 		statement = "SELECT * FROM (" + statement + ") AS current_playback ORDER BY updated_at DESC, id DESC LIMIT 256"
 	} else {
 		statement += " ORDER BY play.updated_at DESC, play.id LIMIT 256"
 	}
-	rows, err := tx.Query(ctx, statement, arguments...)
+	rows, err := txQueryCached(ctx, tx, usePoolCachedStatement(s.pool), statement, arguments...)
 	if err != nil {
 		return nil, fmt.Errorf("list active playback sessions: %w", err)
 	}

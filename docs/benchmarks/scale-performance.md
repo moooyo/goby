@@ -255,16 +255,44 @@ Equal random mix across `GET /emby/Items/{Id}/Images/Primary?tag=...`, `Primary?
 
 Equal random mix across `GET /emby/Videos/{Id}/mediasource_{Id}/Subtitles/{Index}/0/Stream.srt` and `Stream.vtt`.
 
-| Metric | Baseline (`af1e3809`) | Optimized (`perf/images-subtitles-fastpath`) | Delta |
-| --- | ---: | ---: | ---: |
-| Throughput (`0` errors) | `455.4 rps` (`5,469` req) | **`1,107.9 rps`** (`13,298` req) | **+143.3% (2.43×)** |
-| Total CPU (Goby + PG) | `3.6739 cores` | **`2.9759 cores`** | **-19.0%** |
-| PostgreSQL CPU | `2.8302 cores` | **`1.7812 cores`** | **-37.1%** |
-| **PG CPU per request** | `6.214 ms/req` | **`1.608 ms/req`** | **-74.1% (3.86×)** |
-| `SubSRT` p50 / p95 / p99 | `8.8` / `10.2` / `11.0 ms` | **`3.6`** / **`4.4`** / **`4.8 ms`** | **-59.1% / -56.9%** |
-| `SubVTT` p50 / p95 / p99 | `8.8` / `10.3` / `11.3 ms` | **`3.6`** / **`4.4`** / **`4.9 ms`** | **-59.1% / -57.3%** |
+| Metric | Baseline (`af1e3809`) | Pass 1 (`ccf43129`) | Pass 2 (`perf/subtitles-auth-sessions`) | Pass 2 vs Baseline |
+| --- | ---: | ---: | ---: | ---: |
+| Throughput (`0` errors) | `455.4 rps` (`5,469` req) | `1,107.9 rps` (`13,298` req) | **`1,462.7 rps`** (`17,558` req) | **+221.2% (3.21×)** |
+| Total CPU (Goby + PG) | `3.6739 cores` | `2.9759 cores` | **`2.1900 cores`** | **-40.4%** |
+| PostgreSQL CPU | `2.8302 cores` | `1.7812 cores` | **`1.0841 cores`** | **-61.7%** |
+| **PG CPU per request** | `6.214 ms/req` | `1.608 ms/req` | **`0.741 ms/req`** | **-88.1% (8.39×)** |
+| `readSubtitleSnapshotSingleSQL` mean | — | `0.199 ms` | **`0.047 ms`** | **-76.4% vs Pass 1** |
+| `SubVTT` p50 / p95 / p99 | `8.8` / `10.3` / `11.3 ms` | `3.6` / `4.4` / `4.9 ms` | **`2.36`** / **`5.98`** / **`7.34 ms`** | **-73.2% p50** |
 
 ### Key Artwork & Subtitle Optimizations
 
 - **Factored linearizable `(auth_epoch, catalog_epoch)` artwork inspection cache** (`internal/library/provider_images.go`, `internal/library/library.go`): split session auth (`sessions[tokenDigest, localPeer]` validated by `auth_epoch`) and item image descriptors (`descriptors[itemID, imageType, index]` validated by `catalog_epoch`) into `O(users + items)` maps populated only when `xmin == xmax` and pre/post epochs match, replacing multi-table joins and Go JSON policy parsing with a `0.006 ms` 2-sequence read on `99.58%` of requests.
-- **Single-query repeatable-read subtitle snapshot** (`internal/library/subtitles_source.go`): collapse user policy read, item/root lookup (dropping unused `item_entities`/TV/album projection subqueries), active `item_subtitles` lookup, and media publication barrier capture into one statement-cached query per `REPEATABLE READ` transaction (`6.214` → `1.608 ms/req` PG CPU, `455.4` → `1,107.9 rps`).
+- **Standalone sidecar fast path eliminating redundant `RevalidateMediaSourceFor` & `BEGIN/COMMIT`** (`internal/server/subtitles.go`, `internal/library/subtitles_source.go`): for standalone (`session == nil`) requests, `ReadExternalSubtitleIfPresentFor` executes `readSubtitleSnapshotSingleSQL` directly on the pool with `QueryExecModeCacheStatement` (single atomic statement, zero `BEGIN`/`COMMIT` round-trips) before and after sidecar admission, skipping the redundant `RevalidateMediaSourceFor` (3 SQL queries + extra MKV open/fstat/close) while falling back seamlessly to `RevalidateMediaSourceFor` + `ReadSubtitleFor` for embedded streams, owned/detached tracks, restricted policies, and non-ordinary items (`6.214` → `1.608` → `0.741 ms/req` PG CPU, `455.4` → `1,462.7 rps`).
+
+---
+
+## 6. High-Concurrency Auth, Sessions, Devices & Admin Management (`2026-12-08`)
+
+Measured on `2,000` users, `300` registered devices, `250` active Emby sessions, `50` active `play_sessions`, `2,000` `user_activity` rows, `20,000` `activity_entries`, and `1,000` items under `100` concurrent workers × `15s` (`0` errors) across an equal random mix of `GET /emby/Sessions`, `GET /emby/Devices`, `GET /emby/Users/{Id}`, `POST /emby/Sessions/Capabilities/Full`, `GET /admin/v1/sessions`, `GET /admin/v1/devices`, `GET /admin/v1/playback/sessions`, `GET /admin/v1/users/activity?UserIds=...` (50 users), and `GET /admin/v1/activity?Limit=50`.
+
+| Metric | Baseline (`ccf43129`) | Optimized (`perf/subtitles-auth-sessions`) | Delta |
+| --- | ---: | ---: | ---: |
+| Throughput (`0` errors) | `886.0 rps` (`13,374` req) | **`1,265.4 rps`** (`19,076` req) | **+42.8% (1.43×)** |
+| Total CPU (Goby + PG) | `7.9705 cores` | **`7.3838 cores`** | -7.4% |
+| PostgreSQL CPU | `5.1160 cores` | **`4.1870 cores`** | **-18.2%** |
+| **PG CPU per request** | `5.77 ms/req` | **`3.37 ms/req`** | **-41.6% (1.71×)** |
+| `AdminActivity` p50 (SQL mean) | `83.1 ms` (`14.76 ms`) | **`52.1 ms`** (**`1.40 ms`**) | **-37.3% (-90.5% SQL)** |
+| `CapFull` p50 (SQL mean) | `68.7 ms` (`1.82 ms`) | **`44.3 ms`** (**`0.20 ms`**) | **-35.5% (-89.0% SQL)** |
+| `EmbyDevices` / `AdminDevices` p50 (SQL mean) | `73.6` / `68.2 ms` (`2.52 ms`) | **`55.9`** / **`51.6 ms`** (**`2.15 ms`**) | **-24.0% / -24.3%** |
+| `EmbySessions` / `AdminPlayback` p50 | `175.1` / `203.8 ms` | **`132.4`** / **`155.4 ms`** | **-24.4% / -23.7%** |
+| `EmbyUser` / `AdminSessions` / `AdminUserAct` p50 | `117.6` / `68.0` / `66.5 ms` | **`88.4`** / **`51.6`** / **`50.4 ms`** | **-24.8% / -24.1% / -24.2%** |
+| `activity_entries` Seq Scans (rows read) | `1,455` (`29,121,824`) | **`0`** (`0`) | **-100%** |
+| `users` / `user_activity` / `items` Seq Scans | `4,344` (`7,237,344` rows) | **`0`** (`0`) | **-100%** |
+
+### Key Auth, Sessions, Devices & Admin Optimizations
+
+- **64-shard exact MVCC `activity_entry_counts` & non-materialized activity pagination** (`0002_activity_counts_and_session_indexes.sql`, `internal/activity/query.go`, `internal/library/read_transactions.go`): maintain an exact, contention-free 64-shard row counter via `FOR EACH STATEMENT` `INSERT`/`DELETE`/`TRUNCATE` triggers on `activity_entries`; reference `WITH filtered AS (` once so PostgreSQL inlines it into `activity_entries_date_idx` (`LIMIT 50`) while preserving `ACCESS SHARE` table lock visibility; replace full-table `users`/`items` hash joins with bounded `LIMIT 1` PK lookups; enable `QueryExecModeCacheStatement` on `poolReadTx` (`14.76` → `1.40 ms`, `29.1M` `activity_entries` + `4.4M` `users`/`items` Seq Scan rows → `0`).
+- **Single-statement Emby capability updates & pure-function capability/policy caches** (`internal/identity/client_sessions_fastpath.go`, `internal/identity/client_sessions.go`, `internal/identity/policy.go`): collapse `UpdateClientCapabilities` into one atomic CTE preserving canonical `users FOR SHARE` → `sessions FOR UPDATE` lock order and skipping redundant writes when capabilities and presence are unchanged (`1.82` → `0.20 ms`); cache deterministic `parseStoredClientCapabilitiesCached` and wire `parseRuntimePolicyCached` into `loginPolicyAllows`; add monomorphic unfiltered admin SQL for `listClientSessionsForAudience` and `QueryExecModeCacheStatement` for `GetUser`, `ListManagedSessions`, `ListUserActivity`, `listPlaybackSessions`, and `getItemsByIDFor`.
+- **Typed unfiltered device eligibility & SQL simple-policy counting** (`internal/identity/device_eligibility.go`, `internal/identity/devices.go`): scan `devices_current_activity_idx` directly without sorting or `to_jsonb`/`json.Unmarshal`, evaluate strict canonical boolean user policies directly in SQL with exact credential count and byte budget forwarding (falling back to Go `loginPolicyAllows` for any custom/restricted/locked-out policy), and eliminate `user_activity` Seq Scans in `ListUserActivity` (`2.87M` rows → `0`).
+- **Session & active playback indexes + zero-JSON PlayerState projection** (`0002_activity_counts_and_session_indexes.sql`, `internal/library/play_sessions.go`, `internal/server/client_sessions.go`): add `play_sessions_active_state_idx` and `sessions_created_id_idx`, rewrite `COALESCE(application_client_id, auth_session_id) = ANY(...)` into indexable union predicates, and assign `PlayerState` fields directly onto session DTOs without `json.Marshal`/`json.Unmarshal`.
+

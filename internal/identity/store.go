@@ -421,7 +421,13 @@ func (s *Store) ListUserSummaries(ctx context.Context) ([]User, error) {
 }
 
 func (s *Store) GetUser(ctx context.Context, id string) (User, error) {
-	user, err := scanUser(s.pool.QueryRow(ctx, "SELECT "+userColumns+" FROM users WHERE id = $1", id))
+	var row pgx.Row
+	if useIdentityCachedStatement(s.pool) {
+		row = s.pool.QueryRow(ctx, "SELECT "+userColumns+" FROM users WHERE id = $1", pgx.QueryExecModeCacheStatement, id)
+	} else {
+		row = s.pool.QueryRow(ctx, "SELECT "+userColumns+" FROM users WHERE id = $1", id)
+	}
+	user, err := scanUser(row)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return User{}, ErrNotFound
 	}

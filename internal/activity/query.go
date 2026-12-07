@@ -15,33 +15,69 @@ type Row interface {
 	Scan(...any) error
 }
 
-const queryEntries = `WITH filtered AS (
-	SELECT id,created_at,action,severity,source,actor_kind,actor_id,actor_credential_id,
-		resource_kind,resource_id,request_id,revision,previous_revision,observation_fingerprint,affected_count,state,changed_fields
-	FROM activity_entries
-	WHERE ($1::timestamptz IS NULL OR created_at >= $1)
-		AND ($2 = '' OR severity = $2)
-		AND ($3 = '' OR action = $3)
-		AND ($4 = '' OR actor_id = $4)
-), page AS (
-	SELECT * FROM filtered ORDER BY created_at DESC,id DESC LIMIT $5 OFFSET $6
-)
-SELECT (SELECT count(*) FROM filtered), COALESCE((
+const queryEntriesProjection = `COALESCE((
 	SELECT jsonb_agg(jsonb_build_object(
 		'ID',p.id,'Date',p.created_at,'Action',p.action,'Severity',p.severity,'Source',p.source,
 		'Actor',jsonb_build_object('Kind',p.actor_kind,'ID',p.actor_id,'CredentialID',p.actor_credential_id),
 		'Resource',jsonb_build_object('Kind',p.resource_kind,'ID',p.resource_id),
 		'RequestID',p.request_id,'Revision',p.revision,'PreviousRevision',p.previous_revision,
 		'ObservationFingerprint',p.observation_fingerprint,'Count',p.affected_count,
-		'State',p.state,'ChangedFields',p.changed_fields,'ActorName',COALESCE(u.name,''),
+		'State',p.state,'ChangedFields',p.changed_fields,
+		'ActorName',COALESCE((SELECT u.name FROM users u WHERE p.actor_kind = 'user' AND u.id = p.actor_id LIMIT 1),''),
 		'ResourceName',COALESCE(i.name,''),
 		'ResourceMediaType',CASE WHEN i.type = 'Audio' THEN 'Audio'
 			WHEN i.type IN ('Movie','Episode','Video','MusicVideo') THEN 'Video' ELSE '' END)
 		ORDER BY p.created_at DESC,p.id DESC)
-	FROM page p LEFT JOIN users u ON p.actor_kind = 'user' AND u.id = p.actor_id
-	LEFT JOIN items i ON p.action IN ('playback.started','playback.stopped')
-		AND p.resource_kind = 'item' AND i.id = p.resource_id
+	FROM page p
+	LEFT JOIN LATERAL (SELECT name, type FROM items WHERE p.action IN ('playback.started','playback.stopped')
+		AND p.resource_kind = 'item' AND id = p.resource_id LIMIT 1) i ON true
 ), '[]'::jsonb)`
+
+const queryEntriesUnfiltered = `WITH filtered AS (
+	SELECT id,created_at,action,severity,source,actor_kind,actor_id,actor_credential_id,
+		resource_kind,resource_id,request_id,revision,previous_revision,observation_fingerprint,affected_count,state,changed_fields
+	FROM activity_entries
+), page AS MATERIALIZED (
+	SELECT * FROM filtered ORDER BY created_at DESC,id DESC LIMIT $1 OFFSET $2
+)
+SELECT (SELECT COALESCE(sum(row_count), 0)::bigint FROM activity_entry_counts), ` + queryEntriesProjection
+
+func buildFilteredActivityQuery(minDate any, severity, action, actorID string) string {
+	conditions := make([]string, 0, 4)
+	if minDate != nil {
+		conditions = append(conditions, "created_at >= $1::timestamptz")
+	} else {
+		conditions = append(conditions, "$1::timestamptz IS NULL")
+	}
+	if severity != "" {
+		conditions = append(conditions, "severity = $2::text")
+	} else {
+		conditions = append(conditions, "$2::text = ''")
+	}
+	if action != "" {
+		conditions = append(conditions, "action = $3::text")
+	} else {
+		conditions = append(conditions, "$3::text = ''")
+	}
+	if actorID != "" {
+		conditions = append(conditions, "actor_id = $4::text")
+	} else {
+		conditions = append(conditions, "$4::text = ''")
+	}
+	whereClause := strings.Join(conditions, " AND ")
+	// Keep the exact "WITH filtered AS (" prefix and reference filtered once so
+	// PostgreSQL inlines it into the matching date/filter index scan instead of
+	// materializing all matching rows.
+	return `WITH filtered AS (
+	SELECT id,created_at,action,severity,source,actor_kind,actor_id,actor_credential_id,
+		resource_kind,resource_id,request_id,revision,previous_revision,observation_fingerprint,affected_count,state,changed_fields
+	FROM activity_entries
+	WHERE ` + whereClause + `
+), page AS MATERIALIZED (
+	SELECT * FROM filtered ORDER BY created_at DESC,id DESC LIMIT $5 OFFSET $6
+)
+SELECT (SELECT count(*) FROM activity_entries WHERE ` + whereClause + `), ` + queryEntriesProjection
+}
 
 // QueryOwned returns a bounded page and matching total from one SQL snapshot.
 // Its owner supplies authorization and transaction lifetime. MinDate is
@@ -76,7 +112,13 @@ func QueryOwned(queryRow func(string, ...any) Row, options QueryOptions) (Page, 
 	}
 	result := Page{Items: []Entry{}, StartIndex: options.StartIndex, Limit: options.Limit}
 	var raw []byte
-	row := queryRow(queryEntries, minDate, string(options.Severity), string(options.Action), options.ActorID, options.Limit, options.StartIndex)
+	var row Row
+	if minDate == nil && options.Severity == "" && options.Action == "" && options.ActorID == "" {
+		row = queryRow(queryEntriesUnfiltered, options.Limit, options.StartIndex)
+	} else {
+		statement := buildFilteredActivityQuery(minDate, string(options.Severity), string(options.Action), options.ActorID)
+		row = queryRow(statement, minDate, string(options.Severity), string(options.Action), options.ActorID, options.Limit, options.StartIndex)
+	}
 	if row == nil {
 		return Page{}, ErrUnavailable
 	}

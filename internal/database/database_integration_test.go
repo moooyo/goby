@@ -82,7 +82,7 @@ func currentMigrationVersion(t *testing.T) int64 {
 }
 
 // The inventory includes schema_migrations and every current application table.
-const currentMigrationTableCount = 104
+const currentMigrationTableCount = 105
 
 func TestMigrateConcurrentAndIdempotent(t *testing.T) {
 	ctx, pool := migrationTestPool(t)

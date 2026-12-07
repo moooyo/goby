@@ -235,8 +235,37 @@ func (s *Server) clientSessionSnapshotForAudience(ctx context.Context, principal
 			state := idlePlayerStateDTO()
 			// Only validated, persisted client hints are projected. Position and
 			// pause/source identity remain authoritative state-machine fields.
-			encoded, _ := json.Marshal(play.PlayerState)
-			_ = json.Unmarshal(encoded, &state)
+			ps := play.PlayerState
+			if ps.CanSeek != nil {
+				state["CanSeek"] = *ps.CanSeek
+			}
+			if ps.IsMuted != nil {
+				state["IsMuted"] = *ps.IsMuted
+			}
+			if ps.VolumeLevel != nil {
+				state["VolumeLevel"] = *ps.VolumeLevel
+			}
+			if ps.AudioStreamIndex != nil {
+				state["AudioStreamIndex"] = *ps.AudioStreamIndex
+			}
+			if ps.SubtitleStreamIndex != nil {
+				state["SubtitleStreamIndex"] = *ps.SubtitleStreamIndex
+			}
+			if ps.PlayMethod != nil {
+				state["PlayMethod"] = *ps.PlayMethod
+			}
+			if ps.RepeatMode != nil {
+				state["RepeatMode"] = *ps.RepeatMode
+			}
+			if ps.PlaybackRate != nil {
+				state["PlaybackRate"] = *ps.PlaybackRate
+			}
+			if ps.Shuffle != nil {
+				state["Shuffle"] = *ps.Shuffle
+			}
+			if ps.SubtitleOffset != nil {
+				state["SubtitleOffset"] = *ps.SubtitleOffset
+			}
 			state["PositionTicks"], state["IsPaused"] = play.PositionTicks, play.State == "Paused"
 			state["MediaSourceId"] = play.MediaSourceID
 			dto["PlayState"] = state

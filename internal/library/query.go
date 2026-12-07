@@ -750,7 +750,7 @@ func (s *Store) getItemsByIDFor(ctx context.Context, subject Subject, ids []stri
 	if nowPlaying {
 		columns = projectBrowseMediaSQL(columns, QueryProjection{Browse: true})
 	}
-	rows, err := tx.Query(ctx, "SELECT "+columns+` FROM items i
+	rows, err := txQueryCached(ctx, tx, usePoolCachedStatement(s.pool), "SELECT "+columns+` FROM items i
 		WHERE i.id = ANY($1::text[]) AND ($2::boolean OR i.library_id = ANY($3::text[]) OR i.library_id = `+policySQLString(collectionLibraryID)+`) AND `+access.directSQL("i")+`
 		ORDER BY array_position($1::text[], i.id)`, ids, access.all, access.folders)
 	if err != nil {

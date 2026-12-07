@@ -17,12 +17,24 @@ type ReadTx interface {
 }
 
 type poolReadTx struct {
-	tx  pgx.Tx
-	ctx context.Context
+	tx        pgx.Tx
+	ctx       context.Context
+	cacheStmt bool
 }
 
 func (tx poolReadTx) QueryRow(_ context.Context, statement string, args ...any) pgx.Row {
+	if tx.cacheStmt && (len(args) == 0 || !isQueryExecModeArg(args[0])) {
+		all := make([]any, len(args)+1)
+		all[0] = pgx.QueryExecModeCacheStatement
+		copy(all[1:], args)
+		return tx.tx.QueryRow(tx.ctx, statement, all...)
+	}
 	return tx.tx.QueryRow(tx.ctx, statement, args...)
+}
+
+func isQueryExecModeArg(arg any) bool {
+	_, ok := arg.(pgx.QueryExecMode)
+	return ok
 }
 
 // WithReadTx admits trusted read-only repository work for this Store generation.
@@ -77,7 +89,7 @@ func (s *Store) WithReadTx(ctx context.Context, callback func(ReadTx) error) (re
 	if !s.Available() || s.ownership != ownership {
 		return ErrUnavailable
 	}
-	if err := callback(poolReadTx{tx: tx, ctx: work}); err != nil {
+	if err := callback(poolReadTx{tx: tx, ctx: work, cacheStmt: usePoolCachedStatement(s.pool)}); err != nil {
 		return err
 	}
 	if !s.Available() || s.ownership != ownership {
