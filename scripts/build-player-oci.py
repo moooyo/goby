@@ -106,6 +106,13 @@ def inventory(root, retain=None):
     return (result, retained) if retain is not None else result
 
 
+SHARED_TOKENS = "shared/tokens.css"
+
+
+def source_path(source, name):
+    return source.parent / name if name == SHARED_TOKENS else source / name
+
+
 def source_inventory(source):
     entries = [{"name": name, **record(source / name, MAXIMUM_INPUT)} for name in SOURCE_FILES]
     for directory in ("src", "public"):
@@ -113,6 +120,12 @@ def source_inventory(source):
         if directory == "public" and not path.exists():
             continue
         entries.extend({**entry, "name": directory + "/" + entry["name"]} for entry in inventory(path))
+    shared_dir = source.parent / "shared"
+    shared_tokens = shared_dir / "tokens.css"
+    if shared_tokens.exists() or shared_tokens.is_symlink():
+        need(shared_dir.is_dir() and shared_dir.resolve(strict=True) == shared_dir,
+             f"Expected an unlinked directory: {shared_dir}")
+        entries.append({"name": SHARED_TOKENS, **record(shared_tokens, MAXIMUM_INPUT)})
     need(any(entry["name"].startswith("src/") for entry in entries), "Player sources are empty.")
     need(sum(entry["bytes"] for entry in entries) <= MAXIMUM_CONTEXT, "Player build inputs exceed their size limit.")
     return sorted(entries, key=lambda entry: entry["name"])
@@ -251,7 +264,7 @@ def main():
     context.mkdir()
     for entry in inputs:
         expected = {"bytes": entry["bytes"], "sha256": entry["sha256"]}
-        copy_file(source / entry["name"], context / entry["name"], args.source_date_epoch, expected=expected)
+        copy_file(source_path(source, entry["name"]), context / entry["name"], args.source_date_epoch, expected=expected)
     check_context_layout(context, inputs)
     for directory in sorted(context.rglob("*"), reverse=True):
         if directory.is_dir():

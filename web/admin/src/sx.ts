@@ -4,6 +4,7 @@ import type { CSSProperties } from 'react';
 export const breakpoints = { xs: 0, sm: 640, md: 1000, lg: 1240, xl: 1536 } as const;
 export type Breakpoint = keyof typeof breakpoints;
 export type Responsive<T> = T | Partial<Record<Breakpoint, T>> | readonly (T | null)[];
+const breakpointOrder: readonly Breakpoint[] = ['xs', 'sm', 'md', 'lg', 'xl'];
 
 const palette: Record<string, string> = {
   'primary.main': 'var(--acc)',
@@ -143,27 +144,83 @@ function subscribeWidth(listener: () => void): () => void {
   };
 }
 
+const noop = () => {};
+const noopSubscribe = () => noop;
+const staticWidth = () => 1440;
+const emptyStyle: CSSProperties = {};
+
+export function breakpointWidth(width: number): number {
+  if (width >= breakpoints.xl) return breakpoints.xl;
+  if (width >= breakpoints.lg) return breakpoints.lg;
+  if (width >= breakpoints.md) return breakpoints.md;
+  if (width >= breakpoints.sm) return breakpoints.sm;
+  return breakpoints.xs;
+}
+
+function currentBreakpointWidth(): number {
+  return breakpointWidth(viewportWidth());
+}
+
 export function useViewportWidth(): number {
-  return useSyncExternalStore(subscribeWidth, viewportWidth, () => 1440);
+  return useSyncExternalStore(subscribeWidth, viewportWidth, staticWidth);
+}
+
+/** Subscribe to viewport resize only when responsive breakpoints are active. */
+export function useResponsiveBreakpoint(enabled: boolean): number {
+  return useSyncExternalStore(
+    enabled ? subscribeWidth : noopSubscribe,
+    enabled ? currentBreakpointWidth : staticWidth,
+    staticWidth,
+  );
+}
+
+export function isResponsiveValue(value: unknown): boolean {
+  if (Array.isArray(value)) return true;
+  if (value && typeof value === 'object') {
+    for (const key in value) {
+      if (key in breakpoints) return true;
+    }
+  }
+  return false;
+}
+
+export function hasResponsiveSx(sx: unknown): boolean {
+  if (!sx || typeof sx === 'boolean') return false;
+  if (typeof sx === 'function') return hasResponsiveSx(sx(sxTheme));
+  if (Array.isArray(sx)) return sx.some(hasResponsiveSx);
+  if (typeof sx !== 'object') return false;
+  for (const [sourceKey, raw] of Object.entries(sx)) {
+    if (sourceKey === '&' || sourceKey === '&&') {
+      if (hasResponsiveSx(raw)) return true;
+      continue;
+    }
+    if (raw === null || raw === undefined || sourceKey.startsWith('&') || sourceKey.startsWith('@') || sourceKey.includes(' ') || sourceKey.includes(':')) continue;
+    if (isResponsiveValue(raw)) return true;
+  }
+  return false;
 }
 
 /** Responsive declarations only inherit from breakpoints that are present. */
 export function resolveResponsive<T = unknown>(value: Responsive<T>, width = viewportWidth()): T | undefined {
   if (Array.isArray(value)) {
     let resolved: T | undefined;
-    (Object.keys(breakpoints) as Breakpoint[]).forEach((key, index) => {
+    for (let index = 0; index < breakpointOrder.length; index++) {
+      const key = breakpointOrder[index];
       if (width >= breakpoints[key] && value[index] !== null && value[index] !== undefined) resolved = value[index] as T;
-    });
+    }
     return resolved;
   }
   if (value && typeof value === 'object') {
     const responsive = value as Record<string, T>;
-    if (!Object.keys(responsive).some((key) => key in breakpoints)) return undefined;
+    let hasBreakpoint = false;
     let resolved: T | undefined;
-    (Object.keys(breakpoints) as Breakpoint[]).forEach((key) => {
-      if (width >= breakpoints[key] && responsive[key] !== null && responsive[key] !== undefined) resolved = responsive[key];
-    });
-    return resolved;
+    for (const key of breakpointOrder) {
+      if (key in responsive) {
+        hasBreakpoint = true;
+        if (width >= breakpoints[key] && responsive[key] !== null && responsive[key] !== undefined) resolved = responsive[key];
+      }
+    }
+    return hasBreakpoint ? resolved : undefined;
   }
   return value as T | undefined;
 }
@@ -231,5 +288,8 @@ export function sxStyle(sx: unknown, width = viewportWidth()): CSSProperties {
 }
 
 export function useSx(sx: unknown): CSSProperties {
-  return sxStyle(sx, useViewportWidth());
+  const resolved = typeof sx === 'function' ? sx(sxTheme) : sx;
+  const width = useResponsiveBreakpoint(hasResponsiveSx(resolved));
+  if (!resolved || typeof resolved === 'boolean') return emptyStyle;
+  return sxStyle(resolved, width);
 }

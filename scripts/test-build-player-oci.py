@@ -103,6 +103,19 @@ class PreparationTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("unlinked directory", result.stderr)
 
+    def test_shared_tokens_are_frozen_when_present(self):
+        shared = self.root / "shared"
+        shared.mkdir()
+        (shared / "tokens.css").write_text(":root { --ink: #f3f2f0; }\n", encoding="utf-8")
+        output = self.root / "with-shared"
+        result = self.prepare(output)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = json.loads((output / "build-receipt.json").read_text())
+        names = {item["name"] for item in receipt["sourceInventory"]["files"]}
+        self.assertIn("shared/tokens.css", names)
+        self.assertEqual((output / "context" / "shared" / "tokens.css").read_text(), ":root { --ink: #f3f2f0; }\n")
+        self.assertEqual((output / "context" / "shared" / "tokens.css").stat().st_mtime, 1700000000)
+
 
 class BundleTests(unittest.TestCase):
     def setUp(self):

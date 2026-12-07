@@ -24,14 +24,32 @@ jobs:
       - name: Unit and race tests (DB-free packages)
         run: |
           go test -mod=readonly -race \
+            ./internal/analysiscache \
             ./internal/archlint \
             ./internal/artwork \
             ./internal/backupformat \
+            ./internal/backupstore \
             ./internal/bif \
+            ./internal/config \
             ./internal/creditsskipper \
+            ./internal/dynamicsource \
+            ./internal/events \
             ./internal/introskipper \
+            ./internal/lifecycle \
+            ./internal/literaldial \
+            ./internal/metadata \
+            ./internal/notificationjournal \
+            ./internal/pinnedfs \
+            ./internal/playback \
+            ./internal/primaryio \
+            ./internal/providers \
+            ./internal/recoverycontrol \
+            ./internal/storagebinding \
             ./internal/subtitle \
-            ./internal/timeshift
+            ./internal/systemevents \
+            ./internal/systemstatus \
+            ./internal/timeshift \
+            ./internal/updates
 
   packaging-and-release-scripts:
     runs-on: ubuntu-latest
@@ -68,3 +86,7 @@ jobs:
       - name: TypeScript typecheck (${{ matrix.app }})
         working-directory: ${{ matrix.app }}
         run: npm run typecheck
+      - name: Unit tests (${{ matrix.app }})
+        if: matrix.app == 'web/admin'
+        working-directory: ${{ matrix.app }}
+        run: npm run test:unit

@@ -1,4 +1,4 @@
-import { Children, cloneElement, createContext, Fragment, isValidElement, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { cloneElement, createContext, Fragment, isValidElement, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { imagesChinese } from './feature-i18n-images';
 import { mediaChinese } from './feature-i18n-media';
@@ -3008,8 +3008,92 @@ const english: Record<string, string> = {
   '任务未能完成，请在任务中心查看详情。': 'The task did not complete. Check Tasks for details.',
 };
 
+const hasNonAscii = /[^\x00-\x7F]/;
+
+const zhDynamicReplacements: readonly [RegExp, (...parts: string[]) => string][] = [
+  [/^(Ready|Building|Pending|Queued|Running|Failed|Stale|Suppressed|Review|Generated|Published|Error|Not analyzed|No result) · ([\d,.]+)$/, (state, count) => `${chinese[state] ?? state} · ${count}`],
+  [/^([\d,.]+) policy-eligible logins?$/, (count) => `${count} 个符合策略的登录`],
+  [/^([\d,.]+ Mbps · \d+ × \d+ · )([\d,.]+) channels?$/, (specification, count) => `${specification}${count} 声道`],
+  [/^(ultrafast|superfast|veryfast|faster|fast|medium|slow|slower|veryslow|placebo) · Bitrate target$/, (preset) => `${preset} · 目标码率`],
+  [/^(ultrafast|superfast|veryfast|faster|fast|medium|slow|slower|veryslow|placebo) · Capped CRF ([\d.]+)$/, (preset, crf) => `${preset} · 受限 CRF ${crf}`],
+  [/^Use (a number|a whole number) from ([\d,.]+) to ([\d,.]+)\.$/, (kind, minimum, maximum) => `请输入 ${minimum}–${maximum} 之间的${kind === 'a whole number' ? '整数' : '数字'}。`],
+  [/^Enter a whole number from ([\d,.]+) to ([\d,.]+)\.$/, (minimum, maximum) => `请输入 ${minimum}–${maximum} 之间的整数。`],
+  [/^Use at most (\d+) entries\.$/, (count) => `最多使用 ${count} 项。`],
+  [/^Cue (\d+)(?: (start \(seconds\)|end \(seconds\)|text))?$/, (ordinal, field) => `字幕条目 ${ordinal}${field === 'start (seconds)' ? ' 开始时间（秒）' : field === 'end (seconds)' ? ' 结束时间（秒）' : field === 'text' ? ' 文字' : ''}`],
+  [/^Include cue (\d+)$/, (ordinal) => `包含字幕条目 ${ordinal}`],
+  [/^Original bitmap subtitle for cue (\d+)$/, (ordinal) => `字幕条目 ${ordinal} 的原始位图`],
+  [/^Confidence: ([\d.]+)%$/, (confidence) => `置信度：${confidence}%`],
+  [/^Stream (\d+) · (.+)$/, (index, description) => `流 ${index} · ${description}`],
+  [/^min\(server (\d+) px, additional (\d+) px\)$/, (server, additional) => `min(服务器上限 ${server} px，额外上限 ${additional} px)`],
+  [/^Unavailable library \((.+)\)$/, (identifier) => `不可用的媒体库（${identifier}）`],
+  [/^Move (.+) (up|down)$/, (name, direction) => `将 ${name} ${direction === 'up' ? '上移' : '下移'}`],
+  [/^Allow deletion in (.+)$/, (name) => `允许删除 ${name} 中的媒体`],
+  [/^(\d+) selected grants$/, (count) => `已选择 ${count} 项授权`],
+  [/^(.+) · Inactive saved category$/, (category) => `${category} · 已保存的停用分类`],
+  [/^Person (\d+)$/, (index) => `演职员 ${index}`],
+  [/^Provider identifier (\d+)$/, (index) => `提供方标识 ${index}`],
+  [/^Remove person (\d+)$/, (index) => `移除演职员 ${index}`],
+  [/^Remove provider identifier (\d+)$/, (index) => `移除提供方标识 ${index}`],
+  [/^Clear all (people|provider identifiers|genres|tags|studios|artists|album artists)$/, (subject) => `清除全部${chinese[subject] ?? chinese[subject.charAt(0).toUpperCase() + subject.slice(1)] ?? subject}`],
+  [/^No (people|provider identifiers|genres|tags|studios|artists|album artists) added\.$/, (subject) => `尚未添加${chinese[subject] ?? chinese[subject.charAt(0).toUpperCase() + subject.slice(1)] ?? subject}。`],
+  [/^Metadata from (.+) applied\.$/, (name) => `已应用 ${name} 的元数据。`],
+  [/^(Primary|Backdrop|Logo|Banner|Thumb|Art|Disc|Box|Menu|Screenshot) image saved\.$/, (kind) => `已保存${chinese[kind] ?? kind}图片。`],
+  [/^Subtitle downloaded: (.+)\.$/, (name) => `已下载字幕：${name}。`],
+  [/^(\d[\d,.]*) items?$/, (count) => `${count} 项`],
+  [/^(\d[\d,.]*) users?$/, (count) => `${count} 位用户`],
+  [/^(\d[\d,.]*) libraries$/, (count) => `${count} 个媒体库`],
+  [/^(\d[\d,.]*) devices?$/, (count) => `${count} 台设备`],
+  [/^(\d[\d,.]*) sessions?$/, (count) => `${count} 个会话`],
+  [/^(\d[\d,.]*) jobs?$/, (count) => `${count} 个任务`],
+  [/^(\d[\d,.]*) channels?$/, (count) => `${count} 声道`],
+  [/^(\d[\d,.]*) threads$/, (count) => `${count} 线程`],
+  [/^(\d[\d,.]*) directories$/, (count) => `${count} 个目录`],
+  [/^Limit (\d[\d,.]*)$/, (count) => `上限 ${count}`],
+  [/^Every ([\d,.]+) (seconds?|minutes?|hours?|days?)$/, (count, unit) => `每 ${count} ${countTimeUnits[unit.replace(/s$/, '')]}`],
+  [/^Up (\d+)d (\d+)h$/, (days, hours) => `已运行 ${days} 天 ${hours} 小时`],
+  [/^Up (\d+)h (\d+)m$/, (hours, minutes) => `已运行 ${hours} 小时 ${minutes} 分钟`],
+  [/^Up (\d+)m$/, (minutes) => `已运行 ${minutes} 分钟`],
+  [/^Up less than a minute$/, () => '已运行不到 1 分钟'],
+  [/^(\d+) changes? unsaved$/, (count) => `${count} 处更改未保存`],
+  [/^(\d+) unsaved changes?$/, (count) => `${count} 处更改未保存`],
+  [/^Loading (.+?)(?:…|\.\.\.)?$/, (subject) => `正在加载${chinese[subject] ?? chinese[subject.charAt(0).toUpperCase() + subject.slice(1)] ?? subject}…`],
+  [/^View (.+)$/, (subject) => `查看${chinese[subject] ?? chinese[subject.charAt(0).toUpperCase() + subject.slice(1)] ?? subject}`],
+  [/^Use deployment default for (.+)$/, (subject) => `为${chinese[subject] ?? chinese[subject.charAt(0).toUpperCase() + subject.slice(1)] ?? subject}使用部署默认值`],
+  [/^Use deployment default \((.+)\)$/, (value) => `使用部署默认值（${chinese[value] ?? value}）`],
+  [/^Deployment default: (.+)$/, (value) => `部署默认值：${chinese[value] ?? value}`],
+  [/^Customize (.+)$/, (subject) => `自定义${chinese[subject] ?? chinese[subject.charAt(0).toUpperCase() + subject.slice(1)] ?? subject}`],
+  [/^(.+) CPU encoding$/, (codec) => `${codec} CPU 编码`],
+  [/^(.+) CPU preset$/, (codec) => `${codec} CPU 预设`],
+  [/^(.+) rate control$/, (codec) => `${codec} 码率控制`],
+  [/^Applies to new (.+) software encoding jobs, including CPU fallback\. Hardware encoding uses its own profile\.$/, (codec) => `适用于新的 ${codec} 软件编码任务，包括 CPU 回退。硬件编码使用自身配置。`],
+  [/^Decode: (.+) · Encode: (.+)$/, (decode, encode) => `解码：${decode} · 编码：${encode}`],
+  [/^Port (\d+)$/, (port) => `端口 ${port}`],
+  [/^((?:[\da-f:.]+|All interfaces)) · Port (\d+)$/i, (host, port) => `${chinese[host] ?? host} · 端口 ${port}`],
+  [/^((?:[\da-f:.]+|All interfaces)) · Automatically assigned port$/i, (host) => `${chinese[host] ?? host} · 自动分配端口`],
+  [/^([\d,.]+(?: [KMGTPE]?i?B)?) of ([\d,.]+(?: [KMGTPE]?i?B)?)$/, (used, total) => `${used} / ${total}`],
+  [/^Activity is retained for (\d+) days?\.$/, (days) => `活动保留 ${days} 天。`],
+  [/^A retained copy of (.+) is available\. Rolling back requires confirmation and signs everyone out\.$/, (source) => `已有 ${source} 的保留副本。回滚需要确认，并会退出所有人的登录。`],
+  [/^Select backup from (.+)$/, (date) => `选择备份，创建时间：${date}`],
+  [/^Details for backup (.+)$/, (id) => `备份详情：${id}`],
+  [/^Device name saved as (.+)\.$/, (name) => `设备名称已保存为 ${name}。`],
+  [/^Device removed\. ([\d,.]+) client logins? signed out\.$/, (count) => `设备已移除，${count} 个客户端登录已退出。`],
+  [/^Access day (\d+)$/, (index) => `访问日期 ${index}`],
+  [/^Start hour (\d+)$/, (index) => `开始时间 ${index}`],
+  [/^End hour (\d+)$/, (index) => `结束时间 ${index}`],
+  [/^Remove access interval (\d+)$/, (index) => `移除访问时段 ${index}`],
+  [/^User (.+) updated\.$/, (name) => `已更新用户 ${name}。`],
+  [/^Password reset for (.+)\. Existing sign-ins have ended\.$/, (name) => `已重置 ${name} 的密码，现有登录已结束。`],
+  [/^Signed in as (.+)$/, (name) => `已登录为 ${name}`],
+  [/^Account: (.+)$/, (name) => `账户：${name}`],
+  [/^Request ID: (.+)$/, (id) => `请求 ID：${id}`],
+  [/^(\d[\d,.]*)–(\d[\d,.]*) of (\d[\d,.]*)$/, (start, end, total) => `${start}–${end}，共 ${total} 项`],
+  [/^Cache (.+) · Swap (.+)$/, (cache, swap) => `缓存 ${cache} · 交换 ${swap}`],
+  [/^(\d+) hardware · (\d+) software$/, (hardware, software) => `硬件 ${hardware} · 软件 ${software}`],
+];
+
 function dynamicTranslation(text: string, language: AdminLanguage): string | undefined {
   if (language === 'en') {
+    if (!hasNonAscii.test(text)) return undefined;
     const audioTrack = /^音轨\s*(\d+)$/.exec(text);
     if (audioTrack) return `Audio track ${audioTrack[1]}`;
     const subtitleTrack = /^字幕轨\s*(\d+)$/.exec(text);
@@ -3030,87 +3114,7 @@ function dynamicTranslation(text: string, language: AdminLanguage): string | und
     if (detectionStatus) return `Detection status: ${detectionStatus[1]}`;
     return undefined;
   }
-  const replacements: [RegExp, (...parts: string[]) => string][] = [
-    [/^(Ready|Building|Pending|Queued|Running|Failed|Stale|Suppressed|Review|Generated|Published|Error|Not analyzed|No result) · ([\d,.]+)$/, (state, count) => `${chinese[state] ?? state} · ${count}`],
-    [/^([\d,.]+) policy-eligible logins?$/, (count) => `${count} 个符合策略的登录`],
-    [/^([\d,.]+ Mbps · \d+ × \d+ · )([\d,.]+) channels?$/, (specification, count) => `${specification}${count} 声道`],
-    [/^(ultrafast|superfast|veryfast|faster|fast|medium|slow|slower|veryslow|placebo) · Bitrate target$/, (preset) => `${preset} · 目标码率`],
-    [/^(ultrafast|superfast|veryfast|faster|fast|medium|slow|slower|veryslow|placebo) · Capped CRF ([\d.]+)$/, (preset, crf) => `${preset} · 受限 CRF ${crf}`],
-    [/^Use (a number|a whole number) from ([\d,.]+) to ([\d,.]+)\.$/, (kind, minimum, maximum) => `请输入 ${minimum}–${maximum} 之间的${kind === 'a whole number' ? '整数' : '数字'}。`],
-    [/^Enter a whole number from ([\d,.]+) to ([\d,.]+)\.$/, (minimum, maximum) => `请输入 ${minimum}–${maximum} 之间的整数。`],
-    [/^Use at most (\d+) entries\.$/, (count) => `最多使用 ${count} 项。`],
-    [/^Cue (\d+)(?: (start \(seconds\)|end \(seconds\)|text))?$/, (ordinal, field) => `字幕条目 ${ordinal}${field === 'start (seconds)' ? ' 开始时间（秒）' : field === 'end (seconds)' ? ' 结束时间（秒）' : field === 'text' ? ' 文字' : ''}`],
-    [/^Include cue (\d+)$/, (ordinal) => `包含字幕条目 ${ordinal}`],
-    [/^Original bitmap subtitle for cue (\d+)$/, (ordinal) => `字幕条目 ${ordinal} 的原始位图`],
-    [/^Confidence: ([\d.]+)%$/, (confidence) => `置信度：${confidence}%`],
-    [/^Stream (\d+) · (.+)$/, (index, description) => `流 ${index} · ${description}`],
-    [/^min\(server (\d+) px, additional (\d+) px\)$/, (server, additional) => `min(服务器上限 ${server} px，额外上限 ${additional} px)`],
-    [/^Unavailable library \((.+)\)$/, (identifier) => `不可用的媒体库（${identifier}）`],
-    [/^Move (.+) (up|down)$/, (name, direction) => `将 ${name} ${direction === 'up' ? '上移' : '下移'}`],
-    [/^Allow deletion in (.+)$/, (name) => `允许删除 ${name} 中的媒体`],
-    [/^(\d+) selected grants$/, (count) => `已选择 ${count} 项授权`],
-    [/^(.+) · Inactive saved category$/, (category) => `${category} · 已保存的停用分类`],
-    [/^Person (\d+)$/, (index) => `演职员 ${index}`],
-    [/^Provider identifier (\d+)$/, (index) => `提供方标识 ${index}`],
-    [/^Remove person (\d+)$/, (index) => `移除演职员 ${index}`],
-    [/^Remove provider identifier (\d+)$/, (index) => `移除提供方标识 ${index}`],
-    [/^Clear all (people|provider identifiers|genres|tags|studios|artists|album artists)$/, (subject) => `清除全部${chinese[subject] ?? chinese[subject.charAt(0).toUpperCase() + subject.slice(1)] ?? subject}`],
-    [/^No (people|provider identifiers|genres|tags|studios|artists|album artists) added\.$/, (subject) => `尚未添加${chinese[subject] ?? chinese[subject.charAt(0).toUpperCase() + subject.slice(1)] ?? subject}。`],
-    [/^Metadata from (.+) applied\.$/, (name) => `已应用 ${name} 的元数据。`],
-    [/^(Primary|Backdrop|Logo|Banner|Thumb|Art|Disc|Box|Menu|Screenshot) image saved\.$/, (kind) => `已保存${chinese[kind] ?? kind}图片。`],
-    [/^Subtitle downloaded: (.+)\.$/, (name) => `已下载字幕：${name}。`],
-    [/^(\d[\d,.]*) items?$/, (count) => `${count} 项`],
-    [/^(\d[\d,.]*) users?$/, (count) => `${count} 位用户`],
-    [/^(\d[\d,.]*) libraries$/, (count) => `${count} 个媒体库`],
-    [/^(\d[\d,.]*) devices?$/, (count) => `${count} 台设备`],
-    [/^(\d[\d,.]*) sessions?$/, (count) => `${count} 个会话`],
-    [/^(\d[\d,.]*) jobs?$/, (count) => `${count} 个任务`],
-    [/^(\d[\d,.]*) channels?$/, (count) => `${count} 声道`],
-    [/^(\d[\d,.]*) threads$/, (count) => `${count} 线程`],
-    [/^(\d[\d,.]*) directories$/, (count) => `${count} 个目录`],
-    [/^Limit (\d[\d,.]*)$/, (count) => `上限 ${count}`],
-    [/^Every ([\d,.]+) (seconds?|minutes?|hours?|days?)$/, (count, unit) => `每 ${count} ${countTimeUnits[unit.replace(/s$/, '')]}`],
-    [/^Up (\d+)d (\d+)h$/, (days, hours) => `已运行 ${days} 天 ${hours} 小时`],
-    [/^Up (\d+)h (\d+)m$/, (hours, minutes) => `已运行 ${hours} 小时 ${minutes} 分钟`],
-    [/^Up (\d+)m$/, (minutes) => `已运行 ${minutes} 分钟`],
-    [/^Up less than a minute$/, () => '已运行不到 1 分钟'],
-    [/^(\d+) changes? unsaved$/, (count) => `${count} 处更改未保存`],
-    [/^(\d+) unsaved changes?$/, (count) => `${count} 处更改未保存`],
-    [/^Loading (.+?)(?:…|\.\.\.)?$/, (subject) => `正在加载${chinese[subject] ?? chinese[subject.charAt(0).toUpperCase() + subject.slice(1)] ?? subject}…`],
-    [/^View (.+)$/, (subject) => `查看${chinese[subject] ?? chinese[subject.charAt(0).toUpperCase() + subject.slice(1)] ?? subject}`],
-    [/^Use deployment default for (.+)$/, (subject) => `为${chinese[subject] ?? chinese[subject.charAt(0).toUpperCase() + subject.slice(1)] ?? subject}使用部署默认值`],
-    [/^Use deployment default \((.+)\)$/, (value) => `使用部署默认值（${chinese[value] ?? value}）`],
-    [/^Deployment default: (.+)$/, (value) => `部署默认值：${chinese[value] ?? value}`],
-    [/^Customize (.+)$/, (subject) => `自定义${chinese[subject] ?? chinese[subject.charAt(0).toUpperCase() + subject.slice(1)] ?? subject}`],
-    [/^(.+) CPU encoding$/, (codec) => `${codec} CPU 编码`],
-    [/^(.+) CPU preset$/, (codec) => `${codec} CPU 预设`],
-    [/^(.+) rate control$/, (codec) => `${codec} 码率控制`],
-    [/^Applies to new (.+) software encoding jobs, including CPU fallback\. Hardware encoding uses its own profile\.$/, (codec) => `适用于新的 ${codec} 软件编码任务，包括 CPU 回退。硬件编码使用自身配置。`],
-    [/^Decode: (.+) · Encode: (.+)$/, (decode, encode) => `解码：${decode} · 编码：${encode}`],
-    [/^Port (\d+)$/, (port) => `端口 ${port}`],
-    [/^((?:[\da-f:.]+|All interfaces)) · Port (\d+)$/i, (host, port) => `${chinese[host] ?? host} · 端口 ${port}`],
-    [/^((?:[\da-f:.]+|All interfaces)) · Automatically assigned port$/i, (host) => `${chinese[host] ?? host} · 自动分配端口`],
-    [/^([\d,.]+(?: [KMGTPE]?i?B)?) of ([\d,.]+(?: [KMGTPE]?i?B)?)$/, (used, total) => `${used} / ${total}`],
-    [/^Activity is retained for (\d+) days?\.$/, (days) => `活动保留 ${days} 天。`],
-    [/^A retained copy of (.+) is available\. Rolling back requires confirmation and signs everyone out\.$/, (source) => `已有 ${source} 的保留副本。回滚需要确认，并会退出所有人的登录。`],
-    [/^Select backup from (.+)$/, (date) => `选择备份，创建时间：${date}`],
-    [/^Details for backup (.+)$/, (id) => `备份详情：${id}`],
-    [/^Device name saved as (.+)\.$/, (name) => `设备名称已保存为 ${name}。`],
-    [/^Device removed\. ([\d,.]+) client logins? signed out\.$/, (count) => `设备已移除，${count} 个客户端登录已退出。`],
-    [/^Access day (\d+)$/, (index) => `访问日期 ${index}`],
-    [/^Start hour (\d+)$/, (index) => `开始时间 ${index}`],
-    [/^End hour (\d+)$/, (index) => `结束时间 ${index}`],
-    [/^Remove access interval (\d+)$/, (index) => `移除访问时段 ${index}`],
-    [/^User (.+) updated\.$/, (name) => `已更新用户 ${name}。`],
-    [/^Password reset for (.+)\. Existing sign-ins have ended\.$/, (name) => `已重置 ${name} 的密码，现有登录已结束。`],
-    [/^Signed in as (.+)$/, (name) => `已登录为 ${name}`],
-    [/^Account: (.+)$/, (name) => `账户：${name}`],
-    [/^Request ID: (.+)$/, (id) => `请求 ID：${id}`],
-    [/^(\d[\d,.]*)–(\d[\d,.]*) of (\d[\d,.]*)$/, (start, end, total) => `${start}–${end}，共 ${total} 项`],
-    [/^Cache (.+) · Swap (.+)$/, (cache, swap) => `缓存 ${cache} · 交换 ${swap}`],
-    [/^(\d+) hardware · (\d+) software$/, (hardware, software) => `硬件 ${hardware} · 软件 ${software}`],
-  ];
-  for (const [pattern, render] of replacements) {
+  for (const [pattern, render] of zhDynamicReplacements) {
     const match = pattern.exec(text);
     if (match) return render(...match.slice(1));
   }
@@ -3118,11 +3122,12 @@ function dynamicTranslation(text: string, language: AdminLanguage): string | und
 }
 
 export function translateText(text: string, language: AdminLanguage): string {
-  if (!text.trim()) return text;
   const value = text.trim();
+  if (!value) return text;
   const translated = language === 'zh' ? chinese[value] ?? dynamicTranslation(value, language) : english[value] ?? dynamicTranslation(value, language);
-  if (!translated) return text;
-  return `${text.slice(0, text.indexOf(value))}${translated}${text.slice(text.indexOf(value) + value.length)}`;
+  if (!translated || translated === value) return text;
+  const start = text.indexOf(value);
+  return start === 0 && value.length === text.length ? translated : `${text.slice(0, start)}${translated}${text.slice(start + value.length)}`;
 }
 
 function currentAdminLanguage(): AdminLanguage {
@@ -3141,13 +3146,26 @@ export function confirmAction(message: string): boolean {
 }
 
 export function translateNode(node: ReactNode, language: AdminLanguage): ReactNode {
+  if (node == null || typeof node === 'boolean' || typeof node === 'number') return node;
   if (typeof node === 'string') return translateText(node, language);
-  if (Array.isArray(node)) return Children.map(node, (child) => translateNode(child, language));
+  if (Array.isArray(node)) {
+    let translated: ReactNode[] | null = null;
+    for (let i = 0; i < node.length; i++) {
+      const child = node[i];
+      const next = translateNode(child, language);
+      if (next !== child && translated === null) translated = node.slice(0, i);
+      if (translated !== null) translated.push(next);
+    }
+    return translated ?? node;
+  }
   if (!isValidElement<{ children?: ReactNode; translate?: string; 'data-no-translate'?: boolean | string }>(node)) return node;
   if (node.props.translate === 'no' || node.props['data-no-translate']) return node;
   if (node.type !== Fragment && typeof node.type !== 'string') return node;
   if (node.type === 'code' || node.type === 'pre' || node.type === 'script' || node.type === 'style') return node;
-  return node.props.children === undefined ? node : cloneElement(node, undefined, translateNode(node.props.children, language));
+  const children = node.props.children;
+  if (children === undefined) return node;
+  const nextChildren = translateNode(children, language);
+  return nextChildren === children ? node : cloneElement(node, undefined, nextChildren);
 }
 
 export function useTranslation() {

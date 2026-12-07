@@ -10,6 +10,7 @@
     "dev": "vite --host 127.0.0.1",
     "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit && vite build",
+    "test:unit": "node --test src/*.test.ts build/*.test.ts",
     "test:e2e": "playwright test"
   },
   "dependencies": {

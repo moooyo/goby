@@ -1,7 +1,7 @@
 import React, { Children, cloneElement, createContext, createElement, isValidElement, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { CSSProperties, ElementType, ReactNode, Ref } from 'react';
 import { createPortal } from 'react-dom';
-import { resolveResponsive, spacing, sxTheme, themeColor, useSx } from './sx';
+import { isResponsiveValue, resolveResponsive, spacing, sxTheme, themeColor, useResponsiveBreakpoint, useSx } from './sx';
 import { translateNode, translateText, useTranslation } from './i18n';
 import './ui.css';
 
@@ -31,7 +31,7 @@ export interface TextFieldProps extends UIProps {
 }
 export interface ChipProps extends UIProps { color?: 'default' | 'primary' | 'secondary' | 'success' | 'warning' | 'error' | 'info'; }
 
-const ignored = new Set(['sx', 'component', 'variant', 'color', 'size', 'align', 'alignItems', 'justifyContent', 'direction', 'spacing', 'divider', 'useFlexGap', 'elevation', 'square', 'fullWidth', 'maxWidth', 'fullScreen', 'disableElevation', 'disableRipple', 'disableFocusRipple', 'edge', 'startIcon', 'endIcon', 'slotProps', 'slots', 'InputProps', 'inputProps', 'InputLabelProps', 'FormHelperTextProps', 'margin', 'noWrap', 'gutterBottom', 'paragraph', 'fontSize', 'label', 'helperText', 'error', 'select', 'multiline', 'minRows', 'maxRows', 'inputRef', 'loading', 'valueLabelDisplay', 'exclusive', 'selectionFollowsFocus', 'scrollButtons', 'allowScrollButtonsMobile', 'icon', 'iconPosition', 'disableGutters', 'disablePadding', 'dense', 'inset', 'secondaryAction', 'primary', 'secondary', 'secondaryTypographyProps', 'primaryTypographyProps', 'keepMounted', 'TransitionProps', 'TransitionComponent', 'PaperProps', 'BackdropProps', 'disableEscapeKeyDown', 'disableEnforceFocus', 'disableRestoreFocus', 'hideBackdrop', 'container', 'anchorEl', 'anchorOrigin', 'transformOrigin', 'anchorReference', 'anchorPosition', 'MenuProps', 'displayEmpty', 'renderValue', 'labelId', 'native', 'onDelete', 'deleteIcon', 'autoHideDuration', 'resumeHideDuration', 'action', 'severity', 'iconMapping', 'in', 'timeout', 'unmountOnExit', 'mountOnEnter', 'orientation', 'expanded', 'defaultExpanded', 'expandIcon', 'disableSticky', 'stickyHeader', 'rowsPerPageOptions', 'labelRowsPerPage', 'labelDisplayedRows', 'getItemAriaLabel', 'onPageChange', 'onRowsPerPageChange', 'showFirstButton', 'showLastButton', 'count', 'page', 'rowsPerPage', 'SelectProps', 'ActionsComponent', 'ToolbarProps', 'TabIndicatorProps', 'TabScrollButtonProps', 'visibleScrollbar', 'wrapped', 'focusVisibleClassName', 'touchRippleRef', 'centerRipple', 'titleAccess', 'htmlColor', 'children', 'control', 'labelPlacement', 'selected', 'hover', 'input', 'indeterminate', 'describeChild', 'placement', 'arrow', 'enterDelay', 'leaveDelay']);
+const ignored = new Set(['sx', 'component', 'variant', 'color', 'size', 'align', 'alignItems', 'justifyContent', 'direction', 'spacing', 'divider', 'elevation', 'square', 'fullWidth', 'maxWidth', 'fullScreen', 'edge', 'startIcon', 'endIcon', 'slotProps', 'InputProps', 'inputProps', 'FormHelperTextProps', 'noWrap', 'gutterBottom', 'paragraph', 'label', 'helperText', 'error', 'select', 'multiline', 'minRows', 'maxRows', 'inputRef', 'loading', 'exclusive', 'scrollButtons', 'allowScrollButtonsMobile', 'icon', 'disableGutters', 'disablePadding', 'primary', 'secondary', 'PaperProps', 'disableEscapeKeyDown', 'disableRestoreFocus', 'anchorEl', 'anchorOrigin', 'renderValue', 'labelId', 'onDelete', 'deleteIcon', 'autoHideDuration', 'action', 'severity', 'in', 'orientation', 'expanded', 'defaultExpanded', 'expandIcon', 'rowsPerPageOptions', 'labelRowsPerPage', 'labelDisplayedRows', 'onPageChange', 'onRowsPerPageChange', 'showFirstButton', 'showLastButton', 'count', 'page', 'rowsPerPage', 'SelectProps', 'children', 'control', 'labelPlacement', 'selected', 'hover', 'input', 'indeterminate', 'describeChild']);
 function nativeProps(props: UIProps): Record<string, any> {
   const result: Record<string, any> = {};
   for (const [key, value] of Object.entries(props)) {
@@ -112,9 +112,11 @@ export function Box(props: UIProps) {
   return createElement(props.component ?? 'div', { ...attributes, ref: props.ref }, content);
 }
 export function Stack(props: UIProps) {
-  const { attributes, content } = usePresentation(props, 'goby-stack MuiStack-root', { display: 'flex', flexDirection: resolveResponsive(props.direction ?? 'column') as CSSProperties['flexDirection'], gap: spacing(resolveResponsive(props.spacing ?? 0)) as CSSProperties['gap'] });
-  if (props.alignItems) attributes.style.alignItems = resolveResponsive(props.alignItems);
-  if (props.justifyContent) attributes.style.justifyContent = resolveResponsive(props.justifyContent);
+  const responsive = isResponsiveValue(props.direction) || isResponsiveValue(props.spacing) || isResponsiveValue(props.alignItems) || isResponsiveValue(props.justifyContent);
+  const width = useResponsiveBreakpoint(responsive);
+  const { attributes, content } = usePresentation(props, 'goby-stack MuiStack-root', { display: 'flex', flexDirection: resolveResponsive(props.direction ?? 'column', width) as CSSProperties['flexDirection'], gap: spacing(resolveResponsive(props.spacing ?? 0, width)) as CSSProperties['gap'] });
+  if (props.alignItems) attributes.style.alignItems = resolveResponsive(props.alignItems, width);
+  if (props.justifyContent) attributes.style.justifyContent = resolveResponsive(props.justifyContent, width);
   const values = Children.toArray(content);
   const children = props.divider ? values.flatMap((child, i) => i ? [isValidElement(props.divider) ? cloneElement(props.divider, { key: `divider-${i}` }) : props.divider, child] : [child]) : content;
   return createElement(props.component ?? 'div', { ...attributes, ref: props.ref }, children);

@@ -1,11 +1,10 @@
+@import '../../shared/tokens.css';
 @property --accent { syntax: '<color>'; inherits: true; initial-value: #e3b46a; }
 :root {
-  color-scheme: dark;
   --bg: #0a0a0b;
-  --ink: #f3f2f0;
   --ink-90: rgba(243,242,240,.9);
   --ink-84: rgba(243,242,240,.84);
-  --ink-72: rgba(243,242,240,.72);
+  --ink-72: var(--ink2);
   --ink-62: rgba(243,242,240,.62);
   --ink-58: rgba(243,242,240,.58);
   --ink-55: rgba(243,242,240,.55);
@@ -15,12 +14,8 @@
   --accent-soft: hsl(36 70% 64% / .16);
   --accent-glow: hsl(36 70% 64% / .42);
   --accent-line: hsl(36 70% 64% / .55);
-  --on-accent: #16130e;
   --gutter: clamp(16px,5vw,72px);
-  --serif: 'Noto Serif SC Variable','Noto Serif SC','Songti SC','STSong',serif;
   --sans: 'PingFang SC','Hiragino Sans GB','Microsoft YaHei',system-ui,-apple-system,sans-serif;
-  --display: 'League Gothic Variable','League Gothic',sans-serif;
-  --mono: 'IBM Plex Mono',monospace;
   --rail-width: clamp(168px,14vw,250px);
   --rail-gap: clamp(12px,1.2vw,18px);
   --focus-dim: 0;
