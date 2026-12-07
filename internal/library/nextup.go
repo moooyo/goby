@@ -62,8 +62,14 @@ func (s *Store) NextUp(ctx context.Context, query NextUpQuery) (ItemResult, erro
 	var prefix string
 	var limitParam, offsetParam int
 	if globalAllFolders {
+		var hasCustomDisplayOrder bool
+		if err := txQueryRowCached(ctx, tx, cacheStmt,
+			`SELECT EXISTS(SELECT 1 FROM series_display_orders WHERE display_order IN ('Dvd','Absolute') LIMIT 1)`).
+			Scan(&hasCustomDisplayOrder); err != nil {
+			return ItemResult{}, fmt.Errorf("check next-up display orders: %w", err)
+		}
 		args = []any{query.UserID}
-		prefix = nextUpGlobalAllFoldersSQL(access)
+		prefix = nextUpGlobalAllFoldersSQL(access, hasCustomDisplayOrder)
 		limitParam, offsetParam = 2, 3
 	} else {
 		args = []any{query.UserID, access.all, access.folders, query.SeriesID, query.ParentID}
@@ -288,56 +294,81 @@ func nextUpCandidateSQL() string {
 // all-folder subjects with no SeriesId or ParentId parameters, allowing
 // PostgreSQL's statement cache to lock onto a generic plan instead of
 // re-planning polymorphic ($2::boolean OR ...) predicates on every bind.
-func nextUpGlobalAllFoldersSQL(access libraryAccess) string {
+func nextUpGlobalAllFoldersSQL(access libraryAccess, hasCustomDisplayOrder bool) string {
+	displayOrderSelect := ""
+	displayOrderJoin := ""
+	displayRankExpr := "NULL::integer"
+	if hasCustomDisplayOrder {
+		displayOrderSelect = `,
+			display_order.display_order,
+			display_order.provider_series_id AS order_provider_series_id,
+			` + seriesDisplayOrderProviderSQL("s") + ` AS series_provider_id`
+		displayOrderJoin = `
+		LEFT JOIN series_display_orders display_order ON display_order.series_id = s.id`
+		displayRankExpr = seriesDisplayOrderRankSQL("s.display_order", "display_entry.ordinal")
+	}
+	displayEntryJoin := ""
+	if hasCustomDisplayOrder {
+		displayEntryJoin = `
+		LEFT JOIN series_display_order_entries display_entry ON display_entry.series_id = tree.series_id
+			AND s.display_order IN ('Dvd','Absolute')
+			AND s.order_provider_series_id = s.series_provider_id
+			AND display_entry.season_number = COALESCE(tree.parent_index_number, tree.season_number)
+			AND display_entry.episode_number = tree.episode_number`
+	}
 	return `WITH RECURSIVE history_episodes AS MATERIALIZED (
-		SELECT ep.id, ep.parent_id, ep.library_id
+		SELECT ep.id, ep.parent_id, ep.library_id,
+			d.played, d.playback_position_ticks, d.play_count, d.last_played_at, d.updated_at
 		FROM user_item_data d
 		JOIN items ep ON ep.id = d.item_id
 		WHERE d.user_id = $1::text
 			AND (d.played OR d.play_count > 0 OR d.playback_position_ticks > 0 OR d.last_played_at IS NOT NULL)
 			AND ep.type = 'Episode' AND NOT ep.is_folder
 			AND ` + access.ordinarySQL("ep") + `
-	), active_series_walk AS (
-		SELECT ep.parent_id AS id, ep.library_id, ARRAY[ep.id, ep.parent_id] AS visited
+	), hop1 AS MATERIALIZED (
+		SELECT ep.id AS ep_id, p1.id AS p1_id, p1.parent_id AS p1_parent_id, p1.library_id, p1.type AS p1_type, p1.is_folder AS p1_folder, p1.sort_name AS p1_sort_name
 		FROM history_episodes ep
-		WHERE ep.parent_id IS NOT NULL AND ep.parent_id <> ep.id
+		JOIN items p1 ON p1.id = ep.parent_id AND p1.library_id = ep.library_id
+		WHERE ep.parent_id IS NOT NULL AND ep.parent_id <> ep.id AND ` + access.ordinarySQL("p1") + `
+	), hop2 AS MATERIALIZED (
+		SELECT h.ep_id, h.p1_id, p2.id AS p2_id, p2.parent_id AS p2_parent_id, p2.library_id, p2.type AS p2_type, p2.is_folder AS p2_folder, p2.sort_name AS p2_sort_name
+		FROM hop1 h
+		JOIN items p2 ON p2.id = h.p1_parent_id AND p2.library_id = h.library_id
+		WHERE h.p1_type <> 'Series' AND h.p1_parent_id IS NOT NULL AND h.p1_parent_id <> h.ep_id AND h.p1_parent_id <> h.p1_id
+			AND ` + access.ordinarySQL("p2") + `
+	), deep_walk AS (
+		SELECT h.p2_parent_id AS id, h.library_id, ARRAY[h.ep_id, h.p1_id, h.p2_id, h.p2_parent_id] AS visited
+		FROM hop2 h
+		WHERE h.p2_type <> 'Series' AND h.p2_parent_id IS NOT NULL AND NOT h.p2_parent_id = ANY(ARRAY[h.ep_id, h.p1_id, h.p2_id])
 		UNION
 		SELECT parent.parent_id, parent.library_id, walk.visited || parent.parent_id
-		FROM active_series_walk walk
+		FROM deep_walk walk
 		JOIN items parent ON parent.id = walk.id AND parent.library_id = walk.library_id
 		WHERE parent.type <> 'Series' AND parent.parent_id IS NOT NULL
 			AND NOT parent.parent_id = ANY(walk.visited) AND ` + access.ordinarySQL("parent") + `
+	), active_series_ids AS (
+		SELECT p1_id AS id FROM hop1 WHERE p1_type = 'Series' AND p1_folder
+		UNION
+		SELECT p2_id AS id FROM hop2 WHERE p2_type = 'Series' AND p2_folder
+		UNION
+		SELECT s.id FROM deep_walk w JOIN items s ON s.id = w.id AND s.library_id = w.library_id
+		WHERE s.type = 'Series' AND s.is_folder AND ` + access.ordinarySQL("s") + `
 	), active_series AS MATERIALIZED (
-		SELECT DISTINCT ON (s.id)
-			s.id, s.library_id, s.sort_name,
-			display_order.display_order,
-			display_order.provider_series_id AS order_provider_series_id,
-			` + seriesDisplayOrderProviderSQL("s") + ` AS series_provider_id
-		FROM active_series_walk walk
-		JOIN items s ON s.id = walk.id AND s.library_id = walk.library_id
-		LEFT JOIN series_display_orders display_order ON display_order.series_id = s.id
-		WHERE s.type = 'Series' AND s.is_folder
-			AND ` + access.ordinarySQL("s") + `
+		SELECT s.id, s.library_id, s.sort_name` + displayOrderSelect + `
+		FROM active_series_ids a
+		JOIN items s ON s.id = a.id` + displayOrderJoin + `
 	), series_tree AS (
 		SELECT s.id AS series_id, s.id AS item_id, s.library_id,
 			NULL::integer AS season_number,
-			s.sort_name AS series_sort_name,
-			s.display_order,
-			s.order_provider_series_id,
-			s.series_provider_id,
 			'Series'::text AS item_type,
 			true AS is_folder,
 			0::integer AS episode_number,
 			NULL::integer AS parent_index_number,
-			s.sort_name AS item_sort_name
+			''::text AS item_sort_name
 		FROM active_series s
 		UNION
 		SELECT parent.series_id, child.id, child.library_id,
 			CASE WHEN child.type = 'Season' THEN child.index_number ELSE parent.season_number END,
-			parent.series_sort_name,
-			parent.display_order,
-			parent.order_provider_series_id,
-			parent.series_provider_id,
 			child.type,
 			child.is_folder,
 			child.index_number,
@@ -345,26 +376,19 @@ func nextUpGlobalAllFoldersSQL(access libraryAccess) string {
 			child.sort_name
 		FROM series_tree parent JOIN items child
 			ON child.parent_id = parent.item_id AND child.library_id = parent.library_id
-		WHERE child.type <> 'Series' AND ` + access.ordinarySQL("child") + `
+		WHERE parent.is_folder AND child.type <> 'Series' AND ` + access.ordinarySQL("child") + `
 	), episode_state AS (
-		SELECT tree.item_id AS id, tree.library_id, tree.series_id, tree.series_sort_name,
+		SELECT tree.item_id AS id, tree.library_id, tree.series_id, s.sort_name AS series_sort_name,
 			COALESCE(tree.parent_index_number, tree.season_number) AS season_number,
 			tree.episode_number, tree.item_sort_name AS sort_name,
-			` + seriesDisplayOrderRankSQL("tree.display_order", "display_entry.ordinal") + ` AS display_rank,
+			` + displayRankExpr + ` AS display_rank,
 			COALESCE(data.played, false) AS played,
 			(NOT COALESCE(data.played, false) AND COALESCE(data.playback_position_ticks, 0) > 0) AS has_partial,
-			(COALESCE(data.played, false) OR COALESCE(data.play_count, 0) > 0
-				OR COALESCE(data.playback_position_ticks, 0) > 0 OR data.last_played_at IS NOT NULL) AS has_history,
-			CASE WHEN COALESCE(data.played, false) OR COALESCE(data.play_count, 0) > 0
-				OR COALESCE(data.playback_position_ticks, 0) > 0 OR data.last_played_at IS NOT NULL
-				THEN COALESCE(data.last_played_at, data.updated_at) END AS activity_at
+			(data.id IS NOT NULL) AS has_history,
+			CASE WHEN data.id IS NOT NULL THEN COALESCE(data.last_played_at, data.updated_at) END AS activity_at
 		FROM series_tree tree
-		LEFT JOIN series_display_order_entries display_entry ON display_entry.series_id = tree.series_id
-			AND tree.display_order IN ('Dvd','Absolute')
-			AND tree.order_provider_series_id = tree.series_provider_id
-			AND display_entry.season_number = COALESCE(tree.parent_index_number, tree.season_number)
-			AND display_entry.episode_number = tree.episode_number
-		LEFT JOIN user_item_data data ON data.user_id = $1::text AND data.item_id = tree.item_id
+		JOIN active_series s ON s.id = tree.series_id` + displayEntryJoin + `
+		LEFT JOIN history_episodes data ON data.id = tree.item_id
 		WHERE tree.item_type = 'Episode' AND NOT tree.is_folder
 	), ordered_episodes AS (
 		SELECT episode_state.*, row_number() OVER (PARTITION BY series_id

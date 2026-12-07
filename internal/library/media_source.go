@@ -25,6 +25,7 @@ type MediaFile struct {
 	ETag                          string
 	Size                          int64
 	ModifiedAt                    time.Time
+	PlaybackPreferences           *PlaybackPreferences
 	primaryReadProof              *primaryMediaReadProof
 }
 

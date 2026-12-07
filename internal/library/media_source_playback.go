@@ -14,35 +14,43 @@ import (
 
 var readPlaybackMediaSourceSingleQuerySQL = `SELECT
 	u.is_administrator, u.is_disabled, u.policy,
-	m.id, m.library_id, m.name, m.type, m.path, m.media,
-	m.relative_path, m.file_identity, m.file_size, m.modified_at,
-	m.root_id, m.root_library_id, m.root_path, m.root_allowed_path, m.root_relative_path, m.binding_revision,
-	m.pub_revision, m.publishing, m.has_extra_or_theme, m.has_any_subtitle,
-	m.intro, m.credits, m.analysis_rev, m.has_intro, m.has_credits
+	CASE WHEN r.id IS NOT NULL THEN i.id END,
+	CASE WHEN r.id IS NOT NULL THEN i.library_id END,
+	CASE WHEN r.id IS NOT NULL THEN i.name END,
+	CASE WHEN r.id IS NOT NULL THEN i.type END,
+	CASE WHEN r.id IS NOT NULL THEN i.path END,
+	CASE WHEN r.id IS NOT NULL THEN i.media END,
+	CASE WHEN r.id IS NOT NULL THEN i.relative_path END,
+	CASE WHEN r.id IS NOT NULL THEN i.file_identity END,
+	CASE WHEN r.id IS NOT NULL THEN i.file_size END,
+	CASE WHEN r.id IS NOT NULL THEN i.modified_at END,
+	r.id, r.library_id, r.path, r.allowed_path, r.relative_path, r.binding_revision,
+	CASE WHEN r.id IS NOT NULL THEN ` + MediaOperationSourceRevisionSQL + ` END,
+	CASE WHEN r.id IS NOT NULL THEN EXISTS (SELECT 1 FROM media_operations publication WHERE publication.source_item_id=i.id
+		AND publication.publication_phase IN ('prepared','catalog_committed')) END,
+	CASE WHEN r.id IS NOT NULL THEN (EXISTS (SELECT 1 FROM item_extra_resources pe WHERE pe.resource_item_id=i.id AND pe.active)
+		OR EXISTS (SELECT 1 FROM item_theme_resources pt WHERE pt.resource_item_id=i.id AND pt.active)) END,
+	CASE WHEN r.id IS NOT NULL THEN (EXISTS(SELECT 1 FROM item_subtitles s WHERE s.item_id=i.id AND s.root_id=i.root_id AND s.active)
+		OR EXISTS(SELECT 1 FROM item_owned_subtitles s WHERE s.item_id=i.id AND s.root_id=i.root_id AND s.active)
+		OR EXISTS(SELECT 1 FROM item_bitmap_subtitles s WHERE s.item_id=i.id AND s.root_id=i.root_id AND s.active)) END,
+	CASE WHEN r.id IS NOT NULL THEN ` + itemIntroColumn + ` END,
+	CASE WHEN r.id IS NOT NULL THEN ` + itemCreditsColumn + ` END,
+	CASE WHEN r.id IS NOT NULL AND i.type IN ('Movie','Episode') THEN ` + introSourceRevisionSQL + ` ELSE '' END,
+	CASE WHEN r.id IS NOT NULL AND i.type='Episode' THEN EXISTS(SELECT 1 FROM analysis_detections ad WHERE ad.item_id=i.id AND ad.auto_published) ELSE false END,
+	CASE WHEN r.id IS NOT NULL AND i.type IN ('Movie','Episode') THEN EXISTS(SELECT 1 FROM analysis_credits_detections acd WHERE acd.item_id=i.id AND acd.auto_published) ELSE false END,
+	COALESCE(d.playback_position_ticks, 0),
+	COALESCE(d.remembered_media_source_id, ''),
+	COALESCE(d.remembered_media_stamp, ''),
+	CASE WHEN r.id IS NULL OR (d.remembered_audio_stream_index IS NULL AND d.remembered_subtitle_stream_index IS NULL) THEN ''
+		ELSE ` + playbackSelectionStampSQL + ` END,
+	d.remembered_audio_stream_index,
+	d.remembered_subtitle_stream_index
 	FROM users u
-	LEFT JOIN LATERAL (
-		SELECT i.id, i.library_id, i.name, i.type, i.path, i.media,
-			i.relative_path, i.file_identity, i.file_size, i.modified_at,
-			r.id AS root_id, r.library_id AS root_library_id, r.path AS root_path,
-			r.allowed_path AS root_allowed_path, r.relative_path AS root_relative_path, r.binding_revision,
-			` + MediaOperationSourceRevisionSQL + ` AS pub_revision,
-			EXISTS (SELECT 1 FROM media_operations publication WHERE publication.source_item_id=i.id
-				AND publication.publication_phase IN ('prepared','catalog_committed')) AS publishing,
-			(EXISTS (SELECT 1 FROM item_extra_resources pe WHERE pe.resource_item_id=i.id AND pe.active)
-				OR EXISTS (SELECT 1 FROM item_theme_resources pt WHERE pt.resource_item_id=i.id AND pt.active)) AS has_extra_or_theme,
-			(EXISTS(SELECT 1 FROM item_subtitles s WHERE s.item_id=i.id AND s.root_id=i.root_id AND s.active)
-				OR EXISTS(SELECT 1 FROM item_owned_subtitles s WHERE s.item_id=i.id AND s.root_id=i.root_id AND s.active)
-				OR EXISTS(SELECT 1 FROM item_bitmap_subtitles s WHERE s.item_id=i.id AND s.root_id=i.root_id AND s.active)) AS has_any_subtitle,
-			` + itemIntroColumn + ` AS intro,
-			` + itemCreditsColumn + ` AS credits,
-			CASE WHEN i.type IN ('Movie','Episode') THEN ` + introSourceRevisionSQL + ` ELSE '' END AS analysis_rev,
-			CASE WHEN i.type='Episode' THEN EXISTS(SELECT 1 FROM analysis_detections ad WHERE ad.item_id=i.id AND ad.auto_published) ELSE false END AS has_intro,
-			CASE WHEN i.type IN ('Movie','Episode') THEN EXISTS(SELECT 1 FROM analysis_credits_detections acd WHERE acd.item_id=i.id AND acd.auto_published) ELSE false END AS has_credits
-		FROM items i JOIN library_roots r ON r.id = i.root_id AND r.library_id = i.library_id
-		WHERE i.id = $2 AND NOT i.is_folder AND i.media IS NOT NULL
+	LEFT JOIN items i ON i.id = $2 AND NOT i.is_folder AND i.media IS NOT NULL
 		AND i.type IN ('Movie', 'Episode', 'Video', 'Audio')
 		AND ` + directItemSQL("i") + `
-	) m ON true
+	LEFT JOIN library_roots r ON r.id = i.root_id AND r.library_id = i.library_id
+	LEFT JOIN user_item_data d ON r.id IS NOT NULL AND d.user_id = u.id AND d.item_id = i.id
 	WHERE u.id = $1`
 
 // OpenPlaybackMediaFor opens an authorized primary media source for PlaybackInfo
@@ -111,6 +119,12 @@ func (s *Store) readPlaybackMediaSourceSingleQuery(ctx context.Context, subject 
 		analysisSourceRevision  *string
 		hasDetectedIntro        *bool
 		hasDetectedCredits      *bool
+		resumeTicks             int64
+		storedSource            string
+		storedStamp             string
+		currentStamp            string
+		audioStreamIndex        *int
+		subtitleStreamIndex     *int
 	)
 	err = poolQueryRowCached(ctx, s.pool, readPlaybackMediaSourceSingleQuerySQL, subject.UserID, itemID).Scan(
 		&administrator, &disabled, &policyRaw,
@@ -119,6 +133,7 @@ func (s *Store) readPlaybackMediaSourceSingleQuery(ctx context.Context, subject 
 		&rootID, &rootLibraryID, &rootPath, &rootAllowedPath, &rootRelativePath, &rootBindingRevision,
 		&publicationRevision, &publishing, &hasExtraOrTheme, &hasAnySubtitle,
 		&encodedIntro, &encodedCredits, &analysisSourceRevision, &hasDetectedIntro, &hasDetectedCredits,
+		&resumeTicks, &storedSource, &storedStamp, &currentStamp, &audioStreamIndex, &subtitleStreamIndex,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return indexedMediaSource{}, true, ErrForbidden
@@ -208,6 +223,15 @@ func (s *Store) readPlaybackMediaSourceSingleQuery(ctx context.Context, subject 
 	if err != nil {
 		return indexedMediaSource{}, true, err
 	}
+	prefs := PlaybackPreferences{
+		ResumeTicks:         resumeTicks,
+		AudioStreamIndex:    audioStreamIndex,
+		SubtitleStreamIndex: subtitleStreamIndex,
+	}
+	if snapshot.mediaFile.SourceID != storedSource || currentStamp == "" || currentStamp != storedStamp {
+		prefs.AudioStreamIndex, prefs.SubtitleStreamIndex = nil, nil
+	}
+	snapshot.mediaFile.PlaybackPreferences = &prefs
 	snapshot, err = finishIndexedMediaSourceSnapshot(snapshot)
 	if err != nil {
 		return indexedMediaSource{}, true, err

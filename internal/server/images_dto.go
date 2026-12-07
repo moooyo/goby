@@ -27,15 +27,25 @@ func (s *Server) applyIndexedImages(w http.ResponseWriter, r *http.Request, user
 	subject := requestLibrarySubject(r, userID)
 	for start := 0; start < len(items); start += 256 {
 		ids := make([]string, 0, min(256, len(items)-start))
+		allCollectionFolders := true
 		for _, item := range items[start:min(start+256, len(items))] {
 			if id, ok := item["Id"].(string); ok && id != "" {
 				ids = append(ids, id)
+				if item["Type"] != "CollectionFolder" {
+					allCollectionFolders = false
+				}
 			}
 		}
 		if len(ids) == 0 {
 			continue
 		}
-		batch, err := s.library.ImagesForItemsFor(r.Context(), subject, ids)
+		var batch map[string][]library.Image
+		var err error
+		if allCollectionFolders {
+			batch, err = s.library.ImagesForCollectionFoldersFor(r.Context(), subject, ids)
+		} else {
+			batch, err = s.library.ImagesForItemsFor(r.Context(), subject, ids)
+		}
 		if err != nil {
 			s.libraryError(w, r, err)
 			return false
