@@ -247,6 +247,7 @@ type Store struct {
 	timeUpdateCoalesced  timeUpdateBatcher
 	timeUpdateFlushed    timeUpdateBatcher
 	runtimeEpochs        runtimeEpochVerifier
+	musicCatalog         musicCatalogCache
 
 	catalogListener      atomic.Pointer[catalogChangeListener]
 	catalogChangesClosed atomic.Bool

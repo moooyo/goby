@@ -43,31 +43,42 @@ func (s *Store) beginPlayedStateWrite(ctx context.Context, subject Subject, item
 // Duplicate entry IDs and overlapping album/series references never multiply
 // a media item's personal playback state. UNION also terminates corrupt cycles.
 func collectionUserDataDescendantsSQL(rootQuery string, access libraryAccess) string {
+	return collectionUserDataDescendantsSQLWithParameters(rootQuery, access, nil)
+}
+
+func collectionUserDataDescendantsSQLWithParameters(rootQuery string, access libraryAccess, parameters *policySQLParameters) string {
+	ordinaryRoot := access.ordinarySQLWithParameters("root_item", parameters)
+	ordinaryChild := access.ordinarySQLWithParameters("child", parameters)
 	return `WITH RECURSIVE roots AS (` + rootQuery + `), collection_userdata_descendants AS (
-		SELECT roots.id AS root_id,roots.id AS item_id,roots.library_id FROM roots
+		SELECT roots.id AS root_id,roots.id AS item_id,roots.library_id,root_item.type,root_item.is_folder
+		FROM roots JOIN items root_item ON root_item.id=roots.id AND root_item.library_id=roots.library_id
+		WHERE ` + ordinaryRoot + `
 		UNION
-		SELECT walk.root_id,child.id,child.library_id
-		FROM collection_userdata_descendants walk JOIN items parent ON parent.id=walk.item_id AND parent.library_id=walk.library_id
+		SELECT walk.root_id,child.id,child.library_id,child.type,child.is_folder
+		FROM collection_userdata_descendants walk
 		JOIN LATERAL (
-			SELECT physical.id FROM items physical WHERE physical.parent_id=parent.id AND physical.library_id=parent.library_id
-				AND parent.type NOT IN ('Playlist','BoxSet')
-			UNION SELECT membership.item_id FROM media_collection_entries membership
-				WHERE membership.collection_id=parent.id AND parent.type IN ('Playlist','BoxSet')
+			SELECT physical.id FROM items physical
+			WHERE walk.type NOT IN ('Playlist','BoxSet')
+				AND physical.parent_id=walk.item_id AND physical.library_id=walk.library_id
+			UNION ALL
+			SELECT membership.item_id FROM media_collection_entries membership
+			WHERE walk.type IN ('Playlist','BoxSet')
+				AND membership.collection_id=walk.item_id
 		) relationship ON true JOIN items child ON child.id=relationship.id
-		WHERE ` + access.ordinarySQL("parent") + ` AND ` + access.ordinarySQL("child") + `
+		WHERE walk.is_folder AND ` + ordinaryChild + `
 	) `
 }
 
 func collectionUserDataCountsSQL(rootQuery string, userParameter int, access libraryAccess) string {
 	// Recursive UNION already deduplicates each root/item/library tuple, and
-	// both joins below are unique. A NULL leaf must still contribute zero.
+	// child authorization/type/folder flags were already verified when each
+	// descendant entered the CTE. A NULL leaf must still contribute zero.
 	return collectionUserDataDescendantsSQL(rootQuery, access) + fmt.Sprintf(`SELECT roots.id,
-		count(leaf.id) AS total_count,
-		count(leaf.id) FILTER (WHERE NOT COALESCE(user_data.played,false)) AS unplayed_count
+		count(descendant.item_id) FILTER (WHERE descendant.item_id<>roots.id AND NOT descendant.is_folder AND descendant.type IN (`+userDataPlayableTypesSQL+`)) AS total_count,
+		count(descendant.item_id) FILTER (WHERE descendant.item_id<>roots.id AND NOT descendant.is_folder AND descendant.type IN (`+userDataPlayableTypesSQL+`) AND NOT COALESCE(user_data.played,false)) AS unplayed_count
 		FROM roots LEFT JOIN collection_userdata_descendants descendant ON descendant.root_id=roots.id
-		LEFT JOIN items leaf ON leaf.id=descendant.item_id AND leaf.library_id=descendant.library_id
-			AND leaf.id<>roots.id AND NOT leaf.is_folder AND leaf.type IN (`+userDataPlayableTypesSQL+`) AND `+access.ordinarySQL("leaf")+`
-		LEFT JOIN user_item_data user_data ON user_data.item_id=leaf.id AND user_data.user_id=$%d::text
+		LEFT JOIN user_item_data user_data ON user_data.item_id=descendant.item_id AND user_data.user_id=$%d::text
+			AND descendant.item_id<>roots.id AND NOT descendant.is_folder AND descendant.type IN (`+userDataPlayableTypesSQL+`)
 		GROUP BY roots.id`, userParameter)
 }
 
@@ -76,9 +87,104 @@ func deriveCollectionUserData(ctx context.Context, tx pgx.Tx, userID string, dat
 	for id := range data {
 		ids = append(ids, id)
 	}
+	args := []any{ids, userID}
+	var policyParams *policySQLParameters
+	if access.hasShareableParameterizedPolicySQL() && !access.administrator && !access.noCollections {
+		if access.userID == userID {
+			policyParams = &policySQLParameters{
+				positions: map[string]string{"user": "$2::text"},
+			}
+		} else {
+			args = append(args, access.userID)
+			policyParams = &policySQLParameters{
+				positions: map[string]string{"user": "$3::text"},
+			}
+		}
+	}
 	rootQuery := `SELECT i.id,i.library_id FROM items i WHERE i.id=ANY($1::text[])
-		AND i.is_folder AND i.type IN ('Playlist','BoxSet') AND ` + access.ordinarySQL("i")
-	rows, err := tx.Query(ctx, collectionUserDataCountsSQL(rootQuery, 2, access), ids, userID)
+		AND i.is_folder AND i.type IN ('Playlist','BoxSet') AND ` + access.ordinarySQLWithParameters("i", policyParams)
+	ordinaryChild := access.ordinarySQLWithParameters("child", policyParams)
+	// Single-scan batch collection user-data aggregation:
+	// 1. Scan root collection entries ONCE and verify distinct target items ONCE.
+	// 2. For flat playlists (zero folder entries), sub_folders/sub_edges are empty
+	//    and zero recursive expansions occur.
+	// 3. For nested BoxSets/albums, expand each distinct subfolder ONCE across all
+	//    roots, then walk (root_id, item_id) purely in memory and aggregate per
+	//    root_id before joining back to roots.
+	statement := `WITH RECURSIVE roots AS (` + rootQuery + `), root_entries AS MATERIALIZED (
+		SELECT e.collection_id AS root_id, e.item_id
+		FROM media_collection_entries e
+		WHERE e.collection_id IN (SELECT id FROM roots)
+	), root_visible AS MATERIALIZED (
+		SELECT child.id, child.library_id, child.type, child.is_folder,
+			(NOT child.is_folder AND child.type IN (` + userDataPlayableTypesSQL + `)) AS is_playable
+		FROM (SELECT DISTINCT item_id FROM root_entries) d
+		JOIN items child ON child.id=d.item_id
+		WHERE ` + ordinaryChild + `
+	), sub_folders AS (
+		SELECT rv.id AS item_id, rv.library_id, rv.type
+		FROM root_visible rv
+		WHERE rv.is_folder
+		UNION
+		SELECT child.id, child.library_id, child.type
+		FROM sub_folders sf
+		JOIN LATERAL (
+			SELECT physical.id FROM items physical
+			WHERE sf.type NOT IN ('Playlist','BoxSet')
+				AND physical.parent_id=sf.item_id AND physical.library_id=sf.library_id AND physical.is_folder
+			UNION ALL
+			SELECT membership.item_id FROM media_collection_entries membership
+			WHERE sf.type IN ('Playlist','BoxSet')
+				AND membership.collection_id=sf.item_id
+		) relationship ON true
+		JOIN items child ON child.id=relationship.id
+		WHERE child.is_folder AND ` + ordinaryChild + `
+	), sub_raw_edges AS MATERIALIZED (
+		SELECT sf.item_id AS parent_id, relationship.child_id
+		FROM sub_folders sf
+		JOIN LATERAL (
+			SELECT physical.id AS child_id FROM items physical
+			WHERE sf.type NOT IN ('Playlist','BoxSet')
+				AND physical.parent_id=sf.item_id AND physical.library_id=sf.library_id
+			UNION ALL
+			SELECT membership.item_id AS child_id FROM media_collection_entries membership
+			WHERE sf.type IN ('Playlist','BoxSet')
+				AND membership.collection_id=sf.item_id
+		) relationship ON true
+	), sub_visible AS MATERIALIZED (
+		SELECT child.id, child.is_folder,
+			(NOT child.is_folder AND child.type IN (` + userDataPlayableTypesSQL + `)) AS is_playable
+		FROM (SELECT DISTINCT child_id FROM sub_raw_edges) d
+		JOIN items child ON child.id=d.child_id
+		WHERE ` + ordinaryChild + `
+	), sub_edges AS MATERIALIZED (
+		SELECT DISTINCT sre.parent_id, sv.id AS child_id, sv.is_folder, sv.is_playable
+		FROM sub_raw_edges sre
+		JOIN sub_visible sv ON sv.id=sre.child_id
+	), collection_userdata_descendants AS (
+		SELECT re.root_id, rv.id AS item_id, rv.is_folder, rv.is_playable
+		FROM root_entries re
+		JOIN root_visible rv ON rv.id=re.item_id
+		UNION
+		SELECT walk.root_id, se.child_id, se.is_folder, se.is_playable
+		FROM collection_userdata_descendants walk
+		JOIN sub_edges se ON se.parent_id=walk.item_id
+		WHERE walk.is_folder
+	), user_played AS MATERIALIZED (
+		SELECT item_id FROM user_item_data WHERE user_id=$2::text AND played
+	), root_totals AS (
+		SELECT d.root_id,
+			count(*) AS total_count,
+			count(*) FILTER (WHERE up.item_id IS NULL) AS unplayed_count
+		FROM collection_userdata_descendants d
+		LEFT JOIN user_played up ON up.item_id=d.item_id
+		WHERE d.is_playable AND d.item_id<>d.root_id
+		GROUP BY d.root_id
+	) SELECT roots.id,
+		COALESCE(rt.total_count, 0) AS total_count,
+		COALESCE(rt.unplayed_count, 0) AS unplayed_count
+		FROM roots LEFT JOIN root_totals rt ON rt.root_id=roots.id`
+	rows, err := tx.Query(ctx, statement, args...)
 	if err != nil {
 		return fmt.Errorf("query collection user data: %w", err)
 	}
