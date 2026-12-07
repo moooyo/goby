@@ -340,11 +340,23 @@ func currentPlaySessionWithLock(ctx context.Context, tx pgx.Tx, owner PlaybackOw
 	if lock {
 		lockClause = " FOR UPDATE"
 	}
-	session, err := scanPlaySession(tx.QueryRow(ctx, "SELECT "+playSessionColumns+` FROM play_sessions
-		WHERE user_id IS NOT DISTINCT FROM NULLIF($1, '') AND auth_session_id = $2 AND device_id = $3 AND item_id = $4 AND media_source_id = $5
-		AND application_client_id IS NOT DISTINCT FROM NULLIF($6, '')
-		AND NOT client_correlated `+
-		filter+" ORDER BY "+order+" LIMIT 1"+lockClause, owner.UserID, owner.SessionID, owner.DeviceID, itemID, sourceID, owner.ApplicationClientID))
+	var row pgx.Row
+	if !owner.ApplicationKey && owner.UserID != "" && owner.ApplicationClientID == "" {
+		// Ordinary user queries match play_sessions_current_source_idx directly
+		// instead of falling back to BitmapAnd due to IS NOT DISTINCT FROM.
+		row = tx.QueryRow(ctx, "SELECT "+playSessionColumns+` FROM play_sessions
+			WHERE user_id = $1 AND auth_session_id = $2 AND device_id = $3 AND item_id = $4 AND media_source_id = $5
+			AND application_client_id IS NULL
+			AND NOT client_correlated `+
+			filter+" ORDER BY "+order+" LIMIT 1"+lockClause, owner.UserID, owner.SessionID, owner.DeviceID, itemID, sourceID)
+	} else {
+		row = tx.QueryRow(ctx, "SELECT "+playSessionColumns+` FROM play_sessions
+			WHERE user_id IS NOT DISTINCT FROM NULLIF($1, '') AND auth_session_id = $2 AND device_id = $3 AND item_id = $4 AND media_source_id = $5
+			AND application_client_id IS NOT DISTINCT FROM NULLIF($6, '')
+			AND NOT client_correlated `+
+			filter+" ORDER BY "+order+" LIMIT 1"+lockClause, owner.UserID, owner.SessionID, owner.DeviceID, itemID, sourceID, owner.ApplicationClientID)
+	}
+	session, err := scanPlaySession(row)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return PlaySession{}, ErrNotFound
 	}
@@ -417,35 +429,37 @@ func playbackUserDataSnapshot(ctx context.Context, tx pgx.Tx, owner PlaybackOwne
 }
 
 func activeOrNewPlayback(ctx context.Context, tx pgx.Tx, owner PlaybackOwner, item stateItem, sourceID string, data UserData) (PlaySession, error) {
-	return activeOrNewPlaybackMode(ctx, tx, owner, item, sourceID, data, false)
+	session, _, err := activeOrNewPlaybackMode(ctx, tx, owner, item, sourceID, data, false)
+	return session, err
 }
 
-func activeOrNewPlaybackMode(ctx context.Context, tx pgx.Tx, owner PlaybackOwner, item stateItem, sourceID string, data UserData, dynamic bool) (PlaySession, error) {
+func activeOrNewPlaybackMode(ctx context.Context, tx pgx.Tx, owner PlaybackOwner, item stateItem, sourceID string, data UserData, dynamic bool) (PlaySession, bool, error) {
 	// Select by active state without an expiry predicate, then decide while the
 	// row is locked. A deadline crossing between SQL statements cannot hide an
 	// active-state row that still occupies the unique source key.
 	session, err := currentPlaySession(ctx, tx, owner, item.id, sourceID, false)
 	if err == nil && session.live {
 		if session.IsDynamic != dynamic {
-			return PlaySession{}, ErrSourceChanged
+			return PlaySession{}, false, ErrSourceChanged
 		}
-		return session, nil
+		return session, false, nil
 	}
 	if err != nil && !errors.Is(err, ErrNotFound) {
-		return PlaySession{}, err
+		return PlaySession{}, false, err
 	}
 	if err == nil {
 		if _, err := tx.Exec(ctx, `UPDATE play_sessions SET state = 'Expired',
 			stopped_at = COALESCE(stopped_at, clock_timestamp()), updated_at = clock_timestamp() WHERE id = $1`, session.ID); err != nil {
-			return PlaySession{}, err
+			return PlaySession{}, false, err
 		}
 	}
 	session, err = createPlaySession(ctx, tx, owner, item, sourceID, data)
 	if err != nil || !dynamic {
-		return session, err
+		return session, err == nil, err
 	}
-	return scanPlaySession(tx.QueryRow(ctx, `UPDATE play_sessions SET is_dynamic=true,
+	session, err = scanPlaySession(tx.QueryRow(ctx, `UPDATE play_sessions SET is_dynamic=true,
 		position_ticks=0, duration_ticks=0 WHERE id=$1 RETURNING `+playSessionColumns, session.ID))
+	return session, err == nil, err
 }
 
 func (s *Store) PreparePlayback(ctx context.Context, owner PlaybackOwner, itemID, mediaSourceID, currentPlaySessionID string) (PlaySession, error) {
@@ -531,6 +545,11 @@ func (s *Store) preparePlaybackMode(ctx context.Context, owner PlaybackOwner, it
 		} else if handled {
 			return session, nil
 		}
+		if session, handled, err := s.tryCreatePreparedPlaybackFastPath(ctx, owner, itemID, mediaSourceID); err != nil {
+			return PlaySession{}, err
+		} else if handled {
+			return session, nil
+		}
 	}
 	if err := s.cleanupPlaybackIfNeeded(ctx, owner); err != nil {
 		return PlaySession{}, err
@@ -565,6 +584,7 @@ func (s *Store) preparePlaybackMode(ctx context.Context, owner PlaybackOwner, it
 		}
 	}
 	var session PlaySession
+	var freshlyCreated bool
 	if currentPlaySessionID != "" {
 		session, err = readOwnedPlaySession(ctx, tx, owner, currentPlaySessionID, true)
 		if errors.Is(err, ErrNotFound) && createReference && !strings.HasPrefix(currentPlaySessionID, "play_") {
@@ -576,6 +596,7 @@ func (s *Store) preparePlaybackMode(ctx context.Context, owner PlaybackOwner, it
 			}
 			if !exists {
 				session, err = createCorrelatedPlayback(ctx, tx, owner, item, sourceID, data, currentPlaySessionID)
+				freshlyCreated = err == nil && !dynamic
 			}
 		}
 		if err != nil || session.ItemID != itemID || session.MediaSourceID != sourceID || session.State == "Stopped" || session.State == "Expired" || !session.live {
@@ -585,7 +606,7 @@ func (s *Store) preparePlaybackMode(ctx context.Context, owner PlaybackOwner, it
 			return PlaySession{}, ErrNotFound
 		}
 	} else {
-		session, err = activeOrNewPlaybackMode(ctx, tx, owner, item, sourceID, data, dynamic)
+		session, freshlyCreated, err = activeOrNewPlaybackMode(ctx, tx, owner, item, sourceID, data, dynamic)
 		if err != nil {
 			return PlaySession{}, err
 		}
@@ -597,9 +618,11 @@ func (s *Store) preparePlaybackMode(ctx context.Context, owner PlaybackOwner, it
 	if dynamic {
 		duration = 0
 	}
-	session, err = scanPlaySession(txQueryRowCached(ctx, tx, cacheStmt, refreshPreparedPlaySessionSQL, session.ID, duration, dynamic))
-	if err != nil {
-		return PlaySession{}, fmt.Errorf("refresh prepared playback session: %w", err)
+	if !freshlyCreated {
+		session, err = scanPlaySession(txQueryRowCached(ctx, tx, cacheStmt, refreshPreparedPlaySessionSQL, session.ID, duration, dynamic))
+		if err != nil {
+			return PlaySession{}, fmt.Errorf("refresh prepared playback session: %w", err)
+		}
 	}
 	if err := commitPlaybackWrite(ctx, tx, owner); err != nil {
 		return PlaySession{}, fmt.Errorf("commit prepared playback session: %w", err)
@@ -895,6 +918,24 @@ func (s *Store) reportPlaybackValidatedStop(ctx context.Context, owner PlaybackO
 	if event == "Progress" && strings.EqualFold(report.EventName, "TimeUpdate") && !report.IsPaused &&
 		!owner.ApplicationKey && report.PlaySessionID != "" && pool == s.pool && validPlaybackOwner(owner) {
 		if session, data, handled, err := s.tryCoalescedTimeUpdateFastPath(ctx, owner, report, playerStatePatch); err != nil {
+			return PlaySession{}, UserData{}, err
+		} else if handled {
+			return session, data, nil
+		}
+	}
+	if event == "Started" && !owner.ApplicationKey && strings.HasPrefix(report.PlaySessionID, "play_") &&
+		pool == s.pool && validPlaybackOwner(owner) &&
+		(report.PlayerState == nil || (report.PlayerState.AudioStreamIndex == nil && report.PlayerState.SubtitleStreamIndex == nil)) {
+		if session, data, handled, err := s.tryStartedFastPath(ctx, owner, report, playerStatePatch); err != nil {
+			return PlaySession{}, UserData{}, err
+		} else if handled {
+			return session, data, nil
+		}
+	}
+	if event == "Stopped" && factory == nil && !owner.ApplicationKey && strings.HasPrefix(report.PlaySessionID, "play_") &&
+		validPlaybackOwner(owner) &&
+		(report.PlayerState == nil || (report.PlayerState.AudioStreamIndex == nil && report.PlayerState.SubtitleStreamIndex == nil)) {
+		if session, data, handled, err := s.tryStoppedFastPath(ctx, pool, owner, report, playerStatePatch); err != nil {
 			return PlaySession{}, UserData{}, err
 		} else if handled {
 			return session, data, nil

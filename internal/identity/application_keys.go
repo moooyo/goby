@@ -95,10 +95,9 @@ const resolveEmbyWithPeerSQL = `WITH credential AS MATERIALIZED (
 	SELECT u.id, u.name, u.is_administrator, u.is_disabled, u.has_password,
 		u.created_at, u.policy, u.configuration, u.local_password_hash IS NOT NULL,
 		u.profile_pin_ciphertext IS NOT NULL, s.id, s.client_name, s.device_id,
-		COALESCE(d.custom_name, s.device_name), s.client_version, s.kind,
+		COALESCE(CASE WHEN s.device_registry_id IS NOT NULL THEN (SELECT d.custom_name FROM devices d WHERE d.id = s.device_registry_id AND d.deleted_at IS NULL) END, s.device_name), s.client_version, s.kind,
 		s.expires_at, s.last_seen_at, 0::bigint, ''::text, clock_timestamp()
 	FROM credential s JOIN users u ON u.id = s.user_id
-	LEFT JOIN devices d ON d.id = s.device_registry_id AND d.deleted_at IS NULL
 	WHERE s.kind = 'emby' AND s.expires_at > clock_timestamp() AND NOT u.is_disabled
 	AND (NOT s.local_auth OR $2)
 	UNION ALL

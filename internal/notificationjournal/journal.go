@@ -76,7 +76,7 @@ func record(ctx context.Context, tx Executor, id, kind, user string, refs []Refe
 		raw = []byte("[]")
 		resync = true
 	}
-	_, err = tx.Exec(ctx, `SELECT goby_record_notification_source($1,$2,NULLIF($3,''),$4::jsonb,$5,$6)`, id, kind, user, raw, recursive, resync)
+	_, err = tx.Exec(ctx, `SELECT goby_record_notification_source($1,$2,NULLIF($3,''),$4::jsonb,$5,$6) WHERE EXISTS (SELECT 1 FROM notification_transport nt WHERE nt.id = 1 AND nt.enabled)`, id, kind, user, raw, recursive, resync)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}

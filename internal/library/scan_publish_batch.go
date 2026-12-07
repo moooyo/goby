@@ -594,7 +594,7 @@ func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (com
 		if (item.itemType == "Audio" && item.hasMusicSource) || item.inlineAbsentEmbedded ||
 			item.deferred.nfoRecovery != nil ||
 			(item.deferred.nfoCheck != scanNFOUnchanged && item.deferred.nfoCheck != scanNFOPending) ||
-			item.deferred.recheckOnly || !item.deferred.pending() ||
+			item.deferred.recheckOnly ||
 			item.audioTiming || len(item.dolbyVision) != 0 {
 			allPipelineable = false
 			break
@@ -703,17 +703,19 @@ func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (com
 		localHashes := make([]string, n)
 		localPaths := make([]string, n)
 
-		metaDirIDs := make([]string, n)
-		metaIndexes := make([]int32, n)
-		metaParentIndexes := make([]int32, n)
-		metaParentDefs := make([]bool, n)
-		metaNFOFlags := make([]bool, n)
-		metaImageFlags := make([]bool, n)
-		metaOnlineFlags := make([]bool, n)
-		metaPreserveFlags := make([]bool, n)
+		var metaItemIDs []string
+		var metaDirIDs []string
+		var metaIndexes []int32
+		var metaParentIndexes []int32
+		var metaParentDefs []bool
+		var metaNFOFlags []bool
+		var metaImageFlags []bool
+		var metaOnlineFlags []bool
+		var metaPreserveFlags []bool
 
 		var seekItemIDs []string
-		var syncSortItems []*preparedBatchMedia
+		var syncSortIDs []string
+		var syncSortNames []string
 		var pendingNFOTargets []metadataIngestTarget
 
 		var subItemIDs, subRootIDs, subRelPaths, subFileIDs, subHashes []string
@@ -743,7 +745,8 @@ func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (com
 			localPaths[idx] = item.local.path
 
 			if !(emptySortRemoveWords && item.sortName == strings.ToLower(item.name)) {
-				syncSortItems = append(syncSortItems, item)
+				syncSortIDs = append(syncSortIDs, item.id)
+				syncSortNames = append(syncSortNames, item.name)
 			}
 
 			nfoFlag := item.deferred.nfo
@@ -753,14 +756,17 @@ func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (com
 				preserveNFO = false
 				pendingNFOTargets = append(pendingNFOTargets, metadataIngestTarget{id: item.id, parentID: item.parentID, folder: false})
 			}
-			metaDirIDs[idx] = item.deferred.directoryIdentity
-			metaIndexes[idx] = int32(item.deferred.index)
-			metaParentIndexes[idx] = int32(item.deferred.parentIndex)
-			metaParentDefs[idx] = item.deferred.parentDefined
-			metaNFOFlags[idx] = nfoFlag
-			metaImageFlags[idx] = item.deferred.images
-			metaOnlineFlags[idx] = item.deferred.online
-			metaPreserveFlags[idx] = preserveNFO
+			if nfoFlag || item.deferred.images || item.deferred.online {
+				metaItemIDs = append(metaItemIDs, item.id)
+				metaDirIDs = append(metaDirIDs, item.deferred.directoryIdentity)
+				metaIndexes = append(metaIndexes, int32(item.deferred.index))
+				metaParentIndexes = append(metaParentIndexes, int32(item.deferred.parentIndex))
+				metaParentDefs = append(metaParentDefs, item.deferred.parentDefined)
+				metaNFOFlags = append(metaNFOFlags, nfoFlag)
+				metaImageFlags = append(metaImageFlags, item.deferred.images)
+				metaOnlineFlags = append(metaOnlineFlags, item.deferred.online)
+				metaPreserveFlags = append(metaPreserveFlags, preserveNFO)
+			}
 
 			if item.seek {
 				seekItemIDs = append(seekItemIDs, item.id)
@@ -811,10 +817,13 @@ func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (com
 			itemIDs, parentIDs, names, sortNames, itemTypes, fullPaths, relPaths,
 			indexNums, parentIndexNums, mediaJSONs, fileIDs, fileSizes, modTimes,
 			overviews, localHashes, localPaths)
-		for _, item := range syncSortItems {
-			batch.Queue(`WITH generated AS (
-				SELECT goby_generated_sort_name($2, sort_remove_words, false) AS sort_name
-				FROM managed_settings WHERE id = 1
+		if len(syncSortIDs) > 0 {
+			batch.Queue(`WITH words AS MATERIALIZED (
+				SELECT sort_remove_words FROM managed_settings WHERE id = 1
+			), generated AS MATERIALIZED (
+				SELECT u.id, goby_generated_sort_name(u.name, words.sort_remove_words, false) AS sort_name
+				FROM unnest($1::text[], $2::text[]) AS u(id, name)
+				CROSS JOIN words
 			), updated_meta AS (
 				UPDATE item_metadata_state ms
 				SET automatic = jsonb_set(ms.automatic, '{SortName}', to_jsonb(generated.sort_name)),
@@ -822,20 +831,20 @@ func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (com
 					revision = ms.revision + CASE WHEN ms.automatic->>'SortName' IS DISTINCT FROM generated.sort_name THEN 1 ELSE 0 END,
 					updated_at = CASE WHEN ms.automatic->>'SortName' IS DISTINCT FROM generated.sort_name THEN clock_timestamp() ELSE ms.updated_at END
 				FROM generated
-				WHERE ms.item_id = $1
+				WHERE ms.item_id = generated.id
 				  AND (ms.automatic->>'SortName' IS DISTINCT FROM generated.sort_name OR ms.automatic_sort_name_explicit)
-			), updated_item AS (
-				UPDATE items i
-				SET sort_name = generated.sort_name,
-					updated_at = clock_timestamp()
-				FROM generated
-				WHERE i.id = $1 AND i.sort_name IS DISTINCT FROM generated.sort_name
 			)
-			SELECT sort_name FROM generated`, item.id, item.name)
+			UPDATE items i
+			SET sort_name = generated.sort_name,
+				updated_at = clock_timestamp()
+			FROM generated
+			WHERE i.id = generated.id AND i.sort_name IS DISTINCT FROM generated.sort_name`, syncSortIDs, syncSortNames)
 		}
-		batch.Queue(insertBulkLocalMetadataSQL,
-			state.task.job.ID, itemIDs, metaDirIDs, metaIndexes, metaParentIndexes,
-			metaParentDefs, metaNFOFlags, metaImageFlags, metaOnlineFlags, metaPreserveFlags)
+		if len(metaItemIDs) > 0 {
+			batch.Queue(insertBulkLocalMetadataSQL,
+				state.task.job.ID, metaItemIDs, metaDirIDs, metaIndexes, metaParentIndexes,
+				metaParentDefs, metaNFOFlags, metaImageFlags, metaOnlineFlags, metaPreserveFlags)
+		}
 		if len(seekItemIDs) > 0 {
 			batch.Queue(insertBulkVideoSeekSQL, seekItemIDs, state.task.job.ID, media.VideoSeekIndexVersion)
 		}
@@ -851,16 +860,17 @@ func (state *scanState) publishFreshMediaBatch(items []*preparedBatchMedia) (com
 			_ = results.Close()
 			return false, false, errScanBatchFallback
 		}
-		for range syncSortItems {
-			var generated string
-			if err := results.QueryRow().Scan(&generated); err != nil {
+		if len(syncSortIDs) > 0 {
+			if _, err := results.Exec(); err != nil {
 				_ = results.Close()
 				return false, false, err
 			}
 		}
-		if _, err := results.Exec(); err != nil {
-			_ = results.Close()
-			return false, false, err
+		if len(metaItemIDs) > 0 {
+			if _, err := results.Exec(); err != nil {
+				_ = results.Close()
+				return false, false, err
+			}
 		}
 		if len(seekItemIDs) > 0 {
 			if _, err := results.Exec(); err != nil {

@@ -174,7 +174,10 @@ func (s *Server) playbackReport(event string) http.HandlerFunc {
 			Event: event, EventName: body.EventName, PositionTicks: body.PositionTicks, IsPaused: body.IsPaused, PlayerState: &body.PlayerStateUpdate}
 		var play library.PlaySession
 		var data library.UserData
-		if event == "Stopped" && body.PlaySessionID != "" && s.correlatedHLSOwnershipEnabled && s.correlatedHLSEarlyStopEnabled {
+		usedValidatedStop := false
+		if event == "Stopped" && body.PlaySessionID != "" && s.correlatedHLSOwnershipEnabled && s.correlatedHLSEarlyStopEnabled &&
+			s.playbackStopIntents.hasActiveIntentForAuth(principal.SessionID) {
+			usedValidatedStop = true
 			play, data, err = s.library.ReportPlaybackWithValidatedStop(r.Context(), playbackOwner(principal), report, s.correlatedHLSValidatedStop)
 		} else {
 			play, data, err = s.library.ReportPlayback(r.Context(), playbackOwner(principal), report)
@@ -182,6 +185,9 @@ func (s *Server) playbackReport(event string) http.HandlerFunc {
 		if err != nil {
 			s.playbackError(w, r, err)
 			return
+		}
+		if event == "Stopped" && !usedValidatedStop && s.correlatedHLSOwnershipEnabled && !play.IsDynamic {
+			s.playbackStopIntents.publishCommittedTerminal(playbackScopeForSession(play))
 		}
 		if principal.User.ID != "" && !play.IsDynamic && !play.CoalescedUserData {
 			s.notifier.Enqueue(principal.User.ID, data.ItemID, false)

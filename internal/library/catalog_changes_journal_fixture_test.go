@@ -40,7 +40,7 @@ func (fixture *catalogJournalFixtureTx) Exec(ctx context.Context, statement stri
 	if ctx == nil || ctx.Err() != nil {
 		fixture.t.Fatal("catalog aggregation journal requires a live transaction context")
 	}
-	const expected = `SELECT goby_record_notification_source($1,$2,NULLIF($3,''),$4::jsonb,$5,$6)`
+	const expected = `SELECT goby_record_notification_source($1,$2,NULLIF($3,''),$4::jsonb,$5,$6) WHERE EXISTS (SELECT 1 FROM notification_transport nt WHERE nt.id = 1 AND nt.enabled)`
 	if statement != expected || len(args) != 6 {
 		fixture.t.Fatal("catalog aggregation fixture received an unexpected database operation")
 	}

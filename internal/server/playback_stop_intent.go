@@ -99,6 +99,23 @@ func clonePlaybackStopIntentScope(scope transcode.Scope) (transcode.Scope, int) 
 	return scope, bytes
 }
 
+func (gate *playbackStopIntentGate) hasActiveIntentForAuth(authSessionID string) bool {
+	if gate == nil || authSessionID == "" {
+		return false
+	}
+	gate.mu.Lock()
+	defer gate.mu.Unlock()
+	if len(gate.entries) == 0 {
+		return false
+	}
+	for key, entry := range gate.entries {
+		if key.auth == authSessionID && entry != nil && (entry.references > 0 || entry.stopReserved || entry.stopOwners > 0) {
+			return true
+		}
+	}
+	return false
+}
+
 // entryLocked only accepts a complete canonical scope from trusted validation.
 // Shape validation is not ownership, credential, source or clock authority.
 func (gate *playbackStopIntentGate) entryLocked(scope transcode.Scope) (*playbackStopIntentEntry, error) {

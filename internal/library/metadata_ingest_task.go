@@ -142,10 +142,41 @@ var (
 func (phase localIngestPhase) pageSQL() string {
 	return `WITH run_ctx AS MATERIALIZED (
 		SELECT id, task_id, source, created_at FROM task_runs WHERE id=$4
-	) ` + metadataIngestTargetBase + ` AND ` + phase.predicate() + ` AND q.item_id>$2 AND EXISTS(
-		SELECT 1 FROM run_ctx run WHERE j.finished_at<=run.created_at
-		AND ` + phase.duePredicate() + `
-		AND ` + scanIngestAutomaticGenerationSQL + `) ORDER BY q.item_id LIMIT $3`
+	), eligible_jobs AS MATERIALIZED (
+		SELECT j.id FROM scan_jobs j, run_ctx run
+		WHERE j.library_id=$1 AND j.status='Completed' AND j.finished_at<=run.created_at
+		AND ` + scanIngestAutomaticGenerationSQL + `
+	), paged AS MATERIALIZED (
+		SELECT p.item_id, p.scan_job_id
+		FROM eligible_jobs ej
+		CROSS JOIN LATERAL (
+			SELECT q.item_id, q.scan_job_id
+			FROM local_metadata_ingest q
+			WHERE q.scan_job_id=ej.id
+			  AND q.item_id>$2
+			  AND (q.import_nfo OR q.import_images)
+			  AND ` + phase.predicate() + `
+			  AND EXISTS(SELECT 1 FROM run_ctx run WHERE ` + phase.duePredicate() + `)
+			  AND COALESCE((
+				SELECT true FROM items i
+				JOIN library_roots r ON r.id=i.root_id AND r.library_id=i.library_id
+				WHERE i.id=q.item_id AND i.library_id=$1 AND ` + database.CatalogPathVisibleSQL("i") + `
+				LIMIT 1
+			  ), false)
+			ORDER BY q.scan_job_id, q.item_id
+			LIMIT $3
+		) p
+		ORDER BY p.item_id
+		LIMIT $3
+	) ` + metadataIngestTargetSQL + ordinaryItemSQL("i") + `,
+		EXISTS(SELECT 1 FROM media_operations p WHERE p.source_item_id=i.id AND p.publication_phase IN ('prepared','catalog_committed')),
+		(q.source_key=` + metadataIngestSourceKeySQL + `),
+		q.directory_identity,q.index_number,q.parent_index_number,q.parent_number_defined,q.import_nfo,q.import_images,q.enrich_online
+		FROM paged p
+		JOIN local_metadata_ingest q ON q.item_id=p.item_id AND q.scan_job_id=p.scan_job_id
+		JOIN items i ON i.id=q.item_id
+		JOIN library_roots r ON r.id=i.root_id AND r.library_id=i.library_id
+		ORDER BY q.item_id`
 }
 
 func readMetadataIngestTarget(row rowScanner) (metadataIngestTarget, error) {

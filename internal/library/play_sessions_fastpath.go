@@ -6,12 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/moooyo/goby/internal/activity"
 	"github.com/moooyo/goby/internal/identity"
 	"github.com/moooyo/goby/internal/notificationjournal"
 )
@@ -714,7 +717,30 @@ func defaultUnrestrictedPlaybackPolicySQL(localPeerParam string) string {
 		)`
 }
 
-var refreshPreparedPlaybackFastPathSQL = `WITH user_play_stats AS MATERIALIZED (
+// refreshPreparedPlaybackFastPathSQL checks play_sessions_current_source_idx
+// FIRST so fresh PlaybackInfo misses exit immediately without scanning all
+// closed play_sessions for the user, while repeat PlaybackInfo hits refresh
+// in one atomic auto-commit cached SQL statement.
+var refreshPreparedPlaybackFastPathSQL = `WITH existing AS MATERIALIZED (
+	SELECT
+		p.id, p.user_id, p.auth_session_id, p.device_id, p.item_id, p.media_source_id, p.state,
+		p.position_ticks, p.duration_ticks, p.created_at, p.updated_at, p.expires_at,
+		p.started_at, p.stopped_at, p.player_state, p.counted,
+		p.application_client_id, p.client_correlated, p.is_dynamic, p.playback_revision
+	FROM play_sessions p
+	WHERE p.user_id = $1
+		AND p.auth_session_id = $2
+		AND p.application_client_id IS NULL
+		AND p.device_id = $3
+		AND p.item_id = $4
+		AND p.media_source_id = $5
+		AND NOT p.client_correlated
+		AND p.state IN ('Prepared', 'Playing', 'Paused')
+		AND NOT p.is_dynamic
+		AND p.expires_at > clock_timestamp()
+	ORDER BY p.created_at DESC, p.id DESC
+	LIMIT 1
+), user_play_stats AS MATERIALIZED (
 	SELECT
 		COALESCE(bool_or(px.state IN ('Prepared','Playing','Paused') AND (
 			px.expires_at <= clock_timestamp()
@@ -727,6 +753,7 @@ var refreshPreparedPlaybackFastPathSQL = `WITH user_play_stats AS MATERIALIZED (
 		count(*) FILTER (WHERE px.state IN ('Stopped','Expired')) AS closed_count
 	FROM play_sessions px
 	WHERE px.user_id = $1
+		AND EXISTS (SELECT 1 FROM existing)
 ), candidate AS MATERIALIZED (
 	SELECT
 		p.id, p.user_id, p.auth_session_id, p.device_id, p.item_id, p.media_source_id, p.state,
@@ -736,8 +763,8 @@ var refreshPreparedPlaybackFastPathSQL = `WITH user_play_stats AS MATERIALIZED (
 		dur.duration,
 		(p.expires_at < clock_timestamp() + interval '25 minutes'
 			OR (p.state = 'Prepared' AND (p.duration_ticks IS DISTINCT FROM dur.duration OR p.position_ticks > dur.duration))) AS needs_update
-	FROM user_play_stats stats
-	JOIN play_sessions p ON p.user_id = $1
+	FROM existing p
+	JOIN user_play_stats stats ON NOT stats.has_dirty_live AND NOT stats.has_expired_old AND stats.closed_count <= 256
 	JOIN users u ON u.id = $1
 	JOIN sessions auth ON auth.id = $2
 	JOIN items i ON i.id = $4
@@ -751,19 +778,7 @@ var refreshPreparedPlaybackFastPathSQL = `WITH user_play_stats AS MATERIALIZED (
 			ELSE -1::bigint
 		END AS duration
 	) dur
-	WHERE NOT stats.has_dirty_live
-		AND NOT stats.has_expired_old
-		AND stats.closed_count <= 256
-		AND p.auth_session_id = $2
-		AND p.device_id = $3
-		AND p.item_id = $4
-		AND p.media_source_id = $5
-		AND p.application_client_id IS NULL
-		AND NOT p.client_correlated
-		AND p.state IN ('Prepared', 'Playing', 'Paused')
-		AND NOT p.is_dynamic
-		AND p.expires_at > clock_timestamp()
-		AND NOT u.is_disabled
+	WHERE NOT u.is_disabled
 		AND auth.user_id = $1
 		AND auth.device_id = $3
 		AND auth.kind IN ('emby', 'admin')
@@ -781,8 +796,6 @@ var refreshPreparedPlaybackFastPathSQL = `WITH user_play_stats AS MATERIALIZED (
 		AND NOT EXISTS (SELECT 1 FROM item_theme_resources pt WHERE pt.resource_item_id = i.id AND pt.active)
 		AND NOT EXISTS (SELECT 1 FROM client_playback_references r
 			WHERE r.user_id = $1 AND r.auth_session_id <> $2)
-	ORDER BY p.created_at DESC, p.id DESC
-	LIMIT 1
 ), upd AS (
 	UPDATE play_sessions p
 	SET updated_at = clock_timestamp(),
@@ -812,11 +825,6 @@ SELECT ` + playSessionColumns + `
 FROM candidate
 WHERE NOT needs_update AND duration >= 0`
 
-// tryRefreshPreparedPlaybackFastPath refreshes an already-live non-dynamic play
-// session for a default-policy standard user in one atomic cached SQL statement
-// when no cleanup work is pending. Any cache miss, first-time session creation,
-// restricted policy, revoked credential, or pending cleanup falls back
-// transparently to the full preparePlaybackMode transaction.
 func (s *Store) tryRefreshPreparedPlaybackFastPath(ctx context.Context, owner PlaybackOwner, itemID, mediaSourceID string) (PlaySession, bool, error) {
 	if s == nil || s.pool == nil || owner.ApplicationKey || !validPlaybackOwner(owner) {
 		return PlaySession{}, false, nil
@@ -840,6 +848,635 @@ func (s *Store) tryRefreshPreparedPlaybackFastPath(ctx context.Context, owner Pl
 		return PlaySession{}, false, err
 	}
 	return session, true, nil
+}
+
+var preparePlaybackFastPathLockSQL = `WITH locked AS MATERIALIZED (
+	SELECT
+		u.id AS user_id,
+		CASE
+			WHEN NOT (i.media ? 'DurationTicks') THEN 0::bigint
+			WHEN jsonb_typeof(i.media->'DurationTicks') = 'number'
+				AND (i.media->>'DurationTicks') ~ '^[0-9]+$'
+				AND length(i.media->>'DurationTicks') <= 18
+			THEN (i.media->>'DurationTicks')::bigint
+			ELSE -1::bigint
+		END AS duration
+	FROM users u
+	JOIN sessions auth ON auth.id = $2
+	JOIN items i ON i.id = $4
+	WHERE u.id = $1
+		AND NOT u.is_disabled
+		AND auth.user_id = $1
+		AND auth.device_id = $3
+		AND auth.kind IN ('emby', 'admin')
+		AND auth.revoked_at IS NULL
+		AND auth.expires_at > clock_timestamp()
+		AND (auth.kind <> 'admin' OR u.is_administrator)
+		AND ` + defaultUnrestrictedPlaybackPolicySQL("$5") + `
+		AND NOT i.is_folder
+		AND i.media IS NOT NULL
+		AND jsonb_typeof(i.media) = 'object'
+		AND i.type IN ('Movie', 'Episode', 'Video', 'Audio')
+		AND i.library_id <> ` + policySQLString(collectionLibraryID) + `
+		AND ` + directItemSQL("i") + `
+		AND NOT EXISTS (SELECT 1 FROM item_extra_resources pe WHERE pe.resource_item_id = i.id AND pe.active)
+		AND NOT EXISTS (SELECT 1 FROM item_theme_resources pt WHERE pt.resource_item_id = i.id AND pt.active)
+		AND NOT EXISTS (SELECT 1 FROM client_playback_references r WHERE r.user_id = $1 AND r.auth_session_id <> $2)
+	FOR SHARE OF u, auth, i
+)
+SELECT locked.duration
+FROM locked
+CROSS JOIN LATERAL pg_advisory_xact_lock(hashtextextended(
+	current_schema() || chr(31) || 'goby.playback.capacity' || chr(31) || 'user:' || locked.user_id, 0))
+WHERE locked.duration >= 0`
+
+var preparePlaybackFastPathApplySQL = `WITH recheck AS MATERIALIZED (
+	SELECT 1 AS ok
+	FROM users u
+	JOIN sessions auth ON auth.id = $2
+	JOIN items i ON i.id = $4
+	WHERE u.id = $1
+		AND NOT u.is_disabled
+		AND auth.user_id = $1
+		AND auth.device_id = $3
+		AND auth.kind IN ('emby', 'admin')
+		AND auth.revoked_at IS NULL
+		AND auth.expires_at > clock_timestamp()
+		AND (auth.kind <> 'admin' OR u.is_administrator)
+		AND ` + defaultUnrestrictedPlaybackPolicySQL("$8") + `
+		AND NOT i.is_folder
+		AND i.media IS NOT NULL
+		AND jsonb_typeof(i.media) = 'object'
+		AND i.type IN ('Movie', 'Episode', 'Video', 'Audio')
+		AND i.library_id <> ` + policySQLString(collectionLibraryID) + `
+		AND ` + directItemSQL("i") + `
+		AND NOT EXISTS (SELECT 1 FROM item_extra_resources pe WHERE pe.resource_item_id = i.id AND pe.active)
+		AND NOT EXISTS (SELECT 1 FROM item_theme_resources pt WHERE pt.resource_item_id = i.id AND pt.active)
+		AND NOT EXISTS (SELECT 1 FROM client_playback_references r WHERE r.user_id = $1 AND r.auth_session_id <> $2)
+), user_play_stats AS MATERIALIZED (
+	SELECT
+		COALESCE(bool_or(px.state IN ('Prepared','Playing','Paused') AND (
+			px.expires_at <= clock_timestamp()
+			OR px.auth_session_id <> $2
+			OR px.device_id <> $3
+			OR px.application_client_id IS NOT NULL
+			OR NOT EXISTS(SELECT 1 FROM items ix WHERE ix.id = px.item_id AND ` + directItemSQL("ix") + `)
+		)), false) AS has_dirty_live,
+		COALESCE(bool_or(px.state IN ('Stopped','Expired') AND px.expires_at < clock_timestamp() - interval '7 days'), false) AS has_expired_old,
+		count(*) FILTER (WHERE px.state IN ('Stopped','Expired')) AS closed_count,
+		count(*) FILTER (WHERE px.state IN ('Prepared','Playing','Paused') AND px.expires_at > clock_timestamp() AND px.auth_session_id = $2) AS auth_count,
+		count(*) FILTER (WHERE px.state IN ('Prepared','Playing','Paused') AND px.expires_at > clock_timestamp()) AS user_count
+	FROM recheck r
+	LEFT JOIN play_sessions px ON px.user_id = $1
+), existing AS MATERIALIZED (
+	SELECT
+		p.id, p.user_id, p.auth_session_id, p.device_id, p.item_id, p.media_source_id, p.state,
+		p.position_ticks, p.duration_ticks, p.created_at, p.updated_at, p.expires_at,
+		p.started_at, p.stopped_at, p.player_state, p.counted,
+		p.application_client_id, p.client_correlated, p.is_dynamic, p.playback_revision,
+		(p.expires_at < clock_timestamp() + interval '25 minutes'
+			OR (p.state = 'Prepared' AND (p.duration_ticks IS DISTINCT FROM $6::bigint OR p.position_ticks > $6::bigint))) AS needs_update
+	FROM recheck r
+	JOIN user_play_stats stats ON NOT stats.has_dirty_live AND NOT stats.has_expired_old AND stats.closed_count <= 256
+	JOIN play_sessions p ON p.user_id = $1
+		AND p.auth_session_id = $2
+		AND p.application_client_id IS NULL
+		AND p.device_id = $3
+		AND p.item_id = $4
+		AND p.media_source_id = $5
+		AND NOT p.client_correlated
+		AND p.state IN ('Prepared', 'Playing', 'Paused')
+	ORDER BY p.created_at DESC, p.id DESC
+	LIMIT 1
+), ensure_ud AS MATERIALIZED (
+	INSERT INTO user_item_data (user_id, item_id)
+	SELECT $1, $4
+	FROM recheck r
+	JOIN user_play_stats stats ON NOT stats.has_dirty_live AND NOT stats.has_expired_old AND stats.closed_count <= 256
+		AND stats.auth_count < 32 AND stats.user_count < 128
+	WHERE NOT EXISTS (SELECT 1 FROM existing)
+		AND NOT EXISTS (SELECT 1 FROM user_item_data ud WHERE ud.user_id = $1 AND ud.item_id = $4)
+	ON CONFLICT (user_id, item_id) DO NOTHING
+	RETURNING item_id
+), ud_pos AS MATERIALIZED (
+	SELECT ud.item_id, ud.playback_position_ticks
+	FROM recheck r
+	JOIN user_play_stats stats ON NOT stats.has_dirty_live AND NOT stats.has_expired_old AND stats.closed_count <= 256
+		AND stats.auth_count < 32 AND stats.user_count < 128
+	JOIN user_item_data ud ON ud.user_id = $1 AND ud.item_id = $4
+	WHERE NOT EXISTS (SELECT 1 FROM existing)
+	FOR SHARE OF ud
+), ins AS MATERIALIZED (
+	INSERT INTO play_sessions
+		(id, user_id, auth_session_id, device_id, item_id, media_source_id, state,
+		 position_ticks, duration_ticks, expires_at, client_correlated, application_client_id)
+	SELECT
+		$7, $1, $2, $3, $4, $5, 'Prepared',
+		LEAST(COALESCE(ud.playback_position_ticks, 0), $6::bigint),
+		$6::bigint, clock_timestamp() + interval '30 minutes', false, NULL
+	FROM recheck r
+	JOIN user_play_stats stats ON NOT stats.has_dirty_live AND NOT stats.has_expired_old AND stats.closed_count <= 256
+		AND stats.auth_count < 32 AND stats.user_count < 128
+	LEFT JOIN ud_pos ud ON true
+	WHERE NOT EXISTS (SELECT 1 FROM existing)
+		AND (EXISTS (SELECT 1 FROM ensure_ud) OR ud.item_id IS NOT NULL)
+	RETURNING id, user_id, auth_session_id, device_id, item_id, media_source_id, state,
+		position_ticks, duration_ticks, created_at, updated_at, expires_at,
+		started_at, stopped_at, player_state, counted,
+		application_client_id, client_correlated, is_dynamic, playback_revision
+), upd AS MATERIALIZED (
+	UPDATE play_sessions p
+	SET updated_at = clock_timestamp(),
+		expires_at = clock_timestamp() + interval '30 minutes',
+		position_ticks = CASE WHEN p.state = 'Prepared' THEN LEAST(p.position_ticks, $6::bigint) ELSE p.position_ticks END,
+		duration_ticks = CASE WHEN p.state = 'Prepared' THEN $6::bigint ELSE p.duration_ticks END
+	FROM existing e
+	WHERE e.needs_update
+		AND NOT e.is_dynamic
+		AND p.id = e.id
+		AND p.state IN ('Prepared', 'Playing', 'Paused')
+		AND NOT p.is_dynamic
+		AND p.expires_at > clock_timestamp()
+	RETURNING p.id, p.user_id, p.auth_session_id, p.device_id, p.item_id, p.media_source_id, p.state,
+		p.position_ticks, p.duration_ticks, p.created_at, p.updated_at, p.expires_at,
+		p.started_at, p.stopped_at, p.player_state, p.counted,
+		p.application_client_id, p.client_correlated, p.is_dynamic, p.playback_revision
+)
+SELECT ` + playSessionColumns + `
+FROM ins
+UNION ALL
+SELECT ` + playSessionColumns + `
+FROM upd
+UNION ALL
+SELECT ` + playSessionColumns + `
+FROM existing
+WHERE NOT needs_update AND NOT is_dynamic AND expires_at > clock_timestamp()`
+
+// tryCreatePreparedPlaybackFastPath creates (or refreshes on concurrent race) a
+// non-dynamic play session for a default-policy standard user in a 2-statement
+// linearizable transaction when no cleanup is pending. Statement 1 acquires the
+// canonical authority locks (users -> sessions -> items -> capacity advisory lock),
+// and Statement 2 runs in a fresh post-lock MVCC snapshot to recheck visibility,
+// inspect per-user play stats once, and insert a fresh Prepared row without a
+// redundant follow-up UPDATE.
+func (s *Store) tryCreatePreparedPlaybackFastPath(ctx context.Context, owner PlaybackOwner, itemID, mediaSourceID string) (PlaySession, bool, error) {
+	if s == nil || s.pool == nil || owner.ApplicationKey || !validPlaybackOwner(owner) {
+		return PlaySession{}, false, nil
+	}
+	sourceID, err := sourceForItem(itemID, mediaSourceID)
+	if err != nil {
+		return PlaySession{}, false, nil
+	}
+	s.mu.Lock()
+	closed := s.closed || s.closing.Load()
+	s.mu.Unlock()
+	if closed {
+		return PlaySession{}, false, ErrUnavailable
+	}
+	newID, err := randomID()
+	if err != nil {
+		return PlaySession{}, false, err
+	}
+	newID = "play_" + newID
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return PlaySession{}, false, fmt.Errorf("begin prepared playback fast path: %w", err)
+	}
+	defer rollback(tx)
+	cacheStmt := usePoolCachedStatement(s.pool)
+	localPeer := identity.IsLocalPeer(owner.PeerIP)
+	var duration int64
+	if err := txQueryRowCached(ctx, tx, cacheStmt, preparePlaybackFastPathLockSQL,
+		owner.UserID, owner.SessionID, owner.DeviceID, itemID, localPeer).Scan(&duration); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return PlaySession{}, false, nil
+		}
+		return PlaySession{}, false, err
+	}
+	session, err := scanPlaySession(txQueryRowCached(ctx, tx, cacheStmt, preparePlaybackFastPathApplySQL,
+		owner.UserID, owner.SessionID, owner.DeviceID, itemID, sourceID, duration, newID, localPeer))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return PlaySession{}, false, nil
+		}
+		return PlaySession{}, false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return PlaySession{}, false, fmt.Errorf("commit prepared playback fast path: %w", err)
+	}
+	return session, true, nil
+}
+
+var startedFastPathSQL = `WITH lock_auth AS MATERIALIZED (
+	SELECT
+		auth.kind AS auth_kind,
+		p.id AS play_id,
+		i.id AS item_id,
+		CASE
+			WHEN NOT (i.media ? 'DurationTicks') THEN 0::bigint
+			WHEN jsonb_typeof(i.media->'DurationTicks') = 'number'
+				AND (i.media->>'DurationTicks') ~ '^[0-9]+$'
+				AND length(i.media->>'DurationTicks') <= 18
+			THEN (i.media->>'DurationTicks')::bigint
+			ELSE -1::bigint
+		END AS duration
+	FROM users u
+	JOIN sessions auth ON auth.id = $2
+	JOIN play_sessions p ON p.id = $4
+	JOIN items i ON i.id = p.item_id
+	WHERE u.id = $1
+		AND NOT u.is_disabled
+		AND auth.user_id = $1
+		AND auth.device_id = $3
+		AND auth.kind IN ('emby', 'admin')
+		AND auth.revoked_at IS NULL
+		AND auth.expires_at > clock_timestamp()
+		AND (auth.kind <> 'admin' OR u.is_administrator)
+		AND ` + defaultUnrestrictedPlaybackPolicySQL("$8") + `
+		AND p.user_id = $1
+		AND p.auth_session_id = $2
+		AND p.device_id = $3
+		AND p.application_client_id IS NULL
+		AND NOT p.is_dynamic
+		AND p.state = 'Prepared'
+		AND p.started_at IS NULL
+		AND NOT p.counted
+		AND p.expires_at > clock_timestamp()
+		AND ($5 = '' OR p.item_id = $5)
+		AND p.media_source_id = 'mediasource_' || i.id
+		AND ($6 = '' OR p.media_source_id = $6 OR (p.client_correlated AND i.type = 'Audio' AND $6 = i.id))
+		AND NOT i.is_folder
+		AND i.media IS NOT NULL
+		AND jsonb_typeof(i.media) = 'object'
+		AND i.type IN ('Movie', 'Episode', 'Video', 'Audio')
+		AND i.library_id <> ` + policySQLString(collectionLibraryID) + `
+		AND ` + directItemSQL("i") + `
+		AND NOT EXISTS (SELECT 1 FROM item_extra_resources pe WHERE pe.resource_item_id = i.id AND pe.active)
+		AND NOT EXISTS (SELECT 1 FROM item_theme_resources pt WHERE pt.resource_item_id = i.id AND pt.active)
+	FOR SHARE OF u, auth, i
+), lock_ud AS MATERIALIZED (
+	SELECT ud.item_id
+	FROM lock_auth a
+	JOIN user_item_data ud ON ud.user_id = $1 AND ud.item_id = a.item_id
+	WHERE a.duration >= 0
+	FOR UPDATE OF ud
+), upd_play AS MATERIALIZED (
+	UPDATE play_sessions p
+	SET state = $9,
+		position_ticks = LEAST(COALESCE($7::bigint, p.position_ticks), a.duration),
+		duration_ticks = a.duration,
+		counted = true,
+		playback_revision = p.playback_revision + 1,
+		started_at = clock_timestamp(),
+		expires_at = clock_timestamp() + interval '30 minutes',
+		player_state = CASE WHEN $10::boolean THEN p.player_state || $11::jsonb ELSE p.player_state END,
+		updated_at = clock_timestamp()
+	FROM lock_auth a
+	JOIN lock_ud lu ON lu.item_id = a.item_id
+	WHERE p.id = a.play_id
+		AND p.user_id = $1
+		AND p.auth_session_id = $2
+		AND p.device_id = $3
+		AND p.application_client_id IS NULL
+		AND NOT p.is_dynamic
+		AND p.state = 'Prepared'
+		AND p.started_at IS NULL
+		AND NOT p.counted
+		AND p.expires_at > clock_timestamp()
+	RETURNING
+		p.id, p.user_id, p.auth_session_id, p.device_id, p.item_id, p.media_source_id, p.state,
+		p.position_ticks, p.duration_ticks, p.created_at, p.updated_at, p.expires_at, p.started_at, p.stopped_at,
+		p.player_state, p.counted, p.expires_at > clock_timestamp() AS live, p.application_client_id, p.client_correlated,
+		p.is_dynamic, p.playback_revision, a.auth_kind
+), upd_ud AS MATERIALIZED (
+	UPDATE user_item_data ud
+	SET playback_position_ticks = up.position_ticks,
+		play_count = LEAST(ud.play_count::bigint + 1, 2147483647)::integer,
+		last_played_at = clock_timestamp(),
+		updated_at = clock_timestamp()
+	FROM upd_play up
+	WHERE ud.user_id = $1 AND ud.item_id = up.item_id
+	RETURNING ud.item_id, ud.playback_position_ticks, ud.play_count, ud.is_favorite,
+		ud.played, ud.last_played_at, ud.rating, ud.likes, ud.hide_from_resume
+), rec_act AS MATERIALIZED (
+	INSERT INTO activity_entries
+		(action, severity, source, actor_kind, actor_id, actor_credential_id,
+		 resource_kind, resource_id, request_id, revision, previous_revision, observation_fingerprint, affected_count, state, changed_fields)
+	SELECT 'playback.started', 'Info', CASE WHEN up.auth_kind = 'admin' THEN 'native' ELSE 'emby' END,
+		'user', $1, $2, 'item', up.item_id, '', 0, 0, $12, 0, '', '{}'::text[]
+	FROM upd_play up
+	RETURNING id
+), rec_notif AS MATERIALIZED (
+	SELECT true AS recorded
+	FROM upd_ud u
+	CROSS JOIN LATERAL goby_record_notification_source(
+		$13::text,
+		'UserDataInvalidated',
+		$1::text,
+		jsonb_build_array(jsonb_build_object('Kind', 'Item', 'Id', u.item_id)),
+		false,
+		false
+	) AS _notif
+	WHERE EXISTS (SELECT 1 FROM notification_transport nt WHERE nt.id = 1 AND nt.enabled)
+)
+SELECT
+	up.id, up.user_id, up.auth_session_id, up.device_id, up.item_id, up.media_source_id, up.state,
+	up.position_ticks, up.duration_ticks, up.created_at, up.updated_at, up.expires_at, up.started_at, up.stopped_at,
+	up.player_state, up.counted, up.live, up.application_client_id, up.client_correlated,
+	up.is_dynamic, up.playback_revision,
+	u.item_id, u.playback_position_ticks, u.play_count, u.is_favorite, u.played,
+	u.last_played_at, u.rating, u.likes, u.hide_from_resume,
+	a.id, COALESCE(n.recorded, true)
+FROM upd_play up
+JOIN upd_ud u ON true
+JOIN rec_act a ON true
+LEFT JOIN rec_notif n ON true`
+
+const postActivityCredentialCheckSQL = `SELECT 1
+	FROM sessions s
+	JOIN users u ON u.id = s.user_id
+	WHERE s.id = $1
+		AND s.user_id = $2
+		AND s.device_id = $3
+		AND s.kind IN ('emby', 'admin')
+		AND s.revoked_at IS NULL
+		AND s.expires_at > clock_timestamp()
+		AND NOT u.is_disabled
+		AND (s.kind <> 'admin' OR u.is_administrator)`
+
+func (s *Store) tryStartedFastPath(ctx context.Context, owner PlaybackOwner, report PlaybackReport, playerStatePatch []byte) (PlaySession, UserData, bool, error) {
+	if s == nil || s.pool == nil || owner.ApplicationKey || !strings.HasPrefix(report.PlaySessionID, "play_") {
+		return PlaySession{}, UserData{}, false, nil
+	}
+	s.mu.Lock()
+	closed := s.closed || s.closing.Load()
+	s.mu.Unlock()
+	if closed {
+		return PlaySession{}, UserData{}, false, ErrUnavailable
+	}
+	fingerprint, err := activity.PlaybackFingerprint(activity.ActionPlaybackStarted, report.PlaySessionID)
+	if err != nil {
+		return PlaySession{}, UserData{}, false, nil
+	}
+	nextState := "Playing"
+	if report.IsPaused {
+		nextState = "Paused"
+	}
+	hasPatch := report.PlayerState != nil && len(playerStatePatch) > 2
+	return runPlaybackReportFastPathTx(ctx, s.pool, owner, startedFastPathSQL,
+		owner.UserID, owner.SessionID, owner.DeviceID, report.PlaySessionID,
+		report.ItemID, report.MediaSourceID, report.PositionTicks, identity.IsLocalPeer(owner.PeerIP),
+		nextState, hasPatch, playerStatePatch, fingerprint, notificationjournal.NewID())
+}
+
+var stoppedFastPathSQL = `WITH lock_auth AS MATERIALIZED (
+	SELECT
+		auth.kind AS auth_kind,
+		p.id AS play_id,
+		p.counted AS was_counted,
+		i.id AS item_id,
+		CASE
+			WHEN NOT (i.media ? 'DurationTicks') THEN 0::bigint
+			WHEN jsonb_typeof(i.media->'DurationTicks') = 'number'
+				AND (i.media->>'DurationTicks') ~ '^[0-9]+$'
+				AND length(i.media->>'DurationTicks') <= 18
+			THEN (i.media->>'DurationTicks')::bigint
+			ELSE -1::bigint
+		END AS duration
+	FROM users u
+	JOIN sessions auth ON auth.id = $2
+	JOIN play_sessions p ON p.id = $4
+	JOIN items i ON i.id = p.item_id
+	WHERE u.id = $1
+		AND NOT u.is_disabled
+		AND auth.user_id = $1
+		AND auth.device_id = $3
+		AND auth.kind IN ('emby', 'admin')
+		AND auth.revoked_at IS NULL
+		AND auth.expires_at > clock_timestamp()
+		AND (auth.kind <> 'admin' OR u.is_administrator)
+		AND ` + defaultUnrestrictedPlaybackPolicySQL("$8") + `
+		AND p.user_id = $1
+		AND p.auth_session_id = $2
+		AND p.device_id = $3
+		AND p.application_client_id IS NULL
+		AND NOT p.is_dynamic
+		AND p.state IN ('Prepared', 'Playing', 'Paused')
+		AND p.expires_at > clock_timestamp()
+		AND ($5 = '' OR p.item_id = $5)
+		AND p.media_source_id = 'mediasource_' || i.id
+		AND ($6 = '' OR p.media_source_id = $6 OR (p.client_correlated AND i.type = 'Audio' AND $6 = i.id))
+		AND NOT i.is_folder
+		AND i.media IS NOT NULL
+		AND jsonb_typeof(i.media) = 'object'
+		AND i.type IN ('Movie', 'Episode', 'Video', 'Audio')
+		AND i.library_id <> ` + policySQLString(collectionLibraryID) + `
+		AND ` + directItemSQL("i") + `
+		AND NOT EXISTS (SELECT 1 FROM item_extra_resources pe WHERE pe.resource_item_id = i.id AND pe.active)
+		AND NOT EXISTS (SELECT 1 FROM item_theme_resources pt WHERE pt.resource_item_id = i.id AND pt.active)
+	FOR SHARE OF u, auth, i
+), lock_ud AS MATERIALIZED (
+	SELECT ud.item_id
+	FROM lock_auth a
+	JOIN user_item_data ud ON ud.user_id = $1 AND ud.item_id = a.item_id
+	WHERE a.duration >= 0
+	FOR UPDATE OF ud
+), upd_play AS MATERIALIZED (
+	UPDATE play_sessions p
+	SET state = 'Stopped',
+		position_ticks = LEAST(COALESCE($7::bigint, p.position_ticks), a.duration),
+		duration_ticks = a.duration,
+		counted = p.counted OR LEAST(COALESCE($7::bigint, p.position_ticks), a.duration) > 0,
+		playback_revision = p.playback_revision + 1,
+		started_at = CASE WHEN NOT p.counted AND LEAST(COALESCE($7::bigint, p.position_ticks), a.duration) > 0
+			THEN COALESCE(p.started_at, clock_timestamp()) ELSE p.started_at END,
+		stopped_at = clock_timestamp(),
+		expires_at = clock_timestamp(),
+		player_state = CASE WHEN $9::boolean THEN p.player_state || $10::jsonb ELSE p.player_state END,
+		updated_at = clock_timestamp()
+	FROM lock_auth a
+	JOIN lock_ud lu ON lu.item_id = a.item_id
+	WHERE p.id = a.play_id
+		AND p.user_id = $1
+		AND p.auth_session_id = $2
+		AND p.device_id = $3
+		AND p.application_client_id IS NULL
+		AND NOT p.is_dynamic
+		AND p.counted = a.was_counted
+		AND p.state IN ('Prepared', 'Playing', 'Paused')
+		AND p.expires_at > clock_timestamp()
+	RETURNING
+		p.id, p.user_id, p.auth_session_id, p.device_id, p.item_id, p.media_source_id, p.state,
+		p.position_ticks, p.duration_ticks, p.created_at, p.updated_at, p.expires_at, p.started_at, p.stopped_at,
+		p.player_state, p.counted, p.expires_at > clock_timestamp() AS live, p.application_client_id, p.client_correlated,
+		p.is_dynamic, p.playback_revision, a.auth_kind,
+		(NOT a.was_counted AND p.counted) AS count_now
+), upd_ud AS MATERIALIZED (
+	UPDATE user_item_data ud
+	SET playback_position_ticks = CASE
+			WHEN up.duration_ticks <= 0 OR up.position_ticks <= 0 THEN 0::bigint
+			WHEN up.position_ticks >= (up.duration_ticks / 100) * 90 + ((up.duration_ticks % 100) * 90 + 99) / 100 THEN 0::bigint
+			WHEN up.duration_ticks < 1200000000 OR up.position_ticks < (up.duration_ticks / 100) * 2 + ((up.duration_ticks % 100) * 2 + 99) / 100 THEN 0::bigint
+			ELSE up.position_ticks
+		END,
+		play_count = CASE WHEN up.count_now THEN LEAST(ud.play_count::bigint + 1, 2147483647)::integer ELSE ud.play_count END,
+		played = ud.played OR (up.duration_ticks > 0 AND up.position_ticks > 0 AND up.position_ticks >= (up.duration_ticks / 100) * 90 + ((up.duration_ticks % 100) * 90 + 99) / 100),
+		last_played_at = CASE WHEN up.count_now THEN clock_timestamp() ELSE ud.last_played_at END,
+		updated_at = clock_timestamp()
+	FROM upd_play up
+	WHERE ud.user_id = $1 AND ud.item_id = up.item_id
+	RETURNING ud.item_id, ud.playback_position_ticks, ud.play_count, ud.is_favorite,
+		ud.played, ud.last_played_at, ud.rating, ud.likes, ud.hide_from_resume
+), rec_act AS MATERIALIZED (
+	INSERT INTO activity_entries
+		(action, severity, source, actor_kind, actor_id, actor_credential_id,
+		 resource_kind, resource_id, request_id, revision, previous_revision, observation_fingerprint, affected_count, state, changed_fields)
+	SELECT 'playback.stopped', 'Info', CASE WHEN up.auth_kind = 'admin' THEN 'native' ELSE 'emby' END,
+		'user', $1, $2, 'item', up.item_id, '', 0, 0, $11, 0, '', '{}'::text[]
+	FROM upd_play up
+	RETURNING id
+), rec_notif AS MATERIALIZED (
+	SELECT true AS recorded
+	FROM upd_ud u
+	CROSS JOIN LATERAL goby_record_notification_source(
+		$12::text,
+		'UserDataInvalidated',
+		$1::text,
+		jsonb_build_array(jsonb_build_object('Kind', 'Item', 'Id', u.item_id)),
+		false,
+		false
+	) AS _notif
+	WHERE EXISTS (SELECT 1 FROM notification_transport nt WHERE nt.id = 1 AND nt.enabled)
+)
+SELECT
+	up.id, up.user_id, up.auth_session_id, up.device_id, up.item_id, up.media_source_id, up.state,
+	up.position_ticks, up.duration_ticks, up.created_at, up.updated_at, up.expires_at, up.started_at, up.stopped_at,
+	up.player_state, up.counted, up.live, up.application_client_id, up.client_correlated,
+	up.is_dynamic, up.playback_revision,
+	u.item_id, u.playback_position_ticks, u.play_count, u.is_favorite, u.played,
+	u.last_played_at, u.rating, u.likes, u.hide_from_resume,
+	a.id, COALESCE(n.recorded, true)
+FROM upd_play up
+JOIN upd_ud u ON true
+JOIN rec_act a ON true
+LEFT JOIN rec_notif n ON true`
+
+func (s *Store) tryStoppedFastPath(ctx context.Context, pool *pgxpool.Pool, owner PlaybackOwner, report PlaybackReport, playerStatePatch []byte) (PlaySession, UserData, bool, error) {
+	if s == nil || pool == nil || owner.ApplicationKey || !strings.HasPrefix(report.PlaySessionID, "play_") {
+		return PlaySession{}, UserData{}, false, nil
+	}
+	s.mu.Lock()
+	closed := s.closed || s.closing.Load()
+	s.mu.Unlock()
+	if closed {
+		return PlaySession{}, UserData{}, false, ErrUnavailable
+	}
+	fingerprint, err := activity.PlaybackFingerprint(activity.ActionPlaybackStopped, report.PlaySessionID)
+	if err != nil {
+		return PlaySession{}, UserData{}, false, nil
+	}
+	hasPatch := report.PlayerState != nil && len(playerStatePatch) > 2
+	return runPlaybackReportFastPathTx(ctx, pool, owner, stoppedFastPathSQL,
+		owner.UserID, owner.SessionID, owner.DeviceID, report.PlaySessionID,
+		report.ItemID, report.MediaSourceID, report.PositionTicks, identity.IsLocalPeer(owner.PeerIP),
+		hasPatch, playerStatePatch, fingerprint, notificationjournal.NewID())
+}
+
+// runPlaybackReportFastPathTx executes the single-statement Started/Stopped
+// fast path and pipelines a post-activity final authorization recheck in the
+// same batch before COMMIT so credential expiry or revocation occurring during
+// the activity insert rolls back playback, user data, and activity atomically.
+func runPlaybackReportFastPathTx(ctx context.Context, pool *pgxpool.Pool, owner PlaybackOwner, sql string, args ...any) (PlaySession, UserData, bool, error) {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return PlaySession{}, UserData{}, false, fmt.Errorf("begin playback report fast path: %w", err)
+	}
+	defer rollback(tx)
+	batch := &pgx.Batch{}
+	if usePoolCachedStatement(pool) {
+		batch.Queue(sql, append([]any{pgx.QueryExecModeCacheStatement}, args...)...)
+		batch.Queue(postActivityCredentialCheckSQL, pgx.QueryExecModeCacheStatement, owner.SessionID, owner.UserID, owner.DeviceID)
+	} else {
+		batch.Queue(sql, args...)
+		batch.Queue(postActivityCredentialCheckSQL, owner.SessionID, owner.UserID, owner.DeviceID)
+	}
+	results := tx.SendBatch(ctx, batch)
+	session, data, handled, err := scanPlaybackReportFastPathRow(results.QueryRow())
+	if err != nil || !handled {
+		_ = results.Close()
+		return PlaySession{}, UserData{}, false, err
+	}
+	var stillAuthorized int
+	checkErr := results.QueryRow().Scan(&stillAuthorized)
+	closeErr := results.Close()
+	if errors.Is(checkErr, pgx.ErrNoRows) {
+		return PlaySession{}, UserData{}, true, ErrForbidden
+	}
+	if checkErr != nil {
+		return PlaySession{}, UserData{}, true, checkErr
+	}
+	if closeErr != nil {
+		return PlaySession{}, UserData{}, true, closeErr
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return PlaySession{}, UserData{}, true, fmt.Errorf("commit playback report fast path: %w", err)
+	}
+	return session, data, true, nil
+}
+
+func scanPlaybackReportFastPathRow(row pgx.Row) (PlaySession, UserData, bool, error) {
+	var session PlaySession
+	var rawPlayerState []byte
+	var userID, applicationClientID *string
+	var data UserData
+	var activityID int64
+	var notifRecorded bool
+	err := row.Scan(
+		&session.ID, &userID, &session.AuthSessionID, &session.DeviceID,
+		&session.ItemID, &session.MediaSourceID, &session.State, &session.PositionTicks,
+		&session.DurationTicks, &session.CreatedAt, &session.UpdatedAt, &session.ExpiresAt,
+		&session.StartedAt, &session.StoppedAt, &rawPlayerState, &session.counted, &session.live,
+		&applicationClientID, &session.clientCorrelated, &session.IsDynamic, &session.PlaybackRevision,
+		&data.ItemID, &data.PlaybackPositionTicks, &data.PlayCount, &data.IsFavorite, &data.Played,
+		&data.LastPlayedDate, &data.Rating, &data.Likes, &data.HideFromResume,
+		&activityID, &notifRecorded,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return PlaySession{}, UserData{}, false, nil
+	}
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "P0001" &&
+			(pgErr.Message == "notification_source_capacity" || pgErr.Message == "notification_source_scope_required") {
+			return PlaySession{}, UserData{}, false, notificationjournal.ErrCapacity
+		}
+		return PlaySession{}, UserData{}, false, err
+	}
+	if session.PlaybackRevision < 0 {
+		return PlaySession{}, UserData{}, false, fmt.Errorf("%w: playback revision is invalid", ErrUnavailable)
+	}
+	session.ApplicationKey = userID == nil
+	if userID != nil {
+		session.UserID = *userID
+	}
+	if session.ApplicationKey != (applicationClientID != nil) {
+		return PlaySession{}, UserData{}, false, fmt.Errorf("%w: playback credential and client scopes are inconsistent", ErrUnavailable)
+	}
+	if applicationClientID != nil {
+		session.ApplicationClientID = *applicationClientID
+	}
+	if len(rawPlayerState) > 0 && string(rawPlayerState) != "{}" {
+		var state PlayerState
+		if err := json.Unmarshal(rawPlayerState, &state); err != nil {
+			return PlaySession{}, UserData{}, false, fmt.Errorf("decode playback player state: %w", err)
+		}
+		session.PlayerState = state
+	}
+	if data.LastPlayedDate != nil {
+		utc := data.LastPlayedDate.UTC()
+		data.LastPlayedDate = &utc
+	}
+	return session, data, true, nil
 }
 
 // getPlaybackSessionSingleQuerySQL validates a live canonical PlaySession for an

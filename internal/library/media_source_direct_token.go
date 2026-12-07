@@ -257,7 +257,7 @@ SELECT
 	u.created_at, u.policy, u.configuration,
 	u.local_password_hash IS NOT NULL, u.profile_pin_ciphertext IS NOT NULL,
 	a.id, a.client_name, a.device_id,
-	COALESCE(d.custom_name, a.device_name), a.client_version,
+	COALESCE(CASE WHEN a.device_registry_id IS NOT NULL THEN (SELECT d.custom_name FROM devices d WHERE d.id = a.device_registry_id AND d.deleted_at IS NULL) END, a.device_name), a.client_version,
 	a.expires_at, a.last_seen_at,
 	(a.last_seen_at IS NULL OR a.last_seen_at <= clock_timestamp() - interval '15 seconds') AS touch_due,
 	CASE WHEN r.id IS NOT NULL THEN i.id END,
@@ -285,7 +285,6 @@ SELECT
 FROM pre_ep
 CROSS JOIN sessions a
 JOIN users u ON u.id = a.user_id AND NOT u.is_disabled
-LEFT JOIN devices d ON a.device_registry_id IS NOT NULL AND d.id = a.device_registry_id AND d.deleted_at IS NULL
 LEFT JOIN items i ON i.id = $2 AND NOT i.is_folder AND i.media IS NOT NULL
 	AND i.type IN ('Movie', 'Episode', 'Video')
 	AND ` + ordinaryItemSQL("i") + `
