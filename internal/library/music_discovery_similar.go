@@ -35,17 +35,19 @@ func (s *Store) QuerySimilarArtists(ctx context.Context, seedID string, query Si
 		return EntityResult{}, err
 	}
 	defer rollback(tx)
+	cacheQuery := usePoolCachedStatement(s.pool) && access.hasShareablePolicySQL() && queryHasCacheableShape(query.Query) && len(query.ExcludeArtistIds) == 0
 	// Candidate filters must never narrow seed authorization. This baseline
 	// membership also excludes orphan entities and stray nonmusic credits.
 	seedPrefix, seedArgs, err := musicEntityQuerySQL(Query{
 		UserID: query.UserID, ApplicationCredentialID: query.ApplicationCredentialID,
+		Projection: QueryProjection{EntitySourceCountsDisabled: true},
 	}, access, "", "allartists")
 	if err != nil {
 		return EntityResult{}, err
 	}
 	seedArgs = append(seedArgs, seed)
 	var visible bool
-	if err := tx.QueryRow(ctx, seedPrefix+fmt.Sprintf(
+	if err := txQueryRowCached(ctx, tx, cacheQuery, seedPrefix+fmt.Sprintf(
 		"SELECT EXISTS (SELECT 1 FROM eligible_entities WHERE id = $%d::bigint)", len(seedArgs)), seedArgs...).Scan(&visible); err != nil {
 		return EntityResult{}, fmt.Errorf("authorize similar artist seed: %w", err)
 	}
@@ -70,7 +72,7 @@ func (s *Store) QuerySimilarArtists(ctx context.Context, seedID string, query Si
 		filter += fmt.Sprintf(" AND NOT (entity.id = ANY($%d::bigint[]))", len(args))
 	}
 	args = append(args, query.Limit, query.StartIndex)
-	rows, err := tx.Query(ctx, prefix+`SELECT entity.id, entity.name, entity.kind, entity.item_count
+	rows, err := txQueryCached(ctx, tx, cacheQuery, prefix+`SELECT entity.id, entity.name, entity.kind, entity.item_count
 		FROM eligible_entities entity JOIN similar_artist_scores ranked ON ranked.id = entity.id
 		WHERE `+filter+` ORDER BY `+order+fmt.Sprintf(" LIMIT $%d OFFSET $%d", len(args)-1, len(args)), args...)
 	if err != nil {
@@ -112,10 +114,27 @@ func similarArtistRelationSQL(seedID int64, query SimilarQuery, access libraryAc
 		libraryFilter = "AND ($1::boolean OR i.library_id = ANY($2::text[])) "
 	}
 	// Profiles use all authorized music, independently of the filters that
-	// select candidate entities. Scope nested album traversal to the same ACL.
-	prefix = strings.TrimSpace(prefix) + `, similar_artist_scope AS MATERIALIZED (
-		SELECT i.id, ` + access.scopeSQL(effectiveMusicAlbumArtistItemSQL) + ` AS album_artist_item_id
-		FROM items i WHERE i.type IN ('Audio', 'MusicAlbum', 'MusicVideo')
+	// select candidate entities. Resolve physical album parents via a flat
+	// LEFT JOIN and skip per-track AlbumArtist probes when no track carries
+	// its own AlbumArtist credit.
+	prefix = strings.TrimSpace(prefix) + `, similar_audio_flags AS MATERIALIZED (
+		SELECT EXISTS (
+			SELECT 1 FROM item_entities oa
+			JOIN items ai ON ai.id = oa.item_id
+			WHERE ai.type IN ('Audio', 'MusicVideo') AND oa.credit_group = 2 AND oa.credit_type = 'AlbumArtist'
+			LIMIT 1
+		) AS has_track_album_artists
+	), similar_artist_scope AS MATERIALIZED (
+		SELECT i.id,
+			CASE WHEN i.type = 'MusicAlbum' AND i.is_folder THEN i.id
+				WHEN NOT af.has_track_album_artists AND p.id IS NOT NULL THEN p.id
+				ELSE ` + access.scopeSQL(effectiveMusicAlbumArtistItemSQL) + `
+			END AS album_artist_item_id
+		FROM items i
+		CROSS JOIN similar_audio_flags af
+		LEFT JOIN items p ON p.id = i.parent_id AND p.library_id = i.library_id AND p.id <> i.id
+			AND p.type = 'MusicAlbum' AND p.is_folder AND ` + access.ordinarySQL("p") + `
+		WHERE i.type IN ('Audio', 'MusicAlbum', 'MusicVideo')
 		` + libraryFilter + `AND ` + access.ordinarySQL("i") + `
 	), similar_artist_credits AS MATERIALIZED (
 		SELECT scope.id AS item_id, entity.id AS artist_id FROM similar_artist_scope scope

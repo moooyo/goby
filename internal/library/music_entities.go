@@ -35,22 +35,26 @@ func musicEntityQuerySQL(query Query, access libraryAccess, parentLibraryID, fam
 	query.SearchTerm, query.IsFavorite, query.Recursive = "", nil, true
 	query.IsFavoriteOrLikes = nil
 	query.NameStartsWith, query.NameStartsWithOrGreater, query.NameLessThan = "", "", ""
-	prefix, filter, args := itemQuerySQL(query, access, parentLibraryID)
-	filter += " AND i.type IN ('Audio','MusicAlbum','MusicVideo') AND " + credit
+	prefix, itemFilter, args := itemQuerySQL(query, access, parentLibraryID)
+	itemFilter += " AND i.type IN ('Audio','MusicAlbum','MusicVideo')"
 	args = append(args, kind)
-	filter += fmt.Sprintf(" AND entity.kind=$%d", len(args))
+	entityConditions := []string{fmt.Sprintf("entity.kind=$%d", len(args))}
 	if search != "" {
+		if grams := searchHintNGrams(search); len(grams) != 0 {
+			args = append(args, grams)
+			entityConditions = append(entityConditions, fmt.Sprintf("goby_search_grams(entity.name) @> $%d::text[]", len(args)))
+		}
 		args = append(args, "%"+escapeLikeLiteral(search)+"%")
-		filter += fmt.Sprintf(" AND entity.name ILIKE $%d ESCAPE E'\\\\'", len(args))
+		entityConditions = append(entityConditions, fmt.Sprintf("entity.name ILIKE $%d ESCAPE E'\\\\'", len(args)))
 	}
 	if starts != "" {
 		args = append(args, escapeLikeLiteral(starts)+"%")
-		filter += fmt.Sprintf(" AND entity.name ILIKE $%d ESCAPE E'\\\\'", len(args))
+		entityConditions = append(entityConditions, fmt.Sprintf("entity.name ILIKE $%d ESCAPE E'\\\\'", len(args)))
 	}
 	for _, bound := range []struct{ value, operator string }{{from, ">="}, {before, "<"}} {
 		if bound.value != "" {
 			args = append(args, bound.value)
-			filter += fmt.Sprintf(" AND lower(entity.name) %s lower($%d::text)", bound.operator, len(args))
+			entityConditions = append(entityConditions, fmt.Sprintf("lower(entity.name) %s lower($%d::text)", bound.operator, len(args)))
 		}
 	}
 	if favorite != nil {
@@ -60,7 +64,7 @@ func musicEntityQuerySQL(query Query, access libraryAccess, parentLibraryID, fam
 		if !*favorite {
 			condition = "NOT " + condition
 		}
-		filter += " AND " + condition
+		entityConditions = append(entityConditions, condition)
 	}
 	if favoriteOrLikes != nil {
 		args = append(args, query.UserID)
@@ -69,19 +73,79 @@ func musicEntityQuerySQL(query Query, access libraryAccess, parentLibraryID, fam
 		if !*favoriteOrLikes {
 			condition = "NOT " + condition
 		}
-		filter += " AND " + condition
+		entityConditions = append(entityConditions, condition)
 	}
+	entityFilter := strings.Join(entityConditions, " AND ")
 	if prefix == "" {
 		prefix = "WITH "
 	} else {
 		prefix = strings.TrimSpace(prefix) + ", "
 	}
-	prefix += `eligible_entities AS (
-		SELECT entity.id,entity.name,entity.kind,` + entitySourceCountSQL(query.Projection) + ` AS item_count
-		FROM items i JOIN item_entities association ON association.item_id=` + owner + `
-		JOIN catalog_entities entity ON entity.id=association.entity_id
-		WHERE ` + filter + ` GROUP BY entity.id,entity.name,entity.kind
-	) `
+	if query.Projection.EntitySourceCountsDisabled {
+		if family == "albumartists" {
+			// Semi-join for AlbumArtists: check direct AlbumArtist credit on a
+			// matching item first (hitting immediately on MusicAlbum rows), then
+			// check inherited AlbumArtist from a visible MusicAlbum folder via
+			// direct parent_id lookup before falling back to recursive ancestors
+			// only when the album contains child folders.
+			prefix += `eligible_entities AS (
+				SELECT entity.id,entity.name,entity.kind,0::bigint AS item_count
+				FROM catalog_entities entity
+				WHERE ` + entityFilter + ` AND (
+					EXISTS (
+						SELECT 1 FROM item_entities association
+						JOIN items i ON i.id=association.item_id
+						WHERE association.entity_id=entity.id AND ` + credit + ` AND ` + itemFilter + `
+					) OR EXISTS (
+						SELECT 1 FROM item_entities association
+						JOIN items alb ON alb.id=association.item_id
+						WHERE association.entity_id=entity.id AND ` + credit + `
+							AND alb.type='MusicAlbum' AND alb.is_folder AND ` + access.ordinarySQL("alb") + `
+							AND (
+								EXISTS (
+									SELECT 1 FROM items i
+									WHERE i.parent_id=alb.id AND i.library_id=alb.library_id
+										AND i.type IN ('Audio','MusicVideo') AND ` + itemFilter + `
+										AND NOT EXISTS (SELECT 1 FROM item_entities own_aa
+											JOIN catalog_entities own_e ON own_e.id=own_aa.entity_id
+											WHERE own_aa.item_id=i.id AND own_e.kind='MusicArtist'
+												AND own_aa.credit_group=2 AND own_aa.credit_type='AlbumArtist')
+								) OR (
+									EXISTS (SELECT 1 FROM items sub WHERE sub.parent_id=alb.id AND sub.is_folder)
+									AND EXISTS (
+										SELECT 1 FROM items i
+										WHERE i.library_id=alb.library_id AND i.type IN ('Audio','MusicVideo')
+											AND ` + itemFilter + `
+											AND NOT EXISTS (SELECT 1 FROM item_entities own_aa
+												JOIN catalog_entities own_e ON own_e.id=own_aa.entity_id
+												WHERE own_aa.item_id=i.id AND own_e.kind='MusicArtist'
+													AND own_aa.credit_group=2 AND own_aa.credit_type='AlbumArtist')
+											AND ` + access.scopeSQL(physicalMusicAlbumIDSQL) + `=alb.id
+									)
+								)
+							)
+					)
+				)
+			) `
+		} else {
+			prefix += `eligible_entities AS (
+				SELECT entity.id,entity.name,entity.kind,0::bigint AS item_count
+				FROM catalog_entities entity
+				WHERE ` + entityFilter + ` AND EXISTS (
+					SELECT 1 FROM item_entities association
+					JOIN items i ON i.id=association.item_id
+					WHERE association.entity_id=entity.id AND ` + credit + ` AND ` + itemFilter + `
+				)
+			) `
+		}
+	} else {
+		prefix += `eligible_entities AS (
+			SELECT entity.id,entity.name,entity.kind,` + entitySourceCountSQL(query.Projection) + ` AS item_count
+			FROM items i JOIN item_entities association ON association.item_id=` + access.scopeSQL(owner) + `
+			JOIN catalog_entities entity ON entity.id=association.entity_id
+			WHERE ` + itemFilter + ` AND ` + credit + ` AND ` + entityFilter + ` GROUP BY entity.id,entity.name,entity.kind
+		) `
+	}
 	return prefix, args, nil
 }
 
@@ -144,29 +208,39 @@ func (s *Store) listMusicEntities(ctx context.Context, family string, query Quer
 	if err != nil {
 		return EntityResult{}, err
 	}
+	cacheQuery := usePoolCachedStatement(s.pool) && access.hasShareablePolicySQL() && queryHasCacheableShape(query)
 	result := EntityResult{Items: []Entity{}}
-	if err := tx.QueryRow(ctx, prefix+"SELECT count(*) FROM eligible_entities", args...).Scan(&result.TotalRecordCount); err != nil {
-		return EntityResult{}, fmt.Errorf("count music entities: %w", err)
-	}
-	if !countOnly {
+	if countOnly {
+		if err := txQueryRowCached(ctx, tx, cacheQuery, prefix+"SELECT count(*) FROM eligible_entities", args...).Scan(&result.TotalRecordCount); err != nil {
+			return EntityResult{}, fmt.Errorf("count music entities: %w", err)
+		}
+	} else {
+		countArgLen := len(args)
 		args = append(args, query.Limit, query.StartIndex)
-		rows, err := tx.Query(ctx, prefix+`SELECT id,name,kind,item_count FROM eligible_entities
+		rows, err := txQueryCached(ctx, tx, cacheQuery, prefix+`SELECT id,name,kind,item_count,count(*) OVER () AS total_count FROM eligible_entities
 			ORDER BY lower(name) `+query.SortOrder+`,id `+query.SortOrder+fmt.Sprintf(" LIMIT $%d OFFSET $%d", len(args)-1, len(args)), args...)
 		if err != nil {
 			return EntityResult{}, fmt.Errorf("list music entities: %w", err)
 		}
 		for rows.Next() {
-			entity, err := scanEntity(rows)
-			if err != nil {
+			var entity Entity
+			var totalCount int
+			if err := rows.Scan(&entity.ID, &entity.Name, &entity.Type, &entity.Count, &totalCount); err != nil {
 				rows.Close()
 				return EntityResult{}, fmt.Errorf("read music entity: %w", err)
 			}
+			result.TotalRecordCount = totalCount
 			result.Items = append(result.Items, entity)
 		}
 		err = rows.Err()
 		rows.Close()
 		if err != nil {
 			return EntityResult{}, fmt.Errorf("finish music entities: %w", err)
+		}
+		if len(result.Items) == 0 && query.StartIndex > 0 {
+			if err := txQueryRowCached(ctx, tx, cacheQuery, prefix+"SELECT count(*) FROM eligible_entities", args[:countArgLen]...).Scan(&result.TotalRecordCount); err != nil {
+				return EntityResult{}, fmt.Errorf("count music entities: %w", err)
+			}
 		}
 		subject := Subject{UserID: query.UserID, ApplicationCredentialID: query.ApplicationCredentialID, Actor: actor}
 		if err := populateEntityProjections(ctx, tx, subject, access, result.Items, query.Projection); err != nil {

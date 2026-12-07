@@ -639,7 +639,7 @@ func mergeAuthorizedProviderImageListing(ctx context.Context, tx pgx.Tx, ids []s
 	if len(ids) == 0 {
 		return nil
 	}
-	rows, err := tx.Query(ctx, `SELECT im.item_id,im.image_type,im.image_index,im.mime_type,im.width,im.height,octet_length(im.content),im.source_hash,im.fetched_at FROM item_provider_images im WHERE im.item_id=ANY($1::text[])`, ids)
+	rows, err := txQueryCached(ctx, tx, true, `SELECT im.item_id,im.image_type,im.image_index,im.mime_type,im.width,im.height,octet_length(im.content),im.source_hash,im.fetched_at FROM item_provider_images im WHERE im.item_id=ANY($1::text[])`, ids)
 	if err != nil {
 		return err
 	}
