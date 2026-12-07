@@ -144,6 +144,40 @@ func TestPackageIsolationBoundaries(t *testing.T) {
 			modulePath + "/internal/library",
 			modulePath + "/internal/server",
 		},
+		// Standalone subtitle extraction and disk cache: no HTTP, DB, or server coupling.
+		"internal/subtitlecache": {
+			"net/http",
+			"database/sql",
+			"github.com/jackc/pgx",
+			modulePath + "/internal/database",
+			modulePath + "/internal/server",
+		},
+		// Standalone HLS cache engines: no HTTP, DB, or server coupling.
+		"internal/hlsruntime": {
+			"net/http",
+			"database/sql",
+			"github.com/jackc/pgx",
+			modulePath + "/internal/database",
+			modulePath + "/internal/server",
+		},
+		// Pure storage path helpers: no OS, HTTP, DB, or parent library coupling.
+		"internal/library/storagepaths": {
+			"os",
+			"net/http",
+			"database/sql",
+			"github.com/jackc/pgx",
+			modulePath + "/internal/database",
+			modulePath + "/internal/library",
+			modulePath + "/internal/server",
+		},
+		// Binary scan reconciliation spool: no HTTP, DB, or server coupling.
+		"internal/library/spool": {
+			"net/http",
+			"database/sql",
+			"github.com/jackc/pgx",
+			modulePath + "/internal/database",
+			modulePath + "/internal/server",
+		},
 	}
 
 	walkProductionGoFiles(t, root, func(relPath string, fset *token.FileSet, file *ast.File) {

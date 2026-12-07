@@ -35,7 +35,10 @@ jobs:
             ./internal/creditsskipper \
             ./internal/dynamicsource \
             ./internal/events \
+            ./internal/hlsruntime \
             ./internal/introskipper \
+            ./internal/library/spool \
+            ./internal/library/storagepaths \
             ./internal/lifecycle \
             ./internal/literaldial \
             ./internal/metadata \
@@ -47,6 +50,7 @@ jobs:
             ./internal/recoverycontrol \
             ./internal/storagebinding \
             ./internal/subtitle \
+            ./internal/subtitlecache \
             ./internal/systemevents \
             ./internal/systemstatus \
             ./internal/timeshift \
