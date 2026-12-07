@@ -200,19 +200,21 @@ func folderUserDataCountsSQL(rootQuery string, userParameter int, scopes ...libr
 		access = scopes[0]
 	}
 	return fmt.Sprintf(`WITH RECURSIVE roots AS (%s), folder_descendants AS (
-		SELECT roots.id AS root_id, roots.id AS item_id, roots.library_id FROM roots
+		SELECT roots.id AS root_id, roots.id AS item_id, roots.library_id, true AS is_folder, ''::text AS item_type FROM roots
 		UNION
-		SELECT parent.root_id, child.id, child.library_id
+		SELECT parent.root_id, child.id, child.library_id, child.is_folder, child.type
 		FROM folder_descendants parent JOIN items child
 			ON child.parent_id = parent.item_id AND child.library_id = parent.library_id
-		WHERE `+access.ordinarySQL("child")+`
+		WHERE parent.is_folder AND `+access.ordinarySQL("child")+`
 	)
-	SELECT roots.id, count(leaf.id) AS total_count,
-		count(leaf.id) FILTER (WHERE NOT COALESCE(user_data.played, false)) AS unplayed_count
-	FROM roots LEFT JOIN folder_descendants descendant ON descendant.root_id = roots.id
-	LEFT JOIN items leaf ON leaf.id = descendant.item_id AND leaf.library_id = descendant.library_id
-		AND leaf.id <> roots.id AND NOT leaf.is_folder AND leaf.type IN (`+userDataPlayableTypesSQL+`) AND `+access.ordinarySQL("leaf")+`
-	LEFT JOIN user_item_data user_data ON user_data.item_id = leaf.id AND user_data.user_id = $%d::text
+	SELECT roots.id,
+		count(descendant.item_id) FILTER (WHERE descendant.item_id <> roots.id AND NOT descendant.is_folder AND descendant.item_type IN (`+userDataPlayableTypesSQL+`)) AS total_count,
+		count(descendant.item_id) FILTER (WHERE descendant.item_id <> roots.id AND NOT descendant.is_folder AND descendant.item_type IN (`+userDataPlayableTypesSQL+`) AND NOT COALESCE(user_data.played, false)) AS unplayed_count
+	FROM roots
+	LEFT JOIN folder_descendants descendant ON descendant.root_id = roots.id
+	LEFT JOIN user_item_data user_data ON user_data.item_id = descendant.item_id
+		AND descendant.item_id <> roots.id AND NOT descendant.is_folder AND descendant.item_type IN (`+userDataPlayableTypesSQL+`)
+		AND user_data.user_id = $%d::text
 	GROUP BY roots.id`, rootQuery, userParameter)
 }
 

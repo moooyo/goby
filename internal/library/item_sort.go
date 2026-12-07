@@ -112,10 +112,20 @@ func itemOrderSQLWithDisplayOrder(query Query, userParameter int, useDisplayOrde
 		}
 		if displayRank != "" {
 			column = seriesDisplayOrderFallbackSQL(displayRank, column)
+			clauses = append(clauses, column+" "+direction+" NULLS LAST")
+		} else if column == "lower(i.sort_name)" {
+			// items_type_sort_idx and items_library_sort_idx index
+			// (lower(sort_name) COLLATE "C", id COLLATE "C"), and both columns are NOT NULL.
+			clauses = append(clauses, `lower(i.sort_name) COLLATE "C" `+direction)
+		} else {
+			clauses = append(clauses, column+" "+direction+" NULLS LAST")
 		}
-		clauses = append(clauses, column+" "+direction+" NULLS LAST")
 	}
-	return strings.Join(append(clauses, "i.id "+lastDirection), ", ")
+	idTiebreak := "i.id " + lastDirection
+	if displayRank == "" && len(fields) == 1 && (fields[0] == "" || fields[0] == "SortName") {
+		idTiebreak = `i.id COLLATE "C" ` + lastDirection
+	}
+	return strings.Join(append(clauses, idTiebreak), ", ")
 }
 
 // itemMusicArtistSortSQL chooses the first effective display credit, using the

@@ -664,7 +664,14 @@ func (state *scanState) walkWithParent(relative string, current hierarchy, depth
 		if err := rootProbes.flush(); err != nil {
 			return err
 		}
+		if err := state.flushPendingFreshFolders(); err != nil {
+			return err
+		}
 		if err := state.tryFinalizeDirectory(lease); err != nil {
+			return err
+		}
+	} else if depth == 0 {
+		if err := state.flushPendingFreshFolders(); err != nil {
 			return err
 		}
 	}
@@ -672,6 +679,9 @@ func (state *scanState) walkWithParent(relative string, current hierarchy, depth
 }
 
 func (state *scanState) scanFile(path, kind string, current hierarchy) (resultErr error) {
+	if err := state.flushPendingFreshFolders(); err != nil {
+		return err
+	}
 	input, err := state.inspectScannedMediaWithHierarchy(path, kind, scannedRoleOrdinary, &current)
 	if err != nil || input == nil {
 		return err
@@ -1564,6 +1574,31 @@ func (state *scanState) folderAttempt(relative, path, name, itemType, parentID s
 	id, err := randomID()
 	if err != nil {
 		return "", err
+	}
+	if state.emptyAtStart && !state.task.job.ForceProbe && !rejectNFO && !skipNFORecovery &&
+		metadataPath != "" && !strings.HasPrefix(relative, "//") && itemType != "MusicAlbum" &&
+		len(localJSON) == 0 && deferred.nfoReuse == nil && deferred.nfoRecovery == nil &&
+		deferred.nfoCheck == scanNFOUnchanged && !deferred.recheckOnly &&
+		(deferred.images || knownNoDiskFolderImages) && source != nil && source.expected != nil &&
+		!state.flushingFreshFolders {
+		entry := pendingFreshFolder{
+			id: id, relative: relative, metadataPath: metadataPath, path: path,
+			name: name, sortName: sortName, overview: overview, itemType: itemType,
+			parentID: parentID, indexNumber: indexNumber,
+			localHash: local.hash, localPath: local.path, deferred: deferred,
+			expected: source.expected, nfoProof: source.nfoProof,
+			knownNoDiskFolderImgs: knownNoDiskFolderImages, nfoRelative: nfoRelative,
+		}
+		if err := state.enqueueFreshFolder(entry); err != nil {
+			return "", err
+		}
+		*committed = true
+		return id, nil
+	}
+	if !state.flushingFreshFolders {
+		if err := state.flushPendingFreshFolders(); err != nil {
+			return "", err
+		}
 	}
 	insertID := id
 	granted, err := state.readPrimaryScanAuthority(state.task.ctx)

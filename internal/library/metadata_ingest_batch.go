@@ -1384,14 +1384,19 @@ func (s *Store) importLocalMetadataArtworkBatch(ctx context.Context, grant *inte
 	lockBatch := &pgx.Batch{}
 	lockBatch.Queue(metadataIngestTargetBulkLock, library.ID, lockItemIDs, lockJobIDs)
 	lockItemsSQL := `SELECT i.id, i.library_id, COALESCE(i.parent_id, ''), i.is_folder,
-		i.type = 'CollectionFolder', ` + imageCatalogSnapshotProjection + `
+		i.type = 'CollectionFolder', ` + directItemSQL("i") + `
 		FROM items i JOIN library_roots r ON r.id = i.root_id AND r.library_id = i.library_id
 		WHERE i.id = ANY($1::text[]) AND i.library_id = $2 AND i.root_id = $3
 		ORDER BY i.id ASC FOR UPDATE OF i`
 	lockBatch.Queue(lockItemsSQL, lockItemIDs, library.ID, row.root.id)
-	lockBatch.Queue(`SELECT item_id, root_id, image_type, image_index, relative_path, file_identity,
-		source_hash, file_size, modified_at, width, height, mime_type
-		FROM item_images WHERE item_id = ANY($1::text[])`, lockItemIDs)
+	lockBatch.Queue(`SELECT im.item_id, im.root_id, im.image_type, im.image_index, im.relative_path, im.file_identity,
+		im.source_hash, im.file_size, im.modified_at, im.width, im.height, im.mime_type
+		FROM unnest($1::text[]) AS u(id)
+		CROSS JOIN LATERAL (
+			SELECT item_id, root_id, image_type, image_index, relative_path, file_identity,
+				source_hash, file_size, modified_at, width, height, mime_type
+			FROM item_images WHERE item_id = u.id
+		) im`, lockItemIDs)
 
 	type storedImageRow struct {
 		rootID       string
@@ -1408,8 +1413,10 @@ func (s *Store) importLocalMetadataArtworkBatch(ctx context.Context, grant *inte
 	}
 	type artworkLockState struct {
 		before      imageCatalogSnapshot
+		isDirect    bool
 		changed     bool
 		hasExisting bool
+		hasNew      bool
 	}
 	artStates := make([]artworkLockState, len(lockOrder))
 	existingByPos := make([][]storedImageRow, len(lockOrder))
@@ -1454,7 +1461,7 @@ func (s *Store) importLocalMetadataArtworkBatch(ctx context.Context, grant *inte
 			st := artworkLockState{before: imageCatalogSnapshot{owner: CatalogChange{Kind: CatalogUpdated}}}
 			if err := rows.Scan(
 				&st.before.owner.ItemID, &st.before.owner.LibraryID, &st.before.owner.ParentID,
-				&st.before.owner.IsFolder, &st.before.owner.IsCollectionFolder, &st.before.properties,
+				&st.before.owner.IsFolder, &st.before.owner.IsCollectionFolder, &st.isDirect,
 			); err != nil {
 				if lockErr == nil {
 					lockErr = err
@@ -1535,6 +1542,7 @@ func (s *Store) importLocalMetadataArtworkBatch(ctx context.Context, grant *inte
 	insHeights := make([]int, 0, len(lockOrder))
 	insMimes := make([]string, 0, len(lockOrder))
 	changedIDs := make([]string, 0, len(lockOrder))
+	existingChangedIDs := make([]string, 0)
 
 	for pos, idx := range lockOrder {
 		item := &items[idx]
@@ -1542,6 +1550,7 @@ func (s *Store) importLocalMetadataArtworkBatch(ctx context.Context, grant *inte
 		st := &artStates[pos]
 		st.hasExisting = len(stored) > 0
 		rep := item.replacement
+		st.hasNew = len(rep.types) > 0
 		changed := len(stored) != len(rep.types)
 		if !changed && len(stored) > 0 {
 			byKey := make(map[imageKey]storedImageRow, len(stored))
@@ -1564,6 +1573,7 @@ func (s *Store) importLocalMetadataArtworkBatch(ctx context.Context, grant *inte
 		if changed {
 			changedIDs = append(changedIDs, item.target.id)
 			if st.hasExisting {
+				existingChangedIDs = append(existingChangedIDs, item.target.id)
 				for tIdx, imgType := range item.replaceTypes {
 					delItemIDs = append(delItemIDs, item.target.id)
 					delTypes = append(delTypes, imgType)
@@ -1583,6 +1593,46 @@ func (s *Store) importLocalMetadataArtworkBatch(ctx context.Context, grant *inte
 				insHeights = append(insHeights, rep.heights[j])
 				insMimes = append(insMimes, rep.mimes[j])
 			}
+		}
+	}
+
+	// Only items that already had stored images need SQL before/after property
+	// snapshot comparison; cold-scan items with 0 prior rows are guaranteed to
+	// transition from "[]" to non-empty when visible and updated.
+	snapshotBulkSQL := `SELECT i.id, i.library_id, COALESCE(i.parent_id, ''), i.is_folder,
+		i.type = 'CollectionFolder', ` + imageCatalogSnapshotProjection + `
+		FROM items i JOIN library_roots r ON r.id = i.root_id AND r.library_id = i.library_id
+		WHERE i.id = ANY($1::text[]) AND i.library_id = $2 AND i.root_id = $3`
+	if len(existingChangedIDs) > 0 {
+		beforeRows, err := tx.Query(ctx, snapshotBulkSQL, existingChangedIDs, library.ID, row.root.id)
+		if err != nil {
+			if ctx.Err() != nil {
+				return 0, 0, false, ctx.Err()
+			}
+			return 0, 0, false, nil
+		}
+		gotBefore := 0
+		for beforeRows.Next() {
+			var snap imageCatalogSnapshot
+			if err := beforeRows.Scan(
+				&snap.owner.ItemID, &snap.owner.LibraryID, &snap.owner.ParentID,
+				&snap.owner.IsFolder, &snap.owner.IsCollectionFolder, &snap.properties,
+			); err != nil {
+				beforeRows.Close()
+				return 0, 0, false, nil
+			}
+			if pos, found := posByItemID[snap.owner.ItemID]; found {
+				artStates[pos].before.properties = snap.properties
+				gotBefore++
+			}
+		}
+		rowsErr := beforeRows.Err()
+		beforeRows.Close()
+		if rowsErr != nil || gotBefore != len(existingChangedIDs) {
+			if ctx.Err() != nil {
+				return 0, 0, false, ctx.Err()
+			}
+			return 0, 0, false, nil
 		}
 	}
 
@@ -1615,11 +1665,6 @@ func (s *Store) importLocalMetadataArtworkBatch(ctx context.Context, grant *inte
 		 EXCLUDED.source_hash, EXCLUDED.file_size, EXCLUDED.modified_at,
 		 EXCLUDED.width, EXCLUDED.height, EXCLUDED.mime_type)
 		RETURNING item_id`
-	afterImageBulkSQL := `SELECT i.id, i.library_id, COALESCE(i.parent_id, ''), i.is_folder,
-		i.type = 'CollectionFolder', ` + imageCatalogSnapshotProjection + `
-		FROM items i JOIN library_roots r ON r.id = i.root_id AND r.library_id = i.library_id
-		WHERE i.id = ANY($1::text[]) AND i.library_id = $2 AND i.root_id = $3`
-
 	writeBatch := &pgx.Batch{}
 	if len(delItemIDs) > 0 {
 		writeBatch.Queue(deleteItemImagesBulkSQL, delItemIDs, delTypes, delCounts)
@@ -1629,8 +1674,8 @@ func (s *Store) importLocalMetadataArtworkBatch(ctx context.Context, grant *inte
 			insItemIDs, insTypes, insIndexes, insPaths, insIdentities, insHashes,
 			insSizes, insModified, insWidths, insHeights, insMimes)
 	}
-	if len(changedIDs) > 0 {
-		writeBatch.Queue(afterImageBulkSQL, changedIDs, library.ID, row.root.id)
+	if len(existingChangedIDs) > 0 {
+		writeBatch.Queue(snapshotBulkSQL, existingChangedIDs, library.ID, row.root.id)
 	}
 	writeBatch.Queue(retireLocalMetadataImportBulkSQL, lockItemIDs, lockJobIDs, false)
 
@@ -1683,7 +1728,13 @@ func (s *Store) importLocalMetadataArtworkBatch(ctx context.Context, grant *inte
 			rows.Close()
 		}
 	}
-	if len(changedIDs) > 0 {
+	for pos := range artStates {
+		st := &artStates[pos]
+		if st.changed && !st.hasExisting && st.isDirect && st.hasNew && changedRowItems[st.before.owner.ItemID] {
+			catalogChanges = append(catalogChanges, st.before.owner)
+		}
+	}
+	if len(existingChangedIDs) > 0 {
 		if rows, err := writeResults.Query(); err != nil {
 			if writeErr == nil {
 				writeErr = err
@@ -1712,7 +1763,7 @@ func (s *Store) importLocalMetadataArtworkBatch(ctx context.Context, grant *inte
 				writeErr = err
 			}
 			rows.Close()
-			if writeErr == nil && gotAfter != len(changedIDs) {
+			if writeErr == nil && gotAfter != len(existingChangedIDs) {
 				writeErr = errMetadataIngestChanged
 			}
 		}

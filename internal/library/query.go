@@ -1079,16 +1079,21 @@ func itemQuerySQLWithExtraIDs(query Query, access libraryAccess, parentLibraryID
 		}
 	}
 	if len(query.IncludeItemTypes) != 0 {
-		args = append(args, query.IncludeItemTypes)
-		itemType := "i.type"
-		if explicitExtras {
-			// A trailer is internally playable Video, but its public item type
-			// must match its DTO when a caller selects known attachment IDs.
-			itemType = `(CASE WHEN EXISTS (SELECT 1 FROM item_extra_resources type_extra
-				WHERE type_extra.resource_item_id=i.id AND type_extra.active AND type_extra.kind='trailer')
-				THEN 'Trailer' ELSE i.type END)`
+		if len(query.IncludeItemTypes) == 1 && !explicitExtras {
+			args = append(args, query.IncludeItemTypes[0])
+			conditions = append(conditions, fmt.Sprintf("i.type = $%d::text", len(args)))
+		} else {
+			args = append(args, query.IncludeItemTypes)
+			itemType := "i.type"
+			if explicitExtras {
+				// A trailer is internally playable Video, but its public item type
+				// must match its DTO when a caller selects known attachment IDs.
+				itemType = `(CASE WHEN EXISTS (SELECT 1 FROM item_extra_resources type_extra
+					WHERE type_extra.resource_item_id=i.id AND type_extra.active AND type_extra.kind='trailer')
+					THEN 'Trailer' ELSE i.type END)`
+			}
+			conditions = append(conditions, fmt.Sprintf("%s = ANY($%d::text[])", itemType, len(args)))
 		}
-		conditions = append(conditions, fmt.Sprintf("%s = ANY($%d::text[])", itemType, len(args)))
 	}
 	// Classify numbered seasons and episodes, not every item with a default
 	// zero index. Comparing the entire predicate preserves other item types
@@ -1121,6 +1126,10 @@ func itemQuerySQLWithExtraIDs(query Query, access libraryAccess, parentLibraryID
 			WHEN i.type IN ('Movie', 'Episode', 'Video', 'MusicVideo') THEN 'Video' ELSE '' END) = ANY($%d::text[])`, len(args)))
 	}
 	if query.SearchTerm != "" {
+		if grams := searchHintNGrams(query.SearchTerm); len(grams) != 0 {
+			args = append(args, grams)
+			conditions = append(conditions, fmt.Sprintf("goby_search_grams(i.name) @> $%d::text[]", len(args)))
+		}
 		args = append(args, "%"+escapeLikeLiteral(query.SearchTerm)+"%")
 		conditions = append(conditions, fmt.Sprintf("i.name ILIKE $%d ESCAPE E'\\\\'", len(args)))
 	}

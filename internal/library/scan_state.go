@@ -102,6 +102,8 @@ type scanPublicationContext struct {
 	reconciliationPass   *scanReconciliationPass
 	seenIDs              map[string]bool
 	emptyAtStart         bool
+	pendingFreshFolders  []pendingFreshFolder
+	flushingFreshFolders bool
 }
 
 // scanAuxiliaryContext owns post-walk auxiliary resource state (themes, extras),

@@ -26,7 +26,7 @@ const (
 	// directory boundaries up to scanPublishBatchLimit so cold scans commit
 	// large multi-item transactions without stalling probe workers or waiting
 	// behind slow files (flush() and the slow-probe stall timer drain immediately).
-	scanPublishBatchLimit = 24
+	scanPublishBatchLimit = 64
 	// Maximum time completed items wait in readyBuf when all probe slots are
 	// saturated by slow probes before flushing early to release descriptors.
 	scanPublishBatchStall = 50 * time.Millisecond
@@ -166,6 +166,9 @@ func (window *scanProbeWindow) collectCompleted() {
 }
 
 func (window *scanProbeWindow) flushReady() error {
+	if err := window.state.flushPendingFreshFolders(); err != nil {
+		return err
+	}
 	if len(window.readyBuf) == 0 {
 		return window.ctx.Err()
 	}
@@ -174,8 +177,15 @@ func (window *scanProbeWindow) flushReady() error {
 	return window.acceptWorkBatch(batch)
 }
 
+func (window *scanProbeWindow) batchLimit() int {
+	if window != nil && window.state != nil && window.state.emptyAtStart {
+		return scanPublishBatchLimit
+	}
+	return scanProbeWindowLimit
+}
+
 // collectAndFlushIfFull harvests completed probes and commits once the bounded
-// publish buffer reaches scanPublishBatchLimit.
+// publish buffer reaches batchLimit.
 func (window *scanProbeWindow) collectAndFlushIfFull() error {
 	if window == nil {
 		return nil
@@ -184,7 +194,7 @@ func (window *scanProbeWindow) collectAndFlushIfFull() error {
 		return ErrUnavailable
 	}
 	window.collectCompleted()
-	if len(window.readyBuf) >= scanPublishBatchLimit {
+	if len(window.readyBuf) >= window.batchLimit() {
 		return window.flushReady()
 	}
 	return window.ctx.Err()
@@ -231,7 +241,7 @@ func (window *scanProbeWindow) submit(path, kind string, current hierarchy) (res
 			window.removePending(work)
 			window.readyBuf = append(window.readyBuf, readyProbeWork{work: work, result: <-work.result})
 			window.collectCompleted()
-			if len(window.readyBuf) >= scanPublishBatchLimit {
+			if len(window.readyBuf) >= window.batchLimit() {
 				if err := window.flushReady(); err != nil {
 					return err
 				}

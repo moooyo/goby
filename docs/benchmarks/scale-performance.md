@@ -5,7 +5,8 @@ measurements for Goby's core performance priorities:
 
 1. Large-library cold scan & warm rescan (`10,000` media items + subtitles + artwork)
 2. Large-catalog, large-user-base high-concurrency playback startup (`50,000` items × `2,000` users)
-3. High-concurrency continuous seek (`1,000` concurrent users)
+3. Large-catalog, large-user-base Home Screen & Search concurrency (`50,000` items × `2,000` users)
+4. High-concurrency continuous seek (`1,000` concurrent users)
 
 All numbers below were measured against real PostgreSQL 17 and local `ext4`
 synthetic fixtures with cgroup v2 CPU (`cpu.stat` `usage_usec`) and anonymous
@@ -35,32 +36,39 @@ memory (`memory.stat` `anon`) accounting. No network storage mounts are touched.
 
 ### Results (`2026-12-07`)
 
-| Metric | Baseline (`9f497ed5`) | Optimized (`404f54f3`) | Delta |
-| --- | ---: | ---: | ---: |
-| Cold scan foreground wall (`fg`) | `35.65 s` | **`18.19 s`** | **-49.0%** |
-| Cold scan full wall (incl. 5,150 background artwork) | `42.00 s` | **`21.42 s`** | **-49.0%** |
-| Cold scan total CPU (Goby + PG) | `46.07 s` | **`28.08 s`** | **-39.0%** |
-| Cold scan PostgreSQL CPU | `32.49 s` | **`20.44 s`** | **-37.1%** |
-| Cold scan Goby CPU | `13.58 s` | **`7.64 s`** | **-43.7%** |
-| Cold scan Peak Anon RAM (Goby) | `34.3 MiB` | **`34.5 MiB`** | +0.6% |
-| Warm rescan wall (0 changes) | `3.52 s` | **`3.60 s`** | +2.3% |
-| Warm rescan total CPU (Goby / PG) | `5.35 s` (`2.23 s` / `3.13 s`) | **`6.45 s`** (`2.33 s` / `4.12 s`) | — |
+| Metric | Baseline (`9f497ed5`) | Pass 1 (`404f54f3`) | Pass 2 (`perf/home-search-and-coldscan-pg`) | Total Delta |
+| --- | ---: | ---: | ---: | ---: |
+| Cold scan foreground wall (`fg`) | `35.65 s` | `18.19 s` | **`10.38 s`** | **-70.9% (3.43×)** |
+| Cold scan full wall (incl. background artwork*) | `42.00 s` | `21.42 s` | **`11.86 s`** | **-71.8% (3.54×)** |
+| Cold scan total CPU (Goby + PG) | `46.07 s` | `28.08 s` | **`16.95 s`** | **-63.2% (2.72×)** |
+| Cold scan PostgreSQL CPU | `32.49 s` | `20.44 s` | **`11.25 s`** | **-65.4% (2.89×)** |
+| Cold scan Goby CPU | `13.58 s` | `7.64 s` | **`5.70 s`** | **-58.0%** |
+| Cold scan Peak Anon RAM (Goby) | `34.3 MiB` | `34.5 MiB` | **`38.0 MiB`** | +10.8% |
+| Warm rescan wall (0 changes) | `3.52 s` | `3.60 s` | **`2.62 s`** | **-25.6%** |
+| Warm rescan total CPU (Goby / PG) | `5.35 s` (`2.23 s` / `3.13 s`) | `6.45 s` (`2.33 s` / `4.12 s`) | **`3.76 s`** (**`2.10 s` / `1.66 s`**) | **-29.7% (-47.0% PG)** |
 
-### Key PostgreSQL Deltas (`9f497ed5` → `404f54f3`)
+*\*Pass 2 ingested `10,150` `item_images` rows (both folder and movie poster/backdrop pairs across `2,500` movies + `150` series) in `1.48 s` of background time (`11.86 s - 10.38 s`).*
 
-- Single-row episode `INSERT INTO items` (`7,501` calls, `7,205 ms`) and `INSERT INTO item_subtitles` (`7,500` calls, `869 ms`) eliminated; all `10,000` media items and `10,000` inline subtitles now flow through `406` bulk `UNNEST` batches (`internal/library/scan_publish_batch.go`).
-- Background `local_metadata_ingest` paging (`phase.pageSQL()`, `162` pages) dropped from `3,447 ms` (`395,448` `task_runs` scans / `414,578` `local_metadata_ingest` tuple fetches) to `< 170 ms` (`25,004` tuple fetches; `0.195 ms` per page in `EXPLAIN ANALYZE` via `LATERAL` scan on `local_metadata_ingest_scan_idx(scan_job_id, item_id)` in `internal/library/metadata_ingest_task.go`).
+### Key PostgreSQL Deltas
 
-### Remaining Top Cold Scan PG Hotspots (`404f54f3`)
+- **Pass 1 (`9f497ed5` → `404f54f3`)**:
+  - Eliminated `7,501` single-row episode `INSERT INTO items` (`7,205 ms`) and `7,500` `INSERT INTO item_subtitles` (`869 ms`) via bulk `UNNEST` in `internal/library/scan_publish_batch.go`.
+  - Eliminated `O(N^2)` `local_metadata_ingest` paging (`3,447 ms` / `414,578` tuple fetches → `117.8 ms` / `24,700` tuple fetches via `LATERAL` scan on `local_metadata_ingest_scan_idx(scan_job_id, item_id)` in `internal/library/metadata_ingest_task.go`).
+- **Pass 2 (`0160b2e5` → `perf/home-search-and-coldscan-pg`)**:
+  - Buffered eligible cold-scan fresh folders into bulk `UNNEST` transactions of up to `64` folders (`internal/library/scan_folder_batch.go`, `scan.go`), cutting `2,950` individual folder transactions (`2,221.9 ms`) to `158` bulk batches (`1,184.7 ms`) and eliminating `2,951` `syncFreshOrdinaryNoNFOMetadata` queries (`419.6 ms` → `0 ms`).
+  - Raised cold-scan media publish batch limit (`scanPublishBatchLimit`) from `24` to `64` while keeping incremental scans at `6` (`internal/library/scan_probe_pipeline.go`), cutting media bulk transactions from `406` to `158`.
+  - Eliminated redundant before/after `imageCatalogSnapshotProjection` SQL subqueries on cold-scan artwork batches with zero prior rows in `internal/library/metadata_ingest_batch.go`.
+
+### Remaining Top Cold Scan PG Hotspots (Pass 2)
 
 | Calls | Total Exec (ms) | Mean (ms) | Operation |
 | ---: | ---: | ---: | --- |
-| `406` | `4,865.8` | `11.98` | Bulk `UNNEST` `INSERT INTO items` (10,000 media rows + 10 indexes incl. GIN) |
-| `12,950` | `4,296.2` | `0.33` | `AFTER INSERT` trigger `INSERT INTO item_metadata_state` |
-| `2,950` | `2,221.9` | `0.75` | Folder `INSERT INTO items` (1 tx per folder) |
-| `2,951` | `419.6` | `0.14` | Folder sort-name reconciliation (`syncFreshOrdinaryNoNFOMetadata`) |
-| `12,950` | `296.9` | `0.02` | `AFTER INSERT` trigger `INSERT INTO theme_owner_ids` |
-| `406` | `274.2` | `0.68` | Bulk `UNNEST` `INSERT INTO item_subtitles` |
+| `158` | `4,239.7` | `26.83` | Bulk `UNNEST` `INSERT INTO items` (10,000 media rows + 10 indexes incl. GIN + triggers) |
+| `158` | `1,184.7` | `7.50` | Bulk `UNNEST` `INSERT INTO items` (2,950 folder rows + triggers) |
+| `158` | `233.0` | `1.47` | Bulk `UNNEST` `INSERT INTO item_subtitles` (10,000 subtitles) |
+| `162` | `193.5` | `1.19` | Bulk `UNNEST` `INSERT INTO item_images` (10,150 images) |
+| `197` | `128.4` | `0.65` | Bulk `UNNEST` `INSERT INTO local_metadata_ingest` |
+| `162` | `117.8` | `0.73` | `local_metadata_ingest` `LATERAL` page scan (`phase.pageSQL()`) |
 
 ---
 
@@ -115,7 +123,57 @@ Each of `100` distinct users continuously loops `PlaybackInfo` → `Playing` →
 
 ---
 
-## 3. High-Concurrency Continuous Seek (Companion Reference)
+## 3. 50,000-Item × 2,000-User Home Screen & Search Concurrency
+
+### Dataset
+
+- `50,002` `items` (`29,000` Episode, `10,000` Movie, `10,000` Folder, `750` Season, `250` Series, `2` CollectionFolder) with varied multi-word searchable titles across `2` libraries (Movies + TV Shows)
+- `10,250` `item_images` (Primary posters on all Movies & Series), `200` `catalog_entities` (Genres/Studios/People) + `20,250` `item_entities`
+- `2,001` `users` (`200` active Emby sessions with valid `devices` rows), `200,971` `user_item_data` rows (in-progress Movies for `Resume` + watched Series episodes for `NextUp` + background watch history)
+- `VACUUM ANALYZE` executed before benchmarks; `pg_stat_statements` and `pg_stat_user_tables` reset before each workload.
+
+### 3A. Home Screen Concurrency (`100` workers × `15s`, `2026-12-07`)
+
+Equal random mix across `GET /emby/Users/{UserId}/Views`, `Items/Resume?Limit=12`, `Shows/NextUp?Limit=12`, `Items/Latest?Limit=16`, and `Items?IncludeItemTypes=Movie&SortBy=SortName&Limit=24`.
+
+| Metric | Baseline (`5831bbaf`) | Optimized (`perf/home-search-and-coldscan-pg`) | Delta |
+| --- | ---: | ---: | ---: |
+| Throughput (`0` errors) | `253.1 rps` (`3,797` req) | **`693.6 rps`** (`10,406` req) | **+174.0% (2.74×)** |
+| Total CPU (Goby + PG) | `9.8969 cores` | **`9.6039 cores`** | -3.0% |
+| PostgreSQL CPU | `9.4737 cores` | **`8.5281 cores`** | -10.0% |
+| **PG CPU per request** | `37.43 ms/req` | **`12.29 ms/req`** | **-67.2% (3.05×)** |
+| `Views` p50 / p95 | `316.3 ms` / `401.7 ms` | **`127.9 ms` / `175.2 ms`** | **-59.6% / -56.4%** |
+| `Resume` p50 / p95 | `316.4 ms` / `406.5 ms` | **`117.2 ms` / `162.9 ms`** | **-63.0% / -59.9%** |
+| `NextUp` p50 / p95 | `346.3 ms` / `451.4 ms` | **`144.9 ms` / `203.3 ms`** | **-58.2% / -55.0%** |
+| `Latest` p50 / p95 (SQL mean) | `633.9 ms` / `845.1 ms` (`292.13 ms`) | **`172.0 ms` / `239.8 ms`** (**`37.95 ms`**) | **-72.9% (-87.0% SQL)** |
+| `BrowseMovies` p50 / p95 (page SQL) | `343.0 ms` / `447.8 ms` (`20.60 ms`) | **`129.8 ms` / `177.8 ms`** (**`0.98 ms`**) | **-62.2% (-95.2% SQL)** |
+| `items` Seq Scans (rows read) | `2,324` (`115,344,174`) | **`0`** (`0`) | **-100%** |
+
+### 3B. Search Concurrency (`100` workers × `15s`, `2026-12-07`)
+
+Equal random mix across `GET /emby/Users/{UserId}/Items?SearchTerm=...&Recursive=true&Limit=24`, `Items?SearchTerm=...&IncludeItemTypes=Movie,Series&Recursive=true&Limit=24`, and `GET /emby/Search/Hints?SearchTerm=...&Limit=24` across 16 varied terms (3–9 chars, common words & IDs).
+
+| Metric | Baseline (`5831bbaf`) | Optimized (`perf/home-search-and-coldscan-pg`) | Delta |
+| --- | ---: | ---: | ---: |
+| Throughput (`0` errors) | `512.0 rps` (`7,681` req) | **`1,199.6 rps`** (`17,998` req) | **+134.3% (2.34×)** |
+| Total CPU (Goby + PG) | `9.8275 cores` | **`9.3777 cores`** | -4.6% |
+| PostgreSQL CPU | `8.9531 cores` | **`7.6479 cores`** | -14.6% |
+| **PG CPU per request** | `17.49 ms/req` | **`6.38 ms/req`** | **-63.5% (2.74×)** |
+| `ItemsSearch` p50 / p95 (SQL mean) | `244.0 ms` / `302.0 ms` (`65.31 ms`) | **`89.1 ms` / `112.9 ms`** (**`7.05 ms`**) | **-63.5% (-89.2% SQL)** |
+| `MovieSeriesSearch` p50 / p95 (SQL mean) | `193.5 ms` / `230.3 ms` (`16.67 ms`) | **`84.1 ms` / `105.2 ms`** (**`4.07 ms`**) | **-56.5% (-75.6% SQL)** |
+| `SearchHints` p50 / p95 (SQL mean) | `142.8 ms` / `176.4 ms` (`13.94 ms`) | **`70.8 ms` / `92.3 ms`** (**`9.07 ms`**) | **-50.4% (-34.9% SQL)** |
+| `items` Seq Scans (rows read) | `3,636` (`125,784,844`) | **`0`** (`0`) | **-100%** |
+
+### Key Home & Search Optimizations
+
+- **`Items/Latest` bounded-prefix grouped fast path** (`internal/library/latest.go`): probe top-`K` ungrouped items (`Movie`/`Video`/`MusicVideo`) and watermark-bounded `LATERAL` `Episode`/`Audio` prefixes via `items_type_created_idx`, prove exact top-`K` completeness against `safe_cutoff`, and compute `child_count` only for the winning `<= Limit` containers (transparently falling back to full `latestGroupedSQL` if incomplete).
+- **Folder unplayed counts** (`internal/library/userdata_query.go`): carry `is_folder` and `type` in `folder_descendants`, stop recursive descent on leaf rows (`WHERE parent.is_folder`), and aggregate directly without re-joining `items leaf`.
+- **Single-type & `SortName` index alignment** (`internal/library/query.go`, `internal/library/item_sort.go`): emit `i.type = $N::text` for single-element `IncludeItemTypes` and `lower(i.sort_name) COLLATE "C", i.id COLLATE "C"` for default `SortName` sorting so PostgreSQL uses `items_type_sort_idx` / `items_library_sort_idx` (`20.60 ms` → `0.98 ms`).
+- **`Items?SearchTerm` GIN trigram prefilter** (`internal/library/query.go`): wire `searchHintNGrams` (`goby_search_grams(i.name) @> $N::text[]`) into `itemQuerySQL` so `Items` search hits `items_name_grams_gin_idx` instead of full-table `Seq Scan` (`65.31 ms` → `7.05 ms`).
+
+---
+
+## 4. High-Concurrency Continuous Seek (Companion Reference)
 
 Recorded prior to the `404f54f3` pass on the same benchmark methodology (`21b2a8b6`: two-lane adaptive group-commit `TimeUpdate` batcher, bulk `UNNEST` `TouchClientSessionsBatch`, and async non-blocking 2xx access logging):
 
