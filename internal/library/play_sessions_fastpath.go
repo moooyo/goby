@@ -1393,13 +1393,8 @@ func runPlaybackReportFastPathTx(ctx context.Context, pool *pgxpool.Pool, owner 
 	}
 	defer rollback(tx)
 	batch := &pgx.Batch{}
-	if usePoolCachedStatement(pool) {
-		batch.Queue(sql, append([]any{pgx.QueryExecModeCacheStatement}, args...)...)
-		batch.Queue(postActivityCredentialCheckSQL, pgx.QueryExecModeCacheStatement, owner.SessionID, owner.UserID, owner.DeviceID)
-	} else {
-		batch.Queue(sql, args...)
-		batch.Queue(postActivityCredentialCheckSQL, owner.SessionID, owner.UserID, owner.DeviceID)
-	}
+	batch.Queue(sql, args...)
+	batch.Queue(postActivityCredentialCheckSQL, owner.SessionID, owner.UserID, owner.DeviceID)
 	results := tx.SendBatch(ctx, batch)
 	session, data, handled, err := scanPlaybackReportFastPathRow(results.QueryRow())
 	if err != nil || !handled {

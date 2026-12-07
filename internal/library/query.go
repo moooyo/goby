@@ -173,7 +173,7 @@ func (s *Store) queryCatalogItems(ctx context.Context, query Query, resumeOrder,
 	cacheStmt := usePoolCachedStatement(s.pool)
 	cacheQuery := cacheStmt && access.hasShareablePolicySQL() && queryHasCacheableShape(query)
 	result := ItemResult{Items: make([]Item, 0)}
-	combinedSearchCount := !countOnly && query.SearchTerm != "" && population == "items" &&
+	combinedSearchCount := !countOnly && (query.SearchTerm != "" || query.Resumable) && population == "items" &&
 		!query.expectedEpisodePopulation && len(query.Ids) == 0
 	countArgLen := len(args)
 	if !combinedSearchCount {

@@ -18,6 +18,7 @@ import (
 )
 
 const maxWarmPrefetchEntries = 4096
+const maxWarmPrefetchRootEntries = 65536
 const maxWarmPrefetchCachedParents = 64
 
 type cachedDirLookahead struct {
@@ -125,40 +126,77 @@ type prefetchedFile struct {
 	storedSubtitles          []prefetchedSubtitle
 }
 
+const warmPrefetchFlagsCTE = `WITH prefetch_flags AS MATERIALIZED (
+	SELECT
+		(SELECT sort_remove_words FROM managed_settings WHERE id = 1) AS sort_remove_words,
+		(SELECT cardinality(sort_remove_words) > 0 FROM managed_settings WHERE id = 1) AS has_sort_remove_words,
+		ARRAY(SELECT id FROM scan_jobs WHERE status = 'Completed') AS completed_scan_jobs,
+		EXISTS(SELECT 1 FROM local_nfo_recovery_sources LIMIT 1) AS has_nfo_recovery,
+		EXISTS(SELECT 1 FROM video_seek_ingest LIMIT 1) AS has_video_seek,
+		EXISTS(SELECT 1 FROM item_embedded_artwork LIMIT 1) AS has_embedded_art,
+		EXISTS(SELECT 1 FROM item_images LIMIT 1) AS has_images,
+		EXISTS(SELECT 1 FROM local_metadata_ingest LIMIT 1) AS has_meta_ingest,
+		EXISTS(SELECT 1 FROM item_provider_sources WHERE provider = 'tmdb' LIMIT 1) AS has_tmdb,
+		EXISTS(SELECT 1 FROM item_subtitles WHERE active LIMIT 1) AS has_subtitles,
+		EXISTS(SELECT 1 FROM item_bitmap_subtitles WHERE active LIMIT 1) AS has_bitmap_subs,
+		(EXISTS(SELECT 1 FROM item_theme_resources LIMIT 1) OR EXISTS(SELECT 1 FROM theme_reserved_paths LIMIT 1)) AS has_themes,
+		(EXISTS(SELECT 1 FROM item_extra_resources LIMIT 1) OR EXISTS(SELECT 1 FROM extra_reserved_paths LIMIT 1)) AS has_extras
+) `
+
 var warmPrefetchFoldersColumns = `i.id, i.relative_path, i.type, i.path, i.index_number,
 	i.local_metadata_hash, i.local_metadata_path, i.local_metadata IS NOT NULL,
 	COALESCE(i.local_metadata ? 'Pair', false),
-	EXISTS(SELECT 1 FROM local_nfo_recovery_sources rs WHERE rs.item_id = i.id AND rs.document_hash = i.local_metadata_hash),
+	(pf.has_nfo_recovery AND EXISTS(SELECT 1 FROM local_nfo_recovery_sources rs WHERE rs.item_id = i.id AND rs.document_hash = i.local_metadata_hash)),
 	COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'Name', i.name),
 	COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'SortName', i.sort_name),
 	COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'Overview', i.overview),
 	COALESCE(ms.automatic_sort_name_explicit, false),
 	CASE WHEN COALESCE(ms.automatic_sort_name_explicit, false)
 		THEN COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'SortName', i.sort_name)
-		ELSE (SELECT goby_generated_sort_name(COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'Name', i.name), sort_remove_words, false)
-			FROM managed_settings WHERE id = 1) END,
-	EXISTS(SELECT 1 FROM item_images im WHERE im.item_id = i.id),
-	EXISTS(SELECT 1 FROM local_metadata_ingest q WHERE q.item_id = i.id AND q.import_nfo),
-	EXISTS(SELECT 1 FROM local_metadata_ingest q WHERE q.item_id = i.id AND q.import_images),
-	EXISTS(SELECT 1 FROM item_theme_resources tr WHERE tr.owner_item_id = i.id AND tr.active),
-	EXISTS(SELECT 1 FROM item_extra_resources er WHERE er.owner_item_id = i.id AND er.active),
+		WHEN pf.has_sort_remove_words
+		THEN goby_generated_sort_name(COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'Name', i.name), pf.sort_remove_words, false)
+		ELSE NULL END,
+	(pf.has_images AND EXISTS(SELECT 1 FROM item_images im WHERE im.item_id = i.id)),
+	(pf.has_meta_ingest AND EXISTS(SELECT 1 FROM local_metadata_ingest q WHERE q.item_id = i.id AND q.import_nfo)),
+	(pf.has_meta_ingest AND EXISTS(SELECT 1 FROM local_metadata_ingest q WHERE q.item_id = i.id AND q.import_images)),
+	(pf.has_themes AND EXISTS(SELECT 1 FROM item_theme_resources tr WHERE tr.owner_item_id = i.id AND tr.active)),
+	(pf.has_extras AND EXISTS(SELECT 1 FROM item_extra_resources er WHERE er.owner_item_id = i.id AND er.active)),
 	COALESCE(ms.music_source IS NOT NULL AND ms.music_source <> '{}'::jsonb, false)`
 
-var warmPrefetchFoldersSQL = `SELECT ` + warmPrefetchFoldersColumns + `
+var warmPrefetchFoldersSQL = warmPrefetchFlagsCTE + `SELECT ` + warmPrefetchFoldersColumns + `
 	FROM items i
+	CROSS JOIN prefetch_flags pf
 	LEFT JOIN item_metadata_state ms ON ms.item_id = i.id
 	WHERE i.root_id = $1 AND i.parent_id = $2 AND i.is_folder AND i.relative_path NOT LIKE '//%'
-	AND ` + database.OrdinaryItemRoleSQL("i") + `
+	AND ((NOT pf.has_themes AND NOT pf.has_extras) OR ` + database.OrdinaryItemRoleSQL("i") + `)
 	ORDER BY i.relative_path
 	LIMIT $3`
 
-var warmPrefetchRootFoldersSQL = `SELECT COALESCE(i.parent_id, ''), ` + warmPrefetchFoldersColumns + `
+var warmPrefetchRootFoldersSQL = warmPrefetchFlagsCTE + `SELECT COALESCE(i.parent_id, ''), ` + warmPrefetchFoldersColumns + `
 	FROM items i
+	CROSS JOIN prefetch_flags pf
 	LEFT JOIN item_metadata_state ms ON ms.item_id = i.id
 	WHERE i.root_id = $1 AND i.is_folder AND i.relative_path NOT LIKE '//%'
-	AND ` + database.OrdinaryItemRoleSQL("i") + `
+	AND ((NOT pf.has_themes AND NOT pf.has_extras) OR ` + database.OrdinaryItemRoleSQL("i") + `)
 	ORDER BY i.relative_path
 	LIMIT $2`
+
+const warmPrefetchStreamFactsJoin = ` LEFT JOIN LATERAL (
+		SELECT
+			COALESCE(bool_or(s->>'CodecType' = 'video'
+				AND s->'IsAttachedPicture' IS DISTINCT FROM 'true'::jsonb
+				AND s->'IsExternal' IS DISTINCT FROM 'true'::jsonb
+				AND COALESCE((s->>'Index')::integer, -1) >= 0
+				AND s->>'Codec' IN ('h264', 'hevc')
+				AND COALESCE(s->>'PixelFormat', '') <> ''
+				AND COALESCE(s->>'TimeBase', '') <> ''), false) AS has_seekable_video,
+			COALESCE(bool_or(s->>'CodecType' = 'video' AND s->'IsAttachedPicture' = 'true'::jsonb), false) AS has_attached_picture,
+			COALESCE(bool_or(s->>'CodecType' = 'video'
+				AND s->'IsExternal' IS DISTINCT FROM 'true'::jsonb
+				AND s->'IsAttachedPicture' IS DISTINCT FROM 'true'::jsonb
+				AND jsonb_typeof(s->'DolbyVision') = 'object'), false) AS has_dolby_vision
+		FROM jsonb_array_elements(CASE WHEN jsonb_typeof(i.media->'Streams') = 'array' THEN i.media->'Streams' ELSE '[]'::jsonb END) s
+	) sf ON true `
 
 var warmPrefetchFilesColumns = `i.id, i.relative_path, i.file_identity, i.file_size, i.modified_at,
 	i.path, i.type,
@@ -170,7 +208,7 @@ var warmPrefetchFilesColumns = `i.id, i.relative_path, i.file_identity, i.file_s
 		ELSE i.parent_index_number END,
 	i.local_metadata_hash, i.local_metadata_path, i.local_metadata IS NOT NULL,
 	COALESCE(i.local_metadata ? 'Pair', false),
-	EXISTS(SELECT 1 FROM local_nfo_recovery_sources rs WHERE rs.item_id = i.id AND rs.document_hash = i.local_metadata_hash),
+	(pf.has_nfo_recovery AND EXISTS(SELECT 1 FROM local_nfo_recovery_sources rs WHERE rs.item_id = i.id AND rs.document_hash = i.local_metadata_hash)),
 	COALESCE((i.media->>'ProbeVersion')::integer, 0),
 	COALESCE((i.media->>'FileChangeTimeNs')::bigint, 0),
 	COALESCE(CASE WHEN jsonb_typeof(i.media->'EmbeddedMusic') = 'object' THEN (i.media->'EmbeddedMusic'->>'Version')::integer END, 0),
@@ -180,70 +218,60 @@ var warmPrefetchFilesColumns = `i.id, i.relative_path, i.file_identity, i.file_s
 	COALESCE((i.media->>'AudioDurationExact')::boolean, false),
 	COALESCE(i.media->>'AudioDurationReason', ''),
 	COALESCE(i.media->'VideoSeekIndexes', 'null'::jsonb) NOT IN ('null'::jsonb, '[]'::jsonb),
-	EXISTS(SELECT 1 FROM video_seek_ingest vs WHERE vs.item_id = i.id
-		AND vs.index_version = $2
-		AND (vs.indexes IS NOT NULL OR EXISTS(SELECT 1 FROM scan_jobs sj WHERE sj.id = vs.scan_job_id AND sj.status = 'Completed'))
+	(vs.item_id IS NOT NULL
+		AND (vs.indexes IS NOT NULL OR vs.scan_job_id = ANY(pf.completed_scan_jobs))
 		AND vs.source_revision = ` + MediaOperationSourceRevisionSQL + `),
 	(COALESCE((i.media->>'FormatStartKnown')::boolean, false)
 		AND COALESCE((i.media->>'DurationTicks')::bigint, 0) > 0
 		AND COALESCE((i.media->>'DurationTicks')::bigint, 0) <= $4
-		AND jsonb_typeof(i.media->'Streams') = 'array'
-		AND EXISTS(SELECT 1 FROM jsonb_array_elements(i.media->'Streams') s
-			WHERE s->>'CodecType' = 'video'
-			AND s->'IsAttachedPicture' IS DISTINCT FROM 'true'::jsonb
-			AND s->'IsExternal' IS DISTINCT FROM 'true'::jsonb
-			AND COALESCE((s->>'Index')::integer, -1) >= 0
-			AND s->>'Codec' IN ('h264', 'hevc')
-			AND COALESCE(s->>'PixelFormat', '') <> ''
-			AND COALESCE(s->>'TimeBase', '') <> '')),
-	CASE WHEN jsonb_typeof(i.media->'Streams') = 'array' THEN
-		EXISTS(SELECT 1 FROM jsonb_array_elements(i.media->'Streams') s
-			WHERE s->>'CodecType' = 'video' AND s->'IsAttachedPicture' = 'true'::jsonb)
-	ELSE false END,
-	CASE WHEN jsonb_typeof(i.media->'Streams') = 'array' THEN
-		EXISTS(SELECT 1 FROM jsonb_array_elements(i.media->'Streams') s
-			WHERE s->>'CodecType' = 'video' AND s->'IsExternal' IS DISTINCT FROM 'true'::jsonb
-			AND s->'IsAttachedPicture' IS DISTINCT FROM 'true'::jsonb
-			AND jsonb_typeof(s->'DolbyVision') = 'object')
-	ELSE false END,
-	EXISTS(SELECT 1 FROM item_embedded_artwork e WHERE e.item_id = i.id),
-	EXISTS(SELECT 1 FROM item_embedded_artwork e WHERE e.item_id = i.id
+		AND sf.has_seekable_video),
+	sf.has_attached_picture,
+	sf.has_dolby_vision,
+	(pf.has_embedded_art AND EXISTS(SELECT 1 FROM item_embedded_artwork e WHERE e.item_id = i.id)),
+	(pf.has_embedded_art AND EXISTS(SELECT 1 FROM item_embedded_artwork e WHERE e.item_id = i.id
 		AND e.extraction_version = $3
 		AND e.probe_version = COALESCE((i.media->>'ProbeVersion')::integer, 0)
 		AND e.status IN ('ready', 'none')
-		AND e.source_revision = ` + embeddedArtworkSourceRevisionSQL + `),
+		AND e.source_revision = ` + embeddedArtworkSourceRevisionSQL + `)),
 	COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'Name', i.name),
 	COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'SortName', i.sort_name),
 	COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'Overview', i.overview),
 	COALESCE(ms.automatic_sort_name_explicit, false),
 	CASE WHEN COALESCE(ms.automatic_sort_name_explicit, false)
 		THEN COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'SortName', i.sort_name)
-		ELSE (SELECT goby_generated_sort_name(COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'Name', i.name), sort_remove_words, false)
-			FROM managed_settings WHERE id = 1) END,
-	EXISTS(SELECT 1 FROM item_images im WHERE im.item_id = i.id),
-	CASE WHEN i.type IN ('Episode','Movie') THEN EXISTS(SELECT 1 FROM local_metadata_ingest q WHERE q.item_id = i.id AND q.import_nfo) ELSE false END,
-	EXISTS(SELECT 1 FROM local_metadata_ingest q WHERE q.item_id = i.id AND q.import_images),
+		WHEN pf.has_sort_remove_words
+		THEN goby_generated_sort_name(COALESCE(COALESCE(CASE WHEN ms.online_type = i.type THEN ms.online_base END, ms.automatic)->>'Name', i.name), pf.sort_remove_words, false)
+		ELSE NULL END,
+	(pf.has_images AND EXISTS(SELECT 1 FROM item_images im WHERE im.item_id = i.id)),
+	CASE WHEN i.type IN ('Episode','Movie') THEN (pf.has_meta_ingest AND EXISTS(SELECT 1 FROM local_metadata_ingest q WHERE q.item_id = i.id AND q.import_nfo)) ELSE false END,
+	(pf.has_meta_ingest AND EXISTS(SELECT 1 FROM local_metadata_ingest q WHERE q.item_id = i.id AND q.import_images)),
 	CASE WHEN i.type IN ('Episode','Movie') THEN
 		ms.online_type = i.type
-		AND EXISTS(SELECT 1 FROM item_provider_sources p WHERE p.item_id = i.id AND p.provider = 'tmdb')
-		AND NOT EXISTS(SELECT 1 FROM local_metadata_ingest q WHERE q.item_id = i.id AND q.enrich_online)
+		AND pf.has_tmdb AND EXISTS(SELECT 1 FROM item_provider_sources p WHERE p.item_id = i.id AND p.provider = 'tmdb')
+		AND (NOT pf.has_meta_ingest OR NOT EXISTS(SELECT 1 FROM local_metadata_ingest q WHERE q.item_id = i.id AND q.enrich_online))
 	ELSE true END,
-	EXISTS(SELECT 1 FROM item_subtitles sub WHERE sub.item_id = i.id AND sub.active),
-	EXISTS(SELECT 1 FROM item_bitmap_subtitles bsub WHERE bsub.item_id = i.id AND bsub.active)`
+	(pf.has_subtitles AND EXISTS(SELECT 1 FROM item_subtitles sub WHERE sub.item_id = i.id AND sub.active)),
+	(pf.has_bitmap_subs AND EXISTS(SELECT 1 FROM item_bitmap_subtitles bsub WHERE bsub.item_id = i.id AND bsub.active))`
 
-var warmPrefetchFilesSQL = `SELECT ` + warmPrefetchFilesColumns + `
+var warmPrefetchFilesSQL = warmPrefetchFlagsCTE + `SELECT ` + warmPrefetchFilesColumns + `
 	FROM items i
+	CROSS JOIN prefetch_flags pf
 	LEFT JOIN item_metadata_state ms ON ms.item_id = i.id
+	LEFT JOIN video_seek_ingest vs ON pf.has_video_seek AND vs.item_id = i.id AND vs.index_version = $2` +
+	warmPrefetchStreamFactsJoin + `
 	WHERE i.root_id = $1 AND i.parent_id = $5 AND NOT i.is_folder
-	AND ` + database.OrdinaryItemRoleSQL("i") + `
+	AND ((NOT pf.has_themes AND NOT pf.has_extras) OR ` + database.OrdinaryItemRoleSQL("i") + `)
 	ORDER BY i.relative_path
 	LIMIT $6`
 
-var warmPrefetchRootFilesSQL = `SELECT COALESCE(i.parent_id, ''), ` + warmPrefetchFilesColumns + `
+var warmPrefetchRootFilesSQL = warmPrefetchFlagsCTE + `SELECT COALESCE(i.parent_id, ''), ` + warmPrefetchFilesColumns + `
 	FROM items i
+	CROSS JOIN prefetch_flags pf
 	LEFT JOIN item_metadata_state ms ON ms.item_id = i.id
+	LEFT JOIN video_seek_ingest vs ON pf.has_video_seek AND vs.item_id = i.id AND vs.index_version = $2` +
+	warmPrefetchStreamFactsJoin + `
 	WHERE i.root_id = $1 AND NOT i.is_folder
-	AND ` + database.OrdinaryItemRoleSQL("i") + `
+	AND ((NOT pf.has_themes AND NOT pf.has_extras) OR ` + database.OrdinaryItemRoleSQL("i") + `)
 	ORDER BY i.relative_path
 	LIMIT $5`
 
@@ -260,6 +288,7 @@ const warmPrefetchSubtitlesSQL = `SELECT item_id, COALESCE(root_id, ''), relativ
 
 func scanPrefetchedFolder(rows pgx.Rows, parentID *string) (prefetchedFolder, error) {
 	var f prefetchedFolder
+	var expectedSort *string
 	dest := make([]any, 0, 22)
 	if parentID != nil {
 		dest = append(dest, parentID)
@@ -267,17 +296,23 @@ func scanPrefetchedFolder(rows pgx.Rows, parentID *string) (prefetchedFolder, er
 	dest = append(dest,
 		&f.id, &f.relativePath, &f.itemType, &f.path, &f.indexNumber,
 		&f.localHash, &f.localPath, &f.hasLocalNFO, &f.hasNFOPair, &f.hasNFORecoverySource,
-		&f.autoName, &f.autoSortName, &f.autoOverview, &f.sortExplicit, &f.expectedSortName,
+		&f.autoName, &f.autoSortName, &f.autoOverview, &f.sortExplicit, &expectedSort,
 		&f.hasLocalImages, &f.pendingNFO, &f.pendingImages, &f.hasActiveThemes, &f.hasActiveExtras, &f.hasMusicSource,
 	)
 	if err := rows.Scan(dest...); err != nil {
 		return prefetchedFolder{}, err
+	}
+	if expectedSort != nil {
+		f.expectedSortName = *expectedSort
+	} else {
+		f.expectedSortName = strings.ToLower(f.autoName)
 	}
 	return f, nil
 }
 
 func scanPrefetchedFile(rows pgx.Rows, parentID *string) (prefetchedFile, error) {
 	var f prefetchedFile
+	var expectedSort *string
 	dest := make([]any, 0, 41)
 	if parentID != nil {
 		dest = append(dest, parentID)
@@ -290,11 +325,16 @@ func scanPrefetchedFile(rows pgx.Rows, parentID *string) (prefetchedFile, error)
 		&f.embeddedTitle, &f.embeddedTrack, &f.embeddedDisc,
 		&f.audioDurationExact, &f.audioDurationReason, &f.hasVideoSeekIndexes, &f.hasVideoSeekSettled, &f.maybeNeedsVideoSeek,
 		&f.hasAttachedPicture, &f.hasDolbyVision, &f.hasEmbeddedArtRow, &f.hasCachedEmbeddedArt,
-		&f.autoName, &f.autoSortName, &f.autoOverview, &f.sortExplicit, &f.expectedSortName,
+		&f.autoName, &f.autoSortName, &f.autoOverview, &f.sortExplicit, &expectedSort,
 		&f.hasLocalImages, &f.pendingNFO, &f.pendingImages, &f.hasOnlineSettled, &f.hasActiveSubtitles, &f.hasActiveBitmapSubtitles,
 	)
 	if err := rows.Scan(dest...); err != nil {
 		return prefetchedFile{}, err
+	}
+	if expectedSort != nil {
+		f.expectedSortName = *expectedSort
+	} else {
+		f.expectedSortName = strings.ToLower(f.autoName)
 	}
 	return f, nil
 }
@@ -375,16 +415,16 @@ func (state *scanState) prefetchRootCatalog() {
 	var imageItemIDs []string
 	var subtitleItemIDs []string
 
-	// 1. Prefetch all folders for this root if within maxWarmPrefetchEntries.
+	// 1. Prefetch all folders for this root if within maxWarmPrefetchRootEntries.
 	{
 		var rows pgx.Rows
 		var err error
 		if cachedStmt {
 			rows, err = state.store.pool.Query(state.task.ctx, warmPrefetchRootFoldersSQL, pgx.QueryExecModeCacheStatement,
-				state.root.id, maxWarmPrefetchEntries+1)
+				state.root.id, maxWarmPrefetchRootEntries+1)
 		} else {
 			rows, err = state.store.pool.Query(state.task.ctx, warmPrefetchRootFoldersSQL,
-				state.root.id, maxWarmPrefetchEntries+1)
+				state.root.id, maxWarmPrefetchRootEntries+1)
 		}
 		if err == nil {
 			byParent := make(map[string]map[string]prefetchedFolder)
@@ -393,7 +433,7 @@ func (state *scanState) prefetchRootCatalog() {
 			scanFailed := false
 			for rows.Next() {
 				count++
-				if count > maxWarmPrefetchEntries {
+				if count > maxWarmPrefetchRootEntries {
 					break
 				}
 				var parentID string
@@ -413,7 +453,7 @@ func (state *scanState) prefetchRootCatalog() {
 				children[f.relativePath] = f
 			}
 			rows.Close()
-			if !scanFailed && rows.Err() == nil && count <= maxWarmPrefetchEntries {
+			if !scanFailed && rows.Err() == nil && count <= maxWarmPrefetchRootEntries {
 				state.prefetchedFoldersByParent = byParent
 				state.rootFoldersPrefetched = true
 				imageItemIDs = append(imageItemIDs, folderImageIDs...)
@@ -421,16 +461,16 @@ func (state *scanState) prefetchRootCatalog() {
 		}
 	}
 
-	// 2. Prefetch all files for this root if within maxWarmPrefetchEntries.
+	// 2. Prefetch all files for this root if within maxWarmPrefetchRootEntries.
 	{
 		var rows pgx.Rows
 		var err error
 		if cachedStmt {
 			rows, err = state.store.pool.Query(state.task.ctx, warmPrefetchRootFilesSQL, pgx.QueryExecModeCacheStatement,
-				state.root.id, media.VideoSeekIndexVersion, media.EmbeddedArtworkVersion, media.MaxVideoSeekDurationTicks, maxWarmPrefetchEntries+1)
+				state.root.id, media.VideoSeekIndexVersion, media.EmbeddedArtworkVersion, media.MaxVideoSeekDurationTicks, maxWarmPrefetchRootEntries+1)
 		} else {
 			rows, err = state.store.pool.Query(state.task.ctx, warmPrefetchRootFilesSQL,
-				state.root.id, media.VideoSeekIndexVersion, media.EmbeddedArtworkVersion, media.MaxVideoSeekDurationTicks, maxWarmPrefetchEntries+1)
+				state.root.id, media.VideoSeekIndexVersion, media.EmbeddedArtworkVersion, media.MaxVideoSeekDurationTicks, maxWarmPrefetchRootEntries+1)
 		}
 		if err == nil {
 			byParent := make(map[string]map[string]prefetchedFile)
@@ -440,7 +480,7 @@ func (state *scanState) prefetchRootCatalog() {
 			scanFailed := false
 			for rows.Next() {
 				count++
-				if count > maxWarmPrefetchEntries {
+				if count > maxWarmPrefetchRootEntries {
 					break
 				}
 				var parentID string
@@ -463,7 +503,7 @@ func (state *scanState) prefetchRootCatalog() {
 				children[f.relativePath] = f
 			}
 			rows.Close()
-			if !scanFailed && rows.Err() == nil && count <= maxWarmPrefetchEntries {
+			if !scanFailed && rows.Err() == nil && count <= maxWarmPrefetchRootEntries {
 				state.prefetchedFilesByParent = byParent
 				state.rootFilesPrefetched = true
 				imageItemIDs = append(imageItemIDs, fileImageIDs...)

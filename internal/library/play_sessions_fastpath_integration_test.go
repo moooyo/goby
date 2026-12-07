@@ -158,3 +158,52 @@ func TestCoalescedTimeUpdateFastPathUsesSingleQueryAndEnforcesInvariants(t *test
 		t.Fatalf("expected ErrForbidden after session revocation, got %v", err)
 	}
 }
+
+func TestPlaybackStartedAndStoppedFastPathWithCacheDescribePool(t *testing.T) {
+	ctx, fixturePool, store, owner, ids := playSessionFixture(t, 1)
+	cfg := fixturePool.Config()
+	cfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeCacheDescribe
+	cfg.ConnConfig.StatementCacheCapacity = 32
+	prodPool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatalf("create CacheDescribe pool: %v", err)
+	}
+	libraryIntegrationPoolCleanup(t, prodPool)
+	store.pool = prodPool
+	t.Cleanup(func() { store.pool = fixturePool })
+
+	itemID := ids[0]
+	// Seed user_item_data so tryStartedFastPath and tryStoppedFastPath hit their
+	// single-statement SendBatch paths directly.
+	if _, err := prodPool.Exec(ctx, `INSERT INTO user_item_data (user_id, item_id, playback_position_ticks, play_count, is_favorite, played, updated_at)
+		VALUES ($1, $2, 0, 0, false, false, now())`, owner.UserID, itemID); err != nil {
+		t.Fatalf("seed user_item_data: %v", err)
+	}
+	prepared := playSessionPrepare(t, ctx, store, owner, itemID, "")
+	started, data, err := store.ReportPlayback(ctx, owner, PlaybackReport{
+		PlaySessionID: prepared.ID,
+		ItemID:        itemID,
+		MediaSourceID: media.SourceID(itemID),
+		Event:         "Started",
+		PositionTicks: playSessionPosition(20 * media.TicksPerSecond),
+	})
+	if err != nil {
+		t.Fatalf("Started fast path failed under CacheDescribe: %v", err)
+	}
+	if started.State != "Playing" || data.PlayCount != 1 {
+		t.Fatalf("unexpected Started fast path state: session=%+v data=%+v", started, data)
+	}
+	stopped, data, err := store.ReportPlayback(ctx, owner, PlaybackReport{
+		PlaySessionID: prepared.ID,
+		ItemID:        itemID,
+		MediaSourceID: media.SourceID(itemID),
+		Event:         "Stopped",
+		PositionTicks: playSessionPosition(40 * media.TicksPerSecond),
+	})
+	if err != nil {
+		t.Fatalf("Stopped fast path failed under CacheDescribe: %v", err)
+	}
+	if stopped.State != "Stopped" || data.PlaybackPositionTicks != 40*media.TicksPerSecond {
+		t.Fatalf("unexpected Stopped fast path state: session=%+v data=%+v", stopped, data)
+	}
+}

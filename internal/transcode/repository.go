@@ -90,7 +90,8 @@ func (r *PGRepository) Create(ctx context.Context, record Record) error {
 			return encodingAuthorizationError(ctx, "authorize encoding account", err)
 		}
 	}
-	if err := tx.QueryRow(ctx, `SELECT id FROM sessions WHERE id = $1 AND user_id IS NOT DISTINCT FROM NULLIF($2, '')
+	cache := useTxCachedStatement(tx)
+	if err := txQueryRowCached(ctx, tx, cache, `SELECT id FROM sessions WHERE id = $1 AND user_id IS NOT DISTINCT FROM NULLIF($2, '')
 		AND revoked_at IS NULL
 		AND ((NOT $4::boolean AND kind = 'emby' AND device_id = $3 AND expires_at > clock_timestamp())
 			OR ($4::boolean AND kind = 'application_key' AND user_id IS NULL
@@ -100,11 +101,11 @@ func (r *PGRepository) Create(ctx context.Context, record Record) error {
 		return encodingAuthorizationError(ctx, "authorize encoding authentication session", err)
 	}
 	if scope.ApplicationKey {
-		if err := tx.QueryRow(ctx, `SELECT credential_id FROM application_keys WHERE credential_id = $1 FOR SHARE`,
+		if err := txQueryRowCached(ctx, tx, cache, `SELECT credential_id FROM application_keys WHERE credential_id = $1 FOR SHARE`,
 			scope.AuthSessionID).Scan(&id); err != nil {
 			return encodingAuthorizationError(ctx, "authorize encoding application key", err)
 		}
-		if err := tx.QueryRow(ctx, `SELECT id FROM application_key_clients
+		if err := txQueryRowCached(ctx, tx, cache, `SELECT id FROM application_key_clients
 			WHERE id = $1 AND credential_id = $2 AND device_id = $3 FOR SHARE`,
 			scope.ApplicationClientID, scope.AuthSessionID, scope.DeviceID).Scan(&id); err != nil {
 			return encodingAuthorizationError(ctx, "authorize encoding application client", err)
@@ -113,10 +114,10 @@ func (r *PGRepository) Create(ctx context.Context, record Record) error {
 	// Catalog deletion locks the item before cascading to playback rows. Take
 	// this key lock first as well, so the later item foreign-key check cannot
 	// wait behind deletion while we hold a playback lock that deletion needs.
-	if err := tx.QueryRow(ctx, `SELECT id FROM items WHERE id = $1 FOR KEY SHARE`, scope.ItemID).Scan(&id); err != nil {
+	if err := txQueryRowCached(ctx, tx, cache, `SELECT id FROM items WHERE id = $1 FOR KEY SHARE`, scope.ItemID).Scan(&id); err != nil {
 		return encodingAuthorizationError(ctx, "authorize encoding item existence", err)
 	}
-	if err := tx.QueryRow(ctx, `SELECT id FROM play_sessions WHERE id = $1 AND user_id IS NOT DISTINCT FROM NULLIF($2, '')
+	if err := txQueryRowCached(ctx, tx, cache, `SELECT id FROM play_sessions WHERE id = $1 AND user_id IS NOT DISTINCT FROM NULLIF($2, '')
 		AND auth_session_id = $3 AND device_id = $4 AND item_id = $5 AND media_source_id = $6
 		AND application_client_id IS NOT DISTINCT FROM NULLIF($7, '')
 		AND state IN ('Prepared','Playing','Paused') AND expires_at > clock_timestamp() FOR SHARE`,
@@ -124,7 +125,7 @@ func (r *PGRepository) Create(ctx context.Context, record Record) error {
 		Scan(&id); err != nil {
 		return encodingAuthorizationError(ctx, "authorize encoding playback session", err)
 	}
-	result, err := tx.Exec(ctx, `INSERT INTO encoding_jobs (id, user_id, auth_session_id, device_id,
+	result, err := txExecCached(ctx, tx, cache, `INSERT INTO encoding_jobs (id, user_id, auth_session_id, device_id,
 		play_session_id, item_id, media_source_id, source_stamp, plan, state, output_bytes,
 		error_code, created_at, updated_at, last_access_at, application_client_id)
 		SELECT $1,NULLIF($2,''),$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,$13,$14,$15,NULLIF($16,'')
@@ -173,7 +174,8 @@ func (r *PGRepository) Update(ctx context.Context, record Record) error {
 	scope := record.Spec.Scope
 	var current string
 	var unchanged bool
-	err = tx.QueryRow(ctx, `SELECT state,
+	cache := useTxCachedStatement(tx)
+	err = txQueryRowCached(ctx, tx, cache, `SELECT state,
 		source_stamp = $8 AND plan = $9::jsonb AND created_at = $10
 		FROM encoding_jobs WHERE id = $1 AND user_id IS NOT DISTINCT FROM NULLIF($2, '') AND auth_session_id = $3
 		AND device_id = $4 AND play_session_id = $5 AND item_id = $6 AND media_source_id = $7
@@ -197,7 +199,7 @@ func (r *PGRepository) Update(ctx context.Context, record Record) error {
 		return ErrRecordConflict
 	}
 	terminal := current != "queued" && current != "running"
-	_, err = tx.Exec(ctx, `UPDATE encoding_jobs SET state = $2,
+	_, err = txExecCached(ctx, tx, cache, `UPDATE encoding_jobs SET state = $2,
 		output_bytes = CASE WHEN $7 THEN output_bytes ELSE GREATEST(output_bytes, $3) END,
 		error_code = CASE WHEN $7 THEN error_code ELSE $4 END,
 		updated_at = GREATEST(updated_at, $5), last_access_at = GREATEST(last_access_at, $6)
@@ -210,6 +212,34 @@ func (r *PGRepository) Update(ctx context.Context, record Record) error {
 		return fmt.Errorf("commit encoding update: %w", err)
 	}
 	return nil
+}
+
+func useTxCachedStatement(tx pgx.Tx) bool {
+	if tx == nil || tx.Conn() == nil || tx.Conn().Config() == nil {
+		return false
+	}
+	cfg := tx.Conn().Config()
+	return cfg.StatementCacheCapacity > 0 && cfg.DefaultQueryExecMode == pgx.QueryExecModeCacheDescribe
+}
+
+func txQueryRowCached(ctx context.Context, tx pgx.Tx, cache bool, sql string, args ...any) pgx.Row {
+	if cache {
+		cached := make([]any, 0, len(args)+1)
+		cached = append(cached, pgx.QueryExecModeCacheStatement)
+		cached = append(cached, args...)
+		return tx.QueryRow(ctx, sql, cached...)
+	}
+	return tx.QueryRow(ctx, sql, args...)
+}
+
+func txExecCached(ctx context.Context, tx pgx.Tx, cache bool, sql string, args ...any) (pgconn.CommandTag, error) {
+	if cache {
+		cached := make([]any, 0, len(args)+1)
+		cached = append(cached, pgx.QueryExecModeCacheStatement)
+		cached = append(cached, args...)
+		return tx.Exec(ctx, sql, cached...)
+	}
+	return tx.Exec(ctx, sql, args...)
 }
 
 func encodingAuthorizationError(ctx context.Context, operation string, err error) error {
