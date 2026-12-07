@@ -718,32 +718,43 @@ func (state *scanState) walkSelectedNFOCandidate(directory string, candidates []
 // the highest-priority local NFO candidate on disk is still expectedPath and
 // its exact raw bytes still match expectedHash without any directory mutation.
 func (state *scanState) verifyWarmLocalNFOUnchanged(ctx context.Context, dirKey string, dirStat os.FileInfo,
-	candidates []string, expectedPath, expectedHash string) bool {
+	candidates []string, expectedPath, expectedHash string) (bool, nfoIngestProof) {
 	if expectedPath == "" || expectedHash == "" || len(candidates) == 0 || dirStat == nil {
-		return false
+		return false, nfoIngestProof{}
 	}
 	selected, ok := state.walkSelectedNFOCandidate(dirKey, candidates)
 	if !ok || selected == "" || filepath.ToSlash(selected) != expectedPath {
-		return false
+		return false, nfoIngestProof{}
 	}
 	before, err := state.opened.Lstat(selected)
 	if err != nil || !before.Mode().IsRegular() || before.Size() > maxLocalNFOBytes || media.FileChangeTime(before) <= 0 {
-		return false
+		return false, nfoIngestProof{}
 	}
 	data, found, invalid, err := readLocalNFO(ctx, state.opened, selected)
 	if err != nil || invalid || !found {
-		return false
+		return false, nfoIngestProof{}
 	}
 	after, err := state.opened.Lstat(selected)
 	if err != nil || !sameLocalNFOFile(before, after) {
-		return false
+		return false, nfoIngestProof{}
 	}
 	afterDir, err := state.opened.Lstat(dirKey)
 	if err != nil || !sameSubtitleDirectoryInfo(dirStat, afterDir) {
-		return false
+		return false, nfoIngestProof{}
 	}
 	digest := sha256.Sum256(data)
-	return hex.EncodeToString(digest[:]) == expectedHash
+	if hex.EncodeToString(digest[:]) != expectedHash {
+		return false, nfoIngestProof{}
+	}
+	entries := make([]nfoIngestEntry, 0, len(candidates))
+	for _, candidate := range candidates {
+		if filepath.ToSlash(candidate) == expectedPath {
+			entries = append(entries, nfoIngestEntry{name: filepath.Base(candidate), info: after})
+			break
+		}
+		entries = append(entries, nfoIngestEntry{name: filepath.Base(candidate)})
+	}
+	return true, nfoIngestProof{directory: afterDir, entries: entries}
 }
 
 // verifyWarmLocalImagesUnchanged proves inside an active storage I/O phase that
@@ -937,6 +948,7 @@ func (state *scanState) tryUnchangedFolderFastPath(relative, metadataPath, path,
 	var statErr error
 	nfoVerified := !hasExistingNFO
 	imagesVerified := false
+	var folderNFOProof nfoIngestProof
 	if err := state.walkIO.Run(state.task.ctx, state.root.id, primaryio.Background, func(ctx context.Context) error {
 		fresh, err := state.readPrimaryScanAuthority(ctx)
 		if err != nil || !state.walkRow.same(fresh) {
@@ -947,7 +959,13 @@ func (state *scanState) tryUnchangedFolderFastPath(relative, metadataPath, path,
 			return nil
 		}
 		if hasExistingNFO {
-			nfoVerified = state.verifyWarmLocalNFOUnchanged(ctx, dirKey, dirStat, candidates, cached.localPath, cached.localHash)
+			nfoVerified, folderNFOProof = state.verifyWarmLocalNFOUnchanged(ctx, dirKey, dirStat, candidates, cached.localPath, cached.localHash)
+		} else if nfoVerified && len(candidates) > 0 {
+			entries := make([]nfoIngestEntry, 0, len(candidates))
+			for _, candidate := range candidates {
+				entries = append(entries, nfoIngestEntry{name: filepath.Base(candidate)})
+			}
+			folderNFOProof = nfoIngestProof{directory: dirStat, entries: entries}
 		}
 		if nfoVerified && options.EnableLocalImages && !cached.pendingImages {
 			if !cached.hasLocalImages {
@@ -1002,6 +1020,29 @@ func (state *scanState) tryUnchangedFolderFastPath(relative, metadataPath, path,
 		}
 		if err := state.queueMetadataImport(tx, cached.id, deferred); err != nil {
 			return "", false, err
+		}
+		if len(folderNFOProof.entries) > 0 {
+			owned, ok := tx.(*ownedTx)
+			if !ok || owned.ctx == nil {
+				return "", false, nil
+			}
+			deadline, ok := owned.ctx.Deadline()
+			if !ok {
+				return "", false, nil
+			}
+			proofCtx, cancel := context.WithDeadline(state.task.ctx, deadline.Add(-scanReconciliationRollbackSpace))
+			proofErr := state.walkIO.RunImmediate(proofCtx, state.root.id, primaryio.Background, func(work context.Context) error {
+				return folderNFOProof.verify(work, func() (*os.Root, error) {
+					return state.opened.OpenRoot(".")
+				}, dirKey)
+			})
+			cancel()
+			if proofErr != nil {
+				if fatal := localNFOFatalReadError(state.task.ctx, proofErr); fatal != nil {
+					return "", false, fatal
+				}
+				return "", false, nil
+			}
 		}
 		if err := tx.Commit(state.task.ctx); err != nil {
 			return "", false, err
@@ -1254,7 +1295,11 @@ func (state *scanState) publishWarmPrefetchedFile(path, kind string, current hie
 		if statErr == nil && sameSubtitleDirectoryInfo(dirLease.info, dirStat) {
 			dirUnchanged = true
 			if hasExistingNFO {
-				provedUnchangedNFO = state.verifyWarmLocalNFOUnchanged(ctx, directoryPath, dirStat, candidates, fp.localPath, fp.localHash)
+				var existingProof nfoIngestProof
+				provedUnchangedNFO, existingProof = state.verifyWarmLocalNFOUnchanged(ctx, directoryPath, dirStat, candidates, fp.localPath, fp.localHash)
+				if provedUnchangedNFO && deferred.directoryIdentity != "" {
+					nfoProof = &scannedNFOProof{directory: directoryPath, identity: deferred.directoryIdentity, nfo: existingProof}
+				}
 			} else if walkAbsentLease != nil && nfoProof != nil {
 				entries := make([]nfoIngestEntry, 0, len(candidates))
 				for _, candidate := range candidates {

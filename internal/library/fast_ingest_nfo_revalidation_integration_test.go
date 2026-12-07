@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"image/color"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -205,6 +206,12 @@ func TestFastIngestNFORechecksWarmProofAtPublication(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			trace := &fastIngestNFOTrace{}
 			ctx, pool, store, approved, viewer := fastIngestNFOTracedStore(t, trace)
+			if !tc.images {
+				// With images disabled, keep online metadata enrichment active so
+				// the warm scan still opens a cached publication transaction and
+				// exercises its in-transaction NFO proof.
+				store.enrichOnlineMetadata = true
+			}
 			root := filepath.Join(approved, "media")
 			video := libraryIntegrationFile(t, root, tc.video, "video:warm-nfo")
 			if tc.selected != "" {
@@ -213,6 +220,11 @@ func TestFastIngestNFORechecksWarmProofAtPublication(t *testing.T) {
 			path, kind := video, "Movie"
 			if tc.collectionType == "tvshows" {
 				path, kind = filepath.Join(root, "Show"), "Series"
+				if tc.images {
+					imageScanTestWrite(t, filepath.Join(path, "poster.png"), color.Black)
+				}
+			} else if tc.images {
+				imageScanTestWrite(t, filepath.Join(root, "Film-poster.png"), color.Black)
 			}
 			collection := createFastIngestNFOLibrary(t, ctx, pool, store, tc.collectionType, root, tc.images)
 			accepted := primeFastIngestNFOWarmScan(t, ctx, pool, store, collection, viewer, path, tc.before)
@@ -224,8 +236,9 @@ func TestFastIngestNFORechecksWarmProofAtPublication(t *testing.T) {
 			trace.owner = store.ownership.conn.Conn()
 			trace.matches = func(data pgx.TraceQueryStartData) bool {
 				if accepted.IsFolder {
-					return strings.HasPrefix(data.SQL, "INSERT INTO items") && len(data.Args) >= 9 &&
-						data.Args[6] == "Series" && data.Args[7] == accepted.Path && data.Args[8] == "Show"
+					return (strings.HasPrefix(data.SQL, "INSERT INTO items") && len(data.Args) >= 9 &&
+						data.Args[6] == "Series" && data.Args[7] == accepted.Path && data.Args[8] == "Show") ||
+						(strings.HasPrefix(data.SQL, "INSERT INTO local_metadata_ingest") && len(data.Args) >= 1 && data.Args[0] == accepted.ID)
 				}
 				return strings.HasPrefix(data.SQL, "SELECT file_identity=$5 AND file_size=$6") &&
 					len(data.Args) >= 1 && data.Args[0] == accepted.ID
@@ -254,6 +267,7 @@ func TestFastIngestNFORechecksWarmProofAtPublication(t *testing.T) {
 func TestFastIngestNFODirectoryReplacementWithSameVideoLeavesPolicyPending(t *testing.T) {
 	trace := &fastIngestNFOTrace{}
 	ctx, pool, store, approved, viewer := fastIngestNFOTracedStore(t, trace)
+	store.enrichOnlineMetadata = true
 	root := filepath.Join(approved, "movies")
 	video := libraryIntegrationFile(t, root, "Film/Film.mp4", "video:hard-linked-fixture")
 	const acceptedNFO = `<movie><title>Accepted Film</title><mpaa>PG</mpaa></movie>`
@@ -350,6 +364,7 @@ func TestFastIngestNFOLeavesExistingWorkPending(t *testing.T) {
 	const acceptedNFO = `<movie><title>Accepted Film</title><!--A--></movie>`
 	const changedNFO = `<movie><title>Accepted Film</title><!--B--></movie>`
 	nfo := libraryIntegrationFile(t, root, "Film.nfo", acceptedNFO)
+	imageScanTestWrite(t, filepath.Join(root, "Film-poster.png"), color.Black)
 	collection := createFastIngestNFOLibrary(t, ctx, pool, store, "movies", root, true)
 	accepted := primeFastIngestNFOWarmScan(t, ctx, pool, store, collection, viewer, path, acceptedNFO)
 	checkPending := func() {
