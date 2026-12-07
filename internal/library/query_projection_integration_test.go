@@ -148,8 +148,11 @@ func TestQueryItemsMovieProjectionPreservesAuthorizedFieldsAndPlan(t *testing.T)
 					if err := tx.QueryRow(ctx, "EXPLAIN (FORMAT JSON, COSTS OFF) "+plan.statement, trace.arguments...).Scan(&encoded); err != nil {
 						t.Fatal(err)
 					}
-					if !json.Valid(encoded) || !strings.Contains(string(encoded), "descendants") {
-						t.Fatal("the page plan lost the recursive parent population")
+					if !json.Valid(encoded) || !strings.Contains(string(encoded), "selected_page") {
+						t.Fatal("the page plan lost the selected_page projection")
+					}
+					if strings.Contains(string(encoded), "descendants") {
+						t.Fatal("top-level library root page unexpectedly used recursive descendants CTE")
 					}
 					for _, name := range []string{"album_ancestors", "tv_parent", "tv_series"} {
 						if plan.typed && strings.Contains(string(encoded), name) {

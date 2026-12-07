@@ -48,6 +48,34 @@ var (
 		EXISTS(SELECT 1 FROM item_extra_resources WHERE resource_item_id=ANY($1::text[]) AND active),
 		EXISTS(SELECT 1 FROM item_theme_resources WHERE resource_item_id=ANY($1::text[]) AND active)`
 
+	itemCapabilitiesSingleItemSQL = `SELECT
+		u.is_disabled, u.is_administrator,
+		CASE WHEN octet_length(u.policy::text) <= 131072 THEN u.policy END,
+		s.id IS NOT NULL,
+		COALESCE(s.revoked_at IS NULL AND s.expires_at > clock_timestamp(), false),
+		COALESCE(s.device_id, ''),
+		clock_timestamp(),
+		(EXISTS(SELECT 1 FROM item_extra_resources WHERE resource_item_id = $4 AND active)
+		 OR EXISTS(SELECT 1 FROM item_theme_resources WHERE resource_item_id = $4 AND active)
+		 OR COALESCE(i.type IN ('Playlist', 'BoxSet') OR i.library_id = ` + policySQLString(collectionLibraryID) + `, false)),
+		i.id IS NOT NULL,
+		COALESCE(i.id, ''), COALESCE(i.library_id, ''), COALESCE(i.parent_id, ''),
+		COALESCE(i.type, ''), COALESCE(i.path, ''), COALESCE(i.is_folder, false),
+		CASE WHEN i.id IS NOT NULL AND octet_length((jsonb_build_object('ProbeVersion', i.media->'ProbeVersion', 'FileChangeTimeNs', i.media->'FileChangeTimeNs', 'Size', i.media->'Size'))::text) <= 256
+			THEN jsonb_build_object('ProbeVersion', i.media->'ProbeVersion', 'FileChangeTimeNs', i.media->'FileChangeTimeNs', 'Size', i.media->'Size') END,
+		CASE WHEN i.id IS NOT NULL AND jsonb_typeof(i.media->'Streams') = 'array' THEN jsonb_array_length(i.media->'Streams') > 0 ELSE false END,
+		COALESCE(i.relative_path, ''), COALESCE(i.file_identity, ''), COALESCE(i.file_size, 0),
+		i.modified_at,
+		COALESCE(r.id, ''), COALESCE(r.library_id, ''), COALESCE(r.path, ''), COALESCE(r.allowed_path, ''), COALESCE(r.relative_path, ''),
+		CASE WHEN i.id IS NOT NULL THEN EXISTS(SELECT 1 FROM media_deletion_operations operation WHERE operation.item_id = i.id) ELSE false END,
+		CASE WHEN i.id IS NOT NULL THEN EXISTS(SELECT 1 FROM media_operations publication WHERE publication.source_item_id = i.id
+			AND publication.publication_phase IN ('prepared', 'catalog_committed')) ELSE false END
+	FROM users u
+	LEFT JOIN sessions s ON s.id = $2 AND s.user_id = u.id AND s.kind = $3
+	LEFT JOIN items i ON i.id = $4 AND ` + directItemSQL("i") + `
+	LEFT JOIN library_roots r ON r.id = i.root_id AND r.library_id = i.library_id
+	WHERE u.id = $1`
+
 	itemCapabilitiesSingleQuerySQL = `WITH actor AS (
 		SELECT u.is_disabled, u.is_administrator,
 			CASE WHEN octet_length(u.policy::text) <= 131072 THEN u.policy END AS policy,
@@ -134,10 +162,29 @@ func (s *Store) itemCapabilitiesSingleQuery(ctx context.Context, actor identity.
 		policyJSON, rowsRaw                                 []byte
 		deviceID                                            string
 		now                                                 time.Time
+		singleFound                                         bool
+		singleEntry                                         fastItemCapabilityRow
+		singleModified                                      *time.Time
 	)
-	err := poolQueryRowCached(ctx, s.pool, itemCapabilitiesSingleQuerySQL,
-		actor.User.ID, actor.SessionID, actor.Kind, selected).
-		Scan(&disabled, &administrator, &policyJSON, &hasSession, &live, &deviceID, &now, &fallback, &rowsRaw)
+	var err error
+	if len(selected) == 1 {
+		err = poolQueryRowCached(ctx, s.pool, itemCapabilitiesSingleItemSQL,
+			actor.User.ID, actor.SessionID, actor.Kind, selected[0]).
+			Scan(&disabled, &administrator, &policyJSON, &hasSession, &live, &deviceID, &now, &fallback,
+				&singleFound,
+				&singleEntry.ID, &singleEntry.LibraryID, &singleEntry.ParentID,
+				&singleEntry.Type, &singleEntry.Path, &singleEntry.IsFolder,
+				&singleEntry.MediaFacts, &singleEntry.HasStreams,
+				&singleEntry.RelativePath, &singleEntry.FileIdentity, &singleEntry.FileSize,
+				&singleModified,
+				&singleEntry.RootID, &singleEntry.RootLibraryID, &singleEntry.RootPath,
+				&singleEntry.RootAllowedPath, &singleEntry.RootRelativePath,
+				&singleEntry.DeletionPending, &singleEntry.Publishing)
+	} else {
+		err = poolQueryRowCached(ctx, s.pool, itemCapabilitiesSingleQuerySQL,
+			actor.User.ID, actor.SessionID, actor.Kind, selected).
+			Scan(&disabled, &administrator, &policyJSON, &hasSession, &live, &deviceID, &now, &fallback, &rowsRaw)
+	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		return true, ErrForbidden
 	}
@@ -175,12 +222,22 @@ func (s *Store) itemCapabilitiesSingleQuery(ctx context.Context, actor identity.
 		len(p.BlockUnratedItems) != 0 || len(p.BlockedTags) != 0 || len(p.IncludeTags) != 0 {
 		return false, nil
 	}
-	if len(rowsRaw) <= 2 { // "[]"
-		return true, nil
-	}
 	var decoded []fastItemCapabilityRow
-	if err := json.Unmarshal(rowsRaw, &decoded); err != nil {
-		return true, fmt.Errorf("decode item capability facts: %w", err)
+	if len(selected) == 1 {
+		if !singleFound {
+			return true, nil
+		}
+		if singleModified != nil {
+			singleEntry.ModifiedAt = singleModified.UTC().Format(time.RFC3339Nano)
+		}
+		decoded = []fastItemCapabilityRow{singleEntry}
+	} else {
+		if len(rowsRaw) <= 2 { // "[]"
+			return true, nil
+		}
+		if err := json.Unmarshal(rowsRaw, &decoded); err != nil {
+			return true, fmt.Errorf("decode item capability facts: %w", err)
+		}
 	}
 	canDownloadPolicy := p.EnableContentDownloading && p.AllowsFeature(identity.FeatureDownloads)
 	for _, entry := range decoded {

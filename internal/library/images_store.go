@@ -134,7 +134,7 @@ flags AS (
 		OR EXISTS(SELECT 1 FROM artwork_state st WHERE st.item_id IN (SELECT id FROM matched)) AS fallback_needed
 ),
 img_rows AS (
-	SELECT i.id AS item_id, i.library_id AS item_library_id,
+	SELECT m.id AS item_id, m.library_id AS item_library_id,
 		im.image_type, im.image_index, im.relative_path, im.file_identity,
 		im.source_hash, im.file_size,
 		to_char(im.modified_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS modified_at,
@@ -142,11 +142,10 @@ img_rows AS (
 		r.id AS root_id, r.library_id AS root_library_id, r.path AS root_path,
 		r.allowed_path AS root_allowed_path, r.relative_path AS root_relative_path
 	FROM matched m
-	JOIN items i ON i.id = m.id
-	JOIN item_images im ON im.item_id = i.id
-	JOIN library_roots r ON r.id = im.root_id AND r.id = i.root_id AND r.library_id = i.library_id
+	JOIN item_images im ON im.item_id = m.id
+	JOIN library_roots r ON r.id = im.root_id AND r.id = m.root_id AND r.library_id = m.library_id
 	WHERE NOT (SELECT fallback_needed FROM flags)
-	ORDER BY i.id, CASE im.image_type
+	ORDER BY m.id, CASE im.image_type
 		WHEN 'Primary' THEN 0 WHEN 'Backdrop' THEN 1 WHEN 'Thumb' THEN 2
 		WHEN 'Banner' THEN 3 WHEN 'Logo' THEN 4 WHEN 'Art' THEN 5 ELSE 6 END,
 		im.image_index

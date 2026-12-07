@@ -141,18 +141,84 @@ func readCollageManifest(ctx context.Context, tx pgx.Tx, access libraryAccess, t
 		return nil, nil
 	}
 	const collagePrefixLimit = 64
-	scanMembers := func(limit int) (int, error) {
+	scanMembers := func(mode string, limit int) (int, error) {
 		manifest.Members = manifest.Members[:0]
 		manifest.Changed = time.Time{}
-		eligibleSQL := `SELECT i.id,lower(i.sort_name) COLLATE "C" AS sort_name,selected.source,selected.source_hash,
-			jsonb_build_array(i.updated_at,selected.version)::text AS version,selected.modified_at
-			FROM items i ` + collageMemberImageSQL + ` WHERE ` + filter + ` AND i.type<>'CollectionFolder' AND ` + access.ordinarySQL("i")
+		limitClause := ""
 		if limit > 0 {
-			eligibleSQL += fmt.Sprintf(` ORDER BY lower(i.sort_name) COLLATE "C",i.id COLLATE "C" LIMIT %d`, limit)
+			limitClause = fmt.Sprintf(` LIMIT %d`, limit)
 		}
-		rows, err := tx.Query(ctx, `WITH eligible AS (`+eligibleSQL+`), representatives AS (
-			SELECT DISTINCT ON (source_hash) * FROM eligible ORDER BY source_hash,sort_name,id COLLATE "C"
-		) SELECT id,source,source_hash,version,modified_at,(SELECT count(*) FROM eligible) FROM representatives ORDER BY sort_name,id COLLATE "C" LIMIT 4`, argument)
+		var querySQL string
+		switch mode {
+		case "library-index-prefix":
+			// Fast path: walk items_library_sort_idx for the first 64 visible items
+			// and evaluate collageMemberImageSQL only on those 64 rows. Movie
+			// libraries resolve all 4 distinct members in <1 ms without touching
+			// the rest of the catalog.
+			querySQL = `WITH prefix_items AS MATERIALIZED (
+				SELECT i.*, lower(i.sort_name) COLLATE "C" AS norm_sort_name
+				FROM items i
+				WHERE i.library_id=$1 AND i.type<>'CollectionFolder' AND ` + access.ordinarySQL("i") + `
+				ORDER BY lower(i.sort_name) COLLATE "C", i.id COLLATE "C"` + limitClause + `
+			), eligible AS (
+				SELECT i.id, i.norm_sort_name AS sort_name, selected.source, selected.source_hash,
+					jsonb_build_array(i.updated_at,selected.version)::text AS version, selected.modified_at
+				FROM prefix_items i ` + collageMemberImageSQL + `
+			), representatives AS (
+				SELECT DISTINCT ON (source_hash) * FROM eligible ORDER BY source_hash,sort_name,id COLLATE "C"
+			) SELECT id,source,source_hash,version,modified_at,(SELECT count(*) FROM prefix_items) FROM representatives ORDER BY sort_name,id COLLATE "C" LIMIT 4`
+		case "library-imaged":
+			// Fallback for TV/mixed libraries whose sort-order prefix consists of
+			// image-less episodes/seasons: drive directly from items that carry a
+			// usable Primary image.
+			querySQL = `WITH lib_roots AS MATERIALIZED (
+				SELECT id FROM library_roots WHERE library_id=$1
+			), imaged_ids AS (
+				SELECT state.item_id FROM artwork_state state
+				JOIN artwork_images im ON im.state_id=state.id
+				WHERE state.item_id IS NOT NULL AND 'Primary'=ANY(state.managed_types)
+					AND im.image_type='Primary' AND im.image_index=0
+				UNION
+				SELECT im.item_id FROM item_provider_images im
+				WHERE im.image_type='Primary' AND im.image_index=0
+					AND NOT EXISTS (SELECT 1 FROM artwork_state state WHERE state.item_id=im.item_id AND 'Primary'=ANY(state.managed_types))
+				UNION
+				SELECT im.item_id FROM item_images im
+				JOIN items ii ON ii.id=im.item_id
+				WHERE im.root_id IN (SELECT id FROM lib_roots)
+					AND im.root_id=ii.root_id AND ii.library_id=$1
+					AND im.image_type='Primary' AND im.image_index=0
+					AND NOT EXISTS (SELECT 1 FROM artwork_state state WHERE state.item_id=im.item_id AND 'Primary'=ANY(state.managed_types))
+				UNION
+				SELECT e.item_id FROM item_embedded_artwork e
+				JOIN items i ON i.id=e.item_id
+				WHERE i.library_id=$1 AND ` + embeddedArtworkCurrentSQL + `
+					AND NOT EXISTS (SELECT 1 FROM artwork_state state WHERE state.item_id=e.item_id AND 'Primary'=ANY(state.managed_types))
+			), top_items AS MATERIALIZED (
+				SELECT i.*, lower(i.sort_name) COLLATE "C" AS norm_sort_name
+				FROM imaged_ids cand
+				JOIN items i ON i.id=cand.item_id
+				WHERE i.library_id=$1 AND i.type<>'CollectionFolder' AND ` + access.ordinarySQL("i") + `
+				ORDER BY lower(i.sort_name) COLLATE "C", i.id COLLATE "C"` + limitClause + `
+			), eligible AS (
+				SELECT i.id, i.norm_sort_name AS sort_name, selected.source, selected.source_hash,
+					jsonb_build_array(i.updated_at,selected.version)::text AS version, selected.modified_at
+				FROM top_items i ` + collageMemberImageSQL + `
+			), representatives AS (
+				SELECT DISTINCT ON (source_hash) * FROM eligible ORDER BY source_hash,sort_name,id COLLATE "C"
+			) SELECT id,source,source_hash,version,modified_at,(SELECT count(*) FROM eligible) FROM representatives ORDER BY sort_name,id COLLATE "C" LIMIT 4`
+		default:
+			eligibleSQL := `SELECT i.id,lower(i.sort_name) COLLATE "C" AS sort_name,selected.source,selected.source_hash,
+				jsonb_build_array(i.updated_at,selected.version)::text AS version,selected.modified_at
+				FROM items i ` + collageMemberImageSQL + ` WHERE ` + filter + ` AND i.type<>'CollectionFolder' AND ` + access.ordinarySQL("i")
+			if limit > 0 {
+				eligibleSQL += fmt.Sprintf(` ORDER BY lower(i.sort_name) COLLATE "C",i.id COLLATE "C" LIMIT %d`, limit)
+			}
+			querySQL = `WITH eligible AS (` + eligibleSQL + `), representatives AS (
+				SELECT DISTINCT ON (source_hash) * FROM eligible ORDER BY source_hash,sort_name,id COLLATE "C"
+			) SELECT id,source,source_hash,version,modified_at,(SELECT count(*) FROM eligible) FROM representatives ORDER BY sort_name,id COLLATE "C" LIMIT 4`
+		}
+		rows, err := tx.Query(ctx, querySQL, argument)
 		if err != nil {
 			return 0, fmt.Errorf("select authorized collage members: %w", err)
 		}
@@ -174,13 +240,31 @@ func readCollageManifest(ctx context.Context, tx pgx.Tx, access libraryAccess, t
 		}
 		return eligibleCount, rows.Err()
 	}
-	eligibleCount, err := scanMembers(collagePrefixLimit)
-	if err != nil {
-		return nil, err
-	}
-	if len(manifest.Members) < 4 && eligibleCount >= collagePrefixLimit {
-		if _, err := scanMembers(0); err != nil {
+	if target.ItemID != "" {
+		prefixCount, err := scanMembers("library-index-prefix", collagePrefixLimit)
+		if err != nil {
 			return nil, err
+		}
+		if len(manifest.Members) < 4 && (prefixCount >= collagePrefixLimit || len(manifest.Members) == 0) {
+			imagedCount, err := scanMembers("library-imaged", collagePrefixLimit)
+			if err != nil {
+				return nil, err
+			}
+			if len(manifest.Members) < 4 && imagedCount >= collagePrefixLimit {
+				if _, err := scanMembers("library-imaged", 0); err != nil {
+					return nil, err
+				}
+			}
+		}
+	} else {
+		eligibleCount, err := scanMembers("entity", collagePrefixLimit)
+		if err != nil {
+			return nil, err
+		}
+		if len(manifest.Members) < 4 && eligibleCount >= collagePrefixLimit {
+			if _, err := scanMembers("entity", 0); err != nil {
+				return nil, err
+			}
 		}
 	}
 	encoded, err := json.Marshal(manifest)

@@ -469,6 +469,114 @@ func (s *Store) getItemSingleQueryOnPool(ctx context.Context, subject Subject, i
 	return item, true, nil
 }
 
+var validateShowScopeSingleQuerySQL = `SELECT
+	u.is_administrator, u.is_disabled, u.policy,
+	(s.id IS NOT NULL), COALESCE(s.id, ''), COALESCE(s.library_id, ''), COALESCE(s.type, ''),
+	(s.id IS NOT NULL AND (
+		s.library_id = ` + policySQLString(collectionLibraryID) + `
+		OR NOT (` + directItemSQL("s") + `)
+		OR EXISTS(SELECT 1 FROM item_extra_resources e WHERE e.resource_item_id=s.id AND e.active)
+		OR EXISTS(SELECT 1 FROM item_theme_resources t WHERE t.resource_item_id=s.id AND t.active)
+	)),
+	(se.id IS NOT NULL), COALESCE(se.id, ''), COALESCE(se.library_id, ''), COALESCE(se.type, ''), COALESCE(se.parent_id, ''), COALESCE(se.index_number, 0),
+	(se.id IS NOT NULL AND (
+		se.library_id = ` + policySQLString(collectionLibraryID) + `
+		OR NOT (` + directItemSQL("se") + `)
+		OR EXISTS(SELECT 1 FROM item_extra_resources e WHERE e.resource_item_id=se.id AND e.active)
+		OR EXISTS(SELECT 1 FROM item_theme_resources t WHERE t.resource_item_id=se.id AND t.active)
+	))
+FROM users u
+LEFT JOIN items s ON s.id = $2
+LEFT JOIN items se ON $3 <> '' AND se.id = $3
+WHERE u.id = $1`
+
+// ValidateShowScopeFor authorizes a Series (and optional Season) parent scope
+// for /Shows/{Id}/Seasons and /Shows/{Id}/Episodes in one flat cached PK lookup
+// for unrestricted users, falling back to GetItemProjectionFor whenever
+// policy filters, collections, application keys, or auxiliary items apply.
+func (s *Store) ValidateShowScopeFor(ctx context.Context, subject Subject, seriesID, seasonID string) (Item, Item, error) {
+	if strings.TrimSpace(seriesID) == "" || strings.ContainsRune(seriesID, '\x00') ||
+		(seasonID != "" && (strings.TrimSpace(seasonID) == "" || strings.ContainsRune(seasonID, '\x00'))) {
+		return Item{}, Item{}, ErrInvalidInput
+	}
+	fallback := func() (Item, Item, error) {
+		minimal := QueryProjection{
+			ImagesDisabled:    true,
+			UserDataDisabled:  true,
+			EntitiesDisabled:  true,
+			MarkersDisabled:   true,
+			SubtitlesDisabled: true,
+			MediaSummaryOnly:  true,
+		}
+		series, err := s.GetItemProjectionFor(ctx, subject, seriesID, minimal)
+		if err != nil {
+			return Item{}, Item{}, err
+		}
+		if seasonID == "" {
+			return series, Item{}, nil
+		}
+		season, err := s.GetItemProjectionFor(ctx, subject, seasonID, minimal)
+		if err != nil {
+			return series, Item{}, err
+		}
+		return series, season, nil
+	}
+	if s == nil || s.pool == nil || subject.ApplicationCredentialID != "" || !validSubject(subject) ||
+		IsExpectedEpisodeID(seriesID) || (seasonID != "" && IsExpectedEpisodeID(seasonID)) {
+		return fallback()
+	}
+	var (
+		administrator, disabled           bool
+		policyRaw                         []byte
+		sFound, sFallback                 bool
+		sID, sLibID, sType                string
+		seFound, seFallback               bool
+		seID, seLibID, seType, seParentID string
+		seIndex                           int
+	)
+	err := poolQueryRowCached(ctx, s.pool, validateShowScopeSingleQuerySQL, subject.UserID, seriesID, seasonID).Scan(
+		&administrator, &disabled, &policyRaw,
+		&sFound, &sID, &sLibID, &sType, &sFallback,
+		&seFound, &seID, &seLibID, &seType, &seParentID, &seIndex, &seFallback,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Item{}, Item{}, ErrForbidden
+	}
+	if err != nil {
+		return fallback()
+	}
+	if disabled {
+		return Item{}, Item{}, ErrForbidden
+	}
+	access, err := parseLibraryPolicy(policyRaw)
+	if err != nil {
+		return fallback()
+	}
+	if administrator {
+		access.all = true
+	}
+	p := access.policy
+	if len(p.ExcludedSubFolders) != 0 || p.MaxParentalRating != nil ||
+		len(p.BlockUnratedItems) != 0 || len(p.BlockedTags) != 0 || len(p.IncludeTags) != 0 {
+		return fallback()
+	}
+	if sFallback || seFallback {
+		return fallback()
+	}
+	if !sFound || (!access.all && !slices.Contains(access.folders, sLibID)) {
+		return Item{}, Item{}, ErrNotFound
+	}
+	series := Item{ID: sID, LibraryID: sLibID, Type: sType}
+	if seasonID == "" {
+		return series, Item{}, nil
+	}
+	if !seFound || (!access.all && !slices.Contains(access.folders, seLibID)) {
+		return series, Item{}, ErrNotFound
+	}
+	season := Item{ID: seID, LibraryID: seLibID, Type: seType, ParentID: seParentID, IndexNumber: seIndex}
+	return series, season, nil
+}
+
 func (s *Store) getItemForOnPool(ctx context.Context, subject Subject, id string, pool *pgxpool.Pool, projections ...QueryProjection) (Item, error) {
 	if strings.TrimSpace(id) == "" || strings.ContainsRune(id, '\x00') {
 		return Item{}, ErrInvalidInput
@@ -905,8 +1013,16 @@ func itemQuerySQLWithExtraIDs(query Query, access libraryAccess, parentLibraryID
 		pLib := fmt.Sprintf("$%d", len(args))
 		childOrdinary := access.ordinaryItemVisibilitySQL("child")
 		if query.Recursive {
-			// UNION bounds traversal even if corrupt rows contain a parent cycle.
-			prefix = `WITH RECURSIVE descendants AS (
+			if query.ParentID == parentLibraryID && parentLibraryID != collectionLibraryID &&
+				access.noThemes && access.noExtras && !explicitExtras && !query.expectedEpisodePopulation {
+				// Top-level library roots with no active theme/extra subtrees
+				// contain every visible non-CollectionFolder item belonging to
+				// that library. Skipping the recursive CTE lets PostgreSQL use
+				// items_library_sort_idx and items_library_type_created_idx directly.
+				conditions = append(conditions, "i.library_id = "+pLib, "i.id <> "+pParent, "i.type <> 'CollectionFolder'")
+			} else {
+				// UNION bounds traversal even if corrupt rows contain a parent cycle.
+				prefix = `WITH RECURSIVE descendants AS (
 				SELECT child.id, child.library_id FROM items child
 				WHERE child.parent_id = ` + pParent + ` AND child.library_id = ` + pLib + ` AND ` + childOrdinary + `
 				UNION
@@ -915,20 +1031,21 @@ func itemQuerySQLWithExtraIDs(query Query, access libraryAccess, parentLibraryID
 					AND child.library_id = parent.library_id
 				WHERE ` + childOrdinary + `
 			) `
-			membership := "i.id IN (SELECT id FROM descendants)"
-			if query.expectedEpisodePopulation {
-				// Expected rows are leaves of an authorized physical parent;
-				// they are deliberately absent from the physical traversal.
-				membership = "(" + membership + " OR (i.expected_episode IS NOT NULL AND (i.parent_id=" + pParent + " OR i.parent_id IN (SELECT id FROM descendants))))"
+				membership := "i.id IN (SELECT id FROM descendants)"
+				if query.expectedEpisodePopulation {
+					// Expected rows are leaves of an authorized physical parent;
+					// they are deliberately absent from the physical traversal.
+					membership = "(" + membership + " OR (i.expected_episode IS NOT NULL AND (i.parent_id=" + pParent + " OR i.parent_id IN (SELECT id FROM descendants))))"
+				}
+				if explicitExtras {
+					// Only ordinary ancestors are traversable. An explicitly selected
+					// extra may be a leaf owned by the parent or an ordinary descendant;
+					// it cannot expand the traversal into another auxiliary subtree.
+					membership = "(" + membership + " OR (" + database.ExtraResourceItemSQL("i", true) +
+						" AND (i.parent_id = " + pParent + " OR i.parent_id IN (SELECT id FROM descendants))))"
+				}
+				conditions = append(conditions, membership, "i.id <> "+pParent, "i.library_id = "+pLib)
 			}
-			if explicitExtras {
-				// Only ordinary ancestors are traversable. An explicitly selected
-				// extra may be a leaf owned by the parent or an ordinary descendant;
-				// it cannot expand the traversal into another auxiliary subtree.
-				membership = "(" + membership + " OR (" + database.ExtraResourceItemSQL("i", true) +
-					" AND (i.parent_id = " + pParent + " OR i.parent_id IN (SELECT id FROM descendants))))"
-			}
-			conditions = append(conditions, membership, "i.id <> "+pParent, "i.library_id = "+pLib)
 		} else {
 			conditions = append(conditions, "i.parent_id = "+pParent, "i.library_id = "+pLib)
 		}

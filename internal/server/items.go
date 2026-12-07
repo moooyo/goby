@@ -466,7 +466,7 @@ func (s *Server) embySeasons(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	series, err := s.library.GetItemProjectionFor(r.Context(), requestLibrarySubject(r, userID), r.PathValue("Id"), requestQueryProjection(r))
+	series, _, err := s.library.ValidateShowScopeFor(r.Context(), requestLibrarySubject(r, userID), r.PathValue("Id"), "")
 	if err != nil {
 		s.libraryError(w, r, err)
 		return
@@ -494,8 +494,14 @@ func (s *Server) embyEpisodes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	subject := requestLibrarySubject(r, userID)
-	series, err := s.library.GetItemProjectionFor(r.Context(), subject, r.PathValue("Id"), requestQueryProjection(r))
+	seasonID := r.URL.Query().Get("SeasonId")
+	series, season, err := s.library.ValidateShowScopeFor(r.Context(), subject, r.PathValue("Id"), seasonID)
 	if err != nil {
+		// If series exists but is not a Series, preserve 400 invalid_input even when SeasonId is missing.
+		if series.ID != "" && series.Type != "Series" {
+			apiError(w, r, 400, "invalid_input", "The item is not a television series.")
+			return
+		}
 		s.libraryError(w, r, err)
 		return
 	}
@@ -524,12 +530,7 @@ func (s *Server) embyEpisodes(w http.ResponseWriter, r *http.Request) {
 		}
 		query.ParentIndexNumber = &number
 	}
-	if seasonID := r.URL.Query().Get("SeasonId"); seasonID != "" {
-		season, err := s.library.GetItemProjectionFor(r.Context(), subject, seasonID, requestQueryProjection(r))
-		if err != nil {
-			s.libraryError(w, r, err)
-			return
-		}
+	if seasonID != "" {
 		if season.Type != "Season" || season.ParentID != series.ID {
 			apiError(w, r, 400, "invalid_input", "The season does not belong to the requested series.")
 			return
