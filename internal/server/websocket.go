@@ -45,6 +45,17 @@ func newSocketRuntime() *socketRuntime {
 func (s *Server) closeSockets(ctx context.Context) error {
 	s.originals.stop()
 	if s.sockets == nil {
+		if s.eventHub != nil {
+			_ = s.eventHub.Close()
+		}
+		if s.notifier != nil {
+			s.notifier.Close()
+		}
+		if s.hls != nil {
+			if err := s.hls.Close(ctx); err != nil {
+				return err
+			}
+		}
 		if err := s.closeDynamicSources(ctx); err != nil {
 			return err
 		}

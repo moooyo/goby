@@ -272,12 +272,16 @@ func (s *Store) TouchClientSessionsBatch(ctx context.Context, items []ClientSess
 			continue
 		}
 		seen[p.SessionID] = struct{}{}
-		if p.IsApplicationKey() || p.Kind != "emby" || p.ApplicationKeyID != 0 ||
+		if validateDevicePeer(item.PeerIP) != nil || p.IsApplicationKey() || p.Kind != "emby" || p.ApplicationKeyID != 0 ||
 			p.ClientSessionID != "" || p.User.ID == "" || p.Client.DeviceID == "" || len(p.User.Policy) == 0 {
 			fallback = append(fallback, item)
 			continue
 		}
-		localPeer := IsLocalPeer(p.PeerIP)
+		effectivePeer := p.PeerIP
+		if item.PeerIP != "" {
+			effectivePeer = item.PeerIP
+		}
+		localPeer := IsLocalPeer(effectivePeer)
 		policy, lockedOut, err := parseRuntimePolicyCached(p.User.Policy)
 		if err != nil || lockedOut || len(policy.AccessSchedules) != 0 ||
 			!policy.AllowsDevice(p.Client.DeviceID) || (!policy.EnableRemoteAccess && !localPeer) {

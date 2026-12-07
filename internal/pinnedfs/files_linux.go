@@ -48,6 +48,9 @@ func ValidDirectory(path string) bool {
 // OpenRoot walks every ancestor without following symlinks. Only the last
 // component may be created; existing ancestors are never chmodded or claimed.
 func OpenRoot(ctx context.Context, path string, create bool, label string, errUnavailable error) (*os.File, Identity, error) {
+	if !ValidDirectory(path) {
+		return nil, Identity{}, errUnavailable
+	}
 	fd, err := unix.Open("/", unix.O_RDONLY|unix.O_CLOEXEC|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, Identity{}, errUnavailable
@@ -168,7 +171,7 @@ func ListNames(directory *os.File, label string, maxEntries int, errUnavailable,
 	defer file.Close()
 	names, err := file.Readdirnames(maxEntries + 1)
 	if err != nil && err != io.EOF {
-		return nil, errTooMany
+		return nil, errUnavailable
 	}
 	if len(names) > maxEntries {
 		return nil, errTooMany

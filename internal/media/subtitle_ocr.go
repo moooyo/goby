@@ -472,8 +472,10 @@ func runSubtitleOCR(ctx context.Context, engine, directory *os.File, modelID str
 	command.Stdin = bytes.NewReader(pngBytes)
 	command.Stdout, command.Stderr, command.WaitDelay = stdout, stderr, time.Second
 	process, err := startMediaProcess(ctx, command)
-	if err == nil {
+	if process != nil {
 		defer process.Close()
+	}
+	if err == nil {
 		err = process.Wait()
 	}
 	if stdout.exceeded || stderr.exceeded {

@@ -228,11 +228,16 @@ func New(ctx context.Context, cfg config.Config, db *pgxpool.Pool, users *identi
 		_ = catalog.Close(ctx)
 		return nil, err
 	}
+	closeStartupFailure := func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = app.Close(closeCtx)
+	}
 	var subtitleDisk *subtitleDiskCache
 	if cfg.SubtitleCache.Directory != "" {
 		subtitleDisk, err = openSubtitleDiskCache(cfg.SubtitleCache.Directory, cfg.SubtitleCache.ResolvedMaxBytes(), subtitleDiskCacheMaxEntries)
 		if err != nil {
-			_ = app.Close(context.Background())
+			closeStartupFailure()
 			return nil, err
 		}
 	}
@@ -248,49 +253,49 @@ func New(ctx context.Context, cfg config.Config, db *pgxpool.Pool, users *identi
 	}
 	app.serverPolicy, err = settings.NewServerPolicy(ctx, app.library)
 	if err != nil {
-		_ = app.Close(context.Background())
+		closeStartupFailure()
 		return nil, err
 	}
 	if err := app.initializeProviderConfiguration(ctx); err != nil {
-		_ = app.Close(context.Background())
+		closeStartupFailure()
 		return nil, err
 	}
 	app.mediaOperations, err = newMediaOperationsRuntime(ctx, app)
 	if err != nil {
-		_ = app.Close(context.Background())
+		closeStartupFailure()
 		return nil, err
 	}
 	app.mediaAnalysis, err = newMediaAnalysisRuntime(ctx, app)
 	if err != nil {
-		_ = app.Close(context.Background())
+		closeStartupFailure()
 		return nil, err
 	}
 	app.backgroundPreviews, err = newBackgroundPreviewRuntime(ctx, app)
 	if err != nil {
-		_ = app.Close(context.Background())
+		closeStartupFailure()
 		return nil, err
 	}
 	app.audioWaveforms, err = newAudioWaveformRuntime(ctx, app)
 	if err != nil {
-		_ = app.Close(context.Background())
+		closeStartupFailure()
 		return nil, err
 	}
 	app.subtitleTimelines, err = newSubtitleTimelineRuntime(ctx, app)
 	if err != nil {
-		_ = app.Close(context.Background())
+		closeStartupFailure()
 		return nil, err
 	}
 	if err := app.initializeDynamicSources(ctx); err != nil {
-		_ = app.Close(context.Background())
+		closeStartupFailure()
 		return nil, err
 	}
 	if err := app.initializeTasks(ctx); err != nil {
-		_ = app.Close(context.Background())
+		closeStartupFailure()
 		return nil, err
 	}
 	app.mediaDiagnostics, err = newMediaDiagnosticRuntime(app)
 	if err != nil {
-		_ = app.Close(context.Background())
+		closeStartupFailure()
 		return nil, err
 	}
 	app.startActivityRetention()

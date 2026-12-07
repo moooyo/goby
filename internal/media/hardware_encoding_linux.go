@@ -239,8 +239,10 @@ func runHardwareEncodingProcess(ctx context.Context, executable string, files []
 	command.Stdout, command.Stderr = stdout, stderr
 	command.WaitDelay = hardwareEncodingTimeout
 	process, err := startMediaProcess(work, command)
-	if err == nil {
+	if process != nil {
 		defer process.Close()
+	}
+	if err == nil {
 		err = process.Wait()
 		if process.retireErr != nil {
 			err = process.retireErr

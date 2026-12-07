@@ -286,7 +286,7 @@ func runAdmittedSource(ctx context.Context, executable, directory string, input 
 	bufferRuntime := playbackBufferRuntimeFromContext(ctx)
 	var bufferCancel context.CancelFunc
 	var bufferDone chan error
-	err = media.RunProcessWithRetirement(processCtx, cmd, func() error {
+	err = media.RunManagedProcessWithRetirement(processCtx, cmd, func() error {
 		// This callback begins only after the child inherited its descriptors.
 		// The admitted runner joins it before returning or reaping the leader.
 		if progressive != nil {

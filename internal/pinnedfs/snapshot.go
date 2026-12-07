@@ -49,7 +49,9 @@ func NewSnapshot(file *os.File, ctx context.Context, name string, size int64, mo
 // Arm binds context cancellation to closing the snapshot.
 func (s *Snapshot) Arm(ctx context.Context) {
 	s.Mu.Lock()
-	s.stop = context.AfterFunc(ctx, func() { _ = s.Close() })
+	if !s.closed {
+		s.stop = context.AfterFunc(ctx, func() { _ = s.Close() })
+	}
 	s.Mu.Unlock()
 }
 

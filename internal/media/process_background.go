@@ -63,6 +63,15 @@ func RunProcessWithRetirement(ctx context.Context, command *exec.Cmd, retireProc
 	return runProcessWithRetirement(ctx, command, retireProcessGroup, mediaProcessAdmission, &processRetirementUnknown)
 }
 
+// RunManagedProcessWithRetirement runs a subprocess with the same retirement
+// and signal fencing guarantees as RunProcessWithRetirement, but without
+// consuming a slot from mediaProcessAdmission. Use this only for callers that
+// enforce their own execution budget (such as transcode.Manager) so nested
+// helper probes cannot deadlock against the 8-slot media helper pool.
+func RunManagedProcessWithRetirement(ctx context.Context, command *exec.Cmd, retireProcessGroup func() error) error {
+	return runProcessWithRetirement(ctx, command, retireProcessGroup, nil, &processRetirementUnknown)
+}
+
 func runBackgroundProcess(ctx context.Context, command *exec.Cmd, retireProcessGroup func() error, governor *mediaProcessGovernor, unknown *atomic.Uint64) error {
 	return runProcessWithRetirement(WithBackgroundProcess(ctx), command, retireProcessGroup, governor, unknown)
 }
@@ -71,9 +80,13 @@ func runProcessWithRetirement(ctx context.Context, command *exec.Cmd, retireProc
 	if ctx == nil || command == nil || command.Process != nil || retireProcessGroup == nil {
 		return errBackgroundProcessInput
 	}
-	release, err := governor.acquire(ctx)
-	if err != nil {
-		return err
+	release := func() {}
+	if governor != nil {
+		var err error
+		release, err = governor.acquire(ctx)
+		if err != nil {
+			return err
+		}
 	}
 	owned := false
 	defer func() {
@@ -93,10 +106,15 @@ func runProcessWithRetirement(ctx context.Context, command *exec.Cmd, retireProc
 	var faultOnce sync.Once
 	markUnknown := func() {
 		faultOnce.Do(func() {
-			governor.mu.Lock()
+			if governor != nil {
+				governor.mu.Lock()
+				retirementUnproven.Store(true)
+				unknown.Add(1)
+				governor.mu.Unlock()
+				return
+			}
 			retirementUnproven.Store(true)
 			unknown.Add(1)
-			governor.mu.Unlock()
 		})
 	}
 	originalCancel := command.Cancel
@@ -171,7 +189,7 @@ func runProcessWithRetirement(ctx context.Context, command *exec.Cmd, retireProc
 		}
 		completed = true
 	}()
-	err = process.Wait()
+	err := process.Wait()
 	if process.retireErr != nil || captureErr != nil || errors.Is(err, ErrProcessRetirementUnknown) {
 		// Outer callback/domain failure keeps its unknown charge, but must still
 		// independently fence the exact original group and join exec/copiers.

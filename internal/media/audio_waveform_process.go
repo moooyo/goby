@@ -50,12 +50,15 @@ func runAudioWaveformProcessJoined(ctx context.Context, source *os.File, tool *a
 		return err
 	}
 	defer stdout.Close()
+	// Admission may reject before Cmd.Start closes its child pipe endpoints.
+	defer command.Stdout.(*os.File).Close()
 	errorPipe, err := command.StderrPipe()
 	if err != nil {
 		stderr.Close(err)
 		return err
 	}
 	defer errorPipe.Close()
+	defer command.Stderr.(*os.File).Close()
 	process, err := startMediaProcess(processContext, command)
 	if err != nil {
 		cancel()
