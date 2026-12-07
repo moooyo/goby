@@ -19,10 +19,17 @@ import (
 )
 
 const (
-	// The same ticket covers preparation, a running probe, a ready result,
-	// completion-order publication, and descriptor retirement. There is no
-	// separate unbounded completed-results queue behind a slow file.
+	// The same ticket covers preparation, a running probe, and completion handoff.
+	// Active concurrent probes stay strictly bounded at scanProbeWindowLimit.
 	scanProbeWindowLimit = 6
+	// Bounded publish coalescing buffer: accumulates completed probes across
+	// directory boundaries up to scanPublishBatchLimit so cold scans commit
+	// large multi-item transactions without stalling probe workers or waiting
+	// behind slow files (flush() and the slow-probe stall timer drain immediately).
+	scanPublishBatchLimit = 24
+	// Maximum time completed items wait in readyBuf when all probe slots are
+	// saturated by slow probes before flushing early to release descriptors.
+	scanPublishBatchStall = 50 * time.Millisecond
 	// Cap active scan probe execution across all concurrent scans strictly
 	// below originalMediaReadBackgroundOwnersLimit so directory walks and
 	// immediate publication proofs always retain uncontended background I/O.
@@ -115,13 +122,14 @@ type scanProbePending struct {
 }
 
 type scanProbeWindow struct {
-	state   *scanState
-	ctx     context.Context
-	cancel  context.CancelFunc
-	workers sync.WaitGroup
-	pending []*scanProbePending
-	done    chan *scanProbePending
-	closed  bool
+	state    *scanState
+	ctx      context.Context
+	cancel   context.CancelFunc
+	workers  sync.WaitGroup
+	pending  []*scanProbePending
+	done     chan *scanProbePending
+	readyBuf []readyProbeWork
+	closed   bool
 }
 
 // Only roots retaining complete independent named-storage witnesses use the
@@ -138,8 +146,48 @@ func (state *scanState) newScanProbeWindow() *scanProbeWindow {
 	}
 	ctx, cancel := context.WithCancel(state.task.ctx)
 	return &scanProbeWindow{state: state, ctx: media.WithBackgroundProcess(ctx), cancel: cancel,
-		pending: make([]*scanProbePending, 0, scanProbeWindowLimit),
-		done:    make(chan *scanProbePending, scanProbeWindowLimit)}
+		pending:  make([]*scanProbePending, 0, scanProbeWindowLimit),
+		done:     make(chan *scanProbePending, scanProbeWindowLimit),
+		readyBuf: make([]readyProbeWork, 0, scanPublishBatchLimit)}
+}
+
+// collectCompleted non-blockingly moves any finished probes out of window.done
+// into window.readyBuf, freeing active probe slots immediately.
+func (window *scanProbeWindow) collectCompleted() {
+	for {
+		select {
+		case work := <-window.done:
+			window.removePending(work)
+			window.readyBuf = append(window.readyBuf, readyProbeWork{work: work, result: <-work.result})
+		default:
+			return
+		}
+	}
+}
+
+func (window *scanProbeWindow) flushReady() error {
+	if len(window.readyBuf) == 0 {
+		return window.ctx.Err()
+	}
+	batch := window.readyBuf
+	window.readyBuf = make([]readyProbeWork, 0, scanPublishBatchLimit)
+	return window.acceptWorkBatch(batch)
+}
+
+// collectAndFlushIfFull harvests completed probes and commits once the bounded
+// publish buffer reaches scanPublishBatchLimit.
+func (window *scanProbeWindow) collectAndFlushIfFull() error {
+	if window == nil {
+		return nil
+	}
+	if window.closed {
+		return ErrUnavailable
+	}
+	window.collectCompleted()
+	if len(window.readyBuf) >= scanPublishBatchLimit {
+		return window.flushReady()
+	}
+	return window.ctx.Err()
 }
 
 // drainReady publishes any probes that have already completed without waiting
@@ -151,30 +199,8 @@ func (window *scanProbeWindow) drainReady() error {
 	if window.closed {
 		return ErrUnavailable
 	}
-	ready := window.collectReady(nil)
-	if len(ready) == 0 {
-		return window.ctx.Err()
-	}
-	return window.acceptWorkBatch(ready)
-}
-
-func (window *scanProbeWindow) collectReady(first *scanProbePending) []readyProbeWork {
-	ready := make([]readyProbeWork, 0, scanProbeWindowLimit)
-	add := func(work *scanProbePending) {
-		window.removePending(work)
-		ready = append(ready, readyProbeWork{work: work, result: <-work.result})
-	}
-	if first != nil {
-		add(first)
-	}
-	for {
-		select {
-		case work := <-window.done:
-			add(work)
-		default:
-			return ready
-		}
-	}
+	window.collectCompleted()
+	return window.flushReady()
 }
 
 func (window *scanProbeWindow) submit(path, kind string, current hierarchy) (resultErr error) {
@@ -184,19 +210,41 @@ func (window *scanProbeWindow) submit(path, kind string, current hierarchy) (res
 	if err := window.ctx.Err(); err != nil {
 		return err
 	}
-	// Publish batched completed probes before admitting more work so ready items
-	// coalesce into multi-item commits without stalling probe workers while slots
-	// remain free. Directory boundaries and full windows still drain immediately.
-	if len(window.done) >= 2 {
-		if err := window.drainReady(); err != nil {
-			return err
-		}
+	if err := window.collectAndFlushIfFull(); err != nil {
+		return err
 	}
 	// Never wait for a ticket while the only publisher is this goroutine.
-	// Retire any completed input before opening another descriptor.
-	if len(window.pending) == scanProbeWindowLimit {
-		if err := window.acceptNext(); err != nil {
-			return err
+	// Wait for one active probe slot to finish; if all slots stall behind slow
+	// files while completed items are buffered, flush early to retire FDs.
+	for len(window.pending) == scanProbeWindowLimit {
+		var stall <-chan time.Time
+		var timer *time.Timer
+		if len(window.readyBuf) > 0 {
+			timer = time.NewTimer(scanPublishBatchStall)
+			stall = timer.C
+		}
+		select {
+		case work := <-window.done:
+			if timer != nil {
+				timer.Stop()
+			}
+			window.removePending(work)
+			window.readyBuf = append(window.readyBuf, readyProbeWork{work: work, result: <-work.result})
+			window.collectCompleted()
+			if len(window.readyBuf) >= scanPublishBatchLimit {
+				if err := window.flushReady(); err != nil {
+					return err
+				}
+			}
+		case <-stall:
+			if err := window.flushReady(); err != nil {
+				return err
+			}
+		case <-window.ctx.Done():
+			if timer != nil {
+				timer.Stop()
+			}
+			return window.ctx.Err()
 		}
 	}
 	state := window.state
@@ -294,7 +342,14 @@ func scanReadFailureResult(err error) scanProbeResult {
 }
 
 func (window *scanProbeWindow) flush() error {
-	for len(window.pending) != 0 {
+	for len(window.pending) != 0 || len(window.readyBuf) != 0 {
+		window.collectCompleted()
+		if len(window.readyBuf) != 0 {
+			if err := window.flushReady(); err != nil {
+				return err
+			}
+			continue
+		}
 		if err := window.acceptNext(); err != nil {
 			return err
 		}
@@ -309,7 +364,10 @@ func (window *scanProbeWindow) acceptNext() error {
 	case <-window.ctx.Done():
 		return window.ctx.Err()
 	}
-	return window.acceptWorkBatch(window.collectReady(work))
+	window.removePending(work)
+	window.readyBuf = append(window.readyBuf, readyProbeWork{work: work, result: <-work.result})
+	window.collectCompleted()
+	return window.flushReady()
 }
 
 func (window *scanProbeWindow) removePending(target *scanProbePending) {
@@ -377,6 +435,17 @@ func (window *scanProbeWindow) close() (resultErr error) {
 	// Cancellation abandons publication, never the actual worker. A prober
 	// stuck in I/O keeps its descriptor and scan ownership until it returns.
 	window.workers.Wait()
+	for _, entry := range window.readyBuf {
+		if entry.work != nil {
+			if entry.work.dir != nil {
+				entry.work.dir.pendingFiles--
+			}
+			if entry.work.input != nil {
+				resultErr = errors.Join(resultErr, entry.work.input.close())
+			}
+		}
+	}
+	window.readyBuf = nil
 	for _, work := range window.pending {
 		if work.dir != nil {
 			work.dir.pendingFiles--

@@ -125,8 +125,18 @@ var metadataIngestTargetBase = metadataIngestTargetSQL + ordinaryItemSQL("i") + 
 		AND ` + database.CatalogPathVisibleSQL("i")
 
 var (
-	metadataIngestTargetReadOne = metadataIngestTargetBase + ` AND i.id=$2 AND q.scan_job_id=$3`
-	metadataIngestTargetLock    = metadataIngestTargetReadOne + ` FOR UPDATE OF i,q`
+	metadataIngestTargetReadOne  = metadataIngestTargetBase + ` AND i.id=$2 AND q.scan_job_id=$3`
+	metadataIngestTargetLock     = metadataIngestTargetReadOne + ` FOR UPDATE OF i,q`
+	metadataIngestTargetBulkLock = metadataIngestTargetSQL + ordinaryItemSQL("i") + `,
+		EXISTS(SELECT 1 FROM media_operations p WHERE p.source_item_id=i.id AND p.publication_phase IN ('prepared','catalog_committed')),
+		(q.source_key=` + metadataIngestSourceKeySQL + `),
+		q.directory_identity,q.index_number,q.parent_index_number,q.parent_number_defined,q.import_nfo,q.import_images,q.enrich_online
+		FROM unnest($2::text[],$3::text[]) AS u(item_id,scan_job_id)
+		JOIN local_metadata_ingest q ON q.item_id=u.item_id AND q.scan_job_id=u.scan_job_id
+		JOIN scan_jobs j ON j.id=q.scan_job_id JOIN items i ON i.id=q.item_id
+		JOIN library_roots r ON r.id=i.root_id AND r.library_id=i.library_id
+		WHERE i.library_id=$1 AND j.library_id=$1 AND j.status='Completed' AND (q.import_nfo OR q.import_images)
+		AND ` + database.CatalogPathVisibleSQL("i") + ` ORDER BY i.id ASC FOR UPDATE OF i,q`
 )
 
 func (phase localIngestPhase) pageSQL() string {

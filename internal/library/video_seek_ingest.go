@@ -124,7 +124,10 @@ func (s *Store) BuildIngestedVideoSeekIndexes(ctx context.Context, childID, libr
 	})
 }
 
-const videoSeekIngestWindowLimit = 4
+const (
+	videoSeekIngestWindowLimit       = 4
+	videoSeekIngestPublishBatchLimit = 8
+)
 
 type preparedVideoSeekIngest struct {
 	target       videoSeekIngestTarget
@@ -309,6 +312,62 @@ func (s *Store) processVideoSeekIngestPage(ctx context.Context, grant *internalT
 
 	var fatalErr error
 	var cleanupErr error
+	readyBatch := make([]*preparedVideoSeekIngest, 0, videoSeekIngestPublishBatchLimit)
+	flushReadyBatch := func() error {
+		if len(readyBatch) == 0 {
+			return nil
+		}
+		batch := readyBatch
+		readyBatch = readyBatch[:0]
+		if len(batch) == 1 {
+			written, err := s.publishVideoSeekIngest(ctx, grant, batch[0], automatic)
+			return handleOutcome(written, err)
+		}
+		writtenCount, fallback, err := s.publishVideoSeekIngestBatch(ctx, grant, batch, automatic)
+		if err == nil && !fallback {
+			var closeErr error
+			for _, item := range batch {
+				closeErr = errors.Join(closeErr, item.close(ctx))
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+			progress.Updated += int64(writtenCount)
+			progress.Processed += int64(len(batch))
+			return report(*progress)
+		}
+		if fallback {
+			for idx, item := range batch {
+				written, itemErr := s.publishVideoSeekIngest(ctx, grant, item, automatic)
+				if outcomeErr := handleOutcome(written, itemErr); outcomeErr != nil {
+					for j := idx + 1; j < len(batch); j++ {
+						outcomeErr = errors.Join(outcomeErr, batch[j].close(ctx))
+					}
+					return outcomeErr
+				}
+			}
+			return nil
+		}
+		for _, item := range batch {
+			err = errors.Join(err, item.close(ctx))
+		}
+		return err
+	}
+	abortPage := func(startIdx int, cause error) error {
+		fatalErr = cause
+		cancelPage()
+		close(jobs)
+		for _, item := range readyBatch {
+			cleanupErr = errors.Join(cleanupErr, item.close(ctx))
+		}
+		readyBatch = nil
+		for j := startIdx; j < nextEnqueue; j++ {
+			rem := <-slots[j]
+			cleanupErr = errors.Join(cleanupErr, rem.prepared.close(ctx))
+		}
+		wg.Wait()
+		return errors.Join(fatalErr, cleanupErr)
+	}
 	for i, target := range page {
 		res := <-slots[i]
 		if nextEnqueue < len(page) {
@@ -320,24 +379,33 @@ func (s *Store) processVideoSeekIngestPage(ctx context.Context, grant *internalT
 			queued := target.queued
 			dispatch.after = &queued
 		}
-		var written bool
-		var err error
 		if res.err != nil {
-			err = res.err
-		} else {
-			written, err = s.publishVideoSeekIngest(ctx, grant, res.prepared, automatic)
-		}
-		if outcomeErr := handleOutcome(written, err); outcomeErr != nil {
-			fatalErr = outcomeErr
-			cancelPage()
-			close(jobs)
-			for j := i + 1; j < nextEnqueue; j++ {
-				rem := <-slots[j]
-				cleanupErr = errors.Join(cleanupErr, rem.prepared.close(ctx))
+			if err := flushReadyBatch(); err != nil {
+				return abortPage(i+1, err)
 			}
-			wg.Wait()
-			return errors.Join(fatalErr, cleanupErr)
+			if outcomeErr := handleOutcome(false, res.err); outcomeErr != nil {
+				return abortPage(i+1, outcomeErr)
+			}
+			continue
 		}
+		if len(readyBatch) > 0 && readyBatch[0].snapshot.root.id != res.prepared.snapshot.root.id {
+			if err := flushReadyBatch(); err != nil {
+				cleanupErr = errors.Join(cleanupErr, res.prepared.close(ctx))
+				return abortPage(i+1, err)
+			}
+		}
+		readyBatch = append(readyBatch, res.prepared)
+		if len(readyBatch) >= videoSeekIngestPublishBatchLimit {
+			if err := flushReadyBatch(); err != nil {
+				return abortPage(i+1, err)
+			}
+		}
+	}
+	if err := flushReadyBatch(); err != nil {
+		cancelPage()
+		close(jobs)
+		wg.Wait()
+		return err
 	}
 	close(jobs)
 	wg.Wait()
@@ -605,6 +673,144 @@ func (s *Store) publishVideoSeekIngest(ctx context.Context, grant *internalTaskS
 		return false, err
 	}
 	return prepared.encoded != nil, tx.Commit(ctx)
+}
+
+var errVideoSeekBatchFallback = errors.New("video seek batch fell back to individual publication")
+
+func (s *Store) publishVideoSeekIngestBatch(ctx context.Context, grant *internalTaskSourceGrant,
+	batch []*preparedVideoSeekIngest, automatic bool) (writtenCount int, fallback bool, resultErr error) {
+	if len(batch) < 2 {
+		return 0, true, nil
+	}
+	tx, err := s.beginOwnedTx(ctx)
+	if err != nil {
+		return 0, false, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			rbErr := rollbackSidecarTransaction(tx, resultErr)
+			fallback = rbErr == nil && errors.Is(resultErr, errVideoSeekBatchFallback)
+			if fallback {
+				resultErr = nil
+			} else {
+				resultErr = errors.Join(resultErr, rbErr)
+			}
+		}
+	}()
+	if err := checkTaskIngestFence(ctx, tx, grant); err != nil {
+		return 0, false, err
+	}
+	var kind string
+	if err := tx.QueryRow(ctx, `SELECT collection_type FROM libraries WHERE id=$1 FOR SHARE`, grant.libraryID).Scan(&kind); err != nil {
+		return 0, false, err
+	}
+	if kind != "movies" && kind != "tvshows" && kind != "mixed" {
+		return 0, false, errVideoSeekBatchFallback
+	}
+	if err := checkScanOperationRootMappingTx(ctx, tx, batch[0].snapshot.root); err != nil {
+		return 0, false, errVideoSeekBatchFallback
+	}
+	n := len(batch)
+	itemIDs := make([]string, n)
+	jobIDs := make([]string, n)
+	revisions := make([]string, n)
+	rootIDs := make([]string, n)
+	bindingRevs := make([]int64, n)
+	encoded := make([]*string, n)
+	written := 0
+	for i, item := range batch {
+		itemIDs[i] = item.target.itemID
+		jobIDs[i] = item.target.jobID
+		revisions[i] = item.target.revision
+		rootIDs[i] = item.snapshot.root.id
+		bindingRevs[i] = item.snapshot.rootBindingRevision
+		if raw, ok := item.encoded.([]byte); ok && len(raw) > 0 {
+			s := string(raw)
+			encoded[i] = &s
+			written++
+		}
+	}
+	rows, err := tx.Query(ctx, `SELECT q.item_id
+		FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::bigint[])
+			AS u(item_id, scan_job_id, source_revision, root_id, binding_revision)
+		JOIN video_seek_ingest q ON q.item_id = u.item_id
+		JOIN items i ON i.id = q.item_id
+		JOIN scan_jobs j ON j.id = q.scan_job_id
+		JOIN library_roots r ON r.id = i.root_id AND r.library_id = i.library_id
+		WHERE q.scan_job_id = u.scan_job_id AND q.source_revision = u.source_revision
+			AND q.index_version = $6 AND q.indexes IS NULL
+			AND j.status = 'Completed' AND j.library_id = $7 AND i.library_id = $7
+			AND i.root_id = u.root_id AND r.binding_revision = u.binding_revision
+			AND q.source_revision = `+MediaOperationSourceRevisionSQL+`
+			AND `+ordinaryItemSQL("i")+` AND NOT i.is_folder AND i.type IN ('Movie', 'Episode')
+			AND COALESCE(i.media->'VideoSeekIndexes', 'null'::jsonb) IN ('null'::jsonb, '[]'::jsonb)
+			AND NOT EXISTS(SELECT 1 FROM scan_jobs active WHERE active.library_id = $7 AND active.status IN ('Queued', 'Running'))
+			AND NOT EXISTS(SELECT 1 FROM media_operations p WHERE p.source_item_id = i.id AND p.publication_phase IN ('prepared', 'catalog_committed'))
+		ORDER BY q.item_id
+		FOR UPDATE OF i, q`,
+		itemIDs, jobIDs, revisions, rootIDs, bindingRevs, media.VideoSeekIndexVersion, grant.libraryID)
+	if err != nil {
+		return 0, false, err
+	}
+	matched := 0
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, false, err
+		}
+		matched++
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, false, err
+	}
+	rows.Close()
+	if matched != n {
+		return 0, false, errVideoSeekBatchFallback
+	}
+	if _, err := tx.Exec(ctx, `UPDATE video_seek_ingest q
+		SET indexes = CASE
+				WHEN u.encoded IS NOT NULL THEN u.encoded::jsonb
+				WHEN isfinite(q.retry_at) THEN '[]'::jsonb
+				ELSE NULL
+			END,
+			retry_at = CASE
+				WHEN u.encoded IS NOT NULL OR isfinite(q.retry_at) THEN 'infinity'
+				ELSE clock_timestamp() + interval '24 hours'
+			END
+		FROM unnest($1::text[], $2::text[]) AS u(item_id, encoded)
+		WHERE q.item_id = u.item_id`, itemIDs, encoded); err != nil {
+		return 0, false, err
+	}
+	deadline, _ := tx.(*ownedTx).ctx.Deadline()
+	bounded, cancel := context.WithDeadline(ctx, deadline.Add(-scanReconciliationRollbackSpace))
+	defer cancel()
+	verifyBatch := func(work context.Context) error {
+		for _, item := range batch {
+			if err := verifyVideoSeekIngestSource(work, item.snapshot, item.lease, item.path, item.file, item.before); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := batch[0].operation.RunImmediate(bounded, batch[0].snapshot.root.id, primaryio.Background, func(work context.Context) error {
+		return runIngestSourceProof(work, &batch[0].proofWorkers, verifyBatch)
+	}); err != nil {
+		if ctx.Err() != nil {
+			return 0, false, ctx.Err()
+		}
+		return 0, false, errVideoSeekBatchFallback
+	}
+	if err := checkTaskIngestFence(ctx, tx, grant); err != nil {
+		return 0, false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, false, err
+	}
+	committed = true
+	return written, false, nil
 }
 
 func verifyVideoSeekIngestSource(ctx context.Context, snapshot indexedMediaSource, lease *libraryRootLease,
