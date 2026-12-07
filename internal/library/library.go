@@ -207,6 +207,7 @@ type Store struct {
 	onlineIngestNegative   onlineIngestNegativeCache
 	backgroundPreviewCache *backgroundPreviewMetadataCache
 	genreCollageCache      genreCollageManifestCache
+	imageTokenCache        imageTokenInspectCache
 	roots                  []approvedRoot
 	configuredRoots        []configuredStorageRoot
 	ctx                    context.Context

@@ -34,20 +34,20 @@ memory (`memory.stat` `anon`) accounting. No network storage mounts are touched.
 - **TV library**: `150` Series, `300` Seasons, `7,500` MKV episodes, `7,500` external SRT subtitles, `150` series posters (`5,150` total images).
 - **Totals**: `12,952` `items` rows (`7,500` Episode, `2,500` Movie, `2,500` Folder, `300` Season, `150` Series, `2` CollectionFolder), `10,000` `item_subtitles`, `5,150` `item_images`.
 
-### Results (`2026-12-07`)
+### Results (`2026-12-07` – `2026-12-08`)
 
-| Metric | Baseline (`9f497ed5`) | Pass 1 (`404f54f3`) | Pass 2 (`perf/home-search-and-coldscan-pg`) | Total Delta |
-| --- | ---: | ---: | ---: | ---: |
-| Cold scan foreground wall (`fg`) | `35.65 s` | `18.19 s` | **`10.38 s`** | **-70.9% (3.43×)** |
-| Cold scan full wall (incl. background artwork*) | `42.00 s` | `21.42 s` | **`11.86 s`** | **-71.8% (3.54×)** |
-| Cold scan total CPU (Goby + PG) | `46.07 s` | `28.08 s` | **`16.95 s`** | **-63.2% (2.72×)** |
-| Cold scan PostgreSQL CPU | `32.49 s` | `20.44 s` | **`11.25 s`** | **-65.4% (2.89×)** |
-| Cold scan Goby CPU | `13.58 s` | `7.64 s` | **`5.70 s`** | **-58.0%** |
-| Cold scan Peak Anon RAM (Goby) | `34.3 MiB` | `34.5 MiB` | **`38.0 MiB`** | +10.8% |
-| Warm rescan wall (0 changes) | `3.52 s` | `3.60 s` | **`2.62 s`** | **-25.6%** |
-| Warm rescan total CPU (Goby / PG) | `5.35 s` (`2.23 s` / `3.13 s`) | `6.45 s` (`2.33 s` / `4.12 s`) | **`3.76 s`** (**`2.10 s` / `1.66 s`**) | **-29.7% (-47.0% PG)** |
+| Metric | Baseline (`9f497ed5`) | Pass 1 (`404f54f3`) | Pass 2 (`f61a11c9`) | Pass 3 (`af1e3809`, `0096` + `0097`) | Total Delta |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cold scan foreground wall (`fg`) | `35.65 s` | `18.19 s` | `10.38 s` | **`7.54 s`** | **-78.8% (4.73×)** |
+| Cold scan full wall (incl. background artwork*) | `42.00 s` | `21.42 s` | `11.86 s` | **`10.70 s`** | **-74.5% (3.93×)** |
+| Cold scan total CPU (Goby + PG) | `46.07 s` | `28.08 s` | `16.95 s` | **`19.40 s`** | **-57.9% (2.37×)** |
+| Cold scan PostgreSQL CPU | `32.49 s` | `20.44 s` | `11.25 s` | **`10.22 s`** | **-68.5% (3.18×)** |
+| Cold scan Goby CPU | `13.58 s` | `7.64 s` | `5.70 s` | `9.18 s` | -32.4% |
+| Cold scan Peak Anon RAM (Goby) | `34.3 MiB` | `34.5 MiB` | `38.0 MiB` | **`44.0 MiB`** | +28.3% |
+| Warm rescan wall (0 changes) | `3.52 s` | `3.60 s` | `2.62 s` | **`2.12 s`** (`2.22 s` full) | **-39.8%** |
+| Warm rescan total CPU (Goby / PG) | `5.35 s` (`2.23 s` / `3.13 s`) | `6.45 s` (`2.33 s` / `4.12 s`) | `3.76 s` (`2.10 s` / `1.66 s`) | **`4.00 s`** (`2.59 s` / **`1.41 s`**) | **-25.2% (-55.0% PG)** |
 
-*\*Pass 2 ingested `10,150` `item_images` rows (both folder and movie poster/backdrop pairs across `2,500` movies + `150` series) in `1.48 s` of background time (`11.86 s - 10.38 s`).*
+*\*Pass 2 and Pass 3 ingested `10,150` `item_images` rows (`2,500` movies × poster+backdrop + `150` series posters). In Pass 3, `0096` cut bulk media `INSERT INTO items` SQL from `4,239.7 ms` (`26.83 ms/batch`) to **`1,905.1 ms`** (`12.06 ms/batch`, `-55.1%`) and folder `INSERT INTO items` SQL from `1,184.7 ms` (`7.50 ms/batch`) to **`476.9 ms`** (`3.02 ms/batch`, `-59.7%`), saving **`3,042.4 ms`** of `INSERT INTO items` SQL time end-to-end.*
 
 ### Key PostgreSQL Deltas
 
@@ -231,3 +231,40 @@ Recorded prior to the `404f54f3` pass on the same benchmark methodology (`21b2a8
 | Workload | Throughput / Concurrency | Total CPU | Latency |
 | --- | --- | ---: | --- |
 | Continuous Seek (`21b2a8b6`) | `1,000` concurrent users | `0.668 cores` | `0.93 ms` p99 TTFB |
+
+---
+
+## 5. High-Concurrency Artwork & External Subtitle Serving (`2026-12-08`)
+
+Measured on the `10,000`-item scanned catalog (`10,150` real JPEG posters/backdrops + `10,000` real `.srt` sidecars on local `ext4`, `200` active Emby users, `40` hot active movies) back-to-back between `af1e3809` and `perf/images-subtitles-fastpath`.
+
+### 5A. Artwork / Poster Serving (`100` workers × `12s`, `0` errors)
+
+Equal random mix across `GET /emby/Items/{Id}/Images/Primary?tag=...`, `Primary?tag=...&maxWidth=400`, `Primary?tag=...` (`If-None-Match` → `304`), and `Backdrop?tag=...&maxWidth=800`.
+
+| Metric | Baseline (`af1e3809`) | Optimized (`perf/images-subtitles-fastpath`) | Delta |
+| --- | ---: | ---: | ---: |
+| Throughput (`0` errors, Python client-limited) | `3,806.0 rps` (`45,728` req) | **`3,952.0 rps`** (`47,481` req) | +3.8% |
+| Total CPU (Goby + PG) | `1.6234 cores` | **`1.1164 cores`** | **-31.2%** |
+| PostgreSQL CPU | `0.6367 cores` | **`0.1762 cores`** | **-72.3% (3.61×)** |
+| **PG CPU per request** | `0.167 ms/req` | **`0.045 ms/req`** | **-73.1% (3.71×)** |
+| Auth + descriptor SQL mean (`99.58%` cache hit) | `0.048 ms` | **`0.006 ms`** | **-87.5% (8.0×)** |
+| `PosterOrig` / `Poster400` / `Poster304` p50 | `26.7` / `26.5` / `20.3 ms` | **`25.6`** / **`25.5`** / **`19.6 ms`** | -3.8% |
+
+### 5B. External Subtitle Serving (`4` workers × `12s`, matching `subtitleSlots = 4`, `0` errors)
+
+Equal random mix across `GET /emby/Videos/{Id}/mediasource_{Id}/Subtitles/{Index}/0/Stream.srt` and `Stream.vtt`.
+
+| Metric | Baseline (`af1e3809`) | Optimized (`perf/images-subtitles-fastpath`) | Delta |
+| --- | ---: | ---: | ---: |
+| Throughput (`0` errors) | `455.4 rps` (`5,469` req) | **`1,107.9 rps`** (`13,298` req) | **+143.3% (2.43×)** |
+| Total CPU (Goby + PG) | `3.6739 cores` | **`2.9759 cores`** | **-19.0%** |
+| PostgreSQL CPU | `2.8302 cores` | **`1.7812 cores`** | **-37.1%** |
+| **PG CPU per request** | `6.214 ms/req` | **`1.608 ms/req`** | **-74.1% (3.86×)** |
+| `SubSRT` p50 / p95 / p99 | `8.8` / `10.2` / `11.0 ms` | **`3.6`** / **`4.4`** / **`4.8 ms`** | **-59.1% / -56.9%** |
+| `SubVTT` p50 / p95 / p99 | `8.8` / `10.3` / `11.3 ms` | **`3.6`** / **`4.4`** / **`4.9 ms`** | **-59.1% / -57.3%** |
+
+### Key Artwork & Subtitle Optimizations
+
+- **Factored linearizable `(auth_epoch, catalog_epoch)` artwork inspection cache** (`internal/library/provider_images.go`, `internal/library/library.go`): split session auth (`sessions[tokenDigest, localPeer]` validated by `auth_epoch`) and item image descriptors (`descriptors[itemID, imageType, index]` validated by `catalog_epoch`) into `O(users + items)` maps populated only when `xmin == xmax` and pre/post epochs match, replacing multi-table joins and Go JSON policy parsing with a `0.006 ms` 2-sequence read on `99.58%` of requests.
+- **Single-query repeatable-read subtitle snapshot** (`internal/library/subtitles_source.go`): collapse user policy read, item/root lookup (dropping unused `item_entities`/TV/album projection subqueries), active `item_subtitles` lookup, and media publication barrier capture into one statement-cached query per `REPEATABLE READ` transaction (`6.214` → `1.608 ms/req` PG CPU, `455.4` → `1,107.9 rps`).

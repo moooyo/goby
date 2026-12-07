@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -141,14 +142,122 @@ LEFT JOIN library_roots sr
 	ON sr.id = si.root_id AND sr.id = i.root_id AND sr.library_id = i.library_id
 WHERE u.id = $1`
 
+type imageSessionCacheKey struct {
+	tokenDigest [32]byte
+	localPeer   bool
+}
+
+type imageSessionCacheEntry struct {
+	userID     string
+	allFolders bool
+	folders    []string
+	expiresAt  time.Time
+	touchDueAt time.Time
+}
+
+type imageDescriptorCacheKey struct {
+	itemID    string
+	imageType string
+	index     int
+}
+
+type imageDescriptorCacheEntry struct {
+	libraryID string
+	image     Image
+}
+
+// imageTokenInspectCache stores linearizable, epoch-validated artwork session
+// auth (keyed by token, validated by auth_epoch) and item image descriptors
+// (keyed by item/type/index, validated by catalog_epoch) separately so cache
+// memory scales as O(users + items) rather than O(users * items). Entries are
+// populated only when the reading snapshot observes zero concurrent uncommitted
+// writers (xmin == xmax) and identical pre/post epochs.
+type imageTokenInspectCache struct {
+	mu          sync.RWMutex
+	authEpoch   int64
+	sessions    map[imageSessionCacheKey]imageSessionCacheEntry
+	catEpoch    int64
+	descriptors map[imageDescriptorCacheKey]imageDescriptorCacheEntry
+}
+
+const (
+	maxImageSessionCacheEntries    = 4096
+	maxImageDescriptorCacheEntries = 16384
+)
+
+func (c *imageTokenInspectCache) lookupCandidates(
+	sessKey imageSessionCacheKey, descKey imageDescriptorCacheKey, now time.Time,
+) (imageSessionCacheEntry, imageDescriptorCacheEntry, int64, int64, bool) {
+	if c == nil {
+		return imageSessionCacheEntry{}, imageDescriptorCacheEntry{}, 0, 0, false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.sessions == nil || c.descriptors == nil {
+		return imageSessionCacheEntry{}, imageDescriptorCacheEntry{}, 0, 0, false
+	}
+	sess, ok := c.sessions[sessKey]
+	if !ok || !now.Before(sess.expiresAt) || !now.Before(sess.touchDueAt) {
+		return imageSessionCacheEntry{}, imageDescriptorCacheEntry{}, 0, 0, false
+	}
+	desc, ok := c.descriptors[descKey]
+	if !ok {
+		return imageSessionCacheEntry{}, imageDescriptorCacheEntry{}, 0, 0, false
+	}
+	return sess, desc, c.authEpoch, c.catEpoch, true
+}
+
+func (c *imageTokenInspectCache) storeSession(authEpoch int64, key imageSessionCacheKey, entry imageSessionCacheEntry) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if authEpoch < c.authEpoch {
+		return
+	}
+	if authEpoch > c.authEpoch || c.sessions == nil || len(c.sessions) >= maxImageSessionCacheEntries {
+		c.authEpoch = authEpoch
+		c.sessions = make(map[imageSessionCacheKey]imageSessionCacheEntry, 64)
+	}
+	c.sessions[key] = entry
+}
+
+func (c *imageTokenInspectCache) storeDescriptor(catEpoch int64, key imageDescriptorCacheKey, entry imageDescriptorCacheEntry) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if catEpoch < c.catEpoch {
+		return
+	}
+	if catEpoch > c.catEpoch || c.descriptors == nil || len(c.descriptors) >= maxImageDescriptorCacheEntries {
+		c.catEpoch = catEpoch
+		c.descriptors = make(map[imageDescriptorCacheKey]imageDescriptorCacheEntry, 64)
+	}
+	c.descriptors[key] = entry
+}
+
+const readAuthAndCatalogEpochSQL = `SELECT
+	(SELECT last_value FROM runtime_invalidation_epochs_auth_epoch_seq),
+	(SELECT last_value FROM runtime_invalidation_epochs_catalog_epoch_seq)`
+
 func buildInspectImageByTokenSQL(localPeer bool) string {
 	localAuthClause := ""
 	if !localPeer {
 		localAuthClause = "\n\tAND NOT a.local_auth"
 	}
-	return `SELECT
+	return `WITH pre_ep AS MATERIALIZED (
+	SELECT
+		(SELECT last_value FROM runtime_invalidation_epochs_auth_epoch_seq) AS pre_auth,
+		(SELECT last_value FROM runtime_invalidation_epochs_catalog_epoch_seq) AS pre_cat
+)
+SELECT
 	u.id, u.is_administrator, u.policy,
 	a.device_id,
+	a.expires_at,
+	a.last_seen_at,
 	(a.last_seen_at IS NULL OR a.last_seen_at <= clock_timestamp() - interval '15 seconds') AS touch_due,
 	clock_timestamp(),
 	i.id, i.library_id,
@@ -159,8 +268,13 @@ func buildInspectImageByTokenSQL(localPeer bool) string {
 	si.image_type, si.image_index, si.relative_path,
 	si.file_identity, si.source_hash, si.file_size, si.modified_at,
 	si.width, si.height, si.mime_type,
-	sr.id, sr.library_id, sr.path, sr.allowed_path, sr.relative_path
-FROM sessions a
+	sr.id, sr.library_id, sr.path, sr.allowed_path, sr.relative_path,
+	pre_ep.pre_auth, pre_ep.pre_cat,
+	(SELECT last_value FROM runtime_invalidation_epochs_auth_epoch_seq),
+	(SELECT last_value FROM runtime_invalidation_epochs_catalog_epoch_seq),
+	(pg_snapshot_xmin(pg_current_snapshot()) = pg_snapshot_xmax(pg_current_snapshot()))
+FROM pre_ep
+CROSS JOIN sessions a
 JOIN users u ON u.id = a.user_id AND NOT u.is_disabled
 LEFT JOIN items i ON i.id = $2
 LEFT JOIN item_provider_images pi
@@ -182,7 +296,8 @@ var (
 
 // InspectImageByToken collapses Emby session authentication, policy validation,
 // and indexed provider/sidecar image descriptor inspection into one flat
-// statement-cached read-only query. Any non-standard case (invalid/application
+// statement-cached read-only query, backed by a linearizable (auth_epoch,
+// catalog_epoch)-validated cache. Any non-standard case (invalid/application
 // credentials, session touch due, restricted policy, collection/entity/extra/
 // theme/managed/embedded/collage artwork) returns handled=false, err=nil so the
 // HTTP handler delegates cleanly to requireEmby + embyImage.
@@ -195,6 +310,24 @@ func (s *Store) InspectImageByToken(ctx context.Context, tokenDigest [32]byte, p
 		return Image{}, "", false, nil
 	}
 	localPeer := identity.IsLocalPeer(peerIP)
+	cacheStmt := usePoolCachedStatement(s.pool)
+	sessKey := imageSessionCacheKey{tokenDigest: tokenDigest, localPeer: localPeer}
+	descKey := imageDescriptorCacheKey{itemID: itemID, imageType: normalizedType, index: index}
+	if sess, desc, wantAuth, wantCat, ok := s.imageTokenCache.lookupCandidates(sessKey, descKey, time.Now()); ok {
+		var curAuth, curCat int64
+		var epochRow pgx.Row
+		if cacheStmt {
+			epochRow = s.pool.QueryRow(ctx, readAuthAndCatalogEpochSQL, pgx.QueryExecModeCacheStatement)
+		} else {
+			epochRow = s.pool.QueryRow(ctx, readAuthAndCatalogEpochSQL)
+		}
+		if err := epochRow.Scan(&curAuth, &curCat); err == nil && curAuth == wantAuth && curCat == wantCat {
+			if !sess.allFolders && !slices.Contains(sess.folders, desc.libraryID) {
+				return Image{}, sess.userID, true, ErrNotFound
+			}
+			return desc.image, sess.userID, true, nil
+		}
+	}
 	querySQL := inspectImageByTokenRemoteSQL
 	if localPeer {
 		querySQL = inspectImageByTokenLocalSQL
@@ -204,6 +337,8 @@ func (s *Store) InspectImageByToken(ctx context.Context, tokenDigest [32]byte, p
 		administrator     bool
 		policyRaw         []byte
 		deviceID          string
+		expiresAt         *time.Time
+		lastSeenAt        *time.Time
 		touchDue          bool
 		observedAt        time.Time
 		foundItemID       *string
@@ -231,20 +366,24 @@ func (s *Store) InspectImageByToken(ctx context.Context, tokenDigest [32]byte, p
 		srPath            *string
 		srAllowedPath     *string
 		srRelPath         *string
+		preAuth, preCat   int64
+		postAuth, postCat int64
+		snapshotClean     bool
 	)
 	var row pgx.Row
-	if usePoolCachedStatement(s.pool) {
+	if cacheStmt {
 		row = s.pool.QueryRow(ctx, querySQL, pgx.QueryExecModeCacheStatement, tokenDigest[:], itemID, normalizedType, index)
 	} else {
 		row = s.pool.QueryRow(ctx, querySQL, tokenDigest[:], itemID, normalizedType, index)
 	}
 	err = row.Scan(
 		&userID, &administrator, &policyRaw,
-		&deviceID, &touchDue, &observedAt,
+		&deviceID, &expiresAt, &lastSeenAt, &touchDue, &observedAt,
 		&foundItemID, &itemLibraryID, &nonOrdinary, &hasManaged,
 		&piType, &piIndex, &piMIME, &piWidth, &piHeight, &piSize, &piTag, &piFetchedAt,
 		&siType, &siIndex, &siRelPath, &siIdentity, &siTag, &siSize, &siModAt, &siWidth, &siHeight, &siMIME,
 		&srID, &srLibraryID, &srPath, &srAllowedPath, &srRelPath,
+		&preAuth, &preCat, &postAuth, &postCat, &snapshotClean,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Image{}, "", false, nil
@@ -284,12 +423,32 @@ func (s *Store) InspectImageByToken(ctx context.Context, tokenDigest [32]byte, p
 	if *itemLibraryID == collectionLibraryID || nonOrdinary || hasManaged {
 		return Image{}, "", false, nil
 	}
+	maybeCache := func(img Image) {
+		if !snapshotClean {
+			return
+		}
+		if preAuth == postAuth && len(runtimePolicy.AccessSchedules) == 0 && expiresAt != nil && lastSeenAt != nil {
+			s.imageTokenCache.storeSession(preAuth, sessKey, imageSessionCacheEntry{
+				userID:     userID,
+				allFolders: access.all,
+				folders:    slices.Clone(access.folders),
+				expiresAt:  expiresAt.Add(-time.Second),
+				touchDueAt: lastSeenAt.Add(14 * time.Second),
+			})
+		}
+		if preCat == postCat && itemLibraryID != nil {
+			s.imageTokenCache.storeDescriptor(preCat, descKey, imageDescriptorCacheEntry{
+				libraryID: *itemLibraryID,
+				image:     img,
+			})
+		}
+	}
 	if piType != nil {
 		if piSize == nil || *piSize <= 0 || *piSize > storedImageReadLimit || piTag == nil || *piTag == "" ||
 			piIndex == nil || piMIME == nil || piWidth == nil || piHeight == nil || piFetchedAt == nil {
 			return Image{}, userID, true, ErrUnavailable
 		}
-		return Image{
+		img := Image{
 			ImageType:  *piType,
 			ImageIndex: *piIndex,
 			MIMEType:   *piMIME,
@@ -298,7 +457,9 @@ func (s *Store) InspectImageByToken(ctx context.Context, tokenDigest [32]byte, p
 			Size:       *piSize,
 			Tag:        *piTag,
 			ModifiedAt: *piFetchedAt,
-		}, userID, true, nil
+		}
+		maybeCache(img)
+		return img, userID, true, nil
 	}
 	if siType != nil && srID != nil {
 		if siIndex == nil || siRelPath == nil || siIdentity == nil || siTag == nil || siSize == nil ||
@@ -330,6 +491,7 @@ func (s *Store) InspectImageByToken(ctx context.Context, tokenDigest [32]byte, p
 		if err := validateStoredImage(&stored); err != nil {
 			return Image{}, userID, true, err
 		}
+		maybeCache(stored.Image)
 		return stored.Image, userID, true, nil
 	}
 	return Image{}, "", false, nil
