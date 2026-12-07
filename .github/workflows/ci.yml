@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  archlint-and-go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Architectural lints and go vet
+        run: ./scripts/verify-arch.sh
+      - name: Build binaries
+        run: |
+          go build -mod=readonly ./cmd/goby
+          go build -mod=readonly ./cmd/goby-notification-receiver
+      - name: Unit and race tests (DB-free packages)
+        run: |
+          go test -mod=readonly -race \
+            ./internal/archlint \
+            ./internal/artwork \
+            ./internal/backupformat \
+            ./internal/bif \
+            ./internal/creditsskipper \
+            ./internal/introskipper \
+            ./internal/subtitle \
+            ./internal/timeshift
+
+  packaging-and-release-scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: OCI and Docker helper tests
+        run: |
+          python3 scripts/test-build-oci.py
+          python3 scripts/test-build-oci-application.py
+          python3 scripts/test-build-player-oci.py
+          python3 scripts/test-goby-docker.py
+      - name: Release CLI contract tests
+        run: node --test scripts/build-release-contributions.test.mjs

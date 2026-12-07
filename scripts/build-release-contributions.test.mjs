@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 // against test-owned files and an explicitly synthetic Go substitute. No real
 // Go compiler, product executable, Vite build, package builder, or service runs.
 const releaseSource = fileURLToPath(new URL('./build-release.mjs', import.meta.url));
+const verifyArchSource = fileURLToPath(new URL('./verify-arch.sh', import.meta.url));
 const binaryBytes = Buffer.from('SYNTHETIC BINARY: NOT A GOBY BUILD\n', 'ascii');
 const buildId = '11111111-2222-3333-4444-555555555555';
 const legacyFields = ['version', 'kind', 'target', 'binary', 'buildMetadata', 'moduleInputs', 'sourceInventory',
@@ -28,16 +29,24 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const args = process.argv.slice(2);
 const binary = process.env.CONTRIBUTIONS_TEST_BINARY;
-assert.equal(process.env.GOOS, 'linux');
-assert.equal(process.env.GOARCH, 'amd64');
 assert.equal(process.env.CGO_ENABLED, '0');
 assert.equal(process.env.GOTOOLCHAIN, 'local');
 assert.equal(process.env.GOPROXY, 'off');
-if (args[0] === 'build') {
+if (args[0] === 'test') {
+  assert.deepEqual(args, ['test', '-mod=readonly', '-v', './internal/archlint']);
+  fs.appendFileSync(process.env.CONTRIBUTIONS_TEST_CALLS, JSON.stringify(args) + '\n');
+} else if (args[0] === 'vet') {
+  assert.deepEqual(args, ['vet', '-mod=readonly', './cmd/...', './internal/...']);
+  fs.appendFileSync(process.env.CONTRIBUTIONS_TEST_CALLS, JSON.stringify(args) + '\n');
+} else if (args[0] === 'build') {
+  assert.equal(process.env.GOOS, 'linux');
+  assert.equal(process.env.GOARCH, 'amd64');
   assert.deepEqual(args, ['build', '-mod=readonly', '-trimpath', '-tags=goby_embed_admin', '-o', binary, './cmd/goby']);
   fs.appendFileSync(process.env.CONTRIBUTIONS_TEST_CALLS, JSON.stringify(args) + '\n');
   fs.writeFileSync(binary, 'SYNTHETIC BINARY: NOT A GOBY BUILD\n', { flag: 'wx', mode: 0o700 });
 } else if (args[0] === 'version') {
+  assert.equal(process.env.GOOS, 'linux');
+  assert.equal(process.env.GOARCH, 'amd64');
   assert.deepEqual(args, ['version', '-m', binary]);
   fs.appendFileSync(process.env.CONTRIBUTIONS_TEST_CALLS, JSON.stringify(args) + '\n');
   if (process.env.CONTRIBUTIONS_TEST_MUTATE_REPORT === '1') {
@@ -83,6 +92,7 @@ function fixture(t, { vendor = false, extension = 'js' } = {}) {
   const fakeBin = join(scope, 'fake-bin');
   const hookPath = join(scope, 'mutate-owned-copy.cjs');
   write(script, readFileSync(releaseSource));
+  write(join(repository, 'scripts', 'verify-arch.sh'), readFileSync(verifyArchSource), 0o700);
   write(join(repository, 'cmd', 'goby', 'main.go'), 'package main\nfunc main() {}\n');
   write(join(repository, 'internal', 'fixture', 'source.go'), 'package fixture\nconst Marker = "synthetic"\n');
   write(join(repository, 'web', 'admin', 'embedded.go'), 'package admin\n');
@@ -143,6 +153,8 @@ function assertSyntheticSuccess(f, result) {
   assert.equal(summary.outputDirectory, f.output);
   assert.equal(summary.nativeRuntimeExecuted, false);
   assert.deepEqual(f.calls(), [
+    ['test', '-mod=readonly', '-v', './internal/archlint'],
+    ['vet', '-mod=readonly', './cmd/...', './internal/...'],
     ['build', '-mod=readonly', '-trimpath', '-tags=goby_embed_admin', '-o', f.binary, './cmd/goby'],
     ['version', '-m', f.binary],
   ]);
@@ -225,7 +237,7 @@ test('a report modified by the fake version command cannot produce final success
   const original = readFileSync(f.reportPath);
   const result = f.run({ mutateReport: true });
   assertRejected(result, /Frontend contribution report changed during the build/);
-  assert.deepEqual(f.calls().map((args) => args[0]), ['build', 'version']);
+  assert.deepEqual(f.calls().map((args) => args[0]), ['test', 'vet', 'build', 'version']);
   assert.deepEqual(readFileSync(f.reportPath), Buffer.concat([original, Buffer.from(' ')]));
   // A failed CLI may retain intermediate outputs for inspection. Their mere
   // existence is not the successful command receipt required by this binding.
@@ -238,7 +250,7 @@ test('a retained copy modified after manifest publication fails the final sideca
   const original = readFileSync(f.reportPath);
   const result = f.run({ mutateCopy: true });
   assertRejected(result, /Retained frontend contribution sidecar changed during the build/);
-  assert.deepEqual(f.calls().map((args) => args[0]), ['build', 'version']);
+  assert.deepEqual(f.calls().map((args) => args[0]), ['test', 'vet', 'build', 'version']);
   assert.deepEqual(readFileSync(f.reportPath), original);
   assert.deepEqual(readFileSync(join(f.output, 'frontend-contributions.json')), Buffer.concat([original, Buffer.from(' ')]));
   const manifest = f.manifest();

@@ -427,6 +427,14 @@ function main() {
     'Go module inputs changed during the build; this output is not complete.');
     assertContributions();
   }
+  // Run executable architectural lints and go vet before compiling the release
+  // binary. Send diagnostic output to stderr so stdout stays machine-readable JSON.
+  const archCheckEnvironment = { ...environment };
+  delete archCheckEnvironment.GOOS;
+  delete archCheckEnvironment.GOARCH;
+  execFileSync('/bin/bash', [join(repository, 'scripts', 'verify-arch.sh')], {
+    cwd: repository, env: archCheckEnvironment, stdio: ['ignore', process.stderr, 'inherit'],
+  });
   // A failed build leaves its fresh output directory for inspection. Existing
   // bundles, build caches, installation files and earlier artifacts are kept.
   execFileSync('go', ['build', '-mod=readonly', '-trimpath', '-tags=goby_embed_admin', '-o', binary, './cmd/goby'], {

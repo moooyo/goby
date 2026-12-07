@@ -417,6 +417,7 @@ func TestNoSecretsInAdminBrowserStorage(t *testing.T) {
 func TestReleaseArtifactReferencesExist(t *testing.T) {
 	root := repoRoot(t)
 	required := []string{
+		".github/workflows/ci.yml",
 		"THIRD_PARTY_NOTICES.md",
 		"README.md",
 		"deploy/linux/INSTALL.md",
@@ -425,6 +426,8 @@ func TestReleaseArtifactReferencesExist(t *testing.T) {
 		"deploy/oci/README.amd.md",
 		"deploy/oci/README.player.md",
 		"deploy/oci/README.providers.md",
+		"docs/development/third-party-notices-inventory.json",
+		"scripts/verify-arch.sh",
 		"scripts/test-env/toolchain-patches/decoder-queue-wakeup/README.md",
 		"scripts/test-env/toolchain-patches/progress-copyts-nopts/README.md",
 		"tools/intro-fingerprint/README.md",
