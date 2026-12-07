@@ -138,10 +138,7 @@ func (fixture hlsSubtitleExtractionHTTPFixture) calls(t *testing.T) int {
 }
 
 func (fixture hlsSubtitleExtractionHTTPFixture) retained() int {
-	cache := fixture.h.f.app.subtitleExtractions
-	cache.mu.Lock()
-	defer cache.mu.Unlock()
-	return cache.bytes
+	return fixture.h.f.app.subtitleExtractions.RetainedBytes()
 }
 
 func (fixture hlsSubtitleExtractionHTTPFixture) running(t *testing.T) <-chan struct{} {
@@ -150,19 +147,23 @@ func (fixture hlsSubtitleExtractionHTTPFixture) running(t *testing.T) <-chan str
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if fixture.calls(t) != 0 {
-			cache.mu.Lock()
-			for _, entry := range cache.entries {
-				if entry.running && entry.key.item == fixture.h.item.ID {
-					cache.mu.Unlock()
-					return entry.ready
-				}
+			if ready := cache.RunningReady(fixture.h.item.ID); ready != nil {
+				return ready
 			}
-			cache.mu.Unlock()
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("the controlled extraction did not start")
 	return nil
+}
+
+func waitSubtitleCache(t *testing.T, ready <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-ready:
+	case <-time.After(5 * time.Second):
+		t.Fatal("subtitle work did not reach its expected state")
+	}
 }
 
 func (fixture hlsSubtitleExtractionHTTPFixture) standalone(index int) string {

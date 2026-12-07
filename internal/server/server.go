@@ -25,6 +25,7 @@ import (
 	"github.com/moooyo/goby/internal/notifications"
 	"github.com/moooyo/goby/internal/providerconfig"
 	"github.com/moooyo/goby/internal/settings"
+	"github.com/moooyo/goby/internal/subtitlecache"
 	"github.com/moooyo/goby/internal/systemstatus"
 	"github.com/moooyo/goby/internal/tasks"
 	"github.com/moooyo/goby/internal/transcode"
@@ -45,7 +46,7 @@ type Server struct {
 	streamSlots               chan struct{}
 	originals                 *originalStreamRuntime
 	subtitleSlots             chan struct{}
-	subtitleExtractions       *subtitleExtractionCache
+	subtitleExtractions       *subtitlecache.ExtractionCache
 	subtitlePreextractor      *subtitlePreextractor
 	eventHub                  *events.Hub
 	sockets                   *socketRuntime
@@ -236,18 +237,18 @@ func New(ctx context.Context, cfg config.Config, db *pgxpool.Pool, users *identi
 		defer cancel()
 		_ = app.Close(closeCtx)
 	}
-	var subtitleDisk *subtitleDiskCache
+	var subtitleDisk *subtitlecache.DiskCache
 	if cfg.SubtitleCache.Directory != "" {
-		subtitleDisk, err = openSubtitleDiskCache(cfg.SubtitleCache.Directory, cfg.SubtitleCache.ResolvedMaxBytes(), subtitleDiskCacheMaxEntries)
+		subtitleDisk, err = subtitlecache.OpenDiskCache(cfg.SubtitleCache.Directory, cfg.SubtitleCache.ResolvedMaxBytes(), subtitlecache.DiskCacheMaxEntries)
 		if err != nil {
 			closeStartupFailure()
 			return nil, err
 		}
 	}
-	app.subtitleExtractions = newSubtitleExtractionCacheWithDisk(app.observeSubtitlePreparation, subtitleDisk)
+	app.subtitleExtractions = subtitlecache.NewExtractionCache(app.observeSubtitlePreparation, subtitleDisk)
 	if cfg.SubtitleCache.Directory != "" && cfg.SubtitleCache.Preextract && subtitleDisk != nil {
 		app.subtitlePreextractor = newSubtitlePreextractor(app)
-		app.subtitleExtractions.setOnForegroundQueue(app.notifySubtitlePreextractorForeground)
+		app.subtitleExtractions.SetOnForegroundQueue(app.notifySubtitlePreextractorForeground)
 	}
 	app.notifier = newUserDataNotifier(catalog, hub)
 	app.catalogNotifier = newLibraryNotifier(catalog, hub)
@@ -400,7 +401,7 @@ func (s *Server) initializeTasks(ctx context.Context) error {
 
 func (s *Server) Close(ctx context.Context) error {
 	s.subtitlePreextractor.beginClose()
-	s.subtitleExtractions.beginClose()
+	s.subtitleExtractions.BeginClose()
 	if s.updates != nil {
 		s.updates.Close()
 	}
@@ -463,7 +464,7 @@ func (s *Server) Close(ctx context.Context) error {
 			taskErr := s.taskManager.Close(context.Background())
 			analysisErr := s.mediaAnalysis.Close(context.Background())
 			preextractErr := s.subtitlePreextractor.close(context.Background())
-			subtitleErr := s.subtitleExtractions.close(context.Background())
+			subtitleErr := s.subtitleExtractions.Close(context.Background())
 			var libraryErr error
 			if s.library != nil {
 				libraryErr = s.library.Close(context.Background())

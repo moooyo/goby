@@ -1,4 +1,4 @@
-package server
+package hlsruntime
 
 import (
 	"context"
@@ -12,25 +12,27 @@ import (
 )
 
 const (
-	hlsKeyframeCacheMaxEntries = 256
-	hlsKeyframeCacheMaxBytes   = 16 << 20
-	hlsKeyframeCacheTTL        = 30 * time.Minute
+	keyframeCacheMaxEntries = 256
+	keyframeCacheMaxBytes   = 16 << 20
+	keyframeCacheTTL        = 30 * time.Minute
 )
 
-type hlsKeyframeCacheKey struct {
-	itemID           string
-	sourceID         string
-	sourceStamp      string
-	videoStreamIndex int
-	durationTicks    int64
-	toolPath         string
-	toolSize         int64
-	toolModUnixNano  int64
-	toolChangeTimeNs int64
+// KeyframeCacheKey identifies a probed video keyframe index for one media
+// source stamp and witnessed ffprobe binary.
+type KeyframeCacheKey struct {
+	ItemID           string
+	SourceID         string
+	SourceStamp      string
+	VideoStreamIndex int
+	DurationTicks    int64
+	ToolPath         string
+	ToolSize         int64
+	ToolModUnixNano  int64
+	ToolChangeTimeNs int64
 }
 
-type hlsKeyframeCacheEntry struct {
-	key      hlsKeyframeCacheKey
+type keyframeCacheEntry struct {
+	key      KeyframeCacheKey
 	ready    chan struct{}
 	finished bool
 	retired  bool
@@ -43,42 +45,49 @@ type hlsKeyframeCacheEntry struct {
 	cancel   context.CancelFunc
 }
 
-type hlsKeyframeCache struct {
+// KeyframeCache deduplicates and caches probed video keyframe timestamps across
+// concurrent and repeat HLS timeline builds.
+type KeyframeCache struct {
 	mu      sync.Mutex
-	entries map[hlsKeyframeCacheKey]*hlsKeyframeCacheEntry
+	entries map[KeyframeCacheKey]*keyframeCacheEntry
 	bytes   int
 }
 
-func newHLSKeyframeCache() *hlsKeyframeCache {
-	return &hlsKeyframeCache{entries: make(map[hlsKeyframeCacheKey]*hlsKeyframeCacheEntry)}
+// NewKeyframeCache creates an empty bounded KeyframeCache.
+func NewKeyframeCache() *KeyframeCache {
+	return &KeyframeCache{entries: make(map[KeyframeCacheKey]*keyframeCacheEntry)}
 }
 
-func hlsKeyframeCacheKeyFor(session *hlsSession, ffprobe string) (hlsKeyframeCacheKey, bool) {
-	if session == nil || session.key.stamp == "" || ffprobe == "" {
-		return hlsKeyframeCacheKey{}, false
+// KeyframeCacheKeyFor constructs a cache key if sourceStamp and ffprobe can be
+// resolved to a regular executable.
+func KeyframeCacheKeyFor(itemID, sourceID, sourceStamp string, videoStreamIndex int, durationTicks int64, ffprobe string) (KeyframeCacheKey, bool) {
+	if sourceStamp == "" || ffprobe == "" {
+		return KeyframeCacheKey{}, false
 	}
 	resolved, err := exec.LookPath(ffprobe)
 	if err != nil || !filepath.IsAbs(resolved) {
-		return hlsKeyframeCacheKey{}, false
+		return KeyframeCacheKey{}, false
 	}
 	info, err := os.Stat(resolved)
 	if err != nil || !info.Mode().IsRegular() {
-		return hlsKeyframeCacheKey{}, false
+		return KeyframeCacheKey{}, false
 	}
-	return hlsKeyframeCacheKey{
-		itemID:           session.key.scope.ItemID,
-		sourceID:         session.key.scope.SourceID,
-		sourceStamp:      session.key.stamp,
-		videoStreamIndex: session.key.plan.VideoStreamIndex,
-		durationTicks:    session.key.plan.DurationTicks,
-		toolPath:         resolved,
-		toolSize:         info.Size(),
-		toolModUnixNano:  info.ModTime().UnixNano(),
-		toolChangeTimeNs: media.FileChangeTime(info),
+	return KeyframeCacheKey{
+		ItemID:           itemID,
+		SourceID:         sourceID,
+		SourceStamp:      sourceStamp,
+		VideoStreamIndex: videoStreamIndex,
+		DurationTicks:    durationTicks,
+		ToolPath:         resolved,
+		ToolSize:         info.Size(),
+		ToolModUnixNano:  info.ModTime().UnixNano(),
+		ToolChangeTimeNs: media.FileChangeTime(info),
 	}, true
 }
 
-func (c *hlsKeyframeCache) getOrProbe(ctx, runtimeCtx context.Context, key hlsKeyframeCacheKey, probe func(context.Context) ([]int64, error)) ([]int64, error) {
+// GetOrProbe returns cached keyframe ticks for key, joins an active probe, or
+// runs probe once under runtimeCtx.
+func (c *KeyframeCache) GetOrProbe(ctx, runtimeCtx context.Context, key KeyframeCacheKey, probe func(context.Context) ([]int64, error)) ([]int64, error) {
 	for {
 		now := time.Now()
 		c.mu.Lock()
@@ -105,12 +114,12 @@ func (c *hlsKeyframeCache) getOrProbe(ctx, runtimeCtx context.Context, key hlsKe
 			c.removeLocked(entry)
 		}
 		c.pruneExpiredLocked(now)
-		for len(c.entries) >= hlsKeyframeCacheMaxEntries {
+		for len(c.entries) >= keyframeCacheMaxEntries {
 			if !c.evictOldestFinishedLocked() {
 				break
 			}
 		}
-		if len(c.entries) >= hlsKeyframeCacheMaxEntries {
+		if len(c.entries) >= keyframeCacheMaxEntries {
 			c.mu.Unlock()
 			return probe(ctx)
 		}
@@ -119,7 +128,7 @@ func (c *hlsKeyframeCache) getOrProbe(ctx, runtimeCtx context.Context, key hlsKe
 			baseCtx = context.Background()
 		}
 		workCtx, cancel := context.WithTimeout(baseCtx, 2*time.Minute)
-		entry := &hlsKeyframeCacheEntry{
+		entry := &keyframeCacheEntry{
 			key:     key,
 			ready:   make(chan struct{}),
 			used:    now,
@@ -139,7 +148,7 @@ func (c *hlsKeyframeCache) getOrProbe(ctx, runtimeCtx context.Context, key hlsKe
 	}
 }
 
-func (c *hlsKeyframeCache) waitForEntry(ctx context.Context, entry *hlsKeyframeCacheEntry) ([]int64, error) {
+func (c *KeyframeCache) waitForEntry(ctx context.Context, entry *keyframeCacheEntry) ([]int64, error) {
 	select {
 	case <-entry.ready:
 		c.mu.Lock()
@@ -165,7 +174,7 @@ func (c *hlsKeyframeCache) waitForEntry(ctx context.Context, entry *hlsKeyframeC
 	}
 }
 
-func (c *hlsKeyframeCache) finishEntry(entry *hlsKeyframeCacheEntry, keys []int64, err error) {
+func (c *KeyframeCache) finishEntry(entry *keyframeCacheEntry, keys []int64, err error) {
 	now := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -180,7 +189,7 @@ func (c *hlsKeyframeCache) finishEntry(entry *hlsKeyframeCacheEntry, keys []int6
 		return
 	}
 	charge := len(keys)*8 + 128
-	if charge > hlsKeyframeCacheMaxBytes {
+	if charge > keyframeCacheMaxBytes {
 		entry.finished = true
 		entry.keys = append([]int64(nil), keys...)
 		if c.entries[entry.key] == entry {
@@ -190,17 +199,17 @@ func (c *hlsKeyframeCache) finishEntry(entry *hlsKeyframeCacheEntry, keys []int6
 		return
 	}
 	c.pruneExpiredLocked(now)
-	for c.bytes+charge > hlsKeyframeCacheMaxBytes {
+	for c.bytes+charge > keyframeCacheMaxBytes {
 		if !c.evictOldestFinishedExceptLocked(entry) {
 			break
 		}
 	}
 	entry.keys = append([]int64(nil), keys...)
 	entry.finished = true
-	if c.bytes+charge <= hlsKeyframeCacheMaxBytes && c.entries[entry.key] == entry {
+	if c.bytes+charge <= keyframeCacheMaxBytes && c.entries[entry.key] == entry {
 		entry.bytes = charge
 		entry.used = now
-		entry.expires = now.Add(hlsKeyframeCacheTTL)
+		entry.expires = now.Add(keyframeCacheTTL)
 		c.bytes += charge
 	} else if c.entries[entry.key] == entry {
 		delete(c.entries, entry.key)
@@ -208,14 +217,16 @@ func (c *hlsKeyframeCache) finishEntry(entry *hlsKeyframeCacheEntry, keys []int6
 	close(entry.ready)
 }
 
-func (c *hlsKeyframeCache) retireSource(itemID, sourceID string) {
+// RetireSource invalidates cached keyframe entries and cancels in-flight probes
+// matching itemID (and sourceID when non-empty).
+func (c *KeyframeCache) RetireSource(itemID, sourceID string) {
 	if c == nil || itemID == "" {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, entry := range c.entries {
-		if entry.key.itemID != itemID || (sourceID != "" && entry.key.sourceID != sourceID) {
+		if entry.key.ItemID != itemID || (sourceID != "" && entry.key.SourceID != sourceID) {
 			continue
 		}
 		entry.retired = true
@@ -227,7 +238,7 @@ func (c *hlsKeyframeCache) retireSource(itemID, sourceID string) {
 	}
 }
 
-func (c *hlsKeyframeCache) removeLocked(entry *hlsKeyframeCacheEntry) {
+func (c *KeyframeCache) removeLocked(entry *keyframeCacheEntry) {
 	if cur, ok := c.entries[entry.key]; ok && cur == entry {
 		delete(c.entries, entry.key)
 		c.bytes -= entry.bytes
@@ -235,7 +246,7 @@ func (c *hlsKeyframeCache) removeLocked(entry *hlsKeyframeCacheEntry) {
 	}
 }
 
-func (c *hlsKeyframeCache) pruneExpiredLocked(now time.Time) {
+func (c *KeyframeCache) pruneExpiredLocked(now time.Time) {
 	for _, entry := range c.entries {
 		if entry.finished && !now.Before(entry.expires) {
 			c.removeLocked(entry)
@@ -243,12 +254,12 @@ func (c *hlsKeyframeCache) pruneExpiredLocked(now time.Time) {
 	}
 }
 
-func (c *hlsKeyframeCache) evictOldestFinishedLocked() bool {
+func (c *KeyframeCache) evictOldestFinishedLocked() bool {
 	return c.evictOldestFinishedExceptLocked(nil)
 }
 
-func (c *hlsKeyframeCache) evictOldestFinishedExceptLocked(except *hlsKeyframeCacheEntry) bool {
-	var victim *hlsKeyframeCacheEntry
+func (c *KeyframeCache) evictOldestFinishedExceptLocked(except *keyframeCacheEntry) bool {
+	var victim *keyframeCacheEntry
 	for _, entry := range c.entries {
 		if !entry.finished || entry == except {
 			continue

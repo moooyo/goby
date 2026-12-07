@@ -1,4 +1,4 @@
-package server
+package hlsruntime
 
 import (
 	"context"
@@ -21,24 +21,25 @@ import (
 )
 
 const (
-	hlsGeneratedWindowSharedSchemaVersion uint8 = 1
-	hlsGeneratedWindowSharedMaxEntries          = 128
-	hlsGeneratedWindowSharedMaxBytesCap         = int64(512 << 20)
-	hlsGeneratedWindowSharedMinBytes            = int64(8 << 20)
-	hlsGeneratedWindowSharedTTL                 = 30 * time.Minute
+	generatedWindowSharedSchemaVersion uint8 = 1
+	generatedWindowSharedMaxEntries          = 128
+	generatedWindowSharedMaxBytesCap         = int64(512 << 20)
+	generatedWindowSharedMinBytes            = int64(8 << 20)
+	generatedWindowSharedTTL                 = 30 * time.Minute
 )
 
-// hlsArtifactReader abstracts a pinned read-only HLS artifact handle,
-// implemented by both per-scope *transcode.ReadHandle and cross-user
-// *hlsSharedArtifactHandle.
-type hlsArtifactReader interface {
+// ArtifactReader abstracts a pinned read-only HLS artifact handle, implemented
+// by both per-scope *transcode.ReadHandle and cross-user *SharedArtifactHandle.
+type ArtifactReader interface {
 	io.ReadSeeker
 	io.Closer
 	Stat() (os.FileInfo, error)
 	EncodingID() string
 }
 
-type hlsSharedArtifactHandle struct {
+// SharedArtifactHandle is a reference-counted read-only handle to a shared
+// generated-window artifact file.
+type SharedArtifactHandle struct {
 	*os.File
 	id      string
 	once    sync.Once
@@ -46,9 +47,11 @@ type hlsSharedArtifactHandle struct {
 	err     error
 }
 
-func (h *hlsSharedArtifactHandle) EncodingID() string { return h.id }
+// EncodingID returns the shared producer identifier associated with this artifact.
+func (h *SharedArtifactHandle) EncodingID() string { return h.id }
 
-func (h *hlsSharedArtifactHandle) Close() error {
+// Close closes the underlying file descriptor and releases the shared entry pin.
+func (h *SharedArtifactHandle) Close() error {
 	h.once.Do(func() {
 		h.err = h.File.Close()
 		if h.release != nil {
@@ -58,10 +61,16 @@ func (h *hlsSharedArtifactHandle) Close() error {
 	return h.err
 }
 
-// hlsGeneratedWindowSharedKey identifies an immutable, user-agnostic generated
+// IsGeneratedWindowSlotPlan reports whether plan targets a single generated HLS
+// window slot with input-evidence or V3 native clock semantics.
+func IsGeneratedWindowSlotPlan(plan transcode.Plan) bool {
+	return plan.HLS.Window.RequireInputEvidence || plan.HLS.Window.NativeClockVersion == transcode.GeneratedWindowNativeClockV3
+}
+
+// GeneratedWindowSharedKey identifies an immutable, user-agnostic generated
 // HLS window slot. No credential, user, session, device, or playback token
 // belongs in this key.
-type hlsGeneratedWindowSharedKey struct {
+type GeneratedWindowSharedKey struct {
 	schemaVersion    uint8
 	itemID           string
 	sourceID         string
@@ -74,6 +83,11 @@ type hlsGeneratedWindowSharedKey struct {
 	toolChangeTimeNs int64
 }
 
+// Valid reports whether key was constructed by GeneratedWindowSharedLookupKeyFor.
+func (key GeneratedWindowSharedKey) Valid() bool {
+	return key.schemaVersion != 0
+}
+
 func canonicalSharedWindowPlan(plan transcode.Plan) transcode.Plan {
 	// Sidecar WebVTT manifests/segments do not alter video/audio media bytes.
 	plan.HLS.Subtitles = transcode.HLSSubtitlePlan{}
@@ -83,22 +97,22 @@ func canonicalSharedWindowPlan(plan transcode.Plan) transcode.Plan {
 	return plan
 }
 
-// hlsGeneratedWindowSharedLookupKeyFor builds the comparable in-memory key for
+// GeneratedWindowSharedLookupKeyFor builds the comparable in-memory key for
 // cross-user V3 window reuse without marshaling or hashing the plan.
-func hlsGeneratedWindowSharedLookupKeyFor(itemID, sourceID, sourceStamp, sourceIdentity string, plan transcode.Plan, ffmpeg string) (hlsGeneratedWindowSharedKey, bool) {
+func GeneratedWindowSharedLookupKeyFor(itemID, sourceID, sourceStamp, sourceIdentity string, plan transcode.Plan, ffmpeg string) (GeneratedWindowSharedKey, bool) {
 	if itemID == "" || sourceID == "" || sourceStamp == "" || sourceIdentity == "" {
-		return hlsGeneratedWindowSharedKey{}, false
+		return GeneratedWindowSharedKey{}, false
 	}
-	if !isGeneratedWindowSlotPlan(plan) {
-		return hlsGeneratedWindowSharedKey{}, false
+	if !IsGeneratedWindowSlotPlan(plan) {
+		return GeneratedWindowSharedKey{}, false
 	}
 	if plan.Subtitle != (transcode.SubtitlePlan{}) {
 		if plan.Subtitle.Mode != "burn" || plan.Subtitle.Codec == "" || plan.Subtitle.StreamIndex < 0 {
-			return hlsGeneratedWindowSharedKey{}, false
+			return GeneratedWindowSharedKey{}, false
 		}
 	}
-	key := hlsGeneratedWindowSharedKey{
-		schemaVersion:  hlsGeneratedWindowSharedSchemaVersion,
+	key := GeneratedWindowSharedKey{
+		schemaVersion:  generatedWindowSharedSchemaVersion,
 		itemID:         itemID,
 		sourceID:       sourceID,
 		sourceStamp:    sourceStamp,
@@ -118,7 +132,8 @@ func hlsGeneratedWindowSharedLookupKeyFor(itemID, sourceID, sourceStamp, sourceI
 	return key, true
 }
 
-func (key hlsGeneratedWindowSharedKey) hexDigest() (string, bool) {
+// HexDigest returns the stable SHA-256 hex digest for key.
+func (key GeneratedWindowSharedKey) HexDigest() (string, bool) {
 	encodedPlan, err := json.Marshal(key.plan)
 	if err != nil {
 		return "", false
@@ -131,17 +146,35 @@ func (key hlsGeneratedWindowSharedKey) hexDigest() (string, bool) {
 	return hex.EncodeToString(sum.Sum(nil)), true
 }
 
-type hlsGeneratedWindowSharedInflight struct {
+// GeneratedWindowSharedInflight represents an in-flight shared window producer.
+type GeneratedWindowSharedInflight struct {
 	done chan struct{}
 }
 
-type hlsGeneratedWindowSharedEntry struct {
-	key        hlsGeneratedWindowSharedKey
+// Done returns a channel that is closed when the in-flight producer settles.
+func (f *GeneratedWindowSharedInflight) Done() <-chan struct{} {
+	return f.done
+}
+
+// SharedPublishMeta supplies the immutable shared-cache metadata assigned when
+// publishing an entry so callers can attach their own typed payload.
+type SharedPublishMeta struct {
+	ProducerID string
+	KeyHex     string
+	Generation uint64
+	Identities map[string]string
+}
+
+// GeneratedWindowSharedEntry represents one published immutable window slot in
+// GeneratedWindowSharedCache.
+type GeneratedWindowSharedEntry[T any] struct {
+	key        GeneratedWindowSharedKey
 	keyHex     string
+	producerID string
 	generation uint64
 	dir        string
 	totalBytes int64
-	binding    hlsGeneratedWindowBinding
+	payload    T
 	refs       int
 	evicted    bool
 	removed    bool
@@ -149,12 +182,24 @@ type hlsGeneratedWindowSharedEntry struct {
 	expiresAt  time.Time
 }
 
-// hlsGeneratedWindowSharedCache stores immutable, content-addressed generated
+// KeyHex returns the SHA-256 hex key assigned to this shared entry.
+func (e *GeneratedWindowSharedEntry[T]) KeyHex() string { return e.keyHex }
+
+// Generation returns the monotonically increasing publication generation.
+func (e *GeneratedWindowSharedEntry[T]) Generation() uint64 { return e.generation }
+
+// ProducerID returns the shared producer identifier ("shared-<prefix>").
+func (e *GeneratedWindowSharedEntry[T]) ProducerID() string { return e.producerID }
+
+// Payload returns the caller-defined immutable binding value stored with this entry.
+func (e *GeneratedWindowSharedEntry[T]) Payload() T { return e.payload }
+
+// GeneratedWindowSharedCache stores immutable, content-addressed generated
 // HLS window artifacts outside transcode.Manager's per-scope cache root so
 // independently authorized users can reuse completed window slots with zero
 // duplicate FFmpeg work. Every read still requires live per-user authorization
-// and source-identity validation at the HTTP/runtime layer.
-type hlsGeneratedWindowSharedCache struct {
+// and source-identity validation at the runtime layer.
+type GeneratedWindowSharedCache[T any] struct {
 	mu                 sync.Mutex
 	cacheDir           string
 	root               string
@@ -165,9 +210,9 @@ type hlsGeneratedWindowSharedCache struct {
 	now                func() time.Time
 	closed             bool
 	nextGen            uint64
-	entries            map[hlsGeneratedWindowSharedKey]*hlsGeneratedWindowSharedEntry
-	byHex              map[string]*hlsGeneratedWindowSharedEntry
-	inflight           map[hlsGeneratedWindowSharedKey]*hlsGeneratedWindowSharedInflight
+	entries            map[GeneratedWindowSharedKey]*GeneratedWindowSharedEntry[T]
+	byHex              map[string]*GeneratedWindowSharedEntry[T]
+	inflight           map[GeneratedWindowSharedKey]*GeneratedWindowSharedInflight
 	totalBytes         int64
 	stagedBytes        int64
 	pinnedEvictedBytes int64
@@ -175,13 +220,15 @@ type hlsGeneratedWindowSharedCache struct {
 	readersDrained     chan struct{}
 }
 
-func newHLSGeneratedWindowSharedCache(cacheDir string, maxCacheBytes int64, minFreeBytes ...int64) *hlsGeneratedWindowSharedCache {
+// NewGeneratedWindowSharedCache creates a bounded ephemeral shared window cache
+// alongside cacheDir and cleans up any leftover directory from an unclean exit.
+func NewGeneratedWindowSharedCache[T any](cacheDir string, maxCacheBytes int64, minFreeBytes ...int64) *GeneratedWindowSharedCache[T] {
 	maxBytes := maxCacheBytes / 2
-	if maxBytes > hlsGeneratedWindowSharedMaxBytesCap {
-		maxBytes = hlsGeneratedWindowSharedMaxBytesCap
+	if maxBytes > generatedWindowSharedMaxBytesCap {
+		maxBytes = generatedWindowSharedMaxBytesCap
 	}
 	if maxBytes <= 0 {
-		maxBytes = hlsGeneratedWindowSharedMinBytes
+		maxBytes = generatedWindowSharedMinBytes
 	}
 	var minFree int64
 	if len(minFreeBytes) > 0 && minFreeBytes[0] > 0 {
@@ -193,34 +240,36 @@ func newHLSGeneratedWindowSharedCache(cacheDir string, maxCacheBytes int64, minF
 		cleanSibling := filepath.Clean(cacheDir) + ".shared-windows"
 		_ = os.RemoveAll(cleanSibling)
 	}
-	return &hlsGeneratedWindowSharedCache{
+	return &GeneratedWindowSharedCache[T]{
 		cacheDir:     cacheDir,
-		maxEntries:   hlsGeneratedWindowSharedMaxEntries,
+		maxEntries:   generatedWindowSharedMaxEntries,
 		maxBytes:     maxBytes,
 		minFreeBytes: minFree,
-		ttl:          hlsGeneratedWindowSharedTTL,
+		ttl:          generatedWindowSharedTTL,
 		now:          time.Now,
-		entries:      make(map[hlsGeneratedWindowSharedKey]*hlsGeneratedWindowSharedEntry),
-		byHex:        make(map[string]*hlsGeneratedWindowSharedEntry),
-		inflight:     make(map[hlsGeneratedWindowSharedKey]*hlsGeneratedWindowSharedInflight),
+		entries:      make(map[GeneratedWindowSharedKey]*GeneratedWindowSharedEntry[T]),
+		byHex:        make(map[string]*GeneratedWindowSharedEntry[T]),
+		inflight:     make(map[GeneratedWindowSharedKey]*GeneratedWindowSharedInflight),
 	}
 }
 
-func (c *hlsGeneratedWindowSharedCache) currentTime() time.Time {
+func (c *GeneratedWindowSharedCache[T]) currentTime() time.Time {
 	if c.now != nil {
 		return c.now()
 	}
 	return time.Now()
 }
 
-func (c *hlsGeneratedWindowSharedCache) entryTTL() time.Duration {
+func (c *GeneratedWindowSharedCache[T]) entryTTL() time.Duration {
 	if c.ttl > 0 {
 		return c.ttl
 	}
-	return hlsGeneratedWindowSharedTTL
+	return generatedWindowSharedTTL
 }
 
-func (c *hlsGeneratedWindowSharedCache) cachedBytes() int64 {
+// CachedBytes returns the total disk bytes currently occupied by active and
+// reader-pinned evicted entries.
+func (c *GeneratedWindowSharedCache[T]) CachedBytes() int64 {
 	if c == nil {
 		return 0
 	}
@@ -229,7 +278,8 @@ func (c *hlsGeneratedWindowSharedCache) cachedBytes() int64 {
 	return c.totalBytes + c.pinnedEvictedBytes
 }
 
-func (c *hlsGeneratedWindowSharedCache) pruneExpired() {
+// PruneExpired evicts expired entries and removes unpinned directories.
+func (c *GeneratedWindowSharedCache[T]) PruneExpired() {
 	if c == nil {
 		return
 	}
@@ -243,7 +293,7 @@ func (c *hlsGeneratedWindowSharedCache) pruneExpired() {
 	removeSharedDirs(dirs)
 }
 
-func (c *hlsGeneratedWindowSharedCache) ensureRootLocked() (string, error) {
+func (c *GeneratedWindowSharedCache[T]) ensureRootLocked() (string, error) {
 	if c.closed {
 		return "", transcode.ErrManagerClosed
 	}
@@ -268,7 +318,9 @@ func (c *hlsGeneratedWindowSharedCache) ensureRootLocked() (string, error) {
 	c.root = dir
 	return dir, nil
 }
-func (c *hlsGeneratedWindowSharedCache) has(key hlsGeneratedWindowSharedKey) bool {
+
+// Has reports whether a live unexpired entry exists for key.
+func (c *GeneratedWindowSharedCache[T]) Has(key GeneratedWindowSharedKey) bool {
 	if c == nil {
 		return false
 	}
@@ -281,7 +333,8 @@ func (c *hlsGeneratedWindowSharedCache) has(key hlsGeneratedWindowSharedKey) boo
 	return ok && !entry.evicted && c.currentTime().Before(entry.expiresAt)
 }
 
-func (c *hlsGeneratedWindowSharedCache) lookup(key hlsGeneratedWindowSharedKey) *hlsGeneratedWindowSharedEntry {
+// Lookup returns a live unexpired entry for key and updates its LRU timestamp.
+func (c *GeneratedWindowSharedCache[T]) Lookup(key GeneratedWindowSharedKey) *GeneratedWindowSharedEntry[T] {
 	if c == nil {
 		return nil
 	}
@@ -299,9 +352,9 @@ func (c *hlsGeneratedWindowSharedCache) lookup(key hlsGeneratedWindowSharedKey) 
 	return entry
 }
 
-// waitSharedInflight waits for an active in-flight producer to finish, bounded
+// WaitSharedInflight waits for an active in-flight producer to finish, bounded
 // by both the request context and the caller's session context.
-func waitSharedInflight(ctx, sessionCtx context.Context, done <-chan struct{}) error {
+func WaitSharedInflight(ctx, sessionCtx context.Context, done <-chan struct{}) error {
 	if sessionCtx != nil {
 		select {
 		case <-done:
@@ -320,11 +373,11 @@ func waitSharedInflight(ctx, sessionCtx context.Context, done <-chan struct{}) e
 	}
 }
 
-// lookupOrWait returns an already-published shared slot or coalesces onto an
+// LookupOrWait returns an already-published shared slot or coalesces onto an
 // actively running leader without claiming leadership itself (so throttled or
 // quota-blocked callers never stall unthrottled peers). If a leader aborts
 // without publishing, handedOff is true so the caller can assume production.
-func (c *hlsGeneratedWindowSharedCache) lookupOrWait(ctx, sessionCtx context.Context, key hlsGeneratedWindowSharedKey) (entry *hlsGeneratedWindowSharedEntry, coalesced, handedOff bool, err error) {
+func (c *GeneratedWindowSharedCache[T]) LookupOrWait(ctx, sessionCtx context.Context, key GeneratedWindowSharedKey) (entry *GeneratedWindowSharedEntry[T], coalesced, handedOff bool, err error) {
 	if c == nil {
 		return nil, false, false, nil
 	}
@@ -354,7 +407,7 @@ func (c *hlsGeneratedWindowSharedCache) lookupOrWait(ctx, sessionCtx context.Con
 			c.mu.Unlock()
 			removeSharedDirs(dirsToRemove)
 			waited = true
-			if waitErr := waitSharedInflight(ctx, sessionCtx, done); waitErr != nil {
+			if waitErr := WaitSharedInflight(ctx, sessionCtx, done); waitErr != nil {
 				return nil, false, false, waitErr
 			}
 			continue
@@ -365,10 +418,10 @@ func (c *hlsGeneratedWindowSharedCache) lookupOrWait(ctx, sessionCtx context.Con
 	}
 }
 
-// tryClaimInflight atomically checks for a published entry or active leader
+// TryClaimInflight atomically checks for a published entry or active leader
 // right before launching a worker, claiming leadership only when no peer is
 // already producing the same key.
-func (c *hlsGeneratedWindowSharedCache) tryClaimInflight(key hlsGeneratedWindowSharedKey) (entry *hlsGeneratedWindowSharedEntry, flight *hlsGeneratedWindowSharedInflight, active *hlsGeneratedWindowSharedInflight) {
+func (c *GeneratedWindowSharedCache[T]) TryClaimInflight(key GeneratedWindowSharedKey) (entry *GeneratedWindowSharedEntry[T], flight *GeneratedWindowSharedInflight, active *GeneratedWindowSharedInflight) {
 	if c == nil {
 		return nil, nil, nil
 	}
@@ -390,14 +443,15 @@ func (c *hlsGeneratedWindowSharedCache) tryClaimInflight(key hlsGeneratedWindowS
 		removeSharedDirs(dirsToRemove)
 		return nil, nil, running
 	}
-	leader := &hlsGeneratedWindowSharedInflight{done: make(chan struct{})}
+	leader := &GeneratedWindowSharedInflight{done: make(chan struct{})}
 	c.inflight[key] = leader
 	c.mu.Unlock()
 	removeSharedDirs(dirsToRemove)
 	return nil, leader, nil
 }
 
-func (c *hlsGeneratedWindowSharedCache) finishInflight(key hlsGeneratedWindowSharedKey, flight *hlsGeneratedWindowSharedInflight) {
+// FinishInflight releases leadership for flight and wakes any coalesced waiters.
+func (c *GeneratedWindowSharedCache[T]) FinishInflight(key GeneratedWindowSharedKey, flight *GeneratedWindowSharedInflight) {
 	if c == nil || flight == nil {
 		return
 	}
@@ -407,34 +461,6 @@ func (c *hlsGeneratedWindowSharedCache) finishInflight(key hlsGeneratedWindowSha
 		close(flight.done)
 	}
 	c.mu.Unlock()
-}
-
-func sharedWindowBindingArtifactNames(binding hlsGeneratedWindowBinding) []string {
-	count := max(1, binding.plan.HLS.RenditionCount)
-	seen := make(map[string]struct{}, count*2)
-	names := make([]string, 0, count*2)
-	add := func(name string) {
-		if name == "" {
-			return
-		}
-		if _, ok := seen[name]; ok {
-			return
-		}
-		seen[name] = struct{}{}
-		names = append(names, name)
-	}
-	if binding.plan.HLS.SegmentType == "fmp4" {
-		for variant := 0; variant < count; variant++ {
-			add(binding.artifacts.resources[variant][0].name)
-			add(binding.artifacts.resources[variant][1].name)
-		}
-	} else {
-		for variant := 0; variant < count; variant++ {
-			add(binding.artifactNames[variant])
-		}
-		add(binding.artifactName)
-	}
-	return names
 }
 
 // copySharedArtifact writes a standalone regular file (Nlink == 1) so
@@ -480,15 +506,19 @@ func randomSharedSuffix() string {
 	return hex.EncodeToString(raw[:])
 }
 
-// publish atomically stores a completed, verified window slot in the shared
-// cache using zero-copy hardlinks when on the same filesystem (falling back to
-// bounded file copies).
-func (c *hlsGeneratedWindowSharedCache) publish(key hlsGeneratedWindowSharedKey, keyHex string, binding hlsGeneratedWindowBinding, srcJobDir string, tryOpen func(name string) (*transcode.ReadHandle, error)) (*hlsGeneratedWindowSharedEntry, error) {
-	if c == nil || key.schemaVersion == 0 {
-		return nil, nil
-	}
-	names := sharedWindowBindingArtifactNames(binding)
-	if len(names) == 0 {
+// Publish atomically copies the named artifacts of a completed, verified window
+// slot into the shared cache and invokes buildPayload to construct the entry's
+// immutable payload with the assigned shared producer ID, generation, and
+// artifact identities.
+func (c *GeneratedWindowSharedCache[T]) Publish(
+	key GeneratedWindowSharedKey,
+	keyHex string,
+	artifactNames []string,
+	srcJobDir string,
+	tryOpen func(name string) (*transcode.ReadHandle, error),
+	buildPayload func(SharedPublishMeta) T,
+) (*GeneratedWindowSharedEntry[T], error) {
+	if c == nil || key.schemaVersion == 0 || len(artifactNames) == 0 {
 		return nil, nil
 	}
 	c.mu.Lock()
@@ -511,7 +541,7 @@ func (c *hlsGeneratedWindowSharedCache) publish(key hlsGeneratedWindowSharedKey,
 	// copies never eat into foreground transcoding's MinFreeBytes reserve.
 	var estimatedBytes int64
 	if srcJobDir != "" {
-		for _, name := range names {
+		for _, name := range artifactNames {
 			if info, statErr := os.Stat(filepath.Join(srcJobDir, name)); statErr == nil && info.Mode().IsRegular() {
 				estimatedBytes += info.Size()
 			}
@@ -531,7 +561,7 @@ func (c *hlsGeneratedWindowSharedCache) publish(key hlsGeneratedWindowSharedKey,
 	}
 	if keyHex == "" {
 		var ok bool
-		keyHex, ok = key.hexDigest()
+		keyHex, ok = key.HexDigest()
 		if !ok {
 			return nil, nil
 		}
@@ -581,9 +611,9 @@ func (c *hlsGeneratedWindowSharedCache) publish(key hlsGeneratedWindowSharedKey,
 		}
 	}()
 
-	identities := make(map[string]string, len(names))
+	identities := make(map[string]string, len(artifactNames))
 	var totalBytes int64
-	for _, name := range names {
+	for _, name := range artifactNames {
 		srcPath := ""
 		if srcJobDir != "" {
 			srcPath = filepath.Join(srcJobDir, name)
@@ -621,34 +651,6 @@ func (c *hlsGeneratedWindowSharedCache) publish(key hlsGeneratedWindowSharedKey,
 	committed = true
 
 	sharedProducerID := "shared-" + keyHex[:16]
-	sharedBinding := binding
-	sharedBinding.sharedKey = keyHex
-	sharedBinding.producer = hlsProducer{id: sharedProducerID, first: hlsGeneratedWindowProducer, last: hlsGeneratedWindowProducer}
-	if id, ok := identities[sharedBinding.artifactName]; ok {
-		sharedBinding.artifactIdentity = id
-	}
-	count := max(1, sharedBinding.plan.HLS.RenditionCount)
-	if sharedBinding.plan.HLS.SegmentType == "fmp4" {
-		sharedBinding.artifacts.producerID = sharedProducerID
-		for variant := 0; variant < count; variant++ {
-			for role := 0; role < hlsGeneratedWindowResourcesPerRendition; role++ {
-				res := sharedBinding.artifacts.resources[variant][role]
-				if res.name != "" {
-					if id, ok := identities[res.name]; ok {
-						sharedBinding.artifacts.resources[variant][role].identity = id
-					}
-				}
-			}
-		}
-	} else {
-		for variant := 0; variant < count; variant++ {
-			if name := sharedBinding.artifactNames[variant]; name != "" {
-				if id, ok := identities[name]; ok {
-					sharedBinding.artifactIdentities[variant] = id
-				}
-			}
-		}
-	}
 
 	c.mu.Lock()
 	if reservedBytes > 0 {
@@ -688,14 +690,23 @@ func (c *hlsGeneratedWindowSharedCache) publish(key hlsGeneratedWindowSharedKey,
 	}
 	c.nextGen++
 	gen := c.nextGen
-	sharedBinding.sharedGen = gen
-	entry := &hlsGeneratedWindowSharedEntry{
+	var payload T
+	if buildPayload != nil {
+		payload = buildPayload(SharedPublishMeta{
+			ProducerID: sharedProducerID,
+			KeyHex:     keyHex,
+			Generation: gen,
+			Identities: identities,
+		})
+	}
+	entry := &GeneratedWindowSharedEntry[T]{
 		key:        key,
 		keyHex:     keyHex,
+		producerID: sharedProducerID,
 		generation: gen,
 		dir:        finalDir,
 		totalBytes: totalBytes,
-		binding:    sharedBinding,
+		payload:    payload,
 		lastUsed:   now,
 		expiresAt:  now.Add(c.entryTTL()),
 	}
@@ -707,19 +718,9 @@ func (c *hlsGeneratedWindowSharedCache) publish(key hlsGeneratedWindowSharedKey,
 	return entry, nil
 }
 
-// adaptBinding returns a copy of entry.binding matched to the caller's exact
-// slot plan (preserving per-session sidecar subtitle metadata while keeping
-// the verified immutable artifact identities and closure).
-func (e *hlsGeneratedWindowSharedEntry) adaptBinding(plan transcode.Plan) hlsGeneratedWindowBinding {
-	adapted := e.binding
-	adapted.plan = plan
-	if adapted.plan.HLS.SegmentType == "fmp4" {
-		adapted.artifacts.plan = plan
-	}
-	return adapted
-}
-
-func (c *hlsGeneratedWindowSharedCache) invalidateEntry(target *hlsGeneratedWindowSharedEntry) {
+// InvalidateEntry evicts target from the index and deletes its backing directory
+// once all active readers close.
+func (c *GeneratedWindowSharedCache[T]) InvalidateEntry(target *GeneratedWindowSharedEntry[T]) {
 	if c == nil || target == nil {
 		return
 	}
@@ -745,7 +746,9 @@ func (c *hlsGeneratedWindowSharedCache) invalidateEntry(target *hlsGeneratedWind
 	}
 }
 
-func (c *hlsGeneratedWindowSharedCache) open(keyHex string, expectedGen uint64, artifactName, expectedIdentity string) (*hlsSharedArtifactHandle, error) {
+// Open pins and opens artifactName from the shared entry identified by keyHex
+// and expectedGen, verifying expectedIdentity when non-empty.
+func (c *GeneratedWindowSharedCache[T]) Open(keyHex string, expectedGen uint64, artifactName, expectedIdentity string) (*SharedArtifactHandle, error) {
 	if c == nil || keyHex == "" || artifactName == "" || filepath.Base(artifactName) != artifactName {
 		return nil, transcode.ErrOutputUnavailable
 	}
@@ -771,12 +774,12 @@ func (c *hlsGeneratedWindowSharedCache) open(keyHex string, expectedGen uint64, 
 	c.activeReaders++
 	entry.lastUsed = now
 	dir := entry.dir
-	encID := entry.binding.producer.id
+	encID := entry.producerID
 	c.mu.Unlock()
 
 	file, err := os.Open(filepath.Join(dir, artifactName))
 	if err != nil {
-		c.invalidateEntry(entry)
+		c.InvalidateEntry(entry)
 		c.releaseReader(entry)
 		return nil, transcode.ErrOutputUnavailable
 	}
@@ -788,19 +791,19 @@ func (c *hlsGeneratedWindowSharedCache) open(keyHex string, expectedGen uint64, 
 		}
 		if statErr != nil || id != expectedIdentity {
 			_ = file.Close()
-			c.invalidateEntry(entry)
+			c.InvalidateEntry(entry)
 			c.releaseReader(entry)
 			return nil, transcode.ErrOutputUnavailable
 		}
 	}
-	return &hlsSharedArtifactHandle{
+	return &SharedArtifactHandle{
 		File:    file,
 		id:      encID,
 		release: func() { c.releaseReader(entry) },
 	}, nil
 }
 
-func (c *hlsGeneratedWindowSharedCache) releaseReader(entry *hlsGeneratedWindowSharedEntry) {
+func (c *GeneratedWindowSharedCache[T]) releaseReader(entry *GeneratedWindowSharedEntry[T]) {
 	var dirToRemove string
 	c.mu.Lock()
 	entry.refs--
@@ -823,7 +826,9 @@ func (c *hlsGeneratedWindowSharedCache) releaseReader(entry *hlsGeneratedWindowS
 	}
 }
 
-func (c *hlsGeneratedWindowSharedCache) invalidateSource(itemID, sourceID string) {
+// InvalidateSource evicts all cached shared slots associated with itemID (and
+// sourceID when non-empty).
+func (c *GeneratedWindowSharedCache[T]) InvalidateSource(itemID, sourceID string) {
 	if c == nil || itemID == "" {
 		return
 	}
@@ -847,7 +852,7 @@ func (c *hlsGeneratedWindowSharedCache) invalidateSource(itemID, sourceID string
 	removeSharedDirs(dirsToRemove)
 }
 
-func (c *hlsGeneratedWindowSharedCache) pruneExpiredLocked(now time.Time) []string {
+func (c *GeneratedWindowSharedCache[T]) pruneExpiredLocked(now time.Time) []string {
 	var dirs []string
 	for key, entry := range c.entries {
 		if !now.Before(entry.expiresAt) {
@@ -866,8 +871,8 @@ func (c *hlsGeneratedWindowSharedCache) pruneExpiredLocked(now time.Time) []stri
 	return dirs
 }
 
-func (c *hlsGeneratedWindowSharedCache) evictOldestIdleLocked() (string, bool) {
-	var victim *hlsGeneratedWindowSharedEntry
+func (c *GeneratedWindowSharedCache[T]) evictOldestIdleLocked() (string, bool) {
+	var victim *GeneratedWindowSharedEntry[T]
 	for _, entry := range c.entries {
 		if entry.refs > 0 {
 			continue
@@ -887,7 +892,9 @@ func (c *hlsGeneratedWindowSharedCache) evictOldestIdleLocked() (string, bool) {
 	return victim.dir, true
 }
 
-func (c *hlsGeneratedWindowSharedCache) close(ctx context.Context) {
+// Close closes the cache, waits for active readers to drain (bounded by ctx),
+// and removes the ephemeral root directory.
+func (c *GeneratedWindowSharedCache[T]) Close(ctx context.Context) {
 	if c == nil {
 		return
 	}

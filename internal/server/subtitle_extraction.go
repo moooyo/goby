@@ -11,12 +11,20 @@ import (
 	"github.com/moooyo/goby/internal/library"
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/subtitle"
+	"github.com/moooyo/goby/internal/subtitlecache"
 )
+
+func (s *Server) observeSubtitlePreparation(record subtitlecache.PreparationSettlement) {
+	if s.diagnostics == nil {
+		return
+	}
+	s.diagnostics.TrySubtitlePreparation(record.At, record.Attrs()...)
+}
 
 // A queued job carries no HTTP context, media descriptor, token or path to
 // the source. It must reopen the indexed source after independent admission.
 type subtitleExtractionWork struct {
-	key       subtitleExtractionKey
+	key       subtitlecache.Key
 	tool      os.FileInfo
 	command   string
 	actor     identity.Principal
@@ -89,9 +97,9 @@ func (s *Server) openSubtitleExtractionSource(ctx context.Context, work subtitle
 	var source library.MediaFile
 	subject := librarySubject(fresh, fresh.User.ID)
 	if background {
-		file, source, err = s.library.RevalidateBackgroundMediaSourceFor(ctx, subject, key.item, key.source)
+		file, source, err = s.library.RevalidateBackgroundMediaSourceFor(ctx, subject, key.Item, key.Source)
 	} else {
-		file, source, err = s.library.RevalidateMediaSourceFor(ctx, subject, key.item, key.source, false)
+		file, source, err = s.library.RevalidateMediaSourceFor(ctx, subject, key.Item, key.Source, false)
 	}
 	if err != nil {
 		return nil, library.MediaFile{}, media.Stream{}, err
@@ -104,63 +112,63 @@ func (s *Server) openSubtitleExtractionSource(ctx context.Context, work subtitle
 	if !work.bound && !s.currentSettingsSnapshot().Transcoding.EnableSubtitleExtraction {
 		return nil, library.MediaFile{}, media.Stream{}, errors.Join(subtitle.ErrUnsupportedFormat, file.Close())
 	}
-	stream, found := embeddedSubtitleStream(source, key.index)
-	if source.ReadVersion() != key.version || !found || stream.CodecType != "subtitle" || stream.Codec != key.codec {
+	stream, found := embeddedSubtitleStream(source, key.Index)
+	if source.ReadVersion() != key.Version || !found || stream.CodecType != "subtitle" || stream.Codec != key.Codec {
 		return nil, library.MediaFile{}, media.Stream{}, errors.Join(library.ErrSourceChanged, file.Close())
 	}
 	return file, source, stream, nil
 }
 
-func (s *Server) extractBackgroundSubtitleBundle(ctx context.Context, work subtitleExtractionWork, timing *subtitleExtractionTiming) (_ subtitleBundleResult, resultErr error) {
+func (s *Server) extractBackgroundSubtitleBundle(ctx context.Context, work subtitleExtractionWork, timing *subtitlecache.ExtractionTiming) (_ subtitlecache.BundleResult, resultErr error) {
 	if work.requestID != "" {
 		ctx = context.WithValue(ctx, requestIDKey, work.requestID)
 	}
 	stage := "subtitle_input"
 	defer func() { s.logPlaybackFailure(ctx, stage, resultErr) }()
-	timing.source.begin()
-	defer timing.source.endIfOpen()
+	timing.Source.Begin()
+	defer timing.Source.EndIfOpen()
 	if s.serverPolicy != nil {
 		watched, release, allowed := s.serverPolicy.Watch(ctx, work.actor.PeerIP)
 		if !allowed {
-			return subtitleBundleResult{}, library.ErrForbidden
+			return subtitlecache.BundleResult{}, library.ErrForbidden
 		}
 		defer release()
 		ctx = watched
 	}
 	matchesTool := func() bool {
-		path, info := subtitleExtractionTool(work.command)
-		return path == work.key.tool && sameSubtitleExtractionTool(info, work.tool)
+		path, info := subtitlecache.ExtractionTool(work.command)
+		return path == work.key.Tool && subtitlecache.SameExtractionTool(info, work.tool)
 	}
 	if !matchesTool() {
-		return subtitleBundleResult{}, library.ErrUnavailable
+		return subtitlecache.BundleResult{}, library.ErrUnavailable
 	}
 	file, source, stream, err := s.openSubtitleExtractionSource(ctx, work, true)
-	timing.source.endNow()
+	timing.Source.EndNow()
 	if err != nil {
-		return subtitleBundleResult{}, err
+		return subtitlecache.BundleResult{}, err
 	}
-	targets := embeddedTextSubtitleTargets(source, stream, work.key.format)
-	timing.readSetup.begin()
+	targets := embeddedTextSubtitleTargets(source, stream, work.key.Format)
+	timing.ReadSetup.Begin()
 	read, err := s.library.PrepareMediaSourceIO(ctx, source)
-	timing.readSetup.endNow()
-	defer timing.cleanupFinished()
+	timing.ReadSetup.EndNow()
+	defer timing.CleanupFinished()
 	if err != nil {
-		timing.cleanupStarted()
-		return subtitleBundleResult{}, errors.Join(err, file.Close())
+		timing.CleanupStarted()
+		return subtitlecache.BundleResult{}, errors.Join(err, file.Close())
 	}
 	var extracted []media.ExtractedSubtitleTrack
 	fallbackSingle := false
 	err = func() (result error) {
 		defer func() {
 			if file != nil {
-				timing.cleanupStarted()
+				timing.CleanupStarted()
 				result = errors.Join(result, closePrimaryMediaSource(file, read))
 			}
 		}()
-		return timing.runRead(ctx, read.Run, func(execution context.Context) (result error) {
+		return timing.RunRead(ctx, read.Run, func(execution context.Context) (result error) {
 			// Close the descriptor before returning the active background lease.
 			defer func() {
-				timing.cleanupStarted()
+				timing.CleanupStarted()
 				result = errors.Join(result, closePrimaryMediaSource(file, read))
 				file = nil
 			}()
@@ -172,12 +180,12 @@ func (s *Server) extractBackgroundSubtitleBundle(ctx context.Context, work subti
 				// If a broken sibling track fails multi-track extraction, rewind
 				// and isolate only the requested track so healthy tracks succeed.
 				if _, seekErr := file.Seek(0, io.SeekStart); seekErr == nil {
-					singleData, singleErr := media.ExtractBackgroundSubtitle(execution, work.command, file, stream, work.key.format)
+					singleData, singleErr := media.ExtractBackgroundSubtitle(execution, work.command, file, stream, work.key.Format)
 					if singleErr == nil {
 						extracted = []media.ExtractedSubtitleTrack{{
 							Index:  stream.Index,
 							Codec:  stream.Codec,
-							Format: work.key.format,
+							Format: work.key.Format,
 							Data:   singleData,
 						}}
 						fallbackSingle = true
@@ -188,55 +196,55 @@ func (s *Server) extractBackgroundSubtitleBundle(ctx context.Context, work subti
 			return result
 		})
 	}()
-	timing.cleanupFinished()
+	timing.CleanupFinished()
 	if err != nil {
-		return subtitleBundleResult{}, err
+		return subtitlecache.BundleResult{}, err
 	}
 
 	stage = "subtitle_render"
-	timing.validate.begin()
-	validTracks := make([]subtitleDiskTrack, 0, len(extracted))
+	timing.Validate.Begin()
+	validTracks := make([]subtitlecache.Track, 0, len(extracted))
 	var requestedValid bool
 	var requestedErr error
 	for _, tr := range extracted {
 		if _, parseErr := subtitle.Parse(tr.Data, subtitle.Format(tr.Format)); parseErr != nil {
-			if tr.Index == work.key.index {
+			if tr.Index == work.key.Index {
 				requestedErr = parseErr
 			}
 			continue
 		}
-		if tr.Index == work.key.index {
+		if tr.Index == work.key.Index {
 			requestedValid = true
 		}
-		validTracks = append(validTracks, subtitleDiskTrack{
+		validTracks = append(validTracks, subtitlecache.Track{
 			Index:  tr.Index,
 			Codec:  tr.Codec,
 			Format: tr.Format,
 			Data:   tr.Data,
 		})
 	}
-	timing.validate.endNow()
+	timing.Validate.EndNow()
 	if requestedErr != nil {
-		return subtitleBundleResult{}, requestedErr
+		return subtitlecache.BundleResult{}, requestedErr
 	}
 	if !requestedValid {
-		return subtitleBundleResult{}, media.ErrSubtitleExtraction
+		return subtitlecache.BundleResult{}, media.ErrSubtitleExtraction
 	}
 
 	stage = "subtitle_input"
 	// Verify the current catalog entry after closing the original descriptor.
 	// The same still-open inode alone would not detect a replaced directory entry.
-	timing.revalidate.begin()
-	defer timing.revalidate.endNow()
+	timing.Revalidate.Begin()
+	defer timing.Revalidate.EndNow()
 	file, _, _, err = s.openSubtitleExtractionSource(ctx, work, true)
 	if err != nil {
-		return subtitleBundleResult{}, err
+		return subtitlecache.BundleResult{}, err
 	}
 	if err := file.Close(); err != nil {
-		return subtitleBundleResult{}, err
+		return subtitlecache.BundleResult{}, err
 	}
 	if !matchesTool() {
-		return subtitleBundleResult{}, library.ErrUnavailable
+		return subtitlecache.BundleResult{}, library.ErrUnavailable
 	}
-	return subtitleBundleResult{tracks: validTracks, fallbackSingle: fallbackSingle}, ctx.Err()
+	return subtitlecache.BundleResult{Tracks: validTracks, FallbackSingle: fallbackSingle}, ctx.Err()
 }

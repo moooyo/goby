@@ -14,6 +14,7 @@ import (
 	"github.com/moooyo/goby/internal/diagnostics"
 	"github.com/moooyo/goby/internal/library"
 	"github.com/moooyo/goby/internal/playback"
+	"github.com/moooyo/goby/internal/subtitlecache"
 )
 
 func TestHTTPMultiTrackSinglePassExtractionAndRestartDiskHit(t *testing.T) {
@@ -22,14 +23,14 @@ func TestHTTPMultiTrackSinglePassExtractionAndRestartDiskHit(t *testing.T) {
 
 	// Enable durable subtitle disk cache on the fixture server.
 	diskDir := filepath.Join(directory, "subtitle-disk-cache")
-	disk, err := openSubtitleDiskCache(diskDir, 32<<20, 64)
+	disk, err := subtitlecache.OpenDiskCache(diskDir, 32<<20, 64)
 	if err != nil {
-		t.Fatalf("openSubtitleDiskCache: %v", err)
+		t.Fatalf("OpenDiskCache: %v", err)
 	}
-	if err := h.f.app.subtitleExtractions.close(h.f.ctx); err != nil {
+	if err := h.f.app.subtitleExtractions.Close(h.f.ctx); err != nil {
 		t.Fatalf("close initial subtitle cache: %v", err)
 	}
-	h.f.app.subtitleExtractions = newSubtitleExtractionCacheWithDisk(h.f.app.observeSubtitlePreparation, disk)
+	h.f.app.subtitleExtractions = subtitlecache.NewExtractionCache(h.f.app.observeSubtitlePreparation, disk)
 
 	// Build one synthetic MKV with 3 embedded text tracks (2 ASS + 1 SRT).
 	s1 := filepath.Join(directory, "track-zh.srt")
@@ -150,15 +151,15 @@ func TestHTTPMultiTrackSinglePassExtractionAndRestartDiskHit(t *testing.T) {
 	}
 
 	// 3. Simulate server restart: close in-memory+disk cache and open a brand-new
-	// subtitleExtractionCache backed by the exact same disk directory!
-	if err := h.f.app.subtitleExtractions.close(h.f.ctx); err != nil {
+	// ExtractionCache backed by the exact same disk directory!
+	if err := h.f.app.subtitleExtractions.Close(h.f.ctx); err != nil {
 		t.Fatalf("close cache before simulated restart: %v", err)
 	}
-	reopenedDisk, err := openSubtitleDiskCache(diskDir, 32<<20, 64)
+	reopenedDisk, err := subtitlecache.OpenDiskCache(diskDir, 32<<20, 64)
 	if err != nil {
 		t.Fatalf("reopen disk cache: %v", err)
 	}
-	h.f.app.subtitleExtractions = newSubtitleExtractionCacheWithDisk(h.f.app.observeSubtitlePreparation, reopenedDisk)
+	h.f.app.subtitleExtractions = subtitlecache.NewExtractionCache(h.f.app.observeSubtitlePreparation, reopenedDisk)
 
 	// Request track B again after restart -> must hit durable disk cache with 0 new FFmpeg calls!
 	resBAfterRestart := h.request(t, http.MethodGet, trackURL[assIndices[1]], nil, nil)
@@ -179,7 +180,7 @@ func TestHTTPMultiTrackSinglePassExtractionAndRestartDiskHit(t *testing.T) {
 	}
 
 	// 5. Verify on-disk bundle contains no secrets/paths.
-	bundles, err := filepath.Glob(filepath.Join(diskDir, "*"+subtitleBundleSuffix))
+	bundles, err := filepath.Glob(filepath.Join(diskDir, "*"+subtitlecache.BundleSuffix))
 	if err != nil || len(bundles) != 1 {
 		t.Fatalf("expected 1 durable bundle on disk, got %d err=%v", len(bundles), err)
 	}
@@ -194,7 +195,7 @@ func TestHTTPMultiTrackSinglePassExtractionAndRestartDiskHit(t *testing.T) {
 	}
 
 	// 6. Flush diagnostics and verify settled subtitle_tracks=3 and post-restart subtitle_lookup=disk_hit.
-	if err := h.f.app.subtitleExtractions.close(h.f.ctx); err != nil {
+	if err := h.f.app.subtitleExtractions.Close(h.f.ctx); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Close(); err != nil {

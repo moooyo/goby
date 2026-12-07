@@ -10,6 +10,7 @@ import (
 	"github.com/moooyo/goby/internal/identity"
 	"github.com/moooyo/goby/internal/library"
 	"github.com/moooyo/goby/internal/media"
+	"github.com/moooyo/goby/internal/subtitlecache"
 	"github.com/moooyo/goby/internal/transcode"
 )
 
@@ -122,27 +123,35 @@ func TestMediaPublicationJoinsSubtitleExtractionAndPropagatesUnknownRetirement(t
 		{name: "unknown", fault: media.ErrProcessRetirementUnknown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cache := newSubtitleExtractionCache(nil)
+			cache := subtitlecache.NewExtractionCache(nil, nil)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			defer func() { _ = cache.close(ctx) }()
+			defer func() { _ = cache.Close(ctx) }()
 			server := &Server{subtitleExtractions: cache}
 			started, canceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{}, 1)
 			defer func() { release <- struct{}{} }()
-			key := subtitleExtractionKey{item: "item", source: "source"}
-			if _, _, err := cache.findOrQueue(key, nil, func(work context.Context, _ *subtitleExtractionTiming) ([]byte, error) {
-				close(started)
-				<-work.Done()
-				close(canceled)
-				<-release
-				return nil, tc.fault
-			}, ""); err != nil {
-				t.Fatal(err)
+			key := subtitlecache.Key{Item: "item", Source: "source"}
+			go func() {
+				_, _, _ = cache.Read(context.Background(), "", key, nil, 5*time.Second, func(work context.Context, _ *subtitlecache.ExtractionTiming) ([]byte, error) {
+					close(started)
+					<-work.Done()
+					close(canceled)
+					<-release
+					return nil, tc.fault
+				})
+			}()
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("subtitle work did not start")
 			}
-			waitSubtitleCache(t, started)
 			result := make(chan error, 1)
-			go func() { result <- server.retireReplacedMediaSource(ctx, key.item, key.source) }()
-			waitSubtitleCache(t, canceled)
+			go func() { result <- server.retireReplacedMediaSource(ctx, key.Item, key.Source) }()
+			select {
+			case <-canceled:
+			case <-time.After(5 * time.Second):
+				t.Fatal("subtitle work was not canceled")
+			}
 			select {
 			case <-result:
 				t.Fatal("publication returned before the subtitle worker retired")

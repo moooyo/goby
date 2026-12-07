@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sync"
 
+	"github.com/moooyo/goby/internal/hlsruntime"
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/transcode"
 )
@@ -27,7 +28,7 @@ type hlsGeneratedWindowGraph struct {
 	zeroRange         transcode.GeneratedSourceRange
 	tailRange         transcode.GeneratedSourceRange
 	hasSourceRanges   bool
-	sourceCacheKey    hlsGeneratedWindowSourceCacheKey
+	sourceCacheKey    hlsruntime.GeneratedWindowSourceCacheKey
 	sourceCacheable   bool
 	hasLastServedSlot bool
 	lastServedSlot    int
@@ -73,7 +74,7 @@ func (h *hlsRuntime) measureOrReuseGeneratedSourceRange(ctx context.Context, gra
 			return graph.zeroRange, nil
 		}
 		if !requireTail && h.windowSourceCache != nil && graph.sourceCacheable {
-			if cached, ok := h.windowSourceCache.lookupSlotRange(graph.sourceCacheKey, plan.HLS.Window.StartNumber, plan.StartTicks, plan.HLS.Window.EndTicks); ok {
+			if cached, ok := h.windowSourceCache.LookupSlotRange(graph.sourceCacheKey, plan.HLS.Window.StartNumber, plan.StartTicks, plan.HLS.Window.EndTicks); ok {
 				return cached, nil
 			}
 		}
@@ -89,7 +90,7 @@ func (h *hlsRuntime) measureOrReuseGeneratedSourceRange(ctx context.Context, gra
 		return transcode.GeneratedSourceRange{}, err
 	}
 	if graph != nil && h.windowSourceCache != nil && graph.sourceCacheable && graph.endpoint.SourceIdentity == endpoint.SourceIdentity {
-		h.windowSourceCache.rememberSlotRange(graph.sourceCacheKey, plan.HLS.Window.StartNumber, coverage)
+		h.windowSourceCache.RememberSlotRange(graph.sourceCacheKey, plan.HLS.Window.StartNumber, coverage)
 	}
 	return coverage, nil
 }
@@ -429,15 +430,88 @@ func (h *hlsRuntime) generatedWindowBindingLocked(session *hlsSession, id, name 
 	return hlsGeneratedWindowBinding{}, false
 }
 
-func (h *hlsRuntime) generatedWindowSharedKeyFor(session *hlsSession, sourceIdentity string, plan transcode.Plan) (hlsGeneratedWindowSharedKey, bool) {
+func sharedWindowBindingArtifactNames(binding hlsGeneratedWindowBinding) []string {
+	count := max(1, binding.plan.HLS.RenditionCount)
+	seen := make(map[string]struct{}, count*2)
+	names := make([]string, 0, count*2)
+	add := func(name string) {
+		if name == "" {
+			return
+		}
+		if _, ok := seen[name]; ok {
+			return
+		}
+		seen[name] = struct{}{}
+		names = append(names, name)
+	}
+	if binding.plan.HLS.SegmentType == "fmp4" {
+		for variant := 0; variant < count; variant++ {
+			add(binding.artifacts.resources[variant][0].name)
+			add(binding.artifacts.resources[variant][1].name)
+		}
+	} else {
+		for variant := 0; variant < count; variant++ {
+			add(binding.artifactNames[variant])
+		}
+		add(binding.artifactName)
+	}
+	return names
+}
+
+func buildSharedWindowBinding(binding hlsGeneratedWindowBinding, meta hlsruntime.SharedPublishMeta) hlsGeneratedWindowBinding {
+	sharedBinding := binding
+	sharedBinding.sharedKey = meta.KeyHex
+	sharedBinding.sharedGen = meta.Generation
+	sharedBinding.producer = hlsProducer{id: meta.ProducerID, first: hlsGeneratedWindowProducer, last: hlsGeneratedWindowProducer}
+	if id, ok := meta.Identities[sharedBinding.artifactName]; ok {
+		sharedBinding.artifactIdentity = id
+	}
+	count := max(1, sharedBinding.plan.HLS.RenditionCount)
+	if sharedBinding.plan.HLS.SegmentType == "fmp4" {
+		sharedBinding.artifacts.producerID = meta.ProducerID
+		for variant := 0; variant < count; variant++ {
+			for role := 0; role < hlsGeneratedWindowResourcesPerRendition; role++ {
+				res := sharedBinding.artifacts.resources[variant][role]
+				if res.name != "" {
+					if id, ok := meta.Identities[res.name]; ok {
+						sharedBinding.artifacts.resources[variant][role].identity = id
+					}
+				}
+			}
+		}
+	} else {
+		for variant := 0; variant < count; variant++ {
+			if name := sharedBinding.artifactNames[variant]; name != "" {
+				if id, ok := meta.Identities[name]; ok {
+					sharedBinding.artifactIdentities[variant] = id
+				}
+			}
+		}
+	}
+	return sharedBinding
+}
+
+// adaptSharedWindowBinding returns a copy of entry.Payload() matched to the
+// caller's exact slot plan (preserving per-session sidecar subtitle metadata
+// while keeping the verified immutable artifact identities and closure).
+func adaptSharedWindowBinding(entry *hlsruntime.GeneratedWindowSharedEntry[hlsGeneratedWindowBinding], plan transcode.Plan) hlsGeneratedWindowBinding {
+	adapted := entry.Payload()
+	adapted.plan = plan
+	if adapted.plan.HLS.SegmentType == "fmp4" {
+		adapted.artifacts.plan = plan
+	}
+	return adapted
+}
+
+func (h *hlsRuntime) generatedWindowSharedKeyFor(session *hlsSession, sourceIdentity string, plan transcode.Plan) (hlsruntime.GeneratedWindowSharedKey, bool) {
 	if h == nil || h.windowSharedCache == nil || session == nil {
-		return hlsGeneratedWindowSharedKey{}, false
+		return hlsruntime.GeneratedWindowSharedKey{}, false
 	}
 	ffmpeg := ""
 	if h.server != nil {
 		ffmpeg = h.server.cfg.FFmpegPath
 	}
-	return hlsGeneratedWindowSharedLookupKeyFor(
+	return hlsruntime.GeneratedWindowSharedLookupKeyFor(
 		session.key.scope.ItemID,
 		session.key.scope.SourceID,
 		session.key.stamp,
@@ -447,21 +521,24 @@ func (h *hlsRuntime) generatedWindowSharedKeyFor(session *hlsSession, sourceIden
 	)
 }
 
-func (h *hlsRuntime) publishGeneratedWindowSharedSlot(scope transcode.Scope, key hlsGeneratedWindowSharedKey, jobID string, binding hlsGeneratedWindowBinding) bool {
-	if h == nil || h.windowSharedCache == nil || key.schemaVersion == 0 || jobID == "" {
+func (h *hlsRuntime) publishGeneratedWindowSharedSlot(scope transcode.Scope, key hlsruntime.GeneratedWindowSharedKey, jobID string, binding hlsGeneratedWindowBinding) bool {
+	if h == nil || h.windowSharedCache == nil || !key.Valid() || jobID == "" {
 		return false
 	}
 	srcJobDir := ""
 	if h.server != nil && h.server.activeTranscodingTempPath != "" {
 		srcJobDir = filepath.Join(h.server.activeTranscodingTempPath, jobID)
 	}
-	entry, err := h.windowSharedCache.publish(key, "", binding, srcJobDir, func(name string) (*transcode.ReadHandle, error) {
+	names := sharedWindowBindingArtifactNames(binding)
+	entry, err := h.windowSharedCache.Publish(key, "", names, srcJobDir, func(name string) (*transcode.ReadHandle, error) {
 		return h.manager.TryOpen(scope, jobID, name)
+	}, func(meta hlsruntime.SharedPublishMeta) hlsGeneratedWindowBinding {
+		return buildSharedWindowBinding(binding, meta)
 	})
 	return err == nil && entry != nil
 }
 
-func (h *hlsRuntime) openGeneratedWindowBindingArtifact(ctx context.Context, session *hlsSession, selected hlsGeneratedWindowBinding) (hlsArtifactReader, error) {
+func (h *hlsRuntime) openGeneratedWindowBindingArtifact(ctx context.Context, session *hlsSession, selected hlsGeneratedWindowBinding) (hlsruntime.ArtifactReader, error) {
 	if selected.sharedKey != "" {
 		if h == nil || h.windowSharedCache == nil {
 			return nil, transcode.ErrOutputUnavailable
@@ -469,7 +546,7 @@ func (h *hlsRuntime) openGeneratedWindowBindingArtifact(ctx context.Context, ses
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		return h.windowSharedCache.open(selected.sharedKey, selected.sharedGen, selected.artifactName, selected.artifactIdentity)
+		return h.windowSharedCache.Open(selected.sharedKey, selected.sharedGen, selected.artifactName, selected.artifactIdentity)
 	}
 	return h.generatedWindowExactArtifact(ctx, session, selected.producer.id, selected.artifactName)
 }

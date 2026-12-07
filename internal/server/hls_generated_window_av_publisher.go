@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/moooyo/goby/internal/hlsruntime"
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/transcode"
 )
@@ -15,7 +16,7 @@ type hlsGeneratedAVWindowWaiter interface {
 }
 
 func isGeneratedWindowSlotPlan(plan transcode.Plan) bool {
-	return plan.HLS.Window.RequireInputEvidence || plan.HLS.Window.NativeClockVersion == transcode.GeneratedWindowNativeClockV3
+	return hlsruntime.IsGeneratedWindowSlotPlan(plan)
 }
 
 func (h *hlsRuntime) generatedAVGraphSourceEvidence(ctx context.Context, session *hlsSession, input *os.File, sourceInfo media.Info, start int64) (*hlsGeneratedWindowGraph, transcode.Plan, error) {

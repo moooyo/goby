@@ -7,11 +7,13 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/moooyo/goby/internal/subtitlecache"
 )
 
 func TestSubtitlePreextractorPersistsFailuresAcrossRestarts(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "sub-cache")
-	disk, err := openSubtitleDiskCache(dir, 16<<20, 64)
+	disk, err := subtitlecache.OpenDiskCache(dir, 16<<20, 64)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -19,7 +21,7 @@ func TestSubtitlePreextractorPersistsFailuresAcrossRestarts(t *testing.T) {
 
 	key := strings.Repeat("a", 64)
 	p1 := &subtitlePreextractor{
-		failedPath: filepath.Join(disk.dir, preextractFailedFilename),
+		failedPath: filepath.Join(disk.Dir(), preextractFailedFilename),
 		failed:     make(map[string]time.Time),
 	}
 	p1.recordFailure(key)
@@ -28,7 +30,7 @@ func TestSubtitlePreextractorPersistsFailuresAcrossRestarts(t *testing.T) {
 	}
 
 	p2 := &subtitlePreextractor{
-		failedPath: filepath.Join(disk.dir, preextractFailedFilename),
+		failedPath: filepath.Join(disk.Dir(), preextractFailedFilename),
 		failed:     make(map[string]time.Time),
 	}
 	p2.loadPersistedFailures()

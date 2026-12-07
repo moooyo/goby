@@ -16,6 +16,7 @@ import (
 	"github.com/moooyo/goby/internal/library"
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/playback"
+	"github.com/moooyo/goby/internal/subtitlecache"
 )
 
 func TestHTTPIdleSubtitlePreextractionServesFirstPlaybackFromDiskAndYields(t *testing.T) {
@@ -23,14 +24,14 @@ func TestHTTPIdleSubtitlePreextractionServesFirstPlaybackFromDiskAndYields(t *te
 	directory := t.TempDir()
 
 	diskDir := filepath.Join(directory, "subtitle-preextract-cache")
-	disk, err := openSubtitleDiskCache(diskDir, 32<<20, 64)
+	disk, err := subtitlecache.OpenDiskCache(diskDir, 32<<20, 64)
 	if err != nil {
-		t.Fatalf("openSubtitleDiskCache: %v", err)
+		t.Fatalf("OpenDiskCache: %v", err)
 	}
-	if err := h.f.app.subtitleExtractions.close(h.f.ctx); err != nil {
+	if err := h.f.app.subtitleExtractions.Close(h.f.ctx); err != nil {
 		t.Fatalf("close initial subtitle cache: %v", err)
 	}
-	h.f.app.subtitleExtractions = newSubtitleExtractionCacheWithDisk(h.f.app.observeSubtitlePreparation, disk)
+	h.f.app.subtitleExtractions = subtitlecache.NewExtractionCache(h.f.app.observeSubtitlePreparation, disk)
 
 	// Build a 3-track synthetic MKV (2 ASS + 1 SRT) and scan it.
 	s1 := filepath.Join(directory, "p-zh.srt")
@@ -102,7 +103,7 @@ func TestHTTPIdleSubtitlePreextractionServesFirstPlaybackFromDiskAndYields(t *te
 		batchLimit:       32,
 	})
 	h.f.app.subtitlePreextractor = pre
-	h.f.app.subtitleExtractions.setOnForegroundQueue(h.f.app.notifySubtitlePreextractorForeground)
+	h.f.app.subtitleExtractions.SetOnForegroundQueue(h.f.app.notifySubtitlePreextractorForeground)
 
 	// Wait for the blocked pre-extractor FFmpeg process to launch.
 	deadline := time.Now().Add(8 * time.Second)
@@ -148,13 +149,13 @@ func TestHTTPIdleSubtitlePreextractionServesFirstPlaybackFromDiskAndYields(t *te
 
 	readyDeadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(readyDeadline) {
-		entries, _ := disk.stats()
+		entries, _ := disk.Stats()
 		if entries >= 1 {
 			break
 		}
 		time.Sleep(40 * time.Millisecond)
 	}
-	if entries, total := disk.stats(); entries != 1 || total <= 0 {
+	if entries, total := disk.Stats(); entries != 1 || total <= 0 {
 		t.Fatalf("expected 1 pre-extracted bundle on disk, got entries=%d total=%d", entries, total)
 	}
 	callsAfterPreextract := fixture.calls(t)
@@ -210,7 +211,7 @@ func TestHTTPIdleSubtitlePreextractionServesFirstPlaybackFromDiskAndYields(t *te
 	if err := h.f.app.retireReplacedMediaSource(h.f.ctx, h.item.ID, media.SourceID(h.item.ID)); err != nil {
 		t.Fatalf("retireReplacedMediaSource: %v", err)
 	}
-	if entries, _ := disk.stats(); entries != 0 {
+	if entries, _ := disk.Stats(); entries != 0 {
 		t.Fatalf("expected disk bundle purged on source retirement, got entries=%d", entries)
 	}
 
@@ -218,7 +219,7 @@ func TestHTTPIdleSubtitlePreextractionServesFirstPlaybackFromDiskAndYields(t *te
 	if err := pre.close(h.f.ctx); err != nil {
 		t.Fatalf("pre.close: %v", err)
 	}
-	if err := h.f.app.subtitleExtractions.close(h.f.ctx); err != nil {
+	if err := h.f.app.subtitleExtractions.Close(h.f.ctx); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Close(); err != nil {
@@ -271,19 +272,19 @@ func TestHTTPIdleSubtitlePreextractionServesFirstPlaybackFromDiskAndYields(t *te
 func TestSubtitleDiskCacheHighWaterMarkStopsPreextraction(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "hw-cache")
 	// Max 2 entries -> 85% high water = 1 entry (2*85/100 = 1).
-	disk, err := openSubtitleDiskCache(dir, 16<<20, 2)
+	disk, err := subtitlecache.OpenDiskCache(dir, 16<<20, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer disk.Close()
-	if disk.highWaterReached(85) {
+	if disk.HighWaterReached(85) {
 		t.Fatalf("empty cache must not reach high water")
 	}
 	k1 := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	if err := disk.Put(k1, "i1", "s1", []subtitleDiskTrack{{Index: 1, Codec: "ass", Format: "ass", Data: []byte("hello")}}); err != nil {
+	if err := disk.Put(k1, "i1", "s1", []subtitlecache.Track{{Index: 1, Codec: "ass", Format: "ass", Data: []byte("hello")}}); err != nil {
 		t.Fatal(err)
 	}
-	if !disk.highWaterReached(85) {
+	if !disk.HighWaterReached(85) {
 		t.Fatalf("expected high water reached at 1/2 entries (85%% floor)")
 	}
 }

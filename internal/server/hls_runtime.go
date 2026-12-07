@@ -18,6 +18,7 @@ import (
 
 	"github.com/moooyo/goby/internal/config"
 	"github.com/moooyo/goby/internal/diagnostics"
+	"github.com/moooyo/goby/internal/hlsruntime"
 	"github.com/moooyo/goby/internal/identity"
 	"github.com/moooyo/goby/internal/library"
 	"github.com/moooyo/goby/internal/media"
@@ -160,9 +161,9 @@ type hlsRuntime struct {
 	closeErr                 error
 	probes                   chan struct{}
 	slots                    chan struct{}
-	keyframes                *hlsKeyframeCache
-	windowSourceCache        *hlsGeneratedWindowSourceCache
-	windowSharedCache        *hlsGeneratedWindowSharedCache
+	keyframes                *hlsruntime.KeyframeCache
+	windowSourceCache        *hlsruntime.GeneratedWindowSourceCache
+	windowSharedCache        *hlsruntime.GeneratedWindowSharedCache[hlsGeneratedWindowBinding]
 	windowMetrics            hlsGeneratedWindowMetrics
 	generatedWindowsEnabled  bool
 }
@@ -217,8 +218,8 @@ func newHLSRuntime(ctx context.Context, server *Server) (*hlsRuntime, error) {
 		byKey: make(map[hlsKey]*hlsSession), byScope: make(map[transcode.Scope]map[string]*hlsSession),
 		byPlay: make(map[hlsPlayKey]map[string]*hlsSession),
 		done:   make(chan struct{}), probes: make(chan struct{}, 2), slots: make(chan struct{}, maxHLSSessions*2),
-		keyframes: newHLSKeyframeCache(), windowSourceCache: newHLSGeneratedWindowSourceCache(),
-		windowSharedCache:       newHLSGeneratedWindowSharedCache(managerOptions.Root, managerOptions.MaxBytes, managerOptions.MinFreeBytes),
+		keyframes: hlsruntime.NewKeyframeCache(), windowSourceCache: hlsruntime.NewGeneratedWindowSourceCache(),
+		windowSharedCache:       hlsruntime.NewGeneratedWindowSharedCache[hlsGeneratedWindowBinding](managerOptions.Root, managerOptions.MaxBytes, managerOptions.MinFreeBytes),
 		generatedWindowsEnabled: server.cfg.Transcoding.GeneratedHLSWindows}
 	runtime.verify = server.authorizeHLS
 	runtime.verifyCached = server.authorizeHLSCached
@@ -822,8 +823,15 @@ func (h *hlsRuntime) timeline(ctx context.Context, session *hlsSession, input *o
 				}
 			}
 			if h.keyframes != nil {
-				if cacheKey, ok := hlsKeyframeCacheKeyFor(session, h.server.cfg.FFprobePath); ok {
-					keys, err = h.keyframes.getOrProbe(workCtx, h.ctx, cacheKey, probeKeyframes)
+				if cacheKey, ok := hlsruntime.KeyframeCacheKeyFor(
+					session.key.scope.ItemID,
+					session.key.scope.SourceID,
+					session.key.stamp,
+					session.key.plan.VideoStreamIndex,
+					session.key.plan.DurationTicks,
+					h.server.cfg.FFprobePath,
+				); ok {
+					keys, err = h.keyframes.GetOrProbe(workCtx, h.ctx, cacheKey, probeKeyframes)
 				} else {
 					keys, err = probeKeyframes(workCtx)
 				}
@@ -1062,7 +1070,7 @@ func (h *hlsRuntime) maintain() {
 		cycle, cancel := context.WithTimeout(h.ctx, 4*time.Second)
 		h.maintainPlaybackCycle(cycle, sessions)
 		cancel()
-		h.windowSharedCache.pruneExpired()
+		h.windowSharedCache.PruneExpired()
 	}
 }
 
@@ -1187,7 +1195,7 @@ func (h *hlsRuntime) Close(ctx context.Context) error {
 			h.closeErr = h.manager.Close(context.Background())
 			h.requests.Wait()
 			h.workers.Wait()
-			h.windowSharedCache.close(context.Background())
+			h.windowSharedCache.Close(context.Background())
 			close(h.done)
 		}()
 	})

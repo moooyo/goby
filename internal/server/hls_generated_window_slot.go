@@ -6,6 +6,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/moooyo/goby/internal/hlsruntime"
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/transcode"
 )
@@ -27,7 +28,7 @@ func (h *hlsRuntime) generatedWindowSlot(ctx context.Context, session *hlsSessio
 	return binding, handle, nil
 }
 
-func (h *hlsRuntime) generatedWindowSlotResource(ctx context.Context, session *hlsSession, source *os.File, sourceInfo media.Info, graphID string, resource hlsGeneratedWindowResource) (hlsGeneratedWindowBinding, hlsArtifactReader, error) {
+func (h *hlsRuntime) generatedWindowSlotResource(ctx context.Context, session *hlsSession, source *os.File, sourceInfo media.Info, graphID string, resource hlsGeneratedWindowResource) (hlsGeneratedWindowBinding, hlsruntime.ArtifactReader, error) {
 	number, variant := resource.number, resource.variant
 	var empty hlsGeneratedWindowBinding
 	if session == nil {
@@ -40,14 +41,14 @@ func (h *hlsRuntime) generatedWindowSlotResource(ctx context.Context, session *h
 	var bufferTimer *time.Timer
 	var bufferDeadline time.Time
 	deliveryCredit := false
-	var sharedKey hlsGeneratedWindowSharedKey
-	var sharedFlight *hlsGeneratedWindowSharedInflight
+	var sharedKey hlsruntime.GeneratedWindowSharedKey
+	var sharedFlight *hlsruntime.GeneratedWindowSharedInflight
 	waitedShared := false
 	releaseSharedFlight := func() {
 		if sharedFlight != nil {
 			flight := sharedFlight
 			sharedFlight = nil
-			h.windowSharedCache.finishInflight(sharedKey, flight)
+			h.windowSharedCache.FinishInflight(sharedKey, flight)
 		}
 	}
 	releaseReservation := func() {
@@ -165,7 +166,7 @@ func (h *hlsRuntime) generatedWindowSlotResource(ctx context.Context, session *h
 		if gate == nil && sharedFlight == nil {
 			if key, shareable := h.generatedWindowSharedKeyFor(session, graph.endpoint.SourceIdentity, plan); shareable {
 				session.mu.Unlock()
-				entry, coalesced, handedOff, waitErr := h.windowSharedCache.lookupOrWait(ctx, session.ctx, key)
+				entry, coalesced, handedOff, waitErr := h.windowSharedCache.LookupOrWait(ctx, session.ctx, key)
 				if waitErr != nil {
 					return empty, nil, waitErr
 				}
@@ -176,10 +177,10 @@ func (h *hlsRuntime) generatedWindowSlotResource(ctx context.Context, session *h
 					if err := transcode.ValidateGeneratedMP4SourceEndpointIdentity(source, graph.endpoint); err != nil {
 						return empty, nil, err
 					}
-					sharedBinding := entry.adaptBinding(plan)
+					sharedBinding := adaptSharedWindowBinding(entry, plan)
 					selected, valid := hlsGeneratedWindowBindingResource(sharedBinding, resource)
 					if valid {
-						pin, openErr := h.windowSharedCache.open(entry.keyHex, entry.generation, selected.artifactName, selected.artifactIdentity)
+						pin, openErr := h.windowSharedCache.Open(entry.KeyHex(), entry.Generation(), selected.artifactName, selected.artifactIdentity)
 						if openErr == nil {
 							session.mu.Lock()
 							stillValid := !session.closed && session.ctx.Err() == nil && ctx.Err() == nil &&
@@ -296,7 +297,7 @@ func (h *hlsRuntime) generatedWindowSlotResource(ctx context.Context, session *h
 		// coalesce without consuming a duplicate transcode slot.
 		if sharedFlight == nil {
 			if key, shareable := h.generatedWindowSharedKeyFor(session, graph.endpoint.SourceIdentity, plan); shareable {
-				existing, claimed, active := h.windowSharedCache.tryClaimInflight(key)
+				existing, claimed, active := h.windowSharedCache.TryClaimInflight(key)
 				if existing != nil {
 					session.mu.Unlock()
 					releaseReservation()
@@ -306,10 +307,10 @@ func (h *hlsRuntime) generatedWindowSlotResource(ctx context.Context, session *h
 					session.mu.Unlock()
 					releaseReservation()
 					waitedShared = true
-					if waitErr := waitSharedInflight(ctx, session.ctx, active.done); waitErr != nil {
+					if waitErr := hlsruntime.WaitSharedInflight(ctx, session.ctx, active.Done()); waitErr != nil {
 						return empty, nil, waitErr
 					}
-					if !h.windowSharedCache.has(key) {
+					if !h.windowSharedCache.Has(key) {
 						h.windowMetrics.sharedLeaderHandoffs.Add(1)
 					}
 					continue
@@ -358,8 +359,8 @@ func generatedWindowCacheMiss(err error) bool {
 
 // The gate remains owned through exact orphan cancellation, before another
 // admission can reuse the same manager spec. No partial producer is attached.
-func (h *hlsRuntime) runGeneratedWindowSlotAdmission(session *hlsSession, graph *hlsGeneratedWindowGraph, pending *hlsAdmission, gate *hlsAdmissionGate, source *os.File, sourceInfo media.Info, sharedKey hlsGeneratedWindowSharedKey, sharedFlight *hlsGeneratedWindowSharedInflight) {
-	defer h.windowSharedCache.finishInflight(sharedKey, sharedFlight)
+func (h *hlsRuntime) runGeneratedWindowSlotAdmission(session *hlsSession, graph *hlsGeneratedWindowGraph, pending *hlsAdmission, gate *hlsAdmissionGate, source *os.File, sourceInfo media.Info, sharedKey hlsruntime.GeneratedWindowSharedKey, sharedFlight *hlsruntime.GeneratedWindowSharedInflight) {
+	defer h.windowSharedCache.FinishInflight(sharedKey, sharedFlight)
 	defer h.releaseAdmission(session.key, gate)
 	defer pending.playbackReference.release()
 	defer pending.stopSession()
@@ -381,7 +382,7 @@ func (h *hlsRuntime) runGeneratedWindowSlotAdmission(session *hlsSession, graph 
 		started := time.Now()
 		record, binding, err = h.closedGeneratedWindow(pending.ctx, session, graph, source, graph.endpoint, pending.spec.Plan, sourceInfo)
 		h.windowMetrics.recordSlotProduce(time.Since(started), err)
-		if err == nil && sharedKey.schemaVersion != 0 && record.ID != "" {
+		if err == nil && sharedKey.Valid() && record.ID != "" {
 			h.publishGeneratedWindowSharedSlot(session.key.scope, sharedKey, record.ID, binding)
 		}
 	}
@@ -548,14 +549,14 @@ func (h *hlsRuntime) hasCachedGeneratedWindowSlot(session *hlsSession, graphID s
 		return duration, true
 	}
 	if checkShared {
-		if key, ok := h.generatedWindowSharedKeyFor(session, sourceIdentity, sharedPlan); ok && h.windowSharedCache.has(key) {
+		if key, ok := h.generatedWindowSharedKeyFor(session, sourceIdentity, sharedPlan); ok && h.windowSharedCache.Has(key) {
 			return duration, true
 		}
 	}
 	return 0, false
 }
 
-func (h *hlsRuntime) openCachedGeneratedWindowResource(ctx context.Context, session *hlsSession, graphID string, resource hlsGeneratedWindowResource) (hlsGeneratedWindowBinding, hlsArtifactReader, bool, error) {
+func (h *hlsRuntime) openCachedGeneratedWindowResource(ctx context.Context, session *hlsSession, graphID string, resource hlsGeneratedWindowResource) (hlsGeneratedWindowBinding, hlsruntime.ArtifactReader, bool, error) {
 	var empty hlsGeneratedWindowBinding
 	if h == nil || session == nil || graphID == "" {
 		return empty, nil, false, transcode.ErrInvalidOptions
@@ -594,16 +595,16 @@ func (h *hlsRuntime) openCachedGeneratedWindowResource(ctx context.Context, sess
 		if !shareable {
 			return empty, nil, false, nil
 		}
-		entry := h.windowSharedCache.lookup(key)
+		entry := h.windowSharedCache.Lookup(key)
 		if entry == nil {
 			return empty, nil, false, nil
 		}
-		sharedBinding := entry.adaptBinding(sharedPlan)
+		sharedBinding := adaptSharedWindowBinding(entry, sharedPlan)
 		selected, valid := hlsGeneratedWindowBindingResource(sharedBinding, resource)
 		if !valid {
 			return empty, nil, false, nil
 		}
-		pin, openErr := h.windowSharedCache.open(entry.keyHex, entry.generation, selected.artifactName, selected.artifactIdentity)
+		pin, openErr := h.windowSharedCache.Open(entry.KeyHex(), entry.Generation(), selected.artifactName, selected.artifactIdentity)
 		if openErr != nil {
 			return empty, nil, false, nil
 		}
@@ -656,7 +657,7 @@ func (h *hlsRuntime) openCachedGeneratedWindowResource(ctx context.Context, sess
 	return empty, nil, false, nil
 }
 
-func (h *hlsRuntime) verifyGeneratedWindowDirectPin(ctx context.Context, session *hlsSession, graphID string, binding hlsGeneratedWindowBinding, pin hlsArtifactReader) (os.FileInfo, error) {
+func (h *hlsRuntime) verifyGeneratedWindowDirectPin(ctx context.Context, session *hlsSession, graphID string, binding hlsGeneratedWindowBinding, pin hlsruntime.ArtifactReader) (os.FileInfo, error) {
 	if pin == nil {
 		return nil, transcode.ErrOutputUnavailable
 	}

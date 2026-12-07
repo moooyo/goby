@@ -16,6 +16,7 @@ import (
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/playback"
 	"github.com/moooyo/goby/internal/subtitle"
+	"github.com/moooyo/goby/internal/subtitlecache"
 	"github.com/moooyo/goby/internal/transcode"
 )
 
@@ -27,11 +28,11 @@ func hlsSubtitleExtractionWait(header http.Header) time.Duration {
 		for _, preference := range strings.Split(value, ",") {
 			token, _, _ := strings.Cut(preference, ";")
 			if strings.EqualFold(strings.TrimSpace(token), "respond-async") {
-				return subtitleExtractionFastWait
+				return subtitlecache.FastWait
 			}
 		}
 	}
-	return subtitleExtractionNativeWait
+	return subtitlecache.NativeWait
 }
 
 func (s *Server) serveGeneratedHLSSubtitle(w http.ResponseWriter, r *http.Request, session *hlsSession, input *os.File, sourceInfo media.Info, start int64, slot int, sequence int64, view playback.HLSSubtitleView, producerID, graphID string) (delivered, subtitleOnlyFailure bool, admissionErr error) {
@@ -46,12 +47,12 @@ func (s *Server) serveGeneratedHLSSubtitle(w http.ResponseWriter, r *http.Reques
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
 	track, ok := transcode.HLSSubtitleTrackAt(session.key.plan, slot)
-	var timing *subtitleRequestTiming
+	var timing *subtitlecache.RequestTiming
 	if ok && track.ExternalTag == "" {
 		timing = beginSubtitleRequest(w, r)
 	}
 	if timing != nil {
-		timing.window.begin()
+		timing.Window.Begin()
 	}
 	window, delta, usedGraph, err := s.hls.generatedWindowSubtitleSlot(ctx, session, input, sourceInfo, start, sequence, producerID, graphID)
 	var exists bool
@@ -65,7 +66,7 @@ func (s *Server) serveGeneratedHLSSubtitle(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	if timing != nil {
-		timing.window.endNow()
+		timing.Window.EndNow()
 	}
 	if err != nil {
 		return false, false, err
@@ -93,7 +94,7 @@ func (s *Server) serveGeneratedHLSSubtitle(w http.ResponseWriter, r *http.Reques
 		return false, !permanentHLSError(err), nil
 	}
 	if timing != nil {
-		timing.parse.begin()
+		timing.Parse.Begin()
 	}
 	var document subtitle.Document
 	if parsed != nil {
@@ -102,7 +103,7 @@ func (s *Server) serveGeneratedHLSSubtitle(w http.ResponseWriter, r *http.Reques
 		document, err = subtitle.Parse(content.Data, subtitle.Format(content.Info.Codec))
 	}
 	if timing != nil {
-		timing.parse.endNow()
+		timing.Parse.EndNow()
 	}
 	if err != nil {
 		s.logPlaybackFailure(ctx, "subtitle_render", err)
@@ -111,7 +112,7 @@ func (s *Server) serveGeneratedHLSSubtitle(w http.ResponseWriter, r *http.Reques
 	}
 	var result subtitle.Result
 	if timing != nil {
-		timing.render.begin()
+		timing.Render.Begin()
 	}
 	if sequence < 0 {
 		result, err = subtitle.RenderHLS(document, view.OffsetTicks, delta)
@@ -119,7 +120,7 @@ func (s *Server) serveGeneratedHLSSubtitle(w http.ResponseWriter, r *http.Reques
 		result, err = subtitle.RenderHLSWindow(document, max(0, window.Start), max(0, window.End), view.OffsetTicks, delta)
 	}
 	if timing != nil {
-		timing.render.endNow()
+		timing.Render.EndNow()
 	}
 	if err != nil {
 		s.logPlaybackFailure(ctx, "subtitle_render", err)
@@ -127,11 +128,11 @@ func (s *Server) serveGeneratedHLSSubtitle(w http.ResponseWriter, r *http.Reques
 		return false, true, nil
 	}
 	if timing != nil {
-		timing.revalidate.begin()
+		timing.Revalidate.Begin()
 	}
 	allowed := s.revalidateGeneratedHLS(ctx, w, r, session)
 	if timing != nil {
-		timing.revalidate.endNow()
+		timing.Revalidate.EndNow()
 	}
 	if !allowed {
 		return false, false, nil

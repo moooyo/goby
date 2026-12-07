@@ -142,6 +142,6 @@ func (s *Server) adminRuntimeHLSWindows(w http.ResponseWriter, r *http.Request) 
 	}
 	jsonResponse(w, http.StatusOK, s.hls.windowMetrics.snapshot(
 		s.hls.generatedWindowsEnabledForContext(r.Context()),
-		s.hls.windowSharedCache.cachedBytes(),
+		s.hls.windowSharedCache.CachedBytes(),
 	))
 }

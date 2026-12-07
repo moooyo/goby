@@ -34,7 +34,7 @@ func TestHTTPGeneratedWindowCrossUserReuseAfterStopAndACLIsolation(t *testing.T)
 	if prodsAfterUser1 != 2 {
 		t.Fatalf("user 1 slot productions = %d, want 2 (slots 15 and 16)", prodsAfterUser1)
 	}
-	if h.f.app.hls.windowSharedCache.cachedBytes() <= 0 {
+	if h.f.app.hls.windowSharedCache.CachedBytes() <= 0 {
 		t.Fatal("user 1 completed slots were not published into shared cache")
 	}
 
@@ -180,7 +180,7 @@ func TestHTTPGeneratedWindowCrossUserFMP4ReuseAndInflightCoalescing(t *testing.T
 		h.f.app.hls.windowMetrics.slotProductions.Load(),
 		h.f.app.hls.windowMetrics.sharedSlotHits.Load(),
 		h.f.app.hls.windowMetrics.sharedInflightCoalesced.Load(),
-		h.f.app.hls.windowSharedCache.cachedBytes(),
+		h.f.app.hls.windowSharedCache.CachedBytes(),
 	)
 }
 

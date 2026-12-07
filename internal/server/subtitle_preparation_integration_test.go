@@ -223,7 +223,7 @@ func TestHTTPSubtitlePreparationTimingsCorrelateWholeAndSegmentedASS(t *testing.
 
 	// Join the cache before inspecting the diagnostic store so every accepted
 	// settlement precedes Close's writer drain, even if a waiter finished first.
-	if err := h.f.app.subtitleExtractions.close(h.f.ctx); err != nil {
+	if err := h.f.app.subtitleExtractions.Close(h.f.ctx); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Close(); err != nil {

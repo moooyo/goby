@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 
+	"github.com/moooyo/goby/internal/hlsruntime"
 	"github.com/moooyo/goby/internal/identity"
 	"github.com/moooyo/goby/internal/transcode"
 )
@@ -119,7 +120,7 @@ func (h *hlsRuntime) maybePrefetchNextGeneratedWindowSlot(session *hlsSession, s
 	if !shareable {
 		return
 	}
-	existing, flight, active := h.windowSharedCache.tryClaimInflight(sharedKey)
+	existing, flight, active := h.windowSharedCache.TryClaimInflight(sharedKey)
 	if existing != nil || active != nil || flight == nil {
 		return
 	}
@@ -129,7 +130,7 @@ func (h *hlsRuntime) maybePrefetchNextGeneratedWindowSlot(session *hlsSession, s
 	h.mu.Lock()
 	if h.closing {
 		h.mu.Unlock()
-		h.windowSharedCache.finishInflight(sharedKey, flight)
+		h.windowSharedCache.FinishInflight(sharedKey, flight)
 		return
 	}
 	h.workers.Add(1)
@@ -141,7 +142,7 @@ func (h *hlsRuntime) maybePrefetchNextGeneratedWindowSlot(session *hlsSession, s
 		!graph.published || session.demand.paused || session.admission != nil || graph.prefetchCancel != nil {
 		session.mu.Unlock()
 		prefetchCancel()
-		h.windowSharedCache.finishInflight(sharedKey, flight)
+		h.windowSharedCache.FinishInflight(sharedKey, flight)
 		h.workers.Done()
 		return
 	}
@@ -158,14 +159,14 @@ func (h *hlsRuntime) runGeneratedWindowPrefetch(
 	graph *hlsGeneratedWindowGraph,
 	slotNumber int,
 	plan transcode.Plan,
-	sharedKey hlsGeneratedWindowSharedKey,
-	flight *hlsGeneratedWindowSharedInflight,
+	sharedKey hlsruntime.GeneratedWindowSharedKey,
+	flight *hlsruntime.GeneratedWindowSharedInflight,
 	ctx context.Context,
 	cancel context.CancelFunc,
 	principal identity.Principal,
 ) {
 	defer h.workers.Done()
-	defer h.windowSharedCache.finishInflight(sharedKey, flight)
+	defer h.windowSharedCache.FinishInflight(sharedKey, flight)
 	defer cancel()
 	defer func() {
 		session.mu.Lock()

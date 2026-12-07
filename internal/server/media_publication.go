@@ -74,17 +74,17 @@ func (s *Server) retireReplacedMediaSource(ctx context.Context, itemID, sourceID
 		return library.ErrInvalidInput
 	}
 	pending := s.originals.retireSource(itemID, sourceID)
-	subtitle := s.subtitleExtractions.retireSource(itemID, sourceID)
+	subtitle := s.subtitleExtractions.RetireSource(itemID, sourceID)
 	preextractDone := s.subtitlePreextractor.retireSource(itemID, sourceID)
 	scopes := make(map[transcode.Scope]struct{})
 	var sessions []*hlsSession
 	var manager hlsJobs
 	if s.hls != nil {
 		if s.hls.keyframes != nil {
-			s.hls.keyframes.retireSource(itemID, sourceID)
+			s.hls.keyframes.RetireSource(itemID, sourceID)
 		}
 		if s.hls.windowSharedCache != nil {
-			s.hls.windowSharedCache.invalidateSource(itemID, sourceID)
+			s.hls.windowSharedCache.InvalidateSource(itemID, sourceID)
 		}
 		s.hls.mu.Lock()
 		manager = s.hls.manager
@@ -144,5 +144,5 @@ func (s *Server) retireReplacedMediaSource(ctx context.Context, itemID, sourceID
 			return errors.Join(result, ctx.Err())
 		}
 	}
-	return errors.Join(result, subtitle.waitRetirement(ctx), ctx.Err())
+	return errors.Join(result, subtitle.WaitRetirement(ctx), ctx.Err())
 }

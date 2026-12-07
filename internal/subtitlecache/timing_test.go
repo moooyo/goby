@@ -1,4 +1,4 @@
-package server
+package subtitlecache
 
 import (
 	"context"
@@ -14,7 +14,7 @@ func TestSubtitlePreparationSeparatesReadAdmissionAndCleanup(t *testing.T) {
 	for _, admitted := range []bool{false, true} {
 		t.Run(map[bool]string{false: "cancelled", true: "admitted"}[admitted], func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				var timing subtitleExtractionTiming
+				var timing ExtractionTiming
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
 				waiting, grant := make(chan struct{}), make(chan struct{})
@@ -22,7 +22,7 @@ func TestSubtitlePreparationSeparatesReadAdmissionAndCleanup(t *testing.T) {
 				const admissionTime, readTime, cleanupTime = 28 * time.Millisecond, 37 * time.Millisecond, 11 * time.Millisecond
 				var ran bool
 				go func() {
-					finished <- timing.runRead(ctx, func(ctx context.Context, work func(context.Context) error) error {
+					finished <- timing.RunRead(ctx, func(ctx context.Context, work func(context.Context) error) error {
 						close(waiting)
 						select {
 						case <-ctx.Done():
@@ -37,8 +37,8 @@ func TestSubtitlePreparationSeparatesReadAdmissionAndCleanup(t *testing.T) {
 						ran = true
 						start := time.Now()
 						time.Sleep(readTime)
-						timing.media.Process = media.SubtitlePhaseTime{Measured: true, Elapsed: time.Since(start)}
-						timing.cleanupStarted()
+						timing.Media.Process = media.SubtitlePhaseTime{Measured: true, Elapsed: time.Since(start)}
+						timing.CleanupStarted()
 						return nil
 					})
 				}()
@@ -50,12 +50,12 @@ func TestSubtitlePreparationSeparatesReadAdmissionAndCleanup(t *testing.T) {
 					cancel()
 				}
 				err := <-finished
-				timing.cleanupFinished()
+				timing.CleanupFinished()
 				if ran != admitted || admitted && err != nil || !admitted && !errors.Is(err, context.Canceled) {
 					t.Fatalf("read admission changed callback or cancellation: ran=%v error=%v", ran, err)
 				}
 				fields := make(map[string]int64)
-				for _, attr := range timing.appendRead(nil) {
+				for _, attr := range timing.AppendRead(nil) {
 					fields[attr.Key] = attr.Value.Int64()
 				}
 				if fields["read_admission_ms"] != admissionTime.Milliseconds() {

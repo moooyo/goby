@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/diagnostics"
+	"github.com/moooyo/goby/internal/subtitlecache"
 )
 
 func requestLoggingServer() (*Server, *bytes.Buffer) {
@@ -96,9 +97,9 @@ func TestRequestLoggingDistinguishesSubtitleReadinessFromHTTPDelivery(t *testing
 			r.Pattern = "GET /emby/Videos/{Id}/hls2/{PlaylistId}/{Artifact}"
 			w, complete := server.beginRequestLogging(httptest.NewRecorder(), r)
 			if timing := beginSubtitleRequest(w, r); timing != nil {
-				timing.embedded = true
-				timing.noteCache(subtitleCacheObservation{id: id, lookup: "hit", readyAt: w.started.Add(tc.delta)}, nil)
-				timing.render = subtitleSpan{w.started, w.started}
+				timing.Embedded = true
+				timing.NoteCache(subtitlecache.CacheObservation{ID: id, Lookup: "hit", ReadyAt: w.started.Add(tc.delta)}, nil)
+				timing.Render = subtitlecache.Span{Start: w.started, End: w.started}
 			}
 			if tc.status != 0 {
 				w.WriteHeader(tc.status)

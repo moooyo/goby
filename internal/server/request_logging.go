@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/diagnostics"
+	"github.com/moooyo/goby/internal/subtitlecache"
 )
 
 // requestLogWriter counts only bytes accepted by ResponseWriter. Bytes written
@@ -22,7 +23,17 @@ type requestLogWriter struct {
 	aborted  bool
 	failed   bool
 	hijacked bool
-	subtitle *subtitleRequestTiming
+	subtitle *subtitlecache.RequestTiming
+}
+
+// Log only on the middleware's own request. Do not copy its writer, timing,
+// or cancellation lifetime into an extraction entry.
+func beginSubtitleRequest(w http.ResponseWriter, r *http.Request) *subtitlecache.RequestTiming {
+	if w, ok := w.(*requestLogWriter); ok && r.Method == http.MethodGet && w.subtitle == nil {
+		w.subtitle = &subtitlecache.RequestTiming{}
+		return w.subtitle
+	}
+	return nil
 }
 
 func (w *requestLogWriter) Header() http.Header { return w.writer.Header() }
@@ -154,7 +165,7 @@ func (s *Server) beginRequestLogging(w http.ResponseWriter, r *http.Request) (*r
 			attrs = append(attrs, slog.String("method", r.Method))
 		}
 		if s.log != nil {
-			attrs = response.subtitle.append(attrs, response.started)
+			attrs = response.subtitle.Append(attrs, response.started)
 			// Request cancellation must not suppress its final diagnostic record.
 			// No request context, URL, headers, body, or error text reaches logging.
 			logCtx := context.Background()

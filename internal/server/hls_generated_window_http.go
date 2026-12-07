@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/moooyo/goby/internal/hlsruntime"
 	"github.com/moooyo/goby/internal/identity"
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/playback"
@@ -166,7 +167,7 @@ func (s *Server) serveGeneratedWindowResourceAdmission(w http.ResponseWriter, r 
 	policyDelivered = s.serveGeneratedWindowDirectArtifact(w, r, work, session, graphID, binding, pin, resource == "Audio")
 }
 
-func (s *Server) serveGeneratedWindowDirectArtifact(w http.ResponseWriter, r *http.Request, work context.Context, session *hlsSession, graphID string, binding hlsGeneratedWindowBinding, pin hlsArtifactReader, audioOnly bool) bool {
+func (s *Server) serveGeneratedWindowDirectArtifact(w http.ResponseWriter, r *http.Request, work context.Context, session *hlsSession, graphID string, binding hlsGeneratedWindowBinding, pin hlsruntime.ArtifactReader, audioOnly bool) bool {
 	info, err := s.hls.verifyGeneratedWindowDirectPin(work, session, graphID, binding, pin)
 	if err != nil {
 		s.hlsError(w, r, err)

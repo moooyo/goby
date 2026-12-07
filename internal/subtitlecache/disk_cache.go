@@ -1,4 +1,4 @@
-package server
+package subtitlecache
 
 import (
 	"crypto/rand"
@@ -21,21 +21,25 @@ import (
 )
 
 const (
+	// BundleSuffix is the filename extension used for sealed on-disk subtitle bundles.
+	BundleSuffix = ".goby-sub-bundle"
+	// DiskCacheMaxEntries is the default maximum number of bundles retained on disk.
+	DiskCacheMaxEntries = 4096
+
 	subtitleBundleMagic             = "GOBYSUB1"
 	subtitleBundleHeaderLen         = 12 // 8-byte magic + 4-byte uint32 manifest length
 	subtitleBundleVersion           = 1
 	subtitleBundleMaxManifestBytes  = 64 << 10
 	subtitleBundleMaxFileBytes      = int64(media.MaxMultiTrackSubtitleExtractionTotalBytes) + subtitleBundleMaxManifestBytes + subtitleBundleHeaderLen
-	subtitleBundleSuffix            = ".goby-sub-bundle"
 	subtitleBundleTmpPrefix         = ".tmp-"
-	subtitleDiskCacheMaxEntries     = 4096
 	subtitleDiskCacheTouchInterval  = 5 * time.Minute
 	subtitleToolDigestMaxExecutable = 256 << 20
 )
 
 var subtitleBundleNamePattern = regexp.MustCompile(`^[0-9a-f]{64}\.goby-sub-bundle$`)
 
-type subtitleDiskTrack struct {
+// Track represents one extracted, validated subtitle track stored inside a bundle.
+type Track struct {
 	Index  int
 	Codec  string
 	Format string
@@ -69,11 +73,11 @@ type subtitleDiskEntryMeta struct {
 	touched time.Time
 }
 
-// subtitleDiskCache stores validated, self-verifying embedded subtitle bundles
-// under a private os.Root directory. Authorization and source-version checks
-// always remain the caller's responsibility; corrupt or unreadable cache files
-// are removed and transparently fall back to live extraction.
-type subtitleDiskCache struct {
+// DiskCache stores validated, self-verifying embedded subtitle bundles under a
+// private os.Root directory. Authorization and source-version checks always
+// remain the caller's responsibility; corrupt or unreadable cache files are
+// removed and transparently fall back to live extraction.
+type DiskCache struct {
 	mu         sync.Mutex
 	root       *os.Root
 	dir        string
@@ -95,12 +99,14 @@ var subtitleToolDigestCache struct {
 	entries map[string]subtitleToolDigestEntry
 }
 
-func subtitleExtractionToolDigest(path string, info os.FileInfo) (string, bool) {
+// ExtractionToolDigest computes and caches the SHA-256 hex digest of a regular
+// extraction executable witnessed by info.
+func ExtractionToolDigest(path string, info os.FileInfo) (string, bool) {
 	if path == "" || info == nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > subtitleToolDigestMaxExecutable {
 		return "", false
 	}
 	subtitleToolDigestCache.mu.Lock()
-	if cached, ok := subtitleToolDigestCache.entries[path]; ok && sameSubtitleExtractionTool(cached.info, info) {
+	if cached, ok := subtitleToolDigestCache.entries[path]; ok && SameExtractionTool(cached.info, info) {
 		subtitleToolDigestCache.mu.Unlock()
 		return cached.digest, true
 	}
@@ -112,7 +118,7 @@ func subtitleExtractionToolDigest(path string, info os.FileInfo) (string, bool) 
 	}
 	defer file.Close()
 	opened, err := file.Stat()
-	if err != nil || !sameSubtitleExtractionTool(opened, info) {
+	if err != nil || !SameExtractionTool(opened, info) {
 		return "", false
 	}
 	hasher := sha256.New()
@@ -121,7 +127,7 @@ func subtitleExtractionToolDigest(path string, info os.FileInfo) (string, bool) 
 		return "", false
 	}
 	after, err := file.Stat()
-	if err != nil || !sameSubtitleExtractionTool(after, info) {
+	if err != nil || !SameExtractionTool(after, info) {
 		return "", false
 	}
 	digest := hex.EncodeToString(hasher.Sum(nil))
@@ -134,7 +140,9 @@ func subtitleExtractionToolDigest(path string, info os.FileInfo) (string, bool) 
 	return digest, true
 }
 
-func subtitleDiskKey(item, source string, version library.MediaSourceReadVersion, toolDigest string) string {
+// DiskKey builds the content-addressed bundle key for a versioned media source
+// and extraction tool digest.
+func DiskKey(item, source string, version library.MediaSourceReadVersion, toolDigest string) string {
 	token := version.CacheToken()
 	if item == "" || source == "" || token == "" || toolDigest == "" {
 		return ""
@@ -149,7 +157,8 @@ func subtitleDiskSourceKey(item, source string) string {
 	return item + "\x00" + source
 }
 
-func openSubtitleDiskCache(dir string, maxBytes int64, maxEntries int) (*subtitleDiskCache, error) {
+// OpenDiskCache initializes a durable subtitle bundle cache rooted at dir.
+func OpenDiskCache(dir string, maxBytes int64, maxEntries int) (*DiskCache, error) {
 	if dir == "" {
 		return nil, nil
 	}
@@ -157,7 +166,7 @@ func openSubtitleDiskCache(dir string, maxBytes int64, maxEntries int) (*subtitl
 		return nil, errors.New("subtitle disk cache max bytes must be positive")
 	}
 	if maxEntries <= 0 {
-		maxEntries = subtitleDiskCacheMaxEntries
+		maxEntries = DiskCacheMaxEntries
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
@@ -176,7 +185,7 @@ func openSubtitleDiskCache(dir string, maxBytes int64, maxEntries int) (*subtitl
 	if err != nil {
 		return nil, err
 	}
-	c := &subtitleDiskCache{
+	c := &DiskCache{
 		root:       root,
 		dir:        dir,
 		maxBytes:   maxBytes,
@@ -191,7 +200,15 @@ func openSubtitleDiskCache(dir string, maxBytes int64, maxEntries int) (*subtitl
 	return c, nil
 }
 
-func (c *subtitleDiskCache) scanStartup() error {
+// Dir returns the root directory path backing this disk cache.
+func (c *DiskCache) Dir() string {
+	if c == nil {
+		return ""
+	}
+	return c.dir
+}
+
+func (c *DiskCache) scanStartup() error {
 	dirFile, err := c.root.Open(".")
 	if err != nil {
 		return err
@@ -210,7 +227,7 @@ func (c *subtitleDiskCache) scanStartup() error {
 		if !subtitleBundleNamePattern.MatchString(name) {
 			continue
 		}
-		key := strings.TrimSuffix(name, subtitleBundleSuffix)
+		key := strings.TrimSuffix(name, BundleSuffix)
 		info, err := c.root.Lstat(name)
 		if err != nil || !info.Mode().IsRegular() || info.Size() <= subtitleBundleHeaderLen || info.Size() > subtitleBundleMaxFileBytes {
 			_ = c.root.Remove(name)
@@ -235,7 +252,7 @@ func (c *subtitleDiskCache) scanStartup() error {
 	return nil
 }
 
-func (c *subtitleDiskCache) readManifestLocked(name, expectedKey string, fileSize int64) (subtitleBundleManifest, bool) {
+func (c *DiskCache) readManifestLocked(name, expectedKey string, fileSize int64) (subtitleBundleManifest, bool) {
 	file, err := c.root.Open(name)
 	if err != nil {
 		return subtitleBundleManifest{}, false
@@ -273,7 +290,7 @@ func (c *subtitleDiskCache) readManifestLocked(name, expectedKey string, fileSiz
 	return manifest, true
 }
 
-func (c *subtitleDiskCache) addMetaLocked(meta *subtitleDiskEntryMeta) {
+func (c *DiskCache) addMetaLocked(meta *subtitleDiskEntryMeta) {
 	if existing, ok := c.entries[meta.key]; ok {
 		c.removeMetaLocked(existing)
 	}
@@ -290,7 +307,7 @@ func (c *subtitleDiskCache) addMetaLocked(meta *subtitleDiskEntryMeta) {
 	}
 }
 
-func (c *subtitleDiskCache) removeMetaLocked(meta *subtitleDiskEntryMeta) {
+func (c *DiskCache) removeMetaLocked(meta *subtitleDiskEntryMeta) {
 	delete(c.entries, meta.key)
 	c.totalBytes -= meta.size
 	if c.totalBytes < 0 {
@@ -307,7 +324,7 @@ func (c *subtitleDiskCache) removeMetaLocked(meta *subtitleDiskEntryMeta) {
 	}
 }
 
-func (c *subtitleDiskCache) evictLocked() {
+func (c *DiskCache) evictLocked() {
 	if c.totalBytes <= c.maxBytes && len(c.entries) <= c.maxEntries {
 		return
 	}
@@ -325,21 +342,21 @@ func (c *subtitleDiskCache) evictLocked() {
 		if c.totalBytes <= c.maxBytes && len(c.entries) <= c.maxEntries {
 			break
 		}
-		_ = c.root.Remove(m.key + subtitleBundleSuffix)
+		_ = c.root.Remove(m.key + BundleSuffix)
 		c.removeMetaLocked(m)
 	}
 }
 
 // Get loads and verifies one track from a durable subtitle bundle. Any corrupt
 // or truncated bundle is purged so the caller transparently falls back.
-func (c *subtitleDiskCache) Get(key string, index int, codec, format string) ([]byte, bool) {
+func (c *DiskCache) Get(key string, index int, codec, format string) ([]byte, bool) {
 	data, _, ok := c.GetWithDigest(key, index, codec, format)
 	return data, ok
 }
 
 // GetWithDigest loads and verifies one track from a durable subtitle bundle,
 // returning its verified SHA-256 hex digest alongside the raw bytes.
-func (c *subtitleDiskCache) GetWithDigest(key string, index int, codec, format string) ([]byte, string, bool) {
+func (c *DiskCache) GetWithDigest(key string, index int, codec, format string) ([]byte, string, bool) {
 	if c == nil || key == "" {
 		return nil, "", false
 	}
@@ -352,7 +369,7 @@ func (c *subtitleDiskCache) GetWithDigest(key string, index int, codec, format s
 	if !ok {
 		return nil, "", false
 	}
-	name := key + subtitleBundleSuffix
+	name := key + BundleSuffix
 	data, digest, matched, corrupt := c.readTrackLocked(name, key, index, codec, format)
 	if corrupt {
 		_ = c.root.Remove(name)
@@ -372,7 +389,7 @@ func (c *subtitleDiskCache) GetWithDigest(key string, index int, codec, format s
 	return data, digest, true
 }
 
-func (c *subtitleDiskCache) readTrackLocked(name, expectedKey string, index int, codec, format string) (data []byte, digest string, matched bool, corrupt bool) {
+func (c *DiskCache) readTrackLocked(name, expectedKey string, index int, codec, format string) (data []byte, digest string, matched bool, corrupt bool) {
 	file, err := c.root.Open(name)
 	if err != nil {
 		return nil, "", false, true
@@ -422,7 +439,7 @@ func (c *subtitleDiskCache) readTrackLocked(name, expectedKey string, index int,
 	return nil, "", false, false
 }
 
-func (c *subtitleDiskCache) readUnreplacedTracksLocked(name, expectedKey string, replaced map[string]struct{}, trackID func(subtitleDiskTrack) string) []subtitleDiskTrack {
+func (c *DiskCache) readUnreplacedTracksLocked(name, expectedKey string, replaced map[string]struct{}, trackID func(Track) string) []Track {
 	file, err := c.root.Open(name)
 	if err != nil {
 		return nil
@@ -458,14 +475,14 @@ func (c *subtitleDiskCache) readUnreplacedTracksLocked(name, expectedKey string,
 		if tr.Offset < 0 || tr.Length <= 0 || tr.Length > int64(media.MaxSubtitleExtractionBytes) || tr.Offset+tr.Length > payloadLen {
 			return nil
 		}
-		if _, skip := replaced[trackID(subtitleDiskTrack{Index: tr.Index, Codec: tr.Codec, Format: tr.Format})]; !skip {
+		if _, skip := replaced[trackID(Track{Index: tr.Index, Codec: tr.Codec, Format: tr.Format})]; !skip {
 			keep = append(keep, tr)
 		}
 	}
 	if len(keep) == 0 {
 		return nil
 	}
-	out := make([]subtitleDiskTrack, 0, len(keep))
+	out := make([]Track, 0, len(keep))
 	for _, tr := range keep {
 		data := make([]byte, tr.Length)
 		if n, err := file.ReadAt(data, payloadOffset+tr.Offset); err != nil || int64(n) != tr.Length {
@@ -475,7 +492,7 @@ func (c *subtitleDiskCache) readUnreplacedTracksLocked(name, expectedKey string,
 		if hex.EncodeToString(sum[:]) != tr.SHA256 {
 			return nil
 		}
-		out = append(out, subtitleDiskTrack{Index: tr.Index, Codec: tr.Codec, Format: tr.Format, Data: data, SHA256: tr.SHA256})
+		out = append(out, Track{Index: tr.Index, Codec: tr.Codec, Format: tr.Format, Data: data, SHA256: tr.SHA256})
 	}
 	return out
 }
@@ -485,7 +502,7 @@ func (c *subtitleDiskCache) readUnreplacedTracksLocked(name, expectedKey string,
 // track fallback or >31-track sources), existing non-overlapping tracks are
 // preserved. Callers may treat disk write failures as best-effort degradation
 // without failing subtitle delivery.
-func (c *subtitleDiskCache) Put(key, item, source string, tracks []subtitleDiskTrack) error {
+func (c *DiskCache) Put(key, item, source string, tracks []Track) error {
 	if c == nil || key == "" || len(tracks) == 0 {
 		return nil
 	}
@@ -495,7 +512,7 @@ func (c *subtitleDiskCache) Put(key, item, source string, tracks []subtitleDiskT
 		return err
 	}
 	tmpName := subtitleBundleTmpPrefix + hex.EncodeToString(rnd[:])
-	finalName := key + subtitleBundleSuffix
+	finalName := key + BundleSuffix
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -503,9 +520,9 @@ func (c *subtitleDiskCache) Put(key, item, source string, tracks []subtitleDiskT
 		return errors.New("subtitle disk cache closed")
 	}
 
-	merged := make([]subtitleDiskTrack, 0, len(tracks))
+	merged := make([]Track, 0, len(tracks))
 	seen := make(map[string]struct{}, len(tracks))
-	trackID := func(tr subtitleDiskTrack) string {
+	trackID := func(tr Track) string {
 		return fmt.Sprintf("%d\x00%s\x00%s", tr.Index, tr.Codec, tr.Format)
 	}
 	for _, tr := range tracks {
@@ -610,7 +627,7 @@ func (c *subtitleDiskCache) Put(key, item, source string, tracks []subtitleDiskT
 }
 
 // Remove deletes one durable bundle entry from disk and the in-memory index.
-func (c *subtitleDiskCache) Remove(key string) {
+func (c *DiskCache) Remove(key string) {
 	if c == nil || key == "" {
 		return
 	}
@@ -619,14 +636,14 @@ func (c *subtitleDiskCache) Remove(key string) {
 	if c.closed {
 		return
 	}
-	_ = c.root.Remove(key + subtitleBundleSuffix)
+	_ = c.root.Remove(key + BundleSuffix)
 	if meta := c.entries[key]; meta != nil {
 		c.removeMetaLocked(meta)
 	}
 }
 
 // RetireSource removes all durable bundles associated with an invalidated media source.
-func (c *subtitleDiskCache) RetireSource(item, source string) {
+func (c *DiskCache) RetireSource(item, source string) {
 	if c == nil || item == "" || source == "" {
 		return
 	}
@@ -645,14 +662,15 @@ func (c *subtitleDiskCache) RetireSource(item, source string) {
 		toRemove = append(toRemove, k)
 	}
 	for _, k := range toRemove {
-		_ = c.root.Remove(k + subtitleBundleSuffix)
+		_ = c.root.Remove(k + BundleSuffix)
 		if meta := c.entries[k]; meta != nil {
 			c.removeMetaLocked(meta)
 		}
 	}
 }
 
-func (c *subtitleDiskCache) Close() error {
+// Close closes the underlying os.Root handle.
+func (c *DiskCache) Close() error {
 	if c == nil {
 		return nil
 	}
@@ -670,7 +688,8 @@ func (c *subtitleDiskCache) Close() error {
 	return nil
 }
 
-func (c *subtitleDiskCache) stats() (entries int, totalBytes int64) {
+// Stats returns the current entry count and total retained bytes on disk.
+func (c *DiskCache) Stats() (entries int, totalBytes int64) {
 	if c == nil {
 		return 0, 0
 	}
@@ -679,7 +698,8 @@ func (c *subtitleDiskCache) stats() (entries int, totalBytes int64) {
 	return len(c.entries), c.totalBytes
 }
 
-func (c *subtitleDiskCache) Has(key string) bool {
+// Has reports whether a bundle for key is currently indexed in the disk cache.
+func (c *DiskCache) Has(key string) bool {
 	if c == nil || key == "" {
 		return false
 	}
@@ -692,7 +712,9 @@ func (c *subtitleDiskCache) Has(key string) bool {
 	return ok
 }
 
-func (c *subtitleDiskCache) highWaterReached(percent int) bool {
+// HighWaterReached reports whether retained bytes or entry count have reached
+// percent of the configured disk cache limits.
+func (c *DiskCache) HighWaterReached(percent int) bool {
 	if c == nil || percent <= 0 || percent > 100 {
 		return true
 	}

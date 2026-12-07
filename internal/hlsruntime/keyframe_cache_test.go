@@ -1,4 +1,4 @@
-package server
+package hlsruntime
 
 import (
 	"context"
@@ -10,15 +10,15 @@ import (
 )
 
 func TestHLSKeyframeCacheSingleflightReuseAndRetirement(t *testing.T) {
-	cache := newHLSKeyframeCache()
-	key := hlsKeyframeCacheKey{
-		itemID:           "item-1",
-		sourceID:         "mediasource_item-1",
-		sourceStamp:      "stamp-v1",
-		videoStreamIndex: 0,
-		durationTicks:    600_000_000,
-		toolPath:         "/usr/bin/ffprobe",
-		toolSize:         1024,
+	cache := NewKeyframeCache()
+	key := KeyframeCacheKey{
+		ItemID:           "item-1",
+		SourceID:         "mediasource_item-1",
+		SourceStamp:      "stamp-v1",
+		VideoStreamIndex: 0,
+		DurationTicks:    600_000_000,
+		ToolPath:         "/usr/bin/ffprobe",
+		ToolSize:         1024,
 	}
 
 	var calls atomic.Int32
@@ -43,7 +43,7 @@ func TestHLSKeyframeCacheSingleflightReuseAndRetirement(t *testing.T) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			results[idx], errs[idx] = cache.getOrProbe(context.Background(), context.Background(), key, probe)
+			results[idx], errs[idx] = cache.GetOrProbe(context.Background(), context.Background(), key, probe)
 		}(i)
 	}
 	<-started
@@ -65,28 +65,28 @@ func TestHLSKeyframeCacheSingleflightReuseAndRetirement(t *testing.T) {
 
 	// Mutating caller slice must not corrupt cached keyframes.
 	results[0][0] = 999
-	cached, err := cache.getOrProbe(context.Background(), context.Background(), key, probe)
+	cached, err := cache.GetOrProbe(context.Background(), context.Background(), key, probe)
 	if err != nil || !slices.Equal(cached, []int64{0, 60_000_000, 120_000_000}) || calls.Load() != 1 {
 		t.Fatalf("cache hit failed or mutated: keys=%v err=%v calls=%d", cached, err, calls.Load())
 	}
 
 	// Retiring source evicts cached entry so next probe runs fresh.
-	cache.retireSource("item-1", "mediasource_item-1")
-	fresh, err := cache.getOrProbe(context.Background(), context.Background(), key, probe)
+	cache.RetireSource("item-1", "mediasource_item-1")
+	fresh, err := cache.GetOrProbe(context.Background(), context.Background(), key, probe)
 	if err != nil || !slices.Equal(fresh, []int64{0, 60_000_000, 120_000_000}) || calls.Load() != 2 {
 		t.Fatalf("post-retirement probe = %v, err=%v, calls=%d (want 2)", fresh, err, calls.Load())
 	}
 }
 
 func TestHLSKeyframeCacheKeepsSharedProbeAliveWhenOneWaiterCancels(t *testing.T) {
-	cache := newHLSKeyframeCache()
-	key := hlsKeyframeCacheKey{
-		itemID:           "item-2",
-		sourceID:         "mediasource_item-2",
-		sourceStamp:      "stamp-v1",
-		videoStreamIndex: 0,
-		durationTicks:    600_000_000,
-		toolPath:         "/usr/bin/ffprobe",
+	cache := NewKeyframeCache()
+	key := KeyframeCacheKey{
+		ItemID:           "item-2",
+		SourceID:         "mediasource_item-2",
+		SourceStamp:      "stamp-v1",
+		VideoStreamIndex: 0,
+		DurationTicks:    600_000_000,
+		ToolPath:         "/usr/bin/ffprobe",
 	}
 
 	started := make(chan struct{})
@@ -104,7 +104,7 @@ func TestHLSKeyframeCacheKeepsSharedProbeAliveWhenOneWaiterCancels(t *testing.T)
 	ctxA, cancelA := context.WithCancel(context.Background())
 	doneA := make(chan error, 1)
 	go func() {
-		_, err := cache.getOrProbe(ctxA, context.Background(), key, probe)
+		_, err := cache.GetOrProbe(ctxA, context.Background(), key, probe)
 		doneA <- err
 	}()
 	<-started
@@ -112,7 +112,7 @@ func TestHLSKeyframeCacheKeepsSharedProbeAliveWhenOneWaiterCancels(t *testing.T)
 	doneB := make(chan []int64, 1)
 	errB := make(chan error, 1)
 	go func() {
-		keys, err := cache.getOrProbe(context.Background(), context.Background(), key, probe)
+		keys, err := cache.GetOrProbe(context.Background(), context.Background(), key, probe)
 		doneB <- keys
 		errB <- err
 	}()

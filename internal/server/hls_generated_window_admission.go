@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/moooyo/goby/internal/hlsruntime"
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/transcode"
 )
@@ -175,8 +176,8 @@ func (h *hlsRuntime) generatedGraphSourceEvidence(ctx context.Context, session *
 	if !transcode.GeneratedWindowClosureEligible(session.key.plan) && transcode.GeneratedWindowAVEligible(session.key.plan) {
 		return h.generatedAVGraphSourceEvidence(ctx, session, input, sourceInfo, start)
 	}
-	probeSource := func(probeCtx context.Context) (hlsGeneratedWindowSourceEvidence, error) {
-		var empty hlsGeneratedWindowSourceEvidence
+	probeSource := func(probeCtx context.Context) (hlsruntime.GeneratedWindowSourceEvidence, error) {
+		var empty hlsruntime.GeneratedWindowSourceEvidence
 		select {
 		case h.probes <- struct{}{}:
 		case <-probeCtx.Done():
@@ -253,44 +254,44 @@ func (h *hlsRuntime) generatedGraphSourceEvidence(ctx context.Context, session *
 		if err := transcode.ValidateGeneratedMP4SourceEndpointIdentity(input, endpoint); err != nil {
 			return empty, err
 		}
-		return hlsGeneratedWindowSourceEvidence{
-			endpoint:  endpoint,
-			timeline:  timeline,
-			zeroRange: zeroRange,
-			tailRange: tailRange,
+		return hlsruntime.GeneratedWindowSourceEvidence{
+			Endpoint:  endpoint,
+			Timeline:  timeline,
+			ZeroRange: zeroRange,
+			TailRange: tailRange,
 		}, nil
 	}
 
-	var evidence hlsGeneratedWindowSourceEvidence
-	var cacheKey hlsGeneratedWindowSourceCacheKey
+	var evidence hlsruntime.GeneratedWindowSourceEvidence
+	var cacheKey hlsruntime.GeneratedWindowSourceCacheKey
 	var cacheable bool
 	var err error
 	if h.windowSourceCache != nil && h.server != nil {
-		cacheKey, cacheable = hlsGeneratedWindowSourceCacheKeyFor(input, session.key.plan, sourceInfo, h.server.cfg.FFprobePath)
+		cacheKey, cacheable = hlsruntime.GeneratedWindowSourceCacheKeyFor(input, session.key.plan, sourceInfo, h.server.cfg.FFprobePath)
 	}
 	if cacheable {
-		evidence, err = h.windowSourceCache.getOrProbe(ctx, cacheKey, probeSource)
+		evidence, err = h.windowSourceCache.GetOrProbe(ctx, cacheKey, probeSource)
 		if err != nil {
 			return nil, transcode.Plan{}, err
 		}
-		if err := transcode.ValidateGeneratedMP4SourceEndpointIdentity(input, evidence.endpoint); err != nil {
-			h.windowSourceCache.invalidate(cacheKey)
+		if err := transcode.ValidateGeneratedMP4SourceEndpointIdentity(input, evidence.Endpoint); err != nil {
+			h.windowSourceCache.Invalidate(cacheKey)
 			return nil, transcode.Plan{}, err
 		}
 		// Re-check pure in-memory timeline eligibility against this session's
 		// exact plan and sourceInfo on every cache hit.
-		timeline, err := hlsGeneratedWindowTimeline(session.key.plan, sourceInfo, evidence.endpoint)
+		timeline, err := hlsGeneratedWindowTimeline(session.key.plan, sourceInfo, evidence.Endpoint)
 		if err != nil {
 			return nil, transcode.Plan{}, err
 		}
-		evidence.timeline = timeline
+		evidence.Timeline = timeline
 	} else {
 		evidence, err = probeSource(ctx)
 		if err != nil {
 			return nil, transcode.Plan{}, err
 		}
 	}
-	endpoint, timeline := evidence.endpoint, evidence.timeline
+	endpoint, timeline := evidence.Endpoint, evidence.Timeline
 	if start < 0 || start >= endpoint.DurationTicks {
 		return nil, transcode.Plan{}, errHLSRequestInvalid
 	}
@@ -309,8 +310,8 @@ func (h *hlsRuntime) generatedGraphSourceEvidence(ctx context.Context, session *
 		basePlan:        base,
 		clockVersion:    initial.HLS.Window.NativeClockVersion,
 		slots:           make(map[int]hlsGeneratedWindowBinding),
-		zeroRange:       evidence.zeroRange,
-		tailRange:       evidence.tailRange,
+		zeroRange:       evidence.ZeroRange,
+		tailRange:       evidence.TailRange,
 		hasSourceRanges: true,
 		sourceCacheKey:  cacheKey,
 		sourceCacheable: cacheable,
@@ -374,13 +375,13 @@ func (h *hlsRuntime) runGeneratedGraphPreparation(session *hlsSession, pending *
 			pending.anchorTicks, pending.anchorEndTicks = plan.StartTicks, plan.HLS.Window.EndTicks
 			session.mu.Unlock()
 			sharedKey, shareable := h.generatedWindowSharedKeyFor(session, graph.endpoint.SourceIdentity, plan)
-			var sharedEntry *hlsGeneratedWindowSharedEntry
-			var sharedFlight *hlsGeneratedWindowSharedInflight
+			var sharedEntry *hlsruntime.GeneratedWindowSharedEntry[hlsGeneratedWindowBinding]
+			var sharedFlight *hlsruntime.GeneratedWindowSharedInflight
 			waitedShared := false
 			if shareable {
 				for {
-					var active *hlsGeneratedWindowSharedInflight
-					sharedEntry, sharedFlight, active = h.windowSharedCache.tryClaimInflight(sharedKey)
+					var active *hlsruntime.GeneratedWindowSharedInflight
+					sharedEntry, sharedFlight, active = h.windowSharedCache.TryClaimInflight(sharedKey)
 					if sharedEntry != nil || sharedFlight != nil || active == nil {
 						break
 					}
@@ -389,11 +390,11 @@ func (h *hlsRuntime) runGeneratedGraphPreparation(session *hlsSession, pending *
 					// the flight while waiting for this gate.slot.
 					releaseGateSlot()
 					waitedShared = true
-					if waitErr := waitSharedInflight(pending.ctx, session.ctx, active.done); waitErr != nil {
+					if waitErr := hlsruntime.WaitSharedInflight(pending.ctx, session.ctx, active.Done()); waitErr != nil {
 						err = waitErr
 						break
 					}
-					if !h.windowSharedCache.has(sharedKey) {
+					if !h.windowSharedCache.Has(sharedKey) {
 						h.windowMetrics.sharedLeaderHandoffs.Add(1)
 					}
 					select {
@@ -410,7 +411,7 @@ func (h *hlsRuntime) runGeneratedGraphPreparation(session *hlsSession, pending *
 					if verifyErr := transcode.ValidateGeneratedMP4SourceEndpointIdentity(input, graph.endpoint); verifyErr != nil {
 						err = verifyErr
 					} else {
-						binding = sharedEntry.adaptBinding(plan)
+						binding = adaptSharedWindowBinding(sharedEntry, plan)
 						usedShared = true
 						h.windowMetrics.recordSharedHit(plan, waitedShared)
 					}
@@ -418,7 +419,7 @@ func (h *hlsRuntime) runGeneratedGraphPreparation(session *hlsSession, pending *
 			}
 			if err == nil && !usedShared {
 				func() {
-					defer h.windowSharedCache.finishInflight(sharedKey, sharedFlight)
+					defer h.windowSharedCache.FinishInflight(sharedKey, sharedFlight)
 					started := time.Now()
 					record, binding, err = h.closedGeneratedWindow(pending.ctx, session, graph, input, graph.endpoint, plan, sourceInfo)
 					h.windowMetrics.recordSlotProduce(time.Since(started), err)

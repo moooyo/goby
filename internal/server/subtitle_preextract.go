@@ -14,6 +14,7 @@ import (
 	"github.com/moooyo/goby/internal/library"
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/subtitle"
+	"github.com/moooyo/goby/internal/subtitlecache"
 )
 
 const (
@@ -25,6 +26,17 @@ const (
 	maxPreextractFailureEntries       = 4096
 	preextractFailedFilename          = ".preextract-failed.json"
 )
+
+type subtitlePreextractHost interface {
+	subtitleDiskCache() *subtitlecache.DiskCache
+	hasForegroundSubtitleBlockingWork(ctx context.Context) bool
+	subtitleExtractionEnabled() bool
+	ffmpegPath() string
+	listEmbeddedTextSubtitleCandidatesAfter(ctx context.Context, cursor *library.SubtitlePreextractCursor, limit int) ([]library.SubtitlePreextractCandidate, *library.SubtitlePreextractCursor, error)
+	openBackgroundSubtitlePreextractSource(ctx context.Context, itemID, sourceID string) (*os.File, library.MediaFile, error)
+	prepareMediaSourceIO(ctx context.Context, source library.MediaFile) (*library.MediaSourceReadIO, error)
+	observeSubtitlePreparation(record subtitlecache.PreparationSettlement)
+}
 
 type subtitlePreextractorOptions struct {
 	idleCooldown     time.Duration
@@ -40,7 +52,7 @@ type subtitlePreextractorOptions struct {
 // playback, encoding, library scan, or cold subtitle requests. Any foreground
 // activity immediately cancels in-flight pre-extraction and resets cooldown.
 type subtitlePreextractor struct {
-	server           *Server
+	host             subtitlePreextractHost
 	ctx              context.Context
 	cancel           context.CancelFunc
 	done             chan struct{}
@@ -66,12 +78,12 @@ type subtitlePreextractor struct {
 	cursor        *library.SubtitlePreextractCursor
 }
 
-func newSubtitlePreextractor(s *Server) *subtitlePreextractor {
-	return newSubtitlePreextractorWithOptions(s, subtitlePreextractorOptions{})
+func newSubtitlePreextractor(host subtitlePreextractHost) *subtitlePreextractor {
+	return newSubtitlePreextractorWithOptions(host, subtitlePreextractorOptions{})
 }
 
-func newSubtitlePreextractorWithOptions(s *Server, opts subtitlePreextractorOptions) *subtitlePreextractor {
-	if s.subtitleExtractions == nil || s.subtitleExtractions.disk == nil {
+func newSubtitlePreextractorWithOptions(host subtitlePreextractHost, opts subtitlePreextractorOptions) *subtitlePreextractor {
+	if host == nil || host.subtitleDiskCache() == nil {
 		return nil
 	}
 	if opts.idleCooldown <= 0 {
@@ -91,11 +103,11 @@ func newSubtitlePreextractorWithOptions(s *Server, opts subtitlePreextractorOpti
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	var failedPath string
-	if s.subtitleExtractions.disk.dir != "" {
-		failedPath = filepath.Join(s.subtitleExtractions.disk.dir, preextractFailedFilename)
+	if dir := host.subtitleDiskCache().Dir(); dir != "" {
+		failedPath = filepath.Join(dir, preextractFailedFilename)
 	}
 	p := &subtitlePreextractor{
-		server:           s,
+		host:             host,
 		ctx:              ctx,
 		cancel:           cancel,
 		done:             make(chan struct{}),
@@ -114,6 +126,54 @@ func newSubtitlePreextractorWithOptions(s *Server, opts subtitlePreextractorOpti
 	p.loadPersistedFailures()
 	go p.run()
 	return p
+}
+
+func (s *Server) subtitleDiskCache() *subtitlecache.DiskCache {
+	if s == nil || s.subtitleExtractions == nil {
+		return nil
+	}
+	return s.subtitleExtractions.Disk()
+}
+
+func (s *Server) hasForegroundSubtitleBlockingWork(ctx context.Context) bool {
+	if s.subtitleExtractions.HasActiveWork() {
+		return true
+	}
+	if s.originals != nil && s.originals.hasActiveStreams() {
+		return true
+	}
+	if s.hls != nil {
+		s.hls.mu.Lock()
+		activeHLS := len(s.hls.sessions) > 0
+		s.hls.mu.Unlock()
+		if activeHLS {
+			return true
+		}
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	busy, err := s.library.HasActiveForegroundMediaWork(checkCtx)
+	return err != nil || busy
+}
+
+func (s *Server) subtitleExtractionEnabled() bool {
+	return s.currentSettingsSnapshot().Transcoding.EnableSubtitleExtraction
+}
+
+func (s *Server) ffmpegPath() string {
+	return s.cfg.FFmpegPath
+}
+
+func (s *Server) listEmbeddedTextSubtitleCandidatesAfter(ctx context.Context, cursor *library.SubtitlePreextractCursor, limit int) ([]library.SubtitlePreextractCandidate, *library.SubtitlePreextractCursor, error) {
+	return s.library.ListEmbeddedTextSubtitleCandidatesAfter(ctx, cursor, limit)
+}
+
+func (s *Server) openBackgroundSubtitlePreextractSource(ctx context.Context, itemID, sourceID string) (*os.File, library.MediaFile, error) {
+	return s.library.OpenBackgroundSubtitlePreextractSource(ctx, itemID, sourceID)
+}
+
+func (s *Server) prepareMediaSourceIO(ctx context.Context, source library.MediaFile) (*library.MediaSourceReadIO, error) {
+	return s.library.PrepareMediaSourceIO(ctx, source)
 }
 
 func (s *Server) notifySubtitlePreextractorForeground() {
@@ -214,25 +274,7 @@ func (p *subtitlePreextractor) isSystemIdle(ctx context.Context) bool {
 	if cooling {
 		return false
 	}
-	s := p.server
-	if s.subtitleExtractions.hasActiveWork() {
-		return false
-	}
-	if s.originals != nil && s.originals.hasActiveStreams() {
-		return false
-	}
-	if s.hls != nil {
-		s.hls.mu.Lock()
-		activeHLS := len(s.hls.sessions) > 0
-		s.hls.mu.Unlock()
-		if activeHLS {
-			return false
-		}
-	}
-	checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	busy, err := s.library.HasActiveForegroundMediaWork(checkCtx)
-	return err == nil && !busy
+	return !p.host.hasForegroundSubtitleBlockingWork(ctx)
 }
 
 func (p *subtitlePreextractor) run() {
@@ -286,8 +328,7 @@ func (p *subtitlePreextractor) run() {
 // remains idle. It returns true only when work was deferred by foreground
 // activity or a transient read error and should be retried later.
 func (p *subtitlePreextractor) sweepOnce() (needsRetry bool) {
-	s := p.server
-	disk := s.subtitleExtractions.disk
+	disk := p.host.subtitleDiskCache()
 	p.mu.Lock()
 	gen := p.sweepGen
 	p.mu.Unlock()
@@ -300,23 +341,23 @@ func (p *subtitlePreextractor) sweepOnce() (needsRetry bool) {
 		p.mu.Unlock()
 	}
 
-	if disk == nil || disk.highWaterReached(p.highWaterPercent) {
+	if disk == nil || disk.HighWaterReached(p.highWaterPercent) {
 		markClean()
 		return false
 	}
-	if !s.currentSettingsSnapshot().Transcoding.EnableSubtitleExtraction {
+	if !p.host.subtitleExtractionEnabled() {
 		markClean()
 		return false
 	}
 	if !p.isSystemIdle(p.ctx) {
 		return true
 	}
-	toolPath, toolInfo := subtitleExtractionTool(s.cfg.FFmpegPath)
+	toolPath, toolInfo := subtitlecache.ExtractionTool(p.host.ffmpegPath())
 	if toolInfo == nil {
 		markClean()
 		return false
 	}
-	toolDigest, ok := subtitleExtractionToolDigest(toolPath, toolInfo)
+	toolDigest, ok := subtitlecache.ExtractionToolDigest(toolPath, toolInfo)
 	if !ok || toolDigest == "" {
 		markClean()
 		return false
@@ -325,7 +366,7 @@ func (p *subtitlePreextractor) sweepOnce() (needsRetry bool) {
 		if p.ctx.Err() != nil {
 			return false
 		}
-		if disk.highWaterReached(p.highWaterPercent) || !s.currentSettingsSnapshot().Transcoding.EnableSubtitleExtraction {
+		if disk.HighWaterReached(p.highWaterPercent) || !p.host.subtitleExtractionEnabled() {
 			markClean()
 			return false
 		}
@@ -336,7 +377,7 @@ func (p *subtitlePreextractor) sweepOnce() (needsRetry bool) {
 		cursor := p.cursor
 		p.mu.Unlock()
 		listCtx, cancel := context.WithTimeout(p.ctx, 10*time.Second)
-		candidates, nextCursor, err := s.library.ListEmbeddedTextSubtitleCandidatesAfter(listCtx, cursor, p.batchLimit)
+		candidates, nextCursor, err := p.host.listEmbeddedTextSubtitleCandidatesAfter(listCtx, cursor, p.batchLimit)
 		cancel()
 		if err != nil {
 			return true
@@ -345,14 +386,14 @@ func (p *subtitlePreextractor) sweepOnce() (needsRetry bool) {
 			if p.ctx.Err() != nil {
 				return false
 			}
-			if disk.highWaterReached(p.highWaterPercent) || !s.currentSettingsSnapshot().Transcoding.EnableSubtitleExtraction {
+			if disk.HighWaterReached(p.highWaterPercent) || !p.host.subtitleExtractionEnabled() {
 				markClean()
 				return false
 			}
 			if !p.isSystemIdle(p.ctx) {
 				return true
 			}
-			diskKey := subtitleDiskKey(cand.ItemID, cand.SourceID, cand.Version, toolDigest)
+			diskKey := subtitlecache.DiskKey(cand.ItemID, cand.SourceID, cand.Version, toolDigest)
 			if diskKey == "" || disk.Has(diskKey) {
 				continue
 			}
@@ -480,8 +521,8 @@ func randomPreextractAttemptID() string {
 }
 
 func (p *subtitlePreextractor) preextractOne(cand library.SubtitlePreextractCandidate, toolPath string, toolInfo os.FileInfo, toolDigest, diskKey string) (yielded bool) {
-	s := p.server
-	disk := s.subtitleExtractions.disk
+	disk := p.host.subtitleDiskCache()
+	ffmpeg := p.host.ffmpegPath()
 	attemptID := randomPreextractAttemptID()
 	queuedAt := time.Now()
 	dequeuedAt := queuedAt
@@ -526,8 +567,8 @@ func (p *subtitlePreextractor) preextractOne(cand library.SubtitlePreextractCand
 		}
 	}()
 
-	var timing subtitleExtractionTiming
-	var validTracks []subtitleDiskTrack
+	var timing subtitlecache.ExtractionTiming
+	var validTracks []subtitlecache.Track
 	var extractErr error
 	var outcome string
 	var publishing time.Time
@@ -568,31 +609,31 @@ func (p *subtitlePreextractor) preextractOne(cand library.SubtitlePreextractCand
 			p.recordFailure(diskKey)
 		}
 		if attemptID != "" {
-			s.observeSubtitlePreparation(subtitlePreparationSettlement{
-				id:         attemptID,
-				outcome:    outcome,
-				queued:     queuedAt,
-				dequeued:   dequeuedAt,
-				publishing: publishing,
-				at:         time.Now(),
-				tracks:     len(validTracks),
-				timing:     timing,
+			p.host.observeSubtitlePreparation(subtitlecache.PreparationSettlement{
+				ID:         attemptID,
+				Outcome:    outcome,
+				Queued:     queuedAt,
+				Dequeued:   dequeuedAt,
+				Publishing: publishing,
+				At:         time.Now(),
+				Tracks:     len(validTracks),
+				Timing:     timing,
 			})
 		}
 	}()
 
 	matchesTool := func() bool {
-		path, info := subtitleExtractionTool(s.cfg.FFmpegPath)
-		return path == toolPath && sameSubtitleExtractionTool(info, toolInfo)
+		path, info := subtitlecache.ExtractionTool(ffmpeg)
+		return path == toolPath && subtitlecache.SameExtractionTool(info, toolInfo)
 	}
 	if !matchesTool() {
 		extractErr = library.ErrUnavailable
 		return false
 	}
 
-	timing.source.begin()
-	file, source, err := s.library.OpenBackgroundSubtitlePreextractSource(workCtx, cand.ItemID, cand.SourceID)
-	timing.source.endNow()
+	timing.Source.Begin()
+	file, source, err := p.host.openBackgroundSubtitlePreextractSource(workCtx, cand.ItemID, cand.SourceID)
+	timing.Source.EndNow()
 	if err != nil {
 		extractErr = err
 		return false
@@ -623,12 +664,12 @@ func (p *subtitlePreextractor) preextractOne(cand library.SubtitlePreextractCand
 	}
 	targets := embeddedTextSubtitleTargets(source, firstStream, firstFormat)
 
-	timing.readSetup.begin()
-	read, err := s.library.PrepareMediaSourceIO(workCtx, source)
-	timing.readSetup.endNow()
-	defer timing.cleanupFinished()
+	timing.ReadSetup.Begin()
+	read, err := p.host.prepareMediaSourceIO(workCtx, source)
+	timing.ReadSetup.EndNow()
+	defer timing.CleanupFinished()
 	if err != nil {
-		timing.cleanupStarted()
+		timing.CleanupStarted()
 		extractErr = errors.Join(err, file.Close())
 		return false
 	}
@@ -637,49 +678,49 @@ func (p *subtitlePreextractor) preextractOne(cand library.SubtitlePreextractCand
 	extractErr = func() (result error) {
 		defer func() {
 			if file != nil {
-				timing.cleanupStarted()
+				timing.CleanupStarted()
 				result = errors.Join(result, closePrimaryMediaSource(file, read))
 			}
 		}()
-		return timing.runRead(workCtx, read.Run, func(execution context.Context) (result error) {
+		return timing.RunRead(workCtx, read.Run, func(execution context.Context) (result error) {
 			defer func() {
-				timing.cleanupStarted()
+				timing.CleanupStarted()
 				result = errors.Join(result, closePrimaryMediaSource(file, read))
 				file = nil
 			}()
-			extracted, result = media.ExtractBackgroundSubtitles(execution, s.cfg.FFmpegPath, file, targets)
+			extracted, result = media.ExtractBackgroundSubtitles(execution, ffmpeg, file, targets)
 			return result
 		})
 	}()
-	timing.cleanupFinished()
+	timing.CleanupFinished()
 	if extractErr != nil {
 		return false
 	}
 
-	timing.validate.begin()
+	timing.Validate.Begin()
 	for _, tr := range extracted {
 		if _, parseErr := subtitle.Parse(tr.Data, subtitle.Format(tr.Format)); parseErr != nil {
 			continue
 		}
-		validTracks = append(validTracks, subtitleDiskTrack{
+		validTracks = append(validTracks, subtitlecache.Track{
 			Index:  tr.Index,
 			Codec:  tr.Codec,
 			Format: tr.Format,
 			Data:   tr.Data,
 		})
 	}
-	timing.validate.endNow()
+	timing.Validate.EndNow()
 	if len(validTracks) == 0 {
 		extractErr = media.ErrSubtitleExtraction
 		return false
 	}
 
-	timing.revalidate.begin()
-	recheckFile, recheckSource, err := s.library.OpenBackgroundSubtitlePreextractSource(workCtx, cand.ItemID, cand.SourceID)
+	timing.Revalidate.Begin()
+	recheckFile, recheckSource, err := p.host.openBackgroundSubtitlePreextractSource(workCtx, cand.ItemID, cand.SourceID)
 	if err == nil {
 		err = recheckFile.Close()
 	}
-	timing.revalidate.endNow()
+	timing.Revalidate.EndNow()
 	if err != nil {
 		extractErr = err
 		return false

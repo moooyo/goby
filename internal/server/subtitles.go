@@ -16,7 +16,10 @@ import (
 	"github.com/moooyo/goby/internal/library"
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/subtitle"
+	"github.com/moooyo/goby/internal/subtitlecache"
 )
+
+const subtitlePreparingHeader = "X-Goby-Subtitle-Preparing"
 
 func (s *Server) registerSubtitleRoutes(mux *http.ServeMux) {
 	for _, resource := range []string{"Videos", "Items"} {
@@ -97,13 +100,13 @@ func readSubtitleOptionsWithValues(r *http.Request) (int, subtitle.Options, map[
 
 // Every subtitle response (including a cache hit) starts with a fresh source
 // open. A bound HLS track keeps the extraction policy captured by its plan.
-func (s *Server) readSubtitleContentWithParsedFor(ctx context.Context, principal identity.Principal, itemID, sourceID string, index int, format subtitle.Format, session *hlsSession, startExtraction bool, wait time.Duration, timing *subtitleRequestTiming) (library.SubtitleContent, *subtitle.Document, string, error) {
+func (s *Server) readSubtitleContentWithParsedFor(ctx context.Context, principal identity.Principal, itemID, sourceID string, index int, format subtitle.Format, session *hlsSession, startExtraction bool, wait time.Duration, timing *subtitlecache.RequestTiming) (library.SubtitleContent, *subtitle.Document, string, error) {
 	if index < 0 || sourceID == "" {
 		return library.SubtitleContent{}, nil, "", library.ErrInvalidInput
 	}
 	if timing != nil {
-		timing.source.begin()
-		defer timing.source.endIfOpen()
+		timing.Source.Begin()
+		defer timing.Source.EndIfOpen()
 	}
 	subject := librarySubject(principal, principal.User.ID)
 	if session == nil {
@@ -153,7 +156,7 @@ func (s *Server) readSubtitleContentWithParsedFor(ctx context.Context, principal
 		return library.SubtitleContent{}, nil, "", library.ErrSourceChanged
 	}
 	if timing != nil {
-		timing.embedded = true
+		timing.Embedded = true
 	}
 	native := media.SubtitleExtractFormat(stream.Codec)
 	if native == "" || session == nil && !s.settingsForContext(ctx).Transcoding.EnableSubtitleExtraction {
@@ -163,7 +166,7 @@ func (s *Server) readSubtitleContentWithParsedFor(ctx context.Context, principal
 	// Always extract and cache embedded text tracks in their canonical native
 	// representation so one pass serves every sibling track and output format.
 	command := s.cfg.FFmpegPath
-	toolPath, tool := subtitleExtractionTool(command)
+	toolPath, tool := subtitlecache.ExtractionTool(command)
 	var data []byte
 	var parsed *subtitle.Document
 	var verifiedDigest string
@@ -176,29 +179,29 @@ func (s *Server) readSubtitleContentWithParsedFor(ctx context.Context, principal
 			return library.SubtitleContent{}, nil, "", library.ErrUnavailable
 		}
 		requestID, _ := ctx.Value(requestIDKey).(string)
-		key := subtitleExtractionKey{item: itemID, source: sourceID, version: version, index: index, codec: stream.Codec, format: native, tool: toolPath}
+		key := subtitlecache.Key{Item: itemID, Source: sourceID, Version: version, Index: index, Codec: stream.Codec, Format: native, Tool: toolPath}
 		work := subtitleExtractionWork{key: key, tool: tool, command: command, actor: subtitleExtractionActor(principal), bound: session != nil, requestID: requestID}
-		var load subtitleBundleLoader
+		var load subtitlecache.BundleLoader
 		if startExtraction {
-			load = func(lifetime context.Context, timing *subtitleExtractionTiming) (subtitleBundleResult, error) {
+			load = func(lifetime context.Context, timing *subtitlecache.ExtractionTiming) (subtitlecache.BundleResult, error) {
 				return s.extractBackgroundSubtitleBundle(lifetime, work, timing)
 			}
 		}
 		if timing != nil {
-			timing.source.endNow()
-			timing.cache.begin()
+			timing.Source.EndNow()
+			timing.Cache.Begin()
 		}
-		var observation subtitleCacheObservation
-		data, parsed, verifiedDigest, observation, err = s.subtitleExtractions.readBundleWithParsed(ctx, key, tool, "", wait, load)
+		var observation subtitlecache.CacheObservation
+		data, parsed, verifiedDigest, observation, err = s.subtitleExtractions.ReadBundleWithParsed(ctx, requestID, key, tool, "", wait, load)
 		if timing != nil {
-			timing.cache.endNow()
-			timing.noteCache(observation, err)
+			timing.Cache.EndNow()
+			timing.NoteCache(observation, err)
 		}
 		if err == nil && session == nil {
 			// Waiting for shared work cannot borrow the admitting client's
 			// authority. Verify the standalone caller again before delivery.
 			if timing != nil {
-				timing.revalidate.begin()
+				timing.Revalidate.Begin()
 			}
 			var current *os.File
 			current, _, _, err = s.openSubtitleExtractionSource(ctx, work, false)
@@ -206,22 +209,22 @@ func (s *Server) readSubtitleContentWithParsedFor(ctx context.Context, principal
 				err = current.Close()
 			}
 			if timing != nil {
-				timing.revalidate.endNow()
+				timing.Revalidate.EndNow()
 			}
 		}
 	} else if !startExtraction {
-		err = errors.Join(errSubtitlePreparing, file.Close())
+		err = errors.Join(subtitlecache.ErrPreparing, file.Close())
 	} else {
 		if native != "ass" && format != "" {
 			native = string(format)
 		}
-		var inline *subtitleExtractionTiming
+		var inline *subtitlecache.ExtractionTiming
 		if timing != nil {
-			timing.source.endNow()
-			inline = &timing.inline
+			timing.Source.EndNow()
+			inline = &timing.Inline
 		}
 		data, err = s.extractUncacheableSubtitle(ctx, command, file, source, stream, native, inline)
-		timing.noteCache(subtitleCacheObservation{lookup: "inline"}, err)
+		timing.NoteCache(subtitlecache.CacheObservation{Lookup: "inline"}, err)
 	}
 	if err != nil {
 		return library.SubtitleContent{}, nil, "", err
@@ -232,29 +235,29 @@ func (s *Server) readSubtitleContentWithParsedFor(ctx context.Context, principal
 }
 
 // Keep aliases with unwitnessed invocation dependencies out of the shared cache.
-func (s *Server) extractUncacheableSubtitle(ctx context.Context, command string, file *os.File, source library.MediaFile, stream media.Stream, format string, timing *subtitleExtractionTiming) (data []byte, resultErr error) {
+func (s *Server) extractUncacheableSubtitle(ctx context.Context, command string, file *os.File, source library.MediaFile, stream media.Stream, format string, timing *subtitlecache.ExtractionTiming) (data []byte, resultErr error) {
 	stage := "subtitle_input"
 	defer func() { s.logPlaybackFailure(ctx, stage, resultErr) }()
 	if timing != nil {
-		timing.readSetup.begin()
+		timing.ReadSetup.Begin()
 	}
 	read, err := s.library.PrepareMediaSourceIO(ctx, source)
 	if timing != nil {
-		timing.readSetup.endNow()
+		timing.ReadSetup.EndNow()
 	}
 	defer func() {
-		timing.cleanupStarted()
+		timing.CleanupStarted()
 		resultErr = errors.Join(resultErr, closePrimaryMediaSource(file, read))
-		timing.cleanupFinished()
+		timing.CleanupFinished()
 	}()
 	if err != nil {
 		return nil, err
 	}
-	err = timing.runRead(ctx, read.Run, func(work context.Context) error {
+	err = timing.RunRead(ctx, read.Run, func(work context.Context) error {
 		stage = "subtitle_extraction"
 		var err error
 		data, err = media.ExtractSubtitle(work, command, file, stream, format)
-		timing.cleanupStarted()
+		timing.CleanupStarted()
 		return err
 	})
 	return data, err
@@ -305,14 +308,14 @@ func (s *Server) subtitleStream(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 	principal := r.Context().Value(principalKey).(identity.Principal)
-	var timing *subtitleRequestTiming
+	var timing *subtitlecache.RequestTiming
 	if !ownedRequested {
 		timing = beginSubtitleRequest(w, r)
 	}
 	var textSession *hlsSession
 	if _, scoped := values["gobyhlsid"]; scoped {
 		if timing != nil {
-			timing.precheck.begin()
+			timing.Precheck.Begin()
 		}
 		textSession, err = s.externalHLSTextSession(r, principal, values, index, options)
 		if err != nil {
@@ -323,7 +326,7 @@ func (s *Server) subtitleStream(w http.ResponseWriter, r *http.Request) {
 		defer stop()
 		err = s.verifyExternalHLSText(ctx, principal, textSession, index)
 		if timing != nil {
-			timing.precheck.endNow()
+			timing.Precheck.EndNow()
 		}
 		if err != nil {
 			s.externalHLSTextError(w, r, textSession, err)
@@ -343,7 +346,7 @@ func (s *Server) subtitleStream(w http.ResponseWriter, r *http.Request) {
 			verifiedDigest = content.Info.Tag
 		}
 	} else {
-		content, parsed, verifiedDigest, err = s.readSubtitleContentWithParsedFor(ctx, principal, r.PathValue("Id"), r.PathValue("MediaSourceId"), index, options.Format, textSession, r.Method == http.MethodGet, subtitleExtractionFastWait, timing)
+		content, parsed, verifiedDigest, err = s.readSubtitleContentWithParsedFor(ctx, principal, r.PathValue("Id"), r.PathValue("MediaSourceId"), index, options.Format, textSession, r.Method == http.MethodGet, subtitlecache.FastWait, timing)
 	}
 	if err != nil {
 		if textSession != nil && (textSession.ctx.Err() != nil || errors.Is(err, library.ErrSourceChanged)) {
@@ -356,7 +359,7 @@ func (s *Server) subtitleStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if timing != nil {
-		timing.parse.begin()
+		timing.Parse.Begin()
 	}
 	var document subtitle.Document
 	if parsed != nil {
@@ -365,7 +368,7 @@ func (s *Server) subtitleStream(w http.ResponseWriter, r *http.Request) {
 		document, err = subtitle.Parse(content.Data, subtitle.Format(content.Info.Codec))
 	}
 	if timing != nil {
-		timing.parse.endNow()
+		timing.Parse.EndNow()
 	}
 	if err != nil {
 		s.logPlaybackFailure(ctx, "subtitle_render", err)
@@ -377,11 +380,11 @@ func (s *Server) subtitleStream(w http.ResponseWriter, r *http.Request) {
 		options.CopyTimestamps = true
 	}
 	if timing != nil {
-		timing.render.begin()
+		timing.Render.Begin()
 	}
 	result, err := subtitle.Render(document, options)
 	if timing != nil {
-		timing.render.endNow()
+		timing.Render.EndNow()
 	}
 	if err != nil {
 		s.logPlaybackFailure(ctx, "subtitle_render", err)
@@ -390,11 +393,11 @@ func (s *Server) subtitleStream(w http.ResponseWriter, r *http.Request) {
 	}
 	if textSession != nil {
 		if timing != nil {
-			timing.revalidate.begin()
+			timing.Revalidate.Begin()
 		}
 		err := s.verifyExternalHLSText(ctx, principal, textSession, index)
 		if timing != nil {
-			timing.revalidate.endNow()
+			timing.Revalidate.EndNow()
 		}
 		if err != nil {
 			s.externalHLSTextError(w, r, textSession, err)
@@ -497,7 +500,7 @@ func (s *Server) subtitleAttachment(w http.ResponseWriter, r *http.Request) {
 }
 
 func subtitleExtractionPending(err error) bool {
-	return errors.Is(err, errSubtitlePreparing) || errors.Is(err, errSubtitleExtractionBusy)
+	return errors.Is(err, subtitlecache.ErrPreparing) || errors.Is(err, subtitlecache.ErrBusy)
 }
 
 func (s *Server) subtitleError(w http.ResponseWriter, r *http.Request, err error) {
@@ -508,9 +511,9 @@ func (s *Server) subtitleError(w http.ResponseWriter, r *http.Request, err error
 		w.Header().Set("Access-Control-Expose-Headers", "Retry-After, "+subtitlePreparingHeader)
 	}
 	switch {
-	case errors.Is(err, errSubtitlePreparing):
+	case errors.Is(err, subtitlecache.ErrPreparing):
 		apiError(w, r, http.StatusServiceUnavailable, "subtitle_preparing", "The embedded subtitle is being prepared. Retry shortly.")
-	case errors.Is(err, errSubtitleExtractionBusy):
+	case errors.Is(err, subtitlecache.ErrBusy):
 		apiError(w, r, http.StatusTooManyRequests, "subtitle_extraction_busy", "The embedded subtitle preparation queue is full. Retry shortly.")
 	case errors.Is(err, subtitle.ErrUnsupportedFormat):
 		apiError(w, r, http.StatusUnsupportedMediaType, "subtitle_format_unavailable", "The requested subtitle format is not supported.")

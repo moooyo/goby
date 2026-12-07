@@ -1,4 +1,4 @@
-package server
+package subtitlecache
 
 import (
 	"context"
@@ -16,71 +16,88 @@ import (
 )
 
 const (
-	subtitlePreparingHeader      = "X-Goby-Subtitle-Preparing"
-	subtitleExtractionQueueSize  = 8
-	subtitleExtractionEntries    = 128
-	subtitleExtractionBytes      = 64 << 20
-	subtitleExtractionTTL        = 30 * time.Minute
-	subtitleExtractionBackoff    = 30 * time.Second
-	subtitleExtractionFastWait   = 500 * time.Millisecond
-	subtitleExtractionNativeWait = 20 * time.Second
+	// FastWait is the short foreground wait budget before returning a preparing hint.
+	FastWait = 500 * time.Millisecond
+	// NativeWait is the longer wait budget for native HLS subtitle clients.
+	NativeWait = 20 * time.Second
+
+	subtitleExtractionQueueSize = 8
+	subtitleExtractionEntries   = 128
+	subtitleExtractionBytes     = 64 << 20
+	subtitleExtractionTTL       = 30 * time.Minute
+	subtitleExtractionBackoff   = 30 * time.Second
 )
 
 var (
-	errSubtitlePreparing      = errors.New("embedded subtitle extraction is pending")
-	errSubtitleExtractionBusy = errors.New("embedded subtitle extraction queue is full")
+	// ErrPreparing indicates that embedded subtitle extraction is still pending.
+	ErrPreparing = errors.New("embedded subtitle extraction is pending")
+	// ErrBusy indicates that the embedded subtitle extraction queue is full.
+	ErrBusy = errors.New("embedded subtitle extraction queue is full")
 )
 
-type subtitleExtractionKey struct {
-	item, source, codec, format, tool string
-	index                             int
-	version                           library.MediaSourceReadVersion
+// Key identifies one embedded subtitle track extracted with a witnessed tool.
+type Key struct {
+	Item    string
+	Source  string
+	Codec   string
+	Format  string
+	Tool    string
+	Index   int
+	Version library.MediaSourceReadVersion
 }
 
-type subtitleSourceKey struct {
+type sourceKey struct {
 	item, source, tool string
 	version            library.MediaSourceReadVersion
 }
 
-func (k subtitleExtractionKey) sourceKey() subtitleSourceKey {
-	return subtitleSourceKey{item: k.item, source: k.source, tool: k.tool, version: k.version}
+func (k Key) sourceKey() sourceKey {
+	return sourceKey{item: k.Item, source: k.Source, tool: k.Tool, version: k.Version}
 }
 
-type subtitleBundleResult struct {
-	tracks         []subtitleDiskTrack
-	fallbackSingle bool
+// BundleResult holds validated tracks produced by a single-pass multi-track extraction.
+type BundleResult struct {
+	Tracks         []Track
+	FallbackSingle bool
 }
 
-type subtitleExtractionLoader func(context.Context, *subtitleExtractionTiming) ([]byte, error)
-type subtitleBundleLoader func(context.Context, *subtitleExtractionTiming) (subtitleBundleResult, error)
+// Loader extracts a single subtitle track payload.
+type Loader func(context.Context, *ExtractionTiming) ([]byte, error)
 
-// Only the bytes from a complete, validated extraction are shared. Authorization,
-// subtitle metadata, cue filtering and transport timestamps belong to each request.
-type subtitleExtractionCache struct {
+// BundleLoader extracts a bundle of sibling subtitle tracks from one source.
+type BundleLoader func(context.Context, *ExtractionTiming) (BundleResult, error)
+
+// ExtractionCache deduplicates and caches validated embedded subtitle extractions
+// in memory and optionally seals multi-track bundles to a DiskCache. Only bytes
+// from complete, validated extractions are shared; authorization, cue filtering,
+// and transport timestamps belong to each caller.
+type ExtractionCache struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
 	wake    chan struct{}
 	done    chan struct{}
-	observe func(subtitlePreparationSettlement)
-	disk    *subtitleDiskCache
+	observe func(PreparationSettlement)
+	disk    *DiskCache
 
 	mu                sync.Mutex
 	onForegroundQueue func()
-	queue             []*subtitleExtractionEntry
-	entries           map[subtitleExtractionKey]*subtitleExtractionEntry
-	inflightSources   map[subtitleSourceKey]*subtitleExtractionEntry
+	queue             []*ExtractionEntry
+	entries           map[Key]*ExtractionEntry
+	inflightSources   map[sourceKey]*ExtractionEntry
 	bytes             int
-	fault             *subtitleExtractionEntry
+	fault             *ExtractionEntry
 }
 
-type subtitleExtractionEntry struct {
-	key        subtitleExtractionKey
-	sourceKey  subtitleSourceKey
+// ExtractionEntry represents an admitted extraction task and serves as a
+// retirement handle returned by RetireSource.
+type ExtractionEntry struct {
+	key        Key
+	sourceKey  sourceKey
 	diskKey    string
 	bundle     bool
 	tool       os.FileInfo
-	load       subtitleExtractionLoader
-	loadBundle subtitleBundleLoader
+	load       Loader
+	loadBundle BundleLoader
 	ready      chan struct{}
 	ctx        context.Context
 	cancel     context.CancelFunc
@@ -97,22 +114,33 @@ type subtitleExtractionEntry struct {
 	err               error
 }
 
-func newSubtitleExtractionCacheWithDisk(observe func(subtitlePreparationSettlement), disk *subtitleDiskCache) *subtitleExtractionCache {
+// NewExtractionCache creates an ExtractionCache backed by an optional DiskCache
+// and starts its single background extraction worker.
+func NewExtractionCache(observe func(PreparationSettlement), disk *DiskCache) *ExtractionCache {
 	ctx, cancel := context.WithCancel(context.Background())
-	c := &subtitleExtractionCache{
+	c := &ExtractionCache{
 		ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), observe: observe, disk: disk,
 		done:            make(chan struct{}),
-		entries:         make(map[subtitleExtractionKey]*subtitleExtractionEntry),
-		inflightSources: make(map[subtitleSourceKey]*subtitleExtractionEntry),
+		entries:         make(map[Key]*ExtractionEntry),
+		inflightSources: make(map[sourceKey]*ExtractionEntry),
 	}
 	go c.run()
 	return c
 }
 
-// Keep the configured invocation unchanged. A symlink or relative wrapper may
+// Disk returns the optional durable DiskCache backing this extraction cache.
+func (c *ExtractionCache) Disk() *DiskCache {
+	if c == nil {
+		return nil
+	}
+	return c.disk
+}
+
+// ExtractionTool resolves and witnesses a cacheable extraction executable.
+// Keep the configured invocation unchanged: a symlink or relative wrapper may
 // read files relative to $0 that an executable stat cannot witness. A normal
 // executable resolved through PATH is cacheable when its path is direct.
-func subtitleExtractionTool(configured string) (string, os.FileInfo) {
+func ExtractionTool(configured string) (string, os.FileInfo) {
 	path, err := exec.LookPath(configured)
 	if err != nil || !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return "", nil
@@ -128,12 +156,16 @@ func subtitleExtractionTool(configured string) (string, os.FileInfo) {
 	return path, info
 }
 
-func sameSubtitleExtractionTool(first, second os.FileInfo) bool {
+// SameExtractionTool reports whether two file stats witness the exact same
+// unmodified executable binary.
+func SameExtractionTool(first, second os.FileInfo) bool {
 	return first != nil && second != nil && os.SameFile(first, second) && first.Size() == second.Size() &&
 		first.ModTime().Equal(second.ModTime()) && media.FileChangeTime(first) == media.FileChangeTime(second)
 }
 
-func (c *subtitleExtractionCache) setOnForegroundQueue(fn func()) {
+// SetOnForegroundQueue registers a callback invoked whenever a cold foreground
+// extraction is admitted to the queue.
+func (c *ExtractionCache) SetOnForegroundQueue(fn func()) {
 	if c == nil {
 		return
 	}
@@ -142,7 +174,8 @@ func (c *subtitleExtractionCache) setOnForegroundQueue(fn func()) {
 	c.mu.Unlock()
 }
 
-func (c *subtitleExtractionCache) hasActiveWork() bool {
+// HasActiveWork reports whether any extraction task is queued or running.
+func (c *ExtractionCache) HasActiveWork() bool {
 	if c == nil {
 		return false
 	}
@@ -159,7 +192,33 @@ func (c *subtitleExtractionCache) hasActiveWork() bool {
 	return false
 }
 
-func (c *subtitleExtractionCache) notifyForegroundQueued() {
+// RetainedBytes returns the total payload bytes currently retained in RAM.
+func (c *ExtractionCache) RetainedBytes() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.bytes
+}
+
+// RunningReady returns the ready channel of the currently running extraction
+// for itemID, or nil if no extraction for itemID is actively running.
+func (c *ExtractionCache) RunningReady(itemID string) <-chan struct{} {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, entry := range c.entries {
+		if entry.running && entry.key.Item == itemID {
+			return entry.ready
+		}
+	}
+	return nil
+}
+
+func (c *ExtractionCache) notifyForegroundQueued() {
 	c.mu.Lock()
 	fn := c.onForegroundQueue
 	c.mu.Unlock()
@@ -168,17 +227,18 @@ func (c *subtitleExtractionCache) notifyForegroundQueued() {
 	}
 }
 
-func (c *subtitleExtractionCache) read(ctx context.Context, key subtitleExtractionKey, tool os.FileInfo, wait time.Duration, load subtitleExtractionLoader) ([]byte, subtitleCacheObservation, error) {
-	obs := subtitleCacheObservation{lookup: "not_admitted"}
+// Read returns cached bytes for key, joins an in-flight extraction, or admits a
+// new single-track extraction if load is non-nil.
+func (c *ExtractionCache) Read(ctx context.Context, requestID string, key Key, tool os.FileInfo, wait time.Duration, load Loader) ([]byte, CacheObservation, error) {
+	obs := CacheObservation{Lookup: "not_admitted"}
 	if c == nil {
 		return nil, obs, library.ErrUnavailable
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, obs, err
 	}
-	requestID, _ := ctx.Value(requestIDKey).(string)
 	entry, lookup, err := c.findOrQueue(key, tool, load, requestID)
-	obs.lookup = lookup
+	obs.Lookup = lookup
 	if err != nil {
 		return nil, obs, err
 	}
@@ -188,19 +248,27 @@ func (c *subtitleExtractionCache) read(ctx context.Context, key subtitleExtracti
 	return c.awaitEntry(ctx, key, entry, obs, wait)
 }
 
-func (c *subtitleExtractionCache) readBundleWithParsed(ctx context.Context, key subtitleExtractionKey, tool os.FileInfo, toolDigest string, wait time.Duration, load subtitleBundleLoader) ([]byte, *subtitle.Document, string, subtitleCacheObservation, error) {
-	obs := subtitleCacheObservation{lookup: "not_admitted"}
+// ReadBundle returns cached bytes for key using the multi-track bundle cache.
+func (c *ExtractionCache) ReadBundle(ctx context.Context, requestID string, key Key, tool os.FileInfo, toolDigest string, wait time.Duration, load BundleLoader) ([]byte, CacheObservation, error) {
+	data, _, _, obs, err := c.ReadBundleWithParsed(ctx, requestID, key, tool, toolDigest, wait, load)
+	return data, obs, err
+}
+
+// ReadBundleWithParsed checks RAM, durable disk bundles, and in-flight source
+// extractions before admitting a new multi-track extraction. On a verified disk
+// hit it also returns the parsed subtitle document and its verified SHA-256 hex.
+func (c *ExtractionCache) ReadBundleWithParsed(ctx context.Context, requestID string, key Key, tool os.FileInfo, toolDigest string, wait time.Duration, load BundleLoader) ([]byte, *subtitle.Document, string, CacheObservation, error) {
+	obs := CacheObservation{Lookup: "not_admitted"}
 	if c == nil {
 		return nil, nil, "", obs, library.ErrUnavailable
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, nil, "", obs, err
 	}
-	requestID, _ := ctx.Value(requestIDKey).(string)
 
 	// Fast path 1: in-memory hit, backoff, or active in-flight track/source work.
 	if entry, lookup, found, err := c.lookupMemory(key, tool, load != nil); found || err != nil {
-		obs.lookup = lookup
+		obs.Lookup = lookup
 		if err != nil {
 			return nil, nil, "", obs, err
 		}
@@ -211,25 +279,25 @@ func (c *subtitleExtractionCache) readBundleWithParsed(ctx context.Context, key 
 	// Fast path 2: durable on-disk bundle cache checked outside cache.mu.
 	var diskKey string
 	if c.disk != nil {
-		if toolDigest == "" && key.tool != "" && tool != nil {
-			toolDigest, _ = subtitleExtractionToolDigest(key.tool, tool)
+		if toolDigest == "" && key.Tool != "" && tool != nil {
+			toolDigest, _ = ExtractionToolDigest(key.Tool, tool)
 		}
-		diskKey = subtitleDiskKey(key.item, key.source, key.version, toolDigest)
+		diskKey = DiskKey(key.Item, key.Source, key.Version, toolDigest)
 	}
 	if c.disk != nil && diskKey != "" {
-		if diskData, diskDigest, ok := c.disk.GetWithDigest(diskKey, key.index, key.codec, key.format); ok {
-			if parsed, parseErr := subtitle.Parse(diskData, subtitle.Format(key.format)); parseErr != nil {
+		if diskData, diskDigest, ok := c.disk.GetWithDigest(diskKey, key.Index, key.Codec, key.Format); ok {
+			if parsed, parseErr := subtitle.Parse(diskData, subtitle.Format(key.Format)); parseErr != nil {
 				c.disk.Remove(diskKey)
 			} else {
 				c.warmFromDisk(key, tool, diskData)
-				return diskData, &parsed, diskDigest, subtitleCacheObservation{lookup: "disk_hit"}, nil
+				return diskData, &parsed, diskDigest, CacheObservation{Lookup: "disk_hit"}, nil
 			}
 		}
 	}
 
 	// Cold miss: re-check memory/in-flight and enqueue source-level extraction.
 	entry, lookup, err := c.findOrQueueBundle(key, tool, diskKey, load, requestID)
-	obs.lookup = lookup
+	obs.Lookup = lookup
 	if err != nil {
 		return nil, nil, "", obs, err
 	}
@@ -240,16 +308,16 @@ func (c *subtitleExtractionCache) readBundleWithParsed(ctx context.Context, key 
 	return data, nil, "", obs, err
 }
 
-func (c *subtitleExtractionCache) awaitEntry(ctx context.Context, key subtitleExtractionKey, entry *subtitleExtractionEntry, obs subtitleCacheObservation, wait time.Duration) ([]byte, subtitleCacheObservation, error) {
-	obs.id = entry.requestID
+func (c *ExtractionCache) awaitEntry(ctx context.Context, key Key, entry *ExtractionEntry, obs CacheObservation, wait time.Duration) ([]byte, CacheObservation, error) {
+	obs.ID = entry.requestID
 	// A small read can finish before the first response without borrowing the
-	// background deadline. In-flight work is not owned by this HTTP request.
+	// background deadline. In-flight work is not owned by this caller request.
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
 	case <-entry.ready:
 	case <-timer.C:
-		return nil, obs, errSubtitlePreparing
+		return nil, obs, ErrPreparing
 	case <-ctx.Done():
 		return nil, obs, ctx.Err()
 	case <-c.ctx.Done():
@@ -268,7 +336,7 @@ func (c *subtitleExtractionCache) awaitEntry(ctx context.Context, key subtitleEx
 	if entry.key != key {
 		if target := c.entries[key]; target != nil && target.finished && target.retirement == "" && target.err == nil && len(target.data) > 0 {
 			target.used = time.Now()
-			obs.readyAt = target.readyAt
+			obs.ReadyAt = target.readyAt
 			return target.data, obs, nil
 		}
 		if entry.err != nil {
@@ -279,7 +347,7 @@ func (c *subtitleExtractionCache) awaitEntry(ctx context.Context, key subtitleEx
 		}
 		// The source extraction succeeded via single-track fallback for another
 		// track, or this sibling was skipped due to invalid syntax/budget.
-		return nil, obs, errSubtitlePreparing
+		return nil, obs, ErrPreparing
 	}
 	if entry.err != nil {
 		return nil, obs, entry.err
@@ -288,11 +356,11 @@ func (c *subtitleExtractionCache) awaitEntry(ctx context.Context, key subtitleEx
 		return nil, obs, library.ErrSourceChanged
 	}
 	entry.used = time.Now()
-	obs.readyAt = entry.readyAt
+	obs.ReadyAt = entry.readyAt
 	return entry.data, obs, nil
 }
 
-func (c *subtitleExtractionCache) lookupMemory(key subtitleExtractionKey, tool os.FileInfo, allowJoin bool) (*subtitleExtractionEntry, string, bool, error) {
+func (c *ExtractionCache) lookupMemory(key Key, tool os.FileInfo, allowJoin bool) (*ExtractionEntry, string, bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.ctx.Err() != nil {
@@ -301,19 +369,19 @@ func (c *subtitleExtractionCache) lookupMemory(key subtitleExtractionKey, tool o
 	return c.lookupMemoryLocked(key, tool, allowJoin, time.Now())
 }
 
-func (c *subtitleExtractionCache) lookupMemoryLocked(key subtitleExtractionKey, tool os.FileInfo, allowJoin bool, now time.Time) (*subtitleExtractionEntry, string, bool, error) {
+func (c *ExtractionCache) lookupMemoryLocked(key Key, tool os.FileInfo, allowJoin bool, now time.Time) (*ExtractionEntry, string, bool, error) {
 	if entry := c.entries[key]; entry != nil {
 		if entry.retirement != "" {
 			return nil, "not_admitted", false, library.ErrSourceChanged
 		}
-		if !sameSubtitleExtractionTool(entry.tool, tool) {
+		if !SameExtractionTool(entry.tool, tool) {
 			if !entry.finished {
-				return nil, "not_admitted", false, errSubtitlePreparing
+				return nil, "not_admitted", false, ErrPreparing
 			}
 			c.remove(entry)
 		} else if !entry.finished {
 			if !allowJoin {
-				return nil, "not_admitted", false, errSubtitlePreparing
+				return nil, "not_admitted", false, ErrPreparing
 			}
 			return entry, "joined", true, nil
 		} else if now.Before(entry.expires) {
@@ -329,12 +397,12 @@ func (c *subtitleExtractionCache) lookupMemoryLocked(key subtitleExtractionKey, 
 		if active.retirement != "" {
 			return nil, "not_admitted", false, library.ErrSourceChanged
 		}
-		if !sameSubtitleExtractionTool(active.tool, tool) {
-			return nil, "not_admitted", false, errSubtitlePreparing
+		if !SameExtractionTool(active.tool, tool) {
+			return nil, "not_admitted", false, ErrPreparing
 		}
 		if !active.finished {
 			if !allowJoin {
-				return nil, "not_admitted", false, errSubtitlePreparing
+				return nil, "not_admitted", false, ErrPreparing
 			}
 			return active, "joined", true, nil
 		}
@@ -343,7 +411,7 @@ func (c *subtitleExtractionCache) lookupMemoryLocked(key subtitleExtractionKey, 
 	return nil, "not_admitted", false, nil
 }
 
-func (c *subtitleExtractionCache) warmFromDisk(key subtitleExtractionKey, tool os.FileInfo, data []byte) {
+func (c *ExtractionCache) warmFromDisk(key Key, tool os.FileInfo, data []byte) {
 	if len(data) == 0 || len(data) > subtitleExtractionBytes {
 		return
 	}
@@ -357,7 +425,7 @@ func (c *subtitleExtractionCache) warmFromDisk(key subtitleExtractionKey, tool o
 		if !existing.finished || existing.retirement != "" {
 			return
 		}
-		if existing.err == nil && len(existing.data) > 0 && sameSubtitleExtractionTool(existing.tool, tool) && now.Before(existing.expires) {
+		if existing.err == nil && len(existing.data) > 0 && SameExtractionTool(existing.tool, tool) && now.Before(existing.expires) {
 			existing.used = now
 			return
 		}
@@ -379,7 +447,7 @@ func (c *subtitleExtractionCache) warmFromDisk(key subtitleExtractionKey, tool o
 	copy(cp, data)
 	ctx, cancel := context.WithCancel(c.ctx)
 	cancel()
-	c.entries[key] = &subtitleExtractionEntry{
+	c.entries[key] = &ExtractionEntry{
 		key: key, sourceKey: key.sourceKey(), tool: tool, ready: ready,
 		ctx: ctx, cancel: cancel, finished: true,
 		used: now, expires: now.Add(subtitleExtractionTTL), data: cp,
@@ -387,7 +455,7 @@ func (c *subtitleExtractionCache) warmFromDisk(key subtitleExtractionKey, tool o
 	c.bytes += len(cp)
 }
 
-func (c *subtitleExtractionCache) findOrQueue(key subtitleExtractionKey, tool os.FileInfo, load subtitleExtractionLoader, requestID string) (*subtitleExtractionEntry, string, error) {
+func (c *ExtractionCache) findOrQueue(key Key, tool os.FileInfo, load Loader, requestID string) (*ExtractionEntry, string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.ctx.Err() != nil {
@@ -401,7 +469,7 @@ func (c *subtitleExtractionCache) findOrQueue(key subtitleExtractionKey, tool os
 		return nil, "not_admitted", library.ErrUnavailable
 	}
 	if load == nil {
-		return nil, "not_admitted", errSubtitlePreparing
+		return nil, "not_admitted", ErrPreparing
 	}
 	for _, entry := range c.entries {
 		if entry.finished && !now.Before(entry.expires) {
@@ -409,13 +477,13 @@ func (c *subtitleExtractionCache) findOrQueue(key subtitleExtractionKey, tool os
 		}
 	}
 	if len(c.queue) >= subtitleExtractionQueueSize {
-		return nil, "not_admitted", errSubtitleExtractionBusy
+		return nil, "not_admitted", ErrBusy
 	}
 	if len(c.entries) >= subtitleExtractionEntries && !c.evict() {
-		return nil, "not_admitted", errSubtitleExtractionBusy
+		return nil, "not_admitted", ErrBusy
 	}
 	ctx, cancel := context.WithDeadline(c.ctx, now.Add(media.BackgroundSubtitleExtractionTimeout))
-	entry := &subtitleExtractionEntry{
+	entry := &ExtractionEntry{
 		key: key, sourceKey: key.sourceKey(), tool: tool, load: load,
 		ready: make(chan struct{}), ctx: ctx, cancel: cancel, requestID: requestID,
 	}
@@ -429,7 +497,7 @@ func (c *subtitleExtractionCache) findOrQueue(key subtitleExtractionKey, tool os
 	return entry, "queued", nil
 }
 
-func (c *subtitleExtractionCache) findOrQueueBundle(key subtitleExtractionKey, tool os.FileInfo, diskKey string, load subtitleBundleLoader, requestID string) (*subtitleExtractionEntry, string, error) {
+func (c *ExtractionCache) findOrQueueBundle(key Key, tool os.FileInfo, diskKey string, load BundleLoader, requestID string) (*ExtractionEntry, string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.ctx.Err() != nil {
@@ -443,7 +511,7 @@ func (c *subtitleExtractionCache) findOrQueueBundle(key subtitleExtractionKey, t
 		return nil, "not_admitted", library.ErrUnavailable
 	}
 	if load == nil {
-		return nil, "not_admitted", errSubtitlePreparing
+		return nil, "not_admitted", ErrPreparing
 	}
 	for _, entry := range c.entries {
 		if entry.finished && !now.Before(entry.expires) {
@@ -451,14 +519,14 @@ func (c *subtitleExtractionCache) findOrQueueBundle(key subtitleExtractionKey, t
 		}
 	}
 	if len(c.queue) >= subtitleExtractionQueueSize {
-		return nil, "not_admitted", errSubtitleExtractionBusy
+		return nil, "not_admitted", ErrBusy
 	}
 	if len(c.entries) >= subtitleExtractionEntries && !c.evict() {
-		return nil, "not_admitted", errSubtitleExtractionBusy
+		return nil, "not_admitted", ErrBusy
 	}
 	ctx, cancel := context.WithDeadline(c.ctx, now.Add(media.BackgroundSubtitleExtractionTimeout))
 	sk := key.sourceKey()
-	entry := &subtitleExtractionEntry{
+	entry := &ExtractionEntry{
 		key: key, sourceKey: sk, diskKey: diskKey, bundle: true, tool: tool, loadBundle: load,
 		ready: make(chan struct{}), ctx: ctx, cancel: cancel, requestID: requestID,
 	}
@@ -473,7 +541,7 @@ func (c *subtitleExtractionCache) findOrQueueBundle(key subtitleExtractionKey, t
 	return entry, "queued", nil
 }
 
-func (c *subtitleExtractionCache) remove(entry *subtitleExtractionEntry) {
+func (c *ExtractionCache) remove(entry *ExtractionEntry) {
 	c.bytes -= len(entry.data)
 	delete(c.entries, entry.key)
 	if c.inflightSources[entry.sourceKey] == entry {
@@ -481,12 +549,12 @@ func (c *subtitleExtractionCache) remove(entry *subtitleExtractionEntry) {
 	}
 }
 
-func (c *subtitleExtractionCache) evict() bool {
+func (c *ExtractionCache) evict() bool {
 	return c.evictExcept(nil)
 }
 
-func (c *subtitleExtractionCache) evictExcept(keep *subtitleExtractionEntry) bool {
-	var oldest *subtitleExtractionEntry
+func (c *ExtractionCache) evictExcept(keep *ExtractionEntry) bool {
+	var oldest *ExtractionEntry
 	for _, entry := range c.entries {
 		if entry != keep && entry.finished && (oldest == nil || entry.used.Before(oldest.used)) {
 			oldest = entry
@@ -499,7 +567,7 @@ func (c *subtitleExtractionCache) evictExcept(keep *subtitleExtractionEntry) boo
 	return true
 }
 
-func (c *subtitleExtractionCache) next() *subtitleExtractionEntry {
+func (c *ExtractionCache) next() *ExtractionEntry {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.ctx.Err() != nil || len(c.queue) == 0 {
@@ -514,12 +582,12 @@ func (c *subtitleExtractionCache) next() *subtitleExtractionEntry {
 	return entry
 }
 
-func (c *subtitleExtractionCache) run() {
+func (c *ExtractionCache) run() {
 	defer close(c.done)
 	for c.ctx.Err() == nil {
 		if entry := c.next(); entry != nil {
-			var bundle subtitleBundleResult
-			var timing subtitleExtractionTiming
+			var bundle BundleResult
+			var timing ExtractionTiming
 			err := entry.ctx.Err()
 			if err == nil {
 				if entry.loadBundle != nil {
@@ -528,28 +596,28 @@ func (c *subtitleExtractionCache) run() {
 					var data []byte
 					data, err = entry.load(entry.ctx, &timing)
 					if err == nil {
-						bundle.tracks = []subtitleDiskTrack{{
-							Index:  entry.key.index,
-							Codec:  entry.key.codec,
-							Format: entry.key.format,
+						bundle.Tracks = []Track{{
+							Index:  entry.key.Index,
+							Codec:  entry.key.Codec,
+							Format: entry.key.Format,
 							Data:   data,
 						}}
 					}
 				}
 				if entry.ctx.Err() != nil {
-					bundle, err = subtitleBundleResult{}, errors.Join(err, entry.ctx.Err())
+					bundle, err = BundleResult{}, errors.Join(err, entry.ctx.Err())
 				}
 			}
 			// Persist to durable disk cache before marking ready so immediate
 			// post-200 restarts reliably observe the sealed bundle. Disk errors
 			// degrade gracefully to in-memory publication.
 			wroteDisk := false
-			if err == nil && c.disk != nil && entry.diskKey != "" && len(bundle.tracks) > 0 && c.ctx.Err() == nil {
+			if err == nil && c.disk != nil && entry.diskKey != "" && len(bundle.Tracks) > 0 && c.ctx.Err() == nil {
 				c.mu.Lock()
 				retired := entry.retirement != ""
 				c.mu.Unlock()
 				if !retired {
-					if putErr := c.disk.Put(entry.diskKey, entry.key.item, entry.key.source, bundle.tracks); putErr == nil {
+					if putErr := c.disk.Put(entry.diskKey, entry.key.Item, entry.key.Source, bundle.Tracks); putErr == nil {
 						wroteDisk = true
 					}
 				}
@@ -571,14 +639,14 @@ func (c *subtitleExtractionCache) run() {
 	}
 }
 
-func (c *subtitleExtractionCache) finish(entry *subtitleExtractionEntry, bundle subtitleBundleResult, err error, timing subtitleExtractionTiming) (settled subtitlePreparationSettlement, cancelled []subtitlePreparationSettlement, purgeDisk bool) {
+func (c *ExtractionCache) finish(entry *ExtractionEntry, bundle BundleResult, err error, timing ExtractionTiming) (settled PreparationSettlement, cancelled []PreparationSettlement, purgeDisk bool) {
 	publishing := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	outcome := "failed"
 	publishedTracks := 0
 	defer func() {
-		settled = settleSubtitlePreparation(entry, outcome, publishing, timing, publishedTracks, bundle.fallbackSingle)
+		settled = settlePreparation(entry, outcome, publishing, timing, publishedTracks, bundle.FallbackSingle)
 	}()
 	entry.load = nil
 	entry.loadBundle = nil
@@ -611,8 +679,8 @@ func (c *subtitleExtractionCache) finish(entry *subtitleExtractionEntry, bundle 
 
 	var requestedData []byte
 	if err == nil {
-		for _, tr := range bundle.tracks {
-			if tr.Index == entry.key.index && tr.Codec == entry.key.codec && tr.Format == entry.key.format {
+		for _, tr := range bundle.Tracks {
+			if tr.Index == entry.key.Index && tr.Codec == entry.key.Codec && tr.Format == entry.key.Format {
 				requestedData = tr.Data
 				break
 			}
@@ -662,23 +730,23 @@ func (c *subtitleExtractionCache) finish(entry *subtitleExtractionEntry, bundle 
 	entry.data = make([]byte, len(requestedData))
 	copy(entry.data, requestedData)
 	c.bytes += len(requestedData)
-	publishedTracks = len(bundle.tracks)
+	publishedTracks = len(bundle.Tracks)
 	outcome = "ready"
 
 	// Best-effort publish sibling tracks from the same single-pass extraction
 	// into memory so immediate track switches hit RAM without even disk I/O.
 	readyAt := time.Now()
 	entry.readyAt = readyAt
-	for _, tr := range bundle.tracks {
-		if tr.Index == entry.key.index && tr.Codec == entry.key.codec && tr.Format == entry.key.format {
+	for _, tr := range bundle.Tracks {
+		if tr.Index == entry.key.Index && tr.Codec == entry.key.Codec && tr.Format == entry.key.Format {
 			continue
 		}
 		if len(tr.Data) == 0 || len(tr.Data) > media.MaxSubtitleExtractionBytes {
 			continue
 		}
-		sibKey := subtitleExtractionKey{
-			item: entry.key.item, source: entry.key.source, version: entry.key.version,
-			index: tr.Index, codec: tr.Codec, format: tr.Format, tool: entry.key.tool,
+		sibKey := Key{
+			Item: entry.key.Item, Source: entry.key.Source, Version: entry.key.Version,
+			Index: tr.Index, Codec: tr.Codec, Format: tr.Format, Tool: entry.key.Tool,
 		}
 		if existing := c.entries[sibKey]; existing != nil {
 			if !existing.finished {
@@ -700,7 +768,7 @@ func (c *subtitleExtractionCache) finish(entry *subtitleExtractionEntry, bundle 
 		copy(cp, tr.Data)
 		sibCtx, sibCancel := context.WithCancel(c.ctx)
 		sibCancel()
-		c.entries[sibKey] = &subtitleExtractionEntry{
+		c.entries[sibKey] = &ExtractionEntry{
 			key: sibKey, sourceKey: entry.sourceKey, tool: entry.tool, ready: ready,
 			ctx: sibCtx, cancel: sibCancel, requestID: entry.requestID,
 			finished: true, readyAt: readyAt, used: now, expires: now.Add(subtitleExtractionTTL),
@@ -713,40 +781,41 @@ func (c *subtitleExtractionCache) finish(entry *subtitleExtractionEntry, bundle 
 
 // Called with cache.mu held, exactly where the original ready notification
 // belongs. It snapshots timings but never waits for diagnostic storage.
-func settleSubtitlePreparation(entry *subtitleExtractionEntry, outcome string, publishing time.Time, timing subtitleExtractionTiming, tracks int, fallbackSingle bool) subtitlePreparationSettlement {
+func settlePreparation(entry *ExtractionEntry, outcome string, publishing time.Time, timing ExtractionTiming, tracks int, fallbackSingle bool) PreparationSettlement {
 	at := time.Now()
 	if outcome == "ready" && entry.readyAt.IsZero() {
 		entry.readyAt = at
 	}
 	close(entry.ready)
-	return subtitlePreparationSettlement{id: entry.requestID, outcome: outcome,
-		queued: entry.queued, dequeued: entry.dequeued, publishing: publishing, at: at,
-		tracks: tracks, fallbackSingle: fallbackSingle, timing: timing}
+	return PreparationSettlement{ID: entry.requestID, Outcome: outcome,
+		Queued: entry.queued, Dequeued: entry.dequeued, Publishing: publishing, At: at,
+		Tracks: tracks, FallbackSingle: fallbackSingle, Timing: timing}
 }
 
-func (c *subtitleExtractionCache) report(records ...subtitlePreparationSettlement) {
+func (c *ExtractionCache) report(records ...PreparationSettlement) {
 	if c.observe == nil {
 		return
 	}
 	for _, record := range records {
-		if record.id != "" {
+		if record.ID != "" {
 			c.observe(record)
 		}
 	}
 }
 
-// Publication invalidates both ready data and pending work for the exact source.
-// A running job stays charged until its descriptor and read owner really retire.
-func (c *subtitleExtractionCache) retireSource(item, source string) *subtitleExtractionEntry {
+// RetireSource invalidates both ready data and pending work for the exact
+// source. A running job stays charged until its descriptor and read owner
+// really retire.
+func (c *ExtractionCache) RetireSource(item, source string) *ExtractionEntry {
 	if c == nil {
 		return nil
 	}
 	c.mu.Lock()
-	matches := func(entry *subtitleExtractionEntry) bool {
-		return entry.key.item == item && entry.key.source == source
+	matches := func(entry *ExtractionEntry) bool {
+		return entry.key.Item == item && entry.key.Source == source
 	}
-	var pending *subtitleExtractionEntry
-	var settled []subtitlePreparationSettlement
+	var pending *ExtractionEntry
+	var settled []PreparationSettlement
 	if c.fault != nil && matches(c.fault) {
 		pending = c.fault
 	}
@@ -767,7 +836,8 @@ func (c *subtitleExtractionCache) retireSource(item, source string) *subtitleExt
 	return pending
 }
 
-func (entry *subtitleExtractionEntry) waitRetirement(ctx context.Context) error {
+// WaitRetirement waits for a retired running entry to exit or ctx to cancel.
+func (entry *ExtractionEntry) WaitRetirement(ctx context.Context) error {
 	if entry == nil {
 		return nil
 	}
@@ -783,7 +853,7 @@ func (entry *subtitleExtractionEntry) waitRetirement(ctx context.Context) error 
 }
 
 // Caller holds c.mu. Only the worker settles a running entry's receipt.
-func (c *subtitleExtractionCache) retire(entry *subtitleExtractionEntry, reason string, settled []subtitlePreparationSettlement) []subtitlePreparationSettlement {
+func (c *ExtractionCache) retire(entry *ExtractionEntry, reason string, settled []PreparationSettlement) []PreparationSettlement {
 	if entry.retirement == "" {
 		entry.retirement = reason
 	}
@@ -792,18 +862,18 @@ func (c *subtitleExtractionCache) retire(entry *subtitleExtractionEntry, reason 
 		return settled
 	}
 	if !entry.finished {
-		record := settleSubtitlePreparation(entry, entry.retirement, time.Time{}, subtitleExtractionTiming{}, 0, false)
+		record := settlePreparation(entry, entry.retirement, time.Time{}, ExtractionTiming{}, 0, false)
 		settled = append(settled, record)
 	}
 	c.remove(entry)
 	return settled
 }
 
-func (c *subtitleExtractionCache) dropRetiredQueueEntries() {
-	c.queue = slices.DeleteFunc(c.queue, func(entry *subtitleExtractionEntry) bool { return entry.retirement != "" })
+func (c *ExtractionCache) dropRetiredQueueEntries() {
+	c.queue = slices.DeleteFunc(c.queue, func(entry *ExtractionEntry) bool { return entry.retirement != "" })
 }
 
-func (c *subtitleExtractionCache) cancelQueue(reason string) (settled []subtitlePreparationSettlement) {
+func (c *ExtractionCache) cancelQueue(reason string) (settled []PreparationSettlement) {
 	for _, entry := range c.queue {
 		entry.err = library.ErrUnavailable
 		settled = c.retire(entry, reason, settled)
@@ -812,7 +882,9 @@ func (c *subtitleExtractionCache) cancelQueue(reason string) (settled []subtitle
 	return settled
 }
 
-func (c *subtitleExtractionCache) beginClose() {
+// BeginClose cancels the worker context and retires queued and cached entries
+// without waiting for an active worker to exit.
+func (c *ExtractionCache) BeginClose() {
 	if c == nil {
 		return
 	}
@@ -826,11 +898,13 @@ func (c *subtitleExtractionCache) beginClose() {
 	c.report(settled...)
 }
 
-func (c *subtitleExtractionCache) close(ctx context.Context) error {
+// Close stops the background worker, closes the optional DiskCache, and waits
+// until shutdown finishes or ctx expires.
+func (c *ExtractionCache) Close(ctx context.Context) error {
 	if c == nil {
 		return nil
 	}
-	c.beginClose()
+	c.BeginClose()
 	select {
 	case <-c.done:
 		diskErr := c.disk.Close()
