@@ -8,6 +8,8 @@ import (
 	"crypto/sha256"
 	"errors"
 	"sync"
+
+	"github.com/moooyo/goby/internal/pinnedfs"
 )
 
 const (
@@ -37,10 +39,7 @@ type ApplicationKeyVault struct {
 	keyDigest   [sha256.Size]byte
 }
 
-type applicationKeyFileIdentity struct {
-	device uint64
-	inode  uint64
-}
+type applicationKeyFileIdentity = pinnedfs.Identity
 
 // NewApplicationKeyVault configures an absolute, clean master-key path without
 // reading or creating files. The first operation checks the Linux file boundary.

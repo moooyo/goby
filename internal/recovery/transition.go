@@ -693,7 +693,11 @@ func (m *Manager) AcceptSwitch(ctx context.Context) error {
 	op.State, op.Phase, op.ErrorCode, op.UpdatedAt = "completed", "finished", "", time.Now().UTC()
 	op.Revision++
 	j.data.Transition = nil
-	return j.save(ctx)
+	if err := j.save(ctx); err != nil {
+		return err
+	}
+	_, _ = m.runtime.lifecycle.PruneGenerations(ctx, lifecycle.DefaultRetainedGenerations)
+	return nil
 }
 
 func (j *switchJournal) abortBeforePublication(ctx context.Context) error {

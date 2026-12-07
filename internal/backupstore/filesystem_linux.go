@@ -4,8 +4,7 @@ package backupstore
 
 import (
 	"bytes"
-	"crypto/rand"
-	"encoding/hex"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -13,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/moooyo/goby/internal/pinnedfs"
 	"golang.org/x/sys/unix"
 )
 
@@ -25,10 +25,7 @@ const (
 	metadataReserve = 2*maxCatalogBytes + 65536
 )
 
-type fileID struct {
-	Device uint64 `json:"device"`
-	Inode  uint64 `json:"inode"`
-}
+type fileID = pinnedfs.Identity
 type fileStamp struct {
 	Seconds     int64 `json:"seconds"`
 	Nanoseconds int64 `json:"nanoseconds"`
@@ -51,20 +48,12 @@ type catalog struct {
 	Entries []record `json:"entries"`
 }
 
-func randomID() (string, error) {
-	var bytes [16]byte
-	if _, err := rand.Read(bytes[:]); err != nil {
-		return "", ErrUnavailable
-	}
-	return hex.EncodeToString(bytes[:]), nil
-}
-func identity(st unix.Stat_t) fileID { return fileID{Device: uint64(st.Dev), Inode: st.Ino} }
+func randomID() (string, error)    { return pinnedfs.RandomHex16(ErrUnavailable) }
+func identity(st unix.Stat_t) fileID { return pinnedfs.StatIdentity(st) }
 func stamp(st unix.Stat_t) fileStamp {
 	return fileStamp{Seconds: int64(st.Mtim.Sec), Nanoseconds: int64(st.Mtim.Nsec)}
 }
-func ownedFile(st unix.Stat_t) bool {
-	return st.Mode&unix.S_IFMT == unix.S_IFREG && st.Mode&07777 == 0600 && st.Uid == uint32(os.Geteuid()) && st.Nlink == 1
-}
+func ownedFile(st unix.Stat_t) bool { return pinnedfs.OwnedRegular(st) }
 func basename(id string, final bool) string {
 	if final {
 		return "object-" + id + ".age"
@@ -73,32 +62,11 @@ func basename(id string, final bool) string {
 }
 
 func openDirectory(path string) (*os.File, uint64, error) {
-	fd, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	dir, id, err := pinnedfs.OpenRoot(context.Background(), path, true, "backup directory", ErrUnavailable)
 	if err != nil {
-		return nil, 0, ErrUnavailable
+		return nil, 0, err
 	}
-	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
-	for i, part := range parts {
-		next, openErr := unix.Openat(fd, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
-		if errors.Is(openErr, unix.ENOENT) && i == len(parts)-1 {
-			if createErr := unix.Mkdirat(fd, part, 0700); createErr != nil && !errors.Is(createErr, unix.EEXIST) {
-				unix.Close(fd)
-				return nil, 0, ErrUnavailable
-			}
-			next, openErr = unix.Openat(fd, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
-		}
-		unix.Close(fd)
-		if openErr != nil {
-			return nil, 0, ErrUnavailable
-		}
-		fd = next
-	}
-	var st unix.Stat_t
-	if unix.Fstat(fd, &st) != nil || st.Mode&07777 != 0700 || st.Uid != uint32(os.Geteuid()) {
-		unix.Close(fd)
-		return nil, 0, ErrUnavailable
-	}
-	return os.NewFile(uintptr(fd), "backup directory"), uint64(st.Dev), nil
+	return dir, id.Device, nil
 }
 
 func (s *Store) openFile(name string, flags int) (*os.File, unix.Stat_t, error) {
@@ -106,29 +74,11 @@ func (s *Store) openFile(name string, flags int) (*os.File, unix.Stat_t, error) 
 	if name == "" || strings.ContainsAny(name, "/\\\x00") {
 		return nil, st, ErrInvalid
 	}
-	fd, err := unix.Openat(int(s.directory.Fd()), name, flags|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0600)
-	if err != nil {
-		return nil, st, err
-	}
-	if unix.Fstat(fd, &st) != nil || !ownedFile(st) {
-		unix.Close(fd)
-		return nil, st, ErrUnavailable
-	}
-	return os.NewFile(uintptr(fd), "backup storage file"), st, nil
+	return pinnedfs.OpenRegular(s.directory, name, flags, ErrUnavailable)
 }
 
 func (s *Store) directoryNames() ([]string, error) {
-	fd, err := unix.Openat(int(s.directory.Fd()), ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
-	if err != nil {
-		return nil, ErrUnavailable
-	}
-	f := os.NewFile(uintptr(fd), "backup listing")
-	defer f.Close()
-	names, err := f.Readdirnames(s.cfg.MaxObjects + 6)
-	if err != nil && !errors.Is(err, io.EOF) || len(names) > s.cfg.MaxObjects+4 {
-		return nil, ErrUnavailable
-	}
-	return names, nil
+	return pinnedfs.ListNames(s.directory, "backup listing", s.cfg.MaxObjects+4, ErrUnavailable, ErrUnavailable)
 }
 
 func readJSON(f *os.File, limit int64, value any) error {
@@ -145,33 +95,11 @@ func readJSON(f *os.File, limit int64, value any) error {
 }
 
 func (s *Store) checkIdentity(name string, id fileID) error {
-	f, st, err := s.openFile(name, unix.O_RDONLY)
-	if err != nil {
-		return ErrUnavailable
-	}
-	defer f.Close()
-	if identity(st) != id {
-		return ErrUnavailable
-	}
-	return nil
+	return pinnedfs.CheckNamed(s.directory, name, id, false, ErrUnavailable)
 }
 
 func (s *Store) unlinkExact(name string, id fileID, missing bool) error {
-	f, st, err := s.openFile(name, unix.O_RDONLY)
-	if missing && errors.Is(err, unix.ENOENT) {
-		return nil
-	}
-	if err != nil {
-		return ErrUnavailable
-	}
-	defer f.Close()
-	if identity(st) != id {
-		return ErrUnavailable
-	}
-	if unix.Unlinkat(int(s.directory.Fd()), name, 0) != nil {
-		return ErrUnavailable
-	}
-	return nil
+	return pinnedfs.UnlinkExact(s.directory, name, id, missing, ErrUnavailable)
 }
 
 func (s *Store) acquire() error {
@@ -366,9 +294,5 @@ func (s *Store) publishAnonymous(f *os.File, name string) error {
 }
 
 func availableBytes(fd int) (uint64, error) {
-	var st unix.Statfs_t
-	if unix.Fstatfs(fd, &st) != nil || st.Bsize <= 0 || st.Bavail > ^uint64(0)/uint64(st.Bsize) {
-		return 0, ErrUnavailable
-	}
-	return st.Bavail * uint64(st.Bsize), nil
+	return pinnedfs.AvailableBytes(fd, ErrUnavailable)
 }

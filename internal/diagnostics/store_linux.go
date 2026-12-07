@@ -5,8 +5,6 @@ package diagnostics
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -15,10 +13,10 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/moooyo/goby/internal/pinnedfs"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -28,10 +26,7 @@ const (
 	maxDirectorySize = 4096
 )
 
-type identity struct {
-	Device uint64 `json:"device"`
-	Inode  uint64 `json:"inode"`
-}
+type identity = pinnedfs.Identity
 
 type entry struct {
 	Name     string    `json:"name"`
@@ -131,74 +126,39 @@ func validConfig(c Config) bool {
 }
 
 func openDirectory(path string) (*os.File, uint64, error) {
-	fd, err := syscall.Open("/", syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	dir, id, err := pinnedfs.OpenRoot(context.Background(), path, true, "diagnostics directory", ErrUnavailable)
 	if err != nil {
 		return nil, 0, err
 	}
-	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
-	for index, part := range parts {
-		flags := syscall.O_RDONLY | syscall.O_CLOEXEC | syscall.O_DIRECTORY | syscall.O_NOFOLLOW
-		next, openErr := syscall.Openat(fd, part, flags, 0)
-		if errors.Is(openErr, syscall.ENOENT) && index == len(parts)-1 {
-			if mkdirErr := syscall.Mkdirat(fd, part, 0700); mkdirErr != nil && !errors.Is(mkdirErr, syscall.EEXIST) {
-				syscall.Close(fd)
-				return nil, 0, mkdirErr
-			}
-			next, openErr = syscall.Openat(fd, part, flags, 0)
-		}
-		syscall.Close(fd)
-		if openErr != nil {
-			return nil, 0, openErr
-		}
-		fd = next
-	}
-	var stat syscall.Stat_t
-	if err := syscall.Fstat(fd, &stat); err != nil || stat.Uid != uint32(os.Geteuid()) || stat.Mode&07777 != 0700 {
-		syscall.Close(fd)
-		return nil, 0, ErrUnavailable
-	}
-	return os.NewFile(uintptr(fd), "diagnostics directory"), uint64(stat.Dev), nil
+	return dir, id.Device, nil
 }
 
-func (s *Store) openFile(name string, flags int) (*os.File, syscall.Stat_t, error) {
-	var stat syscall.Stat_t
+func (s *Store) openFile(name string, flags int) (*os.File, unix.Stat_t, error) {
+	var stat unix.Stat_t
 	if !validBasename(name) {
 		return nil, stat, ErrInvalid
 	}
-	fd, err := syscall.Openat(int(s.directory.Fd()), name, flags|syscall.O_CLOEXEC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
-	if err != nil {
-		return nil, stat, err
-	}
-	if err := syscall.Fstat(fd, &stat); err != nil || !ownedRegular(stat) {
-		syscall.Close(fd)
-		return nil, stat, ErrUnavailable
-	}
-	return os.NewFile(uintptr(fd), name), stat, nil
+	return pinnedfs.OpenRegular(s.directory, name, flags, ErrUnavailable)
 }
 
-func ownedRegular(stat syscall.Stat_t) bool {
-	return stat.Mode&syscall.S_IFMT == syscall.S_IFREG && stat.Mode&07777 == 0600 && stat.Nlink == 1 && stat.Uid == uint32(os.Geteuid())
-}
-
-func fileIdentity(stat syscall.Stat_t) identity {
-	return identity{Device: uint64(stat.Dev), Inode: stat.Ino}
-}
+func ownedRegular(stat unix.Stat_t) bool    { return pinnedfs.OwnedRegular(stat) }
+func fileIdentity(stat unix.Stat_t) identity { return pinnedfs.StatIdentity(stat) }
 
 func validBasename(name string) bool {
 	return name != "" && len(name) <= 160 && name != "." && name != ".." && !strings.ContainsAny(name, "/\\\x00")
 }
 
 func (s *Store) acquireLock() error {
-	file, stat, err := s.openFile(lockName, syscall.O_RDWR|syscall.O_CREAT)
+	file, stat, err := s.openFile(lockName, unix.O_RDWR|unix.O_CREAT)
 	if err != nil || stat.Size != 0 {
 		if file != nil {
 			file.Close()
 		}
 		return ErrUnavailable
 	}
-	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		file.Close()
-		if errors.Is(err, syscall.EWOULDBLOCK) {
+		if errors.Is(err, unix.EWOULDBLOCK) {
 			return ErrBusy
 		}
 		return ErrUnavailable
@@ -209,31 +169,12 @@ func (s *Store) acquireLock() error {
 }
 
 func (s *Store) directoryNames() ([]string, error) {
-	fd, err := syscall.Openat(int(s.directory.Fd()), ".", syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
-	if err != nil {
-		return nil, ErrUnavailable
-	}
-	file := os.NewFile(uintptr(fd), "diagnostics directory listing")
-	defer file.Close()
-	names := make([]string, 0)
-	for {
-		batch, err := file.Readdirnames(128)
-		names = append(names, batch...)
-		if len(names) > maxDirectorySize {
-			return nil, ErrUnavailable
-		}
-		if errors.Is(err, io.EOF) {
-			return names, nil
-		}
-		if err != nil {
-			return nil, ErrUnavailable
-		}
-	}
+	return pinnedfs.ListNames(s.directory, "diagnostics directory listing", maxDirectorySize, ErrUnavailable, ErrUnavailable)
 }
 
 func (s *Store) loadRegistry() error {
 	file, stat, err := s.openMarkerForLoad()
-	if errors.Is(err, syscall.ENOENT) {
+	if errors.Is(err, unix.ENOENT) {
 		names, err := s.directoryNames()
 		if err != nil {
 			return err
@@ -296,15 +237,15 @@ func (s *Store) loadRegistry() error {
 	return nil
 }
 
-func (s *Store) openMarkerForLoad() (*os.File, syscall.Stat_t, error) {
-	var stat syscall.Stat_t
-	fd, err := syscall.Openat(int(s.directory.Fd()), markerName, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+func (s *Store) openMarkerForLoad() (*os.File, unix.Stat_t, error) {
+	var stat unix.Stat_t
+	fd, err := unix.Openat(int(s.directory.Fd()), markerName, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, stat, err
 	}
-	if err := syscall.Fstat(fd, &stat); err != nil || stat.Mode&syscall.S_IFMT != syscall.S_IFREG ||
+	if err := unix.Fstat(fd, &stat); err != nil || stat.Mode&unix.S_IFMT != unix.S_IFREG ||
 		stat.Mode&07777 != 0600 || stat.Uid != uint32(os.Geteuid()) || stat.Nlink < 1 || stat.Nlink > 2 {
-		syscall.Close(fd)
+		unix.Close(fd)
 		return nil, stat, ErrUnavailable
 	}
 	return os.NewFile(uintptr(fd), markerName), stat, nil
@@ -336,19 +277,19 @@ func (s *Store) recoverInitialMarkerLink(marker *os.File) error {
 	if temporary == "" {
 		return ErrUnavailable
 	}
-	fd, err := syscall.Openat(int(s.directory.Fd()), temporary, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	fd, err := unix.Openat(int(s.directory.Fd()), temporary, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return ErrUnavailable
 	}
-	defer syscall.Close(fd)
-	var stat syscall.Stat_t
-	if err := syscall.Fstat(fd, &stat); err != nil || fileIdentity(stat) != s.markerID || stat.Nlink != 2 {
+	defer unix.Close(fd)
+	var stat unix.Stat_t
+	if err := unix.Fstat(fd, &stat); err != nil || fileIdentity(stat) != s.markerID || stat.Nlink != 2 {
 		return ErrUnavailable
 	}
-	if err := syscall.Unlinkat(int(s.directory.Fd()), temporary); err != nil {
+	if err := unix.Unlinkat(int(s.directory.Fd()), temporary, 0); err != nil {
 		return ErrUnavailable
 	}
-	if err := syscall.Fstat(int(marker.Fd()), &stat); err != nil || !ownedRegular(stat) {
+	if err := unix.Fstat(int(marker.Fd()), &stat); err != nil || !ownedRegular(stat) {
 		return ErrUnavailable
 	}
 	if err := s.syncFile(s.directory); err != nil {
@@ -357,25 +298,8 @@ func (s *Store) recoverInitialMarkerLink(marker *os.File) error {
 	return nil
 }
 
-func hexToken(token string, length int) bool {
-	if len(token) != length {
-		return false
-	}
-	for _, char := range token {
-		if !(char >= '0' && char <= '9' || char >= 'a' && char <= 'f') {
-			return false
-		}
-	}
-	return true
-}
-
-func randomToken(size int) (string, error) {
-	data := make([]byte, size)
-	if _, err := rand.Read(data); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(data), nil
-}
+func hexToken(token string, length int) bool { return pinnedfs.ValidLowerHex(token, length) }
+func randomToken(size int) (string, error)   { return pinnedfs.RandomHex(size, ErrUnavailable) }
 
 func (s *Store) validLogName(name string) bool {
 	prefix := "goby-" + s.registry.Token + "-"
@@ -383,7 +307,7 @@ func (s *Store) validLogName(name string) bool {
 		hexToken(strings.TrimSuffix(strings.TrimPrefix(name, prefix), ".jsonl"), 32)
 }
 
-func (s *Store) registeredFile(item entry, flags int) (*os.File, syscall.Stat_t, error) {
+func (s *Store) registeredFile(item entry, flags int) (*os.File, unix.Stat_t, error) {
 	file, stat, err := s.openFile(item.Name, flags)
 	if err != nil {
 		return nil, stat, ErrUnavailable
@@ -403,11 +327,11 @@ func (s *Store) recoverFiles() error {
 			if item.ID.Device != 0 && item.ID.Device != s.directoryDev {
 				// Linux dm/LVM device numbers can change across host reboots while
 				// keeping the same filesystem inode inside the pinned directory.
-				file, stat, err := s.openFile(item.Name, syscall.O_RDONLY)
+				file, stat, err := s.openFile(item.Name, unix.O_RDONLY)
 				if err == nil {
 					file.Close()
-					if uint64(stat.Dev) == s.directoryDev && stat.Ino == item.ID.Inode && stat.Size == item.Size {
-						item.ID.Device = s.directoryDev
+					if stat.Size == item.Size {
+						_, _ = pinnedfs.RebindDevice(&item.ID, fileIdentity(stat), s.directoryDev)
 					}
 				}
 			}
@@ -416,21 +340,20 @@ func (s *Store) recoverFiles() error {
 			}
 			continue
 		}
-		flags := syscall.O_RDONLY
+		flags := unix.O_RDONLY
 		if !item.Closed {
-			flags = syscall.O_RDWR
+			flags = unix.O_RDWR
 		}
 		file, stat, err := s.openFile(item.Name, flags)
 		if err != nil {
 			return ErrUnavailable
 		}
-		if item.ID.Device == 0 || uint64(stat.Dev) != s.directoryDev || stat.Ino != item.ID.Inode ||
-			stat.Size < 0 || stat.Size > MaxReadBytes || item.Closed && stat.Size != item.Size {
+		rebound, ok := pinnedfs.RebindDevice(&item.ID, fileIdentity(stat), s.directoryDev)
+		if !ok || stat.Size < 0 || stat.Size > MaxReadBytes || item.Closed && stat.Size != item.Size {
 			file.Close()
 			return ErrUnavailable
 		}
-		if item.ID.Device != s.directoryDev {
-			item.ID.Device = s.directoryDev
+		if rebound {
 			changed = true
 		}
 		if !item.Closed {
@@ -479,19 +402,11 @@ func (s *Store) verifyMarkerLocked() error {
 	if s.markerID.Inode == 0 {
 		return nil
 	}
-	file, stat, err := s.openFile(markerName, syscall.O_RDONLY)
-	if err != nil {
-		return ErrUnavailable
-	}
-	err = file.Close()
-	if err != nil || fileIdentity(stat) != s.markerID {
-		return ErrUnavailable
-	}
-	return nil
+	return pinnedfs.CheckNamed(s.directory, markerName, s.markerID, false, ErrUnavailable)
 }
 
 func (s *Store) verifyLockLocked() error {
-	file, stat, err := s.openFile(lockName, syscall.O_RDONLY)
+	file, stat, err := s.openFile(lockName, unix.O_RDONLY)
 	if err != nil {
 		return ErrUnavailable
 	}
@@ -513,7 +428,7 @@ func (s *Store) persistRegistryLocked() error {
 		return ErrUnavailable
 	}
 	name := ".goby-" + s.registry.Token + "-" + token + ".tmp"
-	file, stat, err := s.openFile(name, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL)
+	file, stat, err := s.openFile(name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL)
 	if err != nil {
 		return ErrUnavailable
 	}
@@ -533,13 +448,13 @@ func (s *Store) persistRegistryLocked() error {
 	if s.markerID.Inode == 0 {
 		// linkat publishes the initial marker without ever replacing a file
 		// introduced by another actor between the empty-directory check and now.
-		if err := linkAt(int(s.directory.Fd()), name, markerName); err != nil {
+		if err := unix.Linkat(int(s.directory.Fd()), name, int(s.directory.Fd()), markerName, 0); err != nil {
 			return ErrUnavailable
 		}
-		if err := syscall.Unlinkat(int(s.directory.Fd()), name); err != nil {
+		if err := unix.Unlinkat(int(s.directory.Fd()), name, 0); err != nil {
 			return ErrUnavailable
 		}
-	} else if err := syscall.Renameat(int(s.directory.Fd()), name, int(s.directory.Fd()), markerName); err != nil {
+	} else if err := unix.Renameat(int(s.directory.Fd()), name, int(s.directory.Fd()), markerName); err != nil {
 		return ErrUnavailable
 	}
 	committed = true
@@ -565,18 +480,7 @@ func (s *Store) writeAll(file *os.File, data []byte) error {
 }
 
 func (s *Store) unlinkIdentity(name string, id identity) error {
-	file, stat, err := s.openFile(name, syscall.O_RDONLY)
-	if err != nil {
-		return ErrUnavailable
-	}
-	defer file.Close()
-	if fileIdentity(stat) != id {
-		return ErrUnavailable
-	}
-	if err := syscall.Unlinkat(int(s.directory.Fd()), name); err != nil {
-		return ErrUnavailable
-	}
-	return nil
+	return pinnedfs.UnlinkExact(s.directory, name, id, false, ErrUnavailable)
 }
 
 func (s *Store) pruneLocked(now time.Time, reserveSlot bool) error {
@@ -612,8 +516,8 @@ func (s *Store) pruneLocked(now time.Time, reserveSlot bool) error {
 
 func (s *Store) completeDeletionLocked(index int) error {
 	item := s.registry.Files[index]
-	file, stat, err := s.openFile(item.Name, syscall.O_RDONLY)
-	if err != nil && !errors.Is(err, syscall.ENOENT) {
+	file, stat, err := s.openFile(item.Name, unix.O_RDONLY)
+	if err != nil && !errors.Is(err, unix.ENOENT) {
 		return ErrUnavailable
 	}
 	if file != nil {
@@ -638,7 +542,7 @@ func (s *Store) createActiveLocked(now time.Time) error {
 		return ErrUnavailable
 	}
 	name := "goby-" + s.registry.Token + "-" + token + ".jsonl"
-	file, stat, err := s.openFile(name, syscall.O_WRONLY|syscall.O_APPEND|syscall.O_CREAT|syscall.O_EXCL)
+	file, stat, err := s.openFile(name, unix.O_WRONLY|unix.O_APPEND|unix.O_CREAT|unix.O_EXCL)
 	if err != nil {
 		return ErrUnavailable
 	}
@@ -673,7 +577,7 @@ func (s *Store) finishActiveLocked() error {
 	if item == nil {
 		return ErrUnavailable
 	}
-	check, stat, err := s.registeredFile(*item, syscall.O_RDONLY)
+	check, stat, err := s.registeredFile(*item, unix.O_RDONLY)
 	if err != nil {
 		return ErrUnavailable
 	}
@@ -694,14 +598,7 @@ func (s *Store) finishActiveLocked() error {
 }
 
 func availableBytes(fd int) (uint64, error) {
-	var stat syscall.Statfs_t
-	if err := syscall.Fstatfs(fd, &stat); err != nil {
-		return 0, err
-	}
-	if stat.Bsize <= 0 || stat.Bavail > ^uint64(0)/uint64(stat.Bsize) {
-		return 0, ErrUnavailable
-	}
-	return stat.Bavail * uint64(stat.Bsize), nil
+	return pinnedfs.AvailableBytes(fd, ErrUnavailable)
 }
 
 func (s *Store) ensureSpaceLocked(extra int64) error {
@@ -729,8 +626,8 @@ func (s *Store) healthyWriteLocked(ctx context.Context) error {
 	if s.closed || s.degraded || s.directory == nil || s.lock == nil {
 		return ErrUnavailable
 	}
-	var stat syscall.Stat_t
-	if err := syscall.Fstat(int(s.directory.Fd()), &stat); err != nil || stat.Uid != uint32(os.Geteuid()) || stat.Mode&07777 != 0700 {
+	var stat unix.Stat_t
+	if err := unix.Fstat(int(s.directory.Fd()), &stat); err != nil || !pinnedfs.OwnedDirectory(stat) {
 		s.degraded = true
 		return ErrUnavailable
 	}
@@ -784,7 +681,7 @@ func (s *Store) List(ctx context.Context, options ListOptions) (Page, error) {
 		if err := ctx.Err(); err != nil {
 			return Page{}, err
 		}
-		file, stat, err := s.registeredFile(item, syscall.O_RDONLY)
+		file, stat, err := s.registeredFile(item, unix.O_RDONLY)
 		if err != nil {
 			return Page{}, s.degradeLocked()
 		}
@@ -833,7 +730,7 @@ func (s *Store) Snapshot(ctx context.Context, name string) (*Snapshot, error) {
 	if found == nil {
 		return nil, ErrNotFound
 	}
-	file, stat, err := s.registeredFile(*found, syscall.O_RDONLY)
+	file, stat, err := s.registeredFile(*found, unix.O_RDONLY)
 	if err != nil || !found.Closed && stat.Size != s.activeSize {
 		if file != nil {
 			file.Close()

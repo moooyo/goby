@@ -7,8 +7,8 @@ import (
 	"errors"
 	"os"
 	"sort"
-	"strings"
 
+	"github.com/moooyo/goby/internal/pinnedfs"
 	"golang.org/x/sys/unix"
 )
 
@@ -17,22 +17,15 @@ import (
 // checked between bounded filesystem operations; it cannot interrupt a kernel
 // fsync already in progress. A cancelled operation never rolls back a rename.
 type Store struct {
+	base          *pinnedfs.DirStore
 	gate          chan struct{}
-	path          string
-	directory     *os.File
-	directoryID   identity
-	lock          *os.File
-	lockID        identity
 	marker        marker
-	markerFile    trackedFile
 	registry      registry
-	registryFile  trackedFile
+	registryFile  pinnedfs.TrackedFile
 	active        *activeManifest
-	activeFile    trackedFile
+	activeFile    pinnedfs.TrackedFile
 	journal       *activationJournal
-	journalFile   trackedFile
-	closed        bool
-	degraded      bool
+	journalFile   pinnedfs.TrackedFile
 	syncFile      func(*os.File) error
 	syncDirectory func(*os.File) error
 }
@@ -41,190 +34,77 @@ func Open(ctx context.Context, directory string) (*Store, error) {
 	if directory == "" {
 		directory = DefaultDirectory
 	}
-	if !validDirectory(directory) {
+	if !pinnedfs.ValidDirectory(directory) {
 		return nil, ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	s := &Store{
+		syncFile:      func(file *os.File) error { return file.Sync() },
+		syncDirectory: func(file *os.File) error { return file.Sync() },
 	}
-	root, id, err := openRoot(ctx, directory, true)
+	cfg := pinnedfs.DirStoreConfig{
+		DirLabel:            "lifecycle directory",
+		ListingLabel:        "lifecycle directory listing",
+		MarkerName:          markerName,
+		LockName:            lockName,
+		MaxMetadataBytes:    maxMetadataBytes,
+		MaxCheckBytes:       maxMetadataBytes,
+		MaxDirEntries:       MaxGenerations + 127,
+		ErrInvalid:          ErrInvalid,
+		ErrBusy:             ErrBusy,
+		ErrUnavailable:      ErrUnavailable,
+		ErrRecoveryRequired: ErrRecoveryRequired,
+		ErrTooManyEntries:   ErrUnavailable,
+	}
+	hooks := pinnedfs.DirStoreOpenHooks{
+		ParseMarker: func(data []byte) (pinnedfs.Identity, error) {
+			if err := decode(data, &s.marker); err != nil || s.marker.Version != 1 || !validHex(s.marker.DeploymentID, 32) || s.marker.Lock.Device == 0 || s.marker.Lock.Inode == 0 {
+				return pinnedfs.Identity{}, ErrUnavailable
+			}
+			return s.marker.Lock, nil
+		},
+		RebindMarker: func(newLock pinnedfs.Identity) ([]byte, error) {
+			s.marker.Lock = newLock
+			return encode(s.marker)
+		},
+		InitNew: func(_ context.Context, ds *pinnedfs.DirStore, _ func(string, pinnedfs.TrackedFile)) ([]byte, error) {
+			token, err := pinnedfs.RandomHex16(ErrUnavailable)
+			if err != nil {
+				return nil, err
+			}
+			s.marker = marker{Version: 1, DeploymentID: token, Lock: ds.LockID}
+			return encode(s.marker)
+		},
+	}
+	ds, err := pinnedfs.OpenDirStore(ctx, directory, cfg, hooks)
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{gate: make(chan struct{}, 1), path: directory, directory: root, directoryID: id, syncFile: func(file *os.File) error { return file.Sync() }, syncDirectory: func(file *os.File) error { return file.Sync() }}
-	s.gate <- struct{}{}
-	success := false
-	createdLock := false
-	defer func() {
-		if !success {
-			// A failed, unpublished initial claim can remove only the exact
-			// mutex inode created by this call, while the root flock is held.
-			// A process crash has no such in-memory ownership proof.
-			if createdLock && s.lock != nil {
-				_, actualMarker, readErr := readRegular(context.Background(), root, markerName, maxMetadataBytes)
-				if readErr == nil && !actualMarker.Present && checkNamed(root, lockName, s.lockID, false) == nil {
-					_ = unix.Unlinkat(int(root.Fd()), lockName, 0)
-					_ = root.Sync()
-				}
-			}
-			s.closeDescriptors()
-		}
-	}()
-	if err := unix.Flock(int(root.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		if errors.Is(err, unix.EWOULDBLOCK) {
-			return nil, ErrBusy
-		}
-		return nil, ErrUnavailable
-	}
-	data, markerFile, err := readRegular(ctx, root, markerName, maxMetadataBytes)
-	if err != nil {
-		return nil, err
-	}
-	rebindMarker := false
-	if markerFile.Present {
-		if err := decode(data, &s.marker); err != nil || s.marker.Version != 1 || !validHex(s.marker.DeploymentID, 32) || s.marker.Lock.Device == 0 || s.marker.Lock.Inode == 0 {
-			return nil, ErrUnavailable
-		}
-		s.markerFile = markerFile
-		file, stat, err := openRegular(root, lockName, unix.O_RDWR)
-		if err != nil || stat.Size != 0 || uint64(stat.Dev) != s.directoryID.Device || stat.Ino != s.marker.Lock.Inode {
-			if file != nil {
-				file.Close()
-			}
-			return nil, ErrUnavailable
-		}
-		s.lock = file
-		s.lockID = fileIdentity(stat)
-		rebindMarker = s.marker.Lock.Device != s.directoryID.Device
-	} else {
-		names, err := listNames(root)
-		if err != nil {
-			return nil, err
-		}
-		if len(names) != 0 {
-			return nil, ErrRecoveryRequired
-		}
-		file, stat, err := openRegular(root, lockName, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL)
-		if err != nil {
-			return nil, ErrUnavailable
-		}
-		s.lock = file
-		s.lockID = fileIdentity(stat)
-		createdLock = true
-		token, err := randomID()
-		if err != nil {
-			return nil, err
-		}
-		s.marker = marker{Version: 1, DeploymentID: token, Lock: s.lockID}
-	}
-	if err := unix.Flock(int(s.lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		if errors.Is(err, unix.EWOULDBLOCK) {
-			return nil, ErrBusy
-		}
-		return nil, ErrUnavailable
-	}
-	if !s.markerFile.Present {
-		if err := s.lock.Sync(); err != nil {
-			return nil, ErrUnavailable
-		}
-		data, _ := encode(s.marker)
-		written, err := s.atomicWrite(ctx, markerName, data, trackedFile{})
-		if err != nil {
-			return nil, err
-		}
-		s.markerFile = written
-	} else if rebindMarker {
-		// Linux dm/LVM device numbers can change across host reboots while
-		// preserving the same lock inode inside the pinned root directory.
-		s.marker.Lock = s.lockID
-		data, _ := encode(s.marker)
-		written, err := s.atomicWrite(ctx, markerName, data, s.markerFile)
-		if err != nil {
-			return nil, err
-		}
-		s.markerFile = written
-	}
+	s.base = ds
+	s.gate = ds.Gate
+	ds.SyncFile = func(file *os.File) error { return s.syncFile(file) }
+	ds.SyncDirectory = func(file *os.File) error { return s.syncDirectory(file) }
 	if err := s.load(ctx); err != nil {
+		_ = ds.CloseDescriptors()
 		return nil, err
 	}
-	success = true
 	return s, nil
 }
 
-func (s *Store) enter(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-s.gate:
-	}
-	if err := ctx.Err(); err != nil {
-		s.leave()
-		return err
-	}
-	if s.closed {
-		s.leave()
-		return ErrUnavailable
-	}
-	if s.degraded {
-		s.leave()
-		return ErrRecoveryRequired
-	}
-	return nil
-}
-func (s *Store) leave() { s.gate <- struct{}{} }
-
-func (s *Store) checkRoot(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if s.closed || s.directory == nil || s.lock == nil {
-		return ErrUnavailable
-	}
-	root, id, err := openRoot(ctx, s.path, false)
-	if err != nil {
-		return err
-	}
-	root.Close()
-	if id != s.directoryID {
-		return ErrUnavailable
-	}
-	var stat unix.Stat_t
-	if err := unix.Fstat(int(s.directory.Fd()), &stat); err != nil || !ownedDirectory(stat) || fileIdentity(stat) != s.directoryID || stat.Nlink == 0 {
-		return ErrUnavailable
-	}
-	if err := checkNamed(s.directory, lockName, s.lockID, false); err != nil {
-		return err
-	}
-	if err := unix.Fstat(int(s.lock.Fd()), &stat); err != nil || !ownedRegular(stat) || fileIdentity(stat) != s.lockID || stat.Size != 0 {
-		return ErrUnavailable
-	}
-	if err := unix.Flock(int(s.directory.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		return ErrUnavailable
-	}
-	if err := unix.Flock(int(s.lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		return ErrUnavailable
-	}
-	if s.markerFile.Present {
-		return s.checkTracked(ctx, markerName, s.markerFile)
-	}
-	return nil
-}
+func (s *Store) enter(ctx context.Context) error { return s.base.Enter(ctx) }
+func (s *Store) leave()                          { s.base.Leave() }
 
 func (s *Store) load(ctx context.Context) error {
-	data, file, err := readRegular(ctx, s.directory, registryName, maxMetadataBytes)
+	data, file, err := pinnedfs.ReadRegular(ctx, s.base.Directory, registryName, maxMetadataBytes, ErrUnavailable)
 	if err != nil {
 		return err
 	}
 	if !file.Present {
-		names, err := listNames(s.directory)
+		names, err := s.base.ListNames()
 		if err != nil {
 			return err
 		}
 		for _, name := range names {
-			if name != markerName && name != lockName && !temporaryName(name) {
+			if name != markerName && name != lockName && !pinnedfs.TemporaryName(name) {
 				return ErrRecoveryRequired
 			}
 		}
@@ -241,7 +121,7 @@ func (s *Store) load(ctx context.Context) error {
 	if err := s.validateRegistry(); err != nil {
 		return err
 	}
-	data, file, err = readRegular(ctx, s.directory, activeName, maxMetadataBytes)
+	data, file, err = pinnedfs.ReadRegular(ctx, s.base.Directory, activeName, maxMetadataBytes, ErrUnavailable)
 	if err != nil {
 		return err
 	}
@@ -253,7 +133,7 @@ func (s *Store) load(ctx context.Context) error {
 		s.active = &value
 	}
 	s.activeFile = file
-	data, file, err = readRegular(ctx, s.directory, journalName, maxMetadataBytes)
+	data, file, err = pinnedfs.ReadRegular(ctx, s.base.Directory, journalName, maxMetadataBytes, ErrUnavailable)
 	if err != nil {
 		return err
 	}
@@ -265,14 +145,23 @@ func (s *Store) load(ctx context.Context) error {
 		s.journal = &value
 	}
 	s.journalFile = file
+	if err := s.validateManifest(s.active); err != nil {
+		return err
+	}
+	if _, err := s.validateJournal(); err != nil {
+		return err
+	}
 	if err := s.rebindRegistryDevicesOnOpen(ctx); err != nil {
+		return err
+	}
+	if err := s.completePendingDeletions(ctx); err != nil {
 		return err
 	}
 	return s.verify(ctx)
 }
 
 func (s *Store) rebindRegistryDevicesOnOpen(ctx context.Context) error {
-	rootDev := s.directoryID.Device
+	rootDev := s.base.DirectoryID.Device
 	changed := false
 	for index := range s.registry.Generations {
 		entry := &s.registry.Generations[index]
@@ -288,36 +177,48 @@ func (s *Store) rebindRegistryDevicesOnOpen(ctx context.Context) error {
 		if entry.Directory.Device == 0 || entry.Directory.Inode == 0 {
 			return ErrUnavailable
 		}
-		fd, err := unix.Openat(int(s.directory.Fd()), generationName(entry.ID), unix.O_RDONLY|unix.O_CLOEXEC|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+		fd, err := unix.Openat(int(s.base.Directory.Fd()), generationName(entry.ID), unix.O_RDONLY|unix.O_CLOEXEC|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+		if errors.Is(err, unix.ENOENT) && entry.Deleting {
+			continue
+		}
 		if err != nil {
 			return ErrUnavailable
 		}
 		dir := os.NewFile(uintptr(fd), "lifecycle generation")
 		var stat unix.Stat_t
-		if err := unix.Fstat(fd, &stat); err != nil || !ownedDirectory(stat) || uint64(stat.Dev) != rootDev || stat.Ino != entry.Directory.Inode {
+		if err := unix.Fstat(fd, &stat); err != nil || !pinnedfs.OwnedDirectory(stat) {
 			dir.Close()
 			return ErrUnavailable
 		}
-		if needDir {
-			entry.Directory.Device = rootDev
+		reboundDir, ok := pinnedfs.RebindDevice(&entry.Directory, pinnedfs.StatIdentity(stat), rootDev)
+		if !ok {
+			dir.Close()
+			return ErrUnavailable
+		}
+		if reboundDir {
 			changed = true
 		}
 		rebindFile := func(expected *registeredFile) error {
 			if expected == nil || expected.Identity == (identity{}) || expected.Identity.Device == rootDev {
 				return nil
 			}
-			if expected.Identity.Device == 0 || expected.Identity.Inode == 0 {
-				return ErrUnavailable
-			}
-			_, actual, err := readRegular(ctx, dir, expected.Name, expected.Size)
+			_, actual, err := pinnedfs.ReadRegular(ctx, dir, expected.Name, expected.Size, ErrUnavailable)
 			if err != nil {
 				return err
 			}
-			if !actual.Present || actual.Identity.Device != rootDev || actual.Identity.Inode != expected.Identity.Inode || actual.Digest != expected.SHA256 {
+			if !actual.Present {
+				if entry.Deleting {
+					return nil
+				}
 				return ErrUnavailable
 			}
-			expected.Identity.Device = rootDev
-			changed = true
+			reboundFile, ok := pinnedfs.RebindDevice(&expected.Identity, actual.Identity, rootDev)
+			if !ok || actual.Digest != expected.SHA256 {
+				return ErrUnavailable
+			}
+			if reboundFile {
+				changed = true
+			}
 			return nil
 		}
 		cfgErr := rebindFile(&entry.Config)
@@ -339,24 +240,35 @@ func (s *Store) rebindRegistryDevicesOnOpen(ctx context.Context) error {
 	return nil
 }
 
-func temporaryName(name string) bool {
-	return strings.HasPrefix(name, ".next-") && validHex(strings.TrimPrefix(name, ".next-"), 32)
-}
-
 func (s *Store) validateRegistry() error {
 	if s.registry.Version != 1 || s.registry.DeploymentID != s.marker.DeploymentID || !validHex(s.registry.BaselineDigest, 64) || len(s.registry.Generations) > MaxGenerations || s.registry.Generations == nil {
 		return ErrUnavailable
 	}
-	seen := make(map[string]bool, len(s.registry.Generations))
+	seen := make(map[string]registeredGeneration, len(s.registry.Generations))
 	for _, entry := range s.registry.Generations {
-		if !validHex(entry.ID, 32) || seen[entry.ID] || !validDescriptor(entry.Config.FileDescriptor, false) {
+		if !validHex(entry.ID, 32) || !validDescriptor(entry.Config.FileDescriptor, false) {
 			return ErrUnavailable
 		}
-		seen[entry.ID] = true
+		if _, dup := seen[entry.ID]; dup {
+			return ErrUnavailable
+		}
 		if entry.Master != nil && !validDescriptor(entry.Master.FileDescriptor, true) {
 			return ErrUnavailable
 		}
+		if entry.Deleting && !entry.Complete {
+			return ErrUnavailable
+		}
 		if entry.Complete && (entry.Directory == (identity{}) || entry.Config.Identity == (identity{}) || entry.Master != nil && entry.Master.Identity == (identity{})) {
+			return ErrUnavailable
+		}
+		seen[entry.ID] = entry
+	}
+	if s.registry.PreviousGenerationID != "" {
+		if !validHex(s.registry.PreviousGenerationID, 32) {
+			return ErrUnavailable
+		}
+		prev, ok := seen[s.registry.PreviousGenerationID]
+		if !ok || !prev.Complete || prev.Deleting {
 			return ErrUnavailable
 		}
 	}
@@ -368,9 +280,9 @@ func (s *Store) persistRegistry(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	file, err := s.atomicWrite(ctx, registryName, data, s.registryFile)
+	file, err := s.base.Replace(ctx, registryName, data, s.registryFile)
 	if err != nil {
-		s.degraded = true
+		s.base.Degraded = true
 		return err
 	}
 	s.registryFile = file
@@ -398,11 +310,11 @@ func (s *Store) verifyLifecycle(ctx context.Context) (verifiedLifecycle, error) 
 }
 
 func (s *Store) verifyCapture(ctx context.Context, captureID string, captureActive bool) (verifiedLifecycle, *GenerationFiles, error) {
-	if err := s.checkRoot(ctx); err != nil {
+	if err := s.base.CheckRoot(ctx); err != nil {
 		return verifiedLifecycle{}, nil, err
 	}
-	for name, expected := range map[string]trackedFile{registryName: s.registryFile, activeName: s.activeFile, journalName: s.journalFile} {
-		if err := s.checkTracked(ctx, name, expected); err != nil {
+	for name, expected := range map[string]pinnedfs.TrackedFile{registryName: s.registryFile, activeName: s.activeFile, journalName: s.journalFile} {
+		if err := s.base.CheckTracked(ctx, name, expected); err != nil {
 			return verifiedLifecycle{}, nil, err
 		}
 	}
@@ -416,7 +328,7 @@ func (s *Store) verifyCapture(ctx context.Context, captureID string, captureActi
 	if err != nil {
 		return verifiedLifecycle{}, nil, err
 	}
-	names, err := listNames(s.directory)
+	names, err := s.base.ListNames()
 	if err != nil {
 		return verifiedLifecycle{}, nil, err
 	}
@@ -428,8 +340,8 @@ func (s *Store) verifyCapture(ctx context.Context, captureID string, captureActi
 		if allowed[name] {
 			continue
 		}
-		if temporaryName(name) {
-			present, err := inspectInertRegular(ctx, s.directory, name, maxMetadataBytes)
+		if pinnedfs.TemporaryName(name) {
+			present, err := pinnedfs.InspectInertRegular(ctx, s.base.Directory, name, maxMetadataBytes, ErrUnavailable)
 			if err != nil {
 				return verifiedLifecycle{}, nil, err
 			}
@@ -454,6 +366,10 @@ func (s *Store) verifyCapture(ctx context.Context, captureID string, captureActi
 		}
 	}
 	for _, entry := range s.registry.Generations {
+		if entry.Deleting {
+			clearCaptured()
+			return verifiedLifecycle{}, nil, ErrRecoveryRequired
+		}
 		wantCapture := targetID != "" && entry.ID == targetID && entry.Complete
 		files, err := s.verifyGenerationCapture(ctx, entry, wantCapture)
 		if err != nil {
@@ -466,11 +382,11 @@ func (s *Store) verifyCapture(ctx context.Context, captureID string, captureActi
 		}
 	}
 	if captured != nil {
-		if err := s.checkRoot(ctx); err != nil {
+		if err := s.base.CheckRoot(ctx); err != nil {
 			clearCaptured()
 			return verifiedLifecycle{}, nil, err
 		}
-		if err := checkNamed(s.directory, generationName(capturedEntry.ID), capturedEntry.Directory, true); err != nil {
+		if err := pinnedfs.CheckNamed(s.base.Directory, generationName(capturedEntry.ID), capturedEntry.Directory, true, ErrUnavailable); err != nil {
 			clearCaptured()
 			return verifiedLifecycle{}, nil, err
 		}
@@ -488,7 +404,7 @@ func (s *Store) validateManifest(manifest *activeManifest) error {
 		return ErrUnavailable
 	}
 	entry, ok := s.findGeneration(manifest.GenerationID)
-	if !ok || !entry.Complete || manifest.Config != entry.Config.FileDescriptor {
+	if !ok || !entry.Complete || entry.Deleting || manifest.Config != entry.Config.FileDescriptor {
 		return ErrUnavailable
 	}
 	if manifest.Master == MasterGeneration {
@@ -545,6 +461,15 @@ func (s *Store) findGeneration(id string) (registeredGeneration, bool) {
 	return registeredGeneration{}, false
 }
 
+func (s *Store) findGenerationIndex(id string) int {
+	for index, entry := range s.registry.Generations {
+		if entry.ID == id {
+			return index
+		}
+	}
+	return -1
+}
+
 func (s *Store) Current() (State, error) {
 	return s.CurrentContext(context.Background())
 }
@@ -584,24 +509,5 @@ func (s *Store) Generations(ctx context.Context) ([]Generation, error) {
 // Close waits for an already running bounded operation before releasing both
 // process locks. It is safe to call concurrently or more than once.
 func (s *Store) Close() error {
-	<-s.gate
-	defer s.leave()
-	if s.closed {
-		return nil
-	}
-	s.closed = true
-	return s.closeDescriptors()
-}
-
-func (s *Store) closeDescriptors() error {
-	var result error
-	if s.lock != nil {
-		result = errors.Join(result, s.lock.Close())
-		s.lock = nil
-	}
-	if s.directory != nil {
-		result = errors.Join(result, s.directory.Close())
-		s.directory = nil
-	}
-	return result
+	return s.base.Close()
 }

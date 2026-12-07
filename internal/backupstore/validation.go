@@ -6,6 +6,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/moooyo/goby/internal/pinnedfs"
 )
 
 // Validate performs policy validation without filesystem access. Zero policy
@@ -20,15 +22,7 @@ func (c Config) Validate() error {
 }
 
 func hexValue(value string, length int) bool {
-	if len(value) != length {
-		return false
-	}
-	for _, c := range value {
-		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
-			return false
-		}
-	}
-	return true
+	return pinnedfs.ValidLowerHex(value, length)
 }
 
 func identifier(value string, maximum int, empty bool) bool {

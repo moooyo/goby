@@ -6,9 +6,10 @@ package lifecycle
 import "errors"
 
 const (
-	DefaultDirectory = "/var/lib/goby/recovery"
-	MaxConfigBytes   = 1 << 20
-	MaxGenerations   = 4096
+	DefaultDirectory           = "/var/lib/goby/recovery"
+	DefaultRetainedGenerations = 8
+	MaxConfigBytes             = 1 << 20
+	MaxGenerations             = 4096
 )
 
 var (

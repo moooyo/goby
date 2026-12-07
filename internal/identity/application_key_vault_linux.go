@@ -9,15 +9,16 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
-	"syscall"
 	"time"
+
+	"github.com/moooyo/goby/internal/pinnedfs"
+	"golang.org/x/sys/unix"
 )
 
 const (
 	applicationKeyLockTimeout = 5 * time.Second
 	applicationKeyLockPoll    = 10 * time.Millisecond
-	applicationKeyOpenFlags   = syscall.O_RDONLY | syscall.O_CLOEXEC | syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+	applicationKeyOpenFlags   = unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK
 )
 
 func (v *ApplicationKeyVault) loadMasterKey(ctx context.Context, allowCreate bool) (key [applicationKeyMasterSize]byte, err error) {
@@ -36,11 +37,11 @@ func (v *ApplicationKeyVault) loadMasterKey(ctx context.Context, allowCreate boo
 	if err != nil {
 		return key, err
 	}
-	defer syscall.Close(directoryFD)
+	defer unix.Close(directoryFD)
 	if err := lockApplicationKeyDirectory(ctx, directoryFD); err != nil {
 		return key, err
 	}
-	defer syscall.Flock(directoryFD, syscall.LOCK_UN)
+	defer unix.Flock(directoryFD, unix.LOCK_UN)
 	if err := ctx.Err(); err != nil {
 		return key, err
 	}
@@ -64,30 +65,8 @@ func (v *ApplicationKeyVault) loadMasterKey(ctx context.Context, allowCreate boo
 // Every component is opened relative to the preceding directory descriptor.
 // O_NOFOLLOW applies to every ancestor, not just the master file's final name.
 func openApplicationKeyDirectory(ctx context.Context, path string) (int, error) {
-	flags := applicationKeyOpenFlags | syscall.O_DIRECTORY
-	fd, err := syscall.Open(string(filepath.Separator), flags, 0)
-	if err != nil {
-		return -1, ErrApplicationKeyVaultUnavailable
-	}
-	for _, component := range strings.Split(strings.TrimPrefix(path, string(filepath.Separator)), string(filepath.Separator)) {
-		if component == "" {
-			continue
-		}
-		if err := ctx.Err(); err != nil {
-			syscall.Close(fd)
-			return -1, err
-		}
-		next, openErr := syscall.Openat(fd, component, flags, 0)
-		syscall.Close(fd)
-		if openErr != nil {
-			if errors.Is(openErr, syscall.ELOOP) || errors.Is(openErr, syscall.ENOTDIR) {
-				return -1, ErrApplicationKeyVaultUnsafe
-			}
-			return -1, ErrApplicationKeyVaultUnavailable
-		}
-		fd = next
-	}
-	return fd, nil
+	fd, _, err := pinnedfs.OpenDirectoryFD(ctx, path, false, ErrApplicationKeyVaultUnsafe, ErrApplicationKeyVaultUnavailable)
+	return fd, err
 }
 
 // Directory flock coordinates independent instances and processes without a
@@ -102,11 +81,11 @@ func lockApplicationKeyDirectory(ctx context.Context, fd int) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
+		err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB)
 		if err == nil {
 			return nil
 		}
-		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) && !errors.Is(err, syscall.EINTR) {
+		if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.EINTR) {
 			return ErrApplicationKeyVaultUnavailable
 		}
 		select {
@@ -125,12 +104,12 @@ func readApplicationKeyFile(directoryFD int, name string) (key [applicationKeyMa
 			clear(key[:])
 		}
 	}()
-	fd, err := syscall.Openat(directoryFD, name, applicationKeyOpenFlags, 0)
+	fd, err := unix.Openat(directoryFD, name, applicationKeyOpenFlags, 0)
 	if err != nil {
-		if errors.Is(err, syscall.ENOENT) {
+		if errors.Is(err, unix.ENOENT) {
 			return key, identity, ErrApplicationKeyVaultMissing
 		}
-		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
+		if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
 			return key, identity, ErrApplicationKeyVaultUnsafe
 		}
 		return key, identity, ErrApplicationKeyVaultUnavailable
@@ -159,25 +138,22 @@ func readApplicationKeyFile(directoryFD int, name string) (key [applicationKeyMa
 }
 
 func checkApplicationKeyFile(fd int, size int64) (applicationKeyFileIdentity, error) {
-	var stat syscall.Stat_t
-	if err := syscall.Fstat(fd, &stat); err != nil {
+	var stat unix.Stat_t
+	if err := unix.Fstat(fd, &stat); err != nil {
 		return applicationKeyFileIdentity{}, ErrApplicationKeyVaultUnavailable
 	}
-	if stat.Mode&syscall.S_IFMT != syscall.S_IFREG || stat.Mode&07777 != 0600 ||
-		stat.Uid != uint32(os.Geteuid()) || stat.Nlink != 1 || stat.Size != size {
+	if !pinnedfs.OwnedRegular(stat) || stat.Size != size {
 		return applicationKeyFileIdentity{}, ErrApplicationKeyVaultUnsafe
 	}
-	return applicationKeyFileIdentity{device: uint64(stat.Dev), inode: uint64(stat.Ino)}, nil
+	return pinnedfs.StatIdentity(stat), nil
 }
 
 func checkApplicationKeyName(directoryFD int, name string, expected applicationKeyFileIdentity) error {
-	fd, err := syscall.Openat(directoryFD, name, applicationKeyOpenFlags, 0)
-	if err != nil {
+	var stat unix.Stat_t
+	if err := unix.Fstatat(directoryFD, name, &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return ErrApplicationKeyVaultUnsafe
 	}
-	defer syscall.Close(fd)
-	identity, err := checkApplicationKeyFile(fd, applicationKeyMasterSize)
-	if err != nil || identity != expected {
+	if !pinnedfs.OwnedRegular(stat) || stat.Size != applicationKeyMasterSize || pinnedfs.StatIdentity(stat) != expected {
 		return ErrApplicationKeyVaultUnsafe
 	}
 	return nil
@@ -198,9 +174,9 @@ func createApplicationKeyFile(ctx context.Context, directoryFD int, name string)
 	if err := ctx.Err(); err != nil {
 		return key, identity, err
 	}
-	flags := syscall.O_WRONLY | syscall.O_CREAT | syscall.O_EXCL | syscall.O_CLOEXEC | syscall.O_NOFOLLOW | syscall.O_NONBLOCK
-	fd, err := syscall.Openat(directoryFD, name, flags, 0600)
-	if errors.Is(err, syscall.EEXIST) {
+	flags := unix.O_WRONLY | unix.O_CREAT | unix.O_EXCL | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK
+	fd, err := unix.Openat(directoryFD, name, flags, 0600)
+	if errors.Is(err, unix.EEXIST) {
 		clear(key[:])
 		return readApplicationKeyFile(directoryFD, name)
 	}
@@ -211,7 +187,7 @@ func createApplicationKeyFile(ctx context.Context, directoryFD int, name string)
 	defer file.Close()
 	// Once creation starts, finish this small durable write even if cancellation
 	// arrives. Leaving an incomplete file would block all future safe use.
-	if err := syscall.Fchmod(fd, 0600); err != nil {
+	if err := unix.Fchmod(fd, 0600); err != nil {
 		return key, identity, ErrApplicationKeyVaultUnavailable
 	}
 	identity, err = checkApplicationKeyFile(fd, 0)
@@ -231,7 +207,7 @@ func createApplicationKeyFile(ctx context.Context, directoryFD int, name string)
 	if err := file.Close(); err != nil {
 		return key, identity, ErrApplicationKeyVaultUnavailable
 	}
-	if err := syscall.Fsync(directoryFD); err != nil {
+	if err := unix.Fsync(directoryFD); err != nil {
 		return key, identity, ErrApplicationKeyVaultUnavailable
 	}
 	if err := checkApplicationKeyName(directoryFD, name, identity); err != nil {

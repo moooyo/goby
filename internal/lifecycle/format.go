@@ -35,16 +35,18 @@ type registeredFile struct {
 type registeredGeneration struct {
 	ID        string          `json:"id"`
 	Complete  bool            `json:"complete"`
+	Deleting  bool            `json:"deleting,omitempty"`
 	Directory identity        `json:"directory"`
 	Config    registeredFile  `json:"config"`
 	Master    *registeredFile `json:"master,omitempty"`
 }
 
 type registry struct {
-	Version        int                    `json:"version"`
-	DeploymentID   string                 `json:"deploymentId"`
-	BaselineDigest string                 `json:"baselineDigest"`
-	Generations    []registeredGeneration `json:"generations"`
+	Version              int                    `json:"version"`
+	DeploymentID         string                 `json:"deploymentId"`
+	BaselineDigest       string                 `json:"baselineDigest"`
+	PreviousGenerationID string                 `json:"previousGenerationId,omitempty"`
+	Generations          []registeredGeneration `json:"generations"`
 }
 
 type activeManifest struct {

@@ -5,8 +5,9 @@ package diagnostics
 import (
 	"bytes"
 	"context"
-	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -343,7 +344,7 @@ func (s *Store) writeBatch(batch []*diagnosticWrite) {
 				fail()
 				return
 			}
-			check, stat, err := s.registeredFile(*current, syscall.O_RDONLY)
+			check, stat, err := s.registeredFile(*current, unix.O_RDONLY)
 			if err != nil {
 				fail()
 				return

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/moooyo/goby/internal/pinnedfs"
 	"golang.org/x/sys/unix"
 )
 
@@ -15,17 +16,17 @@ func (s *Store) openGeneration(entry registeredGeneration) (*os.File, error) {
 	if entry.Directory == (identity{}) {
 		return nil, ErrIncomplete
 	}
-	fd, err := unix.Openat(int(s.directory.Fd()), generationName(entry.ID), unix.O_RDONLY|unix.O_CLOEXEC|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	fd, err := unix.Openat(int(s.base.Directory.Fd()), generationName(entry.ID), unix.O_RDONLY|unix.O_CLOEXEC|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, ErrUnavailable
 	}
 	file := os.NewFile(uintptr(fd), "lifecycle generation")
 	var stat unix.Stat_t
-	if err := unix.Fstat(fd, &stat); err != nil || !ownedDirectory(stat) || fileIdentity(stat) != entry.Directory {
+	if err := unix.Fstat(fd, &stat); err != nil || !pinnedfs.OwnedDirectory(stat) || pinnedfs.StatIdentity(stat) != entry.Directory {
 		file.Close()
 		return nil, ErrUnavailable
 	}
-	if err := checkNamed(s.directory, generationName(entry.ID), entry.Directory, true); err != nil {
+	if err := pinnedfs.CheckNamed(s.base.Directory, generationName(entry.ID), entry.Directory, true, ErrUnavailable); err != nil {
 		file.Close()
 		return nil, err
 	}
@@ -38,7 +39,7 @@ func (s *Store) verifyGenerationCapture(ctx context.Context, entry registeredGen
 	}
 	if entry.Directory == (identity{}) {
 		var stat unix.Stat_t
-		err := unix.Fstatat(int(s.directory.Fd()), generationName(entry.ID), &stat, unix.AT_SYMLINK_NOFOLLOW)
+		err := unix.Fstatat(int(s.base.Directory.Fd()), generationName(entry.ID), &stat, unix.AT_SYMLINK_NOFOLLOW)
 		if errors.Is(err, unix.ENOENT) {
 			return nil, nil
 		}
@@ -51,7 +52,7 @@ func (s *Store) verifyGenerationCapture(ctx context.Context, entry registeredGen
 		return nil, err
 	}
 	defer directory.Close()
-	names, err := listNames(directory)
+	names, err := pinnedfs.ListNames(directory, "lifecycle generation listing", MaxGenerations+127, ErrUnavailable, ErrUnavailable)
 	if err != nil {
 		return nil, err
 	}
@@ -76,7 +77,7 @@ func (s *Store) verifyGenerationCapture(ctx context.Context, entry registeredGen
 	}
 	for _, expected := range files {
 		if expected.Identity == (identity{}) {
-			file, stat, err := openRegular(directory, expected.Name, unix.O_RDONLY)
+			file, stat, err := pinnedfs.OpenRegular(directory, expected.Name, unix.O_RDONLY, ErrUnavailable)
 			if errors.Is(err, unix.ENOENT) {
 				continue
 			}
@@ -93,7 +94,7 @@ func (s *Store) verifyGenerationCapture(ctx context.Context, entry registeredGen
 			// are never imported into the registry, exposed, or activated.
 			continue
 		}
-		data, actual, err := readRegular(ctx, directory, expected.Name, expected.Size)
+		data, actual, err := pinnedfs.ReadRegular(ctx, directory, expected.Name, expected.Size, ErrUnavailable)
 		if err != nil {
 			clear(data)
 			clearResult()
@@ -116,7 +117,7 @@ func (s *Store) verifyGenerationCapture(ctx context.Context, entry registeredGen
 			clear(data)
 		}
 	}
-	if err := checkNamed(s.directory, generationName(entry.ID), entry.Directory, true); err != nil {
+	if err := pinnedfs.CheckNamed(s.base.Directory, generationName(entry.ID), entry.Directory, true, ErrUnavailable); err != nil {
 		clearResult()
 		return nil, err
 	}
@@ -164,22 +165,22 @@ func (s *Store) StageGeneration(ctx context.Context, id string, config, master [
 	if err := ctx.Err(); err != nil {
 		return publicGeneration(entry), err
 	}
-	if err := unix.Mkdirat(int(s.directory.Fd()), generationName(id), 0700); err != nil {
+	if err := unix.Mkdirat(int(s.base.Directory.Fd()), generationName(id), 0700); err != nil {
 		return publicGeneration(entry), ErrRecoveryRequired
 	}
-	fd, err := unix.Openat(int(s.directory.Fd()), generationName(id), unix.O_RDONLY|unix.O_CLOEXEC|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	fd, err := unix.Openat(int(s.base.Directory.Fd()), generationName(id), unix.O_RDONLY|unix.O_CLOEXEC|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		return publicGeneration(entry), ErrRecoveryRequired
 	}
 	directory := os.NewFile(uintptr(fd), "staging lifecycle generation")
 	defer directory.Close()
 	var stat unix.Stat_t
-	if err := unix.Fstat(fd, &stat); err != nil || !ownedDirectory(stat) {
+	if err := unix.Fstat(fd, &stat); err != nil || !pinnedfs.OwnedDirectory(stat) {
 		return publicGeneration(entry), ErrRecoveryRequired
 	}
-	entry.Directory = fileIdentity(stat)
-	if err := s.syncDirectory(s.directory); err != nil {
-		s.degraded = true
+	entry.Directory = pinnedfs.StatIdentity(stat)
+	if err := s.syncDirectory(s.base.Directory); err != nil {
+		s.base.Degraded = true
 		return publicGeneration(entry), ErrRecoveryRequired
 	}
 	s.registry.Generations[index] = entry
@@ -229,12 +230,12 @@ func (s *Store) registerStageIntent(ctx context.Context, entry registeredGenerat
 		s.registry.Generations = previous
 		return err
 	}
-	file, err := s.atomicWrite(ctx, registryName, data, s.registryFile)
+	file, err := s.base.Replace(ctx, registryName, data, s.registryFile)
 	if err != nil {
 		if !file.Present && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 			s.registry.Generations = previous
 		} else {
-			s.degraded = true
+			s.base.Degraded = true
 		}
 		return err
 	}
@@ -243,26 +244,26 @@ func (s *Store) registerStageIntent(ctx context.Context, entry registeredGenerat
 }
 
 func (s *Store) writeGenerationFile(ctx context.Context, directory *os.File, entry registeredGeneration, descriptor registeredFile, data []byte) (registeredFile, error) {
-	if err := s.checkRoot(ctx); err != nil {
+	if err := s.base.CheckRoot(ctx); err != nil {
 		return descriptor, err
 	}
-	if err := checkNamed(s.directory, generationName(entry.ID), entry.Directory, true); err != nil {
+	if err := pinnedfs.CheckNamed(s.base.Directory, generationName(entry.ID), entry.Directory, true, ErrUnavailable); err != nil {
 		return descriptor, err
 	}
-	file, stat, err := openRegular(directory, descriptor.Name, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL)
+	file, stat, err := pinnedfs.OpenRegular(directory, descriptor.Name, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL, ErrUnavailable)
 	if err != nil {
 		return descriptor, ErrUnavailable
 	}
 	defer file.Close()
-	if err := s.writeBytes(ctx, file, data); err != nil {
+	if err := pinnedfs.WriteBytes(ctx, file, data, s.syncFile, ErrUnavailable); err != nil {
 		return descriptor, err
 	}
 	if err := s.syncDirectory(directory); err != nil {
-		s.degraded = true
+		s.base.Degraded = true
 		return descriptor, ErrRecoveryRequired
 	}
-	descriptor.Identity = fileIdentity(stat)
-	if err := checkNamed(directory, descriptor.Name, descriptor.Identity, false); err != nil {
+	descriptor.Identity = pinnedfs.StatIdentity(stat)
+	if err := pinnedfs.CheckNamed(directory, descriptor.Name, descriptor.Identity, false, ErrUnavailable); err != nil {
 		return descriptor, err
 	}
 	return descriptor, nil
@@ -322,5 +323,180 @@ func (s *Store) masterKeyPathLocked(id string) (string, error) {
 	if entry.Master == nil {
 		return "", ErrNotFound
 	}
-	return filepath.Join(s.path, generationName(id), masterName), nil
+	return filepath.Join(s.base.Path, generationName(id), masterName), nil
+}
+
+func (s *Store) protectedGenerations() map[string]bool {
+	protected := make(map[string]bool, 4)
+	if s.active != nil && s.active.GenerationID != "" {
+		protected[s.active.GenerationID] = true
+	}
+	if s.registry.PreviousGenerationID != "" {
+		protected[s.registry.PreviousGenerationID] = true
+	}
+	if s.journal != nil {
+		if s.journal.Before != nil && s.journal.Before.GenerationID != "" {
+			protected[s.journal.Before.GenerationID] = true
+		}
+		if s.journal.After.GenerationID != "" {
+			protected[s.journal.After.GenerationID] = true
+		}
+	}
+	return protected
+}
+
+// PruneGenerations removes the oldest complete, retired generation directories
+// not referenced by Active, Previous, or Pending journal state, retaining at
+// least the most recent retain retired generations. Incomplete (non-terminal)
+// generations are never pruned. Each deletion is durably journaled in the
+// registry before unlinking files so crashes recover deterministically on reopen.
+func (s *Store) PruneGenerations(ctx context.Context, retain int) (int, error) {
+	if retain < 0 {
+		return 0, ErrInvalid
+	}
+	if err := s.enter(ctx); err != nil {
+		return 0, err
+	}
+	defer s.leave()
+	if err := s.verify(ctx); err != nil {
+		return 0, err
+	}
+	protected := s.protectedGenerations()
+	var candidates []string
+	for _, entry := range s.registry.Generations {
+		if !entry.Complete || entry.Deleting || entry.Directory == (identity{}) || protected[entry.ID] {
+			continue
+		}
+		candidates = append(candidates, entry.ID)
+	}
+	if len(candidates) <= retain {
+		return 0, nil
+	}
+	toPrune := candidates[:len(candidates)-retain]
+	pruned := 0
+	for _, id := range toPrune {
+		if err := ctx.Err(); err != nil {
+			return pruned, err
+		}
+		idx := s.findGenerationIndex(id)
+		if idx < 0 {
+			continue
+		}
+		s.registry.Generations[idx].Deleting = true
+		data, err := encode(s.registry)
+		if err != nil {
+			s.registry.Generations[idx].Deleting = false
+			return pruned, err
+		}
+		file, err := s.base.Replace(ctx, registryName, data, s.registryFile)
+		if err != nil {
+			if !file.Present && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+				s.registry.Generations[idx].Deleting = false
+			} else {
+				s.base.Degraded = true
+			}
+			return pruned, err
+		}
+		s.registryFile = file
+		entry := s.registry.Generations[idx]
+		if err := s.deleteGenerationOnDisk(entry); err != nil {
+			s.base.Degraded = true
+			return pruned, err
+		}
+		s.registry.Generations = append(s.registry.Generations[:idx], s.registry.Generations[idx+1:]...)
+		if err := s.persistRegistry(ctx); err != nil {
+			return pruned, err
+		}
+		pruned++
+	}
+	return pruned, nil
+}
+
+func (s *Store) completePendingDeletions(ctx context.Context) error {
+	checkedRoot := false
+	for idx := 0; idx < len(s.registry.Generations); {
+		entry := s.registry.Generations[idx]
+		if !entry.Deleting {
+			idx++
+			continue
+		}
+		if !checkedRoot {
+			if err := s.base.CheckRoot(ctx); err != nil {
+				return err
+			}
+			checkedRoot = true
+		}
+		if err := s.deleteGenerationOnDisk(entry); err != nil {
+			return err
+		}
+		s.registry.Generations = append(s.registry.Generations[:idx], s.registry.Generations[idx+1:]...)
+		if err := s.persistRegistry(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) deleteGenerationOnDisk(entry registeredGeneration) error {
+	dirName := generationName(entry.ID)
+	fd, err := unix.Openat(int(s.base.Directory.Fd()), dirName, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if errors.Is(err, unix.ENOENT) {
+		return nil
+	}
+	if err != nil {
+		return ErrUnavailable
+	}
+	dir := os.NewFile(uintptr(fd), "pruning lifecycle generation")
+	var stat unix.Stat_t
+	if err := unix.Fstat(fd, &stat); err != nil || !pinnedfs.OwnedDirectory(stat) || pinnedfs.StatIdentity(stat) != entry.Directory {
+		dir.Close()
+		return ErrUnavailable
+	}
+	if err := pinnedfs.CheckNamed(s.base.Directory, dirName, entry.Directory, true, ErrUnavailable); err != nil {
+		dir.Close()
+		return err
+	}
+	names, err := pinnedfs.ListNames(dir, "lifecycle generation listing", 8, ErrUnavailable, ErrRecoveryRequired)
+	if err != nil {
+		dir.Close()
+		return err
+	}
+	for _, name := range names {
+		if name != configName && (entry.Master == nil || name != masterName) {
+			dir.Close()
+			return ErrRecoveryRequired
+		}
+	}
+	if err := pinnedfs.UnlinkExact(dir, configName, entry.Config.Identity, true, ErrUnavailable); err != nil {
+		dir.Close()
+		return err
+	}
+	if entry.Master != nil {
+		if err := pinnedfs.UnlinkExact(dir, masterName, entry.Master.Identity, true, ErrUnavailable); err != nil {
+			dir.Close()
+			return err
+		}
+	}
+	if err := s.syncDirectory(dir); err != nil {
+		dir.Close()
+		s.base.Degraded = true
+		return ErrRecoveryRequired
+	}
+	if err := dir.Close(); err != nil {
+		s.base.Degraded = true
+		return ErrRecoveryRequired
+	}
+	if err := pinnedfs.CheckNamed(s.base.Directory, dirName, entry.Directory, true, ErrUnavailable); err != nil {
+		s.base.Degraded = true
+		return ErrRecoveryRequired
+	}
+	if err := unix.Unlinkat(int(s.base.Directory.Fd()), dirName, unix.AT_REMOVEDIR); err != nil {
+		s.base.Degraded = true
+		return ErrRecoveryRequired
+	}
+	if err := s.syncDirectory(s.base.Directory); err != nil {
+		s.base.Degraded = true
+		return ErrRecoveryRequired
+	}
+	return nil
 }

@@ -402,4 +402,18 @@ func TestControlRejectsRootReplacementMissingStateAndUnexpectedSpecialFiles(t *t
 			t.Fatal("special temporary file was accepted")
 		}
 	})
+	t.Run("pre-cancelled open does not create files", func(t *testing.T) {
+		directory := controlDirectory(t)
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+		if store, err := Open(cancelled, directory, deploymentOne); !errors.Is(err, context.Canceled) {
+			if store != nil {
+				_ = store.Close()
+			}
+			t.Fatalf("pre-cancelled Open = %v, want context.Canceled", err)
+		}
+		if _, err := os.Stat(directory); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("pre-cancelled Open created directory: %v", err)
+		}
+	})
 }

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/moooyo/goby/internal/pinnedfs"
 	"golang.org/x/sys/unix"
 )
 
@@ -120,7 +121,7 @@ func (s *Store) healthyIdentity(ctx context.Context) error {
 		return ErrUnavailable
 	}
 	var st unix.Stat_t
-	if unix.Fstat(int(s.directory.Fd()), &st) != nil || st.Mode&07777 != 0700 || st.Uid != uint32(os.Geteuid()) || s.checkIdentity(markerName, s.markerID) != nil || s.checkIdentity(lockName, s.lockID) != nil || s.checkIdentity(catalogName, s.catalogID) != nil {
+	if unix.Fstat(int(s.directory.Fd()), &st) != nil || !pinnedfs.OwnedDirectory(st) || s.checkIdentity(markerName, s.markerID) != nil || s.checkIdentity(lockName, s.lockID) != nil || s.checkIdentity(catalogName, s.catalogID) != nil {
 		return s.unhealthy(ErrUnavailable)
 	}
 	return nil
@@ -246,9 +247,7 @@ func (s *Store) recover() error {
 				f, st, openErr := s.openFile(basename(rec.Metadata.ID, rec.FinalName), unix.O_RDONLY)
 				if openErr == nil {
 					f.Close()
-					if uint64(st.Dev) == s.directoryDev && st.Ino == rec.Identity.Inode {
-						s.registry.Entries[index].Identity.Device = s.directoryDev
-					}
+					_, _ = pinnedfs.RebindDevice(&s.registry.Entries[index].Identity, identity(st), s.directoryDev)
 				}
 			}
 			if err := s.finishDeletion(index); err != nil {
@@ -285,7 +284,8 @@ func (s *Store) recover() error {
 				return ErrUnavailable
 			}
 			f.Close()
-			if rec.Identity.Device == 0 || uint64(st.Dev) != s.directoryDev || st.Ino != rec.Identity.Inode || st.Size < 0 || st.Size > s.cfg.MaxObjectBytes {
+			rebound, ok := pinnedfs.RebindDevice(&rec.Identity, identity(st), s.directoryDev)
+			if !ok || st.Size < 0 || st.Size > s.cfg.MaxObjectBytes {
 				return ErrUnavailable
 			}
 			if rec.Phase == "prepared" || rec.Phase == "publishing" || rec.Phase == "ready" {
@@ -293,10 +293,7 @@ func (s *Store) recover() error {
 					return ErrIntegrity
 				}
 			}
-			if rec.Identity.Device != s.directoryDev {
-				rec.Identity.Device = s.directoryDev
-				reboundDevice = true
-			}
+			reboundDevice = rebound
 		}
 		if rec.Phase == "ready" || (rec.Phase == "prepared" && rec.Metadata.State != StateWriting) {
 			if reboundDevice {
