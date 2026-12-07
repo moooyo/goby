@@ -236,8 +236,8 @@ LEFT JOIN play_sessions p ON p.id = $3
 	AND p.user_id = u.id
 	AND p.auth_session_id = a.id
 	AND p.device_id = a.device_id
-	AND p.item_id = m.id
-	AND p.media_source_id = 'mediasource_' || m.id
+	AND p.item_id = i.id
+	AND p.media_source_id = 'mediasource_' || i.id
 	AND p.application_client_id IS NULL
 	AND NOT p.is_dynamic
 	AND p.state IN ('Prepared', 'Playing', 'Paused')
@@ -260,12 +260,21 @@ SELECT
 	COALESCE(d.custom_name, a.device_name), a.client_version,
 	a.expires_at, a.last_seen_at,
 	(a.last_seen_at IS NULL OR a.last_seen_at <= clock_timestamp() - interval '15 seconds') AS touch_due,
-	m.id, m.library_id, m.type, m.path,
-	CASE WHEN ` + fileIDParam + `::text <> '' AND m.file_identity = ` + fileIDParam + ` AND m.pub_revision = ` + pubRevParam + ` AND m.binding_revision = ` + bindRevParam + `
-		THEN NULL::jsonb ELSE m.media END AS media_payload,
-	m.relative_path, m.file_identity, m.file_size, m.modified_at,
-	m.root_id, m.root_library_id, m.root_path, m.root_allowed_path, m.root_relative_path, m.binding_revision,
-	m.pub_revision, m.publishing,
+	CASE WHEN r.id IS NOT NULL THEN i.id END,
+	CASE WHEN r.id IS NOT NULL THEN i.library_id END,
+	CASE WHEN r.id IS NOT NULL THEN i.type END,
+	CASE WHEN r.id IS NOT NULL THEN i.path END,
+	CASE WHEN r.id IS NULL THEN NULL::jsonb
+		WHEN ` + fileIDParam + `::text <> '' AND i.file_identity = ` + fileIDParam + ` AND ` + MediaOperationSourceRevisionSQL + ` = ` + pubRevParam + ` AND r.binding_revision = ` + bindRevParam + `
+		THEN NULL::jsonb ELSE i.media END AS media_payload,
+	CASE WHEN r.id IS NOT NULL THEN i.relative_path END,
+	CASE WHEN r.id IS NOT NULL THEN i.file_identity END,
+	CASE WHEN r.id IS NOT NULL THEN i.file_size END,
+	CASE WHEN r.id IS NOT NULL THEN i.modified_at END,
+	r.id, r.library_id, r.path, r.allowed_path, r.relative_path, r.binding_revision,
+	CASE WHEN r.id IS NOT NULL THEN ` + MediaOperationSourceRevisionSQL + ` END,
+	CASE WHEN r.id IS NOT NULL THEN EXISTS (SELECT 1 FROM media_operations publication WHERE publication.source_item_id=i.id
+		AND publication.publication_phase IN ('prepared','catalog_committed')) END,
 	` + playCols + `
 	clock_timestamp(),
 	pre_ep.pre_auth,
@@ -275,34 +284,12 @@ SELECT
 	(pg_snapshot_xmin(pg_current_snapshot()) = pg_snapshot_xmax(pg_current_snapshot()))
 FROM pre_ep
 CROSS JOIN sessions a
-JOIN LATERAL (
-	SELECT u.id, u.name, u.is_administrator, u.is_disabled, u.has_password,
-		u.created_at, u.policy, u.configuration,
-		u.local_password_hash, u.profile_pin_ciphertext
-	FROM users u
-	WHERE u.id = a.user_id AND NOT u.is_disabled
-	LIMIT 1
-) u ON true
-LEFT JOIN LATERAL (
-	SELECT d.custom_name
-	FROM devices d
-	WHERE a.device_registry_id IS NOT NULL AND d.id = a.device_registry_id AND d.deleted_at IS NULL
-	LIMIT 1
-) d ON true
-LEFT JOIN LATERAL (
-	SELECT i.id, i.library_id, i.type, i.path, i.media,
-		i.relative_path, i.file_identity, i.file_size, i.modified_at,
-		r.id AS root_id, r.library_id AS root_library_id, r.path AS root_path,
-		r.allowed_path AS root_allowed_path, r.relative_path AS root_relative_path, r.binding_revision,
-		` + MediaOperationSourceRevisionSQL + ` AS pub_revision,
-		EXISTS (SELECT 1 FROM media_operations publication WHERE publication.source_item_id=i.id
-			AND publication.publication_phase IN ('prepared','catalog_committed')) AS publishing
-	FROM items i JOIN library_roots r ON r.id = i.root_id AND r.library_id = i.library_id
-	WHERE i.id = $2 AND NOT i.is_folder AND i.media IS NOT NULL
-		AND i.type IN ('Movie', 'Episode', 'Video')
-		AND ` + ordinaryItemSQL("i") + `
-	LIMIT 1
-) m ON true` + playJoin + `
+JOIN users u ON u.id = a.user_id AND NOT u.is_disabled
+LEFT JOIN devices d ON a.device_registry_id IS NOT NULL AND d.id = a.device_registry_id AND d.deleted_at IS NULL
+LEFT JOIN items i ON i.id = $2 AND NOT i.is_folder AND i.media IS NOT NULL
+	AND i.type IN ('Movie', 'Episode', 'Video')
+	AND ` + ordinaryItemSQL("i") + `
+LEFT JOIN library_roots r ON r.id = i.root_id AND r.library_id = i.library_id` + playJoin + `
 WHERE a.token_hash = $1
 	AND a.kind = 'emby'
 	AND a.revoked_at IS NULL

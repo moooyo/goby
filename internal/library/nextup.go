@@ -196,7 +196,7 @@ func nextUpScopeSQLFor(globalOnly, hasParent bool, access libraryAccess) string 
 		JOIN items parent ON parent.id = walk.id AND parent.library_id = walk.library_id
 		WHERE parent.type <> 'Series' AND parent.parent_id IS NOT NULL
 			AND NOT parent.parent_id = ANY(walk.visited) AND ` + access.ordinarySQL("parent") + `
-	), active_series AS (
+	), active_series AS MATERIALIZED (
 		SELECT DISTINCT s.id
 		FROM active_series_walk walk
 		JOIN items s ON s.id = walk.id AND s.library_id = walk.library_id
@@ -289,7 +289,7 @@ func nextUpCandidateSQL() string {
 // PostgreSQL's statement cache to lock onto a generic plan instead of
 // re-planning polymorphic ($2::boolean OR ...) predicates on every bind.
 func nextUpGlobalAllFoldersSQL(access libraryAccess) string {
-	return `WITH RECURSIVE history_episodes AS (
+	return `WITH RECURSIVE history_episodes AS MATERIALIZED (
 		SELECT ep.id, ep.parent_id, ep.library_id
 		FROM user_item_data d
 		JOIN items ep ON ep.id = d.item_id
@@ -307,28 +307,50 @@ func nextUpGlobalAllFoldersSQL(access libraryAccess) string {
 		JOIN items parent ON parent.id = walk.id AND parent.library_id = walk.library_id
 		WHERE parent.type <> 'Series' AND parent.parent_id IS NOT NULL
 			AND NOT parent.parent_id = ANY(walk.visited) AND ` + access.ordinarySQL("parent") + `
-	), active_series AS (
-		SELECT DISTINCT s.id
+	), active_series AS MATERIALIZED (
+		SELECT DISTINCT ON (s.id)
+			s.id, s.library_id, s.sort_name,
+			display_order.display_order,
+			display_order.provider_series_id AS order_provider_series_id,
+			` + seriesDisplayOrderProviderSQL("s") + ` AS series_provider_id
 		FROM active_series_walk walk
 		JOIN items s ON s.id = walk.id AND s.library_id = walk.library_id
+		LEFT JOIN series_display_orders display_order ON display_order.series_id = s.id
 		WHERE s.type = 'Series' AND s.is_folder
 			AND ` + access.ordinarySQL("s") + `
 	), series_tree AS (
-		SELECT series.id AS series_id, series.id AS item_id, series.library_id, NULL::integer AS season_number
-		FROM items series WHERE series.type = 'Series' AND series.is_folder
-			AND series.id IN (SELECT id FROM active_series)
-			AND ` + access.ordinarySQL("series") + `
+		SELECT s.id AS series_id, s.id AS item_id, s.library_id,
+			NULL::integer AS season_number,
+			s.sort_name AS series_sort_name,
+			s.display_order,
+			s.order_provider_series_id,
+			s.series_provider_id,
+			'Series'::text AS item_type,
+			true AS is_folder,
+			0::integer AS episode_number,
+			NULL::integer AS parent_index_number,
+			s.sort_name AS item_sort_name
+		FROM active_series s
 		UNION
 		SELECT parent.series_id, child.id, child.library_id,
-			CASE WHEN child.type = 'Season' THEN child.index_number ELSE parent.season_number END
+			CASE WHEN child.type = 'Season' THEN child.index_number ELSE parent.season_number END,
+			parent.series_sort_name,
+			parent.display_order,
+			parent.order_provider_series_id,
+			parent.series_provider_id,
+			child.type,
+			child.is_folder,
+			child.index_number,
+			child.parent_index_number,
+			child.sort_name
 		FROM series_tree parent JOIN items child
 			ON child.parent_id = parent.item_id AND child.library_id = parent.library_id
 		WHERE child.type <> 'Series' AND ` + access.ordinarySQL("child") + `
 	), episode_state AS (
-		SELECT episode.id, episode.library_id, tree.series_id, series.sort_name AS series_sort_name,
-			COALESCE(episode.parent_index_number, tree.season_number) AS season_number,
-			episode.index_number AS episode_number, episode.sort_name,
-			` + seriesDisplayOrderRankSQL("display_order.display_order", "display_entry.ordinal") + ` AS display_rank,
+		SELECT tree.item_id AS id, tree.library_id, tree.series_id, tree.series_sort_name,
+			COALESCE(tree.parent_index_number, tree.season_number) AS season_number,
+			tree.episode_number, tree.item_sort_name AS sort_name,
+			` + seriesDisplayOrderRankSQL("tree.display_order", "display_entry.ordinal") + ` AS display_rank,
 			COALESCE(data.played, false) AS played,
 			(NOT COALESCE(data.played, false) AND COALESCE(data.playback_position_ticks, 0) > 0) AS has_partial,
 			(COALESCE(data.played, false) OR COALESCE(data.play_count, 0) > 0
@@ -336,16 +358,14 @@ func nextUpGlobalAllFoldersSQL(access libraryAccess) string {
 			CASE WHEN COALESCE(data.played, false) OR COALESCE(data.play_count, 0) > 0
 				OR COALESCE(data.playback_position_ticks, 0) > 0 OR data.last_played_at IS NOT NULL
 				THEN COALESCE(data.last_played_at, data.updated_at) END AS activity_at
-		FROM series_tree tree JOIN items episode ON episode.id = tree.item_id AND episode.library_id = tree.library_id
-		JOIN items series ON series.id = tree.series_id AND series.library_id = tree.library_id
-		LEFT JOIN series_display_orders display_order ON display_order.series_id=tree.series_id
-		LEFT JOIN series_display_order_entries display_entry ON display_entry.series_id=tree.series_id
-			AND display_order.display_order IN ('Dvd','Absolute')
-			AND display_order.provider_series_id=` + seriesDisplayOrderProviderSQL("series") + `
-			AND display_entry.season_number=COALESCE(episode.parent_index_number,tree.season_number)
-			AND display_entry.episode_number=episode.index_number
-		LEFT JOIN user_item_data data ON data.item_id = episode.id AND data.user_id = $1::text
-		WHERE episode.type = 'Episode' AND NOT episode.is_folder AND ` + access.ordinarySQL("episode") + `
+		FROM series_tree tree
+		LEFT JOIN series_display_order_entries display_entry ON display_entry.series_id = tree.series_id
+			AND tree.display_order IN ('Dvd','Absolute')
+			AND tree.order_provider_series_id = tree.series_provider_id
+			AND display_entry.season_number = COALESCE(tree.parent_index_number, tree.season_number)
+			AND display_entry.episode_number = tree.episode_number
+		LEFT JOIN user_item_data data ON data.user_id = $1::text AND data.item_id = tree.item_id
+		WHERE tree.item_type = 'Episode' AND NOT tree.is_folder
 	), ordered_episodes AS (
 		SELECT episode_state.*, row_number() OVER (PARTITION BY series_id
 			ORDER BY ` + seriesDisplayOrderSequenceSQL("display_rank", "season_number", "episode_number", "lower(sort_name)", "id", "ASC") + `) AS episode_order

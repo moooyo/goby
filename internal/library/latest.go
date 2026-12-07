@@ -39,7 +39,92 @@ func (s *Store) QueryLatest(ctx context.Context, query Query, group bool, prefer
 	if err != nil {
 		return nil, err
 	}
+	cacheStmt := usePoolCachedStatement(s.pool)
+	var singleTypeConstraint string
+	if parentLibraryID != "" && parentLibraryID != collectionLibraryID {
+		// Probe present leaf types via items_library_type_created_idx (O(1)
+		// index probes). When no Episode/Audio rows exist in the target library,
+		// grouping is a no-op; and when only one requested leaf type is present
+		// (e.g., pure Movies libraries), pinning i.type lets PostgreSQL satisfy
+		// ORDER BY created_at DESC LIMIT N directly from items_library_type_created_idx.
+		wantAll := len(query.IncludeItemTypes) == 0
+		wantType := func(kind string) bool {
+			if wantAll {
+				return true
+			}
+			for _, t := range query.IncludeItemTypes {
+				if t == kind {
+					return true
+				}
+			}
+			return false
+		}
+		if wantAll || wantType("Episode") || wantType("Audio") || len(query.IncludeItemTypes) > 1 {
+			var hasMovie, hasEpisode, hasAudio, hasVideo, hasMusicVideo bool
+			if err := txQueryRowCached(ctx, tx, cacheStmt,
+				`SELECT
+					EXISTS(SELECT 1 FROM items WHERE library_id=$1 AND type='Movie' LIMIT 1),
+					EXISTS(SELECT 1 FROM items WHERE library_id=$1 AND type='Episode' LIMIT 1),
+					EXISTS(SELECT 1 FROM items WHERE library_id=$1 AND type='Audio' LIMIT 1),
+					EXISTS(SELECT 1 FROM items WHERE library_id=$1 AND type='Video' LIMIT 1),
+					EXISTS(SELECT 1 FROM items WHERE library_id=$1 AND type='MusicVideo' LIMIT 1)`,
+				parentLibraryID).Scan(&hasMovie, &hasEpisode, &hasAudio, &hasVideo, &hasMusicVideo); err != nil {
+				return nil, fmt.Errorf("check latest library leaf types: %w", err)
+			}
+			if group && (!hasEpisode || !wantType("Episode")) && (!hasAudio || !wantType("Audio")) {
+				group = false
+			}
+			if !group && !wantAll {
+				present := make([]string, 0, len(query.IncludeItemTypes))
+				knownOnly := true
+				for _, t := range query.IncludeItemTypes {
+					switch t {
+					case "Movie":
+						if hasMovie {
+							present = append(present, t)
+						}
+					case "Episode":
+						if hasEpisode {
+							present = append(present, t)
+						}
+					case "Audio":
+						if hasAudio {
+							present = append(present, t)
+						}
+					case "Video":
+						if hasVideo {
+							present = append(present, t)
+						}
+					case "MusicVideo":
+						if hasMusicVideo {
+							present = append(present, t)
+						}
+					default:
+						knownOnly = false
+					}
+				}
+				if knownOnly && len(present) == 1 {
+					singleTypeConstraint = present[0]
+					query.IncludeItemTypes = nil
+				}
+			}
+		}
+	} else if group && len(query.IncludeItemTypes) > 0 {
+		hasGroupable := false
+		for _, t := range query.IncludeItemTypes {
+			if t == "Episode" || t == "Audio" {
+				hasGroupable = true
+				break
+			}
+		}
+		if !hasGroupable {
+			group = false
+		}
+	}
 	prefix, filter, args := itemQuerySQL(query, access, parentLibraryID)
+	if singleTypeConstraint != "" {
+		filter += " AND i.type = " + policySQLString(singleTypeConstraint)
+	}
 	if len(preferences) == 1 && len(preferences[0].ExcludedLibraryIDs) > 0 {
 		args = append(args, preferences[0].ExcludedLibraryIDs)
 		filter += fmt.Sprintf(" AND NOT i.library_id=ANY($%d::text[])", len(args))
@@ -60,7 +145,6 @@ func (s *Store) QueryLatest(ctx context.Context, query Query, group bool, prefer
 		statement = appendItemQueryCTE(prefix, selected) + "SELECT " + access.itemColumnsSQL() + ", 1" +
 			" FROM latest_page page JOIN items i ON i.id = page.id ORDER BY page.page_ord"
 	}
-	cacheStmt := usePoolCachedStatement(s.pool)
 	cacheLatest := cacheStmt && access.hasShareablePolicySQL() && queryHasCacheableShape(query) &&
 		(len(preferences) == 0 || len(preferences[0].ExcludedLibraryIDs) == 0)
 	statement = projectBrowseColumnsSQL(statement, query.Projection, queryCanIncludeMusicEntities(query))
