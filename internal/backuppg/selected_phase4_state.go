@@ -13,7 +13,7 @@ func validateSelectedPhase4State(ctx context.Context, tx pgx.Tx, version int64) 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if version < 47 {
+	if version < 1 {
 		return nil
 	}
 	if tx == nil {
@@ -29,9 +29,6 @@ func validateSelectedPhase4State(ctx context.Context, tx pgx.Tx, version int64) 
 	}
 	if validRuntime != nil {
 		return ErrSchema
-	}
-	if version < 48 {
-		return ctx.Err()
 	}
 	return validateNotificationState(ctx, tx)
 }

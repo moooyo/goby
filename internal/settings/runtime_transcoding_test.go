@@ -108,10 +108,10 @@ func TestRuntimeTranscodingCanonicalizesOnlyChangedInputs(t *testing.T) {
 	}
 }
 
-func TestStoredRuntimeTranscodingSeparatesLegacyAndCurrentExactShapes(t *testing.T) {
+func TestStoredRuntimeTranscodingRequiresCurrentExactShape(t *testing.T) {
 	const legacy = `{"Network":null,"Hardware":null,"Threads":null,"H264":null,"HEVC":null,"SoftwareToneMapping":null,"VulkanToneMapping":null}`
-	if value, err := decodeStoredRuntime([]byte(legacy)); err != nil || value != (RuntimeOverrides{}) {
-		t.Fatal("the historical seven-field empty object was no longer readable")
+	if _, err := decodeStoredRuntime([]byte(legacy)); !errors.Is(err, ErrStoredSettings) {
+		t.Fatal("an incomplete seven-field object passed the archive gate")
 	}
 	current, err := json.Marshal(transcodingRuntimeTestOverrides())
 	if err != nil {

@@ -462,36 +462,14 @@ func decodeStoredRuntime(data []byte) (RuntimeOverrides, error) {
 	if len(data) == 0 || len(data) > 16384 || !utf8.Valid(data) {
 		return invalid()
 	}
-	legacyFields := []string{"Network", "Hardware", "Threads", "H264", "HEVC", "SoftwareToneMapping", "VulkanToneMapping"}
-	values, err := exactRuntimeObject(data, legacyFields...)
-	legacy := err == nil
-	if legacy && len(data) > 8192 {
-		return invalid()
-	}
-	if !legacy {
-		fields := append(append([]string(nil), legacyFields...), "Transcoding", "TranscodingTempPath", "SoftwareToneMapOptions", "CodecConfigurations")
-		values, err = exactRuntimeObject(data, fields...)
-		if err != nil {
-			fields = append(fields, "EnableThrottling", "ExtractionThreadCount", "CodecProfileLimits", "SubtitleOptions")
-			values, err = exactRuntimeObject(data, fields...)
-			if err != nil {
-				fields = append(fields, "GeneratedHLSWindows")
-				values, err = exactRuntimeObject(data, fields...)
-				if err != nil {
-					legacySwitchFields := append(append([]string(nil), fields...), "EnablePlaybackTranscoding", "EnablePlaybackRemuxing")
-					values, err = exactRuntimeObject(data, legacySwitchFields...)
-					if err != nil {
-						fields = append(fields, "EnableVideoPlaybackTranscoding", "EnableAudioPlaybackTranscoding", "EnablePlaybackRemuxing")
-						values, err = exactRuntimeObject(data, fields...)
-						if err != nil {
-							fields = append(fields, "MetadataDir", "HostStatusEnabled", "HostStatusMediaStorage")
-							values, err = exactRuntimeObject(data, fields...)
-						}
-					}
-				}
-			}
-		}
-	}
+	values, err := exactRuntimeObject(data,
+		"Network", "Hardware", "Threads", "H264", "HEVC", "SoftwareToneMapping", "VulkanToneMapping",
+		"Transcoding", "TranscodingTempPath", "SoftwareToneMapOptions", "CodecConfigurations",
+		"EnableThrottling", "ExtractionThreadCount", "CodecProfileLimits", "SubtitleOptions",
+		"GeneratedHLSWindows",
+		"EnableVideoPlaybackTranscoding", "EnableAudioPlaybackTranscoding", "EnablePlaybackRemuxing",
+		"MetadataDir", "HostStatusEnabled", "HostStatusMediaStorage",
+	)
 	if err != nil {
 		return invalid()
 	}
@@ -503,15 +481,12 @@ func decodeStoredRuntime(data []byte) (RuntimeOverrides, error) {
 		"CodecProfileLimits":     {"H264", "HEVC"},
 		"SubtitleOptions":        {"AllowAssToText"},
 	} {
-		if _, present := values[field]; !present {
-			continue
-		}
 		if bytes.Equal(bytes.TrimSpace(values[field]), []byte("null")) {
 			continue
 		}
 		var group map[string]json.RawMessage
 		var err error
-		if !legacy && (field == "H264" || field == "HEVC") {
+		if field == "H264" || field == "HEVC" {
 			group, err = exactRuntimeObjectWithOptional(values[field], keys, []string{"ThreadCount", "ThreadCountSet", "X264Options"})
 		} else {
 			group, err = exactRuntimeObject(values[field], keys...)
@@ -519,7 +494,7 @@ func decodeStoredRuntime(data []byte) (RuntimeOverrides, error) {
 		if err != nil {
 			return invalid()
 		}
-		if !legacy && (field == "H264" || field == "HEVC") {
+		if field == "H264" || field == "HEVC" {
 			setting, threadPresent := group["ThreadCountSet"]
 			if threadPresent && !bytes.Equal(bytes.TrimSpace(setting), []byte("true")) || !threadPresent && group["ThreadCount"] != nil {
 				return invalid()
@@ -537,35 +512,11 @@ func decodeStoredRuntime(data []byte) (RuntimeOverrides, error) {
 	if json.Unmarshal(data, &value) != nil || validateRuntimeOverrides(value) != nil {
 		return invalid()
 	}
-	if rawLegacy, present := values["EnablePlaybackTranscoding"]; present && !bytes.Equal(bytes.TrimSpace(rawLegacy), []byte("null")) {
-		var legacyTranscode bool
-		if json.Unmarshal(rawLegacy, &legacyTranscode) != nil {
-			return invalid()
-		}
-		video, audio := legacyTranscode, legacyTranscode
-		value.EnableVideoPlaybackTranscoding = &video
-		value.EnableAudioPlaybackTranscoding = &audio
-	}
-	if !legacy && value.CodecConfigurations != nil {
+	if value.CodecConfigurations != nil {
 		var order []struct{ CodecId string }
 		if json.Unmarshal(values["CodecConfigurations"], &order) != nil || len(order) != 2 ||
 			order[0].CodecId != transcode.H264SoftwareCodecID || order[1].CodecId != transcode.HEVCSoftwareCodecID {
 			return invalid()
-		}
-	}
-	if legacy {
-		for _, quality := range []*transcode.CPUQuality{value.H264, value.HEVC} {
-			if quality == nil {
-				continue
-			}
-			if quality.CRF < 18 || quality.CRF > 35 {
-				return invalid()
-			}
-			switch quality.Preset {
-			case "veryfast", "fast", "medium", "slow":
-			default:
-				return invalid()
-			}
 		}
 	}
 	return value, nil

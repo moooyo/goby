@@ -54,9 +54,9 @@ func TestPublishedRecoveryCatalogRejectsRetiredHistoricalVersions(t *testing.T) 
 	if len(catalog.Tables) == 0 || len(migrations) != int(current) || migrations[len(migrations)-1].Version != current {
 		t.Fatalf("schema %d lost its table inventory or migration prefix", current)
 	}
-	for _, retired := range []int64{23, 54, current - 1} {
-		if _, _, err := loadCatalog(retired, "published_catalog_test"); !errors.Is(err, ErrUnsupported) {
-			t.Fatalf("retired schema %d catalog returned %v, want ErrUnsupported", retired, err)
+	for _, unsupported := range []int64{2, 23, 54, current + 1} {
+		if _, _, err := loadCatalog(unsupported, "published_catalog_test"); !errors.Is(err, ErrUnsupported) {
+			t.Fatalf("unsupported schema %d catalog returned %v, want ErrUnsupported", unsupported, err)
 		}
 	}
 }

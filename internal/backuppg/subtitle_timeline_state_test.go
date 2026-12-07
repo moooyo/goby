@@ -8,19 +8,13 @@ import (
 )
 
 func TestValidateSubtitleTimelineStatePreservesVersionAndContext(t *testing.T) {
-	for _, version := range []int64{18, 19, 49, 50, 59, 60} {
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		if err := validateSubtitleTimelineState(ctx, nil, version); !errors.Is(err, context.Canceled) {
-			t.Fatalf("schema %d lost cancellation: %v", version, err)
-		}
-		want := error(nil)
-		if version >= 19 {
-			want = ErrDatabase
-		}
-		if err := validateSubtitleTimelineState(context.Background(), nil, version); !errors.Is(err, want) {
-			t.Fatalf("schema %d crossed its migration boundary: %v", version, err)
-		}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := validateSubtitleTimelineState(ctx, nil, 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("lost cancellation: %v", err)
+	}
+	if err := validateSubtitleTimelineState(context.Background(), nil, 1); !errors.Is(err, ErrDatabase) {
+		t.Fatalf("expected ErrDatabase: %v", err)
 	}
 	for _, test := range []struct {
 		name   string

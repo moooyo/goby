@@ -16,7 +16,7 @@ func validateSelectedPhase3State(ctx context.Context, tx pgx.Tx, version int64) 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if version < 46 {
+	if version < 1 {
 		return nil
 	}
 	if tx == nil {

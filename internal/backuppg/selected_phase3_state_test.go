@@ -121,21 +121,13 @@ func (rows *selectedPhase3StateRows) Err() error { return rows.err }
 func (rows *selectedPhase3StateRows) Close()     { rows.closed = true }
 
 func TestValidateSelectedPhase3StatePreservesVersionAndFailureBoundaries(t *testing.T) {
-	for _, version := range []int64{43, 44, 45, 46} {
-		t.Run(fmt.Sprintf("schema_%d", version), func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
-			cancel()
-			if err := validateSelectedPhase3State(ctx, nil, version); !errors.Is(err, context.Canceled) {
-				t.Fatalf("lost caller cancellation: %v", err)
-			}
-			if version < 46 {
-				if err := validateSelectedPhase3State(context.Background(), nil, version); err != nil {
-					t.Fatalf("queried roster state before migration: %v", err)
-				}
-			} else if err := validateSelectedPhase3State(context.Background(), nil, version); !errors.Is(err, ErrDatabase) {
-				t.Fatalf("nil transaction = %v", err)
-			}
-		})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := validateSelectedPhase3State(ctx, nil, 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("lost caller cancellation: %v", err)
+	}
+	if err := validateSelectedPhase3State(context.Background(), nil, 1); !errors.Is(err, ErrDatabase) {
+		t.Fatalf("nil transaction = %v", err)
 	}
 	for _, fixture := range []struct {
 		name                        string

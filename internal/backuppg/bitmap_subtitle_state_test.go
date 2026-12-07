@@ -112,19 +112,13 @@ func TestBitmapSubtitleArchiveRejectsMalformedAndReinterpretedEvidence(t *testin
 }
 
 func TestValidateBitmapSubtitleStatePreservesVersionAndContext(t *testing.T) {
-	for _, version := range []int64{23, 59, 60, 61} {
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		if err := validateBitmapSubtitleState(ctx, nil, version); !errors.Is(err, context.Canceled) {
-			t.Fatalf("schema %d lost cancellation: %v", version, err)
-		}
-		want := error(nil)
-		if version >= 61 {
-			want = ErrDatabase
-		}
-		if err := validateBitmapSubtitleState(context.Background(), nil, version); !errors.Is(err, want) {
-			t.Fatalf("schema %d crossed its migration boundary: %v", version, err)
-		}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := validateBitmapSubtitleState(ctx, nil, 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("lost cancellation: %v", err)
+	}
+	if err := validateBitmapSubtitleState(context.Background(), nil, 1); !errors.Is(err, ErrDatabase) {
+		t.Fatalf("expected ErrDatabase: %v", err)
 	}
 	for _, test := range []struct {
 		name   string

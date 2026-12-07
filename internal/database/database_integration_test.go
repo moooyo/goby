@@ -82,40 +82,7 @@ func currentMigrationVersion(t *testing.T) int64 {
 }
 
 // The inventory includes schema_migrations and every current application table.
-// Historical fixture counts remain pinned to their original schema versions.
 const currentMigrationTableCount = 104
-
-// Original-column snapshots prove row preservation; these checks account for
-// every binding column added by the current migration without inferring approval.
-func assertStorageBindingMigrationDefaults(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
-	t.Helper()
-	var changedRoots, changedActivity int
-	if err := pool.QueryRow(ctx, `SELECT
-		(SELECT count(*) FROM library_roots WHERE binding_revision IS DISTINCT FROM 1
-			OR storage_binding IS NOT NULL OR bound_at IS NOT NULL OR bound_by IS NOT NULL),
-		(SELECT count(*) FROM activity_entries WHERE previous_revision IS DISTINCT FROM 0
-			OR observation_fingerprint IS DISTINCT FROM '')`).Scan(&changedRoots, &changedActivity); err != nil || changedRoots != 0 || changedActivity != 0 {
-		t.Fatalf("migration inferred root approval or binding audit facts: roots=%d activity=%d error=%v", changedRoots, changedActivity, err)
-	}
-}
-
-// Historical settings and music migrations keep their published schema25
-// endpoint even after the current runner gains later schema additions.
-func migratePublishedSchema25TestPrefix(ctx context.Context, pool *pgxpool.Pool) error {
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = tx.Rollback(cleanupCtx)
-	}()
-	if err := database.RecoveryMigrateTo(ctx, tx, 25); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
-}
 
 func TestMigrateConcurrentAndIdempotent(t *testing.T) {
 	ctx, pool := migrationTestPool(t)
@@ -165,11 +132,6 @@ func TestMigrateConcurrentAndIdempotent(t *testing.T) {
 	if err := pool.QueryRow(ctx, "SELECT count(*) FROM pg_tables WHERE schemaname = current_schema()").Scan(&count); err != nil || count != currentMigrationTableCount {
 		t.Errorf("current schema table count = %d, want %d, error = %v", count, currentMigrationTableCount, err)
 	}
-	assertPhase3MigrationDefaults(t, ctx, pool)
-	assertSelectedClientMigrationDefaults(t, ctx, pool)
-	assertSelectedPhase2MigrationDefaults(t, ctx, pool)
-	assertSelectedPhase3MigrationDefaults(t, ctx, pool)
-	assertSelectedPhase4MigrationDefaults(t, ctx, pool)
 	if err := pool.QueryRow(ctx, "SELECT count(*) FROM activity_entries").Scan(&count); err != nil || count != 0 {
 		t.Errorf("fresh migration populated activity entries: count=%d error=%v", count, err)
 	}

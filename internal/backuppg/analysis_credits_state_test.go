@@ -13,20 +13,14 @@ import (
 	"github.com/moooyo/goby/internal/library"
 )
 
-func TestAnalysisCreditsArchiveGatePreservesContextAndHistoricalSchemas(t *testing.T) {
-	for _, version := range []int64{50, 58, 59} {
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		if err := validateAnalysisCreditsState(ctx, nil, version); !errors.Is(err, context.Canceled) {
-			t.Fatalf("schema %d lost cancellation: %v", version, err)
-		}
-		want := error(nil)
-		if version >= 59 {
-			want = ErrDatabase
-		}
-		if err := validateAnalysisCreditsState(context.Background(), nil, version); !errors.Is(err, want) {
-			t.Fatalf("schema %d crossed the credits migration boundary: %v", version, err)
-		}
+func TestAnalysisCreditsArchiveGatePreservesContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := validateAnalysisCreditsState(ctx, nil, 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("lost cancellation: %v", err)
+	}
+	if err := validateAnalysisCreditsState(context.Background(), nil, 1); !errors.Is(err, ErrDatabase) {
+		t.Fatalf("expected ErrDatabase for nil tx: %v", err)
 	}
 }
 
@@ -60,38 +54,33 @@ func creditsArchiveExecution() library.AnalysisExecutionProfile {
 		DetectorVersion: introskipper.CreditsVersion, IntroProfile: "archive-credits-tools-v1", IntroSkipperOptions: library.DefaultAnalysisProfile().IntroSkipper}
 }
 
-func TestAnalysisCreditsArchiveKeepsV6TaskAndSchemaBoundaries(t *testing.T) {
+func TestAnalysisCreditsArchiveKeepsV6TaskBoundaries(t *testing.T) {
 	credits := creditsArchiveExecution()
 	intro := credits
 	intro.FFprobeSHA256, intro.FingerprintSHA256, intro.DetectorVersion = "", intro.FFmpegSHA256, introskipper.Version
 	unavailable := library.AnalysisExecutionProfile{Version: 6, UnavailableReason: "dependencies_unavailable"}
-	for _, schema := range []int64{50, 53, 54, 55, 56, 57, 58, 59} {
-		for _, value := range []struct {
-			name, key string
-			execution library.AnalysisExecutionProfile
-			valid     bool
-		}{
-			{"credits", library.TaskCreditsAnalysisKey, credits, schema >= 59},
-			{"intro", library.TaskIntroAnalysisKey, intro, schema >= 54},
-			{"credits_as_intro", library.TaskIntroAnalysisKey, credits, false},
-			{"intro_as_credits", library.TaskCreditsAnalysisKey, intro, false},
-			{"credits_as_preview", library.TaskPreviewGenerationKey, credits, false},
-			{"unavailable_credits", library.TaskCreditsAnalysisKey, unavailable, schema >= 59},
-			{"unavailable_intro", library.TaskIntroAnalysisKey, unavailable, schema >= 54},
-		} {
-			profile, execution, fingerprint := creditsArchiveAdmission(t, value.execution)
-			if validAnalysisStateAdmission(value.key, profile, execution, 1, 1, fingerprint, schema) != value.valid {
-				t.Fatalf("schema %d reinterpreted %s admission", schema, value.name)
-			}
-		}
-		for _, resultVersion := range []string{introskipper.CreditsVersion, library.AnalysisCreditsResultVersion} {
-			if validAnalysisStateResultVersion(resultVersion, schema) != (schema >= 59) {
-				t.Fatalf("schema %d accepted a future credits result format", schema)
-			}
+	for _, value := range []struct {
+		name, key string
+		execution library.AnalysisExecutionProfile
+		valid     bool
+	}{
+		{"credits", library.TaskCreditsAnalysisKey, credits, true},
+		{"intro", library.TaskIntroAnalysisKey, intro, true},
+		{"credits_as_intro", library.TaskIntroAnalysisKey, credits, false},
+		{"intro_as_credits", library.TaskCreditsAnalysisKey, intro, false},
+		{"credits_as_preview", library.TaskPreviewGenerationKey, credits, false},
+		{"unavailable_credits", library.TaskCreditsAnalysisKey, unavailable, true},
+		{"unavailable_intro", library.TaskIntroAnalysisKey, unavailable, true},
+	} {
+		profile, execution, fingerprint := creditsArchiveAdmission(t, value.execution)
+		if validAnalysisStateAdmission(value.key, profile, execution, 1, 1, fingerprint, 1) != value.valid {
+			t.Fatalf("reinterpreted %s admission", value.name)
 		}
 	}
-	if analysisStateRelationsForVersion(58) != analysisStateRelationsSQL || strings.Contains(analysisStateRelationsForVersion(58), "credits") {
-		t.Fatal("schema 59 rewrote the historical SQL admission contract")
+	for _, resultVersion := range []string{introskipper.CreditsVersion, library.AnalysisCreditsResultVersion} {
+		if !validAnalysisStateResultVersion(resultVersion, 1) {
+			t.Fatalf("rejected credits result format %s", resultVersion)
+		}
 	}
 }
 

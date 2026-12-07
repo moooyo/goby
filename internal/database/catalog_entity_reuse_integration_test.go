@@ -4,12 +4,30 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/moooyo/goby/internal/database"
 )
+
+type entityReuseQuery interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+func waitForBlockedBackend(t *testing.T, ctx context.Context, pool *pgxpool.Pool, blockedPID, blockerPID uint32) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		var blocked bool
+		if err := pool.QueryRow(ctx, `SELECT $2 = ANY(pg_blocking_pids($1))`, int32(blockedPID), int32(blockerPID)).Scan(&blocked); err == nil && blocked {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("backend %d was not blocked by %d within deadline", blockedPID, blockerPID)
+}
 
 const entityReuseMetadata = `{"Genres":[" Shared Genre ","shared genre"],"Tags":["Shared Tag"],
 	"Studios":["Shared Studio"],"People":[
@@ -29,7 +47,7 @@ func seedEntityReuseItems(t *testing.T, ctx context.Context, pool *pgxpool.Pool)
 	}
 }
 
-func entityReuseState(t *testing.T, ctx context.Context, query themeOwnerQuery) string {
+func entityReuseState(t *testing.T, ctx context.Context, query entityReuseQuery) string {
 	t.Helper()
 	var state string
 	if err := query.QueryRow(ctx, `SELECT jsonb_build_object(
@@ -41,7 +59,7 @@ func entityReuseState(t *testing.T, ctx context.Context, query themeOwnerQuery) 
 	return state
 }
 
-func assertEntityReuseCredits(t *testing.T, ctx context.Context, query themeOwnerQuery, item string) {
+func assertEntityReuseCredits(t *testing.T, ctx context.Context, query entityReuseQuery, item string) {
 	t.Helper()
 	const expected = `[
 		["Genre","Shared Genre","Shared Genre",0,1,"","",null],
@@ -183,7 +201,7 @@ func TestCatalogEntityReuseProtectsMatchedRowsUntilOwnerFinishes(t *testing.T) {
 					<-result
 				}
 			}()
-			themeOwnersWaitBlocked(t, ctx, pool, writer.Conn().PgConn().PID(), owner.Conn().PgConn().PID())
+			waitForBlockedBackend(t, ctx, pool, writer.Conn().PgConn().PID(), owner.Conn().PgConn().PID())
 			if err := owner.Rollback(ctx); err != nil {
 				t.Fatal(err)
 			}
@@ -245,7 +263,7 @@ func TestCatalogEntityReuseConcurrentChangesRespectIsolation(t *testing.T) {
 						<-result
 					}
 				}()
-				themeOwnersWaitBlocked(t, ctx, pool, owner.Conn().PgConn().PID(), writer.Conn().PgConn().PID())
+				waitForBlockedBackend(t, ctx, pool, owner.Conn().PgConn().PID(), writer.Conn().PgConn().PID())
 				if err := writer.Commit(ctx); err != nil {
 					t.Fatal(err)
 				}
@@ -302,73 +320,5 @@ func TestCatalogEntityReuseRejectsDigestCollision(t *testing.T) {
 	}
 	if entityReuseState(t, ctx, pool) != before {
 		t.Fatal("digest collision changed the original associations or entity identity")
-	}
-}
-
-func TestCatalogEntityReuseUpgradePreservesSchema67(t *testing.T) {
-	for _, runner := range []string{"normal", "recovery"} {
-		t.Run(runner, func(t *testing.T) {
-			ctx, pool := migrationTestPool(t)
-			themeOwnersMigrateTo(t, ctx, pool, 67)
-			seedEntityReuseItems(t, ctx, pool)
-			if _, err := pool.Exec(ctx, `SELECT sync_catalog_item_entities('entity-reuse-source',$1::jsonb)`, entityReuseMetadata); err != nil {
-				t.Fatal(err)
-			}
-			before := entityReuseState(t, ctx, pool)
-			var originalOID uint32
-			if err := pool.QueryRow(ctx, `SELECT 'sync_catalog_item_entities(text,jsonb)'::regprocedure::oid`).Scan(&originalOID); err != nil {
-				t.Fatal(err)
-			}
-			for range 2 {
-				if runner == "normal" {
-					if err := database.Migrate(ctx, pool); err != nil {
-						t.Fatal(err)
-					}
-				} else {
-					themeOwnersMigrateTo(t, ctx, pool, 68)
-				}
-				if entityReuseState(t, ctx, pool) != before {
-					t.Fatal("entity reuse migration changed historical entities or associations")
-				}
-				var sameOID bool
-				if err := pool.QueryRow(ctx, `SELECT 'sync_catalog_item_entities(text,jsonb)'::regprocedure::oid=$1`, originalOID).Scan(&sameOID); err != nil || !sameOID {
-					t.Fatalf("entity reuse migration replaced the function identity: %v", err)
-				}
-			}
-			if _, err := pool.Exec(ctx, `SELECT sync_catalog_item_entities('entity-reuse-source',$1::jsonb)`, entityReuseMetadata); err != nil {
-				t.Fatal(err)
-			}
-			if entityReuseState(t, ctx, pool) != before {
-				t.Fatal("upgraded entity synchronization changed IDs, canonical spelling or creation times")
-			}
-			assertEntityReuseCredits(t, ctx, pool, "entity-reuse-source")
-		})
-	}
-}
-
-func TestCatalogEntityReuseRecoveryMigrationRollsBackWithCaller(t *testing.T) {
-	ctx, pool := migrationTestPool(t)
-	themeOwnersMigrateTo(t, ctx, pool, 67)
-	var original string
-	if err := pool.QueryRow(ctx, `SELECT pg_get_functiondef('sync_catalog_item_entities(text,jsonb)'::regprocedure)`).Scan(&original); err != nil {
-		t.Fatal(err)
-	}
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback(ctx)
-	if err := database.RecoveryMigrateTo(ctx, tx, 68); err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.Rollback(ctx); err != nil {
-		t.Fatal(err)
-	}
-	var restored string
-	if err := pool.QueryRow(ctx, `SELECT pg_get_functiondef('sync_catalog_item_entities(text,jsonb)'::regprocedure)`).Scan(&restored); err != nil || restored != original {
-		t.Fatalf("rolled-back migration retained its function body: %v", err)
-	}
-	if version, err := database.SchemaVersion(ctx, pool); err != nil || version != 67 {
-		t.Fatalf("rolled-back entity migration version=%d, want 67: %v", version, err)
 	}
 }

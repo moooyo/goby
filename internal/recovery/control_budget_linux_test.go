@@ -37,8 +37,8 @@ func budgetFixture(t *testing.T, count int) controlData {
 	for _, migration := range migrations {
 		facts.MigrationChecksums = append(facts.MigrationChecksums, backupformat.MigrationFact{Version: migration.Version, Name: migration.Name, SHA256: migration.SHA256})
 	}
-	for i := 0; i < 35; i++ {
-		facts.Tables = append(facts.Tables, backupformat.TableFact{Name: fmt.Sprintf("capacity_table_%02d", i), Rows: 1, SHA256: strings.Repeat("b", 64)})
+	for i := 0; i < 104; i++ {
+		facts.Tables = append(facts.Tables, backupformat.TableFact{Name: fmt.Sprintf("capacity_table_%03d", i), Rows: 1, SHA256: strings.Repeat("b", 64)})
 	}
 	when := time.Now().UTC().Add(-time.Hour)
 	for i := 0; i < count; i++ {

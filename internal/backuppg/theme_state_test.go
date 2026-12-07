@@ -39,31 +39,27 @@ func (row themeStateTestRow) Scan(dest ...any) error {
 }
 
 func TestValidateThemeStatePreservesCallerContextBeforeValidation(t *testing.T) {
-	for _, version := range []int64{23, 24, 25, 26} {
-		for _, expired := range []bool{false, true} {
-			t.Run(fmt.Sprintf("schema_%d/deadline_%t", version, expired), func(t *testing.T) {
-				ctx, cancel := context.WithCancel(context.Background())
-				cancel()
-				want := context.Canceled
-				if expired {
-					ctx, cancel = context.WithDeadline(context.Background(), time.Unix(0, 0))
-					defer cancel()
-					want = context.DeadlineExceeded
-				}
-				tx := &themeStateTestTx{row: themeStateTestRow{valid: true}}
-				if err := validateThemeState(ctx, tx, version); !errors.Is(err, want) {
-					t.Fatalf("caller context was replaced: got %v, want %v", err, want)
-				}
-				if tx.queries != 0 {
-					t.Fatal("an already cancelled caller reached the semantic query")
-				}
-			})
-		}
+	for _, expired := range []bool{false, true} {
+		t.Run(fmt.Sprintf("deadline_%t", expired), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			want := context.Canceled
+			if expired {
+				ctx, cancel = context.WithDeadline(context.Background(), time.Unix(0, 0))
+				defer cancel()
+				want = context.DeadlineExceeded
+			}
+			tx := &themeStateTestTx{row: themeStateTestRow{valid: true}}
+			if err := validateThemeState(ctx, tx, 1); !errors.Is(err, want) {
+				t.Fatalf("caller context was replaced: got %v, want %v", err, want)
+			}
+			if tx.queries != 0 {
+				t.Fatal("an already cancelled caller reached the semantic query")
+			}
+		})
 	}
-	for _, version := range []int64{23, 24, 25} {
-		if err := validateThemeState(context.Background(), nil, version); err != nil {
-			t.Fatalf("schema %d queried Theme tables before their migration: %v", version, err)
-		}
+	if err := validateThemeState(context.Background(), nil, 0); err != nil {
+		t.Fatalf("schema 0 queried Theme tables: %v", err)
 	}
 }
 

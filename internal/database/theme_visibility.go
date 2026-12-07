@@ -110,20 +110,15 @@ var ErrThemeState = errors.New("incomplete or inconsistent theme state")
 
 // ValidateThemeState reads the caller's transaction without allocating IDs or
 // repairing rows. Callers must first verify the schema and trusted search path.
-// Old archives retain their original schema semantics until migration reaches
-// version 26; they must not query tables that did not exist in their source.
 func ValidateThemeState(ctx context.Context, tx pgx.Tx, version int64) error {
-	if version < 26 {
+	if version < 1 {
 		return nil
 	}
 	if tx == nil {
 		return errors.New("theme state validation requires a transaction")
 	}
 	var valid bool
-	resource := themeResourceItemSQL("resource_item", false)
-	if version >= 27 {
-		resource = ThemeResourceItemSQL("resource_item", false)
-	}
+	resource := ThemeResourceItemSQL("resource_item", false)
 	statement := `SELECT
 		(SELECT count(*) FROM theme_owner_ids WHERE virtual_root AND item_id IS NULL) = 1
 		AND (SELECT count(*) FROM theme_owner_ids) = (SELECT count(*) + 1 FROM items)

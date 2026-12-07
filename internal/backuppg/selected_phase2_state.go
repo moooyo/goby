@@ -13,7 +13,7 @@ func validateSelectedPhase2State(ctx context.Context, tx pgx.Tx, version int64) 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if version < 44 {
+	if version < 1 {
 		return nil
 	}
 	if tx == nil {
@@ -41,12 +41,10 @@ func validateSelectedPhase2State(ctx context.Context, tx pgx.Tx, version int64) 
 				OR EXISTS (SELECT 1 FROM scan_jobs scan WHERE scan.library_id=operation.source_library_id
 					AND scan.status IN ('Queued','Running'))
 				OR EXISTS (SELECT 1 FROM media_deletion_operations deletion
-					WHERE deletion.library_id=operation.source_library_id)))`
-	if version >= 45 {
-		statement += ` AND NOT EXISTS (SELECT 1 FROM item_embedded_artwork artwork
+					WHERE deletion.library_id=operation.source_library_id)))
+		AND NOT EXISTS (SELECT 1 FROM item_embedded_artwork artwork
 			WHERE artwork.status='ready'
 				AND artwork.source_hash IS DISTINCT FROM encode(sha256(artwork.content),'hex'))`
-	}
 	var valid bool
 	err := tx.QueryRow(ctx, statement).Scan(&valid)
 	if err := classifyResourceStateError(ctx, err); err != nil {

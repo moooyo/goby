@@ -2,7 +2,6 @@ package backuppg
 
 import (
 	"context"
-	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/moooyo/goby/internal/library"
@@ -16,14 +15,14 @@ func validateAnalysisState(ctx context.Context, tx pgx.Tx, version int64) error 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if version < 50 {
+	if version < 1 {
 		return nil
 	}
 	if tx == nil {
 		return ErrDatabase
 	}
 	var valid bool
-	if err := tx.QueryRow(ctx, analysisStateRelationsForVersion(version)).Scan(&valid); err != nil {
+	if err := tx.QueryRow(ctx, analysisStateRelationsSQL).Scan(&valid); err != nil {
 		return classifyResourceStateError(ctx, err)
 	}
 	if err := ctx.Err(); err != nil {
@@ -33,17 +32,11 @@ func validateAnalysisState(ctx context.Context, tx pgx.Tx, version int64) error 
 		return ErrSchema
 	}
 	var profile library.AnalysisProfile
-	columns := `SELECT auto_publish_intros,preview_interval_seconds,preview_quality,max_source_bytes,
-		max_item_runtime_seconds,feature_cache_max_bytes`
 	var optionsRaw []byte
-	values := []any{
+	if err := tx.QueryRow(ctx, `SELECT auto_publish_intros,preview_interval_seconds,preview_quality,max_source_bytes,
+		max_item_runtime_seconds,feature_cache_max_bytes,intro_skipper_options FROM analysis_settings WHERE id=1`).Scan(
 		&profile.AutoPublishIntros, &profile.PreviewIntervalSeconds, &profile.PreviewQuality, &profile.MaxSourceBytes,
-		&profile.MaxItemRuntimeSeconds, &profile.FeatureCacheMaxBytes}
-	if version >= 54 {
-		columns += `,intro_skipper_options`
-		values = append(values, &optionsRaw)
-	}
-	if err := tx.QueryRow(ctx, columns+` FROM analysis_settings WHERE id=1`).Scan(values...); err != nil {
+		&profile.MaxItemRuntimeSeconds, &profile.FeatureCacheMaxBytes, &optionsRaw); err != nil {
 		return classifyResourceStateError(ctx, err)
 	}
 	profileErr := validateAnalysisStateProfile(profile, optionsRaw, version)
@@ -68,31 +61,17 @@ func validateAnalysisState(ctx context.Context, tx pgx.Tx, version int64) error 
 	return ctx.Err()
 }
 
-// Schema 59 adds credits to the shared admission protocol without changing the
-// earlier SQL contract. Intro detection and BIF relations below retain their
-// own task identities, and credits result tables are inspected separately.
-func analysisStateRelationsForVersion(version int64) string {
-	if version < 59 {
-		return analysisStateRelationsSQL
-	}
-	statement := strings.ReplaceAll(analysisStateRelationsSQL,
-		"('media.intro_analysis','media.preview_generation')",
-		"('media.intro_analysis','media.preview_generation','media.credits_analysis')")
-	return strings.ReplaceAll(statement, "(run.task_key='media.intro_analysis')",
-		"(run.task_key IN ('media.intro_analysis','media.credits_analysis'))")
-}
-
 // Available intro results bind the exact admitted detector. An unavailable
 // envelope identifies only its known result wire version: the nonempty library
 // Reason and strict result validator require a no-result with no matcher facts.
 const analysisStateRelationsSQL = `SELECT
 	(SELECT count(*) FROM analysis_settings)=1
 	AND NOT EXISTS(SELECT 1 FROM analysis_run_profiles profile LEFT JOIN task_runs run ON run.id=profile.run_id
-		CROSS JOIN analysis_settings settings WHERE run.id IS NULL OR run.task_key NOT IN ('media.intro_analysis','media.preview_generation')
+		CROSS JOIN analysis_settings settings WHERE run.id IS NULL OR run.task_key NOT IN ('media.intro_analysis','media.preview_generation','media.credits_analysis')
 		OR profile.fingerprint<>run.analysis_config_fingerprint OR profile.configuration_revision>settings.revision OR profile.publication_epoch>settings.publication_epoch
-		OR (profile.execution->'Available'='true'::jsonb AND (run.task_key='media.intro_analysis') IS DISTINCT FROM (profile.execution->>'IntroProfile'<>'')))
+		OR (profile.execution->'Available'='true'::jsonb AND (run.task_key IN ('media.intro_analysis','media.credits_analysis')) IS DISTINCT FROM (profile.execution->>'IntroProfile'<>'')))
 	AND NOT EXISTS(SELECT 1 FROM task_runs run LEFT JOIN analysis_run_profiles profile ON profile.run_id=run.id
-		WHERE run.task_key IN ('media.intro_analysis','media.preview_generation') AND profile.run_id IS NULL)
+		WHERE run.task_key IN ('media.intro_analysis','media.preview_generation','media.credits_analysis') AND profile.run_id IS NULL)
 	AND NOT EXISTS(SELECT 1 FROM analysis_work work LEFT JOIN task_run_children child ON child.id=work.child_id
 		LEFT JOIN task_runs run ON run.id=work.run_id
 		WHERE child.id IS NULL OR run.id IS NULL OR child.run_id<>work.run_id OR child.library_id<>work.library_id
@@ -104,8 +83,8 @@ const analysisStateRelationsSQL = `SELECT
 		AND NOT (run.analysis_input->'LibraryIds' ? work.library_id)))
 	AND NOT EXISTS(SELECT 1 FROM task_run_children child JOIN task_runs run ON run.id=child.run_id
 		LEFT JOIN analysis_work work ON work.child_id=child.id
-		WHERE (run.task_key IN ('media.intro_analysis','media.preview_generation')) IS DISTINCT FROM (child.analysis_scope_key<>'')
-		OR (run.task_key IN ('media.intro_analysis','media.preview_generation') AND work.child_id IS NULL
+		WHERE (run.task_key IN ('media.intro_analysis','media.preview_generation','media.credits_analysis')) IS DISTINCT FROM (child.analysis_scope_key<>'')
+		OR (run.task_key IN ('media.intro_analysis','media.preview_generation','media.credits_analysis') AND work.child_id IS NULL
 		AND NOT (child.analysis_scope_key='availability' AND child.library_id='' AND child.state='unavailable')))
 	AND NOT EXISTS(SELECT 1 FROM analysis_work_sources source JOIN analysis_work work ON work.child_id=source.child_id
 		JOIN task_runs run ON run.id=work.run_id JOIN analysis_run_profiles profile ON profile.run_id=work.run_id

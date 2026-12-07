@@ -100,15 +100,7 @@ func TestRuntimeNativeSelectionRejectsIncompleteGroupsAndUnmarkedValues(t *testi
 	}
 }
 
-func TestStoredRuntimeNativeSelectionReadsHistoricalShapesWithoutRewritingFacts(t *testing.T) {
-	const legacySeven = `{"Network":null,"Hardware":null,"Threads":null,"H264":null,"HEVC":null,"SoftwareToneMapping":null,"VulkanToneMapping":null}`
-	const legacyEleven = `{"Network":null,"Hardware":null,"Threads":null,"H264":{"Preset":"slower","RateControl":"bitrate","CRF":1,"ThreadCountSet":true},"HEVC":null,"SoftwareToneMapping":null,"VulkanToneMapping":null,"Transcoding":null,"TranscodingTempPath":null,"SoftwareToneMapOptions":null,"CodecConfigurations":null}`
-	for _, raw := range []string{legacySeven, legacyEleven} {
-		decoded, err := decodeStoredRuntime([]byte(raw))
-		if err != nil || decoded.CodecProfileLimits != nil || decoded.SubtitleOptions != nil || decoded.EnableThrottling != nil || decoded.ExtractionThreadCount != nil {
-			t.Fatalf("historical source facts were rejected or backfilled with new overrides: %v", err)
-		}
-	}
+func TestStoredRuntimeNativeSelectionRequiresCurrentExactShape(t *testing.T) {
 	current, err := json.Marshal(nativeSelectionRuntimeOverrides())
 	if err != nil {
 		t.Fatal(err)
@@ -122,6 +114,7 @@ func TestStoredRuntimeNativeSelectionReadsHistoricalShapesWithoutRewritingFacts(
 		t.Fatal("new persistence did not use the complete twenty-two-group contract")
 	}
 	for _, raw := range []string{
+		`{"Network":null,"Hardware":null,"Threads":null,"H264":null,"HEVC":null,"SoftwareToneMapping":null,"VulkanToneMapping":null}`,
 		strings.Replace(string(current), `"CodecProfileLimits":{"H264":"baseline","HEVC":"main"}`, `"CodecProfileLimits":{"H264":"baseline"}`, 1),
 		strings.Replace(string(current), `"H264":"baseline"`, `"H264":null`, 1),
 		strings.Replace(string(current), `"H264":"baseline"`, `"H264":"baseline","H264":"main"`, 1),

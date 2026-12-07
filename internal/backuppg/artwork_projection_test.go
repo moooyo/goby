@@ -11,7 +11,7 @@ import (
 )
 
 func TestManagedArtworkOmissionRequiresAllExactEmptyFacts(t *testing.T) {
-	valid := backupformat.SourceFacts{SchemaVersion: 45, Tables: []backupformat.TableFact{
+	valid := backupformat.SourceFacts{SchemaVersion: 1, Tables: []backupformat.TableFact{
 		emptyManagedArtworkFact("artwork_state"), emptyManagedArtworkFact("artwork_images"),
 		emptyManagedArtworkFact("item_provider_images"), emptyManagedArtworkFact("item_embedded_artwork"),
 		{Name: "users", Rows: 1, SHA256: strings.Repeat("a", 64)},
@@ -36,7 +36,7 @@ func TestManagedArtworkOmissionRequiresAllExactEmptyFacts(t *testing.T) {
 		{"nonempty_embedded", func(f *backupformat.SourceFacts) { f.Tables[3].Rows = 1 }},
 		{"invalid_provider_hash", func(f *backupformat.SourceFacts) { f.Tables[2].SHA256 = "" }},
 		{"invalid_embedded_hash", func(f *backupformat.SourceFacts) { f.Tables[3].SHA256 = strings.Repeat("0", 64) }},
-		{"future_table", func(f *backupformat.SourceFacts) { f.SchemaVersion = 44 }},
+		{"invalid_schema_zero", func(f *backupformat.SourceFacts) { f.SchemaVersion = 0 }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			facts := cloneFacts(valid)
@@ -48,20 +48,16 @@ func TestManagedArtworkOmissionRequiresAllExactEmptyFacts(t *testing.T) {
 	}
 }
 
-func TestManagedArtworkOmissionPreservesTrustedSchemaBoundaries(t *testing.T) {
+func TestManagedArtworkOmissionRequiresAllArtworkTables(t *testing.T) {
 	for _, test := range []struct {
 		version int64
 		tables  []string
 		want    bool
 	}{
-		{30, nil, false},
-		{31, []string{"item_provider_images"}, true},
-		{37, []string{"item_provider_images"}, true},
-		{38, []string{"artwork_state", "artwork_images", "item_provider_images"}, true},
-		{44, []string{"artwork_state", "artwork_images", "item_provider_images"}, true},
-		{45, []string{"artwork_state", "artwork_images", "item_provider_images", "item_embedded_artwork"}, true},
-		{45, []string{"artwork_state", "artwork_images", "item_provider_images"}, false},
-		{38, []string{"artwork_state", "artwork_images"}, false},
+		{0, nil, false},
+		{1, []string{"artwork_state", "artwork_images", "item_provider_images", "item_embedded_artwork"}, true},
+		{1, []string{"artwork_state", "artwork_images", "item_provider_images"}, false},
+		{1, []string{"artwork_state", "artwork_images"}, false},
 	} {
 		facts := backupformat.SourceFacts{SchemaVersion: test.version}
 		for _, name := range test.tables {

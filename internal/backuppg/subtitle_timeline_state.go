@@ -14,27 +14,13 @@ func validateSubtitleTimelineState(ctx context.Context, tx pgx.Tx, version int64
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if version < 19 {
+	if version < 1 {
 		return nil
 	}
 	if tx == nil {
 		return ErrDatabase
 	}
 	var valid bool
-	if version < 60 {
-		// Task names were extensible before subtitle timelines existed. Reject
-		// only this reserved future key, preserving every other historical name.
-		err := tx.QueryRow(ctx, `SELECT
-			NOT EXISTS(SELECT 1 FROM task_definitions WHERE key='media.subtitle_timeline_generation')
-			AND NOT EXISTS(SELECT 1 FROM task_runs WHERE task_key='media.subtitle_timeline_generation')`).Scan(&valid)
-		if err := classifyResourceStateError(ctx, err); err != nil {
-			return err
-		}
-		if !valid {
-			return ErrSchema
-		}
-		return ctx.Err()
-	}
 	err := tx.QueryRow(ctx, subtitleTimelineStateRelationsSQL).Scan(&valid)
 	if err := classifyResourceStateError(ctx, err); err != nil {
 		return err

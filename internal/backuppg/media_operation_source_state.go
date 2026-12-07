@@ -13,7 +13,7 @@ func validateMediaOperationSourceState(ctx context.Context, tx pgx.Tx, version i
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if version < 63 {
+	if version < 1 {
 		return nil
 	}
 	if tx == nil {

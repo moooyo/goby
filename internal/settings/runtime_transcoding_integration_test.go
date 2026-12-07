@@ -19,13 +19,13 @@ func TestRuntimeTranscodingOverridesPersistReloadResetAndRetainLegacyRows(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	var legacy []byte
-	if err := pool.QueryRow(ctx, "SELECT runtime_overrides FROM managed_settings WHERE id=1").Scan(&legacy); err != nil {
+	var seeded []byte
+	if err := pool.QueryRow(ctx, "SELECT runtime_overrides FROM managed_settings WHERE id=1").Scan(&seeded); err != nil {
 		t.Fatal(err)
 	}
-	var legacyShape map[string]json.RawMessage
-	if json.Unmarshal(legacy, &legacyShape) != nil || len(legacyShape) != 7 {
-		t.Fatal("the new migration rewrote an existing legacy runtime row")
+	var seededShape map[string]json.RawMessage
+	if json.Unmarshal(seeded, &seededShape) != nil || len(seededShape) != 22 {
+		t.Fatal("initial migration did not seed the twenty-two-field runtime row")
 	}
 	initial := store.Snapshot()
 	value := transcodingRuntimeTestOverrides()

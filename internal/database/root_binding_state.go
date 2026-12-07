@@ -13,11 +13,10 @@ import (
 var ErrRootBindingState = errors.New("incomplete or inconsistent storage root binding state")
 
 // ValidateRootBindingState reads structure without observing, approving, or
-// repairing storage. Historical schemas never reference the new columns.
-// Existing unbound roots retain their old path semantics; a bound document
-// must match the exact registered mapping and relative traversal path.
+// repairing storage. A bound document must match the exact registered mapping
+// and relative traversal path.
 func ValidateRootBindingState(ctx context.Context, tx pgx.Tx, version int64) error {
-	if version < 28 {
+	if version < 1 {
 		return nil
 	}
 	if ctx == nil || tx == nil {

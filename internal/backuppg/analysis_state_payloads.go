@@ -34,7 +34,7 @@ func analysisStateDigest(value string) bool {
 }
 
 func validateAnalysisStateProfile(profile library.AnalysisProfile, optionsRaw []byte, version int64) error {
-	if version < 54 {
+	if version < 1 {
 		return ErrSchema
 	}
 	options, err := library.DecodeAnalysisIntroSkipperOptions(optionsRaw)
@@ -53,20 +53,18 @@ func validAnalysisStateExecutionVersion(raw []byte, schemaVersion int64) bool {
 	if len(raw) == 0 || len(raw) > 131072 || json.Unmarshal(raw, &wire) != nil {
 		return false
 	}
-	return schemaVersion >= 54 && wire.Version == library.AnalysisExecutionProfileVersion &&
-		(schemaVersion >= 59 || wire.DetectorVersion != introskipper.CreditsVersion)
+	return schemaVersion >= 1 && wire.Version == library.AnalysisExecutionProfileVersion
 }
 
 func validAnalysisStateResultVersion(version string, schemaVersion int64) bool {
-	if version == library.AnalysisCreditsResultVersion || version == introskipper.CreditsVersion {
-		return schemaVersion >= 59
+	if schemaVersion < 1 {
+		return false
 	}
-	return schemaVersion >= 54 && version == introskipper.Version
+	return version == library.AnalysisCreditsResultVersion || version == introskipper.CreditsVersion || version == introskipper.Version
 }
 
 func validAnalysisStateAdmission(taskKey string, profile, execution []byte, revision, epoch int64, fingerprint string, version int64) bool {
 	if taskKey != library.TaskIntroAnalysisKey && taskKey != library.TaskPreviewGenerationKey && taskKey != library.TaskCreditsAnalysisKey ||
-		taskKey == library.TaskCreditsAnalysisKey && version < 59 ||
 		!validAnalysisStateExecutionVersion(execution, version) ||
 		library.ValidateStoredAnalysisAdmission(profile, execution, revision, epoch, fingerprint) != nil {
 		return false
@@ -77,7 +75,7 @@ func validAnalysisStateAdmission(taskKey string, profile, execution []byte, revi
 
 func validAnalysisStateFeatureVersion(payload []byte, schemaVersion int64) bool {
 	codec, err := library.AnalysisFeaturesCodecVersion(payload)
-	return err == nil && schemaVersion >= 54 && codec == 4
+	return err == nil && schemaVersion >= 1 && codec == 4
 }
 
 func decodeAnalysisStateSelection(raw []byte) (library.AnalysisSelection, bool) {
@@ -152,9 +150,6 @@ func validateAnalysisTaskState(ctx context.Context, tx pgx.Tx, version int64) er
 		if err := rows.Scan(&key, &raw, &fingerprint, &actor.source, &actor.kind, &actor.user, &actor.session, &actor.application, &actor.client, &actor.peer); err != nil {
 			return classifyResourceStateError(ctx, err)
 		}
-		if key == library.TaskCreditsAnalysisKey && version < 59 || key == library.TaskSubtitleTimelineGenerationKey && version < 60 {
-			return ErrSchema
-		}
 		analysis := key == library.TaskIntroAnalysisKey || key == library.TaskPreviewGenerationKey || key == library.TaskCreditsAnalysisKey
 		if !validAnalysisStateActor(actor, analysis) {
 			return ErrSchema
@@ -221,12 +216,8 @@ func analysisStateFeatureKey(item, source, profile string) string {
 }
 
 func validateAnalysisFeatureState(ctx context.Context, tx pgx.Tx, version int64) error {
-	maximum := "262144"
-	if version >= 53 {
-		maximum = "524288"
-	}
 	return analysisStateRows(ctx, tx, `SELECT cache_key,item_id,source_revision,profile_fingerprint,content_sha256,algorithm_profile,
-		duration_ticks,CASE WHEN octet_length(payload)<=`+maximum+` THEN payload END,bytes FROM analysis_feature_cache ORDER BY cache_key`, func(rows pgx.Rows) error {
+		duration_ticks,CASE WHEN octet_length(payload)<=524288 THEN payload END,bytes FROM analysis_feature_cache ORDER BY cache_key`, func(rows pgx.Rows) error {
 		var key, item, source, profile, content, algorithm string
 		var duration, size int64
 		var payload []byte

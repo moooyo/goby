@@ -14,7 +14,7 @@ func validateAudioWaveformState(ctx context.Context, tx pgx.Tx, version int64) e
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if version < 58 {
+	if version < 1 {
 		return nil
 	}
 	if tx == nil {

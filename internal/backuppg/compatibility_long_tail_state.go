@@ -17,7 +17,7 @@ func validateCompatibilityLongTailState(ctx context.Context, tx pgx.Tx, version 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if version < 49 {
+	if version < 1 {
 		return nil
 	}
 	if tx == nil {

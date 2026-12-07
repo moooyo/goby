@@ -12,21 +12,19 @@ import (
 	"github.com/moooyo/goby/internal/storagebinding"
 )
 
-func TestValidateRootBindingStateHistoricalSchemas(t *testing.T) {
-	for _, version := range []int64{0, 26, 27} {
-		tx := &rootBindingStateTestTx{}
-		if err := database.ValidateRootBindingState(context.Background(), tx, version); err != nil || tx.queries != 0 {
-			t.Fatalf("historical schema %d queried binding columns: queries=%d error=%v", version, tx.queries, err)
-		}
-		if err := database.ValidateRootBindingState(nil, nil, version); err != nil {
-			t.Fatalf("historical schema %d required a binding transaction: %v", version, err)
-		}
+func TestValidateRootBindingStateRequiresContextAndTransaction(t *testing.T) {
+	tx := &rootBindingStateTestTx{}
+	if err := database.ValidateRootBindingState(context.Background(), tx, 0); err != nil || tx.queries != 0 {
+		t.Fatalf("schema 0 queried binding columns: queries=%d error=%v", tx.queries, err)
 	}
-	if err := database.ValidateRootBindingState(context.Background(), nil, 28); err == nil || errors.Is(err, database.ErrRootBindingState) {
+	if err := database.ValidateRootBindingState(nil, nil, 0); err != nil {
+		t.Fatalf("schema 0 required a binding transaction: %v", err)
+	}
+	if err := database.ValidateRootBindingState(context.Background(), nil, 1); err == nil || errors.Is(err, database.ErrRootBindingState) {
 		t.Fatalf("missing current transaction was classified as persisted corruption: %v", err)
 	}
-	tx := &rootBindingStateTestTx{}
-	if err := database.ValidateRootBindingState(nil, tx, 28); err == nil || errors.Is(err, database.ErrRootBindingState) || tx.queries != 0 {
+	tx = &rootBindingStateTestTx{}
+	if err := database.ValidateRootBindingState(nil, tx, 1); err == nil || errors.Is(err, database.ErrRootBindingState) || tx.queries != 0 {
 		t.Fatalf("missing current context queried binding state: queries=%d error=%v", tx.queries, err)
 	}
 }

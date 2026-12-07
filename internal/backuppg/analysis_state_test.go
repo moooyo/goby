@@ -12,20 +12,14 @@ import (
 	"github.com/moooyo/goby/internal/library"
 )
 
-func TestAnalysisArchiveGatePreservesHistoricalSchemaAndCancellation(t *testing.T) {
-	for _, version := range []int64{44, 48, 49, 50, 51} {
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		if err := validateAnalysisState(ctx, nil, version); !errors.Is(err, context.Canceled) {
-			t.Fatal("analysis archive gate lost cancellation precedence")
-		}
-		want := error(nil)
-		if version >= 50 {
-			want = ErrDatabase
-		}
-		if err := validateAnalysisState(context.Background(), nil, version); !errors.Is(err, want) {
-			t.Fatalf("schema %d gate = %v, want %v", version, err, want)
-		}
+func TestAnalysisArchiveGatePreservesCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := validateAnalysisState(ctx, nil, 1); !errors.Is(err, context.Canceled) {
+		t.Fatal("analysis archive gate lost cancellation precedence")
+	}
+	if err := validateAnalysisState(context.Background(), nil, 1); !errors.Is(err, ErrDatabase) {
+		t.Fatalf("schema 1 gate = %v, want ErrDatabase", err)
 	}
 }
 

@@ -65,7 +65,7 @@ func TestPublishedMigrationManifestRejectsSameNameSQLDrift(t *testing.T) {
 	for _, change := range []string{"empty SQL", "line ending drift"} {
 		t.Run(change, func(t *testing.T) {
 			source := publishedMigrationTestFiles(t)
-			entry := source["migrations/0001_identity.sql"]
+			entry := source["migrations/0001_initial.sql"]
 			if change == "empty SQL" {
 				entry.Data = nil
 			} else {
@@ -80,19 +80,17 @@ func TestPublishedMigrationManifestRejectsSameNameSQLDrift(t *testing.T) {
 
 func TestPublishedMigrationManifestRejectsChangedInventory(t *testing.T) {
 	last := publishedMigrations[len(publishedMigrations)-1]
-	for _, change := range []string{"missing first", "missing middle", "missing last", "renamed SQL", "unpublished addition", "duplicate version", "invalid filename"} {
+	for _, change := range []string{"missing first", "missing last", "renamed SQL", "unpublished addition", "duplicate version", "invalid filename"} {
 		t.Run(change, func(t *testing.T) {
 			source := publishedMigrationTestFiles(t)
 			switch change {
 			case "missing first":
-				delete(source, "migrations/0001_identity.sql")
-			case "missing middle":
-				delete(source, "migrations/0014_item_metadata.sql")
+				delete(source, "migrations/0001_initial.sql")
 			case "missing last":
 				delete(source, "migrations/"+last.name)
 			case "renamed SQL":
-				source["migrations/0001_renamed.sql"] = source["migrations/0001_identity.sql"]
-				delete(source, "migrations/0001_identity.sql")
+				source["migrations/0001_renamed.sql"] = source["migrations/0001_initial.sql"]
+				delete(source, "migrations/0001_initial.sql")
 			case "unpublished addition":
 				source[fmt.Sprintf("migrations/%04d_unpublished.sql", last.version+1)] = &fstest.MapFile{Data: []byte("SELECT 1;\n")}
 			case "duplicate version":

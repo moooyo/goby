@@ -10,41 +10,37 @@ import (
 )
 
 func TestAnalysisArchiveIntroSkipperFormatsRespectSchemaBoundary(t *testing.T) {
-	for _, schema := range []int64{50, 51, 52, 53, 54} {
-		for _, execution := range []int{1, 2, 3, 4, 5, 6, 7} {
-			raw, _ := json.Marshal(struct{ Version int }{execution})
-			want := schema >= 54 && execution == 6
-			if validAnalysisStateExecutionVersion(raw, schema) != want {
-				t.Fatalf("schema %d changed its execution version boundary for %d", schema, execution)
-			}
+	for _, execution := range []int{1, 2, 3, 4, 5, 6, 7} {
+		raw, _ := json.Marshal(struct{ Version int }{execution})
+		if validAnalysisStateExecutionVersion(raw, 1) != (execution == 6) {
+			t.Fatalf("changed execution version boundary for %d", execution)
 		}
-		if validAnalysisStateResultVersion(introskipper.Version, schema) != (schema >= 54) {
-			t.Fatalf("schema %d changed its native result boundary", schema)
-		}
-		if validAnalysisStateResultVersion("introdetect-v5", schema) {
-			t.Fatalf("schema %d admitted retired v5 result format", schema)
-		}
-		for codec := uint16(1); codec <= 5; codec++ {
-			payload := make([]byte, 72)
-			copy(payload, "GAFB")
-			binary.LittleEndian.PutUint16(payload[4:6], codec)
-			want := schema >= 54 && codec == 4
-			if validAnalysisStateFeatureVersion(payload, schema) != want {
-				t.Fatalf("schema %d changed its feature codec boundary for %d", schema, codec)
-			}
+	}
+	if !validAnalysisStateResultVersion(introskipper.Version, 1) {
+		t.Fatal("rejected native intro skipper result version")
+	}
+	if validAnalysisStateResultVersion("introdetect-v5", 1) {
+		t.Fatal("admitted retired v5 result format")
+	}
+	for codec := uint16(1); codec <= 5; codec++ {
+		payload := make([]byte, 72)
+		copy(payload, "GAFB")
+		binary.LittleEndian.PutUint16(payload[4:6], codec)
+		if validAnalysisStateFeatureVersion(payload, 1) != (codec == 4) {
+			t.Fatalf("changed feature codec boundary for %d", codec)
 		}
 	}
 	for _, raw := range []string{"", "null", `{}`, `{"Version":0}`, `{"Version":-1}`, `{"Version":"6"}`} {
-		if validAnalysisStateExecutionVersion([]byte(raw), 54) {
+		if validAnalysisStateExecutionVersion([]byte(raw), 1) {
 			t.Fatalf("invalid execution version was accepted: %s", raw)
 		}
 	}
-	if validAnalysisStateFeatureVersion([]byte("GAFB"), 54) {
+	if validAnalysisStateFeatureVersion([]byte("GAFB"), 1) {
 		t.Fatal("an incomplete feature header was accepted")
 	}
 }
 
-func TestAnalysisArchiveIntroSkipperSettingsRequireExactNewFieldsOnlyAtSchema54(t *testing.T) {
+func TestAnalysisArchiveIntroSkipperSettingsRequireExactFields(t *testing.T) {
 	current := library.DefaultAnalysisProfile()
 	legacy := current
 	legacy.IntroSkipper = introskipper.Options{}
@@ -52,13 +48,8 @@ func TestAnalysisArchiveIntroSkipperSettingsRequireExactNewFieldsOnlyAtSchema54(
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, schema := range []int64{50, 51, 52, 53} {
-		if validateAnalysisStateProfile(legacy, nil, schema) == nil || validateAnalysisStateProfile(current, nil, schema) == nil || validateAnalysisStateProfile(legacy, options, schema) == nil {
-			t.Fatalf("schema %d silently accepted an unsupported pre-Intro-Skipper profile", schema)
-		}
-	}
-	if err := validateAnalysisStateProfile(legacy, options, 54); err != nil {
-		t.Fatalf("schema 54 rejected a complete explicit profile: %v", err)
+	if err := validateAnalysisStateProfile(legacy, options, 1); err != nil {
+		t.Fatalf("rejected a complete explicit profile: %v", err)
 	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(options, &fields); err != nil {
@@ -68,14 +59,14 @@ func TestAnalysisArchiveIntroSkipperSettingsRequireExactNewFieldsOnlyAtSchema54(
 		original := fields[field]
 		delete(fields, field)
 		raw, _ := json.Marshal(fields)
-		if validateAnalysisStateProfile(legacy, raw, 54) == nil {
-			t.Fatalf("schema 54 invented a default for missing %s", field)
+		if validateAnalysisStateProfile(legacy, raw, 1) == nil {
+			t.Fatalf("invented a default for missing %s", field)
 		}
 		fields[field] = original
 	}
 	for _, raw := range [][]byte{nil, []byte("null"), []byte("{}"), append(append([]byte(nil), options[:len(options)-1]...), []byte(`,"Unknown":1}`)...)} {
-		if validateAnalysisStateProfile(legacy, raw, 54) == nil {
-			t.Fatalf("schema 54 accepted malformed options: %s", raw)
+		if validateAnalysisStateProfile(legacy, raw, 1) == nil {
+			t.Fatalf("accepted malformed options: %s", raw)
 		}
 	}
 	legacy.PreviewIntervalSeconds = 1
