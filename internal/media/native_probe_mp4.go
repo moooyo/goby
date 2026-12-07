@@ -574,6 +574,26 @@ func parseMP4STSD(b []byte, codecType string, stream *Stream) bool {
 				}
 				cfg, hasCfg = c, true
 				stream.Codec = "hevc"
+			case "av1C":
+				if fourCC != "av01" {
+					return false
+				}
+				c, ok := parseAV1C(child.payload)
+				if !ok {
+					return false
+				}
+				cfg, hasCfg = c, true
+				stream.Codec = "av1"
+			case "vpcC":
+				if fourCC != "vp09" {
+					return false
+				}
+				c, ok := parseVPCC(child.payload)
+				if !ok {
+					return false
+				}
+				cfg, hasCfg = c, true
+				stream.Codec = "vp9"
 			}
 			return true
 		})
@@ -636,6 +656,7 @@ func parseMP4STSD(b []byte, codecType string, stream *Stream) bool {
 			return false
 		}
 		children := entry[childOff:]
+		var layout string
 		switch fourCC {
 		case "mp4a":
 			var parsed bool
@@ -663,6 +684,75 @@ func parseMP4STSD(b []byte, codecType string, stream *Stream) bool {
 			if !ok || !parsed {
 				return false
 			}
+		case "ac-3":
+			var parsed bool
+			ok := walkMP4Boxes(children, func(child mp4Box) bool {
+				if child.typ == "sinf" {
+					return false
+				}
+				if child.typ == "dac3" {
+					sr, ch, lay, br, ok := parseAC3DAC3(child.payload)
+					if !ok {
+						return false
+					}
+					stream.Codec = "ac3"
+					sampleRate = sr
+					channels = ch
+					layout = lay
+					stream.Bitrate = br
+					parsed = true
+				}
+				return true
+			})
+			if !ok || !parsed {
+				return false
+			}
+		case "ec-3":
+			var parsed bool
+			ok := walkMP4Boxes(children, func(child mp4Box) bool {
+				if child.typ == "sinf" {
+					return false
+				}
+				if child.typ == "dec3" {
+					sr, ch, lay, br, ok := parseEAC3DEC3(child.payload)
+					if !ok {
+						return false
+					}
+					stream.Codec = "eac3"
+					sampleRate = sr
+					channels = ch
+					layout = lay
+					stream.Bitrate = br
+					parsed = true
+				}
+				return true
+			})
+			if !ok || !parsed {
+				return false
+			}
+		case "fLaC":
+			var parsed bool
+			ok := walkMP4Boxes(children, func(child mp4Box) bool {
+				if child.typ == "sinf" {
+					return false
+				}
+				if child.typ == "dfLa" {
+					sr, ch, bd, lay, ok := parseFLACStreamInfo(child.payload, true)
+					if !ok {
+						return false
+					}
+					stream.Codec = "flac"
+					sampleRate = sr
+					channels = ch
+					stream.BitDepth = bd
+					layout = lay
+					parsed = true
+				}
+				return true
+			})
+			if !ok || !parsed {
+				return false
+			}
 		case "Opus":
 			stream.Codec = "opus"
 			sampleRate = 48000
@@ -673,8 +763,6 @@ func parseMP4STSD(b []byte, codecType string, stream *Stream) bool {
 				return true
 			})
 		default:
-			// AC-3 / E-AC-3 / FLAC / DTS channel layouts & bitrates vary by bitstream
-			// header; let ffprobe handle them with 100% accuracy.
 			return false
 		}
 		if sampleRate <= 0 || channels <= 0 {
@@ -682,7 +770,10 @@ func parseMP4STSD(b []byte, codecType string, stream *Stream) bool {
 		}
 		stream.SampleRate = sampleRate
 		stream.Channels = channels
-		stream.ChannelLayout = defaultChannelLayout(channels)
+		if layout == "" {
+			layout = defaultChannelLayout(channels)
+		}
+		stream.ChannelLayout = layout
 		return stream.ChannelLayout != ""
 
 	case "subtitle":

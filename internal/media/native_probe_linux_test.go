@@ -110,6 +110,14 @@ func assertNativeParity(t *testing.T, name string, native, ref Info) {
 			t.Errorf("%s stream[%d]: Audio native=(%d,%d,%q) ref=(%d,%d,%q)", name, i,
 				ns.Channels, ns.SampleRate, ns.ChannelLayout, rs.Channels, rs.SampleRate, rs.ChannelLayout)
 		}
+		if rs.Bitrate > 0 && ns.Bitrate > 0 {
+			rel := math.Abs(float64(ns.Bitrate-rs.Bitrate)) / float64(rs.Bitrate)
+			if rel > 0.03 {
+				t.Errorf("%s stream[%d]: Bitrate native=%d ref=%d (rel=%.4f)", name, i, ns.Bitrate, rs.Bitrate, rel)
+			}
+		} else if (rs.Bitrate > 0) != (ns.Bitrate > 0) && rs.CodecType == "audio" {
+			t.Errorf("%s stream[%d]: Bitrate presence mismatch native=%d ref=%d", name, i, ns.Bitrate, rs.Bitrate)
+		}
 		if ns.TimeBase != rs.TimeBase {
 			t.Errorf("%s stream[%d]: TimeBase native=%q ref=%q", name, i, ns.TimeBase, rs.TimeBase)
 		}
@@ -193,6 +201,76 @@ func TestNativeContainerProbeParityWithFFprobe(t *testing.T) {
 		"-t", "1", "-c:v", "libx265", "-pix_fmt", "yuv420p",
 		"-c:a", "aac", "-b:a", "64k", mkvHEVC)
 
+	mp4AV1AC3 := filepath.Join(dir, "av1_ac3.mp4")
+	runFFmpegTest(t, ffmpeg,
+		"-f", "lavfi", "-i", "color=c=black:s=320x240:d=1:r=24",
+		"-f", "lavfi", "-i", "anullsrc=r=48000:cl=5.1",
+		"-t", "1", "-c:v", "libaom-av1", "-cpu-used", "8", "-pix_fmt", "yuv420p",
+		"-c:a", "ac3", "-b:a", "384k", mp4AV1AC3)
+
+	mkvAV1AC3 := filepath.Join(dir, "av1_ac3.mkv")
+	runFFmpegTest(t, ffmpeg,
+		"-f", "lavfi", "-i", "color=c=black:s=320x240:d=1:r=24",
+		"-f", "lavfi", "-i", "anullsrc=r=48000:cl=5.1",
+		"-t", "1", "-c:v", "libaom-av1", "-cpu-used", "8", "-pix_fmt", "yuv420p",
+		"-c:a", "ac3", "-b:a", "384k", mkvAV1AC3)
+
+	mp4EAC3 := filepath.Join(dir, "h264_eac3.mp4")
+	runFFmpegTest(t, ffmpeg,
+		"-f", "lavfi", "-i", "color=c=black:s=320x240:d=1:r=25",
+		"-f", "lavfi", "-i", "anullsrc=r=48000:cl=5.1",
+		"-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+		"-c:a", "eac3", "-b:a", "448k", mp4EAC3)
+
+	mkvEAC3 := filepath.Join(dir, "h264_eac3.mkv")
+	runFFmpegTest(t, ffmpeg,
+		"-f", "lavfi", "-i", "color=c=black:s=320x240:d=1:r=25",
+		"-f", "lavfi", "-i", "anullsrc=r=48000:cl=5.1",
+		"-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+		"-c:a", "eac3", "-b:a", "448k", mkvEAC3)
+
+	mkvDTS := filepath.Join(dir, "h264_dts.mkv")
+	runFFmpegTest(t, ffmpeg,
+		"-f", "lavfi", "-i", "color=c=black:s=320x240:d=1:r=24",
+		"-f", "lavfi", "-i", "anullsrc=r=48000:cl=5.1",
+		"-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+		"-c:a", "dca", "-strict", "-2", "-b:a", "768k", mkvDTS)
+
+	mkvFLAC := filepath.Join(dir, "h264_flac.mkv")
+	runFFmpegTest(t, ffmpeg,
+		"-f", "lavfi", "-i", "color=c=black:s=320x240:d=1:r=24",
+		"-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+		"-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+		"-c:a", "flac", mkvFLAC)
+
+	mp4FLAC := filepath.Join(dir, "h264_flac.mp4")
+	runFFmpegTest(t, ffmpeg,
+		"-f", "lavfi", "-i", "color=c=black:s=320x240:d=1:r=24",
+		"-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+		"-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+		"-c:a", "flac", mp4FLAC)
+
+	mkvMP3 := filepath.Join(dir, "h264_mp3.mkv")
+	runFFmpegTest(t, ffmpeg,
+		"-f", "lavfi", "-i", "color=c=black:s=320x240:d=1:r=24",
+		"-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+		"-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+		"-c:a", "libmp3lame", "-b:a", "192k", mkvMP3)
+
+	mp4MP3 := filepath.Join(dir, "h264_mp3.mp4")
+	runFFmpegTest(t, ffmpeg,
+		"-f", "lavfi", "-i", "color=c=black:s=320x240:d=1:r=24",
+		"-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+		"-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+		"-c:a", "libmp3lame", "-b:a", "192k", mp4MP3)
+
+	mkvOpus := filepath.Join(dir, "h264_opus.mkv")
+	runFFmpegTest(t, ffmpeg,
+		"-f", "lavfi", "-i", "color=c=black:s=320x240:d=1:r=24",
+		"-f", "lavfi", "-i", "anullsrc=r=48000:cl=5.1",
+		"-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+		"-c:a", "libopus", "-b:a", "256k", mkvOpus)
+
 	cases := []struct {
 		name string
 		path string
@@ -202,6 +280,16 @@ func TestNativeContainerProbeParityWithFFprobe(t *testing.T) {
 		{"mkv_h264_aac_srt", mkvH264},
 		{"mp4_hevc_aac", mp4HEVC},
 		{"mkv_hevc_aac", mkvHEVC},
+		{"mp4_av1_ac3_51", mp4AV1AC3},
+		{"mkv_av1_ac3_51", mkvAV1AC3},
+		{"mp4_h264_eac3_51", mp4EAC3},
+		{"mkv_h264_eac3_51", mkvEAC3},
+		{"mkv_h264_dts_51", mkvDTS},
+		{"mkv_h264_flac_stereo", mkvFLAC},
+		{"mp4_h264_flac_stereo", mp4FLAC},
+		{"mkv_h264_mp3_stereo", mkvMP3},
+		{"mp4_h264_mp3_stereo", mp4MP3},
+		{"mkv_h264_opus_51", mkvOpus},
 	}
 
 	ctx := context.Background()
@@ -233,12 +321,19 @@ func TestNativeContainerProbeParityWithFFprobe(t *testing.T) {
 		"-x265-params", "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
 		hdrMP4)
 
+	av1HDR := filepath.Join(dir, "av1_10bit.mp4")
+	runFFmpegTest(t, ffmpeg,
+		"-f", "lavfi", "-i", "color=c=black:s=320x240:d=1:r=24",
+		"-t", "1", "-c:v", "libaom-av1", "-cpu-used", "8", "-pix_fmt", "yuv420p10le",
+		av1HDR)
+
 	for _, fb := range []struct {
 		name string
 		path string
 	}{
 		{"audio_only_m4a", audioOnly},
 		{"hdr10_pq_mp4", hdrMP4},
+		{"av1_10bit_mp4", av1HDR},
 	} {
 		t.Run("fallback_"+fb.name, func(t *testing.T) {
 			f, err := os.Open(fb.path)

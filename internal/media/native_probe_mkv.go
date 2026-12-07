@@ -20,6 +20,7 @@ const (
 	ebmlIDDuration           = 0x4489
 	ebmlIDTracks             = 0x1654AE6B
 	ebmlIDTrackEntry         = 0xAE
+	ebmlIDTrackNumber        = 0xD7
 	ebmlIDTrackType          = 0x83
 	ebmlIDFlagDefault        = 0x88
 	ebmlIDFlagForced         = 0x55AA
@@ -192,15 +193,54 @@ func probeMKVNative(file *os.File, fileSize int64) (Info, bool) {
 	}
 	timeBase := fmt.Sprintf("1/%d", 1_000_000_000/timestampScale)
 
-	streams, ok := parseMKVTracks(tracksPayload, timeBase)
+	streams, frameTracks, ok := parseMKVTracks(tracksPayload, timeBase)
 	if !ok || len(streams) == 0 {
 		return Info{}, false
 	}
 
 	formatStartTicks := int64(0)
+	var firstFrames map[uint64][]byte
 	if firstClusterOffset >= 0 {
-		if startTicks, ok := probeMKVFirstClusterStartTicks(file, buf, firstClusterOffset, firstClusterEnd, timestampScale, len(streams)); ok {
+		if startTicks, frames, ok := inspectMKVFirstCluster(file, buf, firstClusterOffset, firstClusterEnd, timestampScale, len(streams), frameTracks); ok {
 			formatStartTicks = startTicks
+			firstFrames = frames
+		}
+	}
+	if len(frameTracks) > 0 {
+		for trackNum, streamIdx := range frameTracks {
+			frame := firstFrames[trackNum]
+			if len(frame) == 0 {
+				return Info{}, false
+			}
+			st := &streams[streamIdx]
+			switch st.Codec {
+			case "ac3":
+				sr, ch, lay, br, ok := parseAC3FrameHeader(frame)
+				if !ok {
+					return Info{}, false
+				}
+				st.SampleRate, st.Channels, st.ChannelLayout, st.Bitrate = sr, ch, lay, br
+			case "eac3":
+				sr, ch, lay, br, ok := parseEAC3FrameHeader(frame)
+				if !ok {
+					return Info{}, false
+				}
+				st.SampleRate, st.Channels, st.ChannelLayout, st.Bitrate = sr, ch, lay, br
+			case "dts":
+				prof, sr, ch, lay, br, ok := parseDTSFrameHeader(frame)
+				if !ok {
+					return Info{}, false
+				}
+				st.Profile, st.SampleRate, st.Channels, st.ChannelLayout, st.Bitrate = prof, sr, ch, lay, br
+			case "mp3":
+				sr, ch, lay, br, ok := parseMP3FrameHeader(frame)
+				if !ok {
+					return Info{}, false
+				}
+				st.SampleRate, st.Channels, st.ChannelLayout, st.Bitrate = sr, ch, lay, br
+			default:
+				return Info{}, false
+			}
 		}
 	}
 
@@ -217,21 +257,25 @@ func probeMKVNative(file *os.File, fileSize int64) (Info, bool) {
 	}, true
 }
 
-// probeMKVFirstClusterStartTicks inspects the first Cluster's Timestamp and
-// leading SimpleBlock/Block headers to recover exact format.start_time (e.g.,
-// negative AAC encoder priming offsets like -21 ms) without decoding frames.
-func probeMKVFirstClusterStartTicks(file *os.File, window []byte, clusterStart, clusterEnd int64, timestampScale uint64, streamCount int) (int64, bool) {
+// inspectMKVFirstCluster inspects the first Cluster's Timestamp and leading
+// SimpleBlock/Block headers to recover format.start_time and (when requested)
+// the first frame payload for audio codecs whose bitrate/layout live in their
+// syncframe header (AC-3, E-AC-3, DTS, MP3).
+func inspectMKVFirstCluster(file *os.File, window []byte, clusterStart, clusterEnd int64, timestampScale uint64, streamCount int, needFrames map[uint64]int) (int64, map[uint64][]byte, bool) {
 	if clusterStart < 0 || clusterStart >= clusterEnd {
-		return 0, false
+		return 0, nil, false
 	}
 	readLen := clusterEnd - clusterStart
-	const maxScan = 32 * 1024
+	maxScan := int64(32 * 1024)
+	if len(needFrames) > 0 {
+		maxScan = 256 * 1024
+	}
 	if readLen > maxScan {
 		readLen = maxScan
 	}
 	data, ok := readWindowOrFile(file, window, clusterStart, readLen)
 	if !ok {
-		return 0, false
+		return 0, nil, false
 	}
 	var clusterTS int64
 	var hasClusterTS bool
@@ -241,8 +285,30 @@ func probeMKVFirstClusterStartTicks(file *os.File, window []byte, clusterStart, 
 	if maxBlocks < 8 {
 		maxBlocks = 8
 	}
+	var frames map[uint64][]byte
+	if len(needFrames) > 0 {
+		frames = make(map[uint64][]byte, len(needFrames))
+	}
+	recordBlock := func(block []byte) {
+		trackNum, rel, payload, ok := parseMKVBlockHeader(block)
+		if !ok {
+			return
+		}
+		pts := clusterTS + int64(rel)
+		if pts < minPTS {
+			minPTS = pts
+		}
+		blocksSeen++
+		if len(needFrames) > 0 && len(payload) > 0 {
+			if _, want := needFrames[trackNum]; want {
+				if _, already := frames[trackNum]; !already {
+					frames[trackNum] = payload
+				}
+			}
+		}
+	}
 	pos := 0
-	for pos < len(data) && blocksSeen < maxBlocks {
+	for pos < len(data) && (blocksSeen < maxBlocks || len(frames) < len(needFrames)) {
 		id, size, hdrLen, unknown, ok := readEBMLHeader(data, pos)
 		if !ok || unknown || size < 0 {
 			break
@@ -263,13 +329,7 @@ func probeMKVFirstClusterStartTicks(file *os.File, window []byte, clusterStart, 
 				break
 			}
 			if payloadStart+4 <= len(data) {
-				if rel, ok := parseMKVBlockRelTS(data[payloadStart:min(payloadEnd, len(data))]); ok {
-					pts := clusterTS + int64(rel)
-					if pts < minPTS {
-						minPTS = pts
-					}
-					blocksSeen++
-				}
+				recordBlock(data[payloadStart:min(payloadEnd, len(data))])
 			}
 		case ebmlIDBlockGroup:
 			if !hasClusterTS || payloadEnd > len(data) {
@@ -277,13 +337,7 @@ func probeMKVFirstClusterStartTicks(file *os.File, window []byte, clusterStart, 
 			}
 			walkEBML(data[payloadStart:payloadEnd], func(cid uint32, cp []byte) bool {
 				if cid == ebmlIDBlock {
-					if rel, ok := parseMKVBlockRelTS(cp); ok {
-						pts := clusterTS + int64(rel)
-						if pts < minPTS {
-							minPTS = pts
-						}
-						blocksSeen++
-					}
+					recordBlock(cp)
 				}
 				return true
 			})
@@ -294,23 +348,35 @@ func probeMKVFirstClusterStartTicks(file *os.File, window []byte, clusterStart, 
 		pos = payloadEnd
 	}
 	if blocksSeen == 0 || minPTS == math.MaxInt64 {
-		return 0, false
+		return 0, frames, false
 	}
 	// Convert minPTS * timestampScale nanoseconds to 100 ns ticks.
 	scaleTicks := int64(timestampScale) / 100
 	if int64(timestampScale)%100 == 0 {
-		return minPTS * scaleTicks, true
+		return minPTS * scaleTicks, frames, true
 	}
-	return int64(math.Round(float64(minPTS) * float64(timestampScale) / 100.0)), true
+	return int64(math.Round(float64(minPTS) * float64(timestampScale) / 100.0)), frames, true
 }
 
-func parseMKVBlockRelTS(block []byte) (int16, bool) {
-	// Block starts with EBML VINT track number, immediately followed by signed int16 big-endian relative timestamp.
-	_, trackLen, _, ok := readEBMLSize(block, 0)
-	if !ok || trackLen+2 > len(block) {
-		return 0, false
+func parseMKVBlockHeader(block []byte) (trackNum uint64, rel int16, payload []byte, ok bool) {
+	// Block starts with EBML VINT track number, signed int16 big-endian relative
+	// timestamp, and 1-byte flags (bits 1..2 = lacing).
+	tNum, trackLen, unknown, ok := readEBMLSize(block, 0)
+	if !ok || unknown || tNum <= 0 || trackLen+3 > len(block) {
+		return 0, 0, nil, false
 	}
-	return int16(binary.BigEndian.Uint16(block[trackLen : trackLen+2])), true
+	rel = int16(binary.BigEndian.Uint16(block[trackLen : trackLen+2]))
+	flags := block[trackLen+2]
+	lacing := (flags >> 1) & 0x03
+	switch lacing {
+	case 0: // no lacing
+		payload = block[trackLen+3:]
+	case 2: // fixed-size lacing: 1 byte numFrames-1, then equal-size frames
+		if trackLen+4 < len(block) {
+			payload = block[trackLen+4:]
+		}
+	}
+	return uint64(tNum), rel, payload, true
 }
 
 func validateMKVEBMLHeader(data []byte) bool {
@@ -404,16 +470,26 @@ func parseMKVInfo(data []byte) (timestampScale uint64, durationTicks int64, ok b
 	return timestampScale, durationTicks, durationTicks > 0
 }
 
-func parseMKVTracks(data []byte, timeBase string) ([]Stream, bool) {
+func parseMKVTracks(data []byte, timeBase string) ([]Stream, map[uint64]int, bool) {
 	var streams []Stream
+	var frameTracks map[uint64]int
 	var videoCount int
 	ok := walkEBML(data, func(id uint32, payload []byte) bool {
 		if id != ebmlIDTrackEntry {
 			return true
 		}
-		st, ok := parseMKVTrackEntry(payload, len(streams), timeBase)
+		st, trackNum, needFrame, ok := parseMKVTrackEntry(payload, len(streams), timeBase)
 		if !ok {
 			return false
+		}
+		if needFrame {
+			if trackNum == 0 {
+				return false
+			}
+			if frameTracks == nil {
+				frameTracks = make(map[uint64]int)
+			}
+			frameTracks[trackNum] = len(streams)
 		}
 		if st.CodecType == "video" {
 			videoCount++
@@ -422,13 +498,14 @@ func parseMKVTracks(data []byte, timeBase string) ([]Stream, bool) {
 		return true
 	})
 	if !ok || videoCount == 0 {
-		return nil, false
+		return nil, nil, false
 	}
-	return streams, true
+	return streams, frameTracks, true
 }
 
-func parseMKVTrackEntry(data []byte, index int, timeBase string) (Stream, bool) {
+func parseMKVTrackEntry(data []byte, index int, timeBase string) (Stream, uint64, bool, bool) {
 	var (
+		trackNumber     uint64
 		trackType       uint64
 		flagDefault     = true // Matroska spec default is 1.
 		flagForced      bool
@@ -448,6 +525,12 @@ func parseMKVTrackEntry(data []byte, index int, timeBase string) (Stream, bool) 
 		case ebmlIDBlockAddMapping, ebmlIDContentEncodings:
 			// Dolby Vision block-addition mapping or header compression/encryption -> ffprobe.
 			return false
+		case ebmlIDTrackNumber:
+			v, ok := ebmlUint(payload)
+			if !ok {
+				return false
+			}
+			trackNumber = v
 		case ebmlIDTrackType:
 			v, ok := ebmlUint(payload)
 			if !ok {
@@ -496,7 +579,7 @@ func parseMKVTrackEntry(data []byte, index int, timeBase string) (Stream, bool) 
 		return true
 	})
 	if !ok || codecID == "" {
-		return Stream{}, false
+		return Stream{}, 0, false, false
 	}
 
 	lang := normalizeLanguageTag(language)
@@ -590,7 +673,7 @@ func parseMKVTrackEntry(data []byte, index int, timeBase string) (Stream, bool) 
 				return true
 			})
 			if !vok {
-				return Stream{}, false
+				return Stream{}, 0, false, false
 			}
 		}
 		_ = dispW
@@ -607,11 +690,14 @@ func parseMKVTrackEntry(data []byte, index int, timeBase string) (Stream, bool) 
 		case "V_MPEGH/ISO/HEVC":
 			stream.Codec = "hevc"
 			cfg, cfgOK = parseHVCC(codecPrivate)
+		case "V_AV1":
+			stream.Codec = "av1"
+			cfg, cfgOK = parseAV1C(codecPrivate)
 		default:
-			return Stream{}, false
+			return Stream{}, 0, false, false
 		}
 		if !cfgOK {
-			return Stream{}, false
+			return Stream{}, 0, false, false
 		}
 		if pixelW > 0 {
 			stream.Width = pixelW
@@ -624,7 +710,7 @@ func parseMKVTrackEntry(data []byte, index int, timeBase string) (Stream, bool) 
 			stream.Height = cfg.height
 		}
 		if stream.Width <= 0 || stream.Height <= 0 {
-			return Stream{}, false
+			return Stream{}, 0, false, false
 		}
 		stream.Profile = cfg.profile
 		stream.Level = cfg.level
@@ -655,12 +741,12 @@ func parseMKVTrackEntry(data []byte, index int, timeBase string) (Stream, bool) 
 		}
 		if defaultDuration == 0 {
 			// Without DefaultDuration, ffprobe computes frame rate from clusters.
-			return Stream{}, false
+			return Stream{}, 0, false, false
 		}
 		fps := mkvFrameRateFromDefaultDuration(defaultDuration)
 		stream.AverageFrameRate = fps
 		stream.RealFrameRate = fps
-		return stream, true
+		return stream, trackNumber, false, true
 
 	case 2: // Audio
 		stream.CodecType = "audio"
@@ -685,19 +771,20 @@ func parseMKVTrackEntry(data []byte, index int, timeBase string) (Stream, bool) 
 				return true
 			})
 			if !aok {
-				return Stream{}, false
+				return Stream{}, 0, false, false
 			}
 		}
 		if outSampleRate > 0 {
 			sampleRate = outSampleRate
 		}
+		var layout string
 		switch codecID {
 		case "A_AAC":
 			stream.Codec = "aac"
 			if len(codecPrivate) >= 2 {
 				prof, sr, ch, ok := parseAACAudioSpecificConfig(codecPrivate)
 				if !ok {
-					return Stream{}, false
+					return Stream{}, 0, false, false
 				}
 				stream.Profile = prof
 				if sr > 0 {
@@ -707,7 +794,7 @@ func parseMKVTrackEntry(data []byte, index int, timeBase string) (Stream, bool) 
 					channels = ch
 				}
 			} else {
-				return Stream{}, false
+				return Stream{}, 0, false, false
 			}
 		case "A_AAC/MPEG4/LC", "A_AAC/MPEG2/LC":
 			stream.Codec = "aac"
@@ -721,16 +808,41 @@ func parseMKVTrackEntry(data []byte, index int, timeBase string) (Stream, bool) 
 		case "A_OPUS":
 			stream.Codec = "opus"
 			sampleRate = 48000
+		case "A_FLAC":
+			sr, ch, bd, lay, ok := parseFLACStreamInfo(codecPrivate, false)
+			if !ok {
+				return Stream{}, 0, false, false
+			}
+			stream.Codec = "flac"
+			stream.BitDepth = bd
+			sampleRate = float64(sr)
+			channels = ch
+			layout = lay
+		case "A_AC3":
+			stream.Codec = "ac3"
+			return stream, trackNumber, true, true
+		case "A_EAC3":
+			stream.Codec = "eac3"
+			return stream, trackNumber, true, true
+		case "A_DTS":
+			stream.Codec = "dts"
+			return stream, trackNumber, true, true
+		case "A_MPEG/L3":
+			stream.Codec = "mp3"
+			return stream, trackNumber, true, true
 		default:
-			return Stream{}, false
+			return Stream{}, 0, false, false
 		}
 		if sampleRate <= 0 || channels <= 0 {
-			return Stream{}, false
+			return Stream{}, 0, false, false
 		}
 		stream.SampleRate = int(math.Round(sampleRate))
 		stream.Channels = channels
-		stream.ChannelLayout = defaultChannelLayout(channels)
-		return stream, stream.ChannelLayout != ""
+		if layout == "" {
+			layout = defaultChannelLayout(channels)
+		}
+		stream.ChannelLayout = layout
+		return stream, trackNumber, false, stream.ChannelLayout != ""
 
 	case 0x11: // Subtitle
 		stream.CodecType = "subtitle"
@@ -746,13 +858,13 @@ func parseMKVTrackEntry(data []byte, index int, timeBase string) (Stream, bool) 
 		case "S_VOBSUB":
 			stream.Codec = "dvd_subtitle"
 		default:
-			return Stream{}, false
+			return Stream{}, 0, false, false
 		}
 		stream.IsTextSubtitleStream = isTextSubtitle(stream.Codec)
-		return stream, true
+		return stream, trackNumber, false, true
 
 	default:
-		return Stream{}, false
+		return Stream{}, 0, false, false
 	}
 }
 
