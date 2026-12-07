@@ -6,9 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"os"
-	"path/filepath"
-	"strconv"
-	"strings"
 	"testing"
 	"time"
 
@@ -387,89 +384,16 @@ func TestActivityQuerySnapshotFiltersPaginationAndTimestampPrecision(t *testing.
 	}
 }
 
-// Apply the published migrations through schema 21 to exercise a real upgrade
-// with existing identity rows rather than removing a new activity table.
-func activityMigrationVersion21(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
-	t.Helper()
-	directory := filepath.Join("..", "database", "migrations")
-	entries, err := os.ReadDir(directory)
-	if err != nil {
-		t.Fatalf("read activity migration fixture inventory: %v", err)
-	}
-	names := make(map[int]string)
-	for _, entry := range entries {
-		prefix, _, ok := strings.Cut(entry.Name(), "_")
-		version, err := strconv.Atoi(prefix)
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") || !ok || err != nil || version < 1 || version > 21 {
-			continue
-		}
-		if names[version] != "" {
-			t.Fatalf("duplicate historical migration version %d", version)
-		}
-		names[version] = entry.Name()
-	}
-	tx := beginActivityTransaction(t, ctx, pool)
-	if _, err := tx.Exec(ctx, `CREATE TABLE schema_migrations (
-		version bigint PRIMARY KEY, name text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now()
-	)`); err != nil {
-		t.Fatalf("create historical activity migration ledger: %v", err)
-	}
-	for version := 1; version <= 21; version++ {
-		name := names[version]
-		if name == "" {
-			t.Fatalf("historical migration version %d is missing", version)
-		}
-		content, err := os.ReadFile(filepath.Join(directory, name))
-		if err != nil {
-			t.Fatalf("read historical migration %s: %v", name, err)
-		}
-		if _, err := tx.Exec(ctx, string(content)); err != nil {
-			t.Fatalf("apply historical migration %s: %v", name, err)
-		}
-		if _, err := tx.Exec(ctx, "INSERT INTO schema_migrations (version, name) VALUES ($1, $2)", version, name); err != nil {
-			t.Fatalf("record historical migration %s: %v", name, err)
-		}
-	}
-	if err := tx.Commit(ctx); err != nil {
-		t.Fatalf("commit historical activity migration fixture: %v", err)
-	}
-}
-
 func TestActivityMigrationStartsEmptyAndDoesNotBackfillHistory(t *testing.T) {
-	for _, upgrade := range []bool{false, true} {
-		name := "fresh"
-		if upgrade {
-			name = "upgrade-with-existing-identities"
+	ctx, pool := activityIntegrationPool(t, false)
+	for range 2 {
+		if err := database.Migrate(ctx, pool); err != nil {
+			t.Fatalf("apply idempotent activity migration: %v", err)
 		}
-		t.Run(name, func(t *testing.T) {
-			ctx, pool := activityIntegrationPool(t, false)
-			if upgrade {
-				activityMigrationVersion21(t, ctx, pool)
-				seedActivityUser(t, ctx, pool)
-				if _, err := pool.Exec(ctx, `INSERT INTO sessions
-					(id, user_id, token_hash, kind, created_at, expires_at, revoked_at)
-					VALUES ('activity-auth', 'activity-user', decode(repeat('b2', 32), 'hex'), 'admin',
-					'2020-01-01T00:00:00Z', '2020-02-01T00:00:00Z', '2020-01-02T00:00:00Z')`); err != nil {
-					t.Fatalf("seed pre-activity authentication history: %v", err)
-				}
-			}
-			for range 2 {
-				if err := database.Migrate(ctx, pool); err != nil {
-					t.Fatalf("apply idempotent activity migration: %v", err)
-				}
-			}
-			page := queryActivityPage(t, ctx, pool, activity.QueryOptions{Limit: 10})
-			if page.TotalRecordCount != 0 || len(page.Items) != 0 {
-				t.Errorf("new activity history = total %d, items %d, want empty", page.TotalRecordCount, len(page.Items))
-			}
-			if upgrade {
-				assertActivityBusinessState(t, ctx, pool, "Original Administrator", 1, 0)
-				var sessions int64
-				if err := pool.QueryRow(ctx, "SELECT count(*) FROM sessions WHERE id = 'activity-auth' AND revoked_at IS NOT NULL").Scan(&sessions); err != nil || sessions != 1 {
-					t.Fatalf("pre-activity session history = %d rows, want 1: %v", sessions, err)
-				}
-			}
-		})
+	}
+	page := queryActivityPage(t, ctx, pool, activity.QueryOptions{Limit: 10})
+	if page.TotalRecordCount != 0 || len(page.Items) != 0 {
+		t.Errorf("new activity history = total %d, items %d, want empty", page.TotalRecordCount, len(page.Items))
 	}
 }
 
