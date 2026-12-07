@@ -160,8 +160,9 @@ func (s *Server) registerImageRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /emby/Items/{Id}/Images", s.requireEmby(s.embyImages))
 	// Artwork carries the same library and parental visibility as its item.
 	// Authorize before evaluating cache validators, including a potential 304.
-	mux.HandleFunc("GET /emby/Items/{Id}/Images/{Type}", s.requireEmby(s.embyImage))
-	mux.HandleFunc("GET /emby/Items/{Id}/Images/{Type}/{Index}", s.requireEmby(s.embyImage))
+	imageHandler := s.embyImageFast(s.requireEmby(s.embyImage))
+	mux.HandleFunc("GET /emby/Items/{Id}/Images/{Type}", imageHandler)
+	mux.HandleFunc("GET /emby/Items/{Id}/Images/{Type}/{Index}", imageHandler)
 }
 
 func (s *Server) embyImages(w http.ResponseWriter, r *http.Request) {
@@ -406,6 +407,76 @@ func imageResponseMIMEType(sourceMIME, requestedFormat string) string {
 		return "image/gif"
 	default:
 		return sourceMIME
+	}
+}
+
+// embyImageFast collapses Emby session authentication and indexed image
+// descriptor inspection into a single statement-cached SQL query for standard
+// user sessions requesting indexed provider or sidecar item artwork. Any
+// non-standard case (missing/invalid credentials, application keys, explicit
+// UserId/EnableImages/EnableUserData query params, session touch due,
+// restricted policies, entities, collections, managed/embedded/collage artwork)
+// delegates cleanly to requireEmby + embyImage.
+func (s *Server) embyImageFast(standard http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.PathValue("UserId") != "" {
+			standard(w, r)
+			return
+		}
+		for name := range r.URL.Query() {
+			switch strings.ToLower(name) {
+			case "userid", "enableimages", "enableuserdata":
+				standard(w, r)
+				return
+			}
+		}
+		token, _, err := parseEmbyCredentials(r)
+		if err != nil || token == "" {
+			standard(w, r)
+			return
+		}
+		request, err := parseImageRequest(r)
+		if err != nil {
+			// Delegate to standard so authentication runs before 400 validation.
+			standard(w, r)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+		defer cancel()
+		digest := sha256.Sum256([]byte(token))
+		peer := s.policyClientAddress(r)
+		itemID := r.PathValue("Id")
+		source, userID, handled, inspectErr := s.library.InspectImageByToken(ctx, digest, peer, itemID, request.typeName, request.index)
+		if !handled {
+			standard(w, r)
+			return
+		}
+		if inspectErr != nil {
+			s.imageError(w, r, inspectErr)
+			return
+		}
+		ifNoneMatch := strings.Join(r.Header.Values("If-None-Match"), ",")
+		key := imageVariantKey(source.Tag, request.options)
+		etag, keyHash := imageETagForKey(source.Tag, key, request.options)
+		if matchesImageETag(ifNoneMatch, etag) {
+			s.writeImageResponse(w, r, request, source, cachedImage{contentType: imageResponseMIMEType(source.MIMEType, request.options.Format), etag: etag}, true)
+			return
+		}
+		if result, found := s.images.getWithHash(key, keyHash); found {
+			s.writeImageResponse(w, r, request, source, result, false)
+			return
+		}
+		subject := library.Subject{UserID: userID}
+		result, renderedSource, renderErr := s.renderCoalescedImage(ctx, subject, itemID, request, source, key, keyHash)
+		if renderErr != nil {
+			s.imageError(w, r, renderErr)
+			return
+		}
+		if err := ctx.Err(); err != nil {
+			s.imageError(w, r, err)
+			return
+		}
+		s.writeImageResponse(w, r, request, renderedSource, result, false)
 	}
 }
 

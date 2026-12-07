@@ -172,7 +172,7 @@ func populateEntityProjections(ctx context.Context, tx pgx.Tx, subject Subject, 
 	if !includeUserData {
 		return nil
 	}
-	rows, err := tx.Query(ctx, "SELECT "+entityUserDataColumns+" FROM entity_user_data WHERE user_id=$1 AND entity_id=ANY($2::bigint[])", subject.UserID, ids)
+	rows, err := txQueryCached(ctx, tx, true, "SELECT "+entityUserDataColumns+" FROM entity_user_data WHERE user_id=$1 AND entity_id=ANY($2::bigint[])", subject.UserID, ids)
 	if err != nil {
 		return err
 	}
@@ -194,7 +194,7 @@ func populateEntityProjections(ctx context.Context, tx pgx.Tx, subject Subject, 
 }
 
 func populateEntityImages(ctx context.Context, tx pgx.Tx, access libraryAccess, entities []Entity, ids []int64, byID map[int64]*Entity) error {
-	rows, err := tx.Query(ctx, `SELECT state.entity_id,im.image_type,im.image_index,im.source_hash,im.mime_type,im.width,im.height,octet_length(im.content),im.modified_at
+	rows, err := txQueryCached(ctx, tx, true, `SELECT state.entity_id,im.image_type,im.image_index,im.source_hash,im.mime_type,im.width,im.height,octet_length(im.content),im.modified_at
 		FROM artwork_state state JOIN artwork_images im ON im.state_id=state.id WHERE state.entity_id=ANY($1::bigint[]) ORDER BY state.entity_id,im.image_type,im.image_index`, ids)
 	if err != nil {
 		return err

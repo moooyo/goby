@@ -209,3 +209,16 @@ func itemPageQuerySQL(query Query, prefix, population, columns, filter, order, p
 	return appendItemQueryCTE(prefix, selected) + "SELECT " + columns +
 		" FROM selected_page page JOIN items i ON i.id = page.id ORDER BY page.page_ord"
 }
+
+// itemPageQuerySQLWithCount folds TotalRecordCount into selected_page for
+// SearchTerm queries that must evaluate all matching candidates before sorting,
+// eliminating a duplicate GIN/filter pass.
+func itemPageQuerySQLWithCount(prefix, columns, filter, order, pagination string) string {
+	selected := `selected_page AS MATERIALIZED (
+		SELECT id, total_count, row_number() OVER () AS page_ord FROM (
+			SELECT i.id, count(*) OVER () AS total_count FROM items i WHERE ` + filter + " ORDER BY " + order + pagination + `
+		) ordered_page
+	)`
+	return appendItemQueryCTE(prefix, selected) + "SELECT " + columns +
+		", page.total_count FROM selected_page page JOIN items i ON i.id = page.id ORDER BY page.page_ord"
+}

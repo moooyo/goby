@@ -70,8 +70,10 @@ func (s *Store) querySimilar(ctx context.Context, seedID string, query SimilarQu
 		return ItemResult{}, err
 	}
 	defer rollback(tx)
+	cacheStmt := usePoolCachedStatement(s.pool)
+	cacheQuery := cacheStmt && access.hasShareablePolicySQL() && queryHasCacheableShape(query.Query) && len(query.ExcludeArtistIds) == 0
 	var seedType string
-	err = tx.QueryRow(ctx, `SELECT i.type FROM items i WHERE i.id = $1 AND ($2::boolean OR i.library_id = ANY($3::text[])) AND `+access.ordinarySQL("i"),
+	err = txQueryRowCached(ctx, tx, cacheQuery, `SELECT i.type FROM items i WHERE i.id = $1 AND ($2::boolean OR i.library_id = ANY($3::text[])) AND `+access.ordinarySQL("i"),
 		seedID, access.all, access.folders).Scan(&seedType)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ItemResult{}, similarMissingSeed(ctx, tx, seedID, access)
@@ -90,7 +92,14 @@ func (s *Store) querySimilar(ctx context.Context, seedID string, query SimilarQu
 		limit = 1
 	}
 	query.Limit = limit
-	prefix, args := similarRelationSQL(seedID, seedType, query, access, parentLibraryID)
+	var prefix, pageFilter string
+	var args []any
+	music := seedType == "Audio" || seedType == "MusicVideo" || seedType == "MusicAlbum"
+	if !music && len(query.ExcludeArtistIds) == 0 && len(query.AlbumArtistIds) == 0 && len(query.AlbumIds) == 0 {
+		prefix, pageFilter, args = similarFastNonMusicSQL(seedID, seedType, query, access, parentLibraryID)
+	} else {
+		prefix, args = similarRelationSQL(seedID, seedType, query, access, parentLibraryID)
+	}
 	order := "ranked.score DESC, random(), i.id"
 	if query.ExplicitSort {
 		userParameter := 0
@@ -104,11 +113,15 @@ func (s *Store) querySimilar(ctx context.Context, seedID string, query SimilarQu
 	// Rank and page IDs before expanding metadata/entity/album projections.
 	// row_number evaluates the chosen ordering once, including random ties, so
 	// the final projection retains that exact page order without rerandomizing.
+	pageWhere := "ranked.score >= 2"
+	if pageFilter != "" {
+		pageWhere = pageFilter
+	}
 	prefix += `, similar_page AS MATERIALIZED (
 		SELECT i.id, ranked.score, row_number() OVER (ORDER BY ` + order + `) AS ordinal
-		FROM items i JOIN similar_scores ranked ON ranked.id = i.id WHERE ranked.score >= 2
+		FROM items i JOIN similar_scores ranked ON ranked.id = i.id WHERE ` + pageWhere + `
 		ORDER BY ordinal` + fmt.Sprintf(" LIMIT $%d OFFSET $%d", len(args)-1, len(args)) + ") "
-	rows, err := tx.Query(ctx, prefix+"SELECT "+access.scopeSQL(projectBrowseMediaSQL(similarItemColumns(seedType), query.Projection))+` FROM items i
+	rows, err := txQueryCached(ctx, tx, cacheQuery, prefix+"SELECT "+access.scopeSQL(projectBrowseMediaSQL(similarItemColumns(seedType), query.Projection))+` FROM items i
 		JOIN similar_page ranked ON ranked.id = i.id ORDER BY ranked.ordinal`, args...)
 	if err != nil {
 		return ItemResult{}, fmt.Errorf("query similar items: %w", err)
@@ -128,11 +141,11 @@ func (s *Store) querySimilar(ctx context.Context, seedID string, query SimilarQu
 	}
 	rows.Close()
 	if !query.Projection.UserDataDisabled {
-		if err := attachUserData(ctx, tx, query.UserID, result.Items); err != nil {
+		if err := attachUserDataCached(ctx, tx, cacheStmt, query.UserID, result.Items, access); err != nil {
 			return ItemResult{}, err
 		}
 	}
-	if err := attachSubtitles(ctx, tx, result.Items); err != nil {
+	if err := attachCatalogSubtitles(ctx, tx, cacheStmt, result.Items); err != nil {
 		return ItemResult{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -151,6 +164,38 @@ func similarItemColumns(seedType string) string {
 		return strings.Replace(itemColumns, itemAlbumColumn, "NULL::jsonb", 1)
 	}
 	return itemColumns
+}
+
+// similarFastNonMusicSQL scores non-music items without album or excluded-artist
+// filters strictly by distinct shared seed entity IDs (each catalog_entities.id
+// has one unique kind/credit). Counting shared seed entities directly from
+// item_entities_entity_item_idx with HAVING >= 2 avoids expanding all unrelated
+// candidate credits or reading non-qualifying items.
+func similarFastNonMusicSQL(seedID, seedType string, query SimilarQuery, access libraryAccess, parentLibraryID string) (string, string, []any) {
+	base := query.Query
+	base.AlbumIds, base.AlbumArtistIds = nil, nil
+	prefix, filter, args := itemQuerySQL(base, access, parentLibraryID)
+	args = append(args, seedID, seedType)
+	seedParameter, typeParameter := len(args)-1, len(args)
+	filter += fmt.Sprintf(" AND i.id <> $%d::text AND i.type = $%d::text", seedParameter, typeParameter)
+	if prefix == "" {
+		prefix = "WITH "
+	} else {
+		prefix = strings.TrimSpace(prefix) + ", "
+	}
+	prefix += fmt.Sprintf(`similar_seed_entities AS MATERIALIZED (
+		SELECT DISTINCT entity.id AS entity_id, entity.kind FROM item_entities association
+		JOIN catalog_entities entity ON entity.id = association.entity_id
+		WHERE association.item_id = $%d::text AND (`+similarOrdinaryCreditSQL+` OR `+similarArtistCreditSQL+`)
+	), similar_scores AS MATERIALIZED (
+		SELECT association.item_id AS id, count(DISTINCT association.entity_id) AS score
+		FROM similar_seed_entities entity
+		JOIN item_entities association ON association.entity_id = entity.entity_id
+		WHERE association.item_id <> $%d::text AND (`+similarOrdinaryCreditSQL+` OR `+similarArtistCreditSQL+`)
+		GROUP BY association.item_id
+		HAVING count(DISTINCT association.entity_id) >= 2
+	)`, seedParameter, seedParameter)
+	return prefix, filter, args
 }
 
 func similarRelationSQL(seedID, seedType string, query SimilarQuery, access libraryAccess, parentLibraryID string) (string, []any) {

@@ -59,7 +59,7 @@ func TestCatalogQueryJITPreservesScopedResultsAndSessionSetting(t *testing.T) {
 				if err != nil || result.TotalRecordCount != 1 || !slices.Equal(queryItemIDs(result.Items), []string{"episode-b2"}) {
 					t.Fatalf("literal search filtering changed: result=%+v, error=%v", result, err)
 				}
-				assertCatalogQueryJITReads(t, trace, 3, pid)
+				assertCatalogQueryJITReadKinds(t, trace, []string{"count", "page", "count", "page", "page"}, pid)
 				assertCatalogQueryJITSession(t, ctx, store.pool, incoming, pid)
 				query.ParentID = "library-a"
 				if _, err := store.QueryItems(ctx, query); !errors.Is(err, ErrNotFound) {

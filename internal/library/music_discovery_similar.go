@@ -107,12 +107,16 @@ func similarArtistRelationSQL(seedID int64, query SimilarQuery, access libraryAc
 	}
 	args = append(args, seedID)
 	seedParameter := len(args)
+	libraryFilter := ""
+	if !access.all {
+		libraryFilter = "AND ($1::boolean OR i.library_id = ANY($2::text[])) "
+	}
 	// Profiles use all authorized music, independently of the filters that
 	// select candidate entities. Scope nested album traversal to the same ACL.
 	prefix = strings.TrimSpace(prefix) + `, similar_artist_scope AS MATERIALIZED (
 		SELECT i.id, ` + access.scopeSQL(effectiveMusicAlbumArtistItemSQL) + ` AS album_artist_item_id
 		FROM items i WHERE i.type IN ('Audio', 'MusicAlbum', 'MusicVideo')
-		AND ($1::boolean OR i.library_id = ANY($2::text[])) AND ` + access.ordinarySQL("i") + `
+		` + libraryFilter + `AND ` + access.ordinarySQL("i") + `
 	), similar_artist_credits AS MATERIALIZED (
 		SELECT scope.id AS item_id, entity.id AS artist_id FROM similar_artist_scope scope
 		JOIN item_entities association ON association.item_id = scope.id

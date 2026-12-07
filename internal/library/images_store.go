@@ -118,10 +118,10 @@ func (s *Store) ImagesForItems(ctx context.Context, userID string, ids []string)
 var imagesForItemsSingleQuerySQL = `WITH actor AS (
 	SELECT is_administrator, is_disabled, policy FROM users WHERE id = $1
 ),
-matched AS (
+matched AS MATERIALIZED (
 	SELECT i.id, i.library_id, i.type, i.is_folder, i.root_id
 	FROM items i
-	WHERE i.id = ANY($2::text[]) AND ` + directItemSQL("i") + `
+	WHERE i.id = ANY($2::text[]) AND ` + ordinaryItemSQL("i") + `
 ),
 flags AS (
 	SELECT

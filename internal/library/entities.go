@@ -108,9 +108,9 @@ func (s *Store) listEntities(ctx context.Context, kind string, query Query, acto
 	if err != nil {
 		return EntityResult{}, err
 	}
-	prefix, filter, args := itemQuerySQL(query, access, parentLibraryID)
+	prefix, itemFilter, args := itemQuerySQL(query, access, parentLibraryID)
 	args = append(args, kind)
-	filter += fmt.Sprintf(" AND entity.kind = $%d", len(args)) + " AND " + validEntityAssociationSQL
+	entityConditions := []string{fmt.Sprintf("entity.kind = $%d", len(args))}
 	if favorite != nil {
 		if query.UserID == "" {
 			return EntityResult{}, ErrInvalidInput
@@ -120,7 +120,7 @@ func (s *Store) listEntities(ctx context.Context, kind string, query Query, acto
 		if !*favorite {
 			predicate = "NOT " + predicate
 		}
-		filter += " AND " + predicate
+		entityConditions = append(entityConditions, predicate)
 	}
 	if favoriteOrLikes != nil {
 		args = append(args, query.UserID)
@@ -129,12 +129,17 @@ func (s *Store) listEntities(ctx context.Context, kind string, query Query, acto
 		if !*favoriteOrLikes {
 			predicate = "NOT " + predicate
 		}
-		filter += " AND " + predicate
+		entityConditions = append(entityConditions, predicate)
 	}
 	if searchTerm != "" {
+		if grams := searchHintNGrams(searchTerm); len(grams) != 0 {
+			args = append(args, grams)
+			entityConditions = append(entityConditions, fmt.Sprintf("goby_search_grams(entity.name) @> $%d::text[]", len(args)))
+		}
 		args = append(args, "%"+escapeLikeLiteral(searchTerm)+"%")
-		filter += fmt.Sprintf(" AND entity.name ILIKE $%d ESCAPE E'\\\\'", len(args))
+		entityConditions = append(entityConditions, fmt.Sprintf("entity.name ILIKE $%d ESCAPE E'\\\\'", len(args)))
 	}
+	entityFilter := strings.Join(entityConditions, " AND ")
 	if prefix == "" {
 		prefix = "WITH "
 	} else {
@@ -144,36 +149,60 @@ func (s *Store) listEntities(ctx context.Context, kind string, query Query, acto
 	if countOnly {
 		projection.EntitySourceCountsDisabled = true
 	}
-	prefix += `eligible_entities AS (
-		SELECT entity.id, entity.name, entity.kind, ` + entitySourceCountSQL(projection) + ` AS item_count
-		FROM items i JOIN item_entities association ON association.item_id = i.id
-		JOIN catalog_entities entity ON entity.id = association.entity_id
-		WHERE ` + filter + ` GROUP BY entity.id, entity.name, entity.kind
-	) `
-	result := EntityResult{Items: make([]Entity, 0)}
-	if err := tx.QueryRow(ctx, prefix+"SELECT count(*) FROM eligible_entities", args...).Scan(&result.TotalRecordCount); err != nil {
-		return EntityResult{}, fmt.Errorf("count visible catalog entities: %w", err)
+	if projection.EntitySourceCountsDisabled {
+		// Semi-join lets PostgreSQL stop on the first matching visible item per
+		// entity instead of materializing and grouping every (item, entity) pair.
+		prefix += `eligible_entities AS (
+			SELECT entity.id, entity.name, entity.kind, 0::bigint AS item_count
+			FROM catalog_entities entity
+			WHERE ` + entityFilter + ` AND EXISTS (
+				SELECT 1 FROM item_entities association
+				JOIN items i ON i.id = association.item_id
+				WHERE association.entity_id = entity.id AND ` + validEntityAssociationSQL + ` AND ` + itemFilter + `
+			)
+		) `
+	} else {
+		prefix += `eligible_entities AS (
+			SELECT entity.id, entity.name, entity.kind, ` + entitySourceCountSQL(projection) + ` AS item_count
+			FROM items i JOIN item_entities association ON association.item_id = i.id
+			JOIN catalog_entities entity ON entity.id = association.entity_id
+			WHERE ` + itemFilter + ` AND ` + entityFilter + ` AND ` + validEntityAssociationSQL + ` GROUP BY entity.id, entity.name, entity.kind
+		) `
 	}
-	if !countOnly {
+	cacheQuery := usePoolCachedStatement(s.pool) && access.hasShareablePolicySQL() && queryHasCacheableShape(query)
+	result := EntityResult{Items: make([]Entity, 0)}
+	if countOnly {
+		if err := txQueryRowCached(ctx, tx, cacheQuery, prefix+"SELECT count(*) FROM eligible_entities", args...).Scan(&result.TotalRecordCount); err != nil {
+			return EntityResult{}, fmt.Errorf("count visible catalog entities: %w", err)
+		}
+	} else {
+		countArgLen := len(args)
 		args = append(args, query.Limit, query.StartIndex)
-		statement := prefix + `SELECT id, name, kind, item_count FROM eligible_entities
+		statement := prefix + `SELECT id, name, kind, item_count, count(*) OVER () AS total_count FROM eligible_entities
 			ORDER BY lower(name) ` + query.SortOrder + ", id " + query.SortOrder + fmt.Sprintf(" LIMIT $%d OFFSET $%d", len(args)-1, len(args))
-		rows, err := tx.Query(ctx, statement, args...)
+		rows, err := txQueryCached(ctx, tx, cacheQuery, statement, args...)
 		if err != nil {
 			return EntityResult{}, fmt.Errorf("list visible catalog entities: %w", err)
 		}
 		defer rows.Close()
 		for rows.Next() {
-			entity, err := scanEntity(rows)
-			if err != nil {
+			var entity Entity
+			var totalCount int
+			if err := rows.Scan(&entity.ID, &entity.Name, &entity.Type, &entity.Count, &totalCount); err != nil {
 				return EntityResult{}, fmt.Errorf("read visible catalog entity: %w", err)
 			}
+			result.TotalRecordCount = totalCount
 			result.Items = append(result.Items, entity)
 		}
 		if err := rows.Err(); err != nil {
 			return EntityResult{}, fmt.Errorf("read visible catalog entities: %w", err)
 		}
 		rows.Close()
+		if len(result.Items) == 0 && query.StartIndex > 0 {
+			if err := txQueryRowCached(ctx, tx, cacheQuery, prefix+"SELECT count(*) FROM eligible_entities", args[:countArgLen]...).Scan(&result.TotalRecordCount); err != nil {
+				return EntityResult{}, fmt.Errorf("count visible catalog entities: %w", err)
+			}
+		}
 		if err := populateEntityProjections(ctx, tx, Subject{UserID: query.UserID, ApplicationCredentialID: query.ApplicationCredentialID}, access, result.Items, query.Projection); err != nil {
 			return EntityResult{}, err
 		}
