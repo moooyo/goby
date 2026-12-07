@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"strconv"
 
@@ -149,12 +148,12 @@ func serverDirectoryPageQuery(r *http.Request) (string, int, int, error) {
 	return query.Get("Path"), start, limit, nil
 }
 
+var serverDirectoryErrorRules = []domainErrorRule{
+	{[]error{context.DeadlineExceeded, context.Canceled}, http.StatusServiceUnavailable, "directory_unavailable", "The directory operation did not complete within its deadline."},
+}
+
 func (s *Server) serverDirectoryError(w http.ResponseWriter, r *http.Request, err error) {
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-		apiError(w, r, http.StatusServiceUnavailable, "directory_unavailable", "The directory operation did not complete within its deadline.")
-		return
-	}
-	s.libraryError(w, r, err)
+	s.writeLibraryError(w, r, err, serverDirectoryErrorRules)
 }
 
 func (s *Server) browseServerDirectories(w http.ResponseWriter, r *http.Request) {

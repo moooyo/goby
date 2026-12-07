@@ -1,7 +1,6 @@
 package server
 
 import (
-	"errors"
 	"net/http"
 	"strings"
 
@@ -58,39 +57,28 @@ func jobDTO(job library.Job) map[string]any {
 	return map[string]any{"Id": job.ID, "LibraryId": job.LibraryID, "ForceProbe": job.ForceProbe, "TargetPaths": targetPaths, "Status": status, "Error": job.Error, "Scanned": job.Scanned, "Added": job.Added, "Updated": job.Updated, "CreatedAt": job.CreatedAt, "StartedAt": job.StartedAt, "FinishedAt": job.FinishedAt}
 }
 
+var libraryErrorRules = []domainErrorRule{
+	{[]error{identity.ErrUnauthorized, identity.ErrInvalidCredentials}, http.StatusUnauthorized, "unauthorized", "A valid login is required."},
+	{[]error{identity.ErrClientSessionForbidden}, http.StatusForbidden, "administrator_required", "Administrator access is required."},
+	{[]error{library.ErrNotFound}, http.StatusNotFound, "not_found", "The library resource was not found."},
+	{[]error{library.ErrForbidden}, http.StatusForbidden, "access_denied", "The resource or directory is not permitted."},
+	{[]error{library.ErrDirectoryNotWritable}, http.StatusUnprocessableEntity, "directory_not_writable", "The service does not have write access to this directory. Check its permissions and mount mode."},
+	{[]error{library.ErrLibraryConflict}, http.StatusConflict, "library_conflict", "The library changed. Reload its current revision before editing."},
+	{[]error{library.ErrDirectoryLimit}, http.StatusUnprocessableEntity, "directory_limit", "This directory exceeds the bounded directory browser limit. Enter a more specific approved directory."},
+	{[]error{library.ErrInvalidInput}, http.StatusBadRequest, "invalid_input", "Check the library name, media type, configured directories, and query parameters."},
+	{[]error{library.ErrUnsupportedFilter}, http.StatusNotImplemented, "unsupported_filter", "List membership cannot be evaluated for this result set."},
+	{[]error{library.ErrLocalBackdropLocked}, http.StatusConflict, "local_backdrop_locked", "An overlapping local backdrop execution lock prevents this scan."},
+	{[]error{library.ErrBusy}, http.StatusConflict, "scan_busy", "A scan or media deletion is active, or the scan queue is full."},
+	{[]error{notificationjournal.ErrCapacity}, http.StatusServiceUnavailable, "notification_capacity", "The notification backlog is full. Retry after it drains."},
+	{[]error{notificationjournal.ErrJournal}, http.StatusServiceUnavailable, "notification_unavailable", "The notification journal is unavailable. Retry the operation later."},
+	{[]error{library.ErrUnavailable}, http.StatusServiceUnavailable, "library_unavailable", "The configured media directory or scanner is unavailable."},
+}
+
 func libraryErrorInfo(err error) (int, string, string) {
-	switch {
-	case errors.Is(err, identity.ErrUnauthorized), errors.Is(err, identity.ErrInvalidCredentials):
-		return 401, "unauthorized", "A valid login is required."
-	case errors.Is(err, identity.ErrClientSessionForbidden):
-		return 403, "administrator_required", "Administrator access is required."
-	case errors.Is(err, library.ErrNotFound):
-		return 404, "not_found", "The library resource was not found."
-	case errors.Is(err, library.ErrForbidden):
-		return 403, "access_denied", "The resource or directory is not permitted."
-	case errors.Is(err, library.ErrDirectoryNotWritable):
-		return 422, "directory_not_writable", "The service does not have write access to this directory. Check its permissions and mount mode."
-	case errors.Is(err, library.ErrLibraryConflict):
-		return 409, "library_conflict", "The library changed. Reload its current revision before editing."
-	case errors.Is(err, library.ErrDirectoryLimit):
-		return 422, "directory_limit", "This directory exceeds the bounded directory browser limit. Enter a more specific approved directory."
-	case errors.Is(err, library.ErrInvalidInput):
-		return 400, "invalid_input", "Check the library name, media type, configured directories, and query parameters."
-	case errors.Is(err, library.ErrUnsupportedFilter):
-		return http.StatusNotImplemented, "unsupported_filter", "List membership cannot be evaluated for this result set."
-	case errors.Is(err, library.ErrLocalBackdropLocked):
-		return 409, "local_backdrop_locked", "An overlapping local backdrop execution lock prevents this scan."
-	case errors.Is(err, library.ErrBusy):
-		return 409, "scan_busy", "A scan or media deletion is active, or the scan queue is full."
-	case errors.Is(err, notificationjournal.ErrCapacity):
-		return 503, "notification_capacity", "The notification backlog is full. Retry after it drains."
-	case errors.Is(err, notificationjournal.ErrJournal):
-		return 503, "notification_unavailable", "The notification journal is unavailable. Retry the operation later."
-	case errors.Is(err, library.ErrUnavailable):
-		return 503, "library_unavailable", "The configured media directory or scanner is unavailable."
-	default:
-		return 500, "internal_error", "The library operation could not be completed."
+	if status, code, message, ok := matchDomainError(err, libraryErrorRules); ok {
+		return status, code, message
 	}
+	return http.StatusInternalServerError, "internal_error", "The library operation could not be completed."
 }
 
 func (s *Server) libraryError(w http.ResponseWriter, r *http.Request, err error) {

@@ -51,6 +51,12 @@ func applyAutomaticSorting(ctx context.Context, tx pgx.Tx, itemID string, automa
 	return result, nil
 }
 
+// RebuildGeneratedSortNames implements settings.SortNameRebuilder without
+// requiring internal/settings to import internal/library.
+func (s *Store) RebuildGeneratedSortNames(tx OwnedTx) error {
+	return RebuildGeneratedSortNames(tx)
+}
+
 // RebuildGeneratedSortNames changes derived catalog keys in the same owner
 // transaction as the settings CAS. One bounded invalidation replaces per-item
 // facts; durable delivery retains library scopes for current authorization.

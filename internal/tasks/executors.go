@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/moooyo/goby/internal/catalogowner"
 	"github.com/moooyo/goby/internal/library"
 )
 
@@ -61,7 +62,7 @@ type Work struct {
 	AnalysisInput             *library.AnalysisSelection
 	AnalysisScopeKey          string
 	AnalysisConfigFingerprint string
-	fence                     func(library.OwnedTx, Work) error
+	fence                     func(catalogowner.OwnedTx, Work) error
 	publicationContexts       []context.Context
 }
 
@@ -70,7 +71,7 @@ type Work struct {
 // process-local; marshaling or reconstructing Work never transfers authority.
 // It retains the worker's initial permission approval while checking live
 // cancellation and durable execution ownership on every call.
-func (work Work) Fence(tx library.OwnedTx) error {
+func (work Work) Fence(tx catalogowner.OwnedTx) error {
 	if work.fence == nil || tx == nil {
 		return ErrUnavailable
 	}
@@ -125,7 +126,7 @@ type ExecutorRegistration struct {
 	// or disabling manual execution. It is fixed for the server lifecycle.
 	AutomaticDisabled bool
 	Executor          Executor
-	AnalysisAdmission func(library.OwnedTx, AnalysisAdmissionRequest) (AnalysisAdmissionBinding, error)
+	AnalysisAdmission func(catalogowner.OwnedTx, AnalysisAdmissionRequest) (AnalysisAdmissionBinding, error)
 }
 
 // ExecutorRegistry is frozen during construction. Registration is explicit;

@@ -5,13 +5,14 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/moooyo/goby/internal/catalogowner"
 	"github.com/moooyo/goby/internal/library"
 	"github.com/moooyo/goby/internal/systemevents"
 )
 
 // Installation never opts a library into network access and never replaces an
 // administrator's schedule. Eligible children require actual missing artwork.
-func (s *Store) installOnlineImageSchedule(tx library.OwnedTx) error {
+func (s *Store) installOnlineImageSchedule(tx catalogowner.OwnedTx) error {
 	if _, present := s.executors.lookup(library.TaskOnlineImagesKey); !present {
 		return nil
 	}

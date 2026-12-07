@@ -122,17 +122,21 @@ func (s *Server) testAdminProviderConnection(w http.ResponseWriter, r *http.Requ
 	jsonResponse(w, http.StatusOK, result)
 }
 
+var providerConfigurationErrorRules = []domainErrorRule{
+	{[]error{providerconfig.ErrInvalid}, http.StatusBadRequest, "invalid_input", "Check the provider fields, paired username and password, and current revision."},
+	{[]error{providerconfig.ErrConflict}, http.StatusConflict, "revision_conflict", "Provider configuration changed. Reload and review before trying again."},
+}
+
 func (s *Server) providerConfigurationError(w http.ResponseWriter, r *http.Request, err error) {
-	switch {
-	case errors.Is(err, context.Canceled):
+	if errors.Is(err, context.Canceled) {
 		return
-	case errors.Is(err, providerconfig.ErrInvalid):
-		apiError(w, r, http.StatusBadRequest, "invalid_input", "Check the provider fields, paired username and password, and current revision.")
-	case errors.Is(err, providerconfig.ErrConflict):
-		apiError(w, r, http.StatusConflict, "revision_conflict", "Provider configuration changed. Reload and review before trying again.")
-	case errors.Is(err, identity.ErrUnauthorized), errors.Is(err, identity.ErrClientSessionForbidden):
-		s.identityError(w, r, err)
-	default:
-		apiError(w, r, http.StatusServiceUnavailable, "provider_configuration_unavailable", "Provider configuration could not be confirmed. Reload and review before trying again.")
 	}
+	if writeMappedError(w, r, err, providerConfigurationErrorRules) {
+		return
+	}
+	if errors.Is(err, identity.ErrUnauthorized) || errors.Is(err, identity.ErrClientSessionForbidden) {
+		s.identityError(w, r, err)
+		return
+	}
+	apiError(w, r, http.StatusServiceUnavailable, "provider_configuration_unavailable", "Provider configuration could not be confirmed. Reload and review before trying again.")
 }

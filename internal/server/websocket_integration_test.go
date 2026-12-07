@@ -285,7 +285,7 @@ func TestHTTPWebSocketLogoutDisconnectsOnlyItsSessionAndShutdownIsIdempotent(t *
 	websocketHTTPWaitCount(t, f, accounts.second.id, 0)
 	websocketHTTPWaitCount(t, f, accounts.other.id, 0)
 	select {
-	case <-f.app.sockets.done:
+	case <-f.app.shutdownDone:
 	default:
 		t.Error("server Close returned before hijacked socket workers stopped")
 	}

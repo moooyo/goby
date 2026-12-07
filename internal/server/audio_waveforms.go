@@ -21,16 +21,13 @@ func (s *Server) registerAudioWaveformRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /emby/Items/{Id}/AudioWaveforms/{StreamIndex}", s.requireEmby(s.embyAudioWaveformLevel))
 }
 
+var audioWaveformErrorRules = []domainErrorRule{
+	{[]error{library.ErrAudioWaveformConflict, library.ErrAudioWaveformStorageConflict}, http.StatusConflict, "audio_waveform_conflict", "The waveform state changed or its existing files need explicit review."},
+	{[]error{library.ErrAudioWaveformStale}, http.StatusNotFound, "audio_waveform_stale", "The preserved waveform belongs to an earlier source. Explicit regeneration is required."},
+}
+
 func (s *Server) audioWaveformError(w http.ResponseWriter, r *http.Request, err error) {
-	if errors.Is(err, library.ErrAudioWaveformConflict) || errors.Is(err, library.ErrAudioWaveformStorageConflict) {
-		apiError(w, r, http.StatusConflict, "audio_waveform_conflict", "The waveform state changed or its existing files need explicit review.")
-		return
-	}
-	if errors.Is(err, library.ErrAudioWaveformStale) {
-		apiError(w, r, http.StatusNotFound, "audio_waveform_stale", "The preserved waveform belongs to an earlier source. Explicit regeneration is required.")
-		return
-	}
-	s.libraryError(w, r, err)
+	s.writeLibraryError(w, r, err, audioWaveformErrorRules)
 }
 
 func parseAdminAnalysisItemFilter(w http.ResponseWriter, r *http.Request, message string) (libraryID, searchTerm, state string, start, limit int, ok bool) {

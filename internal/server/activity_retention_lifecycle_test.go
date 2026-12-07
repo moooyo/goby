@@ -14,7 +14,7 @@ func TestServerCloseCancelsRetentionWithinCallerBudgetAndDrainsLater(t *testing.
 	retentionDone := make(chan struct{})
 	var releaseOnce sync.Once
 	releaseRollback := func() { releaseOnce.Do(func() { close(rollbackGate) }) }
-	app := &Server{activityCancel: cancelRetention, activityDone: retentionDone, sockets: newSocketRuntime()}
+	app := &Server{activityCancel: cancelRetention, activityDone: retentionDone, sockets: newSocketRuntime(), shutdownDone: make(chan struct{})}
 
 	// Model a pruning worker already entering its independent rollback phase.
 	// The gate preserves that cleanup after the Close caller's budget expires.
@@ -25,10 +25,10 @@ func TestServerCloseCancelsRetentionWithinCallerBudgetAndDrainsLater(t *testing.
 	}()
 	// Shutdown may already be in progress when another caller invokes Close.
 	// Control that existing worker with channels without a database fixture.
-	app.sockets.once.Do(func() {
+	app.shutdownOnce.Do(func() {
 		go func() {
 			_ = app.waitActivityRetention(context.Background())
-			close(app.sockets.done)
+			close(app.shutdownDone)
 		}()
 	})
 	t.Cleanup(func() {
@@ -36,7 +36,7 @@ func TestServerCloseCancelsRetentionWithinCallerBudgetAndDrainsLater(t *testing.
 		releaseRollback()
 		app.sockets.cancel()
 		select {
-		case <-app.sockets.done:
+		case <-app.shutdownDone:
 		case <-time.After(2 * time.Second):
 			t.Error("retention shutdown fixture did not drain")
 		}
@@ -65,14 +65,14 @@ func TestServerCloseCancelsRetentionWithinCallerBudgetAndDrainsLater(t *testing.
 	default:
 	}
 	select {
-	case <-app.sockets.done:
+	case <-app.shutdownDone:
 		t.Fatal("server shutdown completed before retention cleanup")
 	default:
 	}
 
 	releaseRollback()
 	select {
-	case <-app.sockets.done:
+	case <-app.shutdownDone:
 	case <-time.After(2 * time.Second):
 		t.Fatal("background shutdown did not finish after retention cleanup")
 	}

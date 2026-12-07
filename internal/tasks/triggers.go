@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/moooyo/goby/internal/library"
+	"github.com/moooyo/goby/internal/catalogowner"
 	"github.com/moooyo/goby/internal/systemevents"
 )
 
@@ -44,7 +44,7 @@ func (s *Store) ReplaceTriggers(ctx context.Context, actor Actor, request Replac
 		return Definition{}, err
 	}
 	var result Definition
-	err = s.owner.WithOwnedTx(ctx, func(tx library.OwnedTx) error {
+	err = s.owner.WithOwnedTx(ctx, func(tx catalogowner.OwnedTx) error {
 		if err := checkActor(tx, actor, true); err != nil {
 			return err
 		}

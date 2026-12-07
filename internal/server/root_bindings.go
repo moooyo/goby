@@ -3,7 +3,6 @@ package server
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"io"
 	"mime"
 	"net/http"
@@ -384,10 +383,10 @@ func (s *Server) relocateLibraryRoot(w http.ResponseWriter, r *http.Request) {
 	jsonResponse(w, http.StatusOK, response)
 }
 
+var rootBindingErrorRules = []domainErrorRule{
+	{[]error{library.ErrRootBindingConflict}, http.StatusConflict, "root_binding_conflict", "The storage binding or observed storage changed. Reload it before trying again."},
+}
+
 func (s *Server) rootBindingError(w http.ResponseWriter, r *http.Request, err error) {
-	if errors.Is(err, library.ErrRootBindingConflict) {
-		apiError(w, r, http.StatusConflict, "root_binding_conflict", "The storage binding or observed storage changed. Reload it before trying again.")
-		return
-	}
-	s.libraryError(w, r, err)
+	s.writeLibraryError(w, r, err, rootBindingErrorRules)
 }

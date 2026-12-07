@@ -21,16 +21,13 @@ func (s *Server) registerSubtitleTimelineRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /emby/Items/{Id}/SubtitleTimelines/{StreamIndex}", s.requireEmby(s.embySubtitleTimelineTrack))
 }
 
+var subtitleTimelineErrorRules = []domainErrorRule{
+	{[]error{library.ErrSubtitleTimelineConflict, library.ErrSubtitleTimelineStorageConflict}, http.StatusConflict, "subtitle_timeline_conflict", "The subtitle timeline state changed or its existing files need explicit review."},
+	{[]error{library.ErrSubtitleTimelineStale}, http.StatusNotFound, "subtitle_timeline_stale", "The preserved subtitle timeline belongs to an earlier source. Explicit regeneration is required."},
+}
+
 func (s *Server) subtitleTimelineError(w http.ResponseWriter, r *http.Request, err error) {
-	if errors.Is(err, library.ErrSubtitleTimelineConflict) || errors.Is(err, library.ErrSubtitleTimelineStorageConflict) {
-		apiError(w, r, http.StatusConflict, "subtitle_timeline_conflict", "The subtitle timeline state changed or its existing files need explicit review.")
-		return
-	}
-	if errors.Is(err, library.ErrSubtitleTimelineStale) {
-		apiError(w, r, http.StatusNotFound, "subtitle_timeline_stale", "The preserved subtitle timeline belongs to an earlier source. Explicit regeneration is required.")
-		return
-	}
-	s.libraryError(w, r, err)
+	s.writeLibraryError(w, r, err, subtitleTimelineErrorRules)
 }
 
 func (s *Server) adminSubtitleTimelineItems(w http.ResponseWriter, r *http.Request) {

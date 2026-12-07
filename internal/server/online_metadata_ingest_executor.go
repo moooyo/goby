@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/moooyo/goby/internal/catalogowner"
 	"github.com/moooyo/goby/internal/library"
 	"github.com/moooyo/goby/internal/providers"
 	"github.com/moooyo/goby/internal/tasks"
@@ -13,7 +14,7 @@ type onlineMetadataIngestExecutor struct{ server *Server }
 
 func (e onlineMetadataIngestExecutor) Available() bool {
 	s := e.server
-	if s == nil || !s.cfg.FastLibraryIngest || !s.cfg.FastLibraryOnlineMetadata || s.library == nil || s.settings == nil {
+	if s == nil || !s.cfg.FastLibraryIngest || !s.cfg.FastLibraryOnlineMetadata || s.library == nil || s.settings == nil || s.providerConfiguration == nil {
 		return false
 	}
 	for _, status := range s.onlineProviderConfig().Status() {
@@ -30,32 +31,30 @@ func (e onlineMetadataIngestExecutor) Execute(ctx context.Context, work tasks.Wo
 	}
 	s := e.server
 	work = work.WithContext(ctx)
-	var revision string
-	if err := s.db.QueryRow(ctx, `SELECT revision::text FROM provider_configuration WHERE id=1`).Scan(&revision); err != nil {
+	revision, err := s.providerConfiguration.Revision(ctx)
+	if err != nil {
 		return err
 	}
 	config := s.onlineProviderConfig()
 	client := onlineMetadataIngestClient{server: s, config: config, client: providers.New(config)}
-	fence := func(tx library.OwnedTx) error {
+	fence := func(tx catalogowner.OwnedTx) error {
 		if err := work.Fence(tx); err != nil {
 			return err
 		}
-		var enabled bool
-		var language, country, current string
-		if err := tx.QueryRow(`SELECT COALESCE(management#>'{Metadata,EnableInternetProviders}'='true'::jsonb,false),
-			COALESCE(management#>>'{Metadata,PreferredMetadataLanguage}',''),COALESCE(management#>>'{Metadata,MetadataCountryCode}','')
-			FROM managed_settings WHERE id=1 FOR SHARE`).Scan(&enabled, &language, &country); err != nil {
+		metaState, err := s.settings.LockOnlineMetadataState(tx)
+		if err != nil {
 			return err
 		}
-		if err := tx.QueryRow(`SELECT revision::text FROM provider_configuration WHERE id=1 FOR SHARE`).Scan(&current); err != nil {
+		current, err := s.providerConfiguration.LockRevision(tx)
+		if err != nil {
 			return err
 		}
-		if !enabled || language != config.Language || country != config.Country || current != revision || s.onlineProviderConfig() != config {
+		if !metaState.Enabled || metaState.Language != config.Language || metaState.Country != config.Country || current != revision || s.onlineProviderConfig() != config {
 			return tasks.ErrUnavailable
 		}
 		return ctx.Err()
 	}
-	err := s.library.EnrichIngestedOnlineMetadata(ctx, client, work.ChildID, work.LibraryID, fence, func(p library.ProviderProgress) error {
+	err = s.library.EnrichIngestedOnlineMetadata(ctx, client, work.ChildID, work.LibraryID, fence, func(p library.ProviderProgress) error {
 		return report(tasks.Progress{Processed: p.Processed, Updated: p.Updated})
 	})
 	if errors.Is(err, providers.ErrNotConfigured) || errors.Is(err, providers.ErrDisabled) || errors.Is(err, providers.ErrUnavailable) {

@@ -19,18 +19,15 @@ import (
 const maxSocketInputBytes = 64 * 1024
 
 // socketRuntime owns hijacked connections independently of the startup and HTTP
-// request contexts. net/http.Shutdown does not wait for WebSockets, so Close
-// explicitly cancels their work before the catalog and database are released.
+// request contexts. net/http.Shutdown does not wait for WebSockets, so Server.Close
+// explicitly cancels and joins their work before the catalog and database are released.
 type socketRuntime struct {
-	ctx         context.Context
-	cancel      context.CancelFunc
-	mu          sync.Mutex
-	closed      bool
-	ready       map[string]int
-	wg          sync.WaitGroup
-	once        sync.Once
-	done        chan struct{}
-	shutdownErr error
+	ctx    context.Context
+	cancel context.CancelFunc
+	mu     sync.Mutex
+	closed bool
+	ready  map[string]int
+	wg     sync.WaitGroup
 
 	revalidateEvery time.Duration
 	pingEvery       time.Duration
@@ -38,97 +35,25 @@ type socketRuntime struct {
 
 func newSocketRuntime() *socketRuntime {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &socketRuntime{ctx: ctx, cancel: cancel, ready: map[string]int{}, done: make(chan struct{}),
+	return &socketRuntime{ctx: ctx, cancel: cancel, ready: map[string]int{},
 		revalidateEvery: 5 * time.Second, pingEvery: 30 * time.Second}
 }
 
-func (s *Server) closeSockets(ctx context.Context) error {
-	s.originals.stop()
+func (s *Server) stopSockets() {
 	if s.sockets == nil {
-		if s.eventHub != nil {
-			_ = s.eventHub.Close()
-		}
-		if s.notifier != nil {
-			s.notifier.Close()
-		}
-		if s.hls != nil {
-			if err := s.hls.Close(ctx); err != nil {
-				return err
-			}
-		}
-		if err := s.closeDynamicSources(ctx); err != nil {
-			return err
-		}
-		if err := s.mediaDiagnostics.Close(ctx); err != nil {
-			return err
-		}
-		if s.mediaOperations != nil {
-			if err := s.mediaOperations.Close(ctx); err != nil {
-				return err
-			}
-		}
-		s.taskManager.BeginClose()
-		if err := s.taskManager.Close(ctx); err != nil {
-			return err
-		}
-		if err := s.mediaAnalysis.Close(ctx); err != nil {
-			return err
-		}
-		if err := s.waitActivityRetention(ctx); err != nil {
-			return err
-		}
-		if err := s.notificationRuntime.Close(ctx); err != nil {
-			return err
-		}
-		if err := s.subtitlePreextractor.close(ctx); err != nil {
-			return err
-		}
-		if err := s.subtitleExtractions.close(ctx); err != nil {
-			return err
-		}
-		return s.library.Close(ctx)
+		return
 	}
-	runtime := s.sockets
-	runtime.once.Do(func() {
-		s.taskManager.BeginClose()
-		runtime.mu.Lock()
-		runtime.closed = true
-		runtime.cancel()
-		runtime.mu.Unlock()
-		_ = s.eventHub.Close()
-		go func() {
-			// Start conversion cancellation immediately. Its manager may wait for
-			// the diagnostic reservation, but an unrelated stuck diagnostic must
-			// not postpone cancellation of active playback jobs.
-			hlsDone := make(chan error, 1)
-			go func() { hlsDone <- s.hls.Close(context.Background()) }()
-			dynamicDone := make(chan error, 1)
-			go func() { dynamicDone <- s.closeDynamicSources(context.Background()) }()
-			s.notifier.Close()
-			runtime.wg.Wait()
-			s.originals.wait()
-			// Cleanup continues even if an individual Close caller times out.
-			_ = s.waitActivityRetention(context.Background())
-			diagnosticErr := s.mediaDiagnostics.Close(context.Background())
-			var operationErr error
-			if s.mediaOperations != nil {
-				operationErr = s.mediaOperations.Close(context.Background())
-			}
-			notificationErr := s.notificationRuntime.Close(context.Background())
-			taskErr := s.taskManager.Close(context.Background())
-			analysisErr := s.mediaAnalysis.Close(context.Background())
-			preextractErr := s.subtitlePreextractor.close(context.Background())
-			subtitleErr := s.subtitleExtractions.close(context.Background())
-			runtime.shutdownErr = errors.Join(diagnosticErr, operationErr, notificationErr, <-hlsDone, <-dynamicDone, taskErr, analysisErr, preextractErr, subtitleErr, s.library.Close(context.Background()))
-			close(runtime.done)
-		}()
-	})
-	select {
-	case <-runtime.done:
-		return runtime.shutdownErr
-	case <-ctx.Done():
-		return ctx.Err()
+	s.sockets.mu.Lock()
+	s.sockets.closed = true
+	s.sockets.cancel()
+	s.sockets.mu.Unlock()
+}
+
+func (s *Server) waitSockets() {
+	if s.sockets == nil {
+		return
 	}
+	s.sockets.wg.Wait()
 }
 
 func isSocketRequest(r *http.Request) bool {

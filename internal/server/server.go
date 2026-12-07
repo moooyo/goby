@@ -93,6 +93,9 @@ type Server struct {
 	activityCancel                context.CancelFunc
 	activityDone                  chan struct{}
 	hostStatus                    systemStatusReader
+	shutdownOnce                  sync.Once
+	shutdownDone                  chan struct{}
+	shutdownErr                   error
 }
 
 // Option attaches dependencies whose lifetime is owned by the process entry
@@ -118,7 +121,7 @@ func New(ctx context.Context, cfg config.Config, db *pgxpool.Pool, users *identi
 	if cfg.Transcoding.CacheDirectory != "" {
 		imageDisk = newImageDiskCache(filepath.Join(filepath.Dir(cfg.Transcoding.CacheDirectory), "images"))
 	}
-	app := &Server{cfg: cfg, db: db, identity: users, log: logger, version: version, serverID: id, limiter: newLoginLimiter(), images: newImageCacheWithDisk(imageDisk), streamSlots: make(chan struct{}, defaultStreamSlotLimit), subtitleSlots: make(chan struct{}, 4), sockets: newSocketRuntime()}
+	app := &Server{cfg: cfg, db: db, identity: users, log: logger, version: version, serverID: id, limiter: newLoginLimiter(), images: newImageCacheWithDisk(imageDisk), streamSlots: make(chan struct{}, defaultStreamSlotLimit), subtitleSlots: make(chan struct{}, 4), sockets: newSocketRuntime(), shutdownDone: make(chan struct{})}
 	app.updates, err = updates.New(updates.Options{CurrentVersion: version, FeedURL: cfg.Updates.FeedURL})
 	if err != nil {
 		return nil, fmt.Errorf("configure update source: %w", err)
@@ -419,7 +422,63 @@ func (s *Server) Close(ctx context.Context) error {
 	s.mediaDiagnostics.BeginClose()
 	s.catalogNotifier.Close()
 	s.cancelActivityRetention()
-	err := s.closeSockets(ctx)
+	s.originals.stop()
+
+	s.shutdownOnce.Do(func() {
+		if s.shutdownDone == nil {
+			s.shutdownDone = make(chan struct{})
+		}
+		done := s.shutdownDone
+		s.taskManager.BeginClose()
+		s.stopSockets()
+		if s.eventHub != nil {
+			_ = s.eventHub.Close()
+		}
+		go func() {
+			defer close(done)
+			// Start conversion cancellation immediately. Its manager may wait for
+			// the diagnostic reservation, but an unrelated stuck diagnostic must
+			// not postpone cancellation of active playback jobs.
+			hlsDone := make(chan error, 1)
+			if s.hls != nil {
+				go func() { hlsDone <- s.hls.Close(context.Background()) }()
+			} else {
+				hlsDone <- nil
+			}
+			dynamicDone := make(chan error, 1)
+			go func() { dynamicDone <- s.closeDynamicSources(context.Background()) }()
+			if s.notifier != nil {
+				s.notifier.Close()
+			}
+			s.waitSockets()
+			s.originals.wait()
+			// Cleanup continues even if an individual Close caller times out.
+			_ = s.waitActivityRetention(context.Background())
+			diagnosticErr := s.mediaDiagnostics.Close(context.Background())
+			var operationErr error
+			if s.mediaOperations != nil {
+				operationErr = s.mediaOperations.Close(context.Background())
+			}
+			notificationErr := s.notificationRuntime.Close(context.Background())
+			taskErr := s.taskManager.Close(context.Background())
+			analysisErr := s.mediaAnalysis.Close(context.Background())
+			preextractErr := s.subtitlePreextractor.close(context.Background())
+			subtitleErr := s.subtitleExtractions.close(context.Background())
+			var libraryErr error
+			if s.library != nil {
+				libraryErr = s.library.Close(context.Background())
+			}
+			s.shutdownErr = errors.Join(diagnosticErr, operationErr, notificationErr, <-hlsDone, <-dynamicDone, taskErr, analysisErr, preextractErr, subtitleErr, libraryErr)
+		}()
+	})
+
+	var err error
+	select {
+	case <-s.shutdownDone:
+		err = s.shutdownErr
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
 	if s.correlatedHLSOwnershipEnabled && !s.playbackStopIntents.close() {
 		return errors.Join(err, library.ErrUnavailable)
 	}

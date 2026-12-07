@@ -148,13 +148,13 @@ func (runtime *mediaAnalysisPhase1Runtime) resourceFacts() mediaAnalysisPhase1Ru
 	}
 	s := runtime.f.app
 	facts.ServerPresent = true
+	// Server.shutdownDone closes only after the normal Server.Close graph
+	// joins sockets, original readers, media workers, tasks and the catalog.
+	facts.CloseJoined = mediaAnalysisPhase1Done(s.shutdownDone)
+	if facts.CloseJoined {
+		facts.CloseSucceeded = s.shutdownErr == nil
+	}
 	if s.sockets != nil {
-		// socketRuntime.done closes only after the normal Server.Close graph
-		// joins sockets, original readers, media workers, tasks and the catalog.
-		facts.CloseJoined = mediaAnalysisPhase1Done(s.sockets.done)
-		if facts.CloseJoined {
-			facts.CloseSucceeded = s.sockets.shutdownErr == nil
-		}
 		s.sockets.mu.Lock()
 		ready := 0
 		for _, count := range s.sockets.ready {

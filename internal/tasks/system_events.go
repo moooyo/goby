@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/moooyo/goby/internal/library"
+	"github.com/moooyo/goby/internal/catalogowner"
 	"github.com/moooyo/goby/internal/systemevents"
 )
 
@@ -19,7 +19,7 @@ type systemEventScope struct {
 	upToSequence  int64
 }
 
-func resolveSystemEventScope(tx library.OwnedTx, eventName string, afterSequence, sequence int64) (systemEventScope, error) {
+func resolveSystemEventScope(tx catalogowner.OwnedTx, eventName string, afterSequence, sequence int64) (systemEventScope, error) {
 	var globalSequence, scopedSequence int64
 	err := tx.QueryRow(`SELECT global_sequence, scoped_sequence
 		FROM task_event_scope_cursors WHERE event_name=$1`, eventName).Scan(&globalSequence, &scopedSequence)
@@ -42,7 +42,7 @@ func resolveSystemEventScope(tx library.OwnedTx, eventName string, afterSequence
 	}, nil
 }
 
-func loadScopedLibraryIDs(tx library.OwnedTx, scope *systemEventScope) ([]string, error) {
+func loadScopedLibraryIDs(tx catalogowner.OwnedTx, scope *systemEventScope) ([]string, error) {
 	if scope == nil || !scope.scoped {
 		return nil, nil
 	}
@@ -71,7 +71,7 @@ func (s *Store) InitializeSystemEvents(ctx context.Context, startupAt time.Time)
 	if !supportedScheduleInstant(startupAt) || startupAt.IsZero() {
 		return ErrInvalidInput
 	}
-	return s.owner.WithOwnedTx(ctx, func(tx library.OwnedTx) error {
+	return s.owner.WithOwnedTx(ctx, func(tx catalogowner.OwnedTx) error {
 		return systemevents.RecordStartup(tx.Exec, startupAt.UTC().Format(time.RFC3339Nano))
 	})
 }
@@ -108,7 +108,7 @@ func (s *Store) dispatchSystemEvent(ctx context.Context, excluded ...string) (bo
 		return false, nil
 	}
 	processed := false
-	err := s.owner.WithOwnedTx(ctx, func(tx library.OwnedTx) error {
+	err := s.owner.WithOwnedTx(ctx, func(tx catalogowner.OwnedTx) error {
 		definitions := make(map[string]Definition)
 		ids := make([]string, 0)
 		for _, key := range s.scheduledExecutorKeys() {

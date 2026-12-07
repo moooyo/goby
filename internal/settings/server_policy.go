@@ -13,8 +13,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/moooyo/goby/internal/activity"
+	"github.com/moooyo/goby/internal/catalogowner"
 	"github.com/moooyo/goby/internal/identity"
-	"github.com/moooyo/goby/internal/library"
 	"github.com/moooyo/goby/internal/systemevents"
 )
 
@@ -141,7 +141,7 @@ type serverPolicyObserver struct {
 // ServerPolicyStore publishes only committed policy. The observer lock fences
 // request admission against publication so a request cannot miss revocation.
 type ServerPolicyStore struct {
-	owner        library.OwnedTransactions
+	owner        catalogowner.OwnedTransactions
 	writeMu      sync.Mutex
 	current      atomic.Pointer[ServerPolicySnapshot]
 	observerMu   sync.Mutex
@@ -149,13 +149,13 @@ type ServerPolicyStore struct {
 	nextObserver uint64
 }
 
-func NewServerPolicy(ctx context.Context, owner library.OwnedTransactions) (*ServerPolicyStore, error) {
+func NewServerPolicy(ctx context.Context, owner catalogowner.OwnedTransactions) (*ServerPolicyStore, error) {
 	if owner == nil {
 		return nil, ErrInvalidInput
 	}
 	store := &ServerPolicyStore{owner: owner, observers: make(map[uint64]serverPolicyObserver)}
 	var initial ServerPolicySnapshot
-	err := owner.WithOwnedTx(ctx, func(tx library.OwnedTx) error {
+	err := owner.WithOwnedTx(ctx, func(tx catalogowner.OwnedTx) error {
 		var err error
 		initial, err = readServerPolicy(tx.QueryRow("SELECT " + serverPolicyColumns + " FROM server_policy_settings WHERE id=1"))
 		return err
@@ -175,7 +175,7 @@ func (store *ServerPolicyStore) Get(ctx context.Context, actor Actor) (ServerPol
 	store.writeMu.Lock()
 	defer store.writeMu.Unlock()
 	var result ServerPolicySnapshot
-	err := store.owner.WithOwnedTx(ctx, func(tx library.OwnedTx) error {
+	err := store.owner.WithOwnedTx(ctx, func(tx catalogowner.OwnedTx) error {
 		if err := checkActor(tx, actor, true); err != nil {
 			return err
 		}
@@ -204,7 +204,7 @@ func (store *ServerPolicyStore) Update(ctx context.Context, actor Actor, request
 	store.writeMu.Lock()
 	defer store.writeMu.Unlock()
 	var committed ServerPolicySnapshot
-	err = store.owner.WithOwnedTx(ctx, func(tx library.OwnedTx) error {
+	err = store.owner.WithOwnedTx(ctx, func(tx catalogowner.OwnedTx) error {
 		if err := checkActor(tx, actor, true); err != nil {
 			return err
 		}
@@ -259,7 +259,7 @@ func equalServerPolicy(first, second ServerPolicyValues) bool {
 		slices.Equal(first.LocalNetworkSubnets, second.LocalNetworkSubnets)
 }
 
-func recordServerPolicyActivity(tx library.OwnedTx, actor Actor, revision int64) error {
+func recordServerPolicyActivity(tx catalogowner.OwnedTx, actor Actor, revision int64) error {
 	source := activity.SourceNative
 	if actor.Audience == identity.AdministratorEmby {
 		source = activity.SourceEmby
@@ -325,7 +325,7 @@ func (store *ServerPolicyStore) publish(snapshot ServerPolicySnapshot) {
 
 const serverPolicyColumns = "revision, enable_remote_access, local_network_subnets, ui_culture, updated_at"
 
-func readServerPolicy(row library.OwnedRow) (ServerPolicySnapshot, error) {
+func readServerPolicy(row catalogowner.OwnedRow) (ServerPolicySnapshot, error) {
 	var revision int64
 	var values ServerPolicyValues
 	var updated time.Time

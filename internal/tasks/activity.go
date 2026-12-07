@@ -4,8 +4,8 @@ import (
 	"strconv"
 
 	"github.com/moooyo/goby/internal/activity"
+	"github.com/moooyo/goby/internal/catalogowner"
 	"github.com/moooyo/goby/internal/identity"
-	"github.com/moooyo/goby/internal/library"
 )
 
 // A nil actor is used only by explicit scheduler and lifecycle operations.
@@ -26,7 +26,7 @@ func taskActivityActor(actor *Actor) (activity.Actor, activity.Source) {
 		ID: actor.Principal.User.ID, CredentialID: actor.Principal.SessionID}, source
 }
 
-func recordTaskActivity(tx library.OwnedTx, actor *Actor, action activity.Action, runID string,
+func recordTaskActivity(tx catalogowner.OwnedTx, actor *Actor, action activity.Action, runID string,
 	revision, count int64, state activity.State) error {
 	principal, source := taskActivityActor(actor)
 	event := activity.Event{Action: action, Source: source,
@@ -41,7 +41,7 @@ func recordTaskActivity(tx library.OwnedTx, actor *Actor, action activity.Action
 	return activity.RecordOwned(tx, event)
 }
 
-func recordTaskScheduleActivity(tx library.OwnedTx, actor Actor, definition Definition, changed []activity.Field) error {
+func recordTaskScheduleActivity(tx catalogowner.OwnedTx, actor Actor, definition Definition, changed []activity.Field) error {
 	principal, source := taskActivityActor(&actor)
 	return activity.RecordOwned(tx, activity.Event{Action: activity.ActionTaskScheduleUpdated,
 		Source: source, Actor: principal, Resource: activity.Resource{Kind: activity.ResourceTask, ID: definition.ID},
@@ -60,7 +60,7 @@ func changedTaskScheduleFields(definition Definition, timezone string) []activit
 
 // The caller already holds the parent, child, and scan locks. Return only the
 // first flag transitions, in stable order, for the later cancellation audit.
-func cancelTaskScans(tx library.OwnedTx, runID string) ([]string, error) {
+func cancelTaskScans(tx catalogowner.OwnedTx, runID string) ([]string, error) {
 	rows, err := tx.Query(`WITH cancelled AS (
 		UPDATE scan_jobs j SET cancel_requested = true
 		FROM task_run_children c WHERE c.run_id = $1 AND c.scan_job_id = j.id
@@ -73,7 +73,7 @@ func cancelTaskScans(tx library.OwnedTx, runID string) ([]string, error) {
 	return collectIDs(rows)
 }
 
-func recordTaskScanCancellations(tx library.OwnedTx, scanIDs []string) error {
+func recordTaskScanCancellations(tx catalogowner.OwnedTx, scanIDs []string) error {
 	for _, id := range scanIDs {
 		if err := activity.RecordOwned(tx, activity.Event{Action: activity.ActionScanCancelRequested,
 			Source: activity.SourceSystem, Actor: activity.Actor{Kind: activity.ActorSystem},

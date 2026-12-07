@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 
+	"github.com/moooyo/goby/internal/catalogowner"
 	"github.com/moooyo/goby/internal/library"
 )
 
@@ -30,8 +31,8 @@ type AnalysisAdmissionRequest struct {
 // source chunks. Every callback uses this same transaction and must be bounded.
 type AnalysisAdmissionBinding struct {
 	ConfigurationFingerprint string
-	Bind                     func(library.OwnedTx, string) error
-	SnapshotChildren         func(library.OwnedTx, string) (int64, error)
+	Bind                     func(catalogowner.OwnedTx, string) error
+	SnapshotChildren         func(catalogowner.OwnedTx, string) (int64, error)
 	emptyTargets             bool
 }
 
@@ -117,7 +118,7 @@ type analysisLibrary struct{ ID, Name string }
 
 // Validate physical membership before preparing a profile or coalescing a new
 // request. These queries do not open storage or invent a cohort/source result.
-func analysisLibraries(tx library.OwnedTx, input *library.AnalysisSelection) ([]analysisLibrary, error) {
+func analysisLibraries(tx catalogowner.OwnedTx, input *library.AnalysisSelection) ([]analysisLibrary, error) {
 	if input == nil {
 		return nil, ErrInvalidInput
 	}
@@ -194,7 +195,7 @@ func analysisLibraries(tx library.OwnedTx, input *library.AnalysisSelection) ([]
 	return result, nil
 }
 
-func (s *Store) prepareAnalysisAdmission(tx library.OwnedTx, key, source string, input *library.AnalysisSelection, actor *Actor, scope *systemEventScope) (AnalysisAdmissionBinding, []analysisLibrary, int64, error) {
+func (s *Store) prepareAnalysisAdmission(tx catalogowner.OwnedTx, key, source string, input *library.AnalysisSelection, actor *Actor, scope *systemEventScope) (AnalysisAdmissionBinding, []analysisLibrary, int64, error) {
 	if !isAnalysisTask(key) {
 		return AnalysisAdmissionBinding{}, nil, 0, nil
 	}
@@ -233,7 +234,7 @@ func (s *Store) prepareAnalysisAdmission(tx library.OwnedTx, key, source string,
 	return binding, libraries, consumedSequence, nil
 }
 
-func automaticAnalysisLibraries(tx library.OwnedTx, key string, input *library.AnalysisSelection, scope *systemEventScope) ([]analysisLibrary, int64, error) {
+func automaticAnalysisLibraries(tx catalogowner.OwnedTx, key string, input *library.AnalysisSelection, scope *systemEventScope) ([]analysisLibrary, int64, error) {
 	if input == nil || len(input.ItemIDs) != 0 || len(input.LibraryIDs) != 0 || input.Force {
 		return nil, 0, ErrInvalidInput
 	}
@@ -242,7 +243,7 @@ func automaticAnalysisLibraries(tx library.OwnedTx, key string, input *library.A
 		return nil, 0, ErrInvalidInput
 	}
 	var (
-		rows library.OwnedRows
+		rows catalogowner.OwnedRows
 		err  error
 	)
 	if scope != nil && scope.scoped {
@@ -301,7 +302,7 @@ func automaticAnalysisLibraries(tx library.OwnedTx, key string, input *library.A
 	return libraries, consumedSequence, nil
 }
 
-func (s *Store) bindAnalysisChildren(tx library.OwnedTx, runID, key string, input *library.AnalysisSelection, binding AnalysisAdmissionBinding, libraries []analysisLibrary, scope *systemEventScope) (int64, error) {
+func (s *Store) bindAnalysisChildren(tx catalogowner.OwnedTx, runID, key string, input *library.AnalysisSelection, binding AnalysisAdmissionBinding, libraries []analysisLibrary, scope *systemEventScope) (int64, error) {
 	if !isAnalysisTask(key) {
 		return s.snapshotChildren(tx, runID, key, scope)
 	}

@@ -4,8 +4,8 @@ import (
 	"context"
 	"encoding/json"
 
+	"github.com/moooyo/goby/internal/catalogowner"
 	"github.com/moooyo/goby/internal/identity"
-	"github.com/moooyo/goby/internal/library"
 )
 
 // Execution identity contains identifiers and the originally authenticated peer,
@@ -83,7 +83,7 @@ func (s *Store) executionWork(ctx context.Context, run Run, child Child, token s
 	work := Work{RunID: run.ID, ChildID: child.ID, LibraryID: child.LibraryID, TaskKey: run.TaskKey,
 		AnalysisInput: cloneAnalysisSelection(run.AnalysisInput), AnalysisScopeKey: child.AnalysisScopeKey,
 		AnalysisConfigFingerprint: run.AnalysisConfigFingerprint, publicationContexts: []context.Context{ctx}}
-	work.fence = func(tx library.OwnedTx, presented Work) error {
+	work.fence = func(tx catalogowner.OwnedTx, presented Work) error {
 		if ctx.Err() != nil {
 			return context.Canceled
 		}
@@ -122,7 +122,7 @@ func (s *Store) executionWork(ctx context.Context, run Run, child Child, token s
 		}
 		return ctx.Err()
 	}
-	err := s.owner.WithOwnedTx(ctx, func(tx library.OwnedTx) error {
+	err := s.owner.WithOwnedTx(ctx, func(tx catalogowner.OwnedTx) error {
 		actor, err := executionActor(sealed)
 		if err != nil {
 			return err

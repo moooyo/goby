@@ -7,9 +7,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/config"
-	"github.com/moooyo/goby/internal/database"
 	"github.com/moooyo/goby/internal/identity"
-	"github.com/moooyo/goby/internal/library"
 )
 
 func nativeUser(user identity.User) map[string]any {
@@ -116,12 +114,12 @@ func (s *Server) transcodingStatus() transcodingStatus {
 
 func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 	snapshot := s.requestSettings(r)
-	var userCount, sessionCount, libraryCount, itemCount int
-	err := s.db.QueryRow(r.Context(), `SELECT (SELECT count(*) FROM users),
-		(SELECT count(*) FROM sessions JOIN users ON sessions.user_id=users.id
-		WHERE revoked_at IS NULL AND expires_at>now() AND NOT users.is_disabled
-		AND (sessions.kind='emby' OR users.is_administrator)),
-		(SELECT count(*) FROM libraries WHERE id <> $1), (SELECT count(*) FROM items i WHERE NOT i.is_folder AND `+database.CatalogOrdinaryItemSQL("i")+`)`, library.CollectionsLibraryID).Scan(&userCount, &sessionCount, &libraryCount, &itemCount)
+	identityCounts, err := s.identity.OverviewCounts(r.Context())
+	if err != nil {
+		s.identityError(w, r, err)
+		return
+	}
+	libraryCounts, err := s.library.OverviewCounts(r.Context())
 	if err != nil {
 		s.identityError(w, r, err)
 		return
@@ -130,7 +128,7 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 	jsonResponse(w, 200, map[string]any{
 		"Server":   map[string]string{"Id": s.serverID, "Name": snapshot.Effective.ServerName, "Version": s.version},
 		"Database": map[string]string{"Status": "connected", "Engine": "PostgreSQL"},
-		"Counts":   map[string]int{"Users": userCount, "Libraries": libraryCount, "Items": itemCount, "ActiveSessions": sessionCount},
+		"Counts":   map[string]int{"Users": identityCounts.Users, "Libraries": libraryCounts.Libraries, "Items": libraryCounts.Items, "ActiveSessions": identityCounts.ActiveSessions},
 		"Runtime":  map[string]string{"GoVersion": runtime.Version()}, "Features": featuresForTranscoding(transcoding),
 		"Transcoding": transcoding,
 	})

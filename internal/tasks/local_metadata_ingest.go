@@ -4,11 +4,12 @@ import (
 	"errors"
 	"time"
 
+	"github.com/moooyo/goby/internal/catalogowner"
 	"github.com/moooyo/goby/internal/library"
 	"github.com/moooyo/goby/internal/systemevents"
 )
 
-func (s *Store) installScanIngestSchedules(tx library.OwnedTx) error {
+func (s *Store) installScanIngestSchedules(tx catalogowner.OwnedTx) error {
 	for _, policy := range []struct {
 		key                  string
 		event                systemevents.Event
@@ -28,7 +29,7 @@ func (s *Store) installScanIngestSchedules(tx library.OwnedTx) error {
 	return nil
 }
 
-func (s *Store) installScanIngestSchedule(tx library.OwnedTx, key string, event systemevents.Event, interval, maxRuntime time.Duration) error {
+func (s *Store) installScanIngestSchedule(tx catalogowner.OwnedTx, key string, event systemevents.Event, interval, maxRuntime time.Duration) error {
 	if entry, present := s.executors.lookup(key); !present || entry.AutomaticDisabled {
 		return nil
 	}

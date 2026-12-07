@@ -7,8 +7,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/moooyo/goby/internal/backupstore"
+	"github.com/moooyo/goby/internal/catalogowner"
 	"github.com/moooyo/goby/internal/identity"
-	"github.com/moooyo/goby/internal/library"
 	"github.com/moooyo/goby/internal/tasks"
 )
 
@@ -119,19 +119,19 @@ func (m *Manager) TaskBackupResults(ctx context.Context, actor identity.Principa
 	return results, nil
 }
 
-type taskBackupAuthorizationTx struct{ tx library.OwnedTx }
+type taskBackupAuthorizationTx struct{ tx catalogowner.OwnedTx }
 
 func (adapter taskBackupAuthorizationTx) QueryRow(_ context.Context, statement string, args ...any) pgx.Row {
 	return adapter.tx.QueryRow(statement, args...)
 }
 
-func readTaskBackupAssociations(ctx context.Context, owner library.OwnedTransactions, actor identity.Principal, runIDs []string) (map[string]taskBackupAssociation, error) {
+func readTaskBackupAssociations(ctx context.Context, owner catalogowner.OwnedTransactions, actor identity.Principal, runIDs []string) (map[string]taskBackupAssociation, error) {
 	requested := make(map[string]bool, len(runIDs))
 	for _, id := range runIDs {
 		requested[id] = true
 	}
 	result := make(map[string]taskBackupAssociation, len(runIDs))
-	err := owner.WithOwnedTx(ctx, func(tx library.OwnedTx) error {
+	err := owner.WithOwnedTx(ctx, func(tx catalogowner.OwnedTx) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}

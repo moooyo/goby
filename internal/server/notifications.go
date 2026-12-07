@@ -70,21 +70,22 @@ func notificationBody(w http.ResponseWriter, r *http.Request, allowed, required 
 	}
 	return true
 }
+var notificationErrorRules = []domainErrorRule{
+	{[]error{notifications.ErrInvalid}, http.StatusBadRequest, "notification_invalid", "Check the notification transport, fields, and limits."},
+	{[]error{notifications.ErrConflict}, http.StatusConflict, "notification_conflict", "Reload notification settings before changing them."},
+	{[]error{notifications.ErrLimit}, http.StatusTooManyRequests, "notification_capacity", "Notification capacity is currently full."},
+	{[]error{identity.ErrClientSessionForbidden}, http.StatusForbidden, "notification_registration_unsupported", "Personal notifications require an ordinary Emby login session."},
+}
+
 func (s *Server) notificationError(w http.ResponseWriter, r *http.Request, err error) {
-	switch {
-	case errors.Is(err, notifications.ErrInvalid):
-		apiError(w, r, 400, "notification_invalid", "Check the notification transport, fields, and limits.")
-	case errors.Is(err, notifications.ErrConflict):
-		apiError(w, r, 409, "notification_conflict", "Reload notification settings before changing them.")
-	case errors.Is(err, notifications.ErrLimit):
-		apiError(w, r, 429, "notification_capacity", "Notification capacity is currently full.")
-	case errors.Is(err, identity.ErrClientSessionForbidden):
-		apiError(w, r, 403, "notification_registration_unsupported", "Personal notifications require an ordinary Emby login session.")
-	case errors.Is(err, identity.ErrUnauthorized):
-		s.identityError(w, r, err)
-	default:
-		apiError(w, r, 503, "notification_unavailable", "The notification service is unavailable.")
+	if writeMappedError(w, r, err, notificationErrorRules) {
+		return
 	}
+	if errors.Is(err, identity.ErrUnauthorized) {
+		s.identityError(w, r, err)
+		return
+	}
+	apiError(w, r, http.StatusServiceUnavailable, "notification_unavailable", "The notification service is unavailable.")
 }
 func notificationResponse(w http.ResponseWriter, value any) {
 	w.Header().Set("Cache-Control", "no-store")

@@ -10,6 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/moooyo/goby/internal/activity"
+	"github.com/moooyo/goby/internal/catalogowner"
 	"github.com/moooyo/goby/internal/identity"
 	"github.com/moooyo/goby/internal/library"
 	"github.com/moooyo/goby/internal/systemevents"
@@ -31,7 +32,7 @@ func (s *Store) Start(ctx context.Context, actor Actor, request StartRequest) (A
 		source = "compatibility"
 	}
 	var result Admission
-	err = s.owner.WithOwnedTx(ctx, func(tx library.OwnedTx) error {
+	err = s.owner.WithOwnedTx(ctx, func(tx catalogowner.OwnedTx) error {
 		if err := checkActor(tx, actor, true); err != nil {
 			return err
 		}
@@ -166,7 +167,7 @@ func (s *Store) Stop(ctx context.Context, actor Actor, runID string) (Run, error
 // cancelled again through this boundary. Native Stop remains idempotent.
 func (s *Store) StopByDefinition(ctx context.Context, actor Actor, taskID string) (Run, error) {
 	var result Run
-	err := s.owner.WithOwnedTx(ctx, func(tx library.OwnedTx) error {
+	err := s.owner.WithOwnedTx(ctx, func(tx catalogowner.OwnedTx) error {
 		if err := checkActor(tx, actor, true); err != nil {
 			return err
 		}
@@ -215,7 +216,7 @@ func (s *Store) SystemStopRun(ctx context.Context, runID, reason string) (Run, e
 
 func (s *Store) stopRun(ctx context.Context, actor *Actor, runID, reason string) (Run, error) {
 	var result Run
-	err := s.owner.WithOwnedTx(ctx, func(tx library.OwnedTx) error {
+	err := s.owner.WithOwnedTx(ctx, func(tx catalogowner.OwnedTx) error {
 		if actor != nil {
 			if err := checkActor(tx, *actor, true); err != nil {
 				return err
@@ -248,7 +249,7 @@ func (s *Store) stopRun(ctx context.Context, actor *Actor, runID, reason string)
 // The caller already owns the parent run lock and performs any final actor
 // check after this helper returns. No public store call or second transaction
 // is allowed inside this shared native/compatibility/system stop path.
-func stopLocked(tx library.OwnedTx, actor *Actor, run Run, reason string) (Run, error) {
+func stopLocked(tx catalogowner.OwnedTx, actor *Actor, run Run, reason string) (Run, error) {
 	if !run.State.Active() {
 		return run, nil
 	}
@@ -322,7 +323,7 @@ func automaticAnalysisRun(run Run) bool {
 // BeginRun records runtime origin before the coordinator waits for scan slots.
 func (s *Store) BeginRun(ctx context.Context, runID string) (Run, error) {
 	var result Run
-	err := s.owner.WithOwnedTx(ctx, func(tx library.OwnedTx) error {
+	err := s.owner.WithOwnedTx(ctx, func(tx catalogowner.OwnedTx) error {
 		run, err := readRun(tx, runID, true)
 		if err != nil {
 			return err
@@ -360,7 +361,7 @@ func (s *Store) BeginRun(ctx context.Context, runID string) (Run, error) {
 // increments that could be counted twice after a retry or missed wake-up.
 func (s *Store) RefreshRun(ctx context.Context, runID string) (Run, error) {
 	var result Run
-	err := s.owner.WithOwnedTx(ctx, func(tx library.OwnedTx) error {
+	err := s.owner.WithOwnedTx(ctx, func(tx catalogowner.OwnedTx) error {
 		var err error
 		result, err = refreshRun(tx, runID)
 		return err
@@ -376,7 +377,7 @@ type childTotals struct {
 	scanned, added, updated, warnings                                       int64
 }
 
-func totals(tx library.OwnedTx, runID string) (childTotals, error) {
+func totals(tx catalogowner.OwnedTx, runID string) (childTotals, error) {
 	var value childTotals
 	err := tx.QueryRow(`SELECT count(*),
         count(*) FILTER (WHERE state NOT IN ('waiting','queued','running')),
@@ -394,7 +395,7 @@ func totals(tx library.OwnedTx, runID string) (childTotals, error) {
 	return value, nil
 }
 
-func refreshRun(tx library.OwnedTx, runID string) (Run, error) {
+func refreshRun(tx catalogowner.OwnedTx, runID string) (Run, error) {
 	run, err := readRun(tx, runID, true)
 	if err != nil {
 		return run, err
@@ -404,7 +405,7 @@ func refreshRun(tx library.OwnedTx, runID string) (Run, error) {
 
 // The caller holds this Run's lock in the same transaction and has not changed
 // the parent since reading it. Child mutations still require fresh totals.
-func refreshLockedRun(tx library.OwnedTx, run Run) (Run, error) {
+func refreshLockedRun(tx catalogowner.OwnedTx, run Run) (Run, error) {
 	if !run.State.Active() {
 		return run, nil
 	}
@@ -452,7 +453,7 @@ func refreshLockedRun(tx library.OwnedTx, run Run) (Run, error) {
 	return persistTotals(tx, run.ID, state, code, message, counts)
 }
 
-func persistTotals(tx library.OwnedTx, runID string, state RunState, code, message string, counts childTotals) (Run, error) {
+func persistTotals(tx catalogowner.OwnedTx, runID string, state RunState, code, message string, counts childTotals) (Run, error) {
 	statement := `UPDATE task_runs SET state = $2, error_code = $3, error_message = $4,
         total_children = $5, terminal_children = $6, completed_children = $7,
         failed_children = $8, cancelled_children = $9, interrupted_children = $10,
@@ -500,7 +501,7 @@ func persistTotals(tx library.OwnedTx, runID string, state RunState, code, messa
 // It never resumes an old execution or invents missing scan outcomes. Abandoned
 // automatic analysis work requests a new admission with current library policy.
 func (s *Store) RecoverRuns(ctx context.Context) error {
-	return s.owner.WithOwnedTx(ctx, func(tx library.OwnedTx) error {
+	return s.owner.WithOwnedTx(ctx, func(tx catalogowner.OwnedTx) error {
 		rows, err := tx.Query(`SELECT id, task_key,
 			source IN ('schedule','startup','system_event') AND actor_kind='system'
 				AND stop_reason IN ('','shutdown') AS restart_automatic_analysis
@@ -591,7 +592,7 @@ type abandonedRun struct {
 	restartAutomaticAnalysis bool
 }
 
-func collectAbandonedRuns(rows library.OwnedRows) ([]abandonedRun, error) {
+func collectAbandonedRuns(rows catalogowner.OwnedRows) ([]abandonedRun, error) {
 	defer rows.Close()
 	runs := make([]abandonedRun, 0)
 	for rows.Next() {
@@ -616,7 +617,7 @@ func decodeRunData(raw []byte) (Run, error) {
 	return run, nil
 }
 
-func readRun(tx library.OwnedTx, id string, lock bool) (Run, error) {
+func readRun(tx catalogowner.OwnedTx, id string, lock bool) (Run, error) {
 	statement := `SELECT to_jsonb(r) - 'request_fingerprint' FROM task_runs r WHERE id = $1`
 	if lock {
 		statement += " FOR UPDATE"
@@ -628,7 +629,7 @@ func readRun(tx library.OwnedTx, id string, lock bool) (Run, error) {
 
 // The parent run is already locked. Child and scan locks follow in a stable
 // order; cancelled scans from another run or a standalone request are excluded.
-func lockRunChildrenAndScans(tx library.OwnedTx, runID, taskKey string) error {
+func lockRunChildrenAndScans(tx catalogowner.OwnedTx, runID, taskKey string) error {
 	// The caller holds the parent lock. Cancellation and startup recovery must
 	// not relabel a normal scan as a forced refresh, or the reverse.
 	options, supported := library.TaskScanOptions(taskKey)
@@ -672,7 +673,7 @@ func lockRunChildrenAndScans(tx library.OwnedTx, runID, taskKey string) error {
 	return nil
 }
 
-func collectIDs(rows library.OwnedRows) ([]string, error) {
+func collectIDs(rows catalogowner.OwnedRows) ([]string, error) {
 	defer rows.Close()
 	ids := make([]string, 0)
 	for rows.Next() {

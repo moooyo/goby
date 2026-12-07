@@ -98,26 +98,66 @@ func decodeJSONBodyTypes(w http.ResponseWriter, r *http.Request, dst any, allowP
 	return true
 }
 
+// domainErrorRule maps one or more sentinel errors to an HTTP API response.
+type domainErrorRule struct {
+	targets []error
+	status  int
+	code    string
+	message string
+}
+
+// matchDomainError returns the first rule whose targets match err via errors.Is.
+func matchDomainError(err error, rules []domainErrorRule) (int, string, string, bool) {
+	for _, rule := range rules {
+		for _, target := range rule.targets {
+			if errors.Is(err, target) {
+				return rule.status, rule.code, rule.message, true
+			}
+		}
+	}
+	return 0, "", "", false
+}
+
+// writeMappedError writes an API error response for the first matching rule and
+// reports whether err was handled.
+func writeMappedError(w http.ResponseWriter, r *http.Request, err error, rules []domainErrorRule) bool {
+	status, code, message, ok := matchDomainError(err, rules)
+	if !ok {
+		return false
+	}
+	apiError(w, r, status, code, message)
+	return true
+}
+
+// writeLibraryError applies feature-specific domain error rules before falling
+// back to the standard library error mapper.
+func (s *Server) writeLibraryError(w http.ResponseWriter, r *http.Request, err error, rules []domainErrorRule) {
+	if writeMappedError(w, r, err, rules) {
+		return
+	}
+	s.libraryError(w, r, err)
+}
+
+var identityErrorRules = []domainErrorRule{
+	{[]error{identity.ErrAlreadyInitialized}, http.StatusConflict, "already_initialized", "The server has already been initialized."},
+	{[]error{identity.ErrInvalidInput}, http.StatusBadRequest, "invalid_input", "Check the name and password. The name must be unique and the password must meet the account requirements."},
+	{[]error{identity.ErrNotFound}, http.StatusNotFound, "not_found", "The requested user was not found."},
+	{[]error{notificationjournal.ErrCapacity}, http.StatusServiceUnavailable, "notification_capacity", "The notification backlog is full. Retry after it drains."},
+	{[]error{notificationjournal.ErrJournal}, http.StatusServiceUnavailable, "notification_unavailable", "The notification journal is unavailable. Retry the operation later."},
+}
+
 func (s *Server) identityError(w http.ResponseWriter, r *http.Request, err error) {
-	switch {
-	case errors.Is(err, identity.ErrInvalidCredentials), errors.Is(err, identity.ErrUnauthorized):
+	if errors.Is(err, identity.ErrInvalidCredentials) || errors.Is(err, identity.ErrUnauthorized) {
 		if strings.HasPrefix(r.URL.Path, "/emby/") {
 			embyTextError(w, r, http.StatusUnauthorized, embyInvalidTokenMessage)
 			return
 		}
-		apiError(w, r, 401, "invalid_credentials", "The credentials are invalid or no longer active.")
-	case errors.Is(err, identity.ErrAlreadyInitialized):
-		apiError(w, r, 409, "already_initialized", "The server has already been initialized.")
-	case errors.Is(err, identity.ErrInvalidInput):
-		apiError(w, r, 400, "invalid_input", "Check the name and password. The name must be unique and the password must meet the account requirements.")
-	case errors.Is(err, identity.ErrNotFound):
-		apiError(w, r, 404, "not_found", "The requested user was not found.")
-	case errors.Is(err, notificationjournal.ErrCapacity):
-		apiError(w, r, 503, "notification_capacity", "The notification backlog is full. Retry after it drains.")
-	case errors.Is(err, notificationjournal.ErrJournal):
-		apiError(w, r, 503, "notification_unavailable", "The notification journal is unavailable. Retry the operation later.")
-	default:
-		s.log.Error("identity operation failed", "request_id", r.Context().Value(requestIDKey))
-		apiError(w, r, 500, "internal_error", "The request could not be completed.")
+		apiError(w, r, http.StatusUnauthorized, "invalid_credentials", "The credentials are invalid or no longer active.")
+		return
 	}
+	if writeMappedError(w, r, err, identityErrorRules) {
+		return
+	}
+	s.log.Error("identity operation failed", "request_id", r.Context().Value(requestIDKey))
+	apiError(w, r, http.StatusInternalServerError, "internal_error", "The request could not be completed.")
 }

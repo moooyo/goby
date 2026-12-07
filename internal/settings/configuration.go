@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/moooyo/goby/internal/catalogowner"
 	"github.com/moooyo/goby/internal/identity"
-	"github.com/moooyo/goby/internal/library"
 )
 
 // GetConfiguration distinguishes an authenticated viewer from an invalid
@@ -37,7 +37,7 @@ func (s *Store) getConfiguration(ctx context.Context, actor Actor, policy *Serve
 		defer policy.writeMu.Unlock()
 	}
 	var result Configuration
-	err := s.owner.WithOwnedTx(ctx, func(tx library.OwnedTx) error {
+	err := s.owner.WithOwnedTx(ctx, func(tx catalogowner.OwnedTx) error {
 		err := checkActor(tx, actor, true)
 		if errors.Is(err, identity.ErrClientSessionForbidden) {
 			// The first query established a valid viewer. Recheck its lifetime
@@ -131,7 +131,7 @@ func (s *Store) applyConfiguration(ctx context.Context, actor Actor, mutation Co
 	if policy != nil {
 		policy.mutation = mutation
 	}
-	return s.changeWithPolicy(ctx, actor, nil, func(tx library.OwnedTx, previous settingsRecord) (settingsRecord, error) {
+	return s.changeWithPolicy(ctx, actor, nil, func(tx catalogowner.OwnedTx, previous settingsRecord) (settingsRecord, error) {
 		if mutation.StartupWizardCompleted != nil {
 			actual, err := readInitialized(tx)
 			if err != nil {
@@ -273,7 +273,7 @@ func validateConfigurationMutation(value ConfigurationMutation) error {
 
 // Keep the same persisted predicate as identity.Store.Initialized: a surviving
 // account also closes setup even if no setup_completed setting exists.
-func readInitialized(tx library.OwnedTx) (bool, error) {
+func readInitialized(tx catalogowner.OwnedTx) (bool, error) {
 	var initialized bool
 	err := tx.QueryRow(`SELECT
 		EXISTS (SELECT 1 FROM server_settings WHERE key = 'setup_completed' AND value = 'true')

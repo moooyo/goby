@@ -188,8 +188,7 @@ func (s *Server) patchAdminBackupPolicy(w http.ResponseWriter, r *http.Request) 
 func (s *Server) adminBackupPolicyError(w http.ResponseWriter, r *http.Request, err error) {
 	var validation *recovery.BackupPolicyValidationError
 	if errors.As(err, &validation) {
-		requestID, _ := r.Context().Value(requestIDKey).(string)
-		jsonResponse(w, http.StatusBadRequest, map[string]any{"Error": map[string]any{"Code": "invalid_input", "Message": "Check the automatic backup settings.", "Fields": validation.Fields}, "RequestId": requestID})
+		apiFieldError(w, r, "Check the automatic backup settings.", validation.Fields)
 	} else {
 		s.adminBackupError(w, r, err)
 	}

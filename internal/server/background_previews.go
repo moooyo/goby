@@ -21,9 +21,12 @@ func (s *Server) registerBackgroundPreviewRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /emby/Items/{Id}/BackgroundPreview/stream.mp4", s.requireEmby(s.embyBackgroundPreviewStream))
 }
 
+var backgroundPreviewErrorRules = []domainErrorRule{
+	{[]error{library.ErrBackgroundPreviewConflict, library.ErrBackgroundClipConflict}, http.StatusConflict, "background_preview_conflict", "The background preview state changed or its existing files need explicit review. Reload before editing."},
+}
+
 func (s *Server) backgroundPreviewError(w http.ResponseWriter, r *http.Request, err error) {
-	if errors.Is(err, library.ErrBackgroundPreviewConflict) || errors.Is(err, library.ErrBackgroundClipConflict) {
-		apiError(w, r, http.StatusConflict, "background_preview_conflict", "The background preview state changed or its existing files need explicit review. Reload before editing.")
+	if writeMappedError(w, r, err, backgroundPreviewErrorRules) {
 		return
 	}
 	s.mediaAnalysisError(w, r, err)

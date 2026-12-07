@@ -8,7 +8,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/moooyo/goby/internal/activity"
 	"github.com/moooyo/goby/internal/backupstore"
-	"github.com/moooyo/goby/internal/library"
+	"github.com/moooyo/goby/internal/catalogowner"
 	"github.com/moooyo/goby/internal/tasks"
 )
 
@@ -52,7 +52,7 @@ func (executor *backupPolicyExecutor) Execute(ctx context.Context, work tasks.Wo
 	var includeImages bool
 	var keep int
 	var completed bool
-	err := executor.owner.WithOwnedTx(workCtx, func(tx library.OwnedTx) error {
+	err := executor.owner.WithOwnedTx(workCtx, func(tx catalogowner.OwnedTx) error {
 		if err := work.Fence(tx); err != nil {
 			return err
 		}
@@ -103,7 +103,7 @@ func (executor *backupPolicyExecutor) Execute(ctx context.Context, work tasks.Wo
 			executor.finishFailure(work.RunID, backupID, resultErr)
 		}
 	}()
-	err = executor.owner.WithOwnedTx(workCtx, func(tx library.OwnedTx) error {
+	err = executor.owner.WithOwnedTx(workCtx, func(tx catalogowner.OwnedTx) error {
 		if err := work.Fence(tx); err != nil {
 			return err
 		}
@@ -128,7 +128,7 @@ func (executor *backupPolicyExecutor) Execute(ctx context.Context, work tasks.Wo
 	if err != nil {
 		return err
 	}
-	err = executor.owner.WithOwnedTx(workCtx, func(tx library.OwnedTx) error {
+	err = executor.owner.WithOwnedTx(workCtx, func(tx catalogowner.OwnedTx) error {
 		if err := work.Fence(tx); err != nil {
 			return err
 		}
@@ -150,7 +150,7 @@ func (executor *backupPolicyExecutor) Execute(ctx context.Context, work tasks.Wo
 	if err = m.recordBackupPublished(workCtx, backupID, proof.Digest, proof.Size); err != nil {
 		return err
 	}
-	err = executor.owner.WithOwnedTx(workCtx, func(tx library.OwnedTx) error {
+	err = executor.owner.WithOwnedTx(workCtx, func(tx catalogowner.OwnedTx) error {
 		if err := work.Fence(tx); err != nil {
 			return err
 		}
@@ -225,7 +225,7 @@ func (executor *backupPolicyExecutor) retain(ctx context.Context, work tasks.Wor
 	for _, item := range items {
 		metadata, getErr := m.runtime.backups.Get(ctx, item.id)
 		if errors.Is(getErr, backupstore.ErrNotFound) {
-			if err = executor.owner.WithOwnedTx(ctx, func(tx library.OwnedTx) error {
+			if err = executor.owner.WithOwnedTx(ctx, func(tx catalogowner.OwnedTx) error {
 				if err := work.Fence(tx); err != nil {
 					return err
 				}
@@ -244,7 +244,7 @@ func (executor *backupPolicyExecutor) retain(ctx context.Context, work tasks.Wor
 		if metadata.Kind != backupstore.KindGenerated || metadata.State != backupstore.StateReady || !metadata.Verified || metadata.Digest != item.digest {
 			continue
 		}
-		err = executor.owner.WithOwnedTx(ctx, func(tx library.OwnedTx) error {
+		err = executor.owner.WithOwnedTx(ctx, func(tx catalogowner.OwnedTx) error {
 			if err := work.Fence(tx); err != nil {
 				return err
 			}
@@ -279,7 +279,7 @@ func (executor *backupPolicyExecutor) retain(ctx context.Context, work tasks.Wor
 			_ = executor.releaseRetention(item.run, item.id, item.digest, deploymentID)
 			return err
 		}
-		err = executor.owner.WithOwnedTx(ctx, func(tx library.OwnedTx) error {
+		err = executor.owner.WithOwnedTx(ctx, func(tx catalogowner.OwnedTx) error {
 			if err := work.Fence(tx); err != nil {
 				return err
 			}

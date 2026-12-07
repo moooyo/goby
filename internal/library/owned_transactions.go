@@ -8,34 +8,22 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/moooyo/goby/internal/catalogowner"
 )
 
 // OwnedTransactions supplies bounded transactions on the session that owns the
 // catalog. It is intended for trusted internal repositories, not arbitrary SQL.
-type OwnedTransactions interface {
-	WithOwnedTx(context.Context, func(OwnedTx) error) error
-}
+type OwnedTransactions = catalogowner.OwnedTransactions
 
 // OwnedTx deliberately exposes no connection or transaction-control methods.
 // Its statements use the protected transaction context, not a request context.
-type OwnedTx interface {
-	Exec(string, ...any) (pgconn.CommandTag, error)
-	QueryRow(string, ...any) OwnedRow
-	Query(string, ...any) (OwnedRows, error)
-}
+type OwnedTx = catalogowner.OwnedTx
 
-type OwnedRow interface {
-	Scan(...any) error
-}
+type OwnedRow = catalogowner.OwnedRow
 
 // OwnedRows never exposes raw pgx rows, values, connections, or protocol state.
 // Unclosed rows are closed before the callback's transaction is completed.
-type OwnedRows interface {
-	Next() bool
-	Scan(...any) error
-	Err() error
-	Close()
-}
+type OwnedRows = catalogowner.OwnedRows
 
 var errOwnedCallbackInterrupted = errors.New("owned transaction callback did not complete")
 

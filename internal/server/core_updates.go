@@ -152,23 +152,24 @@ func (s *Server) embySystemUpdates(w http.ResponseWriter, r *http.Request) {
 	jsonResponse(w, http.StatusOK, packages)
 }
 
+var coreUpdateErrorRules = []domainErrorRule{
+	{[]error{identity.ErrClientSessionForbidden}, http.StatusForbidden, "administrator_required", "Administrator access is required."},
+	{[]error{updates.ErrUnconfigured}, http.StatusServiceUnavailable, "update_source_unconfigured", "This deployment has not configured a Goby release source."},
+	{[]error{updates.ErrCheckFailed}, http.StatusServiceUnavailable, "update_check_failed", "The Goby release source could not be checked. The current version has not been confirmed."},
+	{[]error{updates.ErrVersionUnknown}, http.StatusConflict, "current_version_unknown", "The running Goby product version cannot be compared with the release source."},
+	{[]error{updates.ErrBusy}, http.StatusConflict, "update_check_busy", "An update check is already running. Reload its status before trying again."},
+}
+
 func (s *Server) coreUpdateError(w http.ResponseWriter, r *http.Request, err error) {
-	switch {
-	case errors.Is(err, context.Canceled):
+	if errors.Is(err, context.Canceled) {
 		return
-	case errors.Is(err, identity.ErrUnauthorized):
-		s.identityError(w, r, err)
-	case errors.Is(err, identity.ErrClientSessionForbidden):
-		apiError(w, r, http.StatusForbidden, "administrator_required", "Administrator access is required.")
-	case errors.Is(err, updates.ErrUnconfigured):
-		apiError(w, r, http.StatusServiceUnavailable, "update_source_unconfigured", "This deployment has not configured a Goby release source.")
-	case errors.Is(err, updates.ErrCheckFailed):
-		apiError(w, r, http.StatusServiceUnavailable, "update_check_failed", "The Goby release source could not be checked. The current version has not been confirmed.")
-	case errors.Is(err, updates.ErrVersionUnknown):
-		apiError(w, r, http.StatusConflict, "current_version_unknown", "The running Goby product version cannot be compared with the release source.")
-	case errors.Is(err, updates.ErrBusy):
-		apiError(w, r, http.StatusConflict, "update_check_busy", "An update check is already running. Reload its status before trying again.")
-	default:
-		apiError(w, r, http.StatusServiceUnavailable, "update_authorization_unavailable", "Update information could not be authorized. Reload before checking again.")
 	}
+	if errors.Is(err, identity.ErrUnauthorized) {
+		s.identityError(w, r, err)
+		return
+	}
+	if writeMappedError(w, r, err, coreUpdateErrorRules) {
+		return
+	}
+	apiError(w, r, http.StatusServiceUnavailable, "update_authorization_unavailable", "Update information could not be authorized. Reload before checking again.")
 }

@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/moooyo/goby/internal/catalogowner"
 	"github.com/moooyo/goby/internal/library"
 )
 
@@ -36,7 +37,7 @@ func (s *Store) nextAnalysisRun(ctx context.Context, previousKey string) (string
 	return id, err
 }
 
-func (s *Store) snapshotChildren(tx library.OwnedTx, runID, key string, scope *systemEventScope) (int64, error) {
+func (s *Store) snapshotChildren(tx catalogowner.OwnedTx, runID, key string, scope *systemEventScope) (int64, error) {
 	var scopedLibraryIDs []string
 	if scope != nil && scope.scoped {
 		var err error
@@ -145,7 +146,7 @@ func (s *Store) snapshotChildren(tx library.OwnedTx, runID, key string, scope *s
 
 func (s *Store) claimExecution(ctx context.Context, runID, childID, token string) (Child, error) {
 	var child Child
-	err := s.owner.WithOwnedTx(ctx, func(tx library.OwnedTx) error {
+	err := s.owner.WithOwnedTx(ctx, func(tx catalogowner.OwnedTx) error {
 		run, err := readRun(tx, runID, true)
 		if err != nil {
 			return err
@@ -196,7 +197,7 @@ func (s *Store) updateExecutionProgress(ctx context.Context, runID, childID, tok
 	if !validProgress(value) {
 		return ErrInvalidInput
 	}
-	return s.owner.WithOwnedTx(ctx, func(tx library.OwnedTx) error {
+	return s.owner.WithOwnedTx(ctx, func(tx catalogowner.OwnedTx) error {
 		run, err := readRun(tx, runID, true)
 		if err != nil {
 			return err
@@ -220,7 +221,7 @@ func (s *Store) updateExecutionProgress(ctx context.Context, runID, childID, tok
 }
 
 func (s *Store) finishExecution(ctx context.Context, runID, childID, token string, cause error, shutdown bool) error {
-	return s.owner.WithOwnedTx(ctx, func(tx library.OwnedTx) error {
+	return s.owner.WithOwnedTx(ctx, func(tx catalogowner.OwnedTx) error {
 		run, err := readRun(tx, runID, true)
 		if err != nil {
 			return err
@@ -290,7 +291,7 @@ func (s *Store) finishExecution(ctx context.Context, runID, childID, token strin
 	})
 }
 
-func postponeSeekExecution(tx library.OwnedTx, run Run, childID, token string, until time.Time, busy bool, attempts int) error {
+func postponeSeekExecution(tx catalogowner.OwnedTx, run Run, childID, token string, until time.Time, busy bool, attempts int) error {
 	// Use the authoritative database clock. If this batch also yielded to
 	// playback, do not claim before the publication backoff expires.
 	var delay time.Duration

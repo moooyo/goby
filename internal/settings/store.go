@@ -11,15 +11,29 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/moooyo/goby/internal/catalogowner"
 	"github.com/moooyo/goby/internal/identity"
-	"github.com/moooyo/goby/internal/library"
 	"github.com/moooyo/goby/internal/systemevents"
 )
+
+// SortNameRebuilder is implemented by a catalog owner that rebuilds derived
+// catalog sort keys within the same owner transaction when sorting rules change.
+type SortNameRebuilder interface {
+	RebuildGeneratedSortNames(catalogowner.OwnedTx) error
+}
+
+// OnlineMetadataFenceState captures the locked persisted metadata provider
+// policy observed inside an active catalog owner transaction.
+type OnlineMetadataFenceState struct {
+	Enabled  bool
+	Language string
+	Country  string
+}
 
 // Store is one server's settings publisher. Its defaults never change during
 // that server lifetime. Direct SQL edits are not a supported hot-reload path.
 type Store struct {
-	owner                         library.OwnedTransactions
+	owner                         catalogowner.OwnedTransactions
 	defaults                      Values
 	hostName                      string
 	runtimeDefaults               RuntimeValues
@@ -52,7 +66,7 @@ func ReadStartupRuntimeOverrides(ctx context.Context, pool *pgxpool.Pool) (Runti
 
 // New loads the migration-created singleton after catalog ownership has been
 // acquired. It never copies startup defaults into persisted overrides.
-func New(ctx context.Context, pool *pgxpool.Pool, owner library.OwnedTransactions, defaults Values, hostName string, options ...RuntimeOptions) (*Store, error) {
+func New(ctx context.Context, pool *pgxpool.Pool, owner catalogowner.OwnedTransactions, defaults Values, hostName string, options ...RuntimeOptions) (*Store, error) {
 	if pool == nil || owner == nil {
 		return nil, fmt.Errorf("%w: settings pool and transaction owner are required", ErrInvalidInput)
 	}
@@ -73,7 +87,7 @@ func New(ctx context.Context, pool *pgxpool.Pool, owner library.OwnedTransaction
 		store.metadataDirExclusions = append([]string(nil), options[0].MetadataDirExclusions...)
 	}
 	var initial Snapshot
-	err = owner.WithOwnedTx(ctx, func(tx library.OwnedTx) error {
+	err = owner.WithOwnedTx(ctx, func(tx catalogowner.OwnedTx) error {
 		record, err := readRecord(tx.QueryRow("SELECT " + recordColumns + " FROM managed_settings WHERE id = 1"))
 		if err != nil {
 			return err
@@ -128,6 +142,18 @@ func (s *Store) MetadataValues() MetadataOptions {
 	return s.current.Load().Management.Metadata
 }
 
+// LockOnlineMetadataState locks the managed_settings singleton FOR SHARE inside
+// an active catalog owner transaction and returns the current online metadata flags.
+func (s *Store) LockOnlineMetadataState(tx catalogowner.OwnedTx) (OnlineMetadataFenceState, error) {
+	var state OnlineMetadataFenceState
+	if err := tx.QueryRow(`SELECT COALESCE(management#>'{Metadata,EnableInternetProviders}'='true'::jsonb,false),
+		COALESCE(management#>>'{Metadata,PreferredMetadataLanguage}',''),COALESCE(management#>>'{Metadata,MetadataCountryCode}','')
+		FROM managed_settings WHERE id=1 FOR SHARE`).Scan(&state.Enabled, &state.Language, &state.Country); err != nil {
+		return OnlineMetadataFenceState{}, err
+	}
+	return state, nil
+}
+
 // ManagementSnapshot captures the options used by one task execution. Its
 // subtitle language slice is owned by the caller, as with a full Snapshot.
 func (s *Store) ManagementSnapshot() Management {
@@ -140,7 +166,7 @@ func (s *Store) Get(ctx context.Context, actor Actor) (Snapshot, error) {
 	s.publicationMu.Lock()
 	defer s.publicationMu.Unlock()
 	var result Snapshot
-	err := s.owner.WithOwnedTx(ctx, func(tx library.OwnedTx) error {
+	err := s.owner.WithOwnedTx(ctx, func(tx catalogowner.OwnedTx) error {
 		if err := checkActor(tx, actor, true); err != nil {
 			return err
 		}
@@ -201,7 +227,7 @@ func (s *Store) Update(ctx context.Context, actor Actor, request UpdateRequest) 
 		}
 		runtimeChange = &copy
 	}
-	return s.change(ctx, actor, &request.Revision, func(_ library.OwnedTx, previous settingsRecord) (settingsRecord, error) {
+	return s.change(ctx, actor, &request.Revision, func(_ catalogowner.OwnedTx, previous settingsRecord) (settingsRecord, error) {
 		previous.Overrides, previous.ServerNameMode = overrides, mode
 		if management != nil {
 			previous.Management = cloneManagement(*management)
@@ -229,7 +255,7 @@ func (s *Store) Reset(ctx context.Context, actor Actor, request ResetRequest) (S
 	if err := validateReset(fields); err != nil {
 		return Snapshot{}, err
 	}
-	return s.change(ctx, actor, &request.Revision, func(_ library.OwnedTx, previous settingsRecord) (settingsRecord, error) {
+	return s.change(ctx, actor, &request.Revision, func(_ catalogowner.OwnedTx, previous settingsRecord) (settingsRecord, error) {
 		previous.Overrides = clearFields(previous.Overrides, fields)
 		previous.Management = resetManagement(previous.Management, fields)
 		previous.Runtime = clearRuntimeFields(previous.Runtime, fields)
@@ -247,11 +273,11 @@ func (s *Store) Reset(ctx context.Context, actor Actor, request ResetRequest) (S
 	})
 }
 
-func (s *Store) change(ctx context.Context, actor Actor, revision *int64, replacement func(library.OwnedTx, settingsRecord) (settingsRecord, error)) (Snapshot, error) {
+func (s *Store) change(ctx context.Context, actor Actor, revision *int64, replacement func(catalogowner.OwnedTx, settingsRecord) (settingsRecord, error)) (Snapshot, error) {
 	return s.changeWithPolicy(ctx, actor, revision, replacement, nil)
 }
 
-func (s *Store) changeWithPolicy(ctx context.Context, actor Actor, revision *int64, replacement func(library.OwnedTx, settingsRecord) (settingsRecord, error), policy *configurationPolicyChange) (Snapshot, error) {
+func (s *Store) changeWithPolicy(ctx context.Context, actor Actor, revision *int64, replacement func(catalogowner.OwnedTx, settingsRecord) (settingsRecord, error), policy *configurationPolicyChange) (Snapshot, error) {
 	// The lock extends beyond COMMIT through publication. An older committed
 	// writer cannot resume later and overwrite a newer runtime snapshot.
 	s.publicationMu.Lock()
@@ -261,7 +287,7 @@ func (s *Store) changeWithPolicy(ctx context.Context, actor Actor, revision *int
 		defer policy.store.writeMu.Unlock()
 	}
 	var committed Snapshot
-	err := s.owner.WithOwnedTx(ctx, func(tx library.OwnedTx) error {
+	err := s.owner.WithOwnedTx(ctx, func(tx catalogowner.OwnedTx) error {
 		if err := checkActor(tx, actor, true); err != nil {
 			return err
 		}
@@ -334,7 +360,11 @@ func (s *Store) changeWithPolicy(ctx context.Context, actor Actor, revision *int
 				return err
 			}
 			if !equalSorting(previous.Sorting, changed.Sorting) {
-				if err := library.RebuildGeneratedSortNames(tx); err != nil {
+				rebuilder, ok := s.owner.(SortNameRebuilder)
+				if !ok {
+					return fmt.Errorf("%w: sort rebuild requires a catalog owner", ErrInvalidInput)
+				}
+				if err := rebuilder.RebuildGeneratedSortNames(tx); err != nil {
 					return err
 				}
 			}
@@ -464,7 +494,7 @@ func (s *Store) validateRecordValues(record settingsRecord, previousRuntime *Run
 
 // The adapter preserves the owner's protected query context and exposes no
 // connection or transaction-control capability to the identity helper.
-type authorizationTx struct{ tx library.OwnedTx }
+type authorizationTx struct{ tx catalogowner.OwnedTx }
 
 func (adapter authorizationTx) QueryRow(_ context.Context, statement string, args ...any) pgx.Row {
 	return adapter.tx.QueryRow(statement, args...)
@@ -472,6 +502,6 @@ func (adapter authorizationTx) QueryRow(_ context.Context, statement string, arg
 
 var _ identity.AuthorizationTx = authorizationTx{}
 
-func checkActor(tx library.OwnedTx, actor Actor, lock bool) error {
+func checkActor(tx catalogowner.OwnedTx, actor Actor, lock bool) error {
 	return identity.CheckAdministrator(context.Background(), authorizationTx{tx: tx}, actor.Principal, actor.Audience, lock)
 }

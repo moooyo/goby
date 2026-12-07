@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/moooyo/goby/internal/library"
+	"github.com/moooyo/goby/internal/catalogowner"
 	"github.com/moooyo/goby/internal/systemevents"
 )
 
@@ -47,7 +47,7 @@ type configurationPolicyChange struct {
 	committed     ServerPolicySnapshot
 }
 
-func (change *configurationPolicyChange) lockCurrent(tx library.OwnedTx, actor Actor) error {
+func (change *configurationPolicyChange) lockCurrent(tx catalogowner.OwnedTx, actor Actor) error {
 	previous, err := readServerPolicy(tx.QueryRow("SELECT " + serverPolicyColumns + " FROM server_policy_settings WHERE id=1 FOR UPDATE"))
 	if err != nil {
 		return err
@@ -69,7 +69,7 @@ func (change *configurationPolicyChange) lockCurrent(tx library.OwnedTx, actor A
 	return nil
 }
 
-func (change *configurationPolicyChange) apply(tx library.OwnedTx, actor Actor) error {
+func (change *configurationPolicyChange) apply(tx catalogowner.OwnedTx, actor Actor) error {
 	// Missing policy fields preserve their latest values for both full and
 	// partial objects, including full objects produced by older clients.
 	values := applyConfigurationPolicy(change.previous.Values, change.mutation)

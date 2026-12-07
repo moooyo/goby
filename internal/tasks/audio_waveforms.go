@@ -1,6 +1,7 @@
 package tasks
 
 import (
+	"github.com/moooyo/goby/internal/catalogowner"
 	"github.com/moooyo/goby/internal/library"
 	"github.com/moooyo/goby/internal/systemevents"
 )
@@ -8,7 +9,7 @@ import (
 // Cancellation is an explicit stop of work already requested before that stop.
 // A later request remains pending, while interruption preserves all unfinished
 // work for a fresh fenced run after restart. Files are never touched here.
-func settleFeatureQueue(tx library.OwnedTx, run Run) error {
+func settleFeatureQueue(tx catalogowner.OwnedTx, run Run) error {
 	if run.State.Active() {
 		return nil
 	}

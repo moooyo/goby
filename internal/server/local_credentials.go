@@ -2,7 +2,6 @@ package server
 
 import (
 	"encoding/json"
-	"errors"
 	"io"
 	"mime"
 	"net/http"
@@ -16,14 +15,20 @@ func (s *Server) registerLocalCredentialRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /admin/v1/users/{id}/local-credentials", s.requireAdmin(s.updateLocalCredentials))
 }
 
+var localCredentialErrorRules = []domainErrorRule{
+	{[]error{
+		identity.ErrApplicationKeyVaultUnavailable,
+		identity.ErrApplicationKeyVaultMissing,
+		identity.ErrApplicationKeyVaultUnsafe,
+		identity.ErrApplicationKeyVaultCiphertext,
+	}, http.StatusServiceUnavailable, "credential_storage_unavailable", "Protected credential storage is unavailable."},
+}
+
 func (s *Server) localCredentialError(w http.ResponseWriter, r *http.Request, err error) {
-	switch {
-	case errors.Is(err, identity.ErrApplicationKeyVaultUnavailable), errors.Is(err, identity.ErrApplicationKeyVaultMissing),
-		errors.Is(err, identity.ErrApplicationKeyVaultUnsafe), errors.Is(err, identity.ErrApplicationKeyVaultCiphertext):
-		apiError(w, r, http.StatusServiceUnavailable, "credential_storage_unavailable", "Protected credential storage is unavailable.")
-	default:
-		s.preferenceError(w, r, err)
+	if writeMappedError(w, r, err, localCredentialErrorRules) {
+		return
 	}
+	s.preferenceError(w, r, err)
 }
 
 func (s *Server) getLocalCredentials(w http.ResponseWriter, r *http.Request) {

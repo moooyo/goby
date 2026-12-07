@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/moooyo/goby/internal/activity"
+	"github.com/moooyo/goby/internal/catalogowner"
 	"github.com/moooyo/goby/internal/library"
 )
 
@@ -106,7 +107,7 @@ func (s *Store) initializeSchedules(ctx context.Context, startupAt time.Time, ba
 }
 
 func (s *Store) initializeSchedule(ctx context.Context, id, key string, startupAt time.Time) error {
-	return s.owner.WithOwnedTx(ctx, func(tx library.OwnedTx) error {
+	return s.owner.WithOwnedTx(ctx, func(tx catalogowner.OwnedTx) error {
 		definition, err := s.lockScheduledDefinition(tx, key)
 		if errors.Is(err, ErrNotFound) {
 			return nil
@@ -191,7 +192,7 @@ func (s *Store) dispatchOneSchedule(ctx context.Context, excluded ...string) (bo
 		return false, nil
 	}
 	processed := false
-	err := s.owner.WithOwnedTx(ctx, func(tx library.OwnedTx) error {
+	err := s.owner.WithOwnedTx(ctx, func(tx catalogowner.OwnedTx) error {
 		// Lock every supported definition in the same fixed order as Reconcile,
 		// before locking any trigger or run. Selecting across their due rules
 		// prevents one definition from starving the other when limit is one.
@@ -265,7 +266,7 @@ func (s *Store) dispatchOneSchedule(ctx context.Context, excluded ...string) (bo
 // the backing queue has no due work. Unavailable executors still admit normally
 // so unavailability stays visible, and system-event/startup/manual triggers are
 // unaffected.
-func (s *Store) shouldSkipEmptyScheduledRun(tx library.OwnedTx, key string) (bool, error) {
+func (s *Store) shouldSkipEmptyScheduledRun(tx catalogowner.OwnedTx, key string) (bool, error) {
 	var query string
 	switch key {
 	case library.TaskLocalMetadataIngestKey:
@@ -356,7 +357,7 @@ func (s *Store) nextEligibleDue(ctx context.Context, excluded []string) (*time.T
 	return next, nil
 }
 
-func (s *Store) lockScheduledDefinition(tx library.OwnedTx, key string) (Definition, error) {
+func (s *Store) lockScheduledDefinition(tx catalogowner.OwnedTx, key string) (Definition, error) {
 	if _, supported := library.TaskScanOptions(key); !supported {
 		if entry, exists := s.executors.lookup(key); !exists || entry.AutomaticDisabled {
 			return Definition{}, ErrNotFound
@@ -432,7 +433,7 @@ func summarizeScheduleDue(rule ScheduleRule, storedNext, through time.Time) (sch
 	return result, nil
 }
 
-func pauseSchedule(tx library.OwnedTx, id string, cause error) error {
+func pauseSchedule(tx catalogowner.OwnedTx, id string, cause error) error {
 	code := "invalid_schedule"
 	switch {
 	case errors.Is(cause, errCalendarMisfireLimit):
@@ -451,7 +452,7 @@ func pauseSchedule(tx library.OwnedTx, id string, cause error) error {
 	return nil
 }
 
-func advanceSchedule(tx library.OwnedTx, id string, due scheduleDueRange) error {
+func advanceSchedule(tx catalogowner.OwnedTx, id string, due scheduleDueRange) error {
 	if _, err := tx.Exec(`UPDATE task_triggers SET next_fire_at = $2,
         last_due_at = $3, updated_at = clock_timestamp() WHERE id = $1`, id, due.Next, due.Last); err != nil {
 		return fmt.Errorf("advance task schedule: %w", err)
@@ -459,7 +460,7 @@ func advanceSchedule(tx library.OwnedTx, id string, due scheduleDueRange) error 
 	return nil
 }
 
-func recordMissedOccurrences(tx library.OwnedTx, trigger Trigger, first, last time.Time, count int64) error {
+func recordMissedOccurrences(tx catalogowner.OwnedTx, trigger Trigger, first, last time.Time, count int64) error {
 	if count < 1 || last.Before(first) {
 		return ErrInconsistent
 	}
@@ -485,7 +486,7 @@ type scheduledOccurrenceReceipt struct {
 // The caller holds the definition and trigger locks, in that order. Admission,
 // occurrence identity, library snapshot, and rule advancement share its fenced
 // transaction; no public Start call can open a second owner transaction.
-func (s *Store) admitScheduledOccurrence(tx library.OwnedTx, definition Definition, trigger Trigger, due time.Time, source string, scope *systemEventScope) (scheduledOccurrenceReceipt, error) {
+func (s *Store) admitScheduledOccurrence(tx catalogowner.OwnedTx, definition Definition, trigger Trigger, due time.Time, source string, scope *systemEventScope) (scheduledOccurrenceReceipt, error) {
 	var receipt scheduledOccurrenceReceipt
 	err := tx.QueryRow(`SELECT run_id,disposition FROM task_occurrences
         WHERE trigger_id = $1 AND schedule_revision = $2 AND due_at = $3`,

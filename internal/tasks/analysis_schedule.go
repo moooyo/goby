@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/moooyo/goby/internal/catalogowner"
 	"github.com/moooyo/goby/internal/library"
 	"github.com/moooyo/goby/internal/systemevents"
 )
@@ -34,7 +35,7 @@ func analysisAutomation(key string) analysisAutomationPolicy {
 	}
 }
 
-func (s *Store) installAnalysisSchedules(tx library.OwnedTx) error {
+func (s *Store) installAnalysisSchedules(tx catalogowner.OwnedTx) error {
 	for _, key := range mediaAnalysisExecutionKeys() {
 		policy := analysisAutomation(key)
 		if policy.event == "" {
@@ -49,7 +50,7 @@ func (s *Store) installAnalysisSchedules(tx library.OwnedTx) error {
 
 // Definition revision and retained trigger history distinguish an untouched
 // definition from a schedule the administrator replaced or deliberately cleared.
-func (s *Store) installAnalysisSchedule(tx library.OwnedTx, key string, event systemevents.Event) error {
+func (s *Store) installAnalysisSchedule(tx catalogowner.OwnedTx, key string, event systemevents.Event) error {
 	if _, present := s.executors.lookup(key); !present {
 		return nil
 	}

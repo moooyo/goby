@@ -11,8 +11,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/moooyo/goby/internal/activity"
+	"github.com/moooyo/goby/internal/catalogowner"
 	"github.com/moooyo/goby/internal/identity"
-	"github.com/moooyo/goby/internal/library"
 	"github.com/moooyo/goby/internal/tasks"
 )
 
@@ -65,12 +65,12 @@ func (*BackupPolicyValidationError) Error() string { return "invalid automatic b
 
 type backupPolicyExecutor struct {
 	manager *Manager
-	owner   library.OwnedTransactions
+	owner   catalogowner.OwnedTransactions
 }
 
 // BackupPolicyTaskRegistration attaches a global executor to the existing
 // durable task scheduler. No timer or independent background worker is added.
-func (m *Manager) BackupPolicyTaskRegistration(owner library.OwnedTransactions) tasks.ExecutorRegistration {
+func (m *Manager) BackupPolicyTaskRegistration(owner catalogowner.OwnedTransactions) tasks.ExecutorRegistration {
 	executor := &backupPolicyExecutor{manager: m, owner: owner}
 	if m != nil {
 		m.mu.Lock()
@@ -101,7 +101,7 @@ func (executor *backupPolicyExecutor) Available() bool {
 // take the same lock before changing the credential, so a clear cannot race a
 // successful automatic-trigger replacement. Removing every rule remains possible
 // while backup tools, storage, or the saved credential are unavailable.
-func (executor *backupPolicyExecutor) ValidateTaskTriggers(tx library.OwnedTx, rules []tasks.ScheduleRule) error {
+func (executor *backupPolicyExecutor) ValidateTaskTriggers(tx catalogowner.OwnedTx, rules []tasks.ScheduleRule) error {
 	if len(rules) == 0 {
 		return nil
 	}

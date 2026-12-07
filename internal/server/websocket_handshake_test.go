@@ -125,15 +125,12 @@ func startBlockedHandshake(t *testing.T, app *Server, writer *blockingHandshakeW
 }
 
 func closeHandshakeRuntime(app *Server) <-chan struct{} {
-	// Use the same admission fence as closeSockets without constructing a
+	// Use the same admission fence as Server.Close without constructing a
 	// database-backed catalog: this test only exercises transport ownership.
-	app.sockets.mu.Lock()
-	app.sockets.closed = true
-	app.sockets.cancel()
-	app.sockets.mu.Unlock()
+	app.stopSockets()
 	done := make(chan struct{})
 	go func() {
-		app.sockets.wg.Wait()
+		app.waitSockets()
 		close(done)
 	}()
 	return done

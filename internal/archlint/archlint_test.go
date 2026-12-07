@@ -130,6 +130,20 @@ func TestPackageIsolationBoundaries(t *testing.T) {
 			modulePath + "/internal/providers",
 			modulePath + "/internal/server",
 		},
+		// Transaction ownership contract: zero internal package or transport/pool imports.
+		"internal/catalogowner": {
+			"os",
+			"net/http",
+			"database/sql",
+			"github.com/jackc/pgx/v5/pgxpool",
+			modulePath + "/internal",
+		},
+		// Managed settings and server policy: decoupled from internal/library via catalogowner.
+		"internal/settings": {
+			"net/http",
+			modulePath + "/internal/library",
+			modulePath + "/internal/server",
+		},
 	}
 
 	walkProductionGoFiles(t, root, func(relPath string, fset *token.FileSet, file *ast.File) {

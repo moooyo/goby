@@ -1,7 +1,6 @@
 package server
 
 import (
-	"errors"
 	"net/http"
 	"strconv"
 
@@ -19,13 +18,13 @@ func (s *Server) registerAdminNotificationDestinationRoutes(mux *http.ServeMux) 
 	mux.HandleFunc("POST /admin/v1/notification-destinations/{id}/test", s.requireAdmin(s.testAdminNotificationDestination))
 }
 
+var adminDestinationErrorRules = []domainErrorRule{
+	{[]error{notifications.ErrDestinationInactive}, http.StatusConflict, "notification_destination_inactive", "Save this destination again under an active administrator account before testing."},
+	{[]error{notifications.ErrDestinationNotFound}, http.StatusNotFound, "notification_destination_not_found", "The notification destination no longer exists."},
+}
+
 func (s *Server) adminDestinationError(w http.ResponseWriter, r *http.Request, err error) {
-	if errors.Is(err, notifications.ErrDestinationInactive) {
-		apiError(w, r, http.StatusConflict, "notification_destination_inactive", "Save this destination again under an active administrator account before testing.")
-		return
-	}
-	if errors.Is(err, notifications.ErrDestinationNotFound) {
-		apiError(w, r, http.StatusNotFound, "notification_destination_not_found", "The notification destination no longer exists.")
+	if writeMappedError(w, r, err, adminDestinationErrorRules) {
 		return
 	}
 	s.notificationError(w, r, err)

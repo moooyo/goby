@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/moooyo/goby/internal/catalogowner"
 	"github.com/moooyo/goby/internal/identity"
 	"github.com/moooyo/goby/internal/library"
 )
@@ -19,11 +20,11 @@ import (
 // through the same fenced transaction owner used by the scanner.
 type Store struct {
 	pool      *pgxpool.Pool
-	owner     library.OwnedTransactions
+	owner     catalogowner.OwnedTransactions
 	executors *ExecutorRegistry
 }
 
-func New(pool *pgxpool.Pool, owner library.OwnedTransactions, registries ...*ExecutorRegistry) (*Store, error) {
+func New(pool *pgxpool.Pool, owner catalogowner.OwnedTransactions, registries ...*ExecutorRegistry) (*Store, error) {
 	if pool == nil || owner == nil {
 		return nil, fmt.Errorf("%w: task pool and transaction owner are required", ErrInvalidInput)
 	}
@@ -55,7 +56,7 @@ func (s *Store) Reconcile(ctx context.Context) error {
 		}
 		definitions[index].id = id
 	}
-	return s.owner.WithOwnedTx(ctx, func(tx library.OwnedTx) error {
+	return s.owner.WithOwnedTx(ctx, func(tx catalogowner.OwnedTx) error {
 		for _, definition := range definitions {
 			_, err := tx.Exec(`INSERT INTO task_definitions
             (id, key, emby_key, name, description, category)
@@ -490,7 +491,7 @@ func normalizeChild(value *Child) {
 
 // The explicit adapter changes only the query signature. It cannot expose a
 // connection or replace the owned transaction's protected context.
-type authorizationTx struct{ tx library.OwnedTx }
+type authorizationTx struct{ tx catalogowner.OwnedTx }
 
 func (adapter authorizationTx) QueryRow(_ context.Context, statement string, args ...any) pgx.Row {
 	return adapter.tx.QueryRow(statement, args...)
@@ -498,7 +499,7 @@ func (adapter authorizationTx) QueryRow(_ context.Context, statement string, arg
 
 var _ identity.AuthorizationTx = authorizationTx{}
 
-func checkActor(tx library.OwnedTx, actor Actor, lock bool) error {
+func checkActor(tx catalogowner.OwnedTx, actor Actor, lock bool) error {
 	return identity.CheckAdministrator(context.Background(), authorizationTx{tx: tx}, actor.Principal, actor.Audience, lock)
 }
 

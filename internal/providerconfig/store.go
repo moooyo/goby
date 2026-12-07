@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/moooyo/goby/internal/activity"
+	"github.com/moooyo/goby/internal/catalogowner"
 	"github.com/moooyo/goby/internal/config"
 	"github.com/moooyo/goby/internal/database"
 	"github.com/moooyo/goby/internal/identity"
@@ -105,6 +106,28 @@ func (s *Store) Effective() config.OnlineProvidersConfig {
 		return config.OnlineProvidersConfig{}
 	}
 	return current.effective
+}
+
+// Revision reads the current persisted provider configuration revision.
+func (s *Store) Revision(ctx context.Context) (string, error) {
+	if s == nil || s.pool == nil {
+		return "", ErrUnavailable
+	}
+	var current string
+	if err := s.pool.QueryRow(ctx, `SELECT revision::text FROM provider_configuration WHERE id=1`).Scan(&current); err != nil {
+		return "", err
+	}
+	return current, nil
+}
+
+// LockRevision locks the provider_configuration singleton FOR SHARE inside an
+// active catalog owner transaction and returns its persisted revision.
+func (s *Store) LockRevision(tx catalogowner.OwnedTx) (string, error) {
+	var current string
+	if err := tx.QueryRow(`SELECT revision::text FROM provider_configuration WHERE id=1 FOR SHARE`).Scan(&current); err != nil {
+		return "", err
+	}
+	return current, nil
 }
 
 func (s *Store) Get(ctx context.Context, actor identity.Principal) (View, error) {

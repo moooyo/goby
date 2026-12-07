@@ -4,14 +4,14 @@ import (
 	"strconv"
 
 	"github.com/moooyo/goby/internal/activity"
+	"github.com/moooyo/goby/internal/catalogowner"
 	"github.com/moooyo/goby/internal/identity"
-	"github.com/moooyo/goby/internal/library"
 )
 
 // Record only persisted choices and their field names. Neither configured names
 // nor deployment values enter the activity payload. The owner's final fresh
 // authorization check follows this insert before the common COMMIT.
-func recordSettingsActivity(tx library.OwnedTx, actor Actor, previous, changed settingsRecord) error {
+func recordSettingsActivity(tx catalogowner.OwnedTx, actor Actor, previous, changed settingsRecord) error {
 	source := activity.SourceNative
 	if actor.Audience == identity.AdministratorEmby {
 		source = activity.SourceEmby

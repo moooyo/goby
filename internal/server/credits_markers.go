@@ -2,7 +2,6 @@ package server
 
 import (
 	"encoding/json"
-	"errors"
 	"net/http"
 
 	"github.com/moooyo/goby/internal/identity"
@@ -73,10 +72,10 @@ func decodeCreditsEdit(raw []byte, reset bool) (library.CreditsEdit, error) {
 	return edit, nil
 }
 
+var creditsErrorRules = []domainErrorRule{
+	{[]error{library.ErrCreditsRevisionConflict}, http.StatusConflict, "credits_revision_conflict", "The credits or media source changed. Reload the current values before editing."},
+}
+
 func (s *Server) creditsError(w http.ResponseWriter, r *http.Request, err error) {
-	if errors.Is(err, library.ErrCreditsRevisionConflict) {
-		apiError(w, r, http.StatusConflict, "credits_revision_conflict", "The credits or media source changed. Reload the current values before editing.")
-		return
-	}
-	s.libraryError(w, r, err)
+	s.writeLibraryError(w, r, err, creditsErrorRules)
 }

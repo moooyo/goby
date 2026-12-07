@@ -286,15 +286,18 @@ func (b *detachedMetadataUploadBody) Close() error {
 	return err
 }
 
+var detachedMetadataErrorRules = []domainErrorRule{
+	{[]error{library.ErrDetachedMetadataArchiveInvalid}, http.StatusBadRequest, "invalid_archive", "The metadata archive could not be verified. Ensure it is an intact Goby detached metadata backup."},
+	{[]error{library.ErrBusy}, http.StatusConflict, "operation_busy", "Another detached metadata synchronization or restore operation is already in progress."},
+}
+
 func (s *Server) detachedMetadataError(w http.ResponseWriter, r *http.Request, err error) {
-	switch {
-	case errors.Is(err, library.ErrDetachedMetadataArchiveInvalid):
-		apiError(w, r, http.StatusBadRequest, "invalid_archive", "The metadata archive could not be verified. Ensure it is an intact Goby detached metadata backup.")
-	case errors.Is(err, library.ErrBusy):
-		apiError(w, r, http.StatusConflict, "operation_busy", "Another detached metadata synchronization or restore operation is already in progress.")
-	case errors.Is(err, library.ErrUnavailable) && !s.library.DetachedMetadataEnabled():
-		apiError(w, r, http.StatusServiceUnavailable, "detached_metadata_disabled", "Detached metadata storage is not configured on this server.")
-	default:
-		s.libraryError(w, r, err)
+	if writeMappedError(w, r, err, detachedMetadataErrorRules) {
+		return
 	}
+	if errors.Is(err, library.ErrUnavailable) && !s.library.DetachedMetadataEnabled() {
+		apiError(w, r, http.StatusServiceUnavailable, "detached_metadata_disabled", "Detached metadata storage is not configured on this server.")
+		return
+	}
+	s.libraryError(w, r, err)
 }

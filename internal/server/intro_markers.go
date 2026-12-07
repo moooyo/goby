@@ -3,7 +3,6 @@ package server
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"sort"
@@ -117,12 +116,12 @@ func decodeIntroEdit(raw []byte, reset bool) (library.IntroEdit, error) {
 	return edit, nil
 }
 
+var introErrorRules = []domainErrorRule{
+	{[]error{library.ErrIntroRevisionConflict}, http.StatusConflict, "intro_revision_conflict", "The intro or media source changed. Reload the current values before editing."},
+}
+
 func (s *Server) introError(w http.ResponseWriter, r *http.Request, err error) {
-	if errors.Is(err, library.ErrIntroRevisionConflict) {
-		apiError(w, r, http.StatusConflict, "intro_revision_conflict", "The intro or media source changed. Reload the current values before editing.")
-		return
-	}
-	s.libraryError(w, r, err)
+	s.writeLibraryError(w, r, err, introErrorRules)
 }
 
 // Emby represents an interval with two ChapterInfo marker positions. The
