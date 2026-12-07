@@ -10,10 +10,10 @@ import (
 )
 
 func generatedSourceRangeTestPlan() Plan {
-	return Plan{Container: "ts", VideoCodec: "h264", VideoStreamIndex: 0, AudioStreamIndex: -1,
+	return mustCaptureTestPlan(Plan{Container: "ts", VideoCodec: "h264", VideoStreamIndex: 0, AudioStreamIndex: -1,
 		Width: 160, Height: 96, FrameRate: 25, VideoBitrate: 256000, DurationTicks: 120 * ticksPerSecond,
 		StartTicks: 90 * ticksPerSecond, SegmentSeconds: 6,
-		HLS: HLSPlan{SegmentType: "mpegts", Window: HLSWindow{EndTicks: 96 * ticksPerSecond, StartNumber: 15, RequireInputEvidence: true}}}
+		HLS: HLSPlan{SegmentType: "mpegts", Window: HLSWindow{EndTicks: 96 * ticksPerSecond, StartNumber: 15, RequireInputEvidence: true}}}, 1)
 }
 
 func generatedSourceRangeFrameJSON(pts, duration int64) string {

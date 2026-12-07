@@ -64,13 +64,13 @@ func TestCacheMaintenanceAccountsRenameBatchesWithoutEarlyReadiness(t *testing.T
 		t.Fatal(err)
 	}
 	directory := filepath.Join(cache.RootPath(), cacheTestJobA)
-	writeCacheTestFile(t, filepath.Join(directory, "segment-0.ts.tmp"), "payload")
+	writeCacheTestFile(t, filepath.Join(directory, "segment-000000.ts.tmp"), "payload")
 	writeCacheTestFile(t, filepath.Join(directory, "main.m3u8"), "playlist")
 	initial := cacheMaintenanceUntilKnown(t, cache, cacheTestJobA, Plan{}, 32)
 	if initial.bytes != 15 || initial.ready {
 		t.Fatalf("temporary output accounting = %+v", initial)
 	}
-	if err := os.Rename(filepath.Join(directory, "segment-0.ts.tmp"), filepath.Join(directory, "segment-0.ts")); err != nil {
+	if err := os.Rename(filepath.Join(directory, "segment-000000.ts.tmp"), filepath.Join(directory, "segment-000000.ts")); err != nil {
 		t.Fatal(err)
 	}
 	partial, err := cache.MaintainPlanJob(cacheTestJobA, Plan{}, 6)
@@ -285,17 +285,17 @@ func TestCacheMaintenanceRenameAliasesHaveOneInodeCharge(t *testing.T) {
 		t.Fatal(err)
 	}
 	directory := filepath.Join(cache.RootPath(), cacheTestJobA)
-	writeCacheTestFile(t, filepath.Join(directory, "segment-0.ts.tmp"), string(make([]byte, 200)))
+	writeCacheTestFile(t, filepath.Join(directory, "segment-000000.ts.tmp"), string(make([]byte, 200)))
 	writeCacheTestFile(t, filepath.Join(directory, "main.m3u8"), "playlist")
 	initial := cacheMaintenanceUntilKnown(t, cache, cacheTestJobA, Plan{}, 32)
-	if err := os.Rename(filepath.Join(directory, "segment-0.ts.tmp"), filepath.Join(directory, "segment-0.ts")); err != nil {
+	if err := os.Rename(filepath.Join(directory, "segment-000000.ts.tmp"), filepath.Join(directory, "segment-000000.ts")); err != nil {
 		t.Fatal(err)
 	}
 	cache.mu.RLock()
 	job := cache.lockJob(cacheTestJobA)
 	s := cacheMaintenanceInventory(t, cache, cacheTestJobA)
 	// Deliberately resolve TO before FROM, as a bounded dirty-name batch can.
-	resolved, err := cache.inspectInventoryName(s, "segment-0.ts")
+	resolved, err := cache.inspectInventoryName(s, "segment-000000.ts")
 	charged, aliases := s.bytes, len(s.files)
 	cache.unlockJob(cacheTestJobA, job)
 	cache.mu.RUnlock()
@@ -318,7 +318,7 @@ func TestCacheMaintenanceLifecycleReleasesEveryObserver(t *testing.T) {
 				if err := cache.CreateJob(id); err != nil {
 					t.Fatal(err)
 				}
-				writeCacheTestFile(t, filepath.Join(cache.RootPath(), id, "segment-0.ts"), "payload")
+				writeCacheTestFile(t, filepath.Join(cache.RootPath(), id, "segment-000000.ts"), "payload")
 				cacheMaintenanceUntilKnown(t, cache, id, Plan{}, 32)
 				observers = append(observers, cacheMaintenanceInventory(t, cache, id))
 			}
@@ -379,7 +379,7 @@ func TestCacheMaintenanceRetainedCapacity(t *testing.T) {
 		m.maintainJobs(true)
 	}
 	for _, job := range m.jobs {
-		handle, err := m.TryOpen(job.record.Spec.Scope, job.record.ID, "segment-0.ts")
+		handle, err := m.TryOpen(job.record.Spec.Scope, job.record.ID, "segment-000000.ts")
 		if err != nil {
 			t.Fatalf("retained job lookup under a %d-FD limit: %v", limit.Cur, err)
 		}

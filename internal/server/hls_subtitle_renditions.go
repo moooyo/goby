@@ -40,9 +40,6 @@ func hlsSubtitleRequestView(values map[string]string, session *hlsSession) (play
 	}
 	view := session.subtitleView
 	if !view.SelectionSet {
-		if session.key.plan.Subtitle.Mode == "hls" {
-			view.OffsetTicks = session.key.plan.Subtitle.OffsetTicks
-		}
 		var err error
 		view, err = playback.HLSSubtitleViewFor(session.key.plan, nil, view.OffsetTicks)
 		if err != nil {

@@ -1,8 +1,6 @@
 package transcode
 
 import (
-	"encoding/json"
-	"errors"
 	"slices"
 	"strconv"
 	"strings"
@@ -43,7 +41,7 @@ func TestNativeCPUThreadsAndX264OptionsReachEveryVideoOutput(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					args, err := BuildArgs(plan, 64)
+					args, err := BuildArgs(plan)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -77,49 +75,6 @@ func TestNativeCPUThreadsAndX264OptionsReachEveryVideoOutput(t *testing.T) {
 	}
 }
 
-func TestExecutionVersionOneRetainsJSONAndCommandIdentity(t *testing.T) {
-	plan := commandPlan()
-	legacyArgs, err := BuildArgs(plan, 3)
-	if err != nil {
-		t.Fatal(err)
-	}
-	plan.ExecutionVersion, plan.Execution = LegacyExecutionVersion, legacyExecutionDefaults(3)
-	encoded, err := json.Marshal(plan)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, field := range []string{"ThreadCount", "X264Options", "DownMixAudioBoost", "SourceAudioChannels", "SoftwareToneMapOptions"} {
-		if strings.Contains(string(encoded), field) {
-			t.Fatalf("version one acquired a new identity field %s: %s", field, encoded)
-		}
-	}
-	var restored Plan
-	if err := json.Unmarshal(encoded, &restored); err != nil || restored != plan {
-		t.Fatal("version one did not round trip unchanged")
-	}
-	args, err := BuildArgs(restored, 64)
-	if err != nil || !slices.Equal(args, legacyArgs) {
-		t.Fatalf("version one command identity changed: %v: %v", args, err)
-	}
-	for name, mutate := range map[string]func(*Plan){
-		"new preset":      func(p *Plan) { p.Execution.H264.Preset = "faster" },
-		"new CRF":         func(p *Plan) { p.Execution.H264.CRF = 1 },
-		"codec threads":   func(p *Plan) { p.Execution.H264.ThreadCountSet = true },
-		"x264 options":    func(p *Plan) { p.Execution.H264.X264Options = "subme=0" },
-		"boost":           func(p *Plan) { p.Execution.DownMixAudioBoost = 2 },
-		"source channels": func(p *Plan) { p.SourceAudioChannels = 6 },
-		"tone algorithm":  func(p *Plan) { p.Execution.SoftwareToneMapOptions = DefaultSoftwareToneMapOptions() },
-	} {
-		t.Run(name, func(t *testing.T) {
-			invalid := plan
-			mutate(&invalid)
-			if !errors.Is(ValidatePlan(invalid), ErrInvalidPlan) {
-				t.Fatal("new execution field was admitted into a historical version")
-			}
-		})
-	}
-}
-
 func TestDownMixBoostRequiresActualSurroundToStereoEncoding(t *testing.T) {
 	for _, output := range []string{"legacy-hls", "generated-fmp4", "adaptive", "progressive", "audio"} {
 		t.Run(output, func(t *testing.T) {
@@ -134,7 +89,7 @@ func TestDownMixBoostRequiresActualSurroundToStereoEncoding(t *testing.T) {
 			if err != nil || boosted.SourceAudioChannels != 6 || boosted.Execution.DownMixAudioBoost != 2 {
 				t.Fatalf("actual downmix was not captured: %+v: %v", boosted, err)
 			}
-			args, err := BuildArgs(boosted, 1)
+			args, err := BuildArgs(boosted)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -194,7 +149,7 @@ func TestDownMixBoostPreservesAudioSampleSeekFilter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	args, err := BuildArgs(captured, 1)
+	args, err := BuildArgs(captured)
 	expected := strings.Replace(original, "aresample=48000", "aresample=48000:ochl=stereo:rematrix_volume=2:tsf=fltp", 1)
 	if err != nil || !hasArgumentPair(args, "-af", expected) {
 		t.Fatalf("downmix gain replaced the exact source-sample trim or resample clock: %v: %v", args, err)

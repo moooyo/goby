@@ -7,8 +7,8 @@ import (
 )
 
 func liveTestPlan() Plan {
-	return Plan{SourceMode: "stream", Container: "ts", VideoCodec: "h264", AudioCodec: "aac", VideoStreamIndex: 0, AudioStreamIndex: 1,
-		Width: 160, Height: 90, FrameRate: 25, VideoBitrate: 300000, AudioBitrate: 64000, AudioChannels: 1, AudioSampleRate: 48000, SegmentSeconds: 1, HLS: HLSPlan{SegmentType: "mpegts"}}
+	return mustCaptureTestPlan(Plan{SourceMode: "stream", Container: "ts", VideoCodec: "h264", AudioCodec: "aac", VideoStreamIndex: 0, AudioStreamIndex: 1,
+		Width: 160, Height: 90, FrameRate: 25, VideoBitrate: 300000, AudioBitrate: 64000, AudioChannels: 1, AudioSampleRate: 48000, SegmentSeconds: 1, HLS: HLSPlan{SegmentType: "mpegts"}}, 1)
 }
 
 func TestLiveJournalRequiresOrderedCompleteBoundedRecords(t *testing.T) {
@@ -45,7 +45,7 @@ func TestLiveCommandsUseJournalsAndOneContinuousPrimaryInput(t *testing.T) {
 			p.Container = "mp4"
 		}
 		p.SourceFormatStartKnown, p.SourceFormatStartTicks = true, 14_000_000
-		args, err := BuildArgs(p, 1)
+		args, err := BuildArgs(p)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -75,7 +75,7 @@ func TestLiveLadderUsesDistinctJournalsAndFixedClockSlots(t *testing.T) {
 	p.HLS.RenditionCount = 2
 	p.HLS.Renditions[0] = HLSRendition{Width: 160, Height: 90, VideoBitrate: 300000}
 	p.HLS.Renditions[1] = HLSRendition{Width: 96, Height: 54, VideoBitrate: 160000}
-	args, err := BuildArgs(p, 1)
+	args, err := BuildArgs(p)
 	if err != nil {
 		t.Fatal(err)
 	}

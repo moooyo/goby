@@ -95,10 +95,6 @@ func ValidateSubtitlePlan(p Plan) error {
 		return invalid()
 	}
 	switch s.Mode {
-	case "hls":
-		if !text || p.OutputMode != "" || s.FontStreams != "" {
-			return invalid()
-		}
 	case "burn":
 		decode, encode := hardwareSelection(p.Hardware)
 		// An unbounded text input cannot be reopened by the finite ASS asset

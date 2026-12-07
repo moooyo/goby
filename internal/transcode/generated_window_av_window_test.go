@@ -44,7 +44,7 @@ func generatedAVWindowTestPlan(segmentType string, renditions int, start, end in
 		p.AudioChannels = 2
 		p.AudioSampleRate = 48_000
 	}
-	return p
+	return mustCaptureTestPlan(p, 1)
 }
 
 func TestGeneratedWindowFrameRateAndTimeline(t *testing.T) {
@@ -110,7 +110,7 @@ func TestGeneratedWindowAVBuildArgs(t *testing.T) {
 	if GeneratedWindowClosureEligible(slot0) {
 		t.Fatal("A/V rational plan must not claim strict v1/v2 video-only closure eligibility")
 	}
-	args0, err := BuildArgs(slot0, 1)
+	args0, err := BuildArgs(slot0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +124,7 @@ func TestGeneratedWindowAVBuildArgs(t *testing.T) {
 
 	// Distant slot 15 in fMP4 ABR uses -ss, -output_ts_offset, avoid_negative_ts=disabled, and frag_discont.
 	slot15 := generatedAVWindowTestPlan("fmp4", 2, 900_900_000, 960_960_000, 15, 24000.0/1001.0, true)
-	args15, err := BuildArgs(slot15, 2)
+	args15, err := BuildArgs(slot15)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +141,7 @@ func TestGeneratedWindowAVBuildArgs(t *testing.T) {
 
 	// Tail slot omits -frames:v so non-integral real-world tail durations finish cleanly at EOF.
 	tail := generatedAVWindowTestPlan("fmp4", 0, 960_960_000, 1_001_000_000, 16, 24000.0/1001.0, true)
-	argsTail, err := BuildArgs(tail, 1)
+	argsTail, err := BuildArgs(tail)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -364,13 +364,14 @@ func TestGeneratedWindowAVHardwareCodecsAndVideoFilters(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			p := generatedAVWindowTestPlan("fmp4", 0, 900_900_000, 960_960_000, 15, 24000.0/1001.0, true)
 			tc.mutate(&p)
+			p = mustCaptureTestPlan(p, 2)
 			if !GeneratedWindowAVEligible(p) || !GeneratedWindowAVNativeClockEligible(p) {
 				t.Fatalf("expected V3 eligibility for %+v", p)
 			}
 			if GeneratedWindowClosureEligible(p) {
 				t.Fatalf("hardware/filtered/AV plan must not claim strict V1/V2 video-only closure")
 			}
-			args, err := BuildArgs(p, 2)
+			args, err := BuildArgs(p)
 			if err != nil {
 				t.Fatalf("BuildArgs failed: %v", err)
 			}
@@ -461,7 +462,7 @@ func TestGeneratedWindowAVAudioCopyAndSidecarSubtitles(t *testing.T) {
 	if !GeneratedWindowAVEligible(slot0) || !GeneratedWindowAVNativeClockEligible(slot0) || GeneratedWindowClosureEligible(slot0) {
 		t.Fatalf("expected V3 eligibility for audio copy + sidecar subtitles: %+v", slot0)
 	}
-	args0, err := BuildArgs(slot0, 1)
+	args0, err := BuildArgs(slot0)
 	if err != nil {
 		t.Fatalf("BuildArgs slot 0 audio copy failed: %v", err)
 	}
@@ -470,15 +471,15 @@ func TestGeneratedWindowAVAudioCopyAndSidecarSubtitles(t *testing.T) {
 		t.Fatalf("unexpected slot 0 audio copy args: %v", args0)
 	}
 
-	// Slot 15 audio copy + legacy Subtitle.Mode="hls" on MPEG-TS.
+	// Slot 15 audio copy + sidecar HLS subtitle on MPEG-TS.
 	slot15TS := generatedAVWindowTestPlan("mpegts", 0, 900_900_000, 960_960_000, 15, 24000.0/1001.0, false)
 	slot15TS.AudioStreamIndex = 1
 	slot15TS.AudioCodec = "copy"
-	slot15TS.Subtitle = SubtitlePlan{Mode: "hls", StreamIndex: 2, Codec: "subrip"}
+	slot15TS.HLS.Subtitles = HLSSubtitlePlan{Count: 1, Tracks: [MaxHLSSubtitleTracks]HLSSubtitleTrack{{StreamIndex: 2, Codec: "subrip"}}}
 	if !GeneratedWindowAVEligible(slot15TS) || !GeneratedWindowAVNativeClockEligible(slot15TS) {
-		t.Fatalf("expected V3 eligibility for MPEG-TS audio copy + legacy HLS subtitle: %+v", slot15TS)
+		t.Fatalf("expected V3 eligibility for MPEG-TS audio copy + HLS subtitle: %+v", slot15TS)
 	}
-	args15TS, err := BuildArgs(slot15TS, 1)
+	args15TS, err := BuildArgs(slot15TS)
 	if err != nil {
 		t.Fatalf("BuildArgs slot 15 TS audio copy failed: %v", err)
 	}
@@ -687,7 +688,7 @@ func TestGeneratedWindowAVBurnSubtitles(t *testing.T) {
 			if GeneratedWindowClosureEligible(p) {
 				t.Fatalf("burn-in subtitle plan must not claim strict V1/V2 video-only closure")
 			}
-			args, err := BuildArgs(p, 2)
+			args, err := BuildArgs(p)
 			if err != nil {
 				t.Fatalf("BuildArgs failed: %v", err)
 			}

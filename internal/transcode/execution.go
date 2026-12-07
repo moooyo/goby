@@ -38,10 +38,7 @@ type ExecutionOptions struct {
 	SoftwareToneMapOptions SoftwareToneMapOptions `json:"SoftwareToneMapOptions,omitzero"`
 }
 
-const (
-	LegacyExecutionVersion = 1
-	ExecutionVersion       = 2
-)
+const ExecutionVersion = 2
 
 // DefaultExecutionOptions preserves the historical command policy. A zero
 // deployment thread value selects two; other values are validated separately.
@@ -128,7 +125,9 @@ func CaptureExecution(plan Plan, options ExecutionOptions) (Plan, error) {
 			return plan, ErrToneMappingDisabled
 		}
 	}
-	canonical := legacyExecutionDefaults(options.Threads)
+	canonical := DefaultExecutionOptions(options.Threads)
+	canonical.DownMixAudioBoost = 0
+	canonical.SoftwareToneMapOptions = SoftwareToneMapOptions{}
 	if plan.VideoFilters.ToneMap != "" && plan.VideoFilters.Backend == "" {
 		canonical.SoftwareToneMapOptions = options.SoftwareToneMapOptions
 		if canonical.SoftwareToneMapOptions == (SoftwareToneMapOptions{}) {
@@ -172,52 +171,13 @@ func CaptureExecution(plan Plan, options ExecutionOptions) (Plan, error) {
 	return plan, nil
 }
 
-func legacyExecutionDefaults(threads int) ExecutionOptions {
-	value := DefaultExecutionOptions(threads)
-	value.DownMixAudioBoost = 0
-	value.SoftwareToneMapOptions = SoftwareToneMapOptions{}
-	return value
-}
-
 func appliesDownMixBoost(plan Plan, boost float64) bool {
 	channels, _ := progressiveAudioDimensions(plan)
 	return boost != 0 && boost != 1 && plan.AudioStreamIndex >= 0 && plan.AudioCodec != "" &&
 		plan.AudioCodec != "copy" && channels == 2 && plan.SourceAudioChannels > 2
 }
 
-func validateLegacyExecution(plan Plan) error {
-	options := plan.Execution
-	if plan.SourceAudioChannels != 0 || options.DownMixAudioBoost != 0 || options.SoftwareToneMapOptions != (SoftwareToneMapOptions{}) || options.Threads < 1 || options.Threads > maxThreads {
-		return fmt.Errorf("%w: legacy execution fields", ErrInvalidPlan)
-	}
-	for _, quality := range []CPUQuality{options.H264, options.HEVC} {
-		if quality.Preset != "veryfast" && quality.Preset != "fast" && quality.Preset != "medium" && quality.Preset != "slow" ||
-			quality.RateControl != "bitrate" && quality.RateControl != "capped_crf" || quality.CRF < 18 || quality.CRF > 35 ||
-			quality.ThreadCount != 0 || quality.ThreadCountSet || quality.X264Options != "" {
-			return fmt.Errorf("%w: legacy CPU options", ErrInvalidPlan)
-		}
-	}
-	canonical, err := CaptureExecution(plan, options)
-	canonical.Execution.SoftwareToneMapOptions = SoftwareToneMapOptions{}
-	if err != nil || canonical.Execution != options {
-		return fmt.Errorf("%w: noncanonical legacy execution options", ErrInvalidPlan)
-	}
-	return nil
-}
-
-// validateExecutionPlan deliberately admits an entirely absent legacy context.
-// It never fills historical records: their execution thread count is unknown.
-// Managers capture a legacy caller's default only before creating a new job.
 func validateExecutionPlan(plan Plan) error {
-	if plan.ExecutionVersion == 0 {
-		if plan.Execution != (ExecutionOptions{}) || plan.SourceAudioChannels != 0 {
-			return fmt.Errorf("%w: unversioned execution options", ErrInvalidPlan)
-		}
-		return nil
-	}
-	if plan.ExecutionVersion == LegacyExecutionVersion {
-		return validateLegacyExecution(plan)
-	}
 	if plan.ExecutionVersion != ExecutionVersion {
 		return fmt.Errorf("%w: execution version", ErrInvalidPlan)
 	}
@@ -228,18 +188,10 @@ func validateExecutionPlan(plan Plan) error {
 	return nil
 }
 
-// ExecutionThreads returns the immutable admission value for current plans.
-// The explicit argument is used only by legacy direct runner callers, never to
-// reinterpret an already captured plan or reconstruct an old durable record.
-func ExecutionThreads(plan Plan, legacyThreads int) (int, error) {
+// ExecutionThreads returns the immutable admission thread count for a validated plan.
+func ExecutionThreads(plan Plan) (int, error) {
 	if err := validateExecutionPlan(plan); err != nil {
 		return 0, err
 	}
-	if plan.ExecutionVersion == LegacyExecutionVersion || plan.ExecutionVersion == ExecutionVersion {
-		return plan.Execution.Threads, nil
-	}
-	if legacyThreads < 1 || legacyThreads > maxThreads {
-		return 0, ErrInvalidThreads
-	}
-	return legacyThreads, nil
+	return plan.Execution.Threads, nil
 }

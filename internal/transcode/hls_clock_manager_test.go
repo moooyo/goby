@@ -8,7 +8,7 @@ import (
 
 func TestHLSClockEvidenceRequiresExactScopeAndLiveProducer(t *testing.T) {
 	scope := Scope{UserID: "owner", AuthSessionID: "auth", DeviceID: "device", PlaySessionID: "play", ItemID: "item", SourceID: "source"}
-	plan := Plan{Subtitle: SubtitlePlan{Mode: "hls", Codec: "subrip", StreamIndex: 2}}
+	plan := Plan{HLS: HLSPlan{Subtitles: HLSSubtitlePlan{Count: 1, Tracks: [MaxHLSSubtitleTracks]HLSSubtitleTrack{{StreamIndex: 2, Codec: "subrip"}}}}}
 	clock := HLSMuxClock{PTS: 7, TimeBaseNumerator: 1, TimeBaseDenominator: 90000}
 	job := &managedJob{record: Record{ID: "job", Spec: Spec{Scope: scope, Plan: plan}, State: "running"}, ready: true, changed: make(chan struct{})}
 	job.hlsClocks[0], job.hlsClockKnown[0] = clock, true

@@ -12,7 +12,7 @@ import (
 
 func TestHLSClockObserverSeparatesConcurrentRenditionPipes(t *testing.T) {
 	plan := adaptiveHLSPlan()
-	plan.Subtitle = SubtitlePlan{Mode: "hls", Codec: "subrip", StreamIndex: 2}
+	plan.HLS.Subtitles = HLSSubtitlePlan{Count: 1, Tracks: [MaxHLSSubtitleTracks]HLSSubtitleTrack{{StreamIndex: 2, Codec: "subrip"}}}
 	clocks := make(chan HLSMuxClock, 2)
 	observer, err := newHLSClockObserver(plan, func(progress Progress) { clocks <- *progress.HLSClock }, nil)
 	if err != nil {

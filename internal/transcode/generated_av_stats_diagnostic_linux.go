@@ -182,11 +182,11 @@ func runGeneratedAVStatsDiagnostic(ctx context.Context, executable, directory st
 	if ctx == nil || source == nil || !emptyOutputDirectory(directory) {
 		return result, nil, ErrInvalidOptions
 	}
-	threads, err := ExecutionThreads(plan, threads)
+	threads, err := ExecutionThreads(plan)
 	if err != nil {
 		return result, nil, err
 	}
-	baselineArgs, err := BuildArgs(plan, threads)
+	baselineArgs, err := BuildArgs(plan)
 	if err != nil {
 		return result, nil, err
 	}

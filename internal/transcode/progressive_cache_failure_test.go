@@ -96,9 +96,7 @@ func TestProgressiveReaderReleasesCompletedJobAfterGlobalCacheFailure(t *testing
 	})
 	var records []Record
 	for index := 1; index <= 2; index++ {
-		spec := managerTestSpec(index)
-		spec.Plan = Plan{OutputMode: "progressive", Container: "mp3", VideoStreamIndex: -1, AudioStreamIndex: 0,
-			AudioCodec: "mp3", AudioBitrate: 128000, AudioChannels: 2, AudioSampleRate: 44100, DurationTicks: 600 * ticksPerSecond}
+		spec := progressiveTestSpec(index)
 		record, err := m.Ensure(context.Background(), spec, managerTestInput(t))
 		if err != nil {
 			t.Fatal(err)

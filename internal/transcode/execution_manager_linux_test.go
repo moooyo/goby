@@ -60,13 +60,10 @@ func TestManagerCapturesExecutionBeforeQueueAndRetainsItAtLaunch(t *testing.T) {
 	if err := manager.Cancel(context.Background(), second.Scope); err != nil {
 		t.Fatal(err)
 	}
-	legacy := managerTestSpec(3)
-	created, err := manager.Ensure(context.Background(), legacy, managerTestInput(t))
-	if err != nil || created.Spec.Plan.ExecutionVersion != ExecutionVersion || created.Spec.Plan.Execution.Threads != 11 {
-		t.Fatalf("new legacy caller admission was not explicitly captured: %v", err)
-	}
-	if got := await(); got.threads != 11 || got.plan.Execution.Threads != 11 {
-		t.Fatal("legacy admission did not preserve its captured default")
+	unversioned := managerTestSpec(3)
+	unversioned.Plan.ExecutionVersion, unversioned.Plan.Execution = 0, ExecutionOptions{}
+	if _, err := manager.Ensure(context.Background(), unversioned, managerTestInput(t)); !errors.Is(err, ErrInvalidPlan) {
+		t.Fatalf("unversioned plan was accepted by manager: %v", err)
 	}
 }
 

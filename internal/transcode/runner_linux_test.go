@@ -372,12 +372,12 @@ func TestRunActualFFmpegEncodeRemuxAndAudioOnly(t *testing.T) {
 			p.DurationTicks, p.SegmentSeconds = 8*ticksPerSecond, 2
 			p.Width, p.Height = 128, 72
 			if mode == "remux" {
-				p = Plan{Container: "ts", VideoCodec: "copy", AudioCodec: "copy", VideoStreamIndex: 0, AudioStreamIndex: 1,
-					DurationTicks: 8 * ticksPerSecond, SegmentSeconds: 2}
+				p = mustCaptureTestPlan(Plan{Container: "ts", VideoCodec: "copy", AudioCodec: "copy", VideoStreamIndex: 0, AudioStreamIndex: 1,
+					DurationTicks: 8 * ticksPerSecond, SegmentSeconds: 2}, 1)
 			}
 			if mode == "audio" {
-				p = Plan{Container: "ts", AudioCodec: "mp3", VideoStreamIndex: -1, AudioStreamIndex: 1,
-					AudioChannels: 1, AudioBitrate: 96_000, DurationTicks: 8 * ticksPerSecond, SegmentSeconds: 2}
+				p = mustCaptureTestPlan(Plan{Container: "ts", AudioCodec: "mp3", VideoStreamIndex: -1, AudioStreamIndex: 1,
+					AudioChannels: 1, AudioBitrate: 96_000, DurationTicks: 8 * ticksPerSecond, SegmentSeconds: 2}, 1)
 			}
 			output := t.TempDir()
 			var last Progress
@@ -698,7 +698,7 @@ func TestRunActualVODSeekPreservesGlobalTimeline(t *testing.T) {
 				var fullPlaylist MediaPlaylist
 				var fullManifestPath string
 				for _, first := range []int{0, 1} {
-					p := Plan{Container: "ts", VideoCodec: "copy", AudioCodec: "copy", VideoStreamIndex: 0, AudioStreamIndex: 1, DurationTicks: duration, SegmentSeconds: 3, SegmentMode: "vod", SegmentStartNumber: first, StartTicks: timeline.Segments[first].StartTicks, EndTicks: timeline.Segments[last].StartTicks + timeline.Segments[last].DurationTicks}
+					p := mustCaptureTestPlan(Plan{Container: "ts", VideoCodec: "copy", AudioCodec: "copy", VideoStreamIndex: 0, AudioStreamIndex: 1, DurationTicks: duration, SegmentSeconds: 3, SegmentMode: "vod", SegmentStartNumber: first, StartTicks: timeline.Segments[first].StartTicks, EndTicks: timeline.Segments[last].StartTicks + timeline.Segments[last].DurationTicks}, 1)
 					cuts, err := timeline.BoundaryTicks(first, last)
 					if err != nil {
 						t.Fatal(err)

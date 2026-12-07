@@ -64,8 +64,11 @@ func TestPlaybackPerformanceConcurrentRealTranscodes(t *testing.T) {
 		t.Fatal(err)
 	}
 	digest := sha256.Sum256(data)
-	plan := transcode.Plan{Container: "ts", VideoCodec: "h264", VideoStreamIndex: 0, AudioStreamIndex: -1,
-		DurationTicks: info.DurationTicks, Width: 320, Height: 180, FrameRate: 12, VideoBitrate: 500_000, SegmentSeconds: 2}
+	plan, err := transcode.CaptureExecution(transcode.Plan{Container: "ts", VideoCodec: "h264", VideoStreamIndex: 0, AudioStreamIndex: -1,
+		DurationTicks: info.DurationTicks, Width: 320, Height: 180, FrameRate: 12, VideoBitrate: 500_000, SegmentSeconds: 2}, transcode.DefaultExecutionOptions(1))
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, scope := range []transcode.Scope{first, second} {
 		if _, err := pool.Exec(ctx, "UPDATE play_sessions SET duration_ticks = $2 WHERE id = $1", scope.PlaySessionID, info.DurationTicks); err != nil {
 			t.Fatal(err)

@@ -8,16 +8,28 @@ import (
 	"testing"
 )
 
+func mustCaptureTestPlan(p Plan, threads ...int) Plan {
+	count := 2
+	if len(threads) > 0 {
+		count = threads[0]
+	}
+	captured, err := CaptureExecution(p, DefaultExecutionOptions(count))
+	if err != nil {
+		panic(err)
+	}
+	return captured
+}
+
 func commandPlan() Plan {
-	return Plan{Container: "ts", VideoCodec: "h264", AudioCodec: "aac", VideoStreamIndex: 0, AudioStreamIndex: 1,
+	return mustCaptureTestPlan(Plan{Container: "ts", VideoCodec: "h264", AudioCodec: "aac", VideoStreamIndex: 0, AudioStreamIndex: 1,
 		DurationTicks: 12 * ticksPerSecond, SegmentSeconds: 3, Width: 160, Height: 90, FrameRate: 10,
-		VideoBitrate: 256_000, AudioBitrate: 96_000, AudioChannels: 2, AudioSampleRate: 48000}
+		VideoBitrate: 256_000, AudioBitrate: 96_000, AudioChannels: 2, AudioSampleRate: 48000}, 2)
 }
 
 func TestBuildArgsMapsSelectedStreamsAndFixedOutputs(t *testing.T) {
 	p := commandPlan()
 	p.VideoStreamIndex, p.AudioStreamIndex, p.StartTicks = 2, 5, 1_234_567
-	args, err := BuildArgs(p, 2)
+	args, err := BuildArgs(p)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +73,7 @@ func TestBuildArgsHardwareDecodeAndEncodeIndependently(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			p := commandPlan()
 			p.Hardware = Hardware{Decode: tc.decode, Encode: tc.encode, Device: tc.device}
-			args, err := BuildArgs(p, 1)
+			args, err := BuildArgs(p)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -83,9 +95,9 @@ func TestBuildArgsHardwareDecodeAndEncodeIndependently(t *testing.T) {
 }
 
 func TestBuildArgsRemuxAndAudioOnly(t *testing.T) {
-	p := Plan{Container: "mpegts", VideoCodec: "copy", AudioCodec: "copy", VideoStreamIndex: 2, AudioStreamIndex: 3,
-		DurationTicks: 12 * ticksPerSecond, SegmentSeconds: 3}
-	args, err := BuildArgs(p, 1)
+	p := mustCaptureTestPlan(Plan{Container: "mpegts", VideoCodec: "copy", AudioCodec: "copy", VideoStreamIndex: 2, AudioStreamIndex: 3,
+		DurationTicks: 12 * ticksPerSecond, SegmentSeconds: 3}, 1)
+	args, err := BuildArgs(p)
 	if err != nil || !hasArgumentPair(args, "-c:v", "copy") || !hasArgumentPair(args, "-c:a", "copy") {
 		t.Fatalf("remux: %v, %v", args, err)
 	}
@@ -93,7 +105,7 @@ func TestBuildArgsRemuxAndAudioOnly(t *testing.T) {
 		t.Fatal("remux must preserve source keyframe spacing")
 	}
 	p.VideoStreamIndex, p.VideoCodec, p.AudioCodec = -1, "", "mp3"
-	args, err = BuildArgs(p, 1)
+	args, err = BuildArgs(p)
 	if err != nil || !hasArgumentPair(args, "-c:a", "libmp3lame") || !slices.Contains(args, "-vn") || slices.Contains(args, "-c:v") {
 		t.Fatalf("audio only: %v, %v", args, err)
 	}
@@ -138,7 +150,9 @@ func TestValidatePlanRejectsUnsafeAndContradictoryInputs(t *testing.T) {
 		})
 	}
 	for _, threads := range []int{-1, 0, 65} {
-		if _, err := BuildArgs(commandPlan(), threads); !errors.Is(err, ErrInvalidThreads) {
+		invalid := commandPlan()
+		invalid.Execution.Threads = threads
+		if _, err := BuildArgs(invalid); !errors.Is(err, ErrInvalidPlan) {
 			t.Fatalf("threads %d: %v", threads, err)
 		}
 	}
@@ -154,10 +168,10 @@ func hasArgumentPair(args []string, flag, value string) bool {
 }
 
 func TestBuildArgsVODUsesSourceRelativeCutsAndGlobalNumbers(t *testing.T) {
-	p := Plan{Container: "ts", VideoCodec: "copy", AudioCodec: "copy", VideoStreamIndex: 0, AudioStreamIndex: 1,
+	p := mustCaptureTestPlan(Plan{Container: "ts", VideoCodec: "copy", AudioCodec: "copy", VideoStreamIndex: 0, AudioStreamIndex: 1,
 		DurationTicks: 12 * ticksPerSecond, StartTicks: 6 * ticksPerSecond, EndTicks: 11 * ticksPerSecond,
-		SegmentSeconds: 3, SegmentMode: "vod", SegmentStartNumber: 2, SegmentTimes: "90000000"}
-	args, err := BuildArgs(p, 1)
+		SegmentSeconds: 3, SegmentMode: "vod", SegmentStartNumber: 2, SegmentTimes: "90000000"}, 1)
+	args, err := BuildArgs(p)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +186,7 @@ func TestBuildArgsVODUsesSourceRelativeCutsAndGlobalNumbers(t *testing.T) {
 		t.Fatal("VOD output must be private until closed")
 	}
 	p.StartTicks, p.ReferenceStartTicks, p.SegmentTimes, p.SegmentStartNumber = 0, 213330, "20213330,40213330", 0
-	args, err = BuildArgs(p, 1)
+	args, err = BuildArgs(p)
 	if err != nil || !hasArgumentPair(args, "-segment_times", "2.0000000,4.0000000") {
 		t.Fatalf("reference offset: %v, %v", args, err)
 	}

@@ -154,7 +154,7 @@ func generatedClosureMediaPlan(format string, duration, start, end int64, adapti
 		plan.HLS.Renditions[0] = HLSRendition{Width: 160, Height: 96, VideoBitrate: 256000}
 		plan.HLS.Renditions[1] = HLSRendition{Width: 80, Height: 48, VideoBitrate: 96000}
 	}
-	return plan
+	return mustCaptureTestPlan(plan, 1)
 }
 
 func generatedClosureMediaOpenSource(t *testing.T, path string) (*os.File, os.FileInfo) {

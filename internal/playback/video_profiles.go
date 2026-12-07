@@ -146,6 +146,11 @@ func planHTTPVideoProfile(source Source, request Request, profile TranscodingPro
 			if audioIndex >= 0 {
 				prepared.AudioCodec = "copy"
 			}
+			var err error
+			prepared, err = transcode.CaptureExecution(prepared, limits.Execution)
+			if err != nil {
+				continue
+			}
 			attached := transcode.AttachVideoCopySeekCandidate(&prepared, copySeekInfo)
 			if !attached && allowAlignment {
 				prepared.CopyTimestamps = true

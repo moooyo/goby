@@ -127,7 +127,7 @@ func TestManagerRetentionPressurePinsReadersAndUnreapedProcesses(t *testing.T) {
 	var releaseOnce sync.Once
 	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
 	first := retentionTestComplete(t, m, 1)
-	reader, err := m.Open(context.Background(), first.Spec.Scope, first.ID, "segment-0.ts")
+	reader, err := m.Open(context.Background(), first.Spec.Scope, first.ID, "segment-000000.ts")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -294,7 +294,7 @@ func TestManagerRetentionPressureReservesSlotWhileRemovingFiles(t *testing.T) {
 	}
 	opened := make(chan error, 1)
 	go func() {
-		handle, err := m.Open(context.Background(), completed.Spec.Scope, completed.ID, "segment-0.ts")
+		handle, err := m.Open(context.Background(), completed.Spec.Scope, completed.ID, "segment-000000.ts")
 		if handle != nil {
 			_ = handle.Close()
 		}

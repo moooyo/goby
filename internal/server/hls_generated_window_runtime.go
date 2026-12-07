@@ -113,11 +113,7 @@ func (h *hlsRuntime) closedGeneratedWindow(ctx context.Context, session *hlsSess
 		return record, empty, err
 	}
 	actualPlan := record.Spec.Plan
-	semanticPlan := actualPlan
-	if plan.ExecutionVersion == 0 && plan.Execution == (transcode.ExecutionOptions{}) {
-		semanticPlan.ExecutionVersion, semanticPlan.Execution = 0, transcode.ExecutionOptions{}
-	}
-	if semanticPlan != plan || record.Spec.Scope != session.key.scope || record.Spec.SourceStamp != session.key.stamp {
+	if actualPlan != plan || record.Spec.Scope != session.key.scope || record.Spec.SourceStamp != session.key.stamp {
 		return record, empty, transcode.ErrInvalidPlan
 	}
 	plan = actualPlan

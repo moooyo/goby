@@ -31,7 +31,7 @@ func videoCopySeekPlan(t *testing.T) (Plan, media.Info) {
 
 func TestVideoCopySeekPlanKeepsIndependentLinearAACInput(t *testing.T) {
 	p, _ := videoCopySeekPlan(t)
-	preview, err := BuildArgs(p, 2)
+	preview, err := BuildArgs(p)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +85,7 @@ func TestProgressiveVideoSourceClockIsAnExplicitOutputContract(t *testing.T) {
 	p := progressiveVideoPlan()
 	p.StartTicks = 23_700_000
 	p.CopyTimestamps = true
-	args, err := BuildArgs(p, 1)
+	args, err := BuildArgs(p)
 	if err != nil || !hasArgumentPair(args, "-output_ts_offset", tickSeconds(p.StartTicks)) {
 		t.Fatalf("progressive source clock was not passed to the actual muxer: %v, %v", args, err)
 	}

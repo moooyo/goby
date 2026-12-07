@@ -14,7 +14,7 @@ func TestAudioSampleSeekArgumentsAndBoundedWindow(t *testing.T) {
 	p.DurationTicks = 60373334
 	p.StartTicks = 12345
 	p.AudioSampleRate = 44100
-	args, err := BuildArgs(p, 1)
+	args, err := BuildArgs(p)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -25,7 +25,7 @@ func TestAudioSampleSeekArgumentsAndBoundedWindow(t *testing.T) {
 	p.SegmentMode, p.SegmentSeconds, p.SegmentStartNumber = "vod", 3, 2
 	p.AudioBitrate = 96000
 	p.EndTicks = 234567
-	args, err = BuildArgs(p, 1)
+	args, err = BuildArgs(p)
 	if err != nil {
 		t.Fatal(err)
 	}

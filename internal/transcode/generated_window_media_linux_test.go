@@ -55,10 +55,10 @@ func TestGeneratedWindowActualVideoEpochsAndSourceClock(t *testing.T) {
 	}{{"ts", "mpegts", false, false}, {"fmp4", "fmp4", false, false}, {"adaptive_fmp4", "fmp4", true, false},
 		{"copy_ts", "mpegts", false, true}, {"copy_fmp4", "fmp4", false, true}} {
 		t.Run(fixture.name, func(t *testing.T) {
-			p := Plan{Container: "ts", VideoCodec: "h264", VideoStreamIndex: 0, AudioStreamIndex: 1, AudioCodec: "aac",
+			p := mustCaptureTestPlan(Plan{Container: "ts", VideoCodec: "h264", VideoStreamIndex: 0, AudioStreamIndex: 1, AudioCodec: "aac",
 				Width: 160, Height: 96, FrameRate: fps, VideoBitrate: 256000, AudioBitrate: 96000, AudioChannels: 1, AudioSampleRate: 48000,
 				DurationTicks: 12 * ticksPerSecond, StartTicks: 61_234_567, SegmentSeconds: 1,
-				HLS: HLSPlan{SegmentType: fixture.segmentType, Window: HLSWindow{EndTicks: 94_567_891, StartNumber: 12000}}}
+				HLS: HLSPlan{SegmentType: fixture.segmentType, Window: HLSWindow{EndTicks: 94_567_891, StartNumber: 12000}}}, 1)
 			if fixture.segmentType == "fmp4" {
 				p.Container = "mp4"
 			}
@@ -160,10 +160,10 @@ func TestGeneratedWindowActualPackedAudioTransportAndBounds(t *testing.T) {
 		"aevalsrc=0.15*sin(2*PI*(173*t+80*t*t)):s=48000:d=15", "-c:a", "pcm_s16le", source)
 	for _, codec := range []string{"aac", "mp3"} {
 		t.Run(codec, func(t *testing.T) {
-			p := Plan{Container: codec, VideoStreamIndex: -1, AudioStreamIndex: 0, AudioCodec: codec,
+			p := mustCaptureTestPlan(Plan{Container: codec, VideoStreamIndex: -1, AudioStreamIndex: 0, AudioCodec: codec,
 				AudioBitrate: 128000, AudioChannels: 1, AudioSampleRate: 48000, DurationTicks: 15 * ticksPerSecond,
 				StartTicks: 82_345_678, SegmentSeconds: 1,
-				HLS: HLSPlan{SegmentType: "packed", Window: HLSWindow{EndTicks: 116_789_012, StartNumber: 12345}}}
+				HLS: HLSPlan{SegmentType: "packed", Window: HLSWindow{EndTicks: 116_789_012, StartNumber: 12345}}}, 1)
 			directory, clocks := generatedWindowRun(t, ctx, ffmpeg, source, p)
 			if len(clocks) != 1 {
 				t.Fatalf("packed finite output omitted its pre-mux clock: %+v", clocks)
@@ -227,11 +227,11 @@ func TestGeneratedWindowActualSampleSeekAbsoluteResampleLimits(t *testing.T) {
 			if start != fixture.start || end != fixture.end || want != fixture.samples || want%1024 != 0 || ceil((end-start)*int64(fixture.outputRate), int64(fixture.sourceRate)) != want+1 {
 				t.Fatal("fixture does not distinguish absolute sample indexes from relative rounding")
 			}
-			p := Plan{Container: "aac", VideoStreamIndex: -1, AudioStreamIndex: 0, AudioCodec: "aac", AudioBitrate: 96000,
+			p := mustCaptureTestPlan(Plan{Container: "aac", VideoStreamIndex: -1, AudioStreamIndex: 0, AudioCodec: "aac", AudioBitrate: 96000,
 				AudioChannels: 1, AudioSampleRate: fixture.outputRate, AudioSampleSeek: true,
 				AudioSourceSampleRate: fixture.sourceRate, AudioSourceSampleCount: int64(len(full) / 4), DurationTicks: 7 * ticksPerSecond,
 				StartTicks: fixture.startTicks, SegmentSeconds: 1,
-				HLS: HLSPlan{SegmentType: "packed", Window: HLSWindow{EndTicks: fixture.endTicks, StartNumber: 7000}}}
+				HLS: HLSPlan{SegmentType: "packed", Window: HLSWindow{EndTicks: fixture.endTicks, StartNumber: 7000}}}, 1)
 			directory, clocks := generatedWindowRun(t, ctx, ffmpeg, source, p)
 			if len(clocks) != 1 {
 				t.Fatalf("sample-bound finite output omitted its clock: %+v", clocks)

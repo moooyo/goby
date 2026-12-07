@@ -113,12 +113,12 @@ func TestCacheHLSReadinessRequiresPlannedSegmentType(t *testing.T) {
 }
 
 func TestCacheHLSArtifactNamesKeepPrivateAndExternalPathsClosed(t *testing.T) {
-	for _, name := range []string{"main.m3u8", "v0.m3u8", "v3-init.mp4", "v2-segment-000001.m4s", "segment-000002.aac", "segment-000003.mp3", "segment-000004.vtt", "segment-0.ts"} {
+	for _, name := range []string{"main.m3u8", "v0.m3u8", "v3-init.mp4", "v2-segment-000001.m4s", "segment-000002.aac", "segment-000003.mp3", "segment-000004.vtt", "segment-000000.ts"} {
 		if !validOutputName(name) || !validCacheFileName(name) || !validCacheFileName(name+".tmp") {
 			t.Errorf("generated artifact was not recognized: %s", name)
 		}
 	}
-	for _, name := range []string{"../init.mp4", "/init.mp4", "v0/init.mp4", `v0\init.mp4`, "https://example.test/init.mp4", "init.mp4?token=x", "v4.m3u8", "v4-init.mp4", "v4-segment-000000.m4s", "v0-segment-0.m4s", "segment-000000.mp4", "segment-list.m3u8", "main.m3u8.publish.tmp", "init.mp4.tmp", "stream.bin"} {
+	for _, name := range []string{"../init.mp4", "/init.mp4", "v0/init.mp4", `v0\init.mp4`, "https://example.test/init.mp4", "init.mp4?token=x", "v4.m3u8", "v4-init.mp4", "v4-segment-000000.m4s", "v0-segment-0.m4s", "segment-0.ts", "segment-000000.mp4", "segment-list.m3u8", "main.m3u8.publish.tmp", "init.mp4.tmp", "stream.bin"} {
 		if validOutputName(name) {
 			t.Errorf("private or external artifact became public: %s", name)
 		}
@@ -159,7 +159,7 @@ func TestCachePrivateSubtitleAssetsAreAccountedWithoutMakingOutputReady(t *testi
 				writeCacheTestFile(t, filepath.Join(path, "stream.bin"), "stream")
 			} else {
 				writeCacheTestFile(t, filepath.Join(path, "main.m3u8"), "playlist")
-				writeCacheTestFile(t, filepath.Join(path, "segment-0.ts"), "segment")
+				writeCacheTestFile(t, filepath.Join(path, "segment-000000.ts"), "segment")
 			}
 			if _, ready, err := cache.ScanPlanJob(cacheTestJobA, plan); err != nil || !ready {
 				t.Fatalf("private assets prevented output readiness: %v, %v", ready, err)

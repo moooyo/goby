@@ -10,7 +10,7 @@ import (
 func videoFilterHDRPlan() Plan {
 	p := commandPlan()
 	p.VideoFilters = VideoFilters{Deinterlace: "bff", ToneMap: "hdr10", SourceTransfer: "smpte2084", SourcePrimaries: "bt2020", SourceMatrix: "bt2020nc", SourceRange: "tv"}
-	return p
+	return mustCaptureTestPlan(p, 2)
 }
 
 func TestVideoFiltersEncodeActualLinearLightTransformAndOutputTags(t *testing.T) {
@@ -20,7 +20,7 @@ func TestVideoFiltersEncodeActualLinearLightTransformAndOutputTags(t *testing.T)
 			p.OutputMode, p.Container, p.SegmentSeconds = "progressive", "mp4", 0
 			p.SourceFormatStartKnown = true
 		}
-		args, err := BuildArgs(p, 1)
+		args, err := BuildArgs(p)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -103,7 +103,7 @@ func TestVideoFiltersConvertSourcePixelsBeforeSubtitleCompositing(t *testing.T) 
 		t.Run(codec, func(t *testing.T) {
 			p := videoFilterHDRPlan()
 			p.Subtitle = SubtitlePlan{Mode: "burn", Codec: codec, StreamIndex: 2}
-			args, err := BuildArgs(p, 1)
+			args, err := BuildArgs(p)
 			if err != nil {
 				t.Fatal(err)
 			}

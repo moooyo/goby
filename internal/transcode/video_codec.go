@@ -143,19 +143,18 @@ func VideoMP4Tag(p Plan) string {
 }
 
 func videoCPUQuality(p Plan) CPUQuality {
-	if p.ExecutionVersion == LegacyExecutionVersion || p.ExecutionVersion == ExecutionVersion {
-		switch p.VideoCodec {
-		case "h264":
-			return p.Execution.H264
-		case "hevc":
-			return p.Execution.HEVC
-		}
+	switch p.VideoCodec {
+	case "h264":
+		return p.Execution.H264
+	case "hevc":
+		return p.Execution.HEVC
+	default:
+		return CPUQuality{Preset: "veryfast", RateControl: "bitrate"}
 	}
-	return CPUQuality{Preset: "veryfast", RateControl: "bitrate"}
 }
 
 func videoExecutionThreads(p Plan, encode string, threads int) int {
-	if p.ExecutionVersion == ExecutionVersion && encode == "software" && (p.VideoCodec == "h264" || p.VideoCodec == "hevc") {
+	if encode == "software" && (p.VideoCodec == "h264" || p.VideoCodec == "hevc") {
 		quality := videoCPUQuality(p)
 		if quality.ThreadCountSet {
 			return quality.ThreadCount

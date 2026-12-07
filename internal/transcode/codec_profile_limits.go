@@ -33,8 +33,8 @@ func ValidateCodecProfileLimits(value CodecProfileLimits) error {
 	return nil
 }
 
-// ResolveCodecProfileLimits preserves legacy planner callers that supplied no
-// managed policy. Stored and administrator groups must instead be complete.
+// ResolveCodecProfileLimits fills an omitted policy with
+// DefaultCodecProfileLimits and validates explicit limits.
 func ResolveCodecProfileLimits(value CodecProfileLimits) (CodecProfileLimits, error) {
 	if value == (CodecProfileLimits{}) {
 		return DefaultCodecProfileLimits(), nil

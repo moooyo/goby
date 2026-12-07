@@ -28,13 +28,13 @@ func TestBitmapSubtitleActualSoftwareHDRLadderAndSeekAV(t *testing.T) {
 	if len(reference.facts.audio) == 0 || len(reference.pcm) != 216000*2 {
 		t.Fatal("fixture does not contain its complete 4.5-second mono PCM clock")
 	}
-	base := Plan{OutputMode: "progressive", Container: "mp4", VideoCodec: "h264", AudioCodec: "aac",
+	base := mustCaptureTestPlan(Plan{OutputMode: "progressive", Container: "mp4", VideoCodec: "h264", AudioCodec: "aac",
 		VideoStreamIndex: 0, AudioStreamIndex: 2, Width: 320, Height: 192, FrameRate: 16, VideoBitrate: 768000,
 		AudioBitrate: 96000, AudioChannels: 1, AudioSampleRate: 48000,
 		DurationTicks: info.DurationTicks, StartTicks: 2 * ticksPerSecond,
 		SourceFormatStartKnown: info.FormatStartKnown, SourceFormatStartTicks: info.FormatStartTicks,
 		VideoFilters: VideoFilters{ToneMap: "hdr10", SourceBitDepth: 10, SourceTransfer: "smpte2084", SourcePrimaries: "bt2020", SourceMatrix: "bt2020nc", SourceRange: "tv"},
-		Subtitle:     SubtitlePlan{Mode: "burn", Codec: "hdmv_pgs_subtitle", StreamIndex: 3, OffsetTicks: ticksPerSecond / 2}}
+		Subtitle:     SubtitlePlan{Mode: "burn", Codec: "hdmv_pgs_subtitle", StreamIndex: 3, OffsetTicks: ticksPerSecond / 2}}, 1)
 
 	t.Run("software HDR with bitmap", func(t *testing.T) {
 		output := runProgressiveVideo(t, ctx, ffmpeg, source, base)
@@ -44,6 +44,7 @@ func TestBitmapSubtitleActualSoftwareHDRLadderAndSeekAV(t *testing.T) {
 		control.Subtitle, control.VideoFilters = SubtitlePlan{}, VideoFilters{}
 		control.AudioStreamIndex, control.AudioCodec = -1, ""
 		control.AudioBitrate, control.AudioChannels, control.AudioSampleRate = 0, 0, 0
+		control = mustCaptureTestPlan(control, 1)
 		unmapped := runProgressiveVideo(t, ctx, ffmpeg, source, control)
 		sourcePixels := decodeProgressiveVideoPixels(t, ctx, ffmpeg, unmapped)
 		if len(sourcePixels) != len(pixels) {

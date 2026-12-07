@@ -23,7 +23,7 @@ func TestBitmapSubtitleInputKeepsAuthorizedSourceAndClock(t *testing.T) {
 			p.OutputMode, p.Container, p.SegmentSeconds = "progressive", "mp4", 0
 			p.SourceFormatStartKnown, p.SourceFormatStartTicks = true, test.origin
 		}
-		args, err := BuildArgs(p, 1)
+		args, err := BuildArgs(p)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -64,7 +64,7 @@ func TestBitmapSubtitleGPUPlaneUsesVideoCadenceAndMicrosecondEvents(t *testing.T
 	p.Subtitle = SubtitlePlan{Mode: "burn", Codec: "hdmv_pgs_subtitle", StreamIndex: 2}
 	p.VideoFilters.Backend = "vulkan"
 	p.Hardware = Hardware{Decode: "vaapi", Encode: "vaapi"}
-	args, err := BuildArgs(p, 1)
+	args, err := BuildArgs(p)
 	if err != nil {
 		t.Fatal(err)
 	}

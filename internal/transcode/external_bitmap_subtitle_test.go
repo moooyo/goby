@@ -65,7 +65,7 @@ func TestExternalBitmapInputPreservesSidecarClockAndFixedNames(t *testing.T) {
 					plan.HLS.Renditions[0] = HLSRendition{Width: 160, Height: 90, VideoBitrate: 256000}
 					plan.HLS.Renditions[1] = HLSRendition{Width: 80, Height: 44, VideoBitrate: 128000}
 				}
-				args, err := BuildArgs(plan, 1)
+				args, err := BuildArgs(plan)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -95,7 +95,7 @@ func TestExternalBitmapGPUCanvasUsesTheSelectedSourceRaster(t *testing.T) {
 	plan := externalBitmapTestPlan()
 	plan.VideoFilters.Backend = "vulkan"
 	plan.Hardware = Hardware{Decode: "vaapi", Encode: "vaapi"}
-	args, err := BuildArgs(plan, 1)
+	args, err := BuildArgs(plan)
 	if err != nil {
 		t.Fatal(err)
 	}

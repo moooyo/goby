@@ -138,7 +138,7 @@ func TestManagerCacheAccountingWait(t *testing.T) {
 		if finished.State != "completed" {
 			t.Fatalf("resumed producer state = %s", finished.State)
 		}
-		handle, err := m.TryOpen(finished.Spec.Scope, finished.ID, "segment-0.ts")
+		handle, err := m.TryOpen(finished.Spec.Scope, finished.ID, "segment-000000.ts")
 		if err != nil {
 			t.Fatal(err)
 		}

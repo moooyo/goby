@@ -3,7 +3,6 @@ package transcode
 import (
 	"encoding/json"
 	"errors"
-	"strings"
 	"testing"
 )
 
@@ -109,25 +108,29 @@ func TestExecutionCaptureGatesActualToneMapBackend(t *testing.T) {
 	}
 }
 
-func TestExecutionLegacyRecordsDoNotAcquireInventedDefaults(t *testing.T) {
-	legacy := commandPlan()
-	encoded, err := json.Marshal(legacy)
-	if err != nil || strings.Contains(string(encoded), "Execution") {
-		t.Fatalf("legacy plan acquired unproved execution fields: %s, %v", encoded, err)
+func TestExecutionRequiresCurrentExecutionVersion(t *testing.T) {
+	plan := commandPlan()
+	encoded, err := json.Marshal(plan)
+	if err != nil {
+		t.Fatal(err)
 	}
 	var decoded Plan
-	if err := json.Unmarshal(encoded, &decoded); err != nil || decoded != legacy {
-		t.Fatal("legacy plan did not round trip unchanged")
+	if err := json.Unmarshal(encoded, &decoded); err != nil || decoded != plan {
+		t.Fatal("captured plan did not round trip unchanged")
 	}
-	for _, version := range []int{-1, 3} {
-		invalid := legacy
+	for _, version := range []int{-1, 0, 1, 3} {
+		invalid := plan
 		invalid.ExecutionVersion = version
+		if version == 0 {
+			invalid.Execution = ExecutionOptions{}
+		}
 		if err := ValidatePlan(invalid); !errors.Is(err, ErrInvalidPlan) {
-			t.Fatal("unsupported execution version accepted")
+			t.Fatalf("unsupported execution version %d accepted", version)
 		}
 	}
-	legacy.Execution = DefaultExecutionOptions(2)
-	if err := ValidatePlan(legacy); !errors.Is(err, ErrInvalidPlan) {
+	unversioned := plan
+	unversioned.ExecutionVersion = 0
+	if err := ValidatePlan(unversioned); !errors.Is(err, ErrInvalidPlan) {
 		t.Fatal("unversioned execution context accepted")
 	}
 }
@@ -137,11 +140,9 @@ func TestExecutionPlanRejectsHiddenInactiveIdentityAndUsesCapturedThreads(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, legacy := range []int{0, 1, 64, 65} {
-		threads, err := ExecutionThreads(plan, legacy)
-		if err != nil || threads != 3 {
-			t.Fatal("external runner argument reinterpreted captured threads")
-		}
+	threads, err := ExecutionThreads(plan)
+	if err != nil || threads != 3 {
+		t.Fatalf("ExecutionThreads = %d, %v; want 3", threads, err)
 	}
 	plan.Execution.HEVC.Preset = "slow"
 	if err := ValidatePlan(plan); !errors.Is(err, ErrInvalidPlan) {

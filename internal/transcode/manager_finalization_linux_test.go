@@ -262,7 +262,7 @@ func TestManagerFinalizationPersistenceReturnsExecutionAndPreventsReclaim(t *tes
 	if m.reclaim(j, true) {
 		t.Fatal("blocked terminal persistence allowed physical reclaim")
 	}
-	if _, err := os.Stat(filepath.Join(m.cache.RootPath(), j.record.ID, "segment-0.ts")); err != nil {
+	if _, err := os.Stat(filepath.Join(m.cache.RootPath(), j.record.ID, "segment-000000.ts")); err != nil {
 		t.Fatalf("blocked terminal persistence lost retained output: %v", err)
 	}
 	release()

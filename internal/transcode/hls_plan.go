@@ -54,7 +54,7 @@ func validateHLSPlan(p Plan) error {
 	if p.SourceMode != "" && p.SourceMode != "stream" {
 		return invalid("source mode")
 	}
-	if p.SourceMode == "stream" && (p.StartTicks != 0 || p.DurationTicks != 0 || p.AudioSampleSeek || p.SegmentMode != "" || p.Subtitle.Mode != "" && p.Subtitle.Mode != "burn") {
+	if p.SourceMode == "stream" && (p.StartTicks != 0 || p.DurationTicks != 0 || p.AudioSampleSeek || p.SegmentMode != "") {
 		return invalid("stream timeline")
 	}
 	if p.HLS.SegmentType != "" && p.HLS.SegmentType != "mpegts" && p.HLS.SegmentType != "fmp4" && p.HLS.SegmentType != "packed" {

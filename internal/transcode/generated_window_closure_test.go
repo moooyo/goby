@@ -29,6 +29,7 @@ func generatedClosureTestFixture(adaptive, fragmented bool) generatedClosureFixt
 		fixture.plan.HLS.Renditions[0] = HLSRendition{Width: 160, Height: 96, VideoBitrate: 256000}
 		fixture.plan.HLS.Renditions[1] = HLSRendition{Width: 80, Height: 48, VideoBitrate: 96000}
 	}
+	fixture.plan = mustCaptureTestPlan(fixture.plan, 1)
 	fixture.source = GeneratedSourceRange{StartTicks: fixture.plan.StartTicks, EndTicks: fixture.plan.HLS.Window.EndTicks, FrameCount: 90,
 		First: GeneratedRational{Num: 90, Den: 1}, Last: GeneratedRational{Num: 2789, Den: 30},
 		End: GeneratedRational{Num: 93, Den: 1}, FrameDuration: GeneratedRational{Num: 1, Den: 30}}

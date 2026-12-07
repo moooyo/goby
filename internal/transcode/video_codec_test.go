@@ -27,7 +27,7 @@ func TestVideoCodecOutputMatrixUsesCorrectEncoderAndPixels(t *testing.T) {
 						}
 						p.VideoCodec, p.VideoBitDepth = codec, depth
 						p.Hardware.Encode = backend
-						args, err := BuildArgs(p, 2)
+						args, err := BuildArgs(p)
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -98,7 +98,7 @@ func TestVideoCodecAdaptiveLadderEncodesEveryRendition(t *testing.T) {
 	for _, codec := range []string{"hevc", "av1"} {
 		p := adaptiveHLSPlan()
 		p.VideoCodec, p.VideoBitDepth = codec, 10
-		args, err := BuildArgs(p, 1)
+		args, err := BuildArgs(p)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -115,7 +115,7 @@ func TestVideoCodecCopyPreservesCorrectMP4Entry(t *testing.T) {
 		p := progressiveVideoPlan()
 		p.VideoCodec, p.VideoCopyCodec = "copy", codec
 		p.Width, p.Height, p.VideoBitrate = 0, 0, 0
-		args, err := BuildArgs(p, 1)
+		args, err := BuildArgs(p)
 		if err != nil || !hasArgumentPair(args, "-c:v", "copy") || !hasArgumentPair(args, "-tag:v", VideoMP4Tag(p)) {
 			t.Fatalf("copy sample entry mismatch for %s: %v, %v", codec, args, err)
 		}
@@ -123,9 +123,9 @@ func TestVideoCodecCopyPreservesCorrectMP4Entry(t *testing.T) {
 }
 
 func TestVideoCodecHEVCThreadLimitRespectsEncoderMaximum(t *testing.T) {
-	p := commandPlan()
+	p := mustCaptureTestPlan(commandPlan(), maxThreads)
 	p.VideoCodec = "hevc"
-	args, err := BuildArgs(p, maxThreads)
+	args, err := BuildArgs(p)
 	if err != nil || !hasArgumentPair(args, "-x265-params", "pools=none:frame-threads=16:wpp=0:open-gop=0:scenecut=0:repeat-headers=1") {
 		t.Fatalf("x265 frame workers exceed its sixteen-worker limit: %v, %v", args, err)
 	}
@@ -153,7 +153,7 @@ func TestVideoCodecHEVCParameterSetPlacementDeterminesMP4Entry(t *testing.T) {
 				if fragmentedHLS {
 					p.OutputMode, p.SourceFormatStartKnown, p.SegmentSeconds, p.HLS.SegmentType = "", false, 1, "fmp4"
 				}
-				args, err := BuildArgs(p, 1)
+				args, err := BuildArgs(p)
 				if err != nil || VideoMP4Tag(p) != tc.wantTag || !hasArgumentPair(args, "-tag:v", tc.wantTag) {
 					t.Fatalf("MP4 entry must preserve the encoder's parameter-set placement: %+v, %v, %v", p, args, err)
 				}

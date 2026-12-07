@@ -39,8 +39,14 @@ func TestDeletedSubtitleRetiresOnlyAffectedConversionSessions(t *testing.T) {
 	} {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
+		var plan transcode.Plan
+		if test.mode == "hls" {
+			plan.HLS.Subtitles = transcode.HLSSubtitlePlan{Count: 1, Tracks: [transcode.MaxHLSSubtitleTracks]transcode.HLSSubtitleTrack{{StreamIndex: test.index, Codec: "subrip"}}}
+		} else {
+			plan.Subtitle = transcode.SubtitlePlan{Mode: test.mode, StreamIndex: test.index}
+		}
 		session := &hlsSession{id: test.id, ctx: ctx, cancel: cancel, key: hlsKey{scope: transcode.Scope{ItemID: test.item, AuthSessionID: test.id},
-			plan: transcode.Plan{Subtitle: transcode.SubtitlePlan{Mode: test.mode, StreamIndex: test.index}}}}
+			plan: plan}}
 		runtime.sessions[session.id], runtime.byKey[session.key] = session, session
 	}
 	server := &Server{hls: runtime}

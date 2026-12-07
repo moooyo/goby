@@ -65,9 +65,9 @@ func TestActualLegacyHLSSealProductionMedia(t *testing.T) {
 	if err := os.WriteFile(wrapper, []byte(program), 0700); err != nil {
 		t.Fatal(err)
 	}
-	plan := Plan{Container: "ts", VideoCodec: "h264", VideoStreamIndex: 0, AudioStreamIndex: -1,
+	plan := mustCaptureTestPlan(Plan{Container: "ts", VideoCodec: "h264", VideoStreamIndex: 0, AudioStreamIndex: -1,
 		DurationTicks: durationTicks, Width: 160, Height: 90, FrameRate: 8, VideoBitrate: 250_000,
-		SegmentSeconds: 6, SegmentMode: "vod", EndTicks: durationTicks}
+		SegmentSeconds: 6, SegmentMode: "vod", EndTicks: durationTicks}, 1)
 	var cuts []string
 	for second := 6; second < 120; second += 6 {
 		cuts = append(cuts, strconv.FormatInt(int64(second)*ticksPerSecond, 10))

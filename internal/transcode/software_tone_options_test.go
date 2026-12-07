@@ -69,18 +69,15 @@ func TestSoftwareToneMapCaptureTracksOnlyActiveAlgorithm(t *testing.T) {
 	}
 }
 
-func TestSoftwareToneMapLegacyGraphKeepsHableDefaults(t *testing.T) {
-	for _, version := range []int{0, LegacyExecutionVersion} {
-		plan := videoFilterHDRPlan()
-		plan.ExecutionVersion = version
-		if version != 0 {
-			plan.Execution = legacyExecutionDefaults(2)
-		}
-		if err := ValidatePlan(plan); err != nil {
-			t.Fatalf("historical software tone mapping plan became invalid: %v", err)
-		}
-		if got := softwareVideoProcessingFilter(plan); !strings.Contains(got, "tonemap=tonemap=hable:desat=2.0") || strings.Contains(got, "param=") {
-			t.Fatalf("historical tone mapping graph changed: %s", got)
-		}
+func TestSoftwareToneMapDefaultAlgorithmUsesHable(t *testing.T) {
+	plan, err := CaptureExecution(videoFilterHDRPlan(), DefaultExecutionOptions(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidatePlan(plan); err != nil {
+		t.Fatalf("default software tone mapping plan became invalid: %v", err)
+	}
+	if got := softwareVideoProcessingFilter(plan); !strings.Contains(got, "tonemap=tonemap=hable:desat=2.0") || strings.Contains(got, "param=") {
+		t.Fatalf("default tone mapping graph changed: %s", got)
 	}
 }

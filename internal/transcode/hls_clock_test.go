@@ -56,7 +56,7 @@ func TestHLSClockWriterAcceptsOnlyItsAssignedRendition(t *testing.T) {
 }
 
 func TestHLSSubtitleClockRecordingDoesNotChangeOtherOutputCommands(t *testing.T) {
-	plain, err := BuildArgs(adaptiveHLSPlan(), 1)
+	plain, err := BuildArgs(adaptiveHLSPlan())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,8 +66,8 @@ func TestHLSSubtitleClockRecordingDoesNotChangeOtherOutputCommands(t *testing.T)
 		}
 	}
 	plan := adaptiveHLSPlan()
-	plan.Subtitle = SubtitlePlan{Mode: "hls", Codec: "subrip", StreamIndex: 2}
-	args, err := BuildArgs(plan, 1)
+	plan.HLS.Subtitles = HLSSubtitlePlan{Count: 1, Tracks: [MaxHLSSubtitleTracks]HLSSubtitleTrack{{StreamIndex: 2, Codec: "subrip"}}}
+	args, err := BuildArgs(plan)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,9 +110,10 @@ func TestHLSCopyClockBoundsAndRequiresItsOwnTimebase(t *testing.T) {
 }
 
 func TestHLSCopyClockUsesOnePacketWithoutSecondInputOrDecode(t *testing.T) {
-	plan := Plan{Container: "ts", VideoCodec: "copy", AudioCodec: "copy", VideoStreamIndex: 2, AudioStreamIndex: 5,
-		DurationTicks: 12 * ticksPerSecond, SegmentSeconds: 3, Subtitle: SubtitlePlan{Mode: "hls", Codec: "subrip", StreamIndex: 6}}
-	args, err := BuildArgs(plan, 1)
+	plan := mustCaptureTestPlan(Plan{Container: "ts", VideoCodec: "copy", AudioCodec: "copy", VideoStreamIndex: 2, AudioStreamIndex: 5,
+		DurationTicks: 12 * ticksPerSecond, SegmentSeconds: 3,
+		HLS: HLSPlan{Subtitles: HLSSubtitlePlan{Count: 1, Tracks: [MaxHLSSubtitleTracks]HLSSubtitleTrack{{StreamIndex: 6, Codec: "subrip"}}}}}, 1)
+	args, err := BuildArgs(plan)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +125,7 @@ func TestHLSCopyClockUsesOnePacketWithoutSecondInputOrDecode(t *testing.T) {
 		t.Fatalf("copy evidence is not a bounded native-clock output: %v", args)
 	}
 	plan.VideoCodec, plan.VideoStreamIndex = "", -1
-	args, err = BuildArgs(plan, 1)
+	args, err = BuildArgs(plan)
 	if err != nil {
 		t.Fatal(err)
 	}

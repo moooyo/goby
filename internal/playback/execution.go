@@ -27,12 +27,6 @@ func captureConversionExecution(plan *transcode.Plan, limits ConversionLimits) *
 	if reason := configuredVideoEncodingReason(*plan, limits.CodecConfigurations); reason != nil {
 		return reason
 	}
-	// Legacy planner callers did not supply an execution context. Preserve
-	// that absence until the manager captures its explicit admission default;
-	// choosing two here could override such a caller's configured thread count.
-	if limits.Execution == (transcode.ExecutionOptions{}) {
-		return nil
-	}
 	captured, err := transcode.CaptureExecution(*plan, limits.Execution)
 	if errors.Is(err, transcode.ErrToneMappingDisabled) {
 		return conversionReason("conversion_tone_mapping_disabled", "VideoRange", "The tone mapping backend required by this output is disabled.")

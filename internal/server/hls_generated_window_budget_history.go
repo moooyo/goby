@@ -53,11 +53,6 @@ func (history *hlsGeneratedWindowBudgetHistory) validateAndRemember(graphID, sou
 	plan := artifacts.plan
 	base := plan
 	base.StartTicks, base.HLS.Window = 0, transcode.HLSWindow{}
-	// An unspecified execution profile is captured by the manager. A supplied
-	// profile remains part of the immutable presentation contract.
-	if history.basePlan.ExecutionVersion == 0 && history.basePlan.Execution == (transcode.ExecutionOptions{}) {
-		base.ExecutionVersion, base.Execution = 0, transcode.ExecutionOptions{}
-	}
 	if base != history.basePlan || plan.StartTicks < 0 || plan.HLS.Window.StartNumber < 0 ||
 		plan.HLS.Window.StartNumber >= history.lease.entries || plan.HLS.Window.StartNumber >= transcode.MaxTimelineSegments {
 		return transcode.ErrInvalidTimeline

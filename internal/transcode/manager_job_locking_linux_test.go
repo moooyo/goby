@@ -40,7 +40,7 @@ func addJobLockingOutput(t *testing.T, m *Manager, index int, progressive bool) 
 		writeCacheTestFile(t, filepath.Join(m.cache.RootPath(), id, "stream.bin"), "playable stream")
 	} else {
 		writeCacheTestFile(t, filepath.Join(m.cache.RootPath(), id, "main.m3u8"), "playlist")
-		writeCacheTestFile(t, filepath.Join(m.cache.RootPath(), id, "segment-0.ts"), "segment")
+		writeCacheTestFile(t, filepath.Join(m.cache.RootPath(), id, "segment-000000.ts"), "segment")
 	}
 	size, ready, err := m.cache.ScanPlanJob(id, spec.Plan)
 	if err != nil || !ready {
@@ -81,7 +81,7 @@ func TestManagerBlockedJobScanAllowsOtherJobOpenAndCleanup(t *testing.T) {
 						err = reader.Close()
 					}
 				} else {
-					handle, openErr := m.TryOpen(other.record.Spec.Scope, other.record.ID, "segment-0.ts")
+					handle, openErr := m.TryOpen(other.record.Spec.Scope, other.record.ID, "segment-000000.ts")
 					err = openErr
 					if err == nil {
 						err = handle.Close()
@@ -98,7 +98,7 @@ func TestManagerBlockedJobScanAllowsOtherJobOpenAndCleanup(t *testing.T) {
 			if _, err := os.Stat(filepath.Join(m.cache.RootPath(), other.record.ID)); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("other job's files were retained: %v", err)
 			}
-			same := managerAccessStartOpen(t, m, first.record.Spec.Scope, first.record.ID, "segment-0.ts")
+			same := managerAccessStartOpen(t, m, first.record.Spec.Scope, first.record.ID, "segment-000000.ts")
 			managerAccessWaitReaders(t, m, first.record.ID, 1)
 			select {
 			case result := <-same:

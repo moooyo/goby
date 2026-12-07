@@ -65,8 +65,8 @@ func CanonicalCodecConfigurations(value CodecConfigurations) (CodecConfiguration
 	return value, nil
 }
 
-// ResolveCodecConfigurations preserves the absence in legacy planner callers.
-// Managers and settings snapshots otherwise supply a complete validated policy.
+// ResolveCodecConfigurations fills an omitted policy with
+// DefaultCodecConfigurations and canonicalizes explicit configurations.
 func ResolveCodecConfigurations(value CodecConfigurations) (CodecConfigurations, error) {
 	if value == (CodecConfigurations{}) {
 		return DefaultCodecConfigurations(), nil

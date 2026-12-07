@@ -63,7 +63,7 @@ func TestManagerSealProductionRetainsPublishedCacheAndFencesFutureWork(t *testin
 	if _, err := m.WaitReady(ctx, spec.Scope, record.ID); err != nil {
 		t.Fatal(err)
 	}
-	reader, err := m.TryOpen(spec.Scope, record.ID, "segment-0.ts")
+	reader, err := m.TryOpen(spec.Scope, record.ID, "segment-000000.ts")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,14 +78,14 @@ func TestManagerSealProductionRetainsPublishedCacheAndFencesFutureWork(t *testin
 	if snapshot, err := m.Snapshot(spec.Scope, record.ID); err != nil || !snapshot.ProductionSealed {
 		t.Fatalf("late attachment could not observe the immediate production fence: %+v/%v", snapshot, err)
 	}
-	retained, err := m.TryOpen(spec.Scope, record.ID, "segment-0.ts")
+	retained, err := m.TryOpen(spec.Scope, record.ID, "segment-000000.ts")
 	if err != nil {
 		t.Fatalf("sealing invalidated a previously published segment before finalization: %v", err)
 	}
 	defer retained.Close()
 	missingCtx, missingCancel := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer missingCancel()
-	if handle, err := m.Open(missingCtx, spec.Scope, record.ID, "segment-1.ts"); handle != nil || !errors.Is(err, ErrOutputUnavailable) {
+	if handle, err := m.Open(missingCtx, spec.Scope, record.ID, "segment-000001.ts"); handle != nil || !errors.Is(err, ErrOutputUnavailable) {
 		if handle != nil {
 			_ = handle.Close()
 		}
@@ -106,7 +106,7 @@ func TestManagerSealProductionRetainsPublishedCacheAndFencesFutureWork(t *testin
 	if err := m.CancelJob(record.ID, spec.Scope); err != nil {
 		t.Fatal(err)
 	}
-	if handle, err := m.TryOpen(spec.Scope, record.ID, "segment-0.ts"); handle != nil || !errors.Is(err, ErrJobCancelled) {
+	if handle, err := m.TryOpen(spec.Scope, record.ID, "segment-000000.ts"); handle != nil || !errors.Is(err, ErrJobCancelled) {
 		if handle != nil {
 			_ = handle.Close()
 		}
@@ -211,7 +211,7 @@ func TestManagerSealProductionRequiresIndependentRunnerProof(t *testing.T) {
 	if final.ErrorCode == "production_sealed" {
 		t.Fatal("safe cache facts incorrectly substituted for runner proof")
 	}
-	if handle, err := m.TryOpen(spec.Scope, record.ID, "segment-0.ts"); handle != nil || !errors.Is(err, ErrJobCancelled) {
+	if handle, err := m.TryOpen(spec.Scope, record.ID, "segment-000000.ts"); handle != nil || !errors.Is(err, ErrJobCancelled) {
 		if handle != nil {
 			_ = handle.Close()
 		}

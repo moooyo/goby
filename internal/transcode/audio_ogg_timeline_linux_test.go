@@ -81,10 +81,10 @@ func TestHLSOggSampleSeekingPreservesGlobalTimelineAndContent(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			plan := Plan{Container: "ts", VideoStreamIndex: -1, AudioStreamIndex: stream.Index, AudioCodec: "aac",
+			plan := mustCaptureTestPlan(Plan{Container: "ts", VideoStreamIndex: -1, AudioStreamIndex: stream.Index, AudioCodec: "aac",
 				AudioSampleRate: stream.SampleRate, AudioChannels: 1, AudioBitrate: 96000, AudioSampleSeek: true,
 				AudioSourceSampleRate: stream.SampleRate, AudioSourceSampleCount: stream.AudioTiming.SampleCount,
-				DurationTicks: info.DurationTicks, SegmentSeconds: 1, SegmentMode: "vod"}
+				DurationTicks: info.DurationTicks, SegmentSeconds: 1, SegmentMode: "vod"}, 1)
 			windows := [][2]int{{0, len(timeline.Segments) - 1}}
 			if fixture.name == "flac_page_seek" {
 				if len(timeline.Segments) != 5 {

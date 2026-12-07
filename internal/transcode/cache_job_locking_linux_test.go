@@ -57,7 +57,7 @@ func TestCacheBlockedJobScanDoesNotBlockOtherJobFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 		writeCacheTestFile(t, filepath.Join(cache.RootPath(), id, "main.m3u8"), "playlist")
-		writeCacheTestFile(t, filepath.Join(cache.RootPath(), id, "segment-0.ts"), "segment")
+		writeCacheTestFile(t, filepath.Join(cache.RootPath(), id, "segment-000000.ts"), "segment")
 	}
 	release := holdCacheJob(t, cache, cacheTestJobA)
 	scan := make(chan error, 1)
@@ -65,7 +65,7 @@ func TestCacheBlockedJobScanDoesNotBlockOtherJobFiles(t *testing.T) {
 	jobLock := waitCacheJobReferences(t, cache, cacheTestJobA, 2)
 	other := make(chan error, 1)
 	go func() {
-		file, err := cache.OpenJobFile(cacheTestJobB, "segment-0.ts")
+		file, err := cache.OpenJobFile(cacheTestJobB, "segment-000000.ts")
 		if err == nil {
 			err = file.Close()
 		}
@@ -82,7 +82,7 @@ func TestCacheBlockedJobScanDoesNotBlockOtherJobFiles(t *testing.T) {
 	}
 	same := make(chan error, 1)
 	go func() {
-		file, err := cache.OpenJobFile(cacheTestJobA, "segment-0.ts")
+		file, err := cache.OpenJobFile(cacheTestJobA, "segment-000000.ts")
 		if err == nil {
 			err = file.Close()
 		}
@@ -120,7 +120,7 @@ func TestCacheLifecycleWaitsForJobScan(t *testing.T) {
 			if err := cache.CreateJob(cacheTestJobA); err != nil {
 				t.Fatal(err)
 			}
-			writeCacheTestFile(t, filepath.Join(cache.RootPath(), cacheTestJobA, "segment-0.ts"), "segment")
+			writeCacheTestFile(t, filepath.Join(cache.RootPath(), cacheTestJobA, "segment-000000.ts"), "segment")
 			release := holdCacheJob(t, cache, cacheTestJobA)
 			scan := make(chan error, 1)
 			go func() { _, _, err := cache.ScanJob(cacheTestJobA); scan <- err }()
@@ -176,13 +176,13 @@ func TestCacheConcurrentJobCreateRemoveAndOpen(t *testing.T) {
 					results <- err
 					return
 				}
-				if err := os.WriteFile(filepath.Join(cache.RootPath(), id, "segment-0.ts"), []byte("segment"), 0o600); err != nil {
+				if err := os.WriteFile(filepath.Join(cache.RootPath(), id, "segment-000000.ts"), []byte("segment"), 0o600); err != nil {
 					results <- err
 					return
 				}
 				opened := make(chan error, 1)
 				go func() {
-					file, err := cache.OpenJobFile(id, "segment-0.ts")
+					file, err := cache.OpenJobFile(id, "segment-000000.ts")
 					if err == nil {
 						err = file.Close()
 					}

@@ -9,15 +9,15 @@ import (
 )
 
 func progressiveVideoPlan() Plan {
-	return Plan{OutputMode: "progressive", Container: "mp4", VideoStreamIndex: 0, AudioStreamIndex: 1,
+	return mustCaptureTestPlan(Plan{OutputMode: "progressive", Container: "mp4", VideoStreamIndex: 0, AudioStreamIndex: 1,
 		VideoCodec: "h264", AudioCodec: "aac", DurationTicks: 12 * ticksPerSecond, SourceFormatStartKnown: true,
-		VideoBitrate: 256000, Width: 160, Height: 90, AudioBitrate: 96000, AudioChannels: 2, AudioSampleRate: 48000}
+		VideoBitrate: 256000, Width: 160, Height: 90, AudioBitrate: 96000, AudioChannels: 2, AudioSampleRate: 48000}, 2)
 }
 
 func TestProgressiveVideoArgumentsPreserveSourceClockAndFixedOutput(t *testing.T) {
 	p := progressiveVideoPlan()
 	p.SourceFormatStartTicks, p.StartTicks = 14620000, 23700000
-	args, err := BuildArgs(p, 2)
+	args, err := BuildArgs(p)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +43,7 @@ func TestProgressiveVideoArgumentsPreserveSourceClockAndFixedOutput(t *testing.T
 		t.Fatal("the pipeline must not rewrite the shared audio/video origin")
 	}
 	p.SourceFormatStartTicks = -1234567
-	args, err = BuildArgs(p, 1)
+	args, err = BuildArgs(p)
 	if err != nil || !hasArgumentPair(args, "-itsoffset", "0.1234567") {
 		t.Fatalf("negative source origin: %v, %v", args, err)
 	}
@@ -63,7 +63,7 @@ func TestProgressiveVideoCopyAndOptionalAudioMatrix(t *testing.T) {
 			if audio == "" {
 				p.AudioStreamIndex = -1
 			}
-			args, err := BuildArgs(p, 1)
+			args, err := BuildArgs(p)
 			if err != nil {
 				t.Fatalf("%s/%s: %v", video, audio, err)
 			}
@@ -80,13 +80,13 @@ func TestProgressiveVideoCopyAndOptionalAudioMatrix(t *testing.T) {
 func TestProgressiveVideoFrameRateIsAnActualFilter(t *testing.T) {
 	p := progressiveVideoPlan()
 	p.FrameRate = 12.5
-	args, err := BuildArgs(p, 1)
+	args, err := BuildArgs(p)
 	if err != nil || !hasArgumentPair(args, "-vf", "scale=w=160:h=90,format=yuv420p,fps=12.5") || !hasArgumentPair(args, "-enc_time_base:v", "filter") || slices.Contains(args, "-r") {
 		t.Fatalf("frame rate must be enforced without conflicting sync options: %v, %v", args, err)
 	}
 	for _, hardware := range []Hardware{{Decode: "vaapi"}, {Encode: "vaapi"}, {Decode: "qsv", Encode: "qsv"}, {Decode: "cuda", Encode: "nvenc"}} {
 		p.Hardware = hardware
-		args, err := BuildArgs(p, 1)
+		args, err := BuildArgs(p)
 		if err != nil {
 			t.Fatalf("hardware options were not preserved: %+v: %v", hardware, err)
 		}

@@ -9,9 +9,9 @@ import (
 )
 
 func jointVideoCopySeekPlan() (Plan, media.Info) {
-	plan := Plan{OutputMode: "progressive", Container: "mp4", VideoStreamIndex: 0, AudioStreamIndex: 1,
+	plan := mustCaptureTestPlan(Plan{OutputMode: "progressive", Container: "mp4", VideoStreamIndex: 0, AudioStreamIndex: 1,
 		VideoCodec: "copy", AudioCodec: "copy", StartTicks: 30 * ticksPerSecond, DurationTicks: 120 * ticksPerSecond,
-		SourceFormatStartKnown: true, CopyTimestamps: true}
+		SourceFormatStartKnown: true, CopyTimestamps: true}, 1)
 	audio := media.VideoCopySeekAudio{StreamIndex: 1, Codec: "aac", TimeBaseNumerator: 1, TimeBaseDenominator: 48000,
 		SampleRate: 48000, Channels: 1, PTS: 1152000, Duration: 1024, PacketSHA256: strings.Repeat("f", 64)}
 	index := media.VideoSeekIndex{Version: media.VideoSeekIndexVersion, StreamIndex: 0, DurationTicks: plan.DurationTicks,

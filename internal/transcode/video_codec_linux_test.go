@@ -216,7 +216,7 @@ func TestVideoCodecActualVAAPIDecodeInputMatrix(t *testing.T) {
 						if media.EffectiveVideoBitDepth(info.Streams[0]) == 10 {
 							p.VideoFilters = VideoFilters{Backend: "vulkan", SourceBitDepth: 10}
 						}
-						arguments, err := BuildArgs(p, 1)
+						arguments, err := BuildArgs(p)
 						if err != nil {
 							t.Fatal(err)
 						}

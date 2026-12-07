@@ -26,22 +26,15 @@ type HLSSubtitleTrack struct {
 	ExternalTag string `json:"ExternalTag,omitempty"`
 }
 
-// HasHLSSubtitles includes the original one-track representation so retained
-// plans remain readable while new planners use the immutable track set.
+// HasHLSSubtitles reports whether the plan binds any HLS subtitle tracks.
 func HasHLSSubtitles(p Plan) bool {
-	return p.HLS.Subtitles.Count > 0 || p.Subtitle.Mode == "hls"
+	return p.HLS.Subtitles.Count > 0
 }
 
-// PlanHLSSubtitles resolves the legacy representation without mutating Plan.
+// PlanHLSSubtitles returns the plan's bound HLS subtitle track set.
 // Callers must validate the plan before authorizing or opening a track.
 func PlanHLSSubtitles(p Plan) HLSSubtitlePlan {
-	if p.HLS.Subtitles.Count != 0 || p.Subtitle.Mode != "hls" {
-		return p.HLS.Subtitles
-	}
-	var result HLSSubtitlePlan
-	result.Count = 1
-	result.Tracks[0] = HLSSubtitleTrack{StreamIndex: p.Subtitle.StreamIndex, Codec: p.Subtitle.Codec, ExternalTag: p.Subtitle.ExternalTag}
-	return result
+	return p.HLS.Subtitles
 }
 
 func HLSSubtitleTrackAt(p Plan, slot int) (HLSSubtitleTrack, bool) {

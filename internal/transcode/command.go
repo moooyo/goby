@@ -10,7 +10,6 @@ import (
 
 var (
 	ErrInvalidPlan      = errors.New("invalid transcode plan")
-	ErrInvalidThreads   = errors.New("invalid transcode thread limit")
 	ErrInvalidInput     = errors.New("invalid transcode input")
 	ErrInvalidDirectory = errors.New("invalid transcode output directory")
 	ErrStart            = errors.New("transcode process could not start")
@@ -194,12 +193,11 @@ func validHardwareDevice(backend, device string) bool {
 // BuildArgs constructs arguments, never a shell command. Both media input and
 // output names are fixed. Manifest demuxers and network protocols are excluded
 // so a media file cannot redirect decoding to an unrelated file or URL.
-func BuildArgs(p Plan, threads int) ([]string, error) {
+func BuildArgs(p Plan) ([]string, error) {
 	if err := ValidatePlan(p); err != nil {
 		return nil, err
 	}
-	var err error
-	threads, err = ExecutionThreads(p, threads)
+	threads, err := ExecutionThreads(p)
 	if err != nil {
 		return nil, err
 	}

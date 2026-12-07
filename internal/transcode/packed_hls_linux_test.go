@@ -600,10 +600,10 @@ func packedTestPendingPublisher(t *testing.T, extension string, closed int) (*pa
 }
 
 func packedTestPlan(extension string) Plan {
-	return Plan{
+	return mustCaptureTestPlan(Plan{
 		Container: extension, AudioCodec: extension, VideoStreamIndex: -1, AudioStreamIndex: 0,
 		DurationTicks: 60 * ticksPerSecond, SegmentSeconds: 3, HLS: HLSPlan{SegmentType: "packed"},
-	}
+	}, 1)
 }
 
 func packedTestPlaylist(entries string) string {

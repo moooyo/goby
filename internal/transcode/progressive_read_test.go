@@ -30,8 +30,8 @@ type progressiveTestProducer struct {
 
 func progressiveTestSpec(index int) Spec {
 	spec := managerTestSpec(index)
-	spec.Plan = Plan{OutputMode: "progressive", Container: "mp3", VideoStreamIndex: -1, AudioStreamIndex: 0,
-		AudioCodec: "mp3", AudioBitrate: 128000, AudioChannels: 2, AudioSampleRate: 44100, DurationTicks: 600 * ticksPerSecond}
+	spec.Plan = mustCaptureTestPlan(Plan{OutputMode: "progressive", Container: "mp3", VideoStreamIndex: -1, AudioStreamIndex: 0,
+		AudioCodec: "mp3", AudioBitrate: 128000, AudioChannels: 2, AudioSampleRate: 44100, DurationTicks: 600 * ticksPerSecond}, 2)
 	return spec
 }
 
@@ -516,7 +516,7 @@ func TestProgressiveReaderSharesGlobalAndPerJobReaderLimits(t *testing.T) {
 	if reader, err := progressiveTestReceiveOpen(t, progressiveTestStartOpen(t, m, context.Background(), records[0].Spec.Scope, records[0].ID)); reader != nil || !errors.Is(err, ErrBusy) {
 		t.Fatalf("per-job progressive quota was bypassed: %v", err)
 	}
-	hls, err := managerAccessTryOpen(t, m, records[2].Spec.Scope, records[2].ID, "segment-0.ts")
+	hls, err := managerAccessTryOpen(t, m, records[2].Spec.Scope, records[2].ID, "segment-000000.ts")
 	if err != nil {
 		t.Fatal(err)
 	}

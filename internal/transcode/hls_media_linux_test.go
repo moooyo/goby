@@ -133,7 +133,7 @@ func TestActualPackedHLSAudioCarriesTransportTimestampAndDecodes(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer input.Close()
-			plan := Plan{Container: codec, HLS: HLSPlan{SegmentType: "packed"}, VideoStreamIndex: -1, AudioStreamIndex: 0, AudioCodec: codec, AudioBitrate: 128000, AudioChannels: 1, AudioSampleRate: 48000, DurationTicks: 5 * ticksPerSecond, SegmentSeconds: 2}
+			plan := mustCaptureTestPlan(Plan{Container: codec, HLS: HLSPlan{SegmentType: "packed"}, VideoStreamIndex: -1, AudioStreamIndex: 0, AudioCodec: codec, AudioBitrate: 128000, AudioChannels: 1, AudioSampleRate: 48000, DurationTicks: 5 * ticksPerSecond, SegmentSeconds: 2}, 1)
 			directory := t.TempDir()
 			result, err := Run(ctx, ffmpeg, directory, input, plan, 1, nil)
 			if err != nil {

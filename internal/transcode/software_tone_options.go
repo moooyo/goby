@@ -48,13 +48,11 @@ func SoftwareToneMapHeightLimit(value SoftwareToneMapOptions) int {
 
 func softwareToneMapFilter(plan Plan) string {
 	algorithm := "hable"
-	if plan.ExecutionVersion == ExecutionVersion {
-		switch plan.Execution.SoftwareToneMapOptions.SoftwareToneMapAlgorithm {
-		case "Reinhard":
-			algorithm = "reinhard"
-		case "Mobius":
-			algorithm = "mobius"
-		}
+	switch plan.Execution.SoftwareToneMapOptions.SoftwareToneMapAlgorithm {
+	case "Reinhard":
+		algorithm = "reinhard"
+	case "Mobius":
+		algorithm = "mobius"
 	}
 	// Keep FFmpeg's per-algorithm parameter defaults. In particular, Reinhard
 	// maps its external 0.5 default to an internal coefficient of 1.0; setting

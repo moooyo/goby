@@ -64,8 +64,8 @@ func TestBuildAudioTimelineActualNativeShortTails(t *testing.T) {
 							if err != nil || len(legacy.Segments) != 3 {
 								t.Fatalf("regression source does not expose the nominal tail: %+v, %v", legacy, err)
 							}
-							plan := Plan{Container: "ts", AudioCodec: outputCodec, VideoStreamIndex: -1, AudioStreamIndex: 0,
-								DurationTicks: info.DurationTicks, SegmentSeconds: 3, SegmentMode: "vod"}
+							plan := mustCaptureTestPlan(Plan{Container: "ts", AudioCodec: outputCodec, VideoStreamIndex: -1, AudioStreamIndex: 0,
+								DurationTicks: info.DurationTicks, SegmentSeconds: 3, SegmentMode: "vod"}, 1)
 							if outputCodec != "copy" {
 								plan.AudioBitrate, plan.AudioChannels, plan.AudioSampleRate = 32000, 1, 48000
 							}
@@ -146,8 +146,8 @@ func TestBuildAudioTimelineActualEncoderSampleRateBoundaries(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					plan := Plan{Container: "ts", AudioCodec: codec, VideoStreamIndex: -1, AudioStreamIndex: 0,
-						AudioSampleRate: rate, AudioChannels: 1, AudioBitrate: 32000, DurationTicks: info.DurationTicks, SegmentSeconds: 1, SegmentMode: "vod"}
+					plan := mustCaptureTestPlan(Plan{Container: "ts", AudioCodec: codec, VideoStreamIndex: -1, AudioStreamIndex: 0,
+						AudioSampleRate: rate, AudioChannels: 1, AudioBitrate: 32000, DurationTicks: info.DurationTicks, SegmentSeconds: 1, SegmentMode: "vod"}, 1)
 					for first := range len(timeline.Segments) {
 						directory := t.TempDir()
 						plan = audioTimelineTestPlan(t, plan, timeline, first)

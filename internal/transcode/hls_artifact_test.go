@@ -8,12 +8,9 @@ import (
 
 func TestHLSArtifactClassifiesGeneratedFiles(t *testing.T) {
 	cases := map[string]string{
-		"main.m3u8":      "playlist",
-		"init.mp4":       "init",
-		"segment-0.ts":   "segment",
-		"segment-999.ts": "segment",
+		"main.m3u8": "playlist",
+		"init.mp4":  "init",
 	}
-	cases["segment-"+strings.Repeat("0", 244)+".ts"] = "segment"
 	for variant := 0; variant < 4; variant++ {
 		cases[fmt.Sprintf("v%d.m3u8", variant)] = "playlist"
 		cases[fmt.Sprintf("v%d-init.mp4", variant)] = "init"
@@ -41,7 +38,7 @@ func TestHLSArtifactRejectsPathsAndUnpublishedFiles(t *testing.T) {
 		"", "master.m3u8", "segment-list.m3u8", "main.m3u8.tmp", "main.m3u8.publish.tmp",
 		"v4.m3u8", "v00.m3u8", "V0.m3u8", "v-1.m3u8", "v0-main.m3u8",
 		"init.MP4", "v4-init.mp4", "v00-init.mp4", "init.mp4.tmp", "v0-init.mp4.tmp",
-		"segment-.ts", "segment--1.ts", "segment-000001.TS", "segment-000001.mp4",
+		"segment-.ts", "segment--1.ts", "segment-0.ts", "segment-999.ts", "segment-000001.TS", "segment-000001.mp4",
 		"segment-000000.m4s.tmp", "segment-0.m4s", "v0-segment-0.ts", "v4-segment-000000.ts",
 		"segment-2147483648.m4s", "segment-00000000000.aac", "segment-00000.mp3",
 		"v0-segment-000000.vtt.tmp", "v0-segment-000000.vtt?token=value",

@@ -32,7 +32,7 @@ func videoSeekCandidatePlan(t *testing.T) Plan {
 
 func TestProgressiveVideoSeekCandidateDoesNotAuthorizeArgumentPreview(t *testing.T) {
 	p := videoSeekCandidatePlan(t)
-	args, err := BuildArgs(p, 1)
+	args, err := BuildArgs(p)
 	if err != nil {
 		t.Fatal(err)
 	}

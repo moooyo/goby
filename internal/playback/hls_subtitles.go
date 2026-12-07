@@ -20,8 +20,7 @@ type HLSSubtitleView struct {
 }
 
 // HLSSubtitleViewFor validates a delivery view against the complete bound set.
-// A nil selection retains the original explicit-selection behavior: no default
-// track is enabled unless a legacy one-track plan already carries one.
+// A nil selection leaves subtitles disabled until a track is explicitly chosen.
 func HLSSubtitleViewFor(plan transcode.Plan, selected *int, offsetTicks int64) (HLSSubtitleView, error) {
 	view := HLSSubtitleView{SelectedStreamIndex: -1, OffsetTicks: offsetTicks}
 	if offsetTicks < -24*60*60*media.TicksPerSecond || offsetTicks > 24*60*60*media.TicksPerSecond {
@@ -29,8 +28,6 @@ func HLSSubtitleViewFor(plan transcode.Plan, selected *int, offsetTicks int64) (
 	}
 	if selected != nil {
 		view.SelectedStreamIndex, view.SelectionSet = *selected, true
-	} else if plan.Subtitle.Mode == "hls" {
-		view.SelectedStreamIndex, view.SelectionSet = plan.Subtitle.StreamIndex, true
 	}
 	if view.SelectedStreamIndex < -1 || !transcode.HasHLSSubtitles(plan) && (view.SelectedStreamIndex != -1 || offsetTicks != 0) {
 		return view, fmt.Errorf("%w: HLS subtitle selection", ErrInvalidRequest)

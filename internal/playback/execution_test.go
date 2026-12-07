@@ -6,10 +6,10 @@ import (
 	"github.com/moooyo/goby/internal/transcode"
 )
 
-func TestExecutionLegacyPlannerDoesNotInventManagerDefaults(t *testing.T) {
+func TestExecutionDefaultsCapturedAndRejectsPartialOptions(t *testing.T) {
 	decision := conversionTestPlan(t, conversionTestSource(), conversionTestRequest(), conversionTestLimits())
-	if decision.Plan.ExecutionVersion != 0 || decision.Plan.Execution != (transcode.ExecutionOptions{}) {
-		t.Fatal("legacy planner invented execution settings before manager admission")
+	if decision.Plan.ExecutionVersion != transcode.ExecutionVersion || decision.Plan.Execution.Threads != 2 {
+		t.Fatalf("omitted execution options were not captured with defaults: %+v", decision.Plan)
 	}
 	limits := conversionTestLimits()
 	limits.Execution.Threads = 3

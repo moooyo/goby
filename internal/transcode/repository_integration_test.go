@@ -114,10 +114,14 @@ func encodingFixtureRecord(t *testing.T, scope transcode.Scope) transcode.Record
 		t.Fatal(err)
 	}
 	now := time.Now().UTC().Truncate(time.Microsecond)
+	plan, err := transcode.CaptureExecution(transcode.Plan{Container: "ts", VideoCodec: "h264", AudioCodec: "aac",
+		VideoStreamIndex: 0, AudioStreamIndex: 1, DurationTicks: 6_000_000_000,
+		VideoBitrate: 2_000_000, AudioBitrate: 128_000, AudioChannels: 2, SegmentSeconds: 3}, transcode.DefaultExecutionOptions(2))
+	if err != nil {
+		t.Fatal(err)
+	}
 	return transcode.Record{ID: hex.EncodeToString(random[:]), Spec: transcode.Spec{Scope: scope,
-		SourceStamp: strings.Repeat("a", 64), Plan: transcode.Plan{Container: "ts", VideoCodec: "h264", AudioCodec: "aac",
-			VideoStreamIndex: 0, AudioStreamIndex: 1, DurationTicks: 6_000_000_000,
-			VideoBitrate: 2_000_000, AudioBitrate: 128_000, AudioChannels: 2, SegmentSeconds: 3}},
+		SourceStamp: strings.Repeat("a", 64), Plan: plan},
 		State: "queued", CreatedAt: now, UpdatedAt: now, LastAccessAt: now}
 }
 

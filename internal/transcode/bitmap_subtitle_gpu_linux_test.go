@@ -43,11 +43,11 @@ func TestBitmapSubtitleActualGPUClockCanvasAndClear(t *testing.T) {
 	}
 	for _, mode := range []string{"progressive", "hls"} {
 		t.Run(mode, func(t *testing.T) {
-			plan := Plan{Container: "ts", VideoCodec: "h264", VideoStreamIndex: info.Streams[0].Index, AudioStreamIndex: -1,
+			plan := mustCaptureTestPlan(Plan{Container: "ts", VideoCodec: "h264", VideoStreamIndex: info.Streams[0].Index, AudioStreamIndex: -1,
 				Width: 320, Height: 192, FrameRate: 16, VideoBitrate: 768000, SegmentSeconds: 1,
 				StartTicks: 2 * ticksPerSecond, DurationTicks: info.DurationTicks,
 				Hardware: Hardware{Decode: "vaapi", Encode: "vaapi", Device: device}, VideoFilters: VideoFilters{Backend: "vulkan"},
-				Subtitle: SubtitlePlan{Mode: "burn", Codec: "hdmv_pgs_subtitle", StreamIndex: info.Streams[1].Index, OffsetTicks: ticksPerSecond / 2}}
+				Subtitle: SubtitlePlan{Mode: "burn", Codec: "hdmv_pgs_subtitle", StreamIndex: info.Streams[1].Index, OffsetTicks: ticksPerSecond / 2}}, 1)
 			outputName := "main.m3u8"
 			if mode == "progressive" {
 				plan.OutputMode, plan.Container, plan.SegmentSeconds = "progressive", "mp4", 0

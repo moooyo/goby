@@ -242,11 +242,15 @@ func (c TranscodingConfig) Validate() error {
 	}
 	// A minimal encoded-video plan exercises the engine's single hardware
 	// validator while leaving source-specific planning to the playback layer.
-	if err := transcode.ValidatePlan(transcode.Plan{
+	hardwarePlan, err := transcode.CaptureExecution(transcode.Plan{
 		Container: "ts", VideoCodec: "h264", VideoStreamIndex: 0,
 		AudioStreamIndex: -1, DurationTicks: 10_000_000, SegmentSeconds: 3,
 		Hardware: c.Hardware,
-	}); err != nil {
+	}, transcode.DefaultExecutionOptions(1))
+	if err != nil {
+		return fmt.Errorf("GOBY_HW_DECODER, GOBY_HW_ENCODER, or GOBY_HW_DEVICE is invalid: %w", err)
+	}
+	if err := transcode.ValidatePlan(hardwarePlan); err != nil {
 		return fmt.Errorf("GOBY_HW_DECODER, GOBY_HW_ENCODER, or GOBY_HW_DEVICE is invalid: %w", err)
 	}
 	return nil

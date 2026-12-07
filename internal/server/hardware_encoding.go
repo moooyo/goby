@@ -360,17 +360,19 @@ func (s *Server) resolveHardwareEncoding(ctx context.Context, limits playback.Co
 	if limits.AdmittedVideoEncoding == (playback.AdmittedVideoEncoding{}) && !transcode.ConfiguredVideoProfileAllowed(limits.CodecProfileLimits, plan) {
 		return decision, errHLSRequestUnsupported
 	}
-	if limits.Execution != (transcode.ExecutionOptions{}) {
-		captured, err := transcode.CaptureExecution(plan, limits.Execution)
-		if err != nil {
-			return decision, errHLSRequestUnsupported
-		}
-		plan = captured
+	execution := limits.Execution
+	if execution == (transcode.ExecutionOptions{}) {
+		execution = plan.Execution
 	}
+	captured, err := transcode.CaptureExecution(plan, execution)
+	if err != nil {
+		return decision, errHLSRequestUnsupported
+	}
+	plan = captured
 	if err := transcode.ValidatePlan(plan); err != nil {
 		return decision, err
 	}
-	decision, err := playback.ReprojectVideoEncodingOutput(decision, plan)
+	decision, err = playback.ReprojectVideoEncodingOutput(decision, plan)
 	if err != nil {
 		return decision, err
 	}

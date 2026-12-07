@@ -10,9 +10,12 @@ import (
 )
 
 func generatedWindowGraphPlanFixture() (transcode.Plan, media.Info, transcode.GeneratedSourceEndpointCertificate) {
-	plan := transcode.Plan{Container: "ts", VideoStreamIndex: 0, AudioStreamIndex: -1, VideoCodec: "h264",
+	plan, err := transcode.CaptureExecution(transcode.Plan{Container: "ts", VideoStreamIndex: 0, AudioStreamIndex: -1, VideoCodec: "h264",
 		Width: 160, Height: 96, FrameRate: 24, VideoBitrate: 256000, SegmentSeconds: 6,
-		DurationTicks: 100 * media.TicksPerSecond, HLS: transcode.HLSPlan{SegmentType: "mpegts"}}
+		DurationTicks: 100 * media.TicksPerSecond, HLS: transcode.HLSPlan{SegmentType: "mpegts"}}, transcode.DefaultExecutionOptions(2))
+	if err != nil {
+		panic(err)
+	}
 	info := media.Info{FormatStartKnown: true, FormatStartTicks: 2 * media.TicksPerSecond, DurationTicks: plan.DurationTicks,
 		Streams: []media.Stream{{Index: 0, CodecType: "video", Codec: "h264"}}}
 	certificate := transcode.GeneratedSourceEndpointCertificate{SourceIdentity: strings.Repeat("a", 64), StreamIndex: 0, TrackID: 1,

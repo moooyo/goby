@@ -39,7 +39,7 @@ var generatedFMP4ClockProfiles = []generatedFMP4ClockProfile{
 }
 
 func generatedFMP4ClockDiagnosticArgs(plan Plan, profile generatedFMP4ClockProfile) ([]string, error) {
-	args, err := BuildArgs(plan, 1)
+	args, err := BuildArgs(plan)
 	if err != nil || plan.HLS.SegmentType != "fmp4" || plan.HLS.Window.NativeClockVersion != 0 ||
 		!plan.HLS.Window.RequireInputEvidence || !GeneratedWindowClosureEligible(plan) {
 		return nil, ErrInvalidPlan

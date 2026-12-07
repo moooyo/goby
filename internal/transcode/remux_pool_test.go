@@ -62,13 +62,13 @@ func remuxPoolEncodeSpec(userID, authID, playID string) Spec {
 			PlaySessionID: playID, ItemID: "movie", SourceID: "source",
 		},
 		SourceStamp: "indexed-source-stamp",
-		Plan: Plan{
+		Plan: mustCaptureTestPlan(Plan{
 			Container: "ts", VideoCodec: "h264", AudioCodec: "aac",
 			VideoStreamIndex: 0, AudioStreamIndex: 1,
 			Width: 1280, Height: 720, VideoBitrate: 2_000_000,
 			AudioBitrate: 128_000, AudioChannels: 2, AudioSampleRate: 48_000,
 			DurationTicks: 600 * ticksPerSecond, SegmentSeconds: 3,
-		},
+		}, 2),
 	}
 }
 

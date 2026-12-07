@@ -32,7 +32,11 @@ func TestExecutionCPUQualityUsesSelectedCodecAcrossOutputs(t *testing.T) {
 					t.Run(output+"/"+codec+"/"+preset+"/"+rateControl, func(t *testing.T) {
 						p := executionCommandPlan(output)
 						p.VideoCodec = codec
-						legacy, err := BuildArgs(p, 3)
+						baseline, err := CaptureExecution(p, DefaultExecutionOptions(3))
+						if err != nil {
+							t.Fatal(err)
+						}
+						baselineArgs, err := BuildArgs(baseline)
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -43,8 +47,7 @@ func TestExecutionCPUQualityUsesSelectedCodecAcrossOutputs(t *testing.T) {
 						if err != nil {
 							t.Fatal(err)
 						}
-						// A later caller's thread setting must not reinterpret this job.
-						args, err := BuildArgs(p, 1)
+						args, err := BuildArgs(p)
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -67,8 +70,8 @@ func TestExecutionCPUQualityUsesSelectedCodecAcrossOutputs(t *testing.T) {
 						for _, bitrate := range bitrates {
 							assertExecutionRateArguments(t, args, rateControl, bitrate, crf)
 						}
-						if !slices.Equal(withoutExecutionQualityArgs(legacy), withoutExecutionQualityArgs(args)) {
-							t.Fatalf("CPU quality changed unrelated timing, mapping, or codec options:\nlegacy: %v\nactual: %v", legacy, args)
+						if !slices.Equal(withoutExecutionQualityArgs(baselineArgs), withoutExecutionQualityArgs(args)) {
+							t.Fatalf("CPU quality changed unrelated timing, mapping, or codec options:\nbaseline: %v\nactual: %v", baselineArgs, args)
 						}
 					})
 				}
@@ -77,7 +80,7 @@ func TestExecutionCPUQualityUsesSelectedCodecAcrossOutputs(t *testing.T) {
 	}
 }
 
-func TestExecutionDefaultQualityPreservesLegacyArguments(t *testing.T) {
+func TestExecutionDefaultQualitySelectsBitrateRateControl(t *testing.T) {
 	for _, output := range []string{"legacy-hls", "generated-mpegts", "generated-fmp4", "adaptive", "progressive"} {
 		for _, codec := range []string{"h264", "hevc", "av1"} {
 			if codec == "av1" && (output == "legacy-hls" || output == "generated-mpegts") {
@@ -90,17 +93,13 @@ func TestExecutionDefaultQualityPreservesLegacyArguments(t *testing.T) {
 				t.Run(output+"/"+codec+"/"+strconv.FormatInt(bitrate, 10), func(t *testing.T) {
 					p := executionCommandPlan(output)
 					p.VideoCodec, p.VideoBitrate = codec, bitrate
-					legacy, err := BuildArgs(p, 3)
+					p, err := CaptureExecution(p, DefaultExecutionOptions(3))
 					if err != nil {
 						t.Fatal(err)
 					}
-					p, err = CaptureExecution(p, DefaultExecutionOptions(3))
+					args, err := BuildArgs(p)
 					if err != nil {
-						t.Fatal(err)
-					}
-					args, err := BuildArgs(p, 1)
-					if err != nil || !slices.Equal(legacy, args) {
-						t.Fatalf("captured defaults changed historical arguments:\nlegacy: %v\nactual: %v\nerror: %v", legacy, args, err)
+						t.Fatalf("BuildArgs failed: %v", err)
 					}
 					assertExecutionRateArguments(t, args, "bitrate", bitrate, 0)
 				})
@@ -120,7 +119,11 @@ func TestExecutionCPUQualityDoesNotChangeAV1OrHardwareAlgorithms(t *testing.T) {
 			t.Run(tc.codec+"/"+tc.backend+"/"+output, func(t *testing.T) {
 				p := executionCommandPlan(output)
 				p.VideoCodec, p.Hardware.Encode = tc.codec, tc.backend
-				legacy, err := BuildArgs(p, 2)
+				baseline, err := CaptureExecution(p, DefaultExecutionOptions(2))
+				if err != nil {
+					t.Fatal(err)
+				}
+				baselineArgs, err := BuildArgs(baseline)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -131,9 +134,9 @@ func TestExecutionCPUQualityDoesNotChangeAV1OrHardwareAlgorithms(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				args, err := BuildArgs(p, 1)
-				if err != nil || !slices.Equal(legacy, args) {
-					t.Fatalf("CPU settings changed the AV1 or hardware algorithm:\nlegacy: %v\nactual: %v\nerror: %v", legacy, args, err)
+				args, err := BuildArgs(p)
+				if err != nil || !slices.Equal(baselineArgs, args) {
+					t.Fatalf("CPU settings changed the AV1 or hardware algorithm:\nbaseline: %v\nactual: %v\nerror: %v", baselineArgs, args, err)
 				}
 				for _, forbidden := range []string{"-preset", "-crf", "-x265-params", "-sc_threshold"} {
 					if slices.Contains(args, forbidden) {

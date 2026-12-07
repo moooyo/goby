@@ -126,7 +126,7 @@ func TestManagerTryOpenDoesNotWaitForOutput(t *testing.T) {
 	started, publish, published := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	publishFuture, futurePublished := make(chan struct{}), make(chan struct{})
 	run := func(ctx context.Context, _, dir string, _ *os.File, _ Plan, _ int, _ func(Progress)) (RunResult, error) {
-		if err := os.WriteFile(filepath.Join(dir, "segment-0.ts.tmp"), []byte("unpublished segment"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "segment-000000.ts.tmp"), []byte("unpublished segment"), 0o600); err != nil {
 			return RunResult{}, err
 		}
 		close(started)
@@ -144,10 +144,10 @@ func TestManagerTryOpenDoesNotWaitForOutput(t *testing.T) {
 			return RunResult{}, ctx.Err()
 		case <-publishFuture:
 		}
-		if err := os.WriteFile(filepath.Join(dir, "segment-1.ts.tmp"), []byte("future segment"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "segment-000001.ts.tmp"), []byte("future segment"), 0o600); err != nil {
 			return RunResult{}, err
 		}
-		if err := os.Rename(filepath.Join(dir, "segment-1.ts.tmp"), filepath.Join(dir, "segment-1.ts")); err != nil {
+		if err := os.Rename(filepath.Join(dir, "segment-000001.ts.tmp"), filepath.Join(dir, "segment-000001.ts")); err != nil {
 			return RunResult{}, err
 		}
 		close(futurePublished)
@@ -175,7 +175,7 @@ func TestManagerTryOpenDoesNotWaitForOutput(t *testing.T) {
 		t.Fatalf("unready access did not refresh the idle deadline: %v", err)
 	}
 	managerAccessAssertReaders(t, m, record.ID, 0, 0)
-	for _, name := range []string{"../main.m3u8", "main.m3u8.tmp", "segment-0.ts.tmp", "segment-list.m3u8", "segment-list.m3u8.tmp", "main.m3u8.publish.tmp", "segment-.ts", "segment-x.ts", "other.ts", "segment-0.ts/../main.m3u8"} {
+	for _, name := range []string{"../main.m3u8", "main.m3u8.tmp", "segment-000000.ts.tmp", "segment-list.m3u8", "segment-list.m3u8.tmp", "main.m3u8.publish.tmp", "segment-.ts", "segment-x.ts", "other.ts", "segment-000000.ts/../main.m3u8"} {
 		if handle, err := managerAccessTryOpen(t, m, spec.Scope, record.ID, name); handle != nil || !errors.Is(err, ErrOutputUnavailable) {
 			t.Fatalf("unpublished or unrecognized name %q was accepted: %v", name, err)
 		}
@@ -188,14 +188,14 @@ func TestManagerTryOpenDoesNotWaitForOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 4; i++ {
-		if handle, err := managerAccessTryOpen(t, m, spec.Scope, record.ID, "segment-1.ts"); handle != nil || !errors.Is(err, ErrOutputUnavailable) {
+		if handle, err := managerAccessTryOpen(t, m, spec.Scope, record.ID, "segment-000001.ts"); handle != nil || !errors.Is(err, ErrOutputUnavailable) {
 			t.Fatalf("future segment waited for its publication: %v", err)
 		}
 		managerAccessAssertReaders(t, m, record.ID, 0, 0)
 	}
 	close(publishFuture)
 	managerAccessWait(t, futurePublished, "the future segment")
-	handle, err := managerAccessTryOpen(t, m, spec.Scope, record.ID, "segment-1.ts")
+	handle, err := managerAccessTryOpen(t, m, spec.Scope, record.ID, "segment-000001.ts")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -237,7 +237,7 @@ func TestManagerAccessRequiresEveryScopeDimension(t *testing.T) {
 			if snapshot, err := m.Snapshot(foreign, record.ID); snapshot != (Record{}) || !errors.Is(err, ErrJobNotFound) {
 				t.Fatalf("foreign snapshot exposed the job: %+v, %v", snapshot, err)
 			}
-			if handle, err := managerAccessTryOpen(t, m, foreign, record.ID, "segment-0.ts"); handle != nil || !errors.Is(err, ErrJobNotFound) {
+			if handle, err := managerAccessTryOpen(t, m, foreign, record.ID, "segment-000000.ts"); handle != nil || !errors.Is(err, ErrJobNotFound) {
 				t.Fatalf("foreign output access was accepted: %v", err)
 			}
 			if err := m.CancelJob(record.ID, foreign); !errors.Is(err, ErrJobNotFound) {
@@ -257,7 +257,7 @@ func TestManagerAccessRequiresEveryScopeDimension(t *testing.T) {
 	if snapshot, err := m.Snapshot(spec.Scope, record.ID); err != nil || snapshot.State != "completed" {
 		t.Fatalf("foreign cancellation changed the original job: %+v, %v", snapshot, err)
 	}
-	handle, err := managerAccessTryOpen(t, m, spec.Scope, record.ID, "segment-0.ts")
+	handle, err := managerAccessTryOpen(t, m, spec.Scope, record.ID, "segment-000000.ts")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -436,7 +436,7 @@ func TestManagerCancelJobStopsOnlyTheRequestedPlan(t *testing.T) {
 		t.Fatalf("replacement plan final state = %q", final.State)
 	}
 	assertManagerInputClosed(t, newInput)
-	if _, err := managerAccessTryOpen(t, m, newSpec.Scope, newRecord.ID, "segment-0.ts"); err != nil {
+	if _, err := managerAccessTryOpen(t, m, newSpec.Scope, newRecord.ID, "segment-000000.ts"); err != nil {
 		t.Fatalf("replacement output was revoked: %v", err)
 	}
 }
@@ -457,7 +457,7 @@ func TestManagerCancelJobPreservesCompletedHistoryAndExistingReader(t *testing.T
 	repository.mu.Lock()
 	durable, updates := repository.records[record.ID], len(repository.updates[record.ID])
 	repository.mu.Unlock()
-	handle, err := managerAccessTryOpen(t, m, spec.Scope, record.ID, "segment-0.ts")
+	handle, err := managerAccessTryOpen(t, m, spec.Scope, record.ID, "segment-000000.ts")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -476,7 +476,7 @@ func TestManagerCancelJobPreservesCompletedHistoryAndExistingReader(t *testing.T
 		t.Fatalf("shutdown did not retain the active reader: %v", err)
 	}
 	managerAccessWait(t, m.loopDone, "the maintenance loop shutdown")
-	if _, err := os.Stat(filepath.Join(o.Root, record.ID, "segment-0.ts")); err != nil {
+	if _, err := os.Stat(filepath.Join(o.Root, record.ID, "segment-000000.ts")); err != nil {
 		t.Fatalf("cache was reclaimed while a reader was active: %v", err)
 	}
 	if body, err := io.ReadAll(handle); err != nil || len(body) != 188 {
@@ -515,14 +515,14 @@ func TestManagerTryOpenEnforcesAndReleasesReaderLimits(t *testing.T) {
 		managerTestWaitFinished(t, m, record.ID)
 		records = append(records, record)
 	}
-	first, err := managerAccessTryOpen(t, m, records[0].Spec.Scope, records[0].ID, "segment-0.ts")
+	first, err := managerAccessTryOpen(t, m, records[0].Spec.Scope, records[0].ID, "segment-000000.ts")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if handle, err := managerAccessTryOpen(t, m, records[0].Spec.Scope, records[0].ID, "main.m3u8"); handle != nil || !errors.Is(err, ErrBusy) {
 		t.Fatalf("per-job reader limit was bypassed: %v", err)
 	}
-	second, err := managerAccessTryOpen(t, m, records[1].Spec.Scope, records[1].ID, "segment-0.ts")
+	second, err := managerAccessTryOpen(t, m, records[1].Spec.Scope, records[1].ID, "segment-000000.ts")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -537,7 +537,7 @@ func TestManagerTryOpenEnforcesAndReleasesReaderLimits(t *testing.T) {
 	}
 	managerAccessAssertReaders(t, m, records[0].ID, 0, 1)
 	for i := 0; i < 4; i++ {
-		if handle, err := managerAccessTryOpen(t, m, records[0].Spec.Scope, records[0].ID, "segment-999.ts"); handle != nil || !errors.Is(err, ErrOutputUnavailable) {
+		if handle, err := managerAccessTryOpen(t, m, records[0].Spec.Scope, records[0].ID, "segment-000999.ts"); handle != nil || !errors.Is(err, ErrOutputUnavailable) {
 			t.Fatalf("missing output was accepted: %v", err)
 		}
 		managerAccessAssertReaders(t, m, records[0].ID, 0, 1)
@@ -572,7 +572,7 @@ func TestManagerTryOpenRechecksCancellationAndCloseAfterFileOpen(t *testing.T) {
 			var unlockOnce sync.Once
 			unlock := func() { unlockOnce.Do(m.filesMu.Unlock) }
 			defer unlock()
-			result := managerAccessStartOpen(t, m, spec.Scope, record.ID, "segment-0.ts")
+			result := managerAccessStartOpen(t, m, spec.Scope, record.ID, "segment-000000.ts")
 			managerAccessWaitReaders(t, m, record.ID, 1)
 			want := ErrJobCancelled
 			if operation == "cancel" {
@@ -629,8 +629,8 @@ func TestManagerTryOpenRejectsUnsafeOrInvalidPublishedFiles(t *testing.T) {
 			// content before the synchronous output access checks it.
 			m.cancel()
 			managerAccessWait(t, m.loopDone, "the paused maintenance loop")
-			path := filepath.Join(o.Root, record.ID, "segment-1.ts")
-			source := filepath.Join(o.Root, record.ID, "segment-0.ts")
+			path := filepath.Join(o.Root, record.ID, "segment-000001.ts")
+			source := filepath.Join(o.Root, record.ID, "segment-000000.ts")
 			if err := test.create(path, source); err != nil {
 				t.Fatal(err)
 			}
@@ -639,7 +639,7 @@ func TestManagerTryOpenRejectsUnsafeOrInvalidPublishedFiles(t *testing.T) {
 					t.Errorf("remove deliberately invalid test output: %v", err)
 				}
 			})
-			if handle, err := managerAccessTryOpen(t, m, spec.Scope, record.ID, "segment-1.ts"); handle != nil || !errors.Is(err, ErrOutputUnavailable) {
+			if handle, err := managerAccessTryOpen(t, m, spec.Scope, record.ID, "segment-000001.ts"); handle != nil || !errors.Is(err, ErrOutputUnavailable) {
 				t.Fatalf("%s output was exposed: %v", test.name, err)
 			}
 			managerAccessAssertReaders(t, m, record.ID, 0, 0)

@@ -181,7 +181,7 @@ func TestManagerFinalScanFailurePreservesAccountingUntilGuardedRemoval(t *testin
 	if reused, err := m.Ensure(context.Background(), other.record.Spec, managerTestInput(t)); err != nil || reused.ID != other.record.ID {
 		t.Fatalf("unknown accounting prevented valid cached reuse: %v", err)
 	}
-	handle, err := m.TryOpen(other.record.Spec.Scope, other.record.ID, "segment-0.ts")
+	handle, err := m.TryOpen(other.record.Spec.Scope, other.record.ID, "segment-000000.ts")
 	if err != nil {
 		t.Fatalf("unknown accounting prevented another job's cached read: %v", err)
 	}
@@ -228,7 +228,7 @@ func TestManagerPeriodicScanFailureRetainsPinnedUnknownAccounting(t *testing.T) 
 	job := addJobLockingOutput(t, m, 1, false)
 	queued := addAccountingQueuedJob(t, m, 2)
 	knownBytes := job.record.OutputBytes
-	handle, err := m.TryOpen(job.record.Spec.Scope, job.record.ID, "segment-0.ts")
+	handle, err := m.TryOpen(job.record.Spec.Scope, job.record.ID, "segment-000000.ts")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -248,7 +248,7 @@ func TestManagerPeriodicScanFailureRetainsPinnedUnknownAccounting(t *testing.T) 
 	}
 	// Repairing the unknown entry and shrinking a known artifact still cannot
 	// reduce the reservation before the pinned directory is safely removed.
-	writeCacheTestFile(t, filepath.Join(m.cache.RootPath(), job.record.ID, "segment-0.ts"), "x")
+	writeCacheTestFile(t, filepath.Join(m.cache.RootPath(), job.record.ID, "segment-000000.ts"), "x")
 	m.maintainJobs(true)
 	assertAccountingFence(t, m, job, knownBytes, knownBytes, 1)
 	if err := handle.Close(); err != nil {

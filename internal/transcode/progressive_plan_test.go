@@ -18,7 +18,7 @@ func progressivePlan(container, codec string) Plan {
 	if codec == "copy" {
 		p.AudioChannels, p.AudioSampleRate, p.AudioBitrate = 0, 0, 0
 	}
-	return p
+	return mustCaptureTestPlan(p, 1)
 }
 
 func TestProgressiveOutputSamplesUsesExactSourceInteger(t *testing.T) {
@@ -86,7 +86,7 @@ func TestProgressiveCommandClosedMatrixAndPipeOutput(t *testing.T) {
 	for _, pair := range [][2]string{{"mp3", "mp3"}, {"aac", "aac"}, {"flac", "flac"}, {"ogg", "vorbis"}, {"ogg", "opus"}, {"ogg", "flac"}, {"wav", "pcm_s16le"}, {"m4a", "aac"}} {
 		t.Run(pair[0]+"/"+pair[1], func(t *testing.T) {
 			p := progressivePlan(pair[0], pair[1])
-			args, err := BuildArgs(p, 1)
+			args, err := BuildArgs(p)
 			if err != nil {
 				t.Fatal(err)
 			}

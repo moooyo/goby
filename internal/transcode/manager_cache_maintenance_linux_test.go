@@ -18,7 +18,7 @@ func TestManagerPendingCacheAccountingFencesAdmissionAndScheduling(t *testing.T)
 	job := addJobLockingOutput(t, m, 1, false)
 	queued := addAccountingQueuedJob(t, m, 2)
 	for index := range 600 {
-		writeCacheTestFile(t, filepath.Join(m.cache.RootPath(), job.record.ID, fmt.Sprintf("segment-%06d.ts", index)), "payload")
+		writeCacheTestFile(t, filepath.Join(m.cache.RootPath(), job.record.ID, fmt.Sprintf("segment-%06d.ts", index+1)), "payload")
 	}
 	m.maintainJobs(true)
 	m.mu.Lock()
@@ -78,7 +78,7 @@ func TestManagerFrozenOpenImmediatelyFencesChangedOutput(t *testing.T) {
 			}
 			queued := addAccountingQueuedJob(t, m, 2)
 			known := job.record.OutputBytes
-			name := "segment-0.ts"
+			name := "segment-000000.ts"
 			if mode == "progressive" {
 				name = "stream.bin"
 			}
@@ -115,7 +115,7 @@ func TestManagerCacheMaintenanceFairlyClosesEveryJobBacklog(t *testing.T) {
 		job := addJobLockingOutput(t, m, index+1, false)
 		jobs = append(jobs, job)
 		for segment := range 600 {
-			writeCacheTestFile(t, filepath.Join(m.cache.RootPath(), job.record.ID, fmt.Sprintf("segment-%06d.ts", segment)), "payload")
+			writeCacheTestFile(t, filepath.Join(m.cache.RootPath(), job.record.ID, fmt.Sprintf("segment-%06d.ts", segment+1)), "payload")
 		}
 	}
 	for attempt := 0; attempt < 100; attempt++ {

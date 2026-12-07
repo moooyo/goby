@@ -16,7 +16,7 @@ func adaptiveHLSPlan() Plan {
 }
 
 func TestAdaptiveHLSCreatesSeparateAlignedEncoderOutputs(t *testing.T) {
-	args, err := BuildArgs(adaptiveHLSPlan(), 2)
+	args, err := BuildArgs(adaptiveHLSPlan())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,13 +46,13 @@ func TestHLSRejectsCopiedAdaptiveAndUnboundRenditions(t *testing.T) {
 }
 
 func TestGeneratedHLSPackedAudioAndLivePipeCommands(t *testing.T) {
-	p := Plan{Container: "aac", HLS: HLSPlan{SegmentType: "packed"}, VideoStreamIndex: -1, AudioStreamIndex: 0, AudioCodec: "aac", DurationTicks: 20 * ticksPerSecond, SegmentSeconds: 3}
-	args, err := BuildArgs(p, 1)
+	p := mustCaptureTestPlan(Plan{Container: "aac", HLS: HLSPlan{SegmentType: "packed"}, VideoStreamIndex: -1, AudioStreamIndex: 0, AudioCodec: "aac", DurationTicks: 20 * ticksPerSecond, SegmentSeconds: 3}, 1)
+	args, err := BuildArgs(p)
 	if err != nil || !hasArgumentPair(args, "-segment_format", "adts") || args[len(args)-1] != "segment-%06d.aac.tmp" {
 		t.Fatalf("packed command = %v, %v", args, err)
 	}
 	p.HLS.SegmentType, p.Container, p.SourceMode, p.DurationTicks = "fmp4", "mp4", "stream", 0
-	args, err = BuildArgs(p, 1)
+	args, err = BuildArgs(p)
 	if err != nil || !hasArgumentPair(args, "-i", "pipe:3") || slices.Contains(args, "-t") || slices.Contains(args, "-ss") {
 		t.Fatalf("stream command = %v, %v", args, err)
 	}

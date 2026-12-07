@@ -40,7 +40,7 @@ func generatedAVDiagnosticTestPlan() Plan {
 	for index, rendition := range []HLSRendition{{Width: 160, Height: 96, VideoBitrate: 512000}, {Width: 120, Height: 72, VideoBitrate: 288000}, {Width: 80, Height: 48, VideoBitrate: 128000}, {Width: 40, Height: 24, VideoBitrate: 64000}} {
 		plan.HLS.Renditions[index] = rendition
 	}
-	return plan
+	return mustCaptureTestPlan(plan, 1)
 }
 
 func generatedAVDiagnosticTestOptions() GeneratedAVWindowDiagnosticOptions {
@@ -84,7 +84,7 @@ func TestGeneratedAVObservedArgumentsOnlyAddsStatsObservers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	baseline, err := BuildArgs(plan, 1)
+	baseline, err := BuildArgs(plan)
 	if err != nil {
 		t.Fatal(err)
 	}

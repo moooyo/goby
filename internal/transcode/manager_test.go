@@ -91,8 +91,8 @@ func (r *managerTestRepository) Update(ctx context.Context, record Record) error
 }
 
 func managerTestPlan() Plan {
-	return Plan{Container: "ts", VideoCodec: "copy", AudioCodec: "copy", VideoStreamIndex: 0, AudioStreamIndex: 1,
-		DurationTicks: 600 * ticksPerSecond, SegmentSeconds: 3}
+	return mustCaptureTestPlan(Plan{Container: "ts", VideoCodec: "copy", AudioCodec: "copy", VideoStreamIndex: 0, AudioStreamIndex: 1,
+		DurationTicks: 600 * ticksPerSecond, SegmentSeconds: 3}, 2)
 }
 
 func managerTestSpec(index int) Spec {
@@ -151,13 +151,13 @@ func publishManagerTestOutput(dir string, size int) error {
 	for i := range segment {
 		segment[i] = byte(i)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "segment-0.ts.tmp"), segment, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "segment-000000.ts.tmp"), segment, 0o600); err != nil {
 		return err
 	}
-	if err := os.Rename(filepath.Join(dir, "segment-0.ts.tmp"), filepath.Join(dir, "segment-0.ts")); err != nil {
+	if err := os.Rename(filepath.Join(dir, "segment-000000.ts.tmp"), filepath.Join(dir, "segment-000000.ts")); err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(dir, "main.m3u8.tmp"), []byte("#EXTM3U\n#EXT-X-TARGETDURATION:3\n#EXTINF:3,\nsegment-0.ts\n#EXT-X-ENDLIST\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "main.m3u8.tmp"), []byte("#EXTM3U\n#EXT-X-TARGETDURATION:3\n#EXTINF:3,\nsegment-000000.ts\n#EXT-X-ENDLIST\n"), 0o600); err != nil {
 		return err
 	}
 	return os.Rename(filepath.Join(dir, "main.m3u8.tmp"), filepath.Join(dir, "main.m3u8"))
@@ -259,12 +259,12 @@ func TestManagerReuseScopeAndStartupContext(t *testing.T) {
 			t.Fatalf("foreign scope was accepted: %v", err)
 		}
 	}
-	for _, name := range []string{"../main.m3u8", "main.m3u8.tmp", "segment-0.ts.tmp", "file.ts", "segment-0.ts/../main.m3u8"} {
+	for _, name := range []string{"../main.m3u8", "main.m3u8.tmp", "segment-000000.ts.tmp", "segment-0.ts", "file.ts", "segment-000000.ts/../main.m3u8"} {
 		if _, err := m.Open(ctx, spec.Scope, record.ID, name); !errors.Is(err, ErrOutputUnavailable) {
 			t.Fatalf("unsafe name accepted: %q %v", name, err)
 		}
 	}
-	handle, err := m.Open(ctx, spec.Scope, record.ID, "segment-0.ts")
+	handle, err := m.Open(ctx, spec.Scope, record.ID, "segment-000000.ts")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -403,7 +403,7 @@ func TestManagerReaderPinsCacheAcrossCancelledClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	managerTestWaitFinished(t, m, record.ID)
-	handle, err := m.Open(context.Background(), spec.Scope, record.ID, "segment-0.ts")
+	handle, err := m.Open(context.Background(), spec.Scope, record.ID, "segment-000000.ts")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -417,7 +417,7 @@ func TestManagerReaderPinsCacheAcrossCancelledClose(t *testing.T) {
 	if err := m.Close(ctx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("close ignored live reader: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(o.Root, record.ID, "segment-0.ts")); err != nil {
+	if _, err := os.Stat(filepath.Join(o.Root, record.ID, "segment-000000.ts")); err != nil {
 		t.Fatalf("reader's cache was removed early: %v", err)
 	}
 	if _, err := NewManager(context.Background(), o); !errors.Is(err, ErrCacheLocked) {
@@ -647,10 +647,10 @@ func TestManagerWaitsForAtomicOutputsAndBoundsReaders(t *testing.T) {
 	temporary := make(chan struct{})
 	publish := make(chan struct{})
 	run := func(ctx context.Context, _, dir string, _ *os.File, _ Plan, _ int, _ func(Progress)) (RunResult, error) {
-		if err := os.WriteFile(filepath.Join(dir, "segment-0.ts.tmp"), make([]byte, 188), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "segment-000000.ts.tmp"), make([]byte, 188), 0o600); err != nil {
 			return RunResult{}, err
 		}
-		if err := os.WriteFile(filepath.Join(dir, "main.m3u8.tmp"), []byte("#EXTM3U\nsegment-0.ts\n"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "main.m3u8.tmp"), []byte("#EXTM3U\nsegment-000000.ts\n"), 0o600); err != nil {
 			return RunResult{}, err
 		}
 		close(temporary)
@@ -659,7 +659,7 @@ func TestManagerWaitsForAtomicOutputsAndBoundsReaders(t *testing.T) {
 			return RunResult{}, ctx.Err()
 		case <-publish:
 		}
-		if err := os.Rename(filepath.Join(dir, "segment-0.ts.tmp"), filepath.Join(dir, "segment-0.ts")); err != nil {
+		if err := os.Rename(filepath.Join(dir, "segment-000000.ts.tmp"), filepath.Join(dir, "segment-000000.ts")); err != nil {
 			return RunResult{}, err
 		}
 		if err := os.Rename(filepath.Join(dir, "main.m3u8.tmp"), filepath.Join(dir, "main.m3u8")); err != nil {
@@ -697,18 +697,18 @@ func TestManagerWaitsForAtomicOutputsAndBoundsReaders(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = handle.Close() })
-	if _, err := m.Open(ctx, spec.Scope, record.ID, "segment-0.ts"); !errors.Is(err, ErrBusy) {
+	if _, err := m.Open(ctx, spec.Scope, record.ID, "segment-000000.ts"); !errors.Is(err, ErrBusy) {
 		t.Fatalf("reader quota not enforced: %v", err)
 	}
 	if err := handle.Close(); err != nil {
 		t.Fatal(err)
 	}
 	missingCtx, cancelMissing := context.WithTimeout(context.Background(), 30*time.Millisecond)
-	if _, err := m.Open(missingCtx, spec.Scope, record.ID, "segment-1.ts"); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := m.Open(missingCtx, spec.Scope, record.ID, "segment-000001.ts"); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("future segment did not honor deadline: %v", err)
 	}
 	cancelMissing()
-	last, err := m.Open(ctx, spec.Scope, record.ID, "segment-0.ts")
+	last, err := m.Open(ctx, spec.Scope, record.ID, "segment-000000.ts")
 	if err != nil {
 		t.Fatalf("failed opens leaked reader permits: %v", err)
 	}

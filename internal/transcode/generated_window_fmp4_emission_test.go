@@ -35,7 +35,7 @@ func generatedClosureMediaPlanForTest(count int) Plan {
 			plan.HLS.Renditions[index] = HLSRendition{Width: 160 >> index, Height: 96 >> index, VideoBitrate: 256_000 >> index}
 		}
 	}
-	return plan
+	return mustCaptureTestPlan(plan, 1)
 }
 
 func TestGeneratedFMP4EmissionBindsNativeTrackEveryFragmentAndWholeBytes(t *testing.T) {
@@ -119,7 +119,7 @@ func TestGeneratedFMP4EmissionEligibilityAndCommandStaySeparateFromTS(t *testing
 			t.Fatal("uncalibrated source/output frame rate acquired version two")
 		}
 	}
-	args, err := BuildArgs(plan, 1)
+	args, err := BuildArgs(plan)
 	if err != nil {
 		t.Fatal(err)
 	}

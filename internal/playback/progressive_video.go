@@ -193,6 +193,10 @@ func PlanProgressiveVideo(source Source, request ProgressiveVideoRequest, limits
 				}
 				streams = append(streams, audio.output)
 			}
+			if reason := captureConversionExecution(&candidate, limits); reason != nil {
+				result.Reasons = appendConversionReasons(result.Reasons, *reason)
+				continue
+			}
 			if videoCopy && request.StartTimeTicks > 0 {
 				attached := transcode.AttachVideoCopySeekCandidate(&candidate, source.Info)
 				if !attached && request.AllowVideoSeekAlignment {
@@ -202,10 +206,6 @@ func PlanProgressiveVideo(source Source, request ProgressiveVideoRequest, limits
 				if !attached {
 					continue
 				}
-			}
-			if reason := captureConversionExecution(&candidate, limits); reason != nil {
-				result.Reasons = appendConversionReasons(result.Reasons, *reason)
-				continue
 			}
 			if transcode.ValidatePlan(candidate) != nil {
 				continue

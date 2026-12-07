@@ -7,20 +7,13 @@ import (
 
 // HLSArtifact classifies a public, generated file in an HLS job directory.
 // Private publication files, arbitrary paths, and unrecognized variants are
-// deliberately excluded. The legacy unpadded TS names remain available to cache
-// callers; generated playlists use the stricter sequence parser below.
+// deliberately excluded.
 func HLSArtifact(name string) (kind string, ok bool) {
 	switch name {
 	case "main.m3u8", "v0.m3u8", "v1.m3u8", "v2.m3u8", "v3.m3u8":
 		return "playlist", true
 	case "init.mp4", "v0-init.mp4", "v1-init.mp4", "v2-init.mp4", "v3-init.mp4":
 		return "init", true
-	}
-	if len(name) <= 255 && strings.HasPrefix(name, "segment-") && strings.HasSuffix(name, ".ts") {
-		digits := name[len("segment-") : len(name)-len(".ts")]
-		if asciiDigits(digits) {
-			return "segment", true
-		}
 	}
 	_, _, extension, valid := generatedHLSSegment(name)
 	if !valid {

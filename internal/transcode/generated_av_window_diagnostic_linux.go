@@ -145,18 +145,14 @@ func RunGeneratedAVWindowDiagnostic(ctx context.Context, source *os.File, option
 	}()
 	stage = "baseline_resources"
 	actual := baseline.Record.Spec.Plan
-	semantic := actual
-	if plan.ExecutionVersion == 0 && plan.Execution == (ExecutionOptions{}) {
-		semantic.ExecutionVersion, semantic.Execution = 0, ExecutionOptions{}
-	}
-	if baseline.Record.ID == "" || baseline.Record.State != "completed" || semantic != plan {
+	if baseline.Record.ID == "" || baseline.Record.State != "completed" || actual != plan {
 		return result, ErrOutputUnavailable
 	}
-	threads, err := ExecutionThreads(actual, options.Threads)
+	threads, err := ExecutionThreads(actual)
 	if err != nil {
 		return result, err
 	}
-	arguments, err := BuildArgs(actual, threads)
+	arguments, err := BuildArgs(actual)
 	if err != nil {
 		return result, err
 	}

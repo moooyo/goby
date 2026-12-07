@@ -255,7 +255,7 @@ func progressiveVideoFixturePlan(info media.Info, videoCodec, audioCodec string,
 	if audioCodec == "aac" {
 		plan.AudioBitrate, plan.AudioChannels, plan.AudioSampleRate = 96000, 1, 48000
 	}
-	return plan
+	return mustCaptureTestPlan(plan, 1)
 }
 
 func runProgressiveVideo(t *testing.T, ctx context.Context, ffmpeg, source string, plan Plan) string {

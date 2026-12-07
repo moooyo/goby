@@ -294,42 +294,36 @@ func TestGeneratedWindowBudgetHistoryKeepsAdjacentSlotsAndExactTailIndependent(t
 	}
 }
 
-func TestGeneratedWindowBudgetHistoryExecutionNormalizationIsLimitedToUnspecifiedBase(t *testing.T) {
-	for _, capturedBase := range []bool{false, true} {
-		t.Run(fmt.Sprintf("captured-base-%t", capturedBase), func(t *testing.T) {
-			original, artifacts, digests := generatedWindowInitializationHistoryFixture(t, 2)
-			artifacts.plan.HLS.Window.NativeClockVersion = transcode.GeneratedWindowNativeClockV2
-			captured, err := transcode.CaptureExecution(artifacts.plan, transcode.DefaultExecutionOptions(2))
-			if err != nil {
-				t.Fatal(err)
-			}
-			artifacts.plan = captured
-			if capturedBase {
-				original.basePlan.ExecutionVersion, original.basePlan.Execution = captured.ExecutionVersion, captured.Execution
-			}
-			budget := &hlsInitializationBudget{}
-			history, err := newHLSGeneratedWindowBudgetHistory(budget, "presentation", strings.Repeat("a", 64), original.basePlan,
-				transcode.GeneratedWindowNativeClockV2, 17)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer history.release()
-			if err := history.validateAndRemember("presentation", strings.Repeat("a", 64), artifacts, digests); err != nil {
-				t.Fatal("valid captured execution could not match its presentation")
-			}
-			changed := artifacts
-			changed.plan, err = transcode.CaptureExecution(changed.plan, transcode.DefaultExecutionOptions(3))
-			if err != nil {
-				t.Fatal(err)
-			}
-			err = history.validateAndRemember("presentation", strings.Repeat("a", 64), changed, digests)
-			if capturedBase && !errors.Is(err, transcode.ErrInvalidTimeline) || !capturedBase && err != nil {
-				t.Fatalf("execution normalization escaped the original base profile: %v", err)
-			}
-			if err := history.validateAndRemember("presentation", strings.Repeat("a", 64), artifacts, digests); err != nil {
-				t.Fatal("execution rejection changed retained initialization bytes")
-			}
-		})
+func TestGeneratedWindowBudgetHistoryRequiresMatchingExecutionProfile(t *testing.T) {
+	original, artifacts, digests := generatedWindowInitializationHistoryFixture(t, 2)
+	artifacts.plan.HLS.Window.NativeClockVersion = transcode.GeneratedWindowNativeClockV2
+	captured, err := transcode.CaptureExecution(artifacts.plan, transcode.DefaultExecutionOptions(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	artifacts.plan = captured
+	original.basePlan.ExecutionVersion, original.basePlan.Execution = captured.ExecutionVersion, captured.Execution
+	budget := &hlsInitializationBudget{}
+	history, err := newHLSGeneratedWindowBudgetHistory(budget, "presentation", strings.Repeat("a", 64), original.basePlan,
+		transcode.GeneratedWindowNativeClockV2, 17)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer history.release()
+	if err := history.validateAndRemember("presentation", strings.Repeat("a", 64), artifacts, digests); err != nil {
+		t.Fatal("valid captured execution could not match its presentation")
+	}
+	changed := artifacts
+	changed.plan, err = transcode.CaptureExecution(changed.plan, transcode.DefaultExecutionOptions(3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = history.validateAndRemember("presentation", strings.Repeat("a", 64), changed, digests)
+	if !errors.Is(err, transcode.ErrInvalidTimeline) {
+		t.Fatalf("different execution profile was not rejected: %v", err)
+	}
+	if err := history.validateAndRemember("presentation", strings.Repeat("a", 64), artifacts, digests); err != nil {
+		t.Fatal("execution rejection changed retained initialization bytes")
 	}
 }
 

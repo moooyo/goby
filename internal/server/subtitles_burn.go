@@ -12,7 +12,7 @@ import (
 )
 
 func (s *Server) readPlannedExternalSubtitle(ctx context.Context, principal identity.Principal, scope transcode.Scope, plan transcode.Plan) (library.SubtitleContent, error) {
-	if plan.Subtitle.ExternalTag == "" || plan.Subtitle.Mode != "burn" && plan.Subtitle.Mode != "hls" {
+	if plan.Subtitle.ExternalTag == "" || plan.Subtitle.Mode != "burn" {
 		return library.SubtitleContent{}, library.ErrInvalidInput
 	}
 	content, err := s.library.ReadSubtitleFor(ctx, librarySubject(principal, principal.User.ID), scope.ItemID, scope.SourceID, plan.Subtitle.StreamIndex)

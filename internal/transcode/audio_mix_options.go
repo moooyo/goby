@@ -13,7 +13,7 @@ import (
 // for high gains; the original output format still selects normalization and
 // saturating conversion to the encoded sample format.
 func appendDownMixAudioFilter(p Plan, filter string) string {
-	if p.ExecutionVersion != ExecutionVersion || !appliesDownMixBoost(p, p.Execution.DownMixAudioBoost) {
+	if !appliesDownMixBoost(p, p.Execution.DownMixAudioBoost) {
 		return filter
 	}
 	options := "ochl=stereo:rematrix_volume=" + strconv.FormatFloat(p.Execution.DownMixAudioBoost, 'f', -1, 64) + ":tsf=fltp"

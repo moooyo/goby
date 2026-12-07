@@ -422,13 +422,6 @@ func (m *Manager) ensureInputs(ctx context.Context, spec Spec, inputs StreamInpu
 		if !validScope(spec.Scope) || !validManagerIdentifier(spec.SourceStamp, 256, false) {
 			return Record{}, ErrInvalidScope
 		}
-		if spec.Plan.ExecutionVersion == 0 && spec.Plan.Execution == (ExecutionOptions{}) {
-			var err error
-			spec.Plan, err = CaptureExecution(spec.Plan, DefaultExecutionOptions(m.options.Threads))
-			if err != nil {
-				return Record{}, err
-			}
-		}
 		if err := ValidatePlan(spec.Plan); err != nil {
 			return Record{}, err
 		}

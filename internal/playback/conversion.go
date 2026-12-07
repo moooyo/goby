@@ -192,9 +192,11 @@ func normalizeConversionLimits(limits ConversionLimits) (ConversionLimits, error
 	if err := validateAdmittedVideoEncoding(limits.AdmittedVideoEncoding); err != nil {
 		return limits, err
 	}
-	if _, err := transcode.ResolveCodecConfigurations(limits.CodecConfigurations); err != nil {
+	codecConfigurations, err := transcode.ResolveCodecConfigurations(limits.CodecConfigurations)
+	if err != nil {
 		return limits, fmt.Errorf("%w: invalid codec configurations", ErrInvalidRequest)
 	}
+	limits.CodecConfigurations = codecConfigurations
 	profileLimits, err := transcode.ResolveCodecProfileLimits(limits.CodecProfileLimits)
 	if err != nil {
 		return limits, fmt.Errorf("%w: invalid codec profile limits", ErrInvalidRequest)
@@ -203,10 +205,10 @@ func normalizeConversionLimits(limits ConversionLimits) (ConversionLimits, error
 	if limits.DisableHardwareEncoding {
 		limits.Hardware.Encode = "software"
 	}
-	if limits.Execution != (transcode.ExecutionOptions{}) {
-		if err := transcode.ValidateExecutionOptions(limits.Execution); err != nil {
-			return limits, fmt.Errorf("%w: invalid execution settings", ErrInvalidRequest)
-		}
+	if limits.Execution == (transcode.ExecutionOptions{}) {
+		limits.Execution = transcode.DefaultExecutionOptions(0)
+	} else if err := transcode.ValidateExecutionOptions(limits.Execution); err != nil {
+		return limits, fmt.Errorf("%w: invalid execution settings", ErrInvalidRequest)
 	}
 	if limits.MaxBitrate < 0 || limits.MaxBitrate > 1_000_000_000 || limits.MaxWidth < 0 || limits.MaxWidth > 8192 ||
 		limits.MaxHeight < 0 || limits.MaxHeight > 8192 || limits.MaxAudioChannels < 0 || limits.MaxAudioChannels > 8 {

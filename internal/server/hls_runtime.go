@@ -356,9 +356,6 @@ func (h *hlsRuntime) registerWithPlaybackOwner(principal identity.Principal, sou
 		generatedWindowsEnabled: generatedWindows,
 		playbackReference:       playbackReference}
 	if !session.subtitleView.SelectionSet {
-		if plan.Subtitle.Mode == "hls" {
-			session.subtitleView.OffsetTicks = plan.Subtitle.OffsetTicks
-		}
 		view, err := playback.HLSSubtitleViewFor(plan, nil, session.subtitleView.OffsetTicks)
 		if err != nil {
 			cancel()

@@ -11,7 +11,8 @@ func TestVulkanHDRPipelineBindsOneDeviceAndTransfersActualPixels(t *testing.T) {
 	p := videoFilterHDRPlan()
 	p.VideoFilters.Backend, p.VideoFilters.SourceBitDepth = "vulkan", 10
 	p.Hardware = Hardware{Decode: "vaapi", Encode: "vaapi", Device: "/dev/dri/renderD129"}
-	args, err := BuildArgs(p, 2)
+	p = mustCaptureTestPlan(p, 2)
+	args, err := BuildArgs(p)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,7 +37,7 @@ func TestVAAPIDeinterlacingPreservesParityAndFrameCadence(t *testing.T) {
 	p := commandPlan()
 	p.VideoFilters = VideoFilters{Backend: "vaapi", Deinterlace: "tff", SourceBitDepth: 10}
 	p.Hardware = Hardware{Decode: "software", Encode: "vaapi"}
-	args, err := BuildArgs(p, 1)
+	args, err := BuildArgs(p)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,7 +52,7 @@ func TestDolbyVisionRequiresRPUDecodePathAndRealTenBitHDROutput(t *testing.T) {
 	p.VideoCodec, p.VideoBitDepth = "hevc", 10
 	p.VideoFilters = VideoFilters{Backend: "vulkan", ToneMap: "dolbyvision", DVProfile: 7, SourceBitDepth: 10, OutputRange: "hdr10", SourceTransfer: "smpte2084", SourcePrimaries: "bt2020", SourceMatrix: "bt2020nc", SourceRange: "tv"}
 	p.Hardware = Hardware{Decode: "software", Encode: "vaapi"}
-	args, err := BuildArgs(p, 1)
+	args, err := BuildArgs(p)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +87,8 @@ func TestGPUSubtitlesCompositeAfterSourceColorTransform(t *testing.T) {
 			if progressive {
 				p.OutputMode, p.Container, p.SegmentSeconds, p.SourceFormatStartKnown = "progressive", "mp4", 0, true
 			}
-			args, err := BuildArgs(p, 1)
+			p = mustCaptureTestPlan(p, 1)
+			args, err := BuildArgs(p)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -110,7 +112,7 @@ func TestProgressiveSubtitleClockDoesNotDoubleApplySeek(t *testing.T) {
 	p.OutputMode, p.Container, p.SegmentSeconds, p.SourceFormatStartKnown = "progressive", "mp4", 0, true
 	p.StartTicks = 2 * ticksPerSecond
 	p.Subtitle = SubtitlePlan{Mode: "burn", Codec: "ass", StreamIndex: 2, OffsetTicks: ticksPerSecond}
-	args, err := BuildArgs(p, 1)
+	args, err := BuildArgs(p)
 	if err != nil {
 		t.Fatal(err)
 	}

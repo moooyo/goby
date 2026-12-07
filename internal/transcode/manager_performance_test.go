@@ -60,7 +60,7 @@ func TestManagerPlaybackCancellationIncludesUnregisteredProducers(t *testing.T) 
 func TestManagerPlaybackCancellationReclaimsCompletedOutputAfterReaderClose(t *testing.T) {
 	m := newTestManager(t, retentionTestOptions(t))
 	record := retentionTestComplete(t, m, 1)
-	handle, err := m.Open(context.Background(), record.Spec.Scope, record.ID, "segment-0.ts")
+	handle, err := m.Open(context.Background(), record.Spec.Scope, record.ID, "segment-000000.ts")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,13 +131,13 @@ func TestManagerPlaybackCancellationIsolatesApplicationKeyClients(t *testing.T) 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	for index, spec := range specs {
-		handle, err := m.Open(ctx, spec.Scope, records[index].ID, "segment-0.ts")
+		handle, err := m.Open(ctx, spec.Scope, records[index].ID, "segment-000000.ts")
 		if err != nil {
 			t.Fatalf("open application client %d: %v", index, err)
 		}
 		handles[index] = handle
 		t.Cleanup(func() { _ = handle.Close() })
-		if foreign, err := m.TryOpen(specs[1-index].Scope, records[index].ID, "segment-0.ts"); foreign != nil || !errors.Is(err, ErrJobNotFound) {
+		if foreign, err := m.TryOpen(specs[1-index].Scope, records[index].ID, "segment-000000.ts"); foreign != nil || !errors.Is(err, ErrJobNotFound) {
 			if foreign != nil {
 				_ = foreign.Close()
 			}
@@ -198,7 +198,7 @@ func TestManagerPlaybackCancellationIsolatesApplicationKeyClients(t *testing.T) 
 		t.Fatalf("sibling producer stopped being reusable: %+v, %v", reused, err)
 	}
 	assertManagerInputClosed(t, duplicateInput)
-	newReader, err := m.TryOpen(second.Scope, records[1].ID, "segment-0.ts")
+	newReader, err := m.TryOpen(second.Scope, records[1].ID, "segment-000000.ts")
 	if err != nil {
 		t.Fatalf("sibling playback cannot open another artifact: %v", err)
 	}
@@ -378,7 +378,7 @@ func TestManagerPeriodicQuotaScanSurvivesContinuousWakes(t *testing.T) {
 		}
 	}()
 	defer func() { close(stop); <-stopped }()
-	if err := os.WriteFile(filepath.Join(m.options.Root, record.ID, "segment-1.ts"), make([]byte, 512), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(m.options.Root, record.ID, "segment-000001.ts"), make([]byte, 512), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if finished := managerTestWaitFinished(t, m, record.ID); finished.ErrorCode != "job_quota" {

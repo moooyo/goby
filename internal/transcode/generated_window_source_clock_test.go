@@ -89,7 +89,7 @@ func TestGeneratedWindowNativeClockPlanRequiresExactSilentTSContract(t *testing.
 func TestGeneratedWindowNativeClockArgsBindEveryActualOutput(t *testing.T) {
 	for _, count := range []int{0, 2, 4} {
 		p := generatedNativeClockTestPlan(count)
-		arguments, err := BuildArgs(p, 1)
+		arguments, err := BuildArgs(p)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -110,7 +110,7 @@ func TestGeneratedWindowNativeClockArgsBindEveryActualOutput(t *testing.T) {
 			t.Fatal("native output altered input seeking or introduced an unproved delay contract")
 		}
 		p.HLS.Window.NativeClockVersion = 0
-		legacy, err := BuildArgs(p, 1)
+		legacy, err := BuildArgs(p)
 		if err != nil || len(generatedNativeClockArgumentValues(legacy, "-output_ts_offset")) != 0 ||
 			!reflect.DeepEqual(generatedNativeClockArgumentValues(legacy, "-avoid_negative_ts"), slices.Repeat([]string{"make_zero"}, outputs)) ||
 			!reflect.DeepEqual(generatedNativeClockArgumentValues(legacy, "-hls_segment_options"), slices.Repeat([]string{"mpegts_copyts=1"}, outputs)) {

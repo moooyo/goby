@@ -19,7 +19,7 @@ func generatedWindowTestPlan() Plan {
 
 func TestGeneratedWindowKeepsSourceFactsAndScopedClocks(t *testing.T) {
 	p := generatedWindowTestPlan()
-	args, err := BuildArgs(p, 2)
+	args, err := BuildArgs(p)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestGeneratedWindowRejectsMixedModesAndUnboundedRequests(t *testing.T) {
 func TestGeneratedWindowZeroPreservesHistoricalOutput(t *testing.T) {
 	p := adaptiveHLSPlan()
 	p.DurationTicks, p.StartTicks = 120*ticksPerSecond, 17*ticksPerSecond
-	args, err := BuildArgs(p, 1)
+	args, err := BuildArgs(p)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,9 +80,9 @@ func TestGeneratedWindowZeroPreservesHistoricalOutput(t *testing.T) {
 	if err != nil || strings.Contains(string(encoded), "Window") {
 		t.Fatalf("zero window changed serialized preparation data: %s: %v", encoded, err)
 	}
-	p = Plan{Container: "aac", HLS: HLSPlan{SegmentType: "packed"}, VideoStreamIndex: -1, AudioStreamIndex: 0,
-		AudioCodec: "aac", DurationTicks: 20 * ticksPerSecond, SegmentSeconds: 3}
-	args, err = BuildArgs(p, 1)
+	p = mustCaptureTestPlan(Plan{Container: "aac", HLS: HLSPlan{SegmentType: "packed"}, VideoStreamIndex: -1, AudioStreamIndex: 0,
+		AudioCodec: "aac", DurationTicks: 20 * ticksPerSecond, SegmentSeconds: 3}, 1)
+	args, err = BuildArgs(p)
 	if err != nil || slices.Contains(args, "-segment_start_number") || slices.Contains(args, "-stats_mux_pre:a:0") {
 		t.Fatalf("zero packed window changed the historical command: %v: %v", args, err)
 	}
@@ -90,13 +90,13 @@ func TestGeneratedWindowZeroPreservesHistoricalOutput(t *testing.T) {
 
 func TestGeneratedWindowCopyObservesOneNativePacket(t *testing.T) {
 	for _, video := range []bool{false, true} {
-		p := Plan{Container: "mp4", HLS: HLSPlan{SegmentType: "fmp4", Window: HLSWindow{EndTicks: 25 * ticksPerSecond, StartNumber: 90}},
+		p := mustCaptureTestPlan(Plan{Container: "mp4", HLS: HLSPlan{SegmentType: "fmp4", Window: HLSWindow{EndTicks: 25 * ticksPerSecond, StartNumber: 90}},
 			VideoStreamIndex: -1, AudioStreamIndex: 1, AudioCodec: "copy", StartTicks: 20 * ticksPerSecond,
-			DurationTicks: 120 * ticksPerSecond, SegmentSeconds: 3}
+			DurationTicks: 120 * ticksPerSecond, SegmentSeconds: 3}, 1)
 		if video {
 			p.VideoStreamIndex, p.VideoCodec = 0, "copy"
 		}
-		args, err := BuildArgs(p, 1)
+		args, err := BuildArgs(p)
 		if err != nil || !needsHLSCopyClock(p) || !hasArgumentPair(args, "-start_number", "90") ||
 			!hasArgumentPair(args, "-t", "5.0000000") || !hasArgumentPair(args, "-f", "framehash") ||
 			strings.Count(strings.Join(args, " "), "-i /proc/self/fd/3") != 1 {
@@ -109,10 +109,10 @@ func TestGeneratedWindowCopyObservesOneNativePacket(t *testing.T) {
 }
 
 func generatedWindowSamplePlan(start, end int64) Plan {
-	return Plan{Container: "aac", HLS: HLSPlan{SegmentType: "packed", Window: HLSWindow{EndTicks: end, StartNumber: 83}},
+	return mustCaptureTestPlan(Plan{Container: "aac", HLS: HLSPlan{SegmentType: "packed", Window: HLSWindow{EndTicks: end, StartNumber: 83}},
 		VideoStreamIndex: -1, AudioStreamIndex: 0, AudioCodec: "aac", AudioSampleRate: 48000,
 		AudioSampleSeek: true, AudioSourceSampleRate: 44100, AudioSourceSampleCount: 441000,
-		StartTicks: start, DurationTicks: 10 * ticksPerSecond, SegmentSeconds: 3}
+		StartTicks: start, DurationTicks: 10 * ticksPerSecond, SegmentSeconds: 3}, 1)
 }
 
 func generatedWindowSampleBoundary(index int64, rate int) int64 {
@@ -129,7 +129,7 @@ func TestGeneratedWindowSampleRangesUseAbsoluteResampledIndexes(t *testing.T) {
 	if err != nil || start != 88201 || end != 220854 || samples != 144384 {
 		t.Fatalf("absolute sample window: %d..%d -> %d: %v", start, end, samples, err)
 	}
-	args, err := BuildArgs(p, 1)
+	args, err := BuildArgs(p)
 	if err != nil || slices.Contains(args, "-ss") || slices.Contains(args, "-t") ||
 		!hasArgumentPair(args, "-segment_start_number", "83") || !hasArgumentPair(args, "-stats_mux_pre:a:0", "pipe:4") ||
 		!hasArgumentPair(args, "-af", "atrim=start_sample=88201:end_sample=220854,asetpts=N/SR/TB,aresample=48000,atrim=end_sample=144384,asetpts=N/SR/TB") {

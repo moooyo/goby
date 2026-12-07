@@ -158,7 +158,7 @@ func liveAMDPlan(info media.Info, device, format string) Plan {
 	if format == "fmp4" {
 		p.Container = "mp4"
 	}
-	return p
+	return mustCaptureTestPlan(p, 1)
 }
 
 type liveAMDCompletion struct {

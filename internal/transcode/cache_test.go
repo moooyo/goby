@@ -211,12 +211,12 @@ func TestCacheRequiresNonemptyPublishedOutputs(t *testing.T) {
 	}
 	path := filepath.Join(cache.RootPath(), cacheTestJobA)
 	writeCacheTestFile(t, filepath.Join(path, "main.m3u8"), "")
-	writeCacheTestFile(t, filepath.Join(path, "segment-0.ts"), "data")
+	writeCacheTestFile(t, filepath.Join(path, "segment-000000.ts"), "data")
 	if _, ready, err := cache.ScanJob(cacheTestJobA); err != nil || ready {
 		t.Fatalf("empty playlist accepted: %v, %v", ready, err)
 	}
 	writeCacheTestFile(t, filepath.Join(path, "main.m3u8"), "#EXTM3U\n")
-	writeCacheTestFile(t, filepath.Join(path, "segment-0.ts"), "")
+	writeCacheTestFile(t, filepath.Join(path, "segment-000000.ts"), "")
 	if _, ready, err := cache.ScanJob(cacheTestJobA); err != nil || ready {
 		t.Fatalf("empty segment accepted: %v, %v", ready, err)
 	}
@@ -365,7 +365,7 @@ func TestCacheProgressiveFilePreservesGrowingInode(t *testing.T) {
 }
 
 func TestCacheScanRejectsOutputModeMixing(t *testing.T) {
-	for _, name := range []string{"main.m3u8", "main.m3u8.tmp", "segment-0.ts", "segment-0.ts.tmp", "segment-list.m3u8", "segment-list.m3u8.tmp", "main.m3u8.publish.tmp"} {
+	for _, name := range []string{"main.m3u8", "main.m3u8.tmp", "segment-000000.ts", "segment-000000.ts.tmp", "segment-list.m3u8", "segment-list.m3u8.tmp", "main.m3u8.publish.tmp"} {
 		t.Run(name, func(t *testing.T) {
 			cache := newTestCache(t)
 			if err := cache.CreateJob(cacheTestJobA); err != nil {
@@ -387,7 +387,7 @@ func TestCacheScanRejectsOutputModeMixing(t *testing.T) {
 		}
 		path := filepath.Join(cache.RootPath(), cacheTestJobA)
 		writeCacheTestFile(t, filepath.Join(path, "main.m3u8"), "#EXTM3U\n")
-		writeCacheTestFile(t, filepath.Join(path, "segment-0.ts"), "segment")
+		writeCacheTestFile(t, filepath.Join(path, "segment-000000.ts"), "segment")
 		if _, ready, err := cache.ScanPlanJob(cacheTestJobA, Plan{}); err != nil || !ready {
 			t.Fatalf("normal HLS output rejected: %v, %v", ready, err)
 		}
@@ -458,7 +458,7 @@ func TestCacheRecoveryAccountsMixedKnownOutputsAndPreservesUnknownContent(t *tes
 	pathA := filepath.Join(cache.RootPath(), cacheTestJobA)
 	pathB := filepath.Join(cache.RootPath(), cacheTestJobB)
 	writeCacheTestFile(t, filepath.Join(pathA, "stream.bin"), "first")
-	names := []string{"stream.bin", "main.m3u8", "main.m3u8.tmp", "segment-0.ts", "segment-1.ts.tmp", "segment-list.m3u8", "segment-list.m3u8.tmp", "main.m3u8.publish.tmp"}
+	names := []string{"stream.bin", "main.m3u8", "main.m3u8.tmp", "segment-000000.ts", "segment-000001.ts.tmp", "segment-list.m3u8", "segment-list.m3u8.tmp", "main.m3u8.publish.tmp"}
 	for _, name := range names {
 		writeCacheTestFile(t, filepath.Join(pathB, name), "owned")
 	}
@@ -530,7 +530,7 @@ func TestCacheRejectsUnrecognizedAndLinkedJobContent(t *testing.T) {
 			writeCacheTestFile(t, preserved, "keep")
 			outside := filepath.Join(t.TempDir(), "outside")
 			writeCacheTestFile(t, outside, "outside")
-			target := filepath.Join(path, "segment-0.ts")
+			target := filepath.Join(path, "segment-000000.ts")
 			var err error
 			switch kind {
 			case "unknown":
@@ -677,11 +677,11 @@ func TestCacheScansConcurrentAtomicPublication(t *testing.T) {
 	}
 	path := filepath.Join(cache.RootPath(), cacheTestJobA)
 	writeCacheTestFile(t, filepath.Join(path, "main.m3u8"), "#EXTM3U\n")
-	writeCacheTestFile(t, filepath.Join(path, "segment-0.ts"), "segment")
+	writeCacheTestFile(t, filepath.Join(path, "segment-000000.ts"), "segment")
 	done := make(chan error, 1)
 	go func() {
 		for i := range 100 {
-			segment := filepath.Join(path, fmt.Sprintf("segment-%d.ts", i+1))
+			segment := filepath.Join(path, fmt.Sprintf("segment-%06d.ts", i+1))
 			if err := os.WriteFile(segment+".tmp", []byte("segment"), 0o600); err != nil {
 				done <- err
 				return
@@ -770,12 +770,12 @@ func TestCacheValidatesJobAndOutputNames(t *testing.T) {
 	if !validJobID(cacheTestJobA) {
 		t.Fatal("valid job rejected")
 	}
-	for _, name := range []string{"main.m3u8", "segment-0.ts", "segment-000001.ts"} {
+	for _, name := range []string{"main.m3u8", "segment-000000.ts", "segment-000001.ts"} {
 		if !validOutputName(name) || !validCacheFileName(name+".tmp") {
 			t.Errorf("valid output rejected: %q", name)
 		}
 	}
-	for _, name := range []string{"", "../main.m3u8", "x/main.m3u8", "/main.m3u8", "Main.m3u8", "main.m3u8.tmp", "segment-.ts", "segment--1.ts", "segment-1a.ts", "segment-١.ts", "segment-0.ts/extra", "segment-0.ts\x00", "stream.bin", "stream.bin.tmp", strings.Repeat("0", 256)} {
+	for _, name := range []string{"", "../main.m3u8", "x/main.m3u8", "/main.m3u8", "Main.m3u8", "main.m3u8.tmp", "segment-.ts", "segment--1.ts", "segment-0.ts", "segment-1a.ts", "segment-١.ts", "segment-0.ts/extra", "segment-0.ts\x00", "stream.bin", "stream.bin.tmp", strings.Repeat("0", 256)} {
 		if validOutputName(name) {
 			t.Errorf("invalid output accepted: %q", name)
 		}

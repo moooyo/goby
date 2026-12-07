@@ -22,7 +22,7 @@ func TestGeneratedHLSMasterUsesDistinctScopedVariantURLs(t *testing.T) {
 	plan := transcode.Plan{Container: "mp4", HLS: transcode.HLSPlan{SegmentType: "fmp4", RenditionCount: 2}, VideoBitrate: 2000000, AudioBitrate: 128000, FrameRate: 24}
 	plan.HLS.Renditions[0] = transcode.HLSRendition{Width: 1280, Height: 720, VideoBitrate: 2000000}
 	plan.HLS.Renditions[1] = transcode.HLSRendition{Width: 640, Height: 360, VideoBitrate: 500000}
-	plan.Subtitle = transcode.SubtitlePlan{Mode: "hls", StreamIndex: 3, Codec: "subrip"}
+	plan.HLS.Subtitles = transcode.HLSSubtitlePlan{Count: 1, Tracks: [transcode.MaxHLSSubtitleTracks]transcode.HLSSubtitleTrack{{StreamIndex: 3, Codec: "subrip"}}}
 	session := &hlsSession{id: "revision", key: hlsKey{plan: plan, scope: transcode.Scope{ItemID: "movie", SourceID: "source", PlaySessionID: "play", DeviceID: "device"}}, output: playback.Source{Info: media.Info{Bitrate: 2400000}}}
 	data, err := hlsGeneratedMaster(session, "Videos", "A/B+C", 1234)
 	if err != nil {

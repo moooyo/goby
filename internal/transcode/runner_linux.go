@@ -57,11 +57,11 @@ func Run(ctx context.Context, executable, directory string, input *os.File, plan
 		return result, err
 	}
 	var err error
-	threads, err = ExecutionThreads(plan, threads)
+	threads, err = ExecutionThreads(plan)
 	if err != nil {
 		return result, err
 	}
-	args, err := BuildArgs(plan, threads)
+	args, err := BuildArgs(plan)
 	if err != nil {
 		return result, err
 	}

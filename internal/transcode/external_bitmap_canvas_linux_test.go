@@ -28,9 +28,9 @@ func TestExternalBitmapActualCanvasScalingAndSeek(t *testing.T) {
 		t.Fatalf("source canvas facts are not established: %+v, %v", info, err)
 	}
 	spec, subtitle, _ := externalBitmapAssetFixture(t)
-	base := Plan{OutputMode: "progressive", Container: "mp4", VideoCodec: "h264", VideoStreamIndex: 0, AudioStreamIndex: -1,
+	base := mustCaptureTestPlan(Plan{OutputMode: "progressive", Container: "mp4", VideoCodec: "h264", VideoStreamIndex: 0, AudioStreamIndex: -1,
 		DurationTicks: info.DurationTicks, StartTicks: 2 * ticksPerSecond, Width: 640, Height: 384, FrameRate: 16, VideoBitrate: 768000,
-		SourceFormatStartKnown: true, SourceFormatStartTicks: info.FormatStartTicks, Subtitle: spec.Plan.Subtitle}
+		SourceFormatStartKnown: true, SourceFormatStartTicks: info.FormatStartTicks, Subtitle: spec.Plan.Subtitle}, 1)
 	base.Subtitle.OffsetTicks = 0
 	for _, mode := range []string{"progressive", "ladder"} {
 		t.Run(mode, func(t *testing.T) {

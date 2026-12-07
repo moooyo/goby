@@ -173,11 +173,7 @@ func TestHTTPGeneratedAVPacketFrameTransportAssociation(t *testing.T) {
 		return errors.Join(failures...)
 	}
 	defer closeBaseline()
-	semantic := baseline.Record.Spec.Plan
-	if plan.ExecutionVersion == 0 && plan.Execution == (transcode.ExecutionOptions{}) {
-		semantic.ExecutionVersion, semantic.Execution = 0, transcode.ExecutionOptions{}
-	}
-	if baseline.Record.ID == "" || baseline.Record.State != "completed" || semantic != plan {
+	if baseline.Record.ID == "" || baseline.Record.State != "completed" || baseline.Record.Spec.Plan != plan {
 		t.Fatal("association baseline completion changed its actual negotiated plan")
 	}
 	for variant := 0; variant < negotiated.HLS.RenditionCount; variant++ {

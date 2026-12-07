@@ -40,13 +40,14 @@ func TestHLSSubtitlePlanKeepsComparableBoundedTrackIdentities(t *testing.T) {
 	}
 }
 
-func TestHLSSubtitlePlanAcceptsLegacySingleTrackWithoutMutation(t *testing.T) {
+func TestHLSSubtitlePlanRejectsLegacySingleTrackMode(t *testing.T) {
 	p := commandPlan()
 	p.Subtitle = SubtitlePlan{Mode: "hls", Codec: "subrip", StreamIndex: 3, SubtitleOrdinal: 1, OffsetTicks: ticksPerSecond}
-	original := p
-	tracks := PlanHLSSubtitles(p)
-	if err := ValidatePlan(p); err != nil || !HasHLSSubtitles(p) || tracks.Count != 1 || tracks.Tracks[0] != (HLSSubtitleTrack{StreamIndex: 3, Codec: "subrip"}) || p != original {
-		t.Fatalf("legacy single-track identity or offset changed: %+v, %v", tracks, err)
+	if err := ValidatePlan(p); !errors.Is(err, ErrInvalidPlan) {
+		t.Fatalf("legacy single-track HLS subtitle mode was accepted: %v", err)
+	}
+	if HasHLSSubtitles(p) || PlanHLSSubtitles(p).Count != 0 {
+		t.Fatalf("legacy single-track mode leaked into HLS subtitle helpers: %+v", PlanHLSSubtitles(p))
 	}
 }
 

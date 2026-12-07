@@ -140,10 +140,10 @@ func TestApplicationKeyManagerOutputRequiresTheExactClientContext(t *testing.T) 
 	managerTestWaitFinished(t, manager, record.ID)
 	foreign := spec.Scope
 	foreign.ApplicationClientID = "other-real-client-context"
-	if _, err := manager.Open(context.Background(), foreign, record.ID, "segment-0.ts"); !errors.Is(err, ErrJobNotFound) {
+	if _, err := manager.Open(context.Background(), foreign, record.ID, "segment-000000.ts"); !errors.Is(err, ErrJobNotFound) {
 		t.Fatalf("same key sibling client acquired output: %v", err)
 	}
-	handle, err := manager.Open(context.Background(), spec.Scope, record.ID, "segment-0.ts")
+	handle, err := manager.Open(context.Background(), spec.Scope, record.ID, "segment-000000.ts")
 	if err != nil {
 		t.Fatalf("own client output unavailable: %v", err)
 	}
