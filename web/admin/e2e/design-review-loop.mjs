@@ -204,5 +204,5 @@ if (command === 'run') {
   console.log(JSON.stringify(status, null, 2));
   if (args.includes('--require-complete') && !status.exitConditionMet) process.exitCode = 1;
 } else {
-  throw new Error('Use run, record, or status. See e2e/design-review-checklist.md for the review protocol.');
+  throw new Error('Usage: node e2e/design-review-loop.mjs <run|record|status> --output <dir> [--round <id>] [--base-url <url>] [--reference <path>]');
 }

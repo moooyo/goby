@@ -134,4 +134,10 @@ func TestTransformationOptionsCanonicalKeysAndRejection(t *testing.T) {
 	if negativeZero != zero {
 		t.Fatal("negative zero changed cache identity")
 	}
+	// Pin the exact zero-value key so future optional fields preserve cache
+	// compatibility for unchanged renders rather than silently busting caches.
+	const wantZeroKey = "artwork-v2//0/0/0/0/0/0,0,0,0/false/false/false///false/0/0"
+	if zero != wantZeroKey {
+		t.Fatalf("zero-value OptionsKey = %q, want %q (keep existing keys stable when adding optional fields)", zero, wantZeroKey)
+	}
 }
