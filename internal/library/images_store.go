@@ -153,7 +153,10 @@ img_rows AS (
 SELECT a.is_administrator, a.is_disabled, a.policy,
 	(SELECT fallback_needed FROM flags),
 	COALESCE((SELECT json_agg(row_to_json(img_rows)) FROM img_rows), '[]'::json),
-	COALESCE((SELECT json_object_agg(id, library_id) FROM matched), '{}'::json)
+	COALESCE((SELECT json_object_agg(id, library_id) FROM matched), '{}'::json),
+	(SELECT last_value FROM runtime_invalidation_epochs_auth_epoch_seq),
+	(SELECT last_value FROM runtime_invalidation_epochs_catalog_epoch_seq),
+	(pg_snapshot_xmin(pg_current_snapshot())::text = pg_snapshot_xmax(pg_current_snapshot())::text)
 FROM actor a`
 
 type fastStoredImageRow struct {
@@ -190,10 +193,11 @@ func (s *Store) imagesForItemsSingleQuery(ctx context.Context, subject Subject, 
 			return cached, true, nil
 		}
 	}
-	preAuth, preCat, preStable := s.readAuthAndCatalogFence(ctx)
+	priorAuth, priorCat := s.nowPlayingCache.observedEpochs()
 	var (
-		administrator, disabled, fallback bool
-		policyRaw, rowsRaw, matchedRaw    []byte
+		administrator, disabled, fallback, curStable bool
+		policyRaw, rowsRaw, matchedRaw               []byte
+		curAuth, curCat                              int64
 	)
 	var row pgx.Row
 	if usePoolCachedStatement(s.pool) {
@@ -201,7 +205,7 @@ func (s *Store) imagesForItemsSingleQuery(ctx context.Context, subject Subject, 
 	} else {
 		row = s.pool.QueryRow(ctx, imagesForItemsSingleQuerySQL, subject.UserID, ids)
 	}
-	err := row.Scan(&administrator, &disabled, &policyRaw, &fallback, &rowsRaw, &matchedRaw)
+	err := row.Scan(&administrator, &disabled, &policyRaw, &fallback, &rowsRaw, &matchedRaw, &curAuth, &curCat, &curStable)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, true, ErrForbidden
 	}
@@ -265,36 +269,39 @@ func (s *Store) imagesForItemsSingleQuery(ctx context.Context, subject Subject, 
 			result[entry.ItemID] = append(result[entry.ItemID], stored.Image)
 		}
 	}
-	if preStable && len(matchedRaw) > 2 {
-		if postAuth, postCat, postStable := s.readAuthAndCatalogFence(ctx); postStable && postAuth == preAuth && postCat == preCat {
-			var matchedLibs map[string]string
-			if json.Unmarshal(matchedRaw, &matchedLibs) == nil && len(matchedLibs) > 0 {
-				s.nowPlayingCache.storeSubject(preAuth, subject.UserID, nowPlayingSubjectEntry{
-					allFolders: access.all,
-					canPlay:    access.canPlay,
-					folders:    access.folders,
+	s.nowPlayingCache.observeEpochs(curAuth, curCat)
+	// Two-observation linearizable promotion: if a prior query finished observing
+	// (priorAuth, priorCat) strictly before this statement took its snapshot, and
+	// this snapshot has xmin == xmax with the exact same (curAuth, curCat), no
+	// write transaction overlapped this snapshot without bumping a sequence.
+	if curStable && curAuth > 0 && curCat > 0 && priorAuth == curAuth && priorCat == curCat && len(matchedRaw) > 2 {
+		var matchedLibs map[string]string
+		if json.Unmarshal(matchedRaw, &matchedLibs) == nil && len(matchedLibs) > 0 {
+			s.nowPlayingCache.storeSubject(curAuth, subject.UserID, nowPlayingSubjectEntry{
+				allFolders: access.all,
+				canPlay:    access.canPlay,
+				folders:    access.folders,
+			})
+			allImages := make(map[string][]Image, len(matchedLibs))
+			for _, entry := range decoded {
+				modTime, err := time.Parse(time.RFC3339Nano, entry.ModifiedAt)
+				if err != nil {
+					allImages = nil
+					break
+				}
+				allImages[entry.ItemID] = append(allImages[entry.ItemID], Image{
+					ImageType:  entry.ImageType,
+					ImageIndex: entry.ImageIndex,
+					Tag:        entry.SourceHash,
+					Size:       entry.FileSize,
+					ModifiedAt: modTime.UTC(),
+					Width:      entry.Width,
+					Height:     entry.Height,
+					MIMEType:   entry.MIMEType,
 				})
-				allImages := make(map[string][]Image, len(matchedLibs))
-				for _, entry := range decoded {
-					modTime, err := time.Parse(time.RFC3339Nano, entry.ModifiedAt)
-					if err != nil {
-						allImages = nil
-						break
-					}
-					allImages[entry.ItemID] = append(allImages[entry.ItemID], Image{
-						ImageType:  entry.ImageType,
-						ImageIndex: entry.ImageIndex,
-						Tag:        entry.SourceHash,
-						Size:       entry.FileSize,
-						ModifiedAt: modTime.UTC(),
-						Width:      entry.Width,
-						Height:     entry.Height,
-						MIMEType:   entry.MIMEType,
-					})
-				}
-				if allImages != nil {
-					s.nowPlayingCache.storeImages(preCat, matchedLibs, allImages)
-				}
+			}
+			if allImages != nil {
+				s.nowPlayingCache.storeImages(curCat, matchedLibs, allImages)
 			}
 		}
 	}

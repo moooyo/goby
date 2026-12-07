@@ -40,12 +40,34 @@ type nowPlayingImageEntry struct {
 // loading and both epochs remain unchanged across the load; every hit verifies
 // the live sequence epochs before returning.
 type nowPlayingCache struct {
-	mu           sync.RWMutex
-	authEpoch    int64
-	catalogEpoch int64
-	subjects     map[string]nowPlayingSubjectEntry
-	items        map[string]nowPlayingItemEntry
-	images       map[string]nowPlayingImageEntry
+	mu              sync.RWMutex
+	observedAuth    int64
+	observedCatalog int64
+	authEpoch       int64
+	catalogEpoch    int64
+	subjects        map[string]nowPlayingSubjectEntry
+	items           map[string]nowPlayingItemEntry
+	images          map[string]nowPlayingImageEntry
+}
+
+func (c *nowPlayingCache) observedEpochs() (int64, int64) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.observedAuth, c.observedCatalog
+}
+
+func (c *nowPlayingCache) observeEpochs(authEpoch, catalogEpoch int64) {
+	if authEpoch <= 0 || catalogEpoch <= 0 {
+		return
+	}
+	c.mu.Lock()
+	if authEpoch > c.observedAuth {
+		c.observedAuth = authEpoch
+	}
+	if catalogEpoch > c.observedCatalog {
+		c.observedCatalog = catalogEpoch
+	}
+	c.mu.Unlock()
 }
 
 func (c *nowPlayingCache) lookupItemsCandidate(userID string, ids []string) (nowPlayingSubjectEntry, []Item, int64, int64, bool) {
