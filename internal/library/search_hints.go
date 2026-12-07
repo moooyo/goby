@@ -299,7 +299,7 @@ func populateSearchHints(ctx context.Context, tx pgx.Tx, subject Subject, access
 		// repeatable-read snapshot; re-applying ordinarySQL here is redundant.
 		// Passing the observed page itemTypes lets specializedItemColumns prune
 		// unrelated parent/album recursive subqueries from the query plan.
-		rows, err := txQueryCached(ctx, tx, cacheSearch, "SELECT "+access.scopeSQL(itemQueryColumns(Query{IncludeItemTypes: itemTypes, Projection: projection}))+" FROM items i WHERE i.id=ANY($1::text[])", itemIDs)
+		rows, err := txQueryCached(ctx, tx, cacheSearch, "SELECT "+access.scopeSQL(withFastMusicAlbumColumn(itemQueryColumns(Query{IncludeItemTypes: itemTypes, Projection: projection})))+" FROM items i WHERE i.id=ANY($1::text[])", itemIDs)
 		if err != nil {
 			return fmt.Errorf("project item search hints: %w", err)
 		}
@@ -344,7 +344,7 @@ func populateSearchHints(ctx context.Context, tx pgx.Tx, subject Subject, access
 		// Physical collisions are checked only against visible direct items.
 		// An inaccessible physical item does not shadow the existing authorized
 		// entity fallback and must not disclose even a collision bit.
-		rows, err := tx.Query(ctx, "SELECT entity.id,entity.name,entity.kind,0,"+
+		rows, err := txQueryCached(ctx, tx, cacheSearch, "SELECT entity.id,entity.name,entity.kind,0,"+
 			"NOT EXISTS(SELECT 1 FROM items i WHERE i.id=entity.id::text AND "+access.directSQL("i")+") "+
 			"FROM catalog_entities entity WHERE entity.id=ANY($1::bigint[])", entityIDs)
 		if err != nil {

@@ -471,7 +471,7 @@ func mergeAuthorizedManagedImageListing(ctx context.Context, tx pgx.Tx, ids []st
 	if len(ids) == 0 {
 		return nil
 	}
-	rows, err := tx.Query(ctx, `SELECT state.item_id,state.managed_types FROM artwork_state state WHERE state.item_id=ANY($1::text[])`, ids)
+	rows, err := txQueryCached(ctx, tx, true, `SELECT state.item_id,state.managed_types FROM artwork_state state WHERE state.item_id=ANY($1::text[])`, ids)
 	if err != nil {
 		return err
 	}

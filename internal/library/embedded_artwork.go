@@ -47,7 +47,7 @@ func mergeAuthorizedEmbeddedImageListing(ctx context.Context, tx pgx.Tx, audioID
 	if len(audioIDs) == 0 {
 		return nil
 	}
-	rows, err := tx.Query(ctx, `SELECT i.id,`+embeddedArtworkColumns+` FROM item_embedded_artwork e JOIN items i ON i.id=e.item_id
+	rows, err := txQueryCached(ctx, tx, true, `SELECT i.id,`+embeddedArtworkColumns+` FROM item_embedded_artwork e JOIN items i ON i.id=e.item_id
 		WHERE i.id=ANY($1::text[]) AND `+embeddedArtworkCurrentSQL+` ORDER BY i.id`, audioIDs)
 	if err != nil {
 		return err
