@@ -57,7 +57,8 @@ func TestDecodeMediaInfoCachedClonesAndIsolatesMutations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	first, err := decodeMediaInfoCached(raw)
+	var cache mediaInfoDecodeCache
+	first, err := cache.decode(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +73,7 @@ func TestDecodeMediaInfoCachedClonesAndIsolatesMutations(t *testing.T) {
 	first.VideoSeekIndexes[0].Entries[0].PTS = 999
 	first.VideoSeekIndexes[0].Entries[0].Audio[0].PTS = 999
 
-	second, err := decodeMediaInfoCached(raw)
+	second, err := cache.decode(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,27 +88,36 @@ func TestDecodeMediaInfoCachedClonesAndIsolatesMutations(t *testing.T) {
 		second.VideoSeekIndexes[0].Entries[0].Audio[0].PTS != 0 {
 		t.Fatalf("cache returned aliased/mutated media.Info: %+v", second)
 	}
+
+	// Nil cache and nil Store fall back cleanly without global mutable state.
+	var nilStore *Store
+	third, err := nilStore.decodeMediaInfo(raw)
+	if err != nil || third == nil || third.Container != "matroska,webm" {
+		t.Fatalf("nil Store decodeMediaInfo = (%+v, %v)", third, err)
+	}
 }
 
 func TestDecodeMediaInfoCachedNullAndEviction(t *testing.T) {
-	if got, err := decodeMediaInfoCached(nil); err != nil || got != nil {
+	var cache mediaInfoDecodeCache
+	if got, err := cache.decode(nil); err != nil || got != nil {
 		t.Fatalf("nil raw = (%v, %v), want (nil, nil)", got, err)
 	}
-	if got, err := decodeMediaInfoCached([]byte("null")); err != nil || got != nil {
+	if got, err := cache.decode([]byte("null")); err != nil || got != nil {
 		t.Fatalf("null raw = (%v, %v), want (nil, nil)", got, err)
 	}
 	for i := 0; i < mediaInfoDecodeCacheLimit+32; i++ {
 		raw := []byte(fmt.Sprintf(`{"ProbeVersion":1,"Container":"mp4","Size":%d}`, i+1))
-		got, err := decodeMediaInfoCached(raw)
+		got, err := cache.decode(raw)
 		if err != nil || got == nil || got.Size != int64(i+1) {
 			t.Fatalf("entry %d = (%+v, %v)", i, got, err)
 		}
 	}
-	decodedMediaInfoCache.mu.RLock()
-	size := len(decodedMediaInfoCache.entries)
-	decodedMediaInfoCache.mu.RUnlock()
-	if size > mediaInfoDecodeCacheLimit {
+	if size := cache.len(); size > mediaInfoDecodeCacheLimit {
 		t.Fatalf("cache size %d exceeded limit %d", size, mediaInfoDecodeCacheLimit)
+	}
+	cache.clear()
+	if size := cache.len(); size != 0 {
+		t.Fatalf("cleared cache still has %d entries", size)
 	}
 }
 
@@ -134,8 +144,9 @@ func BenchmarkDecodeMediaInfoCached(b *testing.B) {
 		b.Fatal(err)
 	}
 	b.Run("cached", func(b *testing.B) {
+		var cache mediaInfoDecodeCache
 		for i := 0; i < b.N; i++ {
-			info, err := decodeMediaInfoCached(raw)
+			info, err := cache.decode(raw)
 			if err != nil || info == nil {
 				b.Fatal(err)
 			}

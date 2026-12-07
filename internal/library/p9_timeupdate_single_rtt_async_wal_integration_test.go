@@ -163,9 +163,7 @@ func TestP9TokenTimeUpdateSingleRTTAsyncWALAndReversion(t *testing.T) {
 	if _, err := singlePool.Exec(ctx, `UPDATE sessions SET last_seen_at = clock_timestamp() - interval '20 seconds' WHERE id = $1`, owner.SessionID); err != nil {
 		t.Fatalf("age last_seen_at: %v", err)
 	}
-	store.timeUpdateHot.mu.Lock()
-	clear(store.timeUpdateHot.entries)
-	store.timeUpdateHot.mu.Unlock()
+	store.timeUpdateHot.clear()
 	stalePlay, _, _, handled, err := store.ReportTokenTimeUpdateFastPath(ctx, digest, "127.0.0.1", "", PlaybackReport{
 		PlaySessionID: started.ID, ItemID: ids[0], Event: "Progress", EventName: "TimeUpdate", PositionTicks: playSessionPosition(57 * media.TicksPerSecond),
 	})

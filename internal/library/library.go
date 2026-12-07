@@ -250,6 +250,8 @@ type Store struct {
 	timeUpdateFlushed    timeUpdateBatcher
 	runtimeEpochs        runtimeEpochVerifier
 	musicCatalog         musicCatalogCache
+	mediaInfoCache       mediaInfoDecodeCache
+	collagePixels        collagePixelCache
 
 	catalogListener      atomic.Pointer[catalogChangeListener]
 	catalogChangesClosed atomic.Bool

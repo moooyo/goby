@@ -239,7 +239,7 @@ func (s *Store) queryCatalogItems(ctx context.Context, query Query, resumeOrder,
 		} else if combinedSearchCount {
 			additional = []any{&totalCount}
 		}
-		item, err := scanItem(rows, additional...)
+		item, err := s.scanItem(rows, additional...)
 		if err != nil {
 			return ItemResult{}, fmt.Errorf("scan library item: %w", err)
 		}
@@ -449,7 +449,7 @@ func (s *Store) getItemSingleQueryOnPool(ctx context.Context, subject Subject, i
 		return Item{}, true, ErrNotFound
 	}
 	if len(encoded) != 0 && string(encoded) != "null" {
-		decoded, err := decodeMediaInfoCached(encoded)
+		decoded, err := s.decodeMediaInfo(encoded)
 		if err != nil {
 			return Item{}, true, fmt.Errorf("decode item media: %w", err)
 		}
@@ -654,7 +654,7 @@ func (s *Store) getItemForOnPool(ctx context.Context, subject Subject, id string
 	direct := access.directSQLForResources("i", hasActiveExtra, hasActiveTheme, parameters)
 	var analysisSourceRevision string
 	var hasDetectedIntro, hasDetectedCredits, hasActiveTrailer, hasAnySubtitle bool
-	item, err := scanItem(tx.QueryRow(ctx, "SELECT "+columns+`,
+	item, err := s.scanItem(tx.QueryRow(ctx, "SELECT "+columns+`,
 		CASE WHEN i.type IN ('Movie','Episode') AND NOT i.is_folder AND jsonb_typeof(i.media)='object' THEN `+introSourceRevisionSQL+` ELSE '' END,
 		CASE WHEN i.type='Episode' AND NOT i.is_folder AND jsonb_typeof(i.media)='object' THEN EXISTS(SELECT 1 FROM analysis_detections ad WHERE ad.item_id=i.id AND ad.auto_published) ELSE false END,
 		CASE WHEN i.type IN ('Movie','Episode') AND NOT i.is_folder AND jsonb_typeof(i.media)='object' THEN EXISTS(SELECT 1 FROM analysis_credits_detections acd WHERE acd.item_id=i.id AND acd.auto_published) ELSE false END,
@@ -759,7 +759,7 @@ func (s *Store) getItemsByIDFor(ctx context.Context, subject Subject, ids []stri
 	defer rows.Close()
 	items := make([]Item, 0, len(ids))
 	for rows.Next() {
-		item, err := scanItem(rows)
+		item, err := s.scanItem(rows)
 		if err != nil {
 			return nil, fmt.Errorf("scan direct item: %w", err)
 		}
@@ -1232,7 +1232,15 @@ func escapeLikeLiteral(value string) string {
 	return strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(value)
 }
 
+func (s *Store) scanItem(row rowScanner, additional ...any) (Item, error) {
+	return scanItemWithCache(s.mediaInfoCachePtr(), row, additional...)
+}
+
 func scanItem(row rowScanner, additional ...any) (Item, error) {
+	return scanItemWithCache(nil, row, additional...)
+}
+
+func scanItemWithCache(cache *mediaInfoDecodeCache, row rowScanner, additional ...any) (Item, error) {
 	var item Item
 	var encoded, encodedMetadata, encodedEntities, encodedAlbum, encodedTVParents, encodedIntro, encodedCredits []byte
 	destinations := []any{&item.ID, &item.LibraryID, &item.ParentID, &item.Name, &item.SortName,
@@ -1243,7 +1251,7 @@ func scanItem(row rowScanner, additional ...any) (Item, error) {
 		return Item{}, err
 	}
 	if len(encoded) != 0 && string(encoded) != "null" {
-		decoded, err := decodeMediaInfoCached(encoded)
+		decoded, err := cache.decode(encoded)
 		if err != nil {
 			return Item{}, fmt.Errorf("decode item media: %w", err)
 		}

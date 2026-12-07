@@ -45,7 +45,7 @@ func (s *Store) readOriginalDownloadRevalidationFor(ctx context.Context, subject
 	if subject.ApplicationCredentialID == "" && (!access.policy.EnableContentDownloading || !access.policy.AllowsFeature(identity.FeatureDownloads)) {
 		return indexedMediaSource{}, ErrForbidden
 	}
-	snapshot, err := readIndexedMediaRevalidation(ctx, tx, access, itemID, sourceID, false)
+	snapshot, err := s.readIndexedMediaRevalidation(ctx, tx, access, itemID, sourceID, false)
 	if err != nil {
 		return indexedMediaSource{}, err
 	}

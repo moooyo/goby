@@ -31,28 +31,19 @@ type directMediaSnapshotEntry struct {
 }
 
 type directMediaSnapshotCache struct {
-	mu      sync.RWMutex
-	entries map[string]directMediaSnapshotEntry
+	cache boundedCache[string, directMediaSnapshotEntry]
 }
 
 func (c *directMediaSnapshotCache) get(itemID string) (directMediaSnapshotEntry, bool) {
-	c.mu.RLock()
-	entry, ok := c.entries[itemID]
-	c.mu.RUnlock()
-	return entry, ok
+	return c.cache.get(itemID)
 }
 
 func (c *directMediaSnapshotCache) put(itemID string, entry directMediaSnapshotEntry) {
-	c.mu.Lock()
-	if c.entries == nil {
-		c.entries = make(map[string]directMediaSnapshotEntry, 64)
-	} else if len(c.entries) >= directMediaSnapshotCacheLimit {
-		if _, exists := c.entries[itemID]; !exists {
-			clear(c.entries)
-		}
-	}
-	c.entries[itemID] = entry
-	c.mu.Unlock()
+	c.cache.put(directMediaSnapshotCacheLimit, itemID, entry)
+}
+
+func (c *directMediaSnapshotCache) clear() {
+	c.cache.clear()
 }
 
 type directPlayHotKey struct {
@@ -76,34 +67,23 @@ type directPlayHotEntry struct {
 }
 
 type directPlayHotCache struct {
-	mu      sync.RWMutex
-	entries map[directPlayHotKey]*directPlayHotEntry
+	cache boundedCache[directPlayHotKey, *directPlayHotEntry]
 }
 
 func (c *directPlayHotCache) get(key directPlayHotKey) (*directPlayHotEntry, bool) {
-	c.mu.RLock()
-	entry, ok := c.entries[key]
-	c.mu.RUnlock()
-	return entry, ok
+	return c.cache.get(key)
 }
 
 func (c *directPlayHotCache) put(key directPlayHotKey, entry *directPlayHotEntry) {
-	c.mu.Lock()
-	if c.entries == nil {
-		c.entries = make(map[directPlayHotKey]*directPlayHotEntry, 128)
-	} else if len(c.entries) >= directPlayHotCacheLimit {
-		if _, exists := c.entries[key]; !exists {
-			clear(c.entries)
-		}
-	}
-	c.entries[key] = entry
-	c.mu.Unlock()
+	c.cache.put(directPlayHotCacheLimit, key, entry)
 }
 
 func (c *directPlayHotCache) delete(key directPlayHotKey) {
-	c.mu.Lock()
-	delete(c.entries, key)
-	c.mu.Unlock()
+	c.cache.delete(key)
+}
+
+func (c *directPlayHotCache) clear() {
+	c.cache.clear()
 }
 
 type runtimeEpochResult struct {
@@ -556,7 +536,7 @@ func (s *Store) OpenDirectOriginalMediaByToken(
 			snapshot.rootBindingRevision = *rootBindingRevision
 			snapshot.publicationRevision = pubRev
 			if len(encodedMedia) != 0 && string(encodedMedia) != "null" {
-				decoded, err := decodeMediaInfoCached(encodedMedia)
+				decoded, err := s.decodeMediaInfo(encodedMedia)
 				if err != nil {
 					return indexedMediaSource{}, fmt.Errorf("%w: decode media revalidation snapshot: %w", ErrUnavailable, err)
 				}

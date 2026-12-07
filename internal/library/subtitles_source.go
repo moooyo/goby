@@ -524,7 +524,7 @@ func (s *Store) readSubtitleSnapshotFastFor(ctx context.Context, subject Subject
 	}
 	var decoded *media.Info
 	if len(mediaRaw) != 0 && string(mediaRaw) != "null" {
-		decoded, err = decodeMediaInfoCached(mediaRaw)
+		decoded, err = s.decodeMediaInfo(mediaRaw)
 		if err != nil {
 			return indexedMediaSource{}, storedSubtitle{}, false, nil
 		}

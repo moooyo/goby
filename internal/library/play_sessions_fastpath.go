@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -44,34 +43,23 @@ type timeUpdateHotEntry struct {
 }
 
 type timeUpdateHotCache struct {
-	mu      sync.RWMutex
-	entries map[timeUpdateHotKey]*timeUpdateHotEntry
+	cache boundedCache[timeUpdateHotKey, *timeUpdateHotEntry]
 }
 
 func (c *timeUpdateHotCache) get(key timeUpdateHotKey) (*timeUpdateHotEntry, bool) {
-	c.mu.RLock()
-	entry, ok := c.entries[key]
-	c.mu.RUnlock()
-	return entry, ok
+	return c.cache.get(key)
 }
 
 func (c *timeUpdateHotCache) put(key timeUpdateHotKey, entry *timeUpdateHotEntry) {
-	c.mu.Lock()
-	if c.entries == nil {
-		c.entries = make(map[timeUpdateHotKey]*timeUpdateHotEntry, 128)
-	} else if len(c.entries) >= timeUpdateHotCacheLimit {
-		if _, exists := c.entries[key]; !exists {
-			clear(c.entries)
-		}
-	}
-	c.entries[key] = entry
-	c.mu.Unlock()
+	c.cache.put(timeUpdateHotCacheLimit, key, entry)
 }
 
 func (c *timeUpdateHotCache) delete(key timeUpdateHotKey) {
-	c.mu.Lock()
-	delete(c.entries, key)
-	c.mu.Unlock()
+	c.cache.delete(key)
+}
+
+func (c *timeUpdateHotCache) clear() {
+	c.cache.clear()
 }
 
 var defaultManagedPolicyJSONBLiteral = func() string {

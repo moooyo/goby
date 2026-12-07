@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -109,13 +110,104 @@ var (
 	emptyPolicyStrings    = []string{}
 	emptyPolicySchedules  = []AccessSchedule{}
 
-	runtimePolicyCacheMu sync.RWMutex
-	runtimePolicyCache   = make(map[string]cachedRuntimePolicy, 16)
+	runtimePolicyCache = newRuntimePolicyBoundedCache(runtimePolicyCacheMaxEntries)
 )
 
 type cachedRuntimePolicy struct {
 	policy    ManagedPolicy
 	lockedOut bool
+}
+
+type runtimePolicyCacheSlot struct {
+	key   string
+	entry cachedRuntimePolicy
+}
+
+// runtimePolicyBoundedCache is a self-contained Clock (second-chance) bounded
+// cache for raw policy JSON bytes. Direct map[string]int lookup on string(raw)
+// preserves Go's zero-allocation byte-slice map lookup optimization on hits.
+type runtimePolicyBoundedCache struct {
+	mu      sync.RWMutex
+	limit   int
+	index   map[string]int
+	slots   []runtimePolicyCacheSlot
+	visited []uint32
+	hand    int
+}
+
+func newRuntimePolicyBoundedCache(limit int) *runtimePolicyBoundedCache {
+	initCap := min(limit, 16)
+	return &runtimePolicyBoundedCache{
+		limit:   limit,
+		index:   make(map[string]int, initCap),
+		slots:   make([]runtimePolicyCacheSlot, 0, initCap),
+		visited: make([]uint32, 0, initCap),
+	}
+}
+
+func (c *runtimePolicyBoundedCache) getBytes(raw []byte) (cachedRuntimePolicy, bool) {
+	c.mu.RLock()
+	idx, hit := c.index[string(raw)]
+	if !hit {
+		c.mu.RUnlock()
+		return cachedRuntimePolicy{}, false
+	}
+	entry := c.slots[idx].entry
+	if atomic.LoadUint32(&c.visited[idx]) == 0 {
+		atomic.StoreUint32(&c.visited[idx], 1)
+	}
+	c.mu.RUnlock()
+	return entry, true
+}
+
+func (c *runtimePolicyBoundedCache) put(key string, entry cachedRuntimePolicy) {
+	if c.limit <= 0 {
+		return
+	}
+	c.mu.Lock()
+	if idx, exists := c.index[key]; exists {
+		c.slots[idx].entry = entry
+		c.visited[idx] = 1
+		c.mu.Unlock()
+		return
+	}
+	var idx int
+	if len(c.slots) < c.limit {
+		idx = len(c.slots)
+		c.slots = append(c.slots, runtimePolicyCacheSlot{key: key, entry: entry})
+		c.visited = append(c.visited, 0)
+	} else {
+		if c.hand >= len(c.slots) {
+			c.hand = 0
+		}
+		for {
+			if c.visited[c.hand] == 0 {
+				idx = c.hand
+				c.hand++
+				if c.hand >= len(c.slots) {
+					c.hand = 0
+				}
+				delete(c.index, c.slots[idx].key)
+				c.slots[idx] = runtimePolicyCacheSlot{key: key, entry: entry}
+				c.visited[idx] = 0
+				break
+			}
+			c.visited[c.hand] = 0
+			c.hand++
+			if c.hand >= len(c.slots) {
+				c.hand = 0
+			}
+		}
+	}
+	c.index[key] = idx
+	c.mu.Unlock()
+}
+
+func (c *runtimePolicyBoundedCache) len() int {
+	c.mu.RLock()
+	n := len(c.index)
+	c.mu.RUnlock()
+	return n
 }
 
 func cloneManagedPolicy(p ManagedPolicy) ManagedPolicy {
@@ -169,10 +261,7 @@ func parseRuntimePolicyCached(raw json.RawMessage) (ManagedPolicy, bool, error) 
 		return DefaultManagedPolicy(), false, nil
 	}
 	if len(raw) > 0 && len(raw) <= runtimePolicyCacheMaxBytes {
-		runtimePolicyCacheMu.RLock()
-		entry, hit := runtimePolicyCache[string(raw)]
-		runtimePolicyCacheMu.RUnlock()
-		if hit {
+		if entry, hit := runtimePolicyCache.getBytes(raw); hit {
 			return cloneManagedPolicy(entry.policy), entry.lockedOut, nil
 		}
 	}
@@ -182,13 +271,7 @@ func parseRuntimePolicyCached(raw json.RawMessage) (ManagedPolicy, bool, error) 
 	}
 	if len(raw) <= runtimePolicyCacheMaxBytes {
 		stored := cachedRuntimePolicy{policy: cloneManagedPolicy(policy), lockedOut: lockedOut}
-		key := string(raw)
-		runtimePolicyCacheMu.Lock()
-		if len(runtimePolicyCache) >= runtimePolicyCacheMaxEntries {
-			clear(runtimePolicyCache)
-		}
-		runtimePolicyCache[key] = stored
-		runtimePolicyCacheMu.Unlock()
+		runtimePolicyCache.put(string(raw), stored)
 	}
 	return policy, lockedOut, nil
 }

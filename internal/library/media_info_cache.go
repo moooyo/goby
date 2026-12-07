@@ -20,29 +20,25 @@ type mediaInfoDecodeCache struct {
 	next    int
 }
 
-var decodedMediaInfoCache = &mediaInfoDecodeCache{
-	entries: make(map[string]*media.Info, mediaInfoDecodeCacheLimit),
-	ring:    make([]string, mediaInfoDecodeCacheLimit),
-}
-
-// decodeMediaInfoCached memoizes the pure JSON decode of items.media keyed by
-// exact raw JSON bytes returned by PostgreSQL. Because the key is the exact
-// serialized payload, any catalog or raw-SQL update produces a cache miss and
-// never returns stale facts. Callers always receive an isolated deep clone.
-func decodeMediaInfoCached(raw []byte) (*media.Info, error) {
+// decode memoizes the pure JSON decode of items.media keyed by exact raw JSON
+// bytes returned by PostgreSQL. Because the key is the exact serialized
+// payload, any catalog or raw-SQL update produces a cache miss and never
+// returns stale facts. Callers always receive an isolated deep clone. A nil
+// receiver falls back cleanly to an uncached decode.
+func (c *mediaInfoDecodeCache) decode(raw []byte) (*media.Info, error) {
 	if len(raw) == 0 || (len(raw) == 4 && string(raw) == "null") {
 		return nil, nil
 	}
-	if len(raw) > mediaInfoDecodeCacheMaxBytes {
+	if c == nil || len(raw) > mediaInfoDecodeCacheMaxBytes {
 		info := &media.Info{}
 		if err := json.Unmarshal(raw, info); err != nil {
 			return nil, err
 		}
 		return info, nil
 	}
-	decodedMediaInfoCache.mu.RLock()
-	cached, ok := decodedMediaInfoCache.entries[string(raw)]
-	decodedMediaInfoCache.mu.RUnlock()
+	c.mu.RLock()
+	cached, ok := c.entries[string(raw)]
+	c.mu.RUnlock()
 	if ok {
 		return cloneMediaInfo(cached), nil
 	}
@@ -53,19 +49,55 @@ func decodeMediaInfoCached(raw []byte) (*media.Info, error) {
 	}
 
 	key := string(raw)
-	decodedMediaInfoCache.mu.Lock()
-	if existing, found := decodedMediaInfoCache.entries[key]; found {
-		decodedMediaInfoCache.mu.Unlock()
+	c.mu.Lock()
+	if c.entries == nil {
+		c.entries = make(map[string]*media.Info, 64)
+		c.ring = make([]string, mediaInfoDecodeCacheLimit)
+	}
+	if existing, found := c.entries[key]; found {
+		c.mu.Unlock()
 		return cloneMediaInfo(existing), nil
 	}
-	if evicted := decodedMediaInfoCache.ring[decodedMediaInfoCache.next]; evicted != "" {
-		delete(decodedMediaInfoCache.entries, evicted)
+	if evicted := c.ring[c.next]; evicted != "" {
+		delete(c.entries, evicted)
 	}
-	decodedMediaInfoCache.entries[key] = parsed
-	decodedMediaInfoCache.ring[decodedMediaInfoCache.next] = key
-	decodedMediaInfoCache.next = (decodedMediaInfoCache.next + 1) % mediaInfoDecodeCacheLimit
-	decodedMediaInfoCache.mu.Unlock()
+	c.entries[key] = parsed
+	c.ring[c.next] = key
+	c.next = (c.next + 1) % mediaInfoDecodeCacheLimit
+	c.mu.Unlock()
 	return cloneMediaInfo(parsed), nil
+}
+
+func (c *mediaInfoDecodeCache) clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	clear(c.entries)
+	clear(c.ring)
+	c.next = 0
+	c.mu.Unlock()
+}
+
+func (c *mediaInfoDecodeCache) len() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.RLock()
+	n := len(c.entries)
+	c.mu.RUnlock()
+	return n
+}
+
+func (s *Store) mediaInfoCachePtr() *mediaInfoDecodeCache {
+	if s == nil {
+		return nil
+	}
+	return &s.mediaInfoCache
+}
+
+func (s *Store) decodeMediaInfo(raw []byte) (*media.Info, error) {
+	return s.mediaInfoCachePtr().decode(raw)
 }
 
 func cloneMediaInfo(src *media.Info) *media.Info {

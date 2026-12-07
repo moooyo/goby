@@ -178,7 +178,7 @@ func (s *Store) readMediaRevalidationFor(ctx context.Context, subject Subject, i
 		return indexedMediaSource{}, ErrForbidden
 	}
 	captureInline := taskSourceGrant(ctx) == nil
-	snapshot, err := readIndexedMediaRevalidationMode(ctx, tx, access, itemID, sourceID, includeSubtitles, captureInline)
+	snapshot, err := s.readIndexedMediaRevalidationMode(ctx, tx, access, itemID, sourceID, includeSubtitles, captureInline)
 	if err != nil {
 		return indexedMediaSource{}, err
 	}
@@ -300,7 +300,7 @@ func (s *Store) readMediaRevalidationSingleQuery(ctx context.Context, subject Su
 		snapshot.publicationRevision = *publicationRevision
 	}
 	if len(encodedMedia) != 0 && string(encodedMedia) != "null" {
-		decoded, err := decodeMediaInfoCached(encodedMedia)
+		decoded, err := s.decodeMediaInfo(encodedMedia)
 		if err != nil {
 			return indexedMediaSource{}, true, fmt.Errorf("%w: decode media revalidation snapshot: %w", ErrUnavailable, err)
 		}
@@ -320,11 +320,11 @@ func (s *Store) readMediaRevalidationSingleQuery(ctx context.Context, subject Su
 	return snapshot, true, nil
 }
 
-func readIndexedMediaRevalidation(ctx context.Context, tx pgx.Tx, access libraryAccess, itemID, sourceID string, includeSubtitles bool) (indexedMediaSource, error) {
-	return readIndexedMediaRevalidationMode(ctx, tx, access, itemID, sourceID, includeSubtitles, false)
+func (s *Store) readIndexedMediaRevalidation(ctx context.Context, tx pgx.Tx, access libraryAccess, itemID, sourceID string, includeSubtitles bool) (indexedMediaSource, error) {
+	return s.readIndexedMediaRevalidationMode(ctx, tx, access, itemID, sourceID, includeSubtitles, false)
 }
 
-func readIndexedMediaRevalidationMode(ctx context.Context, tx pgx.Tx, access libraryAccess, itemID, sourceID string, includeSubtitles, capturePublication bool) (indexedMediaSource, error) {
+func (s *Store) readIndexedMediaRevalidationMode(ctx context.Context, tx pgx.Tx, access libraryAccess, itemID, sourceID string, includeSubtitles, capturePublication bool) (indexedMediaSource, error) {
 	var snapshot indexedMediaSource
 	var modified *time.Time
 	var encoded []byte
@@ -365,7 +365,7 @@ func readIndexedMediaRevalidationMode(ctx context.Context, tx pgx.Tx, access lib
 	// embedded subtitle validation must observe the same current stream facts
 	// as complete opens, including fields added by future probe versions.
 	if len(encoded) != 0 && string(encoded) != "null" {
-		decoded, err := decodeMediaInfoCached(encoded)
+		decoded, err := s.decodeMediaInfo(encoded)
 		if err != nil {
 			return indexedMediaSource{}, fmt.Errorf("%w: decode media revalidation snapshot: %w", ErrUnavailable, err)
 		}

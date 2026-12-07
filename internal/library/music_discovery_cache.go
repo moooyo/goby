@@ -11,7 +11,11 @@ import (
 	"github.com/moooyo/goby/internal/media"
 )
 
-const musicCatalogSnapshotMaxItems = 200000
+const (
+	musicCatalogSnapshotMaxItems = 200000
+	musicCatalogSnapshotMaxBytes = 64 << 20
+	musicCatalogItemBaseBytes    = 160
+)
 
 type musicCatalogItem struct {
 	id            string
@@ -22,6 +26,10 @@ type musicCatalogItem struct {
 	albumID       string
 	playable      bool
 	lowerSortName string
+}
+
+func musicCatalogItemEstimatedBytes(item musicCatalogItem) int64 {
+	return int64(musicCatalogItemBaseBytes + len(item.id) + len(item.libraryID) + len(item.parentID) + len(item.itemType) + len(item.lowerSortName))
 }
 
 // musicCatalogSnapshot holds the catalog_epoch-validated music item graph for
@@ -36,6 +44,7 @@ type musicCatalogSnapshot struct {
 	catalogEpoch       int64
 	hasAlbumSubfolders bool
 	totalPlayableAudio int
+	approxBytes        int64
 	// musicItems maps authorized ordinary Audio/MusicAlbum/MusicVideo item IDs
 	// to their structural and playability metadata.
 	musicItems map[string]musicCatalogItem
@@ -50,26 +59,72 @@ type musicCatalogSnapshot struct {
 	sortedPlayableIDs []string
 }
 
+func (s *musicCatalogSnapshot) estimatedBytes() int64 {
+	if s == nil {
+		return 0
+	}
+	if s.approxBytes > 0 {
+		return s.approxBytes
+	}
+	var total int64
+	for _, item := range s.musicItems {
+		total += musicCatalogItemEstimatedBytes(item)
+	}
+	return total
+}
+
 type musicCatalogCache struct {
 	mu       sync.RWMutex
+	closed   bool
 	snapshot *musicCatalogSnapshot
 }
 
 func (c *musicCatalogCache) get(epoch int64) *musicCatalogSnapshot {
+	if c == nil {
+		return nil
+	}
 	c.mu.RLock()
+	closed := c.closed
 	snap := c.snapshot
 	c.mu.RUnlock()
-	if snap != nil && snap.catalogEpoch == epoch {
+	if !closed && snap != nil && snap.catalogEpoch == epoch {
 		return snap
 	}
 	return nil
 }
 
 func (c *musicCatalogCache) put(snap *musicCatalogSnapshot) {
+	if c == nil || snap == nil {
+		return
+	}
+	if len(snap.musicItems) > musicCatalogSnapshotMaxItems || snap.estimatedBytes() > musicCatalogSnapshotMaxBytes {
+		return
+	}
 	c.mu.Lock()
-	if c.snapshot == nil || snap.catalogEpoch >= c.snapshot.catalogEpoch {
+	if !c.closed && (c.snapshot == nil || snap.catalogEpoch >= c.snapshot.catalogEpoch) {
 		c.snapshot = snap
 	}
+	c.mu.Unlock()
+}
+
+func (c *musicCatalogCache) invalidateBefore(epoch int64) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.snapshot != nil && c.snapshot.catalogEpoch < epoch {
+		c.snapshot = nil
+	}
+	c.mu.Unlock()
+}
+
+func (c *musicCatalogCache) Close() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.closed = true
+	c.snapshot = nil
 	c.mu.Unlock()
 }
 
@@ -98,6 +153,7 @@ func (s *Store) loadMusicCatalogSnapshot(ctx context.Context, tx pgx.Tx, access 
 		return nil, false, fmt.Errorf("probe music catalog snapshot: %w", err)
 	}
 	if hasAlbumSubfolders || musicCount > musicCatalogSnapshotMaxItems {
+		s.musicCatalog.invalidateBefore(epochBefore)
 		return nil, false, nil
 	}
 	playableExpr := fastMusicMixPlayableParamSQL("i", "$1::text[]", hasActiveOps)
@@ -120,6 +176,12 @@ func (s *Store) loadMusicCatalogSnapshot(ctx context.Context, tx pgx.Tx, access 
 		if err := rows.Scan(&item.id, &item.libraryID, &item.parentID, &item.itemType, &item.isFolder, &item.lowerSortName, &item.playable); err != nil {
 			rows.Close()
 			return nil, false, fmt.Errorf("scan music catalog snapshot: %w", err)
+		}
+		snap.approxBytes += musicCatalogItemEstimatedBytes(item)
+		if len(snap.musicItems) >= musicCatalogSnapshotMaxItems || snap.approxBytes > musicCatalogSnapshotMaxBytes {
+			rows.Close()
+			s.musicCatalog.invalidateBefore(epochBefore)
+			return nil, false, nil
 		}
 		snap.musicItems[item.id] = item
 	}
@@ -593,7 +655,7 @@ func (s *Store) queryInstantMixFromSnapshot(ctx context.Context, tx pgx.Tx, snap
 		return ItemResult{}, fmt.Errorf("hydrate instant mix page: %w", err)
 	}
 	for rows.Next() {
-		item, err := scanItem(rows)
+		item, err := s.scanItem(rows)
 		if err != nil {
 			rows.Close()
 			return ItemResult{}, fmt.Errorf("scan instant mix page: %w", err)

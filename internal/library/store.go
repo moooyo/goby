@@ -519,6 +519,13 @@ func (s *Store) Close(ctx context.Context) error {
 			s.mu.Unlock()
 			s.rootOpens.Wait()
 			s.rootClosures.Wait()
+			s.musicCatalog.Close()
+			s.mediaInfoCache.clear()
+			s.collagePixels.clear()
+			s.rootHints.clear()
+			s.directSnapshots.clear()
+			s.directPlayHot.clear()
+			s.timeUpdateHot.clear()
 			if s.metadataStore != nil {
 				s.mu.Lock()
 				s.shutdownErr = errors.Join(s.shutdownErr, s.metadataStore.Close())

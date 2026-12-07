@@ -194,7 +194,7 @@ func (s *Store) readPlaybackMediaSourceSingleQuery(ctx context.Context, subject 
 		snapshot.publicationRevision = *publicationRevision
 	}
 	if len(encodedMedia) != 0 && string(encodedMedia) != "null" {
-		decoded, err := decodeMediaInfoCached(encodedMedia)
+		decoded, err := s.decodeMediaInfo(encodedMedia)
 		if err != nil {
 			return indexedMediaSource{}, true, fmt.Errorf("%w: decode playback media source: %w", ErrUnavailable, err)
 		}

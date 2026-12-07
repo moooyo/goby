@@ -857,7 +857,7 @@ func (s *Store) openCollageInSnapshot(ctx context.Context, tx pgx.Tx, access lib
 	}
 	// Every source descriptor and digest has been checked before this lookup.
 	// The response handler repeats authorization/selection after rendering.
-	rendered, err := renderCachedCollage(ctx, manifest.Tag, sources)
+	rendered, err := s.collagePixels.render(ctx, manifest.Tag, sources)
 	if err != nil {
 		return nil, Image{}, err
 	}
@@ -949,23 +949,32 @@ func (s *Store) readPreparedCollageMember(ctx context.Context, prepared prepared
 	}
 }
 
-// This cache contains only bounded, immutable rendered pixels, not a retained
-// authorization decision. Shared subjects can reuse identical manifests only
-// after selecting and validating those members in their own current snapshot.
-var collagePixels = struct {
-	sync.Mutex
+const (
+	collagePixelCacheMaxEntries    = 32
+	collagePixelCacheMaxItemBytes  = 2 << 20
+	collagePixelCacheMaxTotalBytes = 16 << 20
+)
+
+// collagePixelCache contains only bounded, immutable rendered pixels, not a
+// retained authorization decision. Shared subjects can reuse identical manifests
+// only after selecting and validating those members in their own current snapshot.
+type collagePixelCache struct {
+	mu      sync.Mutex
 	entries map[string]artwork.Result
 	order   []string
 	bytes   int
-}{entries: make(map[string]artwork.Result)}
+}
 
-func renderCachedCollage(ctx context.Context, tag string, sources [][]byte) (artwork.Result, error) {
+func (c *collagePixelCache) render(ctx context.Context, tag string, sources [][]byte) (artwork.Result, error) {
 	if err := ctx.Err(); err != nil {
 		return artwork.Result{}, err
 	}
-	collagePixels.Lock()
-	result, found := collagePixels.entries[tag]
-	collagePixels.Unlock()
+	if c == nil {
+		return artwork.Collage(ctx, sources)
+	}
+	c.mu.Lock()
+	result, found := c.entries[tag]
+	c.mu.Unlock()
 	if found {
 		return result, nil
 	}
@@ -973,21 +982,36 @@ func renderCachedCollage(ctx context.Context, tag string, sources [][]byte) (art
 	if err != nil {
 		return artwork.Result{}, err
 	}
-	if cap(result.Bytes) > 2<<20 {
+	if cap(result.Bytes) > collagePixelCacheMaxItemBytes {
 		return result, nil
 	}
-	collagePixels.Lock()
-	defer collagePixels.Unlock()
-	if _, exists := collagePixels.entries[tag]; !exists {
-		for len(collagePixels.order) >= 32 || collagePixels.bytes+cap(result.Bytes) > 16<<20 {
-			oldest := collagePixels.order[0]
-			collagePixels.order = collagePixels.order[1:]
-			collagePixels.bytes -= cap(collagePixels.entries[oldest].Bytes)
-			delete(collagePixels.entries, oldest)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[string]artwork.Result, 8)
+	}
+	if _, exists := c.entries[tag]; !exists {
+		for len(c.order) > 0 && (len(c.order) >= collagePixelCacheMaxEntries || c.bytes+cap(result.Bytes) > collagePixelCacheMaxTotalBytes) {
+			oldest := c.order[0]
+			c.order = c.order[1:]
+			c.bytes -= cap(c.entries[oldest].Bytes)
+			delete(c.entries, oldest)
 		}
-		collagePixels.entries[tag] = result
-		collagePixels.order = append(collagePixels.order, tag)
-		collagePixels.bytes += cap(result.Bytes)
+		c.entries[tag] = result
+		c.order = append(c.order, tag)
+		c.bytes += cap(result.Bytes)
 	}
 	return result, nil
+}
+
+func (c *collagePixelCache) clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	clear(c.entries)
+	clear(c.order)
+	c.order = c.order[:0]
+	c.bytes = 0
+	c.mu.Unlock()
 }

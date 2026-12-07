@@ -23,11 +23,11 @@ func TestMediaSourceRootHintCacheBoundsAndInvalidation(t *testing.T) {
 	for index := range maxCachedMediaSourceRootHints + 10 {
 		cache.put(fmt.Sprintf("item-%d", index), hint)
 	}
-	if len(cache.entries) > maxCachedMediaSourceRootHints {
-		t.Fatalf("root hint cache grew past cap: got %d > %d", len(cache.entries), maxCachedMediaSourceRootHints)
+	if got := cache.len(); got != maxCachedMediaSourceRootHints {
+		t.Fatalf("root hint cache size = %d, want exact cap %d (no cliff eviction)", got, maxCachedMediaSourceRootHints)
 	}
 	cache.clear()
-	if len(cache.entries) != 0 {
-		t.Fatalf("cleared cache still has %d entries", len(cache.entries))
+	if got := cache.len(); got != 0 {
+		t.Fatalf("cleared cache still has %d entries", got)
 	}
 }

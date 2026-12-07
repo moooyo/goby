@@ -3,9 +3,11 @@
 package media
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"strconv"
@@ -17,8 +19,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const conventionalRetirementTimeout = 5 * time.Second
-const conventionalProcessCensusLimit = 32768
+const (
+	conventionalRetirementTimeout  = 5 * time.Second
+	conventionalProcessCensusLimit = 32768
+	conventionalPidfdPollSlice     = 50 * time.Millisecond
+)
 
 type conventionalProcessIdentity struct {
 	pid, group, session, parent int
@@ -27,42 +32,226 @@ type conventionalProcessIdentity struct {
 
 type conventionalProcessCapture func(*exec.Cmd) (conventionalProcessIdentity, int, error)
 
-func readConventionalProcessIdentity(pid int) (conventionalProcessIdentity, byte, error) {
-	file, err := os.Open("/proc/" + strconv.Itoa(pid) + "/stat")
-	if err != nil {
-		return conventionalProcessIdentity{}, 0, err
+func isASCIIFieldSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f'
+}
+
+func parsePositivePIDBytes(b []byte) (int, bool) {
+	if len(b) == 0 {
+		return 0, false
 	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, 8193))
-	if err != nil {
-		return conventionalProcessIdentity{}, 0, err
+	const maxInt = int(^uint(0) >> 1)
+	const maxIntU64 = uint64(maxInt)
+	var n uint64
+	for _, ch := range b {
+		if ch < '0' || ch > '9' {
+			return 0, false
+		}
+		d := uint64(ch - '0')
+		if n > (maxIntU64-d)/10 {
+			return 0, false
+		}
+		n = n*10 + d
 	}
+	if n == 0 {
+		return 0, false
+	}
+	return int(n), true
+}
+
+func parseStatInt(b []byte) (int, bool) {
+	if len(b) == 0 {
+		return 0, false
+	}
+	neg := false
+	i := 0
+	if b[0] == '-' {
+		neg = true
+		i = 1
+	} else if b[0] == '+' {
+		i = 1
+	}
+	if i >= len(b) {
+		return 0, false
+	}
+	const maxInt = int(^uint(0) >> 1)
+	limit := uint64(maxInt)
+	if neg {
+		limit++
+	}
+	var n uint64
+	for ; i < len(b); i++ {
+		ch := b[i]
+		if ch < '0' || ch > '9' {
+			return 0, false
+		}
+		d := uint64(ch - '0')
+		if n > (limit-d)/10 {
+			return 0, false
+		}
+		n = n*10 + d
+	}
+	if neg {
+		if n == uint64(maxInt)+1 {
+			return -maxInt - 1, true
+		}
+		return -int(n), true
+	}
+	return int(n), true
+}
+
+func parseStatUint64(b []byte) (uint64, bool) {
+	if len(b) == 0 {
+		return 0, false
+	}
+	var n uint64
+	for _, ch := range b {
+		if ch < '0' || ch > '9' {
+			return 0, false
+		}
+		d := uint64(ch - '0')
+		if n > (math.MaxUint64-d)/10 {
+			return 0, false
+		}
+		n = n*10 + d
+	}
+	return n, true
+}
+
+func parseConventionalProcessStat(pid int, data []byte) (conventionalProcessIdentity, byte, error) {
 	if len(data) > 8192 {
 		return conventionalProcessIdentity{}, 0, ErrProcessRetirementUnknown
 	}
-	end := strings.LastIndex(string(data), ") ")
+	end := -1
+	for i := len(data) - 2; i >= 0; i-- {
+		if data[i] == ')' && data[i+1] == ' ' {
+			end = i
+			break
+		}
+	}
 	if end < 0 {
 		return conventionalProcessIdentity{}, 0, ErrProcessRetirementUnknown
 	}
-	fields := strings.Fields(string(data[end+2:]))
-	if len(fields) < 20 || len(fields[0]) != 1 {
-		return conventionalProcessIdentity{}, 0, ErrProcessRetirementUnknown
-	}
+	rest := data[end+2:]
 	identity := conventionalProcessIdentity{pid: pid}
-	identity.parent, err = strconv.Atoi(fields[1])
-	if err == nil {
-		identity.group, err = strconv.Atoi(fields[2])
+	var state byte
+	pos := 0
+	for fieldIndex := 0; fieldIndex <= 19; fieldIndex++ {
+		for pos < len(rest) && isASCIIFieldSpace(rest[pos]) {
+			pos++
+		}
+		if pos >= len(rest) {
+			return conventionalProcessIdentity{}, 0, ErrProcessRetirementUnknown
+		}
+		start := pos
+		for pos < len(rest) && !isASCIIFieldSpace(rest[pos]) {
+			pos++
+		}
+		token := rest[start:pos]
+		var ok bool
+		switch fieldIndex {
+		case 0:
+			if len(token) != 1 {
+				return conventionalProcessIdentity{}, 0, ErrProcessRetirementUnknown
+			}
+			state = token[0]
+		case 1:
+			identity.parent, ok = parseStatInt(token)
+			if !ok {
+				return conventionalProcessIdentity{}, 0, ErrProcessRetirementUnknown
+			}
+		case 2:
+			identity.group, ok = parseStatInt(token)
+			if !ok {
+				return conventionalProcessIdentity{}, 0, ErrProcessRetirementUnknown
+			}
+		case 3:
+			identity.session, ok = parseStatInt(token)
+			if !ok {
+				return conventionalProcessIdentity{}, 0, ErrProcessRetirementUnknown
+			}
+		case 19:
+			identity.start, ok = parseStatUint64(token)
+			if !ok || identity.start == 0 {
+				return conventionalProcessIdentity{}, 0, ErrProcessRetirementUnknown
+			}
+		}
 	}
-	if err == nil {
-		identity.session, err = strconv.Atoi(fields[3])
+	return identity, state, nil
+}
+
+func openatReadOnlyCloexec(dirFD int, nulTerminatedPath []byte) (int, error) {
+	for {
+		fd, _, errno := syscall.Syscall6(
+			unix.SYS_OPENAT,
+			uintptr(dirFD),
+			uintptr(unsafe.Pointer(&nulTerminatedPath[0])),
+			uintptr(unix.O_RDONLY|unix.O_CLOEXEC),
+			0, 0, 0,
+		)
+		if errno == syscall.EINTR {
+			continue
+		}
+		if errno != 0 {
+			return -1, errno
+		}
+		return int(fd), nil
 	}
-	if err == nil {
-		identity.start, err = strconv.ParseUint(fields[19], 10, 64)
+}
+
+func readFullStat(fd int, buf []byte) (int, error) {
+	total := 0
+	for total < len(buf) {
+		n, err := unix.Read(fd, buf[total:])
+		if err != nil {
+			if err == unix.EINTR {
+				continue
+			}
+			return total, err
+		}
+		if n == 0 {
+			break
+		}
+		total += n
 	}
-	if err != nil || identity.start == 0 {
+	return total, nil
+}
+
+func readConventionalProcessIdentityAt(procFD, pid int, name, pathBuf, statBuf []byte) (conventionalProcessIdentity, byte, error) {
+	if len(name)+len("/stat")+1 > len(pathBuf) {
 		return conventionalProcessIdentity{}, 0, ErrProcessRetirementUnknown
 	}
-	return identity, fields[0][0], nil
+	n := copy(pathBuf, name)
+	n += copy(pathBuf[n:], "/stat")
+	pathBuf[n] = 0
+	fd, err := openatReadOnlyCloexec(procFD, pathBuf[:n+1])
+	if err != nil {
+		return conventionalProcessIdentity{}, 0, err
+	}
+	readN, readErr := readFullStat(fd, statBuf)
+	_ = syscall.Close(fd)
+	if readErr != nil {
+		return conventionalProcessIdentity{}, 0, readErr
+	}
+	return parseConventionalProcessStat(pid, statBuf[:readN])
+}
+
+func readConventionalProcessIdentity(pid int) (conventionalProcessIdentity, byte, error) {
+	var pathBuf [64]byte
+	p := append(pathBuf[:0], "/proc/"...)
+	p = strconv.AppendInt(p, int64(pid), 10)
+	p = append(p, "/stat\x00"...)
+	fd, err := openatReadOnlyCloexec(unix.AT_FDCWD, p)
+	if err != nil {
+		return conventionalProcessIdentity{}, 0, err
+	}
+	var statBuf [8193]byte
+	readN, readErr := readFullStat(fd, statBuf[:])
+	_ = syscall.Close(fd)
+	if readErr != nil {
+		return conventionalProcessIdentity{}, 0, readErr
+	}
+	return parseConventionalProcessStat(pid, statBuf[:readN])
 }
 
 func captureConventionalProcess(command *exec.Cmd) (conventionalProcessIdentity, int, error) {
@@ -208,24 +397,59 @@ func conventionalLeaderWaitable(identity conventionalProcessIdentity) (bool, err
 }
 
 func conventionalLiveGroupMembers(identity conventionalProcessIdentity) (int, error) {
-	directory, err := os.Open("/proc")
+	procFD, err := unix.Open("/proc", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return 0, err
 	}
-	defer directory.Close()
+	defer unix.Close(procFD)
+	var (
+		direntBuf [8192]byte
+		pathBuf   [64]byte
+		statBuf   [8193]byte
+	)
+	const (
+		reclenOffset = unsafe.Offsetof(unix.Dirent{}.Reclen)
+		nameOffset   = unsafe.Offsetof(unix.Dirent{}.Name)
+	)
 	count, entries := 0, 0
 	for {
-		names, readErr := directory.Readdirnames(256)
-		for _, name := range names {
+		n, readErr := unix.ReadDirent(procFD, direntBuf[:])
+		if readErr == unix.EINTR {
+			continue
+		}
+		if readErr != nil {
+			return 0, readErr
+		}
+		if n <= 0 {
+			return count, nil
+		}
+		for off := 0; off < n; {
+			if off+int(nameOffset) > n {
+				return 0, ErrProcessRetirementUnknown
+			}
+			reclen := int(*(*uint16)(unsafe.Pointer(&direntBuf[off+int(reclenOffset)])))
+			if reclen <= int(nameOffset) || off+reclen > n {
+				return 0, ErrProcessRetirementUnknown
+			}
+			rawName := direntBuf[off+int(nameOffset) : off+reclen]
+			off += reclen
+			nameLen := bytes.IndexByte(rawName, 0)
+			if nameLen < 0 {
+				nameLen = len(rawName)
+			}
+			name := rawName[:nameLen]
+			if nameLen == 0 || (nameLen == 1 && name[0] == '.') || (nameLen == 2 && name[0] == '.' && name[1] == '.') {
+				continue
+			}
 			entries++
 			if entries > conventionalProcessCensusLimit {
 				return 0, ErrProcessRetirementUnknown
 			}
-			pid, err := strconv.Atoi(name)
-			if err != nil || pid <= 0 || pid == identity.pid {
+			pid, ok := parsePositivePIDBytes(name)
+			if !ok || pid == identity.pid {
 				continue
 			}
-			member, state, err := readConventionalProcessIdentity(pid)
+			member, state, err := readConventionalProcessIdentityAt(procFD, pid, name, pathBuf[:], statBuf[:])
 			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
 				continue
 			}
@@ -248,12 +472,6 @@ func conventionalLiveGroupMembers(identity conventionalProcessIdentity) (int, er
 					count++
 				}
 			}
-		}
-		if readErr == io.EOF {
-			return count, nil
-		}
-		if readErr != nil {
-			return 0, readErr
 		}
 	}
 }
@@ -325,8 +543,28 @@ func fenceConventionalProcess(identity conventionalProcessIdentity, pin int) err
 				return nil
 			}
 		}
-		if time.Now().After(deadline) {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
 			return fmt.Errorf("%w: actual process group remains live", ErrProcessRetirementUnknown)
+		}
+		if !waitable {
+			wait := remaining
+			if wait > conventionalPidfdPollSlice {
+				wait = conventionalPidfdPollSlice
+			}
+			timeoutMS := int(wait / time.Millisecond)
+			if timeoutMS <= 0 {
+				timeoutMS = 1
+			}
+			fds := [1]unix.PollFd{{Fd: int32(pin), Events: unix.POLLIN}}
+			_, pollErr := unix.Poll(fds[:], timeoutMS)
+			if pollErr != nil && pollErr != unix.EINTR {
+				return errors.Join(ErrProcessRetirementUnknown, pollErr)
+			}
+			if fds[0].Revents&unix.POLLNVAL != 0 {
+				return ErrProcessRetirementUnknown
+			}
+			continue
 		}
 		time.Sleep(time.Millisecond)
 	}

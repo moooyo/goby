@@ -39,65 +39,51 @@ const maxCachedMediaSourceRootHints = 4096
 // extra pre-open database query. Every consumer still runs authoritative fresh
 // authorization after admission and invalidates + retries on any mismatch.
 type mediaSourceRootHintCache struct {
-	mu      sync.RWMutex
-	entries map[string]mediaSourceRootHint
+	cache boundedCache[string, mediaSourceRootHint]
 }
 
 func (c *mediaSourceRootHintCache) get(itemID string) (mediaSourceRootHint, bool) {
 	if c == nil || itemID == "" {
 		return mediaSourceRootHint{}, false
 	}
-	c.mu.RLock()
-	hint, ok := c.entries[itemID]
-	c.mu.RUnlock()
-	return hint, ok
+	return c.cache.get(itemID)
 }
 
 func (c *mediaSourceRootHintCache) put(itemID string, hint mediaSourceRootHint) {
 	if c == nil || itemID == "" {
 		return
 	}
-	c.mu.Lock()
-	if c.entries == nil {
-		c.entries = make(map[string]mediaSourceRootHint, 64)
-	} else if len(c.entries) >= maxCachedMediaSourceRootHints {
-		if _, exists := c.entries[itemID]; !exists {
-			clear(c.entries)
-		}
-	}
-	c.entries[itemID] = hint
-	c.mu.Unlock()
+	c.cache.put(maxCachedMediaSourceRootHints, itemID, hint)
 }
 
 func (c *mediaSourceRootHintCache) delete(itemID string) {
 	if c == nil || itemID == "" {
 		return
 	}
-	c.mu.Lock()
-	delete(c.entries, itemID)
-	c.mu.Unlock()
+	c.cache.delete(itemID)
 }
 
 func (c *mediaSourceRootHintCache) deleteRoot(rootID string) {
 	if c == nil || rootID == "" {
 		return
 	}
-	c.mu.Lock()
-	for itemID, hint := range c.entries {
-		if hint.root.id == rootID {
-			delete(c.entries, itemID)
-		}
-	}
-	c.mu.Unlock()
+	c.cache.deleteFunc(func(_ string, hint mediaSourceRootHint) bool {
+		return hint.root.id == rootID
+	})
 }
 
 func (c *mediaSourceRootHintCache) clear() {
 	if c == nil {
 		return
 	}
-	c.mu.Lock()
-	clear(c.entries)
-	c.mu.Unlock()
+	c.cache.clear()
+}
+
+func (c *mediaSourceRootHintCache) len() int {
+	if c == nil {
+		return 0
+	}
+	return c.cache.len()
 }
 
 func (s *Store) readMediaSourceRootHintCached(ctx context.Context, itemID string) (mediaSourceRootHint, bool, error) {
