@@ -85,6 +85,9 @@ func decodePlayerState(encoded []byte) (PlayerState, error) {
 	if len(encoded) == 0 || len(encoded) > maxPlayerStateBytes || encoded[0] != '{' {
 		return invalid()
 	}
+	if len(encoded) == 2 && encoded[1] == '}' {
+		return PlayerState{}, nil
+	}
 	var values map[string]json.RawMessage
 	if err := json.Unmarshal(encoded, &values); err != nil {
 		return invalid()

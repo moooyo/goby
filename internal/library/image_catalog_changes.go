@@ -53,7 +53,7 @@ var imageCatalogSnapshotProjection = `COALESCE((SELECT jsonb_agg(jsonb_build_obj
 	'ImageType', im.image_type, 'ImageIndex', im.image_index,
 	'RootPath', r.path, 'RelativePath', im.relative_path, 'Tag', im.source_hash,
 	'Size', im.file_size, 'Width', im.width, 'Height', im.height)` + storedImageOrder + `)
-	FROM item_images im WHERE im.item_id = i.id AND im.root_id = r.id AND ` + directItemSQL("i") + `), '[]'::jsonb)::text`
+	FROM item_images im WHERE im.item_id = i.id AND im.root_id || '' = r.id AND ` + directItemSQL("i") + `), '[]'::jsonb)::text`
 
 // Both the read-only observation and the owned writer compare the complete
 // replaceable rowset, including obsolete roots and private source metadata.

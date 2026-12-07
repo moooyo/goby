@@ -140,8 +140,10 @@ var (
 )
 
 func (phase localIngestPhase) pageSQL() string {
-	return metadataIngestTargetBase + ` AND ` + phase.predicate() + ` AND q.item_id>$2 AND EXISTS(
-		SELECT 1 FROM task_runs run WHERE run.id=$4 AND j.finished_at<=run.created_at
+	return `WITH run_ctx AS MATERIALIZED (
+		SELECT id, task_id, source, created_at FROM task_runs WHERE id=$4
+	) ` + metadataIngestTargetBase + ` AND ` + phase.predicate() + ` AND q.item_id>$2 AND EXISTS(
+		SELECT 1 FROM run_ctx run WHERE j.finished_at<=run.created_at
 		AND ` + phase.duePredicate() + `
 		AND ` + scanIngestAutomaticGenerationSQL + `) ORDER BY q.item_id LIMIT $3`
 }

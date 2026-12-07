@@ -92,16 +92,26 @@ func (p Prober) ProbeFile(ctx context.Context, file *os.File) (Info, error) {
 	if executable == "" {
 		executable = "ffprobe"
 	}
-	output, err := runLimitedFiles(probeContext, timeout, maxProbeOutput, executable, []*os.File{file},
-		"-v", "error", "-show_format", "-show_streams", "-show_chapters",
-		"-of", "json", "-protocol_whitelist", "file,pipe", "-format_whitelist", probeFormats,
-		"-i", "/proc/self/fd/3")
-	if err != nil {
-		return Info{}, fmt.Errorf("probe media: %w", err)
+	var info Info
+	nativeHit := false
+	if p.NativeContainerProbe {
+		if fastInfo, ok := tryNativeContainerProbe(file, stat.Size()); ok {
+			info = fastInfo
+			nativeHit = true
+		}
 	}
-	info, err := parseProbe(output)
-	if err != nil {
-		return Info{}, err
+	if !nativeHit {
+		output, err := runLimitedFiles(probeContext, timeout, maxProbeOutput, executable, []*os.File{file},
+			"-v", "error", "-show_format", "-show_streams", "-show_chapters",
+			"-of", "json", "-protocol_whitelist", "file,pipe", "-format_whitelist", probeFormats,
+			"-i", "/proc/self/fd/3")
+		if err != nil {
+			return Info{}, fmt.Errorf("probe media: %w", err)
+		}
+		info, err = parseProbe(output)
+		if err != nil {
+			return Info{}, err
+		}
 	}
 	if !p.SkipDolbyVisionRPU {
 		info, err = runDolbyVisionRPUProbe(ctx, p.FFmpegPath, file, stat.Size(), info)

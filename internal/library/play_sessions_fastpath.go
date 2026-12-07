@@ -298,7 +298,7 @@ func buildTokenTimeUpdateEpochHitSQL(hasPatch bool) string {
 			ud.played, ud.last_played_at, ud.rating, ud.likes, ud.hide_from_resume
 		FROM user_item_data ud
 		WHERE ud.user_id = $7::text
-			AND ud.item_id = p.item_id
+			AND ud.item_id = $2
 			AND ud.playback_position_ticks >= 0
 		LIMIT 1
 	) ud ON true
@@ -344,9 +344,14 @@ func buildTokenTimeUpdateEpochHitSQL(hasPatch bool) string {
 ), lock_ud AS MATERIALIZED (
 	SELECT ud.item_id
 	FROM eligible e
-	JOIN user_item_data ud ON ud.user_id = e.auth_user_id AND ud.item_id = e.item_id
-	WHERE e.should_flush
-	FOR UPDATE OF ud
+	JOIN LATERAL (
+		SELECT ud.item_id
+		FROM user_item_data ud
+		WHERE e.should_flush
+			AND ud.user_id = $7::text
+			AND ud.item_id = $2
+		FOR UPDATE
+	) ud ON true
 ), upd_play AS MATERIALIZED (
 	UPDATE play_sessions p
 	SET position_ticks = e.next_pos,
@@ -357,11 +362,11 @@ func buildTokenTimeUpdateEpochHitSQL(hasPatch bool) string {
 		` + patchAssign + `updated_at = clock_timestamp()
 	FROM eligible e
 	LEFT JOIN lock_ud lu ON true
-	WHERE p.id = e.play_id
+	WHERE p.id = $1
 		AND (NOT e.should_flush OR lu.item_id IS NOT NULL)
-		AND p.user_id = e.auth_user_id
-		AND p.auth_session_id = e.auth_session_id
-		AND p.device_id = e.auth_device_id
+		AND p.user_id = $7::text
+		AND p.auth_session_id = $8::text
+		AND p.device_id = $9::text
 		AND p.application_client_id IS NULL
 		AND p.state = 'Playing'
 		AND p.counted
@@ -381,8 +386,8 @@ func buildTokenTimeUpdateEpochHitSQL(hasPatch bool) string {
 		updated_at = clock_timestamp()
 	FROM upd_play up
 	WHERE up.should_flush
-		AND ud.user_id = up.user_id
-		AND ud.item_id = up.item_id
+		AND ud.user_id = $7::text
+		AND ud.item_id = $2
 	RETURNING ud.item_id, ud.playback_position_ticks, ud.play_count, ud.is_favorite,
 		ud.played, ud.last_played_at, ud.rating, ud.likes, ud.hide_from_resume
 ), rec_notif AS MATERIALIZED (
