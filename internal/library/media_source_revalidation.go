@@ -26,27 +26,34 @@ func usePoolCachedStatement(pool *pgxpool.Pool) bool {
 	return cc.DefaultQueryExecMode == pgx.QueryExecModeCacheDescribe && cc.StatementCacheCapacity > 0
 }
 
-var readMediaRevalidationSingleQuerySQL = `SELECT
+var readMediaRevalidationSingleQuerySQL = `WITH cat_flags AS MATERIALIZED (
+	SELECT
+		NOT (EXISTS(SELECT 1 FROM item_theme_resources LIMIT 1) OR EXISTS(SELECT 1 FROM theme_reserved_paths LIMIT 1)) AS no_themes,
+		NOT (EXISTS(SELECT 1 FROM item_extra_resources LIMIT 1) OR EXISTS(SELECT 1 FROM extra_reserved_paths LIMIT 1)) AS no_extras,
+		EXISTS(SELECT 1 FROM media_operations WHERE publication_phase IN ('prepared','catalog_committed') LIMIT 1) AS has_publishing
+)
+SELECT
 	u.is_administrator, u.is_disabled, u.policy,
 	m.id, m.library_id, m.type, m.path, m.media,
 	m.relative_path, m.file_identity, m.file_size, m.modified_at,
 	m.root_id, m.root_library_id, m.root_path, m.root_allowed_path, m.root_relative_path, m.binding_revision,
 	m.pub_revision, m.publishing, m.has_extra_or_theme
 	FROM users u
+	CROSS JOIN cat_flags cf
 	LEFT JOIN LATERAL (
 		SELECT i.id, i.library_id, i.type, i.path, i.media,
 			i.relative_path, i.file_identity, i.file_size, i.modified_at,
 			r.id AS root_id, r.library_id AS root_library_id, r.path AS root_path,
 			r.allowed_path AS root_allowed_path, r.relative_path AS root_relative_path, r.binding_revision,
 			` + MediaOperationSourceRevisionSQL + ` AS pub_revision,
-			EXISTS (SELECT 1 FROM media_operations publication WHERE publication.source_item_id=i.id
-				AND publication.publication_phase IN ('prepared','catalog_committed')) AS publishing,
-			(EXISTS (SELECT 1 FROM item_extra_resources pe WHERE pe.resource_item_id=i.id AND pe.active)
-				OR EXISTS (SELECT 1 FROM item_theme_resources pt WHERE pt.resource_item_id=i.id AND pt.active)) AS has_extra_or_theme
+			(cf.has_publishing AND EXISTS (SELECT 1 FROM media_operations publication WHERE publication.source_item_id=i.id
+				AND publication.publication_phase IN ('prepared','catalog_committed'))) AS publishing,
+			((NOT cf.no_extras AND EXISTS (SELECT 1 FROM item_extra_resources pe WHERE pe.resource_item_id=i.id AND pe.active))
+				OR (NOT cf.no_themes AND EXISTS (SELECT 1 FROM item_theme_resources pt WHERE pt.resource_item_id=i.id AND pt.active))) AS has_extra_or_theme
 		FROM items i JOIN library_roots r ON r.id = i.root_id AND r.library_id = i.library_id
 		WHERE i.id = $2 AND NOT i.is_folder AND i.media IS NOT NULL
 		AND i.type IN ('Movie', 'Episode', 'Video', 'Audio')
-		AND ` + directItemSQL("i") + `
+		AND ` + directItemWithFlagsSQL("i", "cf") + `
 	) m ON true
 	WHERE u.id = $1`
 

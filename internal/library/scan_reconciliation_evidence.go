@@ -30,10 +30,11 @@ const (
 )
 
 type scanReconciliationEvidenceLimits struct {
-	directories int
-	entries     int
-	seenIDs     int
-	bytes       int64
+	directories     int
+	entries         int
+	seenIDs         int
+	bytes           int64
+	fallbackHandles int
 }
 
 type scanReconciliationEntryEvidence struct {
@@ -43,12 +44,14 @@ type scanReconciliationEntryEvidence struct {
 }
 
 type scanReconciliationDirectoryEvidence struct {
-	relative string
-	held     *os.Root
-	info     os.FileInfo
-	entries  map[string]scanReconciliationEntryEvidence
-	complete bool
-	readPass uint64
+	relative    string
+	held        *os.Root
+	identity    spool.Identity
+	hasIdentity bool
+	info        os.FileInfo
+	entries     map[string]scanReconciliationEntryEvidence
+	complete    bool
+	readPass    uint64
 }
 
 type scanReconciliationRootEvidence struct {
@@ -69,6 +72,7 @@ type scanReconciliationEvidence struct {
 	entries               int
 	seenIDs               int
 	bytes                 int64
+	fallbackHandles       int
 	incompleteDirectories int
 	completeRoots         int
 	roots                 map[string]*scanReconciliationRootEvidence
@@ -79,10 +83,11 @@ type scanReconciliationEvidence struct {
 
 func newScanReconciliationEvidence() *scanReconciliationEvidence {
 	return newScanReconciliationEvidenceWithLimits(scanReconciliationEvidenceLimits{
-		directories: 4096,
-		entries:     262144,
-		seenIDs:     131072,
-		bytes:       64 << 20,
+		directories:     32768,
+		entries:         262144,
+		seenIDs:         131072,
+		bytes:           64 << 20,
+		fallbackHandles: 4096,
 	})
 }
 
@@ -90,8 +95,11 @@ func newScanReconciliationEvidence() *scanReconciliationEvidence {
 // strings, plus fixed bounded directory-read and component-traversal scratch.
 // Every retained root anchor also consumes the shared directory-handle budget.
 func newScanReconciliationEvidenceWithLimits(limits scanReconciliationEvidenceLimits) *scanReconciliationEvidence {
+	if limits.fallbackHandles == 0 {
+		limits.fallbackHandles = 4096
+	}
 	evidence := &scanReconciliationEvidence{limits: limits}
-	if limits.directories < 0 || limits.entries < 0 || limits.seenIDs < 0 || limits.bytes < scanReconciliationScratchBytes {
+	if limits.directories < 0 || limits.entries < 0 || limits.seenIDs < 0 || limits.fallbackHandles < 0 || limits.bytes < scanReconciliationScratchBytes {
 		evidence.err = errScanReconciliationEvidenceBudget
 		evidence.closed = true
 		return evidence
@@ -221,7 +229,67 @@ func (evidence *scanReconciliationEvidence) recordDirectoryObserved(ctx context.
 	if err := evidence.verifyDirectory(ctx, root, witness); err != nil {
 		return evidence.Disable(err)
 	}
+	// Release the per-directory file descriptor for non-root subdirectories when
+	// the filesystem exports a kernel directory generation identity (Linux
+	// name_to_handle_at). Keeping only root "." and unsupported-FS fallback
+	// handles open bounds FDs while supporting tens of thousands of directories.
+	if witness.relative != "." {
+		if id, ok, err := readWitnessDirectoryIdentity(witness.held); err != nil {
+			return evidence.Disable(errScanReconciliationEvidenceUnavailable)
+		} else if ok {
+			witness.identity = id
+			witness.hasIdentity = true
+			if closeErr := witness.held.Close(); closeErr != nil {
+				witness.held = nil
+				return evidence.Disable(errScanReconciliationEvidenceUnavailable)
+			}
+			witness.held = nil
+		} else {
+			if evidence.fallbackHandles >= evidence.limits.fallbackHandles {
+				return evidence.Disable(errScanReconciliationEvidenceBudget)
+			}
+			evidence.fallbackHandles++
+		}
+	}
 	return nil
+}
+
+func readWitnessDirectoryIdentity(root *os.Root) (spool.Identity, bool, error) {
+	if root == nil {
+		return spool.Identity{}, false, errScanReconciliationEvidenceUnavailable
+	}
+	dir, err := openScanFile(root, ".")
+	if err != nil {
+		return spool.Identity{}, false, err
+	}
+	id, ok, idErr := spool.DirectoryIdentity(dir)
+	closeErr := dir.Close()
+	if idErr != nil {
+		return spool.Identity{}, false, idErr
+	}
+	if closeErr != nil {
+		return spool.Identity{}, false, closeErr
+	}
+	return id, ok, nil
+}
+
+func (evidence *scanReconciliationEvidence) openWitnessRoot(ctx context.Context, root *scanReconciliationRootEvidence, witness *scanReconciliationDirectoryEvidence) (*os.Root, bool, error) {
+	if witness.held != nil {
+		return witness.held, false, nil
+	}
+	if !witness.hasIdentity {
+		return nil, false, errScanReconciliationEvidenceUnavailable
+	}
+	opened, err := evidence.openDirectory(ctx, root, witness.relative)
+	if err != nil {
+		return nil, false, err
+	}
+	id, ok, idErr := readWitnessDirectoryIdentity(opened)
+	if idErr != nil || !ok || id != witness.identity {
+		_ = opened.Close()
+		return nil, false, errScanReconciliationEvidenceUnavailable
+	}
+	return opened, true, nil
 }
 
 // CompleteDirectory is called only after the directory's entire walk succeeds.
@@ -385,23 +453,42 @@ func (evidence *scanReconciliationEvidence) PathAbsent(ctx context.Context, root
 		if witness == nil || !witness.complete {
 			return false, evidence.unavailable("absence parent was not completely observed")
 		}
+		target, closeTarget, err := evidence.openWitnessRoot(ctx, root, witness)
+		if err != nil {
+			return false, evidence.Disable(err)
+		}
+		if !closeTarget {
+			named, openErr := evidence.openDirectory(ctx, root, parent)
+			if openErr != nil {
+				return false, evidence.Disable(openErr)
+			}
+			_ = named.Close()
+		}
+		before, err := target.Stat(".")
+		if err != nil || !scanReconciliationSameInfo(witness.info, before) {
+			if closeTarget {
+				_ = target.Close()
+			}
+			return false, evidence.unavailable("absence parent changed before lookup")
+		}
+		entry, entryErr := target.Lstat(component)
+		after, afterErr := target.Stat(".")
+		if closeTarget {
+			_ = target.Close()
+		}
+		if afterErr != nil || !scanReconciliationSameInfo(witness.info, after) {
+			return false, evidence.unavailable("absence parent changed during lookup")
+		}
 		named, err := evidence.openDirectory(ctx, root, parent)
 		if err != nil {
 			return false, evidence.Disable(err)
 		}
-		_ = named.Close()
-		before, err := witness.held.Stat(".")
-		if err != nil || !scanReconciliationSameInfo(witness.info, before) {
-			return false, evidence.unavailable("absence parent changed before lookup")
-		}
-		entry, entryErr := witness.held.Lstat(component)
-		after, afterErr := witness.held.Stat(".")
-		if afterErr != nil || !scanReconciliationSameInfo(witness.info, after) {
-			return false, evidence.unavailable("absence parent changed during lookup")
-		}
-		named, err = evidence.openDirectory(ctx, root, parent)
-		if err != nil {
-			return false, evidence.Disable(err)
+		if witness.hasIdentity {
+			id, ok, idErr := readWitnessDirectoryIdentity(named)
+			if idErr != nil || !ok || id != witness.identity {
+				_ = named.Close()
+				return false, evidence.unavailable("absence parent identity changed during lookup")
+			}
 		}
 		_ = named.Close()
 		if err := ctx.Err(); err != nil {
@@ -478,7 +565,9 @@ func (evidence *scanReconciliationEvidence) release() error {
 	var result error
 	for _, root := range evidence.roots {
 		for _, witness := range root.directories {
-			result = errors.Join(result, witness.held.Close())
+			if witness.held != nil {
+				result = errors.Join(result, witness.held.Close())
+			}
 		}
 		result = errors.Join(result, root.anchor.Close())
 	}
@@ -600,12 +689,20 @@ func (evidence *scanReconciliationEvidence) verifyDirectory(ctx context.Context,
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	named, err := evidence.openDirectory(ctx, root, witness.relative)
+	target, closeTarget, err := evidence.openWitnessRoot(ctx, root, witness)
 	if err != nil {
 		return err
 	}
-	_ = named.Close()
-	directory, err := openScanFile(witness.held, ".")
+	if closeTarget {
+		defer target.Close()
+	} else {
+		named, openErr := evidence.openDirectory(ctx, root, witness.relative)
+		if openErr != nil {
+			return openErr
+		}
+		_ = named.Close()
+	}
+	directory, err := openScanFile(target, ".")
 	if err != nil {
 		return errScanReconciliationEvidenceUnavailable
 	}
@@ -632,7 +729,7 @@ func (evidence *scanReconciliationEvidence) verifyDirectory(ctx context.Context,
 			if !exists || previous.lastRead == witness.readPass || entry.Type().Type() != previous.mode {
 				return errScanReconciliationEvidenceUnavailable
 			}
-			info, err := witness.held.Lstat(entry.Name())
+			info, err := target.Lstat(entry.Name())
 			if err != nil || !scanReconciliationSameInfo(previous.info, info) {
 				return errScanReconciliationEvidenceUnavailable
 			}
@@ -657,20 +754,27 @@ func (evidence *scanReconciliationEvidence) verifyDirectory(ctx context.Context,
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		info, err := witness.held.Lstat(name)
+		info, err := target.Lstat(name)
 		if err != nil || !scanReconciliationSameInfo(previous.info, info) {
 			return errScanReconciliationEvidenceUnavailable
 		}
 	}
 	after, err := directory.Stat()
-	heldAfter, heldErr := witness.held.Stat(".")
+	heldAfter, heldErr := target.Stat(".")
 	if count != len(witness.entries) || err != nil || heldErr != nil ||
 		!scanReconciliationSameInfo(witness.info, after) || !scanReconciliationSameInfo(witness.info, heldAfter) {
 		return errScanReconciliationEvidenceUnavailable
 	}
-	named, err = evidence.openDirectory(ctx, root, witness.relative)
+	named, err := evidence.openDirectory(ctx, root, witness.relative)
 	if err != nil {
 		return err
+	}
+	if witness.hasIdentity {
+		id, ok, idErr := readWitnessDirectoryIdentity(named)
+		if idErr != nil || !ok || id != witness.identity {
+			_ = named.Close()
+			return errScanReconciliationEvidenceUnavailable
+		}
 	}
 	_ = named.Close()
 	return ctx.Err()

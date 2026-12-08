@@ -277,6 +277,28 @@ func (access libraryAccess) directSQLWithParameters(alias string, parameters *po
 	return access.directSQLForResources(alias, true, true, parameters)
 }
 
+func (access libraryAccess) directSQLWithFlagsAndParameters(alias, flagsAlias string, parameters *policySQLParameters) string {
+	hasExtra := !access.noExtras
+	hasTheme := !access.noThemes
+	visibility := access.directItemVisibilitySQL(alias)
+	if hasExtra || hasTheme {
+		visibility = directItemWithFlagsSQL(alias, flagsAlias)
+	}
+	parts := make([]string, 0, 4)
+	parts = append(parts, visibility, access.itemPolicySQLWithParameters(alias, parameters))
+	if hasExtra {
+		parts = append(parts, `(`+flagsAlias+`.no_extras OR NOT EXISTS (
+		SELECT 1 FROM item_extra_resources policy_extra JOIN items policy_owner ON policy_owner.id=policy_extra.owner_item_id
+		WHERE policy_extra.resource_item_id=`+alias+`.id AND policy_extra.active AND NOT `+access.itemPolicySQLWithParameters("policy_owner", parameters)+`))`)
+	}
+	if hasTheme {
+		parts = append(parts, `(`+flagsAlias+`.no_themes OR NOT EXISTS (
+		SELECT 1 FROM item_theme_resources policy_theme JOIN items policy_owner ON policy_owner.id=policy_theme.owner_item_id
+		WHERE policy_theme.resource_item_id=`+alias+`.id AND policy_theme.active AND NOT `+access.itemPolicySQLWithParameters("policy_owner", parameters)+`))`)
+	}
+	return "(" + strings.Join(parts, " AND ") + ")"
+}
+
 // directSQLForResources retains full owner-policy checks whenever any target
 // row can be an active extra or theme resource in the current snapshot, and
 // omits provably empty owner subqueries otherwise.

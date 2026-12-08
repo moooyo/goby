@@ -17,7 +17,7 @@ import (
 // Retain the old literal query only as a test oracle and historical cache
 // calibration. Production source reads use indexedPlaybackMediaQuery.
 func indexedPlaybackMediaSQL(access libraryAccess) string {
-	return indexedPlaybackMediaSQLWithPolicy(access.directSQL("i"))
+	return indexedPlaybackMediaSQLWithPolicy(access.directSQLWithFlagsAndParameters("i", "cf", nil))
 }
 
 func playbackPolicyParameterAccess(t *testing.T, libraryID string, index int) libraryAccess {

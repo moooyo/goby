@@ -90,7 +90,7 @@ func streamIndexMatchesSQL(column, key, param string) string {
 	END) = %s::integer)`, param, column, key, column, key, column, key, column, key, column, key, param)
 }
 
-var coalescedTimeUpdateFastPathSQL = `WITH candidate AS (
+var coalescedTimeUpdateFastPathSQL = `WITH ` + catalogAuxFlagsCTESQL + `, candidate AS (
 	SELECT
 		p.id AS play_id,
 		i.id AS item_id,
@@ -113,6 +113,7 @@ var coalescedTimeUpdateFastPathSQL = `WITH candidate AS (
 		ud.likes AS ud_likes,
 		ud.hide_from_resume AS ud_hide_from_resume
 	FROM play_sessions p
+	CROSS JOIN cat_flags cf
 	JOIN users u ON u.id = $1
 	JOIN sessions auth ON auth.id = $2
 	JOIN items i ON i.id = p.item_id
@@ -143,7 +144,7 @@ var coalescedTimeUpdateFastPathSQL = `WITH candidate AS (
 		AND jsonb_typeof(i.media) = 'object'
 		AND i.type IN ('Movie', 'Series', 'Season', 'Episode', 'Video', 'Audio', 'MusicVideo', 'MusicAlbum', 'MusicArtist', 'Playlist', 'BoxSet')
 		AND i.library_id <> ` + policySQLString(collectionLibraryID) + `
-		AND ` + ordinaryItemSQL("i") + `
+		AND ` + ordinaryItemWithFlagsSQL("i", "cf") + `
 		AND ud.playback_position_ticks >= 0
 		AND ` + streamIndexMatchesSQL("p.player_state", "AudioStreamIndex", "$9") + `
 		AND ` + streamIndexMatchesSQL("p.player_state", "SubtitleStreamIndex", "$10") + `
@@ -502,7 +503,7 @@ func buildTokenTimeUpdateFastPathSQL(localPeer, hasPatch bool) string {
 		AND ($8::integer IS NULL OR p.player_state @> jsonb_build_object('AudioStreamIndex', $8::integer))
 		AND ($9::integer IS NULL OR p.player_state @> jsonb_build_object('SubtitleStreamIndex', $9::integer))`
 	}
-	return `WITH pre_ep AS MATERIALIZED (
+	return `WITH ` + catalogAuxFlagsCTESQL + `, pre_ep AS MATERIALIZED (
 	SELECT
 		` + runtimeAuthEpochExprSQL + ` AS pre_auth,
 		` + runtimeCatalogEpochExprSQL + ` AS pre_cat,
@@ -569,6 +570,7 @@ func buildTokenTimeUpdateFastPathSQL(localPeer, hasPatch bool) string {
 		ud.likes AS ud_likes,
 		ud.hide_from_resume AS ud_hide_from_resume` + udRemSelect + `
 	FROM auth_play auth
+	CROSS JOIN cat_flags cf
 	JOIN LATERAL (
 		SELECT u.id, u.is_administrator, u.is_disabled, u.policy
 		FROM users u
@@ -584,7 +586,7 @@ func buildTokenTimeUpdateFastPathSQL(localPeer, hasPatch bool) string {
 			AND jsonb_typeof(i.media) = 'object'
 			AND i.type IN ('Movie', 'Series', 'Season', 'Episode', 'Video', 'Audio', 'MusicVideo', 'MusicAlbum', 'MusicArtist', 'Playlist', 'BoxSet')
 			AND i.library_id <> ` + policySQLString(collectionLibraryID) + `
-			AND ` + ordinaryItemSQL("i") + `
+			AND ` + ordinaryItemWithFlagsSQL("i", "cf") + `
 		LIMIT 1
 	) i ON true
 	JOIN LATERAL (
@@ -775,7 +777,7 @@ func defaultUnrestrictedPlaybackPolicySQL(localPeerParam string) string {
 // FIRST so fresh PlaybackInfo misses exit immediately without scanning all
 // closed play_sessions for the user, while repeat PlaybackInfo hits refresh
 // in one atomic auto-commit cached SQL statement.
-var refreshPreparedPlaybackFastPathSQL = `WITH existing AS MATERIALIZED (
+var refreshPreparedPlaybackFastPathSQL = `WITH ` + catalogAuxFlagsCTESQL + `, existing AS MATERIALIZED (
 	SELECT
 		p.id, p.user_id, p.auth_session_id, p.device_id, p.item_id, p.media_source_id, p.state,
 		p.position_ticks, p.duration_ticks, p.created_at, p.updated_at, p.expires_at,
@@ -801,11 +803,12 @@ var refreshPreparedPlaybackFastPathSQL = `WITH existing AS MATERIALIZED (
 			OR px.auth_session_id <> $2
 			OR px.device_id <> $3
 			OR px.application_client_id IS NOT NULL
-			OR NOT EXISTS(SELECT 1 FROM items ix WHERE ix.id = px.item_id AND ` + directItemSQL("ix") + `)
+			OR NOT EXISTS(SELECT 1 FROM items ix WHERE ix.id = px.item_id AND ` + directItemWithFlagsSQL("ix", "cf") + `)
 		)), false) AS has_dirty_live,
 		COALESCE(bool_or(px.state IN ('Stopped','Expired') AND px.expires_at < clock_timestamp() - interval '7 days'), false) AS has_expired_old,
 		count(*) FILTER (WHERE px.state IN ('Stopped','Expired')) AS closed_count
 	FROM play_sessions px
+	CROSS JOIN cat_flags cf
 	WHERE px.user_id = $1
 		AND EXISTS (SELECT 1 FROM existing)
 ), candidate AS MATERIALIZED (
@@ -818,6 +821,7 @@ var refreshPreparedPlaybackFastPathSQL = `WITH existing AS MATERIALIZED (
 		(p.expires_at < clock_timestamp() + interval '25 minutes'
 			OR (p.state = 'Prepared' AND (p.duration_ticks IS DISTINCT FROM dur.duration OR p.position_ticks > dur.duration))) AS needs_update
 	FROM existing p
+	CROSS JOIN cat_flags cf
 	JOIN user_play_stats stats ON NOT stats.has_dirty_live AND NOT stats.has_expired_old AND stats.closed_count <= 256
 	JOIN users u ON u.id = $1
 	JOIN sessions auth ON auth.id = $2
@@ -845,9 +849,9 @@ var refreshPreparedPlaybackFastPathSQL = `WITH existing AS MATERIALIZED (
 		AND jsonb_typeof(i.media) = 'object'
 		AND i.type IN ('Movie', 'Episode', 'Video', 'Audio')
 		AND i.library_id <> ` + policySQLString(collectionLibraryID) + `
-		AND ` + directItemSQL("i") + `
-		AND NOT EXISTS (SELECT 1 FROM item_extra_resources pe WHERE pe.resource_item_id = i.id AND pe.active)
-		AND NOT EXISTS (SELECT 1 FROM item_theme_resources pt WHERE pt.resource_item_id = i.id AND pt.active)
+		AND ` + directItemWithFlagsSQL("i", "cf") + `
+		AND (cf.no_extras OR NOT EXISTS (SELECT 1 FROM item_extra_resources pe WHERE pe.resource_item_id = i.id AND pe.active))
+		AND (cf.no_themes OR NOT EXISTS (SELECT 1 FROM item_theme_resources pt WHERE pt.resource_item_id = i.id AND pt.active))
 		AND NOT EXISTS (SELECT 1 FROM client_playback_references r
 			WHERE r.user_id = $1 AND r.auth_session_id <> $2)
 ), upd AS (
@@ -901,7 +905,7 @@ func (s *Store) tryRefreshPreparedPlaybackFastPath(ctx context.Context, owner Pl
 	return session, true, nil
 }
 
-var preparePlaybackFastPathLockSQL = `WITH locked AS MATERIALIZED (
+var preparePlaybackFastPathLockSQL = `WITH ` + catalogAuxFlagsCTESQL + `, locked AS MATERIALIZED (
 	SELECT
 		u.id AS user_id,
 		CASE
@@ -913,6 +917,7 @@ var preparePlaybackFastPathLockSQL = `WITH locked AS MATERIALIZED (
 			ELSE -1::bigint
 		END AS duration
 	FROM users u
+	CROSS JOIN cat_flags cf
 	JOIN sessions auth ON auth.id = $2
 	JOIN items i ON i.id = $4
 	WHERE u.id = $1
@@ -929,9 +934,9 @@ var preparePlaybackFastPathLockSQL = `WITH locked AS MATERIALIZED (
 		AND jsonb_typeof(i.media) = 'object'
 		AND i.type IN ('Movie', 'Episode', 'Video', 'Audio')
 		AND i.library_id <> ` + policySQLString(collectionLibraryID) + `
-		AND ` + directItemSQL("i") + `
-		AND NOT EXISTS (SELECT 1 FROM item_extra_resources pe WHERE pe.resource_item_id = i.id AND pe.active)
-		AND NOT EXISTS (SELECT 1 FROM item_theme_resources pt WHERE pt.resource_item_id = i.id AND pt.active)
+		AND ` + directItemWithFlagsSQL("i", "cf") + `
+		AND (cf.no_extras OR NOT EXISTS (SELECT 1 FROM item_extra_resources pe WHERE pe.resource_item_id = i.id AND pe.active))
+		AND (cf.no_themes OR NOT EXISTS (SELECT 1 FROM item_theme_resources pt WHERE pt.resource_item_id = i.id AND pt.active))
 		AND NOT EXISTS (SELECT 1 FROM client_playback_references r WHERE r.user_id = $1 AND r.auth_session_id <> $2)
 	FOR SHARE OF u, auth, i
 )
@@ -941,9 +946,10 @@ CROSS JOIN LATERAL pg_advisory_xact_lock(hashtextextended(
 	current_schema() || chr(31) || 'goby.playback.capacity' || chr(31) || 'user:' || locked.user_id, 0))
 WHERE locked.duration >= 0`
 
-var preparePlaybackFastPathApplySQL = `WITH recheck AS MATERIALIZED (
+var preparePlaybackFastPathApplySQL = `WITH ` + catalogAuxFlagsCTESQL + `, recheck AS MATERIALIZED (
 	SELECT 1 AS ok
 	FROM users u
+	CROSS JOIN cat_flags cf
 	JOIN sessions auth ON auth.id = $2
 	JOIN items i ON i.id = $4
 	WHERE u.id = $1
@@ -960,9 +966,9 @@ var preparePlaybackFastPathApplySQL = `WITH recheck AS MATERIALIZED (
 		AND jsonb_typeof(i.media) = 'object'
 		AND i.type IN ('Movie', 'Episode', 'Video', 'Audio')
 		AND i.library_id <> ` + policySQLString(collectionLibraryID) + `
-		AND ` + directItemSQL("i") + `
-		AND NOT EXISTS (SELECT 1 FROM item_extra_resources pe WHERE pe.resource_item_id = i.id AND pe.active)
-		AND NOT EXISTS (SELECT 1 FROM item_theme_resources pt WHERE pt.resource_item_id = i.id AND pt.active)
+		AND ` + directItemWithFlagsSQL("i", "cf") + `
+		AND (cf.no_extras OR NOT EXISTS (SELECT 1 FROM item_extra_resources pe WHERE pe.resource_item_id = i.id AND pe.active))
+		AND (cf.no_themes OR NOT EXISTS (SELECT 1 FROM item_theme_resources pt WHERE pt.resource_item_id = i.id AND pt.active))
 		AND NOT EXISTS (SELECT 1 FROM client_playback_references r WHERE r.user_id = $1 AND r.auth_session_id <> $2)
 ), user_play_stats AS MATERIALIZED (
 	SELECT
@@ -971,13 +977,14 @@ var preparePlaybackFastPathApplySQL = `WITH recheck AS MATERIALIZED (
 			OR px.auth_session_id <> $2
 			OR px.device_id <> $3
 			OR px.application_client_id IS NOT NULL
-			OR NOT EXISTS(SELECT 1 FROM items ix WHERE ix.id = px.item_id AND ` + directItemSQL("ix") + `)
+			OR NOT EXISTS(SELECT 1 FROM items ix WHERE ix.id = px.item_id AND ` + directItemWithFlagsSQL("ix", "cf") + `)
 		)), false) AS has_dirty_live,
 		COALESCE(bool_or(px.state IN ('Stopped','Expired') AND px.expires_at < clock_timestamp() - interval '7 days'), false) AS has_expired_old,
 		count(*) FILTER (WHERE px.state IN ('Stopped','Expired')) AS closed_count,
 		count(*) FILTER (WHERE px.state IN ('Prepared','Playing','Paused') AND px.expires_at > clock_timestamp() AND px.auth_session_id = $2) AS auth_count,
 		count(*) FILTER (WHERE px.state IN ('Prepared','Playing','Paused') AND px.expires_at > clock_timestamp()) AS user_count
 	FROM recheck r
+	CROSS JOIN cat_flags cf
 	LEFT JOIN play_sessions px ON px.user_id = $1
 ), existing AS MATERIALIZED (
 	SELECT
@@ -1115,7 +1122,7 @@ func (s *Store) tryCreatePreparedPlaybackFastPath(ctx context.Context, owner Pla
 	return session, true, nil
 }
 
-var startedFastPathSQL = `WITH lock_auth AS MATERIALIZED (
+var startedFastPathSQL = `WITH ` + catalogAuxFlagsCTESQL + `, lock_auth AS MATERIALIZED (
 	SELECT
 		auth.kind AS auth_kind,
 		p.id AS play_id,
@@ -1129,6 +1136,7 @@ var startedFastPathSQL = `WITH lock_auth AS MATERIALIZED (
 			ELSE -1::bigint
 		END AS duration
 	FROM users u
+	CROSS JOIN cat_flags cf
 	JOIN sessions auth ON auth.id = $2
 	JOIN play_sessions p ON p.id = $4
 	JOIN items i ON i.id = p.item_id
@@ -1158,9 +1166,9 @@ var startedFastPathSQL = `WITH lock_auth AS MATERIALIZED (
 		AND jsonb_typeof(i.media) = 'object'
 		AND i.type IN ('Movie', 'Episode', 'Video', 'Audio')
 		AND i.library_id <> ` + policySQLString(collectionLibraryID) + `
-		AND ` + directItemSQL("i") + `
-		AND NOT EXISTS (SELECT 1 FROM item_extra_resources pe WHERE pe.resource_item_id = i.id AND pe.active)
-		AND NOT EXISTS (SELECT 1 FROM item_theme_resources pt WHERE pt.resource_item_id = i.id AND pt.active)
+		AND ` + directItemWithFlagsSQL("i", "cf") + `
+		AND (cf.no_extras OR NOT EXISTS (SELECT 1 FROM item_extra_resources pe WHERE pe.resource_item_id = i.id AND pe.active))
+		AND (cf.no_themes OR NOT EXISTS (SELECT 1 FROM item_theme_resources pt WHERE pt.resource_item_id = i.id AND pt.active))
 	FOR SHARE OF u, auth, i
 ), lock_ud AS MATERIALIZED (
 	SELECT ud.item_id
@@ -1274,7 +1282,7 @@ func (s *Store) tryStartedFastPath(ctx context.Context, owner PlaybackOwner, rep
 		nextState, hasPatch, playerStatePatch, fingerprint, notificationjournal.NewID())
 }
 
-var stoppedFastPathSQL = `WITH lock_auth AS MATERIALIZED (
+var stoppedFastPathSQL = `WITH ` + catalogAuxFlagsCTESQL + `, lock_auth AS MATERIALIZED (
 	SELECT
 		auth.kind AS auth_kind,
 		p.id AS play_id,
@@ -1289,6 +1297,7 @@ var stoppedFastPathSQL = `WITH lock_auth AS MATERIALIZED (
 			ELSE -1::bigint
 		END AS duration
 	FROM users u
+	CROSS JOIN cat_flags cf
 	JOIN sessions auth ON auth.id = $2
 	JOIN play_sessions p ON p.id = $4
 	JOIN items i ON i.id = p.item_id
@@ -1316,9 +1325,9 @@ var stoppedFastPathSQL = `WITH lock_auth AS MATERIALIZED (
 		AND jsonb_typeof(i.media) = 'object'
 		AND i.type IN ('Movie', 'Episode', 'Video', 'Audio')
 		AND i.library_id <> ` + policySQLString(collectionLibraryID) + `
-		AND ` + directItemSQL("i") + `
-		AND NOT EXISTS (SELECT 1 FROM item_extra_resources pe WHERE pe.resource_item_id = i.id AND pe.active)
-		AND NOT EXISTS (SELECT 1 FROM item_theme_resources pt WHERE pt.resource_item_id = i.id AND pt.active)
+		AND ` + directItemWithFlagsSQL("i", "cf") + `
+		AND (cf.no_extras OR NOT EXISTS (SELECT 1 FROM item_extra_resources pe WHERE pe.resource_item_id = i.id AND pe.active))
+		AND (cf.no_themes OR NOT EXISTS (SELECT 1 FROM item_theme_resources pt WHERE pt.resource_item_id = i.id AND pt.active))
 	FOR SHARE OF u, auth, i
 ), lock_ud AS MATERIALIZED (
 	SELECT ud.item_id
@@ -1523,7 +1532,7 @@ func scanPlaybackReportFastPathRow(row pgx.Row) (PlaySession, UserData, bool, er
 // before evaluating clock_timestamp() in the outer SELECT, preserving both
 // shared-lock semantics and post-lock deadline refresh without a 12-statement
 // transaction or fetching i.media JSONB.
-var getPlaybackSessionSingleQuerySQL = `WITH locked AS MATERIALIZED (
+var getPlaybackSessionSingleQuerySQL = `WITH ` + catalogAuxFlagsCTESQL + `, locked AS MATERIALIZED (
 	SELECT
 		p.id, p.user_id, p.auth_session_id, p.device_id, p.item_id, p.media_source_id, p.state,
 		p.position_ticks, p.duration_ticks, p.created_at, p.updated_at, p.expires_at,
@@ -1532,9 +1541,10 @@ var getPlaybackSessionSingleQuerySQL = `WITH locked AS MATERIALIZED (
 		u.is_administrator, u.is_disabled, u.policy,
 		auth.kind AS auth_kind, auth.revoked_at AS auth_revoked_at, auth.expires_at AS auth_expires_at, auth.local_auth AS auth_local_auth,
 		i.library_id AS item_library_id,
-		(EXISTS (SELECT 1 FROM item_extra_resources pe WHERE pe.resource_item_id = i.id AND pe.active)
-		 OR EXISTS (SELECT 1 FROM item_theme_resources pt WHERE pt.resource_item_id = i.id AND pt.active)) AS has_extra_or_theme
+		((NOT cf.no_extras AND EXISTS (SELECT 1 FROM item_extra_resources pe WHERE pe.resource_item_id = i.id AND pe.active))
+		 OR (NOT cf.no_themes AND EXISTS (SELECT 1 FROM item_theme_resources pt WHERE pt.resource_item_id = i.id AND pt.active))) AS has_extra_or_theme
 	FROM play_sessions p
+	CROSS JOIN cat_flags cf
 	JOIN users u ON u.id = p.user_id
 	JOIN sessions auth ON auth.id = p.auth_session_id
 	JOIN items i ON i.id = p.item_id
@@ -1548,7 +1558,7 @@ var getPlaybackSessionSingleQuerySQL = `WITH locked AS MATERIALIZED (
 		AND auth.kind IN ('emby', 'admin')
 		AND NOT i.is_folder
 		AND i.media IS NOT NULL
-		AND ` + directItemSQL("i") + `
+		AND ` + directItemWithFlagsSQL("i", "cf") + `
 	FOR SHARE OF u, auth, i, p
 )
 SELECT

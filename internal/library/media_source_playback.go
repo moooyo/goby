@@ -12,7 +12,18 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-var readPlaybackMediaSourceSingleQuerySQL = `SELECT
+var readPlaybackMediaSourceSingleQuerySQL = `WITH cat_flags AS MATERIALIZED (
+	SELECT
+		NOT (EXISTS(SELECT 1 FROM item_theme_resources LIMIT 1) OR EXISTS(SELECT 1 FROM theme_reserved_paths LIMIT 1)) AS no_themes,
+		NOT (EXISTS(SELECT 1 FROM item_extra_resources LIMIT 1) OR EXISTS(SELECT 1 FROM extra_reserved_paths LIMIT 1)) AS no_extras,
+		EXISTS(SELECT 1 FROM media_operations WHERE publication_phase IN ('prepared','catalog_committed') LIMIT 1) AS has_publishing,
+		(EXISTS(SELECT 1 FROM item_subtitles WHERE active LIMIT 1)
+			OR EXISTS(SELECT 1 FROM item_owned_subtitles WHERE active LIMIT 1)
+			OR EXISTS(SELECT 1 FROM item_bitmap_subtitles WHERE active LIMIT 1)) AS has_subtitles,
+		EXISTS(SELECT 1 FROM analysis_detections WHERE auto_published LIMIT 1) AS has_intro_detections,
+		EXISTS(SELECT 1 FROM analysis_credits_detections WHERE auto_published LIMIT 1) AS has_credits_detections
+)
+SELECT
 	u.is_administrator, u.is_disabled, u.policy,
 	CASE WHEN r.id IS NOT NULL THEN i.id END,
 	CASE WHEN r.id IS NOT NULL THEN i.library_id END,
@@ -26,18 +37,18 @@ var readPlaybackMediaSourceSingleQuerySQL = `SELECT
 	CASE WHEN r.id IS NOT NULL THEN i.modified_at END,
 	r.id, r.library_id, r.path, r.allowed_path, r.relative_path, r.binding_revision,
 	CASE WHEN r.id IS NOT NULL THEN ` + MediaOperationSourceRevisionSQL + ` END,
-	CASE WHEN r.id IS NOT NULL THEN EXISTS (SELECT 1 FROM media_operations publication WHERE publication.source_item_id=i.id
-		AND publication.publication_phase IN ('prepared','catalog_committed')) END,
-	CASE WHEN r.id IS NOT NULL THEN (EXISTS (SELECT 1 FROM item_extra_resources pe WHERE pe.resource_item_id=i.id AND pe.active)
-		OR EXISTS (SELECT 1 FROM item_theme_resources pt WHERE pt.resource_item_id=i.id AND pt.active)) END,
-	CASE WHEN r.id IS NOT NULL THEN (EXISTS(SELECT 1 FROM item_subtitles s WHERE s.item_id=i.id AND s.root_id=i.root_id AND s.active)
+	CASE WHEN r.id IS NOT NULL THEN (cf.has_publishing AND EXISTS (SELECT 1 FROM media_operations publication WHERE publication.source_item_id=i.id
+		AND publication.publication_phase IN ('prepared','catalog_committed'))) END,
+	CASE WHEN r.id IS NOT NULL THEN ((NOT cf.no_extras AND EXISTS (SELECT 1 FROM item_extra_resources pe WHERE pe.resource_item_id=i.id AND pe.active))
+		OR (NOT cf.no_themes AND EXISTS (SELECT 1 FROM item_theme_resources pt WHERE pt.resource_item_id=i.id AND pt.active))) END,
+	CASE WHEN r.id IS NOT NULL THEN (cf.has_subtitles AND (EXISTS(SELECT 1 FROM item_subtitles s WHERE s.item_id=i.id AND s.root_id=i.root_id AND s.active)
 		OR EXISTS(SELECT 1 FROM item_owned_subtitles s WHERE s.item_id=i.id AND s.root_id=i.root_id AND s.active)
-		OR EXISTS(SELECT 1 FROM item_bitmap_subtitles s WHERE s.item_id=i.id AND s.root_id=i.root_id AND s.active)) END,
+		OR EXISTS(SELECT 1 FROM item_bitmap_subtitles s WHERE s.item_id=i.id AND s.root_id=i.root_id AND s.active))) END,
 	CASE WHEN r.id IS NOT NULL THEN ` + itemIntroColumn + ` END,
 	CASE WHEN r.id IS NOT NULL THEN ` + itemCreditsColumn + ` END,
 	CASE WHEN r.id IS NOT NULL AND i.type IN ('Movie','Episode') THEN ` + introSourceRevisionSQL + ` ELSE '' END,
-	CASE WHEN r.id IS NOT NULL AND i.type='Episode' THEN EXISTS(SELECT 1 FROM analysis_detections ad WHERE ad.item_id=i.id AND ad.auto_published) ELSE false END,
-	CASE WHEN r.id IS NOT NULL AND i.type IN ('Movie','Episode') THEN EXISTS(SELECT 1 FROM analysis_credits_detections acd WHERE acd.item_id=i.id AND acd.auto_published) ELSE false END,
+	CASE WHEN r.id IS NOT NULL AND i.type='Episode' THEN (cf.has_intro_detections AND EXISTS(SELECT 1 FROM analysis_detections ad WHERE ad.item_id=i.id AND ad.auto_published)) ELSE false END,
+	CASE WHEN r.id IS NOT NULL AND i.type IN ('Movie','Episode') THEN (cf.has_credits_detections AND EXISTS(SELECT 1 FROM analysis_credits_detections acd WHERE acd.item_id=i.id AND acd.auto_published)) ELSE false END,
 	COALESCE(d.playback_position_ticks, 0),
 	COALESCE(d.remembered_media_source_id, ''),
 	COALESCE(d.remembered_media_stamp, ''),
@@ -46,9 +57,10 @@ var readPlaybackMediaSourceSingleQuerySQL = `SELECT
 	d.remembered_audio_stream_index,
 	d.remembered_subtitle_stream_index
 	FROM users u
+	CROSS JOIN cat_flags cf
 	LEFT JOIN items i ON i.id = $2 AND NOT i.is_folder AND i.media IS NOT NULL
 		AND i.type IN ('Movie', 'Episode', 'Video', 'Audio')
-		AND ` + directItemSQL("i") + `
+		AND ` + directItemWithFlagsSQL("i", "cf") + `
 	LEFT JOIN library_roots r ON r.id = i.root_id AND r.library_id = i.library_id
 	LEFT JOIN user_item_data d ON r.id IS NOT NULL AND d.user_id = u.id AND d.item_id = i.id
 	WHERE u.id = $1`

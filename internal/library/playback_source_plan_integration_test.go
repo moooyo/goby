@@ -29,7 +29,7 @@ func (trace *playbackSourcePlanTrace) TraceQueryStart(ctx context.Context, _ *pg
 	if data.SQL == "SELECT id FROM items WHERE id=$1 FOR SHARE" {
 		trace.lockReads++
 		trace.lockArgs = append([]any(nil), data.Args...)
-	} else if strings.HasPrefix(data.SQL, "SELECT i.id, i.library_id, i.type, i.path, i.media,") {
+	} else if strings.Contains(data.SQL, "SELECT i.id, i.library_id, i.type, i.path, i.media,") {
 		trace.sourceReads++
 		trace.statement, trace.sourceArgs = data.SQL, append([]any(nil), data.Args...)
 	}

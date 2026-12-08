@@ -364,19 +364,27 @@ func indexedPlaybackMediaQuery(access libraryAccess, itemID string) (string, []a
 		arguments: []any{itemID, access.all, folders},
 		positions: map[string]string{"folders": "$3::text[]"},
 	}
-	statement := indexedPlaybackMediaSQLWithPolicy(access.directSQLWithParameters("i", parameters))
+	statement := indexedPlaybackMediaSQLWithPolicy(access.directSQLWithFlagsAndParameters("i", "cf", parameters))
 	return statement, parameters.arguments
 }
 
 func indexedPlaybackMediaSQLWithPolicy(policy string) string {
 	// Capture the source and its complete publication/binding revisions in one
 	// READ COMMITTED statement. Never lock roots after locking the item.
-	return `SELECT i.id, i.library_id, i.type, i.path, i.media,
+	return `WITH cat_flags AS MATERIALIZED (
+		SELECT
+			NOT (EXISTS(SELECT 1 FROM item_theme_resources LIMIT 1) OR EXISTS(SELECT 1 FROM theme_reserved_paths LIMIT 1)) AS no_themes,
+			NOT (EXISTS(SELECT 1 FROM item_extra_resources LIMIT 1) OR EXISTS(SELECT 1 FROM extra_reserved_paths LIMIT 1)) AS no_extras,
+			EXISTS(SELECT 1 FROM media_operations WHERE publication_phase IN ('prepared','catalog_committed') LIMIT 1) AS has_publishing
+	)
+	SELECT i.id, i.library_id, i.type, i.path, i.media,
 		i.relative_path, i.file_identity, i.file_size, i.modified_at,
 		r.id, r.library_id, r.path, r.allowed_path, r.relative_path, r.binding_revision,
-		` + MediaOperationSourceRevisionSQL + `, EXISTS (SELECT 1 FROM media_operations publication
-		WHERE publication.source_item_id=i.id AND publication.publication_phase IN ('prepared','catalog_committed'))
-		FROM items i JOIN library_roots r ON r.id=i.root_id AND r.library_id=i.library_id
+		` + MediaOperationSourceRevisionSQL + `, (cf.has_publishing AND EXISTS (SELECT 1 FROM media_operations publication
+		WHERE publication.source_item_id=i.id AND publication.publication_phase IN ('prepared','catalog_committed')))
+		FROM items i
+		CROSS JOIN cat_flags cf
+		JOIN library_roots r ON r.id=i.root_id AND r.library_id=i.library_id
 		WHERE i.id=$1 AND NOT i.is_folder AND i.media IS NOT NULL
 		AND i.type IN ('Movie', 'Episode', 'Video', 'Audio')
 		AND ($2::boolean OR i.library_id=ANY($3::text[])) AND ` + policy

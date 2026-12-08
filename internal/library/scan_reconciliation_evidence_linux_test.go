@@ -5,6 +5,7 @@ package library
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -582,4 +583,43 @@ func TestScanReconciliationEvidenceRejectsUnavailableChangeTime(t *testing.T) {
 		t.Fatal("unknown identity or zero ctime became stable directory evidence")
 	}
 	scanEvidenceTestUnavailable(t, evidence, evidence.RecordDirectory("root", ".", unknown, nil))
+}
+
+func TestScanReconciliationEvidenceOver5000DirectoriesReleasesChildFDs(t *testing.T) {
+	directory := t.TempDir()
+	const childCount = 5200
+	for i := 0; i < childCount; i++ {
+		name := fmt.Sprintf("movie-%05d", i)
+		if err := os.Mkdir(filepath.Join(directory, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	evidence := newScanReconciliationEvidence()
+	t.Cleanup(func() { _ = evidence.Close() })
+	root := scanEvidenceTestAttach(t, evidence, "root", directory)
+	scanEvidenceTestRecord(t, evidence, "root", ".", root)
+	for i := 0; i < childCount; i++ {
+		name := fmt.Sprintf("movie-%05d", i)
+		scanEvidenceTestRecord(t, evidence, "root", name, root)
+		scanEvidenceTestComplete(t, evidence, "root", name)
+	}
+	scanEvidenceTestComplete(t, evidence, "root", ".")
+	if err := evidence.Err(); err != nil {
+		t.Fatalf("5200-directory evidence pass failed: %v", err)
+	}
+	heldChildren := 0
+	for rel, witness := range evidence.roots["root"].directories {
+		if rel != "." && witness.held != nil {
+			heldChildren++
+		}
+	}
+	if heldChildren > 0 && evidence.fallbackHandles != heldChildren {
+		t.Fatalf("held child count mismatch: held=%d fallbackHandles=%d", heldChildren, evidence.fallbackHandles)
+	}
+	if absent, err := evidence.PathAbsent(context.Background(), "root", "movie-05199/deleted.mp4"); err != nil || !absent {
+		t.Fatalf("PathAbsent on directory #5200 = (%t, %v), want (true, nil)", absent, err)
+	}
+	if absent, err := evidence.PathAbsent(context.Background(), "root", "movie-05199"); err != nil || absent {
+		t.Fatalf("PathAbsent on present directory #5200 = (%t, %v), want (false, nil)", absent, err)
+	}
 }

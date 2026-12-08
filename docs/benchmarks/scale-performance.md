@@ -663,4 +663,40 @@ Key optimizations & scale observations:
 - **10K `ForceProbe=true` root prefetch & 64-item batching** (`internal/library/scan_warm_prefetch.go`, `internal/library/scan_state.go`, `internal/library/scan.go`, `internal/library/scan_probe_pipeline.go`, `internal/library/scan_publish_existing_batch.go`): added bounded `forceProbePrefetchRootFilesSQL` (up to `16,384` files/root with materialized flags CTE, consuming entries as scanned to bound heap), materialized flags inside `validateExistingBatchAuthorityAndState`, and enabled `scanPublishBatchLimit` (`64`) for `ForceProbe=true` scans (raising 10K `ForceProbe` from `701` to `1,911 files/s`).
 - **10K reconciliation scale observation**: a single movies root with `5,000` subdirectories hits the reconciliation directory observation budget (`error_class=evidence_budget`) and conservatively retains missing catalog records rather than deleting unverified paths. Raising or streaming reconciliation evidence across >4,096 subdirectories is a clear future target for multi-ten-thousand-folder flat roots.
 
+### 15H. >5,000-Directory Identity-Backed Reconciliation & 2,000-User Comprehensive Playback Mix (`2026-12-09`)
+
+Measured on `test-env` (`12` x86\_64 CPU cores, Linux `6.12.0`, Go `1.27.4`, local ephemeral PostgreSQL `17`, `MaxConns=32`, local synthetic fixtures, zero NAS access):
+
+#### Track A: >5,000-Subdirectory Reconciliation `evidence_budget` Breakthrough
+
+| Workload (`test-env`, local ext4/tmpfs synthetic fixtures, PG 17) | Before (`directories=4096` held `*os.Root` FDs) | After (`directories=32768`, identity-backed child release, `fallbackHandles=4096`) |
+| --- | --- | --- |
+| **5,200-Subdirectory Flat Movie Root — Cold Scan** | `5,200` movies indexed | **`4.957 s`** (`1,049.1 files/s`, `movies=5,200`, `folders=5,200`) |
+| **Delete 100 Movie Directories → Reconcile Scan** | Hit `error_class=evidence_budget` at `4,096` dirs; retained all `100` deleted movies | **`2.817 s`** (`1,810.7 files/s`), cleanly pruned all `100` movies & `100` folders (`movies=5,100`, `folders=5,100`), **`0`** `evidence_budget` warnings, O(1) held child FDs |
+
+- **Identity-backed directory witness release** (`internal/library/scan_reconciliation_evidence.go`, `internal/library/scan_reconciliation_evidence_linux_test.go`): raised the default reconciliation directory budget from `4,096` to `32,768` while keeping held directory descriptors bounded. On filesystems supporting unprivileged `spool.DirectoryIdentity` (`name_to_handle_at` / `AT_EMPTY_PATH` on Linux `ext4`/`xfs`/`btrfs`/`tmpfs`), child directory witnesses record their kernel handle `(MountID, HandleType, HandleBytes)` including inode generation and immediately close their `*os.Root` FD; `verifyDirectory` and `PathAbsent` safely re-open and re-verify the exact kernel identity before and after absence proofs. Filesystems without handle support retain held `*os.Root` handles up to `fallbackHandles=4096` (`EMFILE`-safe).
+
+#### Track B: 2,000-User + 100-Concurrent-Active-User Comprehensive Playback Mix
+
+Workload: `2,000` seeded users (`400` hidden / `1,600` visible) + `20,000` `user_item_data` rows + `1,000` movies (`50` playable multi-audio MP4s) + `100` concurrent active playback users continuously executing `Browse (50/pg)` → `Resume (20k uid)` → `PlaybackInfo + Ticket` → `Native fMP4 Multi-Audio HLS (master + video playlist + init.mp4 + seg0.m4s)` → `Playing / Progress / Stopped` → `SetFavorite (25%)`, plus `4` concurrent admin workers polling `/emby/Users/Query?IsHidden=...` over `2,000` users for `10 s` (`0` errors across all runs, `/usr/bin/true` as FFmpeg proving zero FFmpeg execution):
+
+| Metric (`10 s` sustained mix, `100` active users + `4` admin workers, `0` errors) | Baseline | After `cat_flags` MVCC Pruning | Delta |
+| --- | ---: | ---: | ---: |
+| **Total Throughput** | `868.9 ops/s` (`9,006` ops) | **`999.5 ops/s`** (`10,280` ops) | **`+15.0%`** |
+| **Go Process CPU / Op** | `2.374 ms/op` (`21.382 s`) | **`2.276 ms/op`** (`23.397 s`) | **`-4.1%` CPU/op** |
+| **Browse Items (`50/pg`)** (`rps` / `p50` / `p95` / `p99`) | `149.4` / `27.96` / `94.33` / `114.12 ms` | **`172.3`** / **`23.45`** / **`69.44`** / **`77.61 ms`** | **`+15.3%` rps, `-26.4%` p95** |
+| **Resume Row (`20k uid`)** (`rps` / `p50` / `p95` / `p99`) | `149.4` / `25.46` / `66.64` / `83.91 ms` | **`172.3`** / **`22.06`** / **`51.44`** / **`69.80 ms`** | **`+15.3%` rps, `-22.8%` p95** |
+| **PlaybackInfo + Ticket** (`rps` / `p50` / `p95`) | `149.4` / `228.59` / `488.32 ms` | **`172.3`** / **`201.61`** / **`401.24 ms`** | **`+15.3%` rps, `-17.8%` p95** |
+| **Native fMP4 HLS Fetch (4 reqs)** (`rps` / `p50` / `p95`) | `149.4` / `216.98` / `321.94 ms` | **`172.3`** / **`192.03`** / **`288.61 ms`** | **`+15.3%` rps, `-10.4%` p95** |
+| **Playing / Progress / Stop (3 reqs)** (`rps` / `p50` / `p95`) | `149.4` / `104.24` / `167.11 ms` | **`172.3`** / **`92.04`** / **`139.77 ms`** | **`+15.3%` rps, `-16.4%` p95** |
+| **SetFavorite Toggle** (`rps` / `p50` / `p95`) | `38.1` / `32.87` / `59.92 ms` | **`43.3`** / **`30.73`** / **`50.74 ms`** | **`+13.6%` rps, `-15.3%` p95** |
+| **Admin `QueryUsers` (`2,000` users)** (`rps` / `p50` / `p95`) | `84.0` / `43.94` / `70.25 ms` | **`94.8`** / **`39.53`** / **`63.00 ms`** | **`+12.9%` rps, `-10.3%` p95** |
+| **PG `extra_reserved_paths` / `theme_reserved_paths` `idx_scan`** | `191,910` / `191,910` | **`20,848`** / **`20,848`** | **`-89.1%`** |
+| **PG `item_extra_resources` `idx_scan`** | `114,662` | **`15,636`** | **`-86.4%`** |
+| **PG `library_roots` `idx_scan`** | `108,046` | **`51,085`** | **`-52.7%`** |
+| **PG `item_images` / `artwork_state` / `item_provider_images` `idx_scan`** | `72,750` / `65,817` / `65,000` | **Dropped below top 12 (`<24k`)** | **Short-circuited when empty** |
+
+- **Single-statement MVCC `cat_flags AS MATERIALIZED` pruning** (`internal/library/theme_visibility.go`, `internal/library/images_store.go`, `internal/library/media_source_playback.go`, `internal/library/media_source_revalidation.go`, `internal/library/playback_media_authorization.go`, `internal/library/policy_access.go`, `internal/library/play_sessions_fastpath.go`): evaluated `EXISTS(SELECT 1 FROM ... LIMIT 1)` once per statement snapshot in a `MATERIALIZED` CTE across batch image resolution (`imagesForItemsSingleQuerySQL`), playback negotiation (`readPlaybackMediaSourceSingleQuerySQL`), media source revalidation (`readMediaRevalidationSingleQuerySQL`), playback media authorization (`indexedPlaybackMediaSQLWithPolicy` / `directSQLWithFlagsAndParameters`), and all 8 playback session fast-path SQL statements (`play_sessions_fastpath.go`). Because `cat_flags` shares the exact MVCC snapshot of the enclosing query, linearizability is strictly preserved while eliminating hundreds of thousands of redundant per-item and per-session auxiliary index probes under concurrent multi-user load.
+
+
 

@@ -118,19 +118,30 @@ func (s *Store) ImagesForItems(ctx context.Context, userID string, ids []string)
 var imagesForItemsSingleQuerySQL = `WITH actor AS (
 	SELECT is_administrator, is_disabled, policy FROM users WHERE id = $1
 ),
+cat_flags AS MATERIALIZED (
+	SELECT
+		NOT (EXISTS(SELECT 1 FROM item_theme_resources LIMIT 1) OR EXISTS(SELECT 1 FROM theme_reserved_paths LIMIT 1)) AS no_themes,
+		NOT (EXISTS(SELECT 1 FROM item_extra_resources LIMIT 1) OR EXISTS(SELECT 1 FROM extra_reserved_paths LIMIT 1)) AS no_extras,
+		EXISTS(SELECT 1 FROM item_provider_images LIMIT 1) AS has_provider_images,
+		EXISTS(SELECT 1 FROM artwork_state LIMIT 1) AS has_artwork_state,
+		EXISTS(SELECT 1 FROM item_images LIMIT 1) AS has_item_images
+),
 matched AS MATERIALIZED (
 	SELECT i.id, i.library_id, i.type, i.is_folder, i.root_id
 	FROM items i
-	WHERE i.id = ANY($2::text[]) AND ` + ordinaryItemSQL("i") + `
+	CROSS JOIN cat_flags cf
+	WHERE i.id = ANY($2::text[])
+		AND ` + ordinaryItemWithFlagsSQL("i", "cf") + `
 ),
 flags AS (
 	SELECT
-		EXISTS(SELECT 1 FROM item_extra_resources WHERE resource_item_id = ANY($2::text[]) AND active)
-		OR EXISTS(SELECT 1 FROM item_theme_resources WHERE resource_item_id = ANY($2::text[]) AND active)
+		(NOT cf.no_extras AND EXISTS(SELECT 1 FROM item_extra_resources WHERE resource_item_id = ANY($2::text[]) AND active))
+		OR (NOT cf.no_themes AND EXISTS(SELECT 1 FROM item_theme_resources WHERE resource_item_id = ANY($2::text[]) AND active))
 		OR EXISTS(SELECT 1 FROM matched m WHERE m.type = 'CollectionFolder'
 			OR (NOT m.is_folder AND m.type = 'Audio'))
-		OR EXISTS(SELECT 1 FROM item_provider_images pi WHERE pi.item_id IN (SELECT id FROM matched WHERE library_id <> ` + policySQLString(collectionLibraryID) + `))
-		OR EXISTS(SELECT 1 FROM artwork_state st WHERE st.item_id IN (SELECT id FROM matched)) AS fallback_needed
+		OR (cf.has_provider_images AND EXISTS(SELECT 1 FROM item_provider_images pi WHERE pi.item_id IN (SELECT id FROM matched WHERE library_id <> ` + policySQLString(collectionLibraryID) + `)))
+		OR (cf.has_artwork_state AND EXISTS(SELECT 1 FROM artwork_state st WHERE st.item_id IN (SELECT id FROM matched))) AS fallback_needed
+	FROM cat_flags cf
 ),
 img_rows AS (
 	SELECT m.id AS item_id, m.library_id AS item_library_id,
@@ -140,7 +151,8 @@ img_rows AS (
 		im.width, im.height, im.mime_type,
 		r.id AS root_id, r.library_id AS root_library_id, r.path AS root_path,
 		r.allowed_path AS root_allowed_path, r.relative_path AS root_relative_path
-	FROM matched m
+	FROM cat_flags cf
+	JOIN matched m ON cf.has_item_images
 	JOIN item_images im ON im.item_id = m.id
 	JOIN library_roots r ON r.id = im.root_id AND r.id = m.root_id AND r.library_id = m.library_id
 	WHERE NOT (SELECT fallback_needed FROM flags)
