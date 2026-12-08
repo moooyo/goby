@@ -268,6 +268,26 @@ func (s *Server) renderOpenMetrics() string {
 		fmt.Fprintf(&b, "goby_hls_sessions_limit %d\n", maxHLSSessions)
 		fmt.Fprintf(&b, "# HELP goby_hls_producers_active Active HLS FFmpeg producers across all sessions.\n# TYPE goby_hls_producers_active gauge\n")
 		fmt.Fprintf(&b, "goby_hls_producers_active %d\n", activeProducers)
+
+		nativeIdx, nativeSeg := s.hls.nativeRemuxMetrics()
+		fmt.Fprintf(&b, "# HELP goby_hls_native_remux_index_entries Cached native fMP4 remux container indices.\n# TYPE goby_hls_native_remux_index_entries gauge\n")
+		fmt.Fprintf(&b, "goby_hls_native_remux_index_entries %d\n", nativeIdx.Entries)
+		fmt.Fprintf(&b, "# HELP goby_hls_native_remux_index_bytes Retained RAM bytes in the native fMP4 remux index cache.\n# TYPE goby_hls_native_remux_index_bytes gauge\n")
+		fmt.Fprintf(&b, "goby_hls_native_remux_index_bytes %d\n", nativeIdx.Bytes)
+		fmt.Fprintf(&b, "# HELP goby_hls_native_remux_index_hits_total Cumulative native fMP4 remux index cache hits.\n# TYPE goby_hls_native_remux_index_hits_total counter\n")
+		fmt.Fprintf(&b, "goby_hls_native_remux_index_hits_total %d\n", nativeIdx.Hits)
+		fmt.Fprintf(&b, "# HELP goby_hls_native_remux_index_misses_total Cumulative native fMP4 remux index cache misses.\n# TYPE goby_hls_native_remux_index_misses_total counter\n")
+		fmt.Fprintf(&b, "goby_hls_native_remux_index_misses_total %d\n", nativeIdx.Misses)
+		fmt.Fprintf(&b, "# HELP goby_hls_native_remux_segments_entries Cached native fMP4 remux segments in the in-memory ring.\n# TYPE goby_hls_native_remux_segments_entries gauge\n")
+		fmt.Fprintf(&b, "goby_hls_native_remux_segments_entries %d\n", nativeSeg.Entries)
+		fmt.Fprintf(&b, "# HELP goby_hls_native_remux_segments_bytes Retained RAM bytes in the native fMP4 remux segment ring.\n# TYPE goby_hls_native_remux_segments_bytes gauge\n")
+		fmt.Fprintf(&b, "goby_hls_native_remux_segments_bytes %d\n", nativeSeg.Bytes)
+		fmt.Fprintf(&b, "# HELP goby_hls_native_remux_segments_hits_total Cumulative native fMP4 remux segment ring hits.\n# TYPE goby_hls_native_remux_segments_hits_total counter\n")
+		fmt.Fprintf(&b, "goby_hls_native_remux_segments_hits_total %d\n", nativeSeg.Hits)
+		fmt.Fprintf(&b, "# HELP goby_hls_native_remux_segments_misses_total Cumulative native fMP4 remux segment ring misses.\n# TYPE goby_hls_native_remux_segments_misses_total counter\n")
+		fmt.Fprintf(&b, "goby_hls_native_remux_segments_misses_total %d\n", nativeSeg.Misses)
+		fmt.Fprintf(&b, "# HELP goby_hls_native_remux_segments_evictions_total Cumulative native fMP4 remux segment ring LRU evictions.\n# TYPE goby_hls_native_remux_segments_evictions_total counter\n")
+		fmt.Fprintf(&b, "goby_hls_native_remux_segments_evictions_total %d\n", nativeSeg.Evictions)
 	}
 
 	// Stream / subtitle admission slots

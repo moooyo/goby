@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/events"
+	"github.com/moooyo/goby/internal/hlsruntime"
 	"github.com/moooyo/goby/internal/subtitlecache"
 )
 
@@ -58,6 +59,10 @@ func TestRenderOpenMetricsFormat(t *testing.T) {
 		eventHub:            hub,
 		subtitleExtractions: subs,
 		observability:       obs,
+		hls: &hlsRuntime{
+			nativeIndex:    hlsruntime.NewNativeIndexCache(),
+			nativeSegments: hlsruntime.NewNativeSegmentRing(),
+		},
 	}
 
 	out := s.renderOpenMetrics()
@@ -82,6 +87,15 @@ func TestRenderOpenMetricsFormat(t *testing.T) {
 		`goby_epoch_checks_total{scope="auth"} 0`,
 		`goby_epoch_checks_total{scope="runtime"} 0`,
 		`goby_cache_entries{cache="identity_emby_resolve"} 0`,
+		`goby_hls_native_remux_index_entries 0`,
+		`goby_hls_native_remux_index_bytes 0`,
+		`goby_hls_native_remux_index_hits_total 0`,
+		`goby_hls_native_remux_index_misses_total 0`,
+		`goby_hls_native_remux_segments_entries 0`,
+		`goby_hls_native_remux_segments_bytes 0`,
+		`goby_hls_native_remux_segments_hits_total 0`,
+		`goby_hls_native_remux_segments_misses_total 0`,
+		`goby_hls_native_remux_segments_evictions_total 0`,
 		`goby_slots_limit{kind="stream"} 256`,
 		`goby_slots_limit{kind="subtitle"} 128`,
 		`goby_events_connections_limit 128`,

@@ -120,6 +120,8 @@ type hlsSession struct {
 	demand                   hlsPlaybackDemand
 	bufferThrottle           hlsBufferThrottle
 	generatedWindowsEnabled  bool
+	nativeRemux              *hlsNativeRemuxState
+	nativeRemuxFallback      bool
 	ctx                      context.Context
 	cancel                   context.CancelFunc
 	playbackReference        *playbackAdmissionReference
@@ -166,6 +168,8 @@ type hlsRuntime struct {
 	windowSharedCache        *hlsruntime.GeneratedWindowSharedCache[hlsGeneratedWindowBinding]
 	windowMetrics            hlsGeneratedWindowMetrics
 	generatedWindowsEnabled  bool
+	nativeIndex              *hlsruntime.NativeIndexCache
+	nativeSegments           *hlsruntime.NativeSegmentRing
 }
 
 func newHLSRuntime(ctx context.Context, server *Server) (*hlsRuntime, error) {
@@ -220,7 +224,9 @@ func newHLSRuntime(ctx context.Context, server *Server) (*hlsRuntime, error) {
 		done:   make(chan struct{}), probes: make(chan struct{}, 2), slots: make(chan struct{}, maxHLSSessions*2),
 		keyframes: hlsruntime.NewKeyframeCache(), windowSourceCache: hlsruntime.NewGeneratedWindowSourceCache(),
 		windowSharedCache:       hlsruntime.NewGeneratedWindowSharedCache[hlsGeneratedWindowBinding](managerOptions.Root, managerOptions.MaxBytes, managerOptions.MinFreeBytes),
-		generatedWindowsEnabled: server.cfg.Transcoding.GeneratedHLSWindows}
+		generatedWindowsEnabled: server.cfg.Transcoding.GeneratedHLSWindows,
+		nativeIndex:             hlsruntime.NewNativeIndexCache(),
+		nativeSegments:          hlsruntime.NewNativeSegmentRing()}
 	runtime.verify = server.authorizeHLS
 	runtime.verifyCached = server.authorizeHLSCached
 	runtime.workers.Add(1)
@@ -1168,8 +1174,30 @@ func (h *hlsRuntime) maintainSession(cycle context.Context, session *hlsSession)
 		_ = file.Close()
 	}
 	if permanentHLSError(err) {
+		if errors.Is(err, library.ErrSourceChanged) {
+			h.invalidateNativeRemuxSource(session.key.stamp)
+		}
 		h.retire(session)
 	}
+}
+
+// nativeRemuxMetrics returns a zero-I/O point-in-time snapshot of the in-memory
+// native fMP4 remux index cache and segment ring.
+func (h *hlsRuntime) nativeRemuxMetrics() (index hlsruntime.NativeCacheMetrics, segments hlsruntime.NativeCacheMetrics) {
+	if h == nil {
+		return hlsruntime.NativeCacheMetrics{}, hlsruntime.NativeCacheMetrics{}
+	}
+	return h.nativeIndex.Metrics(), h.nativeSegments.Metrics()
+}
+
+// invalidateNativeRemuxSource evicts all cached native remux indices and
+// segments belonging to sourceIdentity.
+func (h *hlsRuntime) invalidateNativeRemuxSource(sourceIdentity string) {
+	if h == nil || sourceIdentity == "" {
+		return
+	}
+	h.nativeIndex.InvalidateSource(sourceIdentity)
+	h.nativeSegments.InvalidateSource(sourceIdentity)
 }
 
 func (h *hlsRuntime) Close(ctx context.Context) error {

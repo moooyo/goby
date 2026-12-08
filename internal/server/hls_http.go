@@ -21,7 +21,7 @@ func (s *Server) registerHLSRoutes(mux *http.ServeMux) {
 		mux.HandleFunc("GET /emby/"+kind+"/{Id}/master.m3u8", s.requireEmby(s.hlsPlaylist(kind == "Audio", true)))
 		mux.HandleFunc("GET /emby/"+kind+"/{Id}/main.m3u8", s.requireEmby(s.hlsPlaylist(kind == "Audio", false)))
 		mux.HandleFunc("GET /emby/"+kind+"/{Id}/hls1/{PlaylistId}/{SegmentFile}", s.requireEmby(s.hlsSegment(kind == "Audio")))
-		mux.HandleFunc("GET /emby/"+kind+"/{Id}/hls2/{PlaylistId}/{Artifact}", s.requireEmby(s.hlsArtifact(kind == "Audio")))
+		mux.HandleFunc("GET /emby/"+kind+"/{Id}/hls2/{PlaylistId}/{Artifact}", s.requireEmby(s.hlsArtifactWithNativeRemux(kind == "Audio")))
 	}
 	mux.HandleFunc("POST /emby/Videos/{Id}/hls2/{PlaylistId}/startup-recovery/{AttemptId}", s.requireEmby(s.claimHLSStartupRecovery))
 	mux.HandleFunc("DELETE /emby/Videos/ActiveEncodings", s.requirePlaybackControl(s.stopHLSEncodings))
@@ -180,6 +180,9 @@ func (s *Server) resolveHLS(ctx context.Context, r *http.Request, values map[str
 		}
 		loan, source, err := s.hls.authorizePlaybackSource(ctx, principal, session)
 		if permanentHLSError(err) {
+			if errors.Is(err, library.ErrSourceChanged) {
+				s.hls.invalidateNativeRemuxSource(session.key.stamp)
+			}
 			s.retireHLSAuthorizationFailure(ctx, session)
 		}
 		return session, loan, source, err
@@ -357,14 +360,26 @@ func (s *Server) hlsPlaylist(audioOnly, master bool) http.HandlerFunc {
 					defer release()
 					ctx = policyContext
 				}
-				playlistCtx := ctx
-				if s.hls.waitsForWholeTSAccounting(r, session, audioOnly, values) {
-					playlistCtx = transcode.WithCacheAccountingWait(ctx)
+				var usedNative bool
+				if values["gobyhlsproducerid"] == "" && values["gobyhlswindowgraphid"] == "" && session.isNativeRemuxCandidate() {
+					principal := r.Context().Value(principalKey).(identity.Principal)
+					var nativeState *hlsNativeRemuxState
+					nativeState, usedNative, err = s.hls.tryPrepareNativeRemux(ctx, session, s.openNativeRemuxSource(principal, session))
+					if err == nil && usedNative && nativeState != nil {
+						basePath := "/emby/" + resource + "/" + url.PathEscape(session.key.scope.ItemID) + "/hls2/" + session.id + "/"
+						body = []byte(renderNativeRemuxPlaylistWithBase(nativeState, basePath, hlsNativeRemuxQuery(session, token, start), start))
+					}
 				}
-				body, err = s.hls.generatedPlaylistFromCurrentSource(playlistCtx, session, file, playbackMediaInfo(source.Item), transcode.HLSPlaylistName(0, session.key.plan.HLS.RenditionCount), resource, token, start, values["gobyhlsproducerid"], values["gobyhlswindowgraphid"], view)
-				if s.writeHLSAccountingResult(w, r, ctx, session, loan, err, "hls_media_manifest") {
-					loan = nil
-					return
+				if !usedNative && err == nil {
+					playlistCtx := ctx
+					if s.hls.waitsForWholeTSAccounting(r, session, audioOnly, values) {
+						playlistCtx = transcode.WithCacheAccountingWait(ctx)
+					}
+					body, err = s.hls.generatedPlaylistFromCurrentSource(playlistCtx, session, file, playbackMediaInfo(source.Item), transcode.HLSPlaylistName(0, session.key.plan.HLS.RenditionCount), resource, token, start, values["gobyhlsproducerid"], values["gobyhlswindowgraphid"], view)
+					if s.writeHLSAccountingResult(w, r, ctx, session, loan, err, "hls_media_manifest") {
+						loan = nil
+						return
+					}
 				}
 				if err != nil && r.Method != http.MethodHead {
 					s.failHLSMediaPolicy(ctx, session)
@@ -403,6 +418,9 @@ func (s *Server) hlsPlaylist(audioOnly, master bool) http.HandlerFunc {
 		verified, _, err := s.authorizeHLS(ctx, principal, session.key.scope, session.key.stamp, session.key.plan)
 		if err != nil {
 			if permanentHLSError(err) {
+				if errors.Is(err, library.ErrSourceChanged) {
+					s.hls.invalidateNativeRemuxSource(session.key.stamp)
+				}
 				s.retireHLSAuthorizationFailure(ctx, session)
 			}
 			s.logPlaybackFailure(ctx, "hls_source", err)
