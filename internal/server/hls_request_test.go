@@ -91,7 +91,7 @@ func TestHLSRequestMapsCapsAliasesAndConfiguredHardwareToConstructibleOutput(t *
 	}
 	decision := hlsRequestTestPlan(t, values, hlsRequestTestSource(), limits)
 	plan := decision.Plan
-	if plan.VideoCodec != "h264" || plan.AudioCodec != "aac" || plan.Width != 1280 || plan.Height != 720 ||
+	if plan.VideoCodec != "hevc" || plan.AudioCodec != "aac" || plan.Width != 1280 || plan.Height != 720 ||
 		plan.FrameRate != 24 || plan.VideoBitrate != 2_000_000 || plan.AudioBitrate != 96_000 ||
 		plan.AudioChannels != 1 || plan.AudioSampleRate != 44_100 || plan.StartTicks != 10*media.TicksPerSecond ||
 		plan.DurationTicks != 120*media.TicksPerSecond || plan.SegmentSeconds != 3 || plan.Hardware != limits.Hardware {
