@@ -30,12 +30,13 @@ const (
 )
 
 type nativeMultiAudioTrackState struct {
-	audioPos    int
-	streamIndex int
-	trackKey    string
-	rendition   NativeAudioRendition
-	initSegment []byte
-	initETag    string
+	audioPos     int
+	streamIndex  int
+	trackKey     string
+	segTrackMode string
+	rendition    NativeAudioRendition
+	initSegment  []byte
+	initETag     string
 }
 
 type nativeMultiAudioCachedIndex struct {
@@ -303,12 +304,13 @@ func (h *hlsRuntime) tryPrepareNativeMultiAudio(
 				URI:         trackKey + "/main.m3u8",
 			}
 			audioTracks[pos] = nativeMultiAudioTrackState{
-				audioPos:    pos,
-				streamIndex: stream.Index,
-				trackKey:    trackKey,
-				rendition:   rendition,
-				initSegment: aInit,
-				initETag:    nativeMultiAudioInitETag(key, trackKey, len(aInit), afterStat.ModTime()),
+				audioPos:     pos,
+				streamIndex:  stream.Index,
+				trackKey:     trackKey,
+				segTrackMode: nativeMultiAudioAudioModePrefix + strconv.Itoa(stream.Index),
+				rendition:    rendition,
+				initSegment:  aInit,
+				initETag:     nativeMultiAudioInitETag(key, trackKey, len(aInit), afterStat.ModTime()),
 			}
 			audioByKey[trackKey] = pos
 		}
@@ -572,18 +574,35 @@ func (h *hlsRuntime) serveNativeMultiAudioArtifact(
 	artifact string,
 	openSource func(context.Context) (*os.File, library.MediaFile, func(), error),
 ) error {
+	return h.serveNativeMultiAudioArtifactWithState(ctx, w, r, session, nil, trackKey, artifact, openSource)
+}
+
+func (h *hlsRuntime) serveNativeMultiAudioArtifactWithState(
+	ctx context.Context,
+	w http.ResponseWriter,
+	r *http.Request,
+	session *hlsSession,
+	state *hlsNativeMultiAudioState,
+	trackKey string,
+	artifact string,
+	openSource func(context.Context) (*os.File, library.MediaFile, func(), error),
+) error {
 	if h == nil || session == nil {
 		return transcode.ErrJobNotFound
 	}
-	session.mu.Lock()
-	if session.closed {
-		session.mu.Unlock()
-		return transcode.ErrJobNotFound
-	}
-	state := session.getNativeMultiAudioLocked()
-	session.accessed = time.Now()
-	session.mu.Unlock()
 	if state == nil {
+		session.mu.Lock()
+		if session.closed {
+			session.mu.Unlock()
+			return transcode.ErrJobNotFound
+		}
+		state = session.getNativeMultiAudioLocked()
+		session.accessed = time.Now()
+		session.mu.Unlock()
+		if state == nil {
+			return transcode.ErrJobNotFound
+		}
+	} else if session.ctx != nil && session.ctx.Err() != nil {
 		return transcode.ErrJobNotFound
 	}
 
@@ -613,7 +632,10 @@ func (h *hlsRuntime) serveNativeMultiAudioArtifact(
 		contentType = "audio/mp4"
 		initBytes = audioTrack.initSegment
 		initETag = audioTrack.initETag
-		segTrackMode = fmt.Sprintf("%s%d", nativeMultiAudioAudioModePrefix, audioTrack.streamIndex)
+		segTrackMode = audioTrack.segTrackMode
+		if segTrackMode == "" {
+			segTrackMode = nativeMultiAudioAudioModePrefix + strconv.Itoa(audioTrack.streamIndex)
+		}
 		segAudioStreamIdx = audioTrack.streamIndex
 	}
 
@@ -621,7 +643,11 @@ func (h *hlsRuntime) serveNativeMultiAudioArtifact(
 		w.Header().Set("Content-Type", contentType)
 		w.Header().Set("ETag", initETag)
 		w.Header().Set("Cache-Control", "private, max-age=3600")
-		http.ServeContent(w, r.WithContext(ctx), "init.mp4", state.sourceMod, bytes.NewReader(initBytes))
+		serveReq := r
+		if ctx != r.Context() {
+			serveReq = r.WithContext(ctx)
+		}
+		http.ServeContent(w, serveReq, "init.mp4", state.sourceMod, bytes.NewReader(initBytes))
 		return nil
 	}
 
@@ -638,66 +664,82 @@ func (h *hlsRuntime) serveNativeMultiAudioArtifact(
 		SegmentSeconds:   state.key.SegmentSeconds,
 		SegmentNumber:    segNum,
 	}
-	segSpec := state.segments[segNum]
 
-	segVal, _, err := h.nativeSegments.GetOrBuild(ctx, segKey, func(buildCtx context.Context) (hlsruntime.NativeSegmentValue, error) {
-		if openSource == nil {
-			return hlsruntime.NativeSegmentValue{}, transcode.ErrOutputUnavailable
+	var segVal hlsruntime.NativeSegmentValue
+	if cachedVal, hit := h.nativeSegments.Peek(segKey); hit {
+		segVal = cachedVal
+	} else {
+		buildWorkCtx := ctx
+		if session.ctx != nil {
+			var cancel context.CancelFunc
+			buildWorkCtx, cancel = context.WithCancel(ctx)
+			stop := context.AfterFunc(session.ctx, cancel)
+			defer func() {
+				stop()
+				cancel()
+			}()
 		}
-		f, _, release, openErr := openSource(buildCtx)
-		if openErr != nil {
-			return hlsruntime.NativeSegmentValue{}, openErr
-		}
-		if release != nil {
-			defer release()
-		}
-		if f == nil {
-			return hlsruntime.NativeSegmentValue{}, transcode.ErrOutputUnavailable
-		}
+		segSpec := state.segments[segNum]
+		var err error
+		segVal, _, err = h.nativeSegments.GetOrBuild(buildWorkCtx, segKey, func(buildCtx context.Context) (hlsruntime.NativeSegmentValue, error) {
+			if openSource == nil {
+				return hlsruntime.NativeSegmentValue{}, transcode.ErrOutputUnavailable
+			}
+			f, _, release, openErr := openSource(buildCtx)
+			if openErr != nil {
+				return hlsruntime.NativeSegmentValue{}, openErr
+			}
+			if release != nil {
+				defer release()
+			}
+			if f == nil {
+				return hlsruntime.NativeSegmentValue{}, transcode.ErrOutputUnavailable
+			}
 
-		beforeStat, statErr := f.Stat()
-		if statErr != nil {
-			return hlsruntime.NativeSegmentValue{}, statErr
-		}
-		if !sameNativeSourceStat(state.sourceStat, beforeStat) {
-			return hlsruntime.NativeSegmentValue{}, library.ErrSourceChanged
-		}
+			beforeStat, statErr := f.Stat()
+			if statErr != nil {
+				return hlsruntime.NativeSegmentValue{}, statErr
+			}
+			if !sameNativeSourceStat(state.sourceStat, beforeStat) {
+				return hlsruntime.NativeSegmentValue{}, library.ErrSourceChanged
+			}
 
-		var (
-			segBytes []byte
-			muxErr   error
-		)
-		if isVideo {
-			segBytes, muxErr = state.index.BuildVideoMediaSegment(f, uint32(segNum+1), segSpec)
-		} else {
-			segBytes, muxErr = state.index.BuildAudioMediaSegment(f, audioTrack.audioPos, uint32(segNum+1), segSpec)
-		}
-		if muxErr != nil {
-			return hlsruntime.NativeSegmentValue{}, muxErr
-		}
+			var (
+				segBytes []byte
+				muxErr   error
+			)
+			if isVideo {
+				segBytes, muxErr = state.index.BuildVideoMediaSegment(f, uint32(segNum+1), segSpec)
+			} else {
+				segBytes, muxErr = state.index.BuildAudioMediaSegment(f, audioTrack.audioPos, uint32(segNum+1), segSpec)
+			}
+			if muxErr != nil {
+				return hlsruntime.NativeSegmentValue{}, muxErr
+			}
 
-		afterStat, statErr := f.Stat()
-		if statErr != nil {
-			return hlsruntime.NativeSegmentValue{}, statErr
-		}
-		if !sameNativeSourceStat(beforeStat, afterStat) {
-			return hlsruntime.NativeSegmentValue{}, library.ErrSourceChanged
-		}
+			afterStat, statErr := f.Stat()
+			if statErr != nil {
+				return hlsruntime.NativeSegmentValue{}, statErr
+			}
+			if !sameNativeSourceStat(beforeStat, afterStat) {
+				return hlsruntime.NativeSegmentValue{}, library.ErrSourceChanged
+			}
 
-		return hlsruntime.NativeSegmentValue{
-			Data:    segBytes,
-			ETag:    nativeRemuxSegmentETag(segKey, len(segBytes), afterStat.ModTime()),
-			ModTime: afterStat.ModTime(),
-		}, nil
-	})
-	if err != nil {
-		if errors.Is(err, library.ErrSourceChanged) {
-			h.invalidateNativeRemuxSource(state.key.SourceIdentity)
-			session.clearNativeMultiAudio()
-		} else if errors.Is(err, fmp4.ErrUnsupported) {
-			session.setNativeMultiAudioFallback()
+			return hlsruntime.NativeSegmentValue{
+				Data:    segBytes,
+				ETag:    nativeRemuxSegmentETag(segKey, len(segBytes), afterStat.ModTime()),
+				ModTime: afterStat.ModTime(),
+			}, nil
+		})
+		if err != nil {
+			if errors.Is(err, library.ErrSourceChanged) {
+				h.invalidateNativeRemuxSource(state.key.SourceIdentity)
+				session.clearNativeMultiAudio()
+			} else if errors.Is(err, fmp4.ErrUnsupported) {
+				session.setNativeMultiAudioFallback()
+			}
+			return err
 		}
-		return err
 	}
 
 	session.mu.Lock()
@@ -710,7 +752,11 @@ func (h *hlsRuntime) serveNativeMultiAudioArtifact(
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("ETag", segVal.ETag)
 	w.Header().Set("Cache-Control", "private, max-age=3600")
-	http.ServeContent(w, r.WithContext(ctx), artifact, segVal.ModTime, bytes.NewReader(segVal.Data))
+	serveReq := r
+	if ctx != r.Context() {
+		serveReq = r.WithContext(ctx)
+	}
+	http.ServeContent(w, serveReq, artifact, segVal.ModTime, bytes.NewReader(segVal.Data))
 	return nil
 }
 
@@ -767,6 +813,107 @@ func hlsNativeMultiAudioQuery(r *http.Request, session *hlsSession) string {
 	return values.Encode()
 }
 
+type simpleNativeHLSQuery struct {
+	deviceID      string
+	playSessionID string
+	mediaSourceID string
+}
+
+// parseSimpleNativeHLSQuery parses common native CMAF HLS segment queries
+// containing only unescaped allowlisted keys without allocating a map.
+// Returns ok=false for any query with escaping, duplicate keys, or extra keys,
+// letting the caller fall back to full hlsValues parsing.
+func parseSimpleNativeHLSQuery(raw string) (simpleNativeHLSQuery, bool) {
+	if len(raw) > 64*1024 || strings.IndexAny(raw, "%+;") >= 0 {
+		return simpleNativeHLSQuery{}, false
+	}
+	var out simpleNativeHLSQuery
+	var seenDevice, seenPlay, seenSource, seenTicket bool
+	for rest := raw; rest != ""; {
+		var pair string
+		if idx := strings.IndexByte(rest, '&'); idx >= 0 {
+			pair = rest[:idx]
+			rest = rest[idx+1:]
+		} else {
+			pair = rest
+			rest = ""
+		}
+		if pair == "" {
+			continue
+		}
+		key, val, _ := strings.Cut(pair, "=")
+		switch {
+		case strings.EqualFold(key, MediaTicketQueryParam):
+			if seenTicket {
+				return simpleNativeHLSQuery{}, false
+			}
+			seenTicket = true
+		case strings.EqualFold(key, "deviceid"):
+			if seenDevice {
+				return simpleNativeHLSQuery{}, false
+			}
+			seenDevice = true
+			out.deviceID = val
+		case strings.EqualFold(key, "playsessionid"):
+			if seenPlay {
+				return simpleNativeHLSQuery{}, false
+			}
+			seenPlay = true
+			out.playSessionID = val
+		case strings.EqualFold(key, "mediasourceid"):
+			if seenSource {
+				return simpleNativeHLSQuery{}, false
+			}
+			seenSource = true
+			out.mediaSourceID = val
+		default:
+			return simpleNativeHLSQuery{}, false
+		}
+	}
+	return out, true
+}
+
+func (s *Server) resolveExistingNativeHLSSession(ctx context.Context, r *http.Request) (*hlsSession, error) {
+	playlistID := r.PathValue("PlaylistId")
+	if hlsStartupID(ctx) == "" {
+		if q, ok := parseSimpleNativeHLSQuery(r.URL.RawQuery); ok {
+			principal := r.Context().Value(principalKey).(identity.Principal)
+			if q.deviceID != "" && !principal.IsApplicationKey() && q.deviceID != principal.Client.DeviceID {
+				return nil, library.ErrForbidden
+			}
+			if playlistID == "" {
+				return nil, errHLSRequestInvalid
+			}
+			session, err := s.hls.find(playlistID, principal, r.PathValue("Id"))
+			if err != nil {
+				return nil, err
+			}
+			if session.key.plan.OutputMode != "" {
+				return nil, library.ErrNotFound
+			}
+			if q.playSessionID != "" && q.playSessionID != session.key.scope.PlaySessionID {
+				canonical, err := s.library.ResolvePlaybackReference(ctx, playbackOwner(principal), q.playSessionID)
+				if err != nil {
+					return nil, err
+				}
+				if canonical != session.key.scope.PlaySessionID {
+					return nil, library.ErrNotFound
+				}
+			}
+			if q.mediaSourceID != "" && q.mediaSourceID != session.key.scope.SourceID {
+				return nil, library.ErrNotFound
+			}
+			return session, nil
+		}
+	}
+	values, err := hlsValues(r)
+	if err != nil || values["gobyhlsproducerid"] != "" || values["gobyhlswindowgraphid"] != "" {
+		return nil, errHLSRequestInvalid
+	}
+	values["gobyhlsid"] = playlistID
+	return s.resolveExistingHLSSession(ctx, r, values)
+}
+
 func (s *Server) serveNativeMultiAudioRequest(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -778,33 +925,45 @@ func (s *Server) serveNativeMultiAudioRequest(
 	}
 	defer done()
 
-	values, err := hlsValues(r)
-	if err != nil || values["gobyhlsproducerid"] != "" || values["gobyhlswindowgraphid"] != "" {
-		s.hlsError(w, r, errHLSRequestInvalid)
-		return
-	}
-	values["gobyhlsid"] = r.PathValue("PlaylistId")
-
-	session, err := s.resolveExistingHLSSession(ctx, r, values)
+	session, err := s.resolveExistingNativeHLSSession(ctx, r)
 	if err != nil {
 		s.hlsError(w, r, err)
 		return
 	}
 
 	principal := r.Context().Value(principalKey).(identity.Principal)
-	openSource := s.openNativeRemuxSource(principal, session)
+	var openSource func(context.Context) (*os.File, library.MediaFile, func(), error)
+	getOpenSource := func() func(context.Context) (*os.File, library.MediaFile, func(), error) {
+		if openSource == nil {
+			openSource = s.openNativeRemuxSource(principal, session)
+		}
+		return openSource
+	}
 
-	work, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(session.ctx, cancel)
+	work := ctx
+	var cancel context.CancelFunc
+	var stop func() bool
+	ensureSessionLinked := func() {
+		if cancel != nil {
+			return
+		}
+		work, cancel = context.WithCancel(ctx)
+		stop = context.AfterFunc(session.ctx, cancel)
+	}
 	defer func() {
-		stop()
-		cancel()
+		if stop != nil {
+			stop()
+		}
+		if cancel != nil {
+			cancel()
+		}
 	}()
 
 	state := session.getNativeMultiAudio()
 	if state == nil {
+		ensureSessionLinked()
 		var used bool
-		state, used, err = s.hls.tryPrepareNativeMultiAudio(work, session, openSource)
+		state, used, err = s.hls.tryPrepareNativeMultiAudio(work, session, getOpenSource())
 		if err != nil {
 			if permanentHLSError(err) {
 				if errors.Is(err, library.ErrSourceChanged) {
@@ -819,6 +978,9 @@ func (s *Server) serveNativeMultiAudioRequest(
 			s.hlsError(w, r, errHLSRequestUnsupported)
 			return
 		}
+	} else if session.ctx.Err() != nil {
+		s.hlsError(w, r, transcode.ErrJobNotFound)
+		return
 	}
 
 	source, authErr := s.authorizeNativeRemuxRequest(work, principal, session)
@@ -855,7 +1017,7 @@ func (s *Server) serveNativeMultiAudioRequest(
 		}()
 	}
 
-	if serveErr := serve(work, session, state, openSource); serveErr != nil {
+	if serveErr := serve(work, session, state, getOpenSource()); serveErr != nil {
 		if errors.Is(serveErr, library.ErrSourceChanged) {
 			s.hls.invalidateNativeRemuxSource(nativeRemuxSourceIdentity(session))
 			s.retireHLSAuthorizationFailure(work, session)
@@ -884,7 +1046,7 @@ func (s *Server) hlsNativeMultiAudioTrackPlaylist(w http.ResponseWriter, r *http
 func (s *Server) hlsNativeMultiAudioArtifact(w http.ResponseWriter, r *http.Request) {
 	trackKey := r.PathValue("Track")
 	artifact := r.PathValue("Artifact")
-	s.serveNativeMultiAudioRequest(w, r, func(work context.Context, session *hlsSession, _ *hlsNativeMultiAudioState, openSource func(context.Context) (*os.File, library.MediaFile, func(), error)) error {
-		return s.hls.serveNativeMultiAudioArtifact(work, w, r, session, trackKey, artifact, openSource)
+	s.serveNativeMultiAudioRequest(w, r, func(work context.Context, session *hlsSession, state *hlsNativeMultiAudioState, openSource func(context.Context) (*os.File, library.MediaFile, func(), error)) error {
+		return s.hls.serveNativeMultiAudioArtifactWithState(work, w, r, session, state, trackKey, artifact, openSource)
 	})
 }

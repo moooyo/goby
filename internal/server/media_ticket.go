@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/moooyo/goby/internal/identity"
@@ -23,12 +24,68 @@ import (
 const MediaTicketQueryParam = "goby_ticket"
 
 const (
-	mediaTicketKeyBytes    = 32
-	mediaTicketMinTTL      = time.Second
-	mediaTicketMaxTTL      = 30 * time.Minute
-	mediaTicketDefaultTTL  = 10 * time.Minute
-	mediaTicketMaxTokenLen = 4096
+	mediaTicketKeyBytes         = 32
+	mediaTicketMinTTL           = time.Second
+	mediaTicketMaxTTL           = 30 * time.Minute
+	mediaTicketDefaultTTL       = 10 * time.Minute
+	mediaTicketMaxTokenLen      = 4096
+	mediaTicketCacheShards      = 16
+	mediaTicketCachePerShardCap = 64
 )
+
+type mediaTicketCacheShard struct {
+	mu      sync.RWMutex
+	entries map[string]MediaTicketClaims
+	ring    [mediaTicketCachePerShardCap]string
+	next    int
+}
+
+type mediaTicketVerifiedCache struct {
+	shards [mediaTicketCacheShards]mediaTicketCacheShard
+}
+
+func (c *mediaTicketVerifiedCache) shardFor(token string) *mediaTicketCacheShard {
+	const offset32 = 2166136261
+	const prime32 = 16777619
+	var h uint32 = offset32
+	for i := 0; i < len(token); i++ {
+		h ^= uint32(token[i])
+		h *= prime32
+	}
+	return &c.shards[h&(mediaTicketCacheShards-1)]
+}
+
+func (c *mediaTicketVerifiedCache) get(token string) (MediaTicketClaims, bool) {
+	sh := c.shardFor(token)
+	sh.mu.RLock()
+	claims, ok := sh.entries[token]
+	sh.mu.RUnlock()
+	return claims, ok
+}
+
+func (c *mediaTicketVerifiedCache) put(token string, claims MediaTicketClaims) {
+	sh := c.shardFor(token)
+	sh.mu.Lock()
+	if sh.entries == nil {
+		sh.entries = make(map[string]MediaTicketClaims, mediaTicketCachePerShardCap)
+	}
+	if _, exists := sh.entries[token]; !exists {
+		if old := sh.ring[sh.next]; old != "" {
+			delete(sh.entries, old)
+		}
+		sh.ring[sh.next] = token
+		sh.next = (sh.next + 1) % mediaTicketCachePerShardCap
+	}
+	sh.entries[token] = claims
+	sh.mu.Unlock()
+}
+
+func (c *mediaTicketVerifiedCache) delete(token string) {
+	sh := c.shardFor(token)
+	sh.mu.Lock()
+	delete(sh.entries, token)
+	sh.mu.Unlock()
+}
 
 var (
 	ErrMediaTicketInvalid      = errors.New("invalid media ticket")
@@ -56,6 +113,7 @@ type mediaTicketSigner struct {
 	key            [mediaTicketKeyBytes]byte
 	now            func() time.Time
 	resolveSession func(ctx context.Context, sessionID, userID, peerIP string) (identity.Principal, error)
+	verifiedCache  mediaTicketVerifiedCache
 }
 
 func newMediaTicketSigner() (*mediaTicketSigner, error) {
@@ -122,6 +180,16 @@ func (s *mediaTicketSigner) Verify(token string, now time.Time) (MediaTicketClai
 	if s == nil || token == "" || len(token) > mediaTicketMaxTokenLen {
 		return MediaTicketClaims{}, ErrMediaTicketInvalid
 	}
+	if cached, ok := s.verifiedCache.get(token); ok {
+		if now.IsZero() {
+			now = s.currentTime()
+		}
+		if now.UTC().Unix() >= cached.ExpiresUnix {
+			s.verifiedCache.delete(token)
+			return MediaTicketClaims{}, ErrMediaTicketExpired
+		}
+		return cached, nil
+	}
 	payloadB64, sigB64, ok := strings.Cut(token, ".")
 	if !ok || payloadB64 == "" || sigB64 == "" || strings.Contains(sigB64, ".") {
 		return MediaTicketClaims{}, ErrMediaTicketInvalid
@@ -162,6 +230,7 @@ func (s *mediaTicketSigner) Verify(token string, now time.Time) (MediaTicketClai
 	if now.UTC().Unix() >= claims.ExpiresUnix {
 		return MediaTicketClaims{}, ErrMediaTicketExpired
 	}
+	s.verifiedCache.put(token, claims)
 	return claims, nil
 }
 
@@ -190,7 +259,7 @@ func (c MediaTicketClaims) MatchesPath(requestPath string) bool {
 	if strings.HasSuffix(c.PathPrefix, "/") {
 		return true
 	}
-	return requestPath == c.PathPrefix || strings.HasPrefix(requestPath, c.PathPrefix+"/")
+	return requestPath == c.PathPrefix || (len(requestPath) > len(c.PathPrefix) && requestPath[len(c.PathPrefix)] == '/')
 }
 
 func validMediaTicketClaimsBase(c MediaTicketClaims) bool {
@@ -200,21 +269,48 @@ func validMediaTicketClaimsBase(c MediaTicketClaims) bool {
 	return isSafeMediaTicketPath(c.PathPrefix)
 }
 
+func asciiLowerByte(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
 func isSafeMediaTicketPath(p string) bool {
-	if p == "" || !strings.HasPrefix(p, "/") {
+	n := len(p)
+	if n == 0 || p[0] != '/' {
 		return false
 	}
-	if strings.ContainsAny(p, "\\?#\x00\r\n") || strings.Contains(p, "//") {
-		return false
-	}
-	lower := strings.ToLower(p)
-	if strings.Contains(lower, "%2e") || strings.Contains(lower, "%2f") || strings.Contains(lower, "%5c") || strings.Contains(lower, "%00") {
-		return false
-	}
-	for _, seg := range strings.Split(strings.TrimPrefix(p, "/"), "/") {
-		if seg == "." || seg == ".." {
+	segStart := 1
+	for i := 0; i < n; i++ {
+		c := p[i]
+		switch c {
+		case '\\', '?', '#', 0, '\r', '\n':
 			return false
+		case '/':
+			if i > 0 {
+				if p[i-1] == '/' {
+					return false
+				}
+				segLen := i - segStart
+				if (segLen == 1 && p[segStart] == '.') || (segLen == 2 && p[segStart] == '.' && p[segStart+1] == '.') {
+					return false
+				}
+			}
+			segStart = i + 1
+		case '%':
+			if i+2 < n {
+				h1 := asciiLowerByte(p[i+1])
+				h2 := asciiLowerByte(p[i+2])
+				if (h1 == '2' && (h2 == 'e' || h2 == 'f')) || (h1 == '5' && h2 == 'c') || (h1 == '0' && h2 == '0') {
+					return false
+				}
+			}
 		}
+	}
+	segLen := n - segStart
+	if (segLen == 1 && p[segStart] == '.') || (segLen == 2 && p[segStart] == '.' && p[segStart+1] == '.') {
+		return false
 	}
 	return true
 }
@@ -227,11 +323,7 @@ func containsCaseInsensitiveASCII(s, lowerSubstr string) bool {
 	for i := 0; i <= len(s)-n; i++ {
 		matched := true
 		for j := 0; j < n; j++ {
-			c := s[i+j]
-			if c >= 'A' && c <= 'Z' {
-				c += 'a' - 'A'
-			}
-			if c != lowerSubstr[j] {
+			if asciiLowerByte(s[i+j]) != lowerSubstr[j] {
 				matched = false
 				break
 			}
@@ -252,8 +344,40 @@ func extractMediaTicketQueryParam(r *http.Request) (string, bool, bool) {
 		return "", false, false
 	}
 	raw := r.URL.RawQuery
-	if strings.IndexByte(raw, '%') < 0 && !containsCaseInsensitiveASCII(raw, MediaTicketQueryParam) {
-		return "", false, false
+	if strings.IndexAny(raw, "%+;") < 0 {
+		if !containsCaseInsensitiveASCII(raw, MediaTicketQueryParam) {
+			return "", false, false
+		}
+		var found string
+		var count int
+		for rest := raw; rest != ""; {
+			var pair string
+			if idx := strings.IndexByte(rest, '&'); idx >= 0 {
+				pair = rest[:idx]
+				rest = rest[idx+1:]
+			} else {
+				pair = rest
+				rest = ""
+			}
+			if pair == "" {
+				continue
+			}
+			key, val, _ := strings.Cut(pair, "=")
+			if strings.EqualFold(key, MediaTicketQueryParam) {
+				count++
+				if count > 1 {
+					return "", true, false
+				}
+				found = val
+			}
+		}
+		if count == 0 {
+			return "", false, false
+		}
+		if strings.TrimSpace(found) == "" {
+			return "", true, false
+		}
+		return found, true, true
 	}
 	parsed, err := url.ParseQuery(raw)
 	if err != nil {
@@ -286,11 +410,18 @@ func (s *Server) authenticateMediaTicketRequest(r *http.Request) (MediaTicketCla
 	if s == nil || s.mediaTickets == nil || r == nil || r.URL == nil {
 		return MediaTicketClaims{}, false
 	}
-	if r.URL.RawPath != "" && !isSafeMediaTicketPath(r.URL.RawPath) {
-		return MediaTicketClaims{}, false
-	}
 	ticket, present, valid := extractMediaTicketQueryParam(r)
 	if !present || !valid {
+		return MediaTicketClaims{}, false
+	}
+	return s.authenticateMediaTicketToken(r, ticket)
+}
+
+func (s *Server) authenticateMediaTicketToken(r *http.Request, ticket string) (MediaTicketClaims, bool) {
+	if s == nil || s.mediaTickets == nil || r == nil || r.URL == nil || ticket == "" {
+		return MediaTicketClaims{}, false
+	}
+	if r.URL.RawPath != "" && !isSafeMediaTicketPath(r.URL.RawPath) {
 		return MediaTicketClaims{}, false
 	}
 	now := time.Now()

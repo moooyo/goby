@@ -412,7 +412,7 @@ func (state *scanState) queryPrefetchedSubtitles(cachedStmt bool, itemIDs []stri
 // per-parent prefetchDirectoryCatalog queries.
 func (state *scanState) prefetchRootCatalog() {
 	state.rootPrefetchAttempted = true
-	if state.emptyAtStart || state.task.job.ForceProbe || state.store == nil || state.store.pool == nil {
+	if state.emptyAtStart || state.store == nil || state.store.pool == nil {
 		return
 	}
 	cachedStmt := usePoolCachedStatement(state.store.pool)
@@ -420,6 +420,8 @@ func (state *scanState) prefetchRootCatalog() {
 	var subtitleItemIDs []string
 
 	// 1. Prefetch all folders for this root if within maxWarmPrefetchRootEntries.
+	// Even during ForceProbe=true, plain unchanged non-MusicAlbum directories have
+	// no media probe to invalidate and can reuse prefetched folder fingerprints.
 	{
 		var rows pgx.Rows
 		var err error
@@ -466,7 +468,7 @@ func (state *scanState) prefetchRootCatalog() {
 	}
 
 	// 2. Prefetch all files for this root if within maxWarmPrefetchRootEntries.
-	{
+	if !state.task.job.ForceProbe {
 		var rows pgx.Rows
 		var err error
 		if cachedStmt {
@@ -566,13 +568,13 @@ func (state *scanState) prefetchRootCatalog() {
 // artwork/subtitle re-queueing. When prefetchRootCatalog already loaded the full
 // root snapshot, lookups complete in memory without querying PostgreSQL.
 func (state *scanState) prefetchDirectoryCatalog(parentID string, hasSubdirs, hasMedia bool) (map[string]prefetchedFolder, map[string]prefetchedFile) {
-	if state.emptyAtStart || state.task.job.ForceProbe || parentID == "" || state.store == nil || state.store.pool == nil {
+	if state.emptyAtStart || parentID == "" || state.store == nil || state.store.pool == nil {
 		return nil, nil
 	}
 	var folders map[string]prefetchedFolder
 	var files map[string]prefetchedFile
 	needFolders := hasSubdirs
-	needFiles := hasMedia
+	needFiles := hasMedia && !state.task.job.ForceProbe
 	if needFolders {
 		if state.rootFoldersPrefetched {
 			folders = state.prefetchedFoldersByParent[parentID]
@@ -928,8 +930,14 @@ func (state *scanState) verifyWarmLocalSubtitlesUnchanged(dirKey string, dirStat
 // filesystem state prove no folder metadata, hierarchy, NFO, or artwork facts changed.
 func (state *scanState) tryUnchangedFolderFastPath(relative, metadataPath, path, name, itemType, parentID string, indexNumber int,
 	rejectNFO bool) (string, bool, error) {
-	if state.emptyAtStart || state.task.job.ForceProbe || state.recheckLocalMetadata || rejectNFO ||
+	if state.emptyAtStart || state.recheckLocalMetadata || rejectNFO ||
 		metadataPath == "" || strings.HasPrefix(relative, "//") || state.walkIO == nil {
+		return "", false, nil
+	}
+	// ForceProbe refreshes media files (and MusicAlbum metadata aggregations);
+	// plain unchanged non-MusicAlbum directories with no local NFO or artwork
+	// have no media probe to invalidate.
+	if state.task.job.ForceProbe && itemType == "MusicAlbum" {
 		return "", false, nil
 	}
 	cached, ok := state.lookupPrefetchedFolder(relative)
@@ -943,6 +951,9 @@ func (state *scanState) tryUnchangedFolderFastPath(relative, metadataPath, path,
 	}
 	options := EffectiveLibraryOptions(state.library)
 	hasExistingNFO := cached.hasLocalNFO && cached.localHash != "" && cached.localPath != ""
+	if state.task.job.ForceProbe && (hasExistingNFO || cached.hasLocalImages || cached.pendingNFO || cached.pendingImages) {
+		return "", false, nil
+	}
 	if hasExistingNFO {
 		if !options.EnableLocalMetadata || cached.hasNFOPair || cached.pendingNFO {
 			return "", false, nil

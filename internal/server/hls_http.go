@@ -83,7 +83,7 @@ func (s *Server) requireEmbyOrMediaTicket(next http.HandlerFunc) http.HandlerFun
 			embyTextError(w, r, http.StatusUnauthorized, embyInvalidTokenMessage)
 			return
 		}
-		claims, ok := s.authenticateMediaTicketRequest(r)
+		claims, ok := s.authenticateMediaTicketToken(r, ticket)
 		if !ok {
 			embyTextError(w, r, http.StatusUnauthorized, embyInvalidTokenMessage)
 			return

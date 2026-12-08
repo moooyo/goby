@@ -108,6 +108,7 @@ func (window *scanProbeWindow) acceptWorkBatch(ready []readyProbeWork) (resultEr
 	}
 	state := window.state
 	var batch []*preparedBatchMedia
+	var existingBatch []*preparedBatchMedia
 	var singles []readyProbeWork
 	// Track every popped input so any early return or failure reliably closes
 	// pre-opened publication IOs, retires unconsumed descriptors, and releases
@@ -120,6 +121,9 @@ func (window *scanProbeWindow) acceptWorkBatch(ready []readyProbeWork) (resultEr
 	}
 	defer func() {
 		for _, p := range batch {
+			resultErr = errors.Join(resultErr, p.closePubIO())
+		}
+		for _, p := range existingBatch {
 			resultErr = errors.Join(resultErr, p.closePubIO())
 		}
 		if len(unretired) > 0 {
@@ -145,10 +149,11 @@ func (window *scanProbeWindow) acceptWorkBatch(ready []readyProbeWork) (resultEr
 		}
 	}()
 	seenRelatives := make(map[string]bool, len(ready))
+	seenExistingIDs := make(map[string]bool, len(ready))
 	for _, entry := range ready {
 		work, result := entry.work, entry.result
 		if result.err != nil || work.input == nil || work.input.primary == nil || work.input.authority == nil ||
-			work.input.stored.id != "" || work.input.unchanged {
+			work.input.unchanged {
 			singles = append(singles, entry)
 			continue
 		}
@@ -162,6 +167,24 @@ func (window *scanProbeWindow) acceptWorkBatch(ready []readyProbeWork) (resultEr
 		rel := filepath.ToSlash(work.path)
 		if seenRelatives[rel] {
 			singles = append(singles, entry)
+			continue
+		}
+		if work.input.stored.id != "" {
+			if seenExistingIDs[work.input.stored.id] {
+				singles = append(singles, entry)
+				continue
+			}
+			prepared, ok, err := state.prepareExistingBatchMediaItem(entry)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				singles = append(singles, entry)
+				continue
+			}
+			seenRelatives[rel] = true
+			seenExistingIDs[work.input.stored.id] = true
+			existingBatch = append(existingBatch, prepared)
 			continue
 		}
 		prepared, ok, err := state.prepareBatchMediaItem(entry)
@@ -181,6 +204,15 @@ func (window *scanProbeWindow) acceptWorkBatch(ready []readyProbeWork) (resultEr
 		pubErr := batch[0].closePubIO()
 		sole := batch[0].ready
 		batch = nil
+		if pubErr != nil {
+			return pubErr
+		}
+		singles = append(singles, sole)
+	}
+	if len(existingBatch) == 1 {
+		pubErr := existingBatch[0].closePubIO()
+		sole := existingBatch[0].ready
+		existingBatch = nil
 		if pubErr != nil {
 			return pubErr
 		}
@@ -207,6 +239,32 @@ func (window *scanProbeWindow) acceptWorkBatch(ready []readyProbeWork) (resultEr
 		} else if fallback {
 			// Batch rolled back cleanly; fall back to individual publication to
 			// isolate whichever item encountered a conflict, source edit, or retry.
+			for _, p := range currentBatch {
+				singles = append(singles, p.ready)
+			}
+		} else {
+			return batchErr
+		}
+	}
+	if len(existingBatch) >= 2 {
+		committed, fallback, batchErr := state.publishExistingMediaBatch(existingBatch)
+		var closePubErr error
+		for _, p := range existingBatch {
+			closePubErr = errors.Join(closePubErr, p.closePubIO())
+		}
+		currentBatch := existingBatch
+		existingBatch = nil
+		if closePubErr != nil {
+			return errors.Join(batchErr, closePubErr)
+		}
+		if committed {
+			for _, p := range currentBatch {
+				delete(unretired, p.ready.work)
+			}
+			if err := window.finishCommittedBatch(currentBatch); err != nil {
+				return err
+			}
+		} else if fallback {
 			for _, p := range currentBatch {
 				singles = append(singles, p.ready)
 			}

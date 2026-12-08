@@ -303,7 +303,7 @@ var lockTaskScanRelationSingleQuerySQL = `WITH child_ref AS MATERIALIZED (
 	FOR UPDATE OF c
 ), locked_job AS MATERIALIZED (
 	SELECT j.id, j.library_id, j.status, j.scanned, j.added, j.updated, j.error,
-		j.created_at, j.started_at, j.finished_at, j.force_probe, j.task_child_id
+		j.created_at, j.started_at, j.finished_at, j.force_probe, j.task_child_id, j.cancel_requested
 	FROM scan_jobs j
 	JOIN locked_child lc ON lc.id = j.task_child_id
 	WHERE j.id = $1
@@ -314,7 +314,7 @@ SELECT
 	lc.run_id, lc.library_id, lc.state, lc.scan_job_id,
 	lc.scanned, lc.added, lc.updated, lc.error_code, lc.error_message, lc.started_at, lc.finished_at,
 	lj.id, lj.library_id, lj.status, lj.scanned, lj.added, lj.updated, lj.error,
-	lj.created_at, lj.started_at, lj.finished_at, lj.force_probe, lj.task_child_id
+	lj.created_at, lj.started_at, lj.finished_at, lj.force_probe, lj.task_child_id, lj.cancel_requested
 FROM locked_run lr
 JOIN locked_child lc ON lc.run_id = lr.id
 JOIN locked_job lj ON lj.task_child_id = lc.id`
@@ -328,7 +328,7 @@ func lockTaskScanRelationSingleQuery(tx OwnedTx, jobID, expectedChildID string) 
 		&child.runID, &child.libraryID, &child.state, &child.scanID,
 		&child.scanned, &child.added, &child.updated, &child.errorCode, &child.errorMessage, &child.startedAt, &child.finishedAt,
 		&job.ID, &job.LibraryID, &job.Status, &job.Scanned, &job.Added, &job.Updated, &job.Error,
-		&job.CreatedAt, &job.StartedAt, &job.FinishedAt, &job.ForceProbe, &taskChildID,
+		&job.CreatedAt, &job.StartedAt, &job.FinishedAt, &job.ForceProbe, &taskChildID, &job.CancelRequested,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return taskScanRelation{}, false, nil

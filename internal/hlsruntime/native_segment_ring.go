@@ -124,6 +124,31 @@ func NewNativeSegmentRing(opts ...NativeSegmentRingOptions) *NativeSegmentRing {
 	return r
 }
 
+// Peek returns a cached CMAF segment for key without starting a build or
+// allocating a builder closure. It updates LRU order only when entry is not
+// already most-recently-used.
+func (r *NativeSegmentRing) Peek(key NativeSegmentKey) (NativeSegmentValue, bool) {
+	if r == nil {
+		return NativeSegmentValue{}, false
+	}
+	now := r.now()
+	r.mu.Lock()
+	if entry := r.entries[key]; entry != nil {
+		if now.Before(entry.expires) {
+			if r.head.next != entry {
+				r.moveToFrontLocked(entry)
+			}
+			r.hits++
+			val := entry.val
+			r.mu.Unlock()
+			return val, true
+		}
+		r.removeEntryLocked(entry)
+	}
+	r.mu.Unlock()
+	return NativeSegmentValue{}, false
+}
+
 // GetOrBuild returns a cached CMAF segment for key, coalesces onto an active
 // build for the same key, or invokes build once under a detached bounded context.
 // Segments larger than the ring's MaxBytes are passed through to callers without
@@ -152,7 +177,9 @@ func (r *NativeSegmentRing) GetOrBuild(
 	r.mu.Lock()
 	if entry := r.entries[key]; entry != nil {
 		if now.Before(entry.expires) {
-			r.moveToFrontLocked(entry)
+			if r.head.next != entry {
+				r.moveToFrontLocked(entry)
+			}
 			r.hits++
 			val := entry.val
 			r.mu.Unlock()

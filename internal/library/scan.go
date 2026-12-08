@@ -408,7 +408,7 @@ func (state *scanState) walkWithParent(relative string, current hierarchy, depth
 		}()
 	}
 	var rootProbes *scanProbeWindow
-	if relative == "." && !state.emptyAtStart && !state.task.job.ForceProbe && !state.rootPrefetchAttempted {
+	if relative == "." && !state.emptyAtStart && !state.rootPrefetchAttempted {
 		state.prefetchRootCatalog()
 	}
 	if state.probePool == nil && relative == "." {
@@ -583,16 +583,19 @@ func (state *scanState) walkWithParent(relative string, current hierarchy, depth
 	if err := state.recordThemeDirectoryOwner(relative, current, folderType); err != nil {
 		return err
 	}
-	if !state.emptyAtStart && !state.task.job.ForceProbe && (hasSubdirs || hasMedia) {
+	wantPrefetchFiles := hasMedia && !state.task.job.ForceProbe
+	if !state.emptyAtStart && (hasSubdirs || wantPrefetchFiles) {
 		fileParentID := current.parentID
 		if current.albumID != "" && (state.library.CollectionType == "music" || state.library.CollectionType == "mixed") {
 			fileParentID = current.albumID
 		}
 		if fileParentID == current.parentID {
-			lease.prefetchedFolders, lease.prefetchedFiles = state.prefetchDirectoryCatalog(current.parentID, hasSubdirs, hasMedia)
+			lease.prefetchedFolders, lease.prefetchedFiles = state.prefetchDirectoryCatalog(current.parentID, hasSubdirs, wantPrefetchFiles)
 		} else {
 			lease.prefetchedFolders, _ = state.prefetchDirectoryCatalog(current.parentID, hasSubdirs, false)
-			_, lease.prefetchedFiles = state.prefetchDirectoryCatalog(fileParentID, false, hasMedia)
+			if wantPrefetchFiles {
+				_, lease.prefetchedFiles = state.prefetchDirectoryCatalog(fileParentID, false, true)
+			}
 		}
 	}
 	probes := state.probePool
@@ -1341,9 +1344,11 @@ func (state *scanState) commitScannedMediaPrimaryTx(path, relative, fullPath, it
 	}
 	freshInsert := stored.id == "" && input.authority != nil && deferred.nfoReuse == nil
 	if input.authority != nil {
-		// Fresh inserts skip the early storage proof because this transaction
-		// unconditionally executes revalidateScanProbeStorageWithNFO before commit.
-		if err := state.checkScanProbeAuthorityWithRelation(tx, path, input, &relation, freshInsert); err != nil {
+		// Skip the early storage proof because this transaction unconditionally
+		// executes revalidateScannedMediaBeforeCommit (which revalidates root
+		// topology and source files with NFO proof) before tx.Commit and rolls
+		// back cleanly on any failure.
+		if err := state.checkScanProbeAuthorityWithRelation(tx, path, input, &relation, true); err != nil {
 			return res, err
 		}
 	} else if err := state.store.checkScanOperationRootTx(state.task.ctx, tx, state.task, input.primary.row); err != nil {

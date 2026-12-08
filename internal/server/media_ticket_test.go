@@ -443,3 +443,73 @@ func TestHLSURLAuthPropagationAndManifestRewrite(t *testing.T) {
 		t.Fatalf("rewriteEmptyAPIKeyToMediaTicket expected 2 ticket occurrences:\n%s", rewritten)
 	}
 }
+
+func TestMediaTicketVerifiedCacheExpiryAndFastPath(t *testing.T) {
+	signer, err := newMediaTicketSigner()
+	if err != nil {
+		t.Fatalf("newMediaTicketSigner: %v", err)
+	}
+	baseTime := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	signer.now = func() time.Time { return baseTime }
+
+	tok, err := signer.Issue(MediaTicketClaims{
+		SessionID:  "sess-cache",
+		UserID:     "user-cache",
+		ItemID:     "item-cache",
+		PathPrefix: "/emby/Videos/item-cache/",
+	}, 60*time.Second)
+	if err != nil {
+		t.Fatalf("Issue: %v", err)
+	}
+
+	// First Verify populates verified cache; second Verify hits cache.
+	c1, err := signer.VerifyPath(tok, "/emby/Videos/item-cache/hls2/p1/multiaudio/video/seg0.m4s", baseTime)
+	if err != nil {
+		t.Fatalf("cold VerifyPath: %v", err)
+	}
+	c2, err := signer.VerifyPath(tok, "/emby/Videos/item-cache/hls2/p1/multiaudio/audio-1/seg0.m4s", baseTime.Add(30*time.Second))
+	if err != nil || c1 != c2 {
+		t.Fatalf("warm VerifyPath = (%+v, %v), want %+v", c2, err, c1)
+	}
+
+	// Cached token still strictly rejects mismatched paths and traversal segments.
+	for _, bad := range []string{
+		"/emby/Videos/item-other/seg0.m4s",
+		"/emby/Videos/item-cache/../item-other/seg0.m4s",
+		"/emby/Videos/item-cache/%2e%2e/secret",
+		"/emby/Videos/item-cache//seg0.m4s",
+	} {
+		if _, err := signer.VerifyPath(tok, bad, baseTime.Add(30*time.Second)); !errors.Is(err, ErrMediaTicketPathDenied) {
+			t.Fatalf("VerifyPath(%q) = %v, want ErrMediaTicketPathDenied", bad, err)
+		}
+	}
+
+	// Cached token still strictly expires at ExpiresUnix and evicts itself.
+	if _, err := signer.VerifyPath(tok, "/emby/Videos/item-cache/seg0.m4s", baseTime.Add(60*time.Second)); !errors.Is(err, ErrMediaTicketExpired) {
+		t.Fatalf("expired cached VerifyPath = %v, want ErrMediaTicketExpired", err)
+	}
+	if _, stillCached := signer.verifiedCache.get(tok); stillCached {
+		t.Fatal("expired ticket remained in verifiedCache")
+	}
+
+	// Query fast path handles duplicates, semicolons, and case-insensitive names identically.
+	for _, tc := range []struct {
+		raw     string
+		token   string
+		present bool
+		valid   bool
+	}{
+		{"goby_ticket=abc.def&DeviceId=d1", "abc.def", true, true},
+		{"DeviceId=d1&GOBY_TICKET=abc.def", "abc.def", true, true},
+		{"goby_ticket=a.b&goby_ticket=c.d", "", true, false},
+		{"goby_ticket=", "", true, false},
+		{"DeviceId=d1", "", false, false},
+		{"goby_ticket=a.b;DeviceId=d1", "", true, false},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/emby/Videos/item-cache/seg0.m4s?"+tc.raw, nil)
+		gotTok, gotPres, gotVal := extractMediaTicketQueryParam(req)
+		if gotTok != tc.token || gotPres != tc.present || gotVal != tc.valid {
+			t.Fatalf("extract(%q) = (%q, %v, %v), want (%q, %v, %v)", tc.raw, gotTok, gotPres, gotVal, tc.token, tc.present, tc.valid)
+		}
+	}
+}
