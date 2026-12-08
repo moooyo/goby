@@ -79,6 +79,9 @@ func HLSExternalTextCandidate(source Source, request Request, limits ConversionL
 	deliverySource := source
 	deliverySource.Info.Container, deliverySource.Path = "mpegts", "output.ts"
 	deliverySource.DisableAssToText = source.DisableAssToText || limits.DisableAssToText
+	if clientPrefersExternalRichSubtitle(deliverySource, profile, selection.subtitle) {
+		return request, HLSExternalText{}, false
+	}
 	view := HLSExternalText{SelectedStreamIndex: -1, MSE: mse}
 	if selection.subtitle != nil {
 		view.SelectedStreamIndex = selection.subtitle.Index

@@ -12,9 +12,16 @@ package playback
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/moooyo/goby/internal/media"
+)
+
+// Client-side rich subtitle renderer feature declarations.
+const (
+	FeatureClientASSV1 = "GobyClientASSV1"
+	FeatureClientPGSV1 = "GobyClientPGSV1"
 )
 
 const (
@@ -393,8 +400,29 @@ func ExternalSubtitleCandidateFormats(source Source, profile *DeviceProfile) map
 	return formats
 }
 
+func profileDeclaresFeature(profile *DeviceProfile, feature string) bool {
+	return profile != nil && slices.Contains(profile.DeclaredFeatures, feature)
+}
+
 func selectExternalSubtitle(source Source, profile *DeviceProfile, stream *media.Stream) (SubtitleDeliveryMethod, string) {
-	if !stream.IsTextSubtitleStream || source.DisableSubtitleExtraction && !stream.IsExternal {
+	if source.DisableSubtitleExtraction && !stream.IsExternal {
+		return "", ""
+	}
+	if !stream.IsTextSubtitleStream {
+		if !strings.EqualFold(stream.Codec, "hdmv_pgs_subtitle") || !profileDeclaresFeature(profile, FeatureClientPGSV1) {
+			return "", ""
+		}
+		container := media.CanonicalContainer(source.Info, source.Path)
+		for _, candidate := range profile.SubtitleProfiles {
+			if candidate.Method != SubtitleDeliveryMethodExternal || !subtitleProfileFormatMatches(candidate.Format, "sup") ||
+				!matchesList(candidate.Container, container) || !matchesList(candidate.Language, stream.Language) {
+				continue
+			}
+			if candidate.Protocol != "" && !strings.EqualFold(candidate.Protocol, "http") && !strings.EqualFold(candidate.Protocol, "https") {
+				continue
+			}
+			return SubtitleDeliveryMethodExternal, "sup"
+		}
 		return "", ""
 	}
 	var formats []string
@@ -449,6 +477,9 @@ func subtitleProfileFormatMatches(selector, format string) bool {
 	}
 	if format == "vtt" {
 		return matchesList(selector, "webvtt")
+	}
+	if format == "sup" {
+		return matchesList(selector, "hdmv_pgs_subtitle")
 	}
 	return false
 }

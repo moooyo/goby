@@ -76,6 +76,7 @@ func snapshotConversionOutputRequest(request Request) *Request {
 	profile := &DeviceProfile{SupportedMediaTypes: source.SupportedMediaTypes,
 		MaxStreamingBitrate: snapshotOutputValue(source.MaxStreamingBitrate), MaxStaticBitrate: snapshotOutputValue(source.MaxStaticBitrate),
 		MaxStaticMusicBitrate: snapshotOutputValue(source.MaxStaticMusicBitrate),
+		DeclaredFeatures:      append([]string(nil), source.DeclaredFeatures...),
 		DirectPlayProfiles:    append([]DirectPlayProfile(nil), source.DirectPlayProfiles...),
 		ContainerProfiles:     append([]ContainerProfile(nil), source.ContainerProfiles...),
 		CodecProfiles:         append([]CodecProfile(nil), source.CodecProfiles...)}

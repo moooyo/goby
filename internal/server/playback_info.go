@@ -275,6 +275,22 @@ func (s *Server) playbackInfo(w http.ResponseWriter, r *http.Request) {
 			formats[index] = conversion.Output.SubtitleFormat
 		}
 	}
+	if conversion.Plan != nil && request.DeviceProfile != nil && !decision.DirectPlay && !decision.DirectStream {
+		conversionCandidateSource := input
+		conversionCandidateSource.Info.Container = conversion.OutputSource.Info.Container
+		conversionCandidateSource.Path = conversion.OutputSource.Path
+		for index, format := range playback.ExternalSubtitleCandidateFormats(conversionCandidateSource, request.DeviceProfile) {
+			if format != "sup" {
+				continue
+			}
+			if conversion.Plan.Subtitle.Mode == "burn" && conversion.Plan.Subtitle.StreamIndex == index {
+				continue
+			}
+			if _, exists := formats[index]; !exists {
+				formats[index] = format
+			}
+		}
+	}
 	if conversion.Plan != nil && conversion.Plan.Subtitle.ExternalTag != "" {
 		if err := s.validatePlannedExternalSubtitle(ctx, principal, transcode.Scope{ItemID: source.Item.ID, SourceID: source.SourceID}, *conversion.Plan); err != nil {
 			s.playbackError(w, r, err)

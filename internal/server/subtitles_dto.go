@@ -198,6 +198,7 @@ func addSubtitleDeliveryCredentials(dto map[string]any, itemID, token string, fo
 	if len(policies) > 0 {
 		applySubtitleDeliveryPolicy(dto, policies[0])
 	}
+	allowEmbeddedBitmap := len(policies) == 0 || policies[0].EnableSubtitleExtraction
 	if streams, ok := dto["MediaStreams"].([]map[string]any); ok {
 		for _, stream := range streams {
 			index, ok := stream["Index"].(int)
@@ -210,7 +211,19 @@ func addSubtitleDeliveryCredentials(dto map[string]any, itemID, token string, fo
 				}
 				continue
 			}
-			if stream["Type"] != "Subtitle" || stream["SupportsExternalStream"] != true {
+			if stream["Type"] != "Subtitle" {
+				continue
+			}
+			if formats[index] == "sup" {
+				codec, _ := stream["Codec"].(string)
+				if media.BitmapSubtitleExtractFormat(codec) == "sup" && (allowEmbeddedBitmap || stream["IsExternal"] == true) {
+					stream["SupportsExternalStream"] = true
+					stream["DeliveryMethod"] = "External"
+					stream["DeliveryUrl"] = externalSubtitleURL(itemID, index, "sup", token)
+				}
+				continue
+			}
+			if stream["SupportsExternalStream"] != true {
 				continue
 			}
 			format, _ := stream["Codec"].(string)
@@ -233,7 +246,7 @@ func addSubtitleDeliveryCredentials(dto map[string]any, itemID, token string, fo
 	}
 	if sources, ok := dto["MediaSources"].([]map[string]any); ok {
 		for _, source := range sources {
-			addSubtitleDeliveryCredentials(source, itemID, token, formats)
+			addSubtitleDeliveryCredentials(source, itemID, token, formats, policies...)
 		}
 	}
 }

@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 )
 
 const MaxSubtitleExtractionBytes = 8 << 20
+const MaxBitmapSubtitleExtractionBytes = 64 << 20
 const MaxFontAttachmentBytes = 16 << 20
 
 const (
@@ -34,6 +36,63 @@ func SubtitleExtractFormat(codec string) string {
 	default:
 		return ""
 	}
+}
+
+// BitmapSubtitleExtractFormat returns the raw packet container format that the
+// bounded bitmap extractor can copy for an indexed bitmap subtitle codec.
+func BitmapSubtitleExtractFormat(codec string) string {
+	switch strings.ToLower(codec) {
+	case "hdmv_pgs_subtitle":
+		return "sup"
+	default:
+		return ""
+	}
+}
+
+// ExtractBitmapSubtitle borrows an authorized source descriptor and copies one
+// embedded bitmap subtitle track (such as PGS) into its raw packet format
+// within bounded memory and time limits. Paths, remote protocols, and arbitrary
+// output arguments never enter this API. The source is rechecked after extraction.
+func ExtractBitmapSubtitle(ctx context.Context, executable string, input *os.File, stream Stream, allowedFormats []string) ([]byte, error) {
+	if ctx == nil {
+		return nil, ErrSubtitleExtraction
+	}
+	format := BitmapSubtitleExtractFormat(stream.Codec)
+	if stream.CodecType != "subtitle" || stream.IsExternal || format == "" {
+		return nil, ErrSubtitleExtraction
+	}
+	whitelist, ok := resolveBitmapFormatWhitelist(allowedFormats)
+	if !ok {
+		return nil, ErrSubtitleExtraction
+	}
+	args := []string{"-hide_banner", "-nostdin", "-v", "error", "-threads", "1",
+		"-protocol_whitelist", "file,pipe", "-format_whitelist", whitelist,
+		"-i", "/proc/self/fd/3", "-map", "0:" + strconv.Itoa(stream.Index), "-vn", "-an", "-dn",
+		"-c:s", "copy", "-f", format, "pipe:1"}
+	return extractSubtitleBytes(ctx, executable, input, stream.Index, MaxBitmapSubtitleExtractionBytes, BackgroundSubtitleExtractionTimeout, args, subtitleExtractionTiming(ctx))
+}
+
+func resolveBitmapFormatWhitelist(formats []string) (string, bool) {
+	if len(formats) == 0 {
+		return probeFormats, true
+	}
+	allowed := strings.Split(probeFormats, ",")
+	selected := make([]string, 0, len(formats))
+	for _, raw := range formats {
+		for _, part := range strings.Split(raw, ",") {
+			name := strings.ToLower(strings.TrimSpace(part))
+			if name == "" || !slices.Contains(allowed, name) {
+				return "", false
+			}
+			if !slices.Contains(selected, name) {
+				selected = append(selected, name)
+			}
+		}
+	}
+	if len(selected) == 0 {
+		return "", false
+	}
+	return strings.Join(selected, ","), true
 }
 
 // ExtractSubtitle borrows an authorized source descriptor and addresses an

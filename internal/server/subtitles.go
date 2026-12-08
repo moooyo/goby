@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"strconv"
@@ -269,6 +270,11 @@ func (s *Server) validatePlaybackExternalSubtitle(ctx context.Context, principal
 	if _, embedded := embeddedSubtitleStream(source, index); embedded {
 		return nil
 	}
+	for _, track := range source.Item.BitmapSubtitles {
+		if track.Index == index {
+			return s.library.WithBitmapSubtitleFor(ctx, librarySubject(principal, principal.User.ID), source.Item.ID, source.SourceID, index, nil)
+		}
+	}
 	_, err := s.library.ReadSubtitleFor(ctx, librarySubject(principal, principal.User.ID), source.Item.ID, source.SourceID, index)
 	return err
 }
@@ -286,7 +292,172 @@ func validLowerSHA256Hex(value string) bool {
 	return true
 }
 
+func parseBitmapSubtitleRequest(r *http.Request) (int, error) {
+	if r.PathValue("Id") == "" || r.PathValue("MediaSourceId") == "" {
+		return 0, subtitle.ErrInvalidRange
+	}
+	index, err := strconv.ParseInt(r.PathValue("Index"), 10, 32)
+	if err != nil || index < 0 {
+		return 0, subtitle.ErrInvalidRange
+	}
+	if pathStart := r.PathValue("StartPositionTicks"); pathStart != "" {
+		ticks, err := strconv.ParseInt(pathStart, 10, 64)
+		if err != nil || ticks != 0 {
+			return 0, subtitle.ErrInvalidRange
+		}
+	}
+	values, err := streamValues(r)
+	if err != nil {
+		return 0, subtitle.ErrInvalidRange
+	}
+	if raw, supplied := values["startpositionticks"]; supplied {
+		ticks, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || ticks != 0 {
+			return 0, subtitle.ErrInvalidRange
+		}
+	}
+	for _, disallowed := range []string{"endpositionticks", "subtitleoffsetticks", "copytimestamps", "gobysubtitletag", "gobyhlsid"} {
+		if _, supplied := values[disallowed]; supplied {
+			return 0, subtitle.ErrInvalidRange
+		}
+	}
+	return int(index), nil
+}
+
+func (s *Server) bitmapSubtitleStream(w http.ResponseWriter, r *http.Request) {
+	index, err := parseBitmapSubtitleRequest(r)
+	if err != nil {
+		s.subtitleError(w, r, err)
+		return
+	}
+	select {
+	case s.subtitleSlots <- struct{}{}:
+		defer func() { <-s.subtitleSlots }()
+	default:
+		w.Header().Set("Retry-After", "2")
+		apiError(w, r, http.StatusTooManyRequests, "subtitle_limit", "The server has reached its active subtitle request limit.")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), media.BackgroundSubtitleExtractionTimeout)
+	defer cancel()
+	principal := r.Context().Value(principalKey).(identity.Principal)
+	subject := librarySubject(principal, principal.User.ID)
+	itemID, sourceID := r.PathValue("Id"), r.PathValue("MediaSourceId")
+
+	var data []byte
+	var modTime time.Time
+	sidecarErr := s.library.WithBitmapSubtitleFor(ctx, subject, itemID, sourceID, index,
+		func(work context.Context, info library.BitmapSubtitle, input media.ExternalSubtitleTimelineInput) error {
+			if info.Format != "sup" || !strings.EqualFold(info.Codec, "hdmv_pgs_subtitle") || input.Input == nil {
+				return subtitle.ErrUnsupportedFormat
+			}
+			before, err := input.Input.Stat()
+			if err != nil || !before.Mode().IsRegular() || before.Size() <= 0 {
+				return library.ErrUnavailable
+			}
+			if before.Size() > media.MaxBitmapSubtitleExtractionBytes {
+				return media.ErrOutputLimit
+			}
+			raw, err := io.ReadAll(io.LimitReader(input.Input, media.MaxBitmapSubtitleExtractionBytes+1))
+			if err != nil {
+				return err
+			}
+			if len(raw) == 0 {
+				return library.ErrUnavailable
+			}
+			if len(raw) > media.MaxBitmapSubtitleExtractionBytes {
+				return media.ErrOutputLimit
+			}
+			after, err := input.Input.Stat()
+			if err != nil || !os.SameFile(before, after) || before.Size() != after.Size() ||
+				!before.ModTime().Equal(after.ModTime()) || media.FileChangeTime(before) != media.FileChangeTime(after) {
+				return library.ErrSourceChanged
+			}
+			data = raw
+			modTime = before.ModTime()
+			return work.Err()
+		})
+	if sidecarErr != nil {
+		if !errors.Is(sidecarErr, library.ErrNotFound) {
+			s.logPlaybackFailure(ctx, "subtitle_input", sidecarErr)
+			if errors.Is(sidecarErr, subtitle.ErrUnsupportedFormat) || errors.Is(sidecarErr, subtitle.ErrInvalidRange) ||
+				errors.Is(sidecarErr, subtitle.ErrLimitExceeded) || errors.Is(sidecarErr, media.ErrOutputLimit) ||
+				errors.Is(sidecarErr, media.ErrSubtitleExtraction) {
+				s.subtitleError(w, r, sidecarErr)
+			} else {
+				s.playbackError(w, r, sidecarErr)
+			}
+			return
+		}
+		file, source, err := s.library.RevalidateMediaSourceFor(ctx, subject, itemID, sourceID, false)
+		if err != nil {
+			s.logPlaybackFailure(ctx, "subtitle_input", err)
+			s.playbackError(w, r, err)
+			return
+		}
+		stream, found := embeddedSubtitleStream(source, index)
+		if !found || stream.CodecType != "subtitle" {
+			_ = file.Close()
+			s.playbackError(w, r, library.ErrNotFound)
+			return
+		}
+		if media.BitmapSubtitleExtractFormat(stream.Codec) != "sup" || !s.settingsForContext(ctx).Transcoding.EnableSubtitleExtraction {
+			_ = file.Close()
+			s.subtitleError(w, r, subtitle.ErrUnsupportedFormat)
+			return
+		}
+		read, err := s.library.PrepareMediaSourceIO(ctx, source)
+		if err != nil {
+			_ = file.Close()
+			s.logPlaybackFailure(ctx, "subtitle_input", err)
+			s.playbackError(w, r, err)
+			return
+		}
+		extractErr := read.Run(ctx, func(work context.Context) error {
+			var err error
+			data, err = media.ExtractBitmapSubtitle(work, s.cfg.FFmpegPath, file, stream, nil)
+			return err
+		})
+		closeErr := closePrimaryMediaSource(file, read)
+		if extractErr != nil {
+			s.logPlaybackFailure(ctx, "subtitle_extraction", extractErr)
+			if errors.Is(extractErr, media.ErrOutputLimit) || errors.Is(extractErr, media.ErrSubtitleExtraction) ||
+				errors.Is(extractErr, subtitle.ErrUnsupportedFormat) || errors.Is(extractErr, subtitle.ErrLimitExceeded) {
+				s.subtitleError(w, r, extractErr)
+			} else {
+				s.playbackError(w, r, extractErr)
+			}
+			return
+		}
+		if closeErr != nil {
+			s.logPlaybackFailure(ctx, "subtitle_input", closeErr)
+			s.playbackError(w, r, closeErr)
+			return
+		}
+		modTime = source.ModifiedAt
+	}
+	if ctx.Err() != nil {
+		s.playbackError(w, r, ctx.Err())
+		return
+	}
+	writer, err := newIdleResponseWriter(w, r.Context(), mediaWriteIdle)
+	if err != nil {
+		panic(http.ErrAbortHandler)
+	}
+	defer writer.finish()
+	digest := sha256.Sum256(data)
+	w.Header().Set("ETag", strconv.Quote(hex.EncodeToString(digest[:])))
+	w.Header().Set("Content-Type", "application/x-pgs")
+	w.Header().Set("Cache-Control", "private, no-cache, no-transform")
+	w.Header().Set("Access-Control-Expose-Headers", "Accept-Ranges, Content-Length, Content-Range, ETag, Last-Modified")
+	http.ServeContent(writer, r, "subtitle.sup", modTime, bytes.NewReader(data))
+}
+
 func (s *Server) subtitleStream(w http.ResponseWriter, r *http.Request) {
+	if strings.EqualFold(r.PathValue("SubtitleFileName"), "stream.sup") {
+		s.bitmapSubtitleStream(w, r)
+		return
+	}
 	index, options, values, err := readSubtitleOptionsWithValues(r)
 	if err != nil {
 		s.subtitleError(w, r, err)

@@ -43,13 +43,16 @@ func configureHLSSubtitle(plan *transcode.Plan, source Source, request Request, 
 	fail := func() *Reason {
 		return conversionReason("conversion_subtitle_unsupported", "SubtitleStreamIndex", "The selected subtitle requires an explicitly supported HLS, external, or encoded delivery method.")
 	}
+	deliverySource := source
+	deliverySource.Info.Container, deliverySource.Path = plan.Container, "output."+plan.Container
+	if clientPrefersExternalRichSubtitle(deliverySource, request.DeviceProfile, subtitle) {
+		return nil
+	}
 	if clientAcceptsHLSSubtitle(*subtitle, plan.Container, request, profile, source) {
 		// Once the client can select this rendition from the shared manifest,
 		// retain that delivery path when it also advertises fallback methods.
 		return configureHLSSubtitleTracks(plan, source, request, profile, subtitle)
 	}
-	deliverySource := source
-	deliverySource.Info.Container, deliverySource.Path = plan.Container, "output."+plan.Container
 	method, _ := selectSubtitleDelivery(deliverySource, request.DeviceProfile, subtitle)
 	if method == SubtitleDeliveryMethodExternal && profile.ManifestSubtitles == "" {
 		return nil
@@ -83,6 +86,28 @@ func configureHLSSubtitle(plan *transcode.Plan, source Source, request Request, 
 		return configureEncodedSubtitle(plan, source, subtitle, policies...)
 	}
 	return configureHLSSubtitleTracks(plan, source, request, profile, subtitle)
+}
+
+func clientPrefersExternalRichSubtitle(source Source, profile *DeviceProfile, subtitle *media.Stream) bool {
+	if subtitle == nil || profile == nil {
+		return false
+	}
+	switch strings.ToLower(subtitle.Codec) {
+	case "ass", "ssa":
+		if !profileDeclaresFeature(profile, FeatureClientASSV1) {
+			return false
+		}
+		method, format := selectExternalSubtitle(source, profile, subtitle)
+		return method == SubtitleDeliveryMethodExternal && (format == "ass" || format == "ssa")
+	case "hdmv_pgs_subtitle":
+		if !profileDeclaresFeature(profile, FeatureClientPGSV1) {
+			return false
+		}
+		method, format := selectExternalSubtitle(source, profile, subtitle)
+		return method == SubtitleDeliveryMethodExternal && format == "sup"
+	default:
+		return false
+	}
 }
 
 func configureEncodedSubtitle(plan *transcode.Plan, source Source, subtitle *media.Stream, policies ...ConversionLimits) *Reason {
