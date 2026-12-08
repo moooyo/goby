@@ -92,7 +92,7 @@ function StageResult({ stage }: { stage: MediaDiagnosticStage }) {
     </Box>
     {evidence?.HardwarePixelFormat && <Typography variant="body2" style={{ marginTop: 12 }}>Decoder format reported by FFmpeg: {evidence.HardwarePixelFormat}</Typography>}
     {stage.Code && <Typography variant="body2" color="text.secondary" style={{ marginTop: 12, overflowWrap: 'anywhere' }}>{stage.Code.replaceAll('_', ' ')}</Typography>}
-    {(stage.Video || stage.Audio || stage.Verification?.Evidence) && <Accordion disableGutters elevation={0} style={{ marginTop: 8 }}>
+    {(stage.Video || stage.Audio || stage.Verification?.Evidence) && <Accordion style={{ marginTop: 8 }}>
       <AccordionSummary expandIcon={<ExpandMoreRounded />} style={{ paddingLeft: 0, paddingRight: 0 }}><Typography variant="body2">Content and output details</Typography></AccordionSummary>
       <AccordionDetails style={{ paddingLeft: 0, paddingRight: 0, paddingTop: 0 }}><Stack spacing={1}>
         {video && <>

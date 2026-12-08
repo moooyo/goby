@@ -130,7 +130,7 @@ export function CollectionDialog({ collectionId, onClose, onSaved, onNavigationG
   }
   const title = id ? `Manage ${label}` : `Create ${label}`;
   return <>
-    <Dialog open fullWidth maxWidth="sm" className="ac-collection-dialog" onClose={() => request('close')} aria-label={t(title)} PaperProps={{ style: { width: 'min(540px, 100vw)' } }}>
+    <Dialog open fullWidth maxWidth="sm" className="ac-collection-dialog" onClose={() => request('close')} aria-label={t(title)} slotProps={{ paper: { style: { width: 'min(540px, 100vw)' } } }}>
       <Box component="form" onSubmit={(event: FormEvent<HTMLFormElement>) => void save(event)}>
         <DialogTitle id="manage-collection-title"><span className="ac-collection-eyebrow">{t(title)}</span><strong className="ac-collection-title" translate="no">{draft.Name.trim() || saved?.Name || t('Untitled collection')}</strong><span className="ac-collection-subtitle">{id ? formatCount(saved?.ChildCount ?? 0, 'item', 'items') : formatCount(selected.length, 'draft item', 'draft items')}</span></DialogTitle>
         <DialogContent aria-busy={loading || Boolean(busy)}><Stack spacing={2.5} style={{ paddingTop: 8 }}>

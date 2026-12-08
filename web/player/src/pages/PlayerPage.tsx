@@ -13,6 +13,7 @@ import { subtitleStyles } from '../lib/subtitleStyles';
 import { bindNativeHLSSubtitles, loadDirectSubtitleTrack, loadHLSExternalText, subtitleCueText, subtitleFragmentLoader } from '../lib/subtitlePlayback';
 import { isPlayableSubtitle, loadItemPreferences, resolveItemPreferences, setItemPreferences } from '../lib/preferences';
 import { IntroCreditsController, type IntroCreditsState } from '../lib/playback/IntroCreditsController';
+import { canSwitchAudioInPlace, normalizeNativeAudioTracks, switchAudioInPlace, switchNativeAudioInPlace, type NativeAudioTrackListLike } from '../lib/playback/multiaudio';
 import { ProgressReporter } from '../lib/playback/ProgressReporter';
 import { PgsCanvasRenderer } from '../lib/subtitles/pgs/PgsCanvasRenderer';
 import { SubtitleController } from '../lib/subtitles/SubtitleController';
@@ -1131,6 +1132,35 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
         void active.reporter.reportProgress('SubtitleTrackChange', { positionSec: pos });
       }
       return;
+    }
+    if (!error && active && !active.reporter.isStopped && patch.audioStreamIndex !== undefined && Object.keys(patch).length === 1) {
+      const sourceAudioStreams = active.session.source.MediaStreams?.filter((stream) => stream.Type === 'Audio') ?? [];
+      const targetAudioStream = sourceAudioStreams.find((stream) => stream.Index === patch.audioStreamIndex);
+      if (targetAudioStream) {
+        const hls = hlsRef.current;
+        const video = videoRef.current;
+        const nativeAudioTracks = (video as (HTMLVideoElement & { audioTracks?: NativeAudioTrackListLike }) | null)?.audioTracks;
+        const switchedResult = hls
+          ? (() => {
+            const trackIndex = canSwitchAudioInPlace(hls.audioTracks, targetAudioStream, sourceAudioStreams);
+            return trackIndex >= 0 ? switchAudioInPlace(hls, trackIndex, { stream: targetAudioStream }) : null;
+          })()
+          : isHLSPlayback(active.session) && nativeAudioTracks
+            ? (() => {
+              const trackIndex = canSwitchAudioInPlace(normalizeNativeAudioTracks(nativeAudioTracks), targetAudioStream, sourceAudioStreams);
+              return trackIndex >= 0 ? switchNativeAudioInPlace(nativeAudioTracks, trackIndex, { stream: targetAudioStream }) : null;
+            })()
+            : null;
+        if (switchedResult?.switched) {
+          active.selection = next;
+          active.reporter.updateSelection(next);
+          if (active.reporter.isStarted && !hlsOpening.current && !active.startupRecovery?.pending && video && !video.seeking && Number.isFinite(video.currentTime)) {
+            const pos = clamp(video.currentTime, 0, duration || Number.MAX_SAFE_INTEGER);
+            void active.reporter.reportProgress(switchedResult.metadata.eventName, { positionSec: pos });
+          }
+          return;
+        }
+      }
     }
     const preserve = active ? active.nativeFiniteHLS : preserveNativeSelection.current;
     const at = active?.reporter.isStarted && (!preserve || !videoRef.current?.seeking) ? active.reporter.position : requestedPosition.current;

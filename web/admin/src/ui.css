@@ -7,11 +7,8 @@
 .goby-type-body2{font-size:12.5px;line-height:1.6}
 .goby-type-caption{font-size:11.5px;line-height:1.5}
 .goby-type-overline{font-size:10.5px;line-height:1.5;font-weight:600;letter-spacing:.13em;text-transform:uppercase}
-.goby-type-gutter{margin-bottom:.55em}
-.goby-nowrap{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .goby-paper{background:var(--s1);border-radius:14px;color:var(--ink)}
 .goby-paper-outlined{border:1px solid var(--line)}
-.goby-square{border-radius:0}
 .goby-full-width{width:100%}
 .goby-button,.goby-icon-button,.goby-menu-item,.goby-tab,.goby-segment,.goby-list-button{appearance:none;box-sizing:border-box;font-family:inherit;text-decoration:none;cursor:pointer;transition:background-color .15s ease,border-color .15s ease,color .15s ease;flex-shrink:0}
 .goby-button{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:34px;padding:6px 15px;border:1px solid transparent;border-radius:999px;background:transparent;color:var(--acc-ink);font-size:12.5px;font-weight:650;line-height:20px;white-space:nowrap;text-align:center}
@@ -39,7 +36,6 @@
 .goby-button:disabled,.goby-icon-button:disabled,.goby-button[aria-disabled=true],.goby-menu-item:disabled,.goby-tab:disabled,.goby-segment:disabled,.goby-list-button:disabled{opacity:.42;cursor:default;filter:none;pointer-events:none}
 .goby-button:focus-visible,.goby-icon-button:focus-visible,.goby-menu-item:focus-visible,.goby-tab:focus-visible,.goby-segment:focus-visible,.goby-list-button:focus-visible{outline:2px solid var(--acc);outline-offset:3px}
 .goby-divider{height:0;width:100%;margin:0;border:0;border-top:1px solid var(--line);align-self:stretch;flex-shrink:0}
-.goby-divider-vertical{width:0;height:auto;border-top:0;border-left:1px solid var(--line)}
 .goby-chip{display:inline-flex;align-items:center;gap:5px;width:fit-content;max-width:100%;padding:2px 7px;border:1px solid transparent;border-radius:5px;background:var(--s3);color:var(--ink2);font-size:11px;line-height:18px;font-weight:500;vertical-align:middle;white-space:nowrap}
 .goby-chip.goby-small{padding:1px 6px;font-size:10.5px;line-height:17px}
 .goby-chip .MuiChip-label{min-width:0;overflow:hidden;text-overflow:ellipsis}
@@ -191,9 +187,6 @@ select.goby-input option{background:var(--s2);color:var(--ink);font-size:13px}
 .MuiListItemText-secondary{font-size:11.5px;color:var(--ink3)}
 .goby-link{color:var(--acc-ink);text-decoration:none;font:inherit;cursor:pointer}
 .goby-link:hover{text-decoration:underline}
-.goby-standalone-select{display:flex;flex-direction:column;gap:6px;min-width:0}
-.goby-standalone-select>.goby-input{border:1px solid var(--line2);border-radius:10px;background-color:var(--s2)}
-.goby-standalone-select>.goby-input:focus{border-color:var(--acc);box-shadow:0 0 0 3px var(--acc-soft)}
 .goby-autocomplete{position:relative;min-width:0}
 .goby-autocomplete-options{position:absolute;z-index:1700;top:calc(100% + 5px);left:0;right:0;max-height:240px;padding:4px;overflow:auto;background:var(--s2);border:1px solid var(--line2);border-radius:10px;box-shadow:0 10px 30px #0003}
 .goby-autocomplete-option,.goby-autocomplete-empty{padding:8px 10px;border-radius:6px;font-size:12.5px;color:var(--ink);cursor:pointer}

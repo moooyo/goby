@@ -94,7 +94,7 @@ function TopologyComparison({ binding }: { binding: RootBinding }) {
           const after = observedBoundaries.get(path);
           const change = difference(before, after, observed);
           return (
-            <Accordion key={path} disableGutters defaultExpanded={change !== 'Unchanged'} style={{ border: '1px solid var(--line)', boxShadow: 'none', marginBottom: 8, minWidth: 0 }}>
+            <Accordion key={path} defaultExpanded={change !== 'Unchanged'} style={{ border: '1px solid var(--line)', boxShadow: 'none', marginBottom: 8, minWidth: 0 }}>
               <AccordionSummary expandIcon={<ExpandMoreRounded />}>
                 <Typography variant="body2" style={{ ...mono, flex: 1 }}>{path}</Typography>
                 <Chip size="small" variant="outlined" label={change} color={['Added', 'Removed', 'Changed'].includes(change) ? 'warning' : 'default'} style={{ flexShrink: 0 }} />

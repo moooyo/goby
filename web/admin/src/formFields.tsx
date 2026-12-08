@@ -19,7 +19,6 @@ export function PasswordField(props: TextFieldProps) {
               <IconButton
                 type="button"
                 size="small"
-                edge="end"
                 aria-label={visible ? 'Hide password' : 'Show password'}
                 aria-pressed={visible}
                 disabled={props.disabled}

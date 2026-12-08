@@ -18,7 +18,7 @@ const pollActiveOperations = (result: MediaOperationPage) => result.Items.some(m
 
 function Identifier({ value }: { value: string }) {
   const abbreviated = value.length > 20 ? `${value.slice(0, 8)}\u2026${value.slice(-6)}` : value;
-  return <Tooltip title={value} describeChild><Typography component="span" variant="caption" className="mono" tabIndex={0} style={{ overflowWrap: 'anywhere' }}>{abbreviated}</Typography></Tooltip>;
+  return <Tooltip title={value}><Typography component="span" variant="caption" className="mono" tabIndex={0} style={{ overflowWrap: 'anywhere' }}>{abbreviated}</Typography></Tooltip>;
 }
 
 function OperationRow({ operation, onOpen }: { operation: MediaOperation; onOpen: () => void }) {

@@ -131,7 +131,7 @@ export function OnlineSourcesDialog({ itemId, onClose, onSaved, onNavigationGuar
         {notice && <Alert severity="success">{notice}</Alert>}
         {detail && providers && <>
           {tab === 'metadata' && <Alert severity="info">Online metadata updates automatic values. Manual overrides and locked fields remain in effect. Review the selected match before applying it.</Alert>}
-          <Tabs value={tab} onChange={(_event, value: SourceTab) => changeTab(value)} aria-label="Online source types" variant="scrollable" allowScrollButtonsMobile>
+          <Tabs value={tab} onChange={(_event, value: SourceTab) => changeTab(value)} aria-label="Online source types" variant="scrollable">
             <Tab value="metadata" label="Metadata" id="source-metadata-tab" aria-controls="source-metadata-panel" disabled={Boolean(busy) || artworkBusy} />
             <Tab value="images" label="Images" id="source-images-tab" aria-controls="source-images-panel" disabled={Boolean(busy) || artworkBusy} />
             <Tab value="subtitles" label="Subtitles" id="source-subtitles-tab" aria-controls="source-subtitles-panel" disabled={Boolean(busy) || artworkBusy} />

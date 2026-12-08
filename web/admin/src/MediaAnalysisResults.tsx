@@ -147,7 +147,7 @@ export function MediaAnalysisResults({ libraries, disabled, refresh, currentUser
       <TableContainer className="goby-show-md" style={{ borderRadius: 0 }}>
         <Table aria-label="Media analysis items">
           <TableHead><TableRow><TableCell style={{ width: '36%' }}>{t('Item')}</TableCell><TableCell style={{ width: '26%' }}>{t('Intro analysis')}</TableCell><TableCell>{t('Seek previews')}</TableCell><TableCell>{t('Credits markers')}</TableCell></TableRow></TableHead>
-          <TableBody>{data.Items.map((item) => <TableRow key={item.Id} hover>
+          <TableBody>{data.Items.map((item) => <TableRow key={item.Id}>
             <TableCell component="th" scope="row"><Button disabled={disabled} onClick={() => setDetail(item.Id)} aria-label={t('View analysis for {name}', { name: item.Name })} style={{ color: 'var(--ink)', display: 'block', minHeight: 0, minWidth: 0, padding: 0, borderRadius: 2, textAlign: 'left', overflowWrap: 'anywhere', fontSize: 13, fontWeight: 600 }}>{item.Name || 'Untitled media'}</Button><Typography component="div" variant="caption" color="text.secondary" style={{ marginTop: 2 }}>{libraries?.find((library) => library.Id === item.LibraryId)?.Name ?? 'Unknown library'} · {item.Type}</Typography></TableCell>
             <TableCell><IntroStatus item={item} /></TableCell><TableCell><PreviewStatus previews={item.Previews} /></TableCell><TableCell>{['Movie', 'Episode'].includes(item.Type) && <Button disabled={disabled} onClick={() => setCreditsItem(item)} aria-label={t('View credits markers for {name}', { name: item.Name })}>Review and detect</Button>}</TableCell>
           </TableRow>)}</TableBody>

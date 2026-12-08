@@ -294,7 +294,7 @@ function BackupPolicyDrawer({ onClose, onSaved, onNavigationGuardChange }: {
               slotProps={{ htmlInput: { min: 1, max: 30, step: 1, inputMode: 'numeric' } }} />
             <p className="backup-policy-note">{t('Retention removes only completed automatic backups created by this deployment. Manual and imported backups are kept.')}</p>
             <FormControlLabel control={<Switch id="backup-policy-images" checked={draft.includeImages} disabled={disabled} onChange={(event) => change({ includeImages: event.target.checked })}
-              inputProps={{ 'aria-describedby': 'backup-policy-images-note' }} />} label="Include library images and avatars" />
+              slotProps={{ input: { 'aria-describedby': 'backup-policy-images-note' } }} />} label="Include library images and avatars" />
             <p id="backup-policy-images-note" className="backup-policy-note">{t(draft.includeImages
               ? 'Include uploaded and downloaded library images, cached embedded covers, user avatars, and manual image overrides.'
               : 'Library images, cached covers, user avatars, and manual image overrides will be excluded. Restore will use source-folder images when available.')}</p>

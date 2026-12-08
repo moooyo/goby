@@ -297,7 +297,7 @@ export function MediaAnalysisPage({ currentUserId, onTasks, onTaskRun, onLibrari
     </section>}
 
     <section className="analysis-results" aria-label={t('Media analysis results')}>
-      <Tabs value={resultsTab} onChange={(_, value: 'analysis' | 'waveform' | 'subtitle-timeline') => setResultsTab(value)} aria-label={t('Media analysis result types')} variant="scrollable" scrollButtons="auto" style={{ marginBottom: 16 }}>
+      <Tabs value={resultsTab} onChange={(_, value: 'analysis' | 'waveform' | 'subtitle-timeline') => setResultsTab(value)} aria-label={t('Media analysis result types')} variant="scrollable" style={{ marginBottom: 16 }}>
         <Tab id="analysis-results-tab" value="analysis" label={t('Intro and seek previews')} aria-controls="analysis-results-panel" disabled={waveformActivity.busy || subtitleTimelineActivity.busy} />
         <Tab id="waveform-results-tab" value="waveform" label={t('Audio waveforms')} aria-controls="waveform-results-panel" disabled={locked || backgroundState.busy || creditsActivity.busy || subtitleTimelineActivity.busy} />
         <Tab id="subtitle-timeline-results-tab" value="subtitle-timeline" label={t('Subtitle timelines')} aria-controls="subtitle-timeline-results-panel" disabled={locked || backgroundState.busy || creditsActivity.busy || waveformActivity.busy} />

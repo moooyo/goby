@@ -3121,13 +3121,40 @@ function dynamicTranslation(text: string, language: AdminLanguage): string | und
   return undefined;
 }
 
+const chineseLookup = new Map<string, string>(Object.entries(chinese));
+const englishLookup = new Map<string, string>(Object.entries(english));
+const MAX_TRANSLATION_CACHE_SIZE = 2048;
+const translationCaches: Record<AdminLanguage, Map<string, string>> = {
+  zh: new Map(),
+  en: new Map(),
+};
+
+function cacheTranslation(cache: Map<string, string>, key: string, value: string): string {
+  if (cache.size >= MAX_TRANSLATION_CACHE_SIZE) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, value);
+  return value;
+}
+
 export function translateText(text: string, language: AdminLanguage): string {
+  if (!text) return text;
+  const dict = language === 'zh' ? chineseLookup : englishLookup;
+  const direct = dict.get(text);
+  if (direct !== undefined) return direct;
+  const cache = translationCaches[language];
+  const cached = cache.get(text);
+  if (cached !== undefined) return cached;
   const value = text.trim();
-  if (!value) return text;
-  const translated = language === 'zh' ? chinese[value] ?? dynamicTranslation(value, language) : english[value] ?? dynamicTranslation(value, language);
-  if (!translated || translated === value) return text;
+  if (!value) return cacheTranslation(cache, text, text);
+  const translated = (value !== text ? dict.get(value) : undefined) ?? dynamicTranslation(value, language);
+  if (!translated || translated === value) return cacheTranslation(cache, text, text);
   const start = text.indexOf(value);
-  return start === 0 && value.length === text.length ? translated : `${text.slice(0, start)}${translated}${text.slice(start + value.length)}`;
+  const result = start === 0 && value.length === text.length
+    ? translated
+    : `${text.slice(0, start)}${translated}${text.slice(start + value.length)}`;
+  return cacheTranslation(cache, text, result);
 }
 
 function currentAdminLanguage(): AdminLanguage {

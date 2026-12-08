@@ -30,7 +30,7 @@ export interface TextFieldProps extends UIProps {
 }
 export interface ChipProps extends UIProps { color?: 'default' | 'primary' | 'secondary' | 'success' | 'warning' | 'error' | 'info'; }
 
-const ignored = new Set(['component', 'variant', 'color', 'size', 'align', 'alignItems', 'justifyContent', 'direction', 'spacing', 'divider', 'elevation', 'square', 'fullWidth', 'maxWidth', 'fullScreen', 'edge', 'startIcon', 'endIcon', 'slotProps', 'InputProps', 'inputProps', 'FormHelperTextProps', 'noWrap', 'gutterBottom', 'paragraph', 'label', 'helperText', 'error', 'select', 'multiline', 'minRows', 'maxRows', 'inputRef', 'loading', 'exclusive', 'scrollButtons', 'allowScrollButtonsMobile', 'icon', 'disableGutters', 'disablePadding', 'primary', 'secondary', 'PaperProps', 'disableEscapeKeyDown', 'disableRestoreFocus', 'anchorEl', 'anchorOrigin', 'renderValue', 'labelId', 'onDelete', 'deleteIcon', 'autoHideDuration', 'action', 'severity', 'in', 'orientation', 'expanded', 'defaultExpanded', 'expandIcon', 'rowsPerPageOptions', 'labelRowsPerPage', 'labelDisplayedRows', 'onPageChange', 'onRowsPerPageChange', 'showFirstButton', 'showLastButton', 'count', 'page', 'rowsPerPage', 'SelectProps', 'children', 'control', 'labelPlacement', 'selected', 'hover', 'input', 'indeterminate', 'describeChild']);
+const ignored = new Set(['component', 'variant', 'color', 'size', 'align', 'alignItems', 'justifyContent', 'direction', 'spacing', 'divider', 'fullWidth', 'maxWidth', 'fullScreen', 'startIcon', 'endIcon', 'slotProps', 'label', 'helperText', 'error', 'select', 'multiline', 'minRows', 'maxRows', 'inputRef', 'exclusive', 'icon', 'primary', 'secondary', 'disableEscapeKeyDown', 'anchorEl', 'onDelete', 'autoHideDuration', 'action', 'severity', 'in', 'expanded', 'defaultExpanded', 'expandIcon', 'rowsPerPageOptions', 'labelRowsPerPage', 'labelDisplayedRows', 'onPageChange', 'onRowsPerPageChange', 'count', 'page', 'rowsPerPage', 'children', 'control', 'labelPlacement', 'selected', 'indeterminate']);
 function nativeProps(props: UIProps): Record<string, any> {
   const result: Record<string, any> = {};
   for (const [key, value] of Object.entries(props)) {
@@ -42,14 +42,23 @@ function cx(...values: (string | false | undefined)[]) { return values.filter(Bo
 function preservesTranslation(props: Record<string, unknown>) {
   return props.translate === 'no' || props['data-no-translate'] !== undefined && props['data-no-translate'] !== false;
 }
+function translateContent(node: ReactNode, language: 'zh' | 'en', preserve: boolean): ReactNode {
+  if (preserve || node == null || typeof node === 'boolean' || typeof node === 'number') return node;
+  if (typeof node === 'string') return translateText(node, language);
+  return translateNode(node, language);
+}
 function usePresentation(props: UIProps, className: string, defaultStyle?: CSSProperties) {
   const { t, language } = useTranslation();
   const attributes = nativeProps(props);
   const preserveContent = preservesTranslation(props);
-  if (!preserveContent) for (const name of ['aria-label', 'title', 'placeholder']) if (typeof attributes[name] === 'string') attributes[name] = t(attributes[name]);
+  if (!preserveContent) {
+    if (typeof attributes['aria-label'] === 'string') attributes['aria-label'] = translateText(attributes['aria-label'], language);
+    if (typeof attributes.title === 'string') attributes.title = translateText(attributes.title, language);
+    if (typeof attributes.placeholder === 'string') attributes.placeholder = translateText(attributes.placeholder, language);
+  }
   attributes.className = cx(className, props.className);
-  attributes.style = { ...defaultStyle, ...props.style };
-  return { attributes, content: preserveContent ? props.children : translateNode(props.children, language), t, language, preserveContent };
+  if (defaultStyle || props.style) attributes.style = { ...defaultStyle, ...props.style };
+  return { attributes, content: translateContent(props.children, language, preserveContent), t, language, preserveContent };
 }
 function plainText(node: ReactNode): string {
   if (node == null || typeof node === 'boolean') return '';
@@ -124,12 +133,12 @@ export function Stack(props: UIProps) {
 }
 export function Typography(props: UIProps) {
   const variant = props.variant ?? 'body1';
-  const { attributes, content } = usePresentation(props, cx('goby-type MuiTypography-root', `goby-type-${variant}`, props.noWrap && 'goby-nowrap', props.gutterBottom && 'goby-type-gutter'), { color: themeColor(props.color), textAlign: props.align });
-  const component = props.component ?? (props.paragraph ? 'p' : /^h[1-6]$/.test(variant) ? variant : variant === 'caption' || variant === 'overline' ? 'span' : 'p');
+  const { attributes, content } = usePresentation(props, cx('goby-type MuiTypography-root', `goby-type-${variant}`), { color: themeColor(props.color), textAlign: props.align });
+  const component = props.component ?? (/^h[1-6]$/.test(variant) ? variant : variant === 'caption' || variant === 'overline' ? 'span' : 'p');
   return createElement(component, { ...attributes, ref: props.ref }, content);
 }
 export function Paper(props: UIProps) {
-  const { attributes, content } = usePresentation(props, cx('goby-paper MuiPaper-root', props.variant === 'outlined' && 'goby-paper-outlined', props.square && 'goby-square'));
+  const { attributes, content } = usePresentation(props, cx('goby-paper MuiPaper-root', props.variant === 'outlined' && 'goby-paper-outlined'));
   return createElement(props.component ?? 'div', { ...attributes, ref: props.ref }, content);
 }
 export function Button(props: UIProps) {
@@ -145,13 +154,13 @@ export function IconButton(props: UIProps) {
   return createElement(props.component ?? (props.href ? 'a' : 'button'), { ...attributes, ref: props.ref, type: props.type ?? (props.href ? undefined : 'button') }, content);
 }
 export function Divider(props: UIProps) {
-  const { attributes, content } = usePresentation(props, cx('goby-divider MuiDivider-root', props.orientation === 'vertical' && 'goby-divider-vertical'));
-  return content ? <div {...attributes} role="separator">{content}</div> : <hr {...attributes} aria-orientation={props.orientation ?? 'horizontal'} />;
+  const { attributes, content } = usePresentation(props, 'goby-divider MuiDivider-root');
+  return content ? <div {...attributes} role="separator">{content}</div> : <hr {...attributes} aria-orientation="horizontal" />;
 }
 export function Chip(props: ChipProps) {
   const { attributes, content, t, language, preserveContent } = usePresentation(props, cx('goby-chip MuiChip-root', `goby-tone-${props.color ?? 'default'}`, props.size === 'small' && 'goby-small', props.variant === 'outlined' && 'goby-chip-outlined'));
-  const label = props.label === undefined ? content : preserveContent ? props.label : translateNode(props.label, language);
-  return <span {...attributes}>{props.icon && <span className="goby-chip-icon" aria-hidden="true">{props.icon}</span>}<span className="MuiChip-label">{label}</span>{props.onDelete && <button className="goby-chip-delete" type="button" disabled={props.disabled} aria-label={t(`Remove ${plainText(props.label)}`)} onClick={props.onDelete}>{props.deleteIcon ?? '×'}</button>}</span>;
+  const label = props.label === undefined ? content : translateContent(props.label, language, preserveContent);
+  return <span {...attributes}>{props.icon && <span className="goby-chip-icon" aria-hidden="true">{props.icon}</span>}<span className="MuiChip-label">{label}</span>{props.onDelete && <button className="goby-chip-delete" type="button" disabled={props.disabled} aria-label={t(`Remove ${plainText(props.label)}`)} onClick={props.onDelete}>×</button>}</span>;
 }
 export function InputAdornment(props: UIProps) {
   const { attributes, content } = usePresentation(props, cx('goby-input-adornment MuiInputAdornment-root', props.position === 'end' && 'goby-adornment-end'));
@@ -165,9 +174,9 @@ export function TextField(props: TextFieldProps) {
   const { attributes, t, language, preserveContent } = usePresentation(props, cx('goby-field MuiFormControl-root MuiTextField-root', props.error && 'Mui-error', props.disabled && 'Mui-disabled', props.fullWidth && 'goby-full-width', props.multiline && 'goby-multiline', props.select && 'goby-select-field'));
   const form = useContext(FormContext);
   const disabled = props.disabled ?? form.disabled;
-  const html = { ...props.inputProps, ...props.slotProps?.htmlInput };
-  const inputOptions = { ...props.InputProps, ...props.slotProps?.input };
-  const selectOptions = props.slotProps?.select ?? props.SelectProps ?? {};
+  const html = props.slotProps?.htmlInput ?? {};
+  const inputOptions = props.slotProps?.input ?? {};
+  const selectOptions = props.slotProps?.select ?? {};
   const helperId = props.helperText ? `${id}-helper-text` : undefined;
   const describedBy = [html['aria-describedby'], selectOptions['aria-describedby'], helperId].filter(Boolean).join(' ') || undefined;
   const inputAttributes: Record<string, any> = {
@@ -185,7 +194,7 @@ export function TextField(props: TextFieldProps) {
     delete inputAttributes.value;
     delete inputAttributes.defaultValue;
   } else if (props.defaultValue !== undefined && props.value === undefined) delete inputAttributes.value;
-  const label = preserveContent ? props.label : translateNode(props.label, language);
+  const label = translateContent(props.label, language, preserveContent);
   const options = nativeOptions(props.children, language, preserveContent);
   for (const key of ['id', 'name', 'value', 'defaultValue', 'required', 'disabled', 'autoFocus', 'autoComplete', 'placeholder', 'onChange', 'onFocus', 'onBlur', 'onKeyDown', 'type', 'rows', 'readOnly']) delete attributes[key];
   return <div {...attributes}>
@@ -197,7 +206,7 @@ export function TextField(props: TextFieldProps) {
           : <input {...inputAttributes} type={props.type ?? 'text'} className="goby-input MuiInputBase-input" />}
       {inputOptions.endAdornment}
     </div>
-    {props.helperText != null && <div id={helperId} {...props.FormHelperTextProps} {...props.slotProps?.formHelperText} className={cx('goby-field-help MuiFormHelperText-root', props.error && 'Mui-error')} aria-live={props.error ? 'polite' : props.slotProps?.formHelperText?.['aria-live']}>{preserveContent ? props.helperText : translateNode(props.helperText, language)}</div>}
+    {props.helperText != null && <div id={helperId} {...props.slotProps?.formHelperText} className={cx('goby-field-help MuiFormHelperText-root', props.error && 'Mui-error')} aria-live={props.error ? 'polite' : props.slotProps?.formHelperText?.['aria-live']}>{translateContent(props.helperText, language, preserveContent)}</div>}
   </div>;
 }
 export function FormControl(props: UIProps) {
@@ -211,7 +220,7 @@ export function FormLabel(props: UIProps) {
 export function FormControlLabel(props: UIProps) {
   const { attributes, language, preserveContent } = usePresentation(props, cx('goby-control-label MuiFormControlLabel-root', props.disabled && 'Mui-disabled'));
   const control = isValidElement<UIProps>(props.control) ? cloneElement(props.control, { disabled: props.control.props.disabled ?? props.disabled }) : props.control;
-  const label = preserveContent ? props.label : translateNode(props.label, language);
+  const label = translateContent(props.label, language, preserveContent);
   return <label {...attributes}>{props.labelPlacement === 'start' && <span className="MuiFormControlLabel-label">{label}</span>}{control}{props.labelPlacement !== 'start' && <span className="MuiFormControlLabel-label">{label}</span>}</label>;
 }
 const RadioContext = createContext<{ name?: string; value?: any; onChange?: UIProps['onChange'] }>({});
@@ -219,14 +228,14 @@ function CheckControl({ kind, ...props }: UIProps & { kind: 'checkbox' | 'radio'
   const { attributes, t, preserveContent } = usePresentation(props, cx(`goby-check-control goby-${kind}`, `Mui${kind === 'switch' ? 'Switch' : kind === 'radio' ? 'Radio' : 'Checkbox'}-root`, props.disabled && 'Mui-disabled'));
   const radio = useContext(RadioContext);
   const form = useContext(FormContext);
-  const input = props.slotProps?.input ?? props.inputProps ?? {};
+  const input = props.slotProps?.input ?? {};
   const id = useId();
   const ref = useRef<HTMLInputElement>(null);
   useLayoutEffect(() => { if (ref.current) ref.current.indeterminate = Boolean(props.indeterminate); }, [props.indeterminate]);
   const checked = kind === 'radio' && props.checked === undefined ? radio.value === props.value : props.checked;
   const disabled = props.disabled ?? form.disabled;
   const inputProps = { ...input, type: kind === 'radio' ? 'radio' : 'checkbox', id: props.id ?? input.id ?? id, disabled, checked, defaultChecked: props.defaultChecked, name: props.name ?? radio.name, value: props.value, onChange: (event: React.ChangeEvent<HTMLInputElement>) => { props.onChange?.(event, event.target.checked); if (kind === 'radio') radio.onChange?.(event, event.target.value); }, role: kind === 'switch' ? 'switch' : undefined, 'aria-checked': props.indeterminate ? 'mixed' as const : checked, 'aria-label': input['aria-label'] ? preserveContent ? input['aria-label'] : t(input['aria-label']) : attributes['aria-label'], ref: (node: HTMLInputElement | null) => { ref.current = node; setRef(props.inputRef, node); } };
-  for (const key of ['checked', 'defaultChecked', 'name', 'value', 'disabled', 'id', 'onChange', 'indeterminate', 'inputRef', 'labelPlacement', 'control']) delete attributes[key];
+  for (const key of ['checked', 'defaultChecked', 'name', 'value', 'disabled', 'id', 'onChange']) delete attributes[key];
   return <span {...attributes}><input {...inputProps} /><span className={`goby-${kind}-visual`} aria-hidden="true">{kind === 'checkbox' && (props.indeterminate ? '−' : '✓')}</span></span>;
 }
 export function Checkbox(props: UIProps) { return <CheckControl {...props} kind="checkbox" />; }
@@ -264,7 +273,7 @@ export function Dialog(props: UIProps) {
   const onClose = useRef(props.onClose);
   onClose.current = props.onClose;
   const { attributes, content } = usePresentation(props, cx('goby-dialog MuiDialog-paper', props.maxWidth === 'xs' || props.role === 'alertdialog' || props.centered || props['data-layout'] === 'modal' ? 'goby-dialog-center' : 'goby-dialog-sheet', props.fullScreen && 'goby-dialog-fullscreen'));
-  const paperStyle: CSSProperties | undefined = props.slotProps?.paper?.style ?? props.PaperProps?.style;
+  const paperStyle: CSSProperties | undefined = props.slotProps?.paper?.style;
   useLayoutEffect(() => {
     const dialog = ref.current;
     if (!dialog || !props.open) return;
@@ -274,8 +283,8 @@ export function Dialog(props: UIProps) {
     if (document.activeElement instanceof HTMLElement && dialog.contains(document.activeElement)) dialogLastFocus.set(dialog, document.activeElement);
     const request = (event: Event) => { if (event.target !== dialog) return; event.preventDefault(); if (!props.disableEscapeKeyDown) onClose.current?.(event, 'escapeKeyDown'); };
     dialog.addEventListener('cancel', request);
-    return () => { dialog.removeEventListener('cancel', request); dialog.removeEventListener('focusin', rememberFocus); if (dialog.open) dialog.close(); if (!props.disableRestoreFocus) restoreDialogFocus(dialog, returnFocus.current); };
-  }, [props.open, props.disableEscapeKeyDown, props.disableRestoreFocus]);
+    return () => { dialog.removeEventListener('cancel', request); dialog.removeEventListener('focusin', rememberFocus); if (dialog.open) dialog.close(); restoreDialogFocus(dialog, returnFocus.current); };
+  }, [props.open, props.disableEscapeKeyDown]);
   if (!props.open) return null;
   for (const key of ['open', 'onClose', 'centered']) delete attributes[key];
   const maxWidth = props.fullScreen ? '100vw' : props.maxWidth === 'xs' ? 440 : props.maxWidth === 'md' ? 760 : props.maxWidth === 'lg' ? 960 : props.maxWidth === 'xl' ? 1200 : 560;
@@ -303,7 +312,7 @@ const MenuContext = createContext(false);
 export function Menu(props: UIProps) {
   const ref = useRef<HTMLDivElement>(null);
   const { attributes, content } = usePresentation(props, 'goby-menu MuiMenu-paper');
-  const paperStyle: CSSProperties | undefined = props.slotProps?.paper?.style ?? props.PaperProps?.style;
+  const paperStyle: CSSProperties | undefined = props.slotProps?.paper?.style;
   useLayoutEffect(() => {
     if (!props.open || !ref.current) return;
     const anchor = props.anchorEl;
@@ -324,15 +333,14 @@ export function MenuItem(props: UIProps) {
   const isMenu = useContext(MenuContext);
   const { attributes, content } = usePresentation(props, cx('goby-menu-item MuiMenuItem-root', props.selected && 'Mui-selected'));
   if (!isMenu) return <option value={props.value} disabled={props.disabled}>{plainText(content)}</option>;
-  delete attributes.selected;
   return createElement(props.component ?? 'button', { ...attributes, type: 'button', role: props.role ?? 'menuitem', tabIndex: props.disabled ? -1 : 0 }, content);
 }
 export function Tooltip(props: UIProps) {
-  const { t, language } = useTranslation();
+  const { language } = useTranslation();
   const id = useId();
   const [visible, setVisible] = useState(false);
   const child = isValidElement<UIProps>(props.children) ? cloneElement(props.children, { 'aria-describedby': [props.children.props['aria-describedby'], visible ? id : undefined].filter(Boolean).join(' ') || undefined }) : props.children;
-  return <span className="goby-tooltip-anchor" onMouseEnter={() => setVisible(true)} onMouseLeave={() => setVisible(false)} onFocus={() => setVisible(true)} onBlur={() => setVisible(false)} onKeyDown={(event) => { if (event.key === 'Escape' && visible) { event.preventDefault(); event.stopPropagation(); setVisible(false); } }}>{child}{visible && props.title && <span id={id} role="tooltip" className="goby-tooltip">{preservesTranslation(props) ? props.title : typeof props.title === 'string' ? t(props.title) : translateNode(props.title, language)}</span>}</span>;
+  return <span className="goby-tooltip-anchor" onMouseEnter={() => setVisible(true)} onMouseLeave={() => setVisible(false)} onFocus={() => setVisible(true)} onBlur={() => setVisible(false)} onKeyDown={(event) => { if (event.key === 'Escape' && visible) { event.preventDefault(); event.stopPropagation(); setVisible(false); } }}>{child}{visible && props.title && <span id={id} role="tooltip" className="goby-tooltip">{translateContent(props.title, language, preservesTranslation(props))}</span>}</span>;
 }
 
 const TableSection = createContext<'head' | 'body'>('body');
@@ -354,7 +362,6 @@ export function TableBody(props: UIProps) {
 }
 export function TableRow(props: UIProps) {
   const { attributes, content } = usePresentation(props, cx('MuiTableRow-root', props.selected && 'Mui-selected'));
-  delete attributes.hover; delete attributes.selected;
   return <tr {...attributes}>{content}</tr>;
 }
 export function TableCell(props: UIProps) {
@@ -373,7 +380,7 @@ export function TablePagination(props: PaginationProps) {
   const from = props.count === 0 ? 0 : props.page * props.rowsPerPage + 1;
   const to = props.count === -1 ? (props.page + 1) * props.rowsPerPage : Math.min(props.count, (props.page + 1) * props.rowsPerPage);
   const options = props.rowsPerPageOptions ?? [10, 25, 50];
-  return <div {...attributes}><div className="MuiTablePagination-toolbar">{options.length > 1 && <label>{t(props.labelRowsPerPage ?? 'Rows per page:')}<select value={props.rowsPerPage} disabled={props.disabled} onChange={(event) => props.onRowsPerPageChange?.(event as unknown as React.ChangeEvent<HTMLInputElement>)}>{options.map((entry: number | { label: string; value: number }) => <option key={typeof entry === 'number' ? entry : entry.value} value={typeof entry === 'number' ? entry : entry.value}>{typeof entry === 'number' ? entry : t(entry.label)}</option>)}</select></label>}<span className="goby-pagination-count">{props.labelDisplayedRows ? translateNode(props.labelDisplayedRows({ from, to, count: props.count, page: props.page }), language) : `${from}–${to} / ${props.count}`}</span><div className="goby-pagination-buttons">{props.showFirstButton && <button type="button" className="goby-icon-button" aria-label={t('Go to first page')} disabled={props.disabled || props.page === 0} onClick={(event) => props.onPageChange(event, 0)}>«</button>}<button type="button" className="goby-icon-button" aria-label={t('Go to previous page')} disabled={props.disabled || props.page === 0} onClick={(event) => props.onPageChange(event, props.page - 1)}>‹</button><button type="button" className="goby-icon-button" aria-label={t('Go to next page')} disabled={props.disabled || props.count !== -1 && to >= props.count} onClick={(event) => props.onPageChange(event, props.page + 1)}>›</button>{props.showLastButton && <button type="button" className="goby-icon-button" aria-label={t('Go to last page')} disabled={props.disabled || to >= props.count} onClick={(event) => props.onPageChange(event, Math.max(0, Math.ceil(props.count / props.rowsPerPage) - 1))}>»</button>}</div></div></div>;
+  return <div {...attributes}><div className="MuiTablePagination-toolbar">{options.length > 1 && <label>{t(props.labelRowsPerPage ?? 'Rows per page:')}<select value={props.rowsPerPage} disabled={props.disabled} onChange={(event) => props.onRowsPerPageChange?.(event as unknown as React.ChangeEvent<HTMLInputElement>)}>{options.map((entry: number | { label: string; value: number }) => <option key={typeof entry === 'number' ? entry : entry.value} value={typeof entry === 'number' ? entry : entry.value}>{typeof entry === 'number' ? entry : t(entry.label)}</option>)}</select></label>}<span className="goby-pagination-count">{props.labelDisplayedRows ? translateContent(props.labelDisplayedRows({ from, to, count: props.count, page: props.page }), language, false) : `${from}–${to} / ${props.count}`}</span><div className="goby-pagination-buttons"><button type="button" className="goby-icon-button" aria-label={t('Go to previous page')} disabled={props.disabled || props.page === 0} onClick={(event) => props.onPageChange(event, props.page - 1)}>‹</button><button type="button" className="goby-icon-button" aria-label={t('Go to next page')} disabled={props.disabled || props.count !== -1 && to >= props.count} onClick={(event) => props.onPageChange(event, props.page + 1)}>›</button></div></div></div>;
 }
 
 const TabsContext = createContext<{ value: any; onChange?: UIProps['onChange']; id: string }>({ value: 0, id: '' });
@@ -389,7 +396,7 @@ export function Tab(props: UIProps) {
   const { attributes, language, preserveContent } = usePresentation(props, cx('goby-tab MuiTab-root', selected && 'Mui-selected'));
   const component = props.component ?? 'button';
   delete attributes.value;
-  return createElement(component, { ...attributes, role: 'tab', type: component === 'button' ? 'button' : undefined, tabIndex: selected ? 0 : -1, 'aria-selected': selected, onClick: (event: React.MouseEvent) => { props.onClick?.(event); if (!event.defaultPrevented || component === 'a') tabs.onChange?.(event, props.value); } }, <>{props.icon && <span className="MuiTab-icon" aria-hidden="true">{props.icon}</span>}{preserveContent ? props.label : translateNode(props.label, language)}</>);
+  return createElement(component, { ...attributes, role: 'tab', type: component === 'button' ? 'button' : undefined, tabIndex: selected ? 0 : -1, 'aria-selected': selected, onClick: (event: React.MouseEvent) => { props.onClick?.(event); if (!event.defaultPrevented || component === 'a') tabs.onChange?.(event, props.value); } }, <>{props.icon && <span className="MuiTab-icon" aria-hidden="true">{props.icon}</span>}{translateContent(props.label, language, preserveContent)}</>);
 }
 const ToggleContext = createContext<{ value: any; exclusive?: boolean; disabled?: boolean; onChange?: UIProps['onChange'] }>({ value: null });
 export function ToggleButtonGroup(props: UIProps) {
@@ -401,7 +408,7 @@ export function ToggleButton(props: UIProps) {
   const group = useContext(ToggleContext);
   const selected = props.selected ?? (Array.isArray(group.value) ? group.value.includes(props.value) : group.value === props.value);
   const { attributes, content } = usePresentation(props, cx('goby-segment MuiToggleButton-root', selected && 'Mui-selected'));
-  delete attributes.value; delete attributes.selected;
+  delete attributes.value;
   return <button {...attributes} type="button" disabled={props.disabled ?? group.disabled} aria-pressed={selected} onClick={(event) => { props.onClick?.(event); const value = group.exclusive ? selected ? null : props.value : selected ? (group.value ?? []).filter((entry: unknown) => entry !== props.value) : [...(group.value ?? []), props.value]; group.onChange?.(event, value); }}>{content}</button>;
 }
 
@@ -415,7 +422,7 @@ export function Snackbar(props: UIProps) {
   useEffect(() => { if (!props.open || !props.autoHideDuration) return; const timer = setTimeout(() => onClose.current?.(undefined, 'timeout'), props.autoHideDuration); return () => clearTimeout(timer); }, [props.open, props.autoHideDuration, props.message]);
   if (!props.open) return null;
   delete attributes.open; delete attributes.message; delete attributes.onClose;
-  return createPortal(<div {...attributes} role={props.children ? undefined : 'status'}>{content ?? <span>{preserveContent ? props.message : translateNode(props.message, language)}</span>}{props.action}</div>, document.body);
+  return createPortal(<div {...attributes} role={props.children ? undefined : 'status'}>{content ?? <span>{translateContent(props.message, language, preserveContent)}</span>}{props.action}</div>, document.body);
 }
 export function Collapse(props: UIProps) {
   const { attributes, content } = usePresentation(props, 'goby-collapse MuiCollapse-root');
@@ -464,7 +471,6 @@ export function List(props: UIProps) {
 }
 export function ListItemButton(props: UIProps) {
   const { attributes, content } = usePresentation(props, cx('goby-list-button MuiListItemButton-root', props.selected && 'Mui-selected'));
-  delete attributes.selected;
   return createElement(props.component ?? 'button', { ...attributes, type: props.component ? undefined : 'button' }, content);
 }
 export function ListItemIcon(props: UIProps) {
@@ -473,22 +479,11 @@ export function ListItemIcon(props: UIProps) {
 }
 export function ListItemText(props: UIProps) {
   const { attributes, language, preserveContent } = usePresentation(props, 'goby-list-text MuiListItemText-root');
-  return <span {...attributes}><span className="MuiListItemText-primary">{preserveContent ? props.primary : translateNode(props.primary, language)}</span>{props.secondary && <span className="MuiListItemText-secondary">{preserveContent ? props.secondary : translateNode(props.secondary, language)}</span>}</span>;
+  return <span {...attributes}><span className="MuiListItemText-primary">{translateContent(props.primary, language, preserveContent)}</span>{props.secondary && <span className="MuiListItemText-secondary">{translateContent(props.secondary, language, preserveContent)}</span>}</span>;
 }
 export function Link(props: UIProps) {
   const { attributes, content } = usePresentation(props, 'goby-link MuiLink-root');
   return createElement(props.component ?? 'a', attributes, content);
-}
-
-interface SelectProps<T> extends UIProps { value?: T; onChange?: (event: { target: { value: T | string } }) => void; renderValue?: (value: T) => ReactNode; }
-export function Select<T = unknown>(props: SelectProps<T>) {
-  const { attributes, language, preserveContent } = usePresentation(props, 'goby-standalone-select MuiSelect-root');
-  const autoId = useId();
-  const id = props.id ?? autoId;
-  const label = props.labelId ? undefined : props.label ?? (isValidElement<UIProps>(props.input) ? props.input.props.label : undefined);
-  const values = props.multiple ? (Array.isArray(props.value) ? props.value : []) : props.value;
-  for (const key of ['input', 'value', 'onChange', 'multiple']) delete attributes[key];
-  return <div {...attributes}>{label != null && <label htmlFor={id} className="goby-field-label">{preserveContent ? label : translateNode(label, language)}</label>}<select id={id} className="goby-input MuiSelect-select" multiple={props.multiple} value={values as string | string[]} disabled={props.disabled} aria-labelledby={props.labelId} aria-label={attributes['aria-label']} onChange={(event) => { const next = props.multiple ? Array.from(event.currentTarget.selectedOptions, (option) => option.value) : event.target.value; props.onChange?.({ target: { value: next as T } }); }}>{nativeOptions(props.children, language, preserveContent)}</select></div>;
 }
 
 interface AutocompleteProps<T> extends Omit<UIProps, 'onChange'> {
@@ -548,6 +543,12 @@ export function Autocomplete<T = string>(props: AutocompleteProps<T>) {
   }, [open]);
   const renderTags = props.renderValue ?? props.renderTags;
   const tags = props.multiple && renderTags ? renderTags(current, ({ index }) => ({ key: index, disabled: Boolean(props.disabled), translate: preserve ? 'no' : undefined, onDelete: props.disabled ? undefined : () => props.onChange?.(null, current.filter((_entry: T, i: number) => i !== index), 'removeOption') })) : props.multiple ? current.map((value: T, index: number) => <Chip key={index} label={label(value)} translate={preserve ? 'no' : undefined} size="small" onDelete={props.disabled ? undefined : () => props.onChange?.(null, current.filter((_entry: T, i: number) => i !== index), 'removeOption')} />) : null;
+  const inputSlot: { startAdornment?: ReactNode; endAdornment?: ReactNode } = {
+    startAdornment: tags && <span className="goby-autocomplete-tags">{tags}</span>,
+  };
+  if (!props.disableClearable && !props.disabled && (inputValue || props.multiple && current.length || !props.multiple && current)) {
+    inputSlot.endAdornment = <span className="goby-input-adornment goby-adornment-end"><button type="button" className="goby-icon-button goby-small" aria-label={t('Clear')} onClick={(event) => { setInput(''); setHighlight(null); props.onInputChange?.(event, '', 'clear'); props.onChange?.(event, props.multiple ? [] : null, 'clear'); host.current?.querySelector('input')?.focus(); }}><CloseIcon /></button></span>;
+  }
   const params: TextFieldProps = {
     id, disabled: props.disabled, value: inputValue,
     onChange: (event) => { setInput(event.target.value); props.onInputChange?.(event, event.target.value, 'input'); setOpen(true); setHighlight(null); },
@@ -568,11 +569,10 @@ export function Autocomplete<T = string>(props: AutocompleteProps<T>) {
         event.preventDefault(); event.stopPropagation(); setOpen(false); setHighlight(null);
       }
     },
-    slotProps: { htmlInput: { role: 'combobox', 'aria-expanded': open && !props.disabled, 'aria-controls': `${id}-options`, 'aria-autocomplete': 'list', 'aria-activedescendant': open && !props.disabled && active >= 0 ? `${id}-option-${active}` : undefined, autoComplete: 'off' } },
-    InputProps: { startAdornment: tags && <span className="goby-autocomplete-tags">{tags}</span> },
+    slotProps: {
+      htmlInput: { role: 'combobox', 'aria-expanded': open && !props.disabled, 'aria-controls': `${id}-options`, 'aria-autocomplete': 'list', 'aria-activedescendant': open && !props.disabled && active >= 0 ? `${id}-option-${active}` : undefined, autoComplete: 'off' },
+      input: inputSlot,
+    },
   };
-  if (!props.disableClearable && !props.disabled && (inputValue || props.multiple && current.length || !props.multiple && current)) {
-    params.InputProps.endAdornment = <span className="goby-input-adornment goby-adornment-end"><button type="button" className="goby-icon-button goby-small" aria-label={t('Clear')} onClick={(event) => { setInput(''); setHighlight(null); props.onInputChange?.(event, '', 'clear'); props.onChange?.(event, props.multiple ? [] : null, 'clear'); host.current?.querySelector('input')?.focus(); }}><CloseIcon /></button></span>;
-  }
   return <div className={cx('goby-autocomplete', props.className)} style={props.style} ref={host} onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) { setOpen(false); setHighlight(null); } }}>{props.renderInput(params)}{open && !props.disabled && <div ref={listbox} className="goby-autocomplete-options" role="listbox" id={`${id}-options`}>{props.loading ? <div className="goby-autocomplete-empty">{t(props.loadingText ?? 'Loading…')}</div> : visibleOptions.length ? visibleOptions.map((option, index) => <div key={index} id={`${id}-option-${index}`} role="option" aria-selected={active === index} className={cx('goby-autocomplete-option', active === index && 'is-active')} onPointerDown={(event) => event.preventDefault()} onPointerMove={() => setHighlight({ key: optionKey, index })} onClick={(event) => choose(event, option)}>{label(option)}</div>) : <div className="goby-autocomplete-empty">{t(props.noOptionsText ?? (props.freeSolo && inputValue ? 'Press Enter to add' : 'No options'))}</div>}</div>}</div>;
 }

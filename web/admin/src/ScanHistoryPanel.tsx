@@ -359,7 +359,7 @@ export function ScanHistoryPanel({ onLibraries, onStatusChange }: { onLibraries:
           <Button color="error" variant="contained" onClick={() => void cancelTask()} disabled={cancelling || !currentJob || !isActive(currentJob)} startIcon={cancelling ? <CircularProgress size={16} color="inherit" /> : <CancelOutlined />}>{cancelling ? 'Cancelling...' : 'Cancel task'}</Button>
         </DialogActions>
       </Dialog>
-      <Snackbar open={Boolean(notice)} autoHideDuration={6000} onClose={() => setNotice('')} anchorOrigin={{ vertical: 'bottom', horizontal: 'center' }}><Alert severity="success" variant="filled" onClose={() => setNotice('')}>{notice}</Alert></Snackbar>
+      <Snackbar open={Boolean(notice)} autoHideDuration={6000} onClose={() => setNotice('')}><Alert severity="success" variant="filled" onClose={() => setNotice('')}>{notice}</Alert></Snackbar>
     </Box>
   );
 }

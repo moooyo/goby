@@ -493,7 +493,7 @@ export function MetadataEditorDialog({ itemId, library, currentUserId = '', init
             {detail && <span className="editor-item-subtitle" translate="no">{[detail.Effective.OriginalTitle, detail.Effective.ProductionYear].filter(Boolean).join(' · ') || t(detail.Item.Type)}</span>}
             {detail && <span className="editor-item-flags"><Chip label={detail.Item.Type} size="small" variant="outlined" /><span>{formatCount(detail.LockedFields.length, 'locked field', 'locked fields')}</span>{detail.LastEditedAt && <span>{t('Saved')} {new Date(detail.LastEditedAt).toLocaleDateString(adminLocale())}</span>}</span>}
           </DialogTitle>
-          {detail && <Tabs value={tab} onChange={(_, next: number) => changeTab(next)} variant="scrollable" scrollButtons="auto" aria-label="Metadata sections" className="metadata-editor-tabs" style={{ paddingLeft: 16, paddingRight: 16, borderBottom: '1px solid var(--line)', flexShrink: 0 }}>
+          {detail && <Tabs value={tab} onChange={(_, next: number) => changeTab(next)} variant="scrollable" aria-label="Metadata sections" className="metadata-editor-tabs" style={{ paddingLeft: 16, paddingRight: 16, borderBottom: '1px solid var(--line)', flexShrink: 0 }}>
             {['Basic information', 'Images', 'Cast & crew', 'Chapters & credits', 'File'].map((label, index) => <Tab key={label} value={index} id={'metadata-tab-' + index} aria-controls={'metadata-panel-' + index} label={sectionErrors(index) ? t(label) + ' · ' + t('Review') : label} style={{ color: sectionErrors(index) ? 'var(--err)' : undefined }} />)}
           </Tabs>}
           <DialogContent className="metadata-editor-content" style={{ paddingLeft: 24, paddingRight: 24, paddingTop: 20, paddingBottom: 20 }}>
