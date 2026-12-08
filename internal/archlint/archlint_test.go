@@ -220,6 +220,26 @@ func TestPackageIsolationBoundaries(t *testing.T) {
 			modulePath + "/internal/transcode",
 			modulePath + "/internal/server",
 		},
+		// Remote transcode/analysis worker wire protocol and scheduler: stdlib only, no OS, DB, or domain coupling.
+		"internal/workerproto": {
+			"os",
+			"database/sql",
+			"github.com/jackc/pgx",
+			modulePath + "/internal/database",
+			modulePath + "/internal/library",
+			modulePath + "/internal/identity",
+			modulePath + "/internal/server",
+		},
+		// Sandboxed declarative metadata provider extensions: stdlib + literaldial only, no OS, DB, or domain coupling.
+		"internal/providerext": {
+			"os",
+			"database/sql",
+			"github.com/jackc/pgx",
+			modulePath + "/internal/database",
+			modulePath + "/internal/library",
+			modulePath + "/internal/identity",
+			modulePath + "/internal/server",
+		},
 		// Test-only generated AV diagnostics: no HTTP, DB, or server coupling.
 		"internal/transcode/avdiag": {
 			"net/http",

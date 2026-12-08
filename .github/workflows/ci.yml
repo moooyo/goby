@@ -50,6 +50,7 @@ jobs:
             ./internal/pinnedfs \
             ./internal/playback \
             ./internal/primaryio \
+            ./internal/providerext \
             ./internal/providers \
             ./internal/recoverycontrol \
             ./internal/storagebinding \
@@ -59,7 +60,8 @@ jobs:
             ./internal/systemstatus \
             ./internal/timeshift \
             ./internal/transcode/avdiag \
-            ./internal/updates
+            ./internal/updates \
+            ./internal/workerproto
 
   postgres-integration:
     runs-on: ubuntu-latest
