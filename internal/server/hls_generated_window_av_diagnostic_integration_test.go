@@ -15,6 +15,7 @@ import (
 
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/transcode"
+	"github.com/moooyo/goby/internal/transcode/avdiag"
 )
 
 func hlsGeneratedAVDiagnosticWriteJSON(name string, value any) error {
@@ -35,7 +36,7 @@ func hlsGeneratedAVDiagnosticWriteJSON(name string, value any) error {
 
 // Each raw shard has its own fixed budget. The manifest indexes complete typed
 // facts without duplicating access-unit or frame arrays in an aggregate object.
-func hlsGeneratedAVDiagnosticWriteFacts(directory string, result transcode.GeneratedAVWindowDiagnostic) error {
+func hlsGeneratedAVDiagnosticWriteFacts(directory string, result avdiag.GeneratedAVWindowDiagnostic) error {
 	var shards []string
 	write := func(name string, value any) error {
 		if err := hlsGeneratedAVDiagnosticWriteJSON(filepath.Join(directory, name), value); err != nil {
@@ -54,7 +55,7 @@ func hlsGeneratedAVDiagnosticWriteFacts(directory string, result transcode.Gener
 	}
 	for _, item := range []struct {
 		name string
-		run  transcode.GeneratedAVDiagnosticRun
+		run  avdiag.GeneratedAVDiagnosticRun
 	}{{"baseline", result.Baseline}, {"observer", result.Observer}} {
 		common := item.run
 		common.Renditions = nil
@@ -139,7 +140,7 @@ func TestHTTPGeneratedAVWindowA1ActualDiagnostic(t *testing.T) {
 	negotiated := graph.session.key.plan
 	ctx, cancel := context.WithTimeout(h.f.ctx, 4*time.Minute)
 	defer cancel()
-	ctx = transcode.WithGeneratedAVEffectiveJSONCapture(ctx, func(request transcode.GeneratedAVEffectiveJSONCaptureRequest) (*os.File, error) {
+	ctx = avdiag.WithGeneratedAVEffectiveJSONCapture(ctx, func(request avdiag.GeneratedAVEffectiveJSONCaptureRequest) (*os.File, error) {
 		// Probe one observes the source. Probe two is the first baseline
 		// physical cut; preserve its original projection before strict parsing.
 		if request.Ordinal != 2 {
@@ -178,7 +179,7 @@ func TestHTTPGeneratedAVWindowA1ActualDiagnostic(t *testing.T) {
 		t.Fatal("A1 source lacks a stable native identity")
 	}
 	processBefore := media.GetProcessCapacityStats()
-	result, diagnosticErr := transcode.RunGeneratedAVWindowDiagnostic(ctx, source, transcode.GeneratedAVWindowDiagnosticOptions{
+	result, diagnosticErr := avdiag.RunGeneratedAVWindowDiagnostic(ctx, source, avdiag.GeneratedAVWindowDiagnosticOptions{
 		FFmpegPath: h.ffmpeg, FFprobePath: h.ffprobe, Directory: directory, NegotiatedPlan: negotiated,
 		StartTicks: 0, EndTicks: 24 * media.TicksPerSecond, StartNumber: 0, Threads: 1,
 		AcquireProbe: hlsGeneratedAVDiagnosticAcquireProbe(h.f.app.hls), Baseline: hlsGeneratedAVDiagnosticBaseline(h, graph),
@@ -222,7 +223,7 @@ func TestHTTPGeneratedAVWindowA1ActualDiagnostic(t *testing.T) {
 	driver["DiagnosticErrorType"] = "none"
 	if diagnosticErr != nil {
 		driver["DiagnosticErrorType"] = "diagnostic_failure"
-		var stage *transcode.GeneratedAVDiagnosticStageError
+		var stage *avdiag.GeneratedAVDiagnosticStageError
 		if errors.As(diagnosticErr, &stage) {
 			driver["DiagnosticStage"], driver["DiagnosticVariant"], driver["DiagnosticNumber"], driver["DiagnosticCause"] = stage.Stage, stage.Variant, stage.Number, stage.Cause
 		}
@@ -237,7 +238,7 @@ func TestHTTPGeneratedAVWindowA1ActualDiagnostic(t *testing.T) {
 		!result.Comparison.MediaBytesEqual || !result.Comparison.PacketClocksEqual || !result.Comparison.PhysicalCutsEqual || !result.Comparison.NegotiatedLadderPreserved {
 		t.Fatal("A1 observations are incomplete, alter the genuine baseline, or falsely grant A/V qualification")
 	}
-	for _, run := range []transcode.GeneratedAVDiagnosticRun{result.Baseline, result.Observer} {
+	for _, run := range []avdiag.GeneratedAVDiagnosticRun{result.Baseline, result.Observer} {
 		if len(run.Renditions) != negotiated.HLS.RenditionCount {
 			t.Fatal("A1 omitted a naturally negotiated output from the actual observations")
 		}

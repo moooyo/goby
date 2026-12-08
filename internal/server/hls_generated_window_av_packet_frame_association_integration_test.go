@@ -15,6 +15,7 @@ import (
 
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/transcode"
+	"github.com/moooyo/goby/internal/transcode/avdiag"
 )
 
 type hlsGeneratedAVPacketFrameAssociationHeld struct {
@@ -134,10 +135,10 @@ func TestHTTPGeneratedAVPacketFrameTransportAssociation(t *testing.T) {
 		certificate.DemuxOrigin != (transcode.GeneratedRational{Den: 1}) || certificate.PresentationEpoch != (transcode.GeneratedRational{Den: 1}) {
 		t.Fatal("association source certificate changed its actual selected source")
 	}
-	var reference transcode.GeneratedAVEffectiveDecodeDiagnostic
+	var reference avdiag.GeneratedAVEffectiveDecodeDiagnostic
 	err = probe(func() error {
 		var err error
-		reference, err = transcode.MeasureGeneratedAVEffectiveDecodeDiagnostic(ctx, h.ffprobe, []*os.File{source})
+		reference, err = avdiag.MeasureGeneratedAVEffectiveDecodeDiagnostic(ctx, h.ffprobe, []*os.File{source})
 		return err
 	})
 	if err != nil || !reference.Complete || len(reference.InputSHA256) != 1 || reference.Qualified {
@@ -190,7 +191,7 @@ func TestHTTPGeneratedAVPacketFrameTransportAssociation(t *testing.T) {
 			}
 		}
 	}
-	var receipts []transcode.GeneratedAVPacketFrameAssociationMeasurement
+	var receipts []avdiag.GeneratedAVPacketFrameAssociationMeasurement
 	var calibrationErr error
 	for number := 0; number < 2; number++ {
 		segment := baseline.MediaHandles[0][number].File
@@ -202,7 +203,7 @@ func TestHTTPGeneratedAVPacketFrameTransportAssociation(t *testing.T) {
 		}
 		// The measurement consumes capture on every outcome. Source and media
 		// are borrowed and remain held with every natural sibling until fences.
-		receipt, measurementErr := transcode.MeasureGeneratedAVPacketFrameTransportAssociation(ctx, source, segment, transcode.GeneratedAVAssociationProjectionOptions{
+		receipt, measurementErr := avdiag.MeasureGeneratedAVPacketFrameTransportAssociation(ctx, source, segment, avdiag.GeneratedAVAssociationProjectionOptions{
 			FFprobePath: h.ffprobe, SourceCertificate: certificate, ExpectedSourceSHA256: sourceSHA,
 			AcquireProbe: acquire, Capture: capture,
 		})
@@ -226,15 +227,15 @@ func TestHTTPGeneratedAVPacketFrameTransportAssociation(t *testing.T) {
 		}
 		uniqueFrames, missingFrames := 0, 0
 		for _, candidate := range receipt.Association.PacketUnits {
-			if candidate.Status != transcode.GeneratedAVAssociationUnique || candidate.CandidateCount != 1 || candidate.UnitReused {
+			if candidate.Status != avdiag.GeneratedAVAssociationUnique || candidate.CandidateCount != 1 || candidate.UnitReused {
 				calibrationErr = transcode.ErrTimelineProbe
 			}
 		}
 		for _, candidate := range receipt.Association.FramePackets {
 			switch candidate.Status {
-			case transcode.GeneratedAVAssociationUnique:
+			case avdiag.GeneratedAVAssociationUnique:
 				uniqueFrames++
-			case transcode.GeneratedAVAssociationMissing:
+			case avdiag.GeneratedAVAssociationMissing:
 				missingFrames++
 				if candidate.CandidateCount != 0 || candidate.PacketOrdinal != -1 {
 					calibrationErr = transcode.ErrTimelineProbe

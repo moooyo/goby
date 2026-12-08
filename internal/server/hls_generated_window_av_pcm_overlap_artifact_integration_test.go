@@ -25,6 +25,7 @@ import (
 
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/transcode"
+	"github.com/moooyo/goby/internal/transcode/avdiag"
 )
 
 type hlsGeneratedAVPCMOverlapOwned struct {
@@ -178,7 +179,7 @@ type hlsGeneratedAVPCMOverlapCandidateRow struct {
 	RequiredUnique  *bool `json:",omitempty"`
 	DerivedNegative *bool `json:",omitempty"`
 	ErrorType       string
-	Candidate       transcode.GeneratedAVPCMContentCandidate
+	Candidate       avdiag.GeneratedAVPCMContentCandidate
 }
 
 type hlsGeneratedAVPCMOverlapHistoricalDriver struct {
@@ -191,7 +192,7 @@ type hlsGeneratedAVPCMOverlapHistoricalDriver struct {
 	ActualPCMCaptureReceipts, PlannedPCMCaptureInvocations, ProbeInvocationsPerObservedCut                                    int
 	RequireInputEvidence, ManagerTerminalProvesAVClosure, ManagerRunConsumesMediaHelperLease                                  bool
 	RunsStreamingPCM, RunsOldOutputFrameProbe, RunsDefaultFillProbe, CapturedPCMIsNativeClock                                 bool
-	PCMCaptures                                                                                                               []transcode.GeneratedAVPCMCaptureDiagnostic
+	PCMCaptures                                                                                                               []avdiag.GeneratedAVPCMCaptureDiagnostic
 	PCMContentCandidates                                                                                                      []hlsGeneratedAVPCMOverlapCandidateRow
 	ContentFailureStages                                                                                                      []string
 	MediaHelpersBefore, MediaHelpersAfterClose                                                                                media.ProcessCapacitySnapshot
@@ -336,7 +337,7 @@ func TestGeneratedAVPCMArtifactOverlapDiagnostic(t *testing.T) {
 	if sourceHash == ([32]byte{}) {
 		t.Fatal("historical encoded-source context cannot be unknown")
 	}
-	var sourceEffective transcode.GeneratedAVEffectiveDecodeDiagnostic
+	var sourceEffective avdiag.GeneratedAVEffectiveDecodeDiagnostic
 	var sourceCertificate transcode.GeneratedAVSourceCertificate
 	readJSON("source-effective.json", &sourceEffective)
 	readJSON("source-certificate.json", &sourceCertificate)
@@ -346,8 +347,8 @@ func TestGeneratedAVPCMArtifactOverlapDiagnostic(t *testing.T) {
 	}
 	names := []string{"source", "cut-000", "cut-001", "continuous"}
 	expectedSamples := []int64{2304000, 289792, 287744, 1153024}
-	roles := []transcode.GeneratedAVPCMCaptureRole{transcode.GeneratedAVPCMCaptureSource, transcode.GeneratedAVPCMCaptureCut, transcode.GeneratedAVPCMCaptureCut, transcode.GeneratedAVPCMCaptureGroup}
-	var captures [4]transcode.GeneratedAVPCMCaptureDiagnostic
+	roles := []avdiag.GeneratedAVPCMCaptureRole{avdiag.GeneratedAVPCMCaptureSource, avdiag.GeneratedAVPCMCaptureCut, avdiag.GeneratedAVPCMCaptureCut, avdiag.GeneratedAVPCMCaptureGroup}
+	var captures [4]avdiag.GeneratedAVPCMCaptureDiagnostic
 	var pcm [4]*os.File
 	if len(driver.PCMCaptures) != 4 || len(driver.PCMContentCandidates) != 9 {
 		t.Fatal("historical run omitted fixed captures or candidate records")
@@ -414,11 +415,11 @@ func TestGeneratedAVPCMArtifactOverlapDiagnostic(t *testing.T) {
 			t.Fatal("historical positive/negative candidate roles changed")
 		}
 		if check.unique {
-			if candidate.Status != transcode.GeneratedAVAssociationUnique || candidate.DisplacementSamples != check.displacement || candidate.ReferenceSampleHypothesis-candidate.QueryFirstSample != check.displacement || candidate.Margin < 0.01 || candidate.BestMinimumCorrelation < 0.90 ||
+			if candidate.Status != avdiag.GeneratedAVAssociationUnique || candidate.DisplacementSamples != check.displacement || candidate.ReferenceSampleHypothesis-candidate.QueryFirstSample != check.displacement || candidate.Margin < 0.01 || candidate.BestMinimumCorrelation < 0.90 ||
 				candidate.BestMinimumCorrelation != min(candidate.BestChannelCorrelation[0], candidate.BestChannelCorrelation[1]) || candidate.Margin != candidate.BestMinimumCorrelation-candidate.SecondMinimumCorrelation {
 				t.Fatal("a required interior hypothesis lost actual unique candidate evidence")
 			}
-		} else if candidate.Status != transcode.GeneratedAVAssociationMissing || candidate.BestMinimumCorrelation >= 0.90 {
+		} else if candidate.Status != avdiag.GeneratedAVAssociationMissing || candidate.BestMinimumCorrelation >= 0.90 {
 			t.Fatal("startup or wrong-content candidate was upgraded into a source origin")
 		}
 	}
@@ -451,7 +452,7 @@ func TestGeneratedAVPCMArtifactOverlapDiagnostic(t *testing.T) {
 			diagnosticErr = transcode.ErrInvalidInput
 			break
 		}
-		result, err := transcode.CompareGeneratedAVPCMOverlapDifferenceDiagnostic(ctx, pcm[job.ref], pcm[job.query], transcode.GeneratedAVPCMOverlapDifferenceOptions{
+		result, err := avdiag.CompareGeneratedAVPCMOverlapDifferenceDiagnostic(ctx, pcm[job.ref], pcm[job.query], avdiag.GeneratedAVPCMOverlapDifferenceOptions{
 			Channels: 2, SampleRate: 48000, ReferenceSHA256: captures[job.ref].PCM.SHA256, QuerySHA256: captures[job.query].PCM.SHA256, EncodedSourceSHA256: sourceHash,
 			ReferenceFirstSample: job.refFirst, QueryFirstSample: job.queryFirst, ComparedSamples: job.samples,
 		})

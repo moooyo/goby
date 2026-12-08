@@ -21,7 +21,8 @@ type generatedPipe struct {
 	err         error
 }
 
-type generatedPipeObserver[T any] struct {
+// GeneratedPipeObserver drains private FFmpeg stats pipes into bounded per-rendition snapshots.
+type GeneratedPipeObserver[T any] struct {
 	ctx         context.Context
 	pipes       []*generatedPipe
 	done        chan struct{}
@@ -33,21 +34,21 @@ type generatedPipeObserver[T any] struct {
 	stopContext func() bool
 }
 
-type generatedInputObserver = generatedPipeObserver[GeneratedInputEvidence]
+type generatedInputObserver = GeneratedPipeObserver[GeneratedInputEvidence]
 
 func newGeneratedPipeObserver[T any](
 	ctx context.Context,
 	count int,
 	cancel func(),
 	makeParser func(index int, onEvidence func(rendition int, value T), onFail func(error)) (generatedPipeParser, error),
-) (*generatedPipeObserver[T], error) {
+) (*GeneratedPipeObserver[T], error) {
 	if ctx == nil || count < 1 || count > MaxHLSRenditions {
 		return nil, ErrInvalidOptions
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	observer := &generatedPipeObserver[T]{ctx: ctx, done: make(chan struct{})}
+	observer := &GeneratedPipeObserver[T]{ctx: ctx, done: make(chan struct{})}
 	fail := func(err error) {
 		// Preserve the originating fault before closing siblings so a lower-indexed
 		// reader cannot mask the actual report or parser failure with ErrClosed.
@@ -109,10 +110,15 @@ func newGeneratedInputObserver(ctx context.Context, plan Plan, report func(Gener
 	})
 }
 
+// NewGeneratedInputObserver creates a bounded pipe observer for per-rendition video input stats.
+func NewGeneratedInputObserver(ctx context.Context, plan Plan, report func(GeneratedInputEvidence), cancel func()) (*GeneratedPipeObserver[GeneratedInputEvidence], error) {
+	return newGeneratedInputObserver(ctx, plan, report, cancel)
+}
+
 // start releases the parent's write ends after the child inherited them and
 // drains each private pipe until actual EOF. A bounded line buffer and one
 // snapshot per output keep memory independent of job duration or frame count.
-func (observer *generatedPipeObserver[T]) start() {
+func (observer *GeneratedPipeObserver[T]) start() {
 	observer.startOnce.Do(func() {
 		var readers sync.WaitGroup
 		for _, pipe := range observer.pipes {
@@ -157,14 +163,14 @@ func (observer *generatedPipeObserver[T]) start() {
 	})
 }
 
-func (observer *generatedPipeObserver[T]) closePipes() {
+func (observer *GeneratedPipeObserver[T]) closePipes() {
 	for _, pipe := range observer.pipes {
 		_ = pipe.write.Close()
 		_ = pipe.read.Close()
 	}
 }
 
-func (observer *generatedPipeObserver[T]) close() {
+func (observer *GeneratedPipeObserver[T]) close() {
 	observer.closeOnce.Do(func() {
 		if observer.stopContext != nil {
 			observer.stopContext()
@@ -175,7 +181,7 @@ func (observer *generatedPipeObserver[T]) close() {
 
 // finish follows start. A caller whose child failed to Start must close the
 // observer without waiting for readers that were never started.
-func (observer *generatedPipeObserver[T]) finish() error {
+func (observer *GeneratedPipeObserver[T]) finish() error {
 	<-observer.done
 	observer.mu.Lock()
 	err := observer.err
@@ -188,8 +194,32 @@ func (observer *generatedPipeObserver[T]) finish() error {
 
 // snapshot is progress evidence only. The caller must wait for finish and
 // successful process reaping before treating these snapshots as complete.
-func (observer *generatedPipeObserver[T]) snapshot() [MaxHLSRenditions]T {
+func (observer *GeneratedPipeObserver[T]) snapshot() [MaxHLSRenditions]T {
 	observer.mu.Lock()
 	defer observer.mu.Unlock()
 	return observer.latest
 }
+
+// WriteEnds returns the child-inheritable write ends of each observer pipe.
+func (observer *GeneratedPipeObserver[T]) WriteEnds() []*os.File {
+	ends := make([]*os.File, len(observer.pipes))
+	for i, pipe := range observer.pipes {
+		ends[i] = pipe.write
+	}
+	return ends
+}
+
+// Start closes parent write ends and begins draining all observer pipes.
+func (observer *GeneratedPipeObserver[T]) Start() { observer.start() }
+
+// ClosePipes closes all pipe descriptors without waiting for background readers.
+func (observer *GeneratedPipeObserver[T]) ClosePipes() { observer.closePipes() }
+
+// Close cancels context observation and closes all pipe descriptors.
+func (observer *GeneratedPipeObserver[T]) Close() { observer.close() }
+
+// Finish waits for all pipe readers to drain after Start and returns any error.
+func (observer *GeneratedPipeObserver[T]) Finish() error { return observer.finish() }
+
+// Snapshot returns the latest bounded per-rendition evidence.
+func (observer *GeneratedPipeObserver[T]) Snapshot() [MaxHLSRenditions]T { return observer.snapshot() }

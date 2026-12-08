@@ -6,7 +6,12 @@ import "context"
 
 // generatedAudioInputObserver follows generatedInputObserver's owned-reader
 // contract. It is a leaf primitive; runner and manager admission are unchanged.
-type generatedAudioInputObserver = generatedPipeObserver[RawGeneratedAudioInputEvidence]
+type generatedAudioInputObserver = GeneratedPipeObserver[RawGeneratedAudioInputEvidence]
+
+// NewGeneratedAudioInputObserver creates a bounded pipe observer for per-rendition audio input stats.
+func NewGeneratedAudioInputObserver(ctx context.Context, options []RawGeneratedAudioInputOptions, report func(RawGeneratedAudioInputEvidence), cancel func()) (*GeneratedPipeObserver[RawGeneratedAudioInputEvidence], error) {
+	return newGeneratedAudioInputObserver(ctx, options, report, cancel)
+}
 
 // cancel, when present, must tolerate concurrent repeated calls, as a
 // context.CancelFunc does. A failing reader closes the whole set independently

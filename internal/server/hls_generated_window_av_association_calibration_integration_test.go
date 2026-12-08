@@ -15,6 +15,7 @@ import (
 
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/transcode"
+	"github.com/moooyo/goby/internal/transcode/avdiag"
 )
 
 type hlsGeneratedAVAssociationHeld struct {
@@ -134,10 +135,10 @@ func TestHTTPGeneratedAVAssociationProjectionCalibration(t *testing.T) {
 		certificate.DemuxOrigin != (transcode.GeneratedRational{Den: 1}) || certificate.PresentationEpoch != (transcode.GeneratedRational{Den: 1}) {
 		t.Fatal("association source certificate changed its actual selected source")
 	}
-	var reference transcode.GeneratedAVEffectiveDecodeDiagnostic
+	var reference avdiag.GeneratedAVEffectiveDecodeDiagnostic
 	err = probe(func() error {
 		var err error
-		reference, err = transcode.MeasureGeneratedAVEffectiveDecodeDiagnostic(ctx, h.ffprobe, []*os.File{source})
+		reference, err = avdiag.MeasureGeneratedAVEffectiveDecodeDiagnostic(ctx, h.ffprobe, []*os.File{source})
 		return err
 	})
 	if err != nil || !reference.Complete || len(reference.InputSHA256) != 1 || reference.Qualified {
@@ -190,11 +191,11 @@ func TestHTTPGeneratedAVAssociationProjectionCalibration(t *testing.T) {
 			}
 		}
 	}
-	var receipts []transcode.GeneratedAVAssociationProjection
+	var receipts []avdiag.GeneratedAVAssociationProjection
 	var calibrationErr error
 	for number := 0; number < 2; number++ {
 		segment := baseline.MediaHandles[0][number].File
-		transport, err := transcode.MeasureGeneratedAVTransportDiagnostic(ctx, segment)
+		transport, err := avdiag.MeasureGeneratedAVTransportDiagnostic(ctx, segment)
 		if err != nil || !transport.Complete || transport.Qualified {
 			calibrationErr = errors.Join(err, transcode.ErrTimelineProbe)
 			break
@@ -207,7 +208,7 @@ func TestHTTPGeneratedAVAssociationProjectionCalibration(t *testing.T) {
 		}
 		// The measurement consumes capture on every outcome. Source and media
 		// are borrowed and remain held with every natural sibling until fences.
-		receipt, measurementErr := transcode.MeasureGeneratedAVAssociationProjection(ctx, source, segment, transcode.GeneratedAVAssociationProjectionOptions{
+		receipt, measurementErr := avdiag.MeasureGeneratedAVAssociationProjection(ctx, source, segment, avdiag.GeneratedAVAssociationProjectionOptions{
 			FFprobePath: h.ffprobe, SourceCertificate: certificate, ExpectedSourceSHA256: sourceSHA,
 			AcquireProbe: acquire, Capture: capture,
 		})

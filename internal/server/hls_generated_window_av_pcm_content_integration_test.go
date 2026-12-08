@@ -16,6 +16,7 @@ import (
 
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/transcode"
+	"github.com/moooyo/goby/internal/transcode/avdiag"
 )
 
 type hlsGeneratedAVPCMContentHeld struct {
@@ -136,10 +137,10 @@ func TestHTTPGeneratedAVPCMSourceContentAndSeam(t *testing.T) {
 		certificate.DemuxOrigin != (transcode.GeneratedRational{Den: 1}) || certificate.PresentationEpoch != (transcode.GeneratedRational{Den: 1}) {
 		t.Fatal("association source certificate changed its actual selected source")
 	}
-	var reference transcode.GeneratedAVEffectiveDecodeDiagnostic
+	var reference avdiag.GeneratedAVEffectiveDecodeDiagnostic
 	err = probe(func() error {
 		var err error
-		reference, err = transcode.MeasureGeneratedAVEffectiveDecodeDiagnostic(ctx, h.ffprobe, []*os.File{source})
+		reference, err = avdiag.MeasureGeneratedAVEffectiveDecodeDiagnostic(ctx, h.ffprobe, []*os.File{source})
 		return err
 	})
 	if err != nil || !reference.Complete || len(reference.InputSHA256) != 1 || reference.Qualified {
@@ -192,7 +193,7 @@ func TestHTTPGeneratedAVPCMSourceContentAndSeam(t *testing.T) {
 			}
 		}
 	}
-	var receipts []transcode.GeneratedAVPacketFrameAssociationMeasurement
+	var receipts []avdiag.GeneratedAVPacketFrameAssociationMeasurement
 	var calibrationErr error
 	failureStage := "packet_frame_measurement"
 	for number := 0; number < 2; number++ {
@@ -205,7 +206,7 @@ func TestHTTPGeneratedAVPCMSourceContentAndSeam(t *testing.T) {
 		}
 		// The measurement consumes capture on every outcome. Source and media
 		// are borrowed and remain held with every natural sibling until fences.
-		receipt, measurementErr := transcode.MeasureGeneratedAVPacketFrameTransportAssociation(ctx, source, segment, transcode.GeneratedAVAssociationProjectionOptions{
+		receipt, measurementErr := avdiag.MeasureGeneratedAVPacketFrameTransportAssociation(ctx, source, segment, avdiag.GeneratedAVAssociationProjectionOptions{
 			FFprobePath: h.ffprobe, SourceCertificate: certificate, ExpectedSourceSHA256: sourceSHA,
 			AcquireProbe: acquire, Capture: capture,
 		})
@@ -229,15 +230,15 @@ func TestHTTPGeneratedAVPCMSourceContentAndSeam(t *testing.T) {
 		}
 		uniqueFrames, missingFrames := 0, 0
 		for _, candidate := range receipt.Association.PacketUnits {
-			if candidate.Status != transcode.GeneratedAVAssociationUnique || candidate.CandidateCount != 1 || candidate.UnitReused {
+			if candidate.Status != avdiag.GeneratedAVAssociationUnique || candidate.CandidateCount != 1 || candidate.UnitReused {
 				calibrationErr = transcode.ErrTimelineProbe
 			}
 		}
 		for _, candidate := range receipt.Association.FramePackets {
 			switch candidate.Status {
-			case transcode.GeneratedAVAssociationUnique:
+			case avdiag.GeneratedAVAssociationUnique:
 				uniqueFrames++
-			case transcode.GeneratedAVAssociationMissing:
+			case avdiag.GeneratedAVAssociationMissing:
 				missingFrames++
 				if candidate.CandidateCount != 0 || candidate.PacketOrdinal != -1 {
 					calibrationErr = transcode.ErrTimelineProbe
@@ -256,7 +257,7 @@ func TestHTTPGeneratedAVPCMSourceContentAndSeam(t *testing.T) {
 			break
 		}
 	}
-	var captures []transcode.GeneratedAVPCMCaptureDiagnostic
+	var captures []avdiag.GeneratedAVPCMCaptureDiagnostic
 	var pcmFiles []*os.File
 	defer func() {
 		for _, file := range pcmFiles {
@@ -270,13 +271,13 @@ func TestHTTPGeneratedAVPCMSourceContentAndSeam(t *testing.T) {
 		}
 		jobs := []struct {
 			name  string
-			role  transcode.GeneratedAVPCMCaptureRole
+			role  avdiag.GeneratedAVPCMCaptureRole
 			files []*os.File
 		}{
-			{"source", transcode.GeneratedAVPCMCaptureSource, []*os.File{source}},
-			{"cut-000", transcode.GeneratedAVPCMCaptureCut, []*os.File{group[0]}},
-			{"cut-001", transcode.GeneratedAVPCMCaptureCut, []*os.File{group[1]}},
-			{"continuous", transcode.GeneratedAVPCMCaptureGroup, group},
+			{"source", avdiag.GeneratedAVPCMCaptureSource, []*os.File{source}},
+			{"cut-000", avdiag.GeneratedAVPCMCaptureCut, []*os.File{group[0]}},
+			{"cut-001", avdiag.GeneratedAVPCMCaptureCut, []*os.File{group[1]}},
+			{"continuous", avdiag.GeneratedAVPCMCaptureGroup, group},
 		}
 		for index, job := range jobs {
 			failureStage = "pcm_capture_" + job.name
@@ -286,7 +287,7 @@ func TestHTTPGeneratedAVPCMSourceContentAndSeam(t *testing.T) {
 				calibrationErr = err
 				break
 			}
-			receipt, measurementErr := transcode.MeasureGeneratedAVPCMCaptureDiagnostic(ctx, source, job.files, transcode.GeneratedAVPCMCaptureOptions{
+			receipt, measurementErr := avdiag.MeasureGeneratedAVPCMCaptureDiagnostic(ctx, source, job.files, avdiag.GeneratedAVPCMCaptureOptions{
 				FFmpegPath: h.ffmpeg, SourceCertificate: certificate, ExpectedSourceSHA256: sourceSHA,
 				Channels: reference.Audio.Channels, Role: job.role, AcquireProbe: acquire, Capture: capture,
 			})
@@ -350,14 +351,14 @@ func TestHTTPGeneratedAVPCMSourceContentAndSeam(t *testing.T) {
 		}
 		for _, check := range checks {
 			candidateStage := "pcm_candidate_" + check.name
-			options := transcode.GeneratedAVPCMContentOptions{
+			options := avdiag.GeneratedAVPCMContentOptions{
 				Channels: 2, EncodedSourceSHA256: sourceSHA,
 				ReferenceSHA256: captures[check.ref].PCM.SHA256, QuerySHA256: captures[check.query].PCM.SHA256,
 				ReferenceFirstCandidateSample: check.first, QueryFirstSample: check.queryFirst, CandidateCount: 8193, WindowSamples: 4096,
 			}
-			candidate, err := transcode.CompareGeneratedAVPCMContentDiagnostic(ctx, pcmFiles[check.ref], pcmFiles[check.query], options)
+			candidate, err := avdiag.CompareGeneratedAVPCMContentDiagnostic(ctx, pcmFiles[check.ref], pcmFiles[check.query], options)
 			accepted := err == nil && candidate.Complete && candidate.CapturedBytesVerified && !candidate.Qualified && !candidate.NativeClockKnown && !candidate.DecodedOriginComplete && !candidate.ContentBound &&
-				(!check.wantUnique || candidate.Status == transcode.GeneratedAVAssociationUnique) && (check.name != "wrong_source_position" || candidate.Status != transcode.GeneratedAVAssociationUnique)
+				(!check.wantUnique || candidate.Status == avdiag.GeneratedAVAssociationUnique) && (check.name != "wrong_source_position" || candidate.Status != avdiag.GeneratedAVAssociationUnique)
 			candidates = append(candidates, map[string]any{"Name": check.name, "RequiredUnique": check.wantUnique, "Accepted": accepted, "Candidate": candidate, "ErrorType": fmt.Sprintf("%T", err)})
 			if !accepted {
 				contentFailureStages = append(contentFailureStages, candidateStage)
@@ -365,10 +366,10 @@ func TestHTTPGeneratedAVPCMSourceContentAndSeam(t *testing.T) {
 			if err != nil || !candidate.Complete || !candidate.CapturedBytesVerified || candidate.Qualified || candidate.NativeClockKnown || candidate.DecodedOriginComplete || candidate.ContentBound {
 				calibrationErr = errors.Join(calibrationErr, err, transcode.ErrTimelineProbe)
 			}
-			if check.wantUnique && candidate.Status != transcode.GeneratedAVAssociationUnique {
+			if check.wantUnique && candidate.Status != avdiag.GeneratedAVAssociationUnique {
 				calibrationErr = errors.Join(calibrationErr, transcode.ErrTimelineProbe)
 			}
-			if check.name == "wrong_source_position" && candidate.Status == transcode.GeneratedAVAssociationUnique {
+			if check.name == "wrong_source_position" && candidate.Status == avdiag.GeneratedAVAssociationUnique {
 				calibrationErr = errors.Join(calibrationErr, transcode.ErrTimelineProbe)
 			}
 		}
@@ -385,12 +386,12 @@ func TestHTTPGeneratedAVPCMSourceContentAndSeam(t *testing.T) {
 				if holdErr := hold(swapped); holdErr != nil {
 					err = holdErr
 				} else {
-					candidate, compareErr := transcode.CompareGeneratedAVPCMContentDiagnostic(ctx, pcmFiles[0], swapped, transcode.GeneratedAVPCMContentOptions{
+					candidate, compareErr := avdiag.CompareGeneratedAVPCMContentDiagnostic(ctx, pcmFiles[0], swapped, avdiag.GeneratedAVPCMContentOptions{
 						Channels: 2, EncodedSourceSHA256: sourceSHA, ReferenceSHA256: captures[0].PCM.SHA256, QuerySHA256: swappedHash,
 						ReferenceFirstCandidateSample: 0, QueryFirstSample: 4096, CandidateCount: 8193, WindowSamples: 4096,
 					})
 					candidates = append(candidates, map[string]any{"Name": "swapped_channels", "DerivedNegative": true, "Candidate": candidate, "ErrorType": fmt.Sprintf("%T", compareErr)})
-					if compareErr != nil || !candidate.Complete || candidate.Status == transcode.GeneratedAVAssociationUnique {
+					if compareErr != nil || !candidate.Complete || candidate.Status == avdiag.GeneratedAVAssociationUnique {
 						err = errors.Join(compareErr, transcode.ErrTimelineProbe)
 					}
 				}

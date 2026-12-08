@@ -23,6 +23,7 @@ import (
 	"github.com/moooyo/goby/internal/library"
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/transcode"
+	"github.com/moooyo/goby/internal/transcode/avdiag"
 )
 
 type hlsGeneratedAVSourceCommandBuffer struct {
@@ -250,8 +251,8 @@ func hlsGeneratedAVWindowDiagnosticPrepare(t *testing.T, h *hlsHTTPFixture) hlsG
 // The manager retains its actual production admission and lifecycle contracts.
 // Completed is reported as a terminal manager fact, never as A/V closure or as
 // a receipt from the separate media-helper process governor.
-func hlsGeneratedAVDiagnosticBaseline(h *hlsHTTPFixture, graph hlsGeneratedWindowHTTPGraph) func(context.Context, *os.File, transcode.Plan) (transcode.GeneratedAVDiagnosticBaseline, error) {
-	return func(ctx context.Context, source *os.File, plan transcode.Plan) (baseline transcode.GeneratedAVDiagnosticBaseline, failure error) {
+func hlsGeneratedAVDiagnosticBaseline(h *hlsHTTPFixture, graph hlsGeneratedWindowHTTPGraph) func(context.Context, *os.File, transcode.Plan) (avdiag.GeneratedAVDiagnosticBaseline, error) {
+	return func(ctx context.Context, source *os.File, plan transcode.Plan) (baseline avdiag.GeneratedAVDiagnosticBaseline, failure error) {
 		defer func() {
 			if failure != nil {
 				for variant := range baseline.PlaylistHandles {

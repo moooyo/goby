@@ -337,6 +337,12 @@ func (w *generatedBoundsOutput) consumeByte(char byte) error {
 	return nil
 }
 
+// ValidateGeneratedUniqueJSON rejects invalid Unicode surrogates and duplicate
+// object keys at every depth before typed JSON decoding.
+func ValidateGeneratedUniqueJSON(data []byte) error {
+	return generatedUniqueJSON(data)
+}
+
 // generatedUniqueJSON rejects duplicate keys at every depth before typed
 // decoding can silently select the last occurrence of a clock or stream ID.
 func generatedUniqueJSON(data []byte) error {
