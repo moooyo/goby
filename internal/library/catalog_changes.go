@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/moooyo/goby/internal/cachebus"
 )
 
 type CatalogChangeKind uint8
@@ -86,8 +87,105 @@ func (s *Store) closeCatalogChangeListener() {
 	s.catalogListener.Store(nil)
 }
 
+type catalogVersionFence struct {
+	globalCatalog bool
+	libraries     []string
+	items         []string
+}
+
+func buildCatalogVersionFence(notification CatalogNotification) catalogVersionFence {
+	if notification.Resync {
+		return catalogVersionFence{globalCatalog: true}
+	}
+	if len(notification.Changes) == 0 {
+		return catalogVersionFence{}
+	}
+	var fence catalogVersionFence
+	var seenLib map[string]struct{}
+	var seenItem map[string]struct{}
+	if len(notification.Changes) > 1 {
+		seenLib = make(map[string]struct{}, 4)
+		seenItem = make(map[string]struct{}, len(notification.Changes))
+	}
+	for _, change := range notification.Changes {
+		if change.IsCollectionFolder {
+			fence.globalCatalog = true
+		}
+		if change.LibraryID != "" {
+			if seenLib == nil {
+				fence.libraries = append(fence.libraries, change.LibraryID)
+			} else if _, dup := seenLib[change.LibraryID]; !dup {
+				seenLib[change.LibraryID] = struct{}{}
+				fence.libraries = append(fence.libraries, change.LibraryID)
+			}
+		}
+		if change.ItemID != "" && !change.IsCollectionFolder {
+			if seenItem == nil {
+				fence.items = append(fence.items, change.ItemID)
+			} else if _, dup := seenItem[change.ItemID]; !dup {
+				seenItem[change.ItemID] = struct{}{}
+				fence.items = append(fence.items, change.ItemID)
+			}
+		}
+	}
+	return fence
+}
+
+func (f catalogVersionFence) begin(bus *cachebus.VersionBus) {
+	if bus == nil {
+		return
+	}
+	if f.globalCatalog {
+		bus.BeginGlobalCatalogWrite()
+	}
+	for _, id := range f.libraries {
+		bus.BeginLibraryWrite(id)
+	}
+	for _, id := range f.items {
+		bus.BeginItemWrite(id)
+	}
+}
+
+func (f catalogVersionFence) commit(bus *cachebus.VersionBus) {
+	if bus == nil {
+		return
+	}
+	if f.globalCatalog {
+		bus.CommitGlobalCatalogWrite()
+	}
+	for _, id := range f.libraries {
+		bus.CommitLibraryWrite(id)
+	}
+	for _, id := range f.items {
+		bus.CommitItemWrite(id)
+	}
+}
+
+func (f catalogVersionFence) abort(bus *cachebus.VersionBus) {
+	if bus == nil {
+		return
+	}
+	if f.globalCatalog {
+		bus.AbortGlobalCatalogWrite()
+	}
+	for _, id := range f.libraries {
+		bus.AbortLibraryWrite(id)
+	}
+	for _, id := range f.items {
+		bus.AbortItemWrite(id)
+	}
+}
+
 func (s *Store) notifyCatalogChanges(notification CatalogNotification) {
-	if !notification.Resync && len(notification.Changes) == 0 {
+	if s == nil || (!notification.Resync && len(notification.Changes) == 0) {
+		return
+	}
+	buildCatalogVersionFence(notification).commit(s.versions)
+	s.dispatchCatalogChanges(notification)
+}
+
+func (s *Store) dispatchCatalogChanges(notification CatalogNotification) {
+	if s == nil || (!notification.Resync && len(notification.Changes) == 0) {
 		return
 	}
 	// This runs after commit while catalog ownership is still held. Invalidate

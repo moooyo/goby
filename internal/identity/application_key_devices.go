@@ -119,7 +119,7 @@ func (s *Store) beginApplicationKeyDeviceOperation(ctx context.Context, actor Pr
 		return nil, 0, nil, err
 	}
 	if operation != applicationKeyDeviceLookup {
-		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", managedUsersLockID); err != nil {
+		if err := s.acquireManagementLock(ctx, tx); err != nil {
 			return nil, 0, nil, fmt.Errorf("lock application server device management: %w", err)
 		}
 		if err := authorizeDeviceActor(ctx, tx, actor, false, nil); err != nil {

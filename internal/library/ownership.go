@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/moooyo/goby/internal/cachebus"
 	"github.com/moooyo/goby/internal/systemevents"
 )
 
@@ -320,14 +321,27 @@ func (tx *ownedTx) Commit(_ context.Context) error {
 	if err := tx.ctx.Err(); err != nil {
 		return tx.rollbackBeforeCommit(err)
 	}
+	notification := tx.catalogChanges.take()
+	var versions *cachebus.VersionBus
+	if tx.store != nil {
+		versions = tx.store.versions
+	}
+	fence := buildCatalogVersionFence(notification)
+	fence.begin(versions)
 	err := tx.Tx.Commit(tx.ctx)
 	tx.cancel()
 	err = tx.store.ownershipErrorLocked(err)
 	tx.finished = true
 	defer tx.store.ownership.mu.Unlock()
-	notification := tx.catalogChanges.take()
 	if err == nil {
-		tx.store.notifyCatalogChanges(notification)
+		fence.commit(versions)
+		tx.store.dispatchCatalogChanges(notification)
+	} else if tx.store.ownership != nil && tx.store.ownership.lost.Load() {
+		// A connection failure during Commit has an ambiguous database outcome;
+		// advance versions so concurrent readers cannot trust pre-commit state.
+		fence.commit(versions)
+	} else {
+		fence.abort(versions)
 	}
 	return err
 }

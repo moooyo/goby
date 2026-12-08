@@ -19,10 +19,11 @@ type RuntimeEpochMetrics struct {
 }
 
 // MetricsSnapshot is a zero-I/O point-in-time snapshot of Store hot caches,
-// epoch checks, and single-writer ownership contention.
+// epoch checks, VersionBus commit counts, and single-writer ownership contention.
 type MetricsSnapshot struct {
 	Ownership          OwnershipMetrics
 	RuntimeEpochs      RuntimeEpochMetrics
+	VersionBus         cachebus.VersionBusMetrics
 	NowPlayingSubjects CacheStats
 	NowPlayingItems    CacheStats
 	NowPlayingImages   CacheStats
@@ -45,6 +46,7 @@ func (s *Store) Metrics() MetricsSnapshot {
 			Checks:    s.runtimeEpochs.Checks(),
 			Coalesced: s.runtimeEpochs.Coalesced(),
 		},
+		VersionBus:         s.versions.Metrics(),
 		NowPlayingSubjects: s.nowPlayingCache.subjects.stats(),
 		NowPlayingItems:    s.nowPlayingCache.items.stats(),
 		NowPlayingImages:   s.nowPlayingCache.images.stats(),
@@ -66,8 +68,8 @@ func (s *Store) Metrics() MetricsSnapshot {
 	s.mediaInfoCache.mu.RUnlock()
 
 	s.imageTokenCache.mu.RLock()
-	out.ImageSessions = len(s.imageTokenCache.sessions)
-	out.ImageDescriptors = len(s.imageTokenCache.descriptors)
+	out.ImageSessions = s.imageTokenCache.sessions.len()
+	out.ImageDescriptors = s.imageTokenCache.descriptors.len()
 	s.imageTokenCache.mu.RUnlock()
 
 	return out

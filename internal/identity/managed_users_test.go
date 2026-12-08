@@ -1,11 +1,16 @@
 package identity
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func TestManagedPolicyDefaultsAndConfigurationFacts(t *testing.T) {
@@ -115,5 +120,68 @@ func TestManagedActorRequiresTrustedAdminSessionShape(t *testing.T) {
 	}
 	if !validManagedActor(Principal{Kind: "emby", SessionID: "session", User: User{ID: "user"}}) {
 		t.Error("an Emby login shape must reach transactional administrator authorization")
+	}
+}
+
+type managementLockMockTx struct {
+	pgx.Tx
+	onExec func(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
+func (m *managementLockMockTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	return m.onExec(ctx, sql, args...)
+}
+
+func TestManagementLockMetrics(t *testing.T) {
+	var nilStore *Store
+	if got := nilStore.ManagementLockMetrics(); got != (ManagementLockMetrics{}) {
+		t.Fatalf("nil store ManagementLockMetrics = %+v, want zero", got)
+	}
+
+	store := &Store{}
+	if got := store.ManagementLockMetrics(); got != (ManagementLockMetrics{}) {
+		t.Fatalf("fresh store ManagementLockMetrics = %+v, want zero", got)
+	}
+
+	var sawWaiting int64
+	var sawLockID int64
+	okTx := &managementLockMockTx{
+		onExec: func(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+			if !strings.Contains(sql, "pg_advisory_xact_lock") || len(args) != 1 {
+				t.Fatalf("unexpected lock SQL: %q args=%v", sql, args)
+			}
+			sawLockID, _ = args[0].(int64)
+			sawWaiting = store.ManagementLockMetrics().Waiting
+			time.Sleep(time.Millisecond)
+			return pgconn.CommandTag{}, nil
+		},
+	}
+	if err := store.acquireManagementLock(context.Background(), okTx); err != nil {
+		t.Fatalf("acquireManagementLock: %v", err)
+	}
+	if sawLockID != managedUsersLockID {
+		t.Fatalf("lock ID = %d, want %d", sawLockID, managedUsersLockID)
+	}
+	if sawWaiting != 1 {
+		t.Fatalf("Waiting during Exec = %d, want 1", sawWaiting)
+	}
+	m := store.ManagementLockMetrics()
+	if m.Acquisitions != 1 || m.Waiting != 0 || m.WaitNanoseconds == 0 {
+		t.Fatalf("metrics after acquisition = %+v, want Acquisitions=1 Waiting=0 WaitNanoseconds>0", m)
+	}
+
+	// Failed acquisition decrements Waiting without incrementing Acquisitions.
+	boom := errors.New("lock timeout")
+	errTx := &managementLockMockTx{
+		onExec: func(_ context.Context, _ string, _ ...any) (pgconn.CommandTag, error) {
+			return pgconn.CommandTag{}, boom
+		},
+	}
+	if err := store.acquireManagementLock(context.Background(), errTx); !errors.Is(err, boom) {
+		t.Fatalf("acquireManagementLock error = %v, want %v", err, boom)
+	}
+	m2 := store.ManagementLockMetrics()
+	if m2.Acquisitions != 1 || m2.Waiting != 0 {
+		t.Fatalf("metrics after failed acquisition = %+v, want Acquisitions=1 Waiting=0", m2)
 	}
 }

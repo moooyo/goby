@@ -27,7 +27,7 @@ func (s *Store) beginDeviceMutation(ctx context.Context, actor Principal, native
 	if err != nil {
 		return nil, fmt.Errorf("begin device mutation: %w", err)
 	}
-	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", managedUsersLockID); err != nil {
+	if err := s.acquireManagementLock(ctx, tx); err != nil {
 		rollback(tx)
 		return nil, fmt.Errorf("lock device management: %w", err)
 	}

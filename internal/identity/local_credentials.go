@@ -133,7 +133,7 @@ func (s *Store) UpdateLocalCredentials(ctx context.Context, actor Principal, use
 		return LocalCredentialsMutation{}, err
 	}
 	defer rollback(tx)
-	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", managedUsersLockID); err != nil {
+	if err := s.acquireManagementLock(ctx, tx); err != nil {
 		return LocalCredentialsMutation{}, err
 	}
 	if err := authorizeUserPreferences(ctx, tx, actor, userID, true, true); err != nil {

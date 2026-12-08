@@ -337,7 +337,7 @@ func (s *Store) RevokeManagedSession(ctx context.Context, actor Principal, id st
 	defer rollback(tx)
 	// Share M5a's mutation lock before any row lock. Reciprocal administrator
 	// revocations and account mutations therefore cannot acquire crossed locks.
-	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", managedUsersLockID); err != nil {
+	if err := s.acquireManagementLock(ctx, tx); err != nil {
 		return ManagedSessionRevocation{}, fmt.Errorf("lock managed session mutations: %w", err)
 	}
 	var targetUserID string

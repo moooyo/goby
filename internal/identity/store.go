@@ -103,6 +103,7 @@ type Store struct {
 	applicationKeyVault *ApplicationKeyVault
 	embyCache           *embyResolveCache
 	authEpochs          *authEpochVerifier
+	managementLock      managementLockStats
 }
 
 func New(pool *pgxpool.Pool) *Store {

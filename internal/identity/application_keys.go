@@ -606,7 +606,7 @@ func (s *Store) beginApplicationKeyOperation(ctx context.Context, actor Principa
 	// the management lock before credentials, preserving crossed-target order
 	// and the authority boundary for secret preparation and audit writes.
 	if operation != applicationKeyMetadataRead {
-		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", managedUsersLockID); err != nil {
+		if err := s.acquireManagementLock(ctx, tx); err != nil {
 			return nil, fmt.Errorf("lock application key management: %w", err)
 		}
 		if err := authorizeApplicationKeyActor(ctx, tx, actor, nil); err != nil {

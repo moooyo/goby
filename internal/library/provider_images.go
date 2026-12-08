@@ -171,19 +171,49 @@ type imageDescriptorCacheEntry struct {
 // (keyed by item/type/index, validated by catalog_epoch) separately so cache
 // memory scales as O(users + items) rather than O(users * items). Entries are
 // populated only when the reading snapshot observes zero concurrent uncommitted
-// writers (xmin == xmax) and identical pre/post epochs.
+// writers (xmin == xmax) and identical pre/post epochs. Auth and catalog
+// domains are evicted independently via Clock replacement with no cliff clears
+// or cross-domain wipes.
 type imageTokenInspectCache struct {
-	mu          sync.RWMutex
-	authEpoch   int64
-	sessions    map[imageSessionCacheKey]imageSessionCacheEntry
-	catEpoch    int64
-	descriptors map[imageDescriptorCacheKey]imageDescriptorCacheEntry
+	mu            sync.RWMutex
+	authEpoch     int64
+	sessionCap    int
+	sessions      boundedCache[imageSessionCacheKey, imageSessionCacheEntry]
+	catEpoch      int64
+	descriptorCap int
+	descriptors   boundedCache[imageDescriptorCacheKey, imageDescriptorCacheEntry]
 }
 
 const (
 	maxImageSessionCacheEntries    = 4096
 	maxImageDescriptorCacheEntries = 16384
 )
+
+func (c *imageTokenInspectCache) sessionLimit() int {
+	if c.sessionCap > 0 {
+		return c.sessionCap
+	}
+	return maxImageSessionCacheEntries
+}
+
+func (c *imageTokenInspectCache) descriptorLimit() int {
+	if c.descriptorCap > 0 {
+		return c.descriptorCap
+	}
+	return maxImageDescriptorCacheEntries
+}
+
+func (c *imageTokenInspectCache) clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.authEpoch = 0
+	c.catEpoch = 0
+	c.sessions.clear()
+	c.descriptors.clear()
+	c.mu.Unlock()
+}
 
 func (c *imageTokenInspectCache) lookupCandidates(
 	sessKey imageSessionCacheKey, descKey imageDescriptorCacheKey, now time.Time,
@@ -193,14 +223,14 @@ func (c *imageTokenInspectCache) lookupCandidates(
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	if c.sessions == nil || c.descriptors == nil {
+	if c.authEpoch == 0 || c.catEpoch == 0 {
 		return imageSessionCacheEntry{}, imageDescriptorCacheEntry{}, 0, 0, false
 	}
-	sess, ok := c.sessions[sessKey]
+	sess, ok := c.sessions.get(sessKey)
 	if !ok || !now.Before(sess.expiresAt) || !now.Before(sess.touchDueAt) {
 		return imageSessionCacheEntry{}, imageDescriptorCacheEntry{}, 0, 0, false
 	}
-	desc, ok := c.descriptors[descKey]
+	desc, ok := c.descriptors.get(descKey)
 	if !ok {
 		return imageSessionCacheEntry{}, imageDescriptorCacheEntry{}, 0, 0, false
 	}
@@ -208,7 +238,7 @@ func (c *imageTokenInspectCache) lookupCandidates(
 }
 
 func (c *imageTokenInspectCache) storeSession(authEpoch int64, key imageSessionCacheKey, entry imageSessionCacheEntry) {
-	if c == nil {
+	if c == nil || authEpoch <= 0 {
 		return
 	}
 	c.mu.Lock()
@@ -216,15 +246,15 @@ func (c *imageTokenInspectCache) storeSession(authEpoch int64, key imageSessionC
 	if authEpoch < c.authEpoch {
 		return
 	}
-	if authEpoch > c.authEpoch || c.sessions == nil || len(c.sessions) >= maxImageSessionCacheEntries {
+	if authEpoch > c.authEpoch {
 		c.authEpoch = authEpoch
-		c.sessions = make(map[imageSessionCacheKey]imageSessionCacheEntry, 64)
+		c.sessions.clear()
 	}
-	c.sessions[key] = entry
+	c.sessions.put(c.sessionLimit(), key, entry)
 }
 
 func (c *imageTokenInspectCache) storeDescriptor(catEpoch int64, key imageDescriptorCacheKey, entry imageDescriptorCacheEntry) {
-	if c == nil {
+	if c == nil || catEpoch <= 0 {
 		return
 	}
 	c.mu.Lock()
@@ -232,11 +262,11 @@ func (c *imageTokenInspectCache) storeDescriptor(catEpoch int64, key imageDescri
 	if catEpoch < c.catEpoch {
 		return
 	}
-	if catEpoch > c.catEpoch || c.descriptors == nil || len(c.descriptors) >= maxImageDescriptorCacheEntries {
+	if catEpoch > c.catEpoch {
 		c.catEpoch = catEpoch
-		c.descriptors = make(map[imageDescriptorCacheKey]imageDescriptorCacheEntry, 64)
+		c.descriptors.clear()
 	}
-	c.descriptors[key] = entry
+	c.descriptors.put(c.descriptorLimit(), key, entry)
 }
 
 func buildInspectImageByTokenSQL(localPeer bool) string {

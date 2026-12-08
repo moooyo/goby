@@ -162,7 +162,7 @@ func (s *Store) UpdateUserPreferences(ctx context.Context, actor Principal, user
 	}
 	defer rollback(tx)
 	if pin != nil {
-		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", managedUsersLockID); err != nil {
+		if err := s.acquireManagementLock(ctx, tx); err != nil {
 			return UserPreferences{}, err
 		}
 	}

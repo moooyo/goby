@@ -147,10 +147,13 @@ func (s *Server) renderOpenMetrics() string {
 		}
 	}
 
-	// Epoch verification, single-writer ownership lock, and hot caches
+	// Epoch verification, single-writer ownership lock, identity management lock,
+	// VersionBus commits, and hot caches
 	var idMetrics identity.ResolveCacheMetrics
+	var idLockMetrics identity.ManagementLockMetrics
 	if s.identity != nil {
 		idMetrics = s.identity.ResolveCacheMetrics()
+		idLockMetrics = s.identity.ManagementLockMetrics()
 	}
 	var libMetrics library.MetricsSnapshot
 	if s.library != nil {
@@ -163,6 +166,21 @@ func (s *Server) renderOpenMetrics() string {
 	fmt.Fprintf(&b, "goby_library_ownership_wait_seconds_total %.9f\n", float64(libMetrics.Ownership.WaitNanoseconds)/1e9)
 	fmt.Fprintf(&b, "# HELP goby_library_ownership_waiting Goroutines currently waiting on the single-writer ownership lock.\n# TYPE goby_library_ownership_waiting gauge\n")
 	fmt.Fprintf(&b, "goby_library_ownership_waiting %d\n", libMetrics.Ownership.Waiting)
+
+	fmt.Fprintf(&b, "# HELP goby_identity_management_lock_acquisitions_total Total identity management advisory lock acquisitions.\n# TYPE goby_identity_management_lock_acquisitions_total counter\n")
+	fmt.Fprintf(&b, "goby_identity_management_lock_acquisitions_total %d\n", idLockMetrics.Acquisitions)
+	fmt.Fprintf(&b, "# HELP goby_identity_management_lock_wait_seconds_total Cumulative seconds spent waiting for the identity management advisory lock.\n# TYPE goby_identity_management_lock_wait_seconds_total counter\n")
+	fmt.Fprintf(&b, "goby_identity_management_lock_wait_seconds_total %.9f\n", float64(idLockMetrics.WaitNanoseconds)/1e9)
+	fmt.Fprintf(&b, "# HELP goby_identity_management_lock_waiting Goroutines currently waiting on the identity management advisory lock.\n# TYPE goby_identity_management_lock_waiting gauge\n")
+	fmt.Fprintf(&b, "goby_identity_management_lock_waiting %d\n", idLockMetrics.Waiting)
+
+	fmt.Fprintf(&b, "# HELP goby_version_bus_commits_total Cumulative committed writes recorded on the in-process VersionBus per scope.\n# TYPE goby_version_bus_commits_total counter\n")
+	fmt.Fprintf(&b, "goby_version_bus_commits_total{scope=\"library\"} %d\n", libMetrics.VersionBus.LibraryCommits)
+	fmt.Fprintf(&b, "goby_version_bus_commits_total{scope=\"item\"} %d\n", libMetrics.VersionBus.ItemCommits)
+	fmt.Fprintf(&b, "goby_version_bus_commits_total{scope=\"user\"} %d\n", libMetrics.VersionBus.UserCommits)
+	fmt.Fprintf(&b, "goby_version_bus_commits_total{scope=\"session\"} %d\n", libMetrics.VersionBus.SessionCommits)
+	fmt.Fprintf(&b, "goby_version_bus_commits_total{scope=\"global_catalog\"} %d\n", libMetrics.VersionBus.GlobalCatalogCommits)
+	fmt.Fprintf(&b, "goby_version_bus_commits_total{scope=\"global_auth\"} %d\n", libMetrics.VersionBus.GlobalAuthCommits)
 
 	fmt.Fprintf(&b, "# HELP goby_epoch_checks_total Total PostgreSQL sequence epoch checks executed.\n# TYPE goby_epoch_checks_total counter\n")
 	fmt.Fprintf(&b, "goby_epoch_checks_total{scope=\"auth\"} %d\n", idMetrics.EpochChecks)

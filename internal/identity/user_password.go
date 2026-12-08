@@ -45,7 +45,7 @@ func (s *Store) ChangeUserPassword(ctx context.Context, actor Principal, userID,
 		return ManagedUserMutation{}, fmt.Errorf("begin password change: %w", err)
 	}
 	defer rollback(tx)
-	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", managedUsersLockID); err != nil {
+	if err := s.acquireManagementLock(ctx, tx); err != nil {
 		return ManagedUserMutation{}, fmt.Errorf("lock password change: %w", err)
 	}
 	current, err := scanManagedUser(tx.QueryRow(ctx, "SELECT "+userColumns+", management_revision FROM users WHERE id = $1 AND password_hash = $2 AND NOT is_disabled FOR UPDATE", userID, hash))

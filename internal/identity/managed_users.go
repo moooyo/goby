@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -23,10 +24,61 @@ var (
 
 const (
 	// Every managed mutation takes this lock before locking any account. It also
-	// serializes the enabled-administrator count with competing role changes.
+	// serializes the enabled-administrator count with competing role changes and
+	// prevents crossed-lock deadlocks across reciprocal admin/session/vault writes.
+	// Read-only paths (GetManagedUser, application-key metadata reads, ordinary
+	// device renames, non-PIN preference updates) bypass this lock.
 	managedUsersLockID int64 = 4919415424202458192
 	maxManagedFolders        = 256
 )
+
+// ManagementLockMetrics captures managedUsersLockID advisory-lock contention
+// across serialized identity management transactions.
+type ManagementLockMetrics struct {
+	Acquisitions    uint64
+	WaitNanoseconds uint64
+	Waiting         int64
+}
+
+type managementLockStats struct {
+	acquisitions atomic.Uint64
+	waitNanos    atomic.Uint64
+	waiting      atomic.Int64
+}
+
+// acquireManagementLock takes the global managedUsersLockID advisory lock for
+// the current transaction while recording lock-wait contention metrics.
+func (s *Store) acquireManagementLock(ctx context.Context, tx pgx.Tx) error {
+	if s != nil {
+		s.managementLock.waiting.Add(1)
+	}
+	waitStart := time.Now()
+	_, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", managedUsersLockID)
+	waited := time.Since(waitStart)
+	if s != nil {
+		s.managementLock.waiting.Add(-1)
+		if err == nil {
+			s.managementLock.acquisitions.Add(1)
+		}
+		if waited > 0 {
+			s.managementLock.waitNanos.Add(uint64(waited.Nanoseconds()))
+		}
+	}
+	return err
+}
+
+// ManagementLockMetrics returns a zero-I/O point-in-time snapshot of
+// managedUsersLockID acquisition volume and wait contention.
+func (s *Store) ManagementLockMetrics() ManagementLockMetrics {
+	if s == nil {
+		return ManagementLockMetrics{}
+	}
+	return ManagementLockMetrics{
+		Acquisitions:    s.managementLock.acquisitions.Load(),
+		WaitNanoseconds: s.managementLock.waitNanos.Load(),
+		Waiting:         s.managementLock.waiting.Load(),
+	}
+}
 
 // ManagedUser adds an optimistic revision and an editable policy projection.
 // User.Policy remains internal and must not be exposed by native API adapters.
@@ -415,7 +467,7 @@ func (s *Store) beginManagedUserCreation(ctx context.Context, actor Principal) (
 			rollback(tx)
 		}
 	}()
-	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", managedUsersLockID); err != nil {
+	if err := s.acquireManagementLock(ctx, tx); err != nil {
 		return nil, fmt.Errorf("lock managed user mutations: %w", err)
 	}
 	// Creation retains management serialization without modifying its actor.
@@ -462,7 +514,7 @@ func (s *Store) beginManagedUserMutation(ctx context.Context, actor Principal, i
 			rollback(tx)
 		}
 	}()
-	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", managedUsersLockID); err != nil {
+	if err := s.acquireManagementLock(ctx, tx); err != nil {
 		return nil, managedUserMutationLocks{}, fmt.Errorf("lock managed user mutations: %w", err)
 	}
 	// FOR UPDATE conflicts with Authenticate's FOR SHARE while preserving a

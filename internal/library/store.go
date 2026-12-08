@@ -533,6 +533,7 @@ func (s *Store) Close(ctx context.Context) error {
 			s.browseCache.clear()
 			s.timeUpdateHot.clear()
 			s.nowPlayingCache.clear()
+			s.imageTokenCache.clear()
 			if s.versions != nil {
 				s.versions.ResetAll()
 			}
