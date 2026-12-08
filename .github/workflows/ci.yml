@@ -40,6 +40,7 @@ jobs:
             ./internal/hlsruntime \
             ./internal/httpcore \
             ./internal/introskipper \
+            ./internal/library/catalogmodel \
             ./internal/library/spool \
             ./internal/library/storagepaths \
             ./internal/lifecycle \

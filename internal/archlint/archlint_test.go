@@ -178,6 +178,16 @@ func TestPackageIsolationBoundaries(t *testing.T) {
 			modulePath + "/internal/database",
 			modulePath + "/internal/server",
 		},
+		// Pure catalog search, sort, and media-info decode helpers: no OS, HTTP, DB, parent library, or server coupling.
+		"internal/library/catalogmodel": {
+			"os",
+			"net/http",
+			"database/sql",
+			"github.com/jackc/pgx",
+			modulePath + "/internal/database",
+			modulePath + "/internal/library",
+			modulePath + "/internal/server",
+		},
 		// Pure in-process cache and version bus primitives: no OS, HTTP, DB, or domain coupling.
 		"internal/cachebus": {
 			"os",
