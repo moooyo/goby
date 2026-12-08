@@ -52,6 +52,7 @@ type Server struct {
 	notifier                  *userDataNotifier
 	catalogNotifier           *libraryNotifier
 	hls                       *hlsRuntime
+	mediaTickets              *mediaTicketSigner
 	activeTranscodingTempPath string
 	activeMetadataDir         string
 	activeMetadataDirKnown    bool
@@ -125,7 +126,11 @@ func New(ctx context.Context, cfg config.Config, db *pgxpool.Pool, users *identi
 	if cfg.Transcoding.CacheDirectory != "" {
 		imageDisk = newImageDiskCache(filepath.Join(filepath.Dir(cfg.Transcoding.CacheDirectory), "images"))
 	}
-	app := &Server{cfg: cfg, db: db, identity: users, log: logger, version: version, serverID: id, limiter: newLoginLimiter(), images: newImageCacheWithDisk(imageDisk), streamSlots: make(chan struct{}, defaultStreamSlotLimit), subtitleSlots: make(chan struct{}, defaultSubtitleSlotLimit), sockets: newSocketRuntime(), observability: newObservabilityRuntime(), shutdownDone: make(chan struct{})}
+	mediaTickets, err := newMediaTicketSigner()
+	if err != nil {
+		return nil, fmt.Errorf("initialize media ticket signer: %w", err)
+	}
+	app := &Server{cfg: cfg, db: db, identity: users, log: logger, version: version, serverID: id, limiter: newLoginLimiter(), images: newImageCacheWithDisk(imageDisk), streamSlots: make(chan struct{}, defaultStreamSlotLimit), subtitleSlots: make(chan struct{}, defaultSubtitleSlotLimit), sockets: newSocketRuntime(), mediaTickets: mediaTickets, observability: newObservabilityRuntime(), shutdownDone: make(chan struct{})}
 	app.updates, err = updates.New(updates.Options{CurrentVersion: version, FeedURL: cfg.Updates.FeedURL})
 	if err != nil {
 		return nil, fmt.Errorf("configure update source: %w", err)
@@ -552,6 +557,7 @@ func (s *Server) Handler() http.Handler {
 	s.registerSubtitleRoutes(mux)
 	s.registerRemoteCommandRoutes(mux)
 	s.registerHLSRoutes(mux)
+	s.registerNativePlaybackRoutes(mux)
 	s.registerHLSSubtitleRoutes(mux)
 	s.registerLiveStreamRoutes(mux)
 	s.registerCollectionRoutes(mux)
