@@ -87,18 +87,14 @@ func (s *Server) mediaDeleteInfo(w http.ResponseWriter, r *http.Request) {
 	jsonResponse(w, http.StatusOK, map[string]any{"Paths": paths})
 }
 
+var mediaManagementErrorRules = []domainErrorRule{
+	errorRule(http.StatusServiceUnavailable, "media_deletion_pending", "Deletion is pending recovery. Retry with an authorized session on the original storage host.", library.ErrMediaDeletionRecovery),
+	errorRule(http.StatusConflict, "media_source_changed", "The source changed or an interrupted deletion was restored. Rescan the library before retrying.", library.ErrSourceChanged),
+	retryErrorRule("2", http.StatusConflict, "library_busy", "A library operation is already in progress. Retry after it finishes.", library.ErrBusy),
+}
+
 func (s *Server) mediaManagementError(w http.ResponseWriter, r *http.Request, err error) {
-	switch {
-	case errors.Is(err, library.ErrMediaDeletionRecovery):
-		apiError(w, r, http.StatusServiceUnavailable, "media_deletion_pending", "Deletion is pending recovery. Retry with an authorized session on the original storage host.")
-	case errors.Is(err, library.ErrSourceChanged):
-		apiError(w, r, http.StatusConflict, "media_source_changed", "The source changed or an interrupted deletion was restored. Rescan the library before retrying.")
-	case errors.Is(err, library.ErrBusy):
-		w.Header().Set("Retry-After", "2")
-		apiError(w, r, http.StatusConflict, "library_busy", "A library operation is already in progress. Retry after it finishes.")
-	default:
-		s.libraryError(w, r, err)
-	}
+	s.writeLibraryError(w, r, err, mediaManagementErrorRules)
 }
 
 func (s *Server) retireDeletedMedia(itemID string) {

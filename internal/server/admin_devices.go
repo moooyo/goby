@@ -238,34 +238,35 @@ func adminDeviceInputError(w http.ResponseWriter, r *http.Request, fields map[st
 	apiFieldError(w, r, "Check the device request fields.", fields)
 }
 
+var deviceNativeErrorRules = []domainErrorRule{
+	errorRule(http.StatusForbidden, "administrator_required", "Administrator access is required.", identity.ErrClientSessionForbidden),
+	errorRule(http.StatusNotFound, "not_found", "The requested device was not found.", identity.ErrDeviceNotFound),
+	errorRule(http.StatusConflict, "revision_conflict", "The device changed. Refresh it before trying again.", identity.ErrDeviceRevisionConflict),
+	errorRule(http.StatusUnprocessableEntity, "device_projection_limit", "The device credential inventory exceeds the bounded projection budget. Narrow the device selection or retire old credentials.", identity.ErrDeviceEligibilityLimit),
+}
+
+var deviceCompatibilityErrorRules = []domainErrorRule{
+	embyTextErrorRule(http.StatusNotFound, "Exception of type 'MediaBrowser.Common.Extensions.ResourceNotFoundException' was thrown.", identity.ErrDeviceNotFound),
+	errorRule(http.StatusConflict, "revision_conflict", "The device changed. Refresh it before trying again.", identity.ErrDeviceRevisionConflict),
+	errorRule(http.StatusUnprocessableEntity, "device_projection_limit", "The device credential inventory exceeds the bounded projection budget. Narrow the device selection or retire old credentials.", identity.ErrDeviceEligibilityLimit),
+	errorRule(http.StatusBadRequest, "invalid_input", "Check the device identifier and option values.", identity.ErrInvalidInput),
+}
+
 func (s *Server) deviceError(w http.ResponseWriter, r *http.Request, err error) {
+	if strings.HasPrefix(r.URL.Path, "/emby/") {
+		if errors.Is(err, identity.ErrClientSessionForbidden) {
+			embyFeatureForbiddenError(w, r, "ManageServer")
+			return
+		}
+		s.writeIdentityError(w, r, err, deviceCompatibilityErrorRules)
+		return
+	}
 	var validation *identity.DeviceValidationError
-	compatibility := strings.HasPrefix(r.URL.Path, "/emby/")
 	switch {
-	case errors.Is(err, identity.ErrClientSessionForbidden):
-		if compatibility {
-			actor, _ := r.Context().Value(principalKey).(identity.Principal)
-			embyTextError(w, r, http.StatusForbidden, "User "+actor.User.Name+" does not have access to ManageServer feature.")
-			return
-		}
-		apiError(w, r, http.StatusForbidden, "administrator_required", "Administrator access is required.")
-	case errors.Is(err, identity.ErrDeviceNotFound):
-		if compatibility {
-			embyTextError(w, r, http.StatusNotFound, "Exception of type 'MediaBrowser.Common.Extensions.ResourceNotFoundException' was thrown.")
-			return
-		}
-		apiError(w, r, http.StatusNotFound, "not_found", "The requested device was not found.")
-	case errors.Is(err, identity.ErrDeviceRevisionConflict):
-		apiError(w, r, http.StatusConflict, "revision_conflict", "The device changed. Refresh it before trying again.")
-	case errors.Is(err, identity.ErrDeviceEligibilityLimit):
-		apiError(w, r, http.StatusUnprocessableEntity, "device_projection_limit", "The device credential inventory exceeds the bounded projection budget. Narrow the device selection or retire old credentials.")
-	case errors.As(err, &validation) && !compatibility:
+	case writeMappedError(w, r, err, deviceNativeErrorRules):
+	case errors.As(err, &validation):
 		adminDeviceInputError(w, r, validation.Fields)
 	case errors.Is(err, identity.ErrInvalidInput):
-		if compatibility {
-			apiError(w, r, http.StatusBadRequest, "invalid_input", "Check the device identifier and option values.")
-			return
-		}
 		adminDeviceInputError(w, r, map[string]string{"Device": "The device request is invalid."})
 	default:
 		s.identityError(w, r, err)

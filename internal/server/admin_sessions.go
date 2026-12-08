@@ -160,11 +160,14 @@ func adminSessionInputError(w http.ResponseWriter, r *http.Request, fields map[s
 	apiFieldError(w, r, "Check the session request fields.", fields)
 }
 
+var adminSessionErrorRules = []domainErrorRule{
+	errorRule(http.StatusNotFound, "not_found", "The requested login session was not found.", identity.ErrManagedSessionNotFound),
+}
+
 func (s *Server) adminSessionError(w http.ResponseWriter, r *http.Request, err error) {
 	var validation *identity.ManagedSessionValidationError
 	switch {
-	case errors.Is(err, identity.ErrManagedSessionNotFound):
-		apiError(w, r, http.StatusNotFound, "not_found", "The requested login session was not found.")
+	case writeMappedError(w, r, err, adminSessionErrorRules):
 	case errors.As(err, &validation):
 		adminSessionInputError(w, r, validation.Fields)
 	case errors.Is(err, identity.ErrInvalidInput):

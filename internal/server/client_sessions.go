@@ -307,8 +307,13 @@ func (s *Server) clientSessionSnapshotForAudience(ctx context.Context, principal
 	return result, itemDTOs, nil
 }
 
+var clientSessionErrorRules = []domainErrorRule{
+	errorRule(http.StatusBadRequest, "invalid_session_request", "Check the session identifiers, capability fields, and limits.", identity.ErrInvalidInput),
+	errorRule(http.StatusForbidden, "session_access_denied", "The requested session is not controlled by this account.", identity.ErrClientSessionForbidden),
+}
+
 func (s *Server) clientSessionSnapshotError(w http.ResponseWriter, r *http.Request, err error) {
-	if errors.Is(err, library.ErrForbidden) || errors.Is(err, library.ErrNotFound) || errors.Is(err, library.ErrUnavailable) || errors.Is(err, library.ErrInvalidInput) {
+	if matchesAnyError(err, library.ErrForbidden, library.ErrNotFound, library.ErrUnavailable, library.ErrInvalidInput) {
 		s.libraryError(w, r, err)
 		return
 	}
@@ -316,12 +321,5 @@ func (s *Server) clientSessionSnapshotError(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) clientSessionError(w http.ResponseWriter, r *http.Request, err error) {
-	switch {
-	case errors.Is(err, identity.ErrInvalidInput):
-		apiError(w, r, http.StatusBadRequest, "invalid_session_request", "Check the session identifiers, capability fields, and limits.")
-	case errors.Is(err, identity.ErrClientSessionForbidden):
-		apiError(w, r, http.StatusForbidden, "session_access_denied", "The requested session is not controlled by this account.")
-	default:
-		s.identityError(w, r, err)
-	}
+	s.writeIdentityError(w, r, err, clientSessionErrorRules)
 }

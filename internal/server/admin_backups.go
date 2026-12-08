@@ -655,39 +655,28 @@ func (b *adminBackupBody) Read(data []byte) (int, error) {
 	return n, err
 }
 
+var adminBackupErrorRules = []domainErrorRule{
+	errorRule(http.StatusUnauthorized, "authentication_required", "Sign in as an administrator.", identity.ErrUnauthorized, identity.ErrInvalidCredentials),
+	errorRule(http.StatusForbidden, "administrator_required", "Administrator access is required.", identity.ErrClientSessionForbidden),
+	errorRule(http.StatusUnsupportedMediaType, "unsupported_media_type", "Use the documented UTF-8 JSON or binary backup content type.", errAdminBackupMediaType),
+	errorRule(http.StatusBadRequest, "invalid_input", "Check the backup request fields, headers, and query parameters.", recovery.ErrInvalid, backupstore.ErrInvalid),
+	errorRule(http.StatusUnprocessableEntity, "invalid_archive", "The backup archive could not be authenticated or validated.", recovery.ErrArchive),
+	errorRule(http.StatusNotFound, "not_found", "The requested backup or recovery operation was not found.", recovery.ErrNotFound, backupstore.ErrNotFound),
+	errorRule(http.StatusConflict, "conflict", "The backup or recovery state changed. Refresh it before trying again.", recovery.ErrConflict, backupstore.ErrConflict),
+	errorRule(http.StatusConflict, "busy", "Another backup or recovery operation is active.", recovery.ErrBusy, backupstore.ErrBusy),
+	errorRule(http.StatusConflict, "target_not_ready", "The requested backup is not ready for this operation.", backupstore.ErrNotReady),
+	errorRule(http.StatusRequestEntityTooLarge, "payload_too_large", "The backup request body exceeds the configured byte limit.", errAdminBackupPayloadLarge),
+	errorRule(http.StatusInsufficientStorage, "capacity_exceeded", "The backup request exceeds the configured capacity.", recovery.ErrCapacity, backupstore.ErrQuota),
+	errorRule(http.StatusRequestTimeout, "request_timeout", "The backup request exceeded its allowed time.", context.DeadlineExceeded),
+}
+
 func (s *Server) adminBackupError(w http.ResponseWriter, r *http.Request, err error) {
-	switch {
-	case errors.Is(err, identity.ErrUnauthorized), errors.Is(err, identity.ErrInvalidCredentials):
-		apiError(w, r, http.StatusUnauthorized, "authentication_required", "Sign in as an administrator.")
-	case errors.Is(err, identity.ErrClientSessionForbidden):
-		apiError(w, r, http.StatusForbidden, "administrator_required", "Administrator access is required.")
-	case errors.Is(err, errAdminBackupMediaType):
-		apiError(w, r, http.StatusUnsupportedMediaType, "unsupported_media_type", "Use the documented UTF-8 JSON or binary backup content type.")
-	case errors.Is(err, recovery.ErrInvalid), errors.Is(err, backupstore.ErrInvalid):
-		apiError(w, r, http.StatusBadRequest, "invalid_input", "Check the backup request fields, headers, and query parameters.")
-	case errors.Is(err, recovery.ErrArchive):
-		apiError(w, r, http.StatusUnprocessableEntity, "invalid_archive", "The backup archive could not be authenticated or validated.")
-	case errors.Is(err, recovery.ErrNotFound), errors.Is(err, backupstore.ErrNotFound):
-		apiError(w, r, http.StatusNotFound, "not_found", "The requested backup or recovery operation was not found.")
-	case errors.Is(err, recovery.ErrConflict), errors.Is(err, backupstore.ErrConflict):
-		apiError(w, r, http.StatusConflict, "conflict", "The backup or recovery state changed. Refresh it before trying again.")
-	case errors.Is(err, recovery.ErrBusy), errors.Is(err, backupstore.ErrBusy):
-		apiError(w, r, http.StatusConflict, "busy", "Another backup or recovery operation is active.")
-	case errors.Is(err, backupstore.ErrNotReady):
-		apiError(w, r, http.StatusConflict, "target_not_ready", "The requested backup is not ready for this operation.")
-	case errors.Is(err, errAdminBackupPayloadLarge):
-		apiError(w, r, http.StatusRequestEntityTooLarge, "payload_too_large", "The backup request body exceeds the configured byte limit.")
-	case errors.Is(err, recovery.ErrCapacity), errors.Is(err, backupstore.ErrQuota):
-		apiError(w, r, http.StatusInsufficientStorage, "capacity_exceeded", "The backup request exceeds the configured capacity.")
-	case errors.Is(err, context.DeadlineExceeded):
-		apiError(w, r, http.StatusRequestTimeout, "request_timeout", "The backup request exceeded its allowed time.")
-	case errors.Is(err, context.Canceled) && r.Context().Err() != nil:
+	if writeMappedError(w, r, err, adminBackupErrorRules) || isRequestCanceled(r, err) {
 		return
-	default:
-		// Private manager, SQL, storage and archive errors never enter logs or
-		// the response. Availability uses a fixed native projection only.
-		apiError(w, r, http.StatusServiceUnavailable, "backup_unavailable", "Backup and recovery are currently unavailable.")
 	}
+	// Private manager, SQL, storage and archive errors never enter logs or
+	// the response. Availability uses a fixed native projection only.
+	apiError(w, r, http.StatusServiceUnavailable, "backup_unavailable", "Backup and recovery are currently unavailable.")
 }
 
 func (s *Server) adminBackupDownload(w http.ResponseWriter, r *http.Request, actor identity.Principal, id string) {

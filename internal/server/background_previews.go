@@ -22,7 +22,7 @@ func (s *Server) registerBackgroundPreviewRoutes(mux *http.ServeMux) {
 }
 
 var backgroundPreviewErrorRules = []domainErrorRule{
-	{[]error{library.ErrBackgroundPreviewConflict, library.ErrBackgroundClipConflict}, http.StatusConflict, "background_preview_conflict", "The background preview state changed or its existing files need explicit review. Reload before editing."},
+	errorRule(http.StatusConflict, "background_preview_conflict", "The background preview state changed or its existing files need explicit review. Reload before editing.", library.ErrBackgroundPreviewConflict, library.ErrBackgroundClipConflict),
 }
 
 func (s *Server) backgroundPreviewError(w http.ResponseWriter, r *http.Request, err error) {

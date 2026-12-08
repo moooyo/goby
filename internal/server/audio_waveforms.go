@@ -22,8 +22,8 @@ func (s *Server) registerAudioWaveformRoutes(mux *http.ServeMux) {
 }
 
 var audioWaveformErrorRules = []domainErrorRule{
-	{[]error{library.ErrAudioWaveformConflict, library.ErrAudioWaveformStorageConflict}, http.StatusConflict, "audio_waveform_conflict", "The waveform state changed or its existing files need explicit review."},
-	{[]error{library.ErrAudioWaveformStale}, http.StatusNotFound, "audio_waveform_stale", "The preserved waveform belongs to an earlier source. Explicit regeneration is required."},
+	errorRule(http.StatusConflict, "audio_waveform_conflict", "The waveform state changed or its existing files need explicit review.", library.ErrAudioWaveformConflict, library.ErrAudioWaveformStorageConflict),
+	errorRule(http.StatusNotFound, "audio_waveform_stale", "The preserved waveform belongs to an earlier source. Explicit regeneration is required.", library.ErrAudioWaveformStale),
 }
 
 func (s *Server) audioWaveformError(w http.ResponseWriter, r *http.Request, err error) {

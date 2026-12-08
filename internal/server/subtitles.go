@@ -503,6 +503,14 @@ func subtitleExtractionPending(err error) bool {
 	return errors.Is(err, subtitlecache.ErrPreparing) || errors.Is(err, subtitlecache.ErrBusy)
 }
 
+var subtitleErrorRules = []domainErrorRule{
+	errorRule(http.StatusServiceUnavailable, "subtitle_preparing", "The embedded subtitle is being prepared. Retry shortly.", subtitlecache.ErrPreparing),
+	errorRule(http.StatusTooManyRequests, "subtitle_extraction_busy", "The embedded subtitle preparation queue is full. Retry shortly.", subtitlecache.ErrBusy),
+	errorRule(http.StatusUnsupportedMediaType, "subtitle_format_unavailable", "The requested subtitle format is not supported.", subtitle.ErrUnsupportedFormat),
+	errorRule(http.StatusBadRequest, "invalid_subtitle_request", "Check subtitle indexes, tick positions, and timestamp options.", subtitle.ErrInvalidRange),
+	errorRule(http.StatusRequestEntityTooLarge, "subtitle_limit", "The subtitle representation exceeds its resource limit.", subtitle.ErrLimitExceeded, media.ErrOutputLimit),
+}
+
 func (s *Server) subtitleError(w http.ResponseWriter, r *http.Request, err error) {
 	if subtitleExtractionPending(err) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -510,18 +518,5 @@ func (s *Server) subtitleError(w http.ResponseWriter, r *http.Request, err error
 		w.Header().Set(subtitlePreparingHeader, "1")
 		w.Header().Set("Access-Control-Expose-Headers", "Retry-After, "+subtitlePreparingHeader)
 	}
-	switch {
-	case errors.Is(err, subtitlecache.ErrPreparing):
-		apiError(w, r, http.StatusServiceUnavailable, "subtitle_preparing", "The embedded subtitle is being prepared. Retry shortly.")
-	case errors.Is(err, subtitlecache.ErrBusy):
-		apiError(w, r, http.StatusTooManyRequests, "subtitle_extraction_busy", "The embedded subtitle preparation queue is full. Retry shortly.")
-	case errors.Is(err, subtitle.ErrUnsupportedFormat):
-		apiError(w, r, http.StatusUnsupportedMediaType, "subtitle_format_unavailable", "The requested subtitle format is not supported.")
-	case errors.Is(err, subtitle.ErrInvalidRange):
-		apiError(w, r, http.StatusBadRequest, "invalid_subtitle_request", "Check subtitle indexes, tick positions, and timestamp options.")
-	case errors.Is(err, subtitle.ErrLimitExceeded), errors.Is(err, media.ErrOutputLimit):
-		apiError(w, r, http.StatusRequestEntityTooLarge, "subtitle_limit", "The subtitle representation exceeds its resource limit.")
-	default:
-		apiError(w, r, http.StatusServiceUnavailable, "subtitle_unavailable", "The indexed subtitle cannot currently be rendered.")
-	}
+	writeMappedErrorWithFallback(w, r, err, subtitleErrorRules, http.StatusServiceUnavailable, "subtitle_unavailable", "The indexed subtitle cannot currently be rendered.")
 }

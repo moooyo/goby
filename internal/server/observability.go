@@ -406,24 +406,26 @@ func (s *Server) adminDiagnosticLines(w http.ResponseWriter, r *http.Request) {
 	}{page.Items, page.StartIndex, page.NextIndex, page.TotalRecordCount, strconv.FormatInt(page.SnapshotSize, 10)})
 }
 
+var observabilityErrorRules = []domainErrorRule{
+	errorRule(http.StatusForbidden, "administrator_required", "Administrator access is required.", identity.ErrClientSessionForbidden),
+	errorRule(http.StatusBadRequest, "invalid_input", "Supply valid activity or diagnostic query fields.", activity.ErrInvalidInput, diagnostics.ErrInvalid),
+	errorRule(http.StatusNotFound, "not_found", "The requested diagnostic file was not found.", diagnostics.ErrNotFound),
+}
+
+var observabilityUnavailableErrors = []error{activity.ErrUnavailable, diagnostics.ErrUnavailable, diagnostics.ErrBusy, library.ErrUnavailable, context.DeadlineExceeded}
+
 func (s *Server) observabilityError(w http.ResponseWriter, r *http.Request, err error, diagnostic bool) {
 	switch {
-	case errors.Is(err, identity.ErrUnauthorized), errors.Is(err, identity.ErrInvalidCredentials):
+	case isIdentityAuthError(err):
 		s.identityError(w, r, err)
-	case errors.Is(err, identity.ErrClientSessionForbidden):
-		apiError(w, r, http.StatusForbidden, "administrator_required", "Administrator access is required.")
-	case errors.Is(err, activity.ErrInvalidInput), errors.Is(err, diagnostics.ErrInvalid):
-		apiError(w, r, http.StatusBadRequest, "invalid_input", "Supply valid activity or diagnostic query fields.")
-	case errors.Is(err, diagnostics.ErrNotFound):
-		apiError(w, r, http.StatusNotFound, "not_found", "The requested diagnostic file was not found.")
-	case errors.Is(err, activity.ErrUnavailable), errors.Is(err, diagnostics.ErrUnavailable), errors.Is(err, diagnostics.ErrBusy), errors.Is(err, library.ErrUnavailable), errors.Is(err, context.DeadlineExceeded):
+	case writeMappedError(w, r, err, observabilityErrorRules):
+	case matchesAnyError(err, observabilityUnavailableErrors...):
 		if diagnostic {
 			apiError(w, r, http.StatusServiceUnavailable, "diagnostics_unavailable", "Diagnostic logs are currently unavailable.")
 		} else {
 			apiError(w, r, http.StatusServiceUnavailable, "activity_unavailable", "Activity history is currently unavailable.")
 		}
-	case errors.Is(err, context.Canceled) && r.Context().Err() != nil:
-		return
+	case isRequestCanceled(r, err):
 	default:
 		apiError(w, r, http.StatusInternalServerError, "internal_error", "The activity or diagnostic request could not be completed.")
 	}

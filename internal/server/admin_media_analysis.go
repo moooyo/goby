@@ -218,30 +218,27 @@ func (s *Server) pruneAdminMediaAnalysisCache(w http.ResponseWriter, r *http.Req
 	jsonResponse(w, http.StatusOK, result)
 }
 
+var mediaAnalysisErrorRules = []domainErrorRule{
+	errorRule(http.StatusForbidden, "administrator_required", "A current native administrator session is required.", identity.ErrClientSessionForbidden, library.ErrForbidden),
+	errorRule(http.StatusConflict, "analysis_conflict", "The configuration or decision changed. Reload its current revision before retrying.", library.ErrAnalysisConflict),
+	errorRule(http.StatusConflict, "source_changed", "The indexed media source or supporting cohort changed. Reload the item before retrying.", library.ErrAnalysisSourceChanged, library.ErrSourceChanged),
+	errorRule(http.StatusConflict, "analysis_suppressed", "The current decision prevents this analysis result from being published.", library.ErrAnalysisSuppressed),
+}
+
+var mediaAnalysisFallbackErrorRules = []domainErrorRule{
+	errorRule(http.StatusNotFound, "not_found", "The media analysis resource was not found.", library.ErrNotFound),
+	errorRule(http.StatusServiceUnavailable, "analysis_unavailable", "Media analysis is currently unavailable.", notificationjournal.ErrCapacity, notificationjournal.ErrJournal, library.ErrUnavailable, context.DeadlineExceeded),
+}
+
 func (s *Server) mediaAnalysisError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
-	case errors.Is(err, identity.ErrUnauthorized), errors.Is(err, identity.ErrInvalidCredentials):
+	case isIdentityAuthError(err):
 		s.identityError(w, r, err)
-	case errors.Is(err, identity.ErrClientSessionForbidden), errors.Is(err, library.ErrForbidden):
-		apiError(w, r, http.StatusForbidden, "administrator_required", "A current native administrator session is required.")
-	case errors.Is(err, library.ErrAnalysisConflict):
-		apiError(w, r, http.StatusConflict, "analysis_conflict", "The configuration or decision changed. Reload its current revision before retrying.")
-	case errors.Is(err, library.ErrAnalysisSourceChanged), errors.Is(err, library.ErrSourceChanged):
-		apiError(w, r, http.StatusConflict, "source_changed", "The indexed media source or supporting cohort changed. Reload the item before retrying.")
-	case errors.Is(err, library.ErrAnalysisSuppressed):
-		apiError(w, r, http.StatusConflict, "analysis_suppressed", "The current decision prevents this analysis result from being published.")
-	case errors.Is(err, library.ErrInvalidInput), errors.Is(err, identity.ErrInvalidInput):
+	case writeMappedError(w, r, err, mediaAnalysisErrorRules):
+	case matchesAnyError(err, library.ErrInvalidInput, identity.ErrInvalidInput):
 		adminMediaAnalysisInputError(w, r, map[string]string{"Body": "Supply supported media analysis identifiers, revisions and values."})
-	case errors.Is(err, library.ErrNotFound):
-		apiError(w, r, http.StatusNotFound, "not_found", "The media analysis resource was not found.")
-	case errors.Is(err, notificationjournal.ErrCapacity), errors.Is(err, notificationjournal.ErrJournal), errors.Is(err, library.ErrUnavailable), errors.Is(err, context.DeadlineExceeded):
-		apiError(w, r, http.StatusServiceUnavailable, "analysis_unavailable", "Media analysis is currently unavailable.")
-	case errors.Is(err, context.Canceled) && r.Context().Err() != nil:
-		return
+	case writeMappedError(w, r, err, mediaAnalysisFallbackErrorRules), isRequestCanceled(r, err):
 	default:
-		if s.log != nil {
-			s.log.Error("media analysis request failed", "request_id", r.Context().Value(requestIDKey))
-		}
-		apiError(w, r, http.StatusInternalServerError, "internal_error", "The media analysis operation could not be completed.")
+		s.logInternalAPIError(w, r, "media analysis request failed", "The media analysis operation could not be completed.")
 	}
 }

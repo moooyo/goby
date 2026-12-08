@@ -123,8 +123,8 @@ func (s *Server) testAdminProviderConnection(w http.ResponseWriter, r *http.Requ
 }
 
 var providerConfigurationErrorRules = []domainErrorRule{
-	{[]error{providerconfig.ErrInvalid}, http.StatusBadRequest, "invalid_input", "Check the provider fields, paired username and password, and current revision."},
-	{[]error{providerconfig.ErrConflict}, http.StatusConflict, "revision_conflict", "Provider configuration changed. Reload and review before trying again."},
+	errorRule(http.StatusBadRequest, "invalid_input", "Check the provider fields, paired username and password, and current revision.", providerconfig.ErrInvalid),
+	errorRule(http.StatusConflict, "revision_conflict", "Provider configuration changed. Reload and review before trying again.", providerconfig.ErrConflict),
 }
 
 func (s *Server) providerConfigurationError(w http.ResponseWriter, r *http.Request, err error) {

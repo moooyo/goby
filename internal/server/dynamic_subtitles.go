@@ -1101,21 +1101,18 @@ func (s *Server) serveDynamicSubtitle(w http.ResponseWriter, r *http.Request, se
 	}
 }
 
+var dynamicSubtitleErrorRules = []domainErrorRule{
+	retryErrorRule("1", http.StatusServiceUnavailable, "subtitles_not_ready", "The requested subtitle interval is not complete yet.", subtitle.ErrLiveNotReady, subtitle.ErrLiveEpoch),
+	errorRule(http.StatusGone, "subtitle_window_expired", "The requested subtitle interval is outside the retained window.", subtitle.ErrLiveWindowExpired),
+	retryErrorRule("2", http.StatusTooManyRequests, "subtitle_limit", "The bounded subtitle service is at capacity.", subtitle.ErrLimitExceeded),
+	errorRule(http.StatusNotFound, "not_found", "The subtitle track was not found.", subtitle.ErrLiveTrack),
+	errorRule(http.StatusBadRequest, "invalid_subtitle_range", "Supply a supported subtitle interval and offset.", subtitle.ErrInvalidRange),
+}
+
 func (s *Server) dynamicSubtitleError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
-	case errors.Is(err, subtitle.ErrLiveNotReady), errors.Is(err, subtitle.ErrLiveEpoch):
-		w.Header().Set("Retry-After", "1")
-		apiError(w, r, http.StatusServiceUnavailable, "subtitles_not_ready", "The requested subtitle interval is not complete yet.")
-	case errors.Is(err, subtitle.ErrLiveWindowExpired):
-		apiError(w, r, http.StatusGone, "subtitle_window_expired", "The requested subtitle interval is outside the retained window.")
-	case errors.Is(err, subtitle.ErrLimitExceeded):
-		w.Header().Set("Retry-After", "2")
-		apiError(w, r, http.StatusTooManyRequests, "subtitle_limit", "The bounded subtitle service is at capacity.")
-	case errors.Is(err, subtitle.ErrLiveTrack):
-		apiError(w, r, http.StatusNotFound, "not_found", "The subtitle track was not found.")
-	case errors.Is(err, subtitle.ErrInvalidRange):
-		apiError(w, r, http.StatusBadRequest, "invalid_subtitle_range", "Supply a supported subtitle interval and offset.")
-	case errors.Is(err, timeshift.ErrClosed), errors.Is(err, timeshift.ErrNotFound), errors.Is(err, timeshift.ErrWindowExpired), errors.Is(err, timeshift.ErrNotBuffered), errors.Is(err, timeshift.ErrInvalid):
+	case writeMappedError(w, r, err, dynamicSubtitleErrorRules):
+	case matchesAnyError(err, timeshift.ErrClosed, timeshift.ErrNotFound, timeshift.ErrWindowExpired, timeshift.ErrNotBuffered, timeshift.ErrInvalid):
 		s.dynamicWindowError(w, r, err)
 	default:
 		apiError(w, r, http.StatusServiceUnavailable, "subtitles_unavailable", "The subtitle source or its verified clock is unavailable.")

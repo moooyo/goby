@@ -87,12 +87,14 @@ func (s *Server) withdrawAdminEpisodeRoster(w http.ResponseWriter, r *http.Reque
 	episodeRosterResponse(w, detail)
 }
 
+var episodeRosterErrorRules = []domainErrorRule{
+	errorRule(http.StatusConflict, "revision_conflict", "The episode roster changed. Reload its revision before saving.", library.ErrRevisionConflict),
+	errorRule(http.StatusConflict, "source_revision_conflict", "This source revision already identifies different content. Supply a new source revision.", library.ErrEpisodeRosterSourceRevision),
+}
+
 func (s *Server) episodeRosterError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
-	case errors.Is(err, library.ErrRevisionConflict):
-		apiError(w, r, http.StatusConflict, "revision_conflict", "The episode roster changed. Reload its revision before saving.")
-	case errors.Is(err, library.ErrEpisodeRosterSourceRevision):
-		apiError(w, r, http.StatusConflict, "source_revision_conflict", "This source revision already identifies different content. Supply a new source revision.")
+	case writeMappedError(w, r, err, episodeRosterErrorRules):
 	case errors.Is(err, library.ErrInvalidInput):
 		episodeRosterInputError(w, r, map[string]string{"Body": "Supply a bounded, valid episode roster."})
 	default:

@@ -244,25 +244,26 @@ func dynamicSourceDTO(lease dynamicsource.Lease) map[string]any {
 	return dto
 }
 
+var liveStreamPreHLSErrorRules = []domainErrorRule{
+	errorRule(http.StatusBadRequest, "invalid_live_stream_request", "Supply a registered source opening token and matching playback identifiers.", dynamicsource.ErrInvalid, playback.ErrInvalidRequest),
+	errorRule(http.StatusUnsupportedMediaType, "NoCompatibleStream", "No authorized HLS output supports this nonseekable source and request.", errHLSRequestUnsupported),
+}
+
+var liveStreamErrorRules = []domainErrorRule{
+	errorRule(http.StatusNotFound, "not_found", "The dynamic source or lease was not found.", dynamicsource.ErrNotFound),
+	retryErrorRule("2", http.StatusTooManyRequests, "live_stream_limit", "The dynamic source capacity is exhausted.", dynamicsource.ErrBusy),
+	errorRule(http.StatusServiceUnavailable, "live_stream_unavailable", "The configured source could not be opened within its limits.", dynamicsource.ErrUnavailable, dynamicsource.ErrClosed, context.DeadlineExceeded),
+}
+
 func (s *Server) liveStreamError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, context.Canceled):
-		return
 	case errors.Is(err, identity.ErrUnauthorized):
 		s.identityError(w, r, err)
-	case errors.Is(err, dynamicsource.ErrInvalid), errors.Is(err, playback.ErrInvalidRequest):
-		apiError(w, r, http.StatusBadRequest, "invalid_live_stream_request", "Supply a registered source opening token and matching playback identifiers.")
-	case errors.Is(err, errHLSRequestUnsupported):
-		apiError(w, r, http.StatusUnsupportedMediaType, "NoCompatibleStream", "No authorized HLS output supports this nonseekable source and request.")
-	case errors.Is(err, transcode.ErrInvalidPlan), errors.Is(err, transcode.ErrBusy), errors.Is(err, transcode.ErrQuota), errors.Is(err, transcode.ErrJobNotFound), errors.Is(err, transcode.ErrJobCancelled):
+	case writeMappedError(w, r, err, liveStreamPreHLSErrorRules):
+	case matchesAnyError(err, transcode.ErrInvalidPlan, transcode.ErrBusy, transcode.ErrQuota, transcode.ErrJobNotFound, transcode.ErrJobCancelled):
 		s.hlsError(w, r, err)
-	case errors.Is(err, dynamicsource.ErrNotFound):
-		apiError(w, r, http.StatusNotFound, "not_found", "The dynamic source or lease was not found.")
-	case errors.Is(err, dynamicsource.ErrBusy):
-		w.Header().Set("Retry-After", "2")
-		apiError(w, r, http.StatusTooManyRequests, "live_stream_limit", "The dynamic source capacity is exhausted.")
-	case errors.Is(err, dynamicsource.ErrUnavailable), errors.Is(err, dynamicsource.ErrClosed), errors.Is(err, context.DeadlineExceeded):
-		apiError(w, r, http.StatusServiceUnavailable, "live_stream_unavailable", "The configured source could not be opened within its limits.")
+	case writeMappedError(w, r, err, liveStreamErrorRules):
 	default:
 		s.playbackError(w, r, err)
 	}

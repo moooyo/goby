@@ -490,16 +490,14 @@ func originalSourceDTO(item library.Item, policies ...settings.TranscodingPolicy
 	return dto
 }
 
+var playbackErrorRules = []domainErrorRule{
+	errorRule(http.StatusServiceUnavailable, "playback_timeout", "The playback request exceeded its time limit.", context.DeadlineExceeded),
+	retryErrorRule("2", http.StatusTooManyRequests, "RateLimitExceeded", "The active playback session limit has been reached.", library.ErrBusy),
+}
+
 func (s *Server) playbackError(w http.ResponseWriter, r *http.Request, err error) {
-	switch {
-	case errors.Is(err, context.Canceled):
+	if errors.Is(err, context.Canceled) {
 		return
-	case errors.Is(err, context.DeadlineExceeded):
-		apiError(w, r, http.StatusServiceUnavailable, "playback_timeout", "The playback request exceeded its time limit.")
-	case errors.Is(err, library.ErrBusy):
-		w.Header().Set("Retry-After", "2")
-		apiError(w, r, http.StatusTooManyRequests, "RateLimitExceeded", "The active playback session limit has been reached.")
-	default:
-		s.libraryError(w, r, err)
 	}
+	s.writeLibraryError(w, r, err, playbackErrorRules)
 }

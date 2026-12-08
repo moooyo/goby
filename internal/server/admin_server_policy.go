@@ -188,9 +188,12 @@ func (s *Server) updateAdminServerPolicy(w http.ResponseWriter, r *http.Request)
 	jsonResponse(w, http.StatusOK, result)
 }
 
+var serverPolicyErrorRules = []domainErrorRule{
+	errorRule(http.StatusForbidden, "remote_access_disabled", "Remote access is disabled for this client address.", settings.ErrServerPolicyDenied),
+}
+
 func (s *Server) serverPolicyError(w http.ResponseWriter, r *http.Request, err error) {
-	if errors.Is(err, settings.ErrServerPolicyDenied) {
-		apiError(w, r, http.StatusForbidden, "remote_access_disabled", "Remote access is disabled for this client address.")
+	if writeMappedError(w, r, err, serverPolicyErrorRules) {
 		return
 	}
 	var invalid *settings.ValidationError

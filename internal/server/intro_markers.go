@@ -117,7 +117,7 @@ func decodeIntroEdit(raw []byte, reset bool) (library.IntroEdit, error) {
 }
 
 var introErrorRules = []domainErrorRule{
-	{[]error{library.ErrIntroRevisionConflict}, http.StatusConflict, "intro_revision_conflict", "The intro or media source changed. Reload the current values before editing."},
+	errorRule(http.StatusConflict, "intro_revision_conflict", "The intro or media source changed. Reload the current values before editing.", library.ErrIntroRevisionConflict),
 }
 
 func (s *Server) introError(w http.ResponseWriter, r *http.Request, err error) {

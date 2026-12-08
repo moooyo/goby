@@ -67,15 +67,16 @@ func preferenceNoQuery(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
+var preferenceErrorRules = []domainErrorRule{
+	errorRule(http.StatusForbidden, "access_denied", "The requested user preferences are not accessible.", identity.ErrClientSessionForbidden),
+	errorRule(http.StatusRequestEntityTooLarge, "preferences_limit", "User preferences exceed the supported limits.", identity.ErrUserSettingsLimit),
+	errorRule(http.StatusServiceUnavailable, "preferences_unavailable", "Stored preferences are currently unavailable.", identity.ErrStoredUserSettings),
+}
+
 func (s *Server) preferenceError(w http.ResponseWriter, r *http.Request, err error) {
 	var fields *identity.ManagedUserValidationError
 	switch {
-	case errors.Is(err, identity.ErrClientSessionForbidden):
-		apiError(w, r, http.StatusForbidden, "access_denied", "The requested user preferences are not accessible.")
-	case errors.Is(err, identity.ErrUserSettingsLimit):
-		apiError(w, r, http.StatusRequestEntityTooLarge, "preferences_limit", "User preferences exceed the supported limits.")
-	case errors.Is(err, identity.ErrStoredUserSettings):
-		apiError(w, r, http.StatusServiceUnavailable, "preferences_unavailable", "Stored preferences are currently unavailable.")
+	case writeMappedError(w, r, err, preferenceErrorRules):
 	case errors.As(err, &fields):
 		managedUserInputError(w, r, fields.Fields)
 	default:

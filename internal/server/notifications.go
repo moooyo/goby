@@ -71,10 +71,10 @@ func notificationBody(w http.ResponseWriter, r *http.Request, allowed, required 
 	return true
 }
 var notificationErrorRules = []domainErrorRule{
-	{[]error{notifications.ErrInvalid}, http.StatusBadRequest, "notification_invalid", "Check the notification transport, fields, and limits."},
-	{[]error{notifications.ErrConflict}, http.StatusConflict, "notification_conflict", "Reload notification settings before changing them."},
-	{[]error{notifications.ErrLimit}, http.StatusTooManyRequests, "notification_capacity", "Notification capacity is currently full."},
-	{[]error{identity.ErrClientSessionForbidden}, http.StatusForbidden, "notification_registration_unsupported", "Personal notifications require an ordinary Emby login session."},
+	errorRule(http.StatusBadRequest, "notification_invalid", "Check the notification transport, fields, and limits.", notifications.ErrInvalid),
+	errorRule(http.StatusConflict, "notification_conflict", "Reload notification settings before changing them.", notifications.ErrConflict),
+	errorRule(http.StatusTooManyRequests, "notification_capacity", "Notification capacity is currently full.", notifications.ErrLimit),
+	errorRule(http.StatusForbidden, "notification_registration_unsupported", "Personal notifications require an ordinary Emby login session.", identity.ErrClientSessionForbidden),
 }
 
 func (s *Server) notificationError(w http.ResponseWriter, r *http.Request, err error) {

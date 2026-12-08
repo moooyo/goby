@@ -340,21 +340,20 @@ func (s *Server) resetAdminSettings(w http.ResponseWriter, r *http.Request) {
 	jsonResponse(w, http.StatusOK, s.adminSettingsDTO(committed))
 }
 
+var settingsErrorRules = []domainErrorRule{
+	errorRule(http.StatusForbidden, "administrator_required", "Administrator access is required.", identity.ErrClientSessionForbidden),
+	errorRule(http.StatusServiceUnavailable, "notification_capacity", "The notification backlog is full. Retry after it drains.", notificationjournal.ErrCapacity),
+	errorRule(http.StatusServiceUnavailable, "notification_unavailable", "The notification journal is unavailable. Retry the operation later.", notificationjournal.ErrJournal),
+	errorRule(http.StatusServiceUnavailable, "settings_unavailable", "Server settings are currently unavailable.", settings.ErrUnavailable, settings.ErrStoredSettings, library.ErrUnavailable, context.DeadlineExceeded),
+	errorRule(http.StatusConflict, "revision_conflict", "Settings changed. Refresh them before trying again.", settings.ErrRevisionConflict),
+}
+
 func (s *Server) settingsError(w http.ResponseWriter, r *http.Request, err error) {
 	var invalid *settings.ValidationError
 	switch {
-	case errors.Is(err, identity.ErrUnauthorized), errors.Is(err, identity.ErrInvalidCredentials):
+	case isIdentityAuthError(err):
 		s.identityError(w, r, err)
-	case errors.Is(err, identity.ErrClientSessionForbidden):
-		apiError(w, r, http.StatusForbidden, "administrator_required", "Administrator access is required.")
-	case errors.Is(err, notificationjournal.ErrCapacity):
-		apiError(w, r, http.StatusServiceUnavailable, "notification_capacity", "The notification backlog is full. Retry after it drains.")
-	case errors.Is(err, notificationjournal.ErrJournal):
-		apiError(w, r, http.StatusServiceUnavailable, "notification_unavailable", "The notification journal is unavailable. Retry the operation later.")
-	case errors.Is(err, settings.ErrUnavailable), errors.Is(err, settings.ErrStoredSettings), errors.Is(err, library.ErrUnavailable), errors.Is(err, context.DeadlineExceeded):
-		apiError(w, r, http.StatusServiceUnavailable, "settings_unavailable", "Server settings are currently unavailable.")
-	case errors.Is(err, settings.ErrRevisionConflict):
-		apiError(w, r, http.StatusConflict, "revision_conflict", "Settings changed. Refresh them before trying again.")
+	case writeMappedError(w, r, err, settingsErrorRules):
 	case errors.As(err, &invalid):
 		fields := make(map[string]string)
 		for field := range invalid.Fields {
@@ -389,12 +388,8 @@ func (s *Server) settingsError(w http.ResponseWriter, r *http.Request, err error
 		adminSettingsInputError(w, r, fields)
 	case errors.Is(err, settings.ErrInvalidInput):
 		adminSettingsInputError(w, r, map[string]string{"Body": "Supply supported settings values."})
-	case errors.Is(err, context.Canceled) && r.Context().Err() != nil:
-		return
+	case isRequestCanceled(r, err):
 	default:
-		if s.log != nil {
-			s.log.Error("settings operation failed", "request_id", r.Context().Value(requestIDKey))
-		}
-		apiError(w, r, http.StatusInternalServerError, "internal_error", "The settings operation could not be completed.")
+		s.logInternalAPIError(w, r, "settings operation failed", "The settings operation could not be completed.")
 	}
 }

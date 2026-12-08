@@ -363,6 +363,14 @@ func setProgressiveMediaHeaders(w http.ResponseWriter, container string) {
 	w.Header().Del("ETag")
 }
 
+var audioErrorRules = []domainErrorRule{
+	errorRule(http.StatusBadRequest, "invalid_audio_request", "Check audio parameters and stream identifiers.", errAudioRequestInvalid, playback.ErrInvalidRequest, library.ErrInvalidInput),
+	errorRule(http.StatusUnsupportedMediaType, "NoCompatibleStream", "This source does not support the requested audio output.", errAudioRequestUnsupported, transcode.ErrInvalidPlan, transcode.ErrUnsupportedTimeline),
+	retryErrorRule("2", http.StatusTooManyRequests, "RateLimitExceeded", "Audio playback capacity is unavailable.", transcode.ErrBusy, transcode.ErrQuota, library.ErrBusy),
+	errorRule(http.StatusForbidden, "playback_denied", "The requested playback is not permitted.", library.ErrForbidden),
+	errorRule(http.StatusNotFound, "audio_not_found", "The audio resource is no longer available.", library.ErrNotFound, transcode.ErrJobNotFound, transcode.ErrJobCancelled),
+}
+
 func (s *Server) audioError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, context.Canceled):
@@ -371,18 +379,7 @@ func (s *Server) audioError(w http.ResponseWriter, r *http.Request, err error) {
 		}
 	case errors.Is(err, identity.ErrUnauthorized):
 		s.identityError(w, r, err)
-	case errors.Is(err, errAudioRequestInvalid), errors.Is(err, playback.ErrInvalidRequest), errors.Is(err, library.ErrInvalidInput):
-		apiError(w, r, http.StatusBadRequest, "invalid_audio_request", "Check audio parameters and stream identifiers.")
-	case errors.Is(err, errAudioRequestUnsupported), errors.Is(err, transcode.ErrInvalidPlan), errors.Is(err, transcode.ErrUnsupportedTimeline):
-		apiError(w, r, http.StatusUnsupportedMediaType, "NoCompatibleStream", "This source does not support the requested audio output.")
-	case errors.Is(err, transcode.ErrBusy), errors.Is(err, transcode.ErrQuota), errors.Is(err, library.ErrBusy):
-		w.Header().Set("Retry-After", "2")
-		apiError(w, r, http.StatusTooManyRequests, "RateLimitExceeded", "Audio playback capacity is unavailable.")
-	case errors.Is(err, library.ErrForbidden):
-		apiError(w, r, http.StatusForbidden, "playback_denied", "The requested playback is not permitted.")
-	case errors.Is(err, library.ErrNotFound), errors.Is(err, transcode.ErrJobNotFound), errors.Is(err, transcode.ErrJobCancelled):
-		apiError(w, r, http.StatusNotFound, "audio_not_found", "The audio resource is no longer available.")
 	default:
-		apiError(w, r, http.StatusServiceUnavailable, "audio_unavailable", "The audio output could not be prepared.")
+		writeMappedErrorWithFallback(w, r, err, audioErrorRules, http.StatusServiceUnavailable, "audio_unavailable", "The audio output could not be prepared.")
 	}
 }

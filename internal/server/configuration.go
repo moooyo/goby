@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -146,27 +145,22 @@ func configurationJSON(w http.ResponseWriter, r *http.Request, value map[string]
 	}
 }
 
+var configurationErrorRules = []domainErrorRule{
+	embyTextErrorRule(http.StatusForbidden, "Remote access is disabled for this client address.", settings.ErrServerPolicyDenied),
+	embyTextErrorRule(http.StatusBadRequest, "Supply valid supported configuration fields.", settings.ErrInvalidInput),
+	embyTextErrorRule(http.StatusServiceUnavailable, "The notification backlog is full. Retry after it drains.", notificationjournal.ErrCapacity),
+	embyTextErrorRule(http.StatusServiceUnavailable, "The notification journal is unavailable. Retry the operation later.", notificationjournal.ErrJournal),
+	embyTextErrorRule(http.StatusServiceUnavailable, "Server configuration is currently unavailable.", settings.ErrStoredSettings, settings.ErrUnavailable, library.ErrUnavailable, context.DeadlineExceeded),
+}
+
 func (s *Server) configurationError(w http.ResponseWriter, r *http.Request, err error, feature string) {
 	switch {
-	case errors.Is(err, identity.ErrUnauthorized), errors.Is(err, identity.ErrInvalidCredentials):
+	case isIdentityAuthError(err):
 		s.identityError(w, r, err)
 	case errors.Is(err, identity.ErrClientSessionForbidden):
-		actor, _ := r.Context().Value(principalKey).(identity.Principal)
-		embyTextError(w, r, http.StatusForbidden, fmt.Sprintf("User %s does not have access to %s feature.", actor.User.Name, feature))
-	case errors.Is(err, settings.ErrServerPolicyDenied):
-		embyTextError(w, r, http.StatusForbidden, "Remote access is disabled for this client address.")
-	case errors.Is(err, settings.ErrInvalidInput):
-		configurationInputError(w, r)
-	case errors.Is(err, notificationjournal.ErrCapacity):
-		embyTextError(w, r, http.StatusServiceUnavailable, "The notification backlog is full. Retry after it drains.")
-	case errors.Is(err, notificationjournal.ErrJournal):
-		embyTextError(w, r, http.StatusServiceUnavailable, "The notification journal is unavailable. Retry the operation later.")
-	case errors.Is(err, settings.ErrStoredSettings), errors.Is(err, settings.ErrUnavailable), errors.Is(err, library.ErrUnavailable), errors.Is(err, context.DeadlineExceeded):
-		embyTextError(w, r, http.StatusServiceUnavailable, "Server configuration is currently unavailable.")
-	case errors.Is(err, context.Canceled) && r.Context().Err() != nil:
-		return
+		embyFeatureForbiddenError(w, r, feature)
+	case writeMappedError(w, r, err, configurationErrorRules), isRequestCanceled(r, err):
 	default:
-		s.log.Error("compatibility configuration operation failed", "request_id", r.Context().Value(requestIDKey))
-		embyTextError(w, r, http.StatusInternalServerError, "The configuration operation could not be completed.")
+		s.logInternalEmbyTextError(w, r, "compatibility configuration operation failed", "The configuration operation could not be completed.")
 	}
 }

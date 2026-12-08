@@ -149,7 +149,7 @@ func serverDirectoryPageQuery(r *http.Request) (string, int, int, error) {
 }
 
 var serverDirectoryErrorRules = []domainErrorRule{
-	{[]error{context.DeadlineExceeded, context.Canceled}, http.StatusServiceUnavailable, "directory_unavailable", "The directory operation did not complete within its deadline."},
+	errorRule(http.StatusServiceUnavailable, "directory_unavailable", "The directory operation did not complete within its deadline.", context.DeadlineExceeded, context.Canceled),
 }
 
 func (s *Server) serverDirectoryError(w http.ResponseWriter, r *http.Request, err error) {

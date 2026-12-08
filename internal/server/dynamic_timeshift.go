@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -481,24 +480,18 @@ func writeDynamicWindow(w http.ResponseWriter, r *http.Request, session *dynamic
 	}
 }
 
+var dynamicWindowErrorRules = []domainErrorRule{
+	errorRule(http.StatusGone, "window_expired", "The requested media is outside the retained playback window.", timeshift.ErrWindowExpired),
+	retryErrorRule("1", http.StatusServiceUnavailable, "media_not_buffered", "The requested media has not been buffered yet.", timeshift.ErrNotBuffered),
+	retryErrorRule("1", http.StatusServiceUnavailable, "window_changed", "The playback window changed while its playlist was being prepared.", timeshift.ErrSnapshotChanged),
+	errorRule(http.StatusBadRequest, "invalid_timeshift_request", "Supply a valid retained playback position and output view.", timeshift.ErrInvalid),
+	errorRule(http.StatusNotFound, "not_found", "The playback window or artifact was not found.", timeshift.ErrNotFound, timeshift.ErrClosed),
+	retryErrorRule("2", http.StatusTooManyRequests, "timeshift_limit", "The bounded playback storage is at capacity.", timeshift.ErrQuota, timeshift.ErrBusy),
+}
+
 func (s *Server) dynamicWindowError(w http.ResponseWriter, r *http.Request, err error) {
-	switch {
-	case errors.Is(err, timeshift.ErrWindowExpired):
-		apiError(w, r, http.StatusGone, "window_expired", "The requested media is outside the retained playback window.")
-	case errors.Is(err, timeshift.ErrNotBuffered):
-		w.Header().Set("Retry-After", "1")
-		apiError(w, r, http.StatusServiceUnavailable, "media_not_buffered", "The requested media has not been buffered yet.")
-	case errors.Is(err, timeshift.ErrSnapshotChanged):
-		w.Header().Set("Retry-After", "1")
-		apiError(w, r, http.StatusServiceUnavailable, "window_changed", "The playback window changed while its playlist was being prepared.")
-	case errors.Is(err, timeshift.ErrInvalid):
-		apiError(w, r, http.StatusBadRequest, "invalid_timeshift_request", "Supply a valid retained playback position and output view.")
-	case errors.Is(err, timeshift.ErrNotFound), errors.Is(err, timeshift.ErrClosed):
-		apiError(w, r, http.StatusNotFound, "not_found", "The playback window or artifact was not found.")
-	case errors.Is(err, timeshift.ErrQuota), errors.Is(err, timeshift.ErrBusy):
-		w.Header().Set("Retry-After", "2")
-		apiError(w, r, http.StatusTooManyRequests, "timeshift_limit", "The bounded playback storage is at capacity.")
-	default:
-		s.liveStreamError(w, r, err)
+	if writeMappedError(w, r, err, dynamicWindowErrorRules) {
+		return
 	}
+	s.liveStreamError(w, r, err)
 }

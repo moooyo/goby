@@ -378,33 +378,27 @@ func (s *Server) cancelAdminTaskRun(w http.ResponseWriter, r *http.Request) {
 	jsonResponse(w, http.StatusAccepted, map[string]any{"Run": taskRunDTO(run.Summary())})
 }
 
+var taskErrorRules = []domainErrorRule{
+	errorRule(http.StatusBadRequest, "invalid_input", "Check the task identifiers and schedule fields.", tasks.ErrInvalidInput, tasks.ErrInvalidSchedule, identity.ErrInvalidInput),
+	errorRule(http.StatusNotFound, "not_found", "The requested task resource was not found.", tasks.ErrNotFound),
+	errorRule(http.StatusConflict, "request_conflict", "The request identifier belongs to a different task request.", tasks.ErrRequestConflict),
+	errorRule(http.StatusConflict, "active_run_conflict", "An active analysis run has a different selection or configuration. Wait for it to finish or cancel it before retrying.", tasks.ErrActiveRunConflict),
+	errorRule(http.StatusConflict, "revision_conflict", "The task changed. Refresh it before trying again.", tasks.ErrRevisionConflict),
+	errorRule(http.StatusConflict, "task_disabled", "This task is disabled.", tasks.ErrDisabled),
+	errorRule(http.StatusServiceUnavailable, "task_unavailable", "Task execution is currently unavailable.", tasks.ErrUnavailable, library.ErrUnavailable, library.ErrAnalysisAdmissionBudget, context.DeadlineExceeded),
+}
+
 func (s *Server) taskError(w http.ResponseWriter, r *http.Request, err error) {
 	var validation *tasks.ValidationError
 	switch {
-	case errors.Is(err, identity.ErrUnauthorized), errors.Is(err, identity.ErrInvalidCredentials):
+	case isIdentityAuthError(err):
 		s.identityError(w, r, err)
 	case errors.Is(err, identity.ErrClientSessionForbidden):
 		apiError(w, r, http.StatusForbidden, "administrator_required", "Administrator access is required.")
 	case errors.As(err, &validation):
 		adminTaskInputError(w, r, validation.Fields)
-	case errors.Is(err, tasks.ErrInvalidInput), errors.Is(err, tasks.ErrInvalidSchedule), errors.Is(err, identity.ErrInvalidInput):
-		apiError(w, r, http.StatusBadRequest, "invalid_input", "Check the task identifiers and schedule fields.")
-	case errors.Is(err, tasks.ErrNotFound):
-		apiError(w, r, http.StatusNotFound, "not_found", "The requested task resource was not found.")
-	case errors.Is(err, tasks.ErrRequestConflict):
-		apiError(w, r, http.StatusConflict, "request_conflict", "The request identifier belongs to a different task request.")
-	case errors.Is(err, tasks.ErrActiveRunConflict):
-		apiError(w, r, http.StatusConflict, "active_run_conflict", "An active analysis run has a different selection or configuration. Wait for it to finish or cancel it before retrying.")
-	case errors.Is(err, tasks.ErrRevisionConflict):
-		apiError(w, r, http.StatusConflict, "revision_conflict", "The task changed. Refresh it before trying again.")
-	case errors.Is(err, tasks.ErrDisabled):
-		apiError(w, r, http.StatusConflict, "task_disabled", "This task is disabled.")
-	case errors.Is(err, tasks.ErrUnavailable), errors.Is(err, library.ErrUnavailable), errors.Is(err, library.ErrAnalysisAdmissionBudget), errors.Is(err, context.DeadlineExceeded):
-		apiError(w, r, http.StatusServiceUnavailable, "task_unavailable", "Task execution is currently unavailable.")
-	case errors.Is(err, context.Canceled) && r.Context().Err() != nil:
-		return
+	case writeMappedError(w, r, err, taskErrorRules), isRequestCanceled(r, err):
 	default:
-		s.log.Error("task operation failed", "request_id", r.Context().Value(requestIDKey))
-		apiError(w, r, http.StatusInternalServerError, "internal_error", "The task operation could not be completed.")
+		s.logInternalAPIError(w, r, "task operation failed", "The task operation could not be completed.")
 	}
 }

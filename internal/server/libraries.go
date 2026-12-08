@@ -58,20 +58,20 @@ func jobDTO(job library.Job) map[string]any {
 }
 
 var libraryErrorRules = []domainErrorRule{
-	{[]error{identity.ErrUnauthorized, identity.ErrInvalidCredentials}, http.StatusUnauthorized, "unauthorized", "A valid login is required."},
-	{[]error{identity.ErrClientSessionForbidden}, http.StatusForbidden, "administrator_required", "Administrator access is required."},
-	{[]error{library.ErrNotFound}, http.StatusNotFound, "not_found", "The library resource was not found."},
-	{[]error{library.ErrForbidden}, http.StatusForbidden, "access_denied", "The resource or directory is not permitted."},
-	{[]error{library.ErrDirectoryNotWritable}, http.StatusUnprocessableEntity, "directory_not_writable", "The service does not have write access to this directory. Check its permissions and mount mode."},
-	{[]error{library.ErrLibraryConflict}, http.StatusConflict, "library_conflict", "The library changed. Reload its current revision before editing."},
-	{[]error{library.ErrDirectoryLimit}, http.StatusUnprocessableEntity, "directory_limit", "This directory exceeds the bounded directory browser limit. Enter a more specific approved directory."},
-	{[]error{library.ErrInvalidInput}, http.StatusBadRequest, "invalid_input", "Check the library name, media type, configured directories, and query parameters."},
-	{[]error{library.ErrUnsupportedFilter}, http.StatusNotImplemented, "unsupported_filter", "List membership cannot be evaluated for this result set."},
-	{[]error{library.ErrLocalBackdropLocked}, http.StatusConflict, "local_backdrop_locked", "An overlapping local backdrop execution lock prevents this scan."},
-	{[]error{library.ErrBusy}, http.StatusConflict, "scan_busy", "A scan or media deletion is active, or the scan queue is full."},
-	{[]error{notificationjournal.ErrCapacity}, http.StatusServiceUnavailable, "notification_capacity", "The notification backlog is full. Retry after it drains."},
-	{[]error{notificationjournal.ErrJournal}, http.StatusServiceUnavailable, "notification_unavailable", "The notification journal is unavailable. Retry the operation later."},
-	{[]error{library.ErrUnavailable}, http.StatusServiceUnavailable, "library_unavailable", "The configured media directory or scanner is unavailable."},
+	errorRule(http.StatusUnauthorized, "unauthorized", "A valid login is required.", identity.ErrUnauthorized, identity.ErrInvalidCredentials),
+	errorRule(http.StatusForbidden, "administrator_required", "Administrator access is required.", identity.ErrClientSessionForbidden),
+	errorRule(http.StatusNotFound, "not_found", "The library resource was not found.", library.ErrNotFound),
+	errorRule(http.StatusForbidden, "access_denied", "The resource or directory is not permitted.", library.ErrForbidden),
+	errorRule(http.StatusUnprocessableEntity, "directory_not_writable", "The service does not have write access to this directory. Check its permissions and mount mode.", library.ErrDirectoryNotWritable),
+	errorRule(http.StatusConflict, "library_conflict", "The library changed. Reload its current revision before editing.", library.ErrLibraryConflict),
+	errorRule(http.StatusUnprocessableEntity, "directory_limit", "This directory exceeds the bounded directory browser limit. Enter a more specific approved directory.", library.ErrDirectoryLimit),
+	errorRule(http.StatusBadRequest, "invalid_input", "Check the library name, media type, configured directories, and query parameters.", library.ErrInvalidInput),
+	errorRule(http.StatusNotImplemented, "unsupported_filter", "List membership cannot be evaluated for this result set.", library.ErrUnsupportedFilter),
+	errorRule(http.StatusConflict, "local_backdrop_locked", "An overlapping local backdrop execution lock prevents this scan.", library.ErrLocalBackdropLocked),
+	errorRule(http.StatusConflict, "scan_busy", "A scan or media deletion is active, or the scan queue is full.", library.ErrBusy),
+	errorRule(http.StatusServiceUnavailable, "notification_capacity", "The notification backlog is full. Retry after it drains.", notificationjournal.ErrCapacity),
+	errorRule(http.StatusServiceUnavailable, "notification_unavailable", "The notification journal is unavailable. Retry the operation later.", notificationjournal.ErrJournal),
+	errorRule(http.StatusServiceUnavailable, "library_unavailable", "The configured media directory or scanner is unavailable.", library.ErrUnavailable),
 }
 
 func libraryErrorInfo(err error) (int, string, string) {

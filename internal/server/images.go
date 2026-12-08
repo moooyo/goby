@@ -700,20 +700,16 @@ func (s *Server) writeImageResponse(w http.ResponseWriter, r *http.Request, requ
 	}
 }
 
+var imageErrorRules = []domainErrorRule{
+	retryErrorRule("2", http.StatusTooManyRequests, "image_read_limit", "The active image source read limit has been reached.", library.ErrBusy),
+	errorRule(http.StatusServiceUnavailable, "image_timeout", "The image could not be processed within the time limit.", context.DeadlineExceeded),
+	errorRule(http.StatusUnsupportedMediaType, "invalid_image", "The indexed image is unavailable or exceeds the supported image limits.", artwork.ErrInvalidImage, artwork.ErrLimitExceeded, artwork.ErrUnsupportedFormat),
+	errorRule(http.StatusBadRequest, "invalid_image_request", "The image transformation is not supported.", artwork.ErrInvalidOptions),
+}
+
 func (s *Server) imageError(w http.ResponseWriter, r *http.Request, err error) {
-	switch {
-	case errors.Is(err, context.Canceled):
+	if errors.Is(err, context.Canceled) {
 		return
-	case errors.Is(err, library.ErrBusy):
-		w.Header().Set("Retry-After", "2")
-		apiError(w, r, http.StatusTooManyRequests, "image_read_limit", "The active image source read limit has been reached.")
-	case errors.Is(err, context.DeadlineExceeded):
-		apiError(w, r, http.StatusServiceUnavailable, "image_timeout", "The image could not be processed within the time limit.")
-	case errors.Is(err, artwork.ErrInvalidImage), errors.Is(err, artwork.ErrLimitExceeded), errors.Is(err, artwork.ErrUnsupportedFormat):
-		apiError(w, r, http.StatusUnsupportedMediaType, "invalid_image", "The indexed image is unavailable or exceeds the supported image limits.")
-	case errors.Is(err, artwork.ErrInvalidOptions):
-		apiError(w, r, http.StatusBadRequest, "invalid_image_request", "The image transformation is not supported.")
-	default:
-		s.libraryError(w, r, err)
 	}
+	s.writeLibraryError(w, r, err, imageErrorRules)
 }

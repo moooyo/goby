@@ -2,7 +2,6 @@ package server
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -335,16 +334,17 @@ func (s *Server) revokeEmbyApplicationKey(w http.ResponseWriter, r *http.Request
 	w.WriteHeader(http.StatusNoContent)
 }
 
+var applicationKeyErrorRules = []domainErrorRule{
+	errorRule(http.StatusBadRequest, "invalid_input", "Check the application name, key identifier and pagination fields.", identity.ErrInvalidInput),
+	errorRule(http.StatusNotFound, "not_found", "The application key was not found.", identity.ErrNotFound),
+	errorRule(http.StatusServiceUnavailable, "key_vault_unavailable", "The application key secret store is unavailable. Check its persistent key file and permissions.",
+		identity.ErrApplicationKeyVaultUnavailable,
+		identity.ErrApplicationKeyVaultMissing,
+		identity.ErrApplicationKeyVaultUnsafe,
+		identity.ErrApplicationKeyVaultCiphertext,
+	),
+}
+
 func (s *Server) applicationKeyError(w http.ResponseWriter, r *http.Request, err error) {
-	switch {
-	case errors.Is(err, identity.ErrInvalidInput):
-		apiError(w, r, 400, "invalid_input", "Check the application name, key identifier and pagination fields.")
-	case errors.Is(err, identity.ErrNotFound):
-		apiError(w, r, 404, "not_found", "The application key was not found.")
-	case errors.Is(err, identity.ErrApplicationKeyVaultUnavailable), errors.Is(err, identity.ErrApplicationKeyVaultMissing),
-		errors.Is(err, identity.ErrApplicationKeyVaultUnsafe), errors.Is(err, identity.ErrApplicationKeyVaultCiphertext):
-		apiError(w, r, 503, "key_vault_unavailable", "The application key secret store is unavailable. Check its persistent key file and permissions.")
-	default:
-		s.identityError(w, r, err)
-	}
+	s.writeIdentityError(w, r, err, applicationKeyErrorRules)
 }

@@ -153,11 +153,11 @@ func (s *Server) embySystemUpdates(w http.ResponseWriter, r *http.Request) {
 }
 
 var coreUpdateErrorRules = []domainErrorRule{
-	{[]error{identity.ErrClientSessionForbidden}, http.StatusForbidden, "administrator_required", "Administrator access is required."},
-	{[]error{updates.ErrUnconfigured}, http.StatusServiceUnavailable, "update_source_unconfigured", "This deployment has not configured a Goby release source."},
-	{[]error{updates.ErrCheckFailed}, http.StatusServiceUnavailable, "update_check_failed", "The Goby release source could not be checked. The current version has not been confirmed."},
-	{[]error{updates.ErrVersionUnknown}, http.StatusConflict, "current_version_unknown", "The running Goby product version cannot be compared with the release source."},
-	{[]error{updates.ErrBusy}, http.StatusConflict, "update_check_busy", "An update check is already running. Reload its status before trying again."},
+	errorRule(http.StatusForbidden, "administrator_required", "Administrator access is required.", identity.ErrClientSessionForbidden),
+	errorRule(http.StatusServiceUnavailable, "update_source_unconfigured", "This deployment has not configured a Goby release source.", updates.ErrUnconfigured),
+	errorRule(http.StatusServiceUnavailable, "update_check_failed", "The Goby release source could not be checked. The current version has not been confirmed.", updates.ErrCheckFailed),
+	errorRule(http.StatusConflict, "current_version_unknown", "The running Goby product version cannot be compared with the release source.", updates.ErrVersionUnknown),
+	errorRule(http.StatusConflict, "update_check_busy", "An update check is already running. Reload its status before trying again.", updates.ErrBusy),
 }
 
 func (s *Server) coreUpdateError(w http.ResponseWriter, r *http.Request, err error) {

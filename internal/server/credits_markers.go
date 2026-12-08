@@ -73,7 +73,7 @@ func decodeCreditsEdit(raw []byte, reset bool) (library.CreditsEdit, error) {
 }
 
 var creditsErrorRules = []domainErrorRule{
-	{[]error{library.ErrCreditsRevisionConflict}, http.StatusConflict, "credits_revision_conflict", "The credits or media source changed. Reload the current values before editing."},
+	errorRule(http.StatusConflict, "credits_revision_conflict", "The credits or media source changed. Reload the current values before editing.", library.ErrCreditsRevisionConflict),
 }
 
 func (s *Server) creditsError(w http.ResponseWriter, r *http.Request, err error) {

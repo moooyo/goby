@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"strconv"
 
@@ -269,30 +268,23 @@ func (s *Server) cancelAdminMediaOperation(w http.ResponseWriter, r *http.Reques
 }
 
 var mediaOperationErrorRules = []domainErrorRule{
-	{[]error{identity.ErrClientSessionForbidden, library.ErrForbidden}, http.StatusForbidden, "administrator_required", "A current native administrator session is required."},
-	{[]error{library.ErrMediaOperationConflict}, http.StatusConflict, "media_operation_conflict", "The operation or request changed. Reload its current revision before retrying."},
-	{[]error{library.ErrSourceChanged}, http.StatusConflict, "source_changed", "The indexed media source changed. Reload its current source revision."},
-	{[]error{library.ErrMediaOperationRecovery}, http.StatusConflict, "recovery_required", "This operation requires an explicit recovery request."},
-	{[]error{library.ErrMediaOperationState}, http.StatusConflict, "media_operation_state", "The operation state does not allow this action."},
-	{[]error{library.ErrBusy}, http.StatusConflict, "media_operation_busy", "The item is busy or the media operation queue is full."},
-	{[]error{library.ErrInvalidInput}, http.StatusBadRequest, "invalid_input", "Check the media operation identifiers, stream and parameters."},
-	{[]error{library.ErrNotFound}, http.StatusNotFound, "not_found", "The media operation resource was not found."},
-	{[]error{library.ErrUnavailable, context.DeadlineExceeded}, http.StatusServiceUnavailable, "media_operation_unavailable", "Media processing is currently unavailable."},
+	errorRule(http.StatusForbidden, "administrator_required", "A current native administrator session is required.", identity.ErrClientSessionForbidden, library.ErrForbidden),
+	errorRule(http.StatusConflict, "media_operation_conflict", "The operation or request changed. Reload its current revision before retrying.", library.ErrMediaOperationConflict),
+	errorRule(http.StatusConflict, "source_changed", "The indexed media source changed. Reload its current source revision.", library.ErrSourceChanged),
+	errorRule(http.StatusConflict, "recovery_required", "This operation requires an explicit recovery request.", library.ErrMediaOperationRecovery),
+	errorRule(http.StatusConflict, "media_operation_state", "The operation state does not allow this action.", library.ErrMediaOperationState),
+	errorRule(http.StatusConflict, "media_operation_busy", "The item is busy or the media operation queue is full.", library.ErrBusy),
+	errorRule(http.StatusBadRequest, "invalid_input", "Check the media operation identifiers, stream and parameters.", library.ErrInvalidInput),
+	errorRule(http.StatusNotFound, "not_found", "The media operation resource was not found.", library.ErrNotFound),
+	errorRule(http.StatusServiceUnavailable, "media_operation_unavailable", "Media processing is currently unavailable.", library.ErrUnavailable, context.DeadlineExceeded),
 }
 
 func (s *Server) mediaOperationError(w http.ResponseWriter, r *http.Request, err error) {
-	if errors.Is(err, identity.ErrUnauthorized) || errors.Is(err, identity.ErrInvalidCredentials) {
+	switch {
+	case isIdentityAuthError(err):
 		s.identityError(w, r, err)
-		return
+	case writeMappedError(w, r, err, mediaOperationErrorRules), isRequestCanceled(r, err):
+	default:
+		s.logInternalAPIError(w, r, "media operation request failed", "The media operation could not be completed.")
 	}
-	if writeMappedError(w, r, err, mediaOperationErrorRules) {
-		return
-	}
-	if errors.Is(err, context.Canceled) && r.Context().Err() != nil {
-		return
-	}
-	if s.log != nil {
-		s.log.Error("media operation request failed", "request_id", r.Context().Value(requestIDKey))
-	}
-	apiError(w, r, http.StatusInternalServerError, "internal_error", "The media operation could not be completed.")
 }

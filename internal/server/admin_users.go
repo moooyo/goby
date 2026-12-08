@@ -160,13 +160,15 @@ func managedUserID(w http.ResponseWriter, r *http.Request) (string, bool) {
 	return id, true
 }
 
+var managedUserErrorRules = []domainErrorRule{
+	errorRule(http.StatusConflict, "revision_conflict", "This user changed after it was loaded. Reload the user before saving again.", identity.ErrRevisionConflict),
+	errorRule(http.StatusConflict, "last_administrator", "Keep at least one enabled administrator.", identity.ErrLastAdministrator),
+}
+
 func (s *Server) managedUserError(w http.ResponseWriter, r *http.Request, err error) {
 	var validation *identity.ManagedUserValidationError
 	switch {
-	case errors.Is(err, identity.ErrRevisionConflict):
-		apiError(w, r, http.StatusConflict, "revision_conflict", "This user changed after it was loaded. Reload the user before saving again.")
-	case errors.Is(err, identity.ErrLastAdministrator):
-		apiError(w, r, http.StatusConflict, "last_administrator", "Keep at least one enabled administrator.")
+	case writeMappedError(w, r, err, managedUserErrorRules):
 	case errors.As(err, &validation):
 		managedUserInputError(w, r, validation.Fields)
 	case errors.Is(err, identity.ErrInvalidInput):

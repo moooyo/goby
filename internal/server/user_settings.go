@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"strconv"
 
@@ -86,22 +85,19 @@ func (s *Server) patchEmbyUserSettings(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+var userSettingsErrorRules = []domainErrorRule{
+	embyTextErrorRule(http.StatusForbidden, "The requested user settings are not accessible.", identity.ErrClientSessionForbidden),
+	embyTextErrorRule(http.StatusRequestEntityTooLarge, "User settings exceed the supported limits.", identity.ErrUserSettingsLimit),
+	embyTextErrorRule(http.StatusBadRequest, "Supply a valid user settings object.", identity.ErrInvalidInput),
+	embyTextErrorRule(http.StatusServiceUnavailable, "User settings are currently unavailable.", identity.ErrStoredUserSettings, context.DeadlineExceeded),
+}
+
 func (s *Server) userSettingsError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
-	case errors.Is(err, identity.ErrUnauthorized), errors.Is(err, identity.ErrInvalidCredentials), errors.Is(err, identity.ErrNotFound):
+	case matchesAnyError(err, identity.ErrUnauthorized, identity.ErrInvalidCredentials, identity.ErrNotFound):
 		s.identityError(w, r, err)
-	case errors.Is(err, identity.ErrClientSessionForbidden):
-		embyTextError(w, r, http.StatusForbidden, "The requested user settings are not accessible.")
-	case errors.Is(err, identity.ErrUserSettingsLimit):
-		embyTextError(w, r, http.StatusRequestEntityTooLarge, "User settings exceed the supported limits.")
-	case errors.Is(err, identity.ErrInvalidInput):
-		userSettingsInputError(w, r)
-	case errors.Is(err, identity.ErrStoredUserSettings), errors.Is(err, context.DeadlineExceeded):
-		embyTextError(w, r, http.StatusServiceUnavailable, "User settings are currently unavailable.")
-	case errors.Is(err, context.Canceled) && r.Context().Err() != nil:
-		return
+	case writeMappedError(w, r, err, userSettingsErrorRules), isRequestCanceled(r, err):
 	default:
-		s.log.Error("user settings operation failed", "request_id", r.Context().Value(requestIDKey))
-		embyTextError(w, r, http.StatusInternalServerError, "The user settings operation could not be completed.")
+		s.logInternalEmbyTextError(w, r, "user settings operation failed", "The user settings operation could not be completed.")
 	}
 }

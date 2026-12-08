@@ -19,8 +19,8 @@ func (s *Server) registerAdminNotificationDestinationRoutes(mux *http.ServeMux) 
 }
 
 var adminDestinationErrorRules = []domainErrorRule{
-	{[]error{notifications.ErrDestinationInactive}, http.StatusConflict, "notification_destination_inactive", "Save this destination again under an active administrator account before testing."},
-	{[]error{notifications.ErrDestinationNotFound}, http.StatusNotFound, "notification_destination_not_found", "The notification destination no longer exists."},
+	errorRule(http.StatusConflict, "notification_destination_inactive", "Save this destination again under an active administrator account before testing.", notifications.ErrDestinationInactive),
+	errorRule(http.StatusNotFound, "notification_destination_not_found", "The notification destination no longer exists.", notifications.ErrDestinationNotFound),
 }
 
 func (s *Server) adminDestinationError(w http.ResponseWriter, r *http.Request, err error) {

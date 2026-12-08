@@ -570,6 +570,13 @@ func videoPlaybackURL(itemID, sourceID, playID, deviceID, token string, plan tra
 	return "/emby/Videos/" + url.PathEscape(itemID) + "/stream.mp4?" + query.Encode()
 }
 
+var videoErrorRules = []domainErrorRule{
+	errorRule(http.StatusBadRequest, "invalid_video_request", "Check video parameters and stream identifiers.", errVideoRequestInvalid, playback.ErrInvalidRequest, library.ErrInvalidInput),
+	errorRule(http.StatusUnsupportedMediaType, "NoCompatibleStream", "This source does not support the requested video output.", errVideoRequestUnsupported, errHLSRequestUnsupported, transcode.ErrInvalidPlan, transcode.ErrUnsupportedTimeline),
+	retryErrorRule("2", http.StatusTooManyRequests, "RateLimitExceeded", "Video playback capacity is unavailable.", transcode.ErrBusy, transcode.ErrQuota, library.ErrBusy),
+	errorRule(http.StatusForbidden, "playback_denied", "The requested playback is not permitted.", library.ErrForbidden),
+}
+
 func (s *Server) videoError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, context.Canceled):
@@ -578,18 +585,10 @@ func (s *Server) videoError(w http.ResponseWriter, r *http.Request, err error) {
 		}
 	case errors.Is(err, identity.ErrUnauthorized):
 		s.identityError(w, r, err)
-	case errors.Is(err, errVideoRequestInvalid), errors.Is(err, playback.ErrInvalidRequest), errors.Is(err, library.ErrInvalidInput):
-		apiError(w, r, http.StatusBadRequest, "invalid_video_request", "Check video parameters and stream identifiers.")
-	case errors.Is(err, errVideoRequestUnsupported), errors.Is(err, errHLSRequestUnsupported), errors.Is(err, transcode.ErrInvalidPlan), errors.Is(err, transcode.ErrUnsupportedTimeline):
-		apiError(w, r, http.StatusUnsupportedMediaType, "NoCompatibleStream", "This source does not support the requested video output.")
-	case errors.Is(err, transcode.ErrBusy), errors.Is(err, transcode.ErrQuota), errors.Is(err, library.ErrBusy):
-		w.Header().Set("Retry-After", "2")
-		apiError(w, r, http.StatusTooManyRequests, "RateLimitExceeded", "Video playback capacity is unavailable.")
-	case errors.Is(err, library.ErrForbidden):
-		apiError(w, r, http.StatusForbidden, "playback_denied", "The requested playback is not permitted.")
+	case writeMappedError(w, r, err, videoErrorRules):
 	case errors.Is(err, library.ErrNotFound):
 		s.libraryError(w, r, err)
-	case errors.Is(err, transcode.ErrJobNotFound), errors.Is(err, transcode.ErrJobCancelled):
+	case matchesAnyError(err, transcode.ErrJobNotFound, transcode.ErrJobCancelled):
 		apiError(w, r, http.StatusNotFound, "video_not_found", "The video resource is no longer available.")
 	default:
 		apiError(w, r, http.StatusServiceUnavailable, "video_unavailable", "The video output could not be prepared.")

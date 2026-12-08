@@ -617,26 +617,23 @@ func (s *Server) hlsError(w http.ResponseWriter, r *http.Request, err error) {
 	s.writeHLSError(w, r, err, "", diagnostics.PlaybackFailure{})
 }
 
+var hlsErrorRules = []domainErrorRule{
+	errorRule(http.StatusBadRequest, "invalid_hls_request", "Check HLS parameters and stream identifiers.", errHLSRequestInvalid, library.ErrInvalidInput, transcode.ErrInvalidPlan, transcode.ErrInvalidTimeline),
+	errorRule(http.StatusUnsupportedMediaType, "NoCompatibleStream", "This source does not support the requested HLS output.", errHLSRequestUnsupported, transcode.ErrUnsupportedTimeline, transcode.ErrTimelineLimit),
+	retryErrorRule("2", http.StatusTooManyRequests, "RateLimitExceeded", "HLS conversion capacity is unavailable.", transcode.ErrBusy, transcode.ErrQuota),
+	errorRule(http.StatusForbidden, "playback_denied", "The requested playback is not permitted.", library.ErrForbidden),
+	errorRule(http.StatusNotFound, "hls_not_found", "The HLS resource is no longer available.", library.ErrNotFound, transcode.ErrJobNotFound, transcode.ErrJobCancelled),
+}
+
 func (s *Server) writeHLSError(w http.ResponseWriter, r *http.Request, err error, fallbackStage string, observed diagnostics.PlaybackFailure) {
 	switch {
 	case errors.Is(err, context.Canceled):
-		if r.Context().Err() != nil {
-			return
+		if r.Context().Err() == nil {
+			apiError(w, r, http.StatusNotFound, "hls_not_found", "The HLS request was cancelled.")
 		}
-		apiError(w, r, http.StatusNotFound, "hls_not_found", "The HLS request was cancelled.")
 	case errors.Is(err, identity.ErrUnauthorized):
 		s.identityError(w, r, err)
-	case errors.Is(err, errHLSRequestInvalid), errors.Is(err, library.ErrInvalidInput), errors.Is(err, transcode.ErrInvalidPlan), errors.Is(err, transcode.ErrInvalidTimeline):
-		apiError(w, r, http.StatusBadRequest, "invalid_hls_request", "Check HLS parameters and stream identifiers.")
-	case errors.Is(err, errHLSRequestUnsupported), errors.Is(err, transcode.ErrUnsupportedTimeline), errors.Is(err, transcode.ErrTimelineLimit):
-		apiError(w, r, http.StatusUnsupportedMediaType, "NoCompatibleStream", "This source does not support the requested HLS output.")
-	case errors.Is(err, transcode.ErrBusy), errors.Is(err, transcode.ErrQuota):
-		w.Header().Set("Retry-After", "2")
-		apiError(w, r, http.StatusTooManyRequests, "RateLimitExceeded", "HLS conversion capacity is unavailable.")
-	case errors.Is(err, library.ErrForbidden):
-		apiError(w, r, http.StatusForbidden, "playback_denied", "The requested playback is not permitted.")
-	case errors.Is(err, library.ErrNotFound), errors.Is(err, transcode.ErrJobNotFound), errors.Is(err, transcode.ErrJobCancelled):
-		apiError(w, r, http.StatusNotFound, "hls_not_found", "The HLS resource is no longer available.")
+	case writeMappedError(w, r, err, hlsErrorRules):
 	default:
 		if fallbackStage != "" {
 			if observed.Stage == "" {

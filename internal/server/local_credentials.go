@@ -16,12 +16,12 @@ func (s *Server) registerLocalCredentialRoutes(mux *http.ServeMux) {
 }
 
 var localCredentialErrorRules = []domainErrorRule{
-	{[]error{
+	errorRule(http.StatusServiceUnavailable, "credential_storage_unavailable", "Protected credential storage is unavailable.",
 		identity.ErrApplicationKeyVaultUnavailable,
 		identity.ErrApplicationKeyVaultMissing,
 		identity.ErrApplicationKeyVaultUnsafe,
 		identity.ErrApplicationKeyVaultCiphertext,
-	}, http.StatusServiceUnavailable, "credential_storage_unavailable", "Protected credential storage is unavailable."},
+	),
 }
 
 func (s *Server) localCredentialError(w http.ResponseWriter, r *http.Request, err error) {

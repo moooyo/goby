@@ -80,30 +80,27 @@ func (s *Server) providerItem(w http.ResponseWriter, r *http.Request) (identity.
 	return actor, detail, true
 }
 
+var providerErrorRules = []domainErrorRule{
+	errorRule(http.StatusConflict, "providers_disabled", "Enable online providers in metadata settings.", providers.ErrDisabled),
+	errorRule(http.StatusServiceUnavailable, "provider_not_configured", "The selected provider requires valid server-side credentials or application identification.", providers.ErrNotConfigured),
+	errorRule(http.StatusTooManyRequests, "provider_quota", "The provider rate or download quota was reached. Retry later.", providers.ErrQuota),
+	errorRule(http.StatusNotFound, "provider_not_found", "The provider no longer has this result.", providers.ErrNotFound),
+	errorRule(http.StatusBadRequest, "invalid_input", "Check the provider, item type, identifiers, and language.", providers.ErrInvalidInput),
+	errorRule(http.StatusBadGateway, "provider_unavailable", "The provider could not complete this request.", providers.ErrUnavailable, context.DeadlineExceeded),
+	errorRule(http.StatusConflict, "source_changed", "The media source changed. Search for subtitles again.", library.ErrSourceChanged),
+	errorRule(http.StatusConflict, "subtitle_target_not_writable", "The media directory is not writable by Goby. Configure a writable media mount before downloading subtitles.", library.ErrSubtitleTargetNotWritable),
+}
+
+var providerArtworkErrors = []error{
+	artwork.ErrManagedLimit, artwork.ErrManagedStorage, artwork.ErrManagedConflict, artwork.ErrManagedTarget,
+	artwork.ErrInvalidOptions, artwork.ErrInvalidImage, artwork.ErrUnsupportedFormat, artwork.ErrLimitExceeded,
+	identity.ErrInvalidCredentials, identity.ErrClientSessionForbidden,
+}
+
 func (s *Server) providerError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
-	case errors.Is(err, context.Canceled):
-		return
-	case errors.Is(err, providers.ErrDisabled):
-		apiError(w, r, http.StatusConflict, "providers_disabled", "Enable online providers in metadata settings.")
-	case errors.Is(err, providers.ErrNotConfigured):
-		apiError(w, r, http.StatusServiceUnavailable, "provider_not_configured", "The selected provider requires valid server-side credentials or application identification.")
-	case errors.Is(err, providers.ErrQuota):
-		apiError(w, r, http.StatusTooManyRequests, "provider_quota", "The provider rate or download quota was reached. Retry later.")
-	case errors.Is(err, providers.ErrNotFound):
-		apiError(w, r, http.StatusNotFound, "provider_not_found", "The provider no longer has this result.")
-	case errors.Is(err, providers.ErrInvalidInput):
-		apiError(w, r, http.StatusBadRequest, "invalid_input", "Check the provider, item type, identifiers, and language.")
-	case errors.Is(err, providers.ErrUnavailable), errors.Is(err, context.DeadlineExceeded):
-		apiError(w, r, http.StatusBadGateway, "provider_unavailable", "The provider could not complete this request.")
-	case errors.Is(err, library.ErrSourceChanged):
-		apiError(w, r, http.StatusConflict, "source_changed", "The media source changed. Search for subtitles again.")
-	case errors.Is(err, library.ErrSubtitleTargetNotWritable):
-		apiError(w, r, http.StatusConflict, "subtitle_target_not_writable", "The media directory is not writable by Goby. Configure a writable media mount before downloading subtitles.")
-	case errors.Is(err, artwork.ErrManagedLimit), errors.Is(err, artwork.ErrManagedStorage), errors.Is(err, artwork.ErrManagedConflict),
-		errors.Is(err, artwork.ErrManagedTarget), errors.Is(err, artwork.ErrInvalidOptions), errors.Is(err, artwork.ErrInvalidImage),
-		errors.Is(err, artwork.ErrUnsupportedFormat), errors.Is(err, artwork.ErrLimitExceeded), errors.Is(err, identity.ErrInvalidCredentials),
-		errors.Is(err, identity.ErrClientSessionForbidden):
+	case errors.Is(err, context.Canceled), writeMappedError(w, r, err, providerErrorRules):
+	case matchesAnyError(err, providerArtworkErrors...):
 		s.artworkManagementError(w, r, err)
 	default:
 		s.adminMetadataError(w, r, err)

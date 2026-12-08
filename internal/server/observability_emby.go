@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -365,25 +364,25 @@ func embyObservabilityJSON(w http.ResponseWriter, r *http.Request, value any) {
 	_, _ = w.Write(data)
 }
 
+var embyObservabilityErrorRules = []domainErrorRule{
+	embyTextErrorRule(http.StatusBadRequest, "Supply valid activity or diagnostic query fields.", activity.ErrInvalidInput, diagnostics.ErrInvalid),
+	embyTextErrorRule(http.StatusNotFound, "The requested diagnostic file was not found.", diagnostics.ErrNotFound),
+}
+
 func (s *Server) embyObservabilityError(w http.ResponseWriter, r *http.Request, err error, diagnostic bool) {
 	switch {
-	case errors.Is(err, identity.ErrUnauthorized), errors.Is(err, identity.ErrInvalidCredentials):
+	case isIdentityAuthError(err):
 		s.identityError(w, r, err)
 	case errors.Is(err, identity.ErrClientSessionForbidden):
-		actor := observabilityPrincipal(r)
-		embyTextError(w, r, http.StatusForbidden, fmt.Sprintf("User %s does not have access to ManageServer feature.", actor.User.Name))
-	case errors.Is(err, activity.ErrInvalidInput), errors.Is(err, diagnostics.ErrInvalid):
-		embyTextError(w, r, http.StatusBadRequest, "Supply valid activity or diagnostic query fields.")
-	case errors.Is(err, diagnostics.ErrNotFound):
-		embyTextError(w, r, http.StatusNotFound, "The requested diagnostic file was not found.")
-	case errors.Is(err, activity.ErrUnavailable), errors.Is(err, diagnostics.ErrUnavailable), errors.Is(err, diagnostics.ErrBusy), errors.Is(err, library.ErrUnavailable), errors.Is(err, context.DeadlineExceeded):
+		embyFeatureForbiddenError(w, r, "ManageServer")
+	case writeMappedError(w, r, err, embyObservabilityErrorRules):
+	case matchesAnyError(err, observabilityUnavailableErrors...):
 		message := "Activity history is currently unavailable."
 		if diagnostic {
 			message = "Diagnostic logs are currently unavailable."
 		}
 		embyTextError(w, r, http.StatusServiceUnavailable, message)
-	case errors.Is(err, context.Canceled) && r.Context().Err() != nil:
-		return
+	case isRequestCanceled(r, err):
 	default:
 		embyTextError(w, r, http.StatusInternalServerError, "The activity or diagnostic request could not be completed.")
 	}

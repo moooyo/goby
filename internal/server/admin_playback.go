@@ -435,19 +435,19 @@ func (s *Server) adminPlaybackMessage(w http.ResponseWriter, r *http.Request) {
 	jsonResponse(w, http.StatusAccepted, map[string]any{"Results": results, "AcceptedAt": time.Now().UTC()})
 }
 
+var adminPlaybackErrorRules = []domainErrorRule{
+	errorRule(http.StatusBadRequest, "single_playback_item_required", "Choose exactly one media item for Play now.", errAdminPlaybackSingleItem),
+	errorRule(http.StatusConflict, "playback_client_offline", "The playback client is disconnected. Refresh before sending another command.", errAdminPlaybackOffline),
+	errorRule(http.StatusConflict, "playback_command_unsupported", "This playback client does not support the requested command.", errAdminPlaybackUnsupported),
+	errorRule(http.StatusNotFound, "playback_session_not_found", "The requested playback session is no longer available.", errAdminPlaybackNotFound),
+}
+
 func (s *Server) adminPlaybackError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
-	case errors.Is(err, errAdminPlaybackSingleItem):
-		apiError(w, r, http.StatusBadRequest, "single_playback_item_required", "Choose exactly one media item for Play now.")
-	case errors.Is(err, errAdminPlaybackOffline):
-		apiError(w, r, http.StatusConflict, "playback_client_offline", "The playback client is disconnected. Refresh before sending another command.")
-	case errors.Is(err, errAdminPlaybackUnsupported):
-		apiError(w, r, http.StatusConflict, "playback_command_unsupported", "This playback client does not support the requested command.")
-	case errors.Is(err, errAdminPlaybackNotFound):
-		apiError(w, r, http.StatusNotFound, "playback_session_not_found", "The requested playback session is no longer available.")
-	case errors.Is(err, identity.ErrUnauthorized), errors.Is(err, identity.ErrInvalidCredentials), errors.Is(err, identity.ErrClientSessionForbidden), errors.Is(err, identity.ErrInvalidInput):
+	case writeMappedError(w, r, err, adminPlaybackErrorRules):
+	case matchesAnyError(err, identity.ErrUnauthorized, identity.ErrInvalidCredentials, identity.ErrClientSessionForbidden, identity.ErrInvalidInput):
 		s.clientSessionError(w, r, err)
-	case errors.Is(err, library.ErrForbidden), errors.Is(err, library.ErrNotFound), errors.Is(err, library.ErrInvalidInput):
+	case matchesAnyError(err, library.ErrForbidden, library.ErrNotFound, library.ErrInvalidInput):
 		s.libraryError(w, r, err)
 	default:
 		s.remoteCommandError(w, r, err)

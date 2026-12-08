@@ -384,7 +384,7 @@ func (s *Server) relocateLibraryRoot(w http.ResponseWriter, r *http.Request) {
 }
 
 var rootBindingErrorRules = []domainErrorRule{
-	{[]error{library.ErrRootBindingConflict}, http.StatusConflict, "root_binding_conflict", "The storage binding or observed storage changed. Reload it before trying again."},
+	errorRule(http.StatusConflict, "root_binding_conflict", "The storage binding or observed storage changed. Reload it before trying again.", library.ErrRootBindingConflict),
 }
 
 func (s *Server) rootBindingError(w http.ResponseWriter, r *http.Request, err error) {

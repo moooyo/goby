@@ -241,23 +241,21 @@ func (s *Server) serveAnalysisPreview(w http.ResponseWriter, r *http.Request, pr
 		`"`+analysisPreviewIdentity(metadata, kind, request)+`"`, kind == "bif")
 }
 
+var analysisPreviewErrorRules = []domainErrorRule{
+	errorRule(http.StatusForbidden, "access_denied", "The preview is not accessible.", library.ErrForbidden, identity.ErrClientSessionForbidden),
+	errorRule(http.StatusNotFound, "not_found", "No preview is available for this media selection.", library.ErrNotFound),
+	errorRule(http.StatusBadRequest, "invalid_preview_request", "Check the preview width, position, source and supported image options.", library.ErrInvalidInput),
+	retryErrorRule("2", http.StatusTooManyRequests, "preview_limit", "The bounded preview read capacity has been reached.", library.ErrBusy, artwork.ErrLimitExceeded),
+}
+
 func (s *Server) analysisPreviewError(w http.ResponseWriter, r *http.Request, err error) {
 	w.Header().Set("Cache-Control", "private, no-store")
-	switch {
-	case errors.Is(err, context.Canceled):
+	if errors.Is(err, context.Canceled) {
 		return
-	case errors.Is(err, identity.ErrUnauthorized), errors.Is(err, identity.ErrInvalidCredentials):
-		s.identityError(w, r, err)
-	case errors.Is(err, library.ErrForbidden), errors.Is(err, identity.ErrClientSessionForbidden):
-		apiError(w, r, http.StatusForbidden, "access_denied", "The preview is not accessible.")
-	case errors.Is(err, library.ErrNotFound):
-		apiError(w, r, http.StatusNotFound, "not_found", "No preview is available for this media selection.")
-	case errors.Is(err, library.ErrInvalidInput):
-		apiError(w, r, http.StatusBadRequest, "invalid_preview_request", "Check the preview width, position, source and supported image options.")
-	case errors.Is(err, library.ErrBusy), errors.Is(err, artwork.ErrLimitExceeded):
-		w.Header().Set("Retry-After", "2")
-		apiError(w, r, http.StatusTooManyRequests, "preview_limit", "The bounded preview read capacity has been reached.")
-	default:
-		apiError(w, r, http.StatusServiceUnavailable, "preview_unavailable", "The preview is currently unavailable.")
 	}
+	if isIdentityAuthError(err) {
+		s.identityError(w, r, err)
+		return
+	}
+	writeMappedErrorWithFallback(w, r, err, analysisPreviewErrorRules, http.StatusServiceUnavailable, "preview_unavailable", "The preview is currently unavailable.")
 }

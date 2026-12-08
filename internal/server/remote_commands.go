@@ -715,15 +715,12 @@ func remoteControllerDenied(err error) bool {
 		errors.Is(err, identity.ErrClientSessionForbidden)
 }
 
+var remoteCommandErrorRules = []domainErrorRule{
+	errorRule(http.StatusBadRequest, "invalid_remote_command", "Check command names, argument types, and matching tick values.", errRemoteCommandInput),
+	errorRule(http.StatusUnsupportedMediaType, "unsupported_media_type", "Use application/json for this command.", errRemoteCommandMedia),
+	errorRule(http.StatusRequestEntityTooLarge, "remote_command_limit", "The remote command exceeds its resource limits.", errRemoteCommandLimit, events.ErrMessageTooLarge),
+}
+
 func (s *Server) remoteCommandError(w http.ResponseWriter, r *http.Request, err error) {
-	switch {
-	case errors.Is(err, errRemoteCommandInput):
-		apiError(w, r, http.StatusBadRequest, "invalid_remote_command", "Check command names, argument types, and matching tick values.")
-	case errors.Is(err, errRemoteCommandMedia):
-		apiError(w, r, http.StatusUnsupportedMediaType, "unsupported_media_type", "Use application/json for this command.")
-	case errors.Is(err, errRemoteCommandLimit), errors.Is(err, events.ErrMessageTooLarge):
-		apiError(w, r, http.StatusRequestEntityTooLarge, "remote_command_limit", "The remote command exceeds its resource limits.")
-	default:
-		apiError(w, r, http.StatusServiceUnavailable, "remote_command_unavailable", "The command transport is currently unavailable.")
-	}
+	writeMappedErrorWithFallback(w, r, err, remoteCommandErrorRules, http.StatusServiceUnavailable, "remote_command_unavailable", "The command transport is currently unavailable.")
 }

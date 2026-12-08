@@ -69,14 +69,16 @@ func (s *Server) downloadMedia(w http.ResponseWriter, r *http.Request) {
 	s.servePreparedOriginalDownloadSnapshot(w, r, prepare, source)
 }
 
+var downloadMediaErrorRules = []domainErrorRule{
+	retryErrorRule("2", http.StatusTooManyRequests, "stream_limit", "The authenticated owner has reached its active media response limit.", library.ErrBusy),
+}
+
 func (s *Server) downloadMediaError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, identity.ErrUnauthorized):
 		s.identityError(w, r, err)
-	case errors.Is(err, library.ErrBusy):
-		w.Header().Set("Retry-After", "2")
-		apiError(w, r, http.StatusTooManyRequests, "stream_limit", "The authenticated owner has reached its active media response limit.")
-	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+	case writeMappedError(w, r, err, downloadMediaErrorRules):
+	case matchesAnyError(err, context.Canceled, context.DeadlineExceeded):
 		if r.Context().Err() == nil {
 			apiError(w, r, http.StatusServiceUnavailable, "media_cancelled", "The media download response was cancelled.")
 		}

@@ -118,25 +118,22 @@ func (s *Server) serveArtworkImage(w http.ResponseWriter, r *http.Request, open 
 	}
 }
 
+var artworkManagementErrorRules = []domainErrorRule{
+	errorRule(http.StatusForbidden, "access_denied", "The image operation is not permitted.", identity.ErrClientSessionForbidden, library.ErrForbidden),
+	errorRule(http.StatusNotFound, "not_found", "The image or its owner was not found.", identity.ErrNotFound, library.ErrNotFound),
+	retryErrorRule("2", http.StatusTooManyRequests, "artwork_limit", "The bounded artwork storage or transfer capacity has been reached.", artwork.ErrManagedLimit),
+	errorRule(http.StatusBadRequest, "invalid_artwork_request", "Check the target, type, index, revision and image order.", artwork.ErrManagedTarget, artwork.ErrInvalidOptions, library.ErrInvalidInput, identity.ErrInvalidInput),
+	errorRule(http.StatusServiceUnavailable, "artwork_unavailable", "The artwork is currently unavailable.", artwork.ErrManagedStorage, library.ErrUnavailable, context.DeadlineExceeded),
+}
+
 func (s *Server) artworkManagementError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, context.Canceled):
-		return
-	case errors.Is(err, library.ErrRevisionConflict), errors.Is(err, artwork.ErrManagedConflict):
+	case matchesAnyError(err, library.ErrRevisionConflict, artwork.ErrManagedConflict):
 		apiError(w, r, http.StatusConflict, "artwork_conflict", "The images changed. Reload them before applying this edit.")
-	case errors.Is(err, identity.ErrUnauthorized), errors.Is(err, identity.ErrInvalidCredentials):
+	case isIdentityAuthError(err):
 		s.identityError(w, r, err)
-	case errors.Is(err, identity.ErrClientSessionForbidden), errors.Is(err, library.ErrForbidden):
-		apiError(w, r, http.StatusForbidden, "access_denied", "The image operation is not permitted.")
-	case errors.Is(err, identity.ErrNotFound), errors.Is(err, library.ErrNotFound):
-		apiError(w, r, http.StatusNotFound, "not_found", "The image or its owner was not found.")
-	case errors.Is(err, artwork.ErrManagedLimit):
-		w.Header().Set("Retry-After", "2")
-		apiError(w, r, http.StatusTooManyRequests, "artwork_limit", "The bounded artwork storage or transfer capacity has been reached.")
-	case errors.Is(err, artwork.ErrManagedTarget), errors.Is(err, artwork.ErrInvalidOptions), errors.Is(err, library.ErrInvalidInput), errors.Is(err, identity.ErrInvalidInput):
-		apiError(w, r, http.StatusBadRequest, "invalid_artwork_request", "Check the target, type, index, revision and image order.")
-	case errors.Is(err, artwork.ErrManagedStorage), errors.Is(err, library.ErrUnavailable), errors.Is(err, context.DeadlineExceeded):
-		apiError(w, r, http.StatusServiceUnavailable, "artwork_unavailable", "The artwork is currently unavailable.")
+	case writeMappedError(w, r, err, artworkManagementErrorRules):
 	default:
 		s.imageError(w, r, err)
 	}

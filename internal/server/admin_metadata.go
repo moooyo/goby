@@ -221,11 +221,14 @@ func adminMetadataInputError(w http.ResponseWriter, r *http.Request, fields map[
 	apiFieldError(w, r, "Check the highlighted metadata fields.", fields)
 }
 
+var adminMetadataErrorRules = []domainErrorRule{
+	errorRule(http.StatusConflict, "revision_conflict", "This item's metadata or automatic source changed. Reload it before saving again.", library.ErrRevisionConflict),
+}
+
 func (s *Server) adminMetadataError(w http.ResponseWriter, r *http.Request, err error) {
 	var validation *library.MetadataValidationError
 	switch {
-	case errors.Is(err, library.ErrRevisionConflict):
-		apiError(w, r, http.StatusConflict, "revision_conflict", "This item's metadata or automatic source changed. Reload it before saving again.")
+	case writeMappedError(w, r, err, adminMetadataErrorRules):
 	case errors.As(err, &validation):
 		adminMetadataInputError(w, r, validation.Fields)
 	case errors.Is(err, identity.ErrUnauthorized):

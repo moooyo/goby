@@ -287,8 +287,8 @@ func (b *detachedMetadataUploadBody) Close() error {
 }
 
 var detachedMetadataErrorRules = []domainErrorRule{
-	{[]error{library.ErrDetachedMetadataArchiveInvalid}, http.StatusBadRequest, "invalid_archive", "The metadata archive could not be verified. Ensure it is an intact Goby detached metadata backup."},
-	{[]error{library.ErrBusy}, http.StatusConflict, "operation_busy", "Another detached metadata synchronization or restore operation is already in progress."},
+	errorRule(http.StatusBadRequest, "invalid_archive", "The metadata archive could not be verified. Ensure it is an intact Goby detached metadata backup.", library.ErrDetachedMetadataArchiveInvalid),
+	errorRule(http.StatusConflict, "operation_busy", "Another detached metadata synchronization or restore operation is already in progress.", library.ErrBusy),
 }
 
 func (s *Server) detachedMetadataError(w http.ResponseWriter, r *http.Request, err error) {

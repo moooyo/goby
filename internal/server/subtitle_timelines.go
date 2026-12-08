@@ -22,8 +22,8 @@ func (s *Server) registerSubtitleTimelineRoutes(mux *http.ServeMux) {
 }
 
 var subtitleTimelineErrorRules = []domainErrorRule{
-	{[]error{library.ErrSubtitleTimelineConflict, library.ErrSubtitleTimelineStorageConflict}, http.StatusConflict, "subtitle_timeline_conflict", "The subtitle timeline state changed or its existing files need explicit review."},
-	{[]error{library.ErrSubtitleTimelineStale}, http.StatusNotFound, "subtitle_timeline_stale", "The preserved subtitle timeline belongs to an earlier source. Explicit regeneration is required."},
+	errorRule(http.StatusConflict, "subtitle_timeline_conflict", "The subtitle timeline state changed or its existing files need explicit review.", library.ErrSubtitleTimelineConflict, library.ErrSubtitleTimelineStorageConflict),
+	errorRule(http.StatusNotFound, "subtitle_timeline_stale", "The preserved subtitle timeline belongs to an earlier source. Explicit regeneration is required.", library.ErrSubtitleTimelineStale),
 }
 
 func (s *Server) subtitleTimelineError(w http.ResponseWriter, r *http.Request, err error) {

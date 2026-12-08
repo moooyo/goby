@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"mime"
 	"net/http"
@@ -471,32 +470,32 @@ func (s *Server) stopEmbyScheduledTask(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+var scheduledTaskPreAuthErrorRules = []domainErrorRule{
+	embyTextErrorRule(http.StatusNotFound, "Task not found", tasks.ErrNotFound),
+	embyTextErrorRule(http.StatusInternalServerError, "Cannot cancel a Task unless it is in the Running state.", tasks.ErrNotRunning),
+}
+
+var scheduledTaskErrorRules = []domainErrorRule{
+	errorRule(http.StatusBadRequest, "invalid_input", "Check the task filters and trigger fields.", tasks.ErrInvalidInput, tasks.ErrInvalidSchedule),
+	errorRule(http.StatusConflict, "revision_conflict", "The task schedule changed. Refresh it before trying again.", tasks.ErrRevisionConflict),
+	errorRule(http.StatusConflict, "task_disabled", "This task is disabled.", tasks.ErrDisabled),
+	errorRule(http.StatusServiceUnavailable, "task_unavailable", "Task execution is currently unavailable.", tasks.ErrUnavailable, library.ErrUnavailable, library.ErrAnalysisAdmissionBudget, context.DeadlineExceeded),
+}
+
 func (s *Server) scheduledTaskError(w http.ResponseWriter, r *http.Request, err error) {
 	var validation *tasks.ValidationError
 	switch {
-	case errors.Is(err, tasks.ErrNotFound):
-		embyTextError(w, r, http.StatusNotFound, "Task not found")
-	case errors.Is(err, tasks.ErrNotRunning):
-		embyTextError(w, r, http.StatusInternalServerError, "Cannot cancel a Task unless it is in the Running state.")
-	case errors.Is(err, identity.ErrUnauthorized), errors.Is(err, identity.ErrInvalidCredentials):
+	case writeMappedError(w, r, err, scheduledTaskPreAuthErrorRules):
+	case isIdentityAuthError(err):
 		s.identityError(w, r, err)
 	case errors.Is(err, identity.ErrClientSessionForbidden):
-		actor, _ := r.Context().Value(principalKey).(identity.Principal)
-		embyTextError(w, r, http.StatusForbidden, fmt.Sprintf("User %s does not have access to ManageServer feature.", actor.User.Name))
+		embyFeatureForbiddenError(w, r, "ManageServer")
 	case errors.Is(err, errUnsupportedTaskTrigger):
 		apiError(w, r, http.StatusBadRequest, "unsupported_trigger", "The requested trigger type has no supported task executor.")
-	case errors.As(err, &validation), errors.Is(err, tasks.ErrInvalidInput), errors.Is(err, tasks.ErrInvalidSchedule):
+	case errors.As(err, &validation):
 		apiError(w, r, http.StatusBadRequest, "invalid_input", "Check the task filters and trigger fields.")
-	case errors.Is(err, tasks.ErrRevisionConflict):
-		apiError(w, r, http.StatusConflict, "revision_conflict", "The task schedule changed. Refresh it before trying again.")
-	case errors.Is(err, tasks.ErrDisabled):
-		apiError(w, r, http.StatusConflict, "task_disabled", "This task is disabled.")
-	case errors.Is(err, tasks.ErrUnavailable), errors.Is(err, library.ErrUnavailable), errors.Is(err, library.ErrAnalysisAdmissionBudget), errors.Is(err, context.DeadlineExceeded):
-		apiError(w, r, http.StatusServiceUnavailable, "task_unavailable", "Task execution is currently unavailable.")
-	case errors.Is(err, context.Canceled) && r.Context().Err() != nil:
-		return
+	case writeMappedError(w, r, err, scheduledTaskErrorRules), isRequestCanceled(r, err):
 	default:
-		s.log.Error("compatibility task operation failed", "request_id", r.Context().Value(requestIDKey))
-		apiError(w, r, http.StatusInternalServerError, "internal_error", "The task operation could not be completed.")
+		s.logInternalAPIError(w, r, "compatibility task operation failed", "The task operation could not be completed.")
 	}
 }
