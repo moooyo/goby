@@ -64,7 +64,8 @@ func InspectRecoveryTransaction(ctx context.Context, tx pgx.Tx, schema string) (
 	if tx.QueryRow(ctx, `SELECT COALESCE(max(version),0) FROM `+qualified(schema, "schema_migrations")).Scan(&version) != nil {
 		return nil, ErrSchema
 	}
-	catalog, migrations, err := loadCatalog(version, schema)
+	pgMajor := pgMajorFromVersionNum(identity.VersionNum)
+	catalog, migrations, err := loadCatalogForMajor(version, pgMajor, schema)
 	if err != nil {
 		return nil, err
 	}
@@ -86,7 +87,7 @@ func InspectRecoveryTransaction(ctx context.Context, tx pgx.Tx, schema string) (
 	 FROM pg_catalog.pg_namespace n WHERE n.nspname=$1`, schema).Scan(&owner, &publicUsage, &defaultComment) != nil {
 		return nil, ErrDatabase
 	}
-	plan, err := compiledRecoveryDropPlan(version)
+	plan, err := compiledRecoveryDropPlanForMajor(version, pgMajor)
 	if err != nil {
 		return nil, err
 	}
@@ -202,7 +203,7 @@ func (inspection *RecoveryInspection) EmptyTrustedSchema(ctx context.Context, ex
 
 func sameRecoveryFacts(actual, expected backupformat.SourceFacts) bool {
 	return actual.SchemaVersion == expected.SchemaVersion && actual.ProbeVersion == expected.ProbeVersion && actual.DatabaseSchema == expected.DatabaseSchema &&
-		actual.ServerID == expected.ServerID && actual.SchemaSHA256 == expected.SchemaSHA256 && actual.PostgreSQLVersionNum/10000 == expected.PostgreSQLVersionNum/10000 &&
+		actual.ServerID == expected.ServerID && actual.SchemaSHA256 == expected.SchemaSHA256 && pgMajorFromVersionNum(actual.PostgreSQLVersionNum) == pgMajorFromVersionNum(expected.PostgreSQLVersionNum) &&
 		sameMigrations(actual.MigrationChecksums, expected.MigrationChecksums) && sameTables(actual.Tables, expected.Tables)
 }
 

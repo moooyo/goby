@@ -29,7 +29,7 @@ func readIdentity(ctx context.Context, tx pgx.Tx, schema string) (databaseIdenti
 		FROM pg_catalog.pg_roles r WHERE r.rolname=current_user`).Scan(&result.Database, &result.User, &result.Version, &result.VersionNum, &unsafe, &encoding) != nil {
 		return result, ErrDatabase
 	}
-	if result.VersionNum/10000 != 17 || encoding != "UTF8" {
+	if !SupportedPGMajor(pgMajorFromVersionNum(result.VersionNum)) || encoding != "UTF8" {
 		return result, ErrUnsupported
 	}
 	if unsafe {
@@ -136,7 +136,8 @@ func restoreTarget(ctx context.Context, target *pgxpool.Pool, archive io.Reader,
 	}
 	ctx, cancel := context.WithTimeout(ctx, options.Timeout)
 	defer cancel()
-	if err := checkRestoreVersion(ctx, options); err != nil {
+	factsMajor := pgMajorFromVersionNum(facts.PostgreSQLVersionNum)
+	if err := checkRestoreVersionForMajor(ctx, options, factsMajor); err != nil {
 		return result, err
 	}
 	sourceIdentity, identityErr := identifySource(ctx, options.Schema)
@@ -158,6 +159,10 @@ func restoreTarget(ctx context.Context, target *pgxpool.Pool, archive io.Reader,
 	targetIdentity, err := readIdentity(ctx, tx, options.Schema)
 	if err != nil {
 		return result, err
+	}
+	targetMajor := pgMajorFromVersionNum(targetIdentity.VersionNum)
+	if targetMajor != factsMajor {
+		return result, ErrUnsupported
 	}
 	// Reject equal database or role names even across different hosts: this
 	// conservative check prevents aliases from disguising the live database.
@@ -252,7 +257,7 @@ func restoreTarget(ctx context.Context, target *pgxpool.Pool, archive io.Reader,
 		if err := migrateTarget(ctx, tx, options.Schema, current); err != nil {
 			return result, err
 		}
-		latest, _, err := loadCatalog(current, options.Schema)
+		latest, _, err := loadCatalogForMajor(current, targetMajor, options.Schema)
 		if err != nil {
 			return result, err
 		}

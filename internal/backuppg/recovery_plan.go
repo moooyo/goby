@@ -2,7 +2,6 @@ package backuppg
 
 import (
 	"encoding/json"
-	"fmt"
 	"sort"
 	"strings"
 )
@@ -28,13 +27,20 @@ type recoveryDropPlan struct {
 // mutable database contents. An object introduced after validation is left for
 // RESTRICT to reject rather than being adopted into the deletion plan.
 func compiledRecoveryDropPlan(version int64) (recoveryDropPlan, error) {
+	return compiledRecoveryDropPlanForMajor(version, defaultPGMajor)
+}
+
+func compiledRecoveryDropPlanForMajor(version int64, pgMajor int) (recoveryDropPlan, error) {
 	var plan recoveryDropPlan
-	data, err := catalogFiles.ReadFile(fmt.Sprintf("catalogs/schema-%d-postgresql-17.json", version))
+	if version < 1 || version > 9999 || !SupportedPGMajor(pgMajor) {
+		return plan, ErrSchema
+	}
+	data, err := catalogFiles.ReadFile(CatalogFilename(int(version), pgMajor))
 	if err != nil {
 		return plan, ErrSchema
 	}
 	var baseline catalogBaseline
-	if json.Unmarshal(data, &baseline) != nil || baseline.Version != version {
+	if json.Unmarshal(data, &baseline) != nil || baseline.Version != version || baseline.PostgreSQLMajor != pgMajor {
 		return plan, ErrSchema
 	}
 	var objects []struct {

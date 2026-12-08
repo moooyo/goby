@@ -34,7 +34,6 @@ const (
 	commandWaitDelay      = 2 * time.Second
 )
 
-var backupVersion = regexp.MustCompile(`^(pg_dump|pg_restore) \(PostgreSQL\) 17\.[0-9]+(?:\.[0-9]+)?(?: \([^\r\n]*\))?\n?$`)
 var backupSnapshot = regexp.MustCompile(`^[0-9A-F]{8}-[0-9A-F]{8}-[1-9][0-9]*$`)
 
 // sourceCommandConfig deliberately supports a single, explicit connection.
@@ -170,35 +169,60 @@ func sourceCommandConfig(options Options) (map[string]string, error) {
 }
 
 func checkDumpVersion(ctx context.Context, options Options) error {
-	return checkToolVersion(ctx, options, options.PGDump, "pg_dump")
+	_, err := resolveToolVersion(ctx, options, options.PGDump, "pg_dump")
+	return err
 }
 
 func checkRestoreVersion(ctx context.Context, options Options) error {
-	return checkToolVersion(ctx, options, options.PGRestore, "pg_restore")
+	_, err := resolveToolVersion(ctx, options, options.PGRestore, "pg_restore")
+	return err
 }
 
-func checkToolVersion(ctx context.Context, options Options, path, name string) error {
-	if err := ctx.Err(); err != nil {
+func checkDumpVersionForMajor(ctx context.Context, options Options, major int) error {
+	profile, err := resolveToolVersion(ctx, options, options.PGDump, "pg_dump")
+	if err != nil {
 		return err
+	}
+	if profile.Major != major {
+		return ErrUnsupported
+	}
+	return nil
+}
+
+func checkRestoreVersionForMajor(ctx context.Context, options Options, major int) error {
+	profile, err := resolveToolVersion(ctx, options, options.PGRestore, "pg_restore")
+	if err != nil {
+		return err
+	}
+	if profile.Major != major {
+		return ErrUnsupported
+	}
+	return nil
+}
+
+func resolveToolVersion(ctx context.Context, options Options, path, name string) (PGVersionProfile, error) {
+	if err := ctx.Err(); err != nil {
+		return PGVersionProfile{}, err
 	}
 	timeout, _, err := commandBounds(options)
 	if err != nil {
-		return err
+		return PGVersionProfile{}, err
 	}
 	if timeout > 5*time.Second {
 		timeout = 5 * time.Second
 	}
 	if err := checkBackupExecutable(path); err != nil {
-		return err
+		return PGVersionProfile{}, err
 	}
 	var output bytes.Buffer
 	if err := runBackupOutput(ctx, timeout, commandVersionBytes, path, commandEnvironment(nil), nil, &output, "--version"); err != nil {
-		return err
+		return PGVersionProfile{}, err
 	}
-	if !backupVersion.Match(output.Bytes()) || !strings.HasPrefix(output.String(), name+" ") {
-		return ErrUnsupported
+	profile, ok := matchSupportedToolVersion(name, output.Bytes())
+	if !ok {
+		return PGVersionProfile{}, ErrUnsupported
 	}
-	return nil
+	return profile, nil
 }
 
 // dumpCommandDigest accepts an owned regular file or a bytes.Buffer. Arbitrary

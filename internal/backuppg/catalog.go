@@ -49,7 +49,11 @@ func ExportCatalog(ctx context.Context, pool *pgxpool.Pool, schema string, versi
 		return nil, err
 	}
 	var pgVersion int
-	if tx.QueryRow(ctx, `SELECT current_setting('server_version_num')::integer`).Scan(&pgVersion) != nil || pgVersion/10000 != 17 {
+	if tx.QueryRow(ctx, `SELECT current_setting('server_version_num')::integer`).Scan(&pgVersion) != nil {
+		return nil, ErrUnsupported
+	}
+	pgMajor := pgMajorFromVersionNum(pgVersion)
+	if !SupportedPGMajor(pgMajor) {
 		return nil, ErrUnsupported
 	}
 	migrations, err := compiledMigrations(version)
@@ -66,26 +70,41 @@ func ExportCatalog(ctx context.Context, pool *pgxpool.Pool, schema string, versi
 	// Schema names are runtime configuration. Deparsed definitions use a trusted
 	// search path so only visible object names enter the portable baseline.
 	catalog.Schema = ""
-	return json.MarshalIndent(catalogBaseline{Version: version, PostgreSQLMajor: 17, Migrations: migrations, Catalog: catalog, Objects: objects}, "", "  ")
+	return json.MarshalIndent(catalogBaseline{Version: version, PostgreSQLMajor: pgMajor, Migrations: migrations, Catalog: catalog, Objects: objects}, "", "  ")
 }
 
 func loadCatalog(version int64, schema string) (Catalog, []backupformat.MigrationFact, error) {
 	return embeddedCatalogs.load(version, schema)
 }
 
+func loadCatalogForMajor(version int64, pgMajor int, schema string) (Catalog, []backupformat.MigrationFact, error) {
+	return embeddedCatalogs.loadForMajor(version, pgMajor, schema)
+}
+
 func readCatalogBaseline(version int64) (Catalog, []backupformat.MigrationFact, error) {
-	data, err := catalogFiles.ReadFile(fmt.Sprintf("catalogs/schema-%d-postgresql-17.json", version))
+	return readCatalogBaselineForMajor(version, defaultPGMajor)
+}
+
+func readCatalogBaselineForMajor(version int64, pgMajor int) (Catalog, []backupformat.MigrationFact, error) {
+	if !SupportedPGMajor(pgMajor) {
+		return Catalog{}, nil, ErrUnsupported
+	}
+	data, err := catalogFiles.ReadFile(CatalogFilename(int(version), pgMajor))
 	if err != nil {
 		return Catalog{}, nil, ErrUnsupported
 	}
-	return decodeCatalogBaseline(version, data)
+	return decodeCatalogBaselineForMajor(version, pgMajor, data)
 }
 
 func decodeCatalogBaseline(version int64, data []byte) (Catalog, []backupformat.MigrationFact, error) {
+	return decodeCatalogBaselineForMajor(version, defaultPGMajor, data)
+}
+
+func decodeCatalogBaselineForMajor(version int64, pgMajor int, data []byte) (Catalog, []backupformat.MigrationFact, error) {
 	var baseline catalogBaseline
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
-	if decoder.Decode(&baseline) != nil || decoder.Decode(new(any)) != io.EOF || baseline.Version != version || baseline.PostgreSQLMajor != 17 {
+	if decoder.Decode(&baseline) != nil || decoder.Decode(new(any)) != io.EOF || baseline.Version != version || !SupportedPGMajor(pgMajor) || baseline.PostgreSQLMajor != pgMajor {
 		return Catalog{}, nil, ErrSchema
 	}
 	expected, err := compiledMigrations(version)

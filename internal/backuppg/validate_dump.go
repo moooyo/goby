@@ -34,7 +34,7 @@ func ValidateDump(ctx context.Context, archive io.Reader, facts backupformat.Sou
 	}
 	ctx, cancel := context.WithTimeout(ctx, options.Timeout)
 	defer cancel()
-	if err := checkRestoreVersion(ctx, options); err != nil {
+	if err := checkRestoreVersionForMajor(ctx, options, pgMajorFromVersionNum(facts.PostgreSQLVersionNum)); err != nil {
 		return err
 	}
 	expected := make(map[string]int64, len(facts.Tables))
@@ -58,10 +58,11 @@ func sameTables(a, b []backupformat.TableFact) bool {
 // Both preflight and restoration accept the same compiled catalog and source
 // compatibility facts. No archive-provided name or SQL becomes a destination.
 func archiveCatalog(facts backupformat.SourceFacts, options Options) (Catalog, []backupformat.MigrationFact, error) {
-	if facts.DatabaseSchema != options.Schema || facts.PostgreSQLVersionNum/10000 != 17 || facts.ProbeVersion < 1 || facts.ProbeVersion > options.ProbeVersion {
+	pgMajor := pgMajorFromVersionNum(facts.PostgreSQLVersionNum)
+	if facts.DatabaseSchema != options.Schema || !SupportedPGMajor(pgMajor) || facts.ProbeVersion < 1 || facts.ProbeVersion > options.ProbeVersion {
 		return Catalog{}, nil, ErrArchive
 	}
-	catalog, migrations, err := loadCatalog(facts.SchemaVersion, options.Schema)
+	catalog, migrations, err := loadCatalogForMajor(facts.SchemaVersion, pgMajor, options.Schema)
 	if err != nil {
 		return Catalog{}, nil, err
 	}

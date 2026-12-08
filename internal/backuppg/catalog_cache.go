@@ -12,22 +12,35 @@ type verifiedCatalog struct {
 	migrations []backupformat.MigrationFact
 }
 
+type catalogCacheKey struct {
+	version int64
+	pgMajor int
+}
+
 type catalogBaselineCache struct {
 	mu      sync.Mutex
-	entries map[int64]verifiedCatalog
+	entries map[catalogCacheKey]verifiedCatalog
 }
 
 var embeddedCatalogs catalogBaselineCache
 
 func (cache *catalogBaselineCache) load(version int64, schema string) (Catalog, []backupformat.MigrationFact, error) {
+	return cache.loadForMajor(version, defaultPGMajor, schema)
+}
+
+func (cache *catalogBaselineCache) loadForMajor(version int64, pgMajor int, schema string) (Catalog, []backupformat.MigrationFact, error) {
 	if version < 1 || version > 9999 || !identifierPattern.MatchString(schema) {
 		return Catalog{}, nil, ErrConfiguration
 	}
+	if !SupportedPGMajor(pgMajor) {
+		return Catalog{}, nil, ErrUnsupported
+	}
+	key := catalogCacheKey{version: version, pgMajor: pgMajor}
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
-	baseline, ok := cache.entries[version]
+	baseline, ok := cache.entries[key]
 	if !ok {
-		catalog, migrations, err := readCatalogBaseline(version)
+		catalog, migrations, err := readCatalogBaselineForMajor(version, pgMajor)
 		if err != nil {
 			return Catalog{}, nil, err
 		}
@@ -35,9 +48,9 @@ func (cache *catalogBaselineCache) load(version int64, schema string) (Catalog, 
 		// document was authenticated by the loader and is not retained here.
 		baseline = verifiedCatalog{catalog: catalog, migrations: migrations}
 		if cache.entries == nil {
-			cache.entries = make(map[int64]verifiedCatalog)
+			cache.entries = make(map[catalogCacheKey]verifiedCatalog)
 		}
-		cache.entries[version] = baseline
+		cache.entries[key] = baseline
 	}
 	catalog := cloneCatalog(baseline.catalog)
 	catalog.Schema = schema

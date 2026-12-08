@@ -95,7 +95,7 @@ func OpenSnapshot(ctx context.Context, pool *pgxpool.Pool, options Options) (*Sn
 	if tx.QueryRow(jobCtx, `SELECT COALESCE(max(version),0) FROM `+qualified(options.Schema, "schema_migrations")).Scan(&version) != nil {
 		return nil, ErrSchema
 	}
-	catalog, migrations, err := loadCatalog(version, options.Schema)
+	catalog, migrations, err := loadCatalogForMajor(version, pgMajorFromVersionNum(identity.VersionNum), options.Schema)
 	if err != nil {
 		return nil, err
 	}
@@ -192,7 +192,7 @@ func (snapshot *Snapshot) InspectRecovery(ctx context.Context) (*RecoveryInspect
 	 FROM pg_catalog.pg_namespace n WHERE n.nspname=$1`, schema).Scan(&owner, &publicUsage, &defaultComment) != nil {
 		return nil, ErrDatabase
 	}
-	plan, err := compiledRecoveryDropPlan(snapshot.plan.version)
+	plan, err := compiledRecoveryDropPlanForMajor(snapshot.plan.version, pgMajorFromVersionNum(snapshot.plan.identity.VersionNum))
 	if err != nil {
 		return nil, err
 	}
@@ -228,7 +228,7 @@ func (snapshot *Snapshot) dump(ctx context.Context, out io.Writer, computeDigest
 	if _, err := snapshot.Facts(ctx); err != nil {
 		return 0, "", err
 	}
-	if err := checkDumpVersion(ctx, snapshot.plan.options); err != nil {
+	if err := checkDumpVersionForMajor(ctx, snapshot.plan.options, pgMajorFromVersionNum(snapshot.plan.identity.VersionNum)); err != nil {
 		return 0, "", err
 	}
 	written, digest, err := dumpCommandDigest(ctx, snapshot.plan.options, snapshot.exported, out, computeDigest)

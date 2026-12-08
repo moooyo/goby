@@ -32,8 +32,8 @@ type DecodeOptions struct {
 	AllowEmptyManagedArtwork bool
 }
 
-// Decode consumes PostgreSQL 17 pg_restore data-only text output without ever
-// executing archive SQL. The archive must have been dumped with quoted
+// Decode consumes supported PostgreSQL pg_restore data-only text output without
+// ever executing archive SQL. The archive must have been dumped with quoted
 // identifiers and restored with --data-only --no-owner --no-acl --file=-.
 // Only the trusted catalog determines COPY destinations and sequence identities.
 //
@@ -86,23 +86,6 @@ func decodeStream(ctx context.Context, input io.Reader, catalog Catalog, sink Co
 		return err
 	}
 	return d.entries()
-}
-
-// Fixed output state follows PostgreSQL REL_17_STABLE's
-// src/bin/pg_dump/pg_backup_archiver.c, _doSetFixedOutputState. These statements
-// are checked and discarded; the destination connection sets its own state.
-var decodePreamble = [...]string{
-	"SET statement_timeout = 0;",
-	"SET lock_timeout = 0;",
-	"SET idle_in_transaction_session_timeout = 0;",
-	"SET transaction_timeout = 0;",
-	"SET client_encoding = 'UTF8';",
-	"SET standard_conforming_strings = on;",
-	"SELECT pg_catalog.set_config('search_path', '', false);",
-	"SET check_function_bodies = false;",
-	"SET xmloption = content;",
-	"SET client_min_messages = warning;",
-	"SET row_security = off;",
 }
 
 type decodeTable struct {
@@ -212,22 +195,19 @@ func (d *dumpDecoder) header() error {
 			return err
 		}
 	}
-	if !decodeVersion(line, "-- Dumped from database version ") {
+	dbProfile, ok := parseDumpVersionHeader(line, "-- Dumped from database version ")
+	if !ok {
 		return ErrArchive
 	}
 	line, err = d.next()
 	if err != nil {
 		return err
 	}
-	if !decodeVersion(line, "-- Dumped by pg_dump version ") {
+	dumpProfile, ok := parseDumpVersionHeader(line, "-- Dumped by pg_dump version ")
+	if !ok || dumpProfile.Major != dbProfile.Major {
 		return ErrArchive
 	}
-	for _, expected := range decodePreamble {
-		if err := d.expect(expected); err != nil {
-			return err
-		}
-	}
-	return nil
+	return dbProfile.MatchPreambleStream(d.next)
 }
 
 func (d *dumpDecoder) entries() error {
@@ -458,34 +438,6 @@ func decodeRestrictKey(key string) bool {
 	for i := range key {
 		c := key[i]
 		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') {
-			return false
-		}
-	}
-	return true
-}
-
-func decodeVersion(line, prefix string) bool {
-	version, ok := strings.CutPrefix(line, prefix+"17.")
-	if !ok {
-		return false
-	}
-	minor, vendor, found := strings.Cut(version, " ")
-	if len(minor) == 0 || len(minor) > 5 {
-		return false
-	}
-	for i := range minor {
-		if minor[i] < '0' || minor[i] > '9' {
-			return false
-		}
-	}
-	if !found {
-		return true
-	}
-	if len(vendor) < 3 || len(vendor) > 256 || vendor[0] != '(' || vendor[len(vendor)-1] != ')' {
-		return false
-	}
-	for i := range vendor {
-		if vendor[i] < 32 || vendor[i] > 126 {
 			return false
 		}
 	}
