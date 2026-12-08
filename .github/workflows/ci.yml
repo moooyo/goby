@@ -30,6 +30,7 @@ jobs:
             ./internal/backupformat \
             ./internal/backupstore \
             ./internal/bif \
+            ./internal/cachebus \
             ./internal/catalogowner \
             ./internal/config \
             ./internal/creditsskipper \
