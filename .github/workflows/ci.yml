@@ -54,6 +54,7 @@ jobs:
             ./internal/systemevents \
             ./internal/systemstatus \
             ./internal/timeshift \
+            ./internal/transcode/avdiag \
             ./internal/updates
 
   packaging-and-release-scripts:

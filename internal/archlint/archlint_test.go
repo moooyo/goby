@@ -178,6 +178,14 @@ func TestPackageIsolationBoundaries(t *testing.T) {
 			modulePath + "/internal/database",
 			modulePath + "/internal/server",
 		},
+		// Test-only generated AV diagnostics: no HTTP, DB, or server coupling.
+		"internal/transcode/avdiag": {
+			"net/http",
+			"database/sql",
+			"github.com/jackc/pgx",
+			modulePath + "/internal/database",
+			modulePath + "/internal/server",
+		},
 	}
 
 	walkProductionGoFiles(t, root, func(relPath string, fset *token.FileSet, file *ast.File) {
@@ -193,6 +201,16 @@ func TestPackageIsolationBoundaries(t *testing.T) {
 				(impPath == modulePath+"/internal/server" || strings.HasPrefix(impPath, modulePath+"/internal/server/")) {
 				pos := fset.Position(imp.Pos())
 				t.Errorf("%s:%d: domain package %s must not import %s (keep HTTP transport isolated in internal/server)",
+					relPath, pos.Line, pkgDir, impPath)
+			}
+
+			// Global layering rule: internal/transcode/avdiag is test-only diagnostic
+			// harness code and must never be imported by production Go files.
+			if pkgDir != "internal/transcode/avdiag" &&
+				!strings.HasPrefix(pkgDir, "internal/transcode/avdiag/") &&
+				(impPath == modulePath+"/internal/transcode/avdiag" || strings.HasPrefix(impPath, modulePath+"/internal/transcode/avdiag/")) {
+				pos := fset.Position(imp.Pos())
+				t.Errorf("%s:%d: production package %s must not import test-only diagnostic package %s",
 					relPath, pos.Line, pkgDir, impPath)
 			}
 
