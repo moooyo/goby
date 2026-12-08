@@ -480,6 +480,13 @@ func (s *Server) listCollections(w http.ResponseWriter, r *http.Request, kind st
 		UserID: subject.UserID, ApplicationCredentialID: subject.ApplicationCredentialID,
 		Recursive: true, IncludeItemTypes: []string{kind}, SearchTerm: values.Get("SearchTerm"),
 		StartIndex: start, Limit: max(limit, 1),
+		Projection: library.QueryProjection{
+			Browse:            true,
+			EntitiesDisabled:  true,
+			MarkersDisabled:   true,
+			SubtitlesDisabled: true,
+			MediaSummaryOnly:  true,
+		},
 	})
 	if err != nil {
 		s.libraryError(w, r, err)
@@ -608,7 +615,7 @@ func (s *Server) collectionItems(w http.ResponseWriter, r *http.Request, kind st
 			return
 		}
 	}
-	result, err := s.library.CollectionItems(r.Context(), subject, r.PathValue("Id"), kind, start, max(limit, 1), requestQueryProjection(r))
+	result, err := s.library.CollectionItems(r.Context(), subject, r.PathValue("Id"), kind, start, max(limit, 1), requestListQueryProjection(r))
 	if err != nil {
 		s.libraryError(w, r, err)
 		return

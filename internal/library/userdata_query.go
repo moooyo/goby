@@ -4,10 +4,41 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/moooyo/goby/internal/media"
 )
+
+const (
+	folderLeafCacheLimit     = 4096
+	folderLeafMaxLeavesPerID = 4096
+)
+
+type folderLeafEntry struct {
+	catalogEpoch int64
+	snapXmin     string
+	leafIDs      []string
+}
+
+type folderLeafCache struct {
+	entries     boundedCache[string, *folderLeafEntry]
+	observedCat atomic.Int64
+}
+
+func (c *folderLeafCache) clear() {
+	c.entries.clear()
+	c.observedCat.Store(0)
+}
+
+const folderLeafWarmPlayedSQL = `SELECT
+	(` + runtimeCatalogEpochExprSQL + ` = $1::bigint)
+		AND (pg_snapshot_xmin(pg_current_snapshot()) >= $3::xid8) AS snap_ok,
+	COALESCE((
+		SELECT array_agg(item_id)
+		FROM user_item_data
+		WHERE user_id = $2 AND played
+	), '{}'::text[])`
 
 const minimumResumeDurationTicks = 120 * media.TicksPerSecond
 
@@ -68,6 +99,18 @@ func attachUserData(ctx context.Context, tx pgx.Tx, userID string, items []Item,
 }
 
 func attachUserDataCached(ctx context.Context, tx pgx.Tx, cacheStmt bool, userID string, items []Item, scopes ...libraryAccess) error {
+	return attachUserDataWithLeafCache(ctx, tx, cacheStmt, nil, userID, items, scopes...)
+}
+
+func (s *Store) attachUserDataForQuery(ctx context.Context, tx pgx.Tx, cacheStmt bool, userID string, items []Item, scopes ...libraryAccess) error {
+	var leafCache *folderLeafCache
+	if s != nil {
+		leafCache = &s.folderLeafCache
+	}
+	return attachUserDataWithLeafCache(ctx, tx, cacheStmt, leafCache, userID, items, scopes...)
+}
+
+func attachUserDataWithLeafCache(ctx context.Context, tx pgx.Tx, cacheStmt bool, leafCache *folderLeafCache, userID string, items []Item, scopes ...libraryAccess) error {
 	if userID == "" {
 		for index := range items {
 			items[index].UserData = nil
@@ -127,7 +170,7 @@ func attachUserDataCached(ctx context.Context, tx pgx.Tx, cacheStmt bool, userID
 		}
 	}
 	if len(physicalFolders) != 0 || len(collectionFolders) != 0 {
-		if err := deriveTypedUserDataFoldersCached(ctx, tx, cacheStmt, userID, physicalFolders, collectionFolders, scopes...); err != nil {
+		if err := deriveTypedUserDataFoldersWithLeafCache(ctx, tx, cacheStmt, leafCache, userID, physicalFolders, collectionFolders, scopes...); err != nil {
 			return err
 		}
 		for id, data := range physicalFolders {
@@ -167,6 +210,10 @@ func deriveTypedUserDataFolders(ctx context.Context, tx pgx.Tx, userID string, p
 }
 
 func deriveTypedUserDataFoldersCached(ctx context.Context, tx pgx.Tx, cacheStmt bool, userID string, physical, collections map[string]UserData, scopes ...libraryAccess) error {
+	return deriveTypedUserDataFoldersWithLeafCache(ctx, tx, cacheStmt, nil, userID, physical, collections, scopes...)
+}
+
+func deriveTypedUserDataFoldersWithLeafCache(ctx context.Context, tx pgx.Tx, cacheStmt bool, leafCache *folderLeafCache, userID string, physical, collections map[string]UserData, scopes ...libraryAccess) error {
 	if len(physical) == 0 && len(collections) == 0 {
 		return nil
 	}
@@ -187,30 +234,130 @@ func deriveTypedUserDataFoldersCached(ctx context.Context, tx pgx.Tx, cacheStmt 
 		for id := range physical {
 			ids = append(ids, id)
 		}
-		rootQuery := `SELECT i.id, i.library_id FROM items i WHERE i.id = ANY($1::text[])
-			AND i.is_folder AND i.type IN (` + userDataPhysicalTypesSQL + `) AND ` + access.ordinarySQL("i")
-		rows, err := txQueryCached(ctx, tx, cacheStmt && access.hasShareablePolicySQL(), folderUserDataCountsSQL(rootQuery, 2, access), ids, userID)
-		if err != nil {
-			return fmt.Errorf("query folder user data: %w", err)
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var id string
-			var total, unplayed int
-			if err := rows.Scan(&id, &total, &unplayed); err != nil {
-				return fmt.Errorf("scan folder user data: %w", err)
+		canUseLeafCache := leafCache != nil && access.hasUnrestrictedContentPolicy()
+		servedFromLeafCache := false
+		if canUseLeafCache {
+			cachedEntries := make(map[string]*folderLeafEntry, len(ids))
+			var wantCat int64
+			var maxXmin string
+			allHit := true
+			totalLeafSlots := 0
+			for _, id := range ids {
+				entry, ok := leafCache.entries.get(id)
+				if !ok || entry == nil || entry.catalogEpoch <= 0 || entry.snapXmin == "" {
+					allHit = false
+					break
+				}
+				if wantCat == 0 {
+					wantCat = entry.catalogEpoch
+					maxXmin = entry.snapXmin
+				} else if entry.catalogEpoch != wantCat {
+					allHit = false
+					break
+				} else if len(entry.snapXmin) > len(maxXmin) || (len(entry.snapXmin) == len(maxXmin) && entry.snapXmin > maxXmin) {
+					maxXmin = entry.snapXmin
+				}
+				cachedEntries[id] = entry
+				totalLeafSlots += len(entry.leafIDs)
 			}
-			applyFolderUserData(physical, id, total, unplayed)
+			if allHit && wantCat > 0 && totalLeafSlots <= folderLeafMaxLeavesPerID*4 {
+				var snapOK bool
+				var playedIDs []string
+				if err := txQueryRowCached(ctx, tx, cacheStmt, folderLeafWarmPlayedSQL, wantCat, userID, maxXmin).
+					Scan(&snapOK, &playedIDs); err != nil {
+					return fmt.Errorf("verify cached folder user data: %w", err)
+				}
+				if snapOK {
+					playedSet := make(map[string]struct{}, len(playedIDs))
+					for _, pid := range playedIDs {
+						playedSet[pid] = struct{}{}
+					}
+					for _, id := range ids {
+						entry := cachedEntries[id]
+						unplayed := 0
+						for _, leafID := range entry.leafIDs {
+							if _, isPlayed := playedSet[leafID]; !isPlayed {
+								unplayed++
+							}
+						}
+						applyFolderUserData(physical, id, len(entry.leafIDs), unplayed)
+					}
+					servedFromLeafCache = true
+				}
+			}
 		}
-		if err := rows.Err(); err != nil {
-			return fmt.Errorf("read folder user data: %w", err)
+		if !servedFromLeafCache {
+			beforeObserved := int64(0)
+			if canUseLeafCache {
+				beforeObserved = leafCache.observedCat.Load()
+			}
+			rootQuery := `SELECT i.id, i.library_id FROM items i WHERE i.id = ANY($1::text[])
+				AND i.is_folder AND i.type IN (` + userDataPhysicalTypesSQL + `) AND ` + access.ordinarySQL("i")
+			if canUseLeafCache {
+				rows, err := txQueryCached(ctx, tx, cacheStmt && access.hasShareablePolicySQL(), folderUserDataCountsWithLeavesSQL(rootQuery, 2, access), ids, userID)
+				if err != nil {
+					return fmt.Errorf("query folder user data: %w", err)
+				}
+				defer rows.Close()
+				var (
+					catEpoch  int64
+					cleanSnap bool
+					snapXmin  string
+					toCache   = make(map[string][]string, len(ids))
+				)
+				for rows.Next() {
+					var id string
+					var total, unplayed int
+					var leafIDs []string
+					if err := rows.Scan(&id, &total, &unplayed, &leafIDs, &catEpoch, &cleanSnap, &snapXmin); err != nil {
+						return fmt.Errorf("scan folder user data: %w", err)
+					}
+					applyFolderUserData(physical, id, total, unplayed)
+					if len(leafIDs) <= folderLeafMaxLeavesPerID {
+						toCache[id] = leafIDs
+					}
+				}
+				if err := rows.Err(); err != nil {
+					return fmt.Errorf("read folder user data: %w", err)
+				}
+				rows.Close()
+				if catEpoch > 0 {
+					advanceAtomicMax(&leafCache.observedCat, catEpoch)
+					if cleanSnap && beforeObserved == catEpoch && snapXmin != "" {
+						for id, leafIDs := range toCache {
+							leafCache.entries.put(folderLeafCacheLimit, id, &folderLeafEntry{
+								catalogEpoch: catEpoch,
+								snapXmin:     snapXmin,
+								leafIDs:      leafIDs,
+							})
+						}
+					}
+				}
+			} else {
+				rows, err := txQueryCached(ctx, tx, cacheStmt && access.hasShareablePolicySQL(), folderUserDataCountsSQL(rootQuery, 2, access), ids, userID)
+				if err != nil {
+					return fmt.Errorf("query folder user data: %w", err)
+				}
+				defer rows.Close()
+				for rows.Next() {
+					var id string
+					var total, unplayed int
+					if err := rows.Scan(&id, &total, &unplayed); err != nil {
+						return fmt.Errorf("scan folder user data: %w", err)
+					}
+					applyFolderUserData(physical, id, total, unplayed)
+				}
+				if err := rows.Err(); err != nil {
+					return fmt.Errorf("read folder user data: %w", err)
+				}
+				rows.Close()
+			}
 		}
-		rows.Close()
 	}
 	if len(collections) == 0 {
 		return nil
 	}
-	return deriveCollectionUserData(ctx, tx, userID, collections, access)
+	return deriveCollectionUserData(ctx, tx, cacheStmt, userID, collections, access)
 }
 
 func applyFolderUserData(data map[string]UserData, id string, total, unplayed int) {
@@ -275,6 +422,60 @@ func folderUserDataCountsSQL(rootQuery string, userParameter int, scopes ...libr
 	GROUP BY roots.id`, rootQuery, userParameter)
 }
 
+func folderUserDataCountsWithLeavesSQL(rootQuery string, userParameter int, scopes ...libraryAccess) string {
+	access := unrestrictedLibraryAccess()
+	if len(scopes) != 0 {
+		access = scopes[0]
+	}
+	return fmt.Sprintf(`WITH RECURSIVE roots AS (%s),
+	snap_meta AS MATERIALIZED (
+		SELECT `+runtimeCatalogEpochExprSQL+` AS cat_epoch,
+			(pg_snapshot_xmin(pg_current_snapshot()) = pg_snapshot_xmax(pg_current_snapshot())) AS clean_snap,
+			pg_snapshot_xmin(pg_current_snapshot())::text AS snap_xmin
+	),
+	user_played AS MATERIALIZED (
+		SELECT item_id FROM user_item_data WHERE user_id = $%d::text AND played
+	), hop1 AS MATERIALIZED (
+		SELECT r.id AS root_id, c1.id AS item_id, c1.library_id, c1.is_folder, c1.type AS item_type
+		FROM roots r
+		JOIN items c1 ON c1.parent_id = r.id AND c1.library_id = r.library_id
+		WHERE c1.id <> r.id AND `+access.ordinarySQL("c1")+`
+	), hop2 AS MATERIALIZED (
+		SELECT h1.root_id, c2.id AS item_id, c2.library_id, c2.is_folder, c2.type AS item_type
+		FROM hop1 h1
+		JOIN items c2 ON c2.parent_id = h1.item_id AND c2.library_id = h1.library_id
+		WHERE h1.is_folder AND c2.id <> h1.root_id AND c2.id <> h1.item_id AND `+access.ordinarySQL("c2")+`
+	), folder_descendants AS (
+		SELECT h2.root_id, h2.item_id, h2.library_id, h2.is_folder, h2.item_type
+		FROM hop2 h2
+		WHERE h2.is_folder
+		UNION
+		SELECT parent.root_id, child.id, child.library_id, child.is_folder, child.type
+		FROM folder_descendants parent
+		JOIN items child ON child.parent_id = parent.item_id AND child.library_id = parent.library_id
+		WHERE parent.is_folder AND child.id <> parent.root_id AND `+access.ordinarySQL("child")+`
+	), playable_leaves AS (
+		SELECT root_id, item_id FROM hop1
+		WHERE NOT is_folder AND item_type IN (`+userDataPlayableTypesSQL+`)
+		UNION ALL
+		SELECT root_id, item_id FROM hop2
+		WHERE NOT is_folder AND item_type IN (`+userDataPlayableTypesSQL+`)
+		UNION ALL
+		SELECT root_id, item_id FROM folder_descendants
+		WHERE NOT is_folder AND item_type IN (`+userDataPlayableTypesSQL+`)
+	)
+	SELECT roots.id,
+		count(leaf.item_id) AS total_count,
+		count(leaf.item_id) FILTER (WHERE up.item_id IS NULL) AS unplayed_count,
+		COALESCE(array_agg(leaf.item_id) FILTER (WHERE leaf.item_id IS NOT NULL), '{}'::text[]),
+		sm.cat_epoch, sm.clean_snap, sm.snap_xmin
+	FROM roots
+	CROSS JOIN snap_meta sm
+	LEFT JOIN playable_leaves leaf ON leaf.root_id = roots.id
+	LEFT JOIN user_played up ON up.item_id = leaf.item_id
+	GROUP BY roots.id, sm.cat_epoch, sm.clean_snap, sm.snap_xmin`, rootQuery, userParameter)
+}
+
 func itemPlayedSQL(userParameter int, scopes ...libraryAccess) string {
 	folderCounts := folderUserDataCountsSQL("SELECT i.id, i.library_id", userParameter, scopes...)
 	access := unrestrictedLibraryAccess()
@@ -330,6 +531,13 @@ func addUserDataConditions(query Query, conditions []string, args []any, scopes 
 			conditions = append(conditions, fmt.Sprintf("(%s) = $%d::boolean", itemPlayedSQL(userParameter, scopes...), len(args)))
 			continue
 		}
+		if *flag.value && flag.column == "is_favorite" {
+			// Drive favorite queries directly from the partial covering index
+			// user_item_data_favorite_idx instead of scanning items first.
+			conditions = append(conditions, fmt.Sprintf(`i.id IN (SELECT user_data.item_id FROM user_item_data user_data
+				WHERE user_data.user_id = $%d::text AND user_data.is_favorite)`, userParameter))
+			continue
+		}
 		prefix := "NOT EXISTS"
 		if *flag.value {
 			prefix = "EXISTS"
@@ -339,19 +547,20 @@ func addUserDataConditions(query Query, conditions []string, args []any, scopes 
 			prefix, userParameter, flag.column))
 	}
 	if query.IsFavoriteOrLikes != nil {
-		prefix := "NOT EXISTS"
 		if *query.IsFavoriteOrLikes {
-			prefix = "EXISTS"
+			conditions = append(conditions, fmt.Sprintf(`i.id IN (SELECT user_data.item_id FROM user_item_data user_data
+				WHERE user_data.user_id = $%d::text AND (user_data.is_favorite OR user_data.likes IS TRUE))`, userParameter))
+		} else {
+			conditions = append(conditions, fmt.Sprintf(`NOT EXISTS (SELECT 1 FROM user_item_data user_data
+				WHERE user_data.user_id=$%d::text AND user_data.item_id=i.id AND (user_data.is_favorite OR user_data.likes IS TRUE))`, userParameter))
 		}
-		conditions = append(conditions, fmt.Sprintf(`%s (SELECT 1 FROM user_item_data user_data
-			WHERE user_data.user_id=$%d::text AND user_data.item_id=i.id AND (user_data.is_favorite OR user_data.likes IS TRUE))`, prefix, userParameter))
 	}
 	if query.Likes != nil {
 		// Dislikes require an explicitly stored negative preference. Missing
 		// state is neutral and must not match either Likes or Dislikes.
 		args = append(args, *query.Likes)
-		conditions = append(conditions, fmt.Sprintf(`EXISTS (SELECT 1 FROM user_item_data user_data
-			WHERE user_data.user_id=$%d::text AND user_data.item_id=i.id AND user_data.likes=$%d::boolean)`, userParameter, len(args)))
+		conditions = append(conditions, fmt.Sprintf(`i.id IN (SELECT user_data.item_id FROM user_item_data user_data
+			WHERE user_data.user_id=$%d::text AND user_data.likes=$%d::boolean)`, userParameter, len(args)))
 	}
 	if query.Resumable {
 		// The catalog's current duration is authoritative after file replacement

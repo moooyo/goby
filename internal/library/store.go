@@ -528,6 +528,7 @@ func (s *Store) Close(ctx context.Context) error {
 			s.hlsVerifyHot.clear()
 			s.latestShapeCache.clear()
 			s.itemCapCache.clear()
+			s.folderLeafCache.clear()
 			s.timeUpdateHot.clear()
 			s.nowPlayingCache.clear()
 			if s.metadataStore != nil {

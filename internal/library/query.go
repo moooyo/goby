@@ -97,7 +97,6 @@ type libraryAccess struct {
 
 func queryHasCacheableShape(query Query) bool {
 	return len(query.Ids) == 0 && !query.expectedEpisodePopulation &&
-		!hasEntityFilters(query) &&
 		len(query.ExcludeItemTypes) == 0 && len(query.Years) == 0 &&
 		len(query.ExcludeItemIds) == 0 && len(query.ExtendedVideoTypes) == 0 &&
 		query.MinPremiereDate == nil && query.MaxPremiereDate == nil &&
@@ -107,6 +106,30 @@ func queryHasCacheableShape(query Query) bool {
 		query.ArtistStartsWithOrGreater == "" && query.AlbumArtistStartsWithOrGreater == "" &&
 		query.HasOverview == nil && query.HasSubtitles == nil && query.IsHD == nil &&
 		query.Is4K == nil && query.GobyAggregateVideoFilters == nil
+}
+
+func isCollectionOnlyItemTypes(types []string) bool {
+	if len(types) == 0 {
+		return false
+	}
+	for _, kind := range types {
+		if kind != PlaylistKind && kind != BoxSetKind {
+			return false
+		}
+	}
+	return true
+}
+
+func itemTypesExcludeCollections(types []string) bool {
+	if len(types) == 0 {
+		return false
+	}
+	for _, kind := range types {
+		if kind == PlaylistKind || kind == BoxSetKind {
+			return false
+		}
+	}
+	return true
 }
 
 // QueryItems applies the current user policy before counting or paging items.
@@ -140,18 +163,20 @@ func (s *Store) queryCatalogItems(ctx context.Context, query Query, resumeOrder,
 		return ItemResult{}, err
 	}
 
-	collectionQuery := query
-	if !collectionSortExplicit {
-		collectionQuery.SortBy = ""
-	}
-	if result, handled, err := queryCollectionItems(ctx, tx, collectionQuery, access, countOnly, usePoolCachedStatement(s.pool)); handled || err != nil {
-		if err != nil {
-			return ItemResult{}, err
+	if !access.noCollections && query.ParentID != "" {
+		collectionQuery := query
+		if !collectionSortExplicit {
+			collectionQuery.SortBy = ""
 		}
-		if err := tx.Commit(ctx); err != nil {
-			return ItemResult{}, fmt.Errorf("complete collection item query: %w", err)
+		if result, handled, err := queryCollectionItems(ctx, tx, collectionQuery, access, countOnly, usePoolCachedStatement(s.pool)); handled || err != nil {
+			if err != nil {
+				return ItemResult{}, err
+			}
+			if err := tx.Commit(ctx); err != nil {
+				return ItemResult{}, fmt.Errorf("complete collection item query: %w", err)
+			}
+			return result, nil
 		}
-		return result, nil
 	}
 
 	parentLibraryID, err := readOrdinaryQueryParent(ctx, tx, query.ParentID, access)
@@ -164,24 +189,32 @@ func (s *Store) queryCatalogItems(ctx context.Context, query Query, resumeOrder,
 	// existing visibility even when their own filters contain explicit IDs.
 	query.expectedEpisodePopulation = explicitExtras && !query.Resumable && includesExpectedEpisodes(query)
 	explicitExtras = explicitExtras && len(query.Ids) != 0
-	prefix, filter, args := itemQuerySQLWithExtraIDs(query, access, parentLibraryID, explicitExtras)
+	queryAccess := access
+	if !explicitExtras && itemTypesExcludeCollections(query.IncludeItemTypes) {
+		queryAccess = access.withoutCollections()
+	}
+	prefix, filter, args := itemQuerySQLWithExtraIDs(query, queryAccess, parentLibraryID, explicitExtras)
 	var policyParams *policySQLParameters
-	if access.hasShareableParameterizedPolicySQL() && !access.administrator && !access.noCollections {
+	if queryAccess.hasShareableParameterizedPolicySQL() && !queryAccess.administrator && !queryAccess.noCollections {
 		policyParams = &policySQLParameters{
 			positions: map[string]string{"user": "$1::text"},
 		}
 	}
-	population, columns := "items", access.scopeSQLWithParameters(itemQueryColumns(query), policyParams)
+	population, columns := "items", queryAccess.scopeSQLWithParameters(itemQueryColumns(query), policyParams)
 	if query.expectedEpisodePopulation {
 		prefix = appendItemQueryCTE(prefix, `discovery_items AS (
 			SELECT physical.*, NULL::jsonb AS expected_episode FROM items physical
-			UNION ALL `+expectedEpisodeItemsSQL(access)+`)`)
+			UNION ALL `+expectedEpisodeItemsSQL(queryAccess)+`)`)
 		population, columns = "discovery_items", columns+", i.expected_episode"
 	}
 	cacheStmt := usePoolCachedStatement(s.pool)
-	cacheQuery := cacheStmt && access.hasShareableParameterizedPolicySQL() && queryHasCacheableShape(query)
+	cacheQuery := cacheStmt && queryAccess.hasShareableParameterizedPolicySQL() && queryHasCacheableShape(query)
 	result := ItemResult{Items: make([]Item, 0)}
-	combinedSearchCount := !countOnly && (query.SearchTerm != "" || query.Resumable || len(query.ListItemIds) != 0 || hasEntityFilters(query)) && population == "items" &&
+	selectiveUserOrCollectionFilter := query.SearchTerm != "" || query.Resumable || len(query.ListItemIds) != 0 ||
+		hasEntityFilters(query) || (query.IsFavorite != nil && *query.IsFavorite) ||
+		(query.IsFavoriteOrLikes != nil && *query.IsFavoriteOrLikes) || query.Likes != nil ||
+		isCollectionOnlyItemTypes(query.IncludeItemTypes)
+	combinedSearchCount := !countOnly && selectiveUserOrCollectionFilter && population == "items" &&
 		!query.expectedEpisodePopulation && len(query.Ids) == 0
 	countArgLen := len(args)
 	if !combinedSearchCount {
@@ -204,7 +237,7 @@ func (s *Store) queryCatalogItems(ctx context.Context, query Query, resumeOrder,
 	useDisplayOrder := seriesDisplayOrderBrowseQuery(query)
 	if useDisplayOrder {
 		var hasCustomOrder bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (
+		if err := txQueryRowCached(ctx, tx, cacheStmt, `SELECT EXISTS (
 			SELECT 1 FROM series_display_orders d
 			WHERE d.display_order IN ('Dvd','Absolute')
 			  AND (d.series_id = $1 OR d.series_id = (SELECT p.parent_id FROM items p WHERE p.id = $1))
@@ -223,9 +256,9 @@ func (s *Store) queryCatalogItems(ctx context.Context, query Query, resumeOrder,
 	pagination := fmt.Sprintf(" LIMIT $%d OFFSET $%d", len(args)-1, len(args))
 	var statement string
 	if combinedSearchCount {
-		statement = itemPageQuerySQLWithCount(prefix, columns, filter, access.scopeSQLWithParameters(order, policyParams), pagination)
+		statement = itemPageQuerySQLWithCount(prefix, columns, filter, queryAccess.scopeSQLWithParameters(order, policyParams), pagination)
 	} else {
-		statement = itemPageQuerySQL(query, prefix, population, columns, filter, access.scopeSQLWithParameters(order, policyParams), pagination)
+		statement = itemPageQuerySQL(query, prefix, population, columns, filter, queryAccess.scopeSQLWithParameters(order, policyParams), pagination)
 	}
 	rows, err := txQueryCached(ctx, tx, cacheQuery, statement, args...)
 	if err != nil {
@@ -267,7 +300,7 @@ func (s *Store) queryCatalogItems(ctx context.Context, query Query, resumeOrder,
 		}
 	}
 	if !query.Projection.UserDataDisabled {
-		if err := attachUserDataCached(ctx, tx, cacheStmt, query.UserID, result.Items, access); err != nil {
+		if err := s.attachUserDataForQuery(ctx, tx, cacheStmt, query.UserID, result.Items, queryAccess); err != nil {
 			return ItemResult{}, err
 		}
 	}
@@ -281,7 +314,7 @@ func (s *Store) queryCatalogItems(ctx context.Context, query Query, resumeOrder,
 			return ItemResult{}, err
 		}
 	}
-	if err := attachCollectionInfoCached(ctx, tx, cacheStmt, access, result.Items); err != nil {
+	if err := attachCollectionInfoCachedWithOptions(ctx, tx, cacheStmt, access, result.Items, query.Projection.CollectionSharesDisabled); err != nil {
 		return ItemResult{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -1371,6 +1404,42 @@ func itemQuerySQLWithExtraIDs(query Query, access libraryAccess, parentLibraryID
 					THEN 'Trailer' ELSE i.type END)`
 			}
 			conditions = append(conditions, fmt.Sprintf("%s = ANY($%d::text[])", itemType, len(args)))
+		}
+		if isCollectionOnlyItemTypes(query.IncludeItemTypes) && !access.administrator && !access.noCollections &&
+			query.ParentID == "" && len(query.Ids) == 0 && !explicitExtras && !query.expectedEpisodePopulation {
+			// Drive Playlist/BoxSet listing from the caller's owned, shared, and
+			// public collections via indexed UNION instead of scanning every user's
+			// collections in items.
+			var userRef string
+			if policyParams != nil && policyParams.positions["user"] != "" {
+				userRef = policyParams.positions["user"]
+			} else {
+				args = append(args, access.userID)
+				userRef = fmt.Sprintf("$%d::text", len(args))
+			}
+			var kindPred, shareKindPred string
+			if len(query.IncludeItemTypes) == 1 {
+				args = append(args, query.IncludeItemTypes[0])
+				pKind := fmt.Sprintf("$%d::text", len(args))
+				kindPred = "kind = " + pKind
+				shareKindPred = "c.kind = " + pKind
+			} else {
+				args = append(args, query.IncludeItemTypes)
+				pKinds := fmt.Sprintf("$%d::text[]", len(args))
+				kindPred = "kind = ANY(" + pKinds + ")"
+				shareKindPred = "c.kind = ANY(" + pKinds + ")"
+			}
+			visibleCollectionsCTE := `visible_collections AS MATERIALIZED (
+				SELECT item_id FROM media_collections WHERE owner_id = ` + userRef + ` AND ` + kindPred + `
+				UNION
+				SELECT s.collection_id AS item_id FROM media_collection_shares s
+				JOIN media_collections c ON c.item_id = s.collection_id
+				WHERE s.user_id = ` + userRef + ` AND ` + shareKindPred + `
+				UNION
+				SELECT item_id FROM media_collections WHERE is_public AND ` + kindPred + `
+			)`
+			prefix = appendItemQueryCTE(prefix, visibleCollectionsCTE)
+			conditions = append(conditions, "i.id IN (SELECT item_id FROM visible_collections)")
 		}
 	}
 	// Classify numbered seasons and episodes, not every item with a default

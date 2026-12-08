@@ -797,6 +797,14 @@ func requestListQueryProjection(r *http.Request) library.QueryProjection {
 	if !wantMediaSources && !hasField(fields, "MediaStreams") {
 		projection.SubtitlesDisabled = true
 	}
+	wantFullMedia := wantMediaSources || hasField(fields, "MediaStreams") || hasField(fields, "Chapters") ||
+		hasField(fields, "Container") || hasField(fields, "Size") || hasField(fields, "Bitrate") ||
+		hasField(fields, "Width") || hasField(fields, "Height") ||
+		hasField(fields, "VideoCodec") || hasField(fields, "AudioCodec")
+	if !wantFullMedia {
+		projection.MediaSummaryOnly = true
+	}
+	projection.CollectionSharesDisabled = true
 	return projection
 }
 

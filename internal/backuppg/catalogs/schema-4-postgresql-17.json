@@ -1,5 +1,5 @@
 {
-  "version": 3,
+  "version": 4,
   "postgresql_major": 17,
   "migrations": [
     {
@@ -16,6 +16,11 @@
       "version": 3,
       "name": "0003_catalog_epoch_nowplaying_triggers.sql",
       "sha256": "a3d4f62fdda6eb1ce0cfe9d8d46bd69c00bcd5b63ddbbfd905d2f98cdde6343e"
+    },
+    {
+      "version": 4,
+      "name": "0004_browse_latest_collections_perf_indexes.sql",
+      "sha256": "09d31bf28aea202e744aced1042dd6843b7565a7dc94634b1abddcbc8a832ef4"
     }
   ],
   "catalog": {
@@ -2471,7 +2476,7 @@
         ]
       }
     ],
-    "SHA256": "a056c6a4f7d447b9639f0e855815719f355e0ab02443bb84ee2998f833c8d8ab",
+    "SHA256": "a94d902af8eaf2b0d06d75ac6b78516171fa15ee8175ac584e36342801e9522e",
     "Constraints": [
       {
         "Table": "admin_notification_deliveries",
@@ -11612,6 +11617,38 @@
     },
     {
       "kind": "column",
+      "name": "entity_user_data_favorite_idx.00001",
+      "value": {
+        "collation": "\"default\"",
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "user_id",
+        "not_null": false,
+        "storage": "x",
+        "type": "text"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "entity_user_data_favorite_idx.00002",
+      "value": {
+        "collation": null,
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "entity_id",
+        "not_null": false,
+        "storage": "p",
+        "type": "bigint"
+      }
+    },
+    {
+      "kind": "column",
       "name": "entity_user_data_pkey.00001",
       "value": {
         "collation": "\"default\"",
@@ -16060,6 +16097,70 @@
     },
     {
       "kind": "column",
+      "name": "items_library_type_created_desc_idx.00001",
+      "value": {
+        "collation": "\"default\"",
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "library_id",
+        "not_null": false,
+        "storage": "x",
+        "type": "text"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "items_library_type_created_desc_idx.00002",
+      "value": {
+        "collation": "\"default\"",
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "type",
+        "not_null": false,
+        "storage": "x",
+        "type": "text"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "items_library_type_created_desc_idx.00003",
+      "value": {
+        "collation": null,
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "created_at",
+        "not_null": false,
+        "storage": "p",
+        "type": "timestamp with time zone"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "items_library_type_created_desc_idx.00004",
+      "value": {
+        "collation": "\"default\"",
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "id",
+        "not_null": false,
+        "storage": "x",
+        "type": "text"
+      }
+    },
+    {
+      "kind": "column",
       "name": "items_library_type_created_idx.00001",
       "value": {
         "collation": "\"default\"",
@@ -16111,6 +16212,70 @@
       "name": "items_library_type_created_idx.00004",
       "value": {
         "collation": "\"default\"",
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "id",
+        "not_null": false,
+        "storage": "x",
+        "type": "text"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "items_library_type_sort_idx.00001",
+      "value": {
+        "collation": "\"default\"",
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "library_id",
+        "not_null": false,
+        "storage": "x",
+        "type": "text"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "items_library_type_sort_idx.00002",
+      "value": {
+        "collation": "\"default\"",
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "type",
+        "not_null": false,
+        "storage": "x",
+        "type": "text"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "items_library_type_sort_idx.00003",
+      "value": {
+        "collation": "\"C\"",
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "lower",
+        "not_null": false,
+        "storage": "x",
+        "type": "text"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "items_library_type_sort_idx.00004",
+      "value": {
+        "collation": "\"C\"",
         "compression": "",
         "default": null,
         "dropped": false,
@@ -16197,6 +16362,54 @@
         "generated": "",
         "identity": "",
         "name": "relative_path",
+        "not_null": false,
+        "storage": "x",
+        "type": "text"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "items_type_created_desc_idx.00001",
+      "value": {
+        "collation": "\"default\"",
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "type",
+        "not_null": false,
+        "storage": "x",
+        "type": "text"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "items_type_created_desc_idx.00002",
+      "value": {
+        "collation": null,
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "created_at",
+        "not_null": false,
+        "storage": "p",
+        "type": "timestamp with time zone"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "items_type_created_desc_idx.00003",
+      "value": {
+        "collation": "\"default\"",
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "id",
         "not_null": false,
         "storage": "x",
         "type": "text"
@@ -18028,7 +18241,87 @@
     },
     {
       "kind": "column",
+      "name": "media_collections_owner_kind_idx.00001",
+      "value": {
+        "collation": "\"default\"",
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "owner_id",
+        "not_null": false,
+        "storage": "x",
+        "type": "text"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "media_collections_owner_kind_idx.00002",
+      "value": {
+        "collation": "\"default\"",
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "kind",
+        "not_null": false,
+        "storage": "x",
+        "type": "text"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "media_collections_owner_kind_idx.00003",
+      "value": {
+        "collation": "\"default\"",
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "item_id",
+        "not_null": false,
+        "storage": "x",
+        "type": "text"
+      }
+    },
+    {
+      "kind": "column",
       "name": "media_collections_pkey.00001",
+      "value": {
+        "collation": "\"default\"",
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "item_id",
+        "not_null": false,
+        "storage": "x",
+        "type": "text"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "media_collections_public_kind_idx.00001",
+      "value": {
+        "collation": "\"default\"",
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "kind",
+        "not_null": false,
+        "storage": "x",
+        "type": "text"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "media_collections_public_kind_idx.00002",
       "value": {
         "collation": "\"default\"",
         "compression": "",
@@ -27036,7 +27329,119 @@
     },
     {
       "kind": "column",
+      "name": "user_item_data_favorite_idx.00001",
+      "value": {
+        "collation": "\"default\"",
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "user_id",
+        "not_null": false,
+        "storage": "x",
+        "type": "text"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "user_item_data_favorite_idx.00002",
+      "value": {
+        "collation": "\"default\"",
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "item_id",
+        "not_null": false,
+        "storage": "x",
+        "type": "text"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "user_item_data_favorite_or_likes_idx.00001",
+      "value": {
+        "collation": "\"default\"",
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "user_id",
+        "not_null": false,
+        "storage": "x",
+        "type": "text"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "user_item_data_favorite_or_likes_idx.00002",
+      "value": {
+        "collation": "\"default\"",
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "item_id",
+        "not_null": false,
+        "storage": "x",
+        "type": "text"
+      }
+    },
+    {
+      "kind": "column",
       "name": "user_item_data_item_idx.00001",
+      "value": {
+        "collation": "\"default\"",
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "item_id",
+        "not_null": false,
+        "storage": "x",
+        "type": "text"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "user_item_data_likes_idx.00001",
+      "value": {
+        "collation": "\"default\"",
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "user_id",
+        "not_null": false,
+        "storage": "x",
+        "type": "text"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "user_item_data_likes_idx.00002",
+      "value": {
+        "collation": null,
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "likes",
+        "not_null": false,
+        "storage": "p",
+        "type": "boolean"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "user_item_data_likes_idx.00003",
       "value": {
         "collation": "\"default\"",
         "compression": "",
@@ -27069,6 +27474,38 @@
     {
       "kind": "column",
       "name": "user_item_data_pkey.00002",
+      "value": {
+        "collation": "\"default\"",
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "item_id",
+        "not_null": false,
+        "storage": "x",
+        "type": "text"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "user_item_data_played_idx.00001",
+      "value": {
+        "collation": "\"default\"",
+        "compression": "",
+        "default": null,
+        "dropped": false,
+        "generated": "",
+        "identity": "",
+        "name": "user_id",
+        "not_null": false,
+        "storage": "x",
+        "type": "text"
+      }
+    },
+    {
+      "kind": "column",
+      "name": "user_item_data_played_idx.00002",
       "value": {
         "collation": "\"default\"",
         "compression": "",
@@ -41940,6 +42377,37 @@
     },
     {
       "kind": "index",
+      "name": "entity_user_data_favorite_idx",
+      "value": {
+        "collations": [
+          "\"default\"",
+          null
+        ],
+        "columns": [
+          "user_id",
+          "entity_id"
+        ],
+        "exclusion": false,
+        "immediate": true,
+        "key_count": 2,
+        "live": true,
+        "method": "btree",
+        "nulls_not_distinct": false,
+        "operator_classes": [
+          "pg_catalog.text_ops",
+          "pg_catalog.int8_ops"
+        ],
+        "options": "0 0",
+        "predicate": "is_favorite OR likes IS TRUE",
+        "primary": false,
+        "ready": true,
+        "table": "entity_user_data",
+        "unique": false,
+        "valid": true
+      }
+    },
+    {
+      "kind": "index",
       "name": "entity_user_data_pkey",
       "value": {
         "collations": [
@@ -43168,6 +43636,43 @@
     },
     {
       "kind": "index",
+      "name": "items_library_type_created_desc_idx",
+      "value": {
+        "collations": [
+          "\"default\"",
+          "\"default\"",
+          null,
+          "\"default\""
+        ],
+        "columns": [
+          "library_id",
+          "type",
+          "created_at",
+          "id"
+        ],
+        "exclusion": false,
+        "immediate": true,
+        "key_count": 4,
+        "live": true,
+        "method": "btree",
+        "nulls_not_distinct": false,
+        "operator_classes": [
+          "pg_catalog.text_ops",
+          "pg_catalog.text_ops",
+          "pg_catalog.timestamptz_ops",
+          "pg_catalog.text_ops"
+        ],
+        "options": "0 0 3 3",
+        "predicate": null,
+        "primary": false,
+        "ready": true,
+        "table": "items",
+        "unique": false,
+        "valid": true
+      }
+    },
+    {
+      "kind": "index",
       "name": "items_library_type_created_idx",
       "value": {
         "collations": [
@@ -43196,6 +43701,43 @@
         ],
         "options": "0 0 3 0",
         "predicate": null,
+        "primary": false,
+        "ready": true,
+        "table": "items",
+        "unique": false,
+        "valid": true
+      }
+    },
+    {
+      "kind": "index",
+      "name": "items_library_type_sort_idx",
+      "value": {
+        "collations": [
+          "\"default\"",
+          "\"default\"",
+          "\"C\"",
+          "\"C\""
+        ],
+        "columns": [
+          "library_id",
+          "type",
+          "lower(sort_name)",
+          "id"
+        ],
+        "exclusion": false,
+        "immediate": true,
+        "key_count": 4,
+        "live": true,
+        "method": "btree",
+        "nulls_not_distinct": false,
+        "operator_classes": [
+          "pg_catalog.text_ops",
+          "pg_catalog.text_ops",
+          "pg_catalog.text_ops",
+          "pg_catalog.text_ops"
+        ],
+        "options": "0 0 0 0",
+        "predicate": "type \u003c\u003e 'CollectionFolder'::text",
         "primary": false,
         "ready": true,
         "table": "items",
@@ -43315,6 +43857,40 @@
         "ready": true,
         "table": "items",
         "unique": true,
+        "valid": true
+      }
+    },
+    {
+      "kind": "index",
+      "name": "items_type_created_desc_idx",
+      "value": {
+        "collations": [
+          "\"default\"",
+          null,
+          "\"default\""
+        ],
+        "columns": [
+          "type",
+          "created_at",
+          "id"
+        ],
+        "exclusion": false,
+        "immediate": true,
+        "key_count": 3,
+        "live": true,
+        "method": "btree",
+        "nulls_not_distinct": false,
+        "operator_classes": [
+          "pg_catalog.text_ops",
+          "pg_catalog.timestamptz_ops",
+          "pg_catalog.text_ops"
+        ],
+        "options": "0 3 3",
+        "predicate": null,
+        "primary": false,
+        "ready": true,
+        "table": "items",
+        "unique": false,
         "valid": true
       }
     },
@@ -43863,6 +44439,40 @@
     },
     {
       "kind": "index",
+      "name": "media_collections_owner_kind_idx",
+      "value": {
+        "collations": [
+          "\"default\"",
+          "\"default\"",
+          "\"default\""
+        ],
+        "columns": [
+          "owner_id",
+          "kind",
+          "item_id"
+        ],
+        "exclusion": false,
+        "immediate": true,
+        "key_count": 3,
+        "live": true,
+        "method": "btree",
+        "nulls_not_distinct": false,
+        "operator_classes": [
+          "pg_catalog.text_ops",
+          "pg_catalog.text_ops",
+          "pg_catalog.text_ops"
+        ],
+        "options": "0 0 0",
+        "predicate": null,
+        "primary": false,
+        "ready": true,
+        "table": "media_collections",
+        "unique": false,
+        "valid": true
+      }
+    },
+    {
+      "kind": "index",
       "name": "media_collections_pkey",
       "value": {
         "collations": [
@@ -43886,6 +44496,37 @@
         "ready": true,
         "table": "media_collections",
         "unique": true,
+        "valid": true
+      }
+    },
+    {
+      "kind": "index",
+      "name": "media_collections_public_kind_idx",
+      "value": {
+        "collations": [
+          "\"default\"",
+          "\"default\""
+        ],
+        "columns": [
+          "kind",
+          "item_id"
+        ],
+        "exclusion": false,
+        "immediate": true,
+        "key_count": 2,
+        "live": true,
+        "method": "btree",
+        "nulls_not_distinct": false,
+        "operator_classes": [
+          "pg_catalog.text_ops",
+          "pg_catalog.text_ops"
+        ],
+        "options": "0 0",
+        "predicate": "is_public",
+        "primary": false,
+        "ready": true,
+        "table": "media_collections",
+        "unique": false,
         "valid": true
       }
     },
@@ -46758,6 +47399,68 @@
     },
     {
       "kind": "index",
+      "name": "user_item_data_favorite_idx",
+      "value": {
+        "collations": [
+          "\"default\"",
+          "\"default\""
+        ],
+        "columns": [
+          "user_id",
+          "item_id"
+        ],
+        "exclusion": false,
+        "immediate": true,
+        "key_count": 2,
+        "live": true,
+        "method": "btree",
+        "nulls_not_distinct": false,
+        "operator_classes": [
+          "pg_catalog.text_ops",
+          "pg_catalog.text_ops"
+        ],
+        "options": "0 0",
+        "predicate": "is_favorite",
+        "primary": false,
+        "ready": true,
+        "table": "user_item_data",
+        "unique": false,
+        "valid": true
+      }
+    },
+    {
+      "kind": "index",
+      "name": "user_item_data_favorite_or_likes_idx",
+      "value": {
+        "collations": [
+          "\"default\"",
+          "\"default\""
+        ],
+        "columns": [
+          "user_id",
+          "item_id"
+        ],
+        "exclusion": false,
+        "immediate": true,
+        "key_count": 2,
+        "live": true,
+        "method": "btree",
+        "nulls_not_distinct": false,
+        "operator_classes": [
+          "pg_catalog.text_ops",
+          "pg_catalog.text_ops"
+        ],
+        "options": "0 0",
+        "predicate": "is_favorite OR likes IS TRUE",
+        "primary": false,
+        "ready": true,
+        "table": "user_item_data",
+        "unique": false,
+        "valid": true
+      }
+    },
+    {
+      "kind": "index",
       "name": "user_item_data_item_idx",
       "value": {
         "collations": [
@@ -46777,6 +47480,40 @@
         ],
         "options": "0",
         "predicate": null,
+        "primary": false,
+        "ready": true,
+        "table": "user_item_data",
+        "unique": false,
+        "valid": true
+      }
+    },
+    {
+      "kind": "index",
+      "name": "user_item_data_likes_idx",
+      "value": {
+        "collations": [
+          "\"default\"",
+          null,
+          "\"default\""
+        ],
+        "columns": [
+          "user_id",
+          "likes",
+          "item_id"
+        ],
+        "exclusion": false,
+        "immediate": true,
+        "key_count": 3,
+        "live": true,
+        "method": "btree",
+        "nulls_not_distinct": false,
+        "operator_classes": [
+          "pg_catalog.text_ops",
+          "pg_catalog.bool_ops",
+          "pg_catalog.text_ops"
+        ],
+        "options": "0 0 0",
+        "predicate": "likes IS NOT NULL",
         "primary": false,
         "ready": true,
         "table": "user_item_data",
@@ -46812,6 +47549,37 @@
         "ready": true,
         "table": "user_item_data",
         "unique": true,
+        "valid": true
+      }
+    },
+    {
+      "kind": "index",
+      "name": "user_item_data_played_idx",
+      "value": {
+        "collations": [
+          "\"default\"",
+          "\"default\""
+        ],
+        "columns": [
+          "user_id",
+          "item_id"
+        ],
+        "exclusion": false,
+        "immediate": true,
+        "key_count": 2,
+        "live": true,
+        "method": "btree",
+        "nulls_not_distinct": false,
+        "operator_classes": [
+          "pg_catalog.text_ops",
+          "pg_catalog.text_ops"
+        ],
+        "options": "0 0",
+        "predicate": "played",
+        "primary": false,
+        "ready": true,
+        "table": "user_item_data",
+        "unique": false,
         "valid": true
       }
     },
@@ -48663,6 +49431,19 @@
     },
     {
       "kind": "relation",
+      "name": "entity_user_data_favorite_idx",
+      "value": {
+        "force_row_security": false,
+        "kind": "i",
+        "options": null,
+        "partition": false,
+        "persistence": "p",
+        "replica_identity": "n",
+        "row_security": false
+      }
+    },
+    {
+      "kind": "relation",
       "name": "entity_user_data_pkey",
       "value": {
         "force_row_security": false,
@@ -49430,7 +50211,33 @@
     },
     {
       "kind": "relation",
+      "name": "items_library_type_created_desc_idx",
+      "value": {
+        "force_row_security": false,
+        "kind": "i",
+        "options": null,
+        "partition": false,
+        "persistence": "p",
+        "replica_identity": "n",
+        "row_security": false
+      }
+    },
+    {
+      "kind": "relation",
       "name": "items_library_type_created_idx",
+      "value": {
+        "force_row_security": false,
+        "kind": "i",
+        "options": null,
+        "partition": false,
+        "persistence": "p",
+        "replica_identity": "n",
+        "row_security": false
+      }
+    },
+    {
+      "kind": "relation",
+      "name": "items_library_type_sort_idx",
       "value": {
         "force_row_security": false,
         "kind": "i",
@@ -49483,6 +50290,19 @@
     {
       "kind": "relation",
       "name": "items_root_id_relative_path_key",
+      "value": {
+        "force_row_security": false,
+        "kind": "i",
+        "options": null,
+        "partition": false,
+        "persistence": "p",
+        "replica_identity": "n",
+        "row_security": false
+      }
+    },
+    {
+      "kind": "relation",
+      "name": "items_type_created_desc_idx",
       "value": {
         "force_row_security": false,
         "kind": "i",
@@ -49859,7 +50679,33 @@
     },
     {
       "kind": "relation",
+      "name": "media_collections_owner_kind_idx",
+      "value": {
+        "force_row_security": false,
+        "kind": "i",
+        "options": null,
+        "partition": false,
+        "persistence": "p",
+        "replica_identity": "n",
+        "row_security": false
+      }
+    },
+    {
+      "kind": "relation",
       "name": "media_collections_pkey",
+      "value": {
+        "force_row_security": false,
+        "kind": "i",
+        "options": null,
+        "partition": false,
+        "persistence": "p",
+        "replica_identity": "n",
+        "row_security": false
+      }
+    },
+    {
+      "kind": "relation",
+      "name": "media_collections_public_kind_idx",
       "value": {
         "force_row_security": false,
         "kind": "i",
@@ -51614,6 +52460,32 @@
     },
     {
       "kind": "relation",
+      "name": "user_item_data_favorite_idx",
+      "value": {
+        "force_row_security": false,
+        "kind": "i",
+        "options": null,
+        "partition": false,
+        "persistence": "p",
+        "replica_identity": "n",
+        "row_security": false
+      }
+    },
+    {
+      "kind": "relation",
+      "name": "user_item_data_favorite_or_likes_idx",
+      "value": {
+        "force_row_security": false,
+        "kind": "i",
+        "options": null,
+        "partition": false,
+        "persistence": "p",
+        "replica_identity": "n",
+        "row_security": false
+      }
+    },
+    {
+      "kind": "relation",
       "name": "user_item_data_item_idx",
       "value": {
         "force_row_security": false,
@@ -51627,7 +52499,33 @@
     },
     {
       "kind": "relation",
+      "name": "user_item_data_likes_idx",
+      "value": {
+        "force_row_security": false,
+        "kind": "i",
+        "options": null,
+        "partition": false,
+        "persistence": "p",
+        "replica_identity": "n",
+        "row_security": false
+      }
+    },
+    {
+      "kind": "relation",
       "name": "user_item_data_pkey",
+      "value": {
+        "force_row_security": false,
+        "kind": "i",
+        "options": null,
+        "partition": false,
+        "persistence": "p",
+        "replica_identity": "n",
+        "row_security": false
+      }
+    },
+    {
+      "kind": "relation",
+      "name": "user_item_data_played_idx",
       "value": {
         "force_row_security": false,
         "kind": "i",

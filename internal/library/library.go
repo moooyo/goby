@@ -249,6 +249,7 @@ type Store struct {
 	hlsVerifyHot         hlsVerifyHotCache
 	latestShapeCache     latestLibraryShapeCache
 	itemCapCache         itemCapabilityCache
+	folderLeafCache      folderLeafCache
 	timeUpdateHot        timeUpdateHotCache
 	timeUpdateCoalesced  timeUpdateBatcher
 	timeUpdateFlushed    timeUpdateBatcher

@@ -332,13 +332,15 @@ func (s *Store) imagesForItemsFor(ctx context.Context, subject Subject, ids []st
 			return result, err
 		}
 	}
-	cacheFolders := !trySingleQuery && len(ids) > 0 && subject.ApplicationCredentialID == "" && validSubject(subject)
+	cacheEligible := len(ids) > 0 && subject.ApplicationCredentialID == "" && validSubject(subject)
 	var preAuth, preCat int64
 	var preStable bool
-	if cacheFolders {
-		if cached, wantAuth, wantCat, ok := s.nowPlayingCache.lookupImagesCandidate(subject.UserID, ids); ok {
-			if curAuth, curCat, epochOK := s.readCurrentAuthAndCatalogEpochs(ctx); epochOK && curAuth == wantAuth && curCat == wantCat {
-				return cached, nil
+	if cacheEligible {
+		if !trySingleQuery {
+			if cached, wantAuth, wantCat, ok := s.nowPlayingCache.lookupImagesCandidate(subject.UserID, ids); ok {
+				if curAuth, curCat, epochOK := s.readCurrentAuthAndCatalogEpochs(ctx); epochOK && curAuth == wantAuth && curCat == wantCat {
+					return cached, nil
+				}
 			}
 		}
 		preAuth, preCat, preStable = s.readAuthAndCatalogFence(ctx)
@@ -355,15 +357,24 @@ func (s *Store) imagesForItemsFor(ctx context.Context, subject Subject, ids []st
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("%w: complete item image batch: %w", ErrUnavailable, err)
 	}
-	if cacheFolders && preStable && isUnrestrictedAccess(access) &&
-		len(auth.collageFolderIDs) == len(ids) && len(auth.itemLibraries) == len(ids) {
-		if postAuth, postCat, postStable := s.readAuthAndCatalogFence(ctx); postStable && postAuth == preAuth && postCat == preCat {
-			s.nowPlayingCache.storeSubject(preAuth, subject.UserID, nowPlayingSubjectEntry{
-				allFolders: access.all,
-				canPlay:    access.canPlay,
-				folders:    access.folders,
-			})
-			s.nowPlayingCache.storeImages(preCat, auth.itemLibraries, result)
+	if cacheEligible && preStable && isUnrestrictedAccess(access) &&
+		len(auth.entityIDs) == 0 && len(auth.itemLibraries) == len(ids) {
+		noCollection := true
+		for _, libID := range auth.itemLibraries {
+			if libID == collectionLibraryID {
+				noCollection = false
+				break
+			}
+		}
+		if noCollection {
+			if postAuth, postCat, postStable := s.readAuthAndCatalogFence(ctx); postStable && postAuth == preAuth && postCat == preCat {
+				s.nowPlayingCache.storeSubject(preAuth, subject.UserID, nowPlayingSubjectEntry{
+					allFolders: access.all,
+					canPlay:    access.canPlay,
+					folders:    access.folders,
+				})
+				s.nowPlayingCache.storeImages(preCat, auth.itemLibraries, result)
+			}
 		}
 	}
 	return result, nil

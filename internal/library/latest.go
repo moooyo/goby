@@ -33,7 +33,7 @@ func (s *Store) QueryLatest(ctx context.Context, query Query, group bool, prefer
 	if err != nil {
 		return nil, err
 	}
-	if items, handled, err := s.tryQueryLatestSingleQuery(ctx, query, preferences); handled {
+	if items, handled, err := s.tryQueryLatestSingleQuery(ctx, query, group, preferences); handled {
 		return items, err
 	}
 	tx, access, err := s.beginSubjectRead(ctx, Subject{UserID: query.UserID, ApplicationCredentialID: query.ApplicationCredentialID})

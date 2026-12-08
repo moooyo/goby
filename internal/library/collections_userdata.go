@@ -82,7 +82,7 @@ func collectionUserDataCountsSQL(rootQuery string, userParameter int, access lib
 		GROUP BY roots.id`, userParameter)
 }
 
-func deriveCollectionUserData(ctx context.Context, tx pgx.Tx, userID string, data map[string]UserData, access libraryAccess) error {
+func deriveCollectionUserData(ctx context.Context, tx pgx.Tx, cacheStmt bool, userID string, data map[string]UserData, access libraryAccess) error {
 	ids := make([]string, 0, len(data))
 	for id := range data {
 		ids = append(ids, id)
@@ -184,7 +184,7 @@ func deriveCollectionUserData(ctx context.Context, tx pgx.Tx, userID string, dat
 		COALESCE(rt.total_count, 0) AS total_count,
 		COALESCE(rt.unplayed_count, 0) AS unplayed_count
 		FROM roots LEFT JOIN root_totals rt ON rt.root_id=roots.id`
-	rows, err := tx.Query(ctx, statement, args...)
+	rows, err := txQueryCached(ctx, tx, cacheStmt && access.hasShareableParameterizedPolicySQL(), statement, args...)
 	if err != nil {
 		return fmt.Errorf("query collection user data: %w", err)
 	}

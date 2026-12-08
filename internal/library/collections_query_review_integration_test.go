@@ -60,11 +60,8 @@ func TestCollectionItemsReuseAuthorizedParent(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if count := catalogBatchStatementCount(trace, "SELECT kind FROM media_collections WHERE item_id=$1"); count != 1 {
-				t.Fatalf("generic collection discovery used %d queries, want one", count)
-			}
-			if count := catalogBatchStatementCount(trace, "WHERE i.id=$1 AND c.kind=$2"); count != 1 {
-				t.Fatalf("generic parent authorization used %d queries, want one", count)
+			if count := catalogBatchStatementCount(trace, "LEFT JOIN items i ON i.id = c.item_id"); count != 1 {
+				t.Fatalf("generic collection discovery+authorization used %d queries, want one", count)
 			}
 			trace.reset()
 			actual, err := store.CollectionItems(ctx, test.subject, test.collection.ID, test.collection.Kind, test.start, test.limit)
@@ -74,7 +71,7 @@ func TestCollectionItemsReuseAuthorizedParent(t *testing.T) {
 			if count := catalogBatchStatementCount(trace, "WHERE i.id=$1 AND c.kind=$2"); count != 1 {
 				t.Fatalf("dedicated member page authorized its parent %d times, want once", count)
 			}
-			if count := catalogBatchStatementCount(trace, "SELECT kind FROM media_collections WHERE item_id=$1"); count != 0 {
+			if count := catalogBatchStatementCount(trace, "LEFT JOIN items i ON i.id = c.item_id"); count != 0 {
 				t.Fatalf("dedicated member page rediscovered its parent's kind %d times", count)
 			}
 			if count := catalogBatchStatementCount(trace, "commit"); count != 1 {
@@ -101,13 +98,13 @@ func TestCollectionItemsReuseAuthorizedParent(t *testing.T) {
 		if _, err := store.CollectionItems(ctx, owner, test.id, test.kind, 0, 0); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("dedicated route accepted missing or wrong-kind parent: %v", err)
 		}
-		if catalogBatchStatementCount(trace, "WHERE i.id=$1 AND c.kind=$2") != 1 || catalogBatchStatementCount(trace, "SELECT kind FROM media_collections WHERE item_id=$1") != 0 {
+		if catalogBatchStatementCount(trace, "WHERE i.id=$1 AND c.kind=$2") != 1 || catalogBatchStatementCount(trace, "LEFT JOIN items i ON i.id = c.item_id") != 0 {
 			t.Fatal("rejected dedicated parent reached generic collection discovery")
 		}
 	}
 	trace.reset()
 	folder, err := store.QueryItems(ctx, Query{UserID: reader.UserID, ParentID: "collection-album", Limit: 100})
-	if err != nil || !reflect.DeepEqual(queryItemIDs(folder.Items), []string{"collection-track-a", "collection-track-b"}) || catalogBatchStatementCount(trace, "SELECT kind FROM media_collections WHERE item_id=$1") != 1 {
+	if err != nil || !reflect.DeepEqual(queryItemIDs(folder.Items), []string{"collection-track-a", "collection-track-b"}) || catalogBatchStatementCount(trace, "LEFT JOIN items i ON i.id = c.item_id") != 1 {
 		t.Fatalf("generic physical-folder fallback changed: %+v, %v", folder, err)
 	}
 	descendants, err := store.QueryItems(ctx, Query{UserID: ownerID, ParentID: box.ID, Recursive: true, Limit: 100})

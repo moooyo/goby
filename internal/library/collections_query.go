@@ -43,21 +43,38 @@ func (s *Store) CollectionItems(ctx context.Context, subject Subject, id, kind s
 // filters as normal Items queries. A playlist result counts ordered entries,
 // including repeated media identities; pagination therefore preserves repeats.
 func queryCollectionItems(ctx context.Context, tx pgx.Tx, query Query, access libraryAccess, countOnly, cacheStmt bool) (ItemResult, bool, error) {
-	if query.ParentID == "" {
+	if query.ParentID == "" || access.noCollections {
 		return ItemResult{}, false, nil
 	}
-	var kind string
-	err := txQueryRowCached(ctx, tx, cacheStmt, `SELECT kind FROM media_collections WHERE item_id=$1`, query.ParentID).Scan(&kind)
+	if !validCollectionID(query.ParentID) {
+		return ItemResult{}, false, nil
+	}
+	parameters := &policySQLParameters{arguments: []any{query.ParentID}}
+	statement := `SELECT c.kind,
+		(i.id IS NOT NULL AND ` + access.itemPolicySQLWithParameters("i", parameters) + `) AS authorized,
+		COALESCE(i.id,''), COALESCE(i.name,''), COALESCE(i.parent_id,''),
+		c.owner_id, c.media_type, c.is_public, c.is_locked
+		FROM media_collections c
+		LEFT JOIN items i ON i.id = c.item_id
+		WHERE c.item_id = $1`
+	var (
+		collection CollectionInfo
+		authorized bool
+	)
+	cacheProbe := cacheStmt && access.hasShareableParameterizedPolicySQL()
+	err := txQueryRowCached(ctx, tx, cacheProbe, statement, parameters.arguments...).
+		Scan(&collection.Kind, &authorized, &collection.ID, &collection.Name, &collection.ParentID,
+			&collection.OwnerID, &collection.MediaType, &collection.IsPublic, &collection.IsLocked)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ItemResult{}, false, nil
 	}
 	if err != nil {
 		return ItemResult{}, true, err
 	}
-	collection, err := readCollection(ctx, tx, access, query.ParentID, kind, false)
-	if err != nil {
-		return ItemResult{}, true, err
+	if !authorized || !validCollectionKind(collection.Kind) || !collectionFeatureAllowed(access, collection.Kind) {
+		return ItemResult{}, true, ErrNotFound
 	}
+	collection.Shares = []CollectionShare{}
 	result, err := queryCollectionMembers(ctx, tx, query, access, collection, countOnly, cacheStmt)
 	return result, true, err
 }
@@ -173,10 +190,12 @@ func queryCollectionMembers(ctx context.Context, tx pgx.Tx, query Query, access 
 			return ItemResult{}, err
 		}
 	}
-	if err := attachCatalogSubtitles(ctx, tx, cacheStmt, result.Items); err != nil {
-		return ItemResult{}, err
+	if !query.Projection.SubtitlesDisabled {
+		if err := attachCatalogSubtitles(ctx, tx, cacheStmt, result.Items); err != nil {
+			return ItemResult{}, err
+		}
 	}
-	if err := attachCollectionInfoCached(ctx, tx, cacheStmt, access, result.Items); err != nil {
+	if err := attachCollectionInfoCachedWithOptions(ctx, tx, cacheStmt, access, result.Items, query.Projection.CollectionSharesDisabled); err != nil {
 		return ItemResult{}, err
 	}
 	return result, nil
@@ -221,6 +240,10 @@ func attachCollectionInfo(ctx context.Context, tx pgx.Tx, access libraryAccess, 
 }
 
 func attachCollectionInfoCached(ctx context.Context, tx pgx.Tx, cacheStmt bool, access libraryAccess, items []Item) error {
+	return attachCollectionInfoCachedWithOptions(ctx, tx, cacheStmt, access, items, false)
+}
+
+func attachCollectionInfoCachedWithOptions(ctx context.Context, tx pgx.Tx, cacheStmt bool, access libraryAccess, items []Item, sharesDisabled bool) error {
 	ids := make([]string, 0)
 	seen := make(map[string]bool)
 	for _, item := range items {
@@ -298,7 +321,7 @@ func attachCollectionInfoCached(ctx context.Context, tx pgx.Tx, cacheStmt bool, 
 	}
 	// Only owners and administrators may see sharing rosters. Limit the batch
 	// itself so public and shared readers never load that management data.
-	if len(managedIDs) != 0 {
+	if !sharesDisabled && len(managedIDs) != 0 {
 		rows, err = txQueryCached(ctx, tx, cacheStmt, `SELECT collection_id,user_id,can_edit FROM media_collection_shares
 			WHERE collection_id=ANY($1::text[]) ORDER BY collection_id,user_id`, managedIDs)
 		if err != nil {

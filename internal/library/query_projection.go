@@ -26,6 +26,9 @@ type QueryProjection struct {
 	// MediaSummaryOnly projects only DurationTicks from i.media instead of
 	// copying and stripping the full streams/chapters JSONB payload.
 	MediaSummaryOnly bool
+	// CollectionSharesDisabled omits loading media_collection_shares for
+	// collection items when the caller DTO does not expose sharing rosters.
+	CollectionSharesDisabled bool
 }
 
 const itemEntitiesNoPeopleColumn = `(SELECT jsonb_build_object(

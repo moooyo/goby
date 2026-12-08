@@ -114,9 +114,14 @@ func itemOrderSQLWithDisplayOrder(query Query, userParameter int, useDisplayOrde
 			column = seriesDisplayOrderFallbackSQL(displayRank, column)
 			clauses = append(clauses, column+" "+direction+" NULLS LAST")
 		} else if column == "lower(i.sort_name)" {
-			// items_type_sort_idx and items_library_sort_idx index
-			// (lower(sort_name) COLLATE "C", id COLLATE "C"), and both columns are NOT NULL.
+			// items_type_sort_idx, items_library_sort_idx, and items_library_type_sort_idx
+			// index (lower(sort_name) COLLATE "C", id COLLATE "C"), and both columns are NOT NULL.
 			clauses = append(clauses, `lower(i.sort_name) COLLATE "C" `+direction)
+		} else if column == "i.created_at" {
+			// items.created_at is NOT NULL; omitting NULLS LAST lets PostgreSQL use
+			// items_library_type_created_desc_idx and items_type_created_desc_idx
+			// directly for both DESC (forward) and ASC (backward) scans without sorting.
+			clauses = append(clauses, "i.created_at "+direction)
 		} else {
 			clauses = append(clauses, column+" "+direction+" NULLS LAST")
 		}
