@@ -124,10 +124,7 @@ func (s *Store) beginSubjectStateWrite(ctx context.Context, subject Subject, req
 	if !validSubject(subject) || s == nil || s.pool == nil {
 		return nil, libraryAccess{}, ErrInvalidInput
 	}
-	s.mu.Lock()
-	closed := s.closed || s.closing.Load()
-	s.mu.Unlock()
-	if closed {
+	if s.closing.Load() {
 		return nil, libraryAccess{}, ErrUnavailable
 	}
 	tx, err := s.pool.Begin(ctx)

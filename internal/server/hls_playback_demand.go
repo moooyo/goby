@@ -39,7 +39,7 @@ func (h *hlsRuntime) applyPlaybackSnapshot(play library.PlaySession) {
 		ItemID: play.ItemID, SourceID: play.MediaSourceID}
 	var matching [maxHLSSessions]*hlsSession
 	count := 0
-	h.mu.Lock()
+	h.mu.RLock()
 	registrations := h.byScope[scope]
 	if h.byScope == nil {
 		// Compatibility for internal adapters that construct their own registry.
@@ -51,7 +51,7 @@ func (h *hlsRuntime) applyPlaybackSnapshot(play library.PlaySession) {
 			count++
 		}
 	}
-	h.mu.Unlock()
+	h.mu.RUnlock()
 	for _, session := range matching[:count] {
 		session.mu.Lock()
 		if session.closed || session.demand.initialized && play.PlaybackRevision <= session.demand.revision {

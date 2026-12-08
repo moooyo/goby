@@ -387,6 +387,35 @@ Back-to-back A/B on `homelab-pve` (`100` concurrent workers × `15 s`, `0` error
 | Total CPU (Goby + PG) | `7.34 cores` | **`1.70 cores`** | **-76.8% (4.32×)** |
 | Latency p50 / p95 / p99 | `70.24` / `146.60` / `162.71 ms` | **`28.14`** / **`47.74`** / **`58.07 ms`** | **-59.9% / -67.4% / -64.3%** |
 
+---
+
+## 10. Hot-Path Redundant SQL & Lock-Contention Elimination (`2026-12-08`)
+
+Back-to-back A/B on `homelab-pve` (`100` distinct authenticated Emby users, non-root `10001:10001` with `deploy/oci/seccomp.amd.json`, local synthetic `ext4` 720p H.264 + dual AAC MKV, PG17 with `pg_stat_statements`, `10 s` per workload, `0` errors, zero NAS access):
+
+| Workload (`100W × 10s`, `0` errors) | Metric | Baseline (`206c028b`) | Optimized (`perf/hotpath-sql-lock-audit`) | Delta |
+| --- | --- | ---: | ---: | ---: |
+| **W1: Cached HLS Segment Delivery** (`hls1/.../{N}.ts`) | Throughput | `1,943.9 req/s` (`19,527` req) | **`3,104.9 req/s`** (`31,099` req) | **+59.7% (1.60×)** |
+| | Latency p50 / p95 / p99 | `50.13` / `63.21` / `74.47 ms` | **`29.41`** / **`61.37`** / `81.49 ms` | **-41.3% p50** |
+| | SQL calls / req | `10.13 / req` (`197,786` calls) | **`1.61 / req`** (`49,989` calls) | **-84.1%** |
+| | **PG time / req** | `0.490 ms/req` (`9,575.2 ms`) | **`0.019 ms/req`** (`586.7 ms`) | **-96.1% (25.8×)** |
+| **W2: Mixed HLS Segments + Steady `TimeUpdate`** | Throughput | `3,133.9 req/s` (`31,390` req) | **`4,263.0 req/s`** (`42,696` req) | **+36.0% (1.36×)** |
+| | Latency p50 / p95 / p99 | `28.21` / `62.66` / `82.78 ms` | **`21.10`** / **`45.15`** / **`59.77 ms`** | **-25.2% / -27.9% / -27.8%** |
+| | SQL calls / req | `5.19 / req` (`162,943` calls) | **`1.05 / req`** (`44,867` calls) | **-79.8%** |
+| | **PG time / req** | `0.240 ms/req` (`7,524.8 ms`) | **`0.078 ms/req`** (`3,333.8 ms`) | **-67.5% (3.08×)** |
+| **W3: Emby API Reads** (`GetItem` + `EmbySessions`) | Throughput | `2,459.5 req/s` (`24,662` req) | **`2,602.0 req/s`** (`26,076` req) | **+5.8%** |
+| | Latency p50 / p95 / p99 | `40.80` / `54.58` / `64.93 ms` | **`37.61`** / **`53.02`** / **`61.17 ms`** | **-7.8% / -2.9% / -5.8%** |
+| | SQL calls / req | `10.13 / req` (`249,898` calls) | **`9.20 / req`** (`239,798` calls) | **-9.2%** |
+| | **PG time / req** | `0.451 ms/req` (`11,124.2 ms`) | **`0.406 ms/req`** (`10,576.7 ms`) | **-10.0%** |
+
+### Key Hot-Path Redundancies Eliminated
+
+- **Linearizable `auth_epoch`-verified Emby token resolution cache** (`internal/identity/emby_resolve_cache.go`, `internal/identity/application_keys.go`, `internal/identity/client_sessions.go`): replaces the per-request `WITH credential` 3-table join (`sessions` + `users` + `devices`) on ordinary Emby credentials with a bounded Clock cache promoted only via pre-query watermark + clean MVCC snapshot (`pg_snapshot_xmin = pg_snapshot_xmax`) and validated on every hit through a linearizable `runtime_invalidation_epochs_auth_epoch_seq` coalescer, while preserving `ForPlaybackControl` pool isolation and immediate invalidation on user, session, or device changes.
+- **Linearizable `(auth_epoch, catalog_epoch)`-verified cached HLS segment authorization + `mediaInfoCache` reuse** (`internal/library/playback_media_verify_cache.go`, `internal/library/playback_media_authorization.go`, `internal/library/playback_media_authorization_batch.go`): eliminates `7` DB RTTs, `8` SQL statements, `4` `FOR SHARE` row locks, and raw `json.Unmarshal` of `items.media` on warm cached HLS segment delivery (`VerifyPlaybackMediaForChecked`), while retaining warm-root `Lstat` physical identity checks, in-memory policy checks, and immediate invalidation on auth/play/catalog changes (and keeping steady `TimeUpdate` heartbeats cache-friendly). Also routes cold `scanIndexedPlaybackMedia` through `mediaInfoDecodeCache`.
+- **Coalesced runtime epoch checks on `EmbySessions` and `Images` caches** (`internal/library/now_playing_cache.go`, `internal/library/provider_images.go`): switched `readCurrentAuthAndCatalogEpochs` and `InspectImageByToken` from uncoalesced `QueryRow` calls to the shared linearizable `readRuntimeEpochsLinearizable` coalescer.
+- **Global mutex contention removal** (`internal/library/play_sessions_fastpath.go`, `play_sessions.go`, `userdata.go`, `application_key_access.go`, `storage_library_directories.go`, `internal/server/hls_runtime.go`, `hls_playback_demand.go`, `hls_source_read_io.go`): replaced `10` exclusive `s.mu.Lock()` shutdown checks on hot playback/state paths with lock-free `s.closing.Load()`, and upgraded `hlsRuntime.mu` to `sync.RWMutex` so concurrent HLS segment lookups and playback snapshot reads run under shared `RLock`.
+
+
 - **Lossless track-hint group-commit batching** (`internal/library/play_sessions_fastpath.go`, `internal/library/play_sessions_batcher.go`): removed the blanket `AudioStreamIndex != nil || SubtitleStreamIndex != nil` fast-path bail-out and routed unchanged `PlayerState` + track-hint `TimeUpdate` heartbeats into the two-lane adaptive `timeUpdateBatcher`. Inside PostgreSQL, every batched row authoritatively verifies `p.player_state @> r.patch`, `(auth_epoch, catalog_epoch)`, and (when `should_flush`) exact `user_item_data.remembered_{audio,subtitle}_stream_index`, `remembered_media_source_id`, and `remembered_media_stamp` under `FOR UPDATE` on `user_item_data`; any track switch, player-state mutation, or catalog/subtitle change transparently misses its row and falls back to full `ReportPlayback` without data loss.
 
 

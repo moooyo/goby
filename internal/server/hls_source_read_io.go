@@ -54,7 +54,7 @@ func (h *hlsRuntime) prepareTranscodeSourceRead(ctx, lifetime context.Context, s
 	if h == nil || h.server == nil || h.server.library == nil || input == nil {
 		return nil, library.ErrUnavailable
 	}
-	h.mu.Lock()
+	h.mu.RLock()
 	var selected *hlsSession
 	if !h.closing {
 		for _, session := range h.byScope[spec.Scope] {
@@ -64,7 +64,7 @@ func (h *hlsRuntime) prepareTranscodeSourceRead(ctx, lifetime context.Context, s
 			}
 		}
 	}
-	h.mu.Unlock()
+	h.mu.RUnlock()
 	if selected == nil {
 		return nil, transcode.ErrJobCancelled
 	}

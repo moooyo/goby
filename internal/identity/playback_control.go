@@ -13,7 +13,13 @@ import (
 // The original store is unchanged, so routing configuration is never mutated
 // while authentication requests are running.
 func (s *Store) WithPlaybackControlPool(pool *pgxpool.Pool) *Store {
-	return &Store{pool: s.pool, playbackControlPool: pool, applicationKeyVault: s.applicationKeyVault}
+	return &Store{
+		pool:                s.pool,
+		playbackControlPool: pool,
+		applicationKeyVault: s.applicationKeyVault,
+		embyCache:           s.embyCache,
+		authEpochs:          s.authEpochs,
+	}
 }
 
 // ForPlaybackControl selects the complete identity dependency chain, including

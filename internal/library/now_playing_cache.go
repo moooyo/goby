@@ -236,14 +236,8 @@ func (s *Store) readCurrentAuthAndCatalogEpochs(ctx context.Context) (int64, int
 	if s == nil || s.pool == nil {
 		return 0, 0, false
 	}
-	var authEpoch, catEpoch int64
-	var row pgx.Row
-	if usePoolCachedStatement(s.pool) {
-		row = s.pool.QueryRow(ctx, readRuntimeEpochsSQL, pgx.QueryExecModeCacheStatement)
-	} else {
-		row = s.pool.QueryRow(ctx, readRuntimeEpochsSQL)
-	}
-	if err := row.Scan(&authEpoch, &catEpoch); err != nil {
+	authEpoch, catEpoch, err := s.readRuntimeEpochsLinearizable(ctx)
+	if err != nil {
 		return 0, 0, false
 	}
 	return authEpoch, catEpoch, true

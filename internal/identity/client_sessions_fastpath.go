@@ -322,6 +322,11 @@ func (s *Store) TouchClientSessionsBatch(ctx context.Context, items []ClientSess
 		var mode string
 		if err := s.pool.QueryRow(ctx, touchEmbySessionsBatchSQL, args...).Scan(&count, &mode); err != nil {
 			firstErr = fmt.Errorf("record client session activity batch: %w", err)
+		} else {
+			now := time.Now()
+			for _, sid := range sessionIDs {
+				s.embyCache.markSessionTouched(sid, now)
+			}
 		}
 	}
 	for _, item := range fallback {

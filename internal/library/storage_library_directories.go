@@ -127,10 +127,7 @@ func (s *Store) libraryStorageDirectoriesWithObserver(ctx context.Context, admin
 }
 
 func (s *Store) readLibraryStorageDirectoryRoots(ctx context.Context, administrator *catalogAdministrator) ([]mediaSourceRootHint, error) {
-	s.mu.Lock()
-	closed := s.closed || s.closing.Load()
-	s.mu.Unlock()
-	if closed {
+	if s.closing.Load() {
 		return nil, ErrUnavailable
 	}
 	tx, err := s.beginRootBindingRead(ctx, administrator)

@@ -525,6 +525,7 @@ func (s *Store) Close(ctx context.Context) error {
 			s.rootHints.clear()
 			s.directSnapshots.clear()
 			s.directPlayHot.clear()
+			s.hlsVerifyHot.clear()
 			s.timeUpdateHot.clear()
 			if s.metadataStore != nil {
 				s.mu.Lock()

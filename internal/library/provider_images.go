@@ -310,7 +310,7 @@ func (s *Store) InspectImageByToken(ctx context.Context, tokenDigest [32]byte, p
 	sessKey := imageSessionCacheKey{tokenDigest: tokenDigest, localPeer: localPeer}
 	descKey := imageDescriptorCacheKey{itemID: itemID, imageType: normalizedType, index: index}
 	if sess, desc, wantAuth, wantCat, ok := s.imageTokenCache.lookupCandidates(sessKey, descKey, time.Now()); ok {
-		if res := s.queryRuntimeEpochs(ctx); res.err == nil && res.authEpoch == wantAuth && res.catalogEpoch == wantCat {
+		if curAuth, curCat, err := s.readRuntimeEpochsLinearizable(ctx); err == nil && curAuth == wantAuth && curCat == wantCat {
 			if !sess.allFolders && !slices.Contains(sess.folders, desc.libraryID) {
 				return Image{}, sess.userID, true, ErrNotFound
 			}

@@ -74,9 +74,9 @@ type hlsJobs interface {
 // health is separate from the media lookup interface so adapters that cannot
 // report engine health are explicitly unavailable rather than assumed healthy.
 func (h *hlsRuntime) health() transcode.Health {
-	h.mu.Lock()
+	h.mu.RLock()
 	closing, manager := h.closing, h.manager
-	h.mu.Unlock()
+	h.mu.RUnlock()
 	if closing {
 		return transcode.Health{Code: "manager_closed"}
 	}
@@ -140,7 +140,7 @@ type hlsRuntime struct {
 	verifyCached             func(context.Context, identity.Principal, transcode.Scope, string, transcode.Plan, library.MediaFile) (library.MediaFile, error)
 	ctx                      context.Context
 	cancel                   context.CancelFunc
-	mu                       sync.Mutex
+	mu                       sync.RWMutex
 	sessions                 map[string]*hlsSession
 	byKey                    map[hlsKey]*hlsSession
 	byScope                  map[transcode.Scope]map[string]*hlsSession
@@ -395,8 +395,8 @@ func (h *hlsRuntime) find(id string, principal identity.Principal, itemID string
 }
 
 func (h *hlsRuntime) lookup(id string, principal identity.Principal, itemID string, touch bool) (*hlsSession, error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+	h.mu.RLock()
+	defer h.mu.RUnlock()
 	session := h.sessions[id]
 	if h.closing || session == nil || session.key.scope.ApplicationKey != principal.IsApplicationKey() || session.key.scope.UserID != principal.User.ID ||
 		session.key.scope.ApplicationClientID != principal.ClientSessionID ||
@@ -470,7 +470,7 @@ func (h *hlsRuntime) cancelMatching(authID, playID string) {
 	if h == nil {
 		return
 	}
-	h.mu.Lock()
+	h.mu.RLock()
 	var matching []*hlsSession
 	candidates := h.sessions
 	if playID != "" && h.byPlay != nil {
@@ -481,7 +481,7 @@ func (h *hlsRuntime) cancelMatching(authID, playID string) {
 			matching = append(matching, session)
 		}
 	}
-	h.mu.Unlock()
+	h.mu.RUnlock()
 	for _, session := range matching {
 		h.retire(session)
 	}
@@ -494,9 +494,9 @@ func (h *hlsRuntime) cancelCredential(authID string) {
 		return
 	}
 	h.cancelMatching(authID, "")
-	h.mu.Lock()
+	h.mu.RLock()
 	manager := h.manager
-	h.mu.Unlock()
+	h.mu.RUnlock()
 	if scoped, ok := manager.(interface{ CancelSession(string) }); ok {
 		scoped.CancelSession(authID)
 	}
@@ -509,9 +509,9 @@ func (h *hlsRuntime) cancelPlayback(authID, playID string) {
 		return
 	}
 	h.cancelMatching(authID, playID)
-	h.mu.Lock()
+	h.mu.RLock()
 	manager := h.manager
-	h.mu.Unlock()
+	h.mu.RUnlock()
 	if scoped, ok := manager.(interface{ CancelPlayback(string, string) }); ok {
 		scoped.CancelPlayback(authID, playID)
 	}
@@ -524,7 +524,7 @@ func (h *hlsRuntime) cancelFileHLSPlayback(authID, playID string) error {
 	if h == nil || authID == "" || playID == "" {
 		return library.ErrUnavailable
 	}
-	h.mu.Lock()
+	h.mu.RLock()
 	var matching []*hlsSession
 	candidates := h.sessions
 	if h.byPlay != nil {
@@ -536,7 +536,7 @@ func (h *hlsRuntime) cancelFileHLSPlayback(authID, playID string) error {
 		}
 	}
 	manager := h.manager
-	h.mu.Unlock()
+	h.mu.RUnlock()
 	for _, session := range matching {
 		h.retire(session)
 	}
@@ -552,8 +552,8 @@ func (h *hlsRuntime) touchMatching(authID, playID string) {
 	if h == nil || playID == "" {
 		return
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
+	h.mu.RLock()
+	defer h.mu.RUnlock()
 	candidates := h.sessions
 	if h.byPlay != nil {
 		candidates = h.byPlay[hlsPlayKey{authSessionID: authID, playSessionID: playID}]
@@ -752,7 +752,7 @@ func (h *hlsRuntime) retireDisallowedPlans(limits playback.ConversionLimits) {
 	if h == nil {
 		return
 	}
-	h.mu.Lock()
+	h.mu.RLock()
 	var matching []*hlsSession
 	for _, session := range h.sessions {
 		if !hlsPlanAllowed(session.key.plan, limits) {
@@ -760,7 +760,7 @@ func (h *hlsRuntime) retireDisallowedPlans(limits playback.ConversionLimits) {
 		}
 	}
 	manager := h.manager
-	h.mu.Unlock()
+	h.mu.RUnlock()
 	for _, session := range matching {
 		h.retire(session)
 	}

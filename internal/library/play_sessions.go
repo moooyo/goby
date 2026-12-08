@@ -182,10 +182,7 @@ func (s *Store) beginPlaybackWriteOnPool(ctx context.Context, owner PlaybackOwne
 	if s == nil || pool == nil {
 		return nil, libraryAccess{}, ErrInvalidInput
 	}
-	s.mu.Lock()
-	closed := s.closed || s.closing.Load()
-	s.mu.Unlock()
-	if closed {
+	if s.closing.Load() {
 		return nil, libraryAccess{}, ErrUnavailable
 	}
 	tx, err := pool.Begin(ctx)

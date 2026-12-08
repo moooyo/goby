@@ -2,7 +2,6 @@ package library
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -11,7 +10,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/moooyo/goby/internal/identity"
-	"github.com/moooyo/goby/internal/media"
 )
 
 // PlaybackMediaAuthorization contains the current authority and source facts
@@ -83,7 +81,65 @@ func (s *Store) VerifyPlaybackMediaForChecked(ctx context.Context, principal ide
 		}
 	}
 	worker = mediaSourceAuthorizationContext(worker, root, domain, false)
-	snapshot, current, err := s.readPlaybackMediaAuthorization(worker, principal, owner, playID, itemID, sourceID, includeSubtitles)
+
+	cacheEligible := !owner.ApplicationKey && !includeSubtitles && taskSourceGrant(ctx) == nil
+	var hotKey hlsVerifyHotKey
+	if cacheEligible {
+		hotKey = hlsVerifyHotKey{
+			userID:        owner.UserID,
+			authSessionID: owner.SessionID,
+			deviceID:      owner.DeviceID,
+			localPeer:     identity.IsLocalPeer(owner.PeerIP),
+			playID:        playID,
+			itemID:        itemID,
+			sourceID:      sourceID,
+		}
+		if entry, hit := s.hlsVerifyHot.get(hotKey); hit {
+			if entry.validLocallyAt(time.Now()) {
+				curAuth, curCat, epochErr := s.readRuntimeEpochsLinearizable(worker)
+				if epochErr == nil && curAuth == entry.authEpoch && curCat == entry.catalogEpoch {
+					snapshot := entry.snapshot
+					if err := s.sealPrimaryMediaReadSnapshot(worker, &snapshot); err != nil {
+						return PlaybackMediaAuthorization{}, err
+					}
+					current := PlaybackMediaAuthorization{
+						Principal: clonePlaybackPrincipal(entry.principal, principal.PeerIP),
+						Play:      clonePlaySession(entry.play),
+						Source:    snapshot.mediaFile,
+					}
+					if check != nil {
+						if err := check(current); err != nil {
+							return PlaybackMediaAuthorization{}, err
+						}
+					}
+					warm, err := s.borrowWarmMediaSourceRoot(snapshot.root)
+					if err != nil {
+						return PlaybackMediaAuthorization{}, err
+					}
+					if warm == nil {
+						file, authorized, err := s.openPlaybackMediaAuthorization(ctx, principal, owner, playID, itemID, sourceID, includeSubtitles, check)
+						if err != nil {
+							return PlaybackMediaAuthorization{}, err
+						}
+						_ = file.Close()
+						return authorized, nil
+					}
+					if err := s.runWarmMediaSourceVerify(ctx, root, domain, warm, snapshot); err != nil {
+						return PlaybackMediaAuthorization{}, err
+					}
+					return current, nil
+				}
+				if epochErr == nil {
+					s.hlsVerifyHot.delete(hotKey)
+				}
+			} else {
+				s.hlsVerifyHot.delete(hotKey)
+			}
+		}
+	}
+
+	epochs := playbackAuthEpochCapture{enabled: cacheEligible}
+	snapshot, current, err := s.readPlaybackMediaAuthorizationPreparedWithEpochs(worker, principal, owner, playID, itemID, sourceID, includeSubtitles, nil, nil, &epochs)
 	if err != nil {
 		return PlaybackMediaAuthorization{}, err
 	}
@@ -108,6 +164,19 @@ func (s *Store) VerifyPlaybackMediaForChecked(ctx context.Context, principal ide
 	}
 	if err := s.runWarmMediaSourceVerify(ctx, root, domain, warm, snapshot); err != nil {
 		return PlaybackMediaAuthorization{}, err
+	}
+	if epochs.stable() {
+		if parsedPolicy, parseErr := identity.ParseRuntimePolicy(current.Principal.User.Policy); parseErr == nil {
+			s.hlsVerifyHot.put(hotKey, &hlsVerifyHotEntry{
+				authEpoch:          epochs.postAuth,
+				catalogEpoch:       epochs.postCat,
+				principal:          clonePlaybackPrincipal(current.Principal, ""),
+				policy:             parsedPolicy,
+				hasAccessSchedules: len(parsedPolicy.AccessSchedules) != 0,
+				play:               clonePlaySession(current.Play),
+				snapshot:           snapshot,
+			})
+		}
 	}
 	return current, nil
 }
@@ -175,6 +244,10 @@ func (s *Store) readPlaybackMediaAuthorizationWithAdmission(ctx context.Context,
 }
 
 func (s *Store) readPlaybackMediaAuthorizationPrepared(ctx context.Context, principal identity.Principal, owner PlaybackOwner, playID, itemID, sourceID string, includeSubtitles bool, expectedBinding *mediaSourceRootHint, admission func(indexedMediaSource, PlaybackMediaAuthorization) error) (indexedMediaSource, PlaybackMediaAuthorization, error) {
+	return s.readPlaybackMediaAuthorizationPreparedWithEpochs(ctx, principal, owner, playID, itemID, sourceID, includeSubtitles, expectedBinding, admission, nil)
+}
+
+func (s *Store) readPlaybackMediaAuthorizationPreparedWithEpochs(ctx context.Context, principal identity.Principal, owner PlaybackOwner, playID, itemID, sourceID string, includeSubtitles bool, expectedBinding *mediaSourceRootHint, admission func(indexedMediaSource, PlaybackMediaAuthorization) error, epochs *playbackAuthEpochCapture) (indexedMediaSource, PlaybackMediaAuthorization, error) {
 	ctx, release, err := beginMediaSourceAuthorization(ctx)
 	if err != nil {
 		return indexedMediaSource{}, PlaybackMediaAuthorization{}, err
@@ -192,8 +265,13 @@ func (s *Store) readPlaybackMediaAuthorizationPrepared(ctx context.Context, prin
 	defer rollback(tx)
 	// Keep the same account -> credential -> item -> playback lock order as
 	// reports, Stop, policy mutation and playback preparation.
-	if err := lockPlaybackMediaAuthorityBatch(ctx, tx, principal, owner); err != nil {
+	captureEpochs := epochs != nil && epochs.enabled
+	preAuth, preCat, preClean, err := lockPlaybackMediaAuthorityBatchWithEpochs(ctx, tx, principal, owner, captureEpochs)
+	if err != nil {
 		return indexedMediaSource{}, PlaybackMediaAuthorization{}, err
+	}
+	if captureEpochs {
+		epochs.preAuth, epochs.preCat, epochs.preClean = preAuth, preCat, preClean
 	}
 	fresh, access, observation, err := readPlaybackMediaPrincipal(ctx, tx, principal)
 	if err != nil {
@@ -201,14 +279,14 @@ func (s *Store) readPlaybackMediaAuthorizationPrepared(ctx context.Context, prin
 	}
 	// Credential policy is fresh before item/source reads. Their complete
 	// results are closed and validated before the play batch can wait.
-	snapshot, err := readIndexedPlaybackMediaBatch(ctx, tx, access, itemID, sourceID, includeSubtitles)
+	snapshot, err := readIndexedPlaybackMediaBatchWithCache(ctx, tx, s.mediaInfoCachePtr(), access, itemID, sourceID, includeSubtitles)
 	if err != nil {
 		return indexedMediaSource{}, PlaybackMediaAuthorization{}, err
 	}
 	if snapshot.mediaFile.Item.Media.DurationTicks < 0 {
 		return indexedMediaSource{}, PlaybackMediaAuthorization{}, ErrNotFound
 	}
-	play, observedAt, isolation, binding, bindingErr, err := readPlaybackMediaPlayAndBindingBatch(ctx, tx, owner, playID, itemID, expectedBinding != nil)
+	play, observedAt, isolation, binding, bindingErr, err := readPlaybackMediaPlayAndBindingBatch(ctx, tx, owner, playID, itemID, expectedBinding != nil, epochs)
 	if err != nil {
 		return indexedMediaSource{}, PlaybackMediaAuthorization{}, err
 	}
@@ -266,10 +344,15 @@ type playbackMediaClockRow struct {
 	pgx.Row
 	observedAt *time.Time
 	isolation  *string
+	epochs     *playbackAuthEpochCapture
 }
 
 func (row playbackMediaClockRow) Scan(destinations ...any) error {
-	return row.Row.Scan(append(destinations, row.observedAt, row.isolation)...)
+	args := append(destinations, row.observedAt, row.isolation)
+	if row.epochs != nil && row.epochs.enabled {
+		args = append(args, &row.epochs.postAuth, &row.epochs.postCat, &row.epochs.cleanSnapshot)
+	}
+	return row.Row.Scan(args...)
 }
 
 func indexedPlaybackMediaQuery(access libraryAccess, itemID string) (string, []any) {
@@ -300,6 +383,10 @@ func indexedPlaybackMediaSQLWithPolicy(policy string) string {
 }
 
 func scanIndexedPlaybackMedia(row rowScanner) (indexedMediaSource, *time.Time, error) {
+	return scanIndexedPlaybackMediaWithCache(nil, row)
+}
+
+func scanIndexedPlaybackMediaWithCache(cache *mediaInfoDecodeCache, row rowScanner) (indexedMediaSource, *time.Time, error) {
 	var snapshot indexedMediaSource
 	var modified *time.Time
 	var encoded []byte
@@ -319,10 +406,11 @@ func scanIndexedPlaybackMedia(row rowScanner) (indexedMediaSource, *time.Time, e
 		return indexedMediaSource{}, nil, fmt.Errorf("%w: this media source is being published", ErrBusy)
 	}
 	if len(encoded) != 0 && string(encoded) != "null" {
-		item.Media = &media.Info{}
-		if err := json.Unmarshal(encoded, item.Media); err != nil {
+		decoded, err := cache.decode(encoded)
+		if err != nil {
 			return indexedMediaSource{}, nil, fmt.Errorf("%w: decode playback media snapshot: %w", ErrUnavailable, err)
 		}
+		item.Media = decoded
 	}
 	return snapshot, modified, nil
 }
@@ -330,6 +418,10 @@ func scanIndexedPlaybackMedia(row rowScanner) (indexedMediaSource, *time.Time, e
 // CacheDescribe connections with an enabled statement cache retain one named
 // plan for the complex source query. Other configurations keep the source batch.
 func readIndexedPlaybackMediaBatch(ctx context.Context, tx pgx.Tx, access libraryAccess, itemID, sourceID string, includeSubtitles bool) (indexedMediaSource, error) {
+	return readIndexedPlaybackMediaBatchWithCache(ctx, tx, nil, access, itemID, sourceID, includeSubtitles)
+}
+
+func readIndexedPlaybackMediaBatchWithCache(ctx context.Context, tx pgx.Tx, cache *mediaInfoDecodeCache, access libraryAccess, itemID, sourceID string, includeSubtitles bool) (indexedMediaSource, error) {
 	statement, arguments := indexedPlaybackMediaQuery(access, itemID)
 	configuration := tx.Conn().Config()
 	if configuration.DefaultQueryExecMode == pgx.QueryExecModeCacheDescribe && configuration.StatementCacheCapacity > 0 {
@@ -343,7 +435,7 @@ func readIndexedPlaybackMediaBatch(ctx context.Context, tx pgx.Tx, access librar
 		// Each Scan closes its result and returns any completion error. The
 		// second statement retains its fresh snapshot after the SHARE lock wait.
 		cachedArguments := append([]any{pgx.QueryExecModeCacheStatement}, arguments...)
-		snapshot, modified, err := scanIndexedPlaybackMedia(tx.QueryRow(ctx, statement, cachedArguments...))
+		snapshot, modified, err := scanIndexedPlaybackMediaWithCache(cache, tx.QueryRow(ctx, statement, cachedArguments...))
 		if err != nil {
 			return indexedMediaSource{}, err
 		}
@@ -362,7 +454,7 @@ func readIndexedPlaybackMediaBatch(ctx context.Context, tx pgx.Tx, access librar
 		}
 		return indexedMediaSource{}, fmt.Errorf("%w: lock playback media item: %w", ErrUnavailable, err)
 	}
-	snapshot, modified, err := scanIndexedPlaybackMedia(results.QueryRow())
+	snapshot, modified, err := scanIndexedPlaybackMediaWithCache(cache, results.QueryRow())
 	closeErr := results.Close()
 	if err != nil {
 		return indexedMediaSource{}, err

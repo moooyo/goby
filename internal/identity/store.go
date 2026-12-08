@@ -101,16 +101,27 @@ type Store struct {
 	pool                *pgxpool.Pool
 	playbackControlPool *pgxpool.Pool
 	applicationKeyVault *ApplicationKeyVault
+	embyCache           *embyResolveCache
+	authEpochs          *authEpochVerifier
 }
 
 func New(pool *pgxpool.Pool) *Store {
-	return &Store{pool: pool}
+	return &Store{
+		pool:       pool,
+		embyCache:  newEmbyResolveCache(),
+		authEpochs: &authEpochVerifier{},
+	}
 }
 
 // NewWithApplicationKeyVault enables recoverable application-key management and
 // encrypted client profile PINs. Password authentication does not use the vault.
 func NewWithApplicationKeyVault(pool *pgxpool.Pool, vault *ApplicationKeyVault) *Store {
-	return &Store{pool: pool, applicationKeyVault: vault}
+	return &Store{
+		pool:                pool,
+		applicationKeyVault: vault,
+		embyCache:           newEmbyResolveCache(),
+		authEpochs:          &authEpochVerifier{},
+	}
 }
 
 // IsApplicationKey distinguishes userless application credentials from logins.

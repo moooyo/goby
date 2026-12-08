@@ -246,6 +246,7 @@ type Store struct {
 	rootHints            mediaSourceRootHintCache
 	directSnapshots      directMediaSnapshotCache
 	directPlayHot        directPlayHotCache
+	hlsVerifyHot         hlsVerifyHotCache
 	timeUpdateHot        timeUpdateHotCache
 	timeUpdateCoalesced  timeUpdateBatcher
 	timeUpdateFlushed    timeUpdateBatcher

@@ -887,10 +887,7 @@ func (s *Store) tryRefreshPreparedPlaybackFastPath(ctx context.Context, owner Pl
 	if err != nil {
 		return PlaySession{}, false, nil
 	}
-	s.mu.Lock()
-	closed := s.closed || s.closing.Load()
-	s.mu.Unlock()
-	if closed {
+	if s.closing.Load() {
 		return PlaySession{}, false, ErrUnavailable
 	}
 	session, err := scanPlaySession(poolQueryRowCached(ctx, s.pool, refreshPreparedPlaybackFastPathSQL,
@@ -1081,10 +1078,7 @@ func (s *Store) tryCreatePreparedPlaybackFastPath(ctx context.Context, owner Pla
 	if err != nil {
 		return PlaySession{}, false, nil
 	}
-	s.mu.Lock()
-	closed := s.closed || s.closing.Load()
-	s.mu.Unlock()
-	if closed {
+	if s.closing.Load() {
 		return PlaySession{}, false, ErrUnavailable
 	}
 	newID, err := randomID()
@@ -1262,10 +1256,7 @@ func (s *Store) tryStartedFastPath(ctx context.Context, owner PlaybackOwner, rep
 	if s == nil || s.pool == nil || owner.ApplicationKey || !strings.HasPrefix(report.PlaySessionID, "play_") {
 		return PlaySession{}, UserData{}, false, nil
 	}
-	s.mu.Lock()
-	closed := s.closed || s.closing.Load()
-	s.mu.Unlock()
-	if closed {
+	if s.closing.Load() {
 		return PlaySession{}, UserData{}, false, ErrUnavailable
 	}
 	fingerprint, err := activity.PlaybackFingerprint(activity.ActionPlaybackStarted, report.PlaySessionID)
@@ -1419,10 +1410,7 @@ func (s *Store) tryStoppedFastPath(ctx context.Context, pool *pgxpool.Pool, owne
 	if s == nil || pool == nil || owner.ApplicationKey || !strings.HasPrefix(report.PlaySessionID, "play_") {
 		return PlaySession{}, UserData{}, false, nil
 	}
-	s.mu.Lock()
-	closed := s.closed || s.closing.Load()
-	s.mu.Unlock()
-	if closed {
+	if s.closing.Load() {
 		return PlaySession{}, UserData{}, false, ErrUnavailable
 	}
 	fingerprint, err := activity.PlaybackFingerprint(activity.ActionPlaybackStopped, report.PlaySessionID)
@@ -1679,10 +1667,7 @@ func (s *Store) tryGetPlaybackSessionSingleQuery(ctx context.Context, owner Play
 // (handled=false, err=nil) so the caller falls back transparently to the full
 // transactional reportPlaybackAttempt path.
 func (s *Store) tryCoalescedTimeUpdateFastPath(ctx context.Context, owner PlaybackOwner, report PlaybackReport, playerStatePatch []byte) (PlaySession, UserData, bool, error) {
-	s.mu.Lock()
-	closed := s.closed || s.closing.Load()
-	s.mu.Unlock()
-	if closed {
+	if s.closing.Load() {
 		return PlaySession{}, UserData{}, false, ErrUnavailable
 	}
 	var audioIdx, subIdx *int
@@ -1790,10 +1775,7 @@ func (s *Store) ReportTokenTimeUpdateFastPath(ctx context.Context, tokenDigest [
 	if err != nil {
 		return PlaySession{}, UserData{}, nil, false, nil
 	}
-	s.mu.Lock()
-	closed := s.closed || s.closing.Load()
-	s.mu.Unlock()
-	if closed {
+	if s.closing.Load() {
 		return PlaySession{}, UserData{}, nil, false, ErrUnavailable
 	}
 	sourceID := report.MediaSourceID

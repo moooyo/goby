@@ -87,39 +87,67 @@ func useIdentityCachedStatement(pool *pgxpool.Pool) bool {
 }
 
 const resolveEmbyWithPeerSQL = `WITH credential AS MATERIALIZED (
-		SELECT id, user_id, kind, client_name, device_id, device_name, client_version,
-			device_registry_id, expires_at, last_seen_at, local_auth
-		FROM sessions WHERE token_hash = $1 AND revoked_at IS NULL
-		AND kind IN ('emby', 'application_key')
-	)
-	SELECT u.id, u.name, u.is_administrator, u.is_disabled, u.has_password,
-		u.created_at, u.policy, u.configuration, u.local_password_hash IS NOT NULL,
-		u.profile_pin_ciphertext IS NOT NULL, s.id, s.client_name, s.device_id,
-		COALESCE(CASE WHEN s.device_registry_id IS NOT NULL THEN (SELECT d.custom_name FROM devices d WHERE d.id = s.device_registry_id AND d.deleted_at IS NULL) END, s.device_name), s.client_version, s.kind,
-		s.expires_at, s.last_seen_at, 0::bigint, ''::text, clock_timestamp()
-	FROM credential s JOIN users u ON u.id = s.user_id
-	WHERE s.kind = 'emby' AND s.expires_at > clock_timestamp() AND NOT u.is_disabled
-	AND (NOT s.local_auth OR $2)
-	UNION ALL
-	SELECT '', '', false, false, false, NULL::timestamptz, NULL::jsonb, NULL::jsonb,
-		false, false, s.id, c.client_name, c.device_id, c.device_name, c.client_version,
-		s.kind, NULL::timestamptz, c.last_seen_at, k.id, c.id, clock_timestamp()
-	FROM credential s JOIN application_keys k ON k.credential_id = s.id
-	JOIN application_key_clients c ON c.credential_id = s.id
-		AND c.client_name = s.client_name AND c.device_id = s.device_id
-	WHERE s.kind = 'application_key' AND s.user_id IS NULL AND s.expires_at IS NULL`
+			SELECT id, user_id, kind, client_name, device_id, device_name, client_version,
+				device_registry_id, expires_at, last_seen_at, local_auth
+			FROM sessions WHERE token_hash = $1 AND revoked_at IS NULL
+			AND kind IN ('emby', 'application_key')
+		)
+		SELECT u.id, u.name, u.is_administrator, u.is_disabled, u.has_password,
+			u.created_at, u.policy, u.configuration, u.local_password_hash IS NOT NULL,
+			u.profile_pin_ciphertext IS NOT NULL, s.id, s.client_name, s.device_id,
+			COALESCE(CASE WHEN s.device_registry_id IS NOT NULL THEN (SELECT d.custom_name FROM devices d WHERE d.id = s.device_registry_id AND d.deleted_at IS NULL) END, s.device_name), s.client_version, s.kind,
+			s.expires_at, s.last_seen_at, 0::bigint, ''::text, clock_timestamp(),
+			` + runtimeAuthEpochExprSQL + `,
+			(pg_snapshot_xmin(pg_current_snapshot()) = pg_snapshot_xmax(pg_current_snapshot()))
+		FROM credential s JOIN users u ON u.id = s.user_id
+		WHERE s.kind = 'emby' AND s.expires_at > clock_timestamp() AND NOT u.is_disabled
+		AND (NOT s.local_auth OR $2)
+		UNION ALL
+		SELECT '', '', false, false, false, NULL::timestamptz, NULL::jsonb, NULL::jsonb,
+			false, false, s.id, c.client_name, c.device_id, c.device_name, c.client_version,
+			s.kind, NULL::timestamptz, c.last_seen_at, k.id, c.id, clock_timestamp(),
+			0::bigint, false
+		FROM credential s JOIN application_keys k ON k.credential_id = s.id
+		JOIN application_key_clients c ON c.credential_id = s.id
+			AND c.client_name = s.client_name AND c.device_id = s.device_id
+		WHERE s.kind = 'application_key' AND s.user_id IS NULL AND s.expires_at IS NULL`
 
 func (s *Store) resolveEmbyWithPeer(ctx context.Context, token, peerIP string) (Principal, error) {
 	digest, ok := tokenDigest(token)
 	if !ok {
 		return Principal{}, ErrUnauthorized
 	}
+	localPeer := IsLocalPeer(peerIP)
+	hotKey := embyResolveKey{tokenDigest: digest, localPeer: localPeer}
+	if s.embyCache != nil && s.pool != nil {
+		if entry, hit := s.embyCache.get(hotKey); hit {
+			now := time.Now()
+			localOK := !entry.expiresAt.IsZero() && now.Add(time.Second).Before(entry.expiresAt)
+			if localOK && entry.hasAccessSchedules {
+				localOK = entry.policy.AllowsAccessAt(now) &&
+					entry.policy.AllowsAccessAt(now.Add(time.Second)) &&
+					entry.policy.AllowsAccessAt(now.Add(-time.Second))
+			}
+			if localOK {
+				curAuth, epochErr := s.readAuthEpochLinearizable(ctx)
+				if epochErr != nil {
+					return Principal{}, fmt.Errorf("resolve Emby credential: %w", epochErr)
+				}
+				if curAuth == entry.authEpoch {
+					return cloneEmbyPrincipal(entry.principal, peerIP, entry.lastSeenNano.Load()), nil
+				}
+			}
+			s.embyCache.delete(hotKey)
+		}
+	}
+	beforeObserved := s.embyCache.observedAuthEpoch()
 	var principal Principal
 	var createdAt, expiresAt *time.Time
 	var observedAt time.Time
+	var postAuth int64
+	var cleanSnapshot bool
 	// The hash is globally unique. Materialize its one credential once, then
 	// project only the matching kind without treating a failed login as a key.
-	localPeer := IsLocalPeer(peerIP)
 	var row pgx.Row
 	if useIdentityCachedStatement(s.pool) {
 		row = s.pool.QueryRow(ctx, resolveEmbyWithPeerSQL, pgx.QueryExecModeCacheStatement, digest[:], localPeer)
@@ -131,7 +159,8 @@ func (s *Store) resolveEmbyWithPeer(ctx context.Context, token, peerIP string) (
 		&principal.User.Configuration, &principal.User.HasLocalPassword, &principal.User.HasProfilePin,
 		&principal.SessionID, &principal.Client.Name, &principal.Client.DeviceID,
 		&principal.Client.Device, &principal.Client.Version, &principal.Kind, &expiresAt,
-		&principal.LastSeenAt, &principal.ApplicationKeyID, &principal.ClientSessionID, &observedAt)
+		&principal.LastSeenAt, &principal.ApplicationKeyID, &principal.ClientSessionID, &observedAt,
+		&postAuth, &cleanSnapshot)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Principal{}, ErrUnauthorized
 	}
@@ -144,14 +173,29 @@ func (s *Store) resolveEmbyWithPeer(ctx context.Context, token, peerIP string) (
 	if expiresAt != nil {
 		principal.ExpiresAt = *expiresAt
 	}
+	var parsedPolicy ManagedPolicy
 	if principal.Kind == "emby" {
 		policy, lockedOut, err := parseRuntimePolicyCached(principal.User.Policy)
 		if err != nil || lockedOut || !policy.AllowsDevice(principal.Client.DeviceID) ||
 			!policy.AllowsAccessAt(observedAt) || (!policy.EnableRemoteAccess && !localPeer) {
 			return Principal{}, ErrUnauthorized
 		}
+		parsedPolicy = policy
 	}
 	principal.PeerIP = peerIP
+	if s.embyCache != nil && principal.Kind == "emby" && !principal.ExpiresAt.IsZero() && postAuth > 0 {
+		if s.embyCache.observeOrPromote(beforeObserved, postAuth, cleanSnapshot) {
+			cached := &embyResolveEntry{
+				authEpoch:          postAuth,
+				principal:          cloneEmbyPrincipal(principal, "", 0),
+				policy:             cloneManagedPolicy(parsedPolicy),
+				hasAccessSchedules: len(parsedPolicy.AccessSchedules) != 0,
+				expiresAt:          principal.ExpiresAt,
+			}
+			cached.lastSeenNano.Store(principal.LastSeenAt.UTC().UnixNano())
+			s.embyCache.put(hotKey, cached)
+		}
+	}
 	return principal, nil
 }
 

@@ -198,6 +198,7 @@ func (s *Store) TouchClientSessionFromAddress(ctx context.Context, principal Pri
 	} else if handled, err := s.tryTouchEmbySessionFastPath(ctx, principal, peerIP); err != nil {
 		return err
 	} else if handled {
+		s.embyCache.markSessionTouched(principal.SessionID, time.Now())
 		return nil
 	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
@@ -228,6 +229,9 @@ func (s *Store) TouchClientSessionFromAddress(ctx context.Context, principal Pri
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit client session activity: %w", err)
+	}
+	if !principal.IsApplicationKey() && principal.Kind == "emby" {
+		s.embyCache.markSessionTouched(principal.SessionID, time.Now())
 	}
 	return nil
 }
