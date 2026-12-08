@@ -63,8 +63,18 @@ func validateHLSPlan(p Plan) error {
 	if GeneratedHLS(p) && p.SegmentMode != "" {
 		return invalid("generated HLS timeline")
 	}
-	if p.HLS.SegmentType == "fmp4" && p.AudioCodec == "mp3" {
+	if p.AudioCodec == "copy" {
+		if p.AudioCopyCodec != "" && !AudioCopyCodecSupported(p.AudioCopyCodec) {
+			return invalid("audio copy codec")
+		}
+	} else if p.AudioCopyCodec != "" {
+		return invalid("unused audio copy codec")
+	}
+	if p.HLS.SegmentType == "fmp4" && AudioOutputCodec(p) == "mp3" {
 		return invalid("fMP4 audio codec")
+	}
+	if (p.AudioCopyCodec == "opus" || p.AudioCopyCodec == "flac") && p.HLS.SegmentType != "fmp4" {
+		return invalid("audio copy codec requires fMP4 HLS")
 	}
 	if VideoOutputCodec(p) == "av1" && p.HLS.SegmentType != "fmp4" {
 		return invalid("AV1 requires fMP4 HLS")

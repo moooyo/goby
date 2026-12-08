@@ -35,6 +35,7 @@ type Plan struct {
 	VideoProfile     string       `json:"VideoProfile,omitempty"`
 	VideoBitDepth    int          `json:"VideoBitDepth,omitempty"`
 	AudioCodec       string       `json:"AudioCodec,omitempty"`
+	AudioCopyCodec   string       `json:"AudioCopyCodec,omitempty"`
 	VideoStreamIndex int          `json:"VideoStreamIndex"`
 	AudioStreamIndex int          `json:"AudioStreamIndex"`
 	StartTicks       int64        `json:"StartTicks"`
@@ -139,6 +140,27 @@ type RunResult struct {
 	// WindowInputEvidence exists only after all input observers drained and
 	// successful process retirement revalidated the unchanged source descriptor.
 	WindowInputEvidence *[MaxHLSRenditions]GeneratedInputEvidence
+}
+
+// AudioCopyCodecSupported reports whether codec is an accepted explicit
+// stream-copied audio codec identifier on Plan.AudioCopyCodec.
+func AudioCopyCodecSupported(codec string) bool {
+	switch codec {
+	case "aac", "mp3", "opus", "ac3", "eac3", "flac":
+		return true
+	default:
+		return false
+	}
+}
+
+// AudioOutputCodec returns the actual coded audio in the output. Historical
+// copy plans predate the explicit source codec and return an empty string
+// when AudioCopyCodec is omitted.
+func AudioOutputCodec(p Plan) string {
+	if p.AudioCodec != "copy" {
+		return p.AudioCodec
+	}
+	return p.AudioCopyCodec
 }
 
 // IsRemuxPlan reports whether a conversion plan copies every active media

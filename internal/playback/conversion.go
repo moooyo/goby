@@ -374,6 +374,12 @@ func conversionCandidate(source Source, request Request, limits ConversionLimits
 	}
 	caps := conversionCaps{width: limits.MaxWidth, height: limits.MaxHeight, channels: limits.MaxAudioChannels,
 		sampleRate: 48_000, frameRate: 60, videoBitrate: limits.MaxBitrate, audioBitrate: 512_000}
+	if audioCopy && plan.HLS.SegmentType == "fmp4" {
+		caps.audioBitrate = limits.MaxBitrate
+		if selection.audio != nil && strings.EqualFold(selection.audio.Codec, "flac") {
+			caps.sampleRate = 192_000
+		}
+	}
 	if profile.MaxWidth != nil {
 		caps.width = min(caps.width, *profile.MaxWidth)
 	}
@@ -470,13 +476,21 @@ func conversionCandidate(source Source, request Request, limits ConversionLimits
 			if plan.HLS.SegmentType == "packed" {
 				return fail("conversion_packed_audio_encode_required", "AudioCodec", "Packed audio requires an encoded packet clock.")
 			}
-			if plan.HLS.SegmentType == "fmp4" && !strings.EqualFold(audio.Codec, "aac") {
-				return fail("conversion_fmp4_audio_codec", "AudioCodec", "Fragmented MP4 HLS requires AAC audio.")
+			audioCodec := strings.ToLower(audio.Codec)
+			if plan.HLS.SegmentType == "fmp4" {
+				if !fmp4AudioCopyCodecSupported(audioCodec) {
+					return fail("conversion_fmp4_audio_codec", "AudioCodec", "Fragmented MP4 HLS audio copy requires AAC, Opus, AC-3, E-AC-3, or FLAC audio.")
+				}
+				if !matchesList(profile.AudioCodec, audio.Codec) {
+					return fail("conversion_audio_copy_codec_unsupported", "AudioCodec", "The selected audio cannot be copied into the declared fMP4 HLS output.")
+				}
+				plan.AudioCodec, plan.AudioCopyCodec = "copy", audioCodec
+			} else {
+				if (!strings.EqualFold(audio.Codec, "aac") && !strings.EqualFold(audio.Codec, "mp3")) || !matchesList(profile.AudioCodec, audio.Codec) {
+					return fail("conversion_audio_copy_codec_unsupported", "AudioCodec", "The selected audio cannot be copied into the declared AAC or MP3 HLS output.")
+				}
+				plan.AudioCodec = "copy"
 			}
-			if (!strings.EqualFold(audio.Codec, "aac") && !strings.EqualFold(audio.Codec, "mp3")) || !matchesList(profile.AudioCodec, audio.Codec) {
-				return fail("conversion_audio_copy_codec_unsupported", "AudioCodec", "The selected audio cannot be copied into the declared AAC or MP3 HLS output.")
-			}
-			plan.AudioCodec = "copy"
 			audioCost = audio.Bitrate
 			if audioCost <= 0 {
 				audioCost = source.Info.Bitrate
@@ -801,6 +815,15 @@ func appendConversionReasons(current []Reason, incoming ...Reason) []Reason {
 		}
 	}
 	return current
+}
+
+func fmp4AudioCopyCodecSupported(codec string) bool {
+	switch codec {
+	case "aac", "opus", "ac3", "eac3", "flac":
+		return true
+	default:
+		return false
+	}
 }
 
 func isTrue(value *bool) bool  { return value != nil && *value }

@@ -255,7 +255,7 @@ func hlsRequestConversion(values map[string]string, source playback.Source, limi
 	if err != nil {
 		return playback.ConversionDecision{}, err
 	}
-	audioCodec, err := hlsQueryCodecs(values, "audiocodec", "aac", "aac", "mp3")
+	audioCodec, err := hlsQueryCodecs(values, "audiocodec", "aac", "aac", "mp3", "opus", "ac3", "eac3", "flac")
 	if err != nil {
 		return playback.ConversionDecision{}, err
 	}
