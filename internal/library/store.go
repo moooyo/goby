@@ -527,6 +527,7 @@ func (s *Store) Close(ctx context.Context) error {
 			s.directPlayHot.clear()
 			s.hlsVerifyHot.clear()
 			s.timeUpdateHot.clear()
+			s.nowPlayingCache.clear()
 			if s.metadataStore != nil {
 				s.mu.Lock()
 				s.shutdownErr = errors.Join(s.shutdownErr, s.metadataStore.Close())

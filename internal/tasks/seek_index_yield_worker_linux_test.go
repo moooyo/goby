@@ -126,9 +126,13 @@ esac
 	original := read()
 	warm := scan()
 	pending := read()
-	if original.job != first.ID || pending.job != warm.ID || pending.job == original.job || pending.revision != original.revision ||
+	// An unchanged warm rescan skips rewriting video_seek_ingest when the row is
+	// already queued under a completed scan job, preserving both source age and
+	// the initial grace window.
+	if original.job != first.ID || warm.ID == first.ID || pending.job != original.job || pending.revision != original.revision ||
 		!pending.queued.Equal(original.queued) || !pending.completed.Equal(*first.FinishedAt) {
-		t.Fatal("a same-source warm scan refreshed the age or grace window")
+		t.Fatalf("a same-source warm scan refreshed the age or grace window: first=%s warm=%s original=%+v pending=%+v",
+			first.ID, warm.ID, original, pending)
 	}
 	file, source, err := owner.OpenMedia(ctx, actor.Principal.User.ID, pending.item, "")
 	if err != nil {

@@ -48,7 +48,7 @@ func TestCatalogQueryConvergencePostgreSQL17Observation(t *testing.T) {
 	ids := []string{"series-b", "season-b", "artist-b"}
 	root := `SELECT i.id,i.library_id FROM items i WHERE i.id=ANY($1::text[]) AND i.is_folder AND ` + access.ordinarySQL("i")
 	currentCounts := folderUserDataCountsSQL(root, 2, access)
-	oldCounts := strings.ReplaceAll(currentCounts, "count(leaf.id)", "count(DISTINCT leaf.id)")
+	oldCounts := strings.ReplaceAll(currentCounts, "count(leaf.item_id)", "count(DISTINCT leaf.item_id)")
 	if oldCounts == currentCounts {
 		t.Fatal("descendant observation lost its original DISTINCT aggregate")
 	}

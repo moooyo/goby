@@ -130,7 +130,11 @@ const warmPrefetchFlagsCTE = `WITH prefetch_flags AS MATERIALIZED (
 	SELECT
 		(SELECT sort_remove_words FROM managed_settings WHERE id = 1) AS sort_remove_words,
 		(SELECT cardinality(sort_remove_words) > 0 FROM managed_settings WHERE id = 1) AS has_sort_remove_words,
-		ARRAY(SELECT id FROM scan_jobs WHERE status = 'Completed') AS completed_scan_jobs,
+		ARRAY(SELECT j.id FROM scan_jobs j WHERE j.status = 'Completed' AND NOT EXISTS(
+			SELECT 1 FROM task_runs stopped JOIN task_run_children scope ON scope.run_id = stopped.id
+			WHERE stopped.task_key = '` + TaskVideoSeekIngestKey + `' AND scope.library_id = j.library_id
+			AND stopped.stop_reason = 'administrator' AND scope.state = 'cancelled'
+			AND stopped.created_at >= j.finished_at)) AS completed_scan_jobs,
 		EXISTS(SELECT 1 FROM local_nfo_recovery_sources LIMIT 1) AS has_nfo_recovery,
 		EXISTS(SELECT 1 FROM video_seek_ingest LIMIT 1) AS has_video_seek,
 		EXISTS(SELECT 1 FROM item_embedded_artwork LIMIT 1) AS has_embedded_art,

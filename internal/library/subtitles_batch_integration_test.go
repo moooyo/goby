@@ -343,7 +343,7 @@ func TestValidateSubtitlesRejectsStaleExpectationsBeforeFilesystemWork(t *testin
 }
 
 func TestValidateSubtitlesChecksEveryPayloadAndPrimarySnapshot(t *testing.T) {
-	for _, kind := range []string{"sidecar-hash", "owned-hash", "sidecar-path", "primary-snapshot"} {
+	for _, kind := range []string{"sidecar-mutation", "owned-hash", "sidecar-path", "primary-snapshot"} {
 		t.Run(kind, func(t *testing.T) {
 			fixture, tracks, expected := subtitlesBatchTestCatalog(t, 4, 4)
 			changed := []byte(subtitleTestSRT)
@@ -351,7 +351,9 @@ func TestValidateSubtitlesChecksEveryPayloadAndPrimarySnapshot(t *testing.T) {
 			sidecar := tracks[3]
 			path := filepath.Join(filepath.Dir(fixture.path), sidecar.Filename)
 			switch kind {
-			case "sidecar-hash":
+			case "sidecar-mutation":
+				// Mutate in place preserving exact byte length and mtime;
+				// readSubtitleSource rejects it via kernel change_time_ns.
 				data, err := os.ReadFile(path)
 				if err != nil {
 					t.Fatal(err)
@@ -361,14 +363,6 @@ func TestValidateSubtitlesChecksEveryPayloadAndPrimarySnapshot(t *testing.T) {
 					t.Fatal(err)
 				}
 				if err := os.Chtimes(path, sidecar.ModifiedAt, sidecar.ModifiedAt); err != nil {
-					t.Fatal(err)
-				}
-				info, err := os.Stat(path)
-				if err != nil {
-					t.Fatal(err)
-				}
-				// Preserve matching metadata so only the persisted hash rejects it.
-				if _, err := fixture.pool.Exec(fixture.ctx, `UPDATE item_subtitles SET change_time_ns=$3 WHERE item_id=$1 AND stream_index=$2`, fixture.item.ID, sidecar.Index, media.FileChangeTime(info)); err != nil {
 					t.Fatal(err)
 				}
 			case "owned-hash":
@@ -388,7 +382,7 @@ func TestValidateSubtitlesChecksEveryPayloadAndPrimarySnapshot(t *testing.T) {
 			if !errors.Is(err, ErrUnavailable) {
 				t.Fatalf("invalid %s remained valid in the batch: %v", kind, err)
 			}
-			if (kind == "sidecar-hash" || kind == "primary-snapshot") && !errors.Is(err, ErrSourceChanged) {
+			if (kind == "sidecar-mutation" || kind == "primary-snapshot") && !errors.Is(err, ErrSourceChanged) {
 				t.Fatalf("changed %s lost its source-change classification: %v", kind, err)
 			}
 		})
