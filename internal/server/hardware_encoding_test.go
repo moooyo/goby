@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -336,5 +337,24 @@ func TestHardwareEncodingRevisionComparisonDoesNotIgnorePolicyOutputChanges(t *t
 		if hardwareEncodingRevisionMatches(&changed, revision) {
 			t.Fatal("fallback matching ignored a material output or execution change")
 		}
+	}
+}
+
+func TestHardwareEncodingKcmpBlockedEmitsActionableDockerHint(t *testing.T) {
+	runtime := hardwareEncodingTestRuntime(t)
+	runtime.probe = func(context.Context, string, string, media.HardwareEncodingRequest) (media.HardwareEncodingResult, error) {
+		return media.HardwareEncodingResult{Code: "hardware_encoding_kcmp_blocked"}, nil
+	}
+	server := &Server{hardwareEncoding: runtime}
+	plan := hardwareEncodingTestPlan(t)
+	resolved, err := server.resolveHardwareEncoding(context.Background(), playback.ConversionLimits{AllowVideoTranscode: true}, playback.ConversionDecision{Plan: &plan, Method: "Transcode"}, true)
+	if err != nil || resolved.Plan == nil || resolved.Plan.Hardware.Encode != "software" {
+		t.Fatalf("expected clean software fallback, got %+v, err=%v", resolved, err)
+	}
+	if len(resolved.Reasons) != 1 || resolved.Reasons[0].Code != "hardware_encoding_kcmp_blocked" {
+		t.Fatalf("unexpected fallback reasons: %+v", resolved.Reasons)
+	}
+	if !strings.Contains(resolved.Reasons[0].Message, "seccomp.amd.json") || !strings.Contains(resolved.Reasons[0].Message, "CAP_SYS_PTRACE") {
+		t.Fatalf("fallback message missing Docker remediation hint: %q", resolved.Reasons[0].Message)
 	}
 }

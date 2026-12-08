@@ -379,8 +379,12 @@ func (s *Server) resolveHardwareEncoding(ctx context.Context, limits playback.Co
 	if decision.Plan == nil {
 		return decision, errHLSRequestUnsupported
 	}
+	fallbackMessage := "The exact hardware output tuple was not admitted; the authorized software encoder preserves the requested output format."
+	if code == "hardware_encoding_kcmp_blocked" {
+		fallbackMessage = "The AMD VA-API driver kcmp(2) check was blocked (libdrm-amdgpu os_same_file_description warning on stderr). Apply deploy/oci/seccomp.amd.json (recommended) or grant CAP_SYS_PTRACE in Docker so hardware encoding is admitted; falling back to the authorized software encoder."
+	}
 	decision.Reasons = append(append([]playback.Reason(nil), decision.Reasons...), playback.Reason{Code: code, Property: "HardwareEncoding",
-		Message: "The exact hardware output tuple was not admitted; the authorized software encoder preserves the requested output format."})
+		Message: fallbackMessage})
 	if s.log != nil {
 		s.log.InfoContext(ctx, "hardware encoder fallback", "code", code, "codec", request.Codec, "profile", request.Profile,
 			"bit_depth", request.BitDepth, "width", request.Width, "height", request.Height)

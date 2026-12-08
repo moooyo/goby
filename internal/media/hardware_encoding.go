@@ -1,6 +1,7 @@
 package media
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -33,6 +34,18 @@ type HardwareEncodingRequest struct {
 type HardwareEncodingResult struct {
 	Usable bool
 	Code   string
+}
+
+// hardwareEncodingProbeFailureCode classifies a failed VA-API encoding probe.
+// libdrm-amdgpu emits os_same_file_description on stderr when kcmp(2) is
+// blocked by a container's default seccomp policy (missing seccomp.amd.json or
+// CAP_SYS_PTRACE); surfacing a dedicated code lets operators fix Docker config
+// instead of seeing an opaque software fallback.
+func hardwareEncodingProbeFailureCode(stderr []byte) string {
+	if bytes.Contains(stderr, []byte("os_same_file_description")) {
+		return "hardware_encoding_kcmp_blocked"
+	}
+	return "hardware_encoding_probe_failed"
 }
 
 // ProbeVideoEncoders enumerates implementations without opening any GPU. This

@@ -78,3 +78,16 @@ func TestHardwareEncodingArgumentsRemainSyntheticAndBounded(t *testing.T) {
 		}
 	}
 }
+
+func TestHardwareEncodingProbeFailureCodeDetectsKcmpBlock(t *testing.T) {
+	stderr := []byte("amdgpu: os_same_file_description couldn't determine if two DRM fds reference the same file description.\nIf they do, bad things may happen!\n")
+	if got := hardwareEncodingProbeFailureCode(stderr); got != "hardware_encoding_kcmp_blocked" {
+		t.Fatalf("got %q, want hardware_encoding_kcmp_blocked", got)
+	}
+	if got := hardwareEncodingProbeFailureCode([]byte("generic vaapi error")); got != "hardware_encoding_probe_failed" {
+		t.Fatalf("got %q, want hardware_encoding_probe_failed", got)
+	}
+	if got := hardwareEncodingProbeFailureCode(nil); got != "hardware_encoding_probe_failed" {
+		t.Fatalf("got %q, want hardware_encoding_probe_failed", got)
+	}
+}

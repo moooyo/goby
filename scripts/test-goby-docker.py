@@ -334,6 +334,51 @@ class PlayerOperationsTests(unittest.TestCase):
         self.assertEqual(checked.call_args.args[-1], ["writable", "software"])
         chown.assert_not_called()
 
+    def test_amd_seccomp_profile_requires_kcmp_allowance(self):
+        repo_profile = Path(__file__).resolve().parents[1] / "deploy/oci/seccomp.amd.json"
+        self.assertEqual(HELPER.amd_seccomp_profile(str(repo_profile)), str(repo_profile))
+        self.assert_code("amd_seccomp_profile_invalid", HELPER.amd_seccomp_profile, "")
+        missing_kcmp = self.root / "seccomp-no-kcmp.json"
+        missing_kcmp.write_text(json.dumps({"syscalls": [{"names": ["read"], "action": "SCMP_ACT_ALLOW"}]}), encoding="utf-8")
+        with self.assertRaises(HELPER.OperationError) as error:
+            HELPER.amd_seccomp_profile(str(missing_kcmp))
+        self.assertEqual(error.exception.code, "amd_seccomp_profile_invalid")
+        self.assertIn("seccomp.amd.json", error.exception.message)
+        self.assertIn("CAP_SYS_PTRACE", error.exception.message)
+
+    def test_amd_check_detects_blocked_kcmp_and_reports_clean_check(self):
+        profile = self.root / "seccomp.amd.json"
+        profile.write_text(json.dumps({"syscalls": [{"names": ["kcmp"], "action": "SCMP_ACT_ALLOW"}]}), encoding="utf-8")
+        env_file = self.root / "deployment.env"
+        env_file.write_text(
+            f"GOBY_OCI_IMAGE='sha256:{'b' * 64}'\n"
+            f"GOBY_AMD_RENDER_NODE='/dev/dri/renderD128'\n"
+            f"GOBY_AMD_RENDER_GID='992'\n"
+            f"GOBY_AMD_SECCOMP_PROFILE='{profile}'\n",
+            encoding="utf-8",
+        )
+        env_file.chmod(0o600)
+        metadata = {"profile": "amd", "project_name": "goby-" + "a" * 16, "writable_media": False}
+        blocked = subprocess.CompletedProcess([], 1, b"AMD_DEVICE_ACCESSIBLE\nAMD_KCMP_BLOCKED\n", b"")
+        with mock.patch.object(HELPER, "inspect_image", return_value={}), \
+                mock.patch.object(HELPER, "amd_device", return_value=("/dev/dri/renderD128", "992")), \
+                mock.patch.object(HELPER, "compose", return_value=subprocess.CompletedProcess([], 0, b"", b"")), \
+                mock.patch.object(HELPER, "container_check", return_value=blocked):
+            with self.assertRaises(HELPER.OperationError) as error:
+                HELPER.check_installation(self.root, metadata)
+        self.assertEqual(error.exception.code, "amd_kcmp_blocked")
+        self.assertIn("seccomp.amd.json", error.exception.message)
+        self.assertIn("SYS_PTRACE", error.exception.message)
+
+        passed = subprocess.CompletedProcess([], 0, b"AMD_DEVICE_ACCESSIBLE\nAMD_KCMP_OK\nCHECK_PASSED\n", b"")
+        with mock.patch.object(HELPER, "inspect_image", return_value={}), \
+                mock.patch.object(HELPER, "amd_device", return_value=("/dev/dri/renderD128", "992")), \
+                mock.patch.object(HELPER, "compose", return_value=subprocess.CompletedProcess([], 0, b"", b"")), \
+                mock.patch.object(HELPER, "container_check", return_value=passed):
+            result = HELPER.check_installation(self.root, metadata)
+        self.assertTrue(result["amdDeviceAccessChecked"])
+        self.assertTrue(result["amdKcmpChecked"])
+
 
 if __name__ == "__main__":
     unittest.main()

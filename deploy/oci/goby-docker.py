@@ -544,6 +544,13 @@ fi
 if test "$3" = amd; then
   test -n "$GOBY_HW_DEVICE" && test -c "$GOBY_HW_DEVICE" && test -r "$GOBY_HW_DEVICE" && test -w "$GOBY_HW_DEVICE" || { echo AMD_DEVICE_NOT_ACCESSIBLE; exit 1; }
   echo AMD_DEVICE_ACCESSIBLE
+  if command -v vainfo >/dev/null 2>&1; then
+    va_stderr="$(vainfo --display drm --device "$GOBY_HW_DEVICE" 2>&1 >/dev/null || true)"
+    case "$va_stderr" in
+      *os_same_file_description*) echo AMD_KCMP_BLOCKED; exit 1 ;;
+    esac
+    echo AMD_KCMP_OK
+  fi
 fi
 echo CHECK_PASSED
 '''
@@ -573,6 +580,25 @@ def container_check(directory, metadata, service, script, extra):
     return result
 
 
+def amd_seccomp_profile(value):
+    need(bool(value), "amd_seccomp_profile_invalid",
+         "Set GOBY_AMD_SECCOMP_PROFILE to seccomp.amd.json (which permits kcmp KCMP_FILE without CAP_SYS_PTRACE); otherwise libdrm-amdgpu emits os_same_file_description warnings and Goby falls back to software encoding.")
+    profile = read_json(path_text(value))
+    syscalls = profile.get("syscalls") if isinstance(profile, dict) else None
+    allows_kcmp = False
+    if isinstance(syscalls, list):
+        for rule in syscalls:
+            if not isinstance(rule, dict) or rule.get("action") != "SCMP_ACT_ALLOW":
+                continue
+            names = rule.get("names")
+            if isinstance(names, list) and "kcmp" in names:
+                allows_kcmp = True
+                break
+    need(allows_kcmp, "amd_seccomp_profile_invalid",
+         "GOBY_AMD_SECCOMP_PROFILE must allow kcmp (use deploy/oci/seccomp.amd.json, or grant CAP_SYS_PTRACE in ad-hoc Docker runs); otherwise libdrm-amdgpu emits os_same_file_description warnings and VA-API hardware encoding falls back to software.")
+    return str(path_text(value))
+
+
 def check_installation(directory, metadata):
     environment = []
     for service in selected_services(metadata):
@@ -587,6 +613,7 @@ def check_installation(directory, metadata):
         render, group = amd_device(configured_value(directory, "GOBY_AMD_RENDER_NODE", environment))
         need(group == configured_value(directory, "GOBY_AMD_RENDER_GID", environment), "amd_render_group_changed",
              "The selected render device group changed. Update GOBY_AMD_RENDER_GID before checking or starting.")
+        amd_seccomp_profile(configured_value(directory, "GOBY_AMD_SECCOMP_PROFILE", environment))
     result = compose(directory, metadata, ["config", "--quiet"], check=False)
     need(result.returncode == 0, "compose_configuration_invalid",
          "Compose configuration is invalid. Check installation files and Compose support for env_file.format: raw.")
@@ -599,7 +626,8 @@ def check_installation(directory, metadata):
               "LOGS_NOT_WRITABLE": ("logs_not_writable", "UID 10001 cannot write the installation log directory."),
               "MEDIA_NOT_READABLE": ("media_not_readable", "UID 10001 cannot traverse or read the sampled media. Adjust host access without changing the container user."),
               "MEDIA_NOT_WRITABLE": ("media_not_writable", "UID 10001 cannot create a sidecar probe in the sampled source directory. Grant targeted host access; the helper never changes media ownership."),
-              "AMD_DEVICE_NOT_ACCESSIBLE": ("amd_device_not_accessible", "UID 10001 cannot read and write the selected AMD render device. Check its device mapping and supplemental group.")}
+              "AMD_DEVICE_NOT_ACCESSIBLE": ("amd_device_not_accessible", "UID 10001 cannot read and write the selected AMD render device. Check its device mapping and supplemental group."),
+              "AMD_KCMP_BLOCKED": ("amd_kcmp_blocked", "AMD VA-API driver kcmp(2) check was blocked (libdrm-amdgpu os_same_file_description warning). Apply deploy/oci/seccomp.amd.json (recommended, permits kcmp KCMP_FILE without extra capabilities) or add --cap-add SYS_PTRACE for ad-hoc Docker runs; otherwise Goby rejects VA-API hardware encoding and falls back to software.")}
     for label, (code, message) in labels.items():
         if label in lines:
             raise OperationError(code, message)
@@ -612,6 +640,7 @@ def check_installation(directory, metadata):
              "The player UID, bundled assets or temporary storage check failed.")
     return {"status": "checked", "databaseAuthenticationChecked": False,
             "services": selected_services(metadata), "amdDeviceAccessChecked": "AMD_DEVICE_ACCESSIBLE" in lines,
+            "amdKcmpChecked": "AMD_KCMP_OK" in lines,
             "mediaSampleRead": "MEDIA_SAMPLE_READABLE" in lines,
             "mediaWriteSampleChecked": "MEDIA_SAMPLE_PARENT_WRITABLE" in lines,
             "message": "Selected images, service identities and sampled mount checks passed. Generation remains opt-in. Database authentication and player proxy readiness are checked at startup."}

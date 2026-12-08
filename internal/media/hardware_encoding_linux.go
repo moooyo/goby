@@ -186,7 +186,7 @@ func ProbeHardwareEncoding(ctx context.Context, ffmpeg, ffprobe string, request 
 	}
 	encoded, err := runHardwareEncodingProcess(work, ffmpeg, nil, hardwareEncodingBytes, hardwareEncodingArgs(request)...)
 	if err != nil || len(encoded.stderr) != 0 || len(encoded.stdout) == 0 {
-		return reject("hardware_encoding_probe_failed")
+		return reject(hardwareEncodingProbeFailureCode(encoded.stderr))
 	}
 	file, err := os.CreateTemp("", "goby-hardware-encoding-*.mkv")
 	if err != nil {
