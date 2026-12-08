@@ -15,6 +15,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/moooyo/goby/internal/database"
+	"github.com/moooyo/goby/internal/library/catalogmodel"
 	"github.com/moooyo/goby/internal/primaryio"
 )
 
@@ -605,8 +606,7 @@ func (state *scanState) materializeTargetDirectory(dirRel string, cache map[stri
 }
 
 func escapeLikePattern(value string) string {
-	replacer := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
-	return replacer.Replace(value)
+	return catalogmodel.EscapeLikeLiteral(value)
 }
 
 type targetedMissingCandidate struct {

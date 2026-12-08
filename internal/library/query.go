@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/moooyo/goby/internal/database"
 	"github.com/moooyo/goby/internal/identity"
+	"github.com/moooyo/goby/internal/library/catalogmodel"
 	"github.com/moooyo/goby/internal/media"
 )
 
@@ -1563,7 +1564,7 @@ func entityNormalizedHashMatch(parameter int) string {
 }
 
 func escapeLikeLiteral(value string) string {
-	return strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(value)
+	return catalogmodel.EscapeLikeLiteral(value)
 }
 
 func (s *Store) scanItem(row rowScanner, additional ...any) (Item, error) {

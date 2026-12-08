@@ -32,6 +32,7 @@ type MetricsSnapshot struct {
 	ItemCapItems       CacheStats
 	HLSVerify          CacheStats
 	DirectPlay         CacheStats
+	MediaInfo          CacheStats
 	MediaInfoEntries   int
 	ImageSessions      int
 	ImageDescriptors   int
@@ -41,6 +42,7 @@ func (s *Store) Metrics() MetricsSnapshot {
 	if s == nil {
 		return MetricsSnapshot{}
 	}
+	mediaInfoStats := s.mediaInfoCache.Stats()
 	out := MetricsSnapshot{
 		RuntimeEpochs: RuntimeEpochMetrics{
 			Checks:    s.runtimeEpochs.Checks(),
@@ -55,6 +57,13 @@ func (s *Store) Metrics() MetricsSnapshot {
 		ItemCapItems:       s.itemCapCache.items.stats(),
 		HLSVerify:          s.hlsVerifyHot.cache.stats(),
 		DirectPlay:         s.directPlayHot.cache.stats(),
+		MediaInfo: CacheStats{
+			Entries:       mediaInfoStats.Entries,
+			Hits:          mediaInfoStats.Hits,
+			Misses:        mediaInfoStats.Misses,
+			Invalidations: mediaInfoStats.Invalidations,
+		},
+		MediaInfoEntries: mediaInfoStats.Entries,
 	}
 	if s.ownership != nil {
 		out.Ownership = OwnershipMetrics{
@@ -63,9 +72,6 @@ func (s *Store) Metrics() MetricsSnapshot {
 			Waiting:         s.ownership.waiting.Load(),
 		}
 	}
-	s.mediaInfoCache.mu.RLock()
-	out.MediaInfoEntries = len(s.mediaInfoCache.entries)
-	s.mediaInfoCache.mu.RUnlock()
 
 	s.imageTokenCache.mu.RLock()
 	out.ImageSessions = s.imageTokenCache.sessions.len()

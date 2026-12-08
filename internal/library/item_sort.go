@@ -3,47 +3,16 @@ package library
 import (
 	"fmt"
 	"strings"
+
+	"github.com/moooyo/goby/internal/library/catalogmodel"
 )
 
 func normalizeItemSort(query Query) (Query, error) {
-	if strings.TrimSpace(query.SortBy) == "" {
-		query.SortBy = "SortName"
-	}
-	fields := strings.Split(query.SortBy, ",")
-	if len(fields) > 8 {
+	sortBy, sortOrder, ok := catalogmodel.NormalizeSortSpec(query.SortBy, query.SortOrder)
+	if !ok {
 		return Query{}, ErrInvalidInput
 	}
-	seen := make(map[string]bool, len(fields))
-	for index, field := range fields {
-		canonical := map[string]string{
-			"sortname": "SortName", "name": "Name", "datecreated": "DateCreated", "indexnumber": "IndexNumber",
-			"productionyear": "ProductionYear", "premieredate": "PremiereDate", "dateplayed": "DatePlayed", "playcount": "PlayCount",
-			"communityrating": "CommunityRating", "runtime": "Runtime", "parentindexnumber": "ParentIndexNumber",
-			"album": "Album", "artist": "Artist", "albumartist": "AlbumArtist",
-		}[strings.ToLower(strings.TrimSpace(field))]
-		if canonical == "" || seen[canonical] {
-			return Query{}, ErrInvalidInput
-		}
-		seen[canonical], fields[index] = true, canonical
-	}
-	if strings.TrimSpace(query.SortOrder) == "" {
-		query.SortOrder = "ASC"
-	}
-	directions := strings.Split(query.SortOrder, ",")
-	if len(directions) != 1 && len(directions) != len(fields) {
-		return Query{}, ErrInvalidInput
-	}
-	for index, direction := range directions {
-		switch strings.ToLower(strings.TrimSpace(direction)) {
-		case "asc", "ascending":
-			directions[index] = "ASC"
-		case "desc", "descending":
-			directions[index] = "DESC"
-		default:
-			return Query{}, ErrInvalidInput
-		}
-	}
-	query.SortBy, query.SortOrder = strings.Join(fields, ","), strings.Join(directions, ",")
+	query.SortBy, query.SortOrder = sortBy, sortOrder
 	if itemSortUsesUserData(query.SortBy) && query.UserID == "" {
 		return Query{}, ErrInvalidInput
 	}
@@ -51,12 +20,7 @@ func normalizeItemSort(query Query) (Query, error) {
 }
 
 func itemSortUsesUserData(fields string) bool {
-	for _, field := range strings.Split(fields, ",") {
-		if field == "DatePlayed" || field == "PlayCount" {
-			return true
-		}
-	}
-	return false
+	return catalogmodel.SortUsesUserData(fields)
 }
 
 func itemOrderSQL(query Query, userParameter int) string {

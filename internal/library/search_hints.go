@@ -6,10 +6,9 @@ import (
 	"math"
 	"strconv"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/moooyo/goby/internal/library/catalogmodel"
 )
 
 // SearchHintsQuery describes Goby's bounded legacy search adapter. It does not
@@ -51,12 +50,12 @@ var searchHintTypes = map[string]string{
 }
 
 func normalizeSearchHintsQuery(subject Subject, query SearchHintsQuery) (SearchHintsQuery, error) {
-	if !validSubject(subject) || len(query.SearchTerm) > 1024 || !utf8.ValidString(query.SearchTerm) ||
-		strings.ContainsRune(query.SearchTerm, '\x00') || query.StartIndex < 0 || query.StartIndex > math.MaxInt32 ||
+	term, ok := catalogmodel.NormalizeSearchTerm(query.SearchTerm)
+	if !validSubject(subject) || !ok || query.StartIndex < 0 || query.StartIndex > math.MaxInt32 ||
 		query.Limit < 0 || query.Limit > 1000 {
 		return SearchHintsQuery{}, ErrInvalidInput
 	}
-	query.SearchTerm = strings.TrimSpace(query.SearchTerm)
+	query.SearchTerm = term
 	var err error
 	for _, field := range []struct {
 		values  *[]string
@@ -172,33 +171,7 @@ func (s *Store) SearchHints(ctx context.Context, subject Subject, query SearchHi
 // GIN index prefilter when every rune in term has a 1-to-1 lowercase mapping
 // (preserving exact ILIKE semantics for all ASCII, CJK, and standard Latin terms).
 func searchHintNGrams(term string) []string {
-	runes := []rune(term)
-	if len(runes) < 2 {
-		return nil
-	}
-	lowered := make([]rune, len(runes))
-	for i, r := range runes {
-		switch r {
-		case 'İ', 'ı', 'ß', 'ſ', 'K':
-			return nil
-		}
-		lr := unicode.ToLower(r)
-		if lr == unicode.ReplacementChar || len([]rune(strings.ToLower(string(r)))) != 1 {
-			return nil
-		}
-		lowered[i] = lr
-	}
-	seen := make(map[string]struct{}, min(len(lowered)-1, 32))
-	grams := make([]string, 0, min(len(lowered)-1, 32))
-	for i := 0; i < len(lowered)-1 && len(grams) < 32; i++ {
-		g := string(lowered[i : i+2])
-		if _, dup := seen[g]; dup {
-			continue
-		}
-		seen[g] = struct{}{}
-		grams = append(grams, g)
-	}
-	return grams
+	return catalogmodel.SearchGrams(term)
 }
 
 // Each branch filters its own names before proving source visibility. Entity

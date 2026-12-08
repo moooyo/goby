@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/moooyo/goby/internal/library/catalogmodel"
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/metadata"
 )
@@ -259,7 +260,7 @@ func folderNFOCandidate(relative, itemType string) ([]string, string) {
 
 func describeFromLocal(name string, local localMetadata) (string, string, string) {
 	if local.value == nil {
-		return name, strings.ToLower(name), ""
+		return name, catalogmodel.SortFold(name), ""
 	}
 	if local.value.Name != "" {
 		name = local.value.Name
@@ -268,7 +269,7 @@ func describeFromLocal(name string, local localMetadata) (string, string, string
 	if local.value.SortName != "" {
 		sortName = local.value.SortName
 	}
-	return name, strings.ToLower(sortName), local.value.Overview
+	return name, catalogmodel.SortFold(sortName), local.value.Overview
 }
 
 // Numbering describes the hierarchy already established from filenames and
