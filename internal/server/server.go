@@ -23,6 +23,7 @@ import (
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/notifications"
 	"github.com/moooyo/goby/internal/providerconfig"
+	"github.com/moooyo/goby/internal/providerext"
 	"github.com/moooyo/goby/internal/settings"
 	"github.com/moooyo/goby/internal/subtitlecache"
 	"github.com/moooyo/goby/internal/systemstatus"
@@ -95,6 +96,7 @@ type Server struct {
 	activityCancel                context.CancelFunc
 	activityDone                  chan struct{}
 	hostStatus                    systemStatusReader
+	providerExtensions            *providerext.Registry
 	observability                 *observabilityRuntime
 	shutdownOnce                  sync.Once
 	shutdownDone                  chan struct{}
@@ -135,7 +137,7 @@ func New(ctx context.Context, cfg config.Config, db *pgxpool.Pool, users *identi
 	if err != nil {
 		return nil, fmt.Errorf("initialize remote worker runtime: %w", err)
 	}
-	app := &Server{cfg: cfg, db: db, identity: users, log: logger, version: version, serverID: id, limiter: newLoginLimiter(), images: newImageCacheWithDisk(imageDisk), streamSlots: make(chan struct{}, defaultStreamSlotLimit), subtitleSlots: make(chan struct{}, defaultSubtitleSlotLimit), sockets: newSocketRuntime(), mediaTickets: mediaTickets, remoteWorkers: remoteWorkers, observability: newObservabilityRuntime(), shutdownDone: make(chan struct{})}
+	app := &Server{cfg: cfg, db: db, identity: users, log: logger, version: version, serverID: id, limiter: newLoginLimiter(), images: newImageCacheWithDisk(imageDisk), streamSlots: make(chan struct{}, defaultStreamSlotLimit), subtitleSlots: make(chan struct{}, defaultSubtitleSlotLimit), sockets: newSocketRuntime(), mediaTickets: mediaTickets, remoteWorkers: remoteWorkers, providerExtensions: providerext.NewRegistry(), observability: newObservabilityRuntime(), shutdownDone: make(chan struct{})}
 	app.updates, err = updates.New(updates.Options{CurrentVersion: version, FeedURL: cfg.Updates.FeedURL})
 	if err != nil {
 		return nil, fmt.Errorf("configure update source: %w", err)
@@ -568,6 +570,7 @@ func (s *Server) Handler() http.Handler {
 	s.registerLiveStreamRoutes(mux)
 	s.registerCollectionRoutes(mux)
 	s.registerProviderRoutes(mux)
+	s.registerProviderExtensionRoutes(mux, s.providerExtensions)
 	s.registerUserManagementRoutes(mux)
 	s.registerMediaDownloadRoutes(mux)
 	s.registerMediaManagementRoutes(mux)
