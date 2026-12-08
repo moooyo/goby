@@ -25,6 +25,7 @@ const MediaTicketQueryParam = "goby_ticket"
 
 const (
 	mediaTicketKeyBytes         = 32
+	mediaTicketSecretDomain     = "goby.media.ticket.v1:"
 	mediaTicketMinTTL           = time.Second
 	mediaTicketMaxTTL           = 30 * time.Minute
 	mediaTicketDefaultTTL       = 10 * time.Minute
@@ -88,11 +89,12 @@ func (c *mediaTicketVerifiedCache) delete(token string) {
 }
 
 var (
-	ErrMediaTicketInvalid      = errors.New("invalid media ticket")
-	ErrMediaTicketExpired      = errors.New("expired media ticket")
-	ErrMediaTicketPathDenied   = errors.New("media ticket path prefix mismatch")
-	ErrMediaTicketInvalidTTL   = errors.New("media ticket TTL must be between 1s and 30m")
-	ErrMediaTicketInvalidClaim = errors.New("invalid media ticket claims")
+	ErrMediaTicketInvalid        = errors.New("invalid media ticket")
+	ErrMediaTicketExpired        = errors.New("expired media ticket")
+	ErrMediaTicketPathDenied     = errors.New("media ticket path prefix mismatch")
+	ErrMediaTicketInvalidTTL     = errors.New("media ticket TTL must be between 1s and 30m")
+	ErrMediaTicketInvalidClaim   = errors.New("invalid media ticket claims")
+	ErrMediaTicketSecretTooShort = errors.New("media ticket secret must contain at least 32 bytes")
 )
 
 // MediaTicketClaims are the authenticated, path-scoped claims encoded inside a
@@ -106,9 +108,10 @@ type MediaTicketClaims struct {
 }
 
 // mediaTicketSigner signs and verifies stateless ephemeral media tickets using
-// an in-memory 32-byte CSPRNG process key. Keys are never persisted to the
-// database, so server restarts or generation switches automatically invalidate
-// all previously issued tickets.
+// either an in-memory 32-byte CSPRNG process key (single-node default) or a
+// domain-separated SHA-256 key derived from GOBY_MEDIA_TICKET_SECRET so
+// stateless data-plane replicas verify each other's tickets without shared
+// server-side ticket state.
 type mediaTicketSigner struct {
 	key            [mediaTicketKeyBytes]byte
 	now            func() time.Time
@@ -121,6 +124,26 @@ func newMediaTicketSigner() (*mediaTicketSigner, error) {
 	if _, err := io.ReadFull(rand.Reader, key[:]); err != nil {
 		return nil, err
 	}
+	return &mediaTicketSigner{key: key}, nil
+}
+
+// newMediaTicketSignerWithSecret builds a signer from an optional shared secret.
+// An empty secret generates a fresh ephemeral 32-byte CSPRNG key. A non-empty
+// secret shorter than 32 bytes is rejected. Secrets of at least 32 bytes derive
+// a deterministic 32-byte signing key via SHA-256 domain separation so multiple
+// stateless replicas verify tickets issued by any peer sharing the secret.
+func newMediaTicketSignerWithSecret(secret []byte) (*mediaTicketSigner, error) {
+	if len(secret) == 0 {
+		return newMediaTicketSigner()
+	}
+	if len(secret) < mediaTicketKeyBytes {
+		return nil, ErrMediaTicketSecretTooShort
+	}
+	h := sha256.New()
+	_, _ = h.Write([]byte(mediaTicketSecretDomain))
+	_, _ = h.Write(secret)
+	var key [mediaTicketKeyBytes]byte
+	copy(key[:], h.Sum(nil))
 	return &mediaTicketSigner{key: key}, nil
 }
 

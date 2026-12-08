@@ -21,8 +21,10 @@ type Config struct {
 	DatabaseURL           string
 	PublicURL             string
 	ServerName            string
+	NodeRole              NodeRole
 	SetupToken            string
 	WorkerSharedSecret    string `json:"-"`
+	MediaTicketSecret     string `json:"-"`
 	CookieSecure          bool
 	WebDirectory          string
 	FFmpegPath            string
@@ -61,8 +63,10 @@ func Load() (Config, error) {
 		DatabaseURL:         os.Getenv("GOBY_DATABASE_URL"),
 		PublicURL:           strings.TrimRight(env("GOBY_PUBLIC_URL", "http://localhost:8096"), "/"),
 		ServerName:          env("GOBY_SERVER_NAME", "Goby"),
+		NodeRole:            NodeRole(env("GOBY_NODE_ROLE", string(NodeRoleAll))),
 		SetupToken:          os.Getenv("GOBY_SETUP_TOKEN"),
 		WorkerSharedSecret:  os.Getenv("GOBY_WORKER_SHARED_SECRET"),
+		MediaTicketSecret:   os.Getenv("GOBY_MEDIA_TICKET_SECRET"),
 		WebDirectory:        env("GOBY_WEB_DIR", "web/admin/dist"),
 		FFmpegPath:          env("GOBY_FFMPEG", "ffmpeg"),
 		FFprobePath:         env("GOBY_FFPROBE", "ffprobe"),
@@ -197,6 +201,9 @@ func (c Config) Validate() error {
 	}
 	if c.WorkerSharedSecret != "" && len(c.WorkerSharedSecret) < 32 {
 		return fmt.Errorf("GOBY_WORKER_SHARED_SECRET must contain at least 32 bytes")
+	}
+	if err := c.validateNodeRole(); err != nil {
+		return err
 	}
 	if c.StartupTimeout < time.Second || c.StartupTimeout > 30*time.Minute {
 		return fmt.Errorf("GOBY_STARTUP_TIMEOUT must be a Go duration between 1s and 30m")

@@ -513,3 +513,77 @@ func TestMediaTicketVerifiedCacheExpiryAndFastPath(t *testing.T) {
 		}
 	}
 }
+
+func TestMediaTicketSharedSecretMultiReplicaVerification(t *testing.T) {
+	baseTime := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	sharedSecret := []byte(strings.Repeat("replica-secret-0123456789abcdef!", 2))
+
+	// Empty secret falls back to distinct ephemeral CSPRNG keys.
+	ephemeralA, err := newMediaTicketSignerWithSecret(nil)
+	if err != nil {
+		t.Fatalf("newMediaTicketSignerWithSecret(nil): %v", err)
+	}
+	ephemeralB, err := newMediaTicketSignerWithSecret([]byte{})
+	if err != nil {
+		t.Fatalf("newMediaTicketSignerWithSecret(empty): %v", err)
+	}
+	if bytes.Equal(ephemeralA.key[:], ephemeralB.key[:]) {
+		t.Fatal("empty secrets should generate distinct ephemeral CSPRNG keys")
+	}
+
+	// Secrets shorter than 32 bytes are rejected explicitly.
+	for _, short := range [][]byte{[]byte("x"), []byte(strings.Repeat("s", 31))} {
+		if _, err := newMediaTicketSignerWithSecret(short); !errors.Is(err, ErrMediaTicketSecretTooShort) {
+			t.Fatalf("newMediaTicketSignerWithSecret(len=%d) err = %v, want ErrMediaTicketSecretTooShort", len(short), err)
+		}
+	}
+
+	// Two independent replicas sharing GOBY_MEDIA_TICKET_SECRET verify each other's tickets.
+	controlSigner, err := newMediaTicketSignerWithSecret(sharedSecret)
+	if err != nil {
+		t.Fatalf("control signer: %v", err)
+	}
+	controlSigner.now = func() time.Time { return baseTime }
+
+	dataPlaneSigner, err := newMediaTicketSignerWithSecret(sharedSecret)
+	if err != nil {
+		t.Fatalf("dataplane signer: %v", err)
+	}
+	dataPlaneSigner.now = func() time.Time { return baseTime }
+
+	if !bytes.Equal(controlSigner.key[:], dataPlaneSigner.key[:]) {
+		t.Fatal("replicas with identical shared secret derived different keys")
+	}
+	// Derived key must use SHA-256 domain separation rather than raw secret bytes.
+	if bytes.Equal(controlSigner.key[:], sharedSecret[:mediaTicketKeyBytes]) {
+		t.Fatal("derived signing key must not equal raw secret prefix")
+	}
+
+	claims := MediaTicketClaims{
+		SessionID:  "sess-multi",
+		UserID:     "user-multi",
+		ItemID:     "item-multi",
+		PathPrefix: "/emby/Videos/item-multi/",
+	}
+	tokenFromControl, err := controlSigner.Issue(claims, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("control Issue: %v", err)
+	}
+	got, err := dataPlaneSigner.VerifyPath(tokenFromControl, "/emby/Videos/item-multi/hls2/s1/seg0.m4s", baseTime.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("dataplane VerifyPath(tokenFromControl): %v", err)
+	}
+	if got.SessionID != claims.SessionID || got.UserID != claims.UserID || got.ItemID != claims.ItemID {
+		t.Fatalf("verified claims mismatch: got %+v, want %+v", got, claims)
+	}
+
+	// A replica configured with a different secret must reject the ticket.
+	otherSecret := []byte(strings.Repeat("different-secret-0123456789abcd!", 2))
+	mismatchedSigner, err := newMediaTicketSignerWithSecret(otherSecret)
+	if err != nil {
+		t.Fatalf("mismatched signer: %v", err)
+	}
+	if _, err := mismatchedSigner.VerifyPath(tokenFromControl, "/emby/Videos/item-multi/hls2/s1/seg0.m4s", baseTime); !errors.Is(err, ErrMediaTicketInvalid) {
+		t.Fatalf("mismatched secret VerifyPath err = %v, want ErrMediaTicketInvalid", err)
+	}
+}

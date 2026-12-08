@@ -131,7 +131,7 @@ func New(ctx context.Context, cfg config.Config, db *pgxpool.Pool, users *identi
 	if cfg.Transcoding.CacheDirectory != "" {
 		imageDisk = newImageDiskCache(filepath.Join(filepath.Dir(cfg.Transcoding.CacheDirectory), "images"))
 	}
-	mediaTickets, err := newMediaTicketSigner()
+	mediaTickets, err := newMediaTicketSignerWithSecret([]byte(cfg.MediaTicketSecret))
 	if err != nil {
 		return nil, fmt.Errorf("initialize media ticket signer: %w", err)
 	}
