@@ -239,6 +239,30 @@ func TestPackageIsolationBoundaries(t *testing.T) {
 			modulePath + "/internal/identity",
 			modulePath + "/internal/server",
 		},
+		// Lock-free CQRS in-memory catalog read model: pure stdlib + catalogmodel only.
+		"internal/catalogindex": {
+			"os",
+			"net/http",
+			"database/sql",
+			"github.com/jackc/pgx",
+			modulePath + "/internal/database",
+			modulePath + "/internal/identity",
+			modulePath + "/internal/server",
+		},
+		// Schema-independent logical export/import bundle engine: no OS, DB, HTTP, or PG recovery coupling.
+		"internal/logicalbackup": {
+			"os",
+			"io/fs",
+			"net/http",
+			"database/sql",
+			"github.com/jackc/pgx",
+			modulePath + "/internal/database",
+			modulePath + "/internal/backuppg",
+			modulePath + "/internal/recovery",
+			modulePath + "/internal/library",
+			modulePath + "/internal/identity",
+			modulePath + "/internal/server",
+		},
 		// Sandboxed declarative metadata provider extensions: stdlib + literaldial only, no OS, DB, or domain coupling.
 		"internal/providerext": {
 			"os",
