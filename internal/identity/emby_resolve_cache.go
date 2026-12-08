@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/moooyo/goby/internal/cachebus"
 )
 
 const (
@@ -258,27 +259,13 @@ type authEpochResult struct {
 	err       error
 }
 
-type authEpochBatch struct {
-	done chan struct{}
-	res  authEpochResult
-}
-
 // authEpochVerifier coalesces concurrent auth-epoch checks while preserving
-// strict linearizability: any caller that arrives while a check is already in
-// flight waits for the NEXT check, which starts strictly after the caller
-// arrived and therefore observes every DB commit preceding that arrival.
+// strict linearizability via cachebus.EpochCoalescer.
 type authEpochVerifier struct {
-	mu        sync.Mutex
-	inFlight  bool
-	next      *authEpochBatch
-	checks    atomic.Uint64
-	coalesced atomic.Uint64
+	cachebus.EpochCoalescer[authEpochResult]
 }
 
 func (s *Store) queryAuthEpoch(ctx context.Context) authEpochResult {
-	if s.authEpochs != nil {
-		s.authEpochs.checks.Add(1)
-	}
 	var res authEpochResult
 	var row pgx.Row
 	if useIdentityCachedStatement(s.pool) {
@@ -291,41 +278,15 @@ func (s *Store) queryAuthEpoch(ctx context.Context) authEpochResult {
 }
 
 func (s *Store) readAuthEpochLinearizable(ctx context.Context) (int64, error) {
-	v := s.authEpochs
-	if v == nil {
+	if s.authEpochs == nil {
 		res := s.queryAuthEpoch(ctx)
 		return res.authEpoch, res.err
 	}
-	v.mu.Lock()
-	if !v.inFlight {
-		v.inFlight = true
-		v.mu.Unlock()
-		res := s.queryAuthEpoch(ctx)
-		v.mu.Lock()
-		pending := v.next
-		v.next = nil
-		if pending == nil {
-			v.inFlight = false
-			v.mu.Unlock()
-		} else {
-			v.mu.Unlock()
-			go s.drainAuthEpochBatches(pending)
-		}
-		return res.authEpoch, res.err
+	res, err := s.authEpochs.Do(ctx, context.Background(), 5*time.Second, s.queryAuthEpoch)
+	if err != nil {
+		return 0, err
 	}
-	batch := v.next
-	if batch == nil {
-		batch = &authEpochBatch{done: make(chan struct{})}
-		v.next = batch
-	}
-	v.mu.Unlock()
-	v.coalesced.Add(1)
-	select {
-	case <-batch.done:
-		return batch.res.authEpoch, batch.res.err
-	case <-ctx.Done():
-		return 0, ctx.Err()
-	}
+	return res.authEpoch, res.err
 }
 
 // ResolveCacheMetrics is a point-in-time snapshot of the Emby credential cache
@@ -356,27 +317,8 @@ func (s *Store) ResolveCacheMetrics() ResolveCacheMetrics {
 		out.ObservedAuthEpoch = s.embyCache.observedAuth.Load()
 	}
 	if s.authEpochs != nil {
-		out.EpochChecks = s.authEpochs.checks.Load()
-		out.EpochCoalesced = s.authEpochs.coalesced.Load()
+		out.EpochChecks = s.authEpochs.Checks()
+		out.EpochCoalesced = s.authEpochs.Coalesced()
 	}
 	return out
-}
-
-func (s *Store) drainAuthEpochBatches(current *authEpochBatch) {
-	v := s.authEpochs
-	for current != nil {
-		queryCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		res := s.queryAuthEpoch(queryCtx)
-		cancel()
-		current.res = res
-		close(current.done)
-
-		v.mu.Lock()
-		current = v.next
-		v.next = nil
-		if current == nil {
-			v.inFlight = false
-		}
-		v.mu.Unlock()
-	}
 }

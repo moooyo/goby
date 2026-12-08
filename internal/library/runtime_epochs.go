@@ -2,11 +2,10 @@ package library
 
 import (
 	"context"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/moooyo/goby/internal/cachebus"
 )
 
 const (
@@ -29,25 +28,13 @@ type runtimeEpochResult struct {
 	err          error
 }
 
-type runtimeEpochBatch struct {
-	done chan struct{}
-	res  runtimeEpochResult
-}
-
 // runtimeEpochVerifier coalesces concurrent epoch checks while preserving
-// strict linearizability: any caller that arrives while a check is already in
-// flight waits for the NEXT check, which starts strictly after the caller
-// arrived and therefore observes every DB commit preceding that arrival.
+// strict linearizability via cachebus.EpochCoalescer.
 type runtimeEpochVerifier struct {
-	mu        sync.Mutex
-	inFlight  bool
-	next      *runtimeEpochBatch
-	checks    atomic.Uint64
-	coalesced atomic.Uint64
+	cachebus.EpochCoalescer[runtimeEpochResult]
 }
 
 func (s *Store) queryRuntimeEpochs(ctx context.Context) runtimeEpochResult {
-	s.runtimeEpochs.checks.Add(1)
 	var res runtimeEpochResult
 	var row pgx.Row
 	if usePoolCachedStatement(s.pool) {
@@ -60,60 +47,11 @@ func (s *Store) queryRuntimeEpochs(ctx context.Context) runtimeEpochResult {
 }
 
 func (s *Store) readRuntimeEpochsLinearizable(ctx context.Context) (int64, int64, error) {
-	v := &s.runtimeEpochs
-	v.mu.Lock()
-	if !v.inFlight {
-		v.inFlight = true
-		v.mu.Unlock()
-		res := s.queryRuntimeEpochs(ctx)
-		v.mu.Lock()
-		pending := v.next
-		v.next = nil
-		if pending == nil {
-			v.inFlight = false
-			v.mu.Unlock()
-		} else {
-			v.mu.Unlock()
-			go s.drainRuntimeEpochBatches(pending)
-		}
-		return res.authEpoch, res.catalogEpoch, res.err
+	res, err := s.runtimeEpochs.Do(ctx, s.ctx, 5*time.Second, s.queryRuntimeEpochs)
+	if err != nil {
+		return 0, 0, err
 	}
-	batch := v.next
-	if batch == nil {
-		batch = &runtimeEpochBatch{done: make(chan struct{})}
-		v.next = batch
-	}
-	v.mu.Unlock()
-	v.coalesced.Add(1)
-	select {
-	case <-batch.done:
-		return batch.res.authEpoch, batch.res.catalogEpoch, batch.res.err
-	case <-ctx.Done():
-		return 0, 0, ctx.Err()
-	}
-}
-
-func (s *Store) drainRuntimeEpochBatches(current *runtimeEpochBatch) {
-	v := &s.runtimeEpochs
-	for current != nil {
-		baseCtx := s.ctx
-		if baseCtx == nil {
-			baseCtx = context.Background()
-		}
-		queryCtx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
-		res := s.queryRuntimeEpochs(queryCtx)
-		cancel()
-		current.res = res
-		close(current.done)
-
-		v.mu.Lock()
-		current = v.next
-		v.next = nil
-		if current == nil {
-			v.inFlight = false
-		}
-		v.mu.Unlock()
-	}
+	return res.authEpoch, res.catalogEpoch, res.err
 }
 
 func readCatalogEpochInTx(ctx context.Context, tx pgx.Tx, cacheStmt bool) (int64, error) {

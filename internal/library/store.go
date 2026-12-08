@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/moooyo/goby/internal/activity"
+	"github.com/moooyo/goby/internal/cachebus"
 	"github.com/moooyo/goby/internal/database"
 	"github.com/moooyo/goby/internal/identity"
 	"github.com/moooyo/goby/internal/systemevents"
@@ -28,7 +29,7 @@ func New(pool *pgxpool.Pool, prober Prober, allowedRoots []string, options ...Op
 	if pool == nil || prober == nil {
 		return nil, fmt.Errorf("%w: database and media prober are required", ErrInvalidInput)
 	}
-	s := &Store{pool: pool, prober: prober, active: make(map[string]*scanTask), queue: make(chan *scanTask, 128),
+	s := &Store{pool: pool, prober: prober, versions: cachebus.NewVersionBus(), active: make(map[string]*scanTask), queue: make(chan *scanTask, 128),
 		scanUpdates: make(chan struct{}, 1), done: make(chan struct{})}
 	var settings storeOptions
 	for _, option := range options {
@@ -531,6 +532,9 @@ func (s *Store) Close(ctx context.Context) error {
 			s.folderLeafCache.clear()
 			s.timeUpdateHot.clear()
 			s.nowPlayingCache.clear()
+			if s.versions != nil {
+				s.versions.ResetAll()
+			}
 			if s.metadataStore != nil {
 				s.mu.Lock()
 				s.shutdownErr = errors.Join(s.shutdownErr, s.metadataStore.Close())

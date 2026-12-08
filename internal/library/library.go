@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/moooyo/goby/internal/artwork"
+	"github.com/moooyo/goby/internal/cachebus"
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/metadata"
 )
@@ -254,6 +255,7 @@ type Store struct {
 	timeUpdateCoalesced  timeUpdateBatcher
 	timeUpdateFlushed    timeUpdateBatcher
 	runtimeEpochs        runtimeEpochVerifier
+	versions             *cachebus.VersionBus
 	musicCatalog         musicCatalogCache
 	mediaInfoCache       mediaInfoDecodeCache
 	collagePixels        collagePixelCache
@@ -263,6 +265,14 @@ type Store struct {
 	automaticDiscovery   automaticDiscoveryHints
 
 	libraryStorageDirectoryHook libraryStorageDirectoryObservationHook
+}
+
+// VersionBus returns the store's fine-grained striped in-process version bus.
+func (s *Store) VersionBus() *cachebus.VersionBus {
+	if s == nil {
+		return nil
+	}
+	return s.versions
 }
 
 type rowScanner interface{ Scan(...any) error }

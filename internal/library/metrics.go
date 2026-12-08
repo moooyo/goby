@@ -1,12 +1,9 @@
 package library
 
+import "github.com/moooyo/goby/internal/cachebus"
+
 // CacheStats captures point-in-time occupancy and counters for an in-process cache.
-type CacheStats struct {
-	Entries       int
-	Hits          uint64
-	Misses        uint64
-	Invalidations uint64
-}
+type CacheStats = cachebus.CacheStats
 
 // OwnershipMetrics captures single-writer catalog ownership lock contention.
 type OwnershipMetrics struct {
@@ -45,8 +42,8 @@ func (s *Store) Metrics() MetricsSnapshot {
 	}
 	out := MetricsSnapshot{
 		RuntimeEpochs: RuntimeEpochMetrics{
-			Checks:    s.runtimeEpochs.checks.Load(),
-			Coalesced: s.runtimeEpochs.coalesced.Load(),
+			Checks:    s.runtimeEpochs.Checks(),
+			Coalesced: s.runtimeEpochs.Coalesced(),
 		},
 		NowPlayingSubjects: s.nowPlayingCache.subjects.stats(),
 		NowPlayingItems:    s.nowPlayingCache.items.stats(),

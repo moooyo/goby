@@ -178,6 +178,17 @@ func TestPackageIsolationBoundaries(t *testing.T) {
 			modulePath + "/internal/database",
 			modulePath + "/internal/server",
 		},
+		// Pure in-process cache and version bus primitives: no OS, HTTP, DB, or domain coupling.
+		"internal/cachebus": {
+			"os",
+			"net/http",
+			"database/sql",
+			"github.com/jackc/pgx",
+			modulePath + "/internal/database",
+			modulePath + "/internal/library",
+			modulePath + "/internal/identity",
+			modulePath + "/internal/server",
+		},
 		// Test-only generated AV diagnostics: no HTTP, DB, or server coupling.
 		"internal/transcode/avdiag": {
 			"net/http",
