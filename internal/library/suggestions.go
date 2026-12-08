@@ -55,7 +55,7 @@ func (s *Store) QuerySuggestions(ctx context.Context, query Query) (ItemResult, 
 	}
 	defer rows.Close()
 	for rows.Next() {
-		item, err := scanItem(rows)
+		item, err := s.scanItem(rows)
 		if err != nil {
 			return ItemResult{}, fmt.Errorf("scan suggestion: %w", err)
 		}

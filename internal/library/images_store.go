@@ -332,17 +332,39 @@ func (s *Store) imagesForItemsFor(ctx context.Context, subject Subject, ids []st
 			return result, err
 		}
 	}
+	cacheFolders := !trySingleQuery && len(ids) > 0 && subject.ApplicationCredentialID == "" && validSubject(subject)
+	var preAuth, preCat int64
+	var preStable bool
+	if cacheFolders {
+		if cached, wantAuth, wantCat, ok := s.nowPlayingCache.lookupImagesCandidate(subject.UserID, ids); ok {
+			if curAuth, curCat, epochOK := s.readCurrentAuthAndCatalogEpochs(ctx); epochOK && curAuth == wantAuth && curCat == wantCat {
+				return cached, nil
+			}
+		}
+		preAuth, preCat, preStable = s.readAuthAndCatalogFence(ctx)
+	}
 	tx, access, err := s.beginSubjectRead(ctx, subject)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
-	result, err := loadAuthorizedItemImages(ctx, tx, access, ids, true, &s.genreCollageCache)
+	result, auth, err := loadAuthorizedItemImagesWithAuth(ctx, tx, access, ids, true, &s.genreCollageCache)
 	if err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("%w: complete item image batch: %w", ErrUnavailable, err)
+	}
+	if cacheFolders && preStable && isUnrestrictedAccess(access) &&
+		len(auth.collageFolderIDs) == len(ids) && len(auth.itemLibraries) == len(ids) {
+		if postAuth, postCat, postStable := s.readAuthAndCatalogFence(ctx); postStable && postAuth == preAuth && postCat == preCat {
+			s.nowPlayingCache.storeSubject(preAuth, subject.UserID, nowPlayingSubjectEntry{
+				allFolders: access.all,
+				canPlay:    access.canPlay,
+				folders:    access.folders,
+			})
+			s.nowPlayingCache.storeImages(preCat, auth.itemLibraries, result)
+		}
 	}
 	return result, nil
 }
@@ -353,6 +375,7 @@ type authorizedImageItems struct {
 	audioIDs         []string
 	collageFolderIDs []string
 	entityIDs        []int64
+	itemLibraries    map[string]string
 }
 
 func authorizeImageItems(ctx context.Context, tx pgx.Tx, access libraryAccess, ids []string, includeEntities bool) (authorizedImageItems, error) {
@@ -377,19 +400,21 @@ func authorizeImageItems(ctx context.Context, tx pgx.Tx, access libraryAccess, i
 	parameters := &policySQLParameters{arguments: []any{ids}}
 	direct := access.directSQLForResources("i", hasActiveExtra, hasActiveTheme, parameters)
 	cacheStmt := access.hasShareablePolicySQL()
-	rows, err := txQueryCached(ctx, tx, cacheStmt, `SELECT i.id, i.type, i.is_folder, i.library_id = `+policySQLString(collectionLibraryID)+`
+	rows, err := txQueryCached(ctx, tx, cacheStmt, `SELECT i.id, i.library_id, i.type, i.is_folder, i.library_id = `+policySQLString(collectionLibraryID)+`
 		FROM items i WHERE i.id = ANY($1::text[]) AND `+direct+` ORDER BY i.id`, parameters.arguments...)
 	if err != nil {
 		return authorizedImageItems{}, fmt.Errorf("%w: authorize item image batch: %w", ErrUnavailable, err)
 	}
 	defer rows.Close()
+	auth.itemLibraries = make(map[string]string, len(ids))
 	for rows.Next() {
-		var id, itemType string
+		var id, libraryID, itemType string
 		var isFolder, isCollection bool
-		if err := rows.Scan(&id, &itemType, &isFolder, &isCollection); err != nil {
+		if err := rows.Scan(&id, &libraryID, &itemType, &isFolder, &isCollection); err != nil {
 			return authorizedImageItems{}, fmt.Errorf("%w: scan authorized image item: %w", ErrUnavailable, err)
 		}
 		auth.allIDs = append(auth.allIDs, id)
+		auth.itemLibraries[id] = libraryID
 		if !isCollection {
 			auth.nonCollectionIDs = append(auth.nonCollectionIDs, id)
 			if !isFolder && itemType == "Audio" {
@@ -409,53 +434,58 @@ func authorizeImageItems(ctx context.Context, tx pgx.Tx, access libraryAccess, i
 // loadAuthorizedItemImages authorizes ids once inside the caller's repeatable-read
 // transaction and reuses that exact authorized set across all image layers.
 func loadAuthorizedItemImages(ctx context.Context, tx pgx.Tx, access libraryAccess, ids []string, includeEntities bool, caches ...*genreCollageManifestCache) (map[string][]Image, error) {
+	result, _, err := loadAuthorizedItemImagesWithAuth(ctx, tx, access, ids, includeEntities, caches...)
+	return result, err
+}
+
+func loadAuthorizedItemImagesWithAuth(ctx context.Context, tx pgx.Tx, access libraryAccess, ids []string, includeEntities bool, caches ...*genreCollageManifestCache) (map[string][]Image, authorizedImageItems, error) {
 	result := make(map[string][]Image)
 	if len(ids) == 0 {
-		return result, nil
+		return result, authorizedImageItems{}, nil
 	}
 	auth, err := authorizeImageItems(ctx, tx, access, ids, includeEntities)
 	if err != nil {
-		return nil, err
+		return nil, authorizedImageItems{}, err
 	}
 	if len(auth.nonCollectionIDs) != 0 {
 		rows, err := txQueryCached(ctx, tx, true, "SELECT i.id, "+storedImageColumns+storedImageSource+`
 			WHERE i.id = ANY($1::text[])`+strings.Replace(storedImageOrder, " ORDER BY ", " ORDER BY i.id, ", 1),
 			auth.nonCollectionIDs)
 		if err != nil {
-			return nil, fmt.Errorf("%w: query item image batch: %w", ErrUnavailable, err)
+			return nil, authorizedImageItems{}, fmt.Errorf("%w: query item image batch: %w", ErrUnavailable, err)
 		}
 		defer rows.Close()
 		for rows.Next() {
 			var id string
 			stored, err := scanStoredImage(rows, &id)
 			if err != nil {
-				return nil, err
+				return nil, authorizedImageItems{}, err
 			}
 			result[id] = append(result[id], stored.Image)
 		}
 		if err := rows.Err(); err != nil {
-			return nil, fmt.Errorf("%w: read item image batch: %w", ErrUnavailable, err)
+			return nil, authorizedImageItems{}, fmt.Errorf("%w: read item image batch: %w", ErrUnavailable, err)
 		}
 		rows.Close()
 	}
 	if err := mergeAuthorizedEmbeddedImageListing(ctx, tx, auth.audioIDs, result); err != nil {
-		return nil, err
+		return nil, authorizedImageItems{}, err
 	}
 	if err := mergeAuthorizedProviderImageListing(ctx, tx, auth.nonCollectionIDs, result); err != nil {
-		return nil, err
+		return nil, authorizedImageItems{}, err
 	}
 	if err := mergeAuthorizedManagedImageListing(ctx, tx, auth.allIDs, result); err != nil {
-		return nil, err
+		return nil, authorizedImageItems{}, err
 	}
 	if includeEntities && len(auth.entityIDs) != 0 {
 		if err := mergeEntityImageListing(ctx, tx, access, ids, result); err != nil {
-			return nil, err
+			return nil, authorizedImageItems{}, err
 		}
 	}
 	if err := mergeAuthorizedCollageImageListing(ctx, tx, access, auth.collageFolderIDs, auth.entityIDs, result, caches...); err != nil {
-		return nil, err
+		return nil, authorizedImageItems{}, err
 	}
-	return result, nil
+	return result, auth, nil
 }
 
 // OpenImageFor authorizes the item and its image in one policy snapshot before

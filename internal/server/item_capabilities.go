@@ -11,6 +11,10 @@ import (
 // the real actor rather than a UserId selected for another account's state.
 // No filesystem observation or operation admission occurs while listing items.
 func (s *Server) applyItemCapabilities(w http.ResponseWriter, r *http.Request, items []map[string]any, detail bool, presentation itemPresentation) bool {
+	return s.applyItemCapabilitiesWithPrecomputed(w, r, items, detail, presentation, nil)
+}
+
+func (s *Server) applyItemCapabilitiesWithPrecomputed(w http.ResponseWriter, r *http.Request, items []map[string]any, detail bool, presentation itemPresentation, precomputed map[string]library.ItemCapabilities) bool {
 	// Excluded display facts do not need an optional capability observation.
 	// Download and deletion retain their own current operation authorization.
 	wantDelete := (detail || hasField(presentation.fields, "CanDelete")) && !hasField(presentation.excludedFields, "CanDelete")
@@ -25,15 +29,21 @@ func (s *Server) applyItemCapabilities(w http.ResponseWriter, r *http.Request, i
 	}
 	ids := make([]string, 0, len(items))
 	seen := make(map[string]bool, len(items))
+	capabilities := make(map[string]library.ItemCapabilities, len(items))
 	for _, item := range items {
 		id, _ := item["Id"].(string)
 		if id == "" || seen[id] || !itemCapabilityCandidateDTO(item) {
 			continue
 		}
 		seen[id] = true
+		if precomputed != nil {
+			if capVal, found := precomputed[id]; found {
+				capabilities[id] = capVal
+				continue
+			}
+		}
 		ids = append(ids, id)
 	}
-	capabilities := make(map[string]library.ItemCapabilities, len(ids))
 	for start := 0; start < len(ids); start += 1000 {
 		batch, err := s.library.ItemCapabilitiesFor(r.Context(), actor, ids[start:min(start+1000, len(ids))])
 		if err != nil {

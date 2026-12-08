@@ -2,6 +2,7 @@ package library
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
@@ -14,6 +15,14 @@ const userDataPhysicalTypesSQL = `'Movie', 'Series', 'Season', 'Episode', 'Video
 const userDataFolderTypesSQL = userDataPhysicalTypesSQL + `, 'Playlist', 'BoxSet'`
 const userDataPlayableTypesSQL = `'Movie', 'Episode', 'Video', 'Audio', 'MusicVideo'`
 
+const resumeEmptyFastPathSQL = `SELECT is_administrator, is_disabled, policy,
+	EXISTS(
+		SELECT 1 FROM user_item_data
+		WHERE user_id = $1 AND playback_position_ticks > 0 AND NOT played AND NOT hide_from_resume
+		LIMIT 1
+	)
+	FROM users WHERE id = $1`
+
 // QueryResume returns playable resume positions ordered by the user's last play.
 func (s *Store) QueryResume(ctx context.Context, query Query) (ItemResult, error) {
 	query.Recursive = true
@@ -21,6 +30,31 @@ func (s *Store) QueryResume(ctx context.Context, query Query) (ItemResult, error
 	// Resume ordering is fixed; ordinary item queries retain their explicit sort.
 	query.SortBy = "SortName"
 	query.SortOrder = "Ascending"
+	if s != nil && s.pool != nil && query.ApplicationCredentialID == "" && query.ParentID == "" && collectionAdministrator(ctx) == nil {
+		normalized, err := normalizeItemQuery(query)
+		if err != nil {
+			return ItemResult{}, err
+		}
+		var administrator, disabled, hasResume bool
+		var policyRaw []byte
+		err = poolQueryRowCached(ctx, s.pool, resumeEmptyFastPathSQL, normalized.UserID).
+			Scan(&administrator, &disabled, &policyRaw, &hasResume)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ItemResult{}, ErrForbidden
+		}
+		if err != nil {
+			return ItemResult{}, fmt.Errorf("check user resume state: %w", err)
+		}
+		if disabled {
+			return ItemResult{}, ErrForbidden
+		}
+		if _, err := parseLibraryPolicy(policyRaw); err != nil {
+			return ItemResult{}, err
+		}
+		if !hasResume {
+			return ItemResult{Items: make([]Item, 0)}, nil
+		}
+	}
 	return s.queryItems(ctx, query, true)
 }
 

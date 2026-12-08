@@ -336,7 +336,8 @@ func (s *Server) embyItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	subject := requestLibrarySubject(r, userID)
-	item, err := s.library.GetItemProjectionFor(r.Context(), subject, r.PathValue("Id"), requestQueryProjection(r))
+	actor, _ := r.Context().Value(principalKey).(identity.Principal)
+	item, precomputedCaps, err := s.library.GetItemDetailFor(r.Context(), actor, subject, r.PathValue("Id"), requestQueryProjection(r))
 	if err != nil {
 		if errors.Is(err, library.ErrNotFound) {
 			if id, valid := positiveEntityID(r.PathValue("Id")); valid {
@@ -379,7 +380,11 @@ func (s *Server) embyItem(w http.ResponseWriter, r *http.Request) {
 			dto["Subviews"] = []string{"movies", "movies", "folders"}
 		}
 	}
-	if !s.applyIndexedImages(w, r, userID, []map[string]any{dto}, true, presentation) {
+	var precomputed map[string]library.ItemCapabilities
+	if precomputedCaps != nil {
+		precomputed = map[string]library.ItemCapabilities{item.ID: *precomputedCaps}
+	}
+	if !s.applyIndexedImagesWithCapabilities(w, r, userID, []map[string]any{dto}, true, presentation, precomputed) {
 		return
 	}
 	presentation.applySwitches(dto)

@@ -10,7 +10,11 @@ import (
 // applyIndexedImages batches the authorized catalog reads after item projection.
 // It does not expose image paths or make filesystem requests while listing items.
 func (s *Server) applyIndexedImages(w http.ResponseWriter, r *http.Request, userID string, items []map[string]any, detail bool, presentation itemPresentation) bool {
-	if !s.applyItemCapabilities(w, r, items, detail, presentation) {
+	return s.applyIndexedImagesWithCapabilities(w, r, userID, items, detail, presentation, nil)
+}
+
+func (s *Server) applyIndexedImagesWithCapabilities(w http.ResponseWriter, r *http.Request, userID string, items []map[string]any, detail bool, presentation itemPresentation, precomputed map[string]library.ItemCapabilities) bool {
+	if !s.applyItemCapabilitiesWithPrecomputed(w, r, items, detail, presentation, precomputed) {
 		return false
 	}
 	if !presentation.enableImages {

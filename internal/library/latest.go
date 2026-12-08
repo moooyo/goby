@@ -2,6 +2,7 @@ package library
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -37,11 +38,35 @@ func (s *Store) QueryLatest(ctx context.Context, query Query, group bool, prefer
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
-	parentLibraryID, err := readOrdinaryQueryParent(ctx, tx, query.ParentID, access)
-	if err != nil {
-		return nil, err
-	}
 	cacheStmt := usePoolCachedStatement(s.pool)
+	wantAll := len(query.IncludeItemTypes) == 0
+	wantType := func(kind string) bool {
+		if wantAll {
+			return true
+		}
+		for _, t := range query.IncludeItemTypes {
+			if t == kind {
+				return true
+			}
+		}
+		return false
+	}
+	needLeafProbe := query.ParentID != "" && (wantAll || wantType("Episode") || wantType("Audio") || len(query.IncludeItemTypes) > 1)
+	var parentLibraryID string
+	var hasMovie, hasEpisode, hasAudio, hasVideo, hasMusicVideo bool
+	if needLeafProbe {
+		var err error
+		parentLibraryID, hasMovie, hasEpisode, hasAudio, hasVideo, hasMusicVideo, err = readOrdinaryQueryParentWithLatestLeafTypes(ctx, tx, cacheStmt, query.ParentID, access)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		var err error
+		parentLibraryID, err = readOrdinaryQueryParent(ctx, tx, query.ParentID, access)
+		if err != nil {
+			return nil, err
+		}
+	}
 	var singleTypeConstraint string
 	if parentLibraryID != "" && parentLibraryID != collectionLibraryID {
 		// Probe present leaf types via items_library_type_created_idx (O(1)
@@ -49,30 +74,7 @@ func (s *Store) QueryLatest(ctx context.Context, query Query, group bool, prefer
 		// grouping is a no-op; and when only one requested leaf type is present
 		// (e.g., pure Movies libraries), pinning i.type lets PostgreSQL satisfy
 		// ORDER BY created_at DESC LIMIT N directly from items_library_type_created_idx.
-		wantAll := len(query.IncludeItemTypes) == 0
-		wantType := func(kind string) bool {
-			if wantAll {
-				return true
-			}
-			for _, t := range query.IncludeItemTypes {
-				if t == kind {
-					return true
-				}
-			}
-			return false
-		}
-		if wantAll || wantType("Episode") || wantType("Audio") || len(query.IncludeItemTypes) > 1 {
-			var hasMovie, hasEpisode, hasAudio, hasVideo, hasMusicVideo bool
-			if err := txQueryRowCached(ctx, tx, cacheStmt,
-				`SELECT
-					EXISTS(SELECT 1 FROM items WHERE library_id=$1 AND type='Movie' LIMIT 1),
-					EXISTS(SELECT 1 FROM items WHERE library_id=$1 AND type='Episode' LIMIT 1),
-					EXISTS(SELECT 1 FROM items WHERE library_id=$1 AND type='Audio' LIMIT 1),
-					EXISTS(SELECT 1 FROM items WHERE library_id=$1 AND type='Video' LIMIT 1),
-					EXISTS(SELECT 1 FROM items WHERE library_id=$1 AND type='MusicVideo' LIMIT 1)`,
-				parentLibraryID).Scan(&hasMovie, &hasEpisode, &hasAudio, &hasVideo, &hasMusicVideo); err != nil {
-				return nil, fmt.Errorf("check latest library leaf types: %w", err)
-			}
+		if needLeafProbe {
 			if group && (!hasEpisode || !wantType("Episode")) && (!hasAudio || !wantType("Audio")) {
 				group = false
 			}
@@ -202,7 +204,7 @@ func (s *Store) QueryLatest(ctx context.Context, query Query, group bool, prefer
 	items := make([]LatestItem, 0)
 	for rows.Next() {
 		var latest LatestItem
-		latest.Item, err = scanItem(rows, &latest.ChildCount)
+		latest.Item, err = s.scanItem(rows, &latest.ChildCount)
 		if err != nil {
 			return nil, fmt.Errorf("scan latest library item: %w", err)
 		}
@@ -578,7 +580,7 @@ func (s *Store) tryLatestGroupedFastPath(ctx context.Context, tx pgx.Tx, cacheSt
 	items := make([]LatestItem, 0, len(ids))
 	for itemRows.Next() {
 		var latest LatestItem
-		latest.Item, err = scanItem(itemRows, &latest.ChildCount)
+		latest.Item, err = s.scanItem(itemRows, &latest.ChildCount)
 		if err != nil {
 			return nil, false, err
 		}
@@ -589,4 +591,32 @@ func (s *Store) tryLatestGroupedFastPath(ctx context.Context, tx pgx.Tx, cacheSt
 		return nil, false, err
 	}
 	return items, true, nil
+}
+
+// readOrdinaryQueryParentWithLatestLeafTypes validates the parent scope and
+// probes the library's present leaf media types in one statement, saving a
+// database round-trip on every library-scoped /Items/Latest call.
+func readOrdinaryQueryParentWithLatestLeafTypes(ctx context.Context, tx pgx.Tx, cacheStmt bool, parentID string, access libraryAccess) (string, bool, bool, bool, bool, bool, error) {
+	if parentID == "" {
+		return "", false, false, false, false, false, nil
+	}
+	var libraryID string
+	var hasMovie, hasEpisode, hasAudio, hasVideo, hasMusicVideo bool
+	err := txQueryRowCached(ctx, tx, cacheStmt && access.hasShareablePolicySQL(), `SELECT i.library_id,
+		CASE WHEN i.library_id <> `+policySQLString(collectionLibraryID)+` THEN EXISTS(SELECT 1 FROM items l WHERE l.library_id=i.library_id AND l.type='Movie' LIMIT 1) ELSE false END,
+		CASE WHEN i.library_id <> `+policySQLString(collectionLibraryID)+` THEN EXISTS(SELECT 1 FROM items l WHERE l.library_id=i.library_id AND l.type='Episode' LIMIT 1) ELSE false END,
+		CASE WHEN i.library_id <> `+policySQLString(collectionLibraryID)+` THEN EXISTS(SELECT 1 FROM items l WHERE l.library_id=i.library_id AND l.type='Audio' LIMIT 1) ELSE false END,
+		CASE WHEN i.library_id <> `+policySQLString(collectionLibraryID)+` THEN EXISTS(SELECT 1 FROM items l WHERE l.library_id=i.library_id AND l.type='Video' LIMIT 1) ELSE false END,
+		CASE WHEN i.library_id <> `+policySQLString(collectionLibraryID)+` THEN EXISTS(SELECT 1 FROM items l WHERE l.library_id=i.library_id AND l.type='MusicVideo' LIMIT 1) ELSE false END
+		FROM items i
+		WHERE i.id = $1 AND ($2::boolean OR i.library_id = ANY($3::text[]) OR i.library_id = `+policySQLString(collectionLibraryID)+`) AND `+access.ordinarySQL("i"),
+		parentID, access.all, access.folders).
+		Scan(&libraryID, &hasMovie, &hasEpisode, &hasAudio, &hasVideo, &hasMusicVideo)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", false, false, false, false, false, ErrNotFound
+	}
+	if err != nil {
+		return "", false, false, false, false, false, fmt.Errorf("read latest query parent: %w", err)
+	}
+	return libraryID, hasMovie, hasEpisode, hasAudio, hasVideo, hasMusicVideo, nil
 }

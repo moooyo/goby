@@ -72,7 +72,7 @@ var (
 			AND publication.publication_phase IN ('prepared', 'catalog_committed')) ELSE false END
 	FROM users u
 	LEFT JOIN sessions s ON s.id = $2 AND s.user_id = u.id AND s.kind = $3
-	LEFT JOIN items i ON i.id = $4 AND ` + directItemSQL("i") + `
+	LEFT JOIN items i ON i.id = $4 AND ` + ordinaryItemSQL("i") + `
 	LEFT JOIN library_roots r ON r.id = i.root_id AND r.library_id = i.library_id
 	WHERE u.id = $1`
 
@@ -91,7 +91,7 @@ var (
 		SELECT i.id, i.library_id, COALESCE(i.parent_id, '') AS parent_id, i.type, i.path, i.is_folder,
 			i.media, i.relative_path, i.file_identity, i.file_size, i.modified_at, i.root_id
 		FROM items i
-		WHERE i.id = ANY($4::text[]) AND ` + directItemSQL("i") + `
+		WHERE i.id = ANY($4::text[]) AND ` + ordinaryItemSQL("i") + `
 	),
 	flags AS (
 		SELECT

@@ -52,7 +52,7 @@ func (s *Store) Ancestors(ctx context.Context, subject Subject, itemID string, p
 	}
 	defer rows.Close()
 	for rows.Next() {
-		item, err := scanItem(rows)
+		item, err := s.scanItem(rows)
 		if err != nil {
 			return nil, err
 		}

@@ -8,12 +8,14 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/moooyo/goby/internal/database"
 	"github.com/moooyo/goby/internal/identity"
+	"github.com/moooyo/goby/internal/media"
 )
 
 const itemMetadataColumn = `COALESCE((SELECT ms.effective FROM item_metadata_state ms WHERE ms.item_id = i.id), i.local_metadata)`
@@ -310,12 +312,39 @@ func (s *Store) GetItemProjectionFor(ctx context.Context, subject Subject, id st
 	return s.getItemForOnPool(ctx, subject, id, s.pool, projection)
 }
 
+// GetItemDetailFor loads an item projection and, when the authenticated actor
+// matches subject on the single-query ordinary-media fast path without content
+// deletion permissions, computes ItemCapabilities in the same atomic read-only
+// statement to avoid a second ItemCapabilitiesFor database round-trip. A nil
+// capability pointer signals the caller to fall back to ItemCapabilitiesFor.
+func (s *Store) GetItemDetailFor(ctx context.Context, actor identity.Principal, subject Subject, id string, projection QueryProjection) (Item, *ItemCapabilities, error) {
+	if strings.TrimSpace(id) == "" || strings.ContainsRune(id, '\x00') {
+		return Item{}, nil, ErrInvalidInput
+	}
+	if s == nil {
+		return Item{}, nil, ErrUnavailable
+	}
+	if !actor.IsApplicationKey() && subject.ApplicationCredentialID == "" &&
+		actor.User.ID == subject.UserID &&
+		(actor.Kind == "emby" || actor.Kind == "admin") &&
+		actor.ApplicationKeyID == 0 && actor.ClientSessionID == "" &&
+		metadataIdentifier(actor.SessionID) {
+		if item, caps, handled, err := s.getItemSingleQueryWithCapsOnPool(ctx, actor, subject, id, s.pool, projection); handled {
+			return item, caps, err
+		}
+	}
+	item, err := s.getItemForOnPool(ctx, subject, id, s.pool, projection)
+	return item, nil, err
+}
+
 var (
-	getItemSingleQuerySQL           = buildGetItemSingleQuerySQL(true)
-	getItemSingleQueryNoUserDataSQL = buildGetItemSingleQuerySQL(false)
+	getItemSingleQuerySQL                   = buildGetItemSingleQuerySQL(true, false)
+	getItemSingleQueryNoUserDataSQL         = buildGetItemSingleQuerySQL(false, false)
+	getItemSingleQueryWithCapsSQL           = buildGetItemSingleQuerySQL(true, true)
+	getItemSingleQueryNoUserDataWithCapsSQL = buildGetItemSingleQuerySQL(false, true)
 )
 
-func buildGetItemSingleQuerySQL(includeUserData bool) string {
+func buildGetItemSingleQuerySQL(includeUserData, includeCapabilities bool) string {
 	userDataSelect := `0::bigint AS ud_pos, 0::integer AS ud_plays, false AS ud_fav, false AS ud_played,
 		NULL::timestamptz AS ud_last_played, NULL::double precision AS ud_rating, NULL::boolean AS ud_likes, false AS ud_hide_resume`
 	userDataJoin := ""
@@ -331,14 +360,47 @@ func buildGetItemSingleQuerySQL(includeUserData bool) string {
 		userDataJoin = `
 	LEFT JOIN user_item_data d ON d.user_id = $1 AND d.item_id = i.id`
 	}
+	actorSelect := `u.is_administrator, u.is_disabled, u.policy`
+	actorJoin := ``
+	capOuterSelect := ``
+	capLateralSelect := ``
+	capLateralJoin := ``
+	if includeCapabilities {
+		actorSelect = `u.is_administrator, u.is_disabled, u.policy,
+		s.id IS NOT NULL AS has_session,
+		COALESCE(s.revoked_at IS NULL AND s.expires_at > clock_timestamp(), false) AS session_live,
+		COALESCE(s.device_id, '') AS device_id,
+		clock_timestamp() AS db_now`
+		actorJoin = `
+	LEFT JOIN sessions s ON s.id = $3 AND s.user_id = u.id AND s.kind = $4`
+		capOuterSelect = `,
+	a.has_session, a.session_live, a.device_id, a.db_now,
+	COALESCE(p.cap_rel_path, ''), COALESCE(p.cap_file_id, ''), COALESCE(p.cap_file_size, 0), p.cap_modified_at,
+	COALESCE(p.cap_root_id, ''), COALESCE(p.cap_root_lib_id, ''), COALESCE(p.cap_root_path, ''),
+	COALESCE(p.cap_root_allowed, ''), COALESCE(p.cap_root_rel, ''),
+	COALESCE(p.cap_del_pending, false), COALESCE(p.cap_publishing, false)`
+		capLateralSelect = `,
+		COALESCE(i.relative_path, '') AS cap_rel_path,
+		COALESCE(i.file_identity, '') AS cap_file_id,
+		COALESCE(i.file_size, 0) AS cap_file_size,
+		i.modified_at AS cap_modified_at,
+		COALESCE(r.id, '') AS cap_root_id,
+		COALESCE(r.library_id, '') AS cap_root_lib_id,
+		COALESCE(r.path, '') AS cap_root_path,
+		COALESCE(r.allowed_path, '') AS cap_root_allowed,
+		COALESCE(r.relative_path, '') AS cap_root_rel,
+		EXISTS(SELECT 1 FROM media_deletion_operations operation WHERE operation.item_id = i.id) AS cap_del_pending,
+		EXISTS(SELECT 1 FROM media_operations publication WHERE publication.source_item_id = i.id
+			AND publication.publication_phase IN ('prepared', 'catalog_committed')) AS cap_publishing`
+		capLateralJoin = `
+	LEFT JOIN library_roots r ON r.id = i.root_id AND r.library_id = i.library_id`
+	}
 	return `WITH actor AS (
-	SELECT is_administrator, is_disabled, policy FROM users WHERE id = $1
+	SELECT ` + actorSelect + ` FROM users u` + actorJoin + ` WHERE u.id = $1
 ),
 target AS (
 	SELECT i.*,
-		(` + directItemSQL("i") + `) AS is_direct,
-		(EXISTS(SELECT 1 FROM item_extra_resources e WHERE e.resource_item_id=i.id AND e.active)
-			OR EXISTS(SELECT 1 FROM item_theme_resources t WHERE t.resource_item_id=i.id AND t.active)) AS has_extra_or_theme,
+		(` + ordinaryItemSQL("i") + `) AS is_ordinary,
 		EXISTS(SELECT 1 FROM item_extra_resources e WHERE e.owner_item_id=i.id AND e.kind='trailer' AND e.active) AS has_active_trailer,
 		(CASE WHEN NOT i.is_folder AND i.media IS NOT NULL THEN (
 			EXISTS(SELECT 1 FROM item_subtitles s WHERE s.item_id=i.id AND s.root_id=i.root_id AND s.active)
@@ -352,8 +414,7 @@ eligible AS (
 	WHERE NOT i.is_folder
 		AND i.type IN ('Movie', 'Episode', 'Video')
 		AND i.library_id <> ` + policySQLString(collectionLibraryID) + `
-		AND i.is_direct
-		AND NOT i.has_extra_or_theme
+		AND i.is_ordinary
 		AND NOT i.has_active_trailer
 		AND NOT i.has_any_subtitle
 )
@@ -367,13 +428,13 @@ SELECT
 	p.media, p.metadata, COALESCE(p.entities, '{}'::jsonb), p.child_count, p.album, p.tv_parents, p.intro, p.credits,
 	COALESCE(p.analysis_rev, ''), COALESCE(p.has_intro, false), COALESCE(p.has_credits, false),
 	COALESCE(p.ud_pos, 0), COALESCE(p.ud_plays, 0), COALESCE(p.ud_fav, false), COALESCE(p.ud_played, false),
-	p.ud_last_played, p.ud_rating, p.ud_likes, COALESCE(p.ud_hide_resume, false)
+	p.ud_last_played, p.ud_rating, p.ud_likes, COALESCE(p.ud_hide_resume, false)` + capOuterSelect + `
 FROM actor a
 LEFT JOIN LATERAL (
 	SELECT i.id, i.library_id, COALESCE(i.parent_id, '') AS parent_id, i.name,
 		i.sort_name, i.type, i.path, i.overview, i.is_folder, i.index_number,
 		i.parent_index_number, i.created_at, i.media,
-		` + itemProjectedMetadataColumn + ` AS metadata,
+		` + itemMetadataColumn + ` AS metadata,
 		` + itemEntitiesColumn + ` AS entities,
 		NULL::bigint AS child_count,
 		NULL::jsonb AS album,
@@ -383,15 +444,25 @@ LEFT JOIN LATERAL (
 		CASE WHEN i.type IN ('Movie','Episode') AND jsonb_typeof(i.media)='object' THEN ` + introSourceRevisionSQL + ` ELSE '' END AS analysis_rev,
 		CASE WHEN i.type='Episode' AND jsonb_typeof(i.media)='object' THEN EXISTS(SELECT 1 FROM analysis_detections ad WHERE ad.item_id=i.id AND ad.auto_published) ELSE false END AS has_intro,
 		CASE WHEN i.type IN ('Movie','Episode') AND jsonb_typeof(i.media)='object' THEN EXISTS(SELECT 1 FROM analysis_credits_detections acd WHERE acd.item_id=i.id AND acd.auto_published) ELSE false END AS has_credits,
-		` + userDataSelect + `
-	FROM eligible i` + userDataJoin + `
+		` + userDataSelect + capLateralSelect + `
+	FROM eligible i` + userDataJoin + capLateralJoin + `
 ) p ON true`
 }
 
 func (s *Store) getItemSingleQueryOnPool(ctx context.Context, subject Subject, id string, pool *pgxpool.Pool, projection QueryProjection) (Item, bool, error) {
+	item, _, handled, err := s.getItemSingleQueryInternal(ctx, nil, subject, id, pool, projection)
+	return item, handled, err
+}
+
+func (s *Store) getItemSingleQueryWithCapsOnPool(ctx context.Context, actor identity.Principal, subject Subject, id string, pool *pgxpool.Pool, projection QueryProjection) (Item, *ItemCapabilities, bool, error) {
+	return s.getItemSingleQueryInternal(ctx, &actor, subject, id, pool, projection)
+}
+
+func (s *Store) getItemSingleQueryInternal(ctx context.Context, actor *identity.Principal, subject Subject, id string, pool *pgxpool.Pool, projection QueryProjection) (Item, *ItemCapabilities, bool, error) {
 	if s == nil || pool == nil || subject.ApplicationCredentialID != "" || !validSubject(subject) || IsExpectedEpisodeID(id) {
-		return Item{}, false, nil
+		return Item{}, nil, false, nil
 	}
+	withCaps := actor != nil
 	var (
 		administrator, disabled, itemExists, itemEligible bool
 		policyRaw                                         []byte
@@ -402,12 +473,32 @@ func (s *Store) getItemSingleQueryOnPool(ctx context.Context, subject Subject, i
 		analysisSourceRevision                            string
 		hasDetectedIntro, hasDetectedCredits              bool
 		ud                                                UserData
+
+		capHasSession, capSessionLive     bool
+		capDeviceID                       string
+		capDBNow                          time.Time
+		capRelPath, capFileID             string
+		capFileSize                       int64
+		capModified                       *time.Time
+		capRoot                           libraryRoot
+		capDeletionPending, capPublishing bool
 	)
-	querySQL := getItemSingleQuerySQL
-	if projection.UserDataDisabled {
-		querySQL = getItemSingleQueryNoUserDataSQL
+	var querySQL string
+	var queryArgs []any
+	if withCaps {
+		querySQL = getItemSingleQueryWithCapsSQL
+		if projection.UserDataDisabled {
+			querySQL = getItemSingleQueryNoUserDataWithCapsSQL
+		}
+		queryArgs = []any{subject.UserID, id, actor.SessionID, actor.Kind}
+	} else {
+		querySQL = getItemSingleQuerySQL
+		if projection.UserDataDisabled {
+			querySQL = getItemSingleQueryNoUserDataSQL
+		}
+		queryArgs = []any{subject.UserID, id}
 	}
-	err := poolQueryRowCached(ctx, pool, querySQL, subject.UserID, id).Scan(
+	scanDest := []any{
 		&administrator, &disabled, &policyRaw, &itemExists, &itemEligible,
 		&item.ID, &item.LibraryID, &item.ParentID, &item.Name,
 		&item.SortName, &item.Type, &item.Path, &item.Overview,
@@ -416,65 +507,75 @@ func (s *Store) getItemSingleQueryOnPool(ctx context.Context, subject Subject, i
 		&analysisSourceRevision, &hasDetectedIntro, &hasDetectedCredits,
 		&ud.PlaybackPositionTicks, &ud.PlayCount, &ud.IsFavorite, &ud.Played,
 		&ud.LastPlayedDate, &ud.Rating, &ud.Likes, &ud.HideFromResume,
-	)
+	}
+	if withCaps {
+		scanDest = append(scanDest,
+			&capHasSession, &capSessionLive, &capDeviceID, &capDBNow,
+			&capRelPath, &capFileID, &capFileSize, &capModified,
+			&capRoot.id, &capRoot.libraryID, &capRoot.path, &capRoot.allowedPath, &capRoot.relativePath,
+			&capDeletionPending, &capPublishing,
+		)
+	}
+	err := poolQueryRowCached(ctx, pool, querySQL, queryArgs...).Scan(scanDest...)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return Item{}, true, ErrForbidden
+		return Item{}, nil, true, ErrForbidden
 	}
 	if err != nil {
-		return Item{}, true, fmt.Errorf("read library item: %w", err)
+		return Item{}, nil, true, fmt.Errorf("read library item: %w", err)
 	}
 	if disabled {
-		return Item{}, true, ErrForbidden
+		return Item{}, nil, true, ErrForbidden
 	}
-	access, err := parseLibraryPolicy(policyRaw)
+	policy, lockedOut, err := identity.ParseRuntimePolicyWithLockout(policyRaw)
 	if err != nil {
-		return Item{}, true, err
+		return Item{}, nil, true, err
 	}
+	access := libraryAccessFromPolicy(policy)
 	access.userID, access.administrator = subject.UserID, administrator
 	if administrator {
 		access.all = true
 	}
 	if !access.hasUnrestrictedContentPolicy() {
-		return Item{}, false, nil
+		return Item{}, nil, false, nil
 	}
 	if !itemExists {
-		return Item{}, true, ErrNotFound
+		return Item{}, nil, true, ErrNotFound
 	}
 	if !itemEligible {
-		return Item{}, false, nil
+		return Item{}, nil, false, nil
 	}
 	if !access.all && !slices.Contains(access.folders, item.LibraryID) {
-		return Item{}, true, ErrNotFound
+		return Item{}, nil, true, ErrNotFound
 	}
 	if len(encoded) != 0 && string(encoded) != "null" {
 		decoded, err := s.decodeMediaInfo(encoded)
 		if err != nil {
-			return Item{}, true, fmt.Errorf("decode item media: %w", err)
+			return Item{}, nil, true, fmt.Errorf("decode item media: %w", err)
 		}
 		item.Media = decoded
 	}
 	if len(encodedMetadata) != 0 {
 		if err := json.Unmarshal(encodedMetadata, &item.Metadata); err != nil {
-			return Item{}, true, fmt.Errorf("decode item local metadata: %w", err)
+			return Item{}, nil, true, fmt.Errorf("decode item local metadata: %w", err)
 		}
 	}
 	if err := json.Unmarshal(encodedEntities, &item.Entities); err != nil {
-		return Item{}, true, fmt.Errorf("decode item entities: %w", err)
+		return Item{}, nil, true, fmt.Errorf("decode item entities: %w", err)
 	}
 	if len(encodedTVParents) != 0 {
 		var parents struct {
 			Series, Season *TVParentRef
 		}
 		if err := json.Unmarshal(encodedTVParents, &parents); err != nil {
-			return Item{}, true, fmt.Errorf("decode item television parents: %w", err)
+			return Item{}, nil, true, fmt.Errorf("decode item television parents: %w", err)
 		}
 		item.Series, item.Season = parents.Series, parents.Season
 	}
 	if err := projectItemIntro(&item, encodedIntro); err != nil {
-		return Item{}, true, err
+		return Item{}, nil, true, err
 	}
 	if err := projectItemCredits(&item, encodedCredits); err != nil {
-		return Item{}, true, err
+		return Item{}, nil, true, err
 	}
 	item.CanPlay = access.canPlay
 	item.AnalysisSourceRevision = analysisSourceRevision
@@ -492,7 +593,30 @@ func (s *Store) getItemSingleQueryOnPool(ctx context.Context, subject Subject, i
 		}
 		item.UserData = &ud
 	}
-	return item, true, nil
+	var caps *ItemCapabilities
+	if withCaps && len(policyRaw) <= identity.MaxManagedPolicyBytes &&
+		!policy.EnableContentDeletion && len(policy.EnableContentDeletionFromFolders) == 0 &&
+		capHasSession && capSessionLive && !lockedOut &&
+		(actor.Kind != "admin" || administrator) &&
+		(actor.Kind != "emby" || (policy.AllowsDevice(capDeviceID) && policy.AllowsAccessAt(capDBNow) && (policy.EnableRemoteAccess || identity.IsLocalPeer(actor.PeerIP)))) {
+		computed := ItemCapabilities{}
+		if item.Media != nil && len(item.Media.Streams) > 0 &&
+			item.Media.ProbeVersion >= media.CurrentProbeVersion && item.Media.FileChangeTimeNs > 0 &&
+			capModified != nil && !capModified.IsZero() && capFileID != "" && capFileSize > 0 {
+			source := indexedMediaSource{
+				mediaFile:    MediaFile{Item: item, Size: capFileSize},
+				root:         capRoot,
+				relativePath: capRelPath,
+				identity:     capFileID,
+			}
+			if validateMediaSource(source) == nil {
+				canDownloadPolicy := policy.EnableContentDownloading && policy.AllowsFeature(identity.FeatureDownloads)
+				computed.CanDownload = !capDeletionPending && !capPublishing && canDownloadPolicy
+			}
+		}
+		caps = &computed
+	}
+	return item, caps, true, nil
 }
 
 var validateShowScopeSingleQuerySQL = `SELECT
@@ -816,8 +940,119 @@ func (s *Store) ListUserLibraries(ctx context.Context, userID string) ([]Library
 	return s.ListUserLibrariesFor(ctx, Subject{UserID: userID})
 }
 
+var listUserLibrariesSingleQuerySQL = `WITH actor AS (
+	SELECT is_administrator, is_disabled, policy FROM users WHERE id = $1
+),
+libs AS (
+	SELECT l.id, l.name, l.collection_type,
+		COALESCE((SELECT array_agg(r.path ORDER BY r.path) FROM library_roots r
+			WHERE r.library_id = l.id), '{}'::text[]) AS paths,
+		to_char(l.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at,
+		CASE WHEN l.last_scan_at IS NOT NULL THEN to_char(l.last_scan_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END AS last_scan_at,
+		l.revision::text AS revision,
+		l.options
+	FROM libraries l
+	WHERE l.id <> ` + policySQLString(collectionLibraryID) + `
+	ORDER BY lower(l.name), l.id
+)
+SELECT a.is_administrator, a.is_disabled, a.policy,
+	COALESCE((SELECT json_agg(row_to_json(libs)) FROM libs), '[]'::json)
+FROM actor a`
+
+type fastUserLibraryRow struct {
+	ID             string          `json:"id"`
+	Name           string          `json:"name"`
+	CollectionType string          `json:"collection_type"`
+	Paths          []string        `json:"paths"`
+	CreatedAt      string          `json:"created_at"`
+	LastScanAt     *string         `json:"last_scan_at"`
+	Revision       string          `json:"revision"`
+	Options        json.RawMessage `json:"options"`
+}
+
+func (s *Store) listUserLibrariesSingleQuery(ctx context.Context, subject Subject) ([]Library, bool, error) {
+	if s == nil || s.pool == nil || subject.ApplicationCredentialID != "" || !validSubject(subject) {
+		return nil, false, nil
+	}
+	var (
+		administrator, disabled bool
+		policyRaw, libsRaw      []byte
+	)
+	err := poolQueryRowCached(ctx, s.pool, listUserLibrariesSingleQuerySQL, subject.UserID).
+		Scan(&administrator, &disabled, &policyRaw, &libsRaw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, true, ErrForbidden
+	}
+	if err != nil {
+		return nil, true, fmt.Errorf("query user libraries: %w", err)
+	}
+	if disabled {
+		return nil, true, ErrForbidden
+	}
+	access, err := parseLibraryPolicy(policyRaw)
+	if err != nil {
+		return nil, true, err
+	}
+	access.userID, access.administrator = subject.UserID, administrator
+	if administrator {
+		access.all = true
+	}
+	if !access.hasUnrestrictedContentPolicy() {
+		return nil, false, nil
+	}
+	libraries := make([]Library, 0)
+	if len(libsRaw) > 2 {
+		var rows []fastUserLibraryRow
+		if err := json.Unmarshal(libsRaw, &rows); err != nil {
+			return nil, true, fmt.Errorf("decode user libraries: %w", err)
+		}
+		for _, row := range rows {
+			if !access.all && !slices.Contains(access.folders, row.ID) {
+				continue
+			}
+			createdAt, err := time.Parse(time.RFC3339Nano, row.CreatedAt)
+			if err != nil {
+				return nil, true, fmt.Errorf("decode user library timestamp: %w", err)
+			}
+			var lastScanAt *time.Time
+			if row.LastScanAt != nil && *row.LastScanAt != "" {
+				parsed, err := time.Parse(time.RFC3339Nano, *row.LastScanAt)
+				if err != nil {
+					return nil, true, fmt.Errorf("decode user library scan timestamp: %w", err)
+				}
+				utc := parsed.UTC()
+				lastScanAt = &utc
+			}
+			opts := &LibraryOptions{}
+			if len(row.Options) != 0 {
+				if err := json.Unmarshal(row.Options, opts); err != nil {
+					return nil, true, fmt.Errorf("decode user library options: %w", err)
+				}
+			}
+			paths := row.Paths
+			if paths == nil {
+				paths = []string{}
+			}
+			libraries = append(libraries, Library{
+				ID:             row.ID,
+				Name:           row.Name,
+				CollectionType: row.CollectionType,
+				Paths:          paths,
+				CreatedAt:      createdAt.UTC(),
+				LastScanAt:     lastScanAt,
+				Revision:       row.Revision,
+				Options:        opts,
+			})
+		}
+	}
+	return libraries, true, nil
+}
+
 // ListUserLibrariesFor applies target library policy when a user is selected.
 func (s *Store) ListUserLibrariesFor(ctx context.Context, subject Subject) ([]Library, error) {
+	if libraries, handled, err := s.listUserLibrariesSingleQuery(ctx, subject); handled {
+		return libraries, err
+	}
 	tx, access, err := s.beginSubjectRead(ctx, subject)
 	if err != nil {
 		return nil, err

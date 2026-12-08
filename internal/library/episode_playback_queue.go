@@ -82,7 +82,7 @@ func (s *Store) EpisodePlaybackQueue(ctx context.Context, subject Subject, serie
 	}
 	defer rows.Close()
 	for rows.Next() {
-		item, err := scanItem(rows)
+		item, err := s.scanItem(rows)
 		if err != nil {
 			return ItemResult{}, fmt.Errorf("read episode playback queue: %w", err)
 		}

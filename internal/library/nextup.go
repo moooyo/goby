@@ -28,6 +28,14 @@ var nextUpItemColumns = strings.NewReplacer(
 	"i.parent_index_number,", "COALESCE(i.parent_index_number, 0),",
 ).Replace(itemColumns)
 
+const nextUpEmptyHistoryFastPathSQL = `SELECT is_administrator, is_disabled, policy,
+	EXISTS(
+		SELECT 1 FROM user_item_data
+		WHERE user_id = $1 AND (played OR play_count > 0 OR playback_position_ticks > 0 OR last_played_at IS NOT NULL)
+		LIMIT 1
+	)
+	FROM users WHERE id = $1`
+
 // NextUp selects unwatched episodes from authorized series. Permission checks,
 // series activity, selection, counts, and the result page share one user
 // snapshot; only the requested user's playback history participates.
@@ -35,6 +43,27 @@ func (s *Store) NextUp(ctx context.Context, query NextUpQuery) (ItemResult, erro
 	query, err := normalizeNextUpQuery(query)
 	if err != nil {
 		return ItemResult{}, err
+	}
+	if s != nil && s.pool != nil && query.ApplicationCredentialID == "" && query.SeriesID == "" && query.ParentID == "" {
+		var administrator, disabled, hasHistory bool
+		var policyRaw []byte
+		err := poolQueryRowCached(ctx, s.pool, nextUpEmptyHistoryFastPathSQL, query.UserID).
+			Scan(&administrator, &disabled, &policyRaw, &hasHistory)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ItemResult{}, ErrForbidden
+		}
+		if err != nil {
+			return ItemResult{}, fmt.Errorf("check next-up history: %w", err)
+		}
+		if disabled {
+			return ItemResult{}, ErrForbidden
+		}
+		if _, err := parseLibraryPolicy(policyRaw); err != nil {
+			return ItemResult{}, err
+		}
+		if !hasHistory {
+			return ItemResult{Items: make([]Item, 0)}, nil
+		}
 	}
 	tx, access, err := s.beginSubjectRead(ctx, Subject{UserID: query.UserID, ApplicationCredentialID: query.ApplicationCredentialID})
 	if err != nil {
@@ -115,7 +144,7 @@ func (s *Store) NextUp(ctx context.Context, query NextUpQuery) (ItemResult, erro
 	}
 	defer rows.Close()
 	for rows.Next() {
-		item, err := scanItem(rows)
+		item, err := s.scanItem(rows)
 		if err != nil {
 			return ItemResult{}, fmt.Errorf("read next-up episode: %w", err)
 		}

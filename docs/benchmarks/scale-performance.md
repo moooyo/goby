@@ -415,6 +415,33 @@ Back-to-back A/B on `homelab-pve` (`100` distinct authenticated Emby users, non-
 - **Coalesced runtime epoch checks on `EmbySessions` and `Images` caches** (`internal/library/now_playing_cache.go`, `internal/library/provider_images.go`): switched `readCurrentAuthAndCatalogEpochs` and `InspectImageByToken` from uncoalesced `QueryRow` calls to the shared linearizable `readRuntimeEpochsLinearizable` coalescer.
 - **Global mutex contention removal** (`internal/library/play_sessions_fastpath.go`, `play_sessions.go`, `userdata.go`, `application_key_access.go`, `storage_library_directories.go`, `internal/server/hls_runtime.go`, `hls_playback_demand.go`, `hls_source_read_io.go`): replaced `10` exclusive `s.mu.Lock()` shutdown checks on hot playback/state paths with lock-free `s.closing.Load()`, and upgraded `hlsRuntime.mu` to `sync.RWMutex` so concurrent HLS segment lookups and playback snapshot reads run under shared `RLock`.
 
+---
+
+## 11. High-Concurrency `GetItem` & Home Browse SQL Consolidation (`2026-12-08`)
+
+Back-to-back A/B on `homelab-pve` (`100` distinct authenticated Emby users, non-root `10001:10001` with `deploy/oci/seccomp.amd.json`, `20` local synthetic `ext4` movies + `1` TV show across `2` libraries, PG17 with `pg_stat_statements`, `10 s` per workload, `0` errors, zero NAS access):
+
+| Workload (`100W × 10s`, `0` errors) | Metric | Baseline (`164c20e6`) | Optimized (`perf/browse-getitem-sql`) | Delta |
+| --- | --- | ---: | ---: | ---: |
+| **B1: `GetItem` Detail** (`/Users/{Id}/Items/{ItemId}`) | Throughput | `5,112.1 req/s` (`51,192` req) | **`6,005.4 req/s`** (`60,135` req) | **+17.5%** |
+| | Latency p50 / p95 / p99 | `16.46` / `45.20` / `63.25 ms` | **`12.83`** / **`39.15`** / **`54.47 ms`** | **-22.1% p50** |
+| | SQL calls / req | `3.33 / req` (`170,444` calls) | **`2.77 / req`** (`166,335` calls) | **-16.8%** |
+| | **PG time / req** | `0.280 ms/req` (`14,346.1 ms`) | **`0.126 ms/req`** (`7,575.9 ms`) | **-55.0% (2.22×)** |
+| **B2: Full Home Screen** (`Views` + `Resume` + `NextUp` + `Latest`) | Throughput | `4,935.6 req/s` (`49,436` req) | **`6,396.0 req/s`** (`64,035` req) | **+29.6% (1.30×)** |
+| | Latency p50 / p95 / p99 | `16.95` / `43.89` / `60.95 ms` | **`12.15`** / **`35.77`** / **`50.49 ms`** | **-28.3% p50** |
+| | SQL calls / req | `9.24 / req` (`456,645` calls) | **`3.67 / req`** (`235,327` calls) | **-60.3%** |
+| | **PG time / req** | `0.374 ms/req` (`18,467.3 ms`) | **`0.140 ms/req`** (`8,976.2 ms`) | **-62.6% (2.67×)** |
+| **B3: Library Views** (`/Users/{Id}/Views`) | Throughput | `4,030.4 req/s` (`40,394` req) | **`7,775.2 req/s`** (`77,841` req) | **+92.9% (1.93×)** |
+| | Latency p50 | `24.37 ms` | **`9.77 ms`** | **-59.9%** |
+| | SQL calls / req | `18.06 / req` (`729,704` calls) | **`2.96 / req`** (`230,714` calls) | **-83.6%** |
+| | **PG time / req** | `0.464 ms/req` (`18,730.5 ms`) | **`0.048 ms/req`** (`3,745.5 ms`) | **-89.7% (9.67×)** |
+
+### Key `GetItem` & Home Browse Optimizations
+
+- **Fold `ItemCapabilities` into `GetItemDetailFor` + simplify `ordinaryItemSQL` predicates** (`internal/library/query.go`, `internal/library/item_capabilities.go`, `internal/server/items.go`, `images_dto.go`, `item_capabilities.go`): eliminates the duplicate `ItemCapabilitiesFor` round-trip (`5,219 ms` in B1) on `GET /emby/Users/{Id}/Items/{ItemId}` by evaluating download eligibility inline from already-read item/session/root facts and `mediaInfoCache`-decoded `Media`, and replaces redundant `directItemSQL` + extra/theme subqueries with `ordinaryItemSQL` across single-query `GetItem` and `ItemCapabilities` fast paths.
+- **Single-query `ListUserLibrariesFor` + linearizable epoch-cached `ImagesForCollectionFoldersFor`** (`internal/library/query.go`, `internal/library/images_store.go`): eliminates `BEGIN`/`COMMIT` + `beginUserReadSQL` (5 auxiliary `EXISTS` subqueries) on library listing and caches collection-folder artwork/collages in `nowPlayingCache` under two-fence `(auth_epoch, catalog_epoch)` linearizable promotion (`-89.7%` PG CPU/req on `/Views`).
+- **Single-query empty-state fast paths for `QueryResume` & global `NextUp`, plus `QueryLatest` parent/leaf-type folding & `mediaInfoCache` adoption** (`internal/library/userdata_query.go`, `nextup.go`, `latest.go`, `navigation.go`, `suggestions.go`, `similar.go`, `episode_playback_queue.go`): returns empty `Resume`/`NextUp` results in one cached index lookup (`user_item_data_resume_idx` / `user_item_data`), folds `QueryLatest` parent authorization with its 5-type leaf probe, and routes browse scanners through `Store.scanItem` to reuse `mediaInfoDecodeCache`.
+
 
 - **Lossless track-hint group-commit batching** (`internal/library/play_sessions_fastpath.go`, `internal/library/play_sessions_batcher.go`): removed the blanket `AudioStreamIndex != nil || SubtitleStreamIndex != nil` fast-path bail-out and routed unchanged `PlayerState` + track-hint `TimeUpdate` heartbeats into the two-lane adaptive `timeUpdateBatcher`. Inside PostgreSQL, every batched row authoritatively verifies `p.player_state @> r.patch`, `(auth_epoch, catalog_epoch)`, and (when `should_flush`) exact `user_item_data.remembered_{audio,subtitle}_stream_index`, `remembered_media_source_id`, and `remembered_media_stamp` under `FOR UPDATE` on `user_item_data`; any track switch, player-state mutation, or catalog/subtitle change transparently misses its row and falls back to full `ReportPlayback` without data loss.
 

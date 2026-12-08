@@ -129,7 +129,7 @@ func (s *Store) querySimilar(ctx context.Context, seedID string, query SimilarQu
 	defer rows.Close()
 	result := ItemResult{Items: make([]Item, 0)}
 	for rows.Next() {
-		item, err := scanItem(rows)
+		item, err := s.scanItem(rows)
 		if err != nil {
 			return ItemResult{}, fmt.Errorf("scan similar item: %w", err)
 		}
