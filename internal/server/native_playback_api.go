@@ -9,12 +9,13 @@ import (
 )
 
 type nativePlaybackCapabilitiesResponse struct {
-	NativePlaybackV1     bool `json:"NativePlaybackV1"`
-	DemuxedMultiAudioHLS bool `json:"DemuxedMultiAudioHLS"`
-	NativeFMP4Remux      bool `json:"NativeFMP4Remux"`
-	SignedMediaTickets   bool `json:"SignedMediaTickets"`
-	ClientPGSExternal    bool `json:"ClientPGSExternal"`
-	ClientASSExternal    bool `json:"ClientASSExternal"`
+	NativePlaybackV1         bool `json:"NativePlaybackV1"`
+	DemuxedMultiAudioHLS     bool `json:"DemuxedMultiAudioHLS"`
+	NativeFMP4Remux          bool `json:"NativeFMP4Remux"`
+	SignedMediaTickets       bool `json:"SignedMediaTickets"`
+	ClientPGSExternal        bool `json:"ClientPGSExternal"`
+	ClientASSExternal        bool `json:"ClientASSExternal"`
+	SingleRTTPlaybackSession bool `json:"SingleRTTPlaybackSession"`
 }
 
 type nativePlaybackTicketRequest struct {
@@ -34,16 +35,18 @@ type nativePlaybackTicketResponse struct {
 func (s *Server) registerNativePlaybackRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/playback/capabilities", s.requireEmby(s.nativePlaybackCapabilities))
 	mux.HandleFunc("POST /api/v1/playback/tickets", s.requireEmby(s.issueNativePlaybackTicket))
+	mux.HandleFunc("POST /api/v1/playback/session", s.requireEmby(s.createNativePlaybackSession))
 }
 
 func (s *Server) nativePlaybackCapabilities(w http.ResponseWriter, r *http.Request) {
 	jsonResponse(w, http.StatusOK, nativePlaybackCapabilitiesResponse{
-		NativePlaybackV1:     true,
-		DemuxedMultiAudioHLS: true,
-		NativeFMP4Remux:      true,
-		SignedMediaTickets:   true,
-		ClientPGSExternal:    true,
-		ClientASSExternal:    true,
+		NativePlaybackV1:         true,
+		DemuxedMultiAudioHLS:     true,
+		NativeFMP4Remux:          true,
+		SignedMediaTickets:       true,
+		ClientPGSExternal:        true,
+		ClientASSExternal:        true,
+		SingleRTTPlaybackSession: true,
 	})
 }
 

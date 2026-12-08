@@ -1,0 +1,782 @@
+openapi: 3.1.0
+info:
+  title: Goby Native API v1
+  version: 1.0.0
+  summary: Native playback bootstrap, scoped media ticket signing, and remote worker control plane APIs.
+  description: |
+    Goby's native `/api/v1` HTTP contract decouples modern media clients and
+    remote transcode/analysis workers from legacy Emby protocol chatter while
+    reusing Goby's core authorization, playback negotiation, and HMAC-SHA256
+    signing primitives.
+
+    All endpoints are served directly by Go's standard library `net/http` router.
+    Playback endpoints authenticate via standard Emby session tokens and issue
+    ephemeral path-scoped `?goby_ticket` tokens so media URLs never expose
+    long-lived `api_key` bearer tokens. Remote worker control endpoints
+    authenticate via mutual HMAC-SHA256 request signing with anti-replay
+    enforcement.
+servers:
+  - url: http://localhost:8096
+    description: Local development server
+tags:
+  - name: Playback
+    description: Native capability discovery, scoped media tickets, and single-RTT playback session bootstrap.
+  - name: Workers
+    description: Remote transcode and media-analysis worker registration, heartbeat, and lifecycle control.
+
+paths:
+  /api/v1/playback/capabilities:
+    get:
+      operationId: getNativePlaybackCapabilities
+      summary: Query server native playback capabilities
+      description: |
+        Returns feature flags advertising Goby's native playback extensions
+        (zero-FFmpeg CMAF/fMP4 remuxing, demuxed multi-audio HLS v7, ephemeral
+        signed media tickets, client-side ASS/PGS external delivery, and
+        single-RTT playback session bootstrap).
+      tags:
+        - Playback
+      security:
+        - EmbyTokenHeader: []
+        - MediaBrowserTokenHeader: []
+        - EmbyAuthorizationHeader: []
+      responses:
+        '200':
+          description: Native playback feature capabilities supported by this server.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NativePlaybackCapabilitiesResponse'
+        '401':
+          $ref: '#/components/responses/EmbyUnauthorized'
+
+  /api/v1/playback/tickets:
+    post:
+      operationId: issueNativePlaybackTicket
+      summary: Issue a path-scoped signed media ticket
+      description: |
+        Signs a stateless, ephemeral HMAC-SHA256 media ticket bound to the
+        authenticated session, user, item identifier, and explicit path prefix
+        under `/emby/Videos/{ItemId}/` or `/emby/Items/{ItemId}/Images/`.
+        Clients pass the returned token in the `?goby_ticket=` query parameter
+        when fetching streams, HLS manifests/segments, subtitles, or artwork.
+      tags:
+        - Playback
+      security:
+        - EmbyTokenHeader: []
+        - MediaBrowserTokenHeader: []
+        - EmbyAuthorizationHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NativePlaybackTicketRequest'
+      responses:
+        '200':
+          description: Signed ephemeral media ticket issued successfully.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NativePlaybackTicketResponse'
+        '400':
+          $ref: '#/components/responses/ApiBadRequest'
+        '401':
+          $ref: '#/components/responses/EmbyUnauthorized'
+        '415':
+          $ref: '#/components/responses/ApiUnsupportedMediaType'
+        '503':
+          $ref: '#/components/responses/ApiServiceUnavailable'
+
+  /api/v1/playback/session:
+    post:
+      operationId: createNativePlaybackSession
+      summary: Bootstrap a playback session in a single RTT
+      description: |
+        Replaces the multi-RTT Emby playback startup sequence (item detail,
+        PlaybackInfo negotiation, media ticket issuance, subtitle URL resolution,
+        and intro/credits marker fetches) with one authenticated request.
+
+        Enforces full user/library/policy authorization, negotiates `direct_play`,
+        `native_fmp4_hls`, or `transcode_hls`, registers the playback and HLS
+        sessions when needed, issues a path-scoped `?goby_ticket` under
+        `/emby/Videos/{ItemId}/` (or `/emby/Audio/{ItemId}/` for audio items),
+        and returns ready-to-play signed stream and external subtitle URLs
+        together with audio/subtitle track projections, resume position, and
+        intro/credits skip markers.
+      tags:
+        - Playback
+      security:
+        - EmbyTokenHeader: []
+        - MediaBrowserTokenHeader: []
+        - EmbyAuthorizationHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NativePlaybackSessionRequest'
+      responses:
+        '200':
+          description: Negotiated playback session with pre-signed media URLs.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NativePlaybackSessionResponse'
+        '400':
+          $ref: '#/components/responses/ApiBadRequest'
+        '401':
+          $ref: '#/components/responses/EmbyUnauthorized'
+        '403':
+          $ref: '#/components/responses/ApiForbidden'
+        '404':
+          $ref: '#/components/responses/ApiNotFound'
+        '415':
+          $ref: '#/components/responses/ApiUnsupportedMediaType'
+        '422':
+          description: No compatible playback stream is available for the requested item and client profile.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        '429':
+          description: Active playback session or stream concurrency limit reached.
+          headers:
+            Retry-After:
+              description: Suggested backoff interval in seconds.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        '503':
+          $ref: '#/components/responses/ApiServiceUnavailable'
+
+  /api/v1/workers/register:
+    post:
+      operationId: registerRemoteWorker
+      summary: Register a remote transcode/analysis worker
+      description: |
+        Registers or refreshes a remote `goby-worker` instance and its hardware
+        acceleration capabilities with the control plane. Query parameters are
+        rejected, payloads are bounded to 64 KiB, and `worker_id` must match the
+        authenticated `X-Goby-Worker-Id` header.
+      tags:
+        - Workers
+      security:
+        - WorkerHmacId: []
+          WorkerHmacTimestamp: []
+          WorkerHmacSignature: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WorkerRegistration'
+      responses:
+        '200':
+          description: Worker registered with the scheduler.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkerControlAck'
+        '400':
+          $ref: '#/components/responses/ApiBadRequest'
+        '401':
+          $ref: '#/components/responses/WorkerUnauthorized'
+        '403':
+          $ref: '#/components/responses/ApiForbidden'
+        '413':
+          $ref: '#/components/responses/ApiPayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/ApiUnsupportedMediaType'
+        '503':
+          $ref: '#/components/responses/ApiServiceUnavailable'
+
+  /api/v1/workers/heartbeat:
+    post:
+      operationId: heartbeatRemoteWorker
+      summary: Report remote worker health and slot utilization
+      description: |
+        Refreshes liveness and point-in-time slot utilization for an already
+        registered remote worker. Query parameters are rejected, payloads are
+        bounded to 64 KiB, and `worker_id` must match `X-Goby-Worker-Id`.
+      tags:
+        - Workers
+      security:
+        - WorkerHmacId: []
+          WorkerHmacTimestamp: []
+          WorkerHmacSignature: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WorkerHeartbeat'
+      responses:
+        '200':
+          description: Heartbeat accepted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkerControlAck'
+        '400':
+          $ref: '#/components/responses/ApiBadRequest'
+        '401':
+          $ref: '#/components/responses/WorkerUnauthorized'
+        '403':
+          $ref: '#/components/responses/ApiForbidden'
+        '404':
+          $ref: '#/components/responses/ApiNotFound'
+        '413':
+          $ref: '#/components/responses/ApiPayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/ApiUnsupportedMediaType'
+        '503':
+          $ref: '#/components/responses/ApiServiceUnavailable'
+
+  /api/v1/workers/{workerId}:
+    delete:
+      operationId: unregisterRemoteWorker
+      summary: Unregister a remote worker
+      description: |
+        Removes a remote worker from the active scheduler pool during graceful
+        shutdown. The request must carry an empty body, no query parameters,
+        and a `{workerId}` path parameter strictly equal to the authenticated
+        `X-Goby-Worker-Id` header.
+      tags:
+        - Workers
+      security:
+        - WorkerHmacId: []
+          WorkerHmacTimestamp: []
+          WorkerHmacSignature: []
+      parameters:
+        - name: workerId
+          in: path
+          required: true
+          description: Registered worker identifier matching `X-Goby-Worker-Id`.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+            pattern: '^[A-Za-z0-9._:-]+$'
+      responses:
+        '204':
+          description: Worker unregistered cleanly.
+        '400':
+          $ref: '#/components/responses/ApiBadRequest'
+        '401':
+          $ref: '#/components/responses/WorkerUnauthorized'
+        '403':
+          $ref: '#/components/responses/ApiForbidden'
+        '503':
+          $ref: '#/components/responses/ApiServiceUnavailable'
+
+components:
+  securitySchemes:
+    EmbyTokenHeader:
+      type: apiKey
+      in: header
+      name: X-Emby-Token
+      description: Authenticated Emby user session token.
+    MediaBrowserTokenHeader:
+      type: apiKey
+      in: header
+      name: X-MediaBrowser-Token
+      description: Alternate Emby/MediaBrowser session token header.
+    EmbyAuthorizationHeader:
+      type: apiKey
+      in: header
+      name: Authorization
+      description: 'Emby MediaBrowser authorization header containing `Token="..."`, `Client="..."`, `Device="..."`, and `DeviceId="..."`.'
+    WorkerHmacId:
+      type: apiKey
+      in: header
+      name: X-Goby-Worker-Id
+      description: Worker identifier bound into the HMAC-SHA256 request signature (`[A-Za-z0-9._:-]{1,128}`).
+    WorkerHmacTimestamp:
+      type: apiKey
+      in: header
+      name: X-Goby-Worker-Timestamp
+      description: Unix timestamp in seconds bound into the HMAC-SHA256 request signature (must be within ±30 seconds of server time).
+    WorkerHmacSignature:
+      type: apiKey
+      in: header
+      name: X-Goby-Worker-Signature
+      description: 'Hex-encoded 32-byte HMAC-SHA256 over `METHOD\nPATH\nTIMESTAMP\nWORKER_ID\nhex(SHA256(body))` using the shared secret (>= 32 bytes). Single-use within the replay window.'
+
+  responses:
+    EmbyUnauthorized:
+      description: Missing, invalid, or expired Emby session token.
+      content:
+        text/plain:
+          schema:
+            type: string
+            example: Access token is invalid or expired.
+    WorkerUnauthorized:
+      description: Missing, invalid, expired, or replayed worker HMAC-SHA256 signature.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiErrorResponse'
+    ApiBadRequest:
+      description: Malformed JSON or request field validation failure.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiErrorResponse'
+    ApiForbidden:
+      description: Authenticated principal is not permitted to perform this operation.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiErrorResponse'
+    ApiNotFound:
+      description: Requested resource was not found or is not visible to the caller.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiErrorResponse'
+    ApiPayloadTooLarge:
+      description: Request body exceeds the endpoint size limit.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiErrorResponse'
+    ApiUnsupportedMediaType:
+      description: Request `Content-Type` must be `application/json`.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiErrorResponse'
+    ApiServiceUnavailable:
+      description: Required subsystem (media tickets, remote worker runtime, or library store) is unavailable.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiErrorResponse'
+
+  schemas:
+    ApiErrorDetail:
+      type: object
+      required:
+        - Code
+        - Message
+      properties:
+        Code:
+          type: string
+          description: Machine-readable error code.
+        Message:
+          type: string
+          description: Human-readable error description.
+    ApiErrorResponse:
+      type: object
+      required:
+        - Error
+      properties:
+        Error:
+          $ref: '#/components/schemas/ApiErrorDetail'
+        RequestId:
+          type: string
+          description: Server correlation identifier for the failed request.
+
+    NativePlaybackCapabilitiesResponse:
+      type: object
+      required:
+        - NativePlaybackV1
+        - DemuxedMultiAudioHLS
+        - NativeFMP4Remux
+        - SignedMediaTickets
+        - ClientPGSExternal
+        - ClientASSExternal
+        - SingleRTTPlaybackSession
+      properties:
+        NativePlaybackV1:
+          type: boolean
+        DemuxedMultiAudioHLS:
+          type: boolean
+        NativeFMP4Remux:
+          type: boolean
+        SignedMediaTickets:
+          type: boolean
+        ClientPGSExternal:
+          type: boolean
+        ClientASSExternal:
+          type: boolean
+        SingleRTTPlaybackSession:
+          type: boolean
+
+    NativePlaybackTicketRequest:
+      type: object
+      required:
+        - ItemId
+        - PathPrefix
+      properties:
+        ItemId:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Target media item identifier.
+        PathPrefix:
+          type: string
+          description: Allowed media path prefix under `/emby/Videos/{ItemId}/` or `/emby/Items/{ItemId}/Images/`.
+          examples:
+            - /emby/Videos/movie-99/
+            - /emby/Items/movie-99/Images/
+        TtlSeconds:
+          type: integer
+          minimum: 1
+          maximum: 1800
+          default: 600
+          description: Ticket validity duration in seconds (default 600, bounds 1..1800).
+
+    NativePlaybackTicketResponse:
+      type: object
+      required:
+        - Ticket
+        - ItemId
+        - PathPrefix
+        - ExpiresUnix
+        - TtlSeconds
+      properties:
+        Ticket:
+          type: string
+          description: Base64url-encoded signed media ticket for use in `?goby_ticket=`.
+        ItemId:
+          type: string
+        PathPrefix:
+          type: string
+        ExpiresUnix:
+          type: integer
+          format: int64
+          description: UTC Unix timestamp (seconds) when the ticket expires.
+        TtlSeconds:
+          type: integer
+          minimum: 1
+          maximum: 1800
+
+    NativePlaybackSessionRequest:
+      type: object
+      required:
+        - ItemId
+      properties:
+        ItemId:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Target playable media item identifier.
+        MediaSourceId:
+          type: string
+          maxLength: 256
+          description: Optional media source identifier; defaults to the item's primary source.
+        AudioStreamIndex:
+          type: integer
+          description: Optional explicit audio stream index; falls back to remembered/preferred audio track when omitted.
+        SubtitleStreamIndex:
+          type: integer
+          description: Optional explicit subtitle stream index (`-1` disables subtitles); falls back to user preference when omitted.
+        MaxStreamingBitrate:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Optional client bitrate ceiling in bits per second.
+        SupportsNativeFMP4:
+          type: boolean
+          default: true
+          description: Indicates whether the client supports CMAF/fMP4 HLS playback (defaults to `true` when omitted).
+        SupportsClientASS:
+          type: boolean
+          default: false
+          description: Indicates client-side ASS/SSA rendering support (enables external `.ass` delivery without server burn-in).
+        SupportsClientPGS:
+          type: boolean
+          default: false
+          description: Indicates client-side PGS bitmap subtitle rendering support (enables external `.sup` delivery without server burn-in).
+        TicketTtlSeconds:
+          type: integer
+          minimum: 1
+          maximum: 1800
+          default: 600
+          description: Optional validity duration in seconds for the pre-signed `?goby_ticket` (default 600, bounds 1..1800).
+
+    NativePlaybackSessionTicket:
+      type: object
+      required:
+        - Ticket
+        - PathPrefix
+        - ExpiresUnix
+        - TtlSeconds
+      properties:
+        Ticket:
+          type: string
+          description: Signed ephemeral media ticket pre-applied to `StreamUrl` and external subtitle URLs.
+        PathPrefix:
+          type: string
+          description: Canonical path prefix authorized by the ticket (e.g., `/emby/Videos/{ItemId}/`).
+        ExpiresUnix:
+          type: integer
+          format: int64
+        TtlSeconds:
+          type: integer
+          minimum: 1
+          maximum: 1800
+
+    NativePlaybackAudioTrack:
+      type: object
+      required:
+        - Index
+        - DisplayTitle
+        - IsDefault
+        - IsSelected
+      properties:
+        Index:
+          type: integer
+        Language:
+          type: string
+        DisplayTitle:
+          type: string
+        Codec:
+          type: string
+        Channels:
+          type: integer
+        IsDefault:
+          type: boolean
+        IsSelected:
+          type: boolean
+
+    NativePlaybackSubtitleTrack:
+      type: object
+      required:
+        - Index
+        - DisplayTitle
+        - IsDefault
+        - IsForced
+        - IsExternal
+        - DeliveryMethod
+      properties:
+        Index:
+          type: integer
+        Language:
+          type: string
+        DisplayTitle:
+          type: string
+        Codec:
+          type: string
+        IsDefault:
+          type: boolean
+        IsForced:
+          type: boolean
+        IsExternal:
+          type: boolean
+        DeliveryMethod:
+          type: string
+          enum:
+            - External
+            - Embed
+            - Encode
+            - Hls
+        ExternalUrl:
+          type: string
+          description: Ready-to-fetch external subtitle URL pre-signed with `?goby_ticket=` when `DeliveryMethod` is `External`.
+
+    NativePlaybackMarker:
+      type: object
+      required:
+        - Type
+        - StartTicks
+        - EndTicks
+      properties:
+        Type:
+          type: string
+          enum:
+            - intro
+            - credits
+        StartTicks:
+          type: integer
+          format: int64
+          description: Interval start position in 100-nanosecond ticks.
+        EndTicks:
+          type: integer
+          format: int64
+          description: Interval end position in 100-nanosecond ticks.
+
+    NativePlaybackSessionResponse:
+      type: object
+      required:
+        - PlaySessionId
+        - ItemId
+        - MediaSourceId
+        - Container
+        - RunTimeTicks
+        - ResumePositionTicks
+        - PlaybackMode
+        - StreamUrl
+        - Ticket
+        - AudioTracks
+        - SubtitleTracks
+      properties:
+        PlaySessionId:
+          type: string
+        ItemId:
+          type: string
+        MediaSourceId:
+          type: string
+        Container:
+          type: string
+        RunTimeTicks:
+          type: integer
+          format: int64
+        ResumePositionTicks:
+          type: integer
+          format: int64
+        PlaybackMode:
+          type: string
+          enum:
+            - direct_play
+            - native_fmp4_hls
+            - transcode_hls
+        StreamUrl:
+          type: string
+          description: Ready-to-play direct stream or HLS master playlist URL pre-signed with `?goby_ticket=`.
+        Ticket:
+          $ref: '#/components/schemas/NativePlaybackSessionTicket'
+        AudioTracks:
+          type: array
+          items:
+            $ref: '#/components/schemas/NativePlaybackAudioTrack'
+        SubtitleTracks:
+          type: array
+          items:
+            $ref: '#/components/schemas/NativePlaybackSubtitleTrack'
+        Markers:
+          type: array
+          description: Optional intro and credits skip intervals when available for the media source.
+          items:
+            $ref: '#/components/schemas/NativePlaybackMarker'
+
+    HardwareCapabilities:
+      type: object
+      required:
+        - backends
+        - max_encode_slots
+        - max_analysis_slots
+      properties:
+        backends:
+          type: array
+          maxItems: 16
+          uniqueItems: true
+          items:
+            type: string
+            enum:
+              - vaapi
+              - qsv
+              - nvenc
+              - vulkan
+              - software
+        encoders:
+          type: array
+          maxItems: 256
+          uniqueItems: true
+          items:
+            type: string
+            maxLength: 64
+        decoders:
+          type: array
+          maxItems: 256
+          uniqueItems: true
+          items:
+            type: string
+            maxLength: 64
+        max_encode_slots:
+          type: integer
+          minimum: 0
+          maximum: 4096
+        max_analysis_slots:
+          type: integer
+          minimum: 0
+          maximum: 4096
+        ffmpeg_sha256:
+          type: string
+          pattern: '^[0-9a-fA-F]{64}$'
+          description: Optional SHA-256 hex digest of the worker's FFmpeg binary.
+
+    WorkerRegistration:
+      type: object
+      required:
+        - protocol_version
+        - worker_id
+        - base_url
+        - capabilities
+        - registered_at
+      properties:
+        protocol_version:
+          type: string
+          const: goby.worker.v1
+        worker_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: '^[A-Za-z0-9._:-]+$'
+        base_url:
+          type: string
+          format: uri
+          maxLength: 2048
+          description: HTTP or HTTPS worker base URL (no credentials, query string, fragment, or dot-segments).
+        capabilities:
+          $ref: '#/components/schemas/HardwareCapabilities'
+        registered_at:
+          type: string
+          format: date-time
+
+    WorkerHeartbeat:
+      type: object
+      required:
+        - worker_id
+        - active_encode
+        - active_analysis
+        - load_average
+        - healthy
+        - observed_at
+      properties:
+        worker_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: '^[A-Za-z0-9._:-]+$'
+        active_encode:
+          type: integer
+          minimum: 0
+          maximum: 4096
+        active_analysis:
+          type: integer
+          minimum: 0
+          maximum: 4096
+        load_average:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 1000000
+        healthy:
+          type: boolean
+        observed_at:
+          type: string
+          format: date-time
+
+    WorkerControlAck:
+      type: object
+      required:
+        - worker_id
+        - status
+        - heartbeat_ttl_seconds
+      properties:
+        worker_id:
+          type: string
+        status:
+          type: string
+          enum:
+            - registered
+            - ok
+        heartbeat_ttl_seconds:
+          type: integer
+          minimum: 1
