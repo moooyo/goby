@@ -48,7 +48,11 @@ func assertConvergenceDescendantCounts(t *testing.T, ctx context.Context, store 
 	}
 	// The old aggregate is an independent comparison inside the same snapshot;
 	// explicit expected counts also guard against a shared membership defect.
-	baseline := strings.ReplaceAll(statement, "count(leaf.id)", "count(DISTINCT leaf.id)")
+	target, replacement := "count(leaf.item_id)", "count(DISTINCT leaf.item_id)"
+	if collections {
+		target, replacement = "count(descendant.item_id)", "count(DISTINCT descendant.item_id)"
+	}
+	baseline := strings.ReplaceAll(statement, target, replacement)
 	if baseline == statement {
 		t.Fatal("descendant comparison lost its original DISTINCT aggregate")
 	}

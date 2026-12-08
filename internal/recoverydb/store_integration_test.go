@@ -130,7 +130,7 @@ func TestRecoveryDatabaseStoreIntegration(t *testing.T) {
 			var laterTableAbsent bool
 			if f.source.pool.QueryRow(f.ctx, `SELECT (SELECT max(version) FROM public.schema_migrations),
 				(SELECT value FROM public.server_settings WHERE key='legacy_fixture_setting'),
-				pg_catalog.to_regclass('public.devices') IS NULL`).Scan(&version, &witness, &laterTableAbsent) != nil || version != 1 || witness != "Legacy setting survives" || !laterTableAbsent {
+				pg_catalog.to_regclass('public.activity_entry_counts') IS NULL`).Scan(&version, &witness, &laterTableAbsent) != nil || version != 1 || witness != "Legacy setting survives" || !laterTableAbsent {
 				t.Fatal("pre-migration marker inspection changed legacy rows or applied later migrations")
 			}
 			f.assertNamespace(t, f.source, false)
