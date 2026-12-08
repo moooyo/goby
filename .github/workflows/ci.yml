@@ -79,16 +79,91 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - name: PostgreSQL 17 integration and race tests
+      - name: Install PostgreSQL 17 client tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y -qq postgresql-client-17
+      - name: PostgreSQL 17 integration and race tests (core & recovery)
         env:
           GOBY_TEST_DATABASE_URL: postgres://goby:goby-ci-password@127.0.0.1:5432/goby_test?sslmode=disable
         run: |
+          export PATH="/usr/lib/postgresql/17/bin:$PATH"
           go test -mod=readonly -race \
             ./internal/activity \
+            ./internal/backuppg \
             ./internal/database \
+            ./internal/diagnostics \
             ./internal/notifications \
             ./internal/providerconfig \
+            ./internal/recovery \
+            ./internal/recoverydb \
             ./internal/settings
+          go test -mod=readonly -race \
+            -run "TestClassifyHTTPSurface|TestRenderOpenMetricsFormat|TestServeLookupAndCPUProfileValidation|TestHTTPAdminObservabilityMetricsAndPprof|TestHTTPAdminSystemStatus" \
+            ./internal/server
+          go test -mod=readonly -race \
+            -run "BoundedCache|NowPlayingCache|ItemCap|LatestShape|RuntimeEpoch|Metrics" \
+            ./internal/library
+
+  postgres-integration-tasks:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: goby
+          POSTGRES_PASSWORD: goby-ci-password
+          POSTGRES_DB: goby_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -h 127.0.0.1 -p 5432 -U goby -d goby_test"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: PostgreSQL 17 tasks integration and race tests
+        env:
+          GOBY_TEST_DATABASE_URL: postgres://goby:goby-ci-password@127.0.0.1:5432/goby_test?sslmode=disable
+        run: go test -mod=readonly -race -timeout=10m ./internal/tasks
+
+  postgres-integration-identity:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: goby
+          POSTGRES_PASSWORD: goby-ci-password
+          POSTGRES_DB: goby_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -h 127.0.0.1 -p 5432 -U goby -d goby_test"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: PostgreSQL 17 identity full integration tests
+        env:
+          GOBY_TEST_DATABASE_URL: postgres://goby:goby-ci-password@127.0.0.1:5432/goby_test?sslmode=disable
+        run: go test -mod=readonly -timeout=15m ./internal/identity
+      - name: PostgreSQL 17 identity cache and concurrency race tests
+        env:
+          GOBY_TEST_DATABASE_URL: postgres://goby:goby-ci-password@127.0.0.1:5432/goby_test?sslmode=disable
+        run: go test -mod=readonly -race -timeout=5m -run "Cache|Epoch|Policy|Concurrency|Race" ./internal/identity
 
   packaging-and-release-scripts:
     runs-on: ubuntu-latest
@@ -99,6 +174,7 @@ jobs:
           node-version: "22"
       - name: OCI and Docker helper tests
         run: |
+          python3 deploy/oci/test_check_artifact.py
           python3 scripts/test-build-oci.py
           python3 scripts/test-build-oci-application.py
           python3 scripts/test-build-player-oci.py

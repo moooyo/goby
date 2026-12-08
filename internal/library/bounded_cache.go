@@ -22,6 +22,9 @@ type boundedCache[K comparable, V any] struct {
 	visited []uint32
 	free    []int
 	hand    int
+	hits    atomic.Uint64
+	misses  atomic.Uint64
+	clears  atomic.Uint64
 }
 
 func (c *boundedCache[K, V]) get(key K) (V, bool) {
@@ -29,6 +32,7 @@ func (c *boundedCache[K, V]) get(key K) (V, bool) {
 	idx, ok := c.index[key]
 	if !ok {
 		c.mu.RUnlock()
+		c.misses.Add(1)
 		var zero V
 		return zero, false
 	}
@@ -37,6 +41,7 @@ func (c *boundedCache[K, V]) get(key K) (V, bool) {
 		atomic.StoreUint32(&c.visited[idx], 1)
 	}
 	c.mu.RUnlock()
+	c.hits.Add(1)
 	return val, true
 }
 
@@ -120,6 +125,9 @@ func (c *boundedCache[K, V]) deleteFunc(match func(K, V) bool) {
 
 func (c *boundedCache[K, V]) clear() {
 	c.mu.Lock()
+	if len(c.index) > 0 {
+		c.clears.Add(1)
+	}
 	clear(c.index)
 	clear(c.slots)
 	c.slots = c.slots[:0]
@@ -134,4 +142,16 @@ func (c *boundedCache[K, V]) len() int {
 	n := len(c.index)
 	c.mu.RUnlock()
 	return n
+}
+
+func (c *boundedCache[K, V]) stats() CacheStats {
+	c.mu.RLock()
+	entries := len(c.index)
+	c.mu.RUnlock()
+	return CacheStats{
+		Entries:       entries,
+		Hits:          c.hits.Load(),
+		Misses:        c.misses.Load(),
+		Invalidations: c.clears.Load(),
+	}
 }

@@ -122,6 +122,7 @@ func (w *requestLogWriter) recordExternalWrite(status int, written int64, err er
 // function must itself be deferred so escaped panic values are rethrown intact.
 func (s *Server) beginRequestLogging(w http.ResponseWriter, r *http.Request) (*requestLogWriter, func()) {
 	response := &requestLogWriter{writer: w, started: time.Now()}
+	surface := s.observability.beginRequest(r.URL.Path)
 	return response, func() {
 		recovered := recover()
 		if recovered != nil {
@@ -140,6 +141,8 @@ func (s *Server) beginRequestLogging(w http.ResponseWriter, r *http.Request) (*r
 		if status == 0 && outcome != "aborted" {
 			status = http.StatusOK
 		}
+		elapsed := time.Since(response.started)
+		s.observability.finishRequest(surface, status, response.bytes, elapsed)
 		route := r.Pattern
 		if route == "" {
 			route = "unmatched"
@@ -150,7 +153,7 @@ func (s *Server) beginRequestLogging(w http.ResponseWriter, r *http.Request) (*r
 			}
 		}
 		attrs := []slog.Attr{
-			slog.String("route", route), slog.Int64("duration_ms", time.Since(response.started).Milliseconds()),
+			slog.String("route", route), slog.Int64("duration_ms", elapsed.Milliseconds()),
 			slog.Int64("bytes", response.bytes), slog.String("outcome", outcome),
 		}
 		if id, ok := r.Context().Value(requestIDKey).(string); ok {

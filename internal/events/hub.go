@@ -357,6 +357,30 @@ func (h *Hub) CountForUser(userID string) int {
 	return h.userCounts[userID]
 }
 
+// HubMetrics is a point-in-time snapshot of active WebSocket event subscriptions.
+type HubMetrics struct {
+	Connections    int
+	MaxConnections int
+	Users          int
+	Credentials    int
+	Sessions       int
+}
+
+func (h *Hub) Metrics() HubMetrics {
+	if h == nil {
+		return HubMetrics{}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return HubMetrics{
+		Connections:    len(h.subscribers),
+		MaxConnections: h.opts.MaxConnections,
+		Users:          len(h.userCounts),
+		Credentials:    len(h.credentialCounts),
+		Sessions:       len(h.sessionCounts),
+	}
+}
+
 // Close permanently rejects new subscriptions and discards all queued events.
 func (h *Hub) Close() error {
 	h.mu.Lock()

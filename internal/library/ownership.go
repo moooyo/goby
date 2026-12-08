@@ -26,6 +26,10 @@ type scanOwnership struct {
 	conn *pgxpool.Conn
 	key  int64
 
+	acquisitions atomic.Uint64
+	waitNanos    atomic.Uint64
+	waiting      atomic.Int64
+
 	// The dirty flag is set before the first private DDL is sent and never
 	// cleared. Even a failed or rolled-back initialization cannot return this
 	// physical session to an unrelated pool borrower.
@@ -176,7 +180,15 @@ func (s *Store) lockOwnedSession(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	ownership.waiting.Add(1)
+	waitStart := time.Now()
 	ownership.mu.Lock()
+	waited := time.Since(waitStart)
+	ownership.waiting.Add(-1)
+	ownership.acquisitions.Add(1)
+	if waited > 0 {
+		ownership.waitNanos.Add(uint64(waited.Nanoseconds()))
+	}
 	if ownership.conn == nil || ownership.lost.Load() {
 		ownership.mu.Unlock()
 		return ErrUnavailable

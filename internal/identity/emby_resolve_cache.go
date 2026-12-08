@@ -44,14 +44,17 @@ type embyResolveSlot struct {
 // visited is set. A secondary session index lets TouchClientSessionFromAddress
 // advance cached last_seen_at without allocating or scanning the cache.
 type embyResolveCache struct {
-	mu           sync.RWMutex
-	index        map[embyResolveKey]int
-	bySession    map[string][]*embyResolveEntry
-	slots        []embyResolveSlot
-	visited      []uint32
-	free         []int
-	hand         int
-	observedAuth atomic.Int64
+	mu            sync.RWMutex
+	index         map[embyResolveKey]int
+	bySession     map[string][]*embyResolveEntry
+	slots         []embyResolveSlot
+	visited       []uint32
+	free          []int
+	hand          int
+	observedAuth  atomic.Int64
+	hits          atomic.Uint64
+	misses        atomic.Uint64
+	invalidations atomic.Uint64
 }
 
 func newEmbyResolveCache() *embyResolveCache {
@@ -97,6 +100,7 @@ func (c *embyResolveCache) get(key embyResolveKey) (*embyResolveEntry, bool) {
 	idx, ok := c.index[key]
 	if !ok {
 		c.mu.RUnlock()
+		c.misses.Add(1)
 		return nil, false
 	}
 	val := c.slots[idx].val
@@ -104,6 +108,7 @@ func (c *embyResolveCache) get(key embyResolveKey) (*embyResolveEntry, bool) {
 		atomic.StoreUint32(&c.visited[idx], 1)
 	}
 	c.mu.RUnlock()
+	c.hits.Add(1)
 	return val, true
 }
 
@@ -177,6 +182,7 @@ func (c *embyResolveCache) delete(key embyResolveKey) {
 		c.slots[idx] = embyResolveSlot{}
 		c.visited[idx] = 0
 		c.free = append(c.free, idx)
+		c.invalidations.Add(1)
 	}
 	c.mu.Unlock()
 }
@@ -262,12 +268,17 @@ type authEpochBatch struct {
 // flight waits for the NEXT check, which starts strictly after the caller
 // arrived and therefore observes every DB commit preceding that arrival.
 type authEpochVerifier struct {
-	mu       sync.Mutex
-	inFlight bool
-	next     *authEpochBatch
+	mu        sync.Mutex
+	inFlight  bool
+	next      *authEpochBatch
+	checks    atomic.Uint64
+	coalesced atomic.Uint64
 }
 
 func (s *Store) queryAuthEpoch(ctx context.Context) authEpochResult {
+	if s.authEpochs != nil {
+		s.authEpochs.checks.Add(1)
+	}
 	var res authEpochResult
 	var row pgx.Row
 	if useIdentityCachedStatement(s.pool) {
@@ -308,12 +319,47 @@ func (s *Store) readAuthEpochLinearizable(ctx context.Context) (int64, error) {
 		v.next = batch
 	}
 	v.mu.Unlock()
+	v.coalesced.Add(1)
 	select {
 	case <-batch.done:
 		return batch.res.authEpoch, batch.res.err
 	case <-ctx.Done():
 		return 0, ctx.Err()
 	}
+}
+
+// ResolveCacheMetrics is a point-in-time snapshot of the Emby credential cache
+// and its linearizable auth-epoch verifier.
+type ResolveCacheMetrics struct {
+	Entries           int
+	Capacity          int
+	Hits              uint64
+	Misses            uint64
+	Invalidations     uint64
+	ObservedAuthEpoch int64
+	EpochChecks       uint64
+	EpochCoalesced    uint64
+}
+
+func (s *Store) ResolveCacheMetrics() ResolveCacheMetrics {
+	if s == nil {
+		return ResolveCacheMetrics{}
+	}
+	out := ResolveCacheMetrics{Capacity: embyResolveCacheLimit}
+	if s.embyCache != nil {
+		s.embyCache.mu.RLock()
+		out.Entries = len(s.embyCache.index)
+		s.embyCache.mu.RUnlock()
+		out.Hits = s.embyCache.hits.Load()
+		out.Misses = s.embyCache.misses.Load()
+		out.Invalidations = s.embyCache.invalidations.Load()
+		out.ObservedAuthEpoch = s.embyCache.observedAuth.Load()
+	}
+	if s.authEpochs != nil {
+		out.EpochChecks = s.authEpochs.checks.Load()
+		out.EpochCoalesced = s.authEpochs.coalesced.Load()
+	}
+	return out
 }
 
 func (s *Store) drainAuthEpochBatches(current *authEpochBatch) {

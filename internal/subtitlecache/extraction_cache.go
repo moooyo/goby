@@ -202,6 +202,41 @@ func (c *ExtractionCache) RetainedBytes() int {
 	return c.bytes
 }
 
+// Metrics is a point-in-time snapshot of the embedded subtitle extraction cache.
+type Metrics struct {
+	Entries    int
+	MaxEntries int
+	Bytes      int
+	MaxBytes   int
+	Queued     int
+	MaxQueue   int
+	InFlight   int
+}
+
+// Metrics reports current cache occupancy, queue depth, and active extractions.
+func (c *ExtractionCache) Metrics() Metrics {
+	if c == nil {
+		return Metrics{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	inFlight := len(c.inflightSources)
+	for _, entry := range c.entries {
+		if entry.running && inFlight == 0 {
+			inFlight++
+		}
+	}
+	return Metrics{
+		Entries:    len(c.entries),
+		MaxEntries: subtitleExtractionEntries,
+		Bytes:      c.bytes,
+		MaxBytes:   subtitleExtractionBytes,
+		Queued:     len(c.queue),
+		MaxQueue:   subtitleExtractionQueueSize,
+		InFlight:   inFlight,
+	}
+}
+
 // RunningReady returns the ready channel of the currently running extraction
 // for itemID, or nil if no extraction for itemID is actively running.
 func (c *ExtractionCache) RunningReady(itemID string) <-chan struct{} {

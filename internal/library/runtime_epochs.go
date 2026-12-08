@@ -3,6 +3,7 @@ package library
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -38,12 +39,15 @@ type runtimeEpochBatch struct {
 // flight waits for the NEXT check, which starts strictly after the caller
 // arrived and therefore observes every DB commit preceding that arrival.
 type runtimeEpochVerifier struct {
-	mu       sync.Mutex
-	inFlight bool
-	next     *runtimeEpochBatch
+	mu        sync.Mutex
+	inFlight  bool
+	next      *runtimeEpochBatch
+	checks    atomic.Uint64
+	coalesced atomic.Uint64
 }
 
 func (s *Store) queryRuntimeEpochs(ctx context.Context) runtimeEpochResult {
+	s.runtimeEpochs.checks.Add(1)
 	var res runtimeEpochResult
 	var row pgx.Row
 	if usePoolCachedStatement(s.pool) {
@@ -80,6 +84,7 @@ func (s *Store) readRuntimeEpochsLinearizable(ctx context.Context) (int64, int64
 		v.next = batch
 	}
 	v.mu.Unlock()
+	v.coalesced.Add(1)
 	select {
 	case <-batch.done:
 		return batch.res.authEpoch, batch.res.catalogEpoch, batch.res.err
