@@ -202,7 +202,6 @@ jobs:
         working-directory: ${{ matrix.app }}
         run: npm run typecheck
       - name: Unit tests (${{ matrix.app }})
-        if: matrix.app == 'web/admin'
         working-directory: ${{ matrix.app }}
         run: npm run test:unit
       - name: Production bundle build (${{ matrix.app }})
