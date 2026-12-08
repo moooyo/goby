@@ -230,6 +230,15 @@ func TestPackageIsolationBoundaries(t *testing.T) {
 			modulePath + "/internal/identity",
 			modulePath + "/internal/server",
 		},
+		// Stateless remote worker execution runtime: no DB, library, identity, or server coupling.
+		"internal/workerruntime": {
+			"database/sql",
+			"github.com/jackc/pgx",
+			modulePath + "/internal/database",
+			modulePath + "/internal/library",
+			modulePath + "/internal/identity",
+			modulePath + "/internal/server",
+		},
 		// Sandboxed declarative metadata provider extensions: stdlib + literaldial only, no OS, DB, or domain coupling.
 		"internal/providerext": {
 			"os",
