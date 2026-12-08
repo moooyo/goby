@@ -122,6 +122,14 @@ func nativeMultiAudioEligibleStreams(file library.MediaFile) []media.Stream {
 // playlist referencing independent video-only and per-track audio-only CMAF
 // media playlists.
 func renderNativeMultiAudioMasterPlaylist(videoTrack NativeVideoRendition, audioTracks []NativeAudioRendition, query string) string {
+	return renderNativeMultiAudioMasterPlaylistWithBase(videoTrack, audioTracks, "", query)
+}
+
+// renderNativeMultiAudioMasterPlaylistWithBase renders an RFC 8216 HLS v7
+// master playlist, prepending basePath to relative rendition URIs when
+// non-empty (for example, "hls2/{PlaylistId}/multiaudio/" when served from
+// /emby/Videos/{Id}/master.m3u8).
+func renderNativeMultiAudioMasterPlaylistWithBase(videoTrack NativeVideoRendition, audioTracks []NativeAudioRendition, basePath, query string) string {
 	cleanQuery := strings.TrimPrefix(strings.TrimSpace(query), "?")
 
 	var b strings.Builder
@@ -185,6 +193,9 @@ func renderNativeMultiAudioMasterPlaylist(videoTrack NativeVideoRendition, audio
 		if rawURI == "" {
 			rawURI = fmt.Sprintf("audio-%d/main.m3u8", uriIdx)
 		}
+		if basePath != "" && !strings.HasPrefix(rawURI, "/") {
+			rawURI = basePath + rawURI
+		}
 		uri := appendHLSQuery(rawURI, cleanQuery)
 
 		fmt.Fprintf(&b,
@@ -221,6 +232,9 @@ func renderNativeMultiAudioMasterPlaylist(videoTrack NativeVideoRendition, audio
 	videoURI := strings.TrimSpace(videoTrack.URI)
 	if videoURI == "" {
 		videoURI = "video/main.m3u8"
+	}
+	if basePath != "" && !strings.HasPrefix(videoURI, "/") {
+		videoURI = basePath + videoURI
 	}
 	videoURI = appendHLSQuery(videoURI, cleanQuery)
 

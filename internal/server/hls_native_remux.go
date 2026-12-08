@@ -740,9 +740,9 @@ func hlsNativeRemuxQuery(session *hlsSession, token string, start int64) string 
 		"PlaySessionId":  {session.key.scope.PlaySessionID},
 		"MediaSourceId":  {session.key.scope.SourceID},
 		"DeviceId":       {session.key.scope.DeviceID},
-		"api_key":        {token},
 		"StartTimeTicks": {strconv.FormatInt(start, 10)},
 	}
+	applyHLSAuthQuery(values, token)
 	for name, value := range hlsVideoEncodingQuery(session) {
 		values[name] = value
 	}
@@ -777,11 +777,74 @@ func (s *Server) authorizeNativeRemuxRequest(ctx context.Context, principal iden
 	return source, err
 }
 
+type hlsTicketManifestWriter struct {
+	dst    http.ResponseWriter
+	header http.Header
+	status int
+	buf    bytes.Buffer
+}
+
+func (w *hlsTicketManifestWriter) Header() http.Header         { return w.header }
+func (w *hlsTicketManifestWriter) Unwrap() http.ResponseWriter { return w.dst }
+func (w *hlsTicketManifestWriter) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+	}
+}
+func (w *hlsTicketManifestWriter) Write(p []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return w.buf.Write(p)
+}
+
+func rewriteEmptyAPIKeyToMediaTicket(body []byte, ticket string) []byte {
+	escaped := MediaTicketQueryParam + "=" + url.QueryEscape(ticket)
+	s := string(body)
+	var b strings.Builder
+	b.Grow(len(s) + 64)
+	for i := 0; i < len(s); {
+		if strings.HasPrefix(s[i:], "api_key=") {
+			prevOK := i > 0 && (s[i-1] == '?' || s[i-1] == '&')
+			end := i + len("api_key=")
+			nextOK := end == len(s) || s[end] == '&' || s[end] == '"' || s[end] == '\n' || s[end] == '\r'
+			if prevOK && nextOK {
+				b.WriteString(escaped)
+				i = end
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return []byte(b.String())
+}
+
 func (s *Server) hlsArtifactWithNativeRemux(audioOnly bool) http.HandlerFunc {
 	fallback := s.hlsArtifact(audioOnly)
 	return func(w http.ResponseWriter, r *http.Request) {
 		if s.tryServeNativeRemuxArtifact(w, r, audioOnly) {
 			return
+		}
+		if r.Method != http.MethodHead && strings.HasSuffix(r.PathValue("Artifact"), ".m3u8") {
+			if ticketAuth, ok := mediaTicketAuthFromContext(r.Context()); ok && ticketAuth.token != "" {
+				capture := &hlsTicketManifestWriter{dst: w, header: make(http.Header)}
+				fallback(capture, r)
+				if capture.status == 0 {
+					return
+				}
+				body := capture.buf.Bytes()
+				if capture.status == http.StatusOK && strings.Contains(strings.ToLower(capture.header.Get("Content-Type")), "mpegurl") {
+					body = rewriteEmptyAPIKeyToMediaTicket(body, ticketAuth.token)
+					capture.header.Set("Content-Length", strconv.Itoa(len(body)))
+				}
+				for k, vals := range capture.header {
+					w.Header()[k] = vals
+				}
+				w.WriteHeader(capture.status)
+				_, _ = w.Write(body)
+				return
+			}
 		}
 		fallback(w, r)
 	}
@@ -915,7 +978,7 @@ func (s *Server) tryServeNativeRemuxArtifact(w http.ResponseWriter, r *http.Requ
 		if audioOnly {
 			resource = "Audio"
 		}
-		token, _, _ := parseEmbyCredentials(r)
+		token := hlsRequestAuthToken(r)
 		basePath := "/emby/" + resource + "/" + url.PathEscape(session.key.scope.ItemID) + "/hls2/" + session.id + "/"
 		body := []byte(renderNativeRemuxPlaylistWithBase(state, basePath, hlsNativeRemuxQuery(session, token, start), start))
 		policyDelivered = true

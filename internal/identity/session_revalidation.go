@@ -35,6 +35,37 @@ func (s *Store) RevalidateSessionAuthority(ctx context.Context, previouslyAuthen
 	return revalidateSessionProjection(ctx, s.pool, previouslyAuthenticated, false)
 }
 
+// ResolveSessionByID resolves an active Emby login session (when userID is
+// non-empty) or active application-key session (when userID is empty) from a
+// trusted server-signed session identifier. Revoked, expired, disabled, or
+// policy-denied sessions are rejected with ErrUnauthorized.
+func (s *Store) ResolveSessionByID(ctx context.Context, sessionID, userID, peerIP string) (Principal, error) {
+	if s == nil || s.pool == nil || !validRevalidationID(sessionID) {
+		return Principal{}, ErrUnauthorized
+	}
+	if userID != "" {
+		return s.RevalidateSession(ctx, Principal{
+			Kind:      "emby",
+			SessionID: sessionID,
+			User:      User{ID: userID},
+			PeerIP:    peerIP,
+		})
+	}
+	principal, err := scanApplicationKeyPrincipal(s.pool.QueryRow(ctx, `SELECT k.id, a.id, c.id,
+		c.client_name, c.device_id, c.device_name, c.client_version, c.last_seen_at
+		FROM sessions a JOIN application_keys k ON k.credential_id = a.id
+		JOIN application_key_clients c ON c.credential_id = a.id
+			AND c.client_name = a.client_name AND c.device_id = a.device_id
+		WHERE a.id = $1 AND a.kind = 'application_key'
+		AND a.user_id IS NULL AND a.expires_at IS NULL AND a.revoked_at IS NULL`,
+		sessionID))
+	if err != nil {
+		return Principal{}, err
+	}
+	principal.PeerIP = peerIP
+	return principal, nil
+}
+
 type sessionRevalidationQuerier interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }

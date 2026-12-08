@@ -22,6 +22,7 @@ import (
 	"github.com/moooyo/goby/internal/identity"
 	"github.com/moooyo/goby/internal/library"
 	"github.com/moooyo/goby/internal/media"
+	"github.com/moooyo/goby/internal/playback"
 	"github.com/moooyo/goby/internal/transcode"
 )
 
@@ -502,6 +503,337 @@ func TestNativeMultiAudioSourceMutationAndUnsupportedFallback(t *testing.T) {
 		mux.ServeHTTP(rec, req)
 		if rec.Code != http.StatusUnsupportedMediaType {
 			t.Fatalf("unsupported multiaudio master.m3u8 status = %d, want 415 (body=%q)", rec.Code, rec.Body.String())
+		}
+	})
+}
+
+func TestMasterM3U8AutoMultiAudioDispatchWithMediaTicket(t *testing.T) {
+	extractQuotedURI := func(t *testing.T, manifest, contains string) string {
+		t.Helper()
+		for _, line := range strings.Split(manifest, "\n") {
+			if !strings.Contains(line, contains) {
+				continue
+			}
+			_, after, ok := strings.Cut(line, `URI="`)
+			if !ok {
+				continue
+			}
+			uri, _, ok := strings.Cut(after, `"`)
+			if ok && strings.Contains(uri, contains) {
+				return uri
+			}
+		}
+		t.Fatalf("could not find quoted URI containing %q in manifest:\n%s", contains, manifest)
+		return ""
+	}
+	extractBareLine := func(t *testing.T, manifest, contains string) string {
+		t.Helper()
+		for _, line := range strings.Split(manifest, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed != "" && !strings.HasPrefix(trimmed, "#") && strings.Contains(trimmed, contains) {
+				return trimmed
+			}
+		}
+		t.Fatalf("could not find bare URI line containing %q in manifest:\n%s", contains, manifest)
+		return ""
+	}
+	resolveRelative := func(t *testing.T, baseRaw, refRaw string) string {
+		t.Helper()
+		baseURL, err := url.Parse(baseRaw)
+		if err != nil {
+			t.Fatalf("parse base %q: %v", baseRaw, err)
+		}
+		refURL, err := url.Parse(refRaw)
+		if err != nil {
+			t.Fatalf("parse ref %q: %v", refRaw, err)
+		}
+		return baseURL.ResolveReference(refURL).String()
+	}
+
+	cases := []struct {
+		name          string
+		filename      string
+		build         func() []byte
+		infoContainer string
+		fileContainer string
+		etag          string
+		queryParam    string
+	}{
+		{
+			name:          "synthetic MP4 auto multi-audio with goby_ticket",
+			filename:      "auto_multi.mp4",
+			build:         func() []byte { return buildTestSyntheticMultiAudioMP4(false) },
+			infoContainer: "mov,mp4,m4a,3gp,3g2,mj2",
+			fileContainer: "mp4",
+			etag:          `"auto-ma-mp4-v1"`,
+			queryParam:    "GobyMultiAudio=true",
+		},
+		{
+			name:          "synthetic MKV auto multi-audio with goby_ticket",
+			filename:      "auto_multi.mkv",
+			build:         buildTestSyntheticMultiAudioMKV,
+			infoContainer: "matroska,webm",
+			fileContainer: "mkv",
+			etag:          `"auto-ma-mkv-v1"`,
+			queryParam:    "gobymultiaudio=TRUE",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			mediaPath := filepath.Join(dir, tc.filename)
+			if err := os.WriteFile(mediaPath, tc.build(), 0o600); err != nil {
+				t.Fatalf("write synthetic container: %v", err)
+			}
+
+			now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+			srv, _, session, _ := newNativeMultiAudioTestServer(t, mediaPath, tc.infoContainer, tc.fileContainer, tc.etag, &now)
+			session.output = playback.Source{
+				ItemID:        session.sourceFile.Item.ID,
+				MediaSourceID: session.sourceFile.SourceID,
+				ItemType:      session.sourceFile.Item.Type,
+				Info:          *session.sourceFile.Item.Media,
+			}
+
+			var sessionActive atomic.Bool
+			sessionActive.Store(true)
+			var dbLookups atomic.Int64
+			srv.mediaTickets.resolveSession = func(_ context.Context, sessionID, userID, _ string) (identity.Principal, error) {
+				dbLookups.Add(1)
+				if sessionActive.Load() && sessionID == session.principal.SessionID && userID == session.principal.User.ID {
+					return session.principal, nil
+				}
+				return identity.Principal{}, identity.ErrUnauthorized
+			}
+
+			mux := srv.Handler()
+			ticket, err := srv.mediaTickets.Issue(MediaTicketClaims{
+				SessionID:  session.principal.SessionID,
+				UserID:     session.principal.User.ID,
+				ItemID:     "item-1",
+				PathPrefix: "/emby/Videos/item-1/",
+			}, 5*time.Minute)
+			if err != nil {
+				t.Fatalf("Issue ticket: %v", err)
+			}
+
+			masterURL := "/emby/Videos/item-1/master.m3u8?GobyHlsId=" + url.QueryEscape(session.id) +
+				"&" + tc.queryParam + "&" + MediaTicketQueryParam + "=" + url.QueryEscape(ticket)
+			recMaster := httptest.NewRecorder()
+			mux.ServeHTTP(recMaster, httptest.NewRequest(http.MethodGet, masterURL, nil))
+			if recMaster.Code != http.StatusOK {
+				t.Fatalf("GET master.m3u8 status = %d, want 200 (body=%q)", recMaster.Code, recMaster.Body.String())
+			}
+			masterBody := recMaster.Body.String()
+			if strings.Contains(masterBody, "api_key=") {
+				t.Fatalf("ticket-authenticated master.m3u8 leaked api_key:\n%s", masterBody)
+			}
+			expectedPrefix := "hls2/" + session.id + "/multiaudio/"
+			for _, needle := range []string{
+				"#EXTM3U",
+				"#EXT-X-VERSION:7",
+				"#EXT-X-INDEPENDENT-SEGMENTS",
+				`URI="` + expectedPrefix + `audio-1/main.m3u8?`,
+				`URI="` + expectedPrefix + `audio-2/main.m3u8?`,
+				expectedPrefix + "video/main.m3u8?",
+				MediaTicketQueryParam + "=",
+			} {
+				if !strings.Contains(masterBody, needle) {
+					t.Fatalf("master.m3u8 missing %q:\n%s", needle, masterBody)
+				}
+			}
+			if lookups := dbLookups.Load(); lookups != 1 {
+				t.Fatalf("master.m3u8 should perform 1 session lookup, got %d", lookups)
+			}
+
+			// Follow video/main.m3u8 and audio-1/main.m3u8 emitted by master.m3u8
+			videoPLURL := resolveRelative(t, masterURL, extractBareLine(t, masterBody, expectedPrefix+"video/main.m3u8"))
+			audio1PLURL := resolveRelative(t, masterURL, extractQuotedURI(t, masterBody, expectedPrefix+"audio-1/main.m3u8"))
+
+			recVideoPL := httptest.NewRecorder()
+			mux.ServeHTTP(recVideoPL, httptest.NewRequest(http.MethodGet, videoPLURL, nil))
+			if recVideoPL.Code != http.StatusOK {
+				t.Fatalf("GET %s status = %d, want 200 (body=%q)", videoPLURL, recVideoPL.Code, recVideoPL.Body.String())
+			}
+			if strings.Contains(recVideoPL.Body.String(), "api_key=") {
+				t.Fatalf("video playlist leaked api_key:\n%s", recVideoPL.Body.String())
+			}
+
+			recAudio1PL := httptest.NewRecorder()
+			mux.ServeHTTP(recAudio1PL, httptest.NewRequest(http.MethodGet, audio1PLURL, nil))
+			if recAudio1PL.Code != http.StatusOK {
+				t.Fatalf("GET %s status = %d, want 200 (body=%q)", audio1PLURL, recAudio1PL.Code, recAudio1PL.Body.String())
+			}
+			if strings.Contains(recAudio1PL.Body.String(), "api_key=") {
+				t.Fatalf("audio-1 playlist leaked api_key:\n%s", recAudio1PL.Body.String())
+			}
+
+			// Fetch init.mp4 and seg0.m4s for both video and audio-1
+			videoInitURL := resolveRelative(t, videoPLURL, extractQuotedURI(t, recVideoPL.Body.String(), "init.mp4"))
+			videoSeg0URL := resolveRelative(t, videoPLURL, extractBareLine(t, recVideoPL.Body.String(), "seg0.m4s"))
+			audio1InitURL := resolveRelative(t, audio1PLURL, extractQuotedURI(t, recAudio1PL.Body.String(), "init.mp4"))
+			audio1Seg0URL := resolveRelative(t, audio1PLURL, extractBareLine(t, recAudio1PL.Body.String(), "seg0.m4s"))
+
+			for label, targetURL := range map[string]string{
+				"video/init.mp4":   videoInitURL,
+				"video/seg0.m4s":   videoSeg0URL,
+				"audio-1/init.mp4": audio1InitURL,
+				"audio-1/seg0.m4s": audio1Seg0URL,
+			} {
+				rec := httptest.NewRecorder()
+				mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, targetURL, nil))
+				if rec.Code != http.StatusOK {
+					t.Fatalf("GET %s (%s) status = %d, want 200 (body=%q)", label, targetURL, rec.Code, rec.Body.String())
+				}
+				switch label {
+				case "video/init.mp4":
+					_, hdlr, ts, _ := inspectMultiAudioInitSeg(t, rec.Body.Bytes())
+					if hdlr != "vide" || ts == 0 {
+						t.Fatalf("video/init.mp4 invalid: handler=%q ts=%d", hdlr, ts)
+					}
+				case "audio-1/init.mp4":
+					_, hdlr, ts, lang := inspectMultiAudioInitSeg(t, rec.Body.Bytes())
+					if hdlr != "soun" || ts == 0 || lang != "eng" {
+						t.Fatalf("audio-1/init.mp4 invalid: handler=%q ts=%d lang=%q", hdlr, ts, lang)
+					}
+				default:
+					seq, tid, _, samples := inspectMultiAudioMediaSeg(t, rec.Body.Bytes())
+					if seq != 1 || tid != 1 || samples == 0 {
+						t.Fatalf("%s invalid: seq=%d tid=%d samples=%d", label, seq, tid, samples)
+					}
+				}
+			}
+
+			// All hls2/{PlaylistId}/multiaudio/... requests must hit the zero-DB fast path.
+			if lookups := dbLookups.Load(); lookups != 1 {
+				t.Fatalf("expected 0 extra session DB lookups for hls2 multiaudio routes, got total %d", lookups)
+			}
+
+			// Revoked session must be rejected with 401 on master.m3u8.
+			sessionActive.Store(false)
+			recRevoked := httptest.NewRecorder()
+			mux.ServeHTTP(recRevoked, httptest.NewRequest(http.MethodGet, masterURL, nil))
+			if recRevoked.Code != http.StatusUnauthorized {
+				t.Fatalf("revoked session master.m3u8 status = %d, want 401 (body=%q)", recRevoked.Code, recRevoked.Body.String())
+			}
+		})
+	}
+
+	t.Run("without GobyMultiAudio preserves standard single-audio master.m3u8", func(t *testing.T) {
+		dir := t.TempDir()
+		mp4Path := filepath.Join(dir, "standard_master.mp4")
+		if err := os.WriteFile(mp4Path, buildTestSyntheticMultiAudioMP4(false), 0o600); err != nil {
+			t.Fatalf("write mp4: %v", err)
+		}
+		now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+		srv, _, session, _ := newNativeMultiAudioTestServer(t, mp4Path, "mov,mp4", "mp4", `"std-ma-v1"`, &now)
+		session.output = playback.Source{
+			ItemID:        session.sourceFile.Item.ID,
+			MediaSourceID: session.sourceFile.SourceID,
+			ItemType:      session.sourceFile.Item.Type,
+			Info:          *session.sourceFile.Item.Media,
+		}
+		srv.mediaTickets.resolveSession = func(_ context.Context, sessionID, userID, _ string) (identity.Principal, error) {
+			if sessionID == session.principal.SessionID && userID == session.principal.User.ID {
+				return session.principal, nil
+			}
+			return identity.Principal{}, identity.ErrUnauthorized
+		}
+
+		mux := srv.Handler()
+		ticket, err := srv.mediaTickets.Issue(MediaTicketClaims{
+			SessionID:  session.principal.SessionID,
+			UserID:     session.principal.User.ID,
+			ItemID:     "item-1",
+			PathPrefix: "/emby/Videos/item-1/",
+		}, 5*time.Minute)
+		if err != nil {
+			t.Fatalf("Issue ticket: %v", err)
+		}
+
+		for _, extra := range []string{"", "&GobyMultiAudio=false"} {
+			masterURL := "/emby/Videos/item-1/master.m3u8?GobyHlsId=" + url.QueryEscape(session.id) +
+				extra + "&" + MediaTicketQueryParam + "=" + url.QueryEscape(ticket)
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, masterURL, nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET standard master.m3u8 (%q) status = %d, want 200 (body=%q)", extra, rec.Code, rec.Body.String())
+			}
+			body := rec.Body.String()
+			if strings.Contains(body, "multiaudio/") || strings.Contains(body, "#EXT-X-MEDIA:TYPE=AUDIO") {
+				t.Fatalf("standard master.m3u8 unexpectedly emitted multi-audio:\n%s", body)
+			}
+			if strings.Contains(body, "api_key=") {
+				t.Fatalf("ticket-authenticated standard master.m3u8 leaked api_key:\n%s", body)
+			}
+			wantChild := "/emby/Videos/item-1/hls2/" + session.id + "/main.m3u8?"
+			if !strings.Contains(body, wantChild) || !strings.Contains(body, MediaTicketQueryParam+"=") {
+				t.Fatalf("standard master.m3u8 missing %q or goby_ticket:\n%s", wantChild, body)
+			}
+
+			// Following the single-audio main.m3u8 URL works with goby_ticket and zero api_key.
+			mainURL := extractBareLine(t, body, wantChild)
+			recMain := httptest.NewRecorder()
+			mux.ServeHTTP(recMain, httptest.NewRequest(http.MethodGet, mainURL, nil))
+			if recMain.Code != http.StatusOK {
+				t.Fatalf("GET single-audio main.m3u8 status = %d, want 200 (body=%q)", recMain.Code, recMain.Body.String())
+			}
+			mainBody := recMain.Body.String()
+			if strings.Contains(mainBody, "api_key=") {
+				t.Fatalf("single-audio main.m3u8 leaked api_key:\n%s", mainBody)
+			}
+			if !strings.Contains(mainBody, "init.mp4?") || !strings.Contains(mainBody, "seg0.m4s?") || !strings.Contains(mainBody, MediaTicketQueryParam+"=") {
+				t.Fatalf("single-audio main.m3u8 missing init/seg0/goby_ticket:\n%s", mainBody)
+			}
+		}
+	})
+
+	t.Run("GobyMultiAudio=true on fragmented MP4 falls back cleanly to standard master.m3u8", func(t *testing.T) {
+		dir := t.TempDir()
+		fragPath := filepath.Join(dir, "frag_auto.mp4")
+		if err := os.WriteFile(fragPath, buildTestSyntheticMultiAudioMP4(true), 0o600); err != nil {
+			t.Fatalf("write fragmented mp4: %v", err)
+		}
+		now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+		srv, _, session, _ := newNativeMultiAudioTestServer(t, fragPath, "mov,mp4", "mp4", `"frag-auto-v1"`, &now)
+		session.output = playback.Source{
+			ItemID:        session.sourceFile.Item.ID,
+			MediaSourceID: session.sourceFile.SourceID,
+			ItemType:      session.sourceFile.Item.Type,
+			Info:          *session.sourceFile.Item.Media,
+		}
+		srv.mediaTickets.resolveSession = func(_ context.Context, sessionID, userID, _ string) (identity.Principal, error) {
+			if sessionID == session.principal.SessionID && userID == session.principal.User.ID {
+				return session.principal, nil
+			}
+			return identity.Principal{}, identity.ErrUnauthorized
+		}
+
+		mux := srv.Handler()
+		ticket, err := srv.mediaTickets.Issue(MediaTicketClaims{
+			SessionID:  session.principal.SessionID,
+			UserID:     session.principal.User.ID,
+			ItemID:     "item-1",
+			PathPrefix: "/emby/Videos/item-1/",
+		}, 5*time.Minute)
+		if err != nil {
+			t.Fatalf("Issue ticket: %v", err)
+		}
+
+		masterURL := "/emby/Videos/item-1/master.m3u8?GobyHlsId=" + url.QueryEscape(session.id) +
+			"&GobyMultiAudio=true&" + MediaTicketQueryParam + "=" + url.QueryEscape(ticket)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, masterURL, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET fallback master.m3u8 status = %d, want 200 (body=%q)", rec.Code, rec.Body.String())
+		}
+		body := rec.Body.String()
+		if strings.Contains(body, "multiaudio/") || strings.Contains(body, "api_key=") {
+			t.Fatalf("fallback master.m3u8 should be single-audio with goby_ticket:\n%s", body)
+		}
+		if !strings.Contains(body, "/emby/Videos/item-1/hls2/"+session.id+"/main.m3u8?") || !strings.Contains(body, MediaTicketQueryParam+"=") {
+			t.Fatalf("fallback master.m3u8 missing standard child playlist URL:\n%s", body)
 		}
 	})
 }

@@ -21,11 +21,19 @@ import (
 // A filename here is a delivery alias, never a filesystem lookup argument.
 func (s *Server) registerStreamRoutes(mux *http.ServeMux) {
 	for _, resource := range []string{"Videos", "Audio"} {
-		handler := s.requireEmby(s.videoStream)
+		var handler http.HandlerFunc
 		if resource == "Videos" {
-			handler = s.directVideoStreamWithFastPath(handler)
+			standard := s.requireEmbyOrMediaTicket(s.videoStream)
+			fastPath := s.directVideoStreamWithFastPath(standard)
+			handler = func(w http.ResponseWriter, r *http.Request) {
+				if _, present, _ := extractMediaTicketQueryParam(r); present {
+					standard(w, r)
+					return
+				}
+				fastPath(w, r)
+			}
 		} else {
-			handler = s.requireEmby(s.audioStream)
+			handler = s.requireEmbyOrMediaTicket(s.audioStream)
 		}
 		for _, base := range []string{"/emby/" + resource, "/emby/" + strings.ToLower(resource), "/" + resource, "/" + strings.ToLower(resource)} {
 			mux.HandleFunc("GET "+base+"/{Id}/stream", handler)

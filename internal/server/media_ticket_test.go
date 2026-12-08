@@ -2,11 +2,21 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/moooyo/goby/internal/identity"
+	"github.com/moooyo/goby/internal/transcode"
 )
 
 func TestMediaTicketRoundTripAndTTLBounds(t *testing.T) {
@@ -209,5 +219,227 @@ func TestMediaTicketExactPathPrefixMatching(t *testing.T) {
 	}
 	if _, err := signer.VerifyPath(exactToken, "/emby/Items/item-1/Images/PrimaryEvil", baseTime); !errors.Is(err, ErrMediaTicketPathDenied) {
 		t.Fatalf("prefix confusion should be denied, got %v", err)
+	}
+}
+
+func TestMediaTicketAuthAcrossMediaRoutes(t *testing.T) {
+	baseTime := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	now := baseTime
+	signer, err := newMediaTicketSigner()
+	if err != nil {
+		t.Fatalf("newMediaTicketSigner: %v", err)
+	}
+	signer.now = func() time.Time { return now }
+
+	expectedPrincipal := identity.Principal{
+		User:      identity.User{ID: "user-1", Policy: []byte(`{}`)},
+		SessionID: "sess-1",
+		Kind:      "emby",
+		PeerIP:    "127.0.0.1",
+		Client:    identity.Client{DeviceID: "dev-1"},
+	}
+
+	var sessionActive atomic.Bool
+	sessionActive.Store(true)
+	signer.resolveSession = func(_ context.Context, sessionID, userID, _ string) (identity.Principal, error) {
+		if sessionActive.Load() && sessionID == expectedPrincipal.SessionID && userID == expectedPrincipal.User.ID {
+			return expectedPrincipal, nil
+		}
+		return identity.Principal{}, identity.ErrUnauthorized
+	}
+
+	srv := &Server{
+		log:           slog.New(slog.NewTextHandler(io.Discard, nil)),
+		observability: newObservabilityRuntime(),
+		mediaTickets:  signer,
+	}
+
+	mux := http.NewServeMux()
+	okHandler := srv.requireEmbyOrMediaTicket(func(w http.ResponseWriter, r *http.Request) {
+		p, ok := r.Context().Value(principalKey).(identity.Principal)
+		if !ok || p.SessionID != expectedPrincipal.SessionID || p.User.ID != expectedPrincipal.User.ID {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		if ta, ok := mediaTicketAuthFromContext(r.Context()); !ok || ta.token == "" {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("GET /emby/Videos/{Id}/master.m3u8", okHandler)
+	mux.HandleFunc("GET /emby/Videos/{Id}/stream", okHandler)
+	mux.HandleFunc("GET /emby/Videos/{Id}/{StreamFileName}", okHandler)
+	mux.HandleFunc("GET /emby/Videos/{Id}/{MediaSourceId}/Subtitles/{Index}/{StartPositionTicks}/{SubtitleFileName}", okHandler)
+
+	videoTicket, err := signer.Issue(MediaTicketClaims{
+		SessionID:  expectedPrincipal.SessionID,
+		UserID:     expectedPrincipal.User.ID,
+		ItemID:     "item-1",
+		PathPrefix: "/emby/Videos/item-1/",
+	}, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("Issue video ticket: %v", err)
+	}
+
+	routes := []string{
+		"/emby/Videos/item-1/master.m3u8",
+		"/emby/Videos/item-1/stream",
+		"/emby/Videos/item-1/stream.mp4",
+		"/emby/Videos/item-1/src-1/Subtitles/2/0/stream.vtt",
+	}
+
+	// 1. Valid ticket succeeds across Videos/HLS/DirectPlay/Subtitles routes.
+	for _, path := range routes {
+		req := httptest.NewRequest(http.MethodGet, path+"?"+MediaTicketQueryParam+"="+url.QueryEscape(videoTicket), nil)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s with valid ticket status = %d, want 200", path, rec.Code)
+		}
+	}
+
+	// 2. Wrong ItemID in ticket claims returns 401 even when PathPrefix matches.
+	wrongItemTicket, err := signer.Issue(MediaTicketClaims{
+		SessionID:  expectedPrincipal.SessionID,
+		UserID:     expectedPrincipal.User.ID,
+		ItemID:     "item-other",
+		PathPrefix: "/emby/Videos/item-1/",
+	}, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("Issue wrong-item ticket: %v", err)
+	}
+	for _, path := range routes {
+		req := httptest.NewRequest(http.MethodGet, path+"?"+MediaTicketQueryParam+"="+url.QueryEscape(wrongItemTicket), nil)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("GET %s with wrong item ID status = %d, want 401", path, rec.Code)
+		}
+	}
+
+	// 3. Wrong PathPrefix returns 401.
+	narrowTicket, err := signer.Issue(MediaTicketClaims{
+		SessionID:  expectedPrincipal.SessionID,
+		UserID:     expectedPrincipal.User.ID,
+		ItemID:     "item-1",
+		PathPrefix: "/emby/Videos/item-1/hls2/",
+	}, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("Issue narrow ticket: %v", err)
+	}
+	for _, path := range routes {
+		req := httptest.NewRequest(http.MethodGet, path+"?"+MediaTicketQueryParam+"="+url.QueryEscape(narrowTicket), nil)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("GET %s with mismatched PathPrefix status = %d, want 401", path, rec.Code)
+		}
+	}
+
+	// 4. Tampered signature returns 401 and never downgrades even when api_key is present.
+	payloadB64, sigB64, _ := strings.Cut(videoTicket, ".")
+	rawSig, _ := base64.RawURLEncoding.DecodeString(sigB64)
+	rawSig[len(rawSig)-1] ^= 0x01
+	tampered := payloadB64 + "." + base64.RawURLEncoding.EncodeToString(rawSig)
+	for _, path := range routes {
+		req := httptest.NewRequest(http.MethodGet, path+"?"+MediaTicketQueryParam+"="+url.QueryEscape(tampered)+"&api_key=some-token", nil)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("GET %s with tampered ticket status = %d, want 401", path, rec.Code)
+		}
+	}
+
+	// 5. Revoked/disabled session returns 401 across all general routes.
+	sessionActive.Store(false)
+	for _, path := range routes {
+		req := httptest.NewRequest(http.MethodGet, path+"?"+MediaTicketQueryParam+"="+url.QueryEscape(videoTicket), nil)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("GET %s with revoked session status = %d, want 401", path, rec.Code)
+		}
+	}
+
+	// 6. Expired ticket returns 401 even after session becomes active again.
+	sessionActive.Store(true)
+	now = baseTime.Add(6 * time.Minute)
+	for _, path := range routes {
+		req := httptest.NewRequest(http.MethodGet, path+"?"+MediaTicketQueryParam+"="+url.QueryEscape(videoTicket), nil)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("GET %s with expired ticket status = %d, want 401", path, rec.Code)
+		}
+	}
+
+	// 7. Verify actual Server.Handler() route wiring for streams, subtitles, and HLS.
+	now = baseTime
+	realMux := srv.Handler()
+	realRoutes := []string{
+		"/emby/Videos/item-1/master.m3u8",
+		"/emby/Videos/item-1/main.m3u8",
+		"/emby/Videos/item-1/stream",
+		"/emby/Videos/item-1/stream.mp4",
+		"/emby/Videos/item-1/src-1/Subtitles/2/stream.vtt",
+		"/emby/Videos/item-1/src-1/Subtitles/2/0/stream.vtt",
+	}
+	sessionActive.Store(false)
+	for _, path := range realRoutes {
+		for label, rawQuery := range map[string]string{
+			"revoked":      MediaTicketQueryParam + "=" + url.QueryEscape(videoTicket),
+			"wrong_item":   MediaTicketQueryParam + "=" + url.QueryEscape(wrongItemTicket),
+			"wrong_prefix": MediaTicketQueryParam + "=" + url.QueryEscape(narrowTicket),
+			"tampered":     MediaTicketQueryParam + "=" + url.QueryEscape(tampered) + "&api_key=ignored-token",
+		} {
+			req := httptest.NewRequest(http.MethodGet, path+"?"+rawQuery, nil)
+			rec := httptest.NewRecorder()
+			realMux.ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("Server.Handler() GET %s (%s) status = %d, want 401", path, label, rec.Code)
+			}
+		}
+	}
+}
+
+func TestHLSURLAuthPropagationAndManifestRewrite(t *testing.T) {
+	session := &hlsSession{
+		id: "sess-abc",
+		key: hlsKey{
+			scope: transcode.Scope{
+				ItemID:        "item-1",
+				SourceID:      "src-1",
+				PlaySessionID: "play-1",
+				DeviceID:      "dev-1",
+			},
+		},
+	}
+
+	ticketURL := hlsSessionURL(session, "Videos", "main.m3u8", hlsMediaTicketTokenPrefix+"tok.sig", 0)
+	if strings.Contains(ticketURL, "api_key=") {
+		t.Fatalf("hlsSessionURL leaked api_key for media ticket: %s", ticketURL)
+	}
+	if !strings.Contains(ticketURL, MediaTicketQueryParam+"=tok.sig") {
+		t.Fatalf("hlsSessionURL missing goby_ticket: %s", ticketURL)
+	}
+
+	embyURL := hlsSessionURL(session, "Videos", "main.m3u8", "emby-token", 0)
+	if !strings.Contains(embyURL, "api_key=emby-token") || strings.Contains(embyURL, MediaTicketQueryParam+"=") {
+		t.Fatalf("hlsSessionURL broke standard api_key URL: %s", embyURL)
+	}
+
+	nativeQuery := hlsNativeRemuxQuery(session, hlsMediaTicketTokenPrefix+"tok.sig", 0)
+	if strings.Contains(nativeQuery, "api_key=") || !strings.Contains(nativeQuery, MediaTicketQueryParam+"=tok.sig") {
+		t.Fatalf("hlsNativeRemuxQuery mismatch for media ticket: %s", nativeQuery)
+	}
+
+	manifest := "#EXTM3U\n#EXT-X-MAP:URI=\"/emby/Videos/item-1/hls2/sess-abc/init.mp4?DeviceId=dev-1&api_key=\"\n#EXTINF:4.0,\n/emby/Videos/item-1/hls2/sess-abc/segment-000000.m4s?DeviceId=dev-1&api_key=&GobyHlsProducerId=p1\n"
+	rewritten := string(rewriteEmptyAPIKeyToMediaTicket([]byte(manifest), "tok.sig"))
+	if strings.Contains(rewritten, "api_key=") {
+		t.Fatalf("rewriteEmptyAPIKeyToMediaTicket left api_key= behind:\n%s", rewritten)
+	}
+	if strings.Count(rewritten, MediaTicketQueryParam+"=tok.sig") != 2 {
+		t.Fatalf("rewriteEmptyAPIKeyToMediaTicket expected 2 ticket occurrences:\n%s", rewritten)
 	}
 }

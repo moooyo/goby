@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -13,6 +14,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/moooyo/goby/internal/identity"
 )
 
 // MediaTicketQueryParam is the query parameter name carrying a signed
@@ -50,8 +53,9 @@ type MediaTicketClaims struct {
 // database, so server restarts or generation switches automatically invalidate
 // all previously issued tickets.
 type mediaTicketSigner struct {
-	key [mediaTicketKeyBytes]byte
-	now func() time.Time
+	key            [mediaTicketKeyBytes]byte
+	now            func() time.Time
+	resolveSession func(ctx context.Context, sessionID, userID, peerIP string) (identity.Principal, error)
 }
 
 func newMediaTicketSigner() (*mediaTicketSigner, error) {
@@ -215,6 +219,30 @@ func isSafeMediaTicketPath(p string) bool {
 	return true
 }
 
+func containsCaseInsensitiveASCII(s, lowerSubstr string) bool {
+	n := len(lowerSubstr)
+	if n == 0 || len(s) < n {
+		return false
+	}
+	for i := 0; i <= len(s)-n; i++ {
+		matched := true
+		for j := 0; j < n; j++ {
+			c := s[i+j]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != lowerSubstr[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
 // extractMediaTicketQueryParam inspects r.URL.RawQuery for a case-insensitive
 // goby_ticket parameter. It returns (token, present, valid) where present is
 // true whenever any goby_ticket query entry was supplied, and valid is true
@@ -223,10 +251,14 @@ func extractMediaTicketQueryParam(r *http.Request) (string, bool, bool) {
 	if r == nil || r.URL == nil || r.URL.RawQuery == "" {
 		return "", false, false
 	}
-	parsed, err := url.ParseQuery(r.URL.RawQuery)
+	raw := r.URL.RawQuery
+	if strings.IndexByte(raw, '%') < 0 && !containsCaseInsensitiveASCII(raw, MediaTicketQueryParam) {
+		return "", false, false
+	}
+	parsed, err := url.ParseQuery(raw)
 	if err != nil {
 		// Detect whether the malformed query attempted to carry a media ticket.
-		if strings.Contains(strings.ToLower(r.URL.RawQuery), MediaTicketQueryParam+"=") {
+		if strings.Contains(strings.ToLower(raw), MediaTicketQueryParam+"=") {
 			return "", true, false
 		}
 		return "", false, false
@@ -270,4 +302,37 @@ func (s *Server) authenticateMediaTicketRequest(r *http.Request) (MediaTicketCla
 		return MediaTicketClaims{}, false
 	}
 	return claims, true
+}
+
+// resolveMediaTicketPrincipal resolves the live authenticated Principal for
+// verified media ticket claims. When the request addresses an active HLS
+// playlist session, it uses the in-memory HLS session binding without a
+// database round-trip; otherwise (master.m3u8, main.m3u8, DirectPlay /stream,
+// and Subtitles), it revalidates the live session against the identity store
+// so revoked, expired, or disabled sessions are strictly rejected.
+func (s *Server) resolveMediaTicketPrincipal(ctx context.Context, r *http.Request, claims MediaTicketClaims) (identity.Principal, error) {
+	if s == nil || r == nil {
+		return identity.Principal{}, identity.ErrUnauthorized
+	}
+	itemID := r.PathValue("Id")
+	if itemID == "" || claims.ItemID != itemID {
+		return identity.Principal{}, identity.ErrUnauthorized
+	}
+	if playlistID := r.PathValue("PlaylistId"); playlistID != "" && s.hls != nil {
+		if session, err := s.hls.findByMediaTicket(playlistID, claims, itemID); err == nil && session != nil {
+			return session.principal, nil
+		}
+	}
+	peer := s.policyClientAddress(r)
+	if s.mediaTickets != nil && s.mediaTickets.resolveSession != nil {
+		return s.mediaTickets.resolveSession(ctx, claims.SessionID, claims.UserID, peer)
+	}
+	if s.identity == nil {
+		return identity.Principal{}, identity.ErrUnauthorized
+	}
+	users, err := s.identity.ForPlaybackControl(ctx)
+	if err != nil {
+		return identity.Principal{}, err
+	}
+	return users.ResolveSessionByID(ctx, claims.SessionID, claims.UserID, peer)
 }

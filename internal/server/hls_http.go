@@ -18,10 +18,10 @@ import (
 
 func (s *Server) registerHLSRoutes(mux *http.ServeMux) {
 	for _, kind := range []string{"Videos", "Audio"} {
-		mux.HandleFunc("GET /emby/"+kind+"/{Id}/master.m3u8", s.requireEmby(s.hlsPlaylist(kind == "Audio", true)))
-		mux.HandleFunc("GET /emby/"+kind+"/{Id}/main.m3u8", s.requireEmby(s.hlsPlaylist(kind == "Audio", false)))
-		mux.HandleFunc("GET /emby/"+kind+"/{Id}/hls1/{PlaylistId}/{SegmentFile}", s.requireEmby(s.hlsSegment(kind == "Audio")))
-		mux.HandleFunc("GET /emby/"+kind+"/{Id}/hls2/{PlaylistId}/{Artifact}", s.requireEmby(s.hlsArtifactWithNativeRemux(kind == "Audio")))
+		mux.HandleFunc("GET /emby/"+kind+"/{Id}/master.m3u8", s.requireEmbyOrMediaTicket(s.hlsPlaylist(kind == "Audio", true)))
+		mux.HandleFunc("GET /emby/"+kind+"/{Id}/main.m3u8", s.requireEmbyOrMediaTicket(s.hlsPlaylist(kind == "Audio", false)))
+		mux.HandleFunc("GET /emby/"+kind+"/{Id}/hls1/{PlaylistId}/{SegmentFile}", s.requireEmbyOrMediaTicket(s.hlsSegment(kind == "Audio")))
+		mux.HandleFunc("GET /emby/"+kind+"/{Id}/hls2/{PlaylistId}/{Artifact}", s.requireEmbyOrMediaTicket(s.hlsArtifactWithNativeRemux(kind == "Audio")))
 	}
 	// Dispatch /emby/Videos/{Id}/hls2/{PlaylistId}/multiaudio/... using wildcard
 	// segment placeholders so Go's ServeMux keeps /emby/Videos/{Id}/{MediaSourceId}/
@@ -67,10 +67,10 @@ func mediaTicketAuthFromContext(ctx context.Context) (mediaTicketAuthContext, bo
 	return v, ok
 }
 
-// requireEmbyOrMediaTicket authenticates an HLS request via either a signed,
-// path-bound ?goby_ticket=... matching an active HLS session or standard Emby
-// credentials. When ?goby_ticket=... is present, it is verified strictly and
-// never silently downgraded.
+// requireEmbyOrMediaTicket authenticates a media request via either a signed,
+// path-bound ?goby_ticket=... resolved against an active HLS session or live
+// identity session, or standard Emby credentials. When ?goby_ticket=... is
+// present, it is verified strictly and never silently downgraded.
 func (s *Server) requireEmbyOrMediaTicket(next http.HandlerFunc) http.HandlerFunc {
 	embyAuth := s.requireEmby(next)
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -88,29 +88,64 @@ func (s *Server) requireEmbyOrMediaTicket(next http.HandlerFunc) http.HandlerFun
 			embyTextError(w, r, http.StatusUnauthorized, embyInvalidTokenMessage)
 			return
 		}
-		itemID := r.PathValue("Id")
-		playlistID := r.PathValue("PlaylistId")
-		if itemID == "" || playlistID == "" || claims.ItemID != itemID {
-			embyTextError(w, r, http.StatusUnauthorized, embyInvalidTokenMessage)
-			return
+		var (
+			authEpoch    uint64
+			hasAuthEpoch bool
+		)
+		if s.originals != nil {
+			authEpoch = s.originals.currentAuthEpoch()
+			hasAuthEpoch = true
 		}
-		session, err := s.hls.findByMediaTicket(playlistID, claims, itemID)
+		principal, err := s.resolveMediaTicketPrincipal(r.Context(), r, claims)
 		if err != nil {
-			embyTextError(w, r, http.StatusUnauthorized, embyInvalidTokenMessage)
+			s.identityError(w, r, err)
 			return
 		}
-		ctx := context.WithValue(r.Context(), principalKey, session.principal)
+		if principal.IsApplicationKey() && s.identity != nil {
+			r = r.WithContext(context.WithValue(r.Context(), keyPlaybackBindingContextKey{}, &keyPlaybackBinding{}))
+			if playID := playbackContextHint(r); playID != "" {
+				principal, err = s.bindKeyPlaybackContext(r, principal, playID)
+				if err != nil {
+					s.identityError(w, r, err)
+					return
+				}
+			}
+		}
+		ctx := context.WithValue(r.Context(), principalKey, principal)
 		ctx = context.WithValue(ctx, mediaTicketAuthContextKey{}, mediaTicketAuthContext{
 			claims: claims,
 			token:  ticket,
 		})
+		if hasAuthEpoch {
+			ctx = context.WithValue(ctx, embyAuthEpochKey{}, authEpoch)
+		}
 		next(w, r.WithContext(ctx))
 	}
 }
 
+const hlsMediaTicketTokenPrefix = "\x00goby_ticket:"
+
+func hlsRequestAuthToken(r *http.Request) string {
+	if ticketAuth, ok := mediaTicketAuthFromContext(r.Context()); ok && ticketAuth.token != "" {
+		return hlsMediaTicketTokenPrefix + ticketAuth.token
+	}
+	token, _, _ := parseEmbyCredentials(r)
+	return token
+}
+
+func applyHLSAuthQuery(values url.Values, token string) {
+	if ticket, ok := strings.CutPrefix(token, hlsMediaTicketTokenPrefix); ok {
+		values.Del("api_key")
+		values.Set(MediaTicketQueryParam, ticket)
+		return
+	}
+	values.Set("api_key", token)
+}
+
 func hlsSessionURL(session *hlsSession, resource, file, token string, start int64) string {
 	values := url.Values{"GobyHlsId": {session.id}, "PlaySessionId": {session.key.scope.PlaySessionID},
-		"MediaSourceId": {session.key.scope.SourceID}, "DeviceId": {session.key.scope.DeviceID}, "api_key": {token}}
+		"MediaSourceId": {session.key.scope.SourceID}, "DeviceId": {session.key.scope.DeviceID}}
+	applyHLSAuthQuery(values, token)
 	values.Set("StartTimeTicks", strconv.FormatInt(start, 10))
 	for name, value := range hlsVideoEncodingQuery(session) {
 		values[name] = value
@@ -406,7 +441,7 @@ func (s *Server) hlsPlaylist(audioOnly, master bool) http.HandlerFunc {
 			s.hlsError(w, r, err)
 			return
 		}
-		token, _, _ := parseEmbyCredentials(r)
+		token := hlsRequestAuthToken(r)
 		resource := "Videos"
 		if audioOnly {
 			resource = "Audio"
@@ -429,7 +464,19 @@ func (s *Server) hlsPlaylist(audioOnly, master bool) http.HandlerFunc {
 					s.hlsError(w, r, errHLSRequestInvalid)
 					return
 				}
-				body, err = hlsGeneratedMasterView(session, resource, token, start, view, hlsStartupID(ctx))
+				var usedMultiAudio bool
+				if !audioOnly && strings.EqualFold(strings.TrimSpace(values["gobymultiaudio"]), "true") && nativeMultiAudioEligible(session.key.plan, source) {
+					principal := r.Context().Value(principalKey).(identity.Principal)
+					var maState *hlsNativeMultiAudioState
+					maState, usedMultiAudio, err = s.hls.tryPrepareNativeMultiAudio(ctx, session, s.openNativeRemuxSource(principal, session))
+					if err == nil && usedMultiAudio && maState != nil {
+						basePath := "hls2/" + session.id + "/multiaudio/"
+						body = []byte(renderNativeMultiAudioMasterPlaylistWithBase(maState.videoRendition, maState.audioRenditions, basePath, hlsNativeMultiAudioQuery(r, session)))
+					}
+				}
+				if !usedMultiAudio && err == nil {
+					body, err = hlsGeneratedMasterView(session, resource, token, start, view, hlsStartupID(ctx))
+				}
 			} else {
 				if r.Method != http.MethodHead {
 					policyContext, release, policyErr := s.acquireMediaPolicy(ctx, r.Context().Value(principalKey).(identity.Principal), session.key.scope)
@@ -482,7 +529,8 @@ func (s *Server) hlsPlaylist(audioOnly, master bool) http.HandlerFunc {
 			timeline, err = s.hls.timeline(ctx, session, file)
 			if err == nil {
 				body, err = hlsVODPlaylist(timeline, start, func(segment transcode.TimelineSegment) string {
-					query := url.Values{"api_key": {token}, "PlaySessionId": {session.key.scope.PlaySessionID}}
+					query := url.Values{"PlaySessionId": {session.key.scope.PlaySessionID}}
+					applyHLSAuthQuery(query, token)
 					return "/emby/" + resource + "/" + url.PathEscape(source.Item.ID) + "/hls1/" + session.id + "/" + strconv.Itoa(segment.Number) + ".ts?" + query.Encode()
 				})
 			}
@@ -495,7 +543,11 @@ func (s *Server) hlsPlaylist(audioOnly, master bool) http.HandlerFunc {
 		// Timeline discovery can take time. Revalidate again before returning a
 		// credential-bearing manifest after account, library, or source changes.
 		principal := r.Context().Value(principalKey).(identity.Principal)
-		verified, _, err := s.authorizeHLS(ctx, principal, session.key.scope, session.key.stamp, session.key.plan)
+		verify := s.authorizeHLS
+		if s.hls.verify != nil {
+			verify = s.hls.verify
+		}
+		verified, _, err := verify(ctx, principal, session.key.scope, session.key.stamp, session.key.plan)
 		if err != nil {
 			if permanentHLSError(err) {
 				if errors.Is(err, library.ErrSourceChanged) {

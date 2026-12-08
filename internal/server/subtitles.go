@@ -25,9 +25,9 @@ const subtitlePreparingHeader = "X-Goby-Subtitle-Preparing"
 func (s *Server) registerSubtitleRoutes(mux *http.ServeMux) {
 	for _, resource := range []string{"Videos", "Items"} {
 		base := "/emby/" + resource + "/{Id}/{MediaSourceId}/Subtitles/{Index}/"
-		mux.HandleFunc("GET "+base+"{SubtitleFileName}", s.requireEmby(s.subtitleStream))
-		mux.HandleFunc("GET "+base+"{StartPositionTicks}/{SubtitleFileName}", s.requireEmby(s.subtitleStream))
-		mux.HandleFunc("GET /emby/"+resource+"/{Id}/{MediaSourceId}/Attachments/{Index}/Stream", s.requireEmby(s.subtitleAttachment))
+		mux.HandleFunc("GET "+base+"{SubtitleFileName}", s.requireEmbyOrMediaTicket(s.subtitleStream))
+		mux.HandleFunc("GET "+base+"{StartPositionTicks}/{SubtitleFileName}", s.requireEmbyOrMediaTicket(s.subtitleStream))
+		mux.HandleFunc("GET /emby/"+resource+"/{Id}/{MediaSourceId}/Attachments/{Index}/Stream", s.requireEmbyOrMediaTicket(s.subtitleAttachment))
 		management := "/emby/" + resource + "/{Id}/Subtitles/{Index}"
 		mux.HandleFunc("DELETE "+management, s.requireEmby(s.deleteSubtitle))
 		mux.HandleFunc("POST "+management+"/Delete", s.requireEmby(s.deleteSubtitle))

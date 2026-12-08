@@ -265,3 +265,21 @@ func TestHLSUserLimitsUseCurrentPolicyWithoutAdministratorOverrides(t *testing.T
 		t.Error("user defaults re-enabled disabled server transcoding")
 	}
 }
+
+func TestHLSRequestAllowsGobyMultiAudioAndMediaTicket(t *testing.T) {
+	source, limits := hlsRequestTestSource(), hlsRequestTestLimits()
+	values := map[string]string{
+		"DeviceId":         "client-device",
+		"PlaySessionId":    "play-correlation",
+		"SegmentContainer": "mp4",
+		"VideoCodec":       "h264",
+		"AudioCodec":       "aac",
+		"GobyMultiAudio":   "true",
+		"goby_ticket":      "eyJzaWQiOiJzMSJ9.c2lnbmF0dXJl",
+	}
+	decision := hlsRequestTestPlan(t, values, source, limits)
+	plan := decision.Plan
+	if plan.Container != "mp4" || plan.HLS.SegmentType != "fmp4" || plan.VideoCodec != "copy" || plan.AudioCodec != "copy" {
+		t.Fatalf("unexpected plan for GobyMultiAudio + goby_ticket request: %+v", plan)
+	}
+}
