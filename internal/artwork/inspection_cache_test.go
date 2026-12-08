@@ -101,9 +101,12 @@ func TestInspectionCacheCanceledHitRetainsSharedSlotsAndReader(t *testing.T) {
 		info artwork.Info
 		err  error
 	}
-	finished := make(chan outcome, 2)
-	readers := []*joinedBlockingReadCloser{newJoinedBlockingReadCloser(data, release), newJoinedBlockingReadCloser(data, release)}
-	for index, reader := range readers {
+	slots := artwork.DecodeSlotCapacityForTest()
+	finished := make(chan outcome, slots)
+	readers := make([]*joinedBlockingReadCloser, slots)
+	for index := range slots {
+		reader := newJoinedBlockingReadCloser(data, release)
+		readers[index] = reader
 		go func() {
 			var info artwork.Info
 			var err error
@@ -119,7 +122,7 @@ func TestInspectionCacheCanceledHitRetainsSharedSlotsAndReader(t *testing.T) {
 		select {
 		case <-reader.entered:
 		case <-time.After(3 * time.Second):
-			t.Fatal("cached and ordinary inspection did not occupy both shared slots")
+			t.Fatal("cached and ordinary inspection did not occupy all shared slots")
 		}
 	}
 	cancel()

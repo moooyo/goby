@@ -140,6 +140,21 @@ func TestSubtitleExtractionCacheBoundsQueueAndJoinsRetirement(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitSubtitleCache(t, entered)
+	releaseFillers := make(chan struct{})
+	defer close(releaseFillers)
+	for i := 1; i < subtitleExtractionWorkers; i++ {
+		fillerEntered := make(chan struct{})
+		fillerKey := Key{Item: fmt.Sprintf("blocker-%d", i), Source: "blocker", Tool: path}
+		_, _, err := cache.findOrQueue(fillerKey, tool, func(ctx context.Context, _ *ExtractionTiming) ([]byte, error) {
+			close(fillerEntered)
+			<-releaseFillers
+			return nil, context.Canceled
+		}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitSubtitleCache(t, fillerEntered)
+	}
 	ready := func(context.Context, *ExtractionTiming) ([]byte, error) { return []byte("unaffected"), nil }
 	var entries []*ExtractionEntry
 	for index := 1; index <= subtitleExtractionQueueSize; index++ {
@@ -357,7 +372,7 @@ func TestSubtitlePreparationSettlesExpiredAndRetiredTickets(t *testing.T) {
 				reports := make(chan PreparationSettlement, 4)
 				path, tool := subtitleCacheTestTool(t)
 				cache := NewExtractionCache(func(r PreparationSettlement) { reports <- r }, nil)
-				started, release, abort := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				started, release, releaseFillers, abort := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
 				defer func() {
 					close(abort)
 					_ = cache.Close(context.Background())
@@ -380,6 +395,25 @@ func TestSubtitlePreparationSettlesExpiredAndRetiredTickets(t *testing.T) {
 					t.Fatal(err)
 				}
 				<-started
+				for i := 1; i < subtitleExtractionWorkers; i++ {
+					fillerStarted := make(chan struct{})
+					fillerKey := Key{Item: fmt.Sprintf("blocker-%d", i), Source: "blocker", Tool: path}
+					_, _, err := cache.findOrQueue(fillerKey, tool, func(ctx context.Context, _ *ExtractionTiming) ([]byte, error) {
+						close(fillerStarted)
+						select {
+						case <-releaseFillers:
+						case <-abort:
+						}
+						if err := ctx.Err(); err != nil {
+							return nil, err
+						}
+						return nil, context.Canceled
+					}, "")
+					if err != nil {
+						t.Fatal(err)
+					}
+					<-fillerStarted
+				}
 				time.Sleep(time.Second)
 				queued := key
 				queued.Item = "queued"
@@ -414,6 +448,7 @@ func TestSubtitlePreparationSettlesExpiredAndRetiredTickets(t *testing.T) {
 				close(release)
 				<-active.ready
 				<-entry.ready
+				close(releaseFillers)
 				settlements := make(map[string]PreparationSettlement)
 				for range 2 {
 					r := <-reports

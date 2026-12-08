@@ -208,11 +208,12 @@ func TestCollageHonorsPriorCancellation(t *testing.T) {
 
 func TestCollageCancellationSharesDecodeSlots(t *testing.T) {
 	data := collageSolidPNG(t, color.NRGBA{B: 200, A: 255}, 8, 8)
+	slots := artwork.DecodeSlotCapacityForTest()
 	release := make(chan struct{})
-	finished := make(chan error, 2)
+	finished := make(chan error, slots)
 	defer func() {
 		close(release)
-		for range 2 {
+		for range slots {
 			select {
 			case err := <-finished:
 				if err != nil {
@@ -223,7 +224,7 @@ func TestCollageCancellationSharesDecodeSlots(t *testing.T) {
 			}
 		}
 	}()
-	for range 2 {
+	for range slots {
 		reader := &blockingReader{source: bytes.NewReader(data), entered: make(chan struct{}), release: release}
 		go func() {
 			_, err := artwork.Inspect(reader)

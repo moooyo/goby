@@ -424,21 +424,28 @@ func TestRenderCancellationDoesNotWaitForBlockedReader(t *testing.T) {
 
 func TestRenderCancelsWhileSharedWorkSlotsAreOccupied(t *testing.T) {
 	data := encodeImage(t, "png", sampleImage(12, 8))
+	slots := artwork.DecodeSlotCapacityForTest()
 	release := make(chan struct{})
-	first := &blockingReader{source: bytes.NewReader(data), entered: make(chan struct{}), release: release}
-	second := &blockingReader{source: bytes.NewReader(data), entered: make(chan struct{}), release: release}
-	finished := make(chan error, 2)
-	go func() {
-		_, err := artwork.Render(context.Background(), first, artwork.Options{})
-		finished <- err
-	}()
-	go func() {
-		_, err := artwork.Inspect(second)
-		finished <- err
-	}()
+	readers := make([]*blockingReader, slots)
+	finished := make(chan error, slots)
+	for i := range slots {
+		reader := &blockingReader{source: bytes.NewReader(data), entered: make(chan struct{}), release: release}
+		readers[i] = reader
+		if i == 0 {
+			go func() {
+				_, err := artwork.Render(context.Background(), reader, artwork.Options{})
+				finished <- err
+			}()
+		} else {
+			go func() {
+				_, err := artwork.Inspect(reader)
+				finished <- err
+			}()
+		}
+	}
 	defer func() {
 		close(release)
-		for range 2 {
+		for range slots {
 			select {
 			case err := <-finished:
 				if err != nil {
@@ -449,11 +456,11 @@ func TestRenderCancelsWhileSharedWorkSlotsAreOccupied(t *testing.T) {
 			}
 		}
 	}()
-	for _, entered := range []<-chan struct{}{first.entered, second.entered} {
+	for _, reader := range readers {
 		select {
-		case <-entered:
+		case <-reader.entered:
 		case <-time.After(3 * time.Second):
-			t.Fatal("Render and Inspect could not enter their two shared work slots")
+			t.Fatal("Render and Inspect could not enter their shared work slots")
 		}
 	}
 
@@ -471,7 +478,7 @@ func TestRenderCancelsWhileSharedWorkSlotsAreOccupied(t *testing.T) {
 			t.Fatalf("queued Render returned %v, want context.DeadlineExceeded", err)
 		}
 		if queued.reads.Load() != 0 {
-			t.Fatal("third operation read input while both shared work slots were occupied")
+			t.Fatal("queued operation read input while all shared work slots were occupied")
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("queued Render ignored cancellation")

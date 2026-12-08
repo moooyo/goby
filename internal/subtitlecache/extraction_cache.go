@@ -21,6 +21,7 @@ const (
 	// NativeWait is the longer wait budget for native HLS subtitle clients.
 	NativeWait = 20 * time.Second
 
+	subtitleExtractionWorkers   = 4
 	subtitleExtractionQueueSize = 64
 	subtitleExtractionEntries   = 128
 	subtitleExtractionBytes     = 64 << 20
@@ -76,6 +77,7 @@ type ExtractionCache struct {
 	cancel  context.CancelFunc
 	wake    chan struct{}
 	done    chan struct{}
+	wg      sync.WaitGroup
 	observe func(PreparationSettlement)
 	disk    *DiskCache
 
@@ -86,6 +88,7 @@ type ExtractionCache struct {
 	inflightSources   map[sourceKey]*ExtractionEntry
 	bytes             int
 	fault             *ExtractionEntry
+	faults            []*ExtractionEntry
 }
 
 // ExtractionEntry represents an admitted extraction task and serves as a
@@ -104,6 +107,11 @@ type ExtractionEntry struct {
 	requestID  string
 	queued     time.Time
 
+	// waitEntries is populated only on composite retirement handles returned
+	// when RetireSource retires multiple concurrent running/faulted workers
+	// for the same (item, source).
+	waitEntries []*ExtractionEntry
+
 	// Accessed under cache.mu. Closing ready announces actual retirement.
 	running           bool
 	retirement        string
@@ -115,16 +123,26 @@ type ExtractionEntry struct {
 }
 
 // NewExtractionCache creates an ExtractionCache backed by an optional DiskCache
-// and starts its single background extraction worker.
+// and starts its background extraction worker pool.
 func NewExtractionCache(observe func(PreparationSettlement), disk *DiskCache) *ExtractionCache {
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &ExtractionCache{
-		ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), observe: observe, disk: disk,
+		ctx: ctx, cancel: cancel, wake: make(chan struct{}, subtitleExtractionWorkers), observe: observe, disk: disk,
 		done:            make(chan struct{}),
 		entries:         make(map[Key]*ExtractionEntry),
 		inflightSources: make(map[sourceKey]*ExtractionEntry),
 	}
-	go c.run()
+	c.wg.Add(subtitleExtractionWorkers)
+	for range subtitleExtractionWorkers {
+		go func() {
+			defer c.wg.Done()
+			c.run()
+		}()
+	}
+	go func() {
+		c.wg.Wait()
+		close(c.done)
+	}()
 	return c
 }
 
@@ -220,9 +238,9 @@ func (c *ExtractionCache) Metrics() Metrics {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	inFlight := len(c.inflightSources)
+	inFlight := 0
 	for _, entry := range c.entries {
-		if entry.running && inFlight == 0 {
+		if entry.running {
 			inFlight++
 		}
 	}
@@ -605,7 +623,7 @@ func (c *ExtractionCache) evictExcept(keep *ExtractionEntry) bool {
 func (c *ExtractionCache) next() *ExtractionEntry {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.ctx.Err() != nil || len(c.queue) == 0 {
+	if c.ctx.Err() != nil || c.fault != nil || len(c.queue) == 0 {
 		return nil
 	}
 	entry := c.queue[0]
@@ -618,7 +636,6 @@ func (c *ExtractionCache) next() *ExtractionEntry {
 }
 
 func (c *ExtractionCache) run() {
-	defer close(c.done)
 	for c.ctx.Err() == nil {
 		if entry := c.next(); entry != nil {
 			var bundle BundleResult
@@ -694,7 +711,10 @@ func (c *ExtractionCache) finish(entry *ExtractionEntry, bundle BundleResult, er
 		// Preserve the exact owner's fault and never admit a replacement worker.
 		outcome = "retirement_unknown"
 		entry.err = media.ErrProcessRetirementUnknown
-		c.fault = entry
+		if c.fault == nil {
+			c.fault = entry
+		}
+		c.faults = append(c.faults, entry)
 		c.remove(entry)
 		cancelled = c.cancelQueue("worker_unavailable")
 		purgeDisk = true
@@ -839,7 +859,7 @@ func (c *ExtractionCache) report(records ...PreparationSettlement) {
 }
 
 // RetireSource invalidates both ready data and pending work for the exact
-// source. A running job stays charged until its descriptor and read owner
+// source. Any running job stays charged until its descriptor and read owner
 // really retire.
 func (c *ExtractionCache) RetireSource(item, source string) *ExtractionEntry {
 	if c == nil {
@@ -849,16 +869,18 @@ func (c *ExtractionCache) RetireSource(item, source string) *ExtractionEntry {
 	matches := func(entry *ExtractionEntry) bool {
 		return entry.key.Item == item && entry.key.Source == source
 	}
-	var pending *ExtractionEntry
+	var pending []*ExtractionEntry
 	var settled []PreparationSettlement
-	if c.fault != nil && matches(c.fault) {
-		pending = c.fault
+	for _, faulted := range c.faults {
+		if matches(faulted) {
+			pending = append(pending, faulted)
+		}
 	}
 	for _, entry := range c.entries {
 		if matches(entry) {
 			settled = c.retire(entry, "source_retired", settled)
 			if entry.running {
-				pending = entry // There is only one running worker.
+				pending = append(pending, entry)
 			}
 		}
 	}
@@ -868,13 +890,35 @@ func (c *ExtractionCache) RetireSource(item, source string) *ExtractionEntry {
 		c.disk.RetireSource(item, source)
 	}
 	c.report(settled...)
-	return pending
+	switch len(pending) {
+	case 0:
+		return nil
+	case 1:
+		return pending[0]
+	default:
+		return &ExtractionEntry{waitEntries: pending}
+	}
 }
 
-// WaitRetirement waits for a retired running entry to exit or ctx to cancel.
+// WaitRetirement waits for a retired running entry (or all retired running
+// entries represented by a composite handle) to exit or ctx to cancel.
 func (entry *ExtractionEntry) WaitRetirement(ctx context.Context) error {
 	if entry == nil {
 		return nil
+	}
+	if len(entry.waitEntries) > 0 {
+		var firstErr error
+		for _, target := range entry.waitEntries {
+			if err := target.WaitRetirement(ctx); err != nil {
+				if errors.Is(err, media.ErrProcessRetirementUnknown) {
+					return err
+				}
+				if firstErr == nil {
+					firstErr = err
+				}
+			}
+		}
+		return firstErr
 	}
 	select {
 	case <-entry.ready:
@@ -918,7 +962,7 @@ func (c *ExtractionCache) cancelQueue(reason string) (settled []PreparationSettl
 }
 
 // BeginClose cancels the worker context and retires queued and cached entries
-// without waiting for an active worker to exit.
+// without waiting for active workers to exit.
 func (c *ExtractionCache) BeginClose() {
 	if c == nil {
 		return
@@ -933,7 +977,7 @@ func (c *ExtractionCache) BeginClose() {
 	c.report(settled...)
 }
 
-// Close stops the background worker, closes the optional DiskCache, and waits
+// Close stops the background workers, closes the optional DiskCache, and waits
 // until shutdown finishes or ctx expires.
 func (c *ExtractionCache) Close(ctx context.Context) error {
 	if c == nil {
@@ -943,7 +987,10 @@ func (c *ExtractionCache) Close(ctx context.Context) error {
 	select {
 	case <-c.done:
 		diskErr := c.disk.Close()
-		if c.fault != nil {
+		c.mu.Lock()
+		fault := c.fault
+		c.mu.Unlock()
+		if fault != nil {
 			return errors.Join(media.ErrProcessRetirementUnknown, diskErr)
 		}
 		return diskErr

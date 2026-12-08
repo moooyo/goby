@@ -57,9 +57,12 @@ func TestJoinedArtworkCancellationRetainsSharedSlotsUntilReadReturns(t *testing.
 		unblock()
 		awaitArtworkDecodeSlots(t, data)
 	})
-	finished := make(chan error, 2)
-	readers := make([]*joinedBlockingReadCloser, 0, 2)
-	for _, call := range joinedArtworkCalls() {
+	slots := artwork.DecodeSlotCapacityForTest()
+	finished := make(chan error, slots)
+	readers := make([]*joinedBlockingReadCloser, 0, slots)
+	calls := joinedArtworkCalls()
+	for i := range slots {
+		call := calls[i%len(calls)]
 		reader := newJoinedBlockingReadCloser(data, release)
 		readers = append(readers, reader)
 		go func() { finished <- call.run(ctx, reader) }()
@@ -68,7 +71,7 @@ func TestJoinedArtworkCancellationRetainsSharedSlotsUntilReadReturns(t *testing.
 		select {
 		case <-reader.entered:
 		case <-time.After(3 * time.Second):
-			t.Fatal("joined operations did not enter both shared decode slots")
+			t.Fatal("joined operations did not enter all shared decode slots")
 		}
 	}
 	cancel()
@@ -187,9 +190,12 @@ func TestJoinedArtworkQueuesBehindCanceledAsynchronousReaders(t *testing.T) {
 		unblock()
 		awaitArtworkDecodeSlots(t, data)
 	})
-	finished := make(chan error, 2)
-	readers := make([]*joinedBlockingReadCloser, 0, 2)
-	for _, call := range asynchronousArtworkCalls() {
+	slots := artwork.DecodeSlotCapacityForTest()
+	finished := make(chan error, slots)
+	readers := make([]*joinedBlockingReadCloser, 0, slots)
+	calls := asynchronousArtworkCalls()
+	for i := range slots {
+		call := calls[i%len(calls)]
 		reader := newJoinedBlockingReadCloser(data, release)
 		readers = append(readers, reader)
 		go func() { finished <- call.run(ctx, reader) }()
@@ -198,7 +204,7 @@ func TestJoinedArtworkQueuesBehindCanceledAsynchronousReaders(t *testing.T) {
 		select {
 		case <-reader.entered:
 		case <-time.After(3 * time.Second):
-			t.Fatal("asynchronous operations did not occupy both shared decode slots")
+			t.Fatal("asynchronous operations did not occupy all shared decode slots")
 		}
 	}
 	cancel()
@@ -327,20 +333,22 @@ func TestJoinedArtworkPreservesValidationAndRenderResults(t *testing.T) {
 	}
 }
 
-// Admission of two blocked joined reads proves that all previous workers have
-// released their shared slots. A reader's return alone does not prove this for
-// the asynchronous APIs, whose worker still needs to observe cancellation.
+// Admission of blocked joined reads filling every decode slot proves that all
+// previous workers have released their shared slots. A reader's return alone
+// does not prove this for the asynchronous APIs, whose worker still needs to
+// observe cancellation.
 func awaitArtworkDecodeSlots(t *testing.T, data []byte) {
 	t.Helper()
+	slots := artwork.DecodeSlotCapacityForTest()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
-	finished := make(chan error, 2)
+	finished := make(chan error, slots)
 	defer func() {
 		unblock()
-		for range 2 {
+		for range slots {
 			select {
 			case <-finished:
 			case <-time.After(3 * time.Second):
@@ -348,8 +356,8 @@ func awaitArtworkDecodeSlots(t *testing.T, data []byte) {
 			}
 		}
 	}()
-	readers := make([]*blockingReader, 0, 2)
-	for range 2 {
+	readers := make([]*blockingReader, 0, slots)
+	for range slots {
 		reader := &blockingReader{source: bytes.NewReader(data), entered: make(chan struct{}), release: release}
 		readers = append(readers, reader)
 		go func() {
@@ -361,7 +369,7 @@ func awaitArtworkDecodeSlots(t *testing.T, data []byte) {
 		select {
 		case <-reader.entered:
 		case <-ctx.Done():
-			t.Error("previous artwork workers did not release both decode slots")
+			t.Error("previous artwork workers did not release all decode slots")
 			return
 		}
 	}

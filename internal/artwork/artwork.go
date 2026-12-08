@@ -31,6 +31,7 @@ import (
 	"image/png"
 	"io"
 	"math"
+	"runtime"
 	"strings"
 )
 
@@ -51,8 +52,19 @@ var (
 	ErrUnsupportedFormat = errors.New("unsupported artwork format")
 	ErrInvalidImage      = errors.New("invalid artwork data")
 	ErrLimitExceeded     = errors.New("artwork resource limit exceeded")
-	decodeSlots          = make(chan struct{}, 2)
+	decodeSlots          = make(chan struct{}, decodeSlotLimit(runtime.GOMAXPROCS(0)))
 )
+
+func decodeSlotLimit(procs int) int {
+	slots := procs / 2
+	if slots < 2 {
+		return 2
+	}
+	if slots > 8 {
+		return 8
+	}
+	return slots
+}
 
 type Info struct {
 	Format   string
@@ -163,7 +175,7 @@ func withSlotJoined[T any](ctx context.Context, work func() (T, error)) (T, erro
 }
 
 // Inspect fully validates the image, including every GIF frame, before returning
-// metadata. It shares the two decode slots with Render and does not close reader.
+// metadata. It shares the decode slots with Render and does not close reader.
 func Inspect(reader io.Reader) (Info, error) {
 	return InspectContext(context.Background(), reader)
 }
@@ -189,8 +201,8 @@ func InspectBytesContext(ctx context.Context, data []byte) (Info, error) {
 	})
 }
 
-// InspectJoined validates an image synchronously using the same two decode slots
-// as InspectContext and Render. Once reading has started, cancellation waits for
+// InspectJoined validates an image synchronously using the same shared decode
+// slots as InspectContext and Render. Once reading has started, cancellation waits for
 // the active read and decode to exit before returning. It never closes reader;
 // callers may safely release reader ownership after this function returns.
 func InspectJoined(ctx context.Context, reader io.Reader) (Info, error) {
