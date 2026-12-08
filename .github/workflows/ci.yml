@@ -36,6 +36,7 @@ jobs:
             ./internal/creditsskipper \
             ./internal/dynamicsource \
             ./internal/events \
+            ./internal/fmp4 \
             ./internal/hlsruntime \
             ./internal/introskipper \
             ./internal/library/spool \

@@ -189,6 +189,16 @@ func TestPackageIsolationBoundaries(t *testing.T) {
 			modulePath + "/internal/identity",
 			modulePath + "/internal/server",
 		},
+		// Pure-Go CMAF/fMP4 muxer and container indexer: strictly stdlib-only on io.ReaderAt/[]byte.
+		"internal/fmp4": {
+			"os",
+			"net/http",
+			"database/sql",
+			"github.com/jackc/pgx",
+			modulePath + "/internal/database",
+			modulePath + "/internal/library",
+			modulePath + "/internal/server",
+		},
 		// Test-only generated AV diagnostics: no HTTP, DB, or server coupling.
 		"internal/transcode/avdiag": {
 			"net/http",
