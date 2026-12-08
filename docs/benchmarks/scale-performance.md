@@ -499,6 +499,38 @@ Back-to-back A/B on `homelab-pve` (`100` concurrent workers × `10 s`, non-root 
 - **`Items` browse/search projection, `folderLeafCache` & statement caching** (`internal/server/items.go`, `internal/library/userdata_query.go`, `internal/library/query.go`, `internal/library/images_store.go`): enabled `MediaSummaryOnly` on list requests without stream/container fields; added linearizable `(catalog_epoch, xid8 snapXmin)` `folderLeafCache` eliminating `folderUserDataCountsSQL` (`5.94 ms`) on TV Shows/Seasons grids; preserved prepared-statement caching for entity-filtered queries and non-collection queries when collections exist (`access.withoutCollections()`); cached `series_display_orders` probes; skipped `queryCollectionItems` when `access.noCollections` is true; and extended two-fence `nowPlayingCache` image promotion to fallback TMDB/managed-artwork batches.
 - **Large-user-count Playlists, Collections & Favorites** (`internal/library/query.go`, `internal/library/userdata_query.go`, `internal/library/collections_query.go`, `internal/library/collections_userdata.go`, `internal/server/collections.go`): added `visible_collections` indexed `UNION` CTE reducing Playlist/BoxSet listing from O(all users' collections) to O(caller's visible collections) (`19.39 → 1.08 ms`, `18×` faster); switched `IsFavorite`/`IsFavoriteOrLikes`/`Likes` to partial-index semi-joins with single-pass `count(*) OVER ()`; gated unused `media_collection_shares` batch queries behind `QueryProjection.CollectionSharesDisabled`; merged `queryCollectionItems` discovery+authorization into one statement; guarded `attachCatalogSubtitles` in `queryCollectionMembers` and switched `/Playlists/{Id}/Items` to `requestListQueryProjection`; and enabled `txQueryCached` on `deriveCollectionUserData`.
 
+---
+
+## 14. Single-Query Ordinary Browse, Playlist Summary/Image Consolidation & Leaf Write Lock Reduction (`2026-12-08`)
+
+Back-to-back A/B on `homelab-pve` (`100` concurrent workers × `10 s`, non-root `10001:10001`, PG17 with `pg_stat_statements`, `0` errors, zero NAS access) on the same large multi-user synthetic catalog (`2,000` users, `1,000` movies, `80` TV series / `1,600` episodes, `10,000` playlists, `400,000+` `user_item_data` rows, plus `100` distinct authenticated Emby sessions for concurrent leaf writes):
+
+| Workload (`100W × 10s`, `0` errors) | Metric | Baseline (`8c46b1be`) | Optimized (`perf/browse-playlists-write-locks`) | Delta |
+| --- | --- | ---: | ---: | ---: |
+| **S1: Large-Scale Playlists List** (`10,000` playlists / `2,000` users, non-admin) | Throughput | `1,105.7 req/s` (`11,162` req) | **`1,734.8 req/s`** (`17,418` req) | **+56.9% (1.57×)** |
+| | Latency p50 / p95 / p99 | `83.94` / `155.10` / `179.72 ms` | **`57.08`** / **`71.94`** / **`81.02 ms`** | **-32.0% p50 / -53.6% p95** |
+| | SQL calls / req | `16.08 / req` (`179,513` calls) | **`7.06 / req`** (`122,938` calls) | **-56.1%** |
+| | **PG time / req** | `4.6323 ms/req` (`51,705.4 ms`) | **`2.8499 ms/req`** (`49,639.4 ms`) | **-38.5% (1.63×)** |
+| **S2: Ordinary Movies/TV Browse & Search Mix** (Movies `DateCreated DESC` + TV Grid `SortName` + `SearchTerm` + `GenreIds`) | Throughput | `870.6 req/s` (`8,751` req) | **`2,352.5 req/s`** (`23,617` req) | **+170.2% (2.70×)** |
+| | Latency p50 / p95 / p99 | `110.30` / `176.84` / `203.48 ms` | **`40.55`** / **`69.19`** / **`83.02 ms`** | **-63.2% p50 / -60.9% p95** |
+| | SQL calls / req | `7.68 / req` (`67,220` calls) | **`1.33 / req`** (`31,436` calls) | **-82.7%** |
+| | **PG time / req** | `4.5961 ms/req` (`40,220.3 ms`) | **`1.9716 ms/req`** (`46,562.9 ms`) | **-57.1% (2.33×)** |
+| **S2a: Movies + TV Grids Only** (Cached-Count Single-Query Path) | Throughput | `1,661.1 req/s` (`16,674` req) | **`2,879.9 req/s`** (`28,862` req) | **+73.4% (1.73×)** |
+| | Latency p50 / p95 / p99 | `56.19` / `98.03` / `146.31 ms` | **`32.83`** / **`57.12`** / **`70.25 ms`** | **-41.6% p50 / -41.7% p95** |
+| | SQL calls / req | `8.67 / req` (`144,643` calls) | **`1.38 / req`** (`39,698` calls) | **-84.1%** |
+| | **PG time / req** | `2.2208 ms/req` (`37,029.6 ms`) | **`1.3923 ms/req`** (`40,185.1 ms`) | **-37.3% (1.59×)** |
+| **S3: 100-User Concurrent Leaf Writes** (`SetFavorite` + `SetPlayed` toggle mix) | Throughput | `278.8 req/s` (`2,871` req) | **`1,025.8 req/s`** (`10,385` req) | **+267.9% (3.68×)** |
+| | Latency p50 / p95 / p99 | `354.09` / `461.06` / `504.79 ms` | **`94.67`** / **`135.13`** / **`157.67 ms`** | **-73.3% p50 / -70.7% p95** |
+| | SQL calls / req | `17.72 / req` (`50,877` calls) | **`11.75 / req`** (`121,981` calls) | **-33.7%** |
+| | **PG time / req** | `1.2682 ms/req` (`3,641.0 ms`) | **`0.7779 ms/req`** (`8,078.5 ms`) | **-38.7% (1.63×)** |
+
+### Key Optimizations
+
+- **Single-query linearizable ordinary `QueryItems` path (`tryQueryItemsSingleQuery` + `browseCatalogCache`)** (`internal/library/items_fastpath.go`, `internal/library/query.go`, `internal/library/library.go`, `internal/library/store.go`): collapses `BEGIN`, `beginUserReadSQL`, `readOrdinaryQueryParent`, `SELECT count(*)`, `selected_page`, `attachUserData`, `folderLeafWarmPlayedSQL`, and `COMMIT` into one cached pool statement (`8.67 → 1.38` SQL calls/req on grids, `7.68 → 1.33` on mixed browse/search). Promotes global `noThemes && noExtras` and unfiltered `(parentID, recursive, itemType)` `TotalRecordCount` under pre-query `catalog_epoch` watermark + clean MVCC snapshot (`pg_snapshot_xmin = pg_snapshot_xmax`), derives `Series`/`Season` folder `UserData` from `folderLeafCache` via inline `caller_played` (projected once on row 1 to avoid 50× array duplication), and uses direct-page projection on cached-count paths and `LEFT JOIN LATERAL (... LIMIT 1)` on live-count paths to prevent generic-plan `Hash Right Join` / `Seq Scan` regressions on `items` and `user_item_data`.
+- **Combined playlist summary/user-data query & single-query playlist image path** (`internal/library/collections_query.go`, `internal/library/collections_userdata.go`, `internal/library/userdata_query.go`, `internal/library/images_store.go`): merges collection metadata, direct visible `ItemCount`, and derived `UserData` into one cached statement (`attachCollectionInfoAndUserData`) with a `has_subfolders` flat-collection short-circuit and per-distinct-item `LEFT JOIN user_item_data` (avoiding full per-user played scans), and removes `m.library_id = collectionLibraryID` from `fallback_needed` in `imagesForItemsSingleQuerySQL` (while preserving `EXISTS(artwork_state)` fallback and excluding collection items from `img_rows` / `nowPlayingCache`), cutting playlist listing from `16.08` to `7.06` SQL calls/req (`+56.9%` rps, `-38.5%` PG ms/req).
+- **Leaf write lock-hold & scan-contention reduction** (`internal/library/userdata_authorization.go`, `internal/library/userdata.go`, `internal/library/userdata_update.go`, `internal/library/collections_userdata.go`): guards `deriveUserDataFolders` with `if item.isFolder` (eliminating two wasted `WITH RECURSIVE` scans on every leaf `SetFavoriteFor`/`SetPlayedFor`/`UpdateUserDataFor`), skips `items.media` JSONB detoasting when `!playable && !needMedia`, collapses leaf `SetFavoriteFor`/`SetPlayedFor` into single atomic `INSERT ... ON CONFLICT DO UPDATE ... RETURNING` UPSERTs, pipelines self-user `checkSelfSubjectStateWrite(..., lock=true)` into one 4-statement `pgx.Batch` preserving `users FOR SHARE` → `sessions FOR SHARE` lock ordering and fresh statement snapshots, collapses `lock=false` pre-commit rechecks into one cached `users LEFT JOIN sessions` query, and caches `beginPlayedStateWrite` probes (`3.68×` concurrent leaf write throughput, `-73.3%` p50).
+
+
 
 
 

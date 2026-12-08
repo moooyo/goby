@@ -99,18 +99,18 @@ func attachUserData(ctx context.Context, tx pgx.Tx, userID string, items []Item,
 }
 
 func attachUserDataCached(ctx context.Context, tx pgx.Tx, cacheStmt bool, userID string, items []Item, scopes ...libraryAccess) error {
-	return attachUserDataWithLeafCache(ctx, tx, cacheStmt, nil, userID, items, scopes...)
+	return attachUserDataWithLeafCache(ctx, tx, cacheStmt, nil, false, userID, items, scopes...)
 }
 
-func (s *Store) attachUserDataForQuery(ctx context.Context, tx pgx.Tx, cacheStmt bool, userID string, items []Item, scopes ...libraryAccess) error {
+func (s *Store) attachUserDataForQuery(ctx context.Context, tx pgx.Tx, cacheStmt bool, skipCollectionDerive bool, userID string, items []Item, scopes ...libraryAccess) error {
 	var leafCache *folderLeafCache
 	if s != nil {
 		leafCache = &s.folderLeafCache
 	}
-	return attachUserDataWithLeafCache(ctx, tx, cacheStmt, leafCache, userID, items, scopes...)
+	return attachUserDataWithLeafCache(ctx, tx, cacheStmt, leafCache, skipCollectionDerive, userID, items, scopes...)
 }
 
-func attachUserDataWithLeafCache(ctx context.Context, tx pgx.Tx, cacheStmt bool, leafCache *folderLeafCache, userID string, items []Item, scopes ...libraryAccess) error {
+func attachUserDataWithLeafCache(ctx context.Context, tx pgx.Tx, cacheStmt bool, leafCache *folderLeafCache, skipCollectionDerive bool, userID string, items []Item, scopes ...libraryAccess) error {
 	if userID == "" {
 		for index := range items {
 			items[index].UserData = nil
@@ -158,10 +158,12 @@ func attachUserDataWithLeafCache(ctx context.Context, tx pgx.Tx, cacheStmt bool,
 			continue
 		}
 		if validCollectionKind(item.Type) {
-			if collectionFolders == nil {
-				collectionFolders = make(map[string]UserData)
+			if !skipCollectionDerive {
+				if collectionFolders == nil {
+					collectionFolders = make(map[string]UserData)
+				}
+				collectionFolders[item.ID] = stored[item.ID]
 			}
-			collectionFolders[item.ID] = stored[item.ID]
 		} else {
 			if physicalFolders == nil {
 				physicalFolders = make(map[string]UserData)

@@ -251,6 +251,7 @@ type Store struct {
 	latestShapeCache     latestLibraryShapeCache
 	itemCapCache         itemCapabilityCache
 	folderLeafCache      folderLeafCache
+	browseCache          browseCatalogCache
 	timeUpdateHot        timeUpdateHotCache
 	timeUpdateCoalesced  timeUpdateBatcher
 	timeUpdateFlushed    timeUpdateBatcher

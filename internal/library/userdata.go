@@ -82,13 +82,21 @@ func (s *Store) beginStateWriteOnPool(ctx context.Context, subject Subject, requ
 }
 
 func lockStateItem(ctx context.Context, tx pgx.Tx, access libraryAccess, itemID string, playable bool) (stateItem, error) {
+	return lockStateItemWithMedia(ctx, tx, access, itemID, playable, playable)
+}
+
+func lockStateItemWithMedia(ctx context.Context, tx pgx.Tx, access libraryAccess, itemID string, playable, needMedia bool) (stateItem, error) {
 	if strings.TrimSpace(itemID) == "" || strings.ContainsRune(itemID, '\x00') {
 		return stateItem{}, ErrInvalidInput
+	}
+	mediaCol := "NULL::jsonb"
+	if playable || needMedia {
+		mediaCol = "i.media"
 	}
 	var item stateItem
 	var raw []byte
 	batch := &pgx.Batch{}
-	batch.Queue(`SELECT i.id, i.type, i.library_id, i.is_folder, i.media FROM items i
+	batch.Queue(`SELECT i.id, i.type, i.library_id, i.is_folder, `+mediaCol+` FROM items i
 		WHERE i.id = $1 AND `+access.directSQL("i")+` FOR SHARE OF i`,
 		itemID)
 	// Keep a separate statement snapshot after SHARE. A scanner may publish a
@@ -254,22 +262,24 @@ func (s *Store) SetFavoriteFor(ctx context.Context, subject Subject, itemID stri
 		return UserData{}, err
 	}
 	defer rollback(tx)
-	if _, err := lockStateItem(ctx, tx, access, itemID, false); err != nil {
+	item, err := lockStateItemWithMedia(ctx, tx, access, itemID, false, false)
+	if err != nil {
 		return UserData{}, err
 	}
-	if _, err := lockUserData(ctx, tx, userID, itemID); err != nil {
-		return UserData{}, err
-	}
-	data, err := scanUserData(tx.QueryRow(ctx, `UPDATE user_item_data SET is_favorite = $3, updated_at = now()
-		WHERE user_id = $1 AND item_id = $2 RETURNING `+userDataColumns, userID, itemID, favorite))
+	data, err := scanUserData(txQueryRowCached(ctx, tx, usePoolCachedStatement(s.pool), `INSERT INTO user_item_data (user_id, item_id, is_favorite, updated_at)
+		VALUES ($1, $2, $3, now())
+		ON CONFLICT (user_id, item_id) DO UPDATE SET is_favorite = EXCLUDED.is_favorite, updated_at = now()
+		RETURNING `+userDataColumns, userID, itemID, favorite))
 	if err != nil {
 		return UserData{}, fmt.Errorf("set favorite state: %w", err)
 	}
-	derived := map[string]UserData{itemID: data}
-	if err := deriveUserDataFolders(ctx, tx, userID, derived, access); err != nil {
-		return UserData{}, err
+	if item.isFolder {
+		derived := map[string]UserData{itemID: data}
+		if err := deriveUserDataFolders(ctx, tx, userID, derived, access); err != nil {
+			return UserData{}, err
+		}
+		data = derived[itemID]
 	}
-	data = derived[itemID]
 	if err := notificationjournal.RecordUserData(ctx, tx, userID, notificationjournal.Reference{Kind: "Item", ID: itemID}, false); err != nil {
 		return UserData{}, err
 	}
@@ -313,37 +323,55 @@ func (s *Store) SetPlayedFor(ctx context.Context, subject Subject, itemID string
 	if owned, ok := tx.(*ownedTx); ok {
 		ctx = owned.ctx
 	}
-	item, err := lockStateItem(ctx, tx, access, itemID, false)
+	item, err := lockStateItemWithMedia(ctx, tx, access, itemID, false, false)
 	if err != nil {
 		return UserData{}, err
 	}
 	if item.itemType == PlaylistKind {
 		return UserData{}, fmt.Errorf("%w: playlist played state is derived from its members", ErrInvalidInput)
 	}
-	itemIDs, err := lockPlayedTargets(ctx, tx, item, access)
-	if err != nil {
-		return UserData{}, err
+	var data UserData
+	if !item.isFolder {
+		data, err = scanUserData(txQueryRowCached(ctx, tx, usePoolCachedStatement(s.pool), `INSERT INTO user_item_data
+			(user_id, item_id, playback_position_ticks, played, play_count, last_played_at, updated_at)
+			VALUES ($1, $2, 0, $3, CASE WHEN $3 THEN 1 ELSE 0 END,
+				CASE WHEN $3 THEN COALESCE($4::timestamptz, now()) ELSE NULL END, clock_timestamp())
+			ON CONFLICT (user_id, item_id) DO UPDATE SET
+				playback_position_ticks = 0,
+				played = $3,
+				play_count = CASE WHEN $3 THEN GREATEST(user_item_data.play_count, 1) ELSE 0 END,
+				last_played_at = CASE WHEN NOT $3 THEN NULL ELSE COALESCE($4::timestamptz, user_item_data.last_played_at, now()) END,
+				updated_at = clock_timestamp()
+			RETURNING `+userDataColumns, userID, itemID, played, datePlayed))
+		if err != nil {
+			return UserData{}, fmt.Errorf("set played state: %w", err)
+		}
+	} else {
+		itemIDs, err := lockPlayedTargets(ctx, tx, item, access)
+		if err != nil {
+			return UserData{}, err
+		}
+		if err := lockUserDataTargets(ctx, tx, userID, itemIDs); err != nil {
+			return UserData{}, err
+		}
+		_, err = tx.Exec(ctx, `UPDATE user_item_data data SET playback_position_ticks = 0,
+			played = $3, play_count = CASE WHEN i.is_folder THEN 0 WHEN $3 THEN GREATEST(data.play_count, 1) ELSE 0 END,
+			last_played_at = CASE WHEN i.is_folder OR NOT $3 THEN NULL ELSE COALESCE($4::timestamptz, data.last_played_at, now()) END,
+			updated_at = clock_timestamp() FROM items i WHERE data.user_id = $1 AND data.item_id = ANY($2::text[]) AND i.id = data.item_id`,
+			userID, itemIDs, played, datePlayed)
+		if err != nil {
+			return UserData{}, fmt.Errorf("set played state: %w", err)
+		}
+		data, err = scanUserData(tx.QueryRow(ctx, "SELECT "+userDataColumns+" FROM user_item_data WHERE user_id = $1 AND item_id = $2", userID, itemID))
+		if err != nil {
+			return UserData{}, err
+		}
+		derived := map[string]UserData{itemID: data}
+		if err := deriveUserDataFolders(ctx, tx, userID, derived, access); err != nil {
+			return UserData{}, err
+		}
+		data = derived[itemID]
 	}
-	if err := lockUserDataTargets(ctx, tx, userID, itemIDs); err != nil {
-		return UserData{}, err
-	}
-	_, err = tx.Exec(ctx, `UPDATE user_item_data data SET playback_position_ticks = 0,
-		played = $3, play_count = CASE WHEN i.is_folder THEN 0 WHEN $3 THEN GREATEST(data.play_count, 1) ELSE 0 END,
-		last_played_at = CASE WHEN i.is_folder OR NOT $3 THEN NULL ELSE COALESCE($4::timestamptz, data.last_played_at, now()) END,
-		updated_at = clock_timestamp() FROM items i WHERE data.user_id = $1 AND data.item_id = ANY($2::text[]) AND i.id = data.item_id`,
-		userID, itemIDs, played, datePlayed)
-	if err != nil {
-		return UserData{}, fmt.Errorf("set played state: %w", err)
-	}
-	data, err := scanUserData(tx.QueryRow(ctx, "SELECT "+userDataColumns+" FROM user_item_data WHERE user_id = $1 AND item_id = $2", userID, itemID))
-	if err != nil {
-		return UserData{}, err
-	}
-	derived := map[string]UserData{itemID: data}
-	if err := deriveUserDataFolders(ctx, tx, userID, derived, access); err != nil {
-		return UserData{}, err
-	}
-	data = derived[itemID]
 	if err := notificationjournal.RecordUserData(ctx, tx, userID, notificationjournal.Reference{Kind: "Item", ID: itemID}, true); err != nil {
 		return UserData{}, err
 	}

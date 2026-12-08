@@ -154,6 +154,9 @@ func (s *Store) queryCatalogItems(ctx context.Context, query Query, resumeOrder,
 	if err != nil {
 		return ItemResult{}, err
 	}
+	if result, handled, err := s.tryQueryItemsSingleQuery(ctx, query, resumeOrder, explicitExtras && len(query.Ids) != 0, countOnly); handled {
+		return result, err
+	}
 	tx, access, err := s.beginSubjectRead(ctx, Subject{UserID: query.UserID, ApplicationCredentialID: query.ApplicationCredentialID})
 	if err != nil {
 		return ItemResult{}, err
@@ -299,8 +302,9 @@ func (s *Store) queryCatalogItems(ctx context.Context, query Query, resumeOrder,
 			return ItemResult{}, fmt.Errorf("count library items: %w", err)
 		}
 	}
+	deriveCollectionsWithInfo := !query.Projection.UserDataDisabled && query.UserID != ""
 	if !query.Projection.UserDataDisabled {
-		if err := s.attachUserDataForQuery(ctx, tx, cacheStmt, query.UserID, result.Items, queryAccess); err != nil {
+		if err := s.attachUserDataForQuery(ctx, tx, cacheStmt, deriveCollectionsWithInfo, query.UserID, result.Items, queryAccess); err != nil {
 			return ItemResult{}, err
 		}
 	}
@@ -314,7 +318,7 @@ func (s *Store) queryCatalogItems(ctx context.Context, query Query, resumeOrder,
 			return ItemResult{}, err
 		}
 	}
-	if err := attachCollectionInfoCachedWithOptions(ctx, tx, cacheStmt, access, result.Items, query.Projection.CollectionSharesDisabled); err != nil {
+	if err := attachCollectionInfoAndUserData(ctx, tx, cacheStmt, query.UserID, access, result.Items, query.Projection.CollectionSharesDisabled, deriveCollectionsWithInfo); err != nil {
 		return ItemResult{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {

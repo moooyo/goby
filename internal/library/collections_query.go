@@ -244,6 +244,14 @@ func attachCollectionInfoCached(ctx context.Context, tx pgx.Tx, cacheStmt bool, 
 }
 
 func attachCollectionInfoCachedWithOptions(ctx context.Context, tx pgx.Tx, cacheStmt bool, access libraryAccess, items []Item, sharesDisabled bool) error {
+	return attachCollectionInfoAndUserData(ctx, tx, cacheStmt, "", access, items, sharesDisabled, false)
+}
+
+// attachCollectionInfoAndUserData loads collection metadata, direct visible
+// member counts (ItemCount), and—when deriveUserData is true—derived folder
+// playback counts (total/unplayed) in ONE single cached SQL statement instead
+// of three separate queries scanning media_collection_entries and items twice.
+func attachCollectionInfoAndUserData(ctx context.Context, tx pgx.Tx, cacheStmt bool, userID string, access libraryAccess, items []Item, sharesDisabled, deriveUserData bool) error {
 	ids := make([]string, 0)
 	seen := make(map[string]bool)
 	for _, item := range items {
@@ -265,64 +273,236 @@ func attachCollectionInfoCachedWithOptions(ctx context.Context, tx pgx.Tx, cache
 		return attachCollectionFolderInfo(ctx, tx, items)
 	}
 	cacheQuery := cacheStmt && access.hasShareableParameterizedPolicySQL()
-	metaParams := &policySQLParameters{arguments: []any{ids}}
-	rows, err := txQueryCached(ctx, tx, cacheQuery, `SELECT i.id,i.name,COALESCE(i.parent_id,''),c.owner_id,c.kind,c.media_type,c.is_public,c.is_locked
-		FROM items i JOIN media_collections c ON c.item_id=i.id
-		WHERE i.id=ANY($1::text[]) AND `+access.itemPolicySQLWithParameters("i", metaParams), metaParams.arguments...)
-	if err != nil {
-		return fmt.Errorf("read collections: %w", err)
-	}
 	infos := make(map[string]*CollectionInfo, len(ids))
 	managedIDs := make([]string, 0, len(ids))
-	for rows.Next() {
-		info := &CollectionInfo{Shares: []CollectionShare{}}
-		if err := rows.Scan(&info.ID, &info.Name, &info.ParentID, &info.OwnerID, &info.Kind, &info.MediaType, &info.IsPublic, &info.IsLocked); err != nil {
-			rows.Close()
+
+	if deriveUserData && userID != "" {
+		args := []any{ids, userID}
+		var policyParams *policySQLParameters
+		if access.hasShareableParameterizedPolicySQL() && !access.administrator && !access.noCollections {
+			if access.userID == userID {
+				policyParams = &policySQLParameters{
+					positions: map[string]string{"user": "$2::text"},
+				}
+			} else {
+				args = append(args, access.userID)
+				policyParams = &policySQLParameters{
+					positions: map[string]string{"user": "$3::text"},
+				}
+			}
+		}
+		rootPolicy := access.itemPolicySQLWithParameters("i", policyParams)
+		rootOrdinary := access.ordinarySQLWithParameters("i", policyParams)
+		ordinaryChild := access.ordinarySQLWithParameters("child", policyParams)
+		statement := `WITH RECURSIVE roots AS MATERIALIZED (
+			SELECT i.id, i.library_id, i.name, COALESCE(i.parent_id,'') AS parent_id,
+				c.owner_id, c.kind, c.media_type, c.is_public, c.is_locked,
+				(i.is_folder AND i.type IN ('Playlist','BoxSet') AND ` + rootOrdinary + `) AS can_derive
+			FROM items i JOIN media_collections c ON c.item_id=i.id
+			WHERE i.id=ANY($1::text[]) AND ` + rootPolicy + `
+		), root_entries AS MATERIALIZED (
+			SELECT e.collection_id AS root_id, e.item_id
+			FROM media_collection_entries e
+			WHERE e.collection_id IN (SELECT id FROM roots)
+		), root_visible AS MATERIALIZED (
+			SELECT child.id, child.library_id, child.type, child.is_folder,
+				(NOT child.is_folder AND child.type IN (` + userDataPlayableTypesSQL + `)) AS is_playable,
+				(NOT child.is_folder AND child.type IN (` + userDataPlayableTypesSQL + `) AND COALESCE(up.played, false)) AS is_played
+			FROM (SELECT DISTINCT item_id FROM root_entries) d
+			JOIN items child ON child.id=d.item_id
+			LEFT JOIN user_item_data up ON up.user_id=$2::text AND up.item_id=child.id
+			WHERE ` + ordinaryChild + `
+		), direct_counts AS (
+			SELECT re.root_id, count(*) AS item_count
+			FROM root_entries re
+			JOIN root_visible rv ON rv.id=re.item_id
+			GROUP BY re.root_id
+		), has_subfolders AS MATERIALIZED (
+			SELECT EXISTS(SELECT 1 FROM root_visible WHERE is_folder) AS any_folder
+		), sub_folders AS (
+			SELECT rv.id AS item_id, rv.library_id, rv.type
+			FROM root_visible rv
+			WHERE (SELECT any_folder FROM has_subfolders) AND rv.is_folder
+			UNION
+			SELECT child.id, child.library_id, child.type
+			FROM sub_folders sf
+			JOIN LATERAL (
+				SELECT physical.id FROM items physical
+				WHERE sf.type NOT IN ('Playlist','BoxSet')
+					AND physical.parent_id=sf.item_id AND physical.library_id=sf.library_id AND physical.is_folder
+				UNION ALL
+				SELECT membership.item_id FROM media_collection_entries membership
+				WHERE sf.type IN ('Playlist','BoxSet')
+					AND membership.collection_id=sf.item_id
+			) relationship ON true
+			JOIN items child ON child.id=relationship.id
+			WHERE child.is_folder AND ` + ordinaryChild + `
+		), sub_raw_edges AS MATERIALIZED (
+			SELECT sf.item_id AS parent_id, relationship.child_id
+			FROM sub_folders sf
+			JOIN LATERAL (
+				SELECT physical.id AS child_id FROM items physical
+				WHERE sf.type NOT IN ('Playlist','BoxSet')
+					AND physical.parent_id=sf.item_id AND physical.library_id=sf.library_id
+				UNION ALL
+				SELECT membership.item_id AS child_id FROM media_collection_entries membership
+				WHERE sf.type IN ('Playlist','BoxSet')
+					AND membership.collection_id=sf.item_id
+			) relationship ON true
+			WHERE (SELECT any_folder FROM has_subfolders)
+		), sub_visible AS MATERIALIZED (
+			SELECT child.id, child.is_folder,
+				(NOT child.is_folder AND child.type IN (` + userDataPlayableTypesSQL + `)) AS is_playable,
+				(NOT child.is_folder AND child.type IN (` + userDataPlayableTypesSQL + `) AND COALESCE(up.played, false)) AS is_played
+			FROM (SELECT DISTINCT child_id FROM sub_raw_edges) d
+			JOIN items child ON child.id=d.child_id
+			LEFT JOIN user_item_data up ON up.user_id=$2::text AND up.item_id=child.id
+			WHERE (SELECT any_folder FROM has_subfolders) AND ` + ordinaryChild + `
+		), sub_edges AS MATERIALIZED (
+			SELECT DISTINCT sre.parent_id, sv.id AS child_id, sv.is_folder, sv.is_playable, sv.is_played
+			FROM sub_raw_edges sre
+			JOIN sub_visible sv ON sv.id=sre.child_id
+			WHERE (SELECT any_folder FROM has_subfolders)
+		), collection_userdata_descendants AS (
+			SELECT re.root_id, rv.id AS item_id, rv.is_folder, rv.is_playable, rv.is_played
+			FROM root_entries re
+			JOIN root_visible rv ON rv.id=re.item_id
+			WHERE (SELECT any_folder FROM has_subfolders)
+			UNION
+			SELECT walk.root_id, se.child_id, se.is_folder, se.is_playable, se.is_played
+			FROM collection_userdata_descendants walk
+			JOIN sub_edges se ON se.parent_id=walk.item_id
+			WHERE walk.is_folder
+		), playable_descendants AS (
+			SELECT DISTINCT re.root_id, rv.id AS item_id, rv.is_played
+			FROM root_entries re
+			JOIN root_visible rv ON rv.id=re.item_id
+			WHERE NOT (SELECT any_folder FROM has_subfolders) AND rv.is_playable AND rv.id<>re.root_id
+			UNION ALL
+			SELECT d.root_id, d.item_id, d.is_played
+			FROM collection_userdata_descendants d
+			WHERE (SELECT any_folder FROM has_subfolders) AND d.is_playable AND d.item_id<>d.root_id
+		), root_totals AS (
+			SELECT d.root_id,
+				count(*) AS total_count,
+				count(*) FILTER (WHERE NOT d.is_played) AS unplayed_count
+			FROM playable_descendants d
+			GROUP BY d.root_id
+		) SELECT r.id, r.name, r.parent_id, r.owner_id, r.kind, r.media_type, r.is_public, r.is_locked,
+			COALESCE(dc.item_count, 0),
+			r.can_derive,
+			COALESCE(rt.total_count, 0),
+			COALESCE(rt.unplayed_count, 0)
+		FROM roots r
+		LEFT JOIN direct_counts dc ON dc.root_id=r.id
+		LEFT JOIN root_totals rt ON rt.root_id=r.id`
+		rows, err := txQueryCached(ctx, tx, cacheQuery, statement, args...)
+		if err != nil {
+			return fmt.Errorf("read collections with user data: %w", err)
+		}
+		type derivedCounts struct {
+			canDerive bool
+			total     int
+			unplayed  int
+		}
+		derivedByID := make(map[string]derivedCounts, len(ids))
+		for rows.Next() {
+			info := &CollectionInfo{Shares: []CollectionShare{}}
+			var dc derivedCounts
+			if err := rows.Scan(&info.ID, &info.Name, &info.ParentID, &info.OwnerID, &info.Kind, &info.MediaType, &info.IsPublic, &info.IsLocked,
+				&info.ItemCount, &dc.canDerive, &dc.total, &dc.unplayed); err != nil {
+				rows.Close()
+				return fmt.Errorf("scan collection with user data: %w", err)
+			}
+			infos[info.ID] = info
+			derivedByID[info.ID] = dc
+			if collectionOwner(access, *info) {
+				managedIDs = append(managedIDs, info.ID)
+			}
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return fmt.Errorf("read collections with user data: %w", err)
+		}
+		for index := range items {
+			item := &items[index]
+			if !validCollectionKind(item.Type) {
+				continue
+			}
+			if infos[item.ID] == nil || infos[item.ID].Kind != item.Type {
+				return ErrNotFound
+			}
+			if dc := derivedByID[item.ID]; dc.canDerive && item.UserData != nil {
+				ud := *item.UserData
+				ud.ItemID = item.ID
+				ud.PlaybackPositionTicks = 0
+				ud.PlayCount = 0
+				ud.LastPlayedDate = nil
+				ud.Played = dc.total > 0 && dc.unplayed == 0
+				unplayedCopy := dc.unplayed
+				ud.UnplayedItemCount = &unplayedCopy
+				item.UserData = &ud
+			}
+		}
+	} else {
+		metaParams := &policySQLParameters{arguments: []any{ids}}
+		rows, err := txQueryCached(ctx, tx, cacheQuery, `SELECT i.id,i.name,COALESCE(i.parent_id,''),c.owner_id,c.kind,c.media_type,c.is_public,c.is_locked
+			FROM items i JOIN media_collections c ON c.item_id=i.id
+			WHERE i.id=ANY($1::text[]) AND `+access.itemPolicySQLWithParameters("i", metaParams), metaParams.arguments...)
+		if err != nil {
 			return fmt.Errorf("read collections: %w", err)
 		}
-		infos[info.ID] = info
-		if collectionOwner(access, *info) {
-			managedIDs = append(managedIDs, info.ID)
+		for rows.Next() {
+			info := &CollectionInfo{Shares: []CollectionShare{}}
+			if err := rows.Scan(&info.ID, &info.Name, &info.ParentID, &info.OwnerID, &info.Kind, &info.MediaType, &info.IsPublic, &info.IsLocked); err != nil {
+				rows.Close()
+				return fmt.Errorf("read collections: %w", err)
+			}
+			infos[info.ID] = info
+			if collectionOwner(access, *info) {
+				managedIDs = append(managedIDs, info.ID)
+			}
 		}
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return fmt.Errorf("read collections: %w", err)
-	}
-	for _, item := range items {
-		if validCollectionKind(item.Type) && (infos[item.ID] == nil || infos[item.ID].Kind != item.Type) {
-			return ErrNotFound
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return fmt.Errorf("read collections: %w", err)
 		}
-	}
-	countParams := &policySQLParameters{arguments: []any{ids}}
-	rows, err = txQueryCached(ctx, tx, cacheQuery, `WITH entries AS MATERIALIZED (
-		SELECT e.collection_id,e.item_id FROM media_collection_entries e WHERE e.collection_id=ANY($1::text[])
-	), visible_items AS (
-		SELECT i.id FROM (SELECT DISTINCT item_id FROM entries) d JOIN items i ON i.id=d.item_id
-		WHERE `+access.ordinarySQLWithParameters("i", countParams)+`
-	) SELECT e.collection_id,count(*) FROM entries e JOIN visible_items v ON v.id=e.item_id GROUP BY e.collection_id`, countParams.arguments...)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var id string
-		var count int
-		if err := rows.Scan(&id, &count); err != nil {
-			rows.Close()
+		for _, item := range items {
+			if validCollectionKind(item.Type) && (infos[item.ID] == nil || infos[item.ID].Kind != item.Type) {
+				return ErrNotFound
+			}
+		}
+		countParams := &policySQLParameters{arguments: []any{ids}}
+		rows, err = txQueryCached(ctx, tx, cacheQuery, `WITH entries AS MATERIALIZED (
+			SELECT e.collection_id,e.item_id FROM media_collection_entries e WHERE e.collection_id=ANY($1::text[])
+		), visible_items AS (
+			SELECT i.id FROM (SELECT DISTINCT item_id FROM entries) d JOIN items i ON i.id=d.item_id
+			WHERE `+access.ordinarySQLWithParameters("i", countParams)+`
+		) SELECT e.collection_id,count(*) FROM entries e JOIN visible_items v ON v.id=e.item_id GROUP BY e.collection_id`, countParams.arguments...)
+		if err != nil {
 			return err
 		}
-		infos[id].ItemCount = count
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return err
+		for rows.Next() {
+			var id string
+			var count int
+			if err := rows.Scan(&id, &count); err != nil {
+				rows.Close()
+				return err
+			}
+			infos[id].ItemCount = count
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return err
+		}
 	}
 	// Only owners and administrators may see sharing rosters. Limit the batch
 	// itself so public and shared readers never load that management data.
 	if !sharesDisabled && len(managedIDs) != 0 {
-		rows, err = txQueryCached(ctx, tx, cacheStmt, `SELECT collection_id,user_id,can_edit FROM media_collection_shares
+		rows, err := txQueryCached(ctx, tx, cacheStmt, `SELECT collection_id,user_id,can_edit FROM media_collection_shares
 			WHERE collection_id=ANY($1::text[]) ORDER BY collection_id,user_id`, managedIDs)
 		if err != nil {
 			return err

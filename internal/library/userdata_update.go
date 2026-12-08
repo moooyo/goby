@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"github.com/moooyo/goby/internal/notificationjournal"
 	"strings"
-	"time"
 )
 
 // UpdateUserDataFor changes one authorized state row atomically. Folder playback
@@ -20,7 +19,7 @@ func (s *Store) UpdateUserDataFor(ctx context.Context, subject Subject, itemID s
 		return UserData{}, err
 	}
 	defer rollback(tx)
-	item, err := lockStateItem(ctx, tx, access, itemID, false)
+	item, err := lockStateItemWithMedia(ctx, tx, access, itemID, false, patch.PlaybackPositionTicks != nil)
 	if err != nil {
 		return UserData{}, err
 	}
@@ -80,23 +79,20 @@ func (s *Store) UpdateUserDataFor(ctx context.Context, subject Subject, itemID s
 	if data.Played && data.PlayCount == 0 && patch.PlayCount == nil {
 		data.PlayCount = 1
 	}
-	if data.Played && data.LastPlayedDate == nil && patch.LastPlayedDate == nil && !patch.ClearLastPlayedDate {
-		var now time.Time
-		if err := tx.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&now); err != nil {
-			return UserData{}, err
-		}
-		data.LastPlayedDate = &now
-	}
-	data, err = scanUserData(tx.QueryRow(ctx, `UPDATE user_item_data SET playback_position_ticks=$3,play_count=$4,is_favorite=$5,played=$6,
-		last_played_at=$7,rating=$8,likes=$9,hide_from_resume=$10,updated_at=clock_timestamp()
+	fillPlayedAtNow := data.Played && data.LastPlayedDate == nil && patch.LastPlayedDate == nil && !patch.ClearLastPlayedDate
+	data, err = scanUserData(txQueryRowCached(ctx, tx, usePoolCachedStatement(s.pool), `UPDATE user_item_data SET playback_position_ticks=$3,play_count=$4,is_favorite=$5,played=$6,
+		last_played_at=CASE WHEN $11::boolean THEN clock_timestamp() ELSE $7::timestamptz END,rating=$8,likes=$9,hide_from_resume=$10,updated_at=clock_timestamp()
 		WHERE user_id=$1 AND item_id=$2 RETURNING `+userDataColumns, subject.UserID, itemID, data.PlaybackPositionTicks,
-		data.PlayCount, data.IsFavorite, data.Played, data.LastPlayedDate, data.Rating, data.Likes, data.HideFromResume))
+		data.PlayCount, data.IsFavorite, data.Played, data.LastPlayedDate, data.Rating, data.Likes, data.HideFromResume, fillPlayedAtNow))
 	if err != nil {
 		return UserData{}, fmt.Errorf("persist user data update: %w", err)
 	}
-	derived := map[string]UserData{itemID: data}
-	if err := deriveUserDataFolders(ctx, tx, subject.UserID, derived, access); err != nil {
-		return UserData{}, err
+	if item.isFolder {
+		derived := map[string]UserData{itemID: data}
+		if err := deriveUserDataFolders(ctx, tx, subject.UserID, derived, access); err != nil {
+			return UserData{}, err
+		}
+		data = derived[itemID]
 	}
 	if err := notificationjournal.RecordUserData(ctx, tx, subject.UserID, notificationjournal.Reference{Kind: "Item", ID: itemID}, false); err != nil {
 		return UserData{}, err
@@ -107,5 +103,5 @@ func (s *Store) UpdateUserDataFor(ctx context.Context, subject Subject, itemID s
 	if err := tx.Commit(ctx); err != nil {
 		return UserData{}, err
 	}
-	return derived[itemID], nil
+	return data, nil
 }

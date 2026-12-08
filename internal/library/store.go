@@ -530,6 +530,7 @@ func (s *Store) Close(ctx context.Context) error {
 			s.latestShapeCache.clear()
 			s.itemCapCache.clear()
 			s.folderLeafCache.clear()
+			s.browseCache.clear()
 			s.timeUpdateHot.clear()
 			s.nowPlayingCache.clear()
 			if s.versions != nil {

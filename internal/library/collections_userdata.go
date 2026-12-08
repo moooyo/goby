@@ -21,7 +21,7 @@ func (s *Store) beginPlayedStateWrite(ctx context.Context, subject Subject, item
 		return s.beginSubjectStateWrite(ctx, subject, false)
 	}
 	var kind string
-	err := s.pool.QueryRow(ctx, `SELECT kind FROM media_collections WHERE item_id=$1`, itemID).Scan(&kind)
+	err := poolQueryRowCached(ctx, s.pool, `SELECT kind FROM media_collections WHERE item_id=$1`, itemID).Scan(&kind)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return nil, libraryAccess{}, err
 	}
@@ -117,14 +117,18 @@ func deriveCollectionUserData(ctx context.Context, tx pgx.Tx, cacheStmt bool, us
 		WHERE e.collection_id IN (SELECT id FROM roots)
 	), root_visible AS MATERIALIZED (
 		SELECT child.id, child.library_id, child.type, child.is_folder,
-			(NOT child.is_folder AND child.type IN (` + userDataPlayableTypesSQL + `)) AS is_playable
+			(NOT child.is_folder AND child.type IN (` + userDataPlayableTypesSQL + `)) AS is_playable,
+			(NOT child.is_folder AND child.type IN (` + userDataPlayableTypesSQL + `) AND COALESCE(up.played, false)) AS is_played
 		FROM (SELECT DISTINCT item_id FROM root_entries) d
 		JOIN items child ON child.id=d.item_id
+		LEFT JOIN user_item_data up ON up.user_id=$2::text AND up.item_id=child.id
 		WHERE ` + ordinaryChild + `
+	), has_subfolders AS MATERIALIZED (
+		SELECT EXISTS(SELECT 1 FROM root_visible WHERE is_folder) AS any_folder
 	), sub_folders AS (
 		SELECT rv.id AS item_id, rv.library_id, rv.type
 		FROM root_visible rv
-		WHERE rv.is_folder
+		WHERE (SELECT any_folder FROM has_subfolders) AND rv.is_folder
 		UNION
 		SELECT child.id, child.library_id, child.type
 		FROM sub_folders sf
@@ -151,34 +155,44 @@ func deriveCollectionUserData(ctx context.Context, tx pgx.Tx, cacheStmt bool, us
 			WHERE sf.type IN ('Playlist','BoxSet')
 				AND membership.collection_id=sf.item_id
 		) relationship ON true
+		WHERE (SELECT any_folder FROM has_subfolders)
 	), sub_visible AS MATERIALIZED (
 		SELECT child.id, child.is_folder,
-			(NOT child.is_folder AND child.type IN (` + userDataPlayableTypesSQL + `)) AS is_playable
+			(NOT child.is_folder AND child.type IN (` + userDataPlayableTypesSQL + `)) AS is_playable,
+			(NOT child.is_folder AND child.type IN (` + userDataPlayableTypesSQL + `) AND COALESCE(up.played, false)) AS is_played
 		FROM (SELECT DISTINCT child_id FROM sub_raw_edges) d
 		JOIN items child ON child.id=d.child_id
-		WHERE ` + ordinaryChild + `
+		LEFT JOIN user_item_data up ON up.user_id=$2::text AND up.item_id=child.id
+		WHERE (SELECT any_folder FROM has_subfolders) AND ` + ordinaryChild + `
 	), sub_edges AS MATERIALIZED (
-		SELECT DISTINCT sre.parent_id, sv.id AS child_id, sv.is_folder, sv.is_playable
+		SELECT DISTINCT sre.parent_id, sv.id AS child_id, sv.is_folder, sv.is_playable, sv.is_played
 		FROM sub_raw_edges sre
 		JOIN sub_visible sv ON sv.id=sre.child_id
+		WHERE (SELECT any_folder FROM has_subfolders)
 	), collection_userdata_descendants AS (
-		SELECT re.root_id, rv.id AS item_id, rv.is_folder, rv.is_playable
+		SELECT re.root_id, rv.id AS item_id, rv.is_folder, rv.is_playable, rv.is_played
 		FROM root_entries re
 		JOIN root_visible rv ON rv.id=re.item_id
+		WHERE (SELECT any_folder FROM has_subfolders)
 		UNION
-		SELECT walk.root_id, se.child_id, se.is_folder, se.is_playable
+		SELECT walk.root_id, se.child_id, se.is_folder, se.is_playable, se.is_played
 		FROM collection_userdata_descendants walk
 		JOIN sub_edges se ON se.parent_id=walk.item_id
 		WHERE walk.is_folder
-	), user_played AS MATERIALIZED (
-		SELECT item_id FROM user_item_data WHERE user_id=$2::text AND played
+	), playable_descendants AS (
+		SELECT DISTINCT re.root_id, rv.id AS item_id, rv.is_played
+		FROM root_entries re
+		JOIN root_visible rv ON rv.id=re.item_id
+		WHERE NOT (SELECT any_folder FROM has_subfolders) AND rv.is_playable AND rv.id<>re.root_id
+		UNION ALL
+		SELECT d.root_id, d.item_id, d.is_played
+		FROM collection_userdata_descendants d
+		WHERE (SELECT any_folder FROM has_subfolders) AND d.is_playable AND d.item_id<>d.root_id
 	), root_totals AS (
 		SELECT d.root_id,
 			count(*) AS total_count,
-			count(*) FILTER (WHERE up.item_id IS NULL) AS unplayed_count
-		FROM collection_userdata_descendants d
-		LEFT JOIN user_played up ON up.item_id=d.item_id
-		WHERE d.is_playable AND d.item_id<>d.root_id
+			count(*) FILTER (WHERE NOT d.is_played) AS unplayed_count
+		FROM playable_descendants d
 		GROUP BY d.root_id
 	) SELECT roots.id,
 		COALESCE(rt.total_count, 0) AS total_count,

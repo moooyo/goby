@@ -127,10 +127,9 @@ flags AS (
 	SELECT
 		EXISTS(SELECT 1 FROM item_extra_resources WHERE resource_item_id = ANY($2::text[]) AND active)
 		OR EXISTS(SELECT 1 FROM item_theme_resources WHERE resource_item_id = ANY($2::text[]) AND active)
-		OR EXISTS(SELECT 1 FROM matched m WHERE m.library_id = ` + policySQLString(collectionLibraryID) + `
-			OR m.type = 'CollectionFolder'
+		OR EXISTS(SELECT 1 FROM matched m WHERE m.type = 'CollectionFolder'
 			OR (NOT m.is_folder AND m.type = 'Audio'))
-		OR EXISTS(SELECT 1 FROM item_provider_images pi WHERE pi.item_id IN (SELECT id FROM matched))
+		OR EXISTS(SELECT 1 FROM item_provider_images pi WHERE pi.item_id IN (SELECT id FROM matched WHERE library_id <> ` + policySQLString(collectionLibraryID) + `))
 		OR EXISTS(SELECT 1 FROM artwork_state st WHERE st.item_id IN (SELECT id FROM matched)) AS fallback_needed
 ),
 img_rows AS (
@@ -145,6 +144,7 @@ img_rows AS (
 	JOIN item_images im ON im.item_id = m.id
 	JOIN library_roots r ON r.id = im.root_id AND r.id = m.root_id AND r.library_id = m.library_id
 	WHERE NOT (SELECT fallback_needed FROM flags)
+		AND m.library_id <> ` + policySQLString(collectionLibraryID) + `
 	ORDER BY m.id, CASE im.image_type
 		WHEN 'Primary' THEN 0 WHEN 'Backdrop' THEN 1 WHEN 'Thumb' THEN 2
 		WHEN 'Banner' THEN 3 WHEN 'Logo' THEN 4 WHEN 'Art' THEN 5 ELSE 6 END,
@@ -153,7 +153,7 @@ img_rows AS (
 SELECT a.is_administrator, a.is_disabled, a.policy,
 	(SELECT fallback_needed FROM flags),
 	COALESCE((SELECT json_agg(row_to_json(img_rows)) FROM img_rows), '[]'::json),
-	COALESCE((SELECT json_object_agg(id, library_id) FROM matched), '{}'::json),
+	COALESCE((SELECT json_object_agg(id, library_id) FROM matched WHERE library_id <> ` + policySQLString(collectionLibraryID) + `), '{}'::json),
 	(SELECT last_value FROM runtime_invalidation_epochs_auth_epoch_seq),
 	(SELECT last_value FROM runtime_invalidation_epochs_catalog_epoch_seq),
 	(pg_snapshot_xmin(pg_current_snapshot())::text = pg_snapshot_xmax(pg_current_snapshot())::text)
