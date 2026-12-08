@@ -154,11 +154,12 @@ type managedJob struct {
 // Authorization belongs to the caller: each lookup additionally requires an
 // exact scope match, and no original authentication token is retained here.
 type Manager struct {
-	options Options
-	cache   *cacheRoot
-	ctx     context.Context
-	cancel  context.CancelFunc
-	mu      sync.Mutex
+	options            Options
+	customPollInterval time.Duration
+	cache              *cacheRoot
+	ctx                context.Context
+	cancel             context.CancelFunc
+	mu                 sync.Mutex
 	// filesMu is the filesystem lifetime gate. Individual job operations share
 	// it, and shutdown takes it exclusively before closing the cache root.
 	filesMu               sync.RWMutex
@@ -200,6 +201,7 @@ type Manager struct {
 // startupCtx limits initialization; it never becomes the lifetime context of
 // jobs or the maintenance worker.
 func NewManager(startupCtx context.Context, options Options) (*Manager, error) {
+	customPollInterval := options.pollInterval
 	options, err := normalizeManagerOptions(options)
 	if err != nil {
 		return nil, err
@@ -227,7 +229,7 @@ func NewManager(startupCtx context.Context, options Options) (*Manager, error) {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	m := &Manager{options: options, cache: cache, ctx: ctx, cancel: cancel,
+	m := &Manager{options: options, customPollInterval: customPollInterval, cache: cache, ctx: ctx, cancel: cancel,
 		jobs: make(map[string]*managedJob), bySpec: make(map[Spec]*managedJob),
 		runningUsers: make(map[string]int), runningAuth: make(map[string]int),
 		runningRemuxUsers: make(map[string]int), runningRemuxAuth: make(map[string]int),
@@ -1640,6 +1642,9 @@ func (m *Manager) runJob(j *managedJob) {
 	}
 	runContext := withSubtitleSource(j.ctx, j.record.Spec, m.options.SubtitleSource)
 	runContext = withBitmapSubtitleSource(runContext, j.record.Spec, m.options.BitmapSubtitleSource)
+	if m.customPollInterval > 0 {
+		runContext = withPublishPollInterval(runContext, m.customPollInterval)
+	}
 	runContext = withPlaybackBufferController(runContext, j.bufferThrottle, func() {
 		m.mu.Lock()
 		j.lastProgress = time.Now().UTC()
@@ -2115,4 +2120,21 @@ func (m *Manager) shutdown() {
 	m.closeErr = errors.Join(m.closeErr, err)
 	close(m.closed)
 	m.mu.Unlock()
+}
+
+type publishPollIntervalContextKey struct{}
+
+func withPublishPollInterval(ctx context.Context, interval time.Duration) context.Context {
+	if interval <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, publishPollIntervalContextKey{}, interval)
+}
+
+func publishPollIntervalFromContext(ctx context.Context) time.Duration {
+	if ctx == nil {
+		return 0
+	}
+	interval, _ := ctx.Value(publishPollIntervalContextKey{}).(time.Duration)
+	return interval
 }

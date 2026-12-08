@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 
@@ -313,9 +315,167 @@ func sameFileVersion(before, after os.FileInfo) bool {
 	return firstOK && secondOK && os.SameFile(before, after) && before.Size() == after.Size() && before.ModTime() == after.ModTime() && first.Ctim == second.Ctim
 }
 
+const zeroCopyChunkBytes int64 = 4 << 20
+
+type zeroCopyOps struct {
+	ioctlFileClone func(destFD, srcFD int) error
+	copyFileRange  func(rfd int, roff *int64, wfd int, woff *int64, length int, flags int) (int, error)
+}
+
+var defaultZeroCopyOps = zeroCopyOps{
+	ioctlFileClone: unix.IoctlFileClone,
+	copyFileRange:  unix.CopyFileRange,
+}
+
+func isZeroCopyFallbackErr(err error) bool {
+	return errors.Is(err, unix.EOPNOTSUPP) ||
+		errors.Is(err, unix.EXDEV) ||
+		errors.Is(err, unix.EINVAL) ||
+		errors.Is(err, unix.ENOSYS) ||
+		errors.Is(err, unix.ENOTTY) ||
+		errors.Is(err, unix.EPERM) ||
+		errors.Is(err, unix.ETXTBSY)
+}
+
+// copyFileZeroCopy copies a complete regular file from offset zero of src into
+// dst without altering src's file offset. It prefers CoW reflink (FICLONE),
+// falls back to in-kernel copy_file_range, and finally to io.CopyN while
+// enforcing a strict maxBytes ceiling even if src grows concurrently.
+func copyFileZeroCopy(dst *os.File, src *os.File, maxBytes int64) (int64, error) {
+	return copyFileZeroCopyWithOps(context.Background(), dst, src, maxBytes, defaultZeroCopyOps)
+}
+
+func copyFileZeroCopyContext(ctx context.Context, dst *os.File, src *os.File, maxBytes int64) (int64, error) {
+	return copyFileZeroCopyWithOps(ctx, dst, src, maxBytes, defaultZeroCopyOps)
+}
+
+func copyFileZeroCopyWithOps(ctx context.Context, dst *os.File, src *os.File, maxBytes int64, ops zeroCopyOps) (int64, error) {
+	if dst == nil || src == nil || maxBytes < 0 {
+		return 0, ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	srcInfo, err := src.Stat()
+	if err != nil {
+		return 0, err
+	}
+	if !srcInfo.Mode().IsRegular() || srcInfo.Size() < 0 || srcInfo.Size() > maxBytes {
+		return 0, ErrInvalid
+	}
+	copyLimit := maxBytes
+	if copyLimit < math.MaxInt64 {
+		copyLimit++
+	}
+	defer runtime.KeepAlive(src)
+	defer runtime.KeepAlive(dst)
+	srcFD := int(src.Fd())
+	dstFD := int(dst.Fd())
+
+	// Fast path 1: copy-on-write reflink (zero data blocks copied, independent inode).
+	if ops.ioctlFileClone != nil {
+		cloneErr := ops.ioctlFileClone(dstFD, srcFD)
+		if cloneErr == nil {
+			dstInfo, statErr := dst.Stat()
+			if statErr != nil {
+				return 0, statErr
+			}
+			stat, ok := dstInfo.Sys().(*syscall.Stat_t)
+			if !ok || !dstInfo.Mode().IsRegular() || stat.Nlink != 1 {
+				return 0, ErrUnsafe
+			}
+			if dstInfo.Size() < 0 || dstInfo.Size() > maxBytes {
+				return dstInfo.Size(), ErrInvalid
+			}
+			return dstInfo.Size(), nil
+		}
+		if !isZeroCopyFallbackErr(cloneErr) {
+			return 0, cloneErr
+		}
+	}
+
+	// Fast path 2: in-kernel copy_file_range with explicit offsets so src's
+	// borrowed file offset is never read or modified.
+	var copied int64
+	var srcOff int64
+	var dstOff int64
+	needFallback := ops.copyFileRange == nil
+	if !needFallback {
+		for copied < copyLimit {
+			if err := ctx.Err(); err != nil {
+				return copied, err
+			}
+			remaining := copyLimit - copied
+			chunkLen := int(min(zeroCopyChunkBytes, remaining))
+			n, copyErr := ops.copyFileRange(srcFD, &srcOff, dstFD, &dstOff, chunkLen, 0)
+			if n > 0 {
+				copied += int64(n)
+				srcOff = copied
+				dstOff = copied
+				if copied > maxBytes {
+					return copied, ErrInvalid
+				}
+			}
+			if copyErr != nil {
+				if errors.Is(copyErr, unix.EINTR) {
+					continue
+				}
+				if isZeroCopyFallbackErr(copyErr) {
+					needFallback = true
+					break
+				}
+				return copied, copyErr
+			}
+			if n == 0 {
+				if copied == 0 && srcInfo.Size() > 0 {
+					needFallback = true
+				}
+				break
+			}
+		}
+	}
+
+	// Fallback: standard io.CopyN from an offset-preserving SectionReader.
+	if needFallback {
+		if _, err := dst.Seek(dstOff, io.SeekStart); err != nil {
+			return copied, err
+		}
+		for copied < copyLimit {
+			if err := ctx.Err(); err != nil {
+				return copied, err
+			}
+			remaining := copyLimit - copied
+			chunkLen := min(zeroCopyChunkBytes, remaining)
+			reader := io.NewSectionReader(src, srcOff, chunkLen)
+			n, copyErr := io.CopyN(dst, reader, chunkLen)
+			if n > 0 {
+				copied += n
+				srcOff += n
+				dstOff += n
+				if copied > maxBytes {
+					return copied, ErrInvalid
+				}
+			}
+			if errors.Is(copyErr, io.EOF) {
+				break
+			}
+			if copyErr != nil {
+				return copied, copyErr
+			}
+			if n == 0 {
+				break
+			}
+		}
+	}
+	return copied, nil
+}
+
 func (window *storageWindow) copy(ctx context.Context, id string, source *os.File, before os.FileInfo) (charge int64, resultErr error) {
 	if !validStorageID(id, "a_") {
 		return 0, ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
 	}
 	name := id + ".part"
 	file, err := openOwnedFile(window.dir, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL)
@@ -323,24 +483,12 @@ func (window *storageWindow) copy(ctx context.Context, id string, source *os.Fil
 		return 0, err
 	}
 	defer file.Close()
-	buffer := make([]byte, 64*1024)
-	var offset int64
-	for offset < before.Size() {
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
-		length := min(int64(len(buffer)), before.Size()-offset)
-		n, err := source.ReadAt(buffer[:int(length)], offset)
-		if err != nil && !errors.Is(err, io.EOF) {
-			return 0, err
-		}
-		if n != int(length) {
-			return 0, ErrInvalid
-		}
-		if written, err := file.Write(buffer[:n]); err != nil || written != n {
-			return 0, errors.Join(err, io.ErrShortWrite)
-		}
-		offset += int64(n)
+	copied, err := copyFileZeroCopyContext(ctx, file, source, before.Size())
+	if err != nil {
+		return 0, err
+	}
+	if copied != before.Size() {
+		return 0, ErrInvalid
 	}
 	after, err := source.Stat()
 	if err != nil || !sameFileVersion(before, after) {
@@ -361,8 +509,13 @@ func (window *storageWindow) copy(ctx context.Context, id string, source *os.Fil
 		return 0, ErrStorage
 	}
 	charge = max(window.root.charge(info.Size()), int64(stat.Blocks)*512)
-	if err := unix.Renameat(int(window.dir.Fd()), name, int(window.dir.Fd()), id+".media"); err != nil {
-		return 0, err
+	if err := unix.Renameat2(int(window.dir.Fd()), name, int(window.dir.Fd()), id+".media", unix.RENAME_NOREPLACE); err != nil {
+		if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EINVAL) {
+			err = unix.Renameat(int(window.dir.Fd()), name, int(window.dir.Fd()), id+".media")
+		}
+		if err != nil {
+			return 0, err
+		}
 	}
 	return charge, nil
 }

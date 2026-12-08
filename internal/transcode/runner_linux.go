@@ -274,12 +274,17 @@ func runAdmittedSource(ctx context.Context, executable, directory string, input 
 	var publish func(bool) error
 	var publicationErr error
 	var publishStop, publishDone chan struct{}
+	var publishWatcher *dirEventWatcher
 	if plan.SegmentMode == "vod" {
 		publisher := &vodPublisher{directory: directory, plan: plan}
 		publish = publisher.publish
 	} else if plan.HLS.SegmentType == "packed" {
 		publisher := &packedHLSPublisher{directory: directory, plan: plan}
 		publish = publisher.publish
+	}
+	if publish != nil {
+		publishWatcher = newDirEventWatcher(directory)
+		defer publishWatcher.Close()
 	}
 	var waitErr error
 	var cancelWasSignalled bool
@@ -344,20 +349,23 @@ func runAdmittedSource(ctx context.Context, executable, directory string, input 
 		}
 		if publish != nil {
 			publishStop, publishDone = make(chan struct{}), make(chan struct{})
+			interval := publishTickerInterval(publishPollIntervalFromContext(ctx), publishWatcher != nil)
+			watchEvents := publishWatcher.Events()
 			go func() {
 				defer close(publishDone)
-				ticker := time.NewTicker(25 * time.Millisecond)
+				ticker := time.NewTicker(interval)
 				defer ticker.Stop()
 				for {
 					select {
 					case <-publishStop:
 						return
+					case <-watchEvents:
 					case <-ticker.C:
-						if err := publish(false); err != nil {
-							publicationErr = err
-							cancel()
-							return
-						}
+					}
+					if err := publish(false); err != nil {
+						publicationErr = err
+						cancel()
+						return
 					}
 				}
 			}()
@@ -430,6 +438,7 @@ func runAdmittedSource(ctx context.Context, executable, directory string, input 
 	if publish != nil && publishStop != nil {
 		close(publishStop)
 		<-publishDone
+		publishWatcher.Close()
 		if publicationErr == nil && err == nil && waitErr == nil && ctx.Err() == nil && !stderr.failed && unchanged {
 			publicationErr = publish(true)
 		}
