@@ -36,10 +36,12 @@ type timeUpdateHotEntry struct {
 	deviceID          string
 	userPolicy        []byte
 	durationTicks     int64
+	mediaStamp        string
 	sessionExpiresAt  time.Time
 	playExpiresAtNano atomic.Int64
 	lastFlushedPos    atomic.Int64
 	lastTouchedNano   atomic.Int64
+	lastPlayerState   atomic.Pointer[string]
 }
 
 type timeUpdateHotCache struct {
@@ -264,8 +266,34 @@ LEFT JOIN async_commit ac ON true`
 // rows so the caller immediately evicts the stale entry and runs the full query.
 func buildTokenTimeUpdateEpochHitSQL(hasPatch bool) string {
 	patchAssign := ""
+	patchCheck := ""
+	udRemCols := ""
+	udRemSelect := ""
+	remEligibility := ""
+	lockUDRemCheck := ""
 	if hasPatch {
 		patchAssign = "player_state = p.player_state || $12::jsonb,\n\t\t"
+	} else {
+		patchCheck = "\n\t\tAND ($12::jsonb IS NULL OR p.player_state @> $12::jsonb)"
+		udRemCols = `, ud.remembered_audio_stream_index, ud.remembered_subtitle_stream_index,
+				ud.remembered_media_source_id, ud.remembered_media_stamp`
+		udRemSelect = `,
+		ud.remembered_audio_stream_index AS ud_rem_audio,
+		ud.remembered_subtitle_stream_index AS ud_rem_sub,
+		ud.remembered_media_source_id AS ud_rem_source,
+		ud.remembered_media_stamp AS ud_rem_stamp`
+		remEligibility = `
+		AND (
+			(abs(LEAST(raw_pos, duration) - ud_playback_position_ticks) < 150000000
+				AND ` + playbackResumeBucketSQL("ud_playback_position_ticks", "duration") + ` = ` + playbackResumeBucketSQL("LEAST(raw_pos, duration)", "duration") + `)
+			OR (
+				($13::integer IS NULL OR (ud_rem_audio = $13::integer AND ud_rem_source = $3 AND $15::text <> '' AND ud_rem_stamp = $15::text))
+				AND ($14::integer IS NULL OR (ud_rem_sub = $14::integer AND ud_rem_source = $3 AND $15::text <> '' AND ud_rem_stamp = $15::text))
+			)
+		)`
+		lockUDRemCheck = `
+			AND ($13::integer IS NULL OR (ud.remembered_audio_stream_index = $13::integer AND ud.remembered_media_source_id = $3 AND $15::text <> '' AND ud.remembered_media_stamp = $15::text))
+			AND ($14::integer IS NULL OR (ud.remembered_subtitle_stream_index = $14::integer AND ud.remembered_media_source_id = $3 AND $15::text <> '' AND ud.remembered_media_stamp = $15::text))`
 	}
 	return `WITH candidate AS (
 	SELECT
@@ -284,11 +312,11 @@ func buildTokenTimeUpdateEpochHitSQL(hasPatch bool) string {
 		ud.last_played_at AS ud_last_played_at,
 		ud.rating AS ud_rating,
 		ud.likes AS ud_likes,
-		ud.hide_from_resume AS ud_hide_from_resume
+		ud.hide_from_resume AS ud_hide_from_resume` + udRemSelect + `
 	FROM play_sessions p
 	JOIN LATERAL (
 		SELECT ud.item_id, ud.playback_position_ticks, ud.play_count, ud.is_favorite,
-			ud.played, ud.last_played_at, ud.rating, ud.likes, ud.hide_from_resume
+			ud.played, ud.last_played_at, ud.rating, ud.likes, ud.hide_from_resume` + udRemCols + `
 		FROM user_item_data ud
 		WHERE ud.user_id = $7::text
 			AND ud.item_id = $2
@@ -308,7 +336,7 @@ func buildTokenTimeUpdateEpochHitSQL(hasPatch bool) string {
 		AND p.position_ticks >= 0
 		AND p.expires_at > clock_timestamp()
 		AND p.item_id = $2
-		AND p.media_source_id = $3
+		AND p.media_source_id = $3` + patchCheck + `
 ), eligible AS (
 	SELECT
 		play_id,
@@ -333,7 +361,7 @@ func buildTokenTimeUpdateEpochHitSQL(hasPatch bool) string {
 		ud_hide_from_resume
 	FROM candidate
 	WHERE duration >= 0
-		AND raw_pos >= 0
+		AND raw_pos >= 0` + remEligibility + `
 ), lock_ud AS MATERIALIZED (
 	SELECT ud.item_id
 	FROM eligible e
@@ -342,7 +370,7 @@ func buildTokenTimeUpdateEpochHitSQL(hasPatch bool) string {
 		FROM user_item_data ud
 		WHERE e.should_flush
 			AND ud.user_id = $7::text
-			AND ud.item_id = $2
+			AND ud.item_id = $2` + lockUDRemCheck + `
 		FOR UPDATE
 	) ud ON true
 ), upd_play AS MATERIALIZED (
@@ -364,7 +392,7 @@ func buildTokenTimeUpdateEpochHitSQL(hasPatch bool) string {
 		AND p.state = 'Playing'
 		AND p.counted
 		AND NOT p.is_dynamic
-		AND p.expires_at > clock_timestamp()
+		AND p.expires_at > clock_timestamp()` + patchCheck + `
 	RETURNING
 		p.id, p.user_id, p.auth_session_id, p.device_id, p.item_id, p.media_source_id, p.state,
 		p.position_ticks, p.duration_ticks, p.created_at, p.updated_at, p.expires_at, p.started_at, p.stopped_at,
@@ -436,8 +464,43 @@ func buildTokenTimeUpdateFastPathSQL(localPeer, hasPatch bool) string {
 		localPolicy = "true"
 	}
 	patchAssign := ""
+	authTrackCheck := ""
+	udRemCols := ""
+	candMediaStamp := "''::text AS current_media_stamp"
+	udRemSelect := ""
+	eligRemCheck := ""
+	lockUDRemCheck := ""
+	updTrackCheck := ""
 	if hasPatch {
 		patchAssign = "player_state = p.player_state || $7::jsonb,\n\t\t"
+		authTrackCheck = `
+		AND ($8::integer IS NULL OR p.player_state @> jsonb_build_object('AudioStreamIndex', $8::integer))
+		AND ($9::integer IS NULL OR p.player_state @> jsonb_build_object('SubtitleStreamIndex', $9::integer))`
+		udRemCols = `, ud.remembered_audio_stream_index, ud.remembered_subtitle_stream_index,
+			ud.remembered_media_source_id, ud.remembered_media_stamp`
+		candMediaStamp = `CASE WHEN $8::integer IS NULL AND $9::integer IS NULL THEN ''
+			WHEN ud.remembered_media_source_id = $4 AND ud.remembered_media_stamp <> '' THEN ` + playbackSelectionStampSQL + `
+			ELSE '' END AS current_media_stamp`
+		udRemSelect = `,
+		ud.remembered_audio_stream_index AS ud_rem_audio,
+		ud.remembered_subtitle_stream_index AS ud_rem_sub,
+		ud.remembered_media_source_id AS ud_rem_source,
+		ud.remembered_media_stamp AS ud_rem_stamp`
+		eligRemCheck = `
+		AND (
+			(abs(LEAST(raw_pos, duration) - ud_playback_position_ticks) < 150000000
+				AND ` + playbackResumeBucketSQL("ud_playback_position_ticks", "duration") + ` = ` + playbackResumeBucketSQL("LEAST(raw_pos, duration)", "duration") + `)
+			OR (
+				($8::integer IS NULL OR (ud_rem_audio = $8::integer AND ud_rem_source = $4 AND current_media_stamp <> '' AND ud_rem_stamp = current_media_stamp))
+				AND ($9::integer IS NULL OR (ud_rem_sub = $9::integer AND ud_rem_source = $4 AND current_media_stamp <> '' AND ud_rem_stamp = current_media_stamp))
+			)
+		)`
+		lockUDRemCheck = `
+		AND ($8::integer IS NULL OR (ud.remembered_audio_stream_index = $8::integer AND ud.remembered_media_source_id = $4 AND e.current_media_stamp <> '' AND ud.remembered_media_stamp = e.current_media_stamp))
+		AND ($9::integer IS NULL OR (ud.remembered_subtitle_stream_index = $9::integer AND ud.remembered_media_source_id = $4 AND e.current_media_stamp <> '' AND ud.remembered_media_stamp = e.current_media_stamp))`
+		updTrackCheck = `
+		AND ($8::integer IS NULL OR p.player_state @> jsonb_build_object('AudioStreamIndex', $8::integer))
+		AND ($9::integer IS NULL OR p.player_state @> jsonb_build_object('SubtitleStreamIndex', $9::integer))`
 	}
 	return `WITH pre_ep AS MATERIALIZED (
 	SELECT
@@ -473,7 +536,7 @@ func buildTokenTimeUpdateFastPathSQL(localPeer, hasPatch bool) string {
 		AND p.position_ticks >= 0
 		AND p.expires_at > clock_timestamp()
 		AND p.item_id = $3
-		AND p.media_source_id = $4
+		AND p.media_source_id = $4` + authTrackCheck + `
 	LIMIT 1
 ), candidate AS (
 	SELECT
@@ -495,6 +558,7 @@ func buildTokenTimeUpdateFastPathSQL(localPeer, hasPatch bool) string {
 			ELSE -1::bigint
 		END AS duration,
 		COALESCE($5::bigint, auth.play_position_ticks) AS raw_pos,
+		` + candMediaStamp + `,
 		ud.item_id AS ud_item_id,
 		ud.playback_position_ticks AS ud_playback_position_ticks,
 		ud.play_count AS ud_play_count,
@@ -503,7 +567,7 @@ func buildTokenTimeUpdateFastPathSQL(localPeer, hasPatch bool) string {
 		ud.last_played_at AS ud_last_played_at,
 		ud.rating AS ud_rating,
 		ud.likes AS ud_likes,
-		ud.hide_from_resume AS ud_hide_from_resume
+		ud.hide_from_resume AS ud_hide_from_resume` + udRemSelect + `
 	FROM auth_play auth
 	JOIN LATERAL (
 		SELECT u.id, u.is_administrator, u.is_disabled, u.policy
@@ -512,7 +576,7 @@ func buildTokenTimeUpdateFastPathSQL(localPeer, hasPatch bool) string {
 		LIMIT 1
 	) u ON true
 	JOIN LATERAL (
-		SELECT i.id, i.media
+		SELECT i.*
 		FROM items i
 		WHERE i.id = auth.item_id
 			AND NOT i.is_folder
@@ -525,7 +589,7 @@ func buildTokenTimeUpdateFastPathSQL(localPeer, hasPatch bool) string {
 	) i ON true
 	JOIN LATERAL (
 		SELECT ud.item_id, ud.playback_position_ticks, ud.play_count, ud.is_favorite,
-			ud.played, ud.last_played_at, ud.rating, ud.likes, ud.hide_from_resume
+			ud.played, ud.last_played_at, ud.rating, ud.likes, ud.hide_from_resume` + udRemCols + `
 		FROM user_item_data ud
 		WHERE ud.user_id = auth.auth_user_id
 			AND ud.item_id = i.id
@@ -546,6 +610,7 @@ func buildTokenTimeUpdateFastPathSQL(localPeer, hasPatch bool) string {
 		auth_expires_at,
 		auth_last_seen_at,
 		duration,
+		current_media_stamp,
 		LEAST(raw_pos, duration) AS next_pos,
 		NOT (
 			abs(LEAST(raw_pos, duration) - ud_playback_position_ticks) < 150000000
@@ -562,12 +627,12 @@ func buildTokenTimeUpdateFastPathSQL(localPeer, hasPatch bool) string {
 		ud_hide_from_resume
 	FROM candidate
 	WHERE duration >= 0
-		AND raw_pos >= 0
+		AND raw_pos >= 0` + eligRemCheck + `
 ), lock_ud AS MATERIALIZED (
 	SELECT ud.item_id
 	FROM eligible e
 	JOIN user_item_data ud ON ud.user_id = e.auth_user_id AND ud.item_id = e.item_id
-	WHERE e.should_flush
+	WHERE e.should_flush` + lockUDRemCheck + `
 	FOR UPDATE OF ud
 ), upd_play AS MATERIALIZED (
 	UPDATE play_sessions p
@@ -588,13 +653,13 @@ func buildTokenTimeUpdateFastPathSQL(localPeer, hasPatch bool) string {
 		AND p.state = 'Playing'
 		AND p.counted
 		AND NOT p.is_dynamic
-		AND p.expires_at > clock_timestamp()
+		AND p.expires_at > clock_timestamp()` + updTrackCheck + `
 	RETURNING
 		p.id, p.user_id, p.auth_session_id, p.device_id, p.item_id, p.media_source_id, p.state,
 		p.position_ticks, p.duration_ticks, p.created_at, p.updated_at, p.expires_at, p.started_at, p.stopped_at,
 		p.player_state, p.counted, p.expires_at > clock_timestamp() AS live, p.application_client_id, p.client_correlated,
 		p.is_dynamic, p.playback_revision,
-		e.user_policy, e.should_flush, e.touch_due, e.auth_expires_at, e.auth_last_seen_at, e.next_pos,
+		e.user_policy, e.should_flush, e.touch_due, e.auth_expires_at, e.auth_last_seen_at, e.next_pos, e.current_media_stamp,
 		e.ud_item_id, e.ud_playback_position_ticks, e.ud_play_count, e.ud_is_favorite, e.ud_played,
 		e.ud_last_played_at, e.ud_rating, e.ud_likes, e.ud_hide_from_resume
 ), upd_ud AS MATERIALIZED (
@@ -639,6 +704,7 @@ SELECT
 	` + runtimeAuthEpochExprSQL + `,
 	` + runtimeCatalogEpochExprSQL + `,
 	pre_ep.clean_snap,
+	up.current_media_stamp,
 	COALESCE(u.item_id, up.ud_item_id),
 	COALESCE(u.playback_position_ticks, up.ud_playback_position_ticks),
 	COALESCE(u.play_count, up.ud_play_count),
@@ -1714,9 +1780,12 @@ func (s *Store) ReportTokenTimeUpdateFastPath(ctx context.Context, tokenDigest [
 	if playbackReportPaused("Progress", report.EventName, report.IsPaused) {
 		return PlaySession{}, UserData{}, nil, false, nil
 	}
-	if report.PlayerState != nil && (report.PlayerState.AudioStreamIndex != nil || report.PlayerState.SubtitleStreamIndex != nil) {
-		return PlaySession{}, UserData{}, nil, false, nil
+	var audioIdx, subIdx *int
+	if report.PlayerState != nil {
+		audioIdx = report.PlayerState.AudioStreamIndex
+		subIdx = report.PlayerState.SubtitleStreamIndex
 	}
+	hasTrack := audioIdx != nil || subIdx != nil
 	playerStatePatch, err := encodePlayerStateUpdate(report.PlayerState)
 	if err != nil {
 		return PlaySession{}, UserData{}, nil, false, nil
@@ -1732,6 +1801,12 @@ func (s *Store) ReportTokenTimeUpdateFastPath(ctx context.Context, tokenDigest [
 		sourceID = "mediasource_" + report.ItemID
 	}
 	hasPatch := report.PlayerState != nil && len(playerStatePatch) > 2
+	patchStr := ""
+	var patchPtr *string
+	if hasPatch {
+		patchStr = string(playerStatePatch)
+		patchPtr = &patchStr
+	}
 	localPeer := identity.IsLocalPeer(peerIP)
 	var querySQL string
 	switch {
@@ -1754,7 +1829,16 @@ func (s *Store) ReportTokenTimeUpdateFastPath(ctx context.Context, tokenDigest [
 	notifID := notificationjournal.NewID()
 	if entry, ok := s.timeUpdateHot.get(hotKey); ok {
 		if entry.sessionExpiresAt.IsZero() || time.Now().Add(time.Second).Before(entry.sessionExpiresAt) {
-			if !hasPatch {
+			samePatch := !hasPatch
+			if hasPatch {
+				if prev := entry.lastPlayerState.Load(); prev != nil && *prev == patchStr {
+					samePatch = true
+				}
+			}
+			// Route into the two-lane group-commit batcher whenever no player_state
+			// mutation is expected (no patch, repeated identical patch, or track
+			// selection heartbeats verified authoritatively via p.player_state @> patch).
+			if samePatch || hasTrack {
 				nowNano := time.Now().UnixNano()
 				playExpNano := entry.playExpiresAtNano.Load()
 				omitExpiry := playExpNano > 0 && time.Duration(playExpNano-nowNano) > timeUpdateExpiryFloorGuard+time.Minute
@@ -1767,6 +1851,9 @@ func (s *Store) ReportTokenTimeUpdateFastPath(ctx context.Context, tokenDigest [
 					notifID:       notifID,
 					entry:         entry,
 					omitExpiry:    omitExpiry,
+					patch:         patchPtr,
+					audioIdx:      audioIdx,
+					subIdx:        subIdx,
 				}
 				var session PlaySession
 				var data UserData
@@ -1781,6 +1868,10 @@ func (s *Store) ReportTokenTimeUpdateFastPath(ctx context.Context, tokenDigest [
 						entry.playExpiresAtNano.Store(session.ExpiresAt.UnixNano())
 					}
 					entry.lastFlushedPos.Store(data.PlaybackPositionTicks)
+					if hasPatch && !samePatch {
+						pCopy := patchStr
+						entry.lastPlayerState.Store(&pCopy)
+					}
 					touchDue := false
 					prev := entry.lastTouchedNano.Load()
 					if prev == 0 || nowNano-prev >= int64(15*time.Second) {
@@ -1834,6 +1925,9 @@ func (s *Store) ReportTokenTimeUpdateFastPath(ctx context.Context, tokenDigest [
 					if !session.ExpiresAt.IsZero() {
 						entry.playExpiresAtNano.Store(session.ExpiresAt.UnixNano())
 					}
+					entry.lastFlushedPos.Store(data.PlaybackPositionTicks)
+					pCopy := patchStr
+					entry.lastPlayerState.Store(&pCopy)
 					touchDue := false
 					nowNano := time.Now().UnixNano()
 					prev := entry.lastTouchedNano.Load()
@@ -1861,10 +1955,10 @@ func (s *Store) ReportTokenTimeUpdateFastPath(ctx context.Context, tokenDigest [
 		}
 	}
 
-	args := make([]any, 0, 7)
+	args := make([]any, 0, 9)
 	args = append(args, tokenDigest[:], report.PlaySessionID, report.ItemID, sourceID, report.PositionTicks, notifID)
 	if hasPatch {
-		args = append(args, playerStatePatch)
+		args = append(args, playerStatePatch, audioIdx, subIdx)
 	}
 	var session PlaySession
 	var rawPlayerState, userPolicy []byte
@@ -1872,6 +1966,7 @@ func (s *Store) ReportTokenTimeUpdateFastPath(ctx context.Context, tokenDigest [
 	var coalesced, touchDue, cleanSnapshot, notifRecorded bool
 	var authExpiresAt, authLastSeenAt *time.Time
 	var preAuth, preCat, postAuth, postCat int64
+	var currentMediaStamp string
 	var commitMode string
 	var data UserData
 	row := poolQueryRowCached(ctx, s.pool, querySQL, args...)
@@ -1888,6 +1983,7 @@ func (s *Store) ReportTokenTimeUpdateFastPath(ctx context.Context, tokenDigest [
 		&authExpiresAt,
 		&authLastSeenAt,
 		&preAuth, &preCat, &postAuth, &postCat, &cleanSnapshot,
+		&currentMediaStamp,
 		&data.ItemID, &data.PlaybackPositionTicks, &data.PlayCount, &data.IsFavorite,
 		&data.Played, &data.LastPlayedDate, &data.Rating, &data.Likes, &data.HideFromResume,
 		&notifRecorded, &commitMode,
@@ -1933,6 +2029,11 @@ func (s *Store) ReportTokenTimeUpdateFastPath(ctx context.Context, tokenDigest [
 			deviceID:      session.DeviceID,
 			userPolicy:    slices.Clone(userPolicy),
 			durationTicks: session.DurationTicks,
+			mediaStamp:    currentMediaStamp,
+		}
+		if hasPatch {
+			pCopy := patchStr
+			entry.lastPlayerState.Store(&pCopy)
 		}
 		if authExpiresAt != nil {
 			entry.sessionExpiresAt = *authExpiresAt

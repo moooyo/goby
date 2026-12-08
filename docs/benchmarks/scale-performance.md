@@ -374,5 +374,20 @@ All `100` authenticated users simultaneously start Track A (`AudioStreamIndex=1`
 - **Collapse `encoding_jobs` `Create` (7 RTT → 1 RTT) and `Update` (4 RTT → 1 RTT) into single atomic CTEs** (`internal/transcode/repository.go`, `internal/transcode/manager.go`): preserves canonical lock order (`users FOR SHARE` → `sessions FOR SHARE` → `items FOR KEY SHARE` → `play_sessions FOR SHARE` → `INSERT`) and transition/ownership checks in one cached statement per call while aligning persistence timeout (`5 s → 15 s`) with `statement_timeout`, cutting `Update` latency to `0.28 ms` and eliminating `503 persistence` timeouts.
 - **Prevent false-positive `database_lease_unavailable` server shutdowns under 100% FFmpeg CPU saturation** (`internal/database/lease.go`): increased the advisory-lock heartbeat probe deadline (`3 s → 10 s`) while keeping the `2 s` ticker so transient `pg_locks` LWLock spikes during multi-stream bursts do not trigger false server exits, whereas genuine backend termination still delivers immediate TCP EOF.
 
+### 9C. 100-Concurrency Continuous Seek with Steady `AudioStreamIndex` & `SubtitleStreamIndex` Hints (`2026-12-08`)
+
+Back-to-back A/B on `homelab-pve` (`100` concurrent workers × `15 s`, `0` errors) sending real Emby/Jellyfin continuous-seek `POST /emby/Sessions/Playing/Progress` (`EventName=TimeUpdate`, `CanSeek=true`, `PlayMethod=Transcode`, `AudioStreamIndex=1`, `SubtitleStreamIndex=3`, equal mix of `<15 s` coalesced ticks and `>=15 s` flushed timeline jumps):
+
+| Metric (`100W × 15s`, `0` errors) | Baseline (`6f82dc2e`) | Optimized (`perf/timeupdate-batcher-and-backdrop-fix`) | Delta |
+| --- | ---: | ---: | ---: |
+| Throughput | `1,129.3 rps` (`17,050` req) | **`3,384.8 rps`** (`50,842` req) | **+199.7% (3.00×)** |
+| PostgreSQL CPU | `6.22 cores` (`93.84 s`) | **`0.73 cores`** (`10.99 s`) | **-88.3% (8.52×)** |
+| **PG CPU per request** | `5.504 ms/req` | **`0.216 ms/req`** | **-96.1% (25.5×)** |
+| **App CPU per request** | `0.991 ms/req` | **`0.286 ms/req`** | **-71.1% (3.47×)** |
+| Total CPU (Goby + PG) | `7.34 cores` | **`1.70 cores`** | **-76.8% (4.32×)** |
+| Latency p50 / p95 / p99 | `70.24` / `146.60` / `162.71 ms` | **`28.14`** / **`47.74`** / **`58.07 ms`** | **-59.9% / -67.4% / -64.3%** |
+
+- **Lossless track-hint group-commit batching** (`internal/library/play_sessions_fastpath.go`, `internal/library/play_sessions_batcher.go`): removed the blanket `AudioStreamIndex != nil || SubtitleStreamIndex != nil` fast-path bail-out and routed unchanged `PlayerState` + track-hint `TimeUpdate` heartbeats into the two-lane adaptive `timeUpdateBatcher`. Inside PostgreSQL, every batched row authoritatively verifies `p.player_state @> r.patch`, `(auth_epoch, catalog_epoch)`, and (when `should_flush`) exact `user_item_data.remembered_{audio,subtitle}_stream_index`, `remembered_media_source_id`, and `remembered_media_stamp` under `FOR UPDATE` on `user_item_data`; any track switch, player-state mutation, or catalog/subtitle change transparently misses its row and falls back to full `ReportPlayback` without data loss.
+
 
 

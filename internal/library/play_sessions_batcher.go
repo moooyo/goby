@@ -76,11 +76,17 @@ func buildTokenTimeUpdateEpochHitNoExpirySQL() string {
 		ud.last_played_at AS ud_last_played_at,
 		ud.rating AS ud_rating,
 		ud.likes AS ud_likes,
-		ud.hide_from_resume AS ud_hide_from_resume
+		ud.hide_from_resume AS ud_hide_from_resume,
+		ud.remembered_audio_stream_index AS ud_rem_audio,
+		ud.remembered_subtitle_stream_index AS ud_rem_sub,
+		ud.remembered_media_source_id AS ud_rem_source,
+		ud.remembered_media_stamp AS ud_rem_stamp
 	FROM play_sessions p
 	JOIN LATERAL (
 		SELECT ud.item_id, ud.playback_position_ticks, ud.play_count, ud.is_favorite,
-			ud.played, ud.last_played_at, ud.rating, ud.likes, ud.hide_from_resume
+			ud.played, ud.last_played_at, ud.rating, ud.likes, ud.hide_from_resume,
+			ud.remembered_audio_stream_index, ud.remembered_subtitle_stream_index,
+			ud.remembered_media_source_id, ud.remembered_media_stamp
 		FROM user_item_data ud
 		WHERE ud.user_id = $7::text
 			AND ud.item_id = $2
@@ -101,6 +107,7 @@ func buildTokenTimeUpdateEpochHitNoExpirySQL() string {
 		AND p.expires_at >= clock_timestamp() + interval '25 minutes'
 		AND p.item_id = $2
 		AND p.media_source_id = $3
+		AND ($12::jsonb IS NULL OR p.player_state @> $12::jsonb)
 ), eligible AS (
 	SELECT
 		play_id,
@@ -126,6 +133,14 @@ func buildTokenTimeUpdateEpochHitNoExpirySQL() string {
 	FROM candidate
 	WHERE duration >= 0
 		AND raw_pos >= 0
+		AND (
+			(abs(LEAST(raw_pos, duration) - ud_playback_position_ticks) < 150000000
+				AND ` + playbackResumeBucketSQL("ud_playback_position_ticks", "duration") + ` = ` + playbackResumeBucketSQL("LEAST(raw_pos, duration)", "duration") + `)
+			OR (
+				($13::integer IS NULL OR (ud_rem_audio = $13::integer AND ud_rem_source = $3 AND $15::text <> '' AND ud_rem_stamp = $15::text))
+				AND ($14::integer IS NULL OR (ud_rem_sub = $14::integer AND ud_rem_source = $3 AND $15::text <> '' AND ud_rem_stamp = $15::text))
+			)
+		)
 ), lock_ud AS MATERIALIZED (
 	SELECT ud.item_id
 	FROM eligible e
@@ -135,6 +150,8 @@ func buildTokenTimeUpdateEpochHitNoExpirySQL() string {
 		WHERE e.should_flush
 			AND ud.user_id = $7::text
 			AND ud.item_id = $2
+			AND ($13::integer IS NULL OR (ud.remembered_audio_stream_index = $13::integer AND ud.remembered_media_source_id = $3 AND $15::text <> '' AND ud.remembered_media_stamp = $15::text))
+			AND ($14::integer IS NULL OR (ud.remembered_subtitle_stream_index = $14::integer AND ud.remembered_media_source_id = $3 AND $15::text <> '' AND ud.remembered_media_stamp = $15::text))
 		FOR UPDATE
 	) ud ON true
 ), upd_play AS MATERIALIZED (
@@ -155,6 +172,7 @@ func buildTokenTimeUpdateEpochHitNoExpirySQL() string {
 		AND p.counted
 		AND NOT p.is_dynamic
 		AND p.expires_at >= clock_timestamp() + interval '25 minutes'
+		AND ($12::jsonb IS NULL OR p.player_state @> $12::jsonb)
 	RETURNING
 		p.id, p.user_id, p.auth_session_id, p.device_id, p.item_id, p.media_source_id, p.state,
 		p.position_ticks, p.duration_ticks, p.created_at, p.updated_at, p.expires_at, p.started_at, p.stopped_at,
@@ -241,18 +259,27 @@ func buildTokenTimeUpdateEpochHitBatchSQL(omitExpiry bool) string {
 		$9::text[],
 		$10::text[],
 		$11::bigint[],
-		$12::bigint[]
-	) AS r(req_idx, play_id, item_id, source_id, pos_ticks, notif_id, auth_epoch, user_id, auth_session_id, device_id, duration, catalog_epoch)
+		$12::bigint[],
+		$13::jsonb[],
+		$14::integer[],
+		$15::integer[],
+		$16::text[]
+	) AS r(req_idx, play_id, item_id, source_id, pos_ticks, notif_id, auth_epoch, user_id, auth_session_id, device_id, duration, catalog_epoch, patch, audio_idx, sub_idx, media_stamp)
 ), candidate AS (
 	SELECT
 		r.req_idx,
 		p.id AS play_id,
 		p.item_id AS item_id,
+		r.source_id AS source_id,
 		r.user_id AS auth_user_id,
 		r.auth_session_id AS auth_session_id,
 		r.device_id AS auth_device_id,
 		r.duration AS duration,
 		r.notif_id AS notif_id,
+		r.patch AS patch,
+		r.audio_idx AS audio_idx,
+		r.sub_idx AS sub_idx,
+		r.media_stamp AS media_stamp,
 		COALESCE(r.pos_ticks, p.position_ticks) AS raw_pos,
 		ud.item_id AS ud_item_id,
 		ud.playback_position_ticks AS ud_playback_position_ticks,
@@ -262,13 +289,19 @@ func buildTokenTimeUpdateEpochHitBatchSQL(omitExpiry bool) string {
 		ud.last_played_at AS ud_last_played_at,
 		ud.rating AS ud_rating,
 		ud.likes AS ud_likes,
-		ud.hide_from_resume AS ud_hide_from_resume
+		ud.hide_from_resume AS ud_hide_from_resume,
+		ud.remembered_audio_stream_index AS ud_rem_audio,
+		ud.remembered_subtitle_stream_index AS ud_rem_sub,
+		ud.remembered_media_source_id AS ud_rem_source,
+		ud.remembered_media_stamp AS ud_rem_stamp
 	FROM reqs r
 	CROSS JOIN ep
 	JOIN play_sessions p ON p.id = r.play_id
 	JOIN LATERAL (
 		SELECT ud.item_id, ud.playback_position_ticks, ud.play_count, ud.is_favorite,
-			ud.played, ud.last_played_at, ud.rating, ud.likes, ud.hide_from_resume
+			ud.played, ud.last_played_at, ud.rating, ud.likes, ud.hide_from_resume,
+			ud.remembered_audio_stream_index, ud.remembered_subtitle_stream_index,
+			ud.remembered_media_source_id, ud.remembered_media_stamp
 		FROM user_item_data ud
 		WHERE ud.user_id = r.user_id
 			AND ud.item_id = r.item_id
@@ -288,16 +321,22 @@ func buildTokenTimeUpdateEpochHitBatchSQL(omitExpiry bool) string {
 		AND ` + expiryFilter + `
 		AND p.item_id = r.item_id
 		AND p.media_source_id = r.source_id
+		AND (r.patch IS NULL OR p.player_state @> r.patch)
 ), eligible AS MATERIALIZED (
 	SELECT
 		req_idx,
 		play_id,
 		item_id,
+		source_id,
 		auth_user_id,
 		auth_session_id,
 		auth_device_id,
 		duration,
 		notif_id,
+		patch,
+		audio_idx,
+		sub_idx,
+		media_stamp,
 		LEAST(raw_pos, duration) AS next_pos,
 		NOT (
 			abs(LEAST(raw_pos, duration) - ud_playback_position_ticks) < 150000000
@@ -315,10 +354,18 @@ func buildTokenTimeUpdateEpochHitBatchSQL(omitExpiry bool) string {
 	FROM candidate
 	WHERE duration >= 0
 		AND raw_pos >= 0
+		AND (
+			(abs(LEAST(raw_pos, duration) - ud_playback_position_ticks) < 150000000
+				AND ` + playbackResumeBucketSQL("ud_playback_position_ticks", "duration") + ` = ` + playbackResumeBucketSQL("LEAST(raw_pos, duration)", "duration") + `)
+			OR (
+				(audio_idx IS NULL OR (ud_rem_audio = audio_idx AND ud_rem_source = source_id AND media_stamp <> '' AND ud_rem_stamp = media_stamp))
+				AND (sub_idx IS NULL OR (ud_rem_sub = sub_idx AND ud_rem_source = source_id AND media_stamp <> '' AND ud_rem_stamp = media_stamp))
+			)
+		)
 ), lock_ud AS MATERIALIZED (
 	SELECT ud.user_id, ud.item_id
 	FROM (
-		SELECT auth_user_id, item_id
+		SELECT auth_user_id, item_id, source_id, audio_idx, sub_idx, media_stamp
 		FROM eligible
 		WHERE should_flush
 		ORDER BY auth_user_id, item_id
@@ -328,6 +375,8 @@ func buildTokenTimeUpdateEpochHitBatchSQL(omitExpiry bool) string {
 		FROM user_item_data ud
 		WHERE ud.user_id = e.auth_user_id
 			AND ud.item_id = e.item_id
+			AND (e.audio_idx IS NULL OR (ud.remembered_audio_stream_index = e.audio_idx AND ud.remembered_media_source_id = e.source_id AND e.media_stamp <> '' AND ud.remembered_media_stamp = e.media_stamp))
+			AND (e.sub_idx IS NULL OR (ud.remembered_subtitle_stream_index = e.sub_idx AND ud.remembered_media_source_id = e.source_id AND e.media_stamp <> '' AND ud.remembered_media_stamp = e.media_stamp))
 		FOR UPDATE
 	) ud ON true
 ), upd_play AS MATERIALIZED (
@@ -352,6 +401,7 @@ func buildTokenTimeUpdateEpochHitBatchSQL(omitExpiry bool) string {
 		AND p.counted
 		AND NOT p.is_dynamic
 		AND ` + expiryFilter + `
+		AND (e.patch IS NULL OR p.player_state @> e.patch)
 	RETURNING
 		e.req_idx,
 		e.notif_id,
@@ -428,6 +478,9 @@ type timeUpdateBatchItem struct {
 	notifID       string
 	entry         *timeUpdateHotEntry
 	omitExpiry    bool
+	patch         *string
+	audioIdx      *int
+	subIdx        *int
 	resultCh      chan timeUpdateBatchResult
 }
 
@@ -642,6 +695,10 @@ func (b *timeUpdateBatcher) execBatch(pool *pgxpool.Pool, batch []*timeUpdateBat
 	deviceIDs := make([]string, n)
 	durations := make([]int64, n)
 	catEpochs := make([]int64, n)
+	patches := make([]*string, n)
+	audioIdxs := make([]*int, n)
+	subIdxs := make([]*int, n)
+	mediaStamps := make([]string, n)
 	for i, req := range batch {
 		reqIdx[i] = int32(i)
 		playIDs[i] = req.playSessionID
@@ -655,6 +712,10 @@ func (b *timeUpdateBatcher) execBatch(pool *pgxpool.Pool, batch []*timeUpdateBat
 		deviceIDs[i] = req.entry.deviceID
 		durations[i] = req.entry.durationTicks
 		catEpochs[i] = req.entry.catalogEpoch
+		patches[i] = req.patch
+		audioIdxs[i] = req.audioIdx
+		subIdxs[i] = req.subIdx
+		mediaStamps[i] = req.entry.mediaStamp
 	}
 
 	querySQL := tokenTimeUpdateEpochHitBatchSQL
@@ -670,11 +731,13 @@ func (b *timeUpdateBatcher) execBatch(pool *pgxpool.Pool, batch []*timeUpdateBat
 	if usePoolCachedStatement(pool) {
 		rows, err = pool.Query(execCtx, querySQL, pgx.QueryExecModeCacheStatement,
 			reqIdx, playIDs, itemIDs, sourceIDs, posTicks, notifIDs,
-			authEpochs, userIDs, authSessIDs, deviceIDs, durations, catEpochs)
+			authEpochs, userIDs, authSessIDs, deviceIDs, durations, catEpochs,
+			patches, audioIdxs, subIdxs, mediaStamps)
 	} else {
 		rows, err = pool.Query(execCtx, querySQL,
 			reqIdx, playIDs, itemIDs, sourceIDs, posTicks, notifIDs,
-			authEpochs, userIDs, authSessIDs, deviceIDs, durations, catEpochs)
+			authEpochs, userIDs, authSessIDs, deviceIDs, durations, catEpochs,
+			patches, audioIdxs, subIdxs, mediaStamps)
 	}
 	if err != nil {
 		// On any batch-level PG error (e.g. notification capacity on one item),
@@ -757,6 +820,7 @@ func execSingleTimeUpdateEpochHit(ctx context.Context, pool *pgxpool.Pool, req *
 		req.playSessionID, req.itemID, req.sourceID, req.positionTicks, req.notifID,
 		req.entry.authEpoch, req.entry.userID, req.entry.authSessionID, req.entry.deviceID,
 		req.entry.durationTicks, req.entry.catalogEpoch,
+		req.patch, req.audioIdx, req.subIdx, req.entry.mediaStamp,
 	).Scan(
 		&session.ID, &userID, &session.AuthSessionID, &session.DeviceID,
 		&session.ItemID, &session.MediaSourceID, &session.State,
