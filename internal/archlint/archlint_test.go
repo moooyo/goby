@@ -199,6 +199,17 @@ func TestPackageIsolationBoundaries(t *testing.T) {
 			modulePath + "/internal/library",
 			modulePath + "/internal/server",
 		},
+		// Pure HTTP transport and security primitives: stdlib net/http only, no OS, DB, or domain coupling.
+		"internal/httpcore": {
+			"os",
+			"database/sql",
+			"github.com/jackc/pgx",
+			modulePath + "/internal/database",
+			modulePath + "/internal/library",
+			modulePath + "/internal/identity",
+			modulePath + "/internal/transcode",
+			modulePath + "/internal/server",
+		},
 		// Test-only generated AV diagnostics: no HTTP, DB, or server coupling.
 		"internal/transcode/avdiag": {
 			"net/http",

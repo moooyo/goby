@@ -38,6 +38,7 @@ jobs:
             ./internal/events \
             ./internal/fmp4 \
             ./internal/hlsruntime \
+            ./internal/httpcore \
             ./internal/introskipper \
             ./internal/library/spool \
             ./internal/library/storagepaths \

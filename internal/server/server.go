@@ -2,8 +2,6 @@ package server
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -19,6 +17,7 @@ import (
 	"github.com/moooyo/goby/internal/diagnostics"
 	"github.com/moooyo/goby/internal/dynamicsource"
 	"github.com/moooyo/goby/internal/events"
+	"github.com/moooyo/goby/internal/httpcore"
 	"github.com/moooyo/goby/internal/identity"
 	"github.com/moooyo/goby/internal/library"
 	"github.com/moooyo/goby/internal/media"
@@ -599,28 +598,8 @@ type contextKey int
 const requestIDKey contextKey = 1
 const principalKey contextKey = 2
 
-type requestIDBuffer struct {
-	buf [4096]byte
-	off int
-}
-
-var requestIDPool = sync.Pool{
-	New: func() any {
-		return &requestIDBuffer{off: 4096}
-	},
-}
-
 func nextRequestID() string {
-	b := requestIDPool.Get().(*requestIDBuffer)
-	if b.off+16 > len(b.buf) {
-		_, _ = rand.Read(b.buf[:])
-		b.off = 0
-	}
-	var dst [32]byte
-	hex.Encode(dst[:], b.buf[b.off:b.off+16])
-	b.off += 16
-	requestIDPool.Put(b)
-	return string(dst[:])
+	return httpcore.NextRequestID()
 }
 
 func (s *Server) middleware(next http.Handler) http.Handler {
