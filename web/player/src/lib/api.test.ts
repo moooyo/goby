@@ -6,8 +6,13 @@ import {
   GobyApi,
   MEDIA_TICKET_QUERY_PARAM,
   browserDeviceProfile,
+  parseNativeCatalogItem,
+  parseNativeCatalogSearchResponse,
+  parseNativeHomeResponse,
   parseNativePlaybackCapabilities,
+  parseNativePlaybackSessionResponse,
   parseSignedMediaTicket,
+  type NativePlaybackSessionResponse,
   type SignedMediaTicket,
 } from './api.ts';
 import {
@@ -647,4 +652,606 @@ test('negotiatePlayback falls back cleanly to api_key URLs when capabilities ret
     assert.equal(session.mediaTicket, undefined);
     assert.equal(session.mediaTicketPathPrefix, undefined);
   });
+});
+
+function makeValidNativeSessionPayload(
+  overrides: Partial<NativePlaybackSessionResponse> = {},
+): NativePlaybackSessionResponse {
+  return {
+    PlaySessionId: 'native-sess-1',
+    ItemId: 'movie-99',
+    MediaSourceId: 'src-99',
+    Container: 'mkv',
+    RunTimeTicks: 72_000_000_000,
+    ResumePositionTicks: 600_000_000,
+    PlaybackMode: 'native_fmp4_hls',
+    StreamUrl: '/emby/Videos/movie-99/master.m3u8?GobyHlsId=hls99&GobyMultiAudio=true&goby_ticket=signed.tok',
+    Ticket: {
+      Ticket: 'signed.tok',
+      PathPrefix: '/emby/Videos/movie-99/',
+      ExpiresUnix: 1_800_000_900,
+      TtlSeconds: 900,
+    },
+    AudioTracks: [
+      {
+        Index: 1,
+        Language: 'eng',
+        DisplayTitle: 'English (AAC 5.1)',
+        Codec: 'aac',
+        Channels: 6,
+        IsDefault: true,
+        IsSelected: true,
+      },
+      {
+        Index: 2,
+        Language: 'jpn',
+        DisplayTitle: 'Japanese (FLAC)',
+        Codec: 'flac',
+        Channels: 2,
+        IsDefault: false,
+        IsSelected: false,
+      },
+    ],
+    SubtitleTracks: [
+      {
+        Index: 3,
+        Language: 'chi',
+        DisplayTitle: 'Chinese (ASS)',
+        Codec: 'ass',
+        IsDefault: true,
+        IsForced: false,
+        IsExternal: false,
+        DeliveryMethod: 'External',
+        ExternalUrl: '/emby/Videos/movie-99/src-99/Subtitles/3/0/Stream.ass?goby_ticket=signed.tok',
+      },
+      {
+        Index: 4,
+        Language: 'eng',
+        DisplayTitle: 'English (PGS)',
+        Codec: 'hdmv_pgs_subtitle',
+        IsDefault: false,
+        IsForced: false,
+        IsExternal: false,
+        DeliveryMethod: 'External',
+        ExternalUrl: '/emby/Videos/movie-99/src-99/Subtitles/4/0/Stream.sup?goby_ticket=signed.tok',
+      },
+    ],
+    Markers: [
+      { Type: 'intro', StartTicks: 900_000_000, EndTicks: 1_800_000_000 },
+      { Type: 'credits', StartTicks: 69_000_000_000, EndTicks: 72_000_000_000 },
+    ],
+    ...overrides,
+  };
+}
+
+test('parseNativePlaybackCapabilities parses Phase 3 flags cleanly and ignores non-boolean values', () => {
+  const parsed = parseNativePlaybackCapabilities({
+    NativePlaybackV1: true,
+    DemuxedMultiAudioHLS: true,
+    NativeFMP4Remux: true,
+    SignedMediaTickets: true,
+    ClientPGSExternal: true,
+    ClientASSExternal: true,
+    SingleRTTPlaybackSession: true,
+    NativeHomeV1: true,
+    NativeCatalogSearchV1: false,
+    ExtraFlag: true,
+  });
+  assert.deepEqual(parsed, {
+    NativePlaybackV1: true,
+    DemuxedMultiAudioHLS: true,
+    NativeFMP4Remux: true,
+    SignedMediaTickets: true,
+    ClientPGSExternal: true,
+    ClientASSExternal: true,
+    SingleRTTPlaybackSession: true,
+    NativeHomeV1: true,
+    NativeCatalogSearchV1: false,
+  });
+
+  const filtered = parseNativePlaybackCapabilities({
+    SingleRTTPlaybackSession: 'true',
+    NativeHomeV1: 1,
+    NativeCatalogSearchV1: true,
+  });
+  assert.deepEqual(filtered, {
+    NativeCatalogSearchV1: true,
+  });
+});
+
+test('createNativePlaybackSession posts to /api/v1/playback/session, validates same-origin URLs, and rejects unsafe payloads', async () => {
+  const origin = 'https://goby.example';
+  let capturedMethod = '';
+  let capturedUrl = '';
+  let capturedBody: Record<string, unknown> | undefined;
+  let nextPayload: unknown = makeValidNativeSessionPayload();
+
+  const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    capturedUrl = input instanceof URL ? input.href : typeof input === 'string' ? input : input.url;
+    capturedMethod = init?.method ?? 'GET';
+    capturedBody = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+    return new Response(JSON.stringify(nextPayload), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  await withMockBrowserEnv(origin, mockFetch, async (client) => {
+    client.setSession(makeAuthSession(origin, 'secret-token', 'user-1'));
+
+    const session = await client.createNativePlaybackSession({
+      ItemId: 'movie-99',
+      SupportsNativeFMP4: true,
+      SupportsClientASS: true,
+      SupportsClientPGS: true,
+      TicketTtlSeconds: 900,
+    });
+
+    assert.equal(capturedMethod, 'POST');
+    assert.equal(capturedUrl, 'https://goby.example/api/v1/playback/session');
+    assert.deepEqual(capturedBody, {
+      ItemId: 'movie-99',
+      SupportsNativeFMP4: true,
+      SupportsClientASS: true,
+      SupportsClientPGS: true,
+      TicketTtlSeconds: 900,
+    });
+    assert.equal(session.PlaySessionId, 'native-sess-1');
+    assert.equal(session.PlaybackMode, 'native_fmp4_hls');
+    assert.equal(
+      session.StreamUrl,
+      'https://goby.example/emby/Videos/movie-99/master.m3u8?GobyHlsId=hls99&GobyMultiAudio=true&goby_ticket=signed.tok',
+    );
+    assert.equal(
+      session.SubtitleTracks[0].ExternalUrl,
+      'https://goby.example/emby/Videos/movie-99/src-99/Subtitles/3/0/Stream.ass?goby_ticket=signed.tok',
+    );
+    assert.equal(
+      session.SubtitleTracks[1].ExternalUrl,
+      'https://goby.example/emby/Videos/movie-99/src-99/Subtitles/4/0/Stream.sup?goby_ticket=signed.tok',
+    );
+    assert.equal(session.Markers?.length, 2);
+
+    // Reject empty ItemId before making a network call
+    await assert.rejects(
+      () => client.createNativePlaybackSession({ ItemId: '   ' }),
+      (err: unknown) => err instanceof ApiError && err.code === 'invalid_item_id',
+    );
+
+    // Reject cross-origin, protocol-relative, scheme-downgraded, credentialed, and leaked api_key StreamUrls
+    for (const badStreamUrl of [
+      'https://evil.example/emby/Videos/movie-99/master.m3u8?goby_ticket=signed.tok',
+      '//evil.example/emby/Videos/movie-99/master.m3u8?goby_ticket=signed.tok',
+      'http://goby.example/emby/Videos/movie-99/master.m3u8?goby_ticket=signed.tok',
+      'https://user:pass@goby.example/emby/Videos/movie-99/master.m3u8?goby_ticket=signed.tok',
+      'javascript:alert(1)',
+      '/emby/Videos/movie-99/master.m3u8?api_key=leaked-secret',
+      '/emby/Videos/movie-99/master.m3u8?goby_ticket=signed.tok&X-Emby-Token=leaked',
+    ]) {
+      nextPayload = makeValidNativeSessionPayload({ StreamUrl: badStreamUrl });
+      await assert.rejects(
+        () => client.createNativePlaybackSession({ ItemId: 'movie-99' }),
+        (err: unknown) => err instanceof ApiError && err.code === 'untrusted_media_url',
+        `expected untrusted_media_url for StreamUrl: ${badStreamUrl}`,
+      );
+    }
+
+    // Reject cross-origin or api_key-leaking subtitle ExternalUrl
+    for (const badSubUrl of [
+      'https://evil.example/emby/Videos/movie-99/src-99/Subtitles/3/0/Stream.ass?goby_ticket=signed.tok',
+      '//evil.example/emby/Videos/movie-99/src-99/Subtitles/3/0/Stream.ass',
+      'https://user:pass@goby.example/emby/Videos/movie-99/src-99/Subtitles/3/0/Stream.ass',
+      '/emby/Videos/movie-99/src-99/Subtitles/3/0/Stream.ass?Api_Key=leaked-secret',
+    ]) {
+      nextPayload = makeValidNativeSessionPayload({
+        SubtitleTracks: [
+          {
+            Index: 3,
+            Language: 'chi',
+            DisplayTitle: 'Chinese (ASS)',
+            Codec: 'ass',
+            IsDefault: true,
+            IsForced: false,
+            IsExternal: false,
+            DeliveryMethod: 'External',
+            ExternalUrl: badSubUrl,
+          },
+        ],
+      });
+      await assert.rejects(
+        () => client.createNativePlaybackSession({ ItemId: 'movie-99' }),
+        (err: unknown) => err instanceof ApiError && err.code === 'untrusted_media_url',
+        `expected untrusted_media_url for subtitle ExternalUrl: ${badSubUrl}`,
+      );
+    }
+  });
+
+  // Direct parser rejects malformed playback modes and markers
+  assert.throws(
+    () =>
+      parseNativePlaybackSessionResponse(
+        { ...makeValidNativeSessionPayload(), PlaybackMode: 'unsupported_mode' },
+        origin,
+      ),
+    (err: unknown) => err instanceof ApiError && err.code === 'invalid_response',
+  );
+  assert.throws(
+    () =>
+      parseNativePlaybackSessionResponse(
+        {
+          ...makeValidNativeSessionPayload(),
+          Markers: [{ Type: 'intro', StartTicks: 500, EndTicks: 400 }],
+        },
+        origin,
+      ),
+    (err: unknown) => err instanceof ApiError && err.code === 'invalid_response',
+  );
+});
+
+test('tryCreateNativePlaybackSession skips POST when capability is absent, falls back on 404/405/501, and succeeds when enabled', async () => {
+  const origin = 'https://goby.example';
+
+  // Case 1: SingleRTTPlaybackSession absent -> zero POST /api/v1/playback/session calls
+  let sessionPostCalls = 0;
+  const noCapFetch = (async (input: RequestInfo | URL) => {
+    const parsed = new URL(input instanceof URL ? input.href : typeof input === 'string' ? input : input.url);
+    if (parsed.pathname === '/api/v1/playback/capabilities') {
+      return new Response(JSON.stringify({ NativePlaybackV1: true, SignedMediaTickets: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (parsed.pathname === '/api/v1/playback/session') {
+      sessionPostCalls += 1;
+    }
+    return new Response('Not Found', { status: 404 });
+  }) as typeof fetch;
+
+  await withMockBrowserEnv(origin, noCapFetch, async (client) => {
+    client.setSession(makeAuthSession(origin, 'tok-1', 'user-1'));
+    const res = await client.tryCreateNativePlaybackSession({ ItemId: 'movie-99' });
+    assert.equal(res, null);
+    assert.equal(sessionPostCalls, 0);
+  });
+
+  // Case 2: SingleRTTPlaybackSession true, but endpoint returns 404 / 405 / 501 -> returns null cleanly
+  for (const fallbackStatus of [404, 405, 501]) {
+    const fallbackFetch = (async (input: RequestInfo | URL) => {
+      const parsed = new URL(input instanceof URL ? input.href : typeof input === 'string' ? input : input.url);
+      if (parsed.pathname === '/api/v1/playback/capabilities') {
+        return new Response(JSON.stringify({ SingleRTTPlaybackSession: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (parsed.pathname === '/api/v1/playback/session') {
+        return new Response('Unsupported', { status: fallbackStatus });
+      }
+      return new Response('Not Found', { status: 404 });
+    }) as typeof fetch;
+
+    await withMockBrowserEnv(origin, fallbackFetch, async (client) => {
+      client.setSession(makeAuthSession(origin, 'tok-2', 'user-2'));
+      const res = await client.tryCreateNativePlaybackSession({ ItemId: 'movie-99' });
+      assert.equal(res, null, `expected null fallback for HTTP ${fallbackStatus}`);
+    });
+  }
+
+  // Case 3: SingleRTTPlaybackSession true -> returns parsed session
+  const enabledFetch = (async (input: RequestInfo | URL) => {
+    const parsed = new URL(input instanceof URL ? input.href : typeof input === 'string' ? input : input.url);
+    if (parsed.pathname === '/api/v1/playback/capabilities') {
+      return new Response(JSON.stringify({ SingleRTTPlaybackSession: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (parsed.pathname === '/api/v1/playback/session') {
+      return new Response(JSON.stringify(makeValidNativeSessionPayload()), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response('Not Found', { status: 404 });
+  }) as typeof fetch;
+
+  await withMockBrowserEnv(origin, enabledFetch, async (client) => {
+    client.setSession(makeAuthSession(origin, 'tok-3', 'user-3'));
+    const res = await client.tryCreateNativePlaybackSession({ ItemId: 'movie-99' });
+    assert.ok(res);
+    assert.equal(res.PlaySessionId, 'native-sess-1');
+    assert.equal(res.Ticket.Ticket, 'signed.tok');
+  });
+
+  // Case 4: Real authorization/policy errors (403) must propagate rather than silently falling back
+  const forbiddenFetch = (async (input: RequestInfo | URL) => {
+    const parsed = new URL(input instanceof URL ? input.href : typeof input === 'string' ? input : input.url);
+    if (parsed.pathname === '/api/v1/playback/capabilities') {
+      return new Response(JSON.stringify({ SingleRTTPlaybackSession: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (parsed.pathname === '/api/v1/playback/session') {
+      return new Response(JSON.stringify({ Error: { Code: 'forbidden', Message: 'Denied' } }), {
+        status: 403,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response('Not Found', { status: 404 });
+  }) as typeof fetch;
+
+  await withMockBrowserEnv(origin, forbiddenFetch, async (client) => {
+    client.setSession(makeAuthSession(origin, 'tok-4', 'user-4'));
+    await assert.rejects(
+      () => client.tryCreateNativePlaybackSession({ ItemId: 'movie-99' }),
+      (err: unknown) => err instanceof ApiError && err.status === 403,
+    );
+  });
+});
+
+test('negotiatePlayback uses single-RTT /api/v1/playback/session when advertised and falls back to PlaybackInfo on 501', async () => {
+  const origin = 'https://goby.example';
+  const seenPaths: string[] = [];
+
+  const singleRttFetch = (async (input: RequestInfo | URL) => {
+    const parsed = new URL(input instanceof URL ? input.href : typeof input === 'string' ? input : input.url);
+    seenPaths.push(parsed.pathname);
+    if (parsed.pathname === '/api/v1/playback/capabilities') {
+      return new Response(
+        JSON.stringify({
+          NativePlaybackV1: true,
+          NativeFMP4Remux: true,
+          SignedMediaTickets: true,
+          SingleRTTPlaybackSession: true,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    if (parsed.pathname === '/api/v1/playback/session') {
+      return new Response(JSON.stringify(makeValidNativeSessionPayload()), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response('Unexpected route', { status: 500 });
+  }) as typeof fetch;
+
+  await withMockBrowserEnv(origin, singleRttFetch, async (client) => {
+    client.setSession(makeAuthSession(origin, 'secret-token', 'user-1'));
+    const session = await client.negotiatePlayback(
+      'movie-99',
+      {},
+      { externalText: 'mse', mse: true },
+    );
+
+    // Zero /Items/{id}, zero /PlaybackInfo, zero /api/v1/playback/tickets calls!
+    assert.deepEqual(seenPaths, [
+      '/api/v1/playback/capabilities',
+      '/api/v1/playback/session',
+    ]);
+    assert.equal(session.info.PlaySessionId, 'native-sess-1');
+    assert.equal(session.method, 'DirectStream');
+    assert.equal(new URL(session.url).searchParams.get('api_key'), null);
+    assert.equal(new URL(session.url).searchParams.get(MEDIA_TICKET_QUERY_PARAM), 'signed.tok');
+    assert.equal(session.mediaTicket?.Ticket, 'signed.tok');
+    assert.equal(session.mediaTicketPathPrefix, '/emby/Videos/movie-99/');
+    assert.ok(session.externalAssSubtitles?.[3]);
+    assert.ok(session.externalPgsSubtitles?.[4]);
+    assert.equal(session.startTimeTicks, 600_000_000);
+    assert.equal(session.source.Chapters?.length, 2);
+    assert.equal(session.source.GobyCreditsIntervals?.length, 1);
+  });
+
+  // Fallback on 501 -> seamlessly falls back to PlaybackInfo
+  const fallbackPaths: string[] = [];
+  const fallbackFetch = (async (input: RequestInfo | URL) => {
+    const parsed = new URL(input instanceof URL ? input.href : typeof input === 'string' ? input : input.url);
+    fallbackPaths.push(parsed.pathname);
+    if (parsed.pathname === '/api/v1/playback/capabilities') {
+      return new Response(
+        JSON.stringify({
+          NativePlaybackV1: true,
+          SingleRTTPlaybackSession: true,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    if (parsed.pathname === '/api/v1/playback/session') {
+      return new Response('Not Implemented', { status: 501 });
+    }
+    if (parsed.pathname === '/emby/Items/movie-99/PlaybackInfo') {
+      return new Response(
+        JSON.stringify(makeMultiAudioPlaybackInfo('movie-99', 'secret-token', 'directPlay')),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    return new Response('Not Found', { status: 404 });
+  }) as typeof fetch;
+
+  await withMockBrowserEnv(origin, fallbackFetch, async (client) => {
+    client.setSession(makeAuthSession(origin, 'secret-token', 'user-1'));
+    const session = await client.negotiatePlayback(
+      'movie-99',
+      { audioStreamIndex: 1, subtitleStreamIndex: 3 },
+      { externalText: 'mse', mse: true },
+    );
+
+    assert.deepEqual(fallbackPaths, [
+      '/api/v1/playback/capabilities',
+      '/api/v1/playback/session',
+      '/emby/Items/movie-99/PlaybackInfo',
+    ]);
+    assert.equal(session.method, 'DirectPlay');
+    assert.equal(session.info.PlaySessionId, 'play-sess-1');
+  });
+});
+
+test('getNativeHome constructs /api/v1/home URLs and strictly parses home payloads', async () => {
+  const origin = 'https://goby.example';
+  const seenUrls: string[] = [];
+
+  const mockFetch = (async (input: RequestInfo | URL) => {
+    const urlStr = input instanceof URL ? input.href : typeof input === 'string' ? input : input.url;
+    seenUrls.push(urlStr);
+    return new Response(
+      JSON.stringify({
+        Resume: [
+          {
+            Id: 'ep-1',
+            Name: 'Pilot',
+            Type: 'Episode',
+            SeriesId: 'ser-1',
+            SeriesName: 'Starlight',
+            ParentIndexNumber: 1,
+            IndexNumber: 1,
+            PlaybackPositionTicks: 300_000_000,
+            RunTimeTicks: 27_000_000_000,
+          },
+        ],
+        NextUp: null,
+        Latest: [
+          {
+            Id: 'mov-1',
+            Name: 'Arrival',
+            Type: 'Movie',
+            ProductionYear: 2016,
+            CommunityRating: 8.4,
+            Genres: ['Sci-Fi', 'Drama'],
+            PrimaryImageTag: 'img-1',
+          },
+        ],
+        Counts: {
+          MovieCount: 120,
+          SeriesCount: 24,
+          EpisodeCount: 640,
+          AudioCount: 0,
+        },
+        Revision: 'rev-42',
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  }) as typeof fetch;
+
+  await withMockBrowserEnv(origin, mockFetch, async (client) => {
+    client.setSession(makeAuthSession(origin, 'tok-home', 'user-1'));
+
+    const home = await client.getNativeHome({
+      resumeLimit: 12,
+      nextUpLimit: 8,
+      latestLimit: 18,
+      parentId: 'lib-movies',
+    });
+
+    const parsedUrl = new URL(seenUrls[0]);
+    assert.equal(parsedUrl.pathname, '/api/v1/home');
+    assert.equal(parsedUrl.searchParams.get('resumeLimit'), '12');
+    assert.equal(parsedUrl.searchParams.get('nextUpLimit'), '8');
+    assert.equal(parsedUrl.searchParams.get('latestLimit'), '18');
+    assert.equal(parsedUrl.searchParams.get('parentId'), 'lib-movies');
+
+    assert.equal(home.Resume.length, 1);
+    assert.equal(home.Resume[0].SeriesName, 'Starlight');
+    assert.deepEqual(home.NextUp, []);
+    assert.equal(home.Latest.length, 1);
+    assert.deepEqual(home.Latest[0].Genres, ['Sci-Fi', 'Drama']);
+    assert.deepEqual(home.Counts, {
+      MovieCount: 120,
+      SeriesCount: 24,
+      EpisodeCount: 640,
+      AudioCount: 0,
+    });
+    assert.equal(home.Revision, 'rev-42');
+
+    // Default call with no options omits all query parameters
+    await client.getNativeHome();
+    assert.equal(seenUrls[1], 'https://goby.example/api/v1/home');
+  });
+
+  // Malformed home payloads and catalog items rejected
+  assert.throws(
+    () => parseNativeHomeResponse({}),
+    (err: unknown) => err instanceof ApiError && err.code === 'invalid_response',
+  );
+  assert.throws(
+    () => parseNativeHomeResponse({ Resume: 'not-an-array' }),
+    (err: unknown) => err instanceof ApiError && err.code === 'invalid_response',
+  );
+  assert.throws(
+    () => parseNativeCatalogItem({ Id: '', Name: 'Bad', Type: 'Movie' }),
+    (err: unknown) => err instanceof ApiError && err.code === 'invalid_response',
+  );
+});
+
+test('searchNativeCatalog constructs /api/v1/catalog/search URLs and strictly parses search results', async () => {
+  const origin = 'https://goby.example';
+  const seenUrls: string[] = [];
+
+  const mockFetch = (async (input: RequestInfo | URL) => {
+    const urlStr = input instanceof URL ? input.href : typeof input === 'string' ? input : input.url;
+    seenUrls.push(urlStr);
+    return new Response(
+      JSON.stringify({
+        Query: 'dune',
+        TotalCount: 2,
+        Limit: 20,
+        Offset: 10,
+        Items: [
+          {
+            Id: 'mov-dune-1',
+            Name: 'Dune',
+            Type: 'Movie',
+            ProductionYear: 2021,
+            IsFavorite: true,
+          },
+          {
+            Id: 'mov-dune-2',
+            Name: 'Dune: Part Two',
+            Type: 'Movie',
+            ProductionYear: 2024,
+            Played: false,
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  }) as typeof fetch;
+
+  await withMockBrowserEnv(origin, mockFetch, async (client) => {
+    client.setSession(makeAuthSession(origin, 'tok-search', 'user-1'));
+
+    const result = await client.searchNativeCatalog('dune', {
+      types: ['Movie', ' Series ', ''],
+      parentId: 'lib-1',
+      limit: 20,
+      offset: 10,
+    });
+
+    const parsedUrl = new URL(seenUrls[0]);
+    assert.equal(parsedUrl.pathname, '/api/v1/catalog/search');
+    assert.equal(parsedUrl.searchParams.get('q'), 'dune');
+    assert.equal(parsedUrl.searchParams.get('types'), 'Movie,Series');
+    assert.equal(parsedUrl.searchParams.get('parentId'), 'lib-1');
+    assert.equal(parsedUrl.searchParams.get('limit'), '20');
+    assert.equal(parsedUrl.searchParams.get('offset'), '10');
+
+    assert.equal(result.Query, 'dune');
+    assert.equal(result.TotalCount, 2);
+    assert.equal(result.Limit, 20);
+    assert.equal(result.Offset, 10);
+    assert.equal(result.Items.length, 2);
+    assert.equal(result.Items[0].Id, 'mov-dune-1');
+    assert.equal(result.Items[0].IsFavorite, true);
+    assert.equal(result.Items[1].Played, false);
+  });
+
+  // Malformed search payload rejected
+  assert.throws(
+    () => parseNativeCatalogSearchResponse({ Items: [] }),
+    (err: unknown) => err instanceof ApiError && err.code === 'invalid_response',
+  );
+  assert.throws(
+    () => parseNativeCatalogSearchResponse({ Items: 'bad', TotalCount: 1 }),
+    (err: unknown) => err instanceof ApiError && err.code === 'invalid_response',
+  );
 });

@@ -1,5 +1,43 @@
-import type { AuthSession, BackgroundPreviewResponse, DisplayPreferences, ItemQuery, ItemsResponse, MediaItem, MediaStream, PlaybackEvent, PlaybackInfo, PlaybackOptions, PlaybackSession, SearchHintsResponse, SignedMediaTicket, SystemInfo, ThemeMediaResponse, User, UserConfiguration, UserData } from '../types.ts';
+import type {
+  AuthSession,
+  BackgroundPreviewResponse,
+  DisplayPreferences,
+  ItemQuery,
+  ItemsResponse,
+  MediaItem,
+  MediaStream,
+  NativeCatalogItem,
+  NativeCatalogSearchOptions,
+  NativeCatalogSearchResponse,
+  NativeHomeLibraryCount,
+  NativeHomeOptions,
+  NativeHomeResponse,
+  NativePlaybackAudioTrack,
+  NativePlaybackCapabilities,
+  NativePlaybackMarker,
+  NativePlaybackMode,
+  NativePlaybackSessionRequest,
+  NativePlaybackSessionResponse,
+  NativePlaybackSessionTicket,
+  NativePlaybackSubtitleTrack,
+  NativeSubtitleDeliveryMethod,
+  PlaybackEvent,
+  PlaybackInfo,
+  PlaybackOptions,
+  PlaybackSession,
+  SearchHintsResponse,
+  SignedMediaTicket,
+  SystemInfo,
+  ThemeMediaResponse,
+  User,
+  UserConfiguration,
+  UserData,
+} from '../types.ts';
 import { NATIVE_HLS_STARTUP_RETRY_MS } from './nativeHLSStartup.ts';
+import {
+  buildNativePlaybackSessionRequest,
+  buildNativePlaybackStartupState,
+} from './playback/nativeSession.ts';
 import { applyUserConfiguration, configurePreferencePersistence, resolveItemPreferences, setPreferenceScope } from './preferences.ts';
 import { remoteCommands } from './remoteControl.ts';
 import { loadSubtitleText } from './subtitlePlayback.ts';
@@ -7,7 +45,24 @@ import { isBundledAssRendererAvailable } from './subtitles/ass/AssRendererAdapte
 import { collectFontAttachments } from './subtitles/ass/fontLoader.ts';
 import { detectSubtitleCapabilities, type SubtitleCapabilities } from './subtitles/subtitleCapabilities.ts';
 
-export type { SignedMediaTicket } from '../types.ts';
+export type {
+  NativeCatalogItem,
+  NativeCatalogSearchOptions,
+  NativeCatalogSearchResponse,
+  NativeHomeLibraryCount,
+  NativeHomeOptions,
+  NativeHomeResponse,
+  NativePlaybackAudioTrack,
+  NativePlaybackCapabilities,
+  NativePlaybackMarker,
+  NativePlaybackMode,
+  NativePlaybackSessionRequest,
+  NativePlaybackSessionResponse,
+  NativePlaybackSessionTicket,
+  NativePlaybackSubtitleTrack,
+  NativeSubtitleDeliveryMethod,
+  SignedMediaTicket,
+} from '../types.ts';
 
 const SESSION_KEY = 'goby.player.session.v1';
 const DEVICE_KEY = 'goby.player.device.v1';
@@ -24,13 +79,25 @@ export type HLSExternalTextTransport = 'native' | 'mse';
 type HLSFeatures = { externalText?: HLSExternalTextTransport; startupRecovery?: boolean; mse?: boolean; fmp4?: boolean };
 type Query = Record<string, string | number | boolean | undefined>;
 
-export interface NativePlaybackCapabilities {
-  NativePlaybackV1?: boolean;
-  DemuxedMultiAudioHLS?: boolean;
-  NativeFMP4Remux?: boolean;
-  SignedMediaTickets?: boolean;
-  ClientPGSExternal?: boolean;
-  ClientASSExternal?: boolean;
+const NATIVE_PLAYBACK_MODES = new Set<string>([
+  'direct_play',
+  'native_fmp4_hls',
+  'transcode_hls',
+]);
+
+const NATIVE_SUBTITLE_DELIVERY_METHODS = new Set<string>([
+  'External',
+  'Embed',
+  'Encode',
+  'Hls',
+]);
+
+function isNativePlaybackMode(value: unknown): value is NativePlaybackMode {
+  return typeof value === 'string' && NATIVE_PLAYBACK_MODES.has(value);
+}
+
+function isNativeSubtitleDeliveryMethod(value: unknown): value is NativeSubtitleDeliveryMethod {
+  return typeof value === 'string' && NATIVE_SUBTITLE_DELIVERY_METHODS.has(value);
 }
 
 export function parseNativePlaybackCapabilities(value: unknown): NativePlaybackCapabilities {
@@ -43,6 +110,9 @@ export function parseNativePlaybackCapabilities(value: unknown): NativePlaybackC
   if (typeof raw.SignedMediaTickets === 'boolean') parsed.SignedMediaTickets = raw.SignedMediaTickets;
   if (typeof raw.ClientPGSExternal === 'boolean') parsed.ClientPGSExternal = raw.ClientPGSExternal;
   if (typeof raw.ClientASSExternal === 'boolean') parsed.ClientASSExternal = raw.ClientASSExternal;
+  if (typeof raw.SingleRTTPlaybackSession === 'boolean') parsed.SingleRTTPlaybackSession = raw.SingleRTTPlaybackSession;
+  if (typeof raw.NativeHomeV1 === 'boolean') parsed.NativeHomeV1 = raw.NativeHomeV1;
+  if (typeof raw.NativeCatalogSearchV1 === 'boolean') parsed.NativeCatalogSearchV1 = raw.NativeCatalogSearchV1;
   return parsed;
 }
 
@@ -66,6 +136,425 @@ export function parseSignedMediaTicket(value: unknown): SignedMediaTicket {
     PathPrefix: raw.PathPrefix,
     ExpiresUnix: raw.ExpiresUnix,
     TtlSeconds: raw.TtlSeconds,
+  };
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function resolveDefaultOrigin(): string | undefined {
+  if (typeof window !== 'undefined' && typeof window.location?.origin === 'string' && window.location.origin !== 'null') {
+    return window.location.origin;
+  }
+  return undefined;
+}
+
+function validateNativeMediaUrl(rawUrl: unknown, baseOrigin?: string): string {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    throw new ApiError(200, 'invalid_response', 'The server returned an empty native media URL.');
+  }
+  const trimmed = rawUrl.trim();
+  const origin = baseOrigin ?? resolveDefaultOrigin();
+  const isRelative = trimmed.startsWith('/') && !trimmed.startsWith('//');
+  const normalized = isRelative ? trimmed.replace(/^\/(Videos|Audio|Items|Users)\//i, '/emby/$1/') : trimmed;
+
+  let parsed: URL;
+  let preserveRelative = false;
+  try {
+    if (origin) {
+      parsed = new URL(normalized, origin);
+      if (
+        (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+        parsed.origin !== origin ||
+        parsed.username ||
+        parsed.password
+      ) {
+        throw new ApiError(0, 'untrusted_media_url', 'The server returned media on an unexpected origin.');
+      }
+    } else if (isRelative) {
+      parsed = new URL(normalized, 'https://goby-native.invalid');
+      preserveRelative = true;
+    } else {
+      throw new ApiError(0, 'untrusted_media_url', 'The server returned media on an unexpected origin.');
+    }
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
+    throw new ApiError(0, 'untrusted_media_url', 'The server returned an invalid media URL.');
+  }
+
+  parsed.pathname = parsed.pathname.replace(/^\/(Videos|Audio|Items|Users)\//i, '/emby/$1/');
+  for (const key of parsed.searchParams.keys()) {
+    const lower = key.toLowerCase();
+    if (lower === 'api_key' || lower === 'x-emby-token') {
+      throw new ApiError(0, 'untrusted_media_url', 'Native playback URLs must not expose legacy api_key credentials.');
+    }
+  }
+  return preserveRelative ? `${parsed.pathname}${parsed.search}${parsed.hash}` : parsed.href;
+}
+
+function parseNativePlaybackSessionTicket(value: unknown): NativePlaybackSessionTicket {
+  if (!isPlainObject(value)) {
+    throw new ApiError(200, 'invalid_response', 'The server returned an invalid playback session ticket.');
+  }
+  const ticket = value.Ticket;
+  const pathPrefix = value.PathPrefix;
+  const expiresUnix = value.ExpiresUnix;
+  const ttlSeconds = value.TtlSeconds;
+  if (
+    typeof ticket !== 'string' || !ticket.trim() ||
+    typeof pathPrefix !== 'string' || !pathPrefix.startsWith('/') || pathPrefix.startsWith('//') ||
+    typeof expiresUnix !== 'number' || !Number.isFinite(expiresUnix) || expiresUnix <= 0 ||
+    typeof ttlSeconds !== 'number' || !Number.isFinite(ttlSeconds) || ttlSeconds <= 0
+  ) {
+    throw new ApiError(200, 'invalid_response', 'The server returned an invalid playback session ticket.');
+  }
+  return {
+    Ticket: ticket,
+    PathPrefix: pathPrefix,
+    ExpiresUnix: expiresUnix,
+    TtlSeconds: ttlSeconds,
+  };
+}
+
+function parseNativePlaybackAudioTrack(value: unknown): NativePlaybackAudioTrack {
+  if (!isPlainObject(value)) {
+    throw new ApiError(200, 'invalid_response', 'The server returned an invalid native audio track.');
+  }
+  const index = value.Index;
+  const displayTitle = value.DisplayTitle;
+  const isDefault = value.IsDefault;
+  const isSelected = value.IsSelected;
+  const language = value.Language;
+  const codec = value.Codec;
+  const channels = value.Channels;
+  if (
+    typeof index !== 'number' || !Number.isInteger(index) ||
+    typeof displayTitle !== 'string' ||
+    typeof isDefault !== 'boolean' ||
+    typeof isSelected !== 'boolean'
+  ) {
+    throw new ApiError(200, 'invalid_response', 'The server returned an invalid native audio track.');
+  }
+  if (language !== undefined && typeof language !== 'string') {
+    throw new ApiError(200, 'invalid_response', 'The server returned an invalid native audio track.');
+  }
+  if (codec !== undefined && typeof codec !== 'string') {
+    throw new ApiError(200, 'invalid_response', 'The server returned an invalid native audio track.');
+  }
+  if (channels !== undefined && (typeof channels !== 'number' || !Number.isFinite(channels) || channels < 0)) {
+    throw new ApiError(200, 'invalid_response', 'The server returned an invalid native audio track.');
+  }
+  return {
+    Index: index,
+    ...(language !== undefined ? { Language: language } : {}),
+    DisplayTitle: displayTitle,
+    ...(codec !== undefined ? { Codec: codec } : {}),
+    ...(channels !== undefined ? { Channels: channels } : {}),
+    IsDefault: isDefault,
+    IsSelected: isSelected,
+  };
+}
+
+function parseNativePlaybackSubtitleTrack(value: unknown, baseOrigin?: string): NativePlaybackSubtitleTrack {
+  if (!isPlainObject(value)) {
+    throw new ApiError(200, 'invalid_response', 'The server returned an invalid native subtitle track.');
+  }
+  const index = value.Index;
+  const displayTitle = value.DisplayTitle;
+  const isDefault = value.IsDefault;
+  const isForced = value.IsForced;
+  const isExternal = value.IsExternal;
+  const deliveryMethod = value.DeliveryMethod;
+  const language = value.Language;
+  const codec = value.Codec;
+  const rawExternalUrl = value.ExternalUrl;
+  if (
+    typeof index !== 'number' || !Number.isInteger(index) ||
+    typeof displayTitle !== 'string' ||
+    typeof isDefault !== 'boolean' ||
+    typeof isForced !== 'boolean' ||
+    typeof isExternal !== 'boolean' ||
+    !isNativeSubtitleDeliveryMethod(deliveryMethod)
+  ) {
+    throw new ApiError(200, 'invalid_response', 'The server returned an invalid native subtitle track.');
+  }
+  if (language !== undefined && typeof language !== 'string') {
+    throw new ApiError(200, 'invalid_response', 'The server returned an invalid native subtitle track.');
+  }
+  if (codec !== undefined && typeof codec !== 'string') {
+    throw new ApiError(200, 'invalid_response', 'The server returned an invalid native subtitle track.');
+  }
+  if (rawExternalUrl !== undefined && typeof rawExternalUrl !== 'string') {
+    throw new ApiError(200, 'invalid_response', 'The server returned an invalid native subtitle track.');
+  }
+  const externalUrl =
+    rawExternalUrl !== undefined && rawExternalUrl.trim() !== ''
+      ? validateNativeMediaUrl(rawExternalUrl, baseOrigin)
+      : undefined;
+  return {
+    Index: index,
+    ...(language !== undefined ? { Language: language } : {}),
+    DisplayTitle: displayTitle,
+    ...(codec !== undefined ? { Codec: codec } : {}),
+    IsDefault: isDefault,
+    IsForced: isForced,
+    IsExternal: isExternal,
+    DeliveryMethod: deliveryMethod,
+    ...(externalUrl !== undefined ? { ExternalUrl: externalUrl } : {}),
+  };
+}
+
+function parseNativePlaybackMarker(value: unknown): NativePlaybackMarker {
+  if (!isPlainObject(value)) {
+    throw new ApiError(200, 'invalid_response', 'The server returned an invalid native playback marker.');
+  }
+  const type = value.Type;
+  const startTicks = value.StartTicks;
+  const endTicks = value.EndTicks;
+  if (
+    (type !== 'intro' && type !== 'credits') ||
+    typeof startTicks !== 'number' || !Number.isFinite(startTicks) || startTicks < 0 ||
+    typeof endTicks !== 'number' || !Number.isFinite(endTicks) || endTicks <= startTicks
+  ) {
+    throw new ApiError(200, 'invalid_response', 'The server returned an invalid native playback marker.');
+  }
+  return {
+    Type: type,
+    StartTicks: startTicks,
+    EndTicks: endTicks,
+  };
+}
+
+export function parseNativePlaybackSessionResponse(
+  value: unknown,
+  baseOrigin?: string,
+): NativePlaybackSessionResponse {
+  if (!isPlainObject(value)) {
+    throw new ApiError(200, 'invalid_response', 'The server returned an invalid native playback session.');
+  }
+  const playSessionId = value.PlaySessionId;
+  const itemId = value.ItemId;
+  const mediaSourceId = value.MediaSourceId;
+  const container = value.Container;
+  const runTimeTicks = value.RunTimeTicks;
+  const resumePositionTicks = value.ResumePositionTicks;
+  const playbackMode = value.PlaybackMode;
+  const rawAudioTracks = value.AudioTracks;
+  const rawSubtitleTracks = value.SubtitleTracks;
+  if (
+    typeof playSessionId !== 'string' || !playSessionId.trim() ||
+    typeof itemId !== 'string' || !itemId.trim() ||
+    typeof mediaSourceId !== 'string' || !mediaSourceId.trim() ||
+    typeof container !== 'string' ||
+    typeof runTimeTicks !== 'number' || !Number.isFinite(runTimeTicks) || runTimeTicks < 0 ||
+    typeof resumePositionTicks !== 'number' || !Number.isFinite(resumePositionTicks) || resumePositionTicks < 0 ||
+    !isNativePlaybackMode(playbackMode) ||
+    !Array.isArray(rawAudioTracks) ||
+    !Array.isArray(rawSubtitleTracks)
+  ) {
+    throw new ApiError(200, 'invalid_response', 'The server returned an invalid native playback session.');
+  }
+
+  const streamUrl = validateNativeMediaUrl(value.StreamUrl, baseOrigin);
+  const ticket = parseNativePlaybackSessionTicket(value.Ticket);
+  const audioTracks = rawAudioTracks.map(parseNativePlaybackAudioTrack);
+  const subtitleTracks = rawSubtitleTracks.map((entry: unknown) => parseNativePlaybackSubtitleTrack(entry, baseOrigin));
+
+  let markers: NativePlaybackMarker[] | undefined;
+  const rawMarkers = value.Markers;
+  if (rawMarkers !== undefined && rawMarkers !== null) {
+    if (!Array.isArray(rawMarkers)) {
+      throw new ApiError(200, 'invalid_response', 'The server returned invalid playback markers.');
+    }
+    markers = rawMarkers.map(parseNativePlaybackMarker);
+  }
+
+  return {
+    PlaySessionId: playSessionId,
+    ItemId: itemId,
+    MediaSourceId: mediaSourceId,
+    Container: container,
+    RunTimeTicks: runTimeTicks,
+    ResumePositionTicks: resumePositionTicks,
+    PlaybackMode: playbackMode,
+    StreamUrl: streamUrl,
+    Ticket: ticket,
+    AudioTracks: audioTracks,
+    SubtitleTracks: subtitleTracks,
+    ...(markers && markers.length > 0 ? { Markers: markers } : {}),
+  };
+}
+
+export function parseNativeCatalogItem(value: unknown): NativeCatalogItem {
+  if (!isPlainObject(value)) {
+    throw new ApiError(200, 'invalid_response', 'The server returned an invalid catalog item.');
+  }
+  const id = value.Id;
+  const name = value.Name;
+  const type = value.Type;
+  if (
+    typeof id !== 'string' || !id.trim() ||
+    typeof name !== 'string' ||
+    typeof type !== 'string' || !type.trim()
+  ) {
+    throw new ApiError(200, 'invalid_response', 'The server returned an invalid catalog item.');
+  }
+
+  const item: NativeCatalogItem = {
+    Id: id,
+    Name: name,
+    Type: type,
+  };
+
+  const stringFields = [
+    'SortName', 'OriginalTitle', 'Overview', 'PremiereDate', 'OfficialRating',
+    'DateCreated', 'ParentId', 'SeriesId', 'SeriesName', 'SeasonId', 'SeasonName',
+    'PrimaryImageTag', 'BackdropImageTag', 'ThumbImageTag', 'LastPlayedDate', 'Container',
+  ] as const;
+  for (const field of stringFields) {
+    const rawField = value[field];
+    if (rawField !== undefined && rawField !== null) {
+      if (typeof rawField !== 'string') {
+        throw new ApiError(200, 'invalid_response', `The server returned an invalid catalog item ${field}.`);
+      }
+      item[field] = rawField;
+    }
+  }
+
+  const numberFields = [
+    'ProductionYear', 'CommunityRating', 'RunTimeTicks', 'IndexNumber',
+    'ParentIndexNumber', 'ChildCount', 'PrimaryImageAspectRatio',
+    'PlaybackPositionTicks', 'PlayedPercentage', 'UnplayedItemCount',
+  ] as const;
+  for (const field of numberFields) {
+    const rawField = value[field];
+    if (rawField !== undefined && rawField !== null) {
+      if (typeof rawField !== 'number' || !Number.isFinite(rawField)) {
+        throw new ApiError(200, 'invalid_response', `The server returned an invalid catalog item ${field}.`);
+      }
+      item[field] = rawField;
+    }
+  }
+
+  const boolFields = ['Played', 'IsFavorite'] as const;
+  for (const field of boolFields) {
+    const rawField = value[field];
+    if (rawField !== undefined && rawField !== null) {
+      if (typeof rawField !== 'boolean') {
+        throw new ApiError(200, 'invalid_response', `The server returned an invalid catalog item ${field}.`);
+      }
+      item[field] = rawField;
+    }
+  }
+
+  const rawGenres = value.Genres;
+  if (rawGenres !== undefined && rawGenres !== null) {
+    if (!Array.isArray(rawGenres) || rawGenres.some((entry: unknown) => typeof entry !== 'string')) {
+      throw new ApiError(200, 'invalid_response', 'The server returned invalid catalog item Genres.');
+    }
+    item.Genres = rawGenres.slice() as string[];
+  }
+
+  return item;
+}
+
+function parseNativeCatalogItemList(value: unknown, fieldName: string): NativeCatalogItem[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) {
+    throw new ApiError(200, 'invalid_response', `The server returned an invalid ${fieldName} list.`);
+  }
+  return value.map(parseNativeCatalogItem);
+}
+
+function parseNativeHomeLibraryCount(value: unknown): NativeHomeLibraryCount {
+  if (!isPlainObject(value)) {
+    throw new ApiError(200, 'invalid_response', 'The server returned invalid home library counts.');
+  }
+  const movieCount = value.MovieCount;
+  const seriesCount = value.SeriesCount;
+  const episodeCount = value.EpisodeCount;
+  const audioCount = value.AudioCount;
+  const libraryId = value.LibraryId;
+  const name = value.Name;
+  if (
+    typeof movieCount !== 'number' || !Number.isFinite(movieCount) || movieCount < 0 ||
+    typeof seriesCount !== 'number' || !Number.isFinite(seriesCount) || seriesCount < 0 ||
+    typeof episodeCount !== 'number' || !Number.isFinite(episodeCount) || episodeCount < 0
+  ) {
+    throw new ApiError(200, 'invalid_response', 'The server returned invalid home library counts.');
+  }
+  if (audioCount !== undefined && (typeof audioCount !== 'number' || !Number.isFinite(audioCount) || audioCount < 0)) {
+    throw new ApiError(200, 'invalid_response', 'The server returned invalid home library counts.');
+  }
+  if (libraryId !== undefined && typeof libraryId !== 'string') {
+    throw new ApiError(200, 'invalid_response', 'The server returned invalid home library counts.');
+  }
+  if (name !== undefined && typeof name !== 'string') {
+    throw new ApiError(200, 'invalid_response', 'The server returned invalid home library counts.');
+  }
+  return {
+    ...(libraryId !== undefined ? { LibraryId: libraryId } : {}),
+    ...(name !== undefined ? { Name: name } : {}),
+    MovieCount: movieCount,
+    SeriesCount: seriesCount,
+    EpisodeCount: episodeCount,
+    ...(audioCount !== undefined ? { AudioCount: audioCount } : {}),
+  };
+}
+
+export function parseNativeHomeResponse(value: unknown): NativeHomeResponse {
+  if (!isPlainObject(value)) {
+    throw new ApiError(200, 'invalid_response', 'The server returned an invalid native home response.');
+  }
+  if (!('Resume' in value) && !('NextUp' in value) && !('Latest' in value)) {
+    throw new ApiError(200, 'invalid_response', 'The server returned an incomplete native home response.');
+  }
+  const revision = value.Revision;
+  if (revision !== undefined && typeof revision !== 'string') {
+    throw new ApiError(200, 'invalid_response', 'The server returned an invalid native home revision.');
+  }
+  return {
+    Resume: parseNativeCatalogItemList(value.Resume, 'Resume'),
+    NextUp: parseNativeCatalogItemList(value.NextUp, 'NextUp'),
+    Latest: parseNativeCatalogItemList(value.Latest, 'Latest'),
+    ...(value.Counts !== undefined && value.Counts !== null ? { Counts: parseNativeHomeLibraryCount(value.Counts) } : {}),
+    ...(revision !== undefined ? { Revision: revision } : {}),
+  };
+}
+
+export function parseNativeCatalogSearchResponse(
+  value: unknown,
+  fallbackQuery = '',
+): NativeCatalogSearchResponse {
+  if (!isPlainObject(value)) {
+    throw new ApiError(200, 'invalid_response', 'The server returned an invalid native catalog search response.');
+  }
+  const totalCount = value.TotalCount;
+  const query = value.Query;
+  const limit = value.Limit;
+  const offset = value.Offset;
+  if (
+    !('Items' in value) ||
+    typeof totalCount !== 'number' || !Number.isFinite(totalCount) || totalCount < 0
+  ) {
+    throw new ApiError(200, 'invalid_response', 'The server returned an invalid native catalog search response.');
+  }
+  if (query !== undefined && typeof query !== 'string') {
+    throw new ApiError(200, 'invalid_response', 'The server returned an invalid native catalog search response.');
+  }
+  if (limit !== undefined && (typeof limit !== 'number' || !Number.isFinite(limit) || limit < 0)) {
+    throw new ApiError(200, 'invalid_response', 'The server returned an invalid native catalog search response.');
+  }
+  if (offset !== undefined && (typeof offset !== 'number' || !Number.isFinite(offset) || offset < 0)) {
+    throw new ApiError(200, 'invalid_response', 'The server returned an invalid native catalog search response.');
+  }
+  return {
+    Query: query !== undefined ? query : fallbackQuery,
+    Items: parseNativeCatalogItemList(value.Items, 'Items'),
+    TotalCount: totalCount,
+    ...(limit !== undefined ? { Limit: limit } : {}),
+    ...(offset !== undefined ? { Offset: offset } : {}),
   };
 }
 
@@ -397,6 +886,72 @@ export class GobyApi {
     const value = await this.request<unknown>('/api/v1/playback/tickets', { method: 'POST', body, signal });
     return parseSignedMediaTicket(value);
   }
+  async createNativePlaybackSession(
+    req: NativePlaybackSessionRequest,
+    signal?: AbortSignal,
+  ): Promise<NativePlaybackSessionResponse> {
+    if (!req?.ItemId || !req.ItemId.trim()) {
+      throw new ApiError(400, 'invalid_item_id', 'ItemId is required to create a native playback session.');
+    }
+    const value = await this.request<unknown>('/api/v1/playback/session', {
+      method: 'POST',
+      body: req,
+      signal,
+    });
+    return parseNativePlaybackSessionResponse(value, window.location.origin);
+  }
+  async tryCreateNativePlaybackSession(
+    req: NativePlaybackSessionRequest,
+    signal?: AbortSignal,
+  ): Promise<NativePlaybackSessionResponse | null> {
+    signal?.throwIfAborted();
+    let caps: NativePlaybackCapabilities;
+    try {
+      caps = await this.getNativeCapabilities(signal);
+    } catch (error) {
+      if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) throw error;
+      if (error instanceof ApiError && error.status === 401) throw error;
+      return null;
+    }
+    signal?.throwIfAborted();
+    if (!caps.SingleRTTPlaybackSession) {
+      return null;
+    }
+    try {
+      return await this.createNativePlaybackSession(req, signal);
+    } catch (error) {
+      if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) throw error;
+      if (error instanceof ApiError && (error.status === 404 || error.status === 405 || error.status === 501)) {
+        return null;
+      }
+      throw error;
+    }
+  }
+  async getNativeHome(opts: NativeHomeOptions = {}, signal?: AbortSignal): Promise<NativeHomeResponse> {
+    const query: Query = {};
+    if (opts.resumeLimit !== undefined) query.resumeLimit = opts.resumeLimit;
+    if (opts.nextUpLimit !== undefined) query.nextUpLimit = opts.nextUpLimit;
+    if (opts.latestLimit !== undefined) query.latestLimit = opts.latestLimit;
+    if (opts.parentId !== undefined && opts.parentId !== '') query.parentId = opts.parentId;
+    const value = await this.request<unknown>('/api/v1/home', { query, signal });
+    return parseNativeHomeResponse(value);
+  }
+  async searchNativeCatalog(
+    query: string,
+    opts: NativeCatalogSearchOptions = {},
+    signal?: AbortSignal,
+  ): Promise<NativeCatalogSearchResponse> {
+    const normalizedTypes = opts.types?.map((type) => type.trim()).filter(Boolean);
+    const params: Query = {
+      q: query,
+      ...(normalizedTypes && normalizedTypes.length > 0 ? { types: normalizedTypes.join(',') } : {}),
+      ...(opts.parentId ? { parentId: opts.parentId } : {}),
+      ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
+      ...(opts.offset !== undefined ? { offset: opts.offset } : {}),
+    };
+    const value = await this.request<unknown>('/api/v1/catalog/search', { query: params, signal });
+    return parseNativeCatalogSearchResponse(value, query);
+  }
   appendMediaTicket(url: string, ticket: string | SignedMediaTicket): string {
     if (!url) return '';
     const token = typeof ticket === 'string' ? ticket.trim() : ticket?.Ticket?.trim() ?? '';
@@ -466,11 +1021,6 @@ export class GobyApi {
     } });
   }
   async negotiatePlayback(id: string, options: PlaybackOptions = {}, hls?: HLSFeatures, signal?: AbortSignal): Promise<PlaybackSession> {
-    if (!options.external && (options.audioStreamIndex === undefined || options.subtitleStreamIndex === undefined)) {
-      const item = await this.item(id, signal);
-      const defaults = resolveItemPreferences(item);
-      options = { ...defaults, ...Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined)) };
-    }
     signal?.throwIfAborted();
     const retiring = this.retiringPlayback.get(id);
     if (retiring && this.matchesSession(retiring.owner)) {
@@ -485,7 +1035,32 @@ export class GobyApi {
       if (nativeCaps.NativeFMP4Remux && (hls?.externalText === 'mse' || hls?.mse)) {
         effectiveHls = { ...hls, fmp4: true };
       }
+      if (nativeCaps.SingleRTTPlaybackSession && !options.currentPlaySessionId && !hls?.startupRecovery) {
+        const supportsNativeFMP4 =
+          effectiveHls === undefined
+            ? nativeCaps.NativeFMP4Remux !== false
+            : Boolean(effectiveHls.fmp4 || effectiveHls.externalText === 'mse' || effectiveHls.mse);
+        const nativeReq = buildNativePlaybackSessionRequest(id, {
+          options,
+          supportsNativeFMP4,
+          ticketTtlSeconds: MEDIA_TICKET_TTL_SECONDS,
+        });
+        const nativeResp = await this.tryCreateNativePlaybackSession(nativeReq, signal);
+        signal?.throwIfAborted();
+        if (nativeResp) {
+          return buildNativePlaybackStartupState(nativeResp, {
+            requestedStartTimeTicks: options.startTimeTicks,
+            requestedSubtitleStreamIndex: options.subtitleStreamIndex,
+          }).session;
+        }
+      }
     }
+    if (!options.external && (options.audioStreamIndex === undefined || options.subtitleStreamIndex === undefined)) {
+      const item = await this.item(id, signal);
+      const defaults = resolveItemPreferences(item);
+      options = { ...defaults, ...Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined)) };
+    }
+    signal?.throwIfAborted();
     const info = await this.playbackInfo(id, options, effectiveHls, signal);
     const source = options.mediaSourceId === undefined ? info.MediaSources?.[0] : info.MediaSources?.find(candidate => candidate.Id === options.mediaSourceId);
     if (info.ErrorCode || !source) throw new ApiError(422, info.ErrorCode || 'NoCompatibleStream', 'No compatible playback stream is available for this browser and account.');

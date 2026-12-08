@@ -326,6 +326,160 @@ export interface SignedMediaTicket {
   TtlSeconds: number;
 }
 
+export interface NativePlaybackCapabilities {
+  NativePlaybackV1?: boolean;
+  DemuxedMultiAudioHLS?: boolean;
+  NativeFMP4Remux?: boolean;
+  SignedMediaTickets?: boolean;
+  ClientPGSExternal?: boolean;
+  ClientASSExternal?: boolean;
+  SingleRTTPlaybackSession?: boolean;
+  NativeHomeV1?: boolean;
+  NativeCatalogSearchV1?: boolean;
+}
+
+export type NativePlaybackMode = 'direct_play' | 'native_fmp4_hls' | 'transcode_hls';
+
+export type NativeSubtitleDeliveryMethod = 'External' | 'Embed' | 'Encode' | 'Hls';
+
+export type NativePlaybackMarkerType = 'intro' | 'credits';
+
+export interface NativePlaybackSessionRequest {
+  ItemId: string;
+  MediaSourceId?: string;
+  AudioStreamIndex?: number;
+  SubtitleStreamIndex?: number;
+  MaxStreamingBitrate?: number;
+  SupportsNativeFMP4?: boolean;
+  SupportsClientASS?: boolean;
+  SupportsClientPGS?: boolean;
+  TicketTtlSeconds?: number;
+}
+
+export interface NativePlaybackSessionTicket {
+  Ticket: string;
+  PathPrefix: string;
+  ExpiresUnix: number;
+  TtlSeconds: number;
+}
+
+export interface NativePlaybackAudioTrack {
+  Index: number;
+  Language?: string;
+  DisplayTitle: string;
+  Codec?: string;
+  Channels?: number;
+  IsDefault: boolean;
+  IsSelected: boolean;
+}
+
+export interface NativePlaybackSubtitleTrack {
+  Index: number;
+  Language?: string;
+  DisplayTitle: string;
+  Codec?: string;
+  IsDefault: boolean;
+  IsForced: boolean;
+  IsExternal: boolean;
+  DeliveryMethod: NativeSubtitleDeliveryMethod;
+  ExternalUrl?: string;
+}
+
+export interface NativePlaybackMarker {
+  Type: NativePlaybackMarkerType;
+  StartTicks: number;
+  EndTicks: number;
+}
+
+export interface NativePlaybackSessionResponse {
+  PlaySessionId: string;
+  ItemId: string;
+  MediaSourceId: string;
+  Container: string;
+  RunTimeTicks: number;
+  ResumePositionTicks: number;
+  PlaybackMode: NativePlaybackMode;
+  StreamUrl: string;
+  Ticket: NativePlaybackSessionTicket;
+  AudioTracks: NativePlaybackAudioTrack[];
+  SubtitleTracks: NativePlaybackSubtitleTrack[];
+  Markers?: NativePlaybackMarker[];
+}
+
+export interface NativeCatalogItem {
+  Id: string;
+  Name: string;
+  Type: 'Movie' | 'Series' | 'Season' | 'Episode' | 'Audio' | 'CollectionFolder' | string;
+  SortName?: string;
+  OriginalTitle?: string;
+  Overview?: string;
+  ProductionYear?: number;
+  PremiereDate?: string;
+  CommunityRating?: number;
+  OfficialRating?: string;
+  Genres?: string[];
+  RunTimeTicks?: number;
+  DateCreated?: string;
+  ParentId?: string;
+  SeriesId?: string;
+  SeriesName?: string;
+  SeasonId?: string;
+  SeasonName?: string;
+  IndexNumber?: number;
+  ParentIndexNumber?: number;
+  ChildCount?: number;
+  PrimaryImageTag?: string;
+  BackdropImageTag?: string;
+  ThumbImageTag?: string;
+  PrimaryImageAspectRatio?: number;
+  PlaybackPositionTicks?: number;
+  PlayedPercentage?: number;
+  Played?: boolean;
+  IsFavorite?: boolean;
+  LastPlayedDate?: string;
+  UnplayedItemCount?: number;
+  Container?: string;
+}
+
+export interface NativeHomeLibraryCount {
+  LibraryId?: string;
+  Name?: string;
+  MovieCount: number;
+  SeriesCount: number;
+  EpisodeCount: number;
+  AudioCount?: number;
+}
+
+export interface NativeHomeResponse {
+  Resume: NativeCatalogItem[];
+  NextUp: NativeCatalogItem[];
+  Latest: NativeCatalogItem[];
+  Counts?: NativeHomeLibraryCount;
+  Revision?: string;
+}
+
+export interface NativeCatalogSearchResponse {
+  Query: string;
+  Items: NativeCatalogItem[];
+  TotalCount: number;
+  Limit?: number;
+  Offset?: number;
+}
+
+export interface NativeHomeOptions {
+  resumeLimit?: number;
+  nextUpLimit?: number;
+  latestLimit?: number;
+  parentId?: string;
+}
+
+export interface NativeCatalogSearchOptions {
+  types?: string[];
+  parentId?: string;
+  limit?: number;
+  offset?: number;
+}
+
 export interface PlaybackSession {
   info: PlaybackInfo;
   source: MediaSource;
