@@ -14,6 +14,7 @@ type nativePlaybackCapabilitiesResponse struct {
 	NativeFMP4Remux      bool `json:"NativeFMP4Remux"`
 	SignedMediaTickets   bool `json:"SignedMediaTickets"`
 	ClientPGSExternal    bool `json:"ClientPGSExternal"`
+	ClientASSExternal    bool `json:"ClientASSExternal"`
 }
 
 type nativePlaybackTicketRequest struct {
@@ -42,6 +43,7 @@ func (s *Server) nativePlaybackCapabilities(w http.ResponseWriter, r *http.Reque
 		NativeFMP4Remux:      true,
 		SignedMediaTickets:   true,
 		ClientPGSExternal:    true,
+		ClientASSExternal:    true,
 	})
 }
 

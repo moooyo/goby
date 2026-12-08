@@ -79,6 +79,7 @@ func TestNativePlaybackCapabilitiesJSON(t *testing.T) {
 		"NativeFMP4Remux",
 		"SignedMediaTickets",
 		"ClientPGSExternal",
+		"ClientASSExternal",
 	} {
 		if !got[field] {
 			t.Errorf("capability %q = %v, want true", field, got[field])

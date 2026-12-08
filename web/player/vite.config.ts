@@ -4,6 +4,7 @@ import react from '@vitejs/plugin-react';
 export default defineConfig({
   plugins: [react()],
   base: '/',
+  optimizeDeps: { exclude: ['jassub'] },
   build: { outDir: 'dist', assetsInlineLimit: 0 },
   server: {
     port: 5174,

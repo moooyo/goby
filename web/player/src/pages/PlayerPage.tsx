@@ -16,6 +16,8 @@ import { IntroCreditsController, type IntroCreditsState } from '../lib/playback/
 import { canSwitchAudioInPlace, normalizeNativeAudioTracks, switchAudioInPlace, switchNativeAudioInPlace, type NativeAudioTrackListLike } from '../lib/playback/multiaudio';
 import { ProgressReporter } from '../lib/playback/ProgressReporter';
 import { TicketRefresher } from '../lib/playback/ticketRefresher';
+import { createAssRendererAdapter, type AssRendererAdapter } from '../lib/subtitles/ass/AssRendererAdapter';
+import { loadAssFonts } from '../lib/subtitles/ass/fontLoader';
 import { PgsCanvasRenderer } from '../lib/subtitles/pgs/PgsCanvasRenderer';
 import { SubtitleController } from '../lib/subtitles/SubtitleController';
 import type { AuthSession, MediaItem, PlaybackOptions, PlaybackSession, Quality } from '../types';
@@ -88,6 +90,12 @@ type ActivePgsTrack = {
   url: string;
   generation: number;
 };
+type ActiveAssTrack = {
+  session: PlaybackSession;
+  streamIndex: number;
+  url: string;
+  generation: number;
+};
 type ActivePlayback = {
   session: PlaybackSession;
   owner: AuthSession;
@@ -136,6 +144,9 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
   const rootRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const subtitleCanvasRef = useRef<HTMLCanvasElement>(null);
+  const assHostRef = useRef<HTMLDivElement>(null);
+  const assAdapterRef = useRef<{ session: PlaybackSession; adapter: AssRendererAdapter; fontAbort: AbortController } | null>(null);
+  const assGenerationRef = useRef(0);
   const pgsGenerationRef = useRef(0);
   const hlsRef = useRef<Hls | null>(null);
   const hlsOpening = useRef<(() => void) | null>(null);
@@ -186,6 +197,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
   const [ended, setEnded] = useState(false);
   const [cues, setCues] = useState<string[]>([]);
   const [externalTextStatus, setExternalTextStatus] = useState<'preparing' | 'unavailable' | null>(null);
+  const [assTrack, setAssTrack] = useState<ActiveAssTrack | null>(null);
   const [pgsTrack, setPgsTrack] = useState<ActivePgsTrack | null>(null);
   const [previewIndex, setPreviewIndex] = useState<{ playback: PlaybackSession; frames: SeekThumbnail[] } | null>(null);
   const [failedPreview, setFailedPreview] = useState('');
@@ -476,7 +488,10 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
       subtitles.abort();
       clearClientTextSubtitles();
       active.setSubtitleTrack = undefined;
-      if (activeRef.current === active) setPgsTrack(null);
+      if (activeRef.current === active) {
+        setAssTrack(null);
+        setPgsTrack(null);
+      }
       disposeNativeSubtitles?.();
       if (hls) hls.subtitleTrack = -1;
     };
@@ -520,7 +535,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
       },
     });
     active.subtitleController = subtitleController;
-    const hasSessionBoundSubtitles = Boolean(externalTracks || playback.externalPgsSubtitles);
+    const hasSessionBoundSubtitles = Boolean(externalTracks || playback.externalAssSubtitles || playback.externalPgsSubtitles);
     const hasSessionBoundResources = hasSessionBoundSubtitles || Boolean(ticketRefresher);
     const claimStartup = useNativeHLS && externalTracks && supportsNativeHLSStartupRecovery() ? api.nativeHLSStartupClaim(playback, active.item.Id, active.owner) : undefined;
     const failNativeStartup = (message: string) => {
@@ -693,7 +708,8 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
       client.subtitleDisplay = false;
       client.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, () => {
         const selectedIndex = active.selection.subtitleStreamIndex ?? -1;
-        if (externalTracks || subtitles.signal.aborted || selectedIndex < 0 || subtitleController.resolve(selectedIndex).mode === 'pgs') {
+        const resolvedMode = selectedIndex >= 0 ? subtitleController.resolve(selectedIndex).mode : 'none';
+        if (externalTracks || subtitles.signal.aborted || selectedIndex < 0 || resolvedMode === 'pgs' || resolvedMode === 'ass') {
           client.subtitleTrack = -1;
           return;
         }
@@ -795,9 +811,23 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
     if (!subtitles.signal.aborted) {
       const attachSubtitleTrack = (index: number) => {
         clearClientTextSubtitles();
-        if (activeRef.current === active) setPgsTrack(null);
         const resolved = subtitleController.resolve(index);
+        if (activeRef.current === active) {
+          if (resolved.mode !== 'ass') setAssTrack(null);
+          if (resolved.mode !== 'pgs') setPgsTrack(null);
+        }
         if (resolved.mode === 'none' || resolved.mode === 'burn') return;
+        if (resolved.mode === 'ass' && resolved.url) {
+          if (activeRef.current === active) {
+            setAssTrack({
+              session: playback,
+              streamIndex: index,
+              url: rewriteTicketUrl ? rewriteTicketUrl(resolved.url) : resolved.url,
+              generation: ++assGenerationRef.current,
+            });
+          }
+          return;
+        }
         if (resolved.mode === 'pgs' && resolved.url) {
           if (activeRef.current === active) {
             setPgsTrack({
@@ -870,6 +900,96 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
       video.load();
     };
   }, [playback, markReadyPaused, stop]);
+
+  useEffect(() => {
+    const destroyAssAdapter = () => {
+      const currentAdapter = assAdapterRef.current;
+      if (!currentAdapter) return;
+      assAdapterRef.current = null;
+      currentAdapter.fontAbort.abort();
+      currentAdapter.adapter.destroy();
+    };
+
+    if (!assTrack) {
+      destroyAssAdapter();
+      return;
+    }
+    const video = videoRef.current;
+    const container = assHostRef.current;
+    const active = activeRef.current;
+    if (!video || !container || !active || active.session !== assTrack.session || active.reporter.isStopped) {
+      destroyAssAdapter();
+      return;
+    }
+
+    const existing = assAdapterRef.current;
+    if (existing && existing.session === assTrack.session && existing.adapter.available && existing.adapter.status !== 'error' && existing.adapter.status !== 'disposed') {
+      void existing.adapter.setTrackUrl(assTrack.url);
+      return;
+    }
+
+    destroyAssAdapter();
+    const adapter = createAssRendererAdapter();
+    if (!adapter.available) {
+      active.subtitleController?.tripAssCircuitBreaker(() => {
+        setAssTrack(null);
+        setExternalTextStatus(null);
+        const preserve = active.nativeFiniteHLS;
+        const at = active.reporter.isStarted && (!preserve || !video.seeking) ? active.reporter.position : requestedPosition.current;
+        void begin(active.item, at, active.selection, Boolean(preserve) && pauseIntent.current);
+      });
+      return;
+    }
+
+    const fontAbort = new AbortController();
+    const entry = { session: assTrack.session, adapter, fontAbort };
+    assAdapterRef.current = entry;
+
+    void adapter.mount({
+      video,
+      container,
+      subtitleUrl: assTrack.url,
+      onStatus: status => {
+        if (assAdapterRef.current !== entry || activeRef.current !== active || active.reporter.isStopped) return;
+        if (status === 'loading') setExternalTextStatus('preparing');
+        else if (status === 'ready') setExternalTextStatus(null);
+      },
+      onError: () => {
+        if (assAdapterRef.current !== entry || activeRef.current !== active || active.reporter.isStopped) return;
+        destroyAssAdapter();
+        active.subtitleController?.tripAssCircuitBreaker(() => {
+          setAssTrack(null);
+          setExternalTextStatus(null);
+          const preserve = active.nativeFiniteHLS;
+          const at = active.reporter.isStarted && (!preserve || !video.seeking) ? active.reporter.position : requestedPosition.current;
+          void begin(active.item, at, active.selection, Boolean(preserve) && pauseIntent.current);
+        });
+      },
+    });
+
+    const attachments = assTrack.session.fontAttachments;
+    if (attachments && attachments.length > 0) {
+      const refresher = active.ticketRefresher;
+      const scopedAttachments = refresher
+        ? attachments.map(attachment => ({ ...attachment, url: refresher.rewriteUrl(attachment.url) }))
+        : attachments;
+      void loadAssFonts(assTrack.session.source.Id, scopedAttachments, {
+        signal: fontAbort.signal,
+        onFont: (bytes, attachment) => {
+          if (assAdapterRef.current !== entry || fontAbort.signal.aborted) return;
+          void adapter.addFont(bytes, attachment);
+        },
+      });
+    }
+  }, [assTrack, begin]);
+
+  useEffect(() => () => {
+    const currentAdapter = assAdapterRef.current;
+    if (!currentAdapter) return;
+    assAdapterRef.current = null;
+    currentAdapter.fontAbort.abort();
+    currentAdapter.adapter.destroy();
+  }, []);
 
   useEffect(() => {
     if (!pgsTrack) return;
@@ -1474,6 +1594,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
   return <div ref={rootRef} className={`player-page ${visible || panel || error ? 'is-visible' : 'is-hidden'}${positioningNative ? ' is-positioning-native' : ''}`} onPointerMove={reveal} onFocusCapture={reveal} style={subtitleStyles(app.prefs)}>
     <video ref={videoRef} className="player-video" crossOrigin="anonymous" playsInline preload="auto" onClick={() => { if (panel) closePanel(); else if (window.matchMedia('(hover: hover)').matches) toggle(); else setVisible((value) => !value); }} onDoubleClick={toggleFull} onTimeUpdate={updateTime} onProgress={updateBuffer} onLoadedData={onLoadedData} onPlaying={onPlaying} onPause={onPause} onWaiting={() => { if (activeRef.current && !error) setLoading(true); }} onSeeked={onSeeked} onEnded={onEnded} onError={onMediaError} aria-label={item?.Name ?? '影片'} />
     <canvas key={pgsTrack ? `pgs-${pgsTrack.generation}` : 'pgs-idle'} ref={subtitleCanvasRef} className="player-subtitle-canvas" aria-hidden="true" />
+    <div ref={assHostRef} className="player-ass-host" aria-hidden="true" />
     {!positioningNative && cues.length > 0 && <div className={`player-subtitles subtitle-${app.prefs.subtitleStyle}`} aria-live="off">{cues.map((cue, index) => <span key={`${index}-${cue}`}>{cue}</span>)}</div>}
     {loading && !error && <div className="player-loading" role="status" aria-label="正在缓冲"><span /><span className="sr-only">正在缓冲</span></div>}
     {!playing && !loading && !error && !ended && <button className="player-big-play" aria-label="播放" onClick={toggle}><Glyph name="play" size={40} /></button>}

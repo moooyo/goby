@@ -314,12 +314,23 @@ test('AssFontLoader honors AbortSignal before and during in-flight fetches', asy
   assert.equal(startedUrls.length, 2);
 });
 
-test('AssRendererAdapter guard reports unavailable safely when bundled WASM renderer is absent', async () => {
-  assert.equal(isBundledAssRendererAvailable(), false);
+test('AssRendererAdapter reports bundled WASM availability and degrades safely when capabilities are absent', async () => {
+  assert.equal(isBundledAssRendererAvailable(), true);
+  // In Node without Worker/Canvas globals, createAssRendererAdapter safely returns UnavailableAssRendererAdapter.
   const adapter = createAssRendererAdapter();
   assert.ok(adapter instanceof UnavailableAssRendererAdapter);
   assert.equal(adapter.available, false);
   assert.equal(adapter.status, 'unavailable');
+
+  // With browser-like capabilities, createAssRendererAdapter returns the bundled adapter.
+  const capableAdapter = createAssRendererAdapter(undefined, {
+    hasWebAssembly: true,
+    hasWorker: true,
+    hasCanvas: true,
+    deviceMemory: 8,
+  });
+  assert.equal(capableAdapter.available, true);
+  capableAdapter.destroy();
 
   let observedStatus = '';
   await adapter.mount({

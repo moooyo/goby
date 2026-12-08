@@ -1,10 +1,11 @@
-// ASS subtitle renderer adapter contract and unavailable guard for future bundled WASM integration.
+// ASS subtitle renderer adapter contract and bundled WASM factory wiring.
 
 import type { FontAttachmentRef } from '../../../types.ts';
 import {
   canRenderClientASS,
   type SubtitleCapabilityEnv,
 } from '../subtitleCapabilities.ts';
+import { JassubAssRendererAdapter } from './JassubAssRendererAdapter.ts';
 
 export type AssRendererStatus =
   | 'idle'
@@ -16,7 +17,8 @@ export type AssRendererStatus =
 
 export interface AssRendererInitOptions {
   readonly video: HTMLVideoElement;
-  readonly canvas: HTMLCanvasElement;
+  readonly canvas?: HTMLCanvasElement;
+  readonly container?: HTMLElement;
   readonly subtitleUrl?: string;
   readonly subtitleContent?: string;
   readonly fallbackFontUrl?: string;
@@ -86,16 +88,16 @@ export class UnavailableAssRendererAdapter implements AssRendererAdapter {
 }
 
 /**
- * Reports whether a bundled client ASS WASM renderer is shipped in this build.
- * Remains false until the jassub WASM bundle is integrated in a follow-up change.
+ * Reports whether a bundled client ASS WASM renderer (jassub) is shipped in this build.
  */
 export function isBundledAssRendererAvailable(): boolean {
-  return false;
+  return true;
 }
 
 /**
- * Instantiates a client ASS renderer when runtime capabilities allow it and a
- * bundled factory is supplied; otherwise returns `UnavailableAssRendererAdapter`.
+ * Instantiates a client ASS renderer when runtime capabilities allow it;
+ * defaults to the bundled `JassubAssRendererAdapter` unless a custom factory
+ * is supplied, otherwise returns `UnavailableAssRendererAdapter`.
  */
 export function createAssRendererAdapter(
   factory?: AssRendererFactory,
@@ -104,7 +106,7 @@ export function createAssRendererAdapter(
   if (!canRenderClientASS(capabilityEnv)) {
     return new UnavailableAssRendererAdapter();
   }
-  const adapter = factory?.();
+  const adapter = factory ? factory() : new JassubAssRendererAdapter();
   if (!adapter || !adapter.available) {
     return new UnavailableAssRendererAdapter();
   }

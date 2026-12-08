@@ -3,6 +3,7 @@ import { NATIVE_HLS_STARTUP_RETRY_MS } from './nativeHLSStartup.ts';
 import { applyUserConfiguration, configurePreferencePersistence, resolveItemPreferences, setPreferenceScope } from './preferences.ts';
 import { remoteCommands } from './remoteControl.ts';
 import { loadSubtitleText } from './subtitlePlayback.ts';
+import { isBundledAssRendererAvailable } from './subtitles/ass/AssRendererAdapter.ts';
 import { collectFontAttachments } from './subtitles/ass/fontLoader.ts';
 import { detectSubtitleCapabilities, type SubtitleCapabilities } from './subtitles/subtitleCapabilities.ts';
 
@@ -15,6 +16,7 @@ const CLIENT = 'Goby Player';
 const NATIVE_HLS_EXTERNAL_TEXT_FEATURE = 'GobyNativeHLSExternalTextV1';
 const MSE_HLS_EXTERNAL_TEXT_FEATURE = 'GobyMSEHLSExternalTextV1';
 const NATIVE_HLS_STARTUP_RECOVERY_FEATURE = 'GobyNativeHLSStartupRecoveryV1';
+const CLIENT_ASS_FEATURE = 'GobyClientASSV1';
 const CLIENT_PGS_FEATURE = 'GobyClientPGSV1';
 const MEDIA_TICKET_TTL_SECONDS = 900;
 export const MEDIA_TICKET_QUERY_PARAM = 'goby_ticket';
@@ -28,6 +30,7 @@ export interface NativePlaybackCapabilities {
   NativeFMP4Remux?: boolean;
   SignedMediaTickets?: boolean;
   ClientPGSExternal?: boolean;
+  ClientASSExternal?: boolean;
 }
 
 export function parseNativePlaybackCapabilities(value: unknown): NativePlaybackCapabilities {
@@ -39,6 +42,7 @@ export function parseNativePlaybackCapabilities(value: unknown): NativePlaybackC
   if (typeof raw.NativeFMP4Remux === 'boolean') parsed.NativeFMP4Remux = raw.NativeFMP4Remux;
   if (typeof raw.SignedMediaTickets === 'boolean') parsed.SignedMediaTickets = raw.SignedMediaTickets;
   if (typeof raw.ClientPGSExternal === 'boolean') parsed.ClientPGSExternal = raw.ClientPGSExternal;
+  if (typeof raw.ClientASSExternal === 'boolean') parsed.ClientASSExternal = raw.ClientASSExternal;
   return parsed;
 }
 
@@ -106,6 +110,10 @@ export function browserDeviceProfile(
   } else if (hls.externalText === 'mse') {
     features.push(MSE_HLS_EXTERNAL_TEXT_FEATURE);
   }
+  const clientAss = Boolean(subtitles.ass) && isBundledAssRendererAvailable();
+  if (clientAss) {
+    features.push(CLIENT_ASS_FEATURE);
+  }
   const clientPgs = Boolean(subtitles.pgs);
   if (clientPgs) {
     features.push(CLIENT_PGS_FEATURE);
@@ -113,8 +121,9 @@ export function browserDeviceProfile(
   const subtitleProfiles = [
     { Format: 'vtt', Method: 'Hls', Container: 'ts', Protocol: 'hls' },
     { Format: 'vtt', Method: 'External' },
+    ...(clientAss ? [{ Format: 'ass,ssa', Method: 'External' }] : []),
     ...(clientPgs ? [{ Format: 'hdmv_pgs_subtitle', Method: 'External' }] : []),
-    { Format: 'hdmv_pgs_subtitle,dvd_subtitle', Method: 'Encode', Container: 'ts', Protocol: 'hls' },
+    { Format: 'hdmv_pgs_subtitle,dvd_subtitle,ass,ssa', Method: 'Encode', Container: 'ts', Protocol: 'hls' },
   ];
   const fmp4AudioCodecs = typeof MediaSource !== 'undefined' && typeof MediaSource.isTypeSupported === 'function'
     && MediaSource.isTypeSupported('audio/mp4; codecs="opus"')
@@ -520,10 +529,21 @@ export class GobyApi {
     };
     const selectedSubtitle = options.subtitleStreamIndex ?? source.DefaultSubtitleStreamIndex;
     if (source.DefaultSubtitleStreamIndex === undefined && selectedSubtitle !== undefined) source.DefaultSubtitleStreamIndex = selectedSubtitle;
+    const externalAssSubtitles: Record<number, string> = {};
     const externalPgsSubtitles: Record<number, string> = {};
     for (const stream of source.MediaStreams ?? []) {
       if (stream.Type !== 'Subtitle' || stream.DeliveryMethod !== 'External' || !stream.DeliveryUrl) continue;
-      if (stream.Codec?.toLowerCase() !== 'hdmv_pgs_subtitle') continue;
+      const codec = stream.Codec?.toLowerCase();
+      if (codec === 'ass' || codec === 'ssa') {
+        try {
+          const resolvedUrl = new URL(this.mediaUrl(stream.DeliveryUrl));
+          if (resolvedUrl.origin === window.location.origin && /\/Stream\.(?:ass|ssa)$/i.test(resolvedUrl.pathname)) {
+            externalAssSubtitles[stream.Index] = applyTicketIfScoped(resolvedUrl.href);
+          }
+        } catch { /* Ignore invalid or cross-origin ASS delivery URLs. */ }
+        continue;
+      }
+      if (codec !== 'hdmv_pgs_subtitle') continue;
       try {
         const resolvedUrl = new URL(this.mediaUrl(stream.DeliveryUrl));
         if (resolvedUrl.origin === window.location.origin && /\/Stream\.sup$/i.test(resolvedUrl.pathname)) {
@@ -535,7 +555,14 @@ export class GobyApi {
       baseOrigin: window.location.origin,
       resolveMediaUrl: path => this.mediaUrl(path),
     }).map(attachment => mediaTicket ? { ...attachment, url: applyTicketIfScoped(attachment.url) } : attachment);
-    const subtitle = source.MediaStreams?.find(stream => stream.Type === 'Subtitle' && stream.Index === selectedSubtitle && stream.DeliveryMethod === 'External' && stream.Codec?.toLowerCase() !== 'hdmv_pgs_subtitle');
+    const subtitle = source.MediaStreams?.find(
+      stream =>
+        stream.Type === 'Subtitle' &&
+        stream.Index === selectedSubtitle &&
+        stream.DeliveryMethod === 'External' &&
+        stream.Codec?.toLowerCase() !== 'hdmv_pgs_subtitle' &&
+        externalAssSubtitles[stream.Index] === undefined,
+    );
     const rawSubtitleUrl = method !== 'Transcode' && subtitle?.DeliveryUrl ? this.mediaUrl(subtitle.DeliveryUrl) : undefined;
     return {
       info,
@@ -545,6 +572,7 @@ export class GobyApi {
       startTimeTicks: options.startTimeTicks ?? 0,
       timelineOffsetSeconds: 0,
       subtitleUrl: rawSubtitleUrl ? applyTicketIfScoped(rawSubtitleUrl) : undefined,
+      ...(Object.keys(externalAssSubtitles).length > 0 ? { externalAssSubtitles } : {}),
       ...(Object.keys(externalPgsSubtitles).length > 0 ? { externalPgsSubtitles } : {}),
       ...(fontAttachments.length > 0 ? { fontAttachments } : {}),
       ...(mediaTicket ? { mediaTicket, mediaTicketPathPrefix } : {}),

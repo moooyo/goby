@@ -140,7 +140,7 @@ async function handle(request, response) {
     const dist = resolve(appDirectory, 'dist');
     if (!requested.startsWith(dist + sep) && requested !== dist) return json(response, { error: 'Invalid asset path.' }, 403);
     const file = existsSync(requested) && statSync(requested).isFile() ? requested : resolve(dist, 'index.html');
-    const mime = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.woff2': 'font/woff2', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg' }[extname(file)] ?? 'application/octet-stream';
+    const mime = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.wasm': 'application/wasm', '.woff2': 'font/woff2', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg' }[extname(file)] ?? 'application/octet-stream';
     return sendFile(request, response, file, mime);
   }
   const body = await bodyOf(request);

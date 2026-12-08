@@ -33,39 +33,52 @@ interface DeviceProfileShape {
   }>;
 }
 
-test('browserDeviceProfile declares GobyClientPGSV1 and prepends External PGS before Encode when pgs is true', () => {
+test('browserDeviceProfile declares GobyClientASSV1 and GobyClientPGSV1 with External profiles before Encode', () => {
   resetClientSubtitleCircuitBreakers();
   const profile = browserDeviceProfile({}, {}, { ass: true, pgs: true }) as DeviceProfileShape;
 
   assert.ok(Array.isArray(profile.DeclaredFeatures));
+  assert.ok(profile.DeclaredFeatures.includes('GobyClientASSV1'));
   assert.ok(profile.DeclaredFeatures.includes('GobyClientPGSV1'));
-  // ASS WASM renderer is not bundled yet; GobyClientASSV1 must not be declared.
-  assert.equal(profile.DeclaredFeatures.includes('GobyClientASSV1'), false);
 
+  const externalAssIndex = profile.SubtitleProfiles.findIndex(
+    (entry) => entry.Format === 'ass,ssa' && entry.Method === 'External',
+  );
   const externalPgsIndex = profile.SubtitleProfiles.findIndex(
     (entry) => entry.Format === 'hdmv_pgs_subtitle' && entry.Method === 'External',
   );
-  const encodeBitmapIndex = profile.SubtitleProfiles.findIndex(
+  const encodeFallbackIndex = profile.SubtitleProfiles.findIndex(
     (entry) =>
-      entry.Format === 'hdmv_pgs_subtitle,dvd_subtitle' &&
+      entry.Format === 'hdmv_pgs_subtitle,dvd_subtitle,ass,ssa' &&
       entry.Method === 'Encode' &&
       entry.Container === 'ts' &&
       entry.Protocol === 'hls',
   );
 
+  assert.ok(externalAssIndex >= 0, 'External ASS/SSA profile must be present');
   assert.ok(externalPgsIndex >= 0, 'External PGS profile must be present');
-  assert.ok(encodeBitmapIndex >= 0, 'Encode bitmap fallback profile must remain present');
+  assert.ok(encodeFallbackIndex >= 0, 'Encode fallback profile must remain present');
   assert.ok(
-    externalPgsIndex < encodeBitmapIndex,
+    externalAssIndex < encodeFallbackIndex,
+    'External ASS/SSA profile must appear before Encode fallback',
+  );
+  assert.ok(
+    externalPgsIndex < encodeFallbackIndex,
     'External PGS profile must appear before Encode fallback',
   );
 });
 
-test('browserDeviceProfile omits GobyClientPGSV1 and External PGS when pgs is false', () => {
+test('browserDeviceProfile omits GobyClientASSV1, GobyClientPGSV1, and External profiles when disabled', () => {
   resetClientSubtitleCircuitBreakers();
   const profile = browserDeviceProfile({}, {}, { ass: false, pgs: false }) as DeviceProfileShape;
 
   assert.equal(profile.DeclaredFeatures, undefined);
+  assert.equal(
+    profile.SubtitleProfiles.some(
+      (entry) => entry.Format.split(',').includes('ass') && entry.Method === 'External',
+    ),
+    false,
+  );
   assert.equal(
     profile.SubtitleProfiles.some(
       (entry) => entry.Format.split(',').includes('hdmv_pgs_subtitle') && entry.Method === 'External',
@@ -74,7 +87,7 @@ test('browserDeviceProfile omits GobyClientPGSV1 and External PGS when pgs is fa
   );
   assert.equal(
     profile.SubtitleProfiles.some(
-      (entry) => entry.Format === 'hdmv_pgs_subtitle,dvd_subtitle' && entry.Method === 'Encode',
+      (entry) => entry.Format === 'hdmv_pgs_subtitle,dvd_subtitle,ass,ssa' && entry.Method === 'Encode',
     ),
     true,
   );

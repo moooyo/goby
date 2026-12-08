@@ -682,6 +682,30 @@ export class PlaybackEngine {
   }
 
   /**
+   * Trips the session-scoped ASS circuit breaker on client WASM failure and
+   * renegotiates playback once so the backend falls back to VTT or burn-in.
+   */
+  tripAssCircuitBreaker(generation?: number): boolean {
+    if (!this.isActiveGeneration(generation)) return false;
+    if (!this.subtitleController || !this.item) return false;
+    const item = this.item;
+    const selection = { ...this.selection };
+    const resumeAt = this.reporter?.isStarted
+      ? this.positionSec
+      : this.requestedPositionSec;
+    const keepPaused = this.pauseIntent;
+
+    return this.subtitleController.tripAssCircuitBreaker(() => {
+      this.activeSubtitle = NO_SUBTITLE;
+      this.commit();
+      void this.start(item, selection, {
+        positionSec: resumeAt,
+        keepPaused,
+      });
+    });
+  }
+
+  /**
    * Trips the session-scoped PGS circuit breaker on client decoder failure and
    * renegotiates playback once so the backend falls back to server burn-in.
    */

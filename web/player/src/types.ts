@@ -334,6 +334,7 @@ export interface PlaybackSession {
   startTimeTicks: number;
   timelineOffsetSeconds: number;
   subtitleUrl?: string;
+  externalAssSubtitles?: Record<number, string>;
   externalPgsSubtitles?: Record<number, string>;
   fontAttachments?: FontAttachmentRef[];
   mediaTicket?: SignedMediaTicket;

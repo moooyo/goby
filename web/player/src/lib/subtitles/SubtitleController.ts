@@ -1,9 +1,14 @@
 // Framework-agnostic subtitle delivery strategy, in-place switching rules, and PGS fallback circuit breaker.
 
 import type { MediaStream, PlaybackSession } from '../../types.ts';
-import { disableClientPGS, isClientPGSDisabled } from './subtitleCapabilities.ts';
+import {
+  disableClientASS,
+  disableClientPGS,
+  isClientASSDisabled,
+  isClientPGSDisabled,
+} from './subtitleCapabilities.ts';
 
-export type SubtitleDeliveryMode = 'none' | 'vtt' | 'pgs' | 'burn';
+export type SubtitleDeliveryMode = 'none' | 'vtt' | 'ass' | 'pgs' | 'burn';
 
 export interface ResolvedSubtitleTrack {
   readonly mode: SubtitleDeliveryMode;
@@ -42,6 +47,16 @@ const BITMAP_SUBTITLE_CODECS = new Set([
   'dvb_subtitle',
   'xsub',
 ]);
+
+export function isAssSubtitleStream(stream: MediaStream | undefined): boolean {
+  const codec = stream?.Codec?.toLowerCase();
+  return Boolean(stream && stream.Type === 'Subtitle' && (codec === 'ass' || codec === 'ssa'));
+}
+
+function isAssDeliveryPath(rawUrl: string | undefined): boolean {
+  if (!rawUrl) return false;
+  return /\/Stream\.(?:ass|ssa)(?:[?#]|$)/i.test(rawUrl.trim());
+}
 
 export function isPgsSubtitleStream(stream: MediaStream | undefined): boolean {
   return Boolean(
@@ -87,6 +102,19 @@ export function resolveSubtitleDeliveryMode(
   // Explicit server burn-in takes precedence over all client overlays.
   if (stream?.DeliveryMethod === 'Encode') {
     return { mode: 'burn', streamIndex };
+  }
+
+  // Client-side External ASS/SSA when available and circuit breaker is intact.
+  const externalAssUrl =
+    session.externalAssSubtitles?.[streamIndex] ??
+    (isAssSubtitleStream(stream) &&
+    stream?.DeliveryMethod === 'External' &&
+    isAssDeliveryPath(stream.DeliveryUrl)
+      ? resolveDeliveryUrl(stream.DeliveryUrl, context)
+      : undefined);
+
+  if (externalAssUrl && !isClientASSDisabled()) {
+    return { mode: 'ass', streamIndex, url: externalAssUrl, isHlsManifestBound: false };
   }
 
   // Client-side External PGS (.sup) when available and circuit breaker is intact.
@@ -211,7 +239,7 @@ export function planSubtitleSwitch(
     };
   }
 
-  if ((to.mode === 'vtt' || to.mode === 'pgs') && !to.url) {
+  if ((to.mode === 'vtt' || to.mode === 'ass' || to.mode === 'pgs') && !to.url) {
     return {
       from,
       to,
@@ -237,6 +265,7 @@ export function planSubtitleSwitch(
 export class SubtitleController {
   private readonly session: PlaybackSession;
   private readonly context: SubtitleResolutionContext;
+  private assFallbackTriggered = false;
   private pgsFallbackTriggered = false;
 
   constructor(session: PlaybackSession, context: SubtitleResolutionContext = {}) {
@@ -253,6 +282,20 @@ export class SubtitleController {
     toIndex: number | undefined,
   ): SubtitleSwitchDecision {
     return planSubtitleSwitch(this.session, fromIndex, toIndex, this.context);
+  }
+
+  /**
+   * Trips the session-scoped ASS circuit breaker and triggers fallback
+   * renegotiation at most once for this playback session.
+   */
+  tripAssCircuitBreaker(onRenegotiate: () => void): boolean {
+    disableClientASS();
+    if (this.assFallbackTriggered) {
+      return false;
+    }
+    this.assFallbackTriggered = true;
+    onRenegotiate();
+    return true;
   }
 
   /**

@@ -245,3 +245,78 @@ test('SubtitleController.tripPgsCircuitBreaker disables client PGS, renegotiates
 
   resetClientSubtitleCircuitBreakers();
 });
+
+test('External ASS/SSA tracks resolve to mode ass, switch in-place with Off/VTT/PGS, and trip circuit breaker once', () => {
+  resetClientSubtitleCircuitBreakers();
+  const base = makeSession();
+  const session: PlaybackSession = {
+    ...base,
+    source: {
+      ...base.source,
+      MediaStreams: [
+        ...(base.source.MediaStreams ?? []),
+        {
+          Index: 8,
+          Type: 'Subtitle',
+          Codec: 'ass',
+          Language: 'jpn',
+          IsTextSubtitleStream: true,
+          DeliveryMethod: 'External',
+          DeliveryUrl: '/emby/Videos/item-1/src-1/Subtitles/8/0/Stream.ass',
+        },
+        {
+          Index: 9,
+          Type: 'Subtitle',
+          Codec: 'ssa',
+          Language: 'chi',
+          IsTextSubtitleStream: true,
+          DeliveryMethod: 'External',
+          DeliveryUrl: '/emby/Videos/item-1/src-1/Subtitles/9/0/Stream.ssa',
+        },
+        {
+          Index: 10,
+          Type: 'Subtitle',
+          Codec: 'ass',
+          Language: 'eng',
+          IsTextSubtitleStream: true,
+          DeliveryMethod: 'External',
+          DeliveryUrl: '/emby/Videos/item-1/src-1/Subtitles/10/0/Stream.vtt',
+        },
+      ],
+    },
+    externalAssSubtitles: {
+      8: 'https://goby.local/emby/Videos/item-1/src-1/Subtitles/8/0/Stream.ass?goby_ticket=t1',
+      9: 'https://goby.local/emby/Videos/item-1/src-1/Subtitles/9/0/Stream.ssa?goby_ticket=t1',
+    },
+  };
+
+  const controller = new SubtitleController(session);
+  assert.deepEqual(controller.resolve(8), {
+    mode: 'ass',
+    streamIndex: 8,
+    url: 'https://goby.local/emby/Videos/item-1/src-1/Subtitles/8/0/Stream.ass?goby_ticket=t1',
+    isHlsManifestBound: false,
+  });
+  assert.equal(controller.resolve(9).mode, 'ass');
+  assert.equal(controller.resolve(10).mode, 'vtt');
+
+  for (const [from, to] of [
+    [-1, 8],
+    [8, 9],
+    [9, 3],
+    [3, 8],
+    [8, 5],
+    [8, -1],
+  ] as const) {
+    const decision = controller.planSwitch(from, to);
+    assert.equal(decision.canSwitchInPlace, true, `expected ${from} -> ${to} in-place`);
+    assert.equal(decision.requiresRenegotiation, false);
+  }
+
+  let renegotiateCalls = 0;
+  assert.equal(controller.tripAssCircuitBreaker(() => { renegotiateCalls += 1; }), true);
+  assert.equal(controller.tripAssCircuitBreaker(() => { renegotiateCalls += 1; }), false);
+  assert.equal(renegotiateCalls, 1);
+  assert.notEqual(controller.resolve(8).mode, 'ass');
+  resetClientSubtitleCircuitBreakers();
+});
