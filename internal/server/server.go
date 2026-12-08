@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -76,6 +77,7 @@ type Server struct {
 	taskStore                     *tasks.Store
 	taskManager                   *tasks.Manager
 	settings                      *settings.Store
+	settingsSnapCache             atomic.Pointer[requestSettingsSnapshot]
 	serverPolicy                  *settings.ServerPolicyStore
 	restartController             *adminRestartController
 	updates                       *updates.Service
@@ -617,6 +619,13 @@ func nextRequestID() string {
 	return httpcore.NextRequestID()
 }
 
+var (
+	headerNosniff    = []string{"nosniff"}
+	headerSameOrigin = []string{"same-origin"}
+	headerDeny       = []string{"DENY"}
+	headerNoStore    = []string{"no-store"}
+)
+
 func (s *Server) middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r = compatibilityNamespace(r)
@@ -624,21 +633,27 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 		ctx := context.WithValue(r.Context(), requestIDKey, requestID)
 		r = r.WithContext(ctx)
 		loggedRequest := r
-		response, completeRequest := s.beginRequestLogging(w, loggedRequest)
+		response := acquireRequestLogWriter(w)
+		surface := s.observability.beginRequest(r.URL.Path)
 		w = response
-		defer completeRequest()
-		w.Header().Set("X-Request-Id", requestID)
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Referrer-Policy", "same-origin")
-		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Cache-Control", "no-store")
+		defer func() {
+			s.finishRequestLogging(response, loggedRequest, surface, requestID, recover())
+		}()
+		hdr := w.Header()
+		hdr["X-Request-Id"] = []string{requestID}
+		hdr["X-Content-Type-Options"] = headerNosniff
+		hdr["Referrer-Policy"] = headerSameOrigin
+		hdr["X-Frame-Options"] = headerDeny
+		hdr["Cache-Control"] = headerNoStore
 		var finishPolicy func()
 		var policyAllowed bool
 		r, finishPolicy, policyAllowed = s.admitServerPolicy(w, r)
 		if !policyAllowed {
 			return
 		}
-		defer finishPolicy()
+		if finishPolicy != nil {
+			defer finishPolicy()
+		}
 		if r != loggedRequest {
 			// Policy admission may clone the request. Copy only the mux pattern;
 			// normal policy cleanup cancels the clone's context after dispatch.

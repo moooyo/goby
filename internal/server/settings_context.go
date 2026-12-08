@@ -36,10 +36,13 @@ type requestSettingsSnapshot struct {
 	hardwareFallbackUnavailable bool
 }
 
-func (s *Server) currentSettingsSnapshot() requestSettingsSnapshot {
+func (s *Server) currentSettingsSnapshotPtr() *requestSettingsSnapshot {
 	if s.settings != nil {
 		snapshot := s.settings.ValueSnapshot()
-		return requestSettingsSnapshot{Revision: snapshot.Revision, Effective: snapshot.Effective,
+		if cached := s.settingsSnapCache.Load(); cached != nil && cached.Revision == snapshot.Revision {
+			return cached
+		}
+		built := &requestSettingsSnapshot{Revision: snapshot.Revision, Effective: snapshot.Effective,
 			DesiredNetwork: snapshot.DesiredNetwork, TranscodingMaxWidth: snapshot.Encoding.TranscodingMaxWidth,
 			HardwareSelection: snapshot.Hardware, Execution: snapshot.Execution, Transcoding: snapshot.Transcoding,
 			CodecConfigurations: snapshot.CodecConfigurations, CodecProfileLimits: snapshot.CodecProfileLimits,
@@ -48,6 +51,8 @@ func (s *Server) currentSettingsSnapshot() requestSettingsSnapshot {
 			EnableVideoPlaybackTranscoding: snapshot.EnableVideoPlaybackTranscoding,
 			EnableAudioPlaybackTranscoding: snapshot.EnableAudioPlaybackTranscoding,
 			EnablePlaybackRemuxing:         snapshot.EnablePlaybackRemuxing, ExtractionThreadCount: snapshot.ExtractionThreadCount}
+		s.settingsSnapCache.Store(built)
+		return built
 	}
 	// Direct handler fixtures may have no settings store. Production startup
 	// initializes the store before its request handler is exposed.
@@ -56,7 +61,7 @@ func (s *Server) currentSettingsSnapshot() requestSettingsSnapshot {
 		execution = transcode.DefaultExecutionOptions(s.cfg.Transcoding.Threads)
 	}
 	binding, _ := config.HTTPBindingDefaults(s.cfg.ListenAddress)
-	return requestSettingsSnapshot{DesiredNetwork: settings.NetworkValues{BindHost: binding.BindHost, HttpPort: binding.HttpPort}, hardwareFallback: s.cfg.Transcoding.Hardware, hardwareFallbackUnavailable: s.cfg.Transcoding.HardwareUnavailable, Execution: execution, Transcoding: settings.DefaultTranscodingPolicy(),
+	return &requestSettingsSnapshot{DesiredNetwork: settings.NetworkValues{BindHost: binding.BindHost, HttpPort: binding.HttpPort}, hardwareFallback: s.cfg.Transcoding.Hardware, hardwareFallbackUnavailable: s.cfg.Transcoding.HardwareUnavailable, Execution: execution, Transcoding: settings.DefaultTranscodingPolicy(),
 		CodecProfileLimits: s.cfg.Transcoding.CodecProfileLimits, DisableAssToText: s.cfg.Transcoding.DisableAssToText, Effective: settings.Values{
 			ServerName: s.cfg.ServerName, MaxBitrate: s.cfg.Transcoding.MaxBitrate,
 			MaxWidth: s.cfg.Transcoding.MaxWidth, MaxHeight: s.cfg.Transcoding.MaxHeight,
@@ -68,11 +73,18 @@ func (s *Server) currentSettingsSnapshot() requestSettingsSnapshot {
 		ExtractionThreadCount:          s.cfg.Transcoding.ResolvedExtractionThreadCount()}
 }
 
+func (s *Server) currentSettingsSnapshot() requestSettingsSnapshot {
+	return *s.currentSettingsSnapshotPtr()
+}
+
 func (s *Server) withSettingsSnapshot(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if _, exists := r.Context().Value(settingsSnapshotContextKey{}).(requestSettingsSnapshot); !exists {
-			snapshot := s.currentSettingsSnapshot()
-			r = r.WithContext(context.WithValue(r.Context(), settingsSnapshotContextKey{}, snapshot))
+		ctx := r.Context()
+		if _, exists := ctx.Value(settingsSnapshotContextKey{}).(*requestSettingsSnapshot); !exists {
+			if _, valExists := ctx.Value(settingsSnapshotContextKey{}).(requestSettingsSnapshot); !valExists {
+				snapshot := s.currentSettingsSnapshotPtr()
+				r = r.WithContext(context.WithValue(ctx, settingsSnapshotContextKey{}, snapshot))
+			}
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -83,6 +95,13 @@ func (s *Server) requestSettings(r *http.Request) requestSettingsSnapshot {
 }
 
 func (s *Server) settingsForContext(ctx context.Context) requestSettingsSnapshot {
+	if ptr, exists := ctx.Value(settingsSnapshotContextKey{}).(*requestSettingsSnapshot); exists && ptr != nil {
+		snapshot := *ptr
+		if snapshot.Transcoding == (settings.TranscodingPolicy{}) {
+			snapshot.Transcoding = settings.DefaultTranscodingPolicy()
+		}
+		return snapshot
+	}
 	if snapshot, exists := ctx.Value(settingsSnapshotContextKey{}).(requestSettingsSnapshot); exists {
 		// Older direct handler fixtures do not carry managed policy. A resolved
 		// production policy always has a positive downmix multiplier.

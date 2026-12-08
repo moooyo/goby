@@ -347,9 +347,38 @@ func (state *scanState) validateExistingBatchAuthorityAndState(tx pgx.Tx, items 
 		return nil, errScanBatchFallback
 	}
 
-	// Lock all target items and verify stored-source continuity in one query.
-	rows, err := tx.Query(state.task.ctx,
-		"SELECT "+storedFileColumns+", ("+ordinaryItemSQL("items")+") FROM items WHERE id = ANY($1::text[]) AND library_id = $2 FOR UPDATE OF items",
+	// Lock all target items and verify stored-source continuity in one query,
+	// materializing settings/table-emptiness flags once per batch.
+	rows, err := tx.Query(state.task.ctx, `WITH pf AS MATERIALIZED (
+		SELECT
+			(SELECT sort_remove_words FROM managed_settings WHERE id = 1) AS sort_remove_words,
+			(SELECT cardinality(sort_remove_words) > 0 FROM managed_settings WHERE id = 1) AS has_sort_remove_words,
+			EXISTS(SELECT 1 FROM item_theme_resources LIMIT 1) AS has_themes,
+			EXISTS(SELECT 1 FROM item_extra_resources LIMIT 1) AS has_extras,
+			EXISTS(SELECT 1 FROM item_images LIMIT 1) AS has_images,
+			EXISTS(SELECT 1 FROM local_metadata_ingest WHERE import_nfo LIMIT 1) AS has_nfo_ingest
+	)
+	SELECT i.id, i.root_id, i.relative_path, i.file_identity, i.file_size, i.modified_at, i.media,
+		COALESCE(i.parent_id, ''), i.path, i.name, i.type,
+		i.sort_name, i.overview, i.index_number, i.parent_index_number,
+		i.local_metadata, i.local_metadata_hash, i.local_metadata_path,
+		(SELECT jsonb_build_object(
+			'Name', ms.automatic->'Name',
+			'SortName', ms.automatic->'SortName',
+			'Overview', ms.automatic->'Overview',
+			'IndexNumber', ms.automatic->'IndexNumber',
+			'ParentIndexNumber', ms.automatic->'ParentIndexNumber',
+			'ScanSortName', CASE WHEN ms.automatic_sort_name_explicit THEN COALESCE(ms.automatic->>'SortName', '')
+				ELSE CASE WHEN pf.has_sort_remove_words THEN goby_generated_sort_name(ms.automatic->>'Name', pf.sort_remove_words) END END)
+		 FROM item_metadata_state ms WHERE ms.item_id = i.id),
+		(pf.has_images AND EXISTS(SELECT 1 FROM item_images im WHERE im.item_id = i.id)),
+		(pf.has_nfo_ingest AND i.type IN ('Episode','Movie') AND EXISTS(SELECT 1 FROM local_metadata_ingest q WHERE q.item_id = i.id AND q.import_nfo)),
+		(NOT (pf.has_themes AND EXISTS(SELECT 1 FROM item_theme_resources role WHERE role.resource_item_id = i.id))
+		 AND NOT (pf.has_extras AND EXISTS(SELECT 1 FROM item_extra_resources role WHERE role.resource_item_id = i.id)))
+	FROM items i
+	CROSS JOIN pf
+	WHERE i.id = ANY($1::text[]) AND i.library_id = $2
+	FOR UPDATE OF i`,
 		ids, state.library.ID)
 	if err != nil {
 		return nil, err

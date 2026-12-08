@@ -39,11 +39,13 @@ type scanWalkContext struct {
 	subtitleDirectories       map[string]*subtitleDirectoryIndex
 	activeDirs                map[string]*scannedDirectoryLease
 	virtualFolders            map[string]scannedVirtualFolder
-	prefetchedFoldersByParent map[string]map[string]prefetchedFolder
-	prefetchedFilesByParent   map[string]map[string]prefetchedFile
-	rootPrefetchAttempted     bool
-	rootFoldersPrefetched     bool
-	rootFilesPrefetched       bool
+	prefetchedFoldersByParent     map[string]map[string]prefetchedFolder
+	prefetchedFilesByParent       map[string]map[string]prefetchedFile
+	prefetchedForceProbeFiles     map[string]storedFile
+	rootPrefetchAttempted         bool
+	rootFoldersPrefetched         bool
+	rootFilesPrefetched           bool
+	rootForceProbeFilesPrefetched bool
 	walkIO                    *PrimaryRootIO
 	walkRow                   rootBindingRow
 }

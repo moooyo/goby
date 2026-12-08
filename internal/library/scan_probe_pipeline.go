@@ -178,7 +178,8 @@ func (window *scanProbeWindow) flushReady() error {
 }
 
 func (window *scanProbeWindow) batchLimit() int {
-	if window != nil && window.state != nil && window.state.emptyAtStart {
+	if window != nil && window.state != nil &&
+		(window.state.emptyAtStart || (window.state.task != nil && window.state.task.job.ForceProbe)) {
 		return scanPublishBatchLimit
 	}
 	return scanProbeWindowLimit

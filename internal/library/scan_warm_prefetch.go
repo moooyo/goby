@@ -19,7 +19,39 @@ import (
 
 const maxWarmPrefetchEntries = 4096
 const maxWarmPrefetchRootEntries = 65536
+const maxForceProbePrefetchFiles = 16384
 const maxWarmPrefetchCachedParents = 64
+
+const forceProbePrefetchRootFilesSQL = `WITH pf AS MATERIALIZED (
+	SELECT
+		(SELECT sort_remove_words FROM managed_settings WHERE id = 1) AS sort_remove_words,
+		(SELECT cardinality(sort_remove_words) > 0 FROM managed_settings WHERE id = 1) AS has_sort_remove_words,
+		EXISTS(SELECT 1 FROM item_theme_resources LIMIT 1) AS has_themes,
+		EXISTS(SELECT 1 FROM item_extra_resources LIMIT 1) AS has_extras,
+		EXISTS(SELECT 1 FROM item_images LIMIT 1) AS has_images,
+		EXISTS(SELECT 1 FROM local_metadata_ingest WHERE import_nfo LIMIT 1) AS has_nfo_ingest
+)
+SELECT i.id, i.root_id, i.relative_path, i.file_identity, i.file_size, i.modified_at, i.media,
+	COALESCE(i.parent_id, ''), i.path, i.name, i.type,
+	i.sort_name, i.overview, i.index_number, i.parent_index_number,
+	i.local_metadata, i.local_metadata_hash, i.local_metadata_path,
+	(SELECT jsonb_build_object(
+		'Name', ms.automatic->'Name',
+		'SortName', ms.automatic->'SortName',
+		'Overview', ms.automatic->'Overview',
+		'IndexNumber', ms.automatic->'IndexNumber',
+		'ParentIndexNumber', ms.automatic->'ParentIndexNumber',
+		'ScanSortName', CASE WHEN ms.automatic_sort_name_explicit THEN COALESCE(ms.automatic->>'SortName', '')
+			ELSE CASE WHEN pf.has_sort_remove_words THEN goby_generated_sort_name(ms.automatic->>'Name', pf.sort_remove_words) END END)
+	 FROM item_metadata_state ms WHERE ms.item_id = i.id),
+	(pf.has_images AND EXISTS(SELECT 1 FROM item_images im WHERE im.item_id = i.id)),
+	(pf.has_nfo_ingest AND i.type IN ('Episode','Movie') AND EXISTS(SELECT 1 FROM local_metadata_ingest q WHERE q.item_id = i.id AND q.import_nfo)),
+	(NOT (pf.has_themes AND EXISTS(SELECT 1 FROM item_theme_resources role WHERE role.resource_item_id = i.id))
+	 AND NOT (pf.has_extras AND EXISTS(SELECT 1 FROM item_extra_resources role WHERE role.resource_item_id = i.id)))
+FROM items i
+CROSS JOIN pf
+WHERE i.root_id = $1 AND NOT i.is_folder AND i.relative_path <> ''
+LIMIT $2`
 
 type cachedDirLookahead struct {
 	info    os.FileInfo
@@ -514,6 +546,46 @@ func (state *scanState) prefetchRootCatalog() {
 				state.rootFilesPrefetched = true
 				imageItemIDs = append(imageItemIDs, fileImageIDs...)
 				subtitleItemIDs = append(subtitleItemIDs, fileSubIDs...)
+			}
+		}
+	} else {
+		// ForceProbe=true still re-probes every file, so prefetch ordinary storedFile
+		// snapshots once per root (bounded by maxForceProbePrefetchFiles) to avoid
+		// O(N) per-file findStoredFileForRole round-trips before probing.
+		var rows pgx.Rows
+		var err error
+		if cachedStmt {
+			rows, err = state.store.pool.Query(state.task.ctx, forceProbePrefetchRootFilesSQL, pgx.QueryExecModeCacheStatement,
+				state.root.id, maxForceProbePrefetchFiles+1)
+		} else {
+			rows, err = state.store.pool.Query(state.task.ctx, forceProbePrefetchRootFilesSQL,
+				state.root.id, maxForceProbePrefetchFiles+1)
+		}
+		if err == nil {
+			byRel := make(map[string]storedFile)
+			count := 0
+			scanFailed := false
+			for rows.Next() {
+				count++
+				if count > maxForceProbePrefetchFiles {
+					break
+				}
+				stored, scanErr := readStoredFile(scannedRoleRow{row: rows})
+				if errors.Is(scanErr, errScannedMediaRoleConflict) {
+					// Leave non-ordinary rows uncached so findStoredFileForRole enforces
+					// exact role conflict rejection on disk encounter.
+					continue
+				}
+				if scanErr != nil {
+					scanFailed = true
+					break
+				}
+				byRel[stored.relativePath] = stored
+			}
+			rows.Close()
+			if !scanFailed && rows.Err() == nil && count <= maxForceProbePrefetchFiles {
+				state.prefetchedForceProbeFiles = byRel
+				state.rootForceProbeFilesPrefetched = true
 			}
 		}
 	}

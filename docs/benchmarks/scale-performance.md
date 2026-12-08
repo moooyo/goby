@@ -642,3 +642,25 @@ Key optimizations landed:
 - **Task-owned scan cancellation fix** (`internal/library/task_scans.go`): included `j.cancel_requested` in `lockTaskScanRelationSingleQuerySQL` so durable cancellation flags on `scan_jobs` are always observed at progress checkpoints.
 - **Zero-allocation `?goby_ticket` verification & native fMP4 hot path** (`internal/server/media_ticket.go`, `internal/server/hls_http.go`, `internal/server/hls_native_multiaudio_http.go`, `internal/hlsruntime/native_segment_ring.go`): added a bounded 16-shard × 64-entry verified-ticket cache inside `mediaTicketSigner` (enforcing live expiry & path-prefix checks on every hit), eliminated double query parsing in `requireEmbyOrMediaTicket`, replaced `url.ParseQuery`/`strings.ToLower`/`strings.Split` on the unescaped fast path with zero-allocation byte scanners, precomputed audio `segTrackMode`, added `NativeSegmentRing.Peek` to skip `openSource` and `context.AfterFunc` allocations on warm segment hits, and avoided redundant LRU pointer relinking when already MRU.
 
+### 15G. Middleware / `beginHLS` Fast Path (>100k RPS) & 10,000-File Scale Benchmarks (`2026-12-09`)
+
+Measured on `test-env` (`12` x86\_64 CPU cores, Linux `6.12.0`, Go `1.27.4`, local ephemeral PostgreSQL `17`, local synthetic fixtures, zero NAS access):
+
+| Workload (`test-env`, local synthetic fixtures, zero NAS access) | Metric | Previous | After | Delta |
+| --- | --- | ---: | ---: | ---: |
+| **64-Concurrency Native fMP4 Continuous Random Seek** (`5 s`, `64` client IPs, `?goby_ticket`) | Throughput | `96,328.4 req/s` (`64,880.1` orig) | **`101,175.5 req/s`** (`505,944` reqs) | **`+5.0%` (`+55.9%` vs orig)** |
+| | Go CPU / Request | `0.0417 ms/req` (`0.0762` orig) | **`0.0371 ms/req`** (`18.795 s`) | **`-11.0%` (`-51.3%` / `2.05×` vs orig)** |
+| | Latency p50 / p95 / p99 | `0.06` / `2.42` / `3.34 ms` | **`0.04`** / **`2.33`** / **`3.37 ms`** | **`-33.3%` p50 (`-78.9%` vs orig)** |
+| **10,000-File Cold Scan** (`5,000` movies in dirs + `5,000` TV episodes, `10,000` probes) | Throughput / Wall / Heap | — | **`1,771.1 files/s`** (`5.646 s`, `8.1 MiB` heap) | Linear scaling from 2k → 10k |
+| **10,000-File Warm No-Change Rescan** (`0` probes) | Throughput / Wall / Heap | — | **`3,186.8 files/s`** (`3.138 s`, `26.2 MiB` heap) | `items idx=10`, `managed_settings idx=8` |
+| **10,000-File 1% Incremental Delta Rescan** (`+50` new, `50` modified, `100` probes) | Throughput / Wall / Heap | — | **`2,803.2 files/s`** (`3.585 s`, `9.1 MiB` heap) | Exact `100` probes (`0` wasted on 9,950 unchanged) |
+| **10,000-File `ForceProbe=true` Rescan** (`10,050` probes) | Throughput / Wall | `701.1 files/s` (`14.334 s`) | **`1,910.8 files/s` (`5.260 s`)** | **`2.73×` faster (`-63.3%` wall; `19.8×` vs `96.5` orig)** |
+| | Go Process CPU / Heap | `9.143 s` / `9.5 MiB` | **`5.095 s` / `19.6 MiB`** | **`-44.3%` CPU**, **`-97.7%` `managed_settings` idx (`20,994 → 484`)** |
+
+Key optimizations & scale observations:
+
+- **Middleware & `beginHLS` hot-path allocation reduction** (`internal/server/server.go`, `internal/server/settings_context.go`, `internal/server/request_logging.go`, `internal/server/admin_server_policy.go`, `internal/server/hls_native_multiaudio_http.go`): cached immutable `*requestSettingsSnapshot` pointers by revision in `atomic.Pointer` (removing per-request ~500 B struct boxing), pooled `requestLogWriter` via `sync.Pool` and skipped `slog.Attr` slice construction when info logging is disabled (stack-backing `[8]slog.Attr` when enabled), pre-canonicalized static security headers, reused a package-level no-op policy releaser, and added `tryServeNativeMultiAudioArtifactFast` to serve authorized RAM-cached `init.mp4` and `NativeSegmentRing.Peek` segments without creating 2-minute runtime timers, `context.AfterFunc` watchers, or `ResponseController` deadline calls (while keeping `s.hls.enter()`, `s.hls.slots`, and authorization identical).
+- **10K `ForceProbe=true` root prefetch & 64-item batching** (`internal/library/scan_warm_prefetch.go`, `internal/library/scan_state.go`, `internal/library/scan.go`, `internal/library/scan_probe_pipeline.go`, `internal/library/scan_publish_existing_batch.go`): added bounded `forceProbePrefetchRootFilesSQL` (up to `16,384` files/root with materialized flags CTE, consuming entries as scanned to bound heap), materialized flags inside `validateExistingBatchAuthorityAndState`, and enabled `scanPublishBatchLimit` (`64`) for `ForceProbe=true` scans (raising 10K `ForceProbe` from `701` to `1,911 files/s`).
+- **10K reconciliation scale observation**: a single movies root with `5,000` subdirectories hits the reconciliation directory observation budget (`error_class=evidence_budget`) and conservatively retains missing catalog records rather than deleting unverified paths. Raising or streaming reconciliation evidence across >4,096 subdirectories is a clear future target for multi-ten-thousand-folder flat roots.
+
+

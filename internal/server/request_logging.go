@@ -7,11 +7,27 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/moooyo/goby/internal/diagnostics"
 	"github.com/moooyo/goby/internal/subtitlecache"
 )
+
+var requestLogWriterPool = sync.Pool{
+	New: func() any { return new(requestLogWriter) },
+}
+
+func acquireRequestLogWriter(w http.ResponseWriter) *requestLogWriter {
+	rw := requestLogWriterPool.Get().(*requestLogWriter)
+	*rw = requestLogWriter{writer: w, started: time.Now()}
+	return rw
+}
+
+func releaseRequestLogWriter(rw *requestLogWriter) {
+	*rw = requestLogWriter{}
+	requestLogWriterPool.Put(rw)
+}
 
 // requestLogWriter counts only bytes accepted by ResponseWriter. Bytes written
 // directly after Hijack belong to the upgraded protocol and are not included.
@@ -121,28 +137,33 @@ func (w *requestLogWriter) recordExternalWrite(status int, written int64, err er
 // but before any early response or recovery defer. The returned completion
 // function must itself be deferred so escaped panic values are rethrown intact.
 func (s *Server) beginRequestLogging(w http.ResponseWriter, r *http.Request) (*requestLogWriter, func()) {
-	response := &requestLogWriter{writer: w, started: time.Now()}
+	response := acquireRequestLogWriter(w)
 	surface := s.observability.beginRequest(r.URL.Path)
 	return response, func() {
-		recovered := recover()
-		if recovered != nil {
-			response.markAborted()
-		}
-		outcome := "completed"
-		switch {
-		case response.aborted:
-			outcome = "aborted"
-		case r.Context().Err() != nil:
-			outcome = "cancelled"
-		case response.failed:
-			outcome = "aborted"
-		}
-		status := response.status
-		if status == 0 && outcome != "aborted" {
-			status = http.StatusOK
-		}
-		elapsed := time.Since(response.started)
-		s.observability.finishRequest(surface, status, response.bytes, elapsed)
+		s.finishRequestLogging(response, r, surface, "", recover())
+	}
+}
+
+func (s *Server) finishRequestLogging(response *requestLogWriter, r *http.Request, surface httpSurface, requestID string, recovered any) {
+	if recovered != nil {
+		response.markAborted()
+	}
+	outcome := "completed"
+	switch {
+	case response.aborted:
+		outcome = "aborted"
+	case r.Context().Err() != nil:
+		outcome = "cancelled"
+	case response.failed:
+		outcome = "aborted"
+	}
+	status := response.status
+	if status == 0 && outcome != "aborted" {
+		status = http.StatusOK
+	}
+	elapsed := time.Since(response.started)
+	s.observability.finishRequest(surface, status, response.bytes, elapsed)
+	if s.log != nil && s.log.Enabled(context.Background(), slog.LevelInfo) {
 		route := r.Pattern
 		if route == "" {
 			route = "unmatched"
@@ -152,12 +173,16 @@ func (s *Server) beginRequestLogging(w http.ResponseWriter, r *http.Request) (*r
 				route = "cors"
 			}
 		}
-		attrs := []slog.Attr{
+		var attrsBuf [8]slog.Attr
+		attrs := append(attrsBuf[:0],
 			slog.String("route", route), slog.Int64("duration_ms", elapsed.Milliseconds()),
 			slog.Int64("bytes", response.bytes), slog.String("outcome", outcome),
+		)
+		if requestID == "" {
+			requestID, _ = r.Context().Value(requestIDKey).(string)
 		}
-		if id, ok := r.Context().Value(requestIDKey).(string); ok {
-			attrs = append(attrs, slog.String("request_id", id))
+		if requestID != "" {
+			attrs = append(attrs, slog.String("request_id", requestID))
 		}
 		if status != 0 {
 			attrs = append(attrs, slog.Int("status", status))
@@ -167,18 +192,19 @@ func (s *Server) beginRequestLogging(w http.ResponseWriter, r *http.Request) (*r
 			http.MethodDelete, http.MethodOptions, http.MethodConnect, http.MethodTrace:
 			attrs = append(attrs, slog.String("method", r.Method))
 		}
-		if s.log != nil {
+		if response.subtitle != nil {
 			attrs = response.subtitle.Append(attrs, response.started)
-			// Request cancellation must not suppress its final diagnostic record.
-			// No request context, URL, headers, body, or error text reaches logging.
-			logCtx := context.Background()
-			if outcome == "completed" && status >= http.StatusOK && status < http.StatusMultipleChoices && response.subtitle == nil {
-				logCtx = diagnostics.WithAsyncAccessLog(logCtx)
-			}
-			s.log.LogAttrs(logCtx, slog.LevelInfo, "request completed", attrs...)
 		}
-		if recovered != nil {
-			panic(recovered)
+		// Request cancellation must not suppress its final diagnostic record.
+		// No request context, URL, headers, body, or error text reaches logging.
+		logCtx := context.Background()
+		if outcome == "completed" && status >= http.StatusOK && status < http.StatusMultipleChoices && response.subtitle == nil {
+			logCtx = diagnostics.WithAsyncAccessLog(logCtx)
 		}
+		s.log.LogAttrs(logCtx, slog.LevelInfo, "request completed", attrs...)
+	}
+	releaseRequestLogWriter(response)
+	if recovered != nil {
+		panic(recovered)
 	}
 }

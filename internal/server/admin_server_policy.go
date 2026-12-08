@@ -248,13 +248,15 @@ func (s *Server) adminRestart(w http.ResponseWriter, r *http.Request) {
 	time.AfterFunc(250*time.Millisecond, controller.request)
 }
 
+func noopServerPolicyFinish() {}
+
 // admitServerPolicy runs before CORS, authentication and WebSocket dispatch.
 // Health checks remain usable by the deployment without exposing media or
 // account data. All application endpoints, including ping and static assets,
 // share the access boundary.
 func (s *Server) admitServerPolicy(w http.ResponseWriter, r *http.Request) (*http.Request, func(), bool) {
 	if s.serverPolicy == nil || r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
-		return r, func() {}, true
+		return r, noopServerPolicyFinish, true
 	}
 	address := s.policyClientAddress(r)
 	boundedPolicyMutation := r.Method == http.MethodPut && r.URL.Path == "/admin/v1/server-policy" ||
@@ -265,10 +267,10 @@ func (s *Server) admitServerPolicy(w http.ResponseWriter, r *http.Request) (*htt
 		// recheck the current ACL after locking their policy row in the same
 		// transaction. Namespace aliases are canonicalized before admission.
 		if s.serverPolicy.Snapshot().Allows(address) {
-			return r, func() {}, true
+			return r, noopServerPolicyFinish, true
 		}
 		apiError(w, r, http.StatusForbidden, "remote_access_disabled", "Remote access is disabled for this client address.")
-		return r, func() {}, false
+		return r, nil, false
 	}
 	ctx, release, allowed := s.serverPolicy.Watch(r.Context(), address)
 	if !allowed {

@@ -2039,6 +2039,14 @@ func (state *scanState) findStoredFileForRole(relative string, info os.FileInfo,
 		// path or inode; skip both guaranteed-miss pooled lookups on cold scans.
 		return storedFile{}, nil
 	}
+	if role == scannedRoleOrdinary && state.rootForceProbeFilesPrefetched {
+		if cached, ok := state.prefetchedForceProbeFiles[relative]; ok {
+			delete(state.prefetchedForceProbeFiles, relative)
+			if state.scannedIDAvailable(cached.id, relative, role) {
+				return cached, nil
+			}
+		}
+	}
 	// Reject a permanent opposite role before claims or JSON decoding, including
 	// inactive resources whose pathname must never acquire a fresh identity.
 	var mode pgx.QueryExecMode
