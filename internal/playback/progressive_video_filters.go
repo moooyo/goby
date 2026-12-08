@@ -114,7 +114,13 @@ func selectVideoProcessingHardware(plan *transcode.Plan) {
 			// picture submission. The verified AMD path uses Vulkan YADIF.
 			f.Backend = "vulkan"
 		} else if f.SourceBitDepth != 0 {
-			f.Backend = "vulkan"
+			if decode == "vaapi" && encode == "vaapi" {
+				// Progressive 10-bit SDR stays entirely in GPU memory via scale_vaapi
+				// without Vulkan init or hwdownload/hwupload CPU round-trips.
+				f.Backend = "vaapi"
+			} else {
+				f.Backend = "vulkan"
+			}
 		}
 		return
 	}

@@ -18,6 +18,7 @@ let state;
 
 function reset() {
   const catalogue = createCatalogue();
+  unknownRequests.length = 0;
   state = { ...catalogue, user: createUser(), events: [], requests: [], failures: {}, empty: false, display: {}, preferenceRevision: 1, unknownRequests };
   manualDemo?.configureManualDemo(state);
 }

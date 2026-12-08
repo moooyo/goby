@@ -147,6 +147,28 @@ func TestVAAPIZeroCopyFilterSDRResizeAndDeinterlace(t *testing.T) {
 		}
 	})
 
+	t.Run("10-bit SDR source to 8-bit H.264 zero-copy resize", func(t *testing.T) {
+		p := commandPlan()
+		p.VideoCodec = "h264"
+		p.Width, p.Height = 1920, 1080
+		p.VideoFilters = VideoFilters{Backend: "vaapi", SourceBitDepth: 10}
+		p.Hardware = Hardware{Decode: "vaapi", Encode: "vaapi", Device: "/dev/dri/renderD128"}
+		if err := ValidatePlan(p); err != nil {
+			t.Fatalf("ValidatePlan rejected 10-bit SDR VAAPI zero-copy plan: %v", err)
+		}
+		args, err := BuildArgs(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		filter := args[slices.Index(args, "-vf")+1]
+		if filter != "scale_vaapi=w=1920:h=1080:format=nv12" {
+			t.Fatalf("unexpected 10-bit SDR to 8-bit VAAPI zero-copy filter: %q", filter)
+		}
+		if strings.Contains(filter, "hwdownload") || strings.Contains(filter, "hwupload") || slices.Contains(args, "vulkan=gobyvk@gobydrm") {
+			t.Fatalf("10-bit SDR VAAPI zero-copy must not use Vulkan or CPU round-trip: %v", args)
+		}
+	})
+
 	t.Run("deinterlace tff with resize", func(t *testing.T) {
 		p := commandPlan()
 		p.Width, p.Height = 1280, 720

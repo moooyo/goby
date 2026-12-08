@@ -2,6 +2,7 @@ package playback
 
 import (
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/moooyo/goby/internal/media"
@@ -98,5 +99,31 @@ func TestModernMissingSampleDepthStillSelectsTenBitGPUInput(t *testing.T) {
 	vision.BitDepth = 0
 	if filters, reason := videoProcessingPlan(vision); reason != nil || filters.SourceBitDepth != 10 || filters.ToneMap != "dolbyvision" {
 		t.Fatalf("verified Dolby Vision relied on an absent bits_per_raw_sample report: %+v, %+v", filters, reason)
+	}
+}
+
+func TestVAAPI10BitProgressiveSDRSelectsVAAPIZeroCopyBackend(t *testing.T) {
+	source := progressiveVideoTestSource()
+	video := &source.Info.Streams[0]
+	video.Codec, video.PixelFormat, video.BitDepth = "hevc", "yuv420p10le", 10
+	video.VideoRange, video.VideoRangeKnown, video.InterlaceKnown = "SDR", true, true
+
+	limits := conversionTestLimits()
+	limits.Hardware = transcode.Hardware{Decode: "vaapi", Encode: "vaapi", Device: "/dev/dri/renderD128"}
+	plan := progressiveVideoTestPlan(t, source, progressiveVideoTestRequest(), limits).Plan
+	if plan.VideoFilters.Backend != "vaapi" || plan.VideoFilters.SourceBitDepth != 10 {
+		t.Fatalf("10-bit progressive SDR on VA-API did not select vaapi zero-copy backend: %+v", plan.VideoFilters)
+	}
+	if err := transcode.ValidatePlan(*plan); err != nil {
+		t.Fatalf("10-bit SDR VA-API zero-copy plan failed validation: %v", err)
+	}
+	args, err := transcode.BuildArgs(*plan)
+	if err != nil {
+		t.Fatalf("BuildArgs failed: %v", err)
+	}
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "scale_vaapi=") || !strings.Contains(joined, "format=nv12") ||
+		strings.Contains(joined, "hwdownload") || strings.Contains(joined, "hwupload") || strings.Contains(joined, "vulkan=gobyvk") {
+		t.Fatalf("10-bit progressive SDR VA-API plan did not emit zero-copy scale_vaapi: %v", args)
 	}
 }

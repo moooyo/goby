@@ -565,6 +565,34 @@ Measured on `2,000` seeded users (`{}` / `{"IsHidden":false}` / `{"IsHidden":tru
 | **`timeshift` zero-copy publish** (`internal/timeshift/storage_linux.go`, `2bdd396f`) | Per-root `cloneUnsupported` memoization + `32 MiB` `copy_file_range` chunks | Eliminates repeated `EOPNOTSUPP` `FICLONE` ioctls on `ext4`/`tmpfs` while preserving O(1) CoW reflink on `XFS`/`Btrfs` |
 | **OpenMetrics scrape render** (`/admin/v1/observability/metrics`) | **`12.4 KiB`** text payload | Zero external telemetry dependencies |
 
+### 15D. Real AMD Radeon `gfx1150` VA-API Zero-Copy (`scale_vaapi`) vs CPU Round-Trip (`homelab-pve`)
+
+Measured on `homelab-pve` (`10` CPU cores, Linux `7.0.2-6-pve`, AMD Radeon Graphics `radeonsi`/`gfx1150`, Mesa `25.0.7`, VA-API `1.22`, FFmpeg `7.1.5` inside hardened non-root `goby/backend:latest` with `deploy/oci/seccomp.amd.json` — zero `kcmp` warnings, local synthetic fixtures only, zero NAS access). Every output verified with `ffprobe` for codec/profile/dimensions/pixel format/packet count and `SSIM`/`PSNR` against CPU `swscale`:
+
+| Workload (Synthetic Local Media, VA-API HW Decode + Encode) | Path | Wall Time | Throughput (FPS) | Total CPU (`user+sys`) | CPU Reduction | Visual Parity (`OLD` vs `NEW`) |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| **1080p H.264 → 720p H.264** (`450` frames, 1 stream) | Old (`hwdownload+scale+hwupload`) | `0.962 s` | `467.8 fps` | `1.260 s` (`131.0%`) | — | — |
+| | **New (`scale_vaapi=1280:720:nv12`)** | `1.034 s` | `435.2 fps` | **`0.290 s`** (`28.0%`) | **`-77.0%` (`4.3×` less CPU)** | `SSIM 0.9966` / `PSNR 45.16 dB` |
+| **4K HEVC 10-bit → 1080p H.264 8-bit** (`300` frames, 1 stream) | Old (`hwdownload+scale+hwupload`) | `2.382 s` | `125.9 fps` | `4.520 s` (`189.8%`) | — | — |
+| | **New (`scale_vaapi=1920:1080:nv12`)** | **`1.744 s`** | **`172.0 fps`** (`1.37×`) | **`0.350 s`** (`20.1%`) | **`-92.3%` (`12.9×` less CPU)** | `SSIM 0.9954` / `PSNR 45.13 dB` |
+| **4K HEVC 10-bit → 1080p HEVC 10-bit** (`300` frames, 1 stream) | Old (`hwdownload+scale+hwupload`) | `2.850 s` | `105.3 fps` | `7.390 s` (`259.3%`) | — | — |
+| | **New (`scale_vaapi=1920:1080:p010le`)** | **`1.478 s`** | **`203.0 fps`** (`1.93×`) | **`0.350 s`** (`23.7%`) | **`-95.3%` (`21.1×` less CPU)** | `SSIM 0.9954` / `PSNR 46.23 dB` |
+| **4K HEVC 10-bit → 1080p AV1 8-bit** (`300` frames, 1 stream) | Old (`hwdownload+scale+hwupload`) | `2.453 s` | `122.3 fps` | `4.550 s` (`185.5%`) | — | — |
+| | **New (`scale_vaapi=1920:1080:nv12`, `av1_vaapi`)** | **`1.451 s`** | **`206.8 fps`** (`1.69×`) | **`0.480 s`** (`33.1%`) | **`-89.5%` (`9.5×` less CPU)** | Valid `av1 Main 1920x1080 yuv420p 300f` |
+| **4 Concurrent 1080p → 720p H.264** (`1,800` frames) | Old (`4×` CPU round-trip) | `3.866 s` | `465.6 fps` (`116.4/stream`) | `14.690 s` (`380.0%`) | — | — |
+| | **New (`4×` zero-copy `scale_vaapi`)** | **`3.720 s`** | **`483.9 fps`** (`121.0/stream`) | **`2.900 s`** (`78.0%`) | **`-80.3%` (`5.1×` less CPU)** | — |
+| **4 Concurrent 4K HEVC 10-bit → 1080p H.264** (`1,200` frames) | Old (`4×` CPU round-trip) | `8.924 s` | `134.5 fps` (`33.6/stream`) | `45.780 s` (`513.0%`) | — | — |
+| | **New (`4×` zero-copy `scale_vaapi`)** | **`7.775 s`** | **`154.3 fps`** (`38.6/stream`) | **`1.920 s`** (`24.7%`) | **`-95.8%` (`23.8×` less CPU)** | — |
+| **8 Concurrent 1080p → 720p H.264** (`3,600` frames) | Old (`8×` CPU round-trip) | `7.931 s` | `453.9 fps` (`56.7/stream`) | `19.350 s` (`244.0%`) | — | — |
+| | **New (`8×` zero-copy `scale_vaapi`)** | **`7.792 s`** | **`462.0 fps`** (`57.8/stream`) | **`3.110 s`** (`39.9%`) | **`-83.9%` (`6.2×` less CPU)** | — |
+
+Real hardware findings validated and incorporated from this run:
+
+- **10-bit progressive SDR zero-copy unlock** (`internal/playback/progressive_video_filters.go`, `internal/transcode/video_filters.go`): `selectVideoProcessingHardware` previously routed 10-bit SDR (`SourceBitDepth == 10`) to `Backend: "vulkan"`, bypassing `scale_vaapi` zero-copy even without HDR tone mapping, deinterlacing, or subtitle burn-in. Routing full VA-API (`decode == "vaapi" && encode == "vaapi"`) progressive 10-bit SDR to `Backend: "vaapi"` unlocks the measured `-92.3%` to `-95.8%` CPU savings above while preserving Vulkan for HDR tone mapping, Dolby Vision, AMD deinterlacing, subtitle burn-in, and software+device paths.
+- **AMD `deinterlace_vaapi` hardware confirmation**: Mesa `radeonsi` on `gfx1150` fails picture submission on `deinterlace_vaapi` (`Failed to start picture processing: 1`), confirming Goby's existing Vulkan YADIF routing for interlaced AMD sources (`progressive_video_filters.go:112`).
+- **`seccomp.amd.json` validation**: Zero `os_same_file_description` `kcmp` warnings across all single-stream and concurrent runs under non-root `uid=10001`.
+
+
 
 
 

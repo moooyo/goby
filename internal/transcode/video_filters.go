@@ -44,7 +44,7 @@ func ValidateVideoFilters(p Plan) error {
 			return invalid("software execution path")
 		}
 	case "vaapi":
-		if decode != "software" && decode != "vaapi" || encode != "software" && encode != "vaapi" || decode == "software" && encode == "software" || f.ToneMap != "" || f.Deinterlace == "" {
+		if decode != "software" && decode != "vaapi" || encode != "software" && encode != "vaapi" || decode == "software" && encode == "software" || f.ToneMap != "" || (f.Deinterlace == "" && !(decode == "vaapi" && encode == "vaapi" && f.SourceBitDepth != 0 && p.Subtitle.Mode != "burn")) {
 			return invalid("VAAPI execution path")
 		}
 	case "vulkan":

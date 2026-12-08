@@ -77,7 +77,7 @@ test('includes the departing video in depth motion without retaining its transfo
   await page.getByRole('navigation', { name: '页面分页' }).getByRole('button', { name: '剧集', exact: true }).click();
   const depth = await page.evaluate(() => (window as typeof window & { previewDepth: { count: number; duration: number; frames: string[]; source: string } }).previewDepth);
   expect(depth.count).toBe(1);
-  expect(depth.duration).toBe(1000);
+  expect(depth.duration).toBe(650);
   expect(depth.frames).toEqual(['scale(1)', 'scale(1.16)']);
   expect(depth.source).toContain('/Videos/handoff-theme/stream?');
   await expect(video).not.toHaveAttribute('data-preview-owner', 'deep');

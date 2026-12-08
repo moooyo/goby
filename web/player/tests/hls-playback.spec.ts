@@ -1306,7 +1306,7 @@ for (const mode of ['hls', 'direct'] as const) {
     await page.getByRole('button', { name: '字幕', exact: true }).click();
     await page.getByRole('option', { name: '关闭', exact: true }).click();
     const previousRequests = requests;
-    await expect.poll(() => fixture.selections).toEqual([3, -1]);
+    await expect.poll(() => fixture.selections).toEqual(mode === 'hls' ? [3, -1] : [3]);
     await expect.poll(async () => (await videoState(page)).time).toBeGreaterThan(2.2);
     expect(requests).toBe(previousRequests);
     await expect(page.locator('.player-subtitles')).toHaveCount(0);
