@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bind two pinned release files to a narrow Linux amd64 OCI build input."""
+"""Bind two pinned release files to a narrow Linux OCI build input (amd64 or arm64)."""
 
 import contextlib
 import hashlib
@@ -14,7 +14,12 @@ import sys
 BINARY_LIMIT = 128 * 1024 * 1024
 MANIFEST_LIMIT = 16 * 1024 * 1024
 OUTPUT_NAME = "oci-artifact-binding.json"
-TARGET = {"os": "linux", "arch": "amd64", "cgoEnabled": False}
+DEFAULT_ARCH = "amd64"
+ARCH_ELF_MACHINE = {
+    "amd64": 62,   # EM_X86_64
+    "arm64": 183,  # EM_AARCH64
+}
+TARGET = {"os": "linux", "arch": DEFAULT_ARCH, "cgoEnabled": False}
 
 
 class ArtifactError(Exception):
@@ -127,7 +132,13 @@ def invalid_constant(_value):
     raise ArtifactError("manifest_json_invalid")
 
 
-def validate_manifest(content, binary):
+def target_for_arch(arch):
+    require(isinstance(arch, str) and arch in ARCH_ELF_MACHINE, "arch_unsupported")
+    return {"os": "linux", "arch": arch, "cgoEnabled": False}
+
+
+def validate_manifest(content, binary, arch=DEFAULT_ARCH):
+    expected_target = target_for_arch(arch)
     try:
         value = json.loads(content.decode("utf-8"), object_pairs_hook=unique_object,
                            parse_constant=invalid_constant)
@@ -138,8 +149,9 @@ def validate_manifest(content, binary):
             and type(value.get("version")) is int and value["version"] == 1,
             "manifest_kind_invalid")
     target = value.get("target")
-    require(isinstance(target, dict) and set(target) == set(TARGET)
-            and target.get("os") == "linux" and target.get("arch") == "amd64"
+    require(isinstance(target, dict) and set(target) == set(expected_target)
+            and target.get("os") == expected_target["os"]
+            and target.get("arch") == expected_target["arch"]
             and target.get("cgoEnabled") is False, "manifest_target_invalid")
     recorded = value.get("binary")
     require(isinstance(recorded, dict)
@@ -153,12 +165,14 @@ def validate_manifest(content, binary):
     # does not validate source provenance, embedding, or a build-command receipt.
 
 
-def validate_elf(header):
+def validate_elf(header, arch=DEFAULT_ARCH):
+    require(isinstance(arch, str) and arch in ARCH_ELF_MACHINE, "arch_unsupported")
+    expected_machine = ARCH_ELF_MACHINE[arch]
     require(len(header) == 64 and header[:4] == b"\x7fELF"
             and header[4:7] == bytes((2, 1, 1)), "elf_header_invalid")
     elf_type, machine, version = struct.unpack_from("<HHI", header, 16)
     header_size, = struct.unpack_from("<H", header, 52)
-    require(elf_type in (2, 3) and machine == 62 and version == 1
+    require(elf_type in (2, 3) and machine == expected_machine and version == 1
             and header_size == 64, "elf_target_invalid")
     return {"class": 64, "endianness": "little", "machine": machine,
             "type": "ET_EXEC" if elf_type == 2 else "ET_DYN"}
@@ -191,7 +205,8 @@ def publish_binding(root, value, verify_inputs):
             os.close(descriptor)
 
 
-def check_artifact(payload, expected_binary_sha256, expected_manifest_sha256):
+def check_artifact(payload, expected_binary_sha256, expected_manifest_sha256, arch=DEFAULT_ARCH):
+    expected_target = target_for_arch(arch)
     require(all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
                 for value in (expected_binary_sha256, expected_manifest_sha256)),
             "expected_sha256_invalid")
@@ -207,8 +222,8 @@ def check_artifact(payload, expected_binary_sha256, expected_manifest_sha256):
             manifest_fd, manifest_identity, manifest, content = read_input(root, "manifest.json", MANIFEST_LIMIT, True)
             owned.callback(os.close, manifest_fd)
             require(manifest["sha256"] == expected_manifest_sha256, "manifest_sha256_mismatch")
-            validate_manifest(content, binary)
-            elf = validate_elf(header)
+            validate_manifest(content, binary, arch=arch)
+            elf = validate_elf(header, arch=arch)
 
             def verify_inputs():
                 assert_root(payload, root, root_identity)
@@ -217,7 +232,7 @@ def check_artifact(payload, expected_binary_sha256, expected_manifest_sha256):
 
             verify_inputs()
             binding = {"kind": "goby-oci-artifact-binding", "version": 1,
-                       "binary": binary, "manifest": manifest, "target": dict(TARGET),
+                       "binary": binary, "manifest": manifest, "target": expected_target,
                        "elf": elf, "runtimeVerified": False,
                        "requiresSuccessfulCheckExit": True,
                        "boundary": "Checks only the two externally pinned release files, their manifest binding, and the ELF header. Source provenance, embedded administrator content, and runtime behavior require independent verification."}
@@ -229,13 +244,43 @@ def check_artifact(payload, expected_binary_sha256, expected_manifest_sha256):
         raise ArtifactError("artifact_io_failed") from cause
 
 
+def parse_cli_args(arguments):
+    arch = None
+    positional = []
+    index = 0
+    while index < len(arguments):
+        arg = arguments[index]
+        if arg == "--arch":
+            if arch is not None or index + 1 >= len(arguments):
+                return None
+            arch = arguments[index + 1]
+            index += 2
+        elif arg.startswith("--arch="):
+            if arch is not None:
+                return None
+            arch = arg.split("=", 1)[1]
+            index += 1
+        elif arg.startswith("-"):
+            return None
+        else:
+            positional.append(arg)
+            index += 1
+    if arch is None:
+        arch = DEFAULT_ARCH
+    if len(positional) != 3 or arch not in ARCH_ELF_MACHINE:
+        return None
+    return positional[0], positional[1], positional[2], arch
+
+
 def main(argv=None):
     arguments = sys.argv[1:] if argv is None else argv
-    if len(arguments) != 3:
-        print("Usage: python3 check-artifact.py /payload EXPECTED_BINARY_SHA256 EXPECTED_MANIFEST_SHA256", file=sys.stderr)
+    parsed = parse_cli_args(arguments)
+    if parsed is None:
+        print("Usage: python3 check-artifact.py [--arch amd64|arm64] /payload EXPECTED_BINARY_SHA256 EXPECTED_MANIFEST_SHA256", file=sys.stderr)
         return 2
+    payload, expected_binary_sha256, expected_manifest_sha256, arch = parsed
     try:
-        check_artifact(*arguments)
+        check_artifact(payload, expected_binary_sha256, expected_manifest_sha256, arch=arch)
     except ArtifactError as cause:
         print("OCI artifact check failed: " + str(cause), file=sys.stderr)
         return 1

@@ -51,6 +51,25 @@ For a private database CA, add `--database-ca-file /private/db-ca.pem`. A separa
 database for application-managed restore can use
 `--recovery-database-url-file /private/restore-db-url`.
 
+## Turnkey local PostgreSQL overlay (optional)
+
+Base `compose.yaml` keeps PostgreSQL external. For an opt-in all-in-one setup
+without a separately provisioned database server, layer
+[`compose.quickstart.yaml`](compose.quickstart.yaml) after `compose.yaml`:
+
+```sh
+docker compose --env-file deployment.env -f compose.yaml -f compose.quickstart.yaml up -d
+```
+
+This overlay adds a hardened `postgres:17-bookworm` container on an
+internal-only Docker network (`goby-db-internal`) with zero host port exposure,
+minimal Linux capabilities (`CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETGID`,
+`SETUID`), `no-new-privileges`, CPU/memory/PID limits, a `pg_isready`
+healthcheck, and a persistent `goby-pgdata` volume, while wiring `goby` to wait
+for `postgres` to report healthy. Set `GOBY_POSTGRES_PASSWORD` in your private
+`deployment.env` and point `GOBY_DATABASE_URL` in your private `goby.env` to
+`postgres://goby:<password>@postgres:5432/goby?sslmode=disable`.
+
 ## Select AMD and persistent sidecars
 
 For AMD, select the matching AMD backend archive and add:

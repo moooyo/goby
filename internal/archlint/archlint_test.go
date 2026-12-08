@@ -751,3 +751,60 @@ func TestAgentsMarkdownBudget(t *testing.T) {
 		t.Errorf("AGENTS.md is %d bytes (limit %d); move enforceable rules into internal/archlint or tests instead of adding prose", info.Size(), maxAgentsBytes)
 	}
 }
+
+// TestNoWorkstationPathsInDocs prevents developer workstation paths (Windows
+// user/code paths or macOS /Users/<name>/ paths) from being committed into
+// root markdown files or deploy/oci documentation.
+func TestNoWorkstationPathsInDocs(t *testing.T) {
+	root := repoRoot(t)
+	patterns := []struct {
+		name string
+		re   *regexp.Regexp
+	}{
+		{
+			name: "Windows workstation path",
+			re:   regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])[a-z]:[/\\](?:users|code)[/\\]`),
+		},
+		{
+			name: "macOS user home path",
+			re:   regexp.MustCompile(`/Users/[A-Za-z0-9._-]+/`),
+		},
+	}
+
+	dirs := []string{
+		root,
+		filepath.Join(root, "deploy", "oci"),
+	}
+
+	scanned := 0
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("readdir %s: %v", dir, err)
+		}
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".md") {
+				continue
+			}
+			full := filepath.Join(dir, entry.Name())
+			data, err := os.ReadFile(full)
+			if err != nil {
+				t.Errorf("read %s: %v", full, err)
+				continue
+			}
+			scanned++
+			rel, _ := filepath.Rel(root, full)
+			rel = filepath.ToSlash(rel)
+			for lineNo, line := range strings.Split(string(data), "\n") {
+				for _, pat := range patterns {
+					if m := pat.re.FindString(line); m != "" {
+						t.Errorf("%s:%d contains forbidden %s %q", rel, lineNo+1, pat.name, strings.TrimSpace(m))
+					}
+				}
+			}
+		}
+	}
+	if scanned == 0 {
+		t.Fatal("expected to scan at least one markdown file")
+	}
+}

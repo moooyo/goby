@@ -20,7 +20,7 @@ The current software image is
 `sha256:318a7d1294d6cdc036c0f2ee41e5165e6a643048144885980299a8c9c76646d0`,
 at application source `2ba10e3613cac9da0a2e2c8ae7317bba229fdd56`, schema 61.
 Its archive directory is
-`C:/Users/moooyo/.codex/worktrees/165c/goby/.artifacts/main-image-refresh-20261006/delivery/software`.
+`.artifacts/main-image-refresh-20261006/delivery/software`.
 The [October 6 refresh record](../../docs/development/main-image-refresh-20261006.md)
 binds the backend, [AMD profile](README.amd.md), [player image](README.player.md),
 toolchain and acceptance status. The operations toolkit accompanies these

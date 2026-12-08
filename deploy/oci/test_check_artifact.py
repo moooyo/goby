@@ -23,12 +23,12 @@ def sha256(content):
     return hashlib.sha256(content).hexdigest()
 
 
-def elf_fixture(elf_type=2):
+def elf_fixture(elf_type=2, machine=62):
     # This is a synthetic header with inert bytes, not an executable or evidence
     # that administrator assets are embedded in a native product build.
     header = bytearray(64)
     header[:7] = b"\x7fELF\x02\x01\x01"
-    struct.pack_into("<HHI", header, 16, elf_type, 62, 1)
+    struct.pack_into("<HHI", header, 16, elf_type, machine, 1)
     struct.pack_into("<H", header, 52, 64)
     return bytes(header) + b"SYNTHETIC NONEXECUTABLE FIXTURE\n"
 
@@ -40,13 +40,14 @@ class CheckArtifactTests(unittest.TestCase):
         self.scope = Path(self.temporary.name).resolve()
         self.count = 0
 
-    def fixture(self, binary=None, change_manifest=None, manifest_content=None):
+    def fixture(self, binary=None, change_manifest=None, manifest_content=None, arch="amd64"):
         self.count += 1
         payload = self.scope / ("payload-" + str(self.count))
         payload.mkdir()
-        binary = elf_fixture() if binary is None else binary
+        default_machine = checker.ARCH_ELF_MACHINE[arch]
+        binary = elf_fixture(machine=default_machine) if binary is None else binary
         value = {"kind": "goby-linux-embedded-administrator-build", "version": 1,
-                 "target": {"os": "linux", "arch": "amd64", "cgoEnabled": False},
+                 "target": {"os": "linux", "arch": arch, "cgoEnabled": False},
                  "binary": {"name": "goby", "bytes": len(binary), "sha256": sha256(binary)},
                  "nativeRuntimeExecuted": False, "ociImageBuilt": False,
                  "buildMetadata": "synthetic fixture; no build receipt"}
@@ -61,12 +62,12 @@ class CheckArtifactTests(unittest.TestCase):
                                binary_sha256=sha256(binary), manifest_sha256=sha256(manifest),
                                output=payload / checker.OUTPUT_NAME)
 
-    def check(self, case):
-        return checker.check_artifact(case.payload, case.binary_sha256, case.manifest_sha256)
+    def check(self, case, arch="amd64"):
+        return checker.check_artifact(case.payload, case.binary_sha256, case.manifest_sha256, arch=arch)
 
-    def rejected(self, case, code=None):
+    def rejected(self, case, code=None, arch="amd64"):
         with self.assertRaises(checker.ArtifactError) as raised:
-            self.check(case)
+            self.check(case, arch=arch)
         if code is not None:
             self.assertEqual(str(raised.exception), code)
         self.assertFalse(case.output.exists())
@@ -265,6 +266,78 @@ class CheckArtifactTests(unittest.TestCase):
         self.assertNotIn("private-invalid-value", error.getvalue())
         self.assertNotIn(str(case.payload), error.getvalue())
         self.assertFalse(case.output.exists())
+
+    def test_valid_arm64_exec_and_pie_bind_only_observed_inputs(self):
+        for elf_type, type_name in ((2, "ET_EXEC"), (3, "ET_DYN")):
+            with self.subTest(type=type_name):
+                case = self.fixture(binary=elf_fixture(elf_type, machine=183), arch="arm64")
+                binding = self.check(case, arch="arm64")
+                self.assertEqual(json.loads(case.output.read_text(encoding="utf-8")), binding)
+                self.assertEqual(binding["target"], {"os": "linux", "arch": "arm64", "cgoEnabled": False})
+                self.assertEqual(binding["elf"], {"class": 64, "endianness": "little", "machine": 183, "type": type_name})
+                self.assertIs(binding["runtimeVerified"], False)
+
+    def test_arch_mismatches_between_flag_manifest_and_elf_are_rejected(self):
+        # amd64 binary + arm64 manifest against --arch arm64 -> elf_target_invalid
+        amd64_in_arm64_manifest = self.fixture(binary=elf_fixture(machine=62), arch="arm64")
+        self.rejected(amd64_in_arm64_manifest, "elf_target_invalid", arch="arm64")
+
+        # amd64 binary + amd64 manifest against --arch arm64 -> manifest_target_invalid
+        amd64_case = self.fixture(binary=elf_fixture(machine=62), arch="amd64")
+        self.rejected(amd64_case, "manifest_target_invalid", arch="arm64")
+
+        # arm64 binary + amd64 manifest against --arch amd64 -> elf_target_invalid
+        arm64_in_amd64_manifest = self.fixture(binary=elf_fixture(machine=183), arch="amd64")
+        self.rejected(arm64_in_amd64_manifest, "elf_target_invalid", arch="amd64")
+
+        # arm64 binary + arm64 manifest against --arch amd64 -> manifest_target_invalid
+        arm64_case = self.fixture(binary=elf_fixture(machine=183), arch="arm64")
+        self.rejected(arm64_case, "manifest_target_invalid", arch="amd64")
+
+        # unsupported arch name -> arch_unsupported
+        self.rejected(amd64_case, "arch_unsupported", arch="riscv64")
+
+    def test_cli_arch_flag_accepts_arm64_and_rejects_mismatches(self):
+        arm64_case = self.fixture(arch="arm64")
+        output, error = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(error):
+            self.assertEqual(
+                checker.main(["--arch", "arm64", str(arm64_case.payload), arm64_case.binary_sha256, arm64_case.manifest_sha256]),
+                0,
+            )
+        self.assertEqual(error.getvalue(), "")
+        self.assertEqual(json.loads(arm64_case.output.read_text(encoding="utf-8"))["target"]["arch"], "arm64")
+
+        arm64_eq_case = self.fixture(arch="arm64")
+        output, error = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(error):
+            self.assertEqual(
+                checker.main(["--arch=arm64", str(arm64_eq_case.payload), arm64_eq_case.binary_sha256, arm64_eq_case.manifest_sha256]),
+                0,
+            )
+        self.assertEqual(error.getvalue(), "")
+        self.assertEqual(json.loads(arm64_eq_case.output.read_text(encoding="utf-8"))["elf"]["machine"], 183)
+
+        amd64_case = self.fixture(arch="amd64")
+        arm64_mismatch_case = self.fixture(arch="arm64")
+        output, error = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(error):
+            self.assertEqual(
+                checker.main(["--arch", "arm64", str(amd64_case.payload), amd64_case.binary_sha256, amd64_case.manifest_sha256]),
+                1,
+            )
+            self.assertEqual(
+                checker.main(["--arch", "amd64", str(arm64_mismatch_case.payload), arm64_mismatch_case.binary_sha256, arm64_mismatch_case.manifest_sha256]),
+                1,
+            )
+            self.assertEqual(
+                checker.main(["--arch", "mips64", str(amd64_case.payload), amd64_case.binary_sha256, amd64_case.manifest_sha256]),
+                2,
+            )
+        self.assertFalse(amd64_case.output.exists())
+        self.assertFalse(arm64_mismatch_case.output.exists())
+        self.assertIn("manifest_target_invalid", error.getvalue())
+        self.assertNotIn("mips64", error.getvalue())
 
 
 if __name__ == "__main__":

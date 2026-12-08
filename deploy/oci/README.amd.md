@@ -15,7 +15,7 @@ The current October 6 AMD image is
 `sha256:f09d0b42a418b0d839faac3998a5e393abaeb30d6b056e6f5b67fa6c110fff28`,
 at application source `2ba10e3613cac9da0a2e2c8ae7317bba229fdd56`, schema 61.
 Its archive directory is
-`C:/Users/moooyo/.codex/worktrees/165c/goby/.artifacts/main-image-refresh-20261006/delivery/amd`.
+`.artifacts/main-image-refresh-20261006/delivery/amd`.
 The [refresh record](../../docs/development/main-image-refresh-20261006.md) binds the
 software, AMD and separate player images, frozen source, media tools and
 targeted acceptance status for `2026-10-06-main-images`. The player archive is
@@ -114,7 +114,7 @@ That delivery consists of `goby-linux-amd64-amd-image.tar`, its build receipt an
 hashes, both Compose files, `seccomp.amd.json`, the application environment
 example and operator guides. That archive is **890,938,368 bytes** with
 SHA-256 `4c5bb25118a3d73aa04273647b28a57512f232cfe9c418c01ec66307a7a5332a`.
-Its historical local directory is `D:/Code/goby/.artifacts/oci-amd-20260929`.
+Its historical local directory is `.artifacts/oci-amd-20260929`.
 Both `README.md` and `README.amd.md` are included in the companion files.
 
 ## Current application and analysis inputs
