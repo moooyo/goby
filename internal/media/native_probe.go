@@ -16,11 +16,12 @@ const (
 )
 
 // tryNativeContainerProbe attempts to extract complete, ffprobe-equivalent
-// technical metadata directly from self-contained MP4/MOV or Matroska/WebM
-// container headers without spawning an ffprobe subprocess.
+// technical metadata directly from self-contained MP4/MOV, Matroska/WebM,
+// FLAC, or Ogg (Opus/Vorbis) container headers without spawning an ffprobe
+// subprocess.
 //
-// Any unsupported container, HDR/Dolby Vision stream, audio-only file, attached
-// picture, fragmented stream, or ambiguous codec configuration returns (Info{}, false)
+// Any unsupported container, HDR/Dolby Vision stream, attached picture,
+// fragmented stream, or ambiguous codec configuration returns (Info{}, false)
 // so ProbeFile transparently falls back to ffprobe.
 func tryNativeContainerProbe(file *os.File, size int64) (Info, bool) {
 	if file == nil || size < 16 {
@@ -33,6 +34,14 @@ func tryNativeContainerProbe(file *os.File, size int64) (Info, bool) {
 	// EBML / Matroska / WebM signature: 0x1A 0x45 0xDF 0xA3
 	if head[0] == 0x1a && head[1] == 0x45 && head[2] == 0xdf && head[3] == 0xa3 {
 		return probeMKVNative(file, size)
+	}
+	// Native FLAC signature: "fLaC"
+	if head[0] == 'f' && head[1] == 'L' && head[2] == 'a' && head[3] == 'C' {
+		return probeFLACNative(file, size)
+	}
+	// Ogg container signature: "OggS"
+	if head[0] == 'O' && head[1] == 'g' && head[2] == 'g' && head[3] == 'S' {
+		return probeOggNative(file, size)
 	}
 	// ISO BMFF / MP4 / MOV top-level box types at bytes [4:8].
 	boxType := string(head[4:8])
@@ -492,7 +501,12 @@ func h264ProfileName(profileIDC, constraints uint32) string {
 }
 
 // parseHVCC parses an ISO/IEC 14496-15 HEVCDecoderConfigurationRecord (hvcC).
-// Any HDR transfer (PQ/HLG) or unknown profile returns ok=false for ffprobe fallback.
+// 8-bit SDR profiles are accepted when no HDR/BT.2020 color tags are present.
+// 10-bit Main 10 4:2:0 is accepted ONLY when an SPS NAL inside hvcC explicitly
+// carries VUI color description confirming SDR (BT.709/BT.470/SMPTE 170M).
+// Any HDR transfer (PQ/HLG), BT.2020, missing/unknown VUI on 10-bit, 12-bit,
+// Dolby Vision NALs, HDR SEI payloads, or unknown profile returns ok=false for
+// ffprobe fallback.
 func parseHVCC(data []byte) (nativeVideoConfig, bool) {
 	if len(data) < 23 || data[0] != 1 {
 		return nativeVideoConfig{}, false
@@ -501,6 +515,10 @@ func parseHVCC(data []byte) (nativeVideoConfig, bool) {
 	levelIDC := int(data[12])
 	chromaFormat := uint32(data[16] & 0x03)
 	bitDepthLuma := int(data[17]&0x07) + 8
+	bitDepthChroma := int(data[18]&0x07) + 8
+	if bitDepthChroma != bitDepthLuma {
+		return nativeVideoConfig{}, false
+	}
 
 	var profile string
 	switch profileIDC {
@@ -515,9 +533,17 @@ func parseHVCC(data []byte) (nativeVideoConfig, bool) {
 	default:
 		return nativeVideoConfig{}, false
 	}
-	if bitDepthLuma > 8 {
-		// 10-bit/12-bit HEVC can carry HDR10/HDR10+/Dolby Vision SEI metadata in the
-		// bitstream without container-level boxes; let ffprobe inspect it authoritatively.
+	switch bitDepthLuma {
+	case 8:
+		// 8-bit SDR profiles allowed.
+	case 10:
+		// Only 10-bit Main 10 4:2:0 is eligible, and only when SPS VUI explicitly
+		// confirms SDR below.
+		if profileIDC != 2 || chromaFormat != 1 {
+			return nativeVideoConfig{}, false
+		}
+	default:
+		// 12-bit or non-standard depths always fall back to ffprobe.
 		return nativeVideoConfig{}, false
 	}
 	pixFmt := yuvPixelFormat(chromaFormat, bitDepthLuma, false)
@@ -527,39 +553,61 @@ func parseHVCC(data []byte) (nativeVideoConfig, bool) {
 	cfg := nativeVideoConfig{
 		profile:        profile,
 		level:          levelIDC,
-		bitDepth:       0, // ffprobe omits bits_per_raw_sample (0) for 8-bit HEVC.
+		bitDepth:       0, // ffprobe omits bits_per_raw_sample (0) for HEVC (8-bit and 10-bit); EffectiveVideoBitDepth reads pix_fmt.
 		pixelFormat:    pixFmt,
 		refFrames:      1,
 		fieldOrder:     "progressive",
 		interlaceKnown: true,
 	}
 
-	// Inspect SPS NAL units inside hvcC for VUI color information so HDR/BT.2020
-	// streams reliably fall back to ffprobe.
+	// Inspect NAL units inside hvcC for VUI color information, HDR SEI messages,
+	// and Dolby Vision NALs so HDR/BT.2020/ambiguous streams fall back to ffprobe.
 	numArrays := int(data[22])
 	pos := 23
+	sawConfirmedSDRSPS := false
 	for a := 0; a < numArrays; a++ {
 		if pos+3 > len(data) {
-			break
+			return nativeVideoConfig{}, false
 		}
 		nalType := data[pos] & 0x3f
 		numNalus := int(binary.BigEndian.Uint16(data[pos+1 : pos+3]))
 		pos += 3
 		for n := 0; n < numNalus; n++ {
 			if pos+2 > len(data) {
-				break
+				return nativeVideoConfig{}, false
 			}
 			nalLen := int(binary.BigEndian.Uint16(data[pos : pos+2]))
 			pos += 2
 			if pos+nalLen > len(data) {
-				break
+				return nativeVideoConfig{}, false
 			}
 			nal := data[pos : pos+nalLen]
 			pos += nalLen
-			if nalType == 33 && len(nal) > 2 {
-				v, ok := parseHEVCSPSColor(nal[2:])
-				if !ok || v.isHDR || v.colorPrimaries == "bt2020" || v.colorSpace == "bt2020nc" || v.colorSpace == "bt2020c" {
+			switch nalType {
+			case 62, 63:
+				// Dolby Vision RPU (62) or Enhancement Layer (63) NAL -> ffprobe.
+				return nativeVideoConfig{}, false
+			case 39, 40:
+				// Prefix/Suffix SEI inside hvcC: reject HDR10/HDR10+/DV SEI payloads.
+				if len(nal) <= 2 || hevcSEIHasHDRPayload(nal[2:]) {
 					return nativeVideoConfig{}, false
+				}
+			case 33:
+				if len(nal) <= 2 {
+					return nativeVideoConfig{}, false
+				}
+				v, ok := parseHEVCSPSColor(nal[2:])
+				if !ok || v.isHDR || isBT2020OrHDRColor(v.colorPrimaries, v.colorTransfer, v.colorSpace) {
+					return nativeVideoConfig{}, false
+				}
+				if v.bitDepth != 0 && v.bitDepth != bitDepthLuma {
+					return nativeVideoConfig{}, false
+				}
+				if bitDepthLuma == 10 {
+					if !isConfirmedHEVC10BitSDR(v) {
+						return nativeVideoConfig{}, false
+					}
+					sawConfirmedSDRSPS = true
 				}
 				if v.colorRange != "" {
 					cfg.colorRange = v.colorRange
@@ -576,7 +624,79 @@ func parseHVCC(data []byte) (nativeVideoConfig, bool) {
 			}
 		}
 	}
+	if bitDepthLuma == 10 && !sawConfirmedSDRSPS {
+		return nativeVideoConfig{}, false
+	}
 	return cfg, true
+}
+
+func isBT2020OrHDRColor(primaries, transfer, space string) bool {
+	return primaries == "bt2020" ||
+		space == "bt2020nc" || space == "bt2020c" ||
+		transfer == "bt2020-10" || transfer == "bt2020-12"
+}
+
+func isConfirmedHEVC10BitSDR(v nativeVideoConfig) bool {
+	if v.isHDR {
+		return false
+	}
+	switch v.colorPrimaries {
+	case "bt709", "bt470bg", "smpte170m":
+	default:
+		return false
+	}
+	switch v.colorTransfer {
+	case "bt709", "smpte170m", "bt470m", "bt470bg":
+	default:
+		return false
+	}
+	if v.colorSpace == "" || v.colorSpace == "bt2020nc" || v.colorSpace == "bt2020c" {
+		return false
+	}
+	return true
+}
+
+// hevcSEIHasHDRPayload returns true if an HEVC SEI NAL RBSP contains HDR10,
+// HDR10+/Dolby Vision ITU-T T.35, or alternative transfer characteristics
+// metadata (or is malformed).
+func hevcSEIHasHDRPayload(raw []byte) bool {
+	rbsp := removeEmulationPrevention(raw)
+	pos := 0
+	for pos < len(rbsp) {
+		if rbsp[pos] == 0x80 && pos == len(rbsp)-1 {
+			break
+		}
+		payloadType := 0
+		for pos < len(rbsp) && rbsp[pos] == 0xff {
+			payloadType += 255
+			pos++
+		}
+		if pos >= len(rbsp) {
+			return true
+		}
+		payloadType += int(rbsp[pos])
+		pos++
+		payloadSize := 0
+		for pos < len(rbsp) && rbsp[pos] == 0xff {
+			payloadSize += 255
+			pos++
+		}
+		if pos >= len(rbsp) {
+			return true
+		}
+		payloadSize += int(rbsp[pos])
+		pos++
+		// 4 = ITU-T T.35 (HDR10+ / DV), 137 = Mastering Display Colour Volume,
+		// 144 = Content Light Level Info, 147 = Alternative Transfer Characteristics (HLG).
+		if payloadType == 4 || payloadType == 137 || payloadType == 144 || payloadType == 147 {
+			return true
+		}
+		if payloadSize < 0 || pos+payloadSize > len(rbsp) {
+			return true
+		}
+		pos += payloadSize
+	}
+	return false
 }
 
 func parseHEVCSPSColor(raw []byte) (nativeVideoConfig, bool) {
@@ -593,7 +713,21 @@ func parseHEVCSPSColor(raw []byte) (nativeVideoConfig, bool) {
 		return nativeVideoConfig{}, false
 	}
 	// profile_tier_level(1, maxSubLayersMinus1)
-	if !br.skipBits(88 + 8) { // general_profile_space..general_level_idc (12 bytes)
+	if !br.skipBits(8 + 32) { // general_profile_space..general_profile_compatibility_flag[31]
+		return nativeVideoConfig{}, false
+	}
+	progressiveSource, ok := br.readFlag()
+	if !ok {
+		return nativeVideoConfig{}, false
+	}
+	interlacedSource, ok := br.readFlag()
+	if !ok {
+		return nativeVideoConfig{}, false
+	}
+	if interlacedSource && !progressiveSource {
+		return nativeVideoConfig{}, false
+	}
+	if !br.skipBits(46 + 8) { // remaining constraint/reserved bits + general_level_idc
 		return nativeVideoConfig{}, false
 	}
 	var subLayerProfile, subLayerLevel [8]bool
@@ -651,10 +785,12 @@ func parseHEVCSPSColor(raw []byte) (nativeVideoConfig, bool) {
 			}
 		}
 	}
-	if _, ok := br.readUE(); !ok { // bit_depth_luma_minus8
+	bitDepthLumaMinus8, ok := br.readUE()
+	if !ok || bitDepthLumaMinus8 > 6 {
 		return nativeVideoConfig{}, false
 	}
-	if _, ok := br.readUE(); !ok { // bit_depth_chroma_minus8
+	bitDepthChromaMinus8, ok := br.readUE()
+	if !ok || bitDepthChromaMinus8 > 6 || bitDepthChromaMinus8 != bitDepthLumaMinus8 {
 		return nativeVideoConfig{}, false
 	}
 	log2MaxPocMinus4, ok := br.readUE()
@@ -803,7 +939,9 @@ func parseHEVCSPSColor(raw []byte) (nativeVideoConfig, bool) {
 	if !ok {
 		return nativeVideoConfig{}, false
 	}
-	var out nativeVideoConfig
+	out := nativeVideoConfig{
+		bitDepth: int(bitDepthLumaMinus8) + 8,
+	}
 	if !vuiPresent {
 		return out, true
 	}
@@ -947,9 +1085,9 @@ func isoColorTransfer(code uint32) string {
 	case 1:
 		return "bt709"
 	case 4:
-		return "gamma22"
+		return "bt470m"
 	case 5:
-		return "gamma28"
+		return "bt470bg"
 	case 6:
 		return "smpte170m"
 	case 7:

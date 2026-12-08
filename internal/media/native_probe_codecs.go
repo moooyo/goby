@@ -797,20 +797,232 @@ func parseFLACStreamInfo(data []byte, isMP4Box bool) (sampleRate, channels, bitD
 	if sampleRate <= 0 || channels <= 0 || bitDepth <= 0 {
 		return 0, 0, 0, "", false
 	}
+	layout = flacChannelLayout(channels)
+	if layout == "" {
+		return 0, 0, 0, "", false
+	}
+	return sampleRate, channels, bitDepth, layout, true
+}
+
+func flacChannelLayout(channels int) string {
 	// FLAC 5.1 uses "5.1(side)" in FFmpeg; keep standard layouts exact.
+	switch channels {
+	case 1:
+		return "mono"
+	case 2:
+		return "stereo"
+	case 6:
+		return "5.1(side)"
+	case 8:
+		return "7.1"
+	default:
+		return ""
+	}
+}
+
+func oggVorbisChannelLayout(channels int) string {
+	// Matches FFmpeg ff_vorbis_channel_layouts (used by Vorbis and Opus family 1).
+	switch channels {
+	case 1:
+		return "mono"
+	case 2:
+		return "stereo"
+	case 3:
+		return "3.0"
+	case 4:
+		return "quad"
+	case 5:
+		return "5.0"
+	case 6:
+		return "5.1"
+	case 7:
+		return "6.1"
+	case 8:
+		return "7.1"
+	default:
+		return ""
+	}
+}
+
+func isSupportedAudioOnlyContainerCodec(codec string) bool {
+	switch codec {
+	case "aac", "opus", "vorbis", "flac", "alac", "mp3":
+		return true
+	default:
+		return false
+	}
+}
+
+// parseALACConfig parses an Apple Lossless ALACSpecificConfig from either an
+// MP4 alac child box (4-byte FullBox header + 24-byte config) or Matroska
+// A_ALAC CodecPrivate (36-byte alac atom or raw 24-byte config).
+func parseALACConfig(data []byte, mp4FullBox bool) (sampleRate, channels, bitDepth int, layout string, ok bool) {
+	var cfg []byte
+	if mp4FullBox {
+		if len(data) < 28 || data[0] != 0 {
+			return 0, 0, 0, "", false
+		}
+		cfg = data[4:28]
+	} else {
+		switch {
+		case len(data) == 36 && string(data[4:8]) == "alac" && data[8] == 0:
+			cfg = data[12:36]
+		case len(data) == 24:
+			cfg = data
+		default:
+			return 0, 0, 0, "", false
+		}
+	}
+	// ALACSpecificConfig (24 bytes):
+	// [0:4] frameLength, [4] compatibleVersion, [5] bitDepth, [6..8] pb/mb/kb,
+	// [9] numChannels, [10:12] maxRun, [12:16] maxFrameBytes, [16:20] avgBitRate,
+	// [20:24] sampleRate.
+	if cfg[4] != 0 {
+		return 0, 0, 0, "", false
+	}
+	bitDepth = int(cfg[5])
+	switch bitDepth {
+	case 16, 20, 24, 32:
+	default:
+		return 0, 0, 0, "", false
+	}
+	channels = int(cfg[9])
+	sampleRate = int(binary.BigEndian.Uint32(cfg[20:24]))
+	if sampleRate <= 0 || sampleRate > 768000 {
+		return 0, 0, 0, "", false
+	}
 	switch channels {
 	case 1:
 		layout = "mono"
 	case 2:
 		layout = "stereo"
+	case 3:
+		layout = "3.0"
+	case 4:
+		layout = "4.0"
+	case 5:
+		layout = "5.0"
 	case 6:
-		layout = "5.1(side)"
-	case 8:
-		layout = "7.1"
+		layout = "5.1"
 	default:
 		return 0, 0, 0, "", false
 	}
 	return sampleRate, channels, bitDepth, layout, true
+}
+
+// parseOpusHeadHeader parses an RFC 7845 OpusHead identification packet.
+// Non-standard channel mappings (family > 1, e.g. Ambisonics) return ok=false.
+func parseOpusHeadHeader(pkt []byte) (channels int, preSkip uint64, layout string, ok bool) {
+	if len(pkt) < 19 || !bytes.Equal(pkt[:8], []byte("OpusHead")) || pkt[8] != 1 {
+		return 0, 0, "", false
+	}
+	channels = int(pkt[9])
+	preSkip = uint64(binary.LittleEndian.Uint16(pkt[10:12]))
+	switch pkt[18] {
+	case 0:
+		if channels < 1 || channels > 2 || len(pkt) != 19 {
+			return 0, 0, "", false
+		}
+	case 1:
+		// Standard Vorbis channel order mappings from libopus (RFC 7845).
+		layouts := [...][]byte{
+			{1, 0, 0}, {1, 1, 0, 1}, {2, 1, 0, 2, 1}, {2, 2, 0, 1, 2, 3},
+			{3, 2, 0, 4, 1, 2, 3}, {4, 2, 0, 4, 1, 2, 3, 5},
+			{4, 3, 0, 4, 1, 2, 3, 5, 6}, {5, 3, 0, 6, 1, 2, 3, 4, 5, 7},
+		}
+		if channels < 1 || channels > len(layouts) || len(pkt) != 21+channels ||
+			!bytes.Equal(pkt[19:21+channels], layouts[channels-1]) {
+			return 0, 0, "", false
+		}
+	default:
+		return 0, 0, "", false
+	}
+	layout = oggVorbisChannelLayout(channels)
+	if layout == "" {
+		return 0, 0, "", false
+	}
+	return channels, preSkip, layout, true
+}
+
+// parseVorbisIdentHeader parses a Vorbis I 30-byte identification header packet.
+func parseVorbisIdentHeader(pkt []byte) (sampleRate, channels int, layout string, nominalBitrate int64, ok bool) {
+	if len(pkt) != 30 || pkt[0] != 1 || !bytes.Equal(pkt[1:7], []byte("vorbis")) {
+		return 0, 0, "", 0, false
+	}
+	if binary.LittleEndian.Uint32(pkt[7:11]) != 0 || pkt[29] != 1 {
+		return 0, 0, "", 0, false
+	}
+	channels = int(pkt[11])
+	sampleRate = int(binary.LittleEndian.Uint32(pkt[12:16]))
+	if sampleRate <= 0 || sampleRate > 768000 {
+		return 0, 0, "", 0, false
+	}
+	small, large := pkt[28]&0x0f, pkt[28]>>4
+	if small < 6 || large > 13 || small > large {
+		return 0, 0, "", 0, false
+	}
+	layout = oggVorbisChannelLayout(channels)
+	if layout == "" {
+		return 0, 0, "", 0, false
+	}
+	nom := int32(binary.LittleEndian.Uint32(pkt[20:24]))
+	if nom > 0 {
+		nominalBitrate = int64(nom)
+	}
+	return sampleRate, channels, layout, nominalBitrate, true
+}
+
+// parseMKVVorbisCodecPrivate parses Matroska Xiph-laced A_VORBIS CodecPrivate
+// (3 packets: identification, comment, setup).
+func parseMKVVorbisCodecPrivate(data []byte) (sampleRate, channels int, layout string, ok bool) {
+	if len(data) < 3+30 || data[0] != 2 {
+		return 0, 0, "", false
+	}
+	pos := 1
+	readXiphSize := func() (int, bool) {
+		size := 0
+		for {
+			if pos >= len(data) {
+				return 0, false
+			}
+			b := int(data[pos])
+			pos++
+			size += b
+			if size > len(data) {
+				return 0, false
+			}
+			if b < 255 {
+				return size, true
+			}
+		}
+	}
+	size0, ok0 := readXiphSize()
+	size1, ok1 := readXiphSize()
+	if !ok0 || !ok1 || size0 != 30 || size1 < 7 || pos+size0+size1 >= len(data) {
+		return 0, 0, "", false
+	}
+	pkt0 := data[pos : pos+size0]
+	pkt1 := data[pos+size0 : pos+size0+size1]
+	pkt2 := data[pos+size0+size1:]
+	if len(pkt2) < 8 || pkt1[0] != 3 || !bytes.Equal(pkt1[1:7], []byte("vorbis")) ||
+		pkt2[0] != 5 || !bytes.Equal(pkt2[1:7], []byte("vorbis")) {
+		return 0, 0, "", false
+	}
+	sr, ch, lay, _, ok := parseVorbisIdentHeader(pkt0)
+	if !ok {
+		return 0, 0, "", false
+	}
+	// Reject Vorbis comments carrying embedded cover art or channel-mask overrides.
+	if len(pkt1) > 7 {
+		commentBody := pkt1[7:]
+		if len(commentBody) > 0 && commentBody[len(commentBody)-1] == 1 {
+			commentBody = commentBody[:len(commentBody)-1]
+		}
+		if _, _, _, ok := parseVorbisComments(commentBody, false); !ok {
+			return 0, 0, "", false
+		}
+	}
+	return sr, ch, lay, true
 }
 
 var mpeg1L3BitratesKbps = [...]int64{

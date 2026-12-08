@@ -18,6 +18,7 @@ const (
 	ebmlIDInfo               = 0x1549A966
 	ebmlIDTimestampScale     = 0x2AD7B1
 	ebmlIDDuration           = 0x4489
+	ebmlIDTitle              = 0x7BA9
 	ebmlIDTracks             = 0x1654AE6B
 	ebmlIDTrackEntry         = 0xAE
 	ebmlIDTrackNumber        = 0xD7
@@ -59,6 +60,10 @@ const (
 	ebmlIDBlock              = 0xA1
 	ebmlIDChapters           = 0x1043A770
 	ebmlIDAttachments        = 0x1941A469
+	ebmlIDTags               = 0x1254C367
+	ebmlIDTag                = 0x7373
+	ebmlIDSimpleTag          = 0x67C8
+	ebmlIDTagName            = 0x45A3
 )
 
 func probeMKVNative(file *os.File, fileSize int64) (Info, bool) {
@@ -94,10 +99,12 @@ func probeMKVNative(file *os.File, fileSize int64) (Info, bool) {
 	var (
 		infoPayload        []byte
 		tracksPayload      []byte
+		tagsPayload        []byte
 		hasChapters        bool
 		hasAttach          bool
 		seekInfoPos        int64 = -1
 		seekTracksPos      int64 = -1
+		seekTagsPos        int64 = -1
 		firstClusterOffset int64 = -1
 		firstClusterEnd    int64 = -1
 	)
@@ -138,7 +145,7 @@ func probeMKVNative(file *os.File, fileSize int64) (Info, bool) {
 			if !ok {
 				return Info{}, false
 			}
-			if !parseMKVSeekHead(sh, &seekInfoPos, &seekTracksPos, &hasChapters, &hasAttach) {
+			if !parseMKVSeekHead(sh, &seekInfoPos, &seekTracksPos, &seekTagsPos, &hasChapters, &hasAttach) {
 				return Info{}, false
 			}
 			if hasChapters || hasAttach {
@@ -162,6 +169,15 @@ func probeMKVNative(file *os.File, fileSize int64) (Info, bool) {
 				return Info{}, false
 			}
 			tracksPayload = p
+		case ebmlIDTags:
+			if elSize > nativeMaxEBMLBlockBytes {
+				return Info{}, false
+			}
+			p, ok := readWindowOrFile(file, buf, payloadOffset, elSize)
+			if !ok {
+				return Info{}, false
+			}
+			tagsPayload = p
 		}
 		curOffset = payloadOffset + elSize
 	}
@@ -184,7 +200,7 @@ func probeMKVNative(file *os.File, fileSize int64) (Info, bool) {
 		return Info{}, false
 	}
 
-	timestampScale, durationTicks, ok := parseMKVInfo(infoPayload)
+	timestampScale, durationTicks, hasInfoTitle, ok := parseMKVInfo(infoPayload)
 	if !ok || durationTicks <= 0 {
 		return Info{}, false
 	}
@@ -193,9 +209,26 @@ func probeMKVNative(file *os.File, fileSize int64) (Info, bool) {
 	}
 	timeBase := fmt.Sprintf("1/%d", 1_000_000_000/timestampScale)
 
-	streams, frameTracks, ok := parseMKVTracks(tracksPayload, timeBase)
+	streams, frameTracks, audioOnly, ok := parseMKVTracks(tracksPayload, timeBase)
 	if !ok || len(streams) == 0 {
 		return Info{}, false
+	}
+	if audioOnly {
+		// Audio-only MKV/WebM with segment Title or music metadata Tags falls back
+		// to ffprobe so EmbeddedMusic stays exact.
+		if hasInfoTitle {
+			return Info{}, false
+		}
+		if tagsPayload == nil && seekTagsPos >= 0 {
+			p, ok := readEBMLElementPayloadAt(file, fileSize, segDataOffset+seekTagsPos, ebmlIDTags)
+			if !ok {
+				return Info{}, false
+			}
+			tagsPayload = p
+		}
+		if tagsPayload != nil && mkvTagsHasMusicMetadata(tagsPayload) {
+			return Info{}, false
+		}
 	}
 
 	formatStartTicks := int64(0)
@@ -244,7 +277,7 @@ func probeMKVNative(file *os.File, fileSize int64) (Info, bool) {
 		}
 	}
 
-	return Info{
+	info := Info{
 		ProbeVersion:     CurrentProbeVersion,
 		Container:        "matroska,webm",
 		DurationTicks:    durationTicks,
@@ -254,7 +287,11 @@ func probeMKVNative(file *os.File, fileSize int64) (Info, bool) {
 		Size:             fileSize,
 		Streams:          streams,
 		Chapters:         []Chapter{},
-	}, true
+	}
+	if audioOnly {
+		info.EmbeddedMusic = &MusicMetadata{Version: CurrentMusicMetadataVersion}
+	}
+	return info, true
 }
 
 // inspectMKVFirstCluster inspects the first Cluster's Timestamp and leading
@@ -390,7 +427,7 @@ func validateMKVEBMLHeader(data []byte) bool {
 	return ok && (docType == "matroska" || docType == "webm")
 }
 
-func parseMKVSeekHead(data []byte, infoPos, tracksPos *int64, hasChapters, hasAttach *bool) bool {
+func parseMKVSeekHead(data []byte, infoPos, tracksPos, tagsPos *int64, hasChapters, hasAttach *bool) bool {
 	return walkEBML(data, func(id uint32, payload []byte) bool {
 		if id != ebmlIDSeek {
 			return true
@@ -426,6 +463,10 @@ func parseMKVSeekHead(data []byte, infoPos, tracksPos *int64, hasChapters, hasAt
 			if *tracksPos < 0 && targetPos >= 0 {
 				*tracksPos = targetPos
 			}
+		case ebmlIDTags:
+			if *tagsPos < 0 && targetPos >= 0 {
+				*tagsPos = targetPos
+			}
 		case ebmlIDChapters:
 			*hasChapters = true
 		case ebmlIDAttachments:
@@ -435,7 +476,38 @@ func parseMKVSeekHead(data []byte, infoPos, tracksPos *int64, hasChapters, hasAt
 	})
 }
 
-func parseMKVInfo(data []byte) (timestampScale uint64, durationTicks int64, ok bool) {
+func mkvTagsHasMusicMetadata(data []byte) bool {
+	hasMusic := false
+	var checkSimpleTag func(payload []byte) bool
+	checkSimpleTag = func(payload []byte) bool {
+		return walkEBML(payload, func(id uint32, p []byte) bool {
+			switch id {
+			case ebmlIDTagName:
+				if musicMetadataTagName(string(p)) != "" {
+					hasMusic = true
+					return false
+				}
+			case ebmlIDSimpleTag:
+				return checkSimpleTag(p)
+			}
+			return true
+		})
+	}
+	ok := walkEBML(data, func(id uint32, payload []byte) bool {
+		if id != ebmlIDTag {
+			return true
+		}
+		return walkEBML(payload, func(cid uint32, cp []byte) bool {
+			if cid == ebmlIDSimpleTag {
+				return checkSimpleTag(cp)
+			}
+			return true
+		})
+	})
+	return hasMusic || !ok
+}
+
+func parseMKVInfo(data []byte) (timestampScale uint64, durationTicks int64, hasTitle bool, ok bool) {
 	timestampScale = 1_000_000 // Matroska default: 1 ms per tick.
 	var duration float64
 	var hasDuration bool
@@ -454,23 +526,27 @@ func parseMKVInfo(data []byte) (timestampScale uint64, durationTicks int64, ok b
 			}
 			duration = v
 			hasDuration = true
+		case ebmlIDTitle:
+			if len(payload) > 0 {
+				hasTitle = true
+			}
 		}
 		return true
 	})
 	if !parsed || !hasDuration {
-		return 0, 0, false
+		return 0, 0, false, false
 	}
 	// Duration is in TimestampScale nanoseconds. Convert to 100 ns ticks.
 	// Using rounded nanoseconds divided by 100 matches ffprobe's microsecond precision.
 	durationNs := duration * float64(timestampScale)
 	if durationNs <= 0 || durationNs > float64(math.MaxInt64/2) {
-		return 0, 0, false
+		return 0, 0, false, false
 	}
 	durationTicks = int64(math.Round(durationNs / 100.0))
-	return timestampScale, durationTicks, durationTicks > 0
+	return timestampScale, durationTicks, hasTitle, durationTicks > 0
 }
 
-func parseMKVTracks(data []byte, timeBase string) ([]Stream, map[uint64]int, bool) {
+func parseMKVTracks(data []byte, timeBase string) ([]Stream, map[uint64]int, bool, bool) {
 	var streams []Stream
 	var frameTracks map[uint64]int
 	var videoCount int
@@ -497,10 +573,17 @@ func parseMKVTracks(data []byte, timeBase string) ([]Stream, map[uint64]int, boo
 		streams = append(streams, st)
 		return true
 	})
-	if !ok || videoCount == 0 {
-		return nil, nil, false
+	if !ok || len(streams) == 0 {
+		return nil, nil, false, false
 	}
-	return streams, frameTracks, true
+	audioOnly := videoCount == 0
+	if audioOnly {
+		if len(streams) != 1 || streams[0].CodecType != "audio" ||
+			!isSupportedAudioOnlyContainerCodec(streams[0].Codec) {
+			return nil, nil, false, false
+		}
+	}
+	return streams, frameTracks, audioOnly, true
 }
 
 func parseMKVTrackEntry(data []byte, index int, timeBase string) (Stream, uint64, bool, bool) {
@@ -648,14 +731,23 @@ func parseMKVTrackEntry(data []byte, index int, timeBase string) (Stream, uint64
 									return false
 								}
 								mkvTransfer = isoColorTransfer(uint32(v))
+								if mkvTransfer == "bt2020-10" || mkvTransfer == "bt2020-12" {
+									return false
+								}
 							}
 						case ebmlIDPrimaries:
 							if v, ok := ebmlUint(cp); ok {
 								mkvPrimaries = isoColorPrimaries(uint32(v))
+								if mkvPrimaries == "bt2020" {
+									return false
+								}
 							}
 						case ebmlIDMatrixCoeffs:
 							if v, ok := ebmlUint(cp); ok {
 								mkvSpace = isoColorSpace(uint32(v))
+								if mkvSpace == "bt2020nc" || mkvSpace == "bt2020c" {
+									return false
+								}
 							}
 						case ebmlIDColorRange:
 							if v, ok := ebmlUint(cp); ok {
@@ -808,6 +900,35 @@ func parseMKVTrackEntry(data []byte, index int, timeBase string) (Stream, uint64
 		case "A_OPUS":
 			stream.Codec = "opus"
 			sampleRate = 48000
+			if len(codecPrivate) > 0 {
+				ch, _, lay, ok := parseOpusHeadHeader(codecPrivate)
+				if !ok {
+					return Stream{}, 0, false, false
+				}
+				channels = ch
+				layout = lay
+			} else {
+				layout = oggVorbisChannelLayout(channels)
+			}
+		case "A_VORBIS":
+			sr, ch, lay, ok := parseMKVVorbisCodecPrivate(codecPrivate)
+			if !ok {
+				return Stream{}, 0, false, false
+			}
+			stream.Codec = "vorbis"
+			sampleRate = float64(sr)
+			channels = ch
+			layout = lay
+		case "A_ALAC":
+			sr, ch, bd, lay, ok := parseALACConfig(codecPrivate, false)
+			if !ok {
+				return Stream{}, 0, false, false
+			}
+			stream.Codec = "alac"
+			stream.BitDepth = bd
+			sampleRate = float64(sr)
+			channels = ch
+			layout = lay
 		case "A_FLAC":
 			sr, ch, bd, lay, ok := parseFLACStreamInfo(codecPrivate, false)
 			if !ok {

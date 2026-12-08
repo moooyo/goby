@@ -20,9 +20,9 @@ type Prober struct {
 	// AnalyzeVideoSeek enables optional, bounded seek indexing during scanning.
 	AnalyzeVideoSeek bool
 	// NativeContainerProbe enables a pure-Go header fast path for self-contained
-	// SDR MP4/MOV and Matroska/WebM video files, falling back transparently to
-	// ffprobe for unsupported containers, HDR/Dolby Vision, audio-only, or
-	// ambiguous streams.
+	// SDR MP4/MOV, Matroska/WebM (including 10-bit SDR HEVC), and clean
+	// audio-only FLAC/Ogg/M4A/MKV files, falling back transparently to ffprobe
+	// for unsupported containers, HDR/Dolby Vision, cover art, or ambiguous streams.
 	NativeContainerProbe bool
 	Timeout              time.Duration
 }

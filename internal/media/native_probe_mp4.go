@@ -113,6 +113,7 @@ func parseMP4Moov(moov []byte, fileSize int64) (Info, bool) {
 	var streams []Stream
 	var videoCount int
 	var hasChapters bool
+	var hasMusicTags bool
 	altGroupCounts := make(map[uint16]int)
 
 	ok := walkMP4Boxes(moov, func(box mp4Box) bool {
@@ -151,11 +152,33 @@ func parseMP4Moov(moov []byte, fileSize int64) (Info, bool) {
 				hasChapters = true
 				return false
 			}
+			if mp4UDTAHasMusicTags(box.payload) {
+				hasMusicTags = true
+			}
+		case "meta":
+			inner, ok := mp4MetaInner(box.payload)
+			if !ok || mp4ContainsBoxRecursive(inner, "chpl") || mp4ContainsBoxRecursive(inner, "covr") {
+				hasChapters = true
+				return false
+			}
+			if mp4MetaHasMusicTags(box.payload) {
+				hasMusicTags = true
+			}
 		}
 		return true
 	})
-	if !ok || !hasMVHD || hasChapters || len(streams) == 0 || videoCount == 0 || movieTimescale == 0 || movieDuration == 0 {
+	if !ok || !hasMVHD || hasChapters || len(streams) == 0 || movieTimescale == 0 || movieDuration == 0 {
 		return Info{}, false
+	}
+
+	audioOnly := videoCount == 0
+	if audioOnly {
+		// Allow clean single-audio-track M4A/MP4 files with supported codecs and
+		// no embedded music tags (tagged M4A falls back to ffprobe for EmbeddedMusic).
+		if len(streams) != 1 || streams[0].CodecType != "audio" || hasMusicTags ||
+			!isSupportedAudioOnlyContainerCodec(streams[0].Codec) {
+			return Info{}, false
+		}
 	}
 
 	durationTicks, ok := ticksFromRatio(int64(movieDuration), int64(movieTimescale))
@@ -163,7 +186,7 @@ func parseMP4Moov(moov []byte, fileSize int64) (Info, bool) {
 		return Info{}, false
 	}
 
-	return Info{
+	info := Info{
 		ProbeVersion:     CurrentProbeVersion,
 		Container:        "mov,mp4,m4a,3gp,3g2,mj2",
 		DurationTicks:    durationTicks,
@@ -173,7 +196,74 @@ func parseMP4Moov(moov []byte, fileSize int64) (Info, bool) {
 		Size:             fileSize,
 		Streams:          streams,
 		Chapters:         []Chapter{},
-	}, true
+	}
+	if audioOnly {
+		info.EmbeddedMusic = &MusicMetadata{Version: CurrentMusicMetadataVersion}
+	}
+	return info, true
+}
+
+func mp4MetaInner(payload []byte) ([]byte, bool) {
+	if len(payload) >= 8 && string(payload[4:8]) == "hdlr" {
+		return payload, true
+	}
+	if len(payload) >= 12 && payload[0] == 0 && payload[1] == 0 && payload[2] == 0 && payload[3] == 0 {
+		return payload[4:], true
+	}
+	return nil, false
+}
+
+func mp4UDTAHasMusicTags(udta []byte) bool {
+	hasTags := false
+	ok := walkMP4Boxes(udta, func(box mp4Box) bool {
+		switch box.typ {
+		case "free", "skip":
+			return true
+		case "meta":
+			if mp4MetaHasMusicTags(box.payload) {
+				hasTags = true
+				return false
+			}
+			return true
+		default:
+			hasTags = true
+			return false
+		}
+	})
+	return hasTags || !ok
+}
+
+func mp4MetaHasMusicTags(metaPayload []byte) bool {
+	inner, ok := mp4MetaInner(metaPayload)
+	if !ok {
+		return true
+	}
+	hasTags := false
+	walked := walkMP4Boxes(inner, func(box mp4Box) bool {
+		switch box.typ {
+		case "hdlr", "free", "skip":
+			return true
+		case "ilst":
+			okIlst := walkMP4Boxes(box.payload, func(atom mp4Box) bool {
+				// FFmpeg writes ©too (encoder) even on untagged M4A files; any other
+				// iTunes metadata atom may affect EmbeddedMusic so fall back to ffprobe.
+				if atom.typ != "\xa9too" {
+					hasTags = true
+					return false
+				}
+				return true
+			})
+			if !okIlst {
+				hasTags = true
+				return false
+			}
+			return true
+		default:
+			hasTags = true
+			return false
+		}
+	})
+	return hasTags || !walked
 }
 
 func mp4ContainsBoxRecursive(data []byte, target string) bool {
@@ -185,7 +275,7 @@ func mp4ContainsBoxRecursive(data []byte, target string) bool {
 		}
 		switch box.typ {
 		case "meta":
-			if len(box.payload) > 4 && mp4ContainsBoxRecursive(box.payload[4:], target) {
+			if inner, ok := mp4MetaInner(box.payload); ok && mp4ContainsBoxRecursive(inner, target) {
 				found = true
 				return false
 			}
@@ -544,6 +634,9 @@ func parseMP4STSD(b []byte, codecType string, stream *Stream) bool {
 					colrPrimaries = isoColorPrimaries(prim)
 					colrTransfer = isoColorTransfer(trc)
 					colrSpace = isoColorSpace(mat)
+					if isBT2020OrHDRColor(colrPrimaries, colrTransfer, colrSpace) {
+						return false
+					}
 					if len(child.payload) >= 11 {
 						if (child.payload[10] & 0x80) != 0 {
 							colrRange = "pc"
@@ -753,15 +846,48 @@ func parseMP4STSD(b []byte, codecType string, stream *Stream) bool {
 			if !ok || !parsed {
 				return false
 			}
+		case "alac":
+			var parsed bool
+			ok := walkMP4Boxes(children, func(child mp4Box) bool {
+				if child.typ == "sinf" {
+					return false
+				}
+				if child.typ == "alac" {
+					sr, ch, bd, lay, ok := parseALACConfig(child.payload, true)
+					if !ok {
+						return false
+					}
+					stream.Codec = "alac"
+					sampleRate = sr
+					channels = ch
+					stream.BitDepth = bd
+					layout = lay
+					parsed = true
+				}
+				return true
+			})
+			if !ok || !parsed {
+				return false
+			}
 		case "Opus":
 			stream.Codec = "opus"
 			sampleRate = 48000
-			walkMP4Boxes(children, func(child mp4Box) bool {
-				if child.typ == "dOps" && len(child.payload) >= 2 {
+			ok := walkMP4Boxes(children, func(child mp4Box) bool {
+				if child.typ == "sinf" {
+					return false
+				}
+				if child.typ == "dOps" {
+					if len(child.payload) < 10 || child.payload[0] != 0 || child.payload[9] > 1 {
+						return false
+					}
 					channels = int(child.payload[1])
 				}
 				return true
 			})
+			if !ok {
+				return false
+			}
+			layout = oggVorbisChannelLayout(channels)
 		default:
 			return false
 		}
