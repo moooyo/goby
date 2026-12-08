@@ -1,10 +1,12 @@
-import type { AuthSession, BackgroundPreviewResponse, DisplayPreferences, ItemQuery, ItemsResponse, MediaItem, MediaStream, PlaybackEvent, PlaybackInfo, PlaybackOptions, PlaybackSession, SearchHintsResponse, SystemInfo, ThemeMediaResponse, User, UserConfiguration, UserData } from '../types.ts';
+import type { AuthSession, BackgroundPreviewResponse, DisplayPreferences, ItemQuery, ItemsResponse, MediaItem, MediaStream, PlaybackEvent, PlaybackInfo, PlaybackOptions, PlaybackSession, SearchHintsResponse, SignedMediaTicket, SystemInfo, ThemeMediaResponse, User, UserConfiguration, UserData } from '../types.ts';
 import { NATIVE_HLS_STARTUP_RETRY_MS } from './nativeHLSStartup.ts';
 import { applyUserConfiguration, configurePreferencePersistence, resolveItemPreferences, setPreferenceScope } from './preferences.ts';
 import { remoteCommands } from './remoteControl.ts';
 import { loadSubtitleText } from './subtitlePlayback.ts';
 import { collectFontAttachments } from './subtitles/ass/fontLoader.ts';
 import { detectSubtitleCapabilities, type SubtitleCapabilities } from './subtitles/subtitleCapabilities.ts';
+
+export type { SignedMediaTicket } from '../types.ts';
 
 const SESSION_KEY = 'goby.player.session.v1';
 const DEVICE_KEY = 'goby.player.device.v1';
@@ -14,9 +16,10 @@ const NATIVE_HLS_EXTERNAL_TEXT_FEATURE = 'GobyNativeHLSExternalTextV1';
 const MSE_HLS_EXTERNAL_TEXT_FEATURE = 'GobyMSEHLSExternalTextV1';
 const NATIVE_HLS_STARTUP_RECOVERY_FEATURE = 'GobyNativeHLSStartupRecoveryV1';
 const CLIENT_PGS_FEATURE = 'GobyClientPGSV1';
+const MEDIA_TICKET_TTL_SECONDS = 900;
 export const MEDIA_TICKET_QUERY_PARAM = 'goby_ticket';
 export type HLSExternalTextTransport = 'native' | 'mse';
-type HLSFeatures = { externalText?: HLSExternalTextTransport; startupRecovery?: boolean };
+type HLSFeatures = { externalText?: HLSExternalTextTransport; startupRecovery?: boolean; mse?: boolean; fmp4?: boolean };
 type Query = Record<string, string | number | boolean | undefined>;
 
 export interface NativePlaybackCapabilities {
@@ -25,14 +28,6 @@ export interface NativePlaybackCapabilities {
   NativeFMP4Remux?: boolean;
   SignedMediaTickets?: boolean;
   ClientPGSExternal?: boolean;
-}
-
-export interface SignedMediaTicket {
-  Ticket: string;
-  ItemId: string;
-  PathPrefix: string;
-  ExpiresUnix: number;
-  TtlSeconds: number;
 }
 
 export function parseNativePlaybackCapabilities(value: unknown): NativePlaybackCapabilities {
@@ -121,12 +116,29 @@ export function browserDeviceProfile(
     ...(clientPgs ? [{ Format: 'hdmv_pgs_subtitle', Method: 'External' }] : []),
     { Format: 'hdmv_pgs_subtitle,dvd_subtitle', Method: 'Encode', Container: 'ts', Protocol: 'hls' },
   ];
+  const fmp4AudioCodecs = typeof MediaSource !== 'undefined' && typeof MediaSource.isTypeSupported === 'function'
+    && MediaSource.isTypeSupported('audio/mp4; codecs="opus"')
+    ? 'aac,opus'
+    : 'aac';
+  const tsProfile = {
+    Type: 'Video', Container: 'ts', Protocol: 'hls', VideoCodec: 'h264', AudioCodec: 'aac', Context: 'Streaming',
+    MaxAudioChannels: '2', MinSegments: 1, SegmentLength: 6, BreakOnNonKeyFrames: false, MaxWidth: preset?.[0], MaxHeight: preset?.[1], ManifestSubtitles: 'vtt',
+  };
+  const fmp4Profile = {
+    Type: 'Video', Container: 'fmp4', Protocol: 'hls', VideoCodec: 'h264', AudioCodec: fmp4AudioCodecs, Context: 'Streaming',
+    MaxAudioChannels: '2', MinSegments: 1, SegmentLength: 6, BreakOnNonKeyFrames: false, MaxWidth: preset?.[0], MaxHeight: preset?.[1],
+  };
+  const supportsMse = hls.externalText === 'mse' || hls.mse === true;
+  const transcodingProfiles = hls.fmp4
+    ? [fmp4Profile, tsProfile]
+    : supportsMse
+      ? [tsProfile, fmp4Profile]
+      : [tsProfile];
   return {
     Name: CLIENT, SupportedMediaTypes: 'Video', MaxStreamingBitrate: preset?.[2] ?? 120_000_000,
     ...(features.length > 0 && { DeclaredFeatures: features }),
     DirectPlayProfiles: direct,
-    TranscodingProfiles: [{ Type: 'Video', Container: 'ts', Protocol: 'hls', VideoCodec: 'h264', AudioCodec: 'aac', Context: 'Streaming',
-      MaxAudioChannels: '2', MinSegments: 1, SegmentLength: 6, BreakOnNonKeyFrames: false, MaxWidth: preset?.[0], MaxHeight: preset?.[1], ManifestSubtitles: 'vtt' }],
+    TranscodingProfiles: transcodingProfiles,
     CodecProfiles: [{ Type: 'Video', Codec: 'h264', Conditions: [
       { Condition: 'LessThanEqual', Property: 'VideoBitDepth', Value: '8', IsRequired: false },
       { Condition: 'Equals', Property: 'VideoRangeType', Value: 'SDR', IsRequired: false },
@@ -140,6 +152,7 @@ export class GobyApi {
   readonly deviceId = newDeviceId();
   private preferenceWrites: Promise<void> = Promise.resolve();
   private retiringPlayback = new Map<string, { owner: AuthSession; done: Promise<void> }>();
+  private cachedCapabilities: Promise<NativePlaybackCapabilities> | null = null;
 
   constructor() {
     this.updateScope();
@@ -152,6 +165,19 @@ export class GobyApi {
   }
 
   getSession(): AuthSession | null { return this.session; }
+  setSession(session: AuthSession | null): void {
+    const prev = this.session;
+    const changed =
+      !session ||
+      prev?.AccessToken !== session.AccessToken ||
+      prev?.User?.Id !== session.User?.Id ||
+      prev?.serverUrl !== session.serverUrl;
+    this.session = session;
+    if (changed) {
+      this.cachedCapabilities = null;
+    }
+    this.persistSession();
+  }
   matchesSession(owner: AuthSession): boolean {
     return this.session?.AccessToken === owner.AccessToken && this.session?.User.Id === owner.User.Id
       && this.session?.serverUrl === owner.serverUrl && this.session?.SessionInfo?.Id === owner.SessionInfo?.Id;
@@ -208,7 +234,7 @@ export class GobyApi {
       const failure = value as { ResponseStatus?: { ErrorCode?: string; Message?: string }; Error?: { Code?: string; Message?: string } } | undefined;
       const code = failure?.ResponseStatus?.ErrorCode || failure?.Error?.Code || `http_${response.status}`;
       const message = failure?.ResponseStatus?.Message || failure?.Error?.Message || (text && !text.includes('<') ? text.slice(0, 500) : response.statusText) || 'The server rejected the request.';
-      if (response.status === 401 && !options.anonymous && this.session?.AccessToken === requestToken) { this.session = null; this.persistSession(); }
+      if (response.status === 401 && !options.anonymous && this.session?.AccessToken === requestToken) { this.setSession(null); }
       throw new ApiError(response.status, code, message);
     }
     if (options.expectedStatus !== undefined && response.status !== options.expectedStatus || text && value === undefined) {
@@ -220,21 +246,22 @@ export class GobyApi {
   async authenticate(username: string, password: string): Promise<AuthSession> {
     const result = await this.request<Omit<AuthSession, 'serverUrl'>>('/emby/Users/AuthenticateByName', { method: 'POST', anonymous: true, body: { Username: username, Pw: password } });
     if (!result?.AccessToken || !result.User?.Id) throw new ApiError(200, 'invalid_response', 'The server returned an incomplete authentication response.');
-    this.session = { ...result, serverUrl: window.location.origin }; this.persistSession();
+    const nextSession: AuthSession = { ...result, serverUrl: window.location.origin };
+    this.setSession(nextSession);
     if (result.User.Configuration) applyUserConfiguration(result.User.Configuration);
-    return this.session;
+    return nextSession;
   }
   async logout(): Promise<void> {
     try { if (this.session) await this.request('/emby/Sessions/Logout', { method: 'POST' }); }
-    finally { this.session = null; this.persistSession(); }
+    finally { this.setSession(null); }
   }
   systemInfo(): Promise<SystemInfo> { return this.request('/emby/System/Info/Public', { anonymous: true }); }
   endpoint(): Promise<{ IsLocal?: boolean; IsInNetwork?: boolean }> { return this.request('/emby/System/Endpoint'); }
   async currentUser(): Promise<User> {
     const owner = this.session?.AccessToken;
     const user = await this.request<User>(`/emby/Users/${encodeURIComponent(this.userId())}`);
-    if (!owner || this.session?.AccessToken !== owner) throw new ApiError(401, 'session_changed', 'The active account changed before its profile was loaded.');
-    this.session = { ...this.session, User: user }; this.persistSession();
+    if (!owner || !this.session || this.session.AccessToken !== owner) throw new ApiError(401, 'session_changed', 'The active account changed before its profile was loaded.');
+    this.setSession({ ...this.session, User: user });
     return user;
   }
   publicUsers(): Promise<User[]> { return this.request('/emby/Users/Public', { anonymous: true }); }
@@ -296,16 +323,61 @@ export class GobyApi {
     if (this.session && !absolute.searchParams.has('api_key')) absolute.searchParams.set('api_key', this.session.AccessToken);
     return absolute.href;
   }
-  async getNativeCapabilities(signal?: AbortSignal): Promise<NativePlaybackCapabilities> {
-    try {
-      const value = await this.request<unknown>('/api/v1/playback/capabilities', { signal });
-      return parseNativePlaybackCapabilities(value);
-    } catch (error) {
-      if (error instanceof ApiError && (error.status === 404 || error.status === 405 || error.status === 501 || error.code === 'invalid_response')) {
-        return {};
-      }
-      throw error;
+  getNativeCapabilities(signal?: AbortSignal): Promise<NativePlaybackCapabilities> {
+    if (signal?.aborted) {
+      return Promise.reject(
+        signal.reason instanceof Error
+          ? signal.reason
+          : new DOMException('The operation was aborted.', 'AbortError'),
+      );
     }
+    if (!this.cachedCapabilities) {
+      const ownerToken = this.session?.AccessToken;
+      let pending: Promise<NativePlaybackCapabilities> | null = null;
+      pending = (async (): Promise<NativePlaybackCapabilities> => {
+        try {
+          const value = await this.request<unknown>('/api/v1/playback/capabilities');
+          return parseNativePlaybackCapabilities(value);
+        } catch (error) {
+          if (this.cachedCapabilities === pending) {
+            this.cachedCapabilities = null;
+          }
+          if (
+            error instanceof ApiError &&
+            (error.status === 404 || error.status === 405 || error.status === 501 || error.code === 'invalid_response')
+          ) {
+            const empty: NativePlaybackCapabilities = {};
+            if (this.session?.AccessToken === ownerToken) {
+              this.cachedCapabilities = Promise.resolve(empty);
+            }
+            return empty;
+          }
+          throw error;
+        }
+      })();
+      pending.catch(() => undefined);
+      this.cachedCapabilities = pending;
+    }
+    const cached = this.cachedCapabilities;
+    if (!signal) return cached;
+    return new Promise<NativePlaybackCapabilities>((resolve, reject) => {
+      const onAbort = () => reject(
+        signal.reason instanceof Error
+          ? signal.reason
+          : new DOMException('The operation was aborted.', 'AbortError'),
+      );
+      signal.addEventListener('abort', onAbort, { once: true });
+      cached.then(
+        value => {
+          signal.removeEventListener('abort', onAbort);
+          resolve(value);
+        },
+        error => {
+          signal.removeEventListener('abort', onAbort);
+          reject(error);
+        },
+      );
+    });
   }
   async issueMediaTicket(itemId: string, pathPrefix: string, ttlSeconds?: number, signal?: AbortSignal): Promise<SignedMediaTicket> {
     const body: { ItemId: string; PathPrefix: string; TtlSeconds?: number } = {
@@ -396,7 +468,16 @@ export class GobyApi {
       await retiring.done;
       signal?.throwIfAborted();
     }
-    const info = await this.playbackInfo(id, options, hls, signal);
+    let nativeCaps: NativePlaybackCapabilities = {};
+    let effectiveHls = hls;
+    if (!options.external) {
+      nativeCaps = await this.getNativeCapabilities(signal).catch((): NativePlaybackCapabilities => ({}));
+      signal?.throwIfAborted();
+      if (nativeCaps.NativeFMP4Remux && (hls?.externalText === 'mse' || hls?.mse)) {
+        effectiveHls = { ...hls, fmp4: true };
+      }
+    }
+    const info = await this.playbackInfo(id, options, effectiveHls, signal);
     const source = options.mediaSourceId === undefined ? info.MediaSources?.[0] : info.MediaSources?.find(candidate => candidate.Id === options.mediaSourceId);
     if (info.ErrorCode || !source) throw new ApiError(422, info.ErrorCode || 'NoCompatibleStream', 'No compatible playback stream is available for this browser and account.');
     let url: string;
@@ -410,6 +491,33 @@ export class GobyApi {
       const bindings = ownedUrl.searchParams.getAll(key);
       if (bindings.length !== 1 || bindings[0] !== value) ownedUrl.searchParams.set(key, value);
     }
+    const audioTrackCount = source.MediaStreams?.filter(stream => stream.Type === 'Audio').length ?? 0;
+    if (!options.external && nativeCaps.DemuxedMultiAudioHLS && method !== 'DirectPlay' && /\.m3u8(\?|$)/i.test(ownedUrl.pathname) && audioTrackCount >= 2) {
+      ownedUrl.searchParams.set('GobyMultiAudio', 'true');
+    }
+    let mediaTicket: SignedMediaTicket | undefined;
+    let mediaTicketPathPrefix: string | undefined;
+    if (!options.external && nativeCaps.SignedMediaTickets) {
+      const pathPrefix = `/emby/Videos/${encodeURIComponent(id)}/`;
+      try {
+        mediaTicket = await this.issueMediaTicket(id, pathPrefix, MEDIA_TICKET_TTL_SECONDS, signal);
+        mediaTicketPathPrefix = pathPrefix;
+      } catch (error) {
+        if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) throw error;
+        // Fall back to standard api_key URLs so playback never breaks if ticket issuance fails.
+      }
+      signal?.throwIfAborted();
+    }
+    const applyTicketIfScoped = (rawUrl: string): string => {
+      if (!mediaTicket || !mediaTicketPathPrefix || !rawUrl) return rawUrl;
+      try {
+        const parsed = new URL(rawUrl, window.location.origin);
+        if (parsed.origin === window.location.origin && parsed.pathname.startsWith(mediaTicketPathPrefix)) {
+          return this.appendMediaTicket(rawUrl, mediaTicket);
+        }
+      } catch { /* Keep the original URL if it cannot be parsed. */ }
+      return rawUrl;
+    };
     const selectedSubtitle = options.subtitleStreamIndex ?? source.DefaultSubtitleStreamIndex;
     if (source.DefaultSubtitleStreamIndex === undefined && selectedSubtitle !== undefined) source.DefaultSubtitleStreamIndex = selectedSubtitle;
     const externalPgsSubtitles: Record<number, string> = {};
@@ -419,19 +527,28 @@ export class GobyApi {
       try {
         const resolvedUrl = new URL(this.mediaUrl(stream.DeliveryUrl));
         if (resolvedUrl.origin === window.location.origin && /\/Stream\.sup$/i.test(resolvedUrl.pathname)) {
-          externalPgsSubtitles[stream.Index] = resolvedUrl.href;
+          externalPgsSubtitles[stream.Index] = applyTicketIfScoped(resolvedUrl.href);
         }
       } catch { /* Ignore invalid or cross-origin PGS delivery URLs. */ }
     }
     const fontAttachments = collectFontAttachments(source.MediaStreams, {
       baseOrigin: window.location.origin,
       resolveMediaUrl: path => this.mediaUrl(path),
-    });
+    }).map(attachment => mediaTicket ? { ...attachment, url: applyTicketIfScoped(attachment.url) } : attachment);
     const subtitle = source.MediaStreams?.find(stream => stream.Type === 'Subtitle' && stream.Index === selectedSubtitle && stream.DeliveryMethod === 'External' && stream.Codec?.toLowerCase() !== 'hdmv_pgs_subtitle');
-    return { info, source, url: ownedUrl.href, method, startTimeTicks: options.startTimeTicks ?? 0, timelineOffsetSeconds: 0,
-      subtitleUrl: method !== 'Transcode' && subtitle?.DeliveryUrl ? this.mediaUrl(subtitle.DeliveryUrl) : undefined,
+    const rawSubtitleUrl = method !== 'Transcode' && subtitle?.DeliveryUrl ? this.mediaUrl(subtitle.DeliveryUrl) : undefined;
+    return {
+      info,
+      source,
+      url: applyTicketIfScoped(ownedUrl.href),
+      method,
+      startTimeTicks: options.startTimeTicks ?? 0,
+      timelineOffsetSeconds: 0,
+      subtitleUrl: rawSubtitleUrl ? applyTicketIfScoped(rawSubtitleUrl) : undefined,
       ...(Object.keys(externalPgsSubtitles).length > 0 ? { externalPgsSubtitles } : {}),
-      ...(fontAttachments.length > 0 ? { fontAttachments } : {}) };
+      ...(fontAttachments.length > 0 ? { fontAttachments } : {}),
+      ...(mediaTicket ? { mediaTicket, mediaTicketPathPrefix } : {}),
+    };
   }
   hlsExternalTextUrl(playback: PlaybackSession, itemId: string, index: number, raw: unknown): string | undefined {
     if (typeof raw !== 'string' || !this.session) return;

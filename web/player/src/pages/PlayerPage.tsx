@@ -15,6 +15,7 @@ import { isPlayableSubtitle, loadItemPreferences, resolveItemPreferences, setIte
 import { IntroCreditsController, type IntroCreditsState } from '../lib/playback/IntroCreditsController';
 import { canSwitchAudioInPlace, normalizeNativeAudioTracks, switchAudioInPlace, switchNativeAudioInPlace, type NativeAudioTrackListLike } from '../lib/playback/multiaudio';
 import { ProgressReporter } from '../lib/playback/ProgressReporter';
+import { TicketRefresher } from '../lib/playback/ticketRefresher';
 import { PgsCanvasRenderer } from '../lib/subtitles/pgs/PgsCanvasRenderer';
 import { SubtitleController } from '../lib/subtitles/SubtitleController';
 import type { AuthSession, MediaItem, PlaybackOptions, PlaybackSession, Quality } from '../types';
@@ -97,6 +98,7 @@ type ActivePlayback = {
   ownsExternalText?: boolean;
   nativeFiniteHLS?: boolean;
   startupRecovery?: ReturnType<typeof nativeHLSStartupRecovery>;
+  ticketRefresher?: TicketRefresher;
   subtitleController?: SubtitleController;
   setSubtitleTrack?: (index: number) => boolean;
   disposeOpening?: () => void;
@@ -255,6 +257,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
       immediate,
       beforeStop: () => {
         active.startupRecovery?.dispose();
+        active.ticketRefresher?.dispose();
         active.disposeOpening?.();
         active.disposeSubtitles?.();
       },
@@ -308,9 +311,12 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
     try {
       await stop(previous);
       if (!current()) return;
-      const externalTextTransport = options.external ? undefined : offerHLSExternalText(hlsTransport(videoRef.current));
+      const transport = options.external ? null : hlsTransport(videoRef.current);
+      const externalTextTransport = options.external ? undefined : offerHLSExternalText(transport);
       const session = await api.negotiatePlayback(target.Id, { ...options, startTimeTicks: Math.round(at * TICKS_PER_SECOND) }, {
-        externalText: externalTextTransport, startupRecovery: externalTextTransport === 'native' && supportsNativeHLSStartupRecovery(),
+        externalText: externalTextTransport,
+        startupRecovery: externalTextTransport === 'native' && supportsNativeHLSStartupRecovery(),
+        mse: transport === 'mse',
       }, controller.signal);
       // An unmounted negotiation has no attached media. Its prepared play ID
       // can be reused by the next start, so don't send an obsolete Stop for it.
@@ -490,13 +496,32 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
     const textTransport = active.externalTextTransport === transport ? active.externalTextTransport : undefined;
     const externalTracks = externalTextTracks(playback, active.item.Id, textTransport);
     active.ownsExternalText = externalTracks !== undefined;
+    const initialMediaTicket = playback.mediaTicket;
+    const ticketPathPrefix = playback.mediaTicketPathPrefix;
+    const ticketRefresher = initialMediaTicket && ticketPathPrefix
+      ? new TicketRefresher({
+          initialTicket: initialMediaTicket,
+          pathPrefix: ticketPathPrefix,
+          baseOrigin: window.location.origin,
+          issueTicket: signal => {
+            if (!current()) return Promise.reject(new DOMException('Playback session ended.', 'AbortError'));
+            return api.issueMediaTicket(active.item.Id, ticketPathPrefix, 900, signal);
+          },
+        })
+      : undefined;
+    active.ticketRefresher = ticketRefresher;
+    const rewriteTicketUrl = ticketRefresher ? (rawUrl: string) => ticketRefresher.rewriteUrl(rawUrl) : undefined;
     const subtitleController = new SubtitleController(playback, {
       hlsExternalTextTracks: externalTracks,
       ownsHlsExternalText: active.ownsExternalText,
-      resolveMediaUrl: path => api.mediaUrl(path),
+      resolveMediaUrl: path => {
+        const resolved = api.mediaUrl(path);
+        return rewriteTicketUrl ? rewriteTicketUrl(resolved) : resolved;
+      },
     });
     active.subtitleController = subtitleController;
     const hasSessionBoundSubtitles = Boolean(externalTracks || playback.externalPgsSubtitles);
+    const hasSessionBoundResources = hasSessionBoundSubtitles || Boolean(ticketRefresher);
     const claimStartup = useNativeHLS && externalTracks && supportsNativeHLSStartupRecovery() ? api.nativeHLSStartupClaim(playback, active.item.Id, active.owner) : undefined;
     const failNativeStartup = (message: string) => {
       if (!current()) return;
@@ -529,9 +554,10 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
     const authChanged = () => {
       if (api.matchesSession(active.owner)) return;
       recovery?.dispose();
+      ticketRefresher?.dispose();
       disposeSubtitles();
     };
-    if (hasSessionBoundSubtitles) window.addEventListener('goby:session', authChanged);
+    if (hasSessionBoundResources) window.addEventListener('goby:session', authChanged);
     const play = () => {
       if (!current() || hlsOpening.current || recovery?.pending || pauseIntent.current) return;
       void video.play().catch((failure: unknown) => {
@@ -583,9 +609,17 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
     }
     if (useMSE) {
       const client = new Hls({ autoStartLoad: false, backBufferLength: 45, renderTextTracksNatively: true,
+        ...(rewriteTicketUrl ? {
+          xhrSetup: (xhr: XMLHttpRequest, url: string) => {
+            const rewritten = rewriteTicketUrl(url);
+            if (rewritten !== url) {
+              xhr.open('GET', rewritten, true);
+            }
+          },
+        } : {}),
         // No HLS text controller may fetch renditions or claim the independent track.
         ...(externalTracks ? { subtitleTrackController: undefined, subtitleStreamController: undefined, timelineController: undefined }
-          : { fLoader: subtitleFragmentLoader(disposeSubtitles) }),
+          : { fLoader: subtitleFragmentLoader(disposeSubtitles, rewriteTicketUrl) }),
       });
       hls = client;
       hlsRef.current = client;
@@ -622,7 +656,29 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
         readyAtRequestedPosition();
       };
       hlsOpening.current = openAtRequestedPosition;
+      let initialAudioSynced = false;
+      const syncInitialAudioTrack = () => {
+        if (initialAudioSynced || !current() || client.audioTracks.length < 2) return;
+        const selectedIndex = active.selection.audioStreamIndex;
+        if (selectedIndex === undefined) {
+          initialAudioSynced = true;
+          return;
+        }
+        const sourceAudioStreams = active.session.source.MediaStreams?.filter(stream => stream.Type === 'Audio') ?? [];
+        const targetStream = sourceAudioStreams.find(stream => stream.Index === selectedIndex);
+        if (!targetStream) {
+          initialAudioSynced = true;
+          return;
+        }
+        const trackIndex = canSwitchAudioInPlace(client.audioTracks, targetStream, sourceAudioStreams);
+        initialAudioSynced = true;
+        if (trackIndex >= 0 && client.audioTrack !== trackIndex) {
+          client.audioTrack = trackIndex;
+        }
+      };
+      client.on(Hls.Events.AUDIO_TRACKS_UPDATED, syncInitialAudioTrack);
       client.on(Hls.Events.MANIFEST_PARSED, () => {
+        syncInitialAudioTrack();
         client.startLoad(requestedPosition.current);
         if (hlsOpening.current) openAtRequestedPosition();
       });
@@ -747,7 +803,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
             setPgsTrack({
               session: playback,
               streamIndex: index,
-              url: resolved.url,
+              url: rewriteTicketUrl ? rewriteTicketUrl(resolved.url) : resolved.url,
               generation: ++pgsGenerationRef.current,
             });
           }
@@ -773,7 +829,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
           if (!isHls && resolved.url) {
             const controller = new AbortController();
             directText = controller;
-            loadDirectSubtitleTrack(video, resolved.url, controller.signal);
+            loadDirectSubtitleTrack(video, rewriteTicketUrl ? rewriteTicketUrl(resolved.url) : resolved.url, controller.signal);
           }
         }
       };
@@ -791,6 +847,8 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
       disposed = true;
       recovery?.dispose();
       if (active.startupRecovery === recovery) active.startupRecovery = undefined;
+      ticketRefresher?.dispose();
+      if (active.ticketRefresher === ticketRefresher) active.ticketRefresher = undefined;
       active.disposeOpening?.();
       disposeSubtitles();
       if (active.disposeSubtitles === disposeSubtitles) active.disposeSubtitles = undefined;
@@ -800,7 +858,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
         video.removeEventListener('canplay', settleRecovery);
         video.removeEventListener('seeked', settleRecovery);
       }
-      if (hasSessionBoundSubtitles) window.removeEventListener('goby:session', authChanged);
+      if (hasSessionBoundResources) window.removeEventListener('goby:session', authChanged);
       detachStartEvents?.();
       if (hlsRef.current === hls) {
         hlsOpening.current = null;
@@ -911,6 +969,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
   const exit = useCallback(() => {
     negotiationRef.current?.abort();
     activeRef.current?.startupRecovery?.dispose();
+    activeRef.current?.ticketRefresher?.dispose();
     if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined);
     appRef.current.changed();
     appRef.current.navigate({ page: 'detail', id: item?.SeriesId || item?.Id || id });

@@ -197,7 +197,10 @@ export function bindNativeHLSSubtitles(video: HTMLVideoElement, streamIndex: num
   };
 }
 
-export function subtitleFragmentLoader(onUnavailable: () => void): NonNullable<HlsConfig['fLoader']> {
+export function subtitleFragmentLoader(
+  onUnavailable: () => void,
+  rewriteUrl?: (url: string) => string,
+): NonNullable<HlsConfig['fLoader']> {
   const preparation = new SubtitlePreparation();
   return class implements Loader<FragmentLoaderContext> {
     readonly delegate: Loader<FragmentLoaderContext>;
@@ -225,7 +228,8 @@ export function subtitleFragmentLoader(onUnavailable: () => void): NonNullable<H
       const headers = new Headers(context.headers);
       headers.set('Prefer', 'respond-async');
       if (context.rangeEnd) headers.set('Range', `bytes=${context.rangeStart ?? 0}-${context.rangeEnd - 1}`);
-      void preparation.load(url.href, request.signal, headers).then(result => {
+      const targetUrl = rewriteUrl ? rewriteUrl(url.href) : url.href;
+      void preparation.load(targetUrl, request.signal, headers).then(result => {
         if (request.signal.aborted) return;
         if (!result) {
           // hls.js can escalate a subtitle fragment error to a fatal variant error.

@@ -318,6 +318,14 @@ export interface FontAttachmentRef {
   readonly mimeType?: string;
 }
 
+export interface SignedMediaTicket {
+  Ticket: string;
+  ItemId: string;
+  PathPrefix: string;
+  ExpiresUnix: number;
+  TtlSeconds: number;
+}
+
 export interface PlaybackSession {
   info: PlaybackInfo;
   source: MediaSource;
@@ -328,6 +336,8 @@ export interface PlaybackSession {
   subtitleUrl?: string;
   externalPgsSubtitles?: Record<number, string>;
   fontAttachments?: FontAttachmentRef[];
+  mediaTicket?: SignedMediaTicket;
+  mediaTicketPathPrefix?: string;
 }
 
 export interface PlaybackEvent {
