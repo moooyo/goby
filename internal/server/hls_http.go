@@ -23,9 +23,89 @@ func (s *Server) registerHLSRoutes(mux *http.ServeMux) {
 		mux.HandleFunc("GET /emby/"+kind+"/{Id}/hls1/{PlaylistId}/{SegmentFile}", s.requireEmby(s.hlsSegment(kind == "Audio")))
 		mux.HandleFunc("GET /emby/"+kind+"/{Id}/hls2/{PlaylistId}/{Artifact}", s.requireEmby(s.hlsArtifactWithNativeRemux(kind == "Audio")))
 	}
+	// Dispatch /emby/Videos/{Id}/hls2/{PlaylistId}/multiaudio/... using wildcard
+	// segment placeholders so Go's ServeMux keeps /emby/Videos/{Id}/{MediaSourceId}/
+	// Subtitles/... and Attachments/... strictly more specific with zero conflicts.
+	multiAudioMaster := s.requireEmbyOrMediaTicket(s.hlsNativeMultiAudioMaster)
+	multiAudioTrackPlaylist := s.requireEmbyOrMediaTicket(s.hlsNativeMultiAudioTrackPlaylist)
+	multiAudioArtifact := s.requireEmbyOrMediaTicket(s.hlsNativeMultiAudioArtifact)
+	mux.HandleFunc("GET /emby/Videos/{Id}/{HLSKind}/{PlaylistId}/{HLSMode}/{Artifact}", func(w http.ResponseWriter, r *http.Request) {
+		if r.PathValue("HLSKind") == "hls2" && r.PathValue("HLSMode") == "multiaudio" && r.PathValue("Artifact") == "master.m3u8" {
+			multiAudioMaster(w, r)
+			return
+		}
+		apiError(w, r, http.StatusNotFound, "not_implemented", "This operation has not been implemented.")
+	})
+	mux.HandleFunc("GET /emby/Videos/{Id}/{HLSKind}/{PlaylistId}/{HLSMode}/{Track}/{Artifact}", func(w http.ResponseWriter, r *http.Request) {
+		if r.PathValue("HLSKind") == "hls2" && r.PathValue("HLSMode") == "multiaudio" {
+			if r.PathValue("Artifact") == "main.m3u8" {
+				multiAudioTrackPlaylist(w, r)
+				return
+			}
+			multiAudioArtifact(w, r)
+			return
+		}
+		apiError(w, r, http.StatusNotFound, "not_implemented", "This operation has not been implemented.")
+	})
 	mux.HandleFunc("POST /emby/Videos/{Id}/hls2/{PlaylistId}/startup-recovery/{AttemptId}", s.requireEmby(s.claimHLSStartupRecovery))
 	mux.HandleFunc("DELETE /emby/Videos/ActiveEncodings", s.requirePlaybackControl(s.stopHLSEncodings))
 	mux.HandleFunc("POST /emby/Videos/ActiveEncodings/Delete", s.requirePlaybackControl(s.stopHLSEncodings))
+}
+
+type mediaTicketAuthContextKey struct{}
+
+type mediaTicketAuthContext struct {
+	claims MediaTicketClaims
+	token  string
+}
+
+func mediaTicketAuthFromContext(ctx context.Context) (mediaTicketAuthContext, bool) {
+	if ctx == nil {
+		return mediaTicketAuthContext{}, false
+	}
+	v, ok := ctx.Value(mediaTicketAuthContextKey{}).(mediaTicketAuthContext)
+	return v, ok
+}
+
+// requireEmbyOrMediaTicket authenticates an HLS request via either a signed,
+// path-bound ?goby_ticket=... matching an active HLS session or standard Emby
+// credentials. When ?goby_ticket=... is present, it is verified strictly and
+// never silently downgraded.
+func (s *Server) requireEmbyOrMediaTicket(next http.HandlerFunc) http.HandlerFunc {
+	embyAuth := s.requireEmby(next)
+	return func(w http.ResponseWriter, r *http.Request) {
+		ticket, present, valid := extractMediaTicketQueryParam(r)
+		if !present {
+			embyAuth(w, r)
+			return
+		}
+		if !valid {
+			embyTextError(w, r, http.StatusUnauthorized, embyInvalidTokenMessage)
+			return
+		}
+		claims, ok := s.authenticateMediaTicketRequest(r)
+		if !ok {
+			embyTextError(w, r, http.StatusUnauthorized, embyInvalidTokenMessage)
+			return
+		}
+		itemID := r.PathValue("Id")
+		playlistID := r.PathValue("PlaylistId")
+		if itemID == "" || playlistID == "" || claims.ItemID != itemID {
+			embyTextError(w, r, http.StatusUnauthorized, embyInvalidTokenMessage)
+			return
+		}
+		session, err := s.hls.findByMediaTicket(playlistID, claims, itemID)
+		if err != nil {
+			embyTextError(w, r, http.StatusUnauthorized, embyInvalidTokenMessage)
+			return
+		}
+		ctx := context.WithValue(r.Context(), principalKey, session.principal)
+		ctx = context.WithValue(ctx, mediaTicketAuthContextKey{}, mediaTicketAuthContext{
+			claims: claims,
+			token:  ticket,
+		})
+		next(w, r.WithContext(ctx))
+	}
 }
 
 func hlsSessionURL(session *hlsSession, resource, file, token string, start int64) string {

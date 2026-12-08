@@ -9,9 +9,15 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
+
+// MediaTicketQueryParam is the query parameter name carrying a signed
+// ephemeral media ticket on HLS and media asset URLs.
+const MediaTicketQueryParam = "goby_ticket"
 
 const (
 	mediaTicketKeyBytes    = 32
@@ -207,4 +213,61 @@ func isSafeMediaTicketPath(p string) bool {
 		}
 	}
 	return true
+}
+
+// extractMediaTicketQueryParam inspects r.URL.RawQuery for a case-insensitive
+// goby_ticket parameter. It returns (token, present, valid) where present is
+// true whenever any goby_ticket query entry was supplied, and valid is true
+// only when exactly one non-empty token value is present in a well-formed query.
+func extractMediaTicketQueryParam(r *http.Request) (string, bool, bool) {
+	if r == nil || r.URL == nil || r.URL.RawQuery == "" {
+		return "", false, false
+	}
+	parsed, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		// Detect whether the malformed query attempted to carry a media ticket.
+		if strings.Contains(strings.ToLower(r.URL.RawQuery), MediaTicketQueryParam+"=") {
+			return "", true, false
+		}
+		return "", false, false
+	}
+	var values []string
+	for name, entries := range parsed {
+		if strings.EqualFold(name, MediaTicketQueryParam) {
+			values = append(values, entries...)
+		}
+	}
+	if len(values) == 0 {
+		return "", false, false
+	}
+	if len(values) != 1 || strings.TrimSpace(values[0]) == "" {
+		return "", true, false
+	}
+	return values[0], true, true
+}
+
+// authenticateMediaTicketRequest verifies a signed ?goby_ticket=... query
+// parameter against s.mediaTickets and r.URL.Path. It returns the verified
+// claims and true only when a single valid, unexpired, path-matching ticket
+// is present.
+func (s *Server) authenticateMediaTicketRequest(r *http.Request) (MediaTicketClaims, bool) {
+	if s == nil || s.mediaTickets == nil || r == nil || r.URL == nil {
+		return MediaTicketClaims{}, false
+	}
+	if r.URL.RawPath != "" && !isSafeMediaTicketPath(r.URL.RawPath) {
+		return MediaTicketClaims{}, false
+	}
+	ticket, present, valid := extractMediaTicketQueryParam(r)
+	if !present || !valid {
+		return MediaTicketClaims{}, false
+	}
+	now := time.Now()
+	if s.mediaTickets.now != nil {
+		now = s.mediaTickets.now()
+	}
+	claims, err := s.mediaTickets.VerifyPath(ticket, r.URL.Path, now)
+	if err != nil {
+		return MediaTicketClaims{}, false
+	}
+	return claims, true
 }

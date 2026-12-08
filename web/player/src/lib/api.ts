@@ -14,9 +14,61 @@ const NATIVE_HLS_EXTERNAL_TEXT_FEATURE = 'GobyNativeHLSExternalTextV1';
 const MSE_HLS_EXTERNAL_TEXT_FEATURE = 'GobyMSEHLSExternalTextV1';
 const NATIVE_HLS_STARTUP_RECOVERY_FEATURE = 'GobyNativeHLSStartupRecoveryV1';
 const CLIENT_PGS_FEATURE = 'GobyClientPGSV1';
+export const MEDIA_TICKET_QUERY_PARAM = 'goby_ticket';
 export type HLSExternalTextTransport = 'native' | 'mse';
 type HLSFeatures = { externalText?: HLSExternalTextTransport; startupRecovery?: boolean };
 type Query = Record<string, string | number | boolean | undefined>;
+
+export interface NativePlaybackCapabilities {
+  NativePlaybackV1?: boolean;
+  DemuxedMultiAudioHLS?: boolean;
+  NativeFMP4Remux?: boolean;
+  SignedMediaTickets?: boolean;
+  ClientPGSExternal?: boolean;
+}
+
+export interface SignedMediaTicket {
+  Ticket: string;
+  ItemId: string;
+  PathPrefix: string;
+  ExpiresUnix: number;
+  TtlSeconds: number;
+}
+
+export function parseNativePlaybackCapabilities(value: unknown): NativePlaybackCapabilities {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const raw = value as Record<string, unknown>;
+  const parsed: NativePlaybackCapabilities = {};
+  if (typeof raw.NativePlaybackV1 === 'boolean') parsed.NativePlaybackV1 = raw.NativePlaybackV1;
+  if (typeof raw.DemuxedMultiAudioHLS === 'boolean') parsed.DemuxedMultiAudioHLS = raw.DemuxedMultiAudioHLS;
+  if (typeof raw.NativeFMP4Remux === 'boolean') parsed.NativeFMP4Remux = raw.NativeFMP4Remux;
+  if (typeof raw.SignedMediaTickets === 'boolean') parsed.SignedMediaTickets = raw.SignedMediaTickets;
+  if (typeof raw.ClientPGSExternal === 'boolean') parsed.ClientPGSExternal = raw.ClientPGSExternal;
+  return parsed;
+}
+
+export function parseSignedMediaTicket(value: unknown): SignedMediaTicket {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new ApiError(200, 'invalid_response', 'The server returned an invalid signed media ticket.');
+  }
+  const raw = value as Record<string, unknown>;
+  if (
+    typeof raw.Ticket !== 'string' || !raw.Ticket.trim() ||
+    typeof raw.ItemId !== 'string' || !raw.ItemId.trim() ||
+    typeof raw.PathPrefix !== 'string' || !raw.PathPrefix.startsWith('/') ||
+    typeof raw.ExpiresUnix !== 'number' || !Number.isFinite(raw.ExpiresUnix) || raw.ExpiresUnix <= 0 ||
+    typeof raw.TtlSeconds !== 'number' || !Number.isFinite(raw.TtlSeconds) || raw.TtlSeconds <= 0
+  ) {
+    throw new ApiError(200, 'invalid_response', 'The server returned an invalid signed media ticket.');
+  }
+  return {
+    Ticket: raw.Ticket,
+    ItemId: raw.ItemId,
+    PathPrefix: raw.PathPrefix,
+    ExpiresUnix: raw.ExpiresUnix,
+    TtlSeconds: raw.TtlSeconds,
+  };
+}
 
 export class ApiError extends Error {
   readonly status: number;
@@ -242,6 +294,45 @@ export class GobyApi {
     if (absolute.origin !== window.location.origin) throw new ApiError(0, 'untrusted_media_url', 'The server returned media on an unexpected origin.');
     absolute.pathname = absolute.pathname.replace(/^\/(Videos|Audio|Items|Users)\//i, '/emby/$1/');
     if (this.session && !absolute.searchParams.has('api_key')) absolute.searchParams.set('api_key', this.session.AccessToken);
+    return absolute.href;
+  }
+  async getNativeCapabilities(signal?: AbortSignal): Promise<NativePlaybackCapabilities> {
+    try {
+      const value = await this.request<unknown>('/api/v1/playback/capabilities', { signal });
+      return parseNativePlaybackCapabilities(value);
+    } catch (error) {
+      if (error instanceof ApiError && (error.status === 404 || error.status === 405 || error.status === 501 || error.code === 'invalid_response')) {
+        return {};
+      }
+      throw error;
+    }
+  }
+  async issueMediaTicket(itemId: string, pathPrefix: string, ttlSeconds?: number, signal?: AbortSignal): Promise<SignedMediaTicket> {
+    const body: { ItemId: string; PathPrefix: string; TtlSeconds?: number } = {
+      ItemId: itemId,
+      PathPrefix: pathPrefix,
+      ...(ttlSeconds === undefined ? {} : { TtlSeconds: ttlSeconds }),
+    };
+    const value = await this.request<unknown>('/api/v1/playback/tickets', { method: 'POST', body, signal });
+    return parseSignedMediaTicket(value);
+  }
+  appendMediaTicket(url: string, ticket: string | SignedMediaTicket): string {
+    if (!url) return '';
+    const token = typeof ticket === 'string' ? ticket.trim() : ticket?.Ticket?.trim() ?? '';
+    if (!token) throw new ApiError(0, 'invalid_media_ticket', 'A signed media ticket is required.');
+    const normalized = url.replace(/^\/(Videos|Audio|Items|Users)\//i, '/emby/$1/');
+    const absolute = this.url(normalized);
+    if (absolute.origin !== window.location.origin || absolute.username || absolute.password) {
+      throw new ApiError(0, 'untrusted_media_url', 'The server returned media on an unexpected origin.');
+    }
+    absolute.pathname = absolute.pathname.replace(/^\/(Videos|Audio|Items|Users)\//i, '/emby/$1/');
+    for (const key of [...absolute.searchParams.keys()]) {
+      const lower = key.toLowerCase();
+      if (lower === 'api_key' || lower === 'x-emby-token' || lower === MEDIA_TICKET_QUERY_PARAM) {
+        absolute.searchParams.delete(key);
+      }
+    }
+    absolute.searchParams.set(MEDIA_TICKET_QUERY_PARAM, token);
     return absolute.href;
   }
   streamUrl(id: string, mediaSourceId?: string): string { return this.mediaUrl(`/emby/Videos/${encodeURIComponent(id)}/stream?${new URLSearchParams({ Static: 'true', DeviceId: this.deviceId, ...(mediaSourceId ? { MediaSourceId: mediaSourceId } : {}) })}`); }

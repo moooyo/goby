@@ -35,17 +35,19 @@ type nativeRemuxCachedIndex struct {
 }
 
 type hlsNativeRemuxState struct {
-	key         hlsruntime.NativeIndexKey
-	container   string
-	index       *fmp4.Index
-	initSegment []byte
-	codecs      string
-	timeline    transcode.Timeline
-	segments    []fmp4.SegmentSpec
-	sourceStat  os.FileInfo
-	sourceSize  int64
-	sourceMod   time.Time
-	initETag    string
+	key                hlsruntime.NativeIndexKey
+	container          string
+	index              *fmp4.Index
+	initSegment        []byte
+	codecs             string
+	timeline           transcode.Timeline
+	segments           []fmp4.SegmentSpec
+	sourceStat         os.FileInfo
+	sourceSize         int64
+	sourceMod          time.Time
+	initETag           string
+	multiAudio         *hlsNativeMultiAudioState
+	multiAudioFallback bool
 }
 
 // nativeRemuxEligible reports whether plan and source media file can be served
@@ -184,7 +186,7 @@ func (session *hlsSession) isNativeRemuxCandidate() bool {
 	if session.closed || session.nativeRemuxFallback {
 		return false
 	}
-	if session.nativeRemux != nil {
+	if session.nativeRemux != nil && session.nativeRemux.index != nil {
 		return true
 	}
 	return nativeRemuxEligible(session.key.plan, session.sourceFile)
@@ -196,7 +198,7 @@ func (session *hlsSession) getNativeRemux() *hlsNativeRemuxState {
 	}
 	session.mu.Lock()
 	defer session.mu.Unlock()
-	if session.closed || session.nativeRemuxFallback {
+	if session.closed || session.nativeRemuxFallback || session.nativeRemux == nil || session.nativeRemux.index == nil {
 		return nil
 	}
 	return session.nativeRemux
@@ -234,7 +236,7 @@ func (h *hlsRuntime) tryPrepareNativeRemux(
 		session.mu.Unlock()
 		return nil, false, nil
 	}
-	if session.nativeRemux != nil {
+	if session.nativeRemux != nil && session.nativeRemux.index != nil {
 		state := session.nativeRemux
 		session.mu.Unlock()
 		return state, true, nil
@@ -401,6 +403,14 @@ func (h *hlsRuntime) tryPrepareNativeRemux(
 		session.nativeRemux = state
 		tl := cached.timeline
 		session.timeline = &tl
+	} else if session.nativeRemux.index == nil {
+		state.multiAudio = session.nativeRemux.multiAudio
+		state.multiAudioFallback = session.nativeRemux.multiAudioFallback
+		session.nativeRemux = state
+		if session.timeline == nil {
+			tl := cached.timeline
+			session.timeline = &tl
+		}
 	}
 	result := session.nativeRemux
 	session.mu.Unlock()
@@ -617,7 +627,7 @@ func (h *hlsRuntime) serveNativeRemuxArtifact(
 	state := session.nativeRemux
 	session.accessed = time.Now()
 	session.mu.Unlock()
-	if state == nil {
+	if state == nil || state.index == nil {
 		return transcode.ErrJobNotFound
 	}
 
