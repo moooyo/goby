@@ -126,6 +126,8 @@ export interface MediaStream {
   DeliveryMethod?: string;
   DeliveryUrl?: string;
   SupportsExternalStream?: boolean;
+  Filename?: string;
+  MimeType?: string;
 }
 
 export interface GobyCreditsInterval {
@@ -309,6 +311,13 @@ export interface PlaybackOptions {
   external?: boolean;
 }
 
+export interface FontAttachmentRef {
+  readonly index: number;
+  readonly url: string;
+  readonly filename?: string;
+  readonly mimeType?: string;
+}
+
 export interface PlaybackSession {
   info: PlaybackInfo;
   source: MediaSource;
@@ -318,6 +327,7 @@ export interface PlaybackSession {
   timelineOffsetSeconds: number;
   subtitleUrl?: string;
   externalPgsSubtitles?: Record<number, string>;
+  fontAttachments?: FontAttachmentRef[];
 }
 
 export interface PlaybackEvent {

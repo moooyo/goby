@@ -13,9 +13,10 @@ import { subtitleStyles } from '../lib/subtitleStyles';
 import { bindNativeHLSSubtitles, loadDirectSubtitleTrack, loadHLSExternalText, subtitleCueText, subtitleFragmentLoader } from '../lib/subtitlePlayback';
 import { isPlayableSubtitle, loadItemPreferences, resolveItemPreferences, setItemPreferences } from '../lib/preferences';
 import { IntroCreditsController, type IntroCreditsState } from '../lib/playback/IntroCreditsController';
+import { ProgressReporter } from '../lib/playback/ProgressReporter';
 import { PgsCanvasRenderer } from '../lib/subtitles/pgs/PgsCanvasRenderer';
 import { SubtitleController } from '../lib/subtitles/SubtitleController';
-import type { AuthSession, MediaItem, PlaybackEvent, PlaybackOptions, PlaybackSession, Quality } from '../types';
+import type { AuthSession, MediaItem, PlaybackOptions, PlaybackSession, Quality } from '../types';
 import { canSeekTo, clamp, clock, CREDITS_COUNTDOWN_SECONDS, resolveCreditsIntervals, episodeLabel, introInterval, streamLabel, TICKS_PER_SECOND } from './playerUtils';
 import './player.css';
 
@@ -90,10 +91,7 @@ type ActivePlayback = {
   owner: AuthSession;
   item: MediaItem;
   selection: PlaybackOptions;
-  position: number;
-  started: boolean;
-  stopped: boolean;
-  queue: Promise<void>;
+  reporter: ProgressReporter;
   externalTextTransport?: HLSExternalTextTransport;
   ownsExternalText?: boolean;
   nativeFiniteHLS?: boolean;
@@ -149,7 +147,6 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
   const panelTriggerRef = useRef<HTMLElement | null>(null);
   const episodeRow = useRef<HTMLDivElement>(null);
   const dragRef = useRef(false);
-  const reportFailure = useRef(false);
   const pauseIntent = useRef(false);
   const preserveNativeSelection = useRef(false);
   const introCreditsRef = useRef<IntroCreditsController>(new IntroCreditsController({ countdownSeconds: CREDITS_COUNTDOWN_SECONDS }));
@@ -216,50 +213,52 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
     }, 2800);
   }, []);
 
-  const report = useCallback((active: ActivePlayback, event: 'Started' | 'Progress' | 'Stopped', immediate = false, eventName?: string) => {
-    if (event !== 'Stopped' && (!active.started || active.stopped)) return Promise.resolve();
-    const video = videoRef.current;
-    const payload: PlaybackEvent = {
-      ItemId: active.item.Id, MediaSourceId: active.session.source.Id,
-      PlaySessionId: active.session.info.PlaySessionId,
-      PositionTicks: active.started ? Math.round(Math.max(0, active.position) * TICKS_PER_SECOND) : undefined,
-      IsPaused: video?.paused ?? true, PlayMethod: active.session.method,
-      AudioStreamIndex: active.selection.audioStreamIndex,
-      SubtitleStreamIndex: active.selection.subtitleStreamIndex,
-      CanSeek: true, IsMuted: video?.muted ?? false,
-      VolumeLevel: Math.round((video?.volume ?? 0.8) * 100), PlaybackRate: video?.playbackRate ?? 1,
-      ...(eventName ? { EventName: eventName } : {}),
-    };
-    const send = async () => {
-      if (!api.matchesSession(active.owner)) return;
-      try {
-        await api.reportPlayback(event, payload);
-        reportFailure.current = false;
-      } catch {
-        if (!api.matchesSession(active.owner)) return;
-        if (!reportFailure.current) appRef.current.notify('观看进度暂未同步，网络恢复后将再次保存。');
-        reportFailure.current = true;
-      }
-    };
-    if (immediate) return send();
-    active.queue = active.queue.then(send, send);
-    return active.queue;
-  }, []);
+  const createProgressReporter = useCallback((
+    session: PlaybackSession,
+    owner: AuthSession,
+    target: MediaItem,
+    resolved: PlaybackOptions,
+    initialPositionSec: number,
+    generation: number,
+  ) => new ProgressReporter(
+    {
+      itemId: target.Id,
+      session,
+      owner,
+      selection: resolved,
+      generation,
+      initialPositionSec,
+    },
+    {
+      api,
+      autoHeartbeat: true,
+      readMediaSnapshot: () => {
+        const video = videoRef.current;
+        return {
+          isPaused: video?.paused ?? true,
+          isMuted: video?.muted ?? false,
+          volume: video?.volume ?? 0.8,
+          playbackRate: video?.playbackRate ?? 1,
+          canSeek: true,
+        };
+      },
+      onReportError: () => {
+        appRef.current.notify('观看进度暂未同步，网络恢复后将再次保存。');
+      },
+    },
+  ), []);
 
-  const stop = useCallback(async (active: ActivePlayback | null, immediate = false) => {
-    if (!active) return;
-    if (active.stopped) return active.queue;
-    active.stopped = true;
-    active.startupRecovery?.dispose();
-    active.disposeOpening?.();
-    active.disposeSubtitles?.();
-    active.queue = report(active, 'Stopped', immediate).then(async () => {
-      if (!api.matchesSession(active.owner)) return;
-      try { await api.stopActiveEncoding(active.session.info.PlaySessionId); } catch { /* The backend also expires abandoned encodings. */ }
+  const stop = useCallback((active: ActivePlayback | null, immediate = false) => {
+    if (!active) return Promise.resolve();
+    return active.reporter.stopNow(undefined, {
+      immediate,
+      beforeStop: () => {
+        active.startupRecovery?.dispose();
+        active.disposeOpening?.();
+        active.disposeSubtitles?.();
+      },
     });
-    api.trackPlaybackRetirement(active.item.Id, active.owner, active.queue);
-    return active.queue;
-  }, [report]);
+  }, []);
 
   const setOpeningIntent = useCallback((paused: boolean) => {
     pauseIntent.current = paused;
@@ -267,13 +266,12 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
   }, []);
 
   const markReadyPaused = useCallback((active: ActivePlayback, video: HTMLVideoElement) => {
-    if (!pauseIntent.current || !video.paused || active.stopped || active.started) return;
-    active.position = Math.max(0, video.currentTime);
-    active.started = true;
-    setPosition(active.position);
+    if (!pauseIntent.current || !video.paused || active.reporter.isStopped || active.reporter.isStarted) return;
+    const pos = Math.max(0, video.currentTime);
+    setPosition(pos);
     setLoading(false); setPlaying(false); setVisible(true);
-    void report(active, 'Started');
-  }, [report]);
+    void active.reporter.reportStarted(pos);
+  }, []);
 
   const begin = useCallback(async (target: MediaItem, at: number, options: PlaybackOptions, keepPaused = false) => {
     const generation = ++generationRef.current;
@@ -323,7 +321,8 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
         subtitleStreamIndex: confirmed === -1 || validExternalTextIndex(confirmed) ? confirmed
           : options.subtitleStreamIndex ?? session.source.DefaultSubtitleStreamIndex ?? -1,
       };
-      activeRef.current = { session, owner, item: target, selection: resolved, position: at, started: false, stopped: false, queue: Promise.resolve(), externalTextTransport };
+      const reporter = createProgressReporter(session, owner, target, resolved, at, generation);
+      activeRef.current = { session, owner, item: target, selection: resolved, reporter, externalTextTransport };
       setSelection(resolved);
       setDuration((session.source.RunTimeTicks ?? target.RunTimeTicks ?? 0) / TICKS_PER_SECOND);
       setPlayback(session);
@@ -342,7 +341,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
       window.removeEventListener('goby:session', authChanged);
       if (negotiationRef.current === controller) negotiationRef.current = null;
     }
-  }, [reveal, stop]);
+  }, [createProgressReporter, reveal, stop]);
 
   useEffect(() => {
     let disposed = false;
@@ -447,7 +446,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
     const video = videoRef.current;
     if (!video || !playback) return;
     const active = activeRef.current;
-    if (active?.session !== playback || active.stopped) return;
+    if (active?.session !== playback || active.reporter.isStopped) return;
     const subtitles = new AbortController();
     let externalText: AbortController | undefined;
     let directText: AbortController | undefined;
@@ -481,7 +480,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
     video.volume = statusRef.current.volume;
     video.muted = statusRef.current.muted;
     video.playbackRate = statusRef.current.rate;
-    const current = () => !disposed && activeRef.current === active && !active.stopped && api.matchesSession(active.owner);
+    const current = () => !disposed && activeRef.current === active && !active.reporter.isStopped && api.matchesSession(active.owner);
     const isHls = isHLSPlayback(playback);
     const transport = isHls ? hlsTransport(video) : null;
     const useMSE = transport === 'mse';
@@ -818,21 +817,21 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
     const video = videoRef.current;
     const canvas = subtitleCanvasRef.current;
     const active = activeRef.current;
-    if (!video || !canvas || !active || active.session !== pgsTrack.session || active.stopped) return;
+    if (!video || !canvas || !active || active.session !== pgsTrack.session || active.reporter.isStopped) return;
     let effectDisposed = false;
     const renderer = new PgsCanvasRenderer(video, canvas, pgsTrack.url, {
       onStatus: status => {
-        if (effectDisposed || activeRef.current !== active || active.stopped) return;
+        if (effectDisposed || activeRef.current !== active || active.reporter.isStopped) return;
         if (status === 'preparing') setExternalTextStatus('preparing');
         else if (status === 'ready') setExternalTextStatus(null);
       },
       onError: () => {
-        if (effectDisposed || activeRef.current !== active || active.stopped) return;
+        if (effectDisposed || activeRef.current !== active || active.reporter.isStopped) return;
         active.subtitleController?.tripPgsCircuitBreaker(() => {
           setPgsTrack(null);
           setExternalTextStatus(null);
           const preserve = active.nativeFiniteHLS;
-          const at = active.started && (!preserve || !video.seeking) ? active.position : requestedPosition.current;
+          const at = active.reporter.isStarted && (!preserve || !video.seeking) ? active.reporter.position : requestedPosition.current;
           void begin(active.item, at, active.selection, Boolean(preserve) && pauseIntent.current);
         });
       },
@@ -846,12 +845,12 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
   useEffect(() => {
     const video = videoRef.current;
     const active = activeRef.current;
-    if (!video || !playback || active?.session !== playback || active.stopped) return;
+    if (!video || !playback || active?.session !== playback || active.reporter.isStopped) return;
     // Native and independently loaded HLS text already have an owner above.
     if (isHLSPlayback(playback) && (!hlsRef.current || active.ownsExternalText)) return;
     const bindings = new Set<TextTrack>();
     const update = () => {
-      if (activeRef.current === active) setCues(active.stopped ? [] : subtitleCueText(bindings));
+      if (activeRef.current === active) setCues(active.reporter.isStopped ? [] : subtitleCueText(bindings));
     };
     const bind = () => {
       if (activeRef.current !== active) return;
@@ -862,7 +861,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
         bindings.delete(track);
       }
       for (const track of tracks) {
-        if (!hlsRef.current) track.mode = !active.stopped && (active.selection.subtitleStreamIndex ?? -1) >= 0 ? 'hidden' : 'disabled';
+        if (!hlsRef.current) track.mode = !active.reporter.isStopped && (active.selection.subtitleStreamIndex ?? -1) >= 0 ? 'hidden' : 'disabled';
         if (!bindings.has(track)) { track.addEventListener('cuechange', update); bindings.add(track); }
       }
       update();
@@ -882,18 +881,13 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
   }, [playback]);
 
   useEffect(() => {
-    const timer = setInterval(() => {
-      const active = activeRef.current;
-      if (active?.started && !active.stopped && !videoRef.current?.paused) void report(active, 'Progress', false, 'TimeUpdate');
-    }, 4000);
     const pageHide = () => {
       negotiationRef.current?.abort();
       void stop(activeRef.current, true);
     };
     const visibility = () => {
       if (document.visibilityState === 'hidden') {
-        const active = activeRef.current;
-        if (active?.started && !active.stopped) void report(active, 'Progress', true);
+        void activeRef.current?.reporter.reportProgress(undefined, { immediate: true });
       }
     };
     const fullChange = () => setFull(Boolean(document.fullscreenElement));
@@ -901,12 +895,11 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
     document.addEventListener('visibilitychange', visibility);
     document.addEventListener('fullscreenchange', fullChange);
     return () => {
-      clearInterval(timer);
       window.removeEventListener('pagehide', pageHide);
       document.removeEventListener('visibilitychange', visibility);
       document.removeEventListener('fullscreenchange', fullChange);
     };
-  }, [report, stop]);
+  }, [stop]);
 
   useEffect(() => {
     if (resumeAt == null) return;
@@ -926,13 +919,13 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
     const video = videoRef.current;
     const active = activeRef.current;
     if (!video || !active || error) return;
-    if (active.stopped) { void begin(active.item, 0, active.selection); return; }
+    if (active.reporter.isStopped) { void begin(active.item, 0, active.selection); return; }
     if (active.startupRecovery?.pending || active.disposeOpening) setOpeningIntent(!pauseIntent.current);
     else if (hlsOpening.current) setOpeningIntent(false);
     else if (video.paused) {
       pauseIntent.current = false;
       void video.play().catch(() => {
-        if (activeRef.current !== active || active.stopped || active.startupRecovery?.pending || !api.matchesSession(active.owner)) return;
+        if (activeRef.current !== active || active.reporter.isStopped || active.startupRecovery?.pending || !api.matchesSession(active.owner)) return;
         setVisible(true); appRef.current.notify('浏览器未能开始播放，请重试。');
       });
     }
@@ -943,7 +936,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
   const seek = useCallback((requested: number) => {
     const video = videoRef.current;
     const active = activeRef.current;
-    if (!video || !active || !duration || active.stopped) return;
+    if (!video || !active || !duration || active.reporter.isStopped) return;
     const target = clamp(requested, 0, Math.max(0, duration - 0.05));
     if (active.startupRecovery?.pending) {
       setResumeAt(null);
@@ -981,13 +974,13 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
   const remotePlayback = useCallback(async (command: RemotePlaybackCommand) => {
     const video = videoRef.current;
     const active = activeRef.current;
-    if (!video || !active || active.stopped || error) return;
+    if (!video || !active || active.reporter.isStopped || error) return;
     const current = () => api.matchesSession(active.owner) && activeRef.current === active;
     if (!current()) return;
     if (command.command === 'Stop') {
       pauseIntent.current = true;
       video.pause();
-      if (active.started && !hlsOpening.current && Number.isFinite(video.currentTime)) active.position = Math.max(0, video.currentTime);
+      if (active.reporter.isStarted && !hlsOpening.current && Number.isFinite(video.currentTime)) active.reporter.updatePosition(Math.max(0, video.currentTime));
       setPlaying(false); setLoading(false); setVisible(true);
       await stop(active);
       if (current()) { appRef.current.notify('管理员已停止此设备的播放。'); exit(); }
@@ -1006,24 +999,24 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
       const alreadyPaused = video.paused;
       video.pause();
       setPlaying(false); setVisible(true);
-      if (alreadyPaused && active.started) { active.position = Math.max(0, video.currentTime); await report(active, 'Progress', false, 'Pause'); }
+      if (alreadyPaused && active.reporter.isStarted) { await active.reporter.reportProgress('Pause', { positionSec: Math.max(0, video.currentTime) }); }
     } else {
       setAutoplayBlocked(false);
       const alreadyPlaying = !video.paused;
       // Do not block a following Stop while the browser waits for media or a
       // user gesture. Native playing/pause events report the observed result.
       void video.play().then(() => {
-        if (current() && !active.stopped && alreadyPlaying && active.started) { active.position = Math.max(0, video.currentTime); void report(active, 'Progress', false, 'Unpause'); }
+        if (current() && !active.reporter.isStopped && alreadyPlaying && active.reporter.isStarted) { void active.reporter.reportProgress('Unpause', { positionSec: Math.max(0, video.currentTime) }); }
       }).catch(() => {
-        if (current() && !active.stopped) { setLoading(false); setPlaying(false); setVisible(true); setAutoplayBlocked(true); appRef.current.notify('浏览器已阻止远程开始播放，请在此设备点按播放。'); }
+        if (current() && !active.reporter.isStopped) { setLoading(false); setPlaying(false); setVisible(true); setAutoplayBlocked(true); appRef.current.notify('浏览器已阻止远程开始播放，请在此设备点按播放。'); }
       });
     }
     reveal();
-  }, [error, exit, report, reveal, seek, setOpeningIntent, stop]);
+  }, [error, exit, reveal, seek, setOpeningIntent, stop]);
   useRemotePlayback(remotePlayback, Boolean(playback) && !error, remoteRequestId);
 
   const jump = useCallback((delta: number) => {
-    seek((hlsOpening.current || activeRef.current?.startupRecovery?.pending ? requestedPosition.current : activeRef.current?.position ?? position) + delta);
+    seek((hlsOpening.current || activeRef.current?.startupRecovery?.pending ? requestedPosition.current : activeRef.current?.reporter.position ?? position) + delta);
     setFlash(delta > 0 ? 'forward' : 'rewind');
     clearTimeout(flashTimer.current);
     flashTimer.current = setTimeout(() => setFlash(null), 650);
@@ -1128,18 +1121,19 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
     setSelection(next);
     closePanel();
     void setItemPreferences(target.SeriesId || target.Id, { quality: next.quality, audioStreamIndex: next.audioStreamIndex, subtitleStreamIndex: next.subtitleStreamIndex }).catch(() => appRef.current.notify('播放偏好已保存在本机，服务器同步失败。'));
-    if (!error && active && !active.stopped && patch.subtitleStreamIndex !== undefined && Object.keys(patch).length === 1
+    if (!error && active && !active.reporter.isStopped && patch.subtitleStreamIndex !== undefined && Object.keys(patch).length === 1
       && active.setSubtitleTrack?.(patch.subtitleStreamIndex)) {
       active.selection = next;
+      active.reporter.updateSelection(next);
       const video = videoRef.current;
-      if (active.started && !hlsOpening.current && !active.startupRecovery?.pending && video && !video.seeking && Number.isFinite(video.currentTime)) {
-        active.position = clamp(video.currentTime, 0, duration || Number.MAX_SAFE_INTEGER);
-        void report(active, 'Progress', false, 'SubtitleTrackChange');
+      if (active.reporter.isStarted && !hlsOpening.current && !active.startupRecovery?.pending && video && !video.seeking && Number.isFinite(video.currentTime)) {
+        const pos = clamp(video.currentTime, 0, duration || Number.MAX_SAFE_INTEGER);
+        void active.reporter.reportProgress('SubtitleTrackChange', { positionSec: pos });
       }
       return;
     }
     const preserve = active ? active.nativeFiniteHLS : preserveNativeSelection.current;
-    const at = active?.started && (!preserve || !videoRef.current?.seeking) ? active.position : requestedPosition.current;
+    const at = active?.reporter.isStarted && (!preserve || !videoRef.current?.seeking) ? active.reporter.position : requestedPosition.current;
     void begin(target, at, next, Boolean(preserve) && pauseIntent.current);
   };
 
@@ -1157,8 +1151,8 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
       setLoading(false);
       setIntroCredits(introCreditsRef.current.cancelNext());
       setEnded(true);
-    } else if (active?.started && !active.stopped && video && Number.isFinite(video.currentTime)) {
-      active.position = Math.max(0, video.currentTime);
+    } else if (active?.reporter.isStarted && !active.reporter.isStopped && video && Number.isFinite(video.currentTime)) {
+      active.reporter.updatePosition(Math.max(0, video.currentTime));
     }
     appRef.current.changed();
     void appRef.current.play(episode, restart);
@@ -1260,9 +1254,10 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
   const updateTime = () => {
     const video = videoRef.current;
     const active = activeRef.current;
-    if (!video || !active || active.session !== playback || active.stopped || hlsOpening.current || active.startupRecovery?.pending) return;
-    active.position = clamp(video.currentTime, 0, duration || Number.MAX_SAFE_INTEGER);
-    if (!dragRef.current) setPosition(active.position);
+    if (!video || !active || active.session !== playback || active.reporter.isStopped || hlsOpening.current || active.startupRecovery?.pending) return;
+    const pos = clamp(video.currentTime, 0, duration || Number.MAX_SAFE_INTEGER);
+    active.reporter.updatePosition(pos);
+    if (!dragRef.current) setPosition(pos);
   };
 
   const updateBuffer = () => {
@@ -1276,7 +1271,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
   const onPlaying = () => {
     const active = activeRef.current;
     const video = videoRef.current;
-    if (!active || active.session !== playback || active.stopped || !video || video.paused || !api.matchesSession(active.owner)) return;
+    if (!active || active.session !== playback || active.reporter.isStopped || !video || video.paused || !api.matchesSession(active.owner)) return;
     if (hlsOpening.current || active.startupRecovery?.pending) {
       if (active.disposeOpening || active.startupRecovery?.pending) video.pause();
       return;
@@ -1287,8 +1282,8 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
     setPlaying(true);
     setAutoplayBlocked(false);
     updateTime();
-    if (!active.started) { active.started = true; void report(active, 'Started'); }
-    else void report(active, 'Progress', false, 'Unpause');
+    if (!active.reporter.isStarted) void active.reporter.reportStarted();
+    else void active.reporter.reportProgress('Unpause');
     reveal();
   };
 
@@ -1296,10 +1291,10 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
     setPlaying(false);
     setVisible(true);
     const active = activeRef.current;
-    if (active?.started && active.session === playback && !active.stopped && !hlsOpening.current) {
+    if (active?.reporter.isStarted && active.session === playback && !active.reporter.isStopped && !hlsOpening.current) {
       if (videoRef.current?.paused) pauseIntent.current = true;
       updateTime();
-      void report(active, 'Progress', false, 'Pause');
+      void active.reporter.reportProgress('Pause');
     }
   };
 
@@ -1311,15 +1306,15 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
 
   const onSeeked = () => {
     const active = activeRef.current;
-    if (!active || active.session !== playback || active.stopped || hlsOpening.current || active.startupRecovery?.pending) return;
+    if (!active || active.session !== playback || active.reporter.isStopped || hlsOpening.current || active.startupRecovery?.pending) return;
     updateTime();
-    if (active.started) void report(active, 'Progress', false, 'Seek');
+    if (active.reporter.isStarted) void active.reporter.reportProgress('Seek');
   };
 
   const onEnded = () => {
     const active = activeRef.current;
-    if (!active || active.session !== playback || active.stopped || hlsOpening.current || active.startupRecovery?.pending) return;
-    active.position = duration || videoRef.current?.currentTime || active.position;
+    if (!active || active.session !== playback || active.reporter.isStopped || hlsOpening.current || active.startupRecovery?.pending) return;
+    active.reporter.updatePosition(duration || videoRef.current?.currentTime || active.reporter.position);
     void stop(active);
     setPosition(duration);
     setCues([]);
@@ -1332,8 +1327,8 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
 
   const onMediaError = () => {
     const active = activeRef.current;
-    if (!active || active.session !== playback || active.stopped || hlsRef.current || !videoRef.current?.error || !api.matchesSession(active.owner)) return;
-    if (!active.started && active.startupRecovery?.handleError()) return;
+    if (!active || active.session !== playback || active.reporter.isStopped || hlsRef.current || !videoRef.current?.error || !api.matchesSession(active.owner)) return;
+    if (!active.reporter.isStarted && active.startupRecovery?.handleError()) return;
     active.startupRecovery?.dispose();
     if (active.disposeOpening) void stop(active);
     else active.disposeSubtitles?.();
@@ -1396,7 +1391,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
     {autoplayBlocked && !playing && !error && <p className="player-autoplay-notice" role="status">点按播放继续</p>}
     {externalTextStatus && !error && !ended && <p className="player-caption-status" role="status">{externalTextStatus === 'preparing' ? '正在准备字幕…' : '字幕暂不可用'}</p>}
     {flash && <div className={`player-flash ${flash}`}>{flash === 'forward' ? '快进 10 秒 ›' : '‹ 后退 10 秒'}</div>}
-    {error && <div className="player-error" role="alert"><h1>暂时无法播放</h1><p>{error}</p><div><button onClick={() => { if (item) void begin(item, activeRef.current?.started ? activeRef.current.position : requestedPosition.current, selection, pauseIntent.current); else window.location.reload(); }}>重试</button><button onClick={() => openPanel('quality')}>选择画质</button><button onClick={exit}>返回详情</button></div></div>}
+    {error && <div className="player-error" role="alert"><h1>暂时无法播放</h1><p>{error}</p><div><button onClick={() => { if (item) void begin(item, activeRef.current?.reporter.isStarted ? activeRef.current.reporter.position : requestedPosition.current, selection, pauseIntent.current); else window.location.reload(); }}>重试</button><button onClick={() => openPanel('quality')}>选择画质</button><button onClick={exit}>返回详情</button></div></div>}
     {ended && !showNext && !error && <div className="player-ended"><h2>播放结束</h2><button onClick={() => { if (item) void begin(item, 0, selection); }}>重新播放</button><button onClick={exit}>返回详情</button></div>}
     <div className="player-interface" aria-hidden={!visible && !panel && !error} inert={!visible && !panel && !error}>
       <div className="player-top-scrim" /><div className="player-bottom-scrim" />

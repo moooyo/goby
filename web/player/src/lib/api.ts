@@ -3,6 +3,7 @@ import { NATIVE_HLS_STARTUP_RETRY_MS } from './nativeHLSStartup.ts';
 import { applyUserConfiguration, configurePreferencePersistence, resolveItemPreferences, setPreferenceScope } from './preferences.ts';
 import { remoteCommands } from './remoteControl.ts';
 import { loadSubtitleText } from './subtitlePlayback.ts';
+import { collectFontAttachments } from './subtitles/ass/fontLoader.ts';
 import { detectSubtitleCapabilities, type SubtitleCapabilities } from './subtitles/subtitleCapabilities.ts';
 
 const SESSION_KEY = 'goby.player.session.v1';
@@ -331,10 +332,15 @@ export class GobyApi {
         }
       } catch { /* Ignore invalid or cross-origin PGS delivery URLs. */ }
     }
+    const fontAttachments = collectFontAttachments(source.MediaStreams, {
+      baseOrigin: window.location.origin,
+      resolveMediaUrl: path => this.mediaUrl(path),
+    });
     const subtitle = source.MediaStreams?.find(stream => stream.Type === 'Subtitle' && stream.Index === selectedSubtitle && stream.DeliveryMethod === 'External' && stream.Codec?.toLowerCase() !== 'hdmv_pgs_subtitle');
     return { info, source, url: ownedUrl.href, method, startTimeTicks: options.startTimeTicks ?? 0, timelineOffsetSeconds: 0,
       subtitleUrl: method !== 'Transcode' && subtitle?.DeliveryUrl ? this.mediaUrl(subtitle.DeliveryUrl) : undefined,
-      ...(Object.keys(externalPgsSubtitles).length > 0 ? { externalPgsSubtitles } : {}) };
+      ...(Object.keys(externalPgsSubtitles).length > 0 ? { externalPgsSubtitles } : {}),
+      ...(fontAttachments.length > 0 ? { fontAttachments } : {}) };
   }
   hlsExternalTextUrl(playback: PlaybackSession, itemId: string, index: number, raw: unknown): string | undefined {
     if (typeof raw !== 'string' || !this.session) return;
