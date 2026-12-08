@@ -34,14 +34,56 @@ func newLocalBackdropFixture(t *testing.T, rootSeries bool) localBackdropFixture
 	t.Helper()
 	ctx, pool, store, root, viewer := libraryIntegrationStore(t, forceProbeVersionedFunc(versionedEpisodePairTestProbe))
 	actor := metadataEditTestActor(t, ctx, pool, "backdrop-admin")
-	dir := filepath.Join(root, "Physical Show")
-	libraryRoot := root
+	var libraryRoots []string
+	var dir, otherDir string
 	if rootSeries {
-		libraryRoot = dir
+		dir = filepath.Join(root, "Physical Show")
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		libraryRoots = []string{dir}
 	} else {
+		// Place the unrelated series in a separate library root so
+		// ImportLocalScanArtwork processes it in an earlier root-bounded chunk
+		// before touching the target series, making the concurrent importer
+		// pause boundary deterministic under batched artwork ingestion.
+		rootOne := filepath.Join(root, "root-one")
+		rootTwo := filepath.Join(root, "root-two")
+		for _, path := range []string{rootOne, rootTwo} {
+			if err := os.MkdirAll(path, 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		libraryRoots = []string{rootOne, rootTwo}
+	}
+	collection, err := store.CreateLibraryWithOptionsAsAdministrator(ctx, actor, identity.AdministratorNative, "Backdrop fixture", "tvshows", libraryRoots,
+		LibraryOptions{EnableLocalMetadata: true, EnableLocalImages: true, EnableOnlineImages: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rootSeries {
+		rows, err := pool.Query(ctx, `SELECT path FROM library_roots WHERE library_id=$1 ORDER BY id`, collection.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ordered []string
+		for rows.Next() {
+			var p string
+			if err := rows.Scan(&p); err != nil {
+				rows.Close()
+				t.Fatal(err)
+			}
+			ordered = append(ordered, p)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil || len(ordered) != 2 {
+			t.Fatalf("expected 2 ordered library roots, got %v (%v)", ordered, err)
+		}
+		otherDir = filepath.Join(ordered[0], "A Other")
+		dir = filepath.Join(ordered[1], "Physical Show")
 		// Give the unrelated directory a real image change to publish. A warm
 		// scan no longer queues its unchanged NFO just to clear it again.
-		libraryIntegrationFile(t, root, "A Other/Season 01/Other.S01E01.mp4", "independent series")
+		libraryIntegrationFile(t, otherDir, "Season 01/Other.S01E01.mp4", "independent series")
 	}
 	libraryIntegrationFile(t, dir, "Season 01/Show.S01E01.mp4", "synthetic episode")
 	libraryIntegrationFile(t, dir, "tvshow.nfo", `<tvshow><title>Fixture</title><tmdbid>97531</tmdbid></tvshow>`)
@@ -60,18 +102,13 @@ func newLocalBackdropFixture(t *testing.T, rootSeries bool) localBackdropFixture
 	if err := os.WriteFile(old, encoded.Bytes(), 0600); err != nil {
 		t.Fatal(err)
 	}
-	collection, err := store.CreateLibraryWithOptionsAsAdministrator(ctx, actor, identity.AdministratorNative, "Backdrop fixture", "tvshows", []string{libraryRoot},
-		LibraryOptions{EnableLocalMetadata: true, EnableLocalImages: true, EnableOnlineImages: true})
-	if err != nil {
-		t.Fatal(err)
-	}
 	libraryIntegrationScan(t, ctx, store, collection.ID, "Completed")
 	if err := os.Rename(old, good); err != nil {
 		t.Fatal(err)
 	}
 	bad := libraryIntegrationFile(t, dir, "backdrop.jpg", "")
 	if !rootSeries {
-		imageScanTestWrite(t, filepath.Join(root, "A Other", "poster.png"), color.White)
+		imageScanTestWrite(t, filepath.Join(otherDir, "poster.png"), color.White)
 	}
 	store.deferLocalMetadata = true
 	libraryIntegrationScan(t, ctx, store, collection.ID, "Completed")
