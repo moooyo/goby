@@ -22,6 +22,7 @@ type Config struct {
 	PublicURL             string
 	ServerName            string
 	SetupToken            string
+	WorkerSharedSecret    string `json:"-"`
 	CookieSecure          bool
 	WebDirectory          string
 	FFmpegPath            string
@@ -61,6 +62,7 @@ func Load() (Config, error) {
 		PublicURL:           strings.TrimRight(env("GOBY_PUBLIC_URL", "http://localhost:8096"), "/"),
 		ServerName:          env("GOBY_SERVER_NAME", "Goby"),
 		SetupToken:          os.Getenv("GOBY_SETUP_TOKEN"),
+		WorkerSharedSecret:  os.Getenv("GOBY_WORKER_SHARED_SECRET"),
 		WebDirectory:        env("GOBY_WEB_DIR", "web/admin/dist"),
 		FFmpegPath:          env("GOBY_FFMPEG", "ffmpeg"),
 		FFprobePath:         env("GOBY_FFPROBE", "ffprobe"),
@@ -192,6 +194,9 @@ func (c Config) Validate() error {
 	}
 	if c.SetupToken != "" && len(c.SetupToken) < 24 {
 		return fmt.Errorf("GOBY_SETUP_TOKEN must contain at least 24 bytes")
+	}
+	if c.WorkerSharedSecret != "" && len(c.WorkerSharedSecret) < 32 {
+		return fmt.Errorf("GOBY_WORKER_SHARED_SECRET must contain at least 32 bytes")
 	}
 	if c.StartupTimeout < time.Second || c.StartupTimeout > 30*time.Minute {
 		return fmt.Errorf("GOBY_STARTUP_TIMEOUT must be a Go duration between 1s and 30m")

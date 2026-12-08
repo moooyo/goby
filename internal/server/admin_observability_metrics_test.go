@@ -11,6 +11,7 @@ import (
 	"github.com/moooyo/goby/internal/events"
 	"github.com/moooyo/goby/internal/hlsruntime"
 	"github.com/moooyo/goby/internal/subtitlecache"
+	"github.com/moooyo/goby/internal/workerproto"
 )
 
 func TestClassifyHTTPSurface(t *testing.T) {
@@ -104,6 +105,93 @@ func TestRenderOpenMetricsFormat(t *testing.T) {
 	for _, needle := range required {
 		if !strings.Contains(out, needle) {
 			t.Errorf("metrics output missing %q", needle)
+		}
+	}
+	if strings.Contains(out, "goby_remote_workers_") {
+		t.Errorf("disabled remote workers should not emit goby_remote_workers_* metrics")
+	}
+}
+
+func TestRenderOpenMetricsRemoteWorkers(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	rw, err := newRemoteWorkerRuntimeWithOptions(strings.Repeat("w", 32), 30*time.Second, func() time.Time { return now })
+	if err != nil {
+		t.Fatalf("newRemoteWorkerRuntimeWithOptions: %v", err)
+	}
+	if err := rw.registry.Register(workerproto.WorkerRegistration{
+		ProtocolVersion: workerproto.ProtocolVersion,
+		WorkerID:        "worker-alpha",
+		BaseURL:         "https://worker-alpha.internal:8443",
+		Capabilities: workerproto.HardwareCapabilities{
+			Backends:         []string{workerproto.BackendVAAPI},
+			Encoders:         []string{"h264_vaapi"},
+			MaxEncodeSlots:   4,
+			MaxAnalysisSlots: 2,
+		},
+		RegisteredAt: now,
+	}); err != nil {
+		t.Fatalf("register worker-alpha: %v", err)
+	}
+	if err := rw.registry.Heartbeat(workerproto.WorkerHeartbeat{
+		WorkerID:       "worker-alpha",
+		ActiveEncode:   1,
+		ActiveAnalysis: 1,
+		LoadAverage:    0.5,
+		Healthy:        true,
+		ObservedAt:     now,
+	}); err != nil {
+		t.Fatalf("heartbeat worker-alpha: %v", err)
+	}
+	release, err := rw.registry.ReserveSlot("worker-alpha", workerproto.JobKindTranscode)
+	if err != nil {
+		t.Fatalf("reserve encode slot: %v", err)
+	}
+	defer release()
+
+	if err := rw.registry.Register(workerproto.WorkerRegistration{
+		ProtocolVersion: workerproto.ProtocolVersion,
+		WorkerID:        "worker-beta",
+		BaseURL:         "https://worker-beta.internal:8443",
+		Capabilities: workerproto.HardwareCapabilities{
+			Backends:         []string{workerproto.BackendSoftware},
+			MaxEncodeSlots:   2,
+			MaxAnalysisSlots: 3,
+		},
+		RegisteredAt: now,
+	}); err != nil {
+		t.Fatalf("register worker-beta: %v", err)
+	}
+	if err := rw.registry.Heartbeat(workerproto.WorkerHeartbeat{
+		WorkerID:       "worker-beta",
+		ActiveEncode:   1,
+		ActiveAnalysis: 0,
+		LoadAverage:    2.0,
+		Healthy:        false,
+		ObservedAt:     now,
+	}); err != nil {
+		t.Fatalf("heartbeat worker-beta: %v", err)
+	}
+
+	s := &Server{
+		version:       "test-v1",
+		streamSlots:   make(chan struct{}, defaultStreamSlotLimit),
+		subtitleSlots: make(chan struct{}, defaultSubtitleSlotLimit),
+		observability: newObservabilityRuntime(),
+		remoteWorkers: rw,
+	}
+
+	out := s.renderOpenMetrics()
+	required := []string{
+		`goby_remote_workers_registered 2`,
+		`goby_remote_workers_healthy 1`,
+		`goby_remote_workers_slots{kind="encode",state="active"} 3`,
+		`goby_remote_workers_slots{kind="encode",state="limit"} 6`,
+		`goby_remote_workers_slots{kind="analysis",state="active"} 1`,
+		`goby_remote_workers_slots{kind="analysis",state="limit"} 5`,
+	}
+	for _, needle := range required {
+		if !strings.Contains(out, needle) {
+			t.Errorf("metrics output missing %q\nfull output:\n%s", needle, out)
 		}
 	}
 }

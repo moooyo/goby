@@ -331,5 +331,18 @@ func (s *Server) renderOpenMetrics() string {
 		fmt.Fprintf(&b, "goby_subtitle_extraction_in_flight %d\n", sm.InFlight)
 	}
 
+	// Remote transcode and media-analysis workers
+	if enabled, registered, healthy, encodeMax, encodeActive, analysisMax, analysisActive := s.remoteWorkerMetrics(); enabled {
+		fmt.Fprintf(&b, "# HELP goby_remote_workers_registered Currently registered remote transcode and analysis workers.\n# TYPE goby_remote_workers_registered gauge\n")
+		fmt.Fprintf(&b, "goby_remote_workers_registered %d\n", registered)
+		fmt.Fprintf(&b, "# HELP goby_remote_workers_healthy Currently healthy registered remote workers.\n# TYPE goby_remote_workers_healthy gauge\n")
+		fmt.Fprintf(&b, "goby_remote_workers_healthy %d\n", healthy)
+		fmt.Fprintf(&b, "# HELP goby_remote_workers_slots Remote worker encode and analysis slot counts by kind and state.\n# TYPE goby_remote_workers_slots gauge\n")
+		fmt.Fprintf(&b, "goby_remote_workers_slots{kind=\"encode\",state=\"active\"} %d\n", encodeActive)
+		fmt.Fprintf(&b, "goby_remote_workers_slots{kind=\"encode\",state=\"limit\"} %d\n", encodeMax)
+		fmt.Fprintf(&b, "goby_remote_workers_slots{kind=\"analysis\",state=\"active\"} %d\n", analysisActive)
+		fmt.Fprintf(&b, "goby_remote_workers_slots{kind=\"analysis\",state=\"limit\"} %d\n", analysisMax)
+	}
+
 	return b.String()
 }
