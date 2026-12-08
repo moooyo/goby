@@ -57,6 +57,39 @@ jobs:
             ./internal/transcode/avdiag \
             ./internal/updates
 
+  postgres-integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: goby
+          POSTGRES_PASSWORD: goby-ci-password
+          POSTGRES_DB: goby_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -h 127.0.0.1 -p 5432 -U goby -d goby_test"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: PostgreSQL 17 integration and race tests
+        env:
+          GOBY_TEST_DATABASE_URL: postgres://goby:goby-ci-password@127.0.0.1:5432/goby_test?sslmode=disable
+        run: |
+          go test -mod=readonly -race \
+            ./internal/activity \
+            ./internal/database \
+            ./internal/notifications \
+            ./internal/providerconfig \
+            ./internal/settings
+
   packaging-and-release-scripts:
     runs-on: ubuntu-latest
     steps:
@@ -96,3 +129,6 @@ jobs:
         if: matrix.app == 'web/admin'
         working-directory: ${{ matrix.app }}
         run: npm run test:unit
+      - name: Production bundle build (${{ matrix.app }})
+        working-directory: ${{ matrix.app }}
+        run: npm run build
