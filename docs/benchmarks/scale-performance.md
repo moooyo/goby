@@ -530,6 +530,42 @@ Back-to-back A/B on `homelab-pve` (`100` concurrent workers × `10 s`, non-root 
 - **Combined playlist summary/user-data query & single-query playlist image path** (`internal/library/collections_query.go`, `internal/library/collections_userdata.go`, `internal/library/userdata_query.go`, `internal/library/images_store.go`): merges collection metadata, direct visible `ItemCount`, and derived `UserData` into one cached statement (`attachCollectionInfoAndUserData`) with a `has_subfolders` flat-collection short-circuit and per-distinct-item `LEFT JOIN user_item_data` (avoiding full per-user played scans), and removes `m.library_id = collectionLibraryID` from `fallback_needed` in `imagesForItemsSingleQuerySQL` (while preserving `EXISTS(artwork_state)` fallback and excluding collection items from `img_rows` / `nowPlayingCache`), cutting playlist listing from `16.08` to `7.06` SQL calls/req (`+56.9%` rps, `-38.5%` PG ms/req).
 - **Leaf write lock-hold & scan-contention reduction** (`internal/library/userdata_authorization.go`, `internal/library/userdata.go`, `internal/library/userdata_update.go`, `internal/library/collections_userdata.go`): guards `deriveUserDataFolders` with `if item.isFolder` (eliminating two wasted `WITH RECURSIVE` scans on every leaf `SetFavoriteFor`/`SetPlayedFor`/`UpdateUserDataFor`), skips `items.media` JSONB detoasting when `!playable && !needMedia`, collapses leaf `SetFavoriteFor`/`SetPlayedFor` into single atomic `INSERT ... ON CONFLICT DO UPDATE ... RETURNING` UPSERTs, pipelines self-user `checkSelfSubjectStateWrite(..., lock=true)` into one 4-statement `pgx.Batch` preserving `users FOR SHARE` → `sessions FOR SHARE` lock ordering and fresh statement snapshots, collapses `lock=false` pre-commit rechecks into one cached `users LEFT JOIN sessions` query, and caches `beginPlayedStateWrite` probes (`3.68×` concurrent leaf write throughput, `-73.3%` p50).
 
+---
+
+## 15. Native In-Memory Multi-Audio Remux, Signed Media Tickets, `QueryUsers(IsHidden)` SQL Pushdown & Pipeline Microbenchmarks (`2026-12-09`)
+
+Measured on `test-env` (`12` x86\_64 CPU cores, Linux `6.12.0`, Go `1.27.4`, local ephemeral PostgreSQL `17`, local synthetic fixtures, zero NAS access) against `main` (`69ca5691` / `2bdd396f`).
+
+### 15A. 100-Concurrency Zero-FFmpeg Native Multi-Audio CMAF HLS + `?goby_ticket` Auth
+
+Executed through the full `Server.Handler()` HTTP mux with HMAC-SHA256 `?goby_ticket=...` authentication, `manager == nil` (zero FFmpeg subprocesses, zero disk segment writes), and `100` distinct user sessions sharing `20` synthetic multi-audio H.264 + dual-AAC MP4 movies:
+
+| Workload (`100` concurrent users, `0` errors) | Throughput / Success | Wall Time | Process CPU | Latency (p50 / p95 / max or p99) | Cache & FD Accounting |
+| --- | --- | ---: | ---: | --- | --- |
+| **100 Simultaneous Cold Starts** (`master.m3u8` → `video/main.m3u8` → `video/init.mp4` → `video/seg0.m4s` → `audio-1/seg0.m4s`) | **`100 / 100`** (`0` err) | **`13.87 ms`** | **`0.0872 s`** | p50 **`8.50 ms`** / p95 **`12.54 ms`** / max **`13.63 ms`** | `60` FD opens total (`20` cold index misses + `25` coalesced; `40` cold seg misses + `3` coalesced) |
+| **100-Concurrency Warm Random Segment Jump + Multi-Audio Switch** (`3 s`, 6 demuxed video/audio segments) | **`68,442.9 req/s`** (`205,424` req, `0` err) | `3.00 s` | `17.67 s` (**`0.0860 ms/op`**) | p50 **`1.25 ms`** / p95 **`4.24 ms`** / p99 **`6.62 ms`** | `205,493` `NativeSegmentRing` hits (`0` steady-state FD opens after fill) |
+| **Pure Cold `fmp4` Multi-Audio Index + `init.mp4` + `seg0.m4s`** (`200` uncached iterations) | — | — | — | **`6.15 µs` mean** | Pure Go `io.ReaderAt`, zero subprocesses |
+
+### 15B. 2,000-User `QueryUsers(IsHidden=...)` SQL JSONB Pushdown (Real PostgreSQL 17)
+
+Measured on `2,000` seeded users (`{}` / `{"IsHidden":false}` / `{"IsHidden":true}`) under `50` concurrent workers × `5 s` alternating `IsHidden=false` and `IsHidden=true` (`Limit=24`):
+
+| Implementation | Go App CPU / Request | 5 s Cumulative Go CPU | Latency (p50 / p95) | Notes |
+| --- | ---: | ---: | ---: | --- |
+| **SQL JSONB Pushdown** (`Store.QueryUsers`, full `BEGIN` + admin check + `COMMIT`) | **`0.570 ms/req`** | **`2.89 s`** | `52.8 ms` / `74.0 ms` | Transfers only `24` rows (`O(Limit)` Go CPU/RAM), **`-79.0%` Go CPU/req (`4.76×`)** |
+| **Old Go Full-Table Scan Baseline** (reads all `2,000` rows + `ProjectManagedPolicy` in Go, without admin tx) | `2.715 ms/req` | `30.87 s` | `21.8 ms` / `26.7 ms` | Scales linearly `O(N_users)` in Go CPU and allocations |
+
+### 15C. Pipeline, Concurrency & Cache-Bus Microbenchmarks
+
+| Subsystem | Measured Result | Previous Baseline |
+| --- | --- | --- |
+| **FFmpeg `inotify` segment publisher wakeup** (`internal/transcode/watch_linux.go`, `50` atomic renames) | p50 **`28.3 µs`** / p95 **`67.9 µs`** / max **`98.9 µs`** | Fixed `25 ms` ticker (`12.5 ms` expected p50, `25 ms` max; idle wakeups `40/s → 4/s`, **`-90%`**) |
+| **Subtitle extraction 4-worker pool** (`internal/subtitlecache/extraction_cache.go`) | **`7.32 µs`** fast-user completion while slow source is blocked | Single worker head-of-line blocked up to `500 ms` `ErrPreparing` / `3 min` |
+| **`cachebus.VersionBus` hot read** (`internal/cachebus/version_bus.go`, `5M` ops) | **`4.67 ns/op`** (**`214.2M ops/s`**) | Lock-free, zero-allocation striped atomic read |
+| **`timeshift` zero-copy publish** (`internal/timeshift/storage_linux.go`, `2bdd396f`) | Per-root `cloneUnsupported` memoization + `32 MiB` `copy_file_range` chunks | Eliminates repeated `EOPNOTSUPP` `FICLONE` ioctls on `ext4`/`tmpfs` while preserving O(1) CoW reflink on `XFS`/`Btrfs` |
+| **OpenMetrics scrape render** (`/admin/v1/observability/metrics`) | **`12.4 KiB`** text payload | Zero external telemetry dependencies |
+
+
 
 
 
