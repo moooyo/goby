@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -20,8 +21,9 @@ const rootMarkerBody = "goby-timeshift-root-v1\n"
 const windowMarker = ".goby-timeshift-window"
 
 type storageRoot struct {
-	dir  *os.File
-	unit int64
+	dir              *os.File
+	unit             int64
+	cloneUnsupported atomic.Bool
 }
 type storageWindow struct {
 	root *storageRoot
@@ -315,16 +317,23 @@ func sameFileVersion(before, after os.FileInfo) bool {
 	return firstOK && secondOK && os.SameFile(before, after) && before.Size() == after.Size() && before.ModTime() == after.ModTime() && first.Ctim == second.Ctim
 }
 
-const zeroCopyChunkBytes int64 = 4 << 20
+const zeroCopyChunkBytes int64 = 32 << 20
 
 type zeroCopyOps struct {
 	ioctlFileClone func(destFD, srcFD int) error
 	copyFileRange  func(rfd int, roff *int64, wfd int, woff *int64, length int, flags int) (int, error)
+	skipClone      *atomic.Bool
 }
 
 var defaultZeroCopyOps = zeroCopyOps{
 	ioctlFileClone: unix.IoctlFileClone,
 	copyFileRange:  unix.CopyFileRange,
+}
+
+func isPermanentCloneUnsupportedErr(err error) bool {
+	return errors.Is(err, unix.EOPNOTSUPP) ||
+		errors.Is(err, unix.ENOSYS) ||
+		errors.Is(err, unix.ENOTTY)
 }
 
 func isZeroCopyFallbackErr(err error) bool {
@@ -373,7 +382,8 @@ func copyFileZeroCopyWithOps(ctx context.Context, dst *os.File, src *os.File, ma
 	dstFD := int(dst.Fd())
 
 	// Fast path 1: copy-on-write reflink (zero data blocks copied, independent inode).
-	if ops.ioctlFileClone != nil {
+	// Skip once the destination filesystem reports permanent FICLONE non-support.
+	if ops.ioctlFileClone != nil && (ops.skipClone == nil || !ops.skipClone.Load()) {
 		cloneErr := ops.ioctlFileClone(dstFD, srcFD)
 		if cloneErr == nil {
 			dstInfo, statErr := dst.Stat()
@@ -388,6 +398,9 @@ func copyFileZeroCopyWithOps(ctx context.Context, dst *os.File, src *os.File, ma
 				return dstInfo.Size(), ErrInvalid
 			}
 			return dstInfo.Size(), nil
+		}
+		if ops.skipClone != nil && isPermanentCloneUnsupportedErr(cloneErr) {
+			ops.skipClone.Store(true)
 		}
 		if !isZeroCopyFallbackErr(cloneErr) {
 			return 0, cloneErr
@@ -483,7 +496,11 @@ func (window *storageWindow) copy(ctx context.Context, id string, source *os.Fil
 		return 0, err
 	}
 	defer file.Close()
-	copied, err := copyFileZeroCopyContext(ctx, file, source, before.Size())
+	ops := defaultZeroCopyOps
+	if window.root != nil {
+		ops.skipClone = &window.root.cloneUnsupported
+	}
+	copied, err := copyFileZeroCopyWithOps(ctx, file, source, before.Size(), ops)
 	if err != nil {
 		return 0, err
 	}

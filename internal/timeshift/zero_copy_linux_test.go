@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -400,4 +401,54 @@ func TestCopyFileZeroCopyFallbackPaths(t *testing.T) {
 			t.Fatalf("got err=%v, want context.Canceled", err)
 		}
 	})
+}
+
+func TestCopyFileZeroCopySkipsUnsupportedClone(t *testing.T) {
+	payload := zeroCopyPattern(64 << 10)
+	dir := t.TempDir()
+
+	// Permanent unsupported error (EOPNOTSUPP) disables future FICLONE attempts.
+	var skip atomic.Bool
+	var cloneCalls int
+	ops := zeroCopyOps{
+		ioctlFileClone: func(_, _ int) error {
+			cloneCalls++
+			return unix.EOPNOTSUPP
+		},
+		copyFileRange: unix.CopyFileRange,
+		skipClone:     &skip,
+	}
+	for range 5 {
+		src := zeroCopyTempFile(t, dir, "src-", payload)
+		dst := zeroCopyTempFile(t, dir, "dst-", nil)
+		n, err := copyFileZeroCopyWithOps(context.Background(), dst, src, int64(len(payload)), ops)
+		if err != nil || n != int64(len(payload)) {
+			t.Fatalf("copy failed: n=%d err=%v", n, err)
+		}
+	}
+	if cloneCalls != 1 || !skip.Load() {
+		t.Fatalf("expected exactly 1 FICLONE probe then skip, got calls=%d skip=%t", cloneCalls, skip.Load())
+	}
+
+	// Cross-device EXDEV does not permanently disable FICLONE for other same-FS sources.
+	var skipEXDEV atomic.Bool
+	var exdevCalls int
+	exdevOps := zeroCopyOps{
+		ioctlFileClone: func(_, _ int) error {
+			exdevCalls++
+			return unix.EXDEV
+		},
+		copyFileRange: unix.CopyFileRange,
+		skipClone:     &skipEXDEV,
+	}
+	for range 3 {
+		src := zeroCopyTempFile(t, dir, "src-exdev-", payload)
+		dst := zeroCopyTempFile(t, dir, "dst-exdev-", nil)
+		if _, err := copyFileZeroCopyWithOps(context.Background(), dst, src, int64(len(payload)), exdevOps); err != nil {
+			t.Fatalf("copy failed: %v", err)
+		}
+	}
+	if exdevCalls != 3 || skipEXDEV.Load() {
+		t.Fatalf("EXDEV must not permanently disable FICLONE: calls=%d skip=%t", exdevCalls, skipEXDEV.Load())
+	}
 }
