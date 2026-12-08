@@ -1,14 +1,13 @@
 import React, { Children, cloneElement, createContext, createElement, isValidElement, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { CSSProperties, ElementType, ReactNode, Ref } from 'react';
 import { createPortal } from 'react-dom';
-import { isResponsiveValue, resolveResponsive, spacing, sxTheme, themeColor, useResponsiveBreakpoint, useSx } from './sx';
+import { isResponsiveValue, resolveResponsive, spacing, themeColor, useResponsiveBreakpoint } from './responsive';
 import { translateNode, translateText, useTranslation } from './i18n';
 import './ui.css';
 
 type AnyEvent = any;
 export interface UIProps {
   children?: ReactNode;
-  sx?: any;
   style?: CSSProperties;
   className?: string;
   component?: ElementType;
@@ -31,7 +30,7 @@ export interface TextFieldProps extends UIProps {
 }
 export interface ChipProps extends UIProps { color?: 'default' | 'primary' | 'secondary' | 'success' | 'warning' | 'error' | 'info'; }
 
-const ignored = new Set(['sx', 'component', 'variant', 'color', 'size', 'align', 'alignItems', 'justifyContent', 'direction', 'spacing', 'divider', 'elevation', 'square', 'fullWidth', 'maxWidth', 'fullScreen', 'edge', 'startIcon', 'endIcon', 'slotProps', 'InputProps', 'inputProps', 'FormHelperTextProps', 'noWrap', 'gutterBottom', 'paragraph', 'label', 'helperText', 'error', 'select', 'multiline', 'minRows', 'maxRows', 'inputRef', 'loading', 'exclusive', 'scrollButtons', 'allowScrollButtonsMobile', 'icon', 'disableGutters', 'disablePadding', 'primary', 'secondary', 'PaperProps', 'disableEscapeKeyDown', 'disableRestoreFocus', 'anchorEl', 'anchorOrigin', 'renderValue', 'labelId', 'onDelete', 'deleteIcon', 'autoHideDuration', 'action', 'severity', 'in', 'orientation', 'expanded', 'defaultExpanded', 'expandIcon', 'rowsPerPageOptions', 'labelRowsPerPage', 'labelDisplayedRows', 'onPageChange', 'onRowsPerPageChange', 'showFirstButton', 'showLastButton', 'count', 'page', 'rowsPerPage', 'SelectProps', 'children', 'control', 'labelPlacement', 'selected', 'hover', 'input', 'indeterminate', 'describeChild']);
+const ignored = new Set(['component', 'variant', 'color', 'size', 'align', 'alignItems', 'justifyContent', 'direction', 'spacing', 'divider', 'elevation', 'square', 'fullWidth', 'maxWidth', 'fullScreen', 'edge', 'startIcon', 'endIcon', 'slotProps', 'InputProps', 'inputProps', 'FormHelperTextProps', 'noWrap', 'gutterBottom', 'paragraph', 'label', 'helperText', 'error', 'select', 'multiline', 'minRows', 'maxRows', 'inputRef', 'loading', 'exclusive', 'scrollButtons', 'allowScrollButtonsMobile', 'icon', 'disableGutters', 'disablePadding', 'primary', 'secondary', 'PaperProps', 'disableEscapeKeyDown', 'disableRestoreFocus', 'anchorEl', 'anchorOrigin', 'renderValue', 'labelId', 'onDelete', 'deleteIcon', 'autoHideDuration', 'action', 'severity', 'in', 'orientation', 'expanded', 'defaultExpanded', 'expandIcon', 'rowsPerPageOptions', 'labelRowsPerPage', 'labelDisplayedRows', 'onPageChange', 'onRowsPerPageChange', 'showFirstButton', 'showLastButton', 'count', 'page', 'rowsPerPage', 'SelectProps', 'children', 'control', 'labelPlacement', 'selected', 'hover', 'input', 'indeterminate', 'describeChild']);
 function nativeProps(props: UIProps): Record<string, any> {
   const result: Record<string, any> = {};
   for (const [key, value] of Object.entries(props)) {
@@ -44,13 +43,12 @@ function preservesTranslation(props: Record<string, unknown>) {
   return props.translate === 'no' || props['data-no-translate'] !== undefined && props['data-no-translate'] !== false;
 }
 function usePresentation(props: UIProps, className: string, defaultStyle?: CSSProperties) {
-  const sx = useSx(props.sx);
   const { t, language } = useTranslation();
   const attributes = nativeProps(props);
   const preserveContent = preservesTranslation(props);
   if (!preserveContent) for (const name of ['aria-label', 'title', 'placeholder']) if (typeof attributes[name] === 'string') attributes[name] = t(attributes[name]);
   attributes.className = cx(className, props.className);
-  attributes.style = { ...defaultStyle, ...sx, ...props.style };
+  attributes.style = { ...defaultStyle, ...props.style };
   return { attributes, content: preserveContent ? props.children : translateNode(props.children, language), t, language, preserveContent };
 }
 function plainText(node: ReactNode): string {
@@ -100,8 +98,8 @@ function setRef(ref: Ref<any> | undefined, value: any) {
   if (typeof ref === 'function') ref(value);
   else if (ref) (ref as React.MutableRefObject<any>).current = value;
 }
-export function useMediaQuery(query: string | ((theme: typeof sxTheme) => string)) {
-  const resolved = (typeof query === 'function' ? query(sxTheme) : query).replace(/^@media\s*/, '');
+export function useMediaQuery(query: string) {
+  const resolved = query.replace(/^@media\s*/, '');
   const [matches, setMatches] = useState(() => typeof window !== 'undefined' && window.matchMedia(resolved).matches);
   useEffect(() => { const media = window.matchMedia(resolved); const change = () => setMatches(media.matches); change(); media.addEventListener('change', change); return () => media.removeEventListener('change', change); }, [resolved]);
   return matches;
@@ -114,9 +112,12 @@ export function Box(props: UIProps) {
 export function Stack(props: UIProps) {
   const responsive = isResponsiveValue(props.direction) || isResponsiveValue(props.spacing) || isResponsiveValue(props.alignItems) || isResponsiveValue(props.justifyContent);
   const width = useResponsiveBreakpoint(responsive);
-  const { attributes, content } = usePresentation(props, 'goby-stack MuiStack-root', { display: 'flex', flexDirection: resolveResponsive(props.direction ?? 'column', width) as CSSProperties['flexDirection'], gap: spacing(resolveResponsive(props.spacing ?? 0, width)) as CSSProperties['gap'] });
-  if (props.alignItems) attributes.style.alignItems = resolveResponsive(props.alignItems, width);
-  if (props.justifyContent) attributes.style.justifyContent = resolveResponsive(props.justifyContent, width);
+  const stackStyle: CSSProperties = {};
+  if (props.direction !== undefined) stackStyle.flexDirection = resolveResponsive(props.direction, width) as CSSProperties['flexDirection'];
+  if (props.spacing !== undefined) stackStyle.gap = spacing(resolveResponsive(props.spacing, width)) as CSSProperties['gap'];
+  if (props.alignItems !== undefined) stackStyle.alignItems = resolveResponsive(props.alignItems, width);
+  if (props.justifyContent !== undefined) stackStyle.justifyContent = resolveResponsive(props.justifyContent, width);
+  const { attributes, content } = usePresentation(props, 'goby-stack MuiStack-root', stackStyle);
   const values = Children.toArray(content);
   const children = props.divider ? values.flatMap((child, i) => i ? [isValidElement(props.divider) ? cloneElement(props.divider, { key: `divider-${i}` }) : props.divider, child] : [child]) : content;
   return createElement(props.component ?? 'div', { ...attributes, ref: props.ref }, children);
@@ -263,7 +264,7 @@ export function Dialog(props: UIProps) {
   const onClose = useRef(props.onClose);
   onClose.current = props.onClose;
   const { attributes, content } = usePresentation(props, cx('goby-dialog MuiDialog-paper', props.maxWidth === 'xs' || props.role === 'alertdialog' || props.centered || props['data-layout'] === 'modal' ? 'goby-dialog-center' : 'goby-dialog-sheet', props.fullScreen && 'goby-dialog-fullscreen'));
-  const paperStyle = useSx(props.slotProps?.paper?.sx ?? props.PaperProps?.sx);
+  const paperStyle: CSSProperties | undefined = props.slotProps?.paper?.style ?? props.PaperProps?.style;
   useLayoutEffect(() => {
     const dialog = ref.current;
     if (!dialog || !props.open) return;
@@ -302,7 +303,7 @@ const MenuContext = createContext(false);
 export function Menu(props: UIProps) {
   const ref = useRef<HTMLDivElement>(null);
   const { attributes, content } = usePresentation(props, 'goby-menu MuiMenu-paper');
-  const paperStyle = useSx(props.slotProps?.paper?.sx ?? props.PaperProps?.sx);
+  const paperStyle: CSSProperties | undefined = props.slotProps?.paper?.style ?? props.PaperProps?.style;
   useLayoutEffect(() => {
     if (!props.open || !ref.current) return;
     const anchor = props.anchorEl;
@@ -573,5 +574,5 @@ export function Autocomplete<T = string>(props: AutocompleteProps<T>) {
   if (!props.disableClearable && !props.disabled && (inputValue || props.multiple && current.length || !props.multiple && current)) {
     params.InputProps.endAdornment = <span className="goby-input-adornment goby-adornment-end"><button type="button" className="goby-icon-button goby-small" aria-label={t('Clear')} onClick={(event) => { setInput(''); setHighlight(null); props.onInputChange?.(event, '', 'clear'); props.onChange?.(event, props.multiple ? [] : null, 'clear'); host.current?.querySelector('input')?.focus(); }}><CloseIcon /></button></span>;
   }
-  return <div className={cx('goby-autocomplete', props.className)} style={useSx(props.sx)} ref={host} onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) { setOpen(false); setHighlight(null); } }}>{props.renderInput(params)}{open && !props.disabled && <div ref={listbox} className="goby-autocomplete-options" role="listbox" id={`${id}-options`}>{props.loading ? <div className="goby-autocomplete-empty">{t(props.loadingText ?? 'Loading…')}</div> : visibleOptions.length ? visibleOptions.map((option, index) => <div key={index} id={`${id}-option-${index}`} role="option" aria-selected={active === index} className={cx('goby-autocomplete-option', active === index && 'is-active')} onPointerDown={(event) => event.preventDefault()} onPointerMove={() => setHighlight({ key: optionKey, index })} onClick={(event) => choose(event, option)}>{label(option)}</div>) : <div className="goby-autocomplete-empty">{t(props.noOptionsText ?? (props.freeSolo && inputValue ? 'Press Enter to add' : 'No options'))}</div>}</div>}</div>;
+  return <div className={cx('goby-autocomplete', props.className)} style={props.style} ref={host} onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) { setOpen(false); setHighlight(null); } }}>{props.renderInput(params)}{open && !props.disabled && <div ref={listbox} className="goby-autocomplete-options" role="listbox" id={`${id}-options`}>{props.loading ? <div className="goby-autocomplete-empty">{t(props.loadingText ?? 'Loading…')}</div> : visibleOptions.length ? visibleOptions.map((option, index) => <div key={index} id={`${id}-option-${index}`} role="option" aria-selected={active === index} className={cx('goby-autocomplete-option', active === index && 'is-active')} onPointerDown={(event) => event.preventDefault()} onPointerMove={() => setHighlight({ key: optionKey, index })} onClick={(event) => choose(event, option)}>{label(option)}</div>) : <div className="goby-autocomplete-empty">{t(props.noOptionsText ?? (props.freeSolo && inputValue ? 'Press Enter to add' : 'No options'))}</div>}</div>}</div>;
 }

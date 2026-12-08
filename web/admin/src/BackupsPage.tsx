@@ -30,8 +30,7 @@ import './backup-notifications.css';
 import './backup-policy.css';
 
 const pageSize = 25;
-const sectionSpacing = { p: { xs: 2, sm: 2.5 } };
-const paginationStyles = { borderTop: 1, borderColor: 'divider' };
+const paginationStyle = { borderTop: '1px solid var(--line)' } as const;
 const recoveryMessages: Record<string, string> = {
   storage_unavailable: 'Backup storage is unavailable. Ask the server operator to check the backup storage configuration.',
   tools_unavailable: 'Backup tools are unavailable. Ask the server operator to install the required recovery tools.',
@@ -116,19 +115,19 @@ function StateChip({ state }: { state: string }) {
   return <Chip size="small" label={readableState(state)} color={state === 'completed' || state === 'ready' ? 'success' : state === 'failed' || state === 'interrupted' ? 'error' : state === 'running' || state === 'applying' ? 'primary' : 'default'} />;
 }
 function Digest({ value }: { value: string }) {
-  return <Typography component="div" variant="caption" color="text.secondary" sx={{ overflowWrap: 'anywhere' }}>SHA-256: <span className="mono">{value || 'Available when the backup is ready'}</span></Typography>;
+  return <Typography component="div" variant="caption" color="text.secondary" style={{ overflowWrap: 'anywhere' }}>SHA-256: <span className="mono">{value || 'Available when the backup is ready'}</span></Typography>;
 }
 function SourceDetails({ source }: { source: SourceView | null }) {
   if (!source) return <Typography variant="body2" color="text.secondary">Source details are available after the backup has been checked.</Typography>;
   return <Stack spacing={2}>
-    <Box component="dl" sx={{ m: 0, display: 'grid', gridTemplateColumns: { xs: 'minmax(0, 1fr)', sm: 'repeat(2, minmax(0, 1fr))' }, gap: 2 }}>
+    <Box component="dl" className="goby-grid-sm-2" style={{ margin: 0, gap: 16 }}>
       {[
         ['Source server', source.ServerName || 'Unnamed server'], ['Server ID', source.ServerId],
         ['Goby version', source.GobyVersion], ['Data format version', source.SchemaVersion], ['Backup created', dateTime(source.CreatedAt)],
-      ].map(([label, value]) => <Box key={label} sx={{ minWidth: 0 }}><Typography component="dt" variant="caption" color="text.secondary">{label}</Typography><Typography component="dd" variant="body2" sx={{ m: 0, overflowWrap: 'anywhere' }}>{value || 'Not recorded'}</Typography></Box>)}
+      ].map(([label, value]) => <Box key={label} style={{ minWidth: 0 }}><Typography component="dt" variant="caption" color="text.secondary">{label}</Typography><Typography component="dd" variant="body2" style={{ margin: 0, overflowWrap: 'anywhere' }}>{value || 'Not recorded'}</Typography></Box>)}
     </Box>
-    <Box><Typography variant="h4" component="h3" sx={{ mb: 1 }}>Included records</Typography><Box component="dl" sx={{ m: 0, display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto', columnGap: 2, rowGap: 0.6 }}>
-      {source.Tables.map((table) => <Box key={table.Name} sx={{ display: 'contents' }}><Typography component="dt" variant="body2" sx={{ overflowWrap: 'anywhere' }}>{table.Name}</Typography><Typography component="dd" variant="body2" sx={{ m: 0, fontVariantNumeric: 'tabular-nums' }}>{count(table.Rows)}</Typography></Box>)}
+    <Box><Typography variant="h4" component="h3" style={{ marginBottom: 8 }}>Included records</Typography><Box component="dl" style={{ margin: 0, display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto', columnGap: 16, rowGap: 4.8 }}>
+      {source.Tables.map((table) => <Box key={table.Name} style={{ display: 'contents' }}><Typography component="dt" variant="body2" style={{ overflowWrap: 'anywhere' }}>{table.Name}</Typography><Typography component="dd" variant="body2" style={{ margin: 0, fontVariantNumeric: 'tabular-nums' }}>{count(table.Rows)}</Typography></Box>)}
     </Box></Box>
   </Stack>;
 }
@@ -266,7 +265,7 @@ function BackupPolicyDrawer({ onClose, onSaved, onNavigationGuardChange }: {
   const issue = (name: string) => fieldError(error, name) ?? parsed?.errors[name];
 
   return <Dialog open centered className="backup-policy-modal" onClose={close} disableEscapeKeyDown={busy} fullWidth maxWidth="sm"
-    sx={{ width: 'min(480px, calc(100vw - 24px))' }} aria-labelledby="backup-policy-title" aria-describedby="backup-policy-description">
+    style={{ width: 'min(480px, calc(100vw - 24px))' }} aria-labelledby="backup-policy-title" aria-describedby="backup-policy-description">
     <form ref={form} onSubmit={(event) => void save(event)} noValidate className="backup-policy-form" aria-busy={loading || busy}>
       <DialogTitle id="backup-policy-title">Backup settings</DialogTitle>
       <DialogContent>
@@ -385,8 +384,8 @@ function BackupAdmissionDialog({ kind, status, includeImages, onAttempt, onRejec
   return <Dialog open onClose={close} fullWidth maxWidth="sm" aria-labelledby="backup-admission-title" aria-describedby="backup-admission-description"
     slotProps={{ transition: { onEntered: () => document.getElementById('backup-admission-title')?.closest('[role="dialog"]')?.querySelector<HTMLInputElement>('input')?.focus() } }}>
     <Box component="form" onSubmit={submit} aria-busy={busy}>
-      <DialogTitle id="backup-admission-title" sx={{ pt: 3 }}>{kind === 'create' ? 'Create backup' : 'Import backup'}</DialogTitle>
-      <DialogContent><Stack spacing={2.5} sx={{ pt: 1 }}>
+      <DialogTitle id="backup-admission-title" style={{ paddingTop: 24 }}>{kind === 'create' ? 'Create backup' : 'Import backup'}</DialogTitle>
+      <DialogContent><Stack spacing={2.5} style={{ paddingTop: 8 }}>
         <Typography id="backup-admission-description" variant="body2" color="text.secondary">{kind === 'create' ? 'Save an encrypted copy of this server’s data and settings. Media files are not included.' : 'Upload an encrypted Goby backup. Imported files remain unverified until you plan a restore and provide the passphrase.'}</Typography>
         {error != null && <ErrorNotice error={error} />}
         {kind === 'create' ? <>
@@ -397,11 +396,11 @@ function BackupAdmissionDialog({ kind, status, includeImages, onAttempt, onRejec
           <TextField label="Backup file" type="file" inputRef={fileInput} fullWidth required disabled={busy} onChange={(event) => setFile((event.target as HTMLInputElement).files?.[0])}
             error={Boolean(fileIssue)} helperText={fileIssue || `Maximum file size: ${bytes(status.Limits.MaxBackupBytes)}. An interrupted upload must start again.`}
             slotProps={{ inputLabel: { shrink: true }, htmlInput: { accept: '.age,application/octet-stream' } }} />
-          {file && <Typography variant="body2" sx={{ overflowWrap: 'anywhere' }}>{file.name} · {bytes(String(file.size))}</Typography>}
+          {file && <Typography variant="body2" style={{ overflowWrap: 'anywhere' }}>{file.name} · {bytes(String(file.size))}</Typography>}
         </>}
         {busy && <Alert severity="info" role="status">{kind === 'import' ? 'Uploading the file. Keep this page open until the server acknowledges the job.' : 'Waiting for the server to acknowledge the job.'} Admission does not mean the backup is complete.</Alert>}
       </Stack></DialogContent>
-      <DialogActions sx={{ px: 3, pb: 3 }}><Button onClick={close} disabled={busy} color="secondary">Close</Button><Button type="submit" variant="contained" disabled={busy || !valid} startIcon={busy ? <CircularProgress size={16} color="inherit" /> : undefined}>{kind === 'create' ? 'Create backup' : 'Import backup'}</Button></DialogActions>
+      <DialogActions style={{ paddingLeft: 24, paddingRight: 24, paddingBottom: 24 }}><Button onClick={close} disabled={busy} color="secondary">Close</Button><Button type="submit" variant="contained" disabled={busy || !valid} startIcon={busy ? <CircularProgress size={16} color="inherit" /> : undefined}>{kind === 'create' ? 'Create backup' : 'Import backup'}</Button></DialogActions>
     </Box>
   </Dialog>;
 }
@@ -437,18 +436,18 @@ function RestorePlanDialog({ backup, status, onAttempt, onRejected, onAccepted, 
   }
   return <Dialog open onClose={close} fullWidth maxWidth="sm" aria-labelledby="restore-plan-title" aria-describedby="restore-plan-description">
     <Box component="form" onSubmit={submit} aria-busy={busy}>
-      <DialogTitle id="restore-plan-title" sx={{ pt: 3 }}>Plan restore</DialogTitle>
-      <DialogContent><Stack spacing={2.5} sx={{ pt: 1 }}>
+      <DialogTitle id="restore-plan-title" style={{ paddingTop: 24 }}>Plan restore</DialogTitle>
+      <DialogContent><Stack spacing={2.5} style={{ paddingTop: 8 }}>
         <Typography id="restore-plan-description" variant="body2" color="text.secondary">Check this backup and prepare its data for review. Your current server stays active until you explicitly apply the ready plan.</Typography>
-        <Box sx={{ p: 2, bgcolor: 'background.default', borderRadius: 1 }}><Typography variant="body2">Backup from {dateTime(backup.CreatedAt)}</Typography><Typography variant="caption" className="mono" sx={{ overflowWrap: 'anywhere' }}>{backup.Id}</Typography><Digest value={backup.SHA256} /></Box>
+        <Box style={{ padding: 16, backgroundColor: 'var(--bg)', borderRadius: 4 }}><Typography variant="body2">Backup from {dateTime(backup.CreatedAt)}</Typography><Typography variant="caption" className="mono" style={{ overflowWrap: 'anywhere' }}>{backup.Id}</Typography><Digest value={backup.SHA256} /></Box>
         {error != null && <ErrorNotice error={error} />}
         <PassphraseFields passphrase={passphrase} disabled={busy} onPassphrase={setPassphrase} />
-        <Box><FormControlLabel sx={{ alignItems: 'flex-start', ml: -1 }} control={<Checkbox checked={restoreDefaults} onChange={(event) => setRestoreDefaults(event.target.checked)} disabled={busy} />} label="Restore saved defaults" /><Typography variant="body2" color="text.secondary">Restore the backup’s server name and default output settings. Network, storage, hardware, security settings, and approved media folders follow this deployment.</Typography></Box>
-        {status.Rollback.MustReplace && <Alert severity="warning"><Typography variant="body2">Preparing another restore removes the previous rollback copy{status.Rollback.CreatedAt ? ` from ${dateTime(status.Rollback.CreatedAt)}` : ''}. This cannot be undone.</Typography><FormControlLabel sx={{ alignItems: 'flex-start', mt: 1 }} control={<Checkbox checked={replaceRollback} onChange={(event) => setReplaceRollback(event.target.checked)} disabled={busy} />} label="Replace the previous rollback copy" /></Alert>}
+        <Box><FormControlLabel style={{ alignItems: 'flex-start', marginLeft: -8 }} control={<Checkbox checked={restoreDefaults} onChange={(event) => setRestoreDefaults(event.target.checked)} disabled={busy} />} label="Restore saved defaults" /><Typography variant="body2" color="text.secondary">Restore the backup’s server name and default output settings. Network, storage, hardware, security settings, and approved media folders follow this deployment.</Typography></Box>
+        {status.Rollback.MustReplace && <Alert severity="warning"><Typography variant="body2">Preparing another restore removes the previous rollback copy{status.Rollback.CreatedAt ? ` from ${dateTime(status.Rollback.CreatedAt)}` : ''}. This cannot be undone.</Typography><FormControlLabel style={{ alignItems: 'flex-start', marginTop: 8 }} control={<Checkbox checked={replaceRollback} onChange={(event) => setReplaceRollback(event.target.checked)} disabled={busy} />} label="Replace the previous rollback copy" /></Alert>}
         <Typography variant="caption" color="text.secondary">Server revision: <span className="mono">{status.GenerationRevision}</span>. If the server changes, refresh and plan again.</Typography>
         {busy && <Alert severity="info" role="status">Waiting for the server to acknowledge the planning job. The backup still needs validation.</Alert>}
       </Stack></DialogContent>
-      <DialogActions sx={{ px: 3, pb: 3 }}><Button onClick={close} disabled={busy} color="secondary">Close</Button><Button type="submit" variant="contained" disabled={busy || !valid}>Plan restore</Button></DialogActions>
+      <DialogActions style={{ paddingLeft: 24, paddingRight: 24, paddingBottom: 24 }}><Button onClick={close} disabled={busy} color="secondary">Close</Button><Button type="submit" variant="contained" disabled={busy || !valid}>Plan restore</Button></DialogActions>
     </Box>
   </Dialog>;
 }
@@ -478,12 +477,12 @@ function DeleteBackupDialog({ backup, onAttempt, onRejected, onAccepted, onUnkno
     } finally { if (controller.current === pending) controller.current = undefined; if (!pending.signal.aborted) setBusy(false); }
   }
   return <Dialog open onClose={() => { if (!busy) onClose(); }} fullWidth maxWidth="sm" aria-labelledby="delete-backup-title">
-    <DialogTitle id="delete-backup-title" sx={{ pt: 3 }}>Delete backup</DialogTitle><DialogContent><Stack spacing={2} sx={{ pt: 1 }}>
+    <DialogTitle id="delete-backup-title" style={{ paddingTop: 24 }}>Delete backup</DialogTitle><DialogContent><Stack spacing={2} style={{ paddingTop: 8 }}>
       <Typography variant="body2">Permanently delete the backup from {dateTime(backup.CreatedAt)} and free {bytes(backup.SizeBytes)}. Download a copy first if you need to keep it.</Typography>
-      <Typography variant="caption" className="mono" sx={{ overflowWrap: 'anywhere' }}>{backup.Id}</Typography><Digest value={backup.SHA256} />
+      <Typography variant="caption" className="mono" style={{ overflowWrap: 'anywhere' }}>{backup.Id}</Typography><Digest value={backup.SHA256} />
       {error != null && <ErrorNotice error={error} />}
       <FormControlLabel control={<Checkbox checked={confirmed} onChange={(event) => setConfirmed(event.target.checked)} disabled={busy} />} label="I understand this backup will be permanently deleted" />
-    </Stack></DialogContent><DialogActions sx={{ px: 3, pb: 3 }}><Button onClick={onClose} disabled={busy} color="secondary">Keep backup</Button><Button onClick={() => void remove()} variant="contained" color="error" disabled={busy || !confirmed}>Delete backup</Button></DialogActions>
+    </Stack></DialogContent><DialogActions style={{ paddingLeft: 24, paddingRight: 24, paddingBottom: 24 }}><Button onClick={onClose} disabled={busy} color="secondary">Keep backup</Button><Button onClick={() => void remove()} variant="contained" color="error" disabled={busy || !confirmed}>Delete backup</Button></DialogActions>
   </Dialog>;
 }
 
@@ -523,23 +522,23 @@ function InspectPlanDialog({ operationId, applicationUncertain, onAttempt, onRej
     } finally { if (mutation.current === controller) mutation.current = undefined; if (!controller.signal.aborted) setBusy(false); }
   }
   return <Dialog open onClose={() => { if (!busy) onClose(); }} fullWidth maxWidth="sm" aria-labelledby="inspect-plan-title">
-    <DialogTitle id="inspect-plan-title" sx={{ pt: 3 }}>{confirming ? 'Apply restore' : 'Inspect plan'}</DialogTitle>
-    <DialogContent><Stack spacing={2.5} sx={{ pt: 1 }}>
+    <DialogTitle id="inspect-plan-title" style={{ paddingTop: 24 }}>{confirming ? 'Apply restore' : 'Inspect plan'}</DialogTitle>
+    <DialogContent><Stack spacing={2.5} style={{ paddingTop: 8 }}>
       {loading && <Box role="status" aria-label="Loading restore plan"><Skeleton height={100} /><Skeleton height={160} /></Box>}
       {error != null && <ErrorNotice error={error} retry={busy ? undefined : () => setRefresh((value) => value + 1)} />}
       {!loading && details && <>
-        <Stack direction="row" sx={{ gap: 1, alignItems: 'center', flexWrap: 'wrap' }}><StateChip state={details.operation.State} /><Typography variant="body2" color="text.secondary">{phaseLabels[details.operation.Phase]}</Typography></Stack>
+        <Stack direction="row" style={{ gap: 8, alignItems: 'center', flexWrap: 'wrap' }}><StateChip state={details.operation.State} /><Typography variant="body2" color="text.secondary">{phaseLabels[details.operation.Phase]}</Typography></Stack>
         <SourceDetails source={details.operation.Source} />
         <Divider />
         <Typography variant="body2">Saved defaults: <strong>{details.operation.RestoreDefaults ? 'Restore from backup' : 'Keep this deployment’s defaults'}</strong></Typography>
         <Typography variant="body2">Previous rollback copy: <strong>{details.operation.ReplaceRollback ? 'Replacement was explicitly requested' : 'No replacement requested'}</strong></Typography>
-        <Box sx={{ p: 2, bgcolor: 'background.default', borderRadius: 1 }}><Typography variant="body2">Plan revision: <span className="mono">{details.operation.Revision}</span></Typography><Typography variant="body2">Server revision: <span className="mono">{details.status.GenerationRevision}</span></Typography><Typography variant="caption" className="mono" sx={{ overflowWrap: 'anywhere' }}>Job {details.operation.Id}</Typography></Box>
+        <Box style={{ padding: 16, backgroundColor: 'var(--bg)', borderRadius: 4 }}><Typography variant="body2">Plan revision: <span className="mono">{details.operation.Revision}</span></Typography><Typography variant="body2">Server revision: <span className="mono">{details.status.GenerationRevision}</span></Typography><Typography variant="caption" className="mono" style={{ overflowWrap: 'anywhere' }}>Job {details.operation.Id}</Typography></Box>
         {!canApply && !error && <Alert severity="warning">{applicationUncertain ? 'An earlier activation request still has an unknown outcome. Check the jobs before submitting another request.' : 'This plan cannot be applied now. Refresh the details and check the current job and server state.'}</Alert>}
-        {confirming && <><Alert severity="warning">Applying this plan stops active work and starts the server using the checked backup. Your current server data will be kept as a rollback copy. Everyone must sign in again using their restored account passwords.</Alert><FormControlLabel sx={{ alignItems: 'flex-start' }} control={<Checkbox checked={confirmed} onChange={(event) => setConfirmed(event.target.checked)} disabled={busy} />} label="I understand that everyone must sign in again" /><Typography variant="body2">Confirm applying plan revision <strong>{details.operation.Revision}</strong> to server revision <strong>{details.status.GenerationRevision}</strong>.</Typography></>}
+        {confirming && <><Alert severity="warning">Applying this plan stops active work and starts the server using the checked backup. Your current server data will be kept as a rollback copy. Everyone must sign in again using their restored account passwords.</Alert><FormControlLabel style={{ alignItems: 'flex-start' }} control={<Checkbox checked={confirmed} onChange={(event) => setConfirmed(event.target.checked)} disabled={busy} />} label="I understand that everyone must sign in again" /><Typography variant="body2">Confirm applying plan revision <strong>{details.operation.Revision}</strong> to server revision <strong>{details.status.GenerationRevision}</strong>.</Typography></>}
         {busy && <Alert severity="info" role="status">Waiting for activation to be acknowledged. A disconnected session or accepted request does not confirm completion.</Alert>}
       </>}
     </Stack></DialogContent>
-    <DialogActions sx={{ px: 3, pb: 3, flexWrap: 'wrap', gap: 1 }}><Button onClick={onClose} disabled={busy} color="secondary">Close</Button><Button onClick={() => setRefresh((value) => value + 1)} disabled={busy || loading} startIcon={<RefreshRounded />}>Refresh details</Button>{confirming && <Button onClick={() => { setConfirming(false); setConfirmed(false); }} disabled={busy}>Back to review</Button>}<Button variant="contained" color={confirming ? 'warning' : 'primary'} disabled={!canApply || busy || (confirming && !confirmed)} onClick={() => confirming ? void apply() : setConfirming(true)}>Apply restore</Button></DialogActions>
+    <DialogActions style={{ paddingLeft: 24, paddingRight: 24, paddingBottom: 24, flexWrap: 'wrap', gap: 8 }}><Button onClick={onClose} disabled={busy} color="secondary">Close</Button><Button onClick={() => setRefresh((value) => value + 1)} disabled={busy || loading} startIcon={<RefreshRounded />}>Refresh details</Button>{confirming && <Button onClick={() => { setConfirming(false); setConfirmed(false); }} disabled={busy}>Back to review</Button>}<Button variant="contained" color={confirming ? 'warning' : 'primary'} disabled={!canApply || busy || (confirming && !confirmed)} onClick={() => confirming ? void apply() : setConfirming(true)}>Apply restore</Button></DialogActions>
   </Dialog>;
 }
 
@@ -568,14 +567,14 @@ function RollbackDialog({ status, onAttempt, onRejected, onAccepted, onUnknown, 
     } finally { if (mutation.current === controller) mutation.current = undefined; if (!controller.signal.aborted) setBusy(false); }
   }
   return <Dialog open onClose={() => { if (!busy) onClose(); }} fullWidth maxWidth="sm" aria-labelledby="rollback-title">
-    <DialogTitle id="rollback-title" sx={{ pt: 3 }}>Roll back</DialogTitle><DialogContent><Stack spacing={2.5} sx={{ pt: 1 }}>
+    <DialogTitle id="rollback-title" style={{ paddingTop: 24 }}>Roll back</DialogTitle><DialogContent><Stack spacing={2.5} style={{ paddingTop: 8 }}>
       <Typography variant="body2">Return to the retained copy of <strong>{status.Rollback.ServerName || 'this server'}</strong>{status.Rollback.CreatedAt ? ` from ${dateTime(status.Rollback.CreatedAt)}` : ''}.</Typography>
       <Typography variant="body2">Copy generation: <span className="mono">{status.Rollback.Generation}</span>. Current server revision: <span className="mono">{status.GenerationRevision}</span>.</Typography>
       <Alert severity="warning">Active work will stop. Changes since this copy was saved will no longer be active. Everyone must sign in again with the passwords from the retained copy.</Alert>
       {error != null && <ErrorNotice error={error} />}
-      <FormControlLabel sx={{ alignItems: 'flex-start' }} control={<Checkbox checked={confirmed} onChange={(event) => setConfirmed(event.target.checked)} disabled={busy} />} label="I understand that everyone must sign in again" />
+      <FormControlLabel style={{ alignItems: 'flex-start' }} control={<Checkbox checked={confirmed} onChange={(event) => setConfirmed(event.target.checked)} disabled={busy} />} label="I understand that everyone must sign in again" />
       {busy && <Alert severity="info" role="status">Waiting for rollback to be acknowledged. Check the completed job after reconnecting.</Alert>}
-    </Stack></DialogContent><DialogActions sx={{ px: 3, pb: 3 }}><Button onClick={onClose} disabled={busy} color="secondary">Close</Button><Button onClick={() => void rollback()} variant="contained" color="warning" disabled={busy || !confirmed}>Roll back</Button></DialogActions>
+    </Stack></DialogContent><DialogActions style={{ paddingLeft: 24, paddingRight: 24, paddingBottom: 24 }}><Button onClick={onClose} disabled={busy} color="secondary">Close</Button><Button onClick={() => void rollback()} variant="contained" color="warning" disabled={busy || !confirmed}>Roll back</Button></DialogActions>
   </Dialog>;
 }
 
@@ -827,7 +826,7 @@ export function BackupsPage({ currentUserId, onNavigationGuardChange }: { curren
         <BackupTaskSummary task={backupTask} loading={backupTaskLoading} error={backupTaskError ?? policyError} linked={Boolean(policy?.TaskId)} />
         {policy && <span>{t('Keep {count} automatic backups', { count: policy.KeepCount })}{!policy.IncludeImages && <> · {t('Images excluded')}</>}</span>}
       </div>
-    </div><div className="page-heading-actions"><Stack direction="row" sx={{ flexWrap: 'wrap', gap: 1 }}>
+    </div><div className="page-heading-actions"><Stack direction="row" style={{ flexWrap: 'wrap', gap: 8 }}>
       <Tooltip title="Reconnect"><span><IconButton aria-label="Reconnect" onClick={reload} disabled={loading || policyLoading}><RefreshRounded /></IconButton></span></Tooltip>
       <Button startIcon={<UploadFileRounded />} disabled={admissionBusy} onClick={() => setDialog({ kind: 'import' })}>Import backup</Button>
       <Button variant="outlined" startIcon={<SettingsOutlined />} disabled={unavailable || recovering} onClick={() => setDialog({ kind: 'policy' })}>Backup settings</Button>
@@ -838,21 +837,21 @@ export function BackupsPage({ currentUserId, onNavigationGuardChange }: { curren
       {actionError != null && <ErrorNotice error={actionError} retry={reload} />}
       {policyError != null && <Box className="backup-policy-load-error"><ErrorNotice error={policyError} retry={() => setPolicyRevision((value) => value + 1)} /><Typography variant="body2" color="text.secondary">Reload saved backup contents before creating a manual backup.</Typography></Box>}
       {notice && <Alert severity="info" role="status" onClose={() => setNotice('')}>{notice}</Alert>}
-      {unknownAttempt && <Alert id="backup-admission-notice" tabIndex={-1} severity="warning"><Typography variant="body2">{unknownAttempt.ApplyingRevision === undefined ? 'Admission could not be confirmed.' : 'Activation could not be confirmed. A ready plan alone does not confirm that it was applied.'} Check the jobs before starting another attempt. The request is not automatically submitted again.</Typography><Typography variant="caption" component="div" sx={{ overflowWrap: 'anywhere', mt: 1 }}>Attempt ID: <span className="mono">{unknownAttempt.RequestId}</span></Typography>{attemptNotFound && <Typography variant="body2" sx={{ mt: 1 }}>A complete check found no matching job and the server is idle. The earlier request could still appear later. You can explicitly start a new attempt with a new request ID.</Typography>}<Stack direction="row" sx={{ flexWrap: 'wrap', gap: 1, mt: 1 }}><Button color="inherit" onClick={reload} disabled={loading}>Check jobs again</Button>{attemptNotFound && <Button color="inherit" variant="outlined" onClick={startNewAttempt} disabled={loading || Boolean(loadError) || unknownAttempt.Kind === 'create' && (policyLoading || policyError != null || !policy)}>Start a new attempt</Button>}</Stack></Alert>}
+      {unknownAttempt && <Alert id="backup-admission-notice" tabIndex={-1} severity="warning"><Typography variant="body2">{unknownAttempt.ApplyingRevision === undefined ? 'Admission could not be confirmed.' : 'Activation could not be confirmed. A ready plan alone does not confirm that it was applied.'} Check the jobs before starting another attempt. The request is not automatically submitted again.</Typography><Typography variant="caption" component="div" style={{ overflowWrap: 'anywhere', marginTop: 8 }}>Attempt ID: <span className="mono">{unknownAttempt.RequestId}</span></Typography>{attemptNotFound && <Typography variant="body2" style={{ marginTop: 8 }}>A complete check found no matching job and the server is idle. The earlier request could still appear later. You can explicitly start a new attempt with a new request ID.</Typography>}<Stack direction="row" style={{ flexWrap: 'wrap', gap: 8, marginTop: 8 }}><Button color="inherit" onClick={reload} disabled={loading}>Check jobs again</Button>{attemptNotFound && <Button color="inherit" variant="outlined" onClick={startNewAttempt} disabled={loading || Boolean(loadError) || unknownAttempt.Kind === 'create' && (policyLoading || policyError != null || !policy)}>Start a new attempt</Button>}</Stack></Alert>}
       {recovering && <Alert severity="warning">Recovery is in progress or awaiting confirmation. If the connection drops, reconnect and sign in with the restored account passwords when asked. Check the completed job after signing in; admission and disconnection do not confirm a successful restore.</Alert>}
       {!snapshot && loading && <Stack role="status" aria-label="Loading backups" spacing={2}><Skeleton variant="rounded" height={140} /><Skeleton variant="rounded" height={250} /></Stack>}
       {snapshot && <>
-        {(!snapshot.status.Available || !snapshot.status.RestoreAvailable || snapshot.status.Busy || loadError != null) && <Paper component="section" className="backup-readiness" aria-labelledby="backup-status-heading" sx={{ p: 1.75, borderRadius: '14px', bgcolor: colors.paper }}>
-          <Stack direction="row" sx={{ gap: '10px 24px', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' }}>
-            <Box><Typography id="backup-status-heading" variant="h3" component="h2" sx={{ fontSize: 13, fontWeight: 600 }}>Recovery readiness</Typography><Stack direction="row" sx={{ gap: 0.75, alignItems: 'center', flexWrap: 'wrap', mt: 0.75 }}><Chip size="small" color={snapshot.status.Available ? 'success' : 'warning'} label={snapshot.status.Available ? 'Backup creation available' : 'Backup creation unavailable'} /><Chip size="small" color={snapshot.status.RestoreAvailable ? 'success' : 'warning'} label={snapshot.status.RestoreAvailable ? 'Restore planning available' : 'Restore planning unavailable'} />{snapshot.status.Busy && <Chip size="small" color="primary" label="Recovery job in progress" />}{loadError != null && <Chip size="small" color="warning" label="Last confirmed data" />}</Stack></Box>
-            <Box sx={{ minWidth: 0, flex: '1 1 200px', maxWidth: 300 }}><Typography variant="caption" color="text.secondary">{partialBackupList ? 'Latest verified on this page' : 'Latest verified backup'}</Typography><Typography variant="body2" className="mono" sx={{ mt: 0.5 }}>{latestUsableBackup ? dateTime(latestUsableBackup.CreatedAt) : 'No verified backup'}</Typography></Box>
+        {(!snapshot.status.Available || !snapshot.status.RestoreAvailable || snapshot.status.Busy || loadError != null) && <Paper component="section" className="backup-readiness" aria-labelledby="backup-status-heading" style={{ padding: 14, borderRadius: '14px', backgroundColor: colors.paper }}>
+          <Stack direction="row" style={{ gap: '10px 24px', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' }}>
+            <Box><Typography id="backup-status-heading" variant="h3" component="h2" style={{ fontSize: 13, fontWeight: 600 }}>Recovery readiness</Typography><Stack direction="row" style={{ gap: 6, alignItems: 'center', flexWrap: 'wrap', marginTop: 6 }}><Chip size="small" color={snapshot.status.Available ? 'success' : 'warning'} label={snapshot.status.Available ? 'Backup creation available' : 'Backup creation unavailable'} /><Chip size="small" color={snapshot.status.RestoreAvailable ? 'success' : 'warning'} label={snapshot.status.RestoreAvailable ? 'Restore planning available' : 'Restore planning unavailable'} />{snapshot.status.Busy && <Chip size="small" color="primary" label="Recovery job in progress" />}{loadError != null && <Chip size="small" color="warning" label="Last confirmed data" />}</Stack></Box>
+            <Box style={{ minWidth: 0, flex: '1 1 200px', maxWidth: 300 }}><Typography variant="caption" color="text.secondary">{partialBackupList ? 'Latest verified on this page' : 'Latest verified backup'}</Typography><Typography variant="body2" className="mono" style={{ marginTop: 4 }}>{latestUsableBackup ? dateTime(latestUsableBackup.CreatedAt) : 'No verified backup'}</Typography></Box>
           </Stack>
-          {!snapshot.status.Available && <Alert severity="warning" sx={{ mt: 1.5 }}>{recoveryMessages[snapshot.status.UnavailableReason] || 'Backup creation is unavailable. Ask the server operator to check its configuration.'}</Alert>}
-          {!snapshot.status.RestoreAvailable && <Alert severity="info" sx={{ mt: 1.5 }}>{recoveryMessages[snapshot.status.RestoreUnavailableReason] || 'Restore planning is currently unavailable. Ask the server operator to check recovery setup.'}</Alert>}
+          {!snapshot.status.Available && <Alert severity="warning" style={{ marginTop: 12 }}>{recoveryMessages[snapshot.status.UnavailableReason] || 'Backup creation is unavailable. Ask the server operator to check its configuration.'}</Alert>}
+          {!snapshot.status.RestoreAvailable && <Alert severity="info" style={{ marginTop: 12 }}>{recoveryMessages[snapshot.status.RestoreUnavailableReason] || 'Restore planning is currently unavailable. Ask the server operator to check recovery setup.'}</Alert>}
         </Paper>}
-        <Paper component="section" className="backup-list" aria-labelledby="backups-heading" variant="outlined" aria-busy={loading} sx={{ overflow: 'hidden' }}>
-          <Stack className="delivery-card-heading" direction="row" sx={{ gap: 1, alignItems: 'center' }}><Typography id="backups-heading" component="h2">Backups</Typography><span className="backup-list-count mono">{snapshot.backups.TotalRecordCount.toLocaleString(adminLocale())}</span></Stack>
-          {snapshot.backups.Items.length === 0 ? <Box sx={{ ...sectionSpacing, pt: 0 }}><Typography variant="body2" color="text.secondary">No backups yet. Create an encrypted backup of this server or import a Goby backup file.</Typography></Box> : <TableContainer sx={{ borderRadius: 0, position: 'relative' }}>
+        <Paper component="section" className="backup-list" aria-labelledby="backups-heading" variant="outlined" aria-busy={loading} style={{ overflow: 'hidden' }}>
+          <Stack className="delivery-card-heading" direction="row" style={{ gap: 8, alignItems: 'center' }}><Typography id="backups-heading" component="h2">Backups</Typography><span className="backup-list-count mono">{snapshot.backups.TotalRecordCount.toLocaleString(adminLocale())}</span></Stack>
+          {snapshot.backups.Items.length === 0 ? <Box className="goby-pad-sm" style={{ paddingTop: 0 }}><Typography variant="body2" color="text.secondary">No backups yet. Create an encrypted backup of this server or import a Goby backup file.</Typography></Box> : <TableContainer style={{ borderRadius: 0, position: 'relative' }}>
             <Table className="backup-table" aria-label="Backups">
               <TableHead><TableRow>
                 <TableCell>Time</TableCell><TableCell>Type</TableCell><TableCell>Size</TableCell><TableCell>Version</TableCell><TableCell>Verification</TableCell>
@@ -867,9 +866,9 @@ export function BackupsPage({ currentUserId, onNavigationGuardChange }: { curren
                     <Typography variant="caption" color="text.secondary" component="div">{backup.Verified && backup.Source ? backup.Source.ServerName || 'Unnamed server' : 'Source awaiting verification'}</Typography>
                     <details className="backup-row-details">
                       <summary aria-label={`Details for backup ${backup.Id}`} title={t('Details and actions')}><MoreVertRounded aria-hidden="true" /><span className="backup-row-details-label">{t('Details and actions')}</span></summary>
-                      <div className="backup-row-detail-content"><Typography component="div" variant="caption" className="mono" sx={{ overflowWrap: 'anywhere' }}>{backup.Id}</Typography><Digest value={backup.SHA256} />
+                      <div className="backup-row-detail-content"><Typography component="div" variant="caption" className="mono" style={{ overflowWrap: 'anywhere' }}>{backup.Id}</Typography><Digest value={backup.SHA256} />
                         <Typography variant="caption" color="text.secondary">Downloads are available when a backup is ready. Planning a restore verifies imported files.</Typography>
-                        <Stack direction="row" sx={{ flexWrap: 'wrap', gap: 0.5 }}>
+                        <Stack direction="row" style={{ flexWrap: 'wrap', gap: 4 }}>
                           <Button size="small" startIcon={<DownloadRounded />} disabled={unavailable || backup.State !== 'ready'} onClick={() => void download(backup)}>Download</Button>
                           <Button size="small" startIcon={<RestoreRounded />} disabled={admissionBusy || !snapshot.status.RestoreAvailable || backup.State !== 'ready'} onClick={() => setDialog({ kind: 'plan', backup, status: snapshot.status })}>Plan restore</Button>
                           <Button size="small" color="error" startIcon={<DeleteOutlineRounded />} disabled={admissionBusy || ['writing', 'deleting'].includes(backup.State)} onClick={() => setDialog({ kind: 'delete', backup })}>Delete backup</Button>
@@ -877,75 +876,75 @@ export function BackupsPage({ currentUserId, onNavigationGuardChange }: { curren
                         {backup.Verified && backup.Source && <Typography variant="caption" color="text.secondary">{t('Data format version')}: <span className="mono">{backup.Source.SchemaVersion}</span></Typography>}
                       </div>
                     </details>
-                    {backup.ErrorCode && <Alert severity={backup.State === 'cancelled' ? 'info' : 'error'} sx={{ mt: 1.5 }}>{recoveryMessages[backup.ErrorCode] || 'This backup could not be completed. Check its job before trying again.'}</Alert>}
+                    {backup.ErrorCode && <Alert severity={backup.State === 'cancelled' ? 'info' : 'error'} style={{ marginTop: 12 }}>{recoveryMessages[backup.ErrorCode] || 'This backup could not be completed. Check its job before trying again.'}</Alert>}
                   </TableCell>
                   <TableCell className="backup-size-cell"><span className="backup-mobile-label">{t('Size')}</span><span className="mono">{bytes(backup.SizeBytes)}</span></TableCell>
                   <TableCell className="backup-version-cell"><span className="backup-mobile-label">{t('Version')}</span><span className={`mono${!checkedBackupVersion(backup) ? ' backup-version-unverified' : checkedBackupVersion(backup) && serverVersion && checkedBackupVersion(backup) !== serverVersion ? ' is-different-version' : ''}`} data-testid={`backup-version-${backup.Id}`}>{checkedBackupVersion(backup) || t('Pending verification')}</span></TableCell>
-                  <TableCell className="backup-verification-cell"><span className="backup-mobile-label">{t('Verification')}</span>{backup.State === 'ready' ? <span className={`backup-verification${backup.Verified ? ' is-verified' : ''}`}>{backup.Verified && <CheckRounded aria-hidden="true" />}{t(backup.Verified ? 'Verified' : 'Pending verification')}</span> : <Stack spacing={0.75} sx={{ alignItems: 'flex-start' }}><StateChip state={backup.State} /><span className="backup-verification">{t(backup.Verified ? 'Verified' : 'Pending verification')}</span></Stack>}</TableCell>
+                  <TableCell className="backup-verification-cell"><span className="backup-mobile-label">{t('Verification')}</span>{backup.State === 'ready' ? <span className={`backup-verification${backup.Verified ? ' is-verified' : ''}`}>{backup.Verified && <CheckRounded aria-hidden="true" />}{t(backup.Verified ? 'Verified' : 'Pending verification')}</span> : <Stack spacing={0.75} style={{ alignItems: 'flex-start' }}><StateChip state={backup.State} /><span className="backup-verification">{t(backup.Verified ? 'Verified' : 'Pending verification')}</span></Stack>}</TableCell>
                 </TableRow>)}
               </TableBody>
             </Table>
           </TableContainer>}
-          <TablePagination component="div" count={snapshot.backups.TotalRecordCount} page={Math.floor(backupStart / pageSize)} rowsPerPage={pageSize} rowsPerPageOptions={[pageSize]} onPageChange={(_, page) => setBackupStart(page * pageSize)} labelRowsPerPage="Backups per page" sx={paginationStyles} />
-          <details className="backup-storage-details"><summary>{t('Backup storage usage')}</summary><Box component="dl" sx={{ display: 'flex', flexWrap: 'wrap', gap: '8px 24px', m: 0 }}>
+          <TablePagination component="div" count={snapshot.backups.TotalRecordCount} page={Math.floor(backupStart / pageSize)} rowsPerPage={pageSize} rowsPerPageOptions={[pageSize]} onPageChange={(_, page) => setBackupStart(page * pageSize)} labelRowsPerPage="Backups per page" style={paginationStyle} />
+          <details className="backup-storage-details"><summary>{t('Backup storage usage')}</summary><Box component="dl" style={{ display: 'flex', flexWrap: 'wrap', gap: '8px 24px', margin: 0 }}>
             {[
               ['Storage used', `${bytes(snapshot.status.Storage.Bytes)} of ${bytes(snapshot.status.Limits.MaxStoredBytes)}`],
               ['Stored backups', `${snapshot.status.Storage.Objects.toLocaleString(adminLocale())} of ${snapshot.status.Limits.MaxBackups.toLocaleString(adminLocale())}`],
               ['Maximum backup size', bytes(snapshot.status.Limits.MaxBackupBytes)],
-            ].map(([label, value]) => <Box key={label} sx={{ display: 'flex', flexWrap: 'wrap', gap: 0.5 }}><Typography component="dt" variant="caption" color="text.secondary">{label}:</Typography><Typography component="dd" variant="caption" sx={{ m: 0, fontVariantNumeric: 'tabular-nums' }}>{value}</Typography></Box>)}
+            ].map(([label, value]) => <Box key={label} style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}><Typography component="dt" variant="caption" color="text.secondary">{label}:</Typography><Typography component="dd" variant="caption" style={{ margin: 0, fontVariantNumeric: 'tabular-nums' }}>{value}</Typography></Box>)}
           </Box></details>
-          <Box className="backup-encryption-note"><ShieldOutlined sx={{ fontSize: 14, color: 'text.secondary' }} /><Typography variant="caption" color="text.secondary">Backups are encrypted. Restore requires the backup passphrase. Media files are not included.</Typography></Box>
+          <Box className="backup-encryption-note"><ShieldOutlined style={{ fontSize: 14, color: 'var(--ink2)' }} /><Typography variant="caption" color="text.secondary">Backups are encrypted. Restore requires the backup passphrase. Media files are not included.</Typography></Box>
         </Paper>
         <Paper component="section" className="backup-inspector" aria-labelledby="backup-inspector-heading" variant="outlined">
-          <Stack className="delivery-card-heading" direction="row" sx={{ alignItems: 'center', justifyContent: 'space-between', gap: 1 }}><Typography component="h2" id="backup-inspector-heading">Restore backup</Typography>{selectedBackup && <StateChip state={selectedBackup.State} />}</Stack>
+          <Stack className="delivery-card-heading" direction="row" style={{ alignItems: 'center', justifyContent: 'space-between', gap: 8 }}><Typography component="h2" id="backup-inspector-heading">Restore backup</Typography>{selectedBackup && <StateChip state={selectedBackup.State} />}</Stack>
           {selectedBackup ? <>
-            <Box className="backup-inspector-step"><span className="backup-step-number is-ready"><CheckRounded aria-hidden="true" /></span><Box><Typography sx={{ fontWeight: 600 }}>Select backup</Typography><Typography className="mono" variant="body2" sx={{ mt: 0.5 }}>{dateTime(selectedBackup.CreatedAt)}</Typography><Typography variant="caption" color="text.secondary" sx={{ overflowWrap: 'anywhere' }}>{selectedBackup.Verified && selectedBackup.Source ? selectedBackup.Source.ServerName || 'Unnamed server' : selectedBackup.Kind === 'generated' ? 'Created here' : 'Imported'} · {bytes(selectedBackup.SizeBytes)}</Typography></Box></Box>
-            <Box className="backup-inspector-step"><span className="backup-step-number">2</span><Box><Typography sx={{ fontWeight: 600 }}>Unlock and verify</Typography><Typography variant="body2" color="text.secondary" sx={{ mt: 0.5, fontSize: 12.5, lineHeight: 1.65 }}>{selectedBackup.Verified ? 'The archive is verified. Enter its passphrase in a new restore plan to check compatibility with this server.' : 'This backup is not verified. Planning a restore checks the uploaded archive.'}</Typography></Box></Box>
-            <Box className="backup-inspector-step backup-version-review" data-testid="backup-version-review"><span className={`backup-step-number${differentVersion ? ' is-warning' : ''}`}>3</span><Box><Typography sx={{ fontWeight: 600 }}>Check application version</Typography>
-              {!selectedVersion ? <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5, fontSize: 12.5, lineHeight: 1.65 }}>The application version is pending verification. Plan a restore to check this backup.</Typography>
-                : !serverVersion ? <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5, fontSize: 12.5, lineHeight: 1.65 }}>{t('Backup Goby version: {version}. The current server version is unavailable.', { version: selectedVersion })}</Typography>
+            <Box className="backup-inspector-step"><span className="backup-step-number is-ready"><CheckRounded aria-hidden="true" /></span><Box><Typography style={{ fontWeight: 600 }}>Select backup</Typography><Typography className="mono" variant="body2" style={{ marginTop: 4 }}>{dateTime(selectedBackup.CreatedAt)}</Typography><Typography variant="caption" color="text.secondary" style={{ overflowWrap: 'anywhere' }}>{selectedBackup.Verified && selectedBackup.Source ? selectedBackup.Source.ServerName || 'Unnamed server' : selectedBackup.Kind === 'generated' ? 'Created here' : 'Imported'} · {bytes(selectedBackup.SizeBytes)}</Typography></Box></Box>
+            <Box className="backup-inspector-step"><span className="backup-step-number">2</span><Box><Typography style={{ fontWeight: 600 }}>Unlock and verify</Typography><Typography variant="body2" color="text.secondary" style={{ marginTop: 4, fontSize: 12.5, lineHeight: 1.65 }}>{selectedBackup.Verified ? 'The archive is verified. Enter its passphrase in a new restore plan to check compatibility with this server.' : 'This backup is not verified. Planning a restore checks the uploaded archive.'}</Typography></Box></Box>
+            <Box className="backup-inspector-step backup-version-review" data-testid="backup-version-review"><span className={`backup-step-number${differentVersion ? ' is-warning' : ''}`}>3</span><Box><Typography style={{ fontWeight: 600 }}>Check application version</Typography>
+              {!selectedVersion ? <Typography variant="body2" color="text.secondary" style={{ marginTop: 4, fontSize: 12.5, lineHeight: 1.65 }}>The application version is pending verification. Plan a restore to check this backup.</Typography>
+                : !serverVersion ? <Typography variant="body2" color="text.secondary" style={{ marginTop: 4, fontSize: 12.5, lineHeight: 1.65 }}>{t('Backup Goby version: {version}. The current server version is unavailable.', { version: selectedVersion })}</Typography>
                   : differentVersion ? <Alert className="backup-version-warning" severity="warning">{t('This backup was created with Goby {backupVersion}; this server runs {serverVersion}. Cross-version restore is not guaranteed. Prefer a backup from the same version.', { backupVersion: selectedVersion, serverVersion })}</Alert>
-                    : <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5, fontSize: 12.5, lineHeight: 1.65 }}>{t('Backup and server both use Goby {version}. A restore plan must still pass the server compatibility checks.', { version: selectedVersion })}</Typography>}
+                    : <Typography variant="body2" color="text.secondary" style={{ marginTop: 4, fontSize: 12.5, lineHeight: 1.65 }}>{t('Backup and server both use Goby {version}. A restore plan must still pass the server compatibility checks.', { version: selectedVersion })}</Typography>}
             </Box></Box>
-            <Box className="backup-inspector-step"><span className="backup-step-number">4</span><Box><Typography sx={{ fontWeight: 600 }}>Preview restored data</Typography><Typography variant="body2" color="text.secondary" sx={{ mt: 0.5, fontSize: 12.5, lineHeight: 1.65 }}>Create a restore plan to review the checked source server, included records, and deployment defaults.</Typography></Box></Box>
-            <Box className="backup-inspector-step"><span className="backup-step-number">5</span><Box><Typography sx={{ fontWeight: 600 }}>Activate restore</Typography><Typography variant="body2" color="text.secondary" sx={{ mt: 0.5, fontSize: 12.5, lineHeight: 1.65 }}>Confirm the checked plan. Everyone must sign in again using their restored account passwords.</Typography></Box></Box>
+            <Box className="backup-inspector-step"><span className="backup-step-number">4</span><Box><Typography style={{ fontWeight: 600 }}>Preview restored data</Typography><Typography variant="body2" color="text.secondary" style={{ marginTop: 4, fontSize: 12.5, lineHeight: 1.65 }}>Create a restore plan to review the checked source server, included records, and deployment defaults.</Typography></Box></Box>
+            <Box className="backup-inspector-step"><span className="backup-step-number">5</span><Box><Typography style={{ fontWeight: 600 }}>Activate restore</Typography><Typography variant="body2" color="text.secondary" style={{ marginTop: 4, fontSize: 12.5, lineHeight: 1.65 }}>Confirm the checked plan. Everyone must sign in again using their restored account passwords.</Typography></Box></Box>
             <Box className="backup-inspector-tools"><Button size="small" startIcon={<DownloadRounded />} disabled={unavailable || selectedBackup.State !== 'ready'} onClick={() => void download(selectedBackup)}>Download</Button><Button size="small" color="error" startIcon={<DeleteOutlineRounded />} disabled={admissionBusy || ['writing', 'deleting'].includes(selectedBackup.State)} onClick={() => setDialog({ kind: 'delete', backup: selectedBackup })}>Delete backup</Button></Box>
             <Box className="backup-inspector-actions"><Typography variant="caption" color="text.secondary">Media files remain in their current directories.</Typography><Button variant="contained" startIcon={<RestoreRounded />} disabled={admissionBusy || !snapshot.status.RestoreAvailable || selectedBackup.State !== 'ready'} onClick={() => setDialog({ kind: 'plan', backup: selectedBackup, status: snapshot.status })}>Plan restore</Button></Box>
-          </> : <Box sx={{ p: 2, pt: 0 }}><Typography variant="body2" color="text.secondary">Select a backup to review the recovery steps. Create a backup or import one to get started.</Typography></Box>}
+          </> : <Box style={{ padding: 16, paddingTop: 0 }}><Typography variant="body2" color="text.secondary">Select a backup to review the recovery steps. Create a backup or import one to get started.</Typography></Box>}
         </Paper>
-        <Box className="backup-support" sx={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 380px), 1fr))', gap: 2, alignItems: 'start' }}>
-          <Paper component="section" aria-labelledby="backup-jobs-heading" variant="outlined" aria-busy={loading} sx={{ minWidth: 0, overflow: 'hidden' }}>
-            <Box sx={sectionSpacing}>
-              <Stack direction="row" sx={{ gap: 1, justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap' }}><Typography id="backup-jobs-heading" tabIndex={-1} variant="h3" component="h2">Backup jobs</Typography><Typography variant="caption" color="text.secondary" role="status">{polling ? 'Checking active jobs automatically' : 'Showing the last confirmed state'}</Typography></Stack>
-              <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>An accepted request starts a job. Review its state to confirm the outcome.</Typography>
+        <Box className="backup-support" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 380px), 1fr))', gap: 16, alignItems: 'start' }}>
+          <Paper component="section" aria-labelledby="backup-jobs-heading" variant="outlined" aria-busy={loading} style={{ minWidth: 0, overflow: 'hidden' }}>
+            <Box className="goby-pad-sm">
+              <Stack direction="row" style={{ gap: 8, justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap' }}><Typography id="backup-jobs-heading" tabIndex={-1} variant="h3" component="h2">Backup jobs</Typography><Typography variant="caption" color="text.secondary" role="status">{polling ? 'Checking active jobs automatically' : 'Showing the last confirmed state'}</Typography></Stack>
+              <Typography variant="body2" color="text.secondary" style={{ marginTop: 4 }}>An accepted request starts a job. Review its state to confirm the outcome.</Typography>
             </Box>
-            {operations.length === 0 ? <Box sx={{ ...sectionSpacing, pt: 0 }}><Typography variant="body2" color="text.secondary">No backup or recovery jobs have been recorded.</Typography></Box> : <Box component="ul" aria-label="Backup jobs" sx={{ listStyle: 'none', m: 0, p: 0 }}>
-              {operations.map((operation) => <Box component="li" key={operation.Id} data-testid={`operation-${operation.Id}`} sx={{ ...sectionSpacing, borderTop: 1, borderColor: 'divider' }}>
-                <Stack direction="row" sx={{ gap: 1, justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap' }}><Typography variant="h4" component="h3" sx={{ fontSize: 14 }}>{kindLabels[operation.Kind]}</Typography><StateChip state={operation.State} /></Stack>
-                <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>{phaseLabels[operation.Phase]}</Typography>
-                {activeOperation(operation) && <LinearProgress aria-label={`${kindLabels[operation.Kind]} in progress`} sx={{ mt: 1.25, mb: 1.5 }} />}
-                <Typography variant="caption" component="div" color="text.secondary" sx={{ mt: 0.5 }}>Updated {dateTime(operation.UpdatedAt)}</Typography>
-                <Typography variant="caption" component="div" className="mono" color="text.secondary" sx={{ mt: 0.5, overflowWrap: 'anywhere' }}>{operation.Id}</Typography>
-                {(operation.Kind === 'restore' || operation.CanCancel) && <Stack direction="row" sx={{ flexWrap: 'wrap', gap: 0.5, mt: 1, mx: -1.25 }}>
+            {operations.length === 0 ? <Box className="goby-pad-sm" style={{ paddingTop: 0 }}><Typography variant="body2" color="text.secondary">No backup or recovery jobs have been recorded.</Typography></Box> : <Box component="ul" aria-label="Backup jobs" style={{ listStyle: 'none', margin: 0, padding: 0 }}>
+              {operations.map((operation) => <Box component="li" key={operation.Id} data-testid={`operation-${operation.Id}`} className="goby-pad-sm" style={{ borderTop: '1px solid var(--line)' }}>
+                <Stack direction="row" style={{ gap: 8, justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap' }}><Typography variant="h4" component="h3" style={{ fontSize: 14 }}>{kindLabels[operation.Kind]}</Typography><StateChip state={operation.State} /></Stack>
+                <Typography variant="body2" color="text.secondary" style={{ marginTop: 8 }}>{phaseLabels[operation.Phase]}</Typography>
+                {activeOperation(operation) && <LinearProgress aria-label={`${kindLabels[operation.Kind]} in progress`} style={{ marginTop: 10, marginBottom: 12 }} />}
+                <Typography variant="caption" component="div" color="text.secondary" style={{ marginTop: 4 }}>Updated {dateTime(operation.UpdatedAt)}</Typography>
+                <Typography variant="caption" component="div" className="mono" color="text.secondary" style={{ marginTop: 4, overflowWrap: 'anywhere' }}>{operation.Id}</Typography>
+                {(operation.Kind === 'restore' || operation.CanCancel) && <Stack direction="row" style={{ flexWrap: 'wrap', gap: 4, marginTop: 8, marginLeft: -10, marginRight: -10 }}>
                   {operation.Kind === 'restore' && <Button size="small" disabled={Boolean(actionBusy)} onClick={() => setDialog({ kind: 'inspect', operationId: operation.Id })}>Inspect plan</Button>}
                   {operation.CanCancel && <Button size="small" color="error" disabled={Boolean(actionBusy) || Boolean(loadError) || loading} onClick={() => void cancel(operation)}>Cancel job</Button>}
                 </Stack>}
-                {operation.State === 'ready' && operation.CanApply && <Alert severity="info" sx={{ mt: 2 }}>The backup was checked and the restore plan is ready. Inspect its source and settings before applying it.</Alert>}
-                {operation.ErrorCode && <Alert severity={operation.State === 'cancelled' ? 'info' : 'error'} sx={{ mt: 2 }}>{recoveryMessages[operation.ErrorCode] || 'This job did not complete. Refresh its state and review the current server before trying again.'}</Alert>}
-                {operation.State === 'completed' && (operation.Kind === 'restore' || operation.Kind === 'rollback') && <Alert severity="success" sx={{ mt: 2 }}>The server records this recovery job as completed. Reconnect to confirm access and review your server data before resuming normal work.</Alert>}
+                {operation.State === 'ready' && operation.CanApply && <Alert severity="info" style={{ marginTop: 16 }}>The backup was checked and the restore plan is ready. Inspect its source and settings before applying it.</Alert>}
+                {operation.ErrorCode && <Alert severity={operation.State === 'cancelled' ? 'info' : 'error'} style={{ marginTop: 16 }}>{recoveryMessages[operation.ErrorCode] || 'This job did not complete. Refresh its state and review the current server before trying again.'}</Alert>}
+                {operation.State === 'completed' && (operation.Kind === 'restore' || operation.Kind === 'rollback') && <Alert severity="success" style={{ marginTop: 16 }}>The server records this recovery job as completed. Reconnect to confirm access and review your server data before resuming normal work.</Alert>}
               </Box>)}
             </Box>}
-            <TablePagination component="div" count={snapshot.operations.TotalRecordCount} page={Math.floor(operationStart / pageSize)} rowsPerPage={pageSize} rowsPerPageOptions={[pageSize]} onPageChange={(_, page) => setOperationStart(page * pageSize)} labelRowsPerPage="Jobs per page" sx={paginationStyles} />
+            <TablePagination component="div" count={snapshot.operations.TotalRecordCount} page={Math.floor(operationStart / pageSize)} rowsPerPage={pageSize} rowsPerPageOptions={[pageSize]} onPageChange={(_, page) => setOperationStart(page * pageSize)} labelRowsPerPage="Jobs per page" style={paginationStyle} />
           </Paper>
-          <Paper component="section" aria-labelledby="rollback-heading" variant="outlined" sx={{ ...sectionSpacing, minWidth: 0 }}>
-            <Stack direction="row" sx={{ gap: 1, alignItems: 'center' }}><ShieldOutlined color="primary" sx={{ fontSize: 20 }} /><Typography id="rollback-heading" variant="h3" component="h2">Retained rollback copy</Typography></Stack>
-            <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>{snapshot.status.Rollback.Available ? `A retained copy of ${snapshot.status.Rollback.ServerName || 'this server'}${snapshot.status.Rollback.CreatedAt ? ` from ${dateTime(snapshot.status.Rollback.CreatedAt)}` : ''} is available. Rolling back requires confirmation and signs everyone out.` : recoveryMessages[snapshot.status.Rollback.UnavailableReason] || 'No verified rollback copy is available. Applying a restore preserves the previously active server for recovery.'}</Typography>
-            {snapshot.status.Rollback.Available && <Box sx={{ p: 2, mt: 2, borderRadius: '12px', bgcolor: colors.surface }}>
-              <Stack direction="row" sx={{ gap: 1, justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap' }}><Typography variant="body2" sx={{ fontWeight: 600, overflowWrap: 'anywhere' }}>{snapshot.status.Rollback.ServerName || 'This server'}</Typography><Chip size="small" color="success" label="Available" /></Stack>
-              {snapshot.status.Rollback.CreatedAt && <Typography variant="caption" component="div" color="text.secondary" sx={{ mt: 0.75 }}>{dateTime(snapshot.status.Rollback.CreatedAt)}</Typography>}
-              <Typography variant="caption" component="div" className="mono" color="text.secondary" sx={{ mt: 0.75, overflowWrap: 'anywhere' }}>{snapshot.status.Rollback.Generation}</Typography>
+          <Paper component="section" aria-labelledby="rollback-heading" variant="outlined" className="goby-pad-sm" style={{ minWidth: 0 }}>
+            <Stack direction="row" style={{ gap: 8, alignItems: 'center' }}><ShieldOutlined color="primary" style={{ fontSize: 20 }} /><Typography id="rollback-heading" variant="h3" component="h2">Retained rollback copy</Typography></Stack>
+            <Typography variant="body2" color="text.secondary" style={{ marginTop: 8 }}>{snapshot.status.Rollback.Available ? `A retained copy of ${snapshot.status.Rollback.ServerName || 'this server'}${snapshot.status.Rollback.CreatedAt ? ` from ${dateTime(snapshot.status.Rollback.CreatedAt)}` : ''} is available. Rolling back requires confirmation and signs everyone out.` : recoveryMessages[snapshot.status.Rollback.UnavailableReason] || 'No verified rollback copy is available. Applying a restore preserves the previously active server for recovery.'}</Typography>
+            {snapshot.status.Rollback.Available && <Box style={{ padding: 16, marginTop: 16, borderRadius: '12px', backgroundColor: colors.surface }}>
+              <Stack direction="row" style={{ gap: 8, justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap' }}><Typography variant="body2" style={{ fontWeight: 600, overflowWrap: 'anywhere' }}>{snapshot.status.Rollback.ServerName || 'This server'}</Typography><Chip size="small" color="success" label="Available" /></Stack>
+              {snapshot.status.Rollback.CreatedAt && <Typography variant="caption" component="div" color="text.secondary" style={{ marginTop: 6 }}>{dateTime(snapshot.status.Rollback.CreatedAt)}</Typography>}
+              <Typography variant="caption" component="div" className="mono" color="text.secondary" style={{ marginTop: 6, overflowWrap: 'anywhere' }}>{snapshot.status.Rollback.Generation}</Typography>
             </Box>}
-            <Button variant="outlined" startIcon={<RestoreRounded />} disabled={admissionBusy || !snapshot.status.Rollback.Available || !recoverySwitchAvailable(snapshot.status)} onClick={() => setDialog({ kind: 'rollback', status: snapshot.status })} sx={{ mt: 2 }}>Roll back</Button>
+            <Button variant="outlined" startIcon={<RestoreRounded />} disabled={admissionBusy || !snapshot.status.Rollback.Available || !recoverySwitchAvailable(snapshot.status)} onClick={() => setDialog({ kind: 'rollback', status: snapshot.status })} style={{ marginTop: 16 }}>Roll back</Button>
           </Paper>
         </Box>
       </>}

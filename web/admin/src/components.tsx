@@ -26,12 +26,12 @@ export function ErrorNotice({ error, retry }: { error: unknown; retry?: () => vo
   return (
     <Alert
       severity="error"
-      sx={{ alignItems: 'flex-start' }}
+      style={{ alignItems: 'flex-start' }}
       action={retry ? <Button color="inherit" size="small" onClick={retry} startIcon={<RefreshRounded fontSize="small" />}>Retry</Button> : undefined}
     >
       {errorText(error)}
       {error instanceof ApiError && error.requestId && (
-        <Typography component="div" variant="caption" sx={{ mt: 0.5 }}>Request ID: <span className="mono">{error.requestId}</span></Typography>
+        <Typography component="div" variant="caption" style={{ marginTop: 4 }}>Request ID: <span className="mono">{error.requestId}</span></Typography>
       )}
     </Alert>
   );
@@ -39,7 +39,7 @@ export function ErrorNotice({ error, retry }: { error: unknown; retry?: () => vo
 
 export function LoadingView({ label = 'Connecting to your server' }: { label?: string }) {
   return (
-    <Stack role="status" aria-live="polite" spacing={3} sx={{ alignItems: 'center', justifyContent: 'center', minHeight: '100dvh', p: 3 }}>
+    <Stack role="status" aria-live="polite" spacing={3} style={{ alignItems: 'center', justifyContent: 'center', minHeight: '100dvh', padding: 24 }}>
       <Brand />
       <CircularProgress size={25} thickness={3} aria-label={label} />
       <Typography variant="body2" color="text.secondary">{label}</Typography>

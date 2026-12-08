@@ -75,7 +75,7 @@ export function HardwareCapabilitiesPanel({ savedSelectionKey, disabled = false 
     <div className="hardware-capabilities" aria-busy={snapshot.loading}>
       <div className="hardware-capabilities-toolbar">
         <p>{t('Read available codec interfaces without opening media or starting a GPU test.')}</p>
-        <button type="button" className="hardware-capabilities-refresh" disabled={disabled || snapshot.loading} onClick={() => void load(true)}><RefreshRounded aria-hidden="true" sx={{ fontSize: 15 }} /><span>{t(snapshot.loading ? 'Reading capabilities…' : 'Refresh codec interfaces')}</span></button>
+        <button type="button" className="hardware-capabilities-refresh" disabled={disabled || snapshot.loading} onClick={() => void load(true)}><RefreshRounded aria-hidden="true" style={{ fontSize: 15 }} /><span>{t(snapshot.loading ? 'Reading capabilities…' : 'Refresh codec interfaces')}</span></button>
       </div>
       {snapshot.error != null && <div className="hardware-capabilities-notice" role="alert"><span>{t(data ? 'Showing the last successful capability observation.' : 'Codec capability information is unavailable.')}</span><span>{t(errorText(snapshot.error))}</span><button type="button" disabled={snapshot.loading} onClick={() => void load()}>{t('Read latest observation')}</button></div>}
       {snapshot.loading && !data && <div className="hardware-capabilities-loading" role="status">{t('Loading codec capabilities…')}</div>}

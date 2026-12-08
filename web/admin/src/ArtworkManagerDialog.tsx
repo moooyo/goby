@@ -263,7 +263,7 @@ export function ArtworkManagerDialog({ target, onClose, onNavigationGuardChange,
       </li>)}
     </ul>}
     {target.kind === 'items' && <OnlineImageCandidates itemId={target.id} imageType={type} disabled={disabled} busyCandidate={busy?.candidate} currentCandidate={currentCandidates[type + ':' + index]?.key} failures={failures} reloadKey={reloadRevision} sourceRevision={sourceRevision} initialSelection={initialSource} onChoose={(candidate) => void perform({ kind: 'candidate', type, index, candidate })} />}
-    {target.kind !== 'users' && collection && <Button type="button" color="secondary" sx={{ alignSelf: 'flex-start' }} disabled={disabled} onClick={() => setResetting(true)}>Restore automatic images</Button>}
+    {target.kind !== 'users' && collection && <Button type="button" color="secondary" style={{ alignSelf: 'flex-start' }} disabled={disabled} onClick={() => setResetting(true)}>Restore automatic images</Button>}
     {result?.error != null && <ErrorNotice error={result.error} />}
   </div>;
 
@@ -277,7 +277,7 @@ export function ArtworkManagerDialog({ target, onClose, onNavigationGuardChange,
 
   return <>
     {embedded ? <section className="artwork-embedded" onKeyDown={(event) => { if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') { event.preventDefault(); event.stopPropagation(); } }}>{body}{footer}</section>
-      : <Dialog open fullWidth maxWidth="md" className="media-editor-sheet artwork-editor-sheet" slotProps={{ paper: { sx: { width: '100%', maxWidth: 540 } } }} onClose={close} aria-labelledby="artwork-title">
+      : <Dialog open fullWidth maxWidth="md" className="media-editor-sheet artwork-editor-sheet" slotProps={{ paper: { style: { width: '100%', maxWidth: 540 } } }} onClose={close} aria-labelledby="artwork-title">
         <DialogTitle id="artwork-dialog-heading"><span id="artwork-title">{t(target.kind === 'users' ? 'Manage avatar' : 'Manage artwork')}</span><span className="editor-heading-subtitle" translate="no">{target.name}</span></DialogTitle>
         <DialogContent>{body}</DialogContent><DialogActions>{footer}</DialogActions>
       </Dialog>}

@@ -17,7 +17,7 @@ import { ErrorNotice, PageHeading } from './components';
 import { fieldError } from './formFields';
 import { useUserDraftNavigation } from './userDraftNavigation';
 import type { UserNavigationGuardChange } from './userDraftNavigation';
-import { AccessBadge, AccessDetails, AccessIconTile, AccessTableHeader, accessSearchSx } from './accessVisuals';
+import { AccessBadge, AccessDetails, AccessIconTile, AccessTableHeader } from './accessVisuals';
 import { useTranslation } from './i18n';
 
 function dateTime(value: string, locale: string): string {
@@ -49,11 +49,11 @@ function KeyStatus({ apiKey }: { apiKey: ApplicationKey }) {
 
 function KeyIdentity({ apiKey }: { apiKey: ApplicationKey }) {
   return (
-    <Stack direction="row" sx={{ alignItems: 'center', gap: 1.5, minWidth: 0 }}>
+    <Stack direction="row" style={{ alignItems: 'center', gap: 12, minWidth: 0 }}>
       <AccessIconTile><KeyRounded /></AccessIconTile>
-      <Box sx={{ minWidth: 0, overflowWrap: 'anywhere' }}>
-        <Typography variant="body2" sx={{ fontWeight: 600 }}><RawValue value={apiKey.AppName} /></Typography>
-        {apiKey.Status === 'revoked' && <Box sx={{ mt: 0.25 }}><KeyStatus apiKey={apiKey} /></Box>}
+      <Box style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+        <Typography variant="body2" style={{ fontWeight: 600 }}><RawValue value={apiKey.AppName} /></Typography>
+        {apiKey.Status === 'revoked' && <Box style={{ marginTop: 2 }}><KeyStatus apiKey={apiKey} /></Box>}
       </Box>
     </Stack>
   );
@@ -62,14 +62,14 @@ function KeyIdentity({ apiKey }: { apiKey: ApplicationKey }) {
 function KeyHistory({ apiKey }: { apiKey: ApplicationKey }) {
   const { locale } = useTranslation();
   return (
-    <Box sx={{ minWidth: 0 }}>
-      <Typography variant="body2" sx={{ fontSize: 12.5 }}>Created <Box component="time" dateTime={apiKey.CreatedAt} title={apiKey.CreatedAt} sx={{ whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>{dateTime(apiKey.CreatedAt, locale)}</Box></Typography>
-      <Typography variant="caption" component="div" color="text.secondary">Last used {apiKey.LastUsedAt ? <Box component="time" dateTime={apiKey.LastUsedAt} title={apiKey.LastUsedAt} sx={{ whiteSpace: 'nowrap' }}>{dateTime(apiKey.LastUsedAt, locale)}</Box> : 'Never'}</Typography>
+    <Box style={{ minWidth: 0 }}>
+      <Typography variant="body2" style={{ fontSize: 12.5 }}>Created <Box component="time" dateTime={apiKey.CreatedAt} title={apiKey.CreatedAt} style={{ whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>{dateTime(apiKey.CreatedAt, locale)}</Box></Typography>
+      <Typography variant="caption" component="div" color="text.secondary">Last used {apiKey.LastUsedAt ? <Box component="time" dateTime={apiKey.LastUsedAt} title={apiKey.LastUsedAt} style={{ whiteSpace: 'nowrap' }}>{dateTime(apiKey.LastUsedAt, locale)}</Box> : 'Never'}</Typography>
       <AccessDetails label="Key details">
-        <Typography variant="caption" component="div" sx={{ overflowWrap: 'anywhere' }}>Key ID: <span className="mono"><RawValue value={apiKey.Id} /></span></Typography>
-        <Typography variant="caption" component="div" sx={{ overflowWrap: 'anywhere' }}>IP address: <span className="mono"><RawValue value={apiKey.IPAddress} /></span></Typography>
-        <Typography variant="caption" component="div" sx={{ overflowWrap: 'anywhere' }}>Created by: <span className="mono"><RawValue value={apiKey.CreatedBy} /></span></Typography>
-        {apiKey.RevokedAt && <Typography variant="caption" component="div">Revoked <Box component="time" dateTime={apiKey.RevokedAt} title={apiKey.RevokedAt} sx={{ whiteSpace: 'nowrap' }}>{dateTime(apiKey.RevokedAt, locale)}</Box></Typography>}
+        <Typography variant="caption" component="div" style={{ overflowWrap: 'anywhere' }}>Key ID: <span className="mono"><RawValue value={apiKey.Id} /></span></Typography>
+        <Typography variant="caption" component="div" style={{ overflowWrap: 'anywhere' }}>IP address: <span className="mono"><RawValue value={apiKey.IPAddress} /></span></Typography>
+        <Typography variant="caption" component="div" style={{ overflowWrap: 'anywhere' }}>Created by: <span className="mono"><RawValue value={apiKey.CreatedBy} /></span></Typography>
+        {apiKey.RevokedAt && <Typography variant="caption" component="div">Revoked <Box component="time" dateTime={apiKey.RevokedAt} title={apiKey.RevokedAt} style={{ whiteSpace: 'nowrap' }}>{dateTime(apiKey.RevokedAt, locale)}</Box></Typography>}
         <Typography variant="caption" component="div">Server-wide access</Typography>
       </AccessDetails>
     </Box>
@@ -80,8 +80,8 @@ function KeyActions({ apiKey, onRevoke }: { apiKey: ApplicationKey; onRevoke: (a
   const { t } = useTranslation();
   if (apiKey.Status === 'revoked') return null;
   return (
-    <Stack direction="row" sx={{ justifyContent: 'flex-end', gap: 0.5 }}>
-      <Button size="small" color="error" onClick={() => onRevoke(apiKey)} aria-label={`${t('Revoke key')} ${apiKey.AppName}`} sx={{ px: 1.75, minHeight: 28, height: 28 }}>Revoke</Button>
+    <Stack direction="row" style={{ justifyContent: 'flex-end', gap: 4 }}>
+      <Button size="small" color="error" onClick={() => onRevoke(apiKey)} aria-label={`${t('Revoke key')} ${apiKey.AppName}`} style={{ paddingLeft: 14, paddingRight: 14, minHeight: 28, height: 28 }}>Revoke</Button>
     </Stack>
   );
 }
@@ -90,28 +90,28 @@ function KeysList({ items, onRevoke }: { items: ApplicationKey[]; onRevoke: (api
   const { locale, t } = useTranslation();
   return (
     <>
-      <Box component="ul" className="access-record-cards" aria-label="Application API keys" sx={{ display: { xs: 'block', lg: 'none' }, listStyle: 'none', p: 0, m: 0 }}>
+      <Box component="ul" className="access-record-cards goby-hide-lg" aria-label="Application API keys" style={{ listStyle: 'none', padding: 0, margin: 0 }}>
         {items.map((apiKey) => (
-          <Box component="li" className="access-compact-record" key={apiKey.Id} sx={{ px: 2, py: 1.5, borderTop: 1, borderColor: 'var(--line)' }}>
-            <Stack direction="row" sx={{ justifyContent: 'space-between', alignItems: 'flex-start', gap: 1.5 }}>
+          <Box component="li" className="access-compact-record" key={apiKey.Id} style={{ paddingLeft: 16, paddingRight: 16, paddingTop: 12, paddingBottom: 12, borderTop: '1px solid var(--line)', borderColor: 'var(--line)' }}>
+            <Stack direction="row" style={{ justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }}>
               <KeyIdentity apiKey={apiKey} />
               <KeyActions apiKey={apiKey} onRevoke={onRevoke} />
             </Stack>
-            <Box sx={{ mt: 1, pl: '48px' }}><KeyHistory apiKey={apiKey} /></Box>
+            <Box style={{ marginTop: 8, paddingLeft: '48px' }}><KeyHistory apiKey={apiKey} /></Box>
           </Box>
         ))}
       </Box>
-      <TableContainer className="access-record-table" sx={{ display: { xs: 'none', lg: 'block' } }}>
-        <Table className="access-data-table" aria-label="Application API keys" sx={{ minWidth: 900, tableLayout: 'fixed' }}>
-          <TableHead><TableRow><TableCell sx={{ width: '25%' }}>Name</TableCell><TableCell sx={{ width: '13%' }}>Key</TableCell><TableCell sx={{ width: '18%' }}>Created</TableCell><TableCell sx={{ width: '20%' }}>Last used</TableCell><TableCell sx={{ width: '14%' }}>Source</TableCell><TableCell align="right" sx={{ width: '10%' }}><span className="visually-hidden">Actions</span></TableCell></TableRow></TableHead>
+      <TableContainer className="access-record-table goby-show-lg">
+        <Table className="access-data-table" aria-label="Application API keys" style={{ minWidth: 900, tableLayout: 'fixed' }}>
+          <TableHead><TableRow><TableCell style={{ width: '25%' }}>Name</TableCell><TableCell style={{ width: '13%' }}>Key</TableCell><TableCell style={{ width: '18%' }}>Created</TableCell><TableCell style={{ width: '20%' }}>Last used</TableCell><TableCell style={{ width: '14%' }}>Source</TableCell><TableCell align="right" style={{ width: '10%' }}><span className="visually-hidden">Actions</span></TableCell></TableRow></TableHead>
           <TableBody>
             {items.map((apiKey) => (
               <TableRow key={apiKey.Id}>
                 <TableCell component="th" scope="row"><KeyIdentity apiKey={apiKey} /></TableCell>
-                <TableCell><Typography component="span" className="mono" color="text.secondary" aria-label={t('Key hidden')} sx={{ fontSize: 12 }}>••••••••</Typography></TableCell>
-                <TableCell><Typography component="time" dateTime={apiKey.CreatedAt} title={apiKey.CreatedAt} sx={{ color: 'var(--ink2)', fontSize: 12.5 }}>{dateTime(apiKey.CreatedAt, locale)}</Typography></TableCell>
-                <TableCell>{apiKey.LastUsedAt ? <Typography component="time" dateTime={apiKey.LastUsedAt} title={apiKey.LastUsedAt} sx={{ color: 'var(--ink2)', fontSize: 12.5 }}>{dateTime(apiKey.LastUsedAt, locale)}</Typography> : <Typography variant="body2" color="text.secondary">Never</Typography>}</TableCell>
-                <TableCell><Typography className="mono" color="text.secondary" sx={{ fontSize: 11.5, overflowWrap: 'anywhere' }}><RawValue value={apiKey.IPAddress} /></Typography></TableCell>
+                <TableCell><Typography component="span" className="mono" color="text.secondary" aria-label={t('Key hidden')} style={{ fontSize: 12 }}>••••••••</Typography></TableCell>
+                <TableCell><Typography component="time" dateTime={apiKey.CreatedAt} title={apiKey.CreatedAt} style={{ color: 'var(--ink2)', fontSize: 12.5 }}>{dateTime(apiKey.CreatedAt, locale)}</Typography></TableCell>
+                <TableCell>{apiKey.LastUsedAt ? <Typography component="time" dateTime={apiKey.LastUsedAt} title={apiKey.LastUsedAt} style={{ color: 'var(--ink2)', fontSize: 12.5 }}>{dateTime(apiKey.LastUsedAt, locale)}</Typography> : <Typography variant="body2" color="text.secondary">Never</Typography>}</TableCell>
+                <TableCell><Typography className="mono" color="text.secondary" style={{ fontSize: 11.5, overflowWrap: 'anywhere' }}><RawValue value={apiKey.IPAddress} /></Typography></TableCell>
                 <TableCell align="right"><KeyActions apiKey={apiKey} onRevoke={onRevoke} /></TableCell>
               </TableRow>
             ))}
@@ -170,7 +170,7 @@ function SecretValue({ accessToken }: { accessToken: string }) {
         onFocus={(event) => event.target.select()}
         slotProps={{ input: { readOnly: true }, htmlInput: { autoComplete: 'off', spellCheck: false, autoCapitalize: 'none' } }}
       />
-      <Stack direction="row" sx={{ flexWrap: 'wrap', gap: 1 }}>
+      <Stack direction="row" style={{ flexWrap: 'wrap', gap: 8 }}>
         <Button variant="outlined" startIcon={<ContentCopyRounded />} onClick={() => void copyKey()} disabled={copying}>Copy key</Button>
         <Button color="secondary" startIcon={<SelectAllRounded />} onClick={selectKey}>Select key</Button>
       </Stack>
@@ -224,17 +224,17 @@ function CreateApiKeyDialog({ onClose, onCreated, onCheckKeys, onNavigationGuard
   return (
     <Dialog open onClose={close} fullWidth maxWidth="sm" data-layout="modal" aria-labelledby="create-api-key-title" aria-describedby="create-api-key-description">
       <Box component="form" onSubmit={create} aria-busy={busy}>
-        <DialogTitle id="create-api-key-title" sx={{ pt: 3 }}>{createdKey ? 'API key created' : 'Create API key'}</DialogTitle>
+        <DialogTitle id="create-api-key-title" style={{ paddingTop: 24 }}>{createdKey ? 'API key created' : 'Create API key'}</DialogTitle>
         <DialogContent>
-          <Stack spacing={2.5} sx={{ pt: 0.5 }}>
-            <Typography id="create-api-key-description" variant="body2" color="text.secondary" sx={{ overflowWrap: 'anywhere' }}>{createdKey ? <>Use this key to connect <RawValue value={createdKey.AppName} /> to your server.</> : 'Give this key a name that identifies the application using it.'}</Typography>
+          <Stack spacing={2.5} style={{ paddingTop: 4 }}>
+            <Typography id="create-api-key-description" variant="body2" color="text.secondary" style={{ overflowWrap: 'anywhere' }}>{createdKey ? <>Use this key to connect <RawValue value={createdKey.AppName} /> to your server.</> : 'Give this key a name that identifies the application using it.'}</Typography>
             <Alert severity="info">API keys grant server-wide access independently of user accounts. Anyone with this key can access the server through compatible clients.</Alert>
             {createdKey ? <SecretValue accessToken={accessToken} /> : <TextField autoFocus fullWidth required id="api-key-app-name" name="AppName" label="Application name" value={appName} disabled={busy || outcomeUnknown} onChange={(event) => { setAppName(event.target.value); setError(null); }} error={Boolean(nameIssue || fieldError(error, 'AppName'))} helperText={nameIssue ?? fieldError(error, 'AppName') ?? 'For example, Living room media app.'} slotProps={{ htmlInput: { autoComplete: 'off' } }} />}
             {error != null && <ErrorNotice error={error} />}
             {outcomeUnknown && <Alert severity="warning">The response could not be confirmed. This API key may already have been created. Check the key list for this application before creating another key.</Alert>}
           </Stack>
         </DialogContent>
-        <DialogActions sx={{ px: 3, pb: 3, flexWrap: 'wrap', gap: 1 }}>
+        <DialogActions style={{ paddingLeft: 24, paddingRight: 24, paddingBottom: 24, flexWrap: 'wrap', gap: 8 }}>
           <Button onClick={close} color="secondary" disabled={busy}>{createdKey || outcomeUnknown ? 'Close' : 'Cancel'}</Button>
           {!createdKey && (outcomeUnknown
             ? <Button variant="contained" startIcon={<RefreshRounded />} onClick={close}>Check API keys</Button>
@@ -279,17 +279,17 @@ function RevokeApiKeyDialog({ apiKey, onClose, onRevoked, onRefresh, onNavigatio
   return (
     <Dialog open onClose={close} fullWidth maxWidth="sm" data-layout="modal" aria-labelledby="revoke-api-key-title" aria-describedby="revoke-api-key-description">
       <Box aria-busy={busy}>
-        <DialogTitle id="revoke-api-key-title" sx={{ pt: 3 }}>Revoke API key?</DialogTitle>
+        <DialogTitle id="revoke-api-key-title" style={{ paddingTop: 24 }}>Revoke API key?</DialogTitle>
         <DialogContent>
           <Stack spacing={2.5}>
-            <Typography id="revoke-api-key-description" variant="body2" color="text.secondary" sx={{ overflowWrap: 'anywhere' }}>Revoke the API key for <RawValue value={apiKey.AppName} />?</Typography>
-            <Paper variant="outlined" sx={{ p: 2.5, bgcolor: 'background.default' }}><Stack spacing={2}><Box><KeyStatus apiKey={apiKey} /></Box><KeyIdentity apiKey={apiKey} /><KeyHistory apiKey={apiKey} /></Stack></Paper>
+            <Typography id="revoke-api-key-description" variant="body2" color="text.secondary" style={{ overflowWrap: 'anywhere' }}>Revoke the API key for <RawValue value={apiKey.AppName} />?</Typography>
+            <Paper variant="outlined" style={{ padding: 20, backgroundColor: 'var(--bg)' }}><Stack spacing={2}><Box><KeyStatus apiKey={apiKey} /></Box><KeyIdentity apiKey={apiKey} /><KeyHistory apiKey={apiKey} /></Stack></Paper>
             <Alert severity="warning">This permanently removes access for every client using this key, including playback requests. All copies of the key stop working. Create a new key to restore access.</Alert>
             {error != null && <ErrorNotice error={error} />}
             {refreshRequired && <Alert severity="warning">The current key status could not be confirmed. It may already be revoked. Refresh the key list before trying again.</Alert>}
           </Stack>
         </DialogContent>
-        <DialogActions sx={{ px: 3, pb: 3, flexWrap: 'wrap', gap: 1 }}>
+        <DialogActions style={{ paddingLeft: 24, paddingRight: 24, paddingBottom: 24, flexWrap: 'wrap', gap: 8 }}>
           <Button onClick={close} color="secondary" disabled={busy} autoFocus>Cancel</Button>
           {refreshRequired
             ? <Button variant="contained" startIcon={<RefreshRounded />} onClick={onRefresh}>Refresh API keys</Button>
@@ -367,34 +367,34 @@ export function ApiKeysPage({ onNavigationGuardChange }: { onNavigationGuardChan
   return (
     <Box aria-busy={loading}>
       <PageHeading title="API keys" description="Create a separate key for each application. Clients send it in the X-Emby-Token request header." action={<Button variant="contained" startIcon={<AddRounded />} onClick={() => setCreating(true)}>Create API key</Button>} />
-      {failed && <Box sx={{ mb: 3 }}><ErrorNotice error={queryError} retry={refresh} /></Box>}
-      <Paper variant="outlined" sx={{ overflow: 'hidden', borderRadius: '14px', bgcolor: 'var(--s2)', borderColor: 'var(--line)' }}>
+      {failed && <Box style={{ marginBottom: 24 }}><ErrorNotice error={queryError} retry={refresh} /></Box>}
+      <Paper variant="outlined" style={{ overflow: 'hidden', borderRadius: '14px', backgroundColor: 'var(--s2)', borderColor: 'var(--line)' }}>
         <AccessTableHeader title="Application keys" count={data?.TotalRecordCount}>
-          <Stack direction="row" sx={{ alignItems: 'flex-start', gap: 0.75 }}>
-            <Box component="form" onSubmit={applySearch} sx={{ flex: 1, minWidth: 0 }}>
-              <TextField id="api-keys-search" name="SearchTerm" placeholder="Search by application name" value={searchTerm} onChange={(event) => setSearchTerm(event.target.value)} error={Boolean(searchIssue || fieldError(queryError, 'SearchTerm'))} helperText={searchIssue ?? fieldError(queryError, 'SearchTerm')} sx={accessSearchSx} slotProps={{ htmlInput: { 'aria-label': 'Search API keys', autoComplete: 'off', spellCheck: false }, input: { startAdornment: <InputAdornment position="start"><SearchRounded sx={{ fontSize: 18 }} /></InputAdornment>, endAdornment: searchTerm ? <InputAdornment position="end"><IconButton size="small" aria-label="Clear key search" onClick={() => { setSearchTerm(''); setQuery((current) => ({ ...current, searchTerm: '', page: 0 })); }} edge="end"><CloseRounded sx={{ fontSize: 16 }} /></IconButton></InputAdornment> : undefined } }} />
+          <Stack direction="row" style={{ alignItems: 'flex-start', gap: 6 }}>
+            <Box component="form" onSubmit={applySearch} style={{ flex: 1, minWidth: 0 }}>
+              <TextField id="api-keys-search" name="SearchTerm" placeholder="Search by application name" value={searchTerm} onChange={(event) => setSearchTerm(event.target.value)} error={Boolean(searchIssue || fieldError(queryError, 'SearchTerm'))} helperText={searchIssue ?? fieldError(queryError, 'SearchTerm')} className="goby-w-full-sm-320" style={{ maxWidth: '100%', minWidth: 0 }} slotProps={{ htmlInput: { 'aria-label': 'Search API keys', autoComplete: 'off', spellCheck: false }, input: { startAdornment: <InputAdornment position="start"><SearchRounded style={{ fontSize: 18 }} /></InputAdornment>, endAdornment: searchTerm ? <InputAdornment position="end"><IconButton size="small" aria-label="Clear key search" onClick={() => { setSearchTerm(''); setQuery((current) => ({ ...current, searchTerm: '', page: 0 })); }} edge="end"><CloseRounded style={{ fontSize: 16 }} /></IconButton></InputAdornment> : undefined } }} />
             </Box>
-            <Tooltip title="More filters"><IconButton aria-label="More filters" aria-expanded={filtersExpanded} aria-controls="api-key-filters" onClick={() => setFiltersExpanded((value) => !value)} color={filtersExpanded || !query.includeRevoked ? 'primary' : 'default'}><TuneRounded sx={{ fontSize: 20 }} /></IconButton></Tooltip>
-            <Tooltip title="Refresh API keys"><span><IconButton onClick={refresh} disabled={loading} aria-label="Refresh API keys"><RefreshRounded sx={{ fontSize: 19 }} /></IconButton></span></Tooltip>
+            <Tooltip title="More filters"><IconButton aria-label="More filters" aria-expanded={filtersExpanded} aria-controls="api-key-filters" onClick={() => setFiltersExpanded((value) => !value)} color={filtersExpanded || !query.includeRevoked ? 'primary' : 'default'}><TuneRounded style={{ fontSize: 20 }} /></IconButton></Tooltip>
+            <Tooltip title="Refresh API keys"><span><IconButton onClick={refresh} disabled={loading} aria-label="Refresh API keys"><RefreshRounded style={{ fontSize: 19 }} /></IconButton></span></Tooltip>
           </Stack>
         </AccessTableHeader>
         <Collapse in={filtersExpanded}>
-          <Stack id="api-key-filters" direction="row" sx={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 1, px: { xs: 2, sm: 3 }, pb: 2 }}>
+          <Stack id="api-key-filters" direction="row" className="goby-px-sm" style={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, paddingBottom: 16 }}>
             <FormControlLabel control={<Switch checked={query.includeRevoked} onChange={(event) => setQuery((current) => ({ ...current, includeRevoked: event.target.checked, page: 0 }))} />} label="Include revoked" />
             <Button color="secondary" startIcon={<FilterAltOffOutlined />} onClick={clearFilters} disabled={!canClear}>Clear filters</Button>
           </Stack>
         </Collapse>
-        {loading && <Stack spacing={1} sx={{ p: 3, borderTop: 1, borderColor: 'divider' }} role="status" aria-live="polite" aria-label="Loading API keys"><Skeleton height={52} /><Skeleton height={52} /><Skeleton height={52} /></Stack>}
+        {loading && <Stack spacing={1} style={{ padding: 24, borderTop: '1px solid var(--line)' }} role="status" aria-live="polite" aria-label="Loading API keys"><Skeleton height={52} /><Skeleton height={52} /><Skeleton height={52} /></Stack>}
         {data && data.Items.length === 0 && (
-          <Stack spacing={1.5} sx={{ alignItems: 'center', p: { xs: 3, sm: 5 }, borderTop: 1, borderColor: 'divider', textAlign: 'center' }}>
-            <KeyRounded sx={{ fontSize: 40, color: 'primary.main' }} />
+          <Stack spacing={1.5} className="goby-pad-empty" style={{ alignItems: 'center', borderTop: '1px solid var(--line)', textAlign: 'center' }}>
+            <KeyRounded style={{ fontSize: 40, color: 'var(--acc-ink)' }} />
             <Typography variant="h3" component="h3">{query.searchTerm ? 'No matching API keys' : query.includeRevoked ? 'No API keys' : 'No active API keys'}</Typography>
-            <Typography color="text.secondary" sx={{ maxWidth: 440 }}>{query.searchTerm ? 'Try another application name or clear the filters.' : 'Create an API key to connect an application to this server.'}</Typography>
+            <Typography color="text.secondary" style={{ maxWidth: 440 }}>{query.searchTerm ? 'Try another application name or clear the filters.' : 'Create an API key to connect an application to this server.'}</Typography>
             {query.searchTerm ? <Button startIcon={<FilterAltOffOutlined />} onClick={clearFilters}>Clear filters</Button> : <Button startIcon={<AddRounded />} onClick={() => setCreating(true)}>Create API key</Button>}
           </Stack>
         )}
         {data && data.Items.length > 0 && <KeysList items={data.Items} onRevoke={setRevoking} />}
-        {failed && <Typography variant="body2" color="text.secondary" sx={{ px: { xs: 2.5, sm: 3 }, py: 3 }}>The API key list could not be loaded. Retry the request to see current application access.</Typography>}
+        {failed && <Typography variant="body2" color="text.secondary" className="goby-px-md" style={{ paddingTop: 24, paddingBottom: 24 }}>The API key list could not be loaded. Retry the request to see current application access.</Typography>}
         {data && <TablePagination
           component="div"
           count={data.TotalRecordCount}
@@ -407,10 +407,10 @@ export function ApiKeysPage({ onNavigationGuardChange }: { onNavigationGuardChan
             const pageSize = Number(event.target.value);
             if ([25, 50, 100, 200].includes(pageSize)) setQuery((current) => ({ ...current, pageSize, page: 0 }));
           }}
-          sx={{ borderTop: 1, borderColor: 'divider' }}
+          style={{ borderTop: '1px solid var(--line)' }}
         />}
       </Paper>
-      <Box sx={{ mt: 2 }}><AccessDetails label="About application access"><Typography variant="caption">API keys grant server-wide access independently of user accounts. The complete key appears only after creation. Last used records activity, not a live connection.</Typography></AccessDetails></Box>
+      <Box style={{ marginTop: 16 }}><AccessDetails label="About application access"><Typography variant="caption">API keys grant server-wide access independently of user accounts. The complete key appears only after creation. Last used records activity, not a live connection.</Typography></AccessDetails></Box>
       {creating && <CreateApiKeyDialog
         onClose={() => setCreating(false)}
         onCreated={(apiKey) => { setNotice(<>API key created for <RawValue value={apiKey.AppName} />.</>); refresh(); }}
@@ -418,7 +418,7 @@ export function ApiKeysPage({ onNavigationGuardChange }: { onNavigationGuardChan
         onNavigationGuardChange={onNavigationGuardChange}
       />}
       {revoking && <RevokeApiKeyDialog key={revoking.Id} apiKey={revoking} onClose={() => setRevoking(undefined)} onRevoked={() => { setNotice(<>API key revoked for <RawValue value={revoking.AppName} />.</>); setRevoking(undefined); refresh(); }} onRefresh={() => { setRevoking(undefined); refresh(); }} onNavigationGuardChange={onNavigationGuardChange} />}
-      <Snackbar open={Boolean(notice) && !creating && !revoking} autoHideDuration={6000} onClose={() => setNotice('')} anchorOrigin={{ vertical: 'bottom', horizontal: 'center' }}><Alert severity="success" variant="filled" onClose={() => setNotice('')} sx={{ width: '100%', overflowWrap: 'anywhere' }}>{notice}</Alert></Snackbar>
+      <Snackbar open={Boolean(notice) && !creating && !revoking} autoHideDuration={6000} onClose={() => setNotice('')} anchorOrigin={{ vertical: 'bottom', horizontal: 'center' }}><Alert severity="success" variant="filled" onClose={() => setNotice('')} style={{ width: '100%', overflowWrap: 'anywhere' }}>{notice}</Alert></Snackbar>
     </Box>
   );
 }

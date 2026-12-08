@@ -22,7 +22,7 @@ function CueImage({ operationId, cue }: { operationId: string; cue: MediaOperati
   const [failed, setFailed] = useState(false);
   if (!cue.ImageSHA256) return <Typography variant="body2" color="text.secondary">No source image was retained for this cue.</Typography>;
   if (failed) return <Alert severity="warning">The original cue image could not be loaded. Reload the review to try again.</Alert>;
-  return <Box component="img" loading="lazy" alt={`Original bitmap subtitle for cue ${cue.Ordinal + 1}`} src={mediaCueImageUrl(operationId, cue.Ordinal)} referrerPolicy="same-origin" onError={() => setFailed(true)} sx={{ display: 'block', maxWidth: '100%', maxHeight: 240, width: 'auto', objectFit: 'contain', bgcolor: 'grey.900', borderRadius: 1 }} />;
+  return <Box component="img" loading="lazy" alt={`Original bitmap subtitle for cue ${cue.Ordinal + 1}`} src={mediaCueImageUrl(operationId, cue.Ordinal)} referrerPolicy="same-origin" onError={() => setFailed(true)} style={{ display: 'block', maxWidth: '100%', maxHeight: 240, width: 'auto', objectFit: 'contain', backgroundColor: 'var(--ink)', borderRadius: 4 }} />;
 }
 
 export function MediaOperationReview({ operation, reloadKey, onOperation, onChanged, onStateChange }: {
@@ -89,7 +89,7 @@ export function MediaOperationReview({ operation, reloadKey, onOperation, onChan
     } finally { inFlight.current = false; if (mounted.current) setBusy(false); }
   }
   return <Stack component="section" aria-label="OCR cue review" spacing={2}>
-    <Stack direction={{ xs: 'column', sm: 'row' }} sx={{ justifyContent: 'space-between', gap: 1 }}><Box><Typography component="h3" variant="h4">OCR cue review</Typography><Typography variant="body2" color="text.secondary">Compare the bitmap and original recognition with the text to publish. Save each edited page before changing pages.</Typography></Box><Button onClick={reload} disabled={loading || busy}>Reload review</Button></Stack>
+    <Stack direction={{ xs: 'column', sm: 'row' }} style={{ justifyContent: 'space-between', gap: 8 }}><Box><Typography component="h3" variant="h4">OCR cue review</Typography><Typography variant="body2" color="text.secondary">Compare the bitmap and original recognition with the text to publish. Save each edited page before changing pages.</Typography></Box><Button onClick={reload} disabled={loading || busy}>Reload review</Button></Stack>
     {error != null && <ErrorNotice error={error} />}
     {review && <Alert severity="warning">The review changed or its save could not be confirmed. Your draft is kept. Reload the review and check the saved cues before editing or applying again.</Alert>}
     {stale && !review && <Alert severity="warning">This operation changed after these cues were loaded. Your draft is kept. Reload the review before editing or applying the newer result.</Alert>}
@@ -101,10 +101,10 @@ export function MediaOperationReview({ operation, reloadKey, onOperation, onChan
       const errors = draftErrors[index] ?? cueErrors(draft);
       const editIndex = editIndexByOrdinal.get(cue.Ordinal) ?? -1;
       const serverTextError = editIndex >= 0 ? fieldError(error, `Edits[${editIndex}].Text`) : undefined;
-      return <Paper key={`${operation.Id}:${cue.Ordinal}:${reloadRevision}:${reloadKey}`} variant="outlined" component="section" aria-label={`Cue ${cue.Ordinal + 1}`} sx={{ p: { xs: 2, sm: 2.5 } }}><Stack spacing={2}>
-        <Stack direction="row" sx={{ justifyContent: 'space-between', gap: 1, flexWrap: 'wrap' }}><Typography component="h4" variant="h4">Cue {cue.Ordinal + 1}</Typography><Typography variant="body2" color="text.secondary">{cue.Confidence === null ? 'Confidence unavailable' : `Confidence: ${cue.Confidence.toFixed(1)}%`}{cue.IsForced ? ' · Forced' : ''}{cue.IsHearingImpaired ? ' · Hearing impaired' : ''}</Typography></Stack>
+      return <Paper key={`${operation.Id}:${cue.Ordinal}:${reloadRevision}:${reloadKey}`} variant="outlined" component="section" aria-label={`Cue ${cue.Ordinal + 1}`} className="goby-pad-sm"><Stack spacing={2}>
+        <Stack direction="row" style={{ justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}><Typography component="h4" variant="h4">Cue {cue.Ordinal + 1}</Typography><Typography variant="body2" color="text.secondary">{cue.Confidence === null ? 'Confidence unavailable' : `Confidence: ${cue.Confidence.toFixed(1)}%`}{cue.IsForced ? ' · Forced' : ''}{cue.IsHearingImpaired ? ' · Hearing impaired' : ''}</Typography></Stack>
         <CueImage operationId={operation.Id} cue={cue} />
-        <Box><Typography variant="caption" color="text.secondary">Original recognition · {mediaTicksToSeconds(cue.OriginalStartTicks)}–{mediaTicksToSeconds(cue.OriginalEndTicks)} seconds</Typography><Typography variant="body2" sx={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{cue.OriginalText || 'No text recognized'}</Typography></Box>
+        <Box><Typography variant="caption" color="text.secondary">Original recognition · {mediaTicksToSeconds(cue.OriginalStartTicks)}–{mediaTicksToSeconds(cue.OriginalEndTicks)} seconds</Typography><Typography variant="body2" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{cue.OriginalText || 'No text recognized'}</Typography></Box>
         {cue.Warnings.map((warning, warningIndex) => <Alert key={`${warningIndex}:${warning}`} severity="warning">{warning}</Alert>)}
         <FormControlLabel control={<Checkbox disabled={disabled} checked={draft.included} onChange={(event) => change(cue.Ordinal, { included: event.target.checked })} />} label={`Include cue ${cue.Ordinal + 1}`} />
         <Stack direction={{ xs: 'column', sm: 'row' }} spacing={2}><TextField fullWidth label={`Cue ${cue.Ordinal + 1} start (seconds)`} value={draft.start} disabled={disabled} onChange={(event) => change(cue.Ordinal, { start: event.target.value })} error={Boolean(errors.start)} helperText={errors.start ?? 'Up to 7 decimal places.'} slotProps={{ htmlInput: { inputMode: 'decimal' } }} /><TextField fullWidth label={`Cue ${cue.Ordinal + 1} end (seconds)`} value={draft.end} disabled={disabled} onChange={(event) => change(cue.Ordinal, { end: event.target.value })} error={Boolean(errors.end)} helperText={errors.end ?? 'Must be after the start.'} slotProps={{ htmlInput: { inputMode: 'decimal' } }} /></Stack>
@@ -112,6 +112,6 @@ export function MediaOperationReview({ operation, reloadKey, onOperation, onChan
       </Stack></Paper>;
     })}
     {saved && <TablePagination component="div" count={saved.TotalRecordCount} page={page} rowsPerPage={limit} rowsPerPageOptions={[10, 20, 50]} labelRowsPerPage="Cues per page:" onPageChange={(_, next) => { if (discardAllowed()) setPage(next); }} onRowsPerPageChange={(event) => { if (discardAllowed()) { setLimit(Number(event.target.value)); setPage(0); } }} disabled={loading || busy} />}
-    <Stack direction="row" sx={{ alignItems: 'center', justifyContent: 'space-between', gap: 1 }}><Typography variant="caption" color="text.secondary">{dirty ? 'Unsaved cue changes on this page' : 'All displayed cues saved'}</Typography><Button variant="contained" disabled={disabled || !dirty || invalid} onClick={() => void save()} startIcon={busy ? <CircularProgress size={16} color="inherit" /> : undefined}>{busy ? 'Saving cues...' : 'Save cue changes'}</Button></Stack>
+    <Stack direction="row" style={{ alignItems: 'center', justifyContent: 'space-between', gap: 8 }}><Typography variant="caption" color="text.secondary">{dirty ? 'Unsaved cue changes on this page' : 'All displayed cues saved'}</Typography><Button variant="contained" disabled={disabled || !dirty || invalid} onClick={() => void save()} startIcon={busy ? <CircularProgress size={16} color="inherit" /> : undefined}>{busy ? 'Saving cues...' : 'Save cue changes'}</Button></Stack>
   </Stack>;
 }

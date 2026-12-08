@@ -40,7 +40,7 @@ export function MediaOperationNotice({ operation }: { operation: MediaOperation 
   return <Stack spacing={1}>
     <Alert severity={['failed'].includes(operation.State) ? 'error' : ['stale', 'interrupted', 'recovery_required'].includes(operation.State) ? 'warning' : operation.State === 'completed' ? 'success' : 'info'}>{messages[operation.State]}</Alert>
     {!operation.TargetPresent && <Alert severity="warning">The original catalog item is no longer available. This retained record cannot be applied to another item.</Alert>}
-    {operation.ErrorMessage && <Alert severity="error"><Typography variant="body2" sx={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{operation.ErrorMessage}</Typography>{operation.ErrorCode && <Typography variant="caption">Error code: {operation.ErrorCode}</Typography>}</Alert>}
+    {operation.ErrorMessage && <Alert severity="error"><Typography variant="body2" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{operation.ErrorMessage}</Typography>{operation.ErrorCode && <Typography variant="caption">Error code: {operation.ErrorCode}</Typography>}</Alert>}
     {operation.Applied && operation.State !== 'completed' && <Alert severity="warning">The catalog already records publication. Recovery may still be required to finish cleanup.</Alert>}
   </Stack>;
 }
@@ -54,7 +54,7 @@ export function MediaOperationSummary({ operation }: { operation: MediaOperation
   const rows = fields.filter(([field]) => typeof summary[field] === 'string' || typeof summary[field] === 'number');
   const warnings = Array.isArray(summary.Warnings) ? summary.Warnings.filter((entry): entry is string => typeof entry === 'string') : [];
   return <Stack spacing={2}>
-    {rows.length > 0 && <Box component="dl" sx={{ m: 0, display: 'grid', gridTemplateColumns: { xs: '1fr', sm: 'repeat(2, minmax(0, 1fr))' }, gap: 1.5 }}>{rows.map(([field, label]) => <Box key={field}><Typography component="dt" variant="caption" color="text.secondary">{label}</Typography><Typography component="dd" variant="body2" sx={{ m: 0, overflowWrap: 'anywhere' }}>{String(summary[field])}</Typography></Box>)}</Box>}
+    {rows.length > 0 && <Box component="dl" className="goby-grid-sm-2" style={{ margin: 0, gap: 12 }}>{rows.map(([field, label]) => <Box key={field}><Typography component="dt" variant="caption" color="text.secondary">{label}</Typography><Typography component="dd" variant="body2" style={{ margin: 0, overflowWrap: 'anywhere' }}>{String(summary[field])}</Typography></Box>)}</Box>}
     {summary.BackupRetained === true && <Alert severity="info">The server retained the original media for publication recovery.</Alert>}
     {warnings.map((warning, index) => <Alert severity="warning" key={`${index}:${warning}`}>{warning}</Alert>)}
   </Stack>;

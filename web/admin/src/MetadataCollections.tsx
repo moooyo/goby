@@ -44,7 +44,7 @@ interface StringListProps extends CollectionProps<StringEntry> {
 
 function CollectionActions({ label, singular, empty, disabled, onAdd, onClear }: { label: string; singular: string; empty: boolean; disabled: boolean; onAdd: () => void; onClear: () => void }) {
   return (
-    <Stack direction="row" sx={{ flexWrap: 'wrap', gap: 1 }}>
+    <Stack direction="row" style={{ flexWrap: 'wrap', gap: 8 }}>
       <Button type="button" size="small" color="secondary" startIcon={<AddRounded />} onClick={onAdd} disabled={disabled}>Add {singular.toLowerCase()}</Button>
       <Button type="button" size="small" color="secondary" onClick={onClear} disabled={disabled || empty} aria-label={`Clear all ${label.toLowerCase()}`}>Clear all</Button>
     </Stack>
@@ -58,7 +58,7 @@ export function MetadataStringList({ id, label, singular, value, disabled, onCha
       {value.map((entry, index) => {
         const error = errorFor?.(`${index}`);
         return (
-          <Stack key={entry.id} direction="row" spacing={1} sx={{ alignItems: 'flex-start' }}>
+          <Stack key={entry.id} direction="row" spacing={1} style={{ alignItems: 'flex-start' }}>
             <TextField
               id={`${id}-${entry.id}`}
               fullWidth
@@ -69,7 +69,7 @@ export function MetadataStringList({ id, label, singular, value, disabled, onCha
               error={Boolean(error)}
               helperText={error}
             />
-            <IconButton type="button" color="secondary" disabled={disabled} aria-label={`Remove ${singular.toLowerCase()} ${index + 1}`} onClick={() => onChange(value.filter((current) => current.id !== entry.id))} sx={{ mt: 1, flexShrink: 0 }}><DeleteOutlineRounded /></IconButton>
+            <IconButton type="button" color="secondary" disabled={disabled} aria-label={`Remove ${singular.toLowerCase()} ${index + 1}`} onClick={() => onChange(value.filter((current) => current.id !== entry.id))} style={{ marginTop: 8, flexShrink: 0 }}><DeleteOutlineRounded /></IconButton>
           </Stack>
         );
       })}
@@ -93,12 +93,12 @@ export function MetadataPeopleList({ value, disabled, onChange, errorFor }: Coll
         const orderError = errorFor?.(`${index}.SortOrder`);
         const unknownType = Boolean(entry.Type) && !metadataCreditTypes.includes(entry.Type);
         return (
-          <Box key={entry.id} component="section" aria-labelledby={`metadata-person-${entry.id}-heading`} sx={{ minWidth: 0, p: 2, border: 1, borderColor: 'divider', borderRadius: 2 }}>
-            <Stack direction="row" sx={{ alignItems: 'center', justifyContent: 'space-between', gap: 1, mb: 1.5 }}>
-              <Typography id={`metadata-person-${entry.id}-heading`} variant="body2" sx={{ fontWeight: 650 }}>Person {index + 1}</Typography>
+          <Box key={entry.id} component="section" aria-labelledby={`metadata-person-${entry.id}-heading`} style={{ minWidth: 0, padding: 16, border: '1px solid var(--line)', borderRadius: 8 }}>
+            <Stack direction="row" style={{ alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 12 }}>
+              <Typography id={`metadata-person-${entry.id}-heading`} variant="body2" style={{ fontWeight: 650 }}>Person {index + 1}</Typography>
               <IconButton type="button" size="small" color="secondary" disabled={disabled} aria-label={`Remove person ${index + 1}`} onClick={() => onChange(value.filter((current) => current.id !== entry.id))}><DeleteOutlineRounded fontSize="small" /></IconButton>
             </Stack>
-            <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: 'repeat(2, minmax(0, 1fr))' }, gap: 2 }}>
+            <Box className="goby-grid-sm-2" style={{ gap: 16 }}>
               <TextField id={`metadata-person-${entry.id}-name`} required fullWidth label="Name" value={entry.Name} disabled={disabled} onChange={(event) => change(entry.id, 'Name', event.target.value)} error={Boolean(nameError)} helperText={nameError} />
               <TextField id={`metadata-person-${entry.id}-role`} fullWidth label="Role" value={entry.Role} disabled={disabled} onChange={(event) => change(entry.id, 'Role', event.target.value)} error={Boolean(roleError)} helperText={roleError} />
               <TextField id={`metadata-person-${entry.id}-type`} select required fullWidth label="Type" value={entry.Type} disabled={disabled} onChange={(event) => change(entry.id, 'Type', event.target.value)} error={Boolean(typeError)} helperText={typeError ?? (unknownType ? 'Current type. Choose a listed type when editing this credit.' : 'Choose the credit type.')}>
@@ -128,12 +128,12 @@ export function MetadataProviderList({ value, disabled, onChange, errorFor }: Co
         const keyError = errorFor?.(`${index}.Key`);
         const valueError = errorFor?.(`${index}.Value`);
         return (
-          <Box key={entry.id} component="section" aria-labelledby={`metadata-provider-${entry.id}-heading`} sx={{ minWidth: 0, p: 2, border: 1, borderColor: 'divider', borderRadius: 2 }}>
-            <Stack direction="row" sx={{ alignItems: 'center', justifyContent: 'space-between', gap: 1, mb: 1.5 }}>
-              <Typography id={`metadata-provider-${entry.id}-heading`} variant="body2" sx={{ fontWeight: 650 }}>Provider identifier {index + 1}</Typography>
+          <Box key={entry.id} component="section" aria-labelledby={`metadata-provider-${entry.id}-heading`} style={{ minWidth: 0, padding: 16, border: '1px solid var(--line)', borderRadius: 8 }}>
+            <Stack direction="row" style={{ alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 12 }}>
+              <Typography id={`metadata-provider-${entry.id}-heading`} variant="body2" style={{ fontWeight: 650 }}>Provider identifier {index + 1}</Typography>
               <IconButton type="button" size="small" color="secondary" disabled={disabled} aria-label={`Remove provider identifier ${index + 1}`} onClick={() => onChange(value.filter((current) => current.id !== entry.id))}><DeleteOutlineRounded fontSize="small" /></IconButton>
             </Stack>
-            <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: 'repeat(2, minmax(0, 1fr))' }, gap: 2 }}>
+            <Box className="goby-grid-sm-2" style={{ gap: 16 }}>
               <TextField id={`metadata-provider-${entry.id}-key`} fullWidth label="Provider" value={entry.Key} disabled={disabled} onChange={(event) => change(entry.id, 'Key', event.target.value)} error={Boolean(keyError)} helperText={keyError} />
               <TextField id={`metadata-provider-${entry.id}-value`} fullWidth label="Identifier" value={entry.Value} disabled={disabled} onChange={(event) => change(entry.id, 'Value', event.target.value)} error={Boolean(valueError)} helperText={valueError} />
             </Box>

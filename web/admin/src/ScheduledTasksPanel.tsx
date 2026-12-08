@@ -215,11 +215,11 @@ export function ScheduledTasksPanel({ currentUserId, onNavigationGuardChange, on
   }
 
   return <Stack spacing={2.25}>
-    {!onStatusChange && <Stack direction="row" sx={{ justifyContent: 'space-between', alignItems: 'center', gap: 1.5, flexWrap: 'wrap' }}><Typography variant="caption" color="text.secondary">{statusMessage}</Typography><Button size="small" startIcon={<RefreshRounded />} onClick={refreshTasks} disabled={resource.loading || history.loading || initiators.loading || busy}>Refresh tasks</Button></Stack>}
+    {!onStatusChange && <Stack direction="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}><Typography variant="caption" color="text.secondary">{statusMessage}</Typography><Button size="small" startIcon={<RefreshRounded />} onClick={refreshTasks} disabled={resource.loading || history.loading || initiators.loading || busy}>Refresh tasks</Button></Stack>}
     {resource.error != null && <ErrorNotice error={resource.error} retry={refreshTasks} />}
     {linkedRunId && (linkedRun.error != null || linkedSummary && resource.data && !linkedTask) && <Alert severity="warning" action={<Button onClick={clearLinkedRun}>Dismiss</Button>}>{t('The linked task run could not be opened.')}{linkedRun.error != null && <Button onClick={linkedRun.reload}>Retry</Button>}</Alert>}
     {linkedRunId && !linkedSummary && linkedRun.loading && <Typography role="status" variant="caption">Opening task run…</Typography>}
-    {!resource.data && resource.loading && <Paper variant="outlined" role="status" aria-label="Loading available tasks" sx={{ px: 2 }}>{[0, 1, 2, 3].map((row) => <Skeleton key={row} height={68} />)}</Paper>}
+    {!resource.data && resource.loading && <Paper variant="outlined" role="status" aria-label="Loading available tasks" style={{ paddingLeft: 16, paddingRight: 16 }}>{[0, 1, 2, 3].map((row) => <Skeleton key={row} height={68} />)}</Paper>}
     {resource.data?.Items.length === 0 && <Paper variant="outlined" className="system-empty"><SyncRounded /><Typography component="h2">No available tasks</Typography><Typography variant="body2" color="text.secondary">No task definitions are available on this server. Scan history is available from More task views.</Typography></Paper>}
     {tasks.length > 0 && <div className="system-task-layout">
       <div className="system-task-main">

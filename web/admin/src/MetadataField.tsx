@@ -34,9 +34,9 @@ interface MetadataFieldProps {
 
 function SourceValue({ label, value }: { label: string; value: string }) {
   return (
-    <Box sx={{ minWidth: 0 }}>
+    <Box style={{ minWidth: 0 }}>
       <Typography component="dt" variant="caption" color="text.secondary">{label}</Typography>
-      <Typography component="dd" variant="body2" sx={{ m: 0, mt: 0.5, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: 160, overflow: 'auto' }}>{value ? <span translate="no">{value}</span> : 'No value'}</Typography>
+      <Typography component="dd" variant="body2" style={{ margin: 0, marginTop: 4, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: 160, overflow: 'auto' }}>{value ? <span translate="no">{value}</span> : 'No value'}</Typography>
     </Box>
   );
 }
@@ -109,19 +109,19 @@ export function MetadataSection({ title, description, children }: { title: strin
 
 export function InactiveMetadataField({ id, label, overrideSummary, lockedSummary, removed, disabled, error, onUseAutomatic }: { id: string; label: string; overrideSummary?: string; lockedSummary?: string; removed: boolean; disabled: boolean; error?: string; onUseAutomatic: () => void }) {
   return (
-    <Box component="section" aria-labelledby={`${id}-heading`} sx={{ minWidth: 0, p: 2, border: 1, borderColor: 'divider', borderRadius: 2, bgcolor: 'background.default' }}>
-      <Stack direction="row" sx={{ alignItems: 'center', flexWrap: 'wrap', gap: 1, mb: 1 }}>
-        <Typography id={`${id}-heading`} variant="body2" sx={{ fontWeight: 650 }}>{label}</Typography>
+    <Box component="section" aria-labelledby={`${id}-heading`} style={{ minWidth: 0, padding: 16, border: '1px solid var(--line)', borderRadius: 8, backgroundColor: 'var(--bg)' }}>
+      <Stack direction="row" style={{ alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
+        <Typography id={`${id}-heading`} variant="body2" style={{ fontWeight: 650 }}>{label}</Typography>
         <Chip size="small" variant="outlined" label="Not applied to this item type" />
       </Stack>
-      <Box component="dl" sx={{ m: 0, display: 'grid', gridTemplateColumns: overrideSummary !== undefined && lockedSummary !== undefined ? { xs: '1fr', sm: '1fr 1fr' } : '1fr', gap: 2 }}>
+      <Box component="dl" className={overrideSummary !== undefined && lockedSummary !== undefined ? 'goby-grid-sm-2' : undefined} style={{ margin: 0, display: 'grid', gap: 16, ...(overrideSummary !== undefined && lockedSummary !== undefined ? {} : { gridTemplateColumns: '1fr' }) }}>
         {overrideSummary !== undefined && <SourceValue label="Saved manual override" value={overrideSummary} />}
         {lockedSummary !== undefined && <SourceValue label="Saved locked value" value={lockedSummary} />}
       </Box>
-      <Typography id={`${id}-help`} variant="caption" color={error ? 'error.main' : 'text.secondary'} sx={{ display: 'block', mt: 1.5 }}>
+      <Typography id={`${id}-help`} variant="caption" color={error ? 'error.main' : 'text.secondary'} style={{ display: 'block', marginTop: 12 }}>
         {error ? <span translate="no">{error}</span> : (removed ? 'This saved override and lock will be removed when you save.' : 'This saved field is retained but does not affect this item. It can be removed, but cannot be edited or locked.')}
       </Typography>
-      <Button type="button" size="small" color="secondary" startIcon={<RestartAltRounded />} disabled={disabled || removed} onClick={onUseAutomatic} aria-label={`Use automatic ${label}`} aria-describedby={`${id}-help`} sx={{ mt: 0.5, px: 1 }}>
+      <Button type="button" size="small" color="secondary" startIcon={<RestartAltRounded />} disabled={disabled || removed} onClick={onUseAutomatic} aria-label={`Use automatic ${label}`} aria-describedby={`${id}-help`} style={{ marginTop: 4, paddingLeft: 8, paddingRight: 8 }}>
         Use automatic
       </Button>
     </Box>

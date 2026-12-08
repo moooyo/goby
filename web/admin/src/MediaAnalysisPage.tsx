@@ -203,7 +203,7 @@ export function MediaAnalysisPage({ currentUserId, onTasks, onTaskRun, onLibrari
         </div>
       </div>
       <div className="analysis-page-actions">
-        <Tooltip title={t('Refresh analysis status')}><IconButton aria-label={t('Refresh analysis status')} disabled={configurationBusy || loading} onClick={() => reload(true)}><RefreshRounded sx={{ fontSize: 17 }} /></IconButton></Tooltip>
+        <Tooltip title={t('Refresh analysis status')}><IconButton aria-label={t('Refresh analysis status')} disabled={configurationBusy || loading} onClick={() => reload(true)}><RefreshRounded style={{ fontSize: 17 }} /></IconButton></Tooltip>
         <Button variant="outlined" startIcon={<SettingsRounded />} onClick={() => setConfigurationOpen(true)} disabled={configurationBusy || !overview || !draft}>{t('Analysis settings')}{dirty ? ' •' : ''}</Button>
         <Button variant="outlined" startIcon={<PlaylistPlayRounded />} onClick={onTasks}>{t('Open tasks')}</Button>
       </div>
@@ -241,12 +241,12 @@ export function MediaAnalysisPage({ currentUserId, onTasks, onTaskRun, onLibrari
           </article>)}
         </div>
       </> : <div className="analysis-empty"><strong>{t('No libraries configured')}</strong><p>{t('Add a library to enable automatic media processing.')}</p><Button onClick={onLibraries}>{t('Library settings')}</Button></div>}
-      <div className="analysis-panel-note"><InfoOutlined aria-hidden="true" sx={{ fontSize: 15, mt: 0.25, flexShrink: 0 }} /><span>{t('This table shows each library’s settings. See Failures and interruptions for task outcomes. Turning off generation does not delete existing results. Turning off intro or credits detection withdraws its automatic playback markers.')}</span></div>
+      <div className="analysis-panel-note"><InfoOutlined aria-hidden="true" style={{ fontSize: 15, marginTop: 2, flexShrink: 0 }} /><span>{t('This table shows each library’s settings. See Failures and interruptions for task outcomes. Turning off generation does not delete existing results. Turning off intro or credits detection withdraws its automatic playback markers.')}</span></div>
     </section>
 
     <div className="analysis-work-grid">
       <section className="analysis-panel" aria-labelledby="analysis-queue-title">
-        <div className="analysis-panel-header"><h2 id="analysis-queue-title">{t('Queue')}</h2><span className="analysis-panel-caption">{tasks.data ? activeTasks.length.toLocaleString(locale) : '—'}</span><Tooltip title={t('Refresh tasks')}><IconButton size="small" aria-label={t('Refresh tasks')} disabled={tasks.loading} onClick={tasks.reload}><RefreshRounded sx={{ fontSize: 16 }} /></IconButton></Tooltip></div>
+        <div className="analysis-panel-header"><h2 id="analysis-queue-title">{t('Queue')}</h2><span className="analysis-panel-caption">{tasks.data ? activeTasks.length.toLocaleString(locale) : '—'}</span><Tooltip title={t('Refresh tasks')}><IconButton size="small" aria-label={t('Refresh tasks')} disabled={tasks.loading} onClick={tasks.reload}><RefreshRounded style={{ fontSize: 16 }} /></IconButton></Tooltip></div>
         {tasks.error != null && <div className="analysis-panel-inset"><ErrorNotice error={tasks.error} retry={tasks.reload} /></div>}
         {tasks.loading && !tasks.data && <div className="analysis-loading" role="status" aria-label={t('Loading tasks')}><Skeleton height={44} /><Skeleton height={44} /></div>}
         {tasks.data && activeTasks.length === 0 && <div className="analysis-empty analysis-empty-compact"><strong>{t('No active analysis tasks')}</strong><p>{t('Enabled libraries can queue work after a scan or according to their task schedule.')}</p></div>}
@@ -272,7 +272,7 @@ export function MediaAnalysisPage({ currentUserId, onTasks, onTaskRun, onLibrari
           const partial = run.CompletedChildren > 0 && run.FailedChildren + run.UnavailableChildren > 0;
           const tone = partial || run.State === 'interrupted' ? 'warning' : 'error';
           return <div className="analysis-failure-row" key={run.Id}>
-            <WarningAmberRounded className={`analysis-failure-icon is-${tone}`} aria-hidden="true" sx={{ fontSize: 17 }} />
+            <WarningAmberRounded className={`analysis-failure-icon is-${tone}`} aria-hidden="true" style={{ fontSize: 17 }} />
             <div><strong>{t(task.Name)}</strong><span className="analysis-failure-description">{t(run.ErrorMessage || run.ErrorCode || 'Some work items did not complete.')}</span><time dateTime={time}>{new Date(time).toLocaleString(locale, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</time></div>
             {partial ? <Chip size="small" color="warning" variant="outlined" label="Partial failure" /> : <RunStatusChip state={run.State} />}
             <Button variant="outlined" size="small" onClick={() => viewTask(run.Id)}>{t('View task')}</Button>
@@ -291,13 +291,13 @@ export function MediaAnalysisPage({ currentUserId, onTasks, onTaskRun, onLibrari
           {run.loading && !run.data && <Typography role="status">{t('Loading recorded task progress...')}</Typography>}
           {run.error != null && <ErrorNotice error={run.error} retry={run.reload} />}
           {run.data && <><RunStatusChip state={run.data.Run.State} /><RunProgress run={run.data.Run} />{run.data.Run.State === 'stopping' && <Alert severity="info">Stop requested. The task remains active until its workers finish.</Alert>}{run.data.Run.ErrorMessage && <Alert severity="error">{run.data.Run.ErrorMessage}</Alert>}{run.data.Children.Items.filter((child) => child.ErrorCode || child.ErrorMessage).map((child) => <Alert severity="warning" key={child.Id}>{child.LibraryName || t('Work item')}: {child.ErrorMessage || child.ErrorCode}</Alert>)}</>}
-          <Stack direction="row" sx={{ flexWrap: 'wrap', gap: 1 }}><Button disabled={configurationBusy || run.loading || !run.data || !isActiveTaskRun(run.data.Run) || run.data.Run.State === 'stopping'} onClick={() => requestStop(receipt.RunId)}>{t('Request stop')}</Button><Button disabled={locked || run.loading} onClick={run.reload}>{t('Refresh progress')}</Button><Button onClick={() => viewTask(receipt.RunId)}>{t('View task')}</Button></Stack>
+          <Stack direction="row" style={{ flexWrap: 'wrap', gap: 8 }}><Button disabled={configurationBusy || run.loading || !run.data || !isActiveTaskRun(run.data.Run) || run.data.Run.State === 'stopping'} onClick={() => requestStop(receipt.RunId)}>{t('Request stop')}</Button><Button disabled={locked || run.loading} onClick={run.reload}>{t('Refresh progress')}</Button><Button onClick={() => viewTask(receipt.RunId)}>{t('View task')}</Button></Stack>
         </Stack></Box>}
       </div>
     </section>}
 
     <section className="analysis-results" aria-label={t('Media analysis results')}>
-      <Tabs value={resultsTab} onChange={(_, value: 'analysis' | 'waveform' | 'subtitle-timeline') => setResultsTab(value)} aria-label={t('Media analysis result types')} variant="scrollable" scrollButtons="auto" sx={{ mb: 2 }}>
+      <Tabs value={resultsTab} onChange={(_, value: 'analysis' | 'waveform' | 'subtitle-timeline') => setResultsTab(value)} aria-label={t('Media analysis result types')} variant="scrollable" scrollButtons="auto" style={{ marginBottom: 16 }}>
         <Tab id="analysis-results-tab" value="analysis" label={t('Intro and seek previews')} aria-controls="analysis-results-panel" disabled={waveformActivity.busy || subtitleTimelineActivity.busy} />
         <Tab id="waveform-results-tab" value="waveform" label={t('Audio waveforms')} aria-controls="waveform-results-panel" disabled={locked || backgroundState.busy || creditsActivity.busy || subtitleTimelineActivity.busy} />
         <Tab id="subtitle-timeline-results-tab" value="subtitle-timeline" label={t('Subtitle timelines')} aria-controls="subtitle-timeline-results-panel" disabled={locked || backgroundState.busy || creditsActivity.busy || waveformActivity.busy} />
@@ -313,17 +313,17 @@ export function MediaAnalysisPage({ currentUserId, onTasks, onTaskRun, onLibrari
         <div className="analysis-panel-inset">
           {overview && <>
             <div className="analysis-runtime-states"><span data-available={overview.Runtime.Configured}>{t(overview.Runtime.Configured ? 'Processing available' : 'Processing unavailable')}</span><span data-available={overview.Runtime.IntroAvailable}>{t(overview.Runtime.IntroAvailable ? 'Intro available' : 'Intro unavailable')}</span><span data-available={overview.Runtime.PreviewAvailable}>{t(overview.Runtime.PreviewAvailable ? 'Previews available' : 'Previews unavailable')}</span></div>
-            {overview.Runtime.Reasons.length > 0 && <Typography variant="caption" color="text.secondary" sx={{ mt: 1 }}>{overview.Runtime.Reasons.map((reason) => reason.replaceAll('_', ' ')).join(' · ')}</Typography>}
+            {overview.Runtime.Reasons.length > 0 && <Typography variant="caption" color="text.secondary" style={{ marginTop: 8 }}>{overview.Runtime.Reasons.map((reason) => reason.replaceAll('_', ' ')).join(' · ')}</Typography>}
           </>}
           <div className="analysis-runtime-credits">
             <h3>{t('Automatic credits detection')}</h3>
-            {overview?.Runtime.CreditsReasons && overview.Runtime.CreditsReasons.length > 0 && <Alert severity="info" sx={{ mb: 1 }}>{overview.Runtime.CreditsReasons.join('; ')}</Alert>}
-            {videoLibraries.length > 0 ? <Stack direction={{ xs: 'column', sm: 'row' }} sx={{ gap: 1, alignItems: { xs: 'stretch', sm: 'flex-end' }, flexWrap: 'wrap' }}>
-              <TextField select size="small" label="Credits analysis library" value={selectedCreditsLibraryId} disabled={blocked || Boolean(pending)} onChange={(event) => setCreditsLibraryId(event.target.value)} sx={{ flex: { sm: '1 1 152px' }, minWidth: 0 }}><MenuItem value="">Choose a library</MenuItem>{videoLibraries.map((library) => <MenuItem key={library.Id} value={library.Id} translate="no">{library.Name}</MenuItem>)}</TextField>
+            {overview?.Runtime.CreditsReasons && overview.Runtime.CreditsReasons.length > 0 && <Alert severity="info" style={{ marginBottom: 8 }}>{overview.Runtime.CreditsReasons.join('; ')}</Alert>}
+            {videoLibraries.length > 0 ? <Stack direction={{ xs: 'column', sm: 'row' }} className="goby-align-sm-end" style={{ gap: 8, flexWrap: 'wrap' }}>
+              <TextField select size="small" label="Credits analysis library" value={selectedCreditsLibraryId} disabled={blocked || Boolean(pending)} onChange={(event) => setCreditsLibraryId(event.target.value)} className="goby-flex-sm-152" style={{ minWidth: 0 }}><MenuItem value="">Choose a library</MenuItem>{videoLibraries.map((library) => <MenuItem key={library.Id} value={library.Id} translate="no">{library.Name}</MenuItem>)}</TextField>
               <Button size="small" variant="outlined" disabled={blocked || dirty || Boolean(pending) || !selectedCreditsLibraryId || overview?.Runtime.CreditsAvailable === false || Boolean(run.data && isActiveTaskRun(run.data.Run))} onClick={() => void startCredits(false)}>Detect credits in this library</Button>
               <Button size="small" disabled={blocked || dirty || Boolean(pending) || !selectedCreditsLibraryId || overview?.Runtime.CreditsAvailable === false || Boolean(run.data && isActiveTaskRun(run.data.Run))} onClick={() => void startCredits(true)}>Detect credits in this library again</Button>
             </Stack> : overview && <Typography variant="body2" color="text.secondary">No video libraries are available for analysis.</Typography>}
-            <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 1.5 }}>Manual and imported markers take priority. Regeneration changes only automatic results.</Typography>
+            <Typography variant="caption" color="text.secondary" style={{ display: 'block', marginTop: 12 }}>Manual and imported markers take priority. Regeneration changes only automatic results.</Typography>
           </div>
         </div>
       </section>
@@ -332,7 +332,7 @@ export function MediaAnalysisPage({ currentUserId, onTasks, onTaskRun, onLibrari
         <div className="analysis-panel-inset">
           {cache ? <>
             <div className="analysis-cache-value"><strong>{bytes(cache.TotalBytes)}</strong><span>{t(countLabel(cache.ReadyEntries, '{count} ready cache entry', '{count} ready cache entries'), { count: cache.ReadyEntries.toLocaleString(locale) })}</span></div>
-            {cachePercent != null && <LinearProgress variant="determinate" value={cachePercent} aria-label={t('Analysis cache usage')} aria-valuetext={t('{used} used of {limit}', { used: bytes(cache.TotalBytes), limit: bytes(cache.MaxBytes) })} sx={{ height: 3, borderRadius: 2, bgcolor: 'var(--line2)' }} />}
+            {cachePercent != null && <LinearProgress variant="determinate" value={cachePercent} aria-label={t('Analysis cache usage')} aria-valuetext={t('{used} used of {limit}', { used: bytes(cache.TotalBytes), limit: bytes(cache.MaxBytes) })} style={{ height: 3, borderRadius: 8, backgroundColor: 'var(--line2)' }} />}
             <div className="analysis-cache-details"><span>{t('Limit {size}', { size: bytes(cache.MaxBytes) })}</span><span>{t('Building {count}', { count: cache.BuildingEntries.toLocaleString(locale) })}</span></div>
           </> : loading ? <Skeleton height={55} aria-label="Loading analysis cache" /> : <Typography variant="body2" color="text.secondary">Analysis cache accounting is unavailable.</Typography>}
         </div>
@@ -349,13 +349,13 @@ export function MediaAnalysisPage({ currentUserId, onTasks, onTaskRun, onLibrari
 
     {overview && draft && <Dialog open={configurationOpen} onClose={() => { if (!locked) setConfigurationOpen(false); }} fullWidth maxWidth="md" aria-labelledby="analysis-configuration-title">
       <DialogTitle id="analysis-configuration-title">Analysis configuration</DialogTitle>
-      <DialogContent><Box component="form" id="analysis-configuration-form" onSubmit={(event) => { event.preventDefault(); void save(); }}><Stack spacing={2} sx={{ pt: 0.5 }}>
+      <DialogContent><Box component="form" id="analysis-configuration-form" onSubmit={(event) => { event.preventDefault(); void save(); }}><Stack spacing={2} style={{ paddingTop: 4 }}>
         <Typography variant="body2" color="text.secondary">Revision {overview.Configuration.Revision}. Saving changed settings invalidates previous analysis results and queues fresh work for enabled libraries. Configuration remains editable when processing is unavailable.</Typography>
         {error != null && <ErrorNotice error={error} />}
         {reloadRequired && <Alert severity="warning">The change could not be confirmed or the configuration changed. Your draft is preserved.<Button color="inherit" disabled={loading || locked} onClick={() => reload(true)}>Reload latest and keep draft</Button></Alert>}
         {notice && <Alert severity="success">{notice}</Alert>}
         <AnalysisConfigurationFields draft={draft} errors={parsed?.errors ?? {}} mutationError={error} disabled={blocked} onChange={(value) => { setDraft(value); if (!reloadRequired) setError(undefined); }} />
-        <Stack direction="row" sx={{ flexWrap: 'wrap', gap: 1 }}><Button disabled={blocked} onClick={() => setDraft(analysisDraft(overview.Configuration.Defaults))}>Use default profile</Button><Button disabled={locked || loading} onClick={() => { setDraft(analysisDraft(overview.Configuration.Profile)); setNotice('Draft discarded. The last confirmed profile is shown.'); }}>Discard draft</Button></Stack>
+        <Stack direction="row" style={{ flexWrap: 'wrap', gap: 8 }}><Button disabled={blocked} onClick={() => setDraft(analysisDraft(overview.Configuration.Defaults))}>Use default profile</Button><Button disabled={locked || loading} onClick={() => { setDraft(analysisDraft(overview.Configuration.Profile)); setNotice('Draft discarded. The last confirmed profile is shown.'); }}>Discard draft</Button></Stack>
         {dirty && <Typography role="status" variant="caption" color="text.secondary">The configuration has unsaved changes. Closing this dialog keeps the draft.</Typography>}
       </Stack></Box></DialogContent>
       <DialogActions><Button disabled={locked} onClick={() => setConfigurationOpen(false)}>Close</Button><Button type="submit" form="analysis-configuration-form" variant="contained" disabled={blocked || !dirty || !parsed?.profile} startIcon={busy === 'save' ? <CircularProgress size={16} color="inherit" /> : undefined}>Save analysis configuration</Button></DialogActions>

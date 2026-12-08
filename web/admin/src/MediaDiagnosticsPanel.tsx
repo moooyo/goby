@@ -78,23 +78,23 @@ function StageResult({ stage }: { stage: MediaDiagnosticStage }) {
   const content = stage.Video ?? stage.Audio;
   const video = stage.Video?.ReferenceSHA256 && stage.Video.Frames > 0 ? stage.Video : undefined;
   const audio = stage.Audio?.ReferenceSHA256 && stage.Audio.SampleFrames > 0 ? stage.Audio : undefined;
-  return <Paper variant="outlined" sx={{ p: 2, minWidth: 0 }}>
-    <Stack direction="row" sx={{ justifyContent: 'space-between', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+  return <Paper variant="outlined" style={{ padding: 16, minWidth: 0 }}>
+    <Stack direction="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
       <Typography variant="h4" component="h4">{stageNames[stage.Mode]}</Typography><StateChip state={stage.State} />
     </Stack>
-    <Box component="dl" sx={{ m: 0, mt: 1.5, display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: 1.5 }}>
+    <Box component="dl" style={{ margin: 0, marginTop: 12, display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: 12 }}>
       {[
         [stage.Mode === 'encode' ? 'Input codec' : 'Observed decoder', evidence?.Decoder || 'Not recorded'],
         [stage.Mode === 'decode' ? 'Output codec' : 'Observed encoder', evidence?.Encoder || 'Not recorded'],
         ['Command time', stage.Command?.Started ? `${(elapsed / 1_000_000_000).toFixed(2)} s` : 'Not recorded'],
         ['Content checks', content ? stage.State === 'passed' && (video || audio) ? 'Passed' : 'Not confirmed' : 'Not recorded'],
-      ].map(([label, value]) => <Box key={label} sx={{ minWidth: 0 }}><Typography component="dt" variant="caption" color="text.secondary">{label}</Typography><Typography component="dd" variant="body2" sx={{ m: 0, overflowWrap: 'anywhere' }}>{value}</Typography></Box>)}
+      ].map(([label, value]) => <Box key={label} style={{ minWidth: 0 }}><Typography component="dt" variant="caption" color="text.secondary">{label}</Typography><Typography component="dd" variant="body2" style={{ margin: 0, overflowWrap: 'anywhere' }}>{value}</Typography></Box>)}
     </Box>
-    {evidence?.HardwarePixelFormat && <Typography variant="body2" sx={{ mt: 1.5 }}>Decoder format reported by FFmpeg: {evidence.HardwarePixelFormat}</Typography>}
-    {stage.Code && <Typography variant="body2" color="text.secondary" sx={{ mt: 1.5, overflowWrap: 'anywhere' }}>{stage.Code.replaceAll('_', ' ')}</Typography>}
-    {(stage.Video || stage.Audio || stage.Verification?.Evidence) && <Accordion disableGutters elevation={0} sx={{ mt: 1 }}>
-      <AccordionSummary expandIcon={<ExpandMoreRounded />} sx={{ px: 0 }}><Typography variant="body2">Content and output details</Typography></AccordionSummary>
-      <AccordionDetails sx={{ px: 0, pt: 0 }}><Stack spacing={1}>
+    {evidence?.HardwarePixelFormat && <Typography variant="body2" style={{ marginTop: 12 }}>Decoder format reported by FFmpeg: {evidence.HardwarePixelFormat}</Typography>}
+    {stage.Code && <Typography variant="body2" color="text.secondary" style={{ marginTop: 12, overflowWrap: 'anywhere' }}>{stage.Code.replaceAll('_', ' ')}</Typography>}
+    {(stage.Video || stage.Audio || stage.Verification?.Evidence) && <Accordion disableGutters elevation={0} style={{ marginTop: 8 }}>
+      <AccordionSummary expandIcon={<ExpandMoreRounded />} style={{ paddingLeft: 0, paddingRight: 0 }}><Typography variant="body2">Content and output details</Typography></AccordionSummary>
+      <AccordionDetails style={{ paddingLeft: 0, paddingRight: 0, paddingTop: 0 }}><Stack spacing={1}>
         {video && <>
           <Typography variant="body2">{video.Frames} {countLabel(video.Frames, 'frame', 'frames')} · {video.Width} × {video.Height} · {video.PixelFormat || 'Format not recorded'}</Typography>
           <Typography variant="body2">Highest frame-plane error: {Math.max(...video.FrameMetrics.flatMap((frame) => frame.Planes.map((plane) => plane.MeanAbsoluteError))).toFixed(2)} mean absolute; {Math.max(...video.FrameMetrics.flatMap((frame) => frame.Planes.map((plane) => plane.RootMeanSquareError))).toFixed(2)} RMS.</Typography>
@@ -119,8 +119,8 @@ function ReportResults({ report, runState }: { report: MediaDiagnosticReport; ru
       && <Alert severity="warning">Stage checks have finished, but the run has not finished releasing its resources.</Alert>}
     <Typography variant="body2">Observed FFmpeg version: <strong>{report.ToolVersion || 'Not recorded'}</strong> · Started: {displayTime(report.StartedAt)} · Finished: {displayTime(report.FinishedAt)}</Typography>
     {groups.map((group) => <Box component="section" key={`${group.path}-${group.media}`} aria-label={group.label}>
-      <Typography variant="h4" component="h3" sx={{ mb: 1.5 }}>{group.label}</Typography>
-      <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', lg: 'repeat(3, minmax(0, 1fr))' }, gap: 1.5 }}>
+      <Typography variant="h4" component="h3" style={{ marginBottom: 12 }}>{group.label}</Typography>
+      <Box className="goby-grid-lg-3" style={{ gap: 12 }}>
         {stageModes.map((mode) => report.Stages.find((stage) => stage.Path === group.path && stage.Media === group.media && stage.Mode === mode))
           .map((stage) => stage && <StageResult key={stage.ID} stage={stage} />)}
       </Box>
@@ -361,10 +361,10 @@ export function MediaDiagnosticsPanel({ currentUserId, startBlocked, onBusyChang
     }
   }
 
-  return <Paper component="section" aria-labelledby="media-diagnostics-heading" variant="outlined" sx={{ p: { xs: 2.5, sm: 3 } }}>
+  return <Paper component="section" aria-labelledby="media-diagnostics-heading" variant="outlined" className="goby-pad-md">
     <Stack spacing={2.5}>
-      <Stack direction="row" sx={{ alignItems: 'center', justifyContent: 'space-between', gap: 1.5, flexWrap: 'wrap' }}>
-        <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}><ScienceOutlined color="primary" /><Typography id="media-diagnostics-heading" variant="h3" component="h2">Media diagnostics</Typography></Stack>
+      <Stack direction="row" style={{ alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+        <Stack direction="row" spacing={1} style={{ alignItems: 'center' }}><ScienceOutlined color="primary" /><Typography id="media-diagnostics-heading" variant="h3" component="h2">Media diagnostics</Typography></Stack>
         <Button startIcon={<RefreshRounded />} disabled={indexLoading || Boolean(mutation)} onClick={() => { void refreshIndex(); activeResource.reload(); }}>Refresh diagnostics</Button>
       </Stack>
       <Typography variant="body2" color="text.secondary">Run fixed video and audio samples to check actual decoding, encoding and their combined path. A configured codec or listed device is not a passed diagnostic. Runs continue on the server when you leave this page.</Typography>
@@ -387,30 +387,30 @@ export function MediaDiagnosticsPanel({ currentUserId, startBlocked, onBusyChang
       {startError != null && <ErrorNotice error={startError} />}
       {pending && <Alert severity="warning">
         <Typography variant="body2">The start result has not been confirmed. The original request is retained; checking it does not start another run.</Typography>
-        {pendingProblem && <Typography variant="body2" sx={{ mt: 1 }}>The original run cannot be found or confirmed. It may have expired or been cleared by a server restart. This does not prove that it never ran. Refresh diagnostics before making a new decision.</Typography>}
-        <Button color="inherit" size="small" disabled={Boolean(mutation) || Boolean(index && pending.InstanceId !== index.InstanceId)} onClick={() => { setSelection(pending); setAwaitingLookup(false); selectedResource.reload(); }} sx={{ mt: 1 }}>Check start result</Button>
+        {pendingProblem && <Typography variant="body2" style={{ marginTop: 8 }}>The original run cannot be found or confirmed. It may have expired or been cleared by a server restart. This does not prove that it never ran. Refresh diagnostics before making a new decision.</Typography>}
+        <Button color="inherit" size="small" disabled={Boolean(mutation) || Boolean(index && pending.InstanceId !== index.InstanceId)} onClick={() => { setSelection(pending); setAwaitingLookup(false); selectedResource.reload(); }} style={{ marginTop: 8 }}>Check start result</Button>
       </Alert>}
       <Box><Button variant="contained" startIcon={mutation === 'start' ? <CircularProgress size={16} color="inherit" /> : <PlayArrowRounded />} disabled={!canStart} onClick={() => void start()}>{mutation === 'start' ? 'Requesting diagnostic...' : pending ? 'Start another diagnostic' : 'Start diagnostic'}</Button></Box>
-      {selection && <Box sx={{ borderTop: 1, borderColor: 'divider', pt: 2.5 }}>
-        <Stack direction="row" sx={{ alignItems: 'center', justifyContent: 'space-between', gap: 1.5, flexWrap: 'wrap', mb: 2 }}>
-          <Stack direction="row" spacing={1} sx={{ alignItems: 'center', flexWrap: 'wrap' }}><Typography variant="h3" component="h2">Run results</Typography>{run && <StateChip state={run.State} />}</Stack>
+      {selection && <Box style={{ borderTop: '1px solid var(--line)', paddingTop: 20 }}>
+        <Stack direction="row" style={{ alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', marginBottom: 16 }}>
+          <Stack direction="row" spacing={1} style={{ alignItems: 'center', flexWrap: 'wrap' }}><Typography variant="h3" component="h2">Run results</Typography>{run && <StateChip state={run.State} />}</Stack>
           <Stack direction="row" spacing={1}><Button size="small" startIcon={<RefreshRounded />} disabled={Boolean(mutation) || selectedResource.loading || instanceChanged} onClick={refreshRun}>Refresh run</Button>
             {run && isActive(run) && <Button size="small" color="error" startIcon={<CancelOutlined />} disabled={Boolean(mutation) || ['cancelling', 'cleanup_pending'].includes(run.State) || instanceChanged || Boolean(selectedProblem) || selectedResource.error != null || detailsOutdated} onClick={() => void cancel()}>Cancel run</Button>}</Stack>
         </Stack>
-        {(instanceChanged || selectedProblem) && <Alert severity="warning" sx={{ mb: 2 }}>This result cannot be confirmed against the current server. {instanceChanged || selectedProblem?.kind === 'instance_changed' ? 'The server instance has changed.' : 'The run is no longer available.'} Any displayed stages are historical observations.</Alert>}
-        {detailsOutdated && <Alert severity="info" sx={{ mb: 2 }}>Newer run information is available. The details below are the last recorded result; refresh this run to view the latest report.</Alert>}
-        {selectedResource.error != null && <Box sx={{ mb: 2 }}><ErrorNotice error={selectedResource.error} retry={instanceChanged ? undefined : refreshRun} /><Typography variant="body2" color="text.secondary">Automatic updates stopped. The last recorded result is retained; a read failure does not establish the run's outcome.</Typography></Box>}
-        {cancelError != null && <Box sx={{ mb: 2 }}><ErrorNotice error={cancelError} retry={refreshRun} /><Typography variant="body2" color="text.secondary">The cancellation could not be confirmed. Refresh this run before deciding again.</Typography></Box>}
+        {(instanceChanged || selectedProblem) && <Alert severity="warning" style={{ marginBottom: 16 }}>This result cannot be confirmed against the current server. {instanceChanged || selectedProblem?.kind === 'instance_changed' ? 'The server instance has changed.' : 'The run is no longer available.'} Any displayed stages are historical observations.</Alert>}
+        {detailsOutdated && <Alert severity="info" style={{ marginBottom: 16 }}>Newer run information is available. The details below are the last recorded result; refresh this run to view the latest report.</Alert>}
+        {selectedResource.error != null && <Box style={{ marginBottom: 16 }}><ErrorNotice error={selectedResource.error} retry={instanceChanged ? undefined : refreshRun} /><Typography variant="body2" color="text.secondary">Automatic updates stopped. The last recorded result is retained; a read failure does not establish the run's outcome.</Typography></Box>}
+        {cancelError != null && <Box style={{ marginBottom: 16 }}><ErrorNotice error={cancelError} retry={refreshRun} /><Typography variant="body2" color="text.secondary">The cancellation could not be confirmed. Refresh this run before deciding again.</Typography></Box>}
         {selectedResource.loading && !run && <Skeleton role="status" aria-label="Loading diagnostic run" variant="rounded" height={160} />}
-        {run && <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>{run.Mode === 'configured' ? 'Configured path with software baseline' : 'Software baseline'} · Created: {displayTime(run.CreatedAt)} · Finished: {displayTime(run.FinishedAt)}{run.Code ? ` · ${run.Code.replaceAll('_', ' ')}` : ''}</Typography>}
-        {run?.Report === null && report && <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>The latest response has no stage report. The last recorded stages for this run are retained below.</Typography>}
+        {run && <Typography variant="body2" color="text.secondary" style={{ marginBottom: 16 }}>{run.Mode === 'configured' ? 'Configured path with software baseline' : 'Software baseline'} · Created: {displayTime(run.CreatedAt)} · Finished: {displayTime(run.FinishedAt)}{run.Code ? ` · ${run.Code.replaceAll('_', ' ')}` : ''}</Typography>}
+        {run?.Report === null && report && <Typography variant="body2" color="text.secondary" style={{ marginBottom: 16 }}>The latest response has no stage report. The last recorded stages for this run are retained below.</Typography>}
         {report ? <ReportResults report={report} runState={run?.State} /> : <Typography variant="body2" color="text.secondary">No stage results have been reported. No decoding or encoding result is confirmed yet.</Typography>}
-        {(run && isActive(run)) && <Typography variant="caption" color="text.secondary" component="p" sx={{ mt: 2 }}>{selectedResource.paused ? 'Updates pause while this page is hidden.' : 'Updates every 5 seconds while this run is active.'}</Typography>}
+        {(run && isActive(run)) && <Typography variant="caption" color="text.secondary" component="p" style={{ marginTop: 16 }}>{selectedResource.paused ? 'Updates pause while this page is hidden.' : 'Updates every 5 seconds while this run is active.'}</Typography>}
       </Box>}
       {activeResource.error != null && <Box><ErrorNotice error={activeResource.error} retry={activeResource.reload} /><Typography variant="body2" color="text.secondary">The active run could not be refreshed. Its last recorded state is retained.</Typography></Box>}
-      <Box sx={{ borderTop: 1, borderColor: 'divider', pt: 2.5 }}>
+      <Box style={{ borderTop: '1px solid var(--line)', paddingTop: 20 }}>
         <Typography variant="h4" component="h3">Recent runs</Typography>
-        <Typography variant="body2" color="text.secondary" sx={{ mt: 0.75, mb: 1.5 }}>Up to 32 results are retained for 30 minutes. A server restart clears this history. Cancelled runs retain their completed stage results.</Typography>
+        <Typography variant="body2" color="text.secondary" style={{ marginTop: 6, marginBottom: 12 }}>Up to 32 results are retained for 30 minutes. A server restart clears this history. Cancelled runs retain their completed stage results.</Typography>
         {index?.Items.length === 0 && <Typography variant="body2" color="text.secondary">No retained diagnostic runs.</Typography>}
         {index && index.Items.length > 0 && <TableContainer><Table size="small" aria-label="Recent media diagnostic runs"><TableHead><TableRow><TableCell>Created</TableCell><TableCell>Scope</TableCell><TableCell>State</TableCell><TableCell align="right">Results</TableCell></TableRow></TableHead>
           <TableBody>{index.Items.map((item) => <TableRow key={item.Id} selected={selectedKey === referenceKey(runReference(item))}><TableCell>{displayTime(item.CreatedAt)}</TableCell><TableCell>{item.Mode === 'configured' ? 'Configured + software' : 'Software'}</TableCell><TableCell><StateChip state={item.State} /></TableCell><TableCell align="right"><Button size="small" disabled={Boolean(mutation)} onClick={() => { setSelection(runReference(item)); setCancelError(undefined); setAwaitingLookup(false); selectedResource.reload(); }}>View run</Button></TableCell></TableRow>)}</TableBody>

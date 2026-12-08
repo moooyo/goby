@@ -84,7 +84,7 @@ function MutationNotice({ error, password = false, deleting = false, onReload }:
       {message ? <Alert severity={error instanceof ApiError && error.code === 'last_administrator' ? 'error' : 'warning'}>
         {message}<UserMutationRequestId error={error} />
       </Alert> : <ErrorNotice error={error} />}
-      <Button color="inherit" size="small" startIcon={<RefreshRounded />} onClick={onReload} sx={{ alignSelf: 'flex-start' }}>Reload latest user</Button>
+      <Button color="inherit" size="small" startIcon={<RefreshRounded />} onClick={onReload} style={{ alignSelf: 'flex-start' }}>Reload latest user</Button>
     </Stack>;
   }
   if (isUserRevisionConflict(error) || isUnknownUserWrite(error)) {
@@ -95,7 +95,7 @@ function MutationNotice({ error, password = false, deleting = false, onReload }:
           ? 'The response could not be confirmed. The password may already have changed and existing sign-ins may have ended. Reload this user before deciding whether to reset the password again.'
           : 'The response could not be confirmed. Your changes may already have been saved. Reload this user and check the saved details before trying again.'}</Typography>
       <UserMutationRequestId error={error} />
-      <Button color="inherit" size="small" startIcon={<RefreshRounded />} onClick={onReload} sx={{ mt: 1, ml: -1 }}>Reload latest user</Button>
+      <Button color="inherit" size="small" startIcon={<RefreshRounded />} onClick={onReload} style={{ marginTop: 8, marginLeft: -8 }}>Reload latest user</Button>
     </Alert>;
   }
   if (error instanceof ApiError && error.code === 'last_administrator') return <Alert severity="error">Keep at least one enabled administrator. Give another active user administrator access before disabling this account or removing its administrator access.</Alert>;
@@ -103,7 +103,7 @@ function MutationNotice({ error, password = false, deleting = false, onReload }:
 }
 
 function UserMutationRequestId({ error }: { error: unknown }) {
-  return error instanceof ApiError && error.requestId ? <Typography variant="caption" component="div" sx={{ mt: 0.5 }}>Request ID: <span className="mono" translate="no">{error.requestId}</span></Typography> : null;
+  return error instanceof ApiError && error.requestId ? <Typography variant="caption" component="div" style={{ marginTop: 4 }}>Request ID: <span className="mono" translate="no">{error.requestId}</span></Typography> : null;
 }
 
 function Section({ title, children }: { title: string; children: ReactNode }) {
@@ -409,7 +409,7 @@ export function ManagedUserDialog({ userId, initialName, currentUserId, enabledA
                 <Section title="Limits">
                   <UserPolicyLimits policy={draft.Policy} disabled={formDisabled} error={error} errors={parsedPolicy?.errors ?? {}} onChange={changePolicy} />
                 </Section>
-                <details className="access-advanced-permissions"><summary>{t('Advanced permissions and parental controls')}</summary><Stack spacing={2} sx={{ pt: 2 }}><FeatureAccessFields restricted={draft.Policy.RestrictedFeatures} disabled={formDisabled} error={parsedPolicy?.errors['Policy.RestrictedFeatures'] ?? fieldError(error, 'Policy.RestrictedFeatures')} onChange={(value) => changePolicy('RestrictedFeatures', value)} /><UserPolicyFields policy={draft.Policy} disabled={formDisabled} error={error} errors={parsedPolicy?.errors ?? {}} onChange={changePolicy} /></Stack></details>
+                <details className="access-advanced-permissions"><summary>{t('Advanced permissions and parental controls')}</summary><Stack spacing={2} style={{ paddingTop: 16 }}><FeatureAccessFields restricted={draft.Policy.RestrictedFeatures} disabled={formDisabled} error={parsedPolicy?.errors['Policy.RestrictedFeatures'] ?? fieldError(error, 'Policy.RestrictedFeatures')} onChange={(value) => changePolicy('RestrictedFeatures', value)} /><UserPolicyFields policy={draft.Policy} disabled={formDisabled} error={error} errors={parsedPolicy?.errors ?? {}} onChange={changePolicy} /></Stack></details>
               </div>
               <div role="tabpanel" id="user-panel-profile" aria-labelledby="user-tab-profile" hidden={activeTab !== 'profile'} className="access-sheet-profile">
                 <TextField id="managed-user-name" name="Name" required fullWidth label="Name" value={draft.Name} onChange={(event) => change('Name', event.target.value)} disabled={formDisabled} autoComplete="off" error={Boolean(fieldError(error, 'Name'))} helperText={fieldError(error, 'Name')} slotProps={{ htmlInput: { autoCapitalize: 'none', spellCheck: false } }} />
@@ -424,7 +424,7 @@ export function ManagedUserDialog({ userId, initialName, currentUserId, enabledA
                 </div>
                 {lastAdministrator && <p className="users-help">{t('The last enabled administrator cannot be disabled.')}</p>}
                 {disabling && <Alert severity="warning">{isSelf ? 'Saving will end your current sign-in and disable this account.' : 'Saving will end existing sign-ins for this account and prevent it from signing in.'}</Alert>}
-                <Button variant="outlined" disabled={formDisabled || dirty || blocked} onClick={() => setEditingAvatar(true)} sx={{ justifySelf: 'start' }}>Manage avatar</Button>
+                <Button variant="outlined" disabled={formDisabled || dirty || blocked} onClick={() => setEditingAvatar(true)} style={{ justifySelf: 'start' }}>Manage avatar</Button>
                 {dirty && <p className="users-help">{t('Save or discard account changes before editing the avatar.')}</p>}
               </div>
               <div role="tabpanel" id="user-panel-devices" aria-labelledby="user-tab-devices" hidden={activeTab !== 'devices'}>
@@ -439,7 +439,7 @@ export function ManagedUserDialog({ userId, initialName, currentUserId, enabledA
                 }}>
                   <PasswordField id="reset-user-password" fullWidth label="New password" value={password} disabled={passwordDisabled} onChange={(event) => setPassword(event.target.value)} autoComplete="new-password" error={passwordTooLong || Boolean(passwordFieldError)} helperText={passwordTooLong ? 'Use at most 72 UTF-8 bytes for the password.' : passwordFieldError ?? 'Use a nonempty password of at most 72 UTF-8 bytes. Some characters use more than one byte.'} />
                   <PasswordField id="reset-user-confirm-password" fullWidth label="Confirm new password" value={passwordConfirmation} disabled={passwordDisabled} onChange={(event) => setPasswordConfirmation(event.target.value)} autoComplete="new-password" error={passwordMismatch} helperText={passwordMismatch ? 'The passwords do not match.' : 'Resetting the password ends all logins for this account.'} />
-                  <Button variant="outlined" onClick={() => setConfirming('password')} disabled={cannotResetPassword} startIcon={<LockResetRounded />} sx={{ alignSelf: 'flex-start' }}>Reset password</Button>
+                  <Button variant="outlined" onClick={() => setConfirming('password')} disabled={cannotResetPassword} startIcon={<LockResetRounded />} style={{ alignSelf: 'flex-start' }}>Reset password</Button>
                   <div className="users-password-secondary">
                     <Button variant="outlined" onClick={() => setEditingCredentials(true)} disabled={passwordDisabled || passwordDirty}>Manage local credentials</Button>
                     <p className="users-help">{t('Manage local-network sign-in and the separate client profile lock.')}</p>

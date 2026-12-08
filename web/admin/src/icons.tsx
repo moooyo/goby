@@ -1,10 +1,8 @@
-import { forwardRef, useId, type CSSProperties, type ReactNode, type SVGProps } from 'react';
+import { forwardRef, useId, type ReactNode, type SVGProps } from 'react';
 
-export type IconSx = Record<string, unknown> | readonly (Record<string, unknown> | false | undefined)[];
 export interface IconProps extends Omit<SVGProps<SVGSVGElement>, 'color'> {
   fontSize?: 'inherit' | 'small' | 'medium' | 'large' | number | string;
   color?: string;
-  sx?: IconSx;
   titleAccess?: string;
 }
 
@@ -100,27 +98,6 @@ function colorValue(value: unknown): string | undefined {
   return typeof value === 'string' ? palette[value] ?? value : undefined;
 }
 
-function sxStyle(sx: IconSx | undefined): CSSProperties {
-  const result: Record<string, unknown> = {};
-  const sources = Array.isArray(sx) ? sx : [sx];
-  const aliases: Record<string, string[]> = {
-    m: ['margin'], mx: ['marginLeft', 'marginRight'], my: ['marginTop', 'marginBottom'], mt: ['marginTop'], mr: ['marginRight'], mb: ['marginBottom'], ml: ['marginLeft'],
-    p: ['padding'], px: ['paddingLeft', 'paddingRight'], py: ['paddingTop', 'paddingBottom'], pt: ['paddingTop'], pr: ['paddingRight'], pb: ['paddingBottom'], pl: ['paddingLeft'],
-    bgcolor: ['backgroundColor'],
-  };
-  for (const source of sources) {
-    if (!source || typeof source !== 'object') continue;
-    for (const [key, value] of Object.entries(source)) {
-      if (value == null || typeof value === 'object' || key.startsWith('&') || key.startsWith('@')) continue;
-      const keys = aliases[key] ?? [key];
-      const resolved = key === 'color' || key === 'bgcolor' || key === 'backgroundColor' ? colorValue(value)
-        : /^(m|p)([trblxy])?$/.test(key) && typeof value === 'number' ? value * 8 : value;
-      for (const name of keys) result[name] = resolved;
-    }
-  }
-  return result as CSSProperties;
-}
-
 function sizeValue(fontSize: IconProps['fontSize']): string | number {
   if (fontSize === 'inherit') return '1em';
   if (fontSize === 'small') return 18;
@@ -129,14 +106,14 @@ function sizeValue(fontSize: IconProps['fontSize']): string | number {
 }
 
 function createIcon(name: IconName, displayName: string) {
-  const Component = forwardRef<SVGSVGElement, IconProps>(function LineIcon({ fontSize, color, sx, titleAccess, className = '', style, children, ...props }, ref) {
+  const Component = forwardRef<SVGSVGElement, IconProps>(function LineIcon({ fontSize, color, titleAccess, className = '', style, children, ...props }, ref) {
     const titleId = useId();
     const size = sizeValue(fontSize);
     const accessible = Boolean(titleAccess || props['aria-label'] || props['aria-labelledby']);
     return <svg ref={ref} viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round"
       focusable="false" aria-hidden={accessible ? undefined : true} role={accessible ? 'img' : undefined} aria-labelledby={titleAccess ? titleId : undefined}
       className={`goby-icon MuiSvgIcon-root${fontSize ? ` MuiSvgIcon-fontSize${String(fontSize).charAt(0).toUpperCase()}${String(fontSize).slice(1)}` : ''} ${className}`.trim()}
-      style={{ display: 'inline-block', flexShrink: 0, fontSize: size, color: colorValue(color), verticalAlign: 'middle', ...sxStyle(sx), ...style }} {...props}>
+      style={{ display: 'inline-block', flexShrink: 0, fontSize: size, color: colorValue(color), verticalAlign: 'middle', ...style }} {...props}>
       {titleAccess && <title id={titleId}>{titleAccess}</title>}{paths[name]}{children}
     </svg>;
   });

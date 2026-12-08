@@ -120,9 +120,9 @@ export function RuntimeSettingsFields({ settings, draft, disabled, stale, errors
         <div><dt>{t(stale ? 'Last confirmed requested directory' : 'Requested directory · next restart')}</dt><dd>{settings.MetadataDir.Desired ? <span translate="no">{settings.MetadataDir.Desired}</span> : t('Disabled (in-place beside media)')}</dd></div>
         <div><dt>{t('Active metadata directory')}</dt><dd>{settings.MetadataDir.Active === null ? t('No active metadata directory reported') : settings.MetadataDir.Active ? <span translate="no">{settings.MetadataDir.Active}</span> : t('Disabled (in-place beside media)')}</dd></div>
       </dl>
-      {onBackups && <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.5, pt: 0.5 }}>
+      {onBackups && <Box style={{ display: 'flex', flexDirection: 'column', gap: 4, paddingTop: 4 }}>
         <Typography variant="caption" color="text.secondary">Before switching or disabling the detached metadata directory, you can synchronize files with media directories or export a backup archive on the Backups &amp; restore page.</Typography>
-        <Button type="button" sx={{ alignSelf: 'flex-start', px: 0, minHeight: 32 }} endIcon={<ArrowForwardRounded />} disabled={disabled} onClick={onBackups}>Open Backups &amp; restore</Button>
+        <Button type="button" style={{ alignSelf: 'flex-start', paddingLeft: 0, paddingRight: 0, minHeight: 32 }} endIcon={<ArrowForwardRounded />} disabled={disabled} onClick={onBackups}>Open Backups &amp; restore</Button>
       </Box>}
     </SettingsGroup>
     {issue('Runtime') && <Alert severity="error">{issue('Runtime')}</Alert>}
@@ -130,7 +130,7 @@ export function RuntimeSettingsFields({ settings, draft, disabled, stale, errors
 
   if (section === 'network') return <>
     <SettingsGroup title="HTTP listener" description="Saved changes update the desired listener and require a service restart. The active listener continues serving this session until then.">
-      {settings.Network.RestartRequired && <Alert severity="warning">{t('The saved listener requires a service restart.')} {settings.Network.ReconnectURL ? <>{t('Reconnect after the restart at')} <Box component="span" className="mono" sx={{ overflowWrap: 'anywhere' }}>{settings.Network.ReconnectURL}</Box>.</> : t('Reconnect after the restart using the configured server address.')}</Alert>}
+      {settings.Network.RestartRequired && <Alert severity="warning">{t('The saved listener requires a service restart.')} {settings.Network.ReconnectURL ? <>{t('Reconnect after the restart at')} <Box component="span" className="mono" style={{ overflowWrap: 'anywhere' }}>{settings.Network.ReconnectURL}</Box>.</> : t('Reconnect after the restart using the configured server address.')}</Alert>}
       <div className="settings-form-rows">
         {(['BindHost', 'HttpPort'] as const).map((field) => {
           const label = field === 'BindHost' ? 'Bind address' : 'HTTP port';
@@ -153,9 +153,9 @@ export function RuntimeSettingsFields({ settings, draft, disabled, stale, errors
     </SettingsGroup>
 
     <SettingsGroup title="Host telemetry & storage sampling" description="Control on-demand host CPU/memory telemetry and media volume capacity probing for the dashboard. Changes take effect immediately without restarting. Media volume capacity sampling is disabled by default to avoid waking sleeping NAS hard drives.">
-      <Box component="section" aria-label={t('Host status telemetry')} sx={{ pb: 1.5 }}>
-        <Stack direction="row" sx={{ alignItems: 'center', flexWrap: 'wrap', gap: 1, mb: 1.25 }}>
-          <Typography variant="body2" sx={{ fontWeight: 600 }}>Host status telemetry</Typography>
+      <Box component="section" aria-label={t('Host status telemetry')} style={{ paddingBottom: 12 }}>
+        <Stack direction="row" style={{ alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}>
+          <Typography variant="body2" style={{ fontWeight: 600 }}>Host status telemetry</Typography>
           <SettingsSource source={settings.Sources.HostStatusEnabled} />
         </Stack>
         <div className="settings-transcoding-override"><OverrideMode name="Host status telemetry" override={hostStatusEnabled.override} disabled={disabled} onChange={(override) => onChange({ ...draft, HostStatusEnabled: { ...hostStatusEnabled, override } })} /></div>
@@ -169,13 +169,13 @@ export function RuntimeSettingsFields({ settings, draft, disabled, stale, errors
         {issue('Runtime.HostStatusEnabled') && <Alert severity="error">{issue('Runtime.HostStatusEnabled')}</Alert>}
       </Box>
 
-      <Box component="section" aria-label={t('Media volume capacity sampling')} sx={{ pt: 2, borderTop: '1px solid var(--line)' }}>
-        <Stack direction="row" sx={{ alignItems: 'center', flexWrap: 'wrap', gap: 1, mb: 1.25 }}>
-          <Typography variant="body2" sx={{ fontWeight: 600 }}>Media volume capacity sampling</Typography>
+      <Box component="section" aria-label={t('Media volume capacity sampling')} style={{ paddingTop: 16, borderTop: '1px solid var(--line)' }}>
+        <Stack direction="row" style={{ alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}>
+          <Typography variant="body2" style={{ fontWeight: 600 }}>Media volume capacity sampling</Typography>
           <SettingsSource source={settings.Sources.HostStatusMediaStorage} />
         </Stack>
         <div className="settings-transcoding-override"><OverrideMode name="Media volume capacity sampling" override={hostStatusMediaStorage.override} disabled={disabled} onChange={(override) => onChange({ ...draft, HostStatusMediaStorage: { ...hostStatusMediaStorage, override } })} /></div>
-        {!hostStatusEnabledValue && <Alert severity="info" sx={{ mb: 1 }}>Host status telemetry is currently disabled, so media volume capacity sampling will not take effect until host status telemetry is enabled.</Alert>}
+        {!hostStatusEnabledValue && <Alert severity="info" style={{ marginBottom: 8 }}>Host status telemetry is currently disabled, so media volume capacity sampling will not take effect until host status telemetry is enabled.</Alert>}
         <div className="settings-transcoding-toggle">
           <FormControlLabel control={<Switch className="settings-transcoding-switch" checked={hostStatusMediaStorageValue} disabled={disabled || !hostStatusMediaStorage.override} slotProps={{ input: { 'aria-label': t('Sample media volume capacity'), 'aria-describedby': 'runtime-host-status-media-storage-description' } }} onChange={(event) => onChange({ ...draft, HostStatusMediaStorage: { ...hostStatusMediaStorage, value: event.target.checked } })} />} label={<Box><Typography variant="body2">Sample media volume capacity</Typography><Typography id="runtime-host-status-media-storage-description" variant="caption" color="text.secondary" component="div">Query configured media root mount capacity via stat/statfs during telemetry refreshes. Disabled by default to avoid waking sleeping NAS hard drives.</Typography></Box>} />
         </div>
@@ -205,8 +205,8 @@ export function RuntimeSettingsFields({ settings, draft, disabled, stale, errors
         <TextField className="settings-touch-field" fullWidth label="Audio boost when downmixing" value={policyValue.DownMixAudioBoost} disabled={policyDisabled} onChange={(event) => changePolicy({ DownMixAudioBoost: event.target.value })} error={Boolean(issue('Runtime.Transcoding.DownMixAudioBoost'))} helperText={issue('Runtime.Transcoding.DownMixAudioBoost') ?? '0.1–10. A value of 1 keeps the original volume. Only applies to surround-to-stereo encoding.'} slotProps={{ htmlInput: { inputMode: 'decimal', maxLength: 32 } }} />
       </div>
       {issue('Runtime.Transcoding') && <Alert severity="error">{issue('Runtime.Transcoding')}</Alert>}
-      <Box component="section" aria-label={t('Video transcoding')} sx={{ mt: 2, pt: 2, borderTop: '1px solid var(--line)' }}>
-        <Stack direction="row" sx={{ alignItems: 'center', flexWrap: 'wrap', gap: 1, mb: 1.25 }}><Typography variant="body2" sx={{ fontWeight: 600 }}>Video transcoding</Typography><SettingsSource source={settings.Sources.EnableVideoPlaybackTranscoding} /></Stack>
+      <Box component="section" aria-label={t('Video transcoding')} style={{ marginTop: 16, paddingTop: 16, borderTop: '1px solid var(--line)' }}>
+        <Stack direction="row" style={{ alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}><Typography variant="body2" style={{ fontWeight: 600 }}>Video transcoding</Typography><SettingsSource source={settings.Sources.EnableVideoPlaybackTranscoding} /></Stack>
         <div className="settings-transcoding-override"><OverrideMode name="Video transcoding" override={videoTranscoding.override} disabled={disabled} onChange={(override) => onChange({ ...draft, EnableVideoPlaybackTranscoding: { ...videoTranscoding, override } })} /></div>
         <div className="settings-transcoding-toggle"><FormControlLabel control={<Switch className="settings-transcoding-switch" checked={videoTranscodingValue} disabled={disabled || !videoTranscoding.override} slotProps={{ input: { 'aria-label': t('Allow video transcoding'), 'aria-describedby': 'transcoding-video-playback-transcoding-description' } }} onChange={(event) => onChange({ ...draft, EnableVideoPlaybackTranscoding: { ...videoTranscoding, value: event.target.checked } })} />} label={<Box><Typography variant="body2">Allow video transcoding</Typography><Typography id="transcoding-video-playback-transcoding-description" variant="caption" color="text.secondary" component="div">Turn off to disable video re-encoding server-wide and stop active video transcoding jobs immediately. Direct play, container remuxing, and audio-only transcoding remain available when enabled.</Typography></Box>} /></div>
         <dl className="settings-confirmed-values">
@@ -215,8 +215,8 @@ export function RuntimeSettingsFields({ settings, draft, disabled, stale, errors
         </dl>
         {issue('Runtime.EnableVideoPlaybackTranscoding') && <Alert severity="error">{issue('Runtime.EnableVideoPlaybackTranscoding')}</Alert>}
       </Box>
-      <Box component="section" aria-label={t('Audio transcoding')} sx={{ mt: 2, pt: 2, borderTop: '1px solid var(--line)' }}>
-        <Stack direction="row" sx={{ alignItems: 'center', flexWrap: 'wrap', gap: 1, mb: 1.25 }}><Typography variant="body2" sx={{ fontWeight: 600 }}>Audio transcoding</Typography><SettingsSource source={settings.Sources.EnableAudioPlaybackTranscoding} /></Stack>
+      <Box component="section" aria-label={t('Audio transcoding')} style={{ marginTop: 16, paddingTop: 16, borderTop: '1px solid var(--line)' }}>
+        <Stack direction="row" style={{ alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}><Typography variant="body2" style={{ fontWeight: 600 }}>Audio transcoding</Typography><SettingsSource source={settings.Sources.EnableAudioPlaybackTranscoding} /></Stack>
         <div className="settings-transcoding-override"><OverrideMode name="Audio transcoding" override={audioTranscoding.override} disabled={disabled} onChange={(override) => onChange({ ...draft, EnableAudioPlaybackTranscoding: { ...audioTranscoding, override } })} /></div>
         <div className="settings-transcoding-toggle"><FormControlLabel control={<Switch className="settings-transcoding-switch" checked={audioTranscodingValue} disabled={disabled || !audioTranscoding.override} slotProps={{ input: { 'aria-label': t('Allow audio transcoding'), 'aria-describedby': 'transcoding-audio-playback-transcoding-description' } }} onChange={(event) => onChange({ ...draft, EnableAudioPlaybackTranscoding: { ...audioTranscoding, value: event.target.checked } })} />} label={<Box><Typography variant="body2">Allow audio transcoding</Typography><Typography id="transcoding-audio-playback-transcoding-description" variant="caption" color="text.secondary" component="div">Turn off to disable audio re-encoding server-wide and stop active audio transcoding jobs immediately. Keeping this enabled while disabling video transcoding allows browser playback of AC3/DTS tracks with video stream copy.</Typography></Box>} /></div>
         <dl className="settings-confirmed-values">
@@ -225,8 +225,8 @@ export function RuntimeSettingsFields({ settings, draft, disabled, stale, errors
         </dl>
         {issue('Runtime.EnableAudioPlaybackTranscoding') && <Alert severity="error">{issue('Runtime.EnableAudioPlaybackTranscoding')}</Alert>}
       </Box>
-      <Box component="section" aria-label={t('Container remuxing')} sx={{ mt: 2, pt: 2, borderTop: '1px solid var(--line)' }}>
-        <Stack direction="row" sx={{ alignItems: 'center', flexWrap: 'wrap', gap: 1, mb: 1.25 }}><Typography variant="body2" sx={{ fontWeight: 600 }}>Container remuxing</Typography><SettingsSource source={settings.Sources.EnablePlaybackRemuxing} /></Stack>
+      <Box component="section" aria-label={t('Container remuxing')} style={{ marginTop: 16, paddingTop: 16, borderTop: '1px solid var(--line)' }}>
+        <Stack direction="row" style={{ alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}><Typography variant="body2" style={{ fontWeight: 600 }}>Container remuxing</Typography><SettingsSource source={settings.Sources.EnablePlaybackRemuxing} /></Stack>
         <div className="settings-transcoding-override"><OverrideMode name="Container remuxing" override={playbackRemuxing.override} disabled={disabled} onChange={(override) => onChange({ ...draft, EnablePlaybackRemuxing: { ...playbackRemuxing, override } })} /></div>
         <div className="settings-transcoding-toggle"><FormControlLabel control={<Switch className="settings-transcoding-switch" checked={playbackRemuxingValue} disabled={disabled || !playbackRemuxing.override} slotProps={{ input: { 'aria-label': t('Allow container remuxing (stream copy)'), 'aria-describedby': 'transcoding-playback-remuxing-description' } }} onChange={(event) => onChange({ ...draft, EnablePlaybackRemuxing: { ...playbackRemuxing, value: event.target.checked } })} />} label={<Box><Typography variant="body2">Allow container remuxing (stream copy)</Typography><Typography id="transcoding-playback-remuxing-description" variant="caption" color="text.secondary" component="div">Allow repackaging compatible streams without re-encoding. Enabled by default so remuxing still works when transcoding is disabled.</Typography></Box>} /></div>
         <dl className="settings-confirmed-values">
@@ -235,8 +235,8 @@ export function RuntimeSettingsFields({ settings, draft, disabled, stale, errors
         </dl>
         {issue('Runtime.EnablePlaybackRemuxing') && <Alert severity="error">{issue('Runtime.EnablePlaybackRemuxing')}</Alert>}
       </Box>
-      <Box component="section" aria-label={t('Automatic HLS throttling')} sx={{ mt: 2, pt: 2, borderTop: '1px solid var(--line)' }}>
-        <Stack direction="row" sx={{ alignItems: 'center', flexWrap: 'wrap', gap: 1, mb: 1.25 }}><Typography variant="body2" sx={{ fontWeight: 600 }}>Automatic HLS throttling</Typography><SettingsSource source={settings.Sources.EnableThrottling} /></Stack>
+      <Box component="section" aria-label={t('Automatic HLS throttling')} style={{ marginTop: 16, paddingTop: 16, borderTop: '1px solid var(--line)' }}>
+        <Stack direction="row" style={{ alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}><Typography variant="body2" style={{ fontWeight: 600 }}>Automatic HLS throttling</Typography><SettingsSource source={settings.Sources.EnableThrottling} /></Stack>
         <div className="settings-transcoding-override"><OverrideMode name="Automatic HLS throttling" override={throttling.override} disabled={disabled} onChange={(override) => onChange({ ...draft, EnableThrottling: { ...throttling, override } })} /></div>
         <div className="settings-transcoding-toggle"><FormControlLabel control={<Switch className="settings-transcoding-switch" checked={throttlingValue} disabled={disabled || !throttling.override} slotProps={{ input: { 'aria-label': t('Enable automatic HLS throttling'), 'aria-describedby': 'transcoding-throttling-description' } }} onChange={(event) => onChange({ ...draft, EnableThrottling: { ...throttling, value: event.target.checked } })} />} label={<Box><Typography variant="body2">Enable automatic HLS throttling</Typography><Typography id="transcoding-throttling-description" variant="caption" color="text.secondary" component="div">For file HLS video transcoding with reported playback progress, wait when enough output is buffered and resume as playback advances. Pending segment requests can continue after a short bounded wait. Applies to new HLS playback sessions.</Typography></Box>} /></div>
         <dl className="settings-confirmed-values">
@@ -245,8 +245,8 @@ export function RuntimeSettingsFields({ settings, draft, disabled, stale, errors
         </dl>
         {issue('Runtime.EnableThrottling') && <Alert severity="error">{issue('Runtime.EnableThrottling')}</Alert>}
       </Box>
-      <Box component="section" aria-label={t('Generated HLS seek windows')} sx={{ mt: 2, pt: 2, borderTop: '1px solid var(--line)' }}>
-        <Stack direction="row" sx={{ alignItems: 'center', flexWrap: 'wrap', gap: 1, mb: 1.25 }}><Typography variant="body2" sx={{ fontWeight: 600 }}>Generated HLS seek windows</Typography><SettingsSource source={settings.Sources.GeneratedHLSWindows} /></Stack>
+      <Box component="section" aria-label={t('Generated HLS seek windows')} style={{ marginTop: 16, paddingTop: 16, borderTop: '1px solid var(--line)' }}>
+        <Stack direction="row" style={{ alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}><Typography variant="body2" style={{ fontWeight: 600 }}>Generated HLS seek windows</Typography><SettingsSource source={settings.Sources.GeneratedHLSWindows} /></Stack>
         <div className="settings-transcoding-override"><OverrideMode name="Generated HLS seek windows" override={generatedWindows.override} disabled={disabled} onChange={(override) => onChange({ ...draft, GeneratedHLSWindows: { ...generatedWindows, override } })} /></div>
         <div className="settings-transcoding-toggle"><FormControlLabel control={<Switch className="settings-transcoding-switch" checked={generatedWindowsValue} disabled={disabled || !generatedWindows.override} slotProps={{ input: { 'aria-label': t('Enable generated HLS seek windows'), 'aria-describedby': 'transcoding-generated-windows-description' } }} onChange={(event) => onChange({ ...draft, GeneratedHLSWindows: { ...generatedWindows, value: event.target.checked } })} />} label={<Box><Typography variant="body2">Enable generated HLS seek windows</Typography><Typography id="transcoding-generated-windows-description" variant="caption" color="text.secondary" component="div">Serve bounded on-demand HLS segments for distant seeks instead of transcoding from the start of the file. Applies to new HLS playback sessions.</Typography></Box>} /></div>
         <dl className="settings-confirmed-values">
@@ -255,8 +255,8 @@ export function RuntimeSettingsFields({ settings, draft, disabled, stale, errors
         </dl>
         {issue('Runtime.GeneratedHLSWindows') && <Alert severity="error">{issue('Runtime.GeneratedHLSWindows')}</Alert>}
       </Box>
-      <Box component="section" aria-label={t('ASS to plain text')} sx={{ mt: 2, pt: 2, borderTop: '1px solid var(--line)' }}>
-        <Stack direction="row" sx={{ alignItems: 'center', flexWrap: 'wrap', gap: 1, mb: 1.25 }}><Typography variant="body2" sx={{ fontWeight: 600 }}>ASS to plain text</Typography><SettingsSource source={settings.Sources.SubtitleOptions} /></Stack>
+      <Box component="section" aria-label={t('ASS to plain text')} style={{ marginTop: 16, paddingTop: 16, borderTop: '1px solid var(--line)' }}>
+        <Stack direction="row" style={{ alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}><Typography variant="body2" style={{ fontWeight: 600 }}>ASS to plain text</Typography><SettingsSource source={settings.Sources.SubtitleOptions} /></Stack>
         <div className="settings-transcoding-override"><OverrideMode name="ASS to plain text" override={subtitles.override} disabled={disabled} onChange={(override) => onChange({ ...draft, SubtitleOptions: { ...subtitles, override } })} /></div>
         <div className="settings-transcoding-toggle"><FormControlLabel control={<Switch className="settings-transcoding-switch" checked={subtitleValue.AllowAssToText} disabled={disabled || !subtitles.override} slotProps={{ input: { 'aria-label': t('Allow ASS to plain text conversion'), 'aria-describedby': 'transcoding-ass-text-description' } }} onChange={(event) => onChange({ ...draft, SubtitleOptions: { ...subtitles, value: { AllowAssToText: event.target.checked } } })} />} label={<Box><Typography variant="body2">Allow ASS to plain text conversion</Typography><Typography id="transcoding-ass-text-description" variant="caption" color="text.secondary" component="div">During playback negotiation, allow ASS subtitles in plain text formats. Plain text removes ASS styling; ASS delivery retains styling.</Typography></Box>} /></div>
         <dl className="settings-confirmed-values">
@@ -278,7 +278,7 @@ export function RuntimeSettingsFields({ settings, draft, disabled, stale, errors
           <span className="settings-device-radio" aria-hidden="true" /><span><strong>{t('Software only (CPU)')}</strong><code>libx264 · libx265</code><small>{t('GPU filters require a selected device')}</small></span>
         </button>
       </div>
-      <Stack direction="row" sx={{ alignItems: 'center', flexWrap: 'wrap', gap: 1.5 }}>
+      <Stack direction="row" style={{ alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
         <OverrideMode name="Hardware acceleration" override={draft.Hardware.override} disabled={disabled} onChange={(override) => onChange({ ...draft, Hardware: { ...draft.Hardware, override } })} />
         {hardwareMatchesSaved && <Chip size="small" icon={settings.Hardware.Available ? <CheckCircleRounded /> : undefined} color={settings.Hardware.Available ? 'success' : 'warning'} label={settings.Hardware.Available ? 'Selected processing available' : 'Selected processing unavailable'} />}
         {!hardwareMatchesSaved && <Chip size="small" label="Availability checked after saving" />}
@@ -309,8 +309,8 @@ export function RuntimeSettingsFields({ settings, draft, disabled, stale, errors
         })}
       </div>
       {issue('Runtime.CodecConfigurations') && <Alert severity="error">{issue('Runtime.CodecConfigurations')}</Alert>}
-      <Box component="section" aria-label={t('Video profile limits')} sx={{ mt: 2, pt: 2, borderTop: '1px solid var(--line)' }}>
-        <Stack direction="row" sx={{ alignItems: 'center', flexWrap: 'wrap', gap: 1, mb: 1.25 }}><Typography variant="body2" sx={{ fontWeight: 600 }}>Video profile limits</Typography><SettingsSource source={settings.Sources.CodecProfileLimits} /></Stack>
+      <Box component="section" aria-label={t('Video profile limits')} style={{ marginTop: 16, paddingTop: 16, borderTop: '1px solid var(--line)' }}>
+        <Stack direction="row" style={{ alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}><Typography variant="body2" style={{ fontWeight: 600 }}>Video profile limits</Typography><SettingsSource source={settings.Sources.CodecProfileLimits} /></Stack>
         <Typography variant="caption" color="text.secondary">Limit profiles for new encoding plans. A compatible lower profile can still be selected. Existing playback retains its chosen profile.</Typography>
         <div className="settings-transcoding-override"><OverrideMode name="Video profile limits" override={profileLimits.override} disabled={disabled} onChange={(override) => onChange({ ...draft, CodecProfileLimits: { ...profileLimits, override } })} /></div>
         <div className="settings-form-rows">
@@ -328,8 +328,8 @@ export function RuntimeSettingsFields({ settings, draft, disabled, stale, errors
     <SettingsGroup title="Threads per job" description="Retain the existing Goby job thread limit. Each software encoder can inherit this limit or use its own automatic or manual thread setting." source={settings.Sources.Threads} currentValue={settings.Effective.Threads === 0 ? 'Automatic' : String(settings.Effective.Threads)} defaultValue={settings.Defaults.Threads === 0 ? 'Automatic' : String(settings.Defaults.Threads)} stale={stale}>
       <OverrideMode name="Threads per job" override={draft.Threads.override} disabled={disabled} onChange={(override) => onChange({ ...draft, Threads: { ...draft.Threads, override } })} />
       <TextField label="Threads per job" value={draft.Threads.override ? draft.Threads.value : settings.Defaults.Threads === 0 ? 'Automatic' : String(settings.Defaults.Threads)} disabled={disabled || !draft.Threads.override} onChange={(event) => onChange({ ...draft, Threads: { ...draft.Threads, value: event.target.value } })} error={Boolean(issue('Runtime.Threads'))} helperText={issue('Runtime.Threads') ?? '1–64. Used by encoders that select the job thread limit.'} slotProps={{ htmlInput: { inputMode: 'numeric', maxLength: 10 } }} />
-      <Box component="section" aria-label={t('Image extraction threads')} sx={{ mt: 2, pt: 2, borderTop: '1px solid var(--line)' }}>
-        <Stack direction="row" sx={{ alignItems: 'center', flexWrap: 'wrap', gap: 1, mb: 1.25 }}><Typography variant="body2" sx={{ fontWeight: 600 }}>Image extraction threads</Typography><SettingsSource source={settings.Sources.ExtractionThreadCount} /></Stack>
+      <Box component="section" aria-label={t('Image extraction threads')} style={{ marginTop: 16, paddingTop: 16, borderTop: '1px solid var(--line)' }}>
+        <Stack direction="row" style={{ alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}><Typography variant="body2" style={{ fontWeight: 600 }}>Image extraction threads</Typography><SettingsSource source={settings.Sources.ExtractionThreadCount} /></Stack>
         <div className="settings-transcoding-override"><OverrideMode name="Image extraction threads" override={extractionThreads.override} disabled={disabled} onChange={(override) => onChange({ ...draft, ExtractionThreadCount: { ...extractionThreads, override } })} /></div>
         <TextField className="settings-touch-field" fullWidth label="Image extraction thread preference" value={extractionThreads.override ? extractionThreads.value : String(settings.Defaults.ExtractionThreadCount)} disabled={disabled || !extractionThreads.override} onChange={(event) => onChange({ ...draft, ExtractionThreadCount: { ...extractionThreads, value: event.target.value } })} error={Boolean(issue('Runtime.ExtractionThreadCount'))} helperText={issue('Runtime.ExtractionThreadCount') ?? 'Thread preference for the next preview thumbnail extraction. Use 0–16; 0 or a value at least the available logical processor count lets FFmpeg choose automatically.'} slotProps={{ htmlInput: { inputMode: 'numeric', maxLength: 10 } }} />
         <dl className="settings-confirmed-values">
@@ -368,17 +368,17 @@ export function RuntimeSettingsFields({ settings, draft, disabled, stale, errors
       {(['SoftwareToneMapping', 'VulkanToneMapping'] as const).map((field) => {
         const label = field === 'SoftwareToneMapping' ? 'Software tone mapping' : 'Vulkan tone mapping';
         const value = draft[field].override ? draft[field].value : settings.Defaults[field];
-        return <Box key={field} component="section" aria-label={label} sx={{ pb: 1.5 }}>
-          <Stack direction="row" sx={{ alignItems: 'center', flexWrap: 'wrap', gap: 1, mb: 1.25 }}><Typography variant="body2" sx={{ fontWeight: 600 }}>{label}</Typography><SettingsSource source={settings.Sources[field]} /><Typography variant="caption" color="text.secondary">{stale ? 'Last confirmed' : 'Current'}: {settings.Effective[field] ? 'Enabled' : 'Disabled'}</Typography></Stack>
-          <Stack direction="row" sx={{ alignItems: 'center', flexWrap: 'wrap', gap: 1.5 }}>
+        return <Box key={field} component="section" aria-label={label} style={{ paddingBottom: 12 }}>
+          <Stack direction="row" style={{ alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}><Typography variant="body2" style={{ fontWeight: 600 }}>{label}</Typography><SettingsSource source={settings.Sources[field]} /><Typography variant="caption" color="text.secondary">{stale ? 'Last confirmed' : 'Current'}: {settings.Effective[field] ? 'Enabled' : 'Disabled'}</Typography></Stack>
+          <Stack direction="row" style={{ alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
             <OverrideMode name={label} override={draft[field].override} disabled={disabled} onChange={(override) => onChange({ ...draft, [field]: { ...draft[field], override } })} />
-            <FormControlLabel sx={{ m: 0 }} control={<Switch className="settings-transcoding-switch" checked={value} disabled={disabled || !draft[field].override} onChange={(event) => onChange({ ...draft, [field]: { ...draft[field], value: event.target.checked } })} />} label={'Enable ' + label.toLowerCase()} />
+            <FormControlLabel style={{ margin: 0 }} control={<Switch className="settings-transcoding-switch" checked={value} disabled={disabled || !draft[field].override} onChange={(event) => onChange({ ...draft, [field]: { ...draft[field], value: event.target.checked } })} />} label={'Enable ' + label.toLowerCase()} />
           </Stack>
-          {issue('Runtime.' + field) && <Alert severity="error" sx={{ mt: 1 }}>{issue('Runtime.' + field)}</Alert>}
+          {issue('Runtime.' + field) && <Alert severity="error" style={{ marginTop: 8 }}>{issue('Runtime.' + field)}</Alert>}
         </Box>;
       })}
-      <Box component="section" aria-label={t('Software tone mapping parameters')} sx={{ pt: 2, borderTop: '1px solid var(--line)' }}>
-        <Stack direction="row" sx={{ alignItems: 'center', flexWrap: 'wrap', gap: 1, mb: 1.25 }}><Typography variant="body2" sx={{ fontWeight: 600 }}>Software tone mapping parameters</Typography><SettingsSource source={settings.Sources.SoftwareToneMapOptions} /></Stack>
+      <Box component="section" aria-label={t('Software tone mapping parameters')} style={{ paddingTop: 16, borderTop: '1px solid var(--line)' }}>
+        <Stack direction="row" style={{ alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}><Typography variant="body2" style={{ fontWeight: 600 }}>Software tone mapping parameters</Typography><SettingsSource source={settings.Sources.SoftwareToneMapOptions} /></Stack>
         <div className="settings-transcoding-override"><OverrideMode name="Software tone mapping parameters" override={toneOptions.override} disabled={disabled} onChange={(override) => onChange({ ...draft, SoftwareToneMapOptions: { ...toneOptions, override } })} /></div>
         {!softwareToneMapping && <Typography variant="caption" color="text.secondary">Software tone mapping is disabled in the selected preferences. Its parameters apply when it is enabled.</Typography>}
         <div className="settings-form-rows">

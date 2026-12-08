@@ -76,7 +76,7 @@ function MetadataDiscardDialog({ reload, onKeep, onDiscard }: { reload: boolean;
           {reload ? 'Reloading replaces this draft with the latest saved metadata. Your unsaved changes will be lost.' : 'Your metadata changes have not been saved. Keep editing to finish them, or discard this draft.'}
         </Typography>
       </DialogContent>
-      <DialogActions sx={{ px: 3, pb: 2.5, gap: 1, flexWrap: 'wrap' }}>
+      <DialogActions style={{ paddingLeft: 24, paddingRight: 24, paddingBottom: 20, gap: 8, flexWrap: 'wrap' }}>
         <Button type="button" onClick={onKeep} autoFocus color="secondary">Keep editing</Button>
         <Button type="button" onClick={onDiscard} color="error" variant="contained">{reload ? 'Discard draft and reload' : 'Discard changes'}</Button>
       </DialogActions>
@@ -90,7 +90,7 @@ function MetadataImagesDraftDialog({ saving, disabled, onKeep, onDiscard, onSave
   return <Dialog open role="alertdialog" onClose={saving ? undefined : onKeep} fullWidth maxWidth="xs" aria-labelledby="metadata-images-draft-title" aria-describedby="metadata-images-draft-description">
     <DialogTitle id="metadata-images-draft-title">Edit images with unsaved metadata?</DialogTitle>
     <DialogContent><Typography id="metadata-images-draft-description" color="text.secondary">Save your metadata to use its latest provider match for images, or discard the draft and use the saved metadata. Keep editing preserves your draft.</Typography></DialogContent>
-    <DialogActions sx={{ px: 3, pb: 2.5, gap: 1, flexWrap: 'wrap' }}>
+    <DialogActions style={{ paddingLeft: 24, paddingRight: 24, paddingBottom: 20, gap: 8, flexWrap: 'wrap' }}>
       <Button type="button" color="secondary" onClick={onKeep} disabled={saving} autoFocus>Keep editing</Button>
       <Button type="button" color="error" onClick={onDiscard} disabled={saving}>Discard metadata and edit images</Button>
       <Button type="button" variant="contained" onClick={onSave} disabled={disabled} startIcon={saving ? <CircularProgress size={16} color="inherit" /> : <SaveOutlined />}>{saving ? 'Saving changes...' : 'Save metadata and edit images'}</Button>
@@ -106,8 +106,8 @@ function ReviewNotice({ reason, error, disabled, onReload }: { reason: 'conflict
           ? 'This metadata changed after you opened it. Your draft is still here. Reload the latest metadata and review it before saving again.'
           : 'The response could not be confirmed. Your changes may already have been saved. Reload this item and check the saved metadata before trying again.'}
       </Typography>
-      {error instanceof ApiError && error.requestId && <Typography variant="caption" component="div" sx={{ mt: 0.5 }}>Request ID: <span className="mono" translate="no">{error.requestId}</span></Typography>}
-      <Button type="button" size="small" color="inherit" disabled={disabled} startIcon={<RefreshRounded />} onClick={onReload} sx={{ mt: 1, ml: -1 }}>Reload latest metadata</Button>
+      {error instanceof ApiError && error.requestId && <Typography variant="caption" component="div" style={{ marginTop: 4 }}>Request ID: <span className="mono" translate="no">{error.requestId}</span></Typography>}
+      <Button type="button" size="small" color="inherit" disabled={disabled} startIcon={<RefreshRounded />} onClick={onReload} style={{ marginTop: 8, marginLeft: -8 }}>Reload latest metadata</Button>
     </Alert>
   );
 }
@@ -485,18 +485,18 @@ export function MetadataEditorDialog({ itemId, library, currentUserId = '', init
 
   return (
     <>
-      <Dialog open fullWidth maxWidth="md" className="media-editor-sheet metadata-editor-sheet" onClose={() => requestAction('close')} aria-labelledby="metadata-editor-title" slotProps={{ paper: { sx: { width: '100%', maxWidth: 540 } } }}>
-        <Box ref={formRef} component="form" className="metadata-editor-form" noValidate onSubmit={submit} aria-busy={busy || loading || orderState.busy} sx={{ display: 'flex', flexDirection: 'column', minHeight: 0, overflow: 'hidden', height: '100%' }}>
+      <Dialog open fullWidth maxWidth="md" className="media-editor-sheet metadata-editor-sheet" onClose={() => requestAction('close')} aria-labelledby="metadata-editor-title" slotProps={{ paper: { style: { width: '100%', maxWidth: 540 } } }}>
+        <Box ref={formRef} component="form" className="metadata-editor-form" noValidate onSubmit={submit} aria-busy={busy || loading || orderState.busy} style={{ display: 'flex', flexDirection: 'column', minHeight: 0, overflow: 'hidden', height: '100%' }}>
           <DialogTitle id="metadata-editor-title">
             <span className="editor-eyebrow">{t('Edit metadata')}</span>
             <span className="editor-item-name" translate="no">{detail?.Effective.Name ?? t('Loading item details...')}</span>
             {detail && <span className="editor-item-subtitle" translate="no">{[detail.Effective.OriginalTitle, detail.Effective.ProductionYear].filter(Boolean).join(' · ') || t(detail.Item.Type)}</span>}
             {detail && <span className="editor-item-flags"><Chip label={detail.Item.Type} size="small" variant="outlined" /><span>{formatCount(detail.LockedFields.length, 'locked field', 'locked fields')}</span>{detail.LastEditedAt && <span>{t('Saved')} {new Date(detail.LastEditedAt).toLocaleDateString(adminLocale())}</span>}</span>}
           </DialogTitle>
-          {detail && <Tabs value={tab} onChange={(_, next: number) => changeTab(next)} variant="scrollable" scrollButtons="auto" aria-label="Metadata sections" className="metadata-editor-tabs" sx={{ px: 2, borderBottom: 1, borderColor: 'divider', flexShrink: 0 }}>
-            {['Basic information', 'Images', 'Cast & crew', 'Chapters & credits', 'File'].map((label, index) => <Tab key={label} value={index} id={'metadata-tab-' + index} aria-controls={'metadata-panel-' + index} label={sectionErrors(index) ? t(label) + ' · ' + t('Review') : label} sx={{ color: sectionErrors(index) ? 'error.main' : undefined }} />)}
+          {detail && <Tabs value={tab} onChange={(_, next: number) => changeTab(next)} variant="scrollable" scrollButtons="auto" aria-label="Metadata sections" className="metadata-editor-tabs" style={{ paddingLeft: 16, paddingRight: 16, borderBottom: '1px solid var(--line)', flexShrink: 0 }}>
+            {['Basic information', 'Images', 'Cast & crew', 'Chapters & credits', 'File'].map((label, index) => <Tab key={label} value={index} id={'metadata-tab-' + index} aria-controls={'metadata-panel-' + index} label={sectionErrors(index) ? t(label) + ' · ' + t('Review') : label} style={{ color: sectionErrors(index) ? 'var(--err)' : undefined }} />)}
           </Tabs>}
-          <DialogContent className="metadata-editor-content" sx={{ px: 3, py: 2.5 }}>
+          <DialogContent className="metadata-editor-content" style={{ paddingLeft: 24, paddingRight: 24, paddingTop: 20, paddingBottom: 20 }}>
             <Stack spacing={3}>
               {loadError != null && <ErrorNotice error={loadError} retry={() => requestAction('reload')} />}
               {!detail && loading && <Stack role="status" aria-label="Loading metadata" spacing={2}><Skeleton variant="rounded" height={90} /><Skeleton height={70} /><Skeleton height={100} /><Skeleton height={160} /></Stack>}
@@ -572,7 +572,7 @@ export function MetadataEditorDialog({ itemId, library, currentUserId = '', init
                     </MetadataSection>
                     <Box component="details" className="editor-advanced-fields">
                       <Typography component="summary" variant="body2">Provider identifiers</Typography>
-                      <Box sx={{ pt: 2 }}><MetadataSection title="Provider identifiers" description="Store identifiers associated with this item. Each provider has one identifier.">
+                      <Box style={{ paddingTop: 16 }}><MetadataSection title="Provider identifiers" description="Store identifiers associated with this item. Each provider has one identifier.">
                     {frame('ProviderIds', <MetadataProviderList value={values.ProviderIds} disabled={disabled || !editable('ProviderIds')} onChange={(next) => change('ProviderIds', next)} errorFor={(path) => errorFor(`ProviderIds.${path}`)} />)}
                   </MetadataSection></Box>
                     </Box>
@@ -595,9 +595,9 @@ export function MetadataEditorDialog({ itemId, library, currentUserId = '', init
               </>}
             </Stack>
           </DialogContent>
-          {notice && <Box sx={{ px: { xs: 2.5, sm: 3 }, pb: 2 }}><Alert severity="success" onClose={() => setNotice('')}>{notice}</Alert></Box>}
-          <DialogActions sx={{ px: { xs: 2.5, sm: 3 }, py: 2, gap: 1, flexWrap: 'wrap', borderTop: 1, borderColor: 'divider' }}>
-            <Typography variant="caption" color={review || orderState.reviewRequired ? 'warning.main' : 'text.secondary'} sx={{ mr: 'auto', flexBasis: { xs: '100%', sm: 'auto' } }}>{tab === 1 ? dirty ? 'Metadata draft retained. Image changes are saved immediately.' : 'Image changes are saved immediately' : loading ? 'Loading metadata...' : orderState.busy ? 'Saving episode order...' : orderState.reviewRequired ? 'Reload episode order before saving metadata' : orderState.dirty ? 'Save or discard episode order changes first' : review ? 'Reload required before saving' : dirty ? 'Unsaved metadata changes' : detail ? 'All changes saved' : ''}</Typography>
+          {notice && <Box className="goby-px-md" style={{ paddingBottom: 16 }}><Alert severity="success" onClose={() => setNotice('')}>{notice}</Alert></Box>}
+          <DialogActions className="goby-px-md" style={{ paddingTop: 16, paddingBottom: 16, gap: 8, flexWrap: 'wrap', borderTop: '1px solid var(--line)' }}>
+            <Typography variant="caption" color={review || orderState.reviewRequired ? 'warning.main' : 'text.secondary'} className="goby-basis-full-sm-auto" style={{ marginRight: 'auto' }}>{tab === 1 ? dirty ? 'Metadata draft retained. Image changes are saved immediately.' : 'Image changes are saved immediately' : loading ? 'Loading metadata...' : orderState.busy ? 'Saving episode order...' : orderState.reviewRequired ? 'Reload episode order before saving metadata' : orderState.dirty ? 'Save or discard episode order changes first' : review ? 'Reload required before saving' : dirty ? 'Unsaved metadata changes' : detail ? 'All changes saved' : ''}</Typography>
             {tab !== 1 && detail && <Button type="button" color="secondary" onClick={() => requestAction('reload')} disabled={disabled} startIcon={<RefreshRounded />}>{dirty ? 'Discard' : 'Reload'}</Button>}
             <Button type="button" color="secondary" onClick={() => requestAction('close')} disabled={busy || artworkBusy || orderState.busy}>Close</Button>
             {tab !== 1 && <Button type="submit" variant="contained" disabled={disabled || !detail || !dirty || Boolean(review)} startIcon={busy ? <CircularProgress size={16} color="inherit" /> : <SaveOutlined />}>{busy ? 'Saving changes...' : 'Save changes'}</Button>}

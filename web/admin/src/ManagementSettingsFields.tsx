@@ -11,8 +11,8 @@ export function ManagementSettingsFields({ draft, defaults, disabled, errors, mu
   const issue = (field: string) => errors['Management.' + field] ?? fieldError(mutationError, 'Management.' + field);
   return <>
     <SettingsGroup title="Online lookups" description="Allow online metadata, images, and subtitles. Saved provider changes apply to new requests and tasks.">
-      <FormControlLabel sx={{ m: 0 }} label="Enable internet providers" control={<Switch checked={draft.Metadata.EnableInternetProviders} disabled={disabled} onChange={(event) => onChange({ ...draft, Metadata: { ...draft.Metadata, EnableInternetProviders: event.target.checked } })} />} />
-      {onProviders && <Button sx={{ alignSelf: 'flex-start', px: 0, minHeight: 32 }} endIcon={<ArrowForwardRounded />} disabled={disabled} onClick={onProviders}>View provider connection status</Button>}
+      <FormControlLabel style={{ margin: 0 }} label="Enable internet providers" control={<Switch checked={draft.Metadata.EnableInternetProviders} disabled={disabled} onChange={(event) => onChange({ ...draft, Metadata: { ...draft.Metadata, EnableInternetProviders: event.target.checked } })} />} />
+      {onProviders && <Button style={{ alignSelf: 'flex-start', paddingLeft: 0, paddingRight: 0, minHeight: 32 }} endIcon={<ArrowForwardRounded />} disabled={disabled} onClick={onProviders}>View provider connection status</Button>}
     </SettingsGroup>
     <SettingsGroup title="Metadata language and region" description="Preferred language and country for online metadata lookups. Changes apply to the next work item.">
       <div className="settings-form-rows">
@@ -22,11 +22,11 @@ export function ManagementSettingsFields({ draft, defaults, disabled, errors, mu
     </SettingsGroup>
     <SettingsGroup title="Subtitle downloads" description="Automatically download subtitles in the selected languages. Changes apply to the next work item.">
       <TextField multiline minRows={2} fullWidth label="Subtitle download languages" value={draft.Subtitles.DownloadLanguages} disabled={disabled} error={Boolean(issue('Subtitles.DownloadLanguages'))} helperText={issue('Subtitles.DownloadLanguages') ?? 'One language code per line, up to 8. Leave empty to disable automatic downloads.'} onChange={(event) => onChange({ ...draft, Subtitles: { ...draft.Subtitles, DownloadLanguages: event.target.value } })} />
-      <Stack direction="row" sx={{ flexWrap: 'wrap', gap: 1.5 }}>{(['DownloadMovieSubtitles', 'DownloadEpisodeSubtitles'] as const).map((field) => <FormControlLabel sx={{ m: 0 }} key={field} label={field === 'DownloadMovieSubtitles' ? 'Download movie subtitles' : 'Download episode subtitles'} control={<Switch checked={draft.Subtitles[field]} disabled={disabled} onChange={(event) => onChange({ ...draft, Subtitles: { ...draft.Subtitles, [field]: event.target.checked } })} />} />)}</Stack>
+      <Stack direction="row" style={{ flexWrap: 'wrap', gap: 12 }}>{(['DownloadMovieSubtitles', 'DownloadEpisodeSubtitles'] as const).map((field) => <FormControlLabel style={{ margin: 0 }} key={field} label={field === 'DownloadMovieSubtitles' ? 'Download movie subtitles' : 'Download episode subtitles'} control={<Switch checked={draft.Subtitles[field]} disabled={disabled} onChange={(event) => onChange({ ...draft, Subtitles: { ...draft.Subtitles, [field]: event.target.checked } })} />} />)}</Stack>
     </SettingsGroup>
     <SettingsGroup title="Task resources and cache" description="Set resource limits for newly admitted provider and cache tasks. Library scanning keeps its existing limits.">
       <div className="settings-form-rows">{([['MaxConcurrent', 'Concurrent workers', '1–16 workers.', ''], ['CacheRetentionDays', 'Cache retention', '1–3650 days.', 'days'], ['CacheMaxEntries', 'Maximum cache entries', '1–1,000,000 entries.', '']] as const).map(([field, label, help, unit]) => <TextField key={field} label={label} value={draft.Tasks[field]} disabled={disabled} error={Boolean(issue('Tasks.' + field))} helperText={issue('Tasks.' + field) ?? help} slotProps={{ input: unit ? { endAdornment: <InputAdornment position="end">{unit}</InputAdornment> } : undefined, htmlInput: { inputMode: 'numeric', maxLength: 16 } }} onChange={(event) => onChange({ ...draft, Tasks: { ...draft.Tasks, [field]: event.target.value } })} />)}</div>
-      {defaults && <Button sx={{ alignSelf: 'flex-start', px: 0 }} startIcon={<RestartAltRounded />} disabled={disabled} onClick={() => onChange(managementDraft(defaults))}>Restore default management settings</Button>}
+      {defaults && <Button style={{ alignSelf: 'flex-start', paddingLeft: 0, paddingRight: 0 }} startIcon={<RestartAltRounded />} disabled={disabled} onClick={() => onChange(managementDraft(defaults))}>Restore default management settings</Button>}
     </SettingsGroup>
   </>;
 }

@@ -64,7 +64,7 @@ export function TasksPage({ onLibraries, currentUserId, onNavigationGuardChange,
   return <Box className="system-page tasks-page">
     <PageHeading title="Tasks" description={status?.summary ?? 'Monitor running work and manage server schedules.'} action={<Stack direction="row" className="system-task-heading-actions">
       {status?.primaryAction ? <Button variant="outlined" startIcon={status.primaryAction.busy ? <CircularProgress size={15} color="inherit" /> : <SyncRounded />} disabled={status.primaryAction.disabled} onClick={status.primaryAction.onClick}>{status.primaryAction.label}</Button> : <Button variant="outlined" startIcon={<LibraryBooksOutlined />} onClick={onLibraries}>Manage libraries</Button>}
-      {status?.refresh && <Tooltip title={t(status.message)}><span><IconButton aria-label={status.refreshLabel ?? 'Refresh tasks'} onClick={status.refresh} disabled={status.refreshing} size="small"><RefreshRounded sx={{ fontSize: 18 }} /></IconButton></span></Tooltip>}
+      {status?.refresh && <Tooltip title={t(status.message)}><span><IconButton aria-label={status.refreshLabel ?? 'Refresh tasks'} onClick={status.refresh} disabled={status.refreshing} size="small"><RefreshRounded style={{ fontSize: 18 }} /></IconButton></span></Tooltip>}
       <details className="system-task-view-menu" ref={viewMenu} onKeyDown={(event) => { if (event.key === 'Escape') { event.preventDefault(); closeViewMenu(); } }} onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) event.currentTarget.open = false; }}>
         <summary aria-label={t('More task views')} title={t('More task views')}><MoreVertRounded /></summary>
         <div className="system-task-view-options" role="group" aria-label={t('Task views')}>

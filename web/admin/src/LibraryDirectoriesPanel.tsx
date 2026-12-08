@@ -127,7 +127,7 @@ export function LibraryDirectoriesPanelContent({ paths, resource, librariesByPat
     <div className="storage-directories-heading">
       <h2 id={titleId}>{t(showingStorage ? 'Storage directories' : 'Media directories')}</h2>
       {showingStorage ? <span className="storage-directory-caption">{t('Registered media directories and space on their disks')}</span> : <span className="storage-directory-count">{paths || resource.data ? registeredPaths.length.toLocaleString(locale) : '—'}</span>}
-      <button type="button" className="storage-directory-refresh" aria-label={t('Refresh directory capacity')} title={t('Refresh directory capacity')} disabled={resource.loading} onClick={resource.reload}><RefreshRounded aria-hidden="true" sx={{ fontSize: 15 }} /></button>
+      <button type="button" className="storage-directory-refresh" aria-label={t('Refresh directory capacity')} title={t('Refresh directory capacity')} disabled={resource.loading} onClick={resource.reload}><RefreshRounded aria-hidden="true" style={{ fontSize: 15 }} /></button>
     </div>
     {resource.error != null && <div className="storage-directory-notice" role="alert"><strong>{t(stale ? 'Directory observations are stale.' : 'Directory observations unavailable.')}</strong><span>{t(errorText(resource.error))}</span></div>}
     {!resource.data && resource.loading && registeredPaths.length === 0 && <div className="storage-directories-loading" role="status">{t('Checking directory capacity…')}</div>}

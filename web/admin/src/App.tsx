@@ -125,7 +125,7 @@ function Dashboard({ user, onLogout, onUserUpdated }: { user: User; onLogout: ()
 
   return <DashboardShell user={user} page={page} libraryId={metadataLibraryId} status={status} onAttentionVisibilityChange={setAttentionOpen} onNavigate={navigateTarget} onSignOut={() => void signOut()} signingOut={signingOut} navigationBusy={settingsBusy}>
     <main id="main-content" ref={content} className="dashboard-content" tabIndex={-1}>
-      {error != null && <Box sx={{ mb: 2.5 }}><ErrorNotice error={error} /></Box>}
+      {error != null && <Box style={{ marginBottom: 20 }}><ErrorNotice error={error} /></Box>}
         <Suspense fallback={<Stack role="status" aria-label="Loading page" spacing={2.5}><Skeleton height={40} width="45%" /><Skeleton variant="rounded" height={160} /><Skeleton variant="rounded" height={240} /></Stack>}>
           {page === 'overview' && <OverviewPage status={status} currentUserId={user.Id} onNavigate={navigateTarget} onNavigationGuardChange={setNavigationGuard} />}
           {page === 'users' && <UsersPage currentUser={user} onCurrentUserUpdated={onUserUpdated} onNavigationGuardChange={setNavigationGuard} />}
@@ -190,7 +190,7 @@ export function App() {
   const reload = () => setRevision((value) => value + 1);
 
   if (state.mode === 'loading') return <LoadingView />;
-  if (state.mode === 'error') return <Stack component="main" sx={{ justifyContent: 'center', alignItems: 'center', minHeight: '100dvh', p: 3 }}><Paper className="connection-error"><Brand /><Typography variant="h3" component="h1" sx={{ mt: 4, mb: 2 }}>Could not connect to your server</Typography><ErrorNotice error={state.error} /><Button variant="contained" onClick={reload} sx={{ mt: 3 }}>Try again</Button></Paper></Stack>;
+  if (state.mode === 'error') return <Stack component="main" style={{ justifyContent: 'center', alignItems: 'center', minHeight: '100dvh', padding: 24 }}><Paper className="connection-error"><Brand /><Typography variant="h3" component="h1" style={{ marginTop: 32, marginBottom: 16 }}>Could not connect to your server</Typography><ErrorNotice error={state.error} /><Button variant="contained" onClick={reload} style={{ marginTop: 24 }}>Try again</Button></Paper></Stack>;
   if (state.mode === 'ready') return <Dashboard user={state.user} onLogout={() => setState({ mode: 'login' })} onUserUpdated={(user) => setState((current) => current.mode === 'ready' && current.user.Id === user.Id ? { ...current, user } : current)} />;
   if (state.mode === 'setup-wizard') return <Suspense fallback={<LoadingView label="Loading setup" />}><SetupWizard user={state.user} onComplete={() => setState({ mode: 'login', notice: 'Your administrator account is ready. Sign in to continue.' })} onInterrupted={(notice) => { clearSession(); setState({ mode: 'login', notice }); }} /></Suspense>;
   return <Suspense fallback={<LoadingView label="Loading sign in" />}><AuthPage key={state.mode} mode={state.mode} initialName={state.mode === 'login' ? state.name : undefined} notice={state.mode === 'login' ? state.notice : undefined} onSession={(session) => setState({ mode: 'ready', user: session.User })} onSetupSession={(session) => setState({ mode: 'setup-wizard', user: session.User })} onSetupInterrupted={(notice) => { clearSession(); setState({ mode: 'login', notice }); }} onReload={reload} /></Suspense>;

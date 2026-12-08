@@ -160,7 +160,7 @@ export function SeriesDisplayOrderFields({ seriesId, disabled = false, onNavigat
         {preview && coverage && coverage.UnmappedCount > 0 && <Alert severity="warning"><Stack spacing={0.5}><span>{t('This group is incomplete for the catalog or expected episode list. Choose another group before saving.')}</span>{coverage.Unmapped.slice(0, 5).map((entry) => <Typography key={entry.Kind + entry.Id} variant="caption" translate="no">{entry.Name || entry.Id} · S{entry.SeasonNumber ?? '?'}E{entry.EpisodeNumber ?? '?'}</Typography>)}</Stack></Alert>}
         {shownEntries && shownEntries.length > 0 && <OrderPreview entries={shownEntries} />}
       </>}
-      <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1, justifyContent: 'flex-end' }}>
+      <Box style={{ display: 'flex', flexWrap: 'wrap', gap: 8, justifyContent: 'flex-end' }}>
         <Button type="button" size="small" color="secondary" onClick={reload} disabled={loading || busy}>{t('Reload order')}</Button>
         {dirty && !reviewRequired && <Button type="button" size="small" color="secondary" onClick={restore} disabled={busy}>{t('Discard order changes')}</Button>}
         <Button type="button" size="small" variant="contained" onClick={() => void save()} disabled={locked || !dirty || selected !== 'Aired' && (!preview || preview.Coverage.UnmappedCount !== 0)}>{t(saving ? 'Saving order…' : 'Save episode order')}</Button>

@@ -119,9 +119,9 @@ export function CreditsEditorDialog({ itemId, itemName, currentUserId, onClose, 
 
   return <>
     <Dialog open fullWidth maxWidth="sm" onClose={close} aria-labelledby="credits-editor-title">
-      <Box component="form" noValidate onSubmit={submit} sx={{ display: 'flex', flexDirection: 'column', minHeight: 0, overflow: 'hidden' }}>
-        <DialogTitle id="credits-editor-heading"><Typography component="span" variant="h3" id="credits-editor-title">Credits marker</Typography><Typography translate="no" variant="body2" color="text.secondary" sx={{ mt: 0.5, overflowWrap: 'anywhere' }}>{itemName}</Typography></DialogTitle>
-        <DialogContent aria-busy={loading || locked}><Stack spacing={2.5} sx={{ pt: 0.5 }}>
+      <Box component="form" noValidate onSubmit={submit} style={{ display: 'flex', flexDirection: 'column', minHeight: 0, overflow: 'hidden' }}>
+        <DialogTitle id="credits-editor-heading"><Typography component="span" variant="h3" id="credits-editor-title">Credits marker</Typography><Typography translate="no" variant="body2" color="text.secondary" style={{ marginTop: 4, overflowWrap: 'anywhere' }}>{itemName}</Typography></DialogTitle>
+        <DialogContent aria-busy={loading || locked}><Stack spacing={2.5} style={{ paddingTop: 4 }}>
           {error != null && <ErrorNotice error={error} />}
           {review && <Alert severity="warning" action={<Button color="inherit" onClick={reload}>重新加载</Button>}>片尾标记或片源已发生变化，或无法确认保存结果。草稿已保留，请重新加载并核对后再保存。</Alert>}
           {notice && <Alert severity="success">{notice}</Alert>}
@@ -130,36 +130,36 @@ export function CreditsEditorDialog({ itemId, itemName, currentUserId, onClose, 
           {analysis.notice && <Alert severity="success">{analysis.notice}</Alert>}
           {loading && <Skeleton variant="rounded" height={240} aria-label="正在加载片尾标记" />}
           {saved && <>
-            <Paper component="section" aria-label="当前片源的片尾标记" variant="outlined" sx={{ p: 2 }}><Stack spacing={1}>
-              <Stack direction="row" sx={{ alignItems: 'center', gap: 1, flexWrap: 'wrap' }}><Typography component="h3" variant="h4">当前片源</Typography><Chip size="small" variant="outlined" label={sourceLabel(saved.Effective)} /></Stack>
+            <Paper component="section" aria-label="当前片源的片尾标记" variant="outlined" style={{ padding: 16 }}><Stack spacing={1}>
+              <Stack direction="row" style={{ alignItems: 'center', gap: 8, flexWrap: 'wrap' }}><Typography component="h3" variant="h4">当前片源</Typography><Chip size="small" variant="outlined" label={sourceLabel(saved.Effective)} /></Stack>
               <Typography variant="body2">影片时长：{ticksToSeconds(saved.DurationTicks)} {countLabel(Number(ticksToSeconds(saved.DurationTicks)), 'second', 'seconds')}</Typography>
               <Typography variant="body2">生效的片尾开始时间：{pointLabel(saved.Effective)}</Typography>
               <Typography variant="body2" color="text.secondary">可用的自动依据：{pointLabel(saved.Automatic)}{saved.Automatic ? `（${sourceLabel(saved.Automatic)}）` : ''}</Typography>
               {saved.Override && <Typography variant="body2" color="text.secondary">已保存的{saved.Override.Provenance === 'Import' ? '导入' : '人工'}标记：{pointLabel(saved.Override)}</Typography>}
-              {saved.LastEditedAt && <Typography variant="caption" color="text.secondary" sx={{ overflowWrap: 'anywhere' }}>上次编辑：{saved.LastEditedAt}</Typography>}
+              {saved.LastEditedAt && <Typography variant="caption" color="text.secondary" style={{ overflowWrap: 'anywhere' }}>上次编辑：{saved.LastEditedAt}</Typography>}
             </Stack></Paper>
             {saved.OverrideStale && <Alert severity="warning">已保存的标记属于旧片源，目前不生效。请核对当前影片后重新保存，或清除旧标记。</Alert>}
-            <Paper component="section" aria-label="自动片尾识别结果" variant="outlined" sx={{ p: 2 }}><Stack spacing={1.5}>
-              <Stack direction="row" sx={{ alignItems: 'center', gap: 1, flexWrap: 'wrap' }}><Typography component="h3" variant="h4">自动识别</Typography><Chip size="small" variant="outlined" color={saved.DetectedStale ? 'warning' : saved.Detected.length > 0 ? 'success' : 'default'} label={creditsDetectionLabel(saved)} /></Stack>
+            <Paper component="section" aria-label="自动片尾识别结果" variant="outlined" style={{ padding: 16 }}><Stack spacing={1.5}>
+              <Stack direction="row" style={{ alignItems: 'center', gap: 8, flexWrap: 'wrap' }}><Typography component="h3" variant="h4">自动识别</Typography><Chip size="small" variant="outlined" color={saved.DetectedStale ? 'warning' : saved.Detected.length > 0 ? 'success' : 'default'} label={creditsDetectionLabel(saved)} /></Stack>
               {saved.DetectedStale && <Alert severity="warning">片源、匹配依据或分析设置已变化，这些检测结果目前不参与播放。可重新识别，人工标记不会被覆盖。</Alert>}
-              {saved.Detected.length > 0 && <Stack component="ul" aria-label="识别到的片尾区间" spacing={1} sx={{ listStyle: 'none', p: 0, m: 0 }}>{saved.Detected.map((segment, index) => <Box component="li" key={`${segment.StartTicks}-${segment.EndTicks}-${index}`}><Typography variant="body2">{ticksToSeconds(segment.StartTicks)}–{ticksToSeconds(segment.EndTicks)} 秒 · {creditsSourceLabels[segment.Source]}</Typography></Box>)}</Stack>}
+              {saved.Detected.length > 0 && <Stack component="ul" aria-label="识别到的片尾区间" spacing={1} style={{ listStyle: 'none', padding: 0, margin: 0 }}>{saved.Detected.map((segment, index) => <Box component="li" key={`${segment.StartTicks}-${segment.EndTicks}-${index}`}><Typography variant="body2">{ticksToSeconds(segment.StartTicks)}–{ticksToSeconds(segment.EndTicks)} 秒 · {creditsSourceLabels[segment.Source]}</Typography></Box>)}</Stack>}
               {saved.DetectedStatus === 'no_result' && !saved.DetectedStale && <Typography variant="body2" color="text.secondary">本次没有识别到可靠的片尾区间，原有人工或章节标记仍按优先级生效。</Typography>}
-              {saved.DetectedReason && <Typography variant="caption" color="text.secondary" sx={{ overflowWrap: 'anywhere' }}>检测说明：{saved.DetectedReason === 'no_credits_detected' ? '没有识别到片尾' : saved.DetectedReason}</Typography>}
+              {saved.DetectedReason && <Typography variant="caption" color="text.secondary" style={{ overflowWrap: 'anywhere' }}>检测说明：{saved.DetectedReason === 'no_credits_detected' ? '没有识别到片尾' : saved.DetectedReason}</Typography>}
               {saved.DetectedUpdatedAt && <Typography variant="caption" color="text.secondary">上次识别：{new Date(saved.DetectedUpdatedAt).toLocaleString(adminLocale())}</Typography>}
               <Typography variant="body2" color="text.secondary">播放优先使用人工或导入标记，其次使用片源章节，最后使用有效的自动结果。自动结果参与播放需要在媒体库设置中启用片尾识别。</Typography>
               <Typography variant="caption" color="text.secondary">分析剧集最后 450 秒、电影最后 900 秒；音频匹配沿用现有 Intro Skipper 匹配设置。</Typography>
-              <Stack direction="row" sx={{ gap: 1, flexWrap: 'wrap' }}><Button variant="outlined" disabled={!canAnalyze} onClick={() => void analysis.start(saved.DetectedRevision !== '0')} startIcon={analysis.busy ? <CircularProgress size={16} color="inherit" /> : undefined}>{saved.DetectedRevision === '0' ? 'Detect credits' : 'Detect credits again'}</Button>{onTasks && <Button disabled={locked} onClick={onTasks}>查看识别任务</Button>}</Stack>
+              <Stack direction="row" style={{ gap: 8, flexWrap: 'wrap' }}><Button variant="outlined" disabled={!canAnalyze} onClick={() => void analysis.start(saved.DetectedRevision !== '0')} startIcon={analysis.busy ? <CircularProgress size={16} color="inherit" /> : undefined}>{saved.DetectedRevision === '0' ? 'Detect credits' : 'Detect credits again'}</Button>{onTasks && <Button disabled={locked} onClick={onTasks}>查看识别任务</Button>}</Stack>
             </Stack></Paper>
             <Typography variant="body2" color="text.secondary">填写片尾开始的秒数。播放器会据此显示下一集提示；电影和没有下一集的剧集仍可继续播放至结束。</Typography>
             <TextField fullWidth label="片尾开始时间（秒）" value={draft} disabled={disabled} onChange={(event) => { setDraft(event.target.value); setError(null); setNotice(''); }} error={Boolean(startError)} helperText={startError ?? '从 0 开始，必须早于影片结束时间，最多保留 7 位小数。'} slotProps={{ htmlInput: { inputMode: 'decimal' } }} />
             <Typography variant="caption" color="text.secondary">标记只对当前片源生效。替换影片文件后，请重新核对片尾时间。</Typography>
             <Divider />
-            <Box><Button variant="outlined" color="warning" disabled={disabled || !saved.Override} onClick={() => setConfirmReset(true)}>清除人工标记</Button><Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>清除后优先使用片源中的片尾章节标记，其次使用有效的自动识别结果；两者都没有时恢复默认片尾提示。</Typography></Box>
+            <Box><Button variant="outlined" color="warning" disabled={disabled || !saved.Override} onClick={() => setConfirmReset(true)}>清除人工标记</Button><Typography variant="body2" color="text.secondary" style={{ marginTop: 8 }}>清除后优先使用片源中的片尾章节标记，其次使用有效的自动识别结果；两者都没有时恢复默认片尾提示。</Typography></Box>
           </>}
           {analysis.receipt && <AudioWaveformRunProgress subject="credits" runId={analysis.receipt.RunId} taskId={analysis.receipt.TaskId} onFinished={detectionFinished} onBusyChange={setStopping} onActiveChange={setAnalysisRunning} onTasks={onTasks} />}
         </Stack></DialogContent>
-        <DialogActions sx={{ p: 3, gap: 1, flexWrap: 'wrap' }}>
-          <Typography variant="caption" color="text.secondary" sx={{ mr: 'auto' }}>{review ? '重新加载后才可保存' : dirty ? '片尾标记尚未保存' : saved ? '所有更改已保存' : ''}</Typography>
+        <DialogActions style={{ padding: 24, gap: 8, flexWrap: 'wrap' }}>
+          <Typography variant="caption" color="text.secondary" style={{ marginRight: 'auto' }}>{review ? '重新加载后才可保存' : dirty ? '片尾标记尚未保存' : saved ? '所有更改已保存' : ''}</Typography>
           <Button onClick={reload} disabled={locked || loading}>重新加载</Button><Button color="secondary" onClick={close} disabled={locked}>关闭</Button>
           <Button type="submit" variant="contained" disabled={disabled || !saved || !dirty || invalid} startIcon={busy ? <CircularProgress size={16} color="inherit" /> : <SaveOutlined />}>{busy ? '正在保存…' : '保存片尾标记'}</Button>
         </DialogActions>
@@ -167,7 +167,7 @@ export function CreditsEditorDialog({ itemId, itemName, currentUserId, onClose, 
     </Dialog>
     {confirmReset && <Dialog open fullWidth maxWidth="xs" onClose={() => { if (!inFlight.current) setConfirmReset(false); }} aria-labelledby="reset-credits-title" aria-describedby="reset-credits-description">
       <DialogTitle id="reset-credits-title">清除人工片尾标记？</DialogTitle><DialogContent><Stack spacing={2}><Typography id="reset-credits-description">清除「{itemName}」已保存的人工标记？将优先使用片源章节标记，其次使用有效的自动识别结果。</Typography>{dirty && <Alert severity="warning">尚未保存的草稿也将被丢弃。</Alert>}</Stack></DialogContent>
-      <DialogActions sx={{ p: 3, gap: 1, flexWrap: 'wrap' }}><Button autoFocus color="secondary" disabled={busy} onClick={() => setConfirmReset(false)}>继续编辑</Button><Button variant="contained" color="warning" disabled={busy} onClick={() => void mutate(true)} startIcon={busy ? <CircularProgress size={16} color="inherit" /> : undefined}>清除标记</Button></DialogActions>
+      <DialogActions style={{ padding: 24, gap: 8, flexWrap: 'wrap' }}><Button autoFocus color="secondary" disabled={busy} onClick={() => setConfirmReset(false)}>继续编辑</Button><Button variant="contained" color="warning" disabled={busy} onClick={() => void mutate(true)} startIcon={busy ? <CircularProgress size={16} color="inherit" /> : undefined}>清除标记</Button></DialogActions>
     </Dialog>}
   </>;
 }

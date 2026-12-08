@@ -116,7 +116,7 @@ function StorageRoots({ roots }: { roots: StorageRootsResponse }) {
   }
   return (
     <Box>
-      <Typography variant="body2" sx={{ fontWeight: 600, mb: 0.5 }}>Configured media directories</Typography><Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 1.5 }}>Library paths must be inside these directories on the server.</Typography>
+      <Typography variant="body2" style={{ fontWeight: 600, marginBottom: 4 }}>Configured media directories</Typography><Typography variant="caption" color="text.secondary" style={{ display: 'block', marginBottom: 12 }}>Library paths must be inside these directories on the server.</Typography>
       <div className="media-storage-roots" role="list" aria-label={t('Configured media directories')}>
         {roots.Items.map((root) => {
           const readable = root.Available && root.Readable === true;
@@ -124,13 +124,13 @@ function StorageRoots({ roots }: { roots: StorageRootsResponse }) {
           const writable = readable ? root.Writable : null;
           const accessLabel = unknown ? 'Read access unknown' : !readable ? 'Unavailable' : writable === true ? 'Read and write' : writable === false ? 'Read only' : 'Write access unknown';
           return <div key={root.Path} role="listitem" aria-label={root.Path} className="media-storage-root media-storage-root-compact">
-            <StorageOutlined sx={{ color: 'text.secondary', fontSize: 18, flexShrink: 0 }} />
-            <Typography translate="no" variant="body2" title={root.Path} sx={{ fontFamily: 'var(--mono)', fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0, flex: 1 }}>{root.Path}</Typography>
+            <StorageOutlined style={{ color: 'var(--ink2)', fontSize: 18, flexShrink: 0 }} />
+            <Typography translate="no" variant="body2" title={root.Path} style={{ fontFamily: 'var(--mono)', fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0, flex: 1 }}>{root.Path}</Typography>
             <Tooltip title={t(unknown ? 'Read access has not been established.' : readable ? writable === null ? 'The directory is readable. Write access could not be established.' : 'Effective service permissions are checked without modifying files.' : 'The directory could not be read by the service.')}><span><Chip size="small" color={unknown ? 'default' : readable ? writable === null ? 'default' : 'success' : 'warning'} label={t(accessLabel)} /></span></Tooltip>
           </div>;
         })}
       </div>
-      {roots.Items.every((root) => !root.Available) && <Alert severity="warning" sx={{ mt: 2 }}>The configured directories are unavailable. Check the server mounts and read permissions, then refresh.</Alert>}
+      {roots.Items.every((root) => !root.Available) && <Alert severity="warning" style={{ marginTop: 16 }}>The configured directories are unavailable. Check the server mounts and read permissions, then refresh.</Alert>}
     </Box>
   );
 }
@@ -181,11 +181,11 @@ export function CreateLibraryDialog({ roots, onClose, onCreated, onNavigationGua
   }
 
   return (
-    <><Dialog open onClose={close} fullWidth maxWidth="sm" aria-labelledby="create-library-title" slotProps={{ paper: { className: 'media-create-library', sx: { maxWidth: 480 } } }}>
+    <><Dialog open onClose={close} fullWidth maxWidth="sm" aria-labelledby="create-library-title" slotProps={{ paper: { className: 'media-create-library', style: { maxWidth: 480 } } }}>
       <Box component="form" onSubmit={submit} aria-busy={busy}>
-        <DialogTitle id="create-library-title" sx={{ px: 3, pt: 3, pb: 0.5, fontFamily: 'var(--serif)', fontSize: 22, fontWeight: 900, lineHeight: 1.25 }}>Create library</DialogTitle>
-        <DialogContent sx={{ px: 3, pt: '12px !important' }}>
-          <Typography variant="body2" color="text.secondary" sx={{ mb: 3 }}>Group media directories into a library for your connected clients.</Typography>
+        <DialogTitle id="create-library-title" style={{ paddingLeft: 24, paddingRight: 24, paddingTop: 24, paddingBottom: 4, fontFamily: 'var(--serif)', fontSize: 22, fontWeight: 900, lineHeight: 1.25 }}>Create library</DialogTitle>
+        <DialogContent style={{ paddingLeft: 24, paddingRight: 24, paddingTop: 12 }}>
+          <Typography variant="body2" color="text.secondary" style={{ marginBottom: 24 }}>Group media directories into a library for your connected clients.</Typography>
           <Stack spacing={2.5}>
             {error != null && <ErrorNotice error={error} />}
             {outcomeUnknown && <Alert severity="warning">The server response could not be confirmed. This library may already have been created. Check the library list before trying again.</Alert>}
@@ -194,8 +194,8 @@ export function CreateLibraryDialog({ roots, onClose, onCreated, onNavigationGua
               {collectionTypes.map((option) => <MenuItem key={option.value} value={option.value}>{option.label}</MenuItem>)}
             </TextField>
             <Box><TextField id="library-paths" name="Paths" required fullWidth multiline minRows={2} maxRows={6} label="Media directories" value={pathsText} onChange={(event) => setPathsText(event.target.value)} disabled={busy} error={invalidPaths || Boolean(fieldError(error, 'Paths'))} helperText={pathsMessage} slotProps={{ htmlInput: { spellCheck: false, autoCapitalize: 'none' } }} />
-            <Box sx={{ display: 'flex', justifyContent: 'flex-end', mt: 0.5 }}><Button type="button" size="small" startIcon={<FolderOpenOutlined />} onClick={() => setBrowsing(true)} disabled={busy || outcomeUnknown}>Browse directories</Button></Box></Box>
-            <Paper sx={{ p: 2, bgcolor: 'background.paper', borderRadius: '16px' }}><StorageRoots roots={roots} /></Paper>
+            <Box style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 4 }}><Button type="button" size="small" startIcon={<FolderOpenOutlined />} onClick={() => setBrowsing(true)} disabled={busy || outcomeUnknown}>Browse directories</Button></Box></Box>
+            <Paper style={{ padding: 16, backgroundColor: 'var(--s1)', borderRadius: '16px' }}><StorageRoots roots={roots} /></Paper>
             <Box component="section" aria-label="Library options"><Stack spacing={1}>
               <FormControlLabel control={<Checkbox checked={options.EnableLocalMetadata} disabled={busy || outcomeUnknown} onChange={(event) => setOptions({ ...options, EnableLocalMetadata: event.target.checked })} />} label="Import local metadata files" />
               <FormControlLabel control={<Checkbox checked={options.EnableLocalImages} disabled={busy || outcomeUnknown} onChange={(event) => setOptions({ ...options, EnableLocalImages: event.target.checked })} />} label="Import local artwork" />
@@ -205,10 +205,10 @@ export function CreateLibraryDialog({ roots, onClose, onCreated, onNavigationGua
               {fieldError(error, 'LibraryOptions') && <Typography variant="body2" color="error.main">{fieldError(error, 'LibraryOptions')}</Typography>}
             </Stack></Box>
             {type !== 'music' && <section className="media-create-feature-section" aria-labelledby="create-library-features-title"><h3 id="create-library-features-title">{t('Features and analysis')}</h3>{mediaFeatures.filter((feature) => !feature.episodes || type === 'tvshows').map((feature) => <div className="media-create-feature-row" key={feature.key}><div><strong>{t(feature.label)}</strong><span>{t(feature.description)}</span></div><Switch aria-label={t(feature.label)} checked={options[feature.key]} disabled={busy || outcomeUnknown} onChange={(event) => setOptions({ ...options, [feature.key]: event.target.checked })} /></div>)}<p>{t('Turning generation off keeps existing results. Replacing results requires an explicit regeneration request.')}</p></section>}
-            <FormControlLabel control={<Checkbox checked={scan} onChange={(event) => setScan(event.target.checked)} disabled={busy} />} label={<Box><Typography variant="body2" sx={{ fontWeight: 600 }}>Scan after creating</Typography><Typography variant="caption" color="text.secondary">Find media files and add them to the catalog.</Typography></Box>} />
+            <FormControlLabel control={<Checkbox checked={scan} onChange={(event) => setScan(event.target.checked)} disabled={busy} />} label={<Box><Typography variant="body2" style={{ fontWeight: 600 }}>Scan after creating</Typography><Typography variant="caption" color="text.secondary">Find media files and add them to the catalog.</Typography></Box>} />
           </Stack>
         </DialogContent>
-        <DialogActions sx={{ px: 3, pb: 3, pt: 1 }}>
+        <DialogActions style={{ paddingLeft: 24, paddingRight: 24, paddingBottom: 24, paddingTop: 8 }}>
           <Button color="secondary" onClick={close} disabled={busy}>{outcomeUnknown ? 'Close' : 'Cancel'}</Button>
           {outcomeUnknown ? <Button variant="contained" onClick={() => onClose(true)} startIcon={<RefreshRounded />}>Check libraries</Button> : <Button type="submit" variant="contained" disabled={busy || !name.trim() || paths.length === 0 || invalidPaths} startIcon={busy ? <CircularProgress size={16} color="inherit" /> : <AddRounded />}>{busy ? 'Creating library...' : 'Create library'}</Button>}
         </DialogActions>
@@ -240,11 +240,11 @@ function DeleteLibraryDialog({ library, onClose, onDeleted }: { library: Library
     <Dialog open role="alertdialog" onClose={busy ? undefined : onClose} fullWidth maxWidth="xs" aria-labelledby="delete-library-title" aria-describedby="delete-library-description">
       <DialogTitle id="delete-library-title">Delete library?</DialogTitle>
       <DialogContent>
-        <Typography translate="no" sx={{ fontWeight: 650, overflowWrap: 'anywhere', mb: 2 }}>{library.Name}</Typography>
+        <Typography translate="no" style={{ fontWeight: 650, overflowWrap: 'anywhere', marginBottom: 16 }}>{library.Name}</Typography>
         <Typography id="delete-library-description" color="text.secondary">This removes the library and its catalog records from Goby. Media files on disk will not be deleted.</Typography>
-        {error != null && <Box sx={{ mt: 2 }}><ErrorNotice error={error} /></Box>}
+        {error != null && <Box style={{ marginTop: 16 }}><ErrorNotice error={error} /></Box>}
       </DialogContent>
-      <DialogActions sx={{ px: 3, pb: 2.5 }}><Button onClick={onClose} disabled={busy} color="secondary">Keep library</Button><Button color="error" variant="contained" onClick={remove} disabled={busy} startIcon={busy ? <CircularProgress size={16} color="inherit" /> : <DeleteOutlineRounded />}>{busy ? 'Deleting...' : 'Delete library'}</Button></DialogActions>
+      <DialogActions style={{ paddingLeft: 24, paddingRight: 24, paddingBottom: 20 }}><Button onClick={onClose} disabled={busy} color="secondary">Keep library</Button><Button color="error" variant="contained" onClick={remove} disabled={busy} startIcon={busy ? <CircularProgress size={16} color="inherit" /> : <DeleteOutlineRounded />}>{busy ? 'Deleting...' : 'Delete library'}</Button></DialogActions>
     </Dialog>
   );
 }
@@ -272,16 +272,16 @@ function RefreshMediaDialog({ library, outcomeUnknown, onUnknown, onClose, onSta
     <Dialog open onClose={busy ? undefined : onClose} fullWidth maxWidth="xs" aria-labelledby="refresh-media-title" aria-describedby="refresh-media-description">
       <DialogTitle id="refresh-media-title">Refresh media details?</DialogTitle>
       <DialogContent aria-busy={busy}>
-        <Typography translate="no" sx={{ fontWeight: 650, overflowWrap: 'anywhere', mb: 2 }}>{library.Name}</Typography>
+        <Typography translate="no" style={{ fontWeight: 650, overflowWrap: 'anywhere', marginBottom: 16 }}>{library.Name}</Typography>
         <Stack id="refresh-media-description" spacing={2}>
           <Typography color="text.secondary">This re-reads every media file in this library and rebuilds playback indexes for supported formats. It can take longer than a normal scan.</Typography>
           <Typography color="text.secondary">Your edited metadata and play history are kept.</Typography>
           <Typography variant="body2" color="text.secondary">Some formats do not support playback indexes, even when the refresh completes.</Typography>
         </Stack>
-        {error != null && <Box sx={{ mt: 2 }}><ErrorNotice error={error} /></Box>}
-        {outcomeUnknown && <Alert severity="warning" sx={{ mt: 2 }}>The server response could not be confirmed. This refresh may already be running. View Tasks and check this library before requesting another refresh.</Alert>}
+        {error != null && <Box style={{ marginTop: 16 }}><ErrorNotice error={error} /></Box>}
+        {outcomeUnknown && <Alert severity="warning" style={{ marginTop: 16 }}>The server response could not be confirmed. This refresh may already be running. View Tasks and check this library before requesting another refresh.</Alert>}
       </DialogContent>
-      <DialogActions sx={{ px: 3, pb: 2.5, flexWrap: 'wrap', gap: 1 }}>
+      <DialogActions style={{ paddingLeft: 24, paddingRight: 24, paddingBottom: 20, flexWrap: 'wrap', gap: 8 }}>
         <Button autoFocus color="secondary" onClick={onClose} disabled={busy}>{outcomeUnknown ? 'Close' : 'Cancel'}</Button>
         {outcomeUnknown
           ? <Button variant="contained" onClick={onTasks} startIcon={<PlaylistAddCheckRounded />}>View tasks</Button>
@@ -430,7 +430,7 @@ export function LibrariesPage({ onTasks, onBackgroundTasks = onTasks, onAnalysis
 
   return (
     <Box aria-busy={loading} className="media-page media-libraries-page">
-      <PageHeading title="Libraries" description={description} action={<Stack direction="row" sx={{ gap: 1, flexWrap: 'wrap' }}><Button variant="outlined" startIcon={<RefreshRounded />} onClick={() => void scanAll()} disabled={!libraries?.Items.length || scanning.size > 0 || unconfirmedRefreshes.size > 0}>Scan all libraries</Button><Button variant="contained" startIcon={<AddRounded />} onClick={() => setCreating(true)} disabled={!canCreate}>Create library</Button></Stack>} />
+      <PageHeading title="Libraries" description={description} action={<Stack direction="row" style={{ gap: 8, flexWrap: 'wrap' }}><Button variant="outlined" startIcon={<RefreshRounded />} onClick={() => void scanAll()} disabled={!libraries?.Items.length || scanning.size > 0 || unconfirmedRefreshes.size > 0}>Scan all libraries</Button><Button variant="contained" startIcon={<AddRounded />} onClick={() => setCreating(true)} disabled={!canCreate}>Create library</Button></Stack>} />
       <Stack spacing={2.25}>
         {error != null && <ErrorNotice error={error} retry={refresh} />}
         {rootsError != null && <ErrorNotice error={rootsError} retry={refresh} />}
@@ -441,7 +441,7 @@ export function LibrariesPage({ onTasks, onBackgroundTasks = onTasks, onAnalysis
         </Alert>)}
         {!libraries && loading && <Stack spacing={1} role="status" aria-label="Loading libraries"><Skeleton variant="rounded" height={72} /><Skeleton variant="rounded" height={72} /><Skeleton variant="rounded" height={72} /></Stack>}
         {libraries && libraries.Items.length === 0 && <Paper variant="outlined" className="media-empty-state">
-          <VideoLibraryOutlined sx={{ fontSize: 32, color: 'var(--ink3)' }} />
+          <VideoLibraryOutlined style={{ fontSize: 32, color: 'var(--ink3)' }} />
           <Typography component="h2" variant="h3">Your catalog starts with a library</Typography>
           <Typography color="text.secondary">{canCreate ? 'Create a library, choose its media directories, and scan to discover your collection.' : 'Once the server has access to a media directory, you can create your first library here.'}</Typography>
           <Button onClick={() => setCreating(true)} variant="outlined" startIcon={<AddRounded />} disabled={!canCreate}>Create library</Button>
@@ -460,7 +460,7 @@ export function LibrariesPage({ onTasks, onBackgroundTasks = onTasks, onAnalysis
                   <td className="media-library-result"><ScanResult library={library} job={job} loading={scans.loading} failed={scans.error != null} atLimit={scans.data?.atLimit} /></td>
                   <td className="media-library-paths"><DirectoryStatus paths={library.Paths} directories={directoryResource.directories} loading={directoryResource.loading} stale={directoryResource.error != null} /></td>
                   <td className="media-library-last"><LastScan library={library} job={job} loading={scans.loading} />{unconfirmedRefreshes.has(library.Id) && <span className="media-secondary-line media-warning">{t('Check the last request in Tasks')}</span>}</td>
-                  <td className="media-row-actions"><Tooltip title="Scan library"><IconButton size="small" onClick={() => void scanLibrary(library)} aria-label={t('Scan library {name}', { name: library.Name })} disabled={scanning.has(library.Id) || unconfirmedRefreshes.has(library.Id)}>{scanning.has(library.Id) ? <CircularProgress size={15} color="inherit" /> : <RefreshRounded sx={{ fontSize: 15 }} />}</IconButton></Tooltip><Tooltip title="Manage items"><IconButton size="small" onClick={() => onManageItems(library)} aria-label={t('Manage items in {name}', { name: library.Name })}><ListAltRounded sx={{ fontSize: 15 }} /></IconButton></Tooltip><IconButton size="small" aria-label={t('More actions for {name}', { name: library.Name })} aria-haspopup="menu" aria-controls={menu?.library.Id === library.Id ? 'library-actions-menu' : undefined} aria-expanded={menu?.library.Id === library.Id ? true : undefined} onClick={(event) => setMenu({ anchor: event.currentTarget, library })}><MoreVertRounded sx={{ fontSize: 15 }} /></IconButton></td>
+                  <td className="media-row-actions"><Tooltip title="Scan library"><IconButton size="small" onClick={() => void scanLibrary(library)} aria-label={t('Scan library {name}', { name: library.Name })} disabled={scanning.has(library.Id) || unconfirmedRefreshes.has(library.Id)}>{scanning.has(library.Id) ? <CircularProgress size={15} color="inherit" /> : <RefreshRounded style={{ fontSize: 15 }} />}</IconButton></Tooltip><Tooltip title="Manage items"><IconButton size="small" onClick={() => onManageItems(library)} aria-label={t('Manage items in {name}', { name: library.Name })}><ListAltRounded style={{ fontSize: 15 }} /></IconButton></Tooltip><IconButton size="small" aria-label={t('More actions for {name}', { name: library.Name })} aria-haspopup="menu" aria-controls={menu?.library.Id === library.Id ? 'library-actions-menu' : undefined} aria-expanded={menu?.library.Id === library.Id ? true : undefined} onClick={(event) => setMenu({ anchor: event.currentTarget, library })}><MoreVertRounded style={{ fontSize: 15 }} /></IconButton></td>
                 </tr>;
               })}</tbody>
             </table>
@@ -469,15 +469,15 @@ export function LibrariesPage({ onTasks, onBackgroundTasks = onTasks, onAnalysis
         </section>}
         <div className="media-libraries-bottom">
           <LibraryDirectoriesPanelContent paths={libraries ? registeredPaths : undefined} resource={directoryResource} librariesByPath={librariesByPath} />
-          <section className="media-panel" aria-labelledby="media-background-title"><div className="media-panel-heading"><h2 id="media-background-title">{t('Scans and processing')}</h2><Button size="small" onClick={onBackgroundTasks}>View tasks</Button></div><div className="media-panel-body"><p>{t('Scans discover files and update the catalog. Background analysis uses the features enabled for each library.')}</p><p className="media-muted">{t('Progress and errors are recorded in Tasks. Stopping a scan keeps catalog entries already processed.')}</p><Stack direction="row" sx={{ gap: 1, flexWrap: 'wrap' }}>{onAnalysis && <Button variant="outlined" onClick={onAnalysis} startIcon={<MonitorHeartOutlined />}>Media analysis</Button>}<Button onClick={onTasks} startIcon={<PlaylistAddCheckRounded />}>Scan history</Button></Stack></div></section>
+          <section className="media-panel" aria-labelledby="media-background-title"><div className="media-panel-heading"><h2 id="media-background-title">{t('Scans and processing')}</h2><Button size="small" onClick={onBackgroundTasks}>View tasks</Button></div><div className="media-panel-body"><p>{t('Scans discover files and update the catalog. Background analysis uses the features enabled for each library.')}</p><p className="media-muted">{t('Progress and errors are recorded in Tasks. Stopping a scan keeps catalog entries already processed.')}</p><Stack direction="row" style={{ gap: 8, flexWrap: 'wrap' }}>{onAnalysis && <Button variant="outlined" onClick={onAnalysis} startIcon={<MonitorHeartOutlined />}>Media analysis</Button>}<Button onClick={onTasks} startIcon={<PlaylistAddCheckRounded />}>Scan history</Button></Stack></div></section>
         </div>
       </Stack>
-      <Menu id="library-actions-menu" anchorEl={menu?.anchor} open={Boolean(menu)} onClose={() => setMenu(undefined)} slotProps={{ paper: { sx: { minWidth: 228, borderRadius: '12px', bgcolor: 'var(--s2)' } } }}>
+      <Menu id="library-actions-menu" anchorEl={menu?.anchor} open={Boolean(menu)} onClose={() => setMenu(undefined)} slotProps={{ paper: { style: { minWidth: 228, borderRadius: '12px', backgroundColor: 'var(--s2)' } } }}>
         <MenuItem onClick={() => { setEditingLibrary(menu?.library); setMenu(undefined); }}><ListItemIcon><EditOutlined fontSize="small" /></ListItemIcon>Library settings</MenuItem>
         <MenuItem onClick={() => { setBindingLibrary(menu?.library); setMenu(undefined); }}><ListItemIcon><FolderOpenOutlined fontSize="small" /></ListItemIcon>Storage bindings</MenuItem>
         <MenuItem disabled={Boolean(menu && scanning.has(menu.library.Id))} onClick={() => { setRefreshingMedia(menu?.library); setMenu(undefined); }}><ListItemIcon><RestartAltRounded fontSize="small" /></ListItemIcon>Refresh media details</MenuItem>
         <Divider />
-        <MenuItem disabled={Boolean(menu && scanning.has(menu.library.Id))} onClick={() => { setDeleting(menu?.library); setMenu(undefined); }} sx={{ color: 'error.main' }}><ListItemIcon sx={{ color: 'inherit' }}><DeleteOutlineRounded fontSize="small" /></ListItemIcon>Delete library</MenuItem>
+        <MenuItem disabled={Boolean(menu && scanning.has(menu.library.Id))} onClick={() => { setDeleting(menu?.library); setMenu(undefined); }} style={{ color: 'var(--err)' }}><ListItemIcon style={{ color: 'inherit' }}><DeleteOutlineRounded fontSize="small" /></ListItemIcon>Delete library</MenuItem>
       </Menu>
       {creating && roots && <CreateLibraryDialog roots={roots} onClose={(needsRefresh) => { setCreating(false); if (needsRefresh) refresh(); }} onCreated={(result) => libraryChanged(result, true)} onNavigationGuardChange={onNavigationGuardChange} />}
       {deleting && <DeleteLibraryDialog library={deleting} onClose={() => setDeleting(undefined)} onDeleted={() => { setNotice({ template: 'Library {name} deleted. Media files were kept.', name: deleting.Name }); setDeleting(undefined); refresh(); }} />}

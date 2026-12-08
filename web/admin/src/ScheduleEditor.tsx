@@ -201,7 +201,7 @@ export function ScheduleEditor({ taskId, onClose, onSaved, onNavigationGuardChan
     <Dialog open onClose={() => requestAction('close')} fullWidth maxWidth="sm" data-layout="modal" className="system-schedule-editor" aria-labelledby="schedule-editor-title">
       <DialogTitle id="schedule-editor-title">Trigger rules{task && <Typography component="span" variant="body2" className="system-schedule-task-name">{task.Name}</Typography>}</DialogTitle>
       <DialogContent aria-busy={disabled}>
-        <Stack spacing={2.5} sx={{ pt: 0.5 }}>
+        <Stack spacing={2.5} style={{ paddingTop: 4 }}>
           {loading && <Stack role="status" aria-label="Loading schedule"><Skeleton height={56} /><Skeleton height={150} /></Stack>}
           {loadError != null && <ErrorNotice error={loadError} retry={() => setRevision((value) => value + 1)} />}
           {error != null && <ErrorNotice error={error} />}
@@ -209,7 +209,7 @@ export function ScheduleEditor({ taskId, onClose, onSaved, onNavigationGuardChan
           {blocked && <Alert severity="warning">{error instanceof ApiError && error.status === 409
             ? 'This schedule changed after you opened it. Reload the latest schedule and review it before saving again.'
             : 'The save result could not be confirmed. The schedule may already have changed. Reload the latest schedule before saving again.'}
-            <Button color="inherit" size="small" startIcon={<RefreshRounded />} onClick={() => requestAction('reload')} sx={{ display: 'flex', mt: 1, ml: -1 }}>Reload latest schedule</Button>
+            <Button color="inherit" size="small" startIcon={<RefreshRounded />} onClick={() => requestAction('reload')} style={{ display: 'flex', marginTop: 8, marginLeft: -8 }}>Reload latest schedule</Button>
           </Alert>}
           {notice && <Alert severity="success">{notice}</Alert>}
           {draft && !loading && <>
@@ -238,21 +238,21 @@ export function ScheduleEditor({ taskId, onClose, onSaved, onNavigationGuardChan
             {candidateTouched && <Typography variant="caption" color="text.secondary">Add the new rule or reset it before previewing and saving.</Typography>}
             <Box><Button variant="outlined" size="small" startIcon={busy === 'preview' ? <CircularProgress size={16} color="inherit" /> : <EventAvailableOutlined />} onClick={() => void previewSchedule()} disabled={disabled || !input || candidateTouched || blocked || Boolean(loadError)}>{busy === 'preview' ? 'Loading preview...' : 'Preview schedule'}</Button></Box>
             {previewMatches && preview && <Paper variant="outlined" component="section" aria-label="Schedule preview" className="system-schedule-preview">
-              <Typography variant="body2" sx={{ fontWeight: 600 }}>Schedule preview is current.</Typography>
+              <Typography variant="body2" style={{ fontWeight: 600 }}>Schedule preview is current.</Typography>
               <Typography variant="caption" color="text.secondary">Server time: {scheduleDate(preview.result.ServerTime, draft.timezone.trim())}</Typography>
-              {preview.result.Items.length === 0 && <Typography variant="body2" sx={{ mt: 1.5 }}>No automatic runs are scheduled.</Typography>}
-              <details><summary>{t('Upcoming occurrences')}</summary>{preview.result.Items.map((item) => <Box key={item.Index} sx={{ mt: 1.5 }}>
-                <Typography variant="body2" sx={{ fontWeight: 650 }}>{t('Trigger {count}', { count: item.Index + 1 })}</Typography>
+              {preview.result.Items.length === 0 && <Typography variant="body2" style={{ marginTop: 12 }}>No automatic runs are scheduled.</Typography>}
+              <details><summary>{t('Upcoming occurrences')}</summary>{preview.result.Items.map((item) => <Box key={item.Index} style={{ marginTop: 12 }}>
+                <Typography variant="body2" style={{ fontWeight: 650 }}>{t('Trigger {count}', { count: item.Index + 1 })}</Typography>
                 {item.Event && <Typography variant="body2" color="text.secondary">{draft.triggers[item.Index]?.kind === 'startup' ? 'At the next server startup' : taskTriggerLabel(input!.Triggers[item.Index], t)}</Typography>}
-                <Box component="ul" sx={{ m: 0, pl: 2.5 }}>{item.Occurrences.map((time) => <Typography key={time} component="li" variant="body2" sx={{ overflowWrap: 'anywhere' }}><time dateTime={time}>{scheduleDate(time, draft.timezone.trim())}</time></Typography>)}</Box>
+                <Box component="ul" style={{ margin: 0, paddingLeft: 20 }}>{item.Occurrences.map((time) => <Typography key={time} component="li" variant="body2" style={{ overflowWrap: 'anywhere' }}><time dateTime={time}>{scheduleDate(time, draft.timezone.trim())}</time></Typography>)}</Box>
               </Box>)}</details>
-              <Typography variant="caption" color="text.secondary" component="p" sx={{ mb: 0, mt: 2 }}>Preview uses the server clock. Saved interval times may differ slightly.</Typography>
+              <Typography variant="caption" color="text.secondary" component="p" style={{ marginBottom: 0, marginTop: 16 }}>Preview uses the server clock. Saved interval times may differ slightly.</Typography>
             </Paper>}
           </>}
         </Stack>
       </DialogContent>
       <DialogActions className="system-schedule-editor-actions"><Typography variant="caption">Preview and save to apply rule changes.</Typography><Button color="secondary" onClick={() => requestAction('close')} disabled={Boolean(busy)}>Close</Button><Button variant="contained" startIcon={busy === 'save' ? <CircularProgress size={16} color="inherit" /> : <SaveOutlined />} onClick={() => void save()} disabled={disabled || !scheduleDirty || candidateTouched || !previewMatches || blocked || Boolean(loadError)}>{busy === 'save' ? 'Saving schedule...' : 'Save schedule'}</Button></DialogActions>
     </Dialog>
-    {pendingAction && <Dialog open onClose={() => setPendingAction(undefined)} fullWidth maxWidth="xs" aria-labelledby="discard-schedule-title"><DialogTitle id="discard-schedule-title">Discard schedule changes?</DialogTitle><DialogContent><Typography variant="body2" color="text.secondary">{pendingAction === 'reload' ? 'Reloading replaces your draft with the latest saved schedule.' : 'Your schedule changes have not been saved.'}</Typography></DialogContent><DialogActions sx={{ px: 3, pb: 2.5, flexWrap: 'wrap', gap: 1 }}><Button color="secondary" onClick={() => setPendingAction(undefined)} autoFocus>Keep editing</Button><Button color="error" variant="contained" onClick={() => finishAction(pendingAction)}>{pendingAction === 'reload' ? 'Discard draft and reload' : 'Discard changes'}</Button></DialogActions></Dialog>}
+    {pendingAction && <Dialog open onClose={() => setPendingAction(undefined)} fullWidth maxWidth="xs" aria-labelledby="discard-schedule-title"><DialogTitle id="discard-schedule-title">Discard schedule changes?</DialogTitle><DialogContent><Typography variant="body2" color="text.secondary">{pendingAction === 'reload' ? 'Reloading replaces your draft with the latest saved schedule.' : 'Your schedule changes have not been saved.'}</Typography></DialogContent><DialogActions style={{ paddingLeft: 24, paddingRight: 24, paddingBottom: 20, flexWrap: 'wrap', gap: 8 }}><Button color="secondary" onClick={() => setPendingAction(undefined)} autoFocus>Keep editing</Button><Button color="error" variant="contained" onClick={() => finishAction(pendingAction)}>{pendingAction === 'reload' ? 'Discard draft and reload' : 'Discard changes'}</Button></DialogActions></Dialog>}
   </>;
 }

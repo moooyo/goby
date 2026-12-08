@@ -164,7 +164,7 @@ export function IdentifyMetadataDialog({ item, onClose, onApplied, onNavigationG
             <legend>{t('Candidate results')}</legend>
             {matches.map((match) => <label key={match.Id} className="media-identify-candidate" data-selected={match.Id === selectedId}>
               <input type="radio" name="identify-candidate" aria-label={match.Year ? `${match.Name} (${match.Year})` : match.Name} checked={match.Id === selectedId} onChange={() => setSelectedId(match.Id)} />
-              <span className="media-item-tile" aria-hidden="true"><VideoLibraryOutlined sx={{ fontSize: 16 }} /></span>
+              <span className="media-item-tile" aria-hidden="true"><VideoLibraryOutlined style={{ fontSize: 16 }} /></span>
               <span className="media-identify-match" translate="no">
                 <strong>{match.Name}{match.Year ? <small className="media-mono media-muted"> · {match.Year}</small> : null}</strong>
                 {match.OriginalTitle && match.OriginalTitle !== match.Name && <span className="media-muted">{match.OriginalTitle}</span>}
@@ -177,7 +177,7 @@ export function IdentifyMetadataDialog({ item, onClose, onApplied, onNavigationG
         <p id="media-identify-consequence" className="media-muted media-identify-consequence">{t('Applying a match updates this item’s automatic metadata from the selected online entry. Manual overrides and locked fields stay unchanged.')}</p>
       </Stack>
     </DialogContent>
-    <DialogActions sx={{ flexWrap: 'wrap' }}>
+    <DialogActions style={{ flexWrap: 'wrap' }}>
       {busy && <span role="status" className="media-identify-progress"><CircularProgress size={16} />{t(busy === 'search' ? 'Searching candidates…' : 'Applying identification…')}</span>}
       <Button color="secondary" disabled={Boolean(busy)} onClick={close}>Cancel</Button>
       <Button variant="contained" aria-describedby="media-identify-consequence" disabled={disabled || !selected} onClick={() => void apply()}>Apply identification</Button>

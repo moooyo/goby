@@ -6,7 +6,7 @@ import { ErrorNotice } from './components';
 import { fieldError } from './formFields';
 import { backgroundPreviewApi } from './backgroundPreviewApi';
 import type { BackgroundPreviewConfiguration, BackgroundPreviewProfile } from './backgroundPreviewApi';
-import { mediaPanelSx } from './MediaPagePrimitives';
+import { mediaPanelStyle } from './MediaPagePrimitives';
 
 type Draft = Record<keyof BackgroundPreviewProfile, string>;
 export interface BackgroundPreviewSettingsState { dirty: boolean; busy: boolean }
@@ -71,9 +71,9 @@ export function BackgroundPreviewSettings({ onStateChange, onLibraries, onTasks 
   }
 
   return <>
-    <Paper component="section" aria-labelledby="background-settings-title" variant="outlined" sx={{ ...mediaPanelSx, p: 2.5 }}>
+    <Paper component="section" aria-labelledby="background-settings-title" variant="outlined" style={{ ...mediaPanelStyle, padding: 20 }}>
       <Stack spacing={1.5}>
-        <Stack direction="row" sx={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 1 }}>
+        <Stack direction="row" style={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
           <Typography component="h2" variant="h3" id="background-settings-title">背景短片</Typography>
           <Button variant="outlined" onClick={() => setOpen(true)} disabled={busy}>生成设置{dirty ? ' •' : ''}</Button>
         </Stack>
@@ -82,12 +82,12 @@ export function BackgroundPreviewSettings({ onStateChange, onLibraries, onTasks 
         <Typography variant="body2" color="text.secondary">成品保存在片源旁，需要媒体目录可写。已有短片将持续保留，关闭自动生成、修改规格或清理分析缓存都不会删除或替换；只有明确重新生成才更新。</Typography>
         {!open && error != null && <ErrorNotice error={error} retry={reload} />}
         {!open && notice && <Alert severity="success">{notice}</Alert>}
-        <Stack direction="row" sx={{ flexWrap: 'wrap', gap: 1 }}><Button onClick={onLibraries}>打开媒体库设置</Button><Button onClick={onTasks}>查看生成任务</Button></Stack>
+        <Stack direction="row" style={{ flexWrap: 'wrap', gap: 8 }}><Button onClick={onLibraries}>打开媒体库设置</Button><Button onClick={onTasks}>查看生成任务</Button></Stack>
       </Stack>
     </Paper>
     <Dialog open={open} onClose={() => { if (!busy) setOpen(false); }} fullWidth maxWidth="sm" aria-labelledby="background-configuration-title">
       <DialogTitle id="background-configuration-title">背景短片生成设置</DialogTitle>
-      <DialogContent><Box component="form" id="background-configuration-form" noValidate onSubmit={(event) => { event.preventDefault(); void save(); }}><Stack spacing={2.5} sx={{ pt: 0.5 }}>
+      <DialogContent><Box component="form" id="background-configuration-form" noValidate onSubmit={(event) => { event.preventDefault(); void save(); }}><Stack spacing={2.5} style={{ paddingTop: 4 }}>
         <Typography variant="body2" color="text.secondary">保存只改变后续任务的生成规格，不会自动重新生成已有短片。</Typography>
         {error != null && <ErrorNotice error={error} />}
         {review && <Alert severity="warning">设置已变化或无法确认保存结果，草稿已保留。重新加载最新设置后，请核对草稿再保存。<Button color="inherit" disabled={busy || loading} onClick={reload}>重新加载并保留草稿</Button></Alert>}
@@ -102,11 +102,11 @@ export function BackgroundPreviewSettings({ onStateChange, onLibraries, onTasks 
             return <TextField key={key} fullWidth label={label} value={draft[key]} disabled={disabled} error={Boolean(problem)} helperText={problem ?? help} slotProps={{ htmlInput: { inputMode: 'numeric' } }} onChange={(event) => { setDraft({ ...draft, [key]: event.target.value }); if (!review) setError(undefined); setNotice(''); }} />;
           })}
           <Typography variant="body2" color="text.secondary">截取起点优先使用人工设置，其次使用片头结束后 3 秒；没有片头标记时使用片长的 5%，限制在 30 秒至 5 分钟。短片不会越过已知片尾或影片结束时间。</Typography>
-          <Stack direction="row" sx={{ gap: 1, flexWrap: 'wrap' }}><Button disabled={disabled} onClick={() => { if (saved) { setDraft(draftFor(saved.Defaults)); setNotice(''); } }}>使用默认规格</Button><Button disabled={busy || loading || !saved} onClick={() => { if (saved) { setDraft(draftFor(saved.Profile)); setNotice('已恢复上次确认的设置。'); } }}>放弃草稿</Button></Stack>
+          <Stack direction="row" style={{ gap: 8, flexWrap: 'wrap' }}><Button disabled={disabled} onClick={() => { if (saved) { setDraft(draftFor(saved.Defaults)); setNotice(''); } }}>使用默认规格</Button><Button disabled={busy || loading || !saved} onClick={() => { if (saved) { setDraft(draftFor(saved.Profile)); setNotice('已恢复上次确认的设置。'); } }}>放弃草稿</Button></Stack>
           {dirty && <Typography role="status" variant="caption" color="text.secondary">生成设置尚未保存，关闭此窗口将保留草稿。</Typography>}
         </>}
       </Stack></Box></DialogContent>
-      <DialogActions sx={{ p: 3, gap: 1, flexWrap: 'wrap' }}><Button disabled={busy || loading} onClick={reload}>重新加载</Button><Button disabled={busy} onClick={() => setOpen(false)}>关闭</Button><Button type="submit" form="background-configuration-form" variant="contained" disabled={disabled || !dirty || !parsed?.profile} startIcon={busy ? <CircularProgress size={16} color="inherit" /> : undefined}>保存生成设置</Button></DialogActions>
+      <DialogActions style={{ padding: 24, gap: 8, flexWrap: 'wrap' }}><Button disabled={busy || loading} onClick={reload}>重新加载</Button><Button disabled={busy} onClick={() => setOpen(false)}>关闭</Button><Button type="submit" form="background-configuration-form" variant="contained" disabled={disabled || !dirty || !parsed?.profile} startIcon={busy ? <CircularProgress size={16} color="inherit" /> : undefined}>保存生成设置</Button></DialogActions>
     </Dialog>
   </>;
 }

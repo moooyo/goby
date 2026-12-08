@@ -126,17 +126,17 @@ export function BackgroundPreviewEditorDialog({ itemId, itemName, currentUserId,
 
   return <>
     <Dialog open fullWidth maxWidth="sm" onClose={close} aria-labelledby="background-editor-title">
-      <Box component="form" noValidate onSubmit={(event) => { event.preventDefault(); void save(); }} sx={{ display: 'flex', flexDirection: 'column', minHeight: 0, overflow: 'hidden' }}>
-        <DialogTitle id="background-editor-heading"><Typography component="span" variant="h3" id="background-editor-title">背景短片</Typography><Typography variant="body2" color="text.secondary" sx={{ mt: 0.5, overflowWrap: 'anywhere' }}>{itemName}</Typography></DialogTitle>
-        <DialogContent aria-busy={loading || Boolean(busy)}><Stack spacing={2.5} sx={{ pt: 0.5 }}>
+      <Box component="form" noValidate onSubmit={(event) => { event.preventDefault(); void save(); }} style={{ display: 'flex', flexDirection: 'column', minHeight: 0, overflow: 'hidden' }}>
+        <DialogTitle id="background-editor-heading"><Typography component="span" variant="h3" id="background-editor-title">背景短片</Typography><Typography variant="body2" color="text.secondary" style={{ marginTop: 4, overflowWrap: 'anywhere' }}>{itemName}</Typography></DialogTitle>
+        <DialogContent aria-busy={loading || Boolean(busy)}><Stack spacing={2.5} style={{ paddingTop: 4 }}>
           {error != null && <ErrorNotice error={error} />}
           {review && <Alert severity="warning">起点或片源已变化，或无法确认保存结果。草稿已保留，请重新加载并核对后再操作。</Alert>}
           {pending && <Alert severity="warning">上一次{pending.Force ? '重新生成' : '生成'}请求尚未确认。核对时会使用同一个请求编号，避免重复提交。<Button color="inherit" disabled={Boolean(busy) || loading || dirty || !saved} onClick={() => void generate(pending)}>核对生成请求</Button></Alert>}
           {notice && <Alert severity="success">{notice}</Alert>}
           {loading && !saved && <Skeleton variant="rounded" height={260} aria-label="正在加载背景短片" />}
           {current && saved && <>
-            <Paper component="section" aria-label="已保存的背景短片" variant="outlined" sx={{ p: 2 }}><Stack spacing={1}>
-              <Stack direction="row" sx={{ alignItems: 'center', gap: 1, flexWrap: 'wrap' }}><Typography component="h3" variant="h4">已保存的成品</Typography><Chip size="small" variant="outlined" color={current.Artifact.Available ? 'success' : 'default'} label={current.Artifact.Available ? '可以播放' : '尚无成品'} /></Stack>
+            <Paper component="section" aria-label="已保存的背景短片" variant="outlined" style={{ padding: 16 }}><Stack spacing={1}>
+              <Stack direction="row" style={{ alignItems: 'center', gap: 8, flexWrap: 'wrap' }}><Typography component="h3" variant="h4">已保存的成品</Typography><Chip size="small" variant="outlined" color={current.Artifact.Available ? 'success' : 'default'} label={current.Artifact.Available ? '可以播放' : '尚无成品'} /></Stack>
               {current.Artifact.Available ? <>
                 <Typography variant="body2">截取区间：{ticksToSeconds(current.Artifact.StartPositionTicks)}–{ticksToSeconds(current.Artifact.StartPositionTicks + current.Artifact.RunTimeTicks)} 秒</Typography>
                 <Typography variant="body2" color="text.secondary">{current.Artifact.Width} × {current.Artifact.Height} · {analysisBytes(current.Artifact.Size)} · 无音轨</Typography>
@@ -144,10 +144,10 @@ export function BackgroundPreviewEditorDialog({ itemId, itemName, currentUserId,
               </> : <Typography variant="body2" color="text.secondary">尚无可播放的背景短片，可手动生成，或在媒体库设置中开启自动生成。</Typography>}
             </Stack></Paper>
             <Box component="section" aria-label="背景短片任务状态"><Stack spacing={1}>
-              <Stack direction="row" sx={{ alignItems: 'center', gap: 1, flexWrap: 'wrap' }}><Typography variant="body2">最近任务：</Typography><Chip size="small" label={labels[current.State]} color={current.State === 'failed' ? 'error' : active(current) ? 'primary' : 'default'} /></Stack>
+              <Stack direction="row" style={{ alignItems: 'center', gap: 8, flexWrap: 'wrap' }}><Typography variant="body2">最近任务：</Typography><Chip size="small" label={labels[current.State]} color={current.State === 'failed' ? 'error' : active(current) ? 'primary' : 'default'} /></Stack>
               {active(current) && <Typography variant="body2" color="text.secondary">正在后台排队或生成，可以关闭此窗口；任务中心提供进度与取消操作。</Typography>}
               {current.State === 'ready' && current.Reused && <Typography variant="body2" color="text.secondary">已有成品已复用，没有重复生成。</Typography>}
-              {current.ErrorCode && <Typography variant="body2" color="error.main" sx={{ overflowWrap: 'anywhere' }}>任务错误：{current.ErrorCode}</Typography>}
+              {current.ErrorCode && <Typography variant="body2" color="error.main" style={{ overflowWrap: 'anywhere' }}>任务错误：{current.ErrorCode}</Typography>}
               {pollError != null && <ErrorNotice error={pollError} retry={reload} />}
               {onTasks && <Box><Button onClick={onTasks} disabled={Boolean(busy)}>查看生成任务</Button></Box>}
             </Stack></Box>
@@ -156,17 +156,17 @@ export function BackgroundPreviewEditorDialog({ itemId, itemName, currentUserId,
             <TextField fullWidth label="手动截取起点（秒）" value={draft} disabled={disabled} onChange={(event) => { setDraft(event.target.value); setError(undefined); setNotice(''); }} error={Boolean(startError)} helperText={startError ?? '留空使用自动规则；从 0 开始，最多保留 7 位小数。'} slotProps={{ htmlInput: { inputMode: 'decimal' } }} />
             <Typography variant="body2" color="text.secondary">自动规则：优先从片头结束后 3 秒开始；没有片头标记时取片长的 5%，限制在 30 秒至 5 分钟。片段不会越过已知片尾或影片结束。</Typography>
             <Typography variant="body2" color="text.secondary">保存起点不会启动生成。成品保存在片源旁并长期保留，修改起点或关闭自动生成都不会删除；媒体目录必须可写。</Typography>
-            <Stack direction="row" sx={{ gap: 1, flexWrap: 'wrap' }}>
+            <Stack direction="row" style={{ gap: 8, flexWrap: 'wrap' }}>
               <Button variant="outlined" disabled={!canGenerate || current.Artifact.Available} onClick={() => start(false)}>生成缺失短片</Button>
               <Button variant="outlined" color="warning" disabled={!canGenerate || !current.Artifact.Available} onClick={() => setConfirmRegenerate(true)}>重新生成</Button>
             </Stack>
           </>}
         </Stack></DialogContent>
-        <DialogActions sx={{ p: 3, gap: 1, flexWrap: 'wrap' }}><Typography variant="caption" color="text.secondary" sx={{ mr: 'auto' }}>{dirty ? '截取起点尚未保存' : saved ? '起点已保存' : ''}</Typography><Button onClick={reload} disabled={Boolean(busy) || loading}>刷新</Button><Button onClick={close} disabled={Boolean(busy)}>关闭</Button><Button type="submit" variant="contained" disabled={disabled || !dirty || invalid || !saved} startIcon={busy === 'save' ? <CircularProgress size={16} color="inherit" /> : <SaveOutlined />}>保存起点</Button></DialogActions>
+        <DialogActions style={{ padding: 24, gap: 8, flexWrap: 'wrap' }}><Typography variant="caption" color="text.secondary" style={{ marginRight: 'auto' }}>{dirty ? '截取起点尚未保存' : saved ? '起点已保存' : ''}</Typography><Button onClick={reload} disabled={Boolean(busy) || loading}>刷新</Button><Button onClick={close} disabled={Boolean(busy)}>关闭</Button><Button type="submit" variant="contained" disabled={disabled || !dirty || invalid || !saved} startIcon={busy === 'save' ? <CircularProgress size={16} color="inherit" /> : <SaveOutlined />}>保存起点</Button></DialogActions>
       </Box>
     </Dialog>
     {confirmRegenerate && <Dialog open fullWidth maxWidth="xs" onClose={() => { if (!mutation.current) setConfirmRegenerate(false); }} aria-labelledby="background-regenerate-title" aria-describedby="background-regenerate-description">
-      <DialogTitle id="background-regenerate-title">重新生成背景短片？</DialogTitle><DialogContent><Typography id="background-regenerate-description">将按当前保存的起点和生成规格，为「{itemName}」重新生成短片。新文件生成成功后才替换已有成品；失败或取消会保留原成品。</Typography></DialogContent><DialogActions sx={{ p: 3, gap: 1, flexWrap: 'wrap' }}><Button autoFocus disabled={Boolean(busy)} onClick={() => setConfirmRegenerate(false)}>保留现有短片</Button><Button variant="contained" color="warning" disabled={!canGenerate} onClick={() => start(true)} startIcon={busy === 'generate' ? <CircularProgress size={16} color="inherit" /> : undefined}>确认重新生成</Button></DialogActions>
+      <DialogTitle id="background-regenerate-title">重新生成背景短片？</DialogTitle><DialogContent><Typography id="background-regenerate-description">将按当前保存的起点和生成规格，为「{itemName}」重新生成短片。新文件生成成功后才替换已有成品；失败或取消会保留原成品。</Typography></DialogContent><DialogActions style={{ padding: 24, gap: 8, flexWrap: 'wrap' }}><Button autoFocus disabled={Boolean(busy)} onClick={() => setConfirmRegenerate(false)}>保留现有短片</Button><Button variant="contained" color="warning" disabled={!canGenerate} onClick={() => start(true)} startIcon={busy === 'generate' ? <CircularProgress size={16} color="inherit" /> : undefined}>确认重新生成</Button></DialogActions>
     </Dialog>}
   </>;
 }

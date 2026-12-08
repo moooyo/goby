@@ -37,24 +37,24 @@ function difference(before: StorageIdentity | undefined, after: StorageIdentity 
 function IdentityDetails({ identity, empty }: { identity?: StorageIdentity; empty: string }) {
   if (!identity) return <Typography variant="body2" color="text.secondary">{empty}</Typography>;
   return (
-    <Box component="dl" sx={{ m: 0 }}>
+    <Box component="dl" style={{ margin: 0 }}>
       <Typography component="dt" variant="caption" color="text.secondary">Filesystem ID</Typography>
-      <Typography component="dd" variant="body2" sx={{ ...mono, m: 0, mb: 1 }}>{identity.FilesystemUUID}</Typography>
+      <Typography component="dd" variant="body2" style={{ ...mono, margin: 0, marginBottom: 8 }}>{identity.FilesystemUUID}</Typography>
       <Typography component="dt" variant="caption" color="text.secondary">Directory ID</Typography>
-      <Typography component="dd" variant="body2" sx={{ ...mono, m: 0 }}>{identity.Digest}</Typography>
+      <Typography component="dd" variant="body2" style={{ ...mono, margin: 0 }}>{identity.Digest}</Typography>
     </Box>
   );
 }
 
 function IdentityComparison({ before, after, observed }: { before?: StorageIdentity; after?: StorageIdentity; observed: boolean }) {
   return (
-    <Box sx={{ display: 'grid', gridTemplateColumns: { xs: 'minmax(0, 1fr)', sm: 'repeat(2, minmax(0, 1fr))' }, gap: 2 }}>
-      <Box sx={{ minWidth: 0 }}>
-        <Typography variant="body2" sx={{ fontWeight: 650, mb: 1 }}>Previously approved</Typography>
+    <Box className="goby-grid-sm-2" style={{ gap: 16 }}>
+      <Box style={{ minWidth: 0 }}>
+        <Typography variant="body2" style={{ fontWeight: 650, marginBottom: 8 }}>Previously approved</Typography>
         <IdentityDetails identity={before} empty="No previous approval" />
       </Box>
-      <Box sx={{ minWidth: 0 }}>
-        <Typography variant="body2" sx={{ fontWeight: 650, mb: 1 }}>Current observation</Typography>
+      <Box style={{ minWidth: 0 }}>
+        <Typography variant="body2" style={{ fontWeight: 650, marginBottom: 8 }}>Current observation</Typography>
         <IdentityDetails identity={after} empty={observed ? 'Not present in this observation' : 'Unavailable'} />
       </Box>
     </Box>
@@ -73,8 +73,8 @@ function TopologyComparison({ binding }: { binding: RootBinding }) {
         const after = binding.Observed?.[key];
         const change = difference(before, after, observed);
         return (
-          <Paper key={key} variant="outlined" sx={{ p: 2, minWidth: 0 }}>
-            <Stack direction="row" sx={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 1, mb: 2 }}>
+          <Paper key={key} variant="outlined" style={{ padding: 16, minWidth: 0 }}>
+            <Stack direction="row" style={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, marginBottom: 16 }}>
               <Typography component="h3" variant="h4">{key === 'Anchor' ? 'Storage anchor identity' : 'Registered root identity'}</Typography>
               <Chip size="small" variant="outlined" color={change === 'Changed' ? 'warning' : 'default'} label={change === 'Added' ? 'Not previously bound' : change} />
             </Stack>
@@ -83,8 +83,8 @@ function TopologyComparison({ binding }: { binding: RootBinding }) {
         );
       })}
       <Box>
-        <Typography component="h3" variant="h4" sx={{ mb: 0.5 }}>Nested storage boundaries</Typography>
-        <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
+        <Typography component="h3" variant="h4" style={{ marginBottom: 4 }}>Nested storage boundaries</Typography>
+        <Typography variant="body2" color="text.secondary" style={{ marginBottom: 12 }}>
           {binding.Approved?.Boundaries.length ?? 0} previously approved; {observed ? `${binding.Observed!.Boundaries.length} currently observed` : 'current storage unavailable'}.
           {' '}Paths below are relative to the registered root. Expand a boundary to compare its identities.
         </Typography>
@@ -94,10 +94,10 @@ function TopologyComparison({ binding }: { binding: RootBinding }) {
           const after = observedBoundaries.get(path);
           const change = difference(before, after, observed);
           return (
-            <Accordion key={path} disableGutters defaultExpanded={change !== 'Unchanged'} sx={{ border: 1, borderColor: 'divider', boxShadow: 'none', mb: 1, minWidth: 0 }}>
+            <Accordion key={path} disableGutters defaultExpanded={change !== 'Unchanged'} style={{ border: '1px solid var(--line)', boxShadow: 'none', marginBottom: 8, minWidth: 0 }}>
               <AccordionSummary expandIcon={<ExpandMoreRounded />}>
-                <Typography variant="body2" sx={{ ...mono, flex: 1 }}>{path}</Typography>
-                <Chip size="small" variant="outlined" label={change} color={['Added', 'Removed', 'Changed'].includes(change) ? 'warning' : 'default'} sx={{ flexShrink: 0 }} />
+                <Typography variant="body2" style={{ ...mono, flex: 1 }}>{path}</Typography>
+                <Chip size="small" variant="outlined" label={change} color={['Added', 'Removed', 'Changed'].includes(change) ? 'warning' : 'default'} style={{ flexShrink: 0 }} />
               </AccordionSummary>
               <AccordionDetails><IdentityComparison before={before} after={after} observed={observed} /></AccordionDetails>
             </Accordion>
@@ -110,18 +110,18 @@ function TopologyComparison({ binding }: { binding: RootBinding }) {
 
 function BindingFacts({ root, binding }: { root: RegisteredRoot; binding?: RootBinding }) {
   return (
-    <Box component="dl" sx={{ m: 0, display: 'grid', gridTemplateColumns: { xs: 'minmax(0, 1fr)', sm: 'max-content minmax(0, 1fr)' }, columnGap: 2, rowGap: 0.75 }}>
+    <Box component="dl" className="goby-grid-kv-sm" style={{ margin: 0, columnGap: 16, rowGap: 6 }}>
       {([['Registered root path', root.Path], ['Storage anchor path', root.AllowedPath], ['Root ID', root.Id], ['Binding revision', root.Revision]] as const).map(([label, value]) => (
-        <Box key={label} sx={{ display: 'contents' }}>
+        <Box key={label} style={{ display: 'contents' }}>
           <Typography component="dt" variant="body2" color="text.secondary">{label}</Typography>
-          <Typography component="dd" variant="body2" sx={{ ...mono, m: 0, mb: { xs: 1, sm: 0 } }}>{value}</Typography>
+          <Typography component="dd" variant="body2" className="goby-mb-sm-0" style={{ ...mono, marginTop: 0, marginLeft: 0, marginRight: 0 }}>{value}</Typography>
         </Box>
       ))}
       {binding?.BoundAt && <>
         <Typography component="dt" variant="body2" color="text.secondary">Last approved</Typography>
-        <Typography component="dd" variant="body2" sx={{ m: 0, overflowWrap: 'anywhere' }}><time dateTime={binding.BoundAt} title={binding.BoundAt}>{new Date(binding.BoundAt).toLocaleString(adminLocale(), { dateStyle: 'medium', timeStyle: 'long' })}</time></Typography>
+        <Typography component="dd" variant="body2" style={{ margin: 0, overflowWrap: 'anywhere' }}><time dateTime={binding.BoundAt} title={binding.BoundAt}>{new Date(binding.BoundAt).toLocaleString(adminLocale(), { dateStyle: 'medium', timeStyle: 'long' })}</time></Typography>
         <Typography component="dt" variant="body2" color="text.secondary">Last approved by</Typography>
-        <Typography component="dd" variant="body2" sx={{ ...mono, m: 0 }}>{binding.BoundBy}</Typography>
+        <Typography component="dd" variant="body2" style={{ ...mono, margin: 0 }}>{binding.BoundBy}</Typography>
       </>}
     </Box>
   );
@@ -251,9 +251,9 @@ export function RootBindingDialog({ library, onClose, onChanged, onNavigationGua
     <>
     <Dialog open fullWidth maxWidth="md" onClose={saving ? undefined : onClose} aria-labelledby="root-binding-title" aria-describedby="root-binding-description">
       <DialogTitle id="root-binding-title">Storage bindings</DialogTitle>
-      <DialogContent aria-busy={observing || saving} sx={{ minWidth: 0 }}>
-        <Typography sx={{ fontWeight: 650, overflowWrap: 'anywhere', mb: 1 }}>{library.Name}</Typography>
-        <Typography id="root-binding-description" variant="body2" color="text.secondary" sx={{ mb: 3 }}>Review which physical storage belongs to each registered directory before approving a binding.</Typography>
+      <DialogContent aria-busy={observing || saving} style={{ minWidth: 0 }}>
+        <Typography style={{ fontWeight: 650, overflowWrap: 'anywhere', marginBottom: 8 }}>{library.Name}</Typography>
+        <Typography id="root-binding-description" variant="body2" color="text.secondary" style={{ marginBottom: 24 }}>Review which physical storage belongs to each registered directory before approving a binding.</Typography>
         <Stack spacing={2.5}>
           {rootsError != null && <ErrorNotice error={rootsError} retry={() => setRootsVersion((value) => value + 1)} />}
           {!roots && rootsError == null && <Skeleton variant="rounded" height={60} aria-label="Loading registered roots" />}
@@ -268,27 +268,27 @@ export function RootBindingDialog({ library, onClose, onChanged, onNavigationGua
           {currentBinding && <>
             {saved && <Alert severity="success" role="status">Storage binding saved.</Alert>}
             <Alert severity={currentBinding.Status === 'verified' ? 'success' : currentBinding.Status === 'unbound' ? 'info' : 'warning'}>
-              <Typography component="span" sx={{ display: 'block', fontWeight: 650 }}>{statusLabels[currentBinding.Status]}</Typography>
+              <Typography component="span" style={{ display: 'block', fontWeight: 650 }}>{statusLabels[currentBinding.Status]}</Typography>
               {statusMessages[currentBinding.Status]}
             </Alert>
           </>}
-          {selectedRoot && <Stack direction="row" spacing={1} sx={{ flexWrap: 'wrap' }}>
+          {selectedRoot && <Stack direction="row" spacing={1} style={{ flexWrap: 'wrap' }}>
             <Button startIcon={observing ? <CircularProgress size={16} color="inherit" /> : <RefreshRounded />} onClick={refreshObservation} disabled={observing || saving}>{observing ? 'Observing storage...' : 'Refresh observation'}</Button>
             <Button variant={currentBinding?.Status === 'unavailable' ? 'contained' : 'outlined'} startIcon={<CompareArrowsRounded />} onClick={() => setRelocating(true)} disabled={saving}>Relocate path</Button>
           </Stack>}
           {error != null && <ErrorNotice error={error} />}
           {refreshRequired && <Alert severity="warning">{mutationRecovery(error)}</Alert>}
           {observing && <Skeleton variant="rounded" height={120} aria-label="Observing storage binding" />}
-          {selectedRoot && <Paper variant="outlined" sx={{ p: 2, bgcolor: 'background.default' }}><BindingFacts root={currentBinding ?? selectedRoot} binding={currentBinding} /></Paper>}
+          {selectedRoot && <Paper variant="outlined" style={{ padding: 16, backgroundColor: 'var(--bg)' }}><BindingFacts root={currentBinding ?? selectedRoot} binding={currentBinding} /></Paper>}
           {currentBinding && <>
             <TopologyComparison key={`${currentBinding.Id}:${currentBinding.Revision}:${currentBinding.ObservedFingerprint ?? 'unavailable'}`} binding={currentBinding} />
-            {['unbound', 'mismatch'].includes(currentBinding.Status) && <Paper variant="outlined" sx={{ p: 2, bgcolor: 'background.default' }}>
-              <FormControlLabel control={<Checkbox checked={acknowledged} onChange={(event) => setAcknowledged(event.target.checked)} disabled={saving || observing || refreshRequired} />} label={acknowledgement} sx={{ alignItems: 'flex-start', m: 0 }} />
+            {['unbound', 'mismatch'].includes(currentBinding.Status) && <Paper variant="outlined" style={{ padding: 16, backgroundColor: 'var(--bg)' }}>
+              <FormControlLabel control={<Checkbox checked={acknowledged} onChange={(event) => setAcknowledged(event.target.checked)} disabled={saving || observing || refreshRequired} />} label={acknowledgement} style={{ alignItems: 'flex-start', margin: 0 }} />
             </Paper>}
           </>}
         </Stack>
       </DialogContent>
-      <DialogActions sx={{ px: 3, pb: 2.5, flexWrap: 'wrap', gap: 1 }}>
+      <DialogActions style={{ paddingLeft: 24, paddingRight: 24, paddingBottom: 20, flexWrap: 'wrap', gap: 8 }}>
         <Button color="secondary" onClick={onClose} disabled={saving}>Close</Button>
         <Button variant="contained" onClick={() => void approve()} disabled={!canApprove} startIcon={saving ? <CircularProgress size={16} color="inherit" /> : undefined}>{saving ? 'Saving...' : currentBinding?.Approved ? 'Accept replacement' : 'Bind storage'}</Button>
       </DialogActions>

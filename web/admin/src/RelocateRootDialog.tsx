@@ -145,9 +145,9 @@ export function RelocateRootDialog({
         aria-describedby="relocate-root-description"
       >
         <DialogTitle id="relocate-root-title">Relocate directory path</DialogTitle>
-        <DialogContent aria-busy={previewing || submitting} sx={{ minWidth: 0 }}>
-          <Typography translate="no" sx={{ fontWeight: 650, overflowWrap: 'anywhere', mb: 0.75 }}>{libraryName}</Typography>
-          <Typography id="relocate-root-description" variant="body2" color="text.secondary" sx={{ mb: 2.5 }}>
+        <DialogContent aria-busy={previewing || submitting} style={{ minWidth: 0 }}>
+          <Typography translate="no" style={{ fontWeight: 650, overflowWrap: 'anywhere', marginBottom: 6 }}>{libraryName}</Typography>
+          <Typography id="relocate-root-description" variant="body2" color="text.secondary" style={{ marginBottom: 20 }}>
             Update a registered media directory to its new mount path in place without moving files or losing item IDs, watch history, collections, manual metadata, or detached metadata artifacts.
           </Typography>
           <Stack spacing={2.25}>
@@ -157,17 +157,17 @@ export function RelocateRootDialog({
                 The registered root or library state changed, or the server response could not be confirmed. Preview the target path again before retrying.
               </Alert>
             )}
-            <Paper variant="outlined" sx={{ p: 2, bgcolor: 'background.default' }}>
-              <Box component="dl" sx={{ m: 0, display: 'grid', gridTemplateColumns: { xs: 'minmax(0, 1fr)', sm: 'max-content minmax(0, 1fr)' }, columnGap: 2, rowGap: 0.75 }}>
+            <Paper variant="outlined" style={{ padding: 16, backgroundColor: 'var(--bg)' }}>
+              <Box component="dl" className="goby-grid-kv-sm" style={{ margin: 0, columnGap: 16, rowGap: 6 }}>
                 <Typography component="dt" variant="body2" color="text.secondary">Current path</Typography>
-                <Typography component="dd" variant="body2" translate="no" sx={{ ...mono, m: 0 }}>{root.Path}</Typography>
+                <Typography component="dd" variant="body2" translate="no" style={{ ...mono, margin: 0 }}>{root.Path}</Typography>
                 <Typography component="dt" variant="body2" color="text.secondary">Root ID</Typography>
-                <Typography component="dd" variant="body2" translate="no" sx={{ ...mono, m: 0 }}>{root.Id}</Typography>
+                <Typography component="dd" variant="body2" translate="no" style={{ ...mono, margin: 0 }}>{root.Id}</Typography>
               </Box>
             </Paper>
 
             <Stack spacing={1.25}>
-              <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1} sx={{ alignItems: { sm: 'flex-start' } }}>
+              <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1} className="goby-align-sm-start">
                 <TextField
                   autoFocus
                   fullWidth
@@ -180,7 +180,7 @@ export function RelocateRootDialog({
                   helperText={newPath.trim() && draftError ? draftError : 'Enter or browse the new absolute Linux path inside configured media roots.'}
                   slotProps={{ htmlInput: { spellCheck: false, autoCapitalize: 'none' } }}
                 />
-                <Stack direction="row" spacing={0.5} sx={{ pt: { sm: 0.5 }, justifyContent: 'flex-end' }}>
+                <Stack direction="row" spacing={0.5} className="goby-pt-sm-4" style={{ justifyContent: 'flex-end' }}>
                   <IconButton
                     aria-label={t('Browse directories')}
                     disabled={previewing || submitting}
@@ -214,17 +214,17 @@ export function RelocateRootDialog({
                     })}
                   </Alert>
                 )}
-                <Paper variant="outlined" sx={{ p: 2 }}>
-                  <Typography component="h3" variant="h4" sx={{ mb: 1.5 }}>Relocation preview</Typography>
-                  <Box component="dl" sx={{ m: 0, display: 'grid', gridTemplateColumns: { xs: 'minmax(0, 1fr)', sm: 'max-content minmax(0, 1fr)' }, columnGap: 2, rowGap: 0.75 }}>
+                <Paper variant="outlined" style={{ padding: 16 }}>
+                  <Typography component="h3" variant="h4" style={{ marginBottom: 12 }}>Relocation preview</Typography>
+                  <Box component="dl" className="goby-grid-kv-sm" style={{ margin: 0, columnGap: 16, rowGap: 6 }}>
                     <Typography component="dt" variant="body2" color="text.secondary">From path</Typography>
-                    <Typography component="dd" variant="body2" translate="no" sx={{ ...mono, m: 0 }}>{preview.CurrentPath}</Typography>
+                    <Typography component="dd" variant="body2" translate="no" style={{ ...mono, margin: 0 }}>{preview.CurrentPath}</Typography>
                     <Typography component="dt" variant="body2" color="text.secondary">To path</Typography>
-                    <Typography component="dd" variant="body2" translate="no" sx={{ ...mono, m: 0 }}>{preview.NewPath}</Typography>
+                    <Typography component="dd" variant="body2" translate="no" style={{ ...mono, margin: 0 }}>{preview.NewPath}</Typography>
                     <Typography component="dt" variant="body2" color="text.secondary">Storage anchor path</Typography>
-                    <Typography component="dd" variant="body2" translate="no" sx={{ ...mono, m: 0 }}>{preview.NewAllowedPath}</Typography>
+                    <Typography component="dd" variant="body2" translate="no" style={{ ...mono, margin: 0 }}>{preview.NewAllowedPath}</Typography>
                     <Typography component="dt" variant="body2" color="text.secondary">Preserved catalog records</Typography>
-                    <Typography component="dd" variant="body2" sx={{ m: 0 }}>
+                    <Typography component="dd" variant="body2" style={{ margin: 0 }}>
                       {t('{items} items · {images} images · {subtitles} subtitles', {
                         items: preview.ItemCount.toLocaleString(locale),
                         images: preview.ImageCount.toLocaleString(locale),
@@ -242,7 +242,7 @@ export function RelocateRootDialog({
                 </Alert>
 
                 {!blocked && (
-                  <Paper variant="outlined" sx={{ p: 2, bgcolor: 'background.default' }}>
+                  <Paper variant="outlined" style={{ padding: 16, backgroundColor: 'var(--bg)' }}>
                     <Stack spacing={1.25}>
                       <FormControlLabel
                         control={<Checkbox checked={scanAfter} disabled={submitting || previewing} onChange={(event) => setScanAfter(event.target.checked)} />}
@@ -251,7 +251,7 @@ export function RelocateRootDialog({
                       <FormControlLabel
                         control={<Checkbox checked={confirmed} disabled={submitting || previewing || reviewRequired} onChange={(event) => setConfirmed(event.target.checked)} />}
                         label="I confirm the media files are already accessible at the new path and want to remap catalog paths in place."
-                        sx={{ alignItems: 'flex-start', m: 0 }}
+                        style={{ alignItems: 'flex-start', margin: 0 }}
                       />
                     </Stack>
                   </Paper>
@@ -260,7 +260,7 @@ export function RelocateRootDialog({
             )}
           </Stack>
         </DialogContent>
-        <DialogActions sx={{ px: 3, pb: 2.5, flexWrap: 'wrap', gap: 1 }}>
+        <DialogActions style={{ paddingLeft: 24, paddingRight: 24, paddingBottom: 20, flexWrap: 'wrap', gap: 8 }}>
           <Button color="secondary" onClick={close} disabled={submitting}>Cancel</Button>
           <Button
             variant="contained"

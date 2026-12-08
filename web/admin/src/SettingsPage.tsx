@@ -69,7 +69,7 @@ function MutationNotice({ error, reload }: { error: unknown; reload: () => void 
       {error instanceof ApiError && error.status === 409
         ? 'These settings changed after you loaded them. Your draft is still here. Reload the latest settings before making another change.'
         : 'The result could not be confirmed. Your change may already be saved. Shown values are from the last confirmed response. Reload the latest settings before making another change.'}
-      <Button color="inherit" size="small" startIcon={<RefreshRounded />} onClick={reload} sx={{ display: 'flex', mt: 1, ml: -1 }}>Reload latest settings</Button>
+      <Button color="inherit" size="small" startIcon={<RefreshRounded />} onClick={reload} style={{ display: 'flex', marginTop: 8, marginLeft: -8 }}>Reload latest settings</Button>
     </Alert>}
   </Stack>;
 }
@@ -103,7 +103,7 @@ function ServerNameField({ settings, draft, disabled, stale, error, onChange }: 
     <div className="settings-source-row"><span>{t('Name source')}</span>
     <ToggleButtonGroup className="settings-name-source" exclusive size="small" value={draft.mode} disabled={disabled} aria-label="Name source"
       onChange={(_, mode: ServerNameDraft['mode'] | null) => { if (mode) onChange({ ...draft, mode }); }}>
-      {([['deployment', 'Deployment default'], ['custom', 'Custom'], ['empty', 'Empty'], ['unset', 'Unset']] as const).map(([mode, label]) => <ToggleButton key={mode} value={mode}>{draft.mode === mode && <CheckRounded sx={{ fontSize: 16, mr: 0.5 }} />}{label}</ToggleButton>)}
+      {([['deployment', 'Deployment default'], ['custom', 'Custom'], ['empty', 'Empty'], ['unset', 'Unset']] as const).map(([mode, label]) => <ToggleButton key={mode} value={mode}>{draft.mode === mode && <CheckRounded style={{ fontSize: 16, marginRight: 4 }} />}{label}</ToggleButton>)}
     </ToggleButtonGroup>
     </div>
     {hostName && <Typography variant="caption" color="text.secondary">Empty and unset both use the host name. Compatible clients receive an empty name in empty mode; the name field is omitted in unset mode.</Typography>}
@@ -120,9 +120,9 @@ function AdditionalWidthField({ settings, draft, disabled, stale, error, planned
     <TextField id="settings-TranscodingMaxWidth-input" name="TranscodingMaxWidth" label="Additional video width limit" value={draft} disabled={disabled}
       onChange={(event) => onChange(event.target.value)} error={Boolean(error)} helperText={error || '0–8192 pixels. Use 0 for no additional limit.'}
       slotProps={{ input: { endAdornment: <InputAdornment position="end">px</InputAdornment> }, htmlInput: { autoComplete: 'off', inputMode: 'numeric', maxLength: 64 } }} />
-    <Box sx={{ bgcolor: 'var(--s1)', borderRadius: '10px', p: 1.5, display: 'flex', gap: 1.5, alignItems: 'baseline' }}>
-      <Typography aria-hidden="true" sx={{ color: 'primary.main', fontWeight: 600 }}>Σ</Typography>
-      <Typography variant="caption" sx={{ fontVariantNumeric: 'tabular-nums' }}>{preview ? 'Width after save' : 'Last confirmed width'} = {shownAdditional > 0 ? 'min(server ' + shownServerWidth + ' px, additional ' + shownAdditional + ' px)' : 'server limit (no additional ceiling)'} = <strong>{preview ? plannedWidth : combined} px</strong></Typography>
+    <Box style={{ backgroundColor: 'var(--s1)', borderRadius: '10px', padding: 12, display: 'flex', gap: 12, alignItems: 'baseline' }}>
+      <Typography aria-hidden="true" style={{ color: 'var(--acc)', fontWeight: 600 }}>Σ</Typography>
+      <Typography variant="caption" style={{ fontVariantNumeric: 'tabular-nums' }}>{preview ? 'Width after save' : 'Last confirmed width'} = {shownAdditional > 0 ? 'min(server ' + shownServerWidth + ' px, additional ' + shownAdditional + ' px)' : 'server limit (no additional ceiling)'} = <strong>{preview ? plannedWidth : combined} px</strong></Typography>
     </Box>
   </SettingsGroup>;
 }
@@ -141,7 +141,7 @@ function DeploymentSettings({ settings }: { settings: ServerSettings }) {
     ['Maximum jobs per session', deployment.MaxSessionJobs.toLocaleString(locale)],
   ];
   return <SettingsGroup title="Deployment configuration" description="Startup values managed by the server deployment. Runtime overrides apply to new jobs; identity, availability, and concurrency limits stay deployment settings.">
-    <Stack direction="row" sx={{ alignItems: 'center', gap: 1 }}><LockOutlined sx={{ fontSize: 18, color: 'text.secondary' }} /><Typography variant="caption" color="text.secondary">Read only</Typography></Stack>
+    <Stack direction="row" style={{ alignItems: 'center', gap: 8 }}><LockOutlined style={{ fontSize: 18, color: 'var(--ink2)' }} /><Typography variant="caption" color="text.secondary">Read only</Typography></Stack>
     <dl className="settings-deployment-values">
       {entries.map(([label, value]) => <div key={label}><dt>{t(label)}</dt><dd translate={label === 'Host name' ? 'no' : undefined}>{label === 'Host name' ? value : t(value)}</dd></div>)}
     </dl>
@@ -462,7 +462,7 @@ export function SettingsPage({ currentUserId, onNavigationGuardChange, section =
           ? <ManagementSettingsFields draft={draft.Management} defaults={settings.ManagementDefaults} disabled={disabled} errors={parsed?.errors ?? {}} mutationError={mutationError} onChange={(value) => change('Management', value)} onProviders={onProviders} />
           : <Alert severity="info">Metadata management settings are not available on this server.</Alert>}
       </>}
-      {resetFields === undefined && mutationError != null && <Box sx={{ my: 2 }}><MutationNotice error={mutationError} reload={requestReload} /></Box>}
+      {resetFields === undefined && mutationError != null && <Box style={{ marginTop: 16, marginBottom: 16 }}><MutationNotice error={mutationError} reload={requestReload} /></Box>}
       {(section === 'general' || transcoding) && <div className="settings-reset"><Button startIcon={<RestartAltRounded />} onClick={openReset} disabled={disabled || savedOverrides.length === 0}>Reset saved overrides</Button></div>}
       <div className="settings-savebar" data-dirty={dirty}>
         <div className="settings-savebar-inner">
@@ -488,22 +488,22 @@ export function SettingsPage({ currentUserId, onNavigationGuardChange, section =
     </div>}
     <Snackbar open={Boolean(notice)} autoHideDuration={6000} onClose={() => setNotice('')} message={notice} />
     {settings && resetFields !== undefined && <Dialog open onClose={busy ? undefined : () => setResetFields(undefined)} fullWidth maxWidth="sm" aria-labelledby="reset-settings-title" aria-describedby="reset-settings-description">
-      <DialogTitle id="reset-settings-title" sx={{ pt: 3 }}>Reset saved overrides</DialogTitle>
+      <DialogTitle id="reset-settings-title" style={{ paddingTop: 24 }}>Reset saved overrides</DialogTitle>
       <DialogContent aria-busy={busy === 'reset'}><Stack spacing={2}>
         <Typography id="reset-settings-description" variant="body2" color="text.secondary">Selected name and server limits return to deployment defaults. Resetting the additional video width limit sets it to 0; the server width limit still applies.</Typography>
         {dirty && <Alert severity="warning">Unsaved edits to selected settings will be discarded. Other draft changes stay in the form.</Alert>}
         <MutationNotice error={mutationError} reload={requestReload} />
         <FormControlLabel control={<Checkbox checked={savedOverrides.length > 0 && resetFields.length === savedOverrides.length} indeterminate={resetFields.length > 0 && resetFields.length < savedOverrides.length} disabled={Boolean(busy) || blocked} onChange={(event) => setResetFields(event.target.checked ? [...savedOverrides] : [])} />} label="Select all saved overrides" />
-        <Box sx={{ border: 1, borderColor: 'divider', borderRadius: 2, overflow: 'hidden' }}>{settingsResetFields.map((field, index) => <Box key={field} sx={{ p: 2, borderTop: index > 0 ? 1 : 0, borderColor: 'divider' }}>
-          <FormControlLabel sx={{ m: 0, gap: 1, alignItems: 'flex-start', width: '100%', minWidth: 0 }} control={<Checkbox checked={resetFields.includes(field)} disabled={Boolean(busy) || blocked || !hasSavedOverride(settings, field)} onChange={(event) => setResetFields((current) => settingsResetFields.filter((candidate) => candidate === field ? event.target.checked : current?.includes(candidate)))} />} label={<Box sx={{ pt: 0.75 }}><Typography variant="body2" sx={{ fontWeight: 650 }}>{settingLabels[field]}</Typography><Typography variant="caption" color="text.secondary" component="div" sx={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{hasSavedOverride(settings, field) ? <ResetSettingValue settings={settings} field={field} kind="current" /> : field === 'TranscodingMaxWidth' ? 'Already has no additional limit' : 'Already using deployment default'}</Typography><Typography variant="caption" color="text.secondary" component="div" sx={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}><ResetSettingValue settings={settings} field={field} kind="default" /></Typography></Box>} />
+        <Box style={{ border: '1px solid var(--line)', borderRadius: 8, overflow: 'hidden' }}>{settingsResetFields.map((field, index) => <Box key={field} style={{ padding: 16, borderTop: index > 0 ? '1px solid var(--line)' : 0 }}>
+          <FormControlLabel style={{ margin: 0, gap: 8, alignItems: 'flex-start', width: '100%', minWidth: 0 }} control={<Checkbox checked={resetFields.includes(field)} disabled={Boolean(busy) || blocked || !hasSavedOverride(settings, field)} onChange={(event) => setResetFields((current) => settingsResetFields.filter((candidate) => candidate === field ? event.target.checked : current?.includes(candidate)))} />} label={<Box style={{ paddingTop: 6 }}><Typography variant="body2" style={{ fontWeight: 650 }}>{settingLabels[field]}</Typography><Typography variant="caption" color="text.secondary" component="div" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{hasSavedOverride(settings, field) ? <ResetSettingValue settings={settings} field={field} kind="current" /> : field === 'TranscodingMaxWidth' ? 'Already has no additional limit' : 'Already using deployment default'}</Typography><Typography variant="caption" color="text.secondary" component="div" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}><ResetSettingValue settings={settings} field={field} kind="default" /></Typography></Box>} />
         </Box>)}</Box>
       </Stack></DialogContent>
-      <DialogActions sx={{ px: 3, pb: 3, flexWrap: 'wrap', gap: 1 }}><Button color="secondary" disabled={Boolean(busy)} onClick={() => setResetFields(undefined)}>Cancel</Button><Button color="error" variant="contained" startIcon={busy === 'reset' ? <CircularProgress size={16} color="inherit" /> : <RestartAltRounded />} disabled={Boolean(busy) || blocked || resetFields.length === 0} onClick={() => void resetSelected()}>{busy === 'reset' ? 'Resetting settings...' : 'Reset selected settings'}</Button></DialogActions>
+      <DialogActions style={{ paddingLeft: 24, paddingRight: 24, paddingBottom: 24, flexWrap: 'wrap', gap: 8 }}><Button color="secondary" disabled={Boolean(busy)} onClick={() => setResetFields(undefined)}>Cancel</Button><Button color="error" variant="contained" startIcon={busy === 'reset' ? <CircularProgress size={16} color="inherit" /> : <RestartAltRounded />} disabled={Boolean(busy) || blocked || resetFields.length === 0} onClick={() => void resetSelected()}>{busy === 'reset' ? 'Resetting settings...' : 'Reset selected settings'}</Button></DialogActions>
     </Dialog>}
     {pendingAction && <Dialog open onClose={() => setPendingAction(undefined)} fullWidth maxWidth="xs" aria-labelledby="discard-settings-title">
       <DialogTitle id="discard-settings-title">Discard unsaved settings changes?</DialogTitle>
       <DialogContent><Typography variant="body2" color="text.secondary">{pendingAction === 'reload' ? 'Reloading replaces your draft with the latest saved settings. All unsaved edits will be lost.' : 'Your unsaved edits will be replaced with the last loaded settings.'}</Typography></DialogContent>
-      <DialogActions sx={{ px: 3, pb: 2.5, flexWrap: 'wrap', gap: 1 }}><Button color="secondary" autoFocus onClick={() => setPendingAction(undefined)}>Keep editing</Button><Button color="error" variant="contained" onClick={pendingAction === 'reload' ? reload : discardDraft}>{pendingAction === 'reload' ? 'Discard draft and reload' : 'Discard changes'}</Button></DialogActions>
+      <DialogActions style={{ paddingLeft: 24, paddingRight: 24, paddingBottom: 20, flexWrap: 'wrap', gap: 8 }}><Button color="secondary" autoFocus onClick={() => setPendingAction(undefined)}>Keep editing</Button><Button color="error" variant="contained" onClick={pendingAction === 'reload' ? reload : discardDraft}>{pendingAction === 'reload' ? 'Discard draft and reload' : 'Discard changes'}</Button></DialogActions>
     </Dialog>}
   </div>;
 }

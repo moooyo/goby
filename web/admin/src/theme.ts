@@ -6,4 +6,3 @@ export const colors = {
   container: 'var(--s2)',
   outlineVariant: 'var(--line2)',
 };
-export { sxTheme as theme } from './sx';

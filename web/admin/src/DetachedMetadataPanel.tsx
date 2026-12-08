@@ -145,10 +145,10 @@ function SyncReportTable({ report }: { report: DetachedMetadataSyncReport }) {
       </TableContainer>
       {report.Issues.length > 0 && (
         <Alert severity="warning">
-          <Typography variant="body2" sx={{ fontWeight: 600 }}>
+          <Typography variant="body2" style={{ fontWeight: 600 }}>
             {t('{count} items could not be copied and were left untouched.', { count: report.Issues.length })}
           </Typography>
-          <Box component="ul" sx={{ m: 0, mt: 0.75, pl: 2.5 }}>
+          <Box component="ul" style={{ margin: 0, marginTop: 6, paddingLeft: 20 }}>
             {report.Issues.slice(0, 10).map((issue, idx) => (
               <li key={`${issue.Bucket}-${issue.ItemId ?? idx}-${idx}`}>
                 <Typography variant="caption">
@@ -160,7 +160,7 @@ function SyncReportTable({ report }: { report: DetachedMetadataSyncReport }) {
             ))}
           </Box>
           {(report.IssuesTruncated || report.Issues.length > 10) && (
-            <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.75 }}>
+            <Typography variant="caption" color="text.secondary" style={{ display: 'block', marginTop: 6 }}>
               {t('Additional issues were omitted from the preview list.')}
             </Typography>
           )}
@@ -244,11 +244,11 @@ function DetachedMetadataSyncDialog({
 
   return (
     <Dialog open onClose={() => { if (!applying) onClose(); }} fullWidth maxWidth="md" aria-labelledby="detached-sync-dialog-title">
-      <DialogTitle id="detached-sync-dialog-title" sx={{ pt: 3 }}>
+      <DialogTitle id="detached-sync-dialog-title" style={{ paddingTop: 24 }}>
         {t(isImport ? 'Import from media directories' : 'Export to media directories')}
       </DialogTitle>
       <DialogContent>
-        <Stack spacing={2} sx={{ pt: 1 }}>
+        <Stack spacing={2} style={{ paddingTop: 8 }}>
           <Typography variant="body2" color="text.secondary">
             {t(isImport
               ? 'Losslessly copy existing local artwork, derived media sidecars, and provider-downloaded subtitles from mounted media directories into the detached metadata directory. Matching files are skipped and media-directory originals are never deleted.'
@@ -288,7 +288,7 @@ function DetachedMetadataSyncDialog({
           )}
         </Stack>
       </DialogContent>
-      <DialogActions sx={{ px: 3, pb: 3 }}>
+      <DialogActions style={{ paddingLeft: 24, paddingRight: 24, paddingBottom: 24 }}>
         <Button onClick={onClose} disabled={applying} color="secondary">Close</Button>
         {!applied && (
           <Button onClick={loadPreview} disabled={loading || applying} startIcon={<RefreshRounded />}>
@@ -357,11 +357,11 @@ function DetachedMetadataRestoreDialog({
   return (
     <Dialog open onClose={() => { if (!busy) onClose(); }} fullWidth maxWidth="sm" aria-labelledby="detached-restore-dialog-title">
       <Box component="form" onSubmit={(event) => void submit(event)} aria-busy={busy}>
-        <DialogTitle id="detached-restore-dialog-title" sx={{ pt: 3 }}>
+        <DialogTitle id="detached-restore-dialog-title" style={{ paddingTop: 24 }}>
           {t('Restore metadata archive')}
         </DialogTitle>
         <DialogContent>
-          <Stack spacing={2} sx={{ pt: 1 }}>
+          <Stack spacing={2} style={{ paddingTop: 8 }}>
             <Typography variant="body2" color="text.secondary">
               {t('Upload a Goby detached metadata archive (.tar.gz). Every file path and SHA-256 digest is verified in a staging area before any file is placed into the detached metadata directory. No mounted media roots are accessed.')}
             </Typography>
@@ -371,7 +371,7 @@ function DetachedMetadataRestoreDialog({
                 <Alert severity="success">
                   {t('Metadata archive verified and restored.')}
                 </Alert>
-                <Box component="dl" sx={{ m: 0, display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto', rowGap: 0.75, columnGap: 2 }}>
+                <Box component="dl" style={{ margin: 0, display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto', rowGap: 6, columnGap: 16 }}>
                   {[
                     [t('Archive files'), formatCount(report.TotalFiles)],
                     [t('Restored files'), formatCount(report.RestoredFiles)],
@@ -381,9 +381,9 @@ function DetachedMetadataRestoreDialog({
                     [t('Restored volume'), formatBytes(report.RestoredBytes)],
                     [t('Reconciled detached subtitles'), formatCount(report.ReconciledSubtitles)],
                   ].map(([label, value]) => (
-                    <Box key={label} sx={{ display: 'contents' }}>
+                    <Box key={label} style={{ display: 'contents' }}>
                       <Typography component="dt" variant="body2" color="text.secondary">{label}</Typography>
-                      <Typography component="dd" variant="body2" className="mono" sx={{ m: 0 }}>{value}</Typography>
+                      <Typography component="dd" variant="body2" className="mono" style={{ margin: 0 }}>{value}</Typography>
                     </Box>
                   ))}
                 </Box>
@@ -403,7 +403,7 @@ function DetachedMetadataRestoreDialog({
                   slotProps={{ inputLabel: { shrink: true }, htmlInput: { accept: '.tar.gz,.tgz,application/gzip,application/octet-stream' } }}
                 />
                 {file && (
-                  <Typography variant="body2" sx={{ overflowWrap: 'anywhere' }}>
+                  <Typography variant="body2" style={{ overflowWrap: 'anywhere' }}>
                     {file.name} · {formatBytes(file.size)}
                   </Typography>
                 )}
@@ -431,7 +431,7 @@ function DetachedMetadataRestoreDialog({
             )}
           </Stack>
         </DialogContent>
-        <DialogActions sx={{ px: 3, pb: 3 }}>
+        <DialogActions style={{ paddingLeft: 24, paddingRight: 24, paddingBottom: 24 }}>
           <Button onClick={onClose} disabled={busy} color="secondary">Close</Button>
           {!report && (
             <Button
@@ -507,11 +507,11 @@ export function DetachedMetadataPanel() {
   }
 
   return (
-    <Paper component="section" aria-labelledby="detached-metadata-heading" variant="outlined" sx={{ p: { xs: 2, sm: 2.5 } }}>
+    <Paper component="section" aria-labelledby="detached-metadata-heading" variant="outlined" className="goby-pad-sm">
       <Stack spacing={2}>
-        <Stack direction="row" sx={{ gap: 1, alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' }}>
-          <Stack direction="row" sx={{ gap: 1, alignItems: 'center', flexWrap: 'wrap' }}>
-            <StorageOutlined color="primary" sx={{ fontSize: 20 }} />
+        <Stack direction="row" style={{ gap: 8, alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' }}>
+          <Stack direction="row" style={{ gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+            <StorageOutlined color="primary" style={{ fontSize: 20 }} />
             <Typography id="detached-metadata-heading" variant="h3" component="h2">
               Detached metadata storage
             </Typography>
@@ -558,16 +558,16 @@ export function DetachedMetadataPanel() {
 
         {status && status.Enabled && (
           <>
-            <Stack direction="row" sx={{ gap: 3, flexWrap: 'wrap' }}>
+            <Stack direction="row" style={{ gap: 24, flexWrap: 'wrap' }}>
               <Box>
                 <Typography variant="caption" color="text.secondary">{t('Total files')}</Typography>
-                <Typography variant="body1" className="mono" sx={{ fontWeight: 600 }}>
+                <Typography variant="body1" className="mono" style={{ fontWeight: 600 }}>
                   {formatCount(status.TotalFiles)}
                 </Typography>
               </Box>
               <Box>
                 <Typography variant="caption" color="text.secondary">{t('Total size')}</Typography>
-                <Typography variant="body1" className="mono" sx={{ fontWeight: 600 }}>
+                <Typography variant="body1" className="mono" style={{ fontWeight: 600 }}>
                   {formatBytes(status.TotalBytes)}
                 </Typography>
               </Box>
@@ -599,7 +599,7 @@ export function DetachedMetadataPanel() {
 
             <Divider />
 
-            <Stack direction="row" sx={{ gap: 1, flexWrap: 'wrap', alignItems: 'center' }}>
+            <Stack direction="row" style={{ gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
               <Button
                 variant="outlined"
                 startIcon={<SyncRounded />}

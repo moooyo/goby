@@ -1,10 +1,10 @@
-import type { ReactNode } from 'react';
+import type { CSSProperties, ReactNode } from 'react';
 import { Box, IconButton, InputAdornment, TextField } from './ui';
 import { SearchRounded } from './icons';
 import './media-pages.css';
 
-export const mediaPanelSx = { borderRadius: '14px', overflow: 'hidden', backgroundColor: 'var(--s2)', borderColor: 'var(--line)' } as const;
-export const mediaSelectSx = { minWidth: 150 } as const;
+export const mediaPanelStyle: CSSProperties = { borderRadius: '14px', overflow: 'hidden', backgroundColor: 'var(--s2)', borderColor: 'var(--line)' };
+export const mediaSelectStyle: CSSProperties = { minWidth: 150 };
 
 export const mediaFeatures = [
   { key: 'EnablePreviewGeneration', label: 'Seek previews', description: 'Preview images while seeking', video: true, episodes: false },
@@ -16,9 +16,9 @@ export const mediaFeatures = [
 ] as const;
 
 export function MediaIconTile({ children, size = 44, neutral = false }: { children: ReactNode; size?: number; neutral?: boolean }) {
-  return <Box aria-hidden="true" className="media-icon-tile" sx={{ display: 'grid', placeItems: 'center', width: size, height: size, flexShrink: 0, borderRadius: neutral ? '50%' : '10px', bgcolor: 'var(--s3)', color: 'var(--ink2)' }}>{children}</Box>;
+  return <Box aria-hidden="true" className="media-icon-tile" style={{ display: 'grid', placeItems: 'center', width: size, height: size, flexShrink: 0, borderRadius: neutral ? '50%' : '10px', backgroundColor: 'var(--s3)', color: 'var(--ink2)' }}>{children}</Box>;
 }
 
 export function MediaSearchField({ label, value, onChange, disabled = false, maxLength }: { label: string; value: string; onChange: (value: string) => void; disabled?: boolean; maxLength?: number }) {
-  return <TextField className="media-search-field" fullWidth size="small" placeholder={label} value={value} onChange={(event) => onChange(event.target.value)} disabled={disabled} slotProps={{ htmlInput: { 'aria-label': label, autoComplete: 'off', maxLength }, input: { startAdornment: <InputAdornment position="start"><IconButton type="submit" size="small" aria-label={label} disabled={disabled} sx={{ ml: -0.5 }}><SearchRounded sx={{ fontSize: 15 }} /></IconButton></InputAdornment> } }} />;
+  return <TextField className="media-search-field" fullWidth size="small" placeholder={label} value={value} onChange={(event) => onChange(event.target.value)} disabled={disabled} slotProps={{ htmlInput: { 'aria-label': label, autoComplete: 'off', maxLength }, input: { startAdornment: <InputAdornment position="start"><IconButton type="submit" size="small" aria-label={label} disabled={disabled} style={{ marginLeft: -4 }}><SearchRounded style={{ fontSize: 15 }} /></IconButton></InputAdornment> } }} />;
 }

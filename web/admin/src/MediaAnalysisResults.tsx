@@ -8,7 +8,7 @@ import { ErrorNotice } from './components';
 import { analysisBytes, analysisIntroStatus, analysisTime } from './mediaAnalysis';
 import type { AnalysisItem, AnalysisItems } from './mediaAnalysis';
 import { mediaAnalysisApi } from './mediaAnalysisApi';
-import { mediaPanelSx, MediaSearchField, mediaSelectSx } from './MediaPagePrimitives';
+import { mediaPanelStyle, MediaSearchField, mediaSelectStyle } from './MediaPagePrimitives';
 import { CreditsEditorDialog } from './CreditsEditorDialog';
 import type { CreditsEditorActivity } from './credits';
 
@@ -34,7 +34,7 @@ function statusTone(status: string): 'success' | 'warning' | 'error' | 'info' | 
 function IntroStatus({ item }: { item: AnalysisItem }) {
   const detection = item.Detection;
   const tone = detection.Effective ? 'success' : ['failed', 'error', 'unavailable'].includes(detection.Status) ? 'error' : ['queued', 'running'].includes(detection.Status) ? 'info' : 'default';
-  return <Stack spacing={0.5} sx={{ alignItems: 'flex-start' }}>
+  return <Stack spacing={0.5} style={{ alignItems: 'flex-start' }}>
     <Chip size="small" color={tone} label={analysisIntroStatus(item)} />
     {detection.Effective && <Typography variant="caption" color="text.secondary"><IntervalText interval={detection.Effective} /></Typography>}
   </Stack>;
@@ -45,7 +45,7 @@ function PreviewStatus({ previews }: { previews: AnalysisItem['Previews'] }) {
   if (previews.length === 0) return <Chip size="small" label="Not generated" />;
   const counts = new Map<string, number>();
   for (const preview of previews) counts.set(preview.Status, (counts.get(preview.Status) ?? 0) + 1);
-  return <Stack direction="row" sx={{ flexWrap: 'wrap', gap: 0.5 }}>{Array.from(counts, ([status, count]) => <Chip key={status} size="small" color={statusTone(status)} translate="no" label={status === 'ready' && count === previews.length ? t('Generated') : `${previewStatusLabel(status, t)}${previews.length > 1 ? ` · ${count.toLocaleString(locale)}` : ''}`} />)}</Stack>;
+  return <Stack direction="row" style={{ flexWrap: 'wrap', gap: 4 }}>{Array.from(counts, ([status, count]) => <Chip key={status} size="small" color={statusTone(status)} translate="no" label={status === 'ready' && count === previews.length ? t('Generated') : `${previewStatusLabel(status, t)}${previews.length > 1 ? ` · ${count.toLocaleString(locale)}` : ''}`} />)}</Stack>;
 }
 
 function IntervalText({ interval }: { interval: { StartTicks: number; EndTicks: number } }) {
@@ -55,17 +55,17 @@ function RecordedTime({ value }: { value: string }) { return value.startsWith('0
 
 function PreviewOutputs({ previews }: { previews: AnalysisItem['Previews'] }) {
   const { t } = useTranslation();
-  if (previews.length === 0) return <Typography color="text.secondary" variant="body2" sx={{ mt: 1 }}>No preview outputs recorded.</Typography>;
+  if (previews.length === 0) return <Typography color="text.secondary" variant="body2" style={{ marginTop: 8 }}>No preview outputs recorded.</Typography>;
   return <>
-    <Stack component="ul" aria-label="Preview outputs" spacing={1.5} sx={{ display: { xs: 'flex', md: 'none' }, listStyle: 'none', p: 0, mt: 1.5, mb: 0 }}>
-      {previews.map((preview, index) => <Paper component="li" key={`${preview.Width}-${index}`} sx={{ p: 2, borderRadius: '12px' }}>
-        <Stack direction="row" sx={{ justifyContent: 'space-between', alignItems: 'center', gap: 1 }}><Typography variant="body2" sx={{ fontWeight: 600 }}>{preview.Width} × {preview.Height}</Typography><Chip size="small" color={statusTone(preview.Status)} translate="no" label={previewStatusLabel(preview.Status, t)} /></Stack>
-        <Box component="dl" sx={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '4px 16px', my: 1.5 }}><Typography component="dt" variant="caption">Frames</Typography><Typography component="dd" variant="caption">{preview.FrameCount}</Typography><Typography component="dt" variant="caption">Size</Typography><Typography component="dd" variant="caption">{analysisBytes(preview.Size)}</Typography></Box>
-        {preview.FailureCode && <Typography variant="caption" component="p" color="error.main" sx={{ mb: 1, overflowWrap: 'anywhere' }}>{preview.FailureCode.replaceAll('_', ' ')}</Typography>}
+    <Stack component="ul" aria-label="Preview outputs" spacing={1.5} className="goby-hide-md" style={{ listStyle: 'none', padding: 0, marginTop: 12, marginBottom: 0 }}>
+      {previews.map((preview, index) => <Paper component="li" key={`${preview.Width}-${index}`} style={{ padding: 16, borderRadius: '12px' }}>
+        <Stack direction="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 8 }}><Typography variant="body2" style={{ fontWeight: 600 }}>{preview.Width} × {preview.Height}</Typography><Chip size="small" color={statusTone(preview.Status)} translate="no" label={previewStatusLabel(preview.Status, t)} /></Stack>
+        <Box component="dl" style={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '4px 16px', marginTop: 12, marginBottom: 12 }}><Typography component="dt" variant="caption">Frames</Typography><Typography component="dd" variant="caption">{preview.FrameCount}</Typography><Typography component="dt" variant="caption">Size</Typography><Typography component="dd" variant="caption">{analysisBytes(preview.Size)}</Typography></Box>
+        {preview.FailureCode && <Typography variant="caption" component="p" color="error.main" style={{ marginBottom: 8, overflowWrap: 'anywhere' }}>{preview.FailureCode.replaceAll('_', ' ')}</Typography>}
         <Typography variant="caption" color="text.secondary" component="p">Updated <RecordedTime value={preview.UpdatedAt} /></Typography>
       </Paper>)}
     </Stack>
-    <TableContainer sx={{ display: { xs: 'none', md: 'block' } }}><Table size="small" aria-label="Preview outputs"><TableHead><TableRow><TableCell>Dimensions</TableCell><TableCell>Frames</TableCell><TableCell>Size</TableCell><TableCell>Status</TableCell></TableRow></TableHead><TableBody>{previews.map((preview, index) => <TableRow key={`${preview.Width}-${index}`}><TableCell>{preview.Width} × {preview.Height}</TableCell><TableCell>{preview.FrameCount}</TableCell><TableCell>{analysisBytes(preview.Size)}</TableCell><TableCell><span translate="no">{previewStatusLabel(preview.Status, t)}</span>{preview.FailureCode && <Typography variant="caption" component="div">{preview.FailureCode.replaceAll('_', ' ')}</Typography>}<Typography variant="caption" component="div"><RecordedTime value={preview.UpdatedAt} /></Typography></TableCell></TableRow>)}</TableBody></Table></TableContainer>
+    <TableContainer className="goby-show-md"><Table size="small" aria-label="Preview outputs"><TableHead><TableRow><TableCell>Dimensions</TableCell><TableCell>Frames</TableCell><TableCell>Size</TableCell><TableCell>Status</TableCell></TableRow></TableHead><TableBody>{previews.map((preview, index) => <TableRow key={`${preview.Width}-${index}`}><TableCell>{preview.Width} × {preview.Height}</TableCell><TableCell>{preview.FrameCount}</TableCell><TableCell>{analysisBytes(preview.Size)}</TableCell><TableCell><span translate="no">{previewStatusLabel(preview.Status, t)}</span>{preview.FailureCode && <Typography variant="caption" component="div">{preview.FailureCode.replaceAll('_', ' ')}</Typography>}<Typography variant="caption" component="div"><RecordedTime value={preview.UpdatedAt} /></Typography></TableCell></TableRow>)}</TableBody></Table></TableContainer>
   </>;
 }
 
@@ -73,8 +73,8 @@ function DetectionSummary({ item }: { item: AnalysisItem }) {
   const detection = item.Detection;
   const failed = ['failed', 'error', 'unavailable'].includes(detection.Status);
   return <Stack spacing={1.5}>
-    <Chip label={analysisIntroStatus(item)} size="small" variant="outlined" sx={{ alignSelf: 'flex-start' }} />
-    {detection.Effective ? <Box><Typography component="h3" variant="h4">Playback intro</Typography><Typography variant="body2" sx={{ mt: 1 }}><IntervalText interval={detection.Effective} /></Typography><Typography variant="body2" color="text.secondary">This interval is available to compatible players.</Typography></Box>
+    <Chip label={analysisIntroStatus(item)} size="small" variant="outlined" style={{ alignSelf: 'flex-start' }} />
+    {detection.Effective ? <Box><Typography component="h3" variant="h4">Playback intro</Typography><Typography variant="body2" style={{ marginTop: 8 }}><IntervalText interval={detection.Effective} /></Typography><Typography variant="body2" color="text.secondary">This interval is available to compatible players.</Typography></Box>
       : item.Type !== 'Episode' ? <Typography variant="body2" color="text.secondary">Automatic intro detection is available for TV episodes.</Typography>
         : <Typography variant="body2" color="text.secondary">No intro is applied. Playback stays unchanged.</Typography>}
     {detection.Status === 'stale' && <Alert severity="info">The previous analysis is no longer current.</Alert>}
@@ -128,45 +128,45 @@ export function MediaAnalysisResults({ libraries, disabled, refresh, currentUser
     }).catch((cause: unknown) => { if (!controller.signal.aborted && !isAbortError(cause)) setError(cause); }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
   }, [hasVideoLibraries, libraryId, selectedLibraryId, query, page, revision, refresh]);
-  return <Paper component="section" aria-labelledby="analysis-results-title" variant="outlined" sx={mediaPanelSx}>
-    <Stack direction={{ xs: 'column', md: 'row' }} sx={{ alignItems: { xs: 'stretch', md: 'center' }, gap: 2, p: 2.5 }}>
-      <Typography component="h2" variant="h3" id="analysis-results-title" sx={{ flex: 1 }}>Analysis results</Typography>
-      {hasVideoLibraries && <Box component="form" onSubmit={(event) => { event.preventDefault(); setQuery(search.trim()); setPage(0); }} sx={{ width: { xs: '100%', md: 'auto' } }}>
-        <Stack direction={{ xs: 'column', sm: 'row' }} sx={{ gap: 1.5, alignItems: { xs: 'stretch', sm: 'center' } }}>
-          <TextField select label="Filter library" size="small" value={selectedLibraryId} disabled={disabled} onChange={(event) => { setLibraryId(event.target.value); setPage(0); }} slotProps={{ inputLabel: { shrink: true }, select: { displayEmpty: true } }} sx={mediaSelectSx}><MenuItem value="">All libraries</MenuItem>{libraries?.map((library) => <MenuItem key={library.Id} value={library.Id} translate="no">{library.Name}</MenuItem>)}</TextField>
-          <Box sx={{ width: { xs: '100%', sm: 260 } }}><MediaSearchField label="Search media" value={search} onChange={setSearch} disabled={disabled} maxLength={256} /></Box>
-          <Tooltip title="Refresh results"><span><IconButton aria-label="Refresh results" disabled={disabled || loading} onClick={() => setRevision((value) => value + 1)}><RefreshRounded sx={{ fontSize: 20 }} /></IconButton></span></Tooltip>
+  return <Paper component="section" aria-labelledby="analysis-results-title" variant="outlined" style={mediaPanelStyle}>
+    <Stack direction={{ xs: 'column', md: 'row' }} className="goby-align-md-center" style={{ gap: 16, padding: 20 }}>
+      <Typography component="h2" variant="h3" id="analysis-results-title" style={{ flex: 1 }}>Analysis results</Typography>
+      {hasVideoLibraries && <Box component="form" onSubmit={(event) => { event.preventDefault(); setQuery(search.trim()); setPage(0); }} className="goby-w-full-md-auto">
+        <Stack direction={{ xs: 'column', sm: 'row' }} className="goby-align-sm-center" style={{ gap: 12 }}>
+          <TextField select label="Filter library" size="small" value={selectedLibraryId} disabled={disabled} onChange={(event) => { setLibraryId(event.target.value); setPage(0); }} slotProps={{ inputLabel: { shrink: true }, select: { displayEmpty: true } }} style={mediaSelectStyle}><MenuItem value="">All libraries</MenuItem>{libraries?.map((library) => <MenuItem key={library.Id} value={library.Id} translate="no">{library.Name}</MenuItem>)}</TextField>
+          <Box className="goby-w-full-sm-260"><MediaSearchField label="Search media" value={search} onChange={setSearch} disabled={disabled} maxLength={256} /></Box>
+          <Tooltip title="Refresh results"><span><IconButton aria-label="Refresh results" disabled={disabled || loading} onClick={() => setRevision((value) => value + 1)}><RefreshRounded style={{ fontSize: 20 }} /></IconButton></span></Tooltip>
         </Stack>
       </Box>}
     </Stack>
-    {libraries?.length === 0 && <Box sx={{ px: 2.5, pb: 2.5 }}><Typography color="text.secondary">No video libraries are available for analysis.</Typography></Box>}
-    {hasVideoLibraries && error != null && <Box sx={{ px: 2.5, pb: 2.5 }}><ErrorNotice error={error} retry={() => setRevision((value) => value + 1)} /></Box>}
-    {hasVideoLibraries && loading && <Box role="status" aria-label="Loading media analysis items" sx={{ px: 2.5, pb: 2.5 }}><Skeleton height={54} /><Skeleton height={54} /></Box>}
-    {hasVideoLibraries && data?.Items.length === 0 && <Box sx={{ mx: 2.5, mb: 2.5, p: 4, textAlign: 'center', border: '1px dashed', borderColor: 'divider', borderRadius: '12px' }}><Typography variant="body2" color="text.secondary">No matching media. Scan a supported library or change the filters.</Typography></Box>}
+    {libraries?.length === 0 && <Box style={{ paddingLeft: 20, paddingRight: 20, paddingBottom: 20 }}><Typography color="text.secondary">No video libraries are available for analysis.</Typography></Box>}
+    {hasVideoLibraries && error != null && <Box style={{ paddingLeft: 20, paddingRight: 20, paddingBottom: 20 }}><ErrorNotice error={error} retry={() => setRevision((value) => value + 1)} /></Box>}
+    {hasVideoLibraries && loading && <Box role="status" aria-label="Loading media analysis items" style={{ paddingLeft: 20, paddingRight: 20, paddingBottom: 20 }}><Skeleton height={54} /><Skeleton height={54} /></Box>}
+    {hasVideoLibraries && data?.Items.length === 0 && <Box style={{ marginLeft: 20, marginRight: 20, marginBottom: 20, padding: 32, textAlign: 'center', border: '1px dashed', borderColor: 'var(--line)', borderRadius: '12px' }}><Typography variant="body2" color="text.secondary">No matching media. Scan a supported library or change the filters.</Typography></Box>}
     {hasVideoLibraries && data && data.Items.length > 0 && <>
-      <TableContainer sx={{ borderRadius: 0, display: { xs: 'none', md: 'block' } }}>
+      <TableContainer className="goby-show-md" style={{ borderRadius: 0 }}>
         <Table aria-label="Media analysis items">
-          <TableHead><TableRow><TableCell sx={{ width: '36%' }}>{t('Item')}</TableCell><TableCell sx={{ width: '26%' }}>{t('Intro analysis')}</TableCell><TableCell>{t('Seek previews')}</TableCell><TableCell>{t('Credits markers')}</TableCell></TableRow></TableHead>
+          <TableHead><TableRow><TableCell style={{ width: '36%' }}>{t('Item')}</TableCell><TableCell style={{ width: '26%' }}>{t('Intro analysis')}</TableCell><TableCell>{t('Seek previews')}</TableCell><TableCell>{t('Credits markers')}</TableCell></TableRow></TableHead>
           <TableBody>{data.Items.map((item) => <TableRow key={item.Id} hover>
-            <TableCell component="th" scope="row"><Button disabled={disabled} onClick={() => setDetail(item.Id)} aria-label={t('View analysis for {name}', { name: item.Name })} sx={{ color: 'text.primary', display: 'block', minHeight: 0, minWidth: 0, p: 0, borderRadius: 0.5, textAlign: 'left', overflowWrap: 'anywhere', fontSize: 13, fontWeight: 600 }}>{item.Name || 'Untitled media'}</Button><Typography component="div" variant="caption" color="text.secondary" sx={{ mt: 0.25 }}>{libraries?.find((library) => library.Id === item.LibraryId)?.Name ?? 'Unknown library'} · {item.Type}</Typography></TableCell>
+            <TableCell component="th" scope="row"><Button disabled={disabled} onClick={() => setDetail(item.Id)} aria-label={t('View analysis for {name}', { name: item.Name })} style={{ color: 'var(--ink)', display: 'block', minHeight: 0, minWidth: 0, padding: 0, borderRadius: 2, textAlign: 'left', overflowWrap: 'anywhere', fontSize: 13, fontWeight: 600 }}>{item.Name || 'Untitled media'}</Button><Typography component="div" variant="caption" color="text.secondary" style={{ marginTop: 2 }}>{libraries?.find((library) => library.Id === item.LibraryId)?.Name ?? 'Unknown library'} · {item.Type}</Typography></TableCell>
             <TableCell><IntroStatus item={item} /></TableCell><TableCell><PreviewStatus previews={item.Previews} /></TableCell><TableCell>{['Movie', 'Episode'].includes(item.Type) && <Button disabled={disabled} onClick={() => setCreditsItem(item)} aria-label={t('View credits markers for {name}', { name: item.Name })}>Review and detect</Button>}</TableCell>
           </TableRow>)}</TableBody>
         </Table>
       </TableContainer>
-      <Box sx={{ display: { xs: 'block', md: 'none' } }}>
-        {data.Items.map((item) => <Box key={item.Id} sx={{ p: 2, borderTop: '1px solid', borderColor: 'divider' }}>
-          <Stack direction="row" sx={{ alignItems: 'flex-start', gap: 0.5 }}>
-            <Box sx={{ minWidth: 0, flex: 1 }}><Button disabled={disabled} onClick={() => setDetail(item.Id)} aria-label={t('View analysis for {name}', { name: item.Name })} sx={{ minHeight: 0, p: 0, color: 'text.primary', textAlign: 'left', overflowWrap: 'anywhere', fontWeight: 600 }}>{item.Name || 'Untitled media'}</Button><Typography variant="caption" component="div" color="text.secondary" sx={{ mt: 0.25 }}>{libraries?.find((library) => library.Id === item.LibraryId)?.Name ?? 'Unknown library'} · {item.Type}</Typography></Box>
+      <Box className="goby-hide-md">
+        {data.Items.map((item) => <Box key={item.Id} style={{ padding: 16, borderTop: '1px solid var(--line)' }}>
+          <Stack direction="row" style={{ alignItems: 'flex-start', gap: 4 }}>
+            <Box style={{ minWidth: 0, flex: 1 }}><Button disabled={disabled} onClick={() => setDetail(item.Id)} aria-label={t('View analysis for {name}', { name: item.Name })} style={{ minHeight: 0, padding: 0, color: 'var(--ink)', textAlign: 'left', overflowWrap: 'anywhere', fontWeight: 600 }}>{item.Name || 'Untitled media'}</Button><Typography variant="caption" component="div" color="text.secondary" style={{ marginTop: 2 }}>{libraries?.find((library) => library.Id === item.LibraryId)?.Name ?? 'Unknown library'} · {item.Type}</Typography></Box>
           </Stack>
-          <Box sx={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 2, mt: 1.5 }}>
+          <Box style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16, marginTop: 12 }}>
             <Stack spacing={0.75}><Typography variant="caption" color="text.secondary">Intro analysis</Typography><IntroStatus item={item} /></Stack>
-            <Stack spacing={0.75} sx={{ alignItems: 'flex-start' }}><Typography variant="caption" color="text.secondary">Seek previews</Typography><PreviewStatus previews={item.Previews} /></Stack>
+            <Stack spacing={0.75} style={{ alignItems: 'flex-start' }}><Typography variant="caption" color="text.secondary">Seek previews</Typography><PreviewStatus previews={item.Previews} /></Stack>
           </Box>
-          {['Movie', 'Episode'].includes(item.Type) && <Button disabled={disabled} onClick={() => setCreditsItem(item)} aria-label={t('View credits markers for {name}', { name: item.Name })} sx={{ mt: 1 }}>Credits markers and detection</Button>}
+          {['Movie', 'Episode'].includes(item.Type) && <Button disabled={disabled} onClick={() => setCreditsItem(item)} aria-label={t('View credits markers for {name}', { name: item.Name })} style={{ marginTop: 8 }}>Credits markers and detection</Button>}
         </Box>)}
       </Box>
     </>}
-    {hasVideoLibraries && data && <TablePagination component="div" count={data.TotalRecordCount} page={page} rowsPerPage={25} rowsPerPageOptions={[25]} disabled={disabled || loading} onPageChange={(_, value) => setPage(value)} sx={{ borderTop: '1px solid', borderColor: 'divider' }} />}
+    {hasVideoLibraries && data && <TablePagination component="div" count={data.TotalRecordCount} page={page} rowsPerPage={25} rowsPerPageOptions={[25]} disabled={disabled || loading} onPageChange={(_, value) => setPage(value)} style={{ borderTop: '1px solid var(--line)' }} />}
     {detail && <AnalysisItemDialog id={detail} onClose={() => setDetail(undefined)} />}
     {creditsItem && <CreditsEditorDialog key={creditsItem.Id} itemId={creditsItem.Id} itemName={creditsItem.Name} currentUserId={currentUserId} onTasks={onTasks} onActivityChange={onCreditsActivityChange} onClose={() => { setCreditsItem(undefined); onCreditsActivityChange({ dirty: false, busy: false, pending: false }); }} />}
   </Paper>;
