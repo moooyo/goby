@@ -21,7 +21,7 @@ const (
 	// NativeWait is the longer wait budget for native HLS subtitle clients.
 	NativeWait = 20 * time.Second
 
-	subtitleExtractionQueueSize = 8
+	subtitleExtractionQueueSize = 64
 	subtitleExtractionEntries   = 128
 	subtitleExtractionBytes     = 64 << 20
 	subtitleExtractionTTL       = 30 * time.Minute

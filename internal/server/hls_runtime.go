@@ -27,7 +27,7 @@ import (
 )
 
 const (
-	maxHLSSessions        = 128
+	maxHLSSessions        = 256
 	maxHLSUserSessions    = 32
 	maxHLSAuthSessions    = 16
 	maxHLSProducers       = 8

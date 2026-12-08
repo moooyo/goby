@@ -687,7 +687,7 @@ func (m *Manager) ensureInputs(ctx context.Context, spec Spec, inputs StreamInpu
 		owned = true
 		unlock()
 		go m.runJob(j)
-		createCtx, cancelCreate := context.WithTimeout(ctx, 5*time.Second)
+		createCtx, cancelCreate := context.WithTimeout(ctx, 15*time.Second)
 		stopCreate := context.AfterFunc(m.ctx, cancelCreate)
 		err = m.options.Repository.Create(createCtx, initialRecord)
 		stopCreate()
@@ -1720,7 +1720,7 @@ func (m *Manager) persist(j *managedJob) error {
 	if !durable {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	if err := m.options.Repository.Update(ctx, record); err != nil {
 		return ErrPersistence

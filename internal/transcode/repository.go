@@ -60,6 +60,39 @@ func (r *PGRepository) Recover(ctx context.Context) error {
 	return nil
 }
 
+const createEmbyEncodingJobSQL = `WITH lock_user AS MATERIALIZED (
+	SELECT id FROM users WHERE id = $2 AND NOT is_disabled
+		AND jsonb_typeof(policy) = 'object'
+		AND (NOT (policy ? 'EnableMediaPlayback') OR policy -> 'EnableMediaPlayback' = 'true'::jsonb)
+	FOR SHARE
+),
+lock_sess AS MATERIALIZED (
+	SELECT id, expires_at FROM sessions WHERE id = $3 AND user_id = $2
+		AND revoked_at IS NULL AND kind = 'emby' AND device_id = $4 AND expires_at > clock_timestamp()
+		AND EXISTS (SELECT 1 FROM lock_user)
+	FOR SHARE
+),
+lock_item AS MATERIALIZED (
+	SELECT id FROM items WHERE id = $6
+		AND EXISTS (SELECT 1 FROM lock_sess)
+	FOR KEY SHARE
+),
+lock_play AS MATERIALIZED (
+	SELECT id, expires_at FROM play_sessions WHERE id = $5 AND user_id = $2
+		AND auth_session_id = $3 AND device_id = $4 AND item_id = $6 AND media_source_id = $7
+		AND application_client_id IS NULL
+		AND state IN ('Prepared','Playing','Paused') AND expires_at > clock_timestamp()
+		AND EXISTS (SELECT 1 FROM lock_item)
+	FOR SHARE
+)
+INSERT INTO encoding_jobs (id, user_id, auth_session_id, device_id,
+	play_session_id, item_id, media_source_id, source_stamp, plan, state, output_bytes,
+	error_code, created_at, updated_at, last_access_at, application_client_id)
+SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12, $13, $14, $15, NULL
+FROM lock_sess s
+JOIN lock_play p ON TRUE
+WHERE LEAST(s.expires_at, p.expires_at) > clock_timestamp()`
+
 // Create starts only a queued job. The caller already verified current library
 // access and opened the indexed source; this repository independently locks and
 // rechecks the optional account, typed credential, and active playback owner.
@@ -74,13 +107,38 @@ func (r *PGRepository) Create(ctx context.Context, record Record) error {
 		captureEncodingCreateFailure(ctx, "hls_job_validate", ErrInvalidRecord)
 		return ErrInvalidRecord
 	}
+	scope := record.Spec.Scope
+	if !scope.ApplicationKey {
+		args := []any{
+			record.ID, scope.UserID, scope.AuthSessionID, scope.DeviceID, scope.PlaySessionID,
+			scope.ItemID, scope.SourceID, record.Spec.SourceStamp, plan, record.State, record.OutputBytes,
+			record.ErrorCode, record.CreatedAt.UTC(), record.UpdatedAt.UTC(), record.LastAccessAt.UTC(),
+		}
+		if usePoolCachedStatement(r.pool) {
+			args = append([]any{pgx.QueryExecModeCacheStatement}, args...)
+		}
+		result, err := r.pool.Exec(ctx, createEmbyEncodingJobSQL, args...)
+		if err != nil {
+			var constraint *pgconn.PgError
+			if errors.As(err, &constraint) && constraint.Code == "23505" {
+				captureEncodingCreateFailure(ctx, "hls_job_insert", ErrRecordConflict)
+				return ErrRecordConflict
+			}
+			captureEncodingCreateFailure(ctx, "hls_job_insert", err)
+			return fmt.Errorf("insert encoding record: %w", err)
+		}
+		if result.RowsAffected() != 1 {
+			captureEncodingCreateFailure(ctx, "hls_job_authorize", ErrRecordUnauthorized)
+			return ErrRecordUnauthorized
+		}
+		return nil
+	}
 	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		captureEncodingCreateFailure(ctx, "hls_job_begin", err)
 		return fmt.Errorf("begin encoding creation: %w", err)
 	}
 	defer database.Rollback(tx)
-	scope := record.Spec.Scope
 	var id string
 	if !scope.ApplicationKey {
 		if err := tx.QueryRow(ctx, `SELECT id FROM users WHERE id = $1 AND NOT is_disabled
@@ -157,6 +215,42 @@ func (r *PGRepository) Create(ctx context.Context, record Record) error {
 	return nil
 }
 
+const updateEncodingJobSQL = `WITH target AS (
+	SELECT id, state,
+		(source_stamp = $8 AND plan = $9::jsonb AND created_at = $10) AS unchanged,
+		(state NOT IN ('queued', 'running')) AS terminal
+	FROM encoding_jobs
+	WHERE id = $1 AND user_id IS NOT DISTINCT FROM NULLIF($2, '') AND auth_session_id = $3
+		AND device_id = $4 AND play_session_id = $5 AND item_id = $6 AND media_source_id = $7
+		AND application_client_id IS NOT DISTINCT FROM NULLIF($12, '')
+		AND EXISTS (SELECT 1 FROM sessions authentication WHERE authentication.id = auth_session_id
+			AND authentication.user_id IS NOT DISTINCT FROM encoding_jobs.user_id
+			AND (($11::boolean AND authentication.kind = 'application_key' AND EXISTS (
+				SELECT 1 FROM application_key_clients client WHERE client.id = encoding_jobs.application_client_id
+				AND client.credential_id = authentication.id AND client.device_id = encoding_jobs.device_id))
+				OR (NOT $11::boolean AND authentication.kind = 'emby')))
+	FOR UPDATE
+),
+updated AS (
+	UPDATE encoding_jobs e
+	SET state = $13,
+		output_bytes = CASE WHEN t.terminal THEN e.output_bytes ELSE GREATEST(e.output_bytes, $14) END,
+		error_code = CASE WHEN t.terminal THEN e.error_code ELSE $15 END,
+		updated_at = GREATEST(e.updated_at, $16),
+		last_access_at = GREATEST(e.last_access_at, $17)
+	FROM target t
+	WHERE e.id = t.id
+		AND t.unchanged
+		AND (
+			t.state = $13
+			OR (t.state = 'queued' AND $13 IN ('running', 'failed', 'cancelled', 'interrupted'))
+			OR (t.state = 'running' AND $13 IN ('completed', 'failed', 'cancelled', 'interrupted'))
+		)
+	RETURNING 1
+)
+SELECT t.unchanged, EXISTS(SELECT 1 FROM updated)
+FROM target t`
+
 // Update fixes every ownership and plan dimension at insertion. Progress and
 // access timestamps never regress. Repeating a terminal state can touch access
 // time but cannot rewrite its result; a different terminal or active state is a
@@ -166,52 +260,37 @@ func (r *PGRepository) Update(ctx context.Context, record Record) error {
 	if err != nil || r == nil || r.pool == nil {
 		return ErrInvalidRecord
 	}
-	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return fmt.Errorf("begin encoding update: %w", err)
-	}
-	defer database.Rollback(tx)
 	scope := record.Spec.Scope
-	var current string
-	var unchanged bool
-	cache := useTxCachedStatement(tx)
-	err = txQueryRowCached(ctx, tx, cache, `SELECT state,
-		source_stamp = $8 AND plan = $9::jsonb AND created_at = $10
-		FROM encoding_jobs WHERE id = $1 AND user_id IS NOT DISTINCT FROM NULLIF($2, '') AND auth_session_id = $3
-		AND device_id = $4 AND play_session_id = $5 AND item_id = $6 AND media_source_id = $7
-		AND application_client_id IS NOT DISTINCT FROM NULLIF($12, '')
-		AND EXISTS (SELECT 1 FROM sessions authentication WHERE authentication.id = auth_session_id
-			AND authentication.user_id IS NOT DISTINCT FROM encoding_jobs.user_id
-			AND (($11::boolean AND authentication.kind = 'application_key' AND EXISTS (
-				SELECT 1 FROM application_key_clients client WHERE client.id = encoding_jobs.application_client_id
-				AND client.credential_id = authentication.id AND client.device_id = encoding_jobs.device_id))
-				OR (NOT $11::boolean AND authentication.kind = 'emby')))
-		FOR UPDATE`, record.ID, scope.UserID, scope.AuthSessionID, scope.DeviceID,
-		scope.PlaySessionID, scope.ItemID, scope.SourceID, record.Spec.SourceStamp, plan, record.CreatedAt.UTC(), scope.ApplicationKey, scope.ApplicationClientID).
-		Scan(&current, &unchanged)
+	args := []any{
+		record.ID, scope.UserID, scope.AuthSessionID, scope.DeviceID,
+		scope.PlaySessionID, scope.ItemID, scope.SourceID, record.Spec.SourceStamp,
+		plan, record.CreatedAt.UTC(), scope.ApplicationKey, scope.ApplicationClientID,
+		record.State, record.OutputBytes, record.ErrorCode,
+		record.UpdatedAt.UTC(), record.LastAccessAt.UTC(),
+	}
+	if usePoolCachedStatement(r.pool) {
+		args = append([]any{pgx.QueryExecModeCacheStatement}, args...)
+	}
+	var unchanged, applied bool
+	err = r.pool.QueryRow(ctx, updateEncodingJobSQL, args...).Scan(&unchanged, &applied)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrRecordNotFound
 	}
 	if err != nil {
-		return fmt.Errorf("lock owned encoding record: %w", err)
-	}
-	if !unchanged || !encodingTransitionAllowed(current, record.State) {
-		return ErrRecordConflict
-	}
-	terminal := current != "queued" && current != "running"
-	_, err = txExecCached(ctx, tx, cache, `UPDATE encoding_jobs SET state = $2,
-		output_bytes = CASE WHEN $7 THEN output_bytes ELSE GREATEST(output_bytes, $3) END,
-		error_code = CASE WHEN $7 THEN error_code ELSE $4 END,
-		updated_at = GREATEST(updated_at, $5), last_access_at = GREATEST(last_access_at, $6)
-		WHERE id = $1`, record.ID, record.State, record.OutputBytes, record.ErrorCode,
-		record.UpdatedAt.UTC(), record.LastAccessAt.UTC(), terminal)
-	if err != nil {
 		return fmt.Errorf("update encoding status: %w", err)
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit encoding update: %w", err)
+	if !unchanged || !applied {
+		return ErrRecordConflict
 	}
 	return nil
+}
+
+func usePoolCachedStatement(pool *pgxpool.Pool) bool {
+	if pool == nil || pool.Config() == nil || pool.Config().ConnConfig == nil {
+		return false
+	}
+	cfg := pool.Config().ConnConfig
+	return cfg.StatementCacheCapacity > 0 && cfg.DefaultQueryExecMode == pgx.QueryExecModeCacheDescribe
 }
 
 func useTxCachedStatement(tx pgx.Tx) bool {
@@ -249,20 +328,6 @@ func encodingAuthorizationError(ctx context.Context, operation string, err error
 	}
 	captureEncodingCreateFailure(ctx, "hls_job_authorize", err)
 	return fmt.Errorf("%s: %w", operation, err)
-}
-
-func encodingTransitionAllowed(current, next string) bool {
-	if current == next {
-		return true
-	}
-	switch current {
-	case "queued":
-		return next == "running" || next == "failed" || next == "cancelled" || next == "interrupted"
-	case "running":
-		return next == "completed" || next == "failed" || next == "cancelled" || next == "interrupted"
-	default:
-		return false
-	}
 }
 
 func validateEncodingRecord(record Record) ([]byte, error) {

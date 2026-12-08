@@ -97,7 +97,10 @@ func (l *Lease) watch(ctx context.Context) {
 			return
 		case <-ticker.C:
 		}
-		probe, cancel := context.WithTimeout(ctx, 3*time.Second)
+		// Allow enough headroom for pg_locks LWLock contention during CPU-saturated
+		// multi-stream transcoding bursts; real backend termination returns EOF
+		// immediately without waiting for this deadline.
+		probe, cancel := context.WithTimeout(ctx, 10*time.Second)
 		var held bool
 		err := l.connection.QueryRow(probe, `SELECT EXISTS (
 			SELECT 1 FROM pg_catalog.pg_locks WHERE locktype='advisory'

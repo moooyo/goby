@@ -336,6 +336,43 @@ Measured on `homelab-pve` (10 CPU cores, 12 GiB RAM, AMD Radeon VA-API `/dev/dri
 
 - **Lift hardcoded 32-slot HLS runtime & admission caps to align with `maxHLSSessions = 128`** (`internal/server/hls_runtime.go`, `internal/server/hls_admission.go`): previously both `hlsRuntime.slots` and `maxHLSAdmissions` were hardcoded to `32`, causing `82 / 100` simultaneous live stream startups to fail immediately with HTTP `429` despite `maxHLSSessions = 128` and open queue capacity; aligning `slots` to `maxHLSSessions * 2` (`256`) and `maxHLSAdmissions` to `maxHLSSessions` (`128`) raised success rate from `18%` to **`100%` (`0` errors)** across remux, CPU transcode, and AMD VA-API GPU transcode.
 - **Decouple kernel process-retirement registry capacity from the 8-slot helper pool** (`internal/media/process_admission.go`, `internal/media/process_retirement_owner.go`, `internal/transcode/runner_linux.go`): `RunManagedProcessWithRetirement` intentionally bypasses the 8-slot `mediaProcessAdmission` helper budget for `transcode.Manager`, but `conventionalMediaOwners.entries` remained sized to `mediaProcessOwnerLimit` (`8`), causing the 9th concurrent FFmpeg job (even under default `MaxJobs=2 + MaxRemuxJobs=8 = 10`, or high-concurrency `MaxRemuxJobs=32` / `MaxJobs=16`) to fail with `ErrProcessCapacity`, race against nil `publishStop` in `runAdmittedSource`, and permanently quarantine the entire transcode cache (`503 cache_unavailable`). Raising `conventionalMediaOwnerLimit` to `256` (while keeping `mediaProcessOwnerLimit = 8` for helper probes) and guarding `publishStop != nil` eliminated the failure completely.
-- **AMD Radeon VA-API GPU offloading efficiency**: true `vaapi` hardware decode + `h264_vaapi` encode (`--cap-add SYS_PTRACE` in Docker so `libdrm-amdgpu`'s `kcmp(2)` check produces clean stderr for `ProbeHardwareEncoding`) completed all `100` concurrent live H.264 transcodes in `15.46 s` (`-25.5%` wall time vs CPU) while cutting total App + FFmpeg CPU from `210.89 s` (`10.17` saturated cores) down to **`60.31 s`** (`3.90` cores, **`-71.4%` CPU**).
+- **AMD Radeon VA-API GPU offloading efficiency**: true `vaapi` hardware decode + `h264_vaapi` encode (production deployments use `deploy/oci/seccomp.amd.json` permitting narrow `kcmp(KCMP_FILE)` without extra capabilities; ad-hoc Docker runs without `seccomp.amd.json` require `--cap-add SYS_PTRACE` so `libdrm-amdgpu` produces clean stderr for `ProbeHardwareEncoding`) completed all `100` concurrent live H.264 transcodes in `15.46 s` (`-25.5%` wall time vs CPU) while cutting total App + FFmpeg CPU from `210.89 s` (`10.17` saturated cores) down to **`60.31 s`** (`3.90` cores, **`-71.4%` CPU**).
+
+---
+
+## 9. 100-Concurrency Continuous Seek & Multi-Track HLS Audio/Subtitle Switching (`2026-12-08`)
+
+Measured on `homelab-pve` as non-root `10001:10001` with `deploy/oci/seccomp.amd.json` (zero `CAP_SYS_PTRACE`), AMD Radeon VA-API `/dev/dri/renderD128`, `20` local `ext4` multi-track 30s MKVs (H.264 + 2 AAC audio tracks `eng`/`jpn` + 2 embedded SubRip subtitle tracks `eng`/`zho` + 2 external sidecar `.eng.srt`/`.zho.srt` files, zero NAS access).
+
+### 9A. 100-Concurrency Continuous Seek + Random HLS Segment Jump (`100` workers × `15 s`)
+
+Each worker continuously reports random timeline jumps (`POST /emby/Sessions/Playing/Progress`, `EventName=TimeUpdate`) paired with live random HLS segment fetches (`seg0.ts`..`seg4.ts`) across `100` active HLS playback sessions.
+
+| Metric | Before (`fa2352b6`) | Optimized (`feat/vaapi-check-library-cleanup-hls-seek`) | Delta |
+| --- | ---: | ---: | ---: |
+| Total seek + segment ops (`0` errors) | `11,204` (`741.4 ops/s`) | **`22,024`** (**`1,463.3 ops/s`**) | **+97.4% (1.97×)** |
+| `Progress(TimeUpdate)` p50 / p95 / p99 | `40.78` / `162.25` / `2,778.45 ms` | **`38.11`** / **`82.22`** / **`140.41 ms`** | **-94.9% p99** |
+| `HLS Segment Jump` p50 / p95 / p99 | `135.45` / `192.58` / `1,088.09 ms` | **`74.29`** / **`128.70`** / **`183.17 ms`** | **-45.2% p50 / -83.2% p99** |
+| PG CPU / op | `4.051 ms/op` | **`2.637 ms/op`** | **-34.9%** |
+| App + FFmpeg CPU / op | `4.640 ms/op` | **`1.997 ms/op`** | **-57.0%** |
+
+### 9B. 100-Concurrency Live Audio + Subtitle Track Switching + Mid-Stream Seek (`0 s → 12 s`)
+
+All `100` authenticated users simultaneously start Track A (`AudioStreamIndex=1` English + English subtitle at `t=0s`), then immediately switch live to Track B (`AudioStreamIndex=2` Japanese + Chinese subtitle + seek `StartTimeTicks=120000000`) before closing Track A (exercising transient `200`-session cutover concurrency).
+
+| Scenario (100 simultaneous 2-track switches = 200 live streams) | Success / Errors | Wall Time | Track A / Track B p50 | PG CPU | App + FFmpeg CPU |
+| --- | --- | ---: | --- | ---: | ---: |
+| Baseline Remux + External Subtitles (`fa2352b6`) | `30 / 100` (`67 × 429`, `3 × 503`) | `32.38 s` | `12.89 s` / `17.68 s` | `11.27 s` (`0.35 c`) | `292.18 s` (`9.02 c`) |
+| **Optimized Remux + External Subtitles (`sub5 → sub6`)** | **`100 / 100`** (`0` err) | **`46.47 s`** | **`16.72 s`** / **`19.49 s`** | **`15.20 s`** (`0.33 c`) | **`404.73 s`** (`8.71 c`) |
+| **Optimized Remux + Cold Embedded Subtitles (`sub3 → sub4`)** | **`100 / 100`** (`0` err, `295` preparing retries) | **`29.21 s`** | **`13.72 s`** / **`12.24 s`** | **`14.27 s`** (`0.49 c`) | **`261.10 s`** (`8.94 c`) |
+| **Optimized Remux + Warm Embedded Subtitles (back-to-back 400th stream)** | **`99 / 100`** (`0` preparing retries, `100%` cache hit) | **`45.54 s`** | **`17.54 s`** / **`18.37 s`** | **`18.15 s`** (`0.40 c`) | **`418.46 s`** (`9.19 c`) |
+| **Optimized AMD VA-API GPU Transcode + External Subtitles (`seccomp.amd.json`, non-root)** | **`100 / 100`** (`0` err) | **`55.20 s`** | **`19.45 s`** / **`30.76 s`** | **`14.41 s`** (`0.26 c`) | **`285.19 s`** (`5.17 c`) |
+
+### Key Continuous Seek & Multi-Track Switch Fixes Uncovered & Resolved
+
+- **Lift `subtitleSlots` (`4 → 128`), `maxHLSSessions` (`128 → 256`), and `subtitleExtractionQueueSize` (`8 → 64`)** (`internal/server/server.go`, `internal/server/hls_runtime.go`, `internal/subtitlecache/extraction_cache.go`): eliminated `46 × 429 subtitle_limit`, `21 × 429 RateLimitExceeded` during 100-user simultaneous Track A → Track B cutover (`200` transient sessions), and `21 × 429 subtitle_extraction_busy` on cold multi-movie embedded MKV subtitle extraction.
+- **Collapse `encoding_jobs` `Create` (7 RTT → 1 RTT) and `Update` (4 RTT → 1 RTT) into single atomic CTEs** (`internal/transcode/repository.go`, `internal/transcode/manager.go`): preserves canonical lock order (`users FOR SHARE` → `sessions FOR SHARE` → `items FOR KEY SHARE` → `play_sessions FOR SHARE` → `INSERT`) and transition/ownership checks in one cached statement per call while aligning persistence timeout (`5 s → 15 s`) with `statement_timeout`, cutting `Update` latency to `0.28 ms` and eliminating `503 persistence` timeouts.
+- **Prevent false-positive `database_lease_unavailable` server shutdowns under 100% FFmpeg CPU saturation** (`internal/database/lease.go`): increased the advisory-lock heartbeat probe deadline (`3 s → 10 s`) while keeping the `2 s` ticker so transient `pg_locks` LWLock spikes during multi-stream bursts do not trigger false server exits, whereas genuine backend termination still delivers immediate TCP EOF.
+
 
 
