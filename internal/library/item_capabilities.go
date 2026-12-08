@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -20,7 +21,78 @@ import (
 const (
 	maxItemCapabilityIDs          = 1000
 	maxItemCapabilityBindingBytes = 8 << 20
+	itemCapActorCacheLimit        = 4096
+	itemCapItemCacheLimit         = 8192
 )
+
+type itemCapActorEntry struct {
+	authEpoch         int64
+	expiresAt         time.Time
+	deviceID          string
+	policy            identity.ManagedPolicy
+	all               bool
+	folders           []string
+	canDownloadPolicy bool
+}
+
+type itemCapItemEntry struct {
+	catalogEpoch        int64
+	found               bool
+	libraryID           string
+	canDownloadEligible bool
+}
+
+type itemCapabilityCache struct {
+	actors       boundedCache[string, *itemCapActorEntry]
+	items        boundedCache[string, *itemCapItemEntry]
+	observedAuth atomic.Int64
+	observedCat  atomic.Int64
+}
+
+func (c *itemCapabilityCache) clear() {
+	c.actors.clear()
+	c.items.clear()
+	c.observedAuth.Store(0)
+	c.observedCat.Store(0)
+}
+
+func advanceAtomicMax(target *atomic.Int64, value int64) {
+	if value <= 0 {
+		return
+	}
+	for {
+		prev := target.Load()
+		if value <= prev {
+			return
+		}
+		if target.CompareAndSwap(prev, value) {
+			return
+		}
+	}
+}
+
+func itemCapActorKey(actor identity.Principal) string {
+	return actor.User.ID + "\x00" + actor.SessionID + "\x00" + actor.Kind
+}
+
+func (c *itemCapabilityCache) observeAndPromoteActor(beforeAuth, authEpoch int64, cleanSnap bool, key string, entry *itemCapActorEntry) {
+	advanceAtomicMax(&c.observedAuth, authEpoch)
+	if cleanSnap && beforeAuth == authEpoch && authEpoch > 0 && entry != nil {
+		entry.authEpoch = authEpoch
+		c.actors.put(itemCapActorCacheLimit, key, entry)
+	}
+}
+
+func (c *itemCapabilityCache) observeAndPromoteItems(beforeCat, catEpoch int64, cleanSnap bool, entries map[string]*itemCapItemEntry) {
+	advanceAtomicMax(&c.observedCat, catEpoch)
+	if !cleanSnap || beforeCat != catEpoch || catEpoch <= 0 {
+		return
+	}
+	for id, entry := range entries {
+		entry.catalogEpoch = catEpoch
+		c.items.put(itemCapItemCacheLimit, id, entry)
+	}
+}
 
 // ItemCapabilities describes current actor authority and retained catalog
 // eligibility. It does not reserve an operation or assert live filesystem state.
@@ -48,13 +120,23 @@ var (
 		EXISTS(SELECT 1 FROM item_extra_resources WHERE resource_item_id=ANY($1::text[]) AND active),
 		EXISTS(SELECT 1 FROM item_theme_resources WHERE resource_item_id=ANY($1::text[]) AND active)`
 
+	itemCapabilitiesWarmSQL = `SELECT
+		` + runtimeAuthEpochExprSQL + `,
+		` + runtimeCatalogEpochExprSQL + `,
+		clock_timestamp(),
+		EXISTS(SELECT 1 FROM media_deletion_operations LIMIT 1)`
+
 	itemCapabilitiesSingleItemSQL = `SELECT
 		u.is_disabled, u.is_administrator,
 		CASE WHEN octet_length(u.policy::text) <= 131072 THEN u.policy END,
 		s.id IS NOT NULL,
 		COALESCE(s.revoked_at IS NULL AND s.expires_at > clock_timestamp(), false),
+		s.expires_at,
 		COALESCE(s.device_id, ''),
 		clock_timestamp(),
+		` + runtimeAuthEpochExprSQL + `,
+		` + runtimeCatalogEpochExprSQL + `,
+		(pg_snapshot_xmin(pg_current_snapshot()) = pg_snapshot_xmax(pg_current_snapshot())),
 		(EXISTS(SELECT 1 FROM item_extra_resources WHERE resource_item_id = $4 AND active)
 		 OR EXISTS(SELECT 1 FROM item_theme_resources WHERE resource_item_id = $4 AND active)
 		 OR COALESCE(i.type IN ('Playlist', 'BoxSet') OR i.library_id = ` + policySQLString(collectionLibraryID) + `, false)),
@@ -81,8 +163,12 @@ var (
 			CASE WHEN octet_length(u.policy::text) <= 131072 THEN u.policy END AS policy,
 			s.id IS NOT NULL AS has_session,
 			COALESCE(s.revoked_at IS NULL AND s.expires_at > clock_timestamp(), false) AS session_live,
+			s.expires_at AS session_expires_at,
 			COALESCE(s.device_id, '') AS device_id,
-			clock_timestamp() AS db_now
+			clock_timestamp() AS db_now,
+			` + runtimeAuthEpochExprSQL + ` AS auth_epoch,
+			` + runtimeCatalogEpochExprSQL + ` AS cat_epoch,
+			(pg_snapshot_xmin(pg_current_snapshot()) = pg_snapshot_xmax(pg_current_snapshot())) AS clean_snap
 		FROM users u
 		LEFT JOIN sessions s ON s.id = $2 AND s.user_id = u.id AND s.kind = $3
 		WHERE u.id = $1
@@ -121,7 +207,8 @@ var (
 		WHERE NOT (SELECT fallback_needed FROM flags)
 		ORDER BY i.id
 	)
-	SELECT a.is_disabled, a.is_administrator, a.policy, a.has_session, a.session_live, a.device_id, a.db_now,
+	SELECT a.is_disabled, a.is_administrator, a.policy, a.has_session, a.session_live, a.session_expires_at,
+		a.device_id, a.db_now, a.auth_epoch, a.cat_epoch, a.clean_snap,
 		(SELECT fallback_needed FROM flags),
 		COALESCE((SELECT json_agg(row_to_json(cap_rows)) FROM cap_rows), '[]'::json)
 	FROM actor a`
@@ -149,6 +236,68 @@ type fastItemCapabilityRow struct {
 	Publishing       bool            `json:"publishing"`
 }
 
+func (s *Store) tryItemCapabilitiesWarmCache(ctx context.Context, actor identity.Principal, selected []string, result map[string]ItemCapabilities) (bool, error) {
+	actorKey := itemCapActorKey(actor)
+	actorEntry, ok := s.itemCapCache.actors.get(actorKey)
+	if !ok || actorEntry == nil || actorEntry.authEpoch <= 0 {
+		return false, nil
+	}
+	cachedItems := make([]*itemCapItemEntry, len(selected))
+	var wantCat int64
+	for i, id := range selected {
+		entry, hit := s.itemCapCache.items.get(id)
+		if !hit || entry == nil || entry.catalogEpoch <= 0 {
+			return false, nil
+		}
+		if wantCat == 0 {
+			wantCat = entry.catalogEpoch
+		} else if entry.catalogEpoch != wantCat {
+			return false, nil
+		}
+		cachedItems[i] = entry
+	}
+	var (
+		curAuth, curCat int64
+		dbNow           time.Time
+		hasDeletionOp   bool
+	)
+	if err := poolQueryRowCached(ctx, s.pool, itemCapabilitiesWarmSQL).
+		Scan(&curAuth, &curCat, &dbNow, &hasDeletionOp); err != nil {
+		return true, fmt.Errorf("verify item capability epochs: %w", err)
+	}
+	if curAuth != actorEntry.authEpoch {
+		s.itemCapCache.actors.delete(actorKey)
+		return false, nil
+	}
+	if curCat != wantCat || hasDeletionOp {
+		if curCat != wantCat {
+			for _, id := range selected {
+				s.itemCapCache.items.delete(id)
+			}
+		}
+		return false, nil
+	}
+	if !actorEntry.expiresAt.After(dbNow) {
+		return true, ErrForbidden
+	}
+	if actor.Kind == "emby" && (!actorEntry.policy.AllowsDevice(actorEntry.deviceID) ||
+		!actorEntry.policy.AllowsAccessAt(dbNow) ||
+		(!actorEntry.policy.EnableRemoteAccess && !identity.IsLocalPeer(actor.PeerIP))) {
+		return true, ErrForbidden
+	}
+	for i, id := range selected {
+		entry := cachedItems[i]
+		if !entry.found || !entry.canDownloadEligible {
+			continue
+		}
+		if !actorEntry.all && !slices.Contains(actorEntry.folders, entry.libraryID) {
+			continue
+		}
+		result[id] = ItemCapabilities{CanDownload: actorEntry.canDownloadPolicy}
+	}
+	return true, nil
+}
+
 func (s *Store) itemCapabilitiesSingleQuery(ctx context.Context, actor identity.Principal, selected []string, result map[string]ItemCapabilities) (bool, error) {
 	if actor.IsApplicationKey() {
 		return false, nil
@@ -157,20 +306,28 @@ func (s *Store) itemCapabilitiesSingleQuery(ctx context.Context, actor identity.
 		!metadataIdentifier(actor.User.ID) || !metadataIdentifier(actor.SessionID) {
 		return true, ErrForbidden
 	}
+	if handled, err := s.tryItemCapabilitiesWarmCache(ctx, actor, selected, result); handled {
+		return true, err
+	}
+	beforeAuth := s.itemCapCache.observedAuth.Load()
+	beforeCat := s.itemCapCache.observedCat.Load()
 	var (
-		disabled, administrator, hasSession, live, fallback bool
-		policyJSON, rowsRaw                                 []byte
-		deviceID                                            string
-		now                                                 time.Time
-		singleFound                                         bool
-		singleEntry                                         fastItemCapabilityRow
-		singleModified                                      *time.Time
+		disabled, administrator, hasSession, live, fallback, cleanSnap bool
+		policyJSON, rowsRaw                                            []byte
+		deviceID                                                       string
+		now                                                            time.Time
+		sessionExpiresAt                                               *time.Time
+		authEpoch, catEpoch                                            int64
+		singleFound                                                    bool
+		singleEntry                                                    fastItemCapabilityRow
+		singleModified                                                 *time.Time
 	)
 	var err error
 	if len(selected) == 1 {
 		err = poolQueryRowCached(ctx, s.pool, itemCapabilitiesSingleItemSQL,
 			actor.User.ID, actor.SessionID, actor.Kind, selected[0]).
-			Scan(&disabled, &administrator, &policyJSON, &hasSession, &live, &deviceID, &now, &fallback,
+			Scan(&disabled, &administrator, &policyJSON, &hasSession, &live, &sessionExpiresAt,
+				&deviceID, &now, &authEpoch, &catEpoch, &cleanSnap, &fallback,
 				&singleFound,
 				&singleEntry.ID, &singleEntry.LibraryID, &singleEntry.ParentID,
 				&singleEntry.Type, &singleEntry.Path, &singleEntry.IsFolder,
@@ -183,7 +340,8 @@ func (s *Store) itemCapabilitiesSingleQuery(ctx context.Context, actor identity.
 	} else {
 		err = poolQueryRowCached(ctx, s.pool, itemCapabilitiesSingleQuerySQL,
 			actor.User.ID, actor.SessionID, actor.Kind, selected).
-			Scan(&disabled, &administrator, &policyJSON, &hasSession, &live, &deviceID, &now, &fallback, &rowsRaw)
+			Scan(&disabled, &administrator, &policyJSON, &hasSession, &live, &sessionExpiresAt,
+				&deviceID, &now, &authEpoch, &catEpoch, &cleanSnap, &fallback, &rowsRaw)
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		return true, ErrForbidden
@@ -221,28 +379,36 @@ func (s *Store) itemCapabilitiesSingleQuery(ctx context.Context, actor identity.
 		!access.hasUnrestrictedContentPolicy() {
 		return false, nil
 	}
+	canDownloadPolicy := p.EnableContentDownloading && p.AllowsFeature(identity.FeatureDownloads)
+	if sessionExpiresAt != nil {
+		s.itemCapCache.observeAndPromoteActor(beforeAuth, authEpoch, cleanSnap, itemCapActorKey(actor), &itemCapActorEntry{
+			expiresAt:         sessionExpiresAt.UTC(),
+			deviceID:          deviceID,
+			policy:            p,
+			all:               access.all,
+			folders:           slices.Clone(access.folders),
+			canDownloadPolicy: canDownloadPolicy,
+		})
+	}
 	var decoded []fastItemCapabilityRow
 	if len(selected) == 1 {
-		if !singleFound {
-			return true, nil
+		if singleFound {
+			if singleModified != nil {
+				singleEntry.ModifiedAt = singleModified.UTC().Format(time.RFC3339Nano)
+			}
+			decoded = []fastItemCapabilityRow{singleEntry}
 		}
-		if singleModified != nil {
-			singleEntry.ModifiedAt = singleModified.UTC().Format(time.RFC3339Nano)
-		}
-		decoded = []fastItemCapabilityRow{singleEntry}
-	} else {
-		if len(rowsRaw) <= 2 { // "[]"
-			return true, nil
-		}
+	} else if len(rowsRaw) > 2 { // not "[]"
 		if err := json.Unmarshal(rowsRaw, &decoded); err != nil {
 			return true, fmt.Errorf("decode item capability facts: %w", err)
 		}
 	}
-	canDownloadPolicy := p.EnableContentDownloading && p.AllowsFeature(identity.FeatureDownloads)
+	promoteItems := make(map[string]*itemCapItemEntry, len(selected))
+	for _, id := range selected {
+		promoteItems[id] = &itemCapItemEntry{found: false}
+	}
+	anyDeletionPending := false
 	for _, entry := range decoded {
-		if !access.all && !slices.Contains(access.folders, entry.LibraryID) {
-			continue
-		}
 		var fact itemCapabilityFact
 		item, source, root := &fact.source.mediaFile.Item, &fact.source, &fact.source.root
 		item.ID = entry.ID
@@ -269,11 +435,26 @@ func (s *Store) itemCapabilitiesSingleQuery(ctx context.Context, actor identity.
 		root.relativePath = entry.RootRelativePath
 		fact.deletionPending = entry.DeletionPending
 		fact.publishing = entry.Publishing
-		if itemCapabilitySourceEligible(fact) {
+		if fact.deletionPending {
+			anyDeletionPending = true
+		}
+		eligible := itemCapabilitySourceEligible(fact) && !fact.deletionPending && !fact.publishing
+		promoteItems[item.ID] = &itemCapItemEntry{
+			found:               true,
+			libraryID:           item.LibraryID,
+			canDownloadEligible: eligible,
+		}
+		if !access.all && !slices.Contains(access.folders, entry.LibraryID) {
+			continue
+		}
+		if eligible {
 			result[item.ID] = ItemCapabilities{
-				CanDownload: !fact.deletionPending && !fact.publishing && canDownloadPolicy,
+				CanDownload: canDownloadPolicy,
 			}
 		}
+	}
+	if !anyDeletionPending {
+		s.itemCapCache.observeAndPromoteItems(beforeCat, catEpoch, cleanSnap, promoteItems)
 	}
 	return true, nil
 }

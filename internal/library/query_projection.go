@@ -56,7 +56,7 @@ func entitySourceCountSQL(projection QueryProjection) string {
 
 // Playback restart evidence is never part of a public item DTO. Preserve SQL
 // NULL, JSON null, and invalid non-object snapshots for the normal scan decoder.
-const browseItemMediaColumn = `CASE WHEN jsonb_typeof(i.media) = 'object'
+const browseItemMediaColumn = `CASE WHEN jsonb_typeof(i.media) = 'object' AND i.media ? 'VideoSeekIndexes'
 	THEN i.media - 'VideoSeekIndexes' ELSE i.media END`
 
 const browseSummaryMediaColumn = `CASE WHEN jsonb_typeof(i.media) = 'object'

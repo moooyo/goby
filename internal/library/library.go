@@ -247,6 +247,8 @@ type Store struct {
 	directSnapshots      directMediaSnapshotCache
 	directPlayHot        directPlayHotCache
 	hlsVerifyHot         hlsVerifyHotCache
+	latestShapeCache     latestLibraryShapeCache
+	itemCapCache         itemCapabilityCache
 	timeUpdateHot        timeUpdateHotCache
 	timeUpdateCoalesced  timeUpdateBatcher
 	timeUpdateFlushed    timeUpdateBatcher

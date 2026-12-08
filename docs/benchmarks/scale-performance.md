@@ -445,5 +445,30 @@ Back-to-back A/B on `homelab-pve` (`100` distinct authenticated Emby users, non-
 
 - **Lossless track-hint group-commit batching** (`internal/library/play_sessions_fastpath.go`, `internal/library/play_sessions_batcher.go`): removed the blanket `AudioStreamIndex != nil || SubtitleStreamIndex != nil` fast-path bail-out and routed unchanged `PlayerState` + track-hint `TimeUpdate` heartbeats into the two-lane adaptive `timeUpdateBatcher`. Inside PostgreSQL, every batched row authoritatively verifies `p.player_state @> r.patch`, `(auth_epoch, catalog_epoch)`, and (when `should_flush`) exact `user_item_data.remembered_{audio,subtitle}_stream_index`, `remembered_media_source_id`, and `remembered_media_stamp` under `FOR UPDATE` on `user_item_data`; any track switch, player-state mutation, or catalog/subtitle change transparently misses its row and falls back to full `ReportPlayback` without data loss.
 
+---
+
+## 12. High-Concurrency `QueryLatest` & `ItemCapabilities` Linearizable Caching (`2026-12-08`)
+
+Back-to-back A/B on `homelab-pve` (`100` concurrent workers × `12 s`, `24` local synthetic `ext4` movies, non-root `10001:10001`, PG17 with `pg_stat_statements`, `0` errors, zero NAS access):
+
+| Workload (`100W × 12s`, `0` errors) | Metric | Baseline (`46b69260`) | Optimized (`perf/query-latest-sql`) | Delta |
+| --- | --- | ---: | ---: | ---: |
+| **L1: `QueryLatest`** (`/Users/{Id}/Items/Latest?Limit=16&IsPlayed=false&Fields=BasicSyncInfo,CanDelete,...`) | Throughput | `2,606.0 req/s` (`31,333` req) | **`5,762.5 req/s`** (`69,223` req) | **+121.1% (2.21×)** |
+| | Latency p50 / p95 / p99 | `38.03` / `50.59` / `57.70 ms` | **`15.00`** / **`35.93`** / **`47.97 ms`** | **-60.6% p50** |
+| | SQL calls / req | `7.19 / req` (`225,358` calls) | **`3.72 / req`** (`257,732` calls) | **-48.3%** |
+| | **PG time / req** | `1.3972 ms/req` (`43,777.1 ms`) | **`0.0589 ms/req`** (`4,077.3 ms`) | **-95.8% (23.7×)** |
+| | `QueryLatest` SQL mean | `0.5922 ms` (+ `0.108 ms` tx/probe/UD) | **`0.0453 ms`** | **-93.5% (15.5×)** |
+| | `ItemCapabilitiesFor` SQL mean | `0.6933 ms` | **`0.0067 ms`** | **-99.0% (103.5×)** |
+| **L2: Full Home Screen** (`Views` + `Resume` + `NextUp` + `Latest`) | Throughput | `5,586.8 req/s` (`67,112` req) | **`7,133.5 req/s`** (`85,686` req) | **+27.7% (1.28×)** |
+| | Latency p50 / p95 / p99 | `14.66` / `42.74` / `59.44 ms` | **`10.88`** / **`34.37`** / **`49.17 ms`** | **-25.8% p50** |
+| | SQL calls / req | `3.68 / req` (`246,661` calls) | **`2.69 / req`** (`230,200` calls) | **-26.9%** |
+| | **PG time / req** | `0.3005 ms/req` (`20,164.3 ms`) | **`0.0346 ms/req`** (`2,964.4 ms`) | **-88.5% (8.68×)** |
+
+### Key `QueryLatest` & `ItemCapabilities` Optimizations
+
+- **Linearizable `latestShapeCache` for pure-Movie libraries** (`internal/library/latest_fastpath.go`, `internal/library/latest.go`, `internal/library/query_projection.go`): caches the top-64 newest movies per pure-Movie library only when a pre-query `catalog_epoch` watermark matches a clean MVCC snapshot (`pg_snapshot_xmin = pg_snapshot_xmax`), storing per-item `item_metadata_state.revision` values alongside the snapshot. On warm hits, `latestMoviesWarmSQL` verifies live `users` policy, `catalog_epoch`, exact `item_metadata_state.revision` via `unnest`, and aggregates live `user_item_data` in a single `0.045 ms` statement without touching `items` or detoasting `items.media`. Also specializes transactional `QueryLatest` projections to single-type columns when `singleTypeConstraint != ""` and guards `browseItemMediaColumn` with `AND i.media ? 'VideoSeekIndexes'` to avoid rebuilding JSONB when absent.
+- **Linearizable `(auth_epoch, catalog_epoch)` `itemCapCache` for `ItemCapabilitiesFor`** (`internal/library/item_capabilities.go`, `internal/library/library.go`, `internal/library/store.go`): caches unrestricted non-delete actor policy snapshots (keyed by `(user_id, session_id, kind)`, verified by `auth_epoch`) and user-independent item download-eligibility facts (verified by `catalog_epoch`) promoted only on clean MVCC snapshots. On warm hits, `itemCapabilitiesWarmSQL` verifies `(auth_epoch, catalog_epoch)`, `clock_timestamp()` (for live session expiration and access-schedule enforcement), and `NOT EXISTS(SELECT 1 FROM media_deletion_operations LIMIT 1)` in `0.0067 ms` (`103.5×` faster), eliminating `items`/`users`/`sessions` scans and `32×` JSONB `items.media` detoasts per 16-item home-screen request.
+
+
 
 

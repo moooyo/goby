@@ -33,6 +33,9 @@ func (s *Store) QueryLatest(ctx context.Context, query Query, group bool, prefer
 	if err != nil {
 		return nil, err
 	}
+	if items, handled, err := s.tryQueryLatestSingleQuery(ctx, query, preferences); handled {
+		return items, err
+	}
 	tx, access, err := s.beginSubjectRead(ctx, Subject{UserID: query.UserID, ApplicationCredentialID: query.ApplicationCredentialID})
 	if err != nil {
 		return nil, err
@@ -180,9 +183,21 @@ func (s *Store) QueryLatest(ctx context.Context, query Query, group bool, prefer
 			return items, nil
 		}
 	}
+	var effectiveColumns string
+	var mayIncludeMusic bool
+	if group {
+		effectiveColumns = access.itemColumnsSQL()
+		mayIncludeMusic = queryCanIncludeMusicEntities(query)
+	} else if singleTypeConstraint != "" {
+		effectiveColumns = access.scopeSQL(itemColumnsForTypes([]string{singleTypeConstraint}))
+		mayIncludeMusic = singleTypeConstraint == "Audio"
+	} else {
+		effectiveColumns = access.scopeSQL(itemColumnsForTypes(query.IncludeItemTypes))
+		mayIncludeMusic = queryCanIncludeMusicEntities(query)
+	}
 	args = append(args, query.Limit, query.StartIndex)
 	pagination := fmt.Sprintf(" LIMIT $%d OFFSET $%d", len(args)-1, len(args))
-	statement := prefix + "SELECT " + access.itemColumnsSQL() + ", 1 FROM items i WHERE " + filter +
+	statement := prefix + "SELECT " + effectiveColumns + ", 1 FROM items i WHERE " + filter +
 		" ORDER BY i.created_at DESC, i.id ASC" + pagination
 	if group {
 		statement = latestGroupedSQL(prefix, filter, pagination, access)
@@ -192,10 +207,10 @@ func (s *Store) QueryLatest(ctx context.Context, query Query, group bool, prefer
 				SELECT i.id FROM items i WHERE ` + filter + ` ORDER BY i.created_at DESC, i.id ASC` + pagination + `
 			) ordered_latest
 		)`
-		statement = appendItemQueryCTE(prefix, selected) + "SELECT " + access.itemColumnsSQL() + ", 1" +
+		statement = appendItemQueryCTE(prefix, selected) + "SELECT " + effectiveColumns + ", 1" +
 			" FROM latest_page page JOIN items i ON i.id = page.id ORDER BY page.page_ord"
 	}
-	statement = projectBrowseColumnsSQL(statement, query.Projection, queryCanIncludeMusicEntities(query))
+	statement = projectBrowseColumnsSQL(statement, query.Projection, mayIncludeMusic)
 	rows, err := txQueryCached(ctx, tx, cacheLatest, statement, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query latest library items: %w", err)
