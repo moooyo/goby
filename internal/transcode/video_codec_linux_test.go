@@ -223,8 +223,14 @@ func TestVideoCodecActualVAAPIDecodeInputMatrix(t *testing.T) {
 						filter := videoFilter(p, "vaapi", backend)
 						download := strings.Index(filter, "hwdownload")
 						upload := strings.Index(filter, "hwupload")
-						if !hasArgumentPair(arguments, "-hwaccel", "vaapi") || !hasArgumentPair(arguments, "-hwaccel_output_format", "vaapi") ||
-							download < 0 || upload >= 0 && upload < download || (backend == "vaapi") != (upload > download) {
+						if !hasArgumentPair(arguments, "-hwaccel", "vaapi") || !hasArgumentPair(arguments, "-hwaccel_output_format", "vaapi") {
+							t.Fatalf("decode proof would permit software pixels to masquerade as VAAPI surfaces: %v", arguments)
+						}
+						if canUseVAAPIZeroCopyFilter(p, "vaapi", backend) {
+							if download >= 0 || upload >= 0 || !strings.Contains(filter, "scale_vaapi") {
+								t.Fatalf("VAAPI zero-copy decode+encode should keep frames on GPU: %v", arguments)
+							}
+						} else if download < 0 || upload >= 0 && upload < download || (backend == "vaapi") != (upload > download) {
 							t.Fatalf("decode proof would permit software pixels to masquerade as VAAPI surfaces: %v", arguments)
 						}
 						path := runProgressiveVideo(t, ctx, ffmpeg, source, p)

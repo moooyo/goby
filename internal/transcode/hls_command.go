@@ -14,10 +14,14 @@ func appendHLSVideoMap(args []string, p Plan, decode, encode string) []string {
 }
 
 func appendHLSVideoFilter(args []string, p Plan, decode, encode string) []string {
-	if graph, _, _ := BitmapSubtitleGraph(p, videoFilter(p, decode, encode)); graph != "" {
+	filter := videoFilter(p, decode, encode)
+	if graph, _, _ := BitmapSubtitleGraph(p, filter); graph != "" {
 		return args
 	}
-	return append(args, "-vf", videoFilter(p, decode, encode))
+	if filter == "" {
+		return args
+	}
+	return append(args, "-vf", filter)
 }
 
 // buildGeneratedHLSArgs produces each ladder entry as an actual independently

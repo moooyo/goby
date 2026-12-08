@@ -126,6 +126,51 @@ func libplaceboOutputColor(p Plan) string {
 	return ":colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
 }
 
+// canUseVAAPIZeroCopyFilter reports whether VA-API hardware decode and encode
+// can stay entirely in GPU memory without hwdownload/hwupload round-trips.
+func canUseVAAPIZeroCopyFilter(p Plan, decode, encode string) bool {
+	if decode != "vaapi" || encode != "vaapi" {
+		return false
+	}
+	if p.Subtitle.Mode == "burn" {
+		return false
+	}
+	f := p.VideoFilters
+	if f.ToneMap != "" || (f.Backend != "" && f.Backend != "vaapi") {
+		return false
+	}
+	if f.OutputRange != "" && f.OutputRange != "sdr" {
+		return false
+	}
+	if f.Backend == "" && f.Deinterlace != "" {
+		return false
+	}
+	depth := VideoOutputBitDepth(p)
+	return depth == 8 || depth == 10
+}
+
+// vaapiZeroCopyFilter constructs an all-GPU VA-API filter chain using
+// deinterlace_vaapi and scale_vaapi with zero hwdownload/hwupload transfers.
+func vaapiZeroCopyFilter(p Plan) string {
+	var filters []string
+	f := p.VideoFilters
+	if f.Deinterlace != "" {
+		if f.Deinterlace == "tff" || f.Deinterlace == "bff" {
+			filters = append(filters, "setfield=mode="+f.Deinterlace)
+		}
+		filters = append(filters, "deinterlace_vaapi=mode=default:rate=frame:auto=0")
+	}
+	hwfmt := videoHardwareFormat(p)
+	if p.Width > 0 && p.Height > 0 {
+		w := p.Width &^ 1
+		h := p.Height &^ 1
+		filters = append(filters, "scale_vaapi=w="+strconv.Itoa(w)+":h="+strconv.Itoa(h)+":format="+hwfmt)
+	} else if f.SourceBitDepth != VideoOutputBitDepth(p) {
+		filters = append(filters, "scale_vaapi=format="+hwfmt)
+	}
+	return strings.Join(filters, ",")
+}
+
 func gpuSubtitleComposition(p Plan) bool {
 	return p.Subtitle.Mode == "burn" && p.VideoFilters.Backend == "vulkan"
 }

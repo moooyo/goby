@@ -110,7 +110,9 @@ func TestExecutionDefaultQualitySelectsBitrateRateControl(t *testing.T) {
 
 func TestExecutionCPUQualityDoesNotChangeAV1OrHardwareAlgorithms(t *testing.T) {
 	for _, tc := range []struct{ codec, backend string }{
-		{"av1", "software"}, {"av1", "vaapi"}, {"h264", "vaapi"}, {"hevc", "vaapi"}, {"h264", "qsv"}, {"h264", "nvenc"},
+		{"av1", "software"}, {"av1", "vaapi"}, {"h264", "vaapi"}, {"hevc", "vaapi"},
+		{"h264", "qsv"}, {"hevc", "qsv"}, {"av1", "qsv"},
+		{"h264", "nvenc"}, {"hevc", "nvenc"}, {"av1", "nvenc"},
 	} {
 		for _, output := range []string{"legacy-hls", "generated-mpegts", "generated-fmp4", "adaptive", "progressive"} {
 			if tc.codec == "av1" && (output == "legacy-hls" || output == "generated-mpegts") {

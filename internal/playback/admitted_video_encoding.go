@@ -42,7 +42,9 @@ func conversionAdmissionCandidates(candidates []conversionEncodingCandidate, lim
 		ordered := orderConversionEncodingCandidates(candidates, limits.CodecConfigurations, limits.Hardware)
 		var result []conversionEncodingCandidate
 		for _, candidate := range ordered {
-			if candidate.video.codec == "" || transcode.VideoProfileAllowed(limits.CodecProfileLimits, candidate.video.codec, candidate.video.profile) {
+			if candidate.video.codec == "" ||
+				(videoEncodingAllowedByLimits(candidate.video.codec, limits) &&
+					transcode.VideoProfileAllowed(limits.CodecProfileLimits, candidate.video.codec, candidate.video.profile)) {
 				result = append(result, candidate)
 			}
 		}

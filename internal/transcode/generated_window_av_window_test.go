@@ -274,7 +274,7 @@ func TestGeneratedWindowAVHardwareCodecsAndVideoFilters(t *testing.T) {
 				p.Hardware = Hardware{Decode: "vaapi", Encode: "vaapi", Device: "/dev/dri/renderD128"}
 			},
 			wantArgs:    [][2]string{{"-c:v", "h264_vaapi"}, {"-r", "24000/1001"}, {"-frames:v", "144"}, {"-output_ts_offset", "90.0900000"}},
-			wantContain: []string{"hwupload"},
+			wantContain: []string{"scale_vaapi"},
 		},
 		{
 			name: "vaapi_hevc_10bit_fmp4",
@@ -303,11 +303,47 @@ func TestGeneratedWindowAVHardwareCodecsAndVideoFilters(t *testing.T) {
 			wantContain: []string{"vpp_qsv"},
 		},
 		{
+			name: "qsv_hevc_10bit_fmp4",
+			mutate: func(p *Plan) {
+				p.VideoCodec, p.VideoBitDepth, p.VideoProfile = "hevc", 10, "main10"
+				p.Hardware = Hardware{Decode: "qsv", Encode: "qsv", Device: "/dev/dri/renderD128"}
+			},
+			wantArgs:    [][2]string{{"-c:v", "hevc_qsv"}, {"-tag:v", "hvc1"}, {"-profile:v", "main10"}, {"-forced_idr", "1"}},
+			wantContain: []string{"vpp_qsv", "p010le"},
+		},
+		{
+			name: "qsv_av1_fmp4",
+			mutate: func(p *Plan) {
+				p.VideoCodec = "av1"
+				p.Hardware = Hardware{Decode: "qsv", Encode: "qsv", Device: "/dev/dri/renderD128"}
+			},
+			wantArgs:    [][2]string{{"-c:v", "av1_qsv"}, {"-tag:v", "av01"}, {"-forced_idr", "1"}},
+			wantContain: []string{"vpp_qsv"},
+		},
+		{
 			name: "nvenc_h264_fmp4",
 			mutate: func(p *Plan) {
 				p.Hardware = Hardware{Decode: "cuda", Encode: "nvenc", Device: "0"}
 			},
 			wantArgs:    [][2]string{{"-c:v", "h264_nvenc"}, {"-forced-idr", "1"}},
+			wantContain: []string{"scale_cuda"},
+		},
+		{
+			name: "nvenc_hevc_10bit_fmp4",
+			mutate: func(p *Plan) {
+				p.VideoCodec, p.VideoBitDepth, p.VideoProfile = "hevc", 10, "main10"
+				p.Hardware = Hardware{Decode: "cuda", Encode: "nvenc", Device: "0"}
+			},
+			wantArgs:    [][2]string{{"-c:v", "hevc_nvenc"}, {"-tag:v", "hvc1"}, {"-profile:v", "main10"}, {"-forced-idr", "1"}},
+			wantContain: []string{"scale_cuda", "p010le"},
+		},
+		{
+			name: "nvenc_av1_fmp4",
+			mutate: func(p *Plan) {
+				p.VideoCodec = "av1"
+				p.Hardware = Hardware{Decode: "cuda", Encode: "nvenc", Device: "0"}
+			},
+			wantArgs:    [][2]string{{"-c:v", "av1_nvenc"}, {"-tag:v", "av01"}, {"-forced-idr", "1"}},
 			wantContain: []string{"scale_cuda"},
 		},
 		{
@@ -394,8 +430,8 @@ func TestGeneratedWindowAVHardwareCodecsAndVideoFilters(t *testing.T) {
 		"av1 on mpegts": func(p *Plan) {
 			p.Container, p.HLS.SegmentType, p.VideoCodec = "ts", "mpegts", "av1"
 		},
-		"hevc on nvenc": func(p *Plan) {
-			p.VideoCodec = "hevc"
+		"av1 on nvenc mpegts": func(p *Plan) {
+			p.Container, p.HLS.SegmentType, p.VideoCodec = "ts", "mpegts", "av1"
 			p.Hardware = Hardware{Decode: "cuda", Encode: "nvenc", Device: "0"}
 		},
 		"dolbyvision with hw decode": func(p *Plan) {

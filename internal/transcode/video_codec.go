@@ -30,7 +30,7 @@ func VideoEncoder(codec, backend string) string {
 			return "libaom-av1"
 		}
 	}
-	if backend == "vaapi" || codec == "h264" && (backend == "qsv" || backend == "nvenc") {
+	if backend == "vaapi" || backend == "qsv" || backend == "nvenc" {
 		return codec + "_" + backend
 	}
 	return ""

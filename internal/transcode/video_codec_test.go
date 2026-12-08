@@ -9,7 +9,7 @@ import (
 
 func TestVideoCodecOutputMatrixUsesCorrectEncoderAndPixels(t *testing.T) {
 	for _, codec := range []string{"h264", "hevc", "av1"} {
-		for _, backend := range []string{"software", "vaapi"} {
+		for _, backend := range []string{"software", "vaapi", "qsv", "nvenc"} {
 			for _, depth := range []int{8, 10} {
 				if codec == "h264" && depth == 10 {
 					continue
@@ -41,8 +41,8 @@ func TestVideoCodecOutputMatrixUsesCorrectEncoderAndPixels(t *testing.T) {
 						if backend == "software" && !hasArgumentPair(args, "-pix_fmt", videoSoftwarePixelFormat(p)) {
 							t.Fatalf("output pixel depth is missing: %v", args)
 						}
-						if backend == "vaapi" && depth == 10 && !strings.Contains(joined, "format=p010le") {
-							t.Fatalf("10-bit frames were not uploaded to VAAPI: %v", args)
+						if backend != "software" && depth == 10 && !strings.Contains(joined, "format=p010le") {
+							t.Fatalf("10-bit frames were not uploaded to %s: %v", backend, args)
 						}
 						if codec == "hevc" && backend == "software" {
 							repeatHeaders := "1"
@@ -72,8 +72,9 @@ func TestVideoCodecRejectsContradictoryPixelAndContainerContracts(t *testing.T) 
 		"HEVC unsupported depth":        func(p *Plan) { p.VideoCodec, p.VideoBitDepth = "hevc", 12 },
 		"AV1 unsupported profile":       func(p *Plan) { p.VideoCodec, p.VideoProfile = "av1", "professional" },
 		"AV1 TS":                        func(p *Plan) { p.VideoCodec = "av1" },
-		"HEVC deferred backend":         func(p *Plan) { p.VideoCodec, p.Hardware.Encode = "hevc", "nvenc" },
-		"AV1 deferred backend":          func(p *Plan) { p.VideoCodec, p.Hardware.Encode = "av1", "qsv" },
+		"AV1 TS on qsv":                 func(p *Plan) { p.VideoCodec, p.Hardware.Encode = "av1", "qsv" },
+		"AV1 TS on nvenc":               func(p *Plan) { p.VideoCodec, p.Hardware.Encode = "av1", "nvenc" },
+		"unknown encoder backend":       func(p *Plan) { p.VideoCodec, p.Hardware.Encode = "hevc", "videotoolbox" },
 		"encoding copy identity":        func(p *Plan) { p.VideoCopyCodec = "hevc" },
 		"copy options": func(p *Plan) {
 			p.VideoCodec, p.Width, p.Height, p.FrameRate, p.VideoBitrate = "copy", 0, 0, 0, 0
@@ -140,6 +141,10 @@ func TestVideoCodecHEVCParameterSetPlacementDeterminesMP4Entry(t *testing.T) {
 		{"hardware decode only", "hevc", "", "vaapi", "software", "hvc1"},
 		{"hardware encode only", "hevc", "", "software", "vaapi", "hev1"},
 		{"hardware decode and encode", "hevc", "", "vaapi", "vaapi", "hev1"},
+		{"qsv encode", "hevc", "", "software", "qsv", "hvc1"},
+		{"qsv decode and encode", "hevc", "", "qsv", "qsv", "hvc1"},
+		{"nvenc encode", "hevc", "", "software", "nvenc", "hvc1"},
+		{"cuda decode and nvenc encode", "hevc", "", "cuda", "nvenc", "hvc1"},
 		{"copy", "copy", "hevc", "", "", "hev1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

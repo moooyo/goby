@@ -20,6 +20,10 @@ func captureConversionExecution(plan *transcode.Plan, limits ConversionLimits) *
 	// This also covers software codecs paired with a selected Vulkan device.
 	// Copy and audio candidates do not depend on that video execution profile.
 	finalizeVideoProcessingHardware(plan)
+	if limits.Capabilities != nil && transcode.VideoEncodingSupported(plan.VideoCodec) &&
+		!VideoEncoderSupportedByCapabilities(plan.VideoCodec, videoEncoderBackend(plan.Hardware), limits.Capabilities) {
+		return conversionReason("conversion_encoder_unavailable", "HardwareEncoding", "The selected video encoder is not available in the configured FFmpeg capabilities.")
+	}
 	if limits.HardwareUnavailable && transcode.VideoEncodingSupported(plan.VideoCodec) &&
 		(!limits.DisableHardwareEncoding || conversionHardwareRequired(*plan)) {
 		return conversionReason("conversion_hardware_unavailable", "HardwareEncoding", "The selected video execution profile has an unavailable authorized device.")

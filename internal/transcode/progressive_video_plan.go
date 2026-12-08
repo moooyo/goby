@@ -104,18 +104,22 @@ func buildProgressiveVideoArgsWithSeek(p Plan, threads int, inputSeekTicks int64
 		if p.FrameRate > 0 {
 			// A requested frame rate is a real frame conversion. Without this
 			// option, retain the source timestamps and do not claim a CFR stream.
-			fps := ",fps=" + strconv.FormatFloat(p.FrameRate, 'f', -1, 64)
+			fps := "fps=" + strconv.FormatFloat(p.FrameRate, 'f', -1, 64)
 			if graph != "" {
-				graph = strings.TrimSuffix(graph, output) + fps + output
+				graph = strings.TrimSuffix(graph, output) + "," + fps + output
+			} else if filter != "" {
+				filter += "," + fps
 			} else {
-				filter += fps
+				filter = fps
 			}
 			timeBase = "filter"
 		}
 		if graph != "" {
 			args = append(args, "-filter_complex", graph, "-map", output)
-		} else {
+		} else if filter != "" {
 			args = append(args, "-map", "0:"+strconv.Itoa(p.VideoStreamIndex), "-vf", filter)
+		} else {
+			args = append(args, "-map", "0:"+strconv.Itoa(p.VideoStreamIndex))
 		}
 		args = append(args, "-c:v", codec, "-threads:v", strconv.Itoa(videoExecutionThreads(p, encode, threads)), "-bf", "0",
 			"-fps_mode", "passthrough", "-enc_time_base:v", timeBase, "-force_key_frames", "expr:gte(t,n_forced)")

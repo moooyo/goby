@@ -32,6 +32,9 @@ type ConversionLimits struct {
 	// Retained dynamic revisions keep their actual accepted output tuple while
 	// independently checking current permissions, ceilings, and source facts.
 	AdmittedVideoEncoding AdmittedVideoEncoding
+	// Capabilities optionally restricts video encoder selection to encoders
+	// present in the probed FFmpeg binary. Nil preserves unbounded planning.
+	Capabilities *media.Capabilities
 }
 
 // ConversionDecision keeps original-file evaluation separate from the projected

@@ -438,6 +438,9 @@ func videoFilter(p Plan, decode, encode string) string {
 }
 
 func basicVideoFilter(p Plan, decode, encode string) string {
+	if canUseVAAPIZeroCopyFilter(p, decode, encode) {
+		return vaapiZeroCopyFilter(p)
+	}
 	if p.VideoFilters != (VideoFilters{}) {
 		processing := videoCanvasFilter(p, decode)
 		if processing != "" {

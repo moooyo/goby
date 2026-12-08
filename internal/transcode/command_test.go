@@ -66,7 +66,7 @@ func TestBuildArgsHardwareDecodeAndEncodeIndependently(t *testing.T) {
 		{"vaapi encode", "software", "vaapi", "", "scale=w=160:h=90,format=nv12,hwupload=extra_hw_frames=64", "h264_vaapi"},
 		{"qsv encode", "software", "qsv", "", "scale=w=160:h=90,format=nv12,hwupload=extra_hw_frames=64", "h264_qsv"},
 		{"nvenc encode", "software", "nvenc", "0", "scale=w=160:h=90,format=nv12,hwupload=extra_hw_frames=64", "h264_nvenc"},
-		{"vaapi both", "vaapi", "vaapi", "", "hwdownload,format=nv12,scale=w=160:h=90,format=nv12,hwupload=extra_hw_frames=64", "h264_vaapi"},
+		{"vaapi both", "vaapi", "vaapi", "", "scale_vaapi=w=160:h=90:format=nv12", "h264_vaapi"},
 		{"qsv both", "qsv", "qsv", "", "vpp_qsv=w=160:h=90:format=nv12", "h264_qsv"},
 		{"cuda both", "cuda", "nvenc", "", "scale_cuda=w=160:h=90:format=nv12", "h264_nvenc"},
 	} {

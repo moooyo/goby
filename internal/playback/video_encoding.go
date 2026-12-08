@@ -48,11 +48,44 @@ func videoCodecContainerSupported(codec, container string) bool {
 	return transcode.VideoEncodingSupported(codec) && (container == "mp4" || container == "ts" && codec != "av1")
 }
 
+func videoEncoderBackend(hardware transcode.Hardware) string {
+	if hardware.Encode == "" {
+		return "software"
+	}
+	return hardware.Encode
+}
+
+// VideoEncoderSupportedByCapabilities reports whether the FFmpeg video encoder
+// for (codec, backend) is implemented and, when FFmpeg capabilities are
+// supplied, present in capabilities.Encoders.
+func VideoEncoderSupportedByCapabilities(codec, backend string, capabilities *media.Capabilities) bool {
+	encoder := transcode.VideoEncoder(codec, backend)
+	if encoder == "" {
+		return false
+	}
+	if capabilities == nil {
+		return true
+	}
+	for _, name := range capabilities.Encoders {
+		if name == encoder {
+			return true
+		}
+	}
+	return false
+}
+
+func videoEncodingAllowedByLimits(codec string, limits ConversionLimits) bool {
+	return VideoEncoderSupportedByCapabilities(codec, videoEncoderBackend(limits.Hardware), limits.Capabilities)
+}
+
 func progressiveVideoEncoding(request ProgressiveVideoRequest, limits ConversionLimits) (videoEncodingFormat, bool) {
 	for _, format := range videoEncodingFormats(strings.ToLower(request.VideoCodec), "mp4") {
 		if request.VideoProfile != "" && !strings.EqualFold(request.VideoProfile, format.profile) ||
 			request.VideoBitDepth != nil && *request.VideoBitDepth != format.bitDepth ||
 			strings.EqualFold(request.VideoRange, "HDR10") != (format.videoRange == "HDR10") {
+			continue
+		}
+		if !videoEncodingAllowedByLimits(format.codec, limits) {
 			continue
 		}
 		if !transcode.VideoProfileAllowed(limits.CodecProfileLimits, format.codec, format.profile) {
