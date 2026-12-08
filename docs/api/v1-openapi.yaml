@@ -21,6 +21,8 @@ servers:
 tags:
   - name: Playback
     description: Native capability discovery, scoped media tickets, and single-RTT playback session bootstrap.
+  - name: Catalog
+    description: Native Home Screen aggregation, catalog search, and item detail read APIs.
   - name: Workers
     description: Remote transcode and media-analysis worker registration, heartbeat, and lifecycle control.
 
@@ -150,6 +152,184 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiErrorResponse'
+        '503':
+          $ref: '#/components/responses/ApiServiceUnavailable'
+
+  /api/v1/home:
+    get:
+      operationId: getNativeHome
+      summary: Retrieve unified Home Screen sections in a single request
+      description: |
+        Returns the authenticated user's visible library views, resumable items,
+        Next Up episodes, and latest additions in one normalized payload while
+        enforcing user library policies, hidden-view exclusions, view ordering,
+        and played-item preferences.
+      tags:
+        - Catalog
+      security:
+        - EmbyTokenHeader: []
+        - MediaBrowserTokenHeader: []
+        - EmbyAuthorizationHeader: []
+      parameters:
+        - name: resumeLimit
+          in: query
+          required: false
+          description: Maximum number of resumable items to return (0 disables the section).
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 50
+            default: 12
+        - name: nextUpLimit
+          in: query
+          required: false
+          description: Maximum number of Next Up episodes to return (0 disables the section).
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 50
+            default: 12
+        - name: latestLimit
+          in: query
+          required: false
+          description: Maximum number of latest items to return (0 disables the section).
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 50
+            default: 16
+        - name: parentId
+          in: query
+          required: false
+          description: Optional library or folder identifier scoping the `Latest` section.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+      responses:
+        '200':
+          description: Unified Home Screen catalog response.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NativeHomeResponse'
+        '400':
+          $ref: '#/components/responses/ApiBadRequest'
+        '401':
+          $ref: '#/components/responses/EmbyUnauthorized'
+        '403':
+          $ref: '#/components/responses/ApiForbidden'
+        '503':
+          $ref: '#/components/responses/ApiServiceUnavailable'
+
+  /api/v1/catalog/search:
+    get:
+      operationId: searchNativeCatalog
+      summary: Search authorized catalog items
+      description: |
+        Performs a recursive, user-authorized catalog search honoring user
+        library policies and display preferences.
+      tags:
+        - Catalog
+      security:
+        - EmbyTokenHeader: []
+        - MediaBrowserTokenHeader: []
+        - EmbyAuthorizationHeader: []
+      parameters:
+        - name: q
+          in: query
+          required: true
+          description: Non-empty search query string (up to 200 characters after trimming).
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+        - name: types
+          in: query
+          required: false
+          description: Optional comma-separated list of catalog item types (e.g., `Movie,Series,Episode`).
+          schema:
+            type: string
+        - name: parentId
+          in: query
+          required: false
+          description: Optional library or folder identifier scoping the search.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+        - name: limit
+          in: query
+          required: false
+          description: Maximum number of matching items to return per page.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 24
+        - name: offset
+          in: query
+          required: false
+          description: Zero-based pagination offset into the matching result set.
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 10000
+            default: 0
+      responses:
+        '200':
+          description: Paginated catalog search results.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NativeCatalogSearchResponse'
+        '400':
+          $ref: '#/components/responses/ApiBadRequest'
+        '401':
+          $ref: '#/components/responses/EmbyUnauthorized'
+        '403':
+          $ref: '#/components/responses/ApiForbidden'
+        '503':
+          $ref: '#/components/responses/ApiServiceUnavailable'
+
+  /api/v1/catalog/items/{itemId}:
+    get:
+      operationId: getNativeCatalogItem
+      summary: Retrieve detailed metadata for a single catalog item
+      description: |
+        Returns normalized item metadata, overview, genres, user playstate,
+        media technical summary, and indexed artwork tags for an authorized
+        catalog item.
+      tags:
+        - Catalog
+      security:
+        - EmbyTokenHeader: []
+        - MediaBrowserTokenHeader: []
+        - EmbyAuthorizationHeader: []
+      parameters:
+        - name: itemId
+          in: path
+          required: true
+          description: Target catalog item identifier.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+      responses:
+        '200':
+          description: Detailed native catalog item projection.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NativeCatalogItemDetailResponse'
+        '400':
+          $ref: '#/components/responses/ApiBadRequest'
+        '401':
+          $ref: '#/components/responses/EmbyUnauthorized'
+        '403':
+          $ref: '#/components/responses/ApiForbidden'
+        '404':
+          $ref: '#/components/responses/ApiNotFound'
         '503':
           $ref: '#/components/responses/ApiServiceUnavailable'
 
@@ -391,6 +571,8 @@ components:
         - ClientPGSExternal
         - ClientASSExternal
         - SingleRTTPlaybackSession
+        - NativeHomeV1
+        - NativeCatalogSearchV1
       properties:
         NativePlaybackV1:
           type: boolean
@@ -405,6 +587,10 @@ components:
         ClientASSExternal:
           type: boolean
         SingleRTTPlaybackSession:
+          type: boolean
+        NativeHomeV1:
+          type: boolean
+        NativeCatalogSearchV1:
           type: boolean
 
     NativePlaybackTicketRequest:
@@ -654,6 +840,247 @@ components:
           description: Optional intro and credits skip intervals when available for the media source.
           items:
             $ref: '#/components/schemas/NativePlaybackMarker'
+
+    NativeCatalogView:
+      type: object
+      required:
+        - Id
+        - Name
+      properties:
+        Id:
+          type: string
+        Name:
+          type: string
+        CollectionType:
+          type: string
+        PrimaryImageTag:
+          type: string
+        BackdropImageTag:
+          type: string
+
+    NativeCatalogUserData:
+      type: object
+      required:
+        - Played
+        - IsFavorite
+        - PlaybackPositionTicks
+      properties:
+        Played:
+          type: boolean
+        IsFavorite:
+          type: boolean
+        PlaybackPositionTicks:
+          type: integer
+          format: int64
+        UnplayedItemCount:
+          type: integer
+
+    NativeCatalogItem:
+      type: object
+      required:
+        - Id
+        - Name
+        - Type
+      properties:
+        Id:
+          type: string
+        Name:
+          type: string
+        Type:
+          type: string
+        SeriesId:
+          type: string
+        SeriesName:
+          type: string
+        SeasonName:
+          type: string
+        ParentIndexNumber:
+          type: integer
+        IndexNumber:
+          type: integer
+        ProductionYear:
+          type: integer
+        RunTimeTicks:
+          type: integer
+          format: int64
+        PrimaryImageTag:
+          type: string
+        BackdropImageTag:
+          type: string
+        UserData:
+          $ref: '#/components/schemas/NativeCatalogUserData'
+
+    NativeHomeResponse:
+      type: object
+      required:
+        - ServerId
+        - UserId
+        - Views
+        - Resume
+        - NextUp
+        - Latest
+      properties:
+        ServerId:
+          type: string
+        UserId:
+          type: string
+        Views:
+          type: array
+          items:
+            $ref: '#/components/schemas/NativeCatalogView'
+        Resume:
+          type: array
+          items:
+            $ref: '#/components/schemas/NativeCatalogItem'
+        NextUp:
+          type: array
+          items:
+            $ref: '#/components/schemas/NativeCatalogItem'
+        Latest:
+          type: array
+          items:
+            $ref: '#/components/schemas/NativeCatalogItem'
+
+    NativeCatalogSearchResponse:
+      type: object
+      required:
+        - Query
+        - TotalCount
+        - Limit
+        - Offset
+        - Items
+      properties:
+        Query:
+          type: string
+        TotalCount:
+          type: integer
+        Limit:
+          type: integer
+        Offset:
+          type: integer
+        Items:
+          type: array
+          items:
+            $ref: '#/components/schemas/NativeCatalogItem'
+
+    NativeCatalogMediaSummary:
+      type: object
+      required:
+        - AudioStreamCount
+        - SubtitleStreamCount
+      properties:
+        Container:
+          type: string
+        RunTimeTicks:
+          type: integer
+          format: int64
+        Bitrate:
+          type: integer
+          format: int64
+        Size:
+          type: integer
+          format: int64
+        VideoCodec:
+          type: string
+        Width:
+          type: integer
+        Height:
+          type: integer
+        VideoRange:
+          type: string
+        AudioCodec:
+          type: string
+        AudioChannels:
+          type: integer
+        AudioStreamCount:
+          type: integer
+        SubtitleStreamCount:
+          type: integer
+
+    NativeCatalogArtwork:
+      type: object
+      properties:
+        PrimaryTag:
+          type: string
+        BackdropTags:
+          type: array
+          items:
+            type: string
+        ThumbTag:
+          type: string
+        LogoTag:
+          type: string
+        BannerTag:
+          type: string
+
+    NativeCatalogItemDetailResponse:
+      type: object
+      required:
+        - Id
+        - Name
+        - Type
+        - IsFolder
+        - CanPlay
+        - Genres
+        - Artwork
+      properties:
+        Id:
+          type: string
+        ParentId:
+          type: string
+        LibraryId:
+          type: string
+        Name:
+          type: string
+        OriginalTitle:
+          type: string
+        Type:
+          type: string
+        IsFolder:
+          type: boolean
+        CanPlay:
+          type: boolean
+        Overview:
+          type: string
+        SeriesId:
+          type: string
+        SeriesName:
+          type: string
+        SeasonId:
+          type: string
+        SeasonName:
+          type: string
+        ParentIndexNumber:
+          type: integer
+        IndexNumber:
+          type: integer
+        ProductionYear:
+          type: integer
+        PremiereDate:
+          type: string
+          format: date-time
+        OfficialRating:
+          type: string
+        CommunityRating:
+          type: number
+          format: double
+        Genres:
+          type: array
+          items:
+            type: string
+        RunTimeTicks:
+          type: integer
+          format: int64
+        PrimaryImageTag:
+          type: string
+        BackdropImageTag:
+          type: string
+        Artwork:
+          $ref: '#/components/schemas/NativeCatalogArtwork'
+        UserData:
+          $ref: '#/components/schemas/NativeCatalogUserData'
+        Media:
+          $ref: '#/components/schemas/NativeCatalogMediaSummary'
 
     HardwareCapabilities:
       type: object

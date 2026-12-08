@@ -16,6 +16,8 @@ type nativePlaybackCapabilitiesResponse struct {
 	ClientPGSExternal        bool `json:"ClientPGSExternal"`
 	ClientASSExternal        bool `json:"ClientASSExternal"`
 	SingleRTTPlaybackSession bool `json:"SingleRTTPlaybackSession"`
+	NativeHomeV1             bool `json:"NativeHomeV1"`
+	NativeCatalogSearchV1    bool `json:"NativeCatalogSearchV1"`
 }
 
 type nativePlaybackTicketRequest struct {
@@ -36,6 +38,7 @@ func (s *Server) registerNativePlaybackRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/playback/capabilities", s.requireEmby(s.nativePlaybackCapabilities))
 	mux.HandleFunc("POST /api/v1/playback/tickets", s.requireEmby(s.issueNativePlaybackTicket))
 	mux.HandleFunc("POST /api/v1/playback/session", s.requireEmby(s.createNativePlaybackSession))
+	s.registerNativeCatalogRoutes(mux)
 }
 
 func (s *Server) nativePlaybackCapabilities(w http.ResponseWriter, r *http.Request) {
@@ -47,6 +50,8 @@ func (s *Server) nativePlaybackCapabilities(w http.ResponseWriter, r *http.Reque
 		ClientPGSExternal:        true,
 		ClientASSExternal:        true,
 		SingleRTTPlaybackSession: true,
+		NativeHomeV1:             true,
+		NativeCatalogSearchV1:    true,
 	})
 }
 
