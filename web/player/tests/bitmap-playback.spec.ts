@@ -105,7 +105,7 @@ for (const selected of bitmapStreams) {
     expect(negotiation.SubtitleStreamIndex).toBe(selected.Index);
     expect(negotiation.EnableTranscoding).toBe(true);
     expect(negotiation.DeviceProfile.SubtitleProfiles.some(profile => profile.Format.split(',').includes(selected.Codec!) && profile.Method === 'Encode' && profile.Protocol === 'hls' && profile.Container === 'ts')).toBe(true);
-    expect(negotiation.DeviceProfile.SubtitleProfiles.some(profile => profile.Format.split(',').includes(selected.Codec!) && profile.Method === 'External')).toBe(false);
+    expect(negotiation.DeviceProfile.SubtitleProfiles.some(profile => profile.Format.split(',').includes(selected.Codec!) && profile.Method === 'External')).toBe(selected.Codec === 'hdmv_pgs_subtitle');
     await pauseReadyVideo(page);
     const dialog = await subtitleMenu(page);
     for (const stream of bitmapStreams) {

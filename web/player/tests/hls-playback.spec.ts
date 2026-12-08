@@ -12,6 +12,7 @@ const subtitleFragment = (index: number) => `/__fixture/growing/subtitles-0-${in
 const directSubtitle = '/emby/Videos/guitu/guitu-source/Subtitles/3/Stream.vtt';
 const playlistContentType = 'application/vnd.apple.mpegurl';
 const mseExternalFeature = 'GobyMSEHLSExternalTextV1';
+const clientPgsFeature = 'GobyClientPGSV1';
 const externalTextRoute = '**/Subtitles/*/0/Stream.vtt?*';
 
 const captionIndex = (route: Route) => Number(new URL(route.request().url()).pathname.split('/').at(-3));
@@ -489,7 +490,7 @@ for (const seconds of [0, 12]) {
       return route.fulfill({ json: { RetryAfterMs: 1_000 } });
     });
     await openNativeStartup(page);
-    expect(negotiations[0]).toMatchObject({ seconds, features: [nativeExternalFeature, nativeStartupFeature] });
+    expect(negotiations[0]).toMatchObject({ seconds, features: [nativeExternalFeature, nativeStartupFeature, clientPgsFeature] });
     await expect(nativeBuffered(page)).toBeVisible();
     expect(claims).toEqual([]);
     const firstErrorAt = await page.evaluate(() => performance.now());
@@ -583,7 +584,7 @@ for (const control of ['normal', 'late', 'metadata only', 'decode', 'missing', '
     }
     expect(claims).toBe(0);
     expect(await nativeSelections(page)).toHaveLength(1);
-    expect(negotiations[0].features).toEqual(control === 'touch' ? [nativeExternalFeature] : [nativeExternalFeature, nativeStartupFeature]);
+    expect(negotiations[0].features).toEqual(control === 'touch' ? [nativeExternalFeature, clientPgsFeature] : [nativeExternalFeature, nativeStartupFeature, clientPgsFeature]);
   });
 }
 
@@ -946,7 +947,7 @@ test('native HLS external text arrives after decoded video and follows the pause
   const first = await videoState(page);
   expect(first.frames).toBeGreaterThan(0);
   expect(first.audioBytes).toBeGreaterThan(0);
-  expect(negotiations[0]).toMatchObject({ seconds: 6, features: [nativeExternalFeature] });
+  expect(negotiations[0]).toMatchObject({ seconds: 6, features: [nativeExternalFeature, clientPgsFeature] });
   await expect(page.locator('.player-subtitles')).toHaveCount(0);
   await expect.poll(() => attempts.length).toBeGreaterThanOrEqual(2);
   await addNativeTrack(page, 3, 'Unowned legacy caption', 'hidden');
@@ -1047,7 +1048,7 @@ test('MSE external text waits independently through 503 and 429, then follows th
   await expect.poll(async () => (await videoState(page)).frames).toBeGreaterThan(first.frames + 4);
   expect(first.src).toMatch(/^blob:/);
   expect((await videoState(page)).audioBytes).toBeGreaterThan(0);
-  expect(fixture.declaredFeatures).toEqual([[mseExternalFeature]]);
+  expect(fixture.declaredFeatures).toEqual([[mseExternalFeature, clientPgsFeature]]);
   expect(fixture.renditionRequests).toEqual([]);
   await expect(page.locator('.player-subtitles')).toHaveCount(0);
   await expect.poll(() => attempts.length).toBeGreaterThanOrEqual(2);
@@ -1203,7 +1204,7 @@ test('MSE keeps HLS renditions when external text is not confirmed', async ({ pa
   await signIn(page);
   await page.goto('/#/player/guitu');
   await expect(page.locator('.player-subtitles')).toHaveText('Legacy rendition');
-  expect(fixture.declaredFeatures).toEqual([[mseExternalFeature]]);
+  expect(fixture.declaredFeatures).toEqual([[mseExternalFeature, clientPgsFeature]]);
   expect(fixture.renditionRequests).toContain(subtitlePlaylist);
   await expect(page.locator('.player-video track[src^="blob:"]')).toHaveCount(0);
 });

@@ -317,6 +317,7 @@ export interface PlaybackSession {
   startTimeTicks: number;
   timelineOffsetSeconds: number;
   subtitleUrl?: string;
+  externalPgsSubtitles?: Record<number, string>;
 }
 
 export interface PlaybackEvent {

@@ -12,6 +12,9 @@ import { seekThumbnailAt, seekThumbnails, seekThumbnailUrl, type SeekThumbnail }
 import { subtitleStyles } from '../lib/subtitleStyles';
 import { bindNativeHLSSubtitles, loadDirectSubtitleTrack, loadHLSExternalText, subtitleCueText, subtitleFragmentLoader } from '../lib/subtitlePlayback';
 import { isPlayableSubtitle, loadItemPreferences, resolveItemPreferences, setItemPreferences } from '../lib/preferences';
+import { IntroCreditsController, type IntroCreditsState } from '../lib/playback/IntroCreditsController';
+import { PgsCanvasRenderer } from '../lib/subtitles/pgs/PgsCanvasRenderer';
+import { SubtitleController } from '../lib/subtitles/SubtitleController';
 import type { AuthSession, MediaItem, PlaybackEvent, PlaybackOptions, PlaybackSession, Quality } from '../types';
 import { canSeekTo, clamp, clock, CREDITS_COUNTDOWN_SECONDS, resolveCreditsIntervals, episodeLabel, introInterval, streamLabel, TICKS_PER_SECOND } from './playerUtils';
 import './player.css';
@@ -76,6 +79,12 @@ function externalTextTracks(session: PlaybackSession, itemId: string, transport:
 }
 
 type Panel = 'episodes' | 'subtitles' | 'audio' | 'quality' | 'rate' | 'settings' | null;
+type ActivePgsTrack = {
+  session: PlaybackSession;
+  streamIndex: number;
+  url: string;
+  generation: number;
+};
 type ActivePlayback = {
   session: PlaybackSession;
   owner: AuthSession;
@@ -89,7 +98,8 @@ type ActivePlayback = {
   ownsExternalText?: boolean;
   nativeFiniteHLS?: boolean;
   startupRecovery?: ReturnType<typeof nativeHLSStartupRecovery>;
-  setExternalText?: (index: number) => boolean;
+  subtitleController?: SubtitleController;
+  setSubtitleTrack?: (index: number) => boolean;
   disposeOpening?: () => void;
   disposeSubtitles?: () => void;
 };
@@ -124,6 +134,8 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
   appRef.current = app;
   const rootRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const subtitleCanvasRef = useRef<HTMLCanvasElement>(null);
+  const pgsGenerationRef = useRef(0);
   const hlsRef = useRef<Hls | null>(null);
   const hlsOpening = useRef<(() => void) | null>(null);
   const activeRef = useRef<ActivePlayback | null>(null);
@@ -140,8 +152,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
   const reportFailure = useRef(false);
   const pauseIntent = useRef(false);
   const preserveNativeSelection = useRef(false);
-  const nextStarted = useRef(false);
-  const skipDone = useRef(false);
+  const introCreditsRef = useRef<IntroCreditsController>(new IntroCreditsController({ countdownSeconds: CREDITS_COUNTDOWN_SECONDS }));
   const itemOwner = useRef<MediaItem | null>(null);
   const [item, setItem] = useState<MediaItem | null>(null);
   const [playback, setPlayback] = useState<PlaybackSession | null>(null);
@@ -171,11 +182,11 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
   const [drag, setDrag] = useState<number | null>(null);
   const [resumeAt, setResumeAt] = useState<number | null>(null);
   const [flash, setFlash] = useState<'forward' | 'rewind' | null>(null);
-  const [nextCancelled, setNextCancelled] = useState(false);
-  const [creditsCountdown, setCreditsCountdown] = useState({ intervalKey: '', remaining: CREDITS_COUNTDOWN_SECONDS });
+  const [introCredits, setIntroCredits] = useState<IntroCreditsState>(() => introCreditsRef.current.getState());
   const [ended, setEnded] = useState(false);
   const [cues, setCues] = useState<string[]>([]);
   const [externalTextStatus, setExternalTextStatus] = useState<'preparing' | 'unavailable' | null>(null);
+  const [pgsTrack, setPgsTrack] = useState<ActivePgsTrack | null>(null);
   const [previewIndex, setPreviewIndex] = useState<{ playback: PlaybackSession; frames: SeekThumbnail[] } | null>(null);
   const [failedPreview, setFailedPreview] = useState('');
   const statusRef = useRef({ playing, panel, volume, muted, rate });
@@ -286,6 +297,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
     setNativePositioning(null);
     setCues([]);
     setExternalTextStatus(null);
+    setPgsTrack(null);
     setBuffered([]);
     setPosition(at);
     requestedPosition.current = at;
@@ -336,12 +348,10 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
     let disposed = false;
     itemOwner.current = null;
     preserveNativeSelection.current = false;
-    nextStarted.current = false;
-    skipDone.current = false;
     setItem(null);
     setNextEpisode(null);
-    setNextCancelled(false);
-    setCreditsCountdown({ intervalKey: '', remaining: CREDITS_COUNTDOWN_SECONDS });
+    setPgsTrack(null);
+    setIntroCredits(introCreditsRef.current.reset({ itemId: id, countdownSeconds: CREDITS_COUNTDOWN_SECONDS }));
     setPanel(null);
     setSeasons([]);
     setEpisodes([]);
@@ -440,17 +450,27 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
     if (active?.session !== playback || active.stopped) return;
     const subtitles = new AbortController();
     let externalText: AbortController | undefined;
+    let directText: AbortController | undefined;
     let refreshExternalText: (() => void) | undefined;
     let hls: Hls | undefined;
     let disposeNativeSubtitles: (() => void) | undefined;
+    const clearClientTextSubtitles = () => {
+      externalText?.abort();
+      externalText = undefined;
+      directText?.abort();
+      directText = undefined;
+      refreshExternalText = undefined;
+      if (activeRef.current === active) {
+        setCues([]);
+        setExternalTextStatus(null);
+      }
+    };
     const disposeSubtitles = () => {
       if (subtitles.signal.aborted) return;
       subtitles.abort();
-      externalText?.abort();
-      if (active.setExternalText) {
-        active.setExternalText = undefined;
-        if (activeRef.current === active) { setCues([]); setExternalTextStatus(null); }
-      }
+      clearClientTextSubtitles();
+      active.setSubtitleTrack = undefined;
+      if (activeRef.current === active) setPgsTrack(null);
       disposeNativeSubtitles?.();
       if (hls) hls.subtitleTrack = -1;
     };
@@ -470,6 +490,13 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
     const textTransport = active.externalTextTransport === transport ? active.externalTextTransport : undefined;
     const externalTracks = externalTextTracks(playback, active.item.Id, textTransport);
     active.ownsExternalText = externalTracks !== undefined;
+    const subtitleController = new SubtitleController(playback, {
+      hlsExternalTextTracks: externalTracks,
+      ownsHlsExternalText: active.ownsExternalText,
+      resolveMediaUrl: path => api.mediaUrl(path),
+    });
+    active.subtitleController = subtitleController;
+    const hasSessionBoundSubtitles = Boolean(externalTracks || playback.externalPgsSubtitles);
     const claimStartup = useNativeHLS && externalTracks && supportsNativeHLSStartupRecovery() ? api.nativeHLSStartupClaim(playback, active.item.Id, active.owner) : undefined;
     const failNativeStartup = (message: string) => {
       if (!current()) return;
@@ -504,7 +531,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
       recovery?.dispose();
       disposeSubtitles();
     };
-    if (externalTracks) window.addEventListener('goby:session', authChanged);
+    if (hasSessionBoundSubtitles) window.addEventListener('goby:session', authChanged);
     const play = () => {
       if (!current() || hlsOpening.current || recovery?.pending || pauseIntent.current) return;
       void video.play().catch((failure: unknown) => {
@@ -609,11 +636,12 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
       };
       client.subtitleDisplay = false;
       client.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, () => {
-        if (externalTracks || subtitles.signal.aborted || (active.selection.subtitleStreamIndex ?? -1) < 0) {
+        const selectedIndex = active.selection.subtitleStreamIndex ?? -1;
+        if (externalTracks || subtitles.signal.aborted || selectedIndex < 0 || subtitleController.resolve(selectedIndex).mode === 'pgs') {
           client.subtitleTrack = -1;
           return;
         }
-        const selected = active.session.source.MediaStreams?.find((stream) => stream.Type === 'Subtitle' && stream.Index === active.selection.subtitleStreamIndex);
+        const selected = active.session.source.MediaStreams?.find((stream) => stream.Type === 'Subtitle' && stream.Index === selectedIndex);
         const preferred = client.subtitleTracks.findIndex((track) => track.default);
         const matching = client.subtitleTracks.findIndex((track) => track.lang === selected?.Language || track.name === selected?.DisplayTitle);
         client.subtitleTrack = preferred >= 0 ? preferred : matching >= 0 ? matching : 0;
@@ -626,7 +654,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
           client.recoverMediaError();
         } else {
           hlsOpening.current = null;
-          if (externalTracks) disposeSubtitles();
+          if (hasSessionBoundSubtitles) disposeSubtitles();
           client.stopLoad();
           video.pause();
           setError(data.type === Hls.ErrorTypes.NETWORK_ERROR ? '播放连接已中断，请重试。' : '当前影片无法解码，请尝试其他画质。');
@@ -704,38 +732,60 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
       }
       video.src = playback.url;
       video.load();
-      if (!isHls && playback.subtitleUrl) {
-        loadDirectSubtitleTrack(video, playback.subtitleUrl, subtitles.signal);
-      }
     } else {
       setError('当前浏览器不支持此播放格式，请更换浏览器或使用外部播放器。');
       setLoading(false);
     }
-    if (externalTracks && !subtitles.signal.aborted) {
-      const attach = (index: number) => {
-        externalText?.abort();
-        externalText = undefined;
-        refreshExternalText = undefined;
-        setCues([]);
-        setExternalTextStatus(null);
-        if (index < 0) return;
-        const url = externalTracks.get(index);
-        if (!url) { setExternalTextStatus('unavailable'); return; }
-        const controller = new AbortController();
-        externalText = controller;
-        const ownsText = () => current() && externalText === controller && !controller.signal.aborted;
-        setExternalTextStatus('preparing');
-        refreshExternalText = loadHLSExternalText(video, url, controller.signal, values => {
-          if (ownsText()) setCues(values);
-        }, state => { if (ownsText()) setExternalTextStatus(state === 'ready' ? null : state); },
-        useMSE ? () => hlsOpening.current !== null : undefined);
+    if (!subtitles.signal.aborted) {
+      const attachSubtitleTrack = (index: number) => {
+        clearClientTextSubtitles();
+        if (activeRef.current === active) setPgsTrack(null);
+        const resolved = subtitleController.resolve(index);
+        if (resolved.mode === 'none' || resolved.mode === 'burn') return;
+        if (resolved.mode === 'pgs' && resolved.url) {
+          if (activeRef.current === active) {
+            setPgsTrack({
+              session: playback,
+              streamIndex: index,
+              url: resolved.url,
+              generation: ++pgsGenerationRef.current,
+            });
+          }
+          return;
+        }
+        if (resolved.mode === 'vtt') {
+          if (externalTracks) {
+            const url = externalTracks.get(index);
+            if (!url) {
+              if (activeRef.current === active) setExternalTextStatus('unavailable');
+              return;
+            }
+            const controller = new AbortController();
+            externalText = controller;
+            const ownsText = () => current() && externalText === controller && !controller.signal.aborted;
+            if (activeRef.current === active) setExternalTextStatus('preparing');
+            refreshExternalText = loadHLSExternalText(video, url, controller.signal, values => {
+              if (ownsText()) setCues(values);
+            }, state => { if (ownsText()) setExternalTextStatus(state === 'ready' ? null : state); },
+            useMSE ? () => hlsOpening.current !== null : undefined);
+            return;
+          }
+          if (!isHls && resolved.url) {
+            const controller = new AbortController();
+            directText = controller;
+            loadDirectSubtitleTrack(video, resolved.url, controller.signal);
+          }
+        }
       };
-      active.setExternalText = index => {
-        if (!current() || subtitles.signal.aborted || index !== -1 && !externalTracks.has(index)) return false;
-        attach(index);
+      active.setSubtitleTrack = index => {
+        if (!current() || subtitles.signal.aborted) return false;
+        const decision = subtitleController.planSwitch(active.selection.subtitleStreamIndex ?? -1, index);
+        if (!decision.canSwitchInPlace) return false;
+        if (decision.reason === 'same-track') return true;
+        attachSubtitleTrack(index);
         return true;
       };
-      attach(active.selection.subtitleStreamIndex ?? -1);
+      attachSubtitleTrack(active.selection.subtitleStreamIndex ?? -1);
     }
     return () => {
       disposed = true;
@@ -750,7 +800,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
         video.removeEventListener('canplay', settleRecovery);
         video.removeEventListener('seeked', settleRecovery);
       }
-      if (externalTracks) window.removeEventListener('goby:session', authChanged);
+      if (hasSessionBoundSubtitles) window.removeEventListener('goby:session', authChanged);
       detachStartEvents?.();
       if (hlsRef.current === hls) {
         hlsOpening.current = null;
@@ -762,6 +812,36 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
       video.load();
     };
   }, [playback, markReadyPaused, stop]);
+
+  useEffect(() => {
+    if (!pgsTrack) return;
+    const video = videoRef.current;
+    const canvas = subtitleCanvasRef.current;
+    const active = activeRef.current;
+    if (!video || !canvas || !active || active.session !== pgsTrack.session || active.stopped) return;
+    let effectDisposed = false;
+    const renderer = new PgsCanvasRenderer(video, canvas, pgsTrack.url, {
+      onStatus: status => {
+        if (effectDisposed || activeRef.current !== active || active.stopped) return;
+        if (status === 'preparing') setExternalTextStatus('preparing');
+        else if (status === 'ready') setExternalTextStatus(null);
+      },
+      onError: () => {
+        if (effectDisposed || activeRef.current !== active || active.stopped) return;
+        active.subtitleController?.tripPgsCircuitBreaker(() => {
+          setPgsTrack(null);
+          setExternalTextStatus(null);
+          const preserve = active.nativeFiniteHLS;
+          const at = active.started && (!preserve || !video.seeking) ? active.position : requestedPosition.current;
+          void begin(active.item, at, active.selection, Boolean(preserve) && pauseIntent.current);
+        });
+      },
+    });
+    return () => {
+      effectDisposed = true;
+      renderer.destroy();
+    };
+  }, [pgsTrack, begin]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -877,7 +957,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
     setPosition(target);
     setEnded(false);
     setResumeAt(null);
-    if (target < position) skipDone.current = false;
+    setIntroCredits(introCreditsRef.current.onSeek(target, position));
     const hls = hlsRef.current;
     const details = hls?.latestLevelDetails;
     if (hlsOpening.current) {
@@ -1049,7 +1129,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
     closePanel();
     void setItemPreferences(target.SeriesId || target.Id, { quality: next.quality, audioStreamIndex: next.audioStreamIndex, subtitleStreamIndex: next.subtitleStreamIndex }).catch(() => appRef.current.notify('播放偏好已保存在本机，服务器同步失败。'));
     if (!error && active && !active.stopped && patch.subtitleStreamIndex !== undefined && Object.keys(patch).length === 1
-      && active.setExternalText?.(patch.subtitleStreamIndex)) {
+      && active.setSubtitleTrack?.(patch.subtitleStreamIndex)) {
       active.selection = next;
       const video = videoRef.current;
       if (active.started && !hlsOpening.current && !active.startupRecovery?.pending && video && !video.seeking && Number.isFinite(video.currentTime)) {
@@ -1075,7 +1155,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
       video?.load();
       setNativePositioning(null);
       setLoading(false);
-      setNextCancelled(true);
+      setIntroCredits(introCreditsRef.current.cancelNext());
       setEnded(true);
     } else if (active?.started && !active.stopped && video && Number.isFinite(video.currentTime)) {
       active.position = Math.max(0, video.currentTime);
@@ -1085,23 +1165,66 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
   }, [stop]);
 
   const playNext = useCallback(() => {
-    if (!nextEpisode || nextStarted.current) return;
-    nextStarted.current = true;
+    if (!nextEpisode || !introCreditsRef.current.markNextTriggered()) return;
+    setIntroCredits(introCreditsRef.current.getState());
     switchEpisode(nextEpisode, true);
   }, [nextEpisode, switchEpisode]);
 
+  const skipIntro = useCallback(() => {
+    const target = introCreditsRef.current.skipIntro();
+    if (target === null) return;
+    setIntroCredits(introCreditsRef.current.getState());
+    seek(target);
+  }, [seek]);
+
+  const cancelNext = useCallback(() => {
+    setIntroCredits(introCreditsRef.current.cancelNext());
+  }, []);
+
   const credits = useMemo(() => resolveCreditsIntervals(playback?.source, item, duration), [playback, item, duration]);
-  const currentCredits = credits?.find(interval => position >= interval.from && (position < interval.to || ended && interval.to === duration && position === duration));
-  const creditsKey = currentCredits ? `${id}:${playback?.source.Id ?? ''}:${currentCredits.from}:${currentCredits.to}` : '';
-  const inCredits = currentCredits !== undefined;
-  const creditsRemaining = creditsCountdown.intervalKey === creditsKey ? creditsCountdown.remaining : CREDITS_COUNTDOWN_SECONDS;
+  const intro = useMemo(() => introInterval(playback?.source.Chapters ?? item?.Chapters, duration), [playback, item, duration]);
 
   useEffect(() => {
-    setCreditsCountdown({ intervalKey: creditsKey, remaining: CREDITS_COUNTDOWN_SECONDS });
-  }, [creditsKey, id]);
+    const state = introCreditsRef.current.updateConfig({
+      itemId: id,
+      sourceId: playback?.source.Id ?? '',
+      duration,
+      intro,
+      credits,
+      hasNextEpisode: Boolean(nextEpisode),
+      autoSkip: app.prefs.autoSkip,
+      autoNext: app.prefs.autoNext,
+      countdownSeconds: CREDITS_COUNTDOWN_SECONDS,
+    });
+    setIntroCredits(state);
+  }, [id, playback?.source.Id, duration, intro, credits, nextEpisode, app.prefs.autoSkip, app.prefs.autoNext]);
 
   useEffect(() => {
-    if (!currentCredits || !nextEpisode || nextCancelled || !app.prefs.autoNext || !playing || loading || error || ended) return;
+    const video = videoRef.current;
+    const result = introCreditsRef.current.update({
+      position,
+      playing,
+      paused: video ? video.paused : !playing,
+      seeking: video ? video.seeking : false,
+      buffering: loading || (video ? video.readyState < 2 : false),
+      error: Boolean(error),
+      ended,
+      playbackRate: rate,
+    }, 0);
+    setIntroCredits(result.state);
+    if (result.skipTo !== null) {
+      seek(result.skipTo);
+      appRef.current.notify('已自动跳过片头');
+    }
+    if (result.triggerAutoNext && nextEpisode) {
+      switchEpisode(nextEpisode, true);
+    }
+  }, [id, playback?.source.Id, duration, intro, credits, nextEpisode, app.prefs.autoSkip, app.prefs.autoNext, position, playing, loading, error, ended, rate, seek, switchEpisode]);
+
+  useEffect(() => {
+    if (!introCredits.creditsIntervalKey || !nextEpisode || introCredits.nextCancelled || !app.prefs.autoNext || !playing || loading || error || ended) return;
+    const activeCredits = introCreditsRef.current.getState().activeCredits;
+    if (!activeCredits) return;
     let previous = performance.now();
     const timer = setInterval(() => {
       const now = performance.now();
@@ -1110,35 +1233,29 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
       const video = videoRef.current;
       // Count only time spent playing the current source, never paused or seeking time.
       if (!video || video.paused || video.seeking || video.readyState < 3) return;
+      const currentTime = video.currentTime;
+      const result = introCreditsRef.current.update({
+        position: currentTime,
+        playing: true,
+        paused: false,
+        seeking: false,
+        buffering: false,
+        error: false,
+        ended: false,
+        playbackRate: video.playbackRate || rate,
+      }, elapsed);
+      setIntroCredits(result.state);
       // Native time can cross a credits boundary before the next timeupdate event.
-      if (video.currentTime < currentCredits.from || video.currentTime >= currentCredits.to) {
-        setCreditsCountdown({ intervalKey: '', remaining: CREDITS_COUNTDOWN_SECONDS });
-        setPosition(video.currentTime);
+      if (currentTime < activeCredits.from || currentTime >= activeCredits.to) {
+        setPosition(currentTime);
         return;
       }
-      setCreditsCountdown(value => ({ intervalKey: creditsKey, remaining: Math.max(0, (value.intervalKey === creditsKey ? value.remaining : CREDITS_COUNTDOWN_SECONDS) - elapsed) }));
+      if (result.triggerAutoNext && nextEpisode) {
+        switchEpisode(nextEpisode, true);
+      }
     }, 100);
     return () => clearInterval(timer);
-  }, [creditsKey, currentCredits, nextEpisode, nextCancelled, app.prefs.autoNext, playing, loading, error, ended]);
-
-  useEffect(() => {
-    const video = videoRef.current;
-    if (currentCredits && creditsRemaining <= 0 && app.prefs.autoNext && !nextCancelled && playing && !loading && !error && !ended
-      && video && !video.paused && !video.seeking && video.readyState >= 3 && video.currentTime >= currentCredits.from && video.currentTime < currentCredits.to) playNext();
-  }, [currentCredits, creditsRemaining, app.prefs.autoNext, nextCancelled, playing, loading, error, ended, playNext]);
-
-  useEffect(() => {
-    if (ended && app.prefs.autoNext && !nextCancelled && nextEpisode) playNext();
-  }, [ended, app.prefs.autoNext, nextCancelled, nextEpisode, playNext]);
-
-  const intro = useMemo(() => introInterval(playback?.source.Chapters ?? item?.Chapters, duration), [playback, item, duration]);
-  const inIntro = Boolean(intro && position >= intro.from && position < intro.to);
-  useEffect(() => {
-    if (!app.prefs.autoSkip || !playing || !intro || !inIntro || skipDone.current) return;
-    skipDone.current = true;
-    seek(intro.to);
-    appRef.current.notify('已自动跳过片头');
-  }, [app.prefs.autoSkip, inIntro, intro, playing, seek]);
+  }, [introCredits.creditsIntervalKey, introCredits.nextCancelled, nextEpisode, app.prefs.autoNext, playing, loading, error, ended, rate, switchEpisode]);
 
   const updateTime = () => {
     const video = videoRef.current;
@@ -1243,10 +1360,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
   ];
   const displayPosition = drag == null ? position : drag * duration;
   const percentage = duration > 0 ? clamp(displayPosition / duration, 0, 1) * 100 : 0;
-  const remaining = Math.max(0, duration - position);
-  const showNext = nextEpisode && !nextCancelled && duration > 0 && (credits == null ? remaining < 15 : inCredits);
-  const nextCountdown = credits == null ? remaining / rate : creditsRemaining;
-  const nextProgress = credits == null ? clamp(1 - remaining / 15, 0, 1) : clamp(1 - creditsRemaining / CREDITS_COUNTDOWN_SECONDS, 0, 1);
+  const showNext = Boolean(introCredits.showNext && nextEpisode);
   const title = item?.SeriesName || item?.Name || '正在载入';
   const subtitle = item?.Type === 'Episode' ? [episodeLabel(item), item.Name].filter(Boolean).join(' · ') : [item?.ProductionYear, item?.Genres?.join(' / ')].filter(Boolean).join(' · ');
   const panelTitle = { episodes: '选集', subtitles: '字幕', audio: '音轨', quality: '画质', rate: '播放速度', settings: '播放设置' };
@@ -1275,6 +1389,7 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
   const playControlActive = positioningNative ? !positioningNative.paused : playing;
   return <div ref={rootRef} className={`player-page ${visible || panel || error ? 'is-visible' : 'is-hidden'}${positioningNative ? ' is-positioning-native' : ''}`} onPointerMove={reveal} onFocusCapture={reveal} style={subtitleStyles(app.prefs)}>
     <video ref={videoRef} className="player-video" crossOrigin="anonymous" playsInline preload="auto" onClick={() => { if (panel) closePanel(); else if (window.matchMedia('(hover: hover)').matches) toggle(); else setVisible((value) => !value); }} onDoubleClick={toggleFull} onTimeUpdate={updateTime} onProgress={updateBuffer} onLoadedData={onLoadedData} onPlaying={onPlaying} onPause={onPause} onWaiting={() => { if (activeRef.current && !error) setLoading(true); }} onSeeked={onSeeked} onEnded={onEnded} onError={onMediaError} aria-label={item?.Name ?? '影片'} />
+    <canvas key={pgsTrack ? `pgs-${pgsTrack.generation}` : 'pgs-idle'} ref={subtitleCanvasRef} className="player-subtitle-canvas" aria-hidden="true" />
     {!positioningNative && cues.length > 0 && <div className={`player-subtitles subtitle-${app.prefs.subtitleStyle}`} aria-live="off">{cues.map((cue, index) => <span key={`${index}-${cue}`}>{cue}</span>)}</div>}
     {loading && !error && <div className="player-loading" role="status" aria-label="正在缓冲"><span /><span className="sr-only">正在缓冲</span></div>}
     {!playing && !loading && !error && !ended && <button className="player-big-play" aria-label="播放" onClick={toggle}><Glyph name="play" size={40} /></button>}
@@ -1309,8 +1424,8 @@ export function PlayerPage({ id, restart = false, remoteOptions, remoteRequestId
       </div>
     </div>
     {resumeAt != null && !error && <div className="player-resume player-float"><button onClick={() => { seek(0); setResumeAt(null); }}><Glyph name="restart" size={15} />从头播放</button></div>}
-    {inIntro && intro && !error && <button className="player-skip player-float" onClick={() => { skipDone.current = true; seek(intro.to); }}><span className="player-skip-fill" style={{ width: `${(position - intro.from) / (intro.to - intro.from) * 100}%` }} />跳过片头<Glyph name="skip" size={18} /></button>}
-    {showNext && !error && <div className="player-next player-float"><div className="player-next-image"><MediaImage item={nextEpisode} kind="Thumb" />{app.prefs.autoNext && <span className="player-next-progress" aria-hidden="true" style={{ width: `${nextProgress * 100}%` }} />}</div><div className="player-next-body"><small>{app.prefs.autoNext ? `下一集 · ${Math.ceil(nextCountdown)} 秒后自动播放` : '下一集'}</small><h2>{episodeLabel(nextEpisode)} · {nextEpisode.Name}</h2><div><button onClick={playNext}>立即播放</button><button onClick={() => setNextCancelled(true)}>取消</button></div></div></div>}
+    {introCredits.inIntro && introCredits.intro && !error && <button className="player-skip player-float" onClick={skipIntro}><span className="player-skip-fill" style={{ width: `${introCredits.introProgress * 100}%` }} />跳过片头<Glyph name="skip" size={18} /></button>}
+    {showNext && nextEpisode && !error && <div className="player-next player-float"><div className="player-next-image"><MediaImage item={nextEpisode} kind="Thumb" />{app.prefs.autoNext && <span className="player-next-progress" aria-hidden="true" style={{ width: `${introCredits.nextProgress * 100}%` }} />}</div><div className="player-next-body"><small>{app.prefs.autoNext ? `下一集 · ${Math.ceil(introCredits.nextCountdown)} 秒后自动播放` : '下一集'}</small><h2>{episodeLabel(nextEpisode)} · {nextEpisode.Name}</h2><div><button onClick={playNext}>立即播放</button><button onClick={cancelNext}>取消</button></div></div></div>}
     {panel && panel !== 'episodes' && <><button className="player-panel-dismiss" tabIndex={-1} aria-label="关闭播放菜单" onClick={closePanel} /><div ref={panelRef} className="player-panel" role="dialog" aria-modal="true" aria-label={panelTitle[panel]}><div className="player-panel-heading"><span>{panelTitle[panel]}</span>{iconButton('close', '关闭', closePanel)}</div><div className="player-panel-options" role={panel === 'settings' ? undefined : 'listbox'} aria-label={panelTitle[panel]}>
       {panel === 'subtitles' && <>{panelOption('关闭', (selection.subtitleStreamIndex ?? -1) < 0, () => changeSelection({ subtitleStreamIndex: -1 }))}{subtitleStreams.map((stream) => panelOption(streamLabel(stream), stream.Index === selection.subtitleStreamIndex, () => changeSelection({ subtitleStreamIndex: stream.Index }), trackDetails(stream, subtitleStreams), stream.Index))}</>}
       {panel === 'audio' && <>{audioStreams.map((stream) => panelOption(streamLabel(stream), stream.Index === selection.audioStreamIndex, () => changeSelection({ audioStreamIndex: stream.Index }), trackDetails(stream, audioStreams), stream.Index))}</>}

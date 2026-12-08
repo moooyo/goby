@@ -1,8 +1,9 @@
-import type { AuthSession, BackgroundPreviewResponse, DisplayPreferences, ItemQuery, ItemsResponse, MediaItem, MediaStream, PlaybackEvent, PlaybackInfo, PlaybackOptions, PlaybackSession, SearchHintsResponse, SystemInfo, ThemeMediaResponse, User, UserConfiguration, UserData } from '../types';
-import { NATIVE_HLS_STARTUP_RETRY_MS } from './nativeHLSStartup';
-import { applyUserConfiguration, configurePreferencePersistence, resolveItemPreferences, setPreferenceScope } from './preferences';
-import { remoteCommands } from './remoteControl';
-import { loadSubtitleText } from './subtitlePlayback';
+import type { AuthSession, BackgroundPreviewResponse, DisplayPreferences, ItemQuery, ItemsResponse, MediaItem, MediaStream, PlaybackEvent, PlaybackInfo, PlaybackOptions, PlaybackSession, SearchHintsResponse, SystemInfo, ThemeMediaResponse, User, UserConfiguration, UserData } from '../types.ts';
+import { NATIVE_HLS_STARTUP_RETRY_MS } from './nativeHLSStartup.ts';
+import { applyUserConfiguration, configurePreferencePersistence, resolveItemPreferences, setPreferenceScope } from './preferences.ts';
+import { remoteCommands } from './remoteControl.ts';
+import { loadSubtitleText } from './subtitlePlayback.ts';
+import { detectSubtitleCapabilities, type SubtitleCapabilities } from './subtitles/subtitleCapabilities.ts';
 
 const SESSION_KEY = 'goby.player.session.v1';
 const DEVICE_KEY = 'goby.player.device.v1';
@@ -11,6 +12,7 @@ const CLIENT = 'Goby Player';
 const NATIVE_HLS_EXTERNAL_TEXT_FEATURE = 'GobyNativeHLSExternalTextV1';
 const MSE_HLS_EXTERNAL_TEXT_FEATURE = 'GobyMSEHLSExternalTextV1';
 const NATIVE_HLS_STARTUP_RECOVERY_FEATURE = 'GobyNativeHLSStartupRecoveryV1';
+const CLIENT_PGS_FEATURE = 'GobyClientPGSV1';
 export type HLSExternalTextTransport = 'native' | 'mse';
 type HLSFeatures = { externalText?: HLSExternalTextTransport; startupRecovery?: boolean };
 type Query = Record<string, string | number | boolean | undefined>;
@@ -40,7 +42,11 @@ function newDeviceId(): string {
   return id;
 }
 
-export function browserDeviceProfile(options: PlaybackOptions = {}, hls: HLSFeatures = {}): object {
+export function browserDeviceProfile(
+  options: PlaybackOptions = {},
+  hls: HLSFeatures = {},
+  subtitles: Partial<SubtitleCapabilities> = detectSubtitleCapabilities(),
+): object {
   const preset = ({ '1080p': [1920, 1080, 20_000_000], '720p': [1280, 720, 8_000_000], '480p': [854, 480, 3_000_000] } as const)[options.quality as '1080p' | '720p' | '480p'];
   const video = typeof document !== 'undefined' ? document.createElement('video') : undefined;
   const direct = [{ Type: 'Video', Container: 'mp4,m4v,mov', VideoCodec: 'h264', AudioCodec: 'aac,mp3' }];
@@ -52,6 +58,16 @@ export function browserDeviceProfile(options: PlaybackOptions = {}, hls: HLSFeat
   } else if (hls.externalText === 'mse') {
     features.push(MSE_HLS_EXTERNAL_TEXT_FEATURE);
   }
+  const clientPgs = Boolean(subtitles.pgs);
+  if (clientPgs) {
+    features.push(CLIENT_PGS_FEATURE);
+  }
+  const subtitleProfiles = [
+    { Format: 'vtt', Method: 'Hls', Container: 'ts', Protocol: 'hls' },
+    { Format: 'vtt', Method: 'External' },
+    ...(clientPgs ? [{ Format: 'hdmv_pgs_subtitle', Method: 'External' }] : []),
+    { Format: 'hdmv_pgs_subtitle,dvd_subtitle', Method: 'Encode', Container: 'ts', Protocol: 'hls' },
+  ];
   return {
     Name: CLIENT, SupportedMediaTypes: 'Video', MaxStreamingBitrate: preset?.[2] ?? 120_000_000,
     ...(features.length > 0 && { DeclaredFeatures: features }),
@@ -62,8 +78,7 @@ export function browserDeviceProfile(options: PlaybackOptions = {}, hls: HLSFeat
       { Condition: 'LessThanEqual', Property: 'VideoBitDepth', Value: '8', IsRequired: false },
       { Condition: 'Equals', Property: 'VideoRangeType', Value: 'SDR', IsRequired: false },
     ] }],
-    SubtitleProfiles: [{ Format: 'vtt', Method: 'Hls', Container: 'ts', Protocol: 'hls' }, { Format: 'vtt', Method: 'External' },
-      { Format: 'hdmv_pgs_subtitle,dvd_subtitle', Method: 'Encode', Container: 'ts', Protocol: 'hls' }],
+    SubtitleProfiles: subtitleProfiles,
   };
 }
 
@@ -305,9 +320,21 @@ export class GobyApi {
     }
     const selectedSubtitle = options.subtitleStreamIndex ?? source.DefaultSubtitleStreamIndex;
     if (source.DefaultSubtitleStreamIndex === undefined && selectedSubtitle !== undefined) source.DefaultSubtitleStreamIndex = selectedSubtitle;
-    const subtitle = source.MediaStreams?.find(stream => stream.Type === 'Subtitle' && stream.Index === selectedSubtitle && stream.DeliveryMethod === 'External');
+    const externalPgsSubtitles: Record<number, string> = {};
+    for (const stream of source.MediaStreams ?? []) {
+      if (stream.Type !== 'Subtitle' || stream.DeliveryMethod !== 'External' || !stream.DeliveryUrl) continue;
+      if (stream.Codec?.toLowerCase() !== 'hdmv_pgs_subtitle') continue;
+      try {
+        const resolvedUrl = new URL(this.mediaUrl(stream.DeliveryUrl));
+        if (resolvedUrl.origin === window.location.origin && /\/Stream\.sup$/i.test(resolvedUrl.pathname)) {
+          externalPgsSubtitles[stream.Index] = resolvedUrl.href;
+        }
+      } catch { /* Ignore invalid or cross-origin PGS delivery URLs. */ }
+    }
+    const subtitle = source.MediaStreams?.find(stream => stream.Type === 'Subtitle' && stream.Index === selectedSubtitle && stream.DeliveryMethod === 'External' && stream.Codec?.toLowerCase() !== 'hdmv_pgs_subtitle');
     return { info, source, url: ownedUrl.href, method, startTimeTicks: options.startTimeTicks ?? 0, timelineOffsetSeconds: 0,
-      subtitleUrl: method !== 'Transcode' && subtitle?.DeliveryUrl ? this.mediaUrl(subtitle.DeliveryUrl) : undefined };
+      subtitleUrl: method !== 'Transcode' && subtitle?.DeliveryUrl ? this.mediaUrl(subtitle.DeliveryUrl) : undefined,
+      ...(Object.keys(externalPgsSubtitles).length > 0 ? { externalPgsSubtitles } : {}) };
   }
   hlsExternalTextUrl(playback: PlaybackSession, itemId: string, index: number, raw: unknown): string | undefined {
     if (typeof raw !== 'string' || !this.session) return;

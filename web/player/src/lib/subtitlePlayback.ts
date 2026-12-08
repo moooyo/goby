@@ -23,10 +23,13 @@ function waitToRetry(delay: number, signal: AbortSignal): Promise<void> {
 }
 
 class SubtitlePreparation {
+  private readonly options: { credentials?: RequestCredentials; requestTimeoutMs?: number; retryPreparing?: boolean; wholeDocument?: boolean };
   private deadline?: number;
   private retryAt = 0;
 
-  constructor(private readonly options: { credentials?: RequestCredentials; requestTimeoutMs?: number; retryPreparing?: boolean; wholeDocument?: boolean } = {}) {}
+  constructor(options: { credentials?: RequestCredentials; requestTimeoutMs?: number; retryPreparing?: boolean; wholeDocument?: boolean } = {}) {
+    this.options = options;
+  }
 
   async load(url: string, signal: AbortSignal, headers = new Headers()) {
     // A seek can replace one fragment with another without changing the extraction job.
