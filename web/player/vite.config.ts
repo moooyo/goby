@@ -11,6 +11,7 @@ export default defineConfig({
     strictPort: true,
     proxy: {
       '/emby': { target: process.env.GOBY_DEV_API ?? 'http://127.0.0.1:8096' },
+      '/api/v1': { target: process.env.GOBY_DEV_API ?? 'http://127.0.0.1:8096' },
       '/admin': { target: process.env.GOBY_DEV_API ?? 'http://127.0.0.1:8096' },
     },
   },

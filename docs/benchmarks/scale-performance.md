@@ -592,10 +592,30 @@ Real hardware findings validated and incorporated from this run:
 - **AMD `deinterlace_vaapi` hardware confirmation**: Mesa `radeonsi` on `gfx1150` fails picture submission on `deinterlace_vaapi` (`Failed to start picture processing: 1`), confirming Goby's existing Vulkan YADIF routing for interlaced AMD sources (`progressive_video_filters.go:112`).
 - **`seccomp.amd.json` validation**: Zero `os_same_file_description` `kcmp` warnings across all single-stream and concurrent runs under non-root `uid=10001`.
 
+### 15E. Hardened OCI Closed-Loop Verification (`homelab-pve`) & `pprof` CPU Profiling (`test-env`)
 
+#### Hardened OCI + Real AMD Radeon `gfx1150` Closed-Loop Stack (`homelab-pve`)
 
+Verified with freshly built `goby/backend` (`-tags goby_embed_admin`, non-root `uid=10001`, `--read-only`, `--cap-drop ALL`, `deploy/oci/seccomp.amd.json`, `/dev/dri/renderD128`) + `goby/player` (non-root `uid=101`, `--read-only`, nginx reverse proxy) + PostgreSQL `17` least-privilege `NOSUPERUSER NOCREATEDB NOCREATEROLE` role against local synthetic fixtures (zero NAS access):
 
+| Verification Step | Measured Result |
+| --- | --- |
+| **1. Player SPA + Embedded Admin SPA + Bundled JASSUB WASM** | `200 OK` on `/`, `/admin/`, and `/assets/jassub-worker-modern-*.wasm` (`2,198,354 B`, `application/wasm`, `public, max-age=31536000, immutable`) |
+| **2. Real Library Scan** | `3 / 3` synthetic fixtures indexed (`MultiAudioDemo`, `AnimeASSDemo`, `Hevc10Bit4K`) |
+| **3. `/api/v1/playback/capabilities` via Player Nginx** | `6 / 6` capabilities `true` (`NativePlaybackV1`, `DemuxedMultiAudioHLS`, `NativeFMP4Remux`, `SignedMediaTickets`, `ClientPGSExternal`, `ClientASSExternal`); caught and fixed missing `api/v1(?:/|$)` proxy route in `web/player/nginx.conf` and `web/player/vite.config.ts` |
+| **4. Zero-FFmpeg Native Multi-Audio CMAF HLS + `?goby_ticket`** | `2` demuxed audio tracks, `init.mp4` (`733 B`), `seg0.m4s` (`2,115,384 B`) served with zero FFmpeg subprocesses |
+| **5. `GobyClientASSV1` External `Stream.ass` + `?goby_ticket`** | Negotiated `DeliveryMethod=External` (`Stream.ass`, `621 B`, extracted in `23 ms`, video copy preserved) |
+| **6a. Real AMD `gfx1150` 4K HEVC 10-bit SDR → 720p H.264 VA-API Zero-Copy** | First TS segment (`898,076 B`) delivered in **`569 ms`** (cold hardware probe + first segment) |
+| **6b. 4-Concurrency 4K→720p Continuous Seek + Cancel Churn (`12` cycles)** | **`p50 = 486 ms`** / **`p95 = 491 ms`** / **`max = 493 ms`**, **`0`** software fallbacks |
+| **7. Live Observability Endpoints** | OpenMetrics (`19,424 B`), `pprof/heap` (`26,829 B`), `pprof/goroutine` (`18,285 B`), `pprof/cpu?seconds=1` (`251 B`) |
+| **8. Post-Storm Process & Seccomp Hygiene** | **`0`** lingering `ffmpeg` processes, **`0`** AMD `kcmp` warnings, **`0`** hardware fallbacks |
 
+#### `pprof` CPU Profiling: Large-Library Scan & High-Concurrency Continuous Seek (`test-env`, PostgreSQL `17`)
 
+| Workload (Local Synthetic Fixtures, Ephemeral PG 17, Zero NAS Access) | Throughput / Wall | Go Process CPU | Latency / Accounting | Top `pprof` CPU Cumulative Hotspots & SQL Findings |
+| --- | --- | --- | --- | --- |
+| **Large-Library Cold Scan** (`2,000` files: `1,000` movies + `1,000` episodes, in-memory `Prober`) | **`1,554.3 files/s`** (`1.287 s`, `2,000` probes) | `1.063 s` (`82.6%`) | `64`-item publish batches | `walkWithParent` (`55.88%`), `scanProbeWindow.submit` (`36.27%`), `PrimaryRootIO.run` (`31.37%`), `Syscall6` (`29.41%`), `acceptWorkBatch/flushReady` (`24.51%`) |
+| **Large-Library Incremental No-Change Rescan** (same `2,000` unchanged files, `0` probes) | **`1,159.6 files/s`** (`1.725 s`, `0` probes) | `1.216 s` (`70.5%`) | **Slower than cold scan despite `0` probes** | `publishScannedMediaAttempt` (`45.28%`), `PrimaryRootIO.run` (`40.57%`), `Syscall6` (`34.91%`). `pg_stat_user_tables` shows per-item index scans even on unchanged files: `item_extra_resources` (`13,684`), `theme_reserved_paths` (`8,950`), `item_theme_resources` (`7,546`), `extra_reserved_paths` (`2,800`), `item_subtitles` (`1,643`), `item_bitmap_subtitles` (`1,643`), `managed_settings` (`1,423`) |
+| **64-Concurrency Native fMP4 Continuous Random Seek + Multi-Audio Switch** (`5 s`, `64` distinct client IPs, `?goby_ticket`) | **`64,880.1 req/s`** (`324,482` total reqs; per-IP rate limiter active at ~`1,000 req/s/IP`) | `24.723 s` (**`0.0762 ms/req`**) | p50 **`0.19 ms`** / p95 **`3.27 ms`** / p99 **`4.45 ms`**; **`0`** steady-state FD opens | `serveNativeMultiAudioRequest` (`37.19%`), `requireEmbyOrMediaTicket` (`17.5%` delta; `authenticateMediaTicketRequest` `13.06%`), HTTP `middleware` (`15.65%` delta), `mallocgc` (`14.5%`) |
 
-
+Key profiling takeaway: **Incremental no-change library rescans** are currently slower than cold scans (`1.725 s` vs `1.287 s` for `2,000` files) because unchanged items still flow through `publishScannedMediaAttempt` and execute per-item sidecar/theme/extra/subtitle/settings lookups in PostgreSQL (~`38,000` index scans across `2,000` unchanged files). Short-circuiting or batch-checking unchanged `(path, size, mtime)` items and avoiding per-item sidecar table queries when parent directory mtime is unchanged is the highest-leverage next CPU optimization for Priority #1 (Large-Library Ingest & Scan).

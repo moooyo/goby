@@ -696,6 +696,7 @@ func TestPlayerNginxProxyContract(t *testing.T) {
 		"proxy_set_header Connection $connection_upgrade;",
 		"proxy_set_header Range $http_range;",
 		"proxy_set_header If-Range $http_if_range;",
+		"api/v1(?:/|$)",
 	}
 	for _, dir := range requiredDirectives {
 		if !strings.Contains(text, dir) {
