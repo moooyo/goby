@@ -1,0 +1,1392 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	adminapi "github.com/moooyo/goby/internal/api/admin"
+	apiv1 "github.com/moooyo/goby/internal/api/v1"
+	"github.com/moooyo/goby/internal/compat/emby"
+	"github.com/moooyo/goby/internal/compat/plex"
+	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/compute"
+	"github.com/moooyo/goby/internal/core/identity"
+	"github.com/moooyo/goby/internal/core/ingest"
+	"github.com/moooyo/goby/internal/core/jobs"
+	"github.com/moooyo/goby/internal/core/metadata"
+	"github.com/moooyo/goby/internal/core/playstate"
+	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/metacodec"
+	"github.com/moooyo/goby/internal/kernel/ticket"
+	"github.com/moooyo/goby/internal/kernel/workerwire"
+	"github.com/moooyo/goby/internal/mediaplane"
+	"github.com/moooyo/goby/internal/platform/blob"
+	"github.com/moooyo/goby/internal/platform/bus"
+	"github.com/moooyo/goby/internal/platform/pg"
+	"github.com/moooyo/goby/internal/platform/segcache"
+	"github.com/moooyo/goby/internal/platform/storage"
+)
+
+// LibraryTargetResolver resolves a library ID into its read-only ingest scan target.
+type LibraryTargetResolver func(ctx context.Context, libraryID int64) (ingest.LibraryTarget, error)
+
+// LiveBlobKeyLister returns the set of all currently referenced SHA-256 blob keys
+// for Mark-and-Sweep garbage collection.
+type LiveBlobKeyLister func(ctx context.Context) (map[string]struct{}, error)
+
+// Dependencies supplies clean-room substrates for constructing a homogeneous Node.
+// NewPGNode wires production PostgreSQL 17 substrates; tests construct Dependencies
+// with shared in-memory substrates to verify multi-node HA behavior.
+type Dependencies struct {
+	Logger *slog.Logger
+	Now    func() time.Time
+
+	Pools        *pg.Pools
+	Bus          bus.Bus
+	Blobs        blob.Store
+	Segments     segcache.Store
+	TicketSigner *ticket.Signer
+	WorkerAuth   *workerwire.Authenticator
+
+	IdentityRepo   identity.Repository
+	IdentityOpts   []identity.Option
+	CatalogRepo    catalog.Repository
+	PlaystateStore playstate.Store
+	MetadataRepo   metadata.Repository
+	IngestRepo     ingest.Repository
+	JobQueue       jobs.Queue
+	WorkerRepo     compute.WorkerRepository
+	AssetResolver  mediaplane.AssetResolver
+
+	TranscodeRunner       compute.BackendRunner
+	SchedulerConfig       compute.SchedulerConfig
+	FallbackProber        ingest.FallbackProber
+	LibraryTargetResolver LibraryTargetResolver
+	LiveBlobKeyLister     LiveBlobKeyLister
+	AssetLibraryResolver  func(ctx context.Context, assetID int64) (int64, bool)
+
+	PlaystateConfig playstate.Config
+	JobsConfig      jobs.RunnerConfig
+}
+
+// Node is a complete, homogeneous, stateless goby-next server node. Every node
+// runs identical control, catalog CQRS, playstate, media delivery, and job
+// runner logic with zero leader role split.
+type Node struct {
+	cfg    Config
+	logger *slog.Logger
+	now    func() time.Time
+
+	pools        *pg.Pools
+	ownsPools    bool
+	eventBus     bus.Bus
+	ownsBus      bool
+	ownedStorage *pgStorageCache
+
+	blobs      blob.Store
+	segments   segcache.Store
+	identity   *identity.Service
+	catalog    *catalog.Service
+	playstate  *playstate.Service
+	metadata   *metadata.Service
+	scanner    *ingest.Scanner
+	jobsRunner *jobs.Runner
+	workers    *compute.WorkerRegistry
+	scheduler  *compute.Scheduler
+	mediaPlane *mediaplane.Service
+
+	apiV1       *apiv1.Handler
+	adminAPI    *adminapi.Handler
+	embyAdapter *emby.Adapter
+	plexAdapter *plex.Adapter
+
+	primaryHandler http.Handler
+	plexHandler    http.Handler
+
+	unsubCatalog func()
+
+	mu         sync.Mutex
+	started    bool
+	closed     bool
+	primaryLn  net.Listener
+	plexLn     net.Listener
+	primarySrv *http.Server
+	plexSrv    *http.Server
+	srvWG      sync.WaitGroup
+}
+
+// NewPGNode opens isolated PostgreSQL 17 foreground/background pools, executes
+// idempotent schema migrations under a PostgreSQL transaction advisory lock
+// (zero leader role split), wires production substrates, and returns a Node.
+func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
+	cfg = cfg.withDefaults()
+	if err := cfg.ValidateForPG(); err != nil {
+		return nil, err
+	}
+
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	pools, err := pg.Open(ctx, pg.DefaultConfig(cfg.DatabaseURL))
+	if err != nil {
+		return nil, fmt.Errorf("goby-next: open postgres pools: %w", err)
+	}
+
+	if err := pg.Migrate(ctx, pools.Foreground); err != nil {
+		pools.Close()
+		return nil, fmt.Errorf("goby-next: migrate postgres schema: %w", err)
+	}
+
+	pgBus, err := bus.NewPGBus(ctx, pools.Background, cfg.NodeID)
+	if err != nil {
+		pools.Close()
+		return nil, fmt.Errorf("goby-next: start postgres event bus: %w", err)
+	}
+
+	blobDir := cfg.BlobDir
+	if blobDir == "" {
+		blobDir = filepath.Join(os.TempDir(), "goby-blobs")
+	}
+	blobStore, err := blob.NewLocalCAS(blobDir)
+	if err != nil {
+		_ = pgBus.Close()
+		pools.Close()
+		return nil, fmt.Errorf("goby-next: init local blob CAS: %w", err)
+	}
+
+	segStore, err := segcache.NewRingStore(int64(cfg.SegCacheMaxMB)<<20, "")
+	if err != nil {
+		_ = pgBus.Close()
+		pools.Close()
+		return nil, fmt.Errorf("goby-next: init segcache: %w", err)
+	}
+
+	storageCache := newPGStorageCache(cfg.MediaRoot)
+	assetResolver := &pgAssetResolver{
+		pool:    pools.Foreground,
+		storage: storageCache,
+	}
+
+	deps := Dependencies{
+		Logger:         logger,
+		Pools:          pools,
+		Bus:            pgBus,
+		Blobs:          blobStore,
+		Segments:       segStore,
+		IdentityRepo:   identity.NewPGRepository(pools.Foreground),
+		CatalogRepo:    catalog.NewPGRepository(pools.Foreground),
+		PlaystateStore: playstate.NewPGStore(pools.Foreground),
+		MetadataRepo:   metadata.NewPGRepository(pools.Foreground),
+		IngestRepo:     ingest.NewPGRepository(pools.Background),
+		JobQueue:       jobs.NewPGQueue(pools.Background),
+		WorkerRepo:     compute.NewPGWorkerRepo(pools.Foreground),
+		AssetResolver:  assetResolver,
+		LibraryTargetResolver: func(resolveCtx context.Context, libraryID int64) (ingest.LibraryTarget, error) {
+			return resolvePGLibraryTarget(resolveCtx, pools.Background, storageCache, libraryID)
+		},
+		LiveBlobKeyLister: func(listCtx context.Context) (map[string]struct{}, error) {
+			return listPGLiveBlobKeys(listCtx, pools.Background)
+		},
+		AssetLibraryResolver: assetResolver.ResolveAssetLibraryID,
+	}
+
+	node, err := NewNode(cfg, deps)
+	if err != nil {
+		storageCache.Close()
+		_ = pgBus.Close()
+		pools.Close()
+		return nil, err
+	}
+	node.ownsPools = true
+	node.ownsBus = true
+	node.ownedStorage = storageCache
+	return node, nil
+}
+
+// NewNode constructs a homogeneous stateless Node from cfg and injected deps.
+func NewNode(cfg Config, deps Dependencies) (*Node, error) {
+	cfg = cfg.withDefaults()
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+
+	logger := deps.Logger
+	if logger == nil {
+		logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
+	}
+	nowFn := deps.Now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+
+	eventBus := deps.Bus
+	ownsBus := false
+	if eventBus == nil {
+		eventBus = bus.NewMemoryBus(cfg.NodeID)
+		ownsBus = true
+	}
+
+	blobs := deps.Blobs
+	if blobs == nil {
+		blobs = blob.NewMemoryStore()
+	}
+
+	segments := deps.Segments
+	if segments == nil {
+		var err error
+		segments, err = segcache.NewRingStore(int64(cfg.SegCacheMaxMB)<<20, "")
+		if err != nil {
+			if ownsBus {
+				_ = eventBus.Close()
+			}
+			return nil, fmt.Errorf("goby-next: init segment cache: %w", err)
+		}
+	}
+
+	signer := deps.TicketSigner
+	if signer == nil {
+		if len(cfg.TicketSecret) < minSecretBytes {
+			if ownsBus {
+				_ = eventBus.Close()
+			}
+			return nil, fmt.Errorf("goby-next: ticket signer or >=%d-byte TicketSecret is required", minSecretBytes)
+		}
+		var err error
+		signer, err = ticket.NewSigner(ticket.KeyRing{
+			ActiveEpoch: 1,
+			Keys: map[uint32][]byte{
+				1: []byte(cfg.TicketSecret),
+			},
+		})
+		if err != nil {
+			if ownsBus {
+				_ = eventBus.Close()
+			}
+			return nil, fmt.Errorf("goby-next: init ticket signer: %w", err)
+		}
+	}
+
+	workerAuth := deps.WorkerAuth
+	if workerAuth == nil && cfg.WorkerSharedSecret != "" {
+		var err error
+		workerAuth, err = workerwire.NewAuthenticator([]byte(cfg.WorkerSharedSecret))
+		if err != nil {
+			if ownsBus {
+				_ = eventBus.Close()
+			}
+			return nil, fmt.Errorf("goby-next: init worker authenticator: %w", err)
+		}
+	}
+
+	identityRepo := deps.IdentityRepo
+	if identityRepo == nil {
+		identityRepo = identity.NewMemoryRepository()
+	}
+	idOpts := append([]identity.Option{identity.WithClock(nowFn)}, deps.IdentityOpts...)
+	// identity.NewService subscribes identitySvc.RevocationCache() to bus.TopicRevocation.
+	identitySvc := identity.NewService(identityRepo, eventBus, idOpts...)
+
+	catalogIdx := catalog.NewIndex(catalog.IndexConfig{
+		MaxMemoryBytes: int64(cfg.CQRSMaxMB) << 20,
+		MaxCachedUsers: catalog.DefaultMaxCachedUsers,
+	})
+	catalogSvc := catalog.NewService(catalogIdx, deps.CatalogRepo)
+
+	psStore := deps.PlaystateStore
+	if psStore == nil {
+		psStore = playstate.NewMemoryStore()
+	}
+	psCfg := deps.PlaystateConfig
+	if psCfg.NodeID == "" {
+		psCfg.NodeID = cfg.NodeID
+	}
+	playstateSvc := playstate.NewService(psStore, eventBus, psCfg)
+
+	// Synchronous Read-Your-Writes: playstate deltas immediately update the local CQRS catalog index.
+	playstateSvc.OnDelta(func(st playstate.ItemState) {
+		lastPlayedMS := st.LastPlayedUnix
+		if lastPlayedMS > 0 && lastPlayedMS < 1_000_000_000_000 {
+			lastPlayedMS *= 1000
+		}
+		catalogSvc.ApplyPlaystate(st.UserID, st.ItemID, catalog.UserItemSummary{
+			Watched:        st.Watched,
+			PositionMS:     st.PositionMS,
+			PlayCount:      st.PlayCount,
+			Favorite:       st.Favorite,
+			LastPlayedUnix: lastPlayedMS,
+		})
+	})
+
+	metaRepo := deps.MetadataRepo
+	if metaRepo == nil {
+		metaRepo = metadata.NewMemoryRepository()
+	}
+	metadataSvc := metadata.NewService(metaRepo, blobs, eventBus)
+
+	workerRepo := deps.WorkerRepo
+	if workerRepo == nil {
+		workerRepo = compute.NewMemoryWorkerRepo()
+	}
+	workers := compute.NewWorkerRegistry(workerRepo, eventBus, 0)
+	workers.SetClock(nowFn)
+
+	tcRunner := deps.TranscodeRunner
+	if tcRunner == nil {
+		tcRunner = &compute.LocalFFmpegRunner{
+			FFmpegBin: cfg.FFmpegBin,
+		}
+	}
+	scheduler, err := compute.NewScheduler(tcRunner, segments, deps.SchedulerConfig)
+	if err != nil {
+		_ = identitySvc.Close()
+		if ownsBus {
+			_ = eventBus.Close()
+		}
+		return nil, fmt.Errorf("goby-next: init compute scheduler: %w", err)
+	}
+
+	transcodeAdapter := &schedulerTranscodeAdapter{
+		scheduler: scheduler,
+		ffmpegBin: cfg.FFmpegBin,
+	}
+
+	mediaPlaneSvc, err := mediaplane.NewService(mediaplane.Config{
+		Signer:      signer,
+		Revocations: identitySvc.RevocationCache(),
+		Assets:      deps.AssetResolver,
+		Segments:    segments,
+		Blobs:       blobs,
+		Transcoder:  transcodeAdapter,
+		Now:         nowFn,
+	})
+	if err != nil {
+		_ = scheduler.Close()
+		_ = identitySvc.Close()
+		if ownsBus {
+			_ = eventBus.Close()
+		}
+		return nil, fmt.Errorf("goby-next: init mediaplane: %w", err)
+	}
+
+	jobQueue := deps.JobQueue
+	if jobQueue == nil {
+		jobQueue = jobs.NewMemoryQueue()
+	}
+	scanner := ingest.NewScanner(deps.IngestRepo, jobQueue, eventBus, deps.FallbackProber, ingest.ScannerConfig{})
+
+	jobsCfg := deps.JobsConfig
+	if jobsCfg.NodeID == "" {
+		jobsCfg.NodeID = cfg.NodeID
+	}
+	jobsRunner := jobs.NewRunner(jobQueue, eventBus, jobsCfg)
+
+	apiV1Handler := apiv1.NewHandler(apiv1.Config{
+		NodeID:     cfg.NodeID,
+		Identity:   identitySvc,
+		Catalog:    catalogSvc,
+		Playstate:  playstateSvc,
+		MediaPlane: mediaPlaneSvc,
+		Workers:    workers,
+		WorkerAuth: workerAuth,
+		Now:        nowFn,
+	})
+
+	adminAPIHandler := adminapi.NewHandler(adminapi.Config{
+		NodeID:       cfg.NodeID,
+		Identity:     identitySvc,
+		Playstate:    playstateSvc,
+		Workers:      workers,
+		Jobs:         jobsRunner,
+		Metadata:     &metadataAdminAdapter{svc: metadataSvc},
+		SegmentStats: segments,
+		Now:          nowFn,
+	})
+
+	var embyAdapter *emby.Adapter
+	var embyHandler http.Handler
+	if cfg.EnableEmby {
+		embyAdapter = emby.NewAdapter(emby.Config{
+			ServerName: "Goby",
+			ListenAddr: cfg.ListenAddr,
+			Identity:   identitySvc,
+			Catalog:    catalogSvc,
+			Playstate:  playstateSvc,
+			MediaPlane: mediaPlaneSvc,
+			Bus:        eventBus,
+			Now:        nowFn,
+		})
+		embyHandler = embyAdapter.Handler()
+	}
+
+	var plexAdapter *plex.Adapter
+	var plexHandler http.Handler
+	if cfg.EnablePlex {
+		assetLibFn := deps.AssetLibraryResolver
+		if assetLibFn == nil && deps.AssetResolver != nil {
+			resolver := deps.AssetResolver
+			assetLibFn = func(resolveCtx context.Context, assetID int64) (int64, bool) {
+				meta, _, err := resolver.ResolveAsset(resolveCtx, assetID)
+				if err != nil || meta.LibraryID <= 0 {
+					return 0, false
+				}
+				return meta.LibraryID, true
+			}
+		}
+		plexAdapter = plex.NewAdapter(plex.Config{
+			FriendlyName:   "Goby",
+			Identity:       identitySvc,
+			Catalog:        catalogSvc,
+			Playstate:      playstateSvc,
+			MediaPlane:     mediaPlaneSvc,
+			AssetLibraryID: assetLibFn,
+			Now:            nowFn,
+		})
+		plexHandler = plexAdapter.Handler()
+	}
+
+	primaryHandler := buildPrimaryHandler(
+		adminAPIHandler.Routes(),
+		apiV1Handler.Routes(),
+		mediaPlaneSvc.Handler(),
+		embyHandler,
+	)
+
+	n := &Node{
+		cfg:            cfg,
+		logger:         logger,
+		now:            nowFn,
+		pools:          deps.Pools,
+		eventBus:       eventBus,
+		ownsBus:        ownsBus,
+		blobs:          blobs,
+		segments:       segments,
+		identity:       identitySvc,
+		catalog:        catalogSvc,
+		playstate:      playstateSvc,
+		metadata:       metadataSvc,
+		scanner:        scanner,
+		jobsRunner:     jobsRunner,
+		workers:        workers,
+		scheduler:      scheduler,
+		mediaPlane:     mediaPlaneSvc,
+		apiV1:          apiV1Handler,
+		adminAPI:       adminAPIHandler,
+		embyAdapter:    embyAdapter,
+		plexAdapter:    plexAdapter,
+		primaryHandler: primaryHandler,
+		plexHandler:    plexHandler,
+	}
+
+	// Subscribe bus.TopicCatalogDelta -> catalog.Service.RefreshLibrary.
+	n.unsubCatalog = eventBus.Subscribe(bus.TopicCatalogDelta, func(evCtx context.Context, ev bus.Event) {
+		var payload struct {
+			LibraryID int64 `json:"library_id"`
+		}
+		if len(ev.Payload) > 0 {
+			_ = json.Unmarshal(ev.Payload, &payload)
+		}
+		if payload.LibraryID > 0 {
+			if err := catalogSvc.RefreshLibrary(evCtx, payload.LibraryID); err != nil && !errors.Is(err, catalog.ErrNotFound) {
+				logger.Warn("catalog delta refresh failed", "node_id", cfg.NodeID, "library_id", payload.LibraryID, "err", err)
+			}
+			return
+		}
+		if err := catalogSvc.RefreshAll(evCtx); err != nil {
+			logger.Warn("catalog full refresh failed", "node_id", cfg.NodeID, "err", err)
+		}
+	})
+
+	// Register homogeneous background job handlers.
+	n.registerJobHandlers(deps.LibraryTargetResolver, deps.LiveBlobKeyLister)
+
+	return n, nil
+}
+
+func (n *Node) registerJobHandlers(targetResolver LibraryTargetResolver, liveBlobLister LiveBlobKeyLister) {
+	n.jobsRunner.Register(jobs.KindLibraryScan, func(ctx context.Context, job jobs.Job) error {
+		var payload struct {
+			LibraryID int64  `json:"library_id"`
+			Prefix    string `json:"prefix,omitempty"`
+			Force     bool   `json:"force,omitempty"`
+		}
+		if len(job.Payload) > 0 {
+			if err := json.Unmarshal(job.Payload, &payload); err != nil {
+				return fmt.Errorf("jobs: decode library_scan payload: %w", err)
+			}
+		}
+		if payload.LibraryID <= 0 {
+			return errors.New("jobs: library_scan requires positive library_id")
+		}
+		if targetResolver == nil {
+			return errors.New("jobs: library target resolver not configured")
+		}
+		target, err := targetResolver(ctx, payload.LibraryID)
+		if err != nil {
+			return err
+		}
+		if payload.Prefix != "" {
+			target.Prefix = payload.Prefix
+		}
+		stats, err := n.scanner.ScanLibrary(ctx, target)
+		if err != nil {
+			return err
+		}
+		if payload.Force && stats.Upserted == 0 && stats.MarkedMissing == 0 {
+			_ = n.catalog.RefreshLibrary(ctx, payload.LibraryID)
+		}
+		return nil
+	})
+
+	n.jobsRunner.Register(jobs.KindMetadataImport, func(ctx context.Context, job jobs.Job) error {
+		var payload ingest.MetadataImportPayload
+		if len(job.Payload) > 0 {
+			if err := json.Unmarshal(job.Payload, &payload); err != nil {
+				return fmt.Errorf("jobs: decode metadata_import payload: %w", err)
+			}
+		}
+		if payload.ItemID <= 0 || payload.RelPath == "" || targetResolver == nil {
+			return nil
+		}
+		target, err := targetResolver(ctx, payload.LibraryID)
+		if err != nil {
+			return err
+		}
+		if _, err := n.metadata.ImportSidecar(ctx, payload.ItemID, target.Backend, payload.RelPath); err != nil {
+			if errors.Is(err, metadata.ErrNotFound) {
+				// No adjacent .goby.json / .nfo / artwork sidecars; complete cleanly.
+				return nil
+			}
+			return err
+		}
+		return nil
+	})
+
+	n.jobsRunner.Register(jobs.KindBlobGC, func(ctx context.Context, job jobs.Job) error {
+		if n.blobs == nil || liveBlobLister == nil {
+			return nil
+		}
+		var payload struct {
+			GracePeriodSeconds int64 `json:"grace_period_seconds,omitempty"`
+		}
+		if len(job.Payload) > 0 {
+			if err := json.Unmarshal(job.Payload, &payload); err != nil {
+				return fmt.Errorf("jobs: decode blob_gc payload: %w", err)
+			}
+		}
+		grace := blob.DefaultGCGracePeriod
+		if payload.GracePeriodSeconds > 0 {
+			grace = time.Duration(payload.GracePeriodSeconds) * time.Second
+		}
+		liveKeys, err := liveBlobLister(ctx)
+		if err != nil {
+			return err
+		}
+		_, err = blob.MarkAndSweep(ctx, n.blobs, liveKeys, n.now().UTC(), grace)
+		return err
+	})
+}
+
+// Handler returns the primary HTTP handler mounting /healthz, /admin/v1/*,
+// /api/v1/*, /media/v1/*, and (when EnableEmby is true) the Emby adapter.
+func (n *Node) Handler() http.Handler {
+	return n.primaryHandler
+}
+
+// PlexHandler returns the Plex adapter HTTP handler when EnablePlex is true, or nil.
+func (n *Node) PlexHandler() http.Handler {
+	return n.plexHandler
+}
+
+// PrimaryAddr returns the bound TCP address of the primary HTTP listener after Start,
+// or empty string if no HTTP listener is running.
+func (n *Node) PrimaryAddr() string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.primaryLn == nil {
+		return ""
+	}
+	return n.primaryLn.Addr().String()
+}
+
+// PlexAddr returns the bound TCP address of the Plex HTTP listener after Start,
+// or empty string if no Plex HTTP listener is running.
+func (n *Node) PlexAddr() string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.plexLn == nil {
+		return ""
+	}
+	return n.plexLn.Addr().String()
+}
+
+// Identity returns the node's protocol-neutral identity service.
+func (n *Node) Identity() *identity.Service { return n.identity }
+
+// Catalog returns the node's sharded CQRS catalog service.
+func (n *Node) Catalog() *catalog.Service { return n.catalog }
+
+// Playstate returns the node's write-through playstate service.
+func (n *Node) Playstate() *playstate.Service { return n.playstate }
+
+// Metadata returns the node's canonical metadata service.
+func (n *Node) Metadata() *metadata.Service { return n.metadata }
+
+// Jobs returns the node's distributed job runner.
+func (n *Node) Jobs() *jobs.Runner { return n.jobsRunner }
+
+// MediaPlane returns the node's stateless media delivery service.
+func (n *Node) MediaPlane() *mediaplane.Service { return n.mediaPlane }
+
+// Scheduler returns the node's compute scheduler.
+func (n *Node) Scheduler() *compute.Scheduler { return n.scheduler }
+
+// Start warms caches, launches background loops (playstate flush, job runner,
+// protocol adapters), and binds HTTP servers when ListenAddr / PlexListenAddr are set.
+func (n *Node) Start(ctx context.Context) error {
+	n.mu.Lock()
+	if n.closed {
+		n.mu.Unlock()
+		return errors.New("goby-next: node already closed")
+	}
+	if n.started {
+		n.mu.Unlock()
+		return nil
+	}
+	n.started = true
+	n.mu.Unlock()
+
+	if err := n.identity.WarmRevocations(ctx); err != nil {
+		return fmt.Errorf("goby-next: warm revocations: %w", err)
+	}
+	if err := n.catalog.RefreshAll(ctx); err != nil {
+		return fmt.Errorf("goby-next: initial catalog refresh: %w", err)
+	}
+
+	if n.embyAdapter != nil {
+		if err := n.embyAdapter.Start(ctx); err != nil {
+			return fmt.Errorf("goby-next: start emby adapter: %w", err)
+		}
+	}
+	if n.plexAdapter != nil {
+		if err := n.plexAdapter.Start(ctx); err != nil {
+			return fmt.Errorf("goby-next: start plex adapter: %w", err)
+		}
+	}
+
+	n.playstate.Start(ctx)
+	n.jobsRunner.Start(ctx)
+
+	if strings.TrimSpace(n.cfg.ListenAddr) != "" {
+		ln, err := net.Listen("tcp", n.cfg.ListenAddr)
+		if err != nil {
+			_ = n.Close(context.Background())
+			return fmt.Errorf("goby-next: listen primary %s: %w", n.cfg.ListenAddr, err)
+		}
+		srv := &http.Server{
+			Handler:           n.primaryHandler,
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       60 * time.Second,
+		}
+		n.mu.Lock()
+		n.primaryLn = ln
+		n.primarySrv = srv
+		n.mu.Unlock()
+
+		n.srvWG.Add(1)
+		go func() {
+			defer n.srvWG.Done()
+			n.logger.Info("goby-next primary listener started",
+				"node_id", n.cfg.NodeID,
+				"addr", ln.Addr().String(),
+				"enable_emby", n.cfg.EnableEmby,
+				"enable_plex", n.cfg.EnablePlex,
+			)
+			if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				n.logger.Error("primary HTTP server exited with error", "node_id", n.cfg.NodeID, "err", err)
+			}
+		}()
+	}
+
+	if n.cfg.EnablePlex && n.plexHandler != nil && strings.TrimSpace(n.cfg.PlexListenAddr) != "" {
+		ln, err := net.Listen("tcp", n.cfg.PlexListenAddr)
+		if err != nil {
+			_ = n.Close(context.Background())
+			return fmt.Errorf("goby-next: listen plex %s: %w", n.cfg.PlexListenAddr, err)
+		}
+		srv := &http.Server{
+			Handler:           n.plexHandler,
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       60 * time.Second,
+		}
+		n.mu.Lock()
+		n.plexLn = ln
+		n.plexSrv = srv
+		n.mu.Unlock()
+
+		n.srvWG.Add(1)
+		go func() {
+			defer n.srvWG.Done()
+			n.logger.Info("goby-next plex listener started",
+				"node_id", n.cfg.NodeID,
+				"addr", ln.Addr().String(),
+			)
+			if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				n.logger.Error("plex HTTP server exited with error", "node_id", n.cfg.NodeID, "err", err)
+			}
+		}()
+	}
+
+	return nil
+}
+
+// Close gracefully shuts down HTTP listeners, jobs runner, playstate flusher,
+// compute scheduler, protocol adapters, event subscriptions, and owned pools.
+func (n *Node) Close(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	n.mu.Lock()
+	if n.closed {
+		n.mu.Unlock()
+		return nil
+	}
+	n.closed = true
+	primarySrv := n.primarySrv
+	plexSrv := n.plexSrv
+	started := n.started
+	n.mu.Unlock()
+
+	var errs []error
+	if primarySrv != nil {
+		if err := primarySrv.Shutdown(ctx); err != nil {
+			_ = primarySrv.Close()
+			errs = append(errs, err)
+		}
+	}
+	if plexSrv != nil {
+		if err := plexSrv.Shutdown(ctx); err != nil {
+			_ = plexSrv.Close()
+			errs = append(errs, err)
+		}
+	}
+	n.srvWG.Wait()
+
+	if started {
+		n.jobsRunner.Stop()
+		n.playstate.Stop()
+	}
+	if n.scheduler != nil {
+		if err := n.scheduler.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if n.embyAdapter != nil {
+		if err := n.embyAdapter.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if n.plexAdapter != nil {
+		if err := n.plexAdapter.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if n.unsubCatalog != nil {
+		n.unsubCatalog()
+	}
+	if n.identity != nil {
+		if err := n.identity.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if n.ownedStorage != nil {
+		n.ownedStorage.Close()
+	}
+	if n.ownsBus && n.eventBus != nil {
+		if err := n.eventBus.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if n.ownsPools && n.pools != nil {
+		n.pools.Close()
+	}
+	return errors.Join(errs...)
+}
+
+// buildPrimaryHandler mounts native /healthz, /admin/v1/*, /api/v1/*, and /media/v1/*
+// with strict prefix isolation so an enabled Emby adapter can never shadow core routes.
+func buildPrimaryHandler(adminH, apiV1H, mediaH, embyH http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		switch {
+		case p == "/healthz" || p == "/admin/v1" || strings.HasPrefix(p, "/admin/v1/"):
+			adminH.ServeHTTP(w, r)
+		case p == "/api/v1" || strings.HasPrefix(p, "/api/v1/"):
+			apiV1H.ServeHTTP(w, r)
+		case p == "/media/v1" || strings.HasPrefix(p, "/media/v1/"):
+			mediaH.ServeHTTP(w, r)
+		default:
+			if embyH != nil {
+				embyH.ServeHTTP(w, r)
+				return
+			}
+			http.NotFound(w, r)
+		}
+	})
+}
+
+// --- Adapter: compute.Scheduler -> mediaplane.TranscodeProvider ---
+
+type poolBusyError struct {
+	err           error
+	retryAfterSec int
+}
+
+func (e poolBusyError) Error() string          { return e.err.Error() }
+func (e poolBusyError) Unwrap() error          { return e.err }
+func (e poolBusyError) PoolExhausted() bool    { return true }
+func (e poolBusyError) RetryAfterSeconds() int { return e.retryAfterSec }
+
+type schedulerTranscodeAdapter struct {
+	scheduler *compute.Scheduler
+	ffmpegBin string
+}
+
+var _ mediaplane.TranscodeProvider = (*schedulerTranscodeAdapter)(nil)
+
+func (a *schedulerTranscodeAdapter) EnsureSegment(ctx context.Context, req mediaplane.TranscodeRequest) ([]byte, error) {
+	if a.scheduler == nil {
+		return nil, mediaplane.ErrNoTranscoder
+	}
+
+	inputPath := resolvePOSIXInputPath(req.Backend, req.Asset.RelPath)
+	segReq := compute.SegmentRequest{
+		SessionID:       req.Claims.SessionID,
+		AssetID:         req.Asset.AssetID,
+		MediaRevision:   req.Asset.MediaRevision,
+		ProfileHash:     req.ProfileHash,
+		Track:           req.Track,
+		SegmentIndex:    req.SegmentIndex,
+		GridDurationMS:  req.GridMS,
+		TotalDurationMS: req.Asset.DurationMS,
+		Mode:            req.Mode,
+	}
+
+	if inputPath == "" && req.Backend != nil {
+		backend := req.Backend
+		relPath := req.Asset.RelPath
+		segReq.DemuxWindowReader = func(readCtx context.Context, _, _ int64) (io.ReadCloser, error) {
+			return backend.OpenRange(readCtx, relPath, 0, 0)
+		}
+		inputPath = "pipe:0"
+	}
+
+	switch req.Mode {
+	case mediaplane.TranscodeModeAudioCMAF:
+		audioCodec := "aac"
+		if strings.Contains(strings.ToLower(req.ProfileHash), "opus") {
+			audioCodec = "opus"
+		}
+		audioIdx := req.AudioTrackIdx
+		if audioIdx < 0 {
+			audioIdx = 0
+		}
+		segReq.AudioSpec = &ffmpeg.AudioTranscodeSpec{
+			Input:             inputPath,
+			AudioStreamIndex:  audioIdx,
+			AudioCodec:        audioCodec,
+			Channels:          2,
+			StartMS:           req.StartMS,
+			SegmentDurationMS: req.GridMS,
+		}
+	case mediaplane.TranscodeModeWindowCMAF:
+		vcodec, acodec, w, h, bps := inferTranscodeProfile(req.ProfileHash)
+		segReq.WindowSpec = &ffmpeg.WindowTranscodeSpec{
+			Input:            inputPath,
+			VideoStreamIndex: 0,
+			AudioStreamIndex: req.AudioTrackIdx,
+			StartMS:          req.StartMS,
+			GridDurationMS:   req.GridMS,
+			VideoCodec:       vcodec,
+			TargetWidth:      w,
+			TargetHeight:     h,
+			VideoBitrateBPS:  bps,
+			AudioCodec:       acodec,
+			AudioChannels:    2,
+		}
+	default:
+		return nil, mediaplane.ErrInvalidRequest
+	}
+
+	data, err := a.scheduler.FetchSegment(ctx, segReq)
+	if err != nil {
+		if errors.Is(err, compute.ErrPoolBusy) {
+			return nil, poolBusyError{err: err, retryAfterSec: 2}
+		}
+		return nil, err
+	}
+	return data, nil
+}
+
+func (a *schedulerTranscodeAdapter) ServeProgressive(
+	ctx context.Context,
+	w http.ResponseWriter,
+	r *http.Request,
+	req mediaplane.ProgressiveRequest,
+) error {
+	bin := strings.TrimSpace(a.ffmpegBin)
+	if bin == "" {
+		bin = defaultFFmpegBin
+	}
+	inputPath := resolvePOSIXInputPath(req.Backend, req.Asset.RelPath)
+	var stdin io.ReadCloser
+	if inputPath == "" {
+		if req.Backend == nil {
+			return mediaplane.ErrAssetNotFound
+		}
+		rc, err := req.Backend.OpenRange(ctx, req.Asset.RelPath, 0, 0)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rc.Close() }()
+		stdin = rc
+		inputPath = "pipe:0"
+	}
+
+	container := strings.ToLower(strings.TrimSpace(req.Container))
+	if container == "" {
+		container = "mp4"
+	}
+	vcodec, acodec, wPx, hPx, bps := inferTranscodeProfile(req.ProfileHash)
+	args, err := ffmpeg.BuildProgressiveArgs(ffmpeg.ProgressiveSpec{
+		Input:            inputPath,
+		Container:        container,
+		VideoStreamIndex: 0,
+		AudioStreamIndex: req.AudioTrackIdx,
+		StartMS:          req.StartMS,
+		VideoCodec:       vcodec,
+		TargetWidth:      wPx,
+		TargetHeight:     hPx,
+		VideoBitrateBPS:  bps,
+		AudioCodec:       acodec,
+		AudioChannels:    2,
+	})
+	if err != nil {
+		return err
+	}
+
+	cmd := exec.CommandContext(ctx, bin, args...)
+	if stdin != nil {
+		cmd.Stdin = stdin
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+
+	switch container {
+	case "mkv":
+		w.Header().Set("Content-Type", "video/x-matroska")
+	case "webm":
+		w.Header().Set("Content-Type", "video/webm")
+	default:
+		w.Header().Set("Content-Type", "video/mp4")
+	}
+	w.WriteHeader(http.StatusOK)
+	if r != nil && r.Method == http.MethodHead {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return nil
+	}
+
+	_, copyErr := io.Copy(w, stdout)
+	waitErr := cmd.Wait()
+	if copyErr != nil {
+		return copyErr
+	}
+	return waitErr
+}
+
+func resolvePOSIXInputPath(backend storage.Backend, relPath string) string {
+	posix, ok := backend.(*storage.POSIXBackend)
+	if !ok || posix == nil {
+		return ""
+	}
+	clean, err := storage.CleanRelPath(relPath)
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(posix.RootDir(), filepath.FromSlash(clean))
+}
+
+func inferTranscodeProfile(profileHash string) (vcodec, acodec string, width, height int, bitrateBPS int64) {
+	lower := strings.ToLower(profileHash)
+	vcodec = "h264"
+	switch {
+	case strings.Contains(lower, "hevc"), strings.Contains(lower, "h265"):
+		vcodec = "hevc"
+	case strings.Contains(lower, "av1"):
+		vcodec = "av1"
+	}
+	acodec = "aac"
+	if strings.Contains(lower, "opus") {
+		acodec = "opus"
+	}
+	switch {
+	case strings.HasPrefix(lower, "2160p"):
+		return vcodec, acodec, 3840, 2160, 20_000_000
+	case strings.HasPrefix(lower, "1080p-8m"):
+		return vcodec, acodec, 1920, 1080, 8_000_000
+	case strings.HasPrefix(lower, "1080p"):
+		return vcodec, acodec, 1920, 1080, 4_000_000
+	case strings.HasPrefix(lower, "720p"):
+		return vcodec, acodec, 1280, 720, 3_000_000
+	case strings.HasPrefix(lower, "480p"):
+		return vcodec, acodec, 854, 480, 1_500_000
+	default:
+		return vcodec, acodec, 1920, 1080, 4_000_000
+	}
+}
+
+// --- Adapter: metadata.Service -> adminapi.MetadataAdmin ---
+
+type metadataAdminAdapter struct {
+	svc *metadata.Service
+}
+
+var _ adminapi.MetadataAdmin = (*metadataAdminAdapter)(nil)
+
+func (a *metadataAdminAdapter) GetMetadata(ctx context.Context, itemID int64) (adminapi.MetadataDocument, error) {
+	stored, err := a.svc.Get(ctx, itemID)
+	if err != nil {
+		return adminapi.MetadataDocument{}, mapMetadataAdminError(err)
+	}
+	return toAdminMetadataDocument(stored), nil
+}
+
+func (a *metadataAdminAdapter) UpdateMetadata(
+	ctx context.Context,
+	itemID int64,
+	doc metacodec.CanonicalMetadata,
+	lockFields []string,
+) (adminapi.MetadataDocument, error) {
+	stored, err := a.svc.UpdateManual(ctx, itemID, doc, lockFields)
+	if err != nil {
+		return adminapi.MetadataDocument{}, mapMetadataAdminError(err)
+	}
+	return toAdminMetadataDocument(stored), nil
+}
+
+func (a *metadataAdminAdapter) ImportMetadata(
+	ctx context.Context,
+	itemID int64,
+	format string,
+	r io.Reader,
+) (adminapi.MetadataDocument, error) {
+	stored, err := a.svc.ImportReader(ctx, itemID, format, r)
+	if err != nil {
+		return adminapi.MetadataDocument{}, mapMetadataAdminError(err)
+	}
+	return toAdminMetadataDocument(stored), nil
+}
+
+func (a *metadataAdminAdapter) ExportMetadata(
+	ctx context.Context,
+	itemID int64,
+	format string,
+	w io.Writer,
+) (string, error) {
+	if err := a.svc.ExportItem(ctx, itemID, format, w); err != nil {
+		return "", mapMetadataAdminError(err)
+	}
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "emby_nfo":
+		return "application/xml; charset=utf-8", nil
+	default:
+		// Both "goby" and "plex" codecs encode JSON documents.
+		return "application/json; charset=utf-8", nil
+	}
+}
+
+func toAdminMetadataDocument(stored metadata.StoredMetadata) adminapi.MetadataDocument {
+	locks := stored.LockedFields
+	if locks == nil {
+		locks = []string{}
+	}
+	return adminapi.MetadataDocument{
+		ItemID:       stored.ItemID,
+		Metadata:     stored.Canonical,
+		LockedFields: locks,
+	}
+}
+
+func mapMetadataAdminError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, metadata.ErrNotFound) {
+		return fmt.Errorf("%w: %v", adminapi.ErrMetadataNotFound, err)
+	}
+	return err
+}
+
+// --- PostgreSQL Production Storage, Asset Resolver & Blob GC Helpers ---
+
+type pgStorageCache struct {
+	mediaRoot string
+
+	mu       sync.Mutex
+	backends map[string]*storage.POSIXBackend
+}
+
+func newPGStorageCache(mediaRoot string) *pgStorageCache {
+	return &pgStorageCache{
+		mediaRoot: strings.TrimSpace(mediaRoot),
+		backends:  make(map[string]*storage.POSIXBackend),
+	}
+}
+
+func (c *pgStorageCache) BackendForURI(storageURI string) (storage.Backend, error) {
+	dir, err := resolveStorageDir(c.mediaRoot, storageURI)
+	if err != nil {
+		return nil, err
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if b, ok := c.backends[dir]; ok {
+		return b, nil
+	}
+	b, err := storage.NewPOSIXBackend(dir)
+	if err != nil {
+		return nil, err
+	}
+	c.backends[dir] = b
+	return b, nil
+}
+
+func (c *pgStorageCache) Close() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k, b := range c.backends {
+		_ = b.Close()
+		delete(c.backends, k)
+	}
+}
+
+func resolveStorageDir(mediaRoot, storageURI string) (string, error) {
+	raw := strings.TrimSpace(storageURI)
+	if raw == "" {
+		if mediaRoot == "" {
+			return "", errors.New("storage: empty storage_uri and GOBY_MEDIA_ROOT")
+		}
+		return filepath.Clean(mediaRoot), nil
+	}
+	if strings.HasPrefix(raw, "file://") {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return "", err
+		}
+		raw = u.Path
+	}
+	if filepath.IsAbs(raw) {
+		return filepath.Clean(raw), nil
+	}
+	if mediaRoot != "" {
+		return filepath.Clean(filepath.Join(mediaRoot, raw)), nil
+	}
+	return filepath.Clean(raw), nil
+}
+
+type pgAssetResolver struct {
+	pool    *pgxpool.Pool
+	storage *pgStorageCache
+}
+
+var _ mediaplane.AssetResolver = (*pgAssetResolver)(nil)
+
+func (r *pgAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (mediaplane.AssetMeta, storage.Backend, error) {
+	if r == nil || r.pool == nil {
+		return mediaplane.AssetMeta{}, nil, mediaplane.ErrAssetNotFound
+	}
+	var (
+		meta       mediaplane.AssetMeta
+		storageURI string
+	)
+	err := r.pool.QueryRow(ctx, `
+		SELECT
+			ma.id, ma.library_id, ma.rel_path, ma.file_size, ma.mtime_ns,
+			ma.container, ma.duration_ms, ma.media_revision, l.storage_uri
+		FROM media_assets ma
+		JOIN libraries l ON l.id = ma.library_id
+		WHERE ma.id = $1 AND ma.status = 'active'
+	`, assetID).Scan(
+		&meta.AssetID,
+		&meta.LibraryID,
+		&meta.RelPath,
+		&meta.FileSize,
+		&meta.MtimeNS,
+		&meta.Container,
+		&meta.DurationMS,
+		&meta.MediaRevision,
+		&storageURI,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return mediaplane.AssetMeta{}, nil, mediaplane.ErrAssetNotFound
+		}
+		return mediaplane.AssetMeta{}, nil, err
+	}
+
+	rows, err := r.pool.Query(ctx, `
+		SELECT stream_index, kind, codec, language, title, channels, is_default, is_external, blob_key
+		FROM media_streams
+		WHERE asset_id = $1
+		ORDER BY stream_index ASC
+	`, assetID)
+	if err != nil {
+		return mediaplane.AssetMeta{}, nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			idx        int32
+			kind       string
+			codec      string
+			language   string
+			title      string
+			channels   int16
+			isDefault  bool
+			isExternal bool
+			blobKey    string
+		)
+		if err := rows.Scan(&idx, &kind, &codec, &language, &title, &channels, &isDefault, &isExternal, &blobKey); err != nil {
+			return mediaplane.AssetMeta{}, nil, err
+		}
+		switch strings.ToLower(strings.TrimSpace(kind)) {
+		case "audio":
+			meta.AudioTracks = append(meta.AudioTracks, mediaplane.TrackMeta{
+				Index:     int(idx),
+				Codec:     codec,
+				Language:  language,
+				Title:     title,
+				Channels:  int(channels),
+				IsDefault: isDefault,
+			})
+		case "subtitle":
+			meta.Subtitles = append(meta.Subtitles, mediaplane.SubtitleMeta{
+				Index:      int(idx),
+				Codec:      codec,
+				Language:   language,
+				Title:      title,
+				IsExternal: isExternal,
+				BlobKey:    blobKey,
+			})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return mediaplane.AssetMeta{}, nil, err
+	}
+
+	backend, err := r.storage.BackendForURI(storageURI)
+	if err != nil {
+		return mediaplane.AssetMeta{}, nil, err
+	}
+	return meta, backend, nil
+}
+
+func (r *pgAssetResolver) ResolveAssetLibraryID(ctx context.Context, assetID int64) (int64, bool) {
+	if r == nil || r.pool == nil || assetID <= 0 {
+		return 0, false
+	}
+	var libID int64
+	if err := r.pool.QueryRow(ctx, `SELECT library_id FROM media_assets WHERE id = $1`, assetID).Scan(&libID); err != nil {
+		return 0, false
+	}
+	return libID, true
+}
+
+func resolvePGLibraryTarget(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	storageCache *pgStorageCache,
+	libraryID int64,
+) (ingest.LibraryTarget, error) {
+	var (
+		kind       string
+		storageURI string
+	)
+	err := pool.QueryRow(ctx, `
+		SELECT kind, storage_uri
+		FROM libraries
+		WHERE id = $1
+	`, libraryID).Scan(&kind, &storageURI)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ingest.LibraryTarget{}, fmt.Errorf("library %s not found", strconv.FormatInt(libraryID, 10))
+		}
+		return ingest.LibraryTarget{}, err
+	}
+	backend, err := storageCache.BackendForURI(storageURI)
+	if err != nil {
+		return ingest.LibraryTarget{}, err
+	}
+	return ingest.LibraryTarget{
+		LibraryID: libraryID,
+		Kind:      kind,
+		Backend:   backend,
+	}, nil
+}
+
+func listPGLiveBlobKeys(ctx context.Context, pool *pgxpool.Pool) (map[string]struct{}, error) {
+	live := make(map[string]struct{})
+	const q = `
+		SELECT key FROM (
+			SELECT value AS key FROM catalog_metadata, jsonb_each_text(artwork)
+			UNION
+			SELECT blob_key AS key FROM media_streams WHERE blob_key <> ''
+			UNION
+			SELECT blob_key AS key FROM media_attachments WHERE blob_key <> ''
+			UNION
+			SELECT image_blob_key AS key FROM entities WHERE image_blob_key <> ''
+			UNION
+			SELECT poster_blob_key AS key FROM collections WHERE poster_blob_key <> ''
+		) refs
+		WHERE key <> ''
+	`
+	rows, err := pool.Query(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		if blob.IsValidKey(key) {
+			live[key] = struct{}{}
+		}
+	}
+	return live, rows.Err()
+}

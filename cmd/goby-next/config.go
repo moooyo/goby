@@ -1,0 +1,185 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+)
+
+const (
+	defaultListenAddr     = ":8096"
+	defaultPlexListenAddr = ":32400"
+	defaultSegCacheMaxMB  = 256
+	defaultCQRSMaxMB      = 256
+	defaultFFmpegBin      = "ffmpeg"
+	minSecretBytes        = 32
+)
+
+// Config holds runtime settings for a homogeneous stateless goby-next node.
+// All nodes in a cluster run identical binaries and configuration shapes,
+// sharing PostgreSQL 17, event bus, segment cache, blob CAS, and signing keys.
+type Config struct {
+	NodeID             string
+	ListenAddr         string
+	PlexListenAddr     string
+	EnableEmby         bool
+	EnablePlex         bool
+	DatabaseURL        string
+	TicketSecret       string
+	WorkerSharedSecret string
+	MediaRoot          string
+	BlobDir            string
+	SegCacheMaxMB      int
+	CQRSMaxMB          int
+	FFmpegBin          string
+}
+
+// LoadConfigFromEnv reads goby-next configuration from process environment variables.
+func LoadConfigFromEnv() (Config, error) {
+	return LoadConfig(os.Getenv)
+}
+
+// LoadConfig reads goby-next configuration using the provided environment lookup function.
+func LoadConfig(getenv func(string) string) (Config, error) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+
+	nodeID := strings.TrimSpace(getenv("GOBY_NODE_ID"))
+	if nodeID == "" {
+		if host, err := os.Hostname(); err == nil && strings.TrimSpace(host) != "" {
+			nodeID = "goby-" + strings.TrimSpace(host)
+		} else {
+			nodeID = "goby-node"
+		}
+	}
+
+	listenAddr := strings.TrimSpace(getenv("GOBY_LISTEN"))
+	if listenAddr == "" {
+		listenAddr = defaultListenAddr
+	}
+
+	plexListenAddr := strings.TrimSpace(getenv("GOBY_PLEX_LISTEN"))
+	if plexListenAddr == "" {
+		plexListenAddr = defaultPlexListenAddr
+	}
+
+	enableEmby := true
+	if raw := strings.TrimSpace(getenv("GOBY_ENABLE_EMBY")); raw != "" {
+		b, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("config: invalid GOBY_ENABLE_EMBY %q: %w", raw, err)
+		}
+		enableEmby = b
+	}
+
+	enablePlex := false
+	if raw := strings.TrimSpace(getenv("GOBY_ENABLE_PLEX")); raw != "" {
+		b, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("config: invalid GOBY_ENABLE_PLEX %q: %w", raw, err)
+		}
+		enablePlex = b
+	}
+
+	segCacheMaxMB := defaultSegCacheMaxMB
+	if raw := strings.TrimSpace(getenv("GOBY_SEGCACHE_MAX_MB")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v <= 0 {
+			return Config{}, fmt.Errorf("config: invalid GOBY_SEGCACHE_MAX_MB %q: must be positive integer", raw)
+		}
+		segCacheMaxMB = v
+	}
+
+	cqrsMaxMB := defaultCQRSMaxMB
+	if raw := strings.TrimSpace(getenv("GOBY_CQRS_MAX_MB")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v <= 0 {
+			return Config{}, fmt.Errorf("config: invalid GOBY_CQRS_MAX_MB %q: must be positive integer", raw)
+		}
+		cqrsMaxMB = v
+	}
+
+	ffmpegBin := strings.TrimSpace(getenv("GOBY_FFMPEG"))
+	if ffmpegBin == "" {
+		ffmpegBin = defaultFFmpegBin
+	}
+
+	cfg := Config{
+		NodeID:             nodeID,
+		ListenAddr:         listenAddr,
+		PlexListenAddr:     plexListenAddr,
+		EnableEmby:         enableEmby,
+		EnablePlex:         enablePlex,
+		DatabaseURL:        strings.TrimSpace(getenv("GOBY_DATABASE_URL")),
+		TicketSecret:       getenv("GOBY_TICKET_SECRET"),
+		WorkerSharedSecret: getenv("GOBY_WORKER_SHARED_SECRET"),
+		MediaRoot:          strings.TrimSpace(getenv("GOBY_MEDIA_ROOT")),
+		BlobDir:            strings.TrimSpace(getenv("GOBY_BLOB_DIR")),
+		SegCacheMaxMB:      segCacheMaxMB,
+		CQRSMaxMB:          cqrsMaxMB,
+		FFmpegBin:          ffmpegBin,
+	}
+	if err := cfg.Validate(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// Validate checks general node configuration invariants.
+func (c Config) Validate() error {
+	if strings.TrimSpace(c.NodeID) == "" {
+		return errors.New("config: GOBY_NODE_ID must not be empty")
+	}
+	if strings.ContainsAny(c.NodeID, "\x00\r\n") {
+		return errors.New("config: GOBY_NODE_ID contains control characters")
+	}
+	if c.SegCacheMaxMB <= 0 {
+		return errors.New("config: GOBY_SEGCACHE_MAX_MB must be > 0")
+	}
+	if c.CQRSMaxMB <= 0 {
+		return errors.New("config: GOBY_CQRS_MAX_MB must be > 0")
+	}
+	if strings.TrimSpace(c.FFmpegBin) == "" {
+		return errors.New("config: GOBY_FFMPEG must not be empty")
+	}
+	if c.TicketSecret != "" && len(c.TicketSecret) < minSecretBytes {
+		return fmt.Errorf("config: GOBY_TICKET_SECRET must be at least %d bytes", minSecretBytes)
+	}
+	if c.WorkerSharedSecret != "" && len(c.WorkerSharedSecret) < minSecretBytes {
+		return fmt.Errorf("config: GOBY_WORKER_SHARED_SECRET must be at least %d bytes", minSecretBytes)
+	}
+	return nil
+}
+
+// ValidateForPG enforces production PostgreSQL startup requirements.
+func (c Config) ValidateForPG() error {
+	if err := c.Validate(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(c.DatabaseURL) == "" {
+		return errors.New("config: GOBY_DATABASE_URL is required")
+	}
+	if len(c.TicketSecret) < minSecretBytes {
+		return fmt.Errorf("config: GOBY_TICKET_SECRET must be at least %d bytes", minSecretBytes)
+	}
+	return nil
+}
+
+func (c Config) withDefaults() Config {
+	if strings.TrimSpace(c.NodeID) == "" {
+		c.NodeID = "goby-node"
+	}
+	if c.SegCacheMaxMB <= 0 {
+		c.SegCacheMaxMB = defaultSegCacheMaxMB
+	}
+	if c.CQRSMaxMB <= 0 {
+		c.CQRSMaxMB = defaultCQRSMaxMB
+	}
+	if strings.TrimSpace(c.FFmpegBin) == "" {
+		c.FFmpegBin = defaultFFmpegBin
+	}
+	return c
+}
