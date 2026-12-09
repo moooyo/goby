@@ -22,13 +22,14 @@ import (
 )
 
 const (
-	defaultWarmPoolSize         = 2
-	defaultWarmStartupTimeout   = 10 * time.Second
-	defaultWarmCancelTimeout    = 1 * time.Second
-	defaultWarmAcquireWait      = 50 * time.Millisecond
-	warmHelperInputChunkBytes   = 64 << 10
-	warmHelperFrameBufferSize   = 64
-	warmHelperRespawnMaxRetries = 3
+	defaultWarmPoolSize       = 2
+	defaultWarmStartupTimeout = 10 * time.Second
+	defaultWarmCancelTimeout  = 1 * time.Second
+	defaultWarmAcquireWait    = 50 * time.Millisecond
+	defaultRespawnBaseBackoff = 25 * time.Millisecond
+	defaultRespawnMaxBackoff  = 30 * time.Second
+	warmHelperInputChunkBytes = 64 << 10
+	warmHelperFrameBufferSize = 64
 )
 
 var errHelperInputStopped = errors.New("warm helper input pump stopped")
@@ -36,16 +37,18 @@ var errHelperInputStopped = errors.New("warm helper input pump stopped")
 // WarmPoolConfig configures a WarmPoolExecutor backed by resident goby-gpu-helper
 // subprocesses that keep GPU device contexts warm across seeks and jobs.
 type WarmPoolConfig struct {
-	HelperBin        string
-	HelperArgs       []string
-	PoolSize         int
-	MaxJobsPerHelper int
-	StartupTimeout   time.Duration
-	CancelTimeout    time.Duration
-	CacheDir         string
-	Hardware         ffmpeg.HardwareMatrix
-	Fallback         StreamExecutor
-	Logger           *slog.Logger
+	HelperBin          string
+	HelperArgs         []string
+	PoolSize           int
+	MaxJobsPerHelper   int
+	StartupTimeout     time.Duration
+	CancelTimeout      time.Duration
+	RespawnBaseBackoff time.Duration
+	RespawnMaxBackoff  time.Duration
+	CacheDir           string
+	Hardware           ffmpeg.HardwareMatrix
+	Fallback           StreamExecutor
+	Logger             *slog.Logger
 }
 
 // WarmPoolStats exposes live operational metrics for the persistent GPU helper pool.
@@ -156,6 +159,15 @@ func NewWarmPoolExecutor(cfg WarmPoolConfig) *WarmPoolExecutor {
 	}
 	if cfg.CancelTimeout <= 0 {
 		cfg.CancelTimeout = defaultWarmCancelTimeout
+	}
+	if cfg.RespawnBaseBackoff <= 0 {
+		cfg.RespawnBaseBackoff = defaultRespawnBaseBackoff
+	}
+	if cfg.RespawnMaxBackoff <= 0 {
+		cfg.RespawnMaxBackoff = defaultRespawnMaxBackoff
+	}
+	if cfg.RespawnMaxBackoff < cfg.RespawnBaseBackoff {
+		cfg.RespawnMaxBackoff = cfg.RespawnBaseBackoff
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
@@ -286,11 +298,19 @@ func (e *WarmPoolExecutor) Start(ctx context.Context) error {
 		return errors.Join(errs...)
 	}
 	if len(errs) > 0 {
-		e.cfg.Logger.Warn("warm GPU helper pool started partially",
+		e.cfg.Logger.Warn("warm GPU helper pool started partially; scheduling background recovery for missing slots",
 			"ready", spawned,
 			"target", e.cfg.PoolSize,
+			"missing", len(errs),
 			"err", errors.Join(errs...),
 		)
+		for range errs {
+			e.bgWG.Add(1)
+			go func() {
+				defer e.bgWG.Done()
+				e.respawnOne()
+			}()
+		}
 	}
 	return nil
 }
@@ -880,8 +900,9 @@ func (e *WarmPoolExecutor) retireAndRespawn(h *warmHelper, countRespawn bool) {
 }
 
 func (e *WarmPoolExecutor) respawnOne() {
-	backoff := 25 * time.Millisecond
-	for attempt := 0; attempt < warmHelperRespawnMaxRetries; attempt++ {
+	backoff := e.cfg.RespawnBaseBackoff
+	maxBackoff := e.cfg.RespawnMaxBackoff
+	for attempt := 1; ; attempt++ {
 		if e.isClosed() || e.poolCtx.Err() != nil {
 			return
 		}
@@ -892,20 +913,27 @@ func (e *WarmPoolExecutor) respawnOne() {
 				return
 			}
 			e.cfg.Logger.Info("warm GPU helper respawned",
+				"attempt", attempt,
 				"pid", h.pid,
 				"hw_backend", h.ready.HWBackend,
 				"hw_context_warm", h.ready.HWContextWarm,
 			)
 			return
 		}
-		e.cfg.Logger.Warn("warm GPU helper respawn attempt failed",
-			"attempt", attempt+1,
+		e.cfg.Logger.Warn("warm GPU helper respawn attempt failed; retrying with exponential backoff",
+			"attempt", attempt,
+			"backoff", backoff,
 			"err", err,
 		)
 		timer := time.NewTimer(backoff)
 		select {
 		case <-timer.C:
-			backoff *= 2
+			if backoff < maxBackoff {
+				backoff *= 2
+				if backoff > maxBackoff {
+					backoff = maxBackoff
+				}
+			}
 		case <-e.poolCtx.Done():
 			timer.Stop()
 			return

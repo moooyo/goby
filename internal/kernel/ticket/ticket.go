@@ -6,8 +6,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"hash/fnv"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -59,9 +61,58 @@ type KeyRing struct {
 	Keys        map[uint32][]byte
 }
 
-type cacheEntry struct {
-	token  string
-	claims Claims
+// ParseKeyRing parses a comma-separated "<epoch>:<secret>" multi-epoch key ring
+// (for example "2:<new32B>,1:<old32B>"), selecting the highest epoch as
+// ActiveEpoch. When rawKeys is empty or whitespace-only, it falls back to
+// epoch 1 using fallbackSecret.
+func ParseKeyRing(rawKeys string, fallbackSecret string) (KeyRing, error) {
+	trimmed := strings.TrimSpace(rawKeys)
+	if trimmed == "" {
+		if len(fallbackSecret) < minSecretLen {
+			return KeyRing{}, ErrWeakSecret
+		}
+		return KeyRing{
+			ActiveEpoch: 1,
+			Keys: map[uint32][]byte{
+				1: []byte(fallbackSecret),
+			},
+		}, nil
+	}
+
+	keys := make(map[uint32][]byte)
+	var maxEpoch uint32
+	for part := range strings.SplitSeq(trimmed, ",") {
+		entry := strings.TrimSpace(part)
+		if entry == "" {
+			continue
+		}
+		epochStr, secret, ok := strings.Cut(entry, ":")
+		if !ok {
+			return KeyRing{}, fmt.Errorf("ticket: invalid key ring entry (expected <epoch>:<secret>)")
+		}
+		epoch64, err := strconv.ParseUint(strings.TrimSpace(epochStr), 10, 32)
+		if err != nil || epoch64 == 0 {
+			return KeyRing{}, fmt.Errorf("ticket: invalid key epoch %q", strings.TrimSpace(epochStr))
+		}
+		epoch := uint32(epoch64)
+		if _, dup := keys[epoch]; dup {
+			return KeyRing{}, fmt.Errorf("ticket: duplicate key epoch %d", epoch)
+		}
+		if len(secret) < minSecretLen {
+			return KeyRing{}, fmt.Errorf("%w: epoch %d", ErrWeakSecret, epoch)
+		}
+		keys[epoch] = []byte(secret)
+		if epoch > maxEpoch {
+			maxEpoch = epoch
+		}
+	}
+	if len(keys) == 0 {
+		return KeyRing{}, ErrWeakSecret
+	}
+	return KeyRing{
+		ActiveEpoch: maxEpoch,
+		Keys:        keys,
+	}, nil
 }
 
 type cacheShard struct {
@@ -162,6 +213,7 @@ func (s *Signer) VerifyPath(token, requestPath string, now time.Time) (Claims, e
 	}
 	if cached, ok := s.lookupCache(token); ok {
 		if now.UTC().Unix() >= cached.ExpiresUnix {
+			s.evictCache(token)
 			return Claims{}, ErrExpiredTicket
 		}
 		if !strings.HasPrefix(requestPath, cached.AllowedPrefix) {
@@ -308,6 +360,24 @@ func (s *Signer) storeCache(token string, claims Claims) {
 		sh.order = append(sh.order, token)
 	}
 	sh.entries[token] = claims
+}
+
+func (s *Signer) evictCache(token string) {
+	sh := &s.shards[shardIndex(token)]
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	if _, exists := sh.entries[token]; !exists {
+		return
+	}
+	delete(sh.entries, token)
+	for i, k := range sh.order {
+		if k == token {
+			copy(sh.order[i:], sh.order[i+1:])
+			sh.order[len(sh.order)-1] = ""
+			sh.order = sh.order[:len(sh.order)-1]
+			break
+		}
+	}
 }
 
 func (s *Signer) clearCache() {

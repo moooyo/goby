@@ -93,3 +93,117 @@ func TestWindowJobHeaderSegmentScheduleJSON(t *testing.T) {
 		t.Fatalf("decoded SegmentSchedule = %+v, want %+v", decoded.SegmentSchedule, orig.SegmentSchedule)
 	}
 }
+
+func TestParseKeyRingAndMultiEpochRotation(t *testing.T) {
+	sec1 := strings.Repeat("a", 32)
+	sec2 := "k2:with:colons:" + strings.Repeat("b", 20)
+	sec3 := strings.Repeat("c", 32)
+
+	// Fallback secret -> epoch 1.
+	ring1, err := ParseKeyRing("", sec1)
+	if err != nil {
+		t.Fatalf("ParseKeyRing fallback: %v", err)
+	}
+	if ring1.ActiveEpoch != 1 || string(ring1.Keys[1]) != sec1 {
+		t.Fatalf("unexpected fallback ring: %+v", ring1)
+	}
+
+	// Multi-epoch string selects highest epoch.
+	ring12, err := ParseKeyRing("1:"+sec1+", 2:"+sec2, "")
+	if err != nil {
+		t.Fatalf("ParseKeyRing multi: %v", err)
+	}
+	if ring12.ActiveEpoch != 2 || len(ring12.Keys) != 2 || string(ring12.Keys[2]) != sec2 {
+		t.Fatalf("unexpected ring12: %+v", ring12)
+	}
+
+	// Invalid key rings fail cleanly.
+	for _, raw := range []string{"", "bad-entry", "0:" + sec1, "1:short", "2:" + sec1 + ",2:" + sec3} {
+		if _, err := ParseKeyRing(raw, ""); err == nil {
+			t.Fatalf("expected error for raw=%q", raw)
+		}
+	}
+
+	now := time.Unix(1_700_000_000, 0).UTC()
+	oldAuth, err := NewAuthenticator([]byte(sec1))
+	if err != nil {
+		t.Fatalf("oldAuth: %v", err)
+	}
+	rollingAuth, err := NewAuthenticatorWithKeyRing(ring12)
+	if err != nil {
+		t.Fatalf("rollingAuth: %v", err)
+	}
+
+	// 1. Old sender (epoch 1) -> rolling receiver (epochs 1 & 2) succeeds.
+	reqFromOld, _ := http.NewRequest(http.MethodPost, "http://worker:8098/worker/v1/transcode/window", nil)
+	if err := oldAuth.SignRequest(reqFromOld, "worker-old", "hash1", now); err != nil {
+		t.Fatalf("old SignRequest: %v", err)
+	}
+	if got := reqFromOld.Header.Get(HeaderKeyEpoch); got != "1" {
+		t.Fatalf("HeaderKeyEpoch = %q, want 1", got)
+	}
+	if wid, err := rollingAuth.VerifyRequest(reqFromOld, "hash1", now.Add(time.Second)); err != nil || wid != "worker-old" {
+		t.Fatalf("rolling VerifyRequest(old): wid=%q err=%v", wid, err)
+	}
+
+	// 2. Missing X-Goby-Key-Epoch header still verifies by trying active then all keys in ring.
+	reqHeaderless, _ := http.NewRequest(http.MethodPost, "http://worker:8098/worker/v1/transcode/window", nil)
+	if err := oldAuth.SignRequest(reqHeaderless, "worker-legacy", "hash2", now); err != nil {
+		t.Fatalf("legacy SignRequest: %v", err)
+	}
+	reqHeaderless.Header.Del(HeaderKeyEpoch)
+	if wid, err := rollingAuth.VerifyRequest(reqHeaderless, "hash2", now.Add(time.Second)); err != nil || wid != "worker-legacy" {
+		t.Fatalf("rolling VerifyRequest(headerless): wid=%q err=%v", wid, err)
+	}
+
+	// 3. Rolling sender (active epoch 2) sets X-Goby-Key-Epoch: 2 and verifies on rolling receiver.
+	reqFromNew, _ := http.NewRequest(http.MethodPost, "http://worker:8098/worker/v1/transcode/window", nil)
+	if err := rollingAuth.SignRequest(reqFromNew, "worker-new", "hash3", now); err != nil {
+		t.Fatalf("new SignRequest: %v", err)
+	}
+	if got := reqFromNew.Header.Get(HeaderKeyEpoch); got != "2" {
+		t.Fatalf("HeaderKeyEpoch = %q, want 2", got)
+	}
+	if wid, err := rollingAuth.VerifyRequest(reqFromNew, "hash3", now.Add(time.Second)); err != nil || wid != "worker-new" {
+		t.Fatalf("rolling VerifyRequest(new): wid=%q err=%v", wid, err)
+	}
+
+	// 4. Live Rotate dropping epoch 1 rejects epoch 1 requests while keeping epoch 2 valid.
+	ring23, err := ParseKeyRing("3:"+sec3+",2:"+sec2, "")
+	if err != nil {
+		t.Fatalf("ParseKeyRing 23: %v", err)
+	}
+	if err := rollingAuth.Rotate(ring23); err != nil {
+		t.Fatalf("Rotate: %v", err)
+	}
+	reqOldAfterDrop, _ := http.NewRequest(http.MethodPost, "http://worker:8098/worker/v1/transcode/window", nil)
+	if err := oldAuth.SignRequest(reqOldAfterDrop, "worker-old", "hash4", now); err != nil {
+		t.Fatalf("old SignRequest after drop: %v", err)
+	}
+	if _, err := rollingAuth.VerifyRequest(reqOldAfterDrop, "hash4", now.Add(time.Second)); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized after epoch 1 dropped, got %v", err)
+	}
+
+	// Request signed by active epoch 3 sets X-Goby-Key-Epoch: 3.
+	reqEpoch3, _ := http.NewRequest(http.MethodPost, "http://worker:8098/worker/v1/transcode/window", nil)
+	if err := rollingAuth.SignRequest(reqEpoch3, "worker-3", "hash5", now); err != nil {
+		t.Fatalf("epoch 3 SignRequest: %v", err)
+	}
+	if got := reqEpoch3.Header.Get(HeaderKeyEpoch); got != "3" {
+		t.Fatalf("HeaderKeyEpoch = %q, want 3", got)
+	}
+	if wid, err := rollingAuth.VerifyRequest(reqEpoch3, "hash5", now.Add(time.Second)); err != nil || wid != "worker-3" {
+		t.Fatalf("VerifyRequest(epoch 3): wid=%q err=%v", wid, err)
+	}
+}
+
+func TestMaxFrameSize64MiB(t *testing.T) {
+	if maxFrameSize != 64<<20 {
+		t.Fatalf("maxFrameSize = %d, want %d", maxFrameSize, 64<<20)
+	}
+	// Reject payload > 64 MiB without allocating 64 MiB during read header validation.
+	hdr := []byte{0, 0, 0, 1, 0x04, 0x00, 0x00, 0x01} // index=1, length=64MiB+1
+	if _, err := ReadSegmentFrame(bytes.NewReader(hdr)); !errors.Is(err, ErrFrameTooLarge) {
+		t.Fatalf("ReadSegmentFrame(64MiB+1) = %v, want ErrFrameTooLarge", err)
+	}
+}

@@ -1078,6 +1078,117 @@ func TestProbeCommand(t *testing.T) {
 	}
 }
 
+func TestDecodeAndEncodeBitDepthProbeCommands(t *testing.T) {
+	t.Run("EncodeProbeCommand 10-bit uses p010le and profile", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			backend   string
+			device    string
+			encoder   string
+			wantFlags []string
+		}{
+			{
+				name:      "vaapi hevc 10bit",
+				backend:   BackendVAAPI,
+				device:    "/dev/dri/renderD128",
+				encoder:   "hevc_vaapi",
+				wantFlags: []string{"vaapi=probe:/dev/dri/renderD128", "format=p010le,hwupload", "-c:v hevc_vaapi", "-profile:v main10"},
+			},
+			{
+				name:      "qsv av1 10bit",
+				backend:   BackendQSV,
+				device:    "/dev/dri/renderD128",
+				encoder:   "av1_qsv",
+				wantFlags: []string{"qsv=probe@probeva", "format=p010le,hwupload=extra_hw_frames=16", "-c:v av1_qsv", "-profile:v main"},
+			},
+			{
+				name:      "nvenc hevc 10bit",
+				backend:   BackendNVENC,
+				device:    "0",
+				encoder:   "hevc_nvenc",
+				wantFlags: []string{"cuda=probe:0", "format=p010le", "-c:v hevc_nvenc", "-profile:v main10"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				args := EncodeProbeCommand(tc.backend, tc.device, tc.encoder, 10)
+				joined := strings.Join(args, " ")
+				for _, want := range tc.wantFlags {
+					if !strings.Contains(joined, want) {
+						t.Fatalf("EncodeProbeCommand(%s) = %q, missing %q", tc.name, joined, want)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("DecodeProbeSampleCommand produces synthetic matroska to pipe:1", func(t *testing.T) {
+		for _, tc := range []struct {
+			codec     string
+			depth     int
+			wantFlags []string
+		}{
+			{codec: "h264", depth: 8, wantFlags: []string{"-f lavfi", "format=yuv420p", "-c:v libx264", "-f matroska pipe:1"}},
+			{codec: "hevc", depth: 8, wantFlags: []string{"format=yuv420p", "-c:v libx265", "-profile:v main", "-f matroska pipe:1"}},
+			{codec: "hevc", depth: 10, wantFlags: []string{"format=yuv420p10le", "-c:v libx265", "-profile:v main10", "-f matroska pipe:1"}},
+			{codec: "av1", depth: 10, wantFlags: []string{"format=yuv420p10le", "-c:v libaom-av1", "-f matroska pipe:1"}},
+		} {
+			args := DecodeProbeSampleCommand(tc.codec, tc.depth)
+			joined := strings.Join(args, " ")
+			for _, want := range tc.wantFlags {
+				if !strings.Contains(joined, want) {
+					t.Fatalf("DecodeProbeSampleCommand(%s,%d) = %q, missing %q", tc.codec, tc.depth, joined, want)
+				}
+			}
+		}
+	})
+
+	t.Run("DecodeProbeCommand enforces hwaccel and hwdownload", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			backend   string
+			device    string
+			codec     string
+			depth     int
+			wantFlags []string
+		}{
+			{
+				name:      "vaapi av1 10bit",
+				backend:   BackendVAAPI,
+				device:    "/dev/dri/renderD128",
+				codec:     "av1",
+				depth:     10,
+				wantFlags: []string{"-init_hw_device vaapi=probe:/dev/dri/renderD128", "-hwaccel vaapi", "-hwaccel_output_format vaapi", "-c:v av1 -i pipe:0", "-vf hwdownload,format=p010le", "-frames:v 1 -f null -"},
+			},
+			{
+				name:      "nvenc hevc 10bit",
+				backend:   BackendNVENC,
+				device:    "0",
+				codec:     "hevc",
+				depth:     10,
+				wantFlags: []string{"-init_hw_device cuda=probe:0", "-hwaccel cuda", "-hwaccel_output_format cuda", "-c:v hevc -i pipe:0", "-vf hwdownload,format=p010le"},
+			},
+			{
+				name:      "qsv h264 8bit",
+				backend:   BackendQSV,
+				device:    "/dev/dri/renderD128",
+				codec:     "h264",
+				depth:     8,
+				wantFlags: []string{"-init_hw_device qsv=probe@probeva", "-hwaccel qsv", "-hwaccel_output_format qsv", "-c:v h264 -i pipe:0", "-vf hwdownload,format=nv12"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				args := DecodeProbeCommand(tc.backend, tc.device, tc.codec, tc.depth)
+				joined := strings.Join(args, " ")
+				for _, want := range tc.wantFlags {
+					if !strings.Contains(joined, want) {
+						t.Fatalf("DecodeProbeCommand(%s) = %q, missing %q", tc.name, joined, want)
+					}
+				}
+			})
+		}
+	})
+}
+
 func TestValidationRejectsInvalidSpecs(t *testing.T) {
 	t.Run("AudioTranscodeSpec validation", func(t *testing.T) {
 		base := AudioTranscodeSpec{

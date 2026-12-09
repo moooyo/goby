@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/workerwire"
 )
 
 const (
@@ -31,6 +32,7 @@ type Config struct {
 	ListenAddr        string
 	AdvertiseURL      string
 	SharedSecret      string
+	WorkerSharedKeys  string
 	FFmpegBin         string
 	EncodeSlots       int
 	HeartbeatInterval time.Duration
@@ -143,6 +145,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		ListenAddr:        listenAddr,
 		AdvertiseURL:      advertiseURL,
 		SharedSecret:      getenv("GOBY_WORKER_SHARED_SECRET"),
+		WorkerSharedKeys:  getenv("GOBY_WORKER_SHARED_KEYS"),
 		FFmpegBin:         ffmpegBin,
 		EncodeSlots:       encodeSlots,
 		HeartbeatInterval: heartbeatInterval,
@@ -171,8 +174,11 @@ func (c Config) Validate() error {
 	if strings.TrimSpace(c.ListenAddr) == "" {
 		return errors.New("config: GOBY_WORKER_LISTEN_ADDR must not be empty")
 	}
-	if len(c.SharedSecret) < minSharedSecretBytes {
+	if c.SharedSecret != "" && len(c.SharedSecret) < minSharedSecretBytes {
 		return fmt.Errorf("config: GOBY_WORKER_SHARED_SECRET must be at least %d bytes", minSharedSecretBytes)
+	}
+	if _, err := workerwire.ParseKeyRing(c.WorkerSharedKeys, c.SharedSecret); err != nil {
+		return fmt.Errorf("config: GOBY_WORKER_SHARED_KEYS or GOBY_WORKER_SHARED_SECRET (>=%d bytes) is required: %w", minSharedSecretBytes, err)
 	}
 	if strings.TrimSpace(c.FFmpegBin) == "" {
 		return errors.New("config: GOBY_WORKER_FFMPEG must not be empty")

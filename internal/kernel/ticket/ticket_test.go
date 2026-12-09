@@ -3,6 +3,7 @@ package ticket
 import (
 	"bytes"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -167,5 +168,104 @@ func TestSignerTTLConstantsAndClamping(t *testing.T) {
 	}
 	if _, err := signer.VerifyPath(tokInt, "/media/v1/assets/3/raw", now.Add(InternalTTL)); !errors.Is(err, ErrExpiredTicket) {
 		t.Fatalf("VerifyPath at InternalTTL: got %v, want ErrExpiredTicket", err)
+	}
+}
+
+func TestParseKeyRing(t *testing.T) {
+	sec1 := strings.Repeat("1", 32)
+	sec2 := "abc:def:" + strings.Repeat("2", 28) // secret containing colons
+	sec3 := strings.Repeat("3", 32)
+
+	// Fallback to epoch 1 when rawKeys is empty.
+	ring, err := ParseKeyRing("", sec1)
+	if err != nil {
+		t.Fatalf("ParseKeyRing fallback: %v", err)
+	}
+	if ring.ActiveEpoch != 1 || len(ring.Keys) != 1 || string(ring.Keys[1]) != sec1 {
+		t.Fatalf("unexpected fallback ring: %+v", ring)
+	}
+
+	// Multi-epoch selects highest epoch regardless of order.
+	ring, err = ParseKeyRing("1:"+sec1+", 3:"+sec3+", 2:"+sec2, "")
+	if err != nil {
+		t.Fatalf("ParseKeyRing multi: %v", err)
+	}
+	if ring.ActiveEpoch != 3 || len(ring.Keys) != 3 {
+		t.Fatalf("unexpected multi ring: active=%d len=%d", ring.ActiveEpoch, len(ring.Keys))
+	}
+	if string(ring.Keys[2]) != sec2 {
+		t.Fatalf("secret with colons mangled: got %q, want %q", string(ring.Keys[2]), sec2)
+	}
+
+	// Error cases.
+	for _, tc := range []struct {
+		name     string
+		raw      string
+		fallback string
+		wantErr  error
+	}{
+		{name: "empty_both", raw: "", fallback: "", wantErr: ErrWeakSecret},
+		{name: "short_fallback", raw: "", fallback: "short", wantErr: ErrWeakSecret},
+		{name: "short_ring_secret", raw: "1:too-short", fallback: "", wantErr: ErrWeakSecret},
+		{name: "missing_colon", raw: "invalid-entry", fallback: ""},
+		{name: "zero_epoch", raw: "0:" + sec1, fallback: ""},
+		{name: "non_numeric_epoch", raw: "abc:" + sec1, fallback: ""},
+		{name: "duplicate_epoch", raw: "2:" + sec1 + ",2:" + sec3, fallback: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseKeyRing(tc.raw, tc.fallback)
+			if err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+				t.Fatalf("got %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestVerifyPathEvictsExpiredCacheEntry(t *testing.T) {
+	k1 := bytes.Repeat([]byte("e"), 32)
+	signer, err := NewSigner(KeyRing{ActiveEpoch: 1, Keys: map[uint32][]byte{1: k1}})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+
+	now := time.Unix(1_700_000_000, 0).UTC()
+	tok, _, err := signer.Sign(Claims{
+		UserID:        42,
+		SessionID:     1,
+		AssetID:       99,
+		AllowedPrefix: "/media/v1/assets/99/",
+	}, now, 2*time.Minute)
+	if err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+
+	// Populate cache on valid verification.
+	if _, err := signer.VerifyPath(tok, "/media/v1/assets/99/seg0.m4s", now.Add(time.Minute)); err != nil {
+		t.Fatalf("VerifyPath valid: %v", err)
+	}
+
+	sh := &signer.shards[shardIndex(tok)]
+	sh.mu.RLock()
+	beforeEntries := len(sh.entries)
+	beforeOrder := len(sh.order)
+	sh.mu.RUnlock()
+	if beforeEntries != 1 || beforeOrder != 1 {
+		t.Fatalf("expected 1 cached entry before expiry, got entries=%d order=%d", beforeEntries, beforeOrder)
+	}
+
+	// Verifying after expiry must fail with ErrExpiredTicket AND evict from both entries and order.
+	if _, err := signer.VerifyPath(tok, "/media/v1/assets/99/seg0.m4s", now.Add(3*time.Minute)); !errors.Is(err, ErrExpiredTicket) {
+		t.Fatalf("VerifyPath expired: got %v, want ErrExpiredTicket", err)
+	}
+
+	sh.mu.RLock()
+	afterEntries := len(sh.entries)
+	afterOrder := len(sh.order)
+	sh.mu.RUnlock()
+	if afterEntries != 0 || afterOrder != 0 {
+		t.Fatalf("expired entry remained in cache: entries=%d order=%d", afterEntries, afterOrder)
 	}
 }

@@ -79,7 +79,9 @@ services:
       GOBY_ENABLE_PLEX: "${GOBY_ENABLE_PLEX:-false}"
       GOBY_DATABASE_URL: "postgres://${GOBY_POSTGRES_USER:-goby}:${GOBY_POSTGRES_PASSWORD:?Set a private PostgreSQL password}@postgres:5432/${GOBY_POSTGRES_DB:-goby}?sslmode=disable"
       GOBY_TICKET_SECRET: ${GOBY_TICKET_SECRET:?Set a shared 32+ byte ticket secret}
+      GOBY_TICKET_KEYS: ${GOBY_TICKET_KEYS:-}
       GOBY_WORKER_SHARED_SECRET: ${GOBY_WORKER_SHARED_SECRET:?Set a shared 32+ byte worker HMAC secret}
+      GOBY_WORKER_SHARED_KEYS: ${GOBY_WORKER_SHARED_KEYS:-}
       GOBY_MEDIA_ROOT: /media
       GOBY_BLOB_DIR: /var/lib/goby/blobs
       GOBY_SEGCACHE_MAX_MB: ${GOBY_SEGCACHE_MAX_MB:-256}
@@ -87,7 +89,12 @@ services:
       GOBY_CQRS_MAX_MB: ${GOBY_CQRS_MAX_MB:-256}
       GOBY_FFMPEG: ${GOBY_FFMPEG:-ffmpeg}
       GOBY_FFPROBE: ${GOBY_FFPROBE:-}
+      GOBY_HW_BACKEND: ${GOBY_HW_BACKEND:-software}
+      GOBY_HW_DEVICE: ${GOBY_HW_DEVICE:-}
       GOBY_TRANSCODE_GRID_MS: ${GOBY_TRANSCODE_GRID_MS:-2000}
+      # Multi-replica HA with LAN Peer-Fetch requires a unique per-replica addressable
+      # GOBY_INTERNAL_URL (e.g. per-pod IP/DNS or dedicated goby-1/goby-2 services) so
+      # peer-fetch does not loop back to a shared load-balanced service VIP.
       GOBY_INTERNAL_URL: ${GOBY_INTERNAL_URL:-http://goby:8096}
       GOBY_PEER_URLS: ${GOBY_PEER_URLS:-}
       GOBY_S3_ENDPOINT: ${GOBY_S3_ENDPOINT:-}
@@ -95,6 +102,7 @@ services:
       GOBY_S3_BUCKET: ${GOBY_S3_BUCKET:-}
       GOBY_S3_ACCESS_KEY: ${GOBY_S3_ACCESS_KEY:-}
       GOBY_S3_SECRET_KEY: ${GOBY_S3_SECRET_KEY:-}
+      GOBY_S3_SESSION_TOKEN: ${GOBY_S3_SESSION_TOKEN:-}
       GOBY_S3_PREFIX: ${GOBY_S3_PREFIX:-}
       GOBY_S3_PATH_STYLE: ${GOBY_S3_PATH_STYLE:-false}
       GOBY_TMDB_API_KEY: ${GOBY_TMDB_API_KEY:-}
@@ -161,6 +169,7 @@ services:
       GOBY_WORKER_LISTEN_ADDR: ":8098"
       GOBY_WORKER_ADVERTISE_URL: ${GOBY_WORKER_ADVERTISE_URL:-http://goby-worker:8098}
       GOBY_WORKER_SHARED_SECRET: ${GOBY_WORKER_SHARED_SECRET:?Set a shared 32+ byte worker HMAC secret}
+      GOBY_WORKER_SHARED_KEYS: ${GOBY_WORKER_SHARED_KEYS:-}
       GOBY_WORKER_ENCODE_SLOTS: ${GOBY_WORKER_ENCODE_SLOTS:-4}
       GOBY_WORKER_HEARTBEAT_INTERVAL: ${GOBY_WORKER_HEARTBEAT_INTERVAL:-10s}
       GOBY_WORKER_DRAIN_TIMEOUT: ${GOBY_WORKER_DRAIN_TIMEOUT:-30s}

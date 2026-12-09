@@ -28,7 +28,12 @@ func main() {
 		os.Exit(1)
 	}
 
-	auth, err := workerwire.NewAuthenticator([]byte(cfg.SharedSecret))
+	keyRing, err := workerwire.ParseKeyRing(cfg.WorkerSharedKeys, cfg.SharedSecret)
+	if err != nil {
+		logger.Error("failed to parse worker shared key ring", "err", err)
+		os.Exit(1)
+	}
+	auth, err := workerwire.NewAuthenticatorWithKeyRing(keyRing)
 	if err != nil {
 		logger.Error("failed to initialize worker authenticator", "err", err)
 		os.Exit(1)

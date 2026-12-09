@@ -41,7 +41,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       mesa-va-drivers \
       mesa-vulkan-drivers \
     && if [ "$ENABLE_INTEL_QSV" = "1" ]; then \
-         apt-get install -y --no-install-recommends intel-media-va-driver; \
+         apt-get install -y --no-install-recommends intel-media-va-driver libvpl2; \
+         if apt-cache show libmfx-gen1.2 >/dev/null 2>&1; then \
+           apt-get install -y --no-install-recommends libmfx-gen1.2; \
+         fi; \
        fi \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 10001 goby && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin goby \

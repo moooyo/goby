@@ -6,6 +6,10 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/ticket"
+	"github.com/moooyo/goby/internal/kernel/workerwire"
 )
 
 const (
@@ -31,7 +35,9 @@ type Config struct {
 	EnablePlex             bool
 	DatabaseURL            string
 	TicketSecret           string
+	TicketKeys             string
 	WorkerSharedSecret     string
+	WorkerSharedKeys       string
 	MediaRoot              string
 	BlobDir                string
 	SegCacheMaxMB          int
@@ -39,6 +45,8 @@ type Config struct {
 	CQRSMaxMB              int
 	FFmpegBin              string
 	FFprobeBin             string
+	HWBackend              string
+	HWDevice               string
 	TranscodeGridMS        int64
 	InternalURL            string
 	PeerURLs               []string
@@ -47,6 +55,7 @@ type Config struct {
 	S3Bucket               string
 	S3AccessKey            string
 	S3SecretKey            string
+	S3SessionToken         string
 	S3Prefix               string
 	S3PathStyle            bool
 	TMDBAPIKey             string
@@ -167,7 +176,9 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		EnablePlex:             enablePlex,
 		DatabaseURL:            strings.TrimSpace(getenv("GOBY_DATABASE_URL")),
 		TicketSecret:           getenv("GOBY_TICKET_SECRET"),
+		TicketKeys:             getenv("GOBY_TICKET_KEYS"),
 		WorkerSharedSecret:     getenv("GOBY_WORKER_SHARED_SECRET"),
+		WorkerSharedKeys:       getenv("GOBY_WORKER_SHARED_KEYS"),
 		MediaRoot:              strings.TrimSpace(getenv("GOBY_MEDIA_ROOT")),
 		BlobDir:                strings.TrimSpace(getenv("GOBY_BLOB_DIR")),
 		SegCacheMaxMB:          segCacheMaxMB,
@@ -175,6 +186,8 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		CQRSMaxMB:              cqrsMaxMB,
 		FFmpegBin:              ffmpegBin,
 		FFprobeBin:             strings.TrimSpace(getenv("GOBY_FFPROBE")),
+		HWBackend:              strings.ToLower(strings.TrimSpace(getenv("GOBY_HW_BACKEND"))),
+		HWDevice:               strings.TrimSpace(getenv("GOBY_HW_DEVICE")),
 		TranscodeGridMS:        transcodeGridMS,
 		InternalURL:            strings.TrimRight(strings.TrimSpace(getenv("GOBY_INTERNAL_URL")), "/"),
 		PeerURLs:               peerURLs,
@@ -183,6 +196,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		S3Bucket:               strings.TrimSpace(getenv("GOBY_S3_BUCKET")),
 		S3AccessKey:            strings.TrimSpace(getenv("GOBY_S3_ACCESS_KEY")),
 		S3SecretKey:            getenv("GOBY_S3_SECRET_KEY"),
+		S3SessionToken:         getenv("GOBY_S3_SESSION_TOKEN"),
 		S3Prefix:               strings.TrimSpace(getenv("GOBY_S3_PREFIX")),
 		S3PathStyle:            s3PathStyle,
 		TMDBAPIKey:             strings.TrimSpace(getenv("GOBY_TMDB_API_KEY")),
@@ -224,8 +238,26 @@ func (c Config) Validate() error {
 	if c.TicketSecret != "" && len(c.TicketSecret) < minSecretBytes {
 		return fmt.Errorf("config: GOBY_TICKET_SECRET must be at least %d bytes", minSecretBytes)
 	}
+	if strings.TrimSpace(c.TicketKeys) != "" {
+		if _, err := ticket.ParseKeyRing(c.TicketKeys, ""); err != nil {
+			return fmt.Errorf("config: invalid GOBY_TICKET_KEYS: %w", err)
+		}
+	}
 	if c.WorkerSharedSecret != "" && len(c.WorkerSharedSecret) < minSecretBytes {
 		return fmt.Errorf("config: GOBY_WORKER_SHARED_SECRET must be at least %d bytes", minSecretBytes)
+	}
+	if strings.TrimSpace(c.WorkerSharedKeys) != "" {
+		if _, err := workerwire.ParseKeyRing(c.WorkerSharedKeys, ""); err != nil {
+			return fmt.Errorf("config: invalid GOBY_WORKER_SHARED_KEYS: %w", err)
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(c.HWBackend)) {
+	case "", ffmpeg.BackendSoftware, ffmpeg.BackendVAAPI, ffmpeg.BackendNVENC, ffmpeg.BackendCUDA, ffmpeg.BackendQSV, ffmpeg.BackendVulkan:
+	default:
+		return fmt.Errorf("config: unsupported GOBY_HW_BACKEND %q", c.HWBackend)
+	}
+	if strings.ContainsAny(c.HWDevice, "\x00\r\n") {
+		return errors.New("config: GOBY_HW_DEVICE contains control characters")
 	}
 	return nil
 }
@@ -238,8 +270,8 @@ func (c Config) ValidateForPG() error {
 	if strings.TrimSpace(c.DatabaseURL) == "" {
 		return errors.New("config: GOBY_DATABASE_URL is required")
 	}
-	if len(c.TicketSecret) < minSecretBytes {
-		return fmt.Errorf("config: GOBY_TICKET_SECRET must be at least %d bytes", minSecretBytes)
+	if _, err := ticket.ParseKeyRing(c.TicketKeys, c.TicketSecret); err != nil {
+		return fmt.Errorf("config: GOBY_TICKET_KEYS or GOBY_TICKET_SECRET (>=%d bytes) is required: %w", minSecretBytes, err)
 	}
 	return nil
 }

@@ -29,8 +29,10 @@ import (
 )
 
 const (
-	envWantWarmHelper = "GO_WANT_WARM_HELPER"
-	envWarmHelperLog  = "GO_WARM_HELPER_LOG"
+	envWantWarmHelper        = "GO_WANT_WARM_HELPER"
+	envWarmHelperLog         = "GO_WARM_HELPER_LOG"
+	envWarmHelperFailFile    = "GO_WARM_HELPER_FAIL_FILE"
+	envWarmHelperAttemptFile = "GO_WARM_HELPER_ATTEMPT_FILE"
 )
 
 // TestWarmHelperSubprocess acts as a real helperwire-speaking resident GPU
@@ -43,6 +45,30 @@ func TestWarmHelperSubprocess(t *testing.T) {
 }
 
 func runTestWarmHelperProcess() int {
+	if failFile := os.Getenv(envWarmHelperFailFile); failFile != "" {
+		if raw, rerr := os.ReadFile(failFile); rerr == nil {
+			rem, perr := strconv.Atoi(strings.TrimSpace(string(raw)))
+			if perr == nil && rem > 0 {
+				_ = os.WriteFile(failFile, []byte(strconv.Itoa(rem-1)), 0o600)
+				if attFile := os.Getenv(envWarmHelperAttemptFile); attFile != "" {
+					if f, oerr := os.OpenFile(attFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); oerr == nil {
+						_, _ = fmt.Fprintf(f, "fail %d\n", rem)
+						_ = f.Close()
+					}
+				}
+				return 77
+			}
+			if perr == nil && rem == 0 {
+				if attFile := os.Getenv(envWarmHelperAttemptFile); attFile != "" {
+					if f, oerr := os.OpenFile(attFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); oerr == nil {
+						_, _ = fmt.Fprintf(f, "ok %d\n", os.Getpid())
+						_ = f.Close()
+					}
+				}
+			}
+		}
+	}
+
 	br := bufio.NewReaderSize(os.Stdin, 64*1024)
 	bw := bufio.NewWriterSize(os.Stdout, 64*1024)
 
@@ -1416,6 +1442,104 @@ func TestBuildHelperJobStartPayloadPropagatesPreserveHDR(t *testing.T) {
 	if payload.DecodeBackend != ffmpeg.BackendVAAPI || payload.EncodeBackend != ffmpeg.BackendVAAPI || payload.FilterBackend != ffmpeg.BackendVAAPI {
 		t.Fatalf("expected VA-API zero-copy backends for PreserveHDR, got decode=%q filter=%q encode=%q",
 			payload.DecodeBackend, payload.FilterBackend, payload.EncodeBackend)
+	}
+}
+
+func TestWarmPoolRecoversFullSlotsAfterFiveTransientStartupFailures(t *testing.T) {
+	tmpDir := t.TempDir()
+	logPath := filepath.Join(tmpDir, "helper-jobs.log")
+	cacheDir := filepath.Join(tmpDir, "gpu-cache")
+	failFile := filepath.Join(tmpDir, "transient-fail-count")
+	attemptFile := filepath.Join(tmpDir, "respawn-attempts.log")
+
+	t.Setenv(envWantWarmHelper, "1")
+	t.Setenv(envWarmHelperLog, logPath)
+	t.Setenv(envWarmHelperFailFile, failFile)
+	t.Setenv(envWarmHelperAttemptFile, attemptFile)
+
+	pool := NewWarmPoolExecutor(WarmPoolConfig{
+		HelperBin:          os.Args[0],
+		HelperArgs:         []string{"-test.run=^TestWarmHelperSubprocess$"},
+		PoolSize:           2,
+		MaxJobsPerHelper:   256,
+		StartupTimeout:     5 * time.Second,
+		CancelTimeout:      1 * time.Second,
+		RespawnBaseBackoff: 5 * time.Millisecond,
+		RespawnMaxBackoff:  20 * time.Millisecond,
+		CacheDir:           cacheDir,
+		Hardware: ffmpeg.HardwareMatrix{
+			Backend:    ffmpeg.BackendVAAPI,
+			DevicePath: "/dev/dri/renderD128",
+			Encode:     []ffmpeg.CodecCap{{Codec: "h264", MaxBitDepth: 8, Chroma: []string{ffmpeg.Chroma420}}},
+			Decode:     []ffmpeg.CodecCap{{Codec: "h264", MaxBitDepth: 8, Chroma: []string{ffmpeg.Chroma420}}},
+			Filters:    ffmpeg.FilterCap{ScaleVAAPI: true},
+		},
+		Logger: testLogger(),
+	})
+
+	startCtx, startCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer startCancel()
+	if err := pool.Start(startCtx); err != nil {
+		t.Fatalf("WarmPoolExecutor.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer closeCancel()
+		_ = pool.Close(closeCtx)
+	})
+
+	if st := pool.Stats(); st.PoolSize != 2 || st.WarmReady != 2 {
+		t.Fatalf("expected initial 2/2 warm helpers, got %+v", st)
+	}
+
+	// Arm 5 consecutive transient startup failures (simulating a GPU reset) before
+	// attempt 6 succeeds.
+	if err := os.WriteFile(failFile, []byte("5"), 0o600); err != nil {
+		t.Fatalf("write failFile: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := pool.ExecuteWindow(ctx, makeWindowJob("crash-gpu-reset", inputModeRangeURL, 0, 2), nil, func(workerwire.SegmentFrame) error {
+		return nil
+	}); err == nil {
+		t.Fatal("expected error from crashed helper")
+	}
+
+	// Pool must keep retrying with exponential backoff past the old 3-retry limit
+	// and recover all 2/2 warm slots once attempt 6 succeeds.
+	waitForCondition(t, 10*time.Second, "full 2/2 warm pool slot recovery after 5 transient failures", func() bool {
+		st := pool.Stats()
+		return st.WarmReady == 2 && st.Busy == 0 && len(pool.ActiveHelperPIDs()) == 2
+	})
+
+	rawAttempts, err := os.ReadFile(attemptFile)
+	if err != nil {
+		t.Fatalf("read attemptFile: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(rawAttempts)), "\n")
+	if len(lines) != 6 {
+		t.Fatalf("expected 6 respawn attempts (5 fail + 1 ok), got %d:\n%s", len(lines), string(rawAttempts))
+	}
+	for i := 0; i < 5; i++ {
+		if !strings.HasPrefix(lines[i], "fail ") {
+			t.Fatalf("attempt %d = %q, want fail", i+1, lines[i])
+		}
+	}
+	if !strings.HasPrefix(lines[5], "ok ") {
+		t.Fatalf("attempt 6 = %q, want ok", lines[5])
+	}
+
+	// Confirm the recovered pool serves follow-up jobs cleanly.
+	var frames int
+	if err := pool.ExecuteWindow(ctx, makeWindowJob("post-gpu-reset-recovery", inputModeRangeURL, 0, 3), nil, func(workerwire.SegmentFrame) error {
+		frames++
+		return nil
+	}); err != nil {
+		t.Fatalf("follow-up job after GPU reset recovery failed: %v", err)
+	}
+	if frames != 4 {
+		t.Fatalf("follow-up job emitted %d frames, want 4", frames)
 	}
 }
 

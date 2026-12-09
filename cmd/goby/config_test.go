@@ -9,7 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/ticket"
+	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -198,5 +200,150 @@ func TestNewNodeWiresTranscodeGridDurationMS(t *testing.T) {
 				t.Fatalf("expected %d segments, got %d:\n%s", tc.wantSegCount, got, playlist)
 			}
 		})
+	}
+}
+
+func TestLoadConfigMultiEpochKeysHWAndS3SessionToken(t *testing.T) {
+	sec1 := strings.Repeat("a", 32)
+	sec2 := strings.Repeat("b", 32)
+	wsec1 := strings.Repeat("w", 32)
+	wsec2 := strings.Repeat("x", 32)
+
+	env := map[string]string{
+		"GOBY_DATABASE_URL":        "postgres://goby:pass@127.0.0.1:5432/goby?sslmode=disable",
+		"GOBY_TICKET_KEYS":         "2:" + sec2 + ",1:" + sec1,
+		"GOBY_WORKER_SHARED_KEYS":  "2:" + wsec2 + ",1:" + wsec1,
+		"GOBY_HW_BACKEND":          "VAAPI",
+		"GOBY_HW_DEVICE":           "/dev/dri/renderD128",
+		"GOBY_S3_SESSION_TOKEN":    "sts-token-123",
+	}
+	cfg, err := LoadConfig(func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.TicketKeys != env["GOBY_TICKET_KEYS"] ||
+		cfg.WorkerSharedKeys != env["GOBY_WORKER_SHARED_KEYS"] ||
+		cfg.HWBackend != ffmpeg.BackendVAAPI ||
+		cfg.HWDevice != "/dev/dri/renderD128" ||
+		cfg.S3SessionToken != "sts-token-123" {
+		t.Fatalf("unexpected loaded config: %+v", cfg)
+	}
+	// ValidateForPG must accept TicketKeys even when legacy TicketSecret is empty.
+	if err := cfg.ValidateForPG(); err != nil {
+		t.Fatalf("ValidateForPG with TicketKeys: %v", err)
+	}
+
+	// Unsupported HW backend fails validation.
+	if _, err := LoadConfig(func(k string) string {
+		if k == "GOBY_HW_BACKEND" {
+			return "metal-invalid"
+		}
+		return ""
+	}); err == nil {
+		t.Fatal("expected error for unsupported GOBY_HW_BACKEND")
+	}
+
+	// Invalid TicketKeys fails validation.
+	if _, err := LoadConfig(func(k string) string {
+		if k == "GOBY_TICKET_KEYS" {
+			return "1:too-short"
+		}
+		return ""
+	}); err == nil {
+		t.Fatal("expected error for weak GOBY_TICKET_KEYS")
+	}
+}
+
+func TestNodeZeroDowntimeKeyRotationAndLocalHardware(t *testing.T) {
+	tSec1 := strings.Repeat("t", 32)
+	tSec2 := strings.Repeat("u", 32)
+	wSec1 := strings.Repeat("w", 32)
+	wSec2 := strings.Repeat("z", 32)
+
+	hwMatrix := ffmpeg.HardwareMatrix{
+		Backend:    ffmpeg.BackendVAAPI,
+		DevicePath: "/dev/dri/renderD128",
+		Vendor:     ffmpeg.VendorAMD,
+		Encode:     []ffmpeg.CodecCap{{Codec: "h264", MaxBitDepth: 8}},
+		Decode:     []ffmpeg.CodecCap{{Codec: "av1", MaxBitDepth: 10}},
+	}
+
+	node, err := NewNode(Config{
+		NodeID:           "node-rotate-1",
+		TicketKeys:       "1:" + tSec1,
+		WorkerSharedKeys: "1:" + wSec1,
+		HWBackend:        ffmpeg.BackendVAAPI,
+		HWDevice:         "/dev/dri/renderD128",
+	}, Dependencies{
+		LocalHardware: &hwMatrix,
+	})
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	defer func() { _ = node.Close(context.Background()) }()
+
+	if got := node.LocalHardware(); got.Backend != ffmpeg.BackendVAAPI || !got.SupportsDecode("av1", 10, ffmpeg.Chroma420) {
+		t.Fatalf("unexpected LocalHardware: %+v", got)
+	}
+
+	// Mint an epoch-1 ticket before rotating.
+	tok1, _, err := node.MediaPlane().MintAssetTicket(ticket.Claims{
+		UserID:        1,
+		SessionID:     2,
+		AssetID:       3,
+		MediaRevision: 1,
+		PolicyVersion: 1,
+	}, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("MintAssetTicket epoch 1: %v", err)
+	}
+	claims1, err := node.ticketSigner.VerifyPath(tok1, "/media/v1/assets/3/cmaf/seg0.m4s", time.Now().UTC())
+	if err != nil || claims1.KeyEpoch != 1 {
+		t.Fatalf("VerifyPath epoch 1: claims=%+v err=%v", claims1, err)
+	}
+
+	// Rotate ticket keys to overlap {1, 2} with active=2.
+	tRing12, err := ticket.ParseKeyRing("2:"+tSec2+",1:"+tSec1, "")
+	if err != nil {
+		t.Fatalf("ticket.ParseKeyRing: %v", err)
+	}
+	if err := node.RotateTicketKeys(tRing12); err != nil {
+		t.Fatalf("RotateTicketKeys: %v", err)
+	}
+	if _, err := node.ticketSigner.VerifyPath(tok1, "/media/v1/assets/3/cmaf/seg0.m4s", time.Now().UTC()); err != nil {
+		t.Fatalf("epoch-1 ticket should remain valid during overlap: %v", err)
+	}
+	tok2, _, err := node.MediaPlane().MintAssetTicket(ticket.Claims{
+		UserID:        1,
+		SessionID:     2,
+		AssetID:       3,
+		MediaRevision: 1,
+		PolicyVersion: 1,
+	}, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("MintAssetTicket epoch 2: %v", err)
+	}
+	claims2, err := node.ticketSigner.VerifyPath(tok2, "/media/v1/assets/3/cmaf/seg0.m4s", time.Now().UTC())
+	if err != nil || claims2.KeyEpoch != 2 {
+		t.Fatalf("VerifyPath epoch 2: claims=%+v err=%v", claims2, err)
+	}
+
+	// Rotate worker keys to overlap {1, 2} with active=2 and verify old + new worker signatures.
+	wRing12, err := workerwire.ParseKeyRing("2:"+wSec2+",1:"+wSec1, "")
+	if err != nil {
+		t.Fatalf("workerwire.ParseKeyRing: %v", err)
+	}
+	if err := node.RotateWorkerKeys(wRing12); err != nil {
+		t.Fatalf("RotateWorkerKeys: %v", err)
+	}
+
+	oldWorkerAuth, _ := workerwire.NewAuthenticator([]byte(wSec1))
+	now := time.Now().UTC()
+	reqOld, _ := http.NewRequest(http.MethodPost, "http://goby:8096/api/v1/workers/register", nil)
+	if err := oldWorkerAuth.SignRequest(reqOld, "worker-1", "abc", now); err != nil {
+		t.Fatalf("old worker SignRequest: %v", err)
+	}
+	if wid, err := node.workerAuth.VerifyRequest(reqOld, "abc", now); err != nil || wid != "worker-1" {
+		t.Fatalf("VerifyRequest(old worker during overlap): wid=%q err=%v", wid, err)
 	}
 }

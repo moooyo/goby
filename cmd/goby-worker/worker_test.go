@@ -152,6 +152,25 @@ func TestConfigLoadAndValidate(t *testing.T) {
 	}); err == nil {
 		t.Fatal("expected error for zero encode slots")
 	}
+
+	// Multi-epoch GOBY_WORKER_SHARED_KEYS works without legacy GOBY_WORKER_SHARED_SECRET.
+	sec2 := strings.Repeat("b", 32)
+	multiCfg, err := LoadConfig(func(k string) string {
+		if k == "GOBY_WORKER_SHARED_KEYS" {
+			return "2:" + sec2 + ",1:" + testSharedSecret
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatalf("LoadConfig with GOBY_WORKER_SHARED_KEYS: %v", err)
+	}
+	if multiCfg.WorkerSharedKeys != "2:"+sec2+",1:"+testSharedSecret {
+		t.Fatalf("unexpected WorkerSharedKeys: %q", multiCfg.WorkerSharedKeys)
+	}
+	ring, err := workerwire.ParseKeyRing(multiCfg.WorkerSharedKeys, multiCfg.SharedSecret)
+	if err != nil || ring.ActiveEpoch != 2 || len(ring.Keys) != 2 {
+		t.Fatalf("ParseKeyRing from worker config: ring=%+v err=%v", ring, err)
+	}
 }
 
 func TestProbeHardware(t *testing.T) {

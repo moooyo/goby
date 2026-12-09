@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -22,9 +23,11 @@ const (
 	HeaderTimestamp = "X-Goby-Timestamp"
 	HeaderNonce     = "X-Goby-Nonce"
 	HeaderSignature = "X-Goby-Signature"
+	HeaderKeyEpoch  = "X-Goby-Key-Epoch"
 
 	MaxClockSkew = 30 * time.Second
-	maxFrameSize = 32 << 20 // 32 MiB per CMAF segment frame
+	maxFrameSize = 64 << 20 // 64 MiB per CMAF segment frame
+	minSecretLen = 32
 )
 
 var (
@@ -32,6 +35,7 @@ var (
 	ErrClockSkew      = errors.New("workerwire: timestamp outside skew window")
 	ErrReplayDetected = errors.New("workerwire: nonce replay detected")
 	ErrFrameTooLarge  = errors.New("workerwire: frame exceeds max size")
+	ErrWeakSecret     = errors.New("workerwire: shared secret must be at least 32 bytes")
 )
 
 // RegisterRequest advertises a stateless goby-worker node and its real probed
@@ -66,27 +70,128 @@ type WindowJobHeader struct {
 	SegmentSchedule []SegmentWindow             `json:"segment_schedule,omitempty"`
 }
 
-// Authenticator enforces mutual HMAC-SHA256 signing with +-30s clock skew and
-// single-use nonce replay protection.
+// KeyRing holds one active HMAC signing secret and optional previous verification
+// secrets for zero-downtime rolling key rotation across goby and goby-worker.
+type KeyRing struct {
+	ActiveEpoch uint32
+	Keys        map[uint32][]byte
+}
+
+// ParseKeyRing parses a comma-separated "<epoch>:<secret>" multi-epoch key ring
+// (for example "2:<new32B>,1:<old32B>"), selecting the highest epoch as
+// ActiveEpoch. When rawKeys is empty or whitespace-only, it falls back to
+// epoch 1 using fallbackSecret.
+func ParseKeyRing(rawKeys string, fallbackSecret string) (KeyRing, error) {
+	trimmed := strings.TrimSpace(rawKeys)
+	if trimmed == "" {
+		if len(fallbackSecret) < minSecretLen {
+			return KeyRing{}, ErrWeakSecret
+		}
+		return KeyRing{
+			ActiveEpoch: 1,
+			Keys: map[uint32][]byte{
+				1: []byte(fallbackSecret),
+			},
+		}, nil
+	}
+
+	keys := make(map[uint32][]byte)
+	var maxEpoch uint32
+	for part := range strings.SplitSeq(trimmed, ",") {
+		entry := strings.TrimSpace(part)
+		if entry == "" {
+			continue
+		}
+		epochStr, secret, ok := strings.Cut(entry, ":")
+		if !ok {
+			return KeyRing{}, errors.New("workerwire: invalid key ring entry (expected <epoch>:<secret>)")
+		}
+		epoch64, err := strconv.ParseUint(strings.TrimSpace(epochStr), 10, 32)
+		if err != nil || epoch64 == 0 {
+			return KeyRing{}, fmt.Errorf("workerwire: invalid key epoch %q", strings.TrimSpace(epochStr))
+		}
+		epoch := uint32(epoch64)
+		if _, dup := keys[epoch]; dup {
+			return KeyRing{}, fmt.Errorf("workerwire: duplicate key epoch %d", epoch)
+		}
+		if len(secret) < minSecretLen {
+			return KeyRing{}, fmt.Errorf("%w: epoch %d", ErrWeakSecret, epoch)
+		}
+		keys[epoch] = []byte(secret)
+		if epoch > maxEpoch {
+			maxEpoch = epoch
+		}
+	}
+	if len(keys) == 0 {
+		return KeyRing{}, ErrWeakSecret
+	}
+	return KeyRing{
+		ActiveEpoch: maxEpoch,
+		Keys:        keys,
+	}, nil
+}
+
+// Authenticator enforces mutual HMAC-SHA256 signing with +-30s clock skew,
+// multi-epoch key rotation, and single-use nonce replay protection.
 type Authenticator struct {
-	secret []byte
+	keyMu       sync.RWMutex
+	activeEpoch uint32
+	keys        map[uint32][]byte
+
 	mu     sync.Mutex
 	nonces map[string]time.Time
 }
 
-// NewAuthenticator creates a mutual HMAC authenticator requiring a >=32-byte secret.
+// NewAuthenticator creates a mutual HMAC authenticator requiring a >=32-byte secret
+// configured as key epoch 1.
 func NewAuthenticator(secret []byte) (*Authenticator, error) {
-	if len(secret) < 32 {
-		return nil, errors.New("workerwire: shared secret must be at least 32 bytes")
-	}
-	cp := append([]byte(nil), secret...)
-	return &Authenticator{
-		secret: cp,
-		nonces: make(map[string]time.Time),
-	}, nil
+	return NewAuthenticatorWithKeyRing(KeyRing{
+		ActiveEpoch: 1,
+		Keys: map[uint32][]byte{
+			1: secret,
+		},
+	})
 }
 
-// SignRequest attaches mutual HMAC-SHA256 authentication headers to req.
+// NewAuthenticatorWithKeyRing creates a mutual HMAC authenticator initialized
+// with a multi-epoch key ring.
+func NewAuthenticatorWithKeyRing(ring KeyRing) (*Authenticator, error) {
+	a := &Authenticator{
+		nonces: make(map[string]time.Time),
+	}
+	if err := a.Rotate(ring); err != nil {
+		return nil, err
+	}
+	return a, nil
+}
+
+// Rotate atomically swaps the active signing key and accepted verification keys.
+func (a *Authenticator) Rotate(ring KeyRing) error {
+	if len(ring.Keys) == 0 {
+		return ErrWeakSecret
+	}
+	activeKey, ok := ring.Keys[ring.ActiveEpoch]
+	if !ok || len(activeKey) < minSecretLen {
+		return ErrWeakSecret
+	}
+	copied := make(map[uint32][]byte, len(ring.Keys))
+	for ep, key := range ring.Keys {
+		if len(key) < minSecretLen {
+			return ErrWeakSecret
+		}
+		cp := make([]byte, len(key))
+		copy(cp, key)
+		copied[ep] = cp
+	}
+	a.keyMu.Lock()
+	a.activeEpoch = ring.ActiveEpoch
+	a.keys = copied
+	a.keyMu.Unlock()
+	return nil
+}
+
+// SignRequest attaches mutual HMAC-SHA256 authentication headers to req using
+// the currently active key epoch.
 func (a *Authenticator) SignRequest(req *http.Request, workerID string, bodyHashHex string, now time.Time) error {
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -97,16 +202,27 @@ func (a *Authenticator) SignRequest(req *http.Request, workerID string, bodyHash
 	}
 	nonce := hex.EncodeToString(rnd[:])
 	ts := strconv.FormatInt(now.Unix(), 10)
-	sig := a.computeSignature(req.Method, req.URL.Path, workerID, ts, nonce, bodyHashHex)
+
+	a.keyMu.RLock()
+	epoch := a.activeEpoch
+	secret := a.keys[epoch]
+	a.keyMu.RUnlock()
+	if len(secret) < minSecretLen {
+		return ErrWeakSecret
+	}
+
+	sig := computeSignature(secret, req.Method, req.URL.Path, workerID, ts, nonce, bodyHashHex)
 
 	req.Header.Set(HeaderWorkerID, workerID)
 	req.Header.Set(HeaderTimestamp, ts)
 	req.Header.Set(HeaderNonce, nonce)
 	req.Header.Set(HeaderSignature, sig)
+	req.Header.Set(HeaderKeyEpoch, strconv.FormatUint(uint64(epoch), 10))
 	return nil
 }
 
-// VerifyRequest validates HMAC signature, timestamp skew, and nonce uniqueness.
+// VerifyRequest validates HMAC signature (honoring X-Goby-Key-Epoch when present
+// or trying active then all ring keys when absent), timestamp skew, and nonce uniqueness.
 func (a *Authenticator) VerifyRequest(req *http.Request, bodyHashHex string, now time.Time) (string, error) {
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -126,8 +242,44 @@ func (a *Authenticator) VerifyRequest(req *http.Request, bodyHashHex string, now
 	if diff < -MaxClockSkew || diff > MaxClockSkew {
 		return "", ErrClockSkew
 	}
-	expected := a.computeSignature(req.Method, req.URL.Path, workerID, tsRaw, nonce, bodyHashHex)
-	if !hmac.Equal([]byte(sig), []byte(expected)) {
+
+	a.keyMu.RLock()
+	activeEpoch := a.activeEpoch
+	keys := a.keys
+	a.keyMu.RUnlock()
+
+	epochRaw := strings.TrimSpace(req.Header.Get(HeaderKeyEpoch))
+	matched := false
+	if epochRaw != "" {
+		ep64, parseErr := strconv.ParseUint(epochRaw, 10, 32)
+		if parseErr != nil || ep64 == 0 {
+			return "", ErrUnauthorized
+		}
+		secret, ok := keys[uint32(ep64)]
+		if !ok {
+			return "", ErrUnauthorized
+		}
+		expected := computeSignature(secret, req.Method, req.URL.Path, workerID, tsRaw, nonce, bodyHashHex)
+		matched = hmac.Equal([]byte(sig), []byte(expected))
+	} else {
+		if activeSecret, ok := keys[activeEpoch]; ok {
+			expected := computeSignature(activeSecret, req.Method, req.URL.Path, workerID, tsRaw, nonce, bodyHashHex)
+			matched = hmac.Equal([]byte(sig), []byte(expected))
+		}
+		if !matched {
+			for ep, secret := range keys {
+				if ep == activeEpoch {
+					continue
+				}
+				expected := computeSignature(secret, req.Method, req.URL.Path, workerID, tsRaw, nonce, bodyHashHex)
+				if hmac.Equal([]byte(sig), []byte(expected)) {
+					matched = true
+					break
+				}
+			}
+		}
+	}
+	if !matched {
 		return "", ErrUnauthorized
 	}
 
@@ -147,8 +299,8 @@ func (a *Authenticator) VerifyRequest(req *http.Request, bodyHashHex string, now
 	return workerID, nil
 }
 
-func (a *Authenticator) computeSignature(method, path, workerID, ts, nonce, bodyHashHex string) string {
-	mac := hmac.New(sha256.New, a.secret)
+func computeSignature(secret []byte, method, path, workerID, ts, nonce, bodyHashHex string) string {
+	mac := hmac.New(sha256.New, secret)
 	mac.Write([]byte("goby.worker.v2\n"))
 	mac.Write([]byte(method))
 	mac.Write([]byte("\n"))

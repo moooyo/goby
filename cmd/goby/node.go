@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -27,6 +28,7 @@ import (
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
+	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/mediaplane"
@@ -92,6 +94,7 @@ type Dependencies struct {
 	AssetResolver  mediaplane.AssetResolver
 
 	TranscodeRunner       compute.BackendRunner
+	LocalHardware         *ffmpeg.HardwareMatrix
 	SchedulerConfig       compute.SchedulerConfig
 	FallbackProber        ingest.FallbackProber
 	LibraryTargetResolver LibraryTargetResolver
@@ -121,9 +124,12 @@ type Node struct {
 	ownsBus      bool
 	ownedStorage *pgStorageCache
 
-	blobs      blob.Store
-	segments   segcache.Store
-	identity   *identity.Service
+	blobs        blob.Store
+	segments     segcache.Store
+	ticketSigner *ticket.Signer
+	workerAuth   *workerwire.Authenticator
+	localHW      ffmpeg.HardwareMatrix
+	identity     *identity.Service
 	catalog    *catalog.Service
 	playstate  *playstate.Service
 	metadata   *metadata.Service
@@ -202,6 +208,7 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 			Bucket:          cfg.S3Bucket,
 			AccessKeyID:     cfg.S3AccessKey,
 			SecretAccessKey: cfg.S3SecretKey,
+			SessionToken:    cfg.S3SessionToken,
 			UsePathStyle:    cfg.S3PathStyle,
 		})
 		if s3Err != nil {
@@ -239,12 +246,30 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 	libAdmin := &pgLibraryAdmin{pool: pools.Foreground, eventBus: pgBus, mediaRoot: cfg.MediaRoot}
 	setupLock := &pgSetupLock{pool: pools.Background}
 
+	var localHW *ffmpeg.HardwareMatrix
+	if backend := strings.ToLower(strings.TrimSpace(cfg.HWBackend)); backend != "" && backend != ffmpeg.BackendSoftware {
+		probeCtx, probeCancel := context.WithTimeout(ctx, 30*time.Second)
+		hw := compute.ProbeHardware(probeCtx, cfg.FFmpegBin, backend, cfg.HWDevice)
+		probeCancel()
+		localHW = &hw
+		logger.Info("local hardware probe complete",
+			"node_id", cfg.NodeID,
+			"requested_backend", backend,
+			"backend", hw.Backend,
+			"device", hw.DevicePath,
+			"vendor", hw.Vendor,
+			"decode_codecs", len(hw.Decode),
+			"encode_codecs", len(hw.Encode),
+		)
+	}
+
 	deps := Dependencies{
 		Logger:         logger,
 		Pools:          pools,
 		Bus:            pgBus,
 		Blobs:          blobStore,
 		Segments:       segStore,
+		LocalHardware:  localHW,
 		IdentityRepo:   identity.NewPGRepository(pools.Foreground),
 		CatalogRepo:    catalog.NewPGRepository(pools.Foreground),
 		PlaystateStore: playstate.NewPGStore(pools.Foreground),
@@ -328,19 +353,14 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 
 	signer := deps.TicketSigner
 	if signer == nil {
-		if len(cfg.TicketSecret) < minSecretBytes {
+		ring, err := ticket.ParseKeyRing(cfg.TicketKeys, cfg.TicketSecret)
+		if err != nil {
 			if ownsBus {
 				_ = eventBus.Close()
 			}
-			return nil, fmt.Errorf("goby-next: ticket signer or >=%d-byte TicketSecret is required", minSecretBytes)
+			return nil, fmt.Errorf("goby-next: init ticket key ring: %w", err)
 		}
-		var err error
-		signer, err = ticket.NewSigner(ticket.KeyRing{
-			ActiveEpoch: 1,
-			Keys: map[uint32][]byte{
-				1: []byte(cfg.TicketSecret),
-			},
-		})
+		signer, err = ticket.NewSigner(ring)
 		if err != nil {
 			if ownsBus {
 				_ = eventBus.Close()
@@ -350,9 +370,15 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 
 	workerAuth := deps.WorkerAuth
-	if workerAuth == nil && cfg.WorkerSharedSecret != "" {
-		var err error
-		workerAuth, err = workerwire.NewAuthenticator([]byte(cfg.WorkerSharedSecret))
+	if workerAuth == nil && (strings.TrimSpace(cfg.WorkerSharedKeys) != "" || cfg.WorkerSharedSecret != "") {
+		ring, err := workerwire.ParseKeyRing(cfg.WorkerSharedKeys, cfg.WorkerSharedSecret)
+		if err != nil {
+			if ownsBus {
+				_ = eventBus.Close()
+			}
+			return nil, fmt.Errorf("goby-next: init worker key ring: %w", err)
+		}
+		workerAuth, err = workerwire.NewAuthenticatorWithKeyRing(ring)
 		if err != nil {
 			if ownsBus {
 				_ = eventBus.Close()
@@ -456,10 +482,29 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	workers := compute.NewWorkerRegistry(workerRepo, eventBus, 0)
 	workers.SetClock(nowFn)
 
+	var localHW ffmpeg.HardwareMatrix
+	if deps.LocalHardware != nil {
+		localHW = *deps.LocalHardware
+	} else if backend := strings.ToLower(strings.TrimSpace(cfg.HWBackend)); backend != "" && backend != ffmpeg.BackendSoftware {
+		probeCtx, probeCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		localHW = compute.ProbeHardware(probeCtx, cfg.FFmpegBin, backend, cfg.HWDevice)
+		probeCancel()
+		logger.Info("local hardware probe complete",
+			"node_id", cfg.NodeID,
+			"requested_backend", backend,
+			"backend", localHW.Backend,
+			"device", localHW.DevicePath,
+			"vendor", localHW.Vendor,
+			"decode_codecs", len(localHW.Decode),
+			"encode_codecs", len(localHW.Encode),
+		)
+	}
+
 	tcRunner := deps.TranscodeRunner
 	if tcRunner == nil {
 		localRunner := &compute.LocalFFmpegRunner{
 			FFmpegBin: cfg.FFmpegBin,
+			Hardware:  localHW,
 		}
 		if workerAuth != nil {
 			tcRunner = &compute.HybridRunner{
@@ -525,7 +570,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	jobsRunner := jobs.NewRunner(jobQueue, eventBus, jobsCfg)
 
 	diagnostics := playback.NewDecisionLog(256)
-	serverVideoCodecs := probeLocalVideoEncoders(cfg.FFmpegBin)
+	serverVideoCodecs := mergeHardwareEncodeCodecs(probeLocalVideoEncoders(cfg.FFmpegBin), localHW)
 
 	apiV1Handler := apiv1.NewHandler(apiv1.Config{
 		NodeID:            cfg.NodeID,
@@ -635,6 +680,9 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		ownsBus:        ownsBus,
 		blobs:          blobs,
 		segments:       segments,
+		ticketSigner:   signer,
+		workerAuth:     workerAuth,
+		localHW:        localHW,
 		identity:       identitySvc,
 		catalog:        catalogSvc,
 		playstate:      playstateSvc,
@@ -769,6 +817,42 @@ func (n *Node) MediaPlane() *mediaplane.Service { return n.mediaPlane }
 
 // Scheduler returns the node's compute scheduler.
 func (n *Node) Scheduler() *compute.Scheduler { return n.scheduler }
+
+// LocalHardware returns the probed local GPU hardware matrix for single-node
+// hardware transcoding (or a software matrix when GPU acceleration is disabled).
+func (n *Node) LocalHardware() ffmpeg.HardwareMatrix { return n.localHW }
+
+// RotateTicketKeys atomically swaps the node's media capability ticket signing
+// and verification key ring for zero-downtime key-epoch rotation.
+func (n *Node) RotateTicketKeys(ring ticket.KeyRing) error {
+	if n.ticketSigner == nil {
+		return errors.New("goby-next: ticket signer is not configured")
+	}
+	return n.ticketSigner.Rotate(ring)
+}
+
+// RotateWorkerKeys atomically swaps the node's mutual HMAC worker/peer
+// authentication key ring for zero-downtime key-epoch rotation.
+func (n *Node) RotateWorkerKeys(ring workerwire.KeyRing) error {
+	if n.workerAuth == nil {
+		return errors.New("goby-next: worker authenticator is not configured")
+	}
+	return n.workerAuth.Rotate(ring)
+}
+
+func mergeHardwareEncodeCodecs(swCodecs []string, hw ffmpeg.HardwareMatrix) []string {
+	if len(hw.Encode) == 0 {
+		return swCodecs
+	}
+	merged := append([]string(nil), swCodecs...)
+	for _, capEntry := range hw.Encode {
+		c := strings.ToLower(strings.TrimSpace(capEntry.Codec))
+		if c != "" && !slices.Contains(merged, c) {
+			merged = append(merged, c)
+		}
+	}
+	return merged
+}
 
 // Start warms caches, launches background loops (playstate flush, job runner,
 // protocol adapters), and binds HTTP servers when ListenAddr / PlexListenAddr are set.
