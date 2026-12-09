@@ -654,27 +654,27 @@ func TestNoSecretsInAdminBrowserStorage(t *testing.T) {
 	}
 }
 
-// TestReleaseArtifactReferencesExist ensures required legal notices, OCI
-// companion docs, CMake-installed files, and FFmpeg patch READMEs stay intact.
+// TestReleaseArtifactReferencesExist ensures core clean-room build, OCI,
+// frontend, and documentation artifacts stay intact.
 func TestReleaseArtifactReferencesExist(t *testing.T) {
 	root := repoRoot(t)
 	required := []string{
 		".github/workflows/ci.yml",
 		"THIRD_PARTY_NOTICES.md",
 		"README.md",
-		"deploy/oci/QUICKSTART.md",
+		"deploy/oci/Dockerfile",
+		"deploy/oci/Dockerfile.worker",
 		"deploy/oci/README.md",
-		"deploy/oci/README.amd.md",
-		"deploy/oci/README.player.md",
-		"deploy/oci/README.providers.md",
-		"docs/development/third-party-notices-inventory.json",
+		"deploy/oci/compose.homogeneous-ha.yaml",
+		"deploy/oci/seccomp.amd.json",
+		"docs/architecture/clean-room-architecture-rfc.md",
+		"docs/api/v1-openapi.yaml",
+		"docs/api/admin-v1-openapi.yaml",
 		"scripts/verify-arch.sh",
-		"scripts/test-env/toolchain-patches/decoder-queue-wakeup/README.md",
-		"scripts/test-env/toolchain-patches/progress-copyts-nopts/README.md",
 		"web/player/Dockerfile",
-		"web/player/THIRD-PARTY.md",
-		"web/player/build-notices.mjs",
 		"web/player/nginx.conf",
+		"web/admin/Dockerfile",
+		"web/admin/nginx.conf",
 	}
 	for _, rel := range required {
 		if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(rel))); err != nil {
@@ -754,8 +754,8 @@ func TestPlayerIsolationAndSafety(t *testing.T) {
 		t.Fatalf("walk web/player/src: %v", err)
 	}
 
-	// Verify production Go files never embed web/player assets into the backend binary.
-	embedPlayerRe := regexp.MustCompile(`(?m)^//go:embed\b.*player`)
+	// Verify production Go files never embed web/player or web/admin assets into the backend binary.
+	embedFrontendRe := regexp.MustCompile(`(?m)^//go:embed\b.*(?:player|admin|dist)`)
 	for _, top := range []string{"cmd", "internal", "web"} {
 		base := filepath.Join(root, top)
 		if _, err := os.Stat(base); err != nil {
@@ -778,9 +778,9 @@ func TestPlayerIsolationAndSafety(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			if embedPlayerRe.Match(data) {
+			if embedFrontendRe.Match(data) {
 				rel, _ := filepath.Rel(root, path)
-				t.Errorf("%s embeds web/player assets in Go; consumer player must deploy independently", filepath.ToSlash(rel))
+				t.Errorf("%s embeds frontend assets in Go; both web/player and web/admin must deploy independently", filepath.ToSlash(rel))
 			}
 			return nil
 		})

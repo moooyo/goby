@@ -4,7 +4,7 @@ import { frontendContributions } from './build/frontend-contributions.ts';
 
 export default defineConfig({
   plugins: [react(), frontendContributions()],
-  base: '/admin/',
+  base: '/',
   build: {
     outDir: 'dist',
     emptyOutDir: true,

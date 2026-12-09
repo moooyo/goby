@@ -29,11 +29,13 @@ type PGBus struct {
 }
 
 // NewPGBus starts a background LISTEN loop on pool and returns a distributed Bus.
-func NewPGBus(ctx context.Context, pool *pgxpool.Pool, nodeID string) (*PGBus, error) {
+// The listener lifecycle is owned by the PGBus and terminated by Close(), rather
+// than being tied to a short-lived startup context.
+func NewPGBus(_ context.Context, pool *pgxpool.Pool, nodeID string) (*PGBus, error) {
 	if pool == nil {
 		return nil, errors.New("bus: nil pgxpool")
 	}
-	runCtx, cancel := context.WithCancel(ctx)
+	runCtx, cancel := context.WithCancel(context.Background())
 	b := &PGBus{
 		pool:   pool,
 		nodeID: nodeID,

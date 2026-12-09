@@ -1,11 +1,11 @@
-# Goby Clean-Room Architecture (RFC v1.2) — Homogeneous Multi-Node HA Topology
+# Goby Clean-Room Architecture (RFC v1.2) — Homogeneous Multi-Node & Standalone Frontend Compose
 #
-# Three stateless/minimal components:
-#   1. postgres:    PostgreSQL 17 (normalized ~20-table OLTP + SKIP LOCKED jobs + LISTEN/NOTIFY)
-#   2. goby:        Homogeneous stateless nodes (replicas: 2; identical config, no leader role split)
-#                   Each node serves /api/v1, /admin/v1, /media/v1, optional compat/emby (:8096),
-#                   optional compat/plex (:32400), sharded CQRS index, and SKIP LOCKED background jobs.
-#   3. goby-worker: Optional stateless GPU/CPU Demux-at-Edge transcode pool (zero DB, zero media mounts)
+# Components:
+#   - postgres:    PostgreSQL 17 (21 normalized tables + SKIP LOCKED jobs + LISTEN/NOTIFY)
+#   - goby:        Homogeneous stateless nodes (set GOBY_REPLICAS=1 for single-node, >=2 for HA)
+#   - goby-worker: Optional stateless GPU/CPU Demux-at-Edge transcode pool (zero DB, zero media mounts)
+#   - goby-player: Standalone protocol-neutral consumer player SPA (/api/v1 + /media/v1 only)
+#   - goby-admin:  Standalone administrator SPA (/admin/v1 + /api/v1/auth only)
 
 services:
   postgres:
@@ -49,8 +49,10 @@ services:
       start_period: 10s
 
   goby:
-    image: ${GOBY_OCI_IMAGE:?Set the verified local Goby OCI image reference}
-    pull_policy: never
+    build:
+      context: ../..
+      dockerfile: deploy/oci/Dockerfile
+    image: ${GOBY_OCI_IMAGE:-goby:local}
     user: "10001:10001"
     init: true
     read_only: true
@@ -62,7 +64,7 @@ services:
     stop_grace_period: 2m
     restart: unless-stopped
     deploy:
-      replicas: ${GOBY_REPLICAS:-2}
+      replicas: ${GOBY_REPLICAS:-1}
     cpus: ${GOBY_CPU_LIMIT:-2.0}
     mem_limit: ${GOBY_MEMORY_LIMIT:-2g}
     memswap_limit: ${GOBY_MEMORY_LIMIT:-2g}
@@ -72,9 +74,9 @@ services:
         condition: service_healthy
     environment:
       GOBY_LISTEN: ":8096"
-      GOBY_PLEX_LISTEN: ${GOBY_PLEX_LISTEN:-":32400"}
-      GOBY_ENABLE_EMBY: ${GOBY_ENABLE_EMBY:-"true"}
-      GOBY_ENABLE_PLEX: ${GOBY_ENABLE_PLEX:-"false"}
+      GOBY_PLEX_LISTEN: "${GOBY_PLEX_LISTEN:-:32400}"
+      GOBY_ENABLE_EMBY: "${GOBY_ENABLE_EMBY:-true}"
+      GOBY_ENABLE_PLEX: "${GOBY_ENABLE_PLEX:-false}"
       GOBY_DATABASE_URL: "postgres://${GOBY_POSTGRES_USER:-goby}:${GOBY_POSTGRES_PASSWORD:?Set a private PostgreSQL password}@postgres:5432/${GOBY_POSTGRES_DB:-goby}?sslmode=disable"
       GOBY_TICKET_SECRET: ${GOBY_TICKET_SECRET:?Set a shared 32+ byte ticket secret}
       GOBY_WORKER_SHARED_SECRET: ${GOBY_WORKER_SHARED_SECRET:?Set a shared 32+ byte worker HMAC secret}
@@ -82,7 +84,7 @@ services:
       GOBY_BLOB_DIR: /var/lib/goby/blobs
       GOBY_SEGCACHE_MAX_MB: ${GOBY_SEGCACHE_MAX_MB:-256}
       GOBY_CQRS_MAX_MB: ${GOBY_CQRS_MAX_MB:-256}
-      GOBY_FFMPEG: /opt/ffmpeg/9.0.1/bin/ffmpeg
+      GOBY_FFMPEG: ${GOBY_FFMPEG:-ffmpeg}
     expose:
       - "8096"
       - "32400"
@@ -109,6 +111,9 @@ services:
       start_period: 10s
 
   goby-worker:
+    build:
+      context: ../..
+      dockerfile: deploy/oci/Dockerfile.worker
     image: ${GOBY_WORKER_IMAGE:-goby-worker:local}
     user: "10001:10001"
     init: true
@@ -150,6 +155,56 @@ services:
       timeout: 5s
       retries: 6
       start_period: 10s
+
+  goby-player:
+    build:
+      context: ../../web
+      dockerfile: player/Dockerfile
+    image: ${GOBY_PLAYER_IMAGE:-goby-player:local}
+    user: "101:101"
+    init: true
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    depends_on:
+      goby:
+        condition: service_healthy
+    environment:
+      GOBY_API_UPSTREAM: http://goby:8096
+    ports:
+      - "127.0.0.1:${GOBY_PLAYER_PORT:-8080}:8080/tcp"
+    networks:
+      - goby-edge
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=33554432,mode=0700,uid=101,gid=101
+
+  goby-admin:
+    build:
+      context: ../../web
+      dockerfile: admin/Dockerfile
+    image: ${GOBY_ADMIN_IMAGE:-goby-admin:local}
+    user: "101:101"
+    init: true
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    depends_on:
+      goby:
+        condition: service_healthy
+    environment:
+      GOBY_API_UPSTREAM: http://goby:8096
+    ports:
+      - "127.0.0.1:${GOBY_ADMIN_PORT:-8081}:8080/tcp"
+    networks:
+      - goby-edge
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=33554432,mode=0700,uid=101,gid=101
 
 networks:
   goby-edge:

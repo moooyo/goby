@@ -547,7 +547,7 @@ func (n *Node) registerJobHandlers(targetResolver LibraryTargetResolver, liveBlo
 		if err != nil {
 			return err
 		}
-		if payload.Force && stats.Upserted == 0 && stats.MarkedMissing == 0 {
+		if payload.Force || stats.Upserted > 0 || stats.MarkedMissing > 0 {
 			_ = n.catalog.RefreshLibrary(ctx, payload.LibraryID)
 		}
 		return nil

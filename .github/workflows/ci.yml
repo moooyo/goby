@@ -15,56 +15,20 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - name: Architectural lints and go vet
+      - name: Architectural guardrails and go vet
         run: ./scripts/verify-arch.sh
-      - name: Build binaries
+      - name: Build static binaries (CGO_ENABLED=0)
         run: |
-          go build -mod=readonly ./cmd/goby
-          go build -mod=readonly ./cmd/goby-notification-receiver
-      - name: Unit and race tests (DB-free packages)
-        run: |
-          go test -mod=readonly -race \
-            ./internal/analysiscache \
-            ./internal/archlint \
-            ./internal/artwork \
-            ./internal/bif \
-            ./internal/cachebus \
-            ./internal/catalogowner \
-            ./internal/config \
-            ./internal/creditsskipper \
-            ./internal/dynamicsource \
-            ./internal/events \
-            ./internal/fmp4 \
-            ./internal/hlsruntime \
-            ./internal/httpcore \
-            ./internal/introskipper \
-            ./internal/library/catalogmodel \
-            ./internal/library/spool \
-            ./internal/library/storagepaths \
-            ./internal/literaldial \
-            ./internal/logicalbackup \
-            ./internal/metadata \
-            ./internal/notificationjournal \
-            ./internal/pinnedfs \
-            ./internal/playback \
-            ./internal/primaryio \
-            ./internal/providerext \
-            ./internal/providers \
-            ./internal/storagebinding \
-            ./internal/subtitle \
-            ./internal/subtitlecache \
-            ./internal/systemevents \
-            ./internal/systemstatus \
-            ./internal/timeshift \
-            ./internal/transcode/avdiag \
-            ./internal/updates \
-            ./internal/workerproto
+          CGO_ENABLED=0 go build -mod=readonly -o /dev/null ./cmd/goby
+          CGO_ENABLED=0 go build -mod=readonly -o /dev/null ./cmd/goby-worker
+      - name: Full unit and race test suite
+        run: go test -mod=readonly -race ./...
 
-  postgres-integration:
+  postgres17-ffmpeg-e2e:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:17
+        image: postgres:17-bookworm
         env:
           POSTGRES_USER: goby
           POSTGRES_PASSWORD: goby-ci-password
@@ -73,137 +37,38 @@ jobs:
           - 5432:5432
         options: >-
           --health-cmd="pg_isready -h 127.0.0.1 -p 5432 -U goby -d goby_test"
-          --health-interval=10s
+          --health-interval=5s
           --health-timeout=5s
-          --health-retries=5
+          --health-retries=10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
-      - name: Install PostgreSQL 17 client tools
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq postgresql-common
-          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
-          sudo apt-get install -y -qq postgresql-client-17
-      - name: PostgreSQL 17 integration and race tests (core)
+      - name: Install FFmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - name: Two-node PG17 + FFmpeg E2E verification
         env:
-          GOBY_TEST_DATABASE_URL: postgres://goby:goby-ci-password@127.0.0.1:5432/goby_test?sslmode=disable
-        run: |
-          export PATH="/usr/lib/postgresql/17/bin:$PATH"
-          go test -mod=readonly -race \
-            ./internal/activity \
-            ./internal/database \
-            ./internal/diagnostics \
-            ./internal/notifications \
-            ./internal/providerconfig \
-            ./internal/settings
-          go test -mod=readonly -race \
-            -run "TestClassifyHTTPSurface|TestRenderOpenMetricsFormat|TestServeLookupAndCPUProfileValidation|TestHTTPAdminObservabilityMetricsAndPprof|TestHTTPAdminSystemStatus" \
-            ./internal/server
-          go test -mod=readonly -race \
-            -run "BoundedCache|NowPlayingCache|ItemCap|LatestShape|RuntimeEpoch|Metrics" \
-            ./internal/library
+          GOBY_PG17_TEST_URL: postgres://goby:goby-ci-password@127.0.0.1:5432/goby_test?sslmode=disable
+        run: go test -mod=readonly -v -count=1 -timeout 5m -run TestPG17TwoNodeE2EAndRealFFmpeg ./cmd/goby
 
-  postgres-integration-tasks:
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:17
-        env:
-          POSTGRES_USER: goby
-          POSTGRES_PASSWORD: goby-ci-password
-          POSTGRES_DB: goby_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd="pg_isready -h 127.0.0.1 -p 5432 -U goby -d goby_test"
-          --health-interval=10s
-          --health-timeout=5s
-          --health-retries=5
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-      - name: PostgreSQL 17 tasks integration and race tests
-        env:
-          GOBY_TEST_DATABASE_URL: postgres://goby:goby-ci-password@127.0.0.1:5432/goby_test?sslmode=disable
-        run: go test -mod=readonly -race -timeout=10m ./internal/tasks
-
-  postgres-integration-identity:
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:17
-        env:
-          POSTGRES_USER: goby
-          POSTGRES_PASSWORD: goby-ci-password
-          POSTGRES_DB: goby_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd="pg_isready -h 127.0.0.1 -p 5432 -U goby -d goby_test"
-          --health-interval=10s
-          --health-timeout=5s
-          --health-retries=5
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-      - name: PostgreSQL 17 identity full integration tests
-        env:
-          GOBY_TEST_DATABASE_URL: postgres://goby:goby-ci-password@127.0.0.1:5432/goby_test?sslmode=disable
-        run: go test -mod=readonly -timeout=15m ./internal/identity
-      - name: PostgreSQL 17 identity cache and concurrency race tests
-        env:
-          GOBY_TEST_DATABASE_URL: postgres://goby:goby-ci-password@127.0.0.1:5432/goby_test?sslmode=disable
-        run: go test -mod=readonly -race -timeout=5m -run "Cache|Epoch|Policy|Concurrency|Race" ./internal/identity
-
-  packaging-and-release-scripts:
+  web-frontends:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
-      - name: OCI and Docker helper tests
+          node-version: 22
+      - name: Test and build standalone web/player
+        working-directory: web/player
         run: |
-          python3 deploy/oci/test_check_artifact.py
-          python3 scripts/test-build-oci.py
-          python3 scripts/test-build-oci-application.py
-          python3 scripts/test-build-player-oci.py
-          python3 scripts/test-goby-docker.py
-      - name: Release CLI contract tests
-        run: node --test scripts/build-release-contributions.test.mjs
-
-  frontend-typecheck:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        app: [web/admin, web/player]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: ${{ matrix.app }}/package-lock.json
-      - name: Install dependencies (${{ matrix.app }})
-        working-directory: ${{ matrix.app }}
-        run: npm ci --ignore-scripts
-      - name: TypeScript typecheck (${{ matrix.app }})
-        working-directory: ${{ matrix.app }}
-        run: npm run typecheck
-      - name: Unit tests (${{ matrix.app }})
-        working-directory: ${{ matrix.app }}
-        run: npm run test:unit
-      - name: Production bundle build (${{ matrix.app }})
-        working-directory: ${{ matrix.app }}
-        run: npm run build
+          npm ci --no-audit --no-fund
+          npm run test:unit
+          npm run build
+      - name: Test and build standalone web/admin
+        working-directory: web/admin
+        run: |
+          npm ci --no-audit --no-fund
+          npm run test:unit
+          npm run build

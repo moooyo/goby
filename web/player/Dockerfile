@@ -1,28 +1,26 @@
-# Build the player separately from the Go application and administrator assets.
-# Release tooling can supply digest-pinned images through these build arguments.
-ARG NODE_IMAGE=node:24-alpine
+# Standalone hardened rootless OCI image for the Goby Consumer Player SPA.
+# Build with context `web/` so `shared/` is included cleanly:
+#   docker build -f web/player/Dockerfile web/
+ARG NODE_IMAGE=node:22-alpine
 ARG NGINX_IMAGE=nginxinc/nginx-unprivileged:1.29-alpine
-ARG SOURCE_DATE_EPOCH=0
 
 FROM ${NODE_IMAGE} AS build
+WORKDIR /app
+COPY shared ./shared
+COPY player/package.json player/package-lock.json ./player/
 WORKDIR /app/player
-COPY package.json package-lock.json ./
-RUN npm ci
-COPY . .
-RUN if [ -d shared ] && [ ! -f /app/shared/tokens.css ]; then mkdir -p /app/shared && cp -r shared/. /app/shared/; fi && GOMAXPROCS=2 npm run build && node build-notices.mjs
+RUN npm ci --no-audit --no-fund
+COPY player ./
+RUN GOMAXPROCS=2 npm run build
 
 FROM ${NGINX_IMAGE} AS runtime
-ARG GOBY_PLAYER_REVISION=local
-ARG GOBY_PLAYER_SOURCE_SHA256=unrecorded
-LABEL org.opencontainers.image.title="Goby Player" \
-    org.opencontainers.image.revision=${GOBY_PLAYER_REVISION} \
-    io.goby.player.source.sha256=${GOBY_PLAYER_SOURCE_SHA256}
+LABEL org.opencontainers.image.title="Goby Player"
 ENV GOBY_API_UPSTREAM=http://goby:8096 \
     NGINX_ENVSUBST_FILTER="^GOBY_API_UPSTREAM$" \
     NGINX_ENVSUBST_OUTPUT_DIR=/tmp
-COPY nginx.conf /etc/nginx/templates/nginx.conf.template
+COPY player/nginx.conf /etc/nginx/templates/nginx.conf.template
 COPY --from=build /app/player/dist /usr/share/nginx/html
-COPY --from=build /app/player/notices /usr/share/doc/goby-player
+COPY --from=build /app/player/THIRD-PARTY.md /usr/share/doc/goby-player/THIRD-PARTY.md
 USER 101:101
 EXPOSE 8080
 STOPSIGNAL SIGQUIT
