@@ -646,6 +646,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			Blobs:             blobs,
 			Bus:               eventBus,
 			Diagnostics:       diagnostics,
+			ReleaseSession:    scheduler.ReleaseSession,
 			Now:               nowFn,
 		})
 		embyHandler = embyAdapter.Handler()
@@ -685,6 +686,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			Playstate:         playstateSvc,
 			MediaPlane:        mediaPlaneSvc,
 			Diagnostics:       diagnostics,
+			ReleaseSession:    scheduler.ReleaseSession,
 			AssetLibraryID:    assetLibFn,
 			AssetItemID:       assetItemFn,
 			Now:               nowFn,
