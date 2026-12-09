@@ -2,17 +2,22 @@ package compute
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
+
+var schedulerNodeSeq atomic.Uint64
 
 const (
 	// ModeAudioCMAF executes Tier 2 Demuxed Hybrid audio-only CMAF transcoding.
@@ -139,14 +144,24 @@ type BackendRunner interface {
 	RunStream(ctx context.Context, req SegmentRequest, emit func(segIndex int, data []byte) error) error
 }
 
-// SchedulerConfig configures capacity governance, seek debouncing, and
-// lookahead backpressure for Scheduler.
+// SchedulerConfig configures capacity governance, seek debouncing,
+// lookahead backpressure, and optional cross-node seek preemption for Scheduler.
 type SchedulerConfig struct {
 	MaxPoolSlots      int           // defaults to 8
 	QueueTimeout      time.Duration // defaults to 2s
 	SeekDebounce      time.Duration // defaults to 100ms; negative disables debounce
 	LookaheadSegments int           // defaults to 6 (24s on 4s grid)
 	IdleTimeout       time.Duration // defaults to 30s; negative disables idle expiry
+	EventBus          bus.Bus       // optional cross-node event bus for bus.TopicSeekPreempt
+	NodeID            string        // local node identifier to ignore self-originated seek.preempt events
+}
+
+type seekPreemptEvent struct {
+	NodeID        string `json:"node_id"`
+	SessionID     int64  `json:"session_id"`
+	StreamKey     string `json:"stream_key"`
+	TargetSegment int    `json:"target_segment"`
+	Gen           uint64 `json:"gen"`
 }
 
 // SchedulerStats captures point-in-time scheduler utilization and event counters.
@@ -167,6 +182,10 @@ type streamIdentity struct {
 	profileHash   string
 	track         string
 	mode          string
+}
+
+func (k streamIdentity) String() string {
+	return fmt.Sprintf("%d:%d:%s:%s:%s", k.assetID, k.mediaRevision, k.profileHash, k.track, k.mode)
 }
 
 type activeStream struct {
@@ -320,17 +339,20 @@ type Scheduler struct {
 	runner BackendRunner
 	cache  segcache.Store
 	cfg    SchedulerConfig
+	nodeID string
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
 
-	poolSem chan struct{}
+	poolSem      chan struct{}
+	preemptPubCh chan seekPreemptEvent
 
-	mu       sync.Mutex
-	closed   bool
-	sessions map[int64]*sessionState
-	byStream map[streamIdentity]map[*activeStream]struct{}
-	starting map[segcache.SegmentKey]chan struct{}
+	mu           sync.Mutex
+	closed       bool
+	unsubPreempt func()
+	sessions     map[int64]*sessionState
+	byStream     map[streamIdentity]map[*activeStream]struct{}
+	starting     map[segcache.SegmentKey]chan struct{}
 
 	wg sync.WaitGroup
 
@@ -371,19 +393,31 @@ func NewScheduler(runner BackendRunner, cache segcache.Store, cfg SchedulerConfi
 	} else if cfg.IdleTimeout < 0 {
 		cfg.IdleTimeout = 0
 	}
+	nodeID := strings.TrimSpace(cfg.NodeID)
+	if nodeID == "" {
+		nodeID = fmt.Sprintf("sched-%d", schedulerNodeSeq.Add(1))
+	}
 
 	baseCtx, baseCancel := context.WithCancel(context.Background())
-	return &Scheduler{
+	s := &Scheduler{
 		runner:     runner,
 		cache:      cache,
 		cfg:        cfg,
+		nodeID:     nodeID,
 		baseCtx:    baseCtx,
 		baseCancel: baseCancel,
 		poolSem:    make(chan struct{}, cfg.MaxPoolSlots),
 		sessions:   make(map[int64]*sessionState),
 		byStream:   make(map[streamIdentity]map[*activeStream]struct{}),
 		starting:   make(map[segcache.SegmentKey]chan struct{}),
-	}, nil
+	}
+	if cfg.EventBus != nil {
+		s.preemptPubCh = make(chan seekPreemptEvent, 64)
+		s.unsubPreempt = cfg.EventBus.Subscribe(bus.TopicSeekPreempt, s.handleSeekPreemptEvent)
+		s.wg.Add(1)
+		go s.runPreemptPublisher()
+	}
+	return s, nil
 }
 
 // FetchSegment returns the requested CMAF init (-1) or media (>=0) segment,
@@ -547,6 +581,17 @@ func (s *Scheduler) FetchSegment(ctx context.Context, rawReq SegmentRequest) ([]
 			s.starting[key] = myStartCh
 		}
 		s.mu.Unlock()
+
+		// Notify peer nodes immediately (non-blocking) so any obsolete stream
+		// for this session on another node is preempted in milliseconds instead
+		// of occupying a compute slot until IdleTimeout.
+		s.publishSeekPreempt(seekPreemptEvent{
+			NodeID:        s.nodeID,
+			SessionID:     req.SessionID,
+			StreamKey:     sKey.String(),
+			TargetSegment: normalizedStartSeg,
+			Gen:           myGen,
+		})
 
 		releaseStartSignal := func() {
 			if myStartCh == nil {
@@ -737,8 +782,41 @@ func (s *Scheduler) ReleaseSession(sessionID int64) {
 	}
 }
 
-// Close cancels all active streams, waits for every runner goroutine to exit,
-// and releases all compute pool slots.
+// AcquireDirectSlot reserves one compute slot from the shared hardware/transcode
+// pool for a direct non-windowed stream (such as progressive transcoding).
+// Callers must invoke the returned release function when the stream ends.
+func (s *Scheduler) AcquireDirectSlot(ctx context.Context) (func(), error) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, ErrSchedulerClosed
+	}
+	s.mu.Unlock()
+
+	acquired, err := s.acquireSlot(ctx, nil)
+	if !acquired {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	if s.closed {
+		<-s.poolSem
+		s.mu.Unlock()
+		return nil, ErrSchedulerClosed
+	}
+	s.mu.Unlock()
+
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			<-s.poolSem
+		})
+	}
+	return release, nil
+}
+
+// Close cancels all active streams, detaches bus subscriptions, waits for every
+// runner goroutine to exit, and releases all compute pool slots.
 func (s *Scheduler) Close() error {
 	s.mu.Lock()
 	if s.closed {
@@ -747,6 +825,8 @@ func (s *Scheduler) Close() error {
 		return nil
 	}
 	s.closed = true
+	unsub := s.unsubPreempt
+	s.unsubPreempt = nil
 	for _, sess := range s.sessions {
 		sess.gen++
 		close(sess.genCh)
@@ -765,9 +845,93 @@ func (s *Scheduler) Close() error {
 	}
 	s.mu.Unlock()
 
+	if unsub != nil {
+		unsub()
+	}
 	s.baseCancel()
 	s.wg.Wait()
 	return nil
+}
+
+func (s *Scheduler) publishSeekPreempt(ev seekPreemptEvent) {
+	if s.preemptPubCh == nil || ev.SessionID == 0 {
+		return
+	}
+	select {
+	case s.preemptPubCh <- ev:
+	default:
+	}
+}
+
+func (s *Scheduler) runPreemptPublisher() {
+	defer s.wg.Done()
+	for {
+		select {
+		case <-s.baseCtx.Done():
+			return
+		case ev := <-s.preemptPubCh:
+			pubCtx, cancel := context.WithTimeout(s.baseCtx, 2*time.Second)
+			_ = s.cfg.EventBus.Publish(pubCtx, bus.TopicSeekPreempt, ev)
+			cancel()
+		}
+	}
+}
+
+func (s *Scheduler) handleSeekPreemptEvent(_ context.Context, ev bus.Event) {
+	if len(ev.Payload) == 0 {
+		return
+	}
+	var pe seekPreemptEvent
+	if err := json.Unmarshal(ev.Payload, &pe); err != nil {
+		return
+	}
+	if pe.SessionID == 0 || pe.NodeID == "" || pe.NodeID == s.nodeID {
+		return
+	}
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	sess := s.sessions[pe.SessionID]
+	if sess == nil {
+		s.mu.Unlock()
+		return
+	}
+
+	preemptStream := false
+	if sess.stream != nil {
+		if sess.stream.streamKey.String() != pe.StreamKey ||
+			!sess.stream.covers(pe.TargetSegment, s.cfg.LookaheadSegments) {
+			preemptStream = true
+		}
+	}
+	preemptPending := false
+	if sess.pendingStartCh != nil {
+		if sess.pendingStreamKey.String() != pe.StreamKey ||
+			(pe.TargetSegment >= 0 && (pe.TargetSegment < sess.pendingStartSeg || pe.TargetSegment > sess.pendingStartSeg+s.cfg.LookaheadSegments)) {
+			preemptPending = true
+		}
+	}
+	if !preemptStream && !preemptPending {
+		s.mu.Unlock()
+		return
+	}
+
+	if preemptPending {
+		sess.gen++
+		close(sess.genCh)
+		sess.genCh = make(chan struct{})
+		close(sess.pendingStartCh)
+		sess.pendingStartCh = nil
+	}
+	if preemptStream && sess.stream != nil {
+		sess.stream.markPreempted()
+		sess.stream.cancel()
+		s.preemptions.Add(1)
+	}
+	s.mu.Unlock()
 }
 
 // Stats returns a point-in-time snapshot of scheduler utilization and counters.

@@ -160,6 +160,15 @@ type TranscodeProvider interface {
 	ServeProgressive(ctx context.Context, w http.ResponseWriter, r *http.Request, req ProgressiveRequest) error
 }
 
+// segmentCachingTranscoder is optionally implemented by TranscodeProvider
+// adapters (such as compute.Scheduler) that populate the shared segcache.Store
+// and coalesce concurrent in-flight requests internally. When CachesSegments
+// returns true, Service checks segcache.Get first and invokes EnsureSegment
+// directly on miss to avoid duplicate Put / S3 upload writes.
+type segmentCachingTranscoder interface {
+	CachesSegments() bool
+}
+
 // RevocationChecker checks whether signed capability ticket claims have been
 // invalidated in memory. Directly satisfied by *identity.RevocationCache.
 type RevocationChecker interface {

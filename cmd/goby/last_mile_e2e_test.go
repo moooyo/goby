@@ -913,4 +913,286 @@ func TestNodePeriodicBlobGCScheduler(t *testing.T) {
 	t.Fatalf("timed out waiting for periodic KindBlobGC to reclaim aged orphan (listed=%d)", listed.Load())
 }
 
+type staticRunnerFunc func(ctx context.Context, req compute.SegmentRequest, emit func(segIndex int, data []byte) error) error
+
+func (f staticRunnerFunc) RunStream(ctx context.Context, req compute.SegmentRequest, emit func(segIndex int, data []byte) error) error {
+	return f(ctx, req, emit)
+}
+
+type countingSegCache struct {
+	segcache.Store
+	mu           sync.Mutex
+	puts         map[segcache.SegmentKey]int
+	getOrCompute int
+}
+
+func (c *countingSegCache) Put(ctx context.Context, key segcache.SegmentKey, data []byte) error {
+	c.mu.Lock()
+	c.puts[key]++
+	c.mu.Unlock()
+	return c.Store.Put(ctx, key, data)
+}
+
+func (c *countingSegCache) GetOrCompute(ctx context.Context, key segcache.SegmentKey, computeFn func(context.Context) ([]byte, error)) ([]byte, error) {
+	c.mu.Lock()
+	c.getOrCompute++
+	c.mu.Unlock()
+	return c.Store.GetOrCompute(ctx, key, func(cctx context.Context) ([]byte, error) {
+		data, err := computeFn(cctx)
+		if err == nil && len(data) > 0 {
+			c.mu.Lock()
+			c.puts[key]++
+			c.mu.Unlock()
+		}
+		return data, err
+	})
+}
+
+type singleAssetResolver struct {
+	asset   mediaplane.AssetMeta
+	backend storage.Backend
+}
+
+func (r singleAssetResolver) ResolveAsset(_ context.Context, assetID int64) (mediaplane.AssetMeta, storage.Backend, error) {
+	if assetID != r.asset.AssetID {
+		return mediaplane.AssetMeta{}, nil, mediaplane.ErrAssetNotFound
+	}
+	return r.asset, r.backend, nil
+}
+
+func TestProgressiveSlotGovernanceHardwarePropagationAndClusterCodecs(t *testing.T) {
+	ctx := context.Background()
+	ring, err := segcache.NewRingStore(4<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	sched, err := compute.NewScheduler(
+		staticRunnerFunc(func(context.Context, compute.SegmentRequest, func(int, []byte) error) error { return nil }),
+		ring,
+		compute.SchedulerConfig{
+			MaxPoolSlots: 1,
+			QueueTimeout: 30 * time.Millisecond,
+		},
+	)
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer sched.Close()
+
+	adapter := &schedulerTranscodeAdapter{
+		scheduler: sched,
+		ffmpegBin: "/nonexistent-ffmpeg",
+	}
+
+	// 1. Saturate the single pool slot -> ServeProgressive must return poolBusyError (503).
+	release, err := sched.AcquireDirectSlot(ctx)
+	if err != nil {
+		t.Fatalf("AcquireDirectSlot: %v", err)
+	}
+	defer release()
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/progressive", nil)
+	progErr := adapter.ServeProgressive(ctx, rec, req, mediaplane.ProgressiveRequest{
+		Asset:       mediaplane.AssetMeta{AssetID: 1, RelPath: "movie.mkv"},
+		ProfileHash: "1080p-h264",
+		Container:   "mp4",
+	})
+	if !errors.Is(progErr, compute.ErrPoolBusy) {
+		t.Fatalf("expected ErrPoolBusy when progressive pool saturated, got %v", progErr)
+	}
+	var pe interface{ PoolExhausted() bool }
+	if !errors.As(progErr, &pe) || !pe.PoolExhausted() {
+		t.Fatalf("expected ServeProgressive error to implement PoolExhausted() for HTTP 503 mapping, got %T", progErr)
+	}
+
+	// 2. Local hardware matrix propagates into ProgressiveSpec.Hardware and FFmpeg args.
+	vaapiHW := ffmpeg.HardwareMatrix{
+		Backend:    ffmpeg.BackendVAAPI,
+		Vendor:     ffmpeg.VendorAMD,
+		DevicePath: "/dev/dri/renderD128",
+		Decode:     []ffmpeg.CodecCap{{Codec: "hevc", MaxBitDepth: 10, Chroma: []string{ffmpeg.Chroma420}}},
+		Encode:     []ffmpeg.CodecCap{{Codec: "h264", MaxBitDepth: 8}},
+		Filters:    ffmpeg.FilterCap{ScaleVAAPI: true},
+	}
+	adapter.SetLocalHardware(vaapiHW)
+	spec := adapter.buildProgressiveSpec("/tmp/demo.mkv", "mp4", mediaplane.ProgressiveRequest{
+		Asset: mediaplane.AssetMeta{
+			AssetID: 1,
+			RelPath: "demo.mkv",
+			Video:   &mediaplane.VideoTrackMeta{Index: 0, Codec: "hevc", BitDepth: 10, Chroma: ffmpeg.Chroma420},
+		},
+		AudioTrackIdx: 1,
+		ProfileHash:   "1080p-h264",
+		Container:     "mp4",
+	})
+	if spec.Hardware.Backend != ffmpeg.BackendVAAPI || spec.Hardware.DevicePath != "/dev/dri/renderD128" {
+		t.Fatalf("expected localHW propagated into ProgressiveSpec.Hardware, got %+v", spec.Hardware)
+	}
+	args, err := ffmpeg.BuildProgressiveArgs(spec)
+	if err != nil {
+		t.Fatalf("BuildProgressiveArgs with VAAPI hardware: %v", err)
+	}
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "h264_vaapi") {
+		t.Fatalf("expected VAAPI hardware encoder in progressive FFmpeg args, got: %s", joined)
+	}
+
+	// 3. probeServerVideoCodecs unions active remote GPU workers with local encoders
+	// even when local ffmpeg binary is unavailable.
+	reg := compute.NewWorkerRegistry(compute.NewMemoryWorkerRepo(), nil, time.Minute)
+	defer reg.Close()
+	if err := reg.Heartbeat(ctx, compute.WorkerRecord{
+		WorkerID:     "gpu-amd",
+		AdvertiseURL: "http://10.0.0.10:8098",
+		Capabilities: ffmpeg.HardwareMatrix{
+			Backend: ffmpeg.BackendVAAPI,
+			Encode:  []ffmpeg.CodecCap{{Codec: "h264", MaxBitDepth: 8}, {Codec: "hevc", MaxBitDepth: 10}},
+		},
+		EncodeSlots: 4,
+		FreeSlots:   4,
+	}); err != nil {
+		t.Fatalf("Heartbeat gpu-amd: %v", err)
+	}
+	if err := reg.Heartbeat(ctx, compute.WorkerRecord{
+		WorkerID:     "gpu-intel",
+		AdvertiseURL: "http://10.0.0.11:8098",
+		Capabilities: ffmpeg.HardwareMatrix{
+			Backend: ffmpeg.BackendVAAPI,
+			Encode:  []ffmpeg.CodecCap{{Codec: "av1", MaxBitDepth: 10}},
+		},
+		EncodeSlots: 4,
+		FreeSlots:   4,
+	}); err != nil {
+		t.Fatalf("Heartbeat gpu-intel: %v", err)
+	}
+	codecs := probeServerVideoCodecs(ctx, "/nonexistent-ffmpeg", reg)
+	if strings.Join(codecs, ",") != "h264,hevc,av1" {
+		t.Fatalf("probeServerVideoCodecs = %v, want [h264 hevc av1]", codecs)
+	}
+	if err := reg.MarkDraining(ctx, "gpu-intel", true); err != nil {
+		t.Fatalf("MarkDraining: %v", err)
+	}
+	codecsAfterDrain := probeServerVideoCodecs(ctx, "/nonexistent-ffmpeg", reg)
+	if strings.Join(codecsAfterDrain, ",") != "h264,hevc" {
+		t.Fatalf("probeServerVideoCodecs after drain = %v, want [h264 hevc]", codecsAfterDrain)
+	}
+}
+
+func TestSchedulerTranscodeAdapterZeroDoublePutEndToEnd(t *testing.T) {
+	ring, err := segcache.NewRingStore(8<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	segStore := &countingSegCache{
+		Store: ring,
+		puts:  make(map[segcache.SegmentKey]int),
+	}
+
+	runner := staticRunnerFunc(func(_ context.Context, req compute.SegmentRequest, emit func(int, []byte) error) error {
+		if err := emit(-1, []byte("init-"+req.Mode)); err != nil {
+			return err
+		}
+		return emit(0, []byte("seg0-"+req.Mode))
+	})
+	sched, err := compute.NewScheduler(runner, segStore, compute.SchedulerConfig{
+		MaxPoolSlots: 2,
+		SeekDebounce: -1,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer sched.Close()
+
+	adapter := &schedulerTranscodeAdapter{scheduler: sched}
+	if !adapter.CachesSegments() {
+		t.Fatalf("expected schedulerTranscodeAdapter.CachesSegments() == true")
+	}
+
+	memBackend, err := storage.NewMemoryBackendFromMap(map[string][]byte{
+		"movies/sample.ts": []byte("mpegts-bytes"),
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer func() { _ = memBackend.Close() }()
+
+	signer, err := ticket.NewSigner(ticket.KeyRing{
+		ActiveEpoch: 1,
+		Keys:        map[uint32][]byte{1: []byte("0123456789abcdef0123456789abcdef")},
+	})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+
+	mpSvc, err := mediaplane.NewService(mediaplane.Config{
+		Signer:   signer,
+		Segments: segStore,
+		Assets: singleAssetResolver{
+			asset: mediaplane.AssetMeta{
+				AssetID:       777,
+				LibraryID:     1,
+				RelPath:       "movies/sample.ts",
+				FileSize:      12,
+				Container:     "mpegts",
+				DurationMS:    12000,
+				MediaRevision: 1,
+				AudioTracks:   []mediaplane.TrackMeta{{Index: 1, Codec: "dts", Channels: 6}},
+			},
+			backend: memBackend,
+		},
+		Transcoder:     adapter,
+		GridDurationMS: 4000,
+	})
+	if err != nil {
+		t.Fatalf("mediaplane.NewService: %v", err)
+	}
+	tok, _, err := mpSvc.MintAssetTicket(ticket.Claims{
+		UserID:        1,
+		SessionID:     303,
+		AssetID:       777,
+		MediaRevision: 1,
+	}, time.Hour)
+	if err != nil {
+		t.Fatalf("MintAssetTicket: %v", err)
+	}
+	h := mpSvc.Handler()
+
+	paths := []string{
+		"/media/v1/assets/777/transcode/1080p-h264/init.mp4?ticket=" + tok,
+		"/media/v1/assets/777/transcode/1080p-h264/seg/0.m4s?ticket=" + tok,
+		"/media/v1/assets/777/hybrid/hybrid-aac/audio/audio-1/init.mp4?ticket=" + tok,
+		"/media/v1/assets/777/hybrid/hybrid-aac/audio/audio-1/seg/0.m4s?ticket=" + tok,
+	}
+	for _, p := range paths {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", p, rec.Code, rec.Body.String())
+		}
+	}
+
+	segStore.mu.Lock()
+	goc := segStore.getOrCompute
+	putsCopy := make(map[segcache.SegmentKey]int, len(segStore.puts))
+	for k, v := range segStore.puts {
+		putsCopy[k] = v
+	}
+	segStore.mu.Unlock()
+
+	if goc != 0 {
+		t.Fatalf("expected 0 GetOrCompute calls for schedulerTranscodeAdapter, got %d", goc)
+	}
+	for _, key := range []segcache.SegmentKey{
+		{AssetID: 777, MediaRevision: 1, ProfileHash: "1080p-h264", Track: "muxed", Index: -1},
+		{AssetID: 777, MediaRevision: 1, ProfileHash: "1080p-h264", Track: "muxed", Index: 0},
+		{AssetID: 777, MediaRevision: 1, ProfileHash: "hybrid-aac", Track: "audio-1", Index: -1},
+		{AssetID: 777, MediaRevision: 1, ProfileHash: "hybrid-aac", Track: "audio-1", Index: 0},
+	} {
+		if putsCopy[key] != 1 {
+			t.Fatalf("expected exactly 1 segcache.Put for %+v (zero double S3 Put), got %d", key, putsCopy[key])
+		}
+	}
+}
+
 

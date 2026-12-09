@@ -1727,3 +1727,558 @@ func TestRemoteWorkerRunnerSlicesBoundedAudioSegmentSchedule(t *testing.T) {
 		t.Fatalf("DemuxWindowReader windowMS = %d, want >= %d", gotDemuxW, wantMinWin)
 	}
 }
+
+type countingWorkerRepo struct {
+	WorkerRepository
+	listCalls atomic.Int64
+}
+
+func (c *countingWorkerRepo) ListActive(ctx context.Context, staleCutoff time.Time) ([]WorkerRecord, error) {
+	c.listCalls.Add(1)
+	return c.WorkerRepository.ListActive(ctx, staleCutoff)
+}
+
+func TestWorkerRegistryEventDrivenCacheAtomicSlotsAndClusterCodecs(t *testing.T) {
+	ctx := context.Background()
+	eventBus := bus.NewMemoryBus("cluster-test")
+	defer eventBus.Close()
+
+	baseRepo := NewMemoryWorkerRepo()
+	repoA := &countingWorkerRepo{WorkerRepository: baseRepo}
+	repoB := &countingWorkerRepo{WorkerRepository: baseRepo}
+
+	var mu sync.Mutex
+	now := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	regA := NewWorkerRegistry(repoA, eventBus, 45*time.Second)
+	defer regA.Close()
+	regA.SetClock(clock)
+
+	regB := NewWorkerRegistry(repoB, eventBus, 45*time.Second)
+	defer regB.Close()
+	regB.SetClock(clock)
+
+	w1 := WorkerRecord{
+		WorkerID:     "gpu-1",
+		AdvertiseURL: "http://10.0.0.1:8098",
+		Capabilities: ffmpeg.HardwareMatrix{
+			Backend: ffmpeg.BackendVAAPI,
+			Vendor:  ffmpeg.VendorAMD,
+			Encode:  []ffmpeg.CodecCap{{Codec: "h264", MaxBitDepth: 8}, {Codec: "hevc", MaxBitDepth: 10}},
+		},
+		EncodeSlots: 3,
+		FreeSlots:   3,
+		EWMALoad:    0.1,
+	}
+	w2 := WorkerRecord{
+		WorkerID:     "gpu-2",
+		AdvertiseURL: "http://10.0.0.2:8098",
+		Capabilities: ffmpeg.HardwareMatrix{
+			Backend: ffmpeg.BackendVAAPI,
+			Vendor:  ffmpeg.VendorIntel,
+			Encode:  []ffmpeg.CodecCap{{Codec: "av1", MaxBitDepth: 10}},
+		},
+		EncodeSlots: 2,
+		FreeSlots:   2,
+		EWMALoad:    0.2,
+	}
+	if err := regA.Heartbeat(ctx, w1); err != nil {
+		t.Fatalf("Heartbeat w1: %v", err)
+	}
+
+	// First ListActive populates cache via repo; subsequent 25 calls hit local cache (0 extra repo RTTs).
+	if _, err := regA.ListActive(ctx); err != nil {
+		t.Fatalf("regA.ListActive: %v", err)
+	}
+	if _, err := regB.ListActive(ctx); err != nil {
+		t.Fatalf("regB.ListActive: %v", err)
+	}
+	for i := 0; i < 25; i++ {
+		if _, err := regA.SelectCandidates(ctx, CapabilityRequirement{TargetCodec: "h264"}); err != nil {
+			t.Fatalf("SelectCandidates iter %d: %v", i, err)
+		}
+		if _, err := regB.ListActive(ctx); err != nil {
+			t.Fatalf("regB.ListActive iter %d: %v", i, err)
+		}
+	}
+	if got := repoA.listCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 repo ListActive call on regA (cache hit for rest), got %d", got)
+	}
+	if got := repoB.listCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 repo ListActive call on regB (cache hit for rest), got %d", got)
+	}
+
+	// New worker heartbeat on regA must propagate to regB's cache via TopicWorkerState with zero extra repo RTT.
+	if err := regA.Heartbeat(ctx, w2); err != nil {
+		t.Fatalf("Heartbeat w2: %v", err)
+	}
+	codecs := regB.ClusterVideoCodecs(ctx)
+	wantCodecs := []string{"h264", "hevc", "av1"}
+	if strings.Join(codecs, ",") != strings.Join(wantCodecs, ",") {
+		t.Fatalf("ClusterVideoCodecs = %v, want %v", codecs, wantCodecs)
+	}
+	if got := repoB.listCalls.Load(); got != 1 {
+		t.Fatalf("expected regB to stay on cached snapshot after event patch, got %d repo calls", got)
+	}
+
+	// Concurrent atomic ReserveSlot race: 20 goroutines compete for 3 slots on gpu-1.
+	var (
+		wg       sync.WaitGroup
+		reserved atomic.Int32
+	)
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			r := regA
+			if idx%2 == 1 {
+				r = regB
+			}
+			ok, err := r.ReserveSlot(ctx, "gpu-1")
+			if err != nil {
+				t.Errorf("ReserveSlot: %v", err)
+				return
+			}
+			if ok {
+				reserved.Add(1)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if got := reserved.Load(); got != 3 {
+		t.Fatalf("expected exactly 3 atomic slot reservations for 3-slot worker, got %d", got)
+	}
+
+	// Release all 3 slots plus an extra release (must clamp at EncodeSlots=3).
+	for i := 0; i < 4; i++ {
+		if err := regA.ReleaseSlot(ctx, "gpu-1"); err != nil {
+			t.Fatalf("ReleaseSlot: %v", err)
+		}
+	}
+	active, err := regB.ListActive(ctx)
+	if err != nil {
+		t.Fatalf("regB.ListActive after release: %v", err)
+	}
+	var gotFree int
+	for _, w := range active {
+		if w.WorkerID == "gpu-1" {
+			gotFree = w.FreeSlots
+		}
+	}
+	if gotFree != 3 {
+		t.Fatalf("expected gpu-1 free_slots=3 clamped at encode_slots, got %d", gotFree)
+	}
+
+	// MarkWorkerUnhealthy excludes gpu-1 immediately until backoff expires.
+	regA.MarkWorkerUnhealthy("gpu-1", 10*time.Second)
+	cands, err := regA.SelectCandidates(ctx, CapabilityRequirement{})
+	if err != nil {
+		t.Fatalf("SelectCandidates during backoff: %v", err)
+	}
+	if len(cands) != 1 || cands[0].WorkerID != "gpu-2" {
+		t.Fatalf("expected only gpu-2 while gpu-1 is backed off, got %+v", cands)
+	}
+
+	// Advance past backoff AND cache TTL (15s) -> gpu-1 recovers and cache refreshes cleanly.
+	advance(16 * time.Second)
+	candsAfter, err := regA.SelectCandidates(ctx, CapabilityRequirement{})
+	if err != nil {
+		t.Fatalf("SelectCandidates after backoff expiry: %v", err)
+	}
+	if len(candsAfter) != 2 || candsAfter[0].WorkerID != "gpu-1" {
+		t.Fatalf("expected gpu-1 recovered at rank 0 after backoff expiry, got %+v", candsAfter)
+	}
+	if got := repoA.listCalls.Load(); got != 2 {
+		t.Fatalf("expected cache TTL refresh to trigger 2nd repo ListActive call, got %d", got)
+	}
+
+	// MarkDraining excludes gpu-2 from ClusterVideoCodecs.
+	if err := regA.MarkDraining(ctx, "gpu-2", true); err != nil {
+		t.Fatalf("MarkDraining gpu-2: %v", err)
+	}
+	codecsAfterDrain := regB.ClusterVideoCodecs(ctx)
+	if strings.Join(codecsAfterDrain, ",") != "h264,hevc" {
+		t.Fatalf("expected draining worker codecs excluded, got %v", codecsAfterDrain)
+	}
+}
+
+func TestRemoteWorkerRunnerRankedFailoverAndSlotRelease(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	auth, err := workerwire.NewAuthenticator(bytes.Repeat([]byte("f"), 32))
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+
+	var (
+		w1Hits    atomic.Int32
+		w2Hits    atomic.Int32
+		w3Hits    atomic.Int32
+		w1Status  atomic.Int32
+		w2Status  atomic.Int32
+		w3BodyLog sync.Mutex
+		w3Bodies  []string
+	)
+	w1Status.Store(http.StatusServiceUnavailable) // 503 busy
+	w2Status.Store(http.StatusBadGateway)         // 502 bad gateway
+
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w1Hits.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		http.Error(w, "busy", int(w1Status.Load()))
+	}))
+	defer srv1.Close()
+
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w2Hits.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		http.Error(w, "bad gateway", int(w2Status.Load()))
+	}))
+	defer srv2.Close()
+
+	srv3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w3Hits.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		w3BodyLog.Lock()
+		w3Bodies = append(w3Bodies, string(body))
+		w3BodyLog.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Data: []byte("w3-init")})
+		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: 0, Data: []byte("w3-seg-0")})
+	}))
+	defer srv3.Close()
+
+	eventBus := bus.NewMemoryBus("failover-test")
+	defer eventBus.Close()
+	reg := NewWorkerRegistry(NewMemoryWorkerRepo(), eventBus, time.Minute)
+	defer reg.Close()
+
+	hw := ffmpeg.HardwareMatrix{
+		Backend: ffmpeg.BackendVAAPI,
+		Vendor:  ffmpeg.VendorAMD,
+		Encode:  []ffmpeg.CodecCap{{Codec: "h264", MaxBitDepth: 8}},
+	}
+	for _, rec := range []WorkerRecord{
+		{WorkerID: "w1-busy", AdvertiseURL: srv1.URL, Capabilities: hw, EncodeSlots: 4, FreeSlots: 4, EWMALoad: 0.1},
+		{WorkerID: "w2-dead", AdvertiseURL: srv2.URL, Capabilities: hw, EncodeSlots: 3, FreeSlots: 3, EWMALoad: 0.2},
+		{WorkerID: "w3-good", AdvertiseURL: srv3.URL, Capabilities: hw, EncodeSlots: 2, FreeSlots: 2, EWMALoad: 0.3},
+	} {
+		if err := reg.Heartbeat(ctx, rec); err != nil {
+			t.Fatalf("Heartbeat %s: %v", rec.WorkerID, err)
+		}
+	}
+
+	runner := &RemoteWorkerRunner{
+		Registry:         reg,
+		Auth:             auth,
+		CallerID:         "edge-1",
+		Client:           srv1.Client(),
+		UnhealthyBackoff: 30 * time.Second,
+	}
+
+	var demuxOpens atomic.Int32
+	req := SegmentRequest{
+		SessionID:      101,
+		AssetID:        202,
+		MediaRevision:  1,
+		ProfileHash:    "1080p-h264",
+		Track:          "muxed",
+		SegmentIndex:   0,
+		GridDurationMS: 4000,
+		Mode:           ModeWindowCMAF,
+		WindowSpec:     &ffmpeg.WindowTranscodeSpec{VideoCodec: "h264", AudioCodec: "aac"},
+		DemuxWindowReader: func(_ context.Context, _, _ int64) (io.ReadCloser, int64, error) {
+			n := demuxOpens.Add(1)
+			return io.NopCloser(strings.NewReader(fmt.Sprintf("fresh-demux-%d", n))), 0, nil
+		},
+	}
+
+	emitted := make(map[int]string)
+	if err := runner.RunStream(ctx, req, func(idx int, data []byte) error {
+		emitted[idx] = string(data)
+		return nil
+	}); err != nil {
+		t.Fatalf("expected failover w1(503)->w2(502)->w3(200) to succeed, got %v", err)
+	}
+	if emitted[-1] != "w3-init" || emitted[0] != "w3-seg-0" {
+		t.Fatalf("unexpected emitted frames from w3: %+v", emitted)
+	}
+	if w1Hits.Load() != 1 || w2Hits.Load() != 1 || w3Hits.Load() != 1 {
+		t.Fatalf("unexpected hit counts w1=%d w2=%d w3=%d, want 1,1,1", w1Hits.Load(), w2Hits.Load(), w3Hits.Load())
+	}
+	w3BodyLog.Lock()
+	if len(w3Bodies) != 1 || w3Bodies[0] != "fresh-demux-3" {
+		t.Fatalf("expected fresh DemuxWindowReader payload on failover attempt 3, got %v", w3Bodies)
+	}
+	w3BodyLog.Unlock()
+
+	// All reserved slots must have been cleanly released after failover + stream completion.
+	active, err := reg.ListActive(ctx)
+	if err != nil {
+		t.Fatalf("ListActive: %v", err)
+	}
+	for _, w := range active {
+		if w.FreeSlots != w.EncodeSlots {
+			t.Fatalf("worker %s leaked slot: free=%d encode=%d", w.WorkerID, w.FreeSlots, w.EncodeSlots)
+		}
+	}
+
+	// Second request: w2-dead must be skipped immediately due to MarkWorkerUnhealthy,
+	// while w1-busy (only returned 503) is still eligible and tried before w3.
+	if err := runner.RunStream(ctx, req, func(int, []byte) error { return nil }); err != nil {
+		t.Fatalf("second RunStream: %v", err)
+	}
+	if w1Hits.Load() != 2 || w2Hits.Load() != 1 || w3Hits.Load() != 2 {
+		t.Fatalf("expected w2 skipped due to backoff (hits w1=%d w2=%d w3=%d, want 2,1,2)",
+			w1Hits.Load(), w2Hits.Load(), w3Hits.Load())
+	}
+
+	// If all eligible workers return 503, RunStream returns ErrPoolBusy.
+	if err := reg.Delete(ctx, "w3-good"); err != nil {
+		t.Fatalf("Delete w3: %v", err)
+	}
+	if err := runner.RunStream(ctx, req, func(int, []byte) error { return nil }); !errors.Is(err, ErrPoolBusy) {
+		t.Fatalf("expected ErrPoolBusy when all eligible workers return 503, got %v", err)
+	}
+}
+
+func TestHybridRunnerResilientFallback(t *testing.T) {
+	ctx := context.Background()
+	auth, err := workerwire.NewAuthenticator(bytes.Repeat([]byte("h"), 32))
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+
+	var statusCode atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		http.Error(w, "fail", int(statusCode.Load()))
+	}))
+	defer srv.Close()
+
+	reg := NewWorkerRegistry(NewMemoryWorkerRepo(), nil, time.Minute)
+	defer reg.Close()
+	if err := reg.Heartbeat(ctx, WorkerRecord{
+		WorkerID:     "w-remote",
+		AdvertiseURL: srv.URL,
+		Capabilities: ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+		EncodeSlots:  2,
+		FreeSlots:    2,
+	}); err != nil {
+		t.Fatalf("Heartbeat: %v", err)
+	}
+
+	hybrid := &HybridRunner{
+		Remote: &RemoteWorkerRunner{
+			Registry:         reg,
+			Auth:             auth,
+			CallerID:         "edge",
+			Client:           srv.Client(),
+			UnhealthyBackoff: 1 * time.Millisecond,
+		},
+		Local: &LocalFFmpegRunner{
+			FFmpegBin: "/nonexistent-local-ffmpeg-sentinel",
+		},
+	}
+
+	posixReq := SegmentRequest{
+		SessionID: 1, AssetID: 1, MediaRevision: 1, ProfileHash: "720p",
+		Track: "muxed", SegmentIndex: 0, GridDurationMS: 4000, Mode: ModeWindowCMAF,
+		SourceRangeURL: "http://example.invalid/direct",
+		WindowSpec: &ffmpeg.WindowTranscodeSpec{
+			Input: "/tmp/local.mkv", VideoStreamIndex: 0, AudioStreamIndex: 1, VideoCodec: "h264", AudioCodec: "aac",
+		},
+	}
+
+	// 1. Remote 503 (ErrPoolBusy) falls back to LocalFFmpegRunner when local POSIX input is available.
+	statusCode.Store(http.StatusServiceUnavailable)
+	err = hybrid.RunStream(ctx, posixReq, func(int, []byte) error { return nil })
+	if err == nil || !strings.Contains(err.Error(), "nonexistent-local-ffmpeg-sentinel") {
+		t.Fatalf("expected HybridRunner fallback to Local on 503 ErrPoolBusy, got %v", err)
+	}
+
+	// 2. Remote 502 (unreachable) falls back to LocalFFmpegRunner when local POSIX input is available.
+	statusCode.Store(http.StatusBadGateway)
+	err = hybrid.RunStream(ctx, posixReq, func(int, []byte) error { return nil })
+	if err == nil || !strings.Contains(err.Error(), "nonexistent-local-ffmpeg-sentinel") {
+		t.Fatalf("expected HybridRunner fallback to Local on 502 Bad Gateway, got %v", err)
+	}
+
+	// 3. Remote 503 with ONLY SourceRangeURL (no local POSIX path and no DemuxWindowReader)
+	// must NOT attempt local execution and must return ErrPoolBusy directly.
+	time.Sleep(5 * time.Millisecond) // allow 1ms backoff to expire
+	statusCode.Store(http.StatusServiceUnavailable)
+	remoteOnlyReq := posixReq
+	remoteOnlyReq.WindowSpec = &ffmpeg.WindowTranscodeSpec{
+		Input: "http://example.invalid/direct", VideoStreamIndex: 0, AudioStreamIndex: 1, VideoCodec: "h264", AudioCodec: "aac",
+	}
+	err = hybrid.RunStream(ctx, remoteOnlyReq, func(int, []byte) error { return nil })
+	if !errors.Is(err, ErrPoolBusy) {
+		t.Fatalf("expected ErrPoolBusy without local fallback when input is non-local, got %v", err)
+	}
+
+	// 4. Remote 401 (ErrUnauthorized) must NOT fall back to local.
+	statusCode.Store(http.StatusUnauthorized)
+	err = hybrid.RunStream(ctx, posixReq, func(int, []byte) error { return nil })
+	if !errors.Is(err, workerwire.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized without local fallback, got %v", err)
+	}
+}
+
+func TestCrossNodeSeekPreemptionReleasesPeerSlot(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	sharedBus := bus.NewMemoryBus("cluster")
+	defer sharedBus.Close()
+	sharedCache, err := segcache.NewRingStore(16<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+
+	runnerA := newSyntheticStreamRunner(100, 2*time.Millisecond)
+	runnerB := newSyntheticStreamRunner(100, 2*time.Millisecond)
+
+	schedA, err := NewScheduler(runnerA, sharedCache, SchedulerConfig{
+		MaxPoolSlots:      2,
+		SeekDebounce:      -1,
+		LookaheadSegments: 3,
+		IdleTimeout:       30 * time.Second,
+		EventBus:          sharedBus,
+		NodeID:            "node-a",
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler A: %v", err)
+	}
+	defer schedA.Close()
+
+	schedB, err := NewScheduler(runnerB, sharedCache, SchedulerConfig{
+		MaxPoolSlots:      2,
+		SeekDebounce:      -1,
+		LookaheadSegments: 3,
+		IdleTimeout:       30 * time.Second,
+		EventBus:          sharedBus,
+		NodeID:            "node-b",
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler B: %v", err)
+	}
+	defer schedB.Close()
+
+	// Session 42 starts on node-a at seg 0 (and parks at lookahead watermark with 30s IdleTimeout).
+	baseReq := SegmentRequest{
+		SessionID:      42,
+		AssetID:        500,
+		MediaRevision:  1,
+		ProfileHash:    "1080p-h264",
+		Track:          "muxed",
+		SegmentIndex:   0,
+		GridDurationMS: 4000,
+		Mode:           ModeWindowCMAF,
+	}
+	if _, err := schedA.FetchSegment(ctx, baseReq); err != nil {
+		t.Fatalf("node-a FetchSegment(0): %v", err)
+	}
+	// Another independent session 99 also runs on node-a and must NOT be preempted.
+	otherReq := baseReq
+	otherReq.SessionID = 99
+	otherReq.AssetID = 501
+	if _, err := schedA.FetchSegment(ctx, otherReq); err != nil {
+		t.Fatalf("node-a FetchSegment(session 99): %v", err)
+	}
+	if st := schedA.Stats(); st.UsedSlots != 2 || st.ActiveStreams != 2 {
+		t.Fatalf("expected node-a to hold 2 active streams/slots before seek, got %+v", st)
+	}
+
+	// Session 42 seeks to seg 50 and lands on node-b!
+	seekReq := baseReq
+	seekReq.SegmentIndex = 50
+	start := time.Now()
+	if _, err := schedB.FetchSegment(ctx, seekReq); err != nil {
+		t.Fatalf("node-b FetchSegment(50): %v", err)
+	}
+
+	// node-a must preempt Session 42's obsolete stream and release its slot in milliseconds
+	// (NOT waiting 30s IdleTimeout), while keeping Session 99 untouched!
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		stA := schedA.Stats()
+		if stA.UsedSlots == 1 && stA.ActiveStreams == 1 && stA.Preemptions >= 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	elapsed := time.Since(start)
+	stA := schedA.Stats()
+	if stA.UsedSlots != 1 || stA.ActiveStreams != 1 || stA.Preemptions < 1 {
+		t.Fatalf("expected node-a to preempt session 42 and keep session 99 (elapsed=%v), got %+v", elapsed, stA)
+	}
+	stB := schedB.Stats()
+	if stB.UsedSlots != 1 || stB.ActiveStreams != 1 || stB.Preemptions != 0 {
+		t.Fatalf("expected node-b to keep its own seek stream without self-preemption, got %+v", stB)
+	}
+}
+
+func TestSchedulerAcquireDirectSlotGovernance(t *testing.T) {
+	ctx := context.Background()
+	cache, err := segcache.NewRingStore(4<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	sched, err := NewScheduler(newSyntheticStreamRunner(4, time.Millisecond), cache, SchedulerConfig{
+		MaxPoolSlots: 2,
+		QueueTimeout: 40 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer sched.Close()
+
+	rel1, err := sched.AcquireDirectSlot(ctx)
+	if err != nil {
+		t.Fatalf("AcquireDirectSlot 1: %v", err)
+	}
+	rel2, err := sched.AcquireDirectSlot(ctx)
+	if err != nil {
+		t.Fatalf("AcquireDirectSlot 2: %v", err)
+	}
+	if st := sched.Stats(); st.UsedSlots != 2 {
+		t.Fatalf("expected UsedSlots=2, got %+v", st)
+	}
+
+	// Pool is saturated: 3rd direct slot must fail with ErrPoolBusy.
+	if _, err := sched.AcquireDirectSlot(ctx); !errors.Is(err, ErrPoolBusy) {
+		t.Fatalf("expected ErrPoolBusy on saturated direct slot pool, got %v", err)
+	}
+	if st := sched.Stats(); st.PoolBusyRejects != 1 {
+		t.Fatalf("expected PoolBusyRejects=1, got %+v", st)
+	}
+
+	// Double-calling release must be idempotent and only free 1 slot.
+	rel1()
+	rel1()
+	if st := sched.Stats(); st.UsedSlots != 1 {
+		t.Fatalf("expected UsedSlots=1 after idempotent double release, got %+v", st)
+	}
+
+	rel3, err := sched.AcquireDirectSlot(ctx)
+	if err != nil {
+		t.Fatalf("AcquireDirectSlot 3 after release: %v", err)
+	}
+	rel2()
+	rel3()
+	if st := sched.Stats(); st.UsedSlots != 0 {
+		t.Fatalf("expected UsedSlots=0 after releasing all slots, got %+v", st)
+	}
+}

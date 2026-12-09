@@ -630,7 +630,7 @@ func (s *Service) ServeHybridAudioSegment(
 		Track:         canonicalTrack,
 		Index:         segIndex,
 	}
-	data, err := s.segments.GetOrCompute(ctx, key, func(computeCtx context.Context) ([]byte, error) {
+	data, err := s.getOrEnsureTranscodedSegment(ctx, key, func(computeCtx context.Context) ([]byte, error) {
 		if s.transcoder == nil {
 			return nil, ErrNoTranscoder
 		}
@@ -1116,7 +1116,7 @@ func (s *Service) ServeTranscodeSegment(
 		Track:         "muxed",
 		Index:         segIndex,
 	}
-	data, err := s.segments.GetOrCompute(ctx, key, func(computeCtx context.Context) ([]byte, error) {
+	data, err := s.getOrEnsureTranscodedSegment(ctx, key, func(computeCtx context.Context) ([]byte, error) {
 		if s.transcoder == nil {
 			return nil, ErrNoTranscoder
 		}
@@ -1176,6 +1176,20 @@ func (s *Service) ServeTranscodeSegment(
 	}
 	writeBytesResponse(w, r, ct, cacheControlImmutable, data)
 	return nil
+}
+
+func (s *Service) getOrEnsureTranscodedSegment(
+	ctx context.Context,
+	key segcache.SegmentKey,
+	computeFn func(context.Context) ([]byte, error),
+) ([]byte, error) {
+	if cacher, ok := s.transcoder.(segmentCachingTranscoder); ok && cacher.CachesSegments() {
+		if data, err := s.segments.Get(ctx, key); err == nil {
+			return data, nil
+		}
+		return computeFn(ctx)
+	}
+	return s.segments.GetOrCompute(ctx, key, computeFn)
 }
 
 // ServeProgressive delegates a protocol-neutral progressive transcode fallback

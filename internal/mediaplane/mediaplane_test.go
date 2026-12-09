@@ -2944,3 +2944,180 @@ func TestTier1AndTier2RuntimeFallbackOnErrUnsupported(t *testing.T) {
 		t.Fatalf("expected hybrid fallback to preserve opus audio and 1920x800 aspect ratio, got %+v", hybVariants)
 	}
 }
+
+type countingSegStore struct {
+	segcache.Store
+	mu           sync.Mutex
+	putCounts    map[segcache.SegmentKey]int
+	getOrCompute int
+}
+
+func newCountingSegStore(t *testing.T) *countingSegStore {
+	t.Helper()
+	ring, err := segcache.NewRingStore(8<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	return &countingSegStore{
+		Store:     ring,
+		putCounts: make(map[segcache.SegmentKey]int),
+	}
+}
+
+func (c *countingSegStore) Put(ctx context.Context, key segcache.SegmentKey, data []byte) error {
+	c.mu.Lock()
+	c.putCounts[key]++
+	c.mu.Unlock()
+	return c.Store.Put(ctx, key, data)
+}
+
+func (c *countingSegStore) GetOrCompute(ctx context.Context, key segcache.SegmentKey, compute func(context.Context) ([]byte, error)) ([]byte, error) {
+	c.mu.Lock()
+	c.getOrCompute++
+	c.mu.Unlock()
+	return c.Store.GetOrCompute(ctx, key, func(cctx context.Context) ([]byte, error) {
+		data, err := compute(cctx)
+		if err == nil && len(data) > 0 {
+			c.mu.Lock()
+			c.putCounts[key]++
+			c.mu.Unlock()
+		}
+		return data, err
+	})
+}
+
+func (c *countingSegStore) countFor(key segcache.SegmentKey) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.putCounts[key]
+}
+
+type selfCachingTranscoder struct {
+	cache segcache.Store
+	calls atomic.Int64
+}
+
+func (m *selfCachingTranscoder) CachesSegments() bool { return true }
+
+func (m *selfCachingTranscoder) EnsureSegment(ctx context.Context, req TranscodeRequest) ([]byte, error) {
+	m.calls.Add(1)
+	data := []byte(fmt.Sprintf("self-cached:%s:%s:%d", req.Mode, req.Track, req.SegmentIndex))
+	key := segcache.SegmentKey{
+		AssetID:       req.Asset.AssetID,
+		MediaRevision: req.Asset.MediaRevision,
+		ProfileHash:   req.ProfileHash,
+		Track:         req.Track,
+		Index:         req.SegmentIndex,
+	}
+	if err := m.cache.Put(ctx, key, data); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func (m *selfCachingTranscoder) ServeProgressive(_ context.Context, w http.ResponseWriter, _ *http.Request, _ ProgressiveRequest) error {
+	w.WriteHeader(http.StatusOK)
+	return nil
+}
+
+func TestSelfCachingTranscoderSinglePutZeroDoubleUpload(t *testing.T) {
+	memStore, err := storage.NewMemoryBackendFromMap(map[string][]byte{
+		"movies/test.ts": []byte("dummy-mpegts-payload"),
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer func() { _ = memStore.Close() }()
+
+	segStore := newCountingSegStore(t)
+	tc := &selfCachingTranscoder{cache: segStore}
+	svc, err := NewService(Config{
+		Signer:   newTestSigner(t),
+		Segments: segStore,
+		Assets: &mapAssetResolver{
+			assets: map[int64]AssetMeta{
+				88: {
+					AssetID:       88,
+					LibraryID:     1,
+					RelPath:       "movies/test.ts",
+					FileSize:      20,
+					Container:     "mpegts",
+					DurationMS:    16000,
+					MediaRevision: 1,
+					AudioTracks:   []TrackMeta{{Index: 1, Codec: "dts", Channels: 6}},
+				},
+			},
+			backend: memStore,
+		},
+		Transcoder:     tc,
+		GridDurationMS: 4000,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	tok, _, err := svc.MintAssetTicket(ticket.Claims{
+		UserID:        1,
+		SessionID:     77,
+		AssetID:       88,
+		MediaRevision: 1,
+	}, time.Hour)
+	if err != nil {
+		t.Fatalf("MintAssetTicket: %v", err)
+	}
+	h := svc.Handler()
+
+	// 1. Tier 3 window_cmaf init.mp4 and seg/0.m4s: each must trigger exactly ONE Put!
+	for _, path := range []string{
+		fmt.Sprintf("/media/v1/assets/88/transcode/1080p-h264/init.mp4?ticket=%s", tok),
+		fmt.Sprintf("/media/v1/assets/88/transcode/1080p-h264/seg/0.m4s?ticket=%s", tok),
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", path, rec.Code, rec.Body.String())
+		}
+		// Repeat request must hit segcache.Get directly without calling EnsureSegment again.
+		rec2 := httptest.NewRecorder()
+		h.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec2.Code != http.StatusOK || rec2.Body.String() != rec.Body.String() {
+			t.Fatalf("repeat GET %s status=%d body=%q want %q", path, rec2.Code, rec2.Body.String(), rec.Body.String())
+		}
+	}
+
+	// 2. Tier 2 audio_cmaf init.mp4 and seg/0.m4s: each must trigger exactly ONE Put!
+	for _, path := range []string{
+		fmt.Sprintf("/media/v1/assets/88/hybrid/hybrid-aac/audio/audio-1/init.mp4?ticket=%s", tok),
+		fmt.Sprintf("/media/v1/assets/88/hybrid/hybrid-aac/audio/audio-1/seg/0.m4s?ticket=%s", tok),
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", path, rec.Code, rec.Body.String())
+		}
+		rec2 := httptest.NewRecorder()
+		h.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec2.Code != http.StatusOK || rec2.Body.String() != rec.Body.String() {
+			t.Fatalf("repeat GET %s status=%d body=%q want %q", path, rec2.Code, rec2.Body.String(), rec.Body.String())
+		}
+	}
+
+	if tc.calls.Load() != 4 {
+		t.Fatalf("expected 4 EnsureSegment calls (2 window + 2 hybrid audio), got %d", tc.calls.Load())
+	}
+	segStore.mu.Lock()
+	goc := segStore.getOrCompute
+	segStore.mu.Unlock()
+	if goc != 0 {
+		t.Fatalf("expected 0 GetOrCompute calls when CachesSegments()==true, got %d", goc)
+	}
+	for _, k := range []segcache.SegmentKey{
+		{AssetID: 88, MediaRevision: 1, ProfileHash: "1080p-h264", Track: "muxed", Index: -1},
+		{AssetID: 88, MediaRevision: 1, ProfileHash: "1080p-h264", Track: "muxed", Index: 0},
+		{AssetID: 88, MediaRevision: 1, ProfileHash: "hybrid-aac", Track: "audio-1", Index: -1},
+		{AssetID: 88, MediaRevision: 1, ProfileHash: "hybrid-aac", Track: "audio-1", Index: 0},
+	} {
+		if got := segStore.countFor(k); got != 1 {
+			t.Fatalf("expected Put count == 1 for %+v (no double-Put), got %d", k, got)
+		}
+	}
+}

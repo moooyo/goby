@@ -10,7 +10,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	adminapi "github.com/moooyo/goby/internal/api/admin"
@@ -45,9 +47,35 @@ type schedulerTranscodeAdapter struct {
 	internalURL string
 	signer      *ticket.Signer
 	now         func() time.Time
+
+	hwMu    sync.RWMutex
+	localHW ffmpeg.HardwareMatrix
 }
 
 var _ mediaplane.TranscodeProvider = (*schedulerTranscodeAdapter)(nil)
+
+// CachesSegments reports that compute.Scheduler already writes emitted segments
+// into the shared segcache.Store and coalesces in-flight segment requests, so
+// mediaplane skips wrapping EnsureSegment in segcache.GetOrCompute (avoiding
+// duplicate L1/S3 Put writes).
+func (a *schedulerTranscodeAdapter) CachesSegments() bool {
+	return a.scheduler != nil
+}
+
+// SetLocalHardware configures the local node's probed hardware acceleration
+// matrix for direct progressive transcode streams.
+func (a *schedulerTranscodeAdapter) SetLocalHardware(hw ffmpeg.HardwareMatrix) {
+	a.hwMu.Lock()
+	a.localHW = hw
+	a.hwMu.Unlock()
+}
+
+func (a *schedulerTranscodeAdapter) getLocalHardware() ffmpeg.HardwareMatrix {
+	a.hwMu.RLock()
+	hw := a.localHW
+	a.hwMu.RUnlock()
+	return hw
+}
 
 func (a *schedulerTranscodeAdapter) EnsureSegment(ctx context.Context, req mediaplane.TranscodeRequest) ([]byte, error) {
 	if a.scheduler == nil {
@@ -321,6 +349,21 @@ func (a *schedulerTranscodeAdapter) ServeProgressive(
 	r *http.Request,
 	req mediaplane.ProgressiveRequest,
 ) error {
+	if a.scheduler != nil {
+		slotCtx := ctx
+		if r != nil && r.Context() != nil {
+			slotCtx = r.Context()
+		}
+		release, slotErr := a.scheduler.AcquireDirectSlot(slotCtx)
+		if slotErr != nil {
+			if errors.Is(slotErr, compute.ErrPoolBusy) {
+				return poolBusyError{err: slotErr, retryAfterSec: 2}
+			}
+			return slotErr
+		}
+		defer release()
+	}
+
 	bin := strings.TrimSpace(a.ffmpegBin)
 	if bin == "" {
 		bin = defaultFFmpegBin
@@ -347,6 +390,52 @@ func (a *schedulerTranscodeAdapter) ServeProgressive(
 	if container == "" {
 		container = "mp4"
 	}
+	progSpec := a.buildProgressiveSpec(inputPath, container, req)
+	args, err := ffmpeg.BuildProgressiveArgs(progSpec)
+	if err != nil {
+		return err
+	}
+
+	cmd := exec.CommandContext(ctx, bin, args...)
+	if stdin != nil {
+		cmd.Stdin = stdin
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+
+	switch container {
+	case "mkv":
+		w.Header().Set("Content-Type", "video/x-matroska")
+	case "webm":
+		w.Header().Set("Content-Type", "video/webm")
+	default:
+		w.Header().Set("Content-Type", "video/mp4")
+	}
+	w.WriteHeader(http.StatusOK)
+	if r != nil && r.Method == http.MethodHead {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return nil
+	}
+
+	_, copyErr := io.Copy(w, stdout)
+	waitErr := cmd.Wait()
+	if copyErr != nil {
+		return copyErr
+	}
+	return waitErr
+}
+
+func (a *schedulerTranscodeAdapter) buildProgressiveSpec(
+	inputPath string,
+	container string,
+	req mediaplane.ProgressiveRequest,
+) ffmpeg.ProgressiveSpec {
 	vcodec, acodec, wPx, hPx, bps := inferTranscodeProfile(req.ProfileHash)
 	targetBitDepth := 8
 	audioChannels := 2
@@ -391,6 +480,9 @@ func (a *schedulerTranscodeAdapter) ServeProgressive(
 		AudioCodec:       acodec,
 		AudioChannels:    audioChannels,
 	}
+	if hw := a.getLocalHardware(); hw.Backend != "" {
+		progSpec.Hardware = hw
+	}
 	if v := req.Asset.Video; v != nil {
 		progSpec.VideoStreamIndex = v.Index
 		progSpec.SourceCodec = v.Codec
@@ -399,44 +491,7 @@ func (a *schedulerTranscodeAdapter) ServeProgressive(
 		progSpec.SourceHDR = classifySourceHDR(v.ColorTransfer, v.DVProfile)
 		progSpec.SourceInterlaced = v.Interlaced
 	}
-	args, err := ffmpeg.BuildProgressiveArgs(progSpec)
-	if err != nil {
-		return err
-	}
-
-	cmd := exec.CommandContext(ctx, bin, args...)
-	if stdin != nil {
-		cmd.Stdin = stdin
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-
-	switch container {
-	case "mkv":
-		w.Header().Set("Content-Type", "video/x-matroska")
-	case "webm":
-		w.Header().Set("Content-Type", "video/webm")
-	default:
-		w.Header().Set("Content-Type", "video/mp4")
-	}
-	w.WriteHeader(http.StatusOK)
-	if r != nil && r.Method == http.MethodHead {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		return nil
-	}
-
-	_, copyErr := io.Copy(w, stdout)
-	waitErr := cmd.Wait()
-	if copyErr != nil {
-		return copyErr
-	}
-	return waitErr
+	return progSpec
 }
 
 func resolveTranscodeSpec(spec *mediaplane.TranscodeSpec, profileHash string) *mediaplane.TranscodeSpec {
@@ -639,6 +694,58 @@ func mapMetadataAdminError(err error) error {
 		return fmt.Errorf("%w: %v", adminapi.ErrMetadataNotFound, err)
 	}
 	return err
+}
+
+// probeServerVideoCodecs returns the canonical union of locally compiled FFmpeg
+// video encoders and active remote compute workers' verified hardware encoders.
+// Returns nil when neither local nor cluster encoders are discovered so callers
+// fall back to default codec preference.
+func probeServerVideoCodecs(ctx context.Context, ffmpegBin string, registry *compute.WorkerRegistry) []string {
+	localCodecs := probeLocalVideoEncoders(ffmpegBin)
+	var clusterCodecs []string
+	if registry != nil {
+		clusterCodecs = registry.ClusterVideoCodecs(ctx)
+	}
+	return mergeVideoCodecs(localCodecs, clusterCodecs)
+}
+
+func mergeVideoCodecs(groups ...[]string) []string {
+	seen := make(map[string]struct{}, 4)
+	for _, group := range groups {
+		for _, raw := range group {
+			c := strings.ToLower(strings.TrimSpace(raw))
+			switch c {
+			case "":
+				continue
+			case "avc", "avc1":
+				c = "h264"
+			case "h265", "hev1", "hvc1":
+				c = "hevc"
+			case "av01":
+				c = "av1"
+			}
+			seen[c] = struct{}{}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for _, preferred := range []string{"h264", "hevc", "av1"} {
+		if _, ok := seen[preferred]; ok {
+			out = append(out, preferred)
+			delete(seen, preferred)
+		}
+	}
+	if len(seen) > 0 {
+		rest := make([]string, 0, len(seen))
+		for c := range seen {
+			rest = append(rest, c)
+		}
+		sort.Strings(rest)
+		out = append(out, rest...)
+	}
+	return out
 }
 
 // probeLocalVideoEncoders inspects the local ffmpeg binary once at node startup to

@@ -18,6 +18,7 @@ const (
 	TopicJobsWakeup   Topic = "goby_jobs_wakeup"
 	TopicLiveSession  Topic = "goby_live_session"
 	TopicWorkerState  Topic = "goby_worker_state"
+	TopicSeekPreempt  Topic = "seek.preempt"
 )
 
 // Event is a compact cross-node notification envelope.
