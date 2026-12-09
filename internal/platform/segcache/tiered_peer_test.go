@@ -3,7 +3,9 @@ package segcache
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/xml"
 	"errors"
@@ -33,10 +35,11 @@ type fakeS3Server struct {
 	objects map[string]fakeS3Object
 	pageCap int
 
-	puts    atomic.Int64
-	gets    atomic.Int64
-	deletes atomic.Int64
-	lists   atomic.Int64
+	puts         atomic.Int64
+	gets         atomic.Int64
+	deletes      atomic.Int64
+	batchDeletes atomic.Int64
+	lists        atomic.Int64
 }
 
 func newFakeS3Server(pageCap int) (*fakeS3Server, *httptest.Server) {
@@ -66,6 +69,11 @@ func (s *fakeS3Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2" {
 		s.lists.Add(1)
 		s.handleList(w, r)
+		return
+	}
+	if r.Method == http.MethodPost && r.URL.Query().Has("delete") {
+		s.batchDeletes.Add(1)
+		s.handleBatchDelete(w, r)
 		return
 	}
 
@@ -161,6 +169,37 @@ func (s *fakeS3Server) handleList(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/xml")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(raw)
+}
+
+func (s *fakeS3Server) handleBatchDelete(w http.ResponseWriter, r *http.Request) {
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, "read body", http.StatusBadRequest)
+		return
+	}
+	md5Sum := md5.Sum(raw)
+	wantMD5 := base64.StdEncoding.EncodeToString(md5Sum[:])
+	if gotMD5 := r.Header.Get("Content-MD5"); gotMD5 != wantMD5 {
+		http.Error(w, "invalid Content-MD5", http.StatusBadRequest)
+		return
+	}
+	var req struct {
+		Objects []struct {
+			Key string `xml:"Key"`
+		} `xml:"Object"`
+	}
+	if err := xml.Unmarshal(raw, &req); err != nil {
+		http.Error(w, "invalid xml", http.StatusBadRequest)
+		return
+	}
+	s.mu.Lock()
+	for _, obj := range req.Objects {
+		delete(s.objects, obj.Key)
+	}
+	s.mu.Unlock()
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(`<DeleteResult></DeleteResult>`))
 }
 
 func (s *fakeS3Server) keys() []string {
@@ -312,6 +351,10 @@ func TestTieredStoreDeletePrefix(t *testing.T) {
 
 	if err := storeA.DeletePrefix(ctx, 42, 1); err != nil {
 		t.Fatalf("DeletePrefix: %v", err)
+	}
+	if fakeS3.batchDeletes.Load() != 1 || fakeS3.deletes.Load() != 0 {
+		t.Fatalf("expected 1 batch DeleteObjects and 0 serial DeleteObject calls, got batch=%d serial=%d",
+			fakeS3.batchDeletes.Load(), fakeS3.deletes.Load())
 	}
 
 	// Deleted segments must be absent from both Node A L1 and shared L2 S3.

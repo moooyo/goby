@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,8 +18,11 @@ import (
 // defaultFlightTimeout bounds singleflight compute duration when all callers are
 // decoupled from the shared compute context via context.WithoutCancel.
 const (
-	defaultFlightTimeout = 2 * time.Minute
-	maxSegmentBytes      = 64 << 20 // 64 MiB safety cap for remote segment reads
+	defaultFlightTimeout          = 2 * time.Minute
+	maxSegmentBytes               = 64 << 20 // 64 MiB safety cap for remote segment reads
+	defaultMaxBytes         int64 = 256 << 20
+	defaultMaxSpillBytes    int64 = 1 << 30 // 1 GiB default NVMe spillover budget
+	defaultMaxSpillEntries        = 16384   // safety cap on spill file count
 )
 
 // ErrNotFound indicates the requested segment is not cached.
@@ -58,9 +62,18 @@ type Stats struct {
 	UsedBytes  int64
 	MaxBytes   int64
 	SpillFiles int64
+	SpillBytes int64
 	L2Hits     int64
 	L2Writes   int64
 	PeerHits   int64
+}
+
+// Config configures a RingStore's in-memory ring and optional NVMe spillover budget.
+type Config struct {
+	MaxBytes        int64
+	SpillDir        string
+	MaxSpillBytes   int64 // default 1 GiB when SpillDir != ""
+	MaxSpillEntries int   // optional safety cap on spilled file count (default 16384)
 }
 
 type spillState uint8
@@ -177,41 +190,81 @@ func (g *flightGroup) Do(ctx context.Context, key string, fn func(context.Contex
 }
 
 // RingStore implements a bounded LRU in-memory segment cache with singleflight
-// deduplication and optional local NVMe directory spillover.
+// deduplication and optional byte-bounded local NVMe directory spillover.
 type RingStore struct {
-	maxBytes int64
-	spillDir string
+	maxBytes        int64
+	spillDir        string
+	maxSpillBytes   int64
+	maxSpillEntries int
 
-	mu        sync.Mutex
-	genSeq    uint64
-	usedBytes int64
-	items     map[string]*list.Element
-	lru       *list.List
-	hits      int64
-	misses    int64
-	spilled   int64
+	mu         sync.Mutex
+	genSeq     uint64
+	usedBytes  int64
+	spillBytes int64
+	items      map[string]*list.Element
+	lru        *list.List
+	hits       int64
+	misses     int64
+	spilled    int64
 
 	flights *flightGroup
 }
 
-// NewRingStore creates a bounded LRU segment store. If spillDir is non-empty,
-// evicted segments spill onto local NVMe storage up to disk cleanup.
+// NewRingStore creates a bounded LRU segment store with default spill limits.
+// If spillDir is non-empty, orphaned *.seg files are swept on startup and evicted
+// segments spill onto local NVMe storage within MaxSpillBytes.
 func NewRingStore(maxBytes int64, spillDir string) (*RingStore, error) {
+	return NewRingStoreWithConfig(Config{
+		MaxBytes: maxBytes,
+		SpillDir: spillDir,
+	})
+}
+
+// NewRingStoreWithConfig creates a bounded LRU segment store using cfg.
+func NewRingStoreWithConfig(cfg Config) (*RingStore, error) {
+	maxBytes := cfg.MaxBytes
 	if maxBytes <= 0 {
-		maxBytes = 256 << 20 // 256 MiB default
+		maxBytes = defaultMaxBytes
 	}
-	if spillDir != "" {
-		if err := os.MkdirAll(spillDir, 0o700); err != nil {
+	maxSpillBytes := cfg.MaxSpillBytes
+	if maxSpillBytes <= 0 {
+		maxSpillBytes = defaultMaxSpillBytes
+	}
+	maxSpillEntries := cfg.MaxSpillEntries
+	if maxSpillEntries <= 0 {
+		maxSpillEntries = defaultMaxSpillEntries
+	}
+	if cfg.SpillDir != "" {
+		if err := os.MkdirAll(cfg.SpillDir, 0o700); err != nil {
+			return nil, err
+		}
+		if err := sweepOrphanSpillFiles(cfg.SpillDir); err != nil {
 			return nil, err
 		}
 	}
 	return &RingStore{
-		maxBytes: maxBytes,
-		spillDir: spillDir,
-		items:    make(map[string]*list.Element),
-		lru:      list.New(),
-		flights:  newFlightGroup(),
+		maxBytes:        maxBytes,
+		spillDir:        cfg.SpillDir,
+		maxSpillBytes:   maxSpillBytes,
+		maxSpillEntries: maxSpillEntries,
+		items:           make(map[string]*list.Element),
+		lru:             list.New(),
+		flights:         newFlightGroup(),
 	}, nil
+}
+
+func sweepOrphanSpillFiles(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".seg") {
+			continue
+		}
+		_ = os.Remove(filepath.Join(dir, entry.Name()))
+	}
+	return nil
 }
 
 // Get retrieves a cached segment from RAM or optional NVMe spill.
@@ -233,15 +286,35 @@ func (s *RingStore) Get(_ context.Context, key SegmentKey) ([]byte, error) {
 		s.mu.Unlock()
 		return out, nil
 	case stateSpilled:
-		s.lru.MoveToFront(el)
-		s.hits++
 		spillPath := entry.spillPath
+		gen := entry.gen
 		s.mu.Unlock()
 
 		raw, err := os.ReadFile(spillPath)
-		if err != nil {
+		if err != nil || len(raw) == 0 {
+			var removePaths []string
+			s.mu.Lock()
+			if cur, exists := s.items[k]; exists {
+				curEntry := cur.Value.(*ringEntry)
+				if curEntry == entry && curEntry.gen == gen && curEntry.state == stateSpilled {
+					s.removeElementLocked(cur, &removePaths)
+				}
+			}
+			s.misses++
+			s.mu.Unlock()
+			removeFiles(removePaths)
 			return nil, ErrNotFound
 		}
+
+		s.mu.Lock()
+		if cur, exists := s.items[k]; exists {
+			curEntry := cur.Value.(*ringEntry)
+			if curEntry == entry && curEntry.gen == gen && curEntry.state == stateSpilled {
+				s.lru.MoveToFront(cur)
+			}
+		}
+		s.hits++
+		s.mu.Unlock()
 		return raw, nil
 	default:
 		// stateSpilling: data is being flushed to disk unlocked; treat as transient miss.
@@ -277,6 +350,7 @@ func (s *RingStore) Put(_ context.Context, key SegmentKey, data []byte) error {
 				removePaths = append(removePaths, old.spillPath)
 			}
 			s.spilled--
+			s.spillBytes -= old.size
 		case stateSpilling:
 			// In-flight spiller will observe gen mismatch and remove its own file.
 		}
@@ -360,6 +434,7 @@ func (s *RingStore) Stats() Stats {
 		UsedBytes:  s.usedBytes,
 		MaxBytes:   s.maxBytes,
 		SpillFiles: s.spilled,
+		SpillBytes: s.spillBytes,
 	}
 }
 
@@ -378,7 +453,7 @@ func (s *RingStore) selectEvictionsLocked(removePaths *[]string) []spillTask {
 			break
 		}
 		entry := victim.Value.(*ringEntry)
-		if s.spillDir != "" {
+		if s.spillDir != "" && entry.size <= s.maxSpillBytes {
 			data := entry.data
 			s.usedBytes -= entry.size
 			entry.data = nil
@@ -429,20 +504,41 @@ func (s *RingStore) executeSpills(tasks []spillTask) {
 			removePaths = append(removePaths, task.path)
 			continue
 		}
+		if task.entry.size > s.maxSpillBytes {
+			removePaths = append(removePaths, task.path)
+			s.removeElementLocked(el, &removePaths)
+			continue
+		}
+
+		// Evict oldest spilled entries in a loop until both byte and count budgets fit.
+		for s.spillBytes+task.entry.size > s.maxSpillBytes || s.spilled+1 > int64(s.maxSpillEntries) {
+			oldest := s.oldestSpilledLocked(el)
+			if oldest == nil {
+				break
+			}
+			s.removeElementLocked(oldest, &removePaths)
+		}
 
 		task.entry.state = stateSpilled
 		task.entry.spillPath = task.path
 		s.spilled++
-
-		if len(s.items) > 4096 {
-			if oldest := s.lru.Back(); oldest != nil && oldest != el {
-				s.removeElementLocked(oldest, &removePaths)
-			}
-		}
+		s.spillBytes += task.entry.size
 	}
 	s.mu.Unlock()
 
 	removeFiles(removePaths)
+}
+
+func (s *RingStore) oldestSpilledLocked(exclude *list.Element) *list.Element {
+	for el := s.lru.Back(); el != nil; el = el.Prev() {
+		if el == exclude {
+			continue
+		}
+		if el.Value.(*ringEntry).state == stateSpilled {
+			return el
+		}
+	}
+	return nil
 }
 
 func (s *RingStore) spillFilePath(key string, gen uint64) string {
@@ -461,6 +557,7 @@ func (s *RingStore) removeElementLocked(el *list.Element, removePaths *[]string)
 			*removePaths = append(*removePaths, entry.spillPath)
 		}
 		s.spilled--
+		s.spillBytes -= entry.size
 	case stateSpilling:
 		// In-flight spiller will observe entry removal and delete its own file.
 	}

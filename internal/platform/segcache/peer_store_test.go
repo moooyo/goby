@@ -1,0 +1,423 @@
+package segcache
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/moooyo/goby/internal/kernel/workerwire"
+)
+
+func TestPeerStoreWriteThroughReplicationToOwner(t *testing.T) {
+	auth := newTestAuthenticator(t, "0123456789abcdef0123456789abcdef-write-through-secret")
+
+	localA, err := NewRingStore(4<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore A: %v", err)
+	}
+	localB, err := NewRingStore(4<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore B: %v", err)
+	}
+	localC, err := NewRingStore(4<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore C: %v", err)
+	}
+
+	var peerA, peerB, peerC *PeerStore
+	var peerAPuts atomic.Int64
+	var peerAGets atomic.Int64
+
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPut:
+			peerAPuts.Add(1)
+		case http.MethodGet:
+			peerAGets.Add(1)
+		}
+		peerA.ServeInternalSegment(w, r)
+	}))
+	defer srvA.Close()
+
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		peerB.ServeInternalSegment(w, r)
+	}))
+	defer srvB.Close()
+
+	srvC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		peerC.ServeInternalSegment(w, r)
+	}))
+	defer srvC.Close()
+
+	allPeers := []string{srvA.URL, srvB.URL, srvC.URL}
+
+	peerA, err = NewPeerStore(localA, PeerConfig{
+		SelfURL:      srvA.URL,
+		PeerURLs:     allPeers,
+		Auth:         auth,
+		NodeID:       "node-a",
+		HTTPClient:   srvA.Client(),
+		FetchTimeout: time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewPeerStore A: %v", err)
+	}
+	peerB, err = NewPeerStore(localB, PeerConfig{
+		SelfURL:      srvB.URL,
+		PeerURLs:     allPeers,
+		Auth:         auth,
+		NodeID:       "node-b",
+		HTTPClient:   srvB.Client(),
+		FetchTimeout: time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewPeerStore B: %v", err)
+	}
+	peerC, err = NewPeerStore(localC, PeerConfig{
+		SelfURL:      srvC.URL,
+		PeerURLs:     allPeers,
+		Auth:         auth,
+		NodeID:       "node-c",
+		HTTPClient:   srvC.Client(),
+		FetchTimeout: time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewPeerStore C: %v", err)
+	}
+
+	// Find an asset deterministically owned by Node A.
+	var assetOwnedByA int64 = -1
+	for id := int64(1); id <= 2000; id++ {
+		if peerA.OwnerURL(id) == srvA.URL {
+			assetOwnedByA = id
+			break
+		}
+	}
+	if assetOwnedByA < 0 {
+		t.Fatal("failed to locate an asset owned by node A")
+	}
+
+	ctx := context.Background()
+
+	// 1) Non-owner Node B Put must write locally AND replicate asynchronously to Owner A,
+	// making the segment immediately visible to Node C via Owner A.
+	putKey := SegmentKey{
+		AssetID:       assetOwnedByA,
+		MediaRevision: 1,
+		ProfileHash:   "1080p-8m-h264",
+		Track:         "video",
+		Index:         0,
+	}
+	putPayload := bytes.Repeat([]byte{0x7C}, 2048)
+	if err := peerB.Put(ctx, putKey, putPayload); err != nil {
+		t.Fatalf("peerB.Put: %v", err)
+	}
+	if err := peerB.WaitReplications(ctx); err != nil {
+		t.Fatalf("peerB.WaitReplications: %v", err)
+	}
+	if peerAPuts.Load() != 1 {
+		t.Fatalf("expected 1 replication PUT to owner A, got %d", peerAPuts.Load())
+	}
+
+	gotC, err := peerC.Get(ctx, putKey)
+	if err != nil || !bytes.Equal(gotC, putPayload) {
+		t.Fatalf("peerC.Get after Node B Put: len=%d err=%v", len(gotC), err)
+	}
+	if peerC.Stats().PeerHits != 1 {
+		t.Fatalf("peerC PeerHits = %d, want 1", peerC.Stats().PeerHits)
+	}
+
+	// 2) Non-owner Node B GetOrCompute (cold miss) computes locally and replicates to Owner A,
+	// so Node C GetOrCompute hits Owner A with 0 compute invocations.
+	compKey := SegmentKey{
+		AssetID:       assetOwnedByA,
+		MediaRevision: 1,
+		ProfileHash:   "1080p-8m-h264",
+		Track:         "video",
+		Index:         1,
+	}
+	compPayload := []byte("computed-on-node-b-visible-on-node-c")
+	var computeB, computeC atomic.Int32
+	gotB, err := peerB.GetOrCompute(ctx, compKey, func(context.Context) ([]byte, error) {
+		computeB.Add(1)
+		return compPayload, nil
+	})
+	if err != nil || !bytes.Equal(gotB, compPayload) || computeB.Load() != 1 {
+		t.Fatalf("peerB.GetOrCompute: len=%d calls=%d err=%v", len(gotB), computeB.Load(), err)
+	}
+	if err := peerB.WaitReplications(ctx); err != nil {
+		t.Fatalf("peerB.WaitReplications after GetOrCompute: %v", err)
+	}
+
+	gotC2, err := peerC.GetOrCompute(ctx, compKey, func(context.Context) ([]byte, error) {
+		computeC.Add(1)
+		return []byte("should-not-run"), nil
+	})
+	if err != nil || !bytes.Equal(gotC2, compPayload) || computeC.Load() != 0 {
+		t.Fatalf("peerC.GetOrCompute: got=%q calls=%d err=%v", string(gotC2), computeC.Load(), err)
+	}
+
+	// 3) ServeInternalSegment PUT security & loop-prevention checks.
+	// 3a) Unauthenticated PUT -> 401.
+	unauthReq, _ := http.NewRequestWithContext(ctx, http.MethodPut, srvA.URL+internalSegmentPath(putKey), bytes.NewReader([]byte("evil")))
+	unauthResp, err := srvA.Client().Do(unauthReq)
+	if err != nil {
+		t.Fatalf("unauth PUT: %v", err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauth PUT status = %d, want 401", unauthResp.StatusCode)
+	}
+
+	// 3b) Signed PUT with tampered body digest -> 401.
+	tamperReq, _ := http.NewRequestWithContext(ctx, http.MethodPut, srvA.URL+internalSegmentPath(putKey), bytes.NewReader([]byte("tampered")))
+	if err := auth.SignRequest(tamperReq, "node-b", sha256Hex([]byte("original")), time.Now().UTC()); err != nil {
+		t.Fatalf("SignRequest tamper: %v", err)
+	}
+	tamperResp, err := srvA.Client().Do(tamperReq)
+	if err != nil {
+		t.Fatalf("tampered PUT: %v", err)
+	}
+	_ = tamperResp.Body.Close()
+	if tamperResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("tampered PUT status = %d, want 401", tamperResp.StatusCode)
+	}
+
+	// 3c) Direct signed PUT to non-owner Node B writes strictly to localB without recursively fanning out to Owner A.
+	noFanoutKey := SegmentKey{AssetID: assetOwnedByA, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 9}
+	noFanoutData := []byte("strictly-local-on-b")
+	aPutsBefore := peerAPuts.Load()
+	directPut, _ := http.NewRequestWithContext(ctx, http.MethodPut, srvB.URL+internalSegmentPath(noFanoutKey), bytes.NewReader(noFanoutData))
+	if err := auth.SignRequest(directPut, "node-c", sha256Hex(noFanoutData), time.Now().UTC()); err != nil {
+		t.Fatalf("SignRequest direct PUT: %v", err)
+	}
+	directResp, err := srvB.Client().Do(directPut)
+	if err != nil {
+		t.Fatalf("direct PUT: %v", err)
+	}
+	_ = directResp.Body.Close()
+	if directResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("direct PUT status = %d, want 204", directResp.StatusCode)
+	}
+	if err := peerB.WaitReplications(ctx); err != nil {
+		t.Fatalf("WaitReplications: %v", err)
+	}
+	if peerAPuts.Load() != aPutsBefore {
+		t.Fatalf("ServeInternalSegment PUT recursively fanned out to owner A (+%d PUTs)", peerAPuts.Load()-aPutsBefore)
+	}
+	if gotLocalB, err := localB.Get(ctx, noFanoutKey); err != nil || !bytes.Equal(gotLocalB, noFanoutData) {
+		t.Fatalf("expected direct PUT stored in localB, got len=%d err=%v", len(gotLocalB), err)
+	}
+
+	// 3d) Oversized PUT (> maxSegmentBytes) -> 413 Request Entity Too Large.
+	bigReq := httptest.NewRequest(http.MethodPut, internalSegmentPath(noFanoutKey), bytes.NewReader([]byte("x")))
+	bigReq.ContentLength = maxSegmentBytes + 1
+	bigReq.Header.Set(workerwire.HeaderWorkerID, "node-c")
+	bigReq.Header.Set(workerwire.HeaderTimestamp, "1")
+	bigReq.Header.Set(workerwire.HeaderNonce, "n")
+	bigReq.Header.Set(workerwire.HeaderSignature, "s")
+	rec := httptest.NewRecorder()
+	peerA.ServeInternalSegment(rec, bigReq)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized PUT status = %d, want 413", rec.Code)
+	}
+}
+
+func TestPeerStoreCircuitBreakerTripsFastFailsAndRecovers(t *testing.T) {
+	auth := newTestAuthenticator(t, "0123456789abcdef0123456789abcdef-breaker-secret")
+
+	var clockMu sync.Mutex
+	curTime := time.Now().UTC()
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+	advanceClock := func(d time.Duration) {
+		clockMu.Lock()
+		curTime = curTime.Add(d)
+		clockMu.Unlock()
+	}
+
+	var mode atomic.Int32 // 0 = healthy, 1 = stall past fetchTimeout, 2 = 503
+	var ownerHits atomic.Int64
+	var peerA *PeerStore
+
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ownerHits.Add(1)
+		switch mode.Load() {
+		case 1:
+			select {
+			case <-r.Context().Done():
+			case <-time.After(2 * time.Second):
+			}
+			return
+		case 2:
+			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+			return
+		default:
+			peerA.ServeInternalSegment(w, r)
+		}
+	}))
+	defer srvA.Close()
+
+	localA, err := NewRingStore(4<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore A: %v", err)
+	}
+	localB, err := NewRingStore(4<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore B: %v", err)
+	}
+
+	selfB := "http://node-b.local:8080"
+	peerA, err = NewPeerStore(localA, PeerConfig{
+		SelfURL:  srvA.URL,
+		PeerURLs: []string{selfB},
+		Auth:     auth,
+		NodeID:   "node-a",
+		Now:      nowFn,
+	})
+	if err != nil {
+		t.Fatalf("NewPeerStore A: %v", err)
+	}
+
+	peerB, err := NewPeerStore(localB, PeerConfig{
+		SelfURL:          selfB,
+		PeerURLs:         []string{srvA.URL},
+		Auth:             auth,
+		NodeID:           "node-b",
+		HTTPClient:       srvA.Client(),
+		FetchTimeout:     120 * time.Millisecond,
+		BreakerThreshold: 2,
+		BreakerCooldown:  15 * time.Second,
+		SyncReplicate:    true,
+		Now:              nowFn,
+	})
+	if err != nil {
+		t.Fatalf("NewPeerStore B: %v", err)
+	}
+
+	var assetOwnedByA int64 = -1
+	for id := int64(1); id <= 2000; id++ {
+		if peerB.OwnerURL(id) == srvA.URL {
+			assetOwnedByA = id
+			break
+		}
+	}
+	if assetOwnedByA < 0 {
+		t.Fatal("failed to locate an asset owned by node A")
+	}
+
+	ctx := context.Background()
+	seededKey := SegmentKey{AssetID: assetOwnedByA, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 42}
+	seededData := []byte("healthy-owner-segment")
+	if err := localA.Put(ctx, seededKey, seededData); err != nil {
+		t.Fatalf("localA.Put: %v", err)
+	}
+
+	// Put owner A into stall mode: 2 consecutive timeouts trip the breaker open.
+	mode.Store(1)
+	for i := 0; i < 2; i++ {
+		k := SegmentKey{AssetID: assetOwnedByA, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: i}
+		if _, err := peerB.Get(ctx, k); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("miss %d err = %v, want ErrNotFound", i, err)
+		}
+	}
+	if ownerHits.Load() != 2 {
+		t.Fatalf("expected 2 requests to trip breaker, got %d", ownerHits.Load())
+	}
+
+	// Circuit is now OPEN: 10 consecutive misses AND a SyncReplicate Put must fast-fail
+	// in < 50ms total without touching the stalled owner.
+	start := time.Now()
+	for i := 10; i < 20; i++ {
+		k := SegmentKey{AssetID: assetOwnedByA, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: i}
+		if _, err := peerB.Get(ctx, k); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("open-circuit miss %d err = %v, want ErrNotFound", i, err)
+		}
+	}
+	putDuringOpen := SegmentKey{AssetID: assetOwnedByA, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 99}
+	if err := peerB.Put(ctx, putDuringOpen, []byte("local-only-while-open")); err != nil {
+		t.Fatalf("Put during open circuit: %v", err)
+	}
+	elapsed := time.Since(start)
+	if elapsed >= 50*time.Millisecond {
+		t.Fatalf("open-circuit misses + Put took %v, want < 50ms fast-fail", elapsed)
+	}
+	if ownerHits.Load() != 2 {
+		t.Fatalf("open circuit sent requests to dead peer: ownerHits=%d, want 2", ownerHits.Load())
+	}
+
+	// Advance clock past cooldown while peer returns 503: single half-open probe fails and reopens circuit.
+	mode.Store(2)
+	advanceClock(16 * time.Second)
+
+	probeKey := SegmentKey{AssetID: assetOwnedByA, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 30}
+	if _, err := peerB.Get(ctx, probeKey); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("half-open failing probe err = %v, want ErrNotFound", err)
+	}
+	if ownerHits.Load() != 3 {
+		t.Fatalf("expected exactly 1 half-open probe (ownerHits=3), got %d", ownerHits.Load())
+	}
+	// Immediately after failed probe, circuit must be OPEN again (zero peer hits).
+	if _, err := peerB.Get(ctx, SegmentKey{AssetID: assetOwnedByA, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 31}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("reopened circuit err = %v, want ErrNotFound", err)
+	}
+	if ownerHits.Load() != 3 {
+		t.Fatalf("reopened circuit should not hit peer, ownerHits=%d", ownerHits.Load())
+	}
+
+	// Peer recovers; advance clock past cooldown -> half-open probe succeeds and closes circuit!
+	mode.Store(0)
+	advanceClock(16 * time.Second)
+
+	got, err := peerB.Get(ctx, seededKey)
+	if err != nil || !bytes.Equal(got, seededData) {
+		t.Fatalf("recovery half-open Get = (%q, %v), want (%q, nil)", string(got), err, string(seededData))
+	}
+	if ownerHits.Load() != 4 {
+		t.Fatalf("expected 4 total hits after recovery probe, got %d", ownerHits.Load())
+	}
+
+	// Verify circuit is now CLOSED by fetching another key from owner A.
+	seededKey2 := SegmentKey{AssetID: assetOwnedByA, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 43}
+	if err := localA.Put(ctx, seededKey2, []byte("closed-circuit-hit")); err != nil {
+		t.Fatalf("localA.Put 2: %v", err)
+	}
+	got2, err := peerB.Get(ctx, seededKey2)
+	if err != nil || string(got2) != "closed-circuit-hit" {
+		t.Fatalf("closed-circuit Get = (%q, %v)", string(got2), err)
+	}
+	if ownerHits.Load() != 5 {
+		t.Fatalf("expected 5 total hits after closed-circuit fetch, got %d", ownerHits.Load())
+	}
+
+	// Concurrent half-open race test: trip breaker again via 503, then fire 16 concurrent Gets right at cooldown boundary.
+	mode.Store(2)
+	for i := 50; i < 52; i++ {
+		_, _ = peerB.Get(ctx, SegmentKey{AssetID: assetOwnedByA, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: i})
+	}
+	hitsBeforeRace := ownerHits.Load()
+	mode.Store(1) // stall so concurrent goroutines overlap while probe is in flight
+	advanceClock(16 * time.Second)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, _ = peerB.Get(ctx, SegmentKey{AssetID: assetOwnedByA, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 60 + idx})
+		}(i)
+	}
+	wg.Wait()
+	if delta := ownerHits.Load() - hitsBeforeRace; delta != 1 {
+		t.Fatalf("expected exactly 1 concurrent half-open probe, got %d", delta)
+	}
+}

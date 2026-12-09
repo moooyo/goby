@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -265,7 +267,7 @@ func TestRingStoreConcurrentSpillPutGetDeleteRace(t *testing.T) {
 		}
 	}
 	st := store.Stats()
-	if st.Entries != 0 || st.UsedBytes != 0 || st.SpillFiles != 0 {
+	if st.Entries != 0 || st.UsedBytes != 0 || st.SpillFiles != 0 || st.SpillBytes != 0 {
 		t.Fatalf("expected clean stats after DeletePrefix, got %+v", st)
 	}
 	entries, err := os.ReadDir(spill)
@@ -274,5 +276,204 @@ func TestRingStoreConcurrentSpillPutGetDeleteRace(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("expected 0 residual spill files, got %d", len(entries))
+	}
+}
+
+func TestRingStoreByteBoundedSpillEviction(t *testing.T) {
+	spill := t.TempDir()
+	store, err := NewRingStoreWithConfig(Config{
+		MaxBytes:        1200,
+		SpillDir:        spill,
+		MaxSpillBytes:   1500,
+		MaxSpillEntries: 100,
+	})
+	if err != nil {
+		t.Fatalf("NewRingStoreWithConfig: %v", err)
+	}
+	ctx := context.Background()
+
+	// Insert 5 x 500B segments: 2 stay in RAM (1000B), 3 spill to disk (1500B).
+	for i := 0; i < 5; i++ {
+		k := SegmentKey{AssetID: 1, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: i}
+		if err := store.Put(ctx, k, bytes.Repeat([]byte{byte(i + 1)}, 500)); err != nil {
+			t.Fatalf("Put %d: %v", i, err)
+		}
+	}
+	st := store.Stats()
+	if st.SpillFiles != 3 || st.SpillBytes != 1500 {
+		t.Fatalf("after 5x500B puts: SpillFiles=%d SpillBytes=%d, want 3 / 1500", st.SpillFiles, st.SpillBytes)
+	}
+
+	// Insert a 1100B segment (evicts both 500B RAM entries -> spill evicts oldest to stay <= 1500B),
+	// then insert another 1100B segment so the first 1100B segment spills and must evict MULTIPLE 500B spill files.
+	big1 := SegmentKey{AssetID: 1, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 10}
+	big2 := SegmentKey{AssetID: 1, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 11}
+	if err := store.Put(ctx, big1, bytes.Repeat([]byte{0xAA}, 1100)); err != nil {
+		t.Fatalf("Put big1: %v", err)
+	}
+	if err := store.Put(ctx, big2, bytes.Repeat([]byte{0xBB}, 1100)); err != nil {
+		t.Fatalf("Put big2: %v", err)
+	}
+
+	st = store.Stats()
+	if st.SpillBytes > 1500 {
+		t.Fatalf("SpillBytes=%d exceeded MaxSpillBytes=1500", st.SpillBytes)
+	}
+	if st.SpillFiles != 1 || st.SpillBytes != 1100 {
+		t.Fatalf("expected only big1 spilled (1 file / 1100B), got files=%d bytes=%d", st.SpillFiles, st.SpillBytes)
+	}
+
+	// Verify actual disk usage matches tracked SpillBytes.
+	var diskFiles int
+	var diskBytes int64
+	dirEntries, err := os.ReadDir(spill)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	for _, de := range dirEntries {
+		if strings.HasSuffix(de.Name(), ".seg") {
+			info, statErr := de.Info()
+			if statErr != nil {
+				t.Fatalf("Info: %v", statErr)
+			}
+			diskFiles++
+			diskBytes += info.Size()
+		}
+	}
+	if int64(diskFiles) != st.SpillFiles || diskBytes != st.SpillBytes {
+		t.Fatalf("disk (%d files, %d bytes) != stats (%d files, %d bytes)", diskFiles, diskBytes, st.SpillFiles, st.SpillBytes)
+	}
+
+	// big1 must be readable from spill; oldest small entries must be evicted.
+	gotBig1, err := store.Get(ctx, big1)
+	if err != nil || len(gotBig1) != 1100 || gotBig1[0] != 0xAA {
+		t.Fatalf("Get(big1) = len=%d err=%v", len(gotBig1), err)
+	}
+	oldest := SegmentKey{AssetID: 1, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 0}
+	if _, err := store.Get(ctx, oldest); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected oldest spilled key evicted, got err=%v", err)
+	}
+
+	// Verify MaxSpillEntries safety cap is also enforced.
+	spill2 := t.TempDir()
+	entryCapStore, err := NewRingStoreWithConfig(Config{
+		MaxBytes:        200,
+		SpillDir:        spill2,
+		MaxSpillBytes:   1 << 20,
+		MaxSpillEntries: 2,
+	})
+	if err != nil {
+		t.Fatalf("NewRingStoreWithConfig entryCap: %v", err)
+	}
+	for i := 0; i < 6; i++ {
+		k := SegmentKey{AssetID: 2, MediaRevision: 1, ProfileHash: "720p", Track: "video", Index: i}
+		if err := entryCapStore.Put(ctx, k, bytes.Repeat([]byte{byte(i + 1)}, 150)); err != nil {
+			t.Fatalf("Put entryCap %d: %v", i, err)
+		}
+	}
+	stCap := entryCapStore.Stats()
+	if stCap.SpillFiles > 2 {
+		t.Fatalf("SpillFiles=%d exceeded MaxSpillEntries=2", stCap.SpillFiles)
+	}
+}
+
+func TestRingStoreMissingAndCorruptedSpillFileCountsMissAndPrunesEntry(t *testing.T) {
+	spill := t.TempDir()
+	store, err := NewRingStoreWithConfig(Config{
+		MaxBytes:      512,
+		SpillDir:      spill,
+		MaxSpillBytes: 4096,
+	})
+	if err != nil {
+		t.Fatalf("NewRingStoreWithConfig: %v", err)
+	}
+	ctx := context.Background()
+
+	k0 := SegmentKey{AssetID: 7, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 0}
+	k1 := SegmentKey{AssetID: 7, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 1}
+	k2 := SegmentKey{AssetID: 7, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 2}
+	for _, k := range []SegmentKey{k0, k1, k2} {
+		if err := store.Put(ctx, k, bytes.Repeat([]byte{byte(k.Index + 1)}, 400)); err != nil {
+			t.Fatalf("Put %s: %v", k.String(), err)
+		}
+	}
+
+	stBefore := store.Stats()
+	if stBefore.SpillFiles != 2 || stBefore.SpillBytes != 800 {
+		t.Fatalf("expected 2 spilled files (800B), got %+v", stBefore)
+	}
+
+	// Remove one spill file directly and truncate the other to 0 bytes.
+	entries, err := os.ReadDir(spill)
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("expected 2 spill files on disk, got %d err=%v", len(entries), err)
+	}
+	if err := os.Remove(filepath.Join(spill, entries[0].Name())); err != nil {
+		t.Fatalf("remove spill file: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(spill, entries[1].Name()), nil, 0o600); err != nil {
+		t.Fatalf("truncate spill file: %v", err)
+	}
+
+	hitsBefore := stBefore.Hits
+	missesBefore := stBefore.Misses
+
+	if _, err := store.Get(ctx, k0); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Get(k0) = %v, want ErrNotFound", err)
+	}
+	if _, err := store.Get(ctx, k1); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Get(k1) = %v, want ErrNotFound", err)
+	}
+
+	stAfter := store.Stats()
+	if stAfter.Hits != hitsBefore {
+		t.Fatalf("Hits incremented on missing/corrupted spill read: before=%d after=%d", hitsBefore, stAfter.Hits)
+	}
+	if stAfter.Misses != missesBefore+2 {
+		t.Fatalf("Misses = %d, want %d", stAfter.Misses, missesBefore+2)
+	}
+	if stAfter.SpillFiles != 0 || stAfter.SpillBytes != 0 {
+		t.Fatalf("stale spilled entries not pruned: %+v", stAfter)
+	}
+	if stAfter.Entries != 1 {
+		t.Fatalf("expected only in-RAM k2 remaining (Entries=1), got %+v", stAfter)
+	}
+}
+
+func TestRingStoreStartupSweepsOrphanSegFiles(t *testing.T) {
+	spill := t.TempDir()
+	orphan1 := filepath.Join(spill, "deadbeef_1.seg")
+	orphan2 := filepath.Join(spill, "cafebabe_2.seg")
+	unrelatedFile := filepath.Join(spill, "README.txt")
+	unrelatedDir := filepath.Join(spill, "nested.seg")
+
+	if err := os.WriteFile(orphan1, []byte("stale-1"), 0o600); err != nil {
+		t.Fatalf("write orphan1: %v", err)
+	}
+	if err := os.WriteFile(orphan2, []byte("stale-2"), 0o600); err != nil {
+		t.Fatalf("write orphan2: %v", err)
+	}
+	if err := os.WriteFile(unrelatedFile, []byte("keep"), 0o600); err != nil {
+		t.Fatalf("write unrelated: %v", err)
+	}
+	if err := os.Mkdir(unrelatedDir, 0o700); err != nil {
+		t.Fatalf("mkdir unrelatedDir: %v", err)
+	}
+
+	if _, err := NewRingStore(1024, spill); err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+
+	if _, err := os.Stat(orphan1); !os.IsNotExist(err) {
+		t.Fatalf("expected orphan1.seg removed on startup, stat err=%v", err)
+	}
+	if _, err := os.Stat(orphan2); !os.IsNotExist(err) {
+		t.Fatalf("expected orphan2.seg removed on startup, stat err=%v", err)
+	}
+	if _, err := os.Stat(unrelatedFile); err != nil {
+		t.Fatalf("unrelated file should be preserved, stat err=%v", err)
+	}
+	if info, err := os.Stat(unrelatedDir); err != nil || !info.IsDir() {
+		t.Fatalf("unrelated directory should be preserved, info=%v err=%v", info, err)
 	}
 }

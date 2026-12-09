@@ -18,7 +18,7 @@ import (
 // rootless read-only OCI containers and seccomp.amd.json.
 const (
 	FrameHeaderBytes = 5
-	MaxPayloadBytes  = 16 << 20 // 16 MiB per frame
+	MaxPayloadBytes  = 64 << 20 // 64 MiB per frame (aligned with cmaf.DefaultMaxFragmentBytes and segcache.maxSegmentBytes)
 )
 
 // MsgType identifies one framed IPC message between worker and helper.

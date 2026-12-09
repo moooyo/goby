@@ -3,6 +3,7 @@ package helperwire
 import (
 	"bufio"
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"io"
 	"testing"
@@ -68,6 +69,10 @@ func TestFrameRoundTripBinaryAndJSON(t *testing.T) {
 }
 
 func TestFrameSizeLimitRejected(t *testing.T) {
+	if MaxPayloadBytes != 64<<20 {
+		t.Fatalf("MaxPayloadBytes = %d, want %d (64 MiB)", MaxPayloadBytes, 64<<20)
+	}
+
 	var buf bytes.Buffer
 	oversize := make([]byte, MaxPayloadBytes+1)
 	if err := WriteFrame(&buf, MsgOutputChunk, oversize); !errors.Is(err, ErrFrameTooLarge) {
@@ -75,8 +80,10 @@ func TestFrameSizeLimitRejected(t *testing.T) {
 	}
 
 	// Wire header advertising MaxPayloadBytes+1 must be rejected before allocating.
-	badHdr := []byte{byte(MsgOutputChunk), 0x01, 0x00, 0x00, 0x01} // 16 MiB + 1
-	if _, err := ReadFrame(bytes.NewReader(badHdr)); !errors.Is(err, ErrFrameTooLarge) {
+	var badHdr [FrameHeaderBytes]byte
+	badHdr[0] = byte(MsgOutputChunk)
+	binary.BigEndian.PutUint32(badHdr[1:5], uint32(MaxPayloadBytes+1))
+	if _, err := ReadFrame(bytes.NewReader(badHdr[:])); !errors.Is(err, ErrFrameTooLarge) {
 		t.Fatalf("expected ErrFrameTooLarge on read, got %v", err)
 	}
 }

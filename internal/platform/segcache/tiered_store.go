@@ -111,8 +111,8 @@ func (s *TieredStore) DeletePrefix(ctx context.Context, assetID int64, mediaRevi
 	}); err != nil && !errors.Is(err, s3client.ErrNotFound) {
 		return err
 	}
-	for _, k := range keys {
-		if err := s.s3.DeleteObject(ctx, k); err != nil {
+	if len(keys) > 0 {
+		if err := s.s3.DeleteObjects(ctx, keys); err != nil {
 			return err
 		}
 	}

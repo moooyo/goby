@@ -4,12 +4,16 @@ import (
 	"bytes"
 	"context"
 	"crypto/hmac"
+	"crypto/md5"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -19,12 +23,19 @@ import (
 )
 
 const (
-	defaultRegion          = "us-east-1"
-	unsignedPayloadHash    = "UNSIGNED-PAYLOAD"
-	emptyPayloadSHA256Hex  = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-	maxErrorBodyReadBytes  = 4096
-	defaultHTTPTimeout     = 30 * time.Second
-	defaultListMaxKeys     = 1000
+	defaultRegion                = "us-east-1"
+	unsignedPayloadHash          = "UNSIGNED-PAYLOAD"
+	emptyPayloadSHA256Hex        = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	maxErrorBodyReadBytes        = 4096
+	defaultDialTimeout           = 10 * time.Second
+	defaultTLSHandshakeTimeout   = 10 * time.Second
+	defaultResponseHeaderTimeout = 30 * time.Second
+	defaultIdleConnTimeout       = 90 * time.Second
+	defaultMaxRetries            = 3
+	defaultRetryBaseDelay        = 100 * time.Millisecond
+	maxRetryDelay                = 5 * time.Second
+	defaultListMaxKeys           = 1000
+	maxDeleteObjectsBatch        = 1000
 )
 
 var (
@@ -36,15 +47,19 @@ var (
 
 // Config configures a pure-stdlib AWS Signature Version 4 S3/MinIO client.
 type Config struct {
-	Endpoint        string // e.g. "http://minio:9000" or "https://s3.us-east-1.amazonaws.com"
-	Region          string // defaults to "us-east-1"
-	Bucket          string
-	AccessKeyID     string
-	SecretAccessKey string
-	SessionToken    string // optional STS session token
-	UsePathStyle    bool   // true for MinIO/Garage/R2 custom endpoints; auto-enabled for non-amazonaws endpoints
-	HTTPClient      *http.Client
-	Now             func() time.Time
+	Endpoint         string        // e.g. "http://minio:9000" or "https://s3.us-east-1.amazonaws.com"
+	Region           string        // defaults to "us-east-1"
+	Bucket           string
+	AccessKeyID      string
+	SecretAccessKey  string
+	SessionToken     string        // optional STS session token (signed via X-Amz-Security-Token)
+	UsePathStyle     bool          // explicitly force path-style addressing
+	VirtualHostStyle bool          // explicitly force virtual-hosted-style addressing (including non-amazonaws.com endpoints)
+	Timeout          time.Duration // transport ResponseHeaderTimeout (defaults to 30s); streaming reads governed strictly by ctx
+	MaxRetries       int           // retries on transient 429/5xx/network errors (defaults to 3; <0 disables retries)
+	RetryBaseDelay   time.Duration // initial exponential backoff delay (defaults to 100ms)
+	HTTPClient       *http.Client
+	Now              func() time.Time
 }
 
 // ObjectInfo describes metadata for a single S3 object returned by HeadObject or ListObjectsV2.
@@ -65,6 +80,8 @@ type Client struct {
 	secretAccessKey string
 	sessionToken    string
 	usePathStyle    bool
+	maxRetries      int
+	retryBaseDelay  time.Duration
 	httpClient      *http.Client
 	now             func() time.Time
 }
@@ -86,17 +103,59 @@ func New(cfg Config) (*Client, error) {
 	if strings.TrimSpace(cfg.AccessKeyID) == "" || strings.TrimSpace(cfg.SecretAccessKey) == "" {
 		return nil, fmt.Errorf("%w: access_key_id and secret_access_key are required", ErrInvalidConfig)
 	}
+	if cfg.UsePathStyle && cfg.VirtualHostStyle {
+		return nil, fmt.Errorf("%w: UsePathStyle and VirtualHostStyle are mutually exclusive", ErrInvalidConfig)
+	}
 	region := strings.TrimSpace(cfg.Region)
 	if region == "" {
 		region = defaultRegion
 	}
-	usePathStyle := cfg.UsePathStyle
-	if !usePathStyle && !strings.HasSuffix(strings.ToLower(u.Hostname()), ".amazonaws.com") {
+
+	var usePathStyle bool
+	switch {
+	case cfg.VirtualHostStyle:
+		usePathStyle = false
+	case cfg.UsePathStyle:
 		usePathStyle = true
+	default:
+		usePathStyle = !strings.HasSuffix(strings.ToLower(u.Hostname()), ".amazonaws.com")
 	}
+
+	maxRetries := cfg.MaxRetries
+	if maxRetries == 0 {
+		maxRetries = defaultMaxRetries
+	} else if maxRetries < 0 {
+		maxRetries = 0
+	}
+	retryBase := cfg.RetryBaseDelay
+	if retryBase <= 0 {
+		retryBase = defaultRetryBaseDelay
+	}
+
 	hc := cfg.HTTPClient
 	if hc == nil {
-		hc = &http.Client{Timeout: defaultHTTPTimeout}
+		headerTimeout := cfg.Timeout
+		if headerTimeout <= 0 {
+			headerTimeout = defaultResponseHeaderTimeout
+		}
+		transport := &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:   defaultDialTimeout,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          100,
+			MaxIdleConnsPerHost:   32,
+			IdleConnTimeout:       defaultIdleConnTimeout,
+			TLSHandshakeTimeout:   defaultTLSHandshakeTimeout,
+			ResponseHeaderTimeout: headerTimeout,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
+		hc = &http.Client{
+			Timeout:   0, // streaming GetObject bodies governed strictly by caller ctx
+			Transport: transport,
+		}
 	}
 	nowFn := cfg.Now
 	if nowFn == nil {
@@ -110,14 +169,21 @@ func New(cfg Config) (*Client, error) {
 		secretAccessKey: strings.TrimSpace(cfg.SecretAccessKey),
 		sessionToken:    strings.TrimSpace(cfg.SessionToken),
 		usePathStyle:    usePathStyle,
+		maxRetries:      maxRetries,
+		retryBaseDelay:  retryBase,
 		httpClient:      hc,
 		now:             nowFn,
 	}, nil
 }
 
+type readSeekerOnly struct {
+	io.ReadSeeker
+}
+
 // PutObject uploads body to key. If payloadSHA256Hex is empty, UNSIGNED-PAYLOAD is
 // used when contentLength >= 0; passing the precomputed SHA-256 hex enables full
-// SigV4 payload integrity verification.
+// SigV4 payload integrity verification. Retries automatically on transient errors
+// when body is nil, empty, or implements io.ReadSeeker.
 func (c *Client) PutObject(
 	ctx context.Context,
 	key string,
@@ -137,22 +203,55 @@ func (c *Client) PutObject(
 			payloadSHA256Hex = unsignedPayloadHash
 		}
 	}
-	reqURL, host := c.objectURL(key, nil)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, reqURL, body)
-	if err != nil {
-		return err
-	}
-	req.Host = host
-	if contentLength >= 0 {
-		req.ContentLength = contentLength
-	}
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
-	req.Header.Set("Content-Type", contentType)
-	c.signRequest(req, payloadSHA256Hex)
 
-	resp, err := c.httpClient.Do(req)
+	var (
+		seeker      io.ReadSeeker
+		startOffset int64
+		canRetry    bool
+		hideCloser  bool
+	)
+	if body == nil || contentLength == 0 {
+		canRetry = true
+	} else if rs, ok := body.(io.ReadSeeker); ok {
+		if off, err := rs.Seek(0, io.SeekCurrent); err == nil {
+			seeker = rs
+			startOffset = off
+			canRetry = true
+			_, hideCloser = body.(io.Closer)
+		}
+	}
+
+	reqURL, host := c.objectURL(key, nil)
+	first := true
+	resp, err := c.doWithRetry(ctx, canRetry, func() (*http.Request, error) {
+		var reqBody io.Reader = body
+		if seeker != nil {
+			if !first {
+				if _, seekErr := seeker.Seek(startOffset, io.SeekStart); seekErr != nil {
+					return nil, seekErr
+				}
+			}
+			if hideCloser {
+				reqBody = io.NopCloser(readSeekerOnly{seeker})
+			}
+		}
+		first = false
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, reqURL, reqBody)
+		if err != nil {
+			return nil, err
+		}
+		req.Host = host
+		if contentLength >= 0 {
+			req.ContentLength = contentLength
+		}
+		req.Header.Set("Content-Type", contentType)
+		c.signRequest(req, payloadSHA256Hex)
+		return req, nil
+	})
 	if err != nil {
 		return err
 	}
@@ -171,14 +270,15 @@ func (c *Client) GetObject(ctx context.Context, key string) (io.ReadCloser, int6
 		return nil, 0, ErrNotFound
 	}
 	reqURL, host := c.objectURL(key, nil)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
-	if err != nil {
-		return nil, 0, err
-	}
-	req.Host = host
-	c.signRequest(req, emptyPayloadSHA256Hex)
-
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.doWithRetry(ctx, true, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Host = host
+		c.signRequest(req, emptyPayloadSHA256Hex)
+		return req, nil
+	})
 	if err != nil {
 		return nil, 0, err
 	}
@@ -196,14 +296,15 @@ func (c *Client) HeadObject(ctx context.Context, key string) (ObjectInfo, error)
 		return ObjectInfo{}, ErrNotFound
 	}
 	reqURL, host := c.objectURL(key, nil)
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, reqURL, nil)
-	if err != nil {
-		return ObjectInfo{}, err
-	}
-	req.Host = host
-	c.signRequest(req, emptyPayloadSHA256Hex)
-
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.doWithRetry(ctx, true, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodHead, reqURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Host = host
+		c.signRequest(req, emptyPayloadSHA256Hex)
+		return req, nil
+	})
 	if err != nil {
 		return ObjectInfo{}, err
 	}
@@ -243,14 +344,15 @@ func (c *Client) DeleteObject(ctx context.Context, key string) error {
 		return nil
 	}
 	reqURL, host := c.objectURL(key, nil)
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, reqURL, nil)
-	if err != nil {
-		return err
-	}
-	req.Host = host
-	c.signRequest(req, emptyPayloadSHA256Hex)
-
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.doWithRetry(ctx, true, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodDelete, reqURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Host = host
+		c.signRequest(req, emptyPayloadSHA256Hex)
+		return req, nil
+	})
 	if err != nil {
 		return err
 	}
@@ -262,7 +364,103 @@ func (c *Client) DeleteObject(ctx context.Context, key string) error {
 	return mapHTTPError("DeleteObject", key, resp)
 }
 
+type deleteObjectsRequestXML struct {
+	XMLName xml.Name             `xml:"Delete"`
+	Quiet   bool                 `xml:"Quiet"`
+	Objects []deleteObjectKeyXML `xml:"Object"`
+}
+
+type deleteObjectKeyXML struct {
+	Key string `xml:"Key"`
+}
+
+type deleteObjectsResultXML struct {
+	Errors []struct {
+		Key     string `xml:"Key"`
+		Code    string `xml:"Code"`
+		Message string `xml:"Message"`
+	} `xml:"Error"`
+}
+
+// DeleteObjects removes keys in batches of up to 1,000 using the S3 multi-object
+// POST ?delete endpoint with Content-MD5 integrity verification.
+func (c *Client) DeleteObjects(ctx context.Context, keys []string) error {
+	clean := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if trimmed := strings.TrimLeft(k, "/"); trimmed != "" {
+			clean = append(clean, trimmed)
+		}
+	}
+	if len(clean) == 0 {
+		return nil
+	}
+
+	reqURL, host := c.objectURL("", url.Values{"delete": {""}})
+	for start := 0; start < len(clean); start += maxDeleteObjectsBatch {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		end := min(start+maxDeleteObjectsBatch, len(clean))
+		batch := clean[start:end]
+
+		reqPayload := deleteObjectsRequestXML{
+			Quiet:   true,
+			Objects: make([]deleteObjectKeyXML, len(batch)),
+		}
+		for i, k := range batch {
+			reqPayload.Objects[i] = deleteObjectKeyXML{Key: k}
+		}
+		bodyBytes, err := xml.Marshal(reqPayload)
+		if err != nil {
+			return fmt.Errorf("s3client: marshal DeleteObjects XML: %w", err)
+		}
+		md5Sum := md5.Sum(bodyBytes)
+		contentMD5 := base64.StdEncoding.EncodeToString(md5Sum[:])
+		shaSum := sha256.Sum256(bodyBytes)
+		payloadHash := hex.EncodeToString(shaSum[:])
+
+		resp, err := c.doWithRetry(ctx, true, func() (*http.Request, error) {
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(bodyBytes))
+			if err != nil {
+				return nil, err
+			}
+			req.Host = host
+			req.ContentLength = int64(len(bodyBytes))
+			req.Header.Set("Content-Type", "application/xml")
+			req.Header.Set("Content-MD5", contentMD5)
+			c.signRequest(req, payloadHash)
+			return req, nil
+		})
+		if err != nil {
+			return err
+		}
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
+			resp.Body = io.NopCloser(bytes.NewReader(raw))
+			return mapHTTPError("DeleteObjects", "", resp)
+		}
+		if readErr != nil {
+			return readErr
+		}
+		if len(raw) > 0 {
+			var result deleteObjectsResultXML
+			if err := xml.Unmarshal(raw, &result); err != nil {
+				return fmt.Errorf("s3client: decode DeleteObjects XML: %w", err)
+			}
+			for _, itemErr := range result.Errors {
+				if strings.EqualFold(itemErr.Code, "NoSuchKey") {
+					continue
+				}
+				return fmt.Errorf("s3client: DeleteObjects failed for %q (%s): %s", itemErr.Key, itemErr.Code, itemErr.Message)
+			}
+		}
+	}
+	return nil
+}
+
 type listBucketResultXML struct {
+	EncodingType          string `xml:"EncodingType"`
 	IsTruncated           bool   `xml:"IsTruncated"`
 	NextContinuationToken string `xml:"NextContinuationToken"`
 	Contents              []struct {
@@ -273,7 +471,8 @@ type listBucketResultXML struct {
 	} `xml:"Contents"`
 }
 
-// ListObjectsV2 streams all objects under prefix using paginated S3 ListObjectsV2 calls.
+// ListObjectsV2 streams all objects under prefix using paginated S3 ListObjectsV2 calls
+// with encoding-type=url for safe handling of XML-unsafe key characters.
 func (c *Client) ListObjectsV2(ctx context.Context, prefix string, fn func(ObjectInfo) error) error {
 	if fn == nil {
 		return nil
@@ -285,6 +484,7 @@ func (c *Client) ListObjectsV2(ctx context.Context, prefix string, fn func(Objec
 		}
 		q := url.Values{}
 		q.Set("list-type", "2")
+		q.Set("encoding-type", "url")
 		q.Set("max-keys", strconv.Itoa(defaultListMaxKeys))
 		if prefix != "" {
 			q.Set("prefix", strings.TrimLeft(prefix, "/"))
@@ -294,14 +494,15 @@ func (c *Client) ListObjectsV2(ctx context.Context, prefix string, fn func(Objec
 		}
 
 		reqURL, host := c.objectURL("", q)
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
-		if err != nil {
-			return err
-		}
-		req.Host = host
-		c.signRequest(req, emptyPayloadSHA256Hex)
-
-		resp, err := c.httpClient.Do(req)
+		resp, err := c.doWithRetry(ctx, true, func() (*http.Request, error) {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+			if err != nil {
+				return nil, err
+			}
+			req.Host = host
+			c.signRequest(req, emptyPayloadSHA256Hex)
+			return req, nil
+		})
 		if err != nil {
 			return err
 		}
@@ -319,7 +520,16 @@ func (c *Client) ListObjectsV2(ctx context.Context, prefix string, fn func(Objec
 		if err := xml.Unmarshal(raw, &page); err != nil {
 			return fmt.Errorf("s3client: decode ListObjectsV2 XML: %w", err)
 		}
+		urlEncoded := strings.EqualFold(strings.TrimSpace(page.EncodingType), "url")
 		for _, item := range page.Contents {
+			objKey := item.Key
+			if urlEncoded {
+				decoded, unescapeErr := url.QueryUnescape(objKey)
+				if unescapeErr != nil {
+					return fmt.Errorf("s3client: decode ListObjectsV2 key %q: %w", objKey, unescapeErr)
+				}
+				objKey = decoded
+			}
 			var modTime time.Time
 			if item.LastModified != "" {
 				if t, parseErr := time.Parse(time.RFC3339Nano, item.LastModified); parseErr == nil {
@@ -327,7 +537,7 @@ func (c *Client) ListObjectsV2(ctx context.Context, prefix string, fn func(Objec
 				}
 			}
 			if err := fn(ObjectInfo{
-				Key:          item.Key,
+				Key:          objKey,
 				Size:         item.Size,
 				LastModified: modTime,
 				ETag:         strings.Trim(item.ETag, `"`),
@@ -339,6 +549,76 @@ func (c *Client) ListObjectsV2(ctx context.Context, prefix string, fn func(Objec
 			return nil
 		}
 		token = page.NextContinuationToken
+	}
+}
+
+func (c *Client) doWithRetry(ctx context.Context, canRetry bool, buildReq func() (*http.Request, error)) (*http.Response, error) {
+	attempts := 1
+	if canRetry {
+		attempts += c.maxRetries
+	}
+	var lastErr error
+	for attempt := 0; attempt < attempts; attempt++ {
+		if attempt > 0 {
+			if err := sleepContext(ctx, c.retryBackoff(attempt-1)); err != nil {
+				return nil, err
+			}
+		}
+		req, err := buildReq()
+		if err != nil {
+			return nil, err
+		}
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, err
+			}
+			lastErr = err
+			continue
+		}
+		if isRetryableStatus(resp.StatusCode) && attempt+1 < attempts {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyReadBytes))
+			_ = resp.Body.Close()
+			continue
+		}
+		return resp, nil
+	}
+	return nil, lastErr
+}
+
+func isRetryableStatus(code int) bool {
+	switch code {
+	case http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *Client) retryBackoff(attempt int) time.Duration {
+	delay := c.retryBaseDelay << attempt
+	if delay <= 0 || delay > maxRetryDelay {
+		delay = maxRetryDelay
+	}
+	half := delay / 2
+	if half <= 0 {
+		return delay
+	}
+	return half + time.Duration(rand.Int64N(int64(half)+1))
+}
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
 	}
 }
 
@@ -391,6 +671,9 @@ func (c *Client) signRequest(req *http.Request, payloadHash string) {
 	}
 	if ct := strings.TrimSpace(req.Header.Get("Content-Type")); ct != "" {
 		signedHeaderMap["content-type"] = ct
+	}
+	if cmd5 := strings.TrimSpace(req.Header.Get("Content-MD5")); cmd5 != "" {
+		signedHeaderMap["content-md5"] = cmd5
 	}
 	if rng := strings.TrimSpace(req.Header.Get("Range")); rng != "" {
 		signedHeaderMap["range"] = rng
