@@ -296,6 +296,48 @@ func TestPackageIsolationBoundaries(t *testing.T) {
 			modulePath + "/internal/transcode",
 			modulePath + "/internal/server",
 		},
+		// Pure metadata value schema, merging, and detached-metadata helpers: stdlib only, no OS, HTTP, DB, parent library, or server coupling.
+		"internal/library/metadatamodel": {
+			"os",
+			"net/http",
+			"database/sql",
+			"github.com/jackc/pgx",
+			modulePath + "/internal/database",
+			modulePath + "/internal/library",
+			modulePath + "/internal/server",
+		},
+		// Pure user content policy evaluation and sort/query SQL builders: stdlib only, no OS, HTTP, DB, parent library, or server coupling.
+		"internal/library/policyeval": {
+			"os",
+			"net/http",
+			"database/sql",
+			"github.com/jackc/pgx",
+			modulePath + "/internal/database",
+			modulePath + "/internal/library",
+			modulePath + "/internal/server",
+		},
+		// Declarative HTTP domain error mapping and request body bounds: stdlib only, no OS, DB, or domain coupling.
+		"internal/httperr": {
+			"os",
+			"database/sql",
+			"github.com/jackc/pgx",
+			modulePath + "/internal/database",
+			modulePath + "/internal/library",
+			modulePath + "/internal/identity",
+			modulePath + "/internal/transcode",
+			modulePath + "/internal/server",
+		},
+		// Pure HTTP media streaming, range, ETag, Content-Disposition, and MIME helpers: stdlib only, no OS, DB, or domain coupling.
+		"internal/streamhttp": {
+			"os",
+			"database/sql",
+			"github.com/jackc/pgx",
+			modulePath + "/internal/database",
+			modulePath + "/internal/library",
+			modulePath + "/internal/identity",
+			modulePath + "/internal/transcode",
+			modulePath + "/internal/server",
+		},
 		// Sandboxed declarative metadata provider extensions: stdlib + literaldial only, no OS, DB, or domain coupling.
 		"internal/providerext": {
 			"os",
