@@ -3,8 +3,8 @@ package library
 import (
 	"fmt"
 	"strings"
-	"unicode"
-	"unicode/utf8"
+
+	"github.com/moooyo/goby/internal/library/policyeval"
 )
 
 // The album filter follows the same physical relationship as the Audio DTO.
@@ -58,28 +58,18 @@ var effectiveMusicAlbumArtistItemSQL = `(CASE WHEN i.type IN ('Audio', 'MusicVid
 
 func normalizeMusicFilters(query Query) (Query, error) {
 	for _, value := range []string{query.ArtistStartsWithOrGreater, query.AlbumArtistStartsWithOrGreater} {
-		if len(value) > 256 || !utf8.ValidString(value) || strings.IndexFunc(value, unicode.IsControl) >= 0 {
+		if !policyeval.ValidPrefixBound(value) {
 			return Query{}, ErrInvalidInput
 		}
 	}
 	for _, values := range [][]int64{query.ArtistIds, query.AlbumArtistIds} {
-		if len(values) > 1024 {
+		if !policyeval.ValidatePositiveIDs(values, policyeval.MaxFilterValues) {
 			return Query{}, ErrInvalidInput
-		}
-		for _, id := range values {
-			if id <= 0 {
-				return Query{}, ErrInvalidInput
-			}
 		}
 	}
 	for _, values := range [][]string{query.AlbumIds, query.ExcludeItemIds, query.ListItemIds} {
-		if len(values) > 1024 {
+		if !policyeval.ValidateQueryIdentifiers(values, policyeval.MaxFilterValues) {
 			return Query{}, ErrInvalidInput
-		}
-		for _, id := range values {
-			if id == "" || len(id) > 256 || !utf8.ValidString(id) || strings.TrimSpace(id) != id || strings.IndexFunc(id, unicode.IsControl) >= 0 {
-				return Query{}, ErrInvalidInput
-			}
 		}
 	}
 	query.ArtistIds = append([]int64(nil), query.ArtistIds...)

@@ -13,6 +13,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/moooyo/goby/internal/identity"
+	"github.com/moooyo/goby/internal/library/policyeval"
 	"github.com/moooyo/goby/internal/providers"
 )
 
@@ -65,7 +66,7 @@ func (err *SeriesOrderMappingError) Error() string { return ErrSeriesOrderMappin
 func (err *SeriesOrderMappingError) Unwrap() error { return ErrSeriesOrderMappingIncomplete }
 
 func seriesDisplayOrderValue(value string) bool {
-	return value == "Aired" || value == "Dvd" || value == "Absolute"
+	return policyeval.ValidSeriesDisplayOrder(value)
 }
 
 func validateSeriesOrderMapping(order string, mapping *providers.TVEpisodeGroupDetail) (string, error) {

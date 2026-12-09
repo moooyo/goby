@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/moooyo/goby/internal/activity"
 	"github.com/moooyo/goby/internal/identity"
+	"github.com/moooyo/goby/internal/library/metadatamodel"
 	"github.com/moooyo/goby/internal/metadata"
 	"github.com/moooyo/goby/internal/providers"
 )
@@ -25,104 +26,15 @@ type ProviderSource struct {
 }
 
 func mergeOnlineSource(base, online []byte) ([]byte, error) {
-	values, err := metadataSourceObject(base)
-	if err != nil {
-		return nil, err
-	}
-	source, err := metadataSourceObject(online)
-	if err != nil {
-		return nil, err
-	}
-	for key, value := range source {
-		if key == "ProviderIDs" {
-			baseIDs := decodeProviderIDMap(values["ProviderIDs"])
-			onlineIDs := decodeProviderIDMap(value)
-			if len(baseIDs) > 0 || len(onlineIDs) > 0 {
-				merged := make(map[string]string, len(baseIDs)+len(onlineIDs))
-				for k, v := range baseIDs {
-					merged[k] = v
-				}
-				for k, v := range onlineIDs {
-					merged[k] = v
-				}
-				encoded, err := json.Marshal(merged)
-				if err != nil {
-					return nil, err
-				}
-				values[key] = encoded
-			}
-			continue
-		}
-		values[key] = value
-	}
-	return json.Marshal(values)
+	return metadatamodel.MergeOnlineSource(base, online)
 }
 
 func decodeProviderIDMap(raw json.RawMessage) map[string]string {
-	if len(raw) == 0 {
-		return nil
-	}
-	var ids map[string]string
-	if err := json.Unmarshal(raw, &ids); err != nil {
-		return nil
-	}
-	return ids
+	return metadatamodel.DecodeProviderIDMap(raw)
 }
 
-// pruneSupersededOnlineProviderIDs strips any ProviderIDs entry from online
-// that conflicts with an explicit local NFO/source ProviderIDs change between
-// previousBase and currentBase, so newly imported local IDs are not clobbered
-// by stale online metadata while preserving manual Identify when local IDs did
-// not change.
 func pruneSupersededOnlineProviderIDs(currentBase, previousBase, online []byte) ([]byte, bool, error) {
-	onlineValues, err := metadataSourceObject(online)
-	if err != nil {
-		return nil, false, err
-	}
-	onlineIDs := decodeProviderIDMap(onlineValues["ProviderIDs"])
-	if len(onlineIDs) == 0 {
-		return online, false, nil
-	}
-	currentValues, err := metadataSourceObject(currentBase)
-	if err != nil {
-		return nil, false, err
-	}
-	currentIDs := decodeProviderIDMap(currentValues["ProviderIDs"])
-	if len(currentIDs) == 0 {
-		return online, false, nil
-	}
-	prevValues, err := metadataSourceObject(previousBase)
-	if err != nil {
-		return nil, false, err
-	}
-	prevIDs := decodeProviderIDMap(prevValues["ProviderIDs"])
-	pruned := false
-	for k, localVal := range currentIDs {
-		if localVal == "" || localVal == prevIDs[k] {
-			continue
-		}
-		if onlineVal, exists := onlineIDs[k]; exists && onlineVal != localVal {
-			delete(onlineIDs, k)
-			pruned = true
-		}
-	}
-	if !pruned {
-		return online, false, nil
-	}
-	if len(onlineIDs) == 0 {
-		delete(onlineValues, "ProviderIDs")
-	} else {
-		encoded, err := json.Marshal(onlineIDs)
-		if err != nil {
-			return nil, false, err
-		}
-		onlineValues["ProviderIDs"] = encoded
-	}
-	updated, err := json.Marshal(onlineValues)
-	if err != nil {
-		return nil, false, err
-	}
-	return updated, true, nil
+	return metadatamodel.PruneSupersededOnlineProviderIDs(currentBase, previousBase, online)
 }
 
 func normalizeOnlineMetadata(result providers.Metadata) ([]byte, error) {

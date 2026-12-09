@@ -12,14 +12,16 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+
+	"github.com/moooyo/goby/internal/library/metadatamodel"
 )
 
 const (
-	metadataBucketArtwork           = "artwork"
-	metadataBucketBackgroundClips   = "background-clips"
-	metadataBucketAudioWaveforms    = "audio-waveforms"
-	metadataBucketSubtitleTimelines = "subtitle-timelines"
-	metadataBucketSubtitles         = "subtitles"
+	metadataBucketArtwork           = metadatamodel.BucketArtwork
+	metadataBucketBackgroundClips   = metadatamodel.BucketBackgroundClips
+	metadataBucketAudioWaveforms    = metadatamodel.BucketAudioWaveforms
+	metadataBucketSubtitleTimelines = metadatamodel.BucketSubtitleTimelines
+	metadataBucketSubtitles         = metadatamodel.BucketSubtitles
 )
 
 // WithMetadataDir configures an optional local directory for detached metadata
@@ -107,8 +109,7 @@ func (m *metadataStore) OpenSubdir(create bool, components ...string) (*os.Root,
 		return nil, err
 	}
 	for _, component := range components {
-		if component == "" || component == "." || component == ".." ||
-			strings.ContainsAny(component, "/\\\x00") {
+		if !metadatamodel.ValidSubdirComponent(component) {
 			current.Close()
 			return nil, ErrInvalidInput
 		}
@@ -141,21 +142,11 @@ func (m *metadataStore) OpenItemBucket(bucket, key string, create bool) (*os.Roo
 }
 
 func validMetadataBucketKey(key string) bool {
-	if len(key) < 4 || len(key) > 128 {
-		return false
-	}
-	for i := 0; i < len(key); i++ {
-		c := key[i]
-		if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_' {
-			continue
-		}
-		return false
-	}
-	return true
+	return metadatamodel.ValidBucketKey(key)
 }
 
 func validArtworkHash(hash string) bool {
-	return backgroundClipHex(hash, 64)
+	return metadatamodel.ValidArtworkHash(hash)
 }
 
 // HasArtwork checks whether a mirrored artwork blob with the expected size

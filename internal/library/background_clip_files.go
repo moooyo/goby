@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/moooyo/goby/internal/library/metadatamodel"
 	"github.com/moooyo/goby/internal/media"
 )
 
@@ -80,15 +81,11 @@ func backgroundClipDirectoryName(sourceName string) string {
 }
 
 func backgroundClipHex(value string, length int) bool {
-	if len(value) != length || value != strings.ToLower(value) {
-		return false
-	}
-	_, err := hex.DecodeString(value)
-	return err == nil
+	return metadatamodel.ValidLowerHex(value, length)
 }
 
 func backgroundClipGeneration(name string) bool {
-	return strings.HasPrefix(name, "gen-") && strings.HasSuffix(name, ".mp4") && backgroundClipHex(strings.TrimSuffix(strings.TrimPrefix(name, "gen-"), ".mp4"), 32)
+	return metadatamodel.ValidGenerationFilename(name, ".mp4")
 }
 
 func validBackgroundClipManifest(value backgroundClipManifest, sourceName string) bool {

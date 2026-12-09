@@ -3,14 +3,13 @@ package library
 import (
 	"context"
 	"fmt"
-	"strings"
-	"unicode"
-	"unicode/utf8"
+
+	"github.com/moooyo/goby/internal/library/policyeval"
 )
 
 const (
-	catalogLibraryInputLimit = 4096
-	catalogLibraryIDBytes    = 256
+	catalogLibraryInputLimit = policyeval.MaxLibraryIDInputLimit
+	catalogLibraryIDBytes    = policyeval.MaxLibraryIDBytes
 )
 
 // AllowedCatalogLibraries applies the current subject policy to trusted library
@@ -37,26 +36,7 @@ func (s *Store) AllowedCatalogLibraries(ctx context.Context, subject Subject, li
 	}
 	defer rollback(tx)
 
-	allowed := make(map[string]bool, len(libraryIDs))
-	for _, id := range libraryIDs {
-		if _, exists := allowed[id]; !exists {
-			allowed[strings.Clone(id)] = access.all
-		}
-	}
-	if !access.all {
-		// Bound the retained map by the request, not by the size of the stored
-		// policy, and never return a policy entry the caller did not request.
-		for _, id := range access.folders {
-			if granted, requested := allowed[id]; requested && !granted {
-				allowed[strings.Clone(id)] = true
-			}
-		}
-		for id, granted := range allowed {
-			if !granted {
-				delete(allowed, id)
-			}
-		}
-	}
+	allowed := policyeval.ResolveAllowedLibraries(access.all, access.folders, libraryIDs)
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("complete catalog notification library authorization: %w", err)
 	}
@@ -64,6 +44,5 @@ func (s *Store) AllowedCatalogLibraries(ctx context.Context, subject Subject, li
 }
 
 func validCatalogLibraryIdentifier(value string) bool {
-	return len(value) > 0 && len(value) <= catalogLibraryIDBytes && utf8.ValidString(value) &&
-		strings.TrimSpace(value) == value && strings.IndexFunc(value, unicode.IsControl) < 0
+	return policyeval.ValidLibraryIdentifier(value)
 }

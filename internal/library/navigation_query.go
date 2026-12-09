@@ -2,65 +2,48 @@ package library
 
 import (
 	"fmt"
-	"math"
 	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
+
+	"github.com/moooyo/goby/internal/library/policyeval"
 )
 
 func normalizeNavigationFilters(query Query) (Query, error) {
-	if len(query.ExcludeItemTypes) > 32 || len(query.Years) > 256 || len(query.ExtendedVideoTypes) > 5 {
+	if len(query.ExcludeItemTypes) > policyeval.MaxExcludeItemTypes || len(query.Years) > policyeval.MaxFilterYears || len(query.ExtendedVideoTypes) > policyeval.MaxExtendedVideoTypes {
 		return Query{}, ErrInvalidInput
 	}
-	var err error
-	query.ExcludeItemTypes, err = normalizeQueryValues(query.ExcludeItemTypes, map[string]string{
-		"collectionfolder": "CollectionFolder", "folder": "Folder", "movie": "Movie", "series": "Series", "season": "Season", "episode": "Episode",
-		"video": "Video", "audio": "Audio", "musicalbum": "MusicAlbum", "musicartist": "MusicArtist", "playlist": "Playlist", "boxset": "BoxSet", "musicvideo": "MusicVideo", "trailer": "Trailer",
-	})
-	if err != nil || len(query.ExcludeItemTypes) > 32 || len(query.Years) > 256 {
+	excluded, ok := policyeval.NormalizeItemTypes(query.ExcludeItemTypes)
+	if !ok || len(excluded) > policyeval.MaxExcludeItemTypes {
 		return Query{}, ErrInvalidInput
 	}
-	years, seen := make([]int, 0, len(query.Years)), make(map[int]bool)
-	for _, year := range query.Years {
-		if year < 1 || year > 9999 {
-			return Query{}, ErrInvalidInput
-		}
-		if !seen[year] {
-			years = append(years, year)
-			seen[year] = true
-		}
+	query.ExcludeItemTypes = excluded
+	years, ok := policyeval.ValidateYears(query.Years)
+	if !ok {
+		return Query{}, ErrInvalidInput
 	}
 	query.Years = years
 	for _, value := range []string{query.NameStartsWith, query.NameStartsWithOrGreater, query.NameLessThan} {
-		if len(value) > 256 || !utf8.ValidString(value) || strings.IndexFunc(value, unicode.IsControl) >= 0 {
+		if !policyeval.ValidPrefixBound(value) {
 			return Query{}, ErrInvalidInput
 		}
 	}
-	for _, interval := range [][2]*time.Time{{query.MinPremiereDate, query.MaxPremiereDate}, {query.MinDateCreated, query.MaxDateCreated}} {
-		for _, value := range interval {
-			if value != nil && (value.Year() < 1 || value.Year() > 9999) {
-				return Query{}, ErrInvalidInput
-			}
-		}
-		if interval[0] != nil && interval[1] != nil && interval[0].After(*interval[1]) {
-			return Query{}, ErrInvalidInput
-		}
-	}
-	if value := query.MinCommunityRating; value != nil && (math.IsNaN(*value) || math.IsInf(*value, 0) || *value < 0 || *value > 10) {
+	if !policyeval.ValidateDateRange(query.MinPremiereDate, query.MaxPremiereDate) ||
+		!policyeval.ValidateDateRange(query.MinDateCreated, query.MaxDateCreated) {
 		return Query{}, ErrInvalidInput
 	}
-	query.ExtendedVideoTypes, err = normalizeQueryValues(query.ExtendedVideoTypes, map[string]string{
-		"none": "None", "hdr10": "Hdr10", "hdr10plus": "Hdr10Plus", "hyperloggamma": "HyperLogGamma", "dolbyvision": "DolbyVision",
-	})
-	if err != nil {
-		return Query{}, err
+	if !policyeval.ValidateCommunityRating(query.MinCommunityRating) {
+		return Query{}, ErrInvalidInput
 	}
+	extTypes, ok := policyeval.NormalizeExtendedVideoTypes(query.ExtendedVideoTypes)
+	if !ok {
+		return Query{}, ErrInvalidInput
+	}
+	query.ExtendedVideoTypes = extTypes
 	return query, nil
 }
 
 func navigationNumberSQL(object, field string) string {
-	return "(CASE WHEN jsonb_typeof(" + object + "->'" + field + "')='number' THEN (" + object + "->>'" + field + "')::numeric END)"
+	return policyeval.NavigationNumberSQL(object, field)
 }
 
 func navigationPremiereSQL() string {

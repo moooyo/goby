@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/moooyo/goby/internal/library/metadatamodel"
 )
 
 var subtitleLanguagePattern = regexp.MustCompile(`^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$`)
@@ -85,7 +87,7 @@ func scannedMediaKind(name, collectionType string) string {
 }
 
 func safeSubtitleFilename(name string) bool {
-	return name != "" && name == filepath.Base(name) && !strings.ContainsAny(name, "/\\\x00")
+	return metadatamodel.SafeSubtitleFilename(name)
 }
 
 func subtitleNameMetadata(filename, suffix, codec string) (Subtitle, bool) {

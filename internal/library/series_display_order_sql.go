@@ -1,32 +1,29 @@
 package library
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/moooyo/goby/internal/library/policyeval"
+)
 
 // An unmapped episode in an explicitly selected order is unknown, rather than
 // an aired-order fallback. The sentinel sorts after all admitted provider ranks
 // and is removed from the direction-sensitive key so it stays last for DESC.
-const seriesDisplayOrderUnmappedRank = "2147483647"
+const seriesDisplayOrderUnmappedRank = policyeval.SeriesDisplayOrderUnmappedRank
 
 func seriesDisplayOrderRankSQL(order, ordinal string) string {
-	return "(CASE WHEN " + order + " IN ('Dvd','Absolute') THEN COALESCE(" + ordinal + "," + seriesDisplayOrderUnmappedRank + ") END)"
+	return policyeval.SeriesDisplayOrderRankSQL(order, ordinal)
 }
 
 // seriesDisplayOrderSequenceSQL is shared by series traversal and item browse.
 // Canonical episode numbers remain authoritative identity and matching facts;
 // they are used for sorting only when no alternate order is selected.
 func seriesDisplayOrderSequenceSQL(rank, season, episode, name, id, direction string) string {
-	clauses := []string{
-		"NULLIF(" + rank + "," + seriesDisplayOrderUnmappedRank + ") " + direction + " NULLS LAST",
-		seriesDisplayOrderFallbackSQL(rank, season) + " " + direction + " NULLS LAST",
-		seriesDisplayOrderFallbackSQL(rank, episode) + " " + direction + " NULLS LAST",
-		seriesDisplayOrderFallbackSQL(rank, name) + " " + direction + " NULLS LAST",
-		id + " " + direction,
-	}
-	return strings.Join(clauses, ", ")
+	return policyeval.SeriesDisplayOrderSequenceSQL(rank, season, episode, name, id, direction)
 }
 
 func seriesDisplayOrderFallbackSQL(rank, value string) string {
-	return "(CASE WHEN " + rank + " IS NULL THEN " + value + " END)"
+	return policyeval.SeriesDisplayOrderFallbackSQL(rank, value)
 }
 
 func seriesDisplayOrderProviderSQL(alias string) string {
@@ -63,9 +60,5 @@ func seriesDisplayOrderBrowseRankSQL() string {
 // Alternate provider order is a series-browse policy, not a replacement for an
 // explicit personal, chronological, or rating sort on a mixed catalog page.
 func seriesDisplayOrderBrowseQuery(query Query) bool {
-	if query.ParentID == "" || len(query.IncludeItemTypes) != 1 || query.IncludeItemTypes[0] != "Episode" {
-		return false
-	}
-	field, _, _ := strings.Cut(query.SortBy, ",")
-	return field == "SortName" || field == "IndexNumber" || field == "ParentIndexNumber"
+	return policyeval.SeriesDisplayOrderBrowseQuery(query.ParentID, query.IncludeItemTypes, query.SortBy)
 }

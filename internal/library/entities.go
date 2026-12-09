@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/moooyo/goby/internal/identity"
+	"github.com/moooyo/goby/internal/library/policyeval"
 )
 
 // EntityRef carries the numeric identifier used by genre, tag, and studio item
@@ -293,16 +294,9 @@ func scanEntity(row rowScanner) (Entity, error) {
 }
 
 func normalizeEntityKind(kind string) (string, error) {
-	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case "genre", "genres":
-		return "Genre", nil
-	case "tag", "tags":
-		return "Tag", nil
-	case "studio", "studios":
-		return "Studio", nil
-	case "person", "persons":
-		return "Person", nil
-	default:
+	canonical, ok := policyeval.NormalizeEntityKind(kind)
+	if !ok {
 		return "", ErrInvalidInput
 	}
+	return canonical, nil
 }

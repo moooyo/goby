@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -16,6 +15,7 @@ import (
 	"github.com/moooyo/goby/internal/database"
 	"github.com/moooyo/goby/internal/identity"
 	"github.com/moooyo/goby/internal/library/catalogmodel"
+	"github.com/moooyo/goby/internal/library/policyeval"
 	"github.com/moooyo/goby/internal/media"
 )
 
@@ -110,27 +110,11 @@ func queryHasCacheableShape(query Query) bool {
 }
 
 func isCollectionOnlyItemTypes(types []string) bool {
-	if len(types) == 0 {
-		return false
-	}
-	for _, kind := range types {
-		if kind != PlaylistKind && kind != BoxSetKind {
-			return false
-		}
-	}
-	return true
+	return policyeval.IsCollectionOnlyItemTypes(types)
 }
 
 func itemTypesExcludeCollections(types []string) bool {
-	if len(types) == 0 {
-		return false
-	}
-	for _, kind := range types {
-		if kind == PlaylistKind || kind == BoxSetKind {
-			return false
-		}
-	}
-	return true
+	return policyeval.ItemTypesExcludeCollections(types)
 }
 
 // QueryItems applies the current user policy before counting or paging items.
@@ -1200,7 +1184,7 @@ func readVisibleQueryParent(ctx context.Context, tx pgx.Tx, parentID string, acc
 }
 
 func normalizeItemQuery(query Query) (Query, error) {
-	if !validSubject(Subject{UserID: query.UserID, ApplicationCredentialID: query.ApplicationCredentialID}) || query.StartIndex < 0 || query.Limit < 0 || query.Limit > 1000 {
+	if !validSubject(Subject{UserID: query.UserID, ApplicationCredentialID: query.ApplicationCredentialID}) || query.StartIndex < 0 || query.Limit < 0 || query.Limit > policyeval.MaxQueryLimit {
 		return Query{}, ErrInvalidInput
 	}
 	if query.UserID == "" && (query.IsPlayed != nil || query.IsFavorite != nil || query.IsFavoriteOrLikes != nil || query.Likes != nil || query.Resumable) {
@@ -1215,7 +1199,7 @@ func normalizeItemQuery(query Query) (Query, error) {
 		}
 	}
 	if query.Limit == 0 {
-		query.Limit = 100
+		query.Limit = policyeval.DefaultQueryLimit
 	}
 	var err error
 	query, err = normalizeItemSort(query)
@@ -1224,22 +1208,16 @@ func normalizeItemQuery(query Query) (Query, error) {
 	}
 	// Recognizing a catalog kind for filtering does not add its creation or
 	// management workflow. Absent kinds still run the same authorized SQL query.
-	types, err := normalizeQueryValues(query.IncludeItemTypes, map[string]string{
-		"collectionfolder": "CollectionFolder", "folder": "Folder", "movie": "Movie",
-		"series": "Series", "season": "Season", "episode": "Episode", "video": "Video",
-		"audio": "Audio", "musicalbum": "MusicAlbum", "musicartist": "MusicArtist",
-		"playlist": "Playlist", "boxset": "BoxSet", "musicvideo": "MusicVideo", "trailer": "Trailer",
-	})
-	if err != nil {
-		return Query{}, err
+	types, ok := policyeval.NormalizeItemTypes(query.IncludeItemTypes)
+	if !ok {
+		return Query{}, ErrInvalidInput
 	}
 	query.IncludeItemTypes = types
-	query.MediaTypes, err = normalizeQueryValues(query.MediaTypes, map[string]string{
-		"audio": "Audio", "video": "Video",
-	})
-	if err != nil {
-		return Query{}, err
+	mediaTypes, ok := policyeval.NormalizeMediaTypes(query.MediaTypes)
+	if !ok {
+		return Query{}, ErrInvalidInput
 	}
+	query.MediaTypes = mediaTypes
 	for _, id := range query.Ids {
 		if strings.TrimSpace(id) == "" || strings.ContainsRune(id, '\x00') {
 			return Query{}, ErrInvalidInput
@@ -1258,17 +1236,12 @@ func normalizeItemQuery(query Query) (Query, error) {
 
 func normalizeEntityFilters(query Query) (Query, error) {
 	for _, values := range [][]int64{query.GenreIds, query.TagIds, query.StudioIds} {
-		if len(values) > 1024 {
+		if !policyeval.ValidatePositiveIDs(values, policyeval.MaxFilterValues) {
 			return Query{}, ErrInvalidInput
-		}
-		for _, id := range values {
-			if id <= 0 {
-				return Query{}, ErrInvalidInput
-			}
 		}
 	}
 	for _, values := range [][]string{query.Genres, query.Tags, query.Studios, query.PersonTypes} {
-		if len(values) > 1024 {
+		if len(values) > policyeval.MaxFilterValues {
 			return Query{}, ErrInvalidInput
 		}
 		for _, name := range values {
@@ -1280,14 +1253,8 @@ func normalizeEntityFilters(query Query) (Query, error) {
 	if query.Person != "" && !validEntityFilterName(query.Person) {
 		return Query{}, ErrInvalidInput
 	}
-	if len(query.PersonIds) > 1024 {
+	if !policyeval.ValidateCanonicalDecimalIDs(query.PersonIds, policyeval.MaxFilterValues) {
 		return Query{}, ErrInvalidInput
-	}
-	for _, value := range query.PersonIds {
-		id, err := strconv.ParseInt(value, 10, 64)
-		if err != nil || id <= 0 || strconv.FormatInt(id, 10) != value {
-			return Query{}, ErrInvalidInput
-		}
 	}
 	// Keep names intact so filtering uses the same PostgreSQL normalization as
 	// the entity registry, including its treatment of non-ASCII whitespace.
@@ -1295,21 +1262,13 @@ func normalizeEntityFilters(query Query) (Query, error) {
 }
 
 func validEntityFilterName(name string) bool {
-	return len(name) <= 65536 && utf8.ValidString(name) && strings.TrimSpace(name) != "" && !strings.ContainsRune(name, '\x00')
+	return policyeval.ValidEntityFilterName(name)
 }
 
 func normalizeQueryValues(values []string, allowed map[string]string) ([]string, error) {
-	normalized := make([]string, 0, len(values))
-	seen := make(map[string]bool, len(values))
-	for _, value := range values {
-		canonical, ok := allowed[strings.ToLower(strings.TrimSpace(value))]
-		if !ok {
-			return nil, ErrInvalidInput
-		}
-		if !seen[canonical] {
-			normalized = append(normalized, canonical)
-			seen[canonical] = true
-		}
+	normalized, ok := policyeval.NormalizeQueryValues(values, allowed)
+	if !ok {
+		return nil, ErrInvalidInput
 	}
 	return normalized, nil
 }

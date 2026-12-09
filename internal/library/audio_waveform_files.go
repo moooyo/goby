@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/moooyo/goby/internal/library/metadatamodel"
 	"github.com/moooyo/goby/internal/media"
 )
 
@@ -75,8 +76,7 @@ func audioWaveformStorageError(err error) error {
 }
 
 func audioWaveformGeneration(name string) bool {
-	return strings.HasPrefix(name, "gen-") && strings.HasSuffix(name, ".gawf") &&
-		backgroundClipHex(strings.TrimSuffix(strings.TrimPrefix(name, "gen-"), ".gawf"), 32)
+	return metadatamodel.ValidGenerationFilename(name, ".gawf")
 }
 
 func sameAudioWaveformSummary(first, second media.AudioWaveformSummary) bool {

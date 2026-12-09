@@ -18,85 +18,40 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/moooyo/goby/internal/identity"
+	"github.com/moooyo/goby/internal/library/metadatamodel"
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/subtitle"
 )
 
-const maxDetachedMetadataSyncIssues = 200
+const maxDetachedMetadataSyncIssues = metadatamodel.MaxDetachedSyncIssues
 
 // DetachedMetadataSyncDirection selects the copy direction between mounted
 // media directories and GOBY_METADATA_DIR.
-type DetachedMetadataSyncDirection string
+type DetachedMetadataSyncDirection = metadatamodel.SyncDirection
 
 const (
-	DetachedMetadataSyncImport DetachedMetadataSyncDirection = "import"
-	DetachedMetadataSyncExport DetachedMetadataSyncDirection = "export"
+	DetachedMetadataSyncImport DetachedMetadataSyncDirection = metadatamodel.SyncImport
+	DetachedMetadataSyncExport DetachedMetadataSyncDirection = metadatamodel.SyncExport
 )
 
 // DetachedMetadataBucketStats reports canonical file count and size for one
 // detached metadata bucket without revealing host paths.
-type DetachedMetadataBucketStats struct {
-	Files int64 `json:"Files"`
-	Bytes int64 `json:"Bytes"`
-}
+type DetachedMetadataBucketStats = metadatamodel.BucketStats
 
 // DetachedMetadataStatus reports whether GOBY_METADATA_DIR is enabled and the
 // current occupancy of its five buckets using local storage only (zero NAS I/O).
-type DetachedMetadataStatus struct {
-	Enabled           bool                        `json:"Enabled"`
-	TotalFiles        int64                       `json:"TotalFiles"`
-	TotalBytes        int64                       `json:"TotalBytes"`
-	Artwork           DetachedMetadataBucketStats `json:"Artwork"`
-	BackgroundClips   DetachedMetadataBucketStats `json:"BackgroundClips"`
-	AudioWaveforms    DetachedMetadataBucketStats `json:"AudioWaveforms"`
-	SubtitleTimelines DetachedMetadataBucketStats `json:"SubtitleTimelines"`
-	Subtitles         DetachedMetadataBucketStats `json:"Subtitles"`
-}
+type DetachedMetadataStatus = metadatamodel.DetachedStatus
 
 // DetachedMetadataSyncBucketSummary aggregates lossless copy counts for one bucket.
-type DetachedMetadataSyncBucketSummary struct {
-	Scanned int   `json:"Scanned"`
-	ToCopy  int   `json:"ToCopy"`
-	Copied  int   `json:"Copied"`
-	Skipped int   `json:"Skipped"`
-	Missing int   `json:"Missing"`
-	Failed  int   `json:"Failed"`
-	Bytes   int64 `json:"Bytes"`
-}
+type DetachedMetadataSyncBucketSummary = metadatamodel.SyncBucketSummary
 
 // DetachedMetadataSyncIssue records one non-fatal conflict or unwritable target
 // without exposing host filesystem paths.
-type DetachedMetadataSyncIssue struct {
-	Bucket string `json:"Bucket"`
-	ItemID string `json:"ItemId,omitempty"`
-	Reason string `json:"Reason"`
-}
+type DetachedMetadataSyncIssue = metadatamodel.SyncIssue
 
 // DetachedMetadataSyncReport summarizes a preview or execution of lossless
 // synchronization between media roots and GOBY_METADATA_DIR.
-type DetachedMetadataSyncReport struct {
-	Direction         DetachedMetadataSyncDirection     `json:"Direction"`
-	DryRun            bool                              `json:"DryRun"`
-	Artwork           DetachedMetadataSyncBucketSummary `json:"Artwork"`
-	BackgroundClips   DetachedMetadataSyncBucketSummary `json:"BackgroundClips"`
-	AudioWaveforms    DetachedMetadataSyncBucketSummary `json:"AudioWaveforms"`
-	SubtitleTimelines DetachedMetadataSyncBucketSummary `json:"SubtitleTimelines"`
-	Subtitles         DetachedMetadataSyncBucketSummary `json:"Subtitles"`
-	Issues            []DetachedMetadataSyncIssue       `json:"Issues"`
-	IssuesTruncated   bool                              `json:"IssuesTruncated"`
-}
-
-func (r *DetachedMetadataSyncReport) addIssue(bucket, itemID, reason string) {
-	if len(r.Issues) >= maxDetachedMetadataSyncIssues {
-		r.IssuesTruncated = true
-		return
-	}
-	r.Issues = append(r.Issues, DetachedMetadataSyncIssue{
-		Bucket: bucket,
-		ItemID: itemID,
-		Reason: reason,
-	})
-}
+type DetachedMetadataSyncReport = metadatamodel.SyncReport
 
 func (s *Store) checkDetachedMetadataAdmin(ctx context.Context, actor identity.Principal) error {
 	if ctx == nil || s == nil || s.pool == nil {
@@ -261,7 +216,7 @@ func (s *Store) syncDetachedArtworkImport(ctx context.Context, dryRun bool, repo
 		report.Artwork.Scanned++
 		if !validArtworkHash(c.sourceHash) || c.fileSize <= 0 || c.fileSize > maxLocalImageBytes {
 			report.Artwork.Failed++
-			report.addIssue(metadataBucketArtwork, c.itemID, "invalid_metadata")
+			report.AddIssue(metadataBucketArtwork, c.itemID, "invalid_metadata")
 			continue
 		}
 		if s.metadataStore.verifyArtwork(c.sourceHash, c.fileSize) {
@@ -291,7 +246,7 @@ func (s *Store) syncDetachedArtworkImport(ctx context.Context, dryRun bool, repo
 				report.Artwork.Missing++
 			} else {
 				report.Artwork.Failed++
-				report.addIssue(metadataBucketArtwork, c.itemID, syncIssueReason(readErr))
+				report.AddIssue(metadataBucketArtwork, c.itemID, syncIssueReason(readErr))
 			}
 			continue
 		}
@@ -302,7 +257,7 @@ func (s *Store) syncDetachedArtworkImport(ctx context.Context, dryRun bool, repo
 		}
 		if err := s.metadataStore.PutArtwork(c.sourceHash, data); err != nil {
 			report.Artwork.Failed++
-			report.addIssue(metadataBucketArtwork, c.itemID, syncIssueReason(err))
+			report.AddIssue(metadataBucketArtwork, c.itemID, syncIssueReason(err))
 			continue
 		}
 		report.Artwork.Copied++
@@ -871,7 +826,7 @@ func (s *Store) syncDetachedDerivedImport(ctx context.Context, dryRun bool, repo
 					spec.summary.Missing++
 				} else {
 					spec.summary.Failed++
-					report.addIssue(spec.bucket, item.itemID, syncIssueReason(err))
+					report.AddIssue(spec.bucket, item.itemID, syncIssueReason(err))
 				}
 				continue
 			}
@@ -882,7 +837,7 @@ func (s *Store) syncDetachedDerivedImport(ctx context.Context, dryRun bool, repo
 					spec.summary.Missing++
 				} else {
 					spec.summary.Failed++
-					report.addIssue(spec.bucket, item.itemID, syncIssueReason(valErr))
+					report.AddIssue(spec.bucket, item.itemID, syncIssueReason(valErr))
 				}
 				continue
 			}
@@ -900,13 +855,13 @@ func (s *Store) syncDetachedDerivedImport(ctx context.Context, dryRun bool, repo
 					}
 					_ = srcDir.Close()
 					spec.summary.Failed++
-					report.addIssue(spec.bucket, item.itemID, "destination_conflict")
+					report.AddIssue(spec.bucket, item.itemID, "destination_conflict")
 					continue
 				}
 				if !errors.Is(dstValErr, ErrNotFound) || emptyErr != nil || !empty {
 					_ = srcDir.Close()
 					spec.summary.Failed++
-					report.addIssue(spec.bucket, item.itemID, "destination_conflict")
+					report.AddIssue(spec.bucket, item.itemID, "destination_conflict")
 					continue
 				}
 			}
@@ -922,7 +877,7 @@ func (s *Store) syncDetachedDerivedImport(ctx context.Context, dryRun bool, repo
 			if err != nil {
 				_ = srcDir.Close()
 				spec.summary.Failed++
-				report.addIssue(spec.bucket, item.itemID, syncIssueReason(err))
+				report.AddIssue(spec.bucket, item.itemID, syncIssueReason(err))
 				continue
 			}
 			skipped, copyErr := publishDerivedArtifactCopy(ctx, srcDir, dstDir, sourceName, srcArtifact, spec.validateDir)
@@ -930,7 +885,7 @@ func (s *Store) syncDetachedDerivedImport(ctx context.Context, dryRun bool, repo
 			_ = srcDir.Close()
 			if copyErr != nil {
 				spec.summary.Failed++
-				report.addIssue(spec.bucket, item.itemID, syncIssueReason(copyErr))
+				report.AddIssue(spec.bucket, item.itemID, syncIssueReason(copyErr))
 				continue
 			}
 			if skipped {
@@ -994,7 +949,7 @@ func (s *Store) syncDetachedDerivedExport(ctx context.Context, dryRun bool, repo
 					spec.summary.Missing++
 				} else {
 					spec.summary.Failed++
-					report.addIssue(spec.bucket, item.itemID, syncIssueReason(err))
+					report.AddIssue(spec.bucket, item.itemID, syncIssueReason(err))
 				}
 				continue
 			}
@@ -1005,7 +960,7 @@ func (s *Store) syncDetachedDerivedExport(ctx context.Context, dryRun bool, repo
 					spec.summary.Missing++
 				} else {
 					spec.summary.Failed++
-					report.addIssue(spec.bucket, item.itemID, syncIssueReason(valErr))
+					report.AddIssue(spec.bucket, item.itemID, syncIssueReason(valErr))
 				}
 				continue
 			}
@@ -1013,7 +968,7 @@ func (s *Store) syncDetachedDerivedExport(ctx context.Context, dryRun bool, repo
 			if parent == nil {
 				_ = srcDir.Close()
 				spec.summary.Failed++
-				report.addIssue(spec.bucket, item.itemID, "source_unavailable")
+				report.AddIssue(spec.bucket, item.itemID, "source_unavailable")
 				continue
 			}
 
@@ -1030,13 +985,13 @@ func (s *Store) syncDetachedDerivedExport(ctx context.Context, dryRun bool, repo
 					}
 					_ = srcDir.Close()
 					spec.summary.Failed++
-					report.addIssue(spec.bucket, item.itemID, "destination_conflict")
+					report.AddIssue(spec.bucket, item.itemID, "destination_conflict")
 					continue
 				}
 				if !errors.Is(dstValErr, ErrNotFound) || emptyErr != nil || !empty {
 					_ = srcDir.Close()
 					spec.summary.Failed++
-					report.addIssue(spec.bucket, item.itemID, "destination_conflict")
+					report.AddIssue(spec.bucket, item.itemID, "destination_conflict")
 					continue
 				}
 			}
@@ -1052,7 +1007,7 @@ func (s *Store) syncDetachedDerivedExport(ctx context.Context, dryRun bool, repo
 			if err != nil {
 				_ = srcDir.Close()
 				spec.summary.Failed++
-				report.addIssue(spec.bucket, item.itemID, syncIssueReason(err))
+				report.AddIssue(spec.bucket, item.itemID, syncIssueReason(err))
 				continue
 			}
 			skipped, copyErr := publishDerivedArtifactCopy(ctx, srcDir, dstDir, sourceName, srcArtifact, spec.validateDir)
@@ -1060,7 +1015,7 @@ func (s *Store) syncDetachedDerivedExport(ctx context.Context, dryRun bool, repo
 			_ = srcDir.Close()
 			if copyErr != nil {
 				spec.summary.Failed++
-				report.addIssue(spec.bucket, item.itemID, syncIssueReason(copyErr))
+				report.AddIssue(spec.bucket, item.itemID, syncIssueReason(copyErr))
 				continue
 			}
 			if skipped {
@@ -1144,7 +1099,7 @@ func (s *Store) syncDetachedSubtitlesImport(ctx context.Context, dryRun bool, re
 		filename := filepath.Base(filepath.FromSlash(c.relativePath))
 		if !safeSubtitleFilename(filename) || c.fileSize <= 0 || c.fileSize > subtitle.MaxInputBytes || !validArtworkHash(c.sourceHash) {
 			report.Subtitles.Failed++
-			report.addIssue(metadataBucketSubtitles, c.itemID, "invalid_metadata")
+			report.AddIssue(metadataBucketSubtitles, c.itemID, "invalid_metadata")
 			continue
 		}
 
@@ -1161,7 +1116,7 @@ func (s *Store) syncDetachedSubtitlesImport(ctx context.Context, dryRun bool, re
 				report.Subtitles.Skipped++
 			} else {
 				report.Subtitles.Failed++
-				report.addIssue(metadataBucketSubtitles, c.itemID, syncIssueReason(readErr))
+				report.AddIssue(metadataBucketSubtitles, c.itemID, syncIssueReason(readErr))
 			}
 			continue
 		}
@@ -1189,13 +1144,13 @@ func (s *Store) syncDetachedSubtitlesImport(ctx context.Context, dryRun bool, re
 				report.Subtitles.Missing++
 			} else {
 				report.Subtitles.Failed++
-				report.addIssue(metadataBucketSubtitles, c.itemID, syncIssueReason(readErr))
+				report.AddIssue(metadataBucketSubtitles, c.itemID, syncIssueReason(readErr))
 			}
 			continue
 		}
 		if _, parseErr := subtitle.Parse(data, subtitle.Format(c.codec)); parseErr != nil {
 			report.Subtitles.Failed++
-			report.addIssue(metadataBucketSubtitles, c.itemID, "invalid_subtitle")
+			report.AddIssue(metadataBucketSubtitles, c.itemID, "invalid_subtitle")
 			continue
 		}
 
@@ -1206,7 +1161,7 @@ func (s *Store) syncDetachedSubtitlesImport(ctx context.Context, dryRun bool, re
 			_ = existingDir.Close()
 			if statErr == nil && existingErr != nil {
 				report.Subtitles.Failed++
-				report.addIssue(metadataBucketSubtitles, c.itemID, "destination_conflict")
+				report.AddIssue(metadataBucketSubtitles, c.itemID, "destination_conflict")
 				continue
 			}
 		}
@@ -1220,14 +1175,14 @@ func (s *Store) syncDetachedSubtitlesImport(ctx context.Context, dryRun bool, re
 		dstDir, err := s.metadataStore.OpenItemBucket(metadataBucketSubtitles, c.itemID, true)
 		if err != nil {
 			report.Subtitles.Failed++
-			report.addIssue(metadataBucketSubtitles, c.itemID, syncIssueReason(err))
+			report.AddIssue(metadataBucketSubtitles, c.itemID, syncIssueReason(err))
 			continue
 		}
 		info, created, stageErr := stageAndLinkSubtitleFile(ctx, dstDir, filename, data, c.sourceHash)
 		if stageErr != nil {
 			_ = dstDir.Close()
 			report.Subtitles.Failed++
-			report.addIssue(metadataBucketSubtitles, c.itemID, syncIssueReason(stageErr))
+			report.AddIssue(metadataBucketSubtitles, c.itemID, syncIssueReason(stageErr))
 			continue
 		}
 
@@ -1237,7 +1192,7 @@ func (s *Store) syncDetachedSubtitlesImport(ctx context.Context, dryRun bool, re
 			}
 			_ = dstDir.Close()
 			report.Subtitles.Failed++
-			report.addIssue(metadataBucketSubtitles, c.itemID, syncIssueReason(err))
+			report.AddIssue(metadataBucketSubtitles, c.itemID, syncIssueReason(err))
 			continue
 		}
 		_ = dstDir.Close()
@@ -1303,7 +1258,7 @@ func (s *Store) syncDetachedSubtitlesExport(ctx context.Context, dryRun bool, re
 			if c.detached {
 				report.Subtitles.Scanned++
 				report.Subtitles.Failed++
-				report.addIssue(metadataBucketSubtitles, c.itemID, "invalid_metadata")
+				report.AddIssue(metadataBucketSubtitles, c.itemID, "invalid_metadata")
 			}
 			continue
 		}
@@ -1328,14 +1283,14 @@ func (s *Store) syncDetachedSubtitlesExport(ctx context.Context, dryRun bool, re
 				report.Subtitles.Missing++
 			} else {
 				report.Subtitles.Failed++
-				report.addIssue(metadataBucketSubtitles, c.itemID, syncIssueReason(readErr))
+				report.AddIssue(metadataBucketSubtitles, c.itemID, syncIssueReason(readErr))
 			}
 			continue
 		}
 		if _, parseErr := subtitle.Parse(data, subtitle.Format(c.codec)); parseErr != nil {
 			report.Subtitles.Scanned++
 			report.Subtitles.Failed++
-			report.addIssue(metadataBucketSubtitles, c.itemID, "invalid_subtitle")
+			report.AddIssue(metadataBucketSubtitles, c.itemID, "invalid_subtitle")
 			continue
 		}
 
@@ -1350,14 +1305,14 @@ func (s *Store) syncDetachedSubtitlesExport(ctx context.Context, dryRun bool, re
 		}
 		if rootFS == nil {
 			report.Subtitles.Failed++
-			report.addIssue(metadataBucketSubtitles, c.itemID, "source_unavailable")
+			report.AddIssue(metadataBucketSubtitles, c.itemID, "source_unavailable")
 			continue
 		}
 		rel := filepath.FromSlash(c.relativePath)
 		parent, err := openRegisteredRoot(rootFS, filepath.Dir(rel))
 		if err != nil {
 			report.Subtitles.Failed++
-			report.addIssue(metadataBucketSubtitles, c.itemID, "source_unavailable")
+			report.AddIssue(metadataBucketSubtitles, c.itemID, "source_unavailable")
 			continue
 		}
 
@@ -1367,7 +1322,7 @@ func (s *Store) syncDetachedSubtitlesExport(ctx context.Context, dryRun bool, re
 			if verifyErr != nil {
 				_ = parent.Close()
 				report.Subtitles.Failed++
-				report.addIssue(metadataBucketSubtitles, c.itemID, "destination_conflict")
+				report.AddIssue(metadataBucketSubtitles, c.itemID, "destination_conflict")
 				continue
 			}
 			// Identical file already present on NAS.
@@ -1375,7 +1330,7 @@ func (s *Store) syncDetachedSubtitlesExport(ctx context.Context, dryRun bool, re
 				if err := s.switchSubtitleDetachedTx(ctx, c, false, existingInfo); err != nil {
 					_ = parent.Close()
 					report.Subtitles.Failed++
-					report.addIssue(metadataBucketSubtitles, c.itemID, syncIssueReason(err))
+					report.AddIssue(metadataBucketSubtitles, c.itemID, syncIssueReason(err))
 					continue
 				}
 			}
@@ -1385,7 +1340,7 @@ func (s *Store) syncDetachedSubtitlesExport(ctx context.Context, dryRun bool, re
 		} else if !errors.Is(statErr, os.ErrNotExist) {
 			_ = parent.Close()
 			report.Subtitles.Failed++
-			report.addIssue(metadataBucketSubtitles, c.itemID, syncIssueReason(statErr))
+			report.AddIssue(metadataBucketSubtitles, c.itemID, syncIssueReason(statErr))
 			continue
 		}
 
@@ -1400,7 +1355,7 @@ func (s *Store) syncDetachedSubtitlesExport(ctx context.Context, dryRun bool, re
 		if stageErr != nil {
 			_ = parent.Close()
 			report.Subtitles.Failed++
-			report.addIssue(metadataBucketSubtitles, c.itemID, syncIssueReason(stageErr))
+			report.AddIssue(metadataBucketSubtitles, c.itemID, syncIssueReason(stageErr))
 			continue
 		}
 		if c.detached {
@@ -1410,7 +1365,7 @@ func (s *Store) syncDetachedSubtitlesExport(ctx context.Context, dryRun bool, re
 				}
 				_ = parent.Close()
 				report.Subtitles.Failed++
-				report.addIssue(metadataBucketSubtitles, c.itemID, syncIssueReason(err))
+				report.AddIssue(metadataBucketSubtitles, c.itemID, syncIssueReason(err))
 				continue
 			}
 		}

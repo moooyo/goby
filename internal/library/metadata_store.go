@@ -1,20 +1,17 @@
 package library
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
 	"strconv"
-	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/moooyo/goby/internal/activity"
 	"github.com/moooyo/goby/internal/identity"
+	"github.com/moooyo/goby/internal/library/metadatamodel"
 )
 
 type metadataRecord struct {
@@ -40,8 +37,7 @@ const metadataRecordColumns = `i.id, i.library_id, COALESCE(i.parent_id, ''),
 	COALESCE(ms.last_edited_by, ''), ms.last_edited_at`
 
 func metadataIdentifier(value string) bool {
-	return value != "" && strings.TrimSpace(value) == value && len(value) <= 256 &&
-		utf8.ValidString(value) && !strings.ContainsRune(value, '\x00')
+	return metadatamodel.ValidIdentifier(value)
 }
 
 func validMetadataActor(actor identity.Principal) bool {
@@ -86,83 +82,19 @@ func lockMetadataActor(ctx context.Context, tx pgx.Tx, actor identity.Principal)
 }
 
 func editableMetadataFields(itemType string) []string {
-	switch itemType {
-	case "Movie", "Series", "Season", "Episode", "Audio", "Video", "MusicAlbum", "MusicArtist", "Folder":
-	default:
-		return nil
-	}
-	fields := make([]string, 0, len(metadataValueFieldNames))
-	for _, field := range metadataValueFieldNames {
-		if field == "Status" && itemType != "Series" ||
-			(field == "AirsBeforeSeasonNumber" || field == "AirsAfterSeasonNumber" || field == "AirsBeforeEpisodeNumber") && itemType != "Episode" {
-			continue
-		}
-		music := itemType == "Audio" || itemType == "MusicAlbum" || itemType == "MusicArtist"
-		if (field == "Album" || field == "Artists" || field == "AlbumArtists") && !music {
-			continue
-		}
-		// Structural season numbers are scanner facts. Editing an episode's
-		// own number does not change its physical parent or season membership.
-		if field == "ParentIndexNumber" && itemType != "Audio" ||
-			field == "IndexNumber" && itemType != "Episode" && itemType != "Audio" {
-			continue
-		}
-		fields = append(fields, field)
-	}
-	return fields
+	return metadatamodel.EditableFields(itemType)
 }
 
 func activeMetadataControls(itemType string, controls map[string]json.RawMessage) map[string]json.RawMessage {
-	active := make(map[string]json.RawMessage, len(controls))
-	for _, field := range editableMetadataFields(itemType) {
-		if value, exists := controls[field]; exists {
-			active[field] = value
-		}
-	}
-	return active
+	return metadatamodel.ActiveControls(itemType, controls)
 }
 
 // A scanner may reclassify a stable item ID. Keep saved controls for a possible
 // later return to the old type, but do not apply them while they are inactive.
 // An editor can retain an inactive value unchanged or explicitly remove it.
 func normalizeExistingMetadataEdit(edit MetadataEdit, itemType string, previousOverrides, previousLocks map[string]json.RawMessage) (MetadataEdit, error) {
-	editable := editableMetadataFields(itemType)
-	active := make(map[string]bool, len(editable))
-	allowed := append([]string(nil), editable...)
-	for _, field := range editable {
-		active[field] = true
-	}
-	for _, previous := range []map[string]json.RawMessage{previousOverrides, previousLocks} {
-		for field := range previous {
-			if !active[field] {
-				allowed = append(allowed, field)
-			}
-		}
-	}
-	normalized, err := normalizeMetadataEdit(edit, allowed)
-	if err != nil {
-		return MetadataEdit{}, err
-	}
-	fields := make(map[string]string)
-	for field, value := range normalized.Overrides {
-		if active[field] {
-			continue
-		}
-		previous, exists := previousOverrides[field]
-		canonical, err := normalizeMetadataValue(field, previous)
-		if !exists || err != nil || !bytes.Equal(value, canonical) {
-			fields[field] = "This field is inactive for the current item type; keep its saved value or remove it."
-		}
-	}
-	for _, field := range normalized.LockedFields {
-		if _, exists := previousLocks[field]; !active[field] && !exists {
-			fields["LockedFields"] = "Cannot add a lock for an inactive metadata field."
-		}
-	}
-	if len(fields) != 0 {
-		return MetadataEdit{}, &MetadataValidationError{Fields: fields}
-	}
-	return normalized, nil
+	normalized, err := metadatamodel.NormalizeExistingEdit(edit, itemType, previousOverrides, previousLocks)
+	return normalized, wrapMetadataValidationError(err)
 }
 
 func readMetadataRecord(ctx context.Context, tx pgx.Tx, itemID string, lock bool) (metadataRecord, error) {
@@ -224,17 +156,7 @@ func readProviderMetadataTarget(ctx context.Context, tx pgx.Tx, itemID string, l
 }
 
 func composeAcceptedMetadataSource(localSource, musicSource, onlineSource []byte) ([]byte, error) {
-	localSource, err := mergeAcceptedMusicSource(localSource, musicSource)
-	if err != nil {
-		return nil, err
-	}
-	if string(onlineSource) != "{}" {
-		localSource, err = mergeOnlineSource(localSource, onlineSource)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return localSource, nil
+	return metadatamodel.ComposeAcceptedMetadataSource(localSource, musicSource, onlineSource)
 }
 
 func metadataDetail(record metadataRecord) (ItemMetadataDetail, error) {
@@ -256,21 +178,8 @@ func metadataDetail(record metadataRecord) (ItemMetadataDetail, error) {
 	if err != nil {
 		return ItemMetadataDetail{}, err
 	}
-	fields := make([]string, 0, len(locked))
-	for field := range locked {
-		fields = append(fields, field)
-	}
-	sort.Strings(fields)
-	inactive := make([]string, 0)
-	for _, field := range metadataValueFieldNames {
-		_, override := overrides[field]
-		_, lock := locked[field]
-		_, activeOverride := activeOverrides[field]
-		_, activeLock := activeLocks[field]
-		if (override || lock) && !activeOverride && !activeLock {
-			inactive = append(inactive, field)
-		}
-	}
+	fields := metadatamodel.SortedLockFields(locked)
+	inactive := metadatamodel.InactiveFields(overrides, locked, activeOverrides, activeLocks)
 	return ItemMetadataDetail{
 		ItemID: record.itemID, LibraryID: record.libraryID, ParentID: record.parentID,
 		ParentName: record.parentName, Type: record.itemType, Path: record.path,

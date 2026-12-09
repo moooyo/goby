@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/moooyo/goby/internal/library/metadatamodel"
 	"github.com/moooyo/goby/internal/media"
 )
 
@@ -72,8 +73,7 @@ func subtitleTimelineStorageError(err error) error {
 }
 
 func subtitleTimelineGeneration(name string) bool {
-	return strings.HasPrefix(name, "gen-") && strings.HasSuffix(name, ".gstl") &&
-		backgroundClipHex(strings.TrimSuffix(strings.TrimPrefix(name, "gen-"), ".gstl"), 32)
+	return metadatamodel.ValidGenerationFilename(name, ".gstl")
 }
 
 func sameSubtitleTimelineSummary(first, second media.SubtitleTimelineSummary) bool {

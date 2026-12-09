@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/moooyo/goby/internal/identity"
+	"github.com/moooyo/goby/internal/library/policyeval"
 )
 
 const (
@@ -137,11 +138,7 @@ func validateCollectionIDs(ids []string, required bool) error {
 // collection projection. Sharing does not grant access to its member media.
 // user is a package-built SQL literal or typed parameter, never raw input.
 func collectionAccessSQLWithUser(alias, user string, administrator bool) string {
-	permission := "collection_acl.is_public OR collection_acl.owner_id=" + user + " OR EXISTS (SELECT 1 FROM media_collection_shares collection_share WHERE collection_share.collection_id=collection_acl.item_id AND collection_share.user_id=" + user + ")"
-	if administrator {
-		permission = "true"
-	}
-	return "(" + alias + ".type NOT IN ('Playlist','BoxSet') OR EXISTS (SELECT 1 FROM media_collections collection_acl WHERE collection_acl.item_id=" + alias + ".id AND collection_acl.kind=" + alias + ".type AND (" + permission + ")))"
+	return policyeval.CollectionAccessSQL(alias, user, administrator)
 }
 
 // beginCollectionWrite uses the reserved catalog session and protects policy

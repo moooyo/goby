@@ -3,7 +3,6 @@ package library
 import (
 	"archive/tar"
 	"bufio"
-	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/rand"
@@ -16,7 +15,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -24,162 +22,56 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/moooyo/goby/internal/identity"
+	"github.com/moooyo/goby/internal/library/metadatamodel"
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/subtitle"
 )
 
 const (
-	detachedMetadataBackupFormat   = "goby-detached-metadata-backup-v1"
-	maxDetachedBackupEntries       = 250000
-	maxDetachedBackupManifestBytes = 64 << 20
-	maxDetachedBackupTotalBytes    = 64 << 30
+	detachedMetadataBackupFormat   = metadatamodel.BackupFormatV1
+	maxDetachedBackupEntries       = metadatamodel.MaxBackupEntries
+	maxDetachedBackupManifestBytes = metadatamodel.MaxBackupManifestBytes
+	maxDetachedBackupTotalBytes    = metadatamodel.MaxBackupTotalBytes
 )
 
 // ErrDetachedMetadataArchiveInvalid reports a malformed, unsafe, or checksum-
 // mismatched detached metadata backup archive.
-var ErrDetachedMetadataArchiveInvalid = errors.New("detached metadata backup archive is invalid")
+var ErrDetachedMetadataArchiveInvalid = metadatamodel.ErrDetachedArchiveInvalid
 
 // DetachedMetadataRestoreConflictPolicy controls behavior when restoring a file
 // whose destination already exists with different content.
-type DetachedMetadataRestoreConflictPolicy string
+type DetachedMetadataRestoreConflictPolicy = metadatamodel.RestoreConflictPolicy
 
 const (
-	DetachedMetadataRestoreSkipExisting DetachedMetadataRestoreConflictPolicy = "skip"
-	DetachedMetadataRestoreOverwrite    DetachedMetadataRestoreConflictPolicy = "overwrite"
+	DetachedMetadataRestoreSkipExisting DetachedMetadataRestoreConflictPolicy = metadatamodel.RestoreSkipExisting
+	DetachedMetadataRestoreOverwrite    DetachedMetadataRestoreConflictPolicy = metadatamodel.RestoreOverwrite
 )
 
 // DetachedMetadataBackupEntry records one verified file in a backup archive.
-type DetachedMetadataBackupEntry struct {
-	Path   string `json:"Path"`
-	Bucket string `json:"Bucket"`
-	Size   int64  `json:"Size"`
-	SHA256 string `json:"SHA256"`
-}
+type DetachedMetadataBackupEntry = metadatamodel.BackupEntry
 
 // DetachedMetadataBackupManifest is stored as manifest.json inside the archive.
-type DetachedMetadataBackupManifest struct {
-	Format     string                        `json:"Format"`
-	CreatedAt  time.Time                     `json:"CreatedAt"`
-	TotalFiles int                           `json:"TotalFiles"`
-	TotalBytes int64                         `json:"TotalBytes"`
-	Files      []DetachedMetadataBackupEntry `json:"Files"`
-}
+type DetachedMetadataBackupManifest = metadatamodel.BackupManifest
 
 // DetachedMetadataRestoreOptions configures conflict handling during restore.
-type DetachedMetadataRestoreOptions struct {
-	ConflictPolicy DetachedMetadataRestoreConflictPolicy
-}
+type DetachedMetadataRestoreOptions = metadatamodel.RestoreOptions
 
 // DetachedMetadataRestoreReport summarizes a verified detached metadata restore.
-type DetachedMetadataRestoreReport struct {
-	ConflictPolicy      DetachedMetadataRestoreConflictPolicy `json:"ConflictPolicy"`
-	ArchiveCreatedAt    time.Time                             `json:"ArchiveCreatedAt"`
-	TotalFiles          int                                   `json:"TotalFiles"`
-	RestoredFiles       int                                   `json:"RestoredFiles"`
-	SkippedFiles        int                                   `json:"SkippedFiles"`
-	OverwrittenFiles    int                                   `json:"OverwrittenFiles"`
-	ConflictFiles       int                                   `json:"ConflictFiles"`
-	RestoredBytes       int64                                 `json:"RestoredBytes"`
-	ReconciledSubtitles int                                   `json:"ReconciledSubtitles"`
-	Artwork             DetachedMetadataBucketStats           `json:"Artwork"`
-	BackgroundClips     DetachedMetadataBucketStats           `json:"BackgroundClips"`
-	AudioWaveforms      DetachedMetadataBucketStats           `json:"AudioWaveforms"`
-	SubtitleTimelines   DetachedMetadataBucketStats           `json:"SubtitleTimelines"`
-	Subtitles           DetachedMetadataBucketStats           `json:"Subtitles"`
+type DetachedMetadataRestoreReport = metadatamodel.RestoreReport
+
+var detachedArchiveLimits = metadatamodel.ArchiveSizeLimits{
+	ArtworkMaxBytes:          maxLocalImageBytes,
+	BackgroundClipMaxBytes:   backgroundClipMaximumBytes,
+	BackgroundManifestMax:    16 << 10,
+	AudioWaveformMaxBytes:    media.MaxAudioWaveformBytes,
+	AudioWaveformManifestMax: audioWaveformManifestBytes,
+	SubtitleTimelineMaxBytes: media.MaxSubtitleTimelineBytes,
+	SubtitleTimelineManifest: subtitleTimelineManifestBytes,
+	SubtitleMaxBytes:         subtitle.MaxInputBytes,
 }
 
 func validateDetachedMetadataArchiveRelPath(rel string) (bucket, shard, key, name string, maxBytes int64, ok bool) {
-	if rel == "" || len(rel) > 1024 || !utf8.ValidString(rel) ||
-		strings.ContainsAny(rel, "\\\x00") || strings.HasPrefix(rel, "/") || strings.HasSuffix(rel, "/") {
-		return "", "", "", "", 0, false
-	}
-	if path.Clean(rel) != rel {
-		return "", "", "", "", 0, false
-	}
-	parts := strings.Split(rel, "/")
-	for _, p := range parts {
-		if p == "" || p == "." || p == ".." {
-			return "", "", "", "", 0, false
-		}
-	}
-	switch parts[0] {
-	case metadataBucketArtwork:
-		if len(parts) != 3 {
-			return "", "", "", "", 0, false
-		}
-		shard, key = parts[1], parts[2]
-		if !backgroundClipHex(shard, 2) || !validArtworkHash(key) || key[:2] != shard {
-			return "", "", "", "", 0, false
-		}
-		return metadataBucketArtwork, shard, key, key, maxLocalImageBytes, true
-
-	case metadataBucketBackgroundClips:
-		if len(parts) != 4 {
-			return "", "", "", "", 0, false
-		}
-		shard, key, name = parts[1], parts[2], parts[3]
-		if len(shard) != 2 || !validMetadataBucketKey(key) || key[:2] != shard {
-			return "", "", "", "", 0, false
-		}
-		switch {
-		case name == ".owner.json" || name == "manifest.json":
-			return metadataBucketBackgroundClips, shard, key, name, 16 << 10, true
-		case backgroundClipGeneration(name):
-			return metadataBucketBackgroundClips, shard, key, name, backgroundClipMaximumBytes, true
-		default:
-			return "", "", "", "", 0, false
-		}
-
-	case metadataBucketAudioWaveforms:
-		if len(parts) != 4 {
-			return "", "", "", "", 0, false
-		}
-		shard, key, name = parts[1], parts[2], parts[3]
-		if len(shard) != 2 || !validMetadataBucketKey(key) || key[:2] != shard {
-			return "", "", "", "", 0, false
-		}
-		switch {
-		case name == ".owner.json" || name == "manifest.json":
-			return metadataBucketAudioWaveforms, shard, key, name, audioWaveformManifestBytes, true
-		case audioWaveformGeneration(name):
-			return metadataBucketAudioWaveforms, shard, key, name, media.MaxAudioWaveformBytes, true
-		default:
-			return "", "", "", "", 0, false
-		}
-
-	case metadataBucketSubtitleTimelines:
-		if len(parts) != 4 {
-			return "", "", "", "", 0, false
-		}
-		shard, key, name = parts[1], parts[2], parts[3]
-		if len(shard) != 2 || !validMetadataBucketKey(key) || key[:2] != shard {
-			return "", "", "", "", 0, false
-		}
-		switch {
-		case name == ".owner.json" || name == "manifest.json":
-			return metadataBucketSubtitleTimelines, shard, key, name, subtitleTimelineManifestBytes, true
-		case subtitleTimelineGeneration(name):
-			return metadataBucketSubtitleTimelines, shard, key, name, media.MaxSubtitleTimelineBytes, true
-		default:
-			return "", "", "", "", 0, false
-		}
-
-	case metadataBucketSubtitles:
-		if len(parts) != 4 {
-			return "", "", "", "", 0, false
-		}
-		shard, key, name = parts[1], parts[2], parts[3]
-		if len(shard) != 2 || !validMetadataBucketKey(key) || key[:2] != shard {
-			return "", "", "", "", 0, false
-		}
-		if strings.HasPrefix(name, ".") || !safeSubtitleFilename(name) {
-			return "", "", "", "", 0, false
-		}
-		return metadataBucketSubtitles, shard, key, name, subtitle.MaxInputBytes, true
-
-	default:
-		return "", "", "", "", 0, false
-	}
+	return metadatamodel.ValidateArchiveRelPath(rel, detachedArchiveLimits)
 }
 
 // ExportDetachedMetadataBackup streams a gzip-compressed tar archive containing
@@ -362,11 +254,8 @@ func (s *Store) RestoreDetachedMetadataBackup(ctx context.Context, actor identit
 	if r == nil {
 		return DetachedMetadataRestoreReport{}, ErrInvalidInput
 	}
-	policy := opts.ConflictPolicy
-	if policy == "" {
-		policy = DetachedMetadataRestoreSkipExisting
-	}
-	if policy != DetachedMetadataRestoreSkipExisting && policy != DetachedMetadataRestoreOverwrite {
+	policy, ok := metadatamodel.NormalizeRestoreConflictPolicy(opts.ConflictPolicy)
+	if !ok {
 		return DetachedMetadataRestoreReport{}, fmt.Errorf("%w: conflict policy must be skip or overwrite", ErrInvalidInput)
 	}
 	if err := s.checkDetachedMetadataAdmin(ctx, actor); err != nil {
@@ -564,16 +453,7 @@ func (s *Store) RestoreDetachedMetadataBackup(ctx context.Context, actor identit
 
 	// Commit phase: place .owner.json and generation payloads before manifest.json
 	// so concurrent readers never see a manifest pointing to a missing payload.
-	commitList := make([]DetachedMetadataBackupEntry, len(manifest.Files))
-	copy(commitList, manifest.Files)
-	sort.Slice(commitList, func(i, j int) bool {
-		pi := restoreCommitPriority(commitList[i].Path)
-		pj := restoreCommitPriority(commitList[j].Path)
-		if pi != pj {
-			return pi < pj
-		}
-		return commitList[i].Path < commitList[j].Path
-	})
+	commitList := metadatamodel.SortBackupEntriesForCommit(manifest.Files)
 
 	report := DetachedMetadataRestoreReport{
 		ConflictPolicy:   policy,
@@ -607,18 +487,25 @@ func (s *Store) RestoreDetachedMetadataBackup(ctx context.Context, actor identit
 			return DetachedMetadataRestoreReport{}, statErr
 		}
 
+		var isRegular, isDir, contentMatches bool
 		if exists {
-			if existingInfo.Mode().IsRegular() && existingInfo.Size() == staged.size &&
+			isRegular = existingInfo.Mode().IsRegular()
+			isDir = existingInfo.IsDir()
+			if isRegular && existingInfo.Size() == staged.size &&
 				verifyFileSHA256(ctx, targetDir, staged.name, staged.size, staged.sha256, false) == nil {
-				_ = targetDir.Close()
-				report.SkippedFiles++
-				continue
+				contentMatches = true
 			}
-			if existingInfo.IsDir() || policy == DetachedMetadataRestoreSkipExisting {
-				_ = targetDir.Close()
-				report.ConflictFiles++
-				continue
-			}
+		}
+		action := metadatamodel.ResolveRestoreConflict(policy, exists, isRegular, isDir, contentMatches)
+		switch action {
+		case metadatamodel.RestoreSkipIdentical:
+			_ = targetDir.Close()
+			report.SkippedFiles++
+			continue
+		case metadatamodel.RestoreSkipConflict:
+			_ = targetDir.Close()
+			report.ConflictFiles++
+			continue
 		}
 
 		stageRel := stageDirName + "/" + staged.stageName
@@ -651,86 +538,15 @@ func (s *Store) RestoreDetachedMetadataBackup(ctx context.Context, actor identit
 }
 
 func addRestoreBucketStats(report *DetachedMetadataRestoreReport, bucket string, size int64) {
-	switch bucket {
-	case metadataBucketArtwork:
-		report.Artwork.Files++
-		report.Artwork.Bytes += size
-	case metadataBucketBackgroundClips:
-		report.BackgroundClips.Files++
-		report.BackgroundClips.Bytes += size
-	case metadataBucketAudioWaveforms:
-		report.AudioWaveforms.Files++
-		report.AudioWaveforms.Bytes += size
-	case metadataBucketSubtitleTimelines:
-		report.SubtitleTimelines.Files++
-		report.SubtitleTimelines.Bytes += size
-	case metadataBucketSubtitles:
-		report.Subtitles.Files++
-		report.Subtitles.Bytes += size
-	}
+	report.AddBucketStats(bucket, size)
 }
 
 func restoreCommitPriority(rel string) int {
-	base := path.Base(rel)
-	switch base {
-	case ".owner.json":
-		return 0
-	case "manifest.json":
-		return 2
-	default:
-		return 1
-	}
+	return metadatamodel.RestoreCommitPriority(rel)
 }
 
 func decodeDetachedBackupManifest(raw []byte) (DetachedMetadataBackupManifest, error) {
-	if !utf8.Valid(raw) {
-		return DetachedMetadataBackupManifest{}, fmt.Errorf("%w: manifest is not valid UTF-8", ErrDetachedMetadataArchiveInvalid)
-	}
-	var manifest DetachedMetadataBackupManifest
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&manifest); err != nil {
-		return DetachedMetadataBackupManifest{}, fmt.Errorf("%w: malformed manifest.json: %w", ErrDetachedMetadataArchiveInvalid, err)
-	}
-	var extra any
-	if err := decoder.Decode(&extra); err != io.EOF {
-		return DetachedMetadataBackupManifest{}, fmt.Errorf("%w: manifest.json contains trailing JSON", ErrDetachedMetadataArchiveInvalid)
-	}
-	if manifest.Format != detachedMetadataBackupFormat || manifest.CreatedAt.IsZero() {
-		return DetachedMetadataBackupManifest{}, fmt.Errorf("%w: unsupported manifest format", ErrDetachedMetadataArchiveInvalid)
-	}
-	if manifest.TotalFiles < 0 || manifest.TotalFiles > maxDetachedBackupEntries || manifest.TotalFiles != len(manifest.Files) {
-		return DetachedMetadataBackupManifest{}, fmt.Errorf("%w: invalid manifest file count", ErrDetachedMetadataArchiveInvalid)
-	}
-	if manifest.TotalBytes < 0 || manifest.TotalBytes > maxDetachedBackupTotalBytes {
-		return DetachedMetadataBackupManifest{}, fmt.Errorf("%w: invalid manifest total size", ErrDetachedMetadataArchiveInvalid)
-	}
-	seen := make(map[string]struct{}, len(manifest.Files))
-	var sum int64
-	for _, entry := range manifest.Files {
-		bucket, _, key, _, maxBytes, ok := validateDetachedMetadataArchiveRelPath(entry.Path)
-		if !ok || entry.Bucket != bucket {
-			return DetachedMetadataBackupManifest{}, fmt.Errorf("%w: invalid manifest entry path or bucket", ErrDetachedMetadataArchiveInvalid)
-		}
-		if _, dup := seen[entry.Path]; dup {
-			return DetachedMetadataBackupManifest{}, fmt.Errorf("%w: duplicate manifest entry", ErrDetachedMetadataArchiveInvalid)
-		}
-		seen[entry.Path] = struct{}{}
-		if entry.Size <= 0 || entry.Size > maxBytes || !validArtworkHash(entry.SHA256) {
-			return DetachedMetadataBackupManifest{}, fmt.Errorf("%w: invalid manifest entry size or checksum", ErrDetachedMetadataArchiveInvalid)
-		}
-		if bucket == metadataBucketArtwork && entry.SHA256 != key {
-			return DetachedMetadataBackupManifest{}, fmt.Errorf("%w: artwork manifest entry hash mismatch", ErrDetachedMetadataArchiveInvalid)
-		}
-		sum += entry.Size
-		if sum > maxDetachedBackupTotalBytes {
-			return DetachedMetadataBackupManifest{}, fmt.Errorf("%w: manifest total size exceeds bounds", ErrDetachedMetadataArchiveInvalid)
-		}
-	}
-	if sum != manifest.TotalBytes {
-		return DetachedMetadataBackupManifest{}, fmt.Errorf("%w: manifest total bytes mismatch", ErrDetachedMetadataArchiveInvalid)
-	}
-	return manifest, nil
+	return metadatamodel.DecodeBackupManifest(raw, detachedArchiveLimits)
 }
 
 func removeRootDirContents(parent *os.Root, dirName string) {
