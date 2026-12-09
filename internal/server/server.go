@@ -217,7 +217,7 @@ func New(ctx context.Context, cfg config.Config, db *pgxpool.Pool, users *identi
 			catalogOptions = append(catalogOptions, library.WithIngestOnlineMetadata())
 		}
 	}
-	if cfg.RealtimeWatch {
+	if cfg.RealtimeWatch && app.runsControlPlane() {
 		catalogOptions = append(catalogOptions, library.WithLocalDirectoryWatcher(library.LocalDirectoryWatcherOptions{
 			Debounce:   cfg.RealtimeWatchDebounce,
 			MaxWatches: cfg.RealtimeWatchMaxWatches,
@@ -264,7 +264,7 @@ func New(ctx context.Context, cfg config.Config, db *pgxpool.Pool, users *identi
 		}
 	}
 	app.subtitleExtractions = subtitlecache.NewExtractionCache(app.observeSubtitlePreparation, subtitleDisk)
-	if cfg.SubtitleCache.Directory != "" && cfg.SubtitleCache.Preextract && subtitleDisk != nil {
+	if cfg.SubtitleCache.Directory != "" && cfg.SubtitleCache.Preextract && subtitleDisk != nil && app.runsControlPlane() {
 		app.subtitlePreextractor = newSubtitlePreextractor(app)
 		app.subtitleExtractions.SetOnForegroundQueue(app.notifySubtitlePreextractorForeground)
 	}
@@ -314,17 +314,21 @@ func New(ctx context.Context, cfg config.Config, db *pgxpool.Pool, users *identi
 		closeStartupFailure()
 		return nil, err
 	}
-	if err := app.initializeTasks(ctx); err != nil {
-		closeStartupFailure()
-		return nil, err
+	if app.runsControlPlane() {
+		if err := app.initializeTasks(ctx); err != nil {
+			closeStartupFailure()
+			return nil, err
+		}
 	}
 	app.mediaDiagnostics, err = newMediaDiagnosticRuntime(app)
 	if err != nil {
 		closeStartupFailure()
 		return nil, err
 	}
-	app.startActivityRetention()
-	app.initializeNotifications()
+	if app.runsControlPlane() {
+		app.startActivityRetention()
+		app.initializeNotifications()
+	}
 	runtimeSnapshot := app.settings.ValueSnapshot()
 	app.hostStatus = systemstatus.NewWithOptions(cfg.MediaRoots, systemstatus.Options{
 		Enabled:        runtimeSnapshot.HostStatusEnabled,
