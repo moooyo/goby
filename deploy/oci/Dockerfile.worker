@@ -1,6 +1,8 @@
 # syntax=docker/dockerfile:1.7
 # Hardened rootless OCI image for the stateless Demux-at-Edge goby-worker (RFC v1.2).
 # Holds zero DB drivers, zero media mounts, and zero persistent state.
+# Bundles FFmpeg 7.x + Mesa VA-API / Vulkan (libplacebo) for zero-copy SDR transcode
+# and 4K HDR10/HLG hardware tone-mapping on AMD/Intel Linux DRM render nodes.
 
 FROM golang:1.27-bookworm AS builder
 WORKDIR /src
@@ -10,9 +12,23 @@ COPY cmd/goby-worker ./cmd/goby-worker
 COPY internal/kernel ./internal/kernel
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/goby-worker ./cmd/goby-worker
 
-FROM debian:bookworm-slim AS runtime
-RUN groupadd -g 10001 goby && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin goby
+FROM debian:trixie-slim AS runtime
+ARG ENABLE_INTEL_QSV=0
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      ffmpeg \
+      libva2 \
+      libva-drm2 \
+      libvulkan1 \
+      mesa-va-drivers \
+      mesa-vulkan-drivers \
+    && if [ "$ENABLE_INTEL_QSV" = "1" ]; then \
+         apt-get install -y --no-install-recommends intel-media-va-driver; \
+       fi \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 10001 goby && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin goby
 COPY --from=builder /out/goby-worker /usr/local/bin/goby-worker
+ENV XDG_CACHE_HOME=/tmp
 USER 10001:10001
 EXPOSE 8098
 ENTRYPOINT ["/usr/local/bin/goby-worker"]

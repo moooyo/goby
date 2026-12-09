@@ -625,8 +625,9 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 			subURL = st.DeliveryURL
 		}
 	}
-	if !strings.HasPrefix(subURL, "/media/v1/blobs/"+subKey+"?ticket=") {
-		t.Fatalf("unexpected external subtitle DeliveryUrl: %q", subURL)
+	wantSubPrefix := fmt.Sprintf("/emby/Videos/%s/%s/Subtitles/2/Stream.vtt?ticket=", movieHex, idcodec.EncodeHex32(movieAssetID))
+	if !strings.HasPrefix(subURL, wantSubPrefix) {
+		t.Fatalf("unexpected external subtitle DeliveryUrl: %q, want prefix %q", subURL, wantSubPrefix)
 	}
 	resp = doReq(http.MethodGet, subURL, nil, nil)
 	if resp.StatusCode != http.StatusOK {
@@ -636,6 +637,26 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 	_ = resp.Body.Close()
 	if !bytes.Equal(gotSub, subVTT) {
 		t.Fatalf("subtitle bytes mismatch: got %q, want %q", gotSub, subVTT)
+	}
+
+	// Verify direct /media/v1/blobs/{key}?ticket=... keeps working too.
+	blobTok, _, err := mpSvc.MintBlobTicket(ticket.Claims{
+		UserID:        user.ID,
+		SessionID:     1,
+		AssetID:       1,
+		PolicyVersion: user.PolicyVersion,
+	}, time.Minute)
+	if err != nil {
+		t.Fatalf("MintBlobTicket: %v", err)
+	}
+	resp = doReq(http.MethodGet, "/media/v1/blobs/"+subKey+"?ticket="+blobTok, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /media/v1/blobs status = %d, want 200", resp.StatusCode)
+	}
+	gotRawBlob, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if !bytes.Equal(gotRawBlob, subVTT) {
+		t.Fatalf("raw blob bytes mismatch: got %q, want %q", gotRawBlob, subVTT)
 	}
 
 	// Tier 1: Pure-Go CMAF Remux (container mp4 excluded -> h264+aac compatible -> /remux/master.m3u8).
@@ -872,6 +893,510 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("forbidden item status = %d, want 403", resp.StatusCode)
+	}
+}
+
+func TestEmbySubtitleStreamingAndRealClientCompat(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 9, 20, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	eventBus := bus.NewMemoryBus("node-1")
+	defer func() { _ = eventBus.Close() }()
+
+	idRepo := identity.NewMemoryRepository()
+	idSvc := identity.NewService(idRepo, eventBus, identity.WithBcryptCost(4), identity.WithClock(clock))
+	defer func() { _ = idSvc.Close() }()
+
+	allowTranscode := true
+	user, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "viewer",
+		Password:         "pass1234",
+		Role:             identity.RoleUser,
+		AllowTranscode:   &allowTranscode,
+		AllowedLibraries: []int64{1},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser viewer: %v", err)
+	}
+	otherUser, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "other",
+		Password:         "pass1234",
+		Role:             identity.RoleUser,
+		AllowedLibraries: []int64{1},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser other: %v", err)
+	}
+
+	blobStore := blob.NewMemoryStore(blob.WithClock(clock))
+	rawSRT := []byte("1\r\n00:00:01,500 --> 00:00:03,750\r\n你好，世界！\r\n\r\n2\r\n00:00:05,000 --> 00:00:07,200\r\nSecond line\r\n")
+	srtKey, _, err := blobStore.Put(ctx, bytes.NewReader(rawSRT))
+	if err != nil {
+		t.Fatalf("Put srt: %v", err)
+	}
+	rawASS := []byte("[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, Effect, Text\nDialogue: 0,0:00:04.20,0:00:06.50,Default,,,{\\an8}Second\\NCue\nDialogue: 0,0:00:01.05,0:00:02.10,Default,,,{\\i1}First\\hASS{\\i0}\n")
+	assKey, _, err := blobStore.Put(ctx, bytes.NewReader(rawASS))
+	if err != nil {
+		t.Fatalf("Put ass: %v", err)
+	}
+
+	mp4Bytes := buildSyntheticTestMP4()
+	memStorage, err := storage.NewMemoryBackendFromMap(map[string][]byte{
+		"movies/dune.mkv": mp4Bytes,
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer func() { _ = memStorage.Close() }()
+
+	const (
+		movieItemID  int64 = 700
+		movieAssetID int64 = 7001
+		hiddenItemID int64 = 800
+	)
+	movieSummary := catalog.ItemSummary{
+		ID:          movieItemID,
+		LibraryID:   1,
+		Kind:        catalog.KindMovie,
+		Title:       "Dune",
+		SortTitle:   "Dune",
+		ReleaseYear: 2021,
+		AddedAtUnix: now.UnixMilli(),
+		DurationMS:  8000,
+	}
+	hiddenSummary := catalog.ItemSummary{
+		ID:          hiddenItemID,
+		LibraryID:   2,
+		Kind:        catalog.KindMovie,
+		Title:       "Restricted",
+		SortTitle:   "Restricted",
+		AddedAtUnix: now.UnixMilli(),
+	}
+
+	catRepo := &testCatalogRepo{
+		shards: map[int64]catalog.LibraryShardData{
+			1: {
+				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: 1},
+				Items:   []catalog.ItemSummary{movieSummary},
+			},
+			2: {
+				Library: catalog.LibraryView{ID: 2, Name: "Vault", Kind: catalog.LibraryKindMovie, ItemCount: 1},
+				Items:   []catalog.ItemSummary{hiddenSummary},
+			},
+		},
+		details: map[int64]*catalog.ItemDetail{
+			movieItemID: {
+				ItemSummary: movieSummary,
+				Overview:    "Arrakis.",
+				Versions: []catalog.MediaVersion{
+					{
+						ID:        7000,
+						ItemID:    movieItemID,
+						Label:     "4K Remux",
+						IsDefault: true,
+						Assets: []catalog.MediaAsset{
+							{
+								ID:            movieAssetID,
+								VersionID:     7000,
+								LibraryID:     1,
+								RelPath:       "movies/dune.mkv",
+								FileSize:      int64(len(mp4Bytes)),
+								Container:     "mkv",
+								DurationMS:    8000,
+								BitrateBPS:    12_000_000,
+								MediaRevision: 1,
+								Streams: []catalog.MediaStream{
+									{
+										AssetID:     movieAssetID,
+										StreamIndex: 0,
+										Kind:        "video",
+										Codec:       "h264",
+										Width:       1280,
+										Height:      720,
+									},
+									{
+										AssetID:     movieAssetID,
+										StreamIndex: 1,
+										Kind:        "audio",
+										Codec:       "aac",
+										Channels:    2,
+										Language:    "eng",
+										IsDefault:   true,
+									},
+									{
+										AssetID:     movieAssetID,
+										StreamIndex: 2,
+										Kind:        "subtitle",
+										Codec:       "srt",
+										Language:    "zh",
+										Title:       "Simplified Chinese",
+										IsDefault:   true,
+										IsExternal:  true,
+										BlobKey:     srtKey,
+									},
+									{
+										AssetID:     movieAssetID,
+										StreamIndex: 3,
+										Kind:        "subtitle",
+										Codec:       "ass",
+										Language:    "ja",
+										IsForced:    true,
+										IsExternal:  true,
+										BlobKey:     assKey,
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			hiddenItemID: {
+				ItemSummary: hiddenSummary,
+			},
+		},
+	}
+
+	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
+	if err := catSvc.RefreshAll(ctx); err != nil {
+		t.Fatalf("RefreshAll: %v", err)
+	}
+
+	signer, err := ticket.NewSigner(ticket.KeyRing{
+		ActiveEpoch: 1,
+		Keys:        map[uint32][]byte{1: []byte("abcdef0123456789abcdef0123456789")},
+	})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	mpSvc, err := mediaplane.NewService(mediaplane.Config{
+		Signer:      signer,
+		Revocations: idSvc.RevocationCache(),
+		Assets: &testAssetResolver{
+			assets: map[int64]mediaplane.AssetMeta{
+				movieAssetID: {
+					AssetID:       movieAssetID,
+					LibraryID:     1,
+					RelPath:       "movies/dune.mkv",
+					FileSize:      int64(len(mp4Bytes)),
+					Container:     "mkv",
+					DurationMS:    8000,
+					MediaRevision: 1,
+				},
+			},
+			backend: memStorage,
+		},
+		Blobs: blobStore,
+		Now:   clock,
+	})
+	if err != nil {
+		t.Fatalf("mediaplane.NewService: %v", err)
+	}
+
+	// Intentionally leave Blobs nil here to also verify seamless fallback via MediaPlane.ServeBlob.
+	adapter := NewAdapter(Config{
+		ServerName: "Goby Real Client",
+		Identity:   idSvc,
+		Catalog:    catSvc,
+		MediaPlane: mpSvc,
+		Bus:        eventBus,
+		Now:        clock,
+	})
+	srv := httptest.NewServer(adapter.Handler())
+	defer srv.Close()
+
+	client := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	doReq := func(method, rawPath string, body any, headers map[string]string) *http.Response {
+		t.Helper()
+		var rdr io.Reader
+		if body != nil {
+			b, err := json.Marshal(body)
+			if err != nil {
+				t.Fatalf("marshal body: %v", err)
+			}
+			rdr = bytes.NewReader(b)
+		}
+		req, err := http.NewRequest(method, srv.URL+rawPath, rdr)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("Do %s %s: %v", method, rawPath, err)
+		}
+		return resp
+	}
+
+	// 1. System/Ping (GET & POST) unauthenticated -> 200 "Emby Server"
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		resp := doReq(method, "/emby/System/Ping", nil, nil)
+		bodyBytes, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || string(bodyBytes) != "Emby Server" {
+			t.Fatalf("%s /emby/System/Ping = (%d, %q), want (200, \"Emby Server\")", method, resp.StatusCode, string(bodyBytes))
+		}
+		if !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/plain") {
+			t.Fatalf("%s /emby/System/Ping Content-Type = %q", method, resp.Header.Get("Content-Type"))
+		}
+	}
+
+	// 2. Users/Public -> 200 []
+	resp := doReq(http.MethodGet, "/emby/Users/Public", nil, nil)
+	rawPublic, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || strings.TrimSpace(string(rawPublic)) != "[]" {
+		t.Fatalf("GET /emby/Users/Public = (%d, %q), want (200, \"[]\")", resp.StatusCode, string(rawPublic))
+	}
+
+	// 3. System/Info requires auth -> 401 without token
+	resp = doReq(http.MethodGet, "/emby/System/Info", nil, nil)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated /emby/System/Info = %d, want 401", resp.StatusCode)
+	}
+
+	// Authenticate
+	rawToken, _, err := idSvc.Authenticate(ctx, "viewer", "pass1234", "Infuse", "infuse-1", "emby", 0)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+	authHdr := map[string]string{"X-Emby-Token": rawToken}
+	userHex := idcodec.EncodeHex32(user.ID)
+	otherHex := idcodec.EncodeHex32(otherUser.ID)
+	movieHex := idcodec.EncodeHex32(movieItemID)
+	assetHex := idcodec.EncodeHex32(movieAssetID)
+
+	// 4. Authenticated System/Info
+	resp = doReq(http.MethodGet, "/emby/System/Info", nil, authHdr)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /emby/System/Info = %d, want 200", resp.StatusCode)
+	}
+	var sysInfo systemInfoDto
+	decodeJSON(t, resp, &sysInfo)
+	if sysInfo.ServerName != "Goby Real Client" || sysInfo.OperatingSystem != "Linux" ||
+		sysInfo.HasPendingRestart || !sysInfo.SupportsLibraryMonitor || sysInfo.Version == "" || sysInfo.ID == "" {
+		t.Fatalf("unexpected SystemInfo: %+v", sysInfo)
+	}
+
+	// 5. GET /emby/Users/{userId}
+	resp = doReq(http.MethodGet, "/emby/Users/"+userHex, nil, authHdr)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /emby/Users/{id} = %d, want 200", resp.StatusCode)
+	}
+	var userDto embyUserDto
+	decodeJSON(t, resp, &userDto)
+	if userDto.Name != "viewer" || !userDto.Policy.EnableMediaPlayback ||
+		!userDto.Policy.EnableAudioPlaybackTranscoding || !userDto.Policy.EnableVideoPlaybackTranscoding ||
+		!userDto.Policy.EnablePlaybackRemuxing || userDto.Policy.IsAdministrator || userDto.Policy.IsDisabled {
+		t.Fatalf("unexpected User DTO: %+v", userDto)
+	}
+	// Non-admin accessing another user returns 403.
+	resp = doReq(http.MethodGet, "/emby/Users/"+otherHex, nil, authHdr)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("GET other user profile = %d, want 403", resp.StatusCode)
+	}
+
+	// 6. GET /emby/Items (without /Users/{userId} prefix — VidHub & Infuse)
+	resp = doReq(http.MethodGet, "/emby/Items?IncludeItemTypes=Movie", nil, authHdr)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /emby/Items = %d, want 200", resp.StatusCode)
+	}
+	var topItems itemsResultDto
+	decodeJSON(t, resp, &topItems)
+	if topItems.TotalRecordCount != 1 || topItems.Items[0].ID != movieHex {
+		t.Fatalf("unexpected /emby/Items response: %+v", topItems)
+	}
+
+	// 7. HEAD /emby/Videos/{id}/stream.mkv (Infuse / AVPlayer / mpv probe)
+	resp = doReq(http.MethodHead, "/emby/Videos/"+movieHex+"/stream.mkv", nil, authHdr)
+	headBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("HEAD /emby/Videos/{id}/stream.mkv = %d, want 200", resp.StatusCode)
+	}
+	if len(headBody) != 0 {
+		t.Fatalf("expected empty body for HEAD, got %d bytes", len(headBody))
+	}
+	if resp.Header.Get("Accept-Ranges") != "bytes" {
+		t.Fatalf("HEAD Accept-Ranges = %q, want bytes", resp.Header.Get("Accept-Ranges"))
+	}
+	if resp.Header.Get("Content-Length") != fmt.Sprintf("%d", len(mp4Bytes)) {
+		t.Fatalf("HEAD Content-Length = %q, want %d", resp.Header.Get("Content-Length"), len(mp4Bytes))
+	}
+
+	// 8. DELETE /emby/Videos/ActiveEncodings -> 204
+	resp = doReq(http.MethodDelete, "/emby/Videos/ActiveEncodings", nil, authHdr)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE /emby/Videos/ActiveEncodings = %d, want 204", resp.StatusCode)
+	}
+
+	// 9. GET /emby/Items/{id}/ThemeMedia -> 200 valid empty ThemeMedia JSON
+	resp = doReq(http.MethodGet, "/emby/Items/"+movieHex+"/ThemeMedia", nil, authHdr)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET ThemeMedia = %d, want 200", resp.StatusCode)
+	}
+	var theme themeMediaResultDto
+	decodeJSON(t, resp, &theme)
+	if theme.ThemeVideosResult.Items == nil || theme.ThemeSongsResult.Items == nil || theme.SoundtrackSongsResult.Items == nil ||
+		theme.ThemeVideosResult.TotalRecordCount != 0 || theme.ThemeSongsResult.TotalRecordCount != 0 || theme.SoundtrackSongsResult.TotalRecordCount != 0 {
+		t.Fatalf("unexpected ThemeMedia: %+v", theme)
+	}
+
+	// 10. GET /emby/Users/{userId}/Items/{itemId} includes populated MediaSources with external subtitle DeliveryUrl & DisplayTitle
+	resp = doReq(http.MethodGet, "/emby/Users/"+userHex+"/Items/"+movieHex, nil, authHdr)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET item detail = %d, want 200", resp.StatusCode)
+	}
+	var itemDetail baseItemDto
+	decodeJSON(t, resp, &itemDetail)
+	if len(itemDetail.MediaSources) != 1 {
+		t.Fatalf("expected 1 MediaSource on item detail, got %d", len(itemDetail.MediaSources))
+	}
+	var detailSRTStream, detailASSStream *mediaStreamDto
+	for i := range itemDetail.MediaSources[0].MediaStreams {
+		st := &itemDetail.MediaSources[0].MediaStreams[i]
+		if st.Index == 2 {
+			detailSRTStream = st
+		}
+		if st.Index == 3 {
+			detailASSStream = st
+		}
+	}
+	if detailSRTStream == nil || detailASSStream == nil {
+		t.Fatalf("missing subtitle streams on item detail MediaSources: %+v", itemDetail.MediaSources[0].MediaStreams)
+	}
+	if detailSRTStream.DisplayTitle == "" || !detailSRTStream.IsTextSubtitleStream || !detailSRTStream.SupportsExternalStream ||
+		detailSRTStream.DeliveryMethod != "External" || !strings.HasPrefix(detailSRTStream.DeliveryURL, fmt.Sprintf("/emby/Videos/%s/%s/Subtitles/2/Stream.vtt?ticket=", movieHex, assetHex)) {
+		t.Fatalf("unexpected detail SRT MediaStream: %+v", detailSRTStream)
+	}
+	if detailASSStream.DisplayTitle != "Japanese - Forced" || !detailASSStream.IsTextSubtitleStream || !detailASSStream.SupportsExternalStream ||
+		detailASSStream.DeliveryMethod != "External" || !strings.HasPrefix(detailASSStream.DeliveryURL, fmt.Sprintf("/emby/Videos/%s/%s/Subtitles/3/Stream.vtt?ticket=", movieHex, assetHex)) {
+		t.Fatalf("unexpected detail ASS MediaStream: %+v", detailASSStream)
+	}
+
+	// 11. On-the-fly SRT -> WebVTT conversion via ticket-authenticated DeliveryUrl (zero auth headers!)
+	resp = doReq(http.MethodGet, detailSRTStream.DeliveryURL, nil, nil)
+	srtVTTBytes, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET SRT->VTT %s = %d, want 200", detailSRTStream.DeliveryURL, resp.StatusCode)
+	}
+	if resp.Header.Get("Content-Type") != "text/vtt; charset=utf-8" {
+		t.Fatalf("SRT->VTT Content-Type = %q", resp.Header.Get("Content-Type"))
+	}
+	if resp.Header.Get("Cache-Control") != "public, max-age=86400" {
+		t.Fatalf("SRT->VTT Cache-Control = %q", resp.Header.Get("Cache-Control"))
+	}
+	if !strings.HasPrefix(string(srtVTTBytes), "WEBVTT\n\n") || !strings.Contains(string(srtVTTBytes), "00:00:01.500 --> 00:00:03.750\n你好，世界！") {
+		t.Fatalf("unexpected SRT->VTT payload: %q", string(srtVTTBytes))
+	}
+
+	// 12. On-the-fly ASS -> WebVTT conversion (including startPosTicks route variant & HEAD)
+	resp = doReq(http.MethodGet, detailASSStream.DeliveryURL, nil, nil)
+	assVTTBytes, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET ASS->VTT = %d, want 200", resp.StatusCode)
+	}
+	wantASSVTT := "WEBVTT\n\n00:00:01.050 --> 00:00:02.100\nFirst ASS\n\n00:00:04.200 --> 00:00:06.500\nSecond\nCue\n"
+	if string(assVTTBytes) != wantASSVTT {
+		t.Fatalf("ASS->VTT mismatch:\ngot:  %q\nwant: %q", string(assVTTBytes), wantASSVTT)
+	}
+
+	// Route with startPosTicks segment + Emby auth token
+	resp = doReq(http.MethodGet, fmt.Sprintf("/emby/Videos/%s/%s/Subtitles/3/0/Stream.vtt", movieHex, assetHex), nil, authHdr)
+	assVTTWithTicks, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(assVTTWithTicks) != wantASSVTT {
+		t.Fatalf("GET ASS->VTT with startPosTicks = (%d, %q)", resp.StatusCode, string(assVTTWithTicks))
+	}
+
+	// HEAD on subtitle endpoint
+	resp = doReq(http.MethodHead, detailASSStream.DeliveryURL, nil, nil)
+	subHeadBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(subHeadBody) != 0 || resp.Header.Get("Content-Type") != "text/vtt; charset=utf-8" {
+		t.Fatalf("HEAD subtitle = (%d, body=%d, ct=%q)", resp.StatusCode, len(subHeadBody), resp.Header.Get("Content-Type"))
+	}
+
+	// 13. PlaybackInfo with Infuse/Emby client advertising External ASS & SRT -> chooses original format!
+	resp = doReq(http.MethodPost, "/emby/Items/"+movieHex+"/PlaybackInfo", playbackInfoRequest{
+		DeviceProfile: &embyDeviceProfile{
+			Name: "Infuse",
+			DirectPlayProfiles: []embyDirectPlayProfile{
+				{Type: "Video", Container: "mkv,mp4", VideoCodec: "h264", AudioCodec: "aac"},
+			},
+			SubtitleProfiles: []embySubtitleProfile{
+				{Format: "ass", Method: "External"},
+				{Format: "srt", Method: "External"},
+				{Format: "vtt", Method: "External"},
+			},
+		},
+	}, authHdr)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PlaybackInfo Infuse = %d, want 200", resp.StatusCode)
+	}
+	var pbInfuse playbackInfoResponse
+	decodeJSON(t, resp, &pbInfuse)
+	var rawSRTURL, rawASSURL string
+	for _, st := range pbInfuse.MediaSources[0].MediaStreams {
+		if st.Index == 2 {
+			rawSRTURL = st.DeliveryURL
+		}
+		if st.Index == 3 {
+			rawASSURL = st.DeliveryURL
+		}
+	}
+	if !strings.Contains(rawSRTURL, "/Subtitles/2/Stream.srt?ticket=") {
+		t.Fatalf("expected Stream.srt for Infuse client, got %q", rawSRTURL)
+	}
+	if !strings.Contains(rawASSURL, "/Subtitles/3/Stream.ass?ticket=") {
+		t.Fatalf("expected Stream.ass for Infuse client, got %q", rawASSURL)
+	}
+
+	// Fetch raw ASS passthrough
+	resp = doReq(http.MethodGet, rawASSURL, nil, nil)
+	gotRawASS, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "text/x-ssa; charset=utf-8" || !bytes.Equal(gotRawASS, rawASS) {
+		t.Fatalf("raw ASS passthrough mismatch: status=%d ct=%q body=%q", resp.StatusCode, resp.Header.Get("Content-Type"), string(gotRawASS))
+	}
+
+	// Fetch raw SRT passthrough
+	resp = doReq(http.MethodGet, rawSRTURL, nil, nil)
+	gotRawSRT, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "application/x-subrip; charset=utf-8" || !bytes.Equal(gotRawSRT, rawSRT) {
+		t.Fatalf("raw SRT passthrough mismatch: status=%d ct=%q body=%q", resp.StatusCode, resp.Header.Get("Content-Type"), string(gotRawSRT))
+	}
+
+	// 14. Missing stream -> 404, unauthenticated -> 401, forbidden item -> 403
+	resp = doReq(http.MethodGet, fmt.Sprintf("/emby/Videos/%s/%s/Subtitles/99/Stream.vtt", movieHex, assetHex), nil, authHdr)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("missing subtitle stream = %d, want 404", resp.StatusCode)
+	}
+	resp = doReq(http.MethodGet, fmt.Sprintf("/emby/Videos/%s/%s/Subtitles/2/Stream.vtt", movieHex, assetHex), nil, nil)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated subtitle stream = %d, want 401", resp.StatusCode)
+	}
+	resp = doReq(http.MethodGet, fmt.Sprintf("/emby/Videos/%s/%s/Subtitles/2/Stream.vtt", idcodec.EncodeHex32(hiddenItemID), assetHex), nil, authHdr)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("forbidden item subtitle stream = %d, want 403", resp.StatusCode)
 	}
 }
 

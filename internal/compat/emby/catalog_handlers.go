@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
 )
 
@@ -105,6 +106,12 @@ type searchHintResultDto struct {
 	TotalRecordCount int             `json:"TotalRecordCount"`
 }
 
+type themeMediaResultDto struct {
+	ThemeVideosResult     itemsResultDto `json:"ThemeVideosResult"`
+	ThemeSongsResult      itemsResultDto `json:"ThemeSongsResult"`
+	SoundtrackSongsResult itemsResultDto `json:"SoundtrackSongsResult"`
+}
+
 // --- Zero-Redundancy Fields= Projection ---
 
 type requestedFields struct {
@@ -169,7 +176,7 @@ func (a *Adapter) projectItems(
 	for i := range items {
 		if hydrate {
 			if detail, err := a.catalog.GetDetail(ctx, access, items[i].ID); err == nil && detail != nil {
-				out = append(out, a.toBaseItemDtoFromDetail(detail, fields))
+				out = append(out, a.toBaseItemDtoFromDetail(ctx, detail, fields))
 				continue
 			}
 		}
@@ -234,7 +241,7 @@ func (a *Adapter) toBaseItemDtoFromSummary(it *catalog.ItemSummary, fields reque
 	return dto
 }
 
-func (a *Adapter) toBaseItemDtoFromDetail(detail *catalog.ItemDetail, fields requestedFields) baseItemDto {
+func (a *Adapter) toBaseItemDtoFromDetail(ctx context.Context, detail *catalog.ItemDetail, fields requestedFields) baseItemDto {
 	dto := a.toBaseItemDtoFromSummary(&detail.ItemSummary, fields)
 	if (fields.all || fields.overview) && detail.Overview != "" {
 		dto.Overview = detail.Overview
@@ -268,7 +275,8 @@ func (a *Adapter) toBaseItemDtoFromDetail(detail *catalog.ItemDetail, fields req
 		dto.Chapters = chapters
 	}
 	if (fields.all || fields.mediaSources) && len(detail.Versions) > 0 {
-		dto.MediaSources = buildSummaryMediaSources(detail.Versions)
+		principal, _ := principalFromContext(ctx)
+		dto.MediaSources = a.buildSummaryMediaSources(detail.ID, detail.Versions, principal)
 	}
 	if (fields.all || fields.path) && len(detail.Versions) > 0 && len(detail.Versions[0].Assets) > 0 {
 		dto.Path = detail.Versions[0].Assets[0].RelPath
@@ -347,21 +355,34 @@ func buildPeopleDtos(entities []catalog.EntityCredit) []personDto {
 	return out
 }
 
-func buildSummaryMediaSources(versions []catalog.MediaVersion) []mediaSourceDto {
-	var out []mediaSourceDto
+func (a *Adapter) buildSummaryMediaSources(itemID int64, versions []catalog.MediaVersion, principal identity.Principal) []mediaSourceDto {
+	var (
+		out      []mediaSourceDto
+		subToken string
+	)
 	for _, v := range versions {
 		for _, asset := range v.Assets {
+			var tok string
+			if hasBlobSubtitle(asset.Streams) {
+				if subToken == "" {
+					subToken = a.mintSubtitleTicket(principal, itemID, asset)
+				}
+				tok = subToken
+			}
 			ms := mediaSourceDto{
-				Protocol:      "File",
-				ID:            idcodec.EncodeHex32(asset.ID),
-				Path:          asset.RelPath,
-				Type:          "Default",
-				Container:     asset.Container,
-				Size:          asset.FileSize,
-				Name:          v.Label,
-				RunTimeTicks:  msToTicks(asset.DurationMS),
-				Bitrate:       asset.BitrateBPS,
-				MediaStreams:  buildEmbyMediaStreams(asset.Streams, nil, ""),
+				Protocol:             "File",
+				ID:                   idcodec.EncodeHex32(asset.ID),
+				Path:                 asset.RelPath,
+				Type:                 "Default",
+				Container:            asset.Container,
+				Size:                 asset.FileSize,
+				Name:                 v.Label,
+				RunTimeTicks:         msToTicks(asset.DurationMS),
+				Bitrate:              asset.BitrateBPS,
+				SupportsDirectPlay:   true,
+				SupportsDirectStream: true,
+				SupportsTranscoding:  principal.User.AllowTranscode,
+				MediaStreams:         buildEmbyMediaStreams(itemID, asset.ID, asset.Streams, nil, nil, tok),
 			}
 			out = append(out, ms)
 		}
@@ -578,14 +599,18 @@ func (a *Adapter) handleShowsNextUp(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// GET /emby/Users/{userId}/Items
+// GET /emby/Users/{userId}/Items (and GET /emby/Items)
 func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
 	if a.catalog == nil {
 		writeEmbyError(w, http.StatusServiceUnavailable, "catalog service unavailable")
 		return
 	}
 	principal, _ := principalFromContext(r.Context())
-	_, access, status, msg := a.resolveUserAccess(r.Context(), principal, r.PathValue("userId"))
+	rawUserID := r.PathValue("userId")
+	if rawUserID == "" {
+		rawUserID = queryParam(r.URL.Query(), "UserId")
+	}
+	_, access, status, msg := a.resolveUserAccess(r.Context(), principal, rawUserID)
 	if status != 0 {
 		writeEmbyError(w, status, msg)
 		return
@@ -744,7 +769,7 @@ func (a *Adapter) handleUserItemDetail(w http.ResponseWriter, r *http.Request) {
 	fullFields := requestedFields{all: true}
 	detail, err := a.catalog.GetDetail(r.Context(), access, itemID)
 	if err == nil && detail != nil {
-		writeJSON(w, http.StatusOK, a.toBaseItemDtoFromDetail(detail, fullFields))
+		writeJSON(w, http.StatusOK, a.toBaseItemDtoFromDetail(r.Context(), detail, fullFields))
 		return
 	}
 	if errors.Is(err, catalog.ErrForbidden) {
@@ -758,6 +783,19 @@ func (a *Adapter) handleUserItemDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, a.toBaseItemDtoFromSummary(&summary, fullFields))
+}
+
+// GET /emby/Items/{itemId}/ThemeMedia
+func (a *Adapter) handleItemThemeMedia(w http.ResponseWriter, r *http.Request) {
+	if _, err := idcodec.ParseFlexibleID(r.PathValue("itemId")); err != nil {
+		writeEmbyError(w, http.StatusBadRequest, "invalid itemId")
+		return
+	}
+	writeJSON(w, http.StatusOK, themeMediaResultDto{
+		ThemeVideosResult:     itemsResultDto{Items: []baseItemDto{}, TotalRecordCount: 0},
+		ThemeSongsResult:      itemsResultDto{Items: []baseItemDto{}, TotalRecordCount: 0},
+		SoundtrackSongsResult: itemsResultDto{Items: []baseItemDto{}, TotalRecordCount: 0},
+	})
 }
 
 // GET /emby/Shows/{seriesId}/Seasons

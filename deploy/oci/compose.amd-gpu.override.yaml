@@ -1,0 +1,23 @@
+# AMD Radeon VA-API + Vulkan (libplacebo) GPU hardware transcode overlay.
+# Usage:
+#   docker compose --env-file deploy/oci/.env \
+#     -f deploy/oci/compose.homogeneous-ha.yaml \
+#     -f deploy/oci/compose.amd-gpu.override.yaml up -d --build
+#
+# Ensure GOBY_RENDER_GID in .env matches the host /dev/dri/renderD128 group ID
+# (check with: stat -c '%g' /dev/dri/renderD128).
+
+services:
+  goby-worker:
+    group_add:
+      - "${GOBY_RENDER_GID:-993}"
+    devices:
+      - "${GOBY_HW_DEVICE:-/dev/dri/renderD128}:${GOBY_HW_DEVICE:-/dev/dri/renderD128}:rw"
+    security_opt:
+      - no-new-privileges:true
+      - seccomp:./seccomp.amd.json
+    environment:
+      GOBY_WORKER_HW_BACKEND: vaapi
+      GOBY_WORKER_HW_DEVICE: "${GOBY_HW_DEVICE:-/dev/dri/renderD128}"
+      LIBVA_DRIVER_NAME: "${GOBY_LIBVA_DRIVER:-radeonsi}"
+      XDG_CACHE_HOME: /tmp

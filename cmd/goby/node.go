@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -34,6 +35,7 @@ import (
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
+	"github.com/moooyo/goby/internal/kernel/subtitle"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 	"github.com/moooyo/goby/internal/mediaplane"
@@ -50,6 +52,22 @@ type LibraryTargetResolver func(ctx context.Context, libraryID int64) (ingest.Li
 // LiveBlobKeyLister returns the set of all currently referenced SHA-256 blob keys
 // for Mark-and-Sweep garbage collection.
 type LiveBlobKeyLister func(ctx context.Context) (map[string]struct{}, error)
+
+// ExternalSubtitleRecord describes one sidecar subtitle file ingested into
+// blob.Store and registered on a media asset.
+type ExternalSubtitleRecord struct {
+	Codec     string
+	Language  string
+	Title     string
+	IsDefault bool
+	IsForced  bool
+	BlobKey   string
+}
+
+// ExternalSubtitleStore persists external sidecar subtitle streams for an asset.
+type ExternalSubtitleStore interface {
+	ReplaceExternalSubtitles(ctx context.Context, assetID int64, subs []ExternalSubtitleRecord) error
+}
 
 // Dependencies supplies clean-room substrates for constructing a homogeneous Node.
 // NewPGNode wires production PostgreSQL 17 substrates; tests construct Dependencies
@@ -80,6 +98,7 @@ type Dependencies struct {
 	FallbackProber        ingest.FallbackProber
 	LibraryTargetResolver LibraryTargetResolver
 	LiveBlobKeyLister     LiveBlobKeyLister
+	ExternalSubtitleStore ExternalSubtitleStore
 	AssetLibraryResolver  func(ctx context.Context, assetID int64) (int64, bool)
 	LibraryAdmin          adminapi.LibraryAdmin
 	SetupLock             adminapi.SetupLock
@@ -207,7 +226,8 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		LiveBlobKeyLister: func(listCtx context.Context) (map[string]struct{}, error) {
 			return listPGLiveBlobKeys(listCtx, pools.Background)
 		},
-		AssetLibraryResolver: assetResolver.ResolveAssetLibraryID,
+		ExternalSubtitleStore: &pgExternalSubtitleStore{pool: pools.Background},
+		AssetLibraryResolver:  assetResolver.ResolveAssetLibraryID,
 		LibraryAdmin:         libAdmin,
 		SetupLock:            setupLock,
 	}
@@ -348,6 +368,26 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		metaRepo = metadata.NewMemoryRepository()
 	}
 	metadataSvc := metadata.NewService(metaRepo, blobs, eventBus)
+	if strings.TrimSpace(cfg.TMDBAPIKey) != "" {
+		tmdbScraper, err := metadata.NewTMDBScraper(metadata.TMDBConfig{
+			APIKey:       cfg.TMDBAPIKey,
+			Language:     cfg.TMDBLanguage,
+			BaseURL:      cfg.TMDBBaseURL,
+			ImageBaseURL: cfg.TMDBImageBaseURL,
+		})
+		if err != nil {
+			if ownsBus {
+				_ = eventBus.Close()
+			}
+			return nil, fmt.Errorf("goby-next: init tmdb scraper: %w", err)
+		}
+		if err := metadataSvc.RegisterScraper(tmdbScraper); err != nil {
+			if ownsBus {
+				_ = eventBus.Close()
+			}
+			return nil, fmt.Errorf("goby-next: register tmdb scraper: %w", err)
+		}
+	}
 
 	workerRepo := deps.WorkerRepo
 	if workerRepo == nil {
@@ -440,6 +480,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			Catalog:    catalogSvc,
 			Playstate:  playstateSvc,
 			MediaPlane: mediaPlaneSvc,
+			Blobs:      blobs,
 			Bus:        eventBus,
 			Now:        nowFn,
 		})
@@ -525,12 +566,12 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	})
 
 	// Register homogeneous background job handlers.
-	n.registerJobHandlers(deps.LibraryTargetResolver, deps.LiveBlobKeyLister)
+	n.registerJobHandlers(deps.LibraryTargetResolver, deps.LiveBlobKeyLister, deps.ExternalSubtitleStore)
 
 	return n, nil
 }
 
-func (n *Node) registerJobHandlers(targetResolver LibraryTargetResolver, liveBlobLister LiveBlobKeyLister) {
+func (n *Node) registerJobHandlers(targetResolver LibraryTargetResolver, liveBlobLister LiveBlobKeyLister, subStore ExternalSubtitleStore) {
 	n.jobsRunner.Register(jobs.KindLibraryScan, func(ctx context.Context, job jobs.Job) error {
 		var payload struct {
 			LibraryID int64  `json:"library_id"`
@@ -580,11 +621,98 @@ func (n *Node) registerJobHandlers(targetResolver LibraryTargetResolver, liveBlo
 			return err
 		}
 		if _, err := n.metadata.ImportSidecar(ctx, payload.ItemID, target.Backend, payload.RelPath); err != nil {
-			if errors.Is(err, metadata.ErrNotFound) {
-				// No adjacent .goby.json / .nfo / artwork sidecars; complete cleanly.
+			if !errors.Is(err, metadata.ErrNotFound) {
+				return err
+			}
+			// No adjacent .goby.json / .nfo / artwork sidecars: automatically fall back
+			// to the built-in TMDB online scraper when configured.
+			if strings.TrimSpace(n.cfg.TMDBAPIKey) == "" {
 				return nil
 			}
+			parsed := ingest.ParsePath(target.Kind, payload.RelPath)
+			req := metadata.ScrapeRequest{
+				ItemID:        payload.ItemID,
+				Kind:          payload.Kind,
+				Title:         parsed.Title,
+				ReleaseYear:   int(parsed.ReleaseYear),
+				Language:      n.cfg.TMDBLanguage,
+				SeasonNumber:  parsed.SeasonNumber,
+				EpisodeNumber: parsed.EpisodeNumber,
+			}
+			if parsed.Kind == ingest.ItemKindEpisode && parsed.SeriesTitle != "" {
+				req.Title = parsed.SeriesTitle
+			}
+			if existing, getErr := n.metadata.Get(ctx, payload.ItemID); getErr == nil {
+				if req.Title == "" {
+					req.Title = existing.Canonical.Title
+				}
+				if req.ReleaseYear == 0 {
+					req.ReleaseYear = existing.Canonical.ReleaseYear
+				}
+				if len(existing.Canonical.ExternalIDs) > 0 {
+					req.ExternalIDs = existing.Canonical.ExternalIDs
+				}
+			}
+			if _, scrapeErr := n.metadata.RunScraper(ctx, payload.ItemID, "tmdb", req); scrapeErr != nil {
+				if errors.Is(scrapeErr, metadata.ErrNotFound) {
+					return nil
+				}
+				return scrapeErr
+			}
+		}
+		return nil
+	})
+
+	n.jobsRunner.Register(jobs.KindSubtitleExtract, func(ctx context.Context, job jobs.Job) error {
+		const maxSubtitleBytes = 8 << 20
+		var payload ingest.SubtitleExtractPayload
+		if len(job.Payload) > 0 {
+			if err := json.Unmarshal(job.Payload, &payload); err != nil {
+				return fmt.Errorf("jobs: decode subtitle_extract payload: %w", err)
+			}
+		}
+		if payload.AssetID <= 0 || len(payload.SidecarSubtitles) == 0 || targetResolver == nil || subStore == nil || n.blobs == nil {
+			return nil
+		}
+		target, err := targetResolver(ctx, payload.LibraryID)
+		if err != nil {
 			return err
+		}
+
+		records := make([]ExternalSubtitleRecord, 0, len(payload.SidecarSubtitles))
+		for _, subRelPath := range payload.SidecarSubtitles {
+			rc, err := target.Backend.OpenRange(ctx, subRelPath, 0, 0)
+			if err != nil {
+				continue
+			}
+			raw, readErr := io.ReadAll(io.LimitReader(rc, maxSubtitleBytes+1))
+			_ = rc.Close()
+			if readErr != nil || len(raw) == 0 || len(raw) > maxSubtitleBytes {
+				continue
+			}
+			key, _, putErr := n.blobs.Put(ctx, bytes.NewReader(raw))
+			if putErr != nil {
+				return fmt.Errorf("jobs: store sidecar subtitle %q: %w", subRelPath, putErr)
+			}
+			info := subtitle.ParseSidecarFilename(payload.RelPath, subRelPath)
+			records = append(records, ExternalSubtitleRecord{
+				Codec:     info.Codec,
+				Language:  info.Language,
+				Title:     info.Title,
+				IsDefault: info.IsDefault,
+				IsForced:  info.IsForced,
+				BlobKey:   key,
+			})
+		}
+		if err := subStore.ReplaceExternalSubtitles(ctx, payload.AssetID, records); err != nil {
+			return err
+		}
+		if n.eventBus != nil && payload.LibraryID > 0 {
+			_ = n.eventBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
+				"library_id": payload.LibraryID,
+				"asset_id":   payload.AssetID,
+				"reason":     "subtitle_extract",
+			})
 		}
 		return nil
 	})
@@ -1401,4 +1529,58 @@ func listPGLiveBlobKeys(ctx context.Context, pool *pgxpool.Pool) (map[string]str
 		}
 	}
 	return live, rows.Err()
+}
+
+type pgExternalSubtitleStore struct {
+	pool *pgxpool.Pool
+}
+
+func (s *pgExternalSubtitleStore) ReplaceExternalSubtitles(ctx context.Context, assetID int64, subs []ExternalSubtitleRecord) error {
+	if s == nil || s.pool == nil || assetID <= 0 {
+		return nil
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var maxEmbedded int32
+	if err := tx.QueryRow(ctx, `
+		SELECT COALESCE(MAX(stream_index), -1)
+		FROM media_streams
+		WHERE asset_id = $1 AND is_external = FALSE
+	`, assetID).Scan(&maxEmbedded); err != nil {
+		return err
+	}
+
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM media_streams
+		WHERE asset_id = $1 AND is_external = TRUE
+	`, assetID); err != nil {
+		return err
+	}
+
+	baseIdx := maxEmbedded + 1
+	if baseIdx < 100 {
+		baseIdx = 100
+	}
+	for i, sub := range subs {
+		if strings.TrimSpace(sub.BlobKey) == "" {
+			continue
+		}
+		codec := strings.TrimSpace(sub.Codec)
+		if codec == "" {
+			codec = "srt"
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO media_streams (
+				asset_id, stream_index, kind, codec,
+				language, title, is_default, is_forced, is_external, blob_key
+			) VALUES ($1, $2, 'subtitle', $3, $4, $5, $6, $7, TRUE, $8)
+		`, assetID, baseIdx+int32(i), codec, sub.Language, sub.Title, sub.IsDefault, sub.IsForced, sub.BlobKey); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
 }

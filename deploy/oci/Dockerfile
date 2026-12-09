@@ -1,5 +1,7 @@
 # syntax=docker/dockerfile:1.7
 # Hardened rootless OCI image for the Goby Clean-Room homogeneous server (RFC v1.2).
+# Includes FFmpeg 7.x + Mesa VA-API / Vulkan (libplacebo) runtime and TLS CA roots
+# for built-in online metadata scrapers (TMDB) and optional local GPU/CPU transcoding.
 
 FROM golang:1.27-bookworm AS builder
 WORKDIR /src
@@ -14,11 +16,21 @@ COPY internal/api ./internal/api
 COPY internal/compat ./internal/compat
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/goby ./cmd/goby
 
-FROM debian:bookworm-slim AS runtime
-RUN groupadd -g 10001 goby && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin goby \
+FROM debian:trixie-slim AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      ffmpeg \
+      libva2 \
+      libva-drm2 \
+      libvulkan1 \
+      mesa-va-drivers \
+      mesa-vulkan-drivers \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 10001 goby && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin goby \
     && mkdir -p /var/lib/goby/blobs /media \
     && chown -R 10001:10001 /var/lib/goby
 COPY --from=builder /out/goby /usr/local/bin/goby
+ENV XDG_CACHE_HOME=/tmp
 USER 10001:10001
 EXPOSE 8096 32400
 ENTRYPOINT ["/usr/local/bin/goby"]

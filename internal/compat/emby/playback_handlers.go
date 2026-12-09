@@ -101,26 +101,29 @@ type playbackInfoRequest struct {
 }
 
 type mediaStreamDto struct {
-	Codec          string `json:"Codec,omitempty"`
-	Language       string `json:"Language,omitempty"`
-	Title          string `json:"Title,omitempty"`
-	Type           string `json:"Type"` // Video, Audio, Subtitle
-	Index          int32  `json:"Index"`
-	IsDefault      bool   `json:"IsDefault"`
-	IsForced       bool   `json:"IsForced"`
-	IsExternal     bool   `json:"IsExternal"`
-	Height         int32  `json:"Height,omitempty"`
-	Width          int32  `json:"Width,omitempty"`
-	Profile        string `json:"Profile,omitempty"`
-	BitDepth       int16  `json:"BitDepth,omitempty"`
-	Channels       int16  `json:"Channels,omitempty"`
-	ChannelLayout  string `json:"ChannelLayout,omitempty"`
-	SampleRate     int32  `json:"SampleRate,omitempty"`
-	ColorSpace     string `json:"ColorSpace,omitempty"`
-	ColorTransfer  string `json:"ColorTransfer,omitempty"`
-	DeliveryMethod string `json:"DeliveryMethod,omitempty"`
-	DeliveryURL    string `json:"DeliveryUrl,omitempty"`
-	IsExternalURL  bool   `json:"IsExternalUrl,omitempty"`
+	Codec                  string `json:"Codec,omitempty"`
+	Language               string `json:"Language,omitempty"`
+	Title                  string `json:"Title,omitempty"`
+	DisplayTitle           string `json:"DisplayTitle,omitempty"`
+	Type                   string `json:"Type"` // Video, Audio, Subtitle
+	Index                  int32  `json:"Index"`
+	IsDefault              bool   `json:"IsDefault"`
+	IsForced               bool   `json:"IsForced"`
+	IsExternal             bool   `json:"IsExternal"`
+	IsTextSubtitleStream   bool   `json:"IsTextSubtitleStream,omitempty"`
+	SupportsExternalStream bool   `json:"SupportsExternalStream,omitempty"`
+	Height                 int32  `json:"Height,omitempty"`
+	Width                  int32  `json:"Width,omitempty"`
+	Profile                string `json:"Profile,omitempty"`
+	BitDepth               int16  `json:"BitDepth,omitempty"`
+	Channels               int16  `json:"Channels,omitempty"`
+	ChannelLayout          string `json:"ChannelLayout,omitempty"`
+	SampleRate             int32  `json:"SampleRate,omitempty"`
+	ColorSpace             string `json:"ColorSpace,omitempty"`
+	ColorTransfer          string `json:"ColorTransfer,omitempty"`
+	DeliveryMethod         string `json:"DeliveryMethod,omitempty"`
+	DeliveryURL            string `json:"DeliveryUrl,omitempty"`
+	IsExternalURL          bool   `json:"IsExternalUrl,omitempty"`
 }
 
 type mediaSourceDto struct {
@@ -230,23 +233,13 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	startMS := ticksToMS(req.StartTimeTicks)
 
-	mediaSources := make([]mediaSourceDto, 0)
-	var blobToken string
-	ensureBlobToken := func() string {
-		if blobToken != "" {
-			return blobToken
-		}
-		tok, _, err := a.mediaPlane.MintBlobTicket(ticket.Claims{
-			UserID:        principal.User.ID,
-			SessionID:     principal.SessionID,
-			AssetID:       1,
-			PolicyVersion: principal.User.PolicyVersion,
-		}, a.ticketTTL)
-		if err == nil {
-			blobToken = tok
-		}
-		return blobToken
+	var subProfiles []embySubtitleProfile
+	if req.DeviceProfile != nil {
+		subProfiles = req.DeviceProfile.SubtitleProfiles
 	}
+
+	mediaSources := make([]mediaSourceDto, 0)
+	var subToken string
 
 	for _, version := range detail.Versions {
 		for _, asset := range version.Assets {
@@ -280,19 +273,15 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 
-			hasBlobSub := false
-			for _, st := range asset.Streams {
-				if strings.EqualFold(st.Kind, "subtitle") && st.BlobKey != "" {
-					hasBlobSub = true
-					break
-				}
-			}
 			var subTok string
-			if hasBlobSub {
-				subTok = ensureBlobToken()
+			if hasBlobSubtitle(asset.Streams) {
+				if subToken == "" {
+					subToken = a.mintSubtitleTicket(principal, detail.ID, asset)
+				}
+				subTok = subToken
 			}
 
-			ms := buildPlannedMediaSource(version.Label, asset, plan, assetTok, subTok, startMS)
+			ms := buildPlannedMediaSource(detail.ID, version.Label, asset, plan, subProfiles, assetTok, subTok, startMS)
 			mediaSources = append(mediaSources, ms)
 		}
 	}
@@ -482,11 +471,13 @@ func buildAssetDescriptor(asset catalog.MediaAsset) playback.AssetDescriptor {
 }
 
 func buildPlannedMediaSource(
+	itemID int64,
 	label string,
 	asset catalog.MediaAsset,
 	plan playback.MediaPlan,
+	subProfiles []embySubtitleProfile,
 	assetToken string,
-	blobToken string,
+	subToken string,
 	startMS int64,
 ) mediaSourceDto {
 	escapedTok := url.QueryEscape(assetToken)
@@ -500,7 +491,7 @@ func buildPlannedMediaSource(
 		Name:         label,
 		RunTimeTicks: msToTicks(asset.DurationMS),
 		Bitrate:      asset.BitrateBPS,
-		MediaStreams: buildEmbyMediaStreams(asset.Streams, &plan, blobToken),
+		MediaStreams: buildEmbyMediaStreams(itemID, asset.ID, asset.Streams, &plan, subProfiles, subToken),
 	}
 	if plan.SelectedAudioIdx >= 0 {
 		idx := plan.SelectedAudioIdx
@@ -557,9 +548,18 @@ func buildPlannedMediaSource(
 	return ms
 }
 
-func buildEmbyMediaStreams(streams []catalog.MediaStream, plan *playback.MediaPlan, blobToken string) []mediaStreamDto {
+func buildEmbyMediaStreams(
+	itemID int64,
+	assetID int64,
+	streams []catalog.MediaStream,
+	plan *playback.MediaPlan,
+	subProfiles []embySubtitleProfile,
+	subToken string,
+) []mediaStreamDto {
 	out := make([]mediaStreamDto, 0, len(streams))
-	escapedBlobTok := url.QueryEscape(blobToken)
+	itemHex := idcodec.EncodeHex32(itemID)
+	assetHex := idcodec.EncodeHex32(assetID)
+	escapedSubTok := url.QueryEscape(subToken)
 	for _, st := range streams {
 		dto := mediaStreamDto{
 			Codec:         st.Codec,
@@ -581,11 +581,20 @@ func buildEmbyMediaStreams(streams []catalog.MediaStream, plan *playback.MediaPl
 			ColorTransfer: st.ColorTransfer,
 		}
 		if strings.EqualFold(st.Kind, "subtitle") {
+			isText := isTextSubtitleCodec(st.Codec)
+			dto.DisplayTitle = buildSubtitleDisplayTitle(st)
+			dto.IsTextSubtitleStream = isText
+			dto.SupportsExternalStream = isText || st.IsExternal || st.BlobKey != ""
 			if plan != nil && plan.SelectedSubIdx == int(st.StreamIndex) && plan.SubtitleDelivery == playback.SubtitleBurnIn {
 				dto.DeliveryMethod = "Encode"
-			} else if st.BlobKey != "" && blobToken != "" {
+			} else if st.BlobKey != "" {
 				dto.DeliveryMethod = "External"
-				dto.DeliveryURL = fmt.Sprintf("/media/v1/blobs/%s?%s=%s", st.BlobKey, ticket.QueryParam, escapedBlobTok)
+				fmtExt := chooseExternalSubtitleFormat(st.Codec, subProfiles)
+				deliveryURL := fmt.Sprintf("/emby/Videos/%s/%s/Subtitles/%d/Stream.%s", itemHex, assetHex, st.StreamIndex, fmtExt)
+				if escapedSubTok != "" {
+					deliveryURL += "?" + ticket.QueryParam + "=" + escapedSubTok
+				}
+				dto.DeliveryURL = deliveryURL
 				dto.IsExternalURL = false
 			}
 		}
@@ -645,6 +654,11 @@ func (a *Adapter) handleVideoStream(w http.ResponseWriter, r *http.Request) {
 	if err := a.mediaPlane.ServeDirect(r.Context(), w, r, assetID); err != nil {
 		writeMediaPlaneError(w, err)
 	}
+}
+
+// DELETE /emby/Videos/ActiveEncodings
+func (a *Adapter) handleDeleteActiveEncodings(w http.ResponseWriter, _ *http.Request) {
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // GET /emby/Items/{itemId}/Images/{imageType}

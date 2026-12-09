@@ -18,6 +18,7 @@ import (
 	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
+	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
 )
 
@@ -49,6 +50,7 @@ type Config struct {
 	Catalog    *catalog.Service
 	Playstate  *playstate.Service
 	MediaPlane *mediaplane.Service
+	Blobs      blob.Store
 	Bus        bus.Bus
 	Now        func() time.Time
 }
@@ -67,6 +69,7 @@ type Adapter struct {
 	catalog    *catalog.Service
 	playstate  *playstate.Service
 	mediaPlane *mediaplane.Service
+	blobs      blob.Store
 	eventBus   bus.Bus
 	now        func() time.Time
 
@@ -138,6 +141,7 @@ func NewAdapter(cfg Config) *Adapter {
 		catalog:    cfg.Catalog,
 		playstate:  cfg.Playstate,
 		mediaPlane: cfg.MediaPlane,
+		blobs:      cfg.Blobs,
 		eventBus:   cfg.Bus,
 		now:        nowFn,
 		remoteCaps: make(map[int64]sessionCapabilities),
@@ -195,8 +199,13 @@ func (a *Adapter) Close() error {
 func (a *Adapter) buildHandler() http.Handler {
 	mux := http.NewServeMux()
 
-	// Public identification & authentication.
+	// Public identification, ping & authentication.
+	mux.HandleFunc("GET /emby/system/ping", a.handleSystemPing)
+	mux.HandleFunc("POST /emby/system/ping", a.handleSystemPing)
 	mux.HandleFunc("GET /emby/system/info/public", a.handleSystemInfoPublic)
+	mux.Handle("GET /emby/system/info", a.requireAuth(a.handleSystemInfo))
+	mux.HandleFunc("GET /emby/users/public", a.handleUsersPublic)
+	mux.Handle("GET /emby/users/{userId}", a.requireAuth(a.handleGetUser))
 	mux.HandleFunc("POST /emby/users/authenticatebyname", a.handleAuthenticateByName)
 
 	// Catalog & browse consumption endpoints (authenticated).
@@ -204,16 +213,24 @@ func (a *Adapter) buildHandler() http.Handler {
 	mux.Handle("GET /emby/users/{userId}/items/latest", a.requireAuth(a.handleUserItemsLatest))
 	mux.Handle("GET /emby/users/{userId}/items/resume", a.requireAuth(a.handleUserItemsResume))
 	mux.Handle("GET /emby/shows/nextup", a.requireAuth(a.handleShowsNextUp))
+	mux.Handle("GET /emby/items", a.requireAuth(a.handleUserItems))
 	mux.Handle("GET /emby/users/{userId}/items", a.requireAuth(a.handleUserItems))
 	mux.Handle("GET /emby/users/{userId}/items/{itemId}", a.requireAuth(a.handleUserItemDetail))
+	mux.Handle("GET /emby/items/{itemId}/thememedia", a.requireAuth(a.handleItemThemeMedia))
 	mux.Handle("GET /emby/shows/{seriesId}/seasons", a.requireAuth(a.handleShowSeasons))
 	mux.Handle("GET /emby/shows/{seriesId}/episodes", a.requireAuth(a.handleShowEpisodes))
 	mux.Handle("GET /emby/search/hints", a.requireAuth(a.handleSearchHints))
 
-	// Playback negotiation & in-process zero-copy mediaplane delegation.
+	// Playback negotiation, subtitle delivery & in-process zero-copy mediaplane delegation.
 	mux.Handle("POST /emby/items/{itemId}/playbackinfo", a.requireAuth(a.handlePlaybackInfo))
 	mux.Handle("GET /emby/items/{itemId}/playbackinfo", a.requireAuth(a.handlePlaybackInfo))
 	mux.Handle("GET /emby/videos/{itemId}/{streamFile}", a.requireAuth(a.handleVideoStream))
+	mux.Handle("HEAD /emby/videos/{itemId}/{streamFile}", a.requireAuth(a.handleVideoStream))
+	mux.Handle("DELETE /emby/videos/activeencodings", a.requireAuth(a.handleDeleteActiveEncodings))
+	mux.HandleFunc("GET /emby/videos/{itemId}/{mediaSourceId}/subtitles/{index}/{streamFile}", a.handleVideoSubtitle)
+	mux.HandleFunc("HEAD /emby/videos/{itemId}/{mediaSourceId}/subtitles/{index}/{streamFile}", a.handleVideoSubtitle)
+	mux.HandleFunc("GET /emby/videos/{itemId}/{mediaSourceId}/subtitles/{index}/{startPosTicks}/{streamFile}", a.handleVideoSubtitle)
+	mux.HandleFunc("HEAD /emby/videos/{itemId}/{mediaSourceId}/subtitles/{index}/{startPosTicks}/{streamFile}", a.handleVideoSubtitle)
 	mux.HandleFunc("GET /emby/items/{itemId}/images/{imageType}", a.handleItemImage)
 	mux.HandleFunc("GET /emby/items/{itemId}/images/{imageType}/{imageIndex}", a.handleItemImage)
 
@@ -444,6 +461,23 @@ type publicSystemInfoDto struct {
 	OperatingSystem string `json:"OperatingSystem,omitempty"`
 }
 
+type systemInfoDto struct {
+	ID                     string `json:"Id"`
+	ServerName             string `json:"ServerName"`
+	Version                string `json:"Version"`
+	OperatingSystem        string `json:"OperatingSystem"`
+	HasPendingRestart      bool   `json:"HasPendingRestart"`
+	SupportsLibraryMonitor bool   `json:"SupportsLibraryMonitor"`
+}
+
+func (a *Adapter) handleSystemPing(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write([]byte("Emby Server"))
+	}
+}
+
 func (a *Adapter) handleSystemInfoPublic(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, publicSystemInfoDto{
 		ID:              a.serverID,
@@ -451,6 +485,53 @@ func (a *Adapter) handleSystemInfoPublic(w http.ResponseWriter, _ *http.Request)
 		Version:         a.version,
 		OperatingSystem: "Linux",
 	})
+}
+
+func (a *Adapter) handleSystemInfo(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, systemInfoDto{
+		ID:                     a.serverID,
+		ServerName:             a.serverName,
+		Version:                a.version,
+		OperatingSystem:        "Linux",
+		HasPendingRestart:      false,
+		SupportsLibraryMonitor: true,
+	})
+}
+
+func (a *Adapter) handleUsersPublic(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, []embyUserDto{})
+}
+
+func (a *Adapter) handleGetUser(w http.ResponseWriter, r *http.Request) {
+	principal, _ := principalFromContext(r.Context())
+	rawUserID := strings.TrimSpace(r.PathValue("userId"))
+	targetID, err := idcodec.ParseFlexibleID(rawUserID)
+	if err != nil {
+		writeEmbyError(w, http.StatusBadRequest, "invalid userId")
+		return
+	}
+	if targetID == principal.User.ID {
+		writeJSON(w, http.StatusOK, a.toEmbyUserDto(principal.User))
+		return
+	}
+	if !principal.User.IsAdmin() {
+		writeEmbyError(w, http.StatusForbidden, "cannot access another user's profile")
+		return
+	}
+	if a.identity == nil {
+		writeEmbyError(w, http.StatusServiceUnavailable, "identity service unavailable")
+		return
+	}
+	targetUser, err := a.identity.GetUser(r.Context(), targetID)
+	if err != nil {
+		if errors.Is(err, identity.ErrNotFound) {
+			writeEmbyError(w, http.StatusNotFound, "user not found")
+			return
+		}
+		writeEmbyError(w, http.StatusInternalServerError, "failed to load user")
+		return
+	}
+	writeJSON(w, http.StatusOK, a.toEmbyUserDto(targetUser))
 }
 
 type authenticateByNameRequest struct {

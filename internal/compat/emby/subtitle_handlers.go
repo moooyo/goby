@@ -1,0 +1,351 @@
+package emby
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/identity"
+	"github.com/moooyo/goby/internal/kernel/idcodec"
+	"github.com/moooyo/goby/internal/kernel/subtitle"
+	"github.com/moooyo/goby/internal/kernel/ticket"
+	"github.com/moooyo/goby/internal/mediaplane"
+	"github.com/moooyo/goby/internal/platform/blob"
+)
+
+const (
+	subtitleCacheControl = "public, max-age=86400"
+	maxSubtitleBytes     = 64 << 20 // 64 MiB safety cap for in-memory subtitle conversion
+)
+
+// GET/HEAD /emby/Videos/{itemId}/{mediaSourceId}/Subtitles/{index}/Stream.{format}
+// GET/HEAD /emby/Videos/{itemId}/{mediaSourceId}/Subtitles/{index}/{startPosTicks}/Stream.{format}
+func (a *Adapter) handleVideoSubtitle(w http.ResponseWriter, r *http.Request) {
+	if a.catalog == nil || (a.blobs == nil && a.mediaPlane == nil) {
+		writeEmbyError(w, http.StatusServiceUnavailable, "subtitle service unavailable")
+		return
+	}
+
+	streamFile := strings.ToLower(strings.TrimSpace(r.PathValue("streamFile")))
+	format, ok := strings.CutPrefix(streamFile, "stream.")
+	if !ok || format == "" {
+		writeEmbyError(w, http.StatusNotFound, "not found")
+		return
+	}
+
+	if rawStart := strings.TrimSpace(r.PathValue("startPosTicks")); rawStart != "" {
+		v, err := strconv.ParseInt(rawStart, 10, 64)
+		if err != nil || v < 0 {
+			writeEmbyError(w, http.StatusBadRequest, "invalid startPosTicks")
+			return
+		}
+	}
+
+	access, status, msg := a.authenticateSubtitleRequest(r)
+	if status != 0 {
+		writeEmbyError(w, status, msg)
+		return
+	}
+
+	itemID, err := idcodec.ParseFlexibleID(r.PathValue("itemId"))
+	if err != nil {
+		writeEmbyError(w, http.StatusBadRequest, "invalid itemId")
+		return
+	}
+	mediaSourceID, err := idcodec.ParseFlexibleID(r.PathValue("mediaSourceId"))
+	if err != nil {
+		writeEmbyError(w, http.StatusBadRequest, "invalid mediaSourceId")
+		return
+	}
+	streamIndex, err := strconv.Atoi(strings.TrimSpace(r.PathValue("index")))
+	if err != nil || streamIndex < 0 {
+		writeEmbyError(w, http.StatusBadRequest, "invalid subtitle stream index")
+		return
+	}
+
+	detail, err := a.catalog.GetDetail(r.Context(), access, itemID)
+	if err != nil {
+		writeCatalogError(w, err)
+		return
+	}
+
+	subStream, found := findSubtitleStream(detail.Versions, mediaSourceID, streamIndex)
+	if !found || subStream.BlobKey == "" {
+		writeEmbyError(w, http.StatusNotFound, "subtitle stream not found")
+		return
+	}
+
+	raw, err := a.readBlobBytes(r.Context(), subStream.BlobKey)
+	if err != nil {
+		writeMediaPlaneError(w, err)
+		return
+	}
+
+	reqFmt := normalizeSubtitleCodec(format)
+	srcCodec := normalizeSubtitleCodec(subStream.Codec)
+
+	var (
+		out         []byte
+		contentType string
+	)
+	switch {
+	case reqFmt == "vtt":
+		if srcCodec == "" {
+			srcCodec = "vtt"
+		}
+		converted, convErr := subtitle.ToWebVTT(srcCodec, raw)
+		if convErr != nil {
+			writeEmbyError(w, http.StatusUnsupportedMediaType, "unsupported subtitle conversion")
+			return
+		}
+		out = converted
+		contentType = subtitle.ContentType("vtt")
+
+	case reqFmt == srcCodec || reqFmt == "srt" || reqFmt == "ass" || reqFmt == "ssa":
+		out = raw
+		contentType = subtitle.ContentType(format)
+
+	default:
+		writeEmbyError(w, http.StatusUnsupportedMediaType, "unsupported subtitle format")
+		return
+	}
+
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", subtitleCacheControl)
+	w.Header().Set("Content-Length", strconv.Itoa(len(out)))
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(out)
+}
+
+func (a *Adapter) authenticateSubtitleRequest(r *http.Request) (catalog.UserAccess, int, string) {
+	if tok := extractEmbyToken(r); tok != "" {
+		if a.identity == nil {
+			return catalog.UserAccess{}, http.StatusServiceUnavailable, "identity service unavailable"
+		}
+		p, err := a.identity.ResolveToken(r.Context(), tok)
+		if err != nil {
+			if errors.Is(err, identity.ErrDisabled) {
+				return catalog.UserAccess{}, http.StatusForbidden, "user account disabled"
+			}
+			return catalog.UserAccess{}, http.StatusUnauthorized, "invalid or expired token"
+		}
+		return userAccessFromUser(p.User), 0, ""
+	}
+
+	if ticketTok := ticket.ExtractQueryParam(r.URL.RawQuery, ticket.QueryParam); ticketTok != "" {
+		if a.mediaPlane == nil {
+			return catalog.UserAccess{}, http.StatusServiceUnavailable, "media service unavailable"
+		}
+		claims, err := a.mediaPlane.AuthorizeRequest(r)
+		if errors.Is(err, mediaplane.ErrForbidden) {
+			// Also accept generic /media/v1/blobs/ tickets minted by MintBlobTicket.
+			rBlob := r.Clone(r.Context())
+			u := *r.URL
+			u.Path = "/media/v1/blobs/sub"
+			u.RawPath = ""
+			rBlob.URL = &u
+			claims, err = a.mediaPlane.AuthorizeRequest(rBlob)
+		}
+		if err != nil {
+			switch {
+			case errors.Is(err, mediaplane.ErrForbidden):
+				return catalog.UserAccess{}, http.StatusForbidden, "ticket scope mismatch"
+			default:
+				return catalog.UserAccess{}, http.StatusUnauthorized, "invalid or expired ticket"
+			}
+		}
+		if a.identity != nil {
+			u, err := a.identity.GetUser(r.Context(), claims.UserID)
+			if err != nil {
+				return catalog.UserAccess{}, http.StatusUnauthorized, "invalid ticket user"
+			}
+			if u.Disabled {
+				return catalog.UserAccess{}, http.StatusForbidden, "user account disabled"
+			}
+			return userAccessFromUser(u), 0, ""
+		}
+		return catalog.UserAccess{UserID: claims.UserID, AllLibraries: true}, 0, ""
+	}
+
+	return catalog.UserAccess{}, http.StatusUnauthorized, "missing authentication token"
+}
+
+func (a *Adapter) mintSubtitleTicket(principal identity.Principal, itemID int64, asset catalog.MediaAsset) string {
+	if a.mediaPlane == nil || principal.User.ID <= 0 {
+		return ""
+	}
+	assetID := asset.ID
+	if assetID <= 0 {
+		assetID = 1
+	}
+	itemHex := idcodec.EncodeHex32(itemID)
+	tok, _, err := a.mediaPlane.MintBlobTicket(ticket.Claims{
+		UserID:        principal.User.ID,
+		SessionID:     principal.SessionID,
+		AssetID:       assetID,
+		MediaRevision: asset.MediaRevision,
+		PolicyVersion: principal.User.PolicyVersion,
+		AllowedPrefix: fmt.Sprintf("/emby/videos/%s/", itemHex),
+	}, a.ticketTTL)
+	if err != nil {
+		return ""
+	}
+	return tok
+}
+
+func (a *Adapter) readBlobBytes(ctx context.Context, blobKey string) ([]byte, error) {
+	if a.blobs != nil {
+		rc, _, err := a.blobs.Get(ctx, blobKey)
+		if err != nil {
+			if errors.Is(err, blob.ErrNotFound) {
+				return nil, mediaplane.ErrBlobNotFound
+			}
+			if errors.Is(err, blob.ErrInvalidKey) {
+				return nil, mediaplane.ErrInvalidRequest
+			}
+			return nil, err
+		}
+		defer func() { _ = rc.Close() }()
+		return io.ReadAll(io.LimitReader(rc, maxSubtitleBytes))
+	}
+	if a.mediaPlane != nil {
+		capWriter := &blobCaptureWriter{header: make(http.Header)}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "/media/v1/blobs/"+blobKey, nil)
+		if err != nil {
+			return nil, err
+		}
+		if err := a.mediaPlane.ServeBlob(ctx, capWriter, req, blobKey); err != nil {
+			return nil, err
+		}
+		return capWriter.buf.Bytes(), nil
+	}
+	return nil, mediaplane.ErrBlobNotFound
+}
+
+type blobCaptureWriter struct {
+	header http.Header
+	status int
+	buf    bytes.Buffer
+}
+
+func (w *blobCaptureWriter) Header() http.Header { return w.header }
+
+func (w *blobCaptureWriter) WriteHeader(statusCode int) {
+	w.status = statusCode
+}
+
+func (w *blobCaptureWriter) Write(p []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	if w.buf.Len()+len(p) > maxSubtitleBytes {
+		return 0, errors.New("subtitle blob exceeds size limit")
+	}
+	return w.buf.Write(p)
+}
+
+func findSubtitleStream(versions []catalog.MediaVersion, assetID int64, streamIndex int) (catalog.MediaStream, bool) {
+	for _, v := range versions {
+		for _, asset := range v.Assets {
+			if asset.ID != assetID {
+				continue
+			}
+			for _, st := range asset.Streams {
+				if strings.EqualFold(st.Kind, "subtitle") && int(st.StreamIndex) == streamIndex {
+					return st, true
+				}
+			}
+			return catalog.MediaStream{}, false
+		}
+	}
+	return catalog.MediaStream{}, false
+}
+
+func hasBlobSubtitle(streams []catalog.MediaStream) bool {
+	for _, st := range streams {
+		if strings.EqualFold(st.Kind, "subtitle") && st.BlobKey != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// chooseExternalSubtitleFormat picks the delivery extension for an external
+// subtitle stream based on the client's advertised SubtitleProfiles: prefer the
+// original format (ass/ssa/srt) when the client explicitly advertises External
+// support for it, otherwise fall back to WebVTT ("vtt").
+func chooseExternalSubtitleFormat(storedCodec string, profiles []embySubtitleProfile) string {
+	norm := normalizeSubtitleCodec(storedCodec)
+	if norm == "vtt" {
+		return "vtt"
+	}
+	if norm == "ass" || norm == "ssa" || norm == "srt" {
+		for _, sp := range profiles {
+			if !strings.EqualFold(strings.TrimSpace(sp.Method), "External") {
+				continue
+			}
+			pf := normalizeSubtitleCodec(sp.Format)
+			if pf == norm || ((norm == "ass" || norm == "ssa") && (pf == "ass" || pf == "ssa")) {
+				return norm
+			}
+		}
+	}
+	return "vtt"
+}
+
+func buildSubtitleDisplayTitle(st catalog.MediaStream) string {
+	base := strings.TrimSpace(st.Title)
+	if base == "" {
+		if lang := subtitle.DisplayLanguage(st.Language); lang != "" {
+			base = lang
+		} else if trimmedLang := strings.TrimSpace(st.Language); trimmedLang != "" {
+			base = strings.ToUpper(trimmedLang)
+		} else if codec := normalizeSubtitleCodec(st.Codec); codec != "" {
+			base = strings.ToUpper(codec)
+		} else {
+			base = "Unknown"
+		}
+	}
+	lowerBase := strings.ToLower(base)
+	if st.IsForced && !strings.Contains(lowerBase, "forced") {
+		base += " - Forced"
+	}
+	if st.IsDefault && !strings.Contains(lowerBase, "default") {
+		base += " - Default"
+	}
+	return base
+}
+
+func isTextSubtitleCodec(codec string) bool {
+	switch strings.ToLower(strings.TrimSpace(codec)) {
+	case "pgs", "pgssub", "hdmv_pgs_subtitle", "dvdsub", "dvd_subtitle", "vobsub", "dvbsub", "dvb_subtitle", "xsub":
+		return false
+	default:
+		return true
+	}
+}
+
+func normalizeSubtitleCodec(codec string) string {
+	switch strings.ToLower(strings.TrimPrefix(strings.TrimSpace(codec), ".")) {
+	case "srt", "subrip":
+		return "srt"
+	case "ass":
+		return "ass"
+	case "ssa":
+		return "ssa"
+	case "vtt", "webvtt":
+		return "vtt"
+	default:
+		return strings.ToLower(strings.TrimPrefix(strings.TrimSpace(codec), "."))
+	}
+}

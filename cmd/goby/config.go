@@ -34,6 +34,10 @@ type Config struct {
 	SegCacheMaxMB          int
 	CQRSMaxMB              int
 	FFmpegBin              string
+	TMDBAPIKey             string
+	TMDBLanguage           string
+	TMDBBaseURL            string
+	TMDBImageBaseURL       string
 	BootstrapAdminUser     string
 	BootstrapAdminPassword string
 	BootstrapLibraryName   string
@@ -126,6 +130,10 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		SegCacheMaxMB:          segCacheMaxMB,
 		CQRSMaxMB:              cqrsMaxMB,
 		FFmpegBin:              ffmpegBin,
+		TMDBAPIKey:             strings.TrimSpace(getenv("GOBY_TMDB_API_KEY")),
+		TMDBLanguage:           strings.TrimSpace(getenv("GOBY_TMDB_LANGUAGE")),
+		TMDBBaseURL:            strings.TrimSpace(getenv("GOBY_TMDB_BASE_URL")),
+		TMDBImageBaseURL:       strings.TrimSpace(getenv("GOBY_TMDB_IMAGE_BASE_URL")),
 		BootstrapAdminUser:     strings.TrimSpace(getenv("GOBY_BOOTSTRAP_ADMIN_USER")),
 		BootstrapAdminPassword: getenv("GOBY_BOOTSTRAP_ADMIN_PASSWORD"),
 		BootstrapLibraryName:   strings.TrimSpace(getenv("GOBY_BOOTSTRAP_LIBRARY_NAME")),
