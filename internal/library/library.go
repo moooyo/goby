@@ -168,8 +168,19 @@ type storeOptions struct {
 	metadataDir               string
 	localWatcher              *LocalDirectoryWatcherOptions
 	backgroundPreviewCacheTTL time.Duration
+	statelessReplica          bool
 
 	libraryStorageDirectoryHook libraryStorageDirectoryObservationHook
+}
+
+// WithStatelessReplica configures the store for a horizontally scaled stateless
+// dataplane replica. It skips exclusive catalog writer advisory locking, scan
+// evidence ownership, interrupted scan recovery, and background scan workers.
+func WithStatelessReplica() Option {
+	return func(o *storeOptions) error {
+		o.statelessReplica = true
+		return nil
+	}
 }
 
 // Option attaches optional deployment resources without changing existing callers.
@@ -190,6 +201,7 @@ type scanTask struct {
 type Store struct {
 	pool                   *pgxpool.Pool
 	playbackControlPool    *pgxpool.Pool
+	statelessReplica       bool
 	ownership              *scanOwnership
 	scanEvidence           *scanEvidenceManager
 	prober                 Prober

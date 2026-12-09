@@ -41,6 +41,7 @@ func New(pool *pgxpool.Pool, prober Prober, allowedRoots []string, options ...Op
 		}
 	}
 	s.playbackControlPool = settings.playbackControlPool
+	s.statelessReplica = settings.statelessReplica
 	s.basicVideoScanProbe = settings.basicVideoScanProbe
 	s.basicAudioScanProbe = settings.basicAudioScanProbe
 	s.deferLocalMetadata = settings.deferLocalMetadata
@@ -96,18 +97,6 @@ func New(pool *pgxpool.Pool, prober Prober, allowedRoots []string, options ...Op
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	ownership, err := acquireScanOwnership(ctx, pool)
-	if err != nil {
-		return nil, err
-	}
-	s.ownership = ownership
-	if err := s.restoreLocalBackdropLock(ctx); err != nil {
-		return nil, errors.Join(fmt.Errorf("restore local backdrop execution lock: %w", err), ownership.release())
-	}
-	// The reserved owner's physical configuration remains fixed for this Store.
-	if ownership.conn.Conn().Config().StatementCacheCapacity > 0 {
-		s.scanOwnedReadMode = pgx.QueryExecModeCacheStatement
-	}
 	// Per-connection configuration hooks can change pooled cache capacities.
 	// Preserve defaults when BeforeConnect or a connection tracer can do so.
 	poolConfig := pool.Config()
@@ -116,6 +105,24 @@ func New(pool *pgxpool.Pool, prober Prober, allowedRoots []string, options ...Op
 		s.scanPooledReadMode = pgx.QueryExecModeCacheStatement
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
+	if settings.statelessReplica {
+		started = true
+		return s, nil
+	}
+	ownership, err := acquireScanOwnership(ctx, pool)
+	if err != nil {
+		s.cancel()
+		return nil, err
+	}
+	s.ownership = ownership
+	if err := s.restoreLocalBackdropLock(ctx); err != nil {
+		s.cancel()
+		return nil, errors.Join(fmt.Errorf("restore local backdrop execution lock: %w", err), ownership.release())
+	}
+	// The reserved owner's physical configuration remains fixed for this Store.
+	if ownership.conn.Conn().Config().StatementCacheCapacity > 0 {
+		s.scanOwnedReadMode = pgx.QueryExecModeCacheStatement
+	}
 	if settings.scanEvidence != nil {
 		scope, scopeErr := s.scanEvidenceScope(ctx, settings.scanEvidence.ServerID)
 		if scopeErr == nil {

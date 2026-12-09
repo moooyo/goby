@@ -132,6 +132,9 @@ func (s *Store) Available() bool {
 	if s == nil {
 		return false
 	}
+	if s.statelessReplica {
+		return !s.closing.Load()
+	}
 	// New publishes ownership once. Close sets closing before it can set closed,
 	// and ownership loss is atomic, so no mutable admission state is read here.
 	return !s.closing.Load() && s.ownership != nil && !s.ownership.lost.Load()
@@ -142,6 +145,17 @@ func (s *Store) Available() bool {
 func (s *Store) CheckOwnership(ctx context.Context) error {
 	if !s.Available() {
 		return ErrUnavailable
+	}
+	if s.statelessReplica {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		pingCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := s.pool.Ping(pingCtx); err != nil {
+			return fmt.Errorf("%w: %w", ErrUnavailable, err)
+		}
+		return nil
 	}
 	ownership := s.ownership
 	ownership.mu.Lock()

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -43,6 +44,34 @@ func (s *Store) WithOwnedTx(ctx context.Context, callback func(OwnedTx) error) e
 	}
 	if callback == nil {
 		return fmt.Errorf("%w: owned transaction callback is required", ErrInvalidInput)
+	}
+	if s.statelessReplica {
+		if s.closing.Load() {
+			return ErrUnavailable
+		}
+		txCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		tx, err := s.pool.Begin(txCtx)
+		if err != nil {
+			return err
+		}
+		view := &ownedCallbackTx{
+			driver:   tx,
+			ctx:      txCtx,
+			classify: func(e error) error { return e },
+			commit:   func() error { return tx.Commit(context.Background()) },
+			rollback: func() error { return tx.Rollback(context.Background()) },
+			rows:     make(map[*ownedCallbackRows]struct{}),
+		}
+		completed := false
+		defer func() {
+			if !completed {
+				_ = view.finish(errOwnedCallbackInterrupted)
+			}
+		}()
+		err = view.finish(callback(view))
+		completed = true
+		return err
 	}
 	// Wait for the owner without admission, then release the admitted memory
 	// state before invoking repository code; never take Store.mu from there.

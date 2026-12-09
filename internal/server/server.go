@@ -216,6 +216,9 @@ func New(ctx context.Context, cfg config.Config, db *pgxpool.Pool, users *identi
 			catalogOptions = append(catalogOptions, library.WithIngestOnlineMetadata())
 		}
 	}
+	if app.isDataPlaneOnly() {
+		catalogOptions = append(catalogOptions, library.WithStatelessReplica())
+	}
 	if cfg.RealtimeWatch && app.runsControlPlane() {
 		catalogOptions = append(catalogOptions, library.WithLocalDirectoryWatcher(library.LocalDirectoryWatcherOptions{
 			Debounce:   cfg.RealtimeWatchDebounce,

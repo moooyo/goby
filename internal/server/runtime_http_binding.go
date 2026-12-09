@@ -62,12 +62,13 @@ func (s *Server) StartupHTTPBinding() (HTTPBindingStartup, error) {
 		return s.httpBinding.startup, nil
 	}
 	var selected HTTPBindingStartup
-	if s.settings != nil {
+	if s.settings != nil && !s.isDataPlaneOnly() {
 		snapshot := s.settings.ValueSnapshot()
 		selected = HTTPBindingStartup{Binding: snapshot.DesiredNetwork, Revision: snapshot.Revision}
 	} else {
-		// Direct handler fixtures can omit the settings store. Production owns
-		// one before it calls this method and never substitutes deployment state.
+		// Direct handler fixtures can omit the settings store, and stateless
+		// dataplane replicas always bind their own configured GOBY_LISTEN address
+		// rather than sharing the control plane's persisted listener port.
 		defaults, err := config.HTTPBindingDefaults(s.cfg.ListenAddress)
 		if err != nil {
 			return HTTPBindingStartup{}, err
