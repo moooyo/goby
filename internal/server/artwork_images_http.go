@@ -6,12 +6,12 @@ import (
 	"io"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/moooyo/goby/internal/artwork"
 	"github.com/moooyo/goby/internal/identity"
 	"github.com/moooyo/goby/internal/library"
+	"github.com/moooyo/goby/internal/streamhttp"
 )
 
 // Every open is an authorization/source operation, including the second open
@@ -82,7 +82,7 @@ func (s *Server) serveArtworkImage(w http.ResponseWriter, r *http.Request, open 
 		return
 	}
 	transferSize := cap(result.data)
-	unchanged := matchesImageETag(strings.Join(r.Header.Values("If-None-Match"), ","), result.etag)
+	unchanged := streamhttp.IfNoneMatch(r.Header, result.etag)
 	if r.Method == http.MethodHead || unchanged {
 		transferSize = 0
 	}
@@ -102,7 +102,7 @@ func (s *Server) serveArtworkImage(w http.ResponseWriter, r *http.Request, open 
 	w.Header().Set("Content-Type", result.contentType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("ETag", result.etag)
-	w.Header().Set("Cache-Control", "private, no-cache, no-transform")
+	w.Header().Set("Cache-Control", streamhttp.CacheControlPrivateNoCacheNoTransform)
 	if unchanged {
 		w.Header().Del("Content-Length")
 		writer.WriteHeader(http.StatusNotModified)

@@ -4,16 +4,13 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"net/url"
 	"os"
-	"strings"
 	"sync"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/moooyo/goby/internal/identity"
 	"github.com/moooyo/goby/internal/library"
+	"github.com/moooyo/goby/internal/streamhttp"
 )
 
 func (s *Server) registerMediaDownloadRoutes(mux *http.ServeMux) {
@@ -25,22 +22,8 @@ func (s *Server) registerMediaDownloadRoutes(mux *http.ServeMux) {
 // Credential carriers remain valid; no query value can select a path, source,
 // target user, filename, conversion, or playback context.
 func validateMediaDownloadRequest(r *http.Request) error {
-	id := r.PathValue("Id")
-	if id == "" || len(id) > 256 || strings.TrimSpace(id) != id || !utf8.ValidString(id) ||
-		strings.IndexFunc(id, unicode.IsControl) >= 0 || strings.ContainsAny(id, `/\`) ||
-		r.ContentLength != 0 || len(r.TransferEncoding) != 0 {
+	if !streamhttp.ValidateDownloadRequest(r, r.PathValue("Id")) {
 		return library.ErrInvalidInput
-	}
-	values, err := url.ParseQuery(r.URL.RawQuery)
-	if err != nil {
-		return library.ErrInvalidInput
-	}
-	for name := range values {
-		switch strings.ToLower(name) {
-		case "api_key", "x-emby-token", "x-emby-client", "x-emby-client-version", "x-emby-device-id", "x-emby-device-name":
-		default:
-			return library.ErrInvalidInput
-		}
 	}
 	return nil
 }

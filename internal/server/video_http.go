@@ -15,6 +15,7 @@ import (
 	"github.com/moooyo/goby/internal/library"
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/playback"
+	"github.com/moooyo/goby/internal/streamhttp"
 	"github.com/moooyo/goby/internal/transcode"
 )
 
@@ -516,20 +517,7 @@ func setVideoStartHeaders(header http.Header, actual, requested int64) {
 	if actual != requested {
 		header.Set("X-Goby-Seek-Aligned", "true")
 	}
-	exposed := strings.Join(header.Values("Access-Control-Expose-Headers"), ", ")
-	for _, name := range []string{"X-Goby-Start-Time-Ticks", "X-Goby-Seek-Aligned"} {
-		found := false
-		for _, existing := range strings.Split(exposed, ",") {
-			found = found || strings.EqualFold(strings.TrimSpace(existing), name)
-		}
-		if !found {
-			if exposed != "" {
-				exposed += ", "
-			}
-			exposed += name
-		}
-	}
-	header.Set("Access-Control-Expose-Headers", exposed)
+	streamhttp.AppendExposedHeaders(header, "X-Goby-Start-Time-Ticks", "X-Goby-Seek-Aligned")
 }
 
 func videoPlaybackURL(itemID, sourceID, playID, deviceID, token string, plan transcode.Plan) string {

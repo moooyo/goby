@@ -2,16 +2,14 @@ package server
 
 import (
 	"context"
-	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
-	"time"
 
 	"github.com/moooyo/goby/internal/identity"
 	"github.com/moooyo/goby/internal/library"
 	"github.com/moooyo/goby/internal/primaryio"
+	"github.com/moooyo/goby/internal/streamhttp"
 )
 
 // Fresh download authority and the planning ETag are checked after admission.
@@ -62,21 +60,16 @@ func (s *Server) serveOriginalDownload(w http.ResponseWriter, r *http.Request, f
 	}
 	finishWriter := finishOriginalPrimaryWriter(writer, func() {})
 	defer finishWriter()
-	disposition := "inline"
-	if strings.EqualFold(filepath.Base(r.URL.Path), "Download") {
-		disposition = "attachment"
-	}
-	w.Header().Set("Content-Disposition", mime.FormatMediaType(disposition, map[string]string{"filename": filepath.Base(source.Item.Path)}))
+	w.Header().Set("Content-Disposition", streamhttp.DownloadDisposition(r.URL.Path, source.Item.Path))
 	w.Header().Set("Content-Type", source.MIMEType)
 	w.Header().Set("ETag", source.ETag)
-	w.Header().Set("Cache-Control", "private, no-cache, no-transform")
-	w.Header().Set("Access-Control-Expose-Headers", "Accept-Ranges, Content-Disposition, Content-Length, Content-Range, ETag, Last-Modified")
-	modified := source.ModifiedAt
-	if source.Item.Media != nil && source.Item.Media.FileChangeTimeNs > 0 {
-		if changed := time.Unix(0, source.Item.Media.FileChangeTimeNs).UTC(); changed.After(modified) {
-			modified = changed
-		}
+	w.Header().Set("Cache-Control", streamhttp.CacheControlPrivateNoCacheNoTransform)
+	w.Header().Set("Access-Control-Expose-Headers", streamhttp.ExposeDownloadHeaders)
+	var changeTimeNs int64
+	if source.Item.Media != nil {
+		changeTimeNs = source.Item.Media.FileChangeTimeNs
 	}
+	modified := streamhttp.EffectiveModifiedTime(source.ModifiedAt, changeTimeNs)
 	// Authority precedes conditional and range processing, including metadata-
 	// only responses. Genuine multipart copies finish synchronously here.
 	counted := &originalPrimaryResponseWriter{writer: writer}

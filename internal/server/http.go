@@ -1,15 +1,11 @@
 package server
 
 import (
-	"context"
-	"encoding/json"
 	"errors"
-	"io"
-	"mime"
 	"net/http"
-	"strconv"
 	"strings"
 
+	"github.com/moooyo/goby/internal/httperr"
 	"github.com/moooyo/goby/internal/identity"
 	"github.com/moooyo/goby/internal/notificationjournal"
 )
@@ -21,38 +17,30 @@ const (
 	embyMissingDeviceMessage = "Value cannot be null. (Parameter 'reportedDeviceId')"
 )
 
+func requestIDFromRequest(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	requestID, _ := r.Context().Value(requestIDKey).(string)
+	return requestID
+}
+
 // embyTextError preserves the authentication wire contract captured from Emby.
 // http.Error cannot be used because it adds a newline and a charset parameter.
 func embyTextError(w http.ResponseWriter, r *http.Request, status int, message string) {
-	w.Header().Set("Content-Type", "text/plain")
-	w.Header().Set("Content-Length", strconv.Itoa(len(message)))
-	w.WriteHeader(status)
-	if r.Method != http.MethodHead {
-		_, _ = w.Write([]byte(message))
-	}
+	httperr.EmbyTextError(w, r, status, message)
 }
 
 func jsonResponse(w http.ResponseWriter, status int, value any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(value)
+	httperr.WriteJSON(w, status, value)
 }
 
 func apiError(w http.ResponseWriter, r *http.Request, status int, code, message string) {
-	if len(r.URL.Path) >= 6 && r.URL.Path[:6] == "/emby/" {
-		jsonResponse(w, status, map[string]any{"ResponseStatus": map[string]string{"ErrorCode": code, "Message": message}})
-		return
-	}
-	requestID, _ := r.Context().Value(requestIDKey).(string)
-	jsonResponse(w, status, map[string]any{"Error": map[string]string{"Code": code, "Message": message}, "RequestId": requestID})
+	httperr.WriteAPIError(w, r, status, code, message, requestIDFromRequest(r))
 }
 
 func apiFieldError(w http.ResponseWriter, r *http.Request, message string, fields map[string]string) {
-	requestID, _ := r.Context().Value(requestIDKey).(string)
-	jsonResponse(w, http.StatusBadRequest, map[string]any{
-		"Error":     map[string]any{"Code": "invalid_input", "Message": message, "Fields": fields},
-		"RequestId": requestID,
-	})
+	httperr.WriteFieldError(w, message, fields, requestIDFromRequest(r))
 }
 
 func decodeBody(w http.ResponseWriter, r *http.Request, dst any) bool {
@@ -66,68 +54,28 @@ func decodeEmbyJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {
 }
 
 func decodeJSONBodyTypes(w http.ResponseWriter, r *http.Request, dst any, allowPlainText bool) bool {
-	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || (allowPlainText && len(r.Header.Values("Content-Type")) != 1) ||
-		(mediaType != "application/json" && (!allowPlainText || mediaType != "text/plain")) {
-		message := "Use application/json for this request."
-		if allowPlainText {
-			message = "Use application/json or text/plain with a JSON body for this request."
-		}
-		apiError(w, r, 415, "unsupported_media_type", message)
-		return false
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-	decoder := json.NewDecoder(r.Body)
-	if err := decoder.Decode(dst); err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			apiError(w, r, http.StatusRequestTimeout, "request_timeout", "The request body was not received within its time limit.")
-			return false
-		}
-		apiError(w, r, 400, "invalid_json", "The request must contain a valid JSON object.")
-		return false
-	}
-	var extra any
-	if err := decoder.Decode(&extra); err != io.EOF {
-		if errors.Is(err, context.DeadlineExceeded) {
-			apiError(w, r, http.StatusRequestTimeout, "request_timeout", "The request body was not received within its time limit.")
-			return false
-		}
-		apiError(w, r, 400, "invalid_json", "The request must contain exactly one JSON object.")
-		return false
-	}
-	return true
+	return httperr.DecodeJSONBody(w, r, dst, httperr.DefaultJSONBodyLimit, allowPlainText, requestIDFromRequest(r))
 }
 
 // domainErrorRule maps one or more sentinel errors to an HTTP API response.
-// When code is empty, writeMappedError renders a plain-text Emby error response
+// When Code is empty, writeMappedError renders a plain-text Emby error response
 // instead of a structured JSON API error.
-type domainErrorRule struct {
-	targets    []error
-	status     int
-	code       string
-	message    string
-	retryAfter string
-}
+type domainErrorRule = httperr.Rule
 
 func errorRule(status int, code, message string, targets ...error) domainErrorRule {
-	return domainErrorRule{targets: targets, status: status, code: code, message: message}
+	return httperr.NewRule(status, code, message, targets...)
 }
 
 func retryErrorRule(retryAfter string, status int, code, message string, targets ...error) domainErrorRule {
-	return domainErrorRule{targets: targets, status: status, code: code, message: message, retryAfter: retryAfter}
+	return httperr.NewRetryRule(retryAfter, status, code, message, targets...)
 }
 
 func embyTextErrorRule(status int, message string, targets ...error) domainErrorRule {
-	return domainErrorRule{targets: targets, status: status, message: message}
+	return httperr.NewEmbyTextRule(status, message, targets...)
 }
 
 func matchesAnyError(err error, targets ...error) bool {
-	for _, target := range targets {
-		if errors.Is(err, target) {
-			return true
-		}
-	}
-	return false
+	return httperr.MatchesAny(err, targets...)
 }
 
 func isIdentityAuthError(err error) bool {
@@ -135,7 +83,7 @@ func isIdentityAuthError(err error) bool {
 }
 
 func isRequestCanceled(r *http.Request, err error) bool {
-	return errors.Is(err, context.Canceled) && r.Context().Err() != nil
+	return httperr.IsRequestCanceled(r, err)
 }
 
 func embyFeatureForbiddenError(w http.ResponseWriter, r *http.Request, feature string) {
@@ -144,47 +92,27 @@ func embyFeatureForbiddenError(w http.ResponseWriter, r *http.Request, feature s
 }
 
 func matchDomainErrorRule(err error, rules []domainErrorRule) (domainErrorRule, bool) {
-	for _, rule := range rules {
-		if matchesAnyError(err, rule.targets...) {
-			return rule, true
-		}
-	}
-	return domainErrorRule{}, false
+	return httperr.Match(err, rules)
 }
 
 // matchDomainError returns the first rule whose targets match err via errors.Is.
 func matchDomainError(err error, rules []domainErrorRule) (int, string, string, bool) {
-	rule, ok := matchDomainErrorRule(err, rules)
+	rule, ok := httperr.Match(err, rules)
 	if !ok {
 		return 0, "", "", false
 	}
-	return rule.status, rule.code, rule.message, true
+	return rule.Status, rule.Code, rule.Message, true
 }
 
 // writeMappedError writes an API error response for the first matching rule and
 // reports whether err was handled.
 func writeMappedError(w http.ResponseWriter, r *http.Request, err error, rules []domainErrorRule) bool {
-	rule, ok := matchDomainErrorRule(err, rules)
-	if !ok {
-		return false
-	}
-	if rule.retryAfter != "" {
-		w.Header().Set("Retry-After", rule.retryAfter)
-	}
-	if rule.code == "" {
-		embyTextError(w, r, rule.status, rule.message)
-	} else {
-		apiError(w, r, rule.status, rule.code, rule.message)
-	}
-	return true
+	return httperr.Respond(w, r, err, rules, requestIDFromRequest(r))
 }
 
 // writeMappedErrorWithFallback writes the first matching rule or a fallback API error.
 func writeMappedErrorWithFallback(w http.ResponseWriter, r *http.Request, err error, rules []domainErrorRule, status int, code, message string) {
-	if writeMappedError(w, r, err, rules) {
-		return
-	}
-	apiError(w, r, status, code, message)
+	httperr.RespondWithFallback(w, r, err, rules, requestIDFromRequest(r), status, code, message)
 }
 
 // writeLibraryError applies feature-specific domain error rules before falling

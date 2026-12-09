@@ -3,10 +3,10 @@ package server
 import (
 	"context"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/moooyo/goby/internal/httpcore"
+	"github.com/moooyo/goby/internal/httperr"
 )
 
 const (
@@ -27,24 +27,7 @@ func boundedRequestBodies(next http.Handler, lifetime time.Duration) http.Handle
 }
 
 func separateBackupBody(r *http.Request) bool {
-	if !strings.HasPrefix(r.URL.Path, "/admin/v1/") || strings.Contains(strings.ToLower(r.URL.EscapedPath()), "%2f") {
-		return false
-	}
-	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/admin/v1/"), "/")
-	for _, part := range parts {
-		if part == "" || part == "." || part == ".." {
-			return false
-		}
-	}
-	// Exempt only long-upload handlers that own their own read deadlines.
-	// Unmatched methods, descendant paths, and mux-cleaning redirects still
-	// need ordinary unread-body retirement.
-	switch parts[0] {
-	case "detached-metadata":
-		return r.Method == http.MethodPost && len(parts) == 3 && parts[1] == "backup" && parts[2] == "import"
-	default:
-		return false
-	}
+	return httperr.IsExemptLongUpload(r)
 }
 
 func supportedDeadline(err error) error {

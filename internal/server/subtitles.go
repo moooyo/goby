@@ -3,8 +3,6 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"io"
 	"net/http"
@@ -16,6 +14,7 @@ import (
 	"github.com/moooyo/goby/internal/identity"
 	"github.com/moooyo/goby/internal/library"
 	"github.com/moooyo/goby/internal/media"
+	"github.com/moooyo/goby/internal/streamhttp"
 	"github.com/moooyo/goby/internal/subtitle"
 	"github.com/moooyo/goby/internal/subtitlecache"
 )
@@ -280,16 +279,7 @@ func (s *Server) validatePlaybackExternalSubtitle(ctx context.Context, principal
 }
 
 func validLowerSHA256Hex(value string) bool {
-	if len(value) != sha256.Size*2 {
-		return false
-	}
-	for i := 0; i < len(value); i++ {
-		c := value[i]
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-			return false
-		}
-	}
-	return true
+	return streamhttp.ValidLowerSHA256Hex(value)
 }
 
 func parseBitmapSubtitleRequest(r *http.Request) (int, error) {
@@ -445,11 +435,10 @@ func (s *Server) bitmapSubtitleStream(w http.ResponseWriter, r *http.Request) {
 		panic(http.ErrAbortHandler)
 	}
 	defer writer.finish()
-	digest := sha256.Sum256(data)
-	w.Header().Set("ETag", strconv.Quote(hex.EncodeToString(digest[:])))
-	w.Header().Set("Content-Type", "application/x-pgs")
-	w.Header().Set("Cache-Control", "private, no-cache, no-transform")
-	w.Header().Set("Access-Control-Expose-Headers", "Accept-Ranges, Content-Length, Content-Range, ETag, Last-Modified")
+	w.Header().Set("ETag", streamhttp.SHA256ETag(data))
+	w.Header().Set("Content-Type", streamhttp.SubtitleMIMEType("sup"))
+	w.Header().Set("Cache-Control", streamhttp.CacheControlPrivateNoCacheNoTransform)
+	w.Header().Set("Access-Control-Expose-Headers", streamhttp.ExposeMediaHeaders)
 	http.ServeContent(writer, r, "subtitle.sup", modTime, bytes.NewReader(data))
 }
 
@@ -586,13 +575,12 @@ func (s *Server) subtitleStream(w http.ResponseWriter, r *http.Request) {
 	defer writer.finish()
 	etagDigest := verifiedDigest
 	if etagDigest == "" || !bytes.Equal(result.Data, content.Data) {
-		digest := sha256.Sum256(result.Data)
-		etagDigest = hex.EncodeToString(digest[:])
+		etagDigest = streamhttp.SHA256Hex(result.Data)
 	}
 	w.Header().Set("ETag", strconv.Quote(etagDigest))
 	w.Header().Set("Content-Type", result.ContentType)
-	w.Header().Set("Cache-Control", "private, no-cache, no-transform")
-	w.Header().Set("Access-Control-Expose-Headers", "Accept-Ranges, Content-Length, Content-Range, ETag, Last-Modified")
+	w.Header().Set("Cache-Control", streamhttp.CacheControlPrivateNoCacheNoTransform)
+	w.Header().Set("Access-Control-Expose-Headers", streamhttp.ExposeMediaHeaders)
 	// The indexed source and its current permissions were checked before either
 	// a cached/conditional response or the rendered representation is served.
 	http.ServeContent(writer, r, "subtitle."+string(options.Format), content.ModifiedAt, bytes.NewReader(result.Data))
@@ -650,15 +638,11 @@ func (s *Server) subtitleAttachment(w http.ResponseWriter, r *http.Request) {
 			s.subtitleError(w, r, err)
 			return
 		}
-		digest := sha256.Sum256(data)
-		w.Header().Set("ETag", strconv.Quote(hex.EncodeToString(digest[:])))
-		w.Header().Set("Content-Type", "font/ttf")
-		if string(data[:4]) == "OTTO" {
-			w.Header().Set("Content-Type", "font/otf")
-		}
-		w.Header().Set("Content-Disposition", `attachment; filename="font-`+strconv.Itoa(index)+`.ttf"`)
+		w.Header().Set("ETag", streamhttp.SHA256ETag(data))
+		w.Header().Set("Content-Type", streamhttp.FontAttachmentMIMEType(data))
+		w.Header().Set("Content-Disposition", streamhttp.FontAttachmentDisposition(index))
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Cache-Control", "private, no-cache, no-transform")
+		w.Header().Set("Cache-Control", streamhttp.CacheControlPrivateNoCacheNoTransform)
 		writer, err := newIdleResponseWriter(w, r.Context(), mediaWriteIdle)
 		if err != nil {
 			panic(http.ErrAbortHandler)

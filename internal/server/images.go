@@ -4,7 +4,6 @@ import (
 	"container/list"
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -16,6 +15,7 @@ import (
 
 	"github.com/moooyo/goby/internal/artwork"
 	"github.com/moooyo/goby/internal/library"
+	"github.com/moooyo/goby/internal/streamhttp"
 )
 
 const imageCacheBytes = 128 << 20
@@ -195,29 +195,13 @@ type imageRequest struct {
 }
 
 func imageQuery(values url.Values) (map[string]string, error) {
-	result := make(map[string]string, len(values))
-	for name, entries := range values {
-		name = strings.ToLower(name)
-		for _, value := range entries {
-			if previous, ok := result[name]; ok && previous != value {
-				return nil, fmt.Errorf("conflicting image query values")
-			}
-			result[name] = value
-		}
-	}
-	return result, nil
+	return streamhttp.ParseUniqueLowerQuery(values)
 }
 
 func parseImageRequest(r *http.Request) (imageRequest, error) {
 	var request imageRequest
-	if strings.EqualFold(r.PathValue("Type"), "ClearArt") {
-		request.typeName = "Art"
-	}
-	for _, name := range []string{"Primary", "Backdrop", "Thumb", "Banner", "Logo", "Art", "Disc", "Box", "BoxRear", "Menu", "Screenshot"} {
-		if strings.EqualFold(name, r.PathValue("Type")) {
-			request.typeName = name
-			break
-		}
+	if typ, ok := streamhttp.ImageTypeFromParam(r.PathValue("Type")); ok {
+		request.typeName = typ
 	}
 	if request.typeName == "" {
 		return request, fmt.Errorf("unknown image type")
@@ -368,46 +352,27 @@ func imageVariantKey(tag string, options artwork.Options) string {
 }
 
 func imageVariantDigest(key string) string {
-	sum := sha256.Sum256([]byte(key))
-	return hex.EncodeToString(sum[:])
+	return streamhttp.SHA256StringHex(key)
 }
 
 func imageETagForKey(tag, key string, options artwork.Options) (etag, keyHash string) {
 	if options == (artwork.Options{}) {
-		return `"` + tag + `"`, ""
+		return streamhttp.FormatQuotedETag(tag), ""
 	}
 	keyHash = imageVariantDigest(key)
-	return `"` + keyHash + `"`, keyHash
+	return streamhttp.FormatQuotedETag(keyHash), keyHash
 }
 
 func matchesImageETag(header, tag string) bool {
-	for _, value := range strings.Split(header, ",") {
-		value = strings.TrimSpace(value)
-		if value == "*" || strings.TrimPrefix(value, "W/") == tag {
-			return true
-		}
-	}
-	return false
+	return streamhttp.MatchETagWeak(header, tag)
 }
 
 func imageCacheControl(requestTag, sourceTag string) string {
-	if requestTag != "" && requestTag == sourceTag {
-		return "private, max-age=31536000, immutable"
-	}
-	return "private, no-cache"
+	return streamhttp.ImageCacheControl(requestTag, sourceTag)
 }
 
 func imageResponseMIMEType(sourceMIME, requestedFormat string) string {
-	switch requestedFormat {
-	case "jpeg":
-		return "image/jpeg"
-	case "png":
-		return "image/png"
-	case "gif":
-		return "image/gif"
-	default:
-		return sourceMIME
-	}
+	return streamhttp.ImageResponseMIMEType(sourceMIME, requestedFormat)
 }
 
 // embyImageFast collapses Emby session authentication and indexed image

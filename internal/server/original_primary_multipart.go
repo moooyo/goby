@@ -2,9 +2,7 @@ package server
 
 import (
 	"errors"
-	"fmt"
 	"io"
-	"math"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
@@ -15,6 +13,7 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/primaryio"
+	"github.com/moooyo/goby/internal/streamhttp"
 )
 
 const originalPrimarySendFileChunk = 2 * 1024 * 1024
@@ -22,75 +21,15 @@ const originalPrimarySendFileChunk = 2 * 1024 * 1024
 var originalPrimaryUnixEpoch = time.Unix(0, 0)
 
 func hasConditionalRequestHeaders(h http.Header) bool {
-	return h.Get("If-Match") != "" ||
-		h.Get("If-None-Match") != "" ||
-		h.Get("If-Modified-Since") != "" ||
-		h.Get("If-Unmodified-Since") != "" ||
-		h.Get("If-Range") != ""
+	return streamhttp.HasConditionalRequestHeaders(h)
 }
 
-// parseFastSingleRange parses the common single byte-range (or empty Range)
-// header without cloning http.Request or running a synthetic HEAD ServeContent.
-// Any malformed, multi-range, empty-file, or unsatisfiable range returns ok=false
-// so the caller falls back cleanly to standard http.ServeContent semantics.
 func parseFastSingleRange(rangeHeader string, size int64) (status int, start, length int64, ok bool) {
-	if size <= 0 {
-		return 0, 0, 0, false
-	}
-	if rangeHeader == "" {
-		return http.StatusOK, 0, size, true
-	}
-	if !strings.HasPrefix(rangeHeader, "bytes=") {
-		return 0, 0, 0, false
-	}
-	spec := textproto.TrimString(rangeHeader[len("bytes="):])
-	if spec == "" {
-		return 0, 0, 0, false
-	}
-	first, last, found := strings.Cut(spec, "-")
-	if !found {
-		return 0, 0, 0, false
-	}
-	first, last = textproto.TrimString(first), textproto.TrimString(last)
-	if first == "" {
-		if last == "" || strings.HasPrefix(last, "-") {
-			return 0, 0, 0, false
-		}
-		suffix, err := strconv.ParseInt(last, 10, 64)
-		if err != nil || suffix <= 0 {
-			return 0, 0, 0, false
-		}
-		if suffix > size {
-			suffix = size
-		}
-		return http.StatusPartialContent, size - suffix, suffix, true
-	}
-	s, err := strconv.ParseInt(first, 10, 64)
-	if err != nil || s < 0 || s >= size {
-		return 0, 0, 0, false
-	}
-	end := size - 1
-	if last != "" {
-		e, err := strconv.ParseInt(last, 10, 64)
-		if err != nil || e < s {
-			return 0, 0, 0, false
-		}
-		if e < end {
-			end = e
-		}
-	}
-	return http.StatusPartialContent, s, end - s + 1, true
+	return streamhttp.ParseFastSingleRange(rangeHeader, size)
 }
 
 func formatContentRange(start, length, size int64) string {
-	var buf [64]byte
-	b := append(buf[:0], "bytes "...)
-	b = strconv.AppendInt(b, start, 10)
-	b = append(b, '-')
-	b = strconv.AppendInt(b, start+length-1, 10)
-	b = append(b, '/')
-	b = strconv.AppendInt(b, size, 10)
-	return string(b)
+	return streamhttp.FormatContentRange(start, length, size)
 }
 
 type originalPrimarySendFile struct {
@@ -163,95 +102,18 @@ func (p *originalPrimaryHeaderPlan) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
-type originalPrimaryRange struct{ start, length int64 }
+type originalPrimaryRange = streamhttp.ByteRange
 
-// A single-range HEAD probe delegates validators and If-Range to ServeContent
-// without invoking its multipart producer. The original range syntax retains
-// the pinned standard library's suffix, trimming and skipped-overlap behavior.
 func originalPrimaryRanges(header string, size int64) ([]originalPrimaryRange, error) {
-	if !strings.HasPrefix(header, "bytes=") || size <= 0 {
-		return nil, io.ErrUnexpectedEOF
-	}
-	var ranges []originalPrimaryRange
-	for _, part := range strings.Split(strings.TrimPrefix(header, "bytes="), ",") {
-		part = textproto.TrimString(part)
-		if part == "" {
-			continue
-		}
-		first, last, found := strings.Cut(part, "-")
-		if !found {
-			return nil, io.ErrUnexpectedEOF
-		}
-		first, last = textproto.TrimString(first), textproto.TrimString(last)
-		if first == "" {
-			length, err := strconv.ParseInt(last, 10, 64)
-			if err != nil || length < 0 || last == "" || strings.HasPrefix(last, "-") {
-				return nil, io.ErrUnexpectedEOF
-			}
-			length = min(length, size)
-			ranges = append(ranges, originalPrimaryRange{size - length, length})
-			continue
-		}
-		start, err := strconv.ParseInt(first, 10, 64)
-		if err != nil || start < 0 {
-			return nil, io.ErrUnexpectedEOF
-		}
-		if start >= size {
-			continue
-		}
-		end := size - 1
-		if last != "" {
-			end, err = strconv.ParseInt(last, 10, 64)
-			if err != nil || end < start {
-				return nil, io.ErrUnexpectedEOF
-			}
-			end = min(end, size-1)
-		}
-		ranges = append(ranges, originalPrimaryRange{start, end - start + 1})
-	}
-	return ranges, nil
+	return streamhttp.ParseRanges(header, size)
 }
 
 func originalPrimaryRangeHeaders(region originalPrimaryRange, contentType string, size int64) textproto.MIMEHeader {
-	return textproto.MIMEHeader{
-		"Content-Range": {fmt.Sprintf("bytes %d-%d/%d", region.start, region.start+region.length-1, size)},
-		"Content-Type":  {contentType},
-	}
-}
-
-type originalPrimarySizeCounter struct{ bytes int64 }
-
-func (c *originalPrimarySizeCounter) Write(data []byte) (int, error) {
-	if int64(len(data)) > math.MaxInt64-c.bytes {
-		return 0, io.ErrUnexpectedEOF
-	}
-	c.bytes += int64(len(data))
-	return len(data), nil
+	return streamhttp.RangePartHeaders(region, contentType, size)
 }
 
 func originalPrimaryMultipartSize(boundary, contentType string, size int64, ranges []originalPrimaryRange) (int64, error) {
-	counter := &originalPrimarySizeCounter{}
-	writer := multipart.NewWriter(counter)
-	if err := writer.SetBoundary(boundary); err != nil {
-		return 0, err
-	}
-	var dataBytes int64
-	for _, region := range ranges {
-		if _, err := writer.CreatePart(originalPrimaryRangeHeaders(region, contentType, size)); err != nil {
-			return 0, err
-		}
-		if region.length > math.MaxInt64-dataBytes {
-			return 0, io.ErrUnexpectedEOF
-		}
-		dataBytes += region.length
-	}
-	if err := writer.Close(); err != nil {
-		return 0, err
-	}
-	if counter.bytes > math.MaxInt64-dataBytes {
-		return 0, io.ErrUnexpectedEOF
-	}
-	return counter.bytes + dataBytes, nil
+	return streamhttp.MultipartRangesSize(boundary, contentType, size, ranges)
 }
 
 func copyOriginalPrimaryRange(writer io.Writer, reader io.Reader, remaining int64, buffer []byte) error {
@@ -288,37 +150,11 @@ func copyOriginalPrimaryRange(writer io.Writer, reader io.Reader, remaining int6
 }
 
 func parseOriginalPrimaryContentRange(header string, size int64) (start, length int64, ok bool) {
-	rest, found := strings.CutPrefix(header, "bytes ")
-	if !found {
-		return 0, 0, false
-	}
-	span, totalStr, found := strings.Cut(rest, "/")
-	if !found {
-		return 0, 0, false
-	}
-	total, err := strconv.ParseInt(totalStr, 10, 64)
-	if err != nil || total != size {
-		return 0, 0, false
-	}
-	firstStr, lastStr, found := strings.Cut(span, "-")
-	if !found {
-		return 0, 0, false
-	}
-	first, err1 := strconv.ParseInt(firstStr, 10, 64)
-	last, err2 := strconv.ParseInt(lastStr, 10, 64)
-	if err1 != nil || err2 != nil || first < 0 || last < first || last >= size {
-		return 0, 0, false
-	}
-	return first, last - first + 1, true
+	return streamhttp.ParseContentRange(header, size)
 }
 
 func applyOriginalPrimaryHeaders(dst, src http.Header) {
-	for key := range dst {
-		delete(dst, key)
-	}
-	for key, values := range src {
-		dst[key] = append([]string(nil), values...)
-	}
+	streamhttp.ApplyHeaders(dst, src)
 }
 
 // Direct-play GET bodies (full, single-range, and genuine multipart) are copied
@@ -416,13 +252,13 @@ func serveOriginalPrimaryContentWithSendFile(w http.ResponseWriter, r *http.Requ
 	}
 	var rangeBytes int64
 	for _, region := range ranges {
-		if region.length > size-rangeBytes {
+		if region.Length > size-rangeBytes {
 			full := r.Clone(r.Context())
 			full.Header.Del("Range")
 			http.ServeContent(w, full, name, modified, content)
 			return nil
 		}
-		rangeBytes += region.length
+		rangeBytes += region.Length
 	}
 	writer := multipart.NewWriter(w)
 	length, err := originalPrimaryMultipartSize(writer.Boundary(), contentType, size, ranges)
@@ -448,10 +284,10 @@ func serveOriginalPrimaryContentWithSendFile(w http.ResponseWriter, r *http.Requ
 		if err != nil {
 			return err
 		}
-		if _, err := content.Seek(region.start, io.SeekStart); err != nil {
+		if _, err := content.Seek(region.Start, io.SeekStart); err != nil {
 			return err
 		}
-		if err := copyOriginalPrimaryRange(part, content, region.length, buffer); err != nil {
+		if err := copyOriginalPrimaryRange(part, content, region.Length, buffer); err != nil {
 			return err
 		}
 	}

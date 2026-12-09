@@ -5,15 +5,13 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
-
 	"strings"
-	"time"
 
 	"github.com/moooyo/goby/internal/identity"
 	"github.com/moooyo/goby/internal/library"
 	"github.com/moooyo/goby/internal/primaryio"
+	"github.com/moooyo/goby/internal/streamhttp"
 	"github.com/moooyo/goby/internal/transcode"
 )
 
@@ -43,27 +41,11 @@ func (s *Server) registerStreamRoutes(mux *http.ServeMux) {
 }
 
 func streamValues(r *http.Request) (map[string]string, error) {
-	values, err := url.ParseQuery(r.URL.RawQuery)
-	if err != nil {
-		return nil, err
-	}
-	return imageQuery(values)
+	return streamhttp.ParseRequestQuery(r)
 }
 
 func streamAlias(name string) (container string, original bool, valid bool) {
-	if name == "" || strings.EqualFold(name, "stream") {
-		return "", false, true
-	}
-	prefix, extension, found := strings.Cut(strings.ToLower(name), ".")
-	if !found || (prefix != "stream" && prefix != "original") || extension == "" || len(extension) > 16 {
-		return "", false, false
-	}
-	for _, character := range extension {
-		if !(character >= 'a' && character <= 'z' || character >= '0' && character <= '9') {
-			return "", false, false
-		}
-	}
-	return extension, prefix == "original", true
+	return streamhttp.ParseStreamAlias(name)
 }
 
 // serveOriginalMedia consumes an owned source reopened against the exact planning
@@ -120,15 +102,13 @@ func (s *Server) serveOriginalMediaWithLease(w http.ResponseWriter, r *http.Requ
 	defer finishWriter()
 	w.Header().Set("Content-Type", source.MIMEType)
 	w.Header().Set("ETag", source.ETag)
-	w.Header().Set("Cache-Control", "private, no-transform")
-	w.Header().Set("Access-Control-Expose-Headers", "Accept-Ranges, Content-Length, Content-Range, ETag, Last-Modified")
-	modified := source.ModifiedAt
-	if source.Item.Media != nil && source.Item.Media.FileChangeTimeNs > 0 {
-		changed := time.Unix(0, source.Item.Media.FileChangeTimeNs).UTC()
-		if changed.After(modified) {
-			modified = changed
-		}
+	w.Header().Set("Cache-Control", streamhttp.CacheControlPrivateNoTransform)
+	w.Header().Set("Access-Control-Expose-Headers", streamhttp.ExposeMediaHeaders)
+	var changeTimeNs int64
+	if source.Item.Media != nil {
+		changeTimeNs = source.Item.Media.FileChangeTimeNs
 	}
+	modified := streamhttp.EffectiveModifiedTime(source.ModifiedAt, changeTimeNs)
 	// net/http provides byte/suffix/multipart ranges, HEAD, If-Range and
 	// conditional responses. Ticks never become a guessed source-byte offset.
 	// Linux ctime invalidates date validators when a writer restores mtime;
