@@ -263,6 +263,49 @@ func TestPackageIsolationBoundaries(t *testing.T) {
 			modulePath + "/internal/identity",
 			modulePath + "/internal/server",
 		},
+		// Pure ingest filename, layout, and scan-policy parsers: stdlib only, no OS, HTTP, DB, parent library, or server coupling.
+		"internal/library/ingestparse": {
+			"os",
+			"net/http",
+			"database/sql",
+			"github.com/jackc/pgx",
+			modulePath + "/internal/database",
+			modulePath + "/internal/library",
+			modulePath + "/internal/server",
+		},
+		// Pure playback session state rules and time-update batch partitioning: stdlib only, no OS, HTTP, DB, parent library, or server coupling.
+		"internal/library/playstate": {
+			"os",
+			"net/http",
+			"database/sql",
+			"github.com/jackc/pgx",
+			modulePath + "/internal/database",
+			modulePath + "/internal/library",
+			modulePath + "/internal/server",
+		},
+		// Signed media access ticket engine: stdlib only, no OS, HTTP, DB, or domain coupling.
+		"internal/mediaticket": {
+			"os",
+			"net/http",
+			"database/sql",
+			"github.com/jackc/pgx",
+			modulePath + "/internal/database",
+			modulePath + "/internal/library",
+			modulePath + "/internal/identity",
+			modulePath + "/internal/transcode",
+			modulePath + "/internal/server",
+		},
+		// Pure Emby wire DTO and query parameter parsers: stdlib only, no OS, DB, or domain coupling.
+		"internal/embydto": {
+			"os",
+			"database/sql",
+			"github.com/jackc/pgx",
+			modulePath + "/internal/database",
+			modulePath + "/internal/library",
+			modulePath + "/internal/identity",
+			modulePath + "/internal/transcode",
+			modulePath + "/internal/server",
+		},
 		// Sandboxed declarative metadata provider extensions: stdlib + literaldial only, no OS, DB, or domain coupling.
 		"internal/providerext": {
 			"os",
