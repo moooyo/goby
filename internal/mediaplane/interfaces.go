@@ -42,8 +42,24 @@ type AssetMeta struct {
 	DurationMS    int64
 	MediaRevision int32
 	ContentType   string
+	Video         *VideoTrackMeta
 	AudioTracks   []TrackMeta
 	Subtitles     []SubtitleMeta
+}
+
+// VideoTrackMeta describes the primary video stream technical properties used
+// for hardware decode/encode selection and HDR tone-mapping.
+type VideoTrackMeta struct {
+	Index         int
+	Codec         string
+	Profile       string
+	BitDepth      int
+	Chroma        string
+	Width         int
+	Height        int
+	ColorSpace    string
+	ColorTransfer string
+	DVProfile     int
 }
 
 // TrackMeta describes one audio stream belonging to an AssetMeta.

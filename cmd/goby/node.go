@@ -69,6 +69,13 @@ type ExternalSubtitleStore interface {
 	ReplaceExternalSubtitles(ctx context.Context, assetID int64, subs []ExternalSubtitleRecord) error
 }
 
+// EmbeddedSubtitleStore optionally updates extracted blob keys on embedded
+// text subtitle streams so players can serve them without burn-in.
+type EmbeddedSubtitleStore interface {
+	GetEmbeddedSubtitleCodecs(ctx context.Context, assetID int64) (map[int]string, error)
+	SetEmbeddedSubtitleBlob(ctx context.Context, assetID int64, streamIndex int, blobKey string) error
+}
+
 // Dependencies supplies clean-room substrates for constructing a homogeneous Node.
 // NewPGNode wires production PostgreSQL 17 substrates; tests construct Dependencies
 // with shared in-memory substrates to verify multi-node HA behavior.
@@ -220,6 +227,9 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		JobQueue:       jobs.NewPGQueue(pools.Background),
 		WorkerRepo:     compute.NewPGWorkerRepo(pools.Foreground),
 		AssetResolver:  assetResolver,
+		FallbackProber: &ffprobeFallbackProber{
+			FFprobeBin: resolveFFprobeBin(cfg.FFprobeBin, cfg.FFmpegBin),
+		},
 		LibraryTargetResolver: func(resolveCtx context.Context, libraryID int64) (ingest.LibraryTarget, error) {
 			return resolvePGLibraryTarget(resolveCtx, pools.Background, storageCache, libraryID)
 		},
@@ -398,8 +408,21 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 
 	tcRunner := deps.TranscodeRunner
 	if tcRunner == nil {
-		tcRunner = &compute.LocalFFmpegRunner{
+		localRunner := &compute.LocalFFmpegRunner{
 			FFmpegBin: cfg.FFmpegBin,
+		}
+		if workerAuth != nil {
+			tcRunner = &compute.HybridRunner{
+				Remote: &compute.RemoteWorkerRunner{
+					Registry: workers,
+					Auth:     workerAuth,
+					CallerID: cfg.NodeID,
+					Now:      nowFn,
+				},
+				Local: localRunner,
+			}
+		} else {
+			tcRunner = localRunner
 		}
 	}
 	scheduler, err := compute.NewScheduler(tcRunner, segments, deps.SchedulerConfig)
@@ -412,8 +435,11 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 
 	transcodeAdapter := &schedulerTranscodeAdapter{
-		scheduler: scheduler,
-		ffmpegBin: cfg.FFmpegBin,
+		scheduler:   scheduler,
+		ffmpegBin:   cfg.FFmpegBin,
+		internalURL: cfg.InternalURL,
+		signer:      signer,
+		now:         nowFn,
 	}
 
 	mediaPlaneSvc, err := mediaplane.NewService(mediaplane.Config{
@@ -671,7 +697,10 @@ func (n *Node) registerJobHandlers(targetResolver LibraryTargetResolver, liveBlo
 				return fmt.Errorf("jobs: decode subtitle_extract payload: %w", err)
 			}
 		}
-		if payload.AssetID <= 0 || len(payload.SidecarSubtitles) == 0 || targetResolver == nil || subStore == nil || n.blobs == nil {
+		if payload.AssetID <= 0 || targetResolver == nil || n.blobs == nil {
+			return nil
+		}
+		if len(payload.SidecarSubtitles) == 0 && len(payload.EmbeddedStreamIndices) == 0 {
 			return nil
 		}
 		target, err := targetResolver(ctx, payload.LibraryID)
@@ -679,35 +708,65 @@ func (n *Node) registerJobHandlers(targetResolver LibraryTargetResolver, liveBlo
 			return err
 		}
 
-		records := make([]ExternalSubtitleRecord, 0, len(payload.SidecarSubtitles))
-		for _, subRelPath := range payload.SidecarSubtitles {
-			rc, err := target.Backend.OpenRange(ctx, subRelPath, 0, 0)
-			if err != nil {
-				continue
+		updated := false
+		if len(payload.SidecarSubtitles) > 0 && subStore != nil {
+			records := make([]ExternalSubtitleRecord, 0, len(payload.SidecarSubtitles))
+			for _, subRelPath := range payload.SidecarSubtitles {
+				rc, err := target.Backend.OpenRange(ctx, subRelPath, 0, 0)
+				if err != nil {
+					continue
+				}
+				raw, readErr := io.ReadAll(io.LimitReader(rc, maxSubtitleBytes+1))
+				_ = rc.Close()
+				if readErr != nil || len(raw) == 0 || len(raw) > maxSubtitleBytes {
+					continue
+				}
+				key, _, putErr := n.blobs.Put(ctx, bytes.NewReader(raw))
+				if putErr != nil {
+					return fmt.Errorf("jobs: store sidecar subtitle %q: %w", subRelPath, putErr)
+				}
+				info := subtitle.ParseSidecarFilename(payload.RelPath, subRelPath)
+				records = append(records, ExternalSubtitleRecord{
+					Codec:     info.Codec,
+					Language:  info.Language,
+					Title:     info.Title,
+					IsDefault: info.IsDefault,
+					IsForced:  info.IsForced,
+					BlobKey:   key,
+				})
 			}
-			raw, readErr := io.ReadAll(io.LimitReader(rc, maxSubtitleBytes+1))
-			_ = rc.Close()
-			if readErr != nil || len(raw) == 0 || len(raw) > maxSubtitleBytes {
-				continue
+			if err := subStore.ReplaceExternalSubtitles(ctx, payload.AssetID, records); err != nil {
+				return err
 			}
-			key, _, putErr := n.blobs.Put(ctx, bytes.NewReader(raw))
-			if putErr != nil {
-				return fmt.Errorf("jobs: store sidecar subtitle %q: %w", subRelPath, putErr)
-			}
-			info := subtitle.ParseSidecarFilename(payload.RelPath, subRelPath)
-			records = append(records, ExternalSubtitleRecord{
-				Codec:     info.Codec,
-				Language:  info.Language,
-				Title:     info.Title,
-				IsDefault: info.IsDefault,
-				IsForced:  info.IsForced,
-				BlobKey:   key,
-			})
+			updated = true
 		}
-		if err := subStore.ReplaceExternalSubtitles(ctx, payload.AssetID, records); err != nil {
-			return err
+
+		if len(payload.EmbeddedStreamIndices) > 0 && payload.RelPath != "" {
+			if embStore, ok := subStore.(EmbeddedSubtitleStore); ok {
+				codecs, _ := embStore.GetEmbeddedSubtitleCodecs(ctx, payload.AssetID)
+				for _, streamIdx := range payload.EmbeddedStreamIndices {
+					if codecs != nil {
+						if c, found := codecs[streamIdx]; found && !isExtractableTextSubtitleCodec(c) {
+							continue
+						}
+					}
+					vttBytes, extErr := extractEmbeddedSubtitleWebVTT(ctx, n.cfg.FFmpegBin, target.Backend, payload.RelPath, streamIdx, maxSubtitleBytes)
+					if extErr != nil || len(vttBytes) == 0 {
+						continue
+					}
+					key, _, putErr := n.blobs.Put(ctx, bytes.NewReader(vttBytes))
+					if putErr != nil {
+						return fmt.Errorf("jobs: store embedded subtitle %s#%d: %w", payload.RelPath, streamIdx, putErr)
+					}
+					if err := embStore.SetEmbeddedSubtitleBlob(ctx, payload.AssetID, streamIdx, key); err != nil {
+						return err
+					}
+					updated = true
+				}
+			}
 		}
-		if n.eventBus != nil && payload.LibraryID > 0 {
+
+		if updated && n.eventBus != nil && payload.LibraryID > 0 {
 			_ = n.eventBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
 				"library_id": payload.LibraryID,
 				"asset_id":   payload.AssetID,
@@ -1004,8 +1063,11 @@ func (e poolBusyError) PoolExhausted() bool    { return true }
 func (e poolBusyError) RetryAfterSeconds() int { return e.retryAfterSec }
 
 type schedulerTranscodeAdapter struct {
-	scheduler *compute.Scheduler
-	ffmpegBin string
+	scheduler   *compute.Scheduler
+	ffmpegBin   string
+	internalURL string
+	signer      *ticket.Signer
+	now         func() time.Time
 }
 
 var _ mediaplane.TranscodeProvider = (*schedulerTranscodeAdapter)(nil)
@@ -1028,13 +1090,33 @@ func (a *schedulerTranscodeAdapter) EnsureSegment(ctx context.Context, req media
 		Mode:            req.Mode,
 	}
 
-	if inputPath == "" && req.Backend != nil {
+	// Mint a short-lived read-only HTTP Range URL when InternalURL is configured
+	// so stateless remote goby-worker nodes can seek arbitrarily without mounting
+	// media volumes. Otherwise supply a streaming DemuxWindowReader fallback.
+	if a.internalURL != "" && a.signer != nil && req.Asset.AssetID > 0 {
+		now := time.Now().UTC()
+		if a.now != nil {
+			now = a.now().UTC()
+		}
+		claims := req.Claims
+		claims.AssetID = req.Asset.AssetID
+		claims.MediaRevision = req.Asset.MediaRevision
+		claims.AllowedPrefix = fmt.Sprintf("/media/v1/assets/%d/", req.Asset.AssetID)
+		if tok, _, err := a.signer.Sign(claims, now, 15*time.Minute); err == nil {
+			segReq.SourceRangeURL = fmt.Sprintf("%s/media/v1/assets/%d/direct?%s=%s",
+				a.internalURL, req.Asset.AssetID, ticket.QueryParam, url.QueryEscape(tok))
+		}
+	}
+
+	if req.Backend != nil && (inputPath == "" || segReq.SourceRangeURL == "") {
 		backend := req.Backend
 		relPath := req.Asset.RelPath
 		segReq.DemuxWindowReader = func(readCtx context.Context, _, _ int64) (io.ReadCloser, error) {
 			return backend.OpenRange(readCtx, relPath, 0, 0)
 		}
-		inputPath = "pipe:0"
+		if inputPath == "" {
+			inputPath = "pipe:0"
+		}
 	}
 
 	switch req.Mode {
@@ -1057,7 +1139,11 @@ func (a *schedulerTranscodeAdapter) EnsureSegment(ctx context.Context, req media
 		}
 	case mediaplane.TranscodeModeWindowCMAF:
 		vcodec, acodec, w, h, bps := inferTranscodeProfile(req.ProfileHash)
-		segReq.WindowSpec = &ffmpeg.WindowTranscodeSpec{
+		targetBitDepth := 8
+		if strings.Contains(strings.ToLower(req.ProfileHash), "10bit") && (vcodec == "hevc" || vcodec == "av1") {
+			targetBitDepth = 10
+		}
+		wSpec := &ffmpeg.WindowTranscodeSpec{
 			Input:            inputPath,
 			VideoStreamIndex: 0,
 			AudioStreamIndex: req.AudioTrackIdx,
@@ -1067,9 +1153,18 @@ func (a *schedulerTranscodeAdapter) EnsureSegment(ctx context.Context, req media
 			TargetWidth:      w,
 			TargetHeight:     h,
 			VideoBitrateBPS:  bps,
+			TargetBitDepth:   targetBitDepth,
 			AudioCodec:       acodec,
 			AudioChannels:    2,
 		}
+		if v := req.Asset.Video; v != nil {
+			wSpec.VideoStreamIndex = v.Index
+			wSpec.SourceCodec = v.Codec
+			wSpec.SourceBitDepth = v.BitDepth
+			wSpec.SourceChroma = v.Chroma
+			wSpec.SourceHDR = classifySourceHDR(v.ColorTransfer, v.DVProfile)
+		}
+		segReq.WindowSpec = wSpec
 	default:
 		return nil, mediaplane.ErrInvalidRequest
 	}
@@ -1114,7 +1209,7 @@ func (a *schedulerTranscodeAdapter) ServeProgressive(
 		container = "mp4"
 	}
 	vcodec, acodec, wPx, hPx, bps := inferTranscodeProfile(req.ProfileHash)
-	args, err := ffmpeg.BuildProgressiveArgs(ffmpeg.ProgressiveSpec{
+	progSpec := ffmpeg.ProgressiveSpec{
 		Input:            inputPath,
 		Container:        container,
 		VideoStreamIndex: 0,
@@ -1126,7 +1221,15 @@ func (a *schedulerTranscodeAdapter) ServeProgressive(
 		VideoBitrateBPS:  bps,
 		AudioCodec:       acodec,
 		AudioChannels:    2,
-	})
+	}
+	if v := req.Asset.Video; v != nil {
+		progSpec.VideoStreamIndex = v.Index
+		progSpec.SourceCodec = v.Codec
+		progSpec.SourceBitDepth = v.BitDepth
+		progSpec.SourceChroma = v.Chroma
+		progSpec.SourceHDR = classifySourceHDR(v.ColorTransfer, v.DVProfile)
+	}
+	args, err := ffmpeg.BuildProgressiveArgs(progSpec)
 	if err != nil {
 		return err
 	}
@@ -1398,7 +1501,10 @@ func (r *pgAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (medi
 	}
 
 	rows, err := r.pool.Query(ctx, `
-		SELECT stream_index, kind, codec, language, title, channels, is_default, is_external, blob_key
+		SELECT
+			stream_index, kind, codec, profile, bit_depth, chroma, width, height,
+			color_space, color_transfer, dv_profile,
+			language, title, channels, is_default, is_external, blob_key
 		FROM media_streams
 		WHERE asset_id = $1
 		ORDER BY stream_index ASC
@@ -1410,20 +1516,47 @@ func (r *pgAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (medi
 
 	for rows.Next() {
 		var (
-			idx        int32
-			kind       string
-			codec      string
-			language   string
-			title      string
-			channels   int16
-			isDefault  bool
-			isExternal bool
-			blobKey    string
+			idx           int32
+			kind          string
+			codec         string
+			profile       string
+			bitDepth      int16
+			chroma        string
+			width         int32
+			height        int32
+			colorSpace    string
+			colorTransfer string
+			dvProfile     int16
+			language      string
+			title         string
+			channels      int16
+			isDefault     bool
+			isExternal    bool
+			blobKey       string
 		)
-		if err := rows.Scan(&idx, &kind, &codec, &language, &title, &channels, &isDefault, &isExternal, &blobKey); err != nil {
+		if err := rows.Scan(
+			&idx, &kind, &codec, &profile, &bitDepth, &chroma, &width, &height,
+			&colorSpace, &colorTransfer, &dvProfile,
+			&language, &title, &channels, &isDefault, &isExternal, &blobKey,
+		); err != nil {
 			return mediaplane.AssetMeta{}, nil, err
 		}
 		switch strings.ToLower(strings.TrimSpace(kind)) {
+		case "video":
+			if meta.Video == nil {
+				meta.Video = &mediaplane.VideoTrackMeta{
+					Index:         int(idx),
+					Codec:         codec,
+					Profile:       profile,
+					BitDepth:      int(bitDepth),
+					Chroma:        chroma,
+					Width:         int(width),
+					Height:        int(height),
+					ColorSpace:    colorSpace,
+					ColorTransfer: colorTransfer,
+					DVProfile:     int(dvProfile),
+				}
+			}
 		case "audio":
 			meta.AudioTracks = append(meta.AudioTracks, mediaplane.TrackMeta{
 				Index:     int(idx),
@@ -1583,4 +1716,120 @@ func (s *pgExternalSubtitleStore) ReplaceExternalSubtitles(ctx context.Context, 
 		}
 	}
 	return tx.Commit(ctx)
+}
+
+func (s *pgExternalSubtitleStore) GetEmbeddedSubtitleCodecs(ctx context.Context, assetID int64) (map[int]string, error) {
+	if s == nil || s.pool == nil || assetID <= 0 {
+		return nil, nil
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT stream_index, codec
+		FROM media_streams
+		WHERE asset_id = $1 AND kind = 'subtitle' AND is_external = FALSE
+	`, assetID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[int]string)
+	for rows.Next() {
+		var idx int32
+		var codec string
+		if err := rows.Scan(&idx, &codec); err != nil {
+			return nil, err
+		}
+		out[int(idx)] = codec
+	}
+	return out, rows.Err()
+}
+
+func (s *pgExternalSubtitleStore) SetEmbeddedSubtitleBlob(ctx context.Context, assetID int64, streamIndex int, blobKey string) error {
+	if s == nil || s.pool == nil || assetID <= 0 || strings.TrimSpace(blobKey) == "" {
+		return nil
+	}
+	_, err := s.pool.Exec(ctx, `
+		UPDATE media_streams
+		SET blob_key = $3
+		WHERE asset_id = $1 AND stream_index = $2 AND kind = 'subtitle' AND is_external = FALSE
+	`, assetID, streamIndex, blobKey)
+	return err
+}
+
+func classifySourceHDR(colorTransfer string, dvProfile int) string {
+	if dvProfile > 0 {
+		return ffmpeg.HDRDolbyVision
+	}
+	switch strings.ToLower(strings.TrimSpace(colorTransfer)) {
+	case "smpte2084", "pq":
+		return ffmpeg.HDR10
+	case "arib-std-b67", "hlg":
+		return ffmpeg.HDRHLG
+	default:
+		return ffmpeg.HDRNone
+	}
+}
+
+func isExtractableTextSubtitleCodec(codec string) bool {
+	switch strings.ToLower(strings.TrimSpace(codec)) {
+	case "subrip", "srt", "ass", "ssa", "webvtt", "vtt", "mov_text", "text", "utf8":
+		return true
+	default:
+		return false
+	}
+}
+
+func extractEmbeddedSubtitleWebVTT(
+	ctx context.Context,
+	ffmpegBin string,
+	backend storage.Backend,
+	relPath string,
+	streamIndex int,
+	maxBytes int,
+) ([]byte, error) {
+	if backend == nil || streamIndex < 0 {
+		return nil, nil
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	bin := strings.TrimSpace(ffmpegBin)
+	if bin == "" {
+		bin = defaultFFmpegBin
+	}
+
+	inputPath := resolvePOSIXInputPath(backend, relPath)
+	var stdin io.ReadCloser
+	if inputPath == "" {
+		rc, err := backend.OpenRange(runCtx, relPath, 0, 0)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = rc.Close() }()
+		stdin = rc
+		inputPath = "pipe:0"
+	}
+
+	args := []string{
+		"-hide_banner",
+		"-nostdin",
+		"-loglevel", "error",
+		"-i", inputPath,
+		"-map", fmt.Sprintf("0:%d", streamIndex),
+		"-f", "webvtt",
+		"pipe:1",
+	}
+	cmd := exec.CommandContext(runCtx, bin, args...)
+	if stdin != nil {
+		cmd.Stdin = stdin
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &limitedWriter{w: &stdout, max: maxBytes + 1}
+	cmd.Stderr = &limitedWriter{w: &stderr, max: 32 << 10}
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("ffmpeg extract subtitle 0:%d failed: %w: %s", streamIndex, err, strings.TrimSpace(stderr.String()))
+	}
+	if stdout.Len() == 0 || stdout.Len() > maxBytes {
+		return nil, nil
+	}
+	return stdout.Bytes(), nil
 }

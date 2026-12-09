@@ -415,6 +415,61 @@ func (r *RemoteWorkerRunner) RunStream(ctx context.Context, rawReq SegmentReques
 	}
 }
 
+// HybridRunner dispatches transcode streams to healthy remote goby-worker nodes
+// via Remote when available, and seamlessly falls back to Local FFmpeg execution
+// when no healthy remote worker is registered.
+type HybridRunner struct {
+	Remote *RemoteWorkerRunner
+	Local  *LocalFFmpegRunner
+}
+
+// RunStream attempts remote worker execution first (preferring GPU/stateless
+// pool capacity) and falls back to Local on ErrNoHealthyWorker before any
+// segment has been emitted.
+func (h *HybridRunner) RunStream(ctx context.Context, req SegmentRequest, emit func(segIndex int, data []byte) error) error {
+	if h.Remote != nil && h.Remote.Registry != nil && h.Remote.Auth != nil &&
+		(strings.TrimSpace(req.SourceRangeURL) != "" || req.DemuxWindowReader != nil) {
+		emitted := false
+		err := h.Remote.RunStream(ctx, req, func(segIndex int, data []byte) error {
+			emitted = true
+			return emit(segIndex, data)
+		})
+		if err == nil {
+			return nil
+		}
+		if emitted || h.Local == nil || !errors.Is(err, ErrNoMatchingWorker) {
+			return err
+		}
+	}
+	if h.Local == nil {
+		return ErrNoMatchingWorker
+	}
+	localReq := req
+	localReq.SourceRangeURL = ""
+	if localInputAvailable(localReq) {
+		localReq.DemuxWindowReader = nil
+	}
+	return h.Local.RunStream(ctx, localReq, emit)
+}
+
+func localInputAvailable(req SegmentRequest) bool {
+	var in string
+	switch req.Mode {
+	case ModeWindowCMAF:
+		if req.WindowSpec != nil {
+			in = strings.TrimSpace(req.WindowSpec.Input)
+		}
+	case ModeAudioCMAF:
+		if req.AudioSpec != nil {
+			in = strings.TrimSpace(req.AudioSpec.Input)
+		}
+	}
+	if in == "" || in == "pipe:0" {
+		return false
+	}
+	return !strings.HasPrefix(in, "http://") && !strings.HasPrefix(in, "https://")
+}
+
 type boundedBuffer struct {
 	mu  sync.Mutex
 	max int

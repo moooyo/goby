@@ -34,6 +34,8 @@ type Config struct {
 	SegCacheMaxMB          int
 	CQRSMaxMB              int
 	FFmpegBin              string
+	FFprobeBin             string
+	InternalURL            string
 	TMDBAPIKey             string
 	TMDBLanguage           string
 	TMDBBaseURL            string
@@ -130,6 +132,8 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		SegCacheMaxMB:          segCacheMaxMB,
 		CQRSMaxMB:              cqrsMaxMB,
 		FFmpegBin:              ffmpegBin,
+		FFprobeBin:             strings.TrimSpace(getenv("GOBY_FFPROBE")),
+		InternalURL:            strings.TrimRight(strings.TrimSpace(getenv("GOBY_INTERNAL_URL")), "/"),
 		TMDBAPIKey:             strings.TrimSpace(getenv("GOBY_TMDB_API_KEY")),
 		TMDBLanguage:           strings.TrimSpace(getenv("GOBY_TMDB_LANGUAGE")),
 		TMDBBaseURL:            strings.TrimSpace(getenv("GOBY_TMDB_BASE_URL")),
