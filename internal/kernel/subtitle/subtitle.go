@@ -402,11 +402,80 @@ func ToWebVTT(codec string, src []byte) ([]byte, error) {
 	case "vtt":
 		return normalizeWebVTT(norm), nil
 	case "srt":
-		return srtToWebVTT(norm), nil
+		return renderWebVTT(parseSRTCues(norm)), nil
 	case "ass", "ssa":
-		return assToWebVTT(norm), nil
+		return renderWebVTT(parseASSCues(norm)), nil
 	default:
 		return nil, fmt.Errorf("%w: %q", ErrUnsupportedCodec, codec)
+	}
+}
+
+// ToSRT converts supported text subtitle formats (srt, vtt, ass, ssa) into
+// UTF-8 SubRip (SRT) bytes with normalized LF line endings.
+func ToSRT(codec string, src []byte) ([]byte, error) {
+	norm := normalizeUTF8Newlines(src)
+	switch normalizeCodec(codec) {
+	case "srt":
+		return renderSRT(parseSRTCues(norm)), nil
+	case "vtt":
+		return renderSRT(parseVTTCues(norm)), nil
+	case "ass", "ssa":
+		return renderSRT(parseASSCues(norm)), nil
+	default:
+		return nil, fmt.Errorf("%w: %q", ErrUnsupportedCodec, codec)
+	}
+}
+
+// ToASS converts supported text subtitle formats (ass, ssa, srt, vtt) into
+// UTF-8 ASS/SSA bytes with normalized LF line endings. Existing ASS/SSA
+// content is preserved verbatim (after BOM/newline normalization).
+func ToASS(codec string, src []byte) ([]byte, error) {
+	norm := normalizeUTF8Newlines(src)
+	switch normalizeCodec(codec) {
+	case "ass", "ssa":
+		return []byte(norm), nil
+	case "srt":
+		return renderASS(parseSRTCues(norm)), nil
+	case "vtt":
+		return renderASS(parseVTTCues(norm)), nil
+	default:
+		return nil, fmt.Errorf("%w: %q", ErrUnsupportedCodec, codec)
+	}
+}
+
+// Convert converts text subtitle bytes from srcCodec into targetFormat
+// (supporting vtt, srt, ass, and ssa).
+func Convert(srcCodec, targetFormat string, src []byte) ([]byte, error) {
+	switch normalizeCodec(targetFormat) {
+	case "vtt":
+		return ToWebVTT(srcCodec, src)
+	case "srt":
+		return ToSRT(srcCodec, src)
+	case "ass", "ssa":
+		return ToASS(srcCodec, src)
+	default:
+		return nil, fmt.Errorf("%w: target %q", ErrUnsupportedCodec, targetFormat)
+	}
+}
+
+// ShiftTimestamps shifts subtitle cue timestamps backward by offsetMS
+// milliseconds for the given format (vtt, srt, ass, ssa). Cues that end at or
+// before 0 ms after shifting are dropped; surviving cues with start < 0 are
+// clamped to 0.
+func ShiftTimestamps(content, format string, offsetMS int64) string {
+	if offsetMS <= 0 {
+		return content
+	}
+	norm := normalizeUTF8Newlines([]byte(content))
+	switch normalizeCodec(format) {
+	case "vtt":
+		return shiftWebVTT(norm, offsetMS)
+	case "srt":
+		return shiftSRT(norm, offsetMS)
+	case "ass", "ssa":
+		return shiftASS(norm, offsetMS)
+	default:
+		return content
 	}
 }
 
@@ -454,19 +523,19 @@ func normalizeWebVTT(s string) []byte {
 	return []byte(buf.String())
 }
 
-// --- SRT -> WebVTT ---
+// --- Subtitle Cue Parsing & Rendering ---
 
-type vttCue struct {
+type subtitleCue struct {
 	startMS  int64
 	endMS    int64
-	timing   string
+	settings string
 	textLine []string
 }
 
-func srtToWebVTT(s string) []byte {
+func parseSRTCues(s string) []subtitleCue {
 	lines := strings.Split(s, "\n")
-	var cues []vttCue
-	var cur *vttCue
+	var cues []subtitleCue
+	var cur *subtitleCue
 
 	flush := func() {
 		if cur != nil && len(cur.textLine) > 0 {
@@ -481,18 +550,18 @@ func srtToWebVTT(s string) []byte {
 
 		// Drop optional numeric cue index immediately preceding a timing line.
 		if isDigitsOnly(trimmed) && i+1 < len(lines) {
-			if _, _, _, ok := parseSRTTimingLine(lines[i+1]); ok {
+			if _, _, _, ok := parseTimingLine(lines[i+1]); ok {
 				flush()
 				continue
 			}
 		}
 
-		if timing, startMS, endMS, ok := parseSRTTimingLine(line); ok {
+		if startMS, endMS, settings, ok := parseTimingLine(line); ok {
 			flush()
-			cur = &vttCue{
-				startMS: startMS,
-				endMS:   endMS,
-				timing:  timing,
+			cur = &subtitleCue{
+				startMS:  startMS,
+				endMS:    endMS,
+				settings: settings,
 			}
 			continue
 		}
@@ -508,7 +577,99 @@ func srtToWebVTT(s string) []byte {
 	}
 	flush()
 
-	return renderWebVTT(cues)
+	return cues
+}
+
+func parseVTTCues(s string) []subtitleCue {
+	lines := strings.Split(s, "\n")
+	var cues []subtitleCue
+	var cur *subtitleCue
+	skipBlock := false
+
+	flush := func() {
+		if cur != nil && len(cur.textLine) > 0 {
+			cues = append(cues, *cur)
+		}
+		cur = nil
+	}
+
+	i := 0
+	// Skip leading blank lines and WEBVTT header block.
+	for i < len(lines) && strings.TrimSpace(lines[i]) == "" {
+		i++
+	}
+	if i < len(lines) && strings.HasPrefix(strings.TrimSpace(lines[i]), "WEBVTT") {
+		i++
+		for i < len(lines) && strings.TrimSpace(lines[i]) != "" {
+			if _, _, _, ok := parseTimingLine(lines[i]); ok {
+				break
+			}
+			i++
+		}
+	}
+
+	for ; i < len(lines); i++ {
+		line := lines[i]
+		trimmed := strings.TrimSpace(line)
+
+		if skipBlock {
+			if trimmed == "" {
+				skipBlock = false
+			}
+			continue
+		}
+
+		if cur == nil {
+			if trimmed == "" {
+				continue
+			}
+			if isVTTMetadataBlockStart(trimmed) {
+				skipBlock = true
+				continue
+			}
+			if startMS, endMS, settings, ok := parseTimingLine(line); ok {
+				cur = &subtitleCue{
+					startMS:  startMS,
+					endMS:    endMS,
+					settings: settings,
+				}
+				continue
+			}
+			// Optional cue identifier line immediately preceding a timing line.
+			if i+1 < len(lines) {
+				if startMS, endMS, settings, ok := parseTimingLine(lines[i+1]); ok {
+					cur = &subtitleCue{
+						startMS:  startMS,
+						endMS:    endMS,
+						settings: settings,
+					}
+					i++
+					continue
+				}
+			}
+			continue
+		}
+
+		if trimmed == "" {
+			flush()
+			continue
+		}
+		cur.textLine = append(cur.textLine, line)
+	}
+	flush()
+
+	return cues
+}
+
+func isVTTMetadataBlockStart(trimmed string) bool {
+	for _, prefix := range []string{"NOTE", "STYLE", "REGION"} {
+		if trimmed == prefix ||
+			strings.HasPrefix(trimmed, prefix+" ") ||
+			strings.HasPrefix(trimmed, prefix+"\t") {
+			return true
+		}
+	}
+	return false
 }
 
 func isDigitsOnly(s string) bool {
@@ -523,35 +684,30 @@ func isDigitsOnly(s string) bool {
 	return true
 }
 
-func parseSRTTimingLine(line string) (vttTiming string, startMS, endMS int64, ok bool) {
+func parseTimingLine(line string) (startMS, endMS int64, settings string, ok bool) {
 	arrow := strings.Index(line, "-->")
 	if arrow < 0 {
-		return "", 0, 0, false
+		return 0, 0, "", false
 	}
 	left := strings.TrimSpace(line[:arrow])
 	rightRaw := strings.TrimSpace(line[arrow+3:])
 	if left == "" || rightRaw == "" {
-		return "", 0, 0, false
+		return 0, 0, "", false
 	}
 
 	// Preserve optional WebVTT cue settings after the end timestamp.
 	right := rightRaw
-	settings := ""
 	if sp := strings.IndexAny(rightRaw, " \t"); sp >= 0 {
 		right = rightRaw[:sp]
 		settings = strings.TrimSpace(rightRaw[sp+1:])
 	}
 
-	sMS, sFmt, sOK := parseFlexibleTimestamp(left)
-	eMS, eFmt, eOK := parseFlexibleTimestamp(right)
+	sMS, _, sOK := parseFlexibleTimestamp(left)
+	eMS, _, eOK := parseFlexibleTimestamp(right)
 	if !sOK || !eOK {
-		return "", 0, 0, false
+		return 0, 0, "", false
 	}
-	timing := sFmt + " --> " + eFmt
-	if settings != "" {
-		timing += " " + settings
-	}
-	return timing, sMS, eMS, true
+	return sMS, eMS, settings, true
 }
 
 // parseFlexibleTimestamp parses HH:MM:SS,mmm, H:MM:SS.mmm, HH:MM:SS.cc, or MM:SS.mmm
@@ -617,12 +773,51 @@ func parseFlexibleTimestamp(raw string) (int64, string, bool) {
 	}
 
 	totalMS := int64(h)*3_600_000 + int64(m)*60_000 + int64(sec)*1_000 + int64(ms)
-	return totalMS, fmt.Sprintf("%02d:%02d:%02d.%03d", h, m, sec, ms), true
+	return totalMS, formatVTTTimestamp(totalMS), true
 }
 
-// --- ASS / SSA -> WebVTT ---
+func formatVTTTimestamp(ms int64) string {
+	if ms < 0 {
+		ms = 0
+	}
+	h := ms / 3_600_000
+	ms %= 3_600_000
+	m := ms / 60_000
+	ms %= 60_000
+	sec := ms / 1_000
+	rem := ms % 1_000
+	return fmt.Sprintf("%02d:%02d:%02d.%03d", h, m, sec, rem)
+}
 
-func assToWebVTT(s string) []byte {
+func formatSRTTimestamp(ms int64) string {
+	if ms < 0 {
+		ms = 0
+	}
+	h := ms / 3_600_000
+	ms %= 3_600_000
+	m := ms / 60_000
+	ms %= 60_000
+	sec := ms / 1_000
+	rem := ms % 1_000
+	return fmt.Sprintf("%02d:%02d:%02d,%03d", h, m, sec, rem)
+}
+
+func formatASSTimestamp(ms int64) string {
+	if ms < 0 {
+		ms = 0
+	}
+	h := ms / 3_600_000
+	ms %= 3_600_000
+	m := ms / 60_000
+	ms %= 60_000
+	sec := ms / 1_000
+	cs := (ms % 1_000) / 10
+	return fmt.Sprintf("%d:%02d:%02d.%02d", h, m, sec, cs)
+}
+
+// --- ASS / SSA Parsing ---
+
+func parseASSCues(s string) []subtitleCue {
 	lines := strings.Split(s, "\n")
 
 	inEvents := false
@@ -633,7 +828,7 @@ func assToWebVTT(s string) []byte {
 	numCols := 10
 	hasFormat := false
 
-	var cues []vttCue
+	var cues []subtitleCue
 
 	for _, rawLine := range lines {
 		trimmed := strings.TrimSpace(rawLine)
@@ -686,8 +881,8 @@ func assToWebVTT(s string) []byte {
 				continue
 			}
 
-			sMS, sFmt, sOK := parseFlexibleTimestamp(fields[startIdx])
-			eMS, eFmt, eOK := parseFlexibleTimestamp(fields[endIdx])
+			sMS, _, sOK := parseFlexibleTimestamp(fields[startIdx])
+			eMS, _, eOK := parseFlexibleTimestamp(fields[endIdx])
 			if !sOK || !eOK || eMS <= sMS {
 				continue
 			}
@@ -697,10 +892,9 @@ func assToWebVTT(s string) []byte {
 				continue
 			}
 
-			cues = append(cues, vttCue{
+			cues = append(cues, subtitleCue{
 				startMS:  sMS,
 				endMS:    eMS,
-				timing:   sFmt + " --> " + eFmt,
 				textLine: strings.Split(cleaned, "\n"),
 			})
 		}
@@ -713,7 +907,7 @@ func assToWebVTT(s string) []byte {
 		return cues[i].endMS < cues[j].endMS
 	})
 
-	return renderWebVTT(cues)
+	return cues
 }
 
 func splitASSDialogueFields(val string, numCols, textIdx int) []string {
@@ -801,14 +995,20 @@ func detectASSDrawingMode(tagBlock string) (drawing bool, changed bool) {
 	return drawing, changed
 }
 
-func renderWebVTT(cues []vttCue) []byte {
+func renderWebVTT(cues []subtitleCue) []byte {
 	var buf strings.Builder
 	buf.WriteString("WEBVTT\n\n")
 	for idx, cue := range cues {
 		if idx > 0 {
 			buf.WriteByte('\n')
 		}
-		buf.WriteString(cue.timing)
+		buf.WriteString(formatVTTTimestamp(cue.startMS))
+		buf.WriteString(" --> ")
+		buf.WriteString(formatVTTTimestamp(cue.endMS))
+		if cue.settings != "" {
+			buf.WriteByte(' ')
+			buf.WriteString(cue.settings)
+		}
 		buf.WriteByte('\n')
 		for _, ln := range cue.textLine {
 			buf.WriteString(ln)
@@ -816,4 +1016,256 @@ func renderWebVTT(cues []vttCue) []byte {
 		}
 	}
 	return []byte(buf.String())
+}
+
+func renderSRT(cues []subtitleCue) []byte {
+	var buf strings.Builder
+	for idx, cue := range cues {
+		if idx > 0 {
+			buf.WriteByte('\n')
+		}
+		buf.WriteString(strconv.Itoa(idx + 1))
+		buf.WriteByte('\n')
+		buf.WriteString(formatSRTTimestamp(cue.startMS))
+		buf.WriteString(" --> ")
+		buf.WriteString(formatSRTTimestamp(cue.endMS))
+		buf.WriteByte('\n')
+		for _, ln := range cue.textLine {
+			buf.WriteString(ln)
+			buf.WriteByte('\n')
+		}
+	}
+	return []byte(buf.String())
+}
+
+func renderASS(cues []subtitleCue) []byte {
+	var buf strings.Builder
+	buf.WriteString("[Script Info]\n")
+	buf.WriteString("ScriptType: v4.00+\n")
+	buf.WriteString("WrapStyle: 0\n")
+	buf.WriteString("PlayResX: 1920\n")
+	buf.WriteString("PlayResY: 1080\n\n")
+	buf.WriteString("[V4+ Styles]\n")
+	buf.WriteString("Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n")
+	buf.WriteString("Style: Default,Arial,54,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,2,1,2,10,10,30,1\n\n")
+	buf.WriteString("[Events]\n")
+	buf.WriteString("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+	for _, cue := range cues {
+		buf.WriteString("Dialogue: 0,")
+		buf.WriteString(formatASSTimestamp(cue.startMS))
+		buf.WriteByte(',')
+		buf.WriteString(formatASSTimestamp(cue.endMS))
+		buf.WriteString(",Default,,0,0,0,,")
+		buf.WriteString(strings.Join(cue.textLine, `\N`))
+		buf.WriteByte('\n')
+	}
+	return []byte(buf.String())
+}
+
+// --- Timestamp Shifting ---
+
+func shiftSRT(s string, offsetMS int64) string {
+	cues := parseSRTCues(s)
+	shifted := make([]subtitleCue, 0, len(cues))
+	for _, cue := range cues {
+		newEnd := cue.endMS - offsetMS
+		if newEnd <= 0 {
+			continue
+		}
+		newStart := cue.startMS - offsetMS
+		if newStart < 0 {
+			newStart = 0
+		}
+		cue.startMS = newStart
+		cue.endMS = newEnd
+		shifted = append(shifted, cue)
+	}
+	return string(renderSRT(shifted))
+}
+
+func shiftWebVTT(s string, offsetMS int64) string {
+	normalized := string(normalizeWebVTT(s))
+	lines := strings.Split(normalized, "\n")
+
+	var out strings.Builder
+	i := 0
+	// Emit WEBVTT header block verbatim.
+	for i < len(lines) {
+		out.WriteString(lines[i])
+		out.WriteByte('\n')
+		trimmed := strings.TrimSpace(lines[i])
+		i++
+		if trimmed == "" {
+			break
+		}
+	}
+
+	firstBlock := true
+	for i < len(lines) {
+		for i < len(lines) && strings.TrimSpace(lines[i]) == "" {
+			i++
+		}
+		if i >= len(lines) {
+			break
+		}
+
+		// Collect one blank-line-delimited block.
+		blockStart := i
+		for i < len(lines) && strings.TrimSpace(lines[i]) != "" {
+			i++
+		}
+		block := lines[blockStart:i]
+		if len(block) == 0 {
+			continue
+		}
+
+		firstTrimmed := strings.TrimSpace(block[0])
+		if isVTTMetadataBlockStart(firstTrimmed) {
+			if !firstBlock {
+				out.WriteByte('\n')
+			}
+			firstBlock = false
+			for _, ln := range block {
+				out.WriteString(ln)
+				out.WriteByte('\n')
+			}
+			continue
+		}
+
+		timingIdx := -1
+		var startMS, endMS int64
+		var settings string
+		if sMS, eMS, set, ok := parseTimingLine(block[0]); ok {
+			timingIdx = 0
+			startMS, endMS, settings = sMS, eMS, set
+		} else if len(block) > 1 {
+			if sMS, eMS, set, ok := parseTimingLine(block[1]); ok {
+				timingIdx = 1
+				startMS, endMS, settings = sMS, eMS, set
+			}
+		}
+
+		if timingIdx < 0 {
+			continue
+		}
+		newEnd := endMS - offsetMS
+		if newEnd <= 0 {
+			continue
+		}
+		newStart := startMS - offsetMS
+		if newStart < 0 {
+			newStart = 0
+		}
+
+		if !firstBlock {
+			out.WriteByte('\n')
+		}
+		firstBlock = false
+		if timingIdx == 1 {
+			out.WriteString(block[0])
+			out.WriteByte('\n')
+		}
+		out.WriteString(formatVTTTimestamp(newStart))
+		out.WriteString(" --> ")
+		out.WriteString(formatVTTTimestamp(newEnd))
+		if settings != "" {
+			out.WriteByte(' ')
+			out.WriteString(settings)
+		}
+		out.WriteByte('\n')
+		for _, ln := range block[timingIdx+1:] {
+			out.WriteString(ln)
+			out.WriteByte('\n')
+		}
+	}
+
+	return out.String()
+}
+
+func shiftASS(s string, offsetMS int64) string {
+	lines := strings.Split(s, "\n")
+	inEvents := false
+	startIdx := 1
+	endIdx := 2
+	textIdx := 9
+	numCols := 10
+
+	outLines := make([]string, 0, len(lines))
+	for _, rawLine := range lines {
+		trimmed := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			inEvents = strings.EqualFold(trimmed, "[Events]")
+			outLines = append(outLines, rawLine)
+			continue
+		}
+		if !inEvents || trimmed == "" || strings.HasPrefix(trimmed, ";") {
+			outLines = append(outLines, rawLine)
+			continue
+		}
+
+		colon := strings.IndexByte(rawLine, ':')
+		if colon <= 0 {
+			outLines = append(outLines, rawLine)
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(rawLine[:colon]))
+		prefix := rawLine[:colon+1]
+		afterColon := rawLine[colon+1:]
+		leadingWS := ""
+		trimmedAfter := strings.TrimLeft(afterColon, " \t")
+		if len(trimmedAfter) < len(afterColon) {
+			leadingWS = afterColon[:len(afterColon)-len(trimmedAfter)]
+		}
+
+		switch key {
+		case "format":
+			cols := strings.Split(trimmedAfter, ",")
+			sIdx, eIdx, tIdx := -1, -1, -1
+			for idx, col := range cols {
+				switch strings.ToLower(strings.TrimSpace(col)) {
+				case "start":
+					sIdx = idx
+				case "end":
+					eIdx = idx
+				case "text":
+					tIdx = idx
+				}
+			}
+			if sIdx >= 0 && eIdx >= 0 && tIdx >= 0 {
+				startIdx = sIdx
+				endIdx = eIdx
+				textIdx = tIdx
+				numCols = len(cols)
+			}
+			outLines = append(outLines, rawLine)
+
+		case "dialogue":
+			fields := splitASSDialogueFields(trimmedAfter, numCols, textIdx)
+			if len(fields) <= startIdx || len(fields) <= endIdx || len(fields) <= textIdx {
+				outLines = append(outLines, rawLine)
+				continue
+			}
+			sMS, _, sOK := parseFlexibleTimestamp(fields[startIdx])
+			eMS, _, eOK := parseFlexibleTimestamp(fields[endIdx])
+			if !sOK || !eOK {
+				outLines = append(outLines, rawLine)
+				continue
+			}
+			newEnd := eMS - offsetMS
+			if newEnd <= 0 {
+				continue
+			}
+			newStart := sMS - offsetMS
+			if newStart < 0 {
+				newStart = 0
+			}
+			fields[startIdx] = formatASSTimestamp(newStart)
+			fields[endIdx] = formatASSTimestamp(newEnd)
+			outLines = append(outLines, prefix+leadingWS+strings.Join(fields, ","))
+
+		default:
+			outLines = append(outLines, rawLine)
+		}
+	}
+	return strings.Join(outLines, "\n")
 }

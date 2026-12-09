@@ -73,9 +73,17 @@ type embyCodecProfile struct {
 	Conditions []embyProfileCondition `json:"Conditions"`
 }
 
+type embyContainerProfile struct {
+	Type       string                 `json:"Type"`
+	Container  string                 `json:"Container"`
+	Conditions []embyProfileCondition `json:"Conditions"`
+}
+
 type embySubtitleProfile struct {
-	Format string `json:"Format"`
-	Method string `json:"Method"`
+	Format    string `json:"Format"`
+	Method    string `json:"Method"`
+	Language  string `json:"Language,omitempty"`
+	Container string `json:"Container,omitempty"`
 }
 
 type embyDeviceProfile struct {
@@ -84,6 +92,7 @@ type embyDeviceProfile struct {
 	MaxStaticBitrate    int64                    `json:"MaxStaticBitrate"`
 	DirectPlayProfiles  []embyDirectPlayProfile  `json:"DirectPlayProfiles"`
 	TranscodingProfiles []embyTranscodingProfile `json:"TranscodingProfiles"`
+	ContainerProfiles   []embyContainerProfile   `json:"ContainerProfiles"`
 	CodecProfiles       []embyCodecProfile       `json:"CodecProfiles"`
 	SubtitleProfiles    []embySubtitleProfile    `json:"SubtitleProfiles"`
 }
@@ -374,14 +383,25 @@ func translateDeviceProfile(dp *embyDeviceProfile, req playbackInfoRequest) play
 		cap.PreferCMAFHLS = true
 	}
 
-	// Parse CodecProfiles conditions (resolution, bit depth, HDR/DV, audio channels).
+	// Parse ContainerProfiles constraints (container/codec exclusions and limits).
+	var globalDenials codecDenials
+	for _, cp := range dp.ContainerProfiles {
+		if cp.Type != "" && !strings.EqualFold(cp.Type, "Video") {
+			continue
+		}
+		applyContainerProfile(&cap, cp, &globalDenials)
+	}
+
+	// Parse CodecProfiles conditions (resolution, bit depth, level, profile, bitrate,
+	// interlaced, HDR/DV, NotEquals exclusions, audio channels/bitrate).
 	// Codec-specific profiles populate VideoConstraints/AudioConstraints so limits on
 	// one codec (e.g. H.264 1080p 8-bit SDR) never leak onto another (e.g. 4K HEVC HDR).
+	codecDenialMap := make(map[string]*codecDenials)
 	for _, cp := range dp.CodecProfiles {
 		codecs := appendSplitLower(nil, cp.Codec)
 		if len(codecs) == 0 {
 			for _, cond := range cp.Conditions {
-				applyGlobalCodecCondition(&cap, cond)
+				applyGlobalCodecCondition(&cap, cond, &globalDenials)
 			}
 			continue
 		}
@@ -409,18 +429,29 @@ func translateDeviceProfile(dp *embyDeviceProfile, req playbackInfoRequest) play
 				continue
 			}
 			constraint := target[norm]
+			denials := codecDenialMap[norm]
+			if denials == nil {
+				denials = &codecDenials{}
+				codecDenialMap[norm] = denials
+			}
 			for _, cond := range cp.Conditions {
-				applyCodecCondition(&constraint, cond)
+				applyCodecCondition(&constraint, &cap, norm, cond, denials)
 			}
 			target[norm] = constraint
 		}
 	}
 
-	// Parse SubtitleProfiles for client-side ASS / PGS / VTT capabilities.
+	// Parse SubtitleProfiles for client-side ASS / PGS / VTT capabilities,
+	// honoring Method, Format, Language, and Container.
 	for _, sp := range dp.SubtitleProfiles {
 		method := strings.ToLower(strings.TrimSpace(sp.Method))
 		if method != "external" && method != "embed" && method != "hls" {
 			continue
+		}
+		if method == "embed" && strings.TrimSpace(sp.Container) != "" && len(cap.Containers) > 0 {
+			if !containerListOverlaps(sp.Container, cap.Containers) {
+				continue
+			}
 		}
 		switch strings.ToLower(strings.TrimSpace(sp.Format)) {
 		case "ass", "ssa":
@@ -509,7 +540,7 @@ func buildPlannedMediaSource(
 		Name:         label,
 		RunTimeTicks: msToTicks(asset.DurationMS),
 		Bitrate:      asset.BitrateBPS,
-		MediaStreams: buildEmbyMediaStreams(itemID, asset.ID, asset.Streams, &plan, subProfiles, subToken),
+		MediaStreams: buildEmbyMediaStreams(itemID, asset.ID, asset.Container, asset.Streams, &plan, subProfiles, subToken),
 	}
 	if plan.SelectedAudioIdx >= 0 {
 		idx := plan.SelectedAudioIdx
@@ -569,6 +600,7 @@ func buildPlannedMediaSource(
 func buildEmbyMediaStreams(
 	itemID int64,
 	assetID int64,
+	container string,
 	streams []catalog.MediaStream,
 	plan *playback.MediaPlan,
 	subProfiles []embySubtitleProfile,
@@ -607,7 +639,7 @@ func buildEmbyMediaStreams(
 				dto.DeliveryMethod = "Encode"
 			} else if st.BlobKey != "" {
 				dto.DeliveryMethod = "External"
-				fmtExt := chooseExternalSubtitleFormat(st.Codec, subProfiles)
+				fmtExt := chooseExternalSubtitleFormat(st.Codec, st.Language, container, subProfiles)
 				deliveryURL := fmt.Sprintf("/emby/Videos/%s/%s/Subtitles/%d/Stream.%s", itemHex, assetHex, st.StreamIndex, fmtExt)
 				if escapedSubTok != "" {
 					deliveryURL += "?" + ticket.QueryParam + "=" + escapedSubTok
@@ -675,11 +707,55 @@ func (a *Adapter) handleVideoStream(w http.ResponseWriter, r *http.Request) {
 }
 
 // DELETE /emby/Videos/ActiveEncodings
-func (a *Adapter) handleDeleteActiveEncodings(w http.ResponseWriter, _ *http.Request) {
+func (a *Adapter) handleDeleteActiveEncodings(w http.ResponseWriter, r *http.Request) {
+	principal, ok := principalFromContext(r.Context())
+	if !ok {
+		writeEmbyError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	q := r.URL.Query()
+	targetSessionID := principal.SessionID
+
+	if rawPlaySessionID := strings.TrimSpace(queryParam(q, "PlaySessionId")); rawPlaySessionID != "" {
+		if parsedID, err := idcodec.ParseFlexibleID(rawPlaySessionID); err == nil && parsedID > 0 {
+			if !a.canControlSession(principal, parsedID) {
+				writeEmbyError(w, http.StatusForbidden, "cannot cancel another user's encoding session")
+				return
+			}
+			targetSessionID = parsedID
+		}
+	} else if rawDeviceID := strings.TrimSpace(queryParam(q, "DeviceId")); rawDeviceID != "" && !strings.EqualFold(rawDeviceID, principal.DeviceID) {
+		var matchedOwn int64
+		var matchedOther int64
+		a.remoteMu.RLock()
+		for sid, rc := range a.remoteCaps {
+			if !strings.EqualFold(rc.DeviceID, rawDeviceID) {
+				continue
+			}
+			if rc.UserID == principal.User.ID || principal.User.IsAdmin() {
+				matchedOwn = sid
+				break
+			}
+			matchedOther = sid
+		}
+		a.remoteMu.RUnlock()
+
+		if matchedOwn > 0 {
+			targetSessionID = matchedOwn
+		} else if matchedOther > 0 {
+			writeEmbyError(w, http.StatusForbidden, "cannot cancel another user's encoding session")
+			return
+		}
+	}
+
+	if a.releaseSession != nil && targetSessionID > 0 {
+		a.releaseSession(targetSessionID)
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// GET /emby/Items/{itemId}/Images/{imageType}
+// GET/HEAD /emby/Items/{itemId}/Images/{imageType}
 func (a *Adapter) handleItemImage(w http.ResponseWriter, r *http.Request) {
 	if a.catalog == nil || a.mediaPlane == nil {
 		writeEmbyError(w, http.StatusServiceUnavailable, "media service unavailable")
@@ -725,6 +801,12 @@ func (a *Adapter) handleItemImage(w http.ResponseWriter, r *http.Request) {
 	}
 	if blobKey == "" {
 		writeEmbyError(w, http.StatusNotFound, "image not found")
+		return
+	}
+
+	maxW, maxH, quality := parseImageResizeParams(r)
+	if maxW > 0 || maxH > 0 {
+		a.serveResizedImage(w, r, blobKey, maxW, maxH, quality)
 		return
 	}
 
@@ -1069,6 +1151,11 @@ type capabilitiesRequest struct {
 // GET /emby/Sessions
 func (a *Adapter) handleGetSessions(w http.ResponseWriter, r *http.Request) {
 	principal, _ := principalFromContext(r.Context())
+	out := a.collectAuthorizedSessions(r.Context(), principal)
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (a *Adapter) collectAuthorizedSessions(ctx context.Context, principal identity.Principal) []sessionInfoDto {
 	now := a.now().UTC()
 	access := userAccessFromUser(principal.User)
 
@@ -1099,7 +1186,7 @@ func (a *Adapter) handleGetSessions(w http.ResponseWriter, r *http.Request) {
 			}
 			a.applyRemoteCaps(&dto, st.SessionID)
 			if a.catalog != nil && st.ItemID > 0 {
-				if summary, err := a.catalog.GetItemSummary(r.Context(), access, st.ItemID); err == nil {
+				if summary, err := a.catalog.GetItemSummary(ctx, access, st.ItemID); err == nil {
 					itemDto := a.toBaseItemDtoFromSummary(&summary, requestedFields{})
 					dto.NowPlayingItem = &itemDto
 				}
@@ -1132,7 +1219,7 @@ func (a *Adapter) handleGetSessions(w http.ResponseWriter, r *http.Request) {
 	}
 	a.remoteMu.RUnlock()
 
-	writeJSON(w, http.StatusOK, out)
+	return out
 }
 
 func (a *Adapter) applyRemoteCaps(dto *sessionInfoDto, sessionID int64) {
@@ -1214,12 +1301,32 @@ func (a *Adapter) handleRemotePlayCommand(w http.ResponseWriter, r *http.Request
 		writeEmbyError(w, http.StatusForbidden, "cannot control another user's session")
 		return
 	}
+
+	var seekTicks *int64
+	if rawSeek := strings.TrimSpace(queryParam(r.URL.Query(), "SeekPositionTicks")); rawSeek != "" {
+		if v, err := strconv.ParseInt(rawSeek, 10, 64); err == nil && v >= 0 {
+			seekTicks = &v
+		}
+	}
+	if seekTicks == nil && r.Body != nil {
+		var body struct {
+			SeekPositionTicks *int64 `json:"SeekPositionTicks"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err == nil && body.SeekPositionTicks != nil && *body.SeekPositionTicks >= 0 {
+			seekTicks = body.SeekPositionTicks
+		}
+	}
+
 	if a.eventBus != nil {
 		_ = a.eventBus.Publish(r.Context(), topicEmbyRemoteControl, remoteControlBusMsg{
-			Kind:      "command",
-			SessionID: sessionID,
-			Command:   command,
+			Kind:              "command",
+			SessionID:         sessionID,
+			Command:           command,
+			SeekPositionTicks: seekTicks,
+			ControllingUserID: principal.User.ID,
 		})
+	} else {
+		a.pushPlaystateCommand(sessionID, command, seekTicks, principal.User.ID)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -1331,93 +1438,524 @@ func normalizeEmbyCodec(codec string) string {
 	}
 }
 
-func applyCodecCondition(dst *playback.CodecConstraint, cond embyProfileCondition) {
-	prop := strings.ToLower(strings.TrimSpace(cond.Property))
-	op := strings.ToLower(strings.TrimSpace(cond.Condition))
-	val := strings.TrimSpace(cond.Value)
-	switch prop {
-	case "width":
-		if op == "lessthanequal" {
-			if w := parsePositiveInt(val); w > 0 && (dst.MaxWidth == 0 || w < dst.MaxWidth) {
-				dst.MaxWidth = w
+type codecDenials struct {
+	denyHDR   bool
+	denyDV    bool
+	deny10Bit bool
+}
+
+func applyContainerProfile(cap *playback.ClientCapability, cp embyContainerProfile, denials *codecDenials) {
+	rawContainers := appendSplitLower(nil, cp.Container)
+	normContainers := make([]string, 0, len(rawContainers))
+	for _, c := range rawContainers {
+		if nc := normalizeEmbyContainer(c); nc != "" {
+			normContainers = appendUnique(normContainers, nc)
+		}
+	}
+
+	for _, cond := range cp.Conditions {
+		prop := strings.ToLower(strings.TrimSpace(cond.Property))
+		op := strings.ToLower(strings.TrimSpace(cond.Condition))
+		val := strings.TrimSpace(cond.Value)
+
+		switch {
+		case prop == "container" && op == "notequals":
+			excluded := splitPipeOrCommaLower(val)
+			excludeContainersFromCap(cap, excluded)
+
+		case prop == "videocodec" && op == "notequals":
+			excluded := splitPipeOrCommaLower(val)
+			excludeVideoCodecsFromCap(cap, normContainers, excluded)
+
+		case prop == "audiocodec" && op == "notequals":
+			excluded := splitPipeOrCommaLower(val)
+			excludeAudioCodecsFromCap(cap, normContainers, excluded)
+
+		default:
+			if len(normContainers) == 0 || len(cap.Containers) == 0 || containerListOverlaps(cp.Container, cap.Containers) {
+				applyGlobalCodecCondition(cap, cond, denials)
 			}
-		}
-	case "height":
-		if op == "lessthanequal" {
-			if h := parsePositiveInt(val); h > 0 && (dst.MaxHeight == 0 || h < dst.MaxHeight) {
-				dst.MaxHeight = h
-			}
-		}
-	case "audiochannels":
-		if op == "lessthanequal" {
-			if ch := parsePositiveInt(val); ch > 0 && (dst.MaxAudioChannels == 0 || ch < dst.MaxAudioChannels) {
-				dst.MaxAudioChannels = ch
-			}
-		}
-	case "videobitdepth":
-		bd := parseConditionMaxInt(op, val)
-		if bd > 0 && (dst.MaxBitDepth == 0 || bd < dst.MaxBitDepth) {
-			dst.MaxBitDepth = bd
-		}
-	case "videorangetype":
-		if op == "notequals" {
-			return
-		}
-		upper := strings.ToUpper(val)
-		if strings.Contains(upper, "HDR") || strings.Contains(upper, "HLG") {
-			dst.SupportsHDR = true
-		}
-		if strings.Contains(upper, "DOVI") || strings.Contains(upper, "DOLBY") {
-			dst.SupportsDV = true
 		}
 	}
 }
 
-func applyGlobalCodecCondition(cap *playback.ClientCapability, cond embyProfileCondition) {
+func containerListOverlaps(csv string, active []string) bool {
+	for _, tok := range strings.FieldsFunc(csv, func(r rune) bool { return r == ',' || r == '|' }) {
+		nc := normalizeEmbyContainer(tok)
+		if nc == "" {
+			continue
+		}
+		if nc == "*" {
+			return true
+		}
+		for _, a := range active {
+			if normalizeEmbyContainer(a) == nc {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func splitPipeOrCommaLower(raw string) []string {
+	var out []string
+	for _, tok := range strings.FieldsFunc(raw, func(r rune) bool { return r == '|' || r == ',' }) {
+		if s := strings.ToLower(strings.TrimSpace(tok)); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func excludeContainersFromCap(cap *playback.ClientCapability, excluded []string) {
+	if len(excluded) == 0 {
+		return
+	}
+	isExcluded := func(c string) bool {
+		nc := normalizeEmbyContainer(c)
+		for _, ex := range excluded {
+			if normalizeEmbyContainer(ex) == nc {
+				return true
+			}
+		}
+		return false
+	}
+	filtered := cap.Containers[:0]
+	for _, c := range cap.Containers {
+		if !isExcluded(c) {
+			filtered = append(filtered, c)
+		}
+	}
+	cap.Containers = filtered
+
+	keptProfiles := cap.DirectPlayProfiles[:0]
+	for _, prof := range cap.DirectPlayProfiles {
+		keptCont := prof.Containers[:0]
+		for _, c := range prof.Containers {
+			if !isExcluded(c) {
+				keptCont = append(keptCont, c)
+			}
+		}
+		prof.Containers = keptCont
+		if len(prof.Containers) > 0 {
+			keptProfiles = append(keptProfiles, prof)
+		}
+	}
+	cap.DirectPlayProfiles = keptProfiles
+}
+
+func excludeVideoCodecsFromCap(cap *playback.ClientCapability, scopeContainers, excluded []string) {
+	if len(excluded) == 0 {
+		return
+	}
+	isExcluded := func(c string) bool {
+		nc := normalizeEmbyCodec(c)
+		for _, ex := range excluded {
+			if normalizeEmbyCodec(ex) == nc {
+				return true
+			}
+		}
+		return false
+	}
+	if len(scopeContainers) == 0 {
+		filtered := cap.VideoCodecs[:0]
+		for _, c := range cap.VideoCodecs {
+			if !isExcluded(c) {
+				filtered = append(filtered, c)
+			}
+		}
+		cap.VideoCodecs = filtered
+	}
+	for i := range cap.DirectPlayProfiles {
+		if len(scopeContainers) > 0 && !profileHasAnyContainer(cap.DirectPlayProfiles[i].Containers, scopeContainers) {
+			continue
+		}
+		kept := cap.DirectPlayProfiles[i].VideoCodecs[:0]
+		for _, c := range cap.DirectPlayProfiles[i].VideoCodecs {
+			if !isExcluded(c) {
+				kept = append(kept, c)
+			}
+		}
+		cap.DirectPlayProfiles[i].VideoCodecs = kept
+	}
+}
+
+func excludeAudioCodecsFromCap(cap *playback.ClientCapability, scopeContainers, excluded []string) {
+	if len(excluded) == 0 {
+		return
+	}
+	isExcluded := func(c string) bool {
+		nc := normalizeEmbyCodec(c)
+		for _, ex := range excluded {
+			if normalizeEmbyCodec(ex) == nc {
+				return true
+			}
+		}
+		return false
+	}
+	if len(scopeContainers) == 0 {
+		filtered := cap.AudioCodecs[:0]
+		for _, c := range cap.AudioCodecs {
+			if !isExcluded(c) {
+				filtered = append(filtered, c)
+			}
+		}
+		cap.AudioCodecs = filtered
+	}
+	for i := range cap.DirectPlayProfiles {
+		if len(scopeContainers) > 0 && !profileHasAnyContainer(cap.DirectPlayProfiles[i].Containers, scopeContainers) {
+			continue
+		}
+		kept := cap.DirectPlayProfiles[i].AudioCodecs[:0]
+		for _, c := range cap.DirectPlayProfiles[i].AudioCodecs {
+			if !isExcluded(c) {
+				kept = append(kept, c)
+			}
+		}
+		cap.DirectPlayProfiles[i].AudioCodecs = kept
+	}
+}
+
+func profileHasAnyContainer(profContainers, scopeContainers []string) bool {
+	for _, pc := range profContainers {
+		npc := normalizeEmbyContainer(pc)
+		for _, sc := range scopeContainers {
+			if npc == sc {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func applyCodecCondition(dst *playback.CodecConstraint, cap *playback.ClientCapability, codec string, cond embyProfileCondition, denials *codecDenials) {
 	prop := strings.ToLower(strings.TrimSpace(cond.Property))
 	op := strings.ToLower(strings.TrimSpace(cond.Condition))
 	val := strings.TrimSpace(cond.Value)
 	switch prop {
 	case "width":
-		if op == "lessthanequal" {
-			if w := parsePositiveInt(val); w > 0 && (cap.MaxWidth == 0 || w < cap.MaxWidth) {
-				cap.MaxWidth = w
-			}
+		if w := parseConditionUpperBound(op, val); w > 0 && (dst.MaxWidth == 0 || w < dst.MaxWidth) {
+			dst.MaxWidth = w
 		}
 	case "height":
-		if op == "lessthanequal" {
-			if h := parsePositiveInt(val); h > 0 && (cap.MaxHeight == 0 || h < cap.MaxHeight) {
-				cap.MaxHeight = h
-			}
+		if h := parseConditionUpperBound(op, val); h > 0 && (dst.MaxHeight == 0 || h < dst.MaxHeight) {
+			dst.MaxHeight = h
 		}
 	case "audiochannels":
-		if op == "lessthanequal" {
-			if ch := parsePositiveInt(val); ch > 0 && (cap.MaxAudioChannels == 0 || ch < cap.MaxAudioChannels) {
-				cap.MaxAudioChannels = ch
+		if ch := parseConditionUpperBound(op, val); ch > 0 && (dst.MaxAudioChannels == 0 || ch < dst.MaxAudioChannels) {
+			dst.MaxAudioChannels = ch
+		} else if op == "notequals" {
+			for _, tok := range splitPipeOrCommaLower(val) {
+				if v := parsePositiveInt(tok); v == 8 && (dst.MaxAudioChannels == 0 || dst.MaxAudioChannels > 6) {
+					dst.MaxAudioChannels = 6
+				}
 			}
 		}
 	case "videobitdepth":
-		if bd := parseConditionMaxInt(op, val); bd >= 10 {
-			cap.Supports10Bit = true
-		}
-	case "videorangetype":
 		if op == "notequals" {
+			if excludesBitDepth10(val) {
+				denials.deny10Bit = true
+				if dst.MaxBitDepth == 0 || dst.MaxBitDepth > 8 {
+					dst.MaxBitDepth = 8
+				}
+			}
 			return
 		}
-		upper := strings.ToUpper(val)
-		if strings.Contains(upper, "HDR") || strings.Contains(upper, "HLG") {
-			cap.SupportsHDR = true
+		bd := parseConditionMaxInt(op, val)
+		if bd > 0 {
+			if bd < 10 {
+				denials.deny10Bit = true
+			}
+			if dst.MaxBitDepth == 0 || bd < dst.MaxBitDepth {
+				dst.MaxBitDepth = bd
+			}
 		}
-		if strings.Contains(upper, "DOVI") || strings.Contains(upper, "DOLBY") {
-			cap.SupportsDV = true
+	case "videolevel":
+		if maxW, maxH, ok := parseVideoLevelResolutionCeiling(codec, op, val); ok {
+			if maxW > 0 && (dst.MaxWidth == 0 || maxW < dst.MaxWidth) {
+				dst.MaxWidth = maxW
+			}
+			if maxH > 0 && (dst.MaxHeight == 0 || maxH < dst.MaxHeight) {
+				dst.MaxHeight = maxH
+			}
+		}
+	case "videoprofile":
+		switch op {
+		case "equals", "equalsany":
+			if profileListAllows10Bit(val) {
+				if !denials.deny10Bit && dst.MaxBitDepth == 0 {
+					dst.MaxBitDepth = 10
+				}
+			} else if strings.TrimSpace(val) != "" {
+				denials.deny10Bit = true
+				if dst.MaxBitDepth == 0 || dst.MaxBitDepth > 8 {
+					dst.MaxBitDepth = 8
+				}
+			}
+		case "notequals":
+			if profileListAllows10Bit(val) {
+				denials.deny10Bit = true
+				if dst.MaxBitDepth == 0 || dst.MaxBitDepth > 8 {
+					dst.MaxBitDepth = 8
+				}
+			}
+		}
+	case "videobitrate":
+		if bps := parseConditionUpperBoundInt64(op, val); bps > 0 {
+			cap.MaxBitrateBPS = minPositiveInt64(cap.MaxBitrateBPS, bps)
+		}
+	case "audiobitrate":
+		if bps := parseConditionUpperBoundInt64(op, val); bps > 0 {
+			if ch := audioChannelsForBitrate(bps); ch > 0 && (dst.MaxAudioChannels == 0 || ch < dst.MaxAudioChannels) {
+				dst.MaxAudioChannels = ch
+			}
+		}
+	case "isinterlaced":
+		// Progressive-only enforcement is handled by playback.Plan (interlaced video
+		// always transcodes); parse cleanly without short-circuiting.
+	case "videorangetype":
+		applyVideoRangeCondition(&dst.SupportsHDR, &dst.SupportsDV, op, val, denials)
+	}
+}
+
+func applyGlobalCodecCondition(cap *playback.ClientCapability, cond embyProfileCondition, denials *codecDenials) {
+	prop := strings.ToLower(strings.TrimSpace(cond.Property))
+	op := strings.ToLower(strings.TrimSpace(cond.Condition))
+	val := strings.TrimSpace(cond.Value)
+	switch prop {
+	case "width":
+		if w := parseConditionUpperBound(op, val); w > 0 && (cap.MaxWidth == 0 || w < cap.MaxWidth) {
+			cap.MaxWidth = w
+		}
+	case "height":
+		if h := parseConditionUpperBound(op, val); h > 0 && (cap.MaxHeight == 0 || h < cap.MaxHeight) {
+			cap.MaxHeight = h
+		}
+	case "audiochannels":
+		if ch := parseConditionUpperBound(op, val); ch > 0 && (cap.MaxAudioChannels == 0 || ch < cap.MaxAudioChannels) {
+			cap.MaxAudioChannels = ch
+		} else if op == "notequals" {
+			for _, tok := range splitPipeOrCommaLower(val) {
+				if v := parsePositiveInt(tok); v == 8 && (cap.MaxAudioChannels == 0 || cap.MaxAudioChannels > 6) {
+					cap.MaxAudioChannels = 6
+				}
+			}
+		}
+	case "videobitdepth":
+		if op == "notequals" {
+			if excludesBitDepth10(val) {
+				denials.deny10Bit = true
+				cap.Supports10Bit = false
+			}
+			return
+		}
+		if bd := parseConditionMaxInt(op, val); bd > 0 {
+			if bd >= 10 && !denials.deny10Bit {
+				cap.Supports10Bit = true
+			} else if bd < 10 {
+				denials.deny10Bit = true
+				cap.Supports10Bit = false
+			}
+		}
+	case "videolevel":
+		if maxW, maxH, ok := parseVideoLevelResolutionCeiling("h264", op, val); ok {
+			if maxW > 0 && (cap.MaxWidth == 0 || maxW < cap.MaxWidth) {
+				cap.MaxWidth = maxW
+			}
+			if maxH > 0 && (cap.MaxHeight == 0 || maxH < cap.MaxHeight) {
+				cap.MaxHeight = maxH
+			}
+		}
+	case "videoprofile":
+		switch op {
+		case "equals", "equalsany":
+			if profileListAllows10Bit(val) && !denials.deny10Bit {
+				cap.Supports10Bit = true
+			} else if strings.TrimSpace(val) != "" {
+				denials.deny10Bit = true
+				cap.Supports10Bit = false
+			}
+		case "notequals":
+			if profileListAllows10Bit(val) {
+				denials.deny10Bit = true
+				cap.Supports10Bit = false
+			}
+		}
+	case "videobitrate":
+		if bps := parseConditionUpperBoundInt64(op, val); bps > 0 {
+			cap.MaxBitrateBPS = minPositiveInt64(cap.MaxBitrateBPS, bps)
+		}
+	case "audiobitrate":
+		if bps := parseConditionUpperBoundInt64(op, val); bps > 0 {
+			if ch := audioChannelsForBitrate(bps); ch > 0 && (cap.MaxAudioChannels == 0 || ch < cap.MaxAudioChannels) {
+				cap.MaxAudioChannels = ch
+			}
+		}
+	case "isinterlaced":
+		// Progressive-only enforcement is handled by playback.Plan.
+	case "videorangetype":
+		applyVideoRangeCondition(&cap.SupportsHDR, &cap.SupportsDV, op, val, denials)
+	}
+}
+
+func applyVideoRangeCondition(supportsHDR, supportsDV *bool, op, val string, denials *codecDenials) {
+	if op == "notequals" {
+		for _, tok := range strings.FieldsFunc(strings.ToUpper(val), func(r rune) bool { return r == '|' || r == ',' }) {
+			t := strings.TrimSpace(tok)
+			if t == "" {
+				continue
+			}
+			isDV := strings.Contains(t, "DOVI") || strings.Contains(t, "DOLBY")
+			if isDV {
+				*supportsDV = false
+				denials.denyDV = true
+				continue
+			}
+			if strings.Contains(t, "HDR") || strings.Contains(t, "HLG") || strings.Contains(t, "PQ") {
+				*supportsHDR = false
+				denials.denyHDR = true
+			}
+		}
+		return
+	}
+	upper := strings.ToUpper(val)
+	if (strings.Contains(upper, "HDR") || strings.Contains(upper, "HLG") || strings.Contains(upper, "PQ")) && !denials.denyHDR {
+		*supportsHDR = true
+	}
+	if (strings.Contains(upper, "DOVI") || strings.Contains(upper, "DOLBY")) && !denials.denyDV {
+		*supportsDV = true
+	}
+}
+
+func excludesBitDepth10(val string) bool {
+	for _, tok := range splitPipeOrCommaLower(val) {
+		if parsePositiveInt(tok) >= 10 {
+			return true
 		}
 	}
+	return false
+}
+
+func profileListAllows10Bit(val string) bool {
+	for _, tok := range splitPipeOrCommaLower(val) {
+		if strings.Contains(tok, "10") || strings.Contains(tok, "rext") || tok == "profile 1" || tok == "profile 2" {
+			return true
+		}
+	}
+	return false
+}
+
+func audioChannelsForBitrate(bps int64) int {
+	switch {
+	case bps <= 192_000:
+		return 2
+	case bps <= 384_000:
+		return 6
+	default:
+		return 0
+	}
+}
+
+func parseVideoLevelResolutionCeiling(codec, op, val string) (maxW, maxH int, ok bool) {
+	if op != "lessthanequal" && op != "lessthan" && op != "equals" && op != "equalsany" {
+		return 0, 0, false
+	}
+	maxLvl := 0
+	for _, tok := range strings.FieldsFunc(val, func(r rune) bool { return r == '|' || r == ',' }) {
+		lvl := parseVideoLevelInt(codec, strings.TrimSpace(tok))
+		if lvl > maxLvl {
+			maxLvl = lvl
+		}
+	}
+	if maxLvl <= 0 {
+		return 0, 0, false
+	}
+	if op == "lessthan" && maxLvl > 1 {
+		maxLvl--
+	}
+
+	switch normalizeEmbyCodec(codec) {
+	case "hevc":
+		switch {
+		case maxLvl <= 93:
+			return 1280, 720, true
+		case maxLvl <= 123:
+			return 1920, 1080, true
+		case maxLvl <= 153:
+			return 3840, 2160, true
+		default:
+			return 0, 0, false
+		}
+	default: // h264 and generic
+		switch {
+		case maxLvl <= 30:
+			return 720, 576, true
+		case maxLvl <= 31:
+			return 1280, 720, true
+		case maxLvl <= 42:
+			return 1920, 1080, true
+		case maxLvl <= 52:
+			return 3840, 2160, true
+		default:
+			return 0, 0, false
+		}
+	}
+}
+
+func parseVideoLevelInt(codec, raw string) int {
+	if raw == "" {
+		return 0
+	}
+	if strings.Contains(raw, ".") {
+		f, err := strconv.ParseFloat(raw, 64)
+		if err != nil || f <= 0 {
+			return 0
+		}
+		if normalizeEmbyCodec(codec) == "hevc" {
+			return int(f*30 + 0.5)
+		}
+		return int(f*10 + 0.5)
+	}
+	return parsePositiveInt(raw)
+}
+
+func parseConditionUpperBound(op, val string) int {
+	switch op {
+	case "lessthanequal":
+		return parsePositiveInt(val)
+	case "lessthan":
+		if v := parsePositiveInt(val); v > 1 {
+			return v - 1
+		}
+		return 0
+	default:
+		return 0
+	}
+}
+
+func parseConditionUpperBoundInt64(op, val string) int64 {
+	if op != "lessthanequal" && op != "lessthan" {
+		return 0
+	}
+	v, err := strconv.ParseInt(strings.TrimSpace(val), 10, 64)
+	if err != nil || v <= 0 {
+		return 0
+	}
+	if op == "lessthan" && v > 1 {
+		return v - 1
+	}
+	return v
 }
 
 func parseConditionMaxInt(op, val string) int {
 	switch op {
 	case "lessthanequal":
 		return parsePositiveInt(val)
+	case "lessthan":
+		if v := parsePositiveInt(val); v > 1 {
+			return v - 1
+		}
+		return 0
 	case "equals", "equalsany":
 		maxVal := 0
 		for _, part := range strings.Split(val, "|") {

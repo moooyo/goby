@@ -39,12 +39,14 @@ func (a *Adapter) handleVideoSubtitle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var startPosTicks int64
 	if rawStart := strings.TrimSpace(r.PathValue("startPosTicks")); rawStart != "" {
 		v, err := strconv.ParseInt(rawStart, 10, 64)
 		if err != nil || v < 0 {
 			writeEmbyError(w, http.StatusBadRequest, "invalid startPosTicks")
 			return
 		}
+		startPosTicks = v
 	}
 
 	access, status, msg := a.authenticateSubtitleRequest(r)
@@ -89,33 +91,33 @@ func (a *Adapter) handleVideoSubtitle(w http.ResponseWriter, r *http.Request) {
 
 	reqFmt := normalizeSubtitleCodec(format)
 	srcCodec := normalizeSubtitleCodec(subStream.Codec)
+	if srcCodec == "" {
+		srcCodec = reqFmt
+	}
 
-	var (
-		out         []byte
-		contentType string
-	)
-	switch {
-	case reqFmt == "vtt":
-		if srcCodec == "" {
-			srcCodec = "vtt"
+	var out []byte
+	switch reqFmt {
+	case "vtt", "srt", "ass", "ssa":
+		if reqFmt == srcCodec && reqFmt != "vtt" {
+			out = raw
+		} else {
+			converted, convErr := subtitle.Convert(srcCodec, reqFmt, raw)
+			if convErr != nil {
+				writeEmbyError(w, http.StatusUnsupportedMediaType, "unsupported subtitle conversion")
+				return
+			}
+			out = converted
 		}
-		converted, convErr := subtitle.ToWebVTT(srcCodec, raw)
-		if convErr != nil {
-			writeEmbyError(w, http.StatusUnsupportedMediaType, "unsupported subtitle conversion")
-			return
-		}
-		out = converted
-		contentType = subtitle.ContentType("vtt")
-
-	case reqFmt == srcCodec || reqFmt == "srt" || reqFmt == "ass" || reqFmt == "ssa":
-		out = raw
-		contentType = subtitle.ContentType(format)
-
 	default:
 		writeEmbyError(w, http.StatusUnsupportedMediaType, "unsupported subtitle format")
 		return
 	}
 
+	if offsetMS := ticksToMS(startPosTicks); offsetMS > 0 {
+		out = []byte(subtitle.ShiftTimestamps(string(out), reqFmt, offsetMS))
+	}
+
+	contentType := subtitle.ContentType(reqFmt)
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", subtitleCacheControl)
 	w.Header().Set("Content-Length", strconv.Itoa(len(out)))
@@ -283,8 +285,9 @@ func hasBlobSubtitle(streams []catalog.MediaStream) bool {
 // chooseExternalSubtitleFormat picks the delivery extension for an external
 // subtitle stream based on the client's advertised SubtitleProfiles: prefer the
 // original format (ass/ssa/srt) when the client explicitly advertises External
-// support for it, otherwise fall back to WebVTT ("vtt").
-func chooseExternalSubtitleFormat(storedCodec string, profiles []embySubtitleProfile) string {
+// support for it (honoring Language and Container constraints), otherwise fall
+// back to WebVTT ("vtt").
+func chooseExternalSubtitleFormat(storedCodec, subLang, container string, profiles []embySubtitleProfile) string {
 	norm := normalizeSubtitleCodec(storedCodec)
 	if norm == "vtt" {
 		return "vtt"
@@ -294,6 +297,9 @@ func chooseExternalSubtitleFormat(storedCodec string, profiles []embySubtitlePro
 			if !strings.EqualFold(strings.TrimSpace(sp.Method), "External") {
 				continue
 			}
+			if !subtitleProfileMatchesContext(sp, subLang, container) {
+				continue
+			}
 			pf := normalizeSubtitleCodec(sp.Format)
 			if pf == norm || ((norm == "ass" || norm == "ssa") && (pf == "ass" || pf == "ssa")) {
 				return norm
@@ -301,6 +307,58 @@ func chooseExternalSubtitleFormat(storedCodec string, profiles []embySubtitlePro
 		}
 	}
 	return "vtt"
+}
+
+func subtitleProfileMatchesContext(sp embySubtitleProfile, subLang, container string) bool {
+	if rawLang := strings.TrimSpace(sp.Language); rawLang != "" && strings.TrimSpace(subLang) != "" {
+		matched := false
+		subLower := strings.ToLower(strings.TrimSpace(subLang))
+		subDisp := subtitle.DisplayLanguage(subLower)
+		for _, tok := range strings.FieldsFunc(rawLang, func(r rune) bool { return r == ',' || r == '|' }) {
+			t := strings.ToLower(strings.TrimSpace(tok))
+			if t == "" {
+				continue
+			}
+			if t == "*" || t == "all" || t == subLower {
+				matched = true
+				break
+			}
+			if subDisp != "" && subtitle.DisplayLanguage(t) == subDisp {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	if rawCont := strings.TrimSpace(sp.Container); rawCont != "" && strings.TrimSpace(container) != "" {
+		wantCont := normalizeEmbyContainer(container)
+		matched := false
+		for _, tok := range strings.FieldsFunc(rawCont, func(r rune) bool { return r == ',' || r == '|' }) {
+			c := normalizeEmbyContainer(tok)
+			if c == "" {
+				continue
+			}
+			if c == "*" || c == wantCont {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeEmbyContainer(c string) string {
+	switch strings.ToLower(strings.TrimSpace(c)) {
+	case "matroska":
+		return "mkv"
+	default:
+		return strings.ToLower(strings.TrimSpace(c))
+	}
 }
 
 func buildSubtitleDisplayTitle(st catalog.MediaStream) string {

@@ -49,14 +49,15 @@ type Config struct {
 	ServerVideoCodecs []string
 	GridDurationMS    int64
 
-	Identity    *identity.Service
-	Catalog     *catalog.Service
-	Playstate   *playstate.Service
-	MediaPlane  *mediaplane.Service
-	Blobs       blob.Store
-	Bus         bus.Bus
-	Diagnostics *playback.DecisionLog
-	Now         func() time.Time
+	Identity       *identity.Service
+	Catalog        *catalog.Service
+	Playstate      *playstate.Service
+	MediaPlane     *mediaplane.Service
+	Blobs          blob.Store
+	Bus            bus.Bus
+	Diagnostics    *playback.DecisionLog
+	ReleaseSession func(sessionID int64)
+	Now            func() time.Time
 }
 
 // Adapter implements compat.Adapter for the Emby playback & consumption protocol.
@@ -71,20 +72,27 @@ type Adapter struct {
 	serverVideoCodecs []string
 	gridDurationMS    int64
 
-	identity    *identity.Service
-	catalog     *catalog.Service
-	playstate   *playstate.Service
-	mediaPlane  *mediaplane.Service
-	blobs       blob.Store
-	eventBus    bus.Bus
-	diagnostics *playback.DecisionLog
-	now         func() time.Time
+	identity       *identity.Service
+	catalog        *catalog.Service
+	playstate      *playstate.Service
+	mediaPlane     *mediaplane.Service
+	blobs          blob.Store
+	eventBus       bus.Bus
+	diagnostics    *playback.DecisionLog
+	releaseSession func(sessionID int64)
+	now            func() time.Time
 
-	handler http.Handler
+	handler  http.Handler
+	imgCache *imageResizeCache
 
 	// Emby-local remote-control capability and command tracking (never enters Core).
 	remoteMu   sync.RWMutex
 	remoteCaps map[int64]sessionCapabilities
+
+	// Active RFC 6455 WebSocket connections keyed by auth session ID.
+	wsMu     sync.RWMutex
+	wsConns  map[int64]map[*wsConn]struct{}
+	wsClosed bool
 
 	busMu   sync.Mutex
 	unsubRC func()
@@ -105,10 +113,12 @@ type sessionCapabilities struct {
 }
 
 type remoteControlBusMsg struct {
-	Kind         string               `json:"kind"` // "capabilities" | "command"
-	Capabilities *sessionCapabilities `json:"capabilities,omitempty"`
-	SessionID    int64                `json:"session_id,omitempty"`
-	Command      string               `json:"command,omitempty"`
+	Kind              string               `json:"kind"` // "capabilities" | "command"
+	Capabilities      *sessionCapabilities `json:"capabilities,omitempty"`
+	SessionID         int64                `json:"session_id,omitempty"`
+	Command           string               `json:"command,omitempty"`
+	SeekPositionTicks *int64               `json:"seek_position_ticks,omitempty"`
+	ControllingUserID int64                `json:"controlling_user_id,omitempty"`
 }
 
 // NewAdapter constructs an Emby consumption protocol adapter.
@@ -147,14 +157,17 @@ func NewAdapter(cfg Config) *Adapter {
 		serverVideoCodecs: append([]string(nil), cfg.ServerVideoCodecs...),
 		gridDurationMS:    cfg.GridDurationMS,
 		identity:          cfg.Identity,
-		catalog:    cfg.Catalog,
-		playstate:  cfg.Playstate,
-		mediaPlane: cfg.MediaPlane,
-		blobs:       cfg.Blobs,
-		eventBus:    cfg.Bus,
-		diagnostics: cfg.Diagnostics,
-		now:         nowFn,
-		remoteCaps: make(map[int64]sessionCapabilities),
+		catalog:           cfg.Catalog,
+		playstate:         cfg.Playstate,
+		mediaPlane:        cfg.MediaPlane,
+		blobs:             cfg.Blobs,
+		eventBus:          cfg.Bus,
+		diagnostics:       cfg.Diagnostics,
+		releaseSession:    cfg.ReleaseSession,
+		now:               nowFn,
+		imgCache:          newImageResizeCache(imageCacheMaxEntries, imageCacheMaxBytes),
+		remoteCaps:        make(map[int64]sessionCapabilities),
+		wsConns:           make(map[int64]map[*wsConn]struct{}),
 	}
 	a.handler = a.buildHandler()
 	return a
@@ -185,16 +198,23 @@ func (a *Adapter) Start(_ context.Context) error {
 		if err := json.Unmarshal(ev.Payload, &msg); err != nil {
 			return
 		}
-		if msg.Kind == "capabilities" && msg.Capabilities != nil && msg.Capabilities.SessionID > 0 {
-			a.remoteMu.Lock()
-			a.remoteCaps[msg.Capabilities.SessionID] = *msg.Capabilities
-			a.remoteMu.Unlock()
+		switch msg.Kind {
+		case "capabilities":
+			if msg.Capabilities != nil && msg.Capabilities.SessionID > 0 {
+				a.remoteMu.Lock()
+				a.remoteCaps[msg.Capabilities.SessionID] = *msg.Capabilities
+				a.remoteMu.Unlock()
+			}
+		case "command":
+			if msg.SessionID > 0 && msg.Command != "" {
+				a.pushPlaystateCommand(msg.SessionID, msg.Command, msg.SeekPositionTicks, msg.ControllingUserID)
+			}
 		}
 	})
 	return nil
 }
 
-// Close detaches any event-bus subscriptions owned by the adapter.
+// Close detaches any event-bus subscriptions and closes open WebSocket connections.
 func (a *Adapter) Close() error {
 	a.busMu.Lock()
 	unsub := a.unsubRC
@@ -203,30 +223,41 @@ func (a *Adapter) Close() error {
 	if unsub != nil {
 		unsub()
 	}
+	a.closeAllWS()
 	return nil
 }
 
 func (a *Adapter) buildHandler() http.Handler {
 	mux := http.NewServeMux()
 
-	// Public identification, ping & authentication.
+	// Public identification, ping, branding & authentication.
 	mux.HandleFunc("GET /emby/system/ping", a.handleSystemPing)
 	mux.HandleFunc("POST /emby/system/ping", a.handleSystemPing)
 	mux.HandleFunc("GET /emby/system/info/public", a.handleSystemInfoPublic)
+	mux.HandleFunc("GET /emby/branding/configuration", a.handleBrandingConfiguration)
 	mux.Handle("GET /emby/system/info", a.requireAuth(a.handleSystemInfo))
 	mux.HandleFunc("GET /emby/users/public", a.handleUsersPublic)
 	mux.Handle("GET /emby/users/{userId}", a.requireAuth(a.handleGetUser))
 	mux.HandleFunc("POST /emby/users/authenticatebyname", a.handleAuthenticateByName)
 
+	// WebSocket remote-control & keep-alive endpoints (matches /embywebsocket, /socket, /emby/embywebsocket, /emby/socket).
+	mux.Handle("GET /emby/embywebsocket", a.requireAuth(a.handleWebSocket))
+	mux.Handle("GET /emby/socket", a.requireAuth(a.handleWebSocket))
+
 	// Catalog & browse consumption endpoints (authenticated).
 	mux.Handle("GET /emby/users/{userId}/views", a.requireAuth(a.handleUserViews))
+	mux.Handle("GET /emby/users/{userId}/items/counts", a.requireAuth(a.handleItemCounts))
+	mux.Handle("GET /emby/items/counts", a.requireAuth(a.handleItemCounts))
 	mux.Handle("GET /emby/users/{userId}/items/latest", a.requireAuth(a.handleUserItemsLatest))
 	mux.Handle("GET /emby/users/{userId}/items/resume", a.requireAuth(a.handleUserItemsResume))
 	mux.Handle("GET /emby/shows/nextup", a.requireAuth(a.handleShowsNextUp))
 	mux.Handle("GET /emby/items", a.requireAuth(a.handleUserItems))
 	mux.Handle("GET /emby/users/{userId}/items", a.requireAuth(a.handleUserItems))
 	mux.Handle("GET /emby/users/{userId}/items/{itemId}", a.requireAuth(a.handleUserItemDetail))
+	mux.Handle("GET /emby/items/{itemId}/ancestors", a.requireAuth(a.handleItemAncestors))
 	mux.Handle("GET /emby/items/{itemId}/thememedia", a.requireAuth(a.handleItemThemeMedia))
+	mux.Handle("GET /emby/mediasegments/{itemId}", a.requireAuth(a.handleMediaSegments))
+	mux.Handle("GET /emby/episode/{itemId}/introtimestamps", a.requireAuth(a.handleEpisodeIntroTimestamps))
 	mux.Handle("GET /emby/shows/{seriesId}/seasons", a.requireAuth(a.handleShowSeasons))
 	mux.Handle("GET /emby/shows/{seriesId}/episodes", a.requireAuth(a.handleShowEpisodes))
 	mux.Handle("GET /emby/search/hints", a.requireAuth(a.handleSearchHints))
@@ -242,9 +273,12 @@ func (a *Adapter) buildHandler() http.Handler {
 	mux.HandleFunc("GET /emby/videos/{itemId}/{mediaSourceId}/subtitles/{index}/{startPosTicks}/{streamFile}", a.handleVideoSubtitle)
 	mux.HandleFunc("HEAD /emby/videos/{itemId}/{mediaSourceId}/subtitles/{index}/{startPosTicks}/{streamFile}", a.handleVideoSubtitle)
 	mux.HandleFunc("GET /emby/items/{itemId}/images/{imageType}", a.handleItemImage)
+	mux.HandleFunc("HEAD /emby/items/{itemId}/images/{imageType}", a.handleItemImage)
 	mux.HandleFunc("GET /emby/items/{itemId}/images/{imageType}/{imageIndex}", a.handleItemImage)
+	mux.HandleFunc("HEAD /emby/items/{itemId}/images/{imageType}/{imageIndex}", a.handleItemImage)
 
 	// Playstate write-through & active sessions.
+	mux.Handle("POST /emby/sessions/logout", a.requireAuth(a.handleSessionLogout))
 	mux.Handle("POST /emby/sessions/playing", a.requireAuth(a.handleSessionPlaying))
 	mux.Handle("POST /emby/sessions/playing/progress", a.requireAuth(a.handleSessionPlayingProgress))
 	mux.Handle("POST /emby/sessions/playing/stopped", a.requireAuth(a.handleSessionPlayingStopped))
@@ -506,6 +540,47 @@ func (a *Adapter) handleSystemInfo(w http.ResponseWriter, _ *http.Request) {
 		HasPendingRestart:      false,
 		SupportsLibraryMonitor: true,
 	})
+}
+
+type brandingConfigDto struct {
+	LoginDisclaimer     string `json:"LoginDisclaimer"`
+	CustomCSS           string `json:"CustomCss"`
+	SplashscreenEnabled bool   `json:"SplashscreenEnabled"`
+}
+
+func (a *Adapter) handleBrandingConfiguration(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, brandingConfigDto{
+		LoginDisclaimer:     "",
+		CustomCSS:           "",
+		SplashscreenEnabled: false,
+	})
+}
+
+// POST /emby/Sessions/Logout
+func (a *Adapter) handleSessionLogout(w http.ResponseWriter, r *http.Request) {
+	if a.identity == nil {
+		writeEmbyError(w, http.StatusServiceUnavailable, "identity service unavailable")
+		return
+	}
+	principal, ok := principalFromContext(r.Context())
+	if !ok || principal.SessionID <= 0 {
+		writeEmbyError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if err := a.identity.RevokeSession(r.Context(), principal.SessionID); err != nil && !errors.Is(err, identity.ErrNotFound) {
+		writeEmbyError(w, http.StatusInternalServerError, "failed to revoke session")
+		return
+	}
+
+	a.remoteMu.Lock()
+	delete(a.remoteCaps, principal.SessionID)
+	a.remoteMu.Unlock()
+
+	a.closeSessionWS(principal.SessionID)
+	if a.releaseSession != nil {
+		a.releaseSession(principal.SessionID)
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (a *Adapter) handleUsersPublic(w http.ResponseWriter, _ *http.Request) {

@@ -309,3 +309,105 @@ func TestContentType(t *testing.T) {
 		}
 	}
 }
+
+func TestToSRT_FromASSVTTAndSRT(t *testing.T) {
+	ass := "[Script Info]\r\nScriptType: v4.00+\r\n\r\n" +
+		"[Events]\r\n" +
+		"Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\n" +
+		"Dialogue: 0,0:00:05.50,0:00:08.25,Default,,0,0,0,,{\\i1}Second\\NLine{\\i0}\r\n" +
+		"Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,First, line\r\n"
+
+	gotFromASS, err := ToSRT("ass", []byte(ass))
+	if err != nil {
+		t.Fatalf("ToSRT(ass): %v", err)
+	}
+	wantFromASS := "1\n00:00:01,000 --> 00:00:03,000\nFirst, line\n\n" +
+		"2\n00:00:05,500 --> 00:00:08,250\nSecond\nLine\n"
+	if string(gotFromASS) != wantFromASS {
+		t.Fatalf("ASS -> SRT mismatch:\ngot:\n%q\nwant:\n%q", string(gotFromASS), wantFromASS)
+	}
+
+	vtt := "WEBVTT\n\n" +
+		"NOTE ignore me\nsecond note line\n\n" +
+		"STYLE\n::cue { color: white; }\n\n" +
+		"cue-1\n" +
+		"00:00:02.100 --> 00:00:04.500 align:center\n" +
+		"Hello VTT\n\n" +
+		"00:01:00.000 --> 00:01:02.750\n" +
+		"Line A\nLine B\n"
+
+	gotFromVTT, err := ToSRT("webvtt", []byte(vtt))
+	if err != nil {
+		t.Fatalf("ToSRT(webvtt): %v", err)
+	}
+	wantFromVTT := "1\n00:00:02,100 --> 00:00:04,500\nHello VTT\n\n" +
+		"2\n00:01:00,000 --> 00:01:02,750\nLine A\nLine B\n"
+	if string(gotFromVTT) != wantFromVTT {
+		t.Fatalf("VTT -> SRT mismatch:\ngot:\n%q\nwant:\n%q", string(gotFromVTT), wantFromVTT)
+	}
+
+	if _, err := Convert("srt", "ass", gotFromVTT); err != nil {
+		t.Fatalf("Convert(srt -> ass): %v", err)
+	}
+	if _, err := Convert("pgs", "srt", []byte("bin")); !errors.Is(err, ErrUnsupportedCodec) {
+		t.Fatalf("expected ErrUnsupportedCodec for pgs -> srt, got %v", err)
+	}
+}
+
+func TestShiftTimestamps(t *testing.T) {
+	t.Run("vtt", func(t *testing.T) {
+		vtt := "WEBVTT\n\n" +
+			"STYLE\n::cue { color: yellow; }\n\n" +
+			"00:00:01.000 --> 00:00:04.000\nDropped cue\n\n" +
+			"00:00:08.000 --> 00:00:12.500 align:start\nClamped cue\n\n" +
+			"cue-3\n00:00:15.000 --> 00:00:20.000\nShifted cue\n"
+
+		got := ShiftTimestamps(vtt, "vtt", 10_000)
+		want := "WEBVTT\n\n" +
+			"STYLE\n::cue { color: yellow; }\n\n" +
+			"00:00:00.000 --> 00:00:02.500 align:start\nClamped cue\n\n" +
+			"cue-3\n00:00:05.000 --> 00:00:10.000\nShifted cue\n"
+		if got != want {
+			t.Fatalf("ShiftTimestamps(vtt) mismatch:\ngot:\n%q\nwant:\n%q", got, want)
+		}
+	})
+
+	t.Run("srt", func(t *testing.T) {
+		srt := "1\n00:00:01,000 --> 00:00:05,000\nGone\n\n" +
+			"2\n00:00:04,000 --> 00:00:07,250\nClamped\n\n" +
+			"3\n00:00:10,500 --> 00:00:12,000\nLater\n"
+
+		got := ShiftTimestamps(srt, "srt", 5_000)
+		want := "1\n00:00:00,000 --> 00:00:02,250\nClamped\n\n" +
+			"2\n00:00:05,500 --> 00:00:07,000\nLater\n"
+		if got != want {
+			t.Fatalf("ShiftTimestamps(srt) mismatch:\ngot:\n%q\nwant:\n%q", got, want)
+		}
+	})
+
+	t.Run("ass", func(t *testing.T) {
+		ass := "[Script Info]\nTitle: Keep\n\n" +
+			"[Events]\n" +
+			"Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n" +
+			"Dialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,Dropped\n" +
+			"Dialogue: 0,0:00:04.00,0:00:07.50,Default,,0,0,0,,{\\an8}Clamped, text\n" +
+			"Dialogue: 0,0:00:12.25,0:00:15.75,Default,,0,0,0,,Shifted\n"
+
+		got := ShiftTimestamps(ass, "ass", 5_000)
+		want := "[Script Info]\nTitle: Keep\n\n" +
+			"[Events]\n" +
+			"Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n" +
+			"Dialogue: 0,0:00:00.00,0:00:02.50,Default,,0,0,0,,{\\an8}Clamped, text\n" +
+			"Dialogue: 0,0:00:07.25,0:00:10.75,Default,,0,0,0,,Shifted\n"
+		if got != want {
+			t.Fatalf("ShiftTimestamps(ass) mismatch:\ngot:\n%q\nwant:\n%q", got, want)
+		}
+	})
+
+	t.Run("zero offset noop", func(t *testing.T) {
+		in := "1\n00:00:01,000 --> 00:00:02,000\nHi\n"
+		if got := ShiftTimestamps(in, "srt", 0); got != in {
+			t.Fatalf("expected noop on zero offset, got %q", got)
+		}
+	})
+}

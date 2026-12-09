@@ -116,6 +116,116 @@ func (a *Adapter) handleLibrarySectionAll(w http.ResponseWriter, r *http.Request
 	})
 }
 
+func (a *Adapter) handleLibraryRecentlyAdded(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+	if a.cfg.Catalog == nil {
+		http.Error(w, "catalog service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	access := userAccessFromPrincipal(principal)
+	offset := max(parseIntParam(r, "X-Plex-Container-Start", "X-Plex-Container-Start", 0), 0)
+	limit := parseIntParam(r, "X-Plex-Container-Size", "X-Plex-Container-Size", defaultSectionPageSize)
+	if limit <= 0 {
+		limit = defaultSectionPageSize
+	}
+
+	var wantKind catalog.ItemKind
+	if rawType := strings.TrimSpace(r.URL.Query().Get("type")); rawType != "" {
+		if parsed, ok := plexTypeParamToKind(rawType); ok {
+			wantKind = parsed
+		}
+	}
+
+	fetchLimit := max(offset+limit, defaultSectionPageSize)
+	if wantKind != "" {
+		fetchLimit *= 4
+	}
+	home, err := a.cfg.Catalog.Home(r.Context(), access, fetchLimit)
+	if err != nil {
+		writeCatalogError(w, err)
+		return
+	}
+
+	items := home.Latest
+	if wantKind != "" {
+		filtered := make([]catalog.ItemSummary, 0, len(items))
+		for _, it := range items {
+			if it.Kind == wantKind {
+				filtered = append(filtered, it)
+			}
+		}
+		items = filtered
+	}
+
+	total := len(items)
+	if offset >= len(items) {
+		items = nil
+	} else {
+		items = items[offset:]
+		if len(items) > limit {
+			items = items[:limit]
+		}
+	}
+
+	meta := make([]PlexMetadata, 0, len(items))
+	for i := range items {
+		meta = append(meta, a.summaryToPlexMetadata(r.Context(), access, items[i]))
+	}
+
+	writeContainer(w, r, MediaContainer{
+		Size:       len(meta),
+		TotalSize:  total,
+		Offset:     offset,
+		Identifier: "com.plexapp.plugins.library",
+		Title1:     "Recently Added",
+		Metadata:   meta,
+	})
+}
+
+func (a *Adapter) handleLibraryOnDeck(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+	if a.cfg.Catalog == nil {
+		http.Error(w, "catalog service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	access := userAccessFromPrincipal(principal)
+	offset := max(parseIntParam(r, "X-Plex-Container-Start", "X-Plex-Container-Start", 0), 0)
+	limit := parseIntParam(r, "X-Plex-Container-Size", "X-Plex-Container-Size", defaultHubLimit)
+	if limit <= 0 {
+		limit = defaultHubLimit
+	}
+
+	fetchLimit := max(offset+limit, defaultHubLimit)
+	home, err := a.cfg.Catalog.Home(r.Context(), access, fetchLimit)
+	if err != nil {
+		writeCatalogError(w, err)
+		return
+	}
+
+	items := mergeContinueWatching(home.Resume, home.NextUp, fetchLimit)
+	total := len(items)
+	if offset >= len(items) {
+		items = nil
+	} else {
+		items = items[offset:]
+		if len(items) > limit {
+			items = items[:limit]
+		}
+	}
+
+	meta := make([]PlexMetadata, 0, len(items))
+	for i := range items {
+		meta = append(meta, a.summaryToPlexMetadata(r.Context(), access, items[i]))
+	}
+
+	writeContainer(w, r, MediaContainer{
+		Size:       len(meta),
+		TotalSize:  total,
+		Offset:     offset,
+		Identifier: "com.plexapp.plugins.library",
+		Title1:     "On Deck",
+		Metadata:   meta,
+	})
+}
+
 func (a *Adapter) handleHubs(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
 	if a.cfg.Catalog == nil {
 		http.Error(w, "catalog service unavailable", http.StatusServiceUnavailable)
@@ -364,6 +474,90 @@ func (a *Adapter) handleMetadataChildren(w http.ResponseWriter, r *http.Request,
 	})
 }
 
+func (a *Adapter) handleMetadataAllLeaves(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+	if a.cfg.Catalog == nil {
+		http.Error(w, "catalog service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	itemID, err := parseRatingKey(r.PathValue("ratingKey"))
+	if err != nil {
+		http.Error(w, "invalid ratingKey", http.StatusBadRequest)
+		return
+	}
+	access := userAccessFromPrincipal(principal)
+
+	parent, err := a.cfg.Catalog.GetItemSummary(r.Context(), access, itemID)
+	if err != nil {
+		writeCatalogError(w, err)
+		return
+	}
+
+	var leaves []catalog.ItemSummary
+	switch parent.Kind {
+	case catalog.KindSeries:
+		children, drillErr := a.cfg.Catalog.SeriesDrillDown(r.Context(), access, parent.ID, 0)
+		if drillErr != nil {
+			writeCatalogError(w, drillErr)
+			return
+		}
+		for _, ch := range children {
+			switch ch.Kind {
+			case catalog.KindEpisode:
+				leaves = append(leaves, ch)
+			case catalog.KindSeason:
+				eps, epErr := a.cfg.Catalog.SeriesDrillDown(r.Context(), access, parent.ID, ch.ID)
+				if epErr != nil {
+					continue
+				}
+				leaves = append(leaves, eps...)
+			}
+		}
+	case catalog.KindSeason:
+		seriesID := parent.SeriesID
+		if seriesID == 0 {
+			seriesID = parent.ParentID
+		}
+		eps, drillErr := a.cfg.Catalog.SeriesDrillDown(r.Context(), access, seriesID, parent.ID)
+		if drillErr != nil {
+			writeCatalogError(w, drillErr)
+			return
+		}
+		leaves = eps
+	}
+
+	total := len(leaves)
+	offset := max(parseIntParam(r, "X-Plex-Container-Start", "X-Plex-Container-Start", 0), 0)
+	limit := parseIntParam(r, "X-Plex-Container-Size", "X-Plex-Container-Size", 0)
+	if offset >= len(leaves) {
+		leaves = nil
+	} else {
+		leaves = leaves[offset:]
+		if limit > 0 && len(leaves) > limit {
+			leaves = leaves[:limit]
+		}
+	}
+
+	meta := make([]PlexMetadata, 0, len(leaves))
+	for i := range leaves {
+		m := a.summaryToPlexMetadata(r.Context(), access, leaves[i])
+		if parent.Kind == catalog.KindSeries && m.GrandparentTitle == "" {
+			m.GrandparentTitle = parent.Title
+		}
+		meta = append(meta, m)
+	}
+
+	writeContainer(w, r, MediaContainer{
+		Size:             len(meta),
+		TotalSize:        total,
+		Offset:           offset,
+		Identifier:       "com.plexapp.plugins.library",
+		LibrarySectionID: parent.LibraryID,
+		Title1:           parent.Title,
+		ViewGroup:        "episode",
+		Metadata:         meta,
+	})
+}
+
 func (a *Adapter) handleSearch(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
 	if a.cfg.Catalog == nil {
 		http.Error(w, "catalog service unavailable", http.StatusServiceUnavailable)
@@ -562,6 +756,7 @@ func (a *Adapter) detailToPlexMetadata(ctx context.Context, access catalog.UserA
 
 			for i, st := range asset.Streams {
 				stType := 0
+				streamKey := ""
 				switch strings.ToLower(st.Kind) {
 				case "video":
 					stType = 1
@@ -579,12 +774,16 @@ func (a *Adapter) detailToPlexMetadata(ctx context.Context, access catalog.UserA
 					}
 				case "subtitle":
 					stType = 3
+					if st.IsExternal || st.BlobKey != "" {
+						streamKey = fmt.Sprintf("/library/streams/%d/%d", asset.ID, st.StreamIndex)
+					}
 				}
 				part.Stream = append(part.Stream, PlexStream{
 					ID:           int32(i + 1),
 					StreamType:   stType,
 					Index:        st.StreamIndex,
 					Codec:        st.Codec,
+					Key:          streamKey,
 					Language:     st.Language,
 					LanguageCode: st.Language,
 					DisplayTitle: st.Title,

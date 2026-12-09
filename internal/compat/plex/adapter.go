@@ -48,11 +48,12 @@ type Config struct {
 	GridDurationMS    int64
 	Now               func() time.Time
 
-	Identity    *identity.Service
-	Catalog     *catalog.Service
-	Playstate   *playstate.Service
-	MediaPlane  *mediaplane.Service
-	Diagnostics *playback.DecisionLog
+	Identity       *identity.Service
+	Catalog        *catalog.Service
+	Playstate      *playstate.Service
+	MediaPlane     *mediaplane.Service
+	Diagnostics    *playback.DecisionLog
+	ReleaseSession func(sessionID int64)
 
 	// Optional hooks to resolve an asset's owning library ID and catalog item ID
 	// for direct-part RBAC, parental rating, and blocked-tag enforcement.
@@ -64,9 +65,10 @@ type Config struct {
 // (XML + JSON dual serialization, MediaContainer, Hubs, direct int64 ratingKey,
 // millisecond /:/timeline, and in-process mediaplane delegation with zero 302 redirects).
 type Adapter struct {
-	cfg     Config
-	mux     *http.ServeMux
-	handler http.Handler
+	cfg        Config
+	mux        *http.ServeMux
+	handler    http.Handler
+	photoCache *photoResizeCache
 
 	mu      sync.Mutex
 	started bool
@@ -98,8 +100,9 @@ func NewAdapter(cfg Config) *Adapter {
 	}
 
 	a := &Adapter{
-		cfg: cfg,
-		mux: http.NewServeMux(),
+		cfg:        cfg,
+		mux:        http.NewServeMux(),
+		photoCache: newPhotoResizeCache(photoCacheMaxEntries, photoCacheMaxBytes),
 	}
 	a.registerRoutes()
 	a.handler = a.withPlexHeaders(a.mux)
@@ -147,10 +150,15 @@ func (a *Adapter) registerRoutes() {
 	// Library, Hubs, Metadata, and Search endpoints.
 	a.mux.HandleFunc("GET /library/sections", a.requireAuth(a.handleLibrarySections))
 	a.mux.HandleFunc("GET /library/sections/{sectionId}/all", a.requireAuth(a.handleLibrarySectionAll))
+	a.mux.HandleFunc("GET /library/recentlyAdded", a.requireAuth(a.handleLibraryRecentlyAdded))
+	a.mux.HandleFunc("GET /library/onDeck", a.requireAuth(a.handleLibraryOnDeck))
 	a.mux.HandleFunc("GET /hubs", a.requireAuth(a.handleHubs))
 	a.mux.HandleFunc("GET /hubs/continueWatching", a.requireAuth(a.handleContinueWatching))
 	a.mux.HandleFunc("GET /library/metadata/{ratingKey}", a.requireAuth(a.handleMetadata))
 	a.mux.HandleFunc("GET /library/metadata/{ratingKey}/children", a.requireAuth(a.handleMetadataChildren))
+	a.mux.HandleFunc("GET /library/metadata/{ratingKey}/allLeaves", a.requireAuth(a.handleMetadataAllLeaves))
+	a.mux.HandleFunc("GET /library/streams/{assetId}/{streamIndex}", a.requireAuth(a.handleLibraryStream))
+	a.mux.HandleFunc("HEAD /library/streams/{assetId}/{streamIndex}", a.requireAuth(a.handleLibraryStream))
 	a.mux.HandleFunc("GET /search", a.requireAuth(a.handleSearch))
 	a.mux.HandleFunc("GET /hubs/search", a.requireAuth(a.handleSearch))
 
@@ -164,6 +172,11 @@ func (a *Adapter) registerRoutes() {
 	a.mux.HandleFunc("GET /video/:/transcode/universal/start.m3u8", a.requireAuth(a.handleUniversalTranscodeStart))
 	a.mux.HandleFunc("HEAD /video/:/transcode/universal/start.m3u8", a.requireAuth(a.handleUniversalTranscodeStart))
 	a.mux.HandleFunc("GET /video/:/transcode/universal/decision", a.requireAuth(a.handleUniversalTranscodeDecision))
+	a.mux.HandleFunc("GET /video/:/transcode/universal/ping", a.requireAuth(a.handleUniversalTranscodePing))
+	a.mux.HandleFunc("GET /video/:/transcode/universal/stop", a.requireAuth(a.handleUniversalTranscodeStop))
+	a.mux.HandleFunc("DELETE /video/:/transcode/universal/stop", a.requireAuth(a.handleUniversalTranscodeStop))
+	a.mux.HandleFunc("GET /photo/:/transcode", a.requireAuth(a.handlePhotoTranscode))
+	a.mux.HandleFunc("HEAD /photo/:/transcode", a.requireAuth(a.handlePhotoTranscode))
 	a.mux.HandleFunc("GET /library/parts/{assetId}/file", a.requireAuth(a.handlePartFile))
 	a.mux.HandleFunc("HEAD /library/parts/{assetId}/file", a.requireAuth(a.handlePartFile))
 	a.mux.HandleFunc("GET /library/parts/{assetId}/{partId}/file", a.requireAuth(a.handlePartFile))
@@ -304,6 +317,13 @@ type MediaContainer struct {
 	LibrarySectionTitle string `xml:"librarySectionTitle,attr,omitempty" json:"librarySectionTitle,omitempty"`
 	ViewGroup           string `xml:"viewGroup,attr,omitempty" json:"viewGroup,omitempty"`
 
+	GeneralDecisionCode    int    `xml:"generalDecisionCode,attr,omitempty" json:"generalDecisionCode,omitempty"`
+	GeneralDecisionText    string `xml:"generalDecisionText,attr,omitempty" json:"generalDecisionText,omitempty"`
+	DirectPlayDecisionCode int    `xml:"directPlayDecisionCode,attr,omitempty" json:"directPlayDecisionCode,omitempty"`
+	DirectPlayDecisionText string `xml:"directPlayDecisionText,attr,omitempty" json:"directPlayDecisionText,omitempty"`
+	TranscodeDecisionCode  int    `xml:"transcodeDecisionCode,attr,omitempty" json:"transcodeDecisionCode,omitempty"`
+	TranscodeDecisionText  string `xml:"transcodeDecisionText,attr,omitempty" json:"transcodeDecisionText,omitempty"`
+
 	Directory []PlexDirectory `xml:"Directory,omitempty" json:"Directory,omitempty"`
 	Hub       []PlexHub       `xml:"Hub,omitempty" json:"Hub,omitempty"`
 	Metadata  []PlexMetadata  `xml:"Metadata,omitempty" json:"Metadata,omitempty"`
@@ -417,6 +437,7 @@ type PlexPart struct {
 	File      string       `xml:"file,attr,omitempty" json:"file,omitempty"`
 	Size      int64        `xml:"size,attr,omitempty" json:"size,omitempty"`
 	Container string       `xml:"container,attr,omitempty" json:"container,omitempty"`
+	Decision  string       `xml:"decision,attr,omitempty" json:"decision,omitempty"`
 	Stream    []PlexStream `xml:"Stream,omitempty" json:"Stream,omitempty"`
 }
 
@@ -426,6 +447,8 @@ type PlexStream struct {
 	StreamType   int    `xml:"streamType,attr" json:"streamType"`
 	Index        int32  `xml:"index,attr" json:"index"`
 	Codec        string `xml:"codec,attr" json:"codec"`
+	Key          string `xml:"key,attr,omitempty" json:"key,omitempty"`
+	Decision     string `xml:"decision,attr,omitempty" json:"decision,omitempty"`
 	Language     string `xml:"language,attr,omitempty" json:"language,omitempty"`
 	LanguageCode string `xml:"languageCode,attr,omitempty" json:"languageCode,omitempty"`
 	DisplayTitle string `xml:"displayTitle,attr,omitempty" json:"displayTitle,omitempty"`

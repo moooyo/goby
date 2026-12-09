@@ -3,11 +3,14 @@ package emby
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
@@ -382,7 +385,7 @@ func (a *Adapter) buildSummaryMediaSources(itemID int64, versions []catalog.Medi
 				SupportsDirectPlay:   true,
 				SupportsDirectStream: true,
 				SupportsTranscoding:  principal.User.AllowTranscode,
-				MediaStreams:         buildEmbyMediaStreams(itemID, asset.ID, asset.Streams, nil, nil, tok),
+				MediaStreams:         buildEmbyMediaStreams(itemID, asset.ID, asset.Container, asset.Streams, nil, nil, tok),
 			}
 			out = append(out, ms)
 		}
@@ -599,6 +602,166 @@ func (a *Adapter) handleShowsNextUp(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type itemListFilter struct {
+	wantPlayed     *bool
+	wantFavorite   bool
+	genres         []string
+	years          map[int]struct{}
+	nameStartsWith string
+	ids            []int64
+}
+
+func (f itemListFilter) hasPostFilters() bool {
+	return f.wantPlayed != nil || f.wantFavorite || len(f.genres) > 0 || len(f.years) > 0 || f.nameStartsWith != ""
+}
+
+func parseItemListFilter(r *http.Request) (itemListFilter, error) {
+	q := r.URL.Query()
+	var f itemListFilter
+
+	if rawFilters := strings.TrimSpace(queryParam(q, "Filters")); rawFilters != "" {
+		for _, part := range strings.Split(rawFilters, ",") {
+			switch strings.ToLower(strings.TrimSpace(part)) {
+			case "isunplayed":
+				v := false
+				f.wantPlayed = &v
+			case "isplayed":
+				v := true
+				f.wantPlayed = &v
+			case "isfavorite":
+				f.wantFavorite = true
+			}
+		}
+	}
+	if p := queryBoolPtr(q, "IsPlayed"); p != nil {
+		f.wantPlayed = p
+	}
+	if fav := queryBoolPtr(q, "IsFavorite"); fav != nil && *fav {
+		f.wantFavorite = true
+	}
+
+	if rawGenres := strings.TrimSpace(queryParam(q, "Genres")); rawGenres != "" {
+		for _, part := range strings.FieldsFunc(rawGenres, func(r rune) bool { return r == ',' || r == '|' }) {
+			if g := strings.ToLower(strings.TrimSpace(part)); g != "" {
+				f.genres = append(f.genres, g)
+			}
+		}
+	}
+
+	if rawYears := strings.TrimSpace(queryParam(q, "Years")); rawYears != "" {
+		f.years = make(map[int]struct{})
+		for _, part := range strings.Split(rawYears, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			yr, err := strconv.Atoi(part)
+			if err != nil {
+				return itemListFilter{}, errors.New("invalid Years")
+			}
+			f.years[yr] = struct{}{}
+		}
+	}
+
+	f.nameStartsWith = strings.TrimSpace(queryParam(q, "NameStartsWith"))
+
+	if rawIDs := strings.TrimSpace(queryParam(q, "Ids")); rawIDs != "" {
+		seen := make(map[int64]struct{})
+		for _, part := range strings.Split(rawIDs, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			id, err := idcodec.ParseFlexibleID(part)
+			if err != nil {
+				return itemListFilter{}, errors.New("invalid Ids")
+			}
+			if _, dup := seen[id]; !dup {
+				seen[id] = struct{}{}
+				f.ids = append(f.ids, id)
+			}
+		}
+	}
+
+	return f, nil
+}
+
+func (a *Adapter) applyItemListFilter(
+	ctx context.Context,
+	access catalog.UserAccess,
+	items []catalog.ItemSummary,
+	f itemListFilter,
+) []catalog.ItemSummary {
+	if !f.hasPostFilters() || len(items) == 0 {
+		return items
+	}
+	prefixLower := strings.ToLower(f.nameStartsWith)
+	out := make([]catalog.ItemSummary, 0, len(items))
+	for _, it := range items {
+		if f.wantPlayed != nil && it.UserState.Watched != *f.wantPlayed {
+			continue
+		}
+		if f.wantFavorite && !it.UserState.Favorite {
+			continue
+		}
+		if len(f.years) > 0 {
+			if _, ok := f.years[int(it.ReleaseYear)]; !ok {
+				continue
+			}
+		}
+		if prefixLower != "" && !matchesNameStartsWith(it, prefixLower) {
+			continue
+		}
+		if len(f.genres) > 0 && !a.matchesItemGenres(ctx, access, it.ID, f.genres) {
+			continue
+		}
+		out = append(out, it)
+	}
+	return out
+}
+
+func matchesNameStartsWith(it catalog.ItemSummary, prefixLower string) bool {
+	if prefixLower == "#" {
+		name := strings.TrimSpace(it.SortTitle)
+		if name == "" {
+			name = strings.TrimSpace(it.Title)
+		}
+		r, _ := utf8.DecodeRuneInString(name)
+		if r == utf8.RuneError {
+			return false
+		}
+		return !unicode.IsLetter(r)
+	}
+	if strings.HasPrefix(strings.ToLower(it.Title), prefixLower) {
+		return true
+	}
+	if it.SortTitle != "" && strings.HasPrefix(strings.ToLower(it.SortTitle), prefixLower) {
+		return true
+	}
+	return false
+}
+
+func (a *Adapter) matchesItemGenres(ctx context.Context, access catalog.UserAccess, itemID int64, wantGenres []string) bool {
+	if a.catalog == nil {
+		return false
+	}
+	detail, err := a.catalog.GetDetail(ctx, access, itemID)
+	if err != nil || detail == nil {
+		return false
+	}
+	for _, g := range detail.Genres {
+		if slices.Contains(wantGenres, strings.ToLower(strings.TrimSpace(g))) {
+			return true
+		}
+	}
+	for _, ent := range detail.Entities {
+		if strings.EqualFold(ent.Kind, "genre") && slices.Contains(wantGenres, strings.ToLower(strings.TrimSpace(ent.Name))) {
+			return true
+		}
+	}
+	return false
+}
+
 // GET /emby/Users/{userId}/Items (and GET /emby/Items)
 func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
 	if a.catalog == nil {
@@ -628,6 +791,12 @@ func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
 	searchTerm := strings.TrimSpace(queryParam(q, "SearchTerm"))
 	fields := parseRequestedFields(queryParam(q, "Fields"))
 
+	listFilter, err := parseItemListFilter(r)
+	if err != nil {
+		writeEmbyError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
 	var parentID int64
 	if rawParent := strings.TrimSpace(queryParam(q, "ParentId")); rawParent != "" {
 		id, err := idcodec.ParseFlexibleID(rawParent)
@@ -638,14 +807,52 @@ func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
 		parentID = id
 	}
 
+	// Direct lookup path when Ids= is provided.
+	if len(listFilter.ids) > 0 {
+		resolved := make([]catalog.ItemSummary, 0, len(listFilter.ids))
+		for _, id := range listFilter.ids {
+			summary, sumErr := a.catalog.GetItemSummary(r.Context(), access, id)
+			if sumErr != nil {
+				if errors.Is(sumErr, catalog.ErrNotFound) {
+					if detail, detErr := a.catalog.GetDetail(r.Context(), access, id); detErr == nil && detail != nil {
+						summary = detail.ItemSummary
+					} else {
+						continue
+					}
+				} else {
+					continue
+				}
+			}
+			resolved = append(resolved, summary)
+		}
+		filtered := filterSummaries(resolved, parentID, kinds)
+		filtered = a.applyItemListFilter(r.Context(), access, filtered, listFilter)
+		if strings.TrimSpace(queryParam(q, "SortBy")) != "" {
+			sortItemSummaries(filtered, sortBy, desc)
+		}
+		total := len(filtered)
+		paged := slicePage(filtered, startIndex, limit)
+		writeJSON(w, http.StatusOK, itemsResultDto{
+			Items:            a.projectItems(r.Context(), access, paged, fields),
+			TotalRecordCount: total,
+			StartIndex:       startIndex,
+		})
+		return
+	}
+
 	// Search path when SearchTerm is provided.
 	if searchTerm != "" {
-		hits, err := a.catalog.Search(r.Context(), access, searchTerm, kinds, max(startIndex+limit, 100))
+		fetchLimit := max(startIndex+limit, 100)
+		if listFilter.hasPostFilters() {
+			fetchLimit = max(fetchLimit, 500)
+		}
+		hits, err := a.catalog.Search(r.Context(), access, searchTerm, kinds, fetchLimit)
 		if err != nil {
 			writeCatalogError(w, err)
 			return
 		}
 		filtered := filterSummaries(hits, parentID, nil)
+		filtered = a.applyItemListFilter(r.Context(), access, filtered, listFilter)
 		total := len(filtered)
 		paged := slicePage(filtered, startIndex, limit)
 		writeJSON(w, http.StatusOK, itemsResultDto{
@@ -669,6 +876,7 @@ func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
 			}
 			if err == nil && (parentSummary.Kind == catalog.KindSeries || parentSummary.Kind == catalog.KindSeason) {
 				filtered := filterSummaries(children, 0, kinds)
+				filtered = a.applyItemListFilter(r.Context(), access, filtered, listFilter)
 				total := len(filtered)
 				paged := slicePage(filtered, startIndex, limit)
 				writeJSON(w, http.StatusOK, itemsResultDto{
@@ -680,8 +888,8 @@ func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		// Fast path: single library grid served directly from sharded CQRS index.
-		if len(kinds) <= 1 {
+		// Fast path: single library grid served directly from sharded CQRS index when no post-filters are active.
+		if len(kinds) <= 1 && !listFilter.hasPostFilters() {
 			var kind catalog.ItemKind
 			if len(kinds) == 1 {
 				kind = kinds[0]
@@ -699,13 +907,21 @@ func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// Multiple IncludeItemTypes within one library: browse library and filter.
-		allItems, _, err := a.catalog.BrowseLibrary(r.Context(), access, parentID, "", sortBy, desc, 0, 10000)
+		// Filtered single-library browse (multiple IncludeItemTypes or post-filters active).
+		var singleKind catalog.ItemKind
+		if len(kinds) == 1 {
+			singleKind = kinds[0]
+		}
+		allItems, _, err := a.catalog.BrowseLibrary(r.Context(), access, parentID, singleKind, sortBy, desc, 0, 10000)
 		if err != nil {
 			writeCatalogError(w, err)
 			return
 		}
-		filtered := filterSummaries(allItems, 0, kinds)
+		filtered := allItems
+		if len(kinds) > 1 {
+			filtered = filterSummaries(filtered, 0, kinds)
+		}
+		filtered = a.applyItemListFilter(r.Context(), access, filtered, listFilter)
 		total := len(filtered)
 		paged := slicePage(filtered, startIndex, limit)
 		writeJSON(w, http.StatusOK, itemsResultDto{
@@ -737,6 +953,7 @@ func (a *Adapter) handleUserItems(w http.ResponseWriter, r *http.Request) {
 		}
 		merged = append(merged, libItems...)
 	}
+	merged = a.applyItemListFilter(r.Context(), access, merged, listFilter)
 	sortItemSummaries(merged, sortBy, desc)
 	total := len(merged)
 	paged := slicePage(merged, startIndex, limit)
@@ -796,6 +1013,315 @@ func (a *Adapter) handleItemThemeMedia(w http.ResponseWriter, r *http.Request) {
 		ThemeSongsResult:      itemsResultDto{Items: []baseItemDto{}, TotalRecordCount: 0},
 		SoundtrackSongsResult: itemsResultDto{Items: []baseItemDto{}, TotalRecordCount: 0},
 	})
+}
+
+type itemCountsDto struct {
+	MovieCount   int `json:"MovieCount"`
+	SeriesCount  int `json:"SeriesCount"`
+	EpisodeCount int `json:"EpisodeCount"`
+	AlbumCount   int `json:"AlbumCount"`
+	SongCount    int `json:"SongCount"`
+	ItemCount    int `json:"ItemCount"`
+}
+
+// GET /emby/Users/{userId}/Items/Counts (and GET /emby/Items/Counts)
+func (a *Adapter) handleItemCounts(w http.ResponseWriter, r *http.Request) {
+	if a.catalog == nil {
+		writeEmbyError(w, http.StatusServiceUnavailable, "catalog service unavailable")
+		return
+	}
+	principal, _ := principalFromContext(r.Context())
+	rawUserID := r.PathValue("userId")
+	if rawUserID == "" {
+		rawUserID = queryParam(r.URL.Query(), "UserId")
+	}
+	_, access, status, msg := a.resolveUserAccess(r.Context(), principal, rawUserID)
+	if status != 0 {
+		writeEmbyError(w, status, msg)
+		return
+	}
+
+	home, err := a.catalog.Home(r.Context(), access, 1)
+	if err != nil {
+		writeCatalogError(w, err)
+		return
+	}
+
+	var counts itemCountsDto
+	for _, v := range home.Views {
+		if _, n, err := a.catalog.BrowseLibrary(r.Context(), access, v.ID, catalog.KindMovie, catalog.SortBySortTitle, false, 0, 0); err == nil {
+			counts.MovieCount += n
+		}
+		if _, n, err := a.catalog.BrowseLibrary(r.Context(), access, v.ID, catalog.KindSeries, catalog.SortBySortTitle, false, 0, 0); err == nil {
+			counts.SeriesCount += n
+		}
+		if _, n, err := a.catalog.BrowseLibrary(r.Context(), access, v.ID, catalog.KindEpisode, catalog.SortBySortTitle, false, 0, 0); err == nil {
+			counts.EpisodeCount += n
+		}
+		if _, n, err := a.catalog.BrowseLibrary(r.Context(), access, v.ID, catalog.KindAlbum, catalog.SortBySortTitle, false, 0, 0); err == nil {
+			counts.AlbumCount += n
+		}
+		if _, n, err := a.catalog.BrowseLibrary(r.Context(), access, v.ID, catalog.KindTrack, catalog.SortBySortTitle, false, 0, 0); err == nil {
+			counts.SongCount += n
+		}
+	}
+	counts.ItemCount = counts.MovieCount + counts.SeriesCount + counts.EpisodeCount + counts.AlbumCount + counts.SongCount
+	writeJSON(w, http.StatusOK, counts)
+}
+
+// GET /emby/Items/{itemId}/Ancestors
+func (a *Adapter) handleItemAncestors(w http.ResponseWriter, r *http.Request) {
+	if a.catalog == nil {
+		writeEmbyError(w, http.StatusServiceUnavailable, "catalog service unavailable")
+		return
+	}
+	principal, _ := principalFromContext(r.Context())
+	_, access, status, msg := a.resolveUserAccess(r.Context(), principal, queryParam(r.URL.Query(), "UserId"))
+	if status != 0 {
+		writeEmbyError(w, status, msg)
+		return
+	}
+
+	itemID, err := idcodec.ParseFlexibleID(r.PathValue("itemId"))
+	if err != nil {
+		writeEmbyError(w, http.StatusBadRequest, "invalid itemId")
+		return
+	}
+
+	cur, err := a.catalog.GetItemSummary(r.Context(), access, itemID)
+	if err != nil {
+		if errors.Is(err, catalog.ErrNotFound) {
+			detail, detErr := a.catalog.GetDetail(r.Context(), access, itemID)
+			if detErr != nil {
+				writeCatalogError(w, detErr)
+				return
+			}
+			cur = detail.ItemSummary
+		} else {
+			writeCatalogError(w, err)
+			return
+		}
+	}
+
+	ancestors := make([]baseItemDto, 0, 4)
+	visited := map[int64]struct{}{cur.ID: {}}
+	libraryID := cur.LibraryID
+
+	for depth := 0; depth < 8; depth++ {
+		nextID := cur.ParentID
+		if nextID <= 0 && cur.SeriesID > 0 && cur.SeriesID != cur.ID {
+			nextID = cur.SeriesID
+		}
+		if nextID <= 0 || nextID == libraryID {
+			break
+		}
+		if _, seen := visited[nextID]; seen {
+			break
+		}
+		visited[nextID] = struct{}{}
+
+		parent, pErr := a.catalog.GetItemSummary(r.Context(), access, nextID)
+		if pErr != nil {
+			// Fall back to SeriesID if intermediate season node was omitted.
+			if cur.SeriesID > 0 && cur.SeriesID != nextID {
+				if _, seen := visited[cur.SeriesID]; !seen {
+					visited[cur.SeriesID] = struct{}{}
+					if series, sErr := a.catalog.GetItemSummary(r.Context(), access, cur.SeriesID); sErr == nil {
+						ancestors = append(ancestors, a.toBaseItemDtoFromSummary(&series, requestedFields{}))
+						cur = series
+						if cur.LibraryID > 0 {
+							libraryID = cur.LibraryID
+						}
+						continue
+					}
+				}
+			}
+			break
+		}
+		ancestors = append(ancestors, a.toBaseItemDtoFromSummary(&parent, requestedFields{}))
+		cur = parent
+		if cur.LibraryID > 0 {
+			libraryID = cur.LibraryID
+		}
+	}
+
+	if libraryID > 0 {
+		if home, hErr := a.catalog.Home(r.Context(), access, 1); hErr == nil {
+			for _, v := range home.Views {
+				if v.ID == libraryID {
+					ancestors = append(ancestors, baseItemDto{
+						Name:           v.Name,
+						ServerID:       a.serverID,
+						ID:             idcodec.EncodeHex32(v.ID),
+						Type:           "CollectionFolder",
+						CollectionType: mapLibraryKindToCollectionType(v.Kind),
+						IsFolder:       true,
+						ChildCount:     v.ItemCount,
+					})
+					break
+				}
+			}
+		}
+	}
+
+	writeJSON(w, http.StatusOK, ancestors)
+}
+
+type mediaSegmentDto struct {
+	ID         string `json:"Id"`
+	ItemID     string `json:"ItemId"`
+	Type       string `json:"Type"`
+	StartTicks int64  `json:"StartTicks"`
+	EndTicks   int64  `json:"EndTicks"`
+}
+
+type mediaSegmentsResultDto struct {
+	Items            []mediaSegmentDto `json:"Items"`
+	TotalRecordCount int               `json:"TotalRecordCount"`
+}
+
+// GET /emby/MediaSegments/{itemId}
+func (a *Adapter) handleMediaSegments(w http.ResponseWriter, r *http.Request) {
+	if a.catalog == nil {
+		writeEmbyError(w, http.StatusServiceUnavailable, "catalog service unavailable")
+		return
+	}
+	principal, _ := principalFromContext(r.Context())
+	access := userAccessFromUser(principal.User)
+
+	itemID, err := idcodec.ParseFlexibleID(r.PathValue("itemId"))
+	if err != nil {
+		writeEmbyError(w, http.StatusBadRequest, "invalid itemId")
+		return
+	}
+
+	detail, err := a.catalog.GetDetail(r.Context(), access, itemID)
+	if err != nil {
+		writeCatalogError(w, err)
+		return
+	}
+
+	var allowTypes map[string]struct{}
+	if rawTypes := strings.TrimSpace(queryParam(r.URL.Query(), "includeSegmentTypes")); rawTypes != "" {
+		allowTypes = make(map[string]struct{})
+		for _, part := range strings.Split(rawTypes, ",") {
+			if t := strings.ToLower(strings.TrimSpace(part)); t != "" {
+				allowTypes[t] = struct{}{}
+			}
+		}
+	}
+
+	itemHex := idcodec.EncodeHex32(detail.ID)
+	segments := make([]mediaSegmentDto, 0, len(detail.Markers))
+	for i, m := range detail.Markers {
+		segType, ok := mapMarkerKindToSegmentType(m.Kind)
+		if !ok {
+			continue
+		}
+		if len(allowTypes) > 0 {
+			if _, want := allowTypes[strings.ToLower(segType)]; !want {
+				continue
+			}
+		}
+		segments = append(segments, mediaSegmentDto{
+			ID:         fmt.Sprintf("%s-%d", itemHex, i),
+			ItemID:     itemHex,
+			Type:       segType,
+			StartTicks: msToTicks(m.StartMS),
+			EndTicks:   msToTicks(m.EndMS),
+		})
+	}
+
+	writeJSON(w, http.StatusOK, mediaSegmentsResultDto{
+		Items:            segments,
+		TotalRecordCount: len(segments),
+	})
+}
+
+func mapMarkerKindToSegmentType(kind string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "intro":
+		return "Intro", true
+	case "recap":
+		return "Recap", true
+	case "credits", "outro":
+		return "Outro", true
+	case "commercial":
+		return "Commercial", true
+	case "preview":
+		return "Preview", true
+	default:
+		return "", false
+	}
+}
+
+type introTimestampsDto struct {
+	EpisodeID        string  `json:"EpisodeId"`
+	Valid            bool    `json:"Valid"`
+	IntroStart       float64 `json:"IntroStart"`
+	IntroEnd         float64 `json:"IntroEnd"`
+	ShowSkipPromptAt float64 `json:"ShowSkipPromptAt"`
+	HideSkipPromptAt float64 `json:"HideSkipPromptAt"`
+	RecapStart       float64 `json:"RecapStart,omitempty"`
+	RecapEnd         float64 `json:"RecapEnd,omitempty"`
+	CreditsStart     float64 `json:"CreditsStart,omitempty"`
+	CreditsEnd       float64 `json:"CreditsEnd,omitempty"`
+}
+
+// GET /emby/Episode/{itemId}/IntroTimestamps
+func (a *Adapter) handleEpisodeIntroTimestamps(w http.ResponseWriter, r *http.Request) {
+	if a.catalog == nil {
+		writeEmbyError(w, http.StatusServiceUnavailable, "catalog service unavailable")
+		return
+	}
+	principal, _ := principalFromContext(r.Context())
+	access := userAccessFromUser(principal.User)
+
+	itemID, err := idcodec.ParseFlexibleID(r.PathValue("itemId"))
+	if err != nil {
+		writeEmbyError(w, http.StatusBadRequest, "invalid itemId")
+		return
+	}
+
+	detail, err := a.catalog.GetDetail(r.Context(), access, itemID)
+	if err != nil {
+		writeCatalogError(w, err)
+		return
+	}
+
+	dto := introTimestampsDto{
+		EpisodeID: idcodec.EncodeHex32(detail.ID),
+	}
+	for _, m := range detail.Markers {
+		startSec := float64(m.StartMS) / 1000.0
+		endSec := float64(m.EndMS) / 1000.0
+		switch strings.ToLower(strings.TrimSpace(m.Kind)) {
+		case "intro":
+			if !dto.Valid && m.EndMS > m.StartMS {
+				dto.Valid = true
+				dto.IntroStart = startSec
+				dto.IntroEnd = endSec
+				dto.ShowSkipPromptAt = startSec
+				hideAt := startSec + 8.0
+				if hideAt > endSec {
+					hideAt = endSec
+				}
+				dto.HideSkipPromptAt = hideAt
+			}
+		case "recap":
+			if dto.RecapEnd == 0 && m.EndMS > m.StartMS {
+				dto.RecapStart = startSec
+				dto.RecapEnd = endSec
+			}
+		case "credits", "outro":
+			if dto.CreditsEnd == 0 && m.EndMS > m.StartMS {
+				dto.CreditsStart = startSec
+				dto.CreditsEnd = endSec
+			}
+		}
+	}
+
+	writeJSON(w, http.StatusOK, dto)
 }
 
 // GET /emby/Shows/{seriesId}/Seasons

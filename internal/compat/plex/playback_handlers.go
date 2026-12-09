@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
+	"github.com/moooyo/goby/internal/kernel/subtitle"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
 )
@@ -197,7 +199,7 @@ func (a *Adapter) handleUniversalTranscodeDecision(w http.ResponseWriter, r *htt
 		return
 	}
 	access := userAccessFromPrincipal(principal)
-	detail, _, plan, err := a.planUniversalTranscode(r.Context(), r, principal, access, false)
+	detail, selectedAsset, plan, err := a.planUniversalTranscode(r.Context(), r, principal, access, false)
 	if err != nil {
 		writePlaybackPlanError(w, err)
 		return
@@ -205,11 +207,236 @@ func (a *Adapter) handleUniversalTranscodeDecision(w http.ResponseWriter, r *htt
 
 	w.Header().Set("X-Goby-Playback-Tier", string(plan.Tier))
 	meta := a.detailToPlexMetadata(r.Context(), access, detail)
+
+	partDecision := "transcode"
+	videoDecision := "transcode"
+	audioDecision := "transcode"
+	var (
+		generalText    = "Direct play not available; Conversion OK."
+		directPlayCode = 3000
+		directPlayText = "App cannot direct play this item. Direct play is disabled or incompatible."
+		transcodeCode  = 1001
+		transcodeText  = "Direct play not available; Conversion OK."
+	)
+	switch plan.Tier {
+	case playback.TierDirectPlay:
+		partDecision = "directplay"
+		videoDecision = "copy"
+		audioDecision = "copy"
+		generalText = "Direct play OK."
+		directPlayCode = 1000
+		directPlayText = "Direct play OK."
+		transcodeCode = 1001
+		transcodeText = "Direct play not available; Conversion OK."
+	case playback.TierCMAFRemux:
+		videoDecision = "copy"
+		audioDecision = "copy"
+	case playback.TierDemuxedHybrid:
+		videoDecision = "copy"
+		audioDecision = "transcode"
+	}
+
+	for mi := range meta.Media {
+		for pi := range meta.Media[mi].Part {
+			if selectedAsset.ID > 0 && meta.Media[mi].Part[pi].ID != selectedAsset.ID {
+				continue
+			}
+			meta.Media[mi].Part[pi].Decision = partDecision
+			for si := range meta.Media[mi].Part[pi].Stream {
+				st := &meta.Media[mi].Part[pi].Stream[si]
+				switch st.StreamType {
+				case 1:
+					st.Decision = videoDecision
+				case 2:
+					if plan.SelectedAudioIdx < 0 || int(st.Index) == plan.SelectedAudioIdx {
+						st.Decision = audioDecision
+					}
+				case 3:
+					if plan.SelectedSubIdx >= 0 && int(st.Index) == plan.SelectedSubIdx {
+						if plan.SubtitleDelivery == playback.SubtitleBurnIn {
+							st.Decision = "burn"
+						} else {
+							st.Decision = "copy"
+						}
+					}
+				}
+			}
+		}
+	}
+
 	writeContainer(w, r, MediaContainer{
-		Size:       1,
-		Identifier: "com.plexapp.plugins.library",
-		Metadata:   []PlexMetadata{meta},
+		Size:                   1,
+		Identifier:             "com.plexapp.plugins.library",
+		GeneralDecisionCode:    1000,
+		GeneralDecisionText:    generalText,
+		DirectPlayDecisionCode: directPlayCode,
+		DirectPlayDecisionText: directPlayText,
+		TranscodeDecisionCode:  transcodeCode,
+		TranscodeDecisionText:  transcodeText,
+		Metadata:               []PlexMetadata{meta},
 	})
+}
+
+func (a *Adapter) handleUniversalTranscodePing(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
+	writeContainer(w, r, MediaContainer{Size: 0})
+}
+
+func (a *Adapter) handleUniversalTranscodeStop(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+	if a.cfg.ReleaseSession != nil && principal.SessionID > 0 {
+		a.cfg.ReleaseSession(principal.SessionID)
+	}
+	writeContainer(w, r, MediaContainer{Size: 0})
+}
+
+// resolveAuthorizedAssetOwner performs fail-closed library and item-level RBAC
+// validation for an assetID (checking library grants, MaxParentalRating, and BlockedTags).
+func (a *Adapter) resolveAuthorizedAssetOwner(
+	ctx context.Context,
+	r *http.Request,
+	access catalog.UserAccess,
+	assetID int64,
+) (owningItemID int64, status int, msg string) {
+	var owningLibID int64
+	if a.cfg.AssetItemID != nil {
+		if id, ok := a.cfg.AssetItemID(ctx, assetID); ok && id > 0 {
+			owningItemID = id
+		}
+	}
+	if owningItemID <= 0 {
+		meta, metaErr := a.cfg.MediaPlane.ResolveAssetMeta(ctx, assetID)
+		if metaErr != nil {
+			switch {
+			case errors.Is(metaErr, mediaplane.ErrAssetNotFound):
+				return 0, http.StatusNotFound, "not found"
+			case errors.Is(metaErr, mediaplane.ErrForbidden):
+				return 0, http.StatusForbidden, "forbidden"
+			default:
+				return 0, http.StatusInternalServerError, "internal server error"
+			}
+		}
+		owningItemID = meta.ItemID
+		owningLibID = meta.LibraryID
+	}
+	if owningLibID <= 0 && a.cfg.AssetLibraryID != nil {
+		if libID, ok := a.cfg.AssetLibraryID(ctx, assetID); ok && libID > 0 {
+			owningLibID = libID
+		}
+	}
+	if owningLibID > 0 && !access.AllowsLibrary(owningLibID) {
+		return 0, http.StatusForbidden, "forbidden"
+	}
+
+	// If the caller also supplied ?ratingKey=, ensure it refers to the same owning
+	// item so a restricted client cannot substitute an allowed ratingKey.
+	if rawRK := strings.TrimSpace(r.URL.Query().Get("ratingKey")); rawRK != "" {
+		rkItemID, rkErr := parseRatingKey(rawRK)
+		if rkErr != nil {
+			return 0, http.StatusBadRequest, "invalid ratingKey"
+		}
+		if owningItemID > 0 && rkItemID != owningItemID {
+			return 0, http.StatusForbidden, "forbidden"
+		}
+		if owningItemID <= 0 {
+			owningItemID = rkItemID
+		}
+	}
+
+	if owningItemID <= 0 {
+		return 0, http.StatusForbidden, "forbidden"
+	}
+	return owningItemID, 0, ""
+}
+
+const maxPlexSubtitleBytes = 64 << 20 // 64 MiB cap
+
+// GET/HEAD /library/streams/{assetId}/{streamIndex}
+func (a *Adapter) handleLibraryStream(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+	if a.cfg.MediaPlane == nil {
+		http.Error(w, "mediaplane service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if a.cfg.Catalog == nil {
+		http.Error(w, "catalog service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+
+	assetID, err := strconv.ParseInt(r.PathValue("assetId"), 10, 64)
+	if err != nil || assetID <= 0 {
+		http.Error(w, "invalid assetId", http.StatusBadRequest)
+		return
+	}
+	streamIndex, err := strconv.Atoi(strings.TrimSpace(r.PathValue("streamIndex")))
+	if err != nil || streamIndex < 0 {
+		http.Error(w, "invalid streamIndex", http.StatusBadRequest)
+		return
+	}
+
+	access := userAccessFromPrincipal(principal)
+	owningItemID, status, msg := a.resolveAuthorizedAssetOwner(r.Context(), r, access, assetID)
+	if status != 0 {
+		http.Error(w, msg, status)
+		return
+	}
+
+	// Enforce item-level RBAC (library grants, MaxParentalRating, BlockedTags) via GetDetail.
+	detail, err := a.cfg.Catalog.GetDetail(r.Context(), access, owningItemID)
+	if err != nil {
+		writeCatalogError(w, err)
+		return
+	}
+
+	var subStream catalog.MediaStream
+	found := false
+	for _, ver := range detail.Versions {
+		for _, asset := range ver.Assets {
+			if asset.ID != assetID {
+				continue
+			}
+			for _, st := range asset.Streams {
+				if strings.EqualFold(st.Kind, "subtitle") && int(st.StreamIndex) == streamIndex {
+					subStream = st
+					found = true
+					break
+				}
+			}
+			if found {
+				break
+			}
+		}
+		if found {
+			break
+		}
+	}
+	if !found || subStream.BlobKey == "" {
+		http.Error(w, "subtitle stream not found", http.StatusNotFound)
+		return
+	}
+
+	raw, err := a.readBlobBytes(r.Context(), subStream.BlobKey, maxPlexSubtitleBytes)
+	if err != nil {
+		writeMediaPlaneError(w, err)
+		return
+	}
+
+	out := raw
+	outFmt := strings.ToLower(strings.TrimSpace(subStream.Codec))
+	if reqFmt := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format"))); reqFmt != "" && reqFmt != outFmt {
+		converted, convErr := subtitle.Convert(outFmt, reqFmt, raw)
+		if convErr != nil {
+			http.Error(w, "unsupported subtitle conversion", http.StatusUnsupportedMediaType)
+			return
+		}
+		out = converted
+		outFmt = reqFmt
+	}
+
+	w.Header().Set("Content-Type", subtitle.ContentType(outFmt))
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.Header().Set("Content-Length", strconv.Itoa(len(out)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(out)
+	}
 }
 
 func (a *Adapter) handlePartFile(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
@@ -228,53 +455,9 @@ func (a *Adapter) handlePartFile(w http.ResponseWriter, r *http.Request, princip
 	}
 
 	access := userAccessFromPrincipal(principal)
-
-	var owningItemID int64
-	var owningLibID int64
-	if a.cfg.AssetItemID != nil {
-		if id, ok := a.cfg.AssetItemID(r.Context(), assetID); ok && id > 0 {
-			owningItemID = id
-		}
-	}
-	if owningItemID <= 0 {
-		meta, metaErr := a.cfg.MediaPlane.ResolveAssetMeta(r.Context(), assetID)
-		if metaErr != nil {
-			writeMediaPlaneError(w, metaErr)
-			return
-		}
-		owningItemID = meta.ItemID
-		owningLibID = meta.LibraryID
-	}
-	if owningLibID <= 0 && a.cfg.AssetLibraryID != nil {
-		if libID, ok := a.cfg.AssetLibraryID(r.Context(), assetID); ok && libID > 0 {
-			owningLibID = libID
-		}
-	}
-	if owningLibID > 0 && !access.AllowsLibrary(owningLibID) {
-		http.Error(w, "forbidden", http.StatusForbidden)
-		return
-	}
-
-	// If the caller also supplied ?ratingKey=, ensure it refers to the same owning
-	// item so a restricted client cannot substitute an allowed ratingKey.
-	if rawRK := strings.TrimSpace(r.URL.Query().Get("ratingKey")); rawRK != "" {
-		rkItemID, rkErr := parseRatingKey(rawRK)
-		if rkErr != nil {
-			http.Error(w, "invalid ratingKey", http.StatusBadRequest)
-			return
-		}
-		if owningItemID > 0 && rkItemID != owningItemID {
-			http.Error(w, "forbidden", http.StatusForbidden)
-			return
-		}
-		if owningItemID <= 0 {
-			owningItemID = rkItemID
-		}
-	}
-
-	if owningItemID <= 0 {
-		// Fail closed: cannot verify owning item's library grants, parental rating, or blocked tags.
-		http.Error(w, "forbidden", http.StatusForbidden)
+	owningItemID, status, msg := a.resolveAuthorizedAssetOwner(r.Context(), r, access, assetID)
+	if status != 0 {
+		http.Error(w, msg, status)
 		return
 	}
 
@@ -487,7 +670,7 @@ func assetToDescriptor(asset catalog.MediaAsset) playback.AssetDescriptor {
 				Title:      st.Title,
 				IsDefault:  st.IsDefault,
 				IsForced:   st.IsForced,
-				IsExternal: st.IsExternal,
+				IsExternal: st.IsExternal || st.BlobKey != "",
 			})
 		}
 	}
@@ -592,7 +775,380 @@ func buildClientCapability(r *http.Request, preferCMAFHLS bool) playback.ClientC
 		cap.ClientVTT = false
 	}
 
+	// Parse X-Plex-Client-Profile-Extra directives from header or query param.
+	profileExtra := strings.TrimSpace(r.Header.Get("X-Plex-Client-Profile-Extra"))
+	if profileExtra == "" {
+		profileExtra = strings.TrimSpace(q.Get("X-Plex-Client-Profile-Extra"))
+	}
+	if profileExtra != "" {
+		applyPlexClientProfileExtra(&cap, profileExtra)
+	}
+
 	return cap
+}
+
+type profileExtraDirective struct {
+	name   string
+	params url.Values
+}
+
+func parseProfileExtraDirectives(raw string) []profileExtraDirective {
+	var out []profileExtraDirective
+	i := 0
+	for i < len(raw) {
+		for i < len(raw) && (raw[i] == '+' || raw[i] == ';' || raw[i] == ' ' || raw[i] == '\t') {
+			i++
+		}
+		if i >= len(raw) {
+			break
+		}
+		open := strings.IndexByte(raw[i:], '(')
+		if open < 0 {
+			break
+		}
+		name := strings.ToLower(strings.TrimSpace(raw[i : i+open]))
+		startArgs := i + open + 1
+		closeRel := strings.IndexByte(raw[startArgs:], ')')
+		if closeRel < 0 {
+			break
+		}
+		inner := raw[startArgs : startArgs+closeRel]
+		i = startArgs + closeRel + 1
+
+		if name == "" {
+			continue
+		}
+		params, err := url.ParseQuery(inner)
+		if err != nil {
+			params = parseLooseKeyValues(inner)
+		}
+		out = append(out, profileExtraDirective{
+			name:   name,
+			params: params,
+		})
+	}
+	return out
+}
+
+func parseLooseKeyValues(raw string) url.Values {
+	out := make(url.Values)
+	for _, pair := range strings.Split(raw, "&") {
+		if k, v, ok := strings.Cut(pair, "="); ok {
+			k = strings.TrimSpace(k)
+			if k != "" {
+				out.Add(k, strings.TrimSpace(v))
+			}
+		}
+	}
+	return out
+}
+
+func applyPlexClientProfileExtra(cap *playback.ClientCapability, raw string) {
+	directives := parseProfileExtraDirectives(raw)
+	for _, d := range directives {
+		switch d.name {
+		case "add-direct-play-profile":
+			applyExtraDirectPlayProfile(cap, d.params)
+		case "add-limitation":
+			applyExtraLimitation(cap, d.params)
+		case "append-transcode-target-codec", "add-transcode-target-audio-codec":
+			applyExtraTranscodeTargetCodec(cap, d.params)
+		}
+	}
+}
+
+func applyExtraDirectPlayProfile(cap *playback.ClientCapability, params url.Values) {
+	pType := strings.ToLower(strings.TrimSpace(params.Get("type")))
+	if pType != "" && pType != "videoprofile" {
+		return
+	}
+	containers := splitCleanLowerCSV(params.Get("container"))
+	videoCodecs := splitCleanLowerCSV(params.Get("videoCodec"))
+	audioCodecs := splitCleanLowerCSV(params.Get("audioCodec"))
+	if len(containers) == 0 && len(videoCodecs) == 0 && len(audioCodecs) == 0 {
+		return
+	}
+
+	// Preserve the base client profile as the first structured DirectPlayProfile
+	// before appending extra profiles so combinations remain non-Cartesian.
+	if len(cap.DirectPlayProfiles) == 0 {
+		cap.DirectPlayProfiles = append(cap.DirectPlayProfiles, playback.ContainerProfile{
+			Containers:  slices.Clone(cap.Containers),
+			VideoCodecs: slices.Clone(cap.VideoCodecs),
+			AudioCodecs: slices.Clone(cap.AudioCodecs),
+		})
+	}
+
+	profVideo := videoCodecs
+	if len(profVideo) == 0 {
+		profVideo = slices.Clone(cap.VideoCodecs)
+	}
+	profAudio := audioCodecs
+	if len(profAudio) == 0 {
+		profAudio = slices.Clone(cap.AudioCodecs)
+	}
+	profCont := containers
+	if len(profCont) == 0 {
+		profCont = slices.Clone(cap.Containers)
+	}
+
+	cap.DirectPlayProfiles = append(cap.DirectPlayProfiles, playback.ContainerProfile{
+		Containers:  profCont,
+		VideoCodecs: profVideo,
+		AudioCodecs: profAudio,
+	})
+	cap.Containers = appendUniqueLower(cap.Containers, containers...)
+	cap.VideoCodecs = appendUniqueLower(cap.VideoCodecs, videoCodecs...)
+	cap.AudioCodecs = appendUniqueLower(cap.AudioCodecs, audioCodecs...)
+}
+
+func applyExtraLimitation(cap *playback.ClientCapability, params url.Values) {
+	scope := strings.ToLower(strings.TrimSpace(params.Get("scope")))
+	scopeName := normalizePlexCodec(params.Get("scopeName"))
+	limType := strings.ToLower(strings.TrimSpace(params.Get("type")))
+	name := strings.ToLower(strings.TrimSpace(params.Get("name")))
+	val := strings.TrimSpace(params.Get("value"))
+	if name == "" || val == "" {
+		return
+	}
+
+	isGlobal := scopeName == "" || scopeName == "*"
+
+	switch scope {
+	case "", "videocodec":
+		if isGlobal {
+			applyGlobalPlexLimitation(cap, limType, name, val)
+			return
+		}
+		if cap.VideoConstraints == nil {
+			cap.VideoConstraints = make(map[string]playback.CodecConstraint)
+		}
+		c, existed := cap.VideoConstraints[scopeName]
+		if !existed {
+			// Inherit base HDR/DV defaults so adding a width/level limit does not
+			// unintentionally disable HDR/DV on capable clients.
+			c.SupportsHDR = cap.SupportsHDR
+			c.SupportsDV = cap.SupportsDV
+		}
+		applyVideoCodecPlexLimitation(&c, cap, scopeName, limType, name, val)
+		cap.VideoConstraints[scopeName] = c
+
+	case "videoaudiocodec", "audiocodec":
+		if name == "audio.channels" && limType == "upperbound" {
+			if ch, err := strconv.Atoi(val); err == nil && ch > 0 {
+				if isGlobal {
+					if cap.MaxAudioChannels == 0 || ch < cap.MaxAudioChannels {
+						cap.MaxAudioChannels = ch
+					}
+				} else {
+					if cap.AudioConstraints == nil {
+						cap.AudioConstraints = make(map[string]playback.CodecConstraint)
+					}
+					ac := cap.AudioConstraints[scopeName]
+					if ac.MaxAudioChannels == 0 || ch < ac.MaxAudioChannels {
+						ac.MaxAudioChannels = ch
+					}
+					cap.AudioConstraints[scopeName] = ac
+				}
+			}
+		}
+	}
+}
+
+func applyGlobalPlexLimitation(cap *playback.ClientCapability, limType, name, val string) {
+	switch name {
+	case "video.width":
+		if limType == "upperbound" {
+			if w, err := strconv.Atoi(val); err == nil && w > 0 && (cap.MaxWidth == 0 || w < cap.MaxWidth) {
+				cap.MaxWidth = w
+			}
+		}
+	case "video.height":
+		if limType == "upperbound" {
+			if h, err := strconv.Atoi(val); err == nil && h > 0 && (cap.MaxHeight == 0 || h < cap.MaxHeight) {
+				cap.MaxHeight = h
+			}
+		}
+	case "video.bitdepth":
+		switch limType {
+		case "upperbound":
+			if bd, err := strconv.Atoi(val); err == nil && bd > 0 {
+				cap.Supports10Bit = bd >= 10
+			}
+		case "notmatch":
+			if bd, err := strconv.Atoi(val); err == nil && bd >= 10 {
+				cap.Supports10Bit = false
+			}
+		}
+	case "video.bitrate":
+		if limType == "upperbound" {
+			if kbps, err := strconv.ParseInt(val, 10, 64); err == nil && kbps > 0 {
+				bps := kbps * 1000
+				if cap.MaxBitrateBPS == 0 || bps < cap.MaxBitrateBPS {
+					cap.MaxBitrateBPS = bps
+				}
+			}
+		}
+	case "video.level":
+		if limType == "upperbound" {
+			if maxW, maxH, ok := plexVideoLevelCeiling("h264", val); ok {
+				if cap.MaxWidth == 0 || maxW < cap.MaxWidth {
+					cap.MaxWidth = maxW
+				}
+				if cap.MaxHeight == 0 || maxH < cap.MaxHeight {
+					cap.MaxHeight = maxH
+				}
+			}
+		}
+	case "video.colortrc", "video.hdr":
+		lower := strings.ToLower(val)
+		if limType == "notmatch" && (strings.Contains(lower, "smpte2084") || strings.Contains(lower, "arib-std-b67") || strings.Contains(lower, "pq") || strings.Contains(lower, "hlg") || strings.Contains(lower, "hdr")) {
+			cap.SupportsHDR = false
+		}
+	case "video.dovipresent", "video.doviprofile":
+		lower := strings.ToLower(val)
+		if (limType == "notmatch" && (lower == "1" || lower == "true")) || (limType == "match" && (lower == "0" || lower == "false")) {
+			cap.SupportsDV = false
+		}
+	}
+}
+
+func applyVideoCodecPlexLimitation(dst *playback.CodecConstraint, cap *playback.ClientCapability, codec, limType, name, val string) {
+	switch name {
+	case "video.width":
+		if limType == "upperbound" {
+			if w, err := strconv.Atoi(val); err == nil && w > 0 && (dst.MaxWidth == 0 || w < dst.MaxWidth) {
+				dst.MaxWidth = w
+			}
+		}
+	case "video.height":
+		if limType == "upperbound" {
+			if h, err := strconv.Atoi(val); err == nil && h > 0 && (dst.MaxHeight == 0 || h < dst.MaxHeight) {
+				dst.MaxHeight = h
+			}
+		}
+	case "video.bitdepth":
+		switch limType {
+		case "upperbound":
+			if bd, err := strconv.Atoi(val); err == nil && bd > 0 && (dst.MaxBitDepth == 0 || bd < dst.MaxBitDepth) {
+				dst.MaxBitDepth = bd
+			}
+		case "notmatch":
+			if bd, err := strconv.Atoi(val); err == nil && bd >= 10 && (dst.MaxBitDepth == 0 || dst.MaxBitDepth > 8) {
+				dst.MaxBitDepth = 8
+			}
+		}
+	case "video.bitrate":
+		if limType == "upperbound" {
+			if kbps, err := strconv.ParseInt(val, 10, 64); err == nil && kbps > 0 {
+				bps := kbps * 1000
+				if cap.MaxBitrateBPS == 0 || bps < cap.MaxBitrateBPS {
+					cap.MaxBitrateBPS = bps
+				}
+			}
+		}
+	case "video.level":
+		if limType == "upperbound" {
+			if maxW, maxH, ok := plexVideoLevelCeiling(codec, val); ok {
+				if dst.MaxWidth == 0 || maxW < dst.MaxWidth {
+					dst.MaxWidth = maxW
+				}
+				if dst.MaxHeight == 0 || maxH < dst.MaxHeight {
+					dst.MaxHeight = maxH
+				}
+			}
+		}
+	case "video.colortrc", "video.hdr":
+		lower := strings.ToLower(val)
+		if limType == "notmatch" && (strings.Contains(lower, "smpte2084") || strings.Contains(lower, "arib-std-b67") || strings.Contains(lower, "pq") || strings.Contains(lower, "hlg") || strings.Contains(lower, "hdr")) {
+			dst.SupportsHDR = false
+		}
+	case "video.dovipresent", "video.doviprofile":
+		lower := strings.ToLower(val)
+		if (limType == "notmatch" && (lower == "1" || lower == "true")) || (limType == "match" && (lower == "0" || lower == "false")) {
+			dst.SupportsDV = false
+		}
+	}
+}
+
+func applyExtraTranscodeTargetCodec(cap *playback.ClientCapability, params url.Values) {
+	pType := strings.ToLower(strings.TrimSpace(params.Get("type")))
+	if pType != "" && pType != "videoprofile" {
+		return
+	}
+	if vcs := splitCleanLowerCSV(params.Get("videoCodec")); len(vcs) > 0 {
+		cap.VideoCodecs = appendUniqueLower(cap.VideoCodecs, vcs...)
+	}
+	if acs := splitCleanLowerCSV(params.Get("audioCodec")); len(acs) > 0 {
+		cap.AudioCodecs = appendUniqueLower(cap.AudioCodecs, acs...)
+	}
+}
+
+func plexVideoLevelCeiling(codec, val string) (int, int, bool) {
+	lvl, err := strconv.Atoi(strings.TrimSpace(val))
+	if err != nil || lvl <= 0 {
+		return 0, 0, false
+	}
+	switch normalizePlexCodec(codec) {
+	case "hevc":
+		switch {
+		case lvl <= 93:
+			return 1280, 720, true
+		case lvl <= 123:
+			return 1920, 1080, true
+		case lvl <= 153:
+			return 3840, 2160, true
+		default:
+			return 0, 0, false
+		}
+	default:
+		switch {
+		case lvl <= 30:
+			return 720, 576, true
+		case lvl <= 31:
+			return 1280, 720, true
+		case lvl <= 42:
+			return 1920, 1080, true
+		case lvl <= 52:
+			return 3840, 2160, true
+		default:
+			return 0, 0, false
+		}
+	}
+}
+
+func normalizePlexCodec(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "avc", "avc1":
+		return "h264"
+	case "h265", "hvc1", "hev1":
+		return "hevc"
+	case "matroska":
+		return "mkv"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
+
+func splitCleanLowerCSV(raw string) []string {
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if s := normalizePlexCodec(p); s != "" && !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func appendUniqueLower(dst []string, vals ...string) []string {
+	for _, v := range vals {
+		nv := normalizePlexCodec(v)
+		if nv != "" && !slices.Contains(dst, nv) {
+			dst = append(dst, nv)
+		}
+	}
+	return dst
 }
 
 func splitCleanCSV(raw string) []string {
