@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, Box, Button, Chip, Dialog, DialogContent, DialogTitle, FormControlLabel, IconButton, MenuItem, Paper, Skeleton, Stack, Switch, Tab, Table, TableBody, TableCell, TableContainer, TableHead, TablePagination, TableRow, Tabs, TextField, ToggleButton, ToggleButtonGroup, Tooltip, Typography } from './ui';
-import { CloseRounded, ContentCopyRounded, DownloadRounded, HistoryRounded, RefreshRounded, SubjectRounded } from './icons';
+import { Alert, Box, Button, Chip, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, IconButton, MenuItem, Paper, Skeleton, Stack, Switch, Tab, Table, TableBody, TableCell, TableContainer, TableHead, TablePagination, TableRow, Tabs, TextField, ToggleButton, ToggleButtonGroup, Tooltip, Typography } from './ui';
+import { CloseRounded, ContentCopyRounded, DeleteOutlineRounded, DownloadRounded, HistoryRounded, RefreshRounded, SubjectRounded } from './icons';
 import { adminApi, ApiError, isAbortError } from './api';
 import type { ActivityAction, ActivityEntry, ActivityResourceKind, ActivityResponse, ActivitySeverity, ServerLogFile, ServerLogLinesResponse, ServerLogsResponse } from './api';
+import { evictRemoteWorker, formatCompactBytes, formatHitRate, getRuntimeObservability, listRemoteWorkers } from './runtimeMonitoringApi';
+import type { NodeRole, RemoteWorkerInfo, RemoteWorkersResponse, RuntimeObservabilitySummary } from './runtimeMonitoringApi';
 import { ErrorNotice, PageHeading } from './components';
 import { pageURL } from './dashboardNavigation';
 import { colors } from './theme';
@@ -435,11 +437,261 @@ function LogsPanel() {
   </Box>;
 }
 
+function nodeRoleColor(role: NodeRole): 'primary' | 'info' | 'success' {
+  if (role === 'dataplane') return 'success';
+  if (role === 'control') return 'info';
+  return 'primary';
+}
+
+function RuntimeWorkersPanel() {
+  const { t, locale } = useTranslation();
+  const [revision, setRevision] = useState(0);
+  const [completedRevision, setCompletedRevision] = useState(-1);
+  const [runtime, setRuntime] = useState<RuntimeObservabilitySummary>();
+  const [runtimeError, setRuntimeError] = useState<unknown>();
+  const [workers, setWorkers] = useState<RemoteWorkersResponse>();
+  const [workersError, setWorkersError] = useState<unknown>();
+  const [evictTarget, setEvictTarget] = useState<RemoteWorkerInfo | null>(null);
+  const [evicting, setEvicting] = useState(false);
+  const [evictError, setEvictError] = useState<unknown>();
+  const [evictedNotice, setEvictedNotice] = useState<string | null>(null);
+  const loading = completedRevision !== revision;
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    setRuntimeError(undefined);
+    setWorkersError(undefined);
+    void Promise.allSettled([
+      getRuntimeObservability(signal),
+      listRemoteWorkers(signal),
+    ]).then(([runtimeResult, workersResult]) => {
+      if (signal.aborted) return;
+      if (runtimeResult.status === 'fulfilled') {
+        setRuntime(runtimeResult.value);
+      } else if (!isAbortError(runtimeResult.reason)) {
+        setRuntimeError(runtimeResult.reason);
+      }
+      if (workersResult.status === 'fulfilled') {
+        setWorkers(workersResult.value);
+      } else if (!isAbortError(workersResult.reason)) {
+        setWorkersError(workersResult.reason);
+      }
+      setCompletedRevision(revision);
+    });
+    return () => controller.abort();
+  }, [revision]);
+
+  function refresh() {
+    setRevision((current) => current + 1);
+  }
+
+  function openEvictDialog(worker: RemoteWorkerInfo) {
+    setEvictError(undefined);
+    setEvictTarget(worker);
+  }
+
+  function closeEvictDialog() {
+    if (evicting) return;
+    setEvictTarget(null);
+    setEvictError(undefined);
+  }
+
+  async function confirmEvict() {
+    if (!evictTarget || evicting) return;
+    const workerId = evictTarget.WorkerId;
+    setEvicting(true);
+    setEvictError(undefined);
+    try {
+      await evictRemoteWorker(workerId);
+      setEvictTarget(null);
+      setEvictedNotice(t('Remote worker {workerId} was evicted from the active registry.', { workerId }));
+      setRevision((current) => current + 1);
+    } catch (cause: unknown) {
+      if (!isAbortError(cause)) setEvictError(cause);
+    } finally {
+      setEvicting(false);
+    }
+  }
+
+  const healthyCount = workers ? workers.Workers.filter((worker) => worker.Healthy).length : 0;
+
+  return <Box className="system-runtime-stack" aria-busy={loading}>
+    {evictedNotice && <Alert severity="success" onClose={() => setEvictedNotice(null)}>{evictedNotice}</Alert>}
+    {runtimeError !== undefined && <ErrorNotice error={runtimeError} retry={refresh} />}
+
+    <Paper component="section" aria-label="Node & Data Plane" variant="outlined" style={panelStyle}>
+      <Stack direction="row" style={sectionHeaderStyle}>
+        <Stack direction="row" style={{ alignItems: 'center', gap: 9.6, flexWrap: 'wrap' }}>
+          <Typography variant="h4" component="h2">Node & Data Plane</Typography>
+          {runtime && <Chip translate="no" size="small" color={nodeRoleColor(runtime.Node.Role)} label={runtime.Node.Role} />}
+          {runtime && <Chip
+            size="small"
+            color={runtime.CQRS.Ready ? 'success' : runtime.CQRS.Enabled ? 'warning' : 'default'}
+            label={runtime.CQRS.Ready ? 'CQRS Ready' : runtime.CQRS.Enabled ? 'CQRS Warming up' : 'CQRS Disabled'}
+          />}
+        </Stack>
+        <Tooltip title="Refresh runtime status"><span><IconButton aria-label="Refresh runtime status" onClick={refresh} disabled={loading}><RefreshRounded fontSize="small" /></IconButton></span></Tooltip>
+      </Stack>
+
+      {loading && !runtime && <LoadingRows label="Loading runtime status" />}
+      {runtime && <>
+        <div className="system-runtime-capabilities">
+          <Chip size="small" color={runtime.Node.ControlPlane ? 'success' : 'default'} variant={runtime.Node.ControlPlane ? 'filled' : 'outlined'} label="Control Plane" />
+          <Chip size="small" color={runtime.Node.DataPlane ? 'success' : 'default'} variant={runtime.Node.DataPlane ? 'filled' : 'outlined'} label="Data Plane" />
+          <Chip size="small" color={runtime.Node.SharedMediaTicketSecretConfigured ? 'info' : 'default'} variant={runtime.Node.SharedMediaTicketSecretConfigured ? 'filled' : 'outlined'} label={runtime.Node.SharedMediaTicketSecretConfigured ? 'Shared Media Ticket' : 'Ephemeral Media Ticket'} />
+          <Chip size="small" color={runtime.Node.RemoteWorkersEnabled ? 'info' : 'default'} variant={runtime.Node.RemoteWorkersEnabled ? 'filled' : 'outlined'} label="Remote Workers" />
+        </div>
+        <dl className="system-runtime-metrics">
+          <div>
+            <dt>{t('Indexed items')}</dt>
+            <dd>{runtime.CQRS.DocCount.toLocaleString(locale)}<small>{t('{count} trigrams', { count: runtime.CQRS.TrigramCount.toLocaleString(locale) })}</small></dd>
+          </div>
+          <div>
+            <dt>{t('Tracked users')}</dt>
+            <dd>{runtime.CQRS.TrackedUsers.toLocaleString(locale)}<small>{t('{count} user seeds', { count: runtime.CQRS.UserSeeds.toLocaleString(locale) })}</small></dd>
+          </div>
+          <div>
+            <dt>{t('CQRS hit rate')}</dt>
+            <dd>{formatHitRate(runtime.CQRS.Hits, runtime.CQRS.Fallbacks, locale)}<small>{t('{hits} hits · {fallbacks} fallbacks', { hits: runtime.CQRS.Hits.toLocaleString(locale), fallbacks: runtime.CQRS.Fallbacks.toLocaleString(locale) })}</small></dd>
+          </div>
+          <div>
+            <dt>{t('Catalog epoch')}</dt>
+            <dd>{runtime.CQRS.CatalogEpoch.toLocaleString(locale)}<small>{t('{count} rebuilds', { count: runtime.CQRS.Rebuilds.toLocaleString(locale) })}</small></dd>
+          </div>
+          <div>
+            <dt>{t('PG NOTIFY received')}</dt>
+            <dd>{runtime.CQRS.NotifyReceived.toLocaleString(locale)}<small>{t('{count} errors', { count: runtime.CQRS.NotifyErrors.toLocaleString(locale) })}</small></dd>
+          </div>
+          <div>
+            <dt>{t('PG NOTIFY published')}</dt>
+            <dd>{runtime.CQRS.NotifyPublished.toLocaleString(locale)}</dd>
+          </div>
+        </dl>
+      </>}
+    </Paper>
+
+    <Paper component="section" aria-label="Media Pipeline" variant="outlined" style={panelStyle}>
+      <Stack direction="row" style={sectionHeaderStyle}>
+        <Typography variant="h4" component="h2">Media Pipeline</Typography>
+      </Stack>
+      {loading && !runtime && <LoadingRows label="Loading runtime status" />}
+      {runtime && <div className="system-runtime-pipeline-grid">
+        <div className="system-runtime-subpanel">
+          <div className="system-runtime-subpanel-head">
+            <Typography variant="h4" component="h3">Zero-Disk Pipe fMP4</Typography>
+            <Chip size="small" color={runtime.PipeFMP4.Enabled ? 'success' : 'default'} label={runtime.PipeFMP4.Enabled ? 'Enabled' : 'Disabled'} />
+          </div>
+          <dl className="system-runtime-metrics">
+            <div><dt>{t('Active sessions')}</dt><dd>{runtime.PipeFMP4.SessionsActive.toLocaleString(locale)}</dd></div>
+            <div><dt>{t('Sessions started')}</dt><dd>{runtime.PipeFMP4.SessionsStarted.toLocaleString(locale)}</dd></div>
+            <div>
+              <dt>{t('Init / media segments')}</dt>
+              <dd>{(runtime.PipeFMP4.InitServed + runtime.PipeFMP4.SegmentsServed).toLocaleString(locale)}<small>{t('{init} init · {segments} media', { init: runtime.PipeFMP4.InitServed.toLocaleString(locale), segments: runtime.PipeFMP4.SegmentsServed.toLocaleString(locale) })}</small></dd>
+            </div>
+            <div><dt>{t('Bytes served')}</dt><dd>{formatCompactBytes(runtime.PipeFMP4.BytesServed, locale)}</dd></div>
+            <div><dt>{t('Disk fallbacks')}</dt><dd>{runtime.PipeFMP4.Fallbacks.toLocaleString(locale)}</dd></div>
+          </dl>
+        </div>
+        <div className="system-runtime-subpanel">
+          <div className="system-runtime-subpanel-head">
+            <Typography variant="h4" component="h3">Remote HLS Offload</Typography>
+            <Chip size="small" color={runtime.RemoteTranscode.Enabled ? 'success' : 'default'} label={runtime.RemoteTranscode.Enabled ? 'Enabled' : 'Disabled'} />
+          </div>
+          <dl className="system-runtime-metrics">
+            <div><dt>{t('Active jobs')}</dt><dd>{runtime.RemoteTranscode.Active.toLocaleString(locale)}</dd></div>
+            <div><dt>{t('Dispatched jobs')}</dt><dd>{runtime.RemoteTranscode.Dispatched.toLocaleString(locale)}</dd></div>
+            <div><dt>{t('Artifacts served')}</dt><dd>{runtime.RemoteTranscode.ArtifactsServed.toLocaleString(locale)}</dd></div>
+            <div><dt>{t('Local fallbacks')}</dt><dd>{runtime.RemoteTranscode.Fallbacks.toLocaleString(locale)}</dd></div>
+            <div><dt>{t('Errors')}</dt><dd>{runtime.RemoteTranscode.Errors.toLocaleString(locale)}</dd></div>
+          </dl>
+        </div>
+      </div>}
+    </Paper>
+
+    <Paper component="section" aria-label="Remote Worker Fleet" variant="outlined" style={panelStyle}>
+      <Stack direction="row" style={sectionHeaderStyle}>
+        <Stack direction="row" style={{ alignItems: 'center', gap: 9.6, flexWrap: 'wrap' }}>
+          <Typography variant="h4" component="h2">Remote Worker Fleet</Typography>
+          {workers && workers.Enabled && <Chip size="small" color={healthyCount > 0 ? 'success' : 'default'} label={t('{healthy} / {total} healthy', { healthy: healthyCount.toLocaleString(locale), total: workers.Workers.length.toLocaleString(locale) })} />}
+          {workers && !workers.Enabled && <Chip size="small" label="Disabled" />}
+        </Stack>
+        <Button size="small" startIcon={<RefreshRounded fontSize="small" />} onClick={refresh} disabled={loading}>Refresh</Button>
+      </Stack>
+
+      {workersError !== undefined && <Box style={{ padding: 16, borderTop: '1px solid var(--line)' }}><ErrorNotice error={workersError} retry={refresh} /></Box>}
+      {loading && !workers && <LoadingRows label="Loading remote workers" />}
+      {workers && !workers.Enabled && <Box style={{ padding: 16, borderTop: '1px solid var(--line)' }}>
+        <Alert severity="info">Remote workers are disabled on this server. Set GOBY_WORKER_SHARED_SECRET to enable remote goby-worker registration and HLS transcode offload.</Alert>
+      </Box>}
+      {workers && workers.Enabled && workers.Workers.length === 0 && <Stack spacing={1} className="goby-pad-empty" style={{ alignItems: 'center', borderTop: '1px solid var(--line)', textAlign: 'center' }}>
+        <Typography variant="h4" component="h3">No remote workers registered</Typography>
+        <Typography variant="body2" color="text.secondary">Start a goby-worker instance configured with this server URL and shared secret to join the fleet.</Typography>
+      </Stack>}
+      {workers && workers.Enabled && workers.Workers.length > 0 && <div className="system-activity-scroll" role="region" aria-label={t('Remote workers')} tabIndex={0}>
+        <table className="system-runtime-workers-table" aria-label={t('Remote workers')}>
+          <thead>
+            <tr>
+              <th scope="col">{t('Worker ID')}</th>
+              <th scope="col">{t('Health')}</th>
+              <th scope="col">{t('Backends')}</th>
+              <th scope="col" title={t('Active / Reserved / Max')}>{t('Encode slots')}</th>
+              <th scope="col" title={t('Active / Reserved / Max')}>{t('Analysis slots')}</th>
+              <th scope="col">{t('Load avg')}</th>
+              <th scope="col">{t('Last heartbeat')}</th>
+              <th scope="col">{t('Actions')}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {workers.Workers.map((worker) => <tr key={worker.WorkerId}>
+              <td>
+                <span className="system-runtime-worker-id system-mono" translate="no">{worker.WorkerId}</span>
+                {worker.BaseUrl && <span className="system-runtime-worker-url system-mono" translate="no">{worker.BaseUrl}</span>}
+              </td>
+              <td>
+                <Chip size="small" color={worker.Healthy ? 'success' : 'error'} label={worker.Healthy ? 'Healthy' : 'Unhealthy'} style={{ height: 22, borderRadius: '6px', fontSize: 11 }} />
+              </td>
+              <td>
+                {worker.Backends.length > 0
+                  ? <div className="system-runtime-backends">{worker.Backends.map((backend) => <Chip key={backend} translate="no" size="small" variant="outlined" label={backend} style={{ height: 22, borderRadius: '6px', fontSize: 11 }} />)}</div>
+                  : <span className="system-mono">—</span>}
+              </td>
+              <td className="system-mono">{worker.ActiveEncode}/{worker.ReservedEncode}/{worker.MaxEncodeSlots}</td>
+              <td className="system-mono">{worker.ActiveAnalysis}/{worker.ReservedAnalysis}/{worker.MaxAnalysisSlots}</td>
+              <td className="system-mono">{worker.LoadAverage.toFixed(2)}</td>
+              <td><time className="system-mono" dateTime={worker.LastHeartbeatAt}>{localTime(worker.LastHeartbeatAt)}</time></td>
+              <td>
+                <Button size="small" color="error" variant="outlined" startIcon={<DeleteOutlineRounded fontSize="small" />} onClick={() => openEvictDialog(worker)} disabled={evicting}>Evict</Button>
+              </td>
+            </tr>)}
+          </tbody>
+        </table>
+      </div>}
+    </Paper>
+
+    <Dialog open={evictTarget !== null} maxWidth="xs" role="alertdialog" onClose={closeEvictDialog} disableEscapeKeyDown={evicting} aria-labelledby="evict-worker-title" aria-describedby="evict-worker-desc">
+      <DialogTitle id="evict-worker-title">Evict remote worker?</DialogTitle>
+      <DialogContent>
+        {evictTarget && <Typography id="evict-worker-desc" variant="body2" color="text.secondary" style={{ overflowWrap: 'anywhere' }}>
+          {t('Evicting {workerId} removes it from the active worker pool immediately. Active remote offload routing will stop selecting this worker until it registers again.', { workerId: evictTarget.WorkerId })}
+        </Typography>}
+        {evictError !== undefined && <Box style={{ marginTop: 12 }}><ErrorNotice error={evictError} /></Box>}
+      </DialogContent>
+      <DialogActions>
+        <Button onClick={closeEvictDialog} disabled={evicting}>Cancel</Button>
+        <Button variant="contained" color="error" onClick={() => void confirmEvict()} disabled={evicting}>{evicting ? 'Evicting…' : 'Evict worker'}</Button>
+      </DialogActions>
+    </Dialog>
+  </Box>;
+}
+
 export function ObservabilityPage({ onUsers }: { onUsers?: () => void } = {}) {
-  const [tab, setTab] = useState<'activity' | 'logs'>('activity');
+  const [tab, setTab] = useState<'activity' | 'logs' | 'runtime'>('activity');
   return <Box className="system-page system-observability">
     <PageHeading title="Activity & logs" description="Review administrative changes, sign-ins, playback, scan and task results, and diagnostic logs. On servers with many users, start by filtering by severity or action." />
-    <Tabs value={tab} onChange={(_event, value: 'activity' | 'logs') => setTab(value)} aria-label="Activity and server logs" className="system-log-tabs" style={{ marginBottom: 18 }}><Tab value="activity" label="Activity" id="observability-activity-tab" aria-controls="observability-activity-panel" /><Tab value="logs" label="Server logs" id="observability-logs-tab" aria-controls="observability-logs-panel" /></Tabs>
-    {tab === 'activity' ? <Box role="tabpanel" id="observability-activity-panel" aria-labelledby="observability-activity-tab"><ActivityPanel onUsers={onUsers} /></Box> : <Box role="tabpanel" id="observability-logs-panel" aria-labelledby="observability-logs-tab"><LogsPanel /></Box>}
+    <Tabs value={tab} onChange={(_event, value: 'activity' | 'logs' | 'runtime') => setTab(value)} aria-label="Activity and server logs" className="system-log-tabs" style={{ marginBottom: 18 }}><Tab value="activity" label="Activity" id="observability-activity-tab" aria-controls="observability-activity-panel" /><Tab value="logs" label="Server logs" id="observability-logs-tab" aria-controls="observability-logs-panel" /><Tab value="runtime" label="Runtime & Workers" id="observability-runtime-tab" aria-controls="observability-runtime-panel" /></Tabs>
+    {tab === 'activity' && <Box role="tabpanel" id="observability-activity-panel" aria-labelledby="observability-activity-tab"><ActivityPanel onUsers={onUsers} /></Box>}
+    {tab === 'logs' && <Box role="tabpanel" id="observability-logs-panel" aria-labelledby="observability-logs-tab"><LogsPanel /></Box>}
+    {tab === 'runtime' && <Box role="tabpanel" id="observability-runtime-panel" aria-labelledby="observability-runtime-tab"><RuntimeWorkersPanel /></Box>}
   </Box>;
 }

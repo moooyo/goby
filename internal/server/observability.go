@@ -30,6 +30,7 @@ func (s *Server) registerObservabilityRoutes(mux *http.ServeMux) {
 		{"GET /admin/v1/logs/{name}/download", s.adminDiagnosticDownload},
 		{"GET /admin/v1/observability/metrics", s.adminObservabilityMetrics},
 		{"GET /admin/v1/observability/pprof/{profile}", s.adminObservabilityPprof},
+		{"GET /admin/v1/observability/runtime", s.adminObservabilityRuntime},
 	} {
 		mux.HandleFunc(route.pattern, observabilityNoCache(s.requireAdmin(route.handler)))
 	}
