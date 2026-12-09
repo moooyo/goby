@@ -2,9 +2,11 @@ package workerwire
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 )
@@ -47,5 +49,47 @@ func TestAuthenticatorAndSegmentFraming(t *testing.T) {
 	}
 	if _, err := ReadSegmentFrame(&buf); !errors.Is(err, io.EOF) {
 		t.Fatalf("expected EOF, got %v", err)
+	}
+}
+
+func TestWindowJobHeaderSegmentScheduleJSON(t *testing.T) {
+	// Empty schedule must be omitted for wire compactness.
+	emptyRaw, err := json.Marshal(WindowJobHeader{
+		JobID:          "job-empty",
+		Mode:           "audio_cmaf",
+		InputMode:      "demux_stream",
+		StartSegment:   0,
+		WindowSegments: 8,
+	})
+	if err != nil {
+		t.Fatalf("marshal empty: %v", err)
+	}
+	if strings.Contains(string(emptyRaw), "segment_schedule") {
+		t.Fatalf("expected empty segment_schedule to be omitted, got %s", string(emptyRaw))
+	}
+
+	orig := WindowJobHeader{
+		JobID:          "job-sched",
+		Mode:           "audio_cmaf",
+		InputMode:      "demux_stream",
+		StartSegment:   2,
+		WindowSegments: 8,
+		SegmentSchedule: []SegmentWindow{
+			{StartMS: 8120, EndMS: 11960},
+			{StartMS: 11960, EndMS: 16200},
+		},
+	}
+	raw, err := json.Marshal(orig)
+	if err != nil {
+		t.Fatalf("marshal schedule: %v", err)
+	}
+	var decoded WindowJobHeader
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal schedule: %v", err)
+	}
+	if len(decoded.SegmentSchedule) != 2 ||
+		decoded.SegmentSchedule[0] != orig.SegmentSchedule[0] ||
+		decoded.SegmentSchedule[1] != orig.SegmentSchedule[1] {
+		t.Fatalf("decoded SegmentSchedule = %+v, want %+v", decoded.SegmentSchedule, orig.SegmentSchedule)
 	}
 }

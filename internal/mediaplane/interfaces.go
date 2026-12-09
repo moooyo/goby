@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -123,6 +124,7 @@ type TranscodeRequest struct {
 	StartMS           int64  // segment start timestamp in milliseconds (0 for init)
 	DurationMS        int64  // segment duration in milliseconds (0 for init)
 	Spec              *TranscodeSpec
+	SegmentSchedule   []cmaf.SegmentSpec
 	DemuxWindowReader func(ctx context.Context, startMS, windowMS int64) (io.ReadCloser, error)
 	DemuxInputFormat  string // e.g. "mp4" when DemuxWindowReader produces fMP4
 }

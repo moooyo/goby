@@ -1848,3 +1848,358 @@ func firstTFDTBaseDecodeTime(moofPayload []byte) (uint64, bool) {
 	}
 	return uint64(binary.BigEndian.Uint32(tfdt[4:8])), true
 }
+
+// buildVariableGOPSyntheticAVMP4 constructs a valid MP4 with variable natural-GOP
+// durations (in milliseconds, one 1000ms video sample per second, keyframes at the
+// start of each GOP) so Tier 1 video and Tier 2 hybrid audio playlist/schedule
+// alignment can be asserted against non-4.0s boundaries.
+func buildVariableGOPSyntheticAVMP4(gopDurationsSec []int) []byte {
+	totalFrames := 0
+	var stss []uint32
+	for _, gopSec := range gopDurationsSec {
+		stss = append(stss, uint32(totalFrames+1))
+		totalFrames += gopSec
+	}
+
+	videoSamples := make([][]byte, totalFrames)
+	syncSet := make(map[int]bool, len(stss))
+	for _, s := range stss {
+		syncSet[int(s-1)] = true
+	}
+	for i := range totalFrames {
+		nalType := byte(0x41)
+		if syncSet[i] {
+			nalType = 0x65
+		}
+		nal := []byte{nalType, 0x88, byte(i), 0x11, 0x22, 0x33}
+		sample := make([]byte, 4+len(nal))
+		binary.BigEndian.PutUint32(sample[0:4], uint32(len(nal)))
+		copy(sample[4:], nal)
+		videoSamples[i] = sample
+	}
+
+	audioSamples := make([][]byte, totalFrames)
+	for i := range totalFrames {
+		audioSamples[i] = []byte{0x21, 0x10, byte(i), 0x00, 0xaa, 0xbb, 0xcc, 0xdd}
+	}
+
+	avcC := makeSampleAVCC()
+	esds := makeSampleESDS(2, 3, 2)
+
+	type trackDef struct {
+		handler    string
+		fourCC     string
+		timescale  uint32
+		delta      uint32
+		width      uint16
+		height     uint16
+		channels   uint16
+		sampleRate uint32
+		lang       string
+		cfgType    string
+		cfgPayload []byte
+		samples    [][]byte
+		stss       []uint32
+	}
+	tracks := []trackDef{
+		{
+			handler: "vide", fourCC: "avc1", timescale: 1000, delta: 1000,
+			width: 1280, height: 720, lang: "und",
+			cfgType: "avcC", cfgPayload: avcC, samples: videoSamples, stss: stss,
+		},
+		{
+			handler: "soun", fourCC: "mp4a", timescale: 48000, delta: 48000,
+			channels: 2, sampleRate: 48000, lang: "eng",
+			cfgType: "esds", cfgPayload: esds, samples: audioSamples,
+		},
+	}
+
+	var ftypBuf bytes.Buffer
+	writeMP4Box(&ftypBuf, "ftyp", func(b *bytes.Buffer) {
+		b.WriteString("isom")
+		_ = binary.Write(b, binary.BigEndian, uint32(0))
+		b.WriteString("isom")
+	})
+	ftypBytes := ftypBuf.Bytes()
+
+	mdatBase := len(ftypBytes) + 8
+	var mdatPayload []byte
+	chunkOffsets := make([][]uint32, len(tracks))
+	for ti, tr := range tracks {
+		offs := make([]uint32, len(tr.samples))
+		for si, s := range tr.samples {
+			offs[si] = uint32(mdatBase + len(mdatPayload))
+			mdatPayload = append(mdatPayload, s...)
+		}
+		chunkOffsets[ti] = offs
+	}
+
+	var out bytes.Buffer
+	out.Write(ftypBytes)
+	writeMP4Box(&out, "mdat", func(b *bytes.Buffer) {
+		b.Write(mdatPayload)
+	})
+	writeMP4Box(&out, "moov", func(moov *bytes.Buffer) {
+		writeMP4FullBox(moov, "mvhd", 0, 0, func(b *bytes.Buffer) {
+			_ = binary.Write(b, binary.BigEndian, uint32(0))
+			_ = binary.Write(b, binary.BigEndian, uint32(0))
+			_ = binary.Write(b, binary.BigEndian, uint32(1000))
+			_ = binary.Write(b, binary.BigEndian, uint32(totalFrames*1000))
+			_ = binary.Write(b, binary.BigEndian, uint32(0x00010000))
+			_ = binary.Write(b, binary.BigEndian, uint16(0x0100))
+			b.Write(make([]byte, 10))
+			b.Write([]byte{
+				0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+				0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0,
+				0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0,
+			})
+			b.Write(make([]byte, 24))
+			_ = binary.Write(b, binary.BigEndian, uint32(len(tracks)+1))
+		})
+
+		for ti, tr := range tracks {
+			writeMP4Box(moov, "trak", func(trak *bytes.Buffer) {
+				writeMP4FullBox(trak, "tkhd", 0, 3, func(b *bytes.Buffer) {
+					_ = binary.Write(b, binary.BigEndian, uint32(0))
+					_ = binary.Write(b, binary.BigEndian, uint32(0))
+					_ = binary.Write(b, binary.BigEndian, uint32(ti+1))
+					_ = binary.Write(b, binary.BigEndian, uint32(0))
+					_ = binary.Write(b, binary.BigEndian, uint32(totalFrames*1000))
+					b.Write(make([]byte, 8))
+					_ = binary.Write(b, binary.BigEndian, uint16(0))
+					_ = binary.Write(b, binary.BigEndian, uint16(0))
+					if tr.handler == "soun" {
+						_ = binary.Write(b, binary.BigEndian, uint16(0x0100))
+					} else {
+						_ = binary.Write(b, binary.BigEndian, uint16(0))
+					}
+					_ = binary.Write(b, binary.BigEndian, uint16(0))
+					b.Write([]byte{
+						0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+						0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0,
+						0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0,
+					})
+					_ = binary.Write(b, binary.BigEndian, uint32(tr.width)<<16)
+					_ = binary.Write(b, binary.BigEndian, uint32(tr.height)<<16)
+				})
+				writeMP4Box(trak, "mdia", func(mdia *bytes.Buffer) {
+					writeMP4FullBox(mdia, "mdhd", 0, 0, func(b *bytes.Buffer) {
+						_ = binary.Write(b, binary.BigEndian, uint32(0))
+						_ = binary.Write(b, binary.BigEndian, uint32(0))
+						_ = binary.Write(b, binary.BigEndian, tr.timescale)
+						_ = binary.Write(b, binary.BigEndian, uint32(len(tr.samples))*tr.delta)
+						_ = binary.Write(b, binary.BigEndian, encodeLang(tr.lang))
+						_ = binary.Write(b, binary.BigEndian, uint16(0))
+					})
+					writeMP4FullBox(mdia, "hdlr", 0, 0, func(b *bytes.Buffer) {
+						_ = binary.Write(b, binary.BigEndian, uint32(0))
+						b.WriteString(tr.handler)
+						b.Write(make([]byte, 12))
+						b.WriteByte(0)
+					})
+					writeMP4Box(mdia, "minf", func(minf *bytes.Buffer) {
+						writeMP4Box(minf, "stbl", func(stbl *bytes.Buffer) {
+							writeMP4FullBox(stbl, "stsd", 0, 0, func(b *bytes.Buffer) {
+								_ = binary.Write(b, binary.BigEndian, uint32(1))
+								writeMP4Box(b, tr.fourCC, func(se *bytes.Buffer) {
+									if tr.handler == "vide" {
+										se.Write(make([]byte, 6))
+										_ = binary.Write(se, binary.BigEndian, uint16(1))
+										se.Write(make([]byte, 16))
+										_ = binary.Write(se, binary.BigEndian, tr.width)
+										_ = binary.Write(se, binary.BigEndian, tr.height)
+										_ = binary.Write(se, binary.BigEndian, uint32(0x00480000))
+										_ = binary.Write(se, binary.BigEndian, uint32(0x00480000))
+										_ = binary.Write(se, binary.BigEndian, uint32(0))
+										_ = binary.Write(se, binary.BigEndian, uint16(1))
+										se.Write(make([]byte, 32))
+										_ = binary.Write(se, binary.BigEndian, uint16(0x0018))
+										_ = binary.Write(se, binary.BigEndian, uint16(0xFFFF))
+									} else {
+										se.Write(make([]byte, 6))
+										_ = binary.Write(se, binary.BigEndian, uint16(1))
+										se.Write(make([]byte, 8))
+										_ = binary.Write(se, binary.BigEndian, tr.channels)
+										_ = binary.Write(se, binary.BigEndian, uint16(16))
+										_ = binary.Write(se, binary.BigEndian, uint16(0))
+										_ = binary.Write(se, binary.BigEndian, uint16(0))
+										_ = binary.Write(se, binary.BigEndian, tr.sampleRate<<16)
+									}
+									writeMP4Box(se, tr.cfgType, func(cb *bytes.Buffer) { cb.Write(tr.cfgPayload) })
+								})
+							})
+							writeMP4FullBox(stbl, "stts", 0, 0, func(b *bytes.Buffer) {
+								_ = binary.Write(b, binary.BigEndian, uint32(1))
+								_ = binary.Write(b, binary.BigEndian, uint32(len(tr.samples)))
+								_ = binary.Write(b, binary.BigEndian, tr.delta)
+							})
+							if len(tr.stss) > 0 {
+								writeMP4FullBox(stbl, "stss", 0, 0, func(b *bytes.Buffer) {
+									_ = binary.Write(b, binary.BigEndian, uint32(len(tr.stss)))
+									for _, idx := range tr.stss {
+										_ = binary.Write(b, binary.BigEndian, idx)
+									}
+								})
+							}
+							writeMP4FullBox(stbl, "stsc", 0, 0, func(b *bytes.Buffer) {
+								_ = binary.Write(b, binary.BigEndian, uint32(1))
+								_ = binary.Write(b, binary.BigEndian, uint32(1))
+								_ = binary.Write(b, binary.BigEndian, uint32(1))
+								_ = binary.Write(b, binary.BigEndian, uint32(1))
+							})
+							writeMP4FullBox(stbl, "stsz", 0, 0, func(b *bytes.Buffer) {
+								_ = binary.Write(b, binary.BigEndian, uint32(0))
+								_ = binary.Write(b, binary.BigEndian, uint32(len(tr.samples)))
+								for _, s := range tr.samples {
+									_ = binary.Write(b, binary.BigEndian, uint32(len(s)))
+								}
+							})
+							writeMP4FullBox(stbl, "stco", 0, 0, func(b *bytes.Buffer) {
+								_ = binary.Write(b, binary.BigEndian, uint32(len(chunkOffsets[ti])))
+								for _, off := range chunkOffsets[ti] {
+									_ = binary.Write(b, binary.BigEndian, off)
+								}
+							})
+						})
+					})
+				})
+			})
+		}
+	})
+	return out.Bytes()
+}
+
+func extractExtInfLines(playlist string) []string {
+	var out []string
+	for _, line := range strings.Split(playlist, "\n") {
+		if strings.HasPrefix(line, "#EXTINF:") {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+func TestTier2HybridAudioNaturalGOPPlaylistAndScheduleAlignment(t *testing.T) {
+	// Variable natural GOPs: 5s, 6s, 3s = 14s total (distinct from a 4.0s fixed grid!).
+	mp4Bytes := buildVariableGOPSyntheticAVMP4([]int{5, 6, 3})
+	memStore, err := storage.NewMemoryBackendFromMap(map[string][]byte{
+		"movies/vargop.mp4": mp4Bytes,
+		"movies/exotic.avi": []byte("RIFF\x00\x00\x00\x00AVI "),
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer func() { _ = memStore.Close() }()
+
+	mockTC := &mockTranscodeProvider{nodeTag: "align-node"}
+	svc, err := NewService(Config{
+		Signer:     newTestSigner(t),
+		Transcoder: mockTC,
+		Assets: &mapAssetResolver{
+			assets: map[int64]AssetMeta{
+				601: {
+					AssetID:       601,
+					LibraryID:     1,
+					RelPath:       "movies/vargop.mp4",
+					FileSize:      int64(len(mp4Bytes)),
+					Container:     "mp4",
+					DurationMS:    14_000,
+					MediaRevision: 1,
+					AudioTracks: []TrackMeta{
+						{Index: 1, Codec: "truehd", Language: "eng", Channels: 8, IsDefault: true},
+					},
+				},
+				602: {
+					AssetID:       602,
+					LibraryID:     1,
+					RelPath:       "movies/exotic.avi",
+					FileSize:      12,
+					Container:     "avi",
+					DurationMS:    10_000,
+					MediaRevision: 1,
+					AudioTracks: []TrackMeta{
+						{Index: 1, Codec: "ac3", Language: "eng", Channels: 6, IsDefault: true},
+					},
+				},
+			},
+			backend: memStore,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	const profile = "hybrid-aac-2ch"
+
+	// 1. Compare Tier 1 video playlist vs Tier 2 hybrid audio playlist:
+	//    must emit IDENTICAL #EXTINF segment count and durations (5s, 6s, 3s).
+	videoRec := httptest.NewRecorder()
+	if err := svc.ServeRemuxPlaylist(context.Background(), videoRec, httptest.NewRequest(http.MethodGet, "/", nil), 601, "video", "ticket=tok1"); err != nil {
+		t.Fatalf("ServeRemuxPlaylist: %v", err)
+	}
+	audioRec := httptest.NewRecorder()
+	if err := svc.ServeHybridAudioPlaylist(context.Background(), audioRec, httptest.NewRequest(http.MethodGet, "/", nil), 601, profile, "audio-1", "ticket=tok1"); err != nil {
+		t.Fatalf("ServeHybridAudioPlaylist: %v", err)
+	}
+
+	videoExtInf := extractExtInfLines(videoRec.Body.String())
+	audioExtInf := extractExtInfLines(audioRec.Body.String())
+	if len(videoExtInf) != 3 || len(audioExtInf) != 3 {
+		t.Fatalf("expected 3 segments in both playlists, got video=%v audio=%v", videoExtInf, audioExtInf)
+	}
+	for i := range videoExtInf {
+		if videoExtInf[i] != audioExtInf[i] {
+			t.Fatalf("playlist mismatch at seg %d: video=%q audio=%q", i, videoExtInf[i], audioExtInf[i])
+		}
+	}
+	if audioExtInf[0] != "#EXTINF:5.000," || audioExtInf[1] != "#EXTINF:6.000," || audioExtInf[2] != "#EXTINF:3.000," {
+		t.Fatalf("unexpected natural-GOP EXTINF lines: %v", audioExtInf)
+	}
+
+	// 2. ServeHybridAudioSegment attaches exact natural-GOP SegmentSchedule + StartMS/DurationMS.
+	claims := ticket.Claims{UserID: 7, SessionID: 77, AssetID: 601, MediaRevision: 1}
+	rec := httptest.NewRecorder()
+	if err := svc.ServeHybridAudioSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), claims, 601, profile, "audio-1", 1); err != nil {
+		t.Fatalf("ServeHybridAudioSegment(seg=1): %v", err)
+	}
+	calls := mockTC.snapshotCalls()
+	if len(calls) != 1 {
+		t.Fatalf("expected 1 transcoder call, got %d", len(calls))
+	}
+	gotReq := calls[0]
+	if gotReq.StartMS != 5000 || gotReq.DurationMS != 6000 {
+		t.Fatalf("seg 1 StartMS/DurationMS = (%d, %d), want (5000, 6000)", gotReq.StartMS, gotReq.DurationMS)
+	}
+	if len(gotReq.SegmentSchedule) != 3 ||
+		gotReq.SegmentSchedule[0].StartMS != 0 || gotReq.SegmentSchedule[0].EndMS != 5000 ||
+		gotReq.SegmentSchedule[1].StartMS != 5000 || gotReq.SegmentSchedule[1].EndMS != 11000 ||
+		gotReq.SegmentSchedule[2].StartMS != 11000 || gotReq.SegmentSchedule[2].EndMS != 14000 {
+		t.Fatalf("unexpected TranscodeRequest.SegmentSchedule: %+v", gotReq.SegmentSchedule)
+	}
+
+	// 3. Init segment (-1) sets StartMS=0, DurationMS=0 and still attaches SegmentSchedule.
+	rec = httptest.NewRecorder()
+	if err := svc.ServeHybridAudioSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), claims, 601, profile, "audio-1", -1); err != nil {
+		t.Fatalf("ServeHybridAudioSegment(init): %v", err)
+	}
+	initReq := mockTC.snapshotCalls()[1]
+	if initReq.StartMS != 0 || initReq.DurationMS != 0 || len(initReq.SegmentSchedule) != 3 {
+		t.Fatalf("init req unexpected: start=%d dur=%d schedLen=%d", initReq.StartMS, initReq.DurationMS, len(initReq.SegmentSchedule))
+	}
+
+	// 4. Out-of-range segment index returns ErrInvalidSegment.
+	rec = httptest.NewRecorder()
+	if err := svc.ServeHybridAudioSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), claims, 601, profile, "audio-1", 3); !errors.Is(err, ErrInvalidSegment) {
+		t.Fatalf("expected ErrInvalidSegment for segIndex=3, got %v", err)
+	}
+
+	// 5. Non-CMAF-indexable container falls back cleanly to 4s fixed-grid playlist.
+	aviRec := httptest.NewRecorder()
+	if err := svc.ServeHybridAudioPlaylist(context.Background(), aviRec, httptest.NewRequest(http.MethodGet, "/", nil), 602, profile, "audio-1", "ticket=tok2"); err != nil {
+		t.Fatalf("ServeHybridAudioPlaylist (avi fallback): %v", err)
+	}
+	aviExtInf := extractExtInfLines(aviRec.Body.String())
+	if len(aviExtInf) != 3 || aviExtInf[0] != "#EXTINF:4.000," || aviExtInf[1] != "#EXTINF:4.000," || aviExtInf[2] != "#EXTINF:2.000," {
+		t.Fatalf("expected fixed-grid fallback for non-indexable AVI, got %v", aviExtInf)
+	}
+}

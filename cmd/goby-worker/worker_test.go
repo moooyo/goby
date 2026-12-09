@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -1190,6 +1191,198 @@ func TestFFmpegStreamExecutorSeekedWindowCanonicalTiming(t *testing.T) {
 		})
 		if opts.AnchorStartMS != 0 || opts.StartSequence != 1 {
 			t.Fatalf("unexpected clamped split opts: %+v", opts)
+		}
+	})
+}
+
+func buildWorkerMultiFrameAACStream(t *testing.T, baseStartUnits uint64, chunks, framesPerChunk int) []byte {
+	t.Helper()
+	initBytes, err := cmaf.BuildInitSegment([]cmaf.TrackConfig{
+		{
+			TrackID:     1,
+			Codec:       cmaf.CodecAAC,
+			Timescale:   48000,
+			SampleRate:  48000,
+			Channels:    2,
+			CodecConfig: workerTestSampleAACASC(),
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildInitSegment: %v", err)
+	}
+	var buf bytes.Buffer
+	buf.Write(initBytes)
+	curDTS := baseStartUnits
+	for c := 0; c < chunks; c++ {
+		samples := make([]cmaf.Sample, framesPerChunk)
+		for i := range samples {
+			samples[i] = cmaf.Sample{
+				Data:     []byte{byte(c), byte(i), 0x11, 0x22, 0x33, 0x44},
+				Duration: 1024,
+				IsSync:   true,
+			}
+		}
+		seg, err := cmaf.BuildMediaSegment(uint32(c+1), []cmaf.SegmentTrack{
+			{
+				TrackID:             1,
+				Codec:               cmaf.CodecAAC,
+				BaseMediaDecodeTime: curDTS,
+				Samples:             samples,
+			},
+		})
+		if err != nil {
+			t.Fatalf("BuildMediaSegment(%d): %v", c+1, err)
+		}
+		buf.Write(seg)
+		curDTS += uint64(framesPerChunk) * 1024
+	}
+	return buf.Bytes()
+}
+
+func TestFFmpegStreamExecutorAudioScheduleAlignment(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	swHW := ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}
+
+	t.Run("rejects_invalid_segment_schedule", func(t *testing.T) {
+		err := validateWindowJob(workerwire.WindowJobHeader{
+			JobID:          "bad-sched",
+			Mode:           modeAudioCMAF,
+			InputMode:      inputModeDemuxStream,
+			StartSegment:   0,
+			WindowSegments: 2,
+			AudioSpec: &ffmpeg.AudioTranscodeSpec{
+				AudioStreamIndex: 0,
+				AudioCodec:       "aac",
+			},
+			SegmentSchedule: []workerwire.SegmentWindow{
+				{StartMS: 5000, EndMS: 4000},
+			},
+		})
+		if err == nil {
+			t.Fatal("expected validateWindowJob error for EndMS < StartMS")
+		}
+	})
+
+	t.Run("synthetic_audio_schedule_aligns_and_honors_window_cap", func(t *testing.T) {
+		// 3 chunks of 188 frames (4010.67ms each = 12032ms total), starting at seg 2 (8120ms),
+		// with 4 schedule entries (windowSegs=2 + 2 lookahead padding) -> emits init + 2 aligned segments.
+		fakeBin := writeWorkerFakeFFmpeg(t, buildWorkerMultiFrameAACStream(t, 0, 3, 188))
+		exec := NewFFmpegStreamExecutor(fakeBin, swHW)
+
+		var frames []workerwire.SegmentFrame
+		err := exec.ExecuteWindow(ctx, workerwire.WindowJobHeader{
+			JobID:          "job-audio-aligned",
+			Mode:           modeAudioCMAF,
+			InputMode:      inputModeDemuxStream,
+			StartSegment:   2,
+			WindowSegments: 2,
+			AudioSpec: &ffmpeg.AudioTranscodeSpec{
+				AudioStreamIndex: 0,
+				AudioCodec:       "aac",
+			},
+			SegmentSchedule: []workerwire.SegmentWindow{
+				{StartMS: 8120, EndMS: 11960},
+				{StartMS: 11960, EndMS: 16240},
+				{StartMS: 16240, EndMS: 20100},
+				{StartMS: 20100, EndMS: 24000},
+			},
+		}, bytes.NewReader([]byte("demux-audio")), func(frame workerwire.SegmentFrame) error {
+			frames = append(frames, workerwire.SegmentFrame{
+				Index: frame.Index,
+				Data:  append([]byte(nil), frame.Data...),
+			})
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("ExecuteWindow: %v", err)
+		}
+		if len(frames) != 3 || frames[0].Index != -1 || frames[1].Index != 2 || frames[2].Index != 3 {
+			t.Fatalf("unexpected emitted frame indices: len=%d", len(frames))
+		}
+
+		initSeg := frames[0].Data
+		f2 := parseWorkerEmittedFragment(t, initSeg, frames[1].Data)
+		f3 := parseWorkerEmittedFragment(t, initSeg, frames[2].Data)
+
+		wantStartUnits := uint64(8120 * 48) // 389760
+		if f2.Sequence != 3 || f2.BaseDecodeTime != wantStartUnits {
+			t.Fatalf("seg 2 got seq=%d bdt=%d, want seq=3 bdt=%d", f2.Sequence, f2.BaseDecodeTime, wantStartUnits)
+		}
+		if f3.Sequence != 4 || f3.BaseDecodeTime != f2.BaseDecodeTime+f2.DurationUnits {
+			t.Fatalf("seg 3 got seq=%d bdt=%d, want seq=4 bdt=%d", f3.Sequence, f3.BaseDecodeTime, f2.BaseDecodeTime+f2.DurationUnits)
+		}
+		if f2.DurationMS < 3820 || f2.DurationMS > 3870 {
+			t.Fatalf("seg 2 durationMS = %d, want ~3840ms", f2.DurationMS)
+		}
+		if f3.DurationMS < 4250 || f3.DurationMS > 4310 {
+			t.Fatalf("seg 3 durationMS = %d, want ~4280ms", f3.DurationMS)
+		}
+	})
+
+	t.Run("real_ffmpeg_audio_schedule_alignment", func(t *testing.T) {
+		ffmpegBin, err := exec.LookPath("ffmpeg")
+		if err != nil {
+			t.Skip("ffmpeg not found on PATH")
+		}
+		dir := t.TempDir()
+		wavPath := filepath.Join(dir, "tone.wav")
+		genCmd := exec.CommandContext(ctx, ffmpegBin,
+			"-hide_banner", "-loglevel", "error",
+			"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=12",
+			"-y", wavPath,
+		)
+		if out, err := genCmd.CombinedOutput(); err != nil {
+			t.Fatalf("generate synthetic wav: %v: %s", err, string(out))
+		}
+		wavBytes, err := os.ReadFile(wavPath)
+		if err != nil {
+			t.Fatalf("read wav: %v", err)
+		}
+
+		executor := NewFFmpegStreamExecutor(ffmpegBin, swHW)
+		var frames []workerwire.SegmentFrame
+		err = executor.ExecuteWindow(ctx, workerwire.WindowJobHeader{
+			JobID:          "job-real-ffmpeg-audio-align",
+			Mode:           modeAudioCMAF,
+			InputMode:      inputModeDemuxStream,
+			StartSegment:   0,
+			WindowSegments: 3,
+			AudioSpec: &ffmpeg.AudioTranscodeSpec{
+				InputFormat:      "wav",
+				AudioStreamIndex: 0,
+				AudioCodec:       "aac",
+				Channels:         2,
+				SampleRate:       48000,
+			},
+			SegmentSchedule: []workerwire.SegmentWindow{
+				{StartMS: 0, EndMS: 3840},
+				{StartMS: 3840, EndMS: 8120},
+				{StartMS: 8120, EndMS: 12000},
+			},
+		}, bytes.NewReader(wavBytes), func(frame workerwire.SegmentFrame) error {
+			frames = append(frames, workerwire.SegmentFrame{
+				Index: frame.Index,
+				Data:  append([]byte(nil), frame.Data...),
+			})
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("real ffmpeg ExecuteWindow: %v", err)
+		}
+		if len(frames) != 4 || frames[0].Index != -1 || frames[1].Index != 0 || frames[2].Index != 1 || frames[3].Index != 2 {
+			t.Fatalf("real ffmpeg unexpected frame count=%d", len(frames))
+		}
+		initSeg := frames[0].Data
+		f0 := parseWorkerEmittedFragment(t, initSeg, frames[1].Data)
+		f1 := parseWorkerEmittedFragment(t, initSeg, frames[2].Data)
+		f2 := parseWorkerEmittedFragment(t, initSeg, frames[3].Data)
+		if f0.Sequence != 1 || f1.Sequence != 2 || f2.Sequence != 3 {
+			t.Fatalf("real ffmpeg sequences = %d,%d,%d, want 1,2,3", f0.Sequence, f1.Sequence, f2.Sequence)
+		}
+		if f1.BaseDecodeTime != f0.BaseDecodeTime+f0.DurationUnits || f2.BaseDecodeTime != f1.BaseDecodeTime+f1.DurationUnits {
+			t.Fatalf("real ffmpeg non-monotonic tfdt: f0=(%d+%d) f1=(%d+%d) f2=(%d)",
+				f0.BaseDecodeTime, f0.DurationUnits, f1.BaseDecodeTime, f1.DurationUnits, f2.BaseDecodeTime)
 		}
 	})
 }

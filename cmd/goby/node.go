@@ -42,6 +42,7 @@ import (
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/pg"
+	"github.com/moooyo/goby/internal/platform/s3client"
 	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -187,22 +188,54 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		return nil, fmt.Errorf("goby-next: start postgres event bus: %w", err)
 	}
 
-	blobDir := cfg.BlobDir
-	if blobDir == "" {
-		blobDir = filepath.Join(os.TempDir(), "goby-blobs")
-	}
-	blobStore, err := blob.NewLocalCAS(blobDir)
-	if err != nil {
-		_ = pgBus.Close()
-		pools.Close()
-		return nil, fmt.Errorf("goby-next: init local blob CAS: %w", err)
-	}
-
-	segStore, err := segcache.NewRingStore(int64(cfg.SegCacheMaxMB)<<20, "")
+	ringStore, err := segcache.NewRingStore(int64(cfg.SegCacheMaxMB)<<20, cfg.SegCacheSpillDir)
 	if err != nil {
 		_ = pgBus.Close()
 		pools.Close()
 		return nil, fmt.Errorf("goby-next: init segcache: %w", err)
+	}
+
+	var (
+		blobStore blob.Store
+		segStore  segcache.Store = ringStore
+	)
+	if cfg.S3Endpoint != "" && cfg.S3Bucket != "" {
+		s3c, s3Err := s3client.New(s3client.Config{
+			Endpoint:        cfg.S3Endpoint,
+			Region:          cfg.S3Region,
+			Bucket:          cfg.S3Bucket,
+			AccessKeyID:     cfg.S3AccessKey,
+			SecretAccessKey: cfg.S3SecretKey,
+			UsePathStyle:    cfg.S3PathStyle,
+		})
+		if s3Err != nil {
+			_ = pgBus.Close()
+			pools.Close()
+			return nil, fmt.Errorf("goby-next: init S3 client: %w", s3Err)
+		}
+		blobStore, err = blob.NewS3Store(s3c, cfg.S3Prefix)
+		if err != nil {
+			_ = pgBus.Close()
+			pools.Close()
+			return nil, fmt.Errorf("goby-next: init S3 blob store: %w", err)
+		}
+		segStore, err = segcache.NewTieredStore(ringStore, s3c, cfg.S3Prefix)
+		if err != nil {
+			_ = pgBus.Close()
+			pools.Close()
+			return nil, fmt.Errorf("goby-next: init S3 tiered segcache: %w", err)
+		}
+	} else {
+		blobDir := cfg.BlobDir
+		if blobDir == "" {
+			blobDir = filepath.Join(os.TempDir(), "goby-blobs")
+		}
+		blobStore, err = blob.NewLocalCAS(blobDir)
+		if err != nil {
+			_ = pgBus.Close()
+			pools.Close()
+			return nil, fmt.Errorf("goby-next: init local blob CAS: %w", err)
+		}
 	}
 
 	storageCache := newPGStorageCache(cfg.MediaRoot)
@@ -287,7 +320,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	segments := deps.Segments
 	if segments == nil {
 		var err error
-		segments, err = segcache.NewRingStore(int64(cfg.SegCacheMaxMB)<<20, "")
+		segments, err = segcache.NewRingStore(int64(cfg.SegCacheMaxMB)<<20, cfg.SegCacheSpillDir)
 		if err != nil {
 			if ownsBus {
 				_ = eventBus.Close()
@@ -329,6 +362,24 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			}
 			return nil, fmt.Errorf("goby-next: init worker authenticator: %w", err)
 		}
+	}
+
+	var peerSegHandler http.Handler
+	if len(cfg.PeerURLs) > 0 && workerAuth != nil && cfg.InternalURL != "" {
+		peerStore, err := segcache.NewPeerStore(segments, segcache.PeerConfig{
+			SelfURL:  cfg.InternalURL,
+			PeerURLs: cfg.PeerURLs,
+			Auth:     workerAuth,
+			NodeID:   cfg.NodeID,
+		})
+		if err != nil {
+			if ownsBus {
+				_ = eventBus.Close()
+			}
+			return nil, fmt.Errorf("goby-next: init peer segcache: %w", err)
+		}
+		segments = peerStore
+		peerSegHandler = http.HandlerFunc(peerStore.ServeInternalSegment)
 	}
 
 	identityRepo := deps.IdentityRepo
@@ -554,6 +605,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		adminAPIHandler.Routes(),
 		apiV1Handler.Routes(),
 		mediaPlaneSvc.Handler(),
+		peerSegHandler,
 		embyHandler,
 	)
 
@@ -1059,9 +1111,10 @@ func (n *Node) Close(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// buildPrimaryHandler mounts native /healthz, /admin/v1/*, /api/v1/*, and /media/v1/*
-// with strict prefix isolation so an enabled Emby adapter can never shadow core routes.
-func buildPrimaryHandler(adminH, apiV1H, mediaH, embyH http.Handler) http.Handler {
+// buildPrimaryHandler mounts native /healthz, /admin/v1/*, /api/v1/*, /media/v1/*,
+// and internal peer-segment routes with strict prefix isolation so an enabled Emby
+// adapter can never shadow core routes.
+func buildPrimaryHandler(adminH, apiV1H, mediaH, peerSegH, embyH http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
 		switch {
@@ -1071,6 +1124,12 @@ func buildPrimaryHandler(adminH, apiV1H, mediaH, embyH http.Handler) http.Handle
 			apiV1H.ServeHTTP(w, r)
 		case p == "/media/v1" || strings.HasPrefix(p, "/media/v1/"):
 			mediaH.ServeHTTP(w, r)
+		case strings.HasPrefix(p, "/internal/v1/segments/"):
+			if peerSegH != nil {
+				peerSegH.ServeHTTP(w, r)
+				return
+			}
+			http.NotFound(w, r)
 		default:
 			if embyH != nil {
 				embyH.ServeHTTP(w, r)
@@ -1120,6 +1179,7 @@ func (a *schedulerTranscodeAdapter) EnsureSegment(ctx context.Context, req media
 		GridDurationMS:  req.GridMS,
 		TotalDurationMS: req.Asset.DurationMS,
 		Mode:            req.Mode,
+		SegmentSchedule: req.SegmentSchedule,
 	}
 
 	// Mint a short-lived internal read-only HTTP Range URL when InternalURL is

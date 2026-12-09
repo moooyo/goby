@@ -333,6 +333,11 @@ func validateWindowJob(job workerwire.WindowJobHeader) error {
 	if job.WindowSegments < 0 {
 		return errors.New("window_segments must be >= 0")
 	}
+	for i, sw := range job.SegmentSchedule {
+		if sw.StartMS < 0 || sw.EndMS < sw.StartMS {
+			return fmt.Errorf("invalid segment_schedule[%d]: [%d,%d)", i, sw.StartMS, sw.EndMS)
+		}
+	}
 
 	var effectiveInput string
 	switch job.InputMode {
@@ -422,11 +427,35 @@ func (e *FFmpegStreamExecutor) ExecuteWindow(
 	}
 
 	splitOpts := jobStreamSplitOptions(job)
-	splitter := cmaf.NewStreamSplitter(stdout, splitOpts)
+	var (
+		readInit func() ([]byte, error)
+		nextFrag func() (cmaf.StreamFragment, error)
+	)
+	if job.Mode == modeAudioCMAF && len(job.SegmentSchedule) > 0 {
+		schedule := make([]cmaf.SegmentSpec, len(job.SegmentSchedule))
+		for i, sw := range job.SegmentSchedule {
+			schedule[i] = cmaf.SegmentSpec{
+				StartMS: sw.StartMS,
+				EndMS:   sw.EndMS,
+			}
+		}
+		startSeg := job.StartSegment
+		if startSeg < 0 {
+			startSeg = 0
+		}
+		aligner := cmaf.NewAudioScheduleAligner(stdout, schedule, uint32(startSeg+1), splitOpts)
+		readInit = aligner.ReadInit
+		nextFrag = aligner.NextAlignedFragment
+	} else {
+		splitter := cmaf.NewStreamSplitter(stdout, splitOpts)
+		readInit = splitter.ReadInit
+		nextFrag = splitter.NextFragment
+	}
+
 	var streamErr error
 	windowReached := false
 
-	initSeg, err := splitter.ReadInit()
+	initSeg, err := readInit()
 	if err != nil {
 		streamErr = fmt.Errorf("read cmaf init: %w", err)
 	} else if err := emit(workerwire.SegmentFrame{Index: -1, Data: initSeg}); err != nil {
@@ -438,7 +467,7 @@ func (e *FFmpegStreamExecutor) ExecuteWindow(
 				windowReached = true
 				break
 			}
-			frag, err := splitter.NextFragment()
+			frag, err := nextFrag()
 			if err != nil {
 				if errors.Is(err, io.EOF) {
 					break
@@ -497,6 +526,9 @@ func jobStreamSplitOptions(job workerwire.WindowJobHeader) cmaf.StreamSplitOptio
 			startMS = job.AudioSpec.StartMS
 			gridMS = job.AudioSpec.SegmentDurationMS
 		}
+		if startMS <= 0 && len(job.SegmentSchedule) > 0 {
+			startMS = job.SegmentSchedule[0].StartMS
+		}
 	}
 	if startMS <= 0 && startSeg > 0 {
 		if gridMS <= 0 {
@@ -534,6 +566,9 @@ func buildJobFFmpegArgs(job workerwire.WindowJobHeader, workerHW ffmpeg.Hardware
 	case modeAudioCMAF:
 		spec := *job.AudioSpec
 		spec.Input = effectiveInput
+		if spec.StartMS == 0 && len(job.SegmentSchedule) > 0 && job.SegmentSchedule[0].StartMS > 0 {
+			spec.StartMS = job.SegmentSchedule[0].StartMS
+		}
 		args, err = ffmpeg.BuildAudioCMAFArgs(spec)
 	default:
 		return nil, fmt.Errorf("unsupported mode %q", job.Mode)

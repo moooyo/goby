@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/platform/segcache"
 )
@@ -74,6 +75,12 @@ type SegmentRequest struct {
 	// SourceRangeURL optionally carries a scoped read-only HTTP Range fallback ticket
 	// for ~5% exotic containers dispatched to remote workers.
 	SourceRangeURL string
+
+	// SegmentSchedule optionally provides exact natural-GOP [StartMS, EndMS)
+	// boundaries per segment index. When non-empty in ModeAudioCMAF, runners
+	// anchor to SegmentSchedule[startSeg].StartMS and align audio fragments to
+	// exact Tier 1 video segment boundaries.
+	SegmentSchedule []cmaf.SegmentSpec
 }
 
 // CacheKey builds the canonical shared segcache.SegmentKey for segIndex.

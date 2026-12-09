@@ -58,7 +58,11 @@ func (r *LocalFFmpegRunner) RunStream(ctx context.Context, rawReq SegmentRequest
 	if startSeg < 0 {
 		startSeg = 0
 	}
+	useAudioSchedule := req.Mode == ModeAudioCMAF && len(req.SegmentSchedule) > startSeg
 	startMS := int64(startSeg) * req.GridDurationMS
+	if useAudioSchedule {
+		startMS = req.SegmentSchedule[startSeg].StartMS
+	}
 
 	var (
 		args    []string
@@ -115,7 +119,9 @@ func (r *LocalFFmpegRunner) RunStream(ctx context.Context, rawReq SegmentRequest
 		if spec.SegmentDurationMS <= 0 {
 			spec.SegmentDurationMS = req.GridDurationMS
 		}
-		if spec.StartMS == 0 && startMS > 0 {
+		if useAudioSchedule {
+			spec.StartMS = startMS
+		} else if spec.StartMS == 0 && startMS > 0 {
 			spec.StartMS = startMS
 		} else if spec.StartMS > 0 {
 			startMS = spec.StartMS
@@ -182,10 +188,22 @@ func (r *LocalFFmpegRunner) RunStream(ctx context.Context, rawReq SegmentRequest
 		splitOpts.StartSequence = uint32(startSeg + 1)
 	}
 
-	var streamErr error
-	splitter := cmaf.NewStreamSplitter(stdout, splitOpts)
+	var (
+		streamErr error
+		readInit  func() ([]byte, error)
+		nextFrag  func() (cmaf.StreamFragment, error)
+	)
+	if useAudioSchedule {
+		aligner := cmaf.NewAudioScheduleAligner(stdout, req.SegmentSchedule[startSeg:], uint32(startSeg+1), splitOpts)
+		readInit = aligner.ReadInit
+		nextFrag = aligner.NextAlignedFragment
+	} else {
+		splitter := cmaf.NewStreamSplitter(stdout, splitOpts)
+		readInit = splitter.ReadInit
+		nextFrag = splitter.NextFragment
+	}
 
-	initSeg, err := splitter.ReadInit()
+	initSeg, err := readInit()
 	if err != nil {
 		if !errors.Is(err, io.EOF) {
 			streamErr = err
@@ -196,7 +214,7 @@ func (r *LocalFFmpegRunner) RunStream(ctx context.Context, rawReq SegmentRequest
 		} else {
 			segIdx := startSeg
 			for {
-				frag, ferr := splitter.NextFragment()
+				frag, ferr := nextFrag()
 				if errors.Is(ferr, io.EOF) {
 					break
 				}
@@ -277,7 +295,11 @@ func (r *RemoteWorkerRunner) RunStream(ctx context.Context, rawReq SegmentReques
 	if startSeg < 0 {
 		startSeg = 0
 	}
+	useAudioSchedule := req.Mode == ModeAudioCMAF && len(req.SegmentSchedule) > startSeg
 	startMS := int64(startSeg) * req.GridDurationMS
+	if useAudioSchedule {
+		startMS = req.SegmentSchedule[startSeg].StartMS
+	}
 
 	capReq := CapabilityRequirement{
 		RequireHardware: r.RequireHardware,
@@ -314,6 +336,20 @@ func (r *RemoteWorkerRunner) RunStream(ctx context.Context, rawReq SegmentReques
 		Mode:           req.Mode,
 		StartSegment:   startSeg,
 		WindowSegments: windowSegs,
+	}
+	if useAudioSchedule {
+		endIdx := min(len(req.SegmentSchedule), startSeg+windowSegs+2)
+		sched := make([]workerwire.SegmentWindow, 0, endIdx-startSeg)
+		for _, seg := range req.SegmentSchedule[startSeg:endIdx] {
+			sched = append(sched, workerwire.SegmentWindow{
+				StartMS: seg.StartMS,
+				EndMS:   seg.EndMS,
+			})
+		}
+		jobHdr.SegmentSchedule = sched
+		if schedWinMS := req.SegmentSchedule[endIdx-1].EndMS - startMS; schedWinMS > windowMS {
+			windowMS = schedWinMS
+		}
 	}
 
 	var (
@@ -366,7 +402,9 @@ func (r *RemoteWorkerRunner) RunStream(ctx context.Context, rawReq SegmentReques
 		if spec.SegmentDurationMS <= 0 {
 			spec.SegmentDurationMS = req.GridDurationMS
 		}
-		if spec.StartMS == 0 && startMS > 0 {
+		if useAudioSchedule {
+			spec.StartMS = startMS
+		} else if spec.StartMS == 0 && startMS > 0 {
 			spec.StartMS = startMS
 		}
 		if jobHdr.InputMode == InputModeDemuxStream {

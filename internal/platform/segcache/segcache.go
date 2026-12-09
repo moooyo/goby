@@ -10,12 +10,16 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // defaultFlightTimeout bounds singleflight compute duration when all callers are
 // decoupled from the shared compute context via context.WithoutCancel.
-const defaultFlightTimeout = 2 * time.Minute
+const (
+	defaultFlightTimeout = 2 * time.Minute
+	maxSegmentBytes      = 64 << 20 // 64 MiB safety cap for remote segment reads
+)
 
 // ErrNotFound indicates the requested segment is not cached.
 var ErrNotFound = errors.New("segcache: not found")
@@ -54,6 +58,9 @@ type Stats struct {
 	UsedBytes  int64
 	MaxBytes   int64
 	SpillFiles int64
+	L2Hits     int64
+	L2Writes   int64
+	PeerHits   int64
 }
 
 type spillState uint8
@@ -91,6 +98,84 @@ type flight struct {
 	err     error
 }
 
+// flightGroup coalesces concurrent computations per key with reference-counted
+// waiter cancellation so canceling one caller does not abort other waiters.
+type flightGroup struct {
+	mu        sync.Mutex
+	flights   map[string]*flight
+	coalesced atomic.Int64
+}
+
+func newFlightGroup() *flightGroup {
+	return &flightGroup{
+		flights: make(map[string]*flight),
+	}
+}
+
+func (g *flightGroup) Coalesced() int64 {
+	return g.coalesced.Load()
+}
+
+func (g *flightGroup) Do(ctx context.Context, key string, fn func(context.Context) ([]byte, error)) ([]byte, error) {
+	g.mu.Lock()
+	f, joined := g.flights[key]
+	if !joined {
+		computeCtx, computeCancel := context.WithTimeout(context.WithoutCancel(ctx), defaultFlightTimeout)
+		f = &flight{
+			done:    make(chan struct{}),
+			cancel:  computeCancel,
+			waiters: 1,
+		}
+		g.flights[key] = f
+		g.mu.Unlock()
+
+		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					f.err = fmt.Errorf("segcache: compute panic: %v", r)
+				}
+				g.mu.Lock()
+				if g.flights[key] == f {
+					delete(g.flights, key)
+				}
+				g.mu.Unlock()
+				close(f.done)
+				f.cancel()
+			}()
+
+			data, err := fn(computeCtx)
+			if err == nil && len(data) > 0 {
+				f.data = append([]byte(nil), data...)
+			} else {
+				f.err = err
+			}
+		}()
+	} else {
+		f.waiters++
+		g.coalesced.Add(1)
+		g.mu.Unlock()
+	}
+
+	select {
+	case <-ctx.Done():
+		g.mu.Lock()
+		f.waiters--
+		if f.waiters == 0 {
+			if g.flights[key] == f {
+				delete(g.flights, key)
+			}
+			f.cancel()
+		}
+		g.mu.Unlock()
+		return nil, ctx.Err()
+	case <-f.done:
+		if f.err != nil {
+			return nil, f.err
+		}
+		return append([]byte(nil), f.data...), nil
+	}
+}
+
 // RingStore implements a bounded LRU in-memory segment cache with singleflight
 // deduplication and optional local NVMe directory spillover.
 type RingStore struct {
@@ -104,11 +189,9 @@ type RingStore struct {
 	lru       *list.List
 	hits      int64
 	misses    int64
-	coalesced int64
 	spilled   int64
 
-	flightMu sync.Mutex
-	flights  map[string]*flight
+	flights *flightGroup
 }
 
 // NewRingStore creates a bounded LRU segment store. If spillDir is non-empty,
@@ -127,7 +210,7 @@ func NewRingStore(maxBytes int64, spillDir string) (*RingStore, error) {
 		spillDir: spillDir,
 		items:    make(map[string]*list.Element),
 		lru:      list.New(),
-		flights:  make(map[string]*flight),
+		flights:  newFlightGroup(),
 	}, nil
 }
 
@@ -238,67 +321,13 @@ func (s *RingStore) GetOrCompute(ctx context.Context, key SegmentKey, compute fu
 		return nil, err
 	}
 
-	k := key.String()
-	s.flightMu.Lock()
-	f, joined := s.flights[k]
-	if !joined {
-		computeCtx, computeCancel := context.WithTimeout(context.WithoutCancel(ctx), defaultFlightTimeout)
-		f = &flight{
-			done:    make(chan struct{}),
-			cancel:  computeCancel,
-			waiters: 1,
+	return s.flights.Do(ctx, key.String(), func(computeCtx context.Context) ([]byte, error) {
+		data, err := compute(computeCtx)
+		if err == nil && len(data) > 0 {
+			_ = s.Put(computeCtx, key, data)
 		}
-		s.flights[k] = f
-		s.flightMu.Unlock()
-
-		go func() {
-			defer func() {
-				if r := recover(); r != nil {
-					f.err = fmt.Errorf("segcache: compute panic: %v", r)
-				}
-				s.flightMu.Lock()
-				if s.flights[k] == f {
-					delete(s.flights, k)
-				}
-				s.flightMu.Unlock()
-				close(f.done)
-				f.cancel()
-			}()
-
-			data, err := compute(computeCtx)
-			if err == nil && len(data) > 0 {
-				_ = s.Put(computeCtx, key, data)
-				f.data = append([]byte(nil), data...)
-			} else {
-				f.err = err
-			}
-		}()
-	} else {
-		f.waiters++
-		s.flightMu.Unlock()
-		s.mu.Lock()
-		s.coalesced++
-		s.mu.Unlock()
-	}
-
-	select {
-	case <-ctx.Done():
-		s.flightMu.Lock()
-		f.waiters--
-		if f.waiters == 0 {
-			if s.flights[k] == f {
-				delete(s.flights, k)
-			}
-			f.cancel()
-		}
-		s.flightMu.Unlock()
-		return nil, ctx.Err()
-	case <-f.done:
-		if f.err != nil {
-			return nil, f.err
-		}
-		return append([]byte(nil), f.data...), nil
-	}
+		return data, err
+	})
 }
 
 // DeletePrefix removes all segments for (assetID, mediaRevision).
@@ -326,7 +355,7 @@ func (s *RingStore) Stats() Stats {
 	return Stats{
 		Hits:       s.hits,
 		Misses:     s.misses,
-		Coalesced:  s.coalesced,
+		Coalesced:  s.flights.Coalesced(),
 		Entries:    len(s.items),
 		UsedBytes:  s.usedBytes,
 		MaxBytes:   s.maxBytes,

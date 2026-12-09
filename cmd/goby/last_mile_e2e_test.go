@@ -21,6 +21,7 @@ import (
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/core/playstate"
+	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/kernel/ticket"
@@ -28,6 +29,7 @@ import (
 	"github.com/moooyo/goby/internal/mediaplane"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/bus"
+	"github.com/moooyo/goby/internal/platform/segcache"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -630,4 +632,125 @@ func TestNodeHeartbeatPreservesFavoriteInCQRS(t *testing.T) {
 		t.Fatalf("expected PositionMS=120000 in CQRS, got %d", detail.UserState.PositionMS)
 	}
 }
+
+func TestNodePeerSegmentFetchAndScheduleForwarding(t *testing.T) {
+	ctx := context.Background()
+	sharedSecret := strings.Repeat("w", 32)
+	ticketSecret := strings.Repeat("t", 32)
+
+	// Start two homogeneous nodes behind httptest servers so each has a concrete InternalURL.
+	var (
+		handlerA http.Handler
+		handlerB http.Handler
+	)
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { handlerA.ServeHTTP(w, r) }))
+	defer srvA.Close()
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { handlerB.ServeHTTP(w, r) }))
+	defer srvB.Close()
+
+	nodeA, err := NewNode(Config{
+		NodeID:             "peer-a",
+		TicketSecret:       ticketSecret,
+		WorkerSharedSecret: sharedSecret,
+		InternalURL:        srvA.URL,
+		PeerURLs:           []string{srvA.URL, srvB.URL},
+	}, Dependencies{})
+	if err != nil {
+		t.Fatalf("NewNode A: %v", err)
+	}
+	defer func() { _ = nodeA.Close(context.Background()) }()
+	handlerA = nodeA.primaryHandler
+
+	nodeB, err := NewNode(Config{
+		NodeID:             "peer-b",
+		TicketSecret:       ticketSecret,
+		WorkerSharedSecret: sharedSecret,
+		InternalURL:        srvB.URL,
+		PeerURLs:           []string{srvA.URL, srvB.URL},
+	}, Dependencies{})
+	if err != nil {
+		t.Fatalf("NewNode B: %v", err)
+	}
+	defer func() { _ = nodeB.Close(context.Background()) }()
+	handlerB = nodeB.primaryHandler
+
+	// Find an assetID consistently owned by node A.
+	peerStoreB, ok := nodeB.segments.(*segcache.PeerStore)
+	if !ok {
+		t.Fatalf("expected nodeB.segments to be wrapped with *segcache.PeerStore")
+	}
+	var ownedByA int64
+	for id := int64(1); id < 200; id++ {
+		if peerStoreB.OwnerURL(id) == srvA.URL {
+			ownedByA = id
+			break
+		}
+	}
+	if ownedByA == 0 {
+		t.Fatal("could not find assetID owned by node A")
+	}
+
+	key := segcache.SegmentKey{AssetID: ownedByA, MediaRevision: 1, ProfileHash: "hybrid-aac", Track: "audio-1", Index: 2}
+	if err := nodeA.segments.Put(ctx, key, []byte("peer-cached-cmaf-segment")); err != nil {
+		t.Fatalf("nodeA.segments.Put: %v", err)
+	}
+
+	// Unauthenticated request to /internal/v1/segments/... must return 401.
+	resp, err := http.Get(srvA.URL + "/internal/v1/segments/1/1/hybrid-aac/audio-1/2")
+	if err != nil {
+		t.Fatalf("unauth GET: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 Unauthorized on unauthenticated internal segment endpoint, got %d", resp.StatusCode)
+	}
+
+	// Node B fetches via HMAC Peer-Fetch with zero local compute invocations.
+	var computeCalls atomic.Int32
+	got, err := nodeB.segments.GetOrCompute(ctx, key, func(context.Context) ([]byte, error) {
+		computeCalls.Add(1)
+		return []byte("should-not-compute"), nil
+	})
+	if err != nil {
+		t.Fatalf("nodeB GetOrCompute: %v", err)
+	}
+	if string(got) != "peer-cached-cmaf-segment" || computeCalls.Load() != 0 {
+		t.Fatalf("expected peer-fetched segment with 0 compute calls, got=%q calls=%d", string(got), computeCalls.Load())
+	}
+
+	// Verify schedulerTranscodeAdapter forwards Tier 2 SegmentSchedule verbatim.
+	runner := &captureComputeRunner{}
+	sched, err := compute.NewScheduler(runner, nil, compute.SchedulerConfig{MaxPoolSlots: 2, SeekDebounce: -1})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer func() { _ = sched.Close() }()
+	adapter := &schedulerTranscodeAdapter{scheduler: sched}
+	schedule := []cmaf.SegmentSpec{
+		{StartMS: 0, EndMS: 3840},
+		{StartMS: 3840, EndMS: 8120},
+	}
+	_, err = adapter.EnsureSegment(ctx, mediaplane.TranscodeRequest{
+		Mode:            mediaplane.TranscodeModeAudioCMAF,
+		Asset:           mediaplane.AssetMeta{AssetID: 901, MediaRevision: 1, DurationMS: 8120},
+		Claims:          ticket.Claims{UserID: 1, SessionID: 21, AssetID: 901},
+		ProfileHash:     "hybrid-aac-1",
+		Track:           "audio-1",
+		AudioTrackIdx:   1,
+		SegmentIndex:    1,
+		GridMS:          4000,
+		StartMS:         3840,
+		SegmentSchedule: schedule,
+	})
+	if err != nil {
+		t.Fatalf("EnsureSegment audio schedule: %v", err)
+	}
+	runner.mu.Lock()
+	forwarded := runner.lastReq.SegmentSchedule
+	runner.mu.Unlock()
+	if len(forwarded) != 2 || forwarded[1].StartMS != 3840 || forwarded[1].EndMS != 8120 {
+		t.Fatalf("expected SegmentSchedule forwarded verbatim, got %+v", forwarded)
+	}
+}
+
 

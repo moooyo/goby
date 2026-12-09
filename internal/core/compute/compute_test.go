@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -1215,4 +1216,297 @@ func TestLocalFFmpegRunnerSeekedWindowCanonicalTiming(t *testing.T) {
 			}
 		}
 	})
+}
+
+func buildSyntheticMultiFrameAACStream(t *testing.T, baseStartUnits uint64, chunks, framesPerChunk int) []byte {
+	t.Helper()
+	initBytes, err := cmaf.BuildInitSegment([]cmaf.TrackConfig{
+		{
+			TrackID:     1,
+			Codec:       cmaf.CodecAAC,
+			Timescale:   48000,
+			SampleRate:  48000,
+			Channels:    2,
+			CodecConfig: testSampleAACASC(),
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildInitSegment: %v", err)
+	}
+	var buf bytes.Buffer
+	buf.Write(initBytes)
+	curDTS := baseStartUnits
+	for c := 0; c < chunks; c++ {
+		samples := make([]cmaf.Sample, framesPerChunk)
+		for i := range samples {
+			samples[i] = cmaf.Sample{
+				Data:     []byte{byte(c), byte(i), 0xaa, 0xbb, 0xcc, 0xdd},
+				Duration: 1024,
+				IsSync:   true,
+			}
+		}
+		seg, err := cmaf.BuildMediaSegment(uint32(c+1), []cmaf.SegmentTrack{
+			{
+				TrackID:             1,
+				Codec:               cmaf.CodecAAC,
+				BaseMediaDecodeTime: curDTS,
+				Samples:             samples,
+			},
+		})
+		if err != nil {
+			t.Fatalf("BuildMediaSegment(%d): %v", c+1, err)
+		}
+		buf.Write(seg)
+		curDTS += uint64(framesPerChunk) * 1024
+	}
+	return buf.Bytes()
+}
+
+func TestLocalFFmpegRunnerAudioScheduleAlignment(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Variable natural-GOP schedule:
+	// seg 0: [0, 3840ms), seg 1: [3840, 8120ms), seg 2: [8120, 11960ms)
+	schedule := []cmaf.SegmentSpec{
+		{StartMS: 0, EndMS: 3840},
+		{StartMS: 3840, EndMS: 8120},
+		{StartMS: 8120, EndMS: 11960},
+	}
+
+	t.Run("synthetic_seeked_start_aligns_and_anchors", func(t *testing.T) {
+		// Start from seg 1 (3840ms) with FFmpeg emitting 2 fixed 4010.67ms chunks starting at 0.
+		fakeBin := writeFakeFFmpegBinary(t, buildSyntheticMultiFrameAACStream(t, 0, 2, 188))
+		runner := &LocalFFmpegRunner{FFmpegBin: fakeBin}
+
+		var (
+			initSeg []byte
+			order   []int
+			emitted = make(map[int][]byte)
+		)
+		err := runner.RunStream(ctx, SegmentRequest{
+			SessionID:       10,
+			AssetID:         100,
+			MediaRevision:   1,
+			ProfileHash:     "hybrid-aac",
+			Track:           "audio-1",
+			SegmentIndex:    1,
+			GridDurationMS:  4000,
+			Mode:            ModeAudioCMAF,
+			SegmentSchedule: schedule,
+			AudioSpec: &ffmpeg.AudioTranscodeSpec{
+				Input:            "/tmp/fake-input.mp4",
+				AudioStreamIndex: 1,
+				AudioCodec:       "aac",
+			},
+		}, func(segIndex int, data []byte) error {
+			order = append(order, segIndex)
+			cp := append([]byte(nil), data...)
+			if segIndex == -1 {
+				initSeg = cp
+			} else {
+				emitted[segIndex] = cp
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("RunStream: %v", err)
+		}
+		if len(order) != 3 || order[0] != -1 || order[1] != 1 || order[2] != 2 {
+			t.Fatalf("unexpected emit order: %v, want [-1 1 2]", order)
+		}
+
+		f1 := parseEmittedFragment(t, initSeg, emitted[1])
+		f2 := parseEmittedFragment(t, initSeg, emitted[2])
+		wantStartUnits := uint64(3840 * 48) // 184320
+		if f1.Sequence != 2 || f1.BaseDecodeTime != wantStartUnits {
+			t.Fatalf("seg 1 got seq=%d bdt=%d, want seq=2 bdt=%d", f1.Sequence, f1.BaseDecodeTime, wantStartUnits)
+		}
+		if f2.Sequence != 3 || f2.BaseDecodeTime != f1.BaseDecodeTime+f1.DurationUnits {
+			t.Fatalf("seg 2 got seq=%d bdt=%d, want seq=3 bdt=%d", f2.Sequence, f2.BaseDecodeTime, f1.BaseDecodeTime+f1.DurationUnits)
+		}
+		// Seg 1 covers [3840, 8120) -> 4280ms -> 201 AAC frames = 4288ms.
+		if f1.DurationMS < 4260 || f1.DurationMS > 4310 {
+			t.Fatalf("seg 1 durationMS = %d, want ~4288ms", f1.DurationMS)
+		}
+	})
+
+	t.Run("real_ffmpeg_audio_schedule_alignment", func(t *testing.T) {
+		ffmpegBin, err := exec.LookPath("ffmpeg")
+		if err != nil {
+			t.Skip("ffmpeg not found on PATH")
+		}
+		dir := t.TempDir()
+		wavPath := filepath.Join(dir, "tone.wav")
+		genCmd := exec.CommandContext(ctx, ffmpegBin,
+			"-hide_banner", "-loglevel", "error",
+			"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=12",
+			"-y", wavPath,
+		)
+		if out, err := genCmd.CombinedOutput(); err != nil {
+			t.Fatalf("generate synthetic wav: %v: %s", err, string(out))
+		}
+
+		runner := &LocalFFmpegRunner{FFmpegBin: ffmpegBin}
+		var (
+			initSeg []byte
+			order   []int
+			emitted = make(map[int][]byte)
+		)
+		err = runner.RunStream(ctx, SegmentRequest{
+			SessionID:       11,
+			AssetID:         101,
+			MediaRevision:   1,
+			ProfileHash:     "hybrid-aac",
+			Track:           "audio-1",
+			SegmentIndex:    0,
+			GridDurationMS:  4000,
+			Mode:            ModeAudioCMAF,
+			SegmentSchedule: schedule,
+			AudioSpec: &ffmpeg.AudioTranscodeSpec{
+				Input:            wavPath,
+				AudioStreamIndex: 0,
+				AudioCodec:       "aac",
+				Channels:         2,
+				SampleRate:       48000,
+			},
+		}, func(segIndex int, data []byte) error {
+			order = append(order, segIndex)
+			cp := append([]byte(nil), data...)
+			if segIndex == -1 {
+				initSeg = cp
+			} else {
+				emitted[segIndex] = cp
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("real ffmpeg RunStream: %v", err)
+		}
+		if len(order) != 4 || order[0] != -1 || order[1] != 0 || order[2] != 1 || order[3] != 2 {
+			t.Fatalf("real ffmpeg emit order = %v, want [-1 0 1 2]", order)
+		}
+		f0 := parseEmittedFragment(t, initSeg, emitted[0])
+		f1 := parseEmittedFragment(t, initSeg, emitted[1])
+		f2 := parseEmittedFragment(t, initSeg, emitted[2])
+		if f0.Sequence != 1 || f1.Sequence != 2 || f2.Sequence != 3 {
+			t.Fatalf("unexpected sequences: %d, %d, %d", f0.Sequence, f1.Sequence, f2.Sequence)
+		}
+		if f1.BaseDecodeTime != f0.BaseDecodeTime+f0.DurationUnits || f2.BaseDecodeTime != f1.BaseDecodeTime+f1.DurationUnits {
+			t.Fatalf("non-monotonic real ffmpeg tfdt: f0=(%d+%d) f1=(%d+%d) f2=(%d)",
+				f0.BaseDecodeTime, f0.DurationUnits, f1.BaseDecodeTime, f1.DurationUnits, f2.BaseDecodeTime)
+		}
+		if f0.DurationMS < 3800 || f0.DurationMS > 3880 {
+			t.Errorf("real ffmpeg seg 0 durationMS = %d, want ~3840ms", f0.DurationMS)
+		}
+		if f1.DurationMS < 4240 || f1.DurationMS > 4320 {
+			t.Errorf("real ffmpeg seg 1 durationMS = %d, want ~4280ms", f1.DurationMS)
+		}
+	})
+}
+
+func TestRemoteWorkerRunnerSlicesBoundedAudioSegmentSchedule(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	auth, err := workerwire.NewAuthenticator(bytes.Repeat([]byte("w"), 32))
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+
+	var (
+		gotJob     workerwire.WindowJobHeader
+		gotDemuxAt int64
+		gotDemuxW  int64
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawSpec := r.Header.Get(HeaderJobSpec)
+		if _, err := auth.VerifyRequest(r, JobSpecDigestHex([]byte(rawSpec)), time.Now().UTC()); err != nil {
+			http.Error(w, err.Error(), http.StatusUnauthorized)
+			return
+		}
+		if err := json.Unmarshal([]byte(rawSpec), &gotJob); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: -1, Data: []byte("init")})
+		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{Index: int32(gotJob.StartSegment), Data: []byte("seg")})
+	}))
+	defer srv.Close()
+
+	reg := NewWorkerRegistry(nil, nil, 0)
+	if err := reg.Heartbeat(ctx, WorkerRecord{
+		WorkerID:     "audio-worker-1",
+		AdvertiseURL: srv.URL,
+		Capabilities: ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+		EncodeSlots:  2,
+		FreeSlots:    2,
+	}); err != nil {
+		t.Fatalf("Heartbeat: %v", err)
+	}
+
+	// Build a 12-segment natural-GOP schedule (variable durations) and request seg 3 with WindowSegments=4.
+	// Expect bounded slice of length min(12, 3+4+2) - 3 = 6 windows!
+	fullSchedule := make([]cmaf.SegmentSpec, 12)
+	cur := int64(0)
+	for i := range fullSchedule {
+		dur := int64(3500 + (i%3)*1200) // 3500, 4700, 5900ms
+		fullSchedule[i] = cmaf.SegmentSpec{StartMS: cur, EndMS: cur + dur}
+		cur += dur
+	}
+
+	runner := &RemoteWorkerRunner{
+		Registry:       reg,
+		Auth:           auth,
+		CallerID:       "goby-edge",
+		Client:         srv.Client(),
+		WindowSegments: 4,
+	}
+	err = runner.RunStream(ctx, SegmentRequest{
+		SessionID:       901,
+		AssetID:         902,
+		MediaRevision:   1,
+		ProfileHash:     "hybrid-aac",
+		Track:           "audio-1",
+		SegmentIndex:    3,
+		GridDurationMS:  4000,
+		Mode:            ModeAudioCMAF,
+		SegmentSchedule: fullSchedule,
+		AudioSpec: &ffmpeg.AudioTranscodeSpec{
+			AudioStreamIndex: 1,
+			AudioCodec:       "aac",
+		},
+		DemuxWindowReader: func(_ context.Context, startMS, windowMS int64) (io.ReadCloser, error) {
+			gotDemuxAt = startMS
+			gotDemuxW = windowMS
+			return io.NopCloser(strings.NewReader("demux-audio")), nil
+		},
+	}, func(int, []byte) error { return nil })
+	if err != nil {
+		t.Fatalf("RemoteWorkerRunner.RunStream: %v", err)
+	}
+
+	wantStartMS := fullSchedule[3].StartMS
+	if gotDemuxAt != wantStartMS {
+		t.Fatalf("DemuxWindowReader startMS = %d, want %d", gotDemuxAt, wantStartMS)
+	}
+	if gotJob.AudioSpec == nil || gotJob.AudioSpec.StartMS != wantStartMS {
+		t.Fatalf("jobHdr.AudioSpec.StartMS = %+v, want %d", gotJob.AudioSpec, wantStartMS)
+	}
+	// Bounded slice: [3 : 3+4+2] = [3 : 9] -> 6 entries (not all 12!).
+	if len(gotJob.SegmentSchedule) != 6 {
+		t.Fatalf("len(jobHdr.SegmentSchedule) = %d, want 6", len(gotJob.SegmentSchedule))
+	}
+	for i, sw := range gotJob.SegmentSchedule {
+		want := fullSchedule[3+i]
+		if sw.StartMS != want.StartMS || sw.EndMS != want.EndMS {
+			t.Fatalf("jobHdr.SegmentSchedule[%d] = %+v, want [%d,%d)", i, sw, want.StartMS, want.EndMS)
+		}
+	}
+	wantMinWin := fullSchedule[8].EndMS - wantStartMS
+	if gotDemuxW < wantMinWin {
+		t.Fatalf("DemuxWindowReader windowMS = %d, want >= %d", gotDemuxW, wantMinWin)
+	}
 }

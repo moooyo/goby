@@ -491,7 +491,9 @@ func (s *Service) ServeHybridMaster(ctx context.Context, w http.ResponseWriter, 
 }
 
 // ServeHybridAudioPlaylist implements Tier 2 Demuxed Hybrid audio-only CMAF
-// deterministic 4s fixed-grid playlist generation in 0ms.
+// playlist generation. For CMAF-indexable containers it emits the exact same
+// natural-GOP schedule as Tier 1 video (ServeRemuxPlaylist); otherwise it falls
+// back to a deterministic 4s fixed-grid playlist.
 func (s *Service) ServeHybridAudioPlaylist(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64, profile, track, rawQuery string) error {
 	if !isValidProfileHash(profile) {
 		return ErrInvalidRequest
@@ -503,20 +505,32 @@ func (s *Service) ServeHybridAudioPlaylist(ctx context.Context, w http.ResponseW
 	if err != nil {
 		return err
 	}
-	durMS := asset.DurationMS
-	if durMS <= 0 {
-		if cached, idxErr := s.getOrLoadIndex(ctx, asset, backend); idxErr == nil {
-			durMS = cached.index.DurationMS
-		}
-	}
-	if durMS <= 0 {
-		return ErrInvalidRequest
-	}
 	startMS, err := parseStartMSQuery(rawQuery)
 	if err != nil {
 		return err
 	}
 	tq := ticketQueryOnly(rawQuery)
+
+	if cached, idxErr := s.getOrLoadIndex(ctx, asset, backend); idxErr == nil && len(cached.segments) > 0 {
+		body, err := cmaf.BuildNaturalGOPPlaylist(cmaf.NaturalGOPPlaylistSpec{
+			InitURI:  appendQuery("init.mp4", tq),
+			StartMS:  startMS,
+			Segments: cached.segments,
+			SegmentURI: func(index int, _ cmaf.SegmentSpec) string {
+				return appendQuery(fmt.Sprintf("seg/%d.m4s", index), tq)
+			},
+		})
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalidRequest, err)
+		}
+		writeBytesResponse(w, r, contentTypeHLS, cacheControlPlaylist, body)
+		return nil
+	}
+
+	durMS := asset.DurationMS
+	if durMS <= 0 {
+		return ErrInvalidRequest
+	}
 	body, err := cmaf.BuildFixedGridPlaylist(cmaf.FixedGridPlaylistSpec{
 		DurationMS: durMS,
 		GridMS:     s.gridMS,
@@ -559,9 +573,28 @@ func (s *Service) ServeHybridAudioSegment(
 	if err != nil {
 		return err
 	}
-	startMS, durMS, err := s.gridSlotBounds(asset.DurationMS, segIndex)
-	if err != nil {
-		return err
+
+	var (
+		cached   *cachedMediaIndex
+		schedule []cmaf.SegmentSpec
+		startMS  int64
+		durMS    int64
+	)
+	if idxCached, idxErr := s.getOrLoadIndex(ctx, asset, backend); idxErr == nil && len(idxCached.segments) > 0 {
+		cached = idxCached
+		schedule = idxCached.segments
+		if segIndex >= 0 {
+			if segIndex >= len(schedule) {
+				return ErrInvalidSegment
+			}
+			startMS = schedule[segIndex].StartMS
+			durMS = schedule[segIndex].DurationMS()
+		}
+	} else {
+		startMS, durMS, err = s.gridSlotBounds(asset.DurationMS, segIndex)
+		if err != nil {
+			return err
+		}
 	}
 
 	key := segcache.SegmentKey{
@@ -581,26 +614,25 @@ func (s *Service) ServeHybridAudioSegment(
 			specPtr = &specCopy
 		}
 		req := TranscodeRequest{
-			Mode:          TranscodeModeAudioCMAF,
-			Asset:         asset,
-			Backend:       backend,
-			Claims:        claims,
-			ProfileHash:   profile,
-			Track:         canonicalTrack,
-			AudioTrackIdx: audioIdx,
-			SegmentIndex:  segIndex,
-			GridMS:        s.gridMS,
-			StartMS:       startMS,
-			DurationMS:    durMS,
-			Spec:          specPtr,
+			Mode:            TranscodeModeAudioCMAF,
+			Asset:           asset,
+			Backend:         backend,
+			Claims:          claims,
+			ProfileHash:     profile,
+			Track:           canonicalTrack,
+			AudioTrackIdx:   audioIdx,
+			SegmentIndex:    segIndex,
+			GridMS:          s.gridMS,
+			StartMS:         startMS,
+			DurationMS:      durMS,
+			Spec:            specPtr,
+			SegmentSchedule: schedule,
 		}
-		if isCMAFIndexableContainer(asset.Container, asset.RelPath) {
-			if cached, idxErr := s.getOrLoadIndex(computeCtx, asset, backend); idxErr == nil && len(cached.segments) > 0 {
-				if audioPos := findAudioTrackPos(cached.index, audioIdx); audioPos >= 0 {
-					req.DemuxInputFormat = "mp4"
-					req.DemuxWindowReader = func(readCtx context.Context, winStartMS, winMS int64) (io.ReadCloser, error) {
-						return s.streamDemuxWindow(readCtx, asset, backend, cached, false, audioPos, winStartMS, winMS)
-					}
+		if cached != nil && isCMAFIndexableContainer(asset.Container, asset.RelPath) {
+			if audioPos := findAudioTrackPos(cached.index, audioIdx); audioPos >= 0 {
+				req.DemuxInputFormat = "mp4"
+				req.DemuxWindowReader = func(readCtx context.Context, winStartMS, winMS int64) (io.ReadCloser, error) {
+					return s.streamDemuxWindow(readCtx, asset, backend, cached, false, audioPos, winStartMS, winMS)
 				}
 			}
 		}
@@ -1297,6 +1329,10 @@ func (c *mediaIndexCache) getOrLoad(
 	}
 
 	c.flightMu.Lock()
+	if val, ok := c.get(key); ok {
+		c.flightMu.Unlock()
+		return val, nil
+	}
 	if f, ok := c.flights[key]; ok {
 		c.flightMu.Unlock()
 		select {

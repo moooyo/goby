@@ -1,0 +1,714 @@
+package segcache
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/xml"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/moooyo/goby/internal/kernel/workerwire"
+	"github.com/moooyo/goby/internal/platform/s3client"
+)
+
+type fakeS3Object struct {
+	data    []byte
+	modTime time.Time
+	etag    string
+}
+
+type fakeS3Server struct {
+	mu      sync.Mutex
+	objects map[string]fakeS3Object
+	pageCap int
+
+	puts    atomic.Int64
+	gets    atomic.Int64
+	deletes atomic.Int64
+	lists   atomic.Int64
+}
+
+func newFakeS3Server(pageCap int) (*fakeS3Server, *httptest.Server) {
+	s := &fakeS3Server{
+		objects: make(map[string]fakeS3Object),
+		pageCap: pageCap,
+	}
+	return s, httptest.NewServer(http.HandlerFunc(s.serveHTTP))
+}
+
+func (s *fakeS3Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	if !strings.HasPrefix(r.Header.Get("Authorization"), "AWS4-HMAC-SHA256 ") {
+		http.Error(w, "missing SigV4 auth", http.StatusForbidden)
+		return
+	}
+	trimmed := strings.TrimPrefix(r.URL.Path, "/")
+	parts := strings.SplitN(trimmed, "/", 2)
+	if len(parts) == 0 || parts[0] == "" {
+		http.NotFound(w, r)
+		return
+	}
+	key := ""
+	if len(parts) == 2 {
+		key = parts[1]
+	}
+
+	if r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2" {
+		s.lists.Add(1)
+		s.handleList(w, r)
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch r.Method {
+	case http.MethodPut:
+		s.puts.Add(1)
+		raw, _ := io.ReadAll(r.Body)
+		sum := sha256.Sum256(raw)
+		if gotHash := r.Header.Get("X-Amz-Content-Sha256"); gotHash != "" && gotHash != "UNSIGNED-PAYLOAD" {
+			if wantHash := hex.EncodeToString(sum[:]); gotHash != wantHash {
+				http.Error(w, "sha256 mismatch", http.StatusBadRequest)
+				return
+			}
+		}
+		etag := hex.EncodeToString(sum[:16])
+		s.objects[key] = fakeS3Object{
+			data:    raw,
+			modTime: time.Now().UTC().Truncate(time.Second),
+			etag:    etag,
+		}
+		w.Header().Set("ETag", `"`+etag+`"`)
+		w.WriteHeader(http.StatusOK)
+	case http.MethodGet:
+		s.gets.Add(1)
+		obj, ok := s.objects[key]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(obj.data)))
+		w.Header().Set("ETag", `"`+obj.etag+`"`)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(obj.data)
+	case http.MethodDelete:
+		s.deletes.Add(1)
+		delete(s.objects, key)
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *fakeS3Server) handleList(w http.ResponseWriter, r *http.Request) {
+	prefix := r.URL.Query().Get("prefix")
+	startAfter := r.URL.Query().Get("continuation-token")
+
+	s.mu.Lock()
+	keys := make([]string, 0, len(s.objects))
+	for k := range s.objects {
+		if strings.HasPrefix(k, prefix) && (startAfter == "" || k > startAfter) {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	truncated := false
+	nextToken := ""
+	if s.pageCap > 0 && len(keys) > s.pageCap {
+		truncated = true
+		keys = keys[:s.pageCap]
+		nextToken = keys[len(keys)-1]
+	}
+
+	type contentXML struct {
+		Key          string `xml:"Key"`
+		LastModified string `xml:"LastModified"`
+		ETag         string `xml:"ETag"`
+		Size         int64  `xml:"Size"`
+	}
+	type listRespXML struct {
+		XMLName               xml.Name     `xml:"ListBucketResult"`
+		IsTruncated           bool         `xml:"IsTruncated"`
+		NextContinuationToken string       `xml:"NextContinuationToken,omitempty"`
+		Contents              []contentXML `xml:"Contents"`
+	}
+	resp := listRespXML{
+		IsTruncated:           truncated,
+		NextContinuationToken: nextToken,
+	}
+	for _, k := range keys {
+		obj := s.objects[k]
+		resp.Contents = append(resp.Contents, contentXML{
+			Key:          k,
+			LastModified: obj.modTime.Format(time.RFC3339),
+			ETag:         `"` + obj.etag + `"`,
+			Size:         int64(len(obj.data)),
+		})
+	}
+	s.mu.Unlock()
+
+	raw, _ := xml.Marshal(resp)
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
+}
+
+func (s *fakeS3Server) keys() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]string, 0, len(s.objects))
+	for k := range s.objects {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func newTestS3Client(t *testing.T, endpoint string) *s3client.Client {
+	t.Helper()
+	c, err := s3client.New(s3client.Config{
+		Endpoint:        endpoint,
+		Bucket:          "goby-segcache",
+		AccessKeyID:     "minioadmin",
+		SecretAccessKey: "minioadmin",
+		UsePathStyle:    true,
+	})
+	if err != nil {
+		t.Fatalf("s3client.New: %v", err)
+	}
+	return c
+}
+
+func TestTieredStoreCrossNodeL2HitAndBackfill(t *testing.T) {
+	fakeS3, srv := newFakeS3Server(2)
+	defer srv.Close()
+
+	s3A := newTestS3Client(t, srv.URL)
+	s3B := newTestS3Client(t, srv.URL)
+
+	l1A, err := NewRingStore(4<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore A: %v", err)
+	}
+	l1B, err := NewRingStore(4<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore B: %v", err)
+	}
+
+	nodeA, err := NewTieredStore(l1A, s3A, "cluster-prod")
+	if err != nil {
+		t.Fatalf("NewTieredStore A: %v", err)
+	}
+	nodeB, err := NewTieredStore(l1B, s3B, "cluster-prod")
+	if err != nil {
+		t.Fatalf("NewTieredStore B: %v", err)
+	}
+
+	ctx := context.Background()
+	key := SegmentKey{
+		AssetID:       77,
+		MediaRevision: 3,
+		ProfileHash:   "1080p-8m-h264",
+		Track:         "video",
+		Index:         0,
+	}
+	payload := bytes.Repeat([]byte{0xAB}, 2048)
+
+	// Cold miss on Get must map s3client.ErrNotFound -> segcache.ErrNotFound.
+	if _, err := nodeB.Get(ctx, key); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cold Get err = %v, want ErrNotFound", err)
+	}
+
+	// Node A computes the segment and writes through to L1 + L2 S3.
+	var computeA atomic.Int32
+	gotA, err := nodeA.GetOrCompute(ctx, key, func(context.Context) ([]byte, error) {
+		computeA.Add(1)
+		return payload, nil
+	})
+	if err != nil {
+		t.Fatalf("nodeA.GetOrCompute: %v", err)
+	}
+	if !bytes.Equal(gotA, payload) || computeA.Load() != 1 {
+		t.Fatalf("nodeA unexpected result: len=%d computeA=%d", len(gotA), computeA.Load())
+	}
+
+	wantObjKey := "cluster-prod/segments/a77/r3/" + key.String() + ".m4s"
+	if gotKeys := fakeS3.keys(); len(gotKeys) != 1 || gotKeys[0] != wantObjKey {
+		t.Fatalf("S3 keys = %v, want [%s]", gotKeys, wantObjKey)
+	}
+	if nodeA.Stats().L2Writes != 1 {
+		t.Fatalf("nodeA L2Writes = %d, want 1", nodeA.Stats().L2Writes)
+	}
+
+	// Node B (cold L1) calls GetOrCompute -> must hit L2 S3 with ZERO compute calls and backfill L1.
+	var computeB atomic.Int32
+	gotB, err := nodeB.GetOrCompute(ctx, key, func(context.Context) ([]byte, error) {
+		computeB.Add(1)
+		return []byte("should-not-run"), nil
+	})
+	if err != nil {
+		t.Fatalf("nodeB.GetOrCompute: %v", err)
+	}
+	if !bytes.Equal(gotB, payload) {
+		t.Fatalf("nodeB payload mismatch: len=%d", len(gotB))
+	}
+	if computeB.Load() != 0 {
+		t.Fatalf("expected 0 compute calls on Node B L2 hit, got %d", computeB.Load())
+	}
+	if nodeB.Stats().L2Hits != 1 {
+		t.Fatalf("nodeB L2Hits = %d, want 1", nodeB.Stats().L2Hits)
+	}
+
+	// Verify Node B's L1 was backfilled: subsequent Get must NOT issue any S3 GET.
+	getsBefore := fakeS3.gets.Load()
+	gotB2, err := nodeB.Get(ctx, key)
+	if err != nil || !bytes.Equal(gotB2, payload) {
+		t.Fatalf("nodeB warm Get: err=%v len=%d", err, len(gotB2))
+	}
+	if fakeS3.gets.Load() != getsBefore {
+		t.Fatalf("expected 0 S3 GETs after L1 backfill, delta=%d", fakeS3.gets.Load()-getsBefore)
+	}
+}
+
+func TestTieredStoreDeletePrefix(t *testing.T) {
+	fakeS3, srv := newFakeS3Server(2)
+	defer srv.Close()
+
+	storeA, err := NewTieredStore(nil, newTestS3Client(t, srv.URL), "")
+	if err != nil {
+		t.Fatalf("NewTieredStore A: %v", err)
+	}
+	storeB, err := NewTieredStore(nil, newTestS3Client(t, srv.URL), "")
+	if err != nil {
+		t.Fatalf("NewTieredStore B: %v", err)
+	}
+
+	ctx := context.Background()
+	targetKeys := []SegmentKey{
+		{AssetID: 42, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: -1},
+		{AssetID: 42, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 0},
+		{AssetID: 42, MediaRevision: 1, ProfileHash: "1080p", Track: "audio-0", Index: 0},
+	}
+	keepKeys := []SegmentKey{
+		{AssetID: 42, MediaRevision: 2, ProfileHash: "1080p", Track: "video", Index: 0},
+		{AssetID: 420, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 0},
+	}
+
+	for _, k := range append(append([]SegmentKey(nil), targetKeys...), keepKeys...) {
+		if err := storeA.Put(ctx, k, []byte("seg-"+k.String())); err != nil {
+			t.Fatalf("Put %s: %v", k.String(), err)
+		}
+	}
+
+	if err := storeA.DeletePrefix(ctx, 42, 1); err != nil {
+		t.Fatalf("DeletePrefix: %v", err)
+	}
+
+	// Deleted segments must be absent from both Node A L1 and shared L2 S3.
+	for _, k := range targetKeys {
+		if _, err := storeA.Get(ctx, k); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("storeA.Get(%s) = %v, want ErrNotFound", k.String(), err)
+		}
+		if _, err := storeB.Get(ctx, k); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("storeB.Get(%s) = %v, want ErrNotFound", k.String(), err)
+		}
+	}
+
+	// Unrelated revision and asset must remain intact in L2 S3.
+	for _, k := range keepKeys {
+		got, err := storeB.Get(ctx, k)
+		if err != nil || string(got) != "seg-"+k.String() {
+			t.Fatalf("keep key %s damaged: got=%q err=%v", k.String(), string(got), err)
+		}
+	}
+	if len(fakeS3.keys()) != len(keepKeys) {
+		t.Fatalf("expected %d remaining S3 objects, got %v", len(keepKeys), fakeS3.keys())
+	}
+}
+
+func TestTieredStoreSingleflightWaiterCancellationResilience(t *testing.T) {
+	_, srv := newFakeS3Server(10)
+	defer srv.Close()
+
+	store, err := NewTieredStore(nil, newTestS3Client(t, srv.URL), "sf")
+	if err != nil {
+		t.Fatalf("NewTieredStore: %v", err)
+	}
+	key := SegmentKey{AssetID: 99, MediaRevision: 1, ProfileHash: "720p", Track: "video", Index: 2}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var computeCanceled atomic.Bool
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+
+	err1Ch := make(chan error, 1)
+	go func() {
+		_, err := store.GetOrCompute(ctx1, key, func(cctx context.Context) ([]byte, error) {
+			close(started)
+			select {
+			case <-cctx.Done():
+				computeCanceled.Store(true)
+				return nil, cctx.Err()
+			case <-release:
+				return []byte("tiered-segment-payload"), nil
+			}
+		})
+		err1Ch <- err
+	}()
+
+	<-started
+
+	type result struct {
+		data []byte
+		err  error
+	}
+	res2Ch := make(chan result, 1)
+	go func() {
+		data, err := store.GetOrCompute(context.Background(), key, func(context.Context) ([]byte, error) {
+			t.Error("coalesced caller must not invoke compute")
+			return nil, errors.New("unexpected compute")
+		})
+		res2Ch <- result{data: data, err: err}
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for store.Stats().Coalesced == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for caller 2 to coalesce")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	// Canceling Caller 1 must NOT abort the flight while Caller 2 is waiting.
+	cancel1()
+	select {
+	case err := <-err1Ch:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("caller 1 err = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("caller 1 did not return after cancel")
+	}
+
+	time.Sleep(15 * time.Millisecond)
+	if computeCanceled.Load() {
+		t.Fatal("compute was aborted while caller 2 was still waiting")
+	}
+	close(release)
+
+	select {
+	case r := <-res2Ch:
+		if r.err != nil || string(r.data) != "tiered-segment-payload" {
+			t.Fatalf("caller 2 got (%q, %v)", string(r.data), r.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for caller 2")
+	}
+}
+
+func newTestAuthenticator(t *testing.T, secret string) *workerwire.Authenticator {
+	t.Helper()
+	auth, err := workerwire.NewAuthenticator([]byte(secret))
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+	return auth
+}
+
+func TestPeerStoreCrossNodeFetchAuthAndFallback(t *testing.T) {
+	auth := newTestAuthenticator(t, "0123456789abcdef0123456789abcdef-cluster-secret")
+
+	localA, err := NewRingStore(4<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore A: %v", err)
+	}
+	localB, err := NewRingStore(4<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore B: %v", err)
+	}
+
+	var peerA, peerB *PeerStore
+	var peerARequests atomic.Int64
+	var peerBRequests atomic.Int64
+
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		peerARequests.Add(1)
+		peerA.ServeInternalSegment(w, r)
+	}))
+	defer srvA.Close()
+
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		peerBRequests.Add(1)
+		peerB.ServeInternalSegment(w, r)
+	}))
+	defer srvB.Close()
+
+	peerA, err = NewPeerStore(localA, PeerConfig{
+		SelfURL:      srvA.URL + "/",
+		PeerURLs:     []string{srvB.URL, srvA.URL},
+		Auth:         auth,
+		NodeID:       "node-a",
+		HTTPClient:   srvA.Client(),
+		FetchTimeout: time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewPeerStore A: %v", err)
+	}
+	peerB, err = NewPeerStore(localB, PeerConfig{
+		SelfURL:      srvB.URL,
+		PeerURLs:     []string{srvA.URL + "/"},
+		Auth:         auth,
+		NodeID:       "node-b",
+		HTTPClient:   srvB.Client(),
+		FetchTimeout: time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewPeerStore B: %v", err)
+	}
+
+	// Verify deterministic consistent-hash ownership agreement across both nodes.
+	var assetOwnedByA int64 = -1
+	var assetOwnedByB int64 = -1
+	for id := int64(1); id <= 1000; id++ {
+		ownerA := peerA.OwnerURL(id)
+		ownerB := peerB.OwnerURL(id)
+		if ownerA != ownerB {
+			t.Fatalf("consistent hash mismatch for asset %d: A=%q B=%q", id, ownerA, ownerB)
+		}
+		if ownerA == srvA.URL && assetOwnedByA < 0 {
+			assetOwnedByA = id
+		}
+		if ownerA == srvB.URL && assetOwnedByB < 0 {
+			assetOwnedByB = id
+		}
+	}
+	if assetOwnedByA < 0 || assetOwnedByB < 0 {
+		t.Fatalf("expected both peers to own assets on hash ring: A=%d B=%d", assetOwnedByA, assetOwnedByB)
+	}
+
+	ctx := context.Background()
+	segKey := SegmentKey{
+		AssetID:       assetOwnedByA,
+		MediaRevision: 2,
+		ProfileHash:   "1080p-8m-h264",
+		Track:         "video",
+		Index:         0,
+	}
+	initKey := SegmentKey{
+		AssetID:       assetOwnedByA,
+		MediaRevision: 2,
+		ProfileHash:   "1080p-8m-h264",
+		Track:         "video",
+		Index:         -1,
+	}
+	segPayload := bytes.Repeat([]byte{0x5A}, 4096)
+	initPayload := []byte("ftypisom-moov-init-payload")
+
+	// Seed Node A's local L1 with both init (-1) and media (0) segments.
+	if err := peerA.Put(ctx, segKey, segPayload); err != nil {
+		t.Fatalf("peerA.Put seg: %v", err)
+	}
+	if err := peerA.Put(ctx, initKey, initPayload); err != nil {
+		t.Fatalf("peerA.Put init: %v", err)
+	}
+
+	// Node B calls GetOrCompute -> fetches from Node A over HMAC-signed HTTP with 0 compute calls.
+	var computeB atomic.Int32
+	gotSeg, err := peerB.GetOrCompute(ctx, segKey, func(context.Context) ([]byte, error) {
+		computeB.Add(1)
+		return []byte("fallback"), nil
+	})
+	if err != nil {
+		t.Fatalf("peerB.GetOrCompute seg: %v", err)
+	}
+	if !bytes.Equal(gotSeg, segPayload) || computeB.Load() != 0 {
+		t.Fatalf("unexpected peer fetch result: len=%d computeB=%d", len(gotSeg), computeB.Load())
+	}
+
+	gotInit, err := peerB.GetOrCompute(ctx, initKey, func(context.Context) ([]byte, error) {
+		computeB.Add(1)
+		return []byte("fallback-init"), nil
+	})
+	if err != nil || !bytes.Equal(gotInit, initPayload) || computeB.Load() != 0 {
+		t.Fatalf("unexpected peer init fetch: len=%d computeB=%d err=%v", len(gotInit), computeB.Load(), err)
+	}
+	if peerB.Stats().PeerHits != 2 {
+		t.Fatalf("peerB PeerHits = %d, want 2", peerB.Stats().PeerHits)
+	}
+
+	// Subsequent Get on Node B must hit backfilled local L1 without contacting Node A.
+	reqsBefore := peerARequests.Load()
+	gotWarm, err := peerB.Get(ctx, segKey)
+	if err != nil || !bytes.Equal(gotWarm, segPayload) {
+		t.Fatalf("peerB warm Get: err=%v len=%d", err, len(gotWarm))
+	}
+	if peerARequests.Load() != reqsBefore {
+		t.Fatalf("expected 0 peer requests after local backfill, got +%d", peerARequests.Load()-reqsBefore)
+	}
+
+	// Unauthenticated request to ServeInternalSegment must return 401 Unauthorized.
+	unauthResp, err := srvA.Client().Get(srvA.URL + internalSegmentPath(segKey))
+	if err != nil {
+		t.Fatalf("unauthenticated GET: %v", err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated status = %d, want 401", unauthResp.StatusCode)
+	}
+
+	// Wrong-secret signed request must also return 401 Unauthorized.
+	badAuth := newTestAuthenticator(t, "wrong-secret-0123456789abcdef0123456789abcdef")
+	badReq, err := http.NewRequestWithContext(ctx, http.MethodGet, srvA.URL+internalSegmentPath(segKey), nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	if err := badAuth.SignRequest(badReq, "intruder", "", time.Now().UTC()); err != nil {
+		t.Fatalf("SignRequest: %v", err)
+	}
+	badResp, err := srvA.Client().Do(badReq)
+	if err != nil {
+		t.Fatalf("wrong-secret GET: %v", err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong-secret status = %d, want 401", badResp.StatusCode)
+	}
+
+	// ServeInternalSegment must NEVER recursively fan out to peers (loop prevention).
+	bOnlyKey := SegmentKey{AssetID: assetOwnedByB, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 7}
+	if err := peerB.Put(ctx, bOnlyKey, []byte("only-on-node-b")); err != nil {
+		t.Fatalf("peerB.Put: %v", err)
+	}
+	bReqsBefore := peerBRequests.Load()
+	directReq, err := http.NewRequestWithContext(ctx, http.MethodGet, srvA.URL+internalSegmentPath(bOnlyKey), nil)
+	if err != nil {
+		t.Fatalf("NewRequest direct: %v", err)
+	}
+	if err := auth.SignRequest(directReq, "node-c", "", time.Now().UTC()); err != nil {
+		t.Fatalf("SignRequest direct: %v", err)
+	}
+	directResp, err := srvA.Client().Do(directReq)
+	if err != nil {
+		t.Fatalf("direct GET: %v", err)
+	}
+	_ = directResp.Body.Close()
+	if directResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on non-local internal fetch, got %d", directResp.StatusCode)
+	}
+	if peerBRequests.Load() != bReqsBefore {
+		t.Fatalf("ServeInternalSegment recursively fanned out to peer B!")
+	}
+
+	// Peer 404 gracefully falls back to local compute in GetOrCompute and ErrNotFound in Get.
+	missingKey := SegmentKey{AssetID: assetOwnedByA, MediaRevision: 2, ProfileHash: "1080p", Track: "video", Index: 99}
+	if _, err := peerB.Get(ctx, missingKey); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("peer 404 Get err = %v, want ErrNotFound", err)
+	}
+	var fallbackCalls atomic.Int32
+	gotFallback, err := peerB.GetOrCompute(ctx, missingKey, func(context.Context) ([]byte, error) {
+		fallbackCalls.Add(1)
+		return []byte("computed-locally-after-404"), nil
+	})
+	if err != nil || string(gotFallback) != "computed-locally-after-404" || fallbackCalls.Load() != 1 {
+		t.Fatalf("peer 404 fallback failed: got=%q calls=%d err=%v", string(gotFallback), fallbackCalls.Load(), err)
+	}
+
+	// Peer down (server closed) gracefully falls back to local compute without failing playback.
+	srvA.Close()
+	downKey := SegmentKey{AssetID: assetOwnedByA, MediaRevision: 2, ProfileHash: "1080p", Track: "video", Index: 100}
+	if _, err := peerB.Get(ctx, downKey); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("peer down Get err = %v, want ErrNotFound", err)
+	}
+	var downFallbackCalls atomic.Int32
+	gotDown, err := peerB.GetOrCompute(ctx, downKey, func(context.Context) ([]byte, error) {
+		downFallbackCalls.Add(1)
+		return []byte("computed-locally-after-peer-down"), nil
+	})
+	if err != nil || string(gotDown) != "computed-locally-after-peer-down" || downFallbackCalls.Load() != 1 {
+		t.Fatalf("peer down fallback failed: got=%q calls=%d err=%v", string(gotDown), downFallbackCalls.Load(), err)
+	}
+}
+
+func TestPeerStoreSingleflightWaiterCancellation(t *testing.T) {
+	auth := newTestAuthenticator(t, "0123456789abcdef0123456789abcdef-peer-sf-secret")
+	store, err := NewPeerStore(nil, PeerConfig{
+		SelfURL:      "http://node-self:8080",
+		PeerURLs:     []string{"http://node-self:8080"},
+		Auth:         auth,
+		NodeID:       "node-self",
+		FetchTimeout: 500 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewPeerStore: %v", err)
+	}
+
+	key := SegmentKey{AssetID: 55, MediaRevision: 1, ProfileHash: "1080p", Track: "video", Index: 1}
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+
+	err1Ch := make(chan error, 1)
+	go func() {
+		_, err := store.GetOrCompute(ctx1, key, func(cctx context.Context) ([]byte, error) {
+			close(started)
+			select {
+			case <-cctx.Done():
+				return nil, cctx.Err()
+			case <-release:
+				return []byte("peer-sf-payload"), nil
+			}
+		})
+		err1Ch <- err
+	}()
+	<-started
+
+	type res struct {
+		data []byte
+		err  error
+	}
+	res2Ch := make(chan res, 1)
+	go func() {
+		data, err := store.GetOrCompute(context.Background(), key, func(context.Context) ([]byte, error) {
+			t.Error("coalesced caller must not run compute")
+			return nil, errors.New("unexpected compute")
+		})
+		res2Ch <- res{data: data, err: err}
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for store.Stats().Coalesced == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for caller 2 to coalesce")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	cancel1()
+	if err := <-err1Ch; !errors.Is(err, context.Canceled) {
+		t.Fatalf("caller 1 err = %v, want context.Canceled", err)
+	}
+
+	close(release)
+	select {
+	case r := <-res2Ch:
+		if r.err != nil || string(r.data) != "peer-sf-payload" {
+			t.Fatalf("caller 2 got (%q, %v)", string(r.data), r.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for caller 2")
+	}
+}

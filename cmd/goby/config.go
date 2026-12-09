@@ -29,13 +29,22 @@ type Config struct {
 	DatabaseURL        string
 	TicketSecret       string
 	WorkerSharedSecret string
-	MediaRoot          string
-	BlobDir            string
+	MediaRoot              string
+	BlobDir                string
 	SegCacheMaxMB          int
+	SegCacheSpillDir       string
 	CQRSMaxMB              int
 	FFmpegBin              string
 	FFprobeBin             string
 	InternalURL            string
+	PeerURLs               []string
+	S3Endpoint             string
+	S3Region               string
+	S3Bucket               string
+	S3AccessKey            string
+	S3SecretKey            string
+	S3Prefix               string
+	S3PathStyle            bool
 	TMDBAPIKey             string
 	TMDBLanguage           string
 	TMDBBaseURL            string
@@ -118,6 +127,25 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		ffmpegBin = defaultFFmpegBin
 	}
 
+	s3PathStyle := false
+	if raw := strings.TrimSpace(getenv("GOBY_S3_PATH_STYLE")); raw != "" {
+		b, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("config: invalid GOBY_S3_PATH_STYLE %q: %w", raw, err)
+		}
+		s3PathStyle = b
+	}
+
+	var peerURLs []string
+	if raw := strings.TrimSpace(getenv("GOBY_PEER_URLS")); raw != "" {
+		for part := range strings.SplitSeq(raw, ",") {
+			u := strings.TrimRight(strings.TrimSpace(part), "/")
+			if u != "" {
+				peerURLs = append(peerURLs, u)
+			}
+		}
+	}
+
 	cfg := Config{
 		NodeID:                 nodeID,
 		ListenAddr:             listenAddr,
@@ -130,10 +158,19 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		MediaRoot:              strings.TrimSpace(getenv("GOBY_MEDIA_ROOT")),
 		BlobDir:                strings.TrimSpace(getenv("GOBY_BLOB_DIR")),
 		SegCacheMaxMB:          segCacheMaxMB,
+		SegCacheSpillDir:       strings.TrimSpace(getenv("GOBY_SEGCACHE_SPILL_DIR")),
 		CQRSMaxMB:              cqrsMaxMB,
 		FFmpegBin:              ffmpegBin,
 		FFprobeBin:             strings.TrimSpace(getenv("GOBY_FFPROBE")),
 		InternalURL:            strings.TrimRight(strings.TrimSpace(getenv("GOBY_INTERNAL_URL")), "/"),
+		PeerURLs:               peerURLs,
+		S3Endpoint:             strings.TrimSpace(getenv("GOBY_S3_ENDPOINT")),
+		S3Region:               strings.TrimSpace(getenv("GOBY_S3_REGION")),
+		S3Bucket:               strings.TrimSpace(getenv("GOBY_S3_BUCKET")),
+		S3AccessKey:            strings.TrimSpace(getenv("GOBY_S3_ACCESS_KEY")),
+		S3SecretKey:            getenv("GOBY_S3_SECRET_KEY"),
+		S3Prefix:               strings.TrimSpace(getenv("GOBY_S3_PREFIX")),
+		S3PathStyle:            s3PathStyle,
 		TMDBAPIKey:             strings.TrimSpace(getenv("GOBY_TMDB_API_KEY")),
 		TMDBLanguage:           strings.TrimSpace(getenv("GOBY_TMDB_LANGUAGE")),
 		TMDBBaseURL:            strings.TrimSpace(getenv("GOBY_TMDB_BASE_URL")),
