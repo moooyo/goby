@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
-	"reflect"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/moooyo/goby/internal/library/nfoparse"
 )
 
 // scannedNFOReuse ties an accepted local layer to the catalog row observed
@@ -140,14 +140,11 @@ func reusableScannedNFO(previous localMetadata, observation localNFOObservation,
 	if err != nil || current.hash != previous.hash || !current.pair.same(previous.pair) {
 		return localMetadata{}, false
 	}
-	projection := current
-	switch itemType {
-	case "Episode":
-		projection, _, _, _ = normalizeEpisodeNumbering(current, request.index, request.parentIndex, request.parentDefined)
-	case "Season":
-		projection, _ = normalizeSeasonNumbering(current, itemType, request.index)
-	}
-	return current, reflect.DeepEqual(projection.value, previous.value)
+	return current, nfoparse.ReusableProjectionMatch(
+		metadataToNFODocument(previous.value),
+		metadataToNFODocument(current.value),
+		itemType, request.index, request.parentIndex, request.parentDefined,
+	)
 }
 
 func (request *scanMetadataImport) reuseAcceptedNFO() {

@@ -3,8 +3,6 @@ package library
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,11 +12,12 @@ import (
 
 	"github.com/moooyo/goby/internal/library/catalogmodel"
 	"github.com/moooyo/goby/internal/library/ingestparse"
+	"github.com/moooyo/goby/internal/library/nfoparse"
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/metadata"
 )
 
-const maxLocalNFOBytes = 2 * 1024 * 1024
+const maxLocalNFOBytes = nfoparse.MaxNFOBytes
 
 type localMetadata struct {
 	value      *metadata.Metadata
@@ -123,20 +122,27 @@ func parseObservedNFO(observation localNFOObservation, kind string, binding *epi
 	if observation.path == "" {
 		return localMetadata{}, nil
 	}
-	var value metadata.Metadata
+	var doc nfoparse.Document
 	var merged bool
 	var err error
 	r := bytes.NewReader(observation.data)
 	if binding != nil {
-		value, merged, err = metadata.ParseEpisodeNFO(r, binding.Numbers)
+		doc, merged, err = nfoparse.ParseEpisode(r, nfoparse.EpisodePair{
+			Season: binding.Numbers.Season,
+			First:  binding.Numbers.First,
+			Last:   binding.Numbers.Last,
+		})
 	} else {
-		value, err = metadata.ParseNFO(r)
+		doc, err = nfoparse.Parse(r)
 	}
-	if err != nil || value.Kind != kind {
+	if err != nil || doc.Kind != kind {
 		return localMetadata{}, errMetadataIngestInvalidNFO
 	}
-	digest := sha256.Sum256(observation.data)
-	local := localMetadata{value: &value, hash: hex.EncodeToString(digest[:]), path: observation.path}
+	local := localMetadata{
+		value: nfoDocumentToMetadata(&doc),
+		hash:  nfoparse.DigestHex(observation.data),
+		path:  observation.path,
+	}
 	if merged {
 		local.pair = binding
 	}
@@ -236,17 +242,7 @@ func folderNFOCandidate(relative, itemType string) ([]string, string) {
 }
 
 func describeFromLocal(name string, local localMetadata) (string, string, string) {
-	if local.value == nil {
-		return name, catalogmodel.SortFold(name), ""
-	}
-	if local.value.Name != "" {
-		name = local.value.Name
-	}
-	sortName := name
-	if local.value.SortName != "" {
-		sortName = local.value.SortName
-	}
-	return name, catalogmodel.SortFold(sortName), local.value.Overview
+	return nfoparse.DescribeFromDocument(name, metadataToNFODocument(local.value), catalogmodel.SortFold)
 }
 
 // Numbering describes the hierarchy already established from filenames and
@@ -264,17 +260,8 @@ func normalizeEpisodeNumbering(local localMetadata, index, parent int, parentDef
 	if local.value == nil {
 		return local, index, parent, false
 	}
-	copy := *local.value
-	if copy.IndexNumber != nil {
-		index = *copy.IndexNumber
-	}
-	conflict := copy.ParentIndexNumber != nil && parentDefined && *copy.ParentIndexNumber != parent
-	if conflict {
-		copy.ParentIndexNumber = nil
-	} else if copy.ParentIndexNumber != nil {
-		parent = *copy.ParentIndexNumber
-	}
-	local.value = &copy
+	normalized, index, parent, conflict := nfoparse.NormalizeEpisodeNumbering(metadataToNFODocument(local.value), index, parent, parentDefined)
+	local.value = nfoDocumentToMetadata(normalized)
 	return local, index, parent, conflict
 }
 
@@ -340,77 +327,119 @@ func normalizeSeasonNumbering(local localMetadata, itemType string, index int) (
 	if itemType != "Season" || local.value == nil || local.value.IndexNumber == nil || *local.value.IndexNumber == index {
 		return local, false
 	}
-	copy := *local.value
-	copy.IndexNumber = nil
-	local.value = &copy
-	return local, true
+	normalized, conflict := nfoparse.NormalizeSeasonNumbering(metadataToNFODocument(local.value), itemType, index)
+	local.value = nfoDocumentToMetadata(normalized)
+	return local, conflict
 }
 
 func encodeLocalMetadata(local localMetadata) ([]byte, error) {
 	if local.value == nil {
 		return nil, nil
 	}
-	// Preserve future source fields while refreshing every field understood by
-	// this scanner. RawMessage also preserves unknown integers without float64.
-	object, err := metadataSourceObject(local.raw)
-	if err != nil {
-		return nil, err
-	}
-	known, err := json.Marshal(local.value)
-	if err != nil {
-		return nil, err
-	}
-	values, err := metadataSourceObject(known)
-	if err != nil {
-		return nil, err
-	}
-	// If a known field did not change, retain its original representation too.
-	// This includes extensions inside credits or other future nested objects.
-	// Changed fields are replaced as a unit so an extension cannot accidentally
-	// move from an old credit to a different person after an NFO update.
-	var previousKnown map[string]json.RawMessage
-	if len(local.raw) != 0 {
-		var previous metadata.Metadata
-		if err := json.Unmarshal(local.raw, &previous); err != nil {
-			return nil, err
-		}
-		encoded, err := json.Marshal(previous)
-		if err != nil {
-			return nil, err
-		}
-		previousKnown, err = metadataSourceObject(encoded)
-		if err != nil {
-			return nil, err
-		}
-	}
-	for field, value := range values {
-		if _, exists := object[field]; exists && bytes.Equal(previousKnown[field], value) {
-			continue
-		}
-		object[field] = value
-	}
-	delete(object, episodePairBindingField)
+	var pairJSON json.RawMessage
 	if local.pair != nil {
-		object[episodePairBindingField], err = json.Marshal(local.pair)
+		encoded, err := json.Marshal(local.pair)
 		if err != nil {
 			return nil, err
 		}
+		pairJSON = encoded
 	}
-	return json.Marshal(object)
+	return nfoparse.EncodeLocalLayer(metadataToNFODocument(local.value), local.raw, episodePairBindingField, pairJSON)
 }
 
 func decodeLocalMetadata(raw []byte, local *localMetadata) error {
-	if len(raw) == 0 || string(raw) == "null" {
-		return nil
-	}
-	var decoded struct {
-		metadata.Metadata
-		Pair *episodePairBinding `json:"_EpisodePairBinding"`
-	}
-	if err := json.Unmarshal(raw, &decoded); err != nil {
+	doc, pairRaw, cloned, err := nfoparse.DecodeLocalLayer(raw)
+	if err != nil || doc == nil {
 		return err
 	}
-	local.value, local.pair = &decoded.Metadata, decoded.Pair
-	local.raw = append([]byte(nil), raw...)
+	var pair *episodePairBinding
+	if len(pairRaw) != 0 {
+		var decoded episodePairBinding
+		if err := json.Unmarshal(pairRaw, &decoded); err != nil {
+			return err
+		}
+		pair = &decoded
+	}
+	local.value, local.pair, local.raw = nfoDocumentToMetadata(doc), pair, cloned
 	return nil
+}
+
+func nfoDocumentToMetadata(doc *nfoparse.Document) *metadata.Metadata {
+	if doc == nil {
+		return nil
+	}
+	var people []metadata.Person
+	if doc.People != nil {
+		people = make([]metadata.Person, len(doc.People))
+		for i, p := range doc.People {
+			people[i] = metadata.Person{Name: p.Name, Role: p.Role, Type: p.Type, SortOrder: p.SortOrder}
+		}
+	}
+	return &metadata.Metadata{
+		Kind:                    doc.Kind,
+		Name:                    doc.Name,
+		SortName:                doc.SortName,
+		OriginalTitle:           doc.OriginalTitle,
+		Overview:                doc.Overview,
+		OfficialRating:          doc.OfficialRating,
+		DisplayOrder:            doc.DisplayOrder,
+		ProductionYear:          doc.ProductionYear,
+		PremiereDate:            doc.PremiereDate,
+		EndDate:                 doc.EndDate,
+		Status:                  doc.Status,
+		IndexNumber:             doc.IndexNumber,
+		ParentIndexNumber:       doc.ParentIndexNumber,
+		AirsBeforeSeasonNumber:  doc.AirsBeforeSeasonNumber,
+		AirsAfterSeasonNumber:   doc.AirsAfterSeasonNumber,
+		AirsBeforeEpisodeNumber: doc.AirsBeforeEpisodeNumber,
+		CommunityRating:         doc.CommunityRating,
+		ProviderIDs:             doc.ProviderIDs,
+		Genres:                  doc.Genres,
+		Tags:                    doc.Tags,
+		Studios:                 doc.Studios,
+		People:                  people,
+		Album:                   doc.Album,
+		Artists:                 doc.Artists,
+		AlbumArtists:            doc.AlbumArtists,
+	}
+}
+
+func metadataToNFODocument(m *metadata.Metadata) *nfoparse.Document {
+	if m == nil {
+		return nil
+	}
+	var people []nfoparse.Person
+	if m.People != nil {
+		people = make([]nfoparse.Person, len(m.People))
+		for i, p := range m.People {
+			people[i] = nfoparse.Person{Name: p.Name, Role: p.Role, Type: p.Type, SortOrder: p.SortOrder}
+		}
+	}
+	return &nfoparse.Document{
+		Kind:                    m.Kind,
+		Name:                    m.Name,
+		SortName:                m.SortName,
+		OriginalTitle:           m.OriginalTitle,
+		Overview:                m.Overview,
+		OfficialRating:          m.OfficialRating,
+		DisplayOrder:            m.DisplayOrder,
+		ProductionYear:          m.ProductionYear,
+		PremiereDate:            m.PremiereDate,
+		EndDate:                 m.EndDate,
+		Status:                  m.Status,
+		IndexNumber:             m.IndexNumber,
+		ParentIndexNumber:       m.ParentIndexNumber,
+		AirsBeforeSeasonNumber:  m.AirsBeforeSeasonNumber,
+		AirsAfterSeasonNumber:   m.AirsAfterSeasonNumber,
+		AirsBeforeEpisodeNumber: m.AirsBeforeEpisodeNumber,
+		CommunityRating:         m.CommunityRating,
+		ProviderIDs:             m.ProviderIDs,
+		Genres:                  m.Genres,
+		Tags:                    m.Tags,
+		Studios:                 m.Studios,
+		People:                  people,
+		Album:                   m.Album,
+		Artists:                 m.Artists,
+		AlbumArtists:            m.AlbumArtists,
+	}
 }

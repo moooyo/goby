@@ -3,16 +3,13 @@ package library
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/moooyo/goby/internal/library/nfoparse"
 	"github.com/moooyo/goby/internal/media"
-	"github.com/moooyo/goby/internal/metadata"
 	"github.com/moooyo/goby/internal/systemevents"
 )
 
@@ -45,7 +42,7 @@ type nfoRecoveryEvidence struct {
 }
 
 func (binding nfoRecoveryBinding) valid() bool {
-	return binding.directory != "" && binding.root != "" && binding.path != "" && len(binding.path) <= 4096 && binding.changeNS >= 0
+	return nfoparse.RecoveryBindingValid(binding.directory, binding.root, binding.path, binding.changeNS)
 }
 
 func selectedNFOFile(proof nfoIngestProof) os.FileInfo {
@@ -92,14 +89,10 @@ func (proof nfoIngestProof) verifyRecoveryDirectory(current os.FileInfo) error {
 
 func nfoRecoveryVersion(observation localNFOObservation, proof nfoIngestProof) string {
 	info := selectedNFOFile(proof)
-	if observation.path == "" || info == nil || int64(len(observation.data)) != info.Size() {
+	if observation.path == "" || info == nil {
 		return ""
 	}
-	id, changed := fileIdentity(info), media.FileChangeTime(info)
-	if id == "" || changed <= 0 {
-		return ""
-	}
-	return fmt.Sprintf("%s:%d:%d:%d:%x", id, info.Size(), info.ModTime().UnixNano(), changed, sha256.Sum256(observation.data))
+	return nfoparse.FormatRecoveryVersion(fileIdentity(info), info.Size(), info.ModTime().UnixNano(), media.FileChangeTime(info), observation.data)
 }
 
 // A failure to reproduce the complete read remains uncertain. In particular,
@@ -158,39 +151,36 @@ func recordNFORecovery(ctx context.Context, tx pgx.Tx, target metadataIngestTarg
 func primaryNFORecoveryCandidate(path string, folder bool, itemType, observed string) bool {
 	var candidates []string
 	if folder {
-		if itemType != "Series" && itemType != "Season" {
-			return false
-		}
 		candidates, _ = folderNFOCandidate(path, itemType)
 	} else {
 		candidates, _ = fileNFOCandidates(path, itemType)
 	}
-	return len(candidates) != 0 && filepath.ToSlash(candidates[0]) == observed &&
-		!(itemType == "Movie" && strings.EqualFold(filepath.Base(observed), "movie.nfo"))
+	return nfoparse.PrimaryRecoveryCandidate(folder, itemType, observed, candidates)
 }
 
 // This is deliberately stricter than importing external single-root NFOs. An
 // accepted display override or differently numbered file is not a backup for
 // regenerating an episode. A paired name requires the complete bound document.
 func trustedNFORecoveryDocument(path string, folder bool, itemType string, request scanMetadataImport, local localMetadata, data []byte) bool {
-	if local.value == nil || !primaryNFORecoveryCandidate(path, folder, itemType, local.path) {
-		return false
+	isPrimary := primaryNFORecoveryCandidate(path, folder, itemType, local.path)
+	_, paired := episodeFilePair(path)
+	physicalSeason, physicalSeasonValid := 0, false
+	if itemType == "Season" {
+		physicalSeason, physicalSeasonValid = tvSeasonNumber(filepath.Base(path))
 	}
-	v := local.value
-	switch itemType {
-	case "Episode":
-		if _, paired := episodeFilePair(path); paired {
-			return local.pair != nil
-		}
-		return request.parentDefined && request.index > 0 && (v.IndexNumber == nil || *v.IndexNumber == request.index) &&
-			(v.ParentIndexNumber == nil || *v.ParentIndexNumber == request.parentIndex)
-	case "Season":
-		season, physical := tvSeasonNumber(filepath.Base(path))
-		return physical && season == request.index && (v.IndexNumber == nil || *v.IndexNumber == season) &&
-			metadata.NFOSeasonMatchesRecovery(data, season)
-	default:
-		return true
-	}
+	return nfoparse.TrustedRecoveryDocument(
+		metadataToNFODocument(local.value),
+		itemType,
+		isPrimary,
+		paired,
+		local.pair != nil,
+		request.parentDefined,
+		request.index,
+		request.parentIndex,
+		physicalSeason,
+		physicalSeasonValid,
+		data,
+	)
 }
 
 func queueNFORecoveryObservation(batch *pgx.Batch, row rootBindingRow, itemID, jobID string,

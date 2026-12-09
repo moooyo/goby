@@ -5,11 +5,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/moooyo/goby/internal/database"
+	"github.com/moooyo/goby/internal/library/nfoparse"
 	"github.com/moooyo/goby/internal/media"
 )
 
@@ -241,15 +241,12 @@ func (target localNFORereadTarget) parse(observed localNFOObservation, binding *
 	if err != nil || local.value == nil {
 		return localMetadata{}, ErrLocalNFORejected
 	}
-	v := local.value
-	if v.IndexNumber != nil && *v.IndexNumber != target.index || v.ParentIndexNumber != nil && *v.ParentIndexNumber != target.parentIndex {
+	doc := metadataToNFODocument(local.value)
+	if !nfoparse.MatchesTargetNumbering(doc, target.index, target.parentIndex) {
 		return localMetadata{}, ErrLocalNFORejected
 	}
 	// Empty/unknown-only documents are not a destructive metadata reset command.
-	if strings.TrimSpace(v.Name+v.SortName+v.OriginalTitle+v.Overview+v.OfficialRating) == "" &&
-		v.ProductionYear == nil && v.PremiereDate == nil && v.EndDate == nil && v.Status == nil && v.CommunityRating == nil &&
-		v.AirsBeforeSeasonNumber == nil && v.AirsAfterSeasonNumber == nil && v.AirsBeforeEpisodeNumber == nil &&
-		len(v.ProviderIDs)+len(v.Genres)+len(v.Tags)+len(v.Studios)+len(v.People) == 0 {
+	if !nfoparse.HasDescriptiveContent(doc) {
 		return localMetadata{}, ErrLocalNFORejected
 	}
 	return local, nil

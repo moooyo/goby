@@ -1,21 +1,20 @@
 package server
 
 import (
-	"fmt"
-	"net/url"
-	"strings"
-
-	"github.com/moooyo/goby/internal/media"
+	"github.com/moooyo/goby/internal/hlsmanifest"
 	"github.com/moooyo/goby/internal/transcode"
 )
 
-const hlsGeneratedWindowGraphQuery = "GobyHlsWindowGraphId"
+const hlsGeneratedWindowGraphQuery = hlsmanifest.GeneratedWindowGraphQuery
 
 // Logical URIs admit an immutable source slot. Each successful admission
 // redirects to a separately bound exact producer URI; it does not advertise
 // incomplete bytes or confuse a private window's ENDLIST with this presentation.
 func hlsGeneratedWindowManifest(session *hlsSession, graph *hlsGeneratedWindowGraph, resource, token string, start int64, variants ...int) ([]byte, error) {
 	if session == nil || graph == nil || graph.fallback || len(graph.timeline.Segments) == 0 || start < 0 || start >= graph.endpoint.DurationTicks {
+		return nil, errInvalidHLSManifest
+	}
+	if len(graph.timeline.Segments) > transcode.MaxPlaylistSegments {
 		return nil, errInvalidHLSManifest
 	}
 	variant := 0
@@ -29,62 +28,36 @@ func hlsGeneratedWindowManifest(session *hlsSession, graph *hlsGeneratedWindowGr
 	if variant < 0 || variant >= max(1, plan.HLS.RenditionCount) {
 		return nil, errInvalidHLSManifest
 	}
-	version := 3
-	switch transcode.GeneratedWindowSegmentType(plan) {
-	case "mpegts":
-	case "fmp4":
-		version = 7
-	default:
-		return nil, errInvalidHLSManifest
+	segmentType := transcode.GeneratedWindowSegmentType(plan)
+	segments := make([]hlsmanifest.Segment, len(graph.timeline.Segments))
+	for i, slot := range graph.timeline.Segments {
+		segments[i] = hlsmanifest.Segment{
+			Number:        slot.Number,
+			StartTicks:    slot.StartTicks,
+			DurationTicks: slot.DurationTicks,
+		}
 	}
-	var body strings.Builder
-	fmt.Fprintf(&body, "#EXTM3U\n#EXT-X-VERSION:%d\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-INDEPENDENT-SEGMENTS\n", version)
-	fmt.Fprintf(&body, "#EXT-X-TARGETDURATION:%d\n", graph.timeline.TargetDuration)
-	if start > 0 {
-		fmt.Fprintf(&body, "#EXT-X-START:TIME-OFFSET=%d.%07d,PRECISE=YES\n", start/media.TicksPerSecond, start%media.TicksPerSecond)
-	}
-	var end int64
-	for number, slot := range graph.timeline.Segments {
-		if slot.Number != number || slot.StartTicks != end || slot.DurationTicks <= 0 || slot.DurationTicks > graph.endpoint.DurationTicks-end {
-			return nil, errInvalidHLSManifest
-		}
-		logical := hlsGeneratedWindowResource{number: number, variant: variant}
-		name := hlsGeneratedWindowResourceName(plan, logical)
-		if name == "" {
-			return nil, errInvalidHLSManifest
-		}
-		child := hlsArtifactURL(session, resource, name, token, start) + "&" + hlsGeneratedWindowGraphQuery + "=" + url.QueryEscape(session.id)
-		if !validHLSManifestURL(child) {
-			return nil, errInvalidHLSManifest
-		}
-		// Every slot starts a separately closed encoder/mux epoch. Declaring
-		// the discontinuity in the immutable VOD avoids later URI rewrites.
-		body.WriteString("#EXT-X-DISCONTINUITY\n")
-		if plan.HLS.SegmentType == "fmp4" {
-			logical.initialization = true
-			initialization := hlsGeneratedWindowResourceName(plan, logical)
-			if initialization == "" {
-				return nil, errInvalidHLSManifest
+	return hlsmanifest.GeneratedWindowPlaylist(hlsmanifest.GeneratedWindowSpec{
+		SegmentType:        segmentType,
+		TargetDuration:     graph.timeline.TargetDuration,
+		TotalDurationTicks: graph.endpoint.DurationTicks,
+		StartTicks:         start,
+		Segments:           segments,
+		SegmentURL: func(number int) string {
+			name := hlsGeneratedWindowResourceName(plan, hlsGeneratedWindowResource{number: number, variant: variant})
+			if name == "" {
+				return ""
 			}
-			initializationURL := hlsArtifactURL(session, resource, initialization, token, start) + "&" + hlsGeneratedWindowGraphQuery + "=" + url.QueryEscape(session.id)
-			if !validHLSManifestURL(initializationURL) {
-				return nil, errInvalidHLSManifest
+			return hlsmanifest.AppendQueryParam(hlsArtifactURL(session, resource, name, token, start), hlsGeneratedWindowGraphQuery, session.id)
+		},
+		InitURL: func(number int) string {
+			name := hlsGeneratedWindowResourceName(plan, hlsGeneratedWindowResource{number: number, variant: variant, initialization: true})
+			if name == "" {
+				return ""
 			}
-			// The map and media share this exact logical slot and rendition.
-			// A neighboring slot's initialization cannot supply its epoch.
-			fmt.Fprintf(&body, "#EXT-X-MAP:URI=\"%s\"\n", initializationURL)
-		}
-		fmt.Fprintf(&body, "#EXTINF:%d.%07d,\n%s\n", slot.DurationTicks/media.TicksPerSecond, slot.DurationTicks%media.TicksPerSecond, child)
-		end += slot.DurationTicks
-		if body.Len() > maxHLSManifestBytes-len("#EXT-X-ENDLIST\n") {
-			return nil, errHLSManifestLimit
-		}
-	}
-	if end != graph.endpoint.DurationTicks || len(graph.timeline.Segments) > transcode.MaxPlaylistSegments {
-		return nil, errInvalidHLSManifest
-	}
-	body.WriteString("#EXT-X-ENDLIST\n")
-	return []byte(body.String()), nil
+			return hlsmanifest.AppendQueryParam(hlsArtifactURL(session, resource, name, token, start), hlsGeneratedWindowGraphQuery, session.id)
+		},
+	})
 }
 
 func (h *hlsRuntime) publishGeneratedWindowGraph(session *hlsSession, graph *hlsGeneratedWindowGraph) bool {

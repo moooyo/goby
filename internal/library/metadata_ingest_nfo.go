@@ -10,8 +10,8 @@ import (
 	"sync"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/moooyo/goby/internal/library/nfoparse"
 	"github.com/moooyo/goby/internal/media"
-	"github.com/moooyo/goby/internal/metadata"
 	"github.com/moooyo/goby/internal/primaryio"
 )
 
@@ -210,7 +210,7 @@ func (s *Store) publishMetadataIngestNFO(ctx context.Context, operation *Primary
 	source := nfoRecoveryBinding{target.request.directoryIdentity, rootIdentity, observation.path, target.changeNS}
 	var evidence nfoRecoveryEvidence
 	if parseErr != nil && source.valid() {
-		reason := metadata.NFOIntegrityFailure(observation.data)
+		reason := nfoparse.IntegrityFailure(observation.data)
 		if version := nfoRecoveryVersion(observation, proof); version != "" && reason != "" {
 			err := operation.Run(ctx, target.rootID, primaryio.Background, func(work context.Context) (readErr error) {
 				if err := verify(work); err != nil {
