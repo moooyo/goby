@@ -63,3 +63,17 @@ Initial profiling revealed three primary SQL hotspots:
 | **4 Replicas** *(all 4 servers + 200 clients + PG17 sharing one 12-core host)* | `32,411.9 rps` (p50 `4.76 ms`) | **`42,640.7 rps`** (p50 **`4.00 ms`**) | `57,293.3 rps` (p50 `2.88 ms`, `0` err) |
 
 *Note: On a single 12-core host where 4 Goby replicas, 200 HTTP client goroutines, and PG17 all contend for the same CPU cores, total loopback throughput saturates at ~61.5k RPS; across dedicated hosts, stateless CMAF and token-cached CQRS reads scale horizontally without PostgreSQL saturation.*
+
+---
+
+## 4. Real AMD Radeon GPU VA-API / Vulkan Hardware Transcode Verification (`homelab-pve`)
+
+Verified on `homelab-pve` (`docker-gpu`, Linux `7.0.2-6-pve`, AMD Radeon `radeonsi` `/dev/dri/renderD128`, FFmpeg `9.0.1`) inside a hardened non-root container (`--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges:true`, `--security-opt seccomp=deploy/oci/seccomp.amd.json`, `--user 10001:10001`, `--group-add 993`, local synthetic fixtures only, **zero NAS access**) via `TestAMDGPUHardwareTranscodeAndWorkerE2E` (`cmd/goby-worker/amd_gpu_e2e_test.go`):
+
+| Verification Workload (Hardened Non-Root + `seccomp.amd.json`) | Measured Result | Notes |
+| --- | ---: | --- |
+| **1. Startup Real Hardware Matrix Probe (`ProbeHardware`)** | **`1.176 s`** | Detected `vaapi`/`amd`, `scale_vaapi=true`, `vk_placebo=true`, `deinterlace_vaapi=false` (gfx1150 safety verified), `h264(8-bit)` + `hevc(10-bit)` + `av1(10-bit)` decode & encode |
+| **2. 1080p H.264 8-bit → 720p H.264 VA-API Zero-Copy (`scale_vaapi=1280:720:nv12`, 8s)** | TTFS **`313 ms`** / wall **`490 ms`** | `16.3×` realtime; `init=1,288 B`, `2` CMAF segments (`3.01 MB`), zero `kcmp` warnings |
+| **3. 4K HEVC 10-bit SDR → 1080p H.264 8-bit VA-API Zero-Copy (`scale_vaapi=1920:1080:nv12`, 6s)** | TTFS **`634 ms`** / wall **`817 ms`** | `init=1,290 B`, `2` CMAF segments, zero CPU `hwdownload`/`hwupload` round-trip |
+| **4. 4K HEVC 10-bit SDR → 1080p HEVC 10-bit VA-API Zero-Copy (`scale_vaapi=1920:1080:p010le`, 6s)** | TTFS **`637 ms`** / wall **`816 ms`** | `init=1,366 B`, `2` CMAF segments, pure 10-bit GPU pipeline |
+| **5. 4-Concurrency Remote `goby-worker` + `compute.Scheduler` (VA-API + `segcache` reuse)** | wall **`461 ms`** (`0` err) | Mutual HMAC auth, zero media mount on worker, `8` cross-user cache hits over `3` entries (`init` + `seg0` + `seg1`), `0` lingering FFmpeg processes |
