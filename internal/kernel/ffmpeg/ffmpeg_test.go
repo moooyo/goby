@@ -235,8 +235,14 @@ func TestHDRToneMappingVulkanAndSoftwareFallback(t *testing.T) {
 		}
 
 		vf := flagValue(t, args, "-vf")
-		if !strings.Contains(vf, "libplacebo=format=yuv420p:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:apply_dolbyvision=0:tonemapping=bt.2390:peak_detect=0") {
-			t.Fatalf("expected Vulkan libplacebo HDR10 tone-map, got %q", vf)
+		if !strings.HasPrefix(vf, "hwmap=derive_device=vulkan,") {
+			t.Fatalf("expected zero-copy VA-API->Vulkan hwmap input, got %q", vf)
+		}
+		if !strings.Contains(vf, "libplacebo=w=1920:h=1080:format=nv12:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:apply_dolbyvision=0:tonemapping=bt.2390:peak_detect=0") {
+			t.Fatalf("expected Vulkan libplacebo GPU-scaled HDR10 tone-map, got %q", vf)
+		}
+		if strings.Contains(vf, "scale=w=1920:h=1080") {
+			t.Fatalf("must not fall back to CPU scale when libplacebo already scaled on GPU: %q", vf)
 		}
 		if !strings.Contains(vf, "hwupload=derive_device=vaapi:extra_hw_frames=64") {
 			t.Fatalf("expected derived VA-API upload after Vulkan libplacebo, got %q", vf)

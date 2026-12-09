@@ -503,25 +503,56 @@ func buildVideoFilter(sel BackendSelection, p videoFilterParams) string {
 	}
 
 	var filters []string
+	scaledInFilter := false
+	currentFmt := ""
 
 	switch sel.Filter {
 	case BackendVulkan:
-		if sel.Decode != BackendSoftware {
+		// When decoding via VA-API on the same DRM render node, zero-copy import
+		// the decoded VA-API surface directly into Vulkan via DMA-BUF instead of
+		// downloading 4K 10-bit frames to CPU RAM.
+		vulkanHWInput := sel.Decode == BackendVAAPI
+		if vulkanHWInput {
+			filters = append(filters, "hwmap=derive_device=vulkan")
+		} else if sel.Decode != BackendSoftware {
 			filters = append(filters, "hwdownload", "format="+srcHWFmt)
 		}
-		lp := "libplacebo=format=" + dstSWFmt
+
+		// Output directly in the target hardware pixel format (nv12/p010le) when
+		// feeding a hardware encoder without CPU subtitle burn-in, avoiding an
+		// extra yuv420p -> nv12 CPU pixel format conversion.
+		lpFmt := dstSWFmt
+		if p.BurnSubtitlePath == "" && (sel.Encode == BackendVAAPI || sel.Encode == BackendQSV || sel.Encode == BackendNVENC) {
+			lpFmt = dstHWFmt
+		}
+
+		lpParts := make([]string, 0, 8)
+		if p.TargetWidth > 0 && p.TargetHeight > 0 {
+			lpParts = append(lpParts, fmt.Sprintf("w=%d", p.TargetWidth), fmt.Sprintf("h=%d", p.TargetHeight))
+			scaledInFilter = true
+		}
+		lpParts = append(lpParts, "format="+lpFmt)
 		if p.SourceInterlaced {
-			lp += ":deinterlace=yadif:send_fields=0"
+			lpParts = append(lpParts, "deinterlace=yadif", "send_fields=0")
 		}
 		if p.SourceHDR != HDRNone {
-			lp += ":colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
+			lpParts = append(lpParts, "colorspace=bt709", "color_primaries=bt709", "color_trc=bt709", "range=tv")
 			if p.SourceHDR == HDRDolbyVision {
-				lp += ":apply_dolbyvision=1:tonemapping=bt.2390:peak_detect=0"
+				lpParts = append(lpParts, "apply_dolbyvision=1", "tonemapping=bt.2390", "peak_detect=0")
 			} else {
-				lp += ":apply_dolbyvision=0:tonemapping=bt.2390:peak_detect=0"
+				lpParts = append(lpParts, "apply_dolbyvision=0", "tonemapping=bt.2390", "peak_detect=0")
 			}
 		}
-		filters = append(filters, lp, "format="+dstSWFmt)
+		filters = append(filters, "libplacebo="+strings.Join(lpParts, ":"))
+		if vulkanHWInput {
+			// RADV Vulkan -> VA-API reverse hwmap fails target->texture.renderable
+			// validation on AMD gfx1150; download the already-downscaled frame (1/8
+			// bandwidth of 4K p010le) before stripping HDR side-data and uploading.
+			filters = append(filters, "hwdownload", "format="+lpFmt)
+		} else {
+			filters = append(filters, "format="+lpFmt)
+		}
+		currentFmt = lpFmt
 		if p.SourceHDR != HDRNone {
 			filters = append(filters, stripHDRSideDataFilters()...)
 		}
@@ -534,6 +565,7 @@ func buildVideoFilter(sel BackendSelection, p videoFilterParams) string {
 			filters = append(filters, "deinterlace_vaapi=mode=default:rate=frame:auto=0")
 		}
 		filters = append(filters, "hwdownload", "format="+srcHWFmt)
+		currentFmt = srcHWFmt
 
 	default:
 		if sel.Decode != BackendSoftware {
@@ -557,13 +589,15 @@ func buildVideoFilter(sel BackendSelection, p videoFilterParams) string {
 			)
 			filters = append(filters, stripHDRSideDataFilters()...)
 			filters = append(filters, "setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709")
+			currentFmt = dstSWFmt
 		}
 	}
 
 	if p.BurnSubtitlePath != "" {
 		filters = append(filters, "subtitles=filename="+escapeFilterValue(p.BurnSubtitlePath))
+		currentFmt = ""
 	}
-	if p.TargetWidth > 0 && p.TargetHeight > 0 {
+	if !scaledInFilter && p.TargetWidth > 0 && p.TargetHeight > 0 {
 		filters = append(filters, fmt.Sprintf("scale=w=%d:h=%d", p.TargetWidth, p.TargetHeight))
 	}
 
@@ -573,11 +607,19 @@ func buildVideoFilter(sel BackendSelection, p videoFilterParams) string {
 		if sel.Filter == BackendVulkan {
 			upload = "hwupload=derive_device=vaapi:extra_hw_frames=64"
 		}
-		filters = append(filters, "format="+dstHWFmt, upload)
+		if currentFmt != dstHWFmt {
+			filters = append(filters, "format="+dstHWFmt)
+		}
+		filters = append(filters, upload)
 	case BackendQSV:
-		filters = append(filters, "format="+dstHWFmt, "hwupload=extra_hw_frames=64")
+		if currentFmt != dstHWFmt {
+			filters = append(filters, "format="+dstHWFmt)
+		}
+		filters = append(filters, "hwupload=extra_hw_frames=64")
 	case BackendNVENC:
-		filters = append(filters, "format="+dstHWFmt)
+		if currentFmt != dstHWFmt {
+			filters = append(filters, "format="+dstHWFmt)
+		}
 	default:
 		if len(filters) == 0 || filters[len(filters)-1] != "format="+dstSWFmt {
 			filters = append(filters, "format="+dstSWFmt)

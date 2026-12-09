@@ -77,3 +77,18 @@ Verified on `homelab-pve` (`docker-gpu`, Linux `7.0.2-6-pve`, AMD Radeon `radeon
 | **3. 4K HEVC 10-bit SDR → 1080p H.264 8-bit VA-API Zero-Copy (`scale_vaapi=1920:1080:nv12`, 6s)** | TTFS **`634 ms`** / wall **`817 ms`** | `init=1,290 B`, `2` CMAF segments, zero CPU `hwdownload`/`hwupload` round-trip |
 | **4. 4K HEVC 10-bit SDR → 1080p HEVC 10-bit VA-API Zero-Copy (`scale_vaapi=1920:1080:p010le`, 6s)** | TTFS **`637 ms`** / wall **`816 ms`** | `init=1,366 B`, `2` CMAF segments, pure 10-bit GPU pipeline |
 | **5. 4-Concurrency Remote `goby-worker` + `compute.Scheduler` (VA-API + `segcache` reuse)** | wall **`461 ms`** (`0` err) | Mutual HMAC auth, zero media mount on worker, `8` cross-user cache hits over `3` entries (`init` + `seg0` + `seg1`), `0` lingering FFmpeg processes |
+
+### 4B. 4K 10-bit HDR10 & HLG Hardware Tone-Mapping (`Vulkan libplacebo` + `VA-API` Encode)
+
+Verified on the same `homelab-pve` AMD Radeon Graphics (`RADV GFX1150`, `/dev/dri/renderD128`, FFmpeg `9.0.1`, `libplacebo v7.349.0`) inside the hardened `--read-only` + `seccomp.amd.json` container (`XDG_CACHE_HOME=/tmp`, **zero NAS access**) via `TestAMDGPU4KHDRToneMapping`:
+
+- **Optimization discovered on real hardware**: Replacing the initial CPU-roundtrip `hwdownload,format=p010le,libplacebo=format=yuv420p:...,scale=w=1920:h=1080` graph (`wall=3.077 s`, `TTFS=2.237 s`) with **DMA-BUF zero-copy input + GPU-fused scaling** (`hwmap=derive_device=vulkan,libplacebo=w=1920:h=1080:format=nv12:...,hwdownload,format=nv12,...,hwupload=derive_device=vaapi`) reduced 4K HDR10 -> 1080p SDR wall time by **`2.51×`** (`3.077 s -> 1.228 s`, `4.9×` realtime) and TTFS by **`-59.1%`** (`2.237 s -> 915 ms`).
+- **Driver safety finding**: Reverse `hwmap=derive_device=vaapi:reverse=1` fails `libplacebo` `target->texture.renderable` validation on AMD RADV `gfx1150` and produces blank frames; keeping the post-downscale `hwdownload` (1/8 the bandwidth of 4K `p010le`) + `hwupload=derive_device=vaapi` avoids the driver bug while preserving full frame integrity (`signalstats` verified).
+
+| 4K HDR Tone-Mapping Workload (`6s` 4K HEVC 10-bit BT.2020) | TTFS | Wall (`6s` clip) | `ffprobe` + `signalstats` Verification |
+| --- | ---: | ---: | --- |
+| **4K HDR10 (PQ) → 1080p H.264 8-bit SDR** *(before GPU-fused `hwmap`+scale)* | `2,237 ms` | `3,077 ms` (`1.95×` RT) | `h264`, `1920×1080`, `yuv420p`, `bt709` |
+| **4K HDR10 (PQ) → 1080p H.264 8-bit SDR** *(after `hwmap` + GPU `libplacebo` scale)* | **`915 ms`** | **`1,228 ms`** (**`4.9×` RT**) | `h264`, `1920×1080`, `yuv420p`, `bt709`, `YAVG=154.2` (`0` HDR metadata) |
+| **4K HDR10 (PQ) → 1080p HEVC 10-bit SDR** | **`1,010 ms`** | **`1,328 ms`** (**`4.5×` RT**) | `hevc`, `1920×1080`, `yuv420p10le`, `bt709`, `YAVG=616.8` |
+| **4K HDR10 (PQ) → Native 4K (3840×2160) H.264 8-bit SDR** | **`1,626 ms`** | **`2,264 ms`** (**`2.65×` RT**) | `h264`, `3840×2160`, `yuv420p`, `bt709`, `YAVG=154.4` |
+| **4K HLG (`arib-std-b67`) → 1080p H.264 8-bit SDR** | **`928 ms`** | **`1,249 ms`** (**`4.8×` RT**) | `h264`, `1920×1080`, `yuv420p`, `bt709`, `YAVG=131.2` |

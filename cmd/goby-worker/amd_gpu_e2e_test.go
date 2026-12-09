@@ -331,3 +331,234 @@ func httpFileHandler(filePath string) http.Handler {
 		http.ServeFile(w, r, filePath)
 	})
 }
+
+// TestAMDGPU4KHDRToneMapping verifies real 4K HEVC 10-bit HDR10 (PQ / BT.2020)
+// and HLG (ARIB STD-B67 / BT.2020) hardware tone-mapping to SDR (BT.709) via
+// VA-API decode -> DMA-BUF hwmap -> Vulkan libplacebo GPU scale+tonemap ->
+// VA-API encode inside a hardened non-root container.
+func TestAMDGPU4KHDRToneMapping(t *testing.T) {
+	if os.Getenv("GOBY_AMD_GPU_TEST") != "1" {
+		t.Skip("set GOBY_AMD_GPU_TEST=1 on a Linux AMD GPU host with /dev/dri/renderD128 to run")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+
+	ffmpegBin := strings.TrimSpace(os.Getenv("GOBY_FFMPEG"))
+	if ffmpegBin == "" {
+		ffmpegBin = "ffmpeg"
+	}
+	ffprobeBin := strings.TrimSpace(os.Getenv("GOBY_FFPROBE"))
+	if ffprobeBin == "" {
+		ffprobeBin = "ffprobe"
+	}
+	devicePath := strings.TrimSpace(os.Getenv("GOBY_HW_DEVICE"))
+	if devicePath == "" {
+		devicePath = "/dev/dri/renderD128"
+	}
+
+	matrix := ProbeHardware(ctx, ffmpegBin, ffmpeg.BackendVAAPI, devicePath)
+	if matrix.Backend != ffmpeg.BackendVAAPI || !matrix.Filters.VulkanLibplacebo {
+		t.Fatalf("expected VA-API + Vulkan libplacebo on AMD GPU host, got matrix=%+v", matrix)
+	}
+
+	// Synthesize real local 4K HEVC 10-bit HDR10 (PQ) and HLG MKV fixtures (zero NAS).
+	tmpDir := t.TempDir()
+	srcHDR10 := filepath.Join(tmpDir, "synth_4k_hevc10_hdr10.mkv")
+	runFFmpegSynth(t, ctx, ffmpegBin,
+		"-f", "lavfi", "-i", "testsrc2=size=3840x2160:rate=24:duration=6",
+		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=6",
+		"-vaapi_device", devicePath,
+		"-vf", "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv,format=p010le,hwupload",
+		"-c:v", "hevc_vaapi", "-profile:v", "main10", "-g", "48",
+		"-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc", "-color_range", "tv",
+		"-c:a", "aac", "-b:a", "128k", "-ac", "2",
+		srcHDR10,
+	)
+
+	srcHLG := filepath.Join(tmpDir, "synth_4k_hevc10_hlg.mkv")
+	runFFmpegSynth(t, ctx, ffmpegBin,
+		"-f", "lavfi", "-i", "testsrc2=size=3840x2160:rate=24:duration=6",
+		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=6",
+		"-vaapi_device", devicePath,
+		"-vf", "setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc:range=tv,format=p010le,hwupload",
+		"-c:v", "hevc_vaapi", "-profile:v", "main10", "-g", "48",
+		"-color_primaries", "bt2020", "-color_trc", "arib-std-b67", "-colorspace", "bt2020nc", "-color_range", "tv",
+		"-c:a", "aac", "-b:a", "128k", "-ac", "2",
+		srcHLG,
+	)
+
+	runner := &compute.LocalFFmpegRunner{FFmpegBin: ffmpegBin}
+
+	cases := []struct {
+		name      string
+		input     string
+		sourceHDR string
+		codec     string
+		bitDepth  int
+		width     int
+		height    int
+		wantW     string
+		wantH     string
+		wantPix   string
+	}{
+		{
+			name:      "4K_HDR10_TO_1080P_H264_8BIT_SDR",
+			input:     srcHDR10,
+			sourceHDR: ffmpeg.HDR10,
+			codec:     "h264",
+			bitDepth:  8,
+			width:     1920,
+			height:    1080,
+			wantW:     "width=1920",
+			wantH:     "height=1080",
+			wantPix:   "pix_fmt=yuv420p",
+		},
+		{
+			name:      "4K_HDR10_TO_1080P_HEVC_10BIT_SDR",
+			input:     srcHDR10,
+			sourceHDR: ffmpeg.HDR10,
+			codec:     "hevc",
+			bitDepth:  10,
+			width:     1920,
+			height:    1080,
+			wantW:     "width=1920",
+			wantH:     "height=1080",
+			wantPix:   "pix_fmt=yuv420p10le",
+		},
+		{
+			name:      "4K_HDR10_NATIVE_4K_H264_8BIT_SDR",
+			input:     srcHDR10,
+			sourceHDR: ffmpeg.HDR10,
+			codec:     "h264",
+			bitDepth:  8,
+			width:     0,
+			height:    0,
+			wantW:     "width=3840",
+			wantH:     "height=2160",
+			wantPix:   "pix_fmt=yuv420p",
+		},
+		{
+			name:      "4K_HLG_TO_1080P_H264_8BIT_SDR",
+			input:     srcHLG,
+			sourceHDR: ffmpeg.HDRHLG,
+			codec:     "h264",
+			bitDepth:  8,
+			width:     1920,
+			height:    1080,
+			wantW:     "width=1920",
+			wantH:     "height=1080",
+			wantPix:   "pix_fmt=yuv420p",
+		},
+	}
+
+	for i, tc := range cases {
+		if tc.codec == "hevc" && !matrix.SupportsEncode("hevc", tc.bitDepth) {
+			continue
+		}
+		spec := &ffmpeg.WindowTranscodeSpec{
+			Input:            tc.input,
+			VideoStreamIndex: 0,
+			AudioStreamIndex: 1,
+			StartMS:          0,
+			DurationMS:       6000,
+			GridDurationMS:   4000,
+			VideoCodec:       tc.codec,
+			TargetWidth:      tc.width,
+			TargetHeight:     tc.height,
+			VideoBitrateBPS:  8_000_000,
+			TargetBitDepth:   tc.bitDepth,
+			SourceCodec:      "hevc",
+			SourceBitDepth:   10,
+			SourceChroma:     "420",
+			SourceHDR:        tc.sourceHDR,
+			AudioCodec:       "aac",
+			AudioChannels:    2,
+			AudioBitrateBPS:  128_000,
+			Hardware:         matrix,
+			Threads:          2,
+		}
+		args, err := ffmpeg.BuildWindowCMAFArgs(*spec)
+		if err != nil {
+			t.Fatalf("%s BuildWindowCMAFArgs: %v", tc.name, err)
+		}
+		joined := strings.Join(args, " ")
+		if !strings.Contains(joined, "hwmap=derive_device=vulkan,libplacebo=") {
+			t.Fatalf("%s expected zero-copy VA-API->Vulkan hwmap + libplacebo in args: %s", tc.name, joined)
+		}
+
+		st := time.Now()
+		var initSeg, firstSeg []byte
+		var segCount int
+		var ttfs time.Duration
+		err = runner.RunStream(ctx, compute.SegmentRequest{
+			SessionID: int64(10 + i), AssetID: int64(30 + i), MediaRevision: 1, ProfileHash: tc.name,
+			Track: "muxed", SegmentIndex: 0, GridDurationMS: 4000, TotalDurationMS: 6000,
+			Mode: "window_cmaf", WindowSpec: spec,
+		}, func(segIdx int, data []byte) error {
+			if segIdx == -1 {
+				initSeg = append([]byte(nil), data...)
+			} else {
+				if segCount == 0 {
+					ttfs = time.Since(st)
+					firstSeg = append([]byte(nil), data...)
+				}
+				segCount++
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("%s transcode failed: %v", tc.name, err)
+		}
+		wall := time.Since(st)
+		if len(initSeg) == 0 || len(firstSeg) < 100_000 || segCount < 2 {
+			t.Fatalf("%s unexpected output init=%d first=%d segs=%d", tc.name, len(initSeg), len(firstSeg), segCount)
+		}
+
+		// Verify combined init+seg0 with ffprobe: target codec, dimensions, BT.709 SDR, and non-blank luma.
+		outMP4 := filepath.Join(tmpDir, tc.name+"_seg0.mp4")
+		var combined bytes.Buffer
+		combined.Write(initSeg)
+		combined.Write(firstSeg)
+		if err := os.WriteFile(outMP4, combined.Bytes(), 0o644); err != nil {
+			t.Fatalf("%s write outMP4: %v", tc.name, err)
+		}
+		probeCmd := exec.CommandContext(ctx, ffprobeBin,
+			"-v", "error", "-select_streams", "v:0",
+			"-show_entries", "stream=codec_name,width,height,pix_fmt,color_space,color_transfer,color_primaries",
+			"-of", "default=noprint_wrappers=1", outMP4,
+		)
+		probeOut, err := probeCmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s ffprobe failed: %v\n%s", tc.name, err, string(probeOut))
+		}
+		probeStr := strings.TrimSpace(string(probeOut))
+
+		sigCmd := exec.CommandContext(ctx, ffprobeBin,
+			"-v", "error", "-f", "lavfi", "-i", "movie="+outMP4+",signalstats",
+			"-show_entries", "frame_tags=lavfi.signalstats.YMIN,lavfi.signalstats.YAVG,lavfi.signalstats.YMAX",
+			"-read_intervals", "%+#1", "-of", "compact",
+		)
+		sigOut, err := sigCmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s signalstats failed: %v\n%s", tc.name, err, string(sigOut))
+		}
+		sigStr := strings.TrimSpace(string(sigOut))
+		t.Logf("AMD_%s wall=%s ttfs=%s init=%dB seg0=%dB segs=%d | %s | %s",
+			tc.name, wall.Round(time.Millisecond), ttfs.Round(time.Millisecond),
+			len(initSeg), len(firstSeg), segCount,
+			strings.ReplaceAll(probeStr, "\n", " "), sigStr)
+
+		for _, want := range []string{"codec_name=" + tc.codec, tc.wantW, tc.wantH, tc.wantPix, "color_space=bt709", "color_transfer=bt709", "color_primaries=bt709"} {
+			if !strings.Contains(probeStr, want) {
+				t.Fatalf("%s missing %q in ffprobe:\n%s", tc.name, want, probeStr)
+			}
+		}
+		if strings.Contains(probeStr, "smpte2084") || strings.Contains(probeStr, "arib-std-b67") {
+			t.Fatalf("%s HDR transfer leaked into SDR output:\n%s", tc.name, probeStr)
+		}
+		if strings.Contains(sigStr, "YMAX=16") || strings.Contains(sigStr, "YAVG=16") {
+			t.Fatalf("%s rendered blank/black frame: %s", tc.name, sigStr)
+		}
+	}
+}
