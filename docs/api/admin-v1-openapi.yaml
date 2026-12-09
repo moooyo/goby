@@ -1,0 +1,193 @@
+openapi: 3.1.0
+info:
+  title: Goby Admin API v1
+  version: 1.0.0
+  summary: Sole administrative control surface for Goby's clean-room architecture (RFC v1.2).
+  description: |
+    All administrative operations (user RBAC, session revocation, library scanning,
+    canonical metadata editing/locking and import/export, live playback observation,
+    remote worker fleet management, and OpenMetrics observability) live exclusively
+    under `/admin/v1/*`, keeping compatibility adapters focused on consumer playback.
+servers:
+  - url: http://localhost:8096
+    description: Homogeneous Goby node
+security:
+  - BearerAuth: []
+paths:
+  /healthz:
+    get:
+      operationId: getHealthz
+      summary: Liveness and readiness check
+      security: []
+      responses:
+        '200':
+          description: Node is ready
+  /admin/v1/users:
+    get:
+      operationId: listUsers
+      summary: List all managed users and normalized RBAC policies
+      responses:
+        '200':
+          description: User list
+    post:
+      operationId: createUser
+      summary: Create a managed user with normalized RBAC settings
+      responses:
+        '201':
+          description: Created user
+  /admin/v1/users/{userId}/policy:
+    patch:
+      operationId: updateUserPolicy
+      summary: Update normalized RBAC policy and bump policy_version
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: Policy updated and revocation broadcast
+  /admin/v1/users/{userId}/disable:
+    post:
+      operationId: disableUser
+      summary: Disable user and broadcast immediate cross-node ticket revocation
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '204':
+          description: User disabled
+  /admin/v1/sessions/{sessionId}:
+    delete:
+      operationId: revokeSession
+      summary: Revoke a single auth session and broadcast revocation
+      parameters:
+        - name: sessionId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '204':
+          description: Session revoked
+  /admin/v1/libraries/{libraryId}/scan:
+    post:
+      operationId: enqueueLibraryScan
+      summary: Enqueue a deduplicated distributed library scan job
+      parameters:
+        - name: libraryId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '202':
+          description: Scan job queued
+  /admin/v1/playback/active:
+    get:
+      operationId: listActivePlayback
+      summary: List read-only active playback observations across the cluster
+      responses:
+        '200':
+          description: Active streams
+  /admin/v1/workers:
+    get:
+      operationId: listWorkers
+      summary: List registered stateless compute workers and probed hardware matrices
+      responses:
+        '200':
+          description: Active worker pool
+  /admin/v1/workers/{workerId}:
+    delete:
+      operationId: evictWorker
+      summary: Mark a remote worker draining / evict from active pool
+      parameters:
+        - name: workerId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '204':
+          description: Worker evicted
+  /admin/v1/items/{itemId}/metadata:
+    get:
+      operationId: getItemMetadata
+      summary: Read canonical goby.meta.v1 metadata and locked fields
+      parameters:
+        - name: itemId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: Canonical metadata
+    put:
+      operationId: updateItemMetadata
+      summary: Manually update canonical metadata and lock edited fields
+      parameters:
+        - name: itemId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: Metadata updated
+  /admin/v1/items/{itemId}/metadata/import:
+    post:
+      operationId: importItemMetadata
+      summary: Import metadata using goby, emby_nfo, or plex codec respecting locked_fields
+      parameters:
+        - name: itemId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: Metadata imported
+  /admin/v1/items/{itemId}/metadata/export:
+    get:
+      operationId: exportItemMetadata
+      summary: Export canonical item metadata in goby, emby_nfo, or plex format
+      parameters:
+        - name: itemId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: format
+          in: query
+          schema:
+            type: string
+            enum: [goby, emby_nfo, plex]
+            default: goby
+      responses:
+        '200':
+          description: Encoded metadata document
+  /admin/v1/metrics:
+    get:
+      operationId: getAdminMetrics
+      summary: OpenMetrics runtime telemetry
+      responses:
+        '200':
+          description: OpenMetrics text payload
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer

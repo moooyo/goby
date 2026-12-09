@@ -1,0 +1,809 @@
+package apiv1_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/bcrypt"
+
+	apiv1 "github.com/moooyo/goby/internal/api/v1"
+	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/compute"
+	"github.com/moooyo/goby/internal/core/identity"
+	"github.com/moooyo/goby/internal/core/playback"
+	"github.com/moooyo/goby/internal/core/playstate"
+	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/ticket"
+	"github.com/moooyo/goby/internal/kernel/workerwire"
+	"github.com/moooyo/goby/internal/mediaplane"
+	"github.com/moooyo/goby/internal/platform/blob"
+	"github.com/moooyo/goby/internal/platform/bus"
+	"github.com/moooyo/goby/internal/platform/segcache"
+	"github.com/moooyo/goby/internal/platform/storage"
+)
+
+type stubCatalogRepo struct {
+	mu      sync.RWMutex
+	libs    map[int64]catalog.LibraryView
+	shards  map[int64][]catalog.ItemSummary
+	details map[int64]*catalog.ItemDetail
+	states  map[int64]map[int64]catalog.UserItemSummary
+}
+
+func newStubCatalogRepo() *stubCatalogRepo {
+	return &stubCatalogRepo{
+		libs:    make(map[int64]catalog.LibraryView),
+		shards:  make(map[int64][]catalog.ItemSummary),
+		details: make(map[int64]*catalog.ItemDetail),
+		states:  make(map[int64]map[int64]catalog.UserItemSummary),
+	}
+}
+
+func (r *stubCatalogRepo) ListLibraries(_ context.Context) ([]catalog.LibraryView, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]catalog.LibraryView, 0, len(r.libs))
+	for _, l := range r.libs {
+		out = append(out, l)
+	}
+	return out, nil
+}
+
+func (r *stubCatalogRepo) LoadLibraryShard(_ context.Context, libraryID int64) (catalog.LibraryShardData, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	lib, ok := r.libs[libraryID]
+	if !ok {
+		return catalog.LibraryShardData{}, catalog.ErrNotFound
+	}
+	return catalog.LibraryShardData{
+		Library: lib,
+		Items:   append([]catalog.ItemSummary(nil), r.shards[libraryID]...),
+	}, nil
+}
+
+func (r *stubCatalogRepo) LoadUserState(_ context.Context, userID int64) (map[int64]catalog.UserItemSummary, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make(map[int64]catalog.UserItemSummary)
+	for k, v := range r.states[userID] {
+		out[k] = v
+	}
+	return out, nil
+}
+
+func (r *stubCatalogRepo) GetItemDetail(_ context.Context, itemID int64) (*catalog.ItemDetail, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	d, ok := r.details[itemID]
+	if !ok {
+		return nil, catalog.ErrNotFound
+	}
+	cp := *d
+	return &cp, nil
+}
+
+func (r *stubCatalogRepo) QueryLongTail(_ context.Context, _ catalog.UserAccess, _ catalog.LongTailFilter) ([]catalog.ItemSummary, int, error) {
+	return nil, 0, nil
+}
+
+func (r *stubCatalogRepo) QueryLibraryFallback(_ context.Context, _ catalog.UserAccess, _ int64, _ catalog.ItemKind, _ catalog.SortField, _ bool, _, _ int) ([]catalog.ItemSummary, int, error) {
+	return nil, 0, nil
+}
+
+type stubAssetResolver struct {
+	assets  map[int64]mediaplane.AssetMeta
+	backend storage.Backend
+}
+
+func (r *stubAssetResolver) ResolveAsset(_ context.Context, assetID int64) (mediaplane.AssetMeta, storage.Backend, error) {
+	meta, ok := r.assets[assetID]
+	if !ok {
+		return mediaplane.AssetMeta{}, nil, mediaplane.ErrAssetNotFound
+	}
+	return meta, r.backend, nil
+}
+
+type testEnv struct {
+	now        time.Time
+	bus        *bus.MemoryBus
+	idSvc      *identity.Service
+	catSvc     *catalog.Service
+	psSvc      *playstate.Service
+	mpSvc      *mediaplane.Service
+	workers    *compute.WorkerRegistry
+	workerAuth *workerwire.Authenticator
+	mux        *http.ServeMux
+	subBlobKey string
+	movieBytes []byte
+	subBytes   []byte
+}
+
+func setupTestEnv(t *testing.T) *testEnv {
+	t.Helper()
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	evBus := bus.NewMemoryBus("node-test-1")
+	idRepo := identity.NewMemoryRepository()
+	idSvc := identity.NewService(idRepo, evBus,
+		identity.WithBcryptCost(bcrypt.MinCost),
+		identity.WithClock(nowFn),
+	)
+	t.Cleanup(func() { _ = idSvc.Close() })
+
+	// Create normal user with access to libraries 1 and 2 (NOT library 3).
+	allowTranscode := true
+	_, err := idSvc.CreateUser(context.Background(), identity.CreateUserInput{
+		Username:         "alice",
+		Password:         "secret123",
+		Role:             identity.RoleUser,
+		AllowTranscode:   &allowTranscode,
+		AllowedLibraries: []int64{1, 2},
+	})
+	if err != nil {
+		t.Fatalf("create user alice: %v", err)
+	}
+	noTranscode := false
+	_, err = idSvc.CreateUser(context.Background(), identity.CreateUserInput{
+		Username:         "directonly",
+		Password:         "secret123",
+		Role:             identity.RoleUser,
+		AllowTranscode:   &noTranscode,
+		AllowedLibraries: []int64{1},
+	})
+	if err != nil {
+		t.Fatalf("create user directonly: %v", err)
+	}
+
+	movieBytes := []byte("synthetic-mp4-direct-play-payload-0123456789")
+	memStorage, err := storage.NewMemoryBackendFromMap(map[string][]byte{
+		"movies/arrival.mp4": movieBytes,
+		"shows/s01e01.mkv":   []byte("synthetic-mkv-episode-1"),
+	})
+	if err != nil {
+		t.Fatalf("storage backend: %v", err)
+	}
+
+	subBytes := []byte("WEBVTT\n\n00:00:01.000 --> 00:00:04.000\nHello world\n")
+	blobStore := blob.NewMemoryStore()
+	subBlobKey, _, err := blobStore.Put(context.Background(), bytes.NewReader(subBytes))
+	if err != nil {
+		t.Fatalf("put subtitle blob: %v", err)
+	}
+
+	catRepo := newStubCatalogRepo()
+	catRepo.libs[1] = catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: 1}
+	catRepo.libs[2] = catalog.LibraryView{ID: 2, Name: "TV Shows", Kind: catalog.LibraryKindTV, ItemCount: 4}
+	catRepo.libs[3] = catalog.LibraryView{ID: 3, Name: "Restricted", Kind: catalog.LibraryKindMovie, ItemCount: 1}
+
+	movieSummary := catalog.ItemSummary{
+		ID:          101,
+		LibraryID:   1,
+		Kind:        catalog.KindMovie,
+		Title:       "Arrival",
+		SortTitle:   "Arrival",
+		ReleaseYear: 2016,
+		AddedAtUnix: now.Add(-time.Hour).UnixMilli(),
+		DurationMS:  7_000_000,
+	}
+	catRepo.shards[1] = []catalog.ItemSummary{movieSummary}
+	catRepo.details[101] = &catalog.ItemDetail{
+		ItemSummary: movieSummary,
+		Overview:    "Linguist communicates with extraterrestrial visitors.",
+		Genres:      []string{"Sci-Fi", "Drama"},
+		Versions: []catalog.MediaVersion{
+			{
+				ID:        1001,
+				ItemID:    101,
+				Label:     "1080p",
+				IsDefault: true,
+				Assets: []catalog.MediaAsset{
+					{
+						ID:            501,
+						VersionID:     1001,
+						LibraryID:     1,
+						RelPath:       "movies/arrival.mp4",
+						FileSize:      int64(len(movieBytes)),
+						Container:     "mp4",
+						DurationMS:    7_000_000,
+						BitrateBPS:    6_000_000,
+						MediaRevision: 2,
+						Status:        "active",
+						Streams: []catalog.MediaStream{
+							{AssetID: 501, StreamIndex: 0, Kind: "video", Codec: "h264", Width: 1920, Height: 1080, BitDepth: 8},
+							{AssetID: 501, StreamIndex: 1, Kind: "audio", Codec: "aac", Channels: 2, SampleRate: 48000, Language: "eng", Title: "English Stereo", IsDefault: true},
+							{AssetID: 501, StreamIndex: 2, Kind: "subtitle", Codec: "vtt", Language: "eng", Title: "English", IsDefault: true, IsExternal: true, BlobKey: subBlobKey},
+						},
+					},
+				},
+			},
+			{
+				ID:        1002,
+				ItemID:    101,
+				Label:     "4K TrueHD",
+				IsDefault: false,
+				Assets: []catalog.MediaAsset{
+					{
+						ID:            502,
+						VersionID:     1002,
+						LibraryID:     1,
+						RelPath:       "shows/s01e01.mkv",
+						Container:     "mkv",
+						DurationMS:    7_000_000,
+						BitrateBPS:    12_000_000,
+						MediaRevision: 1,
+						Status:        "active",
+						Streams: []catalog.MediaStream{
+							{AssetID: 502, StreamIndex: 0, Kind: "video", Codec: "hevc", Width: 1920, Height: 1080, BitDepth: 8},
+							{AssetID: 502, StreamIndex: 1, Kind: "audio", Codec: "truehd", Channels: 8, Language: "eng", IsDefault: true},
+						},
+					},
+				},
+			},
+		},
+		Markers: []catalog.MediaMarker{
+			{AssetID: 501, Kind: "intro", StartMS: 10_000, EndMS: 45_000, Title: "Opening"},
+			{AssetID: 501, Kind: "credits", StartMS: 6_700_000, EndMS: 7_000_000, Title: "Credits"},
+		},
+	}
+
+	seriesSummary := catalog.ItemSummary{ID: 200, LibraryID: 2, Kind: catalog.KindSeries, Title: "三体 Three-Body", SortTitle: "Three-Body", AddedAtUnix: now.Add(-2 * time.Hour).UnixMilli()}
+	seasonSummary := catalog.ItemSummary{ID: 201, LibraryID: 2, Kind: catalog.KindSeason, Title: "Season 1", SortTitle: "Season 01", SeriesID: 200, ParentID: 200, GroupNum: 1, AddedAtUnix: now.Add(-2 * time.Hour).UnixMilli()}
+	ep1 := catalog.ItemSummary{ID: 202, LibraryID: 2, Kind: catalog.KindEpisode, Title: "Episode 1", SortTitle: "Episode 01", SeriesID: 200, ParentID: 201, GroupNum: 1, ItemNum: 1, DurationMS: 2_700_000, AddedAtUnix: now.Add(-90 * time.Minute).UnixMilli()}
+	ep2 := catalog.ItemSummary{ID: 203, LibraryID: 2, Kind: catalog.KindEpisode, Title: "Episode 2", SortTitle: "Episode 02", SeriesID: 200, ParentID: 201, GroupNum: 1, ItemNum: 2, DurationMS: 2_700_000, AddedAtUnix: now.Add(-80 * time.Minute).UnixMilli()}
+	catRepo.shards[2] = []catalog.ItemSummary{seriesSummary, seasonSummary, ep1, ep2}
+	catRepo.shards[3] = []catalog.ItemSummary{
+		{ID: 301, LibraryID: 3, Kind: catalog.KindMovie, Title: "Secret Vault", SortTitle: "Secret Vault", AddedAtUnix: now.UnixMilli()},
+	}
+
+	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
+	if err := catSvc.RefreshAll(context.Background()); err != nil {
+		t.Fatalf("RefreshAll: %v", err)
+	}
+
+	psStore := playstate.NewMemoryStore()
+	psSvc := playstate.NewService(psStore, evBus, playstate.Config{NodeID: "node-test-1"})
+	psSvc.OnDelta(func(st playstate.ItemState) {
+		catSvc.ApplyPlaystate(st.UserID, st.ItemID, catalog.UserItemSummary{
+			Watched:        st.Watched,
+			PositionMS:     st.PositionMS,
+			PlayCount:      st.PlayCount,
+			Favorite:       st.Favorite,
+			LastPlayedUnix: st.LastPlayedUnix * 1000,
+		})
+	})
+
+	signer, err := ticket.NewSigner(ticket.KeyRing{
+		ActiveEpoch: 1,
+		Keys:        map[uint32][]byte{1: bytes.Repeat([]byte("k"), 32)},
+	})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	segStore, err := segcache.NewRingStore(16<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	resolver := &stubAssetResolver{
+		backend: memStorage,
+		assets: map[int64]mediaplane.AssetMeta{
+			501: {
+				AssetID:       501,
+				LibraryID:     1,
+				RelPath:       "movies/arrival.mp4",
+				FileSize:      int64(len(movieBytes)),
+				Container:     "mp4",
+				DurationMS:    7_000_000,
+				MediaRevision: 2,
+			},
+		},
+	}
+	mpSvc, err := mediaplane.NewService(mediaplane.Config{
+		Signer:      signer,
+		Revocations: idSvc.RevocationCache(),
+		Assets:      resolver,
+		Segments:    segStore,
+		Blobs:       blobStore,
+		Now:         nowFn,
+	})
+	if err != nil {
+		t.Fatalf("mediaplane.NewService: %v", err)
+	}
+
+	workers := compute.NewWorkerRegistry(compute.NewMemoryWorkerRepo(), evBus, 45*time.Second)
+	workers.SetClock(nowFn)
+	workerAuth, err := workerwire.NewAuthenticator(bytes.Repeat([]byte("w"), 32))
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+
+	h := apiv1.NewHandler(apiv1.Config{
+		NodeID:     "node-test-1",
+		Identity:   idSvc,
+		Catalog:    catSvc,
+		Playstate:  psSvc,
+		MediaPlane: mpSvc,
+		Workers:    workers,
+		WorkerAuth: workerAuth,
+		Now:        nowFn,
+	})
+
+	rootMux := http.NewServeMux()
+	rootMux.Handle("/api/v1/", h.Routes())
+	rootMux.Handle("/media/v1/", mpSvc.Handler())
+
+	return &testEnv{
+		now:        now,
+		bus:        evBus,
+		idSvc:      idSvc,
+		catSvc:     catSvc,
+		psSvc:      psSvc,
+		mpSvc:      mpSvc,
+		workers:    workers,
+		workerAuth: workerAuth,
+		mux:        rootMux,
+		subBlobKey: subBlobKey,
+		movieBytes: movieBytes,
+		subBytes:   subBytes,
+	}
+}
+
+func doJSON(t *testing.T, handler http.Handler, method, target, bearer string, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	var r io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal body: %v", err)
+		}
+		r = bytes.NewReader(raw)
+	}
+	req := httptest.NewRequest(method, target, r)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestEndToEndNativeLoginBrowsePlaybackAndPlaystateRYW(t *testing.T) {
+	env := setupTestEnv(t)
+
+	// 1. Reject unauthenticated requests and ignore legacy non-Bearer headers.
+	unauthReq := httptest.NewRequest(http.MethodGet, "/api/v1/home", nil)
+	unauthReq.Header.Set("X-Legacy-Token", "ignored")
+	unauthRec := httptest.NewRecorder()
+	env.mux.ServeHTTP(unauthRec, unauthReq)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without Bearer token, got %d", unauthRec.Code)
+	}
+
+	// 2. Native login -> Bearer token + GET /api/v1/auth/me.
+	loginRec := doJSON(t, env.mux, http.MethodPost, "/api/v1/auth/login", "", map[string]any{
+		"username":    "alice",
+		"password":    "secret123",
+		"client_name": "Goby Web",
+		"device_id":   "browser-1",
+	})
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("login status=%d body=%s", loginRec.Code, loginRec.Body.String())
+	}
+	var loginResp apiv1.LoginResponse
+	if err := json.Unmarshal(loginRec.Body.Bytes(), &loginResp); err != nil {
+		t.Fatalf("decode login: %v", err)
+	}
+	if loginResp.AccessToken == "" || loginResp.TokenType != "Bearer" || loginResp.User.Username != "alice" {
+		t.Fatalf("unexpected login response: %+v", loginResp)
+	}
+	tok := loginResp.AccessToken
+
+	meRec := doJSON(t, env.mux, http.MethodGet, "/api/v1/auth/me", tok, nil)
+	if meRec.Code != http.StatusOK {
+		t.Fatalf("me status=%d body=%s", meRec.Code, meRec.Body.String())
+	}
+	var meResp apiv1.MeResponse
+	if err := json.Unmarshal(meRec.Body.Bytes(), &meResp); err != nil {
+		t.Fatalf("decode me: %v", err)
+	}
+	if meResp.SessionID != loginResp.SessionID || meResp.User.ID != loginResp.User.ID {
+		t.Fatalf("unexpected me response: %+v", meResp)
+	}
+
+	// 3. Home, library browse (with RBAC check), series drill-down, item detail, and CJK search.
+	homeRec := doJSON(t, env.mux, http.MethodGet, "/api/v1/home?limit=10", tok, nil)
+	if homeRec.Code != http.StatusOK {
+		t.Fatalf("home status=%d body=%s", homeRec.Code, homeRec.Body.String())
+	}
+	var homeResp catalog.HomeResult
+	if err := json.Unmarshal(homeRec.Body.Bytes(), &homeResp); err != nil {
+		t.Fatalf("decode home: %v", err)
+	}
+	if len(homeResp.Views) != 2 {
+		t.Fatalf("expected 2 authorized library views, got %d", len(homeResp.Views))
+	}
+
+	// Library 3 is forbidden for alice.
+	forbRec := doJSON(t, env.mux, http.MethodGet, "/api/v1/libraries/3/items", tok, nil)
+	if forbRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for unauthorized library 3, got %d", forbRec.Code)
+	}
+
+	browseRec := doJSON(t, env.mux, http.MethodGet, "/api/v1/libraries/1/items?sort_by=sort_title&limit=10", tok, nil)
+	if browseRec.Code != http.StatusOK {
+		t.Fatalf("browse status=%d body=%s", browseRec.Code, browseRec.Body.String())
+	}
+	var browseResp apiv1.ItemPageResponse
+	if err := json.Unmarshal(browseRec.Body.Bytes(), &browseResp); err != nil {
+		t.Fatalf("decode browse: %v", err)
+	}
+	if browseResp.Total != 1 || len(browseResp.Items) != 1 || browseResp.Items[0].ID != 101 {
+		t.Fatalf("unexpected browse response: %+v", browseResp)
+	}
+
+	seasonsRec := doJSON(t, env.mux, http.MethodGet, "/api/v1/series/200/seasons", tok, nil)
+	if seasonsRec.Code != http.StatusOK {
+		t.Fatalf("seasons status=%d body=%s", seasonsRec.Code, seasonsRec.Body.String())
+	}
+	var seasonsResp apiv1.ItemListResponse
+	if err := json.Unmarshal(seasonsRec.Body.Bytes(), &seasonsResp); err != nil {
+		t.Fatalf("decode seasons: %v", err)
+	}
+	if seasonsResp.Total != 1 || seasonsResp.Items[0].ID != 201 {
+		t.Fatalf("unexpected seasons: %+v", seasonsResp)
+	}
+
+	epsAllRec := doJSON(t, env.mux, http.MethodGet, "/api/v1/series/200/episodes", tok, nil)
+	if epsAllRec.Code != http.StatusOK {
+		t.Fatalf("episodes status=%d body=%s", epsAllRec.Code, epsAllRec.Body.String())
+	}
+	var epsAll apiv1.ItemListResponse
+	if err := json.Unmarshal(epsAllRec.Body.Bytes(), &epsAll); err != nil {
+		t.Fatalf("decode episodes: %v", err)
+	}
+	if epsAll.Total != 2 || epsAll.Items[0].ID != 202 || epsAll.Items[1].ID != 203 {
+		t.Fatalf("unexpected episodes: %+v", epsAll)
+	}
+
+	epsSeasonRec := doJSON(t, env.mux, http.MethodGet, "/api/v1/series/200/episodes?season_id=201", tok, nil)
+	if epsSeasonRec.Code != http.StatusOK {
+		t.Fatalf("season episodes status=%d", epsSeasonRec.Code)
+	}
+
+	detailRec := doJSON(t, env.mux, http.MethodGet, "/api/v1/items/101", tok, nil)
+	if detailRec.Code != http.StatusOK {
+		t.Fatalf("detail status=%d body=%s", detailRec.Code, detailRec.Body.String())
+	}
+	var detailResp catalog.ItemDetail
+	if err := json.Unmarshal(detailRec.Body.Bytes(), &detailResp); err != nil {
+		t.Fatalf("decode detail: %v", err)
+	}
+	if detailResp.Title != "Arrival" || len(detailResp.Versions) != 2 {
+		t.Fatalf("unexpected detail: %+v", detailResp)
+	}
+
+	searchRec := doJSON(t, env.mux, http.MethodGet, "/api/v1/search?q=%E4%B8%89%E4%BD%93&kind=series", tok, nil)
+	if searchRec.Code != http.StatusOK {
+		t.Fatalf("search status=%d body=%s", searchRec.Code, searchRec.Body.String())
+	}
+	var searchResp apiv1.ItemListResponse
+	if err := json.Unmarshal(searchRec.Body.Bytes(), &searchResp); err != nil {
+		t.Fatalf("decode search: %v", err)
+	}
+	if searchResp.Total != 1 || searchResp.Items[0].ID != 200 {
+		t.Fatalf("unexpected search results: %+v", searchResp)
+	}
+
+	// 4. Playback capabilities & 1-RTT playback session bootstrap -> fetch /media/v1/...
+	capRec := doJSON(t, env.mux, http.MethodGet, "/api/v1/playback/capabilities", tok, nil)
+	if capRec.Code != http.StatusOK {
+		t.Fatalf("capabilities status=%d", capRec.Code)
+	}
+	var caps apiv1.CapabilitiesResponse
+	if err := json.Unmarshal(capRec.Body.Bytes(), &caps); err != nil {
+		t.Fatalf("decode capabilities: %v", err)
+	}
+	if caps.MediaBasePath != "/media/v1" || caps.TicketQueryParam != "ticket" || caps.GridDurationMS != 4000 {
+		t.Fatalf("unexpected capabilities: %+v", caps)
+	}
+
+	subIdx := 2
+	sessRec := doJSON(t, env.mux, http.MethodPost, "/api/v1/playback/sessions", tok, map[string]any{
+		"item_id":           101,
+		"preferred_sub_idx": subIdx,
+		"client": playback.ClientCapability{
+			Containers:    []string{"mp4", "mkv"},
+			VideoCodecs:   []string{"h264", "hevc"},
+			AudioCodecs:   []string{"aac", "opus"},
+			MaxWidth:      1920,
+			MaxHeight:     1080,
+			MaxBitrateBPS: 20_000_000,
+			ClientVTT:     true,
+		},
+	})
+	if sessRec.Code != http.StatusOK {
+		t.Fatalf("create playback session status=%d body=%s", sessRec.Code, sessRec.Body.String())
+	}
+	var sessResp apiv1.PlaybackSessionResponse
+	if err := json.Unmarshal(sessRec.Body.Bytes(), &sessResp); err != nil {
+		t.Fatalf("decode playback session: %v", err)
+	}
+	if sessResp.Tier != playback.TierDirectPlay {
+		t.Fatalf("expected tier direct_play, got %s", sessResp.Tier)
+	}
+	if !strings.HasPrefix(sessResp.StreamURL, "/media/v1/assets/501/direct?ticket=") {
+		t.Fatalf("unexpected stream_url: %s", sessResp.StreamURL)
+	}
+	if len(sessResp.AudioTracks) != 1 || len(sessResp.SubtitleTracks) != 1 || len(sessResp.Markers) != 2 {
+		t.Fatalf("unexpected tracks/markers: audio=%d sub=%d markers=%d",
+			len(sessResp.AudioTracks), len(sessResp.SubtitleTracks), len(sessResp.Markers))
+	}
+	if !strings.HasPrefix(sessResp.SubtitleTracks[0].URL, "/media/v1/blobs/"+env.subBlobKey+"?ticket=") {
+		t.Fatalf("unexpected subtitle blob url: %s", sessResp.SubtitleTracks[0].URL)
+	}
+
+	// Fetch signed direct stream URL directly from /media/v1/... without any Bearer token.
+	mediaReq := httptest.NewRequest(http.MethodGet, sessResp.StreamURL, nil)
+	mediaRec := httptest.NewRecorder()
+	env.mux.ServeHTTP(mediaRec, mediaReq)
+	if mediaRec.Code != http.StatusOK {
+		t.Fatalf("media direct fetch status=%d body=%s", mediaRec.Code, mediaRec.Body.String())
+	}
+	if !bytes.Equal(mediaRec.Body.Bytes(), env.movieBytes) {
+		t.Fatalf("media body mismatch: got %q", mediaRec.Body.String())
+	}
+
+	// Fetch signed external subtitle blob URL.
+	subReq := httptest.NewRequest(http.MethodGet, sessResp.SubtitleTracks[0].URL, nil)
+	subRec := httptest.NewRecorder()
+	env.mux.ServeHTTP(subRec, subReq)
+	if subRec.Code != http.StatusOK {
+		t.Fatalf("subtitle blob fetch status=%d body=%s", subRec.Code, subRec.Body.String())
+	}
+	if !bytes.Equal(subRec.Body.Bytes(), env.subBytes) {
+		t.Fatalf("subtitle body mismatch")
+	}
+
+	// Verify Tier 1 (cmaf_remux), Tier 2 (demuxed_hybrid), and Tier 3 (window_transcode) URLs.
+	remuxRec := doJSON(t, env.mux, http.MethodPost, "/api/v1/playback/sessions", tok, map[string]any{
+		"item_id": 101,
+		"client": map[string]any{
+			"containers":      []string{"mp4"},
+			"video_codecs":    []string{"h264"},
+			"audio_codecs":    []string{"aac"},
+			"prefer_cmaf_hls": true,
+		},
+	})
+	if remuxRec.Code != http.StatusOK {
+		t.Fatalf("remux session status=%d body=%s", remuxRec.Code, remuxRec.Body.String())
+	}
+	var remuxResp apiv1.PlaybackSessionResponse
+	_ = json.Unmarshal(remuxRec.Body.Bytes(), &remuxResp)
+	if remuxResp.Tier != playback.TierCMAFRemux || !strings.HasPrefix(remuxResp.StreamURL, "/media/v1/assets/501/remux/master.m3u8?ticket=") {
+		t.Fatalf("unexpected remux session: tier=%s url=%s", remuxResp.Tier, remuxResp.StreamURL)
+	}
+
+	hybridRec := doJSON(t, env.mux, http.MethodPost, "/api/v1/playback/sessions", tok, map[string]any{
+		"item_id":  101,
+		"asset_id": 502,
+		"client": map[string]any{
+			"containers":   []string{"mp4"},
+			"video_codecs": []string{"hevc"},
+			"audio_codecs": []string{"aac"},
+		},
+	})
+	if hybridRec.Code != http.StatusOK {
+		t.Fatalf("hybrid session status=%d body=%s", hybridRec.Code, hybridRec.Body.String())
+	}
+	var hybridResp apiv1.PlaybackSessionResponse
+	_ = json.Unmarshal(hybridRec.Body.Bytes(), &hybridResp)
+	if hybridResp.Tier != playback.TierDemuxedHybrid || !strings.Contains(hybridResp.StreamURL, "/media/v1/assets/502/hybrid/") {
+		t.Fatalf("unexpected hybrid session: tier=%s url=%s", hybridResp.Tier, hybridResp.StreamURL)
+	}
+
+	// Verify AllowTranscode=false policy enforcement (403).
+	dtLogin := doJSON(t, env.mux, http.MethodPost, "/api/v1/auth/login", "", map[string]any{
+		"username": "directonly",
+		"password": "secret123",
+	})
+	var dtResp apiv1.LoginResponse
+	_ = json.Unmarshal(dtLogin.Body.Bytes(), &dtResp)
+	deniedTranscode := doJSON(t, env.mux, http.MethodPost, "/api/v1/playback/sessions", dtResp.AccessToken, map[string]any{
+		"item_id": 101,
+		"client": map[string]any{
+			"containers":   []string{"mp4"},
+			"video_codecs": []string{"av1"},
+			"audio_codecs": []string{"aac"},
+		},
+	})
+	if deniedTranscode.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when transcode disallowed by policy, got %d body=%s", deniedTranscode.Code, deniedTranscode.Body.String())
+	}
+
+	// 5. Write-Through Read-Your-Writes: progress -> home Resume -> stop (>=90%) -> watched + NextUp.
+	progRec := doJSON(t, env.mux, http.MethodPost, "/api/v1/playback/progress", tok, map[string]any{
+		"item_id":     101,
+		"asset_id":    501,
+		"tier":        "direct_play",
+		"position_ms": 1_234_000,
+	})
+	if progRec.Code != http.StatusNoContent {
+		t.Fatalf("progress status=%d body=%s", progRec.Code, progRec.Body.String())
+	}
+
+	// Immediately visible in GET /api/v1/home resume section and playback session resume position_ms.
+	homeAfterProg := doJSON(t, env.mux, http.MethodGet, "/api/v1/home", tok, nil)
+	var homeProg catalog.HomeResult
+	_ = json.Unmarshal(homeAfterProg.Body.Bytes(), &homeProg)
+	if len(homeProg.Resume) != 1 || homeProg.Resume[0].ID != 101 || homeProg.Resume[0].UserState.PositionMS != 1_234_000 {
+		t.Fatalf("expected item 101 in Resume with 1234000ms, got %+v", homeProg.Resume)
+	}
+
+	// Stop at 95% -> immediately watched and removed from Resume.
+	stopRec := doJSON(t, env.mux, http.MethodPost, "/api/v1/playback/stop", tok, map[string]any{
+		"item_id":     101,
+		"position_ms": 6_650_000,
+	})
+	if stopRec.Code != http.StatusOK {
+		t.Fatalf("stop status=%d body=%s", stopRec.Code, stopRec.Body.String())
+	}
+	var stopState apiv1.PlaystateResponse
+	_ = json.Unmarshal(stopRec.Body.Bytes(), &stopState)
+	if !stopState.Watched || stopState.PositionMS != 0 || stopState.PlayCount != 1 {
+		t.Fatalf("unexpected stop playstate: %+v", stopState)
+	}
+
+	// Mark episode 1 watched -> NextUp immediately proposes episode 2.
+	watchRec := doJSON(t, env.mux, http.MethodPost, "/api/v1/items/202/watched", tok, map[string]any{"watched": true})
+	if watchRec.Code != http.StatusOK {
+		t.Fatalf("watched status=%d body=%s", watchRec.Code, watchRec.Body.String())
+	}
+	favRec := doJSON(t, env.mux, http.MethodPost, "/api/v1/items/101/favorite", tok, map[string]any{"favorite": true})
+	if favRec.Code != http.StatusOK {
+		t.Fatalf("favorite status=%d body=%s", favRec.Code, favRec.Body.String())
+	}
+	var favState apiv1.PlaystateResponse
+	_ = json.Unmarshal(favRec.Body.Bytes(), &favState)
+	if !favState.Favorite {
+		t.Fatalf("expected favorite=true, got %+v", favState)
+	}
+
+	homeAfterStop := doJSON(t, env.mux, http.MethodGet, "/api/v1/home", tok, nil)
+	var homeStop catalog.HomeResult
+	_ = json.Unmarshal(homeAfterStop.Body.Bytes(), &homeStop)
+	if len(homeStop.Resume) != 0 {
+		t.Fatalf("expected empty Resume after stop completion, got %+v", homeStop.Resume)
+	}
+	if len(homeStop.NextUp) != 1 || homeStop.NextUp[0].ID != 203 {
+		t.Fatalf("expected NextUp to contain episode 203, got %+v", homeStop.NextUp)
+	}
+
+	// 6. Logout revokes both the bearer session and previously minted media tickets immediately.
+	logoutRec := doJSON(t, env.mux, http.MethodPost, "/api/v1/auth/logout", tok, nil)
+	if logoutRec.Code != http.StatusNoContent {
+		t.Fatalf("logout status=%d", logoutRec.Code)
+	}
+	meAfterLogout := doJSON(t, env.mux, http.MethodGet, "/api/v1/auth/me", tok, nil)
+	if meAfterLogout.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after logout, got %d", meAfterLogout.Code)
+	}
+	mediaAfterLogout := httptest.NewRecorder()
+	env.mux.ServeHTTP(mediaAfterLogout, httptest.NewRequest(http.MethodGet, sessResp.StreamURL, nil))
+	if mediaAfterLogout.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on revoked session media ticket, got %d", mediaAfterLogout.Code)
+	}
+}
+
+func TestWorkerControlPlaneMutualHMAC(t *testing.T) {
+	env := setupTestEnv(t)
+
+	signAndDo := func(method, path, workerID string, payload any) (*http.Request, *httptest.ResponseRecorder) {
+		var raw []byte
+		if payload != nil {
+			var err error
+			raw, err = json.Marshal(payload)
+			if err != nil {
+				t.Fatalf("marshal worker payload: %v", err)
+			}
+		}
+		sum := sha256.Sum256(raw)
+		req := httptest.NewRequest(method, path, bytes.NewReader(raw))
+		if payload != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if err := env.workerAuth.SignRequest(req, workerID, hex.EncodeToString(sum[:]), env.now); err != nil {
+			t.Fatalf("SignRequest: %v", err)
+		}
+		rec := httptest.NewRecorder()
+		env.mux.ServeHTTP(rec, req)
+		return req, rec
+	}
+
+	// 1. Unsigned request must fail with 401.
+	unsignedRec := doJSON(t, env.mux, http.MethodPost, "/api/v1/workers/register", "", workerwire.RegisterRequest{
+		WorkerID:     "gpu-1",
+		AdvertiseURL: "http://10.0.0.10:8098",
+	})
+	if unsignedRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unsigned worker register, got %d", unsignedRec.Code)
+	}
+
+	// 2. Signed register writes directly into WorkerRegistry.
+	regPayload := workerwire.RegisterRequest{
+		WorkerID:     "gpu-1",
+		AdvertiseURL: "http://10.0.0.10:8098",
+		Capabilities: ffmpeg.HardwareMatrix{
+			Backend: ffmpeg.BackendVAAPI,
+			Vendor:  "amd",
+			Encode:  []ffmpeg.CodecCap{{Codec: "h264", MaxBitDepth: 8}},
+		},
+		EncodeSlots: 4,
+		FreeSlots:   4,
+		EWMALoad:    0.1,
+	}
+	signedReq, regRec := signAndDo(http.MethodPost, "/api/v1/workers/register", "gpu-1", regPayload)
+	if regRec.Code != http.StatusOK {
+		t.Fatalf("register status=%d body=%s", regRec.Code, regRec.Body.String())
+	}
+
+	active, err := env.workers.ListActive(context.Background())
+	if err != nil || len(active) != 1 || active[0].WorkerID != "gpu-1" || active[0].FreeSlots != 4 {
+		t.Fatalf("unexpected active workers after register: %+v err=%v", active, err)
+	}
+
+	// 3. Replaying the exact same nonce must fail with 401.
+	rawReg, _ := json.Marshal(regPayload)
+	replayReq := httptest.NewRequest(http.MethodPost, "/api/v1/workers/register", bytes.NewReader(rawReg))
+	replayReq.Header = signedReq.Header.Clone()
+	replayRec := httptest.NewRecorder()
+	env.mux.ServeHTTP(replayRec, replayReq)
+	if replayRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on replayed nonce, got %d", replayRec.Code)
+	}
+
+	// 4. Mismatched worker_id in payload vs header returns 403.
+	_, mismatchRec := signAndDo(http.MethodPost, "/api/v1/workers/heartbeat", "gpu-1", workerwire.RegisterRequest{
+		WorkerID:     "gpu-2",
+		AdvertiseURL: "http://10.0.0.11:8098",
+	})
+	if mismatchRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on mismatched worker_id, got %d", mismatchRec.Code)
+	}
+
+	// 5. Signed heartbeat updates live slot count and EWMA load.
+	hbPayload := regPayload
+	hbPayload.FreeSlots = 2
+	hbPayload.EWMALoad = 0.55
+	_, hbRec := signAndDo(http.MethodPost, "/api/v1/workers/heartbeat", "gpu-1", hbPayload)
+	if hbRec.Code != http.StatusOK {
+		t.Fatalf("heartbeat status=%d body=%s", hbRec.Code, hbRec.Body.String())
+	}
+	active, _ = env.workers.ListActive(context.Background())
+	if len(active) != 1 || active[0].FreeSlots != 2 || active[0].EWMALoad != 0.55 {
+		t.Fatalf("unexpected worker state after heartbeat: %+v", active)
+	}
+
+	// 6. Signed DELETE removes the worker from registry immediately.
+	_, delRec := signAndDo(http.MethodDelete, "/api/v1/workers/gpu-1", "gpu-1", nil)
+	if delRec.Code != http.StatusNoContent {
+		t.Fatalf("delete worker status=%d body=%s", delRec.Code, delRec.Body.String())
+	}
+	active, _ = env.workers.ListActive(context.Background())
+	if len(active) != 0 {
+		t.Fatalf("expected 0 active workers after delete, got %+v", active)
+	}
+}

@@ -1,0 +1,935 @@
+package metadata
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"path"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/moooyo/goby/internal/kernel/metacodec"
+	"github.com/moooyo/goby/internal/platform/blob"
+	"github.com/moooyo/goby/internal/platform/bus"
+	"github.com/moooyo/goby/internal/platform/storage"
+)
+
+const (
+	// maxArtworkBytes bounds single artwork image ingestion to 32 MiB.
+	maxArtworkBytes = 32 << 20
+
+	// ArchiveFormatTag identifies Goby portable metadata export archives.
+	ArchiveFormatTag = "goby.export.v1"
+)
+
+var (
+	jpegMagic = []byte{0xFF, 0xD8, 0xFF}
+	pngMagic  = []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}
+	riffMagic = []byte{'R', 'I', 'F', 'F'}
+	webpMagic = []byte{'W', 'E', 'B', 'P'}
+)
+
+// CatalogDeltaEvent is published on bus.TopicCatalogDelta whenever metadata
+// mutations change a catalog item so CQRS shards refresh incrementally.
+type CatalogDeltaEvent struct {
+	LibraryID int64  `json:"library_id,omitempty"`
+	ItemID    int64  `json:"item_id"`
+	Reason    string `json:"reason"`
+}
+
+// ScrapeRequest provides identity hints to a built-in metadata scraper.
+type ScrapeRequest struct {
+	ItemID        int64             `json:"item_id,omitempty"`
+	Kind          string            `json:"kind,omitempty"`
+	Title         string            `json:"title,omitempty"`
+	ReleaseYear   int               `json:"release_year,omitempty"`
+	ExternalIDs   map[string]string `json:"external_ids,omitempty"`
+	Language      string            `json:"language,omitempty"`
+	SeasonNumber  int               `json:"season_number,omitempty"`
+	EpisodeNumber int               `json:"episode_number,omitempty"`
+}
+
+// Scraper fetches canonical metadata and optional raw artwork bytes (keyed by
+// artwork slot such as "poster", "backdrop", "logo") from a built-in metadata
+// source such as TMDB or MusicBrainz.
+type Scraper interface {
+	Name() string
+	Fetch(ctx context.Context, req ScrapeRequest) (metacodec.CanonicalMetadata, map[string][]byte, error)
+}
+
+// ArchiveManifest describes the contents of a portable .tar.gz export created
+// by ExportLibraryArchive.
+type ArchiveManifest struct {
+	Format     string                `json:"format"`
+	LibraryID  int64                 `json:"library_id"`
+	Codec      string                `json:"codec"`
+	ItemCount  int                   `json:"item_count"`
+	ExportedAt time.Time             `json:"exported_at"`
+	Items      []ArchiveManifestItem `json:"items"`
+}
+
+// ArchiveManifestItem indexes a single exported metadata entry inside a
+// library archive.
+type ArchiveManifestItem struct {
+	ItemID int64  `json:"item_id"`
+	Path   string `json:"path"`
+	Kind   string `json:"kind,omitempty"`
+	Title  string `json:"title,omitempty"`
+}
+
+// Option customizes a Service during construction.
+type Option func(*Service)
+
+// WithRegistry overrides the codec registry used by Service. When omitted,
+// metacodec.DefaultRegistry() ("goby", "emby_nfo", "plex") is installed.
+func WithRegistry(reg *metacodec.Registry) Option {
+	return func(s *Service) {
+		if reg != nil {
+			s.registry = reg
+		}
+	}
+}
+
+// WithScraper registers a built-in scraper during Service construction.
+func WithScraper(sc Scraper) Option {
+	return func(s *Service) {
+		if sc != nil {
+			_ = s.RegisterScraper(sc)
+		}
+	}
+}
+
+// Service orchestrates canonical metadata ingestion, read-only sidecar
+// discovery, admin edits with field locks, built-in scrapers, and portable
+// metadata exports without ever mutating read-only media roots.
+type Service struct {
+	repo     Repository
+	blobs    blob.Store
+	bus      bus.Bus
+	registry *metacodec.Registry
+
+	mu       sync.RWMutex
+	scrapers map[string]Scraper
+}
+
+// NewService constructs a metadata Service wired to repo, blobs, and eventBus.
+func NewService(repo Repository, blobs blob.Store, eventBus bus.Bus, opts ...Option) *Service {
+	s := &Service{
+		repo:     repo,
+		blobs:    blobs,
+		bus:      eventBus,
+		registry: metacodec.DefaultRegistry(),
+		scrapers: make(map[string]Scraper),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	return s
+}
+
+// Registry returns the metacodec.Registry backing this service so callers may
+// inspect or register additional stateless codecs.
+func (s *Service) Registry() *metacodec.Registry {
+	return s.registry
+}
+
+// RegisterScraper installs or replaces a built-in scraper by normalized
+// lowercase name.
+func (s *Service) RegisterScraper(sc Scraper) error {
+	if sc == nil {
+		return errors.New("metadata: nil scraper")
+	}
+	name := strings.ToLower(strings.TrimSpace(sc.Name()))
+	if name == "" {
+		return errors.New("metadata: empty scraper name")
+	}
+	s.mu.Lock()
+	if s.scrapers == nil {
+		s.scrapers = make(map[string]Scraper)
+	}
+	s.scrapers[name] = sc
+	s.mu.Unlock()
+	return nil
+}
+
+// ScraperNames returns all registered built-in scraper names in sorted order.
+func (s *Service) ScraperNames() []string {
+	s.mu.RLock()
+	names := make([]string, 0, len(s.scrapers))
+	for k := range s.scrapers {
+		names = append(names, k)
+	}
+	s.mu.RUnlock()
+	slices.Sort(names)
+	return names
+}
+
+// Get retrieves the stored canonical metadata and lock state for itemID.
+func (s *Service) Get(ctx context.Context, itemID int64) (StoredMetadata, error) {
+	if err := s.ensureRepo(); err != nil {
+		return StoredMetadata{}, err
+	}
+	return s.repo.Get(ctx, itemID)
+}
+
+// ImportReader decodes an external or native metadata stream via codecName,
+// merges it onto existing canonical metadata respecting locked_fields, persists
+// the result, and publishes a catalog delta event.
+func (s *Service) ImportReader(
+	ctx context.Context,
+	itemID int64,
+	codecName string,
+	r io.Reader,
+) (StoredMetadata, error) {
+	if err := ctx.Err(); err != nil {
+		return StoredMetadata{}, err
+	}
+	if itemID <= 0 {
+		return StoredMetadata{}, ErrInvalidItemID
+	}
+	if err := s.ensureRepo(); err != nil {
+		return StoredMetadata{}, err
+	}
+
+	codec, ok := s.registry.Get(codecName)
+	if !ok {
+		return StoredMetadata{}, fmt.Errorf("%w: %q", metacodec.ErrUnknownCodec, codecName)
+	}
+
+	incoming, err := codec.Decode(r)
+	if err != nil {
+		return StoredMetadata{}, err
+	}
+
+	existing, err := s.loadOrEmpty(ctx, itemID)
+	if err != nil {
+		return StoredMetadata{}, err
+	}
+
+	merged := metacodec.ApplyWithLocks(existing.Canonical, incoming, existing.LockedFields)
+	stored, err := s.repo.Save(ctx, itemID, merged, existing.LockedFields)
+	if err != nil {
+		return StoredMetadata{}, err
+	}
+
+	s.publishDelta(ctx, stored, "import")
+	return stored, nil
+}
+
+type sidecarMetadataCandidate struct {
+	relPath   string
+	codecName string
+}
+
+type sidecarArtworkSlot struct {
+	slot       string
+	candidates []string
+}
+
+// ImportSidecar discovers adjacent metadata (.goby.json preferred over .nfo)
+// and artwork (poster/backdrop) files strictly read-only from backend.
+// Artwork bytes are validated via magic-header inspection and committed to
+// blob.Store before persisting their SHA-256 blob keys into Repository.
+func (s *Service) ImportSidecar(
+	ctx context.Context,
+	itemID int64,
+	backend storage.Backend,
+	mediaRelPath string,
+) (StoredMetadata, error) {
+	if err := ctx.Err(); err != nil {
+		return StoredMetadata{}, err
+	}
+	if itemID <= 0 {
+		return StoredMetadata{}, ErrInvalidItemID
+	}
+	if err := s.ensureRepo(); err != nil {
+		return StoredMetadata{}, err
+	}
+	if backend == nil {
+		return StoredMetadata{}, errors.New("metadata: nil storage backend")
+	}
+
+	cleanPath, err := storage.CleanRelPath(mediaRelPath)
+	if err != nil {
+		return StoredMetadata{}, err
+	}
+
+	existing, err := s.loadOrEmpty(ctx, itemID)
+	if err != nil {
+		return StoredMetadata{}, err
+	}
+
+	dir := path.Dir(cleanPath)
+	if dir == "." {
+		dir = ""
+	}
+	ext := path.Ext(cleanPath)
+	stem := strings.TrimSuffix(cleanPath, ext)
+
+	metaCandidates := []sidecarMetadataCandidate{
+		{relPath: stem + ".goby.json", codecName: "goby"},
+		{relPath: joinRel(dir, "metadata.goby.json"), codecName: "goby"},
+		{relPath: stem + ".nfo", codecName: "emby_nfo"},
+		{relPath: joinRel(dir, "movie.nfo"), codecName: "emby_nfo"},
+		{relPath: joinRel(dir, "tvshow.nfo"), codecName: "emby_nfo"},
+		{relPath: joinRel(dir, "season.nfo"), codecName: "emby_nfo"},
+	}
+
+	var (
+		incoming      metacodec.CanonicalMetadata
+		foundMetadata bool
+	)
+	for _, cand := range metaCandidates {
+		exists, err := sidecarFileExists(ctx, backend, cand.relPath)
+		if err != nil {
+			return StoredMetadata{}, err
+		}
+		if !exists {
+			continue
+		}
+		codec, ok := s.registry.Get(cand.codecName)
+		if !ok {
+			return StoredMetadata{}, fmt.Errorf("%w: %q", metacodec.ErrUnknownCodec, cand.codecName)
+		}
+		rc, err := backend.OpenRange(ctx, cand.relPath, 0, 0)
+		if err != nil {
+			return StoredMetadata{}, fmt.Errorf("metadata: open sidecar %q: %w", cand.relPath, err)
+		}
+		decoded, decErr := codec.Decode(rc)
+		_ = rc.Close()
+		if decErr != nil {
+			return StoredMetadata{}, fmt.Errorf("metadata: decode sidecar %q: %w", cand.relPath, decErr)
+		}
+		incoming = decoded
+		foundMetadata = true
+		break
+	}
+
+	artworkSlots := []sidecarArtworkSlot{
+		{
+			slot: "poster",
+			candidates: []string{
+				stem + "-poster.jpg",
+				stem + "-poster.jpeg",
+				stem + "-poster.png",
+				stem + "-poster.webp",
+				joinRel(dir, "poster.jpg"),
+				joinRel(dir, "poster.jpeg"),
+				joinRel(dir, "poster.png"),
+				joinRel(dir, "poster.webp"),
+				joinRel(dir, "folder.jpg"),
+				joinRel(dir, "folder.png"),
+			},
+		},
+		{
+			slot: "backdrop",
+			candidates: []string{
+				stem + "-backdrop.jpg",
+				stem + "-backdrop.jpeg",
+				stem + "-backdrop.png",
+				stem + "-backdrop.webp",
+				stem + "-fanart.jpg",
+				stem + "-fanart.png",
+				joinRel(dir, "backdrop.jpg"),
+				joinRel(dir, "backdrop.jpeg"),
+				joinRel(dir, "backdrop.png"),
+				joinRel(dir, "backdrop.webp"),
+				joinRel(dir, "fanart.jpg"),
+				joinRel(dir, "fanart.png"),
+			},
+		},
+	}
+
+	// Read and validate all discovered sidecar artwork before committing any
+	// blobs or repository state.
+	rawArtwork := make(map[string][]byte)
+	for _, slotDef := range artworkSlots {
+		for _, candPath := range slotDef.candidates {
+			exists, err := sidecarFileExists(ctx, backend, candPath)
+			if err != nil {
+				return StoredMetadata{}, err
+			}
+			if !exists {
+				continue
+			}
+			raw, err := readBoundedSidecar(ctx, backend, candPath, maxArtworkBytes)
+			if err != nil {
+				return StoredMetadata{}, fmt.Errorf("metadata: read artwork %q: %w", candPath, err)
+			}
+			if _, err := DetectImageFormat(raw); err != nil {
+				return StoredMetadata{}, fmt.Errorf("metadata: artwork %q: %w", candPath, err)
+			}
+			rawArtwork[slotDef.slot] = raw
+			break
+		}
+	}
+
+	if !foundMetadata && len(rawArtwork) == 0 {
+		return StoredMetadata{}, fmt.Errorf("%w: no sidecars adjacent to %q", ErrNotFound, cleanPath)
+	}
+
+	// Write-before-commit: store validated artwork into blob.Store before saving
+	// the blob keys into the repository.
+	if len(rawArtwork) > 0 && !isFieldLocked(existing.LockedFields, "artwork") {
+		if s.blobs == nil {
+			return StoredMetadata{}, errors.New("metadata: nil blob store")
+		}
+		if incoming.Artwork == nil {
+			incoming.Artwork = make(map[string]string, len(rawArtwork))
+		}
+		for _, slot := range sortedMapKeys(rawArtwork) {
+			key, _, err := s.blobs.Put(ctx, bytes.NewReader(rawArtwork[slot]))
+			if err != nil {
+				return StoredMetadata{}, fmt.Errorf("metadata: store artwork %q: %w", slot, err)
+			}
+			incoming.Artwork[slot] = key
+		}
+	}
+
+	merged := metacodec.ApplyWithLocks(existing.Canonical, incoming, existing.LockedFields)
+	stored, err := s.repo.Save(ctx, itemID, merged, existing.LockedFields)
+	if err != nil {
+		return StoredMetadata{}, err
+	}
+
+	s.publishDelta(ctx, stored, "sidecar")
+	return stored, nil
+}
+
+// UpdateManual applies an administrator's manual metadata edit and appends
+// locked fields so subsequent imports or scrapes cannot overwrite them.
+// When lockFields is non-empty, those field names are added to locked_fields;
+// when lockFields is empty, all non-zero fields set in patch are automatically
+// locked.
+func (s *Service) UpdateManual(
+	ctx context.Context,
+	itemID int64,
+	patch metacodec.CanonicalMetadata,
+	lockFields []string,
+) (StoredMetadata, error) {
+	if err := ctx.Err(); err != nil {
+		return StoredMetadata{}, err
+	}
+	if itemID <= 0 {
+		return StoredMetadata{}, ErrInvalidItemID
+	}
+	if err := s.ensureRepo(); err != nil {
+		return StoredMetadata{}, err
+	}
+
+	existing, err := s.loadOrEmpty(ctx, itemID)
+	if err != nil {
+		return StoredMetadata{}, err
+	}
+
+	// Admin edits intentionally override existing locks.
+	merged := metacodec.ApplyWithLocks(existing.Canonical, patch, nil)
+
+	toLock := lockFields
+	if len(toLock) == 0 {
+		toLock = editedFieldsFromPatch(patch)
+	}
+	combinedLocks := make([]string, 0, len(existing.LockedFields)+len(toLock))
+	combinedLocks = append(combinedLocks, existing.LockedFields...)
+	combinedLocks = append(combinedLocks, toLock...)
+
+	stored, err := s.repo.Save(ctx, itemID, merged, combinedLocks)
+	if err != nil {
+		return StoredMetadata{}, err
+	}
+
+	s.publishDelta(ctx, stored, "manual_update")
+	return stored, nil
+}
+
+// UnlockFields removes the specified fields from itemID's locked_fields list
+// so future imports and scrapes may update them again.
+func (s *Service) UnlockFields(ctx context.Context, itemID int64, fields []string) (StoredMetadata, error) {
+	if err := ctx.Err(); err != nil {
+		return StoredMetadata{}, err
+	}
+	if itemID <= 0 {
+		return StoredMetadata{}, ErrInvalidItemID
+	}
+	if err := s.ensureRepo(); err != nil {
+		return StoredMetadata{}, err
+	}
+
+	existing, err := s.repo.Get(ctx, itemID)
+	if err != nil {
+		return StoredMetadata{}, err
+	}
+
+	remove := make(map[string]struct{}, len(fields))
+	for _, f := range fields {
+		if norm := normalizeFieldName(f); norm != "" {
+			remove[norm] = struct{}{}
+		}
+	}
+
+	remaining := make([]string, 0, len(existing.LockedFields))
+	for _, f := range existing.LockedFields {
+		if _, drop := remove[normalizeFieldName(f)]; !drop {
+			remaining = append(remaining, f)
+		}
+	}
+
+	stored, err := s.repo.Save(ctx, itemID, existing.Canonical, remaining)
+	if err != nil {
+		return StoredMetadata{}, err
+	}
+
+	s.publishDelta(ctx, stored, "unlock")
+	return stored, nil
+}
+
+// ExportItem encodes itemID's canonical metadata to w using the named codec
+// ("goby", "emby_nfo", "plex", or any registered custom codec).
+func (s *Service) ExportItem(ctx context.Context, itemID int64, codecName string, w io.Writer) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if itemID <= 0 {
+		return ErrInvalidItemID
+	}
+	if w == nil {
+		return errors.New("metadata: nil writer")
+	}
+	if err := s.ensureRepo(); err != nil {
+		return err
+	}
+
+	codec, ok := s.registry.Get(codecName)
+	if !ok {
+		return fmt.Errorf("%w: %q", metacodec.ErrUnknownCodec, codecName)
+	}
+
+	stored, err := s.repo.Get(ctx, itemID)
+	if err != nil {
+		return err
+	}
+	return codec.Encode(w, stored.Canonical)
+}
+
+// ExportLibraryArchive writes a portable .tar.gz archive containing a
+// manifest.json and one encoded metadata document per item in libraryID.
+// Media source roots are never accessed or mutated.
+func (s *Service) ExportLibraryArchive(
+	ctx context.Context,
+	libraryID int64,
+	codecName string,
+	w io.Writer,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if w == nil {
+		return errors.New("metadata: nil writer")
+	}
+	if err := s.ensureRepo(); err != nil {
+		return err
+	}
+
+	codec, ok := s.registry.Get(codecName)
+	if !ok {
+		return fmt.Errorf("%w: %q", metacodec.ErrUnknownCodec, codecName)
+	}
+
+	items, err := s.repo.ListByLibrary(ctx, libraryID)
+	if err != nil {
+		return err
+	}
+
+	ext := archiveExtensionForCodec(codec.Name())
+	now := time.Now().UTC()
+
+	type encodedEntry struct {
+		path    string
+		modTime time.Time
+		payload []byte
+	}
+	entries := make([]encodedEntry, 0, len(items))
+	manifest := ArchiveManifest{
+		Format:     ArchiveFormatTag,
+		LibraryID:  libraryID,
+		Codec:      codec.Name(),
+		ItemCount:  len(items),
+		ExportedAt: now,
+		Items:      make([]ArchiveManifestItem, 0, len(items)),
+	}
+
+	for _, item := range items {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var buf bytes.Buffer
+		if err := codec.Encode(&buf, item.Canonical); err != nil {
+			return fmt.Errorf("metadata: encode item %d with %q: %w", item.ItemID, codec.Name(), err)
+		}
+		entryPath := fmt.Sprintf("items/%d%s", item.ItemID, ext)
+		modTime := item.UpdatedAt
+		if modTime.IsZero() {
+			modTime = now
+		}
+		entries = append(entries, encodedEntry{
+			path:    entryPath,
+			modTime: modTime.UTC(),
+			payload: buf.Bytes(),
+		})
+		manifest.Items = append(manifest.Items, ArchiveManifestItem{
+			ItemID: item.ItemID,
+			Path:   entryPath,
+			Kind:   item.Canonical.Kind,
+			Title:  item.Canonical.Title,
+		})
+	}
+
+	manifestBytes, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return fmt.Errorf("metadata: marshal archive manifest: %w", err)
+	}
+	manifestBytes = append(manifestBytes, '\n')
+
+	gzw := gzip.NewWriter(w)
+	tw := tar.NewWriter(gzw)
+
+	if err := writeTarEntry(tw, "manifest.json", now, manifestBytes); err != nil {
+		_ = tw.Close()
+		_ = gzw.Close()
+		return err
+	}
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			_ = tw.Close()
+			_ = gzw.Close()
+			return err
+		}
+		if err := writeTarEntry(tw, entry.path, entry.modTime, entry.payload); err != nil {
+			_ = tw.Close()
+			_ = gzw.Close()
+			return err
+		}
+	}
+
+	if err := tw.Close(); err != nil {
+		_ = gzw.Close()
+		return fmt.Errorf("metadata: close tar archive: %w", err)
+	}
+	if err := gzw.Close(); err != nil {
+		return fmt.Errorf("metadata: close gzip archive: %w", err)
+	}
+	return nil
+}
+
+// RunScraper invokes the named built-in scraper, validates all returned artwork
+// bytes via magic-header checks, writes validated artwork into blob.Store
+// (write-before-commit), merges metadata respecting locked_fields, persists the
+// result, and publishes a catalog delta event.
+func (s *Service) RunScraper(
+	ctx context.Context,
+	itemID int64,
+	scraperName string,
+	req ScrapeRequest,
+) (StoredMetadata, error) {
+	if err := ctx.Err(); err != nil {
+		return StoredMetadata{}, err
+	}
+	if itemID <= 0 {
+		return StoredMetadata{}, ErrInvalidItemID
+	}
+	if err := s.ensureRepo(); err != nil {
+		return StoredMetadata{}, err
+	}
+
+	key := strings.ToLower(strings.TrimSpace(scraperName))
+	s.mu.RLock()
+	scraper, ok := s.scrapers[key]
+	s.mu.RUnlock()
+	if !ok {
+		return StoredMetadata{}, fmt.Errorf("%w: %q", ErrUnknownScraper, scraperName)
+	}
+
+	existing, err := s.loadOrEmpty(ctx, itemID)
+	if err != nil {
+		return StoredMetadata{}, err
+	}
+
+	if req.ItemID == 0 {
+		req.ItemID = itemID
+	}
+	if req.Kind == "" {
+		req.Kind = existing.Canonical.Kind
+	}
+	if req.Title == "" {
+		req.Title = existing.Canonical.Title
+	}
+	if req.ReleaseYear == 0 {
+		req.ReleaseYear = existing.Canonical.ReleaseYear
+	}
+	if len(req.ExternalIDs) == 0 && len(existing.Canonical.ExternalIDs) > 0 {
+		req.ExternalIDs = maps.Clone(existing.Canonical.ExternalIDs)
+	}
+
+	incoming, rawArtwork, err := scraper.Fetch(ctx, req)
+	if err != nil {
+		return StoredMetadata{}, fmt.Errorf("metadata: scraper %q: %w", scraper.Name(), err)
+	}
+
+	// Validate every artwork payload before committing any blob so malformed or
+	// spoofed artwork fails atomically without leaving orphaned blobs.
+	slots := sortedMapKeys(rawArtwork)
+	for _, slot := range slots {
+		data := rawArtwork[slot]
+		if int64(len(data)) > maxArtworkBytes {
+			return StoredMetadata{}, fmt.Errorf("metadata: scraper %q artwork %q exceeds %d bytes", scraper.Name(), slot, maxArtworkBytes)
+		}
+		if _, err := DetectImageFormat(data); err != nil {
+			return StoredMetadata{}, fmt.Errorf("metadata: scraper %q artwork %q: %w", scraper.Name(), slot, err)
+		}
+	}
+
+	if len(slots) > 0 && !isFieldLocked(existing.LockedFields, "artwork") {
+		if s.blobs == nil {
+			return StoredMetadata{}, errors.New("metadata: nil blob store")
+		}
+		if incoming.Artwork == nil {
+			incoming.Artwork = make(map[string]string, len(slots))
+		}
+		for _, slot := range slots {
+			normSlot := strings.ToLower(strings.TrimSpace(slot))
+			if normSlot == "" {
+				continue
+			}
+			blobKey, _, err := s.blobs.Put(ctx, bytes.NewReader(rawArtwork[slot]))
+			if err != nil {
+				return StoredMetadata{}, fmt.Errorf("metadata: store scraper artwork %q: %w", normSlot, err)
+			}
+			incoming.Artwork[normSlot] = blobKey
+		}
+	}
+
+	prepared, err := prepareCanonicalDoc(incoming)
+	if err != nil {
+		return StoredMetadata{}, err
+	}
+
+	merged := metacodec.ApplyWithLocks(existing.Canonical, prepared, existing.LockedFields)
+	stored, err := s.repo.Save(ctx, itemID, merged, existing.LockedFields)
+	if err != nil {
+		return StoredMetadata{}, err
+	}
+
+	s.publishDelta(ctx, stored, "scrape")
+	return stored, nil
+}
+
+// DetectImageFormat validates magic bytes and returns "jpeg", "png", or "webp".
+// Any other header returns ErrInvalidImage.
+func DetectImageFormat(data []byte) (string, error) {
+	if len(data) >= len(jpegMagic) && bytes.Equal(data[:len(jpegMagic)], jpegMagic) {
+		return "jpeg", nil
+	}
+	if len(data) >= len(pngMagic) && bytes.Equal(data[:len(pngMagic)], pngMagic) {
+		return "png", nil
+	}
+	if len(data) >= 12 && bytes.Equal(data[0:4], riffMagic) && bytes.Equal(data[8:12], webpMagic) {
+		return "webp", nil
+	}
+	return "", fmt.Errorf("%w: expected JPEG, PNG, or WebP magic header", ErrInvalidImage)
+}
+
+func (s *Service) ensureRepo() error {
+	if s == nil || s.repo == nil {
+		return errors.New("metadata: nil repository")
+	}
+	return nil
+}
+
+func (s *Service) loadOrEmpty(ctx context.Context, itemID int64) (StoredMetadata, error) {
+	existing, err := s.repo.Get(ctx, itemID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return StoredMetadata{ItemID: itemID}, nil
+		}
+		return StoredMetadata{}, err
+	}
+	return existing, nil
+}
+
+func (s *Service) publishDelta(ctx context.Context, stored StoredMetadata, reason string) {
+	if s.bus == nil {
+		return
+	}
+	_ = s.bus.Publish(ctx, bus.TopicCatalogDelta, CatalogDeltaEvent{
+		LibraryID: stored.LibraryID,
+		ItemID:    stored.ItemID,
+		Reason:    reason,
+	})
+}
+
+func sidecarFileExists(ctx context.Context, backend storage.Backend, relPath string) (bool, error) {
+	entry, err := backend.Stat(ctx, relPath)
+	if err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	return !entry.IsDir, nil
+}
+
+func readBoundedSidecar(ctx context.Context, backend storage.Backend, relPath string, limit int64) ([]byte, error) {
+	rc, err := backend.OpenRange(ctx, relPath, 0, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rc.Close() }()
+
+	data, err := io.ReadAll(io.LimitReader(rc, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("file exceeds %d byte limit", limit)
+	}
+	return data, nil
+}
+
+func joinRel(dir, name string) string {
+	if dir == "" {
+		return name
+	}
+	return dir + "/" + name
+}
+
+func isFieldLocked(lockedFields []string, field string) bool {
+	target := normalizeFieldName(field)
+	for _, f := range lockedFields {
+		if normalizeFieldName(f) == target {
+			return true
+		}
+	}
+	return false
+}
+
+func editedFieldsFromPatch(patch metacodec.CanonicalMetadata) []string {
+	var fields []string
+	if patch.Kind != "" {
+		fields = append(fields, "kind")
+	}
+	if patch.CanonicalKey != "" {
+		fields = append(fields, "canonical_key")
+	}
+	if patch.Title != "" {
+		fields = append(fields, "title")
+	}
+	if patch.SortTitle != "" {
+		fields = append(fields, "sort_title")
+	}
+	if patch.OriginalTitle != "" {
+		fields = append(fields, "original_title")
+	}
+	if patch.Overview != "" {
+		fields = append(fields, "overview")
+	}
+	if patch.Tagline != "" {
+		fields = append(fields, "tagline")
+	}
+	if patch.ReleaseYear != 0 {
+		fields = append(fields, "release_year")
+	}
+	if patch.PremiereDate != "" {
+		fields = append(fields, "premiere_date")
+	}
+	if patch.ParentalRating != "" {
+		fields = append(fields, "parental_rating")
+	}
+	if patch.CommunityRating != 0 {
+		fields = append(fields, "community_rating")
+	}
+	if len(patch.Orderings) > 0 {
+		fields = append(fields, "orderings")
+	}
+	if len(patch.Genres) > 0 {
+		fields = append(fields, "genres")
+	}
+	if len(patch.Tags) > 0 {
+		fields = append(fields, "tags")
+	}
+	if len(patch.Studios) > 0 {
+		fields = append(fields, "studios")
+	}
+	if len(patch.ExternalIDs) > 0 {
+		fields = append(fields, "external_ids")
+	}
+	if len(patch.Ratings) > 0 {
+		fields = append(fields, "ratings")
+	}
+	if len(patch.Entities) > 0 {
+		fields = append(fields, "entities")
+	}
+	if len(patch.Artwork) > 0 {
+		fields = append(fields, "artwork")
+	}
+	if len(patch.Extra) > 0 {
+		fields = append(fields, "extra")
+	}
+	return fields
+}
+
+func archiveExtensionForCodec(codecName string) string {
+	switch strings.ToLower(strings.TrimSpace(codecName)) {
+	case "goby":
+		return ".goby.json"
+	case "emby_nfo":
+		return ".nfo"
+	case "plex":
+		return ".plex.json"
+	default:
+		safe := strings.Map(func(r rune) rune {
+			if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+				return r
+			}
+			return '_'
+		}, strings.ToLower(strings.TrimSpace(codecName)))
+		if safe == "" {
+			safe = "meta"
+		}
+		return "." + safe + ".meta"
+	}
+}
+
+func writeTarEntry(tw *tar.Writer, name string, modTime time.Time, payload []byte) error {
+	hdr := &tar.Header{
+		Name:    name,
+		Mode:    0o644,
+		Size:    int64(len(payload)),
+		ModTime: modTime,
+	}
+	if err := tw.WriteHeader(hdr); err != nil {
+		return fmt.Errorf("metadata: write tar header %q: %w", name, err)
+	}
+	if _, err := tw.Write(payload); err != nil {
+		return fmt.Errorf("metadata: write tar body %q: %w", name, err)
+	}
+	return nil
+}
+
+func sortedMapKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}

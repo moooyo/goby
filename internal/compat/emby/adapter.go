@@ -1,0 +1,741 @@
+package emby
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/moooyo/goby/internal/compat"
+	"github.com/moooyo/goby/internal/core/catalog"
+	"github.com/moooyo/goby/internal/core/identity"
+	"github.com/moooyo/goby/internal/core/playstate"
+	"github.com/moooyo/goby/internal/kernel/idcodec"
+	"github.com/moooyo/goby/internal/kernel/ticket"
+	"github.com/moooyo/goby/internal/mediaplane"
+	"github.com/moooyo/goby/internal/platform/bus"
+)
+
+const (
+	// DefaultListenAddr is the standard Emby HTTP listen address.
+	DefaultListenAddr = ":8096"
+
+	// DefaultVersion is the advertised Emby-compatible server version string.
+	DefaultVersion = "4.8.10.0"
+
+	// TicksPerMillisecond converts canonical millisecond timestamps/durations to
+	// Emby's 100-nanosecond tick unit (1 ms = 10,000 ticks) exclusively at the edge.
+	TicksPerMillisecond int64 = 10_000
+
+	// topicEmbyRemoteControl keeps Emby-specific remote-control capabilities and
+	// playback commands strictly inside internal/compat/emby over the event bus.
+	topicEmbyRemoteControl bus.Topic = "goby_emby_remote_control"
+)
+
+// Config configures the first-class Emby playback & consumption protocol adapter.
+type Config struct {
+	ServerID   string
+	ServerName string
+	Version    string
+	ListenAddr string
+	TicketTTL  time.Duration
+
+	Identity   *identity.Service
+	Catalog    *catalog.Service
+	Playstate  *playstate.Service
+	MediaPlane *mediaplane.Service
+	Bus        bus.Bus
+	Now        func() time.Time
+}
+
+// Adapter implements compat.Adapter for the Emby playback & consumption protocol.
+// Legacy Emby administration, plugin, and server-management endpoints are
+// intentionally excluded (handled exclusively by Goby's native /admin/v1).
+type Adapter struct {
+	serverID   string
+	serverName string
+	version    string
+	listenAddr string
+	ticketTTL  time.Duration
+
+	identity   *identity.Service
+	catalog    *catalog.Service
+	playstate  *playstate.Service
+	mediaPlane *mediaplane.Service
+	eventBus   bus.Bus
+	now        func() time.Time
+
+	handler http.Handler
+
+	// Emby-local remote-control capability and command tracking (never enters Core).
+	remoteMu   sync.RWMutex
+	remoteCaps map[int64]sessionCapabilities
+
+	busMu   sync.Mutex
+	unsubRC func()
+}
+
+var _ compat.Adapter = (*Adapter)(nil)
+
+type sessionCapabilities struct {
+	SessionID             int64    `json:"session_id"`
+	UserID                int64    `json:"user_id"`
+	Client                string   `json:"client,omitempty"`
+	DeviceID              string   `json:"device_id,omitempty"`
+	DeviceName            string   `json:"device_name,omitempty"`
+	SupportsMediaControl  bool     `json:"supports_media_control"`
+	PlayableMediaTypes    []string `json:"playable_media_types,omitempty"`
+	SupportedCommands     []string `json:"supported_commands,omitempty"`
+	UpdatedAtUnix         int64    `json:"updated_at_unix"`
+}
+
+type remoteControlBusMsg struct {
+	Kind         string               `json:"kind"` // "capabilities" | "command"
+	Capabilities *sessionCapabilities `json:"capabilities,omitempty"`
+	SessionID    int64                `json:"session_id,omitempty"`
+	Command      string               `json:"command,omitempty"`
+}
+
+// NewAdapter constructs an Emby consumption protocol adapter.
+func NewAdapter(cfg Config) *Adapter {
+	serverID := strings.TrimSpace(cfg.ServerID)
+	if serverID == "" {
+		serverID = idcodec.EncodeHex32(1)
+	}
+	serverName := strings.TrimSpace(cfg.ServerName)
+	if serverName == "" {
+		serverName = "Goby"
+	}
+	version := strings.TrimSpace(cfg.Version)
+	if version == "" {
+		version = DefaultVersion
+	}
+	listenAddr := strings.TrimSpace(cfg.ListenAddr)
+	if listenAddr == "" {
+		listenAddr = DefaultListenAddr
+	}
+	ticketTTL := cfg.TicketTTL
+	if ticketTTL <= 0 {
+		ticketTTL = ticket.DefaultTTL
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	a := &Adapter{
+		serverID:   serverID,
+		serverName: serverName,
+		version:    version,
+		listenAddr: listenAddr,
+		ticketTTL:  ticketTTL,
+		identity:   cfg.Identity,
+		catalog:    cfg.Catalog,
+		playstate:  cfg.Playstate,
+		mediaPlane: cfg.MediaPlane,
+		eventBus:   cfg.Bus,
+		now:        nowFn,
+		remoteCaps: make(map[int64]sessionCapabilities),
+	}
+	a.handler = a.buildHandler()
+	return a
+}
+
+// Name returns the unique protocol adapter name ("emby").
+func (a *Adapter) Name() string { return "emby" }
+
+// DefaultListenAddr returns the default HTTP bind address (":8096").
+func (a *Adapter) DefaultListenAddr() string { return a.listenAddr }
+
+// Handler returns the HTTP handler serving Emby consumption routes (plus direct
+// /media/v1/ ticketed delivery when MediaPlane is configured).
+func (a *Adapter) Handler() http.Handler { return a.handler }
+
+// Start attaches Emby-local event-bus subscriptions for remote-control signaling.
+func (a *Adapter) Start(_ context.Context) error {
+	if a.eventBus == nil {
+		return nil
+	}
+	a.busMu.Lock()
+	defer a.busMu.Unlock()
+	if a.unsubRC != nil {
+		return nil
+	}
+	a.unsubRC = a.eventBus.Subscribe(topicEmbyRemoteControl, func(_ context.Context, ev bus.Event) {
+		var msg remoteControlBusMsg
+		if err := json.Unmarshal(ev.Payload, &msg); err != nil {
+			return
+		}
+		if msg.Kind == "capabilities" && msg.Capabilities != nil && msg.Capabilities.SessionID > 0 {
+			a.remoteMu.Lock()
+			a.remoteCaps[msg.Capabilities.SessionID] = *msg.Capabilities
+			a.remoteMu.Unlock()
+		}
+	})
+	return nil
+}
+
+// Close detaches any event-bus subscriptions owned by the adapter.
+func (a *Adapter) Close() error {
+	a.busMu.Lock()
+	unsub := a.unsubRC
+	a.unsubRC = nil
+	a.busMu.Unlock()
+	if unsub != nil {
+		unsub()
+	}
+	return nil
+}
+
+func (a *Adapter) buildHandler() http.Handler {
+	mux := http.NewServeMux()
+
+	// Public identification & authentication.
+	mux.HandleFunc("GET /emby/system/info/public", a.handleSystemInfoPublic)
+	mux.HandleFunc("POST /emby/users/authenticatebyname", a.handleAuthenticateByName)
+
+	// Catalog & browse consumption endpoints (authenticated).
+	mux.Handle("GET /emby/users/{userId}/views", a.requireAuth(a.handleUserViews))
+	mux.Handle("GET /emby/users/{userId}/items/latest", a.requireAuth(a.handleUserItemsLatest))
+	mux.Handle("GET /emby/users/{userId}/items/resume", a.requireAuth(a.handleUserItemsResume))
+	mux.Handle("GET /emby/shows/nextup", a.requireAuth(a.handleShowsNextUp))
+	mux.Handle("GET /emby/users/{userId}/items", a.requireAuth(a.handleUserItems))
+	mux.Handle("GET /emby/users/{userId}/items/{itemId}", a.requireAuth(a.handleUserItemDetail))
+	mux.Handle("GET /emby/shows/{seriesId}/seasons", a.requireAuth(a.handleShowSeasons))
+	mux.Handle("GET /emby/shows/{seriesId}/episodes", a.requireAuth(a.handleShowEpisodes))
+	mux.Handle("GET /emby/search/hints", a.requireAuth(a.handleSearchHints))
+
+	// Playback negotiation & in-process zero-copy mediaplane delegation.
+	mux.Handle("POST /emby/items/{itemId}/playbackinfo", a.requireAuth(a.handlePlaybackInfo))
+	mux.Handle("GET /emby/items/{itemId}/playbackinfo", a.requireAuth(a.handlePlaybackInfo))
+	mux.Handle("GET /emby/videos/{itemId}/{streamFile}", a.requireAuth(a.handleVideoStream))
+	mux.HandleFunc("GET /emby/items/{itemId}/images/{imageType}", a.handleItemImage)
+	mux.HandleFunc("GET /emby/items/{itemId}/images/{imageType}/{imageIndex}", a.handleItemImage)
+
+	// Playstate write-through & active sessions.
+	mux.Handle("POST /emby/sessions/playing", a.requireAuth(a.handleSessionPlaying))
+	mux.Handle("POST /emby/sessions/playing/progress", a.requireAuth(a.handleSessionPlayingProgress))
+	mux.Handle("POST /emby/sessions/playing/stopped", a.requireAuth(a.handleSessionPlayingStopped))
+	mux.Handle("POST /emby/users/{userId}/playeditems/{itemId}", a.requireAuth(a.handleMarkPlayed))
+	mux.Handle("DELETE /emby/users/{userId}/playeditems/{itemId}", a.requireAuth(a.handleUnmarkPlayed))
+	mux.Handle("POST /emby/users/{userId}/favoriteitems/{itemId}", a.requireAuth(a.handleMarkFavorite))
+	mux.Handle("DELETE /emby/users/{userId}/favoriteitems/{itemId}", a.requireAuth(a.handleUnmarkFavorite))
+	mux.Handle("GET /emby/sessions", a.requireAuth(a.handleGetSessions))
+	mux.Handle("POST /emby/sessions/capabilities", a.requireAuth(a.handlePostCapabilities))
+	mux.Handle("POST /emby/sessions/capabilities/full", a.requireAuth(a.handlePostCapabilities))
+	mux.Handle("POST /emby/sessions/{sessionId}/playing/{command}", a.requireAuth(a.handleRemotePlayCommand))
+
+	var mpHandler http.Handler
+	if a.mediaPlane != nil {
+		mpHandler = a.mediaPlane.Handler()
+	}
+
+	return canonicalizeEmbyPath(mux, mpHandler)
+}
+
+// canonicalizeEmbyPath routes /media/v1/* directly to the stateless mediaplane
+// handler (preserving exact path casing and skipping Emby auth), and normalizes
+// both /emby/... and bare /... Emby paths in arbitrary casing to lowercase /emby/...
+func canonicalizeEmbyPath(embyMux, mediaPlaneHandler http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origPath := r.URL.Path
+		if strings.HasPrefix(origPath, "/media/v1/") {
+			if mediaPlaneHandler != nil {
+				mediaPlaneHandler.ServeHTTP(w, r)
+				return
+			}
+			http.NotFound(w, r)
+			return
+		}
+
+		canon := normalizeEmbyPath(origPath)
+		if canon == origPath {
+			embyMux.ServeHTTP(w, r)
+			return
+		}
+		r2 := r.Clone(r.Context())
+		u := *r.URL
+		u.Path = canon
+		u.RawPath = ""
+		r2.URL = &u
+		embyMux.ServeHTTP(w, r2)
+	})
+}
+
+func normalizeEmbyPath(p string) string {
+	if p == "" {
+		return "/emby/"
+	}
+	lower := strings.ToLower(p)
+	for strings.Contains(lower, "//") {
+		lower = strings.ReplaceAll(lower, "//", "/")
+	}
+	if !strings.HasPrefix(lower, "/") {
+		lower = "/" + lower
+	}
+	if len(lower) > 1 && strings.HasSuffix(lower, "/") {
+		lower = strings.TrimRight(lower, "/")
+	}
+	if lower == "/emby" {
+		return "/emby/"
+	}
+	if strings.HasPrefix(lower, "/emby/") {
+		return lower
+	}
+	return "/emby" + lower
+}
+
+type principalCtxKey struct{}
+
+func withPrincipal(ctx context.Context, p identity.Principal) context.Context {
+	return context.WithValue(ctx, principalCtxKey{}, p)
+}
+
+func principalFromContext(ctx context.Context) (identity.Principal, bool) {
+	p, ok := ctx.Value(principalCtxKey{}).(identity.Principal)
+	return p, ok
+}
+
+// requireAuth extracts Emby authentication tokens from X-Emby-Token,
+// X-MediaBrowser-Token, Authorization / X-Emby-Authorization MediaBrowser
+// headers, or api_key query param and resolves the Principal via identity.Service.
+func (a *Adapter) requireAuth(next http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if a.identity == nil {
+			writeEmbyError(w, http.StatusServiceUnavailable, "identity service unavailable")
+			return
+		}
+		tok := extractEmbyToken(r)
+		if tok == "" {
+			writeEmbyError(w, http.StatusUnauthorized, "missing authentication token")
+			return
+		}
+		p, err := a.identity.ResolveToken(r.Context(), tok)
+		if err != nil {
+			if errors.Is(err, identity.ErrDisabled) {
+				writeEmbyError(w, http.StatusForbidden, "user account disabled")
+				return
+			}
+			writeEmbyError(w, http.StatusUnauthorized, "invalid or expired token")
+			return
+		}
+		next(w, r.WithContext(withPrincipal(r.Context(), p)))
+	})
+}
+
+type embyAuthHeader struct {
+	Client   string
+	Device   string
+	DeviceID string
+	Version  string
+	Token    string
+}
+
+func extractEmbyToken(r *http.Request) string {
+	if tok := strings.TrimSpace(r.Header.Get("X-Emby-Token")); tok != "" {
+		return tok
+	}
+	if tok := strings.TrimSpace(r.Header.Get("X-MediaBrowser-Token")); tok != "" {
+		return tok
+	}
+	for _, hdrName := range []string{"Authorization", "X-Emby-Authorization"} {
+		if raw := strings.TrimSpace(r.Header.Get(hdrName)); raw != "" {
+			parsed := parseMediaBrowserHeader(raw)
+			if parsed.Token != "" {
+				return parsed.Token
+			}
+		}
+	}
+	q := r.URL.Query()
+	if tok := strings.TrimSpace(queryParam(q, "api_key")); tok != "" {
+		return tok
+	}
+	if tok := strings.TrimSpace(queryParam(q, "ApiKey")); tok != "" {
+		return tok
+	}
+	return ""
+}
+
+func extractClientHeader(r *http.Request) embyAuthHeader {
+	for _, hdrName := range []string{"Authorization", "X-Emby-Authorization"} {
+		if raw := strings.TrimSpace(r.Header.Get(hdrName)); raw != "" {
+			parsed := parseMediaBrowserHeader(raw)
+			if parsed.Client != "" || parsed.Device != "" || parsed.DeviceID != "" || parsed.Token != "" {
+				return parsed
+			}
+		}
+	}
+	return embyAuthHeader{}
+}
+
+// parseMediaBrowserHeader parses headers such as:
+//   MediaBrowser Client="Emby Web", Device="Chrome", DeviceId="dev-1", Version="4.8.0", Token="abc"
+func parseMediaBrowserHeader(raw string) embyAuthHeader {
+	var out embyAuthHeader
+	rest := strings.TrimSpace(raw)
+	if idx := strings.IndexByte(rest, ' '); idx > 0 {
+		scheme := strings.ToLower(rest[:idx])
+		if scheme == "mediabrowser" || scheme == "emby" {
+			rest = strings.TrimSpace(rest[idx+1:])
+		}
+	}
+
+	for len(rest) > 0 {
+		rest = strings.TrimLeft(rest, " ,\t")
+		if rest == "" {
+			break
+		}
+		eq := strings.IndexByte(rest, '=')
+		if eq <= 0 {
+			break
+		}
+		key := strings.ToLower(strings.TrimSpace(rest[:eq]))
+		rest = strings.TrimLeft(rest[eq+1:], " \t")
+		var val string
+		if len(rest) > 0 && rest[0] == '"' {
+			rest = rest[1:]
+			end := strings.IndexByte(rest, '"')
+			if end >= 0 {
+				val = rest[:end]
+				rest = rest[end+1:]
+			} else {
+				val = rest
+				rest = ""
+			}
+		} else {
+			end := strings.IndexByte(rest, ',')
+			if end >= 0 {
+				val = strings.TrimSpace(rest[:end])
+				rest = rest[end+1:]
+			} else {
+				val = strings.TrimSpace(rest)
+				rest = ""
+			}
+		}
+
+		switch key {
+		case "client":
+			out.Client = val
+		case "device":
+			out.Device = val
+		case "deviceid":
+			out.DeviceID = val
+		case "version":
+			out.Version = val
+		case "token":
+			out.Token = val
+		}
+	}
+	return out
+}
+
+// --- Public System Info & Login ---
+
+type publicSystemInfoDto struct {
+	ID              string `json:"Id"`
+	ServerName      string `json:"ServerName"`
+	Version         string `json:"Version"`
+	LocalAddress    string `json:"LocalAddress,omitempty"`
+	OperatingSystem string `json:"OperatingSystem,omitempty"`
+}
+
+func (a *Adapter) handleSystemInfoPublic(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, publicSystemInfoDto{
+		ID:              a.serverID,
+		ServerName:      a.serverName,
+		Version:         a.version,
+		OperatingSystem: "Linux",
+	})
+}
+
+type authenticateByNameRequest struct {
+	Username string `json:"Username"`
+	Pw       string `json:"Pw"`
+	Password string `json:"Password"`
+}
+
+type embyUserPolicyDto struct {
+	IsAdministrator                bool     `json:"IsAdministrator"`
+	IsDisabled                     bool     `json:"IsDisabled"`
+	EnableMediaPlayback            bool     `json:"EnableMediaPlayback"`
+	EnableAudioPlaybackTranscoding bool     `json:"EnableAudioPlaybackTranscoding"`
+	EnableVideoPlaybackTranscoding bool     `json:"EnableVideoPlaybackTranscoding"`
+	EnablePlaybackRemuxing         bool     `json:"EnablePlaybackRemuxing"`
+	EnableContentDownloading       bool     `json:"EnableContentDownloading"`
+	EnableAllFolders               bool     `json:"EnableAllFolders"`
+	EnabledFolders                 []string `json:"EnabledFolders,omitempty"`
+	RemoteClientBitrateLimit       int64    `json:"RemoteClientBitrateLimit,omitempty"`
+}
+
+type embyUserDto struct {
+	Name                  string            `json:"Name"`
+	ServerID              string            `json:"ServerId"`
+	ID                    string            `json:"Id"`
+	HasPassword           bool              `json:"HasPassword"`
+	HasConfiguredPassword bool              `json:"HasConfiguredPassword"`
+	Policy                embyUserPolicyDto `json:"Policy"`
+}
+
+type authenticationResultDto struct {
+	User        embyUserDto    `json:"User"`
+	SessionInfo sessionInfoDto `json:"SessionInfo"`
+	AccessToken string         `json:"AccessToken"`
+	ServerID    string         `json:"ServerId"`
+}
+
+func (a *Adapter) handleAuthenticateByName(w http.ResponseWriter, r *http.Request) {
+	if a.identity == nil {
+		writeEmbyError(w, http.StatusServiceUnavailable, "identity service unavailable")
+		return
+	}
+	var req authenticateByNameRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeEmbyError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	pw := req.Pw
+	if pw == "" {
+		pw = req.Password
+	}
+	hdr := extractClientHeader(r)
+	clientName := hdr.Client
+	if clientName == "" {
+		clientName = "EmbyClient"
+	}
+	deviceID := hdr.DeviceID
+	if deviceID == "" {
+		deviceID = "emby-device"
+	}
+	deviceName := hdr.Device
+	if deviceName == "" {
+		deviceName = clientName
+	}
+
+	rawToken, principal, err := a.identity.Authenticate(
+		r.Context(),
+		req.Username,
+		pw,
+		clientName,
+		deviceID,
+		"emby",
+		0,
+	)
+	if err != nil {
+		switch {
+		case errors.Is(err, identity.ErrUnauthorized):
+			writeEmbyError(w, http.StatusUnauthorized, "invalid username or password")
+		case errors.Is(err, identity.ErrDisabled):
+			writeEmbyError(w, http.StatusForbidden, "user account disabled")
+		case errors.Is(err, identity.ErrForbidden):
+			writeEmbyError(w, http.StatusForbidden, "session limit reached")
+		default:
+			writeEmbyError(w, http.StatusInternalServerError, "authentication failed")
+		}
+		return
+	}
+
+	nowStr := a.now().UTC().Format(time.RFC3339Nano)
+	resp := authenticationResultDto{
+		User: a.toEmbyUserDto(principal.User),
+		SessionInfo: sessionInfoDto{
+			ID:                    idcodec.EncodeHex32(principal.SessionID),
+			UserID:                idcodec.EncodeHex32(principal.User.ID),
+			UserName:              principal.User.Username,
+			Client:                clientName,
+			DeviceID:              deviceID,
+			DeviceName:            deviceName,
+			ServerID:              a.serverID,
+			SupportsRemoteControl: false,
+			LastActivityDate:      nowStr,
+		},
+		AccessToken: rawToken,
+		ServerID:    a.serverID,
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (a *Adapter) toEmbyUserDto(u identity.User) embyUserDto {
+	enabledFolders := make([]string, 0, len(u.AllowedLibraries))
+	for _, libID := range u.AllowedLibraries {
+		enabledFolders = append(enabledFolders, idcodec.EncodeHex32(libID))
+	}
+	return embyUserDto{
+		Name:                  u.Username,
+		ServerID:              a.serverID,
+		ID:                    idcodec.EncodeHex32(u.ID),
+		HasPassword:           true,
+		HasConfiguredPassword: true,
+		Policy: embyUserPolicyDto{
+			IsAdministrator:                u.IsAdmin(),
+			IsDisabled:                     u.Disabled,
+			EnableMediaPlayback:            !u.Disabled,
+			EnableAudioPlaybackTranscoding: u.AllowTranscode,
+			EnableVideoPlaybackTranscoding: u.AllowTranscode,
+			EnablePlaybackRemuxing:         true,
+			EnableContentDownloading:       u.AllowDownload,
+			EnableAllFolders:               u.IsAdmin(),
+			EnabledFolders:                 enabledFolders,
+			RemoteClientBitrateLimit:       u.MaxBitrateBPS,
+		},
+	}
+}
+
+// --- Edge Conversions & Shared HTTP Helpers ---
+
+func msToTicks(ms int64) int64 {
+	if ms <= 0 {
+		return 0
+	}
+	return ms * TicksPerMillisecond
+}
+
+func ticksToMS(ticks int64) int64 {
+	if ticks <= 0 {
+		return 0
+	}
+	return ticks / TicksPerMillisecond
+}
+
+func formatUnixTimestamp(ts int64) string {
+	if ts <= 0 {
+		return ""
+	}
+	if ts >= 1_000_000_000_000 {
+		return time.UnixMilli(ts).UTC().Format(time.RFC3339)
+	}
+	return time.Unix(ts, 0).UTC().Format(time.RFC3339)
+}
+
+func userAccessFromUser(u identity.User) catalog.UserAccess {
+	acc := catalog.UserAccess{
+		UserID:            u.ID,
+		AllLibraries:      u.IsAdmin(),
+		MaxParentalRating: u.MaxParentalRating,
+		BlockedTags:       u.BlockedTags,
+	}
+	if !acc.AllLibraries {
+		acc.AllowedLibraries = make(map[int64]struct{}, len(u.AllowedLibraries))
+		for _, id := range u.AllowedLibraries {
+			acc.AllowedLibraries[id] = struct{}{}
+		}
+	}
+	return acc
+}
+
+// resolveUserAccess checks that the authenticated principal is allowed to act on
+// rawUserID (matching their own ID or holding the admin role) and returns the
+// target user's catalog.UserAccess. When rawUserID is empty, it defaults to the
+// authenticated principal.
+func (a *Adapter) resolveUserAccess(ctx context.Context, principal identity.Principal, rawUserID string) (int64, catalog.UserAccess, int, string) {
+	rawUserID = strings.TrimSpace(rawUserID)
+	if rawUserID == "" {
+		return principal.User.ID, userAccessFromUser(principal.User), 0, ""
+	}
+	targetID, err := idcodec.ParseFlexibleID(rawUserID)
+	if err != nil {
+		return 0, catalog.UserAccess{}, http.StatusBadRequest, "invalid userId"
+	}
+	if targetID == principal.User.ID {
+		return targetID, userAccessFromUser(principal.User), 0, ""
+	}
+	if !principal.User.IsAdmin() {
+		return 0, catalog.UserAccess{}, http.StatusForbidden, "cannot access another user's resources"
+	}
+	if a.identity != nil {
+		if targetUser, err := a.identity.GetUser(ctx, targetID); err == nil {
+			return targetID, userAccessFromUser(targetUser), 0, ""
+		}
+	}
+	acc := userAccessFromUser(principal.User)
+	acc.UserID = targetID
+	return targetID, acc, 0, ""
+}
+
+func queryParam(q url.Values, name string) string {
+	if v := q.Get(name); v != "" {
+		return v
+	}
+	for k, vals := range q {
+		if strings.EqualFold(k, name) && len(vals) > 0 {
+			return vals[0]
+		}
+	}
+	return ""
+}
+
+func queryInt(q url.Values, name string, def int) int {
+	raw := strings.TrimSpace(queryParam(q, name))
+	if raw == "" {
+		return def
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		return def
+	}
+	return v
+}
+
+func queryInt64(q url.Values, name string, def int64) int64 {
+	raw := strings.TrimSpace(queryParam(q, name))
+	if raw == "" {
+		return def
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return def
+	}
+	return v
+}
+
+func queryBoolPtr(q url.Values, name string) *bool {
+	raw := strings.TrimSpace(queryParam(q, name))
+	if raw == "" {
+		return nil
+	}
+	b, err := strconv.ParseBool(raw)
+	if err != nil {
+		return nil
+	}
+	return &b
+}
+
+func queryIntPtr(q url.Values, name string) *int {
+	raw := strings.TrimSpace(queryParam(q, name))
+	if raw == "" {
+		return nil
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		return nil
+	}
+	return &v
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeEmbyError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]any{
+		"error":   http.StatusText(status),
+		"message": msg,
+	})
+}
+
+func writeCatalogError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, catalog.ErrNotFound):
+		writeEmbyError(w, http.StatusNotFound, "item not found")
+	case errors.Is(err, catalog.ErrForbidden):
+		writeEmbyError(w, http.StatusForbidden, "access denied")
+	default:
+		writeEmbyError(w, http.StatusInternalServerError, "catalog error")
+	}
+}

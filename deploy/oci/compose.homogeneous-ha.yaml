@@ -1,0 +1,163 @@
+# Goby Clean-Room Architecture (RFC v1.2) — Homogeneous Multi-Node HA Topology
+#
+# Three stateless/minimal components:
+#   1. postgres:    PostgreSQL 17 (normalized ~20-table OLTP + SKIP LOCKED jobs + LISTEN/NOTIFY)
+#   2. goby:        Homogeneous stateless nodes (replicas: 2; identical config, no leader role split)
+#                   Each node serves /api/v1, /admin/v1, /media/v1, optional compat/emby (:8096),
+#                   optional compat/plex (:32400), sharded CQRS index, and SKIP LOCKED background jobs.
+#   3. goby-worker: Optional stateless GPU/CPU Demux-at-Edge transcode pool (zero DB, zero media mounts)
+
+services:
+  postgres:
+    image: ${GOBY_POSTGRES_IMAGE:-postgres:17-bookworm}
+    init: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    stop_signal: SIGINT
+    stop_grace_period: 1m
+    restart: unless-stopped
+    cpus: ${GOBY_POSTGRES_CPU_LIMIT:-2.0}
+    mem_limit: ${GOBY_POSTGRES_MEMORY_LIMIT:-2g}
+    memswap_limit: ${GOBY_POSTGRES_MEMORY_LIMIT:-2g}
+    pids_limit: ${GOBY_POSTGRES_PID_LIMIT:-256}
+    environment:
+      POSTGRES_DB: ${GOBY_POSTGRES_DB:-goby}
+      POSTGRES_USER: ${GOBY_POSTGRES_USER:-goby}
+      POSTGRES_PASSWORD: ${GOBY_POSTGRES_PASSWORD:?Set a private PostgreSQL password}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    networks:
+      - goby-internal
+    volumes:
+      - type: volume
+        source: goby-pgdata
+        target: /var/lib/postgresql/data
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=67108864
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\" -h 127.0.0.1"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  goby:
+    image: ${GOBY_OCI_IMAGE:?Set the verified local Goby OCI image reference}
+    pull_policy: never
+    user: "10001:10001"
+    init: true
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_signal: SIGTERM
+    stop_grace_period: 2m
+    restart: unless-stopped
+    deploy:
+      replicas: ${GOBY_REPLICAS:-2}
+    cpus: ${GOBY_CPU_LIMIT:-2.0}
+    mem_limit: ${GOBY_MEMORY_LIMIT:-2g}
+    memswap_limit: ${GOBY_MEMORY_LIMIT:-2g}
+    pids_limit: ${GOBY_PID_LIMIT:-256}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      GOBY_LISTEN: ":8096"
+      GOBY_PLEX_LISTEN: ${GOBY_PLEX_LISTEN:-":32400"}
+      GOBY_ENABLE_EMBY: ${GOBY_ENABLE_EMBY:-"true"}
+      GOBY_ENABLE_PLEX: ${GOBY_ENABLE_PLEX:-"false"}
+      GOBY_DATABASE_URL: "postgres://${GOBY_POSTGRES_USER:-goby}:${GOBY_POSTGRES_PASSWORD:?Set a private PostgreSQL password}@postgres:5432/${GOBY_POSTGRES_DB:-goby}?sslmode=disable"
+      GOBY_TICKET_SECRET: ${GOBY_TICKET_SECRET:?Set a shared 32+ byte ticket secret}
+      GOBY_WORKER_SHARED_SECRET: ${GOBY_WORKER_SHARED_SECRET:?Set a shared 32+ byte worker HMAC secret}
+      GOBY_MEDIA_ROOT: /media
+      GOBY_BLOB_DIR: /var/lib/goby/blobs
+      GOBY_SEGCACHE_MAX_MB: ${GOBY_SEGCACHE_MAX_MB:-256}
+      GOBY_CQRS_MAX_MB: ${GOBY_CQRS_MAX_MB:-256}
+      GOBY_FFMPEG: /opt/ffmpeg/9.0.1/bin/ffmpeg
+    expose:
+      - "8096"
+      - "32400"
+    networks:
+      - goby-edge
+      - goby-internal
+    volumes:
+      - type: volume
+        source: goby-blobs
+        target: /var/lib/goby/blobs
+      - type: bind
+        source: ${GOBY_MEDIA_DIR:?Set the read-only host media directory}
+        target: /media
+        read_only: true
+        bind:
+          create_host_path: false
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=67108864,mode=0700,uid=10001,gid=10001
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8096 && printf \"GET /healthz HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n\" >&3 && head -n 1 <&3 | grep -q \"200\"'"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  goby-worker:
+    image: ${GOBY_WORKER_IMAGE:-goby-worker:local}
+    user: "10001:10001"
+    init: true
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_signal: SIGTERM
+    stop_grace_period: 1m
+    restart: unless-stopped
+    cpus: ${GOBY_WORKER_CPU_LIMIT:-4.0}
+    mem_limit: ${GOBY_WORKER_MEMORY_LIMIT:-4g}
+    memswap_limit: ${GOBY_WORKER_MEMORY_LIMIT:-4g}
+    pids_limit: ${GOBY_WORKER_PID_LIMIT:-256}
+    depends_on:
+      goby:
+        condition: service_healthy
+    environment:
+      GOBY_WORKER_ID: ${GOBY_WORKER_ID:-goby-worker-1}
+      GOBY_WORKER_CONTROL_URL: http://goby:8096
+      GOBY_WORKER_LISTEN_ADDR: ":8098"
+      GOBY_WORKER_ADVERTISE_URL: ${GOBY_WORKER_ADVERTISE_URL:-http://goby-worker:8098}
+      GOBY_WORKER_SHARED_SECRET: ${GOBY_WORKER_SHARED_SECRET:?Set a shared 32+ byte worker HMAC secret}
+      GOBY_WORKER_ENCODE_SLOTS: ${GOBY_WORKER_ENCODE_SLOTS:-4}
+      GOBY_WORKER_HEARTBEAT_INTERVAL: ${GOBY_WORKER_HEARTBEAT_INTERVAL:-10s}
+      GOBY_WORKER_DRAIN_TIMEOUT: ${GOBY_WORKER_DRAIN_TIMEOUT:-30s}
+      GOBY_WORKER_HW_BACKEND: ${GOBY_WORKER_HW_BACKEND:-software}
+      GOBY_WORKER_HW_DEVICE: ${GOBY_WORKER_HW_DEVICE:-}
+    expose:
+      - "8098"
+    networks:
+      - goby-internal
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=67108864,mode=0700,uid=10001,gid=10001
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8098 && printf \"GET /healthz HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n\" >&3 && head -n 1 <&3 | grep -q \"200\"'"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+networks:
+  goby-edge:
+    driver: bridge
+  goby-internal:
+    driver: bridge
+    internal: true
+
+volumes:
+  goby-pgdata:
+  goby-blobs:
