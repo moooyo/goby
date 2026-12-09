@@ -698,5 +698,40 @@ Workload: `2,000` seeded users (`400` hidden / `1,600` visible) + `20,000` `user
 
 - **Single-statement MVCC `cat_flags AS MATERIALIZED` pruning** (`internal/library/theme_visibility.go`, `internal/library/images_store.go`, `internal/library/media_source_playback.go`, `internal/library/media_source_revalidation.go`, `internal/library/playback_media_authorization.go`, `internal/library/policy_access.go`, `internal/library/play_sessions_fastpath.go`): evaluated `EXISTS(SELECT 1 FROM ... LIMIT 1)` once per statement snapshot in a `MATERIALIZED` CTE across batch image resolution (`imagesForItemsSingleQuerySQL`), playback negotiation (`readPlaybackMediaSourceSingleQuerySQL`), media source revalidation (`readMediaRevalidationSingleQuerySQL`), playback media authorization (`indexedPlaybackMediaSQLWithPolicy` / `directSQLWithFlagsAndParameters`), and all 8 playback session fast-path SQL statements (`play_sessions_fastpath.go`). Because `cat_flags` shares the exact MVCC snapshot of the enclosing query, linearizability is strictly preserved while eliminating hundreds of thousands of redundant per-item and per-session auxiliary index probes under concurrent multi-user load.
 
+### 15I. 50,000-Item × 2,000-User CQRS In-Memory Read Model A/B Benchmark (`2026-12-09`)
+
+Measured back-to-back on `test-env` (`12` x86\_64 cores, Linux `6.12.0`, Go `1.27.4`, ephemeral local PostgreSQL `17.12`, `pool_max_conns=32`, local synthetic fixtures, zero NAS access) against the exact same seeded database (`50,002` items: `10,000` Movies in `10,000` Folders + `250` Series + `750` Seasons + `29,000` Episodes + `2` CollectionFolders; `10,250` `item_images`; `2,001` users with `200` active Emby sessions; `200,000` `user_item_data` rows; `VACUUM ANALYZE`) toggling `GOBY_CQRS_INDEX=false` vs `GOBY_CQRS_INDEX=true` at `100` concurrent HTTP workers × `10 s` per workload (`0` errors across every run):
+
+- **Cold catalog warm-up (`50,000` docs, `1,992` English+CJK trigrams)**: **`336 ms`** (`VmRSS` `+71 MiB`).
+- **Lazy singleflight user seeding (`200` active users from `200,000` `user_item_data` rows)**: **`47 ms`** (`200` seeds, `VmRSS` `+16 MiB`).
+
+| Workload (`100` workers × `10 s`, `0` errors) | Metric | Baseline PG-Direct (`CQRS=off`) | CQRS In-Memory (`CQRS=on`) | Delta |
+| --- | --- | ---: | ---: | ---: |
+| **Emby Home Screen** (`Views`, `Resume`, `NextUp`, `Latest`) | **Throughput** | `1,513.6 rps` (`15,224` req) | **`21,204.7 rps`** (`212,114` req) | **`14.01×` (`+1,300.9%`)** |
+| | **PG CPU / req** (`PG cores`) | `5.307 ms/req` (`8.032 cores`) | **`0.131 ms/req`** (`2.775 cores`) | **`-97.5%` (`40.5×` less PG CPU)** |
+| | **Total CPU / req** (`Go + PG`) | `6.489 ms/req` (`9.822 cores`) | **`0.482 ms/req`** (`10.218 cores`) | **`-92.6%` (`13.5×` less total CPU)** |
+| | `Latest` p50 / p95 / p99 | `63.05 / 102.82 / 155.90 ms` | **`4.37 / 8.47 / 11.93 ms`** | **`-93.1%` p50 (`14.4×`)** |
+| | `NextUp` p50 / p95 / p99 | `80.33 / 122.45 / 178.47 ms` | **`4.41 / 8.51 / 12.13 ms`** | **`-94.5%` p50 (`18.2×`)** |
+| | `Resume` p50 / p95 / p99 | `61.30 / 95.37 / 162.47 ms` | **`4.34 / 8.43 / 11.96 ms`** | **`-92.9%` p50 (`14.1×`)** |
+| | `Views` p50 / p95 / p99 | `45.74 / 74.19 / 124.01 ms` | **`4.17 / 8.14 / 11.44 ms`** | **`-90.9%` p50 (`11.0×`)** |
+| | PG `items` / `user_item_data` `idx_scan` | `2,148,917` / `137,159` | **`2,177`** / **`491`** | **`-99.90%` / `-99.64%`** |
+| **Emby Search** (`SearchHints`, `ItemsSearch`, `MovieSeriesSearch`, EN + CJK) | **Throughput** | `1,909.4 rps` (`19,171` req) | **`11,117.0 rps`** (`111,253` req) | **`5.82×` (`+482.2%`)** |
+| | **PG CPU / req** (`PG cores`) | `3.765 ms/req` (`7.188 cores`) | **`0.158 ms/req`** (`1.761 cores`) | **`-95.8%` (`23.8×` less PG CPU)** |
+| | **Total CPU / req** (`Go + PG`) | `5.001 ms/req` (`9.548 cores`) | **`0.977 ms/req`** (`10.865 cores`) | **`-80.5%` (`5.12×` less total CPU)** |
+| | `ItemsSearch` p50 / p95 / p99 | `56.09 / 83.25 / 99.82 ms` | **`8.62 / 15.13 / 18.52 ms`** | **`-84.6%` p50 (`6.5×`)** |
+| | `MovieSeriesSearch` p50 / p95 / p99 | `52.09 / 78.35 / 93.35 ms` | **`8.52 / 15.10 / 18.45 ms`** | **`-83.6%` p50 (`6.1×`)** |
+| | `SearchHints` p50 / p95 / p99 | `44.96 / 69.49 / 82.38 ms` | **`8.59 / 15.13 / 18.59 ms`** | **`-80.9%` p50 (`5.2×`)** |
+| | PG `items` / `user_item_data` `idx_scan` | `731,660` / `305,031` | **`1,967`** / **`0`** | **`-99.73%` / `-100.0%`** |
+| **Native Single-RTT `/api/v1`** (`GET /api/v1/home`, `GET /api/v1/catalog/search`) | **Throughput** | `687.3 rps` (`6,968` req) | **`15,998.3 rps`** (`160,031` req) | **`23.28×` (`+2,227.7%`)** |
+| | **PG CPU / req** (`PG cores`) | `12.506 ms/req` (`8.595 cores`) | **`0.142 ms/req`** (`2.266 cores`) | **`-98.9%` (`88.1×` less PG CPU)** |
+| | **Total CPU / req** (`Go + PG`) | `14.746 ms/req` (`10.135 cores`) | **`0.659 ms/req`** (`10.542 cores`) | **`-95.5%` (`22.4×` less total CPU)** |
+| | `NativeHome` (4 sections, 1 RTT) p50 / p95 / p99 | `214.32 / 257.78 / 278.01 ms` | **`6.57 / 11.40 / 14.32 ms`** | **`-96.9%` p50 (`32.6×`)** |
+| | `NativeSearch` p50 / p95 / p99 | `73.05 / 95.58 / 105.83 ms` | **`5.28 / 9.37 / 12.02 ms`** | **`-92.8%` p50 (`13.8×`)** |
+| | PG `items` / `user_item_data` / `item_images` `idx_scan` | `2,093,248` / `231,127` / `13,104` | **`0` / `0` / `0`** | **`-100.0%`** |
+| **Process Memory** | Peak `VmRSS` (`HeapInuse`) | `97.1 – 111.9 MiB` (`25.8 – 41.5 MiB`) | **`229.3 – 237.3 MiB`** (`115.6 – 135.2 MiB`) | `+~125 MiB` for 50k index + 200 users |
+
+Key takeaway: moving Home Screen and Search off recursive PostgreSQL CTEs into Goby's lock-free `internal/catalogindex` read model with lazy singleflight user bitsets and `LISTEN/NOTIFY` coherence cut PostgreSQL CPU per request by **`23.8×` to `88.1×`**, raised end-to-end HTTP throughput by **`5.8×` to `23.3×`** with **`0` fallbacks** and **`0` errors**, and kept total memory overhead to ~`125 MiB` RSS for `50,000` indexed items + `200` active users.
+
+
 
 
