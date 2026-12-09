@@ -494,3 +494,254 @@ func TestWarmRevocationsPruneAndConcurrency(t *testing.T) {
 	stop.Store(true)
 	wg.Wait()
 }
+
+func TestTokenCacheRevalidatesAfterTTLWhenRevocationExpired(t *testing.T) {
+	ctx := context.Background()
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 10, 8, 0, 0, 0, time.UTC)
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	repo := NewMemoryRepository()
+	// Node A and Node B share the repository without a bus (or after revocation expiry).
+	nodeA := NewService(repo, nil, WithBcryptCost(bcrypt.MinCost), WithClock(clock), WithRevocationTTL(12*time.Hour+time.Minute))
+	defer nodeA.Close()
+	nodeB := NewService(repo, nil, WithBcryptCost(bcrypt.MinCost), WithClock(clock), WithRevocationTTL(12*time.Hour+time.Minute))
+	defer nodeB.Close()
+
+	if DefaultTokenCacheTTL >= DefaultRevocationTTL {
+		t.Fatalf("DefaultTokenCacheTTL (%v) must be strictly less than DefaultRevocationTTL (%v)", DefaultTokenCacheTTL, DefaultRevocationTTL)
+	}
+
+	user, err := nodeA.CreateUser(ctx, CreateUserInput{
+		Username: "frank",
+		Password: "secret",
+		Role:     RoleUser,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	// Long-lived 30-day session.
+	tokDisable, _, err := nodeA.Authenticate(ctx, "frank", "secret", "Web", "dev-1", "native", DefaultSessionTTL)
+	if err != nil {
+		t.Fatalf("Authenticate #1: %v", err)
+	}
+	tokRevoke, sessRevoke, err := nodeA.Authenticate(ctx, "frank", "secret", "TV", "dev-2", "emby", DefaultSessionTTL)
+	if err != nil {
+		t.Fatalf("Authenticate #2: %v", err)
+	}
+
+	// Populate Node B's tokenCache for both sessions.
+	if _, err := nodeB.ResolveToken(ctx, tokDisable); err != nil {
+		t.Fatalf("initial ResolveToken(tokDisable): %v", err)
+	}
+	if _, err := nodeB.ResolveToken(ctx, tokRevoke); err != nil {
+		t.Fatalf("initial ResolveToken(tokRevoke): %v", err)
+	}
+
+	// Revoke session #2 and disable user on Node A (Node B has no bus and empty RevocationCache).
+	if err := nodeA.RevokeSession(ctx, sessRevoke.SessionID); err != nil {
+		t.Fatalf("RevokeSession: %v", err)
+	}
+	if err := nodeA.DisableUser(ctx, user.ID); err != nil {
+		t.Fatalf("DisableUser: %v", err)
+	}
+
+	// Even if TouchSession runs within the TTL window, cachedUntil MUST NOT be extended.
+	advance(2 * time.Minute)
+	if _, err := nodeB.ResolveToken(ctx, tokDisable); err != nil {
+		t.Fatalf("expected cached hit before tokenCacheTTL, got %v", err)
+	}
+
+	// Advance past DefaultTokenCacheTTL (5m total) — even with empty/expired RevocationCache,
+	// Node B MUST evict the stale entry, revalidate against repo, and reject both sessions.
+	advance(DefaultTokenCacheTTL)
+	if nodeB.RevocationCache().Len() != 0 {
+		t.Fatalf("expected empty RevocationCache on Node B for this test")
+	}
+	if _, err := nodeB.ResolveToken(ctx, tokDisable); !errors.Is(err, ErrDisabled) {
+		t.Fatalf("ResolveToken(tokDisable) after tokenCacheTTL = %v, want ErrDisabled", err)
+	}
+	if _, err := nodeB.ResolveToken(ctx, tokRevoke); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("ResolveToken(tokRevoke) after tokenCacheTTL = %v, want ErrUnauthorized", err)
+	}
+
+	// Also simulate the exact 12h1m revocation-expiry resurrection scenario:
+	// Warm revocations, advance past DefaultRevocationTTL + prune, verify disabled user cannot resurrect.
+	if err := nodeB.WarmRevocations(ctx); err != nil {
+		t.Fatalf("WarmRevocations: %v", err)
+	}
+	advance(DefaultRevocationTTL + time.Minute)
+	memPruned, dbPruned, err := nodeB.PruneExpired(ctx)
+	if err != nil {
+		t.Fatalf("PruneExpired: %v", err)
+	}
+	if memPruned != 0 || dbPruned < 2 {
+		// WarmRevocations happened after original revocations were still active; verify DB entries pruned.
+		if dbPruned < 2 {
+			t.Fatalf("expected >=2 DB revocations pruned, got mem=%d db=%d", memPruned, dbPruned)
+		}
+	}
+	if _, err := nodeB.ResolveToken(ctx, tokDisable); !errors.Is(err, ErrDisabled) {
+		t.Fatalf("ResolveToken after revocation expiry = %v, want ErrDisabled", err)
+	}
+}
+
+func TestTokenCacheLRUPromotionAndCleanDelete(t *testing.T) {
+	c := newTokenCacheWithCapacity(3)
+
+	// Force all keys onto shard 0 (first byte = 0) so eviction happens deterministically.
+	mkKey := func(id byte) [32]byte {
+		var k [32]byte
+		k[0] = 0
+		k[1] = id
+		return k
+	}
+	mkEntry := func(uid int64) cachedSession {
+		return cachedSession{
+			principal:   Principal{User: User{ID: uid}, SessionID: uid},
+			expiresAt:   time.Now().Add(time.Hour),
+			cachedUntil: time.Now().Add(time.Minute),
+		}
+	}
+
+	k1, k2, k3, k4, k5 := mkKey(1), mkKey(2), mkKey(3), mkKey(4), mkKey(5)
+	c.put(k1, mkEntry(1))
+	c.put(k2, mkEntry(2))
+	c.put(k3, mkEntry(3))
+
+	// Promote k1 to MRU; k2 becomes the true LRU.
+	if got, ok := c.get(k1); !ok || got.principal.User.ID != 1 {
+		t.Fatalf("get(k1) = (%+v, %v), want uid=1", got, ok)
+	}
+
+	// Inserting k4 must evict k2 (true LRU), NOT k1.
+	c.put(k4, mkEntry(4))
+	if _, ok := c.get(k2); ok {
+		t.Fatalf("expected k2 (LRU) to be evicted")
+	}
+	if _, ok := c.get(k1); !ok {
+		t.Fatalf("expected promoted hot key k1 to remain cached")
+	}
+	if _, ok := c.get(k3); !ok {
+		t.Fatalf("expected k3 to remain cached")
+	}
+	if _, ok := c.get(k4); !ok {
+		t.Fatalf("expected k4 to remain cached")
+	}
+
+	// Deleting k3 must remove both map entry and list element with zero drift.
+	c.delete(k3)
+	mapLen, listLen := c.stats()
+	if mapLen != 2 || listLen != 2 {
+		t.Fatalf("after delete(k3): mapLen=%d listLen=%d, want 2/2", mapLen, listLen)
+	}
+
+	// Inserting k5 should fit without evicting k1 or k4.
+	c.put(k5, mkEntry(5))
+	mapLen, listLen = c.stats()
+	if mapLen != 3 || listLen != 3 {
+		t.Fatalf("after put(k5): mapLen=%d listLen=%d, want 3/3", mapLen, listLen)
+	}
+	if _, ok := c.get(k1); !ok {
+		t.Fatalf("expected k1 to remain after put(k5) into freed slot")
+	}
+	if _, ok := c.get(k4); !ok {
+		t.Fatalf("expected k4 to remain after put(k5) into freed slot")
+	}
+
+	// Repeated put/delete cycles must never leak list entries.
+	for i := byte(10); i < 110; i++ {
+		k := mkKey(i)
+		c.put(k, mkEntry(int64(i)))
+		c.delete(k)
+	}
+	mapLen, listLen = c.stats()
+	if mapLen != listLen || listLen > 3 {
+		t.Fatalf("list drift after churn: mapLen=%d listLen=%d", mapLen, listLen)
+	}
+}
+
+func TestServicePruneLoopAndEnableUser(t *testing.T) {
+	ctx := context.Background()
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	repo := NewMemoryRepository()
+	svc := NewService(repo, nil, WithBcryptCost(bcrypt.MinCost), WithClock(clock), WithRevocationTTL(5*time.Minute))
+
+	user, err := svc.CreateUser(ctx, CreateUserInput{
+		Username: "grace",
+		Password: "secret",
+		Role:     RoleUser,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	tok, principal, err := svc.Authenticate(ctx, "grace", "secret", "Web", "dev-1", "native", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+
+	if err := svc.DisableUser(ctx, user.ID); err != nil {
+		t.Fatalf("DisableUser: %v", err)
+	}
+	claims := ticket.Claims{UserID: user.ID, SessionID: principal.SessionID, PolicyVersion: user.PolicyVersion}
+	if !svc.RevocationCache().IsTicketRevoked(claims, clock()) {
+		t.Fatalf("expected disabled user ticket revoked")
+	}
+
+	// Re-enabling user clears the local user revocation block and allows auth/resolve again.
+	if err := svc.EnableUser(ctx, user.ID); err != nil {
+		t.Fatalf("EnableUser: %v", err)
+	}
+	if svc.RevocationCache().IsTicketRevoked(claims, clock()) {
+		t.Fatalf("expected re-enabled user ticket to no longer be blocked locally")
+	}
+	if _, err := svc.ResolveToken(ctx, tok); err != nil {
+		t.Fatalf("ResolveToken after EnableUser: %v", err)
+	}
+
+	// Record an expiring session revocation and verify background prune loop cleans it up.
+	if err := svc.RevokeSession(ctx, principal.SessionID); err != nil {
+		t.Fatalf("RevokeSession: %v", err)
+	}
+	if svc.RevocationCache().Len() == 0 {
+		t.Fatalf("expected active session revocation in cache")
+	}
+
+	advance(6 * time.Minute)
+	svc.StartPruneLoop(ctx, 5*time.Millisecond)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if svc.RevocationCache().Len() == 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if svc.RevocationCache().Len() != 0 {
+		t.Fatalf("background prune loop did not prune expired revocation")
+	}
+	if err := svc.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}

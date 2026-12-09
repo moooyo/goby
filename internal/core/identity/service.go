@@ -27,6 +27,17 @@ const (
 	// capability ticket is covered until natural expiration.
 	DefaultRevocationTTL = ticket.MaxTTL + time.Minute
 
+	// DefaultTokenCacheTTL bounds how long a resolved session may remain in the
+	// in-memory tokenCache before mandatory revalidation against the authoritative
+	// repository. It MUST remain strictly shorter than DefaultRevocationTTL so a
+	// peer node can never resurrect a revoked or disabled session after a
+	// revocation entry expires.
+	DefaultTokenCacheTTL = 5 * time.Minute
+
+	// DefaultRevocationPruneInterval is the default period between background
+	// sweeps that purge expired revocation entries from memory and storage.
+	DefaultRevocationPruneInterval = 15 * time.Minute
+
 	// DefaultProtocol is stored on auth_sessions when no protocol is specified.
 	DefaultProtocol = "native"
 
@@ -76,6 +87,16 @@ func WithRevocationTTL(ttl time.Duration) Option {
 	}
 }
 
+// WithTokenCacheTTL sets the maximum duration a resolved bearer session may be
+// served from the in-memory tokenCache before mandatory repository revalidation.
+func WithTokenCacheTTL(ttl time.Duration) Option {
+	return func(s *Service) {
+		if ttl > 0 {
+			s.tokenCacheTTL = ttl
+		}
+	}
+}
+
 // WithClock injects a custom clock function, primarily for deterministic tests.
 func WithClock(nowFn func() time.Time) Option {
 	return func(s *Service) {
@@ -103,10 +124,16 @@ type Service struct {
 	tokens        *tokenCache
 	bcryptCost    int
 	revocationTTL time.Duration
+	tokenCacheTTL time.Duration
 	now           func() time.Time
 
 	unsubOnce sync.Once
 	unsub     func()
+
+	pruneMu     sync.Mutex
+	pruneCancel context.CancelFunc
+	pruneWG     sync.WaitGroup
+	closed      bool
 }
 
 // NewService constructs a Service wired to repo and optional eventBus.
@@ -120,6 +147,7 @@ func NewService(repo Repository, eventBus bus.Bus, opts ...Option) *Service {
 		tokens:        newTokenCache(),
 		bcryptCost:    bcrypt.DefaultCost,
 		revocationTTL: DefaultRevocationTTL,
+		tokenCacheTTL: DefaultTokenCacheTTL,
 		now:           func() time.Time { return time.Now().UTC() },
 	}
 	for _, opt := range opts {
@@ -133,14 +161,71 @@ func NewService(repo Repository, eventBus bus.Bus, opts ...Option) *Service {
 	return s
 }
 
-// Close detaches any event-bus subscriptions owned by the service.
+// Close detaches any event-bus subscriptions and stops background pruning loops
+// owned by the service.
 func (s *Service) Close() error {
+	s.pruneMu.Lock()
+	s.closed = true
+	cancel := s.pruneCancel
+	s.pruneCancel = nil
+	s.pruneMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	s.pruneWG.Wait()
+
 	s.unsubOnce.Do(func() {
 		if s.unsub != nil {
 			s.unsub()
 		}
 	})
 	return nil
+}
+
+// PruneExpired purges expired revocation entries from both the in-memory
+// RevocationCache and durable repository storage so revocations stay bounded.
+func (s *Service) PruneExpired(ctx context.Context) (memPruned int, dbPruned int64, err error) {
+	now := s.now().UTC()
+	memPruned = s.revocations.PruneExpired(now)
+	if s.repo != nil {
+		dbPruned, err = s.repo.PruneRevocations(ctx, now)
+	}
+	return memPruned, dbPruned, err
+}
+
+// StartPruneLoop runs periodic PruneExpired sweeps until ctx is canceled or
+// Close is called. Calling StartPruneLoop multiple times is idempotent.
+func (s *Service) StartPruneLoop(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = DefaultRevocationPruneInterval
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	s.pruneMu.Lock()
+	if s.closed || s.pruneCancel != nil {
+		s.pruneMu.Unlock()
+		return
+	}
+	loopCtx, cancel := context.WithCancel(ctx)
+	s.pruneCancel = cancel
+	s.pruneWG.Add(1)
+	s.pruneMu.Unlock()
+
+	go func() {
+		defer s.pruneWG.Done()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-loopCtx.Done():
+				return
+			case <-ticker.C:
+				_, _, _ = s.PruneExpired(loopCtx)
+			}
+		}
+	}()
 }
 
 // RevocationCache returns the in-memory revocation table checked on hot media
@@ -284,6 +369,20 @@ func (s *Service) DisableUser(ctx context.Context, userID int64) error {
 	return s.recordAndBroadcastRevocation(ctx, entry)
 }
 
+// EnableUser re-enables a previously disabled user account and clears any local
+// user-scoped revocation block so fresh authentication and tickets succeed.
+func (s *Service) EnableUser(ctx context.Context, userID int64) error {
+	if userID <= 0 {
+		return ErrNotFound
+	}
+	now := s.now().UTC()
+	if err := s.repo.SetUserDisabled(ctx, userID, false, now); err != nil {
+		return err
+	}
+	s.revocations.ClearUser(userID)
+	return nil
+}
+
 // Authenticate verifies username and password via bcrypt, enforces disabled and
 // max_active_sessions policies, creates an auth_sessions row storing only the
 // SHA-256 hash of the bearer token, and returns the raw token and Principal.
@@ -376,10 +475,12 @@ func (s *Service) ResolveToken(ctx context.Context, rawToken string) (Principal,
 				SessionID:     p.SessionID,
 				PolicyVersion: p.User.PolicyVersion,
 			}, now)
-			if !revoked && entry.expiresAt.After(now) {
+			if !revoked && entry.cachedUntil.After(now) && entry.expiresAt.After(now) {
 				if now.Sub(entry.lastSeenAt) >= touchSessionInterval {
 					_ = s.repo.TouchSession(ctx, p.SessionID, now)
 					entry.lastSeenAt = now
+					// Preserve entry.cachedUntil so TouchSession never extends
+					// the mandatory repository revalidation deadline.
 					s.tokens.put(sum, entry)
 				}
 				return Principal{
@@ -422,7 +523,11 @@ func (s *Service) ResolveToken(ctx context.Context, rawToken string) (Principal,
 		DeviceID:   sess.DeviceID,
 		ClientName: sess.ClientName,
 	}
-	if s.tokens != nil {
+	if s.tokens != nil && s.tokenCacheTTL > 0 {
+		cachedUntil := now.Add(s.tokenCacheTTL)
+		if sess.ExpiresAt.Before(cachedUntil) {
+			cachedUntil = sess.ExpiresAt
+		}
 		s.tokens.put(sum, cachedSession{
 			principal: Principal{
 				User:       user.Clone(),
@@ -431,8 +536,9 @@ func (s *Service) ResolveToken(ctx context.Context, rawToken string) (Principal,
 				DeviceID:   sess.DeviceID,
 				ClientName: sess.ClientName,
 			},
-			expiresAt:  sess.ExpiresAt,
-			lastSeenAt: sess.LastSeenAt,
+			expiresAt:   sess.ExpiresAt,
+			cachedUntil: cachedUntil,
+			lastSeenAt:  sess.LastSeenAt,
 		})
 	}
 	return principal, nil

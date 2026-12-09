@@ -702,24 +702,10 @@ func (a *Adapter) handleItemImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Authenticate if a token is provided (enforcing RBAC); allow standard Emby
-	// unauthenticated <img> artwork fetches when no token is present.
-	access := catalog.UserAccess{AllLibraries: true}
-	if tok := extractEmbyToken(r); tok != "" {
-		if a.identity == nil {
-			writeEmbyError(w, http.StatusServiceUnavailable, "identity service unavailable")
-			return
-		}
-		p, err := a.identity.ResolveToken(r.Context(), tok)
-		if err != nil {
-			if errors.Is(err, identity.ErrDisabled) {
-				writeEmbyError(w, http.StatusForbidden, "user account disabled")
-				return
-			}
-			writeEmbyError(w, http.StatusUnauthorized, "invalid or expired token")
-			return
-		}
-		access = userAccessFromUser(p.User)
+	access, status, msg := a.authenticateImageRequest(r)
+	if status != 0 {
+		writeEmbyError(w, status, msg)
+		return
 	}
 
 	itemID, err := idcodec.ParseFlexibleID(r.PathValue("itemId"))
@@ -762,6 +748,60 @@ func (a *Adapter) handleItemImage(w http.ResponseWriter, r *http.Request) {
 	if err := a.mediaPlane.ServeBlob(r.Context(), w, r, blobKey); err != nil {
 		writeMediaPlaneError(w, err)
 	}
+}
+
+func (a *Adapter) authenticateImageRequest(r *http.Request) (catalog.UserAccess, int, string) {
+	if tok := extractEmbyToken(r); tok != "" {
+		if a.identity == nil {
+			return catalog.UserAccess{}, http.StatusServiceUnavailable, "identity service unavailable"
+		}
+		p, err := a.identity.ResolveToken(r.Context(), tok)
+		if err != nil {
+			if errors.Is(err, identity.ErrDisabled) {
+				return catalog.UserAccess{}, http.StatusForbidden, "user account disabled"
+			}
+			return catalog.UserAccess{}, http.StatusUnauthorized, "invalid or expired token"
+		}
+		return userAccessFromUser(p.User), 0, ""
+	}
+
+	if ticketTok := ticket.ExtractQueryParam(r.URL.RawQuery, ticket.QueryParam); ticketTok != "" {
+		if a.mediaPlane == nil {
+			return catalog.UserAccess{}, http.StatusServiceUnavailable, "media service unavailable"
+		}
+		if a.identity == nil {
+			return catalog.UserAccess{}, http.StatusServiceUnavailable, "identity service unavailable"
+		}
+		claims, err := a.mediaPlane.AuthorizeRequest(r)
+		if errors.Is(err, mediaplane.ErrForbidden) {
+			// Also accept generic /media/v1/blobs/ tickets minted by MintBlobTicket.
+			rBlob := r.Clone(r.Context())
+			u := *r.URL
+			u.Path = "/media/v1/blobs/img"
+			u.RawPath = ""
+			rBlob.URL = &u
+			claims, err = a.mediaPlane.AuthorizeRequest(rBlob)
+		}
+		if err != nil {
+			if errors.Is(err, mediaplane.ErrForbidden) {
+				return catalog.UserAccess{}, http.StatusForbidden, "ticket scope mismatch"
+			}
+			return catalog.UserAccess{}, http.StatusUnauthorized, "invalid or expired ticket"
+		}
+		u, err := a.identity.GetUser(r.Context(), claims.UserID)
+		if err != nil {
+			return catalog.UserAccess{}, http.StatusUnauthorized, "invalid ticket user"
+		}
+		if u.Disabled {
+			return catalog.UserAccess{}, http.StatusForbidden, "user account disabled"
+		}
+		if claims.PolicyVersion < u.PolicyVersion {
+			return catalog.UserAccess{}, http.StatusUnauthorized, "stale ticket policy"
+		}
+		return userAccessFromUser(u), 0, ""
+	}
+
+	return catalog.UserAccess{}, http.StatusUnauthorized, "missing authentication token"
 }
 
 func selectAssetID(versions []catalog.MediaVersion, rawMediaSourceID string) int64 {
@@ -1171,6 +1211,11 @@ func (a *Adapter) handlePostCapabilities(w http.ResponseWriter, r *http.Request)
 
 // POST /emby/Sessions/{sessionId}/Playing/{command}
 func (a *Adapter) handleRemotePlayCommand(w http.ResponseWriter, r *http.Request) {
+	principal, ok := principalFromContext(r.Context())
+	if !ok {
+		writeEmbyError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
 	sessionID, err := idcodec.ParseFlexibleID(r.PathValue("sessionId"))
 	if err != nil {
 		writeEmbyError(w, http.StatusBadRequest, "invalid sessionId")
@@ -1181,6 +1226,10 @@ func (a *Adapter) handleRemotePlayCommand(w http.ResponseWriter, r *http.Request
 		writeEmbyError(w, http.StatusBadRequest, "missing command")
 		return
 	}
+	if !a.canControlSession(principal, sessionID) {
+		writeEmbyError(w, http.StatusForbidden, "cannot control another user's session")
+		return
+	}
 	if a.eventBus != nil {
 		_ = a.eventBus.Publish(r.Context(), topicEmbyRemoteControl, remoteControlBusMsg{
 			Kind:      "command",
@@ -1189,6 +1238,32 @@ func (a *Adapter) handleRemotePlayCommand(w http.ResponseWriter, r *http.Request
 		})
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *Adapter) canControlSession(principal identity.Principal, sessionID int64) bool {
+	if principal.User.IsAdmin() {
+		return true
+	}
+	if sessionID <= 0 || principal.User.ID <= 0 {
+		return false
+	}
+	if sessionID == principal.SessionID {
+		return true
+	}
+	a.remoteMu.RLock()
+	rc, ok := a.remoteCaps[sessionID]
+	a.remoteMu.RUnlock()
+	if ok && rc.UserID == principal.User.ID {
+		return true
+	}
+	if a.playstate != nil {
+		for _, st := range a.playstate.ActiveStreams(a.now().UTC()) {
+			if st.SessionID == sessionID && st.UserID == principal.User.ID {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // --- Helper Functions ---

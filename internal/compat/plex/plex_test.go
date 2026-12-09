@@ -190,6 +190,7 @@ func newPlexTestEnv(t *testing.T) *plexTestEnv {
 		assets: map[int64]mediaplane.AssetMeta{
 			9001: {
 				AssetID:       9001,
+				ItemID:        100,
 				LibraryID:     1,
 				RelPath:       "movies/interstellar.mp4",
 				FileSize:      int64(len(mp4Bytes)),
@@ -200,6 +201,7 @@ func newPlexTestEnv(t *testing.T) *plexTestEnv {
 			},
 			9002: {
 				AssetID:       9002,
+				ItemID:        101,
 				LibraryID:     1,
 				RelPath:       "movies/bluray.mp4",
 				FileSize:      int64(len(mp4Bytes)),
@@ -210,6 +212,7 @@ func newPlexTestEnv(t *testing.T) *plexTestEnv {
 			},
 			9003: {
 				AssetID:       9003,
+				ItemID:        102,
 				LibraryID:     1,
 				RelPath:       "movies/highbitrate.mp4",
 				FileSize:      int64(len(mp4Bytes)),
@@ -1007,6 +1010,157 @@ func TestConcurrentPlexRequestsRace(t *testing.T) {
 	close(errs)
 	for err := range errs {
 		t.Fatal(err)
+	}
+}
+
+func TestPlexPartFileEnforcesParentalRatingBlockedTagsAndLibraryWithoutRatingKey(t *testing.T) {
+	ctx := context.Background()
+	nowFn := func() time.Time { return time.Unix(1700000100, 0).UTC() }
+
+	idRepo := identity.NewMemoryRepository()
+	idSvc := identity.NewService(idRepo, nil, identity.WithBcryptCost(4), identity.WithClock(nowFn))
+	t.Cleanup(func() { _ = idSvc.Close() })
+
+	maxPG13 := int16(13)
+	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:          "kid",
+		Password:          "kid-pass!",
+		Role:              identity.RoleUser,
+		MaxParentalRating: &maxPG13,
+		BlockedTags:       []string{"horror"},
+		AllowedLibraries:  []int64{1},
+	}); err != nil {
+		t.Fatalf("CreateUser(kid): %v", err)
+	}
+	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username: "admin",
+		Password: "admin-pass!",
+		Role:     identity.RoleAdmin,
+	}); err != nil {
+		t.Fatalf("CreateUser(admin): %v", err)
+	}
+
+	kidTok, _, err := idSvc.Authenticate(ctx, "kid", "kid-pass!", "PlexWeb", "dev-kid", "plex", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate(kid): %v", err)
+	}
+	adminTok, _, err := idSvc.Authenticate(ctx, "admin", "admin-pass!", "PlexWeb", "dev-admin", "plex", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate(admin): %v", err)
+	}
+
+	mp4Bytes := buildSyntheticAVMP4()
+	memStore, err := storage.NewMemoryBackendFromMap(map[string][]byte{
+		"movies/family.mp4":  mp4Bytes,
+		"movies/adult.mp4":   mp4Bytes,
+		"movies/horror.mp4":  mp4Bytes,
+		"private/secret.mp4": mp4Bytes,
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	t.Cleanup(func() { _ = memStore.Close() })
+
+	signer, err := ticket.NewSigner(ticket.KeyRing{
+		ActiveEpoch: 1,
+		Keys:        map[uint32][]byte{1: []byte("0123456789abcdef0123456789abcdef")},
+	})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+
+	resolver := &testAssetResolver{
+		backend: memStore,
+		assets: map[int64]mediaplane.AssetMeta{
+			9100: {AssetID: 9100, ItemID: 500, LibraryID: 1, RelPath: "movies/family.mp4", FileSize: int64(len(mp4Bytes)), Container: "mp4", DurationMS: 8000, MediaRevision: 1},
+			9101: {AssetID: 9101, ItemID: 501, LibraryID: 1, RelPath: "movies/adult.mp4", FileSize: int64(len(mp4Bytes)), Container: "mp4", DurationMS: 8000, MediaRevision: 1},
+			9102: {AssetID: 9102, ItemID: 502, LibraryID: 1, RelPath: "movies/horror.mp4", FileSize: int64(len(mp4Bytes)), Container: "mp4", DurationMS: 8000, MediaRevision: 1},
+			9103: {AssetID: 9103, ItemID: 503, LibraryID: 2, RelPath: "private/secret.mp4", FileSize: int64(len(mp4Bytes)), Container: "mp4", DurationMS: 8000, MediaRevision: 1},
+			// Unowned asset (ItemID=0) must fail closed.
+			9104: {AssetID: 9104, ItemID: 0, LibraryID: 1, RelPath: "movies/family.mp4", FileSize: int64(len(mp4Bytes)), Container: "mp4", DurationMS: 8000, MediaRevision: 1},
+		},
+	}
+
+	mpSvc, err := mediaplane.NewService(mediaplane.Config{
+		Signer:      signer,
+		Revocations: idSvc.RevocationCache(),
+		Assets:      resolver,
+		Blobs:       blob.NewMemoryStore(),
+		Now:         nowFn,
+	})
+	if err != nil {
+		t.Fatalf("mediaplane.NewService: %v", err)
+	}
+
+	familyMovie := catalog.ItemSummary{ID: 500, LibraryID: 1, Kind: catalog.KindMovie, Title: "Family Film", SortTitle: "Family Film", ParentalRating: 7, Tags: []string{"family"}}
+	adultMovie := catalog.ItemSummary{ID: 501, LibraryID: 1, Kind: catalog.KindMovie, Title: "R-Rated Film", SortTitle: "R-Rated Film", ParentalRating: 18}
+	horrorMovie := catalog.ItemSummary{ID: 502, LibraryID: 1, Kind: catalog.KindMovie, Title: "Spooky Film", SortTitle: "Spooky Film", ParentalRating: 10, Tags: []string{"horror"}}
+	privateMovie := catalog.ItemSummary{ID: 503, LibraryID: 2, Kind: catalog.KindMovie, Title: "Private Film", SortTitle: "Private Film", ParentalRating: 7}
+
+	libPublic := catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: 3}
+	libPrivate := catalog.LibraryView{ID: 2, Name: "Private", Kind: catalog.LibraryKindMovie, ItemCount: 1}
+	catRepo := &testCatalogRepo{
+		libs: []catalog.LibraryView{libPublic, libPrivate},
+		shards: map[int64]catalog.LibraryShardData{
+			1: {Library: libPublic, Items: []catalog.ItemSummary{familyMovie, adultMovie, horrorMovie}},
+			2: {Library: libPrivate, Items: []catalog.ItemSummary{privateMovie}},
+		},
+	}
+	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
+	if err := catSvc.RefreshAll(ctx); err != nil {
+		t.Fatalf("RefreshAll: %v", err)
+	}
+
+	adapter := plex.NewAdapter(plex.Config{
+		Identity:   idSvc,
+		Catalog:    catSvc,
+		MediaPlane: mpSvc,
+		Now:        nowFn,
+	})
+
+	doPartReq := func(path, tok string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("X-Plex-Token", tok)
+		rec := httptest.NewRecorder()
+		adapter.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Kid can stream family movie WITHOUT ?ratingKey=.
+	if rec := doPartReq("/library/parts/9100/file", kidTok); rec.Code != http.StatusOK {
+		t.Fatalf("kid allowed family part status = %d, want 200", rec.Code)
+	}
+
+	// 2. Kid CANNOT bypass MaxParentalRating by omitting ?ratingKey=.
+	if rec := doPartReq("/library/parts/9101/file", kidTok); rec.Code != http.StatusForbidden {
+		t.Fatalf("kid parental-blocked part without ratingKey status = %d, want 403", rec.Code)
+	}
+
+	// 3. Kid CANNOT bypass BlockedTags ("horror") by omitting ?ratingKey=.
+	if rec := doPartReq("/library/parts/9102/file", kidTok); rec.Code != http.StatusForbidden {
+		t.Fatalf("kid tag-blocked part without ratingKey status = %d, want 403", rec.Code)
+	}
+
+	// 4. Kid CANNOT bypass by supplying a forged allowed ?ratingKey=500 for restricted asset 9101.
+	if rec := doPartReq("/library/parts/9101/file?ratingKey=500", kidTok); rec.Code != http.StatusForbidden {
+		t.Fatalf("kid forged ratingKey bypass status = %d, want 403", rec.Code)
+	}
+
+	// 5. Kid CANNOT access asset in an unauthorized private library without ?ratingKey=.
+	if rec := doPartReq("/library/parts/9103/file", kidTok); rec.Code != http.StatusForbidden {
+		t.Fatalf("kid unauthorized library part status = %d, want 403", rec.Code)
+	}
+
+	// 6. Unowned asset (ItemID=0) fails closed even without ?ratingKey=.
+	if rec := doPartReq("/library/parts/9104/file", kidTok); rec.Code != http.StatusForbidden {
+		t.Fatalf("unowned asset without ratingKey status = %d, want 403", rec.Code)
+	}
+
+	// 7. Admin can stream all owned assets without ?ratingKey=.
+	for _, assetPath := range []string{"/library/parts/9101/file", "/library/parts/9102/file", "/library/parts/9103/file"} {
+		if rec := doPartReq(assetPath, adminTok); rec.Code != http.StatusOK {
+			t.Fatalf("admin %s status = %d, want 200", assetPath, rec.Code)
+		}
 	}
 }
 

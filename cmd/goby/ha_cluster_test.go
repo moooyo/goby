@@ -1579,8 +1579,26 @@ func (s *memCatalogStore) ResolveAsset(_ context.Context, assetID int64) (mediap
 	if !ok {
 		return mediaplane.AssetMeta{}, nil, mediaplane.ErrAssetNotFound
 	}
+	var owningItemID int64
+	for id, detail := range s.items {
+		for _, v := range detail.Versions {
+			for _, ma := range v.Assets {
+				if ma.ID == assetID {
+					owningItemID = id
+					break
+				}
+			}
+			if owningItemID > 0 {
+				break
+			}
+		}
+		if owningItemID > 0 {
+			break
+		}
+	}
 	meta := mediaplane.AssetMeta{
 		AssetID:       a.ID,
+		ItemID:        owningItemID,
 		LibraryID:     a.LibraryID,
 		RelPath:       a.RelPath,
 		FileSize:      a.FileSize,

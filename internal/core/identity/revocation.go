@@ -111,6 +111,20 @@ func (c *RevocationCache) recordLocked(scope RevocationScope, targetID int64, mi
 	}
 }
 
+// ClearUser removes any active user-scoped revocation for userID (for example
+// when a previously disabled account is explicitly re-enabled).
+func (c *RevocationCache) ClearUser(userID int64) {
+	if c == nil || userID <= 0 {
+		return
+	}
+	c.mu.Lock()
+	if _, ok := c.users[userID]; ok {
+		delete(c.users, userID)
+		c.activeCount.Store(int64(len(c.users) + len(c.sessions) + len(c.policies)))
+	}
+	c.mu.Unlock()
+}
+
 // PruneExpired removes all entries whose expiry is at or before now and returns
 // the number of removed entries.
 func (c *RevocationCache) PruneExpired(now time.Time) int {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -64,27 +65,98 @@ func (c *pgStorageCache) Close() {
 }
 
 func resolveStorageDir(mediaRoot, storageURI string) (string, error) {
+	mediaRoot = strings.TrimSpace(mediaRoot)
 	raw := strings.TrimSpace(storageURI)
-	if raw == "" {
-		if mediaRoot == "" {
-			return "", errors.New("storage: empty storage_uri and GOBY_MEDIA_ROOT")
-		}
-		return filepath.Clean(mediaRoot), nil
+	if strings.ContainsRune(raw, 0) {
+		return "", fmt.Errorf("%w: storage_uri contains NUL byte", storage.ErrInvalidPath)
 	}
 	if strings.HasPrefix(raw, "file://") {
 		u, err := url.Parse(raw)
 		if err != nil {
-			return "", err
+			return "", fmt.Errorf("%w: invalid file URI: %v", storage.ErrInvalidPath, err)
+		}
+		if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+			return "", fmt.Errorf("%w: non-local file URI host %q", storage.ErrInvalidPath, u.Host)
 		}
 		raw = u.Path
 	}
-	if filepath.IsAbs(raw) {
+
+	if mediaRoot == "" {
+		if raw == "" {
+			return "", errors.New("storage: empty storage_uri and GOBY_MEDIA_ROOT")
+		}
 		return filepath.Clean(raw), nil
 	}
-	if mediaRoot != "" {
-		return filepath.Clean(filepath.Join(mediaRoot, raw)), nil
+
+	rootAbs, err := filepath.Abs(filepath.Clean(mediaRoot))
+	if err != nil {
+		return "", fmt.Errorf("storage: resolve GOBY_MEDIA_ROOT: %w", err)
 	}
-	return filepath.Clean(raw), nil
+	rootReal, err := evalSymlinksPrefix(rootAbs)
+	if err != nil {
+		return "", fmt.Errorf("storage: resolve GOBY_MEDIA_ROOT symlinks: %w", err)
+	}
+	if raw == "" {
+		return rootReal, nil
+	}
+
+	var candidate string
+	if filepath.IsAbs(raw) {
+		candidate = filepath.Clean(raw)
+	} else {
+		candidate = filepath.Clean(filepath.Join(rootAbs, raw))
+	}
+	if !isWithinRoot(rootAbs, candidate) && !isWithinRoot(rootReal, candidate) {
+		return "", fmt.Errorf("%w: storage_uri %q escapes GOBY_MEDIA_ROOT", storage.ErrOutsideRoot, storageURI)
+	}
+
+	targetReal, err := evalSymlinksPrefix(candidate)
+	if err != nil {
+		return "", fmt.Errorf("storage: resolve storage_uri symlinks: %w", err)
+	}
+	if !isWithinRoot(rootReal, targetReal) {
+		return "", fmt.Errorf("%w: storage_uri %q resolves outside GOBY_MEDIA_ROOT", storage.ErrOutsideRoot, storageURI)
+	}
+	return targetReal, nil
+}
+
+// isWithinRoot reports whether target is equal to base or strictly inside base.
+func isWithinRoot(base, target string) bool {
+	rel, err := filepath.Rel(base, target)
+	if err != nil {
+		return false
+	}
+	if rel == "." {
+		return true
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+// evalSymlinksPrefix resolves symlinks for the deepest existing ancestor of p
+// and appends any remaining non-existent trailing path segments. This prevents
+// symlinked parent directories from escaping confinement even when the leaf
+// directory has not been created yet.
+func evalSymlinksPrefix(p string) (string, error) {
+	cur := filepath.Clean(p)
+	var suffix []string
+	for {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			for i := len(suffix) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, suffix[i])
+			}
+			return filepath.Clean(resolved), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(p), nil
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		cur = parent
+	}
 }
 
 const (
@@ -187,13 +259,15 @@ func (r *pgAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (medi
 	)
 	err := r.pool.QueryRow(ctx, `
 		SELECT
-			ma.id, ma.library_id, ma.rel_path, ma.file_size, ma.mtime_ns,
+			ma.id, mv.item_id, ma.library_id, ma.rel_path, ma.file_size, ma.mtime_ns,
 			ma.container, ma.duration_ms, ma.media_revision, l.storage_uri
 		FROM media_assets ma
+		JOIN media_versions mv ON mv.id = ma.version_id
 		JOIN libraries l ON l.id = ma.library_id
 		WHERE ma.id = $1 AND ma.status = 'active'
 	`, assetID).Scan(
 		&meta.AssetID,
+		&meta.ItemID,
 		&meta.LibraryID,
 		&meta.RelPath,
 		&meta.FileSize,
@@ -318,11 +392,45 @@ func (r *pgAssetResolver) ResolveAssetLibraryID(ctx context.Context, assetID int
 	if r == nil || r.pool == nil || assetID <= 0 {
 		return 0, false
 	}
+	sh := r.shard(assetID)
+	sh.mu.RLock()
+	if ent, ok := sh.items[assetID]; ok && ent.meta.LibraryID > 0 {
+		libID := ent.meta.LibraryID
+		sh.mu.RUnlock()
+		return libID, true
+	}
+	sh.mu.RUnlock()
+
 	var libID int64
 	if err := r.pool.QueryRow(ctx, `SELECT library_id FROM media_assets WHERE id = $1`, assetID).Scan(&libID); err != nil {
 		return 0, false
 	}
 	return libID, true
+}
+
+func (r *pgAssetResolver) ResolveAssetItemID(ctx context.Context, assetID int64) (int64, bool) {
+	if r == nil || r.pool == nil || assetID <= 0 {
+		return 0, false
+	}
+	sh := r.shard(assetID)
+	sh.mu.RLock()
+	if ent, ok := sh.items[assetID]; ok && ent.meta.ItemID > 0 {
+		itemID := ent.meta.ItemID
+		sh.mu.RUnlock()
+		return itemID, true
+	}
+	sh.mu.RUnlock()
+
+	var itemID int64
+	if err := r.pool.QueryRow(ctx, `
+		SELECT mv.item_id
+		FROM media_assets ma
+		JOIN media_versions mv ON mv.id = ma.version_id
+		WHERE ma.id = $1
+	`, assetID).Scan(&itemID); err != nil {
+		return 0, false
+	}
+	return itemID, itemID > 0
 }
 
 func resolvePGLibraryTarget(

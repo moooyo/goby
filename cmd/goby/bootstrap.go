@@ -43,8 +43,9 @@ func (l *pgSetupLock) WithSetupLock(ctx context.Context, fn func(context.Context
 
 // pgLibraryAdmin implements adminapi.LibraryAdmin against PostgreSQL 17.
 type pgLibraryAdmin struct {
-	pool     *pgxpool.Pool
-	eventBus bus.Bus
+	pool      *pgxpool.Pool
+	eventBus  bus.Bus
+	mediaRoot string
 }
 
 func (a *pgLibraryAdmin) ListLibraries(ctx context.Context) ([]adminapi.LibrarySummary, error) {
@@ -75,6 +76,9 @@ func (a *pgLibraryAdmin) ListLibraries(ctx context.Context) ([]adminapi.LibraryS
 func (a *pgLibraryAdmin) CreateLibrary(ctx context.Context, input adminapi.CreateLibraryInput) (adminapi.LibrarySummary, error) {
 	if a == nil || a.pool == nil {
 		return adminapi.LibrarySummary{}, errors.New("library admin: nil pg pool")
+	}
+	if _, err := resolveStorageDir(a.mediaRoot, input.StorageURI); err != nil {
+		return adminapi.LibrarySummary{}, fmt.Errorf("%w: %v", adminapi.ErrInvalidStorageURI, err)
 	}
 	var lib adminapi.LibrarySummary
 	err := a.pool.QueryRow(ctx, `
@@ -127,7 +131,11 @@ func applyEnvBootstrap(ctx context.Context, cfg Config, node *Node, lock adminap
 				libKind = "movie"
 			}
 			if libPath == "" {
-				libPath = "/media"
+				if mr := strings.TrimSpace(cfg.MediaRoot); mr != "" {
+					libPath = mr
+				} else {
+					libPath = "/media"
+				}
 			}
 			created, err := libs.CreateLibrary(lockCtx, adminapi.CreateLibraryInput{
 				Name:       libName,

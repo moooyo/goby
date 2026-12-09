@@ -16,6 +16,10 @@ import (
 // ErrAlreadyInitialized indicates the server already has at least one user.
 var ErrAlreadyInitialized = errors.New("adminapi: server already initialized")
 
+// ErrInvalidStorageURI indicates a library storage_uri failed path confinement
+// or syntax validation.
+var ErrInvalidStorageURI = errors.New("adminapi: invalid storage_uri")
+
 // LibrarySummary describes a configured media library in /admin/v1.
 type LibrarySummary struct {
 	ID         int64  `json:"id"`
@@ -214,7 +218,7 @@ func (h *Handler) handleSetupInitialize(w http.ResponseWriter, r *http.Request) 
 		switch {
 		case errors.Is(err, ErrAlreadyInitialized):
 			writeError(w, http.StatusConflict, "already_initialized", "server is already initialized")
-		case errors.Is(err, errBadSetupInput):
+		case errors.Is(err, errBadSetupInput), errors.Is(err, ErrInvalidStorageURI):
 			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		case errors.Is(err, identity.ErrConflict):
 			writeError(w, http.StatusConflict, "already_initialized", "user already exists")
@@ -267,6 +271,10 @@ func (h *Handler) handleCreateLibrary(w http.ResponseWriter, r *http.Request, _ 
 	}
 	created, err := h.libraries.CreateLibrary(r.Context(), req)
 	if err != nil {
+		if errors.Is(err, ErrInvalidStorageURI) {
+			writeError(w, http.StatusBadRequest, "invalid_storage_uri", err.Error())
+			return
+		}
 		writeError(w, http.StatusConflict, "conflict", err.Error())
 		return
 	}

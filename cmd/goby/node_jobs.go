@@ -337,7 +337,10 @@ func extractEmbeddedSubtitleWebVTT(
 		bin = defaultFFmpegBin
 	}
 
-	inputPath := resolvePOSIXInputPath(backend, relPath)
+	inputPath, err := resolvePOSIXInputPath(backend, relPath)
+	if err != nil {
+		return nil, err
+	}
 	var stdin io.ReadCloser
 	if inputPath == "" {
 		rc, err := backend.OpenRange(runCtx, relPath, 0, 0)

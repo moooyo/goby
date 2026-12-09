@@ -52,8 +52,10 @@ type Config struct {
 	MediaPlane  *mediaplane.Service
 	Diagnostics *playback.DecisionLog
 
-	// Optional hook to resolve an asset's owning library ID for direct-part RBAC checks.
+	// Optional hooks to resolve an asset's owning library ID and catalog item ID
+	// for direct-part RBAC, parental rating, and blocked-tag enforcement.
 	AssetLibraryID func(ctx context.Context, assetID int64) (int64, bool)
+	AssetItemID    func(ctx context.Context, assetID int64) (int64, bool)
 }
 
 // Adapter implements the local Plex Media Server HTTP protocol surface

@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -49,6 +50,51 @@ func NewPOSIXBackend(rootDir string) (*POSIXBackend, error) {
 // RootDir returns the root directory path passed to NewPOSIXBackend.
 func (b *POSIXBackend) RootDir() string {
 	return b.rootDir
+}
+
+// ConfinedPath resolves relPath to an absolute filesystem path for external
+// read-only tools (such as ffmpeg/ffprobe) after verifying via os.Root and
+// filepath.EvalSymlinks that the resolved regular file remains strictly within
+// the storage root directory. Any symlink or traversal escaping RootDir is
+// rejected with ErrOutsideRoot.
+func (b *POSIXBackend) ConfinedPath(relPath string) (string, error) {
+	if b == nil || b.root == nil {
+		return "", fmt.Errorf("%w: nil POSIX backend", ErrInvalidPath)
+	}
+	clean, err := CleanRelPath(relPath)
+	if err != nil {
+		return "", err
+	}
+	info, err := b.root.Stat(clean)
+	if err != nil {
+		return "", mapPOSIXError(err)
+	}
+	if info.IsDir() {
+		return "", fmt.Errorf("%w: %q is a directory", ErrInvalidPath, clean)
+	}
+
+	rootAbs, err := filepath.Abs(b.rootDir)
+	if err != nil {
+		return "", mapPOSIXError(err)
+	}
+	rootReal, err := filepath.EvalSymlinks(rootAbs)
+	if err != nil {
+		return "", mapPOSIXError(err)
+	}
+
+	joined := filepath.Join(rootReal, filepath.FromSlash(clean))
+	targetReal, err := filepath.EvalSymlinks(joined)
+	if err != nil {
+		return "", mapPOSIXError(err)
+	}
+
+	rel, err := filepath.Rel(rootReal, targetReal)
+	if err != nil || rel == "." || rel == ".." ||
+		strings.HasPrefix(rel, ".."+string(filepath.Separator)) ||
+		filepath.IsAbs(rel) {
+		return "", fmt.Errorf("%w: %q resolves outside root", ErrOutsideRoot, clean)
+	}
+	return targetReal, nil
 }
 
 // Close releases the underlying os.Root file descriptor. It is safe to call

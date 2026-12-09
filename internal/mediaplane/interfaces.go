@@ -36,6 +36,7 @@ var (
 // physical media asset required by the hot delivery plane.
 type AssetMeta struct {
 	AssetID       int64
+	ItemID        int64
 	LibraryID     int64
 	RelPath       string
 	FileSize      int64

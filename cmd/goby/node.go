@@ -98,6 +98,7 @@ type Dependencies struct {
 	LiveBlobKeyLister     LiveBlobKeyLister
 	ExternalSubtitleStore ExternalSubtitleStore
 	AssetLibraryResolver  func(ctx context.Context, assetID int64) (int64, bool)
+	AssetItemResolver     func(ctx context.Context, assetID int64) (int64, bool)
 	LibraryAdmin          adminapi.LibraryAdmin
 	SetupLock             adminapi.SetupLock
 
@@ -235,7 +236,7 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 
 	storageCache := newPGStorageCache(cfg.MediaRoot)
 	assetResolver := newPGAssetResolver(pools.Foreground, storageCache)
-	libAdmin := &pgLibraryAdmin{pool: pools.Foreground, eventBus: pgBus}
+	libAdmin := &pgLibraryAdmin{pool: pools.Foreground, eventBus: pgBus, mediaRoot: cfg.MediaRoot}
 	setupLock := &pgSetupLock{pool: pools.Background}
 
 	deps := Dependencies{
@@ -263,6 +264,7 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		},
 		ExternalSubtitleStore: &pgExternalSubtitleStore{pool: pools.Background},
 		AssetLibraryResolver:  assetResolver.ResolveAssetLibraryID,
+		AssetItemResolver:     assetResolver.ResolveAssetItemID,
 		LibraryAdmin:          libAdmin,
 		SetupLock:             setupLock,
 	}
@@ -587,6 +589,17 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 				return meta.LibraryID, true
 			}
 		}
+		assetItemFn := deps.AssetItemResolver
+		if assetItemFn == nil && deps.AssetResolver != nil {
+			resolver := deps.AssetResolver
+			assetItemFn = func(resolveCtx context.Context, assetID int64) (int64, bool) {
+				meta, _, err := resolver.ResolveAsset(resolveCtx, assetID)
+				if err != nil || meta.ItemID <= 0 {
+					return 0, false
+				}
+				return meta.ItemID, true
+			}
+		}
 		plexAdapter = plex.NewAdapter(plex.Config{
 			FriendlyName:   "Goby",
 			Identity:       identitySvc,
@@ -595,6 +608,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			MediaPlane:     mediaPlaneSvc,
 			Diagnostics:    diagnostics,
 			AssetLibraryID: assetLibFn,
+			AssetItemID:    assetItemFn,
 			Now:            nowFn,
 		})
 		plexHandler = plexAdapter.Handler()
@@ -770,6 +784,7 @@ func (n *Node) Start(ctx context.Context) error {
 	if err := n.identity.WarmRevocations(ctx); err != nil {
 		return fmt.Errorf("goby-next: warm revocations: %w", err)
 	}
+	n.identity.StartPruneLoop(ctx, 0)
 	if err := n.catalog.RefreshAll(ctx); err != nil {
 		return fmt.Errorf("goby-next: initial catalog refresh: %w", err)
 	}

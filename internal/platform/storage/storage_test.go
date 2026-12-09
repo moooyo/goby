@@ -618,3 +618,99 @@ func TestMemoryBackendMutationAndConcurrency(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestPOSIXBackendConfinedPath(t *testing.T) {
+	outsideDir := t.TempDir()
+	outsideSecret := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(outsideSecret, []byte("top-secret"), 0o600); err != nil {
+		t.Fatalf("write outside secret: %v", err)
+	}
+
+	rootDir := t.TempDir()
+	moviesDir := filepath.Join(rootDir, "movies")
+	if err := os.MkdirAll(moviesDir, 0o755); err != nil {
+		t.Fatalf("mkdir movies: %v", err)
+	}
+	legitFile := filepath.Join(moviesDir, "legit.mkv")
+	if err := os.WriteFile(legitFile, []byte("legit-media"), 0o644); err != nil {
+		t.Fatalf("write legit file: %v", err)
+	}
+
+	// Intra-root symlink to a regular file inside root.
+	intraLink := filepath.Join(rootDir, "alias.mkv")
+	if err := os.Symlink(filepath.Join("movies", "legit.mkv"), intraLink); err != nil {
+		t.Fatalf("create intra-root symlink: %v", err)
+	}
+
+	// Escaping symlink pointing to an outside temp file.
+	escapeLink := filepath.Join(rootDir, "escape.mkv")
+	if err := os.Symlink(outsideSecret, escapeLink); err != nil {
+		t.Fatalf("create escaping symlink: %v", err)
+	}
+
+	// Escaping symlink pointing to /etc/hosts (when present).
+	hostsLink := filepath.Join(rootDir, "hosts.mkv")
+	if _, err := os.Stat("/etc/hosts"); err == nil {
+		if err := os.Symlink("/etc/hosts", hostsLink); err != nil {
+			t.Fatalf("create /etc/hosts symlink: %v", err)
+		}
+	}
+
+	// Escaping directory symlink.
+	escapeDirLink := filepath.Join(rootDir, "out_dir")
+	if err := os.Symlink(outsideDir, escapeDirLink); err != nil {
+		t.Fatalf("create escaping dir symlink: %v", err)
+	}
+
+	b, err := NewPOSIXBackend(rootDir)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer func() { _ = b.Close() }()
+
+	wantReal, err := filepath.EvalSymlinks(legitFile)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(legitFile): %v", err)
+	}
+
+	// 1. Regular file succeeds and resolves to canonical real path inside root.
+	got, err := b.ConfinedPath("movies/legit.mkv")
+	if err != nil {
+		t.Fatalf("ConfinedPath(movies/legit.mkv): %v", err)
+	}
+	if got != wantReal {
+		t.Fatalf("ConfinedPath(movies/legit.mkv) = %q, want %q", got, wantReal)
+	}
+
+	// 2. Intra-root symlink succeeds and resolves to target real path inside root.
+	gotAlias, err := b.ConfinedPath("alias.mkv")
+	if err != nil {
+		t.Fatalf("ConfinedPath(alias.mkv): %v", err)
+	}
+	if gotAlias != wantReal {
+		t.Fatalf("ConfinedPath(alias.mkv) = %q, want %q", gotAlias, wantReal)
+	}
+
+	// 3. Escaping symlinks (outside temp file, /etc/hosts, escaping parent dir) are rejected.
+	for _, bad := range []string{"escape.mkv", "out_dir/secret.txt"} {
+		if p, err := b.ConfinedPath(bad); !errors.Is(err, ErrOutsideRoot) {
+			t.Errorf("ConfinedPath(%q) = (%q, %v), want ErrOutsideRoot", bad, p, err)
+		}
+	}
+	if _, err := os.Stat("/etc/hosts"); err == nil {
+		if p, err := b.ConfinedPath("hosts.mkv"); !errors.Is(err, ErrOutsideRoot) {
+			t.Errorf("ConfinedPath(hosts.mkv) = (%q, %v), want ErrOutsideRoot", p, err)
+		}
+	}
+
+	// 4. Traversal, directory, and missing file are rejected with expected errors.
+	if _, err := b.ConfinedPath("../secret.txt"); !errors.Is(err, ErrInvalidPath) {
+		t.Errorf("ConfinedPath(../secret.txt) err = %v, want ErrInvalidPath", err)
+	}
+	if _, err := b.ConfinedPath("movies"); !errors.Is(err, ErrInvalidPath) {
+		t.Errorf("ConfinedPath(movies dir) err = %v, want ErrInvalidPath", err)
+	}
+	if _, err := b.ConfinedPath("movies/missing.mkv"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("ConfinedPath(missing) err = %v, want ErrNotFound", err)
+	}
+}

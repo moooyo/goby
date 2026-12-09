@@ -1852,6 +1852,248 @@ func TestEmbyPlaybackInfoRegistersStructuredTranscodeSpec(t *testing.T) {
 	}
 }
 
+func TestEmbyRemoteControlOwnershipAndImageAuthorization(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	eventBus := bus.NewMemoryBus("emby-authz-bus")
+	defer func() { _ = eventBus.Close() }()
+
+	idRepo := identity.NewMemoryRepository()
+	idSvc := identity.NewService(idRepo, eventBus, identity.WithBcryptCost(4), identity.WithClock(nowFn))
+	defer func() { _ = idSvc.Close() }()
+
+	alice, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "alice",
+		Password:         "alice-pass!",
+		Role:             identity.RoleUser,
+		AllowedLibraries: []int64{1},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser(alice): %v", err)
+	}
+	bob, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "bob",
+		Password:         "bob-pass!",
+		Role:             identity.RoleUser,
+		AllowedLibraries: []int64{2},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser(bob): %v", err)
+	}
+	if _, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username: "admin",
+		Password: "admin-pass!",
+		Role:     identity.RoleAdmin,
+	}); err != nil {
+		t.Fatalf("CreateUser(admin): %v", err)
+	}
+
+	aliceTok1, aliceP1, err := idSvc.Authenticate(ctx, "alice", "alice-pass!", "iPhone", "alice-phone", "emby", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate(alice #1): %v", err)
+	}
+	aliceTok2, aliceP2, err := idSvc.Authenticate(ctx, "alice", "alice-pass!", "AppleTV", "alice-tv", "emby", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate(alice #2): %v", err)
+	}
+	bobTok, bobP, err := idSvc.Authenticate(ctx, "bob", "bob-pass!", "Web", "bob-web", "emby", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate(bob): %v", err)
+	}
+	adminTok, _, err := idSvc.Authenticate(ctx, "admin", "admin-pass!", "AdminWeb", "admin-web", "emby", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate(admin): %v", err)
+	}
+
+	blobStore := blob.NewMemoryStore()
+	pubPoster := []byte("\x89PNG\r\n\x1a\npublic-poster")
+	privPoster := []byte("\x89PNG\r\n\x1a\nprivate-poster")
+	pubPosterKey, _, err := blobStore.Put(ctx, bytes.NewReader(pubPoster))
+	if err != nil {
+		t.Fatalf("Put(pubPoster): %v", err)
+	}
+	privPosterKey, _, err := blobStore.Put(ctx, bytes.NewReader(privPoster))
+	if err != nil {
+		t.Fatalf("Put(privPoster): %v", err)
+	}
+
+	const (
+		pubItemID  int64 = 1001
+		privItemID int64 = 2002
+	)
+	catRepo := &testCatalogRepo{
+		shards: map[int64]catalog.LibraryShardData{
+			1: {
+				Library: catalog.LibraryView{ID: 1, Name: "Public Movies", Kind: catalog.LibraryKindMovie, ItemCount: 1},
+				Items: []catalog.ItemSummary{
+					{ID: pubItemID, LibraryID: 1, Kind: catalog.KindMovie, Title: "Public Film", SortTitle: "Public Film", PosterBlobKey: pubPosterKey},
+				},
+			},
+			2: {
+				Library: catalog.LibraryView{ID: 2, Name: "Bob Private", Kind: catalog.LibraryKindMovie, ItemCount: 1},
+				Items: []catalog.ItemSummary{
+					{ID: privItemID, LibraryID: 2, Kind: catalog.KindMovie, Title: "Private Film", SortTitle: "Private Film", PosterBlobKey: privPosterKey},
+				},
+			},
+		},
+	}
+	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
+	if err := catSvc.RefreshAll(ctx); err != nil {
+		t.Fatalf("RefreshAll: %v", err)
+	}
+
+	psSvc := playstate.NewService(playstate.NewMemoryStore(), eventBus, playstate.Config{NodeID: "emby-authz-node"})
+	signer, err := ticket.NewSigner(ticket.KeyRing{
+		ActiveEpoch: 1,
+		Keys:        map[uint32][]byte{1: []byte("0123456789abcdef0123456789abcdef")},
+	})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	mpSvc, err := mediaplane.NewService(mediaplane.Config{
+		Signer:      signer,
+		Revocations: idSvc.RevocationCache(),
+		Blobs:       blobStore,
+		Now:         nowFn,
+	})
+	if err != nil {
+		t.Fatalf("mediaplane.NewService: %v", err)
+	}
+
+	adapter := NewAdapter(Config{
+		Identity:   idSvc,
+		Catalog:    catSvc,
+		Playstate:  psSvc,
+		MediaPlane: mpSvc,
+		Blobs:      blobStore,
+		Bus:        eventBus,
+		Now:        nowFn,
+	})
+	if err := adapter.Start(ctx); err != nil {
+		t.Fatalf("adapter.Start: %v", err)
+	}
+	defer func() { _ = adapter.Close() }()
+
+	// Track remote control commands published on the bus.
+	var (
+		cmdMu    sync.Mutex
+		commands []remoteControlBusMsg
+	)
+	unsub := eventBus.Subscribe(topicEmbyRemoteControl, func(_ context.Context, ev bus.Event) {
+		var msg remoteControlBusMsg
+		if err := json.Unmarshal(ev.Payload, &msg); err == nil && msg.Kind == "command" {
+			cmdMu.Lock()
+			commands = append(commands, msg)
+			cmdMu.Unlock()
+		}
+	})
+	defer unsub()
+
+	doReq := func(method, target, tok string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, nil)
+		if tok != "" {
+			req.Header.Set("X-Emby-Token", tok)
+		}
+		rec := httptest.NewRecorder()
+		adapter.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Register capabilities for Alice's TV (session 2) and Bob's Web session.
+	if rec := doReq(http.MethodPost, "/emby/Sessions/Capabilities/Full", aliceTok2); rec.Code != http.StatusNoContent {
+		t.Fatalf("Alice TV capabilities status = %d, want 204", rec.Code)
+	}
+	if rec := doReq(http.MethodPost, "/emby/Sessions/Capabilities/Full", bobTok); rec.Code != http.StatusNoContent {
+		t.Fatalf("Bob capabilities status = %d, want 204", rec.Code)
+	}
+
+	bobSessHex := idcodec.EncodeHex32(bobP.SessionID)
+	aliceSess1Hex := idcodec.EncodeHex32(aliceP1.SessionID)
+	aliceSess2Hex := idcodec.EncodeHex32(aliceP2.SessionID)
+	unknownSessHex := idcodec.EncodeHex32(999999)
+
+	// --- 1. Emby Remote Control Ownership ---
+	// Cross-user command (Alice -> Bob's session) MUST be 403 Forbidden.
+	if rec := doReq(http.MethodPost, "/emby/Sessions/"+bobSessHex+"/Playing/Pause", aliceTok1); rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-user remote play command status = %d, want 403", rec.Code)
+	}
+	// Unknown session ID command by non-admin MUST be 403 Forbidden.
+	if rec := doReq(http.MethodPost, "/emby/Sessions/"+unknownSessHex+"/Playing/Pause", aliceTok1); rec.Code != http.StatusForbidden {
+		t.Fatalf("unknown session remote play command status = %d, want 403", rec.Code)
+	}
+	cmdMu.Lock()
+	if len(commands) != 0 {
+		cmdMu.Unlock()
+		t.Fatalf("expected 0 bus commands from unauthorized callers, got %d", len(commands))
+	}
+	cmdMu.Unlock()
+
+	// Own session command (Alice phone -> Alice phone) succeeds.
+	if rec := doReq(http.MethodPost, "/emby/Sessions/"+aliceSess1Hex+"/Playing/Pause", aliceTok1); rec.Code != http.StatusNoContent {
+		t.Fatalf("self session remote play command status = %d, want 204", rec.Code)
+	}
+	// Same user controlling another owned device (Alice phone -> Alice TV) succeeds.
+	if rec := doReq(http.MethodPost, "/emby/Sessions/"+aliceSess2Hex+"/Playing/Unpause", aliceTok1); rec.Code != http.StatusNoContent {
+		t.Fatalf("same-user secondary device remote play command status = %d, want 204", rec.Code)
+	}
+	// Admin controlling Bob's session succeeds.
+	if rec := doReq(http.MethodPost, "/emby/Sessions/"+bobSessHex+"/Playing/Stop", adminTok); rec.Code != http.StatusNoContent {
+		t.Fatalf("admin remote play command status = %d, want 204", rec.Code)
+	}
+
+	// --- 2. Emby Image Endpoint Authorization ---
+	pubHex := idcodec.EncodeHex32(pubItemID)
+	privHex := idcodec.EncodeHex32(privItemID)
+
+	// Anonymous request MUST be rejected with 401 Unauthorized (never AllLibraries=true!).
+	if rec := doReq(http.MethodGet, "/emby/Items/"+pubHex+"/Images/Primary", ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated public image status = %d, want 401", rec.Code)
+	}
+	if rec := doReq(http.MethodGet, "/emby/Items/"+privHex+"/Images/Primary", ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated private image status = %d, want 401", rec.Code)
+	}
+
+	// Alice (granted library 1 only) cannot fetch Bob's private library 2 poster via header or api_key.
+	if rec := doReq(http.MethodGet, "/emby/Items/"+privHex+"/Images/Primary", aliceTok1); rec.Code != http.StatusForbidden {
+		t.Fatalf("Alice fetching private library image via header status = %d, want 403", rec.Code)
+	}
+	if rec := doReq(http.MethodGet, "/emby/Items/"+privHex+"/Images/Primary?api_key="+aliceTok1, ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("Alice fetching private library image via api_key status = %d, want 403", rec.Code)
+	}
+
+	// Alice CAN fetch public library 1 poster via ?api_key= (standard Emby <img> auth).
+	rec := doReq(http.MethodGet, "/emby/Items/"+pubHex+"/Images/Primary?api_key="+aliceTok1, "")
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), pubPoster) {
+		t.Fatalf("Alice fetching allowed image via api_key = (%d, %q), want (200, pubPoster)", rec.Code, rec.Body.String())
+	}
+
+	// Valid signed blob ticket authenticates the user and STILL enforces library RBAC!
+	aliceTicket, _, err := mpSvc.MintBlobTicket(ticket.Claims{
+		UserID:        alice.ID,
+		SessionID:     aliceP1.SessionID,
+		PolicyVersion: alice.PolicyVersion,
+	}, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("MintBlobTicket(alice): %v", err)
+	}
+	rec = doReq(http.MethodGet, "/emby/Items/"+pubHex+"/Images/Primary?ticket="+aliceTicket, "")
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), pubPoster) {
+		t.Fatalf("Alice fetching allowed image via signed ticket = (%d, %q), want (200, pubPoster)", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(http.MethodGet, "/emby/Items/"+privHex+"/Images/Primary?ticket="+aliceTicket, ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("Alice fetching private image via signed ticket status = %d, want 403", rec.Code)
+	}
+
+	// Bob CAN fetch Bob's private library 2 poster.
+	rec = doReq(http.MethodGet, "/emby/Items/"+privHex+"/Images/Primary", bobTok)
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), privPoster) {
+		t.Fatalf("Bob fetching own private image = (%d, %q), want (200, privPoster)", rec.Code, rec.Body.String())
+	}
+	_ = bob
+}
+
 func decodeJSON(t *testing.T, resp *http.Response, dst any) {
 	t.Helper()
 	defer func() { _ = resp.Body.Close() }()

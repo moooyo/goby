@@ -61,7 +61,10 @@ func (p *ffprobeFallbackProber) ProbeFallback(ctx context.Context, backend stora
 		bin = defaultFFprobeBin
 	}
 
-	inputPath := resolvePOSIXInputPath(backend, relPath)
+	inputPath, err := resolvePOSIXInputPath(backend, relPath)
+	if err != nil {
+		return probe.AssetFacts{}, fmt.Errorf("ffprobe: resolve %s: %w", relPath, err)
+	}
 	var stdin io.ReadCloser
 	if inputPath == "" {
 		rc, err := backend.OpenRange(runCtx, relPath, 0, maxFFprobePipeBytes)

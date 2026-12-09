@@ -53,7 +53,10 @@ func (a *schedulerTranscodeAdapter) EnsureSegment(ctx context.Context, req media
 		return nil, mediaplane.ErrNoTranscoder
 	}
 
-	inputPath := resolvePOSIXInputPath(req.Backend, req.Asset.RelPath)
+	inputPath, err := resolvePOSIXInputPath(req.Backend, req.Asset.RelPath)
+	if err != nil {
+		return nil, err
+	}
 	segReq := compute.SegmentRequest{
 		SessionID:       req.Claims.SessionID,
 		AssetID:         req.Asset.AssetID,
@@ -296,7 +299,10 @@ func (a *schedulerTranscodeAdapter) ServeProgressive(
 	if bin == "" {
 		bin = defaultFFmpegBin
 	}
-	inputPath := resolvePOSIXInputPath(req.Backend, req.Asset.RelPath)
+	inputPath, err := resolvePOSIXInputPath(req.Backend, req.Asset.RelPath)
+	if err != nil {
+		return err
+	}
 	var stdin io.ReadCloser
 	if inputPath == "" {
 		if req.Backend == nil {
@@ -376,16 +382,12 @@ func (a *schedulerTranscodeAdapter) ServeProgressive(
 	return waitErr
 }
 
-func resolvePOSIXInputPath(backend storage.Backend, relPath string) string {
+func resolvePOSIXInputPath(backend storage.Backend, relPath string) (string, error) {
 	posix, ok := backend.(*storage.POSIXBackend)
 	if !ok || posix == nil {
-		return ""
+		return "", nil
 	}
-	clean, err := storage.CleanRelPath(relPath)
-	if err != nil {
-		return ""
-	}
-	return filepath.Join(posix.RootDir(), filepath.FromSlash(clean))
+	return posix.ConfinedPath(relPath)
 }
 
 func inferTranscodeProfile(profileHash string) (vcodec, acodec string, width, height int, bitrateBPS int64) {

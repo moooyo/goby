@@ -217,6 +217,10 @@ func (a *Adapter) handlePartFile(w http.ResponseWriter, r *http.Request, princip
 		http.Error(w, "mediaplane service unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	if a.cfg.Catalog == nil {
+		http.Error(w, "catalog service unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	assetID, err := strconv.ParseInt(r.PathValue("assetId"), 10, 64)
 	if err != nil || assetID <= 0 {
 		http.Error(w, "invalid assetId", http.StatusBadRequest)
@@ -224,19 +228,65 @@ func (a *Adapter) handlePartFile(w http.ResponseWriter, r *http.Request, princip
 	}
 
 	access := userAccessFromPrincipal(principal)
-	if a.cfg.AssetLibraryID != nil {
-		if libID, ok := a.cfg.AssetLibraryID(r.Context(), assetID); ok && !access.AllowsLibrary(libID) {
-			http.Error(w, "forbidden", http.StatusForbidden)
-			return
+
+	var owningItemID int64
+	var owningLibID int64
+	if a.cfg.AssetItemID != nil {
+		if id, ok := a.cfg.AssetItemID(r.Context(), assetID); ok && id > 0 {
+			owningItemID = id
 		}
 	}
-	if rawRK := strings.TrimSpace(r.URL.Query().Get("ratingKey")); rawRK != "" && a.cfg.Catalog != nil {
-		itemID, rkErr := parseRatingKey(rawRK)
+	if owningItemID <= 0 {
+		meta, metaErr := a.cfg.MediaPlane.ResolveAssetMeta(r.Context(), assetID)
+		if metaErr != nil {
+			writeMediaPlaneError(w, metaErr)
+			return
+		}
+		owningItemID = meta.ItemID
+		owningLibID = meta.LibraryID
+	}
+	if owningLibID <= 0 && a.cfg.AssetLibraryID != nil {
+		if libID, ok := a.cfg.AssetLibraryID(r.Context(), assetID); ok && libID > 0 {
+			owningLibID = libID
+		}
+	}
+	if owningLibID > 0 && !access.AllowsLibrary(owningLibID) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+
+	// If the caller also supplied ?ratingKey=, ensure it refers to the same owning
+	// item so a restricted client cannot substitute an allowed ratingKey.
+	if rawRK := strings.TrimSpace(r.URL.Query().Get("ratingKey")); rawRK != "" {
+		rkItemID, rkErr := parseRatingKey(rawRK)
 		if rkErr != nil {
 			http.Error(w, "invalid ratingKey", http.StatusBadRequest)
 			return
 		}
-		if _, itemErr := a.cfg.Catalog.GetItemSummary(r.Context(), access, itemID); itemErr != nil {
+		if owningItemID > 0 && rkItemID != owningItemID {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		if owningItemID <= 0 {
+			owningItemID = rkItemID
+		}
+	}
+
+	if owningItemID <= 0 {
+		// Fail closed: cannot verify owning item's library grants, parental rating, or blocked tags.
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+
+	// Always validate item-level access (library grants, MaxParentalRating, BlockedTags)
+	// regardless of whether the client supplied ?ratingKey=.
+	if _, itemErr := a.cfg.Catalog.GetItemSummary(r.Context(), access, owningItemID); itemErr != nil {
+		if errors.Is(itemErr, catalog.ErrNotFound) {
+			if _, detErr := a.cfg.Catalog.GetDetail(r.Context(), access, owningItemID); detErr != nil {
+				writeCatalogError(w, detErr)
+				return
+			}
+		} else {
 			writeCatalogError(w, itemErr)
 			return
 		}

@@ -174,6 +174,17 @@ func (s *Service) MintBlobTicket(claims ticket.Claims, ttl time.Duration) (token
 	return tok, signed.AllowedPrefix, nil
 }
 
+// ResolveAssetMeta resolves immutable metadata (including owning ItemID and
+// LibraryID) for assetID so protocol adapters can enforce item-level RBAC before
+// delegating to ServeDirect.
+func (s *Service) ResolveAssetMeta(ctx context.Context, assetID int64) (AssetMeta, error) {
+	meta, _, err := s.resolveAsset(ctx, assetID)
+	if err != nil {
+		return AssetMeta{}, err
+	}
+	return meta, nil
+}
+
 // ServeDirect implements Tier 0 Direct Play, streaming the original asset from
 // storage.Backend with HTTP Range (206 Partial Content) support via http.ServeContent.
 // When the underlying handle implements io.ReadSeeker (e.g. *os.File from POSIXBackend),
