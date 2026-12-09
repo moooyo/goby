@@ -261,6 +261,25 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 
+			if a.mediaPlane != nil && (plan.Tier == playback.TierDemuxedHybrid || plan.Tier == playback.TierWindowTranscode) {
+				burnSubIdx := -1
+				if plan.SubtitleDelivery == playback.SubtitleBurnIn && plan.SelectedSubIdx >= 0 {
+					burnSubIdx = plan.SelectedSubIdx
+				}
+				a.mediaPlane.RegisterTranscodeSpec(plan.ProfileHash, mediaplane.TranscodeSpec{
+					VideoCodec:       plan.TargetVideoCodec,
+					AudioCodec:       plan.TargetAudioCodec,
+					TargetWidth:      plan.TargetWidth,
+					TargetHeight:     plan.TargetHeight,
+					VideoBitrateBPS:  plan.TargetBitrateBPS,
+					AudioChannels:    plan.TargetChannels,
+					TargetBitDepth:   plan.TargetBitDepth,
+					ToneMapSDR:       plan.ToneMapSDR,
+					SelectedAudioIdx: plan.SelectedAudioIdx,
+					BurnSubtitleIdx:  burnSubIdx,
+				})
+			}
+
 			assetTok, _, err := a.mediaPlane.MintAssetTicket(ticket.Claims{
 				UserID:        principal.User.ID,
 				SessionID:     principal.SessionID,
@@ -320,17 +339,29 @@ func translateDeviceProfile(dp *embyDeviceProfile, req playbackInfoRequest) play
 			continue
 		}
 		videoDPCount++
-		cap.Containers = appendSplitLower(cap.Containers, p.Container)
-		if strings.TrimSpace(p.VideoCodec) == "" && strings.TrimSpace(p.Container) != "" {
-			cap.VideoCodecs = appendUnique(cap.VideoCodecs, "h264", "hevc", "av1", "vp9")
+		containers := appendSplitLower(nil, p.Container)
+		var videoCodecs []string
+		if strings.TrimSpace(p.VideoCodec) == "" && len(containers) > 0 {
+			videoCodecs = []string{"h264", "hevc", "av1", "vp9"}
 		} else {
-			cap.VideoCodecs = appendSplitLower(cap.VideoCodecs, p.VideoCodec)
+			videoCodecs = appendSplitLower(nil, p.VideoCodec)
 		}
-		if strings.TrimSpace(p.AudioCodec) == "" && strings.TrimSpace(p.Container) != "" {
-			cap.AudioCodecs = appendUnique(cap.AudioCodecs, "aac", "opus", "ac3", "eac3", "flac", "mp3")
+		var audioCodecs []string
+		if strings.TrimSpace(p.AudioCodec) == "" && len(containers) > 0 {
+			audioCodecs = []string{"aac", "opus", "ac3", "eac3", "flac", "mp3"}
 		} else {
-			cap.AudioCodecs = appendSplitLower(cap.AudioCodecs, p.AudioCodec)
+			audioCodecs = appendSplitLower(nil, p.AudioCodec)
 		}
+		if len(containers) > 0 || len(videoCodecs) > 0 || len(audioCodecs) > 0 {
+			cap.DirectPlayProfiles = append(cap.DirectPlayProfiles, playback.ContainerProfile{
+				Containers:  containers,
+				VideoCodecs: videoCodecs,
+				AudioCodecs: audioCodecs,
+			})
+		}
+		cap.Containers = appendUnique(cap.Containers, containers...)
+		cap.VideoCodecs = appendUnique(cap.VideoCodecs, videoCodecs...)
+		cap.AudioCodecs = appendUnique(cap.AudioCodecs, audioCodecs...)
 	}
 
 	// Fallback to TranscodingProfiles when DirectPlayProfiles omit video/audio codecs.
@@ -357,45 +388,44 @@ func translateDeviceProfile(dp *embyDeviceProfile, req playbackInfoRequest) play
 	}
 
 	// Parse CodecProfiles conditions (resolution, bit depth, HDR/DV, audio channels).
+	// Codec-specific profiles populate VideoConstraints/AudioConstraints so limits on
+	// one codec (e.g. H.264 1080p 8-bit SDR) never leak onto another (e.g. 4K HEVC HDR).
 	for _, cp := range dp.CodecProfiles {
-		for _, cond := range cp.Conditions {
-			prop := strings.ToLower(strings.TrimSpace(cond.Property))
-			op := strings.ToLower(strings.TrimSpace(cond.Condition))
-			val := strings.TrimSpace(cond.Value)
-			switch prop {
-			case "width":
-				if op == "lessthanequal" {
-					if w := parsePositiveInt(val); w > 0 && (cap.MaxWidth == 0 || w < cap.MaxWidth) {
-						cap.MaxWidth = w
-					}
-				}
-			case "height":
-				if op == "lessthanequal" {
-					if h := parsePositiveInt(val); h > 0 && (cap.MaxHeight == 0 || h < cap.MaxHeight) {
-						cap.MaxHeight = h
-					}
-				}
-			case "audiochannels":
-				if op == "lessthanequal" {
-					if ch := parsePositiveInt(val); ch > 0 && (cap.MaxAudioChannels == 0 || ch < cap.MaxAudioChannels) {
-						cap.MaxAudioChannels = ch
-					}
-				}
-			case "videobitdepth":
-				if op == "lessthanequal" {
-					if bd := parsePositiveInt(val); bd >= 10 {
-						cap.Supports10Bit = true
-					}
-				}
-			case "videorangetype":
-				upper := strings.ToUpper(val)
-				if strings.Contains(upper, "HDR") {
-					cap.SupportsHDR = true
-				}
-				if strings.Contains(upper, "DOVI") || strings.Contains(upper, "DOLBY") {
-					cap.SupportsDV = true
-				}
+		codecs := appendSplitLower(nil, cp.Codec)
+		if len(codecs) == 0 {
+			for _, cond := range cp.Conditions {
+				applyGlobalCodecCondition(&cap, cond)
 			}
+			continue
+		}
+
+		cpType := strings.ToLower(strings.TrimSpace(cp.Type))
+		var target map[string]playback.CodecConstraint
+		switch cpType {
+		case "", "video":
+			if cap.VideoConstraints == nil {
+				cap.VideoConstraints = make(map[string]playback.CodecConstraint)
+			}
+			target = cap.VideoConstraints
+		case "videoaudio", "audio":
+			if cap.AudioConstraints == nil {
+				cap.AudioConstraints = make(map[string]playback.CodecConstraint)
+			}
+			target = cap.AudioConstraints
+		default:
+			continue
+		}
+
+		for _, rawCodec := range codecs {
+			norm := normalizeEmbyCodec(rawCodec)
+			if norm == "" {
+				continue
+			}
+			constraint := target[norm]
+			for _, cond := range cp.Conditions {
+				applyCodecCondition(&constraint, cond)
+			}
+			target[norm] = constraint
 		}
 	}
 
@@ -1225,4 +1255,115 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+func normalizeEmbyCodec(codec string) string {
+	switch strings.ToLower(strings.TrimSpace(codec)) {
+	case "avc", "avc1":
+		return "h264"
+	case "h265", "hvc1", "hev1":
+		return "hevc"
+	default:
+		return strings.ToLower(strings.TrimSpace(codec))
+	}
+}
+
+func applyCodecCondition(dst *playback.CodecConstraint, cond embyProfileCondition) {
+	prop := strings.ToLower(strings.TrimSpace(cond.Property))
+	op := strings.ToLower(strings.TrimSpace(cond.Condition))
+	val := strings.TrimSpace(cond.Value)
+	switch prop {
+	case "width":
+		if op == "lessthanequal" {
+			if w := parsePositiveInt(val); w > 0 && (dst.MaxWidth == 0 || w < dst.MaxWidth) {
+				dst.MaxWidth = w
+			}
+		}
+	case "height":
+		if op == "lessthanequal" {
+			if h := parsePositiveInt(val); h > 0 && (dst.MaxHeight == 0 || h < dst.MaxHeight) {
+				dst.MaxHeight = h
+			}
+		}
+	case "audiochannels":
+		if op == "lessthanequal" {
+			if ch := parsePositiveInt(val); ch > 0 && (dst.MaxAudioChannels == 0 || ch < dst.MaxAudioChannels) {
+				dst.MaxAudioChannels = ch
+			}
+		}
+	case "videobitdepth":
+		bd := parseConditionMaxInt(op, val)
+		if bd > 0 && (dst.MaxBitDepth == 0 || bd < dst.MaxBitDepth) {
+			dst.MaxBitDepth = bd
+		}
+	case "videorangetype":
+		if op == "notequals" {
+			return
+		}
+		upper := strings.ToUpper(val)
+		if strings.Contains(upper, "HDR") || strings.Contains(upper, "HLG") {
+			dst.SupportsHDR = true
+		}
+		if strings.Contains(upper, "DOVI") || strings.Contains(upper, "DOLBY") {
+			dst.SupportsDV = true
+		}
+	}
+}
+
+func applyGlobalCodecCondition(cap *playback.ClientCapability, cond embyProfileCondition) {
+	prop := strings.ToLower(strings.TrimSpace(cond.Property))
+	op := strings.ToLower(strings.TrimSpace(cond.Condition))
+	val := strings.TrimSpace(cond.Value)
+	switch prop {
+	case "width":
+		if op == "lessthanequal" {
+			if w := parsePositiveInt(val); w > 0 && (cap.MaxWidth == 0 || w < cap.MaxWidth) {
+				cap.MaxWidth = w
+			}
+		}
+	case "height":
+		if op == "lessthanequal" {
+			if h := parsePositiveInt(val); h > 0 && (cap.MaxHeight == 0 || h < cap.MaxHeight) {
+				cap.MaxHeight = h
+			}
+		}
+	case "audiochannels":
+		if op == "lessthanequal" {
+			if ch := parsePositiveInt(val); ch > 0 && (cap.MaxAudioChannels == 0 || ch < cap.MaxAudioChannels) {
+				cap.MaxAudioChannels = ch
+			}
+		}
+	case "videobitdepth":
+		if bd := parseConditionMaxInt(op, val); bd >= 10 {
+			cap.Supports10Bit = true
+		}
+	case "videorangetype":
+		if op == "notequals" {
+			return
+		}
+		upper := strings.ToUpper(val)
+		if strings.Contains(upper, "HDR") || strings.Contains(upper, "HLG") {
+			cap.SupportsHDR = true
+		}
+		if strings.Contains(upper, "DOVI") || strings.Contains(upper, "DOLBY") {
+			cap.SupportsDV = true
+		}
+	}
+}
+
+func parseConditionMaxInt(op, val string) int {
+	switch op {
+	case "lessthanequal":
+		return parsePositiveInt(val)
+	case "equals", "equalsany":
+		maxVal := 0
+		for _, part := range strings.Split(val, "|") {
+			if v := parsePositiveInt(strings.TrimSpace(part)); v > maxVal {
+				maxVal = v
+			}
+		}
+		return maxVal
+	default:
+		return 0
+	}
 }

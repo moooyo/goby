@@ -62,10 +62,10 @@ func (r *PGRepository) upsertFlatMovieBatchBulk(
 		INSERT INTO catalog_items (library_id, kind, canonical_key, title, sort_title, release_year)
 		SELECT $1, 'movie', ck, t, st, ry
 		FROM unnest($2::text[], $3::text[], $4::text[], $5::smallint[]) AS u(ck, t, st, ry)
-		ON CONFLICT (canonical_key) DO UPDATE SET
-			title = EXCLUDED.title,
-			sort_title = EXCLUDED.sort_title,
-			release_year = COALESCE(EXCLUDED.release_year, catalog_items.release_year),
+		ON CONFLICT (library_id, canonical_key) DO UPDATE SET
+			title = COALESCE(NULLIF(catalog_items.title, ''), EXCLUDED.title),
+			sort_title = COALESCE(NULLIF(catalog_items.sort_title, ''), EXCLUDED.sort_title),
+			release_year = COALESCE(catalog_items.release_year, EXCLUDED.release_year),
 			updated_at = now()
 		RETURNING canonical_key, id`,
 		libraryID, canonicalKeys, titles, sortTitles, years,

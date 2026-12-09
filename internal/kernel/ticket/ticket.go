@@ -17,11 +17,14 @@ const (
 	// QueryParam is the protocol-neutral query parameter carrying signed media tickets.
 	QueryParam = "ticket"
 
-	// DefaultTTL is the default capability ticket lifetime (10 minutes).
-	DefaultTTL = 10 * time.Minute
+	// DefaultTTL is the default capability ticket lifetime for VOD playback (6 hours).
+	DefaultTTL = 6 * time.Hour
 
-	// MaxTTL caps signed media ticket lifetime to 15 minutes per RFC v1.2.
-	MaxTTL = 15 * time.Minute
+	// MaxTTL caps signed media ticket lifetime to 12 hours to support long VOD sessions and pauses.
+	MaxTTL = 12 * time.Hour
+
+	// InternalTTL is the short-lived ticket lifetime used for internal worker range URLs (5 minutes).
+	InternalTTL = 5 * time.Minute
 
 	minSecretLen = 32
 	cacheShards  = 16

@@ -4,20 +4,43 @@ import (
 	"context"
 	"encoding/json"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/moooyo/goby/internal/platform/bus"
 )
 
+const (
+	defaultLiveBroadcastInterval = 15 * time.Second
+	livePublishQueueSize         = 256
+)
+
+var (
+	_ Store         = (*PGStore)(nil)
+	_ ProgressStore = (*PGStore)(nil)
+	_ Store         = (*MemoryStore)(nil)
+	_ ProgressStore = (*MemoryStore)(nil)
+)
+
 // ItemState is the protocol-neutral persisted playstate for one (user, item).
 type ItemState struct {
+	UserID          int64
+	ItemID          int64
+	Watched         bool
+	PositionMS      int64
+	PlayCount       int32
+	Favorite        bool
+	LastPlayedUnix  int64
+	PartialProgress bool `json:"-"`
+}
+
+// ProgressDelta represents an incremental playback position update emitted by
+// heartbeats without modifying watched, favorite, or play_count state.
+type ProgressDelta struct {
 	UserID         int64
 	ItemID         int64
-	Watched        bool
 	PositionMS     int64
-	PlayCount      int32
-	Favorite       bool
 	LastPlayedUnix int64
 }
 
@@ -36,9 +59,13 @@ type ActiveStream struct {
 	UpdatedAt  int64  `json:"updated_at"`
 }
 
-// DeltaHook is invoked synchronously on write-through updates so the local CQRS
-// catalog index reflects Read-Your-Writes immediately before async DB flush.
+// DeltaHook is invoked synchronously on write-through full/critical updates so
+// the local CQRS catalog index reflects Read-Your-Writes immediately.
 type DeltaHook func(state ItemState)
+
+// ProgressDeltaHook is invoked synchronously on incremental heartbeat progress
+// updates without touching watched/favorite/play_count fields.
+type ProgressDeltaHook func(delta ProgressDelta)
 
 // Store persists user playstate in batches or synchronously on critical transitions.
 type Store interface {
@@ -46,32 +73,56 @@ type Store interface {
 	Get(ctx context.Context, userID, itemID int64) (ItemState, bool, error)
 }
 
-// Config controls coalesced heartbeat flush cadence and active stream TTL.
+// ProgressStore is an optional extension of Store supporting incremental progress
+// batch upserts that never read or overwrite watched, favorite, or play_count.
+type ProgressStore interface {
+	UpsertProgressBatch(ctx context.Context, deltas []ProgressDelta) error
+}
+
+// Config controls coalesced heartbeat flush cadence, active stream TTL, and
+// cross-node live-session broadcast throttling.
 type Config struct {
-	NodeID        string
-	FlushInterval time.Duration
-	ActiveTTL     time.Duration
+	NodeID                string
+	FlushInterval         time.Duration
+	ActiveTTL             time.Duration
+	LiveBroadcastInterval time.Duration
+}
+
+type liveBroadcastState struct {
+	at     time.Time
+	paused bool
+	itemID int64
+}
+
+type liveSessionMessage struct {
+	Remove bool         `json:"remove,omitempty"`
+	Stream ActiveStream `json:"stream"`
 }
 
 // Service implements RFC v1.2 Write-Through Read-Your-Writes playstate:
-//   - Regular TimeUpdate heartbeats update local state synchronously and coalesce
-//     per (user_id, item_id) into 5-10s batched UNNEST flushes to PostgreSQL.
+//   - Regular TimeUpdate heartbeats update local state synchronously with zero DB
+//     reads and coalesce per (user_id, item_id) into 5-10s batched UNNEST flushes.
 //   - Critical transitions (Stopped, MarkPlayed, MarkFavorite) commit immediately
 //     to PostgreSQL, update local memory synchronously, and broadcast over Bus.
-//   - Read-only active playback observations stay purely in memory + Bus.
+//   - Read-only active playback observations stay purely in memory + throttled Bus.
 type Service struct {
 	store    Store
 	eventBus bus.Bus
 	cfg      Config
 
-	hookMu sync.RWMutex
-	hooks  []DeltaHook
+	hookMu        sync.RWMutex
+	hooks         []DeltaHook
+	progressHooks []ProgressDeltaHook
 
-	pendingMu sync.Mutex
-	pending   map[userItemKey]ItemState
+	pendingMu       sync.Mutex
+	pendingProgress map[userItemKey]ProgressDelta
 
-	activeMu sync.RWMutex
-	active   map[int64]ActiveStream // keyed by session_id
+	activeMu      sync.RWMutex
+	active        map[int64]ActiveStream // keyed by session_id
+	lastBroadcast map[int64]liveBroadcastState
+
+	livePubCh chan liveSessionMessage
+	running   atomic.Bool
 
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -93,19 +144,33 @@ func NewService(store Store, eventBus bus.Bus, cfg Config) *Service {
 	if cfg.ActiveTTL <= 0 {
 		cfg.ActiveTTL = 90 * time.Second
 	}
+	if cfg.LiveBroadcastInterval <= 0 {
+		cfg.LiveBroadcastInterval = defaultLiveBroadcastInterval
+	}
 	return &Service{
-		store:    store,
-		eventBus: eventBus,
-		cfg:      cfg,
-		pending:  make(map[userItemKey]ItemState),
-		active:   make(map[int64]ActiveStream),
+		store:           store,
+		eventBus:        eventBus,
+		cfg:             cfg,
+		pendingProgress: make(map[userItemKey]ProgressDelta),
+		active:          make(map[int64]ActiveStream),
+		lastBroadcast:   make(map[int64]liveBroadcastState),
+		livePubCh:       make(chan liveSessionMessage, livePublishQueueSize),
 	}
 }
 
-// OnDelta registers a synchronous write-through listener (e.g. core/catalog CQRS index).
+// OnDelta registers a synchronous write-through listener for full/critical transitions
+// (e.g. core/catalog CQRS index).
 func (s *Service) OnDelta(hook DeltaHook) {
 	s.hookMu.Lock()
 	s.hooks = append(s.hooks, hook)
+	s.hookMu.Unlock()
+}
+
+// OnProgressDelta registers a synchronous write-through listener for incremental
+// heartbeat progress updates.
+func (s *Service) OnProgressDelta(hook ProgressDeltaHook) {
+	s.hookMu.Lock()
+	s.progressHooks = append(s.progressHooks, hook)
 	s.hookMu.Unlock()
 }
 
@@ -113,6 +178,7 @@ func (s *Service) OnDelta(hook DeltaHook) {
 func (s *Service) Start(ctx context.Context) {
 	runCtx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
+	s.running.Store(true)
 
 	var unsubPS, unsubLive func()
 	if s.eventBus != nil {
@@ -126,21 +192,36 @@ func (s *Service) Start(ctx context.Context) {
 			}
 		})
 		unsubLive = s.eventBus.Subscribe(bus.TopicLiveSession, func(_ context.Context, ev bus.Event) {
-			var msg struct {
-				Remove bool         `json:"remove,omitempty"`
-				Stream ActiveStream `json:"stream"`
-			}
+			var msg liveSessionMessage
 			if err := json.Unmarshal(ev.Payload, &msg); err != nil || msg.Stream.SessionID <= 0 {
+				return
+			}
+			if msg.Stream.NodeID == s.cfg.NodeID {
 				return
 			}
 			s.activeMu.Lock()
 			if msg.Remove {
 				delete(s.active, msg.Stream.SessionID)
-			} else {
+			} else if cur, ok := s.active[msg.Stream.SessionID]; !ok || msg.Stream.UpdatedAt >= cur.UpdatedAt {
 				s.active[msg.Stream.SessionID] = msg.Stream
 			}
 			s.activeMu.Unlock()
 		})
+
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			for {
+				select {
+				case <-runCtx.Done():
+					return
+				case msg := <-s.livePubCh:
+					pubCtx, pubCancel := context.WithTimeout(runCtx, 2*time.Second)
+					_ = s.eventBus.Publish(pubCtx, bus.TopicLiveSession, msg)
+					pubCancel()
+				}
+			}
+		}()
 	}
 
 	s.wg.Add(1)
@@ -171,6 +252,7 @@ func (s *Service) Start(ctx context.Context) {
 
 // Stop flushes pending heartbeats and stops background goroutines.
 func (s *Service) Stop() {
+	s.running.Store(false)
 	if r := s.cancel; r != nil {
 		r()
 	}
@@ -178,7 +260,8 @@ func (s *Service) Stop() {
 }
 
 // ReportHeartbeat processes a regular playback progress heartbeat:
-// synchronous write-through into memory + coalesced async DB batch flush.
+// lock-free-friendly synchronous write-through into memory (zero DB reads) +
+// coalesced async DB batch flush + throttled cross-node live-session broadcast.
 func (s *Service) ReportHeartbeat(ctx context.Context, stream ActiveStream, now time.Time) {
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -186,27 +269,41 @@ func (s *Service) ReportHeartbeat(ctx context.Context, stream ActiveStream, now 
 	stream.NodeID = s.cfg.NodeID
 	stream.UpdatedAt = now.Unix()
 
+	var shouldBroadcast bool
 	s.activeMu.Lock()
 	s.active[stream.SessionID] = stream
+	if s.eventBus != nil && stream.SessionID > 0 {
+		prev, ok := s.lastBroadcast[stream.SessionID]
+		if !ok || prev.paused != stream.Paused || prev.itemID != stream.ItemID || now.Sub(prev.at) >= s.cfg.LiveBroadcastInterval {
+			s.lastBroadcast[stream.SessionID] = liveBroadcastState{
+				at:     now,
+				paused: stream.Paused,
+				itemID: stream.ItemID,
+			}
+			shouldBroadcast = true
+		}
+	}
 	s.activeMu.Unlock()
 
+	if shouldBroadcast {
+		s.publishLiveSession(ctx, liveSessionMessage{Stream: stream})
+	}
+
 	if stream.UserID > 0 && stream.ItemID > 0 {
-		key := userItemKey{userID: stream.UserID, itemID: stream.ItemID}
-		s.pendingMu.Lock()
-		st, exists := s.pending[key]
-		if !exists {
-			if cur, ok, err := s.store.Get(ctx, stream.UserID, stream.ItemID); err == nil && ok {
-				st = cur
-			} else {
-				st = ItemState{UserID: stream.UserID, ItemID: stream.ItemID}
-			}
+		delta := ProgressDelta{
+			UserID:         stream.UserID,
+			ItemID:         stream.ItemID,
+			PositionMS:     max(stream.PositionMS, 0),
+			LastPlayedUnix: now.Unix(),
 		}
-		st.PositionMS = max(stream.PositionMS, 0)
-		st.LastPlayedUnix = now.Unix()
-		s.pending[key] = st
+		key := userItemKey{userID: delta.UserID, itemID: delta.ItemID}
+		s.pendingMu.Lock()
+		if cur, exists := s.pendingProgress[key]; !exists || delta.LastPlayedUnix >= cur.LastPlayedUnix {
+			s.pendingProgress[key] = delta
+		}
 		s.pendingMu.Unlock()
 
-		s.emitLocalHooks(st)
+		s.emitProgressHooks(delta)
 	}
 }
 
@@ -219,11 +316,12 @@ func (s *Service) ReportStopped(ctx context.Context, sessionID, userID, itemID, 
 	}
 	s.activeMu.Lock()
 	delete(s.active, sessionID)
+	delete(s.lastBroadcast, sessionID)
 	s.activeMu.Unlock()
 	if s.eventBus != nil && sessionID > 0 {
-		_ = s.eventBus.Publish(ctx, bus.TopicLiveSession, map[string]any{
-			"remove": true,
-			"stream": ActiveStream{SessionID: sessionID},
+		s.publishLiveSession(ctx, liveSessionMessage{
+			Remove: true,
+			Stream: ActiveStream{SessionID: sessionID, NodeID: s.cfg.NodeID},
 		})
 	}
 
@@ -297,27 +395,50 @@ func (s *Service) ActiveCountForUser(userID int64, now time.Time) int {
 	return n
 }
 
-// Flush writes all coalesced heartbeats in one batched UpsertBatch call.
+// Flush writes all coalesced heartbeats in one batched UpsertProgressBatch call
+// (falling back to read-merge + UpsertBatch only for custom stores without ProgressStore).
 func (s *Service) Flush(ctx context.Context) error {
 	s.pendingMu.Lock()
-	if len(s.pending) == 0 {
+	if len(s.pendingProgress) == 0 {
 		s.pendingMu.Unlock()
 		return nil
 	}
-	batch := make([]ItemState, 0, len(s.pending))
-	for k, v := range s.pending {
-		batch = append(batch, v)
-		delete(s.pending, k)
+	deltas := make([]ProgressDelta, 0, len(s.pendingProgress))
+	for k, v := range s.pendingProgress {
+		deltas = append(deltas, v)
+		delete(s.pendingProgress, k)
 	}
 	s.pendingMu.Unlock()
 
-	if err := s.store.UpsertBatch(ctx, batch); err != nil {
+	var err error
+	if ps, ok := s.store.(ProgressStore); ok {
+		err = ps.UpsertProgressBatch(ctx, deltas)
+	} else {
+		states := make([]ItemState, 0, len(deltas))
+		for _, d := range deltas {
+			var st ItemState
+			if cur, ok, gErr := s.store.Get(ctx, d.UserID, d.ItemID); gErr == nil && ok {
+				st = cur
+			} else {
+				st = ItemState{UserID: d.UserID, ItemID: d.ItemID}
+			}
+			if st.LastPlayedUnix == 0 || d.LastPlayedUnix >= st.LastPlayedUnix {
+				st.PositionMS = d.PositionMS
+				if d.LastPlayedUnix > st.LastPlayedUnix {
+					st.LastPlayedUnix = d.LastPlayedUnix
+				}
+			}
+			states = append(states, st)
+		}
+		err = s.store.UpsertBatch(ctx, states)
+	}
+	if err != nil {
 		// Re-queue on transient failure without losing newer updates.
 		s.pendingMu.Lock()
-		for _, st := range batch {
-			k := userItemKey{userID: st.UserID, itemID: st.ItemID}
-			if _, newer := s.pending[k]; !newer {
-				s.pending[k] = st
+		for _, d := range deltas {
+			k := userItemKey{userID: d.UserID, itemID: d.ItemID}
+			if cur, newer := s.pendingProgress[k]; !newer || d.LastPlayedUnix > cur.LastPlayedUnix {
+				s.pendingProgress[k] = d
 			}
 		}
 		s.pendingMu.Unlock()
@@ -329,21 +450,26 @@ func (s *Service) Flush(ctx context.Context) error {
 func (s *Service) loadCurrent(ctx context.Context, userID, itemID int64) ItemState {
 	key := userItemKey{userID: userID, itemID: itemID}
 	s.pendingMu.Lock()
-	if st, ok := s.pending[key]; ok {
-		s.pendingMu.Unlock()
-		return st
-	}
+	delta, hasDelta := s.pendingProgress[key]
 	s.pendingMu.Unlock()
-	if st, ok, err := s.store.Get(ctx, userID, itemID); err == nil && ok {
-		return st
+
+	st, ok, err := s.store.Get(ctx, userID, itemID)
+	if err != nil || !ok {
+		st = ItemState{UserID: userID, ItemID: itemID}
 	}
-	return ItemState{UserID: userID, ItemID: itemID}
+	if hasDelta && (st.LastPlayedUnix == 0 || delta.LastPlayedUnix >= st.LastPlayedUnix) {
+		st.PositionMS = delta.PositionMS
+		if delta.LastPlayedUnix > st.LastPlayedUnix {
+			st.LastPlayedUnix = delta.LastPlayedUnix
+		}
+	}
+	return st
 }
 
 func (s *Service) commitCritical(ctx context.Context, st ItemState) (ItemState, error) {
 	key := userItemKey{userID: st.UserID, itemID: st.ItemID}
 	s.pendingMu.Lock()
-	delete(s.pending, key)
+	delete(s.pendingProgress, key)
 	s.pendingMu.Unlock()
 
 	if err := s.store.UpsertBatch(ctx, []ItemState{st}); err != nil {
@@ -365,12 +491,59 @@ func (s *Service) emitLocalHooks(st ItemState) {
 	}
 }
 
+func (s *Service) emitProgressHooks(delta ProgressDelta) {
+	s.hookMu.RLock()
+	pHooks := append([]ProgressDeltaHook(nil), s.progressHooks...)
+	var dHooks []DeltaHook
+	if len(pHooks) == 0 && len(s.hooks) > 0 {
+		dHooks = append([]DeltaHook(nil), s.hooks...)
+	}
+	s.hookMu.RUnlock()
+
+	if len(pHooks) > 0 {
+		for _, h := range pHooks {
+			h(delta)
+		}
+		return
+	}
+	if len(dHooks) > 0 {
+		st := ItemState{
+			UserID:          delta.UserID,
+			ItemID:          delta.ItemID,
+			PositionMS:      delta.PositionMS,
+			LastPlayedUnix:  delta.LastPlayedUnix,
+			PartialProgress: true,
+		}
+		for _, h := range dHooks {
+			h(st)
+		}
+	}
+}
+
+func (s *Service) publishLiveSession(ctx context.Context, msg liveSessionMessage) {
+	if s.eventBus == nil {
+		return
+	}
+	if s.running.Load() {
+		select {
+		case s.livePubCh <- msg:
+			return
+		default:
+			if !msg.Remove {
+				return
+			}
+		}
+	}
+	_ = s.eventBus.Publish(ctx, bus.TopicLiveSession, msg)
+}
+
 func (s *Service) pruneActive(now time.Time) {
 	cutoff := now.Add(-s.cfg.ActiveTTL).Unix()
 	s.activeMu.Lock()
 	for id, st := range s.active {
 		if st.UpdatedAt < cutoff {
 			delete(s.active, id)
+			delete(s.lastBroadcast, id)
 		}
 	}
 	s.activeMu.Unlock()
@@ -426,6 +599,40 @@ func (p *PGStore) UpsertBatch(ctx context.Context, states []ItemState) error {
 	return err
 }
 
+// UpsertProgressBatch persists coalesced playback position heartbeats via bulk UNNEST
+// without ever modifying watched, favorite, or play_count columns.
+func (p *PGStore) UpsertProgressBatch(ctx context.Context, deltas []ProgressDelta) error {
+	if len(deltas) == 0 {
+		return nil
+	}
+	userIDs := make([]int64, len(deltas))
+	itemIDs := make([]int64, len(deltas))
+	posMS := make([]int64, len(deltas))
+	lastPlayed := make([]*time.Time, len(deltas))
+	for i, d := range deltas {
+		userIDs[i] = d.UserID
+		itemIDs[i] = d.ItemID
+		posMS[i] = max(d.PositionMS, 0)
+		if d.LastPlayedUnix > 0 {
+			ts := time.Unix(d.LastPlayedUnix, 0).UTC()
+			lastPlayed[i] = &ts
+		}
+	}
+	_, err := p.pool.Exec(ctx, `
+		INSERT INTO user_item_state (user_id, item_id, position_ms, last_played_at, updated_at)
+		SELECT u, i, pos, lp, now()
+		FROM unnest($1::bigint[], $2::bigint[], $3::bigint[], $4::timestamptz[])
+		     AS t(u, i, pos, lp)
+		ON CONFLICT (user_id, item_id) DO UPDATE SET
+			position_ms = EXCLUDED.position_ms,
+			last_played_at = GREATEST(COALESCE(user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.last_played_at),
+			updated_at = now()
+		WHERE user_item_state.last_played_at IS NULL OR user_item_state.last_played_at <= EXCLUDED.last_played_at`,
+		userIDs, itemIDs, posMS, lastPlayed,
+	)
+	return err
+}
+
 func (p *PGStore) Get(ctx context.Context, userID, itemID int64) (ItemState, bool, error) {
 	var st ItemState
 	var lp *time.Time
@@ -444,10 +651,11 @@ func (p *PGStore) Get(ctx context.Context, userID, itemID int64) (ItemState, boo
 	return st, true, nil
 }
 
-// MemoryStore is an in-memory Store for unit tests.
+// MemoryStore is an in-memory Store + ProgressStore for unit tests.
 type MemoryStore struct {
 	mu      sync.RWMutex
 	batches int
+	gets    atomic.Int64
 	data    map[userItemKey]ItemState
 }
 
@@ -465,7 +673,29 @@ func (m *MemoryStore) UpsertBatch(_ context.Context, states []ItemState) error {
 	return nil
 }
 
+func (m *MemoryStore) UpsertProgressBatch(_ context.Context, deltas []ProgressDelta) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.batches++
+	for _, d := range deltas {
+		key := userItemKey{userID: d.UserID, itemID: d.ItemID}
+		st, ok := m.data[key]
+		if !ok {
+			st = ItemState{UserID: d.UserID, ItemID: d.ItemID}
+		}
+		if st.LastPlayedUnix == 0 || d.LastPlayedUnix >= st.LastPlayedUnix {
+			st.PositionMS = max(d.PositionMS, 0)
+			if d.LastPlayedUnix > st.LastPlayedUnix {
+				st.LastPlayedUnix = d.LastPlayedUnix
+			}
+		}
+		m.data[key] = st
+	}
+	return nil
+}
+
 func (m *MemoryStore) Get(_ context.Context, userID, itemID int64) (ItemState, bool, error) {
+	m.gets.Add(1)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	st, ok := m.data[userItemKey{userID: userID, itemID: itemID}]
@@ -476,4 +706,8 @@ func (m *MemoryStore) BatchCount() int {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.batches
+}
+
+func (m *MemoryStore) GetCount() int64 {
+	return m.gets.Load()
 }

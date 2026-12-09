@@ -69,16 +69,25 @@ type Queue interface {
 	ReclaimExpired(ctx context.Context) (int64, error)
 }
 
+// PrunableQueue is an optional extension implemented by queues that support
+// deleting old finished (done/failed) job rows to keep storage bounded.
+type PrunableQueue interface {
+	PruneFinished(ctx context.Context, olderThan time.Duration) (int64, error)
+}
+
+const defaultFinishedRetention = 24 * time.Hour
+
 // Handler executes a single claimed job.
 type Handler func(ctx context.Context, job Job) error
 
 // RunnerConfig controls the event-driven homogeneous background job runner.
 type RunnerConfig struct {
-	NodeID           string
-	Concurrency      int
-	LeaseDuration    time.Duration
-	FallbackInterval time.Duration // Long safety fallback only; primary wake is bus.TopicJobsWakeup.
-	RetryBaseDelay   time.Duration
+	NodeID            string
+	Concurrency       int
+	LeaseDuration     time.Duration
+	FallbackInterval  time.Duration // Long safety fallback only; primary wake is bus.TopicJobsWakeup.
+	RetryBaseDelay    time.Duration
+	FinishedRetention time.Duration // Retention for done/failed jobs; defaults to 24h when 0, disabled when < 0.
 }
 
 // Runner executes jobs claimed from Queue, waking immediately via bus.TopicJobsWakeup
@@ -112,6 +121,9 @@ func NewRunner(queue Queue, eventBus bus.Bus, cfg RunnerConfig) *Runner {
 	}
 	if cfg.RetryBaseDelay <= 0 {
 		cfg.RetryBaseDelay = 5 * time.Second
+	}
+	if cfg.FinishedRetention == 0 {
+		cfg.FinishedRetention = defaultFinishedRetention
 	}
 	return &Runner{
 		queue:    queue,
@@ -238,6 +250,11 @@ func (r *Runner) workerLoop(ctx context.Context, workerID string) {
 		case <-r.wakeup:
 		case <-timer.C:
 			_, _ = r.queue.ReclaimExpired(ctx)
+			if r.cfg.FinishedRetention > 0 {
+				if pq, ok := r.queue.(PrunableQueue); ok {
+					_, _ = pq.PruneFinished(ctx, r.cfg.FinishedRetention)
+				}
+			}
 		}
 	}
 }

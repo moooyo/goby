@@ -1,6 +1,9 @@
 package playback
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestPlanAllFourTiersAndLadderSnapping(t *testing.T) {
 	baseClient := ClientCapability{
@@ -94,5 +97,383 @@ func TestPlanAllFourTiersAndLadderSnapping(t *testing.T) {
 	p3B, err := Plan(PlanRequest{Asset: asset4K, Client: cB, AllowTranscode: true})
 	if err != nil || p3B.ProfileHash != p3A.ProfileHash {
 		t.Fatalf("expected identical snapped ProfileHash, A=%q B=%q err=%v", p3A.ProfileHash, p3B.ProfileHash, err)
+	}
+	if !strings.HasPrefix(p3A.ProfileHash, "1080p-8m-hevc-aac-10bit-") {
+		t.Fatalf("unexpected Tier 3 ProfileHash prefix: %q", p3A.ProfileHash)
+	}
+	if !p3A.ToneMapSDR || p3A.TargetBitDepth != 10 {
+		t.Fatalf("expected ToneMapSDR=true TargetBitDepth=10, got ToneMapSDR=%v TargetBitDepth=%d", p3A.ToneMapSDR, p3A.TargetBitDepth)
+	}
+}
+
+func TestStructuredDirectPlayProfilesPreventCartesianFalsePositives(t *testing.T) {
+	client := ClientCapability{
+		Containers:    []string{"mp4", "webm"},
+		VideoCodecs:   []string{"h264", "vp9"},
+		AudioCodecs:   []string{"aac", "opus"},
+		MaxWidth:      1920,
+		MaxHeight:     1080,
+		MaxBitrateBPS: 20_000_000,
+		DirectPlayProfiles: []ContainerProfile{
+			{Containers: []string{"mp4"}, VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}},
+			{Containers: []string{"webm"}, VideoCodecs: []string{"vp9"}, AudioCodecs: []string{"opus"}},
+		},
+	}
+
+	// Valid MP4 + H264 + AAC -> Direct Play.
+	pMP4, err := Plan(PlanRequest{
+		Asset: AssetDescriptor{
+			AssetID:      1,
+			Container:    "mp4",
+			Video:        &VideoStream{Index: 0, Codec: "h264", Width: 1920, Height: 1080, BitDepth: 8},
+			AudioStreams: []AudioStream{{Index: 1, Codec: "aac", Channels: 2, IsDefault: true}},
+		},
+		Client:         client,
+		AllowTranscode: true,
+	})
+	if err != nil || pMP4.Tier != TierDirectPlay {
+		t.Fatalf("mp4+h264+aac: got (%+v, %v), want TierDirectPlay", pMP4, err)
+	}
+
+	// Valid WebM + VP9 + Opus -> Direct Play.
+	pWebM, err := Plan(PlanRequest{
+		Asset: AssetDescriptor{
+			AssetID:      2,
+			Container:    "webm",
+			Video:        &VideoStream{Index: 0, Codec: "vp9", Width: 1920, Height: 1080, BitDepth: 8},
+			AudioStreams: []AudioStream{{Index: 1, Codec: "opus", Channels: 2, IsDefault: true}},
+		},
+		Client:         client,
+		AllowTranscode: true,
+	})
+	if err != nil || pWebM.Tier != TierDirectPlay {
+		t.Fatalf("webm+vp9+opus: got (%+v, %v), want TierDirectPlay", pWebM, err)
+	}
+
+	// Cross-product MP4 + VP9 + AAC is NOT in any single ContainerProfile -> must NOT Direct Play.
+	pBadCombo, err := Plan(PlanRequest{
+		Asset: AssetDescriptor{
+			AssetID:      3,
+			Container:    "mp4",
+			Video:        &VideoStream{Index: 0, Codec: "vp9", Width: 1920, Height: 1080, BitDepth: 8},
+			AudioStreams: []AudioStream{{Index: 1, Codec: "aac", Channels: 2, IsDefault: true}},
+		},
+		Client:         client,
+		AllowTranscode: true,
+	})
+	if err != nil || pBadCombo.Tier == TierDirectPlay {
+		t.Fatalf("mp4+vp9+aac must not DirectPlay: got (%+v, %v)", pBadCombo, err)
+	}
+
+	// Cross-product MP4 + H264 + Opus is NOT in any single ContainerProfile -> falls through to CMAF remux.
+	pCrossAudio, err := Plan(PlanRequest{
+		Asset: AssetDescriptor{
+			AssetID:      4,
+			Container:    "mp4",
+			Video:        &VideoStream{Index: 0, Codec: "h264", Width: 1920, Height: 1080, BitDepth: 8},
+			AudioStreams: []AudioStream{{Index: 1, Codec: "opus", Channels: 2, IsDefault: true}},
+		},
+		Client:         client,
+		AllowTranscode: true,
+	})
+	if err != nil || pCrossAudio.Tier != TierCMAFRemux {
+		t.Fatalf("mp4+h264+opus: got (%+v, %v), want TierCMAFRemux", pCrossAudio, err)
+	}
+}
+
+func TestPerCodecVideoAndAudioConstraints(t *testing.T) {
+	client := ClientCapability{
+		Containers:       []string{"mp4", "mkv"},
+		VideoCodecs:      []string{"h264", "hevc"},
+		AudioCodecs:      []string{"aac", "eac3"},
+		MaxWidth:         1920,
+		MaxHeight:        1080,
+		MaxBitrateBPS:    50_000_000,
+		MaxAudioChannels: 2,
+		Supports10Bit:    true,
+		SupportsHDR:      false,
+		VideoConstraints: map[string]CodecConstraint{
+			"h264": {MaxWidth: 1920, MaxHeight: 1080, MaxBitDepth: 8, SupportsHDR: false, SupportsDV: false},
+			"hevc": {MaxWidth: 3840, MaxHeight: 2160, MaxBitDepth: 10, SupportsHDR: true, SupportsDV: false},
+		},
+		AudioConstraints: map[string]CodecConstraint{
+			"aac":  {MaxAudioChannels: 2},
+			"eac3": {MaxAudioChannels: 6},
+		},
+	}
+
+	// 4K 10-bit HDR HEVC + 5.1 EAC3 must Direct Play despite global 1080p / SDR / 2ch fields.
+	pHEVC4K, err := Plan(PlanRequest{
+		Asset: AssetDescriptor{
+			AssetID:      10,
+			Container:    "mkv",
+			Video:        &VideoStream{Index: 0, Codec: "hevc", Width: 3840, Height: 2160, BitDepth: 10, HDR: true},
+			AudioStreams: []AudioStream{{Index: 1, Codec: "eac3", Channels: 6, IsDefault: true}},
+		},
+		Client:         client,
+		AllowTranscode: true,
+	})
+	if err != nil || pHEVC4K.Tier != TierDirectPlay || pHEVC4K.TargetBitDepth != 10 || pHEVC4K.ToneMapSDR {
+		t.Fatalf("4K HDR HEVC + 5.1 EAC3 should Direct Play: got (%+v, %v)", pHEVC4K, err)
+	}
+
+	// 1080p 10-bit H.264 Hi10P must NOT Direct Play even though global Supports10Bit=true!
+	pHi10P, err := Plan(PlanRequest{
+		Asset: AssetDescriptor{
+			AssetID:      11,
+			Container:    "mkv",
+			Video:        &VideoStream{Index: 0, Codec: "h264", Width: 1920, Height: 1080, BitDepth: 10},
+			AudioStreams: []AudioStream{{Index: 1, Codec: "aac", Channels: 2, IsDefault: true}},
+		},
+		Client:         client,
+		AllowTranscode: true,
+	})
+	if err != nil || pHi10P.Tier != TierWindowTranscode {
+		t.Fatalf("10-bit H.264 Hi10P must transcode: got (%+v, %v)", pHi10P, err)
+	}
+
+	// 4K Dolby Vision HEVC must transcode with ToneMapSDR=true because HEVC SupportsDV=false.
+	pDV, err := Plan(PlanRequest{
+		Asset: AssetDescriptor{
+			AssetID:      12,
+			Container:    "mkv",
+			Video:        &VideoStream{Index: 0, Codec: "hevc", Width: 3840, Height: 2160, BitDepth: 10, HDR: true, DolbyVision: true},
+			AudioStreams: []AudioStream{{Index: 1, Codec: "eac3", Channels: 6, IsDefault: true}},
+		},
+		Client:         client,
+		AllowTranscode: true,
+	})
+	if err != nil || pDV.Tier != TierWindowTranscode || !pDV.ToneMapSDR {
+		t.Fatalf("Dolby Vision on non-DV HEVC client must transcode with ToneMapSDR=true: got (%+v, %v)", pDV, err)
+	}
+
+	// 1080p 8-bit H.264 + 5.1 AAC (exceeds AudioConstraints["aac"].MaxAudioChannels=2) -> Tier 2 Demuxed Hybrid.
+	pAAC51, err := Plan(PlanRequest{
+		Asset: AssetDescriptor{
+			AssetID:      13,
+			Container:    "mkv",
+			Video:        &VideoStream{Index: 0, Codec: "h264", Width: 1920, Height: 1080, BitDepth: 8},
+			AudioStreams: []AudioStream{{Index: 1, Codec: "aac", Channels: 6, IsDefault: true}},
+		},
+		Client:         client,
+		AllowTranscode: true,
+	})
+	if err != nil || pAAC51.Tier != TierDemuxedHybrid || pAAC51.TargetChannels != 2 {
+		t.Fatalf("5.1 AAC with aac MaxAudioChannels=2 should be TierDemuxedHybrid 2ch: got (%+v, %v)", pAAC51, err)
+	}
+}
+
+func TestWidescreenSnapToLadderAndFitDimensions(t *testing.T) {
+	t.Run("SnapToLadder preserves native tier for widescreen sources", func(t *testing.T) {
+		// 1920x800 (2.40:1 1080p movie) on 1080p client must stay at 1080p-8m, not drop to 720p-3m.
+		r1 := SnapToLadder(1920, 800, 1920, 1080, 20_000_000)
+		if r1.Name != "1080p-8m" {
+			t.Fatalf("1920x800 @ 1080p client = %q, want 1080p-8m", r1.Name)
+		}
+
+		// 3840x1600 (2.40:1 4K movie) on 4K client must stay at 2160p-20m.
+		r2 := SnapToLadder(3840, 1600, 3840, 2160, 25_000_000)
+		if r2.Name != "2160p-20m" {
+			t.Fatalf("3840x1600 @ 4K client = %q, want 2160p-20m", r2.Name)
+		}
+
+		// 3840x1600 on 1080p client strictly enforces client ceiling -> 1080p-8m.
+		r3 := SnapToLadder(3840, 1600, 1920, 1080, 20_000_000)
+		if r3.Name != "1080p-8m" {
+			t.Fatalf("3840x1600 @ 1080p client = %q, want 1080p-8m", r3.Name)
+		}
+
+		// 1920x800 on 720p client strictly enforces client height ceiling -> 720p-3m.
+		r4 := SnapToLadder(1920, 800, 0, 720, 20_000_000)
+		if r4.Name != "720p-3m" {
+			t.Fatalf("1920x800 @ 720p maxHeight = %q, want 720p-3m", r4.Name)
+		}
+
+		// 1280x720 source on 4K client must NOT upscale -> 720p-3m.
+		r5 := SnapToLadder(1280, 720, 3840, 2160, 25_000_000)
+		if r5.Name != "720p-3m" {
+			t.Fatalf("1280x720 @ 4K client = %q, want 720p-3m", r5.Name)
+		}
+	})
+
+	t.Run("FitDimensions preserves aspect ratio with even alignment", func(t *testing.T) {
+		cases := []struct {
+			srcW, srcH, maxW, maxH int
+			wantW, wantH           int
+		}{
+			{3840, 1600, 1920, 1080, 1920, 800},
+			{1920, 800, 1920, 1080, 1920, 800},
+			{3840, 1600, 3840, 2160, 3840, 1600},
+			{3840, 1600, 1280, 720, 1280, 534},
+			{1440, 1080, 1920, 1080, 1440, 1080},
+			{1440, 1080, 1280, 720, 960, 720},
+			{1080, 1920, 1920, 1080, 608, 1080},
+		}
+		for _, tc := range cases {
+			gotW, gotH := FitDimensions(tc.srcW, tc.srcH, tc.maxW, tc.maxH)
+			if gotW != tc.wantW || gotH != tc.wantH {
+				t.Errorf("FitDimensions(%d,%d -> %d,%d) = (%d,%d), want (%d,%d)",
+					tc.srcW, tc.srcH, tc.maxW, tc.maxH, gotW, gotH, tc.wantW, tc.wantH)
+			}
+			if gotW%2 != 0 || gotH%2 != 0 {
+				t.Errorf("FitDimensions(%d,%d -> %d,%d) produced odd dims (%d,%d)",
+					tc.srcW, tc.srcH, tc.maxW, tc.maxH, gotW, gotH)
+			}
+		}
+	})
+
+	t.Run("Plan transcodes 3840x1600 to 1920x800 at 1080p", func(t *testing.T) {
+		p, err := Plan(PlanRequest{
+			Asset: AssetDescriptor{
+				AssetID:   20,
+				Container: "mkv",
+				Video:     &VideoStream{Index: 0, Codec: "hevc", Width: 3840, Height: 1600, BitDepth: 10, HDR: true},
+				AudioStreams: []AudioStream{
+					{Index: 1, Codec: "aac", Channels: 2, IsDefault: true},
+				},
+			},
+			Client: ClientCapability{
+				Containers:    []string{"mp4"},
+				VideoCodecs:   []string{"h264"},
+				AudioCodecs:   []string{"aac"},
+				MaxWidth:      1920,
+				MaxHeight:     1080,
+				MaxBitrateBPS: 10_000_000,
+			},
+			AllowTranscode: true,
+		})
+		if err != nil {
+			t.Fatalf("Plan failed: %v", err)
+		}
+		if p.Tier != TierWindowTranscode || p.TargetWidth != 1920 || p.TargetHeight != 800 || p.TargetBitrateBPS != 8_000_000 {
+			t.Fatalf("unexpected plan for 3840x1600->1080p: %+v", p)
+		}
+		if !strings.HasPrefix(p.ProfileHash, "1080p-8m-h264-aac-") {
+			t.Fatalf("unexpected ProfileHash prefix: %q", p.ProfileHash)
+		}
+		if p.TargetBitDepth != 8 || !p.ToneMapSDR {
+			t.Fatalf("expected TargetBitDepth=8 ToneMapSDR=true, got %+v", p)
+		}
+	})
+}
+
+func TestProfileHashCollisionFreeAcrossAudioSubsBitDepthAndToneMap(t *testing.T) {
+	intPtr := func(v int) *int { return &v }
+
+	asset := AssetDescriptor{
+		AssetID:    30,
+		Container:  "mkv",
+		DurationMS: 600_000,
+		BitrateBPS: 40_000_000,
+		Video:      &VideoStream{Index: 0, Codec: "hevc", Width: 3840, Height: 2160, BitDepth: 10, HDR: true},
+		AudioStreams: []AudioStream{
+			{Index: 1, Codec: "truehd", Channels: 8, Language: "eng", IsDefault: true},
+			{Index: 2, Codec: "truehd", Channels: 8, Language: "jpn"},
+		},
+		Subtitles: []SubtitleStream{
+			{Index: 3, Codec: "pgs", Language: "eng"},
+			{Index: 4, Codec: "pgs", Language: "jpn"},
+			{Index: 5, Codec: "srt", Language: "eng"},
+		},
+	}
+
+	baseClient := ClientCapability{
+		Containers:       []string{"mp4"},
+		VideoCodecs:      []string{"h264", "hevc"},
+		AudioCodecs:      []string{"aac"},
+		MaxWidth:         1920,
+		MaxHeight:        1080,
+		MaxBitrateBPS:    8_000_000,
+		MaxAudioChannels: 2,
+		Supports10Bit:    true,
+		SupportsHDR:      false,
+		ClientPGS:        false, // forces PGS burn-in
+		ClientVTT:        true,  // external SRT
+	}
+
+	// 1. Different burned-in subtitle tracks must produce distinct ProfileHashes.
+	pNoSub, err := Plan(PlanRequest{Asset: asset, Client: baseClient, AllowTranscode: true})
+	if err != nil {
+		t.Fatalf("pNoSub: %v", err)
+	}
+	pBurn3, err := Plan(PlanRequest{Asset: asset, Client: baseClient, PreferredSubIdx: intPtr(3), AllowTranscode: true})
+	if err != nil {
+		t.Fatalf("pBurn3: %v", err)
+	}
+	pBurn4, err := Plan(PlanRequest{Asset: asset, Client: baseClient, PreferredSubIdx: intPtr(4), AllowTranscode: true})
+	if err != nil {
+		t.Fatalf("pBurn4: %v", err)
+	}
+	if pNoSub.ProfileHash == pBurn3.ProfileHash || pBurn3.ProfileHash == pBurn4.ProfileHash || pNoSub.ProfileHash == pBurn4.ProfileHash {
+		t.Fatalf("burned-in subtitle tracks collided: noSub=%q burn3=%q burn4=%q",
+			pNoSub.ProfileHash, pBurn3.ProfileHash, pBurn4.ProfileHash)
+	}
+
+	// External subtitle (not burned in) MUST share the same ProfileHash as no subtitles.
+	pExt5, err := Plan(PlanRequest{Asset: asset, Client: baseClient, PreferredSubIdx: intPtr(5), AllowTranscode: true})
+	if err != nil {
+		t.Fatalf("pExt5: %v", err)
+	}
+	if pExt5.SubtitleDelivery != SubtitleExternal || pExt5.ProfileHash != pNoSub.ProfileHash {
+		t.Fatalf("external subtitle should share ProfileHash with noSub: ext=(%s,%q) noSub=%q",
+			pExt5.SubtitleDelivery, pExt5.ProfileHash, pNoSub.ProfileHash)
+	}
+
+	// 2. Different selected audio tracks must produce distinct ProfileHashes (Tier 3 and Tier 2).
+	pAudio2, err := Plan(PlanRequest{Asset: asset, Client: baseClient, PreferredAudioIdx: intPtr(2), AllowTranscode: true})
+	if err != nil {
+		t.Fatalf("pAudio2: %v", err)
+	}
+	if pAudio2.ProfileHash == pNoSub.ProfileHash {
+		t.Fatalf("different Tier 3 audio tracks collided: a1=%q a2=%q", pNoSub.ProfileHash, pAudio2.ProfileHash)
+	}
+
+	hybridClient := baseClient
+	hybridClient.MaxWidth = 3840
+	hybridClient.MaxHeight = 2160
+	hybridClient.MaxBitrateBPS = 60_000_000
+	hybridClient.SupportsHDR = true
+	pHyb1, err := Plan(PlanRequest{Asset: asset, Client: hybridClient, PreferredAudioIdx: intPtr(1), AllowTranscode: true})
+	if err != nil || pHyb1.Tier != TierDemuxedHybrid {
+		t.Fatalf("pHyb1: got (%+v, %v)", pHyb1, err)
+	}
+	pHyb2, err := Plan(PlanRequest{Asset: asset, Client: hybridClient, PreferredAudioIdx: intPtr(2), AllowTranscode: true})
+	if err != nil || pHyb2.Tier != TierDemuxedHybrid {
+		t.Fatalf("pHyb2: got (%+v, %v)", pHyb2, err)
+	}
+	if pHyb1.ProfileHash == pHyb2.ProfileHash {
+		t.Fatalf("different Tier 2 hybrid audio tracks collided: a1=%q a2=%q", pHyb1.ProfileHash, pHyb2.ProfileHash)
+	}
+	if !strings.HasPrefix(pHyb1.ProfileHash, "hybrid-hevc-aac-10bit-") {
+		t.Fatalf("unexpected Tier 2 hybrid ProfileHash prefix: %q", pHyb1.ProfileHash)
+	}
+
+	// 3. 8-bit vs 10-bit target must produce distinct ProfileHashes and readable prefix.
+	client8Bit := baseClient
+	client8Bit.Supports10Bit = false
+	p8Bit, err := Plan(PlanRequest{Asset: asset, Client: client8Bit, AllowTranscode: true})
+	if err != nil {
+		t.Fatalf("p8Bit: %v", err)
+	}
+	if p8Bit.TargetBitDepth != 8 || strings.Contains(p8Bit.ProfileHash, "-10bit-") {
+		t.Fatalf("expected 8-bit plan without -10bit-, got (%d, %q)", p8Bit.TargetBitDepth, p8Bit.ProfileHash)
+	}
+	if p8Bit.ProfileHash == pNoSub.ProfileHash {
+		t.Fatalf("8-bit and 10-bit targets collided: 8bit=%q 10bit=%q", p8Bit.ProfileHash, pNoSub.ProfileHash)
+	}
+
+	// 4. HDR->SDR tone-mapping vs HDR passthrough transcode must produce distinct ProfileHashes.
+	clientHDR := baseClient
+	clientHDR.SupportsHDR = true
+	pHDRKeep, err := Plan(PlanRequest{Asset: asset, Client: clientHDR, AllowTranscode: true})
+	if err != nil {
+		t.Fatalf("pHDRKeep: %v", err)
+	}
+	if pHDRKeep.ToneMapSDR || !pNoSub.ToneMapSDR {
+		t.Fatalf("expected pHDRKeep.ToneMapSDR=false and pNoSub.ToneMapSDR=true, got %v / %v",
+			pHDRKeep.ToneMapSDR, pNoSub.ToneMapSDR)
+	}
+	if pHDRKeep.ProfileHash == pNoSub.ProfileHash {
+		t.Fatalf("HDR keep and HDR->SDR tone-map collided: hdr=%q sdr=%q", pHDRKeep.ProfileHash, pNoSub.ProfileHash)
 	}
 }

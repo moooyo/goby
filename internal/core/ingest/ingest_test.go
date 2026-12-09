@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -939,5 +940,145 @@ func TestScannerFallbackProberAndBatchFlushing(t *testing.T) {
 	}
 	if a := repo.assetsByLibPath["9:Classic (1998).avi"]; a == nil || a.ProbeSource != "ffprobe" || a.DurationMS != 95_000 {
 		t.Fatalf("unexpected fallback asset: %+v", a)
+	}
+}
+
+func TestScannerMultiLibraryCanonicalKeyIsolation(t *testing.T) {
+	ctx := context.Background()
+	lib4kBackend := storage.NewMemoryBackend()
+	lib1080Backend := storage.NewMemoryBackend()
+	repo := newMemoryRepo()
+	queue := jobs.NewMemoryQueue()
+
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC).UnixNano()
+	if err := lib4kBackend.Put("Dune (2024)/Dune (2024) - 4K.mkv", buildSyntheticMKV(155_000, 3840, 2160, false), t0, ""); err != nil {
+		t.Fatalf("Put 4K: %v", err)
+	}
+	if err := lib1080Backend.Put("Dune (2024)/Dune (2024) - 1080p.mp4", buildSyntheticMP4(155_000, 0, false), t0, ""); err != nil {
+		t.Fatalf("Put 1080p: %v", err)
+	}
+
+	scanner := NewScanner(repo, queue, nil, nil, ScannerConfig{Workers: 2, BatchSize: 16})
+	stats, err := scanner.ScanLibraries(ctx, []LibraryTarget{
+		{LibraryID: 10, Kind: LibraryKindMovie, Backend: lib4kBackend},
+		{LibraryID: 20, Kind: LibraryKindMovie, Backend: lib1080Backend},
+	})
+	if err != nil {
+		t.Fatalf("ScanLibraries failed: %v", err)
+	}
+	if stats[0].Upserted != 1 || stats[1].Upserted != 1 {
+		t.Fatalf("unexpected multi-library stats: %+v", stats)
+	}
+
+	itemLib10 := repo.itemsByKey[dbScopedCanonicalKey(10, "movie:dune:2024")]
+	itemLib20 := repo.itemsByKey[dbScopedCanonicalKey(20, "movie:dune:2024")]
+	if itemLib10 == nil || itemLib20 == nil {
+		t.Fatalf("expected isolated catalog items in both libraries: lib10=%v lib20=%v", itemLib10, itemLib20)
+	}
+	if itemLib10.ID == itemLib20.ID {
+		t.Fatalf("separate libraries collided on item ID %d", itemLib10.ID)
+	}
+	if itemLib10.CanonicalKey != "movie:dune:2024" || itemLib20.CanonicalKey != "movie:dune:2024" {
+		t.Fatalf("unexpected canonical keys: lib10=%q lib20=%q", itemLib10.CanonicalKey, itemLib20.CanonicalKey)
+	}
+	if itemLib10.LibraryID != 10 || itemLib20.LibraryID != 20 {
+		t.Fatalf("unexpected library IDs: lib10=%d lib20=%d", itemLib10.LibraryID, itemLib20.LibraryID)
+	}
+
+	// Both libraries should enqueue independent metadata import jobs.
+	if stats[0].JobsEnqueued != 1 || stats[1].JobsEnqueued != 1 {
+		t.Fatalf("expected 1 metadata job per library, got lib10=%d lib20=%d", stats[0].JobsEnqueued, stats[1].JobsEnqueued)
+	}
+}
+
+type spyStreamBackend struct {
+	*storage.MemoryBackend
+	walkCalls       atomic.Int32
+	walkStreamCalls atomic.Int32
+}
+
+func (b *spyStreamBackend) Walk(ctx context.Context, prefix, cursor string, pageSize int) (storage.WalkPage, error) {
+	b.walkCalls.Add(1)
+	return b.MemoryBackend.Walk(ctx, prefix, cursor, pageSize)
+}
+
+func (b *spyStreamBackend) WalkStream(ctx context.Context, prefix string, fn func(storage.FileEntry) error) error {
+	b.walkStreamCalls.Add(1)
+	return b.MemoryBackend.WalkStream(ctx, prefix, fn)
+}
+
+type walkOnlyBackend struct {
+	inner     *storage.MemoryBackend
+	walkCalls atomic.Int32
+}
+
+func (b *walkOnlyBackend) Walk(ctx context.Context, prefix, cursor string, pageSize int) (storage.WalkPage, error) {
+	b.walkCalls.Add(1)
+	return b.inner.Walk(ctx, prefix, cursor, pageSize)
+}
+
+func (b *walkOnlyBackend) Stat(ctx context.Context, relPath string) (storage.FileEntry, error) {
+	return b.inner.Stat(ctx, relPath)
+}
+
+func (b *walkOnlyBackend) OpenRange(ctx context.Context, relPath string, offset, length int64) (io.ReadCloser, error) {
+	return b.inner.OpenRange(ctx, relPath, offset, length)
+}
+
+func (b *walkOnlyBackend) OpenReaderAt(ctx context.Context, relPath string) (storage.ReaderAtCloser, int64, error) {
+	return b.inner.OpenReaderAt(ctx, relPath)
+}
+
+func (b *walkOnlyBackend) Close() error {
+	return b.inner.Close()
+}
+
+func TestScannerPrefersWalkStreamWithPaginatedFallback(t *testing.T) {
+	ctx := context.Background()
+	mem := storage.NewMemoryBackend()
+	t0 := time.Now().UnixNano()
+	for i := 1; i <= 5; i++ {
+		name := fmt.Sprintf("Film %d (202%d).mp4", i, i)
+		if err := mem.Put(name, buildSyntheticMP4(uint32(10_000*i), 0, false), t0, ""); err != nil {
+			t.Fatalf("Put(%s): %v", name, err)
+		}
+	}
+
+	// 1. Backend implementing storage.StreamWalker must use WalkStream in a single pass.
+	streamSpy := &spyStreamBackend{MemoryBackend: mem}
+	repoStream := newMemoryRepo()
+	scannerStream := NewScanner(repoStream, nil, nil, nil, ScannerConfig{Workers: 2, BatchSize: 16, WalkPageSize: 2})
+	stStream, err := scannerStream.ScanLibrary(ctx, LibraryTarget{
+		LibraryID: 1,
+		Kind:      LibraryKindMovie,
+		Backend:   streamSpy,
+	})
+	if err != nil {
+		t.Fatalf("ScanLibrary (WalkStream): %v", err)
+	}
+	if streamSpy.walkStreamCalls.Load() != 1 || streamSpy.walkCalls.Load() != 0 {
+		t.Fatalf("expected WalkStream=1 Walk=0, got WalkStream=%d Walk=%d", streamSpy.walkStreamCalls.Load(), streamSpy.walkCalls.Load())
+	}
+	if stStream.FilesVisited != 5 || stStream.Upserted != 5 {
+		t.Fatalf("unexpected WalkStream stats: %+v", stStream)
+	}
+
+	// 2. Backend without storage.StreamWalker must fall back cleanly to paginated Walk.
+	walkOnly := &walkOnlyBackend{inner: mem}
+	repoWalk := newMemoryRepo()
+	scannerWalk := NewScanner(repoWalk, nil, nil, nil, ScannerConfig{Workers: 2, BatchSize: 16, WalkPageSize: 2})
+	stWalk, err := scannerWalk.ScanLibrary(ctx, LibraryTarget{
+		LibraryID: 1,
+		Kind:      LibraryKindMovie,
+		Backend:   walkOnly,
+	})
+	if err != nil {
+		t.Fatalf("ScanLibrary (Walk fallback): %v", err)
+	}
+	if walkOnly.walkCalls.Load() != 3 {
+		t.Fatalf("expected 3 paginated Walk calls (pageSize=2 for 5 files), got %d", walkOnly.walkCalls.Load())
+	}
+	if stWalk.FilesVisited != stStream.FilesVisited || stWalk.Upserted != stStream.Upserted {
+		t.Fatalf("Walk fallback stats %+v != WalkStream stats %+v", stWalk, stStream)
 	}
 }

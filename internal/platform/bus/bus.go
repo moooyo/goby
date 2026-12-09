@@ -22,6 +22,7 @@ const (
 
 // Event is a compact cross-node notification envelope.
 type Event struct {
+	Seq       int64           `json:"seq,omitempty"`
 	Topic     Topic           `json:"topic"`
 	NodeID    string          `json:"node_id,omitempty"`
 	Timestamp time.Time       `json:"ts"`
@@ -76,24 +77,29 @@ func (b *MemoryBus) Publish(ctx context.Context, topic Topic, payload any) error
 		}
 	}
 
+	return b.Dispatch(ctx, Event{
+		Topic:     topic,
+		NodeID:    b.nodeID,
+		Timestamp: time.Now().UTC(),
+		Payload:   raw,
+	})
+}
+
+// Dispatch delivers a pre-built Event to all current subscribers of ev.Topic
+// while preserving its originating NodeID, Timestamp, and Seq.
+func (b *MemoryBus) Dispatch(ctx context.Context, ev Event) error {
 	b.mu.RLock()
 	if b.closed {
 		b.mu.RUnlock()
 		return ErrClosed
 	}
-	topicSubs := b.subs[topic]
+	topicSubs := b.subs[ev.Topic]
 	handlers := make([]Handler, 0, len(topicSubs))
 	for _, h := range topicSubs {
 		handlers = append(handlers, h)
 	}
 	b.mu.RUnlock()
 
-	ev := Event{
-		Topic:     topic,
-		NodeID:    b.nodeID,
-		Timestamp: time.Now().UTC(),
-		Payload:   raw,
-	}
 	for _, h := range handlers {
 		h(ctx, ev)
 	}

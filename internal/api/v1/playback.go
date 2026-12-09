@@ -14,6 +14,7 @@ import (
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/ticket"
+	"github.com/moooyo/goby/internal/mediaplane"
 )
 
 // ClientCapability is the protocol-neutral JSON wire form of playback.ClientCapability.
@@ -352,6 +353,25 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 		}
 		writeError(w, http.StatusUnprocessableEntity, "unplayable_profile", err.Error())
 		return
+	}
+
+	if plan.Tier == playback.TierDemuxedHybrid || plan.Tier == playback.TierWindowTranscode {
+		burnSubIdx := -1
+		if plan.SubtitleDelivery == playback.SubtitleBurnIn {
+			burnSubIdx = plan.SelectedSubIdx
+		}
+		h.mediaPlane.RegisterTranscodeSpec(plan.ProfileHash, mediaplane.TranscodeSpec{
+			VideoCodec:       plan.TargetVideoCodec,
+			AudioCodec:       plan.TargetAudioCodec,
+			TargetWidth:      plan.TargetWidth,
+			TargetHeight:     plan.TargetHeight,
+			VideoBitrateBPS:  plan.TargetBitrateBPS,
+			AudioChannels:    plan.TargetChannels,
+			TargetBitDepth:   plan.TargetBitDepth,
+			ToneMapSDR:       plan.ToneMapSDR,
+			SelectedAudioIdx: plan.SelectedAudioIdx,
+			BurnSubtitleIdx:  burnSubIdx,
+		})
 	}
 
 	claims := ticket.Claims{

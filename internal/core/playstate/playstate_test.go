@@ -2,6 +2,8 @@ package playstate
 
 import (
 	"context"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -66,4 +68,340 @@ func TestWriteThroughCoalescingAndReadYourWrites(t *testing.T) {
 	if got := svc.ActiveCountForUser(7, now.Add(21*time.Second)); got != 0 {
 		t.Fatalf("expected 0 active streams after stop, got %d", got)
 	}
+}
+
+func TestHeartbeatZeroDBReadsAndProgressHooks(t *testing.T) {
+	store := NewMemoryStore()
+	svc := NewService(store, nil, Config{
+		NodeID:        "node-1",
+		FlushInterval: time.Hour,
+		ActiveTTL:     time.Minute,
+	})
+
+	var fullHookCalls atomic.Int64
+	var progressHookCalls atomic.Int64
+	var lastDelta ProgressDelta
+	svc.OnDelta(func(ItemState) {
+		fullHookCalls.Add(1)
+	})
+	svc.OnProgressDelta(func(d ProgressDelta) {
+		progressHookCalls.Add(1)
+		lastDelta = d
+	})
+
+	ctx := context.Background()
+	now := time.Unix(1_700_000_000, 0).UTC()
+	for i := 1; i <= 50; i++ {
+		svc.ReportHeartbeat(ctx, ActiveStream{
+			SessionID:  int64(100 + i%5),
+			UserID:     int64(1 + i%3),
+			ItemID:     int64(10 + i%4),
+			PositionMS: int64(i * 1000),
+		}, now.Add(time.Duration(i)*time.Second))
+	}
+
+	if got := store.GetCount(); got != 0 {
+		t.Fatalf("ReportHeartbeat executed %d store.Get calls, want 0", got)
+	}
+	if got := store.BatchCount(); got != 0 {
+		t.Fatalf("ReportHeartbeat executed %d store batches before Flush, want 0", got)
+	}
+	if got := progressHookCalls.Load(); got != 50 {
+		t.Fatalf("OnProgressDelta calls = %d, want 50", got)
+	}
+	if got := fullHookCalls.Load(); got != 0 {
+		t.Fatalf("OnDelta should not fire on heartbeats when OnProgressDelta is registered, got %d", got)
+	}
+	if lastDelta.PositionMS != 50_000 {
+		t.Fatalf("lastDelta.PositionMS = %d, want 50000", lastDelta.PositionMS)
+	}
+
+	if err := svc.Flush(ctx); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if got := store.GetCount(); got != 0 {
+		t.Fatalf("Flush via ProgressStore executed %d store.Get calls, want 0", got)
+	}
+	if got := store.BatchCount(); got != 1 {
+		t.Fatalf("Flush BatchCount = %d, want 1", got)
+	}
+}
+
+type legacyOnlyStore struct {
+	mu   sync.Mutex
+	gets atomic.Int64
+	data map[userItemKey]ItemState
+}
+
+func (l *legacyOnlyStore) UpsertBatch(_ context.Context, states []ItemState) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, st := range states {
+		l.data[userItemKey{userID: st.UserID, itemID: st.ItemID}] = st
+	}
+	return nil
+}
+
+func (l *legacyOnlyStore) Get(_ context.Context, userID, itemID int64) (ItemState, bool, error) {
+	l.gets.Add(1)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	st, ok := l.data[userItemKey{userID: userID, itemID: itemID}]
+	return st, ok, nil
+}
+
+func TestConcurrentFavoriteWatchedAndFlushNeverClobbers(t *testing.T) {
+	store := NewMemoryStore()
+	ctx := context.Background()
+	now := time.Unix(1_700_000_000, 0).UTC()
+
+	// Pre-populate watched + favorite + play_count in store.
+	if err := store.UpsertBatch(ctx, []ItemState{{
+		UserID:         7,
+		ItemID:         42,
+		Watched:        true,
+		Favorite:       true,
+		PlayCount:      3,
+		PositionMS:     0,
+		LastPlayedUnix: now.Unix(),
+	}}); err != nil {
+		t.Fatalf("seed UpsertBatch: %v", err)
+	}
+
+	svc := NewService(store, nil, Config{
+		NodeID:        "node-1",
+		FlushInterval: time.Hour,
+		ActiveTTL:     time.Minute,
+	})
+
+	// Heartbeat + Flush must never clobber Watched, Favorite, or PlayCount.
+	svc.ReportHeartbeat(ctx, ActiveStream{
+		SessionID:  200,
+		UserID:     7,
+		ItemID:     42,
+		PositionMS: 90_000,
+	}, now.Add(5*time.Second))
+	if err := svc.Flush(ctx); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	st, ok, err := store.Get(ctx, 7, 42)
+	if err != nil || !ok {
+		t.Fatalf("store.Get: ok=%v err=%v", ok, err)
+	}
+	if !st.Watched || !st.Favorite || st.PlayCount != 3 || st.PositionMS != 90_000 {
+		t.Fatalf("heartbeat flush clobbered state: %+v", st)
+	}
+
+	// SetFavorite while a heartbeat is pending must preserve the buffered PositionMS.
+	svc.ReportHeartbeat(ctx, ActiveStream{
+		SessionID:  200,
+		UserID:     7,
+		ItemID:     42,
+		PositionMS: 120_000,
+	}, now.Add(10*time.Second))
+	favSt, err := svc.SetFavorite(ctx, 7, 42, false)
+	if err != nil {
+		t.Fatalf("SetFavorite: %v", err)
+	}
+	if favSt.Favorite || !favSt.Watched || favSt.PlayCount != 3 || favSt.PositionMS != 120_000 {
+		t.Fatalf("SetFavorite lost pending position or metadata: %+v", favSt)
+	}
+
+	// Concurrent heartbeats + Flush + SetFavorite/SetWatched must never lose Favorite/Watched.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 1; i <= 100; i++ {
+			svc.ReportHeartbeat(ctx, ActiveStream{
+				SessionID:  201,
+				UserID:     9,
+				ItemID:     99,
+				PositionMS: int64(i * 1000),
+			}, now.Add(time.Duration(i)*time.Second))
+			if i%5 == 0 {
+				_ = svc.Flush(ctx)
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			_, _ = svc.SetFavorite(ctx, 9, 99, true)
+			_, _ = svc.SetWatched(ctx, 9, 99, true, now.Add(time.Duration(200+i)*time.Second))
+		}
+	}()
+	wg.Wait()
+	if err := svc.Flush(ctx); err != nil {
+		t.Fatalf("final Flush: %v", err)
+	}
+
+	finalSt, ok, err := store.Get(ctx, 9, 99)
+	if err != nil || !ok {
+		t.Fatalf("final store.Get: ok=%v err=%v", ok, err)
+	}
+	if !finalSt.Favorite || !finalSt.Watched || finalSt.PlayCount == 0 {
+		t.Fatalf("concurrent Flush clobbered Favorite/Watched: %+v", finalSt)
+	}
+
+	// Also verify custom Store without ProgressStore: zero Get in ReportHeartbeat, merges cleanly on Flush.
+	legacy := &legacyOnlyStore{
+		data: map[userItemKey]ItemState{
+			{userID: 5, itemID: 55}: {
+				UserID: 5, ItemID: 55, Watched: true, Favorite: true, PlayCount: 2, LastPlayedUnix: now.Unix(),
+			},
+		},
+	}
+	legacySvc := NewService(legacy, nil, Config{NodeID: "node-legacy", FlushInterval: time.Hour})
+	legacySvc.ReportHeartbeat(ctx, ActiveStream{
+		SessionID: 300, UserID: 5, ItemID: 55, PositionMS: 45_000,
+	}, now.Add(10*time.Second))
+	if legacy.gets.Load() != 0 {
+		t.Fatalf("legacy ReportHeartbeat called Get %d times, want 0", legacy.gets.Load())
+	}
+	if err := legacySvc.Flush(ctx); err != nil {
+		t.Fatalf("legacy Flush: %v", err)
+	}
+	lst, ok, _ := legacy.Get(ctx, 5, 55)
+	if !ok || !lst.Watched || !lst.Favorite || lst.PlayCount != 2 || lst.PositionMS != 45_000 {
+		t.Fatalf("legacy Flush did not preserve metadata: %+v", lst)
+	}
+}
+
+func TestCrossNodeLiveSessionThrottledBroadcast(t *testing.T) {
+	sharedBus := bus.NewMemoryBus("cluster")
+	defer sharedBus.Close()
+
+	var broadcasts atomic.Int64
+	unsubSpy := sharedBus.Subscribe(bus.TopicLiveSession, func(_ context.Context, _ bus.Event) {
+		broadcasts.Add(1)
+	})
+	defer unsubSpy()
+
+	nodeA := NewService(NewMemoryStore(), sharedBus, Config{
+		NodeID:                "node-a",
+		FlushInterval:         time.Hour,
+		ActiveTTL:             2 * time.Minute,
+		LiveBroadcastInterval: 15 * time.Second,
+	})
+	nodeB := NewService(NewMemoryStore(), sharedBus, Config{
+		NodeID:                "node-b",
+		FlushInterval:         time.Hour,
+		ActiveTTL:             2 * time.Minute,
+		LiveBroadcastInterval: 15 * time.Second,
+	})
+
+	ctx := context.Background()
+	nodeA.Start(ctx)
+	defer nodeA.Stop()
+	nodeB.Start(ctx)
+	defer nodeB.Stop()
+
+	waitFor := func(desc string, cond func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if cond() {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s", desc)
+	}
+
+	t0 := time.Unix(1_700_000_000, 0).UTC()
+
+	// 1. First heartbeat broadcasts immediately; Node B observes Node A's active stream.
+	nodeA.ReportHeartbeat(ctx, ActiveStream{
+		SessionID:  501,
+		UserID:     11,
+		ItemID:     100,
+		PositionMS: 10_000,
+		Paused:     false,
+	}, t0)
+	waitFor("initial broadcast on Node B", func() bool {
+		return broadcasts.Load() == 1 && nodeB.ActiveCountForUser(11, t0) == 1
+	})
+
+	// 2. Heartbeat within 15s throttle window (no pause/item change) must NOT broadcast.
+	nodeA.ReportHeartbeat(ctx, ActiveStream{
+		SessionID:  501,
+		UserID:     11,
+		ItemID:     100,
+		PositionMS: 15_000,
+		Paused:     false,
+	}, t0.Add(5*time.Second))
+	time.Sleep(25 * time.Millisecond)
+	if got := broadcasts.Load(); got != 1 {
+		t.Fatalf("expected throttled heartbeat not to broadcast, got %d broadcasts", got)
+	}
+
+	// 3. Pause toggle bypasses throttle and broadcasts immediately.
+	nodeA.ReportHeartbeat(ctx, ActiveStream{
+		SessionID:  501,
+		UserID:     11,
+		ItemID:     100,
+		PositionMS: 18_000,
+		Paused:     true,
+	}, t0.Add(8*time.Second))
+	waitFor("pause toggle broadcast on Node B", func() bool {
+		if broadcasts.Load() != 2 {
+			return false
+		}
+		streams := nodeB.ActiveStreams(t0.Add(8 * time.Second))
+		return len(streams) == 1 && streams[0].Paused && streams[0].NodeID == "node-a"
+	})
+
+	// 4. Item change bypasses throttle and broadcasts immediately.
+	nodeA.ReportHeartbeat(ctx, ActiveStream{
+		SessionID:  501,
+		UserID:     11,
+		ItemID:     101,
+		PositionMS: 1_000,
+		Paused:     false,
+	}, t0.Add(10*time.Second))
+	waitFor("item change broadcast on Node B", func() bool {
+		if broadcasts.Load() != 3 {
+			return false
+		}
+		streams := nodeB.ActiveStreams(t0.Add(10 * time.Second))
+		return len(streams) == 1 && streams[0].ItemID == 101 && !streams[0].Paused
+	})
+
+	// 5. Heartbeat 10s later (< 15s since t0+10s) stays throttled.
+	nodeA.ReportHeartbeat(ctx, ActiveStream{
+		SessionID:  501,
+		UserID:     11,
+		ItemID:     101,
+		PositionMS: 11_000,
+		Paused:     false,
+	}, t0.Add(20*time.Second))
+	time.Sleep(25 * time.Millisecond)
+	if got := broadcasts.Load(); got != 3 {
+		t.Fatalf("expected heartbeat at +10s to stay throttled, got %d broadcasts", got)
+	}
+
+	// 6. Heartbeat at +15s since last broadcast triggers periodic broadcast.
+	nodeA.ReportHeartbeat(ctx, ActiveStream{
+		SessionID:  501,
+		UserID:     11,
+		ItemID:     101,
+		PositionMS: 16_000,
+		Paused:     false,
+	}, t0.Add(25*time.Second))
+	waitFor("periodic throttle broadcast on Node B", func() bool {
+		if broadcasts.Load() != 4 {
+			return false
+		}
+		streams := nodeB.ActiveStreams(t0.Add(25 * time.Second))
+		return len(streams) == 1 && streams[0].PositionMS == 16_000
+	})
+
+	// 7. ReportStopped broadcasts removal and clears Node B's active count.
+	if _, err := nodeA.ReportStopped(ctx, 501, 11, 101, 16_000, 100_000, t0.Add(26*time.Second)); err != nil {
+		t.Fatalf("ReportStopped: %v", err)
+	}
+	waitFor("stop removal on Node B", func() bool {
+		return broadcasts.Load() == 5 && nodeB.ActiveCountForUser(11, t0.Add(26*time.Second)) == 0
+	})
 }

@@ -12,6 +12,14 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+var (
+	_ Queue         = (*PGQueue)(nil)
+	_ BatchEnqueuer = (*PGQueue)(nil)
+	_ PrunableQueue = (*PGQueue)(nil)
+	_ Queue         = (*MemoryQueue)(nil)
+	_ PrunableQueue = (*MemoryQueue)(nil)
+)
+
 // PGQueue implements Queue over PostgreSQL 17 using FOR UPDATE SKIP LOCKED on
 // the dedicated background connection pool.
 type PGQueue struct {
@@ -230,6 +238,23 @@ func (q *PGQueue) ReclaimExpired(ctx context.Context) (int64, error) {
 	return tag.RowsAffected(), nil
 }
 
+// PruneFinished deletes done and failed jobs whose updated_at is older than olderThan.
+func (q *PGQueue) PruneFinished(ctx context.Context, olderThan time.Duration) (int64, error) {
+	if olderThan <= 0 {
+		return 0, nil
+	}
+	cutoff := time.Now().UTC().Add(-olderThan)
+	tag, err := q.pool.Exec(ctx, `
+		DELETE FROM jobs
+		WHERE state IN ('done', 'failed') AND updated_at < $1`,
+		cutoff,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
 // MemoryQueue is an in-memory Queue implementation for unit and multi-node tests.
 type MemoryQueue struct {
 	mu     sync.Mutex
@@ -390,6 +415,24 @@ func (m *MemoryQueue) ReclaimExpired(_ context.Context) (int64, error) {
 			j.LeaseUntil = time.Time{}
 			j.LastError = "lease expired"
 			j.UpdatedAt = now
+			count++
+		}
+	}
+	return count, nil
+}
+
+// PruneFinished deletes done and failed jobs whose UpdatedAt is older than olderThan.
+func (m *MemoryQueue) PruneFinished(_ context.Context, olderThan time.Duration) (int64, error) {
+	if olderThan <= 0 {
+		return 0, nil
+	}
+	cutoff := time.Now().UTC().Add(-olderThan)
+	var count int64
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, j := range m.jobs {
+		if (j.State == StateDone || j.State == StateFailed) && j.UpdatedAt.Before(cutoff) {
+			delete(m.jobs, id)
 			count++
 		}
 	}

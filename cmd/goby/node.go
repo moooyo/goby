@@ -355,11 +355,17 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 	playstateSvc := playstate.NewService(psStore, eventBus, psCfg)
 
-	// Synchronous Read-Your-Writes: playstate deltas immediately update the local CQRS catalog index.
+	// Synchronous Read-Your-Writes: critical playstate deltas update the full
+	// local CQRS summary, while regular progress heartbeats merge only position
+	// and timestamp so Watched/Favorite flags are never clobbered.
 	playstateSvc.OnDelta(func(st playstate.ItemState) {
 		lastPlayedMS := st.LastPlayedUnix
 		if lastPlayedMS > 0 && lastPlayedMS < 1_000_000_000_000 {
 			lastPlayedMS *= 1000
+		}
+		if st.PartialProgress {
+			catalogSvc.ApplyProgressDelta(st.UserID, st.ItemID, st.PositionMS, lastPlayedMS)
+			return
 		}
 		catalogSvc.ApplyPlaystate(st.UserID, st.ItemID, catalog.UserItemSummary{
 			Watched:        st.Watched,
@@ -368,6 +374,13 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			Favorite:       st.Favorite,
 			LastPlayedUnix: lastPlayedMS,
 		})
+	})
+	playstateSvc.OnProgressDelta(func(delta playstate.ProgressDelta) {
+		lastPlayedMS := delta.LastPlayedUnix
+		if lastPlayedMS > 0 && lastPlayedMS < 1_000_000_000_000 {
+			lastPlayedMS *= 1000
+		}
+		catalogSvc.ApplyProgressDelta(delta.UserID, delta.ItemID, delta.PositionMS, lastPlayedMS)
 	})
 
 	metaRepo := deps.MetadataRepo
@@ -433,6 +446,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 
 	transcodeAdapter := &schedulerTranscodeAdapter{
 		scheduler:   scheduler,
+		blobs:       blobs,
 		ffmpegBin:   cfg.FFmpegBin,
 		internalURL: cfg.InternalURL,
 		signer:      signer,
@@ -1081,6 +1095,7 @@ func (e poolBusyError) RetryAfterSeconds() int { return e.retryAfterSec }
 
 type schedulerTranscodeAdapter struct {
 	scheduler   *compute.Scheduler
+	blobs       blob.Store
 	ffmpegBin   string
 	internalURL string
 	signer      *ticket.Signer
@@ -1107,9 +1122,9 @@ func (a *schedulerTranscodeAdapter) EnsureSegment(ctx context.Context, req media
 		Mode:            req.Mode,
 	}
 
-	// Mint a short-lived read-only HTTP Range URL when InternalURL is configured
-	// so stateless remote goby-worker nodes can seek arbitrarily without mounting
-	// media volumes. Otherwise supply a streaming DemuxWindowReader fallback.
+	// Mint a short-lived internal read-only HTTP Range URL when InternalURL is
+	// configured so stateless remote goby-worker nodes can seek exotic (~5%)
+	// containers without mounting media volumes.
 	if a.internalURL != "" && a.signer != nil && req.Asset.AssetID > 0 {
 		now := time.Now().UTC()
 		if a.now != nil {
@@ -1119,13 +1134,23 @@ func (a *schedulerTranscodeAdapter) EnsureSegment(ctx context.Context, req media
 		claims.AssetID = req.Asset.AssetID
 		claims.MediaRevision = req.Asset.MediaRevision
 		claims.AllowedPrefix = fmt.Sprintf("/media/v1/assets/%d/", req.Asset.AssetID)
-		if tok, _, err := a.signer.Sign(claims, now, 15*time.Minute); err == nil {
+		if tok, _, err := a.signer.Sign(claims, now, ticket.InternalTTL); err == nil {
 			segReq.SourceRangeURL = fmt.Sprintf("%s/media/v1/assets/%d/direct?%s=%s",
 				a.internalURL, req.Asset.AssetID, ticket.QueryParam, url.QueryEscape(tok))
 		}
 	}
 
-	if req.Backend != nil && (inputPath == "" || segReq.SourceRangeURL == "") {
+	// Prefer true Demux-at-Edge bounded GOP window streaming from mediaplane
+	// when available; only fall back to whole-file OpenRange if neither a local
+	// POSIX path nor an internal HTTP Range URL exists.
+	if req.DemuxWindowReader != nil {
+		segReq.DemuxWindowReader = req.DemuxWindowReader
+		segReq.DemuxInputFormat = req.DemuxInputFormat
+		segReq.DemuxRemapped = true
+		if inputPath == "" {
+			inputPath = "pipe:0"
+		}
+	} else if req.Backend != nil && (inputPath == "" || segReq.SourceRangeURL == "") {
 		backend := req.Backend
 		relPath := req.Asset.RelPath
 		segReq.DemuxWindowReader = func(readCtx context.Context, _, _ int64) (io.ReadCloser, error) {
@@ -1139,7 +1164,15 @@ func (a *schedulerTranscodeAdapter) EnsureSegment(ctx context.Context, req media
 	switch req.Mode {
 	case mediaplane.TranscodeModeAudioCMAF:
 		audioCodec := "aac"
-		if strings.Contains(strings.ToLower(req.ProfileHash), "opus") {
+		channels := 2
+		if req.Spec != nil {
+			if req.Spec.AudioCodec != "" {
+				audioCodec = req.Spec.AudioCodec
+			}
+			if req.Spec.AudioChannels > 0 {
+				channels = req.Spec.AudioChannels
+			}
+		} else if strings.Contains(strings.ToLower(req.ProfileHash), "opus") {
 			audioCodec = "opus"
 		}
 		audioIdx := req.AudioTrackIdx
@@ -1150,20 +1183,60 @@ func (a *schedulerTranscodeAdapter) EnsureSegment(ctx context.Context, req media
 			Input:             inputPath,
 			AudioStreamIndex:  audioIdx,
 			AudioCodec:        audioCodec,
-			Channels:          2,
+			Channels:          channels,
 			StartMS:           req.StartMS,
 			SegmentDurationMS: req.GridMS,
 		}
 	case mediaplane.TranscodeModeWindowCMAF:
 		vcodec, acodec, w, h, bps := inferTranscodeProfile(req.ProfileHash)
 		targetBitDepth := 8
-		if strings.Contains(strings.ToLower(req.ProfileHash), "10bit") && (vcodec == "hevc" || vcodec == "av1") {
+		audioChannels := 2
+		audioIdx := req.AudioTrackIdx
+		burnSubPath := ""
+
+		if req.Spec != nil {
+			if req.Spec.VideoCodec != "" {
+				vcodec = req.Spec.VideoCodec
+			}
+			if req.Spec.AudioCodec != "" {
+				acodec = req.Spec.AudioCodec
+			}
+			if req.Spec.TargetWidth > 0 {
+				w = req.Spec.TargetWidth
+			}
+			if req.Spec.TargetHeight > 0 {
+				h = req.Spec.TargetHeight
+			}
+			if req.Spec.VideoBitrateBPS > 0 {
+				bps = req.Spec.VideoBitrateBPS
+			}
+			if req.Spec.AudioChannels > 0 {
+				audioChannels = req.Spec.AudioChannels
+			}
+			if req.Spec.TargetBitDepth > 0 {
+				targetBitDepth = req.Spec.TargetBitDepth
+			}
+			if req.Spec.SelectedAudioIdx >= 0 {
+				audioIdx = req.Spec.SelectedAudioIdx
+			}
+			if req.Spec.BurnSubtitleIdx >= 0 {
+				if p, bErr := a.materializeBurnSubtitle(ctx, req.Asset.Subtitles, req.Spec.BurnSubtitleIdx); bErr == nil && p != "" {
+					burnSubPath = p
+					// Subtitle burn-in references a local materialized file on this node.
+					segReq.DemuxWindowReader = nil
+					segReq.DemuxInputFormat = ""
+					segReq.DemuxRemapped = false
+					segReq.SourceRangeURL = ""
+				}
+			}
+		} else if strings.Contains(strings.ToLower(req.ProfileHash), "10bit") && (vcodec == "hevc" || vcodec == "av1") {
 			targetBitDepth = 10
 		}
+
 		wSpec := &ffmpeg.WindowTranscodeSpec{
 			Input:            inputPath,
 			VideoStreamIndex: 0,
-			AudioStreamIndex: req.AudioTrackIdx,
+			AudioStreamIndex: audioIdx,
 			StartMS:          req.StartMS,
 			GridDurationMS:   req.GridMS,
 			VideoCodec:       vcodec,
@@ -1172,7 +1245,8 @@ func (a *schedulerTranscodeAdapter) EnsureSegment(ctx context.Context, req media
 			VideoBitrateBPS:  bps,
 			TargetBitDepth:   targetBitDepth,
 			AudioCodec:       acodec,
-			AudioChannels:    2,
+			AudioChannels:    audioChannels,
+			BurnSubtitlePath: burnSubPath,
 		}
 		if v := req.Asset.Video; v != nil {
 			wSpec.VideoStreamIndex = v.Index
@@ -1194,6 +1268,77 @@ func (a *schedulerTranscodeAdapter) EnsureSegment(ctx context.Context, req media
 		return nil, err
 	}
 	return data, nil
+}
+
+// materializeBurnSubtitle writes a content-addressed subtitle blob into a
+// deterministic temp cache path under os.TempDir() (writable tmpfs even on
+// read-only OCI containers) so FFmpeg's subtitles filter can burn it in.
+func (a *schedulerTranscodeAdapter) materializeBurnSubtitle(ctx context.Context, subs []mediaplane.SubtitleMeta, subIdx int) (string, error) {
+	if a.blobs == nil || subIdx < 0 {
+		return "", nil
+	}
+	var target *mediaplane.SubtitleMeta
+	for i := range subs {
+		if subs[i].Index == subIdx {
+			target = &subs[i]
+			break
+		}
+	}
+	if target == nil || !blob.IsValidKey(target.BlobKey) {
+		return "", nil
+	}
+	ext := ".srt"
+	switch strings.ToLower(strings.TrimSpace(target.Codec)) {
+	case "ass":
+		ext = ".ass"
+	case "ssa":
+		ext = ".ssa"
+	case "vtt", "webvtt":
+		ext = ".vtt"
+	case "srt", "subrip":
+		ext = ".srt"
+	default:
+		// Only text subtitles can be passed to FFmpeg's subtitles= filter.
+		return "", nil
+	}
+
+	dir := filepath.Join(os.TempDir(), "goby-burn-subs")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	dst := filepath.Join(dir, target.BlobKey+ext)
+	if _, err := os.Stat(dst); err == nil {
+		return dst, nil
+	}
+
+	rc, _, err := a.blobs.Get(ctx, target.BlobKey)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = rc.Close() }()
+
+	tmp, err := os.CreateTemp(dir, target.BlobKey+"-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	tmpName := tmp.Name()
+	if _, err := io.Copy(tmp, rc); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return "", err
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
+		_ = os.Remove(tmpName)
+		if _, statErr := os.Stat(dst); statErr == nil {
+			return dst, nil
+		}
+		return "", err
+	}
+	return dst, nil
 }
 
 func (a *schedulerTranscodeAdapter) ServeProgressive(

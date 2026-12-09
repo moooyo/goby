@@ -3,18 +3,23 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
 )
@@ -836,4 +841,355 @@ func TestRegistrationHeartbeatAndGracefulUnregisterLifecycle(t *testing.T) {
 	if lastRegBody.WorkerID != cfg.WorkerID || lastRegBody.AdvertiseURL != cfg.AdvertiseURL || lastRegBody.EncodeSlots != cfg.EncodeSlots {
 		t.Fatalf("unexpected register payload: %+v", lastRegBody)
 	}
+}
+
+func workerTestSampleAVCC() []byte {
+	sps := []byte{0x67, 0x64, 0x00, 0x28, 0xAC, 0xD9, 0x40}
+	pps := []byte{0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0}
+	b := []byte{1, 0x64, 0x00, 0x28, 0xFF, 0xE1}
+	b = binary.BigEndian.AppendUint16(b, uint16(len(sps)))
+	b = append(b, sps...)
+	b = append(b, 1)
+	b = binary.BigEndian.AppendUint16(b, uint16(len(pps)))
+	b = append(b, pps...)
+	return b
+}
+
+func workerTestSampleAACASC() []byte {
+	return []byte{byte(2<<3) | byte((3>>1)&0x07), byte((3&1)<<7) | byte(2&0x0F)}
+}
+
+func buildWorkerSyntheticCMAFStream(t *testing.T, audioOnly bool, startBaseMS int64, fragCount int, fragDurMS int64) []byte {
+	t.Helper()
+	var tracks []cmaf.TrackConfig
+	if audioOnly {
+		tracks = []cmaf.TrackConfig{
+			{
+				TrackID:     1,
+				Codec:       cmaf.CodecAAC,
+				Timescale:   48000,
+				SampleRate:  48000,
+				Channels:    2,
+				CodecConfig: workerTestSampleAACASC(),
+			},
+		}
+	} else {
+		tracks = []cmaf.TrackConfig{
+			{
+				TrackID:     1,
+				Codec:       cmaf.CodecH264,
+				Timescale:   90000,
+				Width:       1280,
+				Height:      720,
+				CodecConfig: workerTestSampleAVCC(),
+			},
+			{
+				TrackID:     2,
+				Codec:       cmaf.CodecAAC,
+				Timescale:   48000,
+				SampleRate:  48000,
+				Channels:    2,
+				CodecConfig: workerTestSampleAACASC(),
+			},
+		}
+	}
+
+	initBytes, err := cmaf.BuildInitSegment(tracks)
+	if err != nil {
+		t.Fatalf("BuildInitSegment: %v", err)
+	}
+
+	var stream bytes.Buffer
+	stream.Write(initBytes)
+
+	for i := 0; i < fragCount; i++ {
+		fragStartMS := startBaseMS + int64(i)*fragDurMS
+		var segTracks []cmaf.SegmentTrack
+		if audioOnly {
+			segTracks = []cmaf.SegmentTrack{
+				{
+					TrackID:             1,
+					Codec:               cmaf.CodecAAC,
+					BaseMediaDecodeTime: uint64(fragStartMS) * 48,
+					Samples: []cmaf.Sample{
+						{Data: []byte{0xde, 0xad, 0xbe, 0xef}, Duration: uint32(fragDurMS * 48), IsSync: true},
+					},
+				},
+			}
+		} else {
+			segTracks = []cmaf.SegmentTrack{
+				{
+					TrackID:             1,
+					Codec:               cmaf.CodecH264,
+					BaseMediaDecodeTime: uint64(fragStartMS) * 90,
+					Samples: []cmaf.Sample{
+						{Data: []byte{0x00, 0x00, 0x00, 0x02, 0x65, byte(i)}, Duration: uint32(fragDurMS * 90), IsSync: true},
+					},
+				},
+				{
+					TrackID:             2,
+					Codec:               cmaf.CodecAAC,
+					BaseMediaDecodeTime: uint64(fragStartMS) * 48,
+					Samples: []cmaf.Sample{
+						{Data: []byte{0xca, 0xfe, 0xba, 0xbe}, Duration: uint32(fragDurMS * 48), IsSync: true},
+					},
+				},
+			}
+		}
+
+		segBytes, err := cmaf.BuildMediaSegment(uint32(i+1), segTracks)
+		if err != nil {
+			t.Fatalf("BuildMediaSegment(%d): %v", i+1, err)
+		}
+		stream.Write(segBytes)
+	}
+
+	return stream.Bytes()
+}
+
+func writeWorkerFakeFFmpeg(t *testing.T, streamBytes []byte) string {
+	t.Helper()
+	dir := t.TempDir()
+	dataPath := filepath.Join(dir, "stream.fmp4")
+	if err := os.WriteFile(dataPath, streamBytes, 0o600); err != nil {
+		t.Fatalf("write synthetic fmp4: %v", err)
+	}
+	scriptPath := filepath.Join(dir, "fake-ffmpeg.sh")
+	script := fmt.Sprintf("#!/bin/sh\nexec cat %q\n", dataPath)
+	if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
+		t.Fatalf("write fake ffmpeg script: %v", err)
+	}
+	return scriptPath
+}
+
+func parseWorkerEmittedFragment(t *testing.T, initSeg, fragBytes []byte) cmaf.StreamFragment {
+	t.Helper()
+	var buf bytes.Buffer
+	buf.Write(initSeg)
+	buf.Write(fragBytes)
+	splitter := cmaf.NewStreamSplitter(&buf)
+	if _, err := splitter.ReadInit(); err != nil {
+		t.Fatalf("parseWorkerEmittedFragment ReadInit: %v", err)
+	}
+	frag, err := splitter.NextFragment()
+	if err != nil {
+		t.Fatalf("parseWorkerEmittedFragment NextFragment: %v", err)
+	}
+	return frag
+}
+
+func TestFFmpegStreamExecutorSeekedWindowCanonicalTiming(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	swHW := ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}
+
+	t.Run("window_cmaf_default_grid_rebases_zero_tfdt_and_sets_sequence", func(t *testing.T) {
+		const (
+			startSeg  = 7
+			gridMS    = int64(4000)
+			fragCount = 3
+		)
+		fakeBin := writeWorkerFakeFFmpeg(t, buildWorkerSyntheticCMAFStream(t, false, 0, fragCount, gridMS))
+		exec := NewFFmpegStreamExecutor(fakeBin, swHW)
+
+		var frames []workerwire.SegmentFrame
+		err := exec.ExecuteWindow(ctx, workerwire.WindowJobHeader{
+			JobID:          "job-seek-default-grid",
+			Mode:           modeWindowCMAF,
+			InputMode:      inputModeDemuxStream,
+			StartSegment:   startSeg,
+			WindowSegments: fragCount,
+			WindowSpec: &ffmpeg.WindowTranscodeSpec{
+				VideoStreamIndex: 0,
+				AudioStreamIndex: 1,
+				VideoCodec:       "h264",
+				AudioCodec:       "aac",
+			},
+		}, bytes.NewReader([]byte("demux-input")), func(frame workerwire.SegmentFrame) error {
+			frames = append(frames, workerwire.SegmentFrame{
+				Index: frame.Index,
+				Data:  append([]byte(nil), frame.Data...),
+			})
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("ExecuteWindow: %v", err)
+		}
+		if len(frames) != 1+fragCount || frames[0].Index != -1 {
+			t.Fatalf("unexpected frames count=%d firstIdx=%d", len(frames), frames[0].Index)
+		}
+
+		initSeg := frames[0].Data
+		for offset := 0; offset < fragCount; offset++ {
+			f := frames[offset+1]
+			wantIdx := int32(startSeg + offset)
+			if f.Index != wantIdx {
+				t.Fatalf("frame[%d].Index = %d, want %d", offset+1, f.Index, wantIdx)
+			}
+			frag := parseWorkerEmittedFragment(t, initSeg, f.Data)
+			wantSeq := uint32(startSeg + 1 + offset)
+			wantDTS := uint64(int64(startSeg+offset)*gridMS) * 90
+			if frag.Sequence != wantSeq {
+				t.Errorf("seg %d: mfhd.sequence_number = %d, want %d", wantIdx, frag.Sequence, wantSeq)
+			}
+			if frag.BaseDecodeTime != wantDTS {
+				t.Errorf("seg %d: tfdt = %d, want %d", wantIdx, frag.BaseDecodeTime, wantDTS)
+			}
+		}
+	})
+
+	t.Run("window_cmaf_prefers_explicit_start_ms", func(t *testing.T) {
+		const (
+			startSeg        = 5
+			explicitStartMS = int64(12000)
+			gridMS          = int64(4000)
+			fragCount       = 2
+		)
+		fakeBin := writeWorkerFakeFFmpeg(t, buildWorkerSyntheticCMAFStream(t, false, 0, fragCount, gridMS))
+		exec := NewFFmpegStreamExecutor(fakeBin, swHW)
+
+		var frames []workerwire.SegmentFrame
+		err := exec.ExecuteWindow(ctx, workerwire.WindowJobHeader{
+			JobID:          "job-seek-explicit-ms",
+			Mode:           modeWindowCMAF,
+			InputMode:      inputModeDemuxStream,
+			StartSegment:   startSeg,
+			WindowSegments: fragCount,
+			WindowSpec: &ffmpeg.WindowTranscodeSpec{
+				VideoStreamIndex: 0,
+				AudioStreamIndex: 1,
+				VideoCodec:       "h264",
+				AudioCodec:       "aac",
+				StartMS:          explicitStartMS,
+				GridDurationMS:   gridMS,
+			},
+		}, bytes.NewReader([]byte("demux-input")), func(frame workerwire.SegmentFrame) error {
+			frames = append(frames, workerwire.SegmentFrame{
+				Index: frame.Index,
+				Data:  append([]byte(nil), frame.Data...),
+			})
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("ExecuteWindow: %v", err)
+		}
+
+		initSeg := frames[0].Data
+		for offset := 0; offset < fragCount; offset++ {
+			frag := parseWorkerEmittedFragment(t, initSeg, frames[offset+1].Data)
+			wantSeq := uint32(startSeg + 1 + offset)
+			wantDTS := uint64(explicitStartMS+int64(offset)*gridMS) * 90
+			if frag.Sequence != wantSeq {
+				t.Errorf("offset %d: mfhd.sequence_number = %d, want %d", offset, frag.Sequence, wantSeq)
+			}
+			if frag.BaseDecodeTime != wantDTS {
+				t.Errorf("offset %d: tfdt = %d, want %d", offset, frag.BaseDecodeTime, wantDTS)
+			}
+		}
+	})
+
+	t.Run("audio_cmaf_rebases_zero_tfdt_with_default_segment_duration", func(t *testing.T) {
+		const (
+			startSeg  = 10
+			gridMS    = int64(4000)
+			fragCount = 2
+		)
+		fakeBin := writeWorkerFakeFFmpeg(t, buildWorkerSyntheticCMAFStream(t, true, 0, fragCount, gridMS))
+		exec := NewFFmpegStreamExecutor(fakeBin, swHW)
+
+		var frames []workerwire.SegmentFrame
+		err := exec.ExecuteWindow(ctx, workerwire.WindowJobHeader{
+			JobID:          "job-audio-seek",
+			Mode:           modeAudioCMAF,
+			InputMode:      inputModeRangeURL,
+			SourceRangeURL: "http://edge-node:8096/media/v1/range/ticket-1",
+			StartSegment:   startSeg,
+			WindowSegments: fragCount,
+			AudioSpec: &ffmpeg.AudioTranscodeSpec{
+				AudioStreamIndex: 1,
+				AudioCodec:       "aac",
+			},
+		}, nil, func(frame workerwire.SegmentFrame) error {
+			frames = append(frames, workerwire.SegmentFrame{
+				Index: frame.Index,
+				Data:  append([]byte(nil), frame.Data...),
+			})
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("ExecuteWindow: %v", err)
+		}
+
+		initSeg := frames[0].Data
+		for offset := 0; offset < fragCount; offset++ {
+			frag := parseWorkerEmittedFragment(t, initSeg, frames[offset+1].Data)
+			wantSeq := uint32(startSeg + 1 + offset)
+			wantDTS := uint64(int64(startSeg+offset)*gridMS) * 48
+			if frag.Sequence != wantSeq {
+				t.Errorf("offset %d: mfhd.sequence_number = %d, want %d", offset, frag.Sequence, wantSeq)
+			}
+			if frag.BaseDecodeTime != wantDTS {
+				t.Errorf("offset %d: tfdt = %d, want %d", offset, frag.BaseDecodeTime, wantDTS)
+			}
+		}
+	})
+
+	t.Run("idempotent_when_ffmpeg_already_honors_output_ts_offset", func(t *testing.T) {
+		const (
+			startSeg  = 6
+			gridMS    = int64(4000)
+			fragCount = 2
+		)
+		fakeBin := writeWorkerFakeFFmpeg(t, buildWorkerSyntheticCMAFStream(t, false, int64(startSeg)*gridMS, fragCount, gridMS))
+		exec := NewFFmpegStreamExecutor(fakeBin, swHW)
+
+		var frames []workerwire.SegmentFrame
+		err := exec.ExecuteWindow(ctx, workerwire.WindowJobHeader{
+			JobID:          "job-seek-already-anchored",
+			Mode:           modeWindowCMAF,
+			InputMode:      inputModeDemuxStream,
+			StartSegment:   startSeg,
+			WindowSegments: fragCount,
+			WindowSpec: &ffmpeg.WindowTranscodeSpec{
+				VideoStreamIndex: 0,
+				AudioStreamIndex: 1,
+				VideoCodec:       "h264",
+				AudioCodec:       "aac",
+				GridDurationMS:   gridMS,
+			},
+		}, bytes.NewReader([]byte("demux-input")), func(frame workerwire.SegmentFrame) error {
+			frames = append(frames, workerwire.SegmentFrame{
+				Index: frame.Index,
+				Data:  append([]byte(nil), frame.Data...),
+			})
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("ExecuteWindow: %v", err)
+		}
+
+		initSeg := frames[0].Data
+		for offset := 0; offset < fragCount; offset++ {
+			frag := parseWorkerEmittedFragment(t, initSeg, frames[offset+1].Data)
+			wantSeq := uint32(startSeg + 1 + offset)
+			wantDTS := uint64(int64(startSeg+offset)*gridMS) * 90
+			if frag.Sequence != wantSeq {
+				t.Errorf("offset %d: mfhd.sequence_number = %d, want %d", offset, frag.Sequence, wantSeq)
+			}
+			if frag.BaseDecodeTime != wantDTS {
+				t.Errorf("offset %d: tfdt = %d (must not double-shift), want %d", offset, frag.BaseDecodeTime, wantDTS)
+			}
+		}
+	})
+
+	t.Run("negative_start_segment_clamps_to_zero", func(t *testing.T) {
+		opts := jobStreamSplitOptions(workerwire.WindowJobHeader{
+			Mode:         modeWindowCMAF,
+			StartSegment: -3,
+			WindowSpec:   &ffmpeg.WindowTranscodeSpec{},
+		})
+		if opts.AnchorStartMS != 0 || opts.StartSequence != 1 {
+			t.Fatalf("unexpected clamped split opts: %+v", opts)
+		}
+	})
 }

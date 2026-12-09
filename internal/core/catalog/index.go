@@ -228,6 +228,13 @@ func (idx *Index) ApplyUserStateDelta(userID, itemID int64, state UserItemSummar
 	idx.users.ApplyDelta(userID, itemID, state)
 }
 
+// ApplyProgressDelta synchronously merges an incremental playback position update
+// into the active-user LRU (or pending delta map if not yet hydrated), preserving
+// watched, favorite, and play_count metadata.
+func (idx *Index) ApplyProgressDelta(userID, itemID, positionMS, lastPlayedUnix int64) {
+	idx.users.ApplyProgressDelta(userID, itemID, positionMS, lastPlayedUnix)
+}
+
 func (idx *Index) getShard(libraryID int64) *libraryShard {
 	idx.shardsMu.RLock()
 	ptr := idx.shards[libraryID]
@@ -881,6 +888,8 @@ type userEntry struct {
 
 	mu         sync.RWMutex
 	states     map[int64]UserItemSummary
+	resumeIDs  map[int64]struct{} // itemIDs with PositionMS > 0 && !Watched
+	watchedIDs map[int64]struct{} // itemIDs with Watched == true
 	watchedVer uint64
 	eulerCache map[uint64]cachedEulerWatched
 }
@@ -889,10 +898,35 @@ func newUserEntry(userID int64, states map[int64]UserItemSummary) *userEntry {
 	if states == nil {
 		states = make(map[int64]UserItemSummary)
 	}
+	resumeIDs := make(map[int64]struct{})
+	watchedIDs := make(map[int64]struct{})
+	for itemID, st := range states {
+		if st.Watched {
+			watchedIDs[itemID] = struct{}{}
+		} else if st.PositionMS > 0 {
+			resumeIDs[itemID] = struct{}{}
+		}
+	}
 	return &userEntry{
 		userID:     userID,
 		states:     states,
+		resumeIDs:  resumeIDs,
+		watchedIDs: watchedIDs,
 		eulerCache: make(map[uint64]cachedEulerWatched),
+	}
+}
+
+func (u *userEntry) updateSecondaryLocked(itemID int64, st UserItemSummary) {
+	if st.Watched {
+		u.watchedIDs[itemID] = struct{}{}
+		delete(u.resumeIDs, itemID)
+	} else {
+		delete(u.watchedIDs, itemID)
+		if st.PositionMS > 0 {
+			u.resumeIDs[itemID] = struct{}{}
+		} else {
+			delete(u.resumeIDs, itemID)
+		}
 	}
 }
 
@@ -910,23 +944,38 @@ func (u *userEntry) applyDelta(itemID int64, state UserItemSummary) {
 	u.mu.Lock()
 	prev := u.states[itemID]
 	u.states[itemID] = state
+	u.updateSecondaryLocked(itemID, state)
 	if prev.Watched != state.Watched {
 		u.watchedVer++
 	}
 	u.mu.Unlock()
 }
 
-func (u *userEntry) snapshotStates() map[int64]UserItemSummary {
+func (u *userEntry) applyProgressDelta(itemID, positionMS, lastPlayedUnix int64) {
+	pos := max(positionMS, 0)
+	u.mu.Lock()
+	st := u.states[itemID]
+	if lastPlayedUnix == 0 || st.LastPlayedUnix == 0 || lastPlayedUnix >= st.LastPlayedUnix {
+		st.PositionMS = pos
+		if lastPlayedUnix > st.LastPlayedUnix {
+			st.LastPlayedUnix = lastPlayedUnix
+		}
+		u.states[itemID] = st
+		u.updateSecondaryLocked(itemID, st)
+	}
+	u.mu.Unlock()
+}
+
+// withReadLock invokes fn while holding u's read lock, exposing the underlying
+// state map and secondary resume/watched ID sets without cloning. Callers must
+// not mutate the passed maps, perform I/O, or re-enter u's methods inside fn.
+func (u *userEntry) withReadLock(fn func(states map[int64]UserItemSummary, resumeIDs, watchedIDs map[int64]struct{})) {
 	if u == nil {
-		return nil
+		return
 	}
 	u.mu.RLock()
-	cp := make(map[int64]UserItemSummary, len(u.states))
-	for k, v := range u.states {
-		cp[k] = v
-	}
+	fn(u.states, u.resumeIDs, u.watchedIDs)
 	u.mu.RUnlock()
-	return cp
 }
 
 // watchedPositionsForShard returns an immutable sorted slice of Euler-Tour leaf positions
@@ -951,11 +1000,8 @@ func (u *userEntry) watchedPositionsForShard(sh *libraryShard) []int32 {
 	}
 
 	var positions []int32
-	if len(u.states) <= len(sh.leafItemIDs) {
-		for itemID, st := range u.states {
-			if !st.Watched {
-				continue
-			}
+	if len(u.watchedIDs) <= len(sh.leafItemIDs) {
+		for itemID := range u.watchedIDs {
 			if pos, ok := sh.leafPosByID[itemID]; ok {
 				positions = append(positions, pos)
 			}
@@ -963,7 +1009,7 @@ func (u *userEntry) watchedPositionsForShard(sh *libraryShard) []int32 {
 		slices.Sort(positions)
 	} else {
 		for pos, itemID := range sh.leafItemIDs {
-			if st, ok := u.states[itemID]; ok && st.Watched {
+			if _, ok := u.watchedIDs[itemID]; ok {
 				positions = append(positions, int32(pos))
 			}
 		}
@@ -1057,13 +1103,21 @@ type userLoadCall struct {
 	err   error
 }
 
+type pendingItemDelta struct {
+	hasFull        bool
+	full           UserItemSummary
+	hasProgress    bool
+	positionMS     int64
+	lastPlayedUnix int64
+}
+
 type userStateCache struct {
 	maxUsers int
 
 	mu           sync.Mutex
 	ll           *list.List
 	entries      map[int64]*list.Element
-	pending      map[int64]map[int64]UserItemSummary
+	pending      map[int64]map[int64]pendingItemDelta
 	pendingOrder []int64
 	inflight     map[int64]*userLoadCall
 }
@@ -1076,7 +1130,7 @@ func newUserStateCache(maxUsers int) *userStateCache {
 		maxUsers: maxUsers,
 		ll:       list.New(),
 		entries:  make(map[int64]*list.Element),
-		pending:  make(map[int64]map[int64]UserItemSummary),
+		pending:  make(map[int64]map[int64]pendingItemDelta),
 		inflight: make(map[int64]*userLoadCall),
 	}
 }
@@ -1086,6 +1140,21 @@ func (c *userStateCache) Len() int {
 	n := len(c.entries)
 	c.mu.Unlock()
 	return n
+}
+
+func (c *userStateCache) getOrCreatePendingLocked(userID int64) map[int64]pendingItemDelta {
+	m, ok := c.pending[userID]
+	if !ok {
+		for len(c.pending) >= c.maxUsers && len(c.pendingOrder) > 0 {
+			oldest := c.pendingOrder[0]
+			c.pendingOrder = c.pendingOrder[1:]
+			delete(c.pending, oldest)
+		}
+		m = make(map[int64]pendingItemDelta, 4)
+		c.pending[userID] = m
+		c.pendingOrder = append(c.pendingOrder, userID)
+	}
+	return m
 }
 
 func (c *userStateCache) ApplyDelta(userID, itemID int64, state UserItemSummary) {
@@ -1101,19 +1170,48 @@ func (c *userStateCache) ApplyDelta(userID, itemID int64, state UserItemSummary)
 		return
 	}
 
-	// User not yet hydrated in LRU: record delta so it is overlaid atomically upon hydration.
-	m, ok := c.pending[userID]
-	if !ok {
-		for len(c.pending) >= c.maxUsers && len(c.pendingOrder) > 0 {
-			oldest := c.pendingOrder[0]
-			c.pendingOrder = c.pendingOrder[1:]
-			delete(c.pending, oldest)
-		}
-		m = make(map[int64]UserItemSummary, 4)
-		c.pending[userID] = m
-		c.pendingOrder = append(c.pendingOrder, userID)
+	// User not yet hydrated in LRU: record full delta so it is overlaid atomically upon hydration.
+	m := c.getOrCreatePendingLocked(userID)
+	m[itemID] = pendingItemDelta{
+		hasFull: true,
+		full:    state,
 	}
-	m[itemID] = state
+	c.mu.Unlock()
+}
+
+func (c *userStateCache) ApplyProgressDelta(userID, itemID, positionMS, lastPlayedUnix int64) {
+	if userID == 0 {
+		return
+	}
+	pos := max(positionMS, 0)
+	c.mu.Lock()
+	if elem, ok := c.entries[userID]; ok {
+		entry := elem.Value.(*userEntry)
+		c.ll.MoveToFront(elem)
+		c.mu.Unlock()
+		entry.applyProgressDelta(itemID, pos, lastPlayedUnix)
+		return
+	}
+
+	// User not yet hydrated in LRU: record incremental progress delta without clobbering
+	// persisted watched/favorite/play_count fields when hydration runs.
+	m := c.getOrCreatePendingLocked(userID)
+	d := m[itemID]
+	if d.hasFull {
+		if lastPlayedUnix == 0 || d.full.LastPlayedUnix == 0 || lastPlayedUnix >= d.full.LastPlayedUnix {
+			d.full.PositionMS = pos
+			if lastPlayedUnix > d.full.LastPlayedUnix {
+				d.full.LastPlayedUnix = lastPlayedUnix
+			}
+		}
+	} else if !d.hasProgress || lastPlayedUnix == 0 || d.lastPlayedUnix == 0 || lastPlayedUnix >= d.lastPlayedUnix {
+		d.hasProgress = true
+		d.positionMS = pos
+		if lastPlayedUnix > d.lastPlayedUnix {
+			d.lastPlayedUnix = lastPlayedUnix
+		}
+	}
+	m[itemID] = d
 	c.mu.Unlock()
 }
 
@@ -1160,8 +1258,19 @@ func (c *userStateCache) GetOrLoad(ctx context.Context, userID int64, loader fun
 	}
 	// Overlay any synchronous deltas written before or during hydration.
 	if deltas, ok := c.pending[userID]; ok {
-		for itemID, st := range deltas {
-			loaded[itemID] = st
+		for itemID, d := range deltas {
+			if d.hasFull {
+				loaded[itemID] = d.full
+			} else if d.hasProgress {
+				st := loaded[itemID]
+				if d.lastPlayedUnix == 0 || st.LastPlayedUnix == 0 || d.lastPlayedUnix >= st.LastPlayedUnix {
+					st.PositionMS = d.positionMS
+					if d.lastPlayedUnix > st.LastPlayedUnix {
+						st.LastPlayedUnix = d.lastPlayedUnix
+					}
+					loaded[itemID] = st
+				}
+			}
 		}
 		delete(c.pending, userID)
 	}

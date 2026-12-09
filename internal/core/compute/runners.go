@@ -76,6 +76,8 @@ func (r *LocalFFmpegRunner) RunStream(ctx context.Context, rawReq SegmentRequest
 		}
 		if spec.StartMS == 0 && startMS > 0 {
 			spec.StartMS = startMS
+		} else if spec.StartMS > 0 {
+			startMS = spec.StartMS
 		}
 		if spec.Hardware.Backend == "" && r.Hardware.Backend != "" {
 			spec.Hardware = r.Hardware
@@ -87,6 +89,15 @@ func (r *LocalFFmpegRunner) RunStream(ctx context.Context, rawReq SegmentRequest
 			}
 			demuxRC = rc
 			spec.Input = "pipe:0"
+			if req.DemuxInputFormat != "" {
+				spec.InputFormat = req.DemuxInputFormat
+			}
+			if req.DemuxRemapped {
+				spec.VideoStreamIndex = 0
+				if spec.AudioStreamIndex >= 0 {
+					spec.AudioStreamIndex = 1
+				}
+			}
 		}
 		args, err = ffmpeg.BuildWindowCMAFArgs(spec)
 		if err != nil {
@@ -106,6 +117,8 @@ func (r *LocalFFmpegRunner) RunStream(ctx context.Context, rawReq SegmentRequest
 		}
 		if spec.StartMS == 0 && startMS > 0 {
 			spec.StartMS = startMS
+		} else if spec.StartMS > 0 {
+			startMS = spec.StartMS
 		}
 		if req.DemuxWindowReader != nil {
 			rc, derr := req.DemuxWindowReader(ctx, spec.StartMS, spec.DurationMS)
@@ -114,6 +127,12 @@ func (r *LocalFFmpegRunner) RunStream(ctx context.Context, rawReq SegmentRequest
 			}
 			demuxRC = rc
 			spec.Input = "pipe:0"
+			if req.DemuxInputFormat != "" {
+				spec.InputFormat = req.DemuxInputFormat
+			}
+			if req.DemuxRemapped {
+				spec.AudioStreamIndex = 0
+			}
 		}
 		args, err = ffmpeg.BuildAudioCMAFArgs(spec)
 		if err != nil {
@@ -155,8 +174,16 @@ func (r *LocalFFmpegRunner) RunStream(ctx context.Context, rawReq SegmentRequest
 		return fmt.Errorf("compute: start %s: %w", bin, err)
 	}
 
+	splitOpts := r.SplitterOpts
+	if splitOpts.AnchorStartMS <= 0 && startMS > 0 {
+		splitOpts.AnchorStartMS = startMS
+	}
+	if splitOpts.StartSequence == 0 {
+		splitOpts.StartSequence = uint32(startSeg + 1)
+	}
+
 	var streamErr error
-	splitter := cmaf.NewStreamSplitter(stdout, r.SplitterOpts)
+	splitter := cmaf.NewStreamSplitter(stdout, splitOpts)
 
 	initSeg, err := splitter.ReadInit()
 	if err != nil {
@@ -321,6 +348,15 @@ func (r *RemoteWorkerRunner) RunStream(ctx context.Context, rawReq SegmentReques
 		}
 		if jobHdr.InputMode == InputModeDemuxStream {
 			spec.Input = "pipe:0"
+			if req.DemuxInputFormat != "" {
+				spec.InputFormat = req.DemuxInputFormat
+			}
+			if req.DemuxRemapped {
+				spec.VideoStreamIndex = 0
+				if spec.AudioStreamIndex >= 0 {
+					spec.AudioStreamIndex = 1
+				}
+			}
 		} else if spec.Input == "" {
 			spec.Input = jobHdr.SourceRangeURL
 		}
@@ -335,6 +371,12 @@ func (r *RemoteWorkerRunner) RunStream(ctx context.Context, rawReq SegmentReques
 		}
 		if jobHdr.InputMode == InputModeDemuxStream {
 			spec.Input = "pipe:0"
+			if req.DemuxInputFormat != "" {
+				spec.InputFormat = req.DemuxInputFormat
+			}
+			if req.DemuxRemapped {
+				spec.AudioStreamIndex = 0
+			}
 		} else if spec.Input == "" {
 			spec.Input = jobHdr.SourceRangeURL
 		}

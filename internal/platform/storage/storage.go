@@ -70,6 +70,12 @@ type Backend interface {
 	Close() error
 }
 
+// StreamWalker is an optional fast-path interface implemented by backends that
+// can stream entries in a single pass without repeating root traversal per page.
+type StreamWalker interface {
+	WalkStream(ctx context.Context, prefix string, fn func(FileEntry) error) error
+}
+
 // CleanRelPath validates and slash-normalizes a storage-relative path.
 // It rejects empty paths, NUL bytes, absolute paths, backslashes, root dots,
 // and any ".." path traversal segments.

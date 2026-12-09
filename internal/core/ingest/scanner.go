@@ -234,58 +234,72 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 	dirSubtitles := make(map[string][]string)
 	dirMetadata := make(map[string][]string)
 
-	// Phase 1: Paginated cursor Walk via storage.Backend (strictly read-only).
-	cursor := ""
-	for {
+	visitEntry := func(entry storage.FileEntry) error {
+		if entry.IsDir {
+			return nil
+		}
+		stats.FilesVisited++
+		rel := normalizeRelPath(entry.RelPath)
+		if rel == "" {
+			return nil
+		}
+
+		switch {
+		case IsMediaFile(rel):
+			seenMedia[rel] = struct{}{}
+			if prev, ok := existing[rel]; ok && prev.FileSize == entry.Size && prev.MtimeNS == entry.MtimeNS {
+				stats.UnchangedSkipped++
+				return nil
+			}
+			nextRev := int32(1)
+			if prev, ok := existing[rel]; ok && prev.MediaRevision >= 1 {
+				nextRev = prev.MediaRevision + 1
+			}
+			changedTasks = append(changedTasks, probeTask{
+				entry:        entry,
+				relPath:      rel,
+				nextRevision: nextRev,
+			})
+
+		case IsSubtitleSidecar(rel):
+			dir := path.Dir(rel)
+			dirSubtitles[dir] = append(dirSubtitles[dir], rel)
+
+		case IsMetadataSidecar(rel):
+			dir := path.Dir(rel)
+			dirMetadata[dir] = append(dirMetadata[dir], rel)
+		}
+		return nil
+	}
+
+	// Phase 1: Single-pass streaming WalkStream when supported, otherwise paginated cursor Walk.
+	if sw, ok := target.Backend.(storage.StreamWalker); ok {
 		if err := ctx.Err(); err != nil {
 			return stats, err
 		}
-		page, err := target.Backend.Walk(ctx, target.Prefix, cursor, s.cfg.WalkPageSize)
-		if err != nil {
+		if err := sw.WalkStream(ctx, target.Prefix, visitEntry); err != nil {
 			return stats, fmt.Errorf("ingest: walk library %d: %w", target.LibraryID, err)
 		}
-
-		for _, entry := range page.Entries {
-			if entry.IsDir {
-				continue
+	} else {
+		cursor := ""
+		for {
+			if err := ctx.Err(); err != nil {
+				return stats, err
 			}
-			stats.FilesVisited++
-			rel := normalizeRelPath(entry.RelPath)
-			if rel == "" {
-				continue
+			page, err := target.Backend.Walk(ctx, target.Prefix, cursor, s.cfg.WalkPageSize)
+			if err != nil {
+				return stats, fmt.Errorf("ingest: walk library %d: %w", target.LibraryID, err)
 			}
 
-			switch {
-			case IsMediaFile(rel):
-				seenMedia[rel] = struct{}{}
-				if prev, ok := existing[rel]; ok && prev.FileSize == entry.Size && prev.MtimeNS == entry.MtimeNS {
-					stats.UnchangedSkipped++
-					continue
-				}
-				nextRev := int32(1)
-				if prev, ok := existing[rel]; ok && prev.MediaRevision >= 1 {
-					nextRev = prev.MediaRevision + 1
-				}
-				changedTasks = append(changedTasks, probeTask{
-					entry:        entry,
-					relPath:      rel,
-					nextRevision: nextRev,
-				})
-
-			case IsSubtitleSidecar(rel):
-				dir := path.Dir(rel)
-				dirSubtitles[dir] = append(dirSubtitles[dir], rel)
-
-			case IsMetadataSidecar(rel):
-				dir := path.Dir(rel)
-				dirMetadata[dir] = append(dirMetadata[dir], rel)
+			for _, entry := range page.Entries {
+				_ = visitEntry(entry)
 			}
+
+			if page.Done || page.NextCursor == "" {
+				break
+			}
+			cursor = page.NextCursor
 		}
-
-		if page.Done || page.NextCursor == "" {
-			break
-		}
-		cursor = page.NextCursor
 	}
 
 	// Attach matching local sidecar subtitles and metadata to each changed media file.

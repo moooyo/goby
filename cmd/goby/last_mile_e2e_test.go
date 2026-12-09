@@ -15,9 +15,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/core/jobs"
+	"github.com/moooyo/goby/internal/core/metadata"
+	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/probe"
 	"github.com/moooyo/goby/internal/kernel/ticket"
@@ -446,3 +449,185 @@ func TestEmbeddedSubtitleExtractionJobWithRealFFmpeg(t *testing.T) {
 		t.Fatalf("unexpected extracted WebVTT:\n%s", string(rawVTT))
 	}
 }
+
+type captureComputeRunner struct {
+	mu      sync.Mutex
+	lastReq compute.SegmentRequest
+}
+
+func (r *captureComputeRunner) RunStream(_ context.Context, req compute.SegmentRequest, emit func(int, []byte) error) error {
+	r.mu.Lock()
+	r.lastReq = req
+	r.mu.Unlock()
+	if err := emit(-1, []byte("init")); err != nil {
+		return err
+	}
+	return emit(req.SegmentIndex, []byte("seg"))
+}
+
+func TestSchedulerTranscodeAdapterSpecDemuxAndBurnSubtitle(t *testing.T) {
+	ctx := context.Background()
+	memBlobs := blob.NewMemoryStore()
+	subKey, _, err := memBlobs.Put(ctx, strings.NewReader("[Script Info]\nTitle: BurnTest\n"))
+	if err != nil {
+		t.Fatalf("put subtitle blob: %v", err)
+	}
+
+	runner := &captureComputeRunner{}
+	sched, err := compute.NewScheduler(runner, nil, compute.SchedulerConfig{
+		MaxPoolSlots: 2,
+		SeekDebounce: -1,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer func() { _ = sched.Close() }()
+
+	adapter := &schedulerTranscodeAdapter{
+		scheduler: sched,
+		blobs:     memBlobs,
+	}
+
+	// 1. Widescreen TranscodeSpec + DemuxWindowReader propagates exact dimensions and DemuxRemapped.
+	_, err = adapter.EnsureSegment(ctx, mediaplane.TranscodeRequest{
+		Mode:          mediaplane.TranscodeModeWindowCMAF,
+		Asset:         mediaplane.AssetMeta{AssetID: 801, MediaRevision: 1, DurationMS: 120_000, Video: &mediaplane.VideoTrackMeta{Index: 0, Codec: "hevc", BitDepth: 10}},
+		Claims:        ticket.Claims{UserID: 1, SessionID: 11, AssetID: 801},
+		ProfileHash:   "1080p-8m-h264-aac-spec1",
+		Track:         "muxed",
+		AudioTrackIdx: 3,
+		SegmentIndex:  0,
+		GridMS:        4000,
+		Spec: &mediaplane.TranscodeSpec{
+			VideoCodec:       "hevc",
+			AudioCodec:       "opus",
+			TargetWidth:      1920,
+			TargetHeight:     800,
+			VideoBitrateBPS:  8_000_000,
+			AudioChannels:    6,
+			TargetBitDepth:   10,
+			SelectedAudioIdx: 3,
+			BurnSubtitleIdx:  -1,
+		},
+		DemuxWindowReader: func(context.Context, int64, int64) (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader("fmp4")), nil
+		},
+		DemuxInputFormat: "mp4",
+	})
+	if err != nil {
+		t.Fatalf("EnsureSegment widescreen spec: %v", err)
+	}
+	runner.mu.Lock()
+	got1 := runner.lastReq
+	runner.mu.Unlock()
+	if got1.WindowSpec == nil || got1.WindowSpec.TargetWidth != 1920 || got1.WindowSpec.TargetHeight != 800 ||
+		got1.WindowSpec.VideoCodec != "hevc" || got1.WindowSpec.AudioCodec != "opus" ||
+		got1.WindowSpec.TargetBitDepth != 10 || got1.WindowSpec.AudioChannels != 6 ||
+		got1.WindowSpec.AudioStreamIndex != 3 {
+		t.Fatalf("expected structured TranscodeSpec applied verbatim, got %+v", got1.WindowSpec)
+	}
+	if !got1.DemuxRemapped || got1.DemuxInputFormat != "mp4" || got1.DemuxWindowReader == nil {
+		t.Fatalf("expected DemuxWindowReader + DemuxRemapped + DemuxInputFormat=mp4, got remapped=%v fmt=%q", got1.DemuxRemapped, got1.DemuxInputFormat)
+	}
+
+	// 2. Subtitle burn-in materializes blob to temp file and clears remote/demux bypass.
+	_, err = adapter.EnsureSegment(ctx, mediaplane.TranscodeRequest{
+		Mode: mediaplane.TranscodeModeWindowCMAF,
+		Asset: mediaplane.AssetMeta{
+			AssetID:       802,
+			MediaRevision: 1,
+			DurationMS:    120_000,
+			Video:         &mediaplane.VideoTrackMeta{Index: 0, Codec: "h264", BitDepth: 8},
+			Subtitles: []mediaplane.SubtitleMeta{
+				{Index: 4, Codec: "ass", BlobKey: subKey},
+			},
+		},
+		Claims:        ticket.Claims{UserID: 1, SessionID: 12, AssetID: 802},
+		ProfileHash:   "1080p-8m-h264-aac-burn4",
+		Track:         "muxed",
+		AudioTrackIdx: 1,
+		SegmentIndex:  0,
+		GridMS:        4000,
+		Spec: &mediaplane.TranscodeSpec{
+			VideoCodec:       "h264",
+			AudioCodec:       "aac",
+			TargetWidth:      1920,
+			TargetHeight:     1080,
+			VideoBitrateBPS:  8_000_000,
+			AudioChannels:    2,
+			TargetBitDepth:   8,
+			SelectedAudioIdx: 1,
+			BurnSubtitleIdx:  4,
+		},
+		DemuxWindowReader: func(context.Context, int64, int64) (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader("fmp4")), nil
+		},
+		DemuxInputFormat: "mp4",
+	})
+	if err != nil {
+		t.Fatalf("EnsureSegment burn subtitle: %v", err)
+	}
+	runner.mu.Lock()
+	got2 := runner.lastReq
+	runner.mu.Unlock()
+	if got2.WindowSpec == nil || !strings.HasSuffix(got2.WindowSpec.BurnSubtitlePath, subKey+".ass") {
+		t.Fatalf("expected materialized .ass BurnSubtitlePath, got %+v", got2.WindowSpec)
+	}
+	defer func() { _ = os.Remove(got2.WindowSpec.BurnSubtitlePath) }()
+	rawSub, err := os.ReadFile(got2.WindowSpec.BurnSubtitlePath)
+	if err != nil || !strings.Contains(string(rawSub), "BurnTest") {
+		t.Fatalf("expected materialized subtitle file content, err=%v raw=%q", err, string(rawSub))
+	}
+	if got2.DemuxWindowReader != nil || got2.DemuxRemapped || got2.SourceRangeURL != "" {
+		t.Fatalf("expected local burn-in to clear demux/remote bypass, got remapped=%v url=%q", got2.DemuxRemapped, got2.SourceRangeURL)
+	}
+}
+
+func TestNodeHeartbeatPreservesFavoriteInCQRS(t *testing.T) {
+	ctx := context.Background()
+	psStore := playstate.NewMemoryStore()
+	metaRepo := metadata.NewMemoryRepository()
+	catRepo := newMemCatalogStore(psStore, metaRepo)
+	itemID, _ := catRepo.SeedMovie(1, "Interstellar", 2014, "Movies/Interstellar (2014).mp4", []byte("stub"))
+
+	node, err := NewNode(Config{
+		NodeID:       "node-ps",
+		TicketSecret: strings.Repeat("p", 32),
+	}, Dependencies{
+		CatalogRepo:    catRepo,
+		PlaystateStore: psStore,
+		MetadataRepo:   metaRepo,
+	})
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	if err := node.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = node.Close(context.Background()) }()
+
+	now := time.Now().UTC()
+	if _, err := node.playstate.SetFavorite(ctx, 42, itemID, true); err != nil {
+		t.Fatalf("SetFavorite: %v", err)
+	}
+	node.playstate.ReportHeartbeat(ctx, playstate.ActiveStream{
+		SessionID:  99,
+		UserID:     42,
+		ItemID:     itemID,
+		AssetID:    itemID,
+		Tier:       "direct_play",
+		PositionMS: 120_000,
+	}, now.Add(time.Second))
+
+	detail, err := node.catalog.GetDetail(ctx, catalog.UserAccess{UserID: 42, AllowedLibraries: map[int64]struct{}{1: {}}}, itemID)
+	if err != nil {
+		t.Fatalf("GetDetail: %v", err)
+	}
+	if !detail.UserState.Favorite {
+		t.Fatal("expected ReportHeartbeat via OnProgressDelta to preserve Favorite=true in CQRS")
+	}
+	if detail.UserState.PositionMS != 120_000 {
+		t.Fatalf("expected PositionMS=120000 in CQRS, got %d", detail.UserState.PositionMS)
+	}
+}
+

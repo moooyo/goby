@@ -10,7 +10,12 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 )
+
+// defaultFlightTimeout bounds singleflight compute duration when all callers are
+// decoupled from the shared compute context via context.WithoutCancel.
+const defaultFlightTimeout = 2 * time.Minute
 
 // ErrNotFound indicates the requested segment is not cached.
 var ErrNotFound = errors.New("segcache: not found")
@@ -51,20 +56,39 @@ type Stats struct {
 	SpillFiles int64
 }
 
+type spillState uint8
+
+const (
+	stateInRAM spillState = iota
+	stateSpilling
+	stateSpilled
+)
+
 type ringEntry struct {
-	key        string
-	assetID    int64
-	mediaRev   int32
-	data       []byte
-	spilled    bool
-	spillPath  string
-	size       int64
+	key       string
+	assetID   int64
+	mediaRev  int32
+	gen       uint64
+	data      []byte
+	state     spillState
+	spillPath string
+	size      int64
+}
+
+type spillTask struct {
+	key   string
+	entry *ringEntry
+	gen   uint64
+	path  string
+	data  []byte
 }
 
 type flight struct {
-	done chan struct{}
-	data []byte
-	err  error
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int
+	data    []byte
+	err     error
 }
 
 // RingStore implements a bounded LRU in-memory segment cache with singleflight
@@ -74,6 +98,7 @@ type RingStore struct {
 	spillDir string
 
 	mu        sync.Mutex
+	genSeq    uint64
 	usedBytes int64
 	items     map[string]*list.Element
 	lru       *list.List
@@ -116,26 +141,35 @@ func (s *RingStore) Get(_ context.Context, key SegmentKey) ([]byte, error) {
 		s.mu.Unlock()
 		return nil, ErrNotFound
 	}
-	s.lru.MoveToFront(el)
 	entry := el.Value.(*ringEntry)
-	s.hits++
-	if !entry.spilled {
+	switch entry.state {
+	case stateInRAM:
+		s.lru.MoveToFront(el)
+		s.hits++
 		out := append([]byte(nil), entry.data...)
 		s.mu.Unlock()
 		return out, nil
-	}
-	spillPath := entry.spillPath
-	s.mu.Unlock()
+	case stateSpilled:
+		s.lru.MoveToFront(el)
+		s.hits++
+		spillPath := entry.spillPath
+		s.mu.Unlock()
 
-	raw, err := os.ReadFile(spillPath)
-	if err != nil {
+		raw, err := os.ReadFile(spillPath)
+		if err != nil {
+			return nil, ErrNotFound
+		}
+		return raw, nil
+	default:
+		// stateSpilling: data is being flushed to disk unlocked; treat as transient miss.
+		s.misses++
+		s.mu.Unlock()
 		return nil, ErrNotFound
 	}
-	return raw, nil
 }
 
 // Put stores an immutable segment in the cache, evicting or spilling LRU entries
-// when MaxBytes is exceeded.
+// when MaxBytes is exceeded. Disk I/O is performed outside s.mu.
 func (s *RingStore) Put(_ context.Context, key SegmentKey, data []byte) error {
 	if len(data) == 0 {
 		return errors.New("segcache: empty segment")
@@ -144,95 +178,144 @@ func (s *RingStore) Put(_ context.Context, key SegmentKey, data []byte) error {
 	cp := append([]byte(nil), data...)
 	size := int64(len(cp))
 
+	var removePaths []string
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.genSeq++
+	gen := s.genSeq
 
 	if el, exists := s.items[k]; exists {
 		s.lru.MoveToFront(el)
 		old := el.Value.(*ringEntry)
-		if !old.spilled {
+		switch old.state {
+		case stateInRAM:
 			s.usedBytes -= old.size
+		case stateSpilled:
+			if old.spillPath != "" {
+				removePaths = append(removePaths, old.spillPath)
+			}
+			s.spilled--
+		case stateSpilling:
+			// In-flight spiller will observe gen mismatch and remove its own file.
 		}
+		old.gen = gen
 		old.data = cp
-		old.spilled = false
+		old.state = stateInRAM
+		old.spillPath = ""
 		old.size = size
 		s.usedBytes += size
-		s.evictLocked()
-		return nil
+	} else {
+		el := s.lru.PushFront(&ringEntry{
+			key:      k,
+			assetID:  key.AssetID,
+			mediaRev: key.MediaRevision,
+			gen:      gen,
+			data:     cp,
+			state:    stateInRAM,
+			size:     size,
+		})
+		s.items[k] = el
+		s.usedBytes += size
 	}
 
-	el := s.lru.PushFront(&ringEntry{
-		key:      k,
-		assetID:  key.AssetID,
-		mediaRev: key.MediaRevision,
-		data:     cp,
-		size:     size,
-	})
-	s.items[k] = el
-	s.usedBytes += size
-	s.evictLocked()
+	spillTasks := s.selectEvictionsLocked(&removePaths)
+	s.mu.Unlock()
+
+	removeFiles(removePaths)
+	if len(spillTasks) > 0 {
+		s.executeSpills(spillTasks)
+	}
 	return nil
 }
 
 // GetOrCompute returns a cached segment or coalesces concurrent callers onto a
-// single compute invocation via singleflight deduplication.
+// single compute invocation via singleflight deduplication with reference-counted
+// waiter cancellation.
 func (s *RingStore) GetOrCompute(ctx context.Context, key SegmentKey, compute func(context.Context) ([]byte, error)) ([]byte, error) {
 	if data, err := s.Get(ctx, key); err == nil {
 		return data, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	k := key.String()
 	s.flightMu.Lock()
-	if f, ok := s.flights[k]; ok {
+	f, joined := s.flights[k]
+	if !joined {
+		computeCtx, computeCancel := context.WithTimeout(context.WithoutCancel(ctx), defaultFlightTimeout)
+		f = &flight{
+			done:    make(chan struct{}),
+			cancel:  computeCancel,
+			waiters: 1,
+		}
+		s.flights[k] = f
+		s.flightMu.Unlock()
+
+		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					f.err = fmt.Errorf("segcache: compute panic: %v", r)
+				}
+				s.flightMu.Lock()
+				if s.flights[k] == f {
+					delete(s.flights, k)
+				}
+				s.flightMu.Unlock()
+				close(f.done)
+				f.cancel()
+			}()
+
+			data, err := compute(computeCtx)
+			if err == nil && len(data) > 0 {
+				_ = s.Put(computeCtx, key, data)
+				f.data = append([]byte(nil), data...)
+			} else {
+				f.err = err
+			}
+		}()
+	} else {
+		f.waiters++
 		s.flightMu.Unlock()
 		s.mu.Lock()
 		s.coalesced++
 		s.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-f.done:
-			if f.err != nil {
-				return nil, f.err
+	}
+
+	select {
+	case <-ctx.Done():
+		s.flightMu.Lock()
+		f.waiters--
+		if f.waiters == 0 {
+			if s.flights[k] == f {
+				delete(s.flights, k)
 			}
-			return append([]byte(nil), f.data...), nil
+			f.cancel()
 		}
+		s.flightMu.Unlock()
+		return nil, ctx.Err()
+	case <-f.done:
+		if f.err != nil {
+			return nil, f.err
+		}
+		return append([]byte(nil), f.data...), nil
 	}
-	f := &flight{done: make(chan struct{})}
-	s.flights[k] = f
-	s.flightMu.Unlock()
-
-	data, err := compute(ctx)
-	if err == nil && len(data) > 0 {
-		_ = s.Put(ctx, key, data)
-		f.data = append([]byte(nil), data...)
-	} else {
-		f.err = err
-	}
-	close(f.done)
-
-	s.flightMu.Lock()
-	delete(s.flights, k)
-	s.flightMu.Unlock()
-
-	if err != nil {
-		return nil, err
-	}
-	return data, nil
 }
 
 // DeletePrefix removes all segments for (assetID, mediaRevision).
 func (s *RingStore) DeletePrefix(_ context.Context, assetID int64, mediaRevision int32) error {
+	var removePaths []string
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	for el := s.lru.Front(); el != nil; {
 		next := el.Next()
 		entry := el.Value.(*ringEntry)
 		if entry.assetID == assetID && entry.mediaRev == mediaRevision {
-			s.removeElementLocked(el)
+			s.removeElementLocked(el, &removePaths)
 		}
 		el = next
 	}
+	s.mu.Unlock()
+
+	removeFiles(removePaths)
 	return nil
 }
 
@@ -251,12 +334,13 @@ func (s *RingStore) Stats() Stats {
 	}
 }
 
-func (s *RingStore) evictLocked() {
+func (s *RingStore) selectEvictionsLocked(removePaths *[]string) []spillTask {
+	var tasks []spillTask
 	for s.usedBytes > s.maxBytes && s.lru.Len() > 1 {
-		// Find the oldest in-RAM (non-spilled) entry.
+		// Find the oldest in-RAM entry.
 		var victim *list.Element
 		for el := s.lru.Back(); el != nil; el = el.Prev() {
-			if !el.Value.(*ringEntry).spilled {
+			if el.Value.(*ringEntry).state == stateInRAM {
 				victim = el
 				break
 			}
@@ -266,42 +350,99 @@ func (s *RingStore) evictLocked() {
 		}
 		entry := victim.Value.(*ringEntry)
 		if s.spillDir != "" {
-			if p, ok := s.spillToDiskLocked(entry); ok {
-				s.usedBytes -= entry.size
-				entry.data = nil
-				entry.spilled = true
-				entry.spillPath = p
-				s.spilled++
-				if len(s.items) > 4096 {
-					if oldest := s.lru.Back(); oldest != nil && oldest != victim {
-						s.removeElementLocked(oldest)
-					}
-				}
-				continue
+			data := entry.data
+			s.usedBytes -= entry.size
+			entry.data = nil
+			entry.state = stateSpilling
+			tasks = append(tasks, spillTask{
+				key:   entry.key,
+				entry: entry,
+				gen:   entry.gen,
+				path:  s.spillFilePath(entry.key, entry.gen),
+				data:  data,
+			})
+			continue
+		}
+		s.removeElementLocked(victim, removePaths)
+	}
+	return tasks
+}
+
+func (s *RingStore) executeSpills(tasks []spillTask) {
+	type spillOutcome struct {
+		task spillTask
+		ok   bool
+	}
+	outcomes := make([]spillOutcome, len(tasks))
+	for i, task := range tasks {
+		err := os.WriteFile(task.path, task.data, 0o600)
+		outcomes[i] = spillOutcome{task: task, ok: err == nil}
+	}
+
+	var removePaths []string
+	s.mu.Lock()
+	for _, out := range outcomes {
+		task := out.task
+		el, exists := s.items[task.key]
+		stillValid := exists &&
+			el.Value.(*ringEntry) == task.entry &&
+			task.entry.gen == task.gen &&
+			task.entry.state == stateSpilling
+
+		if !out.ok {
+			removePaths = append(removePaths, task.path)
+			if stillValid {
+				s.removeElementLocked(el, &removePaths)
+			}
+			continue
+		}
+		if !stillValid {
+			removePaths = append(removePaths, task.path)
+			continue
+		}
+
+		task.entry.state = stateSpilled
+		task.entry.spillPath = task.path
+		s.spilled++
+
+		if len(s.items) > 4096 {
+			if oldest := s.lru.Back(); oldest != nil && oldest != el {
+				s.removeElementLocked(oldest, &removePaths)
 			}
 		}
-		s.removeElementLocked(victim)
 	}
+	s.mu.Unlock()
+
+	removeFiles(removePaths)
 }
 
-func (s *RingStore) spillToDiskLocked(entry *ringEntry) (string, bool) {
-	sum := sha256.Sum256([]byte(entry.key))
-	name := hex.EncodeToString(sum[:16]) + ".seg"
-	dst := filepath.Join(s.spillDir, name)
-	if err := os.WriteFile(dst, entry.data, 0o600); err != nil {
-		return "", false
-	}
-	return dst, true
+func (s *RingStore) spillFilePath(key string, gen uint64) string {
+	sum := sha256.Sum256([]byte(key))
+	name := fmt.Sprintf("%s_%d.seg", hex.EncodeToString(sum[:16]), gen)
+	return filepath.Join(s.spillDir, name)
 }
 
-func (s *RingStore) removeElementLocked(el *list.Element) {
+func (s *RingStore) removeElementLocked(el *list.Element, removePaths *[]string) {
 	entry := el.Value.(*ringEntry)
-	if !entry.spilled {
+	switch entry.state {
+	case stateInRAM:
 		s.usedBytes -= entry.size
-	} else if entry.spillPath != "" {
-		_ = os.Remove(entry.spillPath)
+	case stateSpilled:
+		if entry.spillPath != "" {
+			*removePaths = append(*removePaths, entry.spillPath)
+		}
 		s.spilled--
+	case stateSpilling:
+		// In-flight spiller will observe entry removal and delete its own file.
 	}
 	delete(s.items, entry.key)
 	s.lru.Remove(el)
+}
+
+func removeFiles(paths []string) {
+	for _, p := range paths {
+		if p != "" {
+			_ = os.Remove(p)
+		}
+	}
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1179,6 +1180,671 @@ func TestWriteErrorCustomPoolExhaustedInterface(t *testing.T) {
 
 type customRetryErr struct{}
 
-func (customRetryErr) Error() string         { return "busy" }
-func (customRetryErr) PoolExhausted() bool   { return true }
+func (customRetryErr) Error() string          { return "busy" }
+func (customRetryErr) PoolExhausted() bool    { return true }
 func (customRetryErr) RetryAfterSeconds() int { return 5 }
+
+func TestServeHybridMasterSubpathAndPrefixResolution(t *testing.T) {
+	mp4Bytes := buildSyntheticAVMP4()
+	memStore, err := storage.NewMemoryBackendFromMap(map[string][]byte{
+		"movies/demo.mp4": mp4Bytes,
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer func() { _ = memStore.Close() }()
+
+	svc, err := NewService(Config{
+		Signer: newTestSigner(t),
+		Assets: &mapAssetResolver{
+			assets: map[int64]AssetMeta{
+				202: {
+					AssetID:       202,
+					LibraryID:     1,
+					RelPath:       "movies/demo.mp4",
+					FileSize:      int64(len(mp4Bytes)),
+					Container:     "mp4",
+					DurationMS:    8000,
+					MediaRevision: 1,
+					AudioTracks:   []TrackMeta{{Index: 1, Codec: "truehd", Channels: 6, IsDefault: true}},
+				},
+			},
+			backend: memStore,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	const profile = "hybrid-aac-2ch"
+	const rawQuery = "ticket=tok123"
+
+	cases := []struct {
+		name            string
+		reqPath         string
+		forwardedPrefix string
+		wantVideoURI    string
+		forbidSubstr    string
+	}{
+		{
+			name:         "reverse_proxy_subpath",
+			reqPath:      "/proxy/goby/media/v1/assets/202/hybrid/" + profile + "/master.m3u8",
+			wantVideoURI: "/proxy/goby/media/v1/assets/202/remux/video/main.m3u8?ticket=tok123",
+		},
+		{
+			name:            "x_forwarded_prefix",
+			reqPath:         "/media/v1/assets/202/hybrid/" + profile + "/master.m3u8",
+			forwardedPrefix: "/goby",
+			wantVideoURI:    "/goby/media/v1/assets/202/remux/video/main.m3u8?ticket=tok123",
+		},
+		{
+			name:         "emby_mount_no_hardcoded_media_v1",
+			reqPath:      "/emby/assets/202/hybrid/" + profile + "/master.m3u8",
+			wantVideoURI: "/emby/assets/202/remux/video/main.m3u8?ticket=tok123",
+			forbidSubstr: "/media/v1/",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tc.reqPath+"?"+rawQuery, nil)
+			if tc.forwardedPrefix != "" {
+				req.Header.Set("X-Forwarded-Prefix", tc.forwardedPrefix)
+			}
+			rec := httptest.NewRecorder()
+			if err := svc.ServeHybridMaster(context.Background(), rec, req, 202, profile, rawQuery); err != nil {
+				t.Fatalf("ServeHybridMaster: %v", err)
+			}
+			body := rec.Body.String()
+			if !strings.Contains(body, tc.wantVideoURI) {
+				t.Fatalf("expected video URI %q in master playlist:\n%s", tc.wantVideoURI, body)
+			}
+			if tc.forbidSubstr != "" && strings.Contains(body, tc.forbidSubstr) {
+				t.Fatalf("master playlist must not contain hardcoded %q:\n%s", tc.forbidSubstr, body)
+			}
+		})
+	}
+}
+
+func TestTranscodeSpecCacheAndPropagation(t *testing.T) {
+	// 1. Bounded LRU eviction unit check.
+	small := newTranscodeSpecCache(2)
+	small.put("p1", TranscodeSpec{TargetWidth: 1280})
+	small.put("p2", TranscodeSpec{TargetWidth: 1920})
+	// Touch p1 so p2 becomes LRU.
+	if _, ok := small.get("p1"); !ok {
+		t.Fatal("expected p1 hit")
+	}
+	small.put("p3", TranscodeSpec{TargetWidth: 3840})
+	if _, ok := small.get("p2"); ok {
+		t.Fatal("expected p2 evicted from 2-entry LRU")
+	}
+	if s1, ok := small.get("p1"); !ok || s1.TargetWidth != 1280 {
+		t.Fatalf("expected p1 retained, got (%+v, %v)", s1, ok)
+	}
+
+	// 2. Service propagation into Tier 2 (ServeHybridAudioSegment) and Tier 3 (ServeTranscodeSegment).
+	memStore, err := storage.NewMemoryBackendFromMap(map[string][]byte{
+		"movies/scope.mkv": []byte("exotic-unindexable-bytes"),
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer func() { _ = memStore.Close() }()
+
+	mockTC := &mockTranscodeProvider{nodeTag: "spec-node"}
+	svc, err := NewService(Config{
+		Signer:     newTestSigner(t),
+		Transcoder: mockTC,
+		Assets: &mapAssetResolver{
+			assets: map[int64]AssetMeta{
+				404: {
+					AssetID:       404,
+					LibraryID:     1,
+					RelPath:       "movies/scope.mkv",
+					FileSize:      24,
+					Container:     "mkv",
+					DurationMS:    12_000,
+					MediaRevision: 1,
+					AudioTracks: []TrackMeta{
+						{Index: 1, Codec: "eac3", Channels: 6, IsDefault: true},
+						{Index: 2, Codec: "aac", Channels: 2, IsDefault: false},
+					},
+					Subtitles: []SubtitleMeta{
+						{Index: 3, Codec: "pgs", IsExternal: false},
+					},
+				},
+			},
+			backend: memStore,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	tier3Profile := "1080p-8m-h264-aac-abcdef123456"
+	tier3Spec := TranscodeSpec{
+		VideoCodec:       "h264",
+		AudioCodec:       "aac",
+		TargetWidth:      1920,
+		TargetHeight:     800,
+		VideoBitrateBPS:  8_000_000,
+		AudioChannels:    2,
+		TargetBitDepth:   8,
+		ToneMapSDR:       true,
+		SelectedAudioIdx: 2,
+		BurnSubtitleIdx:  3,
+	}
+	svc.RegisterTranscodeSpec(tier3Profile, tier3Spec)
+
+	tier2Profile := "hybrid-h264-opus-fedcba654321"
+	tier2Spec := TranscodeSpec{
+		VideoCodec:       "h264",
+		AudioCodec:       "opus",
+		TargetWidth:      1920,
+		TargetHeight:     800,
+		AudioChannels:    2,
+		TargetBitDepth:   8,
+		SelectedAudioIdx: 1,
+		BurnSubtitleIdx:  -1,
+	}
+	svc.RegisterTranscodeSpec(tier2Profile, tier2Spec)
+
+	// Concurrent Register/Lookup race stress check.
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 32 {
+				k := fmt.Sprintf("race-prof-%d-%d", id, i)
+				svc.RegisterTranscodeSpec(k, TranscodeSpec{TargetWidth: 1920, TargetHeight: 800})
+				_, _ = svc.LookupTranscodeSpec(k)
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	claims := ticket.Claims{UserID: 1, SessionID: 10, AssetID: 404, MediaRevision: 1}
+
+	rec := httptest.NewRecorder()
+	if err := svc.ServeTranscodeSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), claims, 404, tier3Profile, 0); err != nil {
+		t.Fatalf("ServeTranscodeSegment: %v", err)
+	}
+
+	rec = httptest.NewRecorder()
+	if err := svc.ServeHybridAudioSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), claims, 404, tier2Profile, "audio-1", 0); err != nil {
+		t.Fatalf("ServeHybridAudioSegment: %v", err)
+	}
+
+	calls := mockTC.snapshotCalls()
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 transcode calls, got %d", len(calls))
+	}
+	if calls[0].Spec == nil || *calls[0].Spec != tier3Spec {
+		t.Fatalf("Tier 3 TranscodeRequest.Spec mismatch: got %+v, want %+v", calls[0].Spec, tier3Spec)
+	}
+	if calls[0].AudioTrackIdx != 2 {
+		t.Fatalf("expected Tier 3 AudioTrackIdx=2 from TranscodeSpec.SelectedAudioIdx, got %d", calls[0].AudioTrackIdx)
+	}
+	if calls[1].Spec == nil || *calls[1].Spec != tier2Spec {
+		t.Fatalf("Tier 2 TranscodeRequest.Spec mismatch: got %+v, want %+v", calls[1].Spec, tier2Spec)
+	}
+}
+
+func TestDemuxWindowReaderBoundedGOPStream(t *testing.T) {
+	// Build a 16-second (4 GOP x 4s) MP4 with substantial payloads so a single 4s
+	// window is provably much smaller than the full file.
+	mp4Bytes := buildMultiGOPSyntheticAVMP4(4, 4, 4096, 512)
+	memStore, err := storage.NewMemoryBackendFromMap(map[string][]byte{
+		"movies/4gop.mp4": mp4Bytes,
+		"movies/exotic.avi": bytes.Repeat([]byte("RIFF-AVI-EXOTIC-"), 64),
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer func() { _ = memStore.Close() }()
+
+	mockTC := &mockTranscodeProvider{nodeTag: "demux-node"}
+	svc, err := NewService(Config{
+		Signer:     newTestSigner(t),
+		Transcoder: mockTC,
+		Assets: &mapAssetResolver{
+			assets: map[int64]AssetMeta{
+				501: {
+					AssetID:       501,
+					LibraryID:     1,
+					RelPath:       "movies/4gop.mp4",
+					FileSize:      int64(len(mp4Bytes)),
+					Container:     "mp4",
+					DurationMS:    16_000,
+					MediaRevision: 1,
+					AudioTracks:   []TrackMeta{{Index: 1, Codec: "aac", Language: "eng", Channels: 2, IsDefault: true}},
+					Subtitles:     []SubtitleMeta{{Index: 2, Codec: "pgs", IsExternal: false}},
+				},
+				502: {
+					AssetID:       502,
+					LibraryID:     1,
+					RelPath:       "movies/4gop.mp4",
+					FileSize:      int64(len(mp4Bytes)),
+					Container:     "mp4",
+					DurationMS:    16_000,
+					MediaRevision: 1,
+					// Non-CMAF audio codec -> must NOT attach DemuxWindowReader!
+					AudioTracks: []TrackMeta{{Index: 1, Codec: "truehd", Language: "eng", Channels: 8, IsDefault: true}},
+				},
+				503: {
+					AssetID:       503,
+					LibraryID:     1,
+					RelPath:       "movies/exotic.avi",
+					FileSize:      1024,
+					Container:     "avi",
+					DurationMS:    16_000,
+					MediaRevision: 1,
+					AudioTracks:   []TrackMeta{{Index: 1, Codec: "mp3", Channels: 2, IsDefault: true}},
+				},
+			},
+			backend: memStore,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	claims := ticket.Claims{UserID: 1, SessionID: 1, AssetID: 501, MediaRevision: 1}
+
+	// 1. Tier 3 indexable MP4 -> DemuxWindowReader attached, streams bounded muxed fMP4 for [8000, 12000).
+	rec := httptest.NewRecorder()
+	if err := svc.ServeTranscodeSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), claims, 501, "1080p-8m-h264-aac-111111", 2); err != nil {
+		t.Fatalf("ServeTranscodeSegment (indexable): %v", err)
+	}
+	calls := mockTC.snapshotCalls()
+	if len(calls) != 1 {
+		t.Fatalf("expected 1 call, got %d", len(calls))
+	}
+	if calls[0].DemuxWindowReader == nil || calls[0].DemuxInputFormat != "mp4" {
+		t.Fatalf("expected DemuxWindowReader + DemuxInputFormat=mp4 for indexable MP4, got reader=%v fmt=%q", calls[0].DemuxWindowReader != nil, calls[0].DemuxInputFormat)
+	}
+
+	rc, err := calls[0].DemuxWindowReader(context.Background(), 8000, 4000)
+	if err != nil {
+		t.Fatalf("DemuxWindowReader [8000, 4000): %v", err)
+	}
+	muxedWindow, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil {
+		t.Fatalf("ReadAll muxed window: %v", err)
+	}
+
+	boxes := collectTopLevelMP4Boxes(muxedWindow)
+	if boxes["ftyp"] != 1 || boxes["moov"] != 1 || boxes["styp"] != 1 || boxes["moof"] != 1 || boxes["mdat"] != 1 {
+		t.Fatalf("expected 1x ftyp/moov/styp/moof/mdat for single GOP window, got boxes=%v (len=%d)", boxes, len(muxedWindow))
+	}
+	if traks := countChildMP4Boxes(extractFirstTopLevelBox(muxedWindow, "moov"), "trak"); traks != 2 {
+		t.Fatalf("expected 2 trak boxes (video+audio) in muxed init moov, got %d", traks)
+	}
+	if len(muxedWindow) >= len(mp4Bytes)/2 {
+		t.Fatalf("expected bounded 1-GOP window (%d bytes) to be < half of full 4-GOP file (%d bytes)", len(muxedWindow), len(mp4Bytes))
+	}
+	if tfdt, ok := firstTFDTBaseDecodeTime(extractFirstTopLevelBox(muxedWindow, "moof")); !ok || tfdt != 8000 {
+		t.Fatalf("expected first moof tfdt=8000ms for [8000,12000) window, got (%d, %v)", tfdt, ok)
+	}
+
+	// 2. Tier 2 indexable audio -> DemuxWindowReader produces 1-track audio fMP4 covering only [8000, 12000).
+	rec = httptest.NewRecorder()
+	if err := svc.ServeHybridAudioSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), claims, 501, "hybrid-h264-opus-222222", "audio-1", 2); err != nil {
+		t.Fatalf("ServeHybridAudioSegment (indexable): %v", err)
+	}
+	calls = mockTC.snapshotCalls()
+	audioReq := calls[len(calls)-1]
+	if audioReq.DemuxWindowReader == nil || audioReq.DemuxInputFormat != "mp4" {
+		t.Fatalf("expected audio DemuxWindowReader + mp4 format, got reader=%v fmt=%q", audioReq.DemuxWindowReader != nil, audioReq.DemuxInputFormat)
+	}
+	arc, err := audioReq.DemuxWindowReader(context.Background(), 8000, 4000)
+	if err != nil {
+		t.Fatalf("audio DemuxWindowReader: %v", err)
+	}
+	audioWindow, err := io.ReadAll(arc)
+	_ = arc.Close()
+	if err != nil {
+		t.Fatalf("ReadAll audio window: %v", err)
+	}
+	audioBoxes := collectTopLevelMP4Boxes(audioWindow)
+	if audioBoxes["ftyp"] != 1 || audioBoxes["moov"] != 1 || audioBoxes["moof"] != 1 {
+		t.Fatalf("unexpected audio fMP4 boxes: %v", audioBoxes)
+	}
+	if traks := countChildMP4Boxes(extractFirstTopLevelBox(audioWindow, "moov"), "trak"); traks != 1 {
+		t.Fatalf("expected 1 audio trak in Tier 2 init moov, got %d", traks)
+	}
+	if len(audioWindow) >= len(mp4Bytes)/4 {
+		t.Fatalf("expected audio-only 1-GOP window (%d bytes) to be far smaller than full file (%d bytes)", len(audioWindow), len(mp4Bytes))
+	}
+
+	// 3. Non-CMAF audio (TrueHD) -> DemuxWindowReader must be nil (clean fallback).
+	claims502 := ticket.Claims{UserID: 1, SessionID: 1, AssetID: 502, MediaRevision: 1}
+	rec = httptest.NewRecorder()
+	if err := svc.ServeTranscodeSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), claims502, 502, "1080p-8m-h264-aac-333333", 0); err != nil {
+		t.Fatalf("ServeTranscodeSegment (truehd): %v", err)
+	}
+	if last := mockTC.snapshotCalls()[len(mockTC.snapshotCalls())-1]; last.DemuxWindowReader != nil || last.DemuxInputFormat != "" {
+		t.Fatalf("expected nil DemuxWindowReader for non-CMAF TrueHD audio, got reader=%v fmt=%q", last.DemuxWindowReader != nil, last.DemuxInputFormat)
+	}
+
+	// 4. Embedded subtitle burn-in -> DemuxWindowReader must be nil so FFmpeg can read embedded subtitle stream.
+	burnProfile := "1080p-8m-h264-aac-burnsub"
+	svc.RegisterTranscodeSpec(burnProfile, TranscodeSpec{
+		VideoCodec:       "h264",
+		AudioCodec:       "aac",
+		TargetWidth:      1280,
+		TargetHeight:     720,
+		SelectedAudioIdx: 1,
+		BurnSubtitleIdx:  2,
+	})
+	rec = httptest.NewRecorder()
+	if err := svc.ServeTranscodeSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), claims, 501, burnProfile, 0); err != nil {
+		t.Fatalf("ServeTranscodeSegment (burn-in): %v", err)
+	}
+	if last := mockTC.snapshotCalls()[len(mockTC.snapshotCalls())-1]; last.DemuxWindowReader != nil || last.DemuxInputFormat != "" {
+		t.Fatalf("expected nil DemuxWindowReader for embedded subtitle burn-in, got reader=%v fmt=%q", last.DemuxWindowReader != nil, last.DemuxInputFormat)
+	}
+
+	// 5. Exotic container (.avi) -> DemuxWindowReader must be nil.
+	claims503 := ticket.Claims{UserID: 1, SessionID: 1, AssetID: 503, MediaRevision: 1}
+	rec = httptest.NewRecorder()
+	if err := svc.ServeTranscodeSegment(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/", nil), claims503, 503, "1080p-8m-h264-aac-444444", 0); err != nil {
+		t.Fatalf("ServeTranscodeSegment (avi): %v", err)
+	}
+	if last := mockTC.snapshotCalls()[len(mockTC.snapshotCalls())-1]; last.DemuxWindowReader != nil || last.DemuxInputFormat != "" {
+		t.Fatalf("expected nil DemuxWindowReader for exotic AVI container, got reader=%v fmt=%q", last.DemuxWindowReader != nil, last.DemuxInputFormat)
+	}
+
+	// 6. Direct openDemuxWindowStream cancellation safety check.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	streamRC, err := svc.openDemuxWindowStream(cancelCtx, AssetMeta{
+		AssetID:       501,
+		RelPath:       "movies/4gop.mp4",
+		Container:     "mp4",
+		DurationMS:    16_000,
+		MediaRevision: 1,
+		AudioTracks:   []TrackMeta{{Index: 1, Codec: "aac", Channels: 2, IsDefault: true}},
+	}, memStore, 1, 0, 16_000)
+	if err != nil {
+		t.Fatalf("openDemuxWindowStream: %v", err)
+	}
+	cancel()
+	_, _ = io.ReadAll(streamRC)
+	_ = streamRC.Close()
+}
+
+func buildMultiGOPSyntheticAVMP4(numGOPs, framesPerGOP, videoPayloadBytes, audioPayloadBytes int) []byte {
+	totalFrames := numGOPs * framesPerGOP
+	videoSamples := make([][]byte, totalFrames)
+	stss := make([]uint32, 0, numGOPs)
+	for i := range totalFrames {
+		nalType := byte(0x41)
+		if i%framesPerGOP == 0 {
+			nalType = 0x65
+			stss = append(stss, uint32(i+1))
+		}
+		nal := make([]byte, max(6, videoPayloadBytes))
+		nal[0] = nalType
+		nal[1] = 0x88
+		nal[2] = byte(i)
+		sample := make([]byte, 4+len(nal))
+		binary.BigEndian.PutUint32(sample[0:4], uint32(len(nal)))
+		copy(sample[4:], nal)
+		videoSamples[i] = sample
+	}
+
+	audioSamples := make([][]byte, totalFrames)
+	for i := range totalFrames {
+		s := make([]byte, max(8, audioPayloadBytes))
+		s[0] = 0x21
+		s[1] = 0x10
+		s[2] = byte(i)
+		audioSamples[i] = s
+	}
+
+	avcC := makeSampleAVCC()
+	esds := makeSampleESDS(2, 3, 2)
+
+	type trackDef struct {
+		handler    string
+		fourCC     string
+		timescale  uint32
+		delta      uint32
+		width      uint16
+		height     uint16
+		channels   uint16
+		sampleRate uint32
+		lang       string
+		cfgType    string
+		cfgPayload []byte
+		samples    [][]byte
+		stss       []uint32
+	}
+	tracks := []trackDef{
+		{
+			handler: "vide", fourCC: "avc1", timescale: 1000, delta: 1000,
+			width: 1280, height: 720, lang: "und",
+			cfgType: "avcC", cfgPayload: avcC, samples: videoSamples, stss: stss,
+		},
+		{
+			handler: "soun", fourCC: "mp4a", timescale: 48000, delta: 48000,
+			channels: 2, sampleRate: 48000, lang: "eng",
+			cfgType: "esds", cfgPayload: esds, samples: audioSamples,
+		},
+	}
+
+	var ftypBuf bytes.Buffer
+	writeMP4Box(&ftypBuf, "ftyp", func(b *bytes.Buffer) {
+		b.WriteString("isom")
+		_ = binary.Write(b, binary.BigEndian, uint32(0))
+		b.WriteString("isom")
+	})
+	ftypBytes := ftypBuf.Bytes()
+
+	mdatBase := len(ftypBytes) + 8
+	var mdatPayload []byte
+	chunkOffsets := make([][]uint32, len(tracks))
+	for ti, tr := range tracks {
+		offs := make([]uint32, len(tr.samples))
+		for si, s := range tr.samples {
+			offs[si] = uint32(mdatBase + len(mdatPayload))
+			mdatPayload = append(mdatPayload, s...)
+		}
+		chunkOffsets[ti] = offs
+	}
+
+	var out bytes.Buffer
+	out.Write(ftypBytes)
+	writeMP4Box(&out, "mdat", func(b *bytes.Buffer) { b.Write(mdatPayload) })
+
+	identityMatrix := []byte{
+		0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0,
+		0, 0, 0, 0, 0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0,
+		0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0x00, 0x00, 0x00,
+	}
+	durMS := uint32(totalFrames * 1000)
+
+	writeMP4Box(&out, "moov", func(moov *bytes.Buffer) {
+		writeMP4FullBox(moov, "mvhd", 0, 0, func(b *bytes.Buffer) {
+			_ = binary.Write(b, binary.BigEndian, uint32(0))
+			_ = binary.Write(b, binary.BigEndian, uint32(0))
+			_ = binary.Write(b, binary.BigEndian, uint32(1000))
+			_ = binary.Write(b, binary.BigEndian, durMS)
+			_ = binary.Write(b, binary.BigEndian, int32(0x00010000))
+			_ = binary.Write(b, binary.BigEndian, int16(0x0100))
+			b.Write(make([]byte, 10))
+			b.Write(identityMatrix)
+			b.Write(make([]byte, 24))
+			_ = binary.Write(b, binary.BigEndian, uint32(len(tracks)+1))
+		})
+		for ti, tr := range tracks {
+			writeMP4Box(moov, "trak", func(trak *bytes.Buffer) {
+				writeMP4FullBox(trak, "tkhd", 0, 3, func(b *bytes.Buffer) {
+					_ = binary.Write(b, binary.BigEndian, uint32(0))
+					_ = binary.Write(b, binary.BigEndian, uint32(0))
+					_ = binary.Write(b, binary.BigEndian, uint32(ti+1))
+					_ = binary.Write(b, binary.BigEndian, uint32(0))
+					_ = binary.Write(b, binary.BigEndian, durMS)
+					b.Write(make([]byte, 8))
+					_ = binary.Write(b, binary.BigEndian, int16(0))
+					_ = binary.Write(b, binary.BigEndian, int16(0))
+					_ = binary.Write(b, binary.BigEndian, int16(0))
+					_ = binary.Write(b, binary.BigEndian, uint16(0))
+					b.Write(identityMatrix)
+					_ = binary.Write(b, binary.BigEndian, uint32(tr.width)<<16)
+					_ = binary.Write(b, binary.BigEndian, uint32(tr.height)<<16)
+				})
+				writeMP4Box(trak, "mdia", func(mdia *bytes.Buffer) {
+					writeMP4FullBox(mdia, "mdhd", 0, 0, func(b *bytes.Buffer) {
+						_ = binary.Write(b, binary.BigEndian, uint32(0))
+						_ = binary.Write(b, binary.BigEndian, uint32(0))
+						_ = binary.Write(b, binary.BigEndian, tr.timescale)
+						_ = binary.Write(b, binary.BigEndian, uint32(len(tr.samples))*tr.delta)
+						_ = binary.Write(b, binary.BigEndian, encodeLang(tr.lang))
+						_ = binary.Write(b, binary.BigEndian, uint16(0))
+					})
+					writeMP4FullBox(mdia, "hdlr", 0, 0, func(b *bytes.Buffer) {
+						_ = binary.Write(b, binary.BigEndian, uint32(0))
+						b.WriteString(tr.handler)
+						b.Write(make([]byte, 12))
+						b.WriteByte(0)
+					})
+					writeMP4Box(mdia, "minf", func(minf *bytes.Buffer) {
+						writeMP4Box(minf, "stbl", func(stbl *bytes.Buffer) {
+							writeMP4FullBox(stbl, "stsd", 0, 0, func(b *bytes.Buffer) {
+								_ = binary.Write(b, binary.BigEndian, uint32(1))
+								writeMP4Box(b, tr.fourCC, func(se *bytes.Buffer) {
+									if tr.handler == "vide" {
+										se.Write(make([]byte, 6))
+										_ = binary.Write(se, binary.BigEndian, uint16(1))
+										se.Write(make([]byte, 16))
+										_ = binary.Write(se, binary.BigEndian, tr.width)
+										_ = binary.Write(se, binary.BigEndian, tr.height)
+										_ = binary.Write(se, binary.BigEndian, uint32(0x00480000))
+										_ = binary.Write(se, binary.BigEndian, uint32(0x00480000))
+										_ = binary.Write(se, binary.BigEndian, uint32(0))
+										_ = binary.Write(se, binary.BigEndian, uint16(1))
+										se.Write(make([]byte, 32))
+										_ = binary.Write(se, binary.BigEndian, uint16(0x0018))
+										_ = binary.Write(se, binary.BigEndian, uint16(0xFFFF))
+									} else {
+										se.Write(make([]byte, 6))
+										_ = binary.Write(se, binary.BigEndian, uint16(1))
+										se.Write(make([]byte, 8))
+										_ = binary.Write(se, binary.BigEndian, tr.channels)
+										_ = binary.Write(se, binary.BigEndian, uint16(16))
+										_ = binary.Write(se, binary.BigEndian, uint16(0))
+										_ = binary.Write(se, binary.BigEndian, uint16(0))
+										_ = binary.Write(se, binary.BigEndian, tr.sampleRate<<16)
+									}
+									writeMP4Box(se, tr.cfgType, func(cb *bytes.Buffer) { cb.Write(tr.cfgPayload) })
+								})
+							})
+							writeMP4FullBox(stbl, "stts", 0, 0, func(b *bytes.Buffer) {
+								_ = binary.Write(b, binary.BigEndian, uint32(1))
+								_ = binary.Write(b, binary.BigEndian, uint32(len(tr.samples)))
+								_ = binary.Write(b, binary.BigEndian, tr.delta)
+							})
+							if len(tr.stss) > 0 {
+								writeMP4FullBox(stbl, "stss", 0, 0, func(b *bytes.Buffer) {
+									_ = binary.Write(b, binary.BigEndian, uint32(len(tr.stss)))
+									for _, idx := range tr.stss {
+										_ = binary.Write(b, binary.BigEndian, idx)
+									}
+								})
+							}
+							writeMP4FullBox(stbl, "stsc", 0, 0, func(b *bytes.Buffer) {
+								_ = binary.Write(b, binary.BigEndian, uint32(1))
+								_ = binary.Write(b, binary.BigEndian, uint32(1))
+								_ = binary.Write(b, binary.BigEndian, uint32(1))
+								_ = binary.Write(b, binary.BigEndian, uint32(1))
+							})
+							writeMP4FullBox(stbl, "stsz", 0, 0, func(b *bytes.Buffer) {
+								_ = binary.Write(b, binary.BigEndian, uint32(0))
+								_ = binary.Write(b, binary.BigEndian, uint32(len(tr.samples)))
+								for _, s := range tr.samples {
+									_ = binary.Write(b, binary.BigEndian, uint32(len(s)))
+								}
+							})
+							writeMP4FullBox(stbl, "stco", 0, 0, func(b *bytes.Buffer) {
+								_ = binary.Write(b, binary.BigEndian, uint32(len(chunkOffsets[ti])))
+								for _, off := range chunkOffsets[ti] {
+									_ = binary.Write(b, binary.BigEndian, off)
+								}
+							})
+						})
+					})
+				})
+			})
+		}
+	})
+
+	return out.Bytes()
+}
+
+func collectTopLevelMP4Boxes(data []byte) map[string]int {
+	counts := make(map[string]int)
+	off := 0
+	for off+8 <= len(data) {
+		sz := int(binary.BigEndian.Uint32(data[off : off+4]))
+		typ := string(data[off+4 : off+8])
+		if sz < 8 || off+sz > len(data) {
+			break
+		}
+		counts[typ]++
+		off += sz
+	}
+	return counts
+}
+
+func extractFirstTopLevelBox(data []byte, boxType string) []byte {
+	off := 0
+	for off+8 <= len(data) {
+		sz := int(binary.BigEndian.Uint32(data[off : off+4]))
+		typ := string(data[off+4 : off+8])
+		if sz < 8 || off+sz > len(data) {
+			break
+		}
+		if typ == boxType {
+			return data[off+8 : off+sz]
+		}
+		off += sz
+	}
+	return nil
+}
+
+func countChildMP4Boxes(containerPayload []byte, boxType string) int {
+	n := 0
+	off := 0
+	for off+8 <= len(containerPayload) {
+		sz := int(binary.BigEndian.Uint32(containerPayload[off : off+4]))
+		typ := string(containerPayload[off+4 : off+8])
+		if sz < 8 || off+sz > len(containerPayload) {
+			break
+		}
+		if typ == boxType {
+			n++
+		}
+		off += sz
+	}
+	return n
+}
+
+func firstTFDTBaseDecodeTime(moofPayload []byte) (uint64, bool) {
+	traf := extractFirstTopLevelBox(moofPayload, "traf")
+	if len(traf) == 0 {
+		return 0, false
+	}
+	tfdt := extractFirstTopLevelBox(traf, "tfdt")
+	if len(tfdt) < 8 {
+		return 0, false
+	}
+	version := tfdt[0]
+	if version == 1 && len(tfdt) >= 12 {
+		return binary.BigEndian.Uint64(tfdt[4:12]), true
+	}
+	return uint64(binary.BigEndian.Uint32(tfdt[4:8])), true
+}

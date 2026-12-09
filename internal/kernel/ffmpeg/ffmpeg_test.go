@@ -404,6 +404,9 @@ func TestTier2AudioOnlyCMAF(t *testing.T) {
 		if got := flagValue(t, args, "-c:a"); got != "aac" {
 			t.Fatalf("-c:a = %q, want aac", got)
 		}
+		if got := flagValue(t, args, "-output_ts_offset"); got != "60.000" {
+			t.Fatalf("-output_ts_offset = %q, want 60.000", got)
+		}
 		if args[len(args)-1] != "pipe:1" {
 			t.Fatalf("output = %q, want pipe:1", args[len(args)-1])
 		}
@@ -434,6 +437,9 @@ func TestTier2AudioOnlyCMAF(t *testing.T) {
 		}
 		if got := flagValue(t, args, "-c:a"); got != "libopus" {
 			t.Fatalf("-c:a = %q, want libopus", got)
+		}
+		if got := flagValue(t, args, "-output_ts_offset"); got != "120.000" {
+			t.Fatalf("-output_ts_offset = %q, want 120.000", got)
 		}
 		ssVals := allFlagValues(args, "-ss")
 		if !slices.Equal(ssVals, []string{"0.500"}) {
@@ -480,12 +486,132 @@ func TestTier3DeterministicGridAndPreRoll(t *testing.T) {
 	if got := flagValue(t, args, "-movflags"); got != cmafMovFlags {
 		t.Fatalf("-movflags = %q, want %q", got, cmafMovFlags)
 	}
+	if got := flagValue(t, args, "-output_ts_offset"); got != "120.000" {
+		t.Fatalf("-output_ts_offset = %q, want 120.000", got)
+	}
+	if slices.Contains(args, "-bf") {
+		t.Fatalf("closed-GOP transcode must not emit -bf 0: %v", args)
+	}
+	if got := flagValue(t, args, "-crf"); got != "21" {
+		t.Fatalf("-crf = %q, want 21", got)
+	}
+	if slices.Contains(args, "-b:v") {
+		t.Fatalf("software libx264 should use quality-capped VBV without -b:v: %v", args)
+	}
+	if got := flagValue(t, args, "-maxrate"); got != "6000000" {
+		t.Fatalf("-maxrate = %q, want 6000000", got)
+	}
+	if got := flagValue(t, args, "-bufsize"); got != "12000000" {
+		t.Fatalf("-bufsize = %q, want 12000000", got)
+	}
 	if got := flagValue(t, args, "-threads"); got != "4" {
 		t.Fatalf("-threads = %q, want 4", got)
 	}
 	if args[len(args)-1] != "pipe:1" {
 		t.Fatalf("output = %q, want pipe:1", args[len(args)-1])
 	}
+}
+
+func TestClosedGOPBFramesAndQualityCappedVBV(t *testing.T) {
+	t.Run("software libx265 uses crf 21 + VBV and preserves closed-GOP B-frames", func(t *testing.T) {
+		args, err := BuildWindowCMAFArgs(WindowTranscodeSpec{
+			Input:            "/media/movie.mkv",
+			VideoStreamIndex: 0,
+			AudioStreamIndex: -1,
+			VideoCodec:       "hevc",
+			TargetBitDepth:   10,
+			VideoBitrateBPS:  8_000_000,
+			Threads:          4,
+		})
+		if err != nil {
+			t.Fatalf("BuildWindowCMAFArgs failed: %v", err)
+		}
+		if slices.Contains(args, "-bf") {
+			t.Fatalf("libx265 must not emit -bf 0: %v", args)
+		}
+		if slices.Contains(args, "-output_ts_offset") {
+			t.Fatalf("StartMS=0 must not emit -output_ts_offset: %v", args)
+		}
+		if got := flagValue(t, args, "-crf"); got != "21" {
+			t.Fatalf("-crf = %q, want 21", got)
+		}
+		if slices.Contains(args, "-b:v") {
+			t.Fatalf("software libx265 should use quality-capped VBV without -b:v: %v", args)
+		}
+		if got := flagValue(t, args, "-maxrate"); got != "8000000" {
+			t.Fatalf("-maxrate = %q, want 8000000", got)
+		}
+		if got := flagValue(t, args, "-bufsize"); got != "16000000" {
+			t.Fatalf("-bufsize = %q, want 16000000", got)
+		}
+		if got := flagValue(t, args, "-flags"); got != "+cgop" {
+			t.Fatalf("-flags = %q, want +cgop", got)
+		}
+		if got := flagValue(t, args, "-x265-params"); !strings.Contains(got, "open-gop=0") {
+			t.Fatalf("-x265-params = %q, want open-gop=0", got)
+		}
+	})
+
+	t.Run("hardware VAAPI and software AV1 keep -b:v + VBV and omit -bf 0", func(t *testing.T) {
+		vaapiArgs, err := BuildWindowCMAFArgs(WindowTranscodeSpec{
+			Input:            "/media/movie.mkv",
+			VideoStreamIndex: 0,
+			AudioStreamIndex: -1,
+			VideoCodec:       "h264",
+			SourceCodec:      "h264",
+			VideoBitrateBPS:  4_000_000,
+			Hardware:         amdVAAPIMatrix(),
+		})
+		if err != nil {
+			t.Fatalf("VAAPI BuildWindowCMAFArgs failed: %v", err)
+		}
+		if slices.Contains(vaapiArgs, "-bf") {
+			t.Fatalf("VAAPI must not emit -bf 0: %v", vaapiArgs)
+		}
+		if slices.Contains(vaapiArgs, "-crf") {
+			t.Fatalf("VAAPI must not emit -crf: %v", vaapiArgs)
+		}
+		if got := flagValue(t, vaapiArgs, "-b:v"); got != "4000000" {
+			t.Fatalf("VAAPI -b:v = %q, want 4000000", got)
+		}
+		if got := flagValue(t, vaapiArgs, "-maxrate"); got != "4000000" {
+			t.Fatalf("VAAPI -maxrate = %q, want 4000000", got)
+		}
+		if got := flagValue(t, vaapiArgs, "-bufsize"); got != "8000000" {
+			t.Fatalf("VAAPI -bufsize = %q, want 8000000", got)
+		}
+
+		av1Args, err := BuildWindowCMAFArgs(WindowTranscodeSpec{
+			Input:            "/media/movie.mkv",
+			VideoStreamIndex: 0,
+			AudioStreamIndex: -1,
+			VideoCodec:       "av1",
+			VideoBitrateBPS:  3_000_000,
+		})
+		if err != nil {
+			t.Fatalf("AV1 BuildWindowCMAFArgs failed: %v", err)
+		}
+		if slices.Contains(av1Args, "-bf") || slices.Contains(av1Args, "-crf") {
+			t.Fatalf("AV1 must not emit -bf or -crf: %v", av1Args)
+		}
+		if got := flagValue(t, av1Args, "-b:v"); got != "3000000" {
+			t.Fatalf("AV1 -b:v = %q, want 3000000", got)
+		}
+	})
+
+	t.Run("audio CMAF omits -output_ts_offset when StartMS is zero", func(t *testing.T) {
+		args, err := BuildAudioCMAFArgs(AudioTranscodeSpec{
+			Input:            "/media/audio.mkv",
+			AudioStreamIndex: 1,
+			AudioCodec:       "aac",
+		})
+		if err != nil {
+			t.Fatalf("BuildAudioCMAFArgs failed: %v", err)
+		}
+		if slices.Contains(args, "-output_ts_offset") {
+			t.Fatalf("StartMS=0 must not emit -output_ts_offset: %v", args)
+		}
+	})
 }
 
 func TestHardwareBackendsNVENCQSVAndSoftwareEncoders(t *testing.T) {

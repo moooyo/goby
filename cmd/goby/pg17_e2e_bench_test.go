@@ -24,12 +24,16 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/ingest"
+	"github.com/moooyo/goby/internal/core/jobs"
+	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
+	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/pg"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
@@ -422,6 +426,255 @@ func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
 			t.Fatalf("Real FFmpeg Tier 3 expected init + segments, got init=%d segs=%d", len(videoInit), videoSegs)
 		}
 		t.Logf("Real FFmpeg Tier 3 4s-Grid CMAF verified: init=%dB segs=%d", len(videoInit), videoSegs)
+	}
+}
+
+// TestPG17ArchHardeningVerification verifies the P0/P1 architectural hardening
+// invariants against real PostgreSQL 17 and real FFmpeg:
+//   - PGBus durable cluster_events outbox + originating NodeID preservation
+//   - Multi-library canonical_key uniqueness isolation (4K + 1080p libraries)
+//   - Playstate UpsertProgressBatch never clobbering watched/favorite
+//   - Catalog degraded-shard QueryHomeFallback returning accurate PG results
+//   - Jobs PGQueue PruneFinished deleting aged done/failed jobs
+//   - Real FFmpeg seeked Tier 3 CMAF emitting canonical absolute tfdt & sequence
+func TestPG17ArchHardeningVerification(t *testing.T) {
+	dbURL := requirePG17TestURL(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	adminPool := resetCleanRoomDB(t, ctx, dbURL)
+	defer adminPool.Close()
+
+	// 1. PGBus outbox + NodeID preservation across two nodes.
+	busA, err := bus.NewPGBus(ctx, adminPool, "pg-node-a")
+	if err != nil {
+		t.Fatalf("NewPGBus A: %v", err)
+	}
+	defer func() { _ = busA.Close() }()
+	busB, err := bus.NewPGBus(ctx, adminPool, "pg-node-b")
+	if err != nil {
+		t.Fatalf("NewPGBus B: %v", err)
+	}
+	defer func() { _ = busB.Close() }()
+
+	gotCh := make(chan bus.Event, 4)
+	unsub := busB.Subscribe(bus.TopicCatalogDelta, func(_ context.Context, ev bus.Event) {
+		gotCh <- ev
+	})
+	defer unsub()
+	time.Sleep(150 * time.Millisecond)
+
+	if err := busA.Publish(ctx, bus.TopicCatalogDelta, map[string]int64{"library_id": 77}); err != nil {
+		t.Fatalf("busA.Publish: %v", err)
+	}
+	select {
+	case ev := <-gotCh:
+		if ev.NodeID != "pg-node-a" {
+			t.Fatalf("expected preserved NodeID=pg-node-a, got %q", ev.NodeID)
+		}
+		if ev.Seq <= 0 {
+			t.Fatalf("expected durable outbox Seq > 0, got %d", ev.Seq)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for PGBus event on node B")
+	}
+
+	var outboxCount int
+	if err := adminPool.QueryRow(ctx, "SELECT count(*) FROM cluster_events").Scan(&outboxCount); err != nil || outboxCount < 1 {
+		t.Fatalf("expected cluster_events row recorded, count=%d err=%v", outboxCount, err)
+	}
+
+	// 2. Multi-library canonical_key isolation + WalkStream ingest.
+	root1 := t.TempDir()
+	root2 := t.TempDir()
+	mp4Bytes := buildSyntheticMP4(t)
+	if err := os.WriteFile(filepath.Join(root1, "Dune (2021).mp4"), mp4Bytes, 0o644); err != nil {
+		t.Fatalf("write lib1 movie: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root2, "Dune (2021).mp4"), mp4Bytes, 0o644); err != nil {
+		t.Fatalf("write lib2 movie: %v", err)
+	}
+	var lib1ID, lib2ID int64
+	if err := adminPool.QueryRow(ctx, `INSERT INTO libraries (name, kind, storage_uri) VALUES ('Movies 1080p', 'movie', $1) RETURNING id`, root1).Scan(&lib1ID); err != nil {
+		t.Fatalf("insert lib1: %v", err)
+	}
+	if err := adminPool.QueryRow(ctx, `INSERT INTO libraries (name, kind, storage_uri) VALUES ('Movies 4K', 'movie', $1) RETURNING id`, root2).Scan(&lib2ID); err != nil {
+		t.Fatalf("insert lib2: %v", err)
+	}
+	be1, err := storage.NewPOSIXBackend(root1)
+	if err != nil {
+		t.Fatalf("be1: %v", err)
+	}
+	defer func() { _ = be1.Close() }()
+	be2, err := storage.NewPOSIXBackend(root2)
+	if err != nil {
+		t.Fatalf("be2: %v", err)
+	}
+	defer func() { _ = be2.Close() }()
+
+	scanner := ingest.NewScanner(ingest.NewPGRepository(adminPool), jobs.NewPGQueue(adminPool), busA, nil, ingest.ScannerConfig{})
+	if _, err := scanner.ScanLibrary(ctx, ingest.LibraryTarget{LibraryID: lib1ID, Kind: "movie", Backend: be1}); err != nil {
+		t.Fatalf("scan lib1: %v", err)
+	}
+	if _, err := scanner.ScanLibrary(ctx, ingest.LibraryTarget{LibraryID: lib2ID, Kind: "movie", Backend: be2}); err != nil {
+		t.Fatalf("scan lib2 (same canonical_key in different library): %v", err)
+	}
+	var item1ID, item2ID int64
+	if err := adminPool.QueryRow(ctx, "SELECT id FROM catalog_items WHERE library_id = $1 LIMIT 1", lib1ID).Scan(&item1ID); err != nil {
+		t.Fatalf("select item1: %v", err)
+	}
+	if err := adminPool.QueryRow(ctx, "SELECT id FROM catalog_items WHERE library_id = $1 LIMIT 1", lib2ID).Scan(&item2ID); err != nil {
+		t.Fatalf("select item2: %v", err)
+	}
+	if item1ID == item2ID {
+		t.Fatalf("expected distinct catalog_items across libraries, both got %d", item1ID)
+	}
+
+	// 3. Playstate UpsertProgressBatch preserves Favorite & Watched.
+	var userID int64
+	if err := adminPool.QueryRow(ctx, `INSERT INTO users (username, password_hash, role) VALUES ('hardening', 'x', 'admin') RETURNING id`).Scan(&userID); err != nil {
+		t.Fatalf("insert user: %v", err)
+	}
+	psStore := playstate.NewPGStore(adminPool)
+	now := time.Now().UTC()
+	if err := psStore.UpsertBatch(ctx, []playstate.ItemState{{
+		UserID: userID, ItemID: item1ID, Watched: false, PositionMS: 10_000, Favorite: true, LastPlayedUnix: now.Unix(),
+	}}); err != nil {
+		t.Fatalf("seed playstate: %v", err)
+	}
+	if err := psStore.UpsertProgressBatch(ctx, []playstate.ProgressDelta{{
+		UserID: userID, ItemID: item1ID, PositionMS: 65_000, LastPlayedUnix: now.Add(5 * time.Second).Unix(),
+	}}); err != nil {
+		t.Fatalf("UpsertProgressBatch: %v", err)
+	}
+	gotPS, ok, err := psStore.Get(ctx, userID, item1ID)
+	if err != nil || !ok || !gotPS.Favorite || gotPS.PositionMS != 65_000 {
+		t.Fatalf("expected UpsertProgressBatch to preserve Favorite=true and update PositionMS=65000, got ok=%v err=%v st=%+v", ok, err, gotPS)
+	}
+
+	// 4. Degraded CQRS shard Home() falls back to PG17 QueryHomeFallback.
+	catRepo := catalog.NewPGRepository(adminPool)
+	// Tiny 1-byte RAM budget forces lib1 & lib2 shards into degraded mode.
+	tinyIdx := catalog.NewIndex(catalog.IndexConfig{MaxMemoryBytes: 1, MaxCachedUsers: 16})
+	catSvc := catalog.NewService(tinyIdx, catRepo)
+	if err := catSvc.RefreshAll(ctx); err != nil {
+		t.Fatalf("RefreshAll: %v", err)
+	}
+	if !tinyIdx.IsDegraded(lib1ID) {
+		t.Fatalf("expected lib1 shard to be degraded under 1-byte budget")
+	}
+	home, err := catSvc.Home(ctx, catalog.UserAccess{UserID: userID, AllowedLibraries: map[int64]struct{}{lib1ID: {}, lib2ID: {}}}, 10)
+	if err != nil {
+		t.Fatalf("degraded Home(): %v", err)
+	}
+	if len(home.Resume) == 0 || home.Resume[0].ID != item1ID || home.Resume[0].UserState.PositionMS != 65_000 {
+		t.Fatalf("expected degraded Home() PG fallback to return Resume item %d, got %+v", item1ID, home.Resume)
+	}
+	if len(home.Latest) < 2 {
+		t.Fatalf("expected degraded Home() PG fallback to return >=2 Latest items, got %d", len(home.Latest))
+	}
+
+	// 5. Jobs PGQueue PruneFinished removes aged done jobs.
+	q := jobs.NewPGQueue(adminPool)
+	jobID, inserted, err := q.Enqueue(ctx, jobs.EnqueueRequest{Kind: "test_prune", ResourceKey: "k1"})
+	if err != nil || !inserted {
+		t.Fatalf("enqueue: id=%d inserted=%v err=%v", jobID, inserted, err)
+	}
+	claimed, err := q.ClaimNext(ctx, "w1", []string{"test_prune"}, time.Minute)
+	if err != nil || claimed == nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if err := q.Complete(ctx, claimed.ID, "w1"); err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	if _, err := adminPool.Exec(ctx, "UPDATE jobs SET updated_at = now() - interval '48 hours' WHERE id = $1", claimed.ID); err != nil {
+		t.Fatalf("age job: %v", err)
+	}
+	pruned, err := q.PruneFinished(ctx, 24*time.Hour)
+	if err != nil || pruned < 1 {
+		t.Fatalf("expected PruneFinished >= 1, got pruned=%d err=%v", pruned, err)
+	}
+
+	// 6. Real FFmpeg seeked Tier 3 (SegmentIndex=1, startMS=4000) emits canonical tfdt ~4000ms & seq == 2.
+	if ffmpegBin, lookErr := exec.LookPath("ffmpeg"); lookErr == nil {
+		clipPath := filepath.Join(t.TempDir(), "seek10s.mp4")
+		synth := exec.CommandContext(ctx, ffmpegBin,
+			"-hide_banner", "-loglevel", "error", "-y",
+			"-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=10",
+			"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=10",
+			"-c:v", "libsvtav1", "-preset", "12", "-g", "48",
+			"-c:a", "aac", "-b:a", "64k",
+			"-movflags", "+faststart",
+			clipPath,
+		)
+		if out, err := synth.CombinedOutput(); err != nil {
+			t.Fatalf("synth 10s mp4: %v\n%s", err, string(out))
+		}
+		runner := &compute.LocalFFmpegRunner{FFmpegBin: ffmpegBin}
+		var (
+			initSeg []byte
+			seg1    []byte
+		)
+		err := runner.RunStream(ctx, compute.SegmentRequest{
+			SessionID:      2001,
+			AssetID:        9001,
+			MediaRevision:  1,
+			ProfileHash:    "480p-av1-aac",
+			Track:          "muxed",
+			SegmentIndex:   1, // 4000ms
+			GridDurationMS: 4000,
+			Mode:           compute.ModeWindowCMAF,
+			WindowSpec: &ffmpeg.WindowTranscodeSpec{
+				Input:            clipPath,
+				VideoStreamIndex: 0,
+				AudioStreamIndex: 1,
+				StartMS:          4000,
+				DurationMS:       4000,
+				GridDurationMS:   4000,
+				VideoCodec:       "av1",
+				TargetWidth:      320,
+				TargetHeight:     180,
+				VideoBitrateBPS:  500_000,
+				TargetBitDepth:   8,
+				SourceCodec:      "av1",
+				SourceBitDepth:   8,
+				SourceChroma:     "420",
+				AudioCodec:       "aac",
+				AudioChannels:    2,
+				AudioBitrateBPS:  64_000,
+				Hardware:         ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+				Threads:          2,
+			},
+		}, func(segIdx int, data []byte) error {
+			if segIdx == -1 {
+				initSeg = append([]byte(nil), data...)
+			} else if segIdx == 1 && len(seg1) == 0 {
+				seg1 = append([]byte(nil), data...)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("seeked Tier 3 RunStream failed: %v", err)
+		}
+		if len(initSeg) == 0 || len(seg1) == 0 {
+			t.Fatalf("expected init + seg1 bytes, got init=%d seg1=%d", len(initSeg), len(seg1))
+		}
+		sp := cmaf.NewStreamSplitter(bytes.NewReader(append(initSeg, seg1...)))
+		if _, err := sp.ReadInit(); err != nil {
+			t.Fatalf("parse emitted init: %v", err)
+		}
+		frag, err := sp.NextFragment()
+		if err != nil {
+			t.Fatalf("parse emitted seg1: %v", err)
+		}
+		gotStartMS := int64(frag.BaseDecodeTime) * 1000 / int64(frag.Timescale)
+		if frag.Sequence != 2 {
+			t.Fatalf("expected seeked seg1 mfhd.sequence_number=2, got %d", frag.Sequence)
+		}
+		if gotStartMS < 3500 || gotStartMS > 4500 {
+			t.Fatalf("expected seeked seg1 canonical tfdt ~4000ms, got %dms (base=%d timescale=%d)", gotStartMS, frag.BaseDecodeTime, frag.Timescale)
+		}
+		t.Logf("Real FFmpeg seeked Tier 3 canonical timeline verified: seq=%d tfdt=%dms (base=%d timescale=%d)", frag.Sequence, gotStartMS, frag.BaseDecodeTime, frag.Timescale)
 	}
 }
 

@@ -908,3 +908,374 @@ func TestSearchENCJKAndAccessIsolation(t *testing.T) {
 		t.Fatalf("expected live user state overlaid on GetDetail, got %+v", det.UserState)
 	}
 }
+
+func TestApplyProgressDeltaPreservesWatchedAndFavorite(t *testing.T) {
+	repo := newMemRepo()
+	repo.setLibrary(LibraryView{ID: 1, Name: "Movies", Kind: LibraryKindMovie}, []ItemSummary{
+		{ID: 100, LibraryID: 1, Kind: KindMovie, Title: "Movie 100", SortTitle: "Movie 100", AddedAtUnix: 1000},
+		{ID: 101, LibraryID: 1, Kind: KindMovie, Title: "Movie 101", SortTitle: "Movie 101", AddedAtUnix: 2000},
+		{ID: 102, LibraryID: 1, Kind: KindMovie, Title: "Movie 102", SortTitle: "Movie 102", AddedAtUnix: 3000},
+	})
+
+	// User 1 will be hydrated before ApplyProgressDelta.
+	repo.setUserState(1, map[int64]UserItemSummary{
+		100: {Watched: true, Favorite: true, PlayCount: 2, PositionMS: 0, LastPlayedUnix: 1000},
+		101: {Watched: false, Favorite: true, PlayCount: 0, PositionMS: 10_000, LastPlayedUnix: 1000},
+	})
+	// User 2 will receive pending deltas BEFORE hydration.
+	repo.setUserState(2, map[int64]UserItemSummary{
+		100: {Watched: true, Favorite: true, PlayCount: 3, PositionMS: 0, LastPlayedUnix: 1000},
+		101: {Watched: false, Favorite: true, PlayCount: 0, PositionMS: 5_000, LastPlayedUnix: 500},
+	})
+
+	svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+	ctx := context.Background()
+	if err := svc.RefreshAll(ctx); err != nil {
+		t.Fatalf("RefreshAll: %v", err)
+	}
+
+	// --- Case 1: Hydrated user ---
+	if _, err := svc.Home(ctx, allAccess(1), 10); err != nil {
+		t.Fatalf("initial Home(user 1): %v", err)
+	}
+
+	svc.ApplyProgressDelta(1, 100, 50_000, 2000)
+	svc.ApplyProgressDelta(1, 101, 60_000, 3000)
+	// Stale progress delta must be ignored.
+	svc.ApplyProgressDelta(1, 101, 5_000, 1500)
+	// New item with no prior state.
+	svc.ApplyProgressDelta(1, 102, 25_000, 4000)
+
+	it100, err := svc.GetItemSummary(ctx, allAccess(1), 100)
+	if err != nil {
+		t.Fatalf("GetItemSummary(1, 100): %v", err)
+	}
+	if !it100.UserState.Watched || !it100.UserState.Favorite || it100.UserState.PlayCount != 2 ||
+		it100.UserState.PositionMS != 50_000 || it100.UserState.LastPlayedUnix != 2000 {
+		t.Fatalf("hydrated ApplyProgressDelta clobbered item 100 state: %+v", it100.UserState)
+	}
+
+	it101, err := svc.GetItemSummary(ctx, allAccess(1), 101)
+	if err != nil {
+		t.Fatalf("GetItemSummary(1, 101): %v", err)
+	}
+	if it101.UserState.Watched || !it101.UserState.Favorite ||
+		it101.UserState.PositionMS != 60_000 || it101.UserState.LastPlayedUnix != 3000 {
+		t.Fatalf("hydrated ApplyProgressDelta unexpected item 101 state: %+v", it101.UserState)
+	}
+
+	home1, err := svc.Home(ctx, allAccess(1), 10)
+	if err != nil {
+		t.Fatalf("Home(user 1): %v", err)
+	}
+	// Resume must contain 102 (t=4000) then 101 (t=3000), and NOT watched item 100.
+	if len(home1.Resume) != 2 || home1.Resume[0].ID != 102 || home1.Resume[1].ID != 101 {
+		t.Fatalf("unexpected user 1 Resume: %+v", home1.Resume)
+	}
+	if !home1.Resume[1].UserState.Favorite || home1.Resume[1].UserState.PositionMS != 60_000 {
+		t.Fatalf("Resume item 101 lost favorite or position: %+v", home1.Resume[1].UserState)
+	}
+
+	// --- Case 2: Pre-hydration pending states ---
+	// 2a. Progress delta before hydration on already-watched+favorite DB item.
+	svc.ApplyProgressDelta(2, 100, 40_000, 2000)
+	// 2b. Full delta followed by progress delta before hydration.
+	svc.ApplyPlaystate(2, 101, UserItemSummary{Favorite: true, PlayCount: 1, PositionMS: 10_000, LastPlayedUnix: 1500})
+	svc.ApplyProgressDelta(2, 101, 55_000, 2500)
+	// 2c. Progress delta superseded by full watched delta before hydration.
+	svc.ApplyProgressDelta(2, 102, 15_000, 1000)
+	svc.ApplyPlaystate(2, 102, UserItemSummary{Watched: true, PlayCount: 1, PositionMS: 0, LastPlayedUnix: 3000})
+
+	// Hydrate user 2 now.
+	home2, err := svc.Home(ctx, allAccess(2), 10)
+	if err != nil {
+		t.Fatalf("Home(user 2): %v", err)
+	}
+
+	u2Item100, err := svc.GetItemSummary(ctx, allAccess(2), 100)
+	if err != nil {
+		t.Fatalf("GetItemSummary(2, 100): %v", err)
+	}
+	if !u2Item100.UserState.Watched || !u2Item100.UserState.Favorite || u2Item100.UserState.PlayCount != 3 ||
+		u2Item100.UserState.PositionMS != 40_000 || u2Item100.UserState.LastPlayedUnix != 2000 {
+		t.Fatalf("pre-hydration ApplyProgressDelta clobbered item 100: %+v", u2Item100.UserState)
+	}
+
+	u2Item101, err := svc.GetItemSummary(ctx, allAccess(2), 101)
+	if err != nil {
+		t.Fatalf("GetItemSummary(2, 101): %v", err)
+	}
+	if u2Item101.UserState.Watched || !u2Item101.UserState.Favorite || u2Item101.UserState.PlayCount != 1 ||
+		u2Item101.UserState.PositionMS != 55_000 || u2Item101.UserState.LastPlayedUnix != 2500 {
+		t.Fatalf("pre-hydration full+progress delta mismatch on item 101: %+v", u2Item101.UserState)
+	}
+
+	u2Item102, err := svc.GetItemSummary(ctx, allAccess(2), 102)
+	if err != nil {
+		t.Fatalf("GetItemSummary(2, 102): %v", err)
+	}
+	if !u2Item102.UserState.Watched || u2Item102.UserState.PositionMS != 0 || u2Item102.UserState.LastPlayedUnix != 3000 {
+		t.Fatalf("pre-hydration full delta failed to supersede progress on item 102: %+v", u2Item102.UserState)
+	}
+
+	if len(home2.Resume) != 1 || home2.Resume[0].ID != 101 {
+		t.Fatalf("expected user 2 Resume to contain only item 101, got %+v", home2.Resume)
+	}
+}
+
+type homeFallbackMemRepo struct {
+	*memRepo
+	homeFallbackCalls atomic.Int64
+	lastLibIDs        []int64
+	fallbackResume    []ItemSummary
+	fallbackNextUp    []ItemSummary
+	fallbackLatest    []ItemSummary
+}
+
+func (r *homeFallbackMemRepo) QueryHomeFallback(
+	_ context.Context,
+	access UserAccess,
+	libraryIDs []int64,
+	limit int,
+) ([]ItemSummary, []ItemSummary, []ItemSummary, error) {
+	r.homeFallbackCalls.Add(1)
+	r.mu.Lock()
+	r.lastLibIDs = append([]int64(nil), libraryIDs...)
+	r.mu.Unlock()
+
+	allowed := make(map[int64]struct{}, len(libraryIDs))
+	for _, id := range libraryIDs {
+		if access.AllowsLibrary(id) {
+			allowed[id] = struct{}{}
+		}
+	}
+	filter := func(src []ItemSummary) []ItemSummary {
+		var out []ItemSummary
+		for _, it := range src {
+			if _, ok := allowed[it.LibraryID]; !ok {
+				continue
+			}
+			if !access.AllowsItem(&it) {
+				continue
+			}
+			out = append(out, it)
+			if len(out) >= limit {
+				break
+			}
+		}
+		return out
+	}
+	return filter(r.fallbackResume), filter(r.fallbackNextUp), filter(r.fallbackLatest), nil
+}
+
+func TestHomeDegradedShardFallbackMerge(t *testing.T) {
+	base := newMemRepo()
+
+	// Library 1 (small, stays active in CQRS).
+	lib1Items := []ItemSummary{
+		{ID: 101, LibraryID: 1, Kind: KindMovie, Title: "Active Movie A", SortTitle: "Active Movie A", AddedAtUnix: 5000},
+		{ID: 102, LibraryID: 1, Kind: KindSeries, Title: "Active Show", SortTitle: "Active Show", AddedAtUnix: 2000},
+		{ID: 103, LibraryID: 1, Kind: KindSeason, Title: "S1", SortTitle: "S1", SeriesID: 102, ParentID: 102, GroupNum: 1, AddedAtUnix: 2001},
+		{ID: 104, LibraryID: 1, Kind: KindEpisode, Title: "S1E1", SortTitle: "S1E1", SeriesID: 102, ParentID: 103, GroupNum: 1, ItemNum: 1, AddedAtUnix: 2002},
+		{ID: 105, LibraryID: 1, Kind: KindEpisode, Title: "S1E2", SortTitle: "S1E2", SeriesID: 102, ParentID: 103, GroupNum: 1, ItemNum: 2, AddedAtUnix: 2003},
+	}
+
+	// Library 2 (oversized, exceeds tight MaxMemoryBytes and becomes degraded).
+	bigPad := strings.Repeat("x", 4096)
+	lib2Items := make([]ItemSummary, 64)
+	for i := range lib2Items {
+		lib2Items[i] = ItemSummary{
+			ID:          2000 + int64(i),
+			LibraryID:   2,
+			Kind:        KindMovie,
+			Title:       fmt.Sprintf("Degraded Movie %02d %s", i, bigPad),
+			SortTitle:   fmt.Sprintf("Degraded Movie %02d", i),
+			AddedAtUnix: 6000 + int64(i),
+		}
+	}
+	// Library 3 (unauthorized degraded library; must NOT be queried in fallback).
+	lib3Items := make([]ItemSummary, 64)
+	for i := range lib3Items {
+		lib3Items[i] = ItemSummary{
+			ID:          3000 + int64(i),
+			LibraryID:   3,
+			Kind:        KindMovie,
+			Title:       fmt.Sprintf("Restricted %02d %s", i, bigPad),
+			SortTitle:   fmt.Sprintf("Restricted %02d", i),
+			AddedAtUnix: 9000 + int64(i),
+		}
+	}
+
+	base.setLibrary(LibraryView{ID: 1, Name: "Active Lib", Kind: LibraryKindMixed}, lib1Items)
+	base.setLibrary(LibraryView{ID: 2, Name: "Degraded Lib", Kind: LibraryKindMixed}, lib2Items)
+	base.setLibrary(LibraryView{ID: 3, Name: "Private Lib", Kind: LibraryKindMovie}, lib3Items)
+	base.setUserState(7, map[int64]UserItemSummary{
+		101: {Watched: false, PositionMS: 20_000, LastPlayedUnix: 4000},
+		104: {Watched: true, PlayCount: 1, LastPlayedUnix: 3000},
+	})
+
+	repo := &homeFallbackMemRepo{
+		memRepo: base,
+		fallbackResume: []ItemSummary{
+			{
+				ID: 2001, LibraryID: 2, Kind: KindMovie, Title: "Degraded Resume Newer",
+				UserState: UserItemSummary{PositionMS: 90_000, LastPlayedUnix: 8000},
+			},
+			{
+				ID: 2002, LibraryID: 2, Kind: KindMovie, Title: "Degraded Resume Older",
+				UserState: UserItemSummary{PositionMS: 30_000, LastPlayedUnix: 1000},
+			},
+		},
+		fallbackNextUp: []ItemSummary{
+			{
+				ID: 2502, LibraryID: 2, Kind: KindEpisode, Title: "Degraded Show S1E2", SeriesID: 2500,
+				UserState: UserItemSummary{LastPlayedUnix: 7000},
+			},
+		},
+		fallbackLatest: []ItemSummary{
+			{ID: 2063, LibraryID: 2, Kind: KindMovie, Title: "Degraded Newest", AddedAtUnix: 9500},
+			{ID: 2062, LibraryID: 2, Kind: KindMovie, Title: "Degraded Second", AddedAtUnix: 4500},
+		},
+	}
+
+	// 64 KiB budget: Library 1 fits, Libraries 2 and 3 degrade cleanly.
+	idx := NewIndex(IndexConfig{MaxMemoryBytes: 64 << 10, MaxCachedUsers: 128})
+	svc := NewService(idx, repo)
+	ctx := context.Background()
+	if err := svc.RefreshAll(ctx); err != nil {
+		t.Fatalf("RefreshAll: %v", err)
+	}
+	if idx.IsDegraded(1) {
+		t.Fatalf("expected Library 1 active, got degraded")
+	}
+	if !idx.IsDegraded(2) || !idx.IsDegraded(3) {
+		t.Fatalf("expected Libraries 2 and 3 degraded, got deg2=%v deg3=%v", idx.IsDegraded(2), idx.IsDegraded(3))
+	}
+
+	// User 7 is authorized for Libraries 1 and 2 only.
+	access := UserAccess{
+		UserID:           7,
+		AllowedLibraries: map[int64]struct{}{1: {}, 2: {}},
+	}
+
+	home, err := svc.Home(ctx, access, 2)
+	if err != nil {
+		t.Fatalf("Home: %v", err)
+	}
+	if repo.homeFallbackCalls.Load() != 1 {
+		t.Fatalf("expected 1 QueryHomeFallback call, got %d", repo.homeFallbackCalls.Load())
+	}
+	if len(repo.lastLibIDs) != 1 || repo.lastLibIDs[0] != 2 {
+		t.Fatalf("expected QueryHomeFallback called with [2], got %v", repo.lastLibIDs)
+	}
+
+	// Resume merged and truncated to limit=2: 2001 (t=8000), 101 (t=4000); 2002 (t=1000) truncated.
+	if len(home.Resume) != 2 || home.Resume[0].ID != 2001 || home.Resume[1].ID != 101 {
+		t.Fatalf("unexpected merged Resume: %+v", home.Resume)
+	}
+	// NextUp merged and sorted: 2502 (t=7000) from degraded lib, 105 (t=3000) from active lib.
+	if len(home.NextUp) != 2 || home.NextUp[0].ID != 2502 || home.NextUp[1].ID != 105 {
+		t.Fatalf("unexpected merged NextUp: %+v", home.NextUp)
+	}
+	// Latest merged and truncated to limit=2: 2063 (added=9500), 101 (added=5000); 2062 (added=4500) truncated.
+	if len(home.Latest) != 2 || home.Latest[0].ID != 2063 || home.Latest[1].ID != 101 {
+		t.Fatalf("unexpected merged Latest: %+v", home.Latest)
+	}
+}
+
+func TestHomeZeroCloneLargeWatchedHistory(t *testing.T) {
+	const numWatchedMovies = 5000
+	repo := newMemRepo()
+	items := make([]ItemSummary, 0, numWatchedMovies+10)
+	states := make(map[int64]UserItemSummary, numWatchedMovies+5)
+
+	for i := 1; i <= numWatchedMovies; i++ {
+		id := int64(i)
+		items = append(items, ItemSummary{
+			ID:          id,
+			LibraryID:   1,
+			Kind:        KindMovie,
+			Title:       fmt.Sprintf("Movie %04d", i),
+			SortTitle:   fmt.Sprintf("Movie %04d", i),
+			AddedAtUnix: int64(i),
+		})
+		states[id] = UserItemSummary{Watched: true, PlayCount: 1, LastPlayedUnix: int64(i * 10)}
+	}
+
+	// 2 in-progress resume movies.
+	items = append(items,
+		ItemSummary{ID: 9001, LibraryID: 1, Kind: KindMovie, Title: "Resume A", SortTitle: "Resume A", AddedAtUnix: 9001},
+		ItemSummary{ID: 9002, LibraryID: 1, Kind: KindMovie, Title: "Resume B", SortTitle: "Resume B", AddedAtUnix: 9002},
+		// Series with watched S1E1 -> NextUp S1E2.
+		ItemSummary{ID: 9100, LibraryID: 1, Kind: KindSeries, Title: "Show X", SortTitle: "Show X", AddedAtUnix: 9100},
+		ItemSummary{ID: 9101, LibraryID: 1, Kind: KindSeason, Title: "S1", SortTitle: "S1", SeriesID: 9100, ParentID: 9100, GroupNum: 1, AddedAtUnix: 9101},
+		ItemSummary{ID: 9102, LibraryID: 1, Kind: KindEpisode, Title: "S1E1", SortTitle: "S1E1", SeriesID: 9100, ParentID: 9101, GroupNum: 1, ItemNum: 1, AddedAtUnix: 9102},
+		ItemSummary{ID: 9103, LibraryID: 1, Kind: KindEpisode, Title: "S1E2", SortTitle: "S1E2", SeriesID: 9100, ParentID: 9101, GroupNum: 1, ItemNum: 2, AddedAtUnix: 9103},
+	)
+	states[9001] = UserItemSummary{PositionMS: 120_000, LastPlayedUnix: 100_000}
+	states[9002] = UserItemSummary{PositionMS: 240_000, LastPlayedUnix: 200_000}
+	states[9102] = UserItemSummary{Watched: true, PlayCount: 1, LastPlayedUnix: 150_000}
+
+	repo.setLibrary(LibraryView{ID: 1, Name: "MegaLib", Kind: LibraryKindMixed}, items)
+	repo.setUserState(1, states)
+
+	svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+	ctx := context.Background()
+	if err := svc.RefreshAll(ctx); err != nil {
+		t.Fatalf("RefreshAll: %v", err)
+	}
+
+	home, err := svc.Home(ctx, allAccess(1), 10)
+	if err != nil {
+		t.Fatalf("Home: %v", err)
+	}
+	if len(home.Resume) != 2 || home.Resume[0].ID != 9002 || home.Resume[1].ID != 9001 {
+		t.Fatalf("unexpected Resume: %+v", home.Resume)
+	}
+	if len(home.NextUp) != 1 || home.NextUp[0].ID != 9103 || home.NextUp[0].UserState.LastPlayedUnix != 150_000 {
+		t.Fatalf("unexpected NextUp: %+v", home.NextUp)
+	}
+	if len(home.Latest) == 0 || home.Latest[0].ID != 9103 {
+		t.Fatalf("unexpected Latest[0]: %+v", home.Latest)
+	}
+
+	// Verify secondary sets on userEntry are exact (2 resumeIDs, 5001 watchedIDs).
+	u, err := svc.hydrateUser(ctx, 1)
+	if err != nil || u == nil {
+		t.Fatalf("hydrateUser: %v", err)
+	}
+	u.mu.RLock()
+	resumeLen := len(u.resumeIDs)
+	watchedLen := len(u.watchedIDs)
+	u.mu.RUnlock()
+	if resumeLen != 2 || watchedLen != numWatchedMovies+1 {
+		t.Fatalf("secondary sets mismatch: resumeIDs=%d (want 2), watchedIDs=%d (want %d)", resumeLen, watchedLen, numWatchedMovies+1)
+	}
+
+	// Marking 9002 watched must remove it from resumeIDs and add it to watchedIDs.
+	svc.ApplyPlaystate(1, 9002, UserItemSummary{Watched: true, PlayCount: 1, PositionMS: 0, LastPlayedUnix: 250_000})
+	home2, err := svc.Home(ctx, allAccess(1), 10)
+	if err != nil {
+		t.Fatalf("Home after watch: %v", err)
+	}
+	if len(home2.Resume) != 1 || home2.Resume[0].ID != 9001 {
+		t.Fatalf("expected only 9001 in Resume after 9002 watched, got %+v", home2.Resume)
+	}
+
+	// Verify concurrent Home reads + ApplyProgressDelta writes are race-free.
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				if id%2 == 0 {
+					_, _ = svc.Home(ctx, allAccess(1), 10)
+				} else {
+					svc.ApplyProgressDelta(1, 9001, int64(130_000+i*100), int64(300_000+i))
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}

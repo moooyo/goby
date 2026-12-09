@@ -27,6 +27,25 @@ const (
 	SubtitleBurnIn   SubtitleDelivery = "burn_in"
 )
 
+// ContainerProfile describes one valid container + video codec + audio codec
+// combination supported for Direct Play without Cartesian-product false positives.
+type ContainerProfile struct {
+	Containers  []string
+	VideoCodecs []string
+	AudioCodecs []string
+}
+
+// CodecConstraint describes per-codec capability limits overriding the global
+// flat capability fields when present for a normalized codec name.
+type CodecConstraint struct {
+	MaxWidth         int
+	MaxHeight        int
+	MaxBitDepth      int
+	MaxAudioChannels int
+	SupportsHDR      bool
+	SupportsDV       bool
+}
+
 // ClientCapability is the protocol-neutral playback negotiation input
 // (replacing Emby's DeviceProfile inside Core).
 type ClientCapability struct {
@@ -44,6 +63,10 @@ type ClientCapability struct {
 	ClientPGS        bool // client-side bitmap PGS decoder
 	ClientVTT        bool // standard WebVTT / SRT external text subtitles
 	PreferCMAFHLS    bool
+
+	DirectPlayProfiles []ContainerProfile
+	VideoConstraints   map[string]CodecConstraint // keyed by normalized codec name, e.g. "h264", "hevc", "av1"
+	AudioConstraints   map[string]CodecConstraint // keyed by normalized codec name, e.g. "aac", "eac3", "opus"
 }
 
 // AssetDescriptor is the protocol-neutral technical input describing a playable asset.
@@ -127,28 +150,101 @@ var StandardLadder = []RenditionRung{
 
 // SnapToLadder snaps an arbitrary requested (maxWidth, maxHeight, maxBitrateBPS)
 // and source dimensions downward onto the highest canonical rung that fits.
+//
+// Client ceilings (maxWidth, maxHeight, maxBitrateBPS) are enforced strictly.
+// Against source dimensions, a rung is only treated as upscaling (skipped) when
+// BOTH width and height exceed the source so widescreen/ultrawide movies such as
+// 1920x800 or 3840x1600 remain on their native resolution tier.
 func SnapToLadder(srcWidth, srcHeight, maxWidth, maxHeight int, maxBitrateBPS int64) RenditionRung {
-	effW := srcWidth
-	effH := srcHeight
-	if maxWidth > 0 && (effW == 0 || maxWidth < effW) {
-		effW = maxWidth
-	}
-	if maxHeight > 0 && (effH == 0 || maxHeight < effH) {
-		effH = maxHeight
-	}
 	for _, rung := range StandardLadder {
-		if effW > 0 && rung.Width > effW {
+		if (maxWidth > 0 && rung.Width > maxWidth) ||
+			(maxHeight > 0 && rung.Height > maxHeight) ||
+			(maxBitrateBPS > 0 && rung.BitrateBPS > maxBitrateBPS) {
 			continue
 		}
-		if effH > 0 && rung.Height > effH {
+		if srcWidth > 0 && srcHeight > 0 && rung.Width > srcWidth && rung.Height > srcHeight {
 			continue
 		}
-		if maxBitrateBPS > 0 && rung.BitrateBPS > maxBitrateBPS {
+		if srcWidth > 0 && srcHeight <= 0 && rung.Width > srcWidth {
+			continue
+		}
+		if srcHeight > 0 && srcWidth <= 0 && rung.Height > srcHeight {
 			continue
 		}
 		return rung
 	}
 	return StandardLadder[len(StandardLadder)-1]
+}
+
+// FitDimensions computes aspect-ratio-preserving, even-aligned target dimensions
+// fitting (srcW, srcH) inside (maxW, maxH) without upscaling beyond the source.
+func FitDimensions(srcW, srcH, maxW, maxH int) (int, int) {
+	if srcW <= 0 || srcH <= 0 {
+		return roundEvenDown(maxW), roundEvenDown(maxH)
+	}
+	if maxW <= 0 && maxH <= 0 {
+		return roundEvenDown(srcW), roundEvenDown(srcH)
+	}
+
+	if maxW > 0 && maxH > 0 {
+		if srcW <= maxW && srcH <= maxH {
+			return roundEvenDown(srcW), roundEvenDown(srcH)
+		}
+		boundW := roundEvenDown(maxW)
+		boundH := roundEvenDown(maxH)
+		if int64(srcW)*int64(boundH) >= int64(boundW)*int64(srcH) {
+			outW := boundW
+			outH := roundEvenRatio(int64(outW)*int64(srcH), int64(srcW))
+			if outH > boundH {
+				outH = boundH
+			}
+			return outW, outH
+		}
+		outH := boundH
+		outW := roundEvenRatio(int64(outH)*int64(srcW), int64(srcH))
+		if outW > boundW {
+			outW = boundW
+		}
+		return outW, outH
+	}
+
+	if maxW > 0 {
+		if srcW <= maxW {
+			return roundEvenDown(srcW), roundEvenDown(srcH)
+		}
+		outW := roundEvenDown(maxW)
+		outH := roundEvenRatio(int64(outW)*int64(srcH), int64(srcW))
+		return outW, outH
+	}
+
+	if srcH <= maxH {
+		return roundEvenDown(srcW), roundEvenDown(srcH)
+	}
+	outH := roundEvenDown(maxH)
+	outW := roundEvenRatio(int64(outH)*int64(srcW), int64(srcH))
+	return outW, outH
+}
+
+func roundEvenDown(v int) int {
+	if v <= 0 {
+		return 0
+	}
+	if v < 2 {
+		return 2
+	}
+	return v &^ 1
+}
+
+func roundEvenRatio(num, den int64) int {
+	if num <= 0 || den <= 0 {
+		return 2
+	}
+	units := (num + den) / (2 * den)
+	res := int(units * 2)
+	if res < 2 {
+		return 2
+	}
+	return res
 }
 
 // MediaPlan is the deterministic playback decision produced by Plan.
@@ -165,6 +261,8 @@ type MediaPlan struct {
 	TargetHeight     int
 	TargetBitrateBPS int64
 	TargetChannels   int
+	TargetBitDepth   int
+	ToneMapSDR       bool
 	TranscodeReason  string
 }
 
@@ -197,7 +295,7 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 	needBurnSub := plan.SubtitleDelivery == SubtitleBurnIn
 	videoOK := isVideoCompatible(video, client, effectiveBitrate, asset.BitrateBPS) && !needBurnSub
 	audioOK := isAudioCompatible(audio, client)
-	containerOK := hasCodec(client.Containers, asset.Container)
+	containerOK := directPlayContainerComboOK(asset, video, audio, client)
 	cmafContainerOK := isCMAFIndexable(asset.Container) && isCMAFVideoCodec(video)
 
 	// Tier 0: Direct Play (container + video + audio compatible, no burn-in, not forcing CMAF).
@@ -208,6 +306,7 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 			plan.TargetVideoCodec = normalize(video.Codec)
 			plan.TargetWidth = video.Width
 			plan.TargetHeight = video.Height
+			plan.TargetBitDepth = resolvedBitDepth(video.BitDepth)
 		}
 		if audio != nil {
 			plan.TargetAudioCodec = normalize(audio.Codec)
@@ -224,6 +323,7 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 			plan.TargetVideoCodec = normalize(video.Codec)
 			plan.TargetWidth = video.Width
 			plan.TargetHeight = video.Height
+			plan.TargetBitDepth = resolvedBitDepth(video.BitDepth)
 		}
 		if audio != nil {
 			plan.TargetAudioCodec = normalize(audio.Codec)
@@ -244,17 +344,27 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 		if targetCh <= 0 {
 			targetCh = 2
 		}
-		if client.MaxAudioChannels > 0 && targetCh > client.MaxAudioChannels {
-			targetCh = client.MaxAudioChannels
+		if maxCh := effectiveMaxAudioChannels(client, targetAudio); maxCh > 0 && targetCh > maxCh {
+			targetCh = maxCh
 		}
 		plan.Tier = TierDemuxedHybrid
-		plan.TargetVideoCodec = normalize(video.Codec)
-		plan.TargetWidth = video.Width
-		plan.TargetHeight = video.Height
+		if video != nil {
+			plan.TargetVideoCodec = normalize(video.Codec)
+			plan.TargetWidth = video.Width
+			plan.TargetHeight = video.Height
+			plan.TargetBitDepth = resolvedBitDepth(video.BitDepth)
+		}
 		plan.TargetAudioCodec = targetAudio
 		plan.TargetChannels = targetCh
 		plan.TranscodeReason = "audio_codec_incompatible"
-		plan.ProfileHash = buildProfileHash("hybrid", plan.TargetVideoCodec, targetAudio, targetCh, 0, 0, 0, false)
+		plan.ProfileHash = buildProfileHash(profileHashInput{
+			label:          "hybrid",
+			vcodec:         plan.TargetVideoCodec,
+			acodec:         targetAudio,
+			audioIdx:       plan.SelectedAudioIdx,
+			channels:       targetCh,
+			targetBitDepth: plan.TargetBitDepth,
+		})
 		return plan, nil
 	}
 
@@ -263,24 +373,41 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 	if video != nil && video.Width > 0 && video.Height > 0 {
 		srcW, srcH = video.Width, video.Height
 	}
-	rung := SnapToLadder(srcW, srcH, client.MaxWidth, client.MaxHeight, effectiveBitrate)
 	targetVideo := pickTargetVideoCodec(client)
 	targetAudio := pickTargetAudioCodec(client)
+	targetMaxW, targetMaxH := effectiveMaxVideoDims(client, targetVideo)
+	rung := SnapToLadder(srcW, srcH, targetMaxW, targetMaxH, effectiveBitrate)
+	targetW, targetH := FitDimensions(srcW, srcH, rung.Width, rung.Height)
 	targetCh := 2
 	if audio != nil && audio.Channels > 0 {
 		targetCh = audio.Channels
 	}
-	if client.MaxAudioChannels > 0 && targetCh > client.MaxAudioChannels {
-		targetCh = client.MaxAudioChannels
+	if maxCh := effectiveMaxAudioChannels(client, targetAudio); maxCh > 0 && targetCh > maxCh {
+		targetCh = maxCh
+	}
+
+	targetBitDepth := 8
+	if video != nil && video.BitDepth >= 10 && clientSupportsVideo10Bit(client, targetVideo) {
+		targetBitDepth = 10
+	}
+	toneMapSDR := false
+	if video != nil {
+		if video.DolbyVision {
+			toneMapSDR = !clientSupportsVideoDV(client, targetVideo) || targetBitDepth < 10
+		} else if video.HDR {
+			toneMapSDR = !clientSupportsVideoHDR(client, targetVideo) || targetBitDepth < 10
+		}
 	}
 
 	plan.Tier = TierWindowTranscode
 	plan.TargetVideoCodec = targetVideo
 	plan.TargetAudioCodec = targetAudio
-	plan.TargetWidth = rung.Width
-	plan.TargetHeight = rung.Height
+	plan.TargetWidth = targetW
+	plan.TargetHeight = targetH
 	plan.TargetBitrateBPS = rung.BitrateBPS
 	plan.TargetChannels = targetCh
+	plan.TargetBitDepth = targetBitDepth
+	plan.ToneMapSDR = toneMapSDR
 	if needBurnSub {
 		plan.TranscodeReason = "subtitle_burn_in"
 	} else if !videoOK {
@@ -288,14 +415,64 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 	} else {
 		plan.TranscodeReason = "container_transcode"
 	}
-	plan.ProfileHash = buildProfileHash(rung.Name, targetVideo, targetAudio, targetCh, rung.Width, rung.Height, rung.BitrateBPS, needBurnSub)
+	plan.ProfileHash = buildProfileHash(profileHashInput{
+		label:          rung.Name,
+		vcodec:         targetVideo,
+		acodec:         targetAudio,
+		audioIdx:       plan.SelectedAudioIdx,
+		channels:       targetCh,
+		width:          targetW,
+		height:         targetH,
+		bitrateBPS:     rung.BitrateBPS,
+		targetBitDepth: targetBitDepth,
+		toneMapSDR:     toneMapSDR,
+		burnSub:        needBurnSub,
+		subIdx:         plan.SelectedSubIdx,
+	})
 	return plan, nil
 }
 
-func buildProfileHash(label, vcodec, acodec string, channels, w, h int, bps int64, burnSub bool) string {
-	raw := fmt.Sprintf("%s|v=%s|a=%s|ch=%d|%dx%d@%d|burn=%t", label, vcodec, acodec, channels, w, h, bps, burnSub)
+type profileHashInput struct {
+	label          string
+	vcodec         string
+	acodec         string
+	audioIdx       int
+	channels       int
+	width          int
+	height         int
+	bitrateBPS     int64
+	targetBitDepth int
+	toneMapSDR     bool
+	burnSub        bool
+	subIdx         int
+}
+
+func buildProfileHash(in profileHashInput) string {
+	subPart := -1
+	if in.burnSub {
+		subPart = in.subIdx
+	}
+	raw := fmt.Sprintf(
+		"%s|v=%s|a=%s|ai=%d|ch=%d|%dx%d@%d|bd=%d|tm=%t|burn=%t|si=%d",
+		in.label, in.vcodec, in.acodec, in.audioIdx, in.channels,
+		in.width, in.height, in.bitrateBPS, in.targetBitDepth,
+		in.toneMapSDR, in.burnSub, subPart,
+	)
 	sum := sha256.Sum256([]byte(raw))
-	return label + "-" + hex.EncodeToString(sum[:6])
+
+	parts := make([]string, 0, 5)
+	parts = append(parts, in.label)
+	if in.vcodec != "" {
+		parts = append(parts, in.vcodec)
+	}
+	if in.acodec != "" {
+		parts = append(parts, in.acodec)
+	}
+	if in.targetBitDepth >= 10 {
+		parts = append(parts, "10bit")
+	}
+	parts = append(parts, hex.EncodeToString(sum[:6]))
+	return strings.Join(parts, "-")
 }
 
 func pickAudio(streams []AudioStream, preferred *int) *AudioStream {
@@ -352,31 +529,176 @@ func negotiateSubtitle(sub SubtitleStream, client ClientCapability) SubtitleDeli
 	}
 }
 
+func directPlayContainerComboOK(asset AssetDescriptor, video *VideoStream, audio *AudioStream, client ClientCapability) bool {
+	if len(client.DirectPlayProfiles) == 0 {
+		return hasCodec(client.Containers, asset.Container)
+	}
+	for _, prof := range client.DirectPlayProfiles {
+		if !hasCodec(prof.Containers, asset.Container) {
+			continue
+		}
+		if video != nil && !hasCodec(prof.VideoCodecs, video.Codec) {
+			continue
+		}
+		if audio != nil && !hasCodec(prof.AudioCodecs, audio.Codec) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func lookupConstraint(m map[string]CodecConstraint, codec string) (CodecConstraint, bool) {
+	if len(m) == 0 {
+		return CodecConstraint{}, false
+	}
+	norm := normalize(codec)
+	if norm == "" {
+		return CodecConstraint{}, false
+	}
+	if c, ok := m[norm]; ok {
+		return c, true
+	}
+	for k, v := range m {
+		if normalize(k) == norm {
+			return v, true
+		}
+	}
+	return CodecConstraint{}, false
+}
+
+func clientSupportsVideoCodec(c ClientCapability, codec string) bool {
+	if len(c.VideoCodecs) > 0 {
+		return hasCodec(c.VideoCodecs, codec)
+	}
+	for _, prof := range c.DirectPlayProfiles {
+		if hasCodec(prof.VideoCodecs, codec) {
+			return true
+		}
+	}
+	return false
+}
+
+func clientSupportsAudioCodec(c ClientCapability, codec string) bool {
+	if len(c.AudioCodecs) > 0 {
+		return hasCodec(c.AudioCodecs, codec)
+	}
+	for _, prof := range c.DirectPlayProfiles {
+		if hasCodec(prof.AudioCodecs, codec) {
+			return true
+		}
+	}
+	return false
+}
+
+func effectiveMaxVideoDims(c ClientCapability, codec string) (int, int) {
+	maxW, maxH := c.MaxWidth, c.MaxHeight
+	if vc, ok := lookupConstraint(c.VideoConstraints, codec); ok {
+		if vc.MaxWidth > 0 {
+			maxW = vc.MaxWidth
+		}
+		if vc.MaxHeight > 0 {
+			maxH = vc.MaxHeight
+		}
+	}
+	return maxW, maxH
+}
+
+func effectiveMaxAudioChannels(c ClientCapability, codec string) int {
+	if ac, ok := lookupConstraint(c.AudioConstraints, codec); ok && ac.MaxAudioChannels > 0 {
+		return ac.MaxAudioChannels
+	}
+	return c.MaxAudioChannels
+}
+
+func clientSupportsVideo10Bit(c ClientCapability, codec string) bool {
+	if normalize(codec) == "h264" {
+		return false
+	}
+	if vc, ok := lookupConstraint(c.VideoConstraints, codec); ok && vc.MaxBitDepth > 0 {
+		return vc.MaxBitDepth >= 10
+	}
+	return c.Supports10Bit
+}
+
+func clientSupportsVideoHDR(c ClientCapability, codec string) bool {
+	if vc, ok := lookupConstraint(c.VideoConstraints, codec); ok {
+		return vc.SupportsHDR
+	}
+	return c.SupportsHDR
+}
+
+func clientSupportsVideoDV(c ClientCapability, codec string) bool {
+	if vc, ok := lookupConstraint(c.VideoConstraints, codec); ok {
+		return vc.SupportsDV
+	}
+	return c.SupportsDV
+}
+
+func resolvedBitDepth(bitDepth int) int {
+	if bitDepth <= 0 {
+		return 8
+	}
+	return bitDepth
+}
+
 func isVideoCompatible(v *VideoStream, c ClientCapability, maxBitrate, totalBitrate int64) bool {
 	if v == nil {
 		return true
 	}
-	if !hasCodec(c.VideoCodecs, v.Codec) {
+	if !clientSupportsVideoCodec(c, v.Codec) {
 		return false
 	}
 	if v.Interlaced {
 		return false
 	}
-	if v.BitDepth >= 10 && !c.Supports10Bit {
-		return false
+
+	if vc, ok := lookupConstraint(c.VideoConstraints, v.Codec); ok {
+		if vc.MaxBitDepth > 0 {
+			if resolvedBitDepth(v.BitDepth) > vc.MaxBitDepth {
+				return false
+			}
+		} else if v.BitDepth >= 10 && !c.Supports10Bit {
+			return false
+		}
+		if v.DolbyVision && !vc.SupportsDV {
+			return false
+		}
+		if v.HDR && !vc.SupportsHDR {
+			return false
+		}
+		maxW := vc.MaxWidth
+		if maxW == 0 {
+			maxW = c.MaxWidth
+		}
+		maxH := vc.MaxHeight
+		if maxH == 0 {
+			maxH = c.MaxHeight
+		}
+		if maxW > 0 && v.Width > maxW {
+			return false
+		}
+		if maxH > 0 && v.Height > maxH {
+			return false
+		}
+	} else {
+		if v.BitDepth >= 10 && !c.Supports10Bit {
+			return false
+		}
+		if v.DolbyVision && !c.SupportsDV {
+			return false
+		}
+		if v.HDR && !c.SupportsHDR {
+			return false
+		}
+		if c.MaxWidth > 0 && v.Width > c.MaxWidth {
+			return false
+		}
+		if c.MaxHeight > 0 && v.Height > c.MaxHeight {
+			return false
+		}
 	}
-	if v.DolbyVision && !c.SupportsDV {
-		return false
-	}
-	if v.HDR && !c.SupportsHDR {
-		return false
-	}
-	if c.MaxWidth > 0 && v.Width > c.MaxWidth {
-		return false
-	}
-	if c.MaxHeight > 0 && v.Height > c.MaxHeight {
-		return false
-	}
+
 	srcRate := v.BitrateBPS
 	if srcRate <= 0 {
 		srcRate = totalBitrate
@@ -391,10 +713,11 @@ func isAudioCompatible(a *AudioStream, c ClientCapability) bool {
 	if a == nil {
 		return true
 	}
-	if !hasCodec(c.AudioCodecs, a.Codec) {
+	if !clientSupportsAudioCodec(c, a.Codec) {
 		return false
 	}
-	if c.MaxAudioChannels > 0 && a.Channels > c.MaxAudioChannels {
+	maxCh := effectiveMaxAudioChannels(c, a.Codec)
+	if maxCh > 0 && a.Channels > maxCh {
 		return false
 	}
 	return true
@@ -435,7 +758,7 @@ func isCMAFAudioCodec(a *AudioStream) bool {
 
 func pickTargetVideoCodec(c ClientCapability) string {
 	for _, want := range []string{"hevc", "h264", "av1"} {
-		if hasCodec(c.VideoCodecs, want) {
+		if clientSupportsVideoCodec(c, want) {
 			return want
 		}
 	}
@@ -444,7 +767,7 @@ func pickTargetVideoCodec(c ClientCapability) string {
 
 func pickTargetAudioCodec(c ClientCapability) string {
 	for _, want := range []string{"aac", "opus"} {
-		if hasCodec(c.AudioCodecs, want) {
+		if clientSupportsAudioCodec(c, want) {
 			return want
 		}
 	}

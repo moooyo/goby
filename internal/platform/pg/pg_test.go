@@ -36,11 +36,29 @@ func TestEmbeddedCleanRoomSchema(t *testing.T) {
 		"media_versions", "media_assets", "media_streams", "media_attachments", "media_markers",
 		"collections", "collection_entries", "collection_shares",
 		"catalog_metadata", "entities", "item_entities",
-		"user_item_state", "jobs", "compute_workers",
+		"user_item_state", "jobs", "cluster_events", "compute_workers",
 	}
 	for _, tbl := range required {
 		if !tables[tbl] {
 			t.Errorf("missing required RFC v1.2 table %q", tbl)
 		}
+	}
+
+	// Verify hardened schema constraints, columns, and indexes.
+	for _, mustContain := range []string{
+		"UNIQUE (library_id, canonical_key)",
+		"bitrate_bps    BIGINT NOT NULL DEFAULT 0 CHECK (bitrate_bps >= 0)",
+		"frame_rate     REAL NOT NULL DEFAULT 0 CHECK (frame_rate >= 0)",
+		"is_interlaced  BOOLEAN NOT NULL DEFAULT FALSE",
+		"codec_level    INTEGER NOT NULL DEFAULT 0",
+		"jobs_expired_lease_idx",
+		"cluster_events_created_idx",
+	} {
+		if !strings.Contains(sql, mustContain) {
+			t.Errorf("clean-room schema missing required clause %q", mustContain)
+		}
+	}
+	if strings.Contains(sql, "canonical_key    TEXT UNIQUE") {
+		t.Error("catalog_items.canonical_key must be scoped per-library, not globally UNIQUE")
 	}
 }

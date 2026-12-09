@@ -317,8 +317,8 @@ func (r *PGRepository) upsertCatalogItem(
 	releaseYear int16,
 	cache map[string]int64,
 ) (int64, error) {
-	dbKey := dbScopedCanonicalKey(libraryID, canonicalKey)
-	if id, ok := cache[dbKey]; ok {
+	cacheKey := dbScopedCanonicalKey(libraryID, canonicalKey)
+	if id, ok := cache[cacheKey]; ok {
 		return id, nil
 	}
 
@@ -338,18 +338,18 @@ func (r *PGRepository) upsertCatalogItem(
 	err := tx.QueryRow(ctx, `
 		INSERT INTO catalog_items (library_id, kind, canonical_key, title, sort_title, release_year)
 		VALUES ($1, $2, $3, $4, $5, $6)
-		ON CONFLICT (canonical_key) DO UPDATE SET
+		ON CONFLICT (library_id, canonical_key) DO UPDATE SET
 			title        = COALESCE(NULLIF(catalog_items.title, ''), EXCLUDED.title),
 			sort_title   = COALESCE(NULLIF(catalog_items.sort_title, ''), EXCLUDED.sort_title),
 			release_year = COALESCE(catalog_items.release_year, EXCLUDED.release_year),
 			updated_at   = now()
 		RETURNING id`,
-		libraryID, kind, dbKey, title, sortTitle, yearPtr,
+		libraryID, kind, canonicalKey, title, sortTitle, yearPtr,
 	).Scan(&id)
 	if err != nil {
 		return 0, err
 	}
-	cache[dbKey] = id
+	cache[cacheKey] = id
 	return id, nil
 }
 

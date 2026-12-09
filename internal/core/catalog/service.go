@@ -19,6 +19,12 @@ type Repository interface {
 	QueryLibraryFallback(ctx context.Context, access UserAccess, libraryID int64, kind ItemKind, sortBy SortField, desc bool, offset, limit int) ([]ItemSummary, int, error)
 }
 
+// HomeFallbackRepository is an optional extension of Repository that serves Home
+// sections (Resume, NextUp, Latest) directly from persistence for degraded shards.
+type HomeFallbackRepository interface {
+	QueryHomeFallback(ctx context.Context, access UserAccess, libraryIDs []int64, limit int) (resume []ItemSummary, nextUp []ItemSummary, latest []ItemSummary, err error)
+}
+
 // Service combines the sharded Copy-on-Write CQRS Index with Repository fallbacks
 // to serve protocol-neutral catalog queries.
 type Service struct {
@@ -102,6 +108,12 @@ func (s *Service) ApplyPlaystate(userID, itemID int64, state UserItemSummary) {
 	s.index.ApplyUserStateDelta(userID, itemID, state)
 }
 
+// ApplyProgressDelta synchronously merges an incremental playback position update
+// into the active-user LRU without overwriting watched, favorite, or play_count.
+func (s *Service) ApplyProgressDelta(userID, itemID, positionMS, lastPlayedUnix int64) {
+	s.index.ApplyProgressDelta(userID, itemID, positionMS, lastPlayedUnix)
+}
+
 func (s *Service) hydrateUser(ctx context.Context, userID int64) (*userEntry, error) {
 	if userID == 0 {
 		return nil, nil
@@ -127,6 +139,7 @@ func (s *Service) Home(ctx context.Context, access UserAccess, limit int) (HomeR
 
 	shards := s.index.snapshotShards()
 	var res HomeResult
+	var degradedLibIDs []int64
 
 	// 1. Authorized library views.
 	if len(shards) > 0 {
@@ -143,130 +156,133 @@ func (s *Service) Home(ctx context.Context, access UserAccess, limit int) (HomeR
 		for _, lib := range libs {
 			if access.AllowsLibrary(lib.ID) {
 				res.Views = append(res.Views, lib)
+				degradedLibIDs = append(degradedLibIDs, lib.ID)
 			}
 		}
 	}
 
 	activeShards := make([]*libraryShard, 0, len(shards))
 	for _, sh := range shards {
-		if !sh.degraded && access.AllowsLibrary(sh.library.ID) {
+		if !access.AllowsLibrary(sh.library.ID) {
+			continue
+		}
+		if sh.degraded {
+			degradedLibIDs = append(degradedLibIDs, sh.library.ID)
+		} else {
 			activeShards = append(activeShards, sh)
 		}
 	}
 
-	userStates := u.snapshotStates()
+	// 2 & 3. Resume and NextUp over active shards using zero-clone read-locked access
+	// to the user's secondary resumeIDs and watchedIDs sets.
+	if u != nil && len(activeShards) > 0 {
+		type seriesRef struct {
+			shard    *libraryShard
+			seriesID int64
+		}
 
-	// 2. Resume (O(|userStates|)): playable items with PositionMS > 0 and !Watched.
-	// Also collect series that have at least one watched episode for O(|userStates|) NextUp.
-	type seriesRef struct {
-		shard    *libraryShard
-		seriesID int64
-	}
-	watchedSeries := make(map[int64]seriesRef)
-
-	for itemID, st := range userStates {
-		var sh *libraryShard
-		var pos int32
-		var found bool
-		for _, cand := range activeShards {
-			if idxPos, ok := cand.byID[itemID]; ok {
-				sh = cand
-				pos = idxPos
-				found = true
-				break
+		findInActive := func(itemID int64) (*libraryShard, int32, bool) {
+			for _, cand := range activeShards {
+				if idxPos, ok := cand.byID[itemID]; ok {
+					return cand, idxPos, true
+				}
 			}
+			return nil, 0, false
 		}
-		if !found {
-			continue
-		}
-		it := sh.items[pos]
-		if !access.AllowsItem(&it) {
-			continue
-		}
-		if st.PositionMS > 0 && !st.Watched && it.Kind.IsPlayable() {
-			it.UserState = st
-			res.Resume = append(res.Resume, it)
-		}
-		if st.Watched && it.Kind == KindEpisode && it.SeriesID != 0 {
-			watchedSeries[it.SeriesID] = seriesRef{shard: sh, seriesID: it.SeriesID}
-		}
+
+		u.withReadLock(func(userStates map[int64]UserItemSummary, resumeIDs, watchedIDs map[int64]struct{}) {
+			// 2. Resume: iterate only active in-progress items (PositionMS > 0 && !Watched).
+			for itemID := range resumeIDs {
+				sh, pos, found := findInActive(itemID)
+				if !found {
+					continue
+				}
+				it := sh.items[pos]
+				if !it.Kind.IsPlayable() || !access.AllowsItem(&it) {
+					continue
+				}
+				st := userStates[itemID]
+				if st.PositionMS > 0 && !st.Watched {
+					it.UserState = st
+					res.Resume = append(res.Resume, it)
+				}
+			}
+
+			// 3. NextUp: collect series with at least one watched episode from watchedIDs.
+			watchedSeries := make(map[int64]seriesRef)
+			for itemID := range watchedIDs {
+				sh, pos, found := findInActive(itemID)
+				if !found {
+					continue
+				}
+				it := &sh.items[pos]
+				if it.Kind != KindEpisode || it.SeriesID == 0 || !access.AllowsItem(it) {
+					continue
+				}
+				watchedSeries[it.SeriesID] = seriesRef{shard: sh, seriesID: it.SeriesID}
+			}
+
+			for _, ref := range watchedSeries {
+				sh := ref.shard
+				seriesPos, ok := sh.byID[ref.seriesID]
+				if !ok {
+					continue
+				}
+				if !access.AllowsItem(&sh.items[seriesPos]) {
+					continue
+				}
+				eps := sh.episodesBySeries[ref.seriesID]
+				if len(eps) == 0 {
+					continue
+				}
+
+				lastWatchedIdx := -1
+				var seriesLastPlayed int64
+				for i, epPos := range eps {
+					epID := sh.items[epPos].ID
+					st, ok := userStates[epID]
+					if !ok || !st.Watched {
+						continue
+					}
+					if lastWatchedIdx == -1 ||
+						st.LastPlayedUnix > seriesLastPlayed ||
+						(st.LastPlayedUnix == seriesLastPlayed && i > lastWatchedIdx) {
+						lastWatchedIdx = i
+						seriesLastPlayed = st.LastPlayedUnix
+					}
+				}
+				if lastWatchedIdx < 0 {
+					continue
+				}
+
+				for i := lastWatchedIdx + 1; i < len(eps); i++ {
+					ep := sh.items[eps[i]]
+					if !access.AllowsItem(&ep) {
+						continue
+					}
+					epSt := userStates[ep.ID]
+					if epSt.Watched {
+						continue
+					}
+					// If the next episode is already in progress, it belongs in Resume rather than duplicating in NextUp.
+					if epSt.PositionMS > 0 {
+						break
+					}
+					epSt.LastPlayedUnix = seriesLastPlayed
+					ep.UserState = epSt
+					res.NextUp = append(res.NextUp, ep)
+					break
+				}
+			}
+		})
 	}
 
-	sort.Slice(res.Resume, func(i, j int) bool {
-		if res.Resume[i].UserState.LastPlayedUnix != res.Resume[j].UserState.LastPlayedUnix {
-			return res.Resume[i].UserState.LastPlayedUnix > res.Resume[j].UserState.LastPlayedUnix
-		}
-		return res.Resume[i].ID > res.Resume[j].ID
-	})
+	sortResume(res.Resume)
 	if len(res.Resume) > limit {
 		res.Resume = res.Resume[:limit]
 	}
 
-	// 3. NextUp: for each series with watched episodes, pick the next unwatched,
-	// non-in-progress episode after the most recently watched episode and stamp
-	// UserState.LastPlayedUnix with the series' last-played timestamp.
-	for _, ref := range watchedSeries {
-		sh := ref.shard
-		seriesPos, ok := sh.byID[ref.seriesID]
-		if !ok {
-			continue
-		}
-		if !access.AllowsItem(&sh.items[seriesPos]) {
-			continue
-		}
-		eps := sh.episodesBySeries[ref.seriesID]
-		if len(eps) == 0 {
-			continue
-		}
-
-		lastWatchedIdx := -1
-		var seriesLastPlayed int64
-		for i, epPos := range eps {
-			epID := sh.items[epPos].ID
-			st, ok := userStates[epID]
-			if !ok || !st.Watched {
-				continue
-			}
-			if lastWatchedIdx == -1 ||
-				st.LastPlayedUnix > seriesLastPlayed ||
-				(st.LastPlayedUnix == seriesLastPlayed && i > lastWatchedIdx) {
-				lastWatchedIdx = i
-				seriesLastPlayed = st.LastPlayedUnix
-			}
-		}
-		if lastWatchedIdx < 0 {
-			continue
-		}
-
-		for i := lastWatchedIdx + 1; i < len(eps); i++ {
-			ep := sh.items[eps[i]]
-			if !access.AllowsItem(&ep) {
-				continue
-			}
-			epSt := userStates[ep.ID]
-			if epSt.Watched {
-				continue
-			}
-			// If the next episode is already in progress, it belongs in Resume rather than duplicating in NextUp.
-			if epSt.PositionMS > 0 {
-				break
-			}
-			epSt.LastPlayedUnix = seriesLastPlayed
-			ep.UserState = epSt
-			res.NextUp = append(res.NextUp, ep)
-			break
-		}
-	}
-
-	sort.Slice(res.NextUp, func(i, j int) bool {
-		if res.NextUp[i].UserState.LastPlayedUnix != res.NextUp[j].UserState.LastPlayedUnix {
-			return res.NextUp[i].UserState.LastPlayedUnix > res.NextUp[j].UserState.LastPlayedUnix
-		}
-		if res.NextUp[i].SeriesID != res.NextUp[j].SeriesID {
-			return res.NextUp[i].SeriesID < res.NextUp[j].SeriesID
-		}
-		return res.NextUp[i].ID < res.NextUp[j].ID
-	})
+	sortNextUp(res.NextUp)
 	if len(res.NextUp) > limit {
 		res.NextUp = res.NextUp[:limit]
 	}
@@ -313,7 +329,91 @@ func (s *Service) Home(ctx context.Context, access UserAccess, limit int) (HomeR
 		res.Latest[i] = it
 	}
 
+	// 5. Degraded-shard fallback: query Repository for authorized degraded/unloaded
+	// libraries and merge into Resume, NextUp, and Latest.
+	if len(degradedLibIDs) > 0 && s.repo != nil {
+		if fallbackRepo, ok := s.repo.(HomeFallbackRepository); ok {
+			fbResume, fbNextUp, fbLatest, err := fallbackRepo.QueryHomeFallback(ctx, access, degradedLibIDs, limit)
+			if err != nil {
+				return HomeResult{}, err
+			}
+			if len(fbResume) > 0 {
+				if u != nil {
+					filtered := fbResume[:0]
+					for _, it := range fbResume {
+						if st, ok := u.getState(it.ID); ok {
+							if st.Watched || st.PositionMS == 0 {
+								continue
+							}
+							if st.LastPlayedUnix >= it.UserState.LastPlayedUnix {
+								it.UserState = st
+							}
+						}
+						filtered = append(filtered, it)
+					}
+					fbResume = filtered
+				}
+				res.Resume = append(res.Resume, fbResume...)
+				sortResume(res.Resume)
+				if len(res.Resume) > limit {
+					res.Resume = res.Resume[:limit]
+				}
+			}
+			if len(fbNextUp) > 0 {
+				res.NextUp = append(res.NextUp, fbNextUp...)
+				sortNextUp(res.NextUp)
+				if len(res.NextUp) > limit {
+					res.NextUp = res.NextUp[:limit]
+				}
+			}
+			if len(fbLatest) > 0 {
+				if u != nil {
+					for i := range fbLatest {
+						if st, ok := u.getState(fbLatest[i].ID); ok {
+							fbLatest[i].UserState = st
+						}
+					}
+				}
+				res.Latest = append(res.Latest, fbLatest...)
+				sortLatest(res.Latest)
+				if len(res.Latest) > limit {
+					res.Latest = res.Latest[:limit]
+				}
+			}
+		}
+	}
+
 	return res, nil
+}
+
+func sortResume(items []ItemSummary) {
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].UserState.LastPlayedUnix != items[j].UserState.LastPlayedUnix {
+			return items[i].UserState.LastPlayedUnix > items[j].UserState.LastPlayedUnix
+		}
+		return items[i].ID > items[j].ID
+	})
+}
+
+func sortNextUp(items []ItemSummary) {
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].UserState.LastPlayedUnix != items[j].UserState.LastPlayedUnix {
+			return items[i].UserState.LastPlayedUnix > items[j].UserState.LastPlayedUnix
+		}
+		if items[i].SeriesID != items[j].SeriesID {
+			return items[i].SeriesID < items[j].SeriesID
+		}
+		return items[i].ID < items[j].ID
+	})
+}
+
+func sortLatest(items []ItemSummary) {
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].AddedAtUnix != items[j].AddedAtUnix {
+			return items[i].AddedAtUnix > items[j].AddedAtUnix
+		}
+		return items[i].ID > items[j].ID
+	})
 }
 
 // BrowseLibrary returns a sorted, paginated slice of items in libraryID.

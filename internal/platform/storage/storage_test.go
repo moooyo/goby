@@ -214,6 +214,63 @@ func runBackendSuite(t *testing.T, b Backend, fixtures map[string][]byte) {
 		t.Errorf("Walk traversal prefix err = %v, want ErrInvalidPath", err)
 	}
 
+	// 2b. StreamWalker.WalkStream must produce the exact same ordered FileEntry sequence as paginated Walk.
+	if sw, ok := b.(StreamWalker); ok {
+		collectWalk := func(prefix string) []FileEntry {
+			t.Helper()
+			var out []FileEntry
+			cursor := ""
+			for {
+				page, err := b.Walk(ctx, prefix, cursor, 2)
+				if err != nil {
+					t.Fatalf("Walk(prefix=%q): %v", prefix, err)
+				}
+				out = append(out, page.Entries...)
+				if page.Done {
+					break
+				}
+				cursor = page.NextCursor
+			}
+			return out
+		}
+
+		for _, prefix := range []string{"", "movies", "movies/", "movies/2024/one.mkv", "nonexistent/prefix"} {
+			wantEntries := collectWalk(prefix)
+			var gotEntries []FileEntry
+			if err := sw.WalkStream(ctx, prefix, func(e FileEntry) error {
+				gotEntries = append(gotEntries, e)
+				return nil
+			}); err != nil {
+				t.Fatalf("WalkStream(prefix=%q): %v", prefix, err)
+			}
+			if !slices.Equal(gotEntries, wantEntries) {
+				t.Errorf("WalkStream(prefix=%q) = %+v, want %+v", prefix, gotEntries, wantEntries)
+			}
+		}
+
+		// Invalid prefix rejected.
+		if err := sw.WalkStream(ctx, "../escape", func(FileEntry) error { return nil }); !errors.Is(err, ErrInvalidPath) {
+			t.Errorf("WalkStream traversal prefix err = %v, want ErrInvalidPath", err)
+		}
+
+		// Early-stop error terminates walk immediately and propagates the error.
+		errStop := errors.New("stop-early")
+		var visited []string
+		err := sw.WalkStream(ctx, "", func(e FileEntry) error {
+			visited = append(visited, e.RelPath)
+			if len(visited) == 3 {
+				return errStop
+			}
+			return nil
+		})
+		if !errors.Is(err, errStop) {
+			t.Errorf("WalkStream early stop err = %v, want %v", err, errStop)
+		}
+		if !slices.Equal(visited, wantAll[:3]) {
+			t.Errorf("WalkStream early stop visited %v, want %v", visited, wantAll[:3])
+		}
+	}
+
 	// 3. Stat tests.
 	entry, err := b.Stat(ctx, "movies/2024/one.mkv")
 	if err != nil {
@@ -329,6 +386,11 @@ func runBackendSuite(t *testing.T, b Backend, fixtures map[string][]byte) {
 	if _, err := b.Walk(canceledCtx, "", "", 10); !errors.Is(err, context.Canceled) {
 		t.Errorf("Walk canceled err = %v, want context.Canceled", err)
 	}
+	if sw, ok := b.(StreamWalker); ok {
+		if err := sw.WalkStream(canceledCtx, "", func(FileEntry) error { return nil }); !errors.Is(err, context.Canceled) {
+			t.Errorf("WalkStream canceled err = %v, want context.Canceled", err)
+		}
+	}
 	if _, err := b.Stat(canceledCtx, "a.txt"); !errors.Is(err, context.Canceled) {
 		t.Errorf("Stat canceled err = %v, want context.Canceled", err)
 	}
@@ -351,6 +413,11 @@ func runBackendSuite(t *testing.T, b Backend, fixtures map[string][]byte) {
 	}
 	if _, err := b.Walk(ctx, "", "", 10); !errors.Is(err, os.ErrClosed) {
 		t.Errorf("Walk after Close err = %v, want os.ErrClosed", err)
+	}
+	if sw, ok := b.(StreamWalker); ok {
+		if err := sw.WalkStream(ctx, "", func(FileEntry) error { return nil }); !errors.Is(err, os.ErrClosed) {
+			t.Errorf("WalkStream after Close err = %v, want os.ErrClosed", err)
+		}
 	}
 }
 
@@ -427,6 +494,9 @@ func TestPOSIXBackendSymlinkConfinement(t *testing.T) {
 	if _, err := b.Walk(ctx, "escape_dir", "", 10); !errors.Is(err, ErrOutsideRoot) {
 		t.Errorf("Walk(prefix=escape_dir) err = %v, want ErrOutsideRoot", err)
 	}
+	if err := b.WalkStream(ctx, "escape_dir", func(FileEntry) error { return nil }); !errors.Is(err, ErrOutsideRoot) {
+		t.Errorf("WalkStream(prefix=escape_dir) err = %v, want ErrOutsideRoot", err)
+	}
 
 	// Valid in-root symlink works.
 	rc, err := b.OpenRange(ctx, "alias.mkv", 0, 0)
@@ -458,6 +528,18 @@ func TestPOSIXBackendSymlinkConfinement(t *testing.T) {
 	want := []string{"alias.mkv", "movies/legit.mkv"}
 	if !slices.Equal(got, want) {
 		t.Errorf("Walk with symlinks = %v, want %v", got, want)
+	}
+
+	// WalkStream skips escaping, dangling, and cyclic symlinks identically to Walk.
+	var gotStream []string
+	if err := b.WalkStream(ctx, "", func(e FileEntry) error {
+		gotStream = append(gotStream, e.RelPath)
+		return nil
+	}); err != nil {
+		t.Fatalf("WalkStream with symlinks failed: %v", err)
+	}
+	if !slices.Equal(gotStream, want) {
+		t.Errorf("WalkStream with symlinks = %v, want %v", gotStream, want)
 	}
 }
 
@@ -516,6 +598,10 @@ func TestMemoryBackendMutationAndConcurrency(t *testing.T) {
 					_ = b.Put("concurrent/file.mkv", []byte("payload-data"), int64(i+1), "etag")
 				} else {
 					_, _ = b.Walk(ctx, "", "", 2)
+					_ = b.WalkStream(ctx, "", func(e FileEntry) error {
+						_, _ = b.Stat(ctx, e.RelPath)
+						return nil
+					})
 					_, _ = b.Stat(ctx, "concurrent/file.mkv")
 					if r, err := b.OpenRange(ctx, "concurrent/file.mkv", 0, 7); err == nil {
 						_, _ = io.ReadAll(r)

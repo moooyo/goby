@@ -61,6 +61,9 @@ func BuildAudioCMAFArgs(spec AudioTranscodeSpec) ([]string, error) {
 		"-map", "0:"+strconv.Itoa(spec.AudioStreamIndex),
 	)
 	args = appendAudioEncoderArgs(args, codec, channels, bitrate, sampleRate, threadStr)
+	if spec.StartMS > 0 {
+		args = append(args, "-output_ts_offset", formatMS(spec.StartMS))
+	}
 	args = append(args,
 		"-movflags", cmafMovFlags,
 		"-frag_duration", strconv.FormatInt(segMS*1000, 10),
@@ -184,6 +187,9 @@ func BuildWindowCMAFArgs(spec WindowTranscodeSpec) ([]string, error) {
 		}
 	}
 
+	if spec.StartMS > 0 {
+		args = append(args, "-output_ts_offset", formatMS(spec.StartMS))
+	}
 	args = append(args,
 		"-movflags", cmafMovFlags,
 		"-f", "mp4",
@@ -638,9 +644,6 @@ func appendVideoEncoderArgs(args []string, p videoEncodeParams) []string {
 	threadStr := strconv.Itoa(p.Threads)
 
 	args = append(args, "-c:v", encoder, "-threads:v", threadStr)
-	if p.ClosedGOP {
-		args = append(args, "-bf", "0")
-	}
 	if p.ForceKeyFrameMS > 0 {
 		args = append(args, "-force_key_frames", "expr:gte(t,n_forced*"+formatMS(p.ForceKeyFrameMS)+")")
 	}
@@ -696,11 +699,19 @@ func appendVideoEncoderArgs(args []string, p videoEncodeParams) []string {
 		}
 	}
 
-	args = append(args,
-		"-b:v", strconv.FormatInt(bitrate, 10),
-		"-maxrate", strconv.FormatInt(bitrate, 10),
-		"-bufsize", strconv.FormatInt(bitrate*2, 10),
-	)
+	if (p.EncodeBackend == BackendSoftware || p.EncodeBackend == "") && (p.Codec == "h264" || p.Codec == "hevc") {
+		args = append(args,
+			"-crf", "21",
+			"-maxrate", strconv.FormatInt(bitrate, 10),
+			"-bufsize", strconv.FormatInt(bitrate*2, 10),
+		)
+	} else {
+		args = append(args,
+			"-b:v", strconv.FormatInt(bitrate, 10),
+			"-maxrate", strconv.FormatInt(bitrate, 10),
+			"-bufsize", strconv.FormatInt(bitrate*2, 10),
+		)
+	}
 	return args
 }
 

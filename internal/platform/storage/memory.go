@@ -3,6 +3,7 @@ package storage
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -12,7 +13,10 @@ import (
 	"sync/atomic"
 )
 
-var _ Backend = (*MemoryBackend)(nil)
+var (
+	_ Backend      = (*MemoryBackend)(nil)
+	_ StreamWalker = (*MemoryBackend)(nil)
+)
 
 type memoryFile struct {
 	data    []byte
@@ -272,6 +276,79 @@ func (b *MemoryBackend) Walk(ctx context.Context, prefix, cursor string, pageSiz
 			Done:    true,
 		}, nil
 	}
+}
+
+// WalkStream enumerates stored files matching prefix in deterministic UTF-8
+// lexical order in a single pass without holding the backend lock during fn.
+func (b *MemoryBackend) WalkStream(ctx context.Context, prefix string, fn func(FileEntry) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if fn == nil {
+		return errors.New("storage: nil walk callback")
+	}
+
+	cleanPrefix, err := cleanWalkPrefix(prefix)
+	if err != nil {
+		return err
+	}
+
+	var prefixSlash string
+	if cleanPrefix != "" {
+		prefixSlash = cleanPrefix + "/"
+	}
+
+	var snapshot []FileEntry
+	for {
+		b.mu.RLock()
+		if b.closed {
+			b.mu.RUnlock()
+			return os.ErrClosed
+		}
+		if b.dirty {
+			b.mu.RUnlock()
+			if err := b.rebuildSortedKeys(); err != nil {
+				return err
+			}
+			continue
+		}
+
+		startIdx := 0
+		if cleanPrefix != "" {
+			startIdx, _ = slices.BinarySearch(b.sortedKeys, cleanPrefix)
+		}
+		snapshot = make([]FileEntry, 0, len(b.sortedKeys)-startIdx)
+		for i := startIdx; i < len(b.sortedKeys); i++ {
+			k := b.sortedKeys[i]
+			if cleanPrefix != "" {
+				if !matchesPrefix(k, cleanPrefix) {
+					if k > prefixSlash {
+						break
+					}
+					continue
+				}
+			}
+			f := b.files[k]
+			snapshot = append(snapshot, FileEntry{
+				RelPath: k,
+				Size:    int64(len(f.data)),
+				MtimeNS: f.mtimeNS,
+				ETag:    f.etag,
+			})
+		}
+		b.mu.RUnlock()
+		break
+	}
+
+	for _, entry := range snapshot {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := fn(entry); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (b *MemoryBackend) lookupFileData(clean string) ([]byte, error) {

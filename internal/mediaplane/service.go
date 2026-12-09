@@ -21,9 +21,10 @@ import (
 )
 
 const (
-	defaultIndexCacheMaxItems = 256
-	defaultIndexCacheMaxBytes = 128 << 20 // 128 MiB
-	defaultRetryAfterSeconds  = 2
+	defaultIndexCacheMaxItems      = 256
+	defaultIndexCacheMaxBytes      = 128 << 20 // 128 MiB
+	defaultTranscodeSpecCacheItems = 4096
+	defaultRetryAfterSeconds       = 2
 
 	contentTypeHLS        = "application/vnd.apple.mpegurl"
 	contentTypeMP4Video   = "video/mp4"
@@ -61,6 +62,7 @@ type Service struct {
 	gridMS      int64
 	now         func() time.Time
 	indexCache  *mediaIndexCache
+	specCache   *transcodeSpecCache
 }
 
 // NewService constructs a Service with bounded index caching and segment storage.
@@ -94,7 +96,27 @@ func NewService(cfg Config) (*Service, error) {
 		gridMS:      gridMS,
 		now:         nowFn,
 		indexCache:  newMediaIndexCache(cfg.IndexCacheMaxItems, cfg.IndexCacheMaxBytes),
+		specCache:   newTranscodeSpecCache(defaultTranscodeSpecCacheItems),
 	}, nil
+}
+
+// RegisterTranscodeSpec caches a structured TranscodeSpec for profileHash in a
+// bounded thread-safe LRU so subsequent Tier 2/3 segment requests propagate
+// exact playback planner dimensions, track indices, bit depth, and tone-mapping.
+func (s *Service) RegisterTranscodeSpec(profileHash string, spec TranscodeSpec) {
+	if s == nil || s.specCache == nil || strings.TrimSpace(profileHash) == "" {
+		return
+	}
+	s.specCache.put(profileHash, spec)
+}
+
+// LookupTranscodeSpec returns the structured TranscodeSpec registered for
+// profileHash, if still present in the bounded cache.
+func (s *Service) LookupTranscodeSpec(profileHash string) (TranscodeSpec, bool) {
+	if s == nil || s.specCache == nil || strings.TrimSpace(profileHash) == "" {
+		return TranscodeSpec{}, false
+	}
+	return s.specCache.get(profileHash)
 }
 
 // AuthorizeRequest validates the stateless HMAC capability ticket in r's query
@@ -409,6 +431,9 @@ func (s *Service) ServeHybridMaster(ctx context.Context, w http.ResponseWriter, 
 	}
 
 	targetAudioCodec := inferHybridAudioCodecString(profile)
+	if spec, ok := s.LookupTranscodeSpec(profile); ok && spec.AudioCodec != "" {
+		targetAudioCodec = inferHybridAudioCodecString(spec.AudioCodec)
+	}
 	audioRenditions := make([]cmaf.AudioRendition, 0, max(1, len(asset.AudioTracks)))
 	if len(asset.AudioTracks) > 0 {
 		for i, tr := range asset.AudioTracks {
@@ -452,7 +477,7 @@ func (s *Service) ServeHybridMaster(ctx context.Context, w http.ResponseWriter, 
 			Width:        int(cached.index.VideoTrack.Width),
 			Height:       int(cached.index.VideoTrack.Height),
 			Codec:        cached.videoCodec,
-			URI:          fmt.Sprintf("/media/v1/assets/%d/remux/video/main.m3u8", assetID),
+			URI:          resolveHybridVideoURI(r, assetID, profile),
 		},
 		Audio: audioRenditions,
 		Query: ticketQueryOnly(rawQuery),
@@ -550,7 +575,12 @@ func (s *Service) ServeHybridAudioSegment(
 		if s.transcoder == nil {
 			return nil, ErrNoTranscoder
 		}
-		return s.transcoder.EnsureSegment(computeCtx, TranscodeRequest{
+		var specPtr *TranscodeSpec
+		if spec, ok := s.LookupTranscodeSpec(profile); ok {
+			specCopy := spec
+			specPtr = &specCopy
+		}
+		req := TranscodeRequest{
 			Mode:          TranscodeModeAudioCMAF,
 			Asset:         asset,
 			Backend:       backend,
@@ -562,7 +592,19 @@ func (s *Service) ServeHybridAudioSegment(
 			GridMS:        s.gridMS,
 			StartMS:       startMS,
 			DurationMS:    durMS,
-		})
+			Spec:          specPtr,
+		}
+		if isCMAFIndexableContainer(asset.Container, asset.RelPath) {
+			if cached, idxErr := s.getOrLoadIndex(computeCtx, asset, backend); idxErr == nil && len(cached.segments) > 0 {
+				if audioPos := findAudioTrackPos(cached.index, audioIdx); audioPos >= 0 {
+					req.DemuxInputFormat = "mp4"
+					req.DemuxWindowReader = func(readCtx context.Context, winStartMS, winMS int64) (io.ReadCloser, error) {
+						return s.streamDemuxWindow(readCtx, asset, backend, cached, false, audioPos, winStartMS, winMS)
+					}
+				}
+			}
+		}
+		return s.transcoder.EnsureSegment(computeCtx, req)
 	})
 	if err != nil {
 		return err
@@ -643,19 +685,51 @@ func (s *Service) ServeTranscodeSegment(
 		if s.transcoder == nil {
 			return nil, ErrNoTranscoder
 		}
-		return s.transcoder.EnsureSegment(computeCtx, TranscodeRequest{
+		var specPtr *TranscodeSpec
+		if spec, ok := s.LookupTranscodeSpec(profile); ok {
+			specCopy := spec
+			specPtr = &specCopy
+		}
+		audioIdx := defaultAudioTrackIndex(asset)
+		if specPtr != nil && specPtr.SelectedAudioIdx >= 0 && hasAudioTrackIndex(asset, specPtr.SelectedAudioIdx) {
+			audioIdx = specPtr.SelectedAudioIdx
+		}
+		req := TranscodeRequest{
 			Mode:          TranscodeModeWindowCMAF,
 			Asset:         asset,
 			Backend:       backend,
 			Claims:        claims,
 			ProfileHash:   profile,
 			Track:         "muxed",
-			AudioTrackIdx: defaultAudioTrackIndex(asset),
+			AudioTrackIdx: audioIdx,
 			SegmentIndex:  segIndex,
 			GridMS:        s.gridMS,
 			StartMS:       startMS,
 			DurationMS:    durMS,
-		})
+			Spec:          specPtr,
+		}
+		needsEmbeddedSub := specPtr != nil && specPtr.BurnSubtitleIdx >= 0 && !isExternalSubtitleIndex(asset, specPtr.BurnSubtitleIdx)
+		if !needsEmbeddedSub && isCMAFIndexableContainer(asset.Container, asset.RelPath) {
+			if cached, idxErr := s.getOrLoadIndex(computeCtx, asset, backend); idxErr == nil && cached.index.VideoTrack != nil && len(cached.segments) > 0 {
+				audioPos := -1
+				canDemux := true
+				if audioIdx >= 0 {
+					audioPos = findAudioTrackPos(cached.index, audioIdx)
+					if audioPos < 0 {
+						canDemux = false
+					}
+				} else if len(asset.AudioTracks) > 0 {
+					canDemux = false
+				}
+				if canDemux {
+					req.DemuxInputFormat = "mp4"
+					req.DemuxWindowReader = func(readCtx context.Context, winStartMS, winMS int64) (io.ReadCloser, error) {
+						return s.streamDemuxWindow(readCtx, asset, backend, cached, true, audioPos, winStartMS, winMS)
+					}
+				}
+			}
+		}
+		return s.transcoder.EnsureSegment(computeCtx, req)
 	})
 	if err != nil {
 		return err
@@ -1250,4 +1324,330 @@ func (c *mediaIndexCache) getOrLoad(
 	c.flightMu.Unlock()
 
 	return val, err
+}
+
+// --- Hybrid relative URI resolution & Demux-at-Edge GOP window streaming ---
+
+func resolveHybridVideoURI(r *http.Request, assetID int64, profile string) string {
+	if r != nil && r.URL != nil && r.URL.Path != "" {
+		p := path.Clean(r.URL.Path)
+		var (
+			base    string
+			matched bool
+		)
+		if prefix, ok := strings.CutSuffix(p, "/hybrid/"+profile+"/master.m3u8"); ok {
+			base = prefix
+			matched = true
+		} else if idx := strings.LastIndex(p, "/hybrid/"); idx >= 0 && strings.HasSuffix(p, "/master.m3u8") {
+			base = p[:idx]
+			matched = true
+		}
+		if matched {
+			if fwd := sanitizeForwardedPrefix(r.Header.Get("X-Forwarded-Prefix")); fwd != "" &&
+				base != fwd && !strings.HasPrefix(base, fwd+"/") {
+				base = fwd + base
+			}
+			candidate := path.Clean(base + "/remux/video/main.m3u8")
+			if cmaf.ValidManifestURI(candidate) {
+				return candidate
+			}
+		}
+	}
+	return fmt.Sprintf("/media/v1/assets/%d/remux/video/main.m3u8", assetID)
+}
+
+func sanitizeForwardedPrefix(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if i := strings.IndexByte(raw, ','); i >= 0 {
+		raw = strings.TrimSpace(raw[:i])
+	}
+	if !strings.HasPrefix(raw, "/") || strings.Contains(raw, "..") {
+		return ""
+	}
+	cleaned := path.Clean(raw)
+	if cleaned == "/" || cleaned == "." || !strings.HasPrefix(cleaned, "/") {
+		return ""
+	}
+	return cleaned
+}
+
+func isCMAFIndexableContainer(container, relPath string) bool {
+	key := strings.ToLower(strings.TrimSpace(container))
+	if key == "" {
+		key = strings.TrimPrefix(strings.ToLower(path.Ext(relPath)), ".")
+	}
+	switch key {
+	case "mp4", "m4v", "mov", "mkv", "matroska", "webm":
+		return true
+	default:
+		return false
+	}
+}
+
+func findAudioTrackPos(idx *cmaf.MultiAudioIndex, containerTrackIdx int) int {
+	if idx == nil || containerTrackIdx < 0 {
+		return -1
+	}
+	for pos, tr := range idx.AudioTracks {
+		if tr.ContainerTrackIndex == containerTrackIdx {
+			return pos
+		}
+	}
+	return -1
+}
+
+func hasAudioTrackIndex(asset AssetMeta, idx int) bool {
+	if len(asset.AudioTracks) == 0 {
+		return false
+	}
+	for _, tr := range asset.AudioTracks {
+		if tr.Index == idx {
+			return true
+		}
+	}
+	return false
+}
+
+func isExternalSubtitleIndex(asset AssetMeta, idx int) bool {
+	for _, sub := range asset.Subtitles {
+		if sub.Index == idx {
+			return sub.IsExternal || sub.BlobKey != ""
+		}
+	}
+	return false
+}
+
+// selectWindowSegments returns the keyframe-aligned natural GOP segments
+// covering [startMS, startMS + windowMS), or [startMS, EOF) when windowMS <= 0.
+func selectWindowSegments(segments []cmaf.SegmentSpec, startMS, windowMS int64) []cmaf.SegmentSpec {
+	if len(segments) == 0 {
+		return nil
+	}
+	if startMS < 0 {
+		startMS = 0
+	}
+	hasEnd := windowMS > 0
+	endMS := startMS + windowMS
+
+	out := make([]cmaf.SegmentSpec, 0, min(len(segments), 8))
+	for _, seg := range segments {
+		if seg.EndMS <= startMS && !(seg.StartMS == startMS && seg.EndMS == startMS) {
+			continue
+		}
+		if hasEnd && seg.StartMS >= endMS {
+			break
+		}
+		out = append(out, seg)
+	}
+	if len(out) == 0 {
+		if startMS < segments[0].StartMS {
+			return segments[:1]
+		}
+		return segments[len(segments)-1:]
+	}
+	return out
+}
+
+// openDemuxWindowStream opens a bounded fMP4 GOP window stream covering
+// [startMS, startMS + windowMS) (or [startMS, EOF) when windowMS <= 0) for an
+// indexable MP4/MKV asset so FFmpeg only reads the requested GOP window.
+func (s *Service) openDemuxWindowStream(
+	ctx context.Context,
+	asset AssetMeta,
+	backend storage.Backend,
+	audioTrackIdx int,
+	startMS, windowMS int64,
+) (io.ReadCloser, error) {
+	if !isCMAFIndexableContainer(asset.Container, asset.RelPath) {
+		return nil, cmaf.ErrUnsupported
+	}
+	cached, err := s.getOrLoadIndex(ctx, asset, backend)
+	if err != nil {
+		return nil, err
+	}
+	if cached.index.VideoTrack == nil || len(cached.segments) == 0 {
+		return nil, ErrTrackNotFound
+	}
+	audioPos := -1
+	if audioTrackIdx >= 0 {
+		audioPos = findAudioTrackPos(cached.index, audioTrackIdx)
+		if audioPos < 0 {
+			return nil, cmaf.ErrUnsupported
+		}
+	} else if len(asset.AudioTracks) > 0 {
+		return nil, cmaf.ErrUnsupported
+	}
+	return s.streamDemuxWindow(ctx, asset, backend, cached, true, audioPos, startMS, windowMS)
+}
+
+func (s *Service) streamDemuxWindow(
+	ctx context.Context,
+	asset AssetMeta,
+	backend storage.Backend,
+	cached *cachedMediaIndex,
+	includeVideo bool,
+	audioPos int,
+	startMS, windowMS int64,
+) (io.ReadCloser, error) {
+	if cached == nil || cached.index == nil || len(cached.segments) == 0 {
+		return nil, ErrInvalidSegment
+	}
+	if includeVideo && cached.index.VideoTrack == nil {
+		return nil, ErrTrackNotFound
+	}
+	if !includeVideo && (audioPos < 0 || audioPos >= len(cached.index.AudioTracks)) {
+		return nil, ErrTrackNotFound
+	}
+
+	selected := selectWindowSegments(cached.segments, startMS, windowMS)
+	if len(selected) == 0 {
+		return nil, ErrInvalidSegment
+	}
+
+	var (
+		initBytes []byte
+		err       error
+	)
+	switch {
+	case includeVideo && audioPos >= 0:
+		vCfg := *cached.index.VideoTrack
+		vCfg.TrackID = 1
+		aCfg := cached.index.AudioTracks[audioPos].Config
+		aCfg.TrackID = 2
+		initBytes, err = cmaf.BuildInitSegment([]cmaf.TrackConfig{vCfg, aCfg})
+	case includeVideo:
+		initBytes, err = cached.index.BuildVideoInitSegment()
+	default:
+		initBytes, err = cached.index.BuildAudioInitSegment(audioPos)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	ra, _, err := backend.OpenReaderAt(ctx, asset.RelPath)
+	if err != nil {
+		return nil, mapStorageError(err)
+	}
+
+	pr, pw := io.Pipe()
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = pw.CloseWithError(ctx.Err())
+		case <-done:
+		}
+	}()
+
+	go func() {
+		defer close(done)
+		defer func() { _ = ra.Close() }()
+
+		if _, wErr := pw.Write(initBytes); wErr != nil {
+			_ = pw.CloseWithError(wErr)
+			return
+		}
+
+		for i, seg := range selected {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				_ = pw.CloseWithError(ctxErr)
+				return
+			}
+			seq := uint32(i + 1)
+			var (
+				segBytes []byte
+				segErr   error
+			)
+			switch {
+			case includeVideo && audioPos >= 0:
+				vTr, vErr := cached.index.ReadVideoSegment(ra, seg)
+				if vErr != nil {
+					_ = pw.CloseWithError(vErr)
+					return
+				}
+				vTr.TrackID = 1
+				tracks := make([]cmaf.SegmentTrack, 0, 2)
+				tracks = append(tracks, vTr)
+				if aTr, aErr := cached.index.ReadAudioSegment(ra, audioPos, seg); aErr == nil && len(aTr.Samples) > 0 {
+					aTr.TrackID = 2
+					tracks = append(tracks, aTr)
+				}
+				segBytes, segErr = cmaf.BuildMediaSegment(seq, tracks)
+			case includeVideo:
+				segBytes, segErr = cached.index.BuildVideoMediaSegment(ra, seq, seg)
+			default:
+				segBytes, segErr = cached.index.BuildAudioMediaSegment(ra, audioPos, seq, seg)
+			}
+			if segErr != nil {
+				_ = pw.CloseWithError(segErr)
+				return
+			}
+			if _, wErr := pw.Write(segBytes); wErr != nil {
+				_ = pw.CloseWithError(wErr)
+				return
+			}
+		}
+		_ = pw.Close()
+	}()
+
+	return pr, nil
+}
+
+// --- Bounded LRU cache for structured TranscodeSpec entries ---
+
+type transcodeSpecEntry struct {
+	key  string
+	spec TranscodeSpec
+}
+
+type transcodeSpecCache struct {
+	maxItems int
+	mu       sync.Mutex
+	items    map[string]*list.Element
+	lru      *list.List
+}
+
+func newTranscodeSpecCache(maxItems int) *transcodeSpecCache {
+	if maxItems <= 0 {
+		maxItems = defaultTranscodeSpecCacheItems
+	}
+	return &transcodeSpecCache{
+		maxItems: maxItems,
+		items:    make(map[string]*list.Element),
+		lru:      list.New(),
+	}
+}
+
+func (c *transcodeSpecCache) put(key string, spec TranscodeSpec) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.items[key]; ok {
+		el.Value.(*transcodeSpecEntry).spec = spec
+		c.lru.MoveToFront(el)
+		return
+	}
+	el := c.lru.PushFront(&transcodeSpecEntry{key: key, spec: spec})
+	c.items[key] = el
+	for c.lru.Len() > c.maxItems {
+		victim := c.lru.Back()
+		if victim == nil {
+			break
+		}
+		delete(c.items, victim.Value.(*transcodeSpecEntry).key)
+		c.lru.Remove(victim)
+	}
+}
+
+func (c *transcodeSpecCache) get(key string) (TranscodeSpec, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	el, ok := c.items[key]
+	if !ok {
+		return TranscodeSpec{}, false
+	}
+	c.lru.MoveToFront(el)
+	return el.Value.(*transcodeSpecEntry).spec, true
 }

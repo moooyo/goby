@@ -12,7 +12,10 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-var _ Repository = (*PGRepository)(nil)
+var (
+	_ Repository             = (*PGRepository)(nil)
+	_ HomeFallbackRepository = (*PGRepository)(nil)
+)
 
 // PGRepository implements Repository against Goby's RFC v1.2 normalized PostgreSQL 17 schema.
 type PGRepository struct {
@@ -651,6 +654,379 @@ func (r *PGRepository) QueryLibraryFallback(
 		return nil, 0, err
 	}
 	return items, total, nil
+}
+
+// QueryHomeFallback serves Home Resume, NextUp, and Latest sections directly from
+// PostgreSQL 17 for degraded or unloaded libraries while enforcing UserAccess RBAC.
+func (r *PGRepository) QueryHomeFallback(
+	ctx context.Context,
+	access UserAccess,
+	libraryIDs []int64,
+	limit int,
+) (resume []ItemSummary, nextUp []ItemSummary, latest []ItemSummary, err error) {
+	if err := r.ensurePool(); err != nil {
+		return nil, nil, nil, err
+	}
+	if limit <= 0 || len(libraryIDs) == 0 {
+		return nil, nil, nil, nil
+	}
+
+	allowedLibs := make([]int64, 0, len(libraryIDs))
+	for _, id := range libraryIDs {
+		if access.AllowsLibrary(id) {
+			allowedLibs = append(allowedLibs, id)
+		}
+	}
+	if len(allowedLibs) == 0 {
+		return nil, nil, nil, nil
+	}
+
+	if access.UserID != 0 {
+		resume, err = r.queryHomeResume(ctx, access, allowedLibs, limit)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		nextUp, err = r.queryHomeNextUp(ctx, access, allowedLibs, limit)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	latest, err = r.queryHomeLatest(ctx, access, allowedLibs, limit)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return resume, nextUp, latest, nil
+}
+
+func (r *PGRepository) queryHomeResume(ctx context.Context, access UserAccess, libraryIDs []int64, limit int) ([]ItemSummary, error) {
+	var args []any
+	addArg := func(v any) string {
+		args = append(args, v)
+		return fmt.Sprintf("$%d", len(args))
+	}
+
+	userArg := addArg(access.UserID)
+	libsArg := addArg(libraryIDs)
+	var conds []string
+	conds = append(conds,
+		fmt.Sprintf("uis.user_id = %s", userArg),
+		"uis.position_ms > 0",
+		"NOT uis.watched",
+		"ci.kind IN ('movie', 'episode', 'track', 'other')",
+		fmt.Sprintf("ci.library_id = ANY(%s)", libsArg),
+	)
+	if access.MaxParentalRating != nil {
+		p := addArg(*access.MaxParentalRating)
+		conds = append(conds, fmt.Sprintf("(ci.parental_rating IS NULL OR ci.parental_rating <= %s)", p))
+	}
+	if len(access.BlockedTags) > 0 {
+		p := addArg(access.BlockedTags)
+		conds = append(conds, fmt.Sprintf("NOT (COALESCE(cm.tags, '{}') && %s::text[])", p))
+	}
+	limitArg := addArg(limit)
+
+	selectSQL := fmt.Sprintf(`
+		SELECT
+			ci.id,
+			ci.library_id,
+			ci.kind,
+			ci.title,
+			ci.sort_title,
+			ci.original_title,
+			ci.release_year,
+			ci.premiere_date,
+			ci.parental_rating,
+			ci.community_rating,
+			ci.added_at,
+			COALESCE(cm.artwork->>'poster', '') AS poster_blob_key,
+			COALESCE(cm.artwork->>'backdrop', '') AS backdrop_blob_key,
+			COALESCE(dur.duration_ms, 0) AS duration_ms,
+			co.series_id,
+			co.parent_id,
+			co.group_num,
+			co.item_num,
+			COALESCE(cm.tags, '{}') AS tags,
+			uis.watched,
+			uis.position_ms,
+			uis.play_count,
+			uis.favorite,
+			uis.last_played_at
+		FROM user_item_state uis
+		JOIN catalog_items ci ON ci.id = uis.item_id
+		JOIN libraries l ON l.id = ci.library_id
+		LEFT JOIN catalog_orderings co
+			ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
+		LEFT JOIN catalog_metadata cm
+			ON cm.item_id = ci.id
+		LEFT JOIN LATERAL (
+			SELECT COALESCE(SUM(ma.duration_ms), 0)::bigint AS duration_ms
+			FROM media_versions mv
+			JOIN media_assets ma
+				ON ma.version_id = mv.id AND ma.status = 'active'
+			WHERE mv.item_id = ci.id
+			GROUP BY mv.id, mv.is_default
+			ORDER BY mv.is_default DESC, mv.id ASC
+			LIMIT 1
+		) dur ON TRUE
+		WHERE %s
+		ORDER BY uis.last_played_at DESC NULLS LAST, ci.id DESC
+		LIMIT %s
+	`, strings.Join(conds, " AND "), limitArg)
+
+	rows, err := r.pool.Query(ctx, selectSQL, args...)
+	if err != nil {
+		return nil, fmt.Errorf("catalog: home fallback resume: %w", err)
+	}
+	defer rows.Close()
+
+	var items []ItemSummary
+	for rows.Next() {
+		it, err := scanItemSummaryWithUserRow(rows)
+		if err != nil {
+			return nil, fmt.Errorf("catalog: scan home fallback resume: %w", err)
+		}
+		items = append(items, it)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+func (r *PGRepository) queryHomeLatest(ctx context.Context, access UserAccess, libraryIDs []int64, limit int) ([]ItemSummary, error) {
+	var args []any
+	addArg := func(v any) string {
+		args = append(args, v)
+		return fmt.Sprintf("$%d", len(args))
+	}
+
+	userArg := addArg(access.UserID)
+	libsArg := addArg(libraryIDs)
+	var conds []string
+	conds = append(conds,
+		fmt.Sprintf("ci.library_id = ANY(%s)", libsArg),
+		"ci.kind <> 'season'",
+	)
+	if access.MaxParentalRating != nil {
+		p := addArg(*access.MaxParentalRating)
+		conds = append(conds, fmt.Sprintf("(ci.parental_rating IS NULL OR ci.parental_rating <= %s)", p))
+	}
+	if len(access.BlockedTags) > 0 {
+		p := addArg(access.BlockedTags)
+		conds = append(conds, fmt.Sprintf("NOT (COALESCE(cm.tags, '{}') && %s::text[])", p))
+	}
+	limitArg := addArg(limit)
+
+	selectSQL := fmt.Sprintf(`
+		SELECT
+			ci.id,
+			ci.library_id,
+			ci.kind,
+			ci.title,
+			ci.sort_title,
+			ci.original_title,
+			ci.release_year,
+			ci.premiere_date,
+			ci.parental_rating,
+			ci.community_rating,
+			ci.added_at,
+			COALESCE(cm.artwork->>'poster', '') AS poster_blob_key,
+			COALESCE(cm.artwork->>'backdrop', '') AS backdrop_blob_key,
+			COALESCE(dur.duration_ms, 0) AS duration_ms,
+			co.series_id,
+			co.parent_id,
+			co.group_num,
+			co.item_num,
+			COALESCE(cm.tags, '{}') AS tags,
+			COALESCE(uis.watched, FALSE),
+			COALESCE(uis.position_ms, 0),
+			COALESCE(uis.play_count, 0),
+			COALESCE(uis.favorite, FALSE),
+			uis.last_played_at
+		FROM catalog_items ci
+		JOIN libraries l ON l.id = ci.library_id
+		LEFT JOIN catalog_orderings co
+			ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
+		LEFT JOIN catalog_metadata cm
+			ON cm.item_id = ci.id
+		LEFT JOIN user_item_state uis
+			ON uis.item_id = ci.id AND uis.user_id = %s
+		LEFT JOIN LATERAL (
+			SELECT COALESCE(SUM(ma.duration_ms), 0)::bigint AS duration_ms
+			FROM media_versions mv
+			JOIN media_assets ma
+				ON ma.version_id = mv.id AND ma.status = 'active'
+			WHERE mv.item_id = ci.id
+			GROUP BY mv.id, mv.is_default
+			ORDER BY mv.is_default DESC, mv.id ASC
+			LIMIT 1
+		) dur ON TRUE
+		WHERE %s
+		ORDER BY ci.added_at DESC, ci.id DESC
+		LIMIT %s
+	`, userArg, strings.Join(conds, " AND "), limitArg)
+
+	rows, err := r.pool.Query(ctx, selectSQL, args...)
+	if err != nil {
+		return nil, fmt.Errorf("catalog: home fallback latest: %w", err)
+	}
+	defer rows.Close()
+
+	var items []ItemSummary
+	for rows.Next() {
+		it, err := scanItemSummaryWithUserRow(rows)
+		if err != nil {
+			return nil, fmt.Errorf("catalog: scan home fallback latest: %w", err)
+		}
+		items = append(items, it)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+func (r *PGRepository) queryHomeNextUp(ctx context.Context, access UserAccess, libraryIDs []int64, limit int) ([]ItemSummary, error) {
+	var args []any
+	addArg := func(v any) string {
+		args = append(args, v)
+		return fmt.Sprintf("$%d", len(args))
+	}
+
+	userArg := addArg(access.UserID)
+	libsArg := addArg(libraryIDs)
+
+	var epAccessConds []string
+	var seriesAccessConds []string
+	if access.MaxParentalRating != nil {
+		p := addArg(*access.MaxParentalRating)
+		epAccessConds = append(epAccessConds, fmt.Sprintf("(ci.parental_rating IS NULL OR ci.parental_rating <= %s)", p))
+		seriesAccessConds = append(seriesAccessConds, fmt.Sprintf("(s.parental_rating IS NULL OR s.parental_rating <= %s)", p))
+	}
+	if len(access.BlockedTags) > 0 {
+		p := addArg(access.BlockedTags)
+		epAccessConds = append(epAccessConds, fmt.Sprintf("NOT (COALESCE(cm.tags, '{}') && %s::text[])", p))
+		seriesAccessConds = append(seriesAccessConds, fmt.Sprintf("NOT (COALESCE(sm.tags, '{}') && %s::text[])", p))
+	}
+	limitArg := addArg(limit)
+
+	epFilterSQL := ""
+	if len(epAccessConds) > 0 {
+		epFilterSQL = " AND " + strings.Join(epAccessConds, " AND ")
+	}
+	seriesFilterSQL := ""
+	if len(seriesAccessConds) > 0 {
+		seriesFilterSQL = " AND " + strings.Join(seriesAccessConds, " AND ")
+	}
+
+	selectSQL := fmt.Sprintf(`
+		WITH last_watched AS (
+			SELECT DISTINCT ON (co.series_id)
+				co.series_id,
+				co.scheme,
+				co.group_num AS last_group_num,
+				co.item_num  AS last_item_num,
+				ci.id        AS last_ep_id,
+				uis.last_played_at AS series_last_played_at
+			FROM user_item_state uis
+			JOIN catalog_items ci ON ci.id = uis.item_id
+			JOIN libraries l ON l.id = ci.library_id
+			JOIN catalog_orderings co
+				ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
+			LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
+			JOIN catalog_items s ON s.id = co.series_id
+			LEFT JOIN catalog_metadata sm ON sm.item_id = s.id
+			WHERE uis.user_id = %s
+			  AND uis.watched = TRUE
+			  AND ci.kind = 'episode'
+			  AND ci.library_id = ANY(%s)
+			  AND co.series_id IS NOT NULL%s%s
+			ORDER BY co.series_id, uis.last_played_at DESC NULLS LAST, co.group_num DESC, co.item_num DESC, ci.id DESC
+		),
+		next_candidate AS (
+			SELECT DISTINCT ON (lw.series_id)
+				ci.id,
+				lw.series_last_played_at,
+				COALESCE(uis.position_ms, 0) AS position_ms
+			FROM last_watched lw
+			JOIN catalog_orderings co
+				ON co.series_id = lw.series_id AND co.scheme = lw.scheme
+			JOIN catalog_items ci ON ci.id = co.item_id
+			LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
+			LEFT JOIN user_item_state uis
+				ON uis.item_id = ci.id AND uis.user_id = %s
+			WHERE ci.kind = 'episode'
+			  AND ci.library_id = ANY(%s)
+			  AND (co.group_num, co.item_num, ci.id) > (lw.last_group_num, lw.last_item_num, lw.last_ep_id)
+			  AND NOT COALESCE(uis.watched, FALSE)%s
+			ORDER BY lw.series_id, co.group_num ASC, co.item_num ASC, ci.id ASC
+		)
+		SELECT
+			ci.id,
+			ci.library_id,
+			ci.kind,
+			ci.title,
+			ci.sort_title,
+			ci.original_title,
+			ci.release_year,
+			ci.premiere_date,
+			ci.parental_rating,
+			ci.community_rating,
+			ci.added_at,
+			COALESCE(cm.artwork->>'poster', '') AS poster_blob_key,
+			COALESCE(cm.artwork->>'backdrop', '') AS backdrop_blob_key,
+			COALESCE(dur.duration_ms, 0) AS duration_ms,
+			co.series_id,
+			co.parent_id,
+			co.group_num,
+			co.item_num,
+			COALESCE(cm.tags, '{}') AS tags,
+			FALSE AS watched,
+			0::bigint AS position_ms,
+			COALESCE(uis.play_count, 0) AS play_count,
+			COALESCE(uis.favorite, FALSE) AS favorite,
+			nc.series_last_played_at
+		FROM next_candidate nc
+		JOIN catalog_items ci ON ci.id = nc.id
+		JOIN libraries l ON l.id = ci.library_id
+		LEFT JOIN catalog_orderings co
+			ON co.item_id = ci.id AND co.scheme = l.default_ordering_scheme
+		LEFT JOIN catalog_metadata cm ON cm.item_id = ci.id
+		LEFT JOIN user_item_state uis
+			ON uis.item_id = ci.id AND uis.user_id = %s
+		LEFT JOIN LATERAL (
+			SELECT COALESCE(SUM(ma.duration_ms), 0)::bigint AS duration_ms
+			FROM media_versions mv
+			JOIN media_assets ma
+				ON ma.version_id = mv.id AND ma.status = 'active'
+			WHERE mv.item_id = ci.id
+			GROUP BY mv.id, mv.is_default
+			ORDER BY mv.is_default DESC, mv.id ASC
+			LIMIT 1
+		) dur ON TRUE
+		WHERE nc.position_ms = 0
+		ORDER BY nc.series_last_played_at DESC NULLS LAST, co.series_id ASC, ci.id ASC
+		LIMIT %s
+	`, userArg, libsArg, epFilterSQL, seriesFilterSQL, userArg, libsArg, epFilterSQL, userArg, limitArg)
+
+	rows, err := r.pool.Query(ctx, selectSQL, args...)
+	if err != nil {
+		return nil, fmt.Errorf("catalog: home fallback next up: %w", err)
+	}
+	defer rows.Close()
+
+	var items []ItemSummary
+	for rows.Next() {
+		it, err := scanItemSummaryWithUserRow(rows)
+		if err != nil {
+			return nil, fmt.Errorf("catalog: scan home fallback next up: %w", err)
+		}
+		items = append(items, it)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 // QueryLongTail executes arbitrary multi-facet queries (genre, tags, person/entity,

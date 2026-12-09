@@ -62,6 +62,15 @@ type SegmentRequest struct {
 	// back to local direct-read or SourceRangeURL for ~5% exotic containers.
 	DemuxWindowReader func(ctx context.Context, startMS int64, windowMS int64) (io.ReadCloser, error)
 
+	// DemuxInputFormat optionally specifies the FFmpeg input format (e.g. "mp4")
+	// used strictly when DemuxWindowReader streams into pipe:0.
+	DemuxInputFormat string
+
+	// DemuxRemapped reports whether DemuxWindowReader emits a single- or dual-track
+	// remuxed fMP4 stream where video is track 0 and audio is track 1 (or track 0
+	// in ModeAudioCMAF), so stream indices are remapped only when using pipe:0.
+	DemuxRemapped bool
+
 	// SourceRangeURL optionally carries a scoped read-only HTTP Range fallback ticket
 	// for ~5% exotic containers dispatched to remote workers.
 	SourceRangeURL string

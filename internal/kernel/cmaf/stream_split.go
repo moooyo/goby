@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"time"
 )
 
@@ -36,11 +37,13 @@ var (
 	ErrStreamMalformed = errors.New("cmaf: malformed fragmented mp4 stream")
 )
 
-// StreamSplitOptions configures resource caps for StreamSplitter.
-// Non-positive caps fall back to package defaults.
+// StreamSplitOptions configures resource caps and canonical timeline rebasing
+// for StreamSplitter. Non-positive caps fall back to package defaults.
 type StreamSplitOptions struct {
 	MaxInitBytes     int64
 	MaxFragmentBytes int64
+	AnchorStartMS    int64
+	StartSequence    uint32
 }
 
 // StreamFragment holds one standalone CMAF/fMP4 media fragment ([styp][sidx]moof+mdat)
@@ -74,13 +77,18 @@ type StreamSplitter struct {
 	r                *bufio.Reader
 	maxInitBytes     int64
 	maxFragmentBytes int64
+	anchorStartMS    int64
+	startSequence    uint32
 
 	initDone bool
 	initSeg  []byte
 	tracks   map[uint32]*streamTrackMeta
 
-	haveSeq bool
-	lastSeq uint32
+	haveSeq       bool
+	lastSeq       uint32
+	rebaseDecided bool
+	rebaseDeltaMS int64
+	emittedCount  uint32
 }
 
 // NewStreamSplitter creates a StreamSplitter reading fragmented MP4 boxes from r.
@@ -107,6 +115,8 @@ func NewStreamSplitter(r io.Reader, opts ...StreamSplitOptions) *StreamSplitter 
 		r:                br,
 		maxInitBytes:     cfg.MaxInitBytes,
 		maxFragmentBytes: cfg.MaxFragmentBytes,
+		anchorStartMS:    cfg.AnchorStartMS,
+		startSequence:    cfg.StartSequence,
 		tracks:           make(map[uint32]*streamTrackMeta),
 	}
 }
@@ -228,7 +238,42 @@ func (s *StreamSplitter) NextFragment() (StreamFragment, error) {
 			}
 			fragBuf = append(fragBuf, rawBox...)
 
-			seq := s.nextMonotonicSequence(moofRes.hasMFHD, moofRes.sequence)
+			if !s.rebaseDecided {
+				s.rebaseDecided = true
+				if s.anchorStartMS > 0 && moofRes.timescale > 0 {
+					actualStartMS := rescaleInt64(int64(moofRes.baseDecodeTime), MillisecondsPerSecond, int64(moofRes.timescale))
+					diff := s.anchorStartMS - actualStartMS
+					if diff > 250 || diff < -250 {
+						s.rebaseDeltaMS = diff
+					}
+				}
+			}
+
+			var seq uint32
+			var rewriteSeq uint32
+			if s.startSequence > 0 {
+				seq = s.startSequence + s.emittedCount
+				rewriteSeq = seq
+				s.haveSeq = true
+				s.lastSeq = seq
+			} else {
+				seq = s.nextMonotonicSequence(moofRes.hasMFHD, moofRes.sequence)
+			}
+			s.emittedCount++
+
+			baseDecodeTime := moofRes.baseDecodeTime
+			if rewriteSeq > 0 || s.rebaseDeltaMS != 0 {
+				rebased, err := RebaseFragmentTiming(fragBuf, rewriteSeq, s.trackTimescales(), s.rebaseDeltaMS)
+				if err != nil {
+					return StreamFragment{}, err
+				}
+				fragBuf = rebased
+				if s.rebaseDeltaMS != 0 && moofRes.hasTFDT && moofRes.timescale > 0 {
+					deltaUnits := rescaleInt64(s.rebaseDeltaMS, int64(moofRes.timescale), MillisecondsPerSecond)
+					baseDecodeTime = applyDeltaU64(baseDecodeTime, deltaUnits)
+				}
+			}
+
 			var durMS int64
 			var dur time.Duration
 			if moofRes.timescale > 0 {
@@ -239,7 +284,7 @@ func (s *StreamSplitter) NextFragment() (StreamFragment, error) {
 				Sequence:       seq,
 				TrackID:        moofRes.trackID,
 				Timescale:      moofRes.timescale,
-				BaseDecodeTime: moofRes.baseDecodeTime,
+				BaseDecodeTime: baseDecodeTime,
 				DurationUnits:  moofRes.durationUnits,
 				DurationMS:     durMS,
 				Duration:       dur,
@@ -373,6 +418,16 @@ func (s *StreamSplitter) trackMeta(trackID uint32) *streamTrackMeta {
 		s.tracks[trackID] = meta
 	}
 	return meta
+}
+
+func (s *StreamSplitter) trackTimescales() map[uint32]uint32 {
+	out := make(map[uint32]uint32, len(s.tracks))
+	for id, meta := range s.tracks {
+		if meta != nil && meta.timescale > 0 {
+			out[id] = meta.timescale
+		}
+	}
+	return out
 }
 
 func (s *StreamSplitter) parseMoov(payload []byte) error {
@@ -527,6 +582,7 @@ type parsedTraf struct {
 	hasTFHDDefaultFlags    bool
 	tfhdDefaultFlags       uint32
 
+	hasTFDT        bool
 	baseDecodeTime uint64
 
 	sampleCount            uint64
@@ -546,6 +602,7 @@ type parsedMoof struct {
 	sequence       uint32
 	trackID        uint32
 	timescale      uint32
+	hasTFDT        bool
 	baseDecodeTime uint64
 	durationUnits  uint64
 	keyframe       bool
@@ -609,6 +666,7 @@ func (s *StreamSplitter) parseMoof(payload []byte) (parsedMoof, error) {
 		sequence:       seq,
 		trackID:        primary.trackID,
 		timescale:      primary.timescale,
+		hasTFDT:        primary.hasTFDT,
 		baseDecodeTime: primary.baseDecodeTime,
 		durationUnits:  primary.totalDuration,
 		keyframe:       primary.keyframe,
@@ -629,6 +687,7 @@ func (s *StreamSplitter) parseTraf(payload []byte) (parsedTraf, error) {
 			if err != nil {
 				return err
 			}
+			tr.hasTFDT = true
 			tr.baseDecodeTime = bdt
 		case "trun":
 			if err := parseTRUN(box.payload, &tr); err != nil {
@@ -826,4 +885,255 @@ func isSampleFlagsKeyframe(flags uint32) bool {
 	}
 	dependsOn := (flags >> 24) & 0x3
 	return dependsOn != 1
+}
+
+// RebaseFragmentTiming rewrites moof timing and sequence metadata in a single
+// CMAF/fMP4 media fragment ([styp][sidx]moof+mdat) without touching mdat bytes.
+//
+// When seq > 0, mfhd.sequence_number is overwritten with seq.
+// When deltaMS != 0, every traf whose track_id has a non-zero timescale in
+// trackTimescales has its tfdt baseMediaDecodeTime shifted by
+// round(deltaMS * timescale / 1000), clamped at 0. Version-0 tfdt boxes (16
+// bytes) are promoted to version-1 (20 bytes), updating tfdt/traf/moof box
+// sizes and incrementing every trun.data_offset inside moof by the total moof
+// byte growth across all traf boxes.
+func RebaseFragmentTiming(raw []byte, seq uint32, trackTimescales map[uint32]uint32, deltaMS int64) ([]byte, error) {
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("%w: empty fragment", ErrStreamMalformed)
+	}
+
+	out := make([]byte, 0, len(raw)+16)
+	pos := 0
+	foundMoof := false
+	for pos < len(raw) {
+		typ, boxRaw, hdrLen, nextPos, err := nextRawBox(raw, pos)
+		if err != nil {
+			return nil, err
+		}
+		if typ == "moof" {
+			foundMoof = true
+			rebasedMoof, err := rebaseMoof(boxRaw, hdrLen, seq, trackTimescales, deltaMS)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, rebasedMoof...)
+		} else {
+			out = append(out, boxRaw...)
+		}
+		pos = nextPos
+	}
+	if !foundMoof {
+		return nil, fmt.Errorf("%w: fragment missing moof", ErrStreamMalformed)
+	}
+	return out, nil
+}
+
+func rebaseMoof(rawMoof []byte, hdrLen int, seq uint32, trackTimescales map[uint32]uint32, deltaMS int64) ([]byte, error) {
+	out := make([]byte, 0, len(rawMoof)+16)
+	out = append(out, rawMoof[:hdrLen]...)
+
+	var trunDataOffsetPositions []int
+	pos := hdrLen
+	for pos < len(rawMoof) {
+		typ, childRaw, childHdrLen, nextPos, err := nextRawBox(rawMoof, pos)
+		if err != nil {
+			return nil, err
+		}
+		childPayload := childRaw[childHdrLen:]
+		switch typ {
+		case "mfhd":
+			if len(childPayload) < 8 {
+				return nil, fmt.Errorf("%w: truncated mfhd", ErrStreamMalformed)
+			}
+			start := len(out)
+			out = append(out, childRaw...)
+			if seq > 0 {
+				binary.BigEndian.PutUint32(out[start+childHdrLen+4:start+childHdrLen+8], seq)
+			}
+		case "traf":
+			rebasedTraf, localTrunOffsets, err := rebaseTraf(childRaw, childHdrLen, trackTimescales, deltaMS)
+			if err != nil {
+				return nil, err
+			}
+			trafStart := len(out)
+			out = append(out, rebasedTraf...)
+			for _, off := range localTrunOffsets {
+				trunDataOffsetPositions = append(trunDataOffsetPositions, trafStart+off)
+			}
+		default:
+			out = append(out, childRaw...)
+		}
+		pos = nextPos
+	}
+
+	patchBoxSize(out, hdrLen)
+
+	moofDelta := len(out) - len(rawMoof)
+	if moofDelta != 0 {
+		for _, off := range trunDataOffsetPositions {
+			oldOffset := int32(binary.BigEndian.Uint32(out[off : off+4]))
+			newOffset := oldOffset + int32(moofDelta)
+			binary.BigEndian.PutUint32(out[off:off+4], uint32(newOffset))
+		}
+	}
+	return out, nil
+}
+
+func rebaseTraf(rawTraf []byte, hdrLen int, trackTimescales map[uint32]uint32, deltaMS int64) ([]byte, []int, error) {
+	var (
+		trackID uint32
+		hasTFHD bool
+	)
+	pos := hdrLen
+	for pos < len(rawTraf) {
+		typ, childRaw, childHdrLen, nextPos, err := nextRawBox(rawTraf, pos)
+		if err != nil {
+			return nil, nil, err
+		}
+		if typ == "tfhd" {
+			childPayload := childRaw[childHdrLen:]
+			if len(childPayload) < 8 {
+				return nil, nil, fmt.Errorf("%w: truncated tfhd", ErrStreamMalformed)
+			}
+			trackID = binary.BigEndian.Uint32(childPayload[4:8])
+			hasTFHD = true
+		}
+		pos = nextPos
+	}
+	if !hasTFHD {
+		return nil, nil, fmt.Errorf("%w: traf missing tfhd", ErrStreamMalformed)
+	}
+
+	var timescale uint32
+	if trackTimescales != nil {
+		timescale = trackTimescales[trackID]
+	}
+	var deltaUnits int64
+	if deltaMS != 0 && timescale > 0 {
+		deltaUnits = rescaleInt64(deltaMS, int64(timescale), MillisecondsPerSecond)
+	}
+
+	out := make([]byte, 0, len(rawTraf)+4)
+	out = append(out, rawTraf[:hdrLen]...)
+	var trunOffsets []int
+
+	pos = hdrLen
+	for pos < len(rawTraf) {
+		typ, childRaw, childHdrLen, nextPos, err := nextRawBox(rawTraf, pos)
+		if err != nil {
+			return nil, nil, err
+		}
+		childPayload := childRaw[childHdrLen:]
+		switch typ {
+		case "tfdt":
+			if deltaUnits != 0 {
+				if len(childPayload) < 8 {
+					return nil, nil, fmt.Errorf("%w: truncated tfdt", ErrStreamMalformed)
+				}
+				switch childPayload[0] {
+				case 0:
+					oldBase := uint64(binary.BigEndian.Uint32(childPayload[4:8]))
+					newBase := applyDeltaU64(oldBase, deltaUnits)
+					var promoted [20]byte
+					binary.BigEndian.PutUint32(promoted[0:4], 20)
+					copy(promoted[4:8], "tfdt")
+					promoted[8] = 1
+					promoted[9] = childPayload[1]
+					promoted[10] = childPayload[2]
+					promoted[11] = childPayload[3]
+					binary.BigEndian.PutUint64(promoted[12:20], newBase)
+					out = append(out, promoted[:]...)
+				case 1:
+					if len(childPayload) < 12 {
+						return nil, nil, fmt.Errorf("%w: truncated tfdt v1", ErrStreamMalformed)
+					}
+					oldBase := binary.BigEndian.Uint64(childPayload[4:12])
+					newBase := applyDeltaU64(oldBase, deltaUnits)
+					start := len(out)
+					out = append(out, childRaw...)
+					binary.BigEndian.PutUint64(out[start+childHdrLen+4:start+childHdrLen+12], newBase)
+				default:
+					return nil, nil, fmt.Errorf("%w: unsupported tfdt version %d", ErrStreamMalformed, childPayload[0])
+				}
+			} else {
+				out = append(out, childRaw...)
+			}
+		case "trun":
+			if len(childPayload) < 8 {
+				return nil, nil, fmt.Errorf("%w: truncated trun", ErrStreamMalformed)
+			}
+			flags := uint32(childPayload[1])<<16 | uint32(childPayload[2])<<8 | uint32(childPayload[3])
+			start := len(out)
+			out = append(out, childRaw...)
+			if flags&trunFlagDataOffsetPresent != 0 {
+				if len(childPayload) < 12 {
+					return nil, nil, fmt.Errorf("%w: truncated trun data_offset", ErrStreamMalformed)
+				}
+				trunOffsets = append(trunOffsets, start+childHdrLen+8)
+			}
+		default:
+			out = append(out, childRaw...)
+		}
+		pos = nextPos
+	}
+
+	patchBoxSize(out, hdrLen)
+	return out, trunOffsets, nil
+}
+
+func nextRawBox(data []byte, pos int) (typ string, rawBox []byte, hdrLen int, nextPos int, err error) {
+	if pos+8 > len(data) {
+		return "", nil, 0, 0, fmt.Errorf("%w: truncated box header", ErrStreamMalformed)
+	}
+	size32 := binary.BigEndian.Uint32(data[pos : pos+4])
+	typ = string(data[pos+4 : pos+8])
+	hdrLen = 8
+	var boxSize int64
+	switch {
+	case size32 == 1:
+		if pos+16 > len(data) {
+			return "", nil, 0, 0, fmt.Errorf("%w: truncated extended box header for %q", ErrStreamMalformed, typ)
+		}
+		ext := binary.BigEndian.Uint64(data[pos+8 : pos+16])
+		if ext < 16 || ext > uint64(len(data)-pos) {
+			return "", nil, 0, 0, fmt.Errorf("%w: invalid extended size %d for %q", ErrStreamMalformed, ext, typ)
+		}
+		hdrLen = 16
+		boxSize = int64(ext)
+	case size32 == 0:
+		boxSize = int64(len(data) - pos)
+	case size32 < 8:
+		return "", nil, 0, 0, fmt.Errorf("%w: invalid box size %d for %q", ErrStreamMalformed, size32, typ)
+	default:
+		if int64(size32) > int64(len(data)-pos) {
+			return "", nil, 0, 0, fmt.Errorf("%w: box %q exceeds buffer", ErrStreamMalformed, typ)
+		}
+		boxSize = int64(size32)
+	}
+	nextPos = pos + int(boxSize)
+	return typ, data[pos:nextPos], hdrLen, nextPos, nil
+}
+
+func patchBoxSize(box []byte, hdrLen int) {
+	if hdrLen == 16 {
+		binary.BigEndian.PutUint32(box[0:4], 1)
+		binary.BigEndian.PutUint64(box[8:16], uint64(len(box)))
+		return
+	}
+	binary.BigEndian.PutUint32(box[0:4], uint32(len(box)))
+}
+
+func applyDeltaU64(oldBase uint64, deltaUnits int64) uint64 {
+	if deltaUnits >= 0 {
+		u := uint64(deltaUnits)
+		if oldBase > math.MaxUint64-u {
+			return math.MaxUint64
+		}
+		return oldBase + u
+	}
+	uAbs := uint64(-(deltaUnits + 1)) + 1
+	if oldBase <= uAbs {
+		return 0
+	}
+	return oldBase - uAbs
 }

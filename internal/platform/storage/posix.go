@@ -13,7 +13,10 @@ import (
 	"sync"
 )
 
-var _ Backend = (*POSIXBackend)(nil)
+var (
+	_ Backend      = (*POSIXBackend)(nil)
+	_ StreamWalker = (*POSIXBackend)(nil)
+)
 
 var errWalkPageFull = errors.New("storage: walk page full")
 
@@ -183,7 +186,13 @@ func (b *POSIXBackend) Walk(ctx context.Context, prefix, cursor string, pageSize
 	}
 
 	collected := make([]FileEntry, 0, min(pageSize+1, 256))
-	err = b.walkDir(ctx, cleanPrefix, cursor, pageSize, nil, &collected)
+	err = b.walkDir(ctx, cleanPrefix, cursor, nil, func(entry FileEntry) error {
+		collected = append(collected, entry)
+		if len(collected) > pageSize {
+			return errWalkPageFull
+		}
+		return nil
+	})
 	if err != nil && !errors.Is(err, errWalkPageFull) {
 		return WalkPage{}, err
 	}
@@ -202,6 +211,42 @@ func (b *POSIXBackend) Walk(ctx context.Context, prefix, cursor string, pageSize
 	}, nil
 }
 
+// WalkStream enumerates regular files beneath prefix in deterministic UTF-8
+// lexical order in a single O(N) pass, preserving os.Root symlink confinement
+// and ancestor cycle detection. Traversal stops immediately when fn returns a
+// non-nil error or ctx is canceled.
+func (b *POSIXBackend) WalkStream(ctx context.Context, prefix string, fn func(FileEntry) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if fn == nil {
+		return errors.New("storage: nil walk callback")
+	}
+
+	cleanPrefix, err := cleanWalkPrefix(prefix)
+	if err != nil {
+		return err
+	}
+
+	if cleanPrefix != "" {
+		info, err := b.root.Stat(cleanPrefix)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return mapPOSIXError(err)
+		}
+		if !info.IsDir() {
+			if info.Mode().IsRegular() {
+				return fn(fileEntryFromInfo(cleanPrefix, info))
+			}
+			return nil
+		}
+	}
+
+	return b.walkDir(ctx, cleanPrefix, "", nil, fn)
+}
+
 type walkItem struct {
 	relPath   string
 	sortKey   string
@@ -214,9 +259,8 @@ func (b *POSIXBackend) walkDir(
 	ctx context.Context,
 	dirRel string,
 	cursor string,
-	pageSize int,
 	ancestors []fs.FileInfo,
-	collected *[]FileEntry,
+	emit func(FileEntry) error,
 ) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -335,7 +379,7 @@ func (b *POSIXBackend) walkDir(
 			return err
 		}
 		if item.isDir {
-			if err := b.walkDir(ctx, item.relPath, cursor, pageSize, nextAncestors, collected); err != nil {
+			if err := b.walkDir(ctx, item.relPath, cursor, nextAncestors, emit); err != nil {
 				return err
 			}
 			continue
@@ -356,9 +400,8 @@ func (b *POSIXBackend) walkDir(
 			}
 		}
 
-		*collected = append(*collected, fileEntryFromInfo(item.relPath, info))
-		if len(*collected) > pageSize {
-			return errWalkPageFull
+		if err := emit(fileEntryFromInfo(item.relPath, info)); err != nil {
+			return err
 		}
 	}
 	return nil

@@ -17,6 +17,7 @@ import (
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
+	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
@@ -1397,6 +1398,419 @@ func TestEmbySubtitleStreamingAndRealClientCompat(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("forbidden item subtitle stream = %d, want 403", resp.StatusCode)
+	}
+}
+
+func TestTranslateDeviceProfileNonCartesianDirectPlay(t *testing.T) {
+	dp := &embyDeviceProfile{
+		Name: "Web Browser Matrix",
+		DirectPlayProfiles: []embyDirectPlayProfile{
+			{Type: "Video", Container: "mp4", VideoCodec: "h264", AudioCodec: "aac"},
+			{Type: "Video", Container: "webm", VideoCodec: "vp9", AudioCodec: "opus"},
+		},
+	}
+
+	cap := translateDeviceProfile(dp, playbackInfoRequest{})
+	if len(cap.DirectPlayProfiles) != 2 {
+		t.Fatalf("expected 2 structured DirectPlayProfiles, got %d (%+v)", len(cap.DirectPlayProfiles), cap.DirectPlayProfiles)
+	}
+
+	// Cross-product combo MP4 + VP9 + AAC must NOT direct-play!
+	mp4VP9Plan, err := playback.Plan(playback.PlanRequest{
+		Asset: playback.AssetDescriptor{
+			AssetID:   1,
+			Container: "mp4",
+			Video:     &playback.VideoStream{Index: 0, Codec: "vp9", Width: 1920, Height: 1080, BitDepth: 8},
+			AudioStreams: []playback.AudioStream{
+				{Index: 1, Codec: "aac", Channels: 2, IsDefault: true},
+			},
+		},
+		Client:         cap,
+		AllowTranscode: true,
+	})
+	if err != nil {
+		t.Fatalf("Plan MP4+VP9+AAC: %v", err)
+	}
+	if mp4VP9Plan.Tier == playback.TierDirectPlay {
+		t.Fatalf("MP4+VP9+AAC must NOT direct-play across distinct profiles, got %+v", mp4VP9Plan)
+	}
+
+	// Valid MP4 + H264 + AAC direct-plays.
+	mp4H264Plan, err := playback.Plan(playback.PlanRequest{
+		Asset: playback.AssetDescriptor{
+			AssetID:   2,
+			Container: "mp4",
+			Video:     &playback.VideoStream{Index: 0, Codec: "h264", Width: 1920, Height: 1080, BitDepth: 8},
+			AudioStreams: []playback.AudioStream{
+				{Index: 1, Codec: "aac", Channels: 2, IsDefault: true},
+			},
+		},
+		Client:         cap,
+		AllowTranscode: true,
+	})
+	if err != nil {
+		t.Fatalf("Plan MP4+H264+AAC: %v", err)
+	}
+	if mp4H264Plan.Tier != playback.TierDirectPlay {
+		t.Fatalf("expected MP4+H264+AAC TierDirectPlay, got %s", mp4H264Plan.Tier)
+	}
+
+	// Valid WebM + VP9 + Opus direct-plays.
+	webmVP9Plan, err := playback.Plan(playback.PlanRequest{
+		Asset: playback.AssetDescriptor{
+			AssetID:   3,
+			Container: "webm",
+			Video:     &playback.VideoStream{Index: 0, Codec: "vp9", Width: 1920, Height: 1080, BitDepth: 8},
+			AudioStreams: []playback.AudioStream{
+				{Index: 1, Codec: "opus", Channels: 2, IsDefault: true},
+			},
+		},
+		Client:         cap,
+		AllowTranscode: true,
+	})
+	if err != nil {
+		t.Fatalf("Plan WebM+VP9+Opus: %v", err)
+	}
+	if webmVP9Plan.Tier != playback.TierDirectPlay {
+		t.Fatalf("expected WebM+VP9+Opus TierDirectPlay, got %s", webmVP9Plan.Tier)
+	}
+}
+
+func TestTranslateDeviceProfilePerCodecConstraints(t *testing.T) {
+	dp := &embyDeviceProfile{
+		Name: "4K HDR TV with 1080p 8-bit H.264",
+		DirectPlayProfiles: []embyDirectPlayProfile{
+			{Type: "Video", Container: "mkv,mp4", VideoCodec: "h264,hevc", AudioCodec: "aac,eac3"},
+		},
+		CodecProfiles: []embyCodecProfile{
+			{
+				Type:  "Video",
+				Codec: "h264",
+				Conditions: []embyProfileCondition{
+					{Condition: "LessThanEqual", Property: "Width", Value: "1920"},
+					{Condition: "LessThanEqual", Property: "Height", Value: "1080"},
+					{Condition: "LessThanEqual", Property: "VideoBitDepth", Value: "8"},
+					{Condition: "EqualsAny", Property: "VideoRangeType", Value: "SDR"},
+				},
+			},
+			{
+				Type:  "Video",
+				Codec: "hevc",
+				Conditions: []embyProfileCondition{
+					{Condition: "LessThanEqual", Property: "Width", Value: "3840"},
+					{Condition: "LessThanEqual", Property: "Height", Value: "2160"},
+					{Condition: "LessThanEqual", Property: "VideoBitDepth", Value: "10"},
+					{Condition: "EqualsAny", Property: "VideoRangeType", Value: "SDR|HDR10"},
+				},
+			},
+			{
+				Type:  "VideoAudio",
+				Codec: "aac",
+				Conditions: []embyProfileCondition{
+					{Condition: "LessThanEqual", Property: "AudioChannels", Value: "2"},
+				},
+			},
+			{
+				Type:  "VideoAudio",
+				Codec: "eac3",
+				Conditions: []embyProfileCondition{
+					{Condition: "LessThanEqual", Property: "AudioChannels", Value: "6"},
+				},
+			},
+		},
+	}
+
+	cap := translateDeviceProfile(dp, playbackInfoRequest{})
+	if cap.MaxWidth != 0 || cap.MaxHeight != 0 || cap.Supports10Bit || cap.SupportsHDR || cap.MaxAudioChannels != 0 {
+		t.Fatalf("codec-specific CodecProfiles must not leak into global fields: %+v", cap)
+	}
+
+	// 1. 4K 10-bit HDR HEVC + EAC3 5.1 direct-plays (not capped by H.264's 1920x1080 limit).
+	hevcPlan, err := playback.Plan(playback.PlanRequest{
+		Asset: playback.AssetDescriptor{
+			AssetID:   10,
+			Container: "mkv",
+			Video: &playback.VideoStream{
+				Index:    0,
+				Codec:    "hevc",
+				Width:    3840,
+				Height:   2160,
+				BitDepth: 10,
+				HDR:      true,
+			},
+			AudioStreams: []playback.AudioStream{
+				{Index: 1, Codec: "eac3", Channels: 6, IsDefault: true},
+			},
+		},
+		Client:         cap,
+		AllowTranscode: true,
+	})
+	if err != nil {
+		t.Fatalf("Plan 4K HDR HEVC: %v", err)
+	}
+	if hevcPlan.Tier != playback.TierDirectPlay {
+		t.Fatalf("expected 4K 10-bit HDR HEVC to direct-play, got %s (%s)", hevcPlan.Tier, hevcPlan.TranscodeReason)
+	}
+
+	// 2. 10-bit H.264 (Hi10P) is forced to transcode (HEVC's 10-bit support does not leak to H.264).
+	h264Hi10Plan, err := playback.Plan(playback.PlanRequest{
+		Asset: playback.AssetDescriptor{
+			AssetID:   11,
+			Container: "mkv",
+			Video: &playback.VideoStream{
+				Index:    0,
+				Codec:    "h264",
+				Width:    1920,
+				Height:   1080,
+				BitDepth: 10,
+			},
+			AudioStreams: []playback.AudioStream{
+				{Index: 1, Codec: "aac", Channels: 2, IsDefault: true},
+			},
+		},
+		Client:         cap,
+		AllowTranscode: true,
+	})
+	if err != nil {
+		t.Fatalf("Plan 10-bit H.264: %v", err)
+	}
+	if h264Hi10Plan.Tier != playback.TierWindowTranscode {
+		t.Fatalf("expected 10-bit H.264 to transcode, got %s", h264Hi10Plan.Tier)
+	}
+
+	// 3. Per-codec audio constraint: AAC 5.1 triggers Tier 2 hybrid audio transcode while video copies.
+	aac51Plan, err := playback.Plan(playback.PlanRequest{
+		Asset: playback.AssetDescriptor{
+			AssetID:   12,
+			Container: "mkv",
+			Video: &playback.VideoStream{
+				Index:    0,
+				Codec:    "h264",
+				Width:    1920,
+				Height:   1080,
+				BitDepth: 8,
+			},
+			AudioStreams: []playback.AudioStream{
+				{Index: 1, Codec: "aac", Channels: 6, IsDefault: true},
+			},
+		},
+		Client:         cap,
+		AllowTranscode: true,
+	})
+	if err != nil {
+		t.Fatalf("Plan AAC 5.1: %v", err)
+	}
+	if aac51Plan.Tier != playback.TierDemuxedHybrid || aac51Plan.TargetChannels != 2 {
+		t.Fatalf("expected AAC 5.1 to trigger TierDemuxedHybrid 2ch, got tier=%s ch=%d", aac51Plan.Tier, aac51Plan.TargetChannels)
+	}
+}
+
+func TestEmbyPlaybackInfoRegistersStructuredTranscodeSpec(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 9, 20, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	eventBus := bus.NewMemoryBus("node-spec")
+	defer func() { _ = eventBus.Close() }()
+
+	idRepo := identity.NewMemoryRepository()
+	idSvc := identity.NewService(idRepo, eventBus, identity.WithBcryptCost(4), identity.WithClock(clock))
+	defer func() { _ = idSvc.Close() }()
+
+	allowTranscode := true
+	user, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "bob",
+		Password:         "secret123",
+		Role:             identity.RoleUser,
+		AllowTranscode:   &allowTranscode,
+		AllowedLibraries: []int64{1},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	tok, _, err := idSvc.Authenticate(ctx, "bob", "secret123", "TestClient", "dev-spec", "127.0.0.1", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+	_ = user
+
+	const (
+		itemID  int64 = 700
+		assetID int64 = 7001
+	)
+	summary := catalog.ItemSummary{
+		ID:          itemID,
+		LibraryID:   1,
+		Kind:        catalog.KindMovie,
+		Title:       "Ultrawide HDR",
+		SortTitle:   "Ultrawide HDR",
+		DurationMS:  7_200_000,
+		AddedAtUnix: now.UnixMilli(),
+	}
+	catRepo := &testCatalogRepo{
+		shards: map[int64]catalog.LibraryShardData{
+			1: {
+				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie, ItemCount: 1},
+				Items:   []catalog.ItemSummary{summary},
+			},
+		},
+		details: map[int64]*catalog.ItemDetail{
+			itemID: {
+				ItemSummary: summary,
+				Versions: []catalog.MediaVersion{
+					{
+						ID:        7100,
+						ItemID:    itemID,
+						Label:     "4K HDR Scope",
+						IsDefault: true,
+						Assets: []catalog.MediaAsset{
+							{
+								ID:            assetID,
+								VersionID:     7100,
+								LibraryID:     1,
+								RelPath:       "movies/ultrawide.mkv",
+								FileSize:      50 << 30,
+								Container:     "mkv",
+								DurationMS:    7_200_000,
+								BitrateBPS:    30_000_000,
+								MediaRevision: 1,
+								Streams: []catalog.MediaStream{
+									{
+										AssetID:       assetID,
+										StreamIndex:   0,
+										Kind:          "video",
+										Codec:         "hevc",
+										BitDepth:      10,
+										Width:         3840,
+										Height:        1600,
+										ColorTransfer: "smpte2084",
+									},
+									{
+										AssetID:     assetID,
+										StreamIndex: 1,
+										Kind:        "audio",
+										Codec:       "eac3",
+										Channels:    6,
+										Language:    "eng",
+										IsDefault:   true,
+									},
+									{
+										AssetID:     assetID,
+										StreamIndex: 2,
+										Kind:        "audio",
+										Codec:       "aac",
+										Channels:    2,
+										Language:    "jpn",
+									},
+									{
+										AssetID:     assetID,
+										StreamIndex: 3,
+										Kind:        "subtitle",
+										Codec:       "pgs",
+										Language:    "eng",
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	catSvc := catalog.NewService(catalog.NewIndex(catalog.DefaultIndexConfig()), catRepo)
+	if err := catSvc.RefreshAll(ctx); err != nil {
+		t.Fatalf("catSvc.RefreshAll: %v", err)
+	}
+
+	signer, err := ticket.NewSigner(ticket.KeyRing{
+		ActiveEpoch: 1,
+		Keys:        map[uint32][]byte{1: []byte("0123456789abcdef0123456789abcdef")},
+	})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	mpSvc, err := mediaplane.NewService(mediaplane.Config{
+		Signer: signer,
+		Now:    clock,
+	})
+	if err != nil {
+		t.Fatalf("mediaplane.NewService: %v", err)
+	}
+
+	adapter := NewAdapter(Config{
+		Identity:   idSvc,
+		Catalog:    catSvc,
+		MediaPlane: mpSvc,
+		Now:        clock,
+	})
+
+	audioIdx := 2
+	subIdx := 3
+	bodyBytes, err := json.Marshal(playbackInfoRequest{
+		MaxStreamingBitrate: 8_000_000,
+		AudioStreamIndex:    &audioIdx,
+		SubtitleStreamIndex: &subIdx,
+		DeviceProfile: &embyDeviceProfile{
+			Name: "1080p SDR Browser",
+			DirectPlayProfiles: []embyDirectPlayProfile{
+				{Type: "Video", Container: "mp4", VideoCodec: "h264", AudioCodec: "aac"},
+			},
+			CodecProfiles: []embyCodecProfile{
+				{
+					Type:  "Video",
+					Codec: "h264",
+					Conditions: []embyProfileCondition{
+						{Condition: "LessThanEqual", Property: "Width", Value: "1920"},
+						{Condition: "LessThanEqual", Property: "Height", Value: "1080"},
+						{Condition: "LessThanEqual", Property: "VideoBitDepth", Value: "8"},
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/emby/Items/"+idcodec.EncodeHex32(itemID)+"/PlaybackInfo", bytes.NewReader(bodyBytes))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Emby-Token", tok)
+	rec := httptest.NewRecorder()
+	adapter.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PlaybackInfo status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+
+	var pb playbackInfoResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &pb); err != nil {
+		t.Fatalf("decode PlaybackInfo: %v", err)
+	}
+	if len(pb.MediaSources) != 1 {
+		t.Fatalf("expected 1 media source, got %d", len(pb.MediaSources))
+	}
+	tcURL := pb.MediaSources[0].TranscodingURL
+	prefix := fmt.Sprintf("/media/v1/assets/%d/transcode/", assetID)
+	rest, ok := strings.CutPrefix(tcURL, prefix)
+	if !ok {
+		t.Fatalf("unexpected TranscodingURL %q", tcURL)
+	}
+	profileHash, _, ok := strings.Cut(rest, "/main.m3u8")
+	if !ok || profileHash == "" {
+		t.Fatalf("could not extract profileHash from %q", tcURL)
+	}
+
+	spec, found := mpSvc.LookupTranscodeSpec(profileHash)
+	if !found {
+		t.Fatalf("expected TranscodeSpec registered for profileHash %q", profileHash)
+	}
+	if spec.TargetWidth != 1920 || spec.TargetHeight != 800 {
+		t.Fatalf("expected aspect-ratio dimensions 1920x800, got %dx%d", spec.TargetWidth, spec.TargetHeight)
+	}
+	if spec.VideoCodec != "h264" || spec.AudioCodec != "aac" || spec.TargetBitDepth != 8 || !spec.ToneMapSDR {
+		t.Fatalf("unexpected codec/HDR fields in TranscodeSpec: %+v", spec)
+	}
+	if spec.SelectedAudioIdx != 2 || spec.BurnSubtitleIdx != 3 {
+		t.Fatalf("expected SelectedAudioIdx=2, BurnSubtitleIdx=3, got %+v", spec)
 	}
 }
 

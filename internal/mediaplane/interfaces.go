@@ -3,6 +3,7 @@ package mediaplane
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"time"
 
@@ -90,20 +91,40 @@ type AssetResolver interface {
 	ResolveAsset(ctx context.Context, assetID int64) (AssetMeta, storage.Backend, error)
 }
 
+// TranscodeSpec holds structured playback planner encoding targets keyed by
+// ProfileHash so mediaplane preserves exact aspect-ratio dimensions, selected
+// audio/subtitle tracks, bit depth, and HDR tone-mapping without decoding
+// opaque profile hashes.
+type TranscodeSpec struct {
+	VideoCodec       string
+	AudioCodec       string
+	TargetWidth      int
+	TargetHeight     int
+	VideoBitrateBPS  int64
+	AudioChannels    int
+	TargetBitDepth   int
+	ToneMapSDR       bool
+	SelectedAudioIdx int
+	BurnSubtitleIdx  int // -1 if no burn-in
+}
+
 // TranscodeRequest describes one on-demand Tier 2 (audio_cmaf) or Tier 3
 // (window_cmaf) CMAF init or media segment generation request.
 type TranscodeRequest struct {
-	Mode          string // "audio_cmaf" | "window_cmaf"
-	Asset         AssetMeta
-	Backend       storage.Backend
-	Claims        ticket.Claims
-	ProfileHash   string
-	Track         string // e.g. "audio-1" or "muxed"
-	AudioTrackIdx int    // 0-based container audio track index (-1 if none)
-	SegmentIndex  int    // -1 for init.mp4, >=0 for segN.m4s
-	GridMS        int64  // deterministic segment grid size in milliseconds (default 4000)
-	StartMS       int64  // segment start timestamp in milliseconds (0 for init)
-	DurationMS    int64  // segment duration in milliseconds (0 for init)
+	Mode              string // "audio_cmaf" | "window_cmaf"
+	Asset             AssetMeta
+	Backend           storage.Backend
+	Claims            ticket.Claims
+	ProfileHash       string
+	Track             string // e.g. "audio-1" or "muxed"
+	AudioTrackIdx     int    // 0-based container audio track index (-1 if none)
+	SegmentIndex      int    // -1 for init.mp4, >=0 for segN.m4s
+	GridMS            int64  // deterministic segment grid size in milliseconds (default 4000)
+	StartMS           int64  // segment start timestamp in milliseconds (0 for init)
+	DurationMS        int64  // segment duration in milliseconds (0 for init)
+	Spec              *TranscodeSpec
+	DemuxWindowReader func(ctx context.Context, startMS, windowMS int64) (io.ReadCloser, error)
+	DemuxInputFormat  string // e.g. "mp4" when DemuxWindowReader produces fMP4
 }
 
 // ProgressiveRequest describes a protocol-neutral progressive transcode stream

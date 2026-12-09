@@ -93,3 +93,79 @@ func TestExtractQueryParam(t *testing.T) {
 		t.Fatalf("expected empty, got %q", got)
 	}
 }
+
+func TestSignerTTLConstantsAndClamping(t *testing.T) {
+	if DefaultTTL != 6*time.Hour {
+		t.Fatalf("DefaultTTL = %v, want %v", DefaultTTL, 6*time.Hour)
+	}
+	if MaxTTL != 12*time.Hour {
+		t.Fatalf("MaxTTL = %v, want %v", MaxTTL, 12*time.Hour)
+	}
+	if InternalTTL != 5*time.Minute {
+		t.Fatalf("InternalTTL = %v, want %v", InternalTTL, 5*time.Minute)
+	}
+
+	k1 := bytes.Repeat([]byte("k"), 32)
+	signer, err := NewSigner(KeyRing{ActiveEpoch: 1, Keys: map[uint32][]byte{1: k1}})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+
+	now := time.Unix(1_700_000_000, 0).UTC()
+	baseClaims := Claims{
+		UserID:        1,
+		SessionID:     2,
+		AssetID:       3,
+		AllowedPrefix: "/media/v1/assets/3/",
+	}
+
+	// Non-positive TTL defaults to DefaultTTL (6h), surviving long VOD playback.
+	for _, ttl := range []time.Duration{0, -time.Minute} {
+		tok, gotClaims, err := signer.Sign(baseClaims, now, ttl)
+		if err != nil {
+			t.Fatalf("Sign(ttl=%v): %v", ttl, err)
+		}
+		wantExp := now.Add(DefaultTTL).Unix()
+		if gotClaims.ExpiresUnix != wantExp {
+			t.Fatalf("Sign(ttl=%v) ExpiresUnix = %d, want %d", ttl, gotClaims.ExpiresUnix, wantExp)
+		}
+		if _, err := signer.VerifyPath(tok, "/media/v1/assets/3/cmaf/seg900.m4s", now.Add(4*time.Hour)); err != nil {
+			t.Fatalf("VerifyPath at 4h should succeed for default TTL: %v", err)
+		}
+		if _, err := signer.VerifyPath(tok, "/media/v1/assets/3/cmaf/seg900.m4s", now.Add(DefaultTTL)); !errors.Is(err, ErrExpiredTicket) {
+			t.Fatalf("VerifyPath at DefaultTTL: got %v, want ErrExpiredTicket", err)
+		}
+	}
+
+	// TTL above MaxTTL is clamped to MaxTTL (12h).
+	tokMax, maxClaims, err := signer.Sign(baseClaims, now, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("Sign(24h): %v", err)
+	}
+	wantMaxExp := now.Add(MaxTTL).Unix()
+	if maxClaims.ExpiresUnix != wantMaxExp {
+		t.Fatalf("Sign(24h) ExpiresUnix = %d, want %d", maxClaims.ExpiresUnix, wantMaxExp)
+	}
+	if _, err := signer.VerifyPath(tokMax, "/media/v1/assets/3/cmaf/seg1.m4s", now.Add(MaxTTL-time.Second)); err != nil {
+		t.Fatalf("VerifyPath before MaxTTL should succeed: %v", err)
+	}
+	if _, err := signer.VerifyPath(tokMax, "/media/v1/assets/3/cmaf/seg1.m4s", now.Add(MaxTTL)); !errors.Is(err, ErrExpiredTicket) {
+		t.Fatalf("VerifyPath at MaxTTL: got %v, want ErrExpiredTicket", err)
+	}
+
+	// InternalTTL signs short-lived 5-minute tickets for internal worker range URLs.
+	tokInt, intClaims, err := signer.Sign(baseClaims, now, InternalTTL)
+	if err != nil {
+		t.Fatalf("Sign(InternalTTL): %v", err)
+	}
+	wantIntExp := now.Add(InternalTTL).Unix()
+	if intClaims.ExpiresUnix != wantIntExp {
+		t.Fatalf("Sign(InternalTTL) ExpiresUnix = %d, want %d", intClaims.ExpiresUnix, wantIntExp)
+	}
+	if _, err := signer.VerifyPath(tokInt, "/media/v1/assets/3/raw", now.Add(4*time.Minute)); err != nil {
+		t.Fatalf("VerifyPath before InternalTTL should succeed: %v", err)
+	}
+	if _, err := signer.VerifyPath(tokInt, "/media/v1/assets/3/raw", now.Add(InternalTTL)); !errors.Is(err, ErrExpiredTicket) {
+		t.Fatalf("VerifyPath at InternalTTL: got %v, want ErrExpiredTicket", err)
+	}
+}

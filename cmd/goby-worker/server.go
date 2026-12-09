@@ -37,6 +37,7 @@ const (
 	maxStderrCaptureBytes = 16 << 10
 	retryAfterSeconds     = "1"
 	ewmaAlpha             = 0.3
+	defaultGridDurationMS = int64(4000)
 )
 
 // FrameEmitter writes a single length-prefixed CMAF SegmentFrame onto the HTTP
@@ -420,7 +421,8 @@ func (e *FFmpegStreamExecutor) ExecuteWindow(
 		return fmt.Errorf("start ffmpeg: %w", err)
 	}
 
-	splitter := cmaf.NewStreamSplitter(stdout)
+	splitOpts := jobStreamSplitOptions(job)
+	splitter := cmaf.NewStreamSplitter(stdout, splitOpts)
 	var streamErr error
 	windowReached := false
 
@@ -472,6 +474,41 @@ func (e *FFmpegStreamExecutor) ExecuteWindow(
 		return fmt.Errorf("ffmpeg exited with error: %w", waitErr)
 	}
 	return nil
+}
+
+func jobStreamSplitOptions(job workerwire.WindowJobHeader) cmaf.StreamSplitOptions {
+	startSeg := job.StartSegment
+	if startSeg < 0 {
+		startSeg = 0
+	}
+
+	var (
+		startMS int64
+		gridMS  int64
+	)
+	switch job.Mode {
+	case modeWindowCMAF:
+		if job.WindowSpec != nil {
+			startMS = job.WindowSpec.StartMS
+			gridMS = job.WindowSpec.GridDurationMS
+		}
+	case modeAudioCMAF:
+		if job.AudioSpec != nil {
+			startMS = job.AudioSpec.StartMS
+			gridMS = job.AudioSpec.SegmentDurationMS
+		}
+	}
+	if startMS <= 0 && startSeg > 0 {
+		if gridMS <= 0 {
+			gridMS = defaultGridDurationMS
+		}
+		startMS = int64(startSeg) * gridMS
+	}
+
+	return cmaf.StreamSplitOptions{
+		AnchorStartMS: startMS,
+		StartSequence: uint32(startSeg + 1),
+	}
 }
 
 func buildJobFFmpegArgs(job workerwire.WindowJobHeader, workerHW ffmpeg.HardwareMatrix) ([]string, error) {
