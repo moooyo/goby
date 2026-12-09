@@ -44,7 +44,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
          apt-get install -y --no-install-recommends intel-media-va-driver; \
        fi \
     && rm -rf /var/lib/apt/lists/* \
-    && groupadd -g 10001 goby && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin goby
+    && groupadd -g 10001 goby && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin goby \
+    && install -d -o 10001 -g 10001 /var/cache/goby-gpu
 COPY --from=builder /out/goby-worker /usr/local/bin/goby-worker
 COPY --from=helper-builder /out/goby-gpu-helper /usr/local/bin/goby-gpu-helper
 ENV XDG_CACHE_HOME=/tmp

@@ -27,8 +27,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       mesa-vulkan-drivers \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 10001 goby && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin goby \
-    && mkdir -p /var/lib/goby/blobs /media \
-    && chown -R 10001:10001 /var/lib/goby
+    && mkdir -p /var/lib/goby/blobs /var/cache/goby/segcache /media \
+    && chown -R 10001:10001 /var/lib/goby /var/cache/goby
 COPY --from=builder /out/goby /usr/local/bin/goby
 ENV XDG_CACHE_HOME=/tmp
 USER 10001:10001

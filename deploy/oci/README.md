@@ -28,5 +28,7 @@ docker compose --env-file deploy/oci/.env \
 ```
 
 - Set `GOBY_REPLICAS=1` for single-node deployments, or `GOBY_REPLICAS=2+` behind an L7 load balancer for homogeneous multi-node HA.
+- Set `GOBY_TRANSCODE_GRID_MS=2000` (default) for low-TTFS 2.0s deterministic CMAF transcode windows (`1000`–`10000` ms supported).
+- Set `GOBY_S3_ENDPOINT` / `GOBY_S3_BUCKET` / credentials to enable shared S3/MinIO BlobStore CAS + L2 SegmentStore across replicas, and `GOBY_PEER_URLS` for LAN Peer-Fetch. Local L1 spillover is mounted via the `goby-segcache` volume at `/var/cache/goby/segcache`.
 - Set `GOBY_TMDB_API_KEY` (v3 key or v4 Bearer token) in `.env` to enable automatic online TMDB metadata & artwork scraping for media without local NFO/sidecar files.
-- The AMD GPU overlay passes `/dev/dri/renderD128` with `deploy/oci/seccomp.amd.json` (zero extra Linux capabilities, read-only rootfs, `XDG_CACHE_HOME=/tmp`).
+- The AMD GPU overlay passes `/dev/dri/renderD128` with `deploy/oci/seccomp.amd.json` (zero extra Linux capabilities, read-only rootfs), enables the resident C11 `goby-gpu-helper` warm pool (`GOBY_WORKER_WARM_POOL=true`), and persists compiled Mesa/Vulkan (`libplacebo`) shaders in the `goby-gpu-cache` volume (`/var/cache/goby-gpu`).

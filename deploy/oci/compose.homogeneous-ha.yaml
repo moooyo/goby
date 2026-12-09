@@ -83,9 +83,20 @@ services:
       GOBY_MEDIA_ROOT: /media
       GOBY_BLOB_DIR: /var/lib/goby/blobs
       GOBY_SEGCACHE_MAX_MB: ${GOBY_SEGCACHE_MAX_MB:-256}
+      GOBY_SEGCACHE_SPILL_DIR: ${GOBY_SEGCACHE_SPILL_DIR:-/var/cache/goby/segcache}
       GOBY_CQRS_MAX_MB: ${GOBY_CQRS_MAX_MB:-256}
       GOBY_FFMPEG: ${GOBY_FFMPEG:-ffmpeg}
+      GOBY_FFPROBE: ${GOBY_FFPROBE:-}
+      GOBY_TRANSCODE_GRID_MS: ${GOBY_TRANSCODE_GRID_MS:-2000}
       GOBY_INTERNAL_URL: ${GOBY_INTERNAL_URL:-http://goby:8096}
+      GOBY_PEER_URLS: ${GOBY_PEER_URLS:-}
+      GOBY_S3_ENDPOINT: ${GOBY_S3_ENDPOINT:-}
+      GOBY_S3_REGION: ${GOBY_S3_REGION:-us-east-1}
+      GOBY_S3_BUCKET: ${GOBY_S3_BUCKET:-}
+      GOBY_S3_ACCESS_KEY: ${GOBY_S3_ACCESS_KEY:-}
+      GOBY_S3_SECRET_KEY: ${GOBY_S3_SECRET_KEY:-}
+      GOBY_S3_PREFIX: ${GOBY_S3_PREFIX:-}
+      GOBY_S3_PATH_STYLE: ${GOBY_S3_PATH_STYLE:-false}
       GOBY_TMDB_API_KEY: ${GOBY_TMDB_API_KEY:-}
       GOBY_TMDB_LANGUAGE: ${GOBY_TMDB_LANGUAGE:-zh-CN}
       XDG_CACHE_HOME: /tmp
@@ -104,6 +115,9 @@ services:
       - type: volume
         source: goby-blobs
         target: /var/lib/goby/blobs
+      - type: volume
+        source: goby-segcache
+        target: /var/cache/goby/segcache
       - type: bind
         source: ${GOBY_MEDIA_DIR:?Set the read-only host media directory}
         target: /media
@@ -152,11 +166,19 @@ services:
       GOBY_WORKER_DRAIN_TIMEOUT: ${GOBY_WORKER_DRAIN_TIMEOUT:-30s}
       GOBY_WORKER_HW_BACKEND: ${GOBY_WORKER_HW_BACKEND:-software}
       GOBY_WORKER_HW_DEVICE: ${GOBY_WORKER_HW_DEVICE:-}
-      XDG_CACHE_HOME: /tmp
+      GOBY_WORKER_WARM_POOL: ${GOBY_WORKER_WARM_POOL:-true}
+      GOBY_WORKER_HELPER_BIN: ${GOBY_WORKER_HELPER_BIN:-/usr/local/bin/goby-gpu-helper}
+      GOBY_WORKER_GPU_CACHE_DIR: ${GOBY_WORKER_GPU_CACHE_DIR:-/var/cache/goby-gpu}
+      GOBY_WORKER_MAX_JOBS_PER_HELPER: ${GOBY_WORKER_MAX_JOBS_PER_HELPER:-256}
+      XDG_CACHE_HOME: /var/cache/goby-gpu
     expose:
       - "8098"
     networks:
       - goby-internal
+    volumes:
+      - type: volume
+        source: goby-gpu-cache
+        target: /var/cache/goby-gpu
     tmpfs:
       - /tmp:rw,nosuid,nodev,noexec,size=${GOBY_WORKER_TMPFS_BYTES:-536870912},mode=0700,uid=10001,gid=10001
     healthcheck:
@@ -226,3 +248,5 @@ networks:
 volumes:
   goby-pgdata:
   goby-blobs:
+  goby-segcache:
+  goby-gpu-cache:
