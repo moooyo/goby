@@ -171,8 +171,67 @@
 .backup-encryption-note { display: flex; gap: 8px; padding: 11px 16px; border-top: 1px solid var(--line); }
 .backup-encryption-note svg { flex-shrink: 0; margin-top: 3px; }
 
+.logical-backup-grid {
+  display: grid;
+  grid-template-columns: minmax(340px, 420px) minmax(0, 1fr);
+  align-items: start;
+  gap: 16px;
+  min-width: 0;
+}
+
+.logical-backup-card {
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--s2);
+}
+
+.logical-backup-card-body {
+  padding: 16px;
+  border-top: 1px solid var(--line);
+}
+
+.logical-backup-subcard {
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--s1);
+  min-width: 0;
+}
+
+.logical-backup-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 12px 16px;
+  margin: 0;
+}
+
+.logical-backup-file-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.logical-backup-table th,
+.logical-backup-table td {
+  font-variant-numeric: tabular-nums;
+}
+
+.logical-backup-note-card {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--s2);
+}
+
 @media (max-width: 1239px) {
   .backup-workspace { grid-template-columns: minmax(0, 1fr) 360px; }
+}
+
+@media (max-width: 1039px) {
+  .logical-backup-grid { grid-template-columns: minmax(0, 1fr); }
 }
 
 @media (max-width: 999px) {

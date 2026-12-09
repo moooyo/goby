@@ -904,12 +904,12 @@ function invalidResponse(status = 200): ApiError {
 interface InternalRequestOptions extends RequestOptions {
   method?: "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE";
   body?: unknown;
-  rawBody?: File;
+  rawBody?: File | Blob | ArrayBuffer;
   headers?: Record<string, string>;
   public?: boolean;
 }
 
-async function request<T>(path: string, options: InternalRequestOptions = {}): Promise<T> {
+async function rawRequest(path: string, options: InternalRequestOptions = {}): Promise<Response> {
   abortIfNeeded(options.signal);
   const method = options.method ?? "GET";
   const revision = sessionRevision;
@@ -921,7 +921,6 @@ async function request<T>(path: string, options: InternalRequestOptions = {}): P
   }
 
   let response: Response;
-  let text: string;
   try {
     response = await fetch(`${API_ROOT}${path}`, {
       method,
@@ -931,7 +930,6 @@ async function request<T>(path: string, options: InternalRequestOptions = {}): P
       signal: options.signal,
       body: options.rawBody ?? (options.body === undefined ? undefined : JSON.stringify(options.body)),
     });
-    text = method === "HEAD" ? "" : await response.text();
   } catch (error) {
     abortIfNeeded(options.signal);
     if (isAbortError(error)) throw error;
@@ -941,19 +939,54 @@ async function request<T>(path: string, options: InternalRequestOptions = {}): P
   }
   abortIfNeeded(options.signal);
 
+  if (!response.ok) {
+    let text = "";
+    if (method !== "HEAD") {
+      try {
+        text = await response.text();
+      } catch (error) {
+        abortIfNeeded(options.signal);
+        if (isAbortError(error)) throw error;
+        throw new ApiError("Unable to reach the server. Check your connection and try again.", {
+          code: "network_error",
+        });
+      }
+      abortIfNeeded(options.signal);
+    }
+    let payload: unknown;
+    try {
+      payload = text ? JSON.parse(text) : undefined;
+    } catch {
+      // Non-JSON error pages still become useful HTTP errors below.
+    }
+    if (response.status === 401 && !options.public) expireSession(revision);
+    throw responseError(response, payload, path === "/session" && method === "POST");
+  }
+  return response;
+}
+
+async function request<T>(path: string, options: InternalRequestOptions = {}): Promise<T> {
+  const method = options.method ?? "GET";
+  const response = await rawRequest(path, options);
+  if (method === "HEAD") return response as unknown as T;
+  let text: string;
+  try {
+    text = await response.text();
+  } catch (error) {
+    abortIfNeeded(options.signal);
+    if (isAbortError(error)) throw error;
+    throw new ApiError("Unable to reach the server. Check your connection and try again.", {
+      code: "network_error",
+    });
+  }
+  abortIfNeeded(options.signal);
+  if (response.status === 204) return undefined as T;
   let payload: unknown;
   try {
     payload = text ? JSON.parse(text) : undefined;
   } catch {
-    // Non-JSON error pages still become useful HTTP errors below.
-    if (response.ok) throw invalidResponse(response.status);
+    throw invalidResponse(response.status);
   }
-  if (!response.ok) {
-    if (response.status === 401 && !options.public) expireSession(revision);
-    throw responseError(response, payload, path === "/session" && method === "POST");
-  }
-  if (method === "HEAD") return response as unknown as T;
-  if (response.status === 204) return undefined as T;
   if (!isRecord(payload)) throw invalidResponse(response.status);
   return payload as T;
 }
@@ -980,19 +1013,16 @@ async function getSession(options: RequestOptions = {}): Promise<SessionResponse
   return session;
 }
 
-async function mutate<T>(
-  path: string,
-  method: "POST" | "PUT" | "PATCH" | "DELETE",
-  body: unknown,
-  options: InternalRequestOptions,
+async function mutateWith<T>(
+  revision: number,
+  run: () => Promise<T>,
 ): Promise<T> {
-  const revision = sessionRevision;
   if (!csrfToken) {
     expireSession(revision);
     throw sessionChanged();
   }
   try {
-    return await request<T>(path, { ...options, method, body });
+    return await run();
   } catch (error) {
     // Cookies are shared across tabs. A different CSRF token may mean a different
     // administrator signed in elsewhere, so never replay an old form as that user.
@@ -1008,10 +1038,20 @@ async function mutate<T>(
   }
 }
 
+async function mutate<T>(
+  path: string,
+  method: "POST" | "PUT" | "PATCH" | "DELETE",
+  body: unknown,
+  options: InternalRequestOptions,
+): Promise<T> {
+  const revision = sessionRevision;
+  return mutateWith(revision, () => request<T>(path, { ...options, method, body }));
+}
+
 export interface AuthenticatedRequestOptions extends RequestOptions {
   method?: "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE";
   body?: unknown;
-  rawBody?: File;
+  rawBody?: File | Blob | ArrayBuffer;
   headers?: Record<string, string>;
 }
 
@@ -1032,6 +1072,25 @@ export async function authenticatedRequest<T>(
   }
   if (revision !== sessionRevision) throw sessionChanged();
   return result;
+}
+
+export async function authenticatedResponse(
+  path: string,
+  options: AuthenticatedRequestOptions = {},
+): Promise<Response> {
+  const revision = sessionRevision;
+  const method = options.method ?? "GET";
+  let response: Response;
+  try {
+    response = method === "GET" || method === "HEAD"
+      ? await rawRequest(path, options)
+      : await mutateWith(revision, () => rawRequest(path, { ...options, method }));
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 403 && error.code === "administrator_required") expireSession(revision);
+    throw error;
+  }
+  if (revision !== sessionRevision) throw sessionChanged();
+  return response;
 }
 
 function validateManagedUser(result: ManagedUserResponse): void {
