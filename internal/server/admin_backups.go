@@ -59,6 +59,7 @@ func WithRecovery(manager *recovery.Manager) Option {
 
 func (s *Server) registerAdminBackupRoutes(mux *http.ServeMux) {
 	s.registerAdminBackupPolicyRoutes(mux)
+	s.registerAdminLogicalBackupRoutes(mux)
 	for _, route := range []struct{ pattern, action string }{
 		{"GET /admin/v1/backups/status", "status"},
 		{"GET /admin/v1/backups", "backups"},
