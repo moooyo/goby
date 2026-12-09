@@ -1,0 +1,200 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+)
+
+const (
+	defaultListenAddr        = ":8098"
+	defaultFFmpegBin         = "ffmpeg"
+	defaultEncodeSlots       = 2
+	defaultHeartbeatInterval = 10 * time.Second
+	defaultDrainTimeout      = 30 * time.Second
+	minSharedSecretBytes     = 32
+)
+
+// Config holds all runtime settings for the stateless goby-worker-next process.
+// It intentionally excludes database DSNs and media root filesystem paths.
+type Config struct {
+	WorkerID          string
+	ControlURL        string
+	ListenAddr        string
+	AdvertiseURL      string
+	SharedSecret      string
+	FFmpegBin         string
+	EncodeSlots       int
+	HeartbeatInterval time.Duration
+	DrainTimeout      time.Duration
+	HWBackend         string
+	HWDevice          string
+}
+
+// LoadConfigFromEnv loads worker configuration from process environment variables.
+func LoadConfigFromEnv() (Config, error) {
+	return LoadConfig(os.Getenv)
+}
+
+// LoadConfig loads worker configuration using the provided lookup function.
+func LoadConfig(getenv func(string) string) (Config, error) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+
+	workerID := strings.TrimSpace(getenv("GOBY_WORKER_ID"))
+	if workerID == "" {
+		if host, err := os.Hostname(); err == nil && strings.TrimSpace(host) != "" {
+			workerID = "worker-" + strings.TrimSpace(host)
+		} else {
+			workerID = "goby-worker"
+		}
+	}
+
+	listenAddr := strings.TrimSpace(getenv("GOBY_WORKER_LISTEN_ADDR"))
+	if listenAddr == "" {
+		listenAddr = defaultListenAddr
+	}
+
+	controlURL := strings.TrimRight(strings.TrimSpace(getenv("GOBY_WORKER_CONTROL_URL")), "/")
+	advertiseURL := strings.TrimRight(strings.TrimSpace(getenv("GOBY_WORKER_ADVERTISE_URL")), "/")
+	if advertiseURL == "" && controlURL != "" {
+		advertiseURL = deriveAdvertiseURL(listenAddr)
+	}
+
+	ffmpegBin := strings.TrimSpace(getenv("GOBY_WORKER_FFMPEG"))
+	if ffmpegBin == "" {
+		ffmpegBin = defaultFFmpegBin
+	}
+
+	encodeSlots := defaultEncodeSlots
+	if raw := strings.TrimSpace(getenv("GOBY_WORKER_ENCODE_SLOTS")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid GOBY_WORKER_ENCODE_SLOTS %q: %w", raw, err)
+		}
+		encodeSlots = v
+	}
+
+	heartbeatInterval := defaultHeartbeatInterval
+	if raw := strings.TrimSpace(getenv("GOBY_WORKER_HEARTBEAT_INTERVAL")); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid GOBY_WORKER_HEARTBEAT_INTERVAL %q: %w", raw, err)
+		}
+		heartbeatInterval = d
+	}
+
+	drainTimeout := defaultDrainTimeout
+	if raw := strings.TrimSpace(getenv("GOBY_WORKER_DRAIN_TIMEOUT")); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid GOBY_WORKER_DRAIN_TIMEOUT %q: %w", raw, err)
+		}
+		drainTimeout = d
+	}
+
+	hwBackend := strings.ToLower(strings.TrimSpace(getenv("GOBY_WORKER_HW_BACKEND")))
+	if hwBackend == "" {
+		hwBackend = ffmpeg.BackendSoftware
+	}
+
+	cfg := Config{
+		WorkerID:          workerID,
+		ControlURL:        controlURL,
+		ListenAddr:        listenAddr,
+		AdvertiseURL:      advertiseURL,
+		SharedSecret:      getenv("GOBY_WORKER_SHARED_SECRET"),
+		FFmpegBin:         ffmpegBin,
+		EncodeSlots:       encodeSlots,
+		HeartbeatInterval: heartbeatInterval,
+		DrainTimeout:      drainTimeout,
+		HWBackend:         hwBackend,
+		HWDevice:          strings.TrimSpace(getenv("GOBY_WORKER_HW_DEVICE")),
+	}
+	if err := cfg.Validate(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// Validate checks that all worker configuration values are well-formed.
+func (c Config) Validate() error {
+	if strings.TrimSpace(c.WorkerID) == "" {
+		return errors.New("config: GOBY_WORKER_ID must not be empty")
+	}
+	if strings.ContainsAny(c.WorkerID, "\x00\r\n/") {
+		return errors.New("config: GOBY_WORKER_ID contains invalid characters")
+	}
+	if strings.TrimSpace(c.ListenAddr) == "" {
+		return errors.New("config: GOBY_WORKER_LISTEN_ADDR must not be empty")
+	}
+	if len(c.SharedSecret) < minSharedSecretBytes {
+		return fmt.Errorf("config: GOBY_WORKER_SHARED_SECRET must be at least %d bytes", minSharedSecretBytes)
+	}
+	if strings.TrimSpace(c.FFmpegBin) == "" {
+		return errors.New("config: GOBY_WORKER_FFMPEG must not be empty")
+	}
+	if c.EncodeSlots <= 0 {
+		return errors.New("config: GOBY_WORKER_ENCODE_SLOTS must be > 0")
+	}
+	if c.HeartbeatInterval <= 0 {
+		return errors.New("config: GOBY_WORKER_HEARTBEAT_INTERVAL must be > 0")
+	}
+	if c.DrainTimeout <= 0 {
+		return errors.New("config: GOBY_WORKER_DRAIN_TIMEOUT must be > 0")
+	}
+	if c.ControlURL != "" {
+		if err := validateHTTPURL(c.ControlURL); err != nil {
+			return fmt.Errorf("config: invalid GOBY_WORKER_CONTROL_URL: %w", err)
+		}
+		if err := validateHTTPURL(c.AdvertiseURL); err != nil {
+			return fmt.Errorf("config: invalid GOBY_WORKER_ADVERTISE_URL: %w", err)
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(c.HWBackend)) {
+	case "", ffmpeg.BackendSoftware, ffmpeg.BackendVAAPI, ffmpeg.BackendNVENC, ffmpeg.BackendCUDA, ffmpeg.BackendQSV, ffmpeg.BackendVulkan:
+	default:
+		return fmt.Errorf("config: unsupported GOBY_WORKER_HW_BACKEND %q", c.HWBackend)
+	}
+	if strings.ContainsAny(c.HWDevice, "\x00\r\n") {
+		return errors.New("config: GOBY_WORKER_HW_DEVICE contains control characters")
+	}
+	return nil
+}
+
+func validateHTTPURL(raw string) error {
+	if raw == "" {
+		return errors.New("empty URL")
+	}
+	if strings.ContainsAny(raw, "\x00\r\n") {
+		return errors.New("contains control characters")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return err
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("must be an http or https URL with host: %q", raw)
+	}
+	return nil
+}
+
+func deriveAdvertiseURL(listenAddr string) string {
+	if strings.HasPrefix(listenAddr, ":") {
+		return "http://127.0.0.1" + listenAddr
+	}
+	if strings.HasPrefix(listenAddr, "0.0.0.0:") {
+		return "http://127.0.0.1:" + strings.TrimPrefix(listenAddr, "0.0.0.0:")
+	}
+	if strings.HasPrefix(listenAddr, "[::]:") {
+		return "http://127.0.0.1:" + strings.TrimPrefix(listenAddr, "[::]:")
+	}
+	return "http://" + listenAddr
+}

@@ -1,0 +1,1184 @@
+package mediaplane
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/moooyo/goby/internal/core/identity"
+	"github.com/moooyo/goby/internal/kernel/ticket"
+	"github.com/moooyo/goby/internal/platform/blob"
+	"github.com/moooyo/goby/internal/platform/segcache"
+	"github.com/moooyo/goby/internal/platform/storage"
+)
+
+// Compile-time check that *identity.RevocationCache satisfies RevocationChecker.
+var _ RevocationChecker = (*identity.RevocationCache)(nil)
+
+type mapAssetResolver struct {
+	mu      sync.RWMutex
+	assets  map[int64]AssetMeta
+	backend storage.Backend
+}
+
+func (r *mapAssetResolver) ResolveAsset(_ context.Context, assetID int64) (AssetMeta, storage.Backend, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	m, ok := r.assets[assetID]
+	if !ok {
+		return AssetMeta{}, nil, ErrAssetNotFound
+	}
+	return m, r.backend, nil
+}
+
+type mockTranscodeProvider struct {
+	mu       sync.Mutex
+	calls    []TranscodeRequest
+	failWith error
+	nodeTag  string
+}
+
+func (m *mockTranscodeProvider) EnsureSegment(_ context.Context, req TranscodeRequest) ([]byte, error) {
+	m.mu.Lock()
+	m.calls = append(m.calls, req)
+	fail := m.failWith
+	tag := m.nodeTag
+	m.mu.Unlock()
+
+	if fail != nil {
+		return nil, fail
+	}
+	return []byte(fmt.Sprintf("%s|%s|%s|%s|seg=%d|start=%d|dur=%d",
+		tag, req.Mode, req.ProfileHash, req.Track, req.SegmentIndex, req.StartMS, req.DurationMS)), nil
+}
+
+func (m *mockTranscodeProvider) ServeProgressive(_ context.Context, w http.ResponseWriter, _ *http.Request, req ProgressiveRequest) error {
+	w.Header().Set("Content-Type", "video/mp4")
+	w.WriteHeader(http.StatusOK)
+	_, err := fmt.Fprintf(w, "progressive:%s:%d", req.ProfileHash, req.StartMS)
+	return err
+}
+
+func (m *mockTranscodeProvider) callCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.calls)
+}
+
+func (m *mockTranscodeProvider) snapshotCalls() []TranscodeRequest {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]TranscodeRequest, len(m.calls))
+	copy(out, m.calls)
+	return out
+}
+
+func newTestSigner(t *testing.T) *ticket.Signer {
+	t.Helper()
+	signer, err := ticket.NewSigner(ticket.KeyRing{
+		ActiveEpoch: 1,
+		Keys: map[uint32][]byte{
+			1: []byte("0123456789abcdef0123456789abcdef"),
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	return signer
+}
+
+func TestStatelessTicketVerificationAndRevocation(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	memStore, err := storage.NewMemoryBackendFromMap(map[string][]byte{
+		"movies/demo.mp4": []byte("0123456789abcdefghijklmnopqrstuvwxyz"),
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer func() { _ = memStore.Close() }()
+
+	revCache := identity.NewRevocationCache()
+	svc, err := NewService(Config{
+		Signer:      newTestSigner(t),
+		Revocations: revCache,
+		Assets: &mapAssetResolver{
+			assets: map[int64]AssetMeta{
+				42: {
+					AssetID:       42,
+					LibraryID:     1,
+					RelPath:       "movies/demo.mp4",
+					FileSize:      36,
+					Container:     "mp4",
+					DurationMS:    8000,
+					MediaRevision: 1,
+				},
+			},
+			backend: memStore,
+		},
+		Now: clock,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	handler := svc.Handler()
+
+	tok, prefix, err := svc.MintAssetTicket(ticket.Claims{
+		UserID:        10,
+		SessionID:     500,
+		AssetID:       42,
+		MediaRevision: 1,
+		PolicyVersion: 2,
+	}, 10*time.Minute)
+	if err != nil {
+		t.Fatalf("MintAssetTicket: %v", err)
+	}
+	if prefix != "/media/v1/assets/42/" {
+		t.Fatalf("unexpected prefix %q", prefix)
+	}
+
+	// 1. Valid ticket passes.
+	req := httptest.NewRequest(http.MethodGet, "/media/v1/assets/42/direct?ticket="+tok, nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// 2. Missing ticket -> 401.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/42/direct", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for missing ticket, got %d", rec.Code)
+	}
+
+	// 3. Scope mismatch (different asset path) -> 403.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/99/direct?ticket="+tok, nil))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-asset ticket, got %d", rec.Code)
+	}
+
+	// 4. Immediate rejection after RevocationCache.Record (session revocation).
+	revCache.Record(identity.RevocationEntry{
+		Scope:     identity.RevocationSession,
+		TargetID:  500,
+		ExpiresAt: now.Add(time.Hour),
+	})
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/42/direct?ticket="+tok, nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 immediately after session revocation, got %d", rec.Code)
+	}
+
+	// 5. Mint a fresh session ticket and revoke via policy version bump.
+	tok2, _, err := svc.MintAssetTicket(ticket.Claims{
+		UserID:        10,
+		SessionID:     501,
+		AssetID:       42,
+		MediaRevision: 1,
+		PolicyVersion: 2,
+	}, 10*time.Minute)
+	if err != nil {
+		t.Fatalf("MintAssetTicket #2: %v", err)
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/42/direct?ticket="+tok2, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK before policy revocation, got %d", rec.Code)
+	}
+	revCache.Record(identity.RevocationEntry{
+		Scope:     identity.RevocationPolicy,
+		TargetID:  10,
+		MinEpoch:  3,
+		ExpiresAt: now.Add(time.Hour),
+	})
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/42/direct?ticket="+tok2, nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after policy version revocation, got %d", rec.Code)
+	}
+}
+
+func TestTier0DirectPlayRange206(t *testing.T) {
+	payload := bytes.Repeat([]byte("GOBY-DIRECT-PLAY-CHUNK-"), 64)
+	tmpDir := t.TempDir()
+	mediaFile := filepath.Join(tmpDir, "movie.mkv")
+	if err := os.WriteFile(mediaFile, payload, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	posixBackend, err := storage.NewPOSIXBackend(tmpDir)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer func() { _ = posixBackend.Close() }()
+
+	svc, err := NewService(Config{
+		Signer: newTestSigner(t),
+		Assets: &mapAssetResolver{
+			assets: map[int64]AssetMeta{
+				7: {
+					AssetID:       7,
+					LibraryID:     1,
+					RelPath:       "movie.mkv",
+					FileSize:      int64(len(payload)),
+					MtimeNS:       time.Date(2026, 12, 9, 8, 0, 0, 0, time.UTC).UnixNano(),
+					Container:     "mkv",
+					DurationMS:    120_000,
+					MediaRevision: 3,
+				},
+			},
+			backend: posixBackend,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	tok, _, err := svc.MintAssetTicket(ticket.Claims{
+		UserID:    1,
+		SessionID: 2,
+		AssetID:   7,
+	}, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("MintAssetTicket: %v", err)
+	}
+
+	// HTTP 206 Partial Content via mounted handler.
+	req := httptest.NewRequest(http.MethodGet, "/media/v1/assets/7/direct?ticket="+tok, nil)
+	req.Header.Set("Range", "bytes=10-49")
+	rec := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusPartialContent {
+		t.Fatalf("expected 206 Partial Content, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if !bytes.Equal(rec.Body.Bytes(), payload[10:50]) {
+		t.Fatalf("range payload mismatch: got %q, want %q", rec.Body.Bytes(), payload[10:50])
+	}
+	if got := rec.Header().Get("Content-Range"); got != fmt.Sprintf("bytes 10-49/%d", len(payload)) {
+		t.Fatalf("unexpected Content-Range %q", got)
+	}
+	if got := rec.Header().Get("Content-Type"); got != "video/x-matroska" {
+		t.Fatalf("unexpected Content-Type %q", got)
+	}
+	if got := rec.Header().Get("Accept-Ranges"); got != "bytes" {
+		t.Fatalf("unexpected Accept-Ranges %q", got)
+	}
+
+	// Direct in-process ServeDirect call (used by compat/emby with zero 302 redirects).
+	inProcReq := httptest.NewRequest(http.MethodGet, "/emby/Videos/7/stream", nil)
+	inProcReq.Header.Set("Range", "bytes=0-15")
+	inProcRec := httptest.NewRecorder()
+	if err := svc.ServeDirect(context.Background(), inProcRec, inProcReq, 7); err != nil {
+		t.Fatalf("ServeDirect in-process: %v", err)
+	}
+	if inProcRec.Code != http.StatusPartialContent || !bytes.Equal(inProcRec.Body.Bytes(), payload[:16]) {
+		t.Fatalf("in-process ServeDirect failed: status=%d body=%q", inProcRec.Code, inProcRec.Body.Bytes())
+	}
+}
+
+func TestTier1PureGoCMAFRemuxZeroFFmpeg(t *testing.T) {
+	mp4Bytes := buildSyntheticAVMP4()
+	memStore, err := storage.NewMemoryBackendFromMap(map[string][]byte{
+		"shows/ep01.mp4": mp4Bytes,
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer func() { _ = memStore.Close() }()
+
+	segStore, err := segcache.NewRingStore(32<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+
+	// Transcoder is intentionally nil to prove Tier 1 runs 100% pure-Go with zero FFmpeg.
+	svc, err := NewService(Config{
+		Signer:   newTestSigner(t),
+		Segments: segStore,
+		Assets: &mapAssetResolver{
+			assets: map[int64]AssetMeta{
+				101: {
+					AssetID:       101,
+					LibraryID:     2,
+					RelPath:       "shows/ep01.mp4",
+					FileSize:      int64(len(mp4Bytes)),
+					Container:     "mp4",
+					DurationMS:    8000,
+					MediaRevision: 1,
+					AudioTracks: []TrackMeta{
+						{Index: 1, Codec: "aac", Language: "eng", Title: "English Stereo", Channels: 2, IsDefault: true},
+					},
+				},
+			},
+			backend: memStore,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	handler := svc.Handler()
+
+	tok, _, err := svc.MintAssetTicket(ticket.Claims{
+		UserID:        1,
+		SessionID:     11,
+		AssetID:       101,
+		MediaRevision: 1,
+	}, 10*time.Minute)
+	if err != nil {
+		t.Fatalf("MintAssetTicket: %v", err)
+	}
+
+	// 1. Master playlist.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/101/remux/master.m3u8?ticket="+tok, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("master.m3u8 failed: %d %s", rec.Code, rec.Body.String())
+	}
+	master := rec.Body.String()
+	for _, want := range []string{
+		"#EXTM3U",
+		"#EXT-X-VERSION:7",
+		`CODECS="avc1.640028,mp4a.40.2"`,
+		"video/main.m3u8?ticket=" + tok,
+		"audio-1/main.m3u8?ticket=" + tok,
+	} {
+		if !strings.Contains(master, want) {
+			t.Fatalf("master.m3u8 missing %q:\n%s", want, master)
+		}
+	}
+
+	// 2. Video media playlist.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/101/remux/video/main.m3u8?ticket="+tok, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("video/main.m3u8 failed: %d %s", rec.Code, rec.Body.String())
+	}
+	vpl := rec.Body.String()
+	for _, want := range []string{
+		`#EXT-X-MAP:URI="init.mp4?ticket=` + tok + `"`,
+		"seg/0.m4s?ticket=" + tok,
+		"seg/1.m4s?ticket=" + tok,
+		"#EXT-X-ENDLIST",
+	} {
+		if !strings.Contains(vpl, want) {
+			t.Fatalf("video/main.m3u8 missing %q:\n%s", want, vpl)
+		}
+	}
+
+	// 3. Video init.mp4.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/101/remux/video/init.mp4?ticket="+tok, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("video/init.mp4 failed: %d %s", rec.Code, rec.Body.String())
+	}
+	initBytes := rec.Body.Bytes()
+	if !hasTopLevelMP4Box(initBytes, "ftyp") || !hasTopLevelMP4Box(initBytes, "moov") {
+		t.Fatalf("video/init.mp4 missing ftyp/moov boxes (len=%d)", len(initBytes))
+	}
+	if got := rec.Header().Get("Cache-Control"); got != cacheControlImmutable {
+		t.Fatalf("unexpected Cache-Control %q", got)
+	}
+
+	// 4. Video seg/0.m4s.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/101/remux/video/seg/0.m4s?ticket="+tok, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("video/seg/0.m4s failed: %d %s", rec.Code, rec.Body.String())
+	}
+	seg0 := rec.Body.Bytes()
+	if !hasTopLevelMP4Box(seg0, "styp") || !hasTopLevelMP4Box(seg0, "moof") || !hasTopLevelMP4Box(seg0, "mdat") {
+		t.Fatalf("video/seg/0.m4s missing styp/moof/mdat boxes (len=%d)", len(seg0))
+	}
+
+	// 5. Audio init.mp4 and seg/0.m4s + verify warm segcache hit.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/101/remux/audio-1/init.mp4?ticket="+tok, nil))
+	if rec.Code != http.StatusOK || !hasTopLevelMP4Box(rec.Body.Bytes(), "moov") {
+		t.Fatalf("audio-1/init.mp4 failed: status=%d len=%d", rec.Code, rec.Body.Len())
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/101/remux/audio-1/seg/0.m4s?ticket="+tok, nil))
+	if rec.Code != http.StatusOK || !hasTopLevelMP4Box(rec.Body.Bytes(), "moof") {
+		t.Fatalf("audio-1/seg/0.m4s failed: status=%d len=%d", rec.Code, rec.Body.Len())
+	}
+
+	// Repeat video seg/0.m4s to confirm cache hit counter increases.
+	hitsBefore := segStore.Stats().Hits
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/101/remux/video/seg/0.m4s?ticket="+tok, nil))
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), seg0) {
+		t.Fatalf("cached video/seg/0.m4s mismatch")
+	}
+	if segStore.Stats().Hits <= hitsBefore {
+		t.Fatalf("expected segcache hit on second video/seg/0.m4s fetch")
+	}
+}
+
+func TestTier2DemuxedHybridPureGoVideoAndTranscodedAudioOnly(t *testing.T) {
+	mp4Bytes := buildSyntheticAVMP4()
+	memStore, err := storage.NewMemoryBackendFromMap(map[string][]byte{
+		"movies/bluray.mp4": mp4Bytes,
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer func() { _ = memStore.Close() }()
+
+	mockTC := &mockTranscodeProvider{nodeTag: "node1"}
+	svc, err := NewService(Config{
+		Signer:     newTestSigner(t),
+		Transcoder: mockTC,
+		Assets: &mapAssetResolver{
+			assets: map[int64]AssetMeta{
+				202: {
+					AssetID:       202,
+					LibraryID:     1,
+					RelPath:       "movies/bluray.mp4",
+					FileSize:      int64(len(mp4Bytes)),
+					Container:     "mp4",
+					DurationMS:    8000,
+					MediaRevision: 2,
+					AudioTracks: []TrackMeta{
+						// TrueHD is incompatible with browser/CMAF -> Tier 2 audio-only transcode.
+						{Index: 1, Codec: "truehd", Language: "eng", Title: "TrueHD 7.1", Channels: 8, IsDefault: true},
+					},
+				},
+			},
+			backend: memStore,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	handler := svc.Handler()
+
+	tok, _, err := svc.MintAssetTicket(ticket.Claims{
+		UserID:        9,
+		SessionID:     99,
+		AssetID:       202,
+		MediaRevision: 2,
+	}, 10*time.Minute)
+	if err != nil {
+		t.Fatalf("MintAssetTicket: %v", err)
+	}
+
+	const profile = "hybrid-aac-2ch"
+
+	// 1. Hybrid master.m3u8 points video to Tier 1 Pure-Go remux and audio to Tier 2 hybrid audio.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/202/hybrid/"+profile+"/master.m3u8?ticket="+tok, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("hybrid master.m3u8 failed: %d %s", rec.Code, rec.Body.String())
+	}
+	master := rec.Body.String()
+	wantVideoURI := "/media/v1/assets/202/remux/video/main.m3u8?ticket=" + tok
+	wantAudioURI := "audio/audio-1/main.m3u8?ticket=" + tok
+	if !strings.Contains(master, wantVideoURI) || !strings.Contains(master, wantAudioURI) {
+		t.Fatalf("hybrid master.m3u8 missing expected URIs:\n%s", master)
+	}
+
+	// 2. Fetch video playlist, init, and seg0 -> MUST NOT invoke TranscodeProvider!
+	for _, u := range []string{
+		wantVideoURI,
+		"/media/v1/assets/202/remux/video/init.mp4?ticket=" + tok,
+		"/media/v1/assets/202/remux/video/seg/0.m4s?ticket=" + tok,
+	} {
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, u, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s failed: %d %s", u, rec.Code, rec.Body.String())
+		}
+	}
+	if got := mockTC.callCount(); got != 0 {
+		t.Fatalf("expected 0 TranscodeProvider calls for Tier 2 pure-Go video path, got %d", got)
+	}
+
+	// 3. Fetch hybrid audio playlist -> 0ms deterministic 4s grid, still 0 TranscodeProvider calls.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/202/hybrid/"+profile+"/audio/audio-1/main.m3u8?ticket="+tok, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("hybrid audio playlist failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "#EXTINF:4.000,\nseg/0.m4s?ticket="+tok) {
+		t.Fatalf("unexpected hybrid audio playlist:\n%s", rec.Body.String())
+	}
+	if mockTC.callCount() != 0 {
+		t.Fatalf("playlist generation should not invoke TranscodeProvider")
+	}
+
+	// 4. Fetch hybrid audio init.mp4 and seg/0.m4s -> invokes TranscodeProvider with mode=audio_cmaf.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/202/hybrid/"+profile+"/audio/audio-1/init.mp4?ticket="+tok, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("hybrid audio init.mp4 failed: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/202/hybrid/"+profile+"/audio/audio-1/seg/0.m4s?ticket="+tok, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("hybrid audio seg/0.m4s failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	calls := mockTC.snapshotCalls()
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 TranscodeProvider calls (init + seg0), got %d", len(calls))
+	}
+	if calls[0].Mode != TranscodeModeAudioCMAF || calls[0].SegmentIndex != -1 || calls[0].AudioTrackIdx != 1 {
+		t.Fatalf("unexpected init TranscodeRequest: %+v", calls[0])
+	}
+	if calls[1].Mode != TranscodeModeAudioCMAF || calls[1].SegmentIndex != 0 || calls[1].AudioTrackIdx != 1 || calls[1].StartMS != 0 || calls[1].DurationMS != 4000 {
+		t.Fatalf("unexpected seg0 TranscodeRequest: %+v", calls[1])
+	}
+
+	// 5. Second fetch of seg/0.m4s hits segcache (no extra TranscodeProvider call).
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/v1/assets/202/hybrid/"+profile+"/audio/audio-1/seg/0.m4s?ticket="+tok, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("cached hybrid audio seg/0.m4s failed: %d", rec.Code)
+	}
+	if mockTC.callCount() != 2 {
+		t.Fatalf("expected segcache hit with 2 total calls, got %d", mockTC.callCount())
+	}
+}
+
+func TestTier3MultiReplicaNonStickySharedSegCacheAndPool503(t *testing.T) {
+	memStore, err := storage.NewMemoryBackendFromMap(map[string][]byte{
+		"movies/4k-hdr.mkv": []byte("synthetic-source-bytes"),
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer func() { _ = memStore.Close() }()
+
+	// Shared cluster substrates: same signing key ring, same shared segcache.Store, same asset catalog.
+	signer := newTestSigner(t)
+	sharedSegCache, err := segcache.NewRingStore(32<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	resolver := &mapAssetResolver{
+		assets: map[int64]AssetMeta{
+			303: {
+				AssetID:       303,
+				LibraryID:     1,
+				RelPath:       "movies/4k-hdr.mkv",
+				FileSize:      22,
+				Container:     "mkv",
+				DurationMS:    10_000, // 4s + 4s + 2s => 3 deterministic grid segments (0, 1, 2)
+				MediaRevision: 5,
+				AudioTracks: []TrackMeta{
+					{Index: 1, Codec: "dts", Language: "eng", Channels: 6, IsDefault: true},
+				},
+			},
+		},
+		backend: memStore,
+	}
+
+	tcNodeA := &mockTranscodeProvider{nodeTag: "node-A"}
+	tcNodeB := &mockTranscodeProvider{nodeTag: "node-B"}
+
+	nodeA, err := NewService(Config{
+		Signer:     signer,
+		Assets:     resolver,
+		Segments:   sharedSegCache,
+		Transcoder: tcNodeA,
+	})
+	if err != nil {
+		t.Fatalf("NewService nodeA: %v", err)
+	}
+	nodeB, err := NewService(Config{
+		Signer:     signer,
+		Assets:     resolver,
+		Segments:   sharedSegCache,
+		Transcoder: tcNodeB,
+	})
+	if err != nil {
+		t.Fatalf("NewService nodeB: %v", err)
+	}
+
+	handlerA := nodeA.Handler()
+	handlerB := nodeB.Handler()
+
+	// Mint ticket on Node A; use it seamlessly across Node A and Node B (non-sticky L7 LB).
+	tok, _, err := nodeA.MintAssetTicket(ticket.Claims{
+		UserID:        77,
+		SessionID:     888,
+		AssetID:       303,
+		MediaRevision: 5,
+	}, 10*time.Minute)
+	if err != nil {
+		t.Fatalf("MintAssetTicket: %v", err)
+	}
+
+	const profile = "1080p-8m-a1b2c3"
+
+	// 1. Deterministic 0ms 4s-grid playlist generated identically on Node A and Node B.
+	recA := httptest.NewRecorder()
+	handlerA.ServeHTTP(recA, httptest.NewRequest(http.MethodGet, "/media/v1/assets/303/transcode/"+profile+"/main.m3u8?ticket="+tok, nil))
+	recB := httptest.NewRecorder()
+	handlerB.ServeHTTP(recB, httptest.NewRequest(http.MethodGet, "/media/v1/assets/303/transcode/"+profile+"/main.m3u8?ticket="+tok, nil))
+	if recA.Code != http.StatusOK || recB.Code != http.StatusOK {
+		t.Fatalf("playlist failed: A=%d B=%d", recA.Code, recB.Code)
+	}
+	if recA.Body.String() != recB.Body.String() {
+		t.Fatalf("playlists differ across replicas:\nA:\n%s\nB:\n%s", recA.Body.String(), recB.Body.String())
+	}
+	for _, want := range []string{
+		"#EXT-X-TARGETDURATION:4",
+		`#EXT-X-MAP:URI="init.mp4?ticket=` + tok + `"`,
+		"#EXTINF:4.000,\nseg/0.m4s?ticket=" + tok,
+		"#EXTINF:4.000,\nseg/1.m4s?ticket=" + tok,
+		"#EXTINF:2.000,\nseg/2.m4s?ticket=" + tok,
+		"#EXT-X-ENDLIST",
+	} {
+		if !strings.Contains(recA.Body.String(), want) {
+			t.Fatalf("transcode playlist missing %q:\n%s", want, recA.Body.String())
+		}
+	}
+
+	// 2. Node A computes init.mp4 and seg/0.m4s -> Node B serves both from shared segcache with ZERO compute calls and ZERO 404.
+	for _, path := range []string{
+		"/media/v1/assets/303/transcode/" + profile + "/init.mp4?ticket=" + tok,
+		"/media/v1/assets/303/transcode/" + profile + "/seg/0.m4s?ticket=" + tok,
+	} {
+		rA := httptest.NewRecorder()
+		handlerA.ServeHTTP(rA, httptest.NewRequest(http.MethodGet, path, nil))
+		if rA.Code != http.StatusOK {
+			t.Fatalf("Node A GET %s failed: %d %s", path, rA.Code, rA.Body.String())
+		}
+		rB := httptest.NewRecorder()
+		handlerB.ServeHTTP(rB, httptest.NewRequest(http.MethodGet, path, nil))
+		if rB.Code != http.StatusOK {
+			t.Fatalf("Node B GET %s failed (non-sticky replica must never 404): %d", path, rB.Code)
+		}
+		if !bytes.Equal(rA.Body.Bytes(), rB.Body.Bytes()) {
+			t.Fatalf("replica bytes mismatch for %s: A=%q B=%q", path, rA.Body.String(), rB.Body.String())
+		}
+	}
+	if tcNodeA.callCount() != 2 || tcNodeB.callCount() != 0 {
+		t.Fatalf("expected Node A=2, Node B=0 compute calls, got A=%d B=%d", tcNodeA.callCount(), tcNodeB.callCount())
+	}
+
+	// 3. Node B computes seg/2.m4s (tail 2000ms) -> Node A serves it from shared segcache with ZERO compute calls.
+	seg2URL := "/media/v1/assets/303/transcode/" + profile + "/seg/2.m4s?ticket=" + tok
+	rB := httptest.NewRecorder()
+	handlerB.ServeHTTP(rB, httptest.NewRequest(http.MethodGet, seg2URL, nil))
+	if rB.Code != http.StatusOK {
+		t.Fatalf("Node B seg/2.m4s failed: %d", rB.Code)
+	}
+	if !strings.Contains(rB.Body.String(), "node-B|window_cmaf|"+profile+"|muxed|seg=2|start=8000|dur=2000") {
+		t.Fatalf("unexpected seg/2.m4s payload: %q", rB.Body.String())
+	}
+	rA := httptest.NewRecorder()
+	handlerA.ServeHTTP(rA, httptest.NewRequest(http.MethodGet, seg2URL, nil))
+	if rA.Code != http.StatusOK || !bytes.Equal(rA.Body.Bytes(), rB.Body.Bytes()) {
+		t.Fatalf("Node A cached seg/2.m4s failed: code=%d body=%q", rA.Code, rA.Body.String())
+	}
+	if tcNodeA.callCount() != 2 || tcNodeB.callCount() != 1 {
+		t.Fatalf("expected Node A=2, Node B=1 compute calls, got A=%d B=%d", tcNodeA.callCount(), tcNodeB.callCount())
+	}
+
+	// 4. Out-of-range segment index returns 404.
+	rOOB := httptest.NewRecorder()
+	handlerA.ServeHTTP(rOOB, httptest.NewRequest(http.MethodGet, "/media/v1/assets/303/transcode/"+profile+"/seg/3.m4s?ticket="+tok, nil))
+	if rOOB.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for out-of-range seg/3.m4s, got %d", rOOB.Code)
+	}
+
+	// 5. Pool exhaustion maps cleanly to HTTP 503 with Retry-After: 2.
+	tcNodeA.mu.Lock()
+	tcNodeA.failWith = fmt.Errorf("gpu slots full: %w", ErrPoolExhausted)
+	tcNodeA.mu.Unlock()
+	r503 := httptest.NewRecorder()
+	handlerA.ServeHTTP(r503, httptest.NewRequest(http.MethodGet, "/media/v1/assets/303/transcode/"+profile+"/seg/1.m4s?ticket="+tok, nil))
+	if r503.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 Service Unavailable on pool exhaustion, got %d", r503.Code)
+	}
+	if got := r503.Header().Get("Retry-After"); got != "2" {
+		t.Fatalf("expected Retry-After: 2, got %q", got)
+	}
+}
+
+func TestBlobServingImmutableAnd304NotModified(t *testing.T) {
+	blobStore := blob.NewMemoryStore()
+	vttPayload := []byte("WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nHello clean-room Goby!\n")
+	blobKey, _, err := blobStore.Put(context.Background(), bytes.NewReader(vttPayload))
+	if err != nil {
+		t.Fatalf("blobStore.Put: %v", err)
+	}
+
+	svc, err := NewService(Config{
+		Signer: newTestSigner(t),
+		Blobs:  blobStore,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	handler := svc.Handler()
+
+	tok, prefix, err := svc.MintBlobTicket(ticket.Claims{
+		UserID:    5,
+		SessionID: 55,
+	}, 10*time.Minute)
+	if err != nil {
+		t.Fatalf("MintBlobTicket: %v", err)
+	}
+	if prefix != "/media/v1/blobs/" {
+		t.Fatalf("unexpected blob prefix %q", prefix)
+	}
+
+	// 1. First GET returns 200 OK with immutable Cache-Control, ETag, and WebVTT Content-Type.
+	url := "/media/v1/blobs/" + blobKey + "?ticket=" + tok
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, url, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for blob, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if !bytes.Equal(rec.Body.Bytes(), vttPayload) {
+		t.Fatalf("blob body mismatch: got %q", rec.Body.String())
+	}
+	wantETag := `"` + blobKey + `"`
+	if got := rec.Header().Get("ETag"); got != wantETag {
+		t.Fatalf("expected ETag %q, got %q", wantETag, got)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != cacheControlImmutable {
+		t.Fatalf("expected Cache-Control %q, got %q", cacheControlImmutable, got)
+	}
+	if got := rec.Header().Get("Content-Type"); got != "text/vtt; charset=utf-8" {
+		t.Fatalf("expected WebVTT Content-Type, got %q", got)
+	}
+
+	// 2. Conditional GET with matching If-None-Match returns 304 Not Modified with empty body.
+	condReq := httptest.NewRequest(http.MethodGet, url, nil)
+	condReq.Header.Set("If-None-Match", wantETag)
+	rec304 := httptest.NewRecorder()
+	handler.ServeHTTP(rec304, condReq)
+	if rec304.Code != http.StatusNotModified {
+		t.Fatalf("expected 304 Not Modified, got %d", rec304.Code)
+	}
+	if rec304.Body.Len() != 0 {
+		t.Fatalf("expected empty body on 304, got %d bytes", rec304.Body.Len())
+	}
+	if got := rec304.Header().Get("Cache-Control"); got != cacheControlImmutable {
+		t.Fatalf("expected immutable Cache-Control on 304, got %q", got)
+	}
+
+	// 3. Missing valid SHA-256 key -> 404; malformed key -> 400.
+	missingKey := strings.Repeat("0", 64)
+	rec404 := httptest.NewRecorder()
+	handler.ServeHTTP(rec404, httptest.NewRequest(http.MethodGet, "/media/v1/blobs/"+missingKey+"?ticket="+tok, nil))
+	if rec404.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing blob, got %d", rec404.Code)
+	}
+
+	rec400 := httptest.NewRecorder()
+	handler.ServeHTTP(rec400, httptest.NewRequest(http.MethodGet, "/media/v1/blobs/not-a-sha256?ticket="+tok, nil))
+	if rec400.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid blob key, got %d", rec400.Code)
+	}
+}
+
+func TestIndexCacheConcurrentSingleflight(t *testing.T) {
+	mp4Bytes := buildSyntheticAVMP4()
+	var openCount atomic.Int64
+	memStore, err := storage.NewMemoryBackendFromMap(map[string][]byte{
+		"video.mp4": mp4Bytes,
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer func() { _ = memStore.Close() }()
+
+	countingBackend := &countingReaderAtBackend{Backend: memStore, opens: &openCount}
+	svc, err := NewService(Config{
+		Signer: newTestSigner(t),
+		Assets: &mapAssetResolver{
+			assets: map[int64]AssetMeta{
+				55: {
+					AssetID:       55,
+					LibraryID:     1,
+					RelPath:       "video.mp4",
+					FileSize:      int64(len(mp4Bytes)),
+					Container:     "mp4",
+					DurationMS:    8000,
+					MediaRevision: 1,
+					AudioTracks:   []TrackMeta{{Index: 1, Codec: "aac", Channels: 2, IsDefault: true}},
+				},
+			},
+			backend: countingBackend,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/media/v1/assets/55/remux/master.m3u8", nil)
+			if err := svc.ServeRemuxMaster(context.Background(), rec, req, 55, ""); err != nil {
+				errs <- err
+				return
+			}
+			if rec.Code != http.StatusOK {
+				errs <- fmt.Errorf("unexpected status %d", rec.Code)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Fatalf("concurrent ServeRemuxMaster error: %v", e)
+	}
+	if opens := openCount.Load(); opens != 1 {
+		t.Fatalf("expected singleflight index load to open file once, opened %d times", opens)
+	}
+}
+
+type countingReaderAtBackend struct {
+	storage.Backend
+	opens *atomic.Int64
+}
+
+func (c *countingReaderAtBackend) OpenReaderAt(ctx context.Context, relPath string) (storage.ReaderAtCloser, int64, error) {
+	c.opens.Add(1)
+	return c.Backend.OpenReaderAt(ctx, relPath)
+}
+
+// --- Synthetic MP4 fixture helpers (stdlib only, zero FFmpeg) ---
+
+func hasTopLevelMP4Box(data []byte, boxType string) bool {
+	off := 0
+	for off+8 <= len(data) {
+		sz := int(binary.BigEndian.Uint32(data[off : off+4]))
+		typ := string(data[off+4 : off+8])
+		if sz < 8 || off+sz > len(data) {
+			return false
+		}
+		if typ == boxType {
+			return true
+		}
+		off += sz
+	}
+	return false
+}
+
+// buildSyntheticAVMP4 constructs a valid non-fragmented MP4 with:
+//   - Track 0: H.264 video (1280x720, 8 seconds, 2 keyframe GOPs at 0s and 4s)
+//   - Track 1: AAC-LC stereo audio (48kHz, 8 seconds)
+func buildSyntheticAVMP4() []byte {
+	// 8 video frames @ 1fps (timescale 1000, delta 1000ms each) with sync frames at 1 and 5 (0s and 4s).
+	videoSamples := make([][]byte, 8)
+	for i := range videoSamples {
+		nalType := byte(0x41) // non-IDR slice
+		if i == 0 || i == 4 {
+			nalType = 0x65 // IDR slice
+		}
+		nal := []byte{nalType, 0x88, 0x84, byte(i), 0xAA, 0xBB}
+		sample := make([]byte, 4+len(nal))
+		binary.BigEndian.PutUint32(sample[0:4], uint32(len(nal)))
+		copy(sample[4:], nal)
+		videoSamples[i] = sample
+	}
+
+	// 8 audio frames @ 1s each (timescale 48000, delta 48000) for clean deterministic timing.
+	audioSamples := make([][]byte, 8)
+	for i := range audioSamples {
+		audioSamples[i] = []byte{0x21, 0x10, 0x04, 0x60, 0x8C, 0x1C, byte(i), 0x55}
+	}
+
+	avcC := makeSampleAVCC()
+	esds := makeSampleESDS(2, 3, 2) // AAC-LC, 48kHz (idx=3), stereo (2ch)
+
+	type trackDef struct {
+		handler    string
+		fourCC     string
+		timescale  uint32
+		delta      uint32
+		width      uint16
+		height     uint16
+		channels   uint16
+		sampleRate uint32
+		lang       string
+		cfgType    string
+		cfgPayload []byte
+		samples    [][]byte
+		stss       []uint32
+	}
+
+	tracks := []trackDef{
+		{
+			handler:    "vide",
+			fourCC:     "avc1",
+			timescale:  1000,
+			delta:      1000,
+			width:      1280,
+			height:     720,
+			lang:       "und",
+			cfgType:    "avcC",
+			cfgPayload: avcC,
+			samples:    videoSamples,
+			stss:       []uint32{1, 5},
+		},
+		{
+			handler:    "soun",
+			fourCC:     "mp4a",
+			timescale:  48000,
+			delta:      48000,
+			channels:   2,
+			sampleRate: 48000,
+			lang:       "eng",
+			cfgType:    "esds",
+			cfgPayload: esds,
+			samples:    audioSamples,
+		},
+	}
+
+	var ftypBuf bytes.Buffer
+	writeMP4Box(&ftypBuf, "ftyp", func(b *bytes.Buffer) {
+		b.WriteString("isom")
+		_ = binary.Write(b, binary.BigEndian, uint32(0))
+		b.WriteString("isom")
+	})
+	ftypBytes := ftypBuf.Bytes()
+
+	mdatBase := len(ftypBytes) + 8
+	var mdatPayload []byte
+	chunkOffsets := make([][]uint32, len(tracks))
+	for ti, tr := range tracks {
+		offs := make([]uint32, len(tr.samples))
+		for si, s := range tr.samples {
+			offs[si] = uint32(mdatBase + len(mdatPayload))
+			mdatPayload = append(mdatPayload, s...)
+		}
+		chunkOffsets[ti] = offs
+	}
+
+	var out bytes.Buffer
+	out.Write(ftypBytes)
+	writeMP4Box(&out, "mdat", func(b *bytes.Buffer) {
+		b.Write(mdatPayload)
+	})
+
+	identityMatrix := []byte{
+		0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0,
+		0, 0, 0, 0, 0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0,
+		0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0x00, 0x00, 0x00,
+	}
+
+	writeMP4Box(&out, "moov", func(moov *bytes.Buffer) {
+		writeMP4FullBox(moov, "mvhd", 0, 0, func(b *bytes.Buffer) {
+			_ = binary.Write(b, binary.BigEndian, uint32(0))
+			_ = binary.Write(b, binary.BigEndian, uint32(0))
+			_ = binary.Write(b, binary.BigEndian, uint32(1000)) // timescale
+			_ = binary.Write(b, binary.BigEndian, uint32(8000)) // duration 8s
+			_ = binary.Write(b, binary.BigEndian, int32(0x00010000))
+			_ = binary.Write(b, binary.BigEndian, int16(0x0100))
+			b.Write(make([]byte, 10))
+			b.Write(identityMatrix)
+			b.Write(make([]byte, 24))
+			_ = binary.Write(b, binary.BigEndian, uint32(len(tracks)+1))
+		})
+
+		for ti, tr := range tracks {
+			writeMP4Box(moov, "trak", func(trak *bytes.Buffer) {
+				writeMP4FullBox(trak, "tkhd", 0, 3, func(b *bytes.Buffer) {
+					_ = binary.Write(b, binary.BigEndian, uint32(0))
+					_ = binary.Write(b, binary.BigEndian, uint32(0))
+					_ = binary.Write(b, binary.BigEndian, uint32(ti+1))
+					_ = binary.Write(b, binary.BigEndian, uint32(0))
+					_ = binary.Write(b, binary.BigEndian, uint32(8000))
+					b.Write(make([]byte, 8))
+					_ = binary.Write(b, binary.BigEndian, int16(0))
+					_ = binary.Write(b, binary.BigEndian, int16(0))
+					_ = binary.Write(b, binary.BigEndian, int16(0))
+					_ = binary.Write(b, binary.BigEndian, uint16(0))
+					b.Write(identityMatrix)
+					_ = binary.Write(b, binary.BigEndian, uint32(tr.width)<<16)
+					_ = binary.Write(b, binary.BigEndian, uint32(tr.height)<<16)
+				})
+
+				writeMP4Box(trak, "mdia", func(mdia *bytes.Buffer) {
+					writeMP4FullBox(mdia, "mdhd", 0, 0, func(b *bytes.Buffer) {
+						_ = binary.Write(b, binary.BigEndian, uint32(0))
+						_ = binary.Write(b, binary.BigEndian, uint32(0))
+						_ = binary.Write(b, binary.BigEndian, tr.timescale)
+						_ = binary.Write(b, binary.BigEndian, uint32(len(tr.samples))*tr.delta)
+						_ = binary.Write(b, binary.BigEndian, encodeLang(tr.lang))
+						_ = binary.Write(b, binary.BigEndian, uint16(0))
+					})
+
+					writeMP4FullBox(mdia, "hdlr", 0, 0, func(b *bytes.Buffer) {
+						_ = binary.Write(b, binary.BigEndian, uint32(0))
+						b.WriteString(tr.handler)
+						b.Write(make([]byte, 12))
+						b.WriteByte(0)
+					})
+
+					writeMP4Box(mdia, "minf", func(minf *bytes.Buffer) {
+						writeMP4Box(minf, "stbl", func(stbl *bytes.Buffer) {
+							writeMP4FullBox(stbl, "stsd", 0, 0, func(b *bytes.Buffer) {
+								_ = binary.Write(b, binary.BigEndian, uint32(1))
+								writeMP4Box(b, tr.fourCC, func(se *bytes.Buffer) {
+									if tr.handler == "vide" {
+										se.Write(make([]byte, 6))
+										_ = binary.Write(se, binary.BigEndian, uint16(1))
+										se.Write(make([]byte, 16))
+										_ = binary.Write(se, binary.BigEndian, tr.width)
+										_ = binary.Write(se, binary.BigEndian, tr.height)
+										_ = binary.Write(se, binary.BigEndian, uint32(0x00480000))
+										_ = binary.Write(se, binary.BigEndian, uint32(0x00480000))
+										_ = binary.Write(se, binary.BigEndian, uint32(0))
+										_ = binary.Write(se, binary.BigEndian, uint16(1))
+										se.Write(make([]byte, 32))
+										_ = binary.Write(se, binary.BigEndian, uint16(0x0018))
+										_ = binary.Write(se, binary.BigEndian, uint16(0xFFFF))
+									} else {
+										se.Write(make([]byte, 6))
+										_ = binary.Write(se, binary.BigEndian, uint16(1))
+										se.Write(make([]byte, 8))
+										_ = binary.Write(se, binary.BigEndian, tr.channels)
+										_ = binary.Write(se, binary.BigEndian, uint16(16))
+										_ = binary.Write(se, binary.BigEndian, uint16(0))
+										_ = binary.Write(se, binary.BigEndian, uint16(0))
+										_ = binary.Write(se, binary.BigEndian, tr.sampleRate<<16)
+									}
+									writeMP4Box(se, tr.cfgType, func(cb *bytes.Buffer) {
+										cb.Write(tr.cfgPayload)
+									})
+								})
+							})
+
+							writeMP4FullBox(stbl, "stts", 0, 0, func(b *bytes.Buffer) {
+								_ = binary.Write(b, binary.BigEndian, uint32(1))
+								_ = binary.Write(b, binary.BigEndian, uint32(len(tr.samples)))
+								_ = binary.Write(b, binary.BigEndian, tr.delta)
+							})
+
+							if len(tr.stss) > 0 {
+								writeMP4FullBox(stbl, "stss", 0, 0, func(b *bytes.Buffer) {
+									_ = binary.Write(b, binary.BigEndian, uint32(len(tr.stss)))
+									for _, idx := range tr.stss {
+										_ = binary.Write(b, binary.BigEndian, idx)
+									}
+								})
+							}
+
+							writeMP4FullBox(stbl, "stsc", 0, 0, func(b *bytes.Buffer) {
+								_ = binary.Write(b, binary.BigEndian, uint32(1))
+								_ = binary.Write(b, binary.BigEndian, uint32(1))
+								_ = binary.Write(b, binary.BigEndian, uint32(1))
+								_ = binary.Write(b, binary.BigEndian, uint32(1))
+							})
+
+							writeMP4FullBox(stbl, "stsz", 0, 0, func(b *bytes.Buffer) {
+								_ = binary.Write(b, binary.BigEndian, uint32(0))
+								_ = binary.Write(b, binary.BigEndian, uint32(len(tr.samples)))
+								for _, s := range tr.samples {
+									_ = binary.Write(b, binary.BigEndian, uint32(len(s)))
+								}
+							})
+
+							writeMP4FullBox(stbl, "stco", 0, 0, func(b *bytes.Buffer) {
+								_ = binary.Write(b, binary.BigEndian, uint32(len(chunkOffsets[ti])))
+								for _, off := range chunkOffsets[ti] {
+									_ = binary.Write(b, binary.BigEndian, off)
+								}
+							})
+						})
+					})
+				})
+			})
+		}
+	})
+
+	return out.Bytes()
+}
+
+func makeSampleAVCC() []byte {
+	sps := []byte{0x67, 0x64, 0x00, 0x28, 0xAC, 0xD9, 0x40}
+	pps := []byte{0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0}
+	b := []byte{1, 0x64, 0x00, 0x28, 0xFF, 0xE1}
+	b = binary.BigEndian.AppendUint16(b, uint16(len(sps)))
+	b = append(b, sps...)
+	b = append(b, 1)
+	b = binary.BigEndian.AppendUint16(b, uint16(len(pps)))
+	b = append(b, pps...)
+	return b
+}
+
+func makeSampleESDS(aot, srIdx, ch int) []byte {
+	asc := []byte{
+		byte(aot<<3) | byte((srIdx>>1)&0x07),
+		byte((srIdx&1)<<7) | byte((ch&0x0F)<<3),
+	}
+	// FullBox version/flags (4 zero bytes) + ES_Descriptor wrapping DecoderConfigDescriptor + DecoderSpecificInfo.
+	return []byte{
+		0, 0, 0, 0,
+		0x03, 0x19, 0x00, 0x02, 0x00,
+		0x04, 0x11, 0x40, 0x15, 0x00, 0x00, 0x00,
+		0x00, 0x01, 0xF4, 0x00, 0x00, 0x01, 0xF4, 0x00,
+		0x05, 0x02, asc[0], asc[1],
+		0x06, 0x01, 0x02,
+	}
+}
+
+func writeMP4Box(dst *bytes.Buffer, typ string, bodyFn func(*bytes.Buffer)) {
+	var body bytes.Buffer
+	bodyFn(&body)
+	_ = binary.Write(dst, binary.BigEndian, uint32(8+body.Len()))
+	dst.WriteString(typ)
+	dst.Write(body.Bytes())
+}
+
+func writeMP4FullBox(dst *bytes.Buffer, typ string, version byte, flags uint32, bodyFn func(*bytes.Buffer)) {
+	writeMP4Box(dst, typ, func(b *bytes.Buffer) {
+		vf := (uint32(version) << 24) | (flags & 0x00FFFFFF)
+		_ = binary.Write(b, binary.BigEndian, vf)
+		bodyFn(b)
+	})
+}
+
+func encodeLang(lang string) uint16 {
+	if len(lang) != 3 {
+		lang = "und"
+	}
+	return uint16((lang[0]-0x60)&0x1F)<<10 | uint16((lang[1]-0x60)&0x1F)<<5 | uint16((lang[2]-0x60)&0x1F)
+}
+
+func TestWriteErrorCustomPoolExhaustedInterface(t *testing.T) {
+	rec := httptest.NewRecorder()
+	writeError(rec, customRetryErr{})
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503, got %d", rec.Code)
+	}
+	if got := rec.Header().Get("Retry-After"); got != "5" {
+		t.Fatalf("expected Retry-After: 5, got %q", got)
+	}
+	if !errors.Is(ErrPoolExhausted, ErrPoolExhausted) {
+		t.Fatal("sentinel check failed")
+	}
+}
+
+type customRetryErr struct{}
+
+func (customRetryErr) Error() string         { return "busy" }
+func (customRetryErr) PoolExhausted() bool   { return true }
+func (customRetryErr) RetryAfterSeconds() int { return 5 }

@@ -1,0 +1,896 @@
+package compute
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/moooyo/goby/internal/core/playback"
+	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/workerwire"
+	"github.com/moooyo/goby/internal/platform/bus"
+	"github.com/moooyo/goby/internal/platform/segcache"
+)
+
+func TestWorkerRegistryCapabilityMatchingAndLifecycle(t *testing.T) {
+	ctx := context.Background()
+	eventBus := bus.NewMemoryBus("test-node")
+	defer eventBus.Close()
+
+	var (
+		evMu   sync.Mutex
+		events []WorkerStateEvent
+	)
+	unsub := eventBus.Subscribe(bus.TopicWorkerState, func(_ context.Context, ev bus.Event) {
+		var we WorkerStateEvent
+		if err := json.Unmarshal(ev.Payload, &we); err == nil {
+			evMu.Lock()
+			events = append(events, we)
+			evMu.Unlock()
+		}
+	})
+	defer unsub()
+
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	reg := NewWorkerRegistry(NewMemoryWorkerRepo(), eventBus, 30*time.Second)
+	reg.SetClock(func() time.Time { return now })
+
+	amdWorker := WorkerRecord{
+		WorkerID:     "amd-gfx1150",
+		AdvertiseURL: "http://10.0.0.11:8098",
+		Capabilities: ffmpeg.HardwareMatrix{
+			Backend: ffmpeg.BackendVAAPI,
+			Vendor:  ffmpeg.VendorAMD,
+			Decode: []ffmpeg.CodecCap{
+				{Codec: "h264", MaxBitDepth: 8, Chroma: []string{ffmpeg.Chroma420}},
+				{Codec: "hevc", MaxBitDepth: 10, Chroma: []string{ffmpeg.Chroma420}},
+			},
+			Encode: []ffmpeg.CodecCap{
+				{Codec: "h264", MaxBitDepth: 8},
+				{Codec: "hevc", MaxBitDepth: 10},
+			},
+			Filters: ffmpeg.FilterCap{
+				ScaleVAAPI:       true,
+				DeinterlaceVAAPI: false, // AMD radeonsi gfx1150 cannot run deinterlace_vaapi
+				VulkanLibplacebo: true,
+				VulkanYadif:      true,
+			},
+		},
+		EncodeSlots: 8,
+		FreeSlots:   6,
+		EWMALoad:    0.15,
+	}
+
+	intelBusy := WorkerRecord{
+		WorkerID:     "intel-qsv-busy",
+		AdvertiseURL: "http://10.0.0.12:8098",
+		Capabilities: ffmpeg.HardwareMatrix{
+			Backend: ffmpeg.BackendVAAPI,
+			Vendor:  ffmpeg.VendorIntel,
+			Decode: []ffmpeg.CodecCap{
+				{Codec: "h264", MaxBitDepth: 8, Chroma: []string{ffmpeg.Chroma420}},
+				{Codec: "hevc", MaxBitDepth: 10, Chroma: []string{ffmpeg.Chroma420, ffmpeg.Chroma422}},
+			},
+			Encode: []ffmpeg.CodecCap{
+				{Codec: "h264", MaxBitDepth: 8},
+				{Codec: "hevc", MaxBitDepth: 10},
+			},
+			Filters: ffmpeg.FilterCap{
+				ScaleVAAPI:       true,
+				DeinterlaceVAAPI: true,
+				VulkanLibplacebo: false,
+				VulkanYadif:      false,
+			},
+		},
+		EncodeSlots: 6,
+		FreeSlots:   4,
+		EWMALoad:    0.72,
+	}
+
+	intelCool := intelBusy
+	intelCool.WorkerID = "intel-qsv-cool"
+	intelCool.AdvertiseURL = "http://10.0.0.13:8098"
+	intelCool.FreeSlots = 4
+	intelCool.EWMALoad = 0.20
+
+	staleWorker := amdWorker
+	staleWorker.WorkerID = "stale-node"
+	staleWorker.AdvertiseURL = "http://10.0.0.14:8098"
+	staleWorker.FreeSlots = 16
+	staleWorker.EWMALoad = 0.01
+	staleWorker.LastHeartbeat = now.Add(-60 * time.Second)
+
+	for _, rec := range []WorkerRecord{amdWorker, intelBusy, intelCool, staleWorker} {
+		if err := reg.Heartbeat(ctx, rec); err != nil {
+			t.Fatalf("Heartbeat(%s): %v", rec.WorkerID, err)
+		}
+	}
+
+	// 1. Stale worker must be excluded from ListActive.
+	active, err := reg.ListActive(ctx)
+	if err != nil {
+		t.Fatalf("ListActive: %v", err)
+	}
+	if len(active) != 3 {
+		t.Fatalf("expected 3 active workers (stale excluded), got %d", len(active))
+	}
+
+	// 2. When VAAPI deinterlace is strictly required, skip AMD worker
+	// (DeinterlaceVAAPI=false) and choose lowest EWMA load between equal-slot Intel nodes.
+	chosen, err := reg.SelectWorker(ctx, CapabilityRequirement{
+		SourceCodec:             "hevc",
+		SourceBitDepth:          10,
+		SourceChroma:            ffmpeg.Chroma420,
+		SourceInterlaced:        true,
+		TargetCodec:             "h264",
+		TargetBitDepth:          8,
+		RequireHardware:         true,
+		RequireVAAPIDeinterlace: true,
+	})
+	if err != nil {
+		t.Fatalf("SelectWorker(vaapi deint): %v", err)
+	}
+	if chosen.WorkerID != "intel-qsv-cool" {
+		t.Fatalf("expected intel-qsv-cool (DeinterlaceVAAPI=true + lowest EWMA), got %s", chosen.WorkerID)
+	}
+
+	// 3. HDR10 with RequireHardware must pick AMD worker (VulkanLibplacebo=true).
+	chosenHDR, err := reg.SelectWorker(ctx, CapabilityRequirement{
+		SourceCodec:     "hevc",
+		SourceBitDepth:  10,
+		SourceChroma:    ffmpeg.Chroma420,
+		SourceHDR:       ffmpeg.HDR10,
+		TargetCodec:     "h264",
+		TargetBitDepth:  8,
+		RequireHardware: true,
+	})
+	if err != nil {
+		t.Fatalf("SelectWorker(hdr10): %v", err)
+	}
+	if chosenHDR.WorkerID != "amd-gfx1150" {
+		t.Fatalf("expected amd-gfx1150 for Vulkan HDR tonemap, got %s", chosenHDR.WorkerID)
+	}
+
+	// 4. 10-bit 4:2:2 hardware decode must skip AMD (4:2:0 only) and select intel-qsv-cool.
+	chosen422, err := reg.SelectWorker(ctx, CapabilityRequirement{
+		SourceCodec:     "hevc",
+		SourceBitDepth:  10,
+		SourceChroma:    ffmpeg.Chroma422,
+		TargetCodec:     "h264",
+		TargetBitDepth:  8,
+		RequireHardware: true,
+	})
+	if err != nil {
+		t.Fatalf("SelectWorker(4:2:2): %v", err)
+	}
+	if chosen422.WorkerID != "intel-qsv-cool" {
+		t.Fatalf("expected intel-qsv-cool for 10-bit 4:2:2 HW decode, got %s", chosen422.WorkerID)
+	}
+
+	// 5. Draining exclusion: mark intel-qsv-cool draining -> falls back to intel-qsv-busy.
+	if err := reg.MarkDraining(ctx, "intel-qsv-cool", true); err != nil {
+		t.Fatalf("MarkDraining: %v", err)
+	}
+	chosenAfterDrain, err := reg.SelectWorker(ctx, CapabilityRequirement{
+		SourceCodec:             "hevc",
+		SourceBitDepth:          10,
+		SourceChroma:            ffmpeg.Chroma420,
+		SourceInterlaced:        true,
+		TargetCodec:             "h264",
+		RequireVAAPIDeinterlace: true,
+	})
+	if err != nil {
+		t.Fatalf("SelectWorker after drain: %v", err)
+	}
+	if chosenAfterDrain.WorkerID != "intel-qsv-busy" {
+		t.Fatalf("expected intel-qsv-busy after draining cool node, got %s", chosenAfterDrain.WorkerID)
+	}
+
+	// 6. Delete intel-qsv-busy -> no matching worker for VAAPI deinterlace.
+	if err := reg.Delete(ctx, "intel-qsv-busy"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if _, err := reg.SelectWorker(ctx, CapabilityRequirement{
+		SourceInterlaced:        true,
+		TargetCodec:             "h264",
+		RequireVAAPIDeinterlace: true,
+	}); !errors.Is(err, ErrNoMatchingWorker) {
+		t.Fatalf("expected ErrNoMatchingWorker, got %v", err)
+	}
+
+	// 7. CapabilityRequirementFromPlan helper smoke test.
+	capFromPlan := CapabilityRequirementFromPlan(
+		playback.AssetDescriptor{
+			Video: &playback.VideoStream{
+				Codec:       "hevc",
+				BitDepth:    10,
+				Chroma:      "420",
+				DolbyVision: true,
+				Interlaced:  false,
+			},
+		},
+		playback.MediaPlan{
+			TargetVideoCodec: "h264",
+			SubtitleDelivery: playback.SubtitleBurnIn,
+		},
+	)
+	if capFromPlan.SourceHDR != ffmpeg.HDRDolbyVision || !capFromPlan.BurnSubtitle || capFromPlan.TargetCodec != "h264" {
+		t.Fatalf("unexpected CapabilityRequirementFromPlan: %+v", capFromPlan)
+	}
+
+	// 8. Verify TopicWorkerState events were published for heartbeats, draining, and deletion.
+	evMu.Lock()
+	evCount := len(events)
+	evMu.Unlock()
+	if evCount < 6 {
+		t.Fatalf("expected >=6 TopicWorkerState events, got %d", evCount)
+	}
+}
+
+// syntheticStreamRunner deterministically emits init (-1) and sequential media
+// segments starting at req.SegmentIndex, tracking runner invocations and active
+// concurrency for race-free assertions.
+type syntheticStreamRunner struct {
+	maxSegIndex   int
+	emitDelay     time.Duration
+	teardownDelay time.Duration
+
+	starts        atomic.Int64
+	active        atomic.Int64
+	maxConcurrent atomic.Int64
+
+	mu             sync.Mutex
+	maxEmittedByID map[int64]int
+	activeBySess   map[int64]int
+	overlapErr     error
+}
+
+func newSyntheticStreamRunner(maxSeg int, emitDelay time.Duration) *syntheticStreamRunner {
+	return &syntheticStreamRunner{
+		maxSegIndex:    maxSeg,
+		emitDelay:      emitDelay,
+		maxEmittedByID: make(map[int64]int),
+		activeBySess:   make(map[int64]int),
+	}
+}
+
+func (r *syntheticStreamRunner) RunStream(ctx context.Context, req SegmentRequest, emit func(segIndex int, data []byte) error) error {
+	r.starts.Add(1)
+	cur := r.active.Add(1)
+	for {
+		prev := r.maxConcurrent.Load()
+		if cur <= prev || r.maxConcurrent.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+
+	r.mu.Lock()
+	r.activeBySess[req.SessionID]++
+	if r.activeBySess[req.SessionID] > 1 && r.overlapErr == nil {
+		r.overlapErr = fmt.Errorf("overlapping runner detected for session %d (count=%d)", req.SessionID, r.activeBySess[req.SessionID])
+	}
+	r.mu.Unlock()
+
+	defer func() {
+		if r.teardownDelay > 0 {
+			time.Sleep(r.teardownDelay)
+		}
+		r.mu.Lock()
+		r.activeBySess[req.SessionID]--
+		r.mu.Unlock()
+		r.active.Add(-1)
+	}()
+
+	startSeg := req.SegmentIndex
+	if startSeg < 0 {
+		startSeg = 0
+	}
+
+	if err := emit(-1, []byte(fmt.Sprintf("init:a%d:%s", req.AssetID, req.ProfileHash))); err != nil {
+		return err
+	}
+
+	for seg := startSeg; seg <= r.maxSegIndex; seg++ {
+		if r.emitDelay > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(r.emitDelay):
+			}
+		} else if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		payload := []byte(fmt.Sprintf("seg:a%d:%s:%d", req.AssetID, req.ProfileHash, seg))
+		r.mu.Lock()
+		if prev, ok := r.maxEmittedByID[req.SessionID]; !ok || seg > prev {
+			r.maxEmittedByID[req.SessionID] = seg
+		}
+		r.mu.Unlock()
+
+		if err := emit(seg, payload); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *syntheticStreamRunner) maxEmitted(sessionID int64) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if v, ok := r.maxEmittedByID[sessionID]; ok {
+		return v
+	}
+	return -2
+}
+
+func TestSchedulerSequentialPlaybackAndBackpressureWatermark(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cache, err := segcache.NewRingStore(32<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	runner := newSyntheticStreamRunner(100, 1*time.Millisecond)
+	sched, err := NewScheduler(runner, cache, SchedulerConfig{
+		MaxPoolSlots:      4,
+		QueueTimeout:      500 * time.Millisecond,
+		SeekDebounce:      5 * time.Millisecond,
+		LookaheadSegments: 6, // 24s lookahead on 4s grid
+		IdleTimeout:       5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer sched.Close()
+
+	baseReq := SegmentRequest{
+		SessionID:      101,
+		AssetID:        42,
+		MediaRevision:  1,
+		ProfileHash:    "1080p-8m-h264-aac",
+		Track:          "muxed",
+		GridDurationMS: 4000,
+		Mode:           ModeWindowCMAF,
+	}
+
+	// Request init.mp4 (-1) and seg 0.
+	initReq := baseReq
+	initReq.SegmentIndex = -1
+	initData, err := sched.FetchSegment(ctx, initReq)
+	if err != nil || string(initData) != "init:a42:1080p-8m-h264-aac" {
+		t.Fatalf("FetchSegment(init): data=%q err=%v", string(initData), err)
+	}
+
+	seg0Req := baseReq
+	seg0Req.SegmentIndex = 0
+	seg0Data, err := sched.FetchSegment(ctx, seg0Req)
+	if err != nil || string(seg0Data) != "seg:a42:1080p-8m-h264-aac:0" {
+		t.Fatalf("FetchSegment(0): data=%q err=%v", string(seg0Data), err)
+	}
+
+	// Wait briefly for lookahead to fill to cursor(0) + 6 = seg 6, then verify
+	// backpressure pauses the runner at seg 6 (no runaway encoding past watermark).
+	deadline := time.Now().Add(2 * time.Second)
+	for runner.maxEmitted(101) < 6 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if got := runner.maxEmitted(101); got != 6 {
+		t.Fatalf("expected backpressure pause at watermark seg 6, got maxEmitted=%d", got)
+	}
+	time.Sleep(40 * time.Millisecond)
+	if got := runner.maxEmitted(101); got != 6 {
+		t.Fatalf("runner did not remain paused at lookahead watermark; advanced to seg %d", got)
+	}
+
+	// Advance playback cursor sequentially across segments 1..10:
+	// - runner must resume automatically on cache hits,
+	// - runner must NOT restart (total starts == 1!).
+	for seg := 1; seg <= 10; seg++ {
+		r := baseReq
+		r.SegmentIndex = seg
+		got, err := sched.FetchSegment(ctx, r)
+		if err != nil {
+			t.Fatalf("FetchSegment(%d): %v", seg, err)
+		}
+		want := fmt.Sprintf("seg:a42:1080p-8m-h264-aac:%d", seg)
+		if string(got) != want {
+			t.Fatalf("seg %d mismatch: got %q want %q", seg, string(got), want)
+		}
+	}
+
+	deadline = time.Now().Add(2 * time.Second)
+	for runner.maxEmitted(101) < 16 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if got := runner.maxEmitted(101); got != 16 {
+		t.Fatalf("expected watermark to advance to cursor(10)+6=16, got %d", got)
+	}
+	if starts := runner.starts.Load(); starts != 1 {
+		t.Fatalf("sequential playback must not restart runner; got %d starts", starts)
+	}
+
+	sched.ReleaseSession(101)
+	if active := runner.active.Load(); active != 0 {
+		t.Fatalf("expected 0 active runners after ReleaseSession, got %d", active)
+	}
+	if stats := sched.Stats(); stats.UsedSlots != 0 {
+		t.Fatalf("expected 0 used slots after ReleaseSession, got %d", stats.UsedSlots)
+	}
+}
+
+func TestScheduler100ConcurrencyContinuousSeekPreemptionAndReuse(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	cache, err := segcache.NewRingStore(64<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	runner := newSyntheticStreamRunner(1000, 1*time.Millisecond)
+	runner.teardownDelay = 2 * time.Millisecond
+
+	const poolSlots = 8
+	sched, err := NewScheduler(runner, cache, SchedulerConfig{
+		MaxPoolSlots:      poolSlots,
+		QueueTimeout:      2 * time.Second,
+		SeekDebounce:      5 * time.Millisecond,
+		LookaheadSegments: 6,
+		IdleTimeout:       10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer sched.Close()
+
+	// Part 1: Saturate all 8 global pool slots with 8 distinct sessions on 8 distinct
+	// assets, then fire rapid concurrent continuous seeks across all 8 sessions
+	// (100+ total seek requests) while the pool is 100% FULL.
+	// Guarantee: ZERO ErrPoolBusy (zero 429/503) for same-session scrubbing,
+	// ZERO overlapping runners per session, and every final seek target succeeds!
+	var wg sync.WaitGroup
+	var errPoolBusyCount atomic.Int64
+	var unexpectedErrCount atomic.Int64
+
+	// Acquire all 8 slots first so the pool is at 100% capacity.
+	for i := 0; i < poolSlots; i++ {
+		sessID := int64(1000 + i)
+		assetID := int64(2000 + i)
+		data, err := sched.FetchSegment(ctx, SegmentRequest{
+			SessionID:      sessID,
+			AssetID:        assetID,
+			MediaRevision:  1,
+			ProfileHash:    "1080p-8m-h264-aac",
+			Track:          "muxed",
+			SegmentIndex:   0,
+			GridDurationMS: 4000,
+			Mode:           ModeWindowCMAF,
+		})
+		if err != nil || len(data) == 0 {
+			t.Fatalf("initial slot warm session %d failed: %v", sessID, err)
+		}
+	}
+	if stats := sched.Stats(); stats.UsedSlots != poolSlots {
+		t.Fatalf("expected pool saturated at %d slots, got %d", poolSlots, stats.UsedSlots)
+	}
+
+	// Launch 100 concurrent scrub bursts across the 8 active sessions (each session
+	// performs rapid overlapping jumps, then settles on a deterministic final target).
+	const scrubsPerSession = 13 // 8 * 13 = 104 concurrent scrub requests
+	for i := 0; i < poolSlots; i++ {
+		sessID := int64(1000 + i)
+		assetID := int64(2000 + i)
+		wg.Add(1)
+		go func(sID, aID int64, idx int) {
+			defer wg.Done()
+			var scrubWG sync.WaitGroup
+			for step := 1; step <= scrubsPerSession; step++ {
+				targetSeg := step * 30 // jump well outside lookahead window every time
+				scrubWG.Add(1)
+				go func(seg int) {
+					defer scrubWG.Done()
+					_, err := sched.FetchSegment(ctx, SegmentRequest{
+						SessionID:      sID,
+						AssetID:        aID,
+						MediaRevision:  1,
+						ProfileHash:    "1080p-8m-h264-aac",
+						Track:          "muxed",
+						SegmentIndex:   seg,
+						GridDurationMS: 4000,
+						Mode:           ModeWindowCMAF,
+					})
+					if errors.Is(err, ErrPoolBusy) {
+						errPoolBusyCount.Add(1)
+					} else if err != nil && !errors.Is(err, ErrPreempted) {
+						unexpectedErrCount.Add(1)
+					}
+				}(targetSeg)
+				time.Sleep(1 * time.Millisecond)
+			}
+			scrubWG.Wait()
+
+			// Final settled seek MUST succeed with exact segment bytes and zero ErrPoolBusy.
+			finalSeg := 700 + idx*10
+			got, err := sched.FetchSegment(ctx, SegmentRequest{
+				SessionID:      sID,
+				AssetID:        aID,
+				MediaRevision:  1,
+				ProfileHash:    "1080p-8m-h264-aac",
+				Track:          "muxed",
+				SegmentIndex:   finalSeg,
+				GridDurationMS: 4000,
+				Mode:           ModeWindowCMAF,
+			})
+			if errors.Is(err, ErrPoolBusy) {
+				errPoolBusyCount.Add(1)
+				return
+			}
+			want := fmt.Sprintf("seg:a%d:1080p-8m-h264-aac:%d", aID, finalSeg)
+			if err != nil || string(got) != want {
+				unexpectedErrCount.Add(1)
+			}
+		}(sessID, assetID, i)
+	}
+	wg.Wait()
+
+	if busy := errPoolBusyCount.Load(); busy != 0 {
+		t.Fatalf("same-session continuous seek must produce ZERO ErrPoolBusy, got %d", busy)
+	}
+	if bad := unexpectedErrCount.Load(); bad != 0 {
+		t.Fatalf("unexpected errors during continuous seek test: %d", bad)
+	}
+
+	runner.mu.Lock()
+	overlapErr := runner.overlapErr
+	runner.mu.Unlock()
+	if overlapErr != nil {
+		t.Fatalf("session runner overlap violation: %v", overlapErr)
+	}
+
+	// Release all 8 sessions and verify zero leaked goroutines/runners/slots.
+	for i := 0; i < poolSlots; i++ {
+		sched.ReleaseSession(int64(1000 + i))
+	}
+	if active := runner.active.Load(); active != 0 {
+		t.Fatalf("expected 0 active runners after releasing sessions, got %d", active)
+	}
+	if stats := sched.Stats(); stats.UsedSlots != 0 {
+		t.Fatalf("expected 0 used slots after releasing sessions, got %d", stats.UsedSlots)
+	}
+
+	// Part 2: 100 concurrent distinct users requesting the SAME shared asset/profile/segment
+	// must hit segcache + in-flight coalescing with ZERO duplicate compute (starts increases by 1).
+	startsBefore := runner.starts.Load()
+	const sharedUsers = 100
+	var sharedWG sync.WaitGroup
+	var sharedErrs atomic.Int64
+	for u := 0; u < sharedUsers; u++ {
+		sharedWG.Add(1)
+		go func(userIdx int) {
+			defer sharedWG.Done()
+			got, err := sched.FetchSegment(ctx, SegmentRequest{
+				SessionID:      int64(50000 + userIdx),
+				AssetID:        9999,
+				MediaRevision:  3,
+				ProfileHash:    "1080p-8m-h264-aac",
+				Track:          "muxed",
+				SegmentIndex:   4,
+				GridDurationMS: 4000,
+				Mode:           ModeWindowCMAF,
+			})
+			want := "seg:a9999:1080p-8m-h264-aac:4"
+			if err != nil || string(got) != want {
+				sharedErrs.Add(1)
+			}
+		}(u)
+	}
+	sharedWG.Wait()
+
+	if bad := sharedErrs.Load(); bad != 0 {
+		t.Fatalf("expected 0 errors across 100 shared-asset users, got %d", bad)
+	}
+	startsDelta := runner.starts.Load() - startsBefore
+	if startsDelta != 1 {
+		t.Fatalf("expected exactly 1 runner start for 100 concurrent users on same asset/segment, got %d", startsDelta)
+	}
+
+	if err := sched.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if active := runner.active.Load(); active != 0 {
+		t.Fatalf("expected 0 active runners after Close, got %d", active)
+	}
+}
+
+func TestSchedulerCrossUserPoolSaturationReturnsErrPoolBusy(t *testing.T) {
+	ctx := context.Background()
+	cache, err := segcache.NewRingStore(16<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	runner := newSyntheticStreamRunner(50, 2*time.Millisecond)
+	sched, err := NewScheduler(runner, cache, SchedulerConfig{
+		MaxPoolSlots:      2,
+		QueueTimeout:      60 * time.Millisecond,
+		SeekDebounce:      5 * time.Millisecond,
+		LookaheadSegments: 4,
+		IdleTimeout:       5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer sched.Close()
+
+	// Two distinct sessions saturate MaxPoolSlots = 2.
+	for i := 1; i <= 2; i++ {
+		_, err := sched.FetchSegment(ctx, SegmentRequest{
+			SessionID:      int64(i),
+			AssetID:        int64(100 + i),
+			MediaRevision:  1,
+			ProfileHash:    "720p-3m-h264-aac",
+			Track:          "muxed",
+			SegmentIndex:   0,
+			GridDurationMS: 4000,
+			Mode:           ModeWindowCMAF,
+		})
+		if err != nil {
+			t.Fatalf("session %d failed: %v", i, err)
+		}
+	}
+
+	// Third distinct session on a distinct asset must fail fast with ErrPoolBusy.
+	_, err = sched.FetchSegment(ctx, SegmentRequest{
+		SessionID:      3,
+		AssetID:        103,
+		MediaRevision:  1,
+		ProfileHash:    "720p-3m-h264-aac",
+		Track:          "muxed",
+		SegmentIndex:   0,
+		GridDurationMS: 4000,
+		Mode:           ModeWindowCMAF,
+	})
+	if !errors.Is(err, ErrPoolBusy) {
+		t.Fatalf("expected ErrPoolBusy when distinct users exceed MaxPoolSlots, got %v", err)
+	}
+	if stats := sched.Stats(); stats.PoolBusyRejects != 1 {
+		t.Fatalf("expected PoolBusyRejects=1, got %d", stats.PoolBusyRejects)
+	}
+
+	// Releasing session 1 frees a slot so session 3 succeeds immediately.
+	sched.ReleaseSession(1)
+	data, err := sched.FetchSegment(ctx, SegmentRequest{
+		SessionID:      3,
+		AssetID:        103,
+		MediaRevision:  1,
+		ProfileHash:    "720p-3m-h264-aac",
+		Track:          "muxed",
+		SegmentIndex:   0,
+		GridDurationMS: 4000,
+		Mode:           ModeWindowCMAF,
+	})
+	if err != nil || string(data) != "seg:a103:720p-3m-h264-aac:0" {
+		t.Fatalf("session 3 after slot release: data=%q err=%v", string(data), err)
+	}
+}
+
+func TestRemoteWorkerRunnerDemuxStreamAndRangeURLFallback(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	secret := bytes.Repeat([]byte("k"), 32)
+	clientAuth, err := workerwire.NewAuthenticator(secret)
+	if err != nil {
+		t.Fatalf("NewAuthenticator(client): %v", err)
+	}
+	serverAuth, err := workerwire.NewAuthenticator(secret)
+	if err != nil {
+		t.Fatalf("NewAuthenticator(server): %v", err)
+	}
+
+	var (
+		mu             sync.Mutex
+		seenModes      []string
+		seenRangeURLs  []string
+		seenBodyChunks []string
+		seenCallerIDs  []string
+		forceBusy      atomic.Bool
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != RemoteWorkerWindowPath {
+			http.NotFound(w, r)
+			return
+		}
+		rawSpec := r.Header.Get(HeaderJobSpec)
+		if rawSpec == "" {
+			http.Error(w, "missing job spec", http.StatusBadRequest)
+			return
+		}
+		callerID, verr := serverAuth.VerifyRequest(r, JobSpecDigestHex([]byte(rawSpec)), time.Now().UTC())
+		if verr != nil {
+			http.Error(w, verr.Error(), http.StatusUnauthorized)
+			return
+		}
+		if forceBusy.Load() {
+			w.Header().Set("Retry-After", "2")
+			http.Error(w, "pool busy", http.StatusServiceUnavailable)
+			return
+		}
+
+		var hdr workerwire.WindowJobHeader
+		if err := json.Unmarshal([]byte(rawSpec), &hdr); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		bodyBytes, _ := io.ReadAll(r.Body)
+
+		mu.Lock()
+		seenCallerIDs = append(seenCallerIDs, callerID)
+		seenModes = append(seenModes, hdr.InputMode)
+		seenRangeURLs = append(seenRangeURLs, hdr.SourceRangeURL)
+		seenBodyChunks = append(seenBodyChunks, string(bodyBytes))
+		mu.Unlock()
+
+		w.WriteHeader(http.StatusOK)
+		_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{
+			Index: -1,
+			Data:  []byte("remote-init-" + hdr.InputMode),
+		})
+		for i := 0; i < 3; i++ {
+			idx := int32(hdr.StartSegment + i)
+			_ = workerwire.WriteSegmentFrame(w, workerwire.SegmentFrame{
+				Index: idx,
+				Data:  []byte(fmt.Sprintf("remote-%s-seg-%d", hdr.InputMode, idx)),
+			})
+		}
+	}))
+	defer srv.Close()
+
+	reg := NewWorkerRegistry(NewMemoryWorkerRepo(), nil, 30*time.Second)
+	if err := reg.RegisterFromWire(ctx, workerwire.RegisterRequest{
+		WorkerID:     "worker-vaapi-1",
+		AdvertiseURL: srv.URL,
+		Capabilities: ffmpeg.HardwareMatrix{
+			Backend: ffmpeg.BackendVAAPI,
+			Vendor:  ffmpeg.VendorAMD,
+			Decode:  []ffmpeg.CodecCap{{Codec: "hevc", MaxBitDepth: 10, Chroma: []string{ffmpeg.Chroma420}}},
+			Encode:  []ffmpeg.CodecCap{{Codec: "h264", MaxBitDepth: 8}},
+			Filters: ffmpeg.FilterCap{ScaleVAAPI: true, VulkanLibplacebo: true, VulkanYadif: true},
+		},
+		EncodeSlots: 8,
+		FreeSlots:   8,
+		EWMALoad:    0.1,
+	}); err != nil {
+		t.Fatalf("RegisterFromWire: %v", err)
+	}
+
+	remoteRunner := &RemoteWorkerRunner{
+		Registry:       reg,
+		Auth:           clientAuth,
+		CallerID:       "goby-edge-1",
+		Client:         srv.Client(),
+		WindowSegments: 6,
+	}
+
+	cache, err := segcache.NewRingStore(16<<20, "")
+	if err != nil {
+		t.Fatalf("NewRingStore: %v", err)
+	}
+	sched, err := NewScheduler(remoteRunner, cache, SchedulerConfig{
+		MaxPoolSlots:      4,
+		SeekDebounce:      5 * time.Millisecond,
+		LookaheadSegments: 6,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+	defer sched.Close()
+
+	// 1. Mainstream Demux-at-Edge chunk mode (demux_stream).
+	demuxReq := SegmentRequest{
+		SessionID:      701,
+		AssetID:        501,
+		MediaRevision:  1,
+		ProfileHash:    "1080p-8m-h264-aac",
+		Track:          "muxed",
+		SegmentIndex:   2,
+		GridDurationMS: 4000,
+		Mode:           ModeWindowCMAF,
+		WindowSpec: &ffmpeg.WindowTranscodeSpec{
+			VideoStreamIndex: 0,
+			AudioStreamIndex: 1,
+			VideoCodec:       "h264",
+			SourceCodec:      "hevc",
+			SourceBitDepth:   10,
+			SourceChroma:     ffmpeg.Chroma420,
+			AudioCodec:       "aac",
+		},
+		DemuxWindowReader: func(_ context.Context, startMS, windowMS int64) (io.ReadCloser, error) {
+			chunk := fmt.Sprintf("demux-chunk@%dms+%dms", startMS, windowMS)
+			return io.NopCloser(strings.NewReader(chunk)), nil
+		},
+	}
+	seg2, err := sched.FetchSegment(ctx, demuxReq)
+	if err != nil || string(seg2) != "remote-demux_stream-seg-2" {
+		t.Fatalf("demux_stream FetchSegment(2): data=%q err=%v", string(seg2), err)
+	}
+	// Init segment and seg 3 emitted by the same remote response must now hit segcache directly.
+	demuxInit := demuxReq
+	demuxInit.SegmentIndex = -1
+	initBytes, err := sched.FetchSegment(ctx, demuxInit)
+	if err != nil || string(initBytes) != "remote-init-demux_stream" {
+		t.Fatalf("demux_stream cached init: data=%q err=%v", string(initBytes), err)
+	}
+
+	// 2. Exotic container fallback mode (range_url, DemuxWindowReader == nil).
+	rangeReq := SegmentRequest{
+		SessionID:      702,
+		AssetID:        502,
+		MediaRevision:  1,
+		ProfileHash:    "720p-3m-h264-aac",
+		Track:          "muxed",
+		SegmentIndex:   5,
+		GridDurationMS: 4000,
+		Mode:           ModeWindowCMAF,
+		SourceRangeURL: "http://goby-edge/media/v1/range/ticket-xyz",
+		WindowSpec: &ffmpeg.WindowTranscodeSpec{
+			VideoStreamIndex: 0,
+			AudioStreamIndex: 1,
+			VideoCodec:       "h264",
+			SourceCodec:      "hevc",
+			SourceBitDepth:   10,
+			SourceChroma:     ffmpeg.Chroma420,
+			AudioCodec:       "aac",
+		},
+	}
+	seg5, err := sched.FetchSegment(ctx, rangeReq)
+	if err != nil || string(seg5) != "remote-range_url-seg-5" {
+		t.Fatalf("range_url FetchSegment(5): data=%q err=%v", string(seg5), err)
+	}
+
+	// 3. Verify mutual HMAC rejects a mismatched secret.
+	badAuth, _ := workerwire.NewAuthenticator(bytes.Repeat([]byte("x"), 32))
+	badRunner := &RemoteWorkerRunner{
+		Registry: reg,
+		Auth:     badAuth,
+		CallerID: "rogue-node",
+		Client:   srv.Client(),
+	}
+	if err := badRunner.RunStream(ctx, rangeReq, func(int, []byte) error { return nil }); !errors.Is(err, workerwire.ErrUnauthorized) {
+		t.Fatalf("expected workerwire.ErrUnauthorized for bad HMAC secret, got %v", err)
+	}
+
+	// 4. Verify remote HTTP 503 maps cleanly to ErrPoolBusy.
+	forceBusy.Store(true)
+	if err := remoteRunner.RunStream(ctx, rangeReq, func(int, []byte) error { return nil }); !errors.Is(err, ErrPoolBusy) {
+		t.Fatalf("expected ErrPoolBusy on remote HTTP 503, got %v", err)
+	}
+	forceBusy.Store(false)
+
+	// 5. Verify server observed exact wire headers and Demux-at-Edge payload.
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenModes) != 2 || seenModes[0] != InputModeDemuxStream || seenModes[1] != InputModeRangeURL {
+		t.Fatalf("unexpected observed input modes: %v", seenModes)
+	}
+	if seenCallerIDs[0] != "goby-edge-1" || seenCallerIDs[1] != "goby-edge-1" {
+		t.Fatalf("unexpected caller IDs: %v", seenCallerIDs)
+	}
+	if seenBodyChunks[0] != "demux-chunk@8000ms+24000ms" {
+		t.Fatalf("unexpected demux body chunk: %q", seenBodyChunks[0])
+	}
+	if seenBodyChunks[1] != "" || seenRangeURLs[1] != "http://goby-edge/media/v1/range/ticket-xyz" {
+		t.Fatalf("unexpected range_url request: body=%q url=%q", seenBodyChunks[1], seenRangeURLs[1])
+	}
+}

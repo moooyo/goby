@@ -1,0 +1,446 @@
+package compute
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os/exec"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/workerwire"
+)
+
+const (
+	// HeaderJobSpec carries the JSON-encoded workerwire.WindowJobHeader on remote worker requests.
+	HeaderJobSpec = "X-Goby-Job-Spec"
+
+	// RemoteWorkerWindowPath is the HTTP path for streaming window transcodes on goby-worker.
+	RemoteWorkerWindowPath = "/worker/v1/transcode/window"
+
+	// InputModeDemuxStream streams a Demux-at-Edge container chunk in the HTTP request body.
+	InputModeDemuxStream = "demux_stream"
+	// InputModeRangeURL supplies a scoped read-only HTTP Range URL for exotic containers.
+	InputModeRangeURL = "range_url"
+
+	maxStderrCaptureBytes = 64 << 10
+	defaultRemoteCallerID = "goby-node"
+)
+
+// LocalFFmpegRunner executes FFmpeg directly via exec.CommandContext (zero shell
+// wrappers) using kernel/ffmpeg argv builders and splits stdout fragmented MP4
+// into immutable CMAF init and media segments via kernel/cmaf.StreamSplitter.
+type LocalFFmpegRunner struct {
+	FFmpegBin    string
+	Hardware     ffmpeg.HardwareMatrix
+	SplitterOpts cmaf.StreamSplitOptions
+}
+
+// RunStream executes one continuous local FFmpeg transcode stream and emits
+// init.mp4 (index -1) followed by media segments starting at startSeg.
+func (r *LocalFFmpegRunner) RunStream(ctx context.Context, rawReq SegmentRequest, emit func(segIndex int, data []byte) error) error {
+	req, err := rawReq.normalized()
+	if err != nil {
+		return err
+	}
+
+	startSeg := req.SegmentIndex
+	if startSeg < 0 {
+		startSeg = 0
+	}
+	startMS := int64(startSeg) * req.GridDurationMS
+
+	var (
+		args    []string
+		demuxRC io.ReadCloser
+	)
+
+	switch req.Mode {
+	case ModeWindowCMAF:
+		if req.WindowSpec == nil {
+			return fmt.Errorf("%w: window_spec is required for %s", ErrUnsupportedInput, ModeWindowCMAF)
+		}
+		spec := *req.WindowSpec
+		if spec.GridDurationMS <= 0 {
+			spec.GridDurationMS = req.GridDurationMS
+		}
+		if spec.StartMS == 0 && startMS > 0 {
+			spec.StartMS = startMS
+		}
+		if spec.Hardware.Backend == "" && r.Hardware.Backend != "" {
+			spec.Hardware = r.Hardware
+		}
+		if req.DemuxWindowReader != nil {
+			rc, derr := req.DemuxWindowReader(ctx, spec.StartMS, spec.DurationMS)
+			if derr != nil {
+				return fmt.Errorf("compute: open demux window stream: %w", derr)
+			}
+			demuxRC = rc
+			spec.Input = "pipe:0"
+		}
+		args, err = ffmpeg.BuildWindowCMAFArgs(spec)
+		if err != nil {
+			if demuxRC != nil {
+				_ = demuxRC.Close()
+			}
+			return fmt.Errorf("%w: %v", ErrUnsupportedInput, err)
+		}
+
+	case ModeAudioCMAF:
+		if req.AudioSpec == nil {
+			return fmt.Errorf("%w: audio_spec is required for %s", ErrUnsupportedInput, ModeAudioCMAF)
+		}
+		spec := *req.AudioSpec
+		if spec.SegmentDurationMS <= 0 {
+			spec.SegmentDurationMS = req.GridDurationMS
+		}
+		if spec.StartMS == 0 && startMS > 0 {
+			spec.StartMS = startMS
+		}
+		if req.DemuxWindowReader != nil {
+			rc, derr := req.DemuxWindowReader(ctx, spec.StartMS, spec.DurationMS)
+			if derr != nil {
+				return fmt.Errorf("compute: open demux audio stream: %w", derr)
+			}
+			demuxRC = rc
+			spec.Input = "pipe:0"
+		}
+		args, err = ffmpeg.BuildAudioCMAFArgs(spec)
+		if err != nil {
+			if demuxRC != nil {
+				_ = demuxRC.Close()
+			}
+			return fmt.Errorf("%w: %v", ErrUnsupportedInput, err)
+		}
+
+	default:
+		return fmt.Errorf("%w: unsupported mode %q", ErrUnsupportedInput, req.Mode)
+	}
+
+	if demuxRC != nil {
+		defer demuxRC.Close()
+	}
+
+	bin := strings.TrimSpace(r.FFmpegBin)
+	if bin == "" {
+		bin = "ffmpeg"
+	}
+
+	cmdCtx, cmdCancel := context.WithCancel(ctx)
+	defer cmdCancel()
+
+	cmd := exec.CommandContext(cmdCtx, bin, args...)
+	if demuxRC != nil {
+		cmd.Stdin = demuxRC
+	}
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("compute: ffmpeg stdout pipe: %w", err)
+	}
+	stderrBuf := newBoundedBuffer(maxStderrCaptureBytes)
+	cmd.Stderr = stderrBuf
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("compute: start %s: %w", bin, err)
+	}
+
+	var streamErr error
+	splitter := cmaf.NewStreamSplitter(stdout, r.SplitterOpts)
+
+	initSeg, err := splitter.ReadInit()
+	if err != nil {
+		if !errors.Is(err, io.EOF) {
+			streamErr = err
+		}
+	} else {
+		if err := emit(-1, initSeg); err != nil {
+			streamErr = err
+		} else {
+			segIdx := startSeg
+			for {
+				frag, ferr := splitter.NextFragment()
+				if errors.Is(ferr, io.EOF) {
+					break
+				}
+				if ferr != nil {
+					streamErr = ferr
+					break
+				}
+				if err := emit(segIdx, frag.Bytes); err != nil {
+					streamErr = err
+					break
+				}
+				segIdx++
+			}
+		}
+	}
+
+	if streamErr != nil {
+		cmdCancel()
+		_ = stdout.Close()
+		_ = cmd.Wait()
+		return streamErr
+	}
+
+	waitErr := cmd.Wait()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if waitErr != nil {
+		detail := strings.TrimSpace(stderrBuf.String())
+		if detail != "" {
+			return fmt.Errorf("compute: ffmpeg exited: %w: %s", waitErr, detail)
+		}
+		return fmt.Errorf("compute: ffmpeg exited: %w", waitErr)
+	}
+	return nil
+}
+
+// RemoteWorkerRunner dispatches windowed CMAF transcode streams to healthy
+// stateless goby-worker nodes selected from WorkerRegistry over mutual HMAC-SHA256
+// authenticated HTTP streaming.
+type RemoteWorkerRunner struct {
+	Registry        *WorkerRegistry
+	Auth            *workerwire.Authenticator
+	CallerID        string
+	Client          *http.Client
+	WindowSegments  int // hint placed in WindowJobHeader; defaults to 8
+	RequireHardware bool
+	Now             func() time.Time
+
+	jobSeq atomic.Uint64
+}
+
+// JobSpecDigestHex computes the SHA-256 hex digest of the raw X-Goby-Job-Spec
+// JSON payload used as bodyHashHex in mutual HMAC-SHA256 workerwire signatures.
+func JobSpecDigestHex(specJSON []byte) string {
+	sum := sha256.Sum256(specJSON)
+	return hex.EncodeToString(sum[:])
+}
+
+// RunStream selects the best matching remote worker, streams either a
+// Demux-at-Edge chunk (demux_stream) or a scoped fallback Range URL (range_url)
+// to POST <advertise_url>/worker/v1/transcode/window, and emits received
+// workerwire.SegmentFrame payloads.
+func (r *RemoteWorkerRunner) RunStream(ctx context.Context, rawReq SegmentRequest, emit func(segIndex int, data []byte) error) error {
+	if r.Registry == nil {
+		return errors.New("compute: worker registry is required")
+	}
+	if r.Auth == nil {
+		return errors.New("compute: workerwire authenticator is required")
+	}
+
+	req, err := rawReq.normalized()
+	if err != nil {
+		return err
+	}
+
+	startSeg := req.SegmentIndex
+	if startSeg < 0 {
+		startSeg = 0
+	}
+	startMS := int64(startSeg) * req.GridDurationMS
+
+	capReq := CapabilityRequirement{
+		RequireHardware: r.RequireHardware,
+	}
+	if req.Mode == ModeWindowCMAF {
+		if req.WindowSpec == nil {
+			return fmt.Errorf("%w: window_spec is required for %s", ErrUnsupportedInput, ModeWindowCMAF)
+		}
+		capReq.SourceCodec = req.WindowSpec.SourceCodec
+		capReq.SourceBitDepth = req.WindowSpec.SourceBitDepth
+		capReq.SourceChroma = req.WindowSpec.SourceChroma
+		capReq.SourceHDR = req.WindowSpec.SourceHDR
+		capReq.SourceInterlaced = req.WindowSpec.SourceInterlaced
+		capReq.TargetCodec = req.WindowSpec.VideoCodec
+		capReq.TargetBitDepth = req.WindowSpec.TargetBitDepth
+		capReq.BurnSubtitle = req.WindowSpec.BurnSubtitlePath != ""
+	} else if req.AudioSpec == nil {
+		return fmt.Errorf("%w: audio_spec is required for %s", ErrUnsupportedInput, ModeAudioCMAF)
+	}
+
+	worker, err := r.Registry.SelectWorker(ctx, capReq)
+	if err != nil {
+		return err
+	}
+
+	windowSegs := r.WindowSegments
+	if windowSegs <= 0 {
+		windowSegs = 8
+	}
+	windowMS := int64(windowSegs) * req.GridDurationMS
+
+	jobHdr := workerwire.WindowJobHeader{
+		JobID:          fmt.Sprintf("s%d-a%d-g%d-%d", req.SessionID, req.AssetID, startSeg, r.jobSeq.Add(1)),
+		Mode:           req.Mode,
+		StartSegment:   startSeg,
+		WindowSegments: windowSegs,
+	}
+
+	var (
+		body        io.ReadCloser
+		contentType string
+	)
+
+	if req.DemuxWindowReader != nil {
+		rc, derr := req.DemuxWindowReader(ctx, startMS, windowMS)
+		if derr != nil {
+			return fmt.Errorf("compute: open demux window stream: %w", derr)
+		}
+		defer rc.Close()
+		body = rc
+		jobHdr.InputMode = InputModeDemuxStream
+		contentType = "application/octet-stream"
+	} else if strings.TrimSpace(req.SourceRangeURL) != "" {
+		jobHdr.InputMode = InputModeRangeURL
+		jobHdr.SourceRangeURL = strings.TrimSpace(req.SourceRangeURL)
+		contentType = "application/json"
+	} else {
+		return fmt.Errorf("%w: remote worker requires DemuxWindowReader or SourceRangeURL", ErrUnsupportedInput)
+	}
+
+	if req.Mode == ModeWindowCMAF {
+		spec := *req.WindowSpec
+		if spec.GridDurationMS <= 0 {
+			spec.GridDurationMS = req.GridDurationMS
+		}
+		if spec.StartMS == 0 && startMS > 0 {
+			spec.StartMS = startMS
+		}
+		if jobHdr.InputMode == InputModeDemuxStream {
+			spec.Input = "pipe:0"
+		} else if spec.Input == "" {
+			spec.Input = jobHdr.SourceRangeURL
+		}
+		jobHdr.WindowSpec = &spec
+	} else {
+		spec := *req.AudioSpec
+		if spec.SegmentDurationMS <= 0 {
+			spec.SegmentDurationMS = req.GridDurationMS
+		}
+		if spec.StartMS == 0 && startMS > 0 {
+			spec.StartMS = startMS
+		}
+		if jobHdr.InputMode == InputModeDemuxStream {
+			spec.Input = "pipe:0"
+		} else if spec.Input == "" {
+			spec.Input = jobHdr.SourceRangeURL
+		}
+		jobHdr.AudioSpec = &spec
+	}
+
+	specJSON, err := json.Marshal(jobHdr)
+	if err != nil {
+		return fmt.Errorf("compute: marshal remote job header: %w", err)
+	}
+
+	endpoint := strings.TrimRight(worker.AdvertiseURL, "/") + RemoteWorkerWindowPath
+	var reqBody io.Reader
+	if body != nil {
+		reqBody = body
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, reqBody)
+	if err != nil {
+		return fmt.Errorf("compute: build remote worker request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", contentType)
+	httpReq.Header.Set(HeaderJobSpec, string(specJSON))
+
+	callerID := strings.TrimSpace(r.CallerID)
+	if callerID == "" {
+		callerID = defaultRemoteCallerID
+	}
+	now := time.Now().UTC()
+	if r.Now != nil {
+		now = r.Now()
+	}
+	if err := r.Auth.SignRequest(httpReq, callerID, JobSpecDigestHex(specJSON), now); err != nil {
+		return fmt.Errorf("compute: sign remote worker request: %w", err)
+	}
+
+	client := r.Client
+	if client == nil {
+		client = http.DefaultClient
+	}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("compute: remote worker %q request failed: %w", worker.WorkerID, err)
+	}
+	defer resp.Body.Close()
+
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusServiceUnavailable, http.StatusTooManyRequests:
+		return ErrPoolBusy
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return workerwire.ErrUnauthorized
+	default:
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		msg := strings.TrimSpace(string(snippet))
+		if msg != "" {
+			return fmt.Errorf("compute: remote worker %q returned HTTP %d: %s", worker.WorkerID, resp.StatusCode, msg)
+		}
+		return fmt.Errorf("compute: remote worker %q returned HTTP %d", worker.WorkerID, resp.StatusCode)
+	}
+
+	for {
+		frame, ferr := workerwire.ReadSegmentFrame(resp.Body)
+		if errors.Is(ferr, io.EOF) {
+			return nil
+		}
+		if ferr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("compute: read remote segment frame: %w", ferr)
+		}
+		if err := emit(int(frame.Index), frame.Data); err != nil {
+			return err
+		}
+	}
+}
+
+type boundedBuffer struct {
+	mu  sync.Mutex
+	max int
+	buf bytes.Buffer
+}
+
+func newBoundedBuffer(maxBytes int) *boundedBuffer {
+	return &boundedBuffer{max: maxBytes}
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rem := b.max - b.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			_, _ = b.buf.Write(p[:rem])
+		} else {
+			_, _ = b.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (b *boundedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}

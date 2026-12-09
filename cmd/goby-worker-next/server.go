@@ -1,0 +1,737 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"os/exec"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/workerwire"
+)
+
+const (
+	// HeaderJobSpec carries the JSON-encoded workerwire.WindowJobHeader.
+	HeaderJobSpec = "X-Goby-Job-Spec"
+
+	modeWindowCMAF = "window_cmaf"
+	modeAudioCMAF  = "audio_cmaf"
+
+	inputModeDemuxStream = "demux_stream"
+	inputModeRangeURL    = "range_url"
+
+	maxJobSpecHeaderBytes = 64 << 10
+	maxStderrCaptureBytes = 16 << 10
+	retryAfterSeconds     = "1"
+	ewmaAlpha             = 0.3
+)
+
+// FrameEmitter writes a single length-prefixed CMAF SegmentFrame onto the HTTP
+// response stream and flushes it immediately.
+type FrameEmitter func(frame workerwire.SegmentFrame) error
+
+// StreamExecutor runs a validated windowed CMAF transcode job. In demux_stream
+// mode input is the live HTTP request body fed directly to FFmpeg stdin; in
+// range_url mode input is nil and FFmpeg reads job.SourceRangeURL.
+type StreamExecutor interface {
+	ExecuteWindow(ctx context.Context, job workerwire.WindowJobHeader, input io.Reader, emit FrameEmitter) error
+}
+
+// HealthResponse is the JSON payload returned by GET /healthz.
+type HealthResponse struct {
+	Status      string `json:"status"`
+	WorkerID    string `json:"worker_id"`
+	EncodeSlots int    `json:"encode_slots"`
+	FreeSlots   int    `json:"free_slots"`
+	Draining    bool   `json:"draining"`
+}
+
+// WorkerServer serves the stateless worker HTTP API using stdlib net/http.
+type WorkerServer struct {
+	cfg      Config
+	auth     *workerwire.Authenticator
+	hw       ffmpeg.HardwareMatrix
+	executor StreamExecutor
+	logger   *slog.Logger
+	nowFunc  func() time.Time
+
+	slots    chan struct{}
+	drainMu  sync.RWMutex
+	draining atomic.Bool
+	inflight atomic.Int64
+	wg       sync.WaitGroup
+
+	ewmaMu   sync.Mutex
+	ewmaLoad float64
+}
+
+// NewWorkerServer constructs a WorkerServer with a bounded encode slot semaphore.
+func NewWorkerServer(
+	cfg Config,
+	auth *workerwire.Authenticator,
+	hw ffmpeg.HardwareMatrix,
+	executor StreamExecutor,
+	logger *slog.Logger,
+) *WorkerServer {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if executor == nil {
+		executor = NewFFmpegStreamExecutor(cfg.FFmpegBin, hw)
+	}
+	slotCount := cfg.EncodeSlots
+	if slotCount <= 0 {
+		slotCount = defaultEncodeSlots
+	}
+	return &WorkerServer{
+		cfg:      cfg,
+		auth:     auth,
+		hw:       hw,
+		executor: executor,
+		logger:   logger,
+		nowFunc:  time.Now,
+		slots:    make(chan struct{}, slotCount),
+	}
+}
+
+// Handler returns the stdlib net/http.ServeMux serving worker endpoints.
+func (s *WorkerServer) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", s.handleHealthz)
+	mux.HandleFunc("POST /worker/v1/transcode/window", s.handleTranscodeWindow)
+	return mux
+}
+
+// Capabilities returns the probed hardware capability matrix.
+func (s *WorkerServer) Capabilities() ffmpeg.HardwareMatrix {
+	return s.hw
+}
+
+// BeginDrain transitions the worker into draining mode so /healthz returns 503
+// and new transcode requests are rejected immediately while in-flight jobs finish.
+func (s *WorkerServer) BeginDrain() {
+	s.drainMu.Lock()
+	s.draining.Store(true)
+	s.drainMu.Unlock()
+}
+
+// IsDraining reports whether graceful drain has started.
+func (s *WorkerServer) IsDraining() bool {
+	return s.draining.Load()
+}
+
+// FreeSlots returns the number of currently available encode slots, or 0 once
+// draining has begun.
+func (s *WorkerServer) FreeSlots() int {
+	if s.draining.Load() {
+		return 0
+	}
+	free := cap(s.slots) - int(s.inflight.Load())
+	if free < 0 {
+		return 0
+	}
+	return free
+}
+
+// EWMALoad returns the exponentially weighted moving average slot utilization
+// in [0, 1].
+func (s *WorkerServer) EWMALoad() float32 {
+	s.ewmaMu.Lock()
+	defer s.ewmaMu.Unlock()
+	return float32(s.ewmaLoad)
+}
+
+// WaitDrain waits until all in-flight transcode jobs finish or ctx expires.
+func (s *WorkerServer) WaitDrain(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *WorkerServer) recordUtilizationSample() {
+	sample := float64(s.inflight.Load()) / float64(cap(s.slots))
+	if sample < 0 {
+		sample = 0
+	}
+	if sample > 1 {
+		sample = 1
+	}
+	s.ewmaMu.Lock()
+	s.ewmaLoad = ewmaAlpha*sample + (1-ewmaAlpha)*s.ewmaLoad
+	s.ewmaMu.Unlock()
+}
+
+func (s *WorkerServer) tryAcquireSlot() (release func(), ok bool) {
+	s.drainMu.RLock()
+	if s.draining.Load() {
+		s.drainMu.RUnlock()
+		return nil, false
+	}
+	select {
+	case s.slots <- struct{}{}:
+		s.wg.Add(1)
+		s.inflight.Add(1)
+		s.drainMu.RUnlock()
+		s.recordUtilizationSample()
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				s.inflight.Add(-1)
+				<-s.slots
+				s.recordUtilizationSample()
+				s.wg.Done()
+			})
+		}, true
+	default:
+		s.drainMu.RUnlock()
+		return nil, false
+	}
+}
+
+func (s *WorkerServer) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+	draining := s.IsDraining()
+	status := http.StatusOK
+	resp := HealthResponse{
+		Status:      "ok",
+		WorkerID:    s.cfg.WorkerID,
+		EncodeSlots: cap(s.slots),
+		FreeSlots:   s.FreeSlots(),
+		Draining:    draining,
+	}
+	if draining {
+		status = http.StatusServiceUnavailable
+		resp.Status = "draining"
+		resp.FreeSlots = 0
+	}
+	writeJSON(w, status, resp)
+}
+
+func (s *WorkerServer) handleTranscodeWindow(w http.ResponseWriter, r *http.Request) {
+	rawSpec := r.Header.Get(HeaderJobSpec)
+	if len(rawSpec) > maxJobSpecHeaderBytes {
+		writeJSONError(w, http.StatusBadRequest, "job spec header too large")
+		return
+	}
+
+	if _, err := s.auth.VerifyRequest(r, JobSpecHash(rawSpec), s.nowFunc().UTC()); err != nil {
+		writeJSONError(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+
+	if strings.TrimSpace(rawSpec) == "" {
+		writeJSONError(w, http.StatusBadRequest, "missing X-Goby-Job-Spec header")
+		return
+	}
+	var job workerwire.WindowJobHeader
+	if err := json.Unmarshal([]byte(rawSpec), &job); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid X-Goby-Job-Spec JSON")
+		return
+	}
+	if err := validateWindowJob(job); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	release, acquired := s.tryAcquireSlot()
+	if !acquired {
+		w.Header().Set("Retry-After", retryAfterSeconds)
+		if s.IsDraining() {
+			writeJSONError(w, http.StatusServiceUnavailable, "worker is draining")
+		} else {
+			writeJSONError(w, http.StatusServiceUnavailable, "all encode slots are busy")
+		}
+		return
+	}
+	defer release()
+
+	var input io.Reader
+	if job.InputMode == inputModeDemuxStream {
+		input = r.Body
+	}
+
+	flusher, _ := w.(http.Flusher)
+	headersWritten := false
+	writeStreamHeaders := func() {
+		if headersWritten {
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusOK)
+		headersWritten = true
+	}
+
+	emit := func(frame workerwire.SegmentFrame) error {
+		writeStreamHeaders()
+		if err := workerwire.WriteSegmentFrame(w, frame); err != nil {
+			return err
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+		return nil
+	}
+
+	if err := s.executor.ExecuteWindow(r.Context(), job, input, emit); err != nil {
+		if !headersWritten {
+			writeJSONError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		s.logger.Warn("transcode window stream interrupted after headers sent",
+			"job_id", job.JobID,
+			"mode", job.Mode,
+			"err", err,
+		)
+		return
+	}
+
+	writeStreamHeaders()
+}
+
+// JobSpecHash computes the hex-encoded SHA-256 digest of the raw X-Goby-Job-Spec
+// header value used as bodyHashHex for mutual HMAC request authentication on
+// streaming transcode requests without buffering the request body.
+func JobSpecHash(rawJobSpec string) string {
+	return sha256Hex([]byte(rawJobSpec))
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func validateWindowJob(job workerwire.WindowJobHeader) error {
+	if strings.ContainsAny(job.JobID, "\x00\r\n") {
+		return errors.New("job_id contains control characters")
+	}
+	if job.StartSegment < 0 {
+		return errors.New("start_segment must be >= 0")
+	}
+	if job.WindowSegments < 0 {
+		return errors.New("window_segments must be >= 0")
+	}
+
+	var effectiveInput string
+	switch job.InputMode {
+	case inputModeDemuxStream:
+		effectiveInput = "pipe:0"
+	case inputModeRangeURL:
+		if err := validateHTTPURL(job.SourceRangeURL); err != nil {
+			return fmt.Errorf("invalid source_range_url: %w", err)
+		}
+		effectiveInput = job.SourceRangeURL
+	default:
+		return fmt.Errorf("unsupported input_mode %q", job.InputMode)
+	}
+
+	switch job.Mode {
+	case modeWindowCMAF:
+		if job.WindowSpec == nil {
+			return errors.New("window_cmaf mode requires window_spec")
+		}
+		spec := *job.WindowSpec
+		spec.Input = effectiveInput
+		spec.Hardware = ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}
+		if err := spec.Validate(); err != nil {
+			return err
+		}
+	case modeAudioCMAF:
+		if job.AudioSpec == nil {
+			return errors.New("audio_cmaf mode requires audio_spec")
+		}
+		spec := *job.AudioSpec
+		spec.Input = effectiveInput
+		if err := spec.Validate(); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("unsupported mode %q", job.Mode)
+	}
+	return nil
+}
+
+// FFmpegStreamExecutor is the production StreamExecutor invoking FFmpeg directly
+// via exec.CommandContext (zero shell wrappers) and splitting stdout fMP4 boxes
+// via cmaf.StreamSplitter.
+type FFmpegStreamExecutor struct {
+	ffmpegBin string
+	hw        ffmpeg.HardwareMatrix
+}
+
+// NewFFmpegStreamExecutor creates a production FFmpegStreamExecutor bound to
+// ffmpegBin and the worker's probed hardware matrix.
+func NewFFmpegStreamExecutor(ffmpegBin string, hw ffmpeg.HardwareMatrix) *FFmpegStreamExecutor {
+	return &FFmpegStreamExecutor{
+		ffmpegBin: ffmpegBin,
+		hw:        hw,
+	}
+}
+
+// ExecuteWindow runs FFmpeg for job and streams CMAF SegmentFrames via emit.
+func (e *FFmpegStreamExecutor) ExecuteWindow(
+	ctx context.Context,
+	job workerwire.WindowJobHeader,
+	input io.Reader,
+	emit FrameEmitter,
+) error {
+	args, err := buildJobFFmpegArgs(job, e.hw)
+	if err != nil {
+		return err
+	}
+
+	cmdCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	cmd := exec.CommandContext(cmdCtx, e.ffmpegBin, args...)
+	if job.InputMode == inputModeDemuxStream {
+		cmd.Stdin = input
+	}
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("ffmpeg stdout pipe: %w", err)
+	}
+	stderrBuf := &limitedBuffer{limit: maxStderrCaptureBytes}
+	cmd.Stderr = stderrBuf
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start ffmpeg: %w", err)
+	}
+
+	splitter := cmaf.NewStreamSplitter(stdout)
+	var streamErr error
+	windowReached := false
+
+	initSeg, err := splitter.ReadInit()
+	if err != nil {
+		streamErr = fmt.Errorf("read cmaf init: %w", err)
+	} else if err := emit(workerwire.SegmentFrame{Index: -1, Data: initSeg}); err != nil {
+		streamErr = err
+	} else {
+		emitted := 0
+		for {
+			if job.WindowSegments > 0 && emitted >= job.WindowSegments {
+				windowReached = true
+				break
+			}
+			frag, err := splitter.NextFragment()
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				streamErr = fmt.Errorf("read cmaf fragment: %w", err)
+				break
+			}
+			idx := int32(job.StartSegment + emitted)
+			if err := emit(workerwire.SegmentFrame{Index: idx, Data: frag.Bytes}); err != nil {
+				streamErr = err
+				break
+			}
+			emitted++
+		}
+	}
+
+	if streamErr != nil || windowReached {
+		cancel()
+	}
+	_, _ = io.Copy(io.Discard, stdout)
+	waitErr := cmd.Wait()
+
+	if streamErr != nil {
+		if msg := strings.TrimSpace(stderrBuf.String()); msg != "" {
+			return fmt.Errorf("%w (ffmpeg stderr: %s)", streamErr, msg)
+		}
+		return streamErr
+	}
+	if waitErr != nil && !windowReached {
+		if msg := strings.TrimSpace(stderrBuf.String()); msg != "" {
+			return fmt.Errorf("ffmpeg exited with error: %w (stderr: %s)", waitErr, msg)
+		}
+		return fmt.Errorf("ffmpeg exited with error: %w", waitErr)
+	}
+	return nil
+}
+
+func buildJobFFmpegArgs(job workerwire.WindowJobHeader, workerHW ffmpeg.HardwareMatrix) ([]string, error) {
+	if err := validateWindowJob(job); err != nil {
+		return nil, err
+	}
+
+	effectiveInput := "pipe:0"
+	if job.InputMode == inputModeRangeURL {
+		effectiveInput = job.SourceRangeURL
+	}
+
+	var (
+		args []string
+		err  error
+	)
+	switch job.Mode {
+	case modeWindowCMAF:
+		spec := *job.WindowSpec
+		spec.Input = effectiveInput
+		spec.Hardware = workerHW
+		args, err = ffmpeg.BuildWindowCMAFArgs(spec)
+	case modeAudioCMAF:
+		spec := *job.AudioSpec
+		spec.Input = effectiveInput
+		args, err = ffmpeg.BuildAudioCMAFArgs(spec)
+	default:
+		return nil, fmt.Errorf("unsupported mode %q", job.Mode)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	if job.InputMode == inputModeRangeURL {
+		args = allowHTTPRangeProtocolWhitelist(args)
+	}
+	return args, nil
+}
+
+func allowHTTPRangeProtocolWhitelist(args []string) []string {
+	out := append([]string(nil), args...)
+	for i := 0; i < len(out)-1; i++ {
+		if out[i] == "-protocol_whitelist" {
+			out[i+1] = "file,pipe,http,https,tcp,tls,crypto"
+			break
+		}
+	}
+	return out
+}
+
+type limitedBuffer struct {
+	limit int
+	buf   bytes.Buffer
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	if b.buf.Len() < b.limit {
+		rem := b.limit - b.buf.Len()
+		if len(p) > rem {
+			p = p[:rem]
+		}
+		_, _ = b.buf.Write(p)
+	}
+	return n, nil
+}
+
+func (b *limitedBuffer) String() string {
+	return b.buf.String()
+}
+
+var errWorkerNotRegistered = errors.New("worker not registered")
+
+// RegistrationLoop manages worker registration, periodic heartbeats, and
+// graceful drain + unregister on shutdown.
+type RegistrationLoop struct {
+	cfg     Config
+	server  *WorkerServer
+	auth    *workerwire.Authenticator
+	client  *http.Client
+	logger  *slog.Logger
+	nowFunc func() time.Time
+}
+
+// NewRegistrationLoop constructs a RegistrationLoop targeting cfg.ControlURL.
+func NewRegistrationLoop(
+	cfg Config,
+	server *WorkerServer,
+	auth *workerwire.Authenticator,
+	client *http.Client,
+	logger *slog.Logger,
+) *RegistrationLoop {
+	if client == nil {
+		client = &http.Client{Timeout: 10 * time.Second}
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &RegistrationLoop{
+		cfg:     cfg,
+		server:  server,
+		auth:    auth,
+		client:  client,
+		logger:  logger,
+		nowFunc: time.Now,
+	}
+}
+
+func (r *RegistrationLoop) buildPayload() workerwire.RegisterRequest {
+	return workerwire.RegisterRequest{
+		WorkerID:     r.cfg.WorkerID,
+		AdvertiseURL: r.cfg.AdvertiseURL,
+		Capabilities: r.server.Capabilities(),
+		EncodeSlots:  r.cfg.EncodeSlots,
+		FreeSlots:    r.server.FreeSlots(),
+		EWMALoad:     r.server.EWMALoad(),
+		Draining:     r.server.IsDraining(),
+	}
+}
+
+// Register announces this worker and its probed capabilities to the control node.
+func (r *RegistrationLoop) Register(ctx context.Context) error {
+	return r.postSignedJSON(ctx, "/api/v1/workers/register", r.buildPayload())
+}
+
+// Heartbeat reports current slot availability, load, and drain state.
+func (r *RegistrationLoop) Heartbeat(ctx context.Context) error {
+	return r.postSignedJSON(ctx, "/api/v1/workers/heartbeat", r.buildPayload())
+}
+
+// Unregister removes this worker from the control node registry.
+func (r *RegistrationLoop) Unregister(ctx context.Context) error {
+	targetURL := r.cfg.ControlURL + "/api/v1/workers/" + url.PathEscape(r.cfg.WorkerID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, targetURL, nil)
+	if err != nil {
+		return err
+	}
+	if err := r.auth.SignRequest(req, r.cfg.WorkerID, sha256Hex(nil), r.nowFunc().UTC()); err != nil {
+		return err
+	}
+	resp, err := r.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 || resp.StatusCode == http.StatusNotFound {
+		return nil
+	}
+	return fmt.Errorf("unregister returned HTTP %d", resp.StatusCode)
+}
+
+func (r *RegistrationLoop) postSignedJSON(ctx context.Context, path string, payload workerwire.RegisterRequest) error {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.cfg.ControlURL+path, bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if err := r.auth.SignRequest(req, r.cfg.WorkerID, sha256Hex(raw), r.nowFunc().UTC()); err != nil {
+		return err
+	}
+	resp, err := r.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode == http.StatusNotFound {
+		return errWorkerNotRegistered
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("POST %s returned HTTP %d", path, resp.StatusCode)
+	}
+	return nil
+}
+
+// Run registers the worker, sends periodic heartbeats until ctx is cancelled,
+// and then marks the server draining, sends DELETE /api/v1/workers/{workerId},
+// and waits up to cfg.DrainTimeout for in-flight transcodes to complete.
+func (r *RegistrationLoop) Run(ctx context.Context) error {
+	registered := false
+	if r.cfg.ControlURL != "" {
+		if err := r.Register(ctx); err != nil {
+			r.logger.Warn("initial worker registration failed; will retry", "worker_id", r.cfg.WorkerID, "err", err)
+		} else {
+			registered = true
+		}
+	}
+
+	ticker := time.NewTicker(r.cfg.HeartbeatInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			r.server.BeginDrain()
+			if r.cfg.ControlURL != "" {
+				unregTimeout := 5 * time.Second
+				if r.cfg.DrainTimeout > 0 && r.cfg.DrainTimeout < unregTimeout {
+					unregTimeout = r.cfg.DrainTimeout
+				}
+				unregCtx, unregCancel := context.WithTimeout(context.Background(), unregTimeout)
+				if err := r.Unregister(unregCtx); err != nil {
+					r.logger.Warn("worker unregister failed during drain", "worker_id", r.cfg.WorkerID, "err", err)
+				}
+				unregCancel()
+			}
+
+			drainCtx, drainCancel := context.WithTimeout(context.Background(), r.cfg.DrainTimeout)
+			defer drainCancel()
+			return r.server.WaitDrain(drainCtx)
+
+		case <-ticker.C:
+			if r.cfg.ControlURL == "" {
+				continue
+			}
+			if !registered {
+				if err := r.Register(ctx); err != nil {
+					r.logger.Warn("worker registration retry failed", "worker_id", r.cfg.WorkerID, "err", err)
+				} else {
+					registered = true
+				}
+				continue
+			}
+			if err := r.Heartbeat(ctx); err != nil {
+				if errors.Is(err, errWorkerNotRegistered) {
+					registered = false
+					if regErr := r.Register(ctx); regErr != nil {
+						r.logger.Warn("worker re-registration failed", "worker_id", r.cfg.WorkerID, "err", regErr)
+					} else {
+						registered = true
+					}
+					continue
+				}
+				r.logger.Warn("worker heartbeat failed", "worker_id", r.cfg.WorkerID, "err", err)
+			}
+		}
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		http.Error(w, "internal json marshal error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_, _ = w.Write(raw)
+}
+
+func writeJSONError(w http.ResponseWriter, status int, message string) {
+	writeJSON(w, status, map[string]string{"error": message})
+}

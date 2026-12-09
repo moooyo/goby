@@ -1,0 +1,284 @@
+package mediaplane
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/ticket"
+)
+
+// Handler returns a stdlib net/http ServeMux exposing all /media/v1/ delivery
+// routes behind stateless HMAC capability ticket verification.
+func (s *Service) Handler() http.Handler {
+	mux := http.NewServeMux()
+
+	// Tier 0: Direct Play
+	mux.HandleFunc("GET /media/v1/assets/{assetId}/direct", s.handleDirect)
+
+	// Tier 1: Pure-Go CMAF Remux
+	mux.HandleFunc("GET /media/v1/assets/{assetId}/remux/master.m3u8", s.handleRemuxMaster)
+	mux.HandleFunc("GET /media/v1/assets/{assetId}/remux/{track}/main.m3u8", s.handleRemuxPlaylist)
+	mux.HandleFunc("GET /media/v1/assets/{assetId}/remux/{track}/init.mp4", s.handleRemuxInit)
+	mux.HandleFunc("GET /media/v1/assets/{assetId}/remux/{track}/seg/{segment}", s.handleRemuxSegment)
+
+	// Tier 2: Demuxed Hybrid (Pure-Go video + Audio-only transcode)
+	mux.HandleFunc("GET /media/v1/assets/{assetId}/hybrid/{profile}/master.m3u8", s.handleHybridMaster)
+	mux.HandleFunc("GET /media/v1/assets/{assetId}/hybrid/{profile}/audio/{track}/main.m3u8", s.handleHybridAudioPlaylist)
+	mux.HandleFunc("GET /media/v1/assets/{assetId}/hybrid/{profile}/audio/{track}/init.mp4", s.handleHybridAudioInit)
+	mux.HandleFunc("GET /media/v1/assets/{assetId}/hybrid/{profile}/audio/{track}/seg/{segment}", s.handleHybridAudioSegment)
+
+	// Tier 3: Windowed Deterministic Transcode
+	mux.HandleFunc("GET /media/v1/assets/{assetId}/transcode/{profile}/main.m3u8", s.handleTranscodePlaylist)
+	mux.HandleFunc("GET /media/v1/assets/{assetId}/transcode/{profile}/init.mp4", s.handleTranscodeInit)
+	mux.HandleFunc("GET /media/v1/assets/{assetId}/transcode/{profile}/seg/{segment}", s.handleTranscodeSegment)
+
+	// Content-addressed immutable Blobs (artwork, extracted subtitles, ASS fonts)
+	mux.HandleFunc("GET /media/v1/blobs/{blobKey}", s.handleBlob)
+
+	return mux
+}
+
+func (s *Service) authorizeAssetRequest(r *http.Request) (ticket.Claims, int64, error) {
+	claims, err := s.AuthorizeRequest(r)
+	if err != nil {
+		return ticket.Claims{}, 0, err
+	}
+	assetID, err := parseAssetID(r.PathValue("assetId"))
+	if err != nil {
+		return ticket.Claims{}, 0, err
+	}
+	if claims.AssetID != assetID {
+		return ticket.Claims{}, 0, ErrForbidden
+	}
+	return claims, assetID, nil
+}
+
+func (s *Service) handleDirect(w http.ResponseWriter, r *http.Request) {
+	_, assetID, err := s.authorizeAssetRequest(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if err := s.ServeDirect(r.Context(), w, r, assetID); err != nil {
+		writeError(w, err)
+	}
+}
+
+func (s *Service) handleRemuxMaster(w http.ResponseWriter, r *http.Request) {
+	_, assetID, err := s.authorizeAssetRequest(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if err := s.ServeRemuxMaster(r.Context(), w, r, assetID, r.URL.RawQuery); err != nil {
+		writeError(w, err)
+	}
+}
+
+func (s *Service) handleRemuxPlaylist(w http.ResponseWriter, r *http.Request) {
+	_, assetID, err := s.authorizeAssetRequest(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	track := r.PathValue("track")
+	if err := s.ServeRemuxPlaylist(r.Context(), w, r, assetID, track, r.URL.RawQuery); err != nil {
+		writeError(w, err)
+	}
+}
+
+func (s *Service) handleRemuxInit(w http.ResponseWriter, r *http.Request) {
+	_, assetID, err := s.authorizeAssetRequest(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	track := r.PathValue("track")
+	if err := s.ServeRemuxInit(r.Context(), w, r, assetID, track); err != nil {
+		writeError(w, err)
+	}
+}
+
+func (s *Service) handleRemuxSegment(w http.ResponseWriter, r *http.Request) {
+	_, assetID, err := s.authorizeAssetRequest(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	track := r.PathValue("track")
+	segIdx, err := parseM4SSegmentIndex(r.PathValue("segment"))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if err := s.ServeRemuxSegment(r.Context(), w, r, assetID, track, segIdx); err != nil {
+		writeError(w, err)
+	}
+}
+
+func (s *Service) handleHybridMaster(w http.ResponseWriter, r *http.Request) {
+	_, assetID, err := s.authorizeAssetRequest(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	profile := r.PathValue("profile")
+	if err := s.ServeHybridMaster(r.Context(), w, r, assetID, profile, r.URL.RawQuery); err != nil {
+		writeError(w, err)
+	}
+}
+
+func (s *Service) handleHybridAudioPlaylist(w http.ResponseWriter, r *http.Request) {
+	_, assetID, err := s.authorizeAssetRequest(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	profile := r.PathValue("profile")
+	track := r.PathValue("track")
+	if err := s.ServeHybridAudioPlaylist(r.Context(), w, r, assetID, profile, track, r.URL.RawQuery); err != nil {
+		writeError(w, err)
+	}
+}
+
+func (s *Service) handleHybridAudioInit(w http.ResponseWriter, r *http.Request) {
+	claims, assetID, err := s.authorizeAssetRequest(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	profile := r.PathValue("profile")
+	track := r.PathValue("track")
+	if err := s.ServeHybridAudioSegment(r.Context(), w, r, claims, assetID, profile, track, -1); err != nil {
+		writeError(w, err)
+	}
+}
+
+func (s *Service) handleHybridAudioSegment(w http.ResponseWriter, r *http.Request) {
+	claims, assetID, err := s.authorizeAssetRequest(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	profile := r.PathValue("profile")
+	track := r.PathValue("track")
+	segIdx, err := parseM4SSegmentIndex(r.PathValue("segment"))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if err := s.ServeHybridAudioSegment(r.Context(), w, r, claims, assetID, profile, track, segIdx); err != nil {
+		writeError(w, err)
+	}
+}
+
+func (s *Service) handleTranscodePlaylist(w http.ResponseWriter, r *http.Request) {
+	_, assetID, err := s.authorizeAssetRequest(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	profile := r.PathValue("profile")
+	if err := s.ServeTranscodePlaylist(r.Context(), w, r, assetID, profile, r.URL.RawQuery); err != nil {
+		writeError(w, err)
+	}
+}
+
+func (s *Service) handleTranscodeInit(w http.ResponseWriter, r *http.Request) {
+	claims, assetID, err := s.authorizeAssetRequest(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	profile := r.PathValue("profile")
+	if err := s.ServeTranscodeSegment(r.Context(), w, r, claims, assetID, profile, -1); err != nil {
+		writeError(w, err)
+	}
+}
+
+func (s *Service) handleTranscodeSegment(w http.ResponseWriter, r *http.Request) {
+	claims, assetID, err := s.authorizeAssetRequest(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	profile := r.PathValue("profile")
+	segIdx, err := parseM4SSegmentIndex(r.PathValue("segment"))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if err := s.ServeTranscodeSegment(r.Context(), w, r, claims, assetID, profile, segIdx); err != nil {
+		writeError(w, err)
+	}
+}
+
+func (s *Service) handleBlob(w http.ResponseWriter, r *http.Request) {
+	if _, err := s.AuthorizeRequest(r); err != nil {
+		writeError(w, err)
+		return
+	}
+	blobKey := r.PathValue("blobKey")
+	if err := s.ServeBlob(r.Context(), w, r, blobKey); err != nil {
+		writeError(w, err)
+	}
+}
+
+func parseAssetID(raw string) (int64, error) {
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || id <= 0 {
+		return 0, ErrInvalidRequest
+	}
+	return id, nil
+}
+
+func parseM4SSegmentIndex(segment string) (int, error) {
+	raw, ok := strings.CutSuffix(segment, ".m4s")
+	if !ok || raw == "" {
+		return -1, ErrInvalidSegment
+	}
+	idx, err := strconv.Atoi(raw)
+	if err != nil || idx < 0 {
+		return -1, ErrInvalidSegment
+	}
+	return idx, nil
+}
+
+func writeError(w http.ResponseWriter, err error) {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return
+	}
+	var raErr retryAfterError
+	var peErr poolExhaustedError
+	switch {
+	case errors.Is(err, ErrPoolExhausted),
+		(errors.As(err, &peErr) && peErr.PoolExhausted()),
+		(errors.As(err, &raErr) && raErr.RetryAfterSeconds() > 0):
+		retrySec := defaultRetryAfterSeconds
+		if errors.As(err, &raErr) && raErr.RetryAfterSeconds() > 0 {
+			retrySec = raErr.RetryAfterSeconds()
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(retrySec))
+		http.Error(w, "service busy", http.StatusServiceUnavailable)
+	case errors.Is(err, ErrNoTranscoder):
+		w.Header().Set("Retry-After", strconv.Itoa(defaultRetryAfterSeconds))
+		http.Error(w, "transcoder unavailable", http.StatusServiceUnavailable)
+	case errors.Is(err, ErrUnauthorized), errors.Is(err, ErrTicketRevoked):
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	case errors.Is(err, ErrForbidden):
+		http.Error(w, "forbidden", http.StatusForbidden)
+	case errors.Is(err, ErrAssetNotFound), errors.Is(err, ErrBlobNotFound),
+		errors.Is(err, ErrTrackNotFound), errors.Is(err, ErrInvalidSegment):
+		http.Error(w, "not found", http.StatusNotFound)
+	case errors.Is(err, ErrInvalidRequest):
+		http.Error(w, "bad request", http.StatusBadRequest)
+	case errors.Is(err, cmaf.ErrUnsupported):
+		http.Error(w, "unsupported media container", http.StatusUnprocessableEntity)
+	default:
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+	}
+}

@@ -1,0 +1,839 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/workerwire"
+)
+
+const testSharedSecret = "0123456789abcdef0123456789abcdef" // 32 bytes
+
+func testLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+func testConfig(slots int) Config {
+	return Config{
+		WorkerID:          "worker-test-1",
+		ControlURL:        "http://127.0.0.1:8096",
+		ListenAddr:        ":8098",
+		AdvertiseURL:      "http://127.0.0.1:8098",
+		SharedSecret:      testSharedSecret,
+		FFmpegBin:         "ffmpeg",
+		EncodeSlots:       slots,
+		HeartbeatInterval: 25 * time.Millisecond,
+		DrainTimeout:      2 * time.Second,
+		HWBackend:         ffmpeg.BackendSoftware,
+	}
+}
+
+type mockStreamExecutor struct {
+	fn func(ctx context.Context, job workerwire.WindowJobHeader, input io.Reader, emit FrameEmitter) error
+}
+
+func (m *mockStreamExecutor) ExecuteWindow(ctx context.Context, job workerwire.WindowJobHeader, input io.Reader, emit FrameEmitter) error {
+	return m.fn(ctx, job, input, emit)
+}
+
+func signedTranscodeRequest(
+	t *testing.T,
+	auth *workerwire.Authenticator,
+	url string,
+	workerID string,
+	job workerwire.WindowJobHeader,
+	body []byte,
+	now time.Time,
+) *http.Request {
+	t.Helper()
+	rawSpec, err := json.Marshal(job)
+	if err != nil {
+		t.Fatalf("marshal job spec: %v", err)
+	}
+	var bodyReader io.Reader
+	if body != nil {
+		bodyReader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequest(http.MethodPost, url, bodyReader)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set(HeaderJobSpec, string(rawSpec))
+	if err := auth.SignRequest(req, workerID, JobSpecHash(string(rawSpec)), now); err != nil {
+		t.Fatalf("SignRequest: %v", err)
+	}
+	return req
+}
+
+func readAllFrames(t *testing.T, r io.Reader) []workerwire.SegmentFrame {
+	t.Helper()
+	var frames []workerwire.SegmentFrame
+	for {
+		f, err := workerwire.ReadSegmentFrame(r)
+		if errors.Is(err, io.EOF) {
+			return frames
+		}
+		if err != nil {
+			t.Fatalf("ReadSegmentFrame: %v", err)
+		}
+		frames = append(frames, f)
+	}
+}
+
+func TestConfigLoadAndValidate(t *testing.T) {
+	env := map[string]string{
+		"GOBY_WORKER_ID":                 "gpu-node-01",
+		"GOBY_WORKER_CONTROL_URL":        "http://goby-control:8096/",
+		"GOBY_WORKER_LISTEN_ADDR":        "0.0.0.0:9098",
+		"GOBY_WORKER_ADVERTISE_URL":      "http://10.0.0.5:9098/",
+		"GOBY_WORKER_SHARED_SECRET":      testSharedSecret,
+		"GOBY_WORKER_FFMPEG":             "/usr/bin/ffmpeg",
+		"GOBY_WORKER_ENCODE_SLOTS":       "4",
+		"GOBY_WORKER_HEARTBEAT_INTERVAL": "12s",
+		"GOBY_WORKER_DRAIN_TIMEOUT":      "45s",
+		"GOBY_WORKER_HW_BACKEND":         "VAAPI",
+		"GOBY_WORKER_HW_DEVICE":          "/dev/dri/renderD128",
+	}
+	cfg, err := LoadConfig(func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.WorkerID != "gpu-node-01" ||
+		cfg.ControlURL != "http://goby-control:8096" ||
+		cfg.ListenAddr != "0.0.0.0:9098" ||
+		cfg.AdvertiseURL != "http://10.0.0.5:9098" ||
+		cfg.FFmpegBin != "/usr/bin/ffmpeg" ||
+		cfg.EncodeSlots != 4 ||
+		cfg.HeartbeatInterval != 12*time.Second ||
+		cfg.DrainTimeout != 45*time.Second ||
+		cfg.HWBackend != ffmpeg.BackendVAAPI ||
+		cfg.HWDevice != "/dev/dri/renderD128" {
+		t.Fatalf("unexpected loaded config: %+v", cfg)
+	}
+
+	// Missing/short secret must fail validation.
+	if _, err := LoadConfig(func(k string) string {
+		if k == "GOBY_WORKER_SHARED_SECRET" {
+			return "too-short"
+		}
+		return ""
+	}); err == nil {
+		t.Fatal("expected error for short shared secret")
+	}
+
+	// Invalid encode slots must fail.
+	if _, err := LoadConfig(func(k string) string {
+		switch k {
+		case "GOBY_WORKER_SHARED_SECRET":
+			return testSharedSecret
+		case "GOBY_WORKER_ENCODE_SLOTS":
+			return "0"
+		default:
+			return ""
+		}
+	}); err == nil {
+		t.Fatal("expected error for zero encode slots")
+	}
+}
+
+func TestProbeHardware(t *testing.T) {
+	t.Run("missing ffmpeg binary safely falls back to software", func(t *testing.T) {
+		hw := ProbeHardware(context.Background(), "/nonexistent/ffmpeg-binary-xyz", ffmpeg.BackendVAAPI, "/dev/dri/renderD128")
+		if hw.Backend != ffmpeg.BackendSoftware {
+			t.Fatalf("backend = %q, want %q", hw.Backend, ffmpeg.BackendSoftware)
+		}
+	})
+
+	t.Run("all GPU probes fail falls back to software", func(t *testing.T) {
+		hw := probeHardwareWithRunner(context.Background(), func(_ context.Context, _ []string) error {
+			return errors.New("device unavailable")
+		}, ffmpeg.BackendVAAPI, "/dev/dri/renderD128")
+		if hw.Backend != ffmpeg.BackendSoftware {
+			t.Fatalf("backend = %q, want %q", hw.Backend, ffmpeg.BackendSoftware)
+		}
+	})
+
+	t.Run("AMD VAAPI safety: deinterlace_vaapi failure routes interlaced to Vulkan YADIF", func(t *testing.T) {
+		var probedDeint bool
+		runner := func(_ context.Context, args []string) error {
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "deinterlace_vaapi") {
+				probedDeint = true
+				return errors.New("AMD radeonsi VA-API VPP deinterlace failed")
+			}
+			if strings.Contains(joined, "h264_vaapi") || strings.Contains(joined, "hevc_vaapi") {
+				return nil
+			}
+			if strings.Contains(joined, "av1_vaapi") {
+				return errors.New("no av1 encode")
+			}
+			if strings.Contains(joined, "libplacebo") {
+				return nil
+			}
+			return errors.New("unsupported probe")
+		}
+
+		hw := probeHardwareWithRunner(context.Background(), runner, ffmpeg.BackendVAAPI, "/dev/dri/renderD128")
+		if !probedDeint {
+			t.Fatal("expected explicit deinterlace_vaapi micro-probe")
+		}
+		if hw.Backend != ffmpeg.BackendVAAPI {
+			t.Fatalf("backend = %q, want vaapi", hw.Backend)
+		}
+		if hw.Filters.DeinterlaceVAAPI {
+			t.Fatal("DeinterlaceVAAPI must be false when probe fails")
+		}
+		if !hw.Filters.ScaleVAAPI || !hw.Filters.VulkanLibplacebo || !hw.Filters.VulkanYadif {
+			t.Fatalf("unexpected filters: %+v", hw.Filters)
+		}
+		if !hw.SupportsEncode("h264", 8) || !hw.SupportsEncode("hevc", 10) || hw.SupportsEncode("av1", 8) {
+			t.Fatalf("unexpected encode caps: %+v", hw.Encode)
+		}
+
+		sel := hw.SelectBackend(ffmpeg.BackendRequest{
+			SourceCodec:      "h264",
+			SourceBitDepth:   8,
+			SourceInterlaced: true,
+			TargetCodec:      "h264",
+			TargetBitDepth:   8,
+		})
+		if sel.Filter != ffmpeg.BackendVulkan {
+			t.Fatalf("interlaced filter = %q, want vulkan when deinterlace_vaapi fails", sel.Filter)
+		}
+	})
+
+	t.Run("VAAPI with working deinterlace_vaapi sets DeinterlaceVAAPI true", func(t *testing.T) {
+		runner := func(_ context.Context, args []string) error {
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "h264_vaapi") || strings.Contains(joined, "deinterlace_vaapi") {
+				return nil
+			}
+			return errors.New("unsupported")
+		}
+		hw := probeHardwareWithRunner(context.Background(), runner, ffmpeg.BackendVAAPI, "/dev/dri/renderD128")
+		if !hw.Filters.DeinterlaceVAAPI {
+			t.Fatal("expected DeinterlaceVAAPI = true when probe passes")
+		}
+	})
+}
+
+func TestHealthzTransitionHealthyToDraining(t *testing.T) {
+	auth, err := workerwire.NewAuthenticator([]byte(testSharedSecret))
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+	cfg := testConfig(3)
+	srv := NewWorkerServer(cfg, auth, ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}, nil, testLogger())
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Healthy state: 200 OK.
+	resp, err := http.Get(ts.URL + "/healthz")
+	if err != nil {
+		t.Fatalf("GET /healthz: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("healthy status = %d, want 200", resp.StatusCode)
+	}
+	var healthy HealthResponse
+	if err := json.NewDecoder(resp.Body).Decode(&healthy); err != nil {
+		t.Fatalf("decode healthy response: %v", err)
+	}
+	if healthy.Status != "ok" || healthy.WorkerID != cfg.WorkerID || healthy.EncodeSlots != 3 || healthy.FreeSlots != 3 || healthy.Draining {
+		t.Fatalf("unexpected healthy payload: %+v", healthy)
+	}
+
+	// Draining state: 503 Service Unavailable.
+	srv.BeginDrain()
+	resp2, err := http.Get(ts.URL + "/healthz")
+	if err != nil {
+		t.Fatalf("GET /healthz draining: %v", err)
+	}
+	defer resp2.Body.Close()
+	if resp2.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("draining status = %d, want 503", resp2.StatusCode)
+	}
+	var draining HealthResponse
+	if err := json.NewDecoder(resp2.Body).Decode(&draining); err != nil {
+		t.Fatalf("decode draining response: %v", err)
+	}
+	if !draining.Draining || draining.FreeSlots != 0 || draining.Status != "draining" {
+		t.Fatalf("unexpected draining payload: %+v", draining)
+	}
+}
+
+func TestTranscodeWindowMutualHMACAndReplayRejection(t *testing.T) {
+	auth, err := workerwire.NewAuthenticator([]byte(testSharedSecret))
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+	now := time.Unix(1_730_000_000, 0).UTC()
+	cfg := testConfig(2)
+	execMock := &mockStreamExecutor{
+		fn: func(_ context.Context, _ workerwire.WindowJobHeader, _ io.Reader, emit FrameEmitter) error {
+			return emit(workerwire.SegmentFrame{Index: -1, Data: []byte("init")})
+		},
+	}
+	srv := NewWorkerServer(cfg, auth, ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}, execMock, testLogger())
+	srv.nowFunc = func() time.Time { return now }
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	validJob := workerwire.WindowJobHeader{
+		JobID:          "job-auth-1",
+		Mode:           modeWindowCMAF,
+		InputMode:      inputModeDemuxStream,
+		StartSegment:   0,
+		WindowSegments: 1,
+		WindowSpec: &ffmpeg.WindowTranscodeSpec{
+			VideoStreamIndex: 0,
+			AudioStreamIndex: -1,
+			VideoCodec:       "h264",
+		},
+	}
+
+	// 1. Missing auth headers -> 401.
+	unauthReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/worker/v1/transcode/window", nil)
+	res, err := http.DefaultClient.Do(unauthReq)
+	if err != nil {
+		t.Fatalf("unauth request: %v", err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauth status = %d, want 401", res.StatusCode)
+	}
+
+	// 2. Tampered X-Goby-Job-Spec after signing -> 401.
+	tampered := signedTranscodeRequest(t, auth, ts.URL+"/worker/v1/transcode/window", "node-1", validJob, []byte("chunk"), now)
+	tampered.Header.Set(HeaderJobSpec, `{"job_id":"evil","mode":"window_cmaf","input_mode":"demux_stream"}`)
+	res, err = http.DefaultClient.Do(tampered)
+	if err != nil {
+		t.Fatalf("tampered request: %v", err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("tampered status = %d, want 401", res.StatusCode)
+	}
+
+	// 3. Stale timestamp beyond +-30s skew -> 401.
+	stale := signedTranscodeRequest(t, auth, ts.URL+"/worker/v1/transcode/window", "node-1", validJob, []byte("chunk"), now.Add(-45*time.Second))
+	res, err = http.DefaultClient.Do(stale)
+	if err != nil {
+		t.Fatalf("stale request: %v", err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("stale status = %d, want 401", res.StatusCode)
+	}
+
+	// 4. Valid signed request -> 200 OK.
+	validReq := signedTranscodeRequest(t, auth, ts.URL+"/worker/v1/transcode/window", "node-1", validJob, []byte("chunk"), now)
+	// Save exact headers to replay them next.
+	savedHeaders := validReq.Header.Clone()
+	res, err = http.DefaultClient.Do(validReq)
+	if err != nil {
+		t.Fatalf("valid request: %v", err)
+	}
+	frames := readAllFrames(t, res.Body)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || len(frames) != 1 || frames[0].Index != -1 {
+		t.Fatalf("valid response: status=%d frames=%+v", res.StatusCode, frames)
+	}
+
+	// 5. Replaying the same nonce -> 401.
+	replayReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/worker/v1/transcode/window", bytes.NewReader([]byte("chunk")))
+	replayReq.Header = savedHeaders
+	res, err = http.DefaultClient.Do(replayReq)
+	if err != nil {
+		t.Fatalf("replay request: %v", err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("replay status = %d, want 401", res.StatusCode)
+	}
+}
+
+func TestTranscodeWindowDemuxStreamRangeURLAndSlotSaturation(t *testing.T) {
+	auth, err := workerwire.NewAuthenticator([]byte(testSharedSecret))
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+	now := time.Unix(1_730_000_100, 0).UTC()
+	cfg := testConfig(1) // 1 slot to test saturation cleanly.
+
+	var (
+		mu             sync.Mutex
+		gotInputBytes  []byte
+		gotRangeURL    string
+		gotInputWasNil bool
+		blockFirst     = make(chan struct{})
+		firstEntered   = make(chan struct{})
+		holdNext       bool
+	)
+
+	execMock := &mockStreamExecutor{
+		fn: func(_ context.Context, job workerwire.WindowJobHeader, input io.Reader, emit FrameEmitter) error {
+			mu.Lock()
+			shouldHold := holdNext
+			if holdNext {
+				holdNext = false
+			}
+			mu.Unlock()
+
+			if shouldHold {
+				close(firstEntered)
+				<-blockFirst
+			}
+
+			if job.InputMode == inputModeDemuxStream {
+				data, err := io.ReadAll(input)
+				if err != nil {
+					return err
+				}
+				mu.Lock()
+				gotInputBytes = data
+				mu.Unlock()
+			} else {
+				mu.Lock()
+				gotRangeURL = job.SourceRangeURL
+				gotInputWasNil = (input == nil)
+				mu.Unlock()
+			}
+
+			if err := emit(workerwire.SegmentFrame{Index: -1, Data: []byte("ftyp+moov:init.mp4")}); err != nil {
+				return err
+			}
+			for i := 0; i < 3; i++ {
+				idx := int32(job.StartSegment + i)
+				payload := []byte("moof+mdat:seg" + string(rune('0'+i)))
+				if err := emit(workerwire.SegmentFrame{Index: idx, Data: payload}); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	}
+
+	srv := NewWorkerServer(cfg, auth, ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}, execMock, testLogger())
+	srv.nowFunc = func() time.Time { return now }
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Demux-at-Edge streaming transcode: init.mp4 (-1) + seg0..seg2.
+	demuxPayload := []byte("demuxed-ebml-window-bytes-0123456789")
+	demuxJob := workerwire.WindowJobHeader{
+		JobID:          "job-demux-1",
+		Mode:           modeWindowCMAF,
+		InputMode:      inputModeDemuxStream,
+		StartSegment:   0,
+		WindowSegments: 3,
+		WindowSpec: &ffmpeg.WindowTranscodeSpec{
+			InputFormat:      "matroska",
+			VideoStreamIndex: 0,
+			AudioStreamIndex: 1,
+			VideoCodec:       "h264",
+			AudioCodec:       "aac",
+		},
+	}
+	req := signedTranscodeRequest(t, auth, ts.URL+"/worker/v1/transcode/window", "edge-1", demuxJob, demuxPayload, now)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("demux request: %v", err)
+	}
+	frames := readAllFrames(t, resp.Body)
+	resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("demux status = %d, want 200", resp.StatusCode)
+	}
+	mu.Lock()
+	if !bytes.Equal(gotInputBytes, demuxPayload) {
+		t.Fatalf("executor input = %q, want %q", gotInputBytes, demuxPayload)
+	}
+	mu.Unlock()
+	if len(frames) != 4 {
+		t.Fatalf("got %d frames, want 4 (init + seg0..seg2)", len(frames))
+	}
+	wantIdx := []int32{-1, 0, 1, 2}
+	for i, w := range wantIdx {
+		if frames[i].Index != w {
+			t.Fatalf("frame[%d].Index = %d, want %d", i, frames[i].Index, w)
+		}
+	}
+	if string(frames[0].Data) != "ftyp+moov:init.mp4" {
+		t.Fatalf("init payload = %q", frames[0].Data)
+	}
+
+	// 2. Exotic container range_url fallback.
+	rangeJob := workerwire.WindowJobHeader{
+		JobID:          "job-range-1",
+		Mode:           modeAudioCMAF,
+		InputMode:      inputModeRangeURL,
+		SourceRangeURL: "http://edge-node:8096/media/v1/range/ticket-abc",
+		StartSegment:   10,
+		WindowSegments: 3,
+		AudioSpec: &ffmpeg.AudioTranscodeSpec{
+			AudioStreamIndex: 1,
+			AudioCodec:       "aac",
+		},
+	}
+	reqRange := signedTranscodeRequest(t, auth, ts.URL+"/worker/v1/transcode/window", "edge-1", rangeJob, nil, now)
+	respRange, err := http.DefaultClient.Do(reqRange)
+	if err != nil {
+		t.Fatalf("range_url request: %v", err)
+	}
+	rangeFrames := readAllFrames(t, respRange.Body)
+	respRange.Body.Close()
+	if respRange.StatusCode != http.StatusOK {
+		t.Fatalf("range_url status = %d, want 200", respRange.StatusCode)
+	}
+	mu.Lock()
+	if !gotInputWasNil || gotRangeURL != rangeJob.SourceRangeURL {
+		t.Fatalf("range_url check failed: inputWasNil=%v url=%q", gotInputWasNil, gotRangeURL)
+	}
+	mu.Unlock()
+	if len(rangeFrames) != 4 || rangeFrames[0].Index != -1 || rangeFrames[1].Index != 10 || rangeFrames[3].Index != 12 {
+		t.Fatalf("unexpected range_url frames: %+v", rangeFrames)
+	}
+
+	// Reject non-HTTP range_url scheme (e.g. file://).
+	badRangeJob := rangeJob
+	badRangeJob.SourceRangeURL = "file:///etc/passwd"
+	reqBad := signedTranscodeRequest(t, auth, ts.URL+"/worker/v1/transcode/window", "edge-1", badRangeJob, nil, now)
+	respBad, err := http.DefaultClient.Do(reqBad)
+	if err != nil {
+		t.Fatalf("bad range_url request: %v", err)
+	}
+	respBad.Body.Close()
+	if respBad.StatusCode != http.StatusBadRequest {
+		t.Fatalf("non-http range_url status = %d, want 400", respBad.StatusCode)
+	}
+
+	// 3. Slot saturation returns 503 + Retry-After.
+	mu.Lock()
+	holdNext = true
+	mu.Unlock()
+
+	firstDone := make(chan int, 1)
+	go func() {
+		r1 := signedTranscodeRequest(t, auth, ts.URL+"/worker/v1/transcode/window", "edge-1", demuxJob, demuxPayload, now)
+		res1, err := http.DefaultClient.Do(r1)
+		if err != nil {
+			firstDone <- -1
+			return
+		}
+		_, _ = io.Copy(io.Discard, res1.Body)
+		res1.Body.Close()
+		firstDone <- res1.StatusCode
+	}()
+
+	<-firstEntered
+
+	// Verify /healthz reports 0 free slots while saturated.
+	hResp, err := http.Get(ts.URL + "/healthz")
+	if err != nil {
+		t.Fatalf("GET /healthz while busy: %v", err)
+	}
+	var h HealthResponse
+	_ = json.NewDecoder(hResp.Body).Decode(&h)
+	hResp.Body.Close()
+	if h.FreeSlots != 0 {
+		t.Fatalf("free_slots while busy = %d, want 0", h.FreeSlots)
+	}
+
+	// Second concurrent request must get 503 + Retry-After.
+	r2 := signedTranscodeRequest(t, auth, ts.URL+"/worker/v1/transcode/window", "edge-1", demuxJob, demuxPayload, now)
+	res2, err := http.DefaultClient.Do(r2)
+	if err != nil {
+		t.Fatalf("saturated request: %v", err)
+	}
+	res2.Body.Close()
+	if res2.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("saturated status = %d, want 503", res2.StatusCode)
+	}
+	if res2.Header.Get("Retry-After") == "" {
+		t.Fatal("expected Retry-After header on 503 saturation response")
+	}
+
+	// Release first job and confirm completion + slot recovery.
+	close(blockFirst)
+	if code := <-firstDone; code != http.StatusOK {
+		t.Fatalf("first job status = %d, want 200", code)
+	}
+	if srv.FreeSlots() != 1 {
+		t.Fatalf("free_slots after release = %d, want 1", srv.FreeSlots())
+	}
+
+	// 4. Draining rejects new transcode requests with 503 + Retry-After.
+	srv.BeginDrain()
+	r3 := signedTranscodeRequest(t, auth, ts.URL+"/worker/v1/transcode/window", "edge-1", demuxJob, demuxPayload, now)
+	res3, err := http.DefaultClient.Do(r3)
+	if err != nil {
+		t.Fatalf("draining request: %v", err)
+	}
+	res3.Body.Close()
+	if res3.StatusCode != http.StatusServiceUnavailable || res3.Header.Get("Retry-After") == "" {
+		t.Fatalf("draining status=%d retry-after=%q, want 503 + Retry-After", res3.StatusCode, res3.Header.Get("Retry-After"))
+	}
+}
+
+func TestBuildJobFFmpegArgs(t *testing.T) {
+	workerHW := ffmpeg.HardwareMatrix{
+		Backend:    ffmpeg.BackendVAAPI,
+		DevicePath: "/dev/dri/renderD128",
+		Vendor:     ffmpeg.VendorAMD,
+		Decode:     []ffmpeg.CodecCap{{Codec: "h264", MaxBitDepth: 8, Chroma: []string{ffmpeg.Chroma420}}},
+		Encode:     []ffmpeg.CodecCap{{Codec: "h264", MaxBitDepth: 8}},
+		Filters:    ffmpeg.FilterCap{ScaleVAAPI: true, DeinterlaceVAAPI: false, VulkanYadif: true},
+	}
+
+	// demux_stream must use pipe:0 and file,pipe protocol whitelist, and override with workerHW.
+	args, err := buildJobFFmpegArgs(workerwire.WindowJobHeader{
+		JobID:     "job-1",
+		Mode:      modeWindowCMAF,
+		InputMode: inputModeDemuxStream,
+		WindowSpec: &ffmpeg.WindowTranscodeSpec{
+			InputFormat:      "matroska",
+			VideoStreamIndex: 0,
+			AudioStreamIndex: -1,
+			SourceCodec:      "h264",
+			VideoCodec:       "h264",
+			Hardware:         ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendNVENC, DevicePath: "/evil"},
+		},
+	}, workerHW)
+	if err != nil {
+		t.Fatalf("buildJobFFmpegArgs demux_stream: %v", err)
+	}
+	if !slices.Contains(args, "pipe:0") {
+		t.Fatalf("expected pipe:0 in args: %v", args)
+	}
+	if !slices.Contains(args, "file,pipe") {
+		t.Fatalf("expected file,pipe whitelist in args: %v", args)
+	}
+	if !slices.Contains(args, "h264_vaapi") {
+		t.Fatalf("expected worker probed h264_vaapi encoder in args: %v", args)
+	}
+
+	// range_url must pass URL and expand protocol whitelist to include http/https.
+	rangeURL := "http://edge:8096/internal/range/token"
+	argsRange, err := buildJobFFmpegArgs(workerwire.WindowJobHeader{
+		JobID:          "job-2",
+		Mode:           modeAudioCMAF,
+		InputMode:      inputModeRangeURL,
+		SourceRangeURL: rangeURL,
+		AudioSpec: &ffmpeg.AudioTranscodeSpec{
+			AudioStreamIndex: 1,
+			AudioCodec:       "aac",
+		},
+	}, workerHW)
+	if err != nil {
+		t.Fatalf("buildJobFFmpegArgs range_url: %v", err)
+	}
+	if !slices.Contains(argsRange, rangeURL) {
+		t.Fatalf("expected range URL in args: %v", argsRange)
+	}
+	if !slices.Contains(argsRange, "file,pipe,http,https,tcp,tls,crypto") {
+		t.Fatalf("expected expanded HTTP protocol whitelist in args: %v", argsRange)
+	}
+}
+
+func TestRegistrationHeartbeatAndGracefulUnregisterLifecycle(t *testing.T) {
+	controlAuth, err := workerwire.NewAuthenticator([]byte(testSharedSecret))
+	if err != nil {
+		t.Fatalf("control NewAuthenticator: %v", err)
+	}
+	workerAuth, err := workerwire.NewAuthenticator([]byte(testSharedSecret))
+	if err != nil {
+		t.Fatalf("worker NewAuthenticator: %v", err)
+	}
+
+	var (
+		mu          sync.Mutex
+		regCount    int
+		hbCount     int
+		unregCount  int
+		lastRegBody workerwire.RegisterRequest
+		authErrors  []error
+	)
+	gotHeartbeat := make(chan struct{}, 1)
+	gotUnreg := make(chan struct{}, 1)
+
+	controlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		r.Body.Close()
+
+		wid, err := controlAuth.VerifyRequest(r, sha256Hex(body), time.Now().UTC())
+		if err != nil {
+			mu.Lock()
+			authErrors = append(authErrors, err)
+			mu.Unlock()
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/workers/register":
+			var req workerwire.RegisterRequest
+			if err := json.Unmarshal(body, &req); err != nil {
+				http.Error(w, "bad json", http.StatusBadRequest)
+				return
+			}
+			if wid != req.WorkerID {
+				http.Error(w, "worker id mismatch", http.StatusBadRequest)
+				return
+			}
+			regCount++
+			lastRegBody = req
+			w.WriteHeader(http.StatusOK)
+
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/workers/heartbeat":
+			hbCount++
+			select {
+			case gotHeartbeat <- struct{}{}:
+			default:
+			}
+			w.WriteHeader(http.StatusOK)
+
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/workers/worker-test-1":
+			unregCount++
+			select {
+			case gotUnreg <- struct{}{}:
+			default:
+			}
+			w.WriteHeader(http.StatusNoContent)
+
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer controlSrv.Close()
+
+	cfg := testConfig(2)
+	cfg.ControlURL = controlSrv.URL
+	cfg.HeartbeatInterval = 20 * time.Millisecond
+	cfg.DrainTimeout = 2 * time.Second
+
+	hw := ffmpeg.HardwareMatrix{
+		Backend: ffmpeg.BackendSoftware,
+	}
+
+	// Simulate an in-flight transcode during graceful shutdown.
+	releaseJob := make(chan struct{})
+	jobStarted := make(chan struct{})
+	execMock := &mockStreamExecutor{
+		fn: func(_ context.Context, _ workerwire.WindowJobHeader, _ io.Reader, emit FrameEmitter) error {
+			close(jobStarted)
+			<-releaseJob
+			return emit(workerwire.SegmentFrame{Index: -1, Data: []byte("init")})
+		},
+	}
+
+	workerSrv := NewWorkerServer(cfg, workerAuth, hw, execMock, testLogger())
+	workerHTTP := httptest.NewServer(workerSrv.Handler())
+	defer workerHTTP.Close()
+
+	cfg.AdvertiseURL = workerHTTP.URL
+	loop := NewRegistrationLoop(cfg, workerSrv, workerAuth, controlSrv.Client(), testLogger())
+
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	loopDone := make(chan error, 1)
+	go func() {
+		loopDone <- loop.Run(runCtx)
+	}()
+
+	// Wait for at least one heartbeat after initial registration.
+	select {
+	case <-gotHeartbeat:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for worker heartbeat")
+	}
+
+	// Start an in-flight transcode before triggering SIGTERM/cancel.
+	jobDone := make(chan int, 1)
+	go func() {
+		job := workerwire.WindowJobHeader{
+			JobID:     "job-drain-1",
+			Mode:      modeWindowCMAF,
+			InputMode: inputModeDemuxStream,
+			WindowSpec: &ffmpeg.WindowTranscodeSpec{
+				VideoStreamIndex: 0,
+				AudioStreamIndex: -1,
+				VideoCodec:       "h264",
+			},
+		}
+		req := signedTranscodeRequest(t, workerAuth, workerHTTP.URL+"/worker/v1/transcode/window", "edge-1", job, []byte("stream"), time.Now().UTC())
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			jobDone <- -1
+			return
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		jobDone <- resp.StatusCode
+	}()
+	<-jobStarted
+
+	// Trigger graceful shutdown.
+	cancelRun()
+
+	// Unregister DELETE should arrive promptly even while the in-flight job is still draining.
+	select {
+	case <-gotUnreg:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for DELETE unregister")
+	}
+
+	if !workerSrv.IsDraining() {
+		t.Fatal("expected worker server to be draining after shutdown cancel")
+	}
+
+	// Loop must still be waiting for the in-flight transcode to finish.
+	select {
+	case err := <-loopDone:
+		t.Fatalf("RegistrationLoop returned before in-flight job finished (err=%v)", err)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// Let the in-flight job complete; both job and drain loop must finish cleanly.
+	close(releaseJob)
+	if code := <-jobDone; code != http.StatusOK {
+		t.Fatalf("in-flight job status = %d, want 200", code)
+	}
+	if err := <-loopDone; err != nil {
+		t.Fatalf("RegistrationLoop drain returned error: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(authErrors) > 0 {
+		t.Fatalf("control plane observed auth errors: %v", authErrors)
+	}
+	if regCount != 1 {
+		t.Fatalf("register count = %d, want 1", regCount)
+	}
+	if hbCount < 1 {
+		t.Fatalf("heartbeat count = %d, want >= 1", hbCount)
+	}
+	if unregCount != 1 {
+		t.Fatalf("unregister count = %d, want 1", unregCount)
+	}
+	if lastRegBody.WorkerID != cfg.WorkerID || lastRegBody.AdvertiseURL != cfg.AdvertiseURL || lastRegBody.EncodeSlots != cfg.EncodeSlots {
+		t.Fatalf("unexpected register payload: %+v", lastRegBody)
+	}
+}
