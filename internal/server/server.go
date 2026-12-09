@@ -287,30 +287,32 @@ func New(ctx context.Context, cfg config.Config, db *pgxpool.Pool, users *identi
 		closeStartupFailure()
 		return nil, err
 	}
-	app.mediaOperations, err = newMediaOperationsRuntime(ctx, app)
-	if err != nil {
-		closeStartupFailure()
-		return nil, err
-	}
-	app.mediaAnalysis, err = newMediaAnalysisRuntime(ctx, app)
-	if err != nil {
-		closeStartupFailure()
-		return nil, err
-	}
-	app.backgroundPreviews, err = newBackgroundPreviewRuntime(ctx, app)
-	if err != nil {
-		closeStartupFailure()
-		return nil, err
-	}
-	app.audioWaveforms, err = newAudioWaveformRuntime(ctx, app)
-	if err != nil {
-		closeStartupFailure()
-		return nil, err
-	}
-	app.subtitleTimelines, err = newSubtitleTimelineRuntime(ctx, app)
-	if err != nil {
-		closeStartupFailure()
-		return nil, err
+	if app.runsControlPlane() {
+		app.mediaOperations, err = newMediaOperationsRuntime(ctx, app)
+		if err != nil {
+			closeStartupFailure()
+			return nil, err
+		}
+		app.mediaAnalysis, err = newMediaAnalysisRuntime(ctx, app)
+		if err != nil {
+			closeStartupFailure()
+			return nil, err
+		}
+		app.backgroundPreviews, err = newBackgroundPreviewRuntime(ctx, app)
+		if err != nil {
+			closeStartupFailure()
+			return nil, err
+		}
+		app.audioWaveforms, err = newAudioWaveformRuntime(ctx, app)
+		if err != nil {
+			closeStartupFailure()
+			return nil, err
+		}
+		app.subtitleTimelines, err = newSubtitleTimelineRuntime(ctx, app)
+		if err != nil {
+			closeStartupFailure()
+			return nil, err
+		}
 	}
 	if err := app.initializeDynamicSources(ctx); err != nil {
 		closeStartupFailure()
