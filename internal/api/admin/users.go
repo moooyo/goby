@@ -2,7 +2,9 @@ package adminapi
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/moooyo/goby/internal/core/identity"
 )
@@ -43,6 +45,28 @@ type UpdatePolicyRequest struct {
 	AllowedLibraries  *[]int64       `json:"allowed_libraries,omitempty"`
 }
 
+// ResetPasswordRequest is the payload for POST /admin/v1/users/{userId}/password.
+type ResetPasswordRequest struct {
+	Password string `json:"password"`
+}
+
+// UserSessionSummary is a redacted active session view returned by
+// GET /admin/v1/users/{userId}/sessions. It never exposes token_hash.
+type UserSessionSummary struct {
+	ID         int64     `json:"id"`
+	ClientName string    `json:"client_name"`
+	DeviceID   string    `json:"device_id"`
+	Protocol   string    `json:"protocol"`
+	ExpiresAt  time.Time `json:"expires_at"`
+	LastSeenAt time.Time `json:"last_seen_at"`
+}
+
+// UserSessionsResponse is returned by GET /admin/v1/users/{userId}/sessions.
+type UserSessionsResponse struct {
+	Sessions []UserSessionSummary `json:"sessions"`
+	Total    int                  `json:"total"`
+}
+
 func (h *Handler) handleListUsers(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
 	users, err := h.identity.ListUsers(r.Context())
 	if err != nil {
@@ -58,10 +82,11 @@ func (h *Handler) handleListUsers(w http.ResponseWriter, r *http.Request, _ iden
 	})
 }
 
-func (h *Handler) handleCreateUser(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
+func (h *Handler) handleCreateUser(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
 	var req CreateUserRequest
 	if err := decodeJSONBody(w, r, &req, false); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid create user payload")
+		h.audit(w, r, principal, "user.create", "", http.StatusBadRequest)
 		return
 	}
 	user, err := h.identity.CreateUser(r.Context(), identity.CreateUserInput{
@@ -82,23 +107,29 @@ func (h *Handler) handleCreateUser(w http.ResponseWriter, r *http.Request, _ ide
 		switch {
 		case errors.Is(err, identity.ErrConflict):
 			writeError(w, http.StatusConflict, "user_exists", "username already exists")
+			h.audit(w, r, principal, "user.create", "username:"+req.Username, http.StatusConflict)
 		default:
 			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+			h.audit(w, r, principal, "user.create", "username:"+req.Username, http.StatusBadRequest)
 		}
 		return
 	}
 	writeJSON(w, http.StatusCreated, user)
+	h.audit(w, r, principal, "user.create", fmt.Sprintf("user:%d", user.ID), http.StatusCreated)
 }
 
-func (h *Handler) handleUpdateUserPolicy(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
+func (h *Handler) handleUpdateUserPolicy(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
 	userID, ok := parsePositiveID(r.PathValue("userId"))
 	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid userId")
+		h.audit(w, r, principal, "user.update_policy", "", http.StatusBadRequest)
 		return
 	}
+	target := fmt.Sprintf("user:%d", userID)
 	var req UpdatePolicyRequest
 	if err := decodeJSONBody(w, r, &req, false); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid policy update payload")
+		h.audit(w, r, principal, "user.update_policy", target, http.StatusBadRequest)
 		return
 	}
 	updated, err := h.identity.UpdateUserPolicy(r.Context(), userID, identity.PolicyUpdate{
@@ -117,44 +148,144 @@ func (h *Handler) handleUpdateUserPolicy(w http.ResponseWriter, r *http.Request,
 		switch {
 		case errors.Is(err, identity.ErrNotFound):
 			writeError(w, http.StatusNotFound, "not_found", "user not found")
+			h.audit(w, r, principal, "user.update_policy", target, http.StatusNotFound)
 		default:
 			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+			h.audit(w, r, principal, "user.update_policy", target, http.StatusBadRequest)
 		}
 		return
 	}
 	writeJSON(w, http.StatusOK, updated)
+	h.audit(w, r, principal, "user.update_policy", target, http.StatusOK)
 }
 
-func (h *Handler) handleDisableUser(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
+func (h *Handler) handleDisableUser(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+	userID, ok := parsePositiveID(r.PathValue("userId"))
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid userId")
+		h.audit(w, r, principal, "user.disable", "", http.StatusBadRequest)
+		return
+	}
+	target := fmt.Sprintf("user:%d", userID)
+	if err := h.identity.DisableUser(r.Context(), userID); err != nil {
+		if errors.Is(err, identity.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "user not found")
+			h.audit(w, r, principal, "user.disable", target, http.StatusNotFound)
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to disable user")
+		h.audit(w, r, principal, "user.disable", target, http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+	h.audit(w, r, principal, "user.disable", target, http.StatusNoContent)
+}
+
+func (h *Handler) handleEnableUser(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+	userID, ok := parsePositiveID(r.PathValue("userId"))
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid userId")
+		h.audit(w, r, principal, "user.enable", "", http.StatusBadRequest)
+		return
+	}
+	target := fmt.Sprintf("user:%d", userID)
+	if err := h.identity.EnableUser(r.Context(), userID); err != nil {
+		if errors.Is(err, identity.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "user not found")
+			h.audit(w, r, principal, "user.enable", target, http.StatusNotFound)
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to enable user")
+		h.audit(w, r, principal, "user.enable", target, http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+	h.audit(w, r, principal, "user.enable", target, http.StatusNoContent)
+}
+
+func (h *Handler) handleResetUserPassword(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+	userID, ok := parsePositiveID(r.PathValue("userId"))
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid userId")
+		h.audit(w, r, principal, "user.reset_password", "", http.StatusBadRequest)
+		return
+	}
+	target := fmt.Sprintf("user:%d", userID)
+	var req ResetPasswordRequest
+	if err := decodeJSONBody(w, r, &req, false); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid password reset payload")
+		h.audit(w, r, principal, "user.reset_password", target, http.StatusBadRequest)
+		return
+	}
+	if req.Password == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "password must not be empty")
+		h.audit(w, r, principal, "user.reset_password", target, http.StatusBadRequest)
+		return
+	}
+	if err := h.identity.ResetPassword(r.Context(), userID, req.Password); err != nil {
+		if errors.Is(err, identity.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "user not found")
+			h.audit(w, r, principal, "user.reset_password", target, http.StatusNotFound)
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to reset password")
+		h.audit(w, r, principal, "user.reset_password", target, http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+	h.audit(w, r, principal, "user.reset_password", target, http.StatusNoContent)
+}
+
+func (h *Handler) handleListUserSessions(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
 	userID, ok := parsePositiveID(r.PathValue("userId"))
 	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid userId")
 		return
 	}
-	if err := h.identity.DisableUser(r.Context(), userID); err != nil {
+	sessions, err := h.identity.ListUserSessions(r.Context(), userID)
+	if err != nil {
 		if errors.Is(err, identity.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found", "user not found")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to disable user")
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to list user sessions")
 		return
 	}
-	w.WriteHeader(http.StatusNoContent)
+	out := make([]UserSessionSummary, 0, len(sessions))
+	for _, s := range sessions {
+		out = append(out, UserSessionSummary{
+			ID:         s.ID,
+			ClientName: s.ClientName,
+			DeviceID:   s.DeviceID,
+			Protocol:   s.Protocol,
+			ExpiresAt:  s.ExpiresAt,
+			LastSeenAt: s.LastSeenAt,
+		})
+	}
+	writeJSON(w, http.StatusOK, UserSessionsResponse{
+		Sessions: out,
+		Total:    len(out),
+	})
 }
 
-func (h *Handler) handleRevokeSession(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
+func (h *Handler) handleRevokeSession(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
 	sessionID, ok := parsePositiveID(r.PathValue("sessionId"))
 	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid sessionId")
+		h.audit(w, r, principal, "session.revoke", "", http.StatusBadRequest)
 		return
 	}
+	target := fmt.Sprintf("session:%d", sessionID)
 	if err := h.identity.RevokeSession(r.Context(), sessionID); err != nil {
 		if errors.Is(err, identity.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found", "session not found")
+			h.audit(w, r, principal, "session.revoke", target, http.StatusNotFound)
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to revoke session")
+		h.audit(w, r, principal, "session.revoke", target, http.StatusInternalServerError)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+	h.audit(w, r, principal, "session.revoke", target, http.StatusNoContent)
 }

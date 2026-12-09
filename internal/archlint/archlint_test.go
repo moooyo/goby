@@ -70,291 +70,33 @@ func walkProductionGoFiles(t *testing.T, root string, fn func(relPath string, fs
 	}
 }
 
-// TestPackageIsolationBoundaries enforces package-level purity and layering rules
-// previously documented only in prose (internal/*/README.md, docs/architecture/).
+// TestPackageIsolationBoundaries enforces clean-room package layering rules
+// so lower layers (platform, core) never import higher transport or domain layers.
 func TestPackageIsolationBoundaries(t *testing.T) {
 	root := repoRoot(t)
 
-	forbiddenByPkg := map[string][]string{
-		// Pure image transform renderer: never opens URLs or filesystem paths.
-		"internal/artwork": {
-			"os",
-			"net/http",
-			"net/url",
-			modulePath + "/internal/database",
-			modulePath + "/internal/server",
+	forbiddenByPrefix := []struct {
+		pkgPrefix string
+		forbidden []string
+	}{
+		{
+			// Platform substrates must remain independent of core domain logic, HTTP edges, and compat adapters.
+			pkgPrefix: "internal/platform",
+			forbidden: []string{
+				modulePath + "/internal/core",
+				modulePath + "/internal/mediaplane",
+				modulePath + "/internal/api",
+				modulePath + "/internal/compat",
+			},
 		},
-		// Bounded timeshift storage: no upstream HTTP, subtitle parsing, auth, or DB.
-		"internal/timeshift": {
-			"net/http",
-			modulePath + "/internal/subtitle",
-			modulePath + "/internal/identity",
-			modulePath + "/internal/database",
-			modulePath + "/internal/server",
-		},
-		// Managed provider credentials: no direct HTTP or provider adapter coupling.
-		"internal/providerconfig": {
-			"net/http",
-			modulePath + "/internal/providers",
-			modulePath + "/internal/server",
-		},
-		// Transaction ownership contract: zero internal package or transport/pool imports.
-		"internal/catalogowner": {
-			"os",
-			"net/http",
-			"database/sql",
-			"github.com/jackc/pgx/v5/pgxpool",
-			modulePath + "/internal",
-		},
-		// Managed settings and server policy: decoupled from internal/library via catalogowner.
-		"internal/settings": {
-			"net/http",
-			modulePath + "/internal/library",
-			modulePath + "/internal/server",
-		},
-		// Standalone subtitle extraction and disk cache: no HTTP, DB, or server coupling.
-		"internal/subtitlecache": {
-			"net/http",
-			"database/sql",
-			"github.com/jackc/pgx",
-			modulePath + "/internal/database",
-			modulePath + "/internal/server",
-		},
-		// Standalone HLS cache engines: no HTTP, DB, or server coupling.
-		"internal/hlsruntime": {
-			"net/http",
-			"database/sql",
-			"github.com/jackc/pgx",
-			modulePath + "/internal/database",
-			modulePath + "/internal/server",
-		},
-		// Pure storage path helpers: no OS, HTTP, DB, or parent library coupling.
-		"internal/library/storagepaths": {
-			"os",
-			"net/http",
-			"database/sql",
-			"github.com/jackc/pgx",
-			modulePath + "/internal/database",
-			modulePath + "/internal/library",
-			modulePath + "/internal/server",
-		},
-		// Binary scan reconciliation spool: no HTTP, DB, or server coupling.
-		"internal/library/spool": {
-			"net/http",
-			"database/sql",
-			"github.com/jackc/pgx",
-			modulePath + "/internal/database",
-			modulePath + "/internal/server",
-		},
-		// Pure catalog search, sort, and media-info decode helpers: no OS, HTTP, DB, parent library, or server coupling.
-		"internal/library/catalogmodel": {
-			"os",
-			"net/http",
-			"database/sql",
-			"github.com/jackc/pgx",
-			modulePath + "/internal/database",
-			modulePath + "/internal/library",
-			modulePath + "/internal/server",
-		},
-		// Pure in-process cache and version bus primitives: no OS, HTTP, DB, or domain coupling.
-		"internal/cachebus": {
-			"os",
-			"net/http",
-			"database/sql",
-			"github.com/jackc/pgx",
-			modulePath + "/internal/database",
-			modulePath + "/internal/library",
-			modulePath + "/internal/identity",
-			modulePath + "/internal/server",
-		},
-		// Pure-Go CMAF/fMP4 muxer and container indexer: strictly stdlib-only on io.ReaderAt/[]byte.
-		"internal/fmp4": {
-			"os",
-			"net/http",
-			"database/sql",
-			"github.com/jackc/pgx",
-			modulePath + "/internal/database",
-			modulePath + "/internal/library",
-			modulePath + "/internal/server",
-		},
-		// Pure HTTP transport and security primitives: stdlib net/http only, no OS, DB, or domain coupling.
-		"internal/httpcore": {
-			"os",
-			"database/sql",
-			"github.com/jackc/pgx",
-			modulePath + "/internal/database",
-			modulePath + "/internal/library",
-			modulePath + "/internal/identity",
-			modulePath + "/internal/transcode",
-			modulePath + "/internal/server",
-		},
-		// Remote transcode/analysis worker wire protocol and scheduler: stdlib only, no OS, DB, or domain coupling.
-		"internal/workerproto": {
-			"os",
-			"database/sql",
-			"github.com/jackc/pgx",
-			modulePath + "/internal/database",
-			modulePath + "/internal/library",
-			modulePath + "/internal/identity",
-			modulePath + "/internal/server",
-		},
-		// Stateless remote worker execution runtime: no DB, library, identity, or server coupling.
-		"internal/workerruntime": {
-			"database/sql",
-			"github.com/jackc/pgx",
-			modulePath + "/internal/database",
-			modulePath + "/internal/library",
-			modulePath + "/internal/identity",
-			modulePath + "/internal/server",
-		},
-		// Lock-free CQRS in-memory catalog read model: pure stdlib + catalogmodel only.
-		"internal/catalogindex": {
-			"os",
-			"net/http",
-			"database/sql",
-			"github.com/jackc/pgx",
-			modulePath + "/internal/database",
-			modulePath + "/internal/identity",
-			modulePath + "/internal/server",
-		},
-		// Schema-independent logical export/import bundle engine: no OS, DB, HTTP, or PG recovery coupling.
-		"internal/logicalbackup": {
-			"os",
-			"io/fs",
-			"net/http",
-			"database/sql",
-			"github.com/jackc/pgx",
-			modulePath + "/internal/database",
-			modulePath + "/internal/backuppg",
-			modulePath + "/internal/recovery",
-			modulePath + "/internal/library",
-			modulePath + "/internal/identity",
-			modulePath + "/internal/server",
-		},
-		// Pure ingest filename, layout, and scan-policy parsers: stdlib only, no OS, HTTP, DB, parent library, or server coupling.
-		"internal/library/ingestparse": {
-			"os",
-			"net/http",
-			"database/sql",
-			"github.com/jackc/pgx",
-			modulePath + "/internal/database",
-			modulePath + "/internal/library",
-			modulePath + "/internal/server",
-		},
-		// Pure playback session state rules and time-update batch partitioning: stdlib only, no OS, HTTP, DB, parent library, or server coupling.
-		"internal/library/playstate": {
-			"os",
-			"net/http",
-			"database/sql",
-			"github.com/jackc/pgx",
-			modulePath + "/internal/database",
-			modulePath + "/internal/library",
-			modulePath + "/internal/server",
-		},
-		// Signed media access ticket engine: stdlib only, no OS, HTTP, DB, or domain coupling.
-		"internal/mediaticket": {
-			"os",
-			"net/http",
-			"database/sql",
-			"github.com/jackc/pgx",
-			modulePath + "/internal/database",
-			modulePath + "/internal/library",
-			modulePath + "/internal/identity",
-			modulePath + "/internal/transcode",
-			modulePath + "/internal/server",
-		},
-		// Pure Emby wire DTO and query parameter parsers: stdlib only, no OS, DB, or domain coupling.
-		"internal/embydto": {
-			"os",
-			"database/sql",
-			"github.com/jackc/pgx",
-			modulePath + "/internal/database",
-			modulePath + "/internal/library",
-			modulePath + "/internal/identity",
-			modulePath + "/internal/transcode",
-			modulePath + "/internal/server",
-		},
-		// Pure Kodi/Emby XML NFO parser and metadata projection helpers: stdlib only, no OS, HTTP, DB, parent library, or server coupling.
-		"internal/library/nfoparse": {
-			"os",
-			"net/http",
-			"database/sql",
-			"github.com/jackc/pgx",
-			modulePath + "/internal/database",
-			modulePath + "/internal/library",
-			modulePath + "/internal/server",
-		},
-		// Pure HLS master/media/subtitle/multi-audio playlist renderer: stdlib only, no OS, HTTP, DB, or domain coupling.
-		"internal/hlsmanifest": {
-			"os",
-			"net/http",
-			"database/sql",
-			"github.com/jackc/pgx",
-			modulePath + "/internal/database",
-			modulePath + "/internal/library",
-			modulePath + "/internal/identity",
-			modulePath + "/internal/transcode",
-			modulePath + "/internal/server",
-		},
-		// Pure metadata value schema, merging, and detached-metadata helpers: stdlib only, no OS, HTTP, DB, parent library, or server coupling.
-		"internal/library/metadatamodel": {
-			"os",
-			"net/http",
-			"database/sql",
-			"github.com/jackc/pgx",
-			modulePath + "/internal/database",
-			modulePath + "/internal/library",
-			modulePath + "/internal/server",
-		},
-		// Pure user content policy evaluation and sort/query SQL builders: stdlib only, no OS, HTTP, DB, parent library, or server coupling.
-		"internal/library/policyeval": {
-			"os",
-			"net/http",
-			"database/sql",
-			"github.com/jackc/pgx",
-			modulePath + "/internal/database",
-			modulePath + "/internal/library",
-			modulePath + "/internal/server",
-		},
-		// Declarative HTTP domain error mapping and request body bounds: stdlib only, no OS, DB, or domain coupling.
-		"internal/httperr": {
-			"os",
-			"database/sql",
-			"github.com/jackc/pgx",
-			modulePath + "/internal/database",
-			modulePath + "/internal/library",
-			modulePath + "/internal/identity",
-			modulePath + "/internal/transcode",
-			modulePath + "/internal/server",
-		},
-		// Pure HTTP media streaming, range, ETag, Content-Disposition, and MIME helpers: stdlib only, no OS, DB, or domain coupling.
-		"internal/streamhttp": {
-			"os",
-			"database/sql",
-			"github.com/jackc/pgx",
-			modulePath + "/internal/database",
-			modulePath + "/internal/library",
-			modulePath + "/internal/identity",
-			modulePath + "/internal/transcode",
-			modulePath + "/internal/server",
-		},
-		// Sandboxed declarative metadata provider extensions: stdlib + literaldial only, no OS, DB, or domain coupling.
-		"internal/providerext": {
-			"os",
-			"database/sql",
-			"github.com/jackc/pgx",
-			modulePath + "/internal/database",
-			modulePath + "/internal/library",
-			modulePath + "/internal/identity",
-			modulePath + "/internal/server",
-		},
-		// Test-only generated AV diagnostics: no HTTP, DB, or server coupling.
-		"internal/transcode/avdiag": {
-			"net/http",
-			"database/sql",
-			"github.com/jackc/pgx",
-			modulePath + "/internal/database",
-			modulePath + "/internal/server",
+		{
+			// Core domain packages must never depend on HTTP edge handlers, mediaplane delivery, or compat adapters.
+			pkgPrefix: "internal/core",
+			forbidden: []string{
+				modulePath + "/internal/mediaplane",
+				modulePath + "/internal/api",
+				modulePath + "/internal/compat",
+			},
 		},
 	}
 
@@ -362,32 +104,15 @@ func TestPackageIsolationBoundaries(t *testing.T) {
 		pkgDir := filepath.ToSlash(filepath.Dir(relPath))
 		for _, imp := range file.Imports {
 			impPath := strings.Trim(imp.Path.Value, `"`)
-
-			// Global layering rule: Emby/Admin HTTP DTOs live in internal/server;
-			// domain and storage packages under internal/ must not import internal/server.
-			if strings.HasPrefix(pkgDir, "internal/") &&
-				pkgDir != "internal/server" &&
-				!strings.HasPrefix(pkgDir, "internal/server/") &&
-				(impPath == modulePath+"/internal/server" || strings.HasPrefix(impPath, modulePath+"/internal/server/")) {
-				pos := fset.Position(imp.Pos())
-				t.Errorf("%s:%d: domain package %s must not import %s (keep HTTP transport isolated in internal/server)",
-					relPath, pos.Line, pkgDir, impPath)
-			}
-
-			// Global layering rule: internal/transcode/avdiag is test-only diagnostic
-			// harness code and must never be imported by production Go files.
-			if pkgDir != "internal/transcode/avdiag" &&
-				!strings.HasPrefix(pkgDir, "internal/transcode/avdiag/") &&
-				(impPath == modulePath+"/internal/transcode/avdiag" || strings.HasPrefix(impPath, modulePath+"/internal/transcode/avdiag/")) {
-				pos := fset.Position(imp.Pos())
-				t.Errorf("%s:%d: production package %s must not import test-only diagnostic package %s",
-					relPath, pos.Line, pkgDir, impPath)
-			}
-
-			for _, forbidden := range forbiddenByPkg[pkgDir] {
-				if impPath == forbidden || strings.HasPrefix(impPath, forbidden+"/") {
-					pos := fset.Position(imp.Pos())
-					t.Errorf("%s:%d: package %s must not import %s", relPath, pos.Line, pkgDir, impPath)
+			for _, rule := range forbiddenByPrefix {
+				if pkgDir != rule.pkgPrefix && !strings.HasPrefix(pkgDir, rule.pkgPrefix+"/") {
+					continue
+				}
+				for _, forbidden := range rule.forbidden {
+					if impPath == forbidden || strings.HasPrefix(impPath, forbidden+"/") {
+						pos := fset.Position(imp.Pos())
+						t.Errorf("%s:%d: package %s must not import %s", relPath, pos.Line, pkgDir, impPath)
+					}
 				}
 			}
 		}

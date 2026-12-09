@@ -1,0 +1,441 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	adminapi "github.com/moooyo/goby/internal/api/admin"
+	"github.com/moooyo/goby/internal/platform/pg"
+)
+
+type reqIDContextKey struct{}
+
+// withRequestID stores a correlation request ID in ctx.
+func withRequestID(ctx context.Context, id string) context.Context {
+	if id == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, reqIDContextKey{}, id)
+}
+
+// requestIDFromContext retrieves the correlation request ID stored by the
+// observability middleware, or empty string if none is present.
+func requestIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(reqIDContextKey{}).(string)
+	return v
+}
+
+func extractOrGenerateRequestID(r *http.Request) string {
+	if r != nil {
+		if id := sanitizeRequestID(r.Header.Get("X-Request-Id")); id != "" {
+			return id
+		}
+		if tp := strings.TrimSpace(r.Header.Get("traceparent")); tp != "" {
+			if traceID := parseTraceparentID(tp); traceID != "" {
+				return traceID
+			}
+			if id := sanitizeRequestID(tp); id != "" {
+				return id
+			}
+		}
+	}
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err == nil {
+		return hex.EncodeToString(buf[:])
+	}
+	return strconv.FormatInt(time.Now().UTC().UnixNano(), 16)
+}
+
+func sanitizeRequestID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 128 {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c <= 0x20 || c >= 0x7f {
+			return ""
+		}
+	}
+	return s
+}
+
+// parseTraceparentID extracts the 32-hex trace-id from a valid W3C traceparent
+// header ("00-<32hex>-<16hex>-<2hex>").
+func parseTraceparentID(raw string) string {
+	parts := strings.Split(strings.TrimSpace(raw), "-")
+	if len(parts) != 4 {
+		return ""
+	}
+	ver, traceID, parentID, flags := parts[0], parts[1], parts[2], parts[3]
+	if len(ver) != 2 || len(traceID) != 32 || len(parentID) != 16 || len(flags) != 2 {
+		return ""
+	}
+	if !isLowerOrUpperHex(ver) || !isLowerOrUpperHex(traceID) || !isLowerOrUpperHex(parentID) || !isLowerOrUpperHex(flags) {
+		return ""
+	}
+	if isAllZeroHex(traceID) || isAllZeroHex(parentID) {
+		return ""
+	}
+	return strings.ToLower(traceID)
+}
+
+func isLowerOrUpperHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isDigit := c >= '0' && c <= '9'
+		isLower := c >= 'a' && c <= 'f'
+		isUpper := c >= 'A' && c <= 'F'
+		if !isDigit && !isLower && !isUpper {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+func isAllZeroHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] != '0' {
+			return false
+		}
+	}
+	return true
+}
+
+// redactQuery masks credential-bearing query parameters so access logs never
+// leak signed tickets, API keys, or Plex tokens.
+func redactQuery(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	parts := strings.Split(raw, "&")
+	changed := false
+	for i, part := range parts {
+		if part == "" {
+			continue
+		}
+		keyRaw, _, _ := strings.Cut(part, "=")
+		key, err := url.QueryUnescape(keyRaw)
+		if err != nil {
+			key = keyRaw
+		}
+		switch strings.ToLower(strings.TrimSpace(key)) {
+		case "ticket", "api_key", "x-plex-token", "token", "access_token", "password":
+			parts[i] = keyRaw + "=[REDACTED]"
+			changed = true
+		}
+	}
+	if !changed {
+		return raw
+	}
+	return strings.Join(parts, "&")
+}
+
+var httpDurationBuckets = []float64{
+	0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10,
+}
+
+type httpMetricKey struct {
+	group  string
+	method string
+	status string
+}
+
+type groupHistogram struct {
+	buckets [11]atomic.Uint64 // matches len(httpDurationBuckets)
+	count   atomic.Uint64
+	sumNS   atomic.Uint64
+}
+
+// httpMetrics collects lock-free OpenMetrics HTTP request counts and duration
+// histograms with strictly bounded label cardinality.
+type httpMetrics struct {
+	requests   sync.Map // httpMetricKey -> *atomic.Uint64
+	histograms sync.Map // string (group) -> *groupHistogram
+}
+
+func newHTTPMetrics() *httpMetrics {
+	return &httpMetrics{}
+}
+
+func (m *httpMetrics) observe(group, method string, status int, dur time.Duration) {
+	if m == nil {
+		return
+	}
+	key := httpMetricKey{
+		group:  group,
+		method: normalizeMetricMethod(method),
+		status: normalizeMetricStatus(status),
+	}
+	if v, ok := m.requests.Load(key); ok {
+		v.(*atomic.Uint64).Add(1)
+	} else {
+		actual, _ := m.requests.LoadOrStore(key, &atomic.Uint64{})
+		actual.(*atomic.Uint64).Add(1)
+	}
+
+	var hist *groupHistogram
+	if v, ok := m.histograms.Load(group); ok {
+		hist = v.(*groupHistogram)
+	} else {
+		actual, _ := m.histograms.LoadOrStore(group, &groupHistogram{})
+		hist = actual.(*groupHistogram)
+	}
+	ns := dur.Nanoseconds()
+	if ns < 0 {
+		ns = 0
+	}
+	sec := float64(ns) / float64(time.Second)
+	for i, bound := range httpDurationBuckets {
+		if sec <= bound {
+			hist.buckets[i].Add(1)
+			break
+		}
+	}
+	hist.count.Add(1)
+	hist.sumNS.Add(uint64(ns))
+}
+
+// HTTPMetrics produces a point-in-time snapshot for OpenMetrics rendering.
+func (m *httpMetrics) HTTPMetrics() adminapi.HTTPMetricsSnapshot {
+	if m == nil {
+		return adminapi.HTTPMetricsSnapshot{}
+	}
+	var snap adminapi.HTTPMetricsSnapshot
+	m.requests.Range(func(k, v any) bool {
+		mk := k.(httpMetricKey)
+		cnt := v.(*atomic.Uint64).Load()
+		snap.Requests = append(snap.Requests, adminapi.HTTPMetricCount{
+			Group:  mk.group,
+			Method: mk.method,
+			Status: mk.status,
+			Count:  cnt,
+		})
+		return true
+	})
+	m.histograms.Range(func(k, v any) bool {
+		group := k.(string)
+		h := v.(*groupHistogram)
+		counts := make([]uint64, len(httpDurationBuckets))
+		var cumulative uint64
+		for i := range httpDurationBuckets {
+			cumulative += h.buckets[i].Load()
+			counts[i] = cumulative
+		}
+		total := h.count.Load()
+		if total < cumulative {
+			total = cumulative
+		}
+		sumSec := float64(h.sumNS.Load()) / float64(time.Second)
+		snap.Histograms = append(snap.Histograms, adminapi.HTTPHistogramSnapshot{
+			Group:        group,
+			Buckets:      append([]float64(nil), httpDurationBuckets...),
+			BucketCounts: counts,
+			Count:        total,
+			SumSeconds:   sumSec,
+		})
+		return true
+	})
+	return snap
+}
+
+func classifyRouteGroup(path, defaultGroup string) string {
+	switch {
+	case path == "/healthz":
+		return "/healthz"
+	case path == "/api/v1" || strings.HasPrefix(path, "/api/v1/"):
+		return "/api/v1"
+	case path == "/admin/v1" || strings.HasPrefix(path, "/admin/v1/"):
+		return "/admin/v1"
+	case path == "/media/v1" || strings.HasPrefix(path, "/media/v1/"):
+		return "/media/v1"
+	case strings.HasPrefix(path, "/internal/v1/"):
+		return "/internal"
+	case path == "/emby" || strings.HasPrefix(path, "/emby/"):
+		return "/emby"
+	case path == "/plex" || strings.HasPrefix(path, "/plex/"):
+		return "/plex"
+	default:
+		if defaultGroup != "" {
+			return defaultGroup
+		}
+		return "/other"
+	}
+}
+
+func normalizeMetricMethod(method string) string {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions:
+		return method
+	default:
+		return "OTHER"
+	}
+}
+
+func normalizeMetricStatus(status int) string {
+	if status < 100 || status > 599 {
+		return "000"
+	}
+	return strconv.Itoa(status)
+}
+
+type writerOnly struct {
+	io.Writer
+}
+
+type statusResponseWriter struct {
+	w           http.ResponseWriter
+	status      int
+	bytes       int64
+	wroteHeader bool
+}
+
+func (rw *statusResponseWriter) Header() http.Header {
+	return rw.w.Header()
+}
+
+func (rw *statusResponseWriter) WriteHeader(code int) {
+	if rw.wroteHeader {
+		return
+	}
+	rw.status = code
+	rw.wroteHeader = true
+	rw.w.WriteHeader(code)
+}
+
+func (rw *statusResponseWriter) Write(p []byte) (int, error) {
+	if !rw.wroteHeader {
+		rw.WriteHeader(http.StatusOK)
+	}
+	n, err := rw.w.Write(p)
+	rw.bytes += int64(n)
+	return n, err
+}
+
+func (rw *statusResponseWriter) ReadFrom(src io.Reader) (int64, error) {
+	if !rw.wroteHeader {
+		rw.WriteHeader(http.StatusOK)
+	}
+	if rf, ok := rw.w.(io.ReaderFrom); ok {
+		n, err := rf.ReadFrom(src)
+		rw.bytes += n
+		return n, err
+	}
+	return io.Copy(writerOnly{rw}, src)
+}
+
+func (rw *statusResponseWriter) Flush() {
+	if f, ok := rw.w.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (rw *statusResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if h, ok := rw.w.(http.Hijacker); ok {
+		return h.Hijack()
+	}
+	return nil, nil, http.ErrNotSupported
+}
+
+func (rw *statusResponseWriter) Unwrap() http.ResponseWriter {
+	return rw.w
+}
+
+// wrapObservability attaches correlation request IDs, lock-free HTTP metrics,
+// and structured JSON access logging to an HTTP listener handler.
+func wrapObservability(next http.Handler, logger *slog.Logger, metrics *httpMetrics, defaultGroup string) http.Handler {
+	if next == nil {
+		return nil
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		reqID := extractOrGenerateRequestID(r)
+		w.Header().Set("X-Request-Id", reqID)
+
+		rw := &statusResponseWriter{w: w, status: http.StatusOK}
+		reqWithID := r.WithContext(withRequestID(r.Context(), reqID))
+		next.ServeHTTP(rw, reqWithID)
+
+		dur := time.Since(start)
+		group := classifyRouteGroup(r.URL.Path, defaultGroup)
+		metrics.observe(group, r.Method, rw.status, dur)
+
+		if logger == nil {
+			return
+		}
+		level := slog.LevelInfo
+		if r.URL.Path == "/healthz" {
+			switch {
+			case rw.status >= 500:
+				level = slog.LevelError
+			case rw.status >= 400:
+				level = slog.LevelWarn
+			default:
+				level = slog.LevelDebug
+			}
+		} else if rw.status >= 500 {
+			level = slog.LevelError
+		}
+		if !logger.Enabled(reqWithID.Context(), level) {
+			return
+		}
+		logger.LogAttrs(reqWithID.Context(), level, "http_access",
+			slog.String("event", "http_access"),
+			slog.String("method", r.Method),
+			slog.String("path", r.URL.Path),
+			slog.String("query", redactQuery(r.URL.RawQuery)),
+			slog.Int("status", rw.status),
+			slog.Int64("bytes", rw.bytes),
+			slog.Float64("duration_ms", float64(dur.Microseconds())/1000.0),
+			slog.String("request_id", reqID),
+			slog.String("remote_addr", r.RemoteAddr),
+		)
+	})
+}
+
+type pgPoolStatsAdapter struct {
+	pools *pg.Pools
+}
+
+func (a pgPoolStatsAdapter) PGPoolStats() []adminapi.PGPoolStatsSnapshot {
+	if a.pools == nil {
+		return nil
+	}
+	out := make([]adminapi.PGPoolStatsSnapshot, 0, 2)
+	if a.pools.Foreground != nil {
+		st := a.pools.Foreground.Stat()
+		out = append(out, adminapi.PGPoolStatsSnapshot{
+			Pool:          "foreground",
+			AcquiredConns: st.AcquiredConns(),
+			IdleConns:     st.IdleConns(),
+			TotalConns:    st.TotalConns(),
+			MaxConns:      st.MaxConns(),
+		})
+	}
+	if a.pools.Background != nil {
+		st := a.pools.Background.Stat()
+		out = append(out, adminapi.PGPoolStatsSnapshot{
+			Pool:          "background",
+			AcquiredConns: st.AcquiredConns(),
+			IdleConns:     st.IdleConns(),
+			TotalConns:    st.TotalConns(),
+			MaxConns:      st.MaxConns(),
+		})
+	}
+	return out
+}

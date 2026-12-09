@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	adminapi "github.com/moooyo/goby/internal/api/admin"
@@ -53,7 +54,7 @@ func (a *pgLibraryAdmin) ListLibraries(ctx context.Context) ([]adminapi.LibraryS
 		return nil, errors.New("library admin: nil pg pool")
 	}
 	rows, err := a.pool.Query(ctx, `
-		SELECT l.id, l.name, l.kind, l.storage_uri,
+		SELECT l.id, l.name, l.kind, l.storage_uri, l.default_ordering_scheme,
 		       COALESCE((SELECT COUNT(*) FROM catalog_items c WHERE c.library_id = l.id), 0)::int
 		FROM libraries l
 		ORDER BY l.id ASC`)
@@ -65,7 +66,7 @@ func (a *pgLibraryAdmin) ListLibraries(ctx context.Context) ([]adminapi.LibraryS
 	out := make([]adminapi.LibrarySummary, 0)
 	for rows.Next() {
 		var lib adminapi.LibrarySummary
-		if err := rows.Scan(&lib.ID, &lib.Name, &lib.Kind, &lib.StorageURI, &lib.ItemCount); err != nil {
+		if err := rows.Scan(&lib.ID, &lib.Name, &lib.Kind, &lib.StorageURI, &lib.DefaultOrderingScheme, &lib.ItemCount); err != nil {
 			return nil, err
 		}
 		out = append(out, lib)
@@ -84,16 +85,77 @@ func (a *pgLibraryAdmin) CreateLibrary(ctx context.Context, input adminapi.Creat
 	err := a.pool.QueryRow(ctx, `
 		INSERT INTO libraries (name, kind, storage_uri)
 		VALUES ($1, $2, $3)
-		RETURNING id, name, kind, storage_uri`,
+		RETURNING id, name, kind, storage_uri, default_ordering_scheme`,
 		input.Name, input.Kind, input.StorageURI,
-	).Scan(&lib.ID, &lib.Name, &lib.Kind, &lib.StorageURI)
+	).Scan(&lib.ID, &lib.Name, &lib.Kind, &lib.StorageURI, &lib.DefaultOrderingScheme)
 	if err != nil {
-		return adminapi.LibrarySummary{}, err
+		return adminapi.LibrarySummary{}, mapLibraryPGError(err)
 	}
 	if a.eventBus != nil {
 		_ = a.eventBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{"library_id": lib.ID})
 	}
 	return lib, nil
+}
+
+func (a *pgLibraryAdmin) UpdateLibrary(ctx context.Context, libraryID int64, input adminapi.UpdateLibraryInput) (adminapi.LibrarySummary, error) {
+	if a == nil || a.pool == nil {
+		return adminapi.LibrarySummary{}, errors.New("library admin: nil pg pool")
+	}
+	var lib adminapi.LibrarySummary
+	err := a.pool.QueryRow(ctx, `
+		UPDATE libraries l
+		SET name = COALESCE($2, l.name),
+		    default_ordering_scheme = COALESCE($3, l.default_ordering_scheme),
+		    updated_at = now()
+		WHERE l.id = $1
+		RETURNING l.id, l.name, l.kind, l.storage_uri, l.default_ordering_scheme,
+		          COALESCE((SELECT COUNT(*) FROM catalog_items c WHERE c.library_id = l.id), 0)::int`,
+		libraryID, input.Name, input.DefaultOrderingScheme,
+	).Scan(&lib.ID, &lib.Name, &lib.Kind, &lib.StorageURI, &lib.DefaultOrderingScheme, &lib.ItemCount)
+	if err != nil {
+		return adminapi.LibrarySummary{}, mapLibraryPGError(err)
+	}
+	if a.eventBus != nil {
+		_ = a.eventBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{"library_id": lib.ID})
+	}
+	return lib, nil
+}
+
+func (a *pgLibraryAdmin) DeleteLibrary(ctx context.Context, libraryID int64) error {
+	if a == nil || a.pool == nil {
+		return errors.New("library admin: nil pg pool")
+	}
+	tag, err := a.pool.Exec(ctx, `DELETE FROM libraries WHERE id = $1`, libraryID)
+	if err != nil {
+		return mapLibraryPGError(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return adminapi.ErrLibraryNotFound
+	}
+	if a.eventBus != nil {
+		_ = a.eventBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
+			"library_id": libraryID,
+			"deleted":    true,
+		})
+	}
+	return nil
+}
+
+func mapLibraryPGError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return adminapi.ErrLibraryNotFound
+	}
+	type sqlStater interface {
+		SQLState() string
+	}
+	var st sqlStater
+	if errors.As(err, &st) && st.SQLState() == "23505" {
+		return adminapi.ErrLibraryConflict
+	}
+	return err
 }
 
 // applyEnvBootstrap idempotently creates an initial admin user (and optional

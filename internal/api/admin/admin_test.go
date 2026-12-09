@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -849,5 +851,369 @@ func TestAdminPrefixScopedLibraryScanAndValidation(t *testing.T) {
 	_ = json.Unmarshal(j.Payload, &payload)
 	if payload["prefix"] != "TV/Andor" {
 		t.Fatalf("job payload prefix = %v, want TV/Andor", payload["prefix"])
+	}
+}
+
+type staticHTTPMetricsProvider struct {
+	snap adminapi.HTTPMetricsSnapshot
+}
+
+func (p staticHTTPMetricsProvider) HTTPMetrics() adminapi.HTTPMetricsSnapshot { return p.snap }
+
+type staticPGPoolStatsProvider struct {
+	stats []adminapi.PGPoolStatsSnapshot
+}
+
+func (p staticPGPoolStatsProvider) PGPoolStats() []adminapi.PGPoolStatsSnapshot { return p.stats }
+
+type testLibAdmin struct {
+	mu     sync.Mutex
+	nextID int64
+	libs   []adminapi.LibrarySummary
+}
+
+func (m *testLibAdmin) ListLibraries(_ context.Context) ([]adminapi.LibrarySummary, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]adminapi.LibrarySummary, len(m.libs))
+	copy(out, m.libs)
+	return out, nil
+}
+
+func (m *testLibAdmin) CreateLibrary(_ context.Context, input adminapi.CreateLibraryInput) (adminapi.LibrarySummary, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, l := range m.libs {
+		if l.Name == input.Name {
+			return adminapi.LibrarySummary{}, adminapi.ErrLibraryConflict
+		}
+	}
+	m.nextID++
+	lib := adminapi.LibrarySummary{
+		ID:                    m.nextID,
+		Name:                  input.Name,
+		Kind:                  input.Kind,
+		StorageURI:            input.StorageURI,
+		DefaultOrderingScheme: "aired",
+	}
+	m.libs = append(m.libs, lib)
+	return lib, nil
+}
+
+func (m *testLibAdmin) UpdateLibrary(_ context.Context, libraryID int64, input adminapi.UpdateLibraryInput) (adminapi.LibrarySummary, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	idx := -1
+	for i := range m.libs {
+		if m.libs[i].ID == libraryID {
+			idx = i
+		} else if input.Name != nil && m.libs[i].Name == *input.Name {
+			return adminapi.LibrarySummary{}, adminapi.ErrLibraryConflict
+		}
+	}
+	if idx < 0 {
+		return adminapi.LibrarySummary{}, adminapi.ErrLibraryNotFound
+	}
+	if input.Name != nil {
+		m.libs[idx].Name = *input.Name
+	}
+	if input.DefaultOrderingScheme != nil {
+		m.libs[idx].DefaultOrderingScheme = *input.DefaultOrderingScheme
+	}
+	return m.libs[idx], nil
+}
+
+func (m *testLibAdmin) DeleteLibrary(_ context.Context, libraryID int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.libs {
+		if m.libs[i].ID == libraryID {
+			m.libs = append(m.libs[:i], m.libs[i+1:]...)
+			return nil
+		}
+	}
+	return adminapi.ErrLibraryNotFound
+}
+
+func TestAdminOperationalEndpointsMetricsTokenAndAuditLog(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 10, 15, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	var auditBuf bytes.Buffer
+	auditLogger := slog.New(slog.NewJSONHandler(&auditBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	evBus := bus.NewMemoryBus("admin-p4-node")
+	defer evBus.Close()
+	idSvc := identity.NewService(identity.NewMemoryRepository(), evBus,
+		identity.WithBcryptCost(bcrypt.MinCost),
+		identity.WithClock(nowFn),
+	)
+	defer idSvc.Close()
+
+	_, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username: "rootadmin",
+		Password: "root-password",
+		Role:     identity.RoleAdmin,
+	})
+	if err != nil {
+		t.Fatalf("create admin: %v", err)
+	}
+	viewer, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "alice",
+		Password:         "alice-pass-1",
+		Role:             identity.RoleUser,
+		AllowedLibraries: []int64{1},
+	})
+	if err != nil {
+		t.Fatalf("create alice: %v", err)
+	}
+	adminTok, _, err := idSvc.Authenticate(ctx, "rootadmin", "root-password", "AdminUI", "adm-1", "native", time.Hour)
+	if err != nil {
+		t.Fatalf("auth admin: %v", err)
+	}
+	viewerTok, viewerPrincipal, err := idSvc.Authenticate(ctx, "alice", "alice-pass-1", "WebPlayer", "web-1", "native", time.Hour)
+	if err != nil {
+		t.Fatalf("auth alice: %v", err)
+	}
+
+	psSvc := playstate.NewService(playstate.NewMemoryStore(), evBus, playstate.Config{NodeID: "admin-p4-node"})
+	psSvc.ReportHeartbeat(ctx, playstate.ActiveStream{
+		SessionID: 4242, UserID: viewer.ID, ItemID: 99, AssetID: 100, Tier: "transcode", PositionMS: 5000,
+	}, now)
+
+	jobQ := jobs.NewMemoryQueue()
+	jobRunner := jobs.NewRunner(jobQ, evBus, jobs.RunnerConfig{NodeID: "admin-p4-node"})
+	_, _, _ = jobQ.Enqueue(ctx, jobs.EnqueueRequest{Kind: jobs.KindLibraryScan, ResourceKey: "library:1"})
+	jFailID, _, _ := jobQ.Enqueue(ctx, jobs.EnqueueRequest{Kind: jobs.KindMetadataImport, ResourceKey: "item:99", MaxAttempts: 1})
+	claimed, _ := jobQ.ClaimNext(ctx, "w1", []string{jobs.KindMetadataImport}, time.Minute)
+	_ = jobQ.Fail(ctx, claimed.ID, "w1", "scraper error", time.Second)
+	_ = jFailID
+
+	libAdmin := &testLibAdmin{}
+	metaAdmin := newMemMetadataAdmin()
+	metaAdmin.seed(500, metacodec.CanonicalMetadata{
+		Format:  metacodec.FormatTag,
+		Version: metacodec.FormatVersion,
+		Title:   "Dune",
+	}, nil)
+
+	var deletedLibID int64
+	var stoppedSessionID int64
+
+	h := adminapi.NewHandler(adminapi.Config{
+		NodeID:       "admin-p4-node",
+		Logger:       auditLogger,
+		MetricsToken: "prom-scrape-secret-token",
+		Identity:     idSvc,
+		Playstate:    psSvc,
+		Jobs:         jobRunner,
+		JobsQueue:    jobQ,
+		Metadata:     metaAdmin,
+		Libraries:    libAdmin,
+		OnLibraryDeleted: func(libraryID int64) {
+			deletedLibID = libraryID
+		},
+		StopPlaybackSession: func(stopCtx context.Context, sessionID int64) error {
+			stoppedSessionID = sessionID
+			psSvc.ClearActiveStream(stopCtx, sessionID)
+			return nil
+		},
+		HTTPMetrics: staticHTTPMetricsProvider{
+			snap: adminapi.HTTPMetricsSnapshot{
+				Requests: []adminapi.HTTPMetricCount{
+					{Group: "/api/v1", Method: "GET", Status: "200", Count: 17},
+				},
+				Histograms: []adminapi.HTTPHistogramSnapshot{
+					{
+						Group:        "/api/v1",
+						Buckets:      []float64{0.01, 0.1},
+						BucketCounts: []uint64{10, 17},
+						Count:        17,
+						SumSeconds:   0.42,
+					},
+				},
+			},
+		},
+		PGPoolStats: staticPGPoolStatsProvider{
+			stats: []adminapi.PGPoolStatsSnapshot{
+				{Pool: "foreground", AcquiredConns: 3, IdleConns: 5, TotalConns: 8, MaxConns: 24},
+				{Pool: "background", AcquiredConns: 1, IdleConns: 2, TotalConns: 3, MaxConns: 12},
+			},
+		},
+		Now: nowFn,
+	})
+	routes := h.Routes()
+
+	doReq := func(method, path, token string, body any) *httptest.ResponseRecorder {
+		var rBody io.Reader
+		if body != nil {
+			raw, _ := json.Marshal(body)
+			rBody = bytes.NewReader(raw)
+		}
+		req := httptest.NewRequest(method, path, rBody)
+		req.Header.Set("X-Request-Id", "req-audit-123")
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		routes.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. GET /admin/v1/users/{userId}/sessions returns active sessions and never leaks token_hash.
+	rec := doReq(http.MethodGet, "/admin/v1/users/2/sessions", adminTok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET user sessions status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "token_hash") {
+		t.Fatalf("user sessions response leaked token_hash: %s", rec.Body.String())
+	}
+	var sessResp adminapi.UserSessionsResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &sessResp)
+	if sessResp.Total != 1 || sessResp.Sessions[0].ID != viewerPrincipal.SessionID || sessResp.Sessions[0].ClientName != "WebPlayer" {
+		t.Fatalf("unexpected user sessions: %+v", sessResp)
+	}
+
+	// 2. Disable then enable user via POST /admin/v1/users/{userId}/enable.
+	if rec := doReq(http.MethodPost, "/admin/v1/users/2/disable", adminTok, nil); rec.Code != http.StatusNoContent {
+		t.Fatalf("disable user status=%d", rec.Code)
+	}
+	if rec := doReq(http.MethodPost, "/admin/v1/users/2/enable", adminTok, nil); rec.Code != http.StatusNoContent {
+		t.Fatalf("enable user status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if _, err := idSvc.ResolveToken(ctx, viewerTok); err != nil {
+		t.Fatalf("viewer token should resolve after enable: %v", err)
+	}
+
+	// 3. POST /admin/v1/users/{userId}/password resets password and revokes active sessions.
+	if rec := doReq(http.MethodPost, "/admin/v1/users/2/password", adminTok, adminapi.ResetPasswordRequest{Password: "alice-pass-2"}); rec.Code != http.StatusNoContent {
+		t.Fatalf("reset password status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if _, err := idSvc.ResolveToken(ctx, viewerTok); !errors.Is(err, identity.ErrUnauthorized) {
+		t.Fatalf("old viewer session should be revoked after password reset, got %v", err)
+	}
+	if _, _, err := idSvc.Authenticate(ctx, "alice", "alice-pass-2", "Mobile", "mob-1", "native", time.Hour); err != nil {
+		t.Fatalf("login with new password failed: %v", err)
+	}
+
+	// 4. Library CRUD: POST, PATCH (rename + ordering scheme), DELETE (with shard eviction callback).
+	rec = doReq(http.MethodPost, "/admin/v1/libraries", adminTok, adminapi.CreateLibraryInput{
+		Name: "Movies", Kind: "movie", StorageURI: "/media/movies",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create library status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	newName := "Cinema"
+	scheme := "dvd"
+	rec = doReq(http.MethodPatch, "/admin/v1/libraries/1", adminTok, adminapi.UpdateLibraryInput{
+		Name:                  &newName,
+		DefaultOrderingScheme: &scheme,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("patch library status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var updatedLib adminapi.LibrarySummary
+	_ = json.Unmarshal(rec.Body.Bytes(), &updatedLib)
+	if updatedLib.Name != "Cinema" || updatedLib.DefaultOrderingScheme != "dvd" {
+		t.Fatalf("unexpected patched library: %+v", updatedLib)
+	}
+	badScheme := "chronological"
+	if rec := doReq(http.MethodPatch, "/admin/v1/libraries/1", adminTok, adminapi.UpdateLibraryInput{DefaultOrderingScheme: &badScheme}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid ordering scheme, got %d", rec.Code)
+	}
+	if rec := doReq(http.MethodDelete, "/admin/v1/libraries/1", adminTok, nil); rec.Code != http.StatusNoContent {
+		t.Fatalf("delete library status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if deletedLibID != 1 {
+		t.Fatalf("OnLibraryDeleted not invoked with libraryID=1, got %d", deletedLibID)
+	}
+	if rec := doReq(http.MethodDelete, "/admin/v1/libraries/1", adminTok, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("second delete library should return 404, got %d", rec.Code)
+	}
+
+	// 5. POST /admin/v1/playback/active/{sessionId}/stop invokes callback and clears stream.
+	if rec := doReq(http.MethodPost, "/admin/v1/playback/active/4242/stop", adminTok, nil); rec.Code != http.StatusNoContent {
+		t.Fatalf("stop playback status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if stoppedSessionID != 4242 || len(psSvc.ActiveStreams(now)) != 0 {
+		t.Fatalf("expected session 4242 stopped and cleared, stopped=%d active=%d", stoppedSessionID, len(psSvc.ActiveStreams(now)))
+	}
+
+	// 6. GET /admin/v1/jobs filters by state and kind.
+	rec = doReq(http.MethodGet, "/admin/v1/jobs?limit=10&state=failed&kind=metadata_import", adminTok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET jobs status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var jobsResp adminapi.JobsResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &jobsResp)
+	if jobsResp.Total != 1 || jobsResp.Jobs[0].State != jobs.StateFailed || jobsResp.Jobs[0].LastError != "scraper error" {
+		t.Fatalf("unexpected filtered jobs: %+v", jobsResp)
+	}
+	if rec := doReq(http.MethodGet, "/admin/v1/jobs?state=invalid", adminTok, nil); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid job state, got %d", rec.Code)
+	}
+
+	// 7. Export metadata emits audit log too.
+	if rec := doReq(http.MethodGet, "/admin/v1/items/500/metadata/export?format=goby", adminTok, nil); rec.Code != http.StatusOK {
+		t.Fatalf("export metadata status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 8. GET /admin/v1/metrics accepts static MetricsToken and exports HTTP + PG pool metrics.
+	rec = doReq(http.MethodGet, "/admin/v1/metrics", "wrong-scrape-token", nil)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong metrics token status=%d, want 401", rec.Code)
+	}
+	rec = doReq(http.MethodGet, "/admin/v1/metrics", "prom-scrape-secret-token", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("metrics scrape with static token status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	metricsBody := rec.Body.String()
+	for _, want := range []string{
+		`goby_http_requests_total{group="/api/v1",method="GET",status="200"} 17`,
+		`goby_http_request_duration_seconds_bucket{group="/api/v1",le="0.01"} 10`,
+		`goby_http_request_duration_seconds_bucket{group="/api/v1",le="+Inf"} 17`,
+		`goby_pg_pool_acquired_conns{pool="foreground"} 3`,
+		`goby_pg_pool_idle_conns{pool="foreground"} 5`,
+		`goby_pg_pool_total_conns{pool="foreground"} 8`,
+		`goby_pg_pool_max_conns{pool="foreground"} 24`,
+		`goby_pg_pool_max_conns{pool="background"} 12`,
+	} {
+		if !strings.Contains(metricsBody, want) {
+			t.Errorf("metrics output missing %q:\n%s", want, metricsBody)
+		}
+	}
+
+	// 9. Verify structured admin_audit records were emitted with actor, action, target, status, and request_id.
+	seenActions := map[string]bool{}
+	for _, line := range strings.Split(strings.TrimSpace(auditBuf.String()), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatalf("invalid audit JSON %q: %v", line, err)
+		}
+		if entry["event"] != "admin_audit" {
+			continue
+		}
+		if entry["actor_username"] != "rootadmin" || entry["request_id"] != "req-audit-123" {
+			t.Errorf("unexpected audit entry metadata: %+v", entry)
+		}
+		if action, ok := entry["action"].(string); ok {
+			seenActions[action] = true
+		}
+	}
+	for _, wantAction := range []string{
+		"user.disable", "user.enable", "user.reset_password",
+		"library.create", "library.update", "library.delete",
+		"playback.stop", "metadata.export",
+	} {
+		if !seenActions[wantAction] {
+			t.Errorf("missing expected admin_audit action %q (seen=%+v)", wantAction, seenActions)
+		}
 	}
 }

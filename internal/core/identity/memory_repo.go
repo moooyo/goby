@@ -119,6 +119,20 @@ func (r *MemoryRepository) UpdateUserPolicy(_ context.Context, userID int64, upd
 	return u.Clone(), nil
 }
 
+func (r *MemoryRepository) UpdatePasswordHash(_ context.Context, userID int64, passwordHash string, now time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	u, ok := r.usersByID[userID]
+	if !ok {
+		return ErrNotFound
+	}
+	u.PasswordHash = passwordHash
+	u.UpdatedAt = now.UTC()
+	r.usersByID[userID] = u
+	return nil
+}
+
 func (r *MemoryRepository) SetUserDisabled(_ context.Context, userID int64, disabled bool, now time.Time) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -176,6 +190,25 @@ func (r *MemoryRepository) GetSessionByTokenHash(_ context.Context, tokenHash []
 		return Session{}, User{}, ErrNotFound
 	}
 	return sess.Clone(), user.Clone(), nil
+}
+
+func (r *MemoryRepository) ListUserSessions(_ context.Context, userID int64, now time.Time) ([]Session, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	out := make([]Session, 0)
+	for _, s := range r.sessionsByID {
+		if s.UserID == userID && s.RevokedAt == nil && s.ExpiresAt.After(now) {
+			out = append(out, s.Clone())
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].LastSeenAt.Equal(out[j].LastSeenAt) {
+			return out[i].LastSeenAt.After(out[j].LastSeenAt)
+		}
+		return out[i].ID > out[j].ID
+	})
+	return out, nil
 }
 
 func (r *MemoryRepository) CountActiveSessions(_ context.Context, userID int64, now time.Time) (int, error) {

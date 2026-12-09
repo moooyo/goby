@@ -53,10 +53,12 @@ type Repository interface {
 	GetUserByUsername(ctx context.Context, username string) (User, error)
 	ListUsers(ctx context.Context) ([]User, error)
 	UpdateUserPolicy(ctx context.Context, userID int64, update PolicyUpdate, now time.Time) (User, error)
+	UpdatePasswordHash(ctx context.Context, userID int64, passwordHash string, now time.Time) error
 	SetUserDisabled(ctx context.Context, userID int64, disabled bool, now time.Time) error
 
 	CreateSession(ctx context.Context, session Session, tokenHash []byte) (Session, error)
 	GetSessionByTokenHash(ctx context.Context, tokenHash []byte) (Session, User, error)
+	ListUserSessions(ctx context.Context, userID int64, now time.Time) ([]Session, error)
 	CountActiveSessions(ctx context.Context, userID int64, now time.Time) (int, error)
 	TouchSession(ctx context.Context, sessionID int64, seenAt time.Time) error
 	RevokeSession(ctx context.Context, sessionID int64, revokedAt time.Time) error
@@ -398,6 +400,46 @@ func (s *Service) EnableUser(ctx context.Context, userID int64) error {
 	}
 	s.revocations.ClearUser(userID)
 	return nil
+}
+
+// ResetPassword hashes newPassword with bcrypt, updates users.password_hash,
+// and revokes all active sessions for userID across the cluster for security.
+func (s *Service) ResetPassword(ctx context.Context, userID int64, newPassword string) error {
+	if userID <= 0 {
+		return ErrNotFound
+	}
+	if newPassword == "" {
+		return fmt.Errorf("identity: password must not be empty")
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), s.bcryptCost)
+	if err != nil {
+		return fmt.Errorf("identity: hash password: %w", err)
+	}
+	now := s.now().UTC()
+	if err := s.repo.UpdatePasswordHash(ctx, userID, string(hash), now); err != nil {
+		return err
+	}
+	sessions, err := s.repo.ListUserSessions(ctx, userID, now)
+	if err != nil {
+		return err
+	}
+	for _, sess := range sessions {
+		if err := s.RevokeSession(ctx, sess.ID); err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+	}
+	return nil
+}
+
+// ListUserSessions returns all non-revoked, unexpired sessions for userID.
+func (s *Service) ListUserSessions(ctx context.Context, userID int64) ([]Session, error) {
+	if userID <= 0 {
+		return nil, ErrNotFound
+	}
+	if _, err := s.repo.GetUser(ctx, userID); err != nil {
+		return nil, err
+	}
+	return s.repo.ListUserSessions(ctx, userID, s.now().UTC())
 }
 
 // Authenticate verifies username and password via bcrypt, enforces disabled and

@@ -20,9 +20,25 @@ paths:
       operationId: loginNative
       summary: Authenticate user and issue a protocol-neutral Bearer token
       security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
       responses:
         '200':
-          description: Session token and user profile
+          description: Session token, user profile, and scoped blob capability ticket
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginResponse'
+        '401':
+          description: Invalid credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
   /api/v1/auth/logout:
     post:
       operationId: logoutNative
@@ -33,10 +49,25 @@ paths:
   /api/v1/auth/me:
     get:
       operationId: getCurrentUser
-      summary: Return authenticated principal and normalized RBAC policy
+      summary: Return authenticated principal, normalized RBAC policy, and refreshed blob ticket
       responses:
         '200':
           description: Current user
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MeResponse'
+  /api/v1/media/blob-ticket:
+    get:
+      operationId: mintBlobTicket
+      summary: Mint a scoped read-only capability ticket authorizing GET /media/v1/blobs/{blobKey}
+      responses:
+        '200':
+          description: Scoped blob capability ticket
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BlobTicketResponse'
   /api/v1/home:
     get:
       operationId: getHome
@@ -100,10 +131,25 @@ paths:
       responses:
         '200':
           description: Item detail
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ItemDetail'
   /api/v1/search:
     get:
       operationId: searchCatalog
       summary: EN + CJK N-gram catalog search across authorized library shards
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 24
       responses:
         '200':
           description: Search results
@@ -118,13 +164,29 @@ paths:
     post:
       operationId: createPlaybackSession
       summary: 1-RTT playback negotiation across Tier 0/1/2/3 returning signed /media/v1 URLs
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PlaybackSessionRequest'
       responses:
         '200':
           description: Negotiated playback plan and signed media URLs
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlaybackSessionResponse'
   /api/v1/playback/progress:
     post:
       operationId: reportPlaybackProgress
       summary: Write-through heartbeat updating local CQRS immediately with 5-10s batched PG flush
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PlaybackProgressRequest'
       responses:
         '204':
           description: Heartbeat accepted
@@ -132,6 +194,12 @@ paths:
     post:
       operationId: reportPlaybackStop
       summary: Synchronous stop commit with cross-node Read-Your-Writes broadcast
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PlaybackStopRequest'
       responses:
         '200':
           description: Final persisted playstate
@@ -169,6 +237,12 @@ paths:
       summary: Register a stateless goby-worker node with probed hardware capability matrix (mutual HMAC)
       security:
         - WorkerHMAC: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WorkerRegisterRequest'
       responses:
         '200':
           description: Registered
@@ -178,6 +252,12 @@ paths:
       summary: Refresh worker slot headroom, EWMA load, and heartbeat (mutual HMAC)
       security:
         - WorkerHMAC: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WorkerHeartbeatRequest'
       responses:
         '200':
           description: Heartbeat accepted
@@ -230,6 +310,75 @@ paths:
       responses:
         '200':
           description: HLS v7 master playlist
+  /media/v1/assets/{assetId}/remux/{track}/main.m3u8:
+    get:
+      operationId: serveRemuxTrackPlaylist
+      summary: Tier 1 Pure-Go CMAF Remux track media playlist
+      security:
+        - MediaTicketQuery: []
+      parameters:
+        - name: assetId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: track
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: HLS v7 track media playlist
+  /media/v1/assets/{assetId}/remux/{track}/init.mp4:
+    get:
+      operationId: serveRemuxTrackInit
+      summary: Tier 1 Pure-Go CMAF Remux fMP4 initialization segment (ftyp + moov)
+      security:
+        - MediaTicketQuery: []
+      parameters:
+        - name: assetId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: track
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: CMAF initialization segment
+  /media/v1/assets/{assetId}/remux/{track}/seg/{segment}:
+    get:
+      operationId: serveRemuxTrackSegment
+      summary: Tier 1 Pure-Go CMAF Remux fMP4 media segment (.m4s)
+      security:
+        - MediaTicketQuery: []
+      parameters:
+        - name: assetId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: track
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: segment
+          in: path
+          required: true
+          schema:
+            type: string
+            example: 0.m4s
+      responses:
+        '200':
+          description: CMAF media segment
   /media/v1/assets/{assetId}/hybrid/{profile}/master.m3u8:
     get:
       operationId: serveHybridMaster
@@ -251,10 +400,115 @@ paths:
       responses:
         '200':
           description: HLS v7 master playlist
+  /media/v1/assets/{assetId}/hybrid/{profile}/audio/{track}/main.m3u8:
+    get:
+      operationId: serveHybridAudioPlaylist
+      summary: Tier 2 Demuxed Hybrid transcoded audio track media playlist
+      security:
+        - MediaTicketQuery: []
+      parameters:
+        - name: assetId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: profile
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: track
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: HLS v7 audio media playlist
+  /media/v1/assets/{assetId}/hybrid/{profile}/audio/{track}/init.mp4:
+    get:
+      operationId: serveHybridAudioInit
+      summary: Tier 2 Demuxed Hybrid audio initialization segment
+      security:
+        - MediaTicketQuery: []
+      parameters:
+        - name: assetId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: profile
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: track
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: CMAF audio initialization segment
+  /media/v1/assets/{assetId}/hybrid/{profile}/audio/{track}/seg/{segment}:
+    get:
+      operationId: serveHybridAudioSegment
+      summary: Tier 2 Demuxed Hybrid audio media segment (.m4s)
+      security:
+        - MediaTicketQuery: []
+      parameters:
+        - name: assetId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: profile
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: track
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: segment
+          in: path
+          required: true
+          schema:
+            type: string
+            example: 0.m4s
+      responses:
+        '200':
+          description: CMAF audio media segment
+  /media/v1/assets/{assetId}/transcode/{profile}/master.m3u8:
+    get:
+      operationId: serveTranscodeMaster
+      summary: Tier 3 windowed deterministic transcode HLS v7 master playlist
+      security:
+        - MediaTicketQuery: []
+      parameters:
+        - name: assetId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: profile
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: HLS v7 master playlist
   /media/v1/assets/{assetId}/transcode/{profile}/main.m3u8:
     get:
       operationId: serveTranscodePlaylist
-      summary: Tier 3 deterministic 4s fixed-grid CMAF playlist generated in 0ms
+      summary: Tier 3 deterministic fixed-grid CMAF media playlist generated in 0ms
       security:
         - MediaTicketQuery: []
       parameters:
@@ -272,6 +526,54 @@ paths:
       responses:
         '200':
           description: HLS v7 media playlist
+  /media/v1/assets/{assetId}/transcode/{profile}/init.mp4:
+    get:
+      operationId: serveTranscodeInit
+      summary: Tier 3 windowed deterministic transcode fMP4 initialization segment
+      security:
+        - MediaTicketQuery: []
+      parameters:
+        - name: assetId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: profile
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: CMAF initialization segment
+  /media/v1/assets/{assetId}/transcode/{profile}/seg/{segment}:
+    get:
+      operationId: serveTranscodeSegment
+      summary: Tier 3 windowed deterministic transcode fMP4 media segment (.m4s)
+      security:
+        - MediaTicketQuery: []
+      parameters:
+        - name: assetId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: profile
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: segment
+          in: path
+          required: true
+          schema:
+            type: string
+            example: 0.m4s
+      responses:
+        '200':
+          description: CMAF media segment
   /media/v1/blobs/{blobKey}:
     get:
       operationId: serveBlob
@@ -302,3 +604,240 @@ components:
       type: apiKey
       in: header
       name: X-Goby-Signature
+  schemas:
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+    User:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        username:
+          type: string
+        role:
+          type: string
+          enum: [admin, user]
+        disabled:
+          type: boolean
+        max_parental_rating:
+          type: integer
+          nullable: true
+        blocked_tags:
+          type: array
+          items:
+            type: string
+        max_bitrate_bps:
+          type: integer
+          format: int64
+        max_active_sessions:
+          type: integer
+        allow_transcode:
+          type: boolean
+        allow_download:
+          type: boolean
+        policy_version:
+          type: integer
+        allowed_libraries:
+          type: array
+          items:
+            type: integer
+            format: int64
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    LoginRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username:
+          type: string
+        password:
+          type: string
+          format: password
+        client_name:
+          type: string
+        device_id:
+          type: string
+    LoginResponse:
+      type: object
+      required: [access_token, token_type, session_id, user]
+      properties:
+        access_token:
+          type: string
+        token_type:
+          type: string
+          example: Bearer
+        session_id:
+          type: integer
+          format: int64
+        user:
+          $ref: '#/components/schemas/User'
+        blob_ticket:
+          type: string
+        blob_ticket_expires_at_unix_ms:
+          type: integer
+          format: int64
+    MeResponse:
+      type: object
+      required: [session_id, protocol, user]
+      properties:
+        session_id:
+          type: integer
+          format: int64
+        protocol:
+          type: string
+        client_name:
+          type: string
+        device_id:
+          type: string
+        user:
+          $ref: '#/components/schemas/User'
+        blob_ticket:
+          type: string
+        blob_ticket_expires_at_unix_ms:
+          type: integer
+          format: int64
+    BlobTicketResponse:
+      type: object
+      required: [ticket, allowed_prefix, expires_at_unix_ms]
+      properties:
+        ticket:
+          type: string
+        allowed_prefix:
+          type: string
+          example: /media/v1/blobs/
+        expires_at_unix_ms:
+          type: integer
+          format: int64
+    ItemSummary:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        library_id:
+          type: integer
+          format: int64
+        kind:
+          type: string
+        title:
+          type: string
+        sort_title:
+          type: string
+        release_year:
+          type: integer
+          nullable: true
+    ItemDetail:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        library_id:
+          type: integer
+          format: int64
+        kind:
+          type: string
+        title:
+          type: string
+        overview:
+          type: string
+    PlaybackSessionRequest:
+      type: object
+      required: [item_id]
+      properties:
+        item_id:
+          type: integer
+          format: int64
+        asset_id:
+          type: integer
+          format: int64
+        audio_stream_index:
+          type: integer
+        subtitle_stream_index:
+          type: integer
+        max_bitrate_bps:
+          type: integer
+          format: int64
+    PlaybackSessionResponse:
+      type: object
+      properties:
+        session_id:
+          type: integer
+          format: int64
+        tier:
+          type: string
+          enum: [direct_play, cmaf_remux, demuxed_hybrid, transcode]
+        stream_url:
+          type: string
+        expires_at_unix_ms:
+          type: integer
+          format: int64
+    PlaybackProgressRequest:
+      type: object
+      required: [item_id, position_ms]
+      properties:
+        item_id:
+          type: integer
+          format: int64
+        asset_id:
+          type: integer
+          format: int64
+        tier:
+          type: string
+        position_ms:
+          type: integer
+          format: int64
+        paused:
+          type: boolean
+    PlaybackStopRequest:
+      type: object
+      required: [item_id, position_ms]
+      properties:
+        item_id:
+          type: integer
+          format: int64
+        position_ms:
+          type: integer
+          format: int64
+        duration_ms:
+          type: integer
+          format: int64
+    WorkerRegisterRequest:
+      type: object
+      required: [worker_id, advertise_url]
+      properties:
+        worker_id:
+          type: string
+        advertise_url:
+          type: string
+        encode_slots:
+          type: integer
+        free_slots:
+          type: integer
+    WorkerHeartbeatRequest:
+      type: object
+      required: [worker_id]
+      properties:
+        worker_id:
+          type: string
+        free_slots:
+          type: integer
+        ewma_load:
+          type: number
+        draining:
+          type: boolean

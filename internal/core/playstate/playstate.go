@@ -422,6 +422,27 @@ func (s *Service) ActiveCountForUser(userID int64, now time.Time) int {
 	return n
 }
 
+// ClearActiveStream removes sessionID from the in-memory active stream table
+// and broadcasts removal to peer nodes without altering persisted playstate.
+// Returns true if an active stream entry existed for sessionID.
+func (s *Service) ClearActiveStream(ctx context.Context, sessionID int64) bool {
+	if sessionID <= 0 {
+		return false
+	}
+	s.activeMu.Lock()
+	_, existed := s.active[sessionID]
+	delete(s.active, sessionID)
+	delete(s.lastBroadcast, sessionID)
+	s.activeMu.Unlock()
+	if s.eventBus != nil {
+		s.publishLiveSession(ctx, liveSessionMessage{
+			Remove: true,
+			Stream: ActiveStream{SessionID: sessionID, NodeID: s.cfg.NodeID},
+		})
+	}
+	return existed
+}
+
 // Flush writes all coalesced heartbeats in one batched UpsertProgressBatch call
 // (falling back to read-merge + UpsertBatch only for custom stores without ProgressStore).
 func (s *Service) Flush(ctx context.Context) error {

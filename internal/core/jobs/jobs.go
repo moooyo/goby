@@ -74,6 +74,7 @@ type Queue interface {
 	Complete(ctx context.Context, jobID int64, workerID string) error
 	Fail(ctx context.Context, jobID int64, workerID string, errMsg string, retryAfter time.Duration) error
 	ReclaimExpired(ctx context.Context) (int64, error)
+	ListRecent(ctx context.Context, limit int, state JobState, kind string) ([]Job, error)
 }
 
 // PrunableQueue is an optional extension implemented by queues that support
@@ -151,6 +152,15 @@ func (r *Runner) Register(kind string, h Handler) {
 	r.mu.Lock()
 	r.handlers[kind] = h
 	r.mu.Unlock()
+}
+
+// ListRecent returns recent jobs from the underlying queue, optionally filtered
+// by state and/or kind, ordered most-recently-updated first.
+func (r *Runner) ListRecent(ctx context.Context, limit int, state JobState, kind string) ([]Job, error) {
+	if r == nil || r.queue == nil {
+		return nil, errors.New("jobs: nil queue")
+	}
+	return r.queue.ListRecent(ctx, limit, state, kind)
 }
 
 // Enqueue persists a job and publishes a wakeup notification so an idle node

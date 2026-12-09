@@ -1,13 +1,14 @@
 openapi: 3.1.0
 info:
   title: Goby Admin API v1
-  version: 1.0.0
+  version: 1.1.0
   summary: Sole administrative control surface for Goby's clean-room architecture (RFC v1.2).
   description: |
-    All administrative operations (user RBAC, session revocation, library scanning,
-    canonical metadata editing/locking and import/export, live playback observation,
-    remote worker fleet management, and OpenMetrics observability) live exclusively
-    under `/admin/v1/*`, keeping compatibility adapters focused on consumer playback.
+    All administrative operations (user RBAC, session revocation, library CRUD and scanning,
+    background job inspection, canonical metadata editing/locking and import/export, live
+    playback observation and stop control, remote worker fleet management, and OpenMetrics
+    observability) live exclusively under `/admin/v1/*`, keeping compatibility adapters
+    focused on consumer playback.
 servers:
   - url: http://localhost:8096
     description: Homogeneous Goby node
@@ -22,6 +23,10 @@ paths:
       responses:
         '200':
           description: Node is ready
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
   /admin/v1/setup/status:
     get:
       operationId: getSetupStatus
@@ -30,16 +35,34 @@ paths:
       responses:
         '200':
           description: Initialization status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SetupStatusResponse'
   /admin/v1/setup/initialize:
     post:
       operationId: initializeSetup
       summary: Create the first administrator (and optional initial library) on a fresh instance
       security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InitializeSetupRequest'
       responses:
         '201':
           description: Server initialized and initial admin Bearer token minted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InitializeSetupResponse'
         '409':
           description: Server already initialized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
   /admin/v1/libraries:
     get:
       operationId: listLibraries
@@ -47,12 +70,132 @@ paths:
       responses:
         '200':
           description: Library list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LibrariesResponse'
     post:
       operationId: createLibrary
       summary: Create a read-only media library
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateLibraryInput'
       responses:
         '201':
           description: Library created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LibrarySummary'
+  /admin/v1/libraries/{libraryId}:
+    patch:
+      operationId: updateLibrary
+      summary: Rename a media library or update its default ordering scheme
+      parameters:
+        - name: libraryId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateLibraryInput'
+      responses:
+        '200':
+          description: Library updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LibrarySummary'
+        '404':
+          description: Library not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '409':
+          description: Library name conflict
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+    delete:
+      operationId: deleteLibrary
+      summary: Delete a media library and evict its CQRS shard across the cluster
+      parameters:
+        - name: libraryId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '204':
+          description: Library deleted
+        '404':
+          description: Library not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /admin/v1/libraries/{libraryId}/scan:
+    post:
+      operationId: enqueueLibraryScan
+      summary: Enqueue a deduplicated distributed library scan job (full library or targeted prefix)
+      parameters:
+        - name: libraryId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ScanLibraryRequest'
+      responses:
+        '202':
+          description: Scan job queued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScanLibraryResponse'
+  /admin/v1/jobs:
+    get:
+      operationId: listJobs
+      summary: List recent, running, queued, done, or failed background jobs
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 50
+            maximum: 200
+        - name: state
+          in: query
+          schema:
+            type: string
+            enum: [queued, running, done, failed]
+        - name: kind
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Background jobs list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobsResponse'
   /admin/v1/users:
     get:
       operationId: listUsers
@@ -60,12 +203,26 @@ paths:
       responses:
         '200':
           description: User list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UsersResponse'
     post:
       operationId: createUser
       summary: Create a managed user with normalized RBAC settings
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateUserRequest'
       responses:
         '201':
           description: Created user
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
   /admin/v1/users/{userId}/policy:
     patch:
       operationId: updateUserPolicy
@@ -77,9 +234,19 @@ paths:
           schema:
             type: integer
             format: int64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdatePolicyRequest'
       responses:
         '200':
           description: Policy updated and revocation broadcast
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
   /admin/v1/users/{userId}/disable:
     post:
       operationId: disableUser
@@ -94,6 +261,76 @@ paths:
       responses:
         '204':
           description: User disabled
+  /admin/v1/users/{userId}/enable:
+    post:
+      operationId: enableUser
+      summary: Re-enable a disabled user account and clear local user-scoped revocation block
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '204':
+          description: User enabled
+        '404':
+          description: User not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /admin/v1/users/{userId}/password:
+    post:
+      operationId: resetUserPassword
+      summary: Reset a user's password with bcrypt and revoke all existing active sessions
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResetPasswordRequest'
+      responses:
+        '204':
+          description: Password reset and existing sessions revoked
+        '404':
+          description: User not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /admin/v1/users/{userId}/sessions:
+    get:
+      operationId: listUserSessions
+      summary: List active (non-revoked, unexpired) sessions for a user without exposing token hashes
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: Active sessions for user
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserSessionsResponse'
+        '404':
+          description: User not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
   /admin/v1/sessions/{sessionId}:
     delete:
       operationId: revokeSession
@@ -108,27 +345,49 @@ paths:
       responses:
         '204':
           description: Session revoked
-  /admin/v1/libraries/{libraryId}/scan:
+  /admin/v1/playback/active:
+    get:
+      operationId: listActivePlayback
+      summary: List active playback observations across the cluster
+      responses:
+        '200':
+          description: Active streams
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ActivePlaybackResponse'
+  /admin/v1/playback/active/{sessionId}/stop:
     post:
-      operationId: enqueueLibraryScan
-      summary: Enqueue a deduplicated distributed library scan job
+      operationId: stopActivePlaybackSession
+      summary: Cancel transcode scheduler work and clear an active playback stream by session ID
       parameters:
-        - name: libraryId
+        - name: sessionId
           in: path
           required: true
           schema:
             type: integer
             format: int64
       responses:
-        '202':
-          description: Scan job queued
-  /admin/v1/playback/active:
+        '204':
+          description: Active playback session stopped
+  /admin/v1/playback/diagnostics:
     get:
-      operationId: listActivePlayback
-      summary: List read-only active playback observations across the cluster
+      operationId: getPlaybackDiagnostics
+      summary: Inspect recent four-tier playback decision traces and summary counts
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 50
+            maximum: 256
       responses:
         '200':
-          description: Active streams
+          description: Playback decision diagnostics
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlaybackDiagnosticsResponse'
   /admin/v1/workers:
     get:
       operationId: listWorkers
@@ -136,19 +395,28 @@ paths:
       responses:
         '200':
           description: Active worker pool
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkersResponse'
   /admin/v1/workers/{workerId}:
     delete:
       operationId: evictWorker
-      summary: Mark a remote worker draining / evict from active pool
+      summary: Mark a remote worker draining (?drain=true) or evict it from the active pool
       parameters:
         - name: workerId
           in: path
           required: true
           schema:
             type: string
+        - name: drain
+          in: query
+          schema:
+            type: boolean
+            default: false
       responses:
         '204':
-          description: Worker evicted
+          description: Worker drained or evicted
   /admin/v1/items/{itemId}/metadata:
     get:
       operationId: getItemMetadata
@@ -163,6 +431,10 @@ paths:
       responses:
         '200':
           description: Canonical metadata
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MetadataDocument'
     put:
       operationId: updateItemMetadata
       summary: Manually update canonical metadata and lock edited fields
@@ -173,9 +445,19 @@ paths:
           schema:
             type: integer
             format: int64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateMetadataRequest'
       responses:
         '200':
           description: Metadata updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MetadataDocument'
   /admin/v1/items/{itemId}/metadata/import:
     post:
       operationId: importItemMetadata
@@ -187,9 +469,19 @@ paths:
           schema:
             type: integer
             format: int64
+        - name: format
+          in: query
+          schema:
+            type: string
+            enum: [goby, emby_nfo, plex]
+            default: goby
       responses:
         '200':
           description: Metadata imported
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MetadataDocument'
   /admin/v1/items/{itemId}/metadata/export:
     get:
       operationId: exportItemMetadata
@@ -213,12 +505,430 @@ paths:
   /admin/v1/metrics:
     get:
       operationId: getAdminMetrics
-      summary: OpenMetrics runtime telemetry
+      summary: OpenMetrics 1.0.0 runtime telemetry (HTTP, PG pools, CQRS, segcache, scheduler, playback, Go runtime)
+      security:
+        - BearerAuth: []
+        - MetricsTokenAuth: []
       responses:
         '200':
           description: OpenMetrics text payload
+          content:
+            application/openmetrics-text:
+              schema:
+                type: string
 components:
   securitySchemes:
     BearerAuth:
       type: http
       scheme: bearer
+    MetricsTokenAuth:
+      type: http
+      scheme: bearer
+      description: Optional static scrape token configured via GOBY_METRICS_TOKEN for Prometheus scrapers.
+  schemas:
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+    HealthResponse:
+      type: object
+      required: [status, node_id]
+      properties:
+        status:
+          type: string
+          example: ok
+        node_id:
+          type: string
+    SetupStatusResponse:
+      type: object
+      required: [initialized]
+      properties:
+        initialized:
+          type: boolean
+    InitializeSetupRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username:
+          type: string
+        password:
+          type: string
+          format: password
+          minLength: 8
+        library_name:
+          type: string
+        library_kind:
+          type: string
+          enum: [movie, tv, music, mixed]
+        library_path:
+          type: string
+    InitializeSetupResponse:
+      type: object
+      required: [access_token, token_type, session_id, user]
+      properties:
+        access_token:
+          type: string
+        token_type:
+          type: string
+          example: Bearer
+        session_id:
+          type: integer
+          format: int64
+        user:
+          $ref: '#/components/schemas/User'
+        library:
+          $ref: '#/components/schemas/LibrarySummary'
+        scan_job_id:
+          type: integer
+          format: int64
+    User:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        username:
+          type: string
+        role:
+          type: string
+          enum: [admin, user]
+        disabled:
+          type: boolean
+        max_parental_rating:
+          type: integer
+          nullable: true
+        blocked_tags:
+          type: array
+          items:
+            type: string
+        max_bitrate_bps:
+          type: integer
+          format: int64
+        max_active_sessions:
+          type: integer
+        allow_transcode:
+          type: boolean
+        allow_download:
+          type: boolean
+        policy_version:
+          type: integer
+        allowed_libraries:
+          type: array
+          items:
+            type: integer
+            format: int64
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    UsersResponse:
+      type: object
+      required: [users, total]
+      properties:
+        users:
+          type: array
+          items:
+            $ref: '#/components/schemas/User'
+        total:
+          type: integer
+    CreateUserRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username:
+          type: string
+        password:
+          type: string
+          format: password
+        role:
+          type: string
+          enum: [admin, user]
+        disabled:
+          type: boolean
+        max_parental_rating:
+          type: integer
+        blocked_tags:
+          type: array
+          items:
+            type: string
+        max_bitrate_bps:
+          type: integer
+          format: int64
+        max_active_sessions:
+          type: integer
+        allow_transcode:
+          type: boolean
+        allow_download:
+          type: boolean
+        allowed_libraries:
+          type: array
+          items:
+            type: integer
+            format: int64
+    UpdatePolicyRequest:
+      type: object
+      properties:
+        role:
+          type: string
+          enum: [admin, user]
+        max_parental_rating:
+          type: integer
+        clear_max_parental:
+          type: boolean
+        blocked_tags:
+          type: array
+          items:
+            type: string
+        max_bitrate_bps:
+          type: integer
+          format: int64
+        max_active_sessions:
+          type: integer
+        allow_transcode:
+          type: boolean
+        allow_download:
+          type: boolean
+        allowed_libraries:
+          type: array
+          items:
+            type: integer
+            format: int64
+    ResetPasswordRequest:
+      type: object
+      required: [password]
+      properties:
+        password:
+          type: string
+          format: password
+    UserSessionSummary:
+      type: object
+      required: [id, client_name, device_id, protocol, expires_at, last_seen_at]
+      properties:
+        id:
+          type: integer
+          format: int64
+        client_name:
+          type: string
+        device_id:
+          type: string
+        protocol:
+          type: string
+        expires_at:
+          type: string
+          format: date-time
+        last_seen_at:
+          type: string
+          format: date-time
+    UserSessionsResponse:
+      type: object
+      required: [sessions, total]
+      properties:
+        sessions:
+          type: array
+          items:
+            $ref: '#/components/schemas/UserSessionSummary'
+        total:
+          type: integer
+    LibrarySummary:
+      type: object
+      required: [id, name, kind, storage_uri, item_count]
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+        kind:
+          type: string
+          enum: [movie, tv, music, mixed]
+        storage_uri:
+          type: string
+        default_ordering_scheme:
+          type: string
+          enum: [aired, dvd, absolute, custom]
+        item_count:
+          type: integer
+    LibrariesResponse:
+      type: object
+      required: [libraries, total]
+      properties:
+        libraries:
+          type: array
+          items:
+            $ref: '#/components/schemas/LibrarySummary'
+        total:
+          type: integer
+    CreateLibraryInput:
+      type: object
+      required: [name, kind, storage_uri]
+      properties:
+        name:
+          type: string
+        kind:
+          type: string
+          enum: [movie, tv, music, mixed]
+        storage_uri:
+          type: string
+    UpdateLibraryInput:
+      type: object
+      properties:
+        name:
+          type: string
+        default_ordering_scheme:
+          type: string
+          enum: [aired, dvd, absolute, custom]
+    ScanLibraryRequest:
+      type: object
+      properties:
+        force:
+          type: boolean
+        prefix:
+          type: string
+          description: Optional relative subdirectory prefix within the library to scan incrementally.
+    ScanLibraryResponse:
+      type: object
+      required: [job_id, kind, library_id, enqueued]
+      properties:
+        job_id:
+          type: integer
+          format: int64
+        kind:
+          type: string
+        library_id:
+          type: integer
+          format: int64
+        prefix:
+          type: string
+        enqueued:
+          type: boolean
+    JobSummary:
+      type: object
+      required: [id, kind, resource_key, priority, state, attempts, max_attempts, created_at, updated_at]
+      properties:
+        id:
+          type: integer
+          format: int64
+        kind:
+          type: string
+        resource_key:
+          type: string
+        priority:
+          type: integer
+        state:
+          type: string
+          enum: [queued, running, done, failed]
+        attempts:
+          type: integer
+        max_attempts:
+          type: integer
+        last_error:
+          type: string
+        payload:
+          type: object
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    JobsResponse:
+      type: object
+      required: [jobs, total]
+      properties:
+        jobs:
+          type: array
+          items:
+            $ref: '#/components/schemas/JobSummary'
+        total:
+          type: integer
+    ActiveStream:
+      type: object
+      properties:
+        session_id:
+          type: integer
+          format: int64
+        user_id:
+          type: integer
+          format: int64
+        item_id:
+          type: integer
+          format: int64
+        asset_id:
+          type: integer
+          format: int64
+        tier:
+          type: string
+          enum: [direct_play, cmaf_remux, demuxed_hybrid, transcode]
+        position_ms:
+          type: integer
+          format: int64
+        paused:
+          type: boolean
+        node_id:
+          type: string
+        updated_at:
+          type: integer
+          format: int64
+    ActivePlaybackResponse:
+      type: object
+      required: [streams, total]
+      properties:
+        streams:
+          type: array
+          items:
+            $ref: '#/components/schemas/ActiveStream'
+        total:
+          type: integer
+    PlaybackDiagnosticsResponse:
+      type: object
+      required: [summary, recent]
+      properties:
+        summary:
+          type: object
+        recent:
+          type: array
+          items:
+            type: object
+    WorkersResponse:
+      type: object
+      required: [workers, total]
+      properties:
+        workers:
+          type: array
+          items:
+            type: object
+        total:
+          type: integer
+    MetadataDocument:
+      type: object
+      required: [item_id, metadata, locked_fields]
+      properties:
+        item_id:
+          type: integer
+          format: int64
+        metadata:
+          type: object
+        locked_fields:
+          type: array
+          items:
+            type: string
+    UpdateMetadataRequest:
+      type: object
+      required: [metadata]
+      properties:
+        metadata:
+          type: object
+        lock_fields:
+          type: array
+          items:
+            type: string

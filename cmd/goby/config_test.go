@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -415,5 +416,60 @@ func TestLoadConfigPGPoolsAndSimpleProtocol(t *testing.T) {
 				t.Fatalf("expected error for %s=%q", tc.key, tc.val)
 			}
 		})
+	}
+}
+
+func TestLoadConfigLogLevelAndMetricsToken(t *testing.T) {
+	cfg, err := LoadConfig(func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("LoadConfig default: %v", err)
+	}
+	if cfg.LogLevel != "info" || cfg.MetricsToken != "" {
+		t.Fatalf("unexpected defaults: log_level=%q metrics_token=%q", cfg.LogLevel, cfg.MetricsToken)
+	}
+
+	for _, tc := range []struct {
+		raw   string
+		level slog.Level
+	}{
+		{"DEBUG", slog.LevelDebug},
+		{"info", slog.LevelInfo},
+		{"Warn", slog.LevelWarn},
+		{"ERROR", slog.LevelError},
+	} {
+		cfg, err := LoadConfig(func(k string) string {
+			switch k {
+			case "GOBY_LOG_LEVEL":
+				return tc.raw
+			case "GOBY_METRICS_TOKEN":
+				return "scrape-tok-123"
+			default:
+				return ""
+			}
+		})
+		if err != nil {
+			t.Fatalf("LoadConfig(%s): %v", tc.raw, err)
+		}
+		if parseSlogLevel(cfg.LogLevel) != tc.level {
+			t.Fatalf("parseSlogLevel(%q) = %v, want %v", cfg.LogLevel, parseSlogLevel(cfg.LogLevel), tc.level)
+		}
+		if cfg.MetricsToken != "scrape-tok-123" {
+			t.Fatalf("MetricsToken = %q, want scrape-tok-123", cfg.MetricsToken)
+		}
+	}
+
+	if _, err := LoadConfig(func(k string) string {
+		if k == "GOBY_LOG_LEVEL" {
+			return "trace"
+		}
+		return ""
+	}); err == nil {
+		t.Fatal("expected error for invalid GOBY_LOG_LEVEL")
+	}
+
+	badTokenCfg := cfg
+	badTokenCfg.MetricsToken = "bad\ntoken"
+	if err := badTokenCfg.Validate(); err == nil {
+		t.Fatal("expected error for control characters in MetricsToken")
 	}
 }

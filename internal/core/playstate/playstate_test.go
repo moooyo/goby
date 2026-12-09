@@ -615,3 +615,43 @@ func TestStalePeerDeltaAndUpsertBatchDoNotClobberNewerState(t *testing.T) {
 		t.Fatalf("expected stale peer delta to be ignored (hook count=1), got %d", count)
 	}
 }
+
+func TestClearActiveStreamBroadcastsRemoval(t *testing.T) {
+	ctx := context.Background()
+	sharedBus := bus.NewMemoryBus("node-a")
+	defer sharedBus.Close()
+
+	nodeA := NewService(NewMemoryStore(), sharedBus, Config{NodeID: "node-a", FlushInterval: time.Hour})
+	nodeB := NewService(NewMemoryStore(), sharedBus, Config{NodeID: "node-b", FlushInterval: time.Hour})
+	nodeA.Start(ctx)
+	nodeB.Start(ctx)
+	defer nodeA.Stop()
+	defer nodeB.Stop()
+
+	now := time.Now().UTC()
+	nodeA.ReportHeartbeat(ctx, ActiveStream{
+		SessionID: 555, UserID: 7, ItemID: 42, AssetID: 100, Tier: "transcode", PositionMS: 12_000,
+	}, now)
+
+	deadline := time.Now().Add(time.Second)
+	for len(nodeB.ActiveStreams(now)) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(nodeB.ActiveStreams(now)) != 1 {
+		t.Fatalf("expected peer nodeB to observe active stream 555")
+	}
+
+	if !nodeA.ClearActiveStream(ctx, 555) {
+		t.Fatal("expected ClearActiveStream(555) to return true")
+	}
+	if len(nodeA.ActiveStreams(now)) != 0 {
+		t.Fatalf("nodeA still has active stream after ClearActiveStream")
+	}
+	deadline = time.Now().Add(time.Second)
+	for len(nodeB.ActiveStreams(now)) != 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(nodeB.ActiveStreams(now)) != 0 {
+		t.Fatalf("peer nodeB still has active stream after ClearActiveStream broadcast")
+	}
+}

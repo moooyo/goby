@@ -833,3 +833,120 @@ func TestPruneExpiredSessions(t *testing.T) {
 		t.Fatalf("second PruneExpired = (dbPruned=%d, err=%v), want 0/nil", dbPruned, err)
 	}
 }
+
+func TestResetPasswordAndListUserSessions(t *testing.T) {
+	ctx := context.Background()
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 10, 14, 0, 0, 0, time.UTC)
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	repo := NewMemoryRepository()
+	evBus := bus.NewMemoryBus("node-a")
+	defer evBus.Close()
+
+	nodeA := NewService(repo, evBus, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	defer nodeA.Close()
+	nodeB := NewService(repo, evBus, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	defer nodeB.Close()
+
+	user, err := nodeA.CreateUser(ctx, CreateUserInput{
+		Username: "ivan",
+		Password: "old-password",
+		Role:     RoleUser,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	tokShort, _, err := nodeA.Authenticate(ctx, "ivan", "old-password", "ShortClient", "dev-short", "native", 5*time.Minute)
+	if err != nil {
+		t.Fatalf("Authenticate short: %v", err)
+	}
+	tok1, p1, err := nodeA.Authenticate(ctx, "ivan", "old-password", "WebPlayer", "dev-1", "native", 2*time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate #1: %v", err)
+	}
+	advance(2 * time.Minute)
+	tok2, p2, err := nodeA.Authenticate(ctx, "ivan", "old-password", "TV", "dev-2", "emby", 2*time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate #2: %v", err)
+	}
+
+	// Warm nodeB token cache for tok1 and tok2.
+	if _, err := nodeB.ResolveToken(ctx, tok1); err != nil {
+		t.Fatalf("nodeB ResolveToken(tok1): %v", err)
+	}
+	if _, err := nodeB.ResolveToken(ctx, tok2); err != nil {
+		t.Fatalf("nodeB ResolveToken(tok2): %v", err)
+	}
+
+	// Expire tokShort and verify ListUserSessions excludes expired sessions.
+	advance(10 * time.Minute)
+	_ = tokShort
+	sessions, err := nodeA.ListUserSessions(ctx, user.ID)
+	if err != nil {
+		t.Fatalf("ListUserSessions: %v", err)
+	}
+	if len(sessions) != 2 {
+		t.Fatalf("ListUserSessions len=%d, want 2: %+v", len(sessions), sessions)
+	}
+	if sessions[0].ID != p2.SessionID || sessions[1].ID != p1.SessionID {
+		t.Fatalf("unexpected session ordering: %+v", sessions)
+	}
+	if _, err := nodeA.ListUserSessions(ctx, 999999); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ListUserSessions unknown user = %v, want ErrNotFound", err)
+	}
+
+	// ResetPassword updates password hash and revokes all active sessions across nodes.
+	if err := nodeA.ResetPassword(ctx, user.ID, "new-strong-password"); err != nil {
+		t.Fatalf("ResetPassword: %v", err)
+	}
+
+	// Both old cached sessions must be rejected immediately on peer nodeB too.
+	if _, err := nodeB.ResolveToken(ctx, tok1); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("nodeB ResolveToken(tok1) after ResetPassword = %v, want ErrUnauthorized", err)
+	}
+	if _, err := nodeB.ResolveToken(ctx, tok2); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("nodeB ResolveToken(tok2) after ResetPassword = %v, want ErrUnauthorized", err)
+	}
+	// Media capability tickets for old sessions must also be revoked on nodeB.
+	if !nodeB.RevocationCache().IsTicketRevoked(ticket.Claims{UserID: user.ID, SessionID: p1.SessionID, PolicyVersion: user.PolicyVersion}, clock()) {
+		t.Fatal("expected p1 ticket revoked on peer nodeB after ResetPassword")
+	}
+
+	sessionsAfter, err := nodeA.ListUserSessions(ctx, user.ID)
+	if err != nil || len(sessionsAfter) != 0 {
+		t.Fatalf("expected 0 active sessions after ResetPassword, got len=%d err=%v", len(sessionsAfter), err)
+	}
+
+	// Old password fails, new password succeeds immediately.
+	if _, _, err := nodeA.Authenticate(ctx, "ivan", "old-password", "Web", "dev-3", "native", time.Hour); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("old password auth = %v, want ErrUnauthorized", err)
+	}
+	newTok, newP, err := nodeA.Authenticate(ctx, "ivan", "new-strong-password", "Web", "dev-3", "native", time.Hour)
+	if err != nil {
+		t.Fatalf("new password auth: %v", err)
+	}
+	if nodeB.RevocationCache().IsTicketRevoked(ticket.Claims{UserID: user.ID, SessionID: newP.SessionID, PolicyVersion: user.PolicyVersion}, clock()) {
+		t.Fatal("new session ticket after ResetPassword must NOT be blocked")
+	}
+	if _, err := nodeB.ResolveToken(ctx, newTok); err != nil {
+		t.Fatalf("nodeB ResolveToken(newTok): %v", err)
+	}
+
+	if err := nodeA.ResetPassword(ctx, 999999, "abc"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ResetPassword unknown user = %v, want ErrNotFound", err)
+	}
+	if err := nodeA.ResetPassword(ctx, user.ID, ""); err == nil {
+		t.Fatal("expected error for empty password in ResetPassword")
+	}
+}

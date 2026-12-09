@@ -292,6 +292,25 @@ func (r *PGRepository) UpdateUserPolicy(ctx context.Context, userID int64, updat
 	return u, nil
 }
 
+func (r *PGRepository) UpdatePasswordHash(ctx context.Context, userID int64, passwordHash string, now time.Time) error {
+	if r == nil || r.pool == nil {
+		return errors.New("identity: nil pg pool")
+	}
+	tag, err := r.pool.Exec(ctx, `
+		UPDATE users
+		SET password_hash = $2, updated_at = $3
+		WHERE id = $1`,
+		userID, passwordHash, now.UTC(),
+	)
+	if err != nil {
+		return mapPGError(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func (r *PGRepository) SetUserDisabled(ctx context.Context, userID int64, disabled bool, now time.Time) error {
 	if r == nil || r.pool == nil {
 		return errors.New("identity: nil pg pool")
@@ -388,6 +407,39 @@ func (r *PGRepository) GetSessionByTokenHash(ctx context.Context, tokenHash []by
 		user.AllowedLibraries = []int64{}
 	}
 	return sess, user, nil
+}
+
+func (r *PGRepository) ListUserSessions(ctx context.Context, userID int64, now time.Time) ([]Session, error) {
+	if r == nil || r.pool == nil {
+		return nil, errors.New("identity: nil pg pool")
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT id, user_id, client_name, device_id, protocol, expires_at, last_seen_at, created_at
+		FROM auth_sessions
+		WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > $2
+		ORDER BY last_seen_at DESC, id DESC`,
+		userID, now.UTC(),
+	)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	defer rows.Close()
+
+	sessions := make([]Session, 0)
+	for rows.Next() {
+		var s Session
+		if err := rows.Scan(
+			&s.ID, &s.UserID, &s.ClientName, &s.DeviceID, &s.Protocol,
+			&s.ExpiresAt, &s.LastSeenAt, &s.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		sessions = append(sessions, s)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return sessions, nil
 }
 
 func (r *PGRepository) CountActiveSessions(ctx context.Context, userID int64, now time.Time) (int, error) {

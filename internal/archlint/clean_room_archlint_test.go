@@ -7,6 +7,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -228,4 +230,179 @@ func walkCleanRoomGoFiles(t *testing.T, root string, fn func(relPath string, fse
 			t.Fatalf("walk %s: %v", base, err)
 		}
 	}
+}
+
+// TestOpenAPIRouteCoverage parses every registered mux.HandleFunc("METHOD /path", ...)
+// in internal/api/v1/handler.go, internal/mediaplane/http.go, and
+// internal/api/admin/handler.go and fails CI if any implemented route is missing
+// from (or undocumented drift exists against) docs/api/v1-openapi.yaml or
+// docs/api/admin-v1-openapi.yaml.
+func TestOpenAPIRouteCoverage(t *testing.T) {
+	root := repoRoot(t)
+
+	contracts := []struct {
+		name        string
+		goFiles     []string
+		openAPIPath string
+	}{
+		{
+			name: "v1_and_mediaplane",
+			goFiles: []string{
+				"internal/api/v1/handler.go",
+				"internal/mediaplane/http.go",
+			},
+			openAPIPath: "docs/api/v1-openapi.yaml",
+		},
+		{
+			name: "admin_v1",
+			goFiles: []string{
+				"internal/api/admin/handler.go",
+			},
+			openAPIPath: "docs/api/admin-v1-openapi.yaml",
+		},
+	}
+
+	for _, c := range contracts {
+		t.Run(c.name, func(t *testing.T) {
+			implemented := make(map[string]string) // "METHOD /path" -> source file
+			for _, relGo := range c.goFiles {
+				routes := parseMuxHandleFuncRoutes(t, filepath.Join(root, filepath.FromSlash(relGo)))
+				if len(routes) == 0 {
+					t.Fatalf("no mux.HandleFunc routes parsed from %s", relGo)
+				}
+				for _, route := range routes {
+					implemented[route] = relGo
+				}
+			}
+
+			documented := parseOpenAPIRoutes(t, filepath.Join(root, filepath.FromSlash(c.openAPIPath)))
+			if len(documented) == 0 {
+				t.Fatalf("no routes parsed from %s", c.openAPIPath)
+			}
+
+			implKeys := make([]string, 0, len(implemented))
+			for k := range implemented {
+				implKeys = append(implKeys, k)
+			}
+			sort.Strings(implKeys)
+			for _, route := range implKeys {
+				if !documented[route] {
+					t.Errorf("route %q registered in %s is missing from %s", route, implemented[route], c.openAPIPath)
+				}
+			}
+
+			docKeys := make([]string, 0, len(documented))
+			for k := range documented {
+				docKeys = append(docKeys, k)
+			}
+			sort.Strings(docKeys)
+			for _, route := range docKeys {
+				if _, ok := implemented[route]; !ok {
+					t.Errorf("route %q documented in %s is not registered in %v", route, c.openAPIPath, c.goFiles)
+				}
+			}
+		})
+	}
+}
+
+func parseMuxHandleFuncRoutes(t *testing.T, goPath string) []string {
+	t.Helper()
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, goPath, nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", goPath, err)
+	}
+	var routes []string
+	ast.Inspect(file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok || len(call.Args) < 2 {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "HandleFunc" {
+			return true
+		}
+		lit, ok := call.Args[0].(*ast.BasicLit)
+		if !ok || lit.Kind != token.STRING {
+			return true
+		}
+		pattern, err := strconv.Unquote(lit.Value)
+		if err != nil {
+			t.Errorf("unquote %s: %v", lit.Value, err)
+			return true
+		}
+		fields := strings.Fields(pattern)
+		if len(fields) == 2 && strings.HasPrefix(fields[1], "/") {
+			routes = append(routes, strings.ToUpper(fields[0])+" "+fields[1])
+		}
+		return true
+	})
+	return routes
+}
+
+func parseOpenAPIRoutes(t *testing.T, yamlPath string) map[string]bool {
+	t.Helper()
+	raw, err := os.ReadFile(yamlPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", yamlPath, err)
+	}
+	validMethods := map[string]bool{
+		"get": true, "post": true, "put": true, "patch": true,
+		"delete": true, "head": true, "options": true,
+	}
+
+	routes := make(map[string]bool)
+	inPaths := false
+	pathIndent := -1
+	methodIndent := -1
+	currentPath := ""
+
+	for _, rawLine := range strings.Split(string(raw), "\n") {
+		line := strings.TrimRight(rawLine, "\r")
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		indent := len(line) - len(strings.TrimLeft(line, " "))
+		if indent == 0 {
+			if trimmed == "paths:" {
+				inPaths = true
+				pathIndent = -1
+				methodIndent = -1
+				currentPath = ""
+				continue
+			}
+			if inPaths {
+				break
+			}
+			continue
+		}
+		if !inPaths {
+			continue
+		}
+		if pathIndent == -1 {
+			pathIndent = indent
+		}
+		if indent == pathIndent && strings.HasSuffix(trimmed, ":") {
+			key := strings.TrimSpace(strings.TrimSuffix(trimmed, ":"))
+			key = strings.Trim(key, `"'`)
+			if strings.HasPrefix(key, "/") {
+				currentPath = key
+				methodIndent = -1
+			}
+			continue
+		}
+		if currentPath != "" && indent > pathIndent && strings.HasSuffix(trimmed, ":") {
+			if methodIndent == -1 {
+				methodIndent = indent
+			}
+			if indent == methodIndent {
+				method := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(trimmed, ":")))
+				if validMethods[method] {
+					routes[strings.ToUpper(method)+" "+currentPath] = true
+				}
+			}
+		}
+	}
+	return routes
 }

@@ -40,13 +40,49 @@ func (m *memLibraryAdmin) CreateLibrary(_ context.Context, input CreateLibraryIn
 	}
 	m.nextID++
 	lib := LibrarySummary{
-		ID:         m.nextID,
-		Name:       input.Name,
-		Kind:       input.Kind,
-		StorageURI: input.StorageURI,
+		ID:                    m.nextID,
+		Name:                  input.Name,
+		Kind:                  input.Kind,
+		StorageURI:            input.StorageURI,
+		DefaultOrderingScheme: "aired",
 	}
 	m.libs = append(m.libs, lib)
 	return lib, nil
+}
+
+func (m *memLibraryAdmin) UpdateLibrary(_ context.Context, libraryID int64, input UpdateLibraryInput) (LibrarySummary, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	idx := -1
+	for i := range m.libs {
+		if m.libs[i].ID == libraryID {
+			idx = i
+		} else if input.Name != nil && m.libs[i].Name == *input.Name {
+			return LibrarySummary{}, ErrLibraryConflict
+		}
+	}
+	if idx < 0 {
+		return LibrarySummary{}, ErrLibraryNotFound
+	}
+	if input.Name != nil {
+		m.libs[idx].Name = *input.Name
+	}
+	if input.DefaultOrderingScheme != nil {
+		m.libs[idx].DefaultOrderingScheme = *input.DefaultOrderingScheme
+	}
+	return m.libs[idx], nil
+}
+
+func (m *memLibraryAdmin) DeleteLibrary(_ context.Context, libraryID int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.libs {
+		if m.libs[i].ID == libraryID {
+			m.libs = append(m.libs[:i], m.libs[i+1:]...)
+			return nil
+		}
+	}
+	return ErrLibraryNotFound
 }
 
 func TestFirstRunSetupConcurrencyAndLibraries(t *testing.T) {

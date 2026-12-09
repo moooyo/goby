@@ -2,9 +2,11 @@ package adminapi
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -73,39 +75,95 @@ type CatalogStatsProvider interface {
 	CatalogMetrics() CatalogMetricsSnapshot
 }
 
+// HTTPMetricCount represents a single low-cardinality HTTP request counter sample.
+type HTTPMetricCount struct {
+	Group  string
+	Method string
+	Status string
+	Count  uint64
+}
+
+// HTTPHistogramSnapshot captures cumulative latency histogram buckets for one route group.
+type HTTPHistogramSnapshot struct {
+	Group        string
+	Buckets      []float64
+	BucketCounts []uint64
+	Count        uint64
+	SumSeconds   float64
+}
+
+// HTTPMetricsSnapshot captures point-in-time HTTP request counters and latency histograms.
+type HTTPMetricsSnapshot struct {
+	Requests   []HTTPMetricCount
+	Histograms []HTTPHistogramSnapshot
+}
+
+// HTTPMetricsProvider exposes HTTP observability metrics for OpenMetrics rendering.
+type HTTPMetricsProvider interface {
+	HTTPMetrics() HTTPMetricsSnapshot
+}
+
+// PGPoolStatsSnapshot captures point-in-time connection statistics for one named PG pool.
+type PGPoolStatsSnapshot struct {
+	Pool          string
+	AcquiredConns int32
+	IdleConns     int32
+	TotalConns    int32
+	MaxConns      int32
+}
+
+// PGPoolStatsProvider exposes PostgreSQL pool telemetry without coupling adminapi to SQL drivers.
+type PGPoolStatsProvider interface {
+	PGPoolStats() []PGPoolStatsSnapshot
+}
+
 // Config wires core services and clean interfaces into the /admin/v1 HTTP edge.
 type Config struct {
-	NodeID         string
-	Identity       *identity.Service
-	Playstate      *playstate.Service
-	Workers        *compute.WorkerRegistry
-	Jobs           *jobs.Runner
-	Metadata       MetadataAdmin
-	Libraries      LibraryAdmin
-	SetupLock      SetupLock
-	SegmentStats   SegmentStatsProvider
-	Diagnostics    *playback.DecisionLog
-	SchedulerStats SchedulerStatsProvider
-	CatalogStats   CatalogStatsProvider
-	Now            func() time.Time
+	NodeID              string
+	Logger              *slog.Logger
+	MetricsToken        string
+	Identity            *identity.Service
+	Playstate           *playstate.Service
+	Workers             *compute.WorkerRegistry
+	Jobs                *jobs.Runner
+	JobsQueue           jobs.Queue
+	Metadata            MetadataAdmin
+	Libraries           LibraryAdmin
+	OnLibraryDeleted    func(libraryID int64)
+	StopPlaybackSession func(ctx context.Context, sessionID int64) error
+	SetupLock           SetupLock
+	SegmentStats        SegmentStatsProvider
+	Diagnostics         *playback.DecisionLog
+	SchedulerStats      SchedulerStatsProvider
+	CatalogStats        CatalogStatsProvider
+	HTTPMetrics         HTTPMetricsProvider
+	PGPoolStats         PGPoolStatsProvider
+	Now                 func() time.Time
 }
 
 // Handler serves Goby's protocol-neutral administrative control surface (/admin/v1)
 // and unauthenticated liveness/readiness endpoint (/healthz).
 type Handler struct {
-	nodeID         string
-	identity       *identity.Service
-	playstate      *playstate.Service
-	workers        *compute.WorkerRegistry
-	jobs           *jobs.Runner
-	metadata       MetadataAdmin
-	libraries      LibraryAdmin
-	setupLock      SetupLock
-	segmentStats   SegmentStatsProvider
-	diagnostics    *playback.DecisionLog
-	schedulerStats SchedulerStatsProvider
-	catalogStats   CatalogStatsProvider
-	now            func() time.Time
+	nodeID              string
+	logger              *slog.Logger
+	metricsToken        string
+	identity            *identity.Service
+	playstate           *playstate.Service
+	workers             *compute.WorkerRegistry
+	jobs                *jobs.Runner
+	jobsQueue           jobs.Queue
+	metadata            MetadataAdmin
+	libraries           LibraryAdmin
+	onLibraryDeleted    func(libraryID int64)
+	stopPlaybackSession func(ctx context.Context, sessionID int64) error
+	setupLock           SetupLock
+	segmentStats        SegmentStatsProvider
+	diagnostics         *playback.DecisionLog
+	schedulerStats      SchedulerStatsProvider
+	catalogStats        CatalogStatsProvider
+	httpMetrics         HTTPMetricsProvider
+	pgPoolStats         PGPoolStatsProvider
+	now                 func() time.Time
 }
 
 // NewHandler constructs an adminapi Handler.
@@ -114,24 +172,35 @@ func NewHandler(cfg Config) *Handler {
 	if nodeID == "" {
 		nodeID = "goby-node"
 	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
 	return &Handler{
-		nodeID:         nodeID,
-		identity:       cfg.Identity,
-		playstate:      cfg.Playstate,
-		workers:        cfg.Workers,
-		jobs:           cfg.Jobs,
-		metadata:       cfg.Metadata,
-		libraries:      cfg.Libraries,
-		setupLock:      cfg.SetupLock,
-		segmentStats:   cfg.SegmentStats,
-		diagnostics:    cfg.Diagnostics,
-		schedulerStats: cfg.SchedulerStats,
-		catalogStats:   cfg.CatalogStats,
-		now:            nowFn,
+		nodeID:              nodeID,
+		logger:              logger,
+		metricsToken:        strings.TrimSpace(cfg.MetricsToken),
+		identity:            cfg.Identity,
+		playstate:           cfg.Playstate,
+		workers:             cfg.Workers,
+		jobs:                cfg.Jobs,
+		jobsQueue:           cfg.JobsQueue,
+		metadata:            cfg.Metadata,
+		libraries:           cfg.Libraries,
+		onLibraryDeleted:    cfg.OnLibraryDeleted,
+		stopPlaybackSession: cfg.StopPlaybackSession,
+		setupLock:           cfg.SetupLock,
+		segmentStats:        cfg.SegmentStats,
+		diagnostics:         cfg.Diagnostics,
+		schedulerStats:      cfg.SchedulerStats,
+		catalogStats:        cfg.CatalogStats,
+		httpMetrics:         cfg.HTTPMetrics,
+		pgPoolStats:         cfg.PGPoolStats,
+		now:                 nowFn,
 	}
 }
 
@@ -149,17 +218,24 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("POST /admin/v1/users", h.requireAdmin(h.handleCreateUser))
 	mux.HandleFunc("PATCH /admin/v1/users/{userId}/policy", h.requireAdmin(h.handleUpdateUserPolicy))
 	mux.HandleFunc("POST /admin/v1/users/{userId}/disable", h.requireAdmin(h.handleDisableUser))
+	mux.HandleFunc("POST /admin/v1/users/{userId}/enable", h.requireAdmin(h.handleEnableUser))
+	mux.HandleFunc("POST /admin/v1/users/{userId}/password", h.requireAdmin(h.handleResetUserPassword))
+	mux.HandleFunc("GET /admin/v1/users/{userId}/sessions", h.requireAdmin(h.handleListUserSessions))
 	mux.HandleFunc("DELETE /admin/v1/sessions/{sessionId}", h.requireAdmin(h.handleRevokeSession))
 
 	// Library management
 	mux.HandleFunc("GET /admin/v1/libraries", h.requireAdmin(h.handleListLibraries))
 	mux.HandleFunc("POST /admin/v1/libraries", h.requireAdmin(h.handleCreateLibrary))
+	mux.HandleFunc("PATCH /admin/v1/libraries/{libraryId}", h.requireAdmin(h.handleUpdateLibrary))
+	mux.HandleFunc("DELETE /admin/v1/libraries/{libraryId}", h.requireAdmin(h.handleDeleteLibrary))
 
-	// Library operations
+	// Library operations & background jobs
 	mux.HandleFunc("POST /admin/v1/libraries/{libraryId}/scan", h.requireAdmin(h.handleEnqueueLibraryScan))
+	mux.HandleFunc("GET /admin/v1/jobs", h.requireAdmin(h.handleListJobs))
 
 	// Playback observation & remote compute fleet
 	mux.HandleFunc("GET /admin/v1/playback/active", h.requireAdmin(h.handleActivePlayback))
+	mux.HandleFunc("POST /admin/v1/playback/active/{sessionId}/stop", h.requireAdmin(h.handleStopActivePlayback))
 	mux.HandleFunc("GET /admin/v1/playback/diagnostics", h.requireAdmin(h.handlePlaybackDiagnostics))
 	mux.HandleFunc("GET /admin/v1/workers", h.requireAdmin(h.handleListWorkers))
 	mux.HandleFunc("DELETE /admin/v1/workers/{workerId}", h.requireAdmin(h.handleDeleteWorker))
@@ -170,8 +246,8 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("POST /admin/v1/items/{itemId}/metadata/import", h.requireAdmin(h.handleImportMetadata))
 	mux.HandleFunc("GET /admin/v1/items/{itemId}/metadata/export", h.requireAdmin(h.handleExportMetadata))
 
-	// Compact OpenMetrics runtime telemetry
-	mux.HandleFunc("GET /admin/v1/metrics", h.requireAdmin(h.handleMetrics))
+	// Compact OpenMetrics runtime telemetry (admin session OR static metrics scrape token)
+	mux.HandleFunc("GET /admin/v1/metrics", h.requireAdminOrMetricsToken(h.handleMetrics))
 
 	return mux
 }
@@ -220,6 +296,57 @@ func (h *Handler) requireAdmin(next adminHandler) http.HandlerFunc {
 		}
 		next(w, r, principal)
 	}
+}
+
+func (h *Handler) requireAdminOrMetricsToken(next adminHandler) http.HandlerFunc {
+	adminChecked := h.requireAdmin(next)
+	return func(w http.ResponseWriter, r *http.Request) {
+		if h.metricsToken != "" {
+			if tok, ok := extractBearerToken(r.Header.Get("Authorization")); ok {
+				if subtle.ConstantTimeCompare([]byte(tok), []byte(h.metricsToken)) == 1 {
+					next(w, r, identity.Principal{})
+					return
+				}
+			}
+		}
+		adminChecked(w, r)
+	}
+}
+
+func (h *Handler) audit(w http.ResponseWriter, r *http.Request, principal identity.Principal, action, target string, status int) {
+	if h.logger == nil {
+		return
+	}
+	h.logger.Info("admin_audit",
+		slog.String("event", "admin_audit"),
+		slog.Int64("actor_user_id", principal.User.ID),
+		slog.String("actor_username", principal.User.Username),
+		slog.String("action", action),
+		slog.String("target", target),
+		slog.Int("status", status),
+		slog.String("request_id", requestIDFromHTTP(w, r)),
+	)
+}
+
+func requestIDFromHTTP(w http.ResponseWriter, r *http.Request) string {
+	candidates := []string{}
+	if w != nil {
+		candidates = append(candidates, w.Header().Get("X-Request-Id"))
+	}
+	if r != nil {
+		candidates = append(candidates, r.Header.Get("X-Request-Id"), r.Header.Get("traceparent"))
+	}
+	for _, raw := range candidates {
+		id := strings.TrimSpace(raw)
+		if id == "" || len(id) > 128 {
+			continue
+		}
+		if strings.ContainsAny(id, "\x00\r\n\t ") {
+			continue
+		}
+		return id
+	}
+	return ""
 }
 
 func extractBearerToken(authHeader string) (string, bool) {

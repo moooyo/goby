@@ -1,6 +1,7 @@
 package adminapi
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/identity"
@@ -53,19 +55,44 @@ type WorkersResponse struct {
 	Total   int                    `json:"total"`
 }
 
-func (h *Handler) handleEnqueueLibraryScan(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
+// JobSummary is one background job entry returned by GET /admin/v1/jobs.
+type JobSummary struct {
+	ID          int64           `json:"id"`
+	Kind        string          `json:"kind"`
+	ResourceKey string          `json:"resource_key"`
+	Priority    int16           `json:"priority"`
+	State       jobs.JobState   `json:"state"`
+	Attempts    int             `json:"attempts"`
+	MaxAttempts int             `json:"max_attempts"`
+	LastError   string          `json:"last_error,omitempty"`
+	Payload     json.RawMessage `json:"payload,omitempty"`
+	CreatedAt   time.Time       `json:"created_at"`
+	UpdatedAt   time.Time       `json:"updated_at"`
+}
+
+// JobsResponse is returned by GET /admin/v1/jobs.
+type JobsResponse struct {
+	Jobs  []JobSummary `json:"jobs"`
+	Total int          `json:"total"`
+}
+
+func (h *Handler) handleEnqueueLibraryScan(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
 	if h.jobs == nil {
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "job runner unavailable")
+		h.audit(w, r, principal, "library.scan", "", http.StatusServiceUnavailable)
 		return
 	}
 	libraryID, ok := parsePositiveID(r.PathValue("libraryId"))
 	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid libraryId")
+		h.audit(w, r, principal, "library.scan", "", http.StatusBadRequest)
 		return
 	}
+	target := fmt.Sprintf("library:%d", libraryID)
 	var req ScanLibraryRequest
 	if err := decodeJSONBody(w, r, &req, true); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid scan request payload")
+		h.audit(w, r, principal, "library.scan", target, http.StatusBadRequest)
 		return
 	}
 
@@ -75,6 +102,7 @@ func (h *Handler) handleEnqueueLibraryScan(w http.ResponseWriter, r *http.Reques
 		cleanPrefix, err = storage.CleanRelPath(rawPrefix)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "invalid_request", "invalid scan prefix")
+			h.audit(w, r, principal, "library.scan", target, http.StatusBadRequest)
 			return
 		}
 	}
@@ -97,6 +125,7 @@ func (h *Handler) handleEnqueueLibraryScan(w http.ResponseWriter, r *http.Reques
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to enqueue library scan")
+		h.audit(w, r, principal, "library.scan", target, http.StatusInternalServerError)
 		return
 	}
 	writeJSON(w, http.StatusAccepted, ScanLibraryResponse{
@@ -105,6 +134,77 @@ func (h *Handler) handleEnqueueLibraryScan(w http.ResponseWriter, r *http.Reques
 		LibraryID: libraryID,
 		Prefix:    cleanPrefix,
 		Enqueued:  inserted,
+	})
+	h.audit(w, r, principal, "library.scan", target, http.StatusAccepted)
+}
+
+const (
+	defaultJobsLimit = 50
+	maxJobsLimit     = 200
+)
+
+func (h *Handler) handleListJobs(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
+	if h.jobsQueue == nil && h.jobs == nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "job queue unavailable")
+		return
+	}
+	limit := defaultJobsLimit
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed <= 0 {
+			writeError(w, http.StatusBadRequest, "invalid_request", "limit must be a positive integer")
+			return
+		}
+		limit = parsed
+	}
+	if limit > maxJobsLimit {
+		limit = maxJobsLimit
+	}
+
+	stateStr := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("state")))
+	var state jobs.JobState
+	switch stateStr {
+	case "":
+	case string(jobs.StateQueued), string(jobs.StateRunning), string(jobs.StateDone), string(jobs.StateFailed):
+		state = jobs.JobState(stateStr)
+	default:
+		writeError(w, http.StatusBadRequest, "invalid_request", "state must be one of queued|running|done|failed")
+		return
+	}
+	kind := strings.TrimSpace(r.URL.Query().Get("kind"))
+
+	var (
+		list []jobs.Job
+		err  error
+	)
+	if h.jobsQueue != nil {
+		list, err = h.jobsQueue.ListRecent(r.Context(), limit, state, kind)
+	} else {
+		list, err = h.jobs.ListRecent(r.Context(), limit, state, kind)
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to list jobs")
+		return
+	}
+	out := make([]JobSummary, 0, len(list))
+	for _, j := range list {
+		out = append(out, JobSummary{
+			ID:          j.ID,
+			Kind:        j.Kind,
+			ResourceKey: j.ResourceKey,
+			Priority:    j.Priority,
+			State:       j.State,
+			Attempts:    j.Attempts,
+			MaxAttempts: j.MaxAttempts,
+			LastError:   j.LastError,
+			Payload:     j.Payload,
+			CreatedAt:   j.CreatedAt,
+			UpdatedAt:   j.UpdatedAt,
+		})
+	}
+	writeJSON(w, http.StatusOK, JobsResponse{
+		Jobs:  out,
+		Total: len(out),
 	})
 }
 
@@ -123,6 +223,32 @@ func (h *Handler) handleActivePlayback(w http.ResponseWriter, _ *http.Request, _
 		Streams: streams,
 		Total:   len(streams),
 	})
+}
+
+func (h *Handler) handleStopActivePlayback(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
+	sessionID, ok := parsePositiveID(r.PathValue("sessionId"))
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid sessionId")
+		h.audit(w, r, principal, "playback.stop", "", http.StatusBadRequest)
+		return
+	}
+	target := fmt.Sprintf("session:%d", sessionID)
+	if h.stopPlaybackSession == nil && h.playstate == nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "playback control unavailable")
+		h.audit(w, r, principal, "playback.stop", target, http.StatusServiceUnavailable)
+		return
+	}
+	if h.stopPlaybackSession != nil {
+		if err := h.stopPlaybackSession(r.Context(), sessionID); err != nil {
+			writeError(w, http.StatusInternalServerError, "internal_error", "failed to stop playback session")
+			h.audit(w, r, principal, "playback.stop", target, http.StatusInternalServerError)
+			return
+		}
+	} else {
+		h.playstate.ClearActiveStream(r.Context(), sessionID)
+	}
+	w.WriteHeader(http.StatusNoContent)
+	h.audit(w, r, principal, "playback.stop", target, http.StatusNoContent)
 }
 
 const (
@@ -169,36 +295,44 @@ func (h *Handler) handleListWorkers(w http.ResponseWriter, r *http.Request, _ id
 	})
 }
 
-func (h *Handler) handleDeleteWorker(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
+func (h *Handler) handleDeleteWorker(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
 	if h.workers == nil {
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "worker registry unavailable")
+		h.audit(w, r, principal, "worker.evict", "", http.StatusServiceUnavailable)
 		return
 	}
 	workerID := strings.TrimSpace(r.PathValue("workerId"))
 	if workerID == "" {
 		writeError(w, http.StatusBadRequest, "invalid_request", "workerId is required")
+		h.audit(w, r, principal, "worker.evict", "", http.StatusBadRequest)
 		return
 	}
+	target := "worker:" + workerID
 	drainOnly := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("drain")), "true") ||
 		strings.TrimSpace(r.URL.Query().Get("drain")) == "1"
 	if drainOnly {
 		if err := h.workers.MarkDraining(r.Context(), workerID, true); err != nil {
 			if errors.Is(err, compute.ErrWorkerNotFound) {
 				writeError(w, http.StatusNotFound, "not_found", "worker not found")
+				h.audit(w, r, principal, "worker.drain", target, http.StatusNotFound)
 				return
 			}
 			writeError(w, http.StatusInternalServerError, "internal_error", "failed to drain worker")
+			h.audit(w, r, principal, "worker.drain", target, http.StatusInternalServerError)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
+		h.audit(w, r, principal, "worker.drain", target, http.StatusNoContent)
 		return
 	}
 
 	if err := h.workers.Delete(r.Context(), workerID); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to evict worker")
+		h.audit(w, r, principal, "worker.evict", target, http.StatusInternalServerError)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+	h.audit(w, r, principal, "worker.evict", target, http.StatusNoContent)
 }
 
 func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
@@ -391,6 +525,77 @@ func (h *Handler) handleMetrics(w http.ResponseWriter, r *http.Request, _ identi
 			sb.WriteString("# TYPE goby_playback_transcode_reasons_total counter\n")
 			for _, r := range reasons {
 				fmt.Fprintf(&sb, "goby_playback_transcode_reasons_total{reason=%q} %d\n", r, diagSummary.ByReason[r])
+			}
+		}
+	}
+
+	if h.httpMetrics != nil {
+		httpSnap := h.httpMetrics.HTTPMetrics()
+		if len(httpSnap.Requests) > 0 {
+			reqs := append([]HTTPMetricCount(nil), httpSnap.Requests...)
+			sort.Slice(reqs, func(i, j int) bool {
+				if reqs[i].Group != reqs[j].Group {
+					return reqs[i].Group < reqs[j].Group
+				}
+				if reqs[i].Method != reqs[j].Method {
+					return reqs[i].Method < reqs[j].Method
+				}
+				return reqs[i].Status < reqs[j].Status
+			})
+			sb.WriteString("# HELP goby_http_requests_total Total HTTP requests handled partitioned by route group, method, and status code.\n")
+			sb.WriteString("# TYPE goby_http_requests_total counter\n")
+			for _, c := range reqs {
+				fmt.Fprintf(&sb, "goby_http_requests_total{group=%q,method=%q,status=%q} %d\n", c.Group, c.Method, c.Status, c.Count)
+			}
+		}
+		if len(httpSnap.Histograms) > 0 {
+			hists := append([]HTTPHistogramSnapshot(nil), httpSnap.Histograms...)
+			sort.Slice(hists, func(i, j int) bool {
+				return hists[i].Group < hists[j].Group
+			})
+			sb.WriteString("# HELP goby_http_request_duration_seconds HTTP request duration histogram in seconds partitioned by route group.\n")
+			sb.WriteString("# TYPE goby_http_request_duration_seconds histogram\n")
+			for _, hist := range hists {
+				n := min(len(hist.Buckets), len(hist.BucketCounts))
+				for i := 0; i < n; i++ {
+					fmt.Fprintf(&sb, "goby_http_request_duration_seconds_bucket{group=%q,le=%q} %d\n",
+						hist.Group, strconv.FormatFloat(hist.Buckets[i], 'f', -1, 64), hist.BucketCounts[i])
+				}
+				fmt.Fprintf(&sb, "goby_http_request_duration_seconds_bucket{group=%q,le=\"+Inf\"} %d\n", hist.Group, hist.Count)
+				fmt.Fprintf(&sb, "goby_http_request_duration_seconds_sum{group=%q} %s\n", hist.Group, strconv.FormatFloat(hist.SumSeconds, 'f', 6, 64))
+				fmt.Fprintf(&sb, "goby_http_request_duration_seconds_count{group=%q} %d\n", hist.Group, hist.Count)
+			}
+		}
+	}
+
+	if h.pgPoolStats != nil {
+		poolStats := append([]PGPoolStatsSnapshot(nil), h.pgPoolStats.PGPoolStats()...)
+		if len(poolStats) > 0 {
+			sort.Slice(poolStats, func(i, j int) bool {
+				return poolStats[i].Pool < poolStats[j].Pool
+			})
+			sb.WriteString("# HELP goby_pg_pool_acquired_conns Currently acquired PostgreSQL connection pool connections.\n")
+			sb.WriteString("# TYPE goby_pg_pool_acquired_conns gauge\n")
+			for _, ps := range poolStats {
+				fmt.Fprintf(&sb, "goby_pg_pool_acquired_conns{pool=%q} %d\n", ps.Pool, ps.AcquiredConns)
+			}
+
+			sb.WriteString("# HELP goby_pg_pool_idle_conns Currently idle PostgreSQL connection pool connections.\n")
+			sb.WriteString("# TYPE goby_pg_pool_idle_conns gauge\n")
+			for _, ps := range poolStats {
+				fmt.Fprintf(&sb, "goby_pg_pool_idle_conns{pool=%q} %d\n", ps.Pool, ps.IdleConns)
+			}
+
+			sb.WriteString("# HELP goby_pg_pool_total_conns Total open PostgreSQL connection pool connections.\n")
+			sb.WriteString("# TYPE goby_pg_pool_total_conns gauge\n")
+			for _, ps := range poolStats {
+				fmt.Fprintf(&sb, "goby_pg_pool_total_conns{pool=%q} %d\n", ps.Pool, ps.TotalConns)
+			}
+
+			sb.WriteString("# HELP goby_pg_pool_max_conns Configured maximum PostgreSQL connection pool connections.\n")
+			sb.WriteString("# TYPE goby_pg_pool_max_conns gauge\n")
+			for _, ps := range poolStats {
+				fmt.Fprintf(&sb, "goby_pg_pool_max_conns{pool=%q} %d\n", ps.Pool, ps.MaxConns)
 			}
 		}
 	}

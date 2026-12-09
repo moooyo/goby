@@ -148,6 +148,20 @@ func (s *Service) RefreshLibrary(ctx context.Context, libraryID int64) error {
 	return nil
 }
 
+// RemoveLibrary removes a deleted library's shard from the in-memory CQRS index
+// and evicts any cached item details belonging to that library.
+func (s *Service) RemoveLibrary(libraryID int64) {
+	if s == nil {
+		return
+	}
+	if s.index != nil {
+		s.index.RemoveLibrary(libraryID)
+	}
+	if s.detailCache != nil {
+		s.detailCache.InvalidateLibrary(libraryID)
+	}
+}
+
 // RefreshItems incrementally patches a small set of changed, added, or removed
 // items (<= maxPatchItems, including hierarchical series/season/episode/album/track
 // changes) into an already-loaded non-degraded library shard without reloading the

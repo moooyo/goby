@@ -437,3 +437,59 @@ func TestRunnerParallelWorkerWakeupOnBatchEnqueue(t *testing.T) {
 		runCase(t, true)
 	})
 }
+
+func TestMemoryQueueListRecentFiltersAndOrdering(t *testing.T) {
+	ctx := context.Background()
+	q := NewMemoryQueue()
+	r := NewRunner(q, nil, RunnerConfig{NodeID: "node-list"})
+
+	id1, _, err := q.Enqueue(ctx, EnqueueRequest{Kind: KindLibraryScan, ResourceKey: "library:1", Payload: map[string]any{"library_id": 1}})
+	if err != nil {
+		t.Fatalf("Enqueue 1: %v", err)
+	}
+	id2, _, err := q.Enqueue(ctx, EnqueueRequest{Kind: KindMetadataImport, ResourceKey: "item:10", MaxAttempts: 1})
+	if err != nil {
+		t.Fatalf("Enqueue 2: %v", err)
+	}
+	id3, _, err := q.Enqueue(ctx, EnqueueRequest{Kind: KindLibraryScan, ResourceKey: "library:2"})
+	if err != nil {
+		t.Fatalf("Enqueue 3: %v", err)
+	}
+
+	// Claim and complete job 1, claim and fail job 2, leave job 3 queued.
+	j1, err := q.ClaimNext(ctx, "w1", []string{KindLibraryScan}, time.Minute)
+	if err != nil || j1 == nil || j1.ID != id1 {
+		t.Fatalf("ClaimNext 1: j=%v err=%v", j1, err)
+	}
+	if err := q.Complete(ctx, j1.ID, "w1"); err != nil {
+		t.Fatalf("Complete 1: %v", err)
+	}
+	j2, err := q.ClaimNext(ctx, "w1", []string{KindMetadataImport}, time.Minute)
+	if err != nil || j2 == nil || j2.ID != id2 {
+		t.Fatalf("ClaimNext 2: j=%v err=%v", j2, err)
+	}
+	if err := q.Fail(ctx, j2.ID, "w1", "tmdb timeout", time.Second); err != nil {
+		t.Fatalf("Fail 2: %v", err)
+	}
+
+	all, err := r.ListRecent(ctx, 10, "", "")
+	if err != nil || len(all) != 3 {
+		t.Fatalf("ListRecent all = (%d, %v), want 3", len(all), err)
+	}
+	failed, err := q.ListRecent(ctx, 10, StateFailed, "")
+	if err != nil || len(failed) != 1 || failed[0].ID != id2 || failed[0].LastError != "tmdb timeout" {
+		t.Fatalf("ListRecent failed = %+v err=%v", failed, err)
+	}
+	scans, err := q.ListRecent(ctx, 10, "", KindLibraryScan)
+	if err != nil || len(scans) != 2 {
+		t.Fatalf("ListRecent library_scan = %+v err=%v", scans, err)
+	}
+	queuedScans, err := q.ListRecent(ctx, 10, StateQueued, KindLibraryScan)
+	if err != nil || len(queuedScans) != 1 || queuedScans[0].ID != id3 {
+		t.Fatalf("ListRecent queued library_scan = %+v err=%v", queuedScans, err)
+	}
+	limited, err := q.ListRecent(ctx, 1, "", "")
+	if err != nil || len(limited) != 1 {
+		t.Fatalf("ListRecent limit=1 = (%d, %v), want 1", len(limited), err)
+	}
+}

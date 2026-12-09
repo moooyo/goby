@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"strconv"
 	"strings"
@@ -16,6 +17,7 @@ import (
 const (
 	defaultListenAddr            = ":8096"
 	defaultPlexListenAddr        = ":32400"
+	defaultLogLevel              = "info"
 	defaultSegCacheMaxMB         = 256
 	defaultCQRSMaxMB             = 256
 	defaultFFmpegBin             = "ffmpeg"
@@ -32,6 +34,8 @@ type Config struct {
 	NodeID                 string
 	ListenAddr             string
 	PlexListenAddr         string
+	LogLevel               string
+	MetricsToken           string
 	EnableEmby             bool
 	EnablePlex             bool
 	DatabaseURL            string
@@ -199,10 +203,17 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		}
 	}
 
+	logLevel := strings.ToLower(strings.TrimSpace(getenv("GOBY_LOG_LEVEL")))
+	if logLevel == "" {
+		logLevel = defaultLogLevel
+	}
+
 	cfg := Config{
 		NodeID:                 nodeID,
 		ListenAddr:             listenAddr,
 		PlexListenAddr:         plexListenAddr,
+		LogLevel:               logLevel,
+		MetricsToken:           strings.TrimSpace(getenv("GOBY_METRICS_TOKEN")),
 		EnableEmby:             enableEmby,
 		EnablePlex:             enablePlex,
 		DatabaseURL:            strings.TrimSpace(getenv("GOBY_DATABASE_URL")),
@@ -299,6 +310,14 @@ func (c Config) Validate() error {
 	if strings.ContainsAny(c.HWDevice, "\x00\r\n") {
 		return errors.New("config: GOBY_HW_DEVICE contains control characters")
 	}
+	switch strings.ToLower(strings.TrimSpace(c.LogLevel)) {
+	case "", "debug", "info", "warn", "error":
+	default:
+		return fmt.Errorf("config: unsupported GOBY_LOG_LEVEL %q (must be debug|info|warn|error)", c.LogLevel)
+	}
+	if strings.ContainsAny(c.MetricsToken, "\x00\r\n") {
+		return errors.New("config: GOBY_METRICS_TOKEN contains control characters")
+	}
 	return nil
 }
 
@@ -338,7 +357,23 @@ func (c Config) withDefaults() Config {
 	if c.PGBackgroundConns <= 0 {
 		c.PGBackgroundConns = pg.DefaultBackgroundConns
 	}
+	if strings.TrimSpace(c.LogLevel) == "" {
+		c.LogLevel = defaultLogLevel
+	}
 	return c
+}
+
+func parseSlogLevel(raw string) slog.Level {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "debug":
+		return slog.LevelDebug
+	case "warn":
+		return slog.LevelWarn
+	case "error":
+		return slog.LevelError
+	default:
+		return slog.LevelInfo
+	}
 }
 
 func (c Config) pgConfig() pg.Config {

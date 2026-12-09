@@ -295,6 +295,59 @@ func (q *PGQueue) PruneFinished(ctx context.Context, olderThan time.Duration) (i
 	return tag.RowsAffected(), nil
 }
 
+// ListRecent returns up to limit recent jobs ordered by updated_at DESC, id DESC,
+// optionally filtered by state and kind.
+func (q *PGQueue) ListRecent(ctx context.Context, limit int, state JobState, kind string) ([]Job, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > maintenanceBatchLimit {
+		limit = maintenanceBatchLimit
+	}
+	rows, err := q.pool.Query(ctx, `
+		SELECT id, kind, resource_key, priority, state, payload,
+		       attempts, max_attempts, run_after, lease_owner,
+		       lease_until, last_error, created_at, updated_at
+		FROM jobs
+		WHERE ($1 = '' OR state = $1)
+		  AND ($2 = '' OR kind = $2)
+		ORDER BY updated_at DESC, id DESC
+		LIMIT $3`,
+		string(state), kind, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]Job, 0)
+	for rows.Next() {
+		var (
+			j            Job
+			payloadBytes []byte
+			leaseUntil   *time.Time
+		)
+		if err := rows.Scan(
+			&j.ID, &j.Kind, &j.ResourceKey, &j.Priority, &j.State, &payloadBytes,
+			&j.Attempts, &j.MaxAttempts, &j.RunAfter, &j.LeaseOwner,
+			&leaseUntil, &j.LastError, &j.CreatedAt, &j.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		if len(payloadBytes) > 0 {
+			j.Payload = append(json.RawMessage(nil), payloadBytes...)
+		}
+		if leaseUntil != nil {
+			j.LeaseUntil = *leaseUntil
+		}
+		out = append(out, j)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // MemoryQueue is an in-memory Queue implementation for unit and multi-node tests.
 type MemoryQueue struct {
 	mu     sync.Mutex
@@ -505,4 +558,42 @@ func (m *MemoryQueue) PruneFinished(_ context.Context, olderThan time.Duration) 
 		}
 	}
 	return count, nil
+}
+
+// ListRecent returns up to limit recent jobs ordered by UpdatedAt DESC, ID DESC,
+// optionally filtered by state and kind.
+func (m *MemoryQueue) ListRecent(_ context.Context, limit int, state JobState, kind string) ([]Job, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > maintenanceBatchLimit {
+		limit = maintenanceBatchLimit
+	}
+	m.mu.Lock()
+	out := make([]Job, 0, len(m.jobs))
+	for _, j := range m.jobs {
+		if state != "" && j.State != state {
+			continue
+		}
+		if kind != "" && j.Kind != kind {
+			continue
+		}
+		cp := *j
+		if len(j.Payload) > 0 {
+			cp.Payload = append(json.RawMessage(nil), j.Payload...)
+		}
+		out = append(out, cp)
+	}
+	m.mu.Unlock()
+
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].UpdatedAt.Equal(out[j].UpdatedAt) {
+			return out[i].UpdatedAt.After(out[j].UpdatedAt)
+		}
+		return out[i].ID > out[j].ID
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
 }

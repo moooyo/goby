@@ -172,7 +172,7 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		return nil, err
 	}
 
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: parseSlogLevel(cfg.LogLevel)}))
 
 	pools, err := pg.Open(ctx, cfg.pgConfig())
 	if err != nil {
@@ -320,7 +320,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 
 	logger := deps.Logger
 	if logger == nil {
-		logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
+		logger = slog.New(slog.NewJSONHandler(io.Discard, &slog.HandlerOptions{Level: parseSlogLevel(cfg.LogLevel)}))
 	}
 	nowFn := deps.Now
 	if nowFn == nil {
@@ -596,18 +596,37 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		Now:               nowFn,
 	})
 
+	httpStats := newHTTPMetrics()
+	var pgPoolStats adminapi.PGPoolStatsProvider
+	if deps.Pools != nil {
+		pgPoolStats = pgPoolStatsAdapter{pools: deps.Pools}
+	}
+
 	adminAPIHandler := adminapi.NewHandler(adminapi.Config{
-		NodeID:         cfg.NodeID,
-		Identity:       identitySvc,
-		Playstate:      playstateSvc,
-		Workers:        workers,
-		Jobs:           jobsRunner,
-		Metadata:       &metadataAdminAdapter{svc: metadataSvc},
-		Libraries:      deps.LibraryAdmin,
+		NodeID:       cfg.NodeID,
+		Logger:       logger,
+		MetricsToken: cfg.MetricsToken,
+		Identity:     identitySvc,
+		Playstate:    playstateSvc,
+		Workers:      workers,
+		Jobs:         jobsRunner,
+		JobsQueue:    jobQueue,
+		Metadata:     &metadataAdminAdapter{svc: metadataSvc},
+		Libraries:    deps.LibraryAdmin,
+		OnLibraryDeleted: func(libraryID int64) {
+			catalogSvc.RemoveLibrary(libraryID)
+		},
+		StopPlaybackSession: func(stopCtx context.Context, sessionID int64) error {
+			scheduler.ReleaseSession(sessionID)
+			playstateSvc.ClearActiveStream(stopCtx, sessionID)
+			return nil
+		},
 		SetupLock:      deps.SetupLock,
 		SegmentStats:   segments,
 		SchedulerStats: scheduler,
 		CatalogStats:   catalogMetricsAdapter{svc: catalogSvc},
+		HTTPMetrics:    httpStats,
+		PGPoolStats:    pgPoolStats,
 		Diagnostics:    diagnostics,
 		Now:            nowFn,
 	})
@@ -673,13 +692,25 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		plexHandler = plexAdapter.Handler()
 	}
 
-	primaryHandler := buildPrimaryHandler(
-		adminAPIHandler.Routes(),
-		apiV1Handler.Routes(),
-		mediaPlaneSvc.Handler(),
-		peerSegHandler,
-		embyHandler,
+	defaultPrimaryGroup := "/other"
+	if cfg.EnableEmby {
+		defaultPrimaryGroup = "/emby"
+	}
+	primaryHandler := wrapObservability(
+		buildPrimaryHandler(
+			adminAPIHandler.Routes(),
+			apiV1Handler.Routes(),
+			mediaPlaneSvc.Handler(),
+			peerSegHandler,
+			embyHandler,
+		),
+		logger,
+		httpStats,
+		defaultPrimaryGroup,
 	)
+	if plexHandler != nil {
+		plexHandler = wrapObservability(plexHandler, logger, httpStats, "/plex")
+	}
 
 	n := &Node{
 		cfg:            cfg,
@@ -723,12 +754,20 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	n.unsubCatalog = eventBus.Subscribe(bus.TopicCatalogDelta, func(evCtx context.Context, ev bus.Event) {
 		var payload struct {
 			LibraryID int64   `json:"library_id"`
+			Deleted   bool    `json:"deleted"`
 			ItemID    int64   `json:"item_id"`
 			ItemIDs   []int64 `json:"item_ids"`
 			AssetID   int64   `json:"asset_id"`
 		}
 		if len(ev.Payload) > 0 {
 			_ = json.Unmarshal(ev.Payload, &payload)
+		}
+		if payload.Deleted && payload.LibraryID > 0 {
+			if assetInv != nil {
+				assetInv.InvalidateLibrary(payload.LibraryID)
+			}
+			catalogSvc.RemoveLibrary(payload.LibraryID)
+			return
 		}
 		if payload.ItemID > 0 {
 			catalogSvc.InvalidateDetail(payload.ItemID)
@@ -758,8 +797,12 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 				}
 				return
 			}
-			if err := catalogSvc.RefreshLibrary(evCtx, payload.LibraryID); err != nil && !errors.Is(err, catalog.ErrNotFound) {
-				logger.Warn("catalog delta refresh failed", "node_id", cfg.NodeID, "library_id", payload.LibraryID, "err", err)
+			if err := catalogSvc.RefreshLibrary(evCtx, payload.LibraryID); err != nil {
+				if errors.Is(err, catalog.ErrNotFound) {
+					catalogSvc.RemoveLibrary(payload.LibraryID)
+				} else {
+					logger.Warn("catalog delta refresh failed", "node_id", cfg.NodeID, "library_id", payload.LibraryID, "err", err)
+				}
 			}
 			return
 		}

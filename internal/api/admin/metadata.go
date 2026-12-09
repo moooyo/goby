@@ -3,6 +3,7 @@ package adminapi
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -39,19 +40,23 @@ func (h *Handler) handleGetMetadata(w http.ResponseWriter, r *http.Request, _ id
 	writeJSON(w, http.StatusOK, doc)
 }
 
-func (h *Handler) handleUpdateMetadata(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
+func (h *Handler) handleUpdateMetadata(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
 	if h.metadata == nil {
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "metadata service unavailable")
+		h.audit(w, r, principal, "metadata.update", "", http.StatusServiceUnavailable)
 		return
 	}
 	itemID, ok := parsePositiveID(r.PathValue("itemId"))
 	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid itemId")
+		h.audit(w, r, principal, "metadata.update", "", http.StatusBadRequest)
 		return
 	}
+	target := fmt.Sprintf("item:%d", itemID)
 	var req UpdateMetadataRequest
 	if err := decodeJSONBody(w, r, &req, false); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid metadata update payload")
+		h.audit(w, r, principal, "metadata.update", target, http.StatusBadRequest)
 		return
 	}
 	if req.Metadata.Format == "" {
@@ -61,30 +66,36 @@ func (h *Handler) handleUpdateMetadata(w http.ResponseWriter, r *http.Request, _
 		req.Metadata.Version = metacodec.FormatVersion
 	}
 	if err := req.Metadata.Validate(); err != nil {
-		writeMetadataError(w, err)
+		status := writeMetadataError(w, err)
+		h.audit(w, r, principal, "metadata.update", target, status)
 		return
 	}
 	doc, err := h.metadata.UpdateMetadata(r.Context(), itemID, req.Metadata, req.LockFields)
 	if err != nil {
-		writeMetadataError(w, err)
+		status := writeMetadataError(w, err)
+		h.audit(w, r, principal, "metadata.update", target, status)
 		return
 	}
 	if doc.LockedFields == nil {
 		doc.LockedFields = []string{}
 	}
 	writeJSON(w, http.StatusOK, doc)
+	h.audit(w, r, principal, "metadata.update", target, http.StatusOK)
 }
 
-func (h *Handler) handleImportMetadata(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
+func (h *Handler) handleImportMetadata(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
 	if h.metadata == nil {
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "metadata service unavailable")
+		h.audit(w, r, principal, "metadata.import", "", http.StatusServiceUnavailable)
 		return
 	}
 	itemID, ok := parsePositiveID(r.PathValue("itemId"))
 	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid itemId")
+		h.audit(w, r, principal, "metadata.import", "", http.StatusBadRequest)
 		return
 	}
+	target := fmt.Sprintf("item:%d", itemID)
 	format := normalizeMetadataFormat(r.URL.Query().Get("format"))
 	var body io.Reader = bytes.NewReader(nil)
 	if r.Body != nil {
@@ -92,30 +103,36 @@ func (h *Handler) handleImportMetadata(w http.ResponseWriter, r *http.Request, _
 	}
 	doc, err := h.metadata.ImportMetadata(r.Context(), itemID, format, body)
 	if err != nil {
-		writeMetadataError(w, err)
+		status := writeMetadataError(w, err)
+		h.audit(w, r, principal, "metadata.import", target, status)
 		return
 	}
 	if doc.LockedFields == nil {
 		doc.LockedFields = []string{}
 	}
 	writeJSON(w, http.StatusOK, doc)
+	h.audit(w, r, principal, "metadata.import", target, http.StatusOK)
 }
 
-func (h *Handler) handleExportMetadata(w http.ResponseWriter, r *http.Request, _ identity.Principal) {
+func (h *Handler) handleExportMetadata(w http.ResponseWriter, r *http.Request, principal identity.Principal) {
 	if h.metadata == nil {
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "metadata service unavailable")
+		h.audit(w, r, principal, "metadata.export", "", http.StatusServiceUnavailable)
 		return
 	}
 	itemID, ok := parsePositiveID(r.PathValue("itemId"))
 	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid itemId")
+		h.audit(w, r, principal, "metadata.export", "", http.StatusBadRequest)
 		return
 	}
+	target := fmt.Sprintf("item:%d", itemID)
 	format := normalizeMetadataFormat(r.URL.Query().Get("format"))
 	var buf bytes.Buffer
 	ct, err := h.metadata.ExportMetadata(r.Context(), itemID, format, &buf)
 	if err != nil {
-		writeMetadataError(w, err)
+		status := writeMetadataError(w, err)
+		h.audit(w, r, principal, "metadata.export", target, status)
 		return
 	}
 	if strings.TrimSpace(ct) == "" {
@@ -124,6 +141,7 @@ func (h *Handler) handleExportMetadata(w http.ResponseWriter, r *http.Request, _
 	w.Header().Set("Content-Type", ct)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(buf.Bytes())
+	h.audit(w, r, principal, "metadata.export", target, http.StatusOK)
 }
 
 func normalizeMetadataFormat(raw string) string {
@@ -143,18 +161,22 @@ func defaultExportContentType(format string) string {
 	}
 }
 
-func writeMetadataError(w http.ResponseWriter, err error) {
+func writeMetadataError(w http.ResponseWriter, err error) int {
 	switch {
 	case errors.Is(err, ErrMetadataNotFound), errors.Is(err, catalog.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", "item metadata not found")
+		return http.StatusNotFound
 	case errors.Is(err, metacodec.ErrPayloadTooLarge):
 		writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", err.Error())
+		return http.StatusRequestEntityTooLarge
 	case errors.Is(err, metacodec.ErrUnknownCodec),
 		errors.Is(err, metacodec.ErrInvalidFormat),
 		errors.Is(err, metacodec.ErrUnsupportedVersion),
 		errors.Is(err, metacodec.ErrEmptyPayload):
 		writeError(w, http.StatusBadRequest, "invalid_metadata", err.Error())
+		return http.StatusBadRequest
 	default:
 		writeError(w, http.StatusInternalServerError, "internal_error", "metadata operation failed")
+		return http.StatusInternalServerError
 	}
 }
