@@ -757,7 +757,7 @@ func TestPOSIXBackendConcurrentWalkNestedTreeAndNoGoroutineLeaks(t *testing.T) {
 	if err := os.MkdirAll(unreadableDir, 0o755); err != nil {
 		t.Fatalf("mkdir unreadable: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(unreadableDir, "hidden.mkv"), []byte("x"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(unreadableDir, "hidden.mkv"), []byte("tv/unreadable-dir/hidden.mkv"), 0o644); err != nil {
 		t.Fatalf("write hidden: %v", err)
 	}
 	if os.Geteuid() != 0 {
