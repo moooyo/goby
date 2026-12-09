@@ -1,0 +1,411 @@
+import assert from 'node:assert/strict';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import {
+  AdminApiError,
+  AdminClient,
+  formatBitrate,
+  formatBytes,
+  formatDurationMs,
+  parseOpenMetrics,
+} from './api/adminClient.ts';
+import type { FetchFn } from './api/adminClient.ts';
+
+interface CapturedCall {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body: string | undefined;
+}
+
+function createMockFetch(
+  responder: (call: CapturedCall) => {
+    status?: number;
+    contentType?: string;
+    body?: string | object;
+  },
+): { fetchImpl: FetchFn; calls: CapturedCall[] } {
+  const calls: CapturedCall[] = [];
+  const fetchImpl: FetchFn = async (input, init) => {
+    const rawHeaders: Record<string, string> = {};
+    if (init?.headers && !Array.isArray(init.headers) && !(init.headers instanceof Headers)) {
+      for (const [k, v] of Object.entries(init.headers)) {
+        rawHeaders[k] = String(v);
+      }
+    }
+    const call: CapturedCall = {
+      url: input,
+      method: init?.method ?? 'GET',
+      headers: rawHeaders,
+      body: typeof init?.body === 'string' ? init.body : undefined,
+    };
+    calls.push(call);
+
+    const res = responder(call);
+    const status = res.status ?? 200;
+    if (status === 204) {
+      return new Response(null, { status: 204 });
+    }
+    const bodyText =
+      typeof res.body === 'string'
+        ? res.body
+        : res.body !== undefined
+          ? JSON.stringify(res.body)
+          : '{}';
+    const contentType =
+      res.contentType ?? (typeof res.body === 'string' ? 'text/plain; charset=utf-8' : 'application/json');
+    return new Response(bodyText, {
+      status,
+      headers: { 'Content-Type': contentType },
+    });
+  };
+  return { fetchImpl, calls };
+}
+
+test('AdminClient auth lifecycle uses /api/v1/auth/* and keeps credential in memory only', async () => {
+  const { fetchImpl, calls } = createMockFetch((call) => {
+    if (call.url === 'http://node.local/api/v1/auth/login') {
+      return {
+        body: {
+          access_token: 'mem-bearer-123',
+          token_type: 'Bearer',
+          session_id: 77,
+          user: {
+            id: 1,
+            username: 'rootadmin',
+            role: 'admin',
+            disabled: false,
+            max_bitrate_bps: 0,
+            max_active_sessions: 0,
+            allow_transcode: true,
+            allow_download: true,
+            policy_version: 1,
+            created_at: '2026-01-01T00:00:00Z',
+            updated_at: '2026-01-01T00:00:00Z',
+          },
+        },
+      };
+    }
+    if (call.url === 'http://node.local/healthz') {
+      return { body: { status: 'ok', node_id: 'node-a' } };
+    }
+    return { status: 204 };
+  });
+
+  const client = new AdminClient('http://node.local/', fetchImpl);
+  assert.equal(client.hasSession(), false);
+
+  const health = await client.getHealth();
+  assert.equal(health.node_id, 'node-a');
+  assert.equal(calls[0].headers.Authorization, undefined);
+
+  const login = await client.login('rootadmin', 's3cr3t');
+  assert.equal(login.session_id, 77);
+  assert.equal(client.hasSession(), true);
+  assert.equal(calls[1].method, 'POST');
+  assert.equal(calls[1].url, 'http://node.local/api/v1/auth/login');
+
+  await client.logout();
+  assert.equal(client.hasSession(), false);
+  assert.equal(calls[2].method, 'POST');
+  assert.equal(calls[2].url, 'http://node.local/api/v1/auth/logout');
+  assert.equal(calls[2].headers.Authorization, 'Bearer mem-bearer-123');
+});
+
+test('AdminClient serializes normalized RBAC user policy and session/user mutations', async () => {
+  const { fetchImpl, calls } = createMockFetch((call) => {
+    if (call.method === 'POST' && call.url.endsWith('/admin/v1/users')) {
+      return {
+        status: 201,
+        body: {
+          id: 9,
+          username: 'alice',
+          role: 'user',
+          disabled: false,
+          max_bitrate_bps: 8_000_000,
+          max_active_sessions: 2,
+          allow_transcode: true,
+          allow_download: false,
+          max_parental_rating: 13,
+          blocked_tags: ['gore'],
+          policy_version: 1,
+          created_at: '2026-01-01T00:00:00Z',
+          updated_at: '2026-01-01T00:00:00Z',
+        },
+      };
+    }
+    if (call.method === 'PATCH' && call.url.endsWith('/admin/v1/users/9/policy')) {
+      return {
+        body: {
+          id: 9,
+          username: 'alice',
+          role: 'user',
+          disabled: false,
+          max_bitrate_bps: 4_000_000,
+          max_active_sessions: 1,
+          allow_transcode: false,
+          allow_download: true,
+          max_parental_rating: 12,
+          blocked_tags: ['spoiler', 'gore'],
+          policy_version: 2,
+          created_at: '2026-01-01T00:00:00Z',
+          updated_at: '2026-01-02T00:00:00Z',
+        },
+      };
+    }
+    if (call.method === 'GET' && call.url.endsWith('/admin/v1/users')) {
+      return { body: { users: [], total: 0 } };
+    }
+    return { status: 204 };
+  });
+
+  const client = new AdminClient('', fetchImpl);
+  client.setSession('admin-cred');
+
+  await client.listUsers();
+  assert.equal(calls[0].url, '/admin/v1/users');
+  assert.equal(calls[0].headers.Authorization, 'Bearer admin-cred');
+
+  const created = await client.createUser({
+    username: 'alice',
+    password: 'pw',
+    role: 'user',
+    max_bitrate_bps: 8_000_000,
+    max_active_sessions: 2,
+    allow_transcode: true,
+    allow_download: false,
+    max_parental_rating: 13,
+    blocked_tags: ['gore'],
+  });
+  assert.equal(created.id, 9);
+
+  const updated = await client.updateUserPolicy(9, {
+    max_bitrate_bps: 4_000_000,
+    max_active_sessions: 1,
+    allow_transcode: false,
+    allow_download: true,
+    max_parental_rating: 12,
+    blocked_tags: ['spoiler', 'gore'],
+    allowed_libraries: [1, 3],
+  });
+  assert.equal(updated.policy_version, 2);
+  assert.equal(calls[2].method, 'PATCH');
+  assert.equal(calls[2].url, '/admin/v1/users/9/policy');
+  assert.deepEqual(JSON.parse(calls[2].body ?? '{}'), {
+    max_bitrate_bps: 4_000_000,
+    max_active_sessions: 1,
+    allow_transcode: false,
+    allow_download: true,
+    max_parental_rating: 12,
+    blocked_tags: ['spoiler', 'gore'],
+    allowed_libraries: [1, 3],
+  });
+
+  await client.disableUser(9);
+  assert.equal(calls[3].method, 'POST');
+  assert.equal(calls[3].url, '/admin/v1/users/9/disable');
+
+  await client.revokeSession(404);
+  assert.equal(calls[4].method, 'DELETE');
+  assert.equal(calls[4].url, '/admin/v1/sessions/404');
+});
+
+test('AdminClient covers library scan, playback, worker drain/evict, metadata codecs, and metrics', async () => {
+  const { fetchImpl, calls } = createMockFetch((call) => {
+    if (call.url.includes('/libraries/5/scan')) {
+      return {
+        status: 202,
+        body: { job_id: 12, kind: 'library_scan', library_id: 5, enqueued: true },
+      };
+    }
+    if (call.url.endsWith('/admin/v1/playback/active')) {
+      return {
+        body: {
+          streams: [
+            {
+              session_id: 88,
+              user_id: 2,
+              item_id: 500,
+              asset_id: 900,
+              tier: 'cmaf_remux',
+              position_ms: 95_000,
+              paused: false,
+              node_id: 'node-2',
+              updated_at: 1700000000,
+            },
+          ],
+          total: 1,
+        },
+      };
+    }
+    if (call.url.endsWith('/admin/v1/workers') && call.method === 'GET') {
+      return { body: { workers: [], total: 0 } };
+    }
+    if (call.url.includes('/metadata/export')) {
+      const isXml = call.url.includes('format=emby_nfo');
+      return {
+        contentType: isXml ? 'application/xml; charset=utf-8' : 'application/json; charset=utf-8',
+        body: isXml ? '<movie><title>Demo</title></movie>' : '{"format":"goby.meta.v1"}',
+      };
+    }
+    if (call.url.includes('/metadata')) {
+      return {
+        body: {
+          item_id: 500,
+          metadata: { format: 'goby.meta.v1', version: 1, kind: 'movie', title: 'Demo' },
+          locked_fields: ['title'],
+        },
+      };
+    }
+    if (call.url.endsWith('/admin/v1/metrics')) {
+      return {
+        contentType: 'application/openmetrics-text; version=1.0.0; charset=utf-8',
+        body: [
+          '# TYPE goby_playback_active_streams gauge',
+          'goby_playback_active_streams 3',
+          'goby_playback_active_streams_by_tier{tier="direct_play"} 2',
+          '# EOF',
+        ].join('\n'),
+      };
+    }
+    return { status: 204 };
+  });
+
+  const client = new AdminClient('', fetchImpl);
+  client.setSession('adm');
+
+  const scan = await client.triggerLibraryScan(5, { force: true });
+  assert.equal(scan.job_id, 12);
+  assert.equal(calls[0].url, '/admin/v1/libraries/5/scan');
+  assert.deepEqual(JSON.parse(calls[0].body ?? '{}'), { force: true });
+
+  const active = await client.listActivePlayback();
+  assert.equal(active.total, 1);
+  assert.equal(active.streams[0].position_ms, 95_000);
+
+  await client.listWorkers();
+  await client.deleteWorker('gpu-worker 01', { drain: true });
+  await client.deleteWorker('gpu-worker-02');
+  assert.equal(calls[3].url, '/admin/v1/workers/gpu-worker%2001?drain=true');
+  assert.equal(calls[4].url, '/admin/v1/workers/gpu-worker-02');
+
+  await client.getItemMetadata(500);
+  await client.updateItemMetadata(500, {
+    metadata: { format: 'goby.meta.v1', version: 1, kind: 'movie', title: 'Updated' },
+    lock_fields: ['title', 'overview'],
+  });
+
+  await client.importItemMetadata(500, 'goby', '{"format":"goby.meta.v1","version":1}');
+  await client.importItemMetadata(500, 'emby_nfo', '<movie><title>NFO</title></movie>');
+  await client.importItemMetadata(500, 'plex', '{"title":"Plex"}');
+
+  assert.equal(calls[7].url, '/admin/v1/items/500/metadata/import?format=goby');
+  assert.equal(calls[7].headers['Content-Type'], 'application/json; charset=utf-8');
+  assert.equal(calls[8].url, '/admin/v1/items/500/metadata/import?format=emby_nfo');
+  assert.equal(calls[8].headers['Content-Type'], 'application/xml; charset=utf-8');
+  assert.equal(calls[9].url, '/admin/v1/items/500/metadata/import?format=plex');
+  assert.equal(calls[9].headers['Content-Type'], 'application/json; charset=utf-8');
+
+  const expGoby = await client.exportItemMetadata(500, 'goby');
+  const expNfo = await client.exportItemMetadata(500, 'emby_nfo');
+  const expPlex = await client.exportItemMetadata(500, 'plex');
+  assert.equal(calls[10].url, '/admin/v1/items/500/metadata/export?format=goby');
+  assert.equal(calls[11].url, '/admin/v1/items/500/metadata/export?format=emby_nfo');
+  assert.equal(calls[12].url, '/admin/v1/items/500/metadata/export?format=plex');
+  assert.ok(expGoby.body.includes('goby.meta.v1'));
+  assert.ok(expNfo.body.includes('<movie>'));
+  assert.ok(expPlex.contentType.includes('application/json'));
+
+  const metricsRaw = await client.getMetrics();
+  const parsed = parseOpenMetrics(metricsRaw);
+  assert.equal(parsed.length, 2);
+  assert.deepEqual(parsed[1], {
+    name: 'goby_playback_active_streams_by_tier',
+    labels: { tier: 'direct_play' },
+    value: 2,
+  });
+});
+
+test('AdminClient surfaces structured API errors and validates positive IDs', async () => {
+  const { fetchImpl } = createMockFetch(() => ({
+    status: 403,
+    body: { error: { code: 'admin_required', message: 'administrator privileges are required' } },
+  }));
+  const client = new AdminClient('', fetchImpl);
+
+  await assert.rejects(
+    () => client.listUsers(),
+    (err: unknown) =>
+      err instanceof AdminApiError &&
+      err.status === 403 &&
+      err.code === 'admin_required' &&
+      err.message === 'administrator privileges are required',
+  );
+
+  await assert.rejects(
+    () => client.disableUser(0),
+    (err: unknown) => err instanceof AdminApiError && err.status === 400,
+  );
+});
+
+test('Pure formatting helpers use canonical milliseconds and standard SI/binary units', () => {
+  assert.equal(formatDurationMs(0), '00:00');
+  assert.equal(formatDurationMs(95_000), '01:35');
+  assert.equal(formatDurationMs(3_725_000), '01:02:05');
+  assert.equal(formatBitrate(0), 'Unlimited');
+  assert.equal(formatBitrate(8_000_000), '8 Mbps');
+  assert.equal(formatBitrate(512_000), '512 Kbps');
+  assert.equal(formatBytes(2 * 1024 * 1024), '2.0 MiB');
+});
+
+test('web/admin/src contains zero browser-storage secret writes and zero legacy protocol leakage', () => {
+  const srcRoot = dirname(fileURLToPath(import.meta.url));
+  const files: string[] = [];
+
+  function walk(dir: string): void {
+    for (const entry of readdirSync(dir)) {
+      const full = join(dir, entry);
+      const st = statSync(full);
+      if (st.isDirectory()) {
+        walk(full);
+      } else if (full.endsWith('.ts') || full.endsWith('.tsx')) {
+        files.push(full);
+      }
+    }
+  }
+  walk(srcRoot);
+  assert.ok(files.length >= 10, `expected modular source files, found ${files.length}`);
+
+  const storageSetRe = /(?:localStorage|sessionStorage)\.setItem\s*\(([^,]+)/g;
+  const secretKeyRe = /(token|password|passwd|secret|apikey|api_key|csrf|credential|auth)/i;
+  const legacyPatterns = [
+    new RegExp(['Tick', 's'].join('')),
+    new RegExp(['100', 'ns'].join('')),
+    new RegExp(['X-Em', 'by-Token'].join(''), 'i'),
+    new RegExp(['/em', 'by/'].join(''), 'i'),
+  ];
+
+  for (const file of files) {
+    const content = readFileSync(file, 'utf8');
+    let match: RegExpExecArray | null = storageSetRe.exec(content);
+    while (match !== null) {
+      assert.equal(
+        secretKeyRe.test(match[1]),
+        false,
+        `${file} must never store secret-like key ${match[1]} in browser storage`,
+      );
+      match = storageSetRe.exec(content);
+    }
+    storageSetRe.lastIndex = 0;
+
+    for (const pat of legacyPatterns) {
+      assert.equal(
+        pat.test(content),
+        false,
+        `${file} must not reference retired legacy protocol pattern ${String(pat)}`,
+      );
+    }
+  }
+});

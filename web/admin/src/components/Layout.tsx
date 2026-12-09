@@ -1,0 +1,106 @@
+import type { ReactNode } from 'react';
+import gobyIcon from '../assets/goby.svg';
+import type { AdminUser, HealthResponse } from '../api/adminClient';
+
+export type AdminSection =
+  | 'overview'
+  | 'users'
+  | 'libraries'
+  | 'metadata'
+  | 'playback'
+  | 'workers';
+
+export interface LayoutProps {
+  section: AdminSection;
+  onSelectSection: (next: AdminSection) => void;
+  user: AdminUser;
+  health: HealthResponse | null;
+  theme: 'dark' | 'light';
+  onToggleTheme: () => void;
+  onLogout: () => void;
+  children: ReactNode;
+}
+
+const NAV_ITEMS: ReadonlyArray<{ id: AdminSection; label: string; hint: string }> = [
+  { id: 'overview', label: 'Overview', hint: 'Health & OpenMetrics' },
+  { id: 'users', label: 'Users & RBAC', hint: 'Policies & sessions' },
+  { id: 'libraries', label: 'Libraries', hint: 'Distributed scan jobs' },
+  { id: 'metadata', label: 'Metadata', hint: 'goby.meta.v1 & codecs' },
+  { id: 'playback', label: 'Active Playback', hint: 'Live read-only streams' },
+  { id: 'workers', label: 'Compute Workers', hint: 'Hardware fleet & drain' },
+];
+
+export function Layout({
+  section,
+  onSelectSection,
+  user,
+  health,
+  theme,
+  onToggleTheme,
+  onLogout,
+  children,
+}: LayoutProps) {
+  return (
+    <div className="admin-shell">
+      <aside className="admin-sidebar" aria-label="Primary administration navigation">
+        <div className="brand-block">
+          <img src={gobyIcon} alt="" className="brand-icon" width={34} height={34} />
+          <div>
+            <div className="brand-title">GOBY ADMIN</div>
+            <div className="brand-sub">/admin/v1 Control Plane</div>
+          </div>
+        </div>
+
+        <nav className="nav-list">
+          {NAV_ITEMS.map((item) => {
+            const active = item.id === section;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                className={`nav-item${active ? ' is-active' : ''}`}
+                aria-current={active ? 'page' : undefined}
+                onClick={() => onSelectSection(item.id)}
+              >
+                <span className="nav-label">{item.label}</span>
+                <span className="nav-hint">{item.hint}</span>
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="sidebar-footer">
+          <div className="node-status-card">
+            <span className={`status-dot ${health?.status === 'ok' ? 'is-ok' : 'is-warn'}`} />
+            <div className="node-status-meta">
+              <div className="node-status-label">
+                {health ? `Node ${health.node_id}` : 'Checking node...'}
+              </div>
+              <div className="node-status-sub">
+                {health ? `Status: ${health.status}` : 'GET /healthz'}
+              </div>
+            </div>
+          </div>
+
+          <div className="session-card">
+            <div className="session-user">
+              <span className="session-name">{user.username}</span>
+              <span className="badge badge-acc">{user.role}</span>
+            </div>
+            <div className="session-note">In-memory Bearer session</div>
+            <div className="session-actions">
+              <button type="button" className="btn btn-ghost btn-sm" onClick={onToggleTheme}>
+                {theme === 'dark' ? 'Light theme' : 'Dark theme'}
+              </button>
+              <button type="button" className="btn btn-danger btn-sm" onClick={onLogout}>
+                Sign out
+              </button>
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      <main className="admin-main">{children}</main>
+    </div>
+  );
+}

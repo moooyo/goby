@@ -1,22 +1,59 @@
 // Protocol-neutral Native API v1, MediaPlane v1, and Admin API v1 TypeScript SDK.
 // Zero Emby coupling: all timestamps/durations are in milliseconds and IDs are int64 numbers.
 
+export type UserRole = 'admin' | 'user';
+
 export interface NativeUser {
   id: number;
   username: string;
-  role: 'admin' | 'user';
+  role: UserRole;
   disabled: boolean;
+  max_parental_rating?: number;
+  blocked_tags?: string[];
   max_bitrate_bps: number;
+  max_active_sessions?: number;
   allow_transcode: boolean;
   allow_download: boolean;
+  ui_prefs?: Record<string, unknown>;
   policy_version: number;
+  allowed_libraries?: number[];
+  created_at?: string;
+  updated_at?: string;
 }
 
 export interface LoginResponse {
-  token: string;
+  access_token: string;
+  token_type: string;
   session_id: number;
   user: NativeUser;
 }
+
+export interface MeResponse {
+  session_id: number;
+  protocol: string;
+  client_name?: string;
+  device_id?: string;
+  user: NativeUser;
+}
+
+export type ItemKind =
+  | 'movie'
+  | 'series'
+  | 'season'
+  | 'episode'
+  | 'album'
+  | 'track'
+  | 'other';
+
+export type LibraryKind = 'movie' | 'tv' | 'music' | 'mixed';
+
+export type OrderingScheme = 'aired' | 'dvd' | 'absolute' | 'custom';
+
+export type SortField =
+  | 'sort_title'
+  | 'added_at'
+  | 'premiere_date'
+  | 'community_rating';
 
 export interface UserItemSummary {
   watched: boolean;
@@ -31,27 +68,113 @@ export interface UserItemSummary {
 export interface ItemSummary {
   id: number;
   library_id: number;
-  kind: 'movie' | 'series' | 'season' | 'episode' | 'album' | 'track' | 'other';
+  kind: ItemKind;
   title: string;
   sort_title: string;
+  original_title?: string;
   release_year?: number;
   premiere_date?: string;
+  parental_rating?: number;
   community_rating?: number;
+  added_at_unix?: number;
   poster_blob_key?: string;
   backdrop_blob_key?: string;
-  duration_ms: number;
+  duration_ms?: number;
   series_id?: number;
   parent_id?: number;
   group_num?: number;
   item_num?: number;
+  tags?: string[];
   user_state: UserItemSummary;
+}
+
+export interface MediaStream {
+  asset_id: number;
+  stream_index: number;
+  kind: string;
+  codec: string;
+  profile?: string;
+  bit_depth?: number;
+  chroma?: string;
+  width?: number;
+  height?: number;
+  color_space?: string;
+  color_transfer?: string;
+  dv_profile?: number;
+  channels?: number;
+  channel_layout?: string;
+  sample_rate?: number;
+  language?: string;
+  title?: string;
+  is_default?: boolean;
+  is_forced?: boolean;
+  is_external?: boolean;
+  blob_key?: string;
+}
+
+export interface MediaAsset {
+  id: number;
+  version_id: number;
+  part_index: number;
+  library_id: number;
+  rel_path: string;
+  file_size: number;
+  mtime_ns: number;
+  fingerprint?: string;
+  container?: string;
+  duration_ms: number;
+  bitrate_bps: number;
+  media_revision: number;
+  status: string;
+  probe_source: string;
+  streams?: MediaStream[];
+}
+
+export interface MediaVersion {
+  id: number;
+  item_id: number;
+  label: string;
+  is_default: boolean;
+  assets?: MediaAsset[];
+}
+
+export interface EntityCredit {
+  entity_id: number;
+  kind: string;
+  name: string;
+  role?: string;
+  character_name?: string;
+  sort_order: number;
+  image_blob_key?: string;
+}
+
+export interface MediaMarker {
+  asset_id: number;
+  kind: string;
+  start_ms: number;
+  end_ms: number;
+  title?: string;
+  source?: string;
+}
+
+export interface ItemDetail extends ItemSummary {
+  overview?: string;
+  tagline?: string;
+  genres?: string[];
+  studios?: string[];
+  external_ids?: Record<string, string>;
+  ratings?: Record<string, number>;
+  versions?: MediaVersion[];
+  entities?: EntityCredit[];
+  markers?: MediaMarker[];
 }
 
 export interface LibraryView {
   id: number;
   name: string;
-  kind: 'movie' | 'tv' | 'music' | 'mixed';
+  kind: LibraryKind;
   item_count: number;
+  default_ordering?: OrderingScheme;
 }
 
 export interface HomeResponse {
@@ -60,6 +183,26 @@ export interface HomeResponse {
   next_up: ItemSummary[];
   latest: ItemSummary[];
 }
+
+export interface ItemPageResponse {
+  items: ItemSummary[];
+  total: number;
+  offset: number;
+  limit: number;
+}
+
+export interface ItemListResponse {
+  items: ItemSummary[];
+  total: number;
+}
+
+export type DeliveryTier =
+  | 'direct_play'
+  | 'cmaf_remux'
+  | 'demuxed_hybrid'
+  | 'window_transcode';
+
+export type SubtitleDelivery = 'none' | 'external' | 'burn_in';
 
 export interface ClientCapability {
   containers: string[];
@@ -78,134 +221,344 @@ export interface ClientCapability {
   prefer_cmaf_hls?: boolean;
 }
 
+export interface RenditionInfo {
+  name: string;
+  width: number;
+  height: number;
+  bitrate_bps: number;
+}
+
+export interface CapabilityFeatures {
+  cmaf_remux: boolean;
+  demuxed_hybrid: boolean;
+  window_transcode: boolean;
+  signed_tickets: boolean;
+  external_subtitles: boolean;
+  single_rtt_bootstrap: boolean;
+}
+
+export interface CapabilitiesResponse {
+  api_version: string;
+  media_base_path: string;
+  ticket_query_param: string;
+  ticket_max_ttl_ms: number;
+  grid_duration_ms: number;
+  supported_tiers: DeliveryTier[];
+  rendition_ladder: RenditionInfo[];
+  features: CapabilityFeatures;
+}
+
+export interface AudioTrackDTO {
+  index: number;
+  codec: string;
+  channels?: number;
+  channel_layout?: string;
+  sample_rate?: number;
+  language?: string;
+  title?: string;
+  is_default: boolean;
+}
+
+export interface SubtitleTrackDTO {
+  index: number;
+  codec: string;
+  language?: string;
+  title?: string;
+  is_default: boolean;
+  is_forced: boolean;
+  is_external: boolean;
+  blob_key?: string;
+  url?: string;
+}
+
+export interface MarkerDTO {
+  kind: string;
+  start_ms: number;
+  end_ms: number;
+  title?: string;
+  source?: string;
+}
+
 export interface PlaybackSessionRequest {
   item_id: number;
   version_id?: number;
-  audio_stream_index?: number;
-  subtitle_stream_index?: number;
-  capability: ClientCapability;
+  asset_id?: number;
+  preferred_audio_idx?: number;
+  preferred_sub_idx?: number;
+  start_position_ms?: number;
+  client: ClientCapability;
 }
 
 export interface PlaybackSessionResponse {
   session_id: number;
+  item_id: number;
   asset_id: number;
-  tier: 'direct_play' | 'cmaf_remux' | 'demuxed_hybrid' | 'window_transcode';
+  media_revision: number;
+  tier: DeliveryTier;
   profile_hash: string;
   stream_url: string;
-  resume_position_ms: number;
-  duration_ms: number;
   ticket: string;
-  ticket_expires_unix: number;
+  expires_at_unix_ms: number;
+  duration_ms: number;
+  position_ms: number;
+  grid_duration_ms: number;
+  selected_audio_idx: number;
+  selected_sub_idx: number;
+  subtitle_delivery: SubtitleDelivery;
+  transcode_reason?: string;
+  audio_tracks: AudioTrackDTO[];
+  subtitle_tracks: SubtitleTrackDTO[];
+  markers: MarkerDTO[];
+}
+
+export interface PlaybackProgressRequest {
+  item_id: number;
+  asset_id?: number;
+  tier?: string;
+  position_ms: number;
+  paused?: boolean;
+}
+
+export interface PlaybackStopRequest {
+  item_id: number;
+  position_ms: number;
+  duration_ms?: number;
+}
+
+export interface PlaystateResponse {
+  item_id: number;
+  watched: boolean;
+  position_ms: number;
+  play_count: number;
+  favorite: boolean;
+  last_played_unix: number;
+}
+
+export interface BrowseLibraryOptions {
+  kind?: ItemKind;
+  sort_by?: SortField;
+  desc?: boolean;
+  offset?: number;
+  limit?: number;
+}
+
+export interface SearchOptions {
+  kinds?: ItemKind[];
+  limit?: number;
+}
+
+export class NativeApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = 'NativeApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+interface RequestOptions {
+  signal?: AbortSignal;
+  anonymous?: boolean;
 }
 
 export class GobyNativeClient {
-  private readonly baseUrl: string;
-  private token: string | null = null;
+  protected readonly baseUrl: string;
+  protected token: string | null = null;
+  private onUnauthorized?: () => void;
 
-  constructor(baseUrl = '') {
+  constructor(baseUrl = '', onUnauthorized?: () => void) {
     this.baseUrl = baseUrl.replace(/\/+$/, '');
+    this.onUnauthorized = onUnauthorized;
   }
 
   setToken(token: string | null): void {
     this.token = token;
   }
 
+  getToken(): string | null {
+    return this.token;
+  }
+
+  setUnauthorizedHandler(handler: (() => void) | undefined): void {
+    this.onUnauthorized = handler;
+  }
+
   blobUrl(blobKey: string, ticket?: string): string {
-    const base = `${this.baseUrl}/media/v1/blobs/${encodeURIComponent(blobKey)}`;
+    const cleanKey = blobKey.trim();
+    if (!cleanKey) return '';
+    const base = `${this.baseUrl}/media/v1/blobs/${encodeURIComponent(cleanKey)}`;
     return ticket ? `${base}?ticket=${encodeURIComponent(ticket)}` : base;
   }
 
-  async login(username: string, password: string, clientName = 'goby-web-player', deviceId = 'web'): Promise<LoginResponse> {
-    const res = await this.request<LoginResponse>('POST', '/api/v1/auth/login', {
-      username,
-      password,
-      client_name: clientName,
-      device_id: deviceId,
-    });
-    this.token = res.token;
+  resolveMediaUrl(rawUrl: string): string {
+    const trimmed = rawUrl.trim();
+    if (!trimmed) return '';
+    if (trimmed.startsWith('/media/v1/')) {
+      return `${this.baseUrl}${trimmed}`;
+    }
+    if (this.baseUrl) {
+      const parsed = new URL(trimmed, this.baseUrl);
+      const expected = new URL(this.baseUrl);
+      if (parsed.origin !== expected.origin || !parsed.pathname.startsWith('/media/v1/')) {
+        throw new NativeApiError(0, 'untrusted_media_url', 'Media URL must stay on /media/v1/ at the configured origin.');
+      }
+      return parsed.href;
+    }
+    throw new NativeApiError(0, 'untrusted_media_url', 'Media URL must be an origin-relative /media/v1/ path.');
+  }
+
+  async login(
+    username: string,
+    password: string,
+    clientName = 'goby-web-player',
+    deviceId = 'web',
+    signal?: AbortSignal,
+  ): Promise<LoginResponse> {
+    const res = await this.request<LoginResponse>(
+      'POST',
+      '/api/v1/auth/login',
+      {
+        username,
+        password,
+        client_name: clientName,
+        device_id: deviceId,
+      },
+      { signal, anonymous: true },
+    );
+    this.token = res.access_token;
     return res;
   }
 
-  async logout(): Promise<void> {
-    await this.request<void>('POST', '/api/v1/auth/logout');
-    this.token = null;
+  async logout(signal?: AbortSignal): Promise<void> {
+    try {
+      if (this.token) {
+        await this.request<void>('POST', '/api/v1/auth/logout', undefined, { signal });
+      }
+    } finally {
+      this.token = null;
+    }
   }
 
-  async getHome(limit = 16): Promise<HomeResponse> {
-    return this.request<HomeResponse>('GET', `/api/v1/home?limit=${encodeURIComponent(String(limit))}`);
+  async getMe(signal?: AbortSignal): Promise<MeResponse> {
+    return this.request<MeResponse>('GET', '/api/v1/auth/me', undefined, { signal });
+  }
+
+  async getHome(limit = 20, signal?: AbortSignal): Promise<HomeResponse> {
+    const params = new URLSearchParams({ limit: String(limit) });
+    return this.request<HomeResponse>('GET', `/api/v1/home?${params.toString()}`, undefined, { signal });
   }
 
   async browseLibrary(
     libraryId: number,
-    opts: { kind?: string; sort?: string; desc?: boolean; offset?: number; limit?: number } = {},
-  ): Promise<{ items: ItemSummary[]; total: number }> {
+    opts: BrowseLibraryOptions = {},
+    signal?: AbortSignal,
+  ): Promise<ItemPageResponse> {
     const params = new URLSearchParams();
     if (opts.kind) params.set('kind', opts.kind);
-    if (opts.sort) params.set('sort', opts.sort);
+    if (opts.sort_by) params.set('sort_by', opts.sort_by);
     if (opts.desc !== undefined) params.set('desc', String(opts.desc));
     if (opts.offset !== undefined) params.set('offset', String(opts.offset));
     if (opts.limit !== undefined) params.set('limit', String(opts.limit));
     const qs = params.toString();
-    return this.request('GET', `/api/v1/libraries/${libraryId}/items${qs ? `?${qs}` : ''}`);
-  }
-
-  async search(query: string, limit = 24): Promise<{ items: ItemSummary[] }> {
-    return this.request('GET', `/api/v1/search?q=${encodeURIComponent(query)}&limit=${limit}`);
-  }
-
-  async startPlaybackSession(req: PlaybackSessionRequest): Promise<PlaybackSessionResponse> {
-    return this.request<PlaybackSessionResponse>('POST', '/api/v1/playback/sessions', req);
-  }
-
-  async reportProgress(payload: {
-    session_id: number;
-    item_id: number;
-    asset_id: number;
-    tier: string;
-    position_ms: number;
-    paused: boolean;
-  }): Promise<void> {
-    await this.request<void>('POST', '/api/v1/playback/progress', payload);
-  }
-
-  async reportStop(payload: {
-    session_id: number;
-    item_id: number;
-    position_ms: number;
-    duration_ms: number;
-  }): Promise<void> {
-    await this.request<void>('POST', '/api/v1/playback/stop', payload);
-  }
-
-  async setWatched(itemId: number, watched: boolean): Promise<void> {
-    await this.request<void>('POST', `/api/v1/items/${itemId}/watched`, { watched });
-  }
-
-  async setFavorite(itemId: number, favorite: boolean): Promise<void> {
-    await this.request<void>('POST', `/api/v1/items/${itemId}/favorite`, { favorite });
-  }
-
-  // Admin API v1 surface (requires admin role Bearer token).
-  async adminTriggerScan(libraryId: number): Promise<void> {
-    await this.request<void>('POST', `/admin/v1/libraries/${libraryId}/scan`);
-  }
-
-  async adminExportMetadata(itemId: number, format: 'goby' | 'emby_nfo' | 'plex' = 'goby'): Promise<string> {
-    const headers: Record<string, string> = {};
-    if (this.token) headers.Authorization = `Bearer ${this.token}`;
-    const resp = await fetch(
-      `${this.baseUrl}/admin/v1/items/${itemId}/metadata/export?format=${encodeURIComponent(format)}`,
-      { headers },
+    return this.request<ItemPageResponse>(
+      'GET',
+      `/api/v1/libraries/${encodeURIComponent(String(libraryId))}/items${qs ? `?${qs}` : ''}`,
+      undefined,
+      { signal },
     );
-    if (!resp.ok) {
-      throw new Error(`HTTP ${resp.status}`);
-    }
-    return resp.text();
   }
 
-  private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  async getSeriesSeasons(seriesId: number, signal?: AbortSignal): Promise<ItemListResponse> {
+    return this.request<ItemListResponse>(
+      'GET',
+      `/api/v1/series/${encodeURIComponent(String(seriesId))}/seasons`,
+      undefined,
+      { signal },
+    );
+  }
+
+  async getSeriesEpisodes(
+    seriesId: number,
+    seasonId?: number,
+    signal?: AbortSignal,
+  ): Promise<ItemListResponse> {
+    const qs = seasonId && seasonId > 0 ? `?season_id=${encodeURIComponent(String(seasonId))}` : '';
+    return this.request<ItemListResponse>(
+      'GET',
+      `/api/v1/series/${encodeURIComponent(String(seriesId))}/episodes${qs}`,
+      undefined,
+      { signal },
+    );
+  }
+
+  async getItem(itemId: number, signal?: AbortSignal): Promise<ItemDetail> {
+    return this.request<ItemDetail>(
+      'GET',
+      `/api/v1/items/${encodeURIComponent(String(itemId))}`,
+      undefined,
+      { signal },
+    );
+  }
+
+  async search(query: string, opts: SearchOptions = {}, signal?: AbortSignal): Promise<ItemListResponse> {
+    const params = new URLSearchParams({ q: query });
+    if (opts.limit !== undefined) {
+      params.set('limit', String(opts.limit));
+    }
+    if (opts.kinds && opts.kinds.length > 0) {
+      params.set('kinds', opts.kinds.join(','));
+    }
+    return this.request<ItemListResponse>('GET', `/api/v1/search?${params.toString()}`, undefined, { signal });
+  }
+
+  async getPlaybackCapabilities(signal?: AbortSignal): Promise<CapabilitiesResponse> {
+    return this.request<CapabilitiesResponse>('GET', '/api/v1/playback/capabilities', undefined, { signal });
+  }
+
+  async startPlaybackSession(
+    req: PlaybackSessionRequest,
+    signal?: AbortSignal,
+  ): Promise<PlaybackSessionResponse> {
+    return this.request<PlaybackSessionResponse>('POST', '/api/v1/playback/sessions', req, { signal });
+  }
+
+  async reportProgress(payload: PlaybackProgressRequest, signal?: AbortSignal): Promise<void> {
+    await this.request<void>('POST', '/api/v1/playback/progress', payload, { signal });
+  }
+
+  async reportStop(payload: PlaybackStopRequest, signal?: AbortSignal): Promise<PlaystateResponse> {
+    return this.request<PlaystateResponse>('POST', '/api/v1/playback/stop', payload, { signal });
+  }
+
+  async setWatched(itemId: number, watched: boolean, signal?: AbortSignal): Promise<PlaystateResponse> {
+    return this.request<PlaystateResponse>(
+      'POST',
+      `/api/v1/items/${encodeURIComponent(String(itemId))}/watched`,
+      { watched },
+      { signal },
+    );
+  }
+
+  async setFavorite(itemId: number, favorite: boolean, signal?: AbortSignal): Promise<PlaystateResponse> {
+    return this.request<PlaystateResponse>(
+      'POST',
+      `/api/v1/items/${encodeURIComponent(String(itemId))}/favorite`,
+      { favorite },
+      { signal },
+    );
+  }
+
+  protected async request<T>(
+    method: string,
+    path: string,
+    body?: unknown,
+    options: RequestOptions = {},
+  ): Promise<T> {
     const headers: Record<string, string> = { Accept: 'application/json' };
-    if (this.token) {
+    if (!options.anonymous && this.token) {
       headers.Authorization = `Bearer ${this.token}`;
     }
     if (body !== undefined) {
@@ -215,13 +568,61 @@ export class GobyNativeClient {
       method,
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: options.signal,
+      credentials: 'omit',
+      cache: 'no-store',
     });
     if (!resp.ok) {
-      throw new Error(`HTTP ${resp.status}: ${await resp.text()}`);
+      let code = 'http_error';
+      let message = `HTTP ${resp.status}`;
+      try {
+        const text = await resp.text();
+        if (text) {
+          const parsed = JSON.parse(text) as { error?: { code?: string; message?: string } };
+          if (parsed?.error?.code) code = parsed.error.code;
+          if (parsed?.error?.message) message = parsed.error.message;
+          else message = text;
+        }
+      } catch {
+        // Keep HTTP status fallback when error payload is non-JSON.
+      }
+      if (resp.status === 401 && !options.anonymous) {
+        this.onUnauthorized?.();
+      }
+      throw new NativeApiError(resp.status, code, message);
     }
     if (resp.status === 204) {
       return undefined as T;
     }
     return (await resp.json()) as T;
+  }
+}
+
+// Separate Admin API v1 client so consumer bundles tree-shake admin routes cleanly.
+export class GobyAdminClient extends GobyNativeClient {
+  async adminTriggerScan(libraryId: number, signal?: AbortSignal): Promise<void> {
+    await this.request<void>(
+      'POST',
+      `/admin/v1/libraries/${encodeURIComponent(String(libraryId))}/scan`,
+      undefined,
+      { signal },
+    );
+  }
+
+  async adminExportMetadata(
+    itemId: number,
+    format: 'goby' | 'emby_nfo' | 'plex' = 'goby',
+    signal?: AbortSignal,
+  ): Promise<string> {
+    const headers: Record<string, string> = {};
+    if (this.token) headers.Authorization = `Bearer ${this.token}`;
+    const resp = await fetch(
+      `${this.baseUrl}/admin/v1/items/${encodeURIComponent(String(itemId))}/metadata/export?format=${encodeURIComponent(format)}`,
+      { headers, signal, credentials: 'omit', cache: 'no-store' },
+    );
+    if (!resp.ok) {
+      throw new NativeApiError(resp.status, 'http_error', `HTTP ${resp.status}`);
+    }
+    return resp.text();
   }
 }

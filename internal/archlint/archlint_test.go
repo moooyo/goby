@@ -570,10 +570,10 @@ func TestNoNASPathsInTestsOrScripts(t *testing.T) {
 }
 
 // TestMigrationManifestAndNaming enforces consecutive 4-digit SQL migration
-// versions and conservative ASCII identifiers (previously documented in prose).
+// versions and conservative ASCII identifiers.
 func TestMigrationManifestAndNaming(t *testing.T) {
 	root := repoRoot(t)
-	migDir := filepath.Join(root, "internal", "database", "migrations")
+	migDir := filepath.Join(root, "internal", "platform", "pg", "migrations")
 	entries, err := os.ReadDir(migDir)
 	if err != nil {
 		t.Fatalf("readdir %s: %v", migDir, err)
@@ -609,7 +609,7 @@ func TestMigrationManifestAndNaming(t *testing.T) {
 		}
 	}
 	if maxVer == 0 {
-		t.Fatal("no SQL migrations found in internal/database/migrations")
+		t.Fatal("no SQL migrations found in internal/platform/pg/migrations")
 	}
 	for v := 1; v <= maxVer; v++ {
 		if _, ok := seen[v]; !ok {
@@ -722,7 +722,10 @@ func TestPlayerIsolationAndSafety(t *testing.T) {
 			return
 		}
 		if strings.Contains(text, "/admin/v1") {
-			t.Errorf("%s references /admin/v1; consumer player must use /emby APIs only", rel)
+			t.Errorf("%s references /admin/v1; consumer player must use /api/v1 and /media/v1 only", rel)
+		}
+		if !strings.HasSuffix(rel, ".test.ts") && !strings.HasSuffix(rel, ".test.tsx") && strings.Contains(lower, "/emby/") {
+			t.Errorf("%s references /emby/; consumer player must be 100%% protocol-neutral (/api/v1 + /media/v1)", rel)
 		}
 		if adminImportRe.MatchString(text) {
 			t.Errorf("%s imports from web/admin; keep player and admin frontends decoupled", rel)
@@ -805,6 +808,7 @@ func TestPlayerNginxProxyContract(t *testing.T) {
 		"proxy_set_header Range $http_range;",
 		"proxy_set_header If-Range $http_if_range;",
 		"api/v1(?:/|$)",
+		"media/v1(?:/|$)",
 	}
 	for _, dir := range requiredDirectives {
 		if !strings.Contains(text, dir) {

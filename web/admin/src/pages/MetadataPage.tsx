@@ -1,0 +1,663 @@
+import { useState } from 'react';
+import type { ChangeEvent, FormEvent } from 'react';
+import {
+  AdminApiError,
+  LOCKABLE_METADATA_FIELDS,
+} from '../api/adminClient';
+import type {
+  AdminClient,
+  CanonicalKind,
+  CanonicalMetadata,
+  MetadataDocument,
+  MetadataFormat,
+} from '../api/adminClient';
+
+export interface MetadataPageProps {
+  client: AdminClient;
+  onUnauthorized: () => void;
+}
+
+const ITEM_KINDS: ReadonlyArray<CanonicalKind> = [
+  'movie',
+  'series',
+  'season',
+  'episode',
+  'album',
+  'track',
+  'other',
+];
+
+const CODEC_FORMATS: ReadonlyArray<{ id: MetadataFormat; label: string; ext: string }> = [
+  { id: 'goby', label: 'Goby Canonical JSON (goby.meta.v1)', ext: '.goby.json' },
+  { id: 'emby_nfo', label: 'NFO XML Codec (emby_nfo)', ext: '.nfo' },
+  { id: 'plex', label: 'Plex Metadata Codec (plex)', ext: '.plex.json' },
+];
+
+function listToCsv(values?: string[]): string {
+  return (values ?? []).join(', ');
+}
+
+function csvToList(raw: string): string[] {
+  return raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+}
+
+function formatExternalIds(ids?: Record<string, string>): string {
+  if (!ids) {
+    return '';
+  }
+  return Object.entries(ids)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `${k}=${v}`)
+    .join('\n');
+}
+
+function parseExternalIds(raw: string): Record<string, string> | undefined {
+  const out: Record<string, string> = {};
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      continue;
+    }
+    const eq = trimmed.indexOf('=');
+    if (eq <= 0) {
+      continue;
+    }
+    const key = trimmed.slice(0, eq).trim();
+    const value = trimmed.slice(eq + 1).trim();
+    if (key && value) {
+      out[key] = value;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
+  const [itemIdInput, setItemIdInput] = useState('1');
+  const [loadedDoc, setLoadedDoc] = useState<MetadataDocument | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  // Editable form state synced from loadedDoc
+  const [kind, setKind] = useState<CanonicalKind>('movie');
+  const [title, setTitle] = useState('');
+  const [sortTitle, setSortTitle] = useState('');
+  const [originalTitle, setOriginalTitle] = useState('');
+  const [tagline, setTagline] = useState('');
+  const [overview, setOverview] = useState('');
+  const [releaseYear, setReleaseYear] = useState('');
+  const [premiereDate, setPremiereDate] = useState('');
+  const [parentalRating, setParentalRating] = useState('');
+  const [communityRating, setCommunityRating] = useState('');
+  const [genresCsv, setGenresCsv] = useState('');
+  const [tagsCsv, setTagsCsv] = useState('');
+  const [studiosCsv, setStudiosCsv] = useState('');
+  const [externalIdsText, setExternalIdsText] = useState('');
+  const [lockedFields, setLockedFields] = useState<string[]>([]);
+
+  // Import/export controls
+  const [importFormat, setImportFormat] = useState<MetadataFormat>('goby');
+  const [importPayload, setImportPayload] = useState('');
+  const [importing, setImporting] = useState(false);
+  const [exportFormat, setExportFormat] = useState<MetadataFormat>('goby');
+  const [exportOutput, setExportOutput] = useState('');
+  const [exportContentType, setExportContentType] = useState('');
+  const [exporting, setExporting] = useState(false);
+
+  function hydrateEditor(doc: MetadataDocument) {
+    setLoadedDoc(doc);
+    const meta = doc.metadata;
+    setKind((meta.kind as CanonicalKind) || 'movie');
+    setTitle(meta.title ?? '');
+    setSortTitle(meta.sort_title ?? '');
+    setOriginalTitle(meta.original_title ?? '');
+    setTagline(meta.tagline ?? '');
+    setOverview(meta.overview ?? '');
+    setReleaseYear(meta.release_year ? String(meta.release_year) : '');
+    setPremiereDate(meta.premiere_date ?? '');
+    setParentalRating(meta.parental_rating ?? '');
+    setCommunityRating(
+      meta.community_rating !== undefined && meta.community_rating !== 0
+        ? String(meta.community_rating)
+        : '',
+    );
+    setGenresCsv(listToCsv(meta.genres));
+    setTagsCsv(listToCsv(meta.tags));
+    setStudiosCsv(listToCsv(meta.studios));
+    setExternalIdsText(formatExternalIds(meta.external_ids));
+    setLockedFields(doc.locked_fields ?? []);
+  }
+
+  function parseItemId(): number | null {
+    const id = Number.parseInt(itemIdInput.trim(), 10);
+    if (!Number.isSafeInteger(id) || id <= 0) {
+      setError('Enter a valid positive integer item ID.');
+      return null;
+    }
+    return id;
+  }
+
+  async function handleLoadItem(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const itemId = parseItemId();
+    if (itemId === null) {
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const doc = await client.getItemMetadata(itemId);
+      hydrateEditor(doc);
+      setNotice(`Loaded canonical metadata for item #${doc.item_id}.`);
+    } catch (err: unknown) {
+      if (err instanceof AdminApiError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      setError(err instanceof Error ? err.message : 'Failed to load item metadata.');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  function toggleLock(field: string) {
+    setLockedFields((prev) =>
+      prev.includes(field) ? prev.filter((f) => f !== field) : [...prev, field],
+    );
+  }
+
+  async function handleSaveMetadata(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const itemId = loadedDoc?.item_id ?? parseItemId();
+    if (itemId === null) {
+      return;
+    }
+
+    const parsedYear = releaseYear.trim() ? Number.parseInt(releaseYear.trim(), 10) : undefined;
+    if (parsedYear !== undefined && (!Number.isFinite(parsedYear) || parsedYear < 0)) {
+      setError('Release year must be a valid non-negative integer.');
+      return;
+    }
+    const parsedRating = communityRating.trim()
+      ? Number.parseFloat(communityRating.trim())
+      : undefined;
+    if (parsedRating !== undefined && !Number.isFinite(parsedRating)) {
+      setError('Community rating must be a valid number.');
+      return;
+    }
+
+    const base = loadedDoc?.metadata;
+    const nextMeta: CanonicalMetadata = {
+      ...(base ?? {}),
+      format: 'goby.meta.v1',
+      version: 1,
+      kind,
+      title: title.trim() || undefined,
+      sort_title: sortTitle.trim() || undefined,
+      original_title: originalTitle.trim() || undefined,
+      tagline: tagline.trim() || undefined,
+      overview: overview.trim() || undefined,
+      release_year: parsedYear,
+      premiere_date: premiereDate.trim() || undefined,
+      parental_rating: parentalRating.trim() || undefined,
+      community_rating: parsedRating,
+      genres: csvToList(genresCsv),
+      tags: csvToList(tagsCsv),
+      studios: csvToList(studiosCsv),
+      external_ids: parseExternalIds(externalIdsText),
+    };
+
+    setSaving(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const updated = await client.updateItemMetadata(itemId, {
+        metadata: nextMeta,
+        lock_fields: lockedFields,
+      });
+      hydrateEditor(updated);
+      setNotice(
+        `Saved goby.meta.v1 metadata for item #${updated.item_id} (${updated.locked_fields.length} locked fields).`,
+      );
+    } catch (err: unknown) {
+      if (err instanceof AdminApiError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      setError(err instanceof Error ? err.message : 'Failed to save item metadata.');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleImport(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const itemId = loadedDoc?.item_id ?? parseItemId();
+    if (itemId === null) {
+      return;
+    }
+    if (!importPayload.trim()) {
+      setError('Paste or upload a metadata payload to import.');
+      return;
+    }
+    setImporting(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const updated = await client.importItemMetadata(itemId, importFormat, importPayload);
+      hydrateEditor(updated);
+      setNotice(
+        `Imported ${importFormat} metadata into item #${updated.item_id} (preserving ${updated.locked_fields.length} locked fields).`,
+      );
+    } catch (err: unknown) {
+      if (err instanceof AdminApiError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      setError(err instanceof Error ? err.message : 'Failed to import metadata.');
+    } finally {
+      setImporting(false);
+    }
+  }
+
+  async function handleImportFile(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    if (!file) {
+      return;
+    }
+    const text = await file.text();
+    setImportPayload(text);
+  }
+
+  async function handleExport() {
+    const itemId = loadedDoc?.item_id ?? parseItemId();
+    if (itemId === null) {
+      return;
+    }
+    setExporting(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await client.exportItemMetadata(itemId, exportFormat);
+      setExportOutput(result.body);
+      setExportContentType(result.contentType);
+      setNotice(`Exported item #${itemId} as ${exportFormat}.`);
+    } catch (err: unknown) {
+      if (err instanceof AdminApiError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      setError(err instanceof Error ? err.message : 'Failed to export metadata.');
+    } finally {
+      setExporting(false);
+    }
+  }
+
+  function handleDownloadExport() {
+    if (!exportOutput) {
+      return;
+    }
+    const itemId = loadedDoc?.item_id ?? itemIdInput.trim();
+    const spec = CODEC_FORMATS.find((f) => f.id === exportFormat);
+    const filename = `item-${itemId}${spec?.ext ?? '.txt'}`;
+    const blob = new Blob([exportOutput], { type: exportContentType || 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  return (
+    <section className="page">
+      <header className="page-header">
+        <div>
+          <h1 className="page-title">Canonical Metadata (goby.meta.v1)</h1>
+          <p className="page-subtitle">
+            Inspect, edit, field-lock, and import/export item metadata using the <code>goby</code>, <code>emby_nfo</code>, and <code>plex</code> codecs.
+          </p>
+        </div>
+      </header>
+
+      {error && <div className="alert alert-err" role="alert">{error}</div>}
+      {notice && <div className="alert alert-ok" role="status">{notice}</div>}
+
+      <div className="panel">
+        <form className="inline-form" onSubmit={handleLoadItem}>
+          <div className="field">
+            <label htmlFor="meta-item-id">Catalog Item ID</label>
+            <input
+              id="meta-item-id"
+              type="number"
+              min={1}
+              step={1}
+              value={itemIdInput}
+              onChange={(e) => setItemIdInput(e.target.value)}
+              required
+            />
+          </div>
+          <button type="submit" className="btn btn-primary" disabled={loading}>
+            {loading ? 'Loading...' : 'Load Metadata'}
+          </button>
+          {loadedDoc && (
+            <span className="muted-mono">
+              Loaded item #{loadedDoc.item_id} · schema {loadedDoc.metadata.format || 'goby.meta.v1'} v{loadedDoc.metadata.version || 1}
+            </span>
+          )}
+        </form>
+      </div>
+
+      <div className="panel">
+        <div className="panel-header">
+          <div>
+            <h2 className="panel-title">Canonical Fields & Lock Controls</h2>
+            <p className="panel-subtitle">
+              Locked fields are preserved verbatim whenever sidecars or external codecs are imported.
+            </p>
+          </div>
+        </div>
+
+        <form className="form-grid" onSubmit={handleSaveMetadata}>
+          <div className="field">
+            <label htmlFor="meta-kind">Kind</label>
+            <select
+              id="meta-kind"
+              value={kind}
+              onChange={(e) => setKind(e.target.value as CanonicalKind)}
+            >
+              {ITEM_KINDS.map((k) => (
+                <option key={k} value={k}>
+                  {k}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="field">
+            <label htmlFor="meta-title">Title</label>
+            <input
+              id="meta-title"
+              type="text"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+            />
+          </div>
+
+          <div className="field">
+            <label htmlFor="meta-sort-title">Sort Title</label>
+            <input
+              id="meta-sort-title"
+              type="text"
+              value={sortTitle}
+              onChange={(e) => setSortTitle(e.target.value)}
+            />
+          </div>
+
+          <div className="field">
+            <label htmlFor="meta-original-title">Original Title</label>
+            <input
+              id="meta-original-title"
+              type="text"
+              value={originalTitle}
+              onChange={(e) => setOriginalTitle(e.target.value)}
+            />
+          </div>
+
+          <div className="field">
+            <label htmlFor="meta-release-year">Release Year</label>
+            <input
+              id="meta-release-year"
+              type="number"
+              min={0}
+              step={1}
+              value={releaseYear}
+              onChange={(e) => setReleaseYear(e.target.value)}
+            />
+          </div>
+
+          <div className="field">
+            <label htmlFor="meta-premiere-date">Premiere Date (YYYY-MM-DD)</label>
+            <input
+              id="meta-premiere-date"
+              type="text"
+              placeholder="2024-05-10"
+              value={premiereDate}
+              onChange={(e) => setPremiereDate(e.target.value)}
+            />
+          </div>
+
+          <div className="field">
+            <label htmlFor="meta-parental">Parental Rating</label>
+            <input
+              id="meta-parental"
+              type="text"
+              placeholder="PG-13"
+              value={parentalRating}
+              onChange={(e) => setParentalRating(e.target.value)}
+            />
+          </div>
+
+          <div className="field">
+            <label htmlFor="meta-community-rating">Community Rating</label>
+            <input
+              id="meta-community-rating"
+              type="number"
+              step="0.1"
+              min={0}
+              max={10}
+              value={communityRating}
+              onChange={(e) => setCommunityRating(e.target.value)}
+            />
+          </div>
+
+          <div className="field field-wide">
+            <label htmlFor="meta-tagline">Tagline</label>
+            <input
+              id="meta-tagline"
+              type="text"
+              value={tagline}
+              onChange={(e) => setTagline(e.target.value)}
+            />
+          </div>
+
+          <div className="field field-wide">
+            <label htmlFor="meta-overview">Overview</label>
+            <textarea
+              id="meta-overview"
+              rows={4}
+              value={overview}
+              onChange={(e) => setOverview(e.target.value)}
+            />
+          </div>
+
+          <div className="field">
+            <label htmlFor="meta-genres">Genres (comma-separated)</label>
+            <input
+              id="meta-genres"
+              type="text"
+              value={genresCsv}
+              onChange={(e) => setGenresCsv(e.target.value)}
+            />
+          </div>
+
+          <div className="field">
+            <label htmlFor="meta-tags">Tags (comma-separated)</label>
+            <input
+              id="meta-tags"
+              type="text"
+              value={tagsCsv}
+              onChange={(e) => setTagsCsv(e.target.value)}
+            />
+          </div>
+
+          <div className="field">
+            <label htmlFor="meta-studios">Studios (comma-separated)</label>
+            <input
+              id="meta-studios"
+              type="text"
+              value={studiosCsv}
+              onChange={(e) => setStudiosCsv(e.target.value)}
+            />
+          </div>
+
+          <div className="field">
+            <label htmlFor="meta-external-ids">External IDs (one key=value per line)</label>
+            <textarea
+              id="meta-external-ids"
+              rows={3}
+              placeholder={'tmdb=12345\nimdb=tt0133093'}
+              value={externalIdsText}
+              onChange={(e) => setExternalIdsText(e.target.value)}
+            />
+          </div>
+
+          <div className="field field-wide">
+            <span className="field-group-label">Locked Fields ({lockedFields.length})</span>
+            <div className="lock-grid">
+              {LOCKABLE_METADATA_FIELDS.map((fieldName) => {
+                const isLocked = lockedFields.includes(fieldName);
+                return (
+                  <button
+                    key={fieldName}
+                    type="button"
+                    className={`lock-chip${isLocked ? ' is-locked' : ''}`}
+                    aria-pressed={isLocked}
+                    onClick={() => toggleLock(fieldName)}
+                  >
+                    <span>{isLocked ? 'Locked' : 'Open'}</span>
+                    <code>{fieldName}</code>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="form-actions field-wide">
+            <button type="submit" className="btn btn-primary" disabled={saving}>
+              {saving ? 'Saving...' : 'Save Canonical Metadata'}
+            </button>
+          </div>
+        </form>
+      </div>
+
+      <div className="split-grid">
+        <div className="panel">
+          <div className="panel-header">
+            <div>
+              <h2 className="panel-title">Import via Codec</h2>
+              <p className="panel-subtitle">
+                <code>POST /admin/v1/items/&#123;id&#125;/metadata/import?format=...</code>
+              </p>
+            </div>
+          </div>
+
+          <form className="form-stack" onSubmit={handleImport}>
+            <div className="field">
+              <label htmlFor="import-format">Source Format</label>
+              <select
+                id="import-format"
+                value={importFormat}
+                onChange={(e) => setImportFormat(e.target.value as MetadataFormat)}
+              >
+                {CODEC_FORMATS.map((fmt) => (
+                  <option key={fmt.id} value={fmt.id}>
+                    {fmt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="field">
+              <label htmlFor="import-file">Load from file (optional)</label>
+              <input
+                id="import-file"
+                type="file"
+                accept=".json,.nfo,.xml,.txt"
+                onChange={(e) => void handleImportFile(e)}
+              />
+            </div>
+
+            <div className="field">
+              <label htmlFor="import-payload">Payload</label>
+              <textarea
+                id="import-payload"
+                rows={8}
+                className="mono"
+                placeholder="Paste goby.meta.v1 JSON, NFO XML, or Plex JSON..."
+                value={importPayload}
+                onChange={(e) => setImportPayload(e.target.value)}
+              />
+            </div>
+
+            <button type="submit" className="btn btn-primary" disabled={importing}>
+              {importing ? 'Importing...' : `Import (${importFormat})`}
+            </button>
+          </form>
+        </div>
+
+        <div className="panel">
+          <div className="panel-header">
+            <div>
+              <h2 className="panel-title">Export via Codec</h2>
+              <p className="panel-subtitle">
+                <code>GET /admin/v1/items/&#123;id&#125;/metadata/export?format=...</code>
+              </p>
+            </div>
+          </div>
+
+          <div className="form-stack">
+            <div className="field">
+              <label htmlFor="export-format">Target Format</label>
+              <select
+                id="export-format"
+                value={exportFormat}
+                onChange={(e) => setExportFormat(e.target.value as MetadataFormat)}
+              >
+                {CODEC_FORMATS.map((fmt) => (
+                  <option key={fmt.id} value={fmt.id}>
+                    {fmt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="action-row">
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => void handleExport()}
+                disabled={exporting}
+              >
+                {exporting ? 'Exporting...' : `Export (${exportFormat})`}
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                disabled={!exportOutput}
+                onClick={handleDownloadExport}
+              >
+                Download File
+              </button>
+            </div>
+
+            {exportContentType && (
+              <div className="muted-mono">Content-Type: {exportContentType}</div>
+            )}
+
+            <pre className="code-viewer code-viewer-sm">
+              {exportOutput || 'Select a format and click Export to preview encoded output.'}
+            </pre>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}

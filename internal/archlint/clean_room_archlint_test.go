@@ -184,7 +184,7 @@ func TestCleanRoomArchitectureGuardrails(t *testing.T) {
 func walkCleanRoomGoFiles(t *testing.T, root string, fn func(relPath string, fset *token.FileSet, file *ast.File, lineCount int)) {
 	t.Helper()
 	roots := append([]string{}, cleanRoomTopDirs...)
-	roots = append(roots, "cmd/goby-next", "cmd/goby-worker-next")
+	roots = append(roots, "cmd/goby", "cmd/goby-worker")
 	for _, relDir := range roots {
 		base := filepath.Join(root, relDir)
 		if _, err := os.Stat(base); err != nil {

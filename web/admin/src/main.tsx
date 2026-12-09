@@ -6,14 +6,15 @@ import '@fontsource-variable/noto-sans-sc';
 import '@fontsource/ibm-plex-mono/400.css';
 import '@fontsource/ibm-plex-mono/500.css';
 import { App } from './App';
-import { ErrorBoundary } from './ErrorBoundary';
-import { AdminPreferencesProvider } from './i18n';
 import './styles.css';
 
-ReactDOM.createRoot(document.getElementById('root')!).render(
+const rootEl = document.getElementById('root');
+if (!rootEl) {
+  throw new Error('Missing #root element');
+}
+
+ReactDOM.createRoot(rootEl).render(
   <React.StrictMode>
-    <AdminPreferencesProvider>
-      <ErrorBoundary><App /></ErrorBoundary>
-    </AdminPreferencesProvider>
+    <App />
   </React.StrictMode>,
 );

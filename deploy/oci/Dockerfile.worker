@@ -1,71 +1,18 @@
-# Hardened multi-stage OCI recipe for the standalone stateless Goby remote
-# transcode and media-analysis worker daemon (cmd/goby-worker).
-# Build from the repository root:
-#   docker build -f deploy/oci/Dockerfile.worker .
+# syntax=docker/dockerfile:1.7
+# Hardened rootless OCI image for the stateless Demux-at-Edge goby-worker (RFC v1.2).
+# Holds zero DB drivers, zero media mounts, and zero persistent state.
 
-ARG GO_IMAGE=mirror.gcr.io/library/golang:1.27
-FROM ${GO_IMAGE} AS builder
-ARG TARGETOS=linux
-ARG TARGETARCH=amd64
-
+FROM golang:1.27-bookworm AS builder
 WORKDIR /src
 COPY go.mod go.sum ./
-COPY internal/workerproto ./internal/workerproto
-COPY internal/workerruntime ./internal/workerruntime
+RUN go mod download
 COPY cmd/goby-worker ./cmd/goby-worker
+COPY internal/kernel ./internal/kernel
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/goby-worker ./cmd/goby-worker
 
-RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -trimpath -ldflags="-s -w" -o /out/goby-worker ./cmd/goby-worker
-
-# Match the pinned trixie-slim amd64 manifest and snapshot apt configuration
-# used by deploy/oci/Dockerfile.
-FROM mirror.gcr.io/library/debian@sha256:abc9cb88a5587630d7f915f47b23b0668fe250fbfc6457aa4d52b534c1bbf73f AS runtime
-ARG GOBY_REVISION
-
-RUN rm -f /etc/apt/sources.list /etc/apt/sources.list.d/* \
-    && printf '%s\n' \
-      'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20260915T000000Z trixie main' \
-      'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20260915T000000Z trixie-updates main' \
-      'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/20260915T000000Z trixie-security main' \
-      > /etc/apt/sources.list \
-    && printf '%s\n' \
-      'Acquire::http::Pipeline-Depth "0";' \
-      'Acquire::Retries "2";' \
-      'Acquire::http::Timeout "30";' \
-      > /etc/apt/apt.conf.d/zz-goby-snapshot-fetch \
-    && apt-get update \
-    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      ca-certificates ffmpeg libva2 libva-drm2 passwd \
-    && groupadd --gid 10001 goby \
-    && useradd --uid 10001 --gid 10001 --home-dir /var/lib/goby --no-create-home --shell /usr/sbin/nologin goby \
-    && install -d -m 0700 -o 10001 -g 10001 /var/lib/goby /var/cache/goby /var/cache/goby/worker \
-    && install -d -m 0755 /usr/share/goby \
-    && dpkg-query -W -f='${binary:Package}\t${Version}\t${Architecture}\n' > /usr/share/goby/worker-runtime-packages.tsv \
-    && rm -rf /var/lib/apt/lists/*
-
-COPY --from=builder --chown=0:0 --chmod=0555 /out/goby-worker /usr/local/bin/goby-worker
-
-RUN /usr/bin/ffmpeg -version > /usr/share/goby/worker-ffmpeg-version.txt \
-    && /usr/bin/ffprobe -version > /usr/share/goby/worker-ffprobe-version.txt \
-    && sha256sum /usr/local/bin/goby-worker /usr/bin/ffmpeg /usr/bin/ffprobe \
-      > /usr/share/goby/worker-executables.sha256
-
-ENV GOBY_WORKER_LISTEN_ADDR=:8098 \
-    GOBY_WORKER_FFMPEG=/usr/bin/ffmpeg \
-    GOBY_WORKER_FFPROBE=/usr/bin/ffprobe \
-    GOBY_WORKER_WORK_DIR=/var/cache/goby/worker \
-    GOBY_WORKER_ENCODE_SLOTS=2 \
-    GOBY_WORKER_ANALYSIS_SLOTS=2 \
-    GOBY_WORKER_HEARTBEAT_INTERVAL=10s \
-    XDG_CACHE_HOME=/var/cache/goby
-
-LABEL org.opencontainers.image.title="Goby remote worker" \
-    org.opencontainers.image.source="https://github.com/moooyo/goby" \
-    org.opencontainers.image.revision="$GOBY_REVISION"
-
-WORKDIR /var/lib/goby
+FROM debian:bookworm-slim AS runtime
+RUN groupadd -g 10001 goby && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin goby
+COPY --from=builder /out/goby-worker /usr/local/bin/goby-worker
 USER 10001:10001
-RUN test -x /usr/local/bin/goby-worker && test ! -w /usr/local/bin/goby-worker
-EXPOSE 8098/tcp
-STOPSIGNAL SIGTERM
+EXPOSE 8098
 ENTRYPOINT ["/usr/local/bin/goby-worker"]

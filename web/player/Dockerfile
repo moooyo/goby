@@ -9,7 +9,7 @@ WORKDIR /app/player
 COPY package.json package-lock.json ./
 RUN npm ci
 COPY . .
-RUN if [ -f shared/tokens.css ] && [ ! -f /app/shared/tokens.css ]; then mkdir -p /app/shared && cp shared/tokens.css /app/shared/tokens.css; fi && GOMAXPROCS=2 npm run build && node build-notices.mjs
+RUN if [ -d shared ] && [ ! -f /app/shared/tokens.css ]; then mkdir -p /app/shared && cp -r shared/. /app/shared/; fi && GOMAXPROCS=2 npm run build && node build-notices.mjs
 
 FROM ${NGINX_IMAGE} AS runtime
 ARG GOBY_PLAYER_REVISION=local

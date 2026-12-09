@@ -1,0 +1,929 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/moooyo/goby/internal/core/compute"
+	"github.com/moooyo/goby/internal/core/identity"
+	"github.com/moooyo/goby/internal/core/ingest"
+	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/idcodec"
+	"github.com/moooyo/goby/internal/platform/pg"
+	"github.com/moooyo/goby/internal/platform/storage"
+)
+
+func requirePG17TestURL(t *testing.T) string {
+	t.Helper()
+	u := strings.TrimSpace(os.Getenv("GOBY_PG17_TEST_URL"))
+	if u == "" {
+		t.Skip("set GOBY_PG17_TEST_URL to run real PostgreSQL 17 integration and scale benchmarks")
+	}
+	return u
+}
+
+func resetCleanRoomDB(t *testing.T, ctx context.Context, dbURL string) *pgxpool.Pool {
+	t.Helper()
+	pool, err := pgxpool.New(ctx, dbURL)
+	if err != nil {
+		t.Fatalf("pgxpool.New: %v", err)
+	}
+	if _, err := pool.Exec(ctx, "DROP SCHEMA public CASCADE; CREATE SCHEMA public;"); err != nil {
+		pool.Close()
+		t.Fatalf("reset schema: %v", err)
+	}
+	if err := pg.Migrate(ctx, pool); err != nil {
+		pool.Close()
+		t.Fatalf("pg.Migrate: %v", err)
+	}
+	return pool
+}
+
+// TestPG17TwoNodeE2EAndRealFFmpeg runs a real end-to-end verification against
+// PostgreSQL 17 (with real LISTEN/NOTIFY PGBus, isolated foreground/background
+// pools, and real POSIX storage/CAS blobs) plus real FFmpeg synthetic media
+// across Tier 0 Direct Play, Tier 1 Pure-Go CMAF Remux, Tier 2 Audio-Only
+// FFmpeg CMAF, and Tier 3 4s Deterministic-Grid FFmpeg CMAF.
+func TestPG17TwoNodeE2EAndRealFFmpeg(t *testing.T) {
+	dbURL := requirePG17TestURL(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	adminPool := resetCleanRoomDB(t, ctx, dbURL)
+	defer adminPool.Close()
+
+	mediaRoot := t.TempDir()
+	blobDir := t.TempDir()
+
+	// Create a real media fixture: use real FFmpeg if available to synthesize a
+	// multi-second AV1+AAC MP4 + MKV; otherwise fall back to synthetic MP4 bytes.
+	ffmpegBin := strings.TrimSpace(os.Getenv("GOBY_FFMPEG_BIN"))
+	if ffmpegBin == "" {
+		if p, err := exec.LookPath("ffmpeg"); err == nil {
+			ffmpegBin = p
+		}
+	}
+	movieDir := filepath.Join(mediaRoot, "Alpha Movie (2025)")
+	if err := os.MkdirAll(movieDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	mp4Path := filepath.Join(movieDir, "Alpha Movie (2025) - 1080p.mp4")
+	mkvPath := filepath.Join(movieDir, "Alpha Movie (2025) - 4K.mkv")
+
+	hasRealFFmpeg := false
+	if ffmpegBin != "" {
+		cmd := exec.CommandContext(ctx, ffmpegBin,
+			"-hide_banner", "-loglevel", "error", "-y",
+			"-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=6",
+			"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=6",
+			"-c:v", "libsvtav1", "-preset", "12", "-g", "48",
+			"-c:a", "aac", "-b:a", "128k", "-ac", "2",
+			"-movflags", "+faststart",
+			mp4Path,
+		)
+		if out, err := cmd.CombinedOutput(); err == nil {
+			hasRealFFmpeg = true
+			// Remux a second version as MKV to verify multi-version grouping + MKV probe/remux.
+			cmdMKV := exec.CommandContext(ctx, ffmpegBin,
+				"-hide_banner", "-loglevel", "error", "-y",
+				"-i", mp4Path, "-c", "copy", mkvPath,
+			)
+			if out2, err2 := cmdMKV.CombinedOutput(); err2 != nil {
+				t.Fatalf("ffmpeg mkv remux failed: %v\n%s", err2, string(out2))
+			}
+		} else {
+			t.Logf("ffmpeg libsvtav1 synth unavailable (%v: %s), using minimal synthetic MP4", err, string(out))
+		}
+	}
+	if !hasRealFFmpeg {
+		if err := os.WriteFile(mp4Path, buildSyntheticMP4(t), 0o644); err != nil {
+			t.Fatalf("write synthetic mp4: %v", err)
+		}
+	}
+
+	// Seed one library in real PostgreSQL 17.
+	var libID int64
+	if err := adminPool.QueryRow(ctx, `
+		INSERT INTO libraries (name, kind, storage_uri)
+		VALUES ('Movies', 'movie', $1)
+		RETURNING id`, mediaRoot).Scan(&libID); err != nil {
+		t.Fatalf("insert library: %v", err)
+	}
+
+	ticketSecret := strings.Repeat("t", 32)
+	workerSecret := strings.Repeat("w", 32)
+	cfgA := Config{
+		NodeID:             "pg-node-a",
+		ListenAddr:         "127.0.0.1:0",
+		PlexListenAddr:     "127.0.0.1:0",
+		EnableEmby:         true,
+		EnablePlex:         true,
+		DatabaseURL:        dbURL,
+		TicketSecret:       ticketSecret,
+		WorkerSharedSecret: workerSecret,
+		MediaRoot:          mediaRoot,
+		BlobDir:            blobDir,
+		SegCacheMaxMB:      64,
+		CQRSMaxMB:          64,
+		FFmpegBin:          ffmpegBin,
+	}
+	cfgB := cfgA
+	cfgB.NodeID = "pg-node-b"
+
+	nodeA, err := NewPGNode(ctx, cfgA)
+	if err != nil {
+		t.Fatalf("NewPGNode A: %v", err)
+	}
+	defer func() { _ = nodeA.Close(context.Background()) }()
+	nodeB, err := NewPGNode(ctx, cfgB)
+	if err != nil {
+		t.Fatalf("NewPGNode B: %v", err)
+	}
+	defer func() { _ = nodeB.Close(context.Background()) }()
+
+	// Start background bus/playstate/jobs loops (HTTP served via httptest).
+	nodeA.playstate.Start(ctx)
+	nodeB.playstate.Start(ctx)
+	defer nodeA.playstate.Stop()
+	defer nodeB.playstate.Stop()
+
+	// Create admin and normal user on Node A.
+	yes := true
+	adminUser, err := nodeA.identity.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "admin",
+		Password:         "admin-pass-123",
+		Role:             identity.RoleAdmin,
+		AllowTranscode:   &yes,
+		AllowDownload:    true,
+		AllowedLibraries: []int64{libID},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser admin: %v", err)
+	}
+	viewer, err := nodeA.identity.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "alice",
+		Password:         "alice-pass-123",
+		Role:             identity.RoleUser,
+		AllowTranscode:   &yes,
+		AllowedLibraries: []int64{libID},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser viewer: %v", err)
+	}
+	_ = adminUser
+
+	// Run real read-only ingest scan on Node A against real PG17.
+	posixBE, err := storage.NewPOSIXBackend(mediaRoot)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer posixBE.Close()
+	scanStats, err := nodeA.scanner.ScanLibrary(ctx, ingest.LibraryTarget{
+		LibraryID: libID,
+		Kind:      "movie",
+		Backend:   posixBE,
+	})
+	if err != nil {
+		t.Fatalf("ScanLibrary: %v", err)
+	}
+	t.Logf("PG17 ScanLibrary stats: %+v", scanStats)
+	if scanStats.ProbedNative == 0 || scanStats.Upserted == 0 {
+		t.Fatalf("expected native probes and upserts > 0, got %+v", scanStats)
+	}
+
+	// Refresh CQRS shards on both homogeneous nodes.
+	if err := nodeA.catalog.RefreshAll(ctx); err != nil {
+		t.Fatalf("nodeA.RefreshAll: %v", err)
+	}
+	if err := nodeB.catalog.RefreshAll(ctx); err != nil {
+		t.Fatalf("nodeB.RefreshAll: %v", err)
+	}
+
+	srvA := httptest.NewServer(nodeA.Handler())
+	defer srvA.Close()
+	srvB := httptest.NewServer(nodeB.Handler())
+	defer srvB.Close()
+	plexA := httptest.NewServer(nodeA.PlexHandler())
+	defer plexA.Close()
+
+	// 1. Native login on Node A -> 1-RTT playback session -> serve /media/v1 on Node B (non-sticky HA!).
+	loginToken, sessID := pgTestNativeLogin(t, srvA.URL, "alice", "alice-pass-123")
+	homeResp := pgTestGetJSON(t, srvA.URL+"/api/v1/home", loginToken)
+	latestRaw, _ := homeResp["latest"].([]any)
+	if len(latestRaw) == 0 {
+		t.Fatalf("expected >=1 item in /api/v1/home latest, got %v", homeResp)
+	}
+	firstItem := latestRaw[0].(map[string]any)
+	itemID := int64(firstItem["id"].(float64))
+
+	// Negotiate Tier 1 Pure-Go CMAF Remux on Node A.
+	pbReq := map[string]any{
+		"item_id": itemID,
+		"capability": map[string]any{
+			"containers":      []string{"mp4"},
+			"video_codecs":    []string{"h264", "hevc", "av1"},
+			"audio_codecs":    []string{"aac", "opus"},
+			"prefer_cmaf_hls": true,
+		},
+	}
+	pbResp := pgTestPostJSON(t, srvA.URL+"/api/v1/playback/sessions", loginToken, pbReq)
+	streamURL, _ := pbResp["stream_url"].(string)
+	assetID := int64(pbResp["asset_id"].(float64))
+	if !strings.HasPrefix(streamURL, "/media/v1/") {
+		t.Fatalf("expected /media/v1/ stream_url, got %q (%v)", streamURL, pbResp)
+	}
+
+	// Fetch the signed URL from Node B (different homogeneous node, zero session affinity!).
+	respB, err := http.Get(srvB.URL + streamURL)
+	if err != nil {
+		t.Fatalf("Node B fetch stream: %v", err)
+	}
+	bodyB, _ := io.ReadAll(respB.Body)
+	respB.Body.Close()
+	if respB.StatusCode != http.StatusOK || !strings.Contains(string(bodyB), "#EXTM3U") {
+		t.Fatalf("Node B remux master failed: status=%d body=%s", respB.StatusCode, string(bodyB))
+	}
+
+	// 2. Real Emby PlaybackInfo + in-process stream (zero 302) + Progress -> Plex Continue Watching!
+	embyToken := pgTestEmbyLogin(t, srvA.URL, "alice", "alice-pass-123")
+	embyHexID := idcodec.EncodeHex32(itemID)
+	reqStream, _ := http.NewRequest(http.MethodGet, srvA.URL+"/emby/Videos/"+embyHexID+"/stream", nil)
+	reqStream.Header.Set("X-Emby-Token", embyToken)
+	reqStream.Header.Set("Range", "bytes=0-1023")
+	noRedirectClient := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	embyStreamResp, err := noRedirectClient.Do(reqStream)
+	if err != nil {
+		t.Fatalf("Emby direct stream: %v", err)
+	}
+	_, _ = io.ReadAll(embyStreamResp.Body)
+	embyStreamResp.Body.Close()
+	if embyStreamResp.StatusCode != http.StatusPartialContent && embyStreamResp.StatusCode != http.StatusOK {
+		t.Fatalf("Emby direct stream expected 200/206 (zero 302), got %d", embyStreamResp.StatusCode)
+	}
+
+	// Report Emby progress (2000ms = 20_000_000 ticks) and stop.
+	pgTestPostEmby(t, srvA.URL+"/emby/Sessions/Playing/Progress", embyToken, map[string]any{
+		"ItemId":        embyHexID,
+		"PositionTicks": int64(20_000_000),
+		"PlaySessionId": "emby-pg-test",
+	})
+	pgTestPostEmby(t, srvA.URL+"/emby/Sessions/Playing/Stopped", embyToken, map[string]any{
+		"ItemId":        embyHexID,
+		"PositionTicks": int64(20_000_000),
+		"PlaySessionId": "emby-pg-test",
+	})
+
+	// Plex /hubs/continueWatching on Node A sees the exact item immediately!
+	plexReq, _ := http.NewRequest(http.MethodGet, plexA.URL+"/hubs/continueWatching", nil)
+	plexReq.Header.Set("X-Plex-Token", loginToken)
+	plexReq.Header.Set("Accept", "application/json")
+	plexResp, err := http.DefaultClient.Do(plexReq)
+	if err != nil {
+		t.Fatalf("Plex continueWatching: %v", err)
+	}
+	plexBody, _ := io.ReadAll(plexResp.Body)
+	plexResp.Body.Close()
+	if plexResp.StatusCode != http.StatusOK || !strings.Contains(string(plexBody), fmt.Sprintf(`"ratingKey":"%d"`, itemID)) {
+		t.Fatalf("Plex continueWatching missing item %d: status=%d body=%s", itemID, plexResp.StatusCode, string(plexBody))
+	}
+
+	// 3. Cross-node revocation over REAL PostgreSQL LISTEN/NOTIFY (Node A revokes -> Node B rejects ticket!).
+	if err := nodeA.identity.RevokeSession(ctx, sessID); err != nil {
+		t.Fatalf("RevokeSession: %v", err)
+	}
+	revokedOnB := false
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		r2, err := http.Get(srvB.URL + streamURL)
+		if err == nil {
+			_, _ = io.ReadAll(r2.Body)
+			r2.Body.Close()
+			if r2.StatusCode == http.StatusUnauthorized {
+				revokedOnB = true
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !revokedOnB {
+		t.Fatalf("expected Node B to reject revoked ticket via real PG LISTEN/NOTIFY within 2s")
+	}
+
+	// 4. Real FFmpeg execution test: Tier 2 Audio-Only CMAF + Tier 3 4s Grid AV1 CMAF via LocalFFmpegRunner!
+	if hasRealFFmpeg {
+		runner := &compute.LocalFFmpegRunner{FFmpegBin: ffmpegBin}
+
+		// Tier 2: Audio-Only CMAF transcode (AAC -> Opus CMAF).
+		var audioInit []byte
+		var audioSegs int
+		err := runner.RunStream(ctx, compute.SegmentRequest{
+			SessionID:       viewer.ID,
+			AssetID:         assetID,
+			MediaRevision:   1,
+			ProfileHash:     "hybrid-opus",
+			Track:           "audio-1",
+			SegmentIndex:    0,
+			GridDurationMS:  4000,
+			TotalDurationMS: 6000,
+			Mode:            "audio_cmaf",
+			AudioSpec: &ffmpeg.AudioTranscodeSpec{
+				Input:             mp4Path,
+				AudioStreamIndex:  1,
+				AudioCodec:        "opus",
+				Channels:          2,
+				BitrateBPS:        96_000,
+				SampleRate:        48_000,
+				StartMS:           0,
+				SegmentDurationMS: 4000,
+			},
+		}, func(segIdx int, data []byte) error {
+			if segIdx == -1 {
+				audioInit = append([]byte(nil), data...)
+			} else if len(data) > 0 {
+				audioSegs++
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("Real FFmpeg Tier 2 Audio-Only CMAF failed: %v", err)
+		}
+		if len(audioInit) == 0 || audioSegs == 0 {
+			t.Fatalf("Real FFmpeg Tier 2 expected init + segments, got init=%d segs=%d", len(audioInit), audioSegs)
+		}
+		t.Logf("Real FFmpeg Tier 2 Audio-Only CMAF verified: init=%dB segs=%d", len(audioInit), audioSegs)
+
+		// Tier 3: 4s Deterministic-Grid AV1+AAC CMAF transcode.
+		var videoInit []byte
+		var videoSegs int
+		err = runner.RunStream(ctx, compute.SegmentRequest{
+			SessionID:       viewer.ID,
+			AssetID:         assetID,
+			MediaRevision:   1,
+			ProfileHash:     "480p-av1",
+			Track:           "muxed",
+			SegmentIndex:    0,
+			GridDurationMS:  4000,
+			TotalDurationMS: 6000,
+			Mode:            "window_cmaf",
+			WindowSpec: &ffmpeg.WindowTranscodeSpec{
+				Input:            mp4Path,
+				VideoStreamIndex: 0,
+				AudioStreamIndex: 1,
+				StartMS:          0,
+				DurationMS:       6000,
+				GridDurationMS:   4000,
+				VideoCodec:       "av1",
+				TargetWidth:      320,
+				TargetHeight:     180,
+				VideoBitrateBPS:  300_000,
+				TargetBitDepth:   8,
+				SourceCodec:      "av1",
+				SourceBitDepth:   8,
+				SourceChroma:     "420",
+				AudioCodec:       "aac",
+				AudioChannels:    2,
+				AudioBitrateBPS:  96_000,
+				Hardware:         ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware},
+				Threads:          2,
+			},
+		}, func(segIdx int, data []byte) error {
+			if segIdx == -1 {
+				videoInit = append([]byte(nil), data...)
+			} else if len(data) > 0 {
+				videoSegs++
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("Real FFmpeg Tier 3 4s-Grid CMAF failed: %v", err)
+		}
+		if len(videoInit) == 0 || videoSegs == 0 {
+			t.Fatalf("Real FFmpeg Tier 3 expected init + segments, got init=%d segs=%d", len(videoInit), videoSegs)
+		}
+		t.Logf("Real FFmpeg Tier 3 4s-Grid CMAF verified: init=%dB segs=%d", len(videoInit), videoSegs)
+	}
+}
+
+// TestPG17ScaleBenchmarks runs the 4 core scale benchmarks against real
+// PostgreSQL 17 and local synthetic fixtures (zero NAS access) when
+// GOBY_RUN_SCALE_BENCH=1 and GOBY_PG17_TEST_URL are set.
+func TestPG17ScaleBenchmarks(t *testing.T) {
+	if os.Getenv("GOBY_RUN_SCALE_BENCH") != "1" {
+		t.Skip("set GOBY_RUN_SCALE_BENCH=1 to execute 4 core scale benchmarks against real PG17")
+	}
+	dbURL := requirePG17TestURL(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+
+	adminPool := resetCleanRoomDB(t, ctx, dbURL)
+	defer adminPool.Close()
+
+	// -------------------------------------------------------------------------
+	// Benchmark 1: 10,000-Item Cold Scan & Warm Rescan (local ext4 synthetic MP4s)
+	// -------------------------------------------------------------------------
+	scanRoot := t.TempDir()
+	sampleMP4 := buildSyntheticMP4(t)
+	// Create 2,500 Movies (in folders) + 150 Series x 2 Seasons x 25 Episodes = 7,500 Episodes = 10,000 media files!
+	for i := 0; i < 2500; i++ {
+		dir := filepath.Join(scanRoot, "Movies", fmt.Sprintf("Movie %04d (2024)", i))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir movie: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("Movie %04d (2024).mp4", i)), sampleMP4, 0o644); err != nil {
+			t.Fatalf("write movie: %v", err)
+		}
+	}
+	for s := 1; s <= 150; s++ {
+		for sn := 1; sn <= 2; sn++ {
+			dir := filepath.Join(scanRoot, "TV", fmt.Sprintf("Series %03d", s), fmt.Sprintf("Season %02d", sn))
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatalf("mkdir tv: %v", err)
+			}
+			for ep := 1; ep <= 25; ep++ {
+				fn := fmt.Sprintf("Series %03d - S%02dE%02d.mp4", s, sn, ep)
+				if err := os.WriteFile(filepath.Join(dir, fn), sampleMP4, 0o644); err != nil {
+					t.Fatalf("write ep: %v", err)
+				}
+			}
+		}
+	}
+
+	var movieLibID, tvLibID int64
+	if err := adminPool.QueryRow(ctx, `INSERT INTO libraries (name, kind, storage_uri) VALUES ('Movies', 'movie', $1) RETURNING id`, filepath.Join(scanRoot, "Movies")).Scan(&movieLibID); err != nil {
+		t.Fatalf("insert movie lib: %v", err)
+	}
+	if err := adminPool.QueryRow(ctx, `INSERT INTO libraries (name, kind, storage_uri) VALUES ('TV Shows', 'tv', $1) RETURNING id`, filepath.Join(scanRoot, "TV")).Scan(&tvLibID); err != nil {
+		t.Fatalf("insert tv lib: %v", err)
+	}
+
+	node, err := NewPGNode(ctx, Config{
+		NodeID:             "bench-node",
+		ListenAddr:         "127.0.0.1:0",
+		EnableEmby:         true,
+		EnablePlex:         true,
+		DatabaseURL:        dbURL,
+		TicketSecret:       strings.Repeat("b", 32),
+		WorkerSharedSecret: strings.Repeat("w", 32),
+		MediaRoot:          scanRoot,
+		BlobDir:            t.TempDir(),
+		SegCacheMaxMB:      256,
+		CQRSMaxMB:          256,
+	})
+	if err != nil {
+		t.Fatalf("NewPGNode bench: %v", err)
+	}
+	defer func() { _ = node.Close(context.Background()) }()
+	node.playstate.Start(ctx)
+	defer node.playstate.Stop()
+
+	movieBE, _ := storage.NewPOSIXBackend(filepath.Join(scanRoot, "Movies"))
+	tvBE, _ := storage.NewPOSIXBackend(filepath.Join(scanRoot, "TV"))
+	defer movieBE.Close()
+	defer tvBE.Close()
+
+	// Cold Scan (parallel across both libraries via concurrent MVCC!).
+	t0 := time.Now()
+	coldResults, err := node.scanner.ScanLibraries(ctx, []ingest.LibraryTarget{
+		{LibraryID: movieLibID, Kind: "movie", Backend: movieBE},
+		{LibraryID: tvLibID, Kind: "tv", Backend: tvBE},
+	})
+	if err != nil {
+		t.Fatalf("Cold ScanLibraries: %v", err)
+	}
+	coldWall := time.Since(t0)
+	var coldNative, coldUpserted int
+	for _, st := range coldResults {
+		coldNative += st.ProbedNative
+		coldUpserted += st.Upserted
+	}
+
+	// Warm Rescan (0 changes).
+	t1 := time.Now()
+	warmResults, err := node.scanner.ScanLibraries(ctx, []ingest.LibraryTarget{
+		{LibraryID: movieLibID, Kind: "movie", Backend: movieBE},
+		{LibraryID: tvLibID, Kind: "tv", Backend: tvBE},
+	})
+	if err != nil {
+		t.Fatalf("Warm ScanLibraries: %v", err)
+	}
+	warmWall := time.Since(t1)
+	var warmSkipped, warmProbed int
+	for _, st := range warmResults {
+		warmSkipped += st.UnchangedSkipped
+		warmProbed += st.ProbedNative + st.ProbedFallback
+	}
+	fmt.Printf("BENCH1_SCAN cold_wall=%.3fs cold_files_per_s=%.1f native_probes=%d upserted=%d warm_wall=%.3fs warm_files_per_s=%.1f warm_skipped=%d warm_probed=%d\n",
+		coldWall.Seconds(), float64(coldUpserted)/coldWall.Seconds(), coldNative, coldUpserted,
+		warmWall.Seconds(), float64(warmSkipped)/warmWall.Seconds(), warmSkipped, warmProbed)
+
+	// -------------------------------------------------------------------------
+	// Benchmark 2: 50,000-Item x 2,000-User (plus 5,000 total users) CQRS Home,
+	// Grid Browse, Drill-Down, and Search Concurrency against real PG17!
+	// -------------------------------------------------------------------------
+	// Expand catalog in PG17 to 50,000 items + 5,000 users + 200,000 user_item_state rows.
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO catalog_items (library_id, kind, title, sort_title, release_year, community_rating)
+		SELECT $1, 'movie',
+		       'Catalog Film ' || g || ' ' || CASE WHEN g % 5 = 0 THEN '星际穿越' ELSE 'Odyssey' END,
+		       'catalog film ' || lpad(g::text, 6, '0'),
+		       2000 + (g % 26),
+		       6.0 + ((g % 40)::real / 10.0)
+		FROM generate_series(1, 39500) g`, movieLibID); err != nil {
+		t.Fatalf("seed 50k items: %v", err)
+	}
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO users (username, password_hash, role, allow_transcode)
+		SELECT 'user_' || g, '$2a$10$aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'user', true
+		FROM generate_series(1, 5000) g`); err != nil {
+		t.Fatalf("seed 5000 users: %v", err)
+	}
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO user_library_grants (user_id, library_id)
+		SELECT u.id, l.id FROM users u CROSS JOIN libraries l ON CONFLICT DO NOTHING`); err != nil {
+		t.Fatalf("seed grants: %v", err)
+	}
+
+	// Pick 200 active users and seed 200,000 user_item_state rows (50 in-progress + 950 watched each).
+	var itemIDs []int64
+	rows, err := adminPool.Query(ctx, "SELECT id FROM catalog_items WHERE kind IN ('movie','episode') ORDER BY id LIMIT 1000")
+	if err != nil {
+		t.Fatalf("select item ids: %v", err)
+	}
+	for rows.Next() {
+		var id int64
+		_ = rows.Scan(&id)
+		itemIDs = append(itemIDs, id)
+	}
+	rows.Close()
+
+	var userIDs []int64
+	urows, err := adminPool.Query(ctx, "SELECT id FROM users ORDER BY id LIMIT 200")
+	if err != nil {
+		t.Fatalf("select user ids: %v", err)
+	}
+	for urows.Next() {
+		var id int64
+		_ = urows.Scan(&id)
+		userIDs = append(userIDs, id)
+	}
+	urows.Close()
+
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO user_item_state (user_id, item_id, watched, position_ms, play_count, favorite, last_played_at)
+		SELECT u.id, i.id,
+		       (row_number() OVER (PARTITION BY u.id ORDER BY i.id) > 10),
+		       CASE WHEN row_number() OVER (PARTITION BY u.id ORDER BY i.id) <= 10 THEN 120000 ELSE 0 END,
+		       1,
+		       (i.id % 20 = 0),
+		       now() - ((i.id % 1000) || ' seconds')::interval
+		FROM (SELECT id FROM users ORDER BY id LIMIT 200) u
+		CROSS JOIN (SELECT id FROM catalog_items WHERE kind IN ('movie','episode') ORDER BY id LIMIT 1000) i
+		ON CONFLICT DO NOTHING`); err != nil {
+		t.Fatalf("seed 200k playstate: %v", err)
+	}
+
+	// Warm sharded CQRS index from real PG17.
+	tWarm := time.Now()
+	if err := node.catalog.RefreshAll(ctx); err != nil {
+		t.Fatalf("RefreshAll 50k: %v", err)
+	}
+	cqrsWarmWall := time.Since(tWarm)
+
+	// Mint 200 real Emby/Native sessions for concurrent benchmarking.
+	tokens := make([]string, len(userIDs))
+	hexUserIDs := make([]string, len(userIDs))
+	for i, uid := range userIDs {
+		rawTok := fmt.Sprintf("bench-token-%04d", i)
+		hash := sha256Bytes([]byte(rawTok))
+		if _, err := adminPool.Exec(ctx, `
+			INSERT INTO auth_sessions (user_id, client_name, device_id, token_hash, protocol, expires_at)
+			VALUES ($1, 'BenchClient', $2, $3, 'emby', now() + interval '1 day')`,
+			uid, fmt.Sprintf("dev-%d", i), hash); err != nil {
+			t.Fatalf("seed session: %v", err)
+		}
+		tokens[i] = rawTok
+		hexUserIDs[i] = idcodec.EncodeHex32(uid)
+	}
+
+	srv := httptest.NewServer(node.Handler())
+	defer srv.Close()
+
+	var totalItems int
+	_ = adminPool.QueryRow(ctx, "SELECT count(*) FROM catalog_items").Scan(&totalItems)
+
+	// Run 100-worker x 5s Emby Home/Grid/Search concurrency benchmark.
+	embyHomeRPS, embyHomeP50, embyHomeP99 := runHTTPBench(t, 100, 5*time.Second, func(workerID int, seq int) *http.Request {
+		uIdx := (workerID + seq) % len(tokens)
+		var path string
+		switch seq % 5 {
+		case 0:
+			path = "/emby/Users/" + hexUserIDs[uIdx] + "/Views"
+		case 1:
+			path = "/emby/Users/" + hexUserIDs[uIdx] + "/Items/Resume?Limit=12"
+		case 2:
+			path = "/emby/Shows/NextUp?Limit=12"
+		case 3:
+			path = "/emby/Users/" + hexUserIDs[uIdx] + "/Items/Latest?Limit=16"
+		default:
+			path = "/emby/Users/" + hexUserIDs[uIdx] + "/Items?ParentId=" + idcodec.EncodeHex32(movieLibID) + "&SortBy=SortName&Limit=24"
+		}
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+path, nil)
+		req.Header.Set("X-Emby-Token", tokens[uIdx])
+		return req
+	})
+
+	nativeHomeRPS, nativeHomeP50, nativeHomeP99 := runHTTPBench(t, 100, 5*time.Second, func(workerID int, seq int) *http.Request {
+		uIdx := (workerID + seq) % len(tokens)
+		var path string
+		if seq%2 == 0 {
+			path = "/api/v1/home?limit=16"
+		} else {
+			path = "/api/v1/search?q=星际&limit=24"
+		}
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+path, nil)
+		req.Header.Set("Authorization", "Bearer "+tokens[uIdx])
+		return req
+	})
+
+	fmt.Printf("BENCH2_CATALOG items=%d users=5000 cqrs_warm=%.3fs emby_home_grid_rps=%.1f p50=%.2fms p99=%.2fms native_home_search_rps=%.1f p50=%.2fms p99=%.2fms\n",
+		totalItems, cqrsWarmWall.Seconds(), embyHomeRPS, embyHomeP50, embyHomeP99, nativeHomeRPS, nativeHomeP50, nativeHomeP99)
+
+	// -------------------------------------------------------------------------
+	// Benchmark 3: 100-Concurrency Pure-Go CMAF Remux Hot Segment Delivery
+	// (Stateless ?ticket= auth, ZERO DB RTTs, ZERO Lstat!)
+	// -------------------------------------------------------------------------
+	var playableItemID int64
+	if err := adminPool.QueryRow(ctx, `
+		SELECT v.item_id FROM media_assets a JOIN media_versions v ON v.id = a.version_id
+		WHERE a.status = 'active' ORDER BY a.id LIMIT 1`).Scan(&playableItemID); err != nil {
+		t.Fatalf("find playable item: %v", err)
+	}
+	pb := pgTestPostJSON(t, srv.URL+"/api/v1/playback/sessions", tokens[0], map[string]any{
+		"item_id": playableItemID,
+		"capability": map[string]any{
+			"containers":      []string{"mp4"},
+			"video_codecs":    []string{"h264", "hevc", "av1"},
+			"audio_codecs":    []string{"aac", "opus"},
+			"prefer_cmaf_hls": true,
+		},
+	})
+	masterURL := pb["stream_url"].(string)
+	// Warm init + seg0 once.
+	rawMaster := mustGetOK(t, srv.URL+masterURL)
+	_ = rawMaster
+	playAssetID := int64(pb["asset_id"].(float64))
+	tokStr := pb["ticket"].(string)
+	seg0URL := fmt.Sprintf("/media/v1/assets/%d/remux/video/seg/0.m4s?ticket=%s", playAssetID, tokStr)
+	_ = mustGetOK(t, srv.URL+seg0URL)
+
+	cmafRPS, cmafP50, cmafP99 := runHTTPBench(t, 100, 4*time.Second, func(workerID int, seq int) *http.Request {
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+seg0URL, nil)
+		return req
+	})
+	fmt.Printf("BENCH3_CMAF_DELIVERY concurrency=100 rps=%.1f p50=%.2fms p99=%.2fms\n", cmafRPS, cmafP50, cmafP99)
+
+	// -------------------------------------------------------------------------
+	// Benchmark 4: 100-Concurrency Continuous Seek (Emby Progress Write-Through
+	// + Random CMAF Segment Jump, Zero 429!)
+	// -------------------------------------------------------------------------
+	playHexID := idcodec.EncodeHex32(playableItemID)
+	var seekErrors atomic.Int64
+	seekRPS, seekP50, seekP99 := runHTTPBenchWithErrs(t, 100, 4*time.Second, &seekErrors, func(workerID int, seq int) *http.Request {
+		if seq%2 == 0 {
+			uIdx := workerID % len(tokens)
+			posTicks := int64((1 + rand.IntN(50)) * 10_000_000)
+			body, _ := json.Marshal(map[string]any{
+				"ItemId":        playHexID,
+				"PositionTicks": posTicks,
+				"PlaySessionId": fmt.Sprintf("seek-%d", workerID),
+			})
+			req, _ := http.NewRequest(http.MethodPost, srv.URL+"/emby/Sessions/Playing/Progress", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Emby-Token", tokens[uIdx])
+			return req
+		}
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+seg0URL, nil)
+		return req
+	})
+	if err := node.playstate.Flush(ctx); err != nil {
+		t.Fatalf("playstate flush: %v", err)
+	}
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	fmt.Printf("BENCH4_CONT_SEEK concurrency=100 rps=%.1f p50=%.2fms p99=%.2fms errors=%d heap_alloc_mib=%.1f\n",
+		seekRPS, seekP50, seekP99, seekErrors.Load(), float64(ms.HeapAlloc)/(1024*1024))
+}
+
+func runHTTPBench(t *testing.T, workers int, dur time.Duration, makeReq func(workerID, seq int) *http.Request) (rps, p50ms, p99ms float64) {
+	t.Helper()
+	var errs atomic.Int64
+	rps, p50ms, p99ms = runHTTPBenchWithErrs(t, workers, dur, &errs, makeReq)
+	if errs.Load() > 0 {
+		t.Fatalf("benchmark encountered %d HTTP errors", errs.Load())
+	}
+	return rps, p50ms, p99ms
+}
+
+func runHTTPBenchWithErrs(t *testing.T, workers int, dur time.Duration, errs *atomic.Int64, makeReq func(workerID, seq int) *http.Request) (rps, p50ms, p99ms float64) {
+	t.Helper()
+	transport := &http.Transport{
+		MaxIdleConns:        workers * 2,
+		MaxIdleConnsPerHost: workers * 2,
+		IdleConnTimeout:     30 * time.Second,
+	}
+	client := &http.Client{Transport: transport, Timeout: 10 * time.Second}
+	defer transport.CloseIdleConnections()
+
+	deadline := time.Now().Add(dur)
+	var total atomic.Int64
+	latCh := make(chan []int64, workers)
+
+	var wg sync.WaitGroup
+	start := time.Now()
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			lats := make([]int64, 0, 2048)
+			seq := 0
+			for time.Now().Before(deadline) {
+				req := makeReq(id, seq)
+				seq++
+				t0 := time.Now()
+				resp, err := client.Do(req)
+				if err != nil {
+					errs.Add(1)
+					continue
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+				if resp.StatusCode >= 400 {
+					errs.Add(1)
+					continue
+				}
+				total.Add(1)
+				if len(lats) < 5000 {
+					lats = append(lats, time.Since(t0).Microseconds())
+				}
+			}
+			latCh <- lats
+		}(w)
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+	close(latCh)
+
+	all := make([]int64, 0, workers*1024)
+	for slice := range latCh {
+		all = append(all, slice...)
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i] < all[j] })
+	if len(all) > 0 {
+		p50ms = float64(all[len(all)*50/100]) / 1000.0
+		p99ms = float64(all[len(all)*99/100]) / 1000.0
+	}
+	rps = float64(total.Load()) / elapsed.Seconds()
+	return rps, p50ms, p99ms
+}
+
+func pgTestNativeLogin(t *testing.T, baseURL, user, pass string) (string, int64) {
+	t.Helper()
+	body, _ := json.Marshal(map[string]string{"username": user, "password": pass, "client_name": "test", "device_id": "d1"})
+	resp, err := http.Post(baseURL+"/api/v1/auth/login", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("login: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("login status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	var out struct {
+		AccessToken string `json:"access_token"`
+		SessionID   int64  `json:"session_id"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	return out.AccessToken, out.SessionID
+}
+
+func pgTestEmbyLogin(t *testing.T, baseURL, user, pass string) string {
+	t.Helper()
+	body, _ := json.Marshal(map[string]string{"Username": user, "Pw": pass})
+	resp, err := http.Post(baseURL+"/emby/Users/AuthenticateByName", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("emby login: %v", err)
+	}
+	defer resp.Body.Close()
+	var out struct {
+		AccessToken string `json:"AccessToken"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	if out.AccessToken == "" {
+		t.Fatalf("empty emby access token (status=%d)", resp.StatusCode)
+	}
+	return out.AccessToken
+}
+
+func pgTestGetJSON(t *testing.T, u, bearer string) map[string]any {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodGet, u, nil)
+	req.Header.Set("Authorization", "Bearer "+bearer)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET %s: %v", u, err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s status=%d body=%s", u, resp.StatusCode, string(raw))
+	}
+	var out map[string]any
+	_ = json.Unmarshal(raw, &out)
+	return out
+}
+
+func pgTestPostJSON(t *testing.T, u, bearer string, payload any) map[string]any {
+	t.Helper()
+	raw, _ := json.Marshal(payload)
+	req, _ := http.NewRequest(http.MethodPost, u, bytes.NewReader(raw))
+	req.Header.Set("Authorization", "Bearer "+bearer)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST %s: %v", u, err)
+	}
+	defer resp.Body.Close()
+	respBody, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST %s status=%d body=%s", u, resp.StatusCode, string(respBody))
+	}
+	var out map[string]any
+	_ = json.Unmarshal(respBody, &out)
+	return out
+}
+
+func pgTestPostEmby(t *testing.T, u, embyTok string, payload any) {
+	t.Helper()
+	raw, _ := json.Marshal(payload)
+	req, _ := http.NewRequest(http.MethodPost, u, bytes.NewReader(raw))
+	req.Header.Set("X-Emby-Token", embyTok)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST %s: %v", u, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("POST %s status=%d body=%s", u, resp.StatusCode, string(b))
+	}
+}
+
+func mustGetOK(t *testing.T, u string) []byte {
+	t.Helper()
+	resp, err := http.Get(u)
+	if err != nil {
+		t.Fatalf("GET %s: %v", u, err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s status=%d body=%s", u, resp.StatusCode, string(b))
+	}
+	return b
+}
+
+func sha256Bytes(data []byte) []byte {
+	sum := sha256.Sum256(data)
+	return sum[:]
+}
+
+// buildSyntheticMP4 builds a minimal self-contained H.264 + AAC MP4 parseable
+// by both pure-Go kernel/probe and kernel/cmaf without requiring FFmpeg.
+func buildSyntheticMP4(t *testing.T) []byte {
+	t.Helper()
+	_ = strconv.Itoa(0)
+	_ = cmaf.CodecH264
+	return buildSyntheticAVMP4()
+}
