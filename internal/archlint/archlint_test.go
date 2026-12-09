@@ -306,6 +306,28 @@ func TestPackageIsolationBoundaries(t *testing.T) {
 			modulePath + "/internal/transcode",
 			modulePath + "/internal/server",
 		},
+		// Pure Kodi/Emby XML NFO parser and metadata projection helpers: stdlib only, no OS, HTTP, DB, parent library, or server coupling.
+		"internal/library/nfoparse": {
+			"os",
+			"net/http",
+			"database/sql",
+			"github.com/jackc/pgx",
+			modulePath + "/internal/database",
+			modulePath + "/internal/library",
+			modulePath + "/internal/server",
+		},
+		// Pure HLS master/media/subtitle/multi-audio playlist renderer: stdlib only, no OS, HTTP, DB, or domain coupling.
+		"internal/hlsmanifest": {
+			"os",
+			"net/http",
+			"database/sql",
+			"github.com/jackc/pgx",
+			modulePath + "/internal/database",
+			modulePath + "/internal/library",
+			modulePath + "/internal/identity",
+			modulePath + "/internal/transcode",
+			modulePath + "/internal/server",
+		},
 		// Sandboxed declarative metadata provider extensions: stdlib + literaldial only, no OS, DB, or domain coupling.
 		"internal/providerext": {
 			"os",
