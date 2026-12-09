@@ -126,6 +126,7 @@ type MediaStream struct {
 	ColorSpace    string `json:"color_space,omitempty"`
 	ColorTransfer string `json:"color_transfer,omitempty"`
 	DVProfile     int16  `json:"dv_profile,omitempty"`
+	IsInterlaced  bool   `json:"is_interlaced,omitempty"`
 	Channels      int16  `json:"channels,omitempty"`
 	ChannelLayout string `json:"channel_layout,omitempty"`
 	SampleRate    int32  `json:"sample_rate,omitempty"`
@@ -137,23 +138,32 @@ type MediaStream struct {
 	BlobKey       string `json:"blob_key,omitempty"`
 }
 
+// MediaAttachment describes a deduplicated embedded asset attachment (such as an ASS font).
+type MediaAttachment struct {
+	AssetID  int64  `json:"asset_id"`
+	Filename string `json:"filename"`
+	MimeType string `json:"mime_type,omitempty"`
+	BlobKey  string `json:"blob_key"`
+}
+
 // MediaAsset describes a physical media file belonging to a MediaVersion.
 type MediaAsset struct {
-	ID            int64         `json:"id"`
-	VersionID     int64         `json:"version_id"`
-	PartIndex     int32         `json:"part_index"`
-	LibraryID     int64         `json:"library_id"`
-	RelPath       string        `json:"rel_path"`
-	FileSize      int64         `json:"file_size"`
-	MtimeNS       int64         `json:"mtime_ns"`
-	Fingerprint   string        `json:"fingerprint,omitempty"`
-	Container     string        `json:"container,omitempty"`
-	DurationMS    int64         `json:"duration_ms"`
-	BitrateBPS    int64         `json:"bitrate_bps"`
-	MediaRevision int32         `json:"media_revision"`
-	Status        string        `json:"status"`
-	ProbeSource   string        `json:"probe_source"`
-	Streams       []MediaStream `json:"streams,omitempty"`
+	ID            int64             `json:"id"`
+	VersionID     int64             `json:"version_id"`
+	PartIndex     int32             `json:"part_index"`
+	LibraryID     int64             `json:"library_id"`
+	RelPath       string            `json:"rel_path"`
+	FileSize      int64             `json:"file_size"`
+	MtimeNS       int64             `json:"mtime_ns"`
+	Fingerprint   string            `json:"fingerprint,omitempty"`
+	Container     string            `json:"container,omitempty"`
+	DurationMS    int64             `json:"duration_ms"`
+	BitrateBPS    int64             `json:"bitrate_bps"`
+	MediaRevision int32             `json:"media_revision"`
+	Status        string            `json:"status"`
+	ProbeSource   string            `json:"probe_source"`
+	Streams       []MediaStream     `json:"streams,omitempty"`
+	Attachments   []MediaAttachment `json:"attachments,omitempty"`
 }
 
 // MediaVersion represents one playable edition/quality variant of a catalog item.

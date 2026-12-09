@@ -51,6 +51,14 @@ type AssetMeta struct {
 	Video         *VideoTrackMeta
 	AudioTracks   []TrackMeta
 	Subtitles     []SubtitleMeta
+	Attachments   []AttachmentMeta
+}
+
+// AttachmentMeta describes one deduplicated embedded attachment (e.g. ASS font) stored in BlobStore.
+type AttachmentMeta struct {
+	Filename string
+	MimeType string
+	BlobKey  string
 }
 
 // VideoTrackMeta describes the primary video stream technical properties used
@@ -66,6 +74,7 @@ type VideoTrackMeta struct {
 	ColorSpace    string
 	ColorTransfer string
 	DVProfile     int
+	Interlaced    bool
 }
 
 // TrackMeta describes one audio stream belonging to an AssetMeta.

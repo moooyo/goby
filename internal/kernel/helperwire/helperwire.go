@@ -91,6 +91,7 @@ type JobStartPayload struct {
 	SourceBitDepth   int    `json:"source_bit_depth,omitempty"`
 	SourceHDR        string `json:"source_hdr,omitempty"`
 	SourceInterlaced bool   `json:"source_interlaced,omitempty"`
+	PreserveHDR      bool   `json:"preserve_hdr,omitempty"`
 	DecodeBackend    string `json:"decode_backend,omitempty"`
 	FilterBackend    string `json:"filter_backend,omitempty"`
 	EncodeBackend    string `json:"encode_backend,omitempty"`

@@ -56,6 +56,7 @@ type StreamFacts struct {
 	ColorSpace    string
 	ColorTransfer string
 	DVProfile     int
+	Interlaced    bool
 	Channels      int
 	ChannelLayout string
 	SampleRate    int

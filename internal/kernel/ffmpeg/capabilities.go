@@ -75,6 +75,7 @@ type BackendRequest struct {
 	SourceChroma     string
 	SourceHDR        string
 	SourceInterlaced bool
+	PreserveHDR      bool
 	TargetCodec      string
 	TargetBitDepth   int
 	BurnSubtitle     bool

@@ -129,15 +129,18 @@ type WindowTranscodeSpec struct {
 	SourceChroma     string // "420", "422", "444"; defaults to "420"
 	SourceHDR        string // "", "sdr", "hdr10", "hlg", "dolbyvision"
 	SourceInterlaced bool
+	PreserveHDR      bool // when true on HDR10/HLG sources, preserve BT.2020 10-bit HDR instead of tone-mapping to SDR
 
 	AudioCodec      string // "", "copy", "aac", or "opus"
 	AudioChannels   int
 	AudioBitrateBPS int64
 	AudioSampleRate int
 
-	BurnSubtitlePath string
-	Hardware         HardwareMatrix
-	Threads          int // defaults to 2
+	BurnSubtitlePath        string
+	BurnSubtitleStreamIndex int    // input stream index for bitmap subtitle burn-in when BurnSubtitleCodec is set
+	BurnSubtitleCodec       string // e.g. "pgs", "dvdsub" for bitmap overlay burn-in
+	Hardware                HardwareMatrix
+	Threads                 int // defaults to 2
 }
 
 // ProgressiveSpec configures protocol-neutral single-stream progressive
