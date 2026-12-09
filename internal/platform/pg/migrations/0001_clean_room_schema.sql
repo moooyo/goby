@@ -161,6 +161,9 @@ CREATE INDEX IF NOT EXISTS media_assets_version_idx
     ON media_assets (version_id, part_index);
 CREATE INDEX IF NOT EXISTS media_assets_lib_status_idx
     ON media_assets (library_id, status);
+CREATE INDEX IF NOT EXISTS media_assets_lib_fp_idx
+    ON media_assets (library_id, fingerprint)
+    WHERE fingerprint <> '';
 
 CREATE TABLE IF NOT EXISTS media_streams (
     asset_id       BIGINT NOT NULL REFERENCES media_assets(id) ON DELETE CASCADE,

@@ -15,6 +15,7 @@ import (
 	"github.com/moooyo/goby/internal/compat"
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
+	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
@@ -45,10 +46,11 @@ type Config struct {
 	TicketTTL         time.Duration
 	Now               func() time.Time
 
-	Identity   *identity.Service
-	Catalog    *catalog.Service
-	Playstate  *playstate.Service
-	MediaPlane *mediaplane.Service
+	Identity    *identity.Service
+	Catalog     *catalog.Service
+	Playstate   *playstate.Service
+	MediaPlane  *mediaplane.Service
+	Diagnostics *playback.DecisionLog
 
 	// Optional hook to resolve an asset's owning library ID for direct-part RBAC checks.
 	AssetLibraryID func(ctx context.Context, assetID int64) (int64, bool)

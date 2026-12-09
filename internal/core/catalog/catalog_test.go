@@ -22,9 +22,11 @@ type memRepo struct {
 	userStates    map[int64]map[int64]UserItemSummary
 	loadUserDelay time.Duration
 
-	loadUserCalls atomic.Int64
-	fallbackCalls atomic.Int64
-	longTailCalls atomic.Int64
+	loadShardCalls atomic.Int64
+	loadItemsCalls atomic.Int64
+	loadUserCalls  atomic.Int64
+	fallbackCalls  atomic.Int64
+	longTailCalls  atomic.Int64
 }
 
 func newMemRepo() *memRepo {
@@ -76,6 +78,7 @@ func (r *memRepo) ListLibraries(_ context.Context) ([]LibraryView, error) {
 }
 
 func (r *memRepo) LoadLibraryShard(_ context.Context, libraryID int64) (LibraryShardData, error) {
+	r.loadShardCalls.Add(1)
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	lib, ok := r.libraries[libraryID]
@@ -86,6 +89,26 @@ func (r *memRepo) LoadLibraryShard(_ context.Context, libraryID int64) (LibraryS
 	cp := make([]ItemSummary, len(items))
 	copy(cp, items)
 	return LibraryShardData{Library: lib, Items: cp}, nil
+}
+
+func (r *memRepo) LoadItemSummaries(_ context.Context, libraryID int64, itemIDs []int64) ([]ItemSummary, error) {
+	r.loadItemsCalls.Add(1)
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if _, ok := r.libraries[libraryID]; !ok {
+		return nil, ErrNotFound
+	}
+	want := make(map[int64]struct{}, len(itemIDs))
+	for _, id := range itemIDs {
+		want[id] = struct{}{}
+	}
+	var out []ItemSummary
+	for _, it := range r.itemsByLib[libraryID] {
+		if _, ok := want[it.ID]; ok {
+			out = append(out, it)
+		}
+	}
+	return out, nil
 }
 
 func (r *memRepo) LoadUserState(_ context.Context, userID int64) (map[int64]UserItemSummary, error) {
@@ -1278,4 +1301,531 @@ func TestHomeZeroCloneLargeWatchedHistory(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+func TestIncrementalPatchItemsMetadataAndTitleUpdate(t *testing.T) {
+	repo := newMemRepo()
+	const libID int64 = 1
+	items := []ItemSummary{
+		{
+			ID:              101,
+			LibraryID:       libID,
+			Kind:            KindMovie,
+			Title:           "Solaris",
+			SortTitle:       "Solaris",
+			OriginalTitle:   "Solyaris",
+			ReleaseYear:     1972,
+			PremiereDate:    "1972-05-13",
+			CommunityRating: 7.2,
+			AddedAtUnix:     1000,
+			PosterBlobKey:   "poster-solaris-v1",
+		},
+		{
+			ID:              102,
+			LibraryID:       libID,
+			Kind:            KindMovie,
+			Title:           "Arrival",
+			SortTitle:       "Arrival",
+			ReleaseYear:     2016,
+			PremiereDate:    "2016-11-11",
+			CommunityRating: 8.5,
+			AddedAtUnix:     2000,
+			PosterBlobKey:   "poster-arrival-v1",
+		},
+		{
+			ID:              103,
+			LibraryID:       libID,
+			Kind:            KindMovie,
+			Title:           "Metropolis",
+			SortTitle:       "Metropolis",
+			CommunityRating: 0,
+			AddedAtUnix:     1500,
+		},
+		// Include a series/season/episode to confirm in-place metadata updates on existing
+		// hierarchical items patch incrementally without disturbing Euler-Tour counts.
+		{ID: 200, LibraryID: libID, Kind: KindSeries, Title: "Andor", SortTitle: "Andor", AddedAtUnix: 1200},
+		{ID: 201, LibraryID: libID, Kind: KindSeason, Title: "Season 1", SortTitle: "Season 01", SeriesID: 200, ParentID: 200, GroupNum: 1, ItemNum: 1},
+		{ID: 202, LibraryID: libID, Kind: KindEpisode, Title: "Kassa", SortTitle: "Kassa", SeriesID: 200, ParentID: 201, GroupNum: 1, ItemNum: 1, AddedAtUnix: 1201, PosterBlobKey: "ep1-v1"},
+	}
+	repo.setLibrary(LibraryView{ID: libID, Name: "Cinema", Kind: LibraryKindMixed}, items)
+	repo.setDetail(&ItemDetail{
+		ItemSummary: items[0],
+		Overview:    "Original overview v1",
+	})
+
+	svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+	ctx := context.Background()
+	acc := allAccess(1)
+	if err := svc.RefreshAll(ctx); err != nil {
+		t.Fatalf("RefreshAll: %v", err)
+	}
+
+	if got := repo.loadShardCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 LoadLibraryShard call after initial RefreshAll, got %d", got)
+	}
+	st0 := svc.Stats()
+	if st0.LoadedShards != 1 || st0.DegradedShards != 0 || st0.TotalItems != 6 || st0.RebuildCount != 1 || st0.PatchCount != 0 {
+		t.Fatalf("unexpected initial Stats: %+v", st0)
+	}
+
+	// Warm detailCache for item 101 so we can verify RefreshItems invalidates it.
+	detV1, err := svc.GetDetail(ctx, acc, 101)
+	if err != nil || detV1.Overview != "Original overview v1" {
+		t.Fatalf("initial GetDetail(101): err=%v det=%+v", err, detV1)
+	}
+
+	// Update item 101 title, original title, poster, rating, premiere date, and added timestamp.
+	updatedItems := append([]ItemSummary(nil), items...)
+	updatedItems[0] = ItemSummary{
+		ID:              101,
+		LibraryID:       libID,
+		Kind:            KindMovie,
+		Title:           "Dune Messiah",
+		SortTitle:       "Dune Messiah",
+		OriginalTitle:   "沙丘救世主",
+		ReleaseYear:     2026,
+		PremiereDate:    "2026-12-18",
+		CommunityRating: 9.4,
+		AddedAtUnix:     5000,
+		PosterBlobKey:   "poster-dune-v2",
+	}
+	repo.setLibrary(LibraryView{ID: libID, Name: "Cinema", Kind: LibraryKindMixed}, updatedItems)
+	repo.setDetail(&ItemDetail{
+		ItemSummary: updatedItems[0],
+		Overview:    "Updated overview v2",
+	})
+
+	genBefore := svc.Index().ShardGeneration(libID)
+	if err := svc.RefreshItems(ctx, libID, []int64{101, 101}); err != nil {
+		t.Fatalf("RefreshItems(101): %v", err)
+	}
+
+	// Must have performed 0 additional LoadLibraryShard calls.
+	if got := repo.loadShardCalls.Load(); got != 1 {
+		t.Fatalf("expected 0 extra LoadLibraryShard calls (total 1), got %d", got)
+	}
+	if got := repo.loadItemsCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 LoadItemSummaries call, got %d", got)
+	}
+	if svc.Index().ShardGeneration(libID) <= genBefore {
+		t.Fatalf("expected shard generation to advance after patch")
+	}
+
+	// Verify GetItemSummary reflects updated metadata.
+	got101, err := svc.GetItemSummary(ctx, acc, 101)
+	if err != nil {
+		t.Fatalf("GetItemSummary(101): %v", err)
+	}
+	if got101.Title != "Dune Messiah" || got101.PosterBlobKey != "poster-dune-v2" || got101.CommunityRating != 9.4 {
+		t.Fatalf("unexpected patched item 101: %+v", got101)
+	}
+
+	// Verify detailCache was evicted for item 101.
+	detV2, err := svc.GetDetail(ctx, acc, 101)
+	if err != nil || detV2.Overview != "Updated overview v2" || detV2.Title != "Dune Messiah" {
+		t.Fatalf("expected fresh GetDetail after RefreshItems eviction, got err=%v det=%+v", err, detV2)
+	}
+
+	// Verify BrowseLibrary sort orders:
+	// 1. SortBySortTitle ASC: Arrival (102), Dune Messiah (101), Metropolis (103)
+	byTitle, total, err := svc.BrowseLibrary(ctx, acc, libID, KindMovie, SortBySortTitle, false, 0, 10)
+	if err != nil || total != 3 {
+		t.Fatalf("BrowseLibrary(SortTitle): err=%v total=%d", err, total)
+	}
+	if byTitle[0].ID != 102 || byTitle[1].ID != 101 || byTitle[2].ID != 103 {
+		t.Fatalf("unexpected SortTitle order: %d, %d, %d", byTitle[0].ID, byTitle[1].ID, byTitle[2].ID)
+	}
+	// 2. SortByCommunityRating DESC: Dune Messiah (101, 9.4), Arrival (102, 8.5), Metropolis (103, 0)
+	byRatingDesc, _, err := svc.BrowseLibrary(ctx, acc, libID, KindMovie, SortByCommunityRating, true, 0, 10)
+	if err != nil {
+		t.Fatalf("BrowseLibrary(Rating DESC): %v", err)
+	}
+	if byRatingDesc[0].ID != 101 || byRatingDesc[1].ID != 102 || byRatingDesc[2].ID != 103 {
+		t.Fatalf("unexpected Rating DESC order: %d, %d, %d", byRatingDesc[0].ID, byRatingDesc[1].ID, byRatingDesc[2].ID)
+	}
+	// 3. SortByPremiereDate ASC (NULLS LAST): Arrival (102, 2016), Dune Messiah (101, 2026), Metropolis (103, empty)
+	byPremiereAsc, _, err := svc.BrowseLibrary(ctx, acc, libID, KindMovie, SortByPremiereDate, false, 0, 10)
+	if err != nil {
+		t.Fatalf("BrowseLibrary(Premiere ASC): %v", err)
+	}
+	if byPremiereAsc[0].ID != 102 || byPremiereAsc[1].ID != 101 || byPremiereAsc[2].ID != 103 {
+		t.Fatalf("unexpected Premiere ASC order: %d, %d, %d", byPremiereAsc[0].ID, byPremiereAsc[1].ID, byPremiereAsc[2].ID)
+	}
+
+	// Verify Search: old title stops matching, new EN and CJK titles match.
+	oldHits, err := svc.Search(ctx, acc, "Solaris", nil, 10)
+	if err != nil {
+		t.Fatalf("Search(Solaris): %v", err)
+	}
+	if len(oldHits) != 0 {
+		t.Fatalf("expected 0 hits for old title 'Solaris', got %+v", oldHits)
+	}
+	oldOrigHits, _ := svc.Search(ctx, acc, "Solyaris", nil, 10)
+	if len(oldOrigHits) != 0 {
+		t.Fatalf("expected 0 hits for old original title 'Solyaris', got %+v", oldOrigHits)
+	}
+	newENHits, err := svc.Search(ctx, acc, "Messiah", nil, 10)
+	if err != nil || len(newENHits) != 1 || newENHits[0].ID != 101 {
+		t.Fatalf("expected item 101 for Search('Messiah'), got err=%v hits=%+v", err, newENHits)
+	}
+	newCJKHits, err := svc.Search(ctx, acc, "沙丘", nil, 10)
+	if err != nil || len(newCJKHits) != 1 || newCJKHits[0].ID != 101 {
+		t.Fatalf("expected item 101 for Search('沙丘'), got err=%v hits=%+v", err, newCJKHits)
+	}
+
+	// Verify Home.Latest shows updated item 101 first.
+	home, err := svc.Home(ctx, acc, 10)
+	if err != nil {
+		t.Fatalf("Home: %v", err)
+	}
+	if len(home.Latest) == 0 || home.Latest[0].ID != 101 || home.Latest[0].PosterBlobKey != "poster-dune-v2" {
+		t.Fatalf("expected Home.Latest[0]=101 with updated poster, got %+v", home.Latest)
+	}
+
+	// Patch metadata-only on existing movie 102 and existing episode 202 (no tree-link change).
+	updatedItems[1].PosterBlobKey = "poster-arrival-v2"
+	updatedItems[5].Title = "Kassa (Director's Cut)"
+	updatedItems[5].SortTitle = "Kassa (Director's Cut)"
+	updatedItems[5].PosterBlobKey = "ep1-v2"
+	repo.setLibrary(LibraryView{ID: libID, Name: "Cinema", Kind: LibraryKindMixed}, updatedItems)
+
+	if err := svc.RefreshItems(ctx, libID, []int64{102, 202}); err != nil {
+		t.Fatalf("RefreshItems(102, 202): %v", err)
+	}
+	if got := repo.loadShardCalls.Load(); got != 1 {
+		t.Fatalf("expected 0 extra LoadLibraryShard calls for metadata-only/episode-metadata patch, got %d", got)
+	}
+	ep202, err := svc.GetItemSummary(ctx, acc, 202)
+	if err != nil || ep202.PosterBlobKey != "ep1-v2" || ep202.Title != "Kassa (Director's Cut)" {
+		t.Fatalf("expected patched episode 202, got err=%v item=%+v", err, ep202)
+	}
+	ser200, err := svc.GetItemSummary(ctx, acc, 200)
+	if err != nil || ser200.UserState.UnplayedCount != 1 {
+		t.Fatalf("expected intact Euler-Tour UnplayedCount=1 on series 200, got err=%v state=%+v", err, ser200.UserState)
+	}
+
+	// Verify Stats counters and exact memory byte accounting.
+	st1 := svc.Stats()
+	if st1.PatchCount != 2 || st1.RebuildCount != 1 || st1.LoadedShards != 1 || st1.TotalItems != 6 {
+		t.Fatalf("unexpected Stats after patches: %+v", st1)
+	}
+	exactBytes := estimateShardBytes(svc.Index().getShard(libID))
+	if st1.MemoryBytes != exactBytes {
+		t.Fatalf("incremental MemoryBytes drift: got %d, exact estimateShardBytes=%d", st1.MemoryBytes, exactBytes)
+	}
+}
+
+func TestIncrementalPatchItemsNewMovieInsert(t *testing.T) {
+	repo := newMemRepo()
+	const libID int64 = 1
+	items := []ItemSummary{
+		{
+			ID:              101,
+			LibraryID:       libID,
+			Kind:            KindMovie,
+			Title:           "Alpha",
+			SortTitle:       "Alpha",
+			ReleaseYear:     2010,
+			PremiereDate:    "2010-07-16",
+			CommunityRating: 8.8,
+			AddedAtUnix:     1000,
+		},
+		{
+			ID:              102,
+			LibraryID:       libID,
+			Kind:            KindMovie,
+			Title:           "Zeta",
+			SortTitle:       "Zeta",
+			ReleaseYear:     2020,
+			PremiereDate:    "2020-09-03",
+			CommunityRating: 7.4,
+			AddedAtUnix:     2000,
+		},
+	}
+	repo.setLibrary(LibraryView{ID: libID, Name: "Movies", Kind: LibraryKindMovie}, items)
+
+	svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+	ctx := context.Background()
+	acc := allAccess(1)
+	if err := svc.RefreshAll(ctx); err != nil {
+		t.Fatalf("RefreshAll: %v", err)
+	}
+	if repo.loadShardCalls.Load() != 1 {
+		t.Fatalf("expected 1 initial LoadLibraryShard call, got %d", repo.loadShardCalls.Load())
+	}
+
+	// Insert a new movie with EN + CJK titles into repo and call RefreshItems.
+	newMovie := ItemSummary{
+		ID:              103,
+		LibraryID:       libID,
+		Kind:            KindMovie,
+		Title:           "星际穿越",
+		SortTitle:       "Interstellar",
+		OriginalTitle:   "Interstellar",
+		ReleaseYear:     2014,
+		PremiereDate:    "2014-11-07",
+		CommunityRating: 8.7,
+		AddedAtUnix:     9000,
+		PosterBlobKey:   "poster-interstellar",
+	}
+	itemsWithNew := append(append([]ItemSummary(nil), items...), newMovie)
+	repo.setLibrary(LibraryView{ID: libID, Name: "Movies", Kind: LibraryKindMovie}, itemsWithNew)
+
+	if err := svc.RefreshItems(ctx, libID, []int64{103}); err != nil {
+		t.Fatalf("RefreshItems(103): %v", err)
+	}
+
+	// Must have 0 additional LoadLibraryShard calls.
+	if got := repo.loadShardCalls.Load(); got != 1 {
+		t.Fatalf("expected 0 extra LoadLibraryShard calls for new movie insert, got %d", got)
+	}
+	st := svc.Stats()
+	if st.PatchCount != 1 || st.RebuildCount != 1 || st.TotalItems != 3 {
+		t.Fatalf("unexpected Stats after new movie insert: %+v", st)
+	}
+
+	// Verify sorted grids include the new movie in exact order:
+	// SortTitle ASC: Alpha (101), Interstellar (103), Zeta (102)
+	byTitle, total, err := svc.BrowseLibrary(ctx, acc, libID, KindMovie, SortBySortTitle, false, 0, 10)
+	if err != nil || total != 3 || len(byTitle) != 3 {
+		t.Fatalf("BrowseLibrary(SortTitle): err=%v total=%d len=%d", err, total, len(byTitle))
+	}
+	if byTitle[0].ID != 101 || byTitle[1].ID != 103 || byTitle[2].ID != 102 {
+		t.Fatalf("unexpected SortTitle order after insert: %d, %d, %d", byTitle[0].ID, byTitle[1].ID, byTitle[2].ID)
+	}
+
+	// CommunityRating DESC: Alpha (8.8), Interstellar (8.7), Zeta (7.4)
+	byRating, _, err := svc.BrowseLibrary(ctx, acc, libID, KindMovie, SortByCommunityRating, true, 0, 10)
+	if err != nil {
+		t.Fatalf("BrowseLibrary(Rating): %v", err)
+	}
+	if byRating[0].ID != 101 || byRating[1].ID != 103 || byRating[2].ID != 102 {
+		t.Fatalf("unexpected Rating order after insert: %d, %d, %d", byRating[0].ID, byRating[1].ID, byRating[2].ID)
+	}
+
+	// PremiereDate DESC: Zeta (2020), Interstellar (2014), Alpha (2010)
+	byPremiere, _, err := svc.BrowseLibrary(ctx, acc, libID, KindMovie, SortByPremiereDate, true, 0, 10)
+	if err != nil {
+		t.Fatalf("BrowseLibrary(Premiere): %v", err)
+	}
+	if byPremiere[0].ID != 102 || byPremiere[1].ID != 103 || byPremiere[2].ID != 101 {
+		t.Fatalf("unexpected Premiere order after insert: %d, %d, %d", byPremiere[0].ID, byPremiere[1].ID, byPremiere[2].ID)
+	}
+
+	// Home.Latest has new movie first and Views[0].ItemCount updated to 3.
+	home, err := svc.Home(ctx, acc, 10)
+	if err != nil {
+		t.Fatalf("Home: %v", err)
+	}
+	if len(home.Latest) == 0 || home.Latest[0].ID != 103 {
+		t.Fatalf("expected Latest[0]=103, got %+v", home.Latest)
+	}
+	if len(home.Views) != 1 || home.Views[0].ItemCount != 3 {
+		t.Fatalf("expected Views[0].ItemCount=3, got %+v", home.Views)
+	}
+
+	// EN and CJK N-gram search both find the newly inserted movie.
+	for _, q := range []string{"Interstellar", "stel", "星际", "际穿越"} {
+		hits, err := svc.Search(ctx, acc, q, nil, 10)
+		if err != nil {
+			t.Fatalf("Search(%q): %v", q, err)
+		}
+		if len(hits) != 1 || hits[0].ID != 103 {
+			t.Fatalf("Search(%q): expected [103], got %+v", q, hits)
+		}
+	}
+
+	// Exact memory accounting check.
+	exactBytes := estimateShardBytes(svc.Index().getShard(libID))
+	if st.MemoryBytes != exactBytes {
+		t.Fatalf("incremental MemoryBytes drift after insert: got %d, exact=%d", st.MemoryBytes, exactBytes)
+	}
+
+	// Concurrent lock-free readers while incrementally inserting 20 more movies under -race.
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	errCh := make(chan error, 8)
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			wAcc := allAccess(int64(worker + 10))
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if _, _, err := svc.BrowseLibrary(ctx, wAcc, libID, KindMovie, SortBySortTitle, false, 0, 50); err != nil {
+					errCh <- err
+					return
+				}
+				if _, err := svc.Search(ctx, wAcc, "星际", nil, 10); err != nil {
+					errCh <- err
+					return
+				}
+				if _, err := svc.Home(ctx, wAcc, 5); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}(g)
+	}
+
+	curItems := itemsWithNew
+	for i := 0; i < 20; i++ {
+		id := int64(200 + i)
+		curItems = append(curItems, ItemSummary{
+			ID:          id,
+			LibraryID:   libID,
+			Kind:        KindMovie,
+			Title:       fmt.Sprintf("Concurrent Movie %02d", i),
+			SortTitle:   fmt.Sprintf("Concurrent Movie %02d", i),
+			AddedAtUnix: int64(10000 + i),
+		})
+		repo.setLibrary(LibraryView{ID: libID, Name: "Movies", Kind: LibraryKindMovie}, curItems)
+		if err := svc.RefreshItems(ctx, libID, []int64{id}); err != nil {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("concurrent RefreshItems(%d): %v", id, err)
+		}
+	}
+
+	close(stop)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	if got := repo.loadShardCalls.Load(); got != 1 {
+		t.Fatalf("expected 0 extra LoadLibraryShard calls across 20 concurrent inserts, got %d", got)
+	}
+	if stFinal := svc.Stats(); stFinal.TotalItems != 23 || stFinal.PatchCount != 21 || stFinal.RebuildCount != 1 {
+		t.Fatalf("unexpected final Stats: %+v", stFinal)
+	}
+}
+
+func TestIncrementalPatchItemsStructuralChangeFallsBackToRebuild(t *testing.T) {
+	repo := newMemRepo()
+	const (
+		libID    int64 = 10
+		seriesID int64 = 1000
+		seasonID int64 = 2001
+	)
+	items := []ItemSummary{
+		{ID: seriesID, LibraryID: libID, Kind: KindSeries, Title: "Severance", SortTitle: "Severance", AddedAtUnix: 100},
+		{ID: seasonID, LibraryID: libID, Kind: KindSeason, Title: "Season 1", SortTitle: "Season 01", SeriesID: seriesID, ParentID: seriesID, GroupNum: 1, ItemNum: 1},
+		{ID: 3001, LibraryID: libID, Kind: KindEpisode, Title: "Good News About Hell", SortTitle: "S01E01", SeriesID: seriesID, ParentID: seasonID, GroupNum: 1, ItemNum: 1, AddedAtUnix: 200},
+		{ID: 3002, LibraryID: libID, Kind: KindEpisode, Title: "Half Loop", SortTitle: "S01E02", SeriesID: seriesID, ParentID: seasonID, GroupNum: 1, ItemNum: 2, AddedAtUnix: 300},
+	}
+	repo.setLibrary(LibraryView{ID: libID, Name: "TV", Kind: LibraryKindTV}, items)
+
+	svc := NewService(NewIndex(DefaultIndexConfig()), repo)
+	ctx := context.Background()
+	acc := allAccess(7)
+	if err := svc.RefreshAll(ctx); err != nil {
+		t.Fatalf("RefreshAll: %v", err)
+	}
+
+	// Mark Episode 1 watched -> UnplayedCount = 1.
+	svc.ApplyPlaystate(7, 3001, UserItemSummary{Watched: true, PlayCount: 1, LastPlayedUnix: 1000})
+	serBefore, err := svc.GetItemSummary(ctx, acc, seriesID)
+	if err != nil || serBefore.UserState.UnplayedCount != 1 {
+		t.Fatalf("expected initial UnplayedCount=1, got err=%v state=%+v", err, serBefore.UserState)
+	}
+
+	// 1. Inserting a new episode (hierarchical structural change) must fall back to LoadLibraryShard.
+	itemsWithEp3 := append(append([]ItemSummary(nil), items...), ItemSummary{
+		ID:          3003,
+		LibraryID:   libID,
+		Kind:        KindEpisode,
+		Title:       "In Perpetuity",
+		SortTitle:   "S01E03",
+		SeriesID:    seriesID,
+		ParentID:    seasonID,
+		GroupNum:    1,
+		ItemNum:     3,
+		AddedAtUnix: 400,
+	})
+	repo.setLibrary(LibraryView{ID: libID, Name: "TV", Kind: LibraryKindTV}, itemsWithEp3)
+
+	if err := svc.RefreshItems(ctx, libID, []int64{3003}); err != nil {
+		t.Fatalf("RefreshItems(new episode 3003): %v", err)
+	}
+	if got := repo.loadShardCalls.Load(); got != 2 {
+		t.Fatalf("expected fallback to LoadLibraryShard (total 2 calls), got %d", got)
+	}
+	st := svc.Stats()
+	if st.RebuildCount != 2 || st.PatchCount != 0 {
+		t.Fatalf("expected RebuildCount=2 PatchCount=0 after episode insert fallback, got %+v", st)
+	}
+
+	// Euler-Tour UnplayedCount must now reflect all 3 episodes (1 watched -> 2 unplayed).
+	serAfter, err := svc.GetItemSummary(ctx, acc, seriesID)
+	if err != nil {
+		t.Fatalf("GetItemSummary(series) after rebuild: %v", err)
+	}
+	if serAfter.UserState.UnplayedCount != 2 {
+		t.Fatalf("expected Series UnplayedCount=2 after adding ep3, got %+v", serAfter.UserState)
+	}
+	seasons, err := svc.SeriesDrillDown(ctx, acc, seriesID, 0)
+	if err != nil || len(seasons) != 1 || seasons[0].UserState.UnplayedCount != 2 {
+		t.Fatalf("expected Season 1 UnplayedCount=2, got err=%v seasons=%+v", err, seasons)
+	}
+
+	// 2. Changing tree linkage (ItemNum) on an existing episode must also fall back to rebuild.
+	reordered := append([]ItemSummary(nil), itemsWithEp3...)
+	reordered[4].ItemNum = 10
+	repo.setLibrary(LibraryView{ID: libID, Name: "TV", Kind: LibraryKindTV}, reordered)
+	if err := svc.RefreshItems(ctx, libID, []int64{3003}); err != nil {
+		t.Fatalf("RefreshItems(reordered episode 3003): %v", err)
+	}
+	if got := repo.loadShardCalls.Load(); got != 3 {
+		t.Fatalf("expected fallback to LoadLibraryShard on episode ItemNum change (total 3), got %d", got)
+	}
+
+	// 3. Deleting an item (LoadItemSummaries returns fewer items than requested) falls back cleanly.
+	withoutEp3 := itemsWithEp3[:4]
+	repo.setLibrary(LibraryView{ID: libID, Name: "TV", Kind: LibraryKindTV}, withoutEp3)
+	if err := svc.RefreshItems(ctx, libID, []int64{3003}); err != nil {
+		t.Fatalf("RefreshItems(deleted 3003): %v", err)
+	}
+	if got := repo.loadShardCalls.Load(); got != 4 {
+		t.Fatalf("expected fallback to LoadLibraryShard on deleted item (total 4), got %d", got)
+	}
+	serAfterDelete, err := svc.GetItemSummary(ctx, acc, seriesID)
+	if err != nil || serAfterDelete.UserState.UnplayedCount != 1 {
+		t.Fatalf("expected UnplayedCount=1 after ep3 deletion rebuild, got err=%v state=%+v", err, serAfterDelete.UserState)
+	}
+
+	// 4. Direct PatchItems guardrail check: new album-linked track returns false, and memory budget overflow returns false.
+	if svc.Index().PatchItems(libID, []ItemSummary{{ID: 9001, LibraryID: libID, Kind: KindTrack, Title: "Track 1", ParentID: 8000}}) {
+		t.Fatalf("expected PatchItems to reject new album-linked track")
+	}
+
+	tightIdx := NewIndex(IndexConfig{MaxMemoryBytes: estimateShardBytes(svc.Index().getShard(libID)) + 64})
+	tightSvc := NewService(tightIdx, repo)
+	if err := tightSvc.RefreshLibrary(ctx, libID); err != nil {
+		t.Fatalf("tight RefreshLibrary: %v", err)
+	}
+	// Inserting a movie with a large title exceeds the tight memory budget -> PatchItems returns false -> RefreshItems falls back & degrades cleanly.
+	bigMovie := ItemSummary{
+		ID:          9999,
+		LibraryID:   libID,
+		Kind:        KindMovie,
+		Title:       strings.Repeat("OversizedTitle", 64),
+		SortTitle:   strings.Repeat("OversizedTitle", 64),
+		AddedAtUnix: 9999,
+	}
+	repo.setLibrary(LibraryView{ID: libID, Name: "TV", Kind: LibraryKindTV}, append(append([]ItemSummary(nil), withoutEp3...), bigMovie))
+	if err := tightSvc.RefreshItems(ctx, libID, []int64{9999}); err != nil {
+		t.Fatalf("tight RefreshItems: %v", err)
+	}
+	if !tightIdx.IsDegraded(libID) {
+		t.Fatalf("expected shard to degrade via RefreshLibrary fallback when patch exceeds MaxMemoryBytes")
+	}
+	if tightStats := tightSvc.Stats(); tightStats.DegradedShards != 1 || tightStats.LoadedShards != 0 || tightStats.PatchCount != 0 {
+		t.Fatalf("unexpected tight Stats after degradation: %+v", tightStats)
+	}
 }

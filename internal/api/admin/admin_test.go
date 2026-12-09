@@ -18,6 +18,7 @@ import (
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/jobs"
+	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
@@ -275,6 +276,7 @@ func TestHealthzAndAdminRBACEnforcement(t *testing.T) {
 		{http.MethodDelete, "/admin/v1/sessions/2"},
 		{http.MethodPost, "/admin/v1/libraries/1/scan"},
 		{http.MethodGet, "/admin/v1/playback/active"},
+		{http.MethodGet, "/admin/v1/playback/diagnostics"},
 		{http.MethodGet, "/admin/v1/workers"},
 		{http.MethodDelete, "/admin/v1/workers/gpu-1"},
 		{http.MethodGet, "/admin/v1/items/42/metadata"},
@@ -609,5 +611,179 @@ func TestAdminMetadataGetUpdateLockImportExport(t *testing.T) {
 	missing := doAdminJSON(t, env.routes, http.MethodGet, "/admin/v1/items/999/metadata", env.adminToken, nil)
 	if missing.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for missing item metadata, got %d", missing.Code)
+	}
+}
+
+type stubSegStats struct {
+	stats segcache.Stats
+}
+
+func (s stubSegStats) Stats() segcache.Stats { return s.stats }
+
+type stubSchedulerStats struct {
+	stats compute.SchedulerStats
+}
+
+func (s stubSchedulerStats) Stats() compute.SchedulerStats { return s.stats }
+
+type stubCatalogStats struct {
+	snap adminapi.CatalogMetricsSnapshot
+}
+
+func (s stubCatalogStats) CatalogMetrics() adminapi.CatalogMetricsSnapshot { return s.snap }
+
+func TestAdminPlaybackDiagnosticsAndExpandedOpenMetrics(t *testing.T) {
+	env := setupAdminEnv(t)
+
+	diagLog := playback.NewDecisionLog(300)
+	for i := 0; i < 5; i++ {
+		tier := playback.TierDirectPlay
+		reason := ""
+		if i == 2 {
+			tier = playback.TierDemuxedHybrid
+			reason = "audio_codec_incompatible"
+		} else if i >= 3 {
+			tier = playback.TierWindowTranscode
+			reason = "video_incompatible_or_bitrate"
+		}
+		diagLog.Record(playback.DecisionTrace{
+			Timestamp:        env.now.Add(time.Duration(i) * time.Second),
+			Protocol:         "emby",
+			UserID:           env.userID,
+			SessionID:        env.userSessID,
+			ItemID:           int64(1000 + i),
+			AssetID:          int64(2000 + i),
+			Tier:             tier,
+			ProfileHash:      "profile-hash",
+			TranscodeReason:  reason,
+			SubtitleDelivery: playback.SubtitleNone,
+			PlanDurationUS:   int64(100 + i),
+		})
+	}
+
+	h := adminapi.NewHandler(adminapi.Config{
+		NodeID:    "admin-obs-1",
+		Identity:  env.idSvc,
+		Playstate: env.psSvc,
+		Workers:   env.workers,
+		SegmentStats: stubSegStats{stats: segcache.Stats{
+			Hits:       10,
+			Misses:     3,
+			Coalesced:  2,
+			Entries:    7,
+			UsedBytes:  8192,
+			MaxBytes:   65536,
+			SpillFiles: 1,
+			L2Hits:     4,
+			L2Writes:   6,
+			PeerHits:   5,
+		}},
+		Diagnostics: diagLog,
+		SchedulerStats: stubSchedulerStats{stats: compute.SchedulerStats{
+			ActiveSessions:  3,
+			ActiveStreams:   4,
+			UsedSlots:       2,
+			MaxSlots:        8,
+			Preemptions:     11,
+			PoolBusyRejects: 2,
+		}},
+		CatalogStats: stubCatalogStats{snap: adminapi.CatalogMetricsSnapshot{
+			LoadedShards:   4,
+			DegradedShards: 1,
+			TotalItems:     12345,
+			MemoryBytes:    4096000,
+			MaxMemoryBytes: 67108864,
+			CachedUsers:    9,
+			PatchCount:     77,
+			RebuildCount:   3,
+		}},
+		Now: func() time.Time { return env.now },
+	})
+	routes := h.Routes()
+
+	// 1. GET /admin/v1/playback/diagnostics with default limit.
+	diagRec := doAdminJSON(t, routes, http.MethodGet, "/admin/v1/playback/diagnostics", env.adminToken, nil)
+	if diagRec.Code != http.StatusOK {
+		t.Fatalf("diagnostics status=%d body=%s", diagRec.Code, diagRec.Body.String())
+	}
+	var diagResp adminapi.PlaybackDiagnosticsResponse
+	if err := json.Unmarshal(diagRec.Body.Bytes(), &diagResp); err != nil {
+		t.Fatalf("decode diagnostics: %v", err)
+	}
+	if diagResp.Summary.TotalPlans != 5 {
+		t.Fatalf("summary.total_plans = %d, want 5", diagResp.Summary.TotalPlans)
+	}
+	if len(diagResp.Recent) != 5 || diagResp.Recent[0].ItemID != 1004 || diagResp.Recent[4].ItemID != 1000 {
+		t.Fatalf("unexpected recent ordering: %+v", diagResp.Recent)
+	}
+
+	// 2. Custom ?limit=2.
+	diagLim := doAdminJSON(t, routes, http.MethodGet, "/admin/v1/playback/diagnostics?limit=2", env.adminToken, nil)
+	if diagLim.Code != http.StatusOK {
+		t.Fatalf("diagnostics limit=2 status=%d", diagLim.Code)
+	}
+	var limResp adminapi.PlaybackDiagnosticsResponse
+	_ = json.Unmarshal(diagLim.Body.Bytes(), &limResp)
+	if len(limResp.Recent) != 2 || limResp.Recent[0].ItemID != 1004 || limResp.Recent[1].ItemID != 1003 {
+		t.Fatalf("unexpected limited recent: %+v", limResp.Recent)
+	}
+
+	// 3. Invalid ?limit -> 400.
+	badLim := doAdminJSON(t, routes, http.MethodGet, "/admin/v1/playback/diagnostics?limit=abc", env.adminToken, nil)
+	if badLim.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid limit, got %d", badLim.Code)
+	}
+
+	// 4. Expanded OpenMetrics rendering.
+	metRec := doAdminJSON(t, routes, http.MethodGet, "/admin/v1/metrics", env.adminToken, nil)
+	if metRec.Code != http.StatusOK {
+		t.Fatalf("metrics status=%d body=%s", metRec.Code, metRec.Body.String())
+	}
+	body := metRec.Body.String()
+	expected := []string{
+		"goby_segcache_l2_hits_total 4",
+		"goby_segcache_l2_writes_total 6",
+		"goby_segcache_peer_hits_total 5",
+		"goby_scheduler_active_sessions 3",
+		"goby_scheduler_active_streams 4",
+		"goby_scheduler_used_slots 2",
+		"goby_scheduler_max_slots 8",
+		"goby_scheduler_preemptions_total 11",
+		"goby_scheduler_pool_busy_rejects_total 2",
+		"goby_cqrs_loaded_shards 4",
+		"goby_cqrs_degraded_shards 1",
+		"goby_cqrs_items_total 12345",
+		"goby_cqrs_memory_bytes 4096000",
+		"goby_cqrs_max_memory_bytes 67108864",
+		"goby_cqrs_cached_users 9",
+		"goby_cqrs_patches_total 77",
+		"goby_cqrs_rebuilds_total 3",
+		`goby_playback_plans_total{tier="demuxed_hybrid"} 1`,
+		`goby_playback_plans_total{tier="direct_play"} 2`,
+		`goby_playback_plans_total{tier="window_transcode"} 2`,
+		`goby_playback_transcode_reasons_total{reason="audio_codec_incompatible"} 1`,
+		`goby_playback_transcode_reasons_total{reason="video_incompatible_or_bitrate"} 2`,
+		"goby_go_goroutines ",
+		"goby_go_heap_alloc_bytes ",
+		"goby_go_gc_cycles_total ",
+		"# EOF",
+	}
+	for _, want := range expected {
+		if !strings.Contains(body, want) {
+			t.Errorf("metrics output missing %q\nfull output:\n%s", want, body)
+		}
+	}
+
+	// Verify deterministic sorted order for labeled playback metrics.
+	idxHybrid := strings.Index(body, `goby_playback_plans_total{tier="demuxed_hybrid"}`)
+	idxDirect := strings.Index(body, `goby_playback_plans_total{tier="direct_play"}`)
+	idxWindow := strings.Index(body, `goby_playback_plans_total{tier="window_transcode"}`)
+	if !(idxHybrid < idxDirect && idxDirect < idxWindow) {
+		t.Errorf("goby_playback_plans_total labels not sorted deterministically: %d, %d, %d", idxHybrid, idxDirect, idxWindow)
+	}
+	idxAudio := strings.Index(body, `goby_playback_transcode_reasons_total{reason="audio_codec_incompatible"}`)
+	idxVideo := strings.Index(body, `goby_playback_transcode_reasons_total{reason="video_incompatible_or_bitrate"}`)
+	if !(idxAudio < idxVideo) {
+		t.Errorf("goby_playback_transcode_reasons_total labels not sorted deterministically: %d, %d", idxAudio, idxVideo)
 	}
 }

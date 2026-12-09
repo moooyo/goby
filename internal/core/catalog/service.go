@@ -25,6 +25,12 @@ type HomeFallbackRepository interface {
 	QueryHomeFallback(ctx context.Context, access UserAccess, libraryIDs []int64, limit int) (resume []ItemSummary, nextUp []ItemSummary, latest []ItemSummary, err error)
 }
 
+// ItemSummaryLoader is an optional extension of Repository that loads a small targeted
+// set of compact ItemSummary projections for incremental Copy-on-Write shard patching.
+type ItemSummaryLoader interface {
+	LoadItemSummaries(ctx context.Context, libraryID int64, itemIDs []int64) ([]ItemSummary, error)
+}
+
 // Service combines the sharded Copy-on-Write CQRS Index with Repository fallbacks
 // to serve protocol-neutral catalog queries.
 type Service struct {
@@ -64,6 +70,14 @@ func (s *Service) Index() *Index {
 	return s.index
 }
 
+// Stats returns live operational metrics from the underlying sharded CQRS Index.
+func (s *Service) Stats() IndexStats {
+	if s == nil || s.index == nil {
+		return IndexStats{}
+	}
+	return s.index.Stats()
+}
+
 // RefreshAll loads every library from the Repository and replaces its shard in Index.
 func (s *Service) RefreshAll(ctx context.Context) error {
 	if s.repo == nil {
@@ -100,6 +114,58 @@ func (s *Service) RefreshLibrary(ctx context.Context, libraryID int64) error {
 		s.detailCache.InvalidateLibrary(libraryID)
 	}
 	return nil
+}
+
+// RefreshItems incrementally patches a small set of changed/added items (<= 32)
+// into an already-loaded non-degraded library shard without reloading the full
+// library. Whenever the patch is ineligible (degraded/unloaded shard, > 32 items,
+// missing/deleted items, hierarchical tree changes, or memory budget pressure),
+// it transparently falls back to RefreshLibrary.
+func (s *Service) RefreshItems(ctx context.Context, libraryID int64, itemIDs []int64) error {
+	if s.detailCache != nil {
+		for _, id := range itemIDs {
+			if id > 0 {
+				s.detailCache.InvalidateItem(id)
+			}
+		}
+	}
+
+	if s.repo == nil {
+		return s.RefreshLibrary(ctx, libraryID)
+	}
+
+	uniqueIDs := make([]int64, 0, len(itemIDs))
+	seen := make(map[int64]struct{}, len(itemIDs))
+	for _, id := range itemIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		uniqueIDs = append(uniqueIDs, id)
+	}
+
+	if len(uniqueIDs) == 0 || len(uniqueIDs) > maxPatchItems {
+		return s.RefreshLibrary(ctx, libraryID)
+	}
+
+	sh := s.index.getShard(libraryID)
+	if sh == nil || sh.degraded {
+		return s.RefreshLibrary(ctx, libraryID)
+	}
+
+	if loader, ok := s.repo.(ItemSummaryLoader); ok {
+		loaded, err := loader.LoadItemSummaries(ctx, libraryID, uniqueIDs)
+		if err == nil && len(loaded) == len(uniqueIDs) {
+			if s.index.PatchItems(libraryID, loaded) {
+				return nil
+			}
+		}
+	}
+
+	return s.RefreshLibrary(ctx, libraryID)
 }
 
 // ApplyPlaystate synchronously writes a playstate transition into the active-user LRU

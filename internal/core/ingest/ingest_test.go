@@ -3,11 +3,14 @@ package ingest
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -55,6 +58,7 @@ type memAsset struct {
 	RelPath          string
 	FileSize         int64
 	MtimeNS          int64
+	Fingerprint      string
 	MediaRevision    int32
 	Status           string
 	ProbeSource      string
@@ -97,13 +101,15 @@ func (r *memoryRepo) LoadExistingAssets(_ context.Context, libraryID int64) (map
 	defer r.mu.Unlock()
 	out := make(map[string]ExistingAsset)
 	for _, a := range r.assetsByLibPath {
-		if a.LibraryID == libraryID && a.Status == "active" {
+		if a.LibraryID == libraryID && (a.Status == "active" || (a.Status == "missing" && a.Fingerprint != "")) {
 			out[a.RelPath] = ExistingAsset{
 				AssetID:       a.ID,
 				RelPath:       a.RelPath,
 				FileSize:      a.FileSize,
 				MtimeNS:       a.MtimeNS,
 				MediaRevision: a.MediaRevision,
+				Fingerprint:   a.Fingerprint,
+				Status:        a.Status,
 			}
 		}
 	}
@@ -210,6 +216,7 @@ func (r *memoryRepo) UpsertBatch(_ context.Context, libraryID int64, batch Inges
 			RelPath:          asset.RelPath,
 			FileSize:         asset.FileSize,
 			MtimeNS:          asset.MtimeNS,
+			Fingerprint:      asset.Fingerprint,
 			MediaRevision:    rev,
 			Status:           "active",
 			ProbeSource:      asset.Facts.ProbeSource,
@@ -241,6 +248,45 @@ func (r *memoryRepo) MarkMissing(_ context.Context, libraryID int64, relPaths []
 		}
 	}
 	return marked, nil
+}
+
+func (r *memoryRepo) RelocateAssets(_ context.Context, libraryID int64, moves []RelocateRequest) ([]UpsertedRecord, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	records := make([]UpsertedRecord, 0, len(moves))
+	for _, m := range moves {
+		var oldKey string
+		var target *memAsset
+		for k, a := range r.assetsByLibPath {
+			if a.LibraryID == libraryID && a.ID == m.AssetID {
+				oldKey = k
+				target = a
+				break
+			}
+		}
+		if target == nil {
+			continue
+		}
+		delete(r.assetsByLibPath, oldKey)
+		target.RelPath = m.NewRelPath
+		target.MtimeNS = m.MtimeNS
+		target.Status = "active"
+		newKey := fmt.Sprintf("%d:%s", libraryID, m.NewRelPath)
+		r.assetsByLibPath[newKey] = target
+
+		var itemID int64
+		if v := r.versionsByID[target.VersionID]; v != nil {
+			itemID = v.ItemID
+		}
+		records = append(records, UpsertedRecord{
+			ItemID:        itemID,
+			VersionID:     target.VersionID,
+			AssetID:       target.ID,
+			RelPath:       target.RelPath,
+			MediaRevision: target.MediaRevision,
+		})
+	}
+	return records, nil
 }
 
 // --- Spy FallbackProber ---
@@ -1080,5 +1126,418 @@ func TestScannerPrefersWalkStreamWithPaginatedFallback(t *testing.T) {
 	}
 	if stWalk.FilesVisited != stStream.FilesVisited || stWalk.Upserted != stStream.Upserted {
 		t.Fatalf("Walk fallback stats %+v != WalkStream stats %+v", stWalk, stStream)
+	}
+}
+
+type countingReaderAt struct {
+	inner     io.ReaderAt
+	bytesRead atomic.Int64
+}
+
+func (c *countingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	n, err := c.inner.ReadAt(p, off)
+	c.bytesRead.Add(int64(n))
+	return n, err
+}
+
+func TestComputeFingerprintDeterminismAndSensitivity(t *testing.T) {
+	// 1. Empty file (size == 0) produces deterministic "pf1:" + sha256(size=0)[:16].
+	var zeroSize [8]byte
+	wantZeroSum := sha256.Sum256(zeroSize[:])
+	wantZeroFP := "pf1:" + hex.EncodeToString(wantZeroSum[:16])
+
+	fpZero, err := ComputeFingerprint(bytes.NewReader(nil), 0)
+	if err != nil {
+		t.Fatalf("ComputeFingerprint(size=0): %v", err)
+	}
+	if fpZero != wantZeroFP || len(fpZero) != 36 {
+		t.Fatalf("empty fingerprint = %q (len=%d), want %q (len=36)", fpZero, len(fpZero), wantZeroFP)
+	}
+
+	makePayload := func(n int) []byte {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = byte((i*31 + 17) & 0xFF)
+		}
+		return b
+	}
+
+	// 2. Small file (<= 64 KiB): deterministic and sensitive to any byte flip.
+	small := makePayload(4 * 1024)
+	fpSmall1, err := ComputeFingerprint(bytes.NewReader(small), int64(len(small)))
+	if err != nil {
+		t.Fatalf("ComputeFingerprint(small): %v", err)
+	}
+	fpSmall2, err := ComputeFingerprint(bytes.NewReader(small), int64(len(small)))
+	if err != nil {
+		t.Fatalf("ComputeFingerprint(small repeat): %v", err)
+	}
+	if fpSmall1 != fpSmall2 || !strings.HasPrefix(fpSmall1, "pf1:") || len(fpSmall1) != 36 {
+		t.Fatalf("small fingerprint mismatch or bad format: %q vs %q", fpSmall1, fpSmall2)
+	}
+	smallFlip := append([]byte(nil), small...)
+	smallFlip[len(smallFlip)/2] ^= 0x01
+	fpSmallFlip, err := ComputeFingerprint(bytes.NewReader(smallFlip), int64(len(smallFlip)))
+	if err != nil {
+		t.Fatalf("ComputeFingerprint(small flip): %v", err)
+	}
+	if fpSmallFlip == fpSmall1 {
+		t.Fatalf("single-byte flip in small file did not change fingerprint (%q)", fpSmall1)
+	}
+
+	// 3. Medium file (64 KiB < size <= 128 KiB): head + tail windows cover full file.
+	med := makePayload(96 * 1024)
+	fpMed, err := ComputeFingerprint(bytes.NewReader(med), int64(len(med)))
+	if err != nil {
+		t.Fatalf("ComputeFingerprint(medium): %v", err)
+	}
+	for _, pos := range []int{0, 1024, len(med) / 2, len(med) - 1} {
+		mut := append([]byte(nil), med...)
+		mut[pos] ^= 0x80
+		fpMut, err := ComputeFingerprint(bytes.NewReader(mut), int64(len(mut)))
+		if err != nil {
+			t.Fatalf("ComputeFingerprint(medium flip @%d): %v", pos, err)
+		}
+		if fpMut == fpMed {
+			t.Fatalf("single-byte flip at %d in medium file did not change fingerprint", pos)
+		}
+	}
+
+	// 4. Large file (> 512 KiB): bounded <= 192 KiB I/O, sensitive in head/mid/tail.
+	const largeSize = 600 * 1024
+	large := makePayload(largeSize)
+	cra := &countingReaderAt{inner: bytes.NewReader(large)}
+	fpLarge, err := ComputeFingerprint(cra, largeSize)
+	if err != nil {
+		t.Fatalf("ComputeFingerprint(large): %v", err)
+	}
+	if len(fpLarge) != 36 || !strings.HasPrefix(fpLarge, "pf1:") {
+		t.Fatalf("unexpected large fingerprint format: %q", fpLarge)
+	}
+	if cra.bytesRead.Load() > 3*FingerprintWindowBytes {
+		t.Fatalf("ComputeFingerprint read %d bytes, want <= %d", cra.bytesRead.Load(), 3*FingerprintWindowBytes)
+	}
+
+	headPos := 123
+	midPos := largeSize/2 + 7
+	tailPos := largeSize - 17
+	for name, pos := range map[string]int{"head": headPos, "middle": midPos, "tail": tailPos} {
+		mut := append([]byte(nil), large...)
+		mut[pos] ^= 0x42
+		fpMut, err := ComputeFingerprint(bytes.NewReader(mut), largeSize)
+		if err != nil {
+			t.Fatalf("ComputeFingerprint(large %s flip): %v", name, err)
+		}
+		if fpMut == fpLarge {
+			t.Fatalf("single-byte change in %s (offset %d) did not change fingerprint", name, pos)
+		}
+	}
+
+	// Changing a byte in the unsampled gap between head (64 KiB) and middle (268 KiB)
+	// leaves the partial fingerprint unchanged, confirming bounded sampling.
+	gapMut := append([]byte(nil), large...)
+	gapMut[100*1024] ^= 0xFF
+	fpGap, err := ComputeFingerprint(bytes.NewReader(gapMut), largeSize)
+	if err != nil {
+		t.Fatalf("ComputeFingerprint(large gap): %v", err)
+	}
+	if fpGap != fpLarge {
+		t.Fatalf("unexpected fingerprint change outside sampled windows: %q vs %q", fpGap, fpLarge)
+	}
+}
+
+func TestScannerRelocatesRenamedAndMovedAssetPreservingAssetID(t *testing.T) {
+	ctx := context.Background()
+	backend := storage.NewMemoryBackend()
+	repo := newMemoryRepo()
+	queue := jobs.NewMemoryQueue()
+	eventBus := bus.NewMemoryBus("test-node")
+	defer func() { _ = eventBus.Close() }()
+
+	var deltaMu sync.Mutex
+	var deltaEvents []CatalogDeltaEvent
+	unsub := eventBus.Subscribe(bus.TopicCatalogDelta, func(_ context.Context, ev bus.Event) {
+		var d CatalogDeltaEvent
+		if err := json.Unmarshal(ev.Payload, &d); err == nil {
+			deltaMu.Lock()
+			deltaEvents = append(deltaEvents, d)
+			deltaMu.Unlock()
+		}
+	})
+	defer unsub()
+
+	t0 := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC).UnixNano()
+	origPath := "SciFi/Dune (2024)/Dune (2024) - 4K.mkv"
+	mkvBytes := buildSyntheticMKV(155_000, 3840, 2160, true) // includes embedded subtitle stream
+	if err := backend.Put(origPath, mkvBytes, t0, ""); err != nil {
+		t.Fatalf("Put(orig): %v", err)
+	}
+
+	scanner := NewScanner(repo, queue, eventBus, nil, ScannerConfig{Workers: 2, BatchSize: 16})
+
+	// 1. Initial cold scan.
+	coldStats, err := scanner.ScanLibrary(ctx, LibraryTarget{
+		LibraryID: 1,
+		Kind:      LibraryKindMovie,
+		Backend:   backend,
+	})
+	if err != nil {
+		t.Fatalf("cold ScanLibrary: %v", err)
+	}
+	if coldStats.Upserted != 1 || coldStats.Relocated != 0 || coldStats.MarkedMissing != 0 {
+		t.Fatalf("unexpected cold stats: %+v", coldStats)
+	}
+	// Expect 1 MetadataImport + 1 SubtitleExtract job on initial ingest.
+	if coldStats.JobsEnqueued != 2 {
+		t.Fatalf("cold JobsEnqueued = %d, want 2", coldStats.JobsEnqueued)
+	}
+
+	origAsset := repo.assetsByLibPath["1:"+origPath]
+	if origAsset == nil {
+		t.Fatalf("missing initial asset at %s", origPath)
+	}
+	origAssetID := origAsset.ID
+	origVersionID := origAsset.VersionID
+	origItemID := repo.versionsByID[origVersionID].ItemID
+	if !strings.HasPrefix(origAsset.Fingerprint, "pf1:") || len(origAsset.Fingerprint) != 36 {
+		t.Fatalf("unexpected persisted fingerprint: %q", origAsset.Fingerprint)
+	}
+
+	// Drain initial jobs and clear delta events before moving the file.
+	for {
+		j, err := queue.ClaimNext(ctx, "worker-1", []string{jobs.KindMetadataImport, jobs.KindSubtitleExtract}, time.Minute)
+		if err != nil {
+			t.Fatalf("ClaimNext: %v", err)
+		}
+		if j == nil {
+			break
+		}
+		_ = queue.Complete(ctx, j.ID, "worker-1")
+	}
+	deltaMu.Lock()
+	deltaEvents = nil
+	deltaMu.Unlock()
+
+	// 2. Move file to a new folder and rename it (with updated mtime).
+	t1 := t0 + int64(5*time.Minute)
+	movedPath := "Favorites/4K/Dune Part Two (2024) [REMUX].mkv"
+	if err := backend.Delete(origPath); err != nil {
+		t.Fatalf("Delete(orig): %v", err)
+	}
+	if err := backend.Put(movedPath, mkvBytes, t1, ""); err != nil {
+		t.Fatalf("Put(moved): %v", err)
+	}
+
+	relocStats, err := scanner.ScanLibrary(ctx, LibraryTarget{
+		LibraryID: 1,
+		Kind:      LibraryKindMovie,
+		Backend:   backend,
+	})
+	if err != nil {
+		t.Fatalf("relocate ScanLibrary: %v", err)
+	}
+	if relocStats.Relocated != 1 || relocStats.Upserted != 0 || relocStats.MarkedMissing != 0 || relocStats.ProbedNative != 0 {
+		t.Fatalf("unexpected relocate stats: %+v", relocStats)
+	}
+	if relocStats.JobsEnqueued != 0 {
+		t.Fatalf("expected 0 redundant jobs (no subtitle re-extraction) on move/rename, got %d", relocStats.JobsEnqueued)
+	}
+
+	if _, stillAtOld := repo.assetsByLibPath["1:"+origPath]; stillAtOld {
+		t.Fatalf("old path %s still present in repo after relocation", origPath)
+	}
+	movedAsset := repo.assetsByLibPath["1:"+movedPath]
+	if movedAsset == nil {
+		t.Fatalf("moved asset missing at %s", movedPath)
+	}
+	if movedAsset.ID != origAssetID || movedAsset.VersionID != origVersionID || movedAsset.Status != "active" || movedAsset.MtimeNS != t1 {
+		t.Fatalf("relocated asset did not preserve identity: got %+v, want ID=%d VersionID=%d Status=active MtimeNS=%d",
+			movedAsset, origAssetID, origVersionID, t1)
+	}
+
+	// Verify delta event fired with targeted ItemIDs.
+	deltaMu.Lock()
+	if len(deltaEvents) != 1 || deltaEvents[0].Relocated != 1 || deltaEvents[0].Upserted != 0 || deltaEvents[0].MarkedMissing != 0 {
+		deltaMu.Unlock()
+		t.Fatalf("unexpected relocation delta events: %+v", deltaEvents)
+	}
+	if len(deltaEvents[0].ItemIDs) != 1 || deltaEvents[0].ItemIDs[0] != origItemID {
+		deltaMu.Unlock()
+		t.Fatalf("relocation delta ItemIDs = %v, want [%d]", deltaEvents[0].ItemIDs, origItemID)
+	}
+	deltaEvents = nil
+	deltaMu.Unlock()
+
+	// 3. Cross-scan relocation: delete -> scan (marks missing) -> place at third path -> scan (relocates back to active).
+	if err := backend.Delete(movedPath); err != nil {
+		t.Fatalf("Delete(moved): %v", err)
+	}
+	missStats, err := scanner.ScanLibrary(ctx, LibraryTarget{
+		LibraryID: 1,
+		Kind:      LibraryKindMovie,
+		Backend:   backend,
+	})
+	if err != nil {
+		t.Fatalf("missing ScanLibrary: %v", err)
+	}
+	if missStats.MarkedMissing != 1 || missStats.Relocated != 0 {
+		t.Fatalf("unexpected missing scan stats: %+v", missStats)
+	}
+	if a := repo.assetsByLibPath["1:"+movedPath]; a == nil || a.Status != "missing" {
+		t.Fatalf("expected missing status after delete, got %+v", a)
+	}
+
+	t2 := t1 + int64(5*time.Minute)
+	thirdPath := "Archive/Dune_2024_Final.mkv"
+	if err := backend.Put(thirdPath, mkvBytes, t2, ""); err != nil {
+		t.Fatalf("Put(third): %v", err)
+	}
+	reappearStats, err := scanner.ScanLibrary(ctx, LibraryTarget{
+		LibraryID: 1,
+		Kind:      LibraryKindMovie,
+		Backend:   backend,
+	})
+	if err != nil {
+		t.Fatalf("cross-scan relocate ScanLibrary: %v", err)
+	}
+	if reappearStats.Relocated != 1 || reappearStats.Upserted != 0 || reappearStats.MarkedMissing != 0 || reappearStats.JobsEnqueued != 0 {
+		t.Fatalf("unexpected cross-scan relocate stats: %+v", reappearStats)
+	}
+	thirdAsset := repo.assetsByLibPath["1:"+thirdPath]
+	if thirdAsset == nil || thirdAsset.ID != origAssetID || thirdAsset.Status != "active" {
+		t.Fatalf("cross-scan relocated asset = %+v, want ID=%d Status=active", thirdAsset, origAssetID)
+	}
+}
+
+func TestScannerCatalogDeltaEventIncludesItemIDsForSmallScans(t *testing.T) {
+	ctx := context.Background()
+	eventBus := bus.NewMemoryBus("test-node")
+	defer func() { _ = eventBus.Close() }()
+
+	var deltaMu sync.Mutex
+	var deltaEvents []CatalogDeltaEvent
+	unsub := eventBus.Subscribe(bus.TopicCatalogDelta, func(_ context.Context, ev bus.Event) {
+		var d CatalogDeltaEvent
+		if err := json.Unmarshal(ev.Payload, &d); err == nil {
+			deltaMu.Lock()
+			deltaEvents = append(deltaEvents, d)
+			deltaMu.Unlock()
+		}
+	})
+	defer unsub()
+
+	t0 := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC).UnixNano()
+
+	// 1. Small 1-item scan populates ItemIDs with the exact item ID.
+	smallBackend := storage.NewMemoryBackend()
+	smallRepo := newMemoryRepo()
+	if err := smallBackend.Put("Arrival (2016)/Arrival (2016).mp4", buildSyntheticMP4(116_000, 0, false), t0, ""); err != nil {
+		t.Fatalf("Put(Arrival): %v", err)
+	}
+	smallScanner := NewScanner(smallRepo, nil, eventBus, nil, ScannerConfig{Workers: 2, BatchSize: 16})
+	stSmall, err := smallScanner.ScanLibrary(ctx, LibraryTarget{
+		LibraryID: 101,
+		Kind:      LibraryKindMovie,
+		Backend:   smallBackend,
+	})
+	if err != nil {
+		t.Fatalf("small ScanLibrary: %v", err)
+	}
+	if stSmall.Upserted != 1 {
+		t.Fatalf("small Upserted = %d, want 1", stSmall.Upserted)
+	}
+	arrivalItem := smallRepo.itemsByKey[dbScopedCanonicalKey(101, "movie:arrival:2016")]
+	if arrivalItem == nil {
+		t.Fatal("missing Arrival catalog item")
+	}
+
+	deltaMu.Lock()
+	if len(deltaEvents) != 1 {
+		deltaMu.Unlock()
+		t.Fatalf("expected 1 delta event for small scan, got %d", len(deltaEvents))
+	}
+	if len(deltaEvents[0].ItemIDs) != 1 || deltaEvents[0].ItemIDs[0] != arrivalItem.ID {
+		deltaMu.Unlock()
+		t.Fatalf("small scan delta ItemIDs = %v, want [%d]", deltaEvents[0].ItemIDs, arrivalItem.ID)
+	}
+	deltaEvents = nil
+	deltaMu.Unlock()
+
+	// 2. Boundary scan of 32 items still populates ItemIDs.
+	boundaryBackend := storage.NewMemoryBackend()
+	boundaryRepo := newMemoryRepo()
+	for i := 1; i <= 32; i++ {
+		name := fmt.Sprintf("Boundary Film %02d (2020).mp4", i)
+		if err := boundaryBackend.Put(name, buildSyntheticMP4(uint32(60_000+i*100), 0, false), t0, ""); err != nil {
+			t.Fatalf("Put(%s): %v", name, err)
+		}
+	}
+	boundaryScanner := NewScanner(boundaryRepo, nil, eventBus, nil, ScannerConfig{Workers: 4, BatchSize: 16})
+	if _, err := boundaryScanner.ScanLibrary(ctx, LibraryTarget{
+		LibraryID: 102,
+		Kind:      LibraryKindMovie,
+		Backend:   boundaryBackend,
+	}); err != nil {
+		t.Fatalf("boundary ScanLibrary: %v", err)
+	}
+	deltaMu.Lock()
+	if len(deltaEvents) != 1 || len(deltaEvents[0].ItemIDs) != 32 {
+		deltaMu.Unlock()
+		t.Fatalf("32-item scan delta events = %+v, want 1 event with 32 ItemIDs", deltaEvents)
+	}
+	deltaEvents = nil
+	deltaMu.Unlock()
+
+	// 3. Large scan (>32 items) omits ItemIDs to trigger a full CQRS shard rebuild.
+	largeBackend := storage.NewMemoryBackend()
+	largeRepo := newMemoryRepo()
+	for i := 1; i <= 33; i++ {
+		name := fmt.Sprintf("Bulk Film %02d (2021).mp4", i)
+		if err := largeBackend.Put(name, buildSyntheticMP4(uint32(60_000+i*100), 0, false), t0, ""); err != nil {
+			t.Fatalf("Put(%s): %v", name, err)
+		}
+	}
+	largeScanner := NewScanner(largeRepo, nil, eventBus, nil, ScannerConfig{Workers: 4, BatchSize: 16})
+	stLarge, err := largeScanner.ScanLibrary(ctx, LibraryTarget{
+		LibraryID: 103,
+		Kind:      LibraryKindMovie,
+		Backend:   largeBackend,
+	})
+	if err != nil {
+		t.Fatalf("large ScanLibrary: %v", err)
+	}
+	if stLarge.Upserted != 33 {
+		t.Fatalf("large Upserted = %d, want 33", stLarge.Upserted)
+	}
+	deltaMu.Lock()
+	if len(deltaEvents) != 1 || deltaEvents[0].Upserted != 33 || len(deltaEvents[0].ItemIDs) != 0 {
+		deltaMu.Unlock()
+		t.Fatalf(">32-item scan delta events = %+v, want 1 event with empty ItemIDs", deltaEvents)
+	}
+	deltaEvents = nil
+	deltaMu.Unlock()
+
+	// 4. Small scan that also marks an asset missing omits ItemIDs.
+	if err := smallBackend.Delete("Arrival (2016)/Arrival (2016).mp4"); err != nil {
+		t.Fatalf("Delete(Arrival): %v", err)
+	}
+	if err := smallBackend.Put("Blade Runner (1982)/Blade Runner (1982).mp4", buildSyntheticMP4(117_000, 128, false), t0+int64(time.Minute), ""); err != nil {
+		t.Fatalf("Put(Blade Runner): %v", err)
+	}
+	stMixed, err := smallScanner.ScanLibrary(ctx, LibraryTarget{
+		LibraryID: 101,
+		Kind:      LibraryKindMovie,
+		Backend:   smallBackend,
+	})
+	if err != nil {
+		t.Fatalf("mixed ScanLibrary: %v", err)
+	}
+	if stMixed.Upserted != 1 || stMixed.MarkedMissing != 1 {
+		t.Fatalf("mixed stats = %+v, want Upserted=1 MarkedMissing=1", stMixed)
+	}
+	deltaMu.Lock()
+	defer deltaMu.Unlock()
+	if len(deltaEvents) != 1 || len(deltaEvents[0].ItemIDs) != 0 {
+		t.Fatalf("mixed scan with MarkedMissing>0 should omit ItemIDs, got %+v", deltaEvents)
 	}
 }

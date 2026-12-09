@@ -14,6 +14,7 @@ import (
 	"github.com/moooyo/goby/internal/compat"
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
+	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/idcodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
@@ -46,13 +47,14 @@ type Config struct {
 	ListenAddr string
 	TicketTTL  time.Duration
 
-	Identity   *identity.Service
-	Catalog    *catalog.Service
-	Playstate  *playstate.Service
-	MediaPlane *mediaplane.Service
-	Blobs      blob.Store
-	Bus        bus.Bus
-	Now        func() time.Time
+	Identity    *identity.Service
+	Catalog     *catalog.Service
+	Playstate   *playstate.Service
+	MediaPlane  *mediaplane.Service
+	Blobs       blob.Store
+	Bus         bus.Bus
+	Diagnostics *playback.DecisionLog
+	Now         func() time.Time
 }
 
 // Adapter implements compat.Adapter for the Emby playback & consumption protocol.
@@ -65,13 +67,14 @@ type Adapter struct {
 	listenAddr string
 	ticketTTL  time.Duration
 
-	identity   *identity.Service
-	catalog    *catalog.Service
-	playstate  *playstate.Service
-	mediaPlane *mediaplane.Service
-	blobs      blob.Store
-	eventBus   bus.Bus
-	now        func() time.Time
+	identity    *identity.Service
+	catalog     *catalog.Service
+	playstate   *playstate.Service
+	mediaPlane  *mediaplane.Service
+	blobs       blob.Store
+	eventBus    bus.Bus
+	diagnostics *playback.DecisionLog
+	now         func() time.Time
 
 	handler http.Handler
 
@@ -141,9 +144,10 @@ func NewAdapter(cfg Config) *Adapter {
 		catalog:    cfg.Catalog,
 		playstate:  cfg.Playstate,
 		mediaPlane: cfg.MediaPlane,
-		blobs:      cfg.Blobs,
-		eventBus:   cfg.Bus,
-		now:        nowFn,
+		blobs:       cfg.Blobs,
+		eventBus:    cfg.Bus,
+		diagnostics: cfg.Diagnostics,
+		now:         nowFn,
 		remoteCaps: make(map[int64]sessionCapabilities),
 	}
 	a.handler = a.buildHandler()

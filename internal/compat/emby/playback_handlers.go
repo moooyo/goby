@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
@@ -248,6 +249,7 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 			}
 
 			desc := buildAssetDescriptor(asset)
+			planStart := time.Now()
 			plan, err := playback.Plan(playback.PlanRequest{
 				Asset:             desc,
 				Client:            clientCap,
@@ -256,10 +258,12 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 				UserMaxBitrateBPS: principal.User.MaxBitrateBPS,
 				AllowTranscode:    allowTranscode,
 			})
+			planDur := time.Since(planStart)
 			if err != nil {
 				writeEmbyError(w, http.StatusForbidden, err.Error())
 				return
 			}
+			a.diagnostics.Record(playback.TraceFromPlan("emby", principal.User.ID, principal.SessionID, detail.ID, desc, plan, planDur, a.now().UTC()))
 
 			if a.mediaPlane != nil && (plan.Tier == playback.TierDemuxedHybrid || plan.Tier == playback.TierWindowTranscode) {
 				burnSubIdx := -1

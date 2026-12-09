@@ -115,18 +115,19 @@ func (r *stubAssetResolver) ResolveAsset(_ context.Context, assetID int64) (medi
 }
 
 type testEnv struct {
-	now        time.Time
-	bus        *bus.MemoryBus
-	idSvc      *identity.Service
-	catSvc     *catalog.Service
-	psSvc      *playstate.Service
-	mpSvc      *mediaplane.Service
-	workers    *compute.WorkerRegistry
-	workerAuth *workerwire.Authenticator
-	mux        *http.ServeMux
-	subBlobKey string
-	movieBytes []byte
-	subBytes   []byte
+	now         time.Time
+	bus         *bus.MemoryBus
+	idSvc       *identity.Service
+	catSvc      *catalog.Service
+	psSvc       *playstate.Service
+	mpSvc       *mediaplane.Service
+	workers     *compute.WorkerRegistry
+	workerAuth  *workerwire.Authenticator
+	diagnostics *playback.DecisionLog
+	mux         *http.ServeMux
+	subBlobKey  string
+	movieBytes  []byte
+	subBytes    []byte
 }
 
 func setupTestEnv(t *testing.T) *testEnv {
@@ -328,15 +329,18 @@ func setupTestEnv(t *testing.T) *testEnv {
 		t.Fatalf("NewAuthenticator: %v", err)
 	}
 
+	diagnostics := playback.NewDecisionLog(64)
+
 	h := apiv1.NewHandler(apiv1.Config{
-		NodeID:     "node-test-1",
-		Identity:   idSvc,
-		Catalog:    catSvc,
-		Playstate:  psSvc,
-		MediaPlane: mpSvc,
-		Workers:    workers,
-		WorkerAuth: workerAuth,
-		Now:        nowFn,
+		NodeID:      "node-test-1",
+		Identity:    idSvc,
+		Catalog:     catSvc,
+		Playstate:   psSvc,
+		MediaPlane:  mpSvc,
+		Workers:     workers,
+		WorkerAuth:  workerAuth,
+		Diagnostics: diagnostics,
+		Now:         nowFn,
 	})
 
 	rootMux := http.NewServeMux()
@@ -344,18 +348,19 @@ func setupTestEnv(t *testing.T) *testEnv {
 	rootMux.Handle("/media/v1/", mpSvc.Handler())
 
 	return &testEnv{
-		now:        now,
-		bus:        evBus,
-		idSvc:      idSvc,
-		catSvc:     catSvc,
-		psSvc:      psSvc,
-		mpSvc:      mpSvc,
-		workers:    workers,
-		workerAuth: workerAuth,
-		mux:        rootMux,
-		subBlobKey: subBlobKey,
-		movieBytes: movieBytes,
-		subBytes:   subBytes,
+		now:         now,
+		bus:         evBus,
+		idSvc:       idSvc,
+		catSvc:      catSvc,
+		psSvc:       psSvc,
+		mpSvc:       mpSvc,
+		workers:     workers,
+		workerAuth:  workerAuth,
+		diagnostics: diagnostics,
+		mux:         rootMux,
+		subBlobKey:  subBlobKey,
+		movieBytes:  movieBytes,
+		subBytes:    subBytes,
 	}
 }
 
@@ -632,6 +637,29 @@ func TestEndToEndNativeLoginBrowsePlaybackAndPlaystateRYW(t *testing.T) {
 	})
 	if deniedTranscode.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 when transcode disallowed by policy, got %d body=%s", deniedTranscode.Code, deniedTranscode.Body.String())
+	}
+
+	// Verify DecisionLog recorded the 3 successful playback plans (not the failed 403).
+	diagSum := env.diagnostics.Summary()
+	if diagSum.TotalPlans != 3 ||
+		diagSum.ByTier[string(playback.TierDirectPlay)] != 1 ||
+		diagSum.ByTier[string(playback.TierCMAFRemux)] != 1 ||
+		diagSum.ByTier[string(playback.TierDemuxedHybrid)] != 1 ||
+		diagSum.ByReason["audio_codec_incompatible"] != 1 {
+		t.Fatalf("unexpected native DecisionLog summary: %+v", diagSum)
+	}
+	diagRecent := env.diagnostics.Recent(10)
+	if len(diagRecent) != 3 {
+		t.Fatalf("expected 3 recorded native traces, got %d", len(diagRecent))
+	}
+	if diagRecent[0].Protocol != "native" || diagRecent[0].Tier != playback.TierDemuxedHybrid ||
+		diagRecent[0].ItemID != 101 || diagRecent[0].AssetID != 502 ||
+		diagRecent[0].TranscodeReason != "audio_codec_incompatible" {
+		t.Fatalf("unexpected newest native trace: %+v", diagRecent[0])
+	}
+	if diagRecent[2].Protocol != "native" || diagRecent[2].Tier != playback.TierDirectPlay ||
+		diagRecent[2].AssetID != 501 || diagRecent[2].SubtitleDelivery != playback.SubtitleExternal {
+		t.Fatalf("unexpected oldest native trace: %+v", diagRecent[2])
 	}
 
 	// 5. Write-Through Read-Your-Writes: progress -> home Resume -> stop (>=90%) -> watched + NextUp.

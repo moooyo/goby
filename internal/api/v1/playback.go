@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
@@ -338,6 +339,7 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 	}
 
 	desc := buildAssetDescriptor(asset)
+	planStart := time.Now()
 	plan, err := playback.Plan(playback.PlanRequest{
 		Asset:             desc,
 		Client:            req.Client.ToCore(),
@@ -346,6 +348,7 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 		UserMaxBitrateBPS: principal.User.MaxBitrateBPS,
 		AllowTranscode:    principal.User.AllowTranscode,
 	})
+	planDur := time.Since(planStart)
 	if err != nil {
 		if !principal.User.AllowTranscode {
 			writeError(w, http.StatusForbidden, "transcode_disallowed", err.Error())
@@ -354,6 +357,7 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 		writeError(w, http.StatusUnprocessableEntity, "unplayable_profile", err.Error())
 		return
 	}
+	h.diagnostics.Record(playback.TraceFromPlan("native", principal.User.ID, principal.SessionID, detail.ID, desc, plan, planDur, now))
 
 	if plan.Tier == playback.TierDemuxedHybrid || plan.Tier == playback.TierWindowTranscode {
 		burnSubIdx := -1

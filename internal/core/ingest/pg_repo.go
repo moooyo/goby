@@ -10,7 +10,10 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-var _ Repository = (*PGRepository)(nil)
+var (
+	_ Repository           = (*PGRepository)(nil)
+	_ RelocationRepository = (*PGRepository)(nil)
+)
 
 // PGRepository implements Repository against the RFC v1.2 PostgreSQL 17 schema
 // using standard concurrent MVCC transactions with zero global single-writer lock.
@@ -23,17 +26,19 @@ func NewPGRepository(pool *pgxpool.Pool) *PGRepository {
 	return &PGRepository{pool: pool}
 }
 
-// LoadExistingAssets loads all active media_assets for libraryID keyed by rel_path
-// so Scanner can skip unchanged files in O(1).
+// LoadExistingAssets loads active media_assets (and missing assets with a
+// non-empty fingerprint for cross-scan rename relocation) for libraryID keyed
+// by rel_path so Scanner can skip unchanged files and match moves in O(1).
 func (r *PGRepository) LoadExistingAssets(ctx context.Context, libraryID int64) (map[string]ExistingAsset, error) {
 	if r == nil || r.pool == nil {
 		return nil, errors.New("ingest: nil pg pool")
 	}
 
 	rows, err := r.pool.Query(ctx, `
-		SELECT id, rel_path, file_size, mtime_ns, media_revision
+		SELECT id, rel_path, file_size, mtime_ns, media_revision, fingerprint, status
 		FROM media_assets
-		WHERE library_id = $1 AND status = 'active'`,
+		WHERE library_id = $1
+		  AND (status = 'active' OR (status = 'missing' AND fingerprint <> ''))`,
 		libraryID,
 	)
 	if err != nil {
@@ -44,7 +49,10 @@ func (r *PGRepository) LoadExistingAssets(ctx context.Context, libraryID int64) 
 	existing := make(map[string]ExistingAsset)
 	for rows.Next() {
 		var a ExistingAsset
-		if err := rows.Scan(&a.AssetID, &a.RelPath, &a.FileSize, &a.MtimeNS, &a.MediaRevision); err != nil {
+		if err := rows.Scan(
+			&a.AssetID, &a.RelPath, &a.FileSize, &a.MtimeNS,
+			&a.MediaRevision, &a.Fingerprint, &a.Status,
+		); err != nil {
 			return nil, err
 		}
 		existing[a.RelPath] = a
@@ -181,6 +189,75 @@ func (r *PGRepository) MarkMissing(ctx context.Context, libraryID int64, relPath
 		return 0, err
 	}
 	return int(tag.RowsAffected()), nil
+}
+
+// RelocateAssets updates rel_path and mtime_ns in-place for moved or renamed
+// media_assets, preserving asset_id, streams, attachments, markers, and segcache.
+func (r *PGRepository) RelocateAssets(ctx context.Context, libraryID int64, moves []RelocateRequest) ([]UpsertedRecord, error) {
+	if r == nil || r.pool == nil {
+		return nil, errors.New("ingest: nil pg pool")
+	}
+	if len(moves) == 0 {
+		return nil, nil
+	}
+
+	sortedMoves := make([]RelocateRequest, len(moves))
+	copy(sortedMoves, moves)
+	sort.Slice(sortedMoves, func(i, j int) bool {
+		return sortedMoves[i].AssetID < sortedMoves[j].AssetID
+	})
+
+	assetIDs := make([]int64, len(sortedMoves))
+	newPaths := make([]string, len(sortedMoves))
+	mtimes := make([]int64, len(sortedMoves))
+	for i, m := range sortedMoves {
+		assetIDs[i] = m.AssetID
+		newPaths[i] = m.NewRelPath
+		mtimes[i] = m.MtimeNS
+	}
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	rows, err := tx.Query(ctx, `
+		UPDATE media_assets AS a
+		SET rel_path   = u.new_rel_path,
+		    mtime_ns   = u.mtime_ns,
+		    status     = 'active',
+		    updated_at = now()
+		FROM unnest($2::bigint[], $3::text[], $4::bigint[]) AS u(asset_id, new_rel_path, mtime_ns),
+		     media_versions AS v
+		WHERE a.id = u.asset_id
+		  AND a.library_id = $1
+		  AND v.id = a.version_id
+		RETURNING v.item_id, a.version_id, a.id, a.rel_path, a.media_revision`,
+		libraryID, assetIDs, newPaths, mtimes,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	records := make([]UpsertedRecord, 0, len(sortedMoves))
+	for rows.Next() {
+		var rec UpsertedRecord
+		if err := rows.Scan(&rec.ItemID, &rec.VersionID, &rec.AssetID, &rec.RelPath, &rec.MediaRevision); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		records = append(records, rec)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return records, nil
 }
 
 func (r *PGRepository) upsertHierarchy(

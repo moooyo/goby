@@ -13,6 +13,7 @@ import (
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/identity"
 	"github.com/moooyo/goby/internal/core/jobs"
+	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/platform/segcache"
@@ -48,33 +49,63 @@ type SegmentStatsProvider interface {
 	Stats() segcache.Stats
 }
 
+// SchedulerStatsProvider exposes transcode scheduler utilization counters for
+// OpenMetrics rendering. Satisfied directly by *compute.Scheduler.
+type SchedulerStatsProvider interface {
+	Stats() compute.SchedulerStats
+}
+
+// CatalogMetricsSnapshot captures point-in-time CQRS catalog shard and cache
+// telemetry without coupling adminapi directly to internal/core/catalog.
+type CatalogMetricsSnapshot struct {
+	LoadedShards   int
+	DegradedShards int
+	TotalItems     int
+	MemoryBytes    int64
+	MaxMemoryBytes int64
+	CachedUsers    int
+	PatchCount     int64
+	RebuildCount   int64
+}
+
+// CatalogStatsProvider exposes CQRS catalog telemetry for OpenMetrics rendering.
+type CatalogStatsProvider interface {
+	CatalogMetrics() CatalogMetricsSnapshot
+}
+
 // Config wires core services and clean interfaces into the /admin/v1 HTTP edge.
 type Config struct {
-	NodeID       string
-	Identity     *identity.Service
-	Playstate    *playstate.Service
-	Workers      *compute.WorkerRegistry
-	Jobs         *jobs.Runner
-	Metadata     MetadataAdmin
-	Libraries    LibraryAdmin
-	SetupLock    SetupLock
-	SegmentStats SegmentStatsProvider
-	Now          func() time.Time
+	NodeID         string
+	Identity       *identity.Service
+	Playstate      *playstate.Service
+	Workers        *compute.WorkerRegistry
+	Jobs           *jobs.Runner
+	Metadata       MetadataAdmin
+	Libraries      LibraryAdmin
+	SetupLock      SetupLock
+	SegmentStats   SegmentStatsProvider
+	Diagnostics    *playback.DecisionLog
+	SchedulerStats SchedulerStatsProvider
+	CatalogStats   CatalogStatsProvider
+	Now            func() time.Time
 }
 
 // Handler serves Goby's protocol-neutral administrative control surface (/admin/v1)
 // and unauthenticated liveness/readiness endpoint (/healthz).
 type Handler struct {
-	nodeID       string
-	identity     *identity.Service
-	playstate    *playstate.Service
-	workers      *compute.WorkerRegistry
-	jobs         *jobs.Runner
-	metadata     MetadataAdmin
-	libraries    LibraryAdmin
-	setupLock    SetupLock
-	segmentStats SegmentStatsProvider
-	now          func() time.Time
+	nodeID         string
+	identity       *identity.Service
+	playstate      *playstate.Service
+	workers        *compute.WorkerRegistry
+	jobs           *jobs.Runner
+	metadata       MetadataAdmin
+	libraries      LibraryAdmin
+	setupLock      SetupLock
+	segmentStats   SegmentStatsProvider
+	diagnostics    *playback.DecisionLog
+	schedulerStats SchedulerStatsProvider
+	catalogStats   CatalogStatsProvider
+	now            func() time.Time
 }
 
 // NewHandler constructs an adminapi Handler.
@@ -88,16 +119,19 @@ func NewHandler(cfg Config) *Handler {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
 	return &Handler{
-		nodeID:       nodeID,
-		identity:     cfg.Identity,
-		playstate:    cfg.Playstate,
-		workers:      cfg.Workers,
-		jobs:         cfg.Jobs,
-		metadata:     cfg.Metadata,
-		libraries:    cfg.Libraries,
-		setupLock:    cfg.SetupLock,
-		segmentStats: cfg.SegmentStats,
-		now:          nowFn,
+		nodeID:         nodeID,
+		identity:       cfg.Identity,
+		playstate:      cfg.Playstate,
+		workers:        cfg.Workers,
+		jobs:           cfg.Jobs,
+		metadata:       cfg.Metadata,
+		libraries:      cfg.Libraries,
+		setupLock:      cfg.SetupLock,
+		segmentStats:   cfg.SegmentStats,
+		diagnostics:    cfg.Diagnostics,
+		schedulerStats: cfg.SchedulerStats,
+		catalogStats:   cfg.CatalogStats,
+		now:            nowFn,
 	}
 }
 
@@ -126,6 +160,7 @@ func (h *Handler) Routes() http.Handler {
 
 	// Playback observation & remote compute fleet
 	mux.HandleFunc("GET /admin/v1/playback/active", h.requireAdmin(h.handleActivePlayback))
+	mux.HandleFunc("GET /admin/v1/playback/diagnostics", h.requireAdmin(h.handlePlaybackDiagnostics))
 	mux.HandleFunc("GET /admin/v1/workers", h.requireAdmin(h.handleListWorkers))
 	mux.HandleFunc("DELETE /admin/v1/workers/{workerId}", h.requireAdmin(h.handleDeleteWorker))
 

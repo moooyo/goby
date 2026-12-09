@@ -383,14 +383,16 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 	}
 
 	// 7. Wire Emby adapter and start httptest server with redirect prevention.
+	diagLog := playback.NewDecisionLog(64)
 	adapter := NewAdapter(Config{
-		ServerName: "Goby Test Server",
-		Identity:   idSvc,
-		Catalog:    catSvc,
-		Playstate:  psSvc,
-		MediaPlane: mpSvc,
-		Bus:        eventBus,
-		Now:        clock,
+		ServerName:  "Goby Test Server",
+		Identity:    idSvc,
+		Catalog:     catSvc,
+		Playstate:   psSvc,
+		MediaPlane:  mpSvc,
+		Bus:         eventBus,
+		Diagnostics: diagLog,
+		Now:         clock,
 	})
 	if adapter.Name() != "emby" || adapter.DefaultListenAddr() != ":8096" {
 		t.Fatalf("unexpected adapter identity: name=%q addr=%q", adapter.Name(), adapter.DefaultListenAddr())
@@ -734,6 +736,30 @@ func TestEmbyEndToEndPlaybackBrowseAndPlaystate(t *testing.T) {
 	transcodeURL := pb3.MediaSources[0].TranscodingURL
 	if !strings.Contains(transcodeURL, fmt.Sprintf("/media/v1/assets/%d/transcode/", movieAssetID)) || !strings.Contains(transcodeURL, "main.m3u8?ticket=") {
 		t.Fatalf("Tier 3 unexpected TranscodingUrl: %q", transcodeURL)
+	}
+
+	// Verify Emby PlaybackInfo recorded all 4 delivery tier decisions in DecisionLog.
+	diagSum := diagLog.Summary()
+	if diagSum.TotalPlans != 4 ||
+		diagSum.ByTier[string(playback.TierDirectPlay)] != 1 ||
+		diagSum.ByTier[string(playback.TierCMAFRemux)] != 1 ||
+		diagSum.ByTier[string(playback.TierDemuxedHybrid)] != 1 ||
+		diagSum.ByTier[string(playback.TierWindowTranscode)] != 1 ||
+		diagSum.ByReason["audio_codec_incompatible"] != 1 ||
+		diagSum.ByReason["video_incompatible_or_bitrate"] != 1 {
+		t.Fatalf("unexpected Emby DecisionLog summary: %+v", diagSum)
+	}
+	diagTraces := diagLog.Recent(10)
+	if len(diagTraces) != 4 {
+		t.Fatalf("expected 4 Emby decision traces, got %d", len(diagTraces))
+	}
+	if diagTraces[0].Protocol != "emby" || diagTraces[0].Tier != playback.TierWindowTranscode ||
+		diagTraces[0].ItemID != movieItemID || diagTraces[0].AssetID != movieAssetID ||
+		diagTraces[0].SourceVideoCodec != "h264" || diagTraces[0].SourceWidth != 1280 || diagTraces[0].SourceHeight != 720 {
+		t.Fatalf("unexpected newest Emby decision trace: %+v", diagTraces[0])
+	}
+	if diagTraces[3].Protocol != "emby" || diagTraces[3].Tier != playback.TierDirectPlay {
+		t.Fatalf("unexpected oldest Emby decision trace: %+v", diagTraces[3])
 	}
 	resp = doReq(http.MethodGet, transcodeURL, nil, nil)
 	if resp.StatusCode != http.StatusOK {

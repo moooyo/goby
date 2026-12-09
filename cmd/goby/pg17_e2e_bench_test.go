@@ -676,6 +676,60 @@ func TestPG17ArchHardeningVerification(t *testing.T) {
 		}
 		t.Logf("Real FFmpeg seeked Tier 3 canonical timeline verified: seq=%d tfdt=%dms (base=%d timescale=%d)", frag.Sequence, gotStartMS, frag.BaseDecodeTime, frag.Timescale)
 	}
+
+	// 7. Partial content fingerprint rename/move relocation preserves asset_id in real PG17.
+	var origAssetID int64
+	var origFP string
+	if err := adminPool.QueryRow(ctx, "SELECT id, fingerprint FROM media_assets WHERE library_id = $1 AND rel_path = 'Dune (2021).mp4'", lib1ID).Scan(&origAssetID, &origFP); err != nil {
+		t.Fatalf("select orig asset: %v", err)
+	}
+	if !strings.HasPrefix(origFP, "pf1:") {
+		t.Fatalf("expected pf1: partial fingerprint persisted in PG17, got %q", origFP)
+	}
+	movedDir := filepath.Join(root1, "SciFi", "Dune (2021)")
+	if err := os.MkdirAll(movedDir, 0o755); err != nil {
+		t.Fatalf("mkdir movedDir: %v", err)
+	}
+	if err := os.Rename(filepath.Join(root1, "Dune (2021).mp4"), filepath.Join(movedDir, "Dune [2160p].mp4")); err != nil {
+		t.Fatalf("rename movie: %v", err)
+	}
+	relocStats, err := scanner.ScanLibrary(ctx, ingest.LibraryTarget{LibraryID: lib1ID, Kind: "movie", Backend: be1})
+	if err != nil {
+		t.Fatalf("rescan after move: %v", err)
+	}
+	if relocStats.Relocated != 1 || relocStats.MarkedMissing != 0 {
+		t.Fatalf("expected Relocated=1 MarkedMissing=0 after rename/move, got %+v", relocStats)
+	}
+	var movedAssetID int64
+	var movedStatus string
+	if err := adminPool.QueryRow(ctx, "SELECT id, status FROM media_assets WHERE library_id = $1 AND rel_path = 'SciFi/Dune (2021)/Dune [2160p].mp4'", lib1ID).Scan(&movedAssetID, &movedStatus); err != nil {
+		t.Fatalf("select moved asset: %v", err)
+	}
+	if movedAssetID != origAssetID || movedStatus != "active" {
+		t.Fatalf("expected relocated asset to preserve id=%d active, got id=%d status=%q", origAssetID, movedAssetID, movedStatus)
+	}
+
+	// 8. Incremental CQRS RefreshItems patches 1 updated item without rebuilding the shard.
+	normIdx := catalog.NewIndex(catalog.DefaultIndexConfig())
+	normSvc := catalog.NewService(normIdx, catRepo)
+	if err := normSvc.RefreshLibrary(ctx, lib1ID); err != nil {
+		t.Fatalf("initial RefreshLibrary: %v", err)
+	}
+	beforeStats := normSvc.Stats()
+	if _, err := adminPool.Exec(ctx, "UPDATE catalog_items SET title = 'Dune: Part One', sort_title = 'dune: part one', community_rating = 9.1 WHERE id = $1", item1ID); err != nil {
+		t.Fatalf("update title: %v", err)
+	}
+	if err := normSvc.RefreshItems(ctx, lib1ID, []int64{item1ID}); err != nil {
+		t.Fatalf("RefreshItems: %v", err)
+	}
+	afterStats := normSvc.Stats()
+	if afterStats.PatchCount != beforeStats.PatchCount+1 || afterStats.RebuildCount != beforeStats.RebuildCount {
+		t.Fatalf("expected incremental patch (+1 patch, +0 rebuild), before=%+v after=%+v", beforeStats, afterStats)
+	}
+	sum, err := normSvc.GetItemSummary(ctx, catalog.UserAccess{UserID: userID, AllowedLibraries: map[int64]struct{}{lib1ID: {}}}, item1ID)
+	if err != nil || sum.Title != "Dune: Part One" {
+		t.Fatalf("expected patched title 'Dune: Part One', got %+v err=%v", sum, err)
+	}
 }
 
 // TestPG17ScaleBenchmarks runs the 4 core scale benchmarks against real

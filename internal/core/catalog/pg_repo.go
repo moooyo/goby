@@ -15,6 +15,7 @@ import (
 var (
 	_ Repository             = (*PGRepository)(nil)
 	_ HomeFallbackRepository = (*PGRepository)(nil)
+	_ ItemSummaryLoader      = (*PGRepository)(nil)
 )
 
 // PGRepository implements Repository against Goby's RFC v1.2 normalized PostgreSQL 17 schema.
@@ -165,6 +166,76 @@ func (r *PGRepository) LoadLibraryShard(ctx context.Context, libraryID int64) (L
 	}
 	lib.ItemCount = len(items)
 	return LibraryShardData{Library: lib, Items: items}, nil
+}
+
+// LoadItemSummaries loads compact ItemSummary records for a targeted subset of items
+// within libraryID using that library's configured default_ordering_scheme.
+func (r *PGRepository) LoadItemSummaries(ctx context.Context, libraryID int64, itemIDs []int64) ([]ItemSummary, error) {
+	if err := r.ensurePool(); err != nil {
+		return nil, err
+	}
+	if len(itemIDs) == 0 {
+		return nil, nil
+	}
+
+	const q = `
+		SELECT
+			ci.id,
+			ci.library_id,
+			ci.kind,
+			ci.title,
+			ci.sort_title,
+			ci.original_title,
+			ci.release_year,
+			ci.premiere_date,
+			ci.parental_rating,
+			ci.community_rating,
+			ci.added_at,
+			COALESCE(cm.artwork->>'poster', '') AS poster_blob_key,
+			COALESCE(cm.artwork->>'backdrop', '') AS backdrop_blob_key,
+			COALESCE(dur.duration_ms, 0) AS duration_ms,
+			co.series_id,
+			co.parent_id,
+			co.group_num,
+			co.item_num,
+			COALESCE(cm.tags, '{}') AS tags
+		FROM catalog_items ci
+		JOIN libraries l ON l.id = ci.library_id
+		LEFT JOIN catalog_orderings co
+			ON co.item_id = ci.id AND co.scheme = COALESCE(NULLIF(l.default_ordering_scheme, ''), 'aired')
+		LEFT JOIN catalog_metadata cm
+			ON cm.item_id = ci.id
+		LEFT JOIN LATERAL (
+			SELECT COALESCE(SUM(ma.duration_ms), 0)::bigint AS duration_ms
+			FROM media_versions mv
+			JOIN media_assets ma
+				ON ma.version_id = mv.id AND ma.status = 'active'
+			WHERE mv.item_id = ci.id
+			GROUP BY mv.id, mv.is_default
+			ORDER BY mv.is_default DESC, mv.id ASC
+			LIMIT 1
+		) dur ON TRUE
+		WHERE ci.library_id = $1 AND ci.id = ANY($2::bigint[])
+		ORDER BY ci.id ASC
+	`
+	rows, err := r.pool.Query(ctx, q, libraryID, itemIDs)
+	if err != nil {
+		return nil, fmt.Errorf("catalog: load item summaries for library %d: %w", libraryID, err)
+	}
+	defer rows.Close()
+
+	items := make([]ItemSummary, 0, len(itemIDs))
+	for rows.Next() {
+		it, err := scanItemSummaryRow(rows)
+		if err != nil {
+			return nil, fmt.Errorf("catalog: scan item summary: %w", err)
+		}
+		items = append(items, it)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("catalog: iterate item summaries: %w", err)
+	}
+	return items, nil
 }
 
 // LoadUserState hydrates all persisted playstate rows for userID from user_item_state.

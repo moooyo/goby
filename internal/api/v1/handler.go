@@ -13,6 +13,7 @@ import (
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/identity"
+	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/kernel/workerwire"
@@ -26,30 +27,32 @@ const (
 
 // Config wires protocol-neutral core services into the native /api/v1 HTTP edge.
 type Config struct {
-	NodeID     string
-	Identity   *identity.Service
-	Catalog    *catalog.Service
-	Playstate  *playstate.Service
-	MediaPlane *mediaplane.Service
-	Workers    *compute.WorkerRegistry
-	WorkerAuth *workerwire.Authenticator
-	TicketTTL  time.Duration
-	SessionTTL time.Duration
-	Now        func() time.Time
+	NodeID      string
+	Identity    *identity.Service
+	Catalog     *catalog.Service
+	Playstate   *playstate.Service
+	MediaPlane  *mediaplane.Service
+	Workers     *compute.WorkerRegistry
+	WorkerAuth  *workerwire.Authenticator
+	Diagnostics *playback.DecisionLog
+	TicketTTL   time.Duration
+	SessionTTL  time.Duration
+	Now         func() time.Time
 }
 
 // Handler serves Goby's protocol-neutral native /api/v1 HTTP API using stdlib net/http.
 type Handler struct {
-	nodeID     string
-	identity   *identity.Service
-	catalog    *catalog.Service
-	playstate  *playstate.Service
-	mediaPlane *mediaplane.Service
-	workers    *compute.WorkerRegistry
-	workerAuth *workerwire.Authenticator
-	ticketTTL  time.Duration
-	sessionTTL time.Duration
-	now        func() time.Time
+	nodeID      string
+	identity    *identity.Service
+	catalog     *catalog.Service
+	playstate   *playstate.Service
+	mediaPlane  *mediaplane.Service
+	workers     *compute.WorkerRegistry
+	workerAuth  *workerwire.Authenticator
+	diagnostics *playback.DecisionLog
+	ticketTTL   time.Duration
+	sessionTTL  time.Duration
+	now         func() time.Time
 }
 
 // NewHandler constructs a native /api/v1 Handler with sensible defaults.
@@ -74,16 +77,17 @@ func NewHandler(cfg Config) *Handler {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
 	return &Handler{
-		nodeID:     nodeID,
-		identity:   cfg.Identity,
-		catalog:    cfg.Catalog,
-		playstate:  cfg.Playstate,
-		mediaPlane: cfg.MediaPlane,
-		workers:    cfg.Workers,
-		workerAuth: cfg.WorkerAuth,
-		ticketTTL:  ticketTTL,
-		sessionTTL: sessionTTL,
-		now:        nowFn,
+		nodeID:      nodeID,
+		identity:    cfg.Identity,
+		catalog:     cfg.Catalog,
+		playstate:   cfg.Playstate,
+		mediaPlane:  cfg.MediaPlane,
+		workers:     cfg.Workers,
+		workerAuth:  cfg.WorkerAuth,
+		diagnostics: cfg.Diagnostics,
+		ticketTTL:   ticketTTL,
+		sessionTTL:  sessionTTL,
+		now:         nowFn,
 	}
 }
 

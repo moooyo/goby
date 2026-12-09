@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
@@ -339,6 +340,7 @@ func (a *Adapter) planUniversalTranscode(
 		}
 	}
 
+	planStart := time.Now()
 	plan, err := playback.Plan(playback.PlanRequest{
 		Asset:             desc,
 		Client:            cap,
@@ -350,6 +352,16 @@ func (a *Adapter) planUniversalTranscode(
 	if err != nil {
 		return nil, catalog.MediaAsset{}, playback.MediaPlan{}, fmt.Errorf("%w: %v", errTranscodeDisallowed, err)
 	}
+	a.cfg.Diagnostics.Record(playback.TraceFromPlan(
+		"plex",
+		principal.User.ID,
+		principal.SessionID,
+		detail.ID,
+		desc,
+		plan,
+		time.Since(planStart),
+		a.now(),
+	))
 	if a.cfg.MediaPlane != nil && (plan.Tier == playback.TierDemuxedHybrid || plan.Tier == playback.TierWindowTranscode) {
 		burnSubIdx := -1
 		if plan.SubtitleDelivery == playback.SubtitleBurnIn {

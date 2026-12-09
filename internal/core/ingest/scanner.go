@@ -19,18 +19,22 @@ const (
 	defaultScanWorkers   = 4
 	defaultScanBatchSize = 64
 
+	maxTargetedDeltaItemIDs = 32
+
 	priorityMetadataImport  int16 = 80
 	prioritySubtitleExtract int16 = 120
 )
 
 // ExistingAsset captures the persisted file metadata needed for O(1) skip
-// comparison during incremental library rescans.
+// comparison and move/rename relocation during incremental library rescans.
 type ExistingAsset struct {
 	AssetID       int64
 	RelPath       string
 	FileSize      int64
 	MtimeNS       int64
 	MediaRevision int32
+	Fingerprint   string
+	Status        string
 }
 
 // ScannedAsset holds a newly discovered or modified media file along with its
@@ -70,6 +74,21 @@ type Repository interface {
 	MarkMissing(ctx context.Context, libraryID int64, relPaths []string) (int, error)
 }
 
+// RelocateRequest describes an in-place path and mtime update for an existing
+// media asset whose partial content fingerprint matched a moved or renamed file.
+type RelocateRequest struct {
+	AssetID    int64
+	NewRelPath string
+	MtimeNS    int64
+}
+
+// RelocationRepository is an optional Repository extension that preserves
+// media_assets primary keys (and attached subtitles, fonts, markers, and
+// segment cache entries) when files are moved or renamed.
+type RelocationRepository interface {
+	RelocateAssets(ctx context.Context, libraryID int64, moves []RelocateRequest) ([]UpsertedRecord, error)
+}
+
 // FallbackProber is invoked only when the pure-Go kernel/probe returns ok=false
 // (e.g., exotic containers, HDR/Dolby Vision streams, or fragmented MP4).
 type FallbackProber interface {
@@ -84,6 +103,7 @@ type ScanStats struct {
 	ProbedNative     int
 	ProbedFallback   int
 	Upserted         int
+	Relocated        int
 	MarkedMissing    int
 	JobsEnqueued     int
 	Duration         time.Duration
@@ -92,9 +112,11 @@ type ScanStats struct {
 // CatalogDeltaEvent is published on bus.TopicCatalogDelta when a scan modifies
 // a library's catalog items or assets so CQRS shards refresh incrementally.
 type CatalogDeltaEvent struct {
-	LibraryID     int64 `json:"library_id"`
-	Upserted      int   `json:"upserted"`
-	MarkedMissing int   `json:"marked_missing"`
+	LibraryID     int64   `json:"library_id"`
+	Upserted      int     `json:"upserted"`
+	Relocated     int     `json:"relocated,omitempty"`
+	MarkedMissing int     `json:"marked_missing"`
+	ItemIDs       []int64 `json:"item_ids,omitempty"`
 }
 
 // MetadataImportPayload is the job payload enqueued for jobs.KindMetadataImport.
@@ -198,6 +220,7 @@ type probeTask struct {
 	entry            storage.FileEntry
 	relPath          string
 	nextRevision     int32
+	fingerprint      string
 	sidecarSubtitles []string
 	sidecarMetadata  []string
 }
@@ -207,6 +230,15 @@ type probeResult struct {
 	probedNative bool
 	probedFallbk bool
 	err          error
+}
+
+type fpSizeKey struct {
+	fingerprint string
+	fileSize    int64
+}
+
+func isAssetActive(status string) bool {
+	return status == "" || status == "active"
 }
 
 // ScanLibrary executes a complete (or prefix-scoped) read-only scan of target.
@@ -247,7 +279,7 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 		switch {
 		case IsMediaFile(rel):
 			seenMedia[rel] = struct{}{}
-			if prev, ok := existing[rel]; ok && prev.FileSize == entry.Size && prev.MtimeNS == entry.MtimeNS {
+			if prev, ok := existing[rel]; ok && isAssetActive(prev.Status) && prev.FileSize == entry.Size && prev.MtimeNS == entry.MtimeNS {
 				stats.UnchangedSkipped++
 				return nil
 			}
@@ -302,6 +334,95 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 		}
 	}
 
+	touchedItemIDs := make(map[int64]struct{})
+	relocatedOldPaths := make(map[string]struct{})
+
+	// Phase 1.5: Fingerprint-based move/rename relocation (preserves asset_id,
+	// extracted subtitles, ASS fonts, markers, and segcache entries).
+	if relocRepo, ok := s.repo.(RelocationRepository); ok && len(changedTasks) > 0 && len(existing) > 0 {
+		missingBySize := make(map[int64]int)
+		missingByFPSize := make(map[fpSizeKey][]ExistingAsset)
+		for relPath, ex := range existing {
+			if ex.Fingerprint == "" {
+				continue
+			}
+			if _, seen := seenMedia[relPath]; seen {
+				continue
+			}
+			if target.Prefix != "" && ex.Status != "missing" {
+				continue
+			}
+			key := fpSizeKey{fingerprint: ex.Fingerprint, fileSize: ex.FileSize}
+			missingByFPSize[key] = append(missingByFPSize[key], ex)
+			missingBySize[ex.FileSize]++
+		}
+
+		if len(missingByFPSize) > 0 {
+			for key, cands := range missingByFPSize {
+				if len(cands) > 1 {
+					sort.Slice(cands, func(i, j int) bool {
+						if cands[i].AssetID != cands[j].AssetID {
+							return cands[i].AssetID < cands[j].AssetID
+						}
+						return cands[i].RelPath < cands[j].RelPath
+					})
+					missingByFPSize[key] = cands
+				}
+			}
+
+			var relocations []RelocateRequest
+			remainingTasks := make([]probeTask, 0, len(changedTasks))
+			for _, task := range changedTasks {
+				if _, exists := existing[task.relPath]; !exists && missingBySize[task.entry.Size] > 0 {
+					if err := ctx.Err(); err != nil {
+						return stats, err
+					}
+					ra, size, openErr := target.Backend.OpenReaderAt(ctx, task.relPath)
+					if openErr != nil {
+						return stats, fmt.Errorf("ingest: open %s: %w", task.relPath, openErr)
+					}
+					fp, fpErr := ComputeFingerprint(ra, size)
+					_ = ra.Close()
+					if fpErr != nil {
+						return stats, fmt.Errorf("ingest: fingerprint %s: %w", task.relPath, fpErr)
+					}
+
+					if size == task.entry.Size {
+						key := fpSizeKey{fingerprint: fp, fileSize: size}
+						if cands := missingByFPSize[key]; len(cands) > 0 {
+							cand := cands[0]
+							missingByFPSize[key] = cands[1:]
+							missingBySize[size]--
+							relocatedOldPaths[cand.RelPath] = struct{}{}
+							relocations = append(relocations, RelocateRequest{
+								AssetID:    cand.AssetID,
+								NewRelPath: task.relPath,
+								MtimeNS:    task.entry.MtimeNS,
+							})
+							continue
+						}
+					}
+					task.fingerprint = fp
+				}
+				remainingTasks = append(remainingTasks, task)
+			}
+			changedTasks = remainingTasks
+
+			if len(relocations) > 0 {
+				relocRecords, err := relocRepo.RelocateAssets(ctx, target.LibraryID, relocations)
+				if err != nil {
+					return stats, fmt.Errorf("ingest: relocate assets for library %d: %w", target.LibraryID, err)
+				}
+				stats.Relocated += len(relocRecords)
+				for _, rec := range relocRecords {
+					if rec.ItemID > 0 {
+						touchedItemIDs[rec.ItemID] = struct{}{}
+					}
+				}
+			}
+		}
+	}
+
 	// Attach matching local sidecar subtitles and metadata to each changed media file.
 	for i := range changedTasks {
 		dir := path.Dir(changedTasks[i].relPath)
@@ -324,7 +445,7 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 	// Phase 2: Bounded worker pool probing (pure-Go probe first, optional fallback)
 	// and batched MVCC upserts.
 	if len(changedTasks) > 0 {
-		if err := s.probeAndUpsert(ctx, target, changedTasks, &stats); err != nil {
+		if err := s.probeAndUpsert(ctx, target, changedTasks, &stats, touchedItemIDs); err != nil {
 			return stats, err
 		}
 	}
@@ -333,10 +454,17 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 	// Only updates media_assets.status = 'missing'; preserves catalog_items and watch history.
 	if target.Prefix == "" && len(existing) > 0 {
 		var missingPaths []string
-		for relPath := range existing {
-			if _, seen := seenMedia[relPath]; !seen {
-				missingPaths = append(missingPaths, relPath)
+		for relPath, ex := range existing {
+			if !isAssetActive(ex.Status) {
+				continue
 			}
+			if _, seen := seenMedia[relPath]; seen {
+				continue
+			}
+			if _, relocated := relocatedOldPaths[relPath]; relocated {
+				continue
+			}
+			missingPaths = append(missingPaths, relPath)
 		}
 		if len(missingPaths) > 0 {
 			sort.Strings(missingPaths)
@@ -350,12 +478,21 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 
 	// Phase 4: Publish compact event-bus notifications for CQRS refresh and job wakeup.
 	if s.eventBus != nil {
-		if stats.Upserted > 0 || stats.MarkedMissing > 0 {
-			_ = s.eventBus.Publish(ctx, bus.TopicCatalogDelta, CatalogDeltaEvent{
+		if stats.Upserted > 0 || stats.Relocated > 0 || stats.MarkedMissing > 0 {
+			ev := CatalogDeltaEvent{
 				LibraryID:     target.LibraryID,
 				Upserted:      stats.Upserted,
+				Relocated:     stats.Relocated,
 				MarkedMissing: stats.MarkedMissing,
-			})
+			}
+			if stats.MarkedMissing == 0 && len(touchedItemIDs) > 0 && len(touchedItemIDs) <= maxTargetedDeltaItemIDs {
+				ev.ItemIDs = make([]int64, 0, len(touchedItemIDs))
+				for id := range touchedItemIDs {
+					ev.ItemIDs = append(ev.ItemIDs, id)
+				}
+				sort.Slice(ev.ItemIDs, func(i, j int) bool { return ev.ItemIDs[i] < ev.ItemIDs[j] })
+			}
+			_ = s.eventBus.Publish(ctx, bus.TopicCatalogDelta, ev)
 		}
 		if stats.JobsEnqueued > 0 {
 			_ = s.eventBus.Publish(ctx, bus.TopicJobsWakeup, map[string]any{
@@ -373,6 +510,7 @@ func (s *Scanner) probeAndUpsert(
 	target LibraryTarget,
 	tasks []probeTask,
 	stats *ScanStats,
+	touchedItemIDs map[int64]struct{},
 ) error {
 	workerCount := min(s.cfg.Workers, len(tasks))
 	if workerCount < 1 {
@@ -441,7 +579,7 @@ func (s *Scanner) probeAndUpsert(
 		batch = append(batch, res.asset)
 
 		if len(batch) >= s.cfg.BatchSize {
-			if err := s.flushBatch(ctx, target.LibraryID, batch, stats); err != nil {
+			if err := s.flushBatch(ctx, target.LibraryID, batch, stats, touchedItemIDs); err != nil {
 				if firstErr == nil {
 					firstErr = err
 					cancelWorkers()
@@ -455,7 +593,7 @@ func (s *Scanner) probeAndUpsert(
 		return firstErr
 	}
 	if len(batch) > 0 {
-		if err := s.flushBatch(ctx, target.LibraryID, batch, stats); err != nil {
+		if err := s.flushBatch(ctx, target.LibraryID, batch, stats, touchedItemIDs); err != nil {
 			return err
 		}
 	}
@@ -470,7 +608,15 @@ func (s *Scanner) probeOne(ctx context.Context, target LibraryTarget, task probe
 		return probeResult{err: fmt.Errorf("ingest: open %s: %w", task.relPath, err)}
 	}
 	facts, ok := probe.Probe(readerAt, size)
+	fingerprint := task.fingerprint
+	var fpErr error
+	if fingerprint == "" {
+		fingerprint, fpErr = ComputeFingerprint(readerAt, size)
+	}
 	_ = readerAt.Close()
+	if fpErr != nil {
+		return probeResult{err: fmt.Errorf("ingest: fingerprint %s: %w", task.relPath, fpErr)}
+	}
 
 	probedNative := false
 	probedFallback := false
@@ -496,11 +642,6 @@ func (s *Scanner) probeOne(ctx context.Context, target LibraryTarget, task probe
 		}
 	}
 
-	fingerprint := task.entry.ETag
-	if fingerprint == "" {
-		fingerprint = fmt.Sprintf("%d:%d", task.entry.Size, task.entry.MtimeNS)
-	}
-
 	return probeResult{
 		asset: ScannedAsset{
 			RelPath:          task.relPath,
@@ -523,6 +664,7 @@ func (s *Scanner) flushBatch(
 	libraryID int64,
 	assets []ScannedAsset,
 	stats *ScanStats,
+	touchedItemIDs map[int64]struct{},
 ) error {
 	if len(assets) == 0 {
 		return nil
@@ -536,6 +678,12 @@ func (s *Scanner) flushBatch(
 		return fmt.Errorf("ingest: upsert batch for library %d: %w", libraryID, err)
 	}
 	stats.Upserted += len(batchCopy)
+
+	for _, rec := range records {
+		if rec.ItemID > 0 {
+			touchedItemIDs[rec.ItemID] = struct{}{}
+		}
+	}
 
 	if s.queue == nil {
 		return nil

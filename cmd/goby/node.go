@@ -32,6 +32,7 @@ import (
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/core/metadata"
+	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
@@ -534,43 +535,50 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	}
 	jobsRunner := jobs.NewRunner(jobQueue, eventBus, jobsCfg)
 
+	diagnostics := playback.NewDecisionLog(256)
+
 	apiV1Handler := apiv1.NewHandler(apiv1.Config{
-		NodeID:     cfg.NodeID,
-		Identity:   identitySvc,
-		Catalog:    catalogSvc,
-		Playstate:  playstateSvc,
-		MediaPlane: mediaPlaneSvc,
-		Workers:    workers,
-		WorkerAuth: workerAuth,
-		Now:        nowFn,
+		NodeID:      cfg.NodeID,
+		Identity:    identitySvc,
+		Catalog:     catalogSvc,
+		Playstate:   playstateSvc,
+		MediaPlane:  mediaPlaneSvc,
+		Workers:     workers,
+		WorkerAuth:  workerAuth,
+		Diagnostics: diagnostics,
+		Now:         nowFn,
 	})
 
 	adminAPIHandler := adminapi.NewHandler(adminapi.Config{
-		NodeID:       cfg.NodeID,
-		Identity:     identitySvc,
-		Playstate:    playstateSvc,
-		Workers:      workers,
-		Jobs:         jobsRunner,
-		Metadata:     &metadataAdminAdapter{svc: metadataSvc},
-		Libraries:    deps.LibraryAdmin,
-		SetupLock:    deps.SetupLock,
-		SegmentStats: segments,
-		Now:          nowFn,
+		NodeID:         cfg.NodeID,
+		Identity:       identitySvc,
+		Playstate:      playstateSvc,
+		Workers:        workers,
+		Jobs:           jobsRunner,
+		Metadata:       &metadataAdminAdapter{svc: metadataSvc},
+		Libraries:      deps.LibraryAdmin,
+		SetupLock:      deps.SetupLock,
+		SegmentStats:   segments,
+		SchedulerStats: scheduler,
+		CatalogStats:   catalogMetricsAdapter{svc: catalogSvc},
+		Diagnostics:    diagnostics,
+		Now:            nowFn,
 	})
 
 	var embyAdapter *emby.Adapter
 	var embyHandler http.Handler
 	if cfg.EnableEmby {
 		embyAdapter = emby.NewAdapter(emby.Config{
-			ServerName: "Goby",
-			ListenAddr: cfg.ListenAddr,
-			Identity:   identitySvc,
-			Catalog:    catalogSvc,
-			Playstate:  playstateSvc,
-			MediaPlane: mediaPlaneSvc,
-			Blobs:      blobs,
-			Bus:        eventBus,
-			Now:        nowFn,
+			ServerName:  "Goby",
+			ListenAddr:  cfg.ListenAddr,
+			Identity:    identitySvc,
+			Catalog:     catalogSvc,
+			Playstate:   playstateSvc,
+			MediaPlane:  mediaPlaneSvc,
+			Blobs:       blobs,
+			Bus:         eventBus,
+			Diagnostics: diagnostics,
+			Now:         nowFn,
 		})
 		embyHandler = embyAdapter.Handler()
 	}
@@ -595,6 +603,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			Catalog:        catalogSvc,
 			Playstate:      playstateSvc,
 			MediaPlane:     mediaPlaneSvc,
+			Diagnostics:    diagnostics,
 			AssetLibraryID: assetLibFn,
 			Now:            nowFn,
 		})
@@ -635,7 +644,8 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		plexHandler:    plexHandler,
 	}
 
-	// Subscribe bus.TopicCatalogDelta -> catalog.Service.RefreshLibrary + detail/asset cache invalidation.
+	// Subscribe bus.TopicCatalogDelta -> incremental catalog.Service.RefreshItems (or RefreshLibrary fallback)
+	// + detail/asset cache invalidation.
 	type assetCacheInvalidator interface {
 		InvalidateAsset(assetID int64)
 		InvalidateLibrary(libraryID int64)
@@ -644,15 +654,21 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	assetInv, _ := deps.AssetResolver.(assetCacheInvalidator)
 	n.unsubCatalog = eventBus.Subscribe(bus.TopicCatalogDelta, func(evCtx context.Context, ev bus.Event) {
 		var payload struct {
-			LibraryID int64 `json:"library_id"`
-			ItemID    int64 `json:"item_id"`
-			AssetID   int64 `json:"asset_id"`
+			LibraryID int64   `json:"library_id"`
+			ItemID    int64   `json:"item_id"`
+			ItemIDs   []int64 `json:"item_ids"`
+			AssetID   int64   `json:"asset_id"`
 		}
 		if len(ev.Payload) > 0 {
 			_ = json.Unmarshal(ev.Payload, &payload)
 		}
 		if payload.ItemID > 0 {
 			catalogSvc.InvalidateDetail(payload.ItemID)
+		}
+		for _, id := range payload.ItemIDs {
+			if id > 0 {
+				catalogSvc.InvalidateDetail(id)
+			}
 		}
 		if assetInv != nil {
 			if payload.AssetID > 0 {
@@ -664,6 +680,16 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			}
 		}
 		if payload.LibraryID > 0 {
+			targetIDs := payload.ItemIDs
+			if len(targetIDs) == 0 && payload.ItemID > 0 {
+				targetIDs = []int64{payload.ItemID}
+			}
+			if len(targetIDs) > 0 {
+				if err := catalogSvc.RefreshItems(evCtx, payload.LibraryID, targetIDs); err != nil && !errors.Is(err, catalog.ErrNotFound) {
+					logger.Warn("catalog incremental refresh failed", "node_id", cfg.NodeID, "library_id", payload.LibraryID, "err", err)
+				}
+				return
+			}
 			if err := catalogSvc.RefreshLibrary(evCtx, payload.LibraryID); err != nil && !errors.Is(err, catalog.ErrNotFound) {
 				logger.Warn("catalog delta refresh failed", "node_id", cfg.NodeID, "library_id", payload.LibraryID, "err", err)
 			}
@@ -1529,6 +1555,29 @@ func inferTranscodeProfile(profileHash string) (vcodec, acodec string, width, he
 		return vcodec, acodec, 854, 480, 1_500_000
 	default:
 		return vcodec, acodec, 1920, 1080, 4_000_000
+	}
+}
+
+// --- Adapter: catalog.Service -> adminapi.CatalogStatsProvider ---
+
+type catalogMetricsAdapter struct {
+	svc *catalog.Service
+}
+
+func (a catalogMetricsAdapter) CatalogMetrics() adminapi.CatalogMetricsSnapshot {
+	if a.svc == nil {
+		return adminapi.CatalogMetricsSnapshot{}
+	}
+	st := a.svc.Stats()
+	return adminapi.CatalogMetricsSnapshot{
+		LoadedShards:   st.LoadedShards,
+		DegradedShards: st.DegradedShards,
+		TotalItems:     st.TotalItems,
+		MemoryBytes:    st.MemoryBytes,
+		MaxMemoryBytes: st.MaxMemoryBytes,
+		CachedUsers:    st.CachedUsers,
+		PatchCount:     st.PatchCount,
+		RebuildCount:   st.RebuildCount,
 	}
 }
 
