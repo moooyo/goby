@@ -520,8 +520,16 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			tcRunner = localRunner
 		}
 	}
-	scheduler, err := compute.NewScheduler(tcRunner, segments, deps.SchedulerConfig)
+	schedCfg := deps.SchedulerConfig
+	if schedCfg.EventBus == nil {
+		schedCfg.EventBus = eventBus
+	}
+	if schedCfg.NodeID == "" {
+		schedCfg.NodeID = cfg.NodeID
+	}
+	scheduler, err := compute.NewScheduler(tcRunner, segments, schedCfg)
 	if err != nil {
+		_ = workers.Close()
 		_ = identitySvc.Close()
 		if ownsBus {
 			_ = eventBus.Close()
@@ -537,6 +545,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		signer:      signer,
 		now:         nowFn,
 	}
+	transcodeAdapter.SetLocalHardware(localHW)
 
 	mediaPlaneSvc, err := mediaplane.NewService(mediaplane.Config{
 		Signer:         signer,
@@ -550,6 +559,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	})
 	if err != nil {
 		_ = scheduler.Close()
+		_ = workers.Close()
 		_ = identitySvc.Close()
 		if ownsBus {
 			_ = eventBus.Close()
@@ -570,7 +580,7 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	jobsRunner := jobs.NewRunner(jobQueue, eventBus, jobsCfg)
 
 	diagnostics := playback.NewDecisionLog(256)
-	serverVideoCodecs := mergeHardwareEncodeCodecs(probeLocalVideoEncoders(cfg.FFmpegBin), localHW)
+	serverVideoCodecs := mergeHardwareEncodeCodecs(probeServerVideoCodecs(context.Background(), cfg.FFmpegBin, workers), localHW)
 
 	apiV1Handler := apiv1.NewHandler(apiv1.Config{
 		NodeID:            cfg.NodeID,
@@ -995,6 +1005,11 @@ func (n *Node) Close(ctx context.Context) error {
 	}
 	if n.scheduler != nil {
 		if err := n.scheduler.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if n.workers != nil {
+		if err := n.workers.Close(); err != nil {
 			errs = append(errs, err)
 		}
 	}
