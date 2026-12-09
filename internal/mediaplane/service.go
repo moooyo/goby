@@ -645,6 +645,152 @@ func (s *Service) ServeHybridAudioSegment(
 	return nil
 }
 
+// ServeTranscodeMaster implements Tier 3 Windowed Deterministic Transcode
+// HLS v7 master.m3u8 generation with explicit RFC 6381 CODECS so MSE clients
+// (hls.js / AVPlayer) initialize SourceBuffers accurately for AV1/HEVC/Opus/AAC.
+func (s *Service) ServeTranscodeMaster(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64, profile, rawQuery string) error {
+	if !isValidProfileHash(profile) {
+		return ErrInvalidRequest
+	}
+	asset, _, err := s.resolveAsset(ctx, assetID)
+	if err != nil {
+		return err
+	}
+	if asset.DurationMS <= 0 {
+		return ErrInvalidRequest
+	}
+	if _, err := parseStartMSQuery(rawQuery); err != nil {
+		return err
+	}
+
+	vcodec, acodec, width, height, bps, bitDepth := resolveTranscodeMasterMeta(s, profile, asset)
+	codecs := buildTranscodeRFC6381Codecs(vcodec, acodec, bitDepth, len(asset.AudioTracks) > 0)
+
+	query := ticketQueryOnly(rawQuery)
+	if rawStart := ticket.ExtractQueryParam(rawQuery, "start_ms"); rawStart != "" {
+		if query != "" {
+			query += "&start_ms=" + rawStart
+		} else {
+			query = "start_ms=" + rawStart
+		}
+	}
+
+	body, err := cmaf.BuildMasterPlaylist(cmaf.MasterPlaylistSpec{
+		Video: cmaf.VideoRendition{
+			BandwidthBPS: bps,
+			Width:        width,
+			Height:       height,
+			Codec:        codecs,
+			URI:          "main.m3u8",
+		},
+		Query: query,
+	})
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidRequest, err)
+	}
+	writeBytesResponse(w, r, contentTypeHLS, cacheControlPlaylist, body)
+	return nil
+}
+
+func resolveTranscodeMasterMeta(s *Service, profile string, asset AssetMeta) (vcodec, acodec string, width, height int, bps int64, bitDepth int) {
+	if spec, ok := s.LookupTranscodeSpec(profile); ok {
+		vcodec = strings.ToLower(strings.TrimSpace(spec.VideoCodec))
+		acodec = strings.ToLower(strings.TrimSpace(spec.AudioCodec))
+		width = spec.TargetWidth
+		height = spec.TargetHeight
+		bps = spec.VideoBitrateBPS
+		bitDepth = spec.TargetBitDepth
+	}
+	lower := strings.ToLower(profile)
+	if vcodec == "" {
+		switch {
+		case strings.Contains(lower, "av1"):
+			vcodec = "av1"
+		case strings.Contains(lower, "hevc"), strings.Contains(lower, "h265"):
+			vcodec = "hevc"
+		default:
+			vcodec = "h264"
+		}
+	}
+	if acodec == "" {
+		if strings.Contains(lower, "opus") {
+			acodec = "opus"
+		} else {
+			acodec = "aac"
+		}
+	}
+	if bitDepth <= 0 {
+		if strings.Contains(lower, "10bit") {
+			bitDepth = 10
+		} else {
+			bitDepth = 8
+		}
+	}
+	if bps <= 0 {
+		switch {
+		case strings.HasPrefix(lower, "2160p"):
+			bps = 20_000_000
+		case strings.HasPrefix(lower, "1080p-8m"):
+			bps = 8_000_000
+		case strings.HasPrefix(lower, "1080p"):
+			bps = 4_000_000
+		case strings.HasPrefix(lower, "720p"):
+			bps = 3_000_000
+		case strings.HasPrefix(lower, "480p"):
+			bps = 1_500_000
+		default:
+			bps = estimateBandwidthBPS(asset, asset.DurationMS)
+		}
+	}
+	if width <= 0 || height <= 0 {
+		switch {
+		case strings.HasPrefix(lower, "2160p"):
+			width, height = 3840, 2160
+		case strings.HasPrefix(lower, "1080p"):
+			width, height = 1920, 1080
+		case strings.HasPrefix(lower, "720p"):
+			width, height = 1280, 720
+		case strings.HasPrefix(lower, "480p"):
+			width, height = 854, 480
+		default:
+			if asset.Video != nil && asset.Video.Width > 0 && asset.Video.Height > 0 {
+				width, height = asset.Video.Width, asset.Video.Height
+			} else {
+				width, height = 1920, 1080
+			}
+		}
+	}
+	return vcodec, acodec, width, height, bps, bitDepth
+}
+
+func buildTranscodeRFC6381Codecs(vcodec, acodec string, bitDepth int, hasAudio bool) string {
+	var vTag string
+	switch vcodec {
+	case "av1":
+		if bitDepth >= 10 {
+			vTag = "av01.0.08M.10"
+		} else {
+			vTag = "av01.0.04M.08"
+		}
+	case "hevc", "h265":
+		if bitDepth >= 10 {
+			vTag = "hvc1.2.4.L120.B0"
+		} else {
+			vTag = "hvc1.1.6.L120.B0"
+		}
+	default:
+		vTag = "avc1.640028"
+	}
+	if !hasAudio {
+		return vTag
+	}
+	aTag := "mp4a.40.2"
+	if acodec == "opus" {
+		aTag = "opus"
+	}
+	return vTag + "," + aTag
+}
+
 // ServeTranscodePlaylist implements Tier 3 Windowed Deterministic Transcode
 // 0ms fixed-grid main.m3u8 generation purely from AssetMeta.DurationMS.
 func (s *Service) ServeTranscodePlaylist(ctx context.Context, w http.ResponseWriter, r *http.Request, assetID int64, profile, rawQuery string) error {

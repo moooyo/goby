@@ -32,6 +32,7 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/hybrid/{profile}/audio/{track}/seg/{segment}", s.handleHybridAudioSegment)
 
 	// Tier 3: Windowed Deterministic Transcode
+	mux.HandleFunc("GET /media/v1/assets/{assetId}/transcode/{profile}/master.m3u8", s.handleTranscodeMaster)
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/transcode/{profile}/main.m3u8", s.handleTranscodePlaylist)
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/transcode/{profile}/init.mp4", s.handleTranscodeInit)
 	mux.HandleFunc("GET /media/v1/assets/{assetId}/transcode/{profile}/seg/{segment}", s.handleTranscodeSegment)
@@ -172,6 +173,18 @@ func (s *Service) handleHybridAudioSegment(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if err := s.ServeHybridAudioSegment(r.Context(), w, r, claims, assetID, profile, track, segIdx); err != nil {
+		writeError(w, err)
+	}
+}
+
+func (s *Service) handleTranscodeMaster(w http.ResponseWriter, r *http.Request) {
+	_, assetID, err := s.authorizeAssetRequest(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	profile := r.PathValue("profile")
+	if err := s.ServeTranscodeMaster(r.Context(), w, r, assetID, profile, r.URL.RawQuery); err != nil {
 		writeError(w, err)
 	}
 }

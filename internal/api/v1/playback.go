@@ -788,6 +788,6 @@ func buildStreamURL(assetID int64, plan playback.MediaPlan, signedTicket string)
 	case playback.TierDemuxedHybrid:
 		return fmt.Sprintf("/media/v1/assets/%d/hybrid/%s/master.m3u8?%s", assetID, url.PathEscape(plan.ProfileHash), q)
 	default:
-		return fmt.Sprintf("/media/v1/assets/%d/transcode/%s/main.m3u8?%s", assetID, url.PathEscape(plan.ProfileHash), q)
+		return fmt.Sprintf("/media/v1/assets/%d/transcode/%s/master.m3u8?%s", assetID, url.PathEscape(plan.ProfileHash), q)
 	}
 }

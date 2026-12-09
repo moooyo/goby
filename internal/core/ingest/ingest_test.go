@@ -1541,3 +1541,349 @@ func TestScannerCatalogDeltaEventIncludesItemIDsForSmallScans(t *testing.T) {
 		t.Fatalf("mixed scan with MarkedMissing>0 should omit ItemIDs, got %+v", deltaEvents)
 	}
 }
+
+func TestCanUseTVEpisodeBulkUpsert(t *testing.T) {
+	mkEp := func(relPath string) ScannedAsset {
+		return ScannedAsset{
+			RelPath: relPath,
+			Parsed:  ParsePath(LibraryKindTV, relPath),
+		}
+	}
+
+	epAndorS1E1 := mkEp("Andor (2022)/Season 1/Andor - S01E01 - Kassa.mkv")
+	epAndorS1E2 := mkEp("Andor (2022)/Season 1/Andor - S01E02 - That Would Be Me.mkv")
+	epAndorS2E1 := mkEp("Andor (2022)/Season 2/Andor - S02E01 - One Year Later.mkv")
+	epSevS1E1 := mkEp("Severance (2022)/Season 1/Severance - S01E01 - Good News About Hell.mkv")
+
+	// 1. Valid multi-series / multi-season batch.
+	validBatch := []ScannedAsset{epAndorS1E1, epAndorS1E2, epAndorS2E1, epSevS1E1}
+	if !canUseTVEpisodeBulkUpsert(validBatch) {
+		t.Fatal("expected valid multi-series/multi-season TV batch to be eligible for bulk upsert")
+	}
+	if canUseFlatMovieBulkUpsert(validBatch) {
+		t.Fatal("TV batch must not match flat movie bulk upsert")
+	}
+
+	// 2. Episode without explicit season (HasSeason=false, SeasonCanonicalKey="") is eligible.
+	noSeasonEp := ScannedAsset{
+		RelPath: "MiniSeries/MiniSeries - Ep 01.mkv",
+		Parsed: ParsedMedia{
+			Kind:               ItemKindEpisode,
+			CanonicalKey:       "episode:miniseries:e01",
+			Title:              "Part One",
+			SeriesTitle:        "MiniSeries",
+			SeriesCanonicalKey: "series:miniseries",
+			HasSeason:          false,
+			SeasonCanonicalKey: "",
+			EpisodeNumber:      1,
+		},
+	}
+	if !canUseTVEpisodeBulkUpsert([]ScannedAsset{epAndorS1E1, noSeasonEp}) {
+		t.Fatal("expected TV batch containing episode without explicit season to be eligible")
+	}
+
+	// 3. Single episode or empty batch rejected.
+	if canUseTVEpisodeBulkUpsert(nil) || canUseTVEpisodeBulkUpsert([]ScannedAsset{epAndorS1E1}) {
+		t.Fatal("batches with < 2 episodes must not use bulk upsert")
+	}
+
+	// 4. Duplicate episode CanonicalKey (e.g. multi-version 4K + 1080p) rejected.
+	epAndorS1E1Alt := mkEp("Andor (2022)/Season 1/Andor - S01E01 - Kassa [4K].mkv")
+	if epAndorS1E1.Parsed.CanonicalKey != epAndorS1E1Alt.Parsed.CanonicalKey {
+		t.Fatalf("expected matching canonical keys for multi-version episode: %q vs %q",
+			epAndorS1E1.Parsed.CanonicalKey, epAndorS1E1Alt.Parsed.CanonicalKey)
+	}
+	if canUseTVEpisodeBulkUpsert([]ScannedAsset{epAndorS1E1, epAndorS1E1Alt}) {
+		t.Fatal("duplicate episode CanonicalKey must be rejected")
+	}
+
+	// 5. Duplicate non-empty RelPath rejected.
+	dupPath := epAndorS1E2
+	dupPath.RelPath = epAndorS1E1.RelPath
+	if canUseTVEpisodeBulkUpsert([]ScannedAsset{epAndorS1E1, dupPath}) {
+		t.Fatal("duplicate RelPath must be rejected")
+	}
+
+	// 6. Missing SeriesCanonicalKey or CanonicalKey rejected.
+	noSeriesKey := epAndorS1E2
+	noSeriesKey.Parsed.SeriesCanonicalKey = ""
+	if canUseTVEpisodeBulkUpsert([]ScannedAsset{epAndorS1E1, noSeriesKey}) {
+		t.Fatal("episode with empty SeriesCanonicalKey must be rejected")
+	}
+	noEpKey := epAndorS1E2
+	noEpKey.Parsed.CanonicalKey = ""
+	if canUseTVEpisodeBulkUpsert([]ScannedAsset{epAndorS1E1, noEpKey}) {
+		t.Fatal("episode with empty CanonicalKey must be rejected")
+	}
+
+	// 7. Container chapters rejected.
+	withChapter := epAndorS1E2
+	withChapter.Facts.Chapters = []probe.ChapterFacts{{StartMS: 0, EndMS: 60_000, Title: "Intro"}}
+	if canUseTVEpisodeBulkUpsert([]ScannedAsset{epAndorS1E1, withChapter}) {
+		t.Fatal("episode with container chapters must be rejected")
+	}
+
+	// 8. Sidecar subtitles rejected.
+	withSidecar := epAndorS1E2
+	withSidecar.SidecarSubtitles = []string{"Andor (2022)/Season 1/Andor - S01E02 - That Would Be Me.en.srt"}
+	if canUseTVEpisodeBulkUpsert([]ScannedAsset{epAndorS1E1, withSidecar}) {
+		t.Fatal("episode with sidecar subtitles must be rejected")
+	}
+
+	// 9. Mixed movie + episode batch rejected by both bulk paths.
+	movie := ScannedAsset{
+		RelPath: "Dune (2024)/Dune (2024).mkv",
+		Parsed:  ParsePath(LibraryKindMovie, "Dune (2024)/Dune (2024).mkv"),
+	}
+	if canUseTVEpisodeBulkUpsert([]ScannedAsset{epAndorS1E1, movie}) {
+		t.Fatal("mixed movie+episode batch must be rejected by TV bulk upsert")
+	}
+	if canUseFlatMovieBulkUpsert([]ScannedAsset{epAndorS1E1, movie}) {
+		t.Fatal("mixed movie+episode batch must be rejected by movie bulk upsert")
+	}
+}
+
+func TestTVBulkHierarchyDeduplicationAndOrdering(t *testing.T) {
+	// Deliberately construct an unsorted multi-series, multi-season batch that
+	// includes:
+	//  - multiple episodes sharing series and seasons
+	//  - an episode whose series metadata is initially partial and enriched by a later episode
+	//  - an episode without an explicit season (parent must fall back to series)
+	//  - multiple ordering schemes on the same season (aired + dvd)
+	assets := []ScannedAsset{
+		{
+			RelPath: "Severance (2022)/Season 1/Severance - S01E02.mkv",
+			Parsed: ParsedMedia{
+				Kind:               ItemKindEpisode,
+				CanonicalKey:       "episode:severance:2022:s01e02",
+				Title:              "Half Loop",
+				SortTitle:          "Half Loop",
+				ReleaseYear:        2022,
+				OrderingScheme:     "", // defaults to aired
+				SeriesTitle:        "Severance",
+				SeriesSortTitle:    "Severance",
+				SeriesCanonicalKey: "series:severance:2022",
+				SeasonNumber:       1,
+				HasSeason:          true,
+				SeasonTitle:        "Season 1",
+				SeasonCanonicalKey: "season:severance:2022:s01",
+				EpisodeNumber:      2,
+			},
+		},
+		{
+			RelPath: "Andor (2022)/Season 2/Andor - S02E01.mkv",
+			Parsed: ParsedMedia{
+				Kind:               ItemKindEpisode,
+				CanonicalKey:       "episode:andor:2022:s02e01",
+				Title:              "One Year Later",
+				OrderingScheme:     "aired",
+				SeriesTitle:        "", // missing on first sight; enriched by next Andor episode
+				SeriesCanonicalKey: "series:andor:2022",
+				SeasonNumber:       2,
+				HasSeason:          true,
+				SeasonCanonicalKey: "season:andor:2022:s02",
+				EpisodeNumber:      1,
+			},
+		},
+		{
+			RelPath: "MiniSeries/Part 01.mkv",
+			Parsed: ParsedMedia{
+				Kind:               ItemKindEpisode,
+				CanonicalKey:       "episode:mini:e01",
+				Title:              "Part One",
+				OrderingScheme:     "aired",
+				SeriesTitle:        "The Mini",
+				SeriesCanonicalKey: "series:mini",
+				HasSeason:          false,
+				SeasonCanonicalKey: "",
+				SeasonNumber:       0,
+				EpisodeNumber:      1,
+			},
+		},
+		{
+			RelPath: "Andor (2022)/Season 1/Andor - S01E02.mkv",
+			Parsed: ParsedMedia{
+				Kind:               ItemKindEpisode,
+				CanonicalKey:       "episode:andor:2022:s01e02",
+				Title:              "That Would Be Me",
+				ReleaseYear:        2022,
+				OrderingScheme:     "dvd",
+				SeriesTitle:        "Andor",
+				SeriesSortTitle:    "Andor",
+				SeriesCanonicalKey: "series:andor:2022",
+				SeasonNumber:       1,
+				HasSeason:          true,
+				SeasonTitle:        "Season 1",
+				SeasonCanonicalKey: "season:andor:2022:s01",
+				EpisodeNumber:      2,
+			},
+		},
+		{
+			RelPath: "Andor (2022)/Season 1/Andor - S01E01.mkv",
+			Parsed: ParsedMedia{
+				Kind:               ItemKindEpisode,
+				CanonicalKey:       "episode:andor:2022:s01e01",
+				Title:              "Kassa",
+				ReleaseYear:        2022,
+				OrderingScheme:     "aired",
+				SeriesTitle:        "Andor",
+				SeriesSortTitle:    "Andor",
+				SeriesCanonicalKey: "series:andor:2022",
+				SeasonNumber:       1,
+				HasSeason:          true,
+				SeasonTitle:        "Season 1",
+				SeasonCanonicalKey: "season:andor:2022:s01",
+				EpisodeNumber:      1,
+			},
+		},
+		{
+			RelPath: "Severance (2022)/Season 1/Severance - S01E01.mkv",
+			Parsed: ParsedMedia{
+				Kind:               ItemKindEpisode,
+				CanonicalKey:       "episode:severance:2022:s01e01",
+				Title:              "Good News About Hell",
+				ReleaseYear:        2022,
+				OrderingScheme:     "aired",
+				SeriesTitle:        "Severance",
+				SeriesSortTitle:    "Severance",
+				SeriesCanonicalKey: "series:severance:2022",
+				SeasonNumber:       1,
+				HasSeason:          true,
+				SeasonTitle:        "Season 1",
+				SeasonCanonicalKey: "season:severance:2022:s01",
+				EpisodeNumber:      1,
+			},
+		},
+	}
+
+	if !canUseTVEpisodeBulkUpsert(assets) {
+		t.Fatal("expected test batch to be eligible for TV bulk upsert")
+	}
+
+	series, seasons, episodes := buildTVBulkHierarchyItems(assets)
+
+	// Series must be deduplicated to 3 and strictly sorted by CanonicalKey ASC.
+	if len(series) != 3 {
+		t.Fatalf("series count = %d, want 3 (%+v)", len(series), series)
+	}
+	wantSeriesKeys := []string{"series:andor:2022", "series:mini", "series:severance:2022"}
+	for i, want := range wantSeriesKeys {
+		if series[i].CanonicalKey != want {
+			t.Fatalf("series[%d].CanonicalKey = %q, want %q", i, series[i].CanonicalKey, want)
+		}
+	}
+	// Verify Andor was enriched with explicit title and release year from later episode.
+	if series[0].Title != "Andor" || series[0].ReleaseYear != 2022 {
+		t.Fatalf("series[0] = %+v, want Title=Andor ReleaseYear=2022", series[0])
+	}
+	// Verify sort title fallback strips leading article ("The Mini" -> "Mini").
+	if series[1].SortTitle != "Mini" {
+		t.Fatalf("series[1].SortTitle = %q, want %q", series[1].SortTitle, "Mini")
+	}
+
+	// Seasons must be deduplicated to 3 (no season for seasonless MiniSeries) and sorted ASC.
+	if len(seasons) != 3 {
+		t.Fatalf("seasons count = %d, want 3 (%+v)", len(seasons), seasons)
+	}
+	wantSeasonKeys := []string{"season:andor:2022:s01", "season:andor:2022:s02", "season:severance:2022:s01"}
+	for i, want := range wantSeasonKeys {
+		if seasons[i].CanonicalKey != want {
+			t.Fatalf("seasons[%d].CanonicalKey = %q, want %q", i, seasons[i].CanonicalKey, want)
+		}
+		if seasons[i].ReleaseYear != 0 {
+			t.Fatalf("seasons[%d].ReleaseYear = %d, want 0", i, seasons[i].ReleaseYear)
+		}
+	}
+	if seasons[1].Title != "Season 2" || seasons[1].SortTitle != "Season 0002" {
+		t.Fatalf("seasons[1] = %+v, want Title='Season 2' SortTitle='Season 0002'", seasons[1])
+	}
+
+	// Episodes must contain all 6 items sorted strictly by CanonicalKey ASC.
+	if len(episodes) != 6 {
+		t.Fatalf("episodes count = %d, want 6", len(episodes))
+	}
+	for i := 1; i < len(episodes); i++ {
+		if episodes[i-1].CanonicalKey >= episodes[i].CanonicalKey {
+			t.Fatalf("episodes not strictly sorted at %d: %q >= %q", i, episodes[i-1].CanonicalKey, episodes[i].CanonicalKey)
+		}
+	}
+
+	// Assign synthetic DB IDs and verify Season and Episode ordering rows.
+	seriesIDs := map[string]int64{
+		"series:andor:2022":     100,
+		"series:mini":           200,
+		"series:severance:2022": 300,
+	}
+	seasonIDs := map[string]int64{
+		"season:andor:2022:s01":     1010,
+		"season:andor:2022:s02":     1020,
+		"season:severance:2022:s01": 3010,
+	}
+	epIDs := map[string]int64{
+		"episode:andor:2022:s01e01":     10101,
+		"episode:andor:2022:s01e02":     10102,
+		"episode:andor:2022:s02e01":     10201,
+		"episode:mini:e01":              20001,
+		"episode:severance:2022:s01e01": 30101,
+		"episode:severance:2022:s01e02": 30102,
+	}
+
+	// Season orderings:
+	// - season:andor:2022:s01 (id=1010) has 2 distinct schemes: "aired" and "dvd"
+	// - season:andor:2022:s02 (id=1020) has "aired"
+	// - season:severance:2022:s01 (id=3010) has 2 episodes both "aired" -> deduplicated to 1 row
+	// Total = 4 rows, strictly sorted by (ItemID ASC, Scheme ASC).
+	seasonOrds := buildTVSeasonOrderings(assets, seriesIDs, seasonIDs)
+	if len(seasonOrds) != 4 {
+		t.Fatalf("seasonOrderings count = %d, want 4 (%+v)", len(seasonOrds), seasonOrds)
+	}
+	for i := 1; i < len(seasonOrds); i++ {
+		prev, cur := seasonOrds[i-1], seasonOrds[i]
+		if prev.ItemID > cur.ItemID || (prev.ItemID == cur.ItemID && prev.Scheme >= cur.Scheme) {
+			t.Fatalf("seasonOrderings not strictly sorted at %d: prev=%+v cur=%+v", i, prev, cur)
+		}
+	}
+	if seasonOrds[0].ItemID != 1010 || seasonOrds[0].Scheme != "aired" ||
+		*seasonOrds[0].ParentID != 100 || *seasonOrds[0].SeriesID != 100 ||
+		seasonOrds[0].GroupNum != 1 || seasonOrds[0].ItemNum != 1 {
+		t.Fatalf("unexpected seasonOrds[0]: %+v", seasonOrds[0])
+	}
+	if seasonOrds[1].ItemID != 1010 || seasonOrds[1].Scheme != "dvd" {
+		t.Fatalf("unexpected seasonOrds[1]: %+v", seasonOrds[1])
+	}
+	if seasonOrds[2].ItemID != 1020 || seasonOrds[2].GroupNum != 2 || seasonOrds[2].ItemNum != 2 {
+		t.Fatalf("unexpected seasonOrds[2]: %+v", seasonOrds[2])
+	}
+	if seasonOrds[3].ItemID != 3010 || *seasonOrds[3].ParentID != 300 || *seasonOrds[3].SeriesID != 300 {
+		t.Fatalf("unexpected seasonOrds[3]: %+v", seasonOrds[3])
+	}
+
+	// Episode orderings: 6 rows, strictly sorted by (ItemID ASC, Scheme ASC).
+	epOrds := buildTVEpisodeOrderings(assets, seriesIDs, seasonIDs, epIDs)
+	if len(epOrds) != 6 {
+		t.Fatalf("epOrderings count = %d, want 6 (%+v)", len(epOrds), epOrds)
+	}
+	for i := 1; i < len(epOrds); i++ {
+		prev, cur := epOrds[i-1], epOrds[i]
+		if prev.ItemID > cur.ItemID || (prev.ItemID == cur.ItemID && prev.Scheme >= cur.Scheme) {
+			t.Fatalf("epOrderings not strictly sorted at %d: prev=%+v cur=%+v", i, prev, cur)
+		}
+	}
+	// Verify normal episode parents to season, and seasonless episode parents directly to series.
+	epOrdByID := make(map[int64]bulkCatalogOrdering, len(epOrds))
+	for _, o := range epOrds {
+		epOrdByID[o.ItemID] = o
+	}
+	if o := epOrdByID[10101]; o.ParentID == nil || *o.ParentID != 1010 || o.SeriesID == nil || *o.SeriesID != 100 || o.GroupNum != 1 || o.ItemNum != 1 || o.Scheme != "aired" {
+		t.Fatalf("unexpected Andor S01E01 ordering: %+v", o)
+	}
+	if o := epOrdByID[10102]; o.ParentID == nil || *o.ParentID != 1010 || o.SeriesID == nil || *o.SeriesID != 100 || o.GroupNum != 1 || o.ItemNum != 2 || o.Scheme != "dvd" {
+		t.Fatalf("unexpected Andor S01E02 ordering: %+v", o)
+	}
+	if o := epOrdByID[20001]; o.ParentID == nil || *o.ParentID != 200 || o.SeriesID == nil || *o.SeriesID != 200 || o.GroupNum != 0 || o.ItemNum != 1 {
+		t.Fatalf("seasonless episode must parent directly to series (200): got %+v", o)
+	}
+	if o := epOrdByID[30102]; o.ParentID == nil || *o.ParentID != 3010 || o.SeriesID == nil || *o.SeriesID != 300 || o.Scheme != "aired" || o.GroupNum != 1 || o.ItemNum != 2 {
+		t.Fatalf("unexpected Severance S01E02 ordering: %+v", o)
+	}
+}

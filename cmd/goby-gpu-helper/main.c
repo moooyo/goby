@@ -1971,7 +1971,7 @@ static void run_audio_cmaf(const job_start_t *job, job_result_t *res) {
 
     AVDictionary *mux_opts = NULL;
     av_dict_set(&mux_opts, "movflags",
-                "frag_keyframe+empty_moov+default_base_moof+frag_discont", 0);
+                "frag_keyframe+empty_moov+delay_moov+default_base_moof+frag_discont", 0);
     av_dict_set(&mux_opts, "frag_duration", frag_us_buf, 0);
     int err = avformat_write_header(ofmt, &mux_opts);
     av_dict_free(&mux_opts);
@@ -2924,7 +2924,7 @@ static void run_window_cmaf(const job_start_t *job, job_result_t *res) {
                     }
                     AVDictionary *mux_opts = NULL;
                     av_dict_set(&mux_opts, "movflags",
-                                "frag_keyframe+empty_moov+default_base_moof+frag_discont", 0);
+                                "frag_keyframe+empty_moov+delay_moov+default_base_moof+frag_discont", 0);
                     err = avformat_write_header(ofmt, &mux_opts);
                     av_dict_free(&mux_opts);
                     if (err < 0) {
@@ -3050,7 +3050,7 @@ static void run_window_cmaf(const job_start_t *job, job_result_t *res) {
                 }
                 AVDictionary *mux_opts = NULL;
                 av_dict_set(&mux_opts, "movflags",
-                            "frag_keyframe+empty_moov+default_base_moof+frag_discont", 0);
+                            "frag_keyframe+empty_moov+delay_moov+default_base_moof+frag_discont", 0);
                 err = avformat_write_header(ofmt, &mux_opts);
                 av_dict_free(&mux_opts);
                 if (err < 0) {

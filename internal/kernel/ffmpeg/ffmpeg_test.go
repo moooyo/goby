@@ -392,7 +392,7 @@ func TestTier2AudioOnlyCMAF(t *testing.T) {
 				t.Fatalf("expected %q in audio CMAF args: %v", flag, args)
 			}
 		}
-		if got := flagValue(t, args, "-movflags"); got != "frag_keyframe+empty_moov+default_base_moof+frag_discont" {
+		if got := flagValue(t, args, "-movflags"); got != "frag_keyframe+empty_moov+delay_moov+default_base_moof+frag_discont" {
 			t.Fatalf("-movflags = %q, want CMAF flags", got)
 		}
 		if got := flagValue(t, args, "-frag_duration"); got != "4000000" {

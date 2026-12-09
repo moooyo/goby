@@ -190,6 +190,27 @@ export function PlayerPage({
         backBufferLength: 45,
         startPosition: startSec > 0 ? startSec : -1,
       });
+      // hls.js v1.7 parses av1C into bare 4CC "av01" on muxed fMP4 tracks, which
+      // Chromium MSE rejects unless qualified with the manifest's RFC 6381 codec.
+      const hlsInstance = hls;
+      const origTrigger = hlsInstance.trigger.bind(hlsInstance);
+      hlsInstance.trigger = ((event: string, data: unknown) => {
+        if (event === Hls.Events.BUFFER_CODECS && data && typeof data === 'object') {
+          const tracks = data as Record<string, { codec?: string; levelCodec?: string } | undefined>;
+          const av = tracks.audiovideo;
+          if (av) {
+            const lvl = hlsInstance.levels[hlsInstance.currentLevel >= 0 ? hlsInstance.currentLevel : 0];
+            const qualified = lvl?.videoCodec && lvl.videoCodec.startsWith('av01.') ? lvl.videoCodec : 'av01.0.04M.08';
+            if (av.codec && /(?:^|,)av01(?:,|$)/.test(av.codec)) {
+              av.codec = av.codec.replace(/(^|,)av01(?=,|$)/, `$1${qualified}`);
+            }
+            if (av.levelCodec && /(?:^|,)av01(?:,|$)/.test(av.levelCodec)) {
+              av.levelCodec = av.levelCodec.replace(/(^|,)av01(?=,|$)/, `$1${qualified}`);
+            }
+          }
+        }
+        return origTrigger(event as never, data as never);
+      }) as typeof hlsInstance.trigger;
       hls.loadSource(resolvedUrl);
       hls.attachMedia(video);
       hls.on(Hls.Events.MANIFEST_PARSED, () => {

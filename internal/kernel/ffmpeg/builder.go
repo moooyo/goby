@@ -7,8 +7,8 @@ import (
 )
 
 const (
-	cmafMovFlags        = "frag_keyframe+empty_moov+default_base_moof+frag_discont"
-	progressiveMovFlags = "frag_keyframe+empty_moov+default_base_moof"
+	cmafMovFlags        = "frag_keyframe+empty_moov+delay_moov+default_base_moof+frag_discont"
+	progressiveMovFlags = "frag_keyframe+empty_moov+delay_moov+default_base_moof"
 )
 
 // BuildAudioCMAFArgs builds FFmpeg argv for Tier 2 Demuxed Hybrid Audio-Only

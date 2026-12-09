@@ -95,16 +95,29 @@ func (r *PGRepository) UpsertBatch(ctx context.Context, libraryID int64, batch I
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// Fast bulk UNNEST path for flat movie batches (eliminates ~400 single-row SQL RTTs per 64-item batch).
-	if len(batch.MissingPaths) == 0 && canUseFlatMovieBulkUpsert(sortedAssets) {
-		records, err := r.upsertFlatMovieBatchBulk(ctx, tx, libraryID, sortedAssets)
-		if err != nil {
-			return nil, err
+	// Fast bulk UNNEST paths for homogeneous flat movie or TV episode batches
+	// (eliminates hundreds of single-row SQL round-trips per 64-item batch).
+	if len(batch.MissingPaths) == 0 {
+		switch {
+		case canUseFlatMovieBulkUpsert(sortedAssets):
+			records, err := r.upsertFlatMovieBatchBulk(ctx, tx, libraryID, sortedAssets)
+			if err != nil {
+				return nil, err
+			}
+			if err := tx.Commit(ctx); err != nil {
+				return nil, err
+			}
+			return records, nil
+		case canUseTVEpisodeBulkUpsert(sortedAssets):
+			records, err := r.upsertTVEpisodeBatchBulk(ctx, tx, libraryID, sortedAssets)
+			if err != nil {
+				return nil, err
+			}
+			if err := tx.Commit(ctx); err != nil {
+				return nil, err
+			}
+			return records, nil
 		}
-		if err := tx.Commit(ctx); err != nil {
-			return nil, err
-		}
-		return records, nil
 	}
 
 	itemCache := make(map[string]int64, len(sortedAssets))
