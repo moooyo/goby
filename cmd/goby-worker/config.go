@@ -18,6 +18,8 @@ const (
 	defaultEncodeSlots       = 2
 	defaultHeartbeatInterval = 10 * time.Second
 	defaultDrainTimeout      = 30 * time.Second
+	defaultWarmPool          = true
+	defaultMaxJobsPerHelper  = 256
 	minSharedSecretBytes     = 32
 )
 
@@ -35,6 +37,10 @@ type Config struct {
 	DrainTimeout      time.Duration
 	HWBackend         string
 	HWDevice          string
+	HelperBin         string
+	WarmPool          bool
+	GPUCacheDir       string
+	MaxJobsPerHelper  int
 }
 
 // LoadConfigFromEnv loads worker configuration from process environment variables.
@@ -105,6 +111,32 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		hwBackend = ffmpeg.BackendSoftware
 	}
 
+	warmPool := defaultWarmPool
+	if raw := strings.TrimSpace(getenv("GOBY_WORKER_WARM_POOL")); raw != "" {
+		v, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid GOBY_WORKER_WARM_POOL %q: %w", raw, err)
+		}
+		warmPool = v
+	}
+
+	gpuCacheDir := strings.TrimSpace(getenv("GOBY_WORKER_GPU_CACHE_DIR"))
+	if gpuCacheDir == "" {
+		gpuCacheDir = DefaultGPUCacheDir()
+	}
+
+	maxJobsPerHelper := defaultMaxJobsPerHelper
+	if raw := strings.TrimSpace(getenv("GOBY_WORKER_MAX_JOBS_PER_HELPER")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid GOBY_WORKER_MAX_JOBS_PER_HELPER %q: %w", raw, err)
+		}
+		if v <= 0 {
+			return Config{}, errors.New("config: GOBY_WORKER_MAX_JOBS_PER_HELPER must be > 0")
+		}
+		maxJobsPerHelper = v
+	}
+
 	cfg := Config{
 		WorkerID:          workerID,
 		ControlURL:        controlURL,
@@ -117,6 +149,10 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		DrainTimeout:      drainTimeout,
 		HWBackend:         hwBackend,
 		HWDevice:          strings.TrimSpace(getenv("GOBY_WORKER_HW_DEVICE")),
+		HelperBin:         strings.TrimSpace(getenv("GOBY_WORKER_HELPER_BIN")),
+		WarmPool:          warmPool,
+		GPUCacheDir:       gpuCacheDir,
+		MaxJobsPerHelper:  maxJobsPerHelper,
 	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -165,6 +201,15 @@ func (c Config) Validate() error {
 	}
 	if strings.ContainsAny(c.HWDevice, "\x00\r\n") {
 		return errors.New("config: GOBY_WORKER_HW_DEVICE contains control characters")
+	}
+	if strings.ContainsAny(c.HelperBin, "\x00\r\n") {
+		return errors.New("config: GOBY_WORKER_HELPER_BIN contains control characters")
+	}
+	if strings.ContainsAny(c.GPUCacheDir, "\x00\r\n") {
+		return errors.New("config: GOBY_WORKER_GPU_CACHE_DIR contains control characters")
+	}
+	if c.MaxJobsPerHelper < 0 {
+		return errors.New("config: GOBY_WORKER_MAX_JOBS_PER_HELPER must be >= 0")
 	}
 	return nil
 }

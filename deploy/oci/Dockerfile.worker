@@ -12,6 +12,24 @@ COPY cmd/goby-worker ./cmd/goby-worker
 COPY internal/kernel ./internal/kernel
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/goby-worker ./cmd/goby-worker
 
+FROM debian:trixie-slim AS helper-builder
+WORKDIR /src
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      gcc \
+      libc6-dev \
+      pkg-config \
+      libavformat-dev \
+      libavcodec-dev \
+      libavfilter-dev \
+      libavutil-dev \
+      libswresample-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY cmd/goby-gpu-helper/main.c ./cmd/goby-gpu-helper/main.c
+RUN mkdir -p /out \
+    && gcc -O2 -std=c11 -Wall -Wextra -Werror cmd/goby-gpu-helper/main.c -o /out/goby-gpu-helper \
+         $(pkg-config --cflags --libs libavformat libavcodec libavfilter libavutil libswresample) -lpthread \
+    && strip /out/goby-gpu-helper
+
 FROM debian:trixie-slim AS runtime
 ARG ENABLE_INTEL_QSV=0
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -28,6 +46,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 10001 goby && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin goby
 COPY --from=builder /out/goby-worker /usr/local/bin/goby-worker
+COPY --from=helper-builder /out/goby-gpu-helper /usr/local/bin/goby-gpu-helper
 ENV XDG_CACHE_HOME=/tmp
 USER 10001:10001
 EXPOSE 8098

@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -53,11 +54,16 @@ type StreamExecutor interface {
 
 // HealthResponse is the JSON payload returned by GET /healthz.
 type HealthResponse struct {
-	Status      string `json:"status"`
-	WorkerID    string `json:"worker_id"`
-	EncodeSlots int    `json:"encode_slots"`
-	FreeSlots   int    `json:"free_slots"`
-	Draining    bool   `json:"draining"`
+	Status      string         `json:"status"`
+	WorkerID    string         `json:"worker_id"`
+	EncodeSlots int            `json:"encode_slots"`
+	FreeSlots   int            `json:"free_slots"`
+	Draining    bool           `json:"draining"`
+	WarmPool    *WarmPoolStats `json:"warm_pool,omitempty"`
+}
+
+type warmPoolStatsProvider interface {
+	Stats() WarmPoolStats
 }
 
 // WorkerServer serves the stateless worker HTTP API using stdlib net/http.
@@ -219,6 +225,10 @@ func (s *WorkerServer) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 		EncodeSlots: cap(s.slots),
 		FreeSlots:   s.FreeSlots(),
 		Draining:    draining,
+	}
+	if provider, ok := s.executor.(warmPoolStatsProvider); ok {
+		st := provider.Stats()
+		resp.WarmPool = &st
 	}
 	if draining {
 		status = http.StatusServiceUnavailable
@@ -384,6 +394,7 @@ func validateWindowJob(job workerwire.WindowJobHeader) error {
 type FFmpegStreamExecutor struct {
 	ffmpegBin string
 	hw        ffmpeg.HardwareMatrix
+	extraEnv  []string
 }
 
 // NewFFmpegStreamExecutor creates a production FFmpegStreamExecutor bound to
@@ -393,6 +404,13 @@ func NewFFmpegStreamExecutor(ffmpegBin string, hw ffmpeg.HardwareMatrix) *FFmpeg
 		ffmpegBin: ffmpegBin,
 		hw:        hw,
 	}
+}
+
+// WithEnv attaches an environment overlay (such as prepared GPU shader cache
+// variables) inherited by every spawned FFmpeg subprocess.
+func (e *FFmpegStreamExecutor) WithEnv(env []string) *FFmpegStreamExecutor {
+	e.extraEnv = append([]string(nil), env...)
+	return e
 }
 
 // ExecuteWindow runs FFmpeg for job and streams CMAF SegmentFrames via emit.
@@ -411,6 +429,9 @@ func (e *FFmpegStreamExecutor) ExecuteWindow(
 	defer cancel()
 
 	cmd := exec.CommandContext(cmdCtx, e.ffmpegBin, args...)
+	if len(e.extraEnv) > 0 {
+		cmd.Env = mergeEnv(os.Environ(), e.extraEnv)
+	}
 	if job.InputMode == inputModeDemuxStream {
 		cmd.Stdin = input
 	}
@@ -426,63 +447,7 @@ func (e *FFmpegStreamExecutor) ExecuteWindow(
 		return fmt.Errorf("start ffmpeg: %w", err)
 	}
 
-	splitOpts := jobStreamSplitOptions(job)
-	var (
-		readInit func() ([]byte, error)
-		nextFrag func() (cmaf.StreamFragment, error)
-	)
-	if job.Mode == modeAudioCMAF && len(job.SegmentSchedule) > 0 {
-		schedule := make([]cmaf.SegmentSpec, len(job.SegmentSchedule))
-		for i, sw := range job.SegmentSchedule {
-			schedule[i] = cmaf.SegmentSpec{
-				StartMS: sw.StartMS,
-				EndMS:   sw.EndMS,
-			}
-		}
-		startSeg := job.StartSegment
-		if startSeg < 0 {
-			startSeg = 0
-		}
-		aligner := cmaf.NewAudioScheduleAligner(stdout, schedule, uint32(startSeg+1), splitOpts)
-		readInit = aligner.ReadInit
-		nextFrag = aligner.NextAlignedFragment
-	} else {
-		splitter := cmaf.NewStreamSplitter(stdout, splitOpts)
-		readInit = splitter.ReadInit
-		nextFrag = splitter.NextFragment
-	}
-
-	var streamErr error
-	windowReached := false
-
-	initSeg, err := readInit()
-	if err != nil {
-		streamErr = fmt.Errorf("read cmaf init: %w", err)
-	} else if err := emit(workerwire.SegmentFrame{Index: -1, Data: initSeg}); err != nil {
-		streamErr = err
-	} else {
-		emitted := 0
-		for {
-			if job.WindowSegments > 0 && emitted >= job.WindowSegments {
-				windowReached = true
-				break
-			}
-			frag, err := nextFrag()
-			if err != nil {
-				if errors.Is(err, io.EOF) {
-					break
-				}
-				streamErr = fmt.Errorf("read cmaf fragment: %w", err)
-				break
-			}
-			idx := int32(job.StartSegment + emitted)
-			if err := emit(workerwire.SegmentFrame{Index: idx, Data: frag.Bytes}); err != nil {
-				streamErr = err
-				break
-			}
-			emitted++
-		}
-	}
+	windowReached, streamErr := runCMAFPipeline(stdout, job, emit)
 
 	if streamErr != nil || windowReached {
 		cancel()
@@ -503,6 +468,65 @@ func (e *FFmpegStreamExecutor) ExecuteWindow(
 		return fmt.Errorf("ffmpeg exited with error: %w", waitErr)
 	}
 	return nil
+}
+
+// runCMAFPipeline parses an fMP4 byte stream from r using either
+// cmaf.AudioScheduleAligner (audio_cmaf with an explicit SegmentSchedule) or
+// cmaf.StreamSplitter, emitting init and media SegmentFrames via emit up to
+// job.WindowSegments.
+func runCMAFPipeline(r io.Reader, job workerwire.WindowJobHeader, emit FrameEmitter) (windowReached bool, streamErr error) {
+	splitOpts := jobStreamSplitOptions(job)
+	var (
+		readInit func() ([]byte, error)
+		nextFrag func() (cmaf.StreamFragment, error)
+	)
+	if job.Mode == modeAudioCMAF && len(job.SegmentSchedule) > 0 {
+		schedule := make([]cmaf.SegmentSpec, len(job.SegmentSchedule))
+		for i, sw := range job.SegmentSchedule {
+			schedule[i] = cmaf.SegmentSpec{
+				StartMS: sw.StartMS,
+				EndMS:   sw.EndMS,
+			}
+		}
+		startSeg := job.StartSegment
+		if startSeg < 0 {
+			startSeg = 0
+		}
+		aligner := cmaf.NewAudioScheduleAligner(r, schedule, uint32(startSeg+1), splitOpts)
+		readInit = aligner.ReadInit
+		nextFrag = aligner.NextAlignedFragment
+	} else {
+		splitter := cmaf.NewStreamSplitter(r, splitOpts)
+		readInit = splitter.ReadInit
+		nextFrag = splitter.NextFragment
+	}
+
+	initSeg, err := readInit()
+	if err != nil {
+		return false, fmt.Errorf("read cmaf init: %w", err)
+	}
+	if err := emit(workerwire.SegmentFrame{Index: -1, Data: initSeg}); err != nil {
+		return false, err
+	}
+
+	emitted := 0
+	for {
+		if job.WindowSegments > 0 && emitted >= job.WindowSegments {
+			return true, nil
+		}
+		frag, err := nextFrag()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return false, nil
+			}
+			return false, fmt.Errorf("read cmaf fragment: %w", err)
+		}
+		idx := int32(job.StartSegment + emitted)
+		if err := emit(workerwire.SegmentFrame{Index: idx, Data: frag.Bytes}); err != nil {
+			return false, err
+		}
+		emitted++
+	}
 }
 
 func jobStreamSplitOptions(job workerwire.WindowJobHeader) cmaf.StreamSplitOptions {

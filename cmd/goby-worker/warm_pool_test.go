@@ -1,0 +1,1046 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/moooyo/goby/internal/kernel/cmaf"
+	"github.com/moooyo/goby/internal/kernel/ffmpeg"
+	"github.com/moooyo/goby/internal/kernel/helperwire"
+	"github.com/moooyo/goby/internal/kernel/workerwire"
+)
+
+const (
+	envWantWarmHelper = "GO_WANT_WARM_HELPER"
+	envWarmHelperLog  = "GO_WARM_HELPER_LOG"
+)
+
+// TestWarmHelperSubprocess acts as a real helperwire-speaking resident GPU
+// helper subprocess when invoked with GO_WANT_WARM_HELPER=1.
+func TestWarmHelperSubprocess(t *testing.T) {
+	if os.Getenv(envWantWarmHelper) != "1" {
+		return
+	}
+	os.Exit(runTestWarmHelperProcess())
+}
+
+func runTestWarmHelperProcess() int {
+	br := bufio.NewReaderSize(os.Stdin, 64*1024)
+	bw := bufio.NewWriterSize(os.Stdout, 64*1024)
+
+	helloFrame, err := helperwire.ReadFrame(br)
+	if err != nil || helloFrame.Type != helperwire.MsgHello {
+		return 2
+	}
+	var hello helperwire.HelloPayload
+	if err := helperwire.DecodeJSON(helloFrame, &hello); err != nil {
+		return 3
+	}
+
+	ready := helperwire.ReadyPayload{
+		PID:           os.Getpid(),
+		HWBackend:     hello.HWBackend,
+		HWDevice:      hello.HWDevice,
+		HWContextWarm: true,
+		LibavVersion:  "test-warm-helper/1.0",
+	}
+	if err := helperwire.WriteJSON(bw, helperwire.MsgReady, ready); err != nil {
+		return 4
+	}
+
+	type inMsg struct {
+		frame helperwire.Frame
+		err   error
+	}
+	inCh := make(chan inMsg, 64)
+	go func() {
+		for {
+			f, rerr := helperwire.ReadFrame(br)
+			inCh <- inMsg{frame: f, err: rerr}
+			if rerr != nil {
+				close(inCh)
+				return
+			}
+		}
+	}()
+
+	logPath := os.Getenv(envWarmHelperLog)
+	recordJob := func(jobID string) {
+		if logPath == "" {
+			return
+		}
+		f, oerr := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if oerr != nil {
+			return
+		}
+		_, _ = fmt.Fprintf(f, "%s %d\n", jobID, os.Getpid())
+		_ = f.Close()
+	}
+
+	for msg := range inCh {
+		if msg.err != nil {
+			return 0
+		}
+		switch msg.frame.Type {
+		case helperwire.MsgShutdown:
+			return 0
+		case helperwire.MsgPing:
+			if err := helperwire.WriteFrame(bw, helperwire.MsgPong, nil); err != nil {
+				return 5
+			}
+		case helperwire.MsgJobCancel, helperwire.MsgInputChunk, helperwire.MsgInputEOF:
+			// Safe no-op if a stale frame arrives after a job already completed.
+		case helperwire.MsgJobStart:
+			var job helperwire.JobStartPayload
+			if err := helperwire.DecodeJSON(msg.frame, &job); err != nil {
+				_ = helperwire.WriteJSON(bw, helperwire.MsgJobError, helperwire.JobErrorPayload{
+					Code:    "invalid_job",
+					Message: err.Error(),
+				})
+				continue
+			}
+			recordJob(job.JobID)
+
+			switch {
+			case strings.HasPrefix(job.JobID, "unsupported-"):
+				if err := helperwire.WriteJSON(bw, helperwire.MsgJobError, helperwire.JobErrorPayload{
+					JobID:      job.JobID,
+					Code:       "unsupported",
+					Message:    "requested pipeline not supported by helper",
+					FallbackOK: true,
+				}); err != nil {
+					return 6
+				}
+
+			case strings.HasPrefix(job.JobID, "crash-"):
+				// Emit an init chunk then crash abruptly mid-job.
+				initSeg, _, err := buildTestHelperSyntheticCMAF(job.Mode == modeAudioCMAF, job.StartMS, 1, 4000)
+				if err == nil {
+					_ = helperwire.WriteFrame(bw, helperwire.MsgOutputChunk, initSeg)
+				}
+				return 42
+
+			case strings.HasPrefix(job.JobID, "stream-cancel-"):
+				initSeg, frags, err := buildTestHelperSyntheticCMAF(job.Mode == modeAudioCMAF, job.StartMS, 20, 4000)
+				if err != nil {
+					_ = helperwire.WriteJSON(bw, helperwire.MsgJobError, helperwire.JobErrorPayload{
+						JobID:   job.JobID,
+						Code:    "synth_error",
+						Message: err.Error(),
+					})
+					continue
+				}
+				if err := helperwire.WriteFrame(bw, helperwire.MsgOutputChunk, initSeg); err != nil {
+					return 7
+				}
+				if err := helperwire.WriteFrame(bw, helperwire.MsgOutputChunk, frags[0]); err != nil {
+					return 8
+				}
+
+				canceled := false
+				sent := int64(1)
+				for i := 1; i < len(frags) && !canceled; i++ {
+					timer := time.NewTimer(25 * time.Millisecond)
+				waitTick:
+					for {
+						select {
+						case m, ok := <-inCh:
+							if !ok || m.err != nil {
+								timer.Stop()
+								return 0
+							}
+							if m.frame.Type == helperwire.MsgJobCancel {
+								timer.Stop()
+								canceled = true
+								break waitTick
+							}
+							if m.frame.Type == helperwire.MsgShutdown {
+								timer.Stop()
+								return 0
+							}
+						case <-timer.C:
+							break waitTick
+						}
+					}
+					if canceled {
+						break
+					}
+					if err := helperwire.WriteFrame(bw, helperwire.MsgOutputChunk, frags[i]); err != nil {
+						return 9
+					}
+					sent++
+				}
+
+				if err := helperwire.WriteJSON(bw, helperwire.MsgJobDone, helperwire.JobDonePayload{
+					JobID:    job.JobID,
+					Canceled: canceled,
+					Frames:   sent,
+				}); err != nil {
+					return 10
+				}
+
+			default:
+				// Consume demux_stream input until EOF (or cancel).
+				canceled := false
+				if job.InputMode == inputModeDemuxStream {
+					for {
+						m, ok := <-inCh
+						if !ok || m.err != nil {
+							return 0
+						}
+						if m.frame.Type == helperwire.MsgInputEOF {
+							break
+						}
+						if m.frame.Type == helperwire.MsgJobCancel {
+							canceled = true
+							break
+						}
+						if m.frame.Type == helperwire.MsgShutdown {
+							return 0
+						}
+					}
+				}
+				if canceled {
+					if err := helperwire.WriteJSON(bw, helperwire.MsgJobDone, helperwire.JobDonePayload{
+						JobID:    job.JobID,
+						Canceled: true,
+					}); err != nil {
+						return 11
+					}
+					continue
+				}
+
+				initSeg, frags, err := buildTestHelperSyntheticCMAF(job.Mode == modeAudioCMAF, job.StartMS, 3, 4000)
+				if err != nil {
+					_ = helperwire.WriteJSON(bw, helperwire.MsgJobError, helperwire.JobErrorPayload{
+						JobID:   job.JobID,
+						Code:    "synth_error",
+						Message: err.Error(),
+					})
+					continue
+				}
+				if err := helperwire.WriteFrame(bw, helperwire.MsgOutputChunk, initSeg); err != nil {
+					return 12
+				}
+				for _, frag := range frags {
+					if err := helperwire.WriteFrame(bw, helperwire.MsgOutputChunk, frag); err != nil {
+						return 13
+					}
+				}
+				if err := helperwire.WriteJSON(bw, helperwire.MsgJobDone, helperwire.JobDonePayload{
+					JobID:  job.JobID,
+					Frames: int64(len(frags)),
+				}); err != nil {
+					return 14
+				}
+			}
+		}
+	}
+	return 0
+}
+
+func buildTestHelperSyntheticCMAF(audioOnly bool, startBaseMS int64, fragCount int, fragDurMS int64) ([]byte, [][]byte, error) {
+	var tracks []cmaf.TrackConfig
+	if audioOnly {
+		tracks = []cmaf.TrackConfig{
+			{
+				TrackID:     1,
+				Codec:       cmaf.CodecAAC,
+				Timescale:   48000,
+				SampleRate:  48000,
+				Channels:    2,
+				CodecConfig: workerTestSampleAACASC(),
+			},
+		}
+	} else {
+		tracks = []cmaf.TrackConfig{
+			{
+				TrackID:     1,
+				Codec:       cmaf.CodecH264,
+				Timescale:   90000,
+				Width:       1280,
+				Height:      720,
+				CodecConfig: workerTestSampleAVCC(),
+			},
+			{
+				TrackID:     2,
+				Codec:       cmaf.CodecAAC,
+				Timescale:   48000,
+				SampleRate:  48000,
+				Channels:    2,
+				CodecConfig: workerTestSampleAACASC(),
+			},
+		}
+	}
+
+	initBytes, err := cmaf.BuildInitSegment(tracks)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	frags := make([][]byte, 0, fragCount)
+	for i := 0; i < fragCount; i++ {
+		fragStartMS := startBaseMS + int64(i)*fragDurMS
+		var segTracks []cmaf.SegmentTrack
+		if audioOnly {
+			segTracks = []cmaf.SegmentTrack{
+				{
+					TrackID:             1,
+					Codec:               cmaf.CodecAAC,
+					BaseMediaDecodeTime: uint64(fragStartMS) * 48,
+					Samples: []cmaf.Sample{
+						{Data: []byte{0xde, 0xad, 0xbe, 0xef}, Duration: uint32(fragDurMS * 48), IsSync: true},
+					},
+				},
+			}
+		} else {
+			segTracks = []cmaf.SegmentTrack{
+				{
+					TrackID:             1,
+					Codec:               cmaf.CodecH264,
+					BaseMediaDecodeTime: uint64(fragStartMS) * 90,
+					Samples: []cmaf.Sample{
+						{Data: []byte{0x00, 0x00, 0x00, 0x02, 0x65, byte(i)}, Duration: uint32(fragDurMS * 90), IsSync: true},
+					},
+				},
+				{
+					TrackID:             2,
+					Codec:               cmaf.CodecAAC,
+					BaseMediaDecodeTime: uint64(fragStartMS) * 48,
+					Samples: []cmaf.Sample{
+						{Data: []byte{0xca, 0xfe, 0xba, 0xbe}, Duration: uint32(fragDurMS * 48), IsSync: true},
+					},
+				},
+			}
+		}
+		seg, err := cmaf.BuildMediaSegment(uint32(i+1), segTracks)
+		if err != nil {
+			return nil, nil, err
+		}
+		frags = append(frags, seg)
+	}
+	return initBytes, frags, nil
+}
+
+func newTestWarmPool(t *testing.T, poolSize, maxJobs int, fallback StreamExecutor) (*WarmPoolExecutor, string) {
+	t.Helper()
+	tmpDir := t.TempDir()
+	logPath := filepath.Join(tmpDir, "helper-jobs.log")
+	cacheDir := filepath.Join(tmpDir, "gpu-cache")
+
+	t.Setenv(envWantWarmHelper, "1")
+	t.Setenv(envWarmHelperLog, logPath)
+
+	pool := NewWarmPoolExecutor(WarmPoolConfig{
+		HelperBin:        os.Args[0],
+		HelperArgs:       []string{"-test.run=^TestWarmHelperSubprocess$"},
+		PoolSize:         poolSize,
+		MaxJobsPerHelper: maxJobs,
+		StartupTimeout:   5 * time.Second,
+		CancelTimeout:    1 * time.Second,
+		CacheDir:         cacheDir,
+		Hardware: ffmpeg.HardwareMatrix{
+			Backend:    ffmpeg.BackendVAAPI,
+			DevicePath: "/dev/dri/renderD128",
+			Encode: []ffmpeg.CodecCap{
+				{Codec: "h264", MaxBitDepth: 8, Chroma: []string{ffmpeg.Chroma420}},
+			},
+			Decode: []ffmpeg.CodecCap{
+				{Codec: "h264", MaxBitDepth: 8, Chroma: []string{ffmpeg.Chroma420}},
+			},
+			Filters: ffmpeg.FilterCap{ScaleVAAPI: true},
+		},
+		Fallback: fallback,
+		Logger:   testLogger(),
+	})
+
+	startCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := pool.Start(startCtx); err != nil {
+		t.Fatalf("WarmPoolExecutor.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer closeCancel()
+		_ = pool.Close(closeCtx)
+	})
+	return pool, logPath
+}
+
+func readHelperPIDLog(t *testing.T, logPath string) map[string]int {
+	t.Helper()
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read helper PID log: %v", err)
+	}
+	out := make(map[string]int)
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		parts := strings.Fields(line)
+		if len(parts) != 2 {
+			continue
+		}
+		pid, err := strconv.Atoi(parts[1])
+		if err != nil {
+			t.Fatalf("parse pid in %q: %v", line, err)
+		}
+		out[parts[0]] = pid
+	}
+	return out
+}
+
+func makeWindowJob(jobID, inputMode string, startSeg, windowSegs int) workerwire.WindowJobHeader {
+	job := workerwire.WindowJobHeader{
+		JobID:          jobID,
+		Mode:           modeWindowCMAF,
+		InputMode:      inputMode,
+		StartSegment:   startSeg,
+		WindowSegments: windowSegs,
+		WindowSpec: &ffmpeg.WindowTranscodeSpec{
+			VideoStreamIndex: 0,
+			AudioStreamIndex: 1,
+			VideoCodec:       "h264",
+			AudioCodec:       "aac",
+			SourceCodec:      "h264",
+			StartMS:          int64(startSeg) * 4000,
+			GridDurationMS:   4000,
+		},
+	}
+	if inputMode == inputModeRangeURL {
+		job.SourceRangeURL = "http://127.0.0.1:8096/media/v1/range/test-ticket"
+	}
+	return job
+}
+
+func waitForCondition(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out after %s waiting for %s", timeout, desc)
+}
+
+func TestWarmPoolReusesResidentHelperPIDAcrossJobs(t *testing.T) {
+	pool, logPath := newTestWarmPool(t, 1, 256, nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var pids []int
+	for i := 0; i < 3; i++ {
+		jobID := fmt.Sprintf("reuse-job-%d", i)
+		job := makeWindowJob(jobID, inputModeDemuxStream, i*3, 3)
+
+		var frames []workerwire.SegmentFrame
+		err := pool.ExecuteWindow(ctx, job, bytes.NewReader([]byte("synthetic-demux-bytes")), func(f workerwire.SegmentFrame) error {
+			frames = append(frames, workerwire.SegmentFrame{
+				Index: f.Index,
+				Data:  append([]byte(nil), f.Data...),
+			})
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("job %d ExecuteWindow: %v", i, err)
+		}
+		if len(frames) != 4 {
+			t.Fatalf("job %d got %d frames, want 4 (init + 3 media)", i, len(frames))
+		}
+		if frames[0].Index != -1 {
+			t.Fatalf("job %d frame[0].Index = %d, want -1", i, frames[0].Index)
+		}
+		for seg := 0; seg < 3; seg++ {
+			wantIdx := int32(i*3 + seg)
+			if frames[seg+1].Index != wantIdx {
+				t.Fatalf("job %d frame[%d].Index = %d, want %d", i, seg+1, frames[seg+1].Index, wantIdx)
+			}
+			frag := parseWorkerEmittedFragment(t, frames[0].Data, frames[seg+1].Data)
+			if frag.Sequence != uint32(i*3+seg+1) {
+				t.Fatalf("job %d seg %d sequence = %d, want %d", i, seg, frag.Sequence, i*3+seg+1)
+			}
+		}
+		pids = append(pids, pool.LastHelperPID())
+	}
+
+	if pids[0] <= 0 || pids[0] != pids[1] || pids[1] != pids[2] {
+		t.Fatalf("expected all 3 jobs to reuse identical helper PID, got %v", pids)
+	}
+
+	pidLog := readHelperPIDLog(t, logPath)
+	for i := 0; i < 3; i++ {
+		if got := pidLog[fmt.Sprintf("reuse-job-%d", i)]; got != pids[0] {
+			t.Fatalf("helper subprocess log PID for job %d = %d, want %d", i, got, pids[0])
+		}
+	}
+
+	st := pool.Stats()
+	if !st.Enabled || st.PoolSize != 1 || st.WarmReady != 1 || st.Busy != 0 {
+		t.Fatalf("unexpected warm pool state: %+v", st)
+	}
+	if st.JobsServed != 3 || st.Respawns != 0 || st.FallbackJobs != 0 {
+		t.Fatalf("unexpected warm pool counters: %+v", st)
+	}
+
+	// Verify /healthz exposes WarmPoolStats when WorkerServer uses WarmPoolExecutor.
+	auth, err := workerwire.NewAuthenticator([]byte(testSharedSecret))
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+	srv := NewWorkerServer(testConfig(1), auth, ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendVAAPI}, pool, testLogger())
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/healthz")
+	if err != nil {
+		t.Fatalf("GET /healthz: %v", err)
+	}
+	defer resp.Body.Close()
+	var health HealthResponse
+	if err := json.NewDecoder(resp.Body).Decode(&health); err != nil {
+		t.Fatalf("decode /healthz: %v", err)
+	}
+	if health.WarmPool == nil || !health.WarmPool.Enabled || health.WarmPool.JobsServed != 3 || health.WarmPool.WarmReady != 1 {
+		t.Fatalf("unexpected /healthz warm_pool payload: %+v", health.WarmPool)
+	}
+}
+
+func TestWarmPoolFastSeekCancelKeepsHelperWarm(t *testing.T) {
+	pool, logPath := newTestWarmPool(t, 1, 256, nil)
+
+	jobCtx, jobCancel := context.WithCancel(context.Background())
+	defer jobCancel()
+
+	var (
+		receivedSeg0 bool
+		cancelAt     time.Time
+	)
+	job := makeWindowJob("stream-cancel-1", inputModeRangeURL, 0, 20)
+	err := pool.ExecuteWindow(jobCtx, job, nil, func(f workerwire.SegmentFrame) error {
+		if f.Index == 0 {
+			receivedSeg0 = true
+			cancelAt = time.Now()
+			jobCancel()
+		}
+		return nil
+	})
+	cancelElapsed := time.Since(cancelAt)
+
+	if !receivedSeg0 {
+		t.Fatal("expected to receive segment 0 before cancel")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("ExecuteWindow error = %v, want context.Canceled", err)
+	}
+	if cancelElapsed >= 200*time.Millisecond {
+		t.Fatalf("fast seek cancel took %s, want < 200ms", cancelElapsed)
+	}
+
+	firstPID := pool.LastHelperPID()
+	st := pool.Stats()
+	if st.FastCancels != 1 || st.Respawns != 0 || st.WarmReady != 1 {
+		t.Fatalf("unexpected stats after fast seek cancel: %+v", st)
+	}
+
+	// Next job must reuse the exact same still-warm helper PID.
+	nextCtx, nextCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer nextCancel()
+	var nextFrames int
+	err = pool.ExecuteWindow(nextCtx, makeWindowJob("after-cancel-1", inputModeRangeURL, 4, 3), nil, func(workerwire.SegmentFrame) error {
+		nextFrames++
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("follow-up job after cancel failed: %v", err)
+	}
+	if nextFrames != 4 {
+		t.Fatalf("follow-up job emitted %d frames, want 4", nextFrames)
+	}
+	if got := pool.LastHelperPID(); got != firstPID {
+		t.Fatalf("follow-up job PID = %d, want same warm PID %d", got, firstPID)
+	}
+
+	pidLog := readHelperPIDLog(t, logPath)
+	if pidLog["stream-cancel-1"] != firstPID || pidLog["after-cancel-1"] != firstPID {
+		t.Fatalf("expected identical PID in log, got %+v", pidLog)
+	}
+}
+
+func TestWarmPoolFallbackOnUnsupportedHelperError(t *testing.T) {
+	var fallbackCalls atomic.Int32
+	fallback := &mockStreamExecutor{
+		fn: func(_ context.Context, _ workerwire.WindowJobHeader, _ io.Reader, emit FrameEmitter) error {
+			fallbackCalls.Add(1)
+			if err := emit(workerwire.SegmentFrame{Index: -1, Data: []byte("fallback-init")}); err != nil {
+				return err
+			}
+			return emit(workerwire.SegmentFrame{Index: 0, Data: []byte("fallback-seg-0")})
+		},
+	}
+
+	pool, _ := newTestWarmPool(t, 1, 256, fallback)
+	initialPIDs := pool.ActiveHelperPIDs()
+	if len(initialPIDs) != 1 {
+		t.Fatalf("expected 1 active helper PID, got %v", initialPIDs)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var frames []workerwire.SegmentFrame
+	err := pool.ExecuteWindow(ctx, makeWindowJob("unsupported-range-1", inputModeRangeURL, 0, 2), nil, func(f workerwire.SegmentFrame) error {
+		frames = append(frames, workerwire.SegmentFrame{Index: f.Index, Data: append([]byte(nil), f.Data...)})
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ExecuteWindow with FallbackOK error failed: %v", err)
+	}
+	if fallbackCalls.Load() != 1 {
+		t.Fatalf("fallback calls = %d, want 1", fallbackCalls.Load())
+	}
+	if len(frames) != 2 || string(frames[0].Data) != "fallback-init" {
+		t.Fatalf("unexpected fallback frames: %+v", frames)
+	}
+
+	st := pool.Stats()
+	if st.FallbackJobs != 1 || st.Respawns != 0 || st.WarmReady != 1 {
+		t.Fatalf("unexpected stats after fallback: %+v", st)
+	}
+
+	// Confirm the original helper remained warm and serves the next job.
+	var nextCount int
+	if err := pool.ExecuteWindow(ctx, makeWindowJob("supported-after-fallback", inputModeRangeURL, 0, 3), nil, func(workerwire.SegmentFrame) error {
+		nextCount++
+		return nil
+	}); err != nil {
+		t.Fatalf("follow-up job failed: %v", err)
+	}
+	if nextCount != 4 || pool.LastHelperPID() != initialPIDs[0] {
+		t.Fatalf("expected warm helper PID %d to serve follow-up (frames=%d, pid=%d)", initialPIDs[0], nextCount, pool.LastHelperPID())
+	}
+}
+
+func TestWarmPoolAutoHealsCrashedHelper(t *testing.T) {
+	pool, logPath := newTestWarmPool(t, 1, 256, nil)
+	initialPIDs := pool.ActiveHelperPIDs()
+	if len(initialPIDs) != 1 {
+		t.Fatalf("expected 1 active helper PID, got %v", initialPIDs)
+	}
+	initialPID := initialPIDs[0]
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	err := pool.ExecuteWindow(ctx, makeWindowJob("crash-mid-job", inputModeRangeURL, 0, 3), nil, func(workerwire.SegmentFrame) error {
+		return nil
+	})
+	if err == nil {
+		t.Fatal("expected error when helper crashes mid-job")
+	}
+
+	if st := pool.Stats(); st.Respawns < 1 {
+		t.Fatalf("expected Respawns >= 1 after helper crash, got %+v", st)
+	}
+
+	// Wait for the async respawned replacement helper to be ready.
+	waitForCondition(t, 5*time.Second, "respawned warm helper", func() bool {
+		st := pool.Stats()
+		pids := pool.ActiveHelperPIDs()
+		return st.WarmReady == 1 && len(pids) == 1 && pids[0] != initialPID
+	})
+
+	var frames int
+	if err := pool.ExecuteWindow(ctx, makeWindowJob("post-crash-job", inputModeRangeURL, 0, 3), nil, func(workerwire.SegmentFrame) error {
+		frames++
+		return nil
+	}); err != nil {
+		t.Fatalf("post-crash job failed: %v", err)
+	}
+	if frames != 4 {
+		t.Fatalf("post-crash job emitted %d frames, want 4", frames)
+	}
+
+	newPID := pool.LastHelperPID()
+	if newPID <= 0 || newPID == initialPID {
+		t.Fatalf("expected freshly respawned PID != %d, got %d", initialPID, newPID)
+	}
+
+	pidLog := readHelperPIDLog(t, logPath)
+	if pidLog["crash-mid-job"] != initialPID || pidLog["post-crash-job"] != newPID {
+		t.Fatalf("unexpected PID log across crash/respawn: %+v", pidLog)
+	}
+}
+
+func TestWarmPoolRecyclesAfterMaxJobsPerHelper(t *testing.T) {
+	pool, logPath := newTestWarmPool(t, 1, 2, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	runJob := func(id string) int {
+		var count int
+		if err := pool.ExecuteWindow(ctx, makeWindowJob(id, inputModeRangeURL, 0, 3), nil, func(workerwire.SegmentFrame) error {
+			count++
+			return nil
+		}); err != nil {
+			t.Fatalf("job %s failed: %v", id, err)
+		}
+		if count != 4 {
+			t.Fatalf("job %s emitted %d frames, want 4", id, count)
+		}
+		return pool.LastHelperPID()
+	}
+
+	pid1 := runJob("recycle-job-1")
+	pid2 := runJob("recycle-job-2")
+	if pid1 != pid2 {
+		t.Fatalf("jobs 1 and 2 should share PID before MaxJobsPerHelper=2, got %d vs %d", pid1, pid2)
+	}
+
+	// After job 2 hits MaxJobsPerHelper=2, pool recycles helper asynchronously.
+	waitForCondition(t, 5*time.Second, "recycled helper respawn", func() bool {
+		st := pool.Stats()
+		pids := pool.ActiveHelperPIDs()
+		return st.WarmReady == 1 && len(pids) == 1 && pids[0] != pid1
+	})
+
+	pid3 := runJob("recycle-job-3")
+	if pid3 == pid1 {
+		t.Fatalf("job 3 should run on recycled helper PID != %d, got %d", pid1, pid3)
+	}
+
+	st := pool.Stats()
+	if st.JobsServed != 3 || st.Respawns < 1 {
+		t.Fatalf("unexpected stats after recycle: %+v", st)
+	}
+
+	pidLog := readHelperPIDLog(t, logPath)
+	if pidLog["recycle-job-1"] != pid1 || pidLog["recycle-job-2"] != pid1 || pidLog["recycle-job-3"] != pid3 {
+		t.Fatalf("unexpected PID log across recycle: %+v", pidLog)
+	}
+}
+
+func TestWarmupGPUCachesPreparesDirsAndEnv(t *testing.T) {
+	cacheRoot := filepath.Join(t.TempDir(), "custom-gpu-cache")
+
+	resolved, env, err := PrepareGPUCacheEnv(cacheRoot)
+	if err != nil {
+		t.Fatalf("PrepareGPUCacheEnv: %v", err)
+	}
+	if resolved != filepath.Clean(cacheRoot) {
+		t.Fatalf("resolved = %q, want %q", resolved, cacheRoot)
+	}
+
+	expectedDirs := []string{
+		filepath.Join(resolved, "mesa_shader_cache"),
+		filepath.Join(resolved, "xdg_cache"),
+		filepath.Join(resolved, "xdg_cache", "libplacebo"),
+	}
+	for _, dir := range expectedDirs {
+		info, statErr := os.Stat(dir)
+		if statErr != nil || !info.IsDir() {
+			t.Fatalf("expected cache dir %s to exist: err=%v", dir, statErr)
+		}
+		if perm := info.Mode().Perm(); perm != 0o700 {
+			t.Fatalf("dir %s perm = %o, want 700", dir, perm)
+		}
+	}
+
+	wantEnv := []string{
+		"MESA_SHADER_CACHE_DIR=" + filepath.Join(resolved, "mesa_shader_cache"),
+		"MESA_SHADER_CACHE_MAX_SIZE=512M",
+		"MESA_SHADER_CACHE_DISABLE=false",
+		"XDG_CACHE_HOME=" + filepath.Join(resolved, "xdg_cache"),
+	}
+	for _, want := range wantEnv {
+		if !slices.Contains(env, want) {
+			t.Fatalf("env missing %q; got %v", want, env)
+		}
+	}
+
+	// Verify ApplyGPUCacheEnv sets process environment variables cleanly.
+	t.Setenv("MESA_SHADER_CACHE_DIR", "")
+	t.Setenv("MESA_SHADER_CACHE_MAX_SIZE", "")
+	t.Setenv("MESA_SHADER_CACHE_DISABLE", "")
+	t.Setenv("XDG_CACHE_HOME", "")
+
+	appliedDir, _, err := ApplyGPUCacheEnv(cacheRoot)
+	if err != nil {
+		t.Fatalf("ApplyGPUCacheEnv: %v", err)
+	}
+	if appliedDir != resolved {
+		t.Fatalf("appliedDir = %q, want %q", appliedDir, resolved)
+	}
+	if got := os.Getenv("MESA_SHADER_CACHE_DIR"); got != filepath.Join(resolved, "mesa_shader_cache") {
+		t.Fatalf("MESA_SHADER_CACHE_DIR = %q", got)
+	}
+	if got := os.Getenv("XDG_CACHE_HOME"); got != filepath.Join(resolved, "xdg_cache") {
+		t.Fatalf("XDG_CACHE_HOME = %q", got)
+	}
+
+	// Verify WarmupGPUCaches on software matrix prepares dirs with 0 shaders warmed.
+	swRes := WarmupGPUCaches(context.Background(), "/nonexistent/ffmpeg", ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}, cacheRoot)
+	if swRes.CacheDir != resolved || swRes.ShadersWarmed != 0 {
+		t.Fatalf("unexpected software warmup result: %+v", swRes)
+	}
+
+	// Verify parallel pre-warm compiles for VA-API + Vulkan libplacebo.
+	hw := ffmpeg.HardwareMatrix{
+		Backend:    ffmpeg.BackendVAAPI,
+		DevicePath: "/dev/dri/renderD128",
+		Encode:     []ffmpeg.CodecCap{{Codec: "h264", MaxBitDepth: 8}},
+		Filters:    ffmpeg.FilterCap{ScaleVAAPI: true, VulkanLibplacebo: true},
+	}
+
+	var (
+		mu       sync.Mutex
+		recorded [][]string
+	)
+	runner := func(_ context.Context, args []string, gotEnv []string) error {
+		mu.Lock()
+		recorded = append(recorded, append([]string(nil), args...))
+		mu.Unlock()
+		if !slices.Contains(gotEnv, "MESA_SHADER_CACHE_DISABLE=false") {
+			return errors.New("missing cache env")
+		}
+		return nil
+	}
+
+	res := warmupGPUCachesWithRunner(context.Background(), runner, hw, resolved, env)
+	if res.ShadersWarmed != 2 || len(recorded) != 2 {
+		t.Fatalf("expected 2 warmup commands to succeed, got res=%+v recorded=%d", res, len(recorded))
+	}
+	var sawEncoder, sawPlacebo bool
+	for _, args := range recorded {
+		joined := strings.Join(args, " ")
+		if strings.Contains(joined, "h264_vaapi") && strings.Contains(joined, "-frames:v 1") {
+			sawEncoder = true
+		}
+		if strings.Contains(joined, "libplacebo=") && strings.Contains(joined, "tonemapping=bt.2390:peak_detect=0") && strings.Contains(joined, "-frames:v 1") {
+			sawPlacebo = true
+		}
+	}
+	if !sawEncoder || !sawPlacebo {
+		t.Fatalf("expected both primary encoder and libplacebo HDR warmup commands, got %v", recorded)
+	}
+
+	// Partial failure must still count successes and never fail startup.
+	partialRunner := func(_ context.Context, args []string, _ []string) error {
+		if strings.Contains(strings.Join(args, " "), "libplacebo=") {
+			return errors.New("vulkan unavailable")
+		}
+		return nil
+	}
+	partialRes := warmupGPUCachesWithRunner(context.Background(), partialRunner, hw, resolved, env)
+	if partialRes.ShadersWarmed != 1 {
+		t.Fatalf("partial warmup ShadersWarmed = %d, want 1", partialRes.ShadersWarmed)
+	}
+}
+
+func TestConfigWarmPoolEnvVars(t *testing.T) {
+	env := map[string]string{
+		"GOBY_WORKER_SHARED_SECRET":       testSharedSecret,
+		"GOBY_WORKER_HELPER_BIN":          "/usr/local/bin/goby-gpu-helper",
+		"GOBY_WORKER_WARM_POOL":           "false",
+		"GOBY_WORKER_GPU_CACHE_DIR":       "/tmp/custom-goby-gpu-cache",
+		"GOBY_WORKER_MAX_JOBS_PER_HELPER": "128",
+	}
+	cfg, err := LoadConfig(func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.HelperBin != "/usr/local/bin/goby-gpu-helper" ||
+		cfg.WarmPool != false ||
+		cfg.GPUCacheDir != "/tmp/custom-goby-gpu-cache" ||
+		cfg.MaxJobsPerHelper != 128 {
+		t.Fatalf("unexpected warm pool config: %+v", cfg)
+	}
+
+	// Default values when unset.
+	defCfg, err := LoadConfig(func(k string) string {
+		if k == "GOBY_WORKER_SHARED_SECRET" {
+			return testSharedSecret
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatalf("LoadConfig defaults: %v", err)
+	}
+	if !defCfg.WarmPool || defCfg.MaxJobsPerHelper != 256 || defCfg.GPUCacheDir != DefaultGPUCacheDir() {
+		t.Fatalf("unexpected warm pool defaults: %+v", defCfg)
+	}
+}
+
+// TestRealC11HelperBinaryEndToEnd drives the real compiled C11 goby-gpu-helper
+// binary through WarmPoolExecutor against real FFmpeg-synthesized MP4 media when
+// GOBY_TEST_REAL_HELPER_BIN is set (for example inside the hardened worker OCI image).
+func TestRealC11HelperBinaryEndToEnd(t *testing.T) {
+	helperBin := strings.TrimSpace(os.Getenv("GOBY_TEST_REAL_HELPER_BIN"))
+	if helperBin == "" {
+		t.Skip("set GOBY_TEST_REAL_HELPER_BIN to test real compiled C11 goby-gpu-helper binary")
+	}
+	ffmpegBin, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Fatalf("ffmpeg not found on PATH: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	// Synthesize a real 6s 320x180 H.264 + AAC MP4 clip locally.
+	clipPath := filepath.Join(t.TempDir(), "real_helper_input.mp4")
+	synth := exec.CommandContext(ctx, ffmpegBin,
+		"-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=6",
+		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=6",
+		"-c:v", "libx264", "-preset", "ultrafast", "-g", "48",
+		"-c:a", "aac", "-b:a", "96k", "-ac", "2",
+		"-movflags", "+faststart",
+		clipPath,
+	)
+	if out, err := synth.CombinedOutput(); err != nil {
+		t.Fatalf("synth mp4 failed: %v\n%s", err, string(out))
+	}
+	clipBytes, err := os.ReadFile(clipPath)
+	if err != nil {
+		t.Fatalf("read clip: %v", err)
+	}
+
+	// Serve the synthetic MP4 over loopback HTTP with Range support for range_url mode.
+	fileSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "clip.mp4", time.Unix(0, 0), bytes.NewReader(clipBytes))
+	}))
+	defer fileSrv.Close()
+
+	hw := ffmpeg.HardwareMatrix{Backend: ffmpeg.BackendSoftware}
+	pool := NewWarmPoolExecutor(WarmPoolConfig{
+		HelperBin:        helperBin,
+		PoolSize:         1,
+		MaxJobsPerHelper: 16,
+		CacheDir:         t.TempDir(),
+		Hardware:         hw,
+		Fallback:         NewFFmpegStreamExecutor(ffmpegBin, hw),
+	})
+	if err := pool.Start(ctx); err != nil {
+		t.Fatalf("WarmPoolExecutor.Start: %v", err)
+	}
+	defer func() { _ = pool.Close(context.Background()) }()
+
+	pids := pool.ActiveHelperPIDs()
+	if len(pids) != 1 || pids[0] <= 0 {
+		t.Fatalf("expected 1 resident C11 helper PID, got %v", pids)
+	}
+	residentPID := pids[0]
+
+	// Job 1: Tier 3 window_cmaf over range_url on the resident C11 helper.
+	var j1Init []byte
+	var j1Segs int
+	job1 := workerwire.WindowJobHeader{
+		JobID:          "real-c11-window-1",
+		Mode:           modeWindowCMAF,
+		InputMode:      inputModeRangeURL,
+		SourceRangeURL: fileSrv.URL + "/clip.mp4",
+		StartSegment:   0,
+		WindowSegments: 2,
+		WindowSpec: &ffmpeg.WindowTranscodeSpec{
+			Input:            fileSrv.URL + "/clip.mp4",
+			VideoStreamIndex: 0,
+			AudioStreamIndex: 1,
+			GridDurationMS:   2000,
+			DurationMS:       4000,
+			VideoCodec:       "h264",
+			TargetWidth:      320,
+			TargetHeight:     180,
+			VideoBitrateBPS:  500_000,
+			TargetBitDepth:   8,
+			AudioCodec:       "aac",
+			AudioChannels:    2,
+			AudioBitrateBPS:  64_000,
+			AudioSampleRate:  48000,
+			Threads:          2,
+		},
+	}
+	if err := pool.ExecuteWindow(ctx, job1, nil, func(f workerwire.SegmentFrame) error {
+		if f.Index == -1 {
+			j1Init = append([]byte(nil), f.Data...)
+		} else if len(f.Data) > 0 {
+			j1Segs++
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("Job 1 (window_cmaf) failed: %v", err)
+	}
+	if len(j1Init) == 0 || j1Segs == 0 {
+		t.Fatalf("Job 1 expected valid CMAF init + media segments, got init=%dB segs=%d", len(j1Init), j1Segs)
+	}
+	if gotPID := pool.LastHelperPID(); gotPID != residentPID {
+		t.Fatalf("Job 1 ran on PID %d, want resident PID %d", gotPID, residentPID)
+	}
+
+	// Job 2: Tier 2 audio_cmaf over demux_stream reusing the EXACT SAME resident C11 helper PID.
+	var j2Init []byte
+	var j2Segs int
+	job2 := workerwire.WindowJobHeader{
+		JobID:          "real-c11-audio-2",
+		Mode:           modeAudioCMAF,
+		InputMode:      inputModeDemuxStream,
+		StartSegment:   0,
+		WindowSegments: 2,
+		AudioSpec: &ffmpeg.AudioTranscodeSpec{
+			Input:             "pipe:0",
+			InputFormat:       "mp4",
+			AudioStreamIndex:  1,
+			AudioCodec:        "aac",
+			Channels:          2,
+			BitrateBPS:        64_000,
+			SampleRate:        48000,
+			SegmentDurationMS: 2000,
+			DurationMS:        4000,
+			Threads:           2,
+		},
+	}
+	if err := pool.ExecuteWindow(ctx, job2, bytes.NewReader(clipBytes), func(f workerwire.SegmentFrame) error {
+		if f.Index == -1 {
+			j2Init = append([]byte(nil), f.Data...)
+		} else if len(f.Data) > 0 {
+			j2Segs++
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("Job 2 (audio_cmaf demux_stream) failed: %v", err)
+	}
+	if len(j2Init) == 0 || j2Segs == 0 {
+		t.Fatalf("Job 2 expected valid CMAF audio init + segments, got init=%dB segs=%d", len(j2Init), j2Segs)
+	}
+	if gotPID := pool.LastHelperPID(); gotPID != residentPID {
+		t.Fatalf("Job 2 ran on PID %d, want SAME resident PID %d", gotPID, residentPID)
+	}
+
+	st := pool.Stats()
+	if st.JobsServed != 2 || st.FallbackJobs != 0 || st.Respawns != 0 {
+		t.Fatalf("expected 2 resident C11 jobs with 0 fallbacks and 0 respawns, got %+v", st)
+	}
+	t.Logf("Real C11 goby-gpu-helper E2E verified on resident PID %d: job1(init=%dB segs=%d) job2(init=%dB segs=%d) stats=%+v",
+		residentPID, len(j1Init), j1Segs, len(j2Init), j2Segs, st)
+}
+
