@@ -100,6 +100,7 @@ type Service struct {
 	repo          Repository
 	bus           bus.Bus
 	revocations   *RevocationCache
+	tokens        *tokenCache
 	bcryptCost    int
 	revocationTTL time.Duration
 	now           func() time.Time
@@ -116,6 +117,7 @@ func NewService(repo Repository, eventBus bus.Bus, opts ...Option) *Service {
 		repo:          repo,
 		bus:           eventBus,
 		revocations:   NewRevocationCache(),
+		tokens:        newTokenCache(),
 		bcryptCost:    bcrypt.DefaultCost,
 		revocationTTL: DefaultRevocationTTL,
 		now:           func() time.Time { return time.Now().UTC() },
@@ -356,12 +358,43 @@ func (s *Service) Authenticate(
 }
 
 // ResolveToken hashes rawToken with SHA-256 and resolves the active Principal,
-// rejecting unknown, revoked, or expired sessions as well as disabled users.
+// using a bounded sharded in-memory session cache strictly gated by
+// RevocationCache (user/session/policy) so hot API requests avoid per-request
+// PostgreSQL lookups with zero global auth_epoch invalidation storms.
 func (s *Service) ResolveToken(ctx context.Context, rawToken string) (Principal, error) {
 	if rawToken == "" {
 		return Principal{}, ErrUnauthorized
 	}
 	sum := sha256.Sum256([]byte(rawToken))
+	now := s.now().UTC()
+
+	if s.tokens != nil {
+		if entry, ok := s.tokens.get(sum); ok {
+			p := entry.principal
+			revoked := s.revocations.IsTicketRevoked(ticket.Claims{
+				UserID:        p.User.ID,
+				SessionID:     p.SessionID,
+				PolicyVersion: p.User.PolicyVersion,
+			}, now)
+			if !revoked && entry.expiresAt.After(now) {
+				if now.Sub(entry.lastSeenAt) >= touchSessionInterval {
+					_ = s.repo.TouchSession(ctx, p.SessionID, now)
+					entry.lastSeenAt = now
+					s.tokens.put(sum, entry)
+				}
+				return Principal{
+					User:       p.User.Clone(),
+					SessionID:  p.SessionID,
+					Protocol:   p.Protocol,
+					DeviceID:   p.DeviceID,
+					ClientName: p.ClientName,
+				}, nil
+			}
+			// Stale, expired, or revoked: evict and fall through to authoritative repo.
+			s.tokens.delete(sum)
+		}
+	}
+
 	sess, user, err := s.repo.GetSessionByTokenHash(ctx, sum[:])
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
@@ -370,7 +403,6 @@ func (s *Service) ResolveToken(ctx context.Context, rawToken string) (Principal,
 		return Principal{}, err
 	}
 
-	now := s.now().UTC()
 	if sess.RevokedAt != nil || !sess.ExpiresAt.After(now) {
 		return Principal{}, ErrUnauthorized
 	}
@@ -380,15 +412,30 @@ func (s *Service) ResolveToken(ctx context.Context, rawToken string) (Principal,
 
 	if now.Sub(sess.LastSeenAt) >= touchSessionInterval {
 		_ = s.repo.TouchSession(ctx, sess.ID, now)
+		sess.LastSeenAt = now
 	}
 
-	return Principal{
+	principal := Principal{
 		User:       user,
 		SessionID:  sess.ID,
 		Protocol:   sess.Protocol,
 		DeviceID:   sess.DeviceID,
 		ClientName: sess.ClientName,
-	}, nil
+	}
+	if s.tokens != nil {
+		s.tokens.put(sum, cachedSession{
+			principal: Principal{
+				User:       user.Clone(),
+				SessionID:  sess.ID,
+				Protocol:   sess.Protocol,
+				DeviceID:   sess.DeviceID,
+				ClientName: sess.ClientName,
+			},
+			expiresAt:  sess.ExpiresAt,
+			lastSeenAt: sess.LastSeenAt,
+		})
+	}
+	return principal, nil
 }
 
 // RevokeSession marks the session revoked in storage, persists a session-scoped

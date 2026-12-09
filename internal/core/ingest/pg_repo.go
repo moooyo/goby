@@ -87,6 +87,18 @@ func (r *PGRepository) UpsertBatch(ctx context.Context, libraryID int64, batch I
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// Fast bulk UNNEST path for flat movie batches (eliminates ~400 single-row SQL RTTs per 64-item batch).
+	if len(batch.MissingPaths) == 0 && canUseFlatMovieBulkUpsert(sortedAssets) {
+		records, err := r.upsertFlatMovieBatchBulk(ctx, tx, libraryID, sortedAssets)
+		if err != nil {
+			return nil, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return nil, err
+		}
+		return records, nil
+	}
+
 	itemCache := make(map[string]int64, len(sortedAssets))
 	versionCache := make(map[versionCacheKey]int64, len(sortedAssets))
 	records := make([]UpsertedRecord, 0, len(sortedAssets))

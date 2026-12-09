@@ -102,6 +102,17 @@ func (r *PGRepository) LoadLibraryShard(ctx context.Context, libraryID int64) (L
 	lib.DefaultOrdering = OrderingScheme(scheme)
 
 	const q = `
+		WITH item_durations AS (
+			SELECT DISTINCT ON (mv.item_id)
+				mv.item_id,
+				SUM(ma.duration_ms)::bigint AS duration_ms
+			FROM media_assets ma
+			JOIN media_versions mv
+				ON mv.id = ma.version_id
+			WHERE ma.library_id = $1 AND ma.status = 'active'
+			GROUP BY mv.item_id, mv.id, mv.is_default
+			ORDER BY mv.item_id, mv.is_default DESC, mv.id ASC
+		)
 		SELECT
 			ci.id,
 			ci.library_id,
@@ -127,16 +138,8 @@ func (r *PGRepository) LoadLibraryShard(ctx context.Context, libraryID int64) (L
 			ON co.item_id = ci.id AND co.scheme = $2
 		LEFT JOIN catalog_metadata cm
 			ON cm.item_id = ci.id
-		LEFT JOIN LATERAL (
-			SELECT COALESCE(SUM(ma.duration_ms), 0)::bigint AS duration_ms
-			FROM media_versions mv
-			JOIN media_assets ma
-				ON ma.version_id = mv.id AND ma.status = 'active'
-			WHERE mv.item_id = ci.id
-			GROUP BY mv.id, mv.is_default
-			ORDER BY mv.is_default DESC, mv.id ASC
-			LIMIT 1
-		) dur ON TRUE
+		LEFT JOIN item_durations dur
+			ON dur.item_id = ci.id
 		WHERE ci.library_id = $1
 		ORDER BY ci.id ASC
 	`

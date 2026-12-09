@@ -2,7 +2,6 @@
 
 - **Status**: Finalized & Frozen (Clean-Room Specification v1.2)
 - **Date**: 2026-12-09
-- **Supersedes**: Incremental refactor assumptions in `modernization-roadmap.md` for next-generation architecture work.
 - **Foundational Premise**: **Pure clean-room architecture with zero legacy code or legacy data compatibility.** No backward-compatibility shims, no legacy schema or environment-variable migrations, and no structural compromises inherited from the current `internal/library` (111k LOC) or `internal/server` (70.6k LOC) monoliths. Only proven low-level kernel algorithms (pure-Go CMAF/prober, validated GPU filter matrices, hardened OCI/seccomp practices) are carried forward cleanly.
 
 ---

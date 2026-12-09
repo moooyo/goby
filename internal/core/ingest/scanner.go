@@ -532,6 +532,7 @@ func (s *Scanner) flushBatch(
 		recByPath[rec.RelPath] = rec
 	}
 
+	var pendingJobs []jobs.EnqueueRequest
 	for _, asset := range batchCopy {
 		rec := recByPath[asset.RelPath]
 		rev := asset.MediaRevision
@@ -541,7 +542,7 @@ func (s *Scanner) flushBatch(
 
 		// Enqueue asynchronous metadata import (deduplicated per canonical work).
 		metaKey := fmt.Sprintf("lib:%d:work:%s", libraryID, asset.Parsed.CanonicalKey)
-		_, inserted, err := s.queue.Enqueue(ctx, jobs.EnqueueRequest{
+		pendingJobs = append(pendingJobs, jobs.EnqueueRequest{
 			Kind:        jobs.KindMetadataImport,
 			ResourceKey: metaKey,
 			Priority:    priorityMetadataImport,
@@ -554,12 +555,6 @@ func (s *Scanner) flushBatch(
 				SidecarMetadata: asset.SidecarMetadata,
 			},
 		})
-		if err != nil {
-			return fmt.Errorf("ingest: enqueue metadata_import for %s: %w", asset.RelPath, err)
-		}
-		if inserted {
-			stats.JobsEnqueued++
-		}
 
 		// Enqueue low-priority subtitle extraction when embedded or sidecar subtitles exist.
 		var embeddedSubIndices []int
@@ -570,7 +565,7 @@ func (s *Scanner) flushBatch(
 		}
 		if len(embeddedSubIndices) > 0 || len(asset.SidecarSubtitles) > 0 {
 			subKey := fmt.Sprintf("lib:%d:asset:%s:rev:%d", libraryID, asset.RelPath, rev)
-			_, inserted, err := s.queue.Enqueue(ctx, jobs.EnqueueRequest{
+			pendingJobs = append(pendingJobs, jobs.EnqueueRequest{
 				Kind:        jobs.KindSubtitleExtract,
 				ResourceKey: subKey,
 				Priority:    prioritySubtitleExtract,
@@ -583,8 +578,20 @@ func (s *Scanner) flushBatch(
 					SidecarSubtitles:      asset.SidecarSubtitles,
 				},
 			})
+		}
+	}
+
+	if batcher, ok := s.queue.(jobs.BatchEnqueuer); ok {
+		inserted, err := batcher.EnqueueBatch(ctx, pendingJobs)
+		if err != nil {
+			return fmt.Errorf("ingest: bulk enqueue jobs for library %d: %w", libraryID, err)
+		}
+		stats.JobsEnqueued += inserted
+	} else {
+		for _, req := range pendingJobs {
+			_, inserted, err := s.queue.Enqueue(ctx, req)
 			if err != nil {
-				return fmt.Errorf("ingest: enqueue subtitle_extract for %s: %w", asset.RelPath, err)
+				return fmt.Errorf("ingest: enqueue %s (%s): %w", req.Kind, req.ResourceKey, err)
 			}
 			if inserted {
 				stats.JobsEnqueued++

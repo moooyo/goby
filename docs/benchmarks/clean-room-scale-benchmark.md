@@ -32,3 +32,34 @@ Legacy baselines are drawn from `docs/benchmarks/scale-performance.md` on the sa
 | **2B. 50k-Item × 5,000-User Native `/api/v1/home` + CJK `/api/v1/search`** (`100` workers) | `687.3 rps` (PG-direct) / `15,998 rps` (legacy CQRS) | **`10,447.9 rps`**, p50 **`8.81 ms`**, `0` err | Zero `/emby/` dependency; full EN+CJK N-gram search |
 | **3. 100-Concurrency Pure-Go CMAF Remux Delivery** (stateless `?ticket=`, zero DB RTT, zero `Lstat`) | `3,104.9 rps` (legacy cached HLS with PG epoch check) | **`36,527.2 rps`** (loopback HTTP/1.1), p50 **`2.60 ms`**, p99 **`5.42 ms`**, `0` err | **`11.8×` vs legacy PG-checked HLS**; zero DB queries & zero `Lstat` on warm delivery |
 | **4. 100-Concurrency Continuous Seek** (Emby `Progress` write-through + random CMAF segment jump) | `1,463.3 ops/s` (9A) / `3,384.8 rps` (9C `TimeUpdate` only) | **`37,780.4 rps`**, p50 **`2.52 ms`**, p99 **`6.49 ms`**, **`0` errors (`0` × 429)** | **`25.8×` vs 9A / `11.2×` vs 9C**; `64.5 MiB` `HeapAlloc` across 50k items + 5k users |
+
+---
+
+## 3. Four-Replica Horizontal Scaling & High-Concurrency Scan Bottleneck A/B Profile
+
+Profiled on `test-env` (`12` x86_64 cores, Linux `6.12.0`, real `postgres:17-bookworm` with `pg_stat_statements`, local `ext4`, **zero NAS access**) across **4 independent libraries × 2,500 files = 10,000 files** and **50,000 items × 2,000 users at 200 concurrent HTTP workers**.
+
+### 3A. High-Concurrency Cold Scan & CQRS Load Bottlenecks (`pg_stat_statements` A/B)
+
+Initial profiling revealed three primary SQL hotspots:
+1. `catalog.PGRepository.LoadLibraryShard` used a correlated `LEFT JOIN LATERAL` per item (`1,813.2 ms` mean under 4-node concurrency) -> replaced with a single set-based `item_durations` CTE hash join (**`234×` faster**, `7.75 ms` mean).
+2. `ingest.PGRepository.UpsertBatch` executed ~7 single-row SQL RTTs per file (~70,000 calls for 10k files) -> replaced with a 4-statement bulk `UNNEST` path (`pg_repo_bulk.go`) for flat movie batches (**`-98.9%` SQL calls**).
+3. `jobs.PGQueue` inserted async metadata jobs one row at a time -> added `EnqueueBatch` bulk `UNNEST` (`10,000 -> 160` SQL calls).
+4. `identity.Service.ResolveToken` queried `auth_sessions` on every request -> added a 16-shard bounded in-memory `tokenCache` (16,384 sessions) gated strictly by `RevocationCache` (user/session/policy scopes, zero global `auth_epoch`).
+
+| Metric (`test-env`, real PG17, `0` errors) | Before Optimization | After Optimization | Delta |
+| --- | ---: | ---: | ---: |
+| **1-Node Cold Scan (10,000 files / 4 libs)** | `10.516 s` (`951 files/s`) | **`0.800 s`** (**`12,508 files/s`**) | **`13.15×` faster (`-92.4%` wall)** |
+| **4-Replica Concurrent `SKIP LOCKED` Cold Scan (10,000 files / 4 libs)** | `5.397 s` (`1,853 files/s`, `1.95×` vs 1-node) | **`0.362 s`** (**`27,649 files/s`**, **`2.21×`** vs 1-node) | **`14.91×` faster (`-93.3%` wall)** |
+| **`LoadLibraryShard` SQL mean (4-node concurrent)** | `1,813.2 ms` (`14,505.8 ms` total) | **`7.745 ms`** (`147.2 ms` total) | **`234×` faster (`-99.6%`)** |
+| **Total cold-scan SQL calls (10k files)** | ~`70,000` calls | **`800` calls** (`160 × 5` bulk `UNNEST`) | **`-98.9%` SQL RTTs** |
+
+### 3B. 1 vs. 2 vs. 4 Homogeneous Replicas Horizontal Scaling (200 Concurrent Workers, Single-Host Loopback)
+
+| Replicas | Emby Home + Grid + `/api/v1/home` (`50k×2k`) | Pure-Go CMAF Remux Delivery | Continuous Seek (`Progress` + CMAF) |
+| ---: | ---: | ---: | ---: |
+| **1 Replica** | `25,833.5 rps` (p50 `5.36 ms`) | `26,405.9 rps` (p50 `7.21 ms`) | `42,699.9 rps` (p50 `4.55 ms`, `0` err) |
+| **2 Replicas** | **`35,963.4 rps`** (p50 **`4.31 ms`**, `+83.5%` vs Before) | `39,957.7 rps` (p50 `4.90 ms`) | **`61,552.4 rps`** (p50 **`2.77 ms`**, `0` err, `+60.9%` vs Before) |
+| **4 Replicas** *(all 4 servers + 200 clients + PG17 sharing one 12-core host)* | `32,411.9 rps` (p50 `4.76 ms`) | **`42,640.7 rps`** (p50 **`4.00 ms`**) | `57,293.3 rps` (p50 `2.88 ms`, `0` err) |
+
+*Note: On a single 12-core host where 4 Goby replicas, 200 HTTP client goroutines, and PG17 all contend for the same CPU cores, total loopback throughput saturates at ~61.5k RPS; across dedicated hosts, stateless CMAF and token-cached CQRS reads scale horizontally without PostgreSQL saturation.*

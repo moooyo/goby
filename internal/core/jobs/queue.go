@@ -66,6 +66,70 @@ func (q *PGQueue) Enqueue(ctx context.Context, req EnqueueRequest) (int64, bool,
 	return id, true, nil
 }
 
+// BatchEnqueuer is an optional bulk-insert extension implemented by PGQueue to
+// enqueue up to a batch of jobs in one PostgreSQL UNNEST round-trip.
+type BatchEnqueuer interface {
+	EnqueueBatch(ctx context.Context, reqs []EnqueueRequest) (int, error)
+}
+
+// EnqueueBatch inserts a slice of deduplicated jobs in one UNNEST statement.
+func (q *PGQueue) EnqueueBatch(ctx context.Context, reqs []EnqueueRequest) (int, error) {
+	if len(reqs) == 0 {
+		return 0, nil
+	}
+	now := time.Now().UTC()
+	kinds := make([]string, len(reqs))
+	keys := make([]string, len(reqs))
+	prios := make([]int16, len(reqs))
+	payloads := make([]string, len(reqs))
+	maxAtts := make([]int, len(reqs))
+	runAfters := make([]time.Time, len(reqs))
+	for i, req := range reqs {
+		if req.Kind == "" || req.ResourceKey == "" {
+			return 0, errors.New("jobs: kind and resource_key are required")
+		}
+		kinds[i] = req.Kind
+		keys[i] = req.ResourceKey
+		if req.Priority == 0 {
+			prios[i] = 100
+		} else {
+			prios[i] = req.Priority
+		}
+		if req.MaxAttempts <= 0 {
+			maxAtts[i] = 5
+		} else {
+			maxAtts[i] = req.MaxAttempts
+		}
+		if req.RunAfter.IsZero() {
+			runAfters[i] = now
+		} else {
+			runAfters[i] = req.RunAfter
+		}
+		if req.Payload != nil {
+			raw, err := json.Marshal(req.Payload)
+			if err != nil {
+				return 0, err
+			}
+			payloads[i] = string(raw)
+		} else {
+			payloads[i] = `{}`
+		}
+	}
+	tag, err := q.pool.Exec(ctx, `
+		INSERT INTO jobs (kind, resource_key, priority, payload, max_attempts, run_after)
+		SELECT k, rk, p, pl::jsonb, ma, ra
+		FROM unnest($1::text[], $2::text[], $3::smallint[], $4::text[], $5::integer[], $6::timestamptz[])
+		     AS t(k, rk, p, pl, ma, ra)
+		ON CONFLICT (kind, resource_key) WHERE state IN ('queued', 'running')
+		DO NOTHING`,
+		kinds, keys, prios, payloads, maxAtts, runAfters,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return int(tag.RowsAffected()), nil
+}
+
 // ClaimNext atomically claims the highest-priority runnable job using SKIP LOCKED.
 func (q *PGQueue) ClaimNext(ctx context.Context, workerID string, kinds []string, lease time.Duration) (*Job, error) {
 	if len(kinds) == 0 {

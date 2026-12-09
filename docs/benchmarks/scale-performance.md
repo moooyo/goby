@@ -1,4 +1,6 @@
-# Scale Performance Benchmarks
+# Scale Performance Benchmarks (Historical Legacy Baseline)
+
+> **Historical Reference**: These measurements record the retired legacy monolith baselines used for A/B comparison against Goby's clean-room architecture (see `docs/benchmarks/clean-room-scale-benchmark.md`).
 
 This document records reproducible scale benchmark baselines and post-optimization
 measurements for Goby's core performance priorities:
