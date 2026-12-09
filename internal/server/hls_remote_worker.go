@@ -947,7 +947,18 @@ func (r *hlsRemoteWorkerRuntime) prepareSession(
 		remoteReq.PollInterval = pollInterval
 	}
 
-	handle, err := s.DispatchRemoteJob(dispatchCtx, remoteReq)
+	var handle *RemoteJobHandle
+	var err error
+	if dispatchCtx.Err() != nil {
+		err = dispatchCtx.Err()
+	} else {
+		// Keep the submit RPC decoupled from dispatchCtx so a concurrent Close()
+		// or request cancellation cannot drop the returned LeaseID after the remote
+		// worker has already accepted and started executing the job.
+		submitCtx, cancelSubmit := context.WithTimeout(context.Background(), remoteJobCancelCleanupTimeout)
+		handle, err = s.DispatchRemoteJob(submitCtx, remoteReq)
+		cancelSubmit()
+	}
 
 	sess.mu.Lock()
 	sess.handle = handle
@@ -982,7 +993,7 @@ func (r *hlsRemoteWorkerRuntime) prepareSession(
 
 	r.dispatched.Add(1)
 
-	if wasClosed {
+	if wasClosed || dispatchCtx.Err() != nil {
 		return cleanupFailed(context.Canceled, false)
 	}
 
