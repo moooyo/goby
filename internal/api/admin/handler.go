@@ -56,6 +56,8 @@ type Config struct {
 	Workers      *compute.WorkerRegistry
 	Jobs         *jobs.Runner
 	Metadata     MetadataAdmin
+	Libraries    LibraryAdmin
+	SetupLock    SetupLock
 	SegmentStats SegmentStatsProvider
 	Now          func() time.Time
 }
@@ -69,6 +71,8 @@ type Handler struct {
 	workers      *compute.WorkerRegistry
 	jobs         *jobs.Runner
 	metadata     MetadataAdmin
+	libraries    LibraryAdmin
+	setupLock    SetupLock
 	segmentStats SegmentStatsProvider
 	now          func() time.Time
 }
@@ -90,6 +94,8 @@ func NewHandler(cfg Config) *Handler {
 		workers:      cfg.Workers,
 		jobs:         cfg.Jobs,
 		metadata:     cfg.Metadata,
+		libraries:    cfg.Libraries,
+		setupLock:    cfg.SetupLock,
 		segmentStats: cfg.SegmentStats,
 		now:          nowFn,
 	}
@@ -99,8 +105,10 @@ func NewHandler(cfg Config) *Handler {
 func (h *Handler) Routes() http.Handler {
 	mux := http.NewServeMux()
 
-	// Unauthenticated liveness/readiness probe
+	// Unauthenticated liveness/readiness probe & first-run bootstrap wizard
 	mux.HandleFunc("GET /healthz", h.handleHealthz)
+	mux.HandleFunc("GET /admin/v1/setup/status", h.handleSetupStatus)
+	mux.HandleFunc("POST /admin/v1/setup/initialize", h.handleSetupInitialize)
 
 	// User RBAC & Session management
 	mux.HandleFunc("GET /admin/v1/users", h.requireAdmin(h.handleListUsers))
@@ -108,6 +116,10 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("PATCH /admin/v1/users/{userId}/policy", h.requireAdmin(h.handleUpdateUserPolicy))
 	mux.HandleFunc("POST /admin/v1/users/{userId}/disable", h.requireAdmin(h.handleDisableUser))
 	mux.HandleFunc("DELETE /admin/v1/sessions/{sessionId}", h.requireAdmin(h.handleRevokeSession))
+
+	// Library management
+	mux.HandleFunc("GET /admin/v1/libraries", h.requireAdmin(h.handleListLibraries))
+	mux.HandleFunc("POST /admin/v1/libraries", h.requireAdmin(h.handleCreateLibrary))
 
 	// Library operations
 	mux.HandleFunc("POST /admin/v1/libraries/{libraryId}/scan", h.requireAdmin(h.handleEnqueueLibraryScan))

@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AdminClient } from './api/adminClient';
-import type { AdminUser, HealthResponse, LoginResponse } from './api/adminClient';
+import type {
+  AdminUser,
+  HealthResponse,
+  InitializeSetupResponse,
+  LoginResponse,
+} from './api/adminClient';
+import gobyIcon from './assets/goby.svg';
 import { Layout } from './components/Layout';
 import type { AdminSection } from './components/Layout';
 import { LibrariesPage } from './pages/LibrariesPage';
@@ -8,8 +14,11 @@ import { LoginPage } from './pages/LoginPage';
 import { MetadataPage } from './pages/MetadataPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { PlaybackPage } from './pages/PlaybackPage';
+import { SetupPage } from './pages/SetupPage';
 import { UsersPage } from './pages/UsersPage';
 import { WorkersPage } from './pages/WorkersPage';
+
+type SetupState = 'checking' | 'setup' | 'ready';
 
 export function App() {
   const client = useMemo(() => new AdminClient(''), []);
@@ -18,6 +27,9 @@ export function App() {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
   const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [setupState, setSetupState] = useState<SetupState>('checking');
+  const [setupCheckError, setSetupCheckError] = useState<string | null>(null);
+  const [setupCheckNonce, setSetupCheckNonce] = useState(0);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -33,22 +45,54 @@ export function App() {
         }
       })
       .catch(() => {
-        // Login/Overview will surface connectivity status.
+        // Login/Setup/Overview will surface connectivity status.
       });
     return () => {
       cancelled = true;
     };
   }, [client]);
 
-  const handleAuthenticated = useCallback((session: LoginResponse) => {
+  useEffect(() => {
+    if (setupState !== 'checking') {
+      return;
+    }
+    let cancelled = false;
+    setSetupCheckError(null);
+    client
+      .getSetupStatus()
+      .then((status) => {
+        if (!cancelled) {
+          setSetupState(status.initialized ? 'ready' : 'setup');
+        }
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setSetupCheckError(
+            err instanceof Error ? err.message : 'Unable to query server setup status.',
+          );
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, setupState, setupCheckNonce]);
+
+  const handleAuthenticated = useCallback((session: LoginResponse | InitializeSetupResponse) => {
+    setSetupState('ready');
     setUser(session.user);
     setAuthNotice(null);
     setSection('overview');
   }, []);
 
+  const handleAlreadyInitialized = useCallback(() => {
+    setSetupState('ready');
+    setAuthNotice('Server is already initialized. Please sign in with an administrator account.');
+  }, []);
+
   const handleUnauthorized = useCallback(() => {
     client.clearSession();
     setUser(null);
+    setSetupState('ready');
     setAuthNotice('Your administrator session expired or was revoked. Please sign in again.');
   }, [client]);
 
@@ -58,6 +102,7 @@ export function App() {
       .catch(() => {})
       .finally(() => {
         setUser(null);
+        setSetupState('ready');
         setAuthNotice('Signed out. In-memory credentials cleared.');
       });
   }, [client]);
@@ -67,6 +112,66 @@ export function App() {
   }, []);
 
   if (!user || !client.hasSession()) {
+    if (setupState === 'checking') {
+      return (
+        <div className="login-page">
+          <div className="login-card">
+            <div className="login-header">
+              <img src={gobyIcon} alt="" className="brand-icon" width={42} height={42} />
+              <div>
+                <h1 className="login-title">GOBY ADMINISTRATION</h1>
+                <p className="login-sub">
+                  {setupCheckError
+                    ? 'Unable to verify server setup status'
+                    : 'Checking server initialization status...'}
+                </p>
+              </div>
+            </div>
+
+            {setupCheckError ? (
+              <>
+                <div className="alert alert-err" role="alert">
+                  {setupCheckError}
+                </div>
+                <div className="action-row">
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => setSetupCheckNonce((n) => n + 1)}
+                  >
+                    Retry check
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    onClick={() => setSetupState('ready')}
+                  >
+                    Continue to sign in
+                  </button>
+                </div>
+              </>
+            ) : (
+              <div className="login-meta-row" role="status">
+                <span className="status-dot is-warn" />
+                <span>Querying GET /admin/v1/setup/status...</span>
+              </div>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    if (setupState === 'setup') {
+      return (
+        <SetupPage
+          client={client}
+          health={health}
+          onInitialized={handleAuthenticated}
+          onAlreadyInitialized={handleAlreadyInitialized}
+        />
+      );
+    }
+
     return (
       <LoginPage
         client={client}

@@ -68,6 +68,48 @@ export interface UpdateUserPolicyRequest {
   allowed_libraries?: number[];
 }
 
+export type LibraryKind = 'movie' | 'tv' | 'music' | 'mixed';
+
+export interface LibrarySummary {
+  id: number;
+  name: string;
+  kind: LibraryKind;
+  storage_uri: string;
+  item_count: number;
+}
+
+export interface LibrariesResponse {
+  libraries: LibrarySummary[];
+  total: number;
+}
+
+export interface CreateLibraryRequest {
+  name: string;
+  kind: LibraryKind;
+  storage_uri: string;
+}
+
+export interface SetupStatusResponse {
+  initialized: boolean;
+}
+
+export interface InitializeSetupRequest {
+  username: string;
+  password: string;
+  library_name?: string;
+  library_kind?: LibraryKind;
+  library_path?: string;
+}
+
+export interface InitializeSetupResponse {
+  access_token: string;
+  token_type: string;
+  session_id: number;
+  user: AdminUser;
+  library?: LibrarySummary;
+  scan_job_id?: number;
+}
+
 export interface ScanLibraryRequest {
   force?: boolean;
 }
@@ -293,6 +335,36 @@ export class AdminClient {
     }
   }
 
+  async getSetupStatus(): Promise<SetupStatusResponse> {
+    return this.requestJson<SetupStatusResponse>('GET', '/admin/v1/setup/status', undefined, false);
+  }
+
+  async initializeSetup(req: InitializeSetupRequest): Promise<InitializeSetupResponse> {
+    const payload: InitializeSetupRequest = {
+      username: req.username.trim(),
+      password: req.password,
+    };
+    const libName = req.library_name?.trim();
+    const libPath = req.library_path?.trim();
+    if (libName) {
+      payload.library_name = libName;
+    }
+    if (req.library_kind && (libName || libPath)) {
+      payload.library_kind = req.library_kind;
+    }
+    if (libPath) {
+      payload.library_path = libPath;
+    }
+    const res = await this.requestJson<InitializeSetupResponse>(
+      'POST',
+      '/admin/v1/setup/initialize',
+      payload,
+      false,
+    );
+    this.bearerCredential = res.access_token;
+    return res;
+  }
+
   async getHealth(): Promise<HealthResponse> {
     return this.requestJson<HealthResponse>('GET', '/healthz', undefined, false);
   }
@@ -319,6 +391,18 @@ export class AdminClient {
 
   async revokeSession(sessionId: number): Promise<void> {
     await this.requestEmpty('DELETE', `/admin/v1/sessions/${encodeId(sessionId)}`);
+  }
+
+  async listLibraries(): Promise<LibrariesResponse> {
+    return this.requestJson<LibrariesResponse>('GET', '/admin/v1/libraries');
+  }
+
+  async createLibrary(req: CreateLibraryRequest): Promise<LibrarySummary> {
+    return this.requestJson<LibrarySummary>('POST', '/admin/v1/libraries', {
+      name: req.name.trim(),
+      kind: req.kind,
+      storage_uri: req.storage_uri.trim(),
+    });
   }
 
   async triggerLibraryScan(

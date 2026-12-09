@@ -81,6 +81,8 @@ type Dependencies struct {
 	LibraryTargetResolver LibraryTargetResolver
 	LiveBlobKeyLister     LiveBlobKeyLister
 	AssetLibraryResolver  func(ctx context.Context, assetID int64) (int64, bool)
+	LibraryAdmin          adminapi.LibraryAdmin
+	SetupLock             adminapi.SetupLock
 
 	PlaystateConfig playstate.Config
 	JobsConfig      jobs.RunnerConfig
@@ -182,6 +184,8 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 		pool:    pools.Foreground,
 		storage: storageCache,
 	}
+	libAdmin := &pgLibraryAdmin{pool: pools.Foreground, eventBus: pgBus}
+	setupLock := &pgSetupLock{pool: pools.Background}
 
 	deps := Dependencies{
 		Logger:         logger,
@@ -204,6 +208,8 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 			return listPGLiveBlobKeys(listCtx, pools.Background)
 		},
 		AssetLibraryResolver: assetResolver.ResolveAssetLibraryID,
+		LibraryAdmin:         libAdmin,
+		SetupLock:            setupLock,
 	}
 
 	node, err := NewNode(cfg, deps)
@@ -216,6 +222,10 @@ func NewPGNode(ctx context.Context, cfg Config) (*Node, error) {
 	node.ownsPools = true
 	node.ownsBus = true
 	node.ownedStorage = storageCache
+	if err := applyEnvBootstrap(ctx, cfg, node, setupLock, libAdmin); err != nil {
+		_ = node.Close(context.Background())
+		return nil, err
+	}
 	return node, nil
 }
 
@@ -414,6 +424,8 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		Workers:      workers,
 		Jobs:         jobsRunner,
 		Metadata:     &metadataAdminAdapter{svc: metadataSvc},
+		Libraries:    deps.LibraryAdmin,
+		SetupLock:    deps.SetupLock,
 		SegmentStats: segments,
 		Now:          nowFn,
 	})

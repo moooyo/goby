@@ -7,9 +7,10 @@ export default defineConfig({
   workers: 1,
   retries: 0,
   timeout: 60_000,
+  expect: { timeout: 15_000 },
   reporter: 'list',
   use: {
-    baseURL: process.env.GOBY_SMOKE_BASE_URL ?? 'http://127.0.0.1:18096',
+    baseURL: process.env.GOBY_ADMIN_URL ?? process.env.GOBY_SMOKE_BASE_URL ?? 'http://127.0.0.1:18081',
     headless: true,
     channel: process.env.GOBY_BROWSER_CHANNEL,
     screenshot: 'only-on-failure',

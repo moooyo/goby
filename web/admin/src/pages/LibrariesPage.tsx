@@ -1,7 +1,12 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { AdminApiError } from '../api/adminClient';
-import type { AdminClient, ScanLibraryResponse } from '../api/adminClient';
+import type {
+  AdminClient,
+  LibraryKind,
+  LibrarySummary,
+  ScanLibraryResponse,
+} from '../api/adminClient';
 
 export interface LibrariesPageProps {
   client: AdminClient;
@@ -13,35 +18,64 @@ interface ScanHistoryEntry extends ScanLibraryResponse {
   force: boolean;
 }
 
+const LIBRARY_KINDS: ReadonlyArray<{ value: LibraryKind; label: string }> = [
+  { value: 'movie', label: 'movie' },
+  { value: 'tv', label: 'tv' },
+  { value: 'music', label: 'music' },
+  { value: 'mixed', label: 'mixed' },
+];
+
 export function LibrariesPage({ client, onUnauthorized }: LibrariesPageProps) {
-  const [libraryIdInput, setLibraryIdInput] = useState('1');
-  const [force, setForce] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
+  const [libraries, setLibraries] = useState<LibrarySummary[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [scanningId, setScanningId] = useState<number | null>(null);
+  const [forceScan, setForceScan] = useState(false);
+
+  // Add library form
+  const [newName, setNewName] = useState('');
+  const [newKind, setNewKind] = useState<LibraryKind>('movie');
+  const [newStorageUri, setNewStorageUri] = useState('');
+  const [creating, setCreating] = useState(false);
+
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
   const [history, setHistory] = useState<ScanHistoryEntry[]>([]);
 
-  async function handleTriggerScan(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const parsedId = Number.parseInt(libraryIdInput.trim(), 10);
-    if (!Number.isSafeInteger(parsedId) || parsedId <= 0) {
-      setError('Enter a valid positive integer library ID.');
-      return;
+  const loadLibraries = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await client.listLibraries();
+      setLibraries(res.libraries);
+    } catch (err: unknown) {
+      if (err instanceof AdminApiError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      setError(err instanceof Error ? err.message : 'Failed to load libraries.');
+    } finally {
+      setLoading(false);
     }
+  }, [client, onUnauthorized]);
 
-    setSubmitting(true);
+  useEffect(() => {
+    void loadLibraries();
+  }, [loadLibraries]);
+
+  async function handleScanLibrary(library: LibrarySummary, force: boolean) {
+    setScanningId(library.id);
     setError(null);
     setSuccess(null);
     try {
-      const res = await client.triggerLibraryScan(parsedId, { force });
+      const res = await client.triggerLibraryScan(library.id, { force });
       setHistory((prev) => [
         { ...res, force, requestedAt: new Date().toLocaleTimeString() },
         ...prev,
       ]);
       setSuccess(
         res.enqueued
-          ? `Enqueued distributed scan job #${res.job_id} for library #${res.library_id}.`
-          : `Deduplicated scan for library #${res.library_id} (existing job #${res.job_id}).`,
+          ? `Enqueued distributed scan job #${res.job_id} for "${library.name}" (#${res.library_id}).`
+          : `Deduplicated scan for "${library.name}" (#${res.library_id}, existing job #${res.job_id}).`,
       );
     } catch (err: unknown) {
       if (err instanceof AdminApiError && err.status === 401) {
@@ -50,7 +84,40 @@ export function LibrariesPage({ client, onUnauthorized }: LibrariesPageProps) {
       }
       setError(err instanceof Error ? err.message : 'Failed to enqueue library scan.');
     } finally {
-      setSubmitting(false);
+      setScanningId(null);
+    }
+  }
+
+  async function handleCreateLibrary(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const trimmedName = newName.trim();
+    const trimmedUri = newStorageUri.trim();
+    if (!trimmedName || !trimmedUri) {
+      setError('Library name and read-only path are required.');
+      return;
+    }
+
+    setCreating(true);
+    setError(null);
+    setSuccess(null);
+    try {
+      const created = await client.createLibrary({
+        name: trimmedName,
+        kind: newKind,
+        storage_uri: trimmedUri,
+      });
+      setNewName('');
+      setNewStorageUri('');
+      setSuccess(`Created library "${created.name}" (ID #${created.id}).`);
+      await loadLibraries();
+    } catch (err: unknown) {
+      if (err instanceof AdminApiError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      setError(err instanceof Error ? err.message : 'Failed to create library.');
+    } finally {
+      setCreating(false);
     }
   }
 
@@ -60,51 +127,161 @@ export function LibrariesPage({ client, onUnauthorized }: LibrariesPageProps) {
         <div>
           <h1 className="page-title">Libraries & Scan Jobs</h1>
           <p className="page-subtitle">
-            Enqueue deduplicated distributed scan jobs via <code>POST /admin/v1/libraries/&#123;id&#125;/scan</code>.
+            Manage media libraries via <code>/admin/v1/libraries</code> and enqueue distributed scan jobs across homogeneous nodes.
           </p>
+        </div>
+        <div className="page-actions">
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={() => void loadLibraries()}
+            disabled={loading}
+          >
+            {loading ? 'Refreshing...' : 'Refresh'}
+          </button>
         </div>
       </header>
 
-      {error && <div className="alert alert-err" role="alert">{error}</div>}
-      {success && <div className="alert alert-ok" role="status">{success}</div>}
+      {error && (
+        <div className="alert alert-err" role="alert">
+          {error}
+        </div>
+      )}
+      {success && (
+        <div className="alert alert-ok" role="status">
+          {success}
+        </div>
+      )}
 
       <div className="panel">
         <div className="panel-header">
           <div>
-            <h2 className="panel-title">Trigger Library Scan</h2>
+            <h2 className="panel-title">Configured Libraries ({libraries.length})</h2>
             <p className="panel-subtitle">
-              Any homogeneous node in the cluster can claim the queued job via PostgreSQL <code>SKIP LOCKED</code>.
+              Any homogeneous node in the cluster can claim queued scans via PostgreSQL <code>SKIP LOCKED</code>.
+            </p>
+          </div>
+          <label className="checkbox-row" htmlFor="libraries-force-scan">
+            <input
+              id="libraries-force-scan"
+              type="checkbox"
+              checked={forceScan}
+              onChange={(e) => setForceScan(e.target.checked)}
+            />
+            <span>Force CQRS refresh on scan</span>
+          </label>
+        </div>
+
+        {loading && libraries.length === 0 ? (
+          <div className="empty-state">Loading libraries...</div>
+        ) : libraries.length === 0 ? (
+          <div className="empty-state">
+            No libraries configured yet. Add your first read-only media path below.
+          </div>
+        ) : (
+          <div className="table-wrap">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Name</th>
+                  <th>Kind</th>
+                  <th>Path</th>
+                  <th>Items</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {libraries.map((lib) => {
+                  const busy = scanningId === lib.id;
+                  return (
+                    <tr key={lib.id}>
+                      <td className="mono">{lib.id}</td>
+                      <td>
+                        <strong>{lib.name}</strong>
+                      </td>
+                      <td>
+                        <span className="badge badge-acc">{lib.kind}</span>
+                      </td>
+                      <td className="mono">{lib.storage_uri}</td>
+                      <td className="mono">{lib.item_count}</td>
+                      <td>
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          disabled={busy}
+                          onClick={() => void handleScanLibrary(lib, forceScan)}
+                        >
+                          {busy ? 'Scanning...' : 'Scan'}
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      <div className="panel">
+        <div className="panel-header">
+          <div>
+            <h2 className="panel-title">Add Library</h2>
+            <p className="panel-subtitle">
+              Register a read-only media root via <code>POST /admin/v1/libraries</code>.
             </p>
           </div>
         </div>
 
-        <form className="inline-form" onSubmit={handleTriggerScan}>
+        <form className="form-grid" onSubmit={handleCreateLibrary}>
           <div className="field">
-            <label htmlFor="scan-library-id">Library ID</label>
+            <label htmlFor="create-library-name">Library name</label>
             <input
-              id="scan-library-id"
-              type="number"
-              min={1}
-              step={1}
-              value={libraryIdInput}
-              onChange={(e) => setLibraryIdInput(e.target.value)}
+              id="create-library-name"
+              type="text"
+              placeholder="e.g. TV Shows"
+              value={newName}
+              onChange={(e) => setNewName(e.target.value)}
+              disabled={creating}
               required
             />
           </div>
 
-          <label className="checkbox-row" htmlFor="scan-force">
-            <input
-              id="scan-force"
-              type="checkbox"
-              checked={force}
-              onChange={(e) => setForce(e.target.checked)}
-            />
-            <span>Force CQRS catalog refresh even if file metadata is unchanged</span>
-          </label>
+          <div className="field">
+            <label htmlFor="create-library-kind">Kind</label>
+            <select
+              id="create-library-kind"
+              value={newKind}
+              onChange={(e) => setNewKind(e.target.value as LibraryKind)}
+              disabled={creating}
+            >
+              {LIBRARY_KINDS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </div>
 
-          <button type="submit" className="btn btn-primary" disabled={submitting}>
-            {submitting ? 'Enqueuing...' : 'Enqueue Scan'}
-          </button>
+          <div className="field field-wide">
+            <label htmlFor="create-library-path">Read-only path</label>
+            <input
+              id="create-library-path"
+              type="text"
+              placeholder="/media/shows"
+              value={newStorageUri}
+              onChange={(e) => setNewStorageUri(e.target.value)}
+              disabled={creating}
+              required
+            />
+          </div>
+
+          <div className="form-actions field-wide">
+            <button type="submit" className="btn btn-primary" disabled={creating}>
+              {creating ? 'Adding...' : 'Add library'}
+            </button>
+          </div>
         </form>
       </div>
 

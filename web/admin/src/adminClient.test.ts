@@ -114,6 +114,120 @@ test('AdminClient auth lifecycle uses /api/v1/auth/* and keeps credential in mem
   assert.equal(calls[2].headers.Authorization, 'Bearer mem-bearer-123');
 });
 
+test('AdminClient covers first-run setup status, initialization session bootstrap, and library CRUD', async () => {
+  let initialized = false;
+  const { fetchImpl, calls } = createMockFetch((call) => {
+    if (call.method === 'GET' && call.url === 'http://node.local/admin/v1/setup/status') {
+      return { body: { initialized } };
+    }
+    if (call.method === 'POST' && call.url === 'http://node.local/admin/v1/setup/initialize') {
+      initialized = true;
+      return {
+        status: 201,
+        body: {
+          access_token: 'setup-bearer-999',
+          token_type: 'Bearer',
+          session_id: 1,
+          user: {
+            id: 1,
+            username: 'admin',
+            role: 'admin',
+            disabled: false,
+            max_bitrate_bps: 0,
+            max_active_sessions: 0,
+            allow_transcode: true,
+            allow_download: true,
+            policy_version: 1,
+            allowed_libraries: [1],
+            created_at: '2026-01-01T00:00:00Z',
+            updated_at: '2026-01-01T00:00:00Z',
+          },
+          library: {
+            id: 1,
+            name: 'Movies',
+            kind: 'movie',
+            storage_uri: '/media',
+            item_count: 0,
+          },
+          scan_job_id: 10,
+        },
+      };
+    }
+    if (call.method === 'GET' && call.url === 'http://node.local/admin/v1/libraries') {
+      return {
+        body: {
+          libraries: [
+            { id: 1, name: 'Movies', kind: 'movie', storage_uri: '/media', item_count: 1 },
+          ],
+          total: 1,
+        },
+      };
+    }
+    if (call.method === 'POST' && call.url === 'http://node.local/admin/v1/libraries') {
+      return {
+        status: 201,
+        body: {
+          id: 2,
+          name: 'TV Shows',
+          kind: 'tv',
+          storage_uri: '/media/shows',
+          item_count: 0,
+        },
+      };
+    }
+    return { status: 404 };
+  });
+
+  const client = new AdminClient('http://node.local', fetchImpl);
+  assert.equal(client.hasSession(), false);
+
+  const before = await client.getSetupStatus();
+  assert.equal(before.initialized, false);
+  assert.equal(calls[0].headers.Authorization, undefined);
+
+  const init = await client.initializeSetup({
+    username: ' admin ',
+    password: 'admin-e2e-pass',
+    library_name: ' Movies ',
+    library_kind: 'movie',
+    library_path: ' /media ',
+  });
+  assert.equal(init.user.username, 'admin');
+  assert.equal(init.library?.id, 1);
+  assert.equal(init.scan_job_id, 10);
+  assert.equal(client.hasSession(), true);
+  assert.equal(calls[1].headers.Authorization, undefined);
+  assert.deepEqual(JSON.parse(calls[1].body ?? '{}'), {
+    username: 'admin',
+    password: 'admin-e2e-pass',
+    library_name: 'Movies',
+    library_kind: 'movie',
+    library_path: '/media',
+  });
+
+  const after = await client.getSetupStatus();
+  assert.equal(after.initialized, true);
+  assert.equal(calls[2].headers.Authorization, undefined);
+
+  const libs = await client.listLibraries();
+  assert.equal(libs.total, 1);
+  assert.equal(libs.libraries[0].name, 'Movies');
+  assert.equal(calls[3].headers.Authorization, 'Bearer setup-bearer-999');
+
+  const created = await client.createLibrary({
+    name: ' TV Shows ',
+    kind: 'tv',
+    storage_uri: ' /media/shows ',
+  });
+  assert.equal(created.id, 2);
+  assert.equal(calls[4].headers.Authorization, 'Bearer setup-bearer-999');
+  assert.deepEqual(JSON.parse(calls[4].body ?? '{}'), {
+    name: 'TV Shows',
+    kind: 'tv',
+    storage_uri: '/media/shows',
+  });
+});
+
 test('AdminClient serializes normalized RBAC user policy and session/user mutations', async () => {
   const { fetchImpl, calls } = createMockFetch((call) => {
     if (call.method === 'POST' && call.url.endsWith('/admin/v1/users')) {

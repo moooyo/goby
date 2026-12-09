@@ -22,6 +22,37 @@ paths:
       responses:
         '200':
           description: Node is ready
+  /admin/v1/setup/status:
+    get:
+      operationId: getSetupStatus
+      summary: Check whether initial administrator bootstrap has completed
+      security: []
+      responses:
+        '200':
+          description: Initialization status
+  /admin/v1/setup/initialize:
+    post:
+      operationId: initializeSetup
+      summary: Create the first administrator (and optional initial library) on a fresh instance
+      security: []
+      responses:
+        '201':
+          description: Server initialized and initial admin Bearer token minted
+        '409':
+          description: Server already initialized
+  /admin/v1/libraries:
+    get:
+      operationId: listLibraries
+      summary: List configured media libraries
+      responses:
+        '200':
+          description: Library list
+    post:
+      operationId: createLibrary
+      summary: Create a read-only media library
+      responses:
+        '201':
+          description: Library created
   /admin/v1/users:
     get:
       operationId: listUsers

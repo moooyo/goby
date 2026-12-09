@@ -31,9 +31,14 @@ type Config struct {
 	WorkerSharedSecret string
 	MediaRoot          string
 	BlobDir            string
-	SegCacheMaxMB      int
-	CQRSMaxMB          int
-	FFmpegBin          string
+	SegCacheMaxMB          int
+	CQRSMaxMB              int
+	FFmpegBin              string
+	BootstrapAdminUser     string
+	BootstrapAdminPassword string
+	BootstrapLibraryName   string
+	BootstrapLibraryKind   string
+	BootstrapLibraryPath   string
 }
 
 // LoadConfigFromEnv reads goby-next configuration from process environment variables.
@@ -108,19 +113,24 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	}
 
 	cfg := Config{
-		NodeID:             nodeID,
-		ListenAddr:         listenAddr,
-		PlexListenAddr:     plexListenAddr,
-		EnableEmby:         enableEmby,
-		EnablePlex:         enablePlex,
-		DatabaseURL:        strings.TrimSpace(getenv("GOBY_DATABASE_URL")),
-		TicketSecret:       getenv("GOBY_TICKET_SECRET"),
-		WorkerSharedSecret: getenv("GOBY_WORKER_SHARED_SECRET"),
-		MediaRoot:          strings.TrimSpace(getenv("GOBY_MEDIA_ROOT")),
-		BlobDir:            strings.TrimSpace(getenv("GOBY_BLOB_DIR")),
-		SegCacheMaxMB:      segCacheMaxMB,
-		CQRSMaxMB:          cqrsMaxMB,
-		FFmpegBin:          ffmpegBin,
+		NodeID:                 nodeID,
+		ListenAddr:             listenAddr,
+		PlexListenAddr:         plexListenAddr,
+		EnableEmby:             enableEmby,
+		EnablePlex:             enablePlex,
+		DatabaseURL:            strings.TrimSpace(getenv("GOBY_DATABASE_URL")),
+		TicketSecret:           getenv("GOBY_TICKET_SECRET"),
+		WorkerSharedSecret:     getenv("GOBY_WORKER_SHARED_SECRET"),
+		MediaRoot:              strings.TrimSpace(getenv("GOBY_MEDIA_ROOT")),
+		BlobDir:                strings.TrimSpace(getenv("GOBY_BLOB_DIR")),
+		SegCacheMaxMB:          segCacheMaxMB,
+		CQRSMaxMB:              cqrsMaxMB,
+		FFmpegBin:              ffmpegBin,
+		BootstrapAdminUser:     strings.TrimSpace(getenv("GOBY_BOOTSTRAP_ADMIN_USER")),
+		BootstrapAdminPassword: getenv("GOBY_BOOTSTRAP_ADMIN_PASSWORD"),
+		BootstrapLibraryName:   strings.TrimSpace(getenv("GOBY_BOOTSTRAP_LIBRARY_NAME")),
+		BootstrapLibraryKind:   strings.TrimSpace(getenv("GOBY_BOOTSTRAP_LIBRARY_KIND")),
+		BootstrapLibraryPath:   strings.TrimSpace(getenv("GOBY_BOOTSTRAP_LIBRARY_PATH")),
 	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
