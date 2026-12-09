@@ -1,0 +1,943 @@
+package ingest
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"math"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/moooyo/goby/internal/core/jobs"
+	"github.com/moooyo/goby/internal/kernel/probe"
+	"github.com/moooyo/goby/internal/platform/bus"
+	"github.com/moooyo/goby/internal/platform/storage"
+)
+
+// --- In-memory Repository matching RFC v1.2 relational semantics ---
+
+type memCatalogItem struct {
+	ID           int64
+	LibraryID    int64
+	Kind         string
+	CanonicalKey string
+	Title        string
+	SortTitle    string
+	ReleaseYear  int16
+}
+
+type memOrdering struct {
+	ItemID   int64
+	Scheme   string
+	ParentID int64
+	SeriesID int64
+	GroupNum int
+	ItemNum  int
+}
+
+type memVersion struct {
+	ID        int64
+	ItemID    int64
+	Label     string
+	IsDefault bool
+}
+
+type memAsset struct {
+	ID               int64
+	LibraryID        int64
+	VersionID        int64
+	PartIndex        int
+	RelPath          string
+	FileSize         int64
+	MtimeNS          int64
+	MediaRevision    int32
+	Status           string
+	ProbeSource      string
+	DurationMS       int64
+	Streams          []probe.StreamFacts
+	SidecarSubtitles []string
+}
+
+type memoryRepo struct {
+	mu              sync.Mutex
+	nextID          int64
+	itemsByKey      map[string]*memCatalogItem
+	itemsByID       map[int64]*memCatalogItem
+	orderings       map[int64]memOrdering
+	versionsByID    map[int64]*memVersion
+	versionsByItem  map[int64][]*memVersion
+	assetsByLibPath map[string]*memAsset
+	upsertCalls     int
+	batchSizes      []int
+}
+
+func newMemoryRepo() *memoryRepo {
+	return &memoryRepo{
+		itemsByKey:      make(map[string]*memCatalogItem),
+		itemsByID:       make(map[int64]*memCatalogItem),
+		orderings:       make(map[int64]memOrdering),
+		versionsByID:    make(map[int64]*memVersion),
+		versionsByItem:  make(map[int64][]*memVersion),
+		assetsByLibPath: make(map[string]*memAsset),
+	}
+}
+
+func (r *memoryRepo) allocID() int64 {
+	r.nextID++
+	return r.nextID
+}
+
+func (r *memoryRepo) LoadExistingAssets(_ context.Context, libraryID int64) (map[string]ExistingAsset, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make(map[string]ExistingAsset)
+	for _, a := range r.assetsByLibPath {
+		if a.LibraryID == libraryID && a.Status == "active" {
+			out[a.RelPath] = ExistingAsset{
+				AssetID:       a.ID,
+				RelPath:       a.RelPath,
+				FileSize:      a.FileSize,
+				MtimeNS:       a.MtimeNS,
+				MediaRevision: a.MediaRevision,
+			}
+		}
+	}
+	return out, nil
+}
+
+func (r *memoryRepo) upsertItemLocked(libraryID int64, kind, canonicalKey, title, sortTitle string, year int16) int64 {
+	scoped := dbScopedCanonicalKey(libraryID, canonicalKey)
+	if it, ok := r.itemsByKey[scoped]; ok {
+		return it.ID
+	}
+	id := r.allocID()
+	it := &memCatalogItem{
+		ID:           id,
+		LibraryID:    libraryID,
+		Kind:         kind,
+		CanonicalKey: canonicalKey,
+		Title:        title,
+		SortTitle:    sortTitle,
+		ReleaseYear:  year,
+	}
+	r.itemsByKey[scoped] = it
+	r.itemsByID[id] = it
+	return id
+}
+
+func (r *memoryRepo) ensureVersionLocked(itemID int64, label string) int64 {
+	if label == "" {
+		label = DefaultVersionLabel
+	}
+	for _, v := range r.versionsByItem[itemID] {
+		if v.Label == label {
+			return v.ID
+		}
+	}
+	id := r.allocID()
+	v := &memVersion{
+		ID:        id,
+		ItemID:    itemID,
+		Label:     label,
+		IsDefault: len(r.versionsByItem[itemID]) == 0,
+	}
+	r.versionsByID[id] = v
+	r.versionsByItem[itemID] = append(r.versionsByItem[itemID], v)
+	return id
+}
+
+func (r *memoryRepo) UpsertBatch(_ context.Context, libraryID int64, batch IngestBatch) ([]UpsertedRecord, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.upsertCalls++
+	r.batchSizes = append(r.batchSizes, len(batch.Assets))
+
+	records := make([]UpsertedRecord, 0, len(batch.Assets))
+	for _, asset := range batch.Assets {
+		var itemID int64
+		switch asset.Parsed.Kind {
+		case ItemKindEpisode:
+			seriesID := r.upsertItemLocked(libraryID, ItemKindSeries, asset.Parsed.SeriesCanonicalKey, asset.Parsed.SeriesTitle, asset.Parsed.SeriesSortTitle, asset.Parsed.ReleaseYear)
+			seasonID := r.upsertItemLocked(libraryID, ItemKindSeason, asset.Parsed.SeasonCanonicalKey, asset.Parsed.SeasonTitle, fmt.Sprintf("Season %04d", asset.Parsed.SeasonNumber), 0)
+			r.orderings[seasonID] = memOrdering{
+				ItemID:   seasonID,
+				Scheme:   DefaultOrderingScheme,
+				ParentID: seriesID,
+				SeriesID: seriesID,
+				GroupNum: asset.Parsed.SeasonNumber,
+				ItemNum:  asset.Parsed.SeasonNumber,
+			}
+			itemID = r.upsertItemLocked(libraryID, ItemKindEpisode, asset.Parsed.CanonicalKey, asset.Parsed.Title, asset.Parsed.SortTitle, asset.Parsed.ReleaseYear)
+			r.orderings[itemID] = memOrdering{
+				ItemID:   itemID,
+				Scheme:   DefaultOrderingScheme,
+				ParentID: seasonID,
+				SeriesID: seriesID,
+				GroupNum: asset.Parsed.SeasonNumber,
+				ItemNum:  asset.Parsed.EpisodeNumber,
+			}
+		default:
+			itemID = r.upsertItemLocked(libraryID, asset.Parsed.Kind, asset.Parsed.CanonicalKey, asset.Parsed.Title, asset.Parsed.SortTitle, asset.Parsed.ReleaseYear)
+		}
+
+		versionID := r.ensureVersionLocked(itemID, asset.Parsed.VersionLabel)
+		mapKey := fmt.Sprintf("%d:%s", libraryID, asset.RelPath)
+		existing := r.assetsByLibPath[mapKey]
+		var assetID int64
+		rev := asset.MediaRevision
+		if rev < 1 {
+			rev = 1
+		}
+		if existing != nil {
+			assetID = existing.ID
+			if existing.MediaRevision+1 > rev {
+				rev = existing.MediaRevision + 1
+			}
+		} else {
+			assetID = r.allocID()
+		}
+
+		r.assetsByLibPath[mapKey] = &memAsset{
+			ID:               assetID,
+			LibraryID:        libraryID,
+			VersionID:        versionID,
+			PartIndex:        asset.Parsed.PartIndex,
+			RelPath:          asset.RelPath,
+			FileSize:         asset.FileSize,
+			MtimeNS:          asset.MtimeNS,
+			MediaRevision:    rev,
+			Status:           "active",
+			ProbeSource:      asset.Facts.ProbeSource,
+			DurationMS:       asset.Facts.DurationMS,
+			Streams:          append([]probe.StreamFacts(nil), asset.Facts.Streams...),
+			SidecarSubtitles: append([]string(nil), asset.SidecarSubtitles...),
+		}
+
+		records = append(records, UpsertedRecord{
+			ItemID:        itemID,
+			VersionID:     versionID,
+			AssetID:       assetID,
+			RelPath:       asset.RelPath,
+			MediaRevision: rev,
+		})
+	}
+	return records, nil
+}
+
+func (r *memoryRepo) MarkMissing(_ context.Context, libraryID int64, relPaths []string) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	marked := 0
+	for _, p := range relPaths {
+		key := fmt.Sprintf("%d:%s", libraryID, p)
+		if a, ok := r.assetsByLibPath[key]; ok && a.Status == "active" {
+			a.Status = "missing"
+			marked++
+		}
+	}
+	return marked, nil
+}
+
+// --- Spy FallbackProber ---
+
+type spyFallbackProber struct {
+	calls atomic.Int64
+	facts probe.AssetFacts
+}
+
+func (s *spyFallbackProber) ProbeFallback(_ context.Context, _ storage.Backend, _ string) (probe.AssetFacts, error) {
+	s.calls.Add(1)
+	return s.facts, nil
+}
+
+// --- Synthetic MP4 & MKV builders (parsed natively by kernel/probe) ---
+
+type testBitWriter struct {
+	buf []byte
+	bit int
+}
+
+func (w *testBitWriter) writeBits(val uint32, n int) {
+	for i := n - 1; i >= 0; i-- {
+		if w.bit%8 == 0 {
+			w.buf = append(w.buf, 0)
+		}
+		if (val>>i)&1 != 0 {
+			w.buf[len(w.buf)-1] |= 1 << (7 - (w.bit % 8))
+		}
+		w.bit++
+	}
+}
+
+func (w *testBitWriter) writeUE(val uint32) {
+	code := val + 1
+	bitsLen := 0
+	for tmp := code; tmp > 0; tmp >>= 1 {
+		bitsLen++
+	}
+	for i := 0; i < bitsLen-1; i++ {
+		w.writeBits(0, 1)
+	}
+	w.writeBits(code, bitsLen)
+}
+
+func buildTestH264AVCC(width, height int) []byte {
+	var bw testBitWriter
+	bw.writeBits(100, 8) // High profile
+	bw.writeBits(0, 8)
+	bw.writeBits(40, 8) // Level 4.0
+	bw.writeUE(0)
+	bw.writeUE(1) // 4:2:0
+	bw.writeUE(0) // 8-bit luma
+	bw.writeUE(0) // 8-bit chroma
+	bw.writeBits(0, 1)
+	bw.writeBits(0, 1)
+	bw.writeUE(0)
+	bw.writeUE(0)
+	bw.writeUE(0)
+	bw.writeUE(4)
+	bw.writeBits(0, 1)
+
+	mbW := (width + 15) / 16
+	mbH := (height + 15) / 16
+	bw.writeUE(uint32(mbW - 1))
+	bw.writeUE(uint32(mbH - 1))
+	bw.writeBits(1, 1)
+	bw.writeBits(1, 1)
+
+	cropR := (mbW*16 - width) / 2
+	cropB := (mbH*16 - height) / 2
+	if cropR > 0 || cropB > 0 {
+		bw.writeBits(1, 1)
+		bw.writeUE(0)
+		bw.writeUE(uint32(cropR))
+		bw.writeUE(0)
+		bw.writeUE(uint32(cropB))
+	} else {
+		bw.writeBits(0, 1)
+	}
+
+	bw.writeBits(1, 1) // VUI present
+	bw.writeBits(0, 1)
+	bw.writeBits(0, 1)
+	bw.writeBits(1, 1)
+	bw.writeBits(5, 3)
+	bw.writeBits(0, 1)
+	bw.writeBits(1, 1)
+	bw.writeBits(1, 8) // bt709 primaries
+	bw.writeBits(1, 8) // bt709 transfer (SDR)
+	bw.writeBits(1, 8) // bt709 matrix
+	bw.writeBits(1, 1)
+
+	spsNAL := append([]byte{0x67}, bw.buf...)
+	avcc := []byte{1, 100, 0, 40, 0xFF, 0xE1}
+	avcc = binary.BigEndian.AppendUint16(avcc, uint16(len(spsNAL)))
+	avcc = append(avcc, spsNAL...)
+	avcc = append(avcc, 0)
+	return avcc
+}
+
+func mp4Box(typ string, payload []byte) []byte {
+	out := make([]byte, 8+len(payload))
+	binary.BigEndian.PutUint32(out[0:4], uint32(len(out)))
+	copy(out[4:8], typ)
+	copy(out[8:], payload)
+	return out
+}
+
+func mp4FullBox(typ string, version byte, flags uint32, payload []byte) []byte {
+	body := make([]byte, 4+len(payload))
+	body[0] = version
+	body[1] = byte(flags >> 16)
+	body[2] = byte(flags >> 8)
+	body[3] = byte(flags)
+	copy(body[4:], payload)
+	return mp4Box(typ, body)
+}
+
+func buildTestESDS(asc []byte) []byte {
+	decSpec := append([]byte{0x05, byte(len(asc))}, asc...)
+	decCfgBody := append([]byte{0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, decSpec...)
+	decCfg := append([]byte{0x04, byte(len(decCfgBody))}, decCfgBody...)
+	esBody := append([]byte{0, 0, 0}, decCfg...)
+	es := append([]byte{0x03, byte(len(esBody))}, esBody...)
+	return append([]byte{0, 0, 0, 0}, es...)
+}
+
+func buildSyntheticMP4(durationMS uint32, padBytes int, withSub bool) []byte {
+	encodeLang := func(lang string) uint16 {
+		return uint16(lang[0]-0x60)<<10 | uint16(lang[1]-0x60)<<5 | uint16(lang[2]-0x60)
+	}
+
+	ftypPayload := append([]byte("isom"), 0, 0, 0, 0)
+	ftypPayload = append(ftypPayload, []byte("isom")...)
+	ftyp := mp4Box("ftyp", ftypPayload)
+
+	mvhdBody := make([]byte, 96)
+	binary.BigEndian.PutUint32(mvhdBody[8:12], 1000)
+	binary.BigEndian.PutUint32(mvhdBody[12:16], durationMS)
+	mvhd := mp4FullBox("mvhd", 0, 0, mvhdBody)
+
+	makeTKHD := func(trackID uint32, w, h uint16, enabled bool) []byte {
+		body := make([]byte, 80)
+		binary.BigEndian.PutUint32(body[8:12], trackID)
+		binary.BigEndian.PutUint32(body[16:20], durationMS)
+		binary.BigEndian.PutUint32(body[36:40], 0x00010000)
+		binary.BigEndian.PutUint32(body[52:56], 0x00010000)
+		binary.BigEndian.PutUint32(body[68:72], 0x40000000)
+		binary.BigEndian.PutUint32(body[72:76], uint32(w)<<16)
+		binary.BigEndian.PutUint32(body[76:80], uint32(h)<<16)
+		var flags uint32
+		if enabled {
+			flags = 3
+		}
+		return mp4FullBox("tkhd", 0, flags, body)
+	}
+	makeMDHD := func(ts, dur uint32, lang string) []byte {
+		body := make([]byte, 20)
+		binary.BigEndian.PutUint32(body[8:12], ts)
+		binary.BigEndian.PutUint32(body[12:16], dur)
+		binary.BigEndian.PutUint16(body[16:18], encodeLang(lang))
+		return mp4FullBox("mdhd", 0, 0, body)
+	}
+	makeHDLR := func(handler string) []byte {
+		body := make([]byte, 21)
+		copy(body[4:8], handler)
+		return mp4FullBox("hdlr", 0, 0, body)
+	}
+
+	avcc := buildTestH264AVCC(1920, 1080)
+	vEntry := make([]byte, 78)
+	binary.BigEndian.PutUint16(vEntry[24:26], 1920)
+	binary.BigEndian.PutUint16(vEntry[26:28], 1080)
+	vEntry = append(vEntry, mp4Box("avcC", avcc)...)
+	vSTSD := mp4FullBox("stsd", 0, 0, append([]byte{0, 0, 0, 1}, mp4Box("avc1", vEntry)...))
+	vTrak := mp4Box("trak", bytes.Join([][]byte{
+		makeTKHD(1, 1920, 1080, true),
+		mp4Box("mdia", bytes.Join([][]byte{
+			makeMDHD(90000, 900000, "und"),
+			makeHDLR("vide"),
+			mp4Box("minf", mp4Box("stbl", vSTSD)),
+		}, nil)),
+	}, nil))
+
+	asc := []byte{0x11, 0x90}
+	aEntry := make([]byte, 28)
+	binary.BigEndian.PutUint16(aEntry[16:18], 2)
+	binary.BigEndian.PutUint16(aEntry[18:20], 16)
+	binary.BigEndian.PutUint32(aEntry[24:28], 48000<<16)
+	aEntry = append(aEntry, mp4Box("esds", buildTestESDS(asc))...)
+	aSTSD := mp4FullBox("stsd", 0, 0, append([]byte{0, 0, 0, 1}, mp4Box("mp4a", aEntry)...))
+	aTrak := mp4Box("trak", bytes.Join([][]byte{
+		makeTKHD(2, 0, 0, true),
+		mp4Box("mdia", bytes.Join([][]byte{
+			makeMDHD(48000, 480000, "eng"),
+			makeHDLR("soun"),
+			mp4Box("minf", mp4Box("stbl", aSTSD)),
+		}, nil)),
+	}, nil))
+
+	moovParts := [][]byte{mvhd, vTrak, aTrak}
+	if withSub {
+		sSTSD := mp4FullBox("stsd", 0, 0, append([]byte{0, 0, 0, 1}, mp4Box("tx3g", make([]byte, 16))...))
+		sTrak := mp4Box("trak", bytes.Join([][]byte{
+			makeTKHD(3, 0, 0, false),
+			mp4Box("mdia", bytes.Join([][]byte{
+				makeMDHD(1000, durationMS, "eng"),
+				makeHDLR("sbtl"),
+				mp4Box("minf", mp4Box("stbl", sSTSD)),
+			}, nil)),
+		}, nil))
+		moovParts = append(moovParts, sTrak)
+	}
+
+	moov := mp4Box("moov", bytes.Join(moovParts, nil))
+	mdat := mp4Box("mdat", make([]byte, 512+padBytes))
+	return bytes.Join([][]byte{ftyp, moov, mdat}, nil)
+}
+
+func ebmlElem(id uint32, payload []byte) []byte {
+	var out []byte
+	switch {
+	case id <= 0xFF:
+		out = append(out, byte(id))
+	case id <= 0xFFFF:
+		out = binary.BigEndian.AppendUint16(out, uint16(id))
+	case id <= 0xFFFFFF:
+		out = append(out, byte(id>>16), byte(id>>8), byte(id))
+	default:
+		out = binary.BigEndian.AppendUint32(out, id)
+	}
+	v := uint64(len(payload))
+	switch {
+	case v < (1<<7)-1:
+		out = append(out, byte(v)|0x80)
+	case v < (1<<14)-1:
+		out = append(out, byte(v>>8)|0x40, byte(v))
+	default:
+		out = append(out, byte(v>>16)|0x20, byte(v>>8), byte(v))
+	}
+	return append(out, payload...)
+}
+
+func ebmlUint(id uint32, v uint64) []byte {
+	if v == 0 {
+		return ebmlElem(id, []byte{0})
+	}
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], v)
+	i := 0
+	for i < 7 && buf[i] == 0 {
+		i++
+	}
+	return ebmlElem(id, buf[i:])
+}
+
+func ebmlFloat64(id uint32, v float64) []byte {
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], math.Float64bits(v))
+	return ebmlElem(id, buf[:])
+}
+
+func buildSyntheticMKV(durationMS float64, width, height uint64, withSub bool) []byte {
+	hvcc := make([]byte, 23)
+	hvcc[0] = 1
+	hvcc[1] = 1 // Main
+	hvcc[12] = 150
+	hvcc[16] = 0xFD // 4:2:0
+	hvcc[17] = 0xF8 // 8-bit luma
+	hvcc[18] = 0xF8 // 8-bit chroma
+	hvcc[21] = 0xFF
+
+	ac3 := make([]byte, 32)
+	ac3[0], ac3[1] = 0x0b, 0x77
+	ac3[4] = 0x1c
+	ac3[5] = 8 << 3
+	ac3[6] = 0xe1
+
+	infoEl := ebmlElem(0x1549A966, append(
+		ebmlUint(0x2AD7B1, 1_000_000),
+		ebmlFloat64(0x4489, durationMS)...,
+	))
+
+	videoTrack := ebmlElem(0xAE, bytes.Join([][]byte{
+		ebmlUint(0xD7, 1),
+		ebmlUint(0x83, 1),
+		ebmlElem(0x86, []byte("V_MPEGH/ISO/HEVC")),
+		ebmlElem(0x63A2, hvcc),
+		ebmlElem(0xE0, bytes.Join([][]byte{
+			ebmlUint(0xB0, width),
+			ebmlUint(0xBA, height),
+			ebmlElem(0x55B0, bytes.Join([][]byte{
+				ebmlUint(0x55BB, 1),
+				ebmlUint(0x55BA, 1),
+				ebmlUint(0x55B1, 1),
+			}, nil)),
+		}, nil)),
+	}, nil))
+
+	audioTrack := ebmlElem(0xAE, bytes.Join([][]byte{
+		ebmlUint(0xD7, 2),
+		ebmlUint(0x83, 2),
+		ebmlElem(0x22B59C, []byte("eng")),
+		ebmlElem(0x86, []byte("A_AC3")),
+		ebmlElem(0xE1, append(ebmlFloat64(0xB5, 48000), ebmlUint(0x9F, 6)...)),
+	}, nil))
+
+	trackList := [][]byte{videoTrack, audioTrack}
+	if withSub {
+		subTrack := ebmlElem(0xAE, bytes.Join([][]byte{
+			ebmlUint(0xD7, 3),
+			ebmlUint(0x83, 0x11),
+			ebmlUint(0x88, 0),
+			ebmlUint(0x55AA, 1),
+			ebmlElem(0x536E, []byte("Signs")),
+			ebmlElem(0x22B59C, []byte("eng")),
+			ebmlElem(0x86, []byte("S_TEXT/ASS")),
+		}, nil))
+		trackList = append(trackList, subTrack)
+	}
+
+	tracksEl := ebmlElem(0x1654AE6B, bytes.Join(trackList, nil))
+	ac3Block := append([]byte{0x82, 0x00, 0x00, 0x80}, ac3...)
+	clusterEl := ebmlElem(0x1F43B675, append(
+		ebmlUint(0xE7, 0),
+		ebmlElem(0xA3, ac3Block)...,
+	))
+
+	return append(
+		ebmlElem(0x1A45DFA3, ebmlElem(0x4282, []byte("matroska"))),
+		ebmlElem(0x18538067, bytes.Join([][]byte{infoEl, tracksEl, clusterEl}, nil))...,
+	)
+}
+
+// --- Unit Tests ---
+
+func TestParsePathAndSidecars(t *testing.T) {
+	// Media and sidecar extension recognition.
+	for _, p := range []string{"a.mp4", "a.m4v", "a.mkv", "a.webm", "a.mov", "a.avi", "a.ts", "a.m2ts", "a.flac", "a.mp3", "a.ogg", "a.opus", "a.m4a"} {
+		if !IsMediaFile(p) {
+			t.Errorf("IsMediaFile(%q) = false, want true", p)
+		}
+	}
+	for _, p := range []string{"a.srt", "a.ass", "a.ssa", "a.vtt"} {
+		if !IsSubtitleSidecar(p) || !IsSidecarFile(p) {
+			t.Errorf("IsSubtitleSidecar(%q) = false, want true", p)
+		}
+	}
+	for _, p := range []string{"movie.nfo", "Dune (2024).goby.json"} {
+		if !IsMetadataSidecar(p) || !IsSidecarFile(p) {
+			t.Errorf("IsMetadataSidecar(%q) = false, want true", p)
+		}
+	}
+
+	// Multi-version movie grouping: 4K and 1080p must share the exact same CanonicalKey.
+	m4k := ParsePath(LibraryKindMovie, "Movies/Dune (2024)/Dune (2024) - 4K.mkv")
+	m1080 := ParsePath(LibraryKindMovie, "Movies/Dune (2024)/Dune (2024) - 1080p.mkv")
+	mRemux := ParsePath(LibraryKindMovie, "Movies/Dune (2024)/Dune (2024) [4K REMUX].mkv")
+
+	if m4k.Kind != ItemKindMovie || m4k.Title != "Dune" || m4k.ReleaseYear != 2024 || m4k.VersionLabel != "4K" {
+		t.Fatalf("unexpected m4k parse: %+v", m4k)
+	}
+	if m1080.VersionLabel != "1080p" || mRemux.VersionLabel != "4K REMUX" {
+		t.Fatalf("unexpected version labels: 1080p=%q remux=%q", m1080.VersionLabel, mRemux.VersionLabel)
+	}
+	if m4k.CanonicalKey != m1080.CanonicalKey || m4k.CanonicalKey != mRemux.CanonicalKey {
+		t.Fatalf("multi-version canonical keys differ: %q vs %q vs %q", m4k.CanonicalKey, m1080.CanonicalKey, mRemux.CanonicalKey)
+	}
+
+	// Multi-disc parts share CanonicalKey and default version label while incrementing PartIndex.
+	cd1 := ParsePath(LibraryKindMovie, "The Lord of the Rings (2001)/The Lord of the Rings (2001) - CD1.mkv")
+	cd2 := ParsePath(LibraryKindMovie, "The Lord of the Rings (2001)/The Lord of the Rings (2001) - Part 2.mkv")
+	if cd1.PartIndex != 1 || cd2.PartIndex != 2 {
+		t.Fatalf("unexpected part indices: cd1=%d cd2=%d", cd1.PartIndex, cd2.PartIndex)
+	}
+	if cd1.CanonicalKey != cd2.CanonicalKey || cd1.VersionLabel != DefaultVersionLabel || cd2.VersionLabel != DefaultVersionLabel {
+		t.Fatalf("multi-part grouping mismatch: cd1=%+v cd2=%+v", cd1, cd2)
+	}
+	if cd1.SortTitle != "Lord of the Rings" {
+		t.Fatalf("SortTitle = %q, want %q", cd1.SortTitle, "Lord of the Rings")
+	}
+
+	// Parent folder year inheritance and CJK title preservation.
+	inherited := ParsePath(LibraryKindMovie, "Interstellar (2014)/Interstellar - 4K.mkv")
+	if inherited.ReleaseYear != 2014 || inherited.Title != "Interstellar" || inherited.VersionLabel != "4K" {
+		t.Fatalf("unexpected inherited parse: %+v", inherited)
+	}
+	cjk := ParsePath(LibraryKindMovie, "千と千尋の神隠し (2001) - 1080p.mkv")
+	if cjk.Title != "千と千尋の神隠し" || cjk.ReleaseYear != 2001 || cjk.CanonicalKey != "movie:千と千尋の神隠し:2001" {
+		t.Fatalf("unexpected CJK parse: %+v", cjk)
+	}
+
+	// TV Series / Season / Episode parsing.
+	ep1 := ParsePath(LibraryKindTV, "Breaking Bad (2008)/Season 1/Breaking Bad - S01E01 - Pilot [4K].mkv")
+	ep1Alt := ParsePath(LibraryKindTV, "Breaking Bad (2008)/Season 1/Breaking Bad - S01E01 - Pilot [1080p].mp4")
+	ep2 := ParsePath(LibraryKindTV, "Breaking Bad (2008)/Season 1/Breaking Bad - S01E02 - Cat's in the Bag.mkv")
+	if ep1.Kind != ItemKindEpisode || ep1.SeriesTitle != "Breaking Bad" || ep1.SeasonNumber != 1 || ep1.EpisodeNumber != 1 || ep1.Title != "Pilot" || ep1.VersionLabel != "4K" {
+		t.Fatalf("unexpected ep1 parse: %+v", ep1)
+	}
+	if ep1.CanonicalKey != ep1Alt.CanonicalKey || ep1Alt.VersionLabel != "1080p" {
+		t.Fatalf("multi-version episode grouping mismatch: ep1=%+v ep1Alt=%+v", ep1, ep1Alt)
+	}
+	if ep1.SeriesCanonicalKey != ep2.SeriesCanonicalKey || ep1.SeasonCanonicalKey != ep2.SeasonCanonicalKey || ep2.EpisodeNumber != 2 {
+		t.Fatalf("episode hierarchy mismatch: ep1=%+v ep2=%+v", ep1, ep2)
+	}
+
+	// Subtitle sidecar language & forced/default flag parsing.
+	subInfo, ok := ParseSubtitleSidecar("Dune (2024)/Dune (2024) - 4K.mkv", "Dune (2024)/Dune (2024) - 4K.zh.forced.ass")
+	if !ok || subInfo.Codec != "ass" || subInfo.Language != "zh" || !subInfo.IsForced || subInfo.IsDefault {
+		t.Fatalf("unexpected subtitle sidecar parse: ok=%v info=%+v", ok, subInfo)
+	}
+	if _, ok := ParseSubtitleSidecar("Dune (2024)/Dune (2024) - 1080p.mkv", "Dune (2024)/Dune (2024) - 4K.zh.forced.ass"); ok {
+		t.Fatal("sidecar matched wrong movie version")
+	}
+}
+
+func TestScannerColdWarmDeltaAndMultiVersion(t *testing.T) {
+	ctx := context.Background()
+
+	movieBackend := storage.NewMemoryBackend()
+	tvBackend := storage.NewMemoryBackend()
+	repo := newMemoryRepo()
+	queue := jobs.NewMemoryQueue()
+	eventBus := bus.NewMemoryBus("test-node")
+	defer func() { _ = eventBus.Close() }()
+	fallback := &spyFallbackProber{}
+
+	// Subscribe to bus.TopicCatalogDelta to verify delta notifications.
+	var deltaMu sync.Mutex
+	var deltaEvents []CatalogDeltaEvent
+	unsub := eventBus.Subscribe(bus.TopicCatalogDelta, func(_ context.Context, ev bus.Event) {
+		var d CatalogDeltaEvent
+		if err := json.Unmarshal(ev.Payload, &d); err == nil {
+			deltaMu.Lock()
+			deltaEvents = append(deltaEvents, d)
+			deltaMu.Unlock()
+		}
+	})
+	defer unsub()
+
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC).UnixNano()
+
+	// Populate movie library: multi-version Dune (4K MKV + 1080p MP4) + sidecars + 2-part Matrix.
+	dune4k := buildSyntheticMKV(155_000, 3840, 2160, true)
+	dune1080 := buildSyntheticMP4(155_000, 0, false)
+	matrixCD1 := buildSyntheticMP4(68_000, 0, false)
+	matrixCD2 := buildSyntheticMP4(68_000, 64, false)
+
+	mustPut := func(b *storage.MemoryBackend, rel string, data []byte, mtime int64) {
+		t.Helper()
+		if err := b.Put(rel, data, mtime, ""); err != nil {
+			t.Fatalf("Put(%s): %v", rel, err)
+		}
+	}
+
+	mustPut(movieBackend, "Dune (2024)/Dune (2024) - 4K.mkv", dune4k, t0)
+	mustPut(movieBackend, "Dune (2024)/Dune (2024) - 1080p.mp4", dune1080, t0)
+	mustPut(movieBackend, "Dune (2024)/Dune (2024) - 4K.en.srt", []byte("1\n00:00:01,000 --> 00:00:02,000\nHello\n"), t0)
+	mustPut(movieBackend, "Dune (2024)/Dune (2024) - 4K.goby.json", []byte(`{"format_version":1}`), t0)
+	mustPut(movieBackend, "Matrix (1999)/Matrix (1999) - CD1.mp4", matrixCD1, t0)
+	mustPut(movieBackend, "Matrix (1999)/Matrix (1999) - CD2.mp4", matrixCD2, t0)
+
+	// Populate TV library: Andor S01E01 (MKV with embedded ASS) + S01E02 (MP4 with tx3g).
+	ep1Bytes := buildSyntheticMKV(42_000, 1920, 1080, true)
+	ep2Bytes := buildSyntheticMP4(44_000, 0, true)
+	mustPut(tvBackend, "Andor/Season 1/Andor - S01E01 - Kassa.mkv", ep1Bytes, t0)
+	mustPut(tvBackend, "Andor/Season 1/Andor - S01E02 - That Would Be Me.mp4", ep2Bytes, t0)
+
+	scanner := NewScanner(repo, queue, eventBus, fallback, ScannerConfig{
+		Workers:   4,
+		BatchSize: 64,
+	})
+
+	// --- 1. Cold scan (concurrent across both libraries) ---
+	coldStats, err := scanner.ScanLibraries(ctx, []LibraryTarget{
+		{LibraryID: 1, Kind: LibraryKindMovie, Backend: movieBackend},
+		{LibraryID: 2, Kind: LibraryKindTV, Backend: tvBackend},
+	})
+	if err != nil {
+		t.Fatalf("cold ScanLibraries failed: %v", err)
+	}
+
+	movieCold := coldStats[0]
+	tvCold := coldStats[1]
+
+	if movieCold.FilesVisited != 6 || movieCold.UnchangedSkipped != 0 || movieCold.ProbedNative != 4 || movieCold.ProbedFallback != 0 || movieCold.Upserted != 4 || movieCold.MarkedMissing != 0 {
+		t.Fatalf("unexpected movie cold stats: %+v", movieCold)
+	}
+	if tvCold.FilesVisited != 2 || tvCold.UnchangedSkipped != 0 || tvCold.ProbedNative != 2 || tvCold.ProbedFallback != 0 || tvCold.Upserted != 2 || tvCold.MarkedMissing != 0 {
+		t.Fatalf("unexpected tv cold stats: %+v", tvCold)
+	}
+	if fallback.calls.Load() != 0 {
+		t.Fatalf("expected 0 fallback probe invocations, got %d", fallback.calls.Load())
+	}
+
+	// Verify multi-version movie grouping: Dune (2024) has 1 catalog_item and 2 media_versions (4K & 1080p).
+	duneItem := repo.itemsByKey[dbScopedCanonicalKey(1, "movie:dune:2024")]
+	if duneItem == nil {
+		t.Fatal("missing canonical Dune (2024) catalog item")
+	}
+	duneVersions := repo.versionsByItem[duneItem.ID]
+	if len(duneVersions) != 2 {
+		t.Fatalf("Dune (2024) media_versions = %d, want 2", len(duneVersions))
+	}
+
+	// Verify multi-part Matrix (1999) has 1 catalog_item, 1 media_version, and 2 assets with part_index 1 and 2.
+	matrixItem := repo.itemsByKey[dbScopedCanonicalKey(1, "movie:matrix:1999")]
+	if matrixItem == nil {
+		t.Fatal("missing canonical Matrix (1999) catalog item")
+	}
+	if len(repo.versionsByItem[matrixItem.ID]) != 1 {
+		t.Fatalf("Matrix (1999) media_versions = %d, want 1", len(repo.versionsByItem[matrixItem.ID]))
+	}
+
+	// Verify sidecar subtitle attached to Dune 4K MKV.
+	dune4kAsset := repo.assetsByLibPath["1:Dune (2024)/Dune (2024) - 4K.mkv"]
+	if dune4kAsset == nil || len(dune4kAsset.SidecarSubtitles) != 1 || dune4kAsset.SidecarSubtitles[0] != "Dune (2024)/Dune (2024) - 4K.en.srt" {
+		t.Fatalf("unexpected Dune 4K sidecar subtitles: %+v", dune4kAsset)
+	}
+	if dune4kAsset.DurationMS != 155_000 {
+		t.Fatalf("Dune 4K DurationMS = %d, want 155000", dune4kAsset.DurationMS)
+	}
+
+	// Verify TV hierarchy: Series -> Season 1 -> S01E01 & S01E02.
+	seriesItem := repo.itemsByKey[dbScopedCanonicalKey(2, "series:andor")]
+	seasonItem := repo.itemsByKey[dbScopedCanonicalKey(2, "season:andor:s01")]
+	ep1Item := repo.itemsByKey[dbScopedCanonicalKey(2, "episode:andor:s01e01")]
+	ep2Item := repo.itemsByKey[dbScopedCanonicalKey(2, "episode:andor:s01e02")]
+	if seriesItem == nil || seasonItem == nil || ep1Item == nil || ep2Item == nil {
+		t.Fatalf("missing TV hierarchy items: series=%v season=%v ep1=%v ep2=%v", seriesItem, seasonItem, ep1Item, ep2Item)
+	}
+	if ord := repo.orderings[ep2Item.ID]; ord.SeriesID != seriesItem.ID || ord.ParentID != seasonItem.ID || ord.GroupNum != 1 || ord.ItemNum != 2 {
+		t.Fatalf("unexpected ep2 ordering: %+v", ord)
+	}
+
+	// Verify async jobs enqueued:
+	// MetadataImport: Dune (1, deduped across 2 versions), Matrix (1, deduped across 2 parts), Andor E1 (1), Andor E2 (1) = 4
+	// SubtitleExtract: Dune 4K (embedded ASS + sidecar SRT), Andor E1 (embedded ASS), Andor E2 (embedded tx3g) = 3
+	// Total = 7 jobs.
+	totalColdJobs := movieCold.JobsEnqueued + tvCold.JobsEnqueued
+	if totalColdJobs != 7 {
+		t.Fatalf("total cold JobsEnqueued = %d, want 7 (movie=%d tv=%d)", totalColdJobs, movieCold.JobsEnqueued, tvCold.JobsEnqueued)
+	}
+
+	var metaJobs, subJobs int
+	for {
+		j, err := queue.ClaimNext(ctx, "test-worker", []string{jobs.KindMetadataImport, jobs.KindSubtitleExtract}, time.Minute)
+		if err != nil {
+			t.Fatalf("ClaimNext: %v", err)
+		}
+		if j == nil {
+			break
+		}
+		switch j.Kind {
+		case jobs.KindMetadataImport:
+			metaJobs++
+		case jobs.KindSubtitleExtract:
+			subJobs++
+		}
+		_ = queue.Complete(ctx, j.ID, "test-worker")
+	}
+	if metaJobs != 4 || subJobs != 3 {
+		t.Fatalf("claimed jobs: metadata_import=%d subtitle_extract=%d, want 4 and 3", metaJobs, subJobs)
+	}
+
+	// Verify TopicCatalogDelta published for both libraries.
+	deltaMu.Lock()
+	coldDeltaCount := len(deltaEvents)
+	deltaEvents = nil
+	deltaMu.Unlock()
+	if coldDeltaCount != 2 {
+		t.Fatalf("cold TopicCatalogDelta events = %d, want 2", coldDeltaCount)
+	}
+
+	// --- 2. Warm no-change rescan ---
+	warmStats, err := scanner.ScanLibrary(ctx, LibraryTarget{
+		LibraryID: 1,
+		Kind:      LibraryKindMovie,
+		Backend:   movieBackend,
+	})
+	if err != nil {
+		t.Fatalf("warm ScanLibrary failed: %v", err)
+	}
+	if warmStats.FilesVisited != 6 || warmStats.UnchangedSkipped != 4 || warmStats.ProbedNative != 0 || warmStats.ProbedFallback != 0 || warmStats.Upserted != 0 || warmStats.MarkedMissing != 0 || warmStats.JobsEnqueued != 0 {
+		t.Fatalf("unexpected warm rescan stats: %+v", warmStats)
+	}
+	deltaMu.Lock()
+	warmDeltaCount := len(deltaEvents)
+	deltaMu.Unlock()
+	if warmDeltaCount != 0 {
+		t.Fatalf("expected 0 TopicCatalogDelta events on no-change warm rescan, got %d", warmDeltaCount)
+	}
+
+	// --- 3. Incremental delta rescan (1 new, 1 modified, 1 deleted) ---
+	t1 := t0 + int64(time.Minute)
+	// Add 1 new file.
+	mustPut(movieBackend, "Inception (2010)/Inception (2010) [4K REMUX].mkv", buildSyntheticMKV(148_000, 3840, 2160, true), t1)
+	// Modify 1 existing file (different size and mtime).
+	mustPut(movieBackend, "Dune (2024)/Dune (2024) - 1080p.mp4", buildSyntheticMP4(156_000, 256, true), t1)
+	// Delete 1 existing file.
+	if err := movieBackend.Delete("Dune (2024)/Dune (2024) - 4K.mkv"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	deltaStats, err := scanner.ScanLibrary(ctx, LibraryTarget{
+		LibraryID: 1,
+		Kind:      LibraryKindMovie,
+		Backend:   movieBackend,
+	})
+	if err != nil {
+		t.Fatalf("delta ScanLibrary failed: %v", err)
+	}
+
+	if deltaStats.UnchangedSkipped != 2 || deltaStats.ProbedNative != 2 || deltaStats.ProbedFallback != 0 || deltaStats.Upserted != 2 || deltaStats.MarkedMissing != 1 {
+		t.Fatalf("unexpected incremental delta stats: %+v", deltaStats)
+	}
+	if fallback.calls.Load() != 0 {
+		t.Fatalf("expected 0 fallback probes after delta scan, got %d", fallback.calls.Load())
+	}
+
+	// Deleted asset is marked missing, while canonical Dune catalog_item remains intact.
+	if a := repo.assetsByLibPath["1:Dune (2024)/Dune (2024) - 4K.mkv"]; a == nil || a.Status != "missing" {
+		t.Fatalf("deleted asset status = %+v, want missing", a)
+	}
+	if repo.itemsByKey[dbScopedCanonicalKey(1, "movie:dune:2024")] == nil {
+		t.Fatal("canonical Dune catalog_item was unexpectedly deleted")
+	}
+
+	// Modified asset bumped MediaRevision to 2.
+	if a := repo.assetsByLibPath["1:Dune (2024)/Dune (2024) - 1080p.mp4"]; a == nil || a.MediaRevision != 2 || a.DurationMS != 156_000 {
+		t.Fatalf("modified asset = %+v, want MediaRevision=2 DurationMS=156000", a)
+	}
+
+	// Verify TopicCatalogDelta published with exact delta counts.
+	deltaMu.Lock()
+	defer deltaMu.Unlock()
+	if len(deltaEvents) != 1 || deltaEvents[0].LibraryID != 1 || deltaEvents[0].Upserted != 2 || deltaEvents[0].MarkedMissing != 1 {
+		t.Fatalf("unexpected delta bus events: %+v", deltaEvents)
+	}
+	if deltaStats.JobsEnqueued != 4 {
+		// 2 MetadataImport (Inception + Dune) + 2 SubtitleExtract (Inception + modified Dune 1080p with sub)
+		t.Fatalf("delta JobsEnqueued = %d, want 4", deltaStats.JobsEnqueued)
+	}
+}
+
+func TestScannerFallbackProberAndBatchFlushing(t *testing.T) {
+	ctx := context.Background()
+	backend := storage.NewMemoryBackend()
+	repo := newMemoryRepo()
+	fallback := &spyFallbackProber{
+		facts: probe.AssetFacts{
+			Container:   "avi",
+			DurationMS:  95_000,
+			BitrateBPS:  1_200_000,
+			ProbeSource: "ffprobe",
+			Streams: []probe.StreamFacts{
+				{Index: 0, Kind: probe.KindVideo, Codec: "mpeg4", Width: 720, Height: 480},
+			},
+		},
+	}
+
+	t0 := time.Now().UnixNano()
+	// 4 native MP4s + 1 exotic AVI that forces FallbackProber.
+	for i := 1; i <= 4; i++ {
+		name := fmt.Sprintf("Movie %d (202%d).mp4", i, i)
+		if err := backend.Put(name, buildSyntheticMP4(uint32(10_000*i), 0, false), t0, ""); err != nil {
+			t.Fatalf("Put(%s): %v", name, err)
+		}
+	}
+	if err := backend.Put("Classic (1998).avi", []byte("RIFF\x00\x00\x00\x00AVI LISTstubpayload"), t0, ""); err != nil {
+		t.Fatalf("Put(avi): %v", err)
+	}
+
+	scanner := NewScanner(repo, nil, nil, fallback, ScannerConfig{
+		Workers:   2,
+		BatchSize: 2,
+	})
+	stats, err := scanner.ScanLibrary(ctx, LibraryTarget{
+		LibraryID: 9,
+		Kind:      LibraryKindMovie,
+		Backend:   backend,
+	})
+	if err != nil {
+		t.Fatalf("ScanLibrary failed: %v", err)
+	}
+
+	if stats.ProbedNative != 4 || stats.ProbedFallback != 1 || stats.Upserted != 5 {
+		t.Fatalf("unexpected stats: %+v", stats)
+	}
+	if fallback.calls.Load() != 1 {
+		t.Fatalf("fallback calls = %d, want 1", fallback.calls.Load())
+	}
+	// BatchSize=2 with 5 files -> 3 UpsertBatch calls (2, 2, 1).
+	if repo.upsertCalls != 3 {
+		t.Fatalf("UpsertBatch calls = %d (batchSizes=%v), want 3", repo.upsertCalls, repo.batchSizes)
+	}
+	if a := repo.assetsByLibPath["9:Classic (1998).avi"]; a == nil || a.ProbeSource != "ffprobe" || a.DurationMS != 95_000 {
+		t.Fatalf("unexpected fallback asset: %+v", a)
+	}
+}

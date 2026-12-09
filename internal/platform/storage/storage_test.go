@@ -1,0 +1,534 @@
+package storage
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestCleanRelPath(t *testing.T) {
+	valid := []struct {
+		in   string
+		want string
+	}{
+		{"a.mkv", "a.mkv"},
+		{"movies/foo.mkv", "movies/foo.mkv"},
+		{"movies/sub/bar.mkv", "movies/sub/bar.mkv"},
+		{"movies/", "movies"},
+		{"movies//sub///bar.mkv", "movies/sub/bar.mkv"},
+		{"./movies/bar.mkv", "movies/bar.mkv"},
+		{"movies/./bar.mkv", "movies/bar.mkv"},
+		{"a..b/c...mkv", "a..b/c...mkv"},
+	}
+	for _, tc := range valid {
+		got, err := CleanRelPath(tc.in)
+		if err != nil {
+			t.Errorf("CleanRelPath(%q) unexpected error: %v", tc.in, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("CleanRelPath(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	invalid := []string{
+		"",
+		".",
+		"./",
+		"./.",
+		"/",
+		"/etc/passwd",
+		"/movies/a.mkv",
+		`\movies\a.mkv`,
+		`movies\a.mkv`,
+		"..",
+		"../secret.mkv",
+		"movies/..",
+		"movies/../secret.mkv",
+		"movies/sub/../../secret.mkv",
+		"movies/bad\x00name.mkv",
+	}
+	for _, in := range invalid {
+		got, err := CleanRelPath(in)
+		if !errors.Is(err, ErrInvalidPath) {
+			t.Errorf("CleanRelPath(%q) = (%q, %v), want ErrInvalidPath", in, got, err)
+		}
+	}
+}
+
+func TestBackendConformance(t *testing.T) {
+	fixtures := map[string][]byte{
+		"a-b/file.mkv":        []byte("a-b-content"),
+		"a.txt":               []byte("dot-content"),
+		"a/file.mkv":          []byte("a-slash-content"),
+		"a0.mkv":              []byte("a0-content"),
+		"movies-2/other.mkv":  []byte("movies-dash-2"),
+		"movies/2024/one.mkv": []byte("0123456789abcdef"),
+		"movies/2025/two.mkv": []byte("hello-world-range-test"),
+		"movies2/extra.mkv":   []byte("movies2-extra"),
+		"tv/show/s01e01.mkv":  []byte("episode-one"),
+	}
+
+	t.Run("POSIX", func(t *testing.T) {
+		rootDir := t.TempDir()
+		baseTime := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+		for rel, content := range fixtures {
+			full := filepath.Join(rootDir, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", full, err)
+			}
+			if err := os.WriteFile(full, content, 0o644); err != nil {
+				t.Fatalf("write %s: %v", full, err)
+			}
+			if err := os.Chtimes(full, baseTime, baseTime); err != nil {
+				t.Fatalf("chtimes %s: %v", full, err)
+			}
+		}
+		b, err := NewPOSIXBackend(rootDir)
+		if err != nil {
+			t.Fatalf("NewPOSIXBackend: %v", err)
+		}
+		runBackendSuite(t, b, fixtures)
+	})
+
+	t.Run("Memory", func(t *testing.T) {
+		b := NewMemoryBackend()
+		mtime := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC).UnixNano()
+		for rel, content := range fixtures {
+			if err := b.Put(rel, content, mtime, "etag-"+rel); err != nil {
+				t.Fatalf("Put %s: %v", rel, err)
+			}
+		}
+		runBackendSuite(t, b, fixtures)
+	})
+}
+
+func runBackendSuite(t *testing.T, b Backend, fixtures map[string][]byte) {
+	t.Helper()
+	ctx := context.Background()
+
+	wantAll := make([]string, 0, len(fixtures))
+	for k := range fixtures {
+		wantAll = append(wantAll, k)
+	}
+	slices.Sort(wantAll)
+
+	// 1. Full paginated Walk with various page sizes (including exact divisor 3 and 1).
+	for _, pageSize := range []int{1, 2, 3, 4, 9, 100, 0} {
+		var got []string
+		cursor := ""
+		pages := 0
+		for {
+			page, err := b.Walk(ctx, "", cursor, pageSize)
+			if err != nil {
+				t.Fatalf("Walk(pageSize=%d, cursor=%q): %v", pageSize, cursor, err)
+			}
+			pages++
+			if pages > len(wantAll)+2 {
+				t.Fatalf("Walk(pageSize=%d) did not terminate", pageSize)
+			}
+			for _, e := range page.Entries {
+				if e.IsDir {
+					t.Errorf("Walk returned directory entry %+v", e)
+				}
+				if e.Size != int64(len(fixtures[e.RelPath])) {
+					t.Errorf("Walk entry %q size=%d, want %d", e.RelPath, e.Size, len(fixtures[e.RelPath]))
+				}
+				if e.MtimeNS == 0 {
+					t.Errorf("Walk entry %q has zero MtimeNS", e.RelPath)
+				}
+				got = append(got, e.RelPath)
+			}
+			if page.Done {
+				if page.NextCursor != "" {
+					t.Errorf("Walk Done=true returned non-empty NextCursor=%q", page.NextCursor)
+				}
+				break
+			}
+			if page.NextCursor == "" {
+				t.Fatalf("Walk Done=false returned empty NextCursor")
+			}
+			cursor = page.NextCursor
+		}
+		if !slices.Equal(got, wantAll) {
+			t.Fatalf("Walk(pageSize=%d) got %v, want %v", pageSize, got, wantAll)
+		}
+		if pageSize == 3 && pages != 3 {
+			t.Errorf("Walk(pageSize=3) took %d pages for 9 items, want exact 3", pages)
+		}
+		if pageSize == 9 && pages != 1 {
+			t.Errorf("Walk(pageSize=9) took %d pages for 9 items, want exact 1", pages)
+		}
+	}
+
+	// 2. Prefix filtering (ensuring "movies" does not match "movies-2" or "movies2").
+	for _, prefix := range []string{"movies", "movies/"} {
+		var got []string
+		cursor := ""
+		for {
+			page, err := b.Walk(ctx, prefix, cursor, 1)
+			if err != nil {
+				t.Fatalf("Walk(prefix=%q): %v", prefix, err)
+			}
+			for _, e := range page.Entries {
+				got = append(got, e.RelPath)
+			}
+			if page.Done {
+				break
+			}
+			cursor = page.NextCursor
+		}
+		want := []string{"movies/2024/one.mkv", "movies/2025/two.mkv"}
+		if !slices.Equal(got, want) {
+			t.Errorf("Walk(prefix=%q) = %v, want %v", prefix, got, want)
+		}
+	}
+
+	// Exact file prefix.
+	singlePage, err := b.Walk(ctx, "movies/2024/one.mkv", "", 10)
+	if err != nil {
+		t.Fatalf("Walk exact file prefix: %v", err)
+	}
+	if !singlePage.Done || len(singlePage.Entries) != 1 || singlePage.Entries[0].RelPath != "movies/2024/one.mkv" {
+		t.Errorf("Walk exact file prefix = %+v, want single entry", singlePage)
+	}
+
+	// Missing prefix returns empty Done page.
+	emptyPage, err := b.Walk(ctx, "nonexistent/prefix", "", 10)
+	if err != nil {
+		t.Fatalf("Walk missing prefix: %v", err)
+	}
+	if !emptyPage.Done || len(emptyPage.Entries) != 0 {
+		t.Errorf("Walk missing prefix = %+v, want empty done page", emptyPage)
+	}
+
+	// Invalid prefix is rejected.
+	if _, err := b.Walk(ctx, "../escape", "", 10); !errors.Is(err, ErrInvalidPath) {
+		t.Errorf("Walk traversal prefix err = %v, want ErrInvalidPath", err)
+	}
+
+	// 3. Stat tests.
+	entry, err := b.Stat(ctx, "movies/2024/one.mkv")
+	if err != nil {
+		t.Fatalf("Stat file: %v", err)
+	}
+	if entry.RelPath != "movies/2024/one.mkv" || entry.Size != 16 || entry.IsDir || entry.MtimeNS == 0 {
+		t.Errorf("Stat file got unexpected entry: %+v", entry)
+	}
+
+	dirEntry, err := b.Stat(ctx, "movies/2024")
+	if err != nil {
+		t.Fatalf("Stat dir: %v", err)
+	}
+	if dirEntry.RelPath != "movies/2024" || !dirEntry.IsDir {
+		t.Errorf("Stat dir got %+v, want IsDir=true", dirEntry)
+	}
+
+	if _, err := b.Stat(ctx, "movies/does-not-exist.mkv"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Stat missing err = %v, want ErrNotFound", err)
+	}
+	if _, err := b.Stat(ctx, "../etc/passwd"); !errors.Is(err, ErrInvalidPath) {
+		t.Errorf("Stat traversal err = %v, want ErrInvalidPath", err)
+	}
+
+	// 4. OpenRange tests: full, middle slice, tail (length=0, length=-1, length>remaining), EOF.
+	rangeCases := []struct {
+		name   string
+		offset int64
+		length int64
+		want   string
+	}{
+		{"full", 0, 0, "0123456789abcdef"},
+		{"middle", 4, 6, "456789"},
+		{"tail_zero_len", 10, 0, "abcdef"},
+		{"tail_neg_len", 10, -5, "abcdef"},
+		{"tail_over_len", 12, 100, "cdef"},
+		{"at_eof", 16, 10, ""},
+		{"past_eof", 100, 10, ""},
+	}
+	for _, tc := range rangeCases {
+		rc, err := b.OpenRange(ctx, "movies/2024/one.mkv", tc.offset, tc.length)
+		if err != nil {
+			t.Fatalf("OpenRange(%s): %v", tc.name, err)
+		}
+		got, readErr := io.ReadAll(rc)
+		closeErr := rc.Close()
+		if readErr != nil || closeErr != nil {
+			t.Fatalf("OpenRange(%s) read=%v close=%v", tc.name, readErr, closeErr)
+		}
+		if string(got) != tc.want {
+			t.Errorf("OpenRange(%s) = %q, want %q", tc.name, string(got), tc.want)
+		}
+	}
+
+	if _, err := b.OpenRange(ctx, "movies/2024/one.mkv", -1, 4); !errors.Is(err, ErrInvalidPath) {
+		t.Errorf("OpenRange negative offset err = %v, want ErrInvalidPath", err)
+	}
+	if _, err := b.OpenRange(ctx, "movies/2024", 0, 4); !errors.Is(err, ErrInvalidPath) {
+		t.Errorf("OpenRange dir err = %v, want ErrInvalidPath", err)
+	}
+	if _, err := b.OpenRange(ctx, "missing.mkv", 0, 4); !errors.Is(err, ErrNotFound) {
+		t.Errorf("OpenRange missing err = %v, want ErrNotFound", err)
+	}
+	if _, err := b.OpenRange(ctx, `movies\2024\one.mkv`, 0, 4); !errors.Is(err, ErrInvalidPath) {
+		t.Errorf("OpenRange backslash err = %v, want ErrInvalidPath", err)
+	}
+
+	// 5. OpenReaderAt tests (random access + concurrent ReadAt under -race).
+	ra, size, err := b.OpenReaderAt(ctx, "movies/2025/two.mkv")
+	if err != nil {
+		t.Fatalf("OpenReaderAt: %v", err)
+	}
+	wantFull := "hello-world-range-test"
+	if size != int64(len(wantFull)) {
+		t.Fatalf("OpenReaderAt size = %d, want %d", size, len(wantFull))
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			buf := make([]byte, 5)
+			n, err := ra.ReadAt(buf, 6)
+			if err != nil || n != 5 || string(buf) != "world" {
+				t.Errorf("ReadAt middle got (%q, %d, %v), want (\"world\", 5, nil)", string(buf[:n]), n, err)
+			}
+			tail := make([]byte, 10)
+			n, err = ra.ReadAt(tail, int64(len(wantFull)-4))
+			if !errors.Is(err, io.EOF) || n != 4 || string(tail[:n]) != "test" {
+				t.Errorf("ReadAt tail got (%q, %d, %v), want (\"test\", 4, io.EOF)", string(tail[:n]), n, err)
+			}
+		}()
+	}
+	wg.Wait()
+	if err := ra.Close(); err != nil {
+		t.Fatalf("ReaderAt Close: %v", err)
+	}
+
+	if _, _, err := b.OpenReaderAt(ctx, "movies"); !errors.Is(err, ErrInvalidPath) {
+		t.Errorf("OpenReaderAt dir err = %v, want ErrInvalidPath", err)
+	}
+	if _, _, err := b.OpenReaderAt(ctx, "missing.mkv"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("OpenReaderAt missing err = %v, want ErrNotFound", err)
+	}
+	if _, _, err := b.OpenReaderAt(ctx, "/abs/path.mkv"); !errors.Is(err, ErrInvalidPath) {
+		t.Errorf("OpenReaderAt abs err = %v, want ErrInvalidPath", err)
+	}
+
+	// 6. Context cancellation.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := b.Walk(canceledCtx, "", "", 10); !errors.Is(err, context.Canceled) {
+		t.Errorf("Walk canceled err = %v, want context.Canceled", err)
+	}
+	if _, err := b.Stat(canceledCtx, "a.txt"); !errors.Is(err, context.Canceled) {
+		t.Errorf("Stat canceled err = %v, want context.Canceled", err)
+	}
+	if _, err := b.OpenRange(canceledCtx, "a.txt", 0, 0); !errors.Is(err, context.Canceled) {
+		t.Errorf("OpenRange canceled err = %v, want context.Canceled", err)
+	}
+	if _, _, err := b.OpenReaderAt(canceledCtx, "a.txt"); !errors.Is(err, context.Canceled) {
+		t.Errorf("OpenReaderAt canceled err = %v, want context.Canceled", err)
+	}
+
+	// 7. Close behavior.
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatalf("second Close should be idempotent, got: %v", err)
+	}
+	if _, err := b.Stat(ctx, "a.txt"); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("Stat after Close err = %v, want os.ErrClosed", err)
+	}
+	if _, err := b.Walk(ctx, "", "", 10); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("Walk after Close err = %v, want os.ErrClosed", err)
+	}
+}
+
+func TestPOSIXBackendSymlinkConfinement(t *testing.T) {
+	baseDir := t.TempDir()
+	outsideDir := filepath.Join(baseDir, "outside")
+	rootDir := filepath.Join(baseDir, "media-root")
+
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatalf("mkdir outside: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(rootDir, "movies"), 0o755); err != nil {
+		t.Fatalf("mkdir root: %v", err)
+	}
+
+	secretFile := filepath.Join(outsideDir, "secret.mkv")
+	if err := os.WriteFile(secretFile, []byte("top-secret-outside"), 0o644); err != nil {
+		t.Fatalf("write secret: %v", err)
+	}
+	validFile := filepath.Join(rootDir, "movies", "legit.mkv")
+	if err := os.WriteFile(validFile, []byte("legit-movie-bytes"), 0o644); err != nil {
+		t.Fatalf("write legit: %v", err)
+	}
+
+	// Escaping symlinks (relative file, absolute file, relative dir).
+	if err := os.Symlink(filepath.Join("..", "outside", "secret.mkv"), filepath.Join(rootDir, "escape_rel.mkv")); err != nil {
+		t.Fatalf("symlink rel: %v", err)
+	}
+	if err := os.Symlink(secretFile, filepath.Join(rootDir, "escape_abs.mkv")); err != nil {
+		t.Fatalf("symlink abs: %v", err)
+	}
+	if err := os.Symlink(filepath.Join("..", "outside"), filepath.Join(rootDir, "escape_dir")); err != nil {
+		t.Fatalf("symlink dir: %v", err)
+	}
+	// Dangling symlink inside root.
+	if err := os.Symlink("movies/does-not-exist.mkv", filepath.Join(rootDir, "dangling.mkv")); err != nil {
+		t.Fatalf("symlink dangling: %v", err)
+	}
+	// Valid in-root file symlink.
+	if err := os.Symlink("movies/legit.mkv", filepath.Join(rootDir, "alias.mkv")); err != nil {
+		t.Fatalf("symlink alias: %v", err)
+	}
+	// Cyclic in-root directory symlink.
+	if err := os.Symlink("..", filepath.Join(rootDir, "movies", "loop")); err != nil {
+		t.Fatalf("symlink loop: %v", err)
+	}
+
+	b, err := NewPOSIXBackend(rootDir)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer func() { _ = b.Close() }()
+
+	ctx := context.Background()
+
+	// Escaping paths must be rejected with ErrOutsideRoot.
+	escapePaths := []string{
+		"escape_rel.mkv",
+		"escape_abs.mkv",
+		"escape_dir",
+		"escape_dir/secret.mkv",
+	}
+	for _, p := range escapePaths {
+		if _, err := b.Stat(ctx, p); !errors.Is(err, ErrOutsideRoot) {
+			t.Errorf("Stat(%q) err = %v, want ErrOutsideRoot", p, err)
+		}
+		if _, err := b.OpenRange(ctx, p, 0, 10); !errors.Is(err, ErrOutsideRoot) {
+			t.Errorf("OpenRange(%q) err = %v, want ErrOutsideRoot", p, err)
+		}
+		if _, _, err := b.OpenReaderAt(ctx, p); !errors.Is(err, ErrOutsideRoot) {
+			t.Errorf("OpenReaderAt(%q) err = %v, want ErrOutsideRoot", p, err)
+		}
+	}
+	if _, err := b.Walk(ctx, "escape_dir", "", 10); !errors.Is(err, ErrOutsideRoot) {
+		t.Errorf("Walk(prefix=escape_dir) err = %v, want ErrOutsideRoot", err)
+	}
+
+	// Valid in-root symlink works.
+	rc, err := b.OpenRange(ctx, "alias.mkv", 0, 0)
+	if err != nil {
+		t.Fatalf("OpenRange(alias.mkv): %v", err)
+	}
+	data, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil || string(data) != "legit-movie-bytes" {
+		t.Fatalf("OpenRange(alias.mkv) = (%q, %v), want legit-movie-bytes", string(data), err)
+	}
+
+	// Walk skips escaping, dangling, and cyclic symlinks cleanly without error.
+	var got []string
+	cursor := ""
+	for {
+		page, err := b.Walk(ctx, "", cursor, 1)
+		if err != nil {
+			t.Fatalf("Walk with symlinks failed: %v", err)
+		}
+		for _, e := range page.Entries {
+			got = append(got, e.RelPath)
+		}
+		if page.Done {
+			break
+		}
+		cursor = page.NextCursor
+	}
+	want := []string{"alias.mkv", "movies/legit.mkv"}
+	if !slices.Equal(got, want) {
+		t.Errorf("Walk with symlinks = %v, want %v", got, want)
+	}
+}
+
+func TestMemoryBackendMutationAndConcurrency(t *testing.T) {
+	ctx := context.Background()
+	b, err := NewMemoryBackendFromMap(map[string][]byte{
+		"a/one.mkv": []byte("one"),
+		"b/two.mkv": []byte("two"),
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer func() { _ = b.Close() }()
+
+	// Defensive copy on Put.
+	src := []byte("original")
+	if err := b.Put("c/three.mkv", src, 12345, "etag-3"); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	src[0] = 'X'
+
+	st, err := b.Stat(ctx, "c/three.mkv")
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if st.ETag != "etag-3" || st.MtimeNS != 12345 || st.Size != 8 {
+		t.Errorf("Stat metadata mismatch: %+v", st)
+	}
+
+	rc, err := b.OpenRange(ctx, "c/three.mkv", 0, 0)
+	if err != nil {
+		t.Fatalf("OpenRange: %v", err)
+	}
+	got, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	if !bytes.Equal(got, []byte("original")) {
+		t.Errorf("Put did not defensively clone input: got %q", string(got))
+	}
+
+	// Delete removes entry.
+	if err := b.Delete("b/two.mkv"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if _, err := b.Stat(ctx, "b/two.mkv"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Stat after Delete err = %v, want ErrNotFound", err)
+	}
+
+	// Concurrent reads and writes under -race.
+	var wg sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				if id%2 == 0 {
+					_ = b.Put("concurrent/file.mkv", []byte("payload-data"), int64(i+1), "etag")
+				} else {
+					_, _ = b.Walk(ctx, "", "", 2)
+					_, _ = b.Stat(ctx, "concurrent/file.mkv")
+					if r, err := b.OpenRange(ctx, "concurrent/file.mkv", 0, 7); err == nil {
+						_, _ = io.ReadAll(r)
+						_ = r.Close()
+					}
+					if ra, sz, err := b.OpenReaderAt(ctx, "concurrent/file.mkv"); err == nil && sz > 0 {
+						buf := make([]byte, 4)
+						_, _ = ra.ReadAt(buf, 0)
+						_ = ra.Close()
+					}
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}

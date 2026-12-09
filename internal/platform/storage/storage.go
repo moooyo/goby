@@ -1,0 +1,128 @@
+package storage
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"path"
+	"strings"
+)
+
+// DefaultWalkPageSize is used by Backend.Walk when pageSize <= 0.
+const DefaultWalkPageSize = 1000
+
+var (
+	// ErrNotFound is returned when the requested relative path does not exist.
+	ErrNotFound = errors.New("storage: not found")
+	// ErrInvalidPath is returned when a path is malformed, empty, absolute,
+	// contains backslashes, or attempts parent-directory traversal.
+	ErrInvalidPath = errors.New("storage: invalid path")
+	// ErrOutsideRoot is returned when a path or symbolic link resolves outside
+	// the storage root.
+	ErrOutsideRoot = errors.New("storage: path escapes root")
+)
+
+// FileEntry describes a file or directory within a read-only storage root.
+type FileEntry struct {
+	RelPath string `json:"rel_path"`
+	Size    int64  `json:"size"`
+	MtimeNS int64  `json:"mtime_ns"`
+	ETag    string `json:"etag,omitempty"`
+	IsDir   bool   `json:"is_dir,omitempty"`
+}
+
+// WalkPage is a single deterministic lexical-order page returned by Backend.Walk.
+type WalkPage struct {
+	Entries    []FileEntry
+	NextCursor string
+	Done       bool
+}
+
+// ReaderAtCloser combines io.ReaderAt and io.Closer for zero-copy random access
+// by pure-Go media parsers (kernel/probe, kernel/cmaf).
+type ReaderAtCloser interface {
+	io.ReaderAt
+	io.Closer
+}
+
+// Backend defines the read-only media storage primitives shared across POSIX,
+// in-memory, and future remote object/network backends (S3, WebDAV).
+type Backend interface {
+	// Walk enumerates regular files in deterministic UTF-8 lexical order of
+	// slash-normalized RelPath. When prefix is non-empty, only entries matching
+	// prefix or residing beneath prefix/ are returned. When cursor is non-empty,
+	// only entries with RelPath > cursor are returned.
+	Walk(ctx context.Context, prefix, cursor string, pageSize int) (WalkPage, error)
+
+	// Stat returns metadata for the file or directory at relPath.
+	Stat(ctx context.Context, relPath string) (FileEntry, error)
+
+	// OpenRange opens a read-only stream starting at byte offset. When
+	// length <= 0, the stream reads through EOF. If offset >= file size,
+	// an empty reader returning io.EOF is returned without error.
+	OpenRange(ctx context.Context, relPath string, offset, length int64) (io.ReadCloser, error)
+
+	// OpenReaderAt opens a random-access reader and returns the file size in bytes.
+	OpenReaderAt(ctx context.Context, relPath string) (ReaderAtCloser, int64, error)
+
+	// Close releases resources held by the backend.
+	Close() error
+}
+
+// CleanRelPath validates and slash-normalizes a storage-relative path.
+// It rejects empty paths, NUL bytes, absolute paths, backslashes, root dots,
+// and any ".." path traversal segments.
+func CleanRelPath(p string) (string, error) {
+	if p == "" {
+		return "", fmt.Errorf("%w: empty path", ErrInvalidPath)
+	}
+	if strings.ContainsRune(p, 0) {
+		return "", fmt.Errorf("%w: path contains NUL byte", ErrInvalidPath)
+	}
+	if strings.ContainsRune(p, '\\') {
+		return "", fmt.Errorf("%w: path contains backslash", ErrInvalidPath)
+	}
+	if strings.HasPrefix(p, "/") {
+		return "", fmt.Errorf("%w: absolute path %q", ErrInvalidPath, p)
+	}
+	for seg := range strings.SplitSeq(p, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("%w: traversal segment in %q", ErrInvalidPath, p)
+		}
+	}
+	cleaned := path.Clean(p)
+	if cleaned == "" || cleaned == "." || cleaned == ".." ||
+		strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+		return "", fmt.Errorf("%w: invalid path %q", ErrInvalidPath, p)
+	}
+	return cleaned, nil
+}
+
+// cleanWalkPrefix validates an optional Walk prefix. An empty prefix means the
+// storage root itself.
+func cleanWalkPrefix(prefix string) (string, error) {
+	if prefix == "" {
+		return "", nil
+	}
+	return CleanRelPath(prefix)
+}
+
+func normalizePageSize(pageSize int) int {
+	if pageSize <= 0 {
+		return DefaultWalkPageSize
+	}
+	return pageSize
+}
+
+func matchesPrefix(relPath, prefix string) bool {
+	if prefix == "" {
+		return true
+	}
+	if relPath == prefix {
+		return true
+	}
+	return len(relPath) > len(prefix) &&
+		strings.HasPrefix(relPath, prefix) &&
+		relPath[len(prefix)] == '/'
+}

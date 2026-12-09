@@ -1,0 +1,333 @@
+package jobs
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// PGQueue implements Queue over PostgreSQL 17 using FOR UPDATE SKIP LOCKED on
+// the dedicated background connection pool.
+type PGQueue struct {
+	pool *pgxpool.Pool
+}
+
+// NewPGQueue creates a PostgreSQL-backed distributed job queue.
+func NewPGQueue(pool *pgxpool.Pool) *PGQueue {
+	return &PGQueue{pool: pool}
+}
+
+// Enqueue inserts a job unless an active (queued/running) job with the same
+// (kind, resource_key) already exists.
+func (q *PGQueue) Enqueue(ctx context.Context, req EnqueueRequest) (int64, bool, error) {
+	if req.Kind == "" || req.ResourceKey == "" {
+		return 0, false, errors.New("jobs: kind and resource_key are required")
+	}
+	if req.Priority == 0 {
+		req.Priority = 100
+	}
+	if req.MaxAttempts <= 0 {
+		req.MaxAttempts = 5
+	}
+	runAfter := req.RunAfter
+	if runAfter.IsZero() {
+		runAfter = time.Now().UTC()
+	}
+	payload := json.RawMessage(`{}`)
+	if req.Payload != nil {
+		raw, err := json.Marshal(req.Payload)
+		if err != nil {
+			return 0, false, err
+		}
+		payload = raw
+	}
+
+	var id int64
+	err := q.pool.QueryRow(ctx, `
+		INSERT INTO jobs (kind, resource_key, priority, payload, max_attempts, run_after)
+		VALUES ($1, $2, $3, $4::jsonb, $5, $6)
+		ON CONFLICT (kind, resource_key) WHERE state IN ('queued', 'running')
+		DO NOTHING
+		RETURNING id`,
+		req.Kind, req.ResourceKey, req.Priority, string(payload), req.MaxAttempts, runAfter,
+	).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return id, true, nil
+}
+
+// ClaimNext atomically claims the highest-priority runnable job using SKIP LOCKED.
+func (q *PGQueue) ClaimNext(ctx context.Context, workerID string, kinds []string, lease time.Duration) (*Job, error) {
+	if len(kinds) == 0 {
+		return nil, nil
+	}
+	leaseUntil := time.Now().UTC().Add(lease)
+	var j Job
+	var payloadBytes []byte
+	err := q.pool.QueryRow(ctx, `
+		WITH next_job AS (
+			SELECT id
+			FROM jobs
+			WHERE state = 'queued'
+			  AND kind = ANY($1::text[])
+			  AND run_after <= now()
+			ORDER BY priority ASC, run_after ASC, id ASC
+			FOR UPDATE SKIP LOCKED
+			LIMIT 1
+		)
+		UPDATE jobs j
+		SET state = 'running',
+		    attempts = j.attempts + 1,
+		    lease_owner = $2,
+		    lease_until = $3,
+		    updated_at = now()
+		FROM next_job
+		WHERE j.id = next_job.id
+		RETURNING j.id, j.kind, j.resource_key, j.priority, j.state, j.payload,
+		          j.attempts, j.max_attempts, j.run_after, j.lease_owner,
+		          j.lease_until, j.last_error, j.created_at, j.updated_at`,
+		kinds, workerID, leaseUntil,
+	).Scan(
+		&j.ID, &j.Kind, &j.ResourceKey, &j.Priority, &j.State, &payloadBytes,
+		&j.Attempts, &j.MaxAttempts, &j.RunAfter, &j.LeaseOwner,
+		&j.LeaseUntil, &j.LastError, &j.CreatedAt, &j.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	j.Payload = payloadBytes
+	return &j, nil
+}
+
+// ExtendLease renews the worker's lease on a running job.
+func (q *PGQueue) ExtendLease(ctx context.Context, jobID int64, workerID string, lease time.Duration) error {
+	_, err := q.pool.Exec(ctx, `
+		UPDATE jobs
+		SET lease_until = $3, updated_at = now()
+		WHERE id = $1 AND state = 'running' AND lease_owner = $2`,
+		jobID, workerID, time.Now().UTC().Add(lease),
+	)
+	return err
+}
+
+// Complete marks a running job as done.
+func (q *PGQueue) Complete(ctx context.Context, jobID int64, workerID string) error {
+	_, err := q.pool.Exec(ctx, `
+		UPDATE jobs
+		SET state = 'done', lease_owner = '', lease_until = NULL, updated_at = now()
+		WHERE id = $1 AND state = 'running' AND lease_owner = $2`,
+		jobID, workerID,
+	)
+	return err
+}
+
+// Fail records an error and either requeues with backoff or transitions to failed.
+func (q *PGQueue) Fail(ctx context.Context, jobID int64, workerID string, errMsg string, retryAfter time.Duration) error {
+	_, err := q.pool.Exec(ctx, `
+		UPDATE jobs
+		SET state = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'queued' END,
+		    run_after = CASE WHEN attempts >= max_attempts THEN run_after ELSE $4 END,
+		    lease_owner = '',
+		    lease_until = NULL,
+		    last_error = $3,
+		    updated_at = now()
+		WHERE id = $1 AND state = 'running' AND lease_owner = $2`,
+		jobID, workerID, errMsg, time.Now().UTC().Add(retryAfter),
+	)
+	return err
+}
+
+// ReclaimExpired returns expired running jobs back to queued state.
+func (q *PGQueue) ReclaimExpired(ctx context.Context) (int64, error) {
+	tag, err := q.pool.Exec(ctx, `
+		UPDATE jobs
+		SET state = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'queued' END,
+		    lease_owner = '',
+		    lease_until = NULL,
+		    last_error = 'lease expired',
+		    updated_at = now()
+		WHERE state = 'running' AND lease_until IS NOT NULL AND lease_until < now()`)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
+// MemoryQueue is an in-memory Queue implementation for unit and multi-node tests.
+type MemoryQueue struct {
+	mu     sync.Mutex
+	nextID int64
+	jobs   map[int64]*Job
+}
+
+// NewMemoryQueue creates a thread-safe in-memory job queue.
+func NewMemoryQueue() *MemoryQueue {
+	return &MemoryQueue{jobs: make(map[int64]*Job)}
+}
+
+func (m *MemoryQueue) Enqueue(_ context.Context, req EnqueueRequest) (int64, bool, error) {
+	if req.Kind == "" || req.ResourceKey == "" {
+		return 0, false, errors.New("jobs: kind and resource_key are required")
+	}
+	if req.Priority == 0 {
+		req.Priority = 100
+	}
+	if req.MaxAttempts <= 0 {
+		req.MaxAttempts = 5
+	}
+	runAfter := req.RunAfter
+	if runAfter.IsZero() {
+		runAfter = time.Now().UTC()
+	}
+	payload := json.RawMessage(`{}`)
+	if req.Payload != nil {
+		raw, err := json.Marshal(req.Payload)
+		if err != nil {
+			return 0, false, err
+		}
+		payload = raw
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, existing := range m.jobs {
+		if existing.Kind == req.Kind && existing.ResourceKey == req.ResourceKey &&
+			(existing.State == StateQueued || existing.State == StateRunning) {
+			return existing.ID, false, nil
+		}
+	}
+	m.nextID++
+	now := time.Now().UTC()
+	m.jobs[m.nextID] = &Job{
+		ID:          m.nextID,
+		Kind:        req.Kind,
+		ResourceKey: req.ResourceKey,
+		Priority:    req.Priority,
+		State:       StateQueued,
+		Payload:     payload,
+		MaxAttempts: req.MaxAttempts,
+		RunAfter:    runAfter,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	return m.nextID, true, nil
+}
+
+func (m *MemoryQueue) ClaimNext(_ context.Context, workerID string, kinds []string, lease time.Duration) (*Job, error) {
+	kindSet := make(map[string]struct{}, len(kinds))
+	for _, k := range kinds {
+		kindSet[k] = struct{}{}
+	}
+	now := time.Now().UTC()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	candidates := make([]*Job, 0)
+	for _, j := range m.jobs {
+		if j.State != StateQueued {
+			continue
+		}
+		if _, ok := kindSet[j.Kind]; !ok {
+			continue
+		}
+		if j.RunAfter.After(now) {
+			continue
+		}
+		candidates = append(candidates, j)
+	}
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].Priority != candidates[j].Priority {
+			return candidates[i].Priority < candidates[j].Priority
+		}
+		if !candidates[i].RunAfter.Equal(candidates[j].RunAfter) {
+			return candidates[i].RunAfter.Before(candidates[j].RunAfter)
+		}
+		return candidates[i].ID < candidates[j].ID
+	})
+	picked := candidates[0]
+	picked.State = StateRunning
+	picked.Attempts++
+	picked.LeaseOwner = workerID
+	picked.LeaseUntil = now.Add(lease)
+	picked.UpdatedAt = now
+	cp := *picked
+	return &cp, nil
+}
+
+func (m *MemoryQueue) ExtendLease(_ context.Context, jobID int64, workerID string, lease time.Duration) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if j := m.jobs[jobID]; j != nil && j.State == StateRunning && j.LeaseOwner == workerID {
+		j.LeaseUntil = time.Now().UTC().Add(lease)
+		j.UpdatedAt = time.Now().UTC()
+	}
+	return nil
+}
+
+func (m *MemoryQueue) Complete(_ context.Context, jobID int64, workerID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if j := m.jobs[jobID]; j != nil && j.State == StateRunning && j.LeaseOwner == workerID {
+		j.State = StateDone
+		j.LeaseOwner = ""
+		j.LeaseUntil = time.Time{}
+		j.UpdatedAt = time.Now().UTC()
+	}
+	return nil
+}
+
+func (m *MemoryQueue) Fail(_ context.Context, jobID int64, workerID string, errMsg string, retryAfter time.Duration) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if j := m.jobs[jobID]; j != nil && j.State == StateRunning && j.LeaseOwner == workerID {
+		if j.Attempts >= j.MaxAttempts {
+			j.State = StateFailed
+		} else {
+			j.State = StateQueued
+			j.RunAfter = time.Now().UTC().Add(retryAfter)
+		}
+		j.LeaseOwner = ""
+		j.LeaseUntil = time.Time{}
+		j.LastError = errMsg
+		j.UpdatedAt = time.Now().UTC()
+	}
+	return nil
+}
+
+func (m *MemoryQueue) ReclaimExpired(_ context.Context) (int64, error) {
+	now := time.Now().UTC()
+	var count int64
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, j := range m.jobs {
+		if j.State == StateRunning && !j.LeaseUntil.IsZero() && j.LeaseUntil.Before(now) {
+			if j.Attempts >= j.MaxAttempts {
+				j.State = StateFailed
+			} else {
+				j.State = StateQueued
+			}
+			j.LeaseOwner = ""
+			j.LeaseUntil = time.Time{}
+			j.LastError = "lease expired"
+			j.UpdatedAt = now
+			count++
+		}
+	}
+	return count, nil
+}

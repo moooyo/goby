@@ -1,0 +1,133 @@
+package blob
+
+import (
+	"context"
+	"errors"
+	"io"
+	"time"
+)
+
+// DefaultMaxBlobBytes is the default per-blob size cap (128 MiB).
+const DefaultMaxBlobBytes int64 = 128 << 20
+
+var (
+	// ErrNotFound is returned when a requested blob key does not exist.
+	ErrNotFound = errors.New("blob: not found")
+	// ErrInvalidKey is returned when a key is not a 64-character lowercase SHA-256 hex digest.
+	ErrInvalidKey = errors.New("blob: invalid key")
+	// ErrTooLarge is returned when a blob stream exceeds the configured MaxBlobBytes limit.
+	ErrTooLarge = errors.New("blob: size exceeds limit")
+)
+
+// BlobInfo describes a single content-addressed blob stored in a Store.
+type BlobInfo struct {
+	Key     string
+	Size    int64
+	ModTime time.Time
+}
+
+// Store persists immutable content-addressed blobs keyed by lowercase SHA-256 hex digest.
+type Store interface {
+	// Put streams r into the store, computes its SHA-256 hex key, deduplicates identical
+	// content, and commits atomically before returning.
+	Put(ctx context.Context, r io.Reader) (key string, size int64, err error)
+	// Get opens a blob for reading and returns its reader and byte size.
+	Get(ctx context.Context, key string) (io.ReadCloser, int64, error)
+	// Stat returns metadata for a single blob.
+	Stat(ctx context.Context, key string) (BlobInfo, error)
+	// Delete removes a single blob by key.
+	Delete(ctx context.Context, key string) error
+	// Walk visits every committed blob in the store until fn returns a non-nil error.
+	Walk(ctx context.Context, fn func(BlobInfo) error) error
+}
+
+// Config holds optional settings for Store implementations.
+type Config struct {
+	// MaxBlobBytes bounds the maximum size accepted by Put.
+	// Defaults to DefaultMaxBlobBytes (128 MiB) when <= 0.
+	MaxBlobBytes int64
+	// Now returns the current wall clock time. Defaults to time.Now when nil.
+	Now func() time.Time
+}
+
+// Option customizes a Store implementation.
+type Option func(*Config)
+
+// WithMaxBlobBytes sets the maximum allowed blob size in bytes.
+func WithMaxBlobBytes(maxBytes int64) Option {
+	return func(cfg *Config) {
+		cfg.MaxBlobBytes = maxBytes
+	}
+}
+
+// WithClock overrides the time source used by a Store (primarily for deterministic tests).
+func WithClock(now func() time.Time) Option {
+	return func(cfg *Config) {
+		cfg.Now = now
+	}
+}
+
+func resolveConfig(opts []Option) Config {
+	cfg := Config{
+		MaxBlobBytes: DefaultMaxBlobBytes,
+		Now:          time.Now,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	if cfg.MaxBlobBytes <= 0 {
+		cfg.MaxBlobBytes = DefaultMaxBlobBytes
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	return cfg
+}
+
+// IsValidKey reports whether key is an exact 64-character lowercase hexadecimal SHA-256 digest.
+func IsValidKey(key string) bool {
+	if len(key) != 64 {
+		return false
+	}
+	for i := 0; i < 64; i++ {
+		c := key[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// copyWithContextAndLimit copies src into dst while checking ctx cancellation and
+// enforcing a hard maxBytes ceiling.
+func copyWithContextAndLimit(ctx context.Context, dst io.Writer, src io.Reader, maxBytes int64) (int64, error) {
+	buf := make([]byte, 32*1024)
+	var total int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		n, rerr := src.Read(buf)
+		if n > 0 {
+			if int64(n) > maxBytes-total {
+				return total, ErrTooLarge
+			}
+			nw, werr := dst.Write(buf[:n])
+			total += int64(nw)
+			if werr != nil {
+				return total, werr
+			}
+			if nw != n {
+				return total, io.ErrShortWrite
+			}
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				return total, nil
+			}
+			return total, rerr
+		}
+	}
+}

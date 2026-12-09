@@ -1,0 +1,310 @@
+package catalog
+
+import (
+	"errors"
+	"strings"
+)
+
+// Standard domain errors returned by the catalog package.
+var (
+	ErrNotFound  = errors.New("catalog: item not found")
+	ErrForbidden = errors.New("catalog: access denied")
+)
+
+// ItemKind identifies the canonical type of a catalog item.
+type ItemKind string
+
+const (
+	KindMovie   ItemKind = "movie"
+	KindSeries  ItemKind = "series"
+	KindSeason  ItemKind = "season"
+	KindEpisode ItemKind = "episode"
+	KindAlbum   ItemKind = "album"
+	KindTrack   ItemKind = "track"
+	KindOther   ItemKind = "other"
+)
+
+// IsPlayable reports whether items of this kind represent directly playable media.
+func (k ItemKind) IsPlayable() bool {
+	switch k {
+	case KindMovie, KindEpisode, KindTrack, KindOther:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsContainer reports whether items of this kind aggregate child items in the Euler-Tour tree.
+func (k ItemKind) IsContainer() bool {
+	switch k {
+	case KindSeries, KindSeason, KindAlbum:
+		return true
+	default:
+		return false
+	}
+}
+
+// LibraryKind identifies the top-level media class of a library.
+type LibraryKind string
+
+const (
+	LibraryKindMovie LibraryKind = "movie"
+	LibraryKindTV    LibraryKind = "tv"
+	LibraryKindMusic LibraryKind = "music"
+	LibraryKindMixed LibraryKind = "mixed"
+)
+
+// OrderingScheme identifies a switchable display ordering for episodic or grouped works.
+type OrderingScheme string
+
+const (
+	OrderingAired    OrderingScheme = "aired"
+	OrderingDVD      OrderingScheme = "dvd"
+	OrderingAbsolute OrderingScheme = "absolute"
+	OrderingCustom   OrderingScheme = "custom"
+)
+
+// SortField identifies a deterministic sort order supported by pre-sorted CQRS shards
+// and normalized PostgreSQL 17 indexes.
+type SortField string
+
+const (
+	SortBySortTitle       SortField = "sort_title"
+	SortByAddedAt         SortField = "added_at"
+	SortByPremiereDate    SortField = "premiere_date"
+	SortByCommunityRating SortField = "community_rating"
+)
+
+// UserItemSummary holds per-user playstate and computed container progress.
+// All timestamps and durations are in milliseconds.
+type UserItemSummary struct {
+	Watched        bool    `json:"watched"`
+	PositionMS     int64   `json:"position_ms"`
+	PlayCount      int32   `json:"play_count"`
+	Favorite       bool    `json:"favorite"`
+	LastPlayedUnix int64   `json:"last_played_unix"` // Unix timestamp in milliseconds
+	UnplayedCount  int32   `json:"unplayed_count"`
+	PlayedPercent  float32 `json:"played_percent"`
+}
+
+// ItemSummary is the compact, protocol-neutral CQRS-resident item projection.
+// All timestamps and durations are in milliseconds.
+type ItemSummary struct {
+	ID              int64           `json:"id"`
+	LibraryID       int64           `json:"library_id"`
+	Kind            ItemKind        `json:"kind"`
+	Title           string          `json:"title"`
+	SortTitle       string          `json:"sort_title"`
+	OriginalTitle   string          `json:"original_title,omitempty"`
+	ReleaseYear     int16           `json:"release_year,omitempty"`
+	PremiereDate    string          `json:"premiere_date,omitempty"` // ISO-8601 date YYYY-MM-DD
+	ParentalRating  int16           `json:"parental_rating,omitempty"`
+	CommunityRating float32         `json:"community_rating,omitempty"`
+	AddedAtUnix     int64           `json:"added_at_unix"` // Unix timestamp in milliseconds
+	PosterBlobKey   string          `json:"poster_blob_key,omitempty"`
+	BackdropBlobKey string          `json:"backdrop_blob_key,omitempty"`
+	DurationMS      int64           `json:"duration_ms,omitempty"`
+	SeriesID        int64           `json:"series_id,omitempty"`
+	ParentID        int64           `json:"parent_id,omitempty"`
+	GroupNum        int32           `json:"group_num,omitempty"`
+	ItemNum         int32           `json:"item_num,omitempty"`
+	Tags            []string        `json:"tags,omitempty"`
+	UserState       UserItemSummary `json:"user_state"`
+}
+
+// MediaStream describes an individual video, audio, or subtitle stream within a MediaAsset.
+type MediaStream struct {
+	AssetID       int64  `json:"asset_id"`
+	StreamIndex   int32  `json:"stream_index"`
+	Kind          string `json:"kind"` // video, audio, subtitle
+	Codec         string `json:"codec"`
+	Profile       string `json:"profile,omitempty"`
+	BitDepth      int16  `json:"bit_depth,omitempty"`
+	Chroma        string `json:"chroma,omitempty"`
+	Width         int32  `json:"width,omitempty"`
+	Height        int32  `json:"height,omitempty"`
+	ColorSpace    string `json:"color_space,omitempty"`
+	ColorTransfer string `json:"color_transfer,omitempty"`
+	DVProfile     int16  `json:"dv_profile,omitempty"`
+	Channels      int16  `json:"channels,omitempty"`
+	ChannelLayout string `json:"channel_layout,omitempty"`
+	SampleRate    int32  `json:"sample_rate,omitempty"`
+	Language      string `json:"language,omitempty"`
+	Title         string `json:"title,omitempty"`
+	IsDefault     bool   `json:"is_default,omitempty"`
+	IsForced      bool   `json:"is_forced,omitempty"`
+	IsExternal    bool   `json:"is_external,omitempty"`
+	BlobKey       string `json:"blob_key,omitempty"`
+}
+
+// MediaAsset describes a physical media file belonging to a MediaVersion.
+type MediaAsset struct {
+	ID            int64         `json:"id"`
+	VersionID     int64         `json:"version_id"`
+	PartIndex     int32         `json:"part_index"`
+	LibraryID     int64         `json:"library_id"`
+	RelPath       string        `json:"rel_path"`
+	FileSize      int64         `json:"file_size"`
+	MtimeNS       int64         `json:"mtime_ns"`
+	Fingerprint   string        `json:"fingerprint,omitempty"`
+	Container     string        `json:"container,omitempty"`
+	DurationMS    int64         `json:"duration_ms"`
+	BitrateBPS    int64         `json:"bitrate_bps"`
+	MediaRevision int32         `json:"media_revision"`
+	Status        string        `json:"status"`
+	ProbeSource   string        `json:"probe_source"`
+	Streams       []MediaStream `json:"streams,omitempty"`
+}
+
+// MediaVersion represents one playable edition/quality variant of a catalog item.
+type MediaVersion struct {
+	ID        int64        `json:"id"`
+	ItemID    int64        `json:"item_id"`
+	Label     string       `json:"label"`
+	IsDefault bool         `json:"is_default"`
+	Assets    []MediaAsset `json:"assets,omitempty"`
+}
+
+// EntityCredit links a person, studio, network, genre, or tag entity to a catalog item.
+type EntityCredit struct {
+	EntityID      int64  `json:"entity_id"`
+	Kind          string `json:"kind"` // person, genre, studio, network, tag
+	Name          string `json:"name"`
+	Role          string `json:"role,omitempty"`
+	CharacterName string `json:"character_name,omitempty"`
+	SortOrder     int32  `json:"sort_order"`
+	ImageBlobKey  string `json:"image_blob_key,omitempty"`
+}
+
+// MediaMarker marks a timed segment (intro, credits, chapter, recap) in milliseconds.
+type MediaMarker struct {
+	AssetID int64  `json:"asset_id"`
+	Kind    string `json:"kind"` // intro, credits, chapter, recap
+	StartMS int64  `json:"start_ms"`
+	EndMS   int64  `json:"end_ms"`
+	Title   string `json:"title,omitempty"`
+	Source  string `json:"source,omitempty"`
+}
+
+// ItemDetail extends ItemSummary with on-demand hydrated rich metadata, media streams,
+// entity credits, and timed markers.
+type ItemDetail struct {
+	ItemSummary
+	Overview    string             `json:"overview,omitempty"`
+	Tagline     string             `json:"tagline,omitempty"`
+	Genres      []string           `json:"genres,omitempty"`
+	Tags        []string           `json:"tags,omitempty"`
+	Studios     []string           `json:"studios,omitempty"`
+	ExternalIDs map[string]string  `json:"external_ids,omitempty"`
+	Ratings     map[string]float32 `json:"ratings,omitempty"`
+	Versions    []MediaVersion     `json:"versions,omitempty"`
+	Entities    []EntityCredit     `json:"entities,omitempty"`
+	Markers     []MediaMarker      `json:"markers,omitempty"`
+}
+
+// LibraryView is the compact representation of a library for navigation views.
+type LibraryView struct {
+	ID              int64          `json:"id"`
+	Name            string         `json:"name"`
+	Kind            LibraryKind    `json:"kind"`
+	ItemCount       int            `json:"item_count"`
+	DefaultOrdering OrderingScheme `json:"default_ordering,omitempty"`
+}
+
+// LibraryShardData is the snapshot payload returned by Repository.LoadLibraryShard
+// to build or atomically replace a single library's CQRS shard.
+type LibraryShardData struct {
+	Library LibraryView
+	Items   []ItemSummary
+}
+
+// UserAccess captures the normalized RBAC policy evaluated on every catalog read.
+type UserAccess struct {
+	UserID            int64
+	AllowedLibraries  map[int64]struct{}
+	AllLibraries      bool
+	MaxParentalRating *int16
+	BlockedTags       []string
+}
+
+// AllowsLibrary reports whether the user may access the given library.
+func (a UserAccess) AllowsLibrary(libraryID int64) bool {
+	if a.AllLibraries {
+		return true
+	}
+	_, ok := a.AllowedLibraries[libraryID]
+	return ok
+}
+
+// HasItemFilters reports whether parental rating or tag restrictions are active.
+func (a UserAccess) HasItemFilters() bool {
+	return a.MaxParentalRating != nil || len(a.BlockedTags) > 0
+}
+
+// AllowsItem reports whether the user is permitted to view the given item.
+func (a UserAccess) AllowsItem(item *ItemSummary) bool {
+	if item == nil {
+		return false
+	}
+	if !a.AllowsLibrary(item.LibraryID) {
+		return false
+	}
+	if a.MaxParentalRating != nil && item.ParentalRating > *a.MaxParentalRating {
+		return false
+	}
+	if len(a.BlockedTags) > 0 && len(item.Tags) > 0 {
+		for _, tag := range item.Tags {
+			for _, blocked := range a.BlockedTags {
+				if strings.EqualFold(tag, blocked) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+// AllowsTags reports whether a tag list passes the user's blocked-tag policy.
+func (a UserAccess) AllowsTags(tags []string) bool {
+	if len(a.BlockedTags) == 0 || len(tags) == 0 {
+		return true
+	}
+	for _, tag := range tags {
+		for _, blocked := range a.BlockedTags {
+			if strings.EqualFold(tag, blocked) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// HomeResult aggregates home-screen sections in a protocol-neutral shape.
+// Both Resume and NextUp populate UserState.LastPlayedUnix so protocol adapters
+// such as compat/plex can O(k)-merge them into a unified Continue Watching hub.
+type HomeResult struct {
+	Views  []LibraryView `json:"views"`
+	Resume []ItemSummary `json:"resume"`
+	NextUp []ItemSummary `json:"next_up"`
+	Latest []ItemSummary `json:"latest"`
+}
+
+// LongTailFilter specifies arbitrary multi-facet filters routed to PostgreSQL 17.
+type LongTailFilter struct {
+	LibraryIDs []int64
+	Kinds      []ItemKind
+	Genres     []string
+	Tags       []string
+	EntityID   int64
+	YearMin    *int16
+	YearMax    *int16
+	Codec      string
+	MinHeight  int32
+	MaxHeight  int32
+	Watched    *bool
+	Favorite   *bool
+	SortBy     SortField
+	Desc       bool
+	Offset     int
+	Limit      int
+}

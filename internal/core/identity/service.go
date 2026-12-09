@@ -1,0 +1,534 @@
+package identity
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/crypto/bcrypt"
+
+	"github.com/moooyo/goby/internal/kernel/ticket"
+	"github.com/moooyo/goby/internal/platform/bus"
+)
+
+const (
+	// DefaultSessionTTL is used when Authenticate is called with ttl <= 0.
+	DefaultSessionTTL = 30 * 24 * time.Hour
+
+	// DefaultRevocationTTL exceeds ticket.MaxTTL so every active in-flight media
+	// capability ticket is covered until natural expiration.
+	DefaultRevocationTTL = ticket.MaxTTL + time.Minute
+
+	// DefaultProtocol is stored on auth_sessions when no protocol is specified.
+	DefaultProtocol = "native"
+
+	sessionTokenBytes    = 32
+	touchSessionInterval = time.Minute
+)
+
+// Repository defines persistence operations for users, normalized library grants,
+// authentication sessions, and durable revocations.
+type Repository interface {
+	CreateUser(ctx context.Context, user User) (User, error)
+	GetUser(ctx context.Context, userID int64) (User, error)
+	GetUserByUsername(ctx context.Context, username string) (User, error)
+	ListUsers(ctx context.Context) ([]User, error)
+	UpdateUserPolicy(ctx context.Context, userID int64, update PolicyUpdate, now time.Time) (User, error)
+	SetUserDisabled(ctx context.Context, userID int64, disabled bool, now time.Time) error
+
+	CreateSession(ctx context.Context, session Session, tokenHash []byte) (Session, error)
+	GetSessionByTokenHash(ctx context.Context, tokenHash []byte) (Session, User, error)
+	CountActiveSessions(ctx context.Context, userID int64, now time.Time) (int, error)
+	TouchSession(ctx context.Context, sessionID int64, seenAt time.Time) error
+	RevokeSession(ctx context.Context, sessionID int64, revokedAt time.Time) error
+
+	RecordRevocation(ctx context.Context, entry RevocationEntry) error
+	ListActiveRevocations(ctx context.Context, now time.Time) ([]RevocationEntry, error)
+	PruneRevocations(ctx context.Context, now time.Time) (int64, error)
+}
+
+// Option customizes a Service instance.
+type Option func(*Service)
+
+// WithBcryptCost sets the bcrypt work factor used when hashing new passwords.
+func WithBcryptCost(cost int) Option {
+	return func(s *Service) {
+		if cost >= bcrypt.MinCost && cost <= bcrypt.MaxCost {
+			s.bcryptCost = cost
+		}
+	}
+}
+
+// WithRevocationTTL sets how long emitted revocation entries remain active.
+func WithRevocationTTL(ttl time.Duration) Option {
+	return func(s *Service) {
+		if ttl > 0 {
+			s.revocationTTL = ttl
+		}
+	}
+}
+
+// WithClock injects a custom clock function, primarily for deterministic tests.
+func WithClock(nowFn func() time.Time) Option {
+	return func(s *Service) {
+		if nowFn != nil {
+			s.now = nowFn
+		}
+	}
+}
+
+// WithRevocationCache injects a pre-constructed RevocationCache.
+func WithRevocationCache(cache *RevocationCache) Option {
+	return func(s *Service) {
+		if cache != nil {
+			s.revocations = cache
+		}
+	}
+}
+
+// Service coordinates protocol-neutral identity management, session auth,
+// normalized RBAC policy updates, and cluster-wide revocation broadcasts.
+type Service struct {
+	repo          Repository
+	bus           bus.Bus
+	revocations   *RevocationCache
+	bcryptCost    int
+	revocationTTL time.Duration
+	now           func() time.Time
+
+	unsubOnce sync.Once
+	unsub     func()
+}
+
+// NewService constructs a Service wired to repo and optional eventBus.
+// When eventBus is non-nil, the service's RevocationCache immediately subscribes
+// to bus.TopicRevocation. Call Close to detach the subscription.
+func NewService(repo Repository, eventBus bus.Bus, opts ...Option) *Service {
+	s := &Service{
+		repo:          repo,
+		bus:           eventBus,
+		revocations:   NewRevocationCache(),
+		bcryptCost:    bcrypt.DefaultCost,
+		revocationTTL: DefaultRevocationTTL,
+		now:           func() time.Time { return time.Now().UTC() },
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	if s.bus != nil {
+		s.unsub = s.revocations.Subscribe(s.bus)
+	}
+	return s
+}
+
+// Close detaches any event-bus subscriptions owned by the service.
+func (s *Service) Close() error {
+	s.unsubOnce.Do(func() {
+		if s.unsub != nil {
+			s.unsub()
+		}
+	})
+	return nil
+}
+
+// RevocationCache returns the in-memory revocation table checked on hot media
+// capability ticket verification.
+func (s *Service) RevocationCache() *RevocationCache {
+	return s.revocations
+}
+
+// WarmRevocations loads all currently active durable revocations into memory.
+func (s *Service) WarmRevocations(ctx context.Context) error {
+	entries, err := s.repo.ListActiveRevocations(ctx, s.now().UTC())
+	if err != nil {
+		return err
+	}
+	s.revocations.LoadSnapshot(entries)
+	return nil
+}
+
+// CreateUser validates input, hashes the password with bcrypt, and persists the
+// new user together with any explicit library grants.
+func (s *Service) CreateUser(ctx context.Context, input CreateUserInput) (User, error) {
+	username := strings.TrimSpace(input.Username)
+	if username == "" {
+		return User{}, fmt.Errorf("identity: username must not be empty")
+	}
+	if input.Password == "" {
+		return User{}, fmt.Errorf("identity: password must not be empty")
+	}
+	role := input.Role
+	if role == "" {
+		role = RoleUser
+	}
+	if !role.Valid() {
+		return User{}, fmt.Errorf("identity: invalid role %q", role)
+	}
+	if input.MaxBitrateBPS < 0 {
+		return User{}, fmt.Errorf("identity: max_bitrate_bps must be >= 0")
+	}
+	if input.MaxActiveSessions < 0 {
+		return User{}, fmt.Errorf("identity: max_active_sessions must be >= 0")
+	}
+
+	hash, err := bcrypt.GenerateFromPassword([]byte(input.Password), s.bcryptCost)
+	if err != nil {
+		return User{}, fmt.Errorf("identity: hash password: %w", err)
+	}
+
+	allowTranscode := true
+	if input.AllowTranscode != nil {
+		allowTranscode = *input.AllowTranscode
+	}
+
+	now := s.now().UTC()
+	u := User{
+		Username:          username,
+		PasswordHash:      string(hash),
+		Role:              role,
+		Disabled:          input.Disabled,
+		MaxParentalRating: cloneInt16Ptr(input.MaxParentalRating),
+		BlockedTags:       normalizeTags(input.BlockedTags),
+		MaxBitrateBPS:     input.MaxBitrateBPS,
+		MaxActiveSessions: input.MaxActiveSessions,
+		AllowTranscode:    allowTranscode,
+		AllowDownload:     input.AllowDownload,
+		UIPrefs:           cloneMapOrEmpty(input.UIPrefs),
+		PolicyVersion:     1,
+		AllowedLibraries:  normalizeLibraryIDs(input.AllowedLibraries),
+		CreatedAt:         now,
+		UpdatedAt:         now,
+	}
+	return s.repo.CreateUser(ctx, u)
+}
+
+// GetUser fetches a single user and its normalized library grants by ID.
+func (s *Service) GetUser(ctx context.Context, userID int64) (User, error) {
+	if userID <= 0 {
+		return User{}, ErrNotFound
+	}
+	return s.repo.GetUser(ctx, userID)
+}
+
+// GetUserByUsername fetches a single user and its normalized library grants by username.
+func (s *Service) GetUserByUsername(ctx context.Context, username string) (User, error) {
+	username = strings.TrimSpace(username)
+	if username == "" {
+		return User{}, ErrNotFound
+	}
+	return s.repo.GetUserByUsername(ctx, username)
+}
+
+// ListUsers returns all users ordered by ID ascending.
+func (s *Service) ListUsers(ctx context.Context) ([]User, error) {
+	return s.repo.ListUsers(ctx)
+}
+
+// UpdateUserPolicy updates normalized RBAC/playback policy attributes, atomically
+// increments policy_version, persists a policy revocation entry, and broadcasts
+// it over bus.TopicRevocation so peer nodes invalidate stale tickets immediately.
+func (s *Service) UpdateUserPolicy(ctx context.Context, userID int64, update PolicyUpdate) (User, error) {
+	if userID <= 0 {
+		return User{}, ErrNotFound
+	}
+	if err := validatePolicyUpdate(update); err != nil {
+		return User{}, err
+	}
+
+	now := s.now().UTC()
+	updated, err := s.repo.UpdateUserPolicy(ctx, userID, update, now)
+	if err != nil {
+		return User{}, err
+	}
+
+	entry := RevocationEntry{
+		Scope:     RevocationPolicy,
+		TargetID:  updated.ID,
+		MinEpoch:  updated.PolicyVersion,
+		ExpiresAt: now.Add(s.revocationTTL),
+	}
+	if err := s.recordAndBroadcastRevocation(ctx, entry); err != nil {
+		return updated, err
+	}
+	return updated, nil
+}
+
+// DisableUser disables the user account, persists a user-scoped revocation entry,
+// and broadcasts it over bus.TopicRevocation.
+func (s *Service) DisableUser(ctx context.Context, userID int64) error {
+	if userID <= 0 {
+		return ErrNotFound
+	}
+	now := s.now().UTC()
+	if err := s.repo.SetUserDisabled(ctx, userID, true, now); err != nil {
+		return err
+	}
+
+	entry := RevocationEntry{
+		Scope:     RevocationUser,
+		TargetID:  userID,
+		ExpiresAt: now.Add(s.revocationTTL),
+	}
+	return s.recordAndBroadcastRevocation(ctx, entry)
+}
+
+// Authenticate verifies username and password via bcrypt, enforces disabled and
+// max_active_sessions policies, creates an auth_sessions row storing only the
+// SHA-256 hash of the bearer token, and returns the raw token and Principal.
+func (s *Service) Authenticate(
+	ctx context.Context,
+	username, password, clientName, deviceID, protocol string,
+	ttl time.Duration,
+) (string, Principal, error) {
+	username = strings.TrimSpace(username)
+	if username == "" || password == "" {
+		return "", Principal{}, ErrUnauthorized
+	}
+
+	user, err := s.repo.GetUserByUsername(ctx, username)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return "", Principal{}, ErrUnauthorized
+		}
+		return "", Principal{}, err
+	}
+
+	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password)); err != nil {
+		return "", Principal{}, ErrUnauthorized
+	}
+	if user.Disabled {
+		return "", Principal{}, ErrDisabled
+	}
+
+	now := s.now().UTC()
+	if user.MaxActiveSessions > 0 {
+		active, err := s.repo.CountActiveSessions(ctx, user.ID, now)
+		if err != nil {
+			return "", Principal{}, err
+		}
+		if active >= user.MaxActiveSessions {
+			return "", Principal{}, ErrForbidden
+		}
+	}
+
+	rawToken, tokenHash, err := generateSessionToken()
+	if err != nil {
+		return "", Principal{}, fmt.Errorf("identity: generate token: %w", err)
+	}
+	if ttl <= 0 {
+		ttl = DefaultSessionTTL
+	}
+	protocol = strings.TrimSpace(protocol)
+	if protocol == "" {
+		protocol = DefaultProtocol
+	}
+
+	sess, err := s.repo.CreateSession(ctx, Session{
+		UserID:     user.ID,
+		ClientName: clientName,
+		DeviceID:   deviceID,
+		Protocol:   protocol,
+		ExpiresAt:  now.Add(ttl),
+		LastSeenAt: now,
+		CreatedAt:  now,
+	}, tokenHash)
+	if err != nil {
+		return "", Principal{}, err
+	}
+
+	return rawToken, Principal{
+		User:       user,
+		SessionID:  sess.ID,
+		Protocol:   sess.Protocol,
+		DeviceID:   sess.DeviceID,
+		ClientName: sess.ClientName,
+	}, nil
+}
+
+// ResolveToken hashes rawToken with SHA-256 and resolves the active Principal,
+// rejecting unknown, revoked, or expired sessions as well as disabled users.
+func (s *Service) ResolveToken(ctx context.Context, rawToken string) (Principal, error) {
+	if rawToken == "" {
+		return Principal{}, ErrUnauthorized
+	}
+	sum := sha256.Sum256([]byte(rawToken))
+	sess, user, err := s.repo.GetSessionByTokenHash(ctx, sum[:])
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return Principal{}, ErrUnauthorized
+		}
+		return Principal{}, err
+	}
+
+	now := s.now().UTC()
+	if sess.RevokedAt != nil || !sess.ExpiresAt.After(now) {
+		return Principal{}, ErrUnauthorized
+	}
+	if user.Disabled {
+		return Principal{}, ErrDisabled
+	}
+
+	if now.Sub(sess.LastSeenAt) >= touchSessionInterval {
+		_ = s.repo.TouchSession(ctx, sess.ID, now)
+	}
+
+	return Principal{
+		User:       user,
+		SessionID:  sess.ID,
+		Protocol:   sess.Protocol,
+		DeviceID:   sess.DeviceID,
+		ClientName: sess.ClientName,
+	}, nil
+}
+
+// RevokeSession marks the session revoked in storage, persists a session-scoped
+// revocation entry, and broadcasts it over bus.TopicRevocation.
+func (s *Service) RevokeSession(ctx context.Context, sessionID int64) error {
+	if sessionID <= 0 {
+		return ErrNotFound
+	}
+	now := s.now().UTC()
+	if err := s.repo.RevokeSession(ctx, sessionID, now); err != nil {
+		return err
+	}
+
+	entry := RevocationEntry{
+		Scope:     RevocationSession,
+		TargetID:  sessionID,
+		ExpiresAt: now.Add(s.revocationTTL),
+	}
+	return s.recordAndBroadcastRevocation(ctx, entry)
+}
+
+func (s *Service) recordAndBroadcastRevocation(ctx context.Context, entry RevocationEntry) error {
+	if err := s.repo.RecordRevocation(ctx, entry); err != nil {
+		return err
+	}
+	// Apply locally right away so read-your-writes holds even without a bus.
+	s.revocations.Record(entry)
+	if s.bus != nil {
+		if err := s.bus.Publish(ctx, bus.TopicRevocation, entry); err != nil {
+			return fmt.Errorf("identity: broadcast revocation: %w", err)
+		}
+	}
+	return nil
+}
+
+func generateSessionToken() (rawToken string, tokenHash []byte, err error) {
+	buf := make([]byte, sessionTokenBytes)
+	if _, err := rand.Read(buf); err != nil {
+		return "", nil, err
+	}
+	raw := base64.RawURLEncoding.EncodeToString(buf)
+	sum := sha256.Sum256([]byte(raw))
+	return raw, sum[:], nil
+}
+
+func validatePolicyUpdate(update PolicyUpdate) error {
+	if update.Role != nil && !update.Role.Valid() {
+		return fmt.Errorf("identity: invalid role %q", *update.Role)
+	}
+	if update.MaxBitrateBPS != nil && *update.MaxBitrateBPS < 0 {
+		return fmt.Errorf("identity: max_bitrate_bps must be >= 0")
+	}
+	if update.MaxActiveSessions != nil && *update.MaxActiveSessions < 0 {
+		return fmt.Errorf("identity: max_active_sessions must be >= 0")
+	}
+	return nil
+}
+
+func applyPolicyUpdate(user *User, update PolicyUpdate) {
+	if update.Role != nil {
+		user.Role = *update.Role
+	}
+	if update.ClearMaxParental {
+		user.MaxParentalRating = nil
+	} else if update.MaxParentalRating != nil {
+		v := *update.MaxParentalRating
+		user.MaxParentalRating = &v
+	}
+	if update.BlockedTags != nil {
+		user.BlockedTags = normalizeTags(*update.BlockedTags)
+	}
+	if update.MaxBitrateBPS != nil {
+		user.MaxBitrateBPS = *update.MaxBitrateBPS
+	}
+	if update.MaxActiveSessions != nil {
+		user.MaxActiveSessions = *update.MaxActiveSessions
+	}
+	if update.AllowTranscode != nil {
+		user.AllowTranscode = *update.AllowTranscode
+	}
+	if update.AllowDownload != nil {
+		user.AllowDownload = *update.AllowDownload
+	}
+	if update.UIPrefs != nil {
+		user.UIPrefs = cloneMapOrEmpty(update.UIPrefs)
+	}
+	if update.AllowedLibraries != nil {
+		user.AllowedLibraries = normalizeLibraryIDs(*update.AllowedLibraries)
+	}
+}
+
+func cloneInt16Ptr(p *int16) *int16 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneMapOrEmpty(m map[string]any) map[string]any {
+	if m == nil {
+		return map[string]any{}
+	}
+	return cloneMap(m)
+}
+
+func normalizeTags(tags []string) []string {
+	if len(tags) == 0 {
+		return []string{}
+	}
+	seen := make(map[string]struct{}, len(tags))
+	out := make([]string, 0, len(tags))
+	for _, t := range tags {
+		t = strings.TrimSpace(t)
+		if t == "" {
+			continue
+		}
+		if _, ok := seen[t]; ok {
+			continue
+		}
+		seen[t] = struct{}{}
+		out = append(out, t)
+	}
+	return out
+}
+
+func normalizeLibraryIDs(ids []int64) []int64 {
+	if len(ids) == 0 {
+		return []int64{}
+	}
+	cp := slices.Clone(ids)
+	sort.Slice(cp, func(i, j int) bool { return cp[i] < cp[j] })
+	out := cp[:0]
+	for _, id := range cp {
+		if id <= 0 {
+			continue
+		}
+		if len(out) == 0 || out[len(out)-1] != id {
+			out = append(out, id)
+		}
+	}
+	return out
+}

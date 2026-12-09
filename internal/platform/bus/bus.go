@@ -1,0 +1,130 @@
+package bus
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"sync"
+	"time"
+)
+
+// Topic identifies a cluster-wide event channel.
+type Topic string
+
+const (
+	TopicRevocation   Topic = "goby_revocation"
+	TopicCatalogDelta Topic = "goby_catalog_delta"
+	TopicPlaystate    Topic = "goby_playstate"
+	TopicJobsWakeup   Topic = "goby_jobs_wakeup"
+	TopicLiveSession  Topic = "goby_live_session"
+	TopicWorkerState  Topic = "goby_worker_state"
+)
+
+// Event is a compact cross-node notification envelope.
+type Event struct {
+	Topic     Topic           `json:"topic"`
+	NodeID    string          `json:"node_id,omitempty"`
+	Timestamp time.Time       `json:"ts"`
+	Payload   json.RawMessage `json:"payload,omitempty"`
+}
+
+// Handler consumes events from a subscribed topic.
+type Handler func(ctx context.Context, ev Event)
+
+// Bus abstracts cross-node pub/sub so homogeneous goby nodes can run over
+// PostgreSQL LISTEN/NOTIFY by default or swap to NATS on very large clusters.
+type Bus interface {
+	Publish(ctx context.Context, topic Topic, payload any) error
+	Subscribe(topic Topic, handler Handler) (unsubscribe func())
+	Close() error
+}
+
+// ErrClosed is returned when publishing to a closed bus.
+var ErrClosed = errors.New("bus: closed")
+
+// MemoryBus is a lock-free-friendly in-process Bus implementation used in unit
+// tests and single-node mode when external brokers are not configured.
+type MemoryBus struct {
+	nodeID string
+
+	mu     sync.RWMutex
+	closed bool
+	nextID uint64
+	subs   map[Topic]map[uint64]Handler
+}
+
+// NewMemoryBus creates an in-process event bus.
+func NewMemoryBus(nodeID string) *MemoryBus {
+	return &MemoryBus{
+		nodeID: nodeID,
+		subs:   make(map[Topic]map[uint64]Handler),
+	}
+}
+
+// Publish serializes payload as JSON and delivers it to all current subscribers.
+func (b *MemoryBus) Publish(ctx context.Context, topic Topic, payload any) error {
+	var raw json.RawMessage
+	if payload != nil {
+		if rm, ok := payload.(json.RawMessage); ok {
+			raw = rm
+		} else {
+			data, err := json.Marshal(payload)
+			if err != nil {
+				return err
+			}
+			raw = data
+		}
+	}
+
+	b.mu.RLock()
+	if b.closed {
+		b.mu.RUnlock()
+		return ErrClosed
+	}
+	topicSubs := b.subs[topic]
+	handlers := make([]Handler, 0, len(topicSubs))
+	for _, h := range topicSubs {
+		handlers = append(handlers, h)
+	}
+	b.mu.RUnlock()
+
+	ev := Event{
+		Topic:     topic,
+		NodeID:    b.nodeID,
+		Timestamp: time.Now().UTC(),
+		Payload:   raw,
+	}
+	for _, h := range handlers {
+		h(ctx, ev)
+	}
+	return nil
+}
+
+// Subscribe registers a callback for topic and returns an idempotent unsubscribe function.
+func (b *MemoryBus) Subscribe(topic Topic, handler Handler) func() {
+	b.mu.Lock()
+	b.nextID++
+	id := b.nextID
+	if b.subs[topic] == nil {
+		b.subs[topic] = make(map[uint64]Handler)
+	}
+	b.subs[topic][id] = handler
+	b.mu.Unlock()
+
+	return func() {
+		b.mu.Lock()
+		if m := b.subs[topic]; m != nil {
+			delete(m, id)
+		}
+		b.mu.Unlock()
+	}
+}
+
+// Close marks the bus closed and clears subscribers.
+func (b *MemoryBus) Close() error {
+	b.mu.Lock()
+	b.closed = true
+	clear(b.subs)
+	b.mu.Unlock()
+	return nil
+}

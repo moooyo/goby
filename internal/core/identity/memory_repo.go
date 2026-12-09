@@ -1,0 +1,261 @@
+package identity
+
+import (
+	"context"
+	"encoding/hex"
+	"sort"
+	"sync"
+	"time"
+)
+
+// MemoryRepository is a thread-safe in-memory Repository implementation intended
+// for fast unit and integration tests.
+type MemoryRepository struct {
+	mu sync.RWMutex
+
+	nextUserID    int64
+	nextSessionID int64
+
+	usersByID   map[int64]User
+	userIDByKey map[string]int64
+
+	sessionsByID   map[int64]Session
+	sessionByToken map[string]int64
+
+	revocations []RevocationEntry
+}
+
+// NewMemoryRepository creates an empty thread-safe in-memory repository.
+func NewMemoryRepository() *MemoryRepository {
+	return &MemoryRepository{
+		usersByID:      make(map[int64]User),
+		userIDByKey:    make(map[string]int64),
+		sessionsByID:   make(map[int64]Session),
+		sessionByToken: make(map[string]int64),
+	}
+}
+
+func (r *MemoryRepository) CreateUser(_ context.Context, user User) (User, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if _, exists := r.userIDByKey[user.Username]; exists {
+		return User{}, ErrConflict
+	}
+
+	u := user.Clone()
+	if u.ID <= 0 {
+		r.nextUserID++
+		u.ID = r.nextUserID
+	} else if u.ID > r.nextUserID {
+		r.nextUserID = u.ID
+	}
+	if u.PolicyVersion <= 0 {
+		u.PolicyVersion = 1
+	}
+	if u.BlockedTags == nil {
+		u.BlockedTags = []string{}
+	}
+	if u.AllowedLibraries == nil {
+		u.AllowedLibraries = []int64{}
+	}
+	if u.UIPrefs == nil {
+		u.UIPrefs = map[string]any{}
+	}
+
+	r.usersByID[u.ID] = u
+	r.userIDByKey[u.Username] = u.ID
+	return u.Clone(), nil
+}
+
+func (r *MemoryRepository) GetUser(_ context.Context, userID int64) (User, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	u, ok := r.usersByID[userID]
+	if !ok {
+		return User{}, ErrNotFound
+	}
+	return u.Clone(), nil
+}
+
+func (r *MemoryRepository) GetUserByUsername(_ context.Context, username string) (User, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	id, ok := r.userIDByKey[username]
+	if !ok {
+		return User{}, ErrNotFound
+	}
+	return r.usersByID[id].Clone(), nil
+}
+
+func (r *MemoryRepository) ListUsers(_ context.Context) ([]User, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	out := make([]User, 0, len(r.usersByID))
+	for _, u := range r.usersByID {
+		out = append(out, u.Clone())
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+func (r *MemoryRepository) UpdateUserPolicy(_ context.Context, userID int64, update PolicyUpdate, now time.Time) (User, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	u, ok := r.usersByID[userID]
+	if !ok {
+		return User{}, ErrNotFound
+	}
+	u = u.Clone()
+	applyPolicyUpdate(&u, update)
+	u.PolicyVersion++
+	u.UpdatedAt = now.UTC()
+
+	r.usersByID[userID] = u
+	return u.Clone(), nil
+}
+
+func (r *MemoryRepository) SetUserDisabled(_ context.Context, userID int64, disabled bool, now time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	u, ok := r.usersByID[userID]
+	if !ok {
+		return ErrNotFound
+	}
+	u.Disabled = disabled
+	u.UpdatedAt = now.UTC()
+	r.usersByID[userID] = u
+	return nil
+}
+
+func (r *MemoryRepository) CreateSession(_ context.Context, session Session, tokenHash []byte) (Session, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if _, ok := r.usersByID[session.UserID]; !ok {
+		return Session{}, ErrNotFound
+	}
+	hashKey := hex.EncodeToString(tokenHash)
+	if _, exists := r.sessionByToken[hashKey]; exists {
+		return Session{}, ErrConflict
+	}
+
+	s := session.Clone()
+	if s.ID <= 0 {
+		r.nextSessionID++
+		s.ID = r.nextSessionID
+	} else if s.ID > r.nextSessionID {
+		r.nextSessionID = s.ID
+	}
+
+	r.sessionsByID[s.ID] = s
+	r.sessionByToken[hashKey] = s.ID
+	return s.Clone(), nil
+}
+
+func (r *MemoryRepository) GetSessionByTokenHash(_ context.Context, tokenHash []byte) (Session, User, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	hashKey := hex.EncodeToString(tokenHash)
+	sessID, ok := r.sessionByToken[hashKey]
+	if !ok {
+		return Session{}, User{}, ErrNotFound
+	}
+	sess, ok := r.sessionsByID[sessID]
+	if !ok {
+		return Session{}, User{}, ErrNotFound
+	}
+	user, ok := r.usersByID[sess.UserID]
+	if !ok {
+		return Session{}, User{}, ErrNotFound
+	}
+	return sess.Clone(), user.Clone(), nil
+}
+
+func (r *MemoryRepository) CountActiveSessions(_ context.Context, userID int64, now time.Time) (int, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	count := 0
+	for _, s := range r.sessionsByID {
+		if s.UserID == userID && s.RevokedAt == nil && s.ExpiresAt.After(now) {
+			count++
+		}
+	}
+	return count, nil
+}
+
+func (r *MemoryRepository) TouchSession(_ context.Context, sessionID int64, seenAt time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	s, ok := r.sessionsByID[sessionID]
+	if !ok {
+		return ErrNotFound
+	}
+	s.LastSeenAt = seenAt.UTC()
+	r.sessionsByID[sessionID] = s
+	return nil
+}
+
+func (r *MemoryRepository) RevokeSession(_ context.Context, sessionID int64, revokedAt time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	s, ok := r.sessionsByID[sessionID]
+	if !ok {
+		return ErrNotFound
+	}
+	if s.RevokedAt == nil {
+		t := revokedAt.UTC()
+		s.RevokedAt = &t
+		r.sessionsByID[sessionID] = s
+	}
+	return nil
+}
+
+func (r *MemoryRepository) RecordRevocation(_ context.Context, entry RevocationEntry) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.revocations = append(r.revocations, entry)
+	return nil
+}
+
+func (r *MemoryRepository) ListActiveRevocations(_ context.Context, now time.Time) ([]RevocationEntry, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	out := make([]RevocationEntry, 0, len(r.revocations))
+	for _, e := range r.revocations {
+		if e.ExpiresAt.After(now) {
+			out = append(out, e)
+		}
+	}
+	return out, nil
+}
+
+func (r *MemoryRepository) PruneRevocations(_ context.Context, now time.Time) (int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	kept := r.revocations[:0]
+	var pruned int64
+	for _, e := range r.revocations {
+		if e.ExpiresAt.After(now) {
+			kept = append(kept, e)
+		} else {
+			pruned++
+		}
+	}
+	r.revocations = kept
+	return pruned, nil
+}
+
+var _ Repository = (*MemoryRepository)(nil)

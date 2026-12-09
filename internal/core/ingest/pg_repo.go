@@ -1,0 +1,633 @@
+package ingest
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+var _ Repository = (*PGRepository)(nil)
+
+// PGRepository implements Repository against the RFC v1.2 PostgreSQL 17 schema
+// using standard concurrent MVCC transactions with zero global single-writer lock.
+type PGRepository struct {
+	pool *pgxpool.Pool
+}
+
+// NewPGRepository creates a PostgreSQL-backed ingest Repository using pool.
+func NewPGRepository(pool *pgxpool.Pool) *PGRepository {
+	return &PGRepository{pool: pool}
+}
+
+// LoadExistingAssets loads all active media_assets for libraryID keyed by rel_path
+// so Scanner can skip unchanged files in O(1).
+func (r *PGRepository) LoadExistingAssets(ctx context.Context, libraryID int64) (map[string]ExistingAsset, error) {
+	if r == nil || r.pool == nil {
+		return nil, errors.New("ingest: nil pg pool")
+	}
+
+	rows, err := r.pool.Query(ctx, `
+		SELECT id, rel_path, file_size, mtime_ns, media_revision
+		FROM media_assets
+		WHERE library_id = $1 AND status = 'active'`,
+		libraryID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	existing := make(map[string]ExistingAsset)
+	for rows.Next() {
+		var a ExistingAsset
+		if err := rows.Scan(&a.AssetID, &a.RelPath, &a.FileSize, &a.MtimeNS, &a.MediaRevision); err != nil {
+			return nil, err
+		}
+		existing[a.RelPath] = a
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return existing, nil
+}
+
+type versionCacheKey struct {
+	itemID int64
+	label  string
+}
+
+// UpsertBatch commits a batch of scanned assets across catalog_items, catalog_orderings,
+// media_versions, media_assets, media_streams, and media_markers in one MVCC transaction.
+func (r *PGRepository) UpsertBatch(ctx context.Context, libraryID int64, batch IngestBatch) ([]UpsertedRecord, error) {
+	if r == nil || r.pool == nil {
+		return nil, errors.New("ingest: nil pg pool")
+	}
+	if len(batch.Assets) == 0 && len(batch.MissingPaths) == 0 {
+		return nil, nil
+	}
+
+	// Process assets in deterministic canonical order to eliminate cross-transaction
+	// row-lock inversion when multiple batches execute concurrently.
+	sortedAssets := make([]ScannedAsset, len(batch.Assets))
+	copy(sortedAssets, batch.Assets)
+	sort.Slice(sortedAssets, func(i, j int) bool {
+		if sortedAssets[i].Parsed.CanonicalKey != sortedAssets[j].Parsed.CanonicalKey {
+			return sortedAssets[i].Parsed.CanonicalKey < sortedAssets[j].Parsed.CanonicalKey
+		}
+		return sortedAssets[i].RelPath < sortedAssets[j].RelPath
+	})
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	itemCache := make(map[string]int64, len(sortedAssets))
+	versionCache := make(map[versionCacheKey]int64, len(sortedAssets))
+	records := make([]UpsertedRecord, 0, len(sortedAssets))
+
+	for _, asset := range sortedAssets {
+		itemID, err := r.upsertHierarchy(ctx, tx, libraryID, asset.Parsed, itemCache)
+		if err != nil {
+			return nil, err
+		}
+
+		label := asset.Parsed.VersionLabel
+		if label == "" {
+			label = DefaultVersionLabel
+		}
+		versionID, err := r.ensureMediaVersion(ctx, tx, itemID, label, versionCache)
+		if err != nil {
+			return nil, err
+		}
+
+		assetID, mediaRev, err := r.upsertMediaAsset(ctx, tx, libraryID, versionID, asset)
+		if err != nil {
+			return nil, err
+		}
+
+		if err := r.replaceMediaStreams(ctx, tx, assetID, asset); err != nil {
+			return nil, err
+		}
+
+		if err := r.replaceContainerMarkers(ctx, tx, assetID, asset); err != nil {
+			return nil, err
+		}
+
+		records = append(records, UpsertedRecord{
+			ItemID:        itemID,
+			VersionID:     versionID,
+			AssetID:       assetID,
+			RelPath:       asset.RelPath,
+			MediaRevision: mediaRev,
+		})
+	}
+
+	if len(batch.MissingPaths) > 0 {
+		if _, err := tx.Exec(ctx, `
+			UPDATE media_assets
+			SET status = 'missing', updated_at = now()
+			WHERE library_id = $1
+			  AND status = 'active'
+			  AND rel_path = ANY($2::text[])`,
+			libraryID, batch.MissingPaths,
+		); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return records, nil
+}
+
+// MarkMissing transitions active media_assets at relPaths to status='missing'
+// without deleting catalog_items or user_item_state watch history.
+func (r *PGRepository) MarkMissing(ctx context.Context, libraryID int64, relPaths []string) (int, error) {
+	if r == nil || r.pool == nil {
+		return 0, errors.New("ingest: nil pg pool")
+	}
+	if len(relPaths) == 0 {
+		return 0, nil
+	}
+
+	tag, err := r.pool.Exec(ctx, `
+		UPDATE media_assets
+		SET status = 'missing', updated_at = now()
+		WHERE library_id = $1
+		  AND status = 'active'
+		  AND rel_path = ANY($2::text[])`,
+		libraryID, relPaths,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return int(tag.RowsAffected()), nil
+}
+
+func (r *PGRepository) upsertHierarchy(
+	ctx context.Context,
+	tx pgx.Tx,
+	libraryID int64,
+	parsed ParsedMedia,
+	itemCache map[string]int64,
+) (int64, error) {
+	scheme := normalizeOrderingScheme(parsed.OrderingScheme)
+
+	switch parsed.Kind {
+	case ItemKindEpisode:
+		var seriesID int64
+		var seasonID int64
+		var err error
+
+		if parsed.SeriesCanonicalKey != "" {
+			seriesTitle := parsed.SeriesTitle
+			if seriesTitle == "" {
+				seriesTitle = parsed.Title
+			}
+			seriesSort := parsed.SeriesSortTitle
+			if seriesSort == "" {
+				seriesSort = makeSortTitle(seriesTitle)
+			}
+			seriesID, err = r.upsertCatalogItem(
+				ctx, tx, libraryID, ItemKindSeries,
+				parsed.SeriesCanonicalKey, seriesTitle, seriesSort, parsed.ReleaseYear, itemCache,
+			)
+			if err != nil {
+				return 0, err
+			}
+		}
+
+		if parsed.SeasonCanonicalKey != "" {
+			seasonTitle := parsed.SeasonTitle
+			if seasonTitle == "" {
+				seasonTitle = fmt.Sprintf("Season %d", parsed.SeasonNumber)
+			}
+			seasonSort := fmt.Sprintf("Season %04d", parsed.SeasonNumber)
+			seasonID, err = r.upsertCatalogItem(
+				ctx, tx, libraryID, ItemKindSeason,
+				parsed.SeasonCanonicalKey, seasonTitle, seasonSort, 0, itemCache,
+			)
+			if err != nil {
+				return 0, err
+			}
+			var parentPtr, seriesPtr *int64
+			if seriesID > 0 {
+				parentPtr = &seriesID
+				seriesPtr = &seriesID
+			}
+			if err := r.upsertCatalogOrdering(ctx, tx, seasonID, scheme, parentPtr, seriesPtr, parsed.SeasonNumber, parsed.SeasonNumber); err != nil {
+				return 0, err
+			}
+		}
+
+		epID, err := r.upsertCatalogItem(
+			ctx, tx, libraryID, ItemKindEpisode,
+			parsed.CanonicalKey, parsed.Title, parsed.SortTitle, parsed.ReleaseYear, itemCache,
+		)
+		if err != nil {
+			return 0, err
+		}
+
+		var parentPtr, seriesPtr *int64
+		if seasonID > 0 {
+			parentPtr = &seasonID
+		} else if seriesID > 0 {
+			parentPtr = &seriesID
+		}
+		if seriesID > 0 {
+			seriesPtr = &seriesID
+		}
+		if err := r.upsertCatalogOrdering(ctx, tx, epID, scheme, parentPtr, seriesPtr, parsed.SeasonNumber, parsed.EpisodeNumber); err != nil {
+			return 0, err
+		}
+		return epID, nil
+
+	case ItemKindTrack:
+		var albumID int64
+		var err error
+		if parsed.AlbumCanonicalKey != "" {
+			albumTitle := parsed.AlbumTitle
+			if albumTitle == "" {
+				albumTitle = parsed.Title
+			}
+			albumSort := parsed.AlbumSortTitle
+			if albumSort == "" {
+				albumSort = makeSortTitle(albumTitle)
+			}
+			albumID, err = r.upsertCatalogItem(
+				ctx, tx, libraryID, ItemKindAlbum,
+				parsed.AlbumCanonicalKey, albumTitle, albumSort, parsed.ReleaseYear, itemCache,
+			)
+			if err != nil {
+				return 0, err
+			}
+		}
+
+		trackID, err := r.upsertCatalogItem(
+			ctx, tx, libraryID, ItemKindTrack,
+			parsed.CanonicalKey, parsed.Title, parsed.SortTitle, parsed.ReleaseYear, itemCache,
+		)
+		if err != nil {
+			return 0, err
+		}
+
+		if albumID > 0 {
+			if err := r.upsertCatalogOrdering(ctx, tx, trackID, scheme, &albumID, &albumID, parsed.DiscNumber, parsed.TrackNumber); err != nil {
+				return 0, err
+			}
+		}
+		return trackID, nil
+
+	default:
+		kind := normalizeCatalogKind(parsed.Kind)
+		return r.upsertCatalogItem(
+			ctx, tx, libraryID, kind,
+			parsed.CanonicalKey, parsed.Title, parsed.SortTitle, parsed.ReleaseYear, itemCache,
+		)
+	}
+}
+
+func (r *PGRepository) upsertCatalogItem(
+	ctx context.Context,
+	tx pgx.Tx,
+	libraryID int64,
+	kind string,
+	canonicalKey string,
+	title string,
+	sortTitle string,
+	releaseYear int16,
+	cache map[string]int64,
+) (int64, error) {
+	dbKey := dbScopedCanonicalKey(libraryID, canonicalKey)
+	if id, ok := cache[dbKey]; ok {
+		return id, nil
+	}
+
+	if title == "" {
+		title = canonicalKey
+	}
+	if sortTitle == "" {
+		sortTitle = makeSortTitle(title)
+	}
+	var yearPtr *int16
+	if releaseYear > 0 {
+		y := releaseYear
+		yearPtr = &y
+	}
+
+	var id int64
+	err := tx.QueryRow(ctx, `
+		INSERT INTO catalog_items (library_id, kind, canonical_key, title, sort_title, release_year)
+		VALUES ($1, $2, $3, $4, $5, $6)
+		ON CONFLICT (canonical_key) DO UPDATE SET
+			title        = COALESCE(NULLIF(catalog_items.title, ''), EXCLUDED.title),
+			sort_title   = COALESCE(NULLIF(catalog_items.sort_title, ''), EXCLUDED.sort_title),
+			release_year = COALESCE(catalog_items.release_year, EXCLUDED.release_year),
+			updated_at   = now()
+		RETURNING id`,
+		libraryID, kind, dbKey, title, sortTitle, yearPtr,
+	).Scan(&id)
+	if err != nil {
+		return 0, err
+	}
+	cache[dbKey] = id
+	return id, nil
+}
+
+func (r *PGRepository) upsertCatalogOrdering(
+	ctx context.Context,
+	tx pgx.Tx,
+	itemID int64,
+	scheme string,
+	parentID *int64,
+	seriesID *int64,
+	groupNum int,
+	itemNum int,
+) error {
+	_, err := tx.Exec(ctx, `
+		INSERT INTO catalog_orderings (item_id, scheme, parent_id, series_id, group_num, item_num)
+		VALUES ($1, $2, $3, $4, $5, $6)
+		ON CONFLICT (item_id, scheme) DO UPDATE SET
+			parent_id = EXCLUDED.parent_id,
+			series_id = EXCLUDED.series_id,
+			group_num = EXCLUDED.group_num,
+			item_num  = EXCLUDED.item_num`,
+		itemID, scheme, parentID, seriesID, groupNum, itemNum,
+	)
+	return err
+}
+
+func (r *PGRepository) ensureMediaVersion(
+	ctx context.Context,
+	tx pgx.Tx,
+	itemID int64,
+	label string,
+	cache map[versionCacheKey]int64,
+) (int64, error) {
+	key := versionCacheKey{itemID: itemID, label: label}
+	if id, ok := cache[key]; ok {
+		return id, nil
+	}
+
+	var existingID int64
+	err := tx.QueryRow(ctx, `
+		SELECT id
+		FROM media_versions
+		WHERE item_id = $1 AND label = $2
+		ORDER BY id ASC
+		LIMIT 1`,
+		itemID, label,
+	).Scan(&existingID)
+	if err == nil {
+		cache[key] = existingID
+		return existingID, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return 0, err
+	}
+
+	var hasExisting bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM media_versions WHERE item_id = $1)`,
+		itemID,
+	).Scan(&hasExisting); err != nil {
+		return 0, err
+	}
+
+	var newID int64
+	err = tx.QueryRow(ctx, `
+		INSERT INTO media_versions (item_id, label, is_default)
+		VALUES ($1, $2, $3)
+		RETURNING id`,
+		itemID, label, !hasExisting,
+	).Scan(&newID)
+	if err != nil {
+		return 0, err
+	}
+	cache[key] = newID
+	return newID, nil
+}
+
+func (r *PGRepository) upsertMediaAsset(
+	ctx context.Context,
+	tx pgx.Tx,
+	libraryID int64,
+	versionID int64,
+	asset ScannedAsset,
+) (int64, int32, error) {
+	fileSize := max(asset.FileSize, int64(0))
+	durationMS := max(asset.Facts.DurationMS, int64(0))
+	bitrateBPS := max(asset.Facts.BitrateBPS, int64(0))
+	mediaRev := asset.MediaRevision
+	if mediaRev < 1 {
+		mediaRev = 1
+	}
+	probeSource := normalizeProbeSource(asset.Facts.ProbeSource)
+	container := asset.Facts.Container
+	if container == "" {
+		container = ContainerHint(asset.RelPath)
+	}
+
+	var assetID int64
+	var persistedRev int32
+	err := tx.QueryRow(ctx, `
+		INSERT INTO media_assets (
+			version_id, part_index, library_id, rel_path,
+			file_size, mtime_ns, fingerprint, container,
+			duration_ms, bitrate_bps, media_revision, status, probe_source, updated_at
+		) VALUES (
+			$1, $2, $3, $4,
+			$5, $6, $7, $8,
+			$9, $10, $11, 'active', $12, now()
+		)
+		ON CONFLICT (library_id, rel_path) DO UPDATE SET
+			version_id     = EXCLUDED.version_id,
+			part_index     = EXCLUDED.part_index,
+			file_size      = EXCLUDED.file_size,
+			mtime_ns       = EXCLUDED.mtime_ns,
+			fingerprint    = EXCLUDED.fingerprint,
+			container      = EXCLUDED.container,
+			duration_ms    = EXCLUDED.duration_ms,
+			bitrate_bps    = EXCLUDED.bitrate_bps,
+			media_revision = GREATEST(media_assets.media_revision + 1, EXCLUDED.media_revision),
+			status         = 'active',
+			probe_source   = EXCLUDED.probe_source,
+			updated_at     = now()
+		RETURNING id, media_revision`,
+		versionID, asset.Parsed.PartIndex, libraryID, asset.RelPath,
+		fileSize, asset.MtimeNS, asset.Fingerprint, container,
+		durationMS, bitrateBPS, mediaRev, probeSource,
+	).Scan(&assetID, &persistedRev)
+	if err != nil {
+		return 0, 0, err
+	}
+	return assetID, persistedRev, nil
+}
+
+func (r *PGRepository) replaceMediaStreams(ctx context.Context, tx pgx.Tx, assetID int64, asset ScannedAsset) error {
+	if _, err := tx.Exec(ctx, `DELETE FROM media_streams WHERE asset_id = $1`, assetID); err != nil {
+		return err
+	}
+	if len(asset.Facts.Streams) == 0 && len(asset.SidecarSubtitles) == 0 {
+		return nil
+	}
+
+	pgBatch := &pgx.Batch{}
+	maxIdx := -1
+
+	const insertStreamSQL = `
+		INSERT INTO media_streams (
+			asset_id, stream_index, kind, codec, profile, bit_depth, chroma,
+			width, height, color_space, color_transfer, dv_profile,
+			channels, channel_layout, sample_rate, language, title,
+			is_default, is_forced, is_external, blob_key
+		) VALUES (
+			$1, $2, $3, $4, $5, $6, $7,
+			$8, $9, $10, $11, $12,
+			$13, $14, $15, $16, $17,
+			$18, $19, $20, $21
+		)
+		ON CONFLICT (asset_id, stream_index) DO UPDATE SET
+			kind           = EXCLUDED.kind,
+			codec          = EXCLUDED.codec,
+			profile        = EXCLUDED.profile,
+			bit_depth      = EXCLUDED.bit_depth,
+			chroma         = EXCLUDED.chroma,
+			width          = EXCLUDED.width,
+			height         = EXCLUDED.height,
+			color_space    = EXCLUDED.color_space,
+			color_transfer = EXCLUDED.color_transfer,
+			dv_profile     = EXCLUDED.dv_profile,
+			channels       = EXCLUDED.channels,
+			channel_layout = EXCLUDED.channel_layout,
+			sample_rate    = EXCLUDED.sample_rate,
+			language       = EXCLUDED.language,
+			title          = EXCLUDED.title,
+			is_default     = EXCLUDED.is_default,
+			is_forced      = EXCLUDED.is_forced,
+			is_external    = EXCLUDED.is_external,
+			blob_key       = EXCLUDED.blob_key`
+
+	for i, st := range asset.Facts.Streams {
+		if st.Kind != "video" && st.Kind != "audio" && st.Kind != "subtitle" {
+			continue
+		}
+		idx := st.Index
+		if idx < 0 {
+			idx = i
+		}
+		if idx > maxIdx {
+			maxIdx = idx
+		}
+		codec := st.Codec
+		if codec == "" {
+			codec = "unknown"
+		}
+		pgBatch.Queue(insertStreamSQL,
+			assetID, idx, st.Kind, codec, st.Profile, int16(st.BitDepth), st.Chroma,
+			st.Width, st.Height, st.ColorSpace, st.ColorTransfer, int16(st.DVProfile),
+			int16(st.Channels), st.ChannelLayout, st.SampleRate, st.Language, st.Title,
+			st.IsDefault, st.IsForced, false, "",
+		)
+	}
+
+	nextExternalIdx := maxIdx + 1
+	for _, subPath := range asset.SidecarSubtitles {
+		info, ok := ParseSubtitleSidecar(asset.RelPath, subPath)
+		if !ok {
+			continue
+		}
+		pgBatch.Queue(insertStreamSQL,
+			assetID, nextExternalIdx, "subtitle", info.Codec, "", int16(0), "",
+			0, 0, "", "", int16(0),
+			int16(0), "", 0, info.Language, info.Title,
+			info.IsDefault, info.IsForced, true, "",
+		)
+		nextExternalIdx++
+	}
+
+	if pgBatch.Len() == 0 {
+		return nil
+	}
+	br := tx.SendBatch(ctx, pgBatch)
+	for i := 0; i < pgBatch.Len(); i++ {
+		if _, err := br.Exec(); err != nil {
+			_ = br.Close()
+			return err
+		}
+	}
+	return br.Close()
+}
+
+func (r *PGRepository) replaceContainerMarkers(ctx context.Context, tx pgx.Tx, assetID int64, asset ScannedAsset) error {
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM media_markers
+		WHERE asset_id = $1 AND kind = 'chapter' AND source = 'container'`,
+		assetID,
+	); err != nil {
+		return err
+	}
+	if len(asset.Facts.Chapters) == 0 {
+		return nil
+	}
+
+	pgBatch := &pgx.Batch{}
+	for _, ch := range asset.Facts.Chapters {
+		startMS := max(ch.StartMS, int64(0))
+		endMS := max(ch.EndMS, startMS)
+		pgBatch.Queue(`
+			INSERT INTO media_markers (asset_id, kind, start_ms, end_ms, title, source)
+			VALUES ($1, 'chapter', $2, $3, $4, 'container')
+			ON CONFLICT (asset_id, kind, start_ms) DO UPDATE SET
+				end_ms = EXCLUDED.end_ms,
+				title  = EXCLUDED.title,
+				source = EXCLUDED.source`,
+			assetID, startMS, endMS, ch.Title,
+		)
+	}
+
+	br := tx.SendBatch(ctx, pgBatch)
+	for i := 0; i < pgBatch.Len(); i++ {
+		if _, err := br.Exec(); err != nil {
+			_ = br.Close()
+			return err
+		}
+	}
+	return br.Close()
+}
+
+func dbScopedCanonicalKey(libraryID int64, canonicalKey string) string {
+	return fmt.Sprintf("lib:%d:%s", libraryID, canonicalKey)
+}
+
+func normalizeOrderingScheme(scheme string) string {
+	switch scheme {
+	case "aired", "dvd", "absolute", "custom":
+		return scheme
+	default:
+		return DefaultOrderingScheme
+	}
+}
+
+func normalizeCatalogKind(kind string) string {
+	switch kind {
+	case ItemKindMovie, ItemKindSeries, ItemKindSeason, ItemKindEpisode, ItemKindAlbum, ItemKindTrack, ItemKindOther:
+		return kind
+	default:
+		return ItemKindOther
+	}
+}
+
+func normalizeProbeSource(src string) string {
+	if src == "ffprobe" {
+		return "ffprobe"
+	}
+	return "native"
+}

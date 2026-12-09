@@ -1,0 +1,496 @@
+package identity
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/bcrypt"
+
+	"github.com/moooyo/goby/internal/kernel/ticket"
+	"github.com/moooyo/goby/internal/platform/bus"
+)
+
+func newTestSigner(t *testing.T) *ticket.Signer {
+	t.Helper()
+	signer, err := ticket.NewSigner(ticket.KeyRing{
+		ActiveEpoch: 1,
+		Keys: map[uint32][]byte{
+			1: []byte("0123456789abcdef0123456789abcdef"),
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	return signer
+}
+
+func TestUserCreateListAndBcryptAuthenticateResolve(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	repo := NewMemoryRepository()
+	svc := NewService(repo, nil, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	defer svc.Close()
+
+	rating := int16(13)
+	alice, err := svc.CreateUser(ctx, CreateUserInput{
+		Username:          "alice",
+		Password:          "s3cr3t-pass!",
+		Role:              RoleUser,
+		MaxParentalRating: &rating,
+		BlockedTags:       []string{"horror", "spoiler", "horror"},
+		MaxBitrateBPS:     8_000_000,
+		MaxActiveSessions: 2,
+		AllowDownload:     true,
+		UIPrefs:           map[string]any{"theme": "dark", "show_in_picker": false},
+		AllowedLibraries:  []int64{30, 10, 10},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser(alice): %v", err)
+	}
+	if alice.ID <= 0 || alice.PolicyVersion != 1 {
+		t.Fatalf("unexpected user metadata: id=%d policy_version=%d", alice.ID, alice.PolicyVersion)
+	}
+	if !alice.AllowTranscode || !alice.AllowDownload {
+		t.Fatalf("expected AllowTranscode=true AllowDownload=true, got %v/%v", alice.AllowTranscode, alice.AllowDownload)
+	}
+	if alice.PasswordHash == "" || alice.PasswordHash == "s3cr3t-pass!" {
+		t.Fatalf("password must be bcrypt hashed")
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(alice.PasswordHash), []byte("s3cr3t-pass!")); err != nil {
+		t.Fatalf("stored hash is not valid bcrypt: %v", err)
+	}
+	if !slices.Equal(alice.AllowedLibraries, []int64{10, 30}) {
+		t.Fatalf("AllowedLibraries = %v, want [10 30]", alice.AllowedLibraries)
+	}
+	if !slices.Equal(alice.BlockedTags, []string{"horror", "spoiler"}) {
+		t.Fatalf("BlockedTags = %v, want [horror spoiler]", alice.BlockedTags)
+	}
+	if !alice.CanAccessLibrary(10) || alice.CanAccessLibrary(20) {
+		t.Fatalf("unexpected CanAccessLibrary behavior for regular user")
+	}
+
+	// Duplicate username must return ErrConflict.
+	if _, err := svc.CreateUser(ctx, CreateUserInput{
+		Username: "alice",
+		Password: "other-password",
+		Role:     RoleUser,
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("duplicate CreateUser err = %v, want ErrConflict", err)
+	}
+
+	admin, err := svc.CreateUser(ctx, CreateUserInput{
+		Username: "admin",
+		Password: "admin-password",
+		Role:     RoleAdmin,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser(admin): %v", err)
+	}
+	if !admin.IsAdmin() || !admin.CanAccessLibrary(999) {
+		t.Fatalf("admin should have unrestricted library access")
+	}
+
+	got, err := svc.GetUser(ctx, alice.ID)
+	if err != nil || got.Username != "alice" {
+		t.Fatalf("GetUser = (%+v, %v)", got, err)
+	}
+	users, err := svc.ListUsers(ctx)
+	if err != nil || len(users) != 2 || users[0].ID != alice.ID || users[1].ID != admin.ID {
+		t.Fatalf("ListUsers = (%d users, %v)", len(users), err)
+	}
+
+	// Wrong password and unknown user both return ErrUnauthorized.
+	if _, _, err := svc.Authenticate(ctx, "alice", "wrong", "Web", "dev-1", "native", time.Hour); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("wrong password err = %v, want ErrUnauthorized", err)
+	}
+	if _, _, err := svc.Authenticate(ctx, "ghost", "pass", "Web", "dev-1", "native", time.Hour); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("unknown user err = %v, want ErrUnauthorized", err)
+	}
+
+	// Valid bcrypt login and token resolution.
+	rawTok1, principal1, err := svc.Authenticate(ctx, "alice", "s3cr3t-pass!", "Goby Web", "dev-web-1", "native", 2*time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate #1: %v", err)
+	}
+	if rawTok1 == "" || principal1.SessionID <= 0 || principal1.User.ID != alice.ID || principal1.Protocol != "native" {
+		t.Fatalf("unexpected principal1: tok=%q principal=%+v", rawTok1, principal1)
+	}
+	if strings.Contains(rawTok1, "=") {
+		t.Fatalf("expected unpadded URL-safe token, got %q", rawTok1)
+	}
+
+	resolved, err := svc.ResolveToken(ctx, rawTok1)
+	if err != nil {
+		t.Fatalf("ResolveToken: %v", err)
+	}
+	if resolved.User.ID != alice.ID || resolved.SessionID != principal1.SessionID || resolved.DeviceID != "dev-web-1" {
+		t.Fatalf("resolved principal mismatch: %+v", resolved)
+	}
+	if _, err := svc.ResolveToken(ctx, "invalid-token"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("invalid token err = %v, want ErrUnauthorized", err)
+	}
+
+	// MaxActiveSessions=2 enforcement.
+	_, principal2, err := svc.Authenticate(ctx, "alice", "s3cr3t-pass!", "Apple TV", "dev-tv-1", "emby", 2*time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate #2: %v", err)
+	}
+	if _, _, err := svc.Authenticate(ctx, "alice", "s3cr3t-pass!", "iPhone", "dev-ios-1", "emby", 2*time.Hour); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("Authenticate #3 err = %v, want ErrForbidden", err)
+	}
+
+	// Revoking session 2 frees a slot.
+	if err := svc.RevokeSession(ctx, principal2.SessionID); err != nil {
+		t.Fatalf("RevokeSession #2: %v", err)
+	}
+	rawTok3, _, err := svc.Authenticate(ctx, "alice", "s3cr3t-pass!", "iPhone", "dev-ios-1", "emby", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate after revoke: %v", err)
+	}
+
+	// Advancing past session 3 expiry causes ResolveToken to reject it while session 1 stays valid.
+	advance(90 * time.Minute)
+	if _, err := svc.ResolveToken(ctx, rawTok3); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expired token err = %v, want ErrUnauthorized", err)
+	}
+	if _, err := svc.ResolveToken(ctx, rawTok1); err != nil {
+		t.Fatalf("still-valid token rejected: %v", err)
+	}
+}
+
+func TestSessionRevocationPropagatesAcrossNodesViaBus(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 9, 13, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	sharedBus := bus.NewMemoryBus("cluster-bus")
+	defer sharedBus.Close()
+	repo := NewMemoryRepository()
+
+	nodeA := NewService(repo, sharedBus, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	defer nodeA.Close()
+	nodeB := NewService(repo, sharedBus, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	defer nodeB.Close()
+
+	user, err := nodeA.CreateUser(ctx, CreateUserInput{
+		Username: "bob",
+		Password: "password123",
+		Role:     RoleUser,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	tokA, pA, err := nodeA.Authenticate(ctx, "bob", "password123", "Infuse", "dev-a", "emby", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate A: %v", err)
+	}
+	tokB, pB, err := nodeA.Authenticate(ctx, "bob", "password123", "Web", "dev-b", "native", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate B: %v", err)
+	}
+
+	signer := newTestSigner(t)
+	reqPath := "/media/assets/77/stream.m3u8"
+	ticketStrA, _, err := signer.Sign(ticket.Claims{
+		UserID:        user.ID,
+		SessionID:     pA.SessionID,
+		AssetID:       77,
+		MediaRevision: 1,
+		PolicyVersion: user.PolicyVersion,
+		AllowedPrefix: "/media/assets/77/",
+	}, now, 10*time.Minute)
+	if err != nil {
+		t.Fatalf("Sign A: %v", err)
+	}
+	ticketStrB, _, err := signer.Sign(ticket.Claims{
+		UserID:        user.ID,
+		SessionID:     pB.SessionID,
+		AssetID:       77,
+		MediaRevision: 1,
+		PolicyVersion: user.PolicyVersion,
+		AllowedPrefix: "/media/assets/77/",
+	}, now, 10*time.Minute)
+	if err != nil {
+		t.Fatalf("Sign B: %v", err)
+	}
+
+	claimsA, err := signer.VerifyPath(ticketStrA, reqPath, now)
+	if err != nil {
+		t.Fatalf("VerifyPath A: %v", err)
+	}
+	claimsB, err := signer.VerifyPath(ticketStrB, reqPath, now)
+	if err != nil {
+		t.Fatalf("VerifyPath B: %v", err)
+	}
+
+	if nodeB.RevocationCache().IsTicketRevoked(claimsA, now) {
+		t.Fatalf("expected claimsA active before revocation")
+	}
+	if nodeB.RevocationCache().IsTicketRevoked(claimsB, now) {
+		t.Fatalf("expected claimsB active before revocation")
+	}
+
+	// Revoke session A on Node A -> Node B's RevocationCache immediately rejects claimsA.
+	if err := nodeA.RevokeSession(ctx, pA.SessionID); err != nil {
+		t.Fatalf("RevokeSession: %v", err)
+	}
+	if !nodeB.RevocationCache().IsTicketRevoked(claimsA, now) {
+		t.Fatalf("peer node B failed to reject revoked session ticket")
+	}
+	if nodeB.RevocationCache().IsTicketRevoked(claimsB, now) {
+		t.Fatalf("peer node B incorrectly rejected unrelated session B ticket")
+	}
+	if _, err := nodeB.ResolveToken(ctx, tokA); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("revoked bearer token A err = %v, want ErrUnauthorized", err)
+	}
+	if _, err := nodeB.ResolveToken(ctx, tokB); err != nil {
+		t.Fatalf("active bearer token B rejected: %v", err)
+	}
+}
+
+func TestPolicyVersionBumpRevokesStaleTicketsAndAcceptsFreshTickets(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 9, 14, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	sharedBus := bus.NewMemoryBus("cluster-bus")
+	defer sharedBus.Close()
+	repo := NewMemoryRepository()
+
+	nodeA := NewService(repo, sharedBus, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	defer nodeA.Close()
+	nodeB := NewService(repo, sharedBus, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	defer nodeB.Close()
+
+	user, err := nodeA.CreateUser(ctx, CreateUserInput{
+		Username:         "carol",
+		Password:         "secret",
+		Role:             RoleUser,
+		AllowedLibraries: []int64{1, 2},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	_, principal, err := nodeA.Authenticate(ctx, "carol", "secret", "Web", "dev-1", "native", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+
+	staleClaims := ticket.Claims{
+		UserID:        user.ID,
+		SessionID:     principal.SessionID,
+		AssetID:       501,
+		MediaRevision: 1,
+		PolicyVersion: 1,
+		AllowedPrefix: "/media/assets/501/",
+	}
+	if nodeB.RevocationCache().IsTicketRevoked(staleClaims, now) {
+		t.Fatalf("staleClaims should not be revoked before policy update")
+	}
+
+	newBitrate := int64(4_000_000)
+	allowTranscode := false
+	newLibs := []int64{1}
+	updated, err := nodeA.UpdateUserPolicy(ctx, user.ID, PolicyUpdate{
+		MaxBitrateBPS:    &newBitrate,
+		AllowTranscode:   &allowTranscode,
+		AllowedLibraries: &newLibs,
+		UIPrefs:          map[string]any{"subtitle_lang": "en"},
+	})
+	if err != nil {
+		t.Fatalf("UpdateUserPolicy: %v", err)
+	}
+	if updated.PolicyVersion != 2 {
+		t.Fatalf("PolicyVersion = %d, want 2", updated.PolicyVersion)
+	}
+	if updated.MaxBitrateBPS != newBitrate || updated.AllowTranscode != false {
+		t.Fatalf("policy fields not updated: %+v", updated)
+	}
+	if !slices.Equal(updated.AllowedLibraries, []int64{1}) {
+		t.Fatalf("AllowedLibraries = %v, want [1]", updated.AllowedLibraries)
+	}
+
+	// Node B immediately rejects stale policy_version=1 ticket while accepting fresh policy_version=2 ticket.
+	if !nodeB.RevocationCache().IsTicketRevoked(staleClaims, now) {
+		t.Fatalf("expected stale policy_version=1 ticket to be revoked on peer node B")
+	}
+	freshClaims := staleClaims
+	freshClaims.PolicyVersion = updated.PolicyVersion
+	if nodeB.RevocationCache().IsTicketRevoked(freshClaims, now) {
+		t.Fatalf("expected fresh policy_version=2 ticket to be accepted on peer node B")
+	}
+
+	// Out-of-order lower epoch broadcast must not downgrade MinEpoch.
+	nodeB.RevocationCache().Record(RevocationEntry{
+		Scope:     RevocationPolicy,
+		TargetID:  user.ID,
+		MinEpoch:  1,
+		ExpiresAt: now.Add(time.Hour),
+	})
+	if !nodeB.RevocationCache().IsTicketRevoked(staleClaims, now) {
+		t.Fatalf("out-of-order lower MinEpoch downgraded active policy revocation")
+	}
+}
+
+func TestDisableUserRevokesTicketsAndRejectsAuth(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	sharedBus := bus.NewMemoryBus("cluster-bus")
+	defer sharedBus.Close()
+	repo := NewMemoryRepository()
+
+	nodeA := NewService(repo, sharedBus, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	defer nodeA.Close()
+	nodeB := NewService(repo, sharedBus, WithBcryptCost(bcrypt.MinCost), WithClock(clock))
+	defer nodeB.Close()
+
+	user, err := nodeA.CreateUser(ctx, CreateUserInput{
+		Username: "dave",
+		Password: "secret",
+		Role:     RoleUser,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	rawToken, principal, err := nodeA.Authenticate(ctx, "dave", "secret", "Web", "dev-1", "native", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+	claims := ticket.Claims{
+		UserID:        user.ID,
+		SessionID:     principal.SessionID,
+		AssetID:       900,
+		PolicyVersion: 99,
+		AllowedPrefix: "/media/assets/900/",
+	}
+
+	if err := nodeA.DisableUser(ctx, user.ID); err != nil {
+		t.Fatalf("DisableUser: %v", err)
+	}
+
+	if !nodeB.RevocationCache().IsTicketRevoked(claims, now) {
+		t.Fatalf("expected user-scoped revocation to reject all tickets on peer node B")
+	}
+	if _, err := nodeB.ResolveToken(ctx, rawToken); !errors.Is(err, ErrDisabled) {
+		t.Fatalf("ResolveToken for disabled user = %v, want ErrDisabled", err)
+	}
+	if _, _, err := nodeB.Authenticate(ctx, "dave", "secret", "Web", "dev-2", "native", time.Hour); !errors.Is(err, ErrDisabled) {
+		t.Fatalf("Authenticate for disabled user = %v, want ErrDisabled", err)
+	}
+	if _, _, err := nodeB.Authenticate(ctx, "dave", "wrong", "Web", "dev-2", "native", time.Hour); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("Authenticate disabled user with wrong password = %v, want ErrUnauthorized", err)
+	}
+}
+
+func TestWarmRevocationsPruneAndConcurrency(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 9, 16, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	repo := NewMemoryRepository()
+	nodeA := NewService(repo, nil, WithBcryptCost(bcrypt.MinCost), WithClock(clock), WithRevocationTTL(10*time.Minute))
+	defer nodeA.Close()
+
+	user, err := nodeA.CreateUser(ctx, CreateUserInput{
+		Username: "erin",
+		Password: "secret",
+		Role:     RoleUser,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	if err := nodeA.DisableUser(ctx, user.ID); err != nil {
+		t.Fatalf("DisableUser: %v", err)
+	}
+
+	// Cold-started Node B warms its RevocationCache from durable storage.
+	nodeB := NewService(repo, nil, WithClock(clock))
+	defer nodeB.Close()
+	if err := nodeB.WarmRevocations(ctx); err != nil {
+		t.Fatalf("WarmRevocations: %v", err)
+	}
+
+	claims := ticket.Claims{UserID: user.ID, SessionID: 1, AssetID: 1, PolicyVersion: 1}
+	if !nodeB.RevocationCache().IsTicketRevoked(claims, now) {
+		t.Fatalf("cold-booted node B should observe warmed revocation")
+	}
+
+	// Expiry + PruneExpired restores empty state.
+	expiredAt := now.Add(11 * time.Minute)
+	if nodeB.RevocationCache().IsTicketRevoked(claims, expiredAt) {
+		t.Fatalf("expired revocation should not match")
+	}
+	if pruned := nodeB.RevocationCache().PruneExpired(expiredAt); pruned != 1 {
+		t.Fatalf("PruneExpired = %d, want 1", pruned)
+	}
+	if nodeB.RevocationCache().Len() != 0 {
+		t.Fatalf("Len after prune = %d, want 0", nodeB.RevocationCache().Len())
+	}
+
+	// Concurrent stress test for -race.
+	cache := NewRevocationCache()
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(id int64) {
+			defer wg.Done()
+			for n := 0; n < 200; n++ {
+				cache.Record(RevocationEntry{
+					Scope:     RevocationPolicy,
+					TargetID:  id + 1,
+					MinEpoch:  int32(n + 1),
+					ExpiresAt: now.Add(time.Duration(n+1) * time.Second),
+				})
+			}
+		}(int64(i))
+	}
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(id int64) {
+			defer wg.Done()
+			for !stop.Load() {
+				_ = cache.IsTicketRevoked(ticket.Claims{
+					UserID:        id + 1,
+					SessionID:     1,
+					AssetID:       1,
+					PolicyVersion: 50,
+				}, now)
+			}
+		}(int64(i))
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for n := 0; n < 50; n++ {
+			cache.PruneExpired(now.Add(time.Duration(n) * time.Second))
+		}
+	}()
+
+	time.Sleep(10 * time.Millisecond)
+	stop.Store(true)
+	wg.Wait()
+}
