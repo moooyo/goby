@@ -1,10 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { adminApi } from './api';
-import { backupPolicyApi } from './backupPolicyApi';
-import { backupsApi } from './backupsApi';
+import type { BackupPolicy } from './backupPolicyApi';
 import { dashboardAttention } from './dashboardAttention';
 import { useTranslation } from './i18n';
-import { readLatestSuccessfulBackup } from './latestSuccessfulBackup';
 import { systemStatusApi } from './systemStatusApi';
 
 export interface Observation<T> {
@@ -21,10 +19,6 @@ const readOverview = async (signal: AbortSignal) => {
 };
 const readSystem = (signal: AbortSignal) => systemStatusApi.getStatus({ signal });
 const readDirectories = (signal: AbortSignal) => adminApi.getLibraryStorageDirectories({ signal });
-const readBackupPolicy = (signal: AbortSignal) => backupPolicyApi.get({ signal });
-const readSuccessfulBackup = (signal: AbortSignal) => readLatestSuccessfulBackup(
-  (StartIndex, Limit) => backupsApi.getBackups({ StartIndex, Limit }, { signal }),
-);
 const readTasks = (signal: AbortSignal) => adminApi.getTasks({ signal });
 const readJobs = async (signal: AbortSignal) => {
   const data = await adminApi.getJobs({ signal });
@@ -104,8 +98,9 @@ export function useDashboardStatus(isOverview: boolean, attentionOpen: boolean, 
   const overview = useObservation(readOverview, 30_000, revision);
   const system = useObservation(readSystem, null, revision);
   const directories = useObservation(readDirectories, null, directoryRevision, directoryRevision > 0);
-  const backup = useObservation(readBackupPolicy, 30_000, revision);
-  const successfulBackup = useObservation(readSuccessfulBackup, 60_000, revision, isOverview);
+  // Legacy physical backup policy routes were retired in favor of stateless logical backups.
+  const backup = useMemo<Observation<BackupPolicy>>(() => ({ loading: false }), []);
+  const successfulBackup = useMemo<Observation<string | null>>(() => ({ data: null, loading: false }), []);
   // Detailed task and scan reads are only needed with the overview or bell
   // open. Existing status observations still supply the global bell badge.
   const needsWork = isOverview || attentionOpen;

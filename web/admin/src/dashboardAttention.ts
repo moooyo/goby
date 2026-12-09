@@ -86,8 +86,11 @@ export function dashboardAttention({ overview, system, directories, backup, task
     check('directory-status', directories, { loading: 'Checking registered media directories…', failed: 'Media directory checks unavailable', unknown: 'Media directory access or capacity is unknown.' }, unknownDirectories,
       t('Some registered directories have no access or capacity observation.'));
   }
-  check('backup-status', backup, { loading: 'Checking automatic backup rules…', failed: 'Automatic backup rules check unavailable', unknown: 'Automatic backup trigger rules are unknown.' }, backup.data?.Available === false,
-    t('The automatic backup service is unavailable.'));
+  const backupChecked = backup.loading || backup.data !== undefined || backup.error != null;
+  if (backupChecked) {
+    check('backup-status', backup, { loading: 'Checking automatic backup rules…', failed: 'Automatic backup rules check unavailable', unknown: 'Automatic backup trigger rules are unknown.' }, backup.data?.Available === false,
+      t('The automatic backup service is unavailable.'));
+  }
   check('task-status', tasks, { loading: 'Checking task outcomes…', failed: 'Could not check task outcomes', unknown: 'Task outcomes are unknown.' });
   check('scan-status', jobs, { loading: 'Checking scan outcomes…', failed: 'Could not check scan outcomes', unknown: 'Scan outcomes are unknown.' });
   check('library-status', libraries, { loading: 'Checking registered libraries…', failed: 'Could not check registered libraries', unknown: 'Registered libraries are unknown.' });
