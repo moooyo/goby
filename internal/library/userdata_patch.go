@@ -1,8 +1,9 @@
 package library
 
 import (
-	"math"
 	"time"
+
+	"github.com/moooyo/goby/internal/library/playstate"
 )
 
 // UserDataPatch retains absent, explicit zero/false, and nullable-field removal
@@ -22,11 +23,7 @@ type UserDataPatch struct {
 }
 
 func (patch UserDataPatch) Validate() error {
-	if patch.PlaybackPositionTicks != nil && *patch.PlaybackPositionTicks < 0 ||
-		patch.PlayCount != nil && (*patch.PlayCount < 0 || int64(*patch.PlayCount) > math.MaxInt32) ||
-		patch.LastPlayedDate != nil && (patch.ClearLastPlayedDate || patch.LastPlayedDate.Year() < 1 || patch.LastPlayedDate.Year() > 9999) ||
-		patch.Rating != nil && (patch.ClearRating || math.IsNaN(*patch.Rating) || math.IsInf(*patch.Rating, 0) || *patch.Rating < 0 || *patch.Rating > 10) ||
-		patch.Likes != nil && patch.ClearLikes {
+	if err := playstate.UserDataPatch(patch).Validate(); err != nil {
 		return ErrInvalidInput
 	}
 	return nil

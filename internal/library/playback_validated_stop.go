@@ -1,21 +1,15 @@
 package library
 
-import "context"
+import (
+	"context"
+
+	"github.com/moooyo/goby/internal/library/playstate"
+)
 
 // ValidatedPlaybackStop contains immutable cancellation identity only. It is
 // minted by the complete current report validation stage, never by a request
 // decoder, and is not a reusable AUTH, position, revision or media grant.
-type ValidatedPlaybackStop struct {
-	owner                    PlaybackOwner
-	playID, itemID, sourceID string
-	dynamic                  bool
-}
-
-func (stop ValidatedPlaybackStop) Owner() PlaybackOwner  { return stop.owner }
-func (stop ValidatedPlaybackStop) PlaySessionID() string { return stop.playID }
-func (stop ValidatedPlaybackStop) ItemID() string        { return stop.itemID }
-func (stop ValidatedPlaybackStop) MediaSourceID() string { return stop.sourceID }
-func (stop ValidatedPlaybackStop) IsDynamic() bool       { return stop.dynamic }
+type ValidatedPlaybackStop = playstate.ValidatedStop
 
 // PlaybackValidatedStopAction owns a restrictive stop operation. The factory
 // installs only its memory fence; Cancel begins existing resource retirement
@@ -35,14 +29,23 @@ type PlaybackValidatedStopFactory func(ValidatedPlaybackStop) (PlaybackValidated
 type PlaybackSessionAdmission func(PlaySession) (cleanup func(), err error)
 
 func validatedPlaybackStopIdentity(owner PlaybackOwner, play PlaySession) (ValidatedPlaybackStop, error) {
-	if !validPlaybackOwner(owner) || !validClientPlaybackReference(play.ID) ||
-		play.UserID != owner.UserID || play.AuthSessionID != owner.SessionID || play.DeviceID != owner.DeviceID ||
-		play.ApplicationKey != owner.ApplicationKey || play.ApplicationClientID != owner.ApplicationClientID ||
-		play.ItemID == "" || play.MediaSourceID == "" {
+	stop, err := playstate.NewValidatedStop(
+		owner,
+		play.ID,
+		play.UserID,
+		play.AuthSessionID,
+		play.DeviceID,
+		play.ApplicationKey,
+		play.ApplicationClientID,
+		play.ItemID,
+		play.MediaSourceID,
+		play.IsDynamic,
+	)
+	if err != nil {
 		return ValidatedPlaybackStop{}, ErrNotFound
 	}
 	if _, err := sourceForItem(play.ItemID, play.MediaSourceID); err != nil {
 		return ValidatedPlaybackStop{}, err
 	}
-	return ValidatedPlaybackStop{owner: owner, playID: play.ID, itemID: play.ItemID, sourceID: play.MediaSourceID, dynamic: play.IsDynamic}, nil
+	return stop, nil
 }

@@ -1,6 +1,10 @@
 package library
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/moooyo/goby/internal/library/ingestparse"
+)
 
 // WithBasicVideoScanProbe uses a probe without optional seek analysis for
 // ordinary video imports. The prober supplied to New still handles explicit
@@ -28,21 +32,27 @@ func WithBasicAudioScanProbe(prober Prober) Option {
 }
 
 func scanIngestVideoLibrary(library Library) bool {
-	return library.CollectionType == "movies" || library.CollectionType == "tvshows" || library.CollectionType == "mixed"
+	return ingestparse.IsVideoIngestCollection(library.CollectionType)
 }
 
 func scanIngestMusicOrMixedLibrary(library Library) bool {
-	return library.CollectionType == "music" || library.CollectionType == "mixed"
+	return ingestparse.IsMusicOrMixedCollection(library.CollectionType)
 }
 
 func (state *scanState) scanProber(kind string, role scannedMediaRole) Prober {
-	if role == scannedRoleOrdinary && !state.task.job.ForceProbe {
-		if kind == "video" && scanIngestVideoLibrary(state.library) && state.store.basicVideoScanProbe != nil {
-			return state.store.basicVideoScanProbe
-		}
-		if kind == "audio" && scanIngestMusicOrMixedLibrary(state.library) && state.store.basicAudioScanProbe != nil {
-			return state.store.basicAudioScanProbe
-		}
+	switch ingestparse.SelectScanProbeTier(
+		state.library.CollectionType,
+		kind,
+		role == scannedRoleOrdinary,
+		state.task.job.ForceProbe,
+		state.store.basicVideoScanProbe != nil,
+		state.store.basicAudioScanProbe != nil,
+	) {
+	case ingestparse.ProbeTierBasicVideo:
+		return state.store.basicVideoScanProbe
+	case ingestparse.ProbeTierBasicAudio:
+		return state.store.basicAudioScanProbe
+	default:
+		return state.store.prober
 	}
-	return state.store.prober
 }

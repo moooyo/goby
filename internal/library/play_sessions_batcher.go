@@ -10,52 +10,28 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/moooyo/goby/internal/library/playstate"
 	"github.com/moooyo/goby/internal/notificationjournal"
 )
 
 const (
-	timeUpdateMaxBatchSize     = 64
-	timeUpdateEarlyFlushCount  = 24
-	timeUpdateCoalescedLinger  = 4 * time.Millisecond
-	timeUpdateFlushedLinger    = 5 * time.Millisecond
-	timeUpdateBusyWindow       = 40 * time.Millisecond
-	timeUpdateExpiryFloorGuard = 25 * time.Minute
+	timeUpdateMaxBatchSize     = playstate.TimeUpdateMaxBatchSize
+	timeUpdateEarlyFlushCount  = playstate.TimeUpdateEarlyFlushCount
+	timeUpdateCoalescedLinger  = playstate.TimeUpdateCoalescedLinger
+	timeUpdateFlushedLinger    = playstate.TimeUpdateFlushedLinger
+	timeUpdateBusyWindow       = playstate.TimeUpdateBusyWindow
+	timeUpdateExpiryFloorGuard = playstate.TimeUpdateExpiryFloorGuard
 )
 
 func playbackResumeBucketGo(pos, duration int64) int {
-	if duration < 1_200_000_000 || pos <= 0 {
-		return 0
-	}
-	hi := (duration/100)*90 + ((duration%100)*90+99)/100
-	if pos >= hi {
-		return 2
-	}
-	lo := (duration/100)*2 + ((duration%100)*2+99)/100
-	if pos >= lo {
-		return 1
-	}
-	return 0
+	return playstate.ResumeBucket(pos, duration)
 }
 
 // predictTimeUpdateFlush estimates whether a TimeUpdate will flush user_item_data.
 // PostgreSQL remains authoritative for should_flush and synchronous_commit; this
 // hint only separates async coalesced heartbeats from fsync-bound flushes.
 func predictTimeUpdateFlush(lastFlushedPos, duration int64, rawPos *int64) bool {
-	if rawPos == nil || lastFlushedPos < 0 || duration < 0 {
-		return true
-	}
-	nextPos := *rawPos
-	if nextPos > duration {
-		nextPos = duration
-	}
-	delta := nextPos - lastFlushedPos
-	if delta < 0 {
-		delta = -delta
-	}
-	if delta >= 150_000_000 {
-		return true
-	}
-	return playbackResumeBucketGo(lastFlushedPos, duration) != playbackResumeBucketGo(nextPos, duration)
+	return playstate.PredictTimeUpdateFlush(lastFlushedPos, duration, rawPos)
 }
 
 func buildTokenTimeUpdateEpochHitNoExpirySQL() string {
@@ -628,50 +604,20 @@ func (b *timeUpdateBatcher) popBatchLocked(acquireLock bool) ([]*timeUpdateBatch
 	if len(b.pending) == 0 {
 		return nil, false
 	}
-
-	batch := make([]*timeUpdateBatchItem, 0, min(len(b.pending), timeUpdateMaxBatchSize))
-	remaining := b.pending[:0]
-	type userItemKey struct{ userID, itemID string }
-	var seenPlay map[string]struct{}
-	var seenUserItem map[userItemKey]struct{}
-	if len(b.pending) > 1 {
-		seenPlay = make(map[string]struct{}, min(len(b.pending), timeUpdateMaxBatchSize))
-		seenUserItem = make(map[userItemKey]struct{}, min(len(b.pending), timeUpdateMaxBatchSize))
+	part := playstate.PartitionTimeUpdateBatch(b.pending, timeUpdateMaxBatchSize, func(req *timeUpdateBatchItem) playstate.TimeUpdateKey {
+		return playstate.TimeUpdateKey{
+			PlaySessionID: req.playSessionID,
+			UserID:        req.entry.userID,
+			ItemID:        req.itemID,
+			OmitExpiry:    req.omitExpiry,
+			Cancelled:     req.ctx.Err() != nil,
+		}
+	})
+	for _, req := range part.Cancelled {
+		req.resultCh <- timeUpdateBatchResult{err: req.ctx.Err()}
 	}
-	allOmitExpiry := true
-	for _, req := range b.pending {
-		if req.ctx.Err() != nil {
-			req.resultCh <- timeUpdateBatchResult{err: req.ctx.Err()}
-			continue
-		}
-		if len(batch) >= timeUpdateMaxBatchSize {
-			remaining = append(remaining, req)
-			continue
-		}
-		if seenPlay != nil {
-			ui := userItemKey{userID: req.entry.userID, itemID: req.itemID}
-			if _, dupPlay := seenPlay[req.playSessionID]; dupPlay {
-				remaining = append(remaining, req)
-				continue
-			}
-			if _, dupUI := seenUserItem[ui]; dupUI {
-				remaining = append(remaining, req)
-				continue
-			}
-			seenPlay[req.playSessionID] = struct{}{}
-			seenUserItem[ui] = struct{}{}
-		}
-		if !req.omitExpiry {
-			allOmitExpiry = false
-		}
-		batch = append(batch, req)
-	}
-	// Clear trailing references for GC.
-	for i := len(remaining); i < len(b.pending); i++ {
-		b.pending[i] = nil
-	}
-	b.pending = remaining
-	return batch, allOmitExpiry
+	b.pending = part.Remaining
+	return part.Batch, part.AllOmitExpiry
 }
 
 func (b *timeUpdateBatcher) execBatch(pool *pgxpool.Pool, batch []*timeUpdateBatchItem, omitExpiry bool) {

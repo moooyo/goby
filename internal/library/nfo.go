@@ -11,9 +11,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/moooyo/goby/internal/library/catalogmodel"
+	"github.com/moooyo/goby/internal/library/ingestparse"
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/metadata"
 )
@@ -228,34 +228,11 @@ func sameLocalNFOFile(first, second os.FileInfo) bool {
 }
 
 func fileNFOCandidates(path, itemType string) ([]string, string) {
-	base := strings.TrimSuffix(path, filepath.Ext(path)) + ".nfo"
-	switch itemType {
-	case "Movie":
-		fallback := filepath.Join(filepath.Dir(path), "movie.nfo")
-		if base == fallback {
-			return []string{base}, "movie"
-		}
-		return []string{base, fallback}, "movie"
-	case "Episode":
-		return []string{base}, "episodedetails"
-	default:
-		return nil, ""
-	}
+	return ingestparse.FileNFOCandidates(path, itemType)
 }
 
 func folderNFOCandidate(relative, itemType string) ([]string, string) {
-	name, kind := "", ""
-	switch itemType {
-	case "Series":
-		name, kind = "tvshow.nfo", "tvshow"
-	case "Season":
-		name, kind = "season.nfo", "season"
-	case "MusicAlbum":
-		name, kind = "album.nfo", "album"
-	default:
-		return nil, ""
-	}
-	return []string{filepath.Join(relative, name)}, kind
+	return ingestparse.FolderNFOCandidate(relative, itemType)
 }
 
 func describeFromLocal(name string, local localMetadata) (string, string, string) {

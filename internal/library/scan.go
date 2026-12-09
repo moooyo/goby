@@ -8,21 +8,16 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/moooyo/goby/internal/database"
+	"github.com/moooyo/goby/internal/library/ingestparse"
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/primaryio"
 )
-
-var episodePattern = regexp.MustCompile(`(?i)^(.*?)[ ._-]*s([0-9]{1,3})e([0-9]{1,4})(?:[^0-9].*)?$`)
-var seasonPattern = regexp.MustCompile(`(?i)^season[ ._-]*([0-9]{1,3})$`)
-var trackPattern = regexp.MustCompile(`^([0-9]{1,3})[ ._-]+(.+)$`)
 
 type hierarchy struct {
 	parentID, seriesID, seasonID, albumID string
@@ -823,58 +818,41 @@ type scannedMediaCommitResult struct {
 }
 
 func (state *scanState) classifyScannedMedia(path, kind string, current hierarchy, probe *media.Info) scannedMediaClassification {
-	cls := scannedMediaClassification{
-		name:     cleanName(strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))),
-		itemType: "Movie",
-		parentID: current.parentID,
-	}
-	if kind == "audio" {
-		cls.itemType = "Audio"
-		if current.albumID != "" {
-			cls.parentID = current.albumID
-		}
-		if matches := trackPattern.FindStringSubmatch(cls.name); len(matches) != 0 {
-			cls.indexNumber, _ = strconv.Atoi(matches[1])
-			cls.name = matches[2]
-		}
-		if probe.EmbeddedMusic != nil && probe.EmbeddedMusic.Version == media.CurrentMusicMetadataVersion {
-			if probe.EmbeddedMusic.Title != "" {
-				cls.name = probe.EmbeddedMusic.Title
-			}
-			if validTrackMusic(*probe.EmbeddedMusic) {
-				if probe.EmbeddedMusic.TrackNumber > 0 {
-					cls.indexNumber = probe.EmbeddedMusic.TrackNumber
-				}
-				if probe.EmbeddedMusic.DiscNumber > 0 {
-					cls.parentIndex = probe.EmbeddedMusic.DiscNumber
-				}
-			}
-		}
-		return cls
-	}
-	matches := episodePattern.FindStringSubmatch(strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)))
-	if state.library.CollectionType == "tvshows" || (state.library.CollectionType == "mixed" && len(matches) != 0) {
-		cls.itemType = "Episode"
-		if len(matches) != 0 {
-			cls.parentNumberDefined = true
-			cls.parentIndex, _ = strconv.Atoi(matches[2])
-			cls.indexNumber, _ = strconv.Atoi(matches[3])
-			cls.virtualSeriesID = current.seriesID
-			cls.needVirtualSeries = cls.virtualSeriesID == ""
-			if cls.needVirtualSeries {
-				cls.virtualSeriesName = cleanName(matches[1])
-				if cls.virtualSeriesName == "" {
-					cls.virtualSeriesName = filepath.Base(state.root.path)
-				}
-			}
-			cls.parentID = current.seasonID
-			cls.needVirtualSeason = cls.parentID == "" || current.seasonNumber != cls.parentIndex
-		} else if current.seasonID != "" {
-			cls.parentID, cls.parentIndex = current.seasonID, current.seasonNumber
-			cls.parentNumberDefined = true
+	var music ingestparse.EmbeddedMusicMeta
+	if kind == "audio" && probe.EmbeddedMusic != nil && probe.EmbeddedMusic.Version == media.CurrentMusicMetadataVersion {
+		music.Title = probe.EmbeddedMusic.Title
+		if validTrackMusic(*probe.EmbeddedMusic) {
+			music.ApplyTrackNumbers = true
+			music.TrackNumber = probe.EmbeddedMusic.TrackNumber
+			music.DiscNumber = probe.EmbeddedMusic.DiscNumber
 		}
 	}
-	return cls
+	parsed := ingestparse.ClassifyScannedMedia(
+		state.library.CollectionType,
+		filepath.Base(state.root.path),
+		path,
+		kind,
+		ingestparse.MediaHierarchy{
+			ParentID:     current.parentID,
+			SeriesID:     current.seriesID,
+			SeasonID:     current.seasonID,
+			AlbumID:      current.albumID,
+			SeasonNumber: current.seasonNumber,
+		},
+		music,
+	)
+	return scannedMediaClassification{
+		name:                parsed.Name,
+		itemType:            parsed.ItemType,
+		parentID:            parsed.ParentID,
+		indexNumber:         parsed.IndexNumber,
+		parentIndex:         parsed.ParentIndex,
+		parentNumberDefined: parsed.ParentNumberDefined,
+		virtualSeriesID:     parsed.VirtualSeriesID,
+		virtualSeriesName:   parsed.VirtualSeriesName,
+		needVirtualSeries:   parsed.NeedVirtualSeries,
+		needVirtualSeason:   parsed.NeedVirtualSeason,
+	}
 }
 
 func (state *scanState) shouldDeferEmbeddedArtwork(path, itemType string, probe *media.Info) bool {
@@ -2172,12 +2150,11 @@ func (state *scanState) scannedRenameCandidateAbsent(candidate storedFile) (_ bo
 }
 
 func ignoredName(name string) bool {
-	lower := strings.ToLower(name)
-	return strings.HasPrefix(name, ".") || strings.HasPrefix(name, "~") || strings.HasSuffix(lower, ".tmp") || strings.HasSuffix(lower, ".part") || strings.HasSuffix(lower, ".partial") || strings.HasSuffix(lower, ".download") || strings.HasSuffix(name, "~")
+	return ingestparse.IgnoredName(name)
 }
 
 func cleanName(name string) string {
-	return strings.Join(strings.Fields(strings.NewReplacer(".", " ", "_", " ").Replace(name)), " ")
+	return ingestparse.CleanName(name)
 }
 
 func containsAudio(entries []os.DirEntry) bool {
@@ -2193,14 +2170,7 @@ func containsAudio(entries []os.DirEntry) bool {
 }
 
 func extensionKind(name string) string {
-	switch strings.ToLower(filepath.Ext(name)) {
-	case ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".m4v", ".webm", ".mpg", ".mpeg", ".ts", ".m2ts", ".mts", ".vob", ".ogv", ".3gp":
-		return "video"
-	case ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".wma", ".aiff", ".aif", ".alac", ".ape", ".mka":
-		return "audio"
-	default:
-		return ""
-	}
+	return ingestparse.ExtensionKind(name)
 }
 
 // PostgreSQL timestamps have microsecond precision, while file timestamps may

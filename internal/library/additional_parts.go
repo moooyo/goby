@@ -6,17 +6,14 @@ import (
 	"fmt"
 	"os"
 	"path"
-	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/moooyo/goby/internal/library/ingestparse"
 )
 
-const maxAdditionalParts = 16
-
-var additionalPartName = regexp.MustCompile(`(?i)^(.+?)[ ._-]+(part|cd)[ ._-]*([1-9][0-9]?)$`)
+const maxAdditionalParts = ingestparse.MaxAdditionalParts
 
 type additionalPartIdentity struct {
 	directory string
@@ -26,21 +23,16 @@ type additionalPartIdentity struct {
 }
 
 func parseAdditionalPart(relative string) (additionalPartIdentity, bool) {
-	if !validMediaSourceRelativePath(relative) || path.Clean(relative) != relative {
+	parsed, ok := ingestparse.ParseAdditionalPart(relative)
+	if !ok {
 		return additionalPartIdentity{}, false
 	}
-	name := path.Base(relative)
-	name = strings.TrimSuffix(name, path.Ext(name))
-	match := additionalPartName.FindStringSubmatch(name)
-	if len(match) != 4 {
-		return additionalPartIdentity{}, false
-	}
-	index, err := strconv.Atoi(match[3])
-	stem := strings.TrimRight(match[1], " ._-")
-	if err != nil || index < 1 || index > maxAdditionalParts || strings.TrimSpace(stem) == "" {
-		return additionalPartIdentity{}, false
-	}
-	return additionalPartIdentity{directory: path.Dir(relative), stem: stem, kind: strings.ToLower(match[2]), index: index}, true
+	return additionalPartIdentity{
+		directory: parsed.Directory,
+		stem:      parsed.Stem,
+		kind:      parsed.Kind,
+		index:     parsed.Index,
+	}, true
 }
 
 // AdditionalParts recognizes only explicit contiguous part/cd names in one

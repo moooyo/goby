@@ -5,124 +5,79 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"regexp"
-	"strconv"
-	"strings"
 
 	"github.com/moooyo/goby/internal/database"
+	"github.com/moooyo/goby/internal/library/ingestparse"
 )
 
-const tvRootSeriesPath = "//series/root"
+const tvRootSeriesPath = ingestparse.TVRootSeriesPath
 
 func tvVirtualSeriesPath(name string) string {
-	key := "//series/" + strings.ToLower(name)
-	if key == tvRootSeriesPath {
-		// A filename-derived name is one path component. Keep the physical
-		// root's existing key and reserve a separate key for the flat show.
-		return "//series/flat/root"
-	}
-	return key
+	return ingestparse.TVVirtualSeriesPath(name)
 }
 
 func tvSeasonNumber(name string) (int, bool) {
-	if strings.EqualFold(name, "Specials") {
-		return 0, true
-	}
-	match := seasonPattern.FindStringSubmatch(name)
-	if match == nil {
-		return 0, false
-	}
-	number, _ := strconv.Atoi(match[1])
-	return number, true
+	return ingestparse.TVSeasonNumber(name)
 }
 
 func tvVideoEntry(entry os.DirEntry) bool {
-	return entry.Type().IsRegular() && !ignoredName(entry.Name()) && extensionKind(entry.Name()) == "video"
+	return ingestparse.IsTVVideoEntry(ingestparse.DirEntrySummary{
+		Name:      entry.Name(),
+		IsDir:     entry.IsDir(),
+		IsRegular: entry.Type().IsRegular(),
+	})
 }
-
-var tvDiscDirectory = regexp.MustCompile(`(?i)^(disc|disk|cd)[ ._-]*[0-9]{1,3}$`)
 
 type tvSeasonReadBudget struct {
 	entries, bytes int
 }
 
+func summarizeDirEntries(entries []os.DirEntry) []ingestparse.DirEntrySummary {
+	out := make([]ingestparse.DirEntrySummary, len(entries))
+	for i, entry := range entries {
+		out[i] = ingestparse.DirEntrySummary{
+			Name:      entry.Name(),
+			IsDir:     entry.IsDir(),
+			IsRegular: entry.Type().IsRegular(),
+		}
+	}
+	return out
+}
+
 // Directory classification needs only the marker's name and type. Disabling
 // NFO import must not change the hierarchy or clear already imported values.
 func tvShowMetadataPresent(entries []os.DirEntry) bool {
-	for _, entry := range entries {
-		if entry.Name() == "tvshow.nfo" && entry.Type().IsRegular() {
-			return true
-		}
-	}
-	return false
+	return ingestparse.TVShowMetadataPresent(summarizeDirEntries(entries))
 }
 
 // A grouping directory cannot inherit series evidence from arbitrary
 // descendants. Inspect its own entries and its immediate season directories,
 // including one disc level. Loose, unnumbered videos still work in leaf folders.
 func (state *scanState) tvSeriesDirectory(relative string, info os.FileInfo, entries []os.DirEntry, remainingDepth int) (bool, error) {
-	if tvShowMetadataPresent(entries) {
+	switch ingestparse.ClassifyTVDirectory(summarizeDirEntries(entries), remainingDepth) {
+	case ingestparse.TVDirectoryIsSeries:
 		return true, nil
-	}
-	var hasVideo, hasDirectories, hasSeason, numbered, mixedTitles bool
-	var title string
-	for _, entry := range entries {
-		name := entry.Name()
-		if ignoredName(name) {
-			continue
-		}
-		if entry.IsDir() {
-			hasDirectories = true
-			if _, ok := tvSeasonNumber(name); ok {
-				hasSeason = true
-			}
-			continue
-		}
-		if !tvVideoEntry(entry) {
-			continue
-		}
-		hasVideo = true
-		match := episodePattern.FindStringSubmatch(strings.TrimSuffix(name, filepath.Ext(name)))
-		if match == nil {
-			continue
-		}
-		numbered = true
-		// A flat folder of episodes from several named shows is a grouping
-		// folder unless a stronger local marker says otherwise.
-		show := cleanName(match[1])
-		if show == "" {
-			continue
-		}
-		if title == "" {
-			title = show
-		} else if !strings.EqualFold(title, show) {
-			mixedTitles = true
-		}
-	}
-	if !mixedTitles && (numbered || hasVideo && !hasDirectories) {
-		return true, nil
-	}
-	if !hasSeason || remainingDepth < 1 {
+	case ingestparse.TVDirectoryNeedsSeasonLookahead:
+		return state.tvChildDirectoryHasVideo(relative, info, entries, remainingDepth, func(name string) bool {
+			_, ok := tvSeasonNumber(name)
+			return ok
+		})
+	default:
 		return false, nil
 	}
-	return state.tvChildDirectoryHasVideo(relative, info, entries, remainingDepth, func(name string) bool {
-		_, ok := tvSeasonNumber(name)
-		return ok
-	})
 }
 
 // A registered root may itself be a show. In that case, keep its immediate
 // season directory even if the episodes are all in a single disc level.
 func (state *scanState) tvRootSeasonHasVideo(relative string, info os.FileInfo, entries []os.DirEntry, remainingDepth int) (bool, error) {
-	if tvShowMetadataPresent(entries) {
+	switch ingestparse.ClassifyTVRootSeason(summarizeDirEntries(entries)) {
+	case ingestparse.TVRootSeasonBlockedByShowNFO:
 		return false, nil
+	case ingestparse.TVRootSeasonHasDirectVideo:
+		return true, nil
+	default:
+		return state.tvChildDirectoryHasVideo(relative, info, entries, remainingDepth, ingestparse.IsTVDiscDirectory)
 	}
-	for _, entry := range entries {
-		if tvVideoEntry(entry) {
-			return true, nil
-		}
-	}
-	return state.tvChildDirectoryHasVideo(relative, info, entries, remainingDepth, tvDiscDirectory.MatchString)
 }
 
 func (state *scanState) tvChildDirectoryHasVideo(relative string, info os.FileInfo, entries []os.DirEntry, remainingDepth int,
@@ -228,7 +183,7 @@ func (state *scanState) tvLookaheadHasVideo(ctx context.Context, parent *os.Root
 				switch {
 				case tvVideoEntry(entry):
 					found = true
-				case remainingDepth > 0 && entry.IsDir() && tvDiscDirectory.MatchString(entryName):
+				case remainingDepth > 0 && entry.IsDir() && ingestparse.IsTVDiscDirectory(entryName):
 					// Check one disc level, not an arbitrary subtree under the season.
 					found, childErr = state.tvLookaheadHasVideo(ctx, root, relative, entryName, 0, budget)
 				}

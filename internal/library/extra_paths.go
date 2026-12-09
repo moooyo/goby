@@ -1,82 +1,39 @@
 package library
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
-	"path"
-	"strings"
+
+	"github.com/moooyo/goby/internal/library/ingestparse"
 )
 
-type extraPathClassification struct {
-	Reserved       bool
-	Kind           string
-	OwnerDirectory string
-	Boundary       string
-}
+type extraPathClassification = ingestparse.ExtraPathClassification
 
-// classifyExtraPath recognizes only the witnessed Movie directory layouts.
-// The first auxiliary directory owns its entire subtree: a nested theme or
-// extra directory cannot promote resources through that outer reservation.
-// Callers apply this policy only to Movies collections.
 func classifyExtraPath(relative string, mode fs.FileMode) (extraPathClassification, error) {
-	ordinary := extraPathClassification{}
-	if relative == "." || !validMediaSourceRelativePath(relative) || path.Clean(relative) != relative ||
-		strings.TrimSpace(relative) == "" {
-		return ordinary, fmt.Errorf("%w: extra paths must be canonical local relative entry paths", ErrInvalidInput)
+	result, err := ingestparse.ClassifyExtraPath(relative, mode)
+	if err != nil {
+		if errors.Is(err, ingestparse.ErrInvalidInput) {
+			return result, fmt.Errorf("%w: %s", ErrInvalidInput, err.Error())
+		}
+		return result, err
 	}
-	if mode.Type() != 0 && mode.Type() != fs.ModeDir {
-		return ordinary, fmt.Errorf("%w: extra classification requires a regular file or directory without symlinks", ErrInvalidInput)
-	}
-	parts := strings.Split(relative, "/")
-	last := len(parts) - 1
-	for index, component := range parts {
-		if index == last && !mode.IsDir() {
-			break
-		}
-		if themePathDirectoryLayout(component) != themePathLayoutNone {
-			return ordinary, nil
-		}
-		kind := extraDirectoryKind(component)
-		if kind == "" {
-			continue
-		}
-		owner := "."
-		if index != 0 {
-			owner = strings.Join(parts[:index], "/")
-		}
-		result := extraPathClassification{Reserved: true, OwnerDirectory: owner, Boundary: strings.Join(parts[:index+1], "/")}
-		if !mode.IsDir() && index == last-1 && !ignoredName(parts[last]) && extensionKind(parts[last]) == "video" {
-			result.Kind = kind
-		}
-		return result, nil
-	}
-	return ordinary, nil
+	return result, nil
 }
 
 func extraDirectoryKind(name string) string {
-	switch {
-	case themePathNameEqual(name, "featurettes"):
-		return ExtraKindClip
-	case themePathNameEqual(name, "deleted scenes"):
-		return ExtraKindDeletedScene
-	case themePathNameEqual(name, "trailers"):
-		return ExtraKindTrailer
-	default:
-		return ""
-	}
+	return ingestparse.ExtraDirectoryKind(name)
 }
 
 // classifyScannedThemePath adds the Movie-only outer extra boundary without
 // changing the historical theme classifier used by other collection types.
 func (state *scanState) classifyScannedThemePath(relative string, mode fs.FileMode) (themePathClassification, error) {
-	if state.library.CollectionType == "movies" {
-		extra, err := classifyExtraPath(relative, mode)
-		if err != nil {
-			return themePathClassification{}, err
+	result, err := ingestparse.ClassifyScannedThemePath(state.library.CollectionType, relative, mode)
+	if err != nil {
+		if errors.Is(err, ingestparse.ErrInvalidInput) {
+			return result, fmt.Errorf("%w: %s", ErrInvalidInput, err.Error())
 		}
-		if extra.Reserved {
-			return themePathClassification{Kind: themePathKindNone, Layout: themePathLayoutNone}, nil
-		}
+		return result, err
 	}
-	return classifyThemePath(relative, mode)
+	return result, nil
 }

@@ -2,8 +2,8 @@ package library
 
 import (
 	"context"
-	"path/filepath"
 
+	"github.com/moooyo/goby/internal/library/ingestparse"
 	"github.com/moooyo/goby/internal/primaryio"
 )
 
@@ -14,38 +14,15 @@ func scanOperationRootRoute(catalog string, root libraryRoot, configured []strin
 	if catalog == "" || root.id == "" {
 		return primaryRootIORoute{}, ErrUnavailable
 	}
-	exact := false
-	domain := root.allowedPath
-	for _, approved := range configured {
-		if approved == root.allowedPath {
-			exact = true
-		}
-		if pathWithin(approved, root.allowedPath) && len(approved) < len(domain) {
-			domain = approved
-		}
-	}
-	if !exact || domain == "" || !filepath.IsAbs(domain) {
+	domain, domains, ok := ingestparse.ResolveRootRouteDomains(root.allowedPath, configured)
+	if !ok {
 		return primaryRootIORoute{}, ErrUnavailable
 	}
-	route := primaryio.Route{Roots: []primaryio.RootKey{{Catalog: catalog, RootID: root.id}}}
-	seen := make(map[string]bool)
-	addDomain := func(path string) {
-		path = filepath.Clean(path)
-		if !seen[path] {
-			seen[path] = true
-			route.Domains = append(route.Domains, path)
-		}
+	route := primaryio.Route{
+		Roots:   []primaryio.RootKey{{Catalog: catalog, RootID: root.id}},
+		Domains: domains,
 	}
-	addDomain(domain)
-	for _, approved := range configured {
-		if pathWithin(approved, root.allowedPath) {
-			addDomain(approved)
-		}
-	}
-	if len(route.Domains) > 16 {
-		return primaryRootIORoute{}, ErrUnavailable
-	}
-	return primaryRootIORoute{route: route, domain: filepath.Clean(domain)}, nil
+	return primaryRootIORoute{route: route, domain: domain}, nil
 }
 
 // copyRoute returns a private route copy after the caller has checked the

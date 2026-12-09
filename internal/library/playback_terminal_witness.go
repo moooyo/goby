@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/moooyo/goby/internal/library/playstate"
 )
 
 // ConfirmOwnedPlaybackTerminal is an internal negative retention witness for
@@ -12,10 +13,7 @@ import (
 // performs one ordinary Data statement and never writes/creates/expires a row.
 // Callers may only collect actual ownerless stopped lifetimes after true.
 func (s *Store) ConfirmOwnedPlaybackTerminal(ctx context.Context, owner PlaybackOwner, canonicalID, itemID, sourceID string) (bool, error) {
-	if ctx == nil || !validPlaybackOwner(owner) || !validClientPlaybackReference(canonicalID) || itemID == "" || len(itemID) > 256 || len(sourceID) > 256 {
-		return false, ErrInvalidInput
-	}
-	if sourceID == "" {
+	if ctx == nil || !playstate.ValidTerminalWitnessArgs(owner, canonicalID, itemID, sourceID) {
 		return false, ErrInvalidInput
 	}
 	if _, err := sourceForItem(itemID, sourceID); err != nil {
@@ -48,5 +46,5 @@ func (s *Store) ConfirmOwnedPlaybackTerminal(ctx context.Context, owner Playback
 	if !s.Available() {
 		return false, ErrUnavailable
 	}
-	return state == "Stopped" || state == "Expired", nil
+	return playstate.IsTerminalState(state), nil
 }

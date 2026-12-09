@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -13,17 +12,12 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/moooyo/goby/internal/database"
 	"github.com/moooyo/goby/internal/identity"
+	"github.com/moooyo/goby/internal/library/playstate"
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/notificationjournal"
 )
 
-type PlaybackOwner struct {
-	UserID, SessionID, DeviceID string
-	// PeerIP is the transport address retained from the authenticated principal.
-	PeerIP              string
-	ApplicationClientID string
-	ApplicationKey      bool
-}
+type PlaybackOwner = playstate.Owner
 
 type PlaySession struct {
 	ID, UserID, AuthSessionID, DeviceID, ItemID, MediaSourceID, State string
@@ -42,51 +36,29 @@ type PlaySession struct {
 	clientCorrelated                                                  bool
 }
 
-const progressUserDataCoalesceTicks = 15 * media.TicksPerSecond
+const progressUserDataCoalesceTicks = playstate.ProgressUserDataCoalesceTicks
 
 func playbackResumeBucket(position, duration int64) int {
-	if duration < 120*media.TicksPerSecond || position <= 0 {
-		return 0
-	}
-	minimum := duration/100*2 + (duration%100*2+99)/100
-	completion := duration/100*90 + (duration%100*90+99)/100
-	if position >= completion {
-		return 2
-	}
-	if position >= minimum {
-		return 1
-	}
-	return 0
+	return playstate.ResumeBucket(position, duration)
 }
 
 func sameOptionalStreamIndex(reported, previous *int) bool {
-	if reported == nil {
-		return true
-	}
-	return previous != nil && *reported == *previous
+	return playstate.SameOptionalStreamIndex(reported, previous)
 }
 
 func shouldCoalesceProgressUserData(event string, report PlaybackReport, previousSession PlaySession, nextState string, countNow bool, nextPosition, duration int64, data UserData) bool {
-	if event != "Progress" || !strings.EqualFold(report.EventName, "TimeUpdate") {
-		return false
-	}
-	if countNow || nextState != "Playing" || previousSession.State != "Playing" {
-		return false
-	}
-	if report.PlayerState != nil && (!sameOptionalStreamIndex(report.PlayerState.AudioStreamIndex, previousSession.PlayerState.AudioStreamIndex) ||
-		!sameOptionalStreamIndex(report.PlayerState.SubtitleStreamIndex, previousSession.PlayerState.SubtitleStreamIndex)) {
-		return false
-	}
-	// Never coalesce across the 2% Resume entry or 90% completion thresholds so
-	// an abrupt client disconnect still preserves accurate Resume visibility.
-	if playbackResumeBucket(data.PlaybackPositionTicks, duration) != playbackResumeBucket(nextPosition, duration) {
-		return false
-	}
-	delta := nextPosition - data.PlaybackPositionTicks
-	if delta < 0 {
-		delta = -delta
-	}
-	return delta < progressUserDataCoalesceTicks
+	return playstate.ShouldCoalesceProgressUserData(
+		event,
+		report.EventName,
+		previousSession.State,
+		nextState,
+		countNow,
+		report.PlayerState,
+		previousSession.PlayerState,
+		nextPosition,
+		duration,
+		data.PlaybackPositionTicks,
+	)
 }
 
 // Event reports use database-lock processing order. Position may move backward for seeks;
@@ -137,23 +109,7 @@ func scanPlaySession(row rowScanner) (PlaySession, error) {
 }
 
 func validPlaybackOwner(owner PlaybackOwner) bool {
-	if owner.ApplicationKey && owner.UserID != "" || !owner.ApplicationKey && strings.TrimSpace(owner.UserID) == "" {
-		return false
-	}
-	if !owner.ApplicationKey && owner.ApplicationClientID != "" {
-		return false
-	}
-	identifiers := []string{owner.SessionID}
-	if owner.ApplicationKey {
-		identifiers = append(identifiers, owner.ApplicationClientID)
-	}
-	for _, value := range identifiers {
-		if strings.TrimSpace(value) == "" || len(value) > 256 || strings.ContainsRune(value, '\x00') || !utf8.ValidString(value) {
-			return false
-		}
-	}
-	return len(owner.UserID) <= 256 && !strings.ContainsRune(owner.UserID, '\x00') && utf8.ValidString(owner.UserID) &&
-		len(owner.DeviceID) <= 256 && !strings.ContainsRune(owner.DeviceID, '\x00') && utf8.ValidString(owner.DeviceID)
+	return playstate.ValidOwner(owner)
 }
 
 func (s *Store) beginPlaybackWrite(ctx context.Context, owner PlaybackOwner) (pgx.Tx, libraryAccess, error) {
@@ -291,10 +247,7 @@ func sourceForItem(itemID, requested string) (string, error) {
 }
 
 func clampPosition(position, duration int64) int64 {
-	if position > duration {
-		return duration
-	}
-	return position
+	return playstate.ClampPosition(position, duration)
 }
 
 func readOwnedCanonicalPlaySession(ctx context.Context, tx pgx.Tx, owner PlaybackOwner, id string, lock bool) (PlaySession, error) {
@@ -844,36 +797,18 @@ func (s *Store) listPlaybackSessions(ctx context.Context, subject Subject, admin
 }
 
 func canonicalPlaybackEvent(event string) (string, error) {
-	switch strings.ToLower(strings.TrimSpace(event)) {
-	case "started":
-		return "Started", nil
-	case "progress":
-		return "Progress", nil
-	case "ping":
-		return "Ping", nil
-	case "stopped":
-		return "Stopped", nil
-	default:
+	canonical, err := playstate.CanonicalEvent(event)
+	if err != nil {
 		return "", ErrInvalidInput
 	}
+	return canonical, nil
 }
 
 // stopPosition is Goby's explicit initial completion policy, using the observed
 // reference defaults of 2% minimum, 90% maximum and 120 seconds minimum length.
 // Progress reports keep their raw bounded position; normalization occurs on stop.
 func stopPosition(position, duration int64) (int64, bool) {
-	if duration <= 0 || position <= 0 {
-		return 0, false
-	}
-	minimum := duration/100*2 + (duration%100*2+99)/100
-	completion := duration/100*90 + (duration%100*90+99)/100
-	if position >= completion {
-		return 0, true
-	}
-	if duration < 120*media.TicksPerSecond || position < minimum {
-		return 0, false
-	}
-	return position, false
+	return playstate.StopPosition(position, duration)
 }
 
 func (s *Store) ReportPlayback(ctx context.Context, owner PlaybackOwner, report PlaybackReport) (PlaySession, UserData, error) {
@@ -1109,28 +1044,21 @@ func (s *Store) reportPlaybackAttempt(ctx context.Context, owner PlaybackOwner, 
 		return session, data, false, nil
 	}
 	previousSession := session
-	duration := item.duration
-	position := clampPosition(session.PositionTicks, duration)
-	if session.IsDynamic {
-		duration, position = 0, session.PositionTicks
-	}
-	if report.PositionTicks != nil && event != "Ping" {
-		position = clampPosition(*report.PositionTicks, duration)
-		if session.IsDynamic {
-			position = *report.PositionTicks
-		}
-	}
-	countNow := !session.counted && (event == "Started" || event == "Progress" || (event == "Stopped" && position > 0))
-	counted := session.counted || countNow
-	state := session.State
-	if event == "Started" || event == "Progress" {
-		state = "Playing"
-		if report.IsPaused {
-			state = "Paused"
-		}
-	} else if event == "Stopped" {
-		state = "Stopped"
-	}
+	transition := playstate.ComputeTransition(playstate.TransitionInput{
+		Event:                 event,
+		CurrentState:          session.State,
+		CurrentPositionTicks:  session.PositionTicks,
+		AlreadyCounted:        session.counted,
+		IsDynamic:             session.IsDynamic,
+		ItemDurationTicks:     item.duration,
+		ReportedPositionTicks: report.PositionTicks,
+		IsPaused:              report.IsPaused,
+	})
+	duration := transition.NextDurationTicks
+	position := transition.NextPositionTicks
+	countNow := transition.CountNow
+	counted := transition.Counted
+	state := transition.NextState
 	session, err = scanPlaySession(tx.QueryRow(ctx, `UPDATE play_sessions SET state = $2,
 		position_ticks = $3, duration_ticks = $4, counted = $5,
 		playback_revision = playback_revision + CASE WHEN $9::boolean THEN 1 ELSE 0 END,
@@ -1147,15 +1075,14 @@ func (s *Store) reportPlaybackAttempt(ctx context.Context, owner PlaybackOwner, 
 		if shouldCoalesceProgressUserData(event, report, previousSession, state, countNow, position, duration, data) {
 			session.CoalescedUserData = true
 		} else {
-			if countNow && data.PlayCount < math.MaxInt32 {
-				data.PlayCount++
-			}
-			data.PlaybackPositionTicks = position
-			if event == "Stopped" {
-				var completed bool
-				data.PlaybackPositionTicks, completed = stopPosition(position, item.duration)
-				data.Played = data.Played || completed
-			}
+			updated := playstate.ApplyProgressUserData(playstate.UserDataProgress{
+				PlaybackPositionTicks: data.PlaybackPositionTicks,
+				PlayCount:             data.PlayCount,
+				Played:                data.Played,
+			}, event, countNow, position, item.duration)
+			data.PlaybackPositionTicks = updated.PlaybackPositionTicks
+			data.PlayCount = updated.PlayCount
+			data.Played = updated.Played
 			data, err = scanUserData(tx.QueryRow(ctx, `UPDATE user_item_data SET playback_position_ticks = $3,
 				play_count = $4, played = $5, last_played_at = CASE WHEN $6 THEN clock_timestamp() ELSE last_played_at END,
 				updated_at = clock_timestamp() WHERE user_id = $1 AND item_id = $2 RETURNING `+userDataColumns,

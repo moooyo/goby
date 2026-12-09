@@ -7,11 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/moooyo/goby/internal/library/ingestparse"
 	"github.com/moooyo/goby/internal/media"
 )
 
@@ -302,40 +302,29 @@ func (state *scanState) prepareBatchMediaItem(entry readyProbeWork) (*preparedBa
 	path, kind, current := work.path, work.kind, work.hierarchy
 	info, probe := input.info, input.probe
 	relative := filepath.ToSlash(path)
-	name := cleanName(strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)))
-	itemType, parentID, indexNumber, parentIndex := "Movie", current.parentID, 0, 0
-	parentNumberDefined := false
-	if kind == "audio" {
-		itemType = "Audio"
-		if current.albumID != "" {
-			parentID = current.albumID
-		}
-		if matches := trackPattern.FindStringSubmatch(name); len(matches) != 0 {
-			indexNumber, _ = strconv.Atoi(matches[1])
-			name = matches[2]
-		}
-		if probe.EmbeddedMusic != nil && probe.EmbeddedMusic.Version == media.CurrentMusicMetadataVersion && probe.EmbeddedMusic.Title != "" {
-			name = probe.EmbeddedMusic.Title
-		}
-	} else {
-		matches := episodePattern.FindStringSubmatch(strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)))
-		if state.library.CollectionType == "tvshows" || (state.library.CollectionType == "mixed" && len(matches) != 0) {
-			itemType = "Episode"
-			if len(matches) != 0 {
-				parentNumberDefined = true
-				parentIndex, _ = strconv.Atoi(matches[2])
-				indexNumber, _ = strconv.Atoi(matches[3])
-				if current.seriesID == "" || current.seasonID == "" || current.seasonNumber != parentIndex {
-					// Virtual series/season creation must run through the single-item path.
-					return nil, false, nil
-				}
-				parentID = current.seasonID
-			} else if current.seasonID != "" {
-				parentID, parentIndex = current.seasonID, current.seasonNumber
-				parentNumberDefined = true
-			}
-		}
+	var music ingestparse.EmbeddedMusicMeta
+	if kind == "audio" && probe.EmbeddedMusic != nil && probe.EmbeddedMusic.Version == media.CurrentMusicMetadataVersion {
+		music.Title = probe.EmbeddedMusic.Title
 	}
+	cls := ingestparse.ClassifyScannedMedia(
+		state.library.CollectionType,
+		filepath.Base(state.root.path),
+		path,
+		kind,
+		ingestparse.MediaHierarchy{
+			ParentID:     current.parentID,
+			SeriesID:     current.seriesID,
+			SeasonID:     current.seasonID,
+			AlbumID:      current.albumID,
+			SeasonNumber: current.seasonNumber,
+		},
+		music,
+	)
+	if cls.NeedVirtualSeries || cls.NeedVirtualSeason {
+		// Virtual series/season creation must run through the single-item path.
+		return nil, false, nil
+	}
+	name, itemType, parentID, indexNumber, parentIndex, parentNumberDefined := cls.Name, cls.ItemType, cls.ParentID, cls.IndexNumber, cls.ParentIndex, cls.ParentNumberDefined
 	if itemType == "Episode" {
 		if _, namedPair := episodeFilePair(path); namedPair {
 			return nil, false, nil

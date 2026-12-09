@@ -13,6 +13,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/moooyo/goby/internal/database"
+	"github.com/moooyo/goby/internal/library/ingestparse"
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/primaryio"
 )
@@ -1248,44 +1249,33 @@ func (state *scanState) matchWarmPrefetchedFile(path, kind string, current hiera
 		return storedFile{}, nil, false
 	}
 	// Compute expected item classification & display fields identically to publishScannedMediaAttempt.
-	name := cleanName(strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)))
-	itemType, parentID, indexNumber, parentIndex := "Movie", current.parentID, 0, 0
-	if kind == "audio" {
-		itemType = "Audio"
-		if current.albumID != "" {
-			parentID = current.albumID
-		}
-		if matches := trackPattern.FindStringSubmatch(name); len(matches) != 0 {
-			indexNumber, _ = strconv.Atoi(matches[1])
-			name = matches[2]
-		}
-		if fp.musicMetadataVersion == media.CurrentMusicMetadataVersion {
-			if fp.embeddedTitle != "" {
-				name = fp.embeddedTitle
-			}
-			if fp.embeddedTrack > 0 {
-				indexNumber = fp.embeddedTrack
-			}
-			if fp.embeddedDisc > 0 {
-				parentIndex = fp.embeddedDisc
-			}
-		}
-	} else {
-		matches := episodePattern.FindStringSubmatch(strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)))
-		if state.library.CollectionType == "tvshows" || (state.library.CollectionType == "mixed" && len(matches) != 0) {
-			itemType = "Episode"
-			if len(matches) != 0 {
-				parentIndex, _ = strconv.Atoi(matches[2])
-				indexNumber, _ = strconv.Atoi(matches[3])
-				if current.seriesID == "" || current.seasonID == "" || current.seasonNumber != parentIndex {
-					return storedFile{}, nil, false
-				}
-				parentID = current.seasonID
-			} else if current.seasonID != "" {
-				parentID, parentIndex = current.seasonID, current.seasonNumber
-			}
+	var music ingestparse.EmbeddedMusicMeta
+	if kind == "audio" && fp.musicMetadataVersion == media.CurrentMusicMetadataVersion {
+		music = ingestparse.EmbeddedMusicMeta{
+			Title:             fp.embeddedTitle,
+			TrackNumber:       fp.embeddedTrack,
+			DiscNumber:        fp.embeddedDisc,
+			ApplyTrackNumbers: true,
 		}
 	}
+	cls := ingestparse.ClassifyScannedMedia(
+		state.library.CollectionType,
+		filepath.Base(state.root.path),
+		path,
+		kind,
+		ingestparse.MediaHierarchy{
+			ParentID:     current.parentID,
+			SeriesID:     current.seriesID,
+			SeasonID:     current.seasonID,
+			AlbumID:      current.albumID,
+			SeasonNumber: current.seasonNumber,
+		},
+		music,
+	)
+	if cls.NeedVirtualSeries || cls.NeedVirtualSeason {
+		return storedFile{}, nil, false
+	}
+	name, itemType, parentID, indexNumber, parentIndex := cls.Name, cls.ItemType, cls.ParentID, cls.IndexNumber, cls.ParentIndex
 	if itemType == "Episode" {
 		if _, namedPair := episodeFilePair(path); namedPair {
 			return storedFile{}, nil, false

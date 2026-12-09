@@ -4,18 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/moooyo/goby/internal/library/playstate"
 )
 
 const (
-	maxClientPlaybackReferenceBytes     = 256
-	maxClientPlaybackReferencesPerAuth  = 65_536
-	maxClientPlaybackReferencesPerUser  = 262_144
-	clientPlaybackReferenceCleanupBatch = 256
+	maxClientPlaybackReferenceBytes     = playstate.MaxClientReferenceBytes
+	maxClientPlaybackReferencesPerAuth  = playstate.MaxClientReferencesPerAuth
+	maxClientPlaybackReferencesPerUser  = playstate.MaxClientReferencesPerUser
+	clientPlaybackReferenceCleanupBatch = playstate.ClientReferenceCleanupBatch
 )
 
 // PrepareCorrelatedPlayback binds a client-generated reference to a distinct
@@ -67,8 +65,7 @@ func (s *Store) ResolvePlaybackReference(ctx context.Context, owner PlaybackOwne
 }
 
 func validClientPlaybackReference(reference string) bool {
-	return strings.TrimSpace(reference) != "" && len(reference) <= maxClientPlaybackReferenceBytes &&
-		utf8.ValidString(reference) && strings.IndexFunc(reference, unicode.IsControl) < 0
+	return playstate.ValidClientReference(reference)
 }
 
 // Internal IDs retain priority, including historical rows without the current
@@ -78,7 +75,7 @@ func readOwnedPlaySession(ctx context.Context, tx pgx.Tx, owner PlaybackOwner, r
 		return PlaySession{}, ErrInvalidInput
 	}
 	session, err := readOwnedCanonicalPlaySession(ctx, tx, owner, reference, lock)
-	if !errors.Is(err, ErrNotFound) || strings.HasPrefix(reference, "play_") {
+	if !errors.Is(err, ErrNotFound) || playstate.IsReservedReference(reference) {
 		return session, err
 	}
 	id, exists, err := lookupClientPlaybackReference(ctx, tx, owner, reference)

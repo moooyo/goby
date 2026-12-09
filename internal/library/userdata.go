@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/moooyo/goby/internal/identity"
+	"github.com/moooyo/goby/internal/library/playstate"
 	"github.com/moooyo/goby/internal/media"
 	"github.com/moooyo/goby/internal/notificationjournal"
 )
@@ -35,12 +36,7 @@ func playbackAllowed(policy []byte) bool {
 }
 
 func supportsUserData(itemType string) bool {
-	switch itemType {
-	case "Movie", "Series", "Season", "Episode", "Video", "Audio", "MusicVideo", "MusicAlbum", "MusicArtist", PlaylistKind, BoxSetKind:
-		return true
-	default:
-		return false
-	}
+	return playstate.SupportsUserData(itemType)
 }
 
 type stateItem struct {
