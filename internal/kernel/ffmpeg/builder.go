@@ -90,8 +90,14 @@ func BuildWindowCMAFArgs(spec WindowTranscodeSpec) ([]string, error) {
 
 	vcodec := normalizeCodec(spec.VideoCodec)
 	srcDepth := resolveBitDepth(spec.SourceBitDepth)
-	dstDepth := resolveBitDepth(spec.TargetBitDepth)
 	hdr := normalizeHDR(spec.SourceHDR)
+	preserveHDR := shouldPreserveHDR(hdr, spec.PreserveHDR, vcodec)
+	dstDepth := resolveBitDepth(spec.TargetBitDepth)
+	if preserveHDR {
+		dstDepth = 10
+	}
+	burnBitmap := strings.TrimSpace(spec.BurnSubtitleCodec) != "" && spec.BurnSubtitleStreamIndex >= 0
+	burnAny := spec.BurnSubtitlePath != "" || burnBitmap
 
 	sel := spec.Hardware.SelectBackend(BackendRequest{
 		SourceCodec:      spec.SourceCodec,
@@ -99,9 +105,10 @@ func BuildWindowCMAFArgs(spec WindowTranscodeSpec) ([]string, error) {
 		SourceChroma:     spec.SourceChroma,
 		SourceHDR:        hdr,
 		SourceInterlaced: spec.SourceInterlaced,
+		PreserveHDR:      preserveHDR,
 		TargetCodec:      vcodec,
 		TargetBitDepth:   dstDepth,
-		BurnSubtitle:     spec.BurnSubtitlePath != "",
+		BurnSubtitle:     burnAny,
 	})
 
 	args := []string{
@@ -133,12 +140,36 @@ func BuildWindowCMAFArgs(spec WindowTranscodeSpec) ([]string, error) {
 		args = append(args, "-t", formatMS(spec.DurationMS))
 	}
 
+	filterParams := videoFilterParams{
+		SourceBitDepth:   srcDepth,
+		TargetBitDepth:   dstDepth,
+		TargetWidth:      spec.TargetWidth,
+		TargetHeight:     spec.TargetHeight,
+		SourceHDR:        hdr,
+		SourceInterlaced: spec.SourceInterlaced,
+		PreserveHDR:      preserveHDR,
+		BurnSubtitlePath: spec.BurnSubtitlePath,
+		BurnBitmap:       burnBitmap,
+	}
+
+	var vf string
+	if burnBitmap {
+		fc := buildBitmapOverlayFilterComplex(sel, filterParams, spec.VideoStreamIndex, spec.BurnSubtitleStreamIndex)
+		args = append(args, "-filter_complex", fc)
+	} else {
+		vf = buildVideoFilter(sel, filterParams)
+	}
+
 	args = append(args,
 		"-map_metadata", "-1",
 		"-map_chapters", "-1",
 		"-sn", "-dn",
-		"-map", "0:"+strconv.Itoa(spec.VideoStreamIndex),
 	)
+	if burnBitmap {
+		args = append(args, "-map", "[vout]")
+	} else {
+		args = append(args, "-map", "0:"+strconv.Itoa(spec.VideoStreamIndex))
+	}
 
 	acodec := strings.ToLower(strings.TrimSpace(spec.AudioCodec))
 	hasAudio := acodec != "" && spec.AudioStreamIndex >= 0
@@ -147,16 +178,6 @@ func BuildWindowCMAFArgs(spec WindowTranscodeSpec) ([]string, error) {
 	} else {
 		args = append(args, "-an")
 	}
-
-	vf := buildVideoFilter(sel, videoFilterParams{
-		SourceBitDepth:   srcDepth,
-		TargetBitDepth:   dstDepth,
-		TargetWidth:      spec.TargetWidth,
-		TargetHeight:     spec.TargetHeight,
-		SourceHDR:        hdr,
-		SourceInterlaced: spec.SourceInterlaced,
-		BurnSubtitlePath: spec.BurnSubtitlePath,
-	})
 
 	args = appendVideoEncoderArgs(args, videoEncodeParams{
 		Codec:            vcodec,
@@ -168,6 +189,7 @@ func BuildWindowCMAFArgs(spec WindowTranscodeSpec) ([]string, error) {
 		ClosedGOP:        true,
 		SourceHDR:        hdr,
 		SourceInterlaced: spec.SourceInterlaced,
+		PreserveHDR:      preserveHDR,
 		FilterGraph:      vf,
 		Container:        "mp4",
 	})
@@ -357,6 +379,9 @@ func BuildSubtitleExtractArgs(spec SubtitleExtractSpec) ([]string, error) {
 		args = append(args, "-f", strings.ToLower(strings.TrimSpace(spec.InputFormat)))
 	}
 	// -dump_attachment is an input option and must precede -i.
+	if strings.TrimSpace(spec.DumpAttachmentsDir) != "" {
+		args = append(args, "-dump_attachment:t", "")
+	}
 	for _, att := range spec.Attachments {
 		args = append(args, "-dump_attachment:"+strconv.Itoa(att.StreamIndex), att.OutputPath)
 	}
@@ -390,7 +415,9 @@ type videoFilterParams struct {
 	TargetHeight     int
 	SourceHDR        string
 	SourceInterlaced bool
+	PreserveHDR      bool
 	BurnSubtitlePath string
+	BurnBitmap       bool
 }
 
 type videoEncodeParams struct {
@@ -403,6 +430,7 @@ type videoEncodeParams struct {
 	ClosedGOP        bool
 	SourceHDR        string
 	SourceInterlaced bool
+	PreserveHDR      bool
 	FilterGraph      string
 	Container        string
 }
@@ -489,9 +517,7 @@ func appendHardwareInitArgs(args []string, hw HardwareMatrix, sel BackendSelecti
 }
 
 func buildVideoFilter(sel BackendSelection, p videoFilterParams) string {
-	srcHWFmt := hwPixelFormat(p.SourceBitDepth)
 	dstHWFmt := hwPixelFormat(p.TargetBitDepth)
-	dstSWFmt := swPixelFormat(p.TargetBitDepth)
 
 	// Zero-copy VA-API path: keep frames strictly in GPU memory with no
 	// hwdownload/hwupload transfers.
@@ -508,7 +534,45 @@ func buildVideoFilter(sel BackendSelection, p videoFilterParams) string {
 		return strings.Join(filters, ",")
 	}
 
-	var filters []string
+	pre, post := buildVideoFilterParts(sel, p)
+	return strings.Join(append(pre, post...), ",")
+}
+
+func buildBitmapOverlayFilterComplex(sel BackendSelection, p videoFilterParams, videoStreamIdx, subStreamIdx int) string {
+	pre, post := buildVideoFilterParts(sel, p)
+	var stages []string
+
+	vIn := fmt.Sprintf("[0:%d]", videoStreamIdx)
+	if len(pre) > 0 {
+		stages = append(stages, vIn+strings.Join(pre, ",")+"[vbase]")
+		vIn = "[vbase]"
+	}
+
+	sIn := fmt.Sprintf("[0:%d]", subStreamIdx)
+	if p.TargetWidth > 0 && p.TargetHeight > 0 {
+		stages = append(stages, fmt.Sprintf("%sscale=w=%d:h=%d[sub]", sIn, p.TargetWidth, p.TargetHeight))
+		sIn = "[sub]"
+	}
+
+	overlay := "overlay=shortest=1:eof_action=pass"
+	if p.TargetBitDepth == 10 {
+		overlay += ":format=yuv420p10"
+	}
+	tail := overlay
+	if len(post) > 0 {
+		tail += "," + strings.Join(post, ",")
+	}
+	stages = append(stages, vIn+sIn+tail+"[vout]")
+	return strings.Join(stages, ";")
+}
+
+func buildVideoFilterParts(sel BackendSelection, p videoFilterParams) (pre []string, post []string) {
+	srcHWFmt := hwPixelFormat(p.SourceBitDepth)
+	dstHWFmt := hwPixelFormat(p.TargetBitDepth)
+	dstSWFmt := swPixelFormat(p.TargetBitDepth)
+	toneMapHDR := p.SourceHDR != HDRNone && !p.PreserveHDR
+	burnAny := p.BurnSubtitlePath != "" || p.BurnBitmap
+
 	scaledInFilter := false
 	currentFmt := ""
 
@@ -519,16 +583,16 @@ func buildVideoFilter(sel BackendSelection, p videoFilterParams) string {
 		// downloading 4K 10-bit frames to CPU RAM.
 		vulkanHWInput := sel.Decode == BackendVAAPI
 		if vulkanHWInput {
-			filters = append(filters, "hwmap=derive_device=vulkan")
+			pre = append(pre, "hwmap=derive_device=vulkan")
 		} else if sel.Decode != BackendSoftware {
-			filters = append(filters, "hwdownload", "format="+srcHWFmt)
+			pre = append(pre, "hwdownload", "format="+srcHWFmt)
 		}
 
 		// Output directly in the target hardware pixel format (nv12/p010le) when
 		// feeding a hardware encoder without CPU subtitle burn-in, avoiding an
 		// extra yuv420p -> nv12 CPU pixel format conversion.
 		lpFmt := dstSWFmt
-		if p.BurnSubtitlePath == "" && (sel.Encode == BackendVAAPI || sel.Encode == BackendQSV || sel.Encode == BackendNVENC) {
+		if !burnAny && (sel.Encode == BackendVAAPI || sel.Encode == BackendQSV || sel.Encode == BackendNVENC) {
 			lpFmt = dstHWFmt
 		}
 
@@ -541,7 +605,7 @@ func buildVideoFilter(sel BackendSelection, p videoFilterParams) string {
 		if p.SourceInterlaced {
 			lpParts = append(lpParts, "deinterlace=yadif", "send_fields=0")
 		}
-		if p.SourceHDR != HDRNone {
+		if toneMapHDR {
 			lpParts = append(lpParts, "colorspace=bt709", "color_primaries=bt709", "color_trc=bt709", "range=tv")
 			if p.SourceHDR == HDRDolbyVision {
 				lpParts = append(lpParts, "apply_dolbyvision=1", "tonemapping=bt.2390", "peak_detect=0")
@@ -549,43 +613,43 @@ func buildVideoFilter(sel BackendSelection, p videoFilterParams) string {
 				lpParts = append(lpParts, "apply_dolbyvision=0", "tonemapping=bt.2390", "peak_detect=0")
 			}
 		}
-		filters = append(filters, "libplacebo="+strings.Join(lpParts, ":"))
+		pre = append(pre, "libplacebo="+strings.Join(lpParts, ":"))
 		if vulkanHWInput {
 			// RADV Vulkan -> VA-API reverse hwmap fails target->texture.renderable
 			// validation on AMD gfx1150; download the already-downscaled frame (1/8
 			// bandwidth of 4K p010le) before stripping HDR side-data and uploading.
-			filters = append(filters, "hwdownload", "format="+lpFmt)
+			pre = append(pre, "hwdownload", "format="+lpFmt)
 		} else {
-			filters = append(filters, "format="+lpFmt)
+			pre = append(pre, "format="+lpFmt)
 		}
 		currentFmt = lpFmt
-		if p.SourceHDR != HDRNone {
-			filters = append(filters, stripHDRSideDataFilters()...)
+		if toneMapHDR {
+			pre = append(pre, stripHDRSideDataFilters()...)
 		}
 
 	case BackendVAAPI:
 		if sel.Decode == BackendSoftware {
-			filters = append(filters, "format="+srcHWFmt, "hwupload=extra_hw_frames=64")
+			pre = append(pre, "format="+srcHWFmt, "hwupload=extra_hw_frames=64")
 		}
 		if p.SourceInterlaced {
-			filters = append(filters, "deinterlace_vaapi=mode=default:rate=frame:auto=0")
+			pre = append(pre, "deinterlace_vaapi=mode=default:rate=frame:auto=0")
 		}
-		filters = append(filters, "hwdownload", "format="+srcHWFmt)
+		pre = append(pre, "hwdownload", "format="+srcHWFmt)
 		currentFmt = srcHWFmt
 
 	default:
 		if sel.Decode != BackendSoftware {
-			filters = append(filters, "hwdownload", "format="+srcHWFmt)
+			pre = append(pre, "hwdownload", "format="+srcHWFmt)
 		}
 		if p.SourceInterlaced {
-			filters = append(filters, "bwdif=mode=send_frame:parity=auto:deint=all")
+			pre = append(pre, "bwdif=mode=send_frame:parity=auto:deint=all")
 		}
-		if p.SourceHDR != HDRNone {
+		if toneMapHDR {
 			transferIn := "smpte2084"
 			if p.SourceHDR == HDRHLG {
 				transferIn = "arib-std-b67"
 			}
-			filters = append(filters,
+			pre = append(pre,
 				"zscale=transferin="+transferIn+":primariesin=2020:matrixin=2020_ncl:rangein=limited:transfer=linear:npl=100",
 				"format=gbrpf32le",
 				"zscale=primaries=709",
@@ -593,18 +657,23 @@ func buildVideoFilter(sel BackendSelection, p videoFilterParams) string {
 				"zscale=primaries=709:transfer=709:matrix=709:range=limited:dither=error_diffusion",
 				"format="+dstSWFmt,
 			)
-			filters = append(filters, stripHDRSideDataFilters()...)
-			filters = append(filters, "setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709")
+			pre = append(pre, stripHDRSideDataFilters()...)
+			pre = append(pre, "setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709")
 			currentFmt = dstSWFmt
 		}
 	}
 
 	if p.BurnSubtitlePath != "" {
-		filters = append(filters, "subtitles=filename="+escapeFilterValue(p.BurnSubtitlePath))
+		pre = append(pre, "subtitles=filename="+escapeFilterValue(p.BurnSubtitlePath))
 		currentFmt = ""
 	}
 	if !scaledInFilter && p.TargetWidth > 0 && p.TargetHeight > 0 {
-		filters = append(filters, fmt.Sprintf("scale=w=%d:h=%d", p.TargetWidth, p.TargetHeight))
+		pre = append(pre, fmt.Sprintf("scale=w=%d:h=%d", p.TargetWidth, p.TargetHeight))
+	}
+	if p.BurnBitmap {
+		// Bitmap overlay runs between pre and post in -filter_complex, so reset
+		// currentFmt to ensure post emits the exact pixel format needed by encode.
+		currentFmt = ""
 	}
 
 	switch sel.Encode {
@@ -614,25 +683,25 @@ func buildVideoFilter(sel BackendSelection, p videoFilterParams) string {
 			upload = "hwupload=derive_device=vaapi:extra_hw_frames=64"
 		}
 		if currentFmt != dstHWFmt {
-			filters = append(filters, "format="+dstHWFmt)
+			post = append(post, "format="+dstHWFmt)
 		}
-		filters = append(filters, upload)
+		post = append(post, upload)
 	case BackendQSV:
 		if currentFmt != dstHWFmt {
-			filters = append(filters, "format="+dstHWFmt)
+			post = append(post, "format="+dstHWFmt)
 		}
-		filters = append(filters, "hwupload=extra_hw_frames=64")
+		post = append(post, "hwupload=extra_hw_frames=64")
 	case BackendNVENC:
 		if currentFmt != dstHWFmt {
-			filters = append(filters, "format="+dstHWFmt)
+			post = append(post, "format="+dstHWFmt)
 		}
 	default:
-		if len(filters) == 0 || filters[len(filters)-1] != "format="+dstSWFmt {
-			filters = append(filters, "format="+dstSWFmt)
+		if p.BurnBitmap || len(pre) == 0 || pre[len(pre)-1] != "format="+dstSWFmt {
+			post = append(post, "format="+dstSWFmt)
 		}
 	}
 
-	return strings.Join(filters, ",")
+	return pre, post
 }
 
 func appendVideoEncoderArgs(args []string, p videoEncodeParams) []string {
@@ -654,12 +723,25 @@ func appendVideoEncoderArgs(args []string, p videoEncodeParams) []string {
 		args = append(args, "-field_order", "progressive")
 	}
 	if p.SourceHDR != HDRNone {
-		args = append(args,
-			"-color_primaries", "bt709",
-			"-color_trc", "bt709",
-			"-colorspace", "bt709",
-			"-color_range", "tv",
-		)
+		if p.PreserveHDR {
+			colorTRC := "smpte2084"
+			if p.SourceHDR == HDRHLG {
+				colorTRC = "arib-std-b67"
+			}
+			args = append(args,
+				"-color_primaries", "bt2020",
+				"-color_trc", colorTRC,
+				"-colorspace", "bt2020nc",
+				"-color_range", "tv",
+			)
+		} else {
+			args = append(args,
+				"-color_primaries", "bt709",
+				"-color_trc", "bt709",
+				"-colorspace", "bt709",
+				"-color_range", "tv",
+			)
+		}
 	}
 
 	if profile := videoProfile(p.Codec, p.TargetBitDepth); profile != "" {
@@ -692,11 +774,7 @@ func appendVideoEncoderArgs(args []string, p videoEncodeParams) []string {
 	}
 
 	if p.Container == "mp4" && p.Codec == "hevc" {
-		if p.EncodeBackend == BackendVAAPI {
-			args = append(args, "-tag:v", "hev1")
-		} else {
-			args = append(args, "-tag:v", "hvc1")
-		}
+		args = append(args, "-tag:v", "hvc1")
 	}
 
 	if (p.EncodeBackend == BackendSoftware || p.EncodeBackend == "") && (p.Codec == "h264" || p.Codec == "hevc") {
@@ -750,9 +828,16 @@ func stripHDRSideDataFilters() []string {
 // For pipe:0 inputs (Demux-at-Edge chunks already sliced starting PreRollMS
 // before StartMS), no pre-input seek is emitted and only the post-input trim
 // discards the pre-roll portion.
+func isPipeInput(input string) bool {
+	return input == "pipe:0" || input == "pipe:" || strings.HasPrefix(input, "pipe:")
+}
+
 func resolveSeekAndPreRoll(input string, startMS, preRollMS int64) (inputSeekMS, outputTrimMS int64) {
-	if input == "pipe:0" {
-		return 0, preRollMS
+	if isPipeInput(input) {
+		if preRollMS > 0 {
+			return 0, preRollMS
+		}
+		return 0, 0
 	}
 	if startMS <= 0 {
 		return 0, 0

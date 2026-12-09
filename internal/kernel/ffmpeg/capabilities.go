@@ -191,15 +191,19 @@ func (m HardwareMatrix) SelectBackend(req BackendRequest) BackendSelection {
 	if srcDepth <= 0 {
 		srcDepth = 8
 	}
+	hdr := normalizeHDR(req.SourceHDR)
+	preserveHDR := shouldPreserveHDR(hdr, req.PreserveHDR, req.TargetCodec)
 	dstDepth := req.TargetBitDepth
-	if dstDepth <= 0 {
+	if preserveHDR {
+		dstDepth = 10
+	} else if dstDepth <= 0 {
 		dstDepth = 8
 	}
 	srcChroma := normalizeChroma(req.SourceChroma)
 	if srcChroma == "" {
 		srcChroma = Chroma420
 	}
-	hdr := normalizeHDR(req.SourceHDR)
+	toneMapHDR := hdr != HDRNone && !preserveHDR
 
 	// Select decode backend. Dolby Vision requires software decode so RPU side
 	// data reaches libplacebo intact.
@@ -230,7 +234,7 @@ func (m HardwareMatrix) SelectBackend(req BackendRequest) BackendSelection {
 
 	// Select filter backend and VA-API zero-copy eligibility.
 	switch {
-	case hdr != HDRNone:
+	case toneMapHDR:
 		if m.Filters.VulkanLibplacebo {
 			sel.Filter = BackendVulkan
 		} else {
@@ -450,11 +454,21 @@ func normalizeHDR(s string) string {
 		return HDR10
 	case "hlg", "arib-std-b67":
 		return HDRHLG
-	case "dolbyvision", "dv", "dovi":
+	case "dolbyvision", "dolby_vision", "dv", "dovi":
 		return HDRDolbyVision
 	default:
 		return strings.ToLower(strings.TrimSpace(s))
 	}
+}
+
+func shouldPreserveHDR(hdr string, preserve bool, targetCodec string) bool {
+	if !preserve {
+		return false
+	}
+	if normalizeCodec(targetCodec) == "h264" {
+		return false
+	}
+	return hdr == HDR10 || hdr == HDRHLG
 }
 
 // HasProfile reports whether cap lists the given profile (case-insensitive).

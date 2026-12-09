@@ -25,3 +25,29 @@ export function srtToWebVtt(raw: string): string {
   );
   return `WEBVTT\n\n${converted}\n`;
 }
+
+export function resolveAssFontUrls(
+  fontUrls: readonly string[] | undefined,
+  resolveUrl: (rawUrl: string) => string,
+): string[] {
+  if (!fontUrls || fontUrls.length === 0) {
+    return [];
+  }
+  const seen = new Set<string>();
+  const resolved: string[] = [];
+  for (const rawUrl of fontUrls) {
+    if (!rawUrl || !rawUrl.trim()) {
+      continue;
+    }
+    try {
+      const next = resolveUrl(rawUrl);
+      if (next && !seen.has(next)) {
+        seen.add(next);
+        resolved.push(next);
+      }
+    } catch {
+      // Ignore malformed or untrusted font URLs; fallback font remains available.
+    }
+  }
+  return resolved;
+}

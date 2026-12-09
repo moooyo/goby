@@ -117,8 +117,8 @@ func TestVAAPIZeroCopy8BitAnd10BitSDR(t *testing.T) {
 		if got := flagValue(t, args, "-profile:v"); got != "main10" {
 			t.Fatalf("-profile:v = %q, want main10", got)
 		}
-		if got := flagValue(t, args, "-tag:v"); got != "hev1" {
-			t.Fatalf("-tag:v = %q, want hev1 for vaapi hevc", got)
+		if got := flagValue(t, args, "-tag:v"); got != "hvc1" {
+			t.Fatalf("-tag:v = %q, want hvc1 for vaapi hevc", got)
 		}
 	})
 }
@@ -733,38 +733,283 @@ func TestBuildProgressiveArgs(t *testing.T) {
 }
 
 func TestBuildSubtitleExtractArgs(t *testing.T) {
-	args, err := BuildSubtitleExtractArgs(SubtitleExtractSpec{
-		Input:       "/media/anime.mkv",
-		InputFormat: "matroska",
-		Attachments: []AttachmentExtractTarget{
-			{StreamIndex: 5, OutputPath: "/tmp/fonts/NotoSans.ttf"},
-			{StreamIndex: 6, OutputPath: "/tmp/fonts/NotoSerif.otf"},
-		},
-		Tracks: []SubtitleExtractTrack{
-			{StreamIndex: 2, Codec: "copy", OutputPath: "/tmp/subs/en.ass"},
-			{StreamIndex: 3, Codec: "webvtt", OutputPath: "/tmp/subs/zh.vtt"},
-		},
-		Threads: 2,
+	t.Run("single-pass subtitles and explicit attachment targets", func(t *testing.T) {
+		args, err := BuildSubtitleExtractArgs(SubtitleExtractSpec{
+			Input:       "/media/anime.mkv",
+			InputFormat: "matroska",
+			Attachments: []AttachmentExtractTarget{
+				{StreamIndex: 5, OutputPath: "/tmp/fonts/NotoSans.ttf"},
+				{StreamIndex: 6, OutputPath: "/tmp/fonts/NotoSerif.otf"},
+			},
+			Tracks: []SubtitleExtractTrack{
+				{StreamIndex: 2, Codec: "copy", OutputPath: "/tmp/subs/en.ass"},
+				{StreamIndex: 3, Codec: "webvtt", OutputPath: "/tmp/subs/zh.vtt"},
+			},
+			Threads: 2,
+		})
+		if err != nil {
+			t.Fatalf("BuildSubtitleExtractArgs failed: %v", err)
+		}
+
+		iIdx := slices.Index(args, "-i")
+		if iIdx < 0 {
+			t.Fatalf("missing -i in %v", args)
+		}
+		att5Idx := slices.Index(args, "-dump_attachment:5")
+		att6Idx := slices.Index(args, "-dump_attachment:6")
+		if att5Idx < 0 || att6Idx < 0 || att5Idx >= iIdx || att6Idx >= iIdx {
+			t.Fatalf("-dump_attachment options must precede -i: %v", args)
+		}
+		maps := allFlagValues(args, "-map")
+		if !slices.Equal(maps, []string{"0:2", "0:3"}) {
+			t.Fatalf("-map values = %v, want [0:2 0:3]", maps)
+		}
+		if !slices.Contains(args, "/tmp/subs/en.ass") || !slices.Contains(args, "/tmp/subs/zh.vtt") {
+			t.Fatalf("missing subtitle output paths in %v", args)
+		}
+	})
+
+	t.Run("DumpAttachmentsDir emits -dump_attachment:t empty string before -i", func(t *testing.T) {
+		args, err := BuildSubtitleExtractArgs(SubtitleExtractSpec{
+			Input:              "/media/anime.mkv",
+			DumpAttachmentsDir: "/tmp/att",
+			Tracks: []SubtitleExtractTrack{
+				{StreamIndex: 2, Codec: "copy", OutputPath: "/tmp/subs/en.ass"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("BuildSubtitleExtractArgs failed: %v", err)
+		}
+		iIdx := slices.Index(args, "-i")
+		dumpIdx := slices.Index(args, "-dump_attachment:t")
+		if dumpIdx < 0 || dumpIdx >= iIdx || args[dumpIdx+1] != "" {
+			t.Fatalf("expected -dump_attachment:t \"\" before -i, got %v", args)
+		}
+	})
+}
+
+func TestPreserveHDRPipeline(t *testing.T) {
+	t.Run("HDR10 with PreserveHDR stays on zero-copy VA-API 10-bit without VulkanLibplacebo", func(t *testing.T) {
+		hw := amdVAAPIMatrix()
+		hw.Filters.VulkanLibplacebo = false
+
+		sel := hw.SelectBackend(BackendRequest{
+			SourceCodec:    "hevc",
+			SourceBitDepth: 10,
+			SourceChroma:   Chroma420,
+			SourceHDR:      HDR10,
+			PreserveHDR:    true,
+			TargetCodec:    "hevc",
+		})
+		if !sel.ZeroCopyVAAPI || sel.Filter != BackendVAAPI || sel.Decode != BackendVAAPI || sel.Encode != BackendVAAPI {
+			t.Fatalf("expected zero-copy VA-API for PreserveHDR HDR10, got %+v", sel)
+		}
+
+		args, err := BuildWindowCMAFArgs(WindowTranscodeSpec{
+			Input:            "/media/hdr10.mkv",
+			VideoStreamIndex: 0,
+			AudioStreamIndex: -1,
+			VideoCodec:       "hevc",
+			TargetWidth:      1920,
+			TargetHeight:     1080,
+			SourceCodec:      "hevc",
+			SourceBitDepth:   10,
+			SourceChroma:     Chroma420,
+			SourceHDR:        HDR10,
+			PreserveHDR:      true,
+			Hardware:         hw,
+		})
+		if err != nil {
+			t.Fatalf("BuildWindowCMAFArgs failed: %v", err)
+		}
+		vf := flagValue(t, args, "-vf")
+		if vf != "scale_vaapi=1920:1080:p010le" {
+			t.Fatalf("-vf = %q, want scale_vaapi=1920:1080:p010le", vf)
+		}
+		if strings.Contains(vf, "libplacebo") || strings.Contains(vf, "sidedata=mode=delete") {
+			t.Fatalf("PreserveHDR must not tone-map or strip HDR side data: %q", vf)
+		}
+		if got := flagValue(t, args, "-color_primaries"); got != "bt2020" {
+			t.Fatalf("-color_primaries = %q, want bt2020", got)
+		}
+		if got := flagValue(t, args, "-color_trc"); got != "smpte2084" {
+			t.Fatalf("-color_trc = %q, want smpte2084", got)
+		}
+		if got := flagValue(t, args, "-colorspace"); got != "bt2020nc" {
+			t.Fatalf("-colorspace = %q, want bt2020nc", got)
+		}
+		if got := flagValue(t, args, "-profile:v"); got != "main10" {
+			t.Fatalf("-profile:v = %q, want main10", got)
+		}
+		if got := flagValue(t, args, "-tag:v"); got != "hvc1" {
+			t.Fatalf("-tag:v = %q, want hvc1", got)
+		}
+	})
+
+	t.Run("HLG with PreserveHDR emits arib-std-b67 and 10-bit software format", func(t *testing.T) {
+		args, err := BuildWindowCMAFArgs(WindowTranscodeSpec{
+			Input:            "/media/hlg.mkv",
+			VideoStreamIndex: 0,
+			AudioStreamIndex: -1,
+			VideoCodec:       "hevc",
+			SourceCodec:      "hevc",
+			SourceBitDepth:   10,
+			SourceHDR:        HDRHLG,
+			PreserveHDR:      true,
+		})
+		if err != nil {
+			t.Fatalf("BuildWindowCMAFArgs failed: %v", err)
+		}
+		vf := flagValue(t, args, "-vf")
+		if strings.Contains(vf, "tonemap") || strings.Contains(vf, "zscale") || strings.Contains(vf, "sidedata=mode=delete") {
+			t.Fatalf("PreserveHDR HLG must not tone-map: %q", vf)
+		}
+		if got := flagValue(t, args, "-pix_fmt"); got != "yuv420p10le" {
+			t.Fatalf("-pix_fmt = %q, want yuv420p10le", got)
+		}
+		if got := flagValue(t, args, "-color_trc"); got != "arib-std-b67" {
+			t.Fatalf("-color_trc = %q, want arib-std-b67", got)
+		}
+		if got := flagValue(t, args, "-colorspace"); got != "bt2020nc" {
+			t.Fatalf("-colorspace = %q, want bt2020nc", got)
+		}
+	})
+
+	t.Run("Dolby Vision still tone-maps even when PreserveHDR is true", func(t *testing.T) {
+		args, err := BuildWindowCMAFArgs(WindowTranscodeSpec{
+			Input:            "/media/dovi.mkv",
+			VideoStreamIndex: 0,
+			AudioStreamIndex: -1,
+			VideoCodec:       "hevc",
+			SourceCodec:      "hevc",
+			SourceBitDepth:   10,
+			SourceHDR:        HDRDolbyVision,
+			PreserveHDR:      true,
+			Hardware:         amdVAAPIMatrix(),
+		})
+		if err != nil {
+			t.Fatalf("BuildWindowCMAFArgs failed: %v", err)
+		}
+		vf := flagValue(t, args, "-vf")
+		if !strings.Contains(vf, "apply_dolbyvision=1") {
+			t.Fatalf("Dolby Vision must still tone-map via libplacebo: %q", vf)
+		}
+		if got := flagValue(t, args, "-color_primaries"); got != "bt709" {
+			t.Fatalf("-color_primaries = %q, want bt709", got)
+		}
+	})
+
+	t.Run("SDR source with PreserveHDR is treated as non-HDR", func(t *testing.T) {
+		args, err := BuildWindowCMAFArgs(WindowTranscodeSpec{
+			Input:            "/media/sdr.mkv",
+			VideoStreamIndex: 0,
+			AudioStreamIndex: -1,
+			VideoCodec:       "hevc",
+			SourceCodec:      "hevc",
+			SourceBitDepth:   8,
+			SourceHDR:        "sdr",
+			PreserveHDR:      true,
+			Hardware:         amdVAAPIMatrix(),
+		})
+		if err != nil {
+			t.Fatalf("BuildWindowCMAFArgs failed: %v", err)
+		}
+		if slices.Contains(args, "-color_primaries") {
+			t.Fatalf("SDR source must not emit HDR color_primaries: %v", args)
+		}
+	})
+}
+
+func TestBitmapSubtitleBurnInFilterComplex(t *testing.T) {
+	t.Run("PGS burn-in with scaling on VA-API + Vulkan HDR tone-map", func(t *testing.T) {
+		args, err := BuildWindowCMAFArgs(WindowTranscodeSpec{
+			Input:                   "/media/bluray_hdr.mkv",
+			VideoStreamIndex:        0,
+			AudioStreamIndex:        1,
+			AudioCodec:              "aac",
+			VideoCodec:              "h264",
+			TargetWidth:             1920,
+			TargetHeight:            1080,
+			SourceCodec:             "hevc",
+			SourceBitDepth:          10,
+			SourceChroma:            Chroma420,
+			SourceHDR:               HDR10,
+			BurnSubtitleStreamIndex: 3,
+			BurnSubtitleCodec:       "pgs",
+			Hardware:                amdVAAPIMatrix(),
+		})
+		if err != nil {
+			t.Fatalf("BuildWindowCMAFArgs failed: %v", err)
+		}
+		if slices.Contains(args, "-vf") {
+			t.Fatalf("bitmap burn-in must use -filter_complex, not -vf: %v", args)
+		}
+		fc := flagValue(t, args, "-filter_complex")
+		if !strings.Contains(fc, "[0:0]") ||
+			!strings.Contains(fc, "libplacebo=w=1920:h=1080:format=yuv420p:") ||
+			!strings.Contains(fc, "[0:3]scale=w=1920:h=1080[sub]") ||
+			!strings.Contains(fc, "[vbase][sub]overlay=shortest=1:eof_action=pass,format=nv12,hwupload=derive_device=vaapi:extra_hw_frames=64[vout]") {
+			t.Fatalf("unexpected -filter_complex for PGS burn-in: %q", fc)
+		}
+		maps := allFlagValues(args, "-map")
+		if !slices.Equal(maps, []string{"[vout]", "0:1"}) {
+			t.Fatalf("-map values = %v, want [[vout] 0:1]", maps)
+		}
+	})
+
+	t.Run("VobSub burn-in without scaling disables VA-API zero-copy", func(t *testing.T) {
+		args, err := BuildWindowCMAFArgs(WindowTranscodeSpec{
+			Input:                   "/media/dvd.mkv",
+			VideoStreamIndex:        0,
+			AudioStreamIndex:        -1,
+			VideoCodec:              "h264",
+			SourceCodec:             "h264",
+			SourceBitDepth:          8,
+			SourceChroma:            Chroma420,
+			BurnSubtitleStreamIndex: 2,
+			BurnSubtitleCodec:       "dvdsub",
+			Hardware:                amdVAAPIMatrix(),
+		})
+		if err != nil {
+			t.Fatalf("BuildWindowCMAFArgs failed: %v", err)
+		}
+		fc := flagValue(t, args, "-filter_complex")
+		if strings.Contains(fc, "scale_vaapi") {
+			t.Fatalf("bitmap burn-in must disable zero-copy scale_vaapi: %q", fc)
+		}
+		if !strings.Contains(fc, "[0:0]hwdownload,format=nv12[vbase];[vbase][0:2]overlay=shortest=1:eof_action=pass,format=nv12,hwupload=extra_hw_frames=64[vout]") {
+			t.Fatalf("unexpected unscaled dvdsub -filter_complex: %q", fc)
+		}
+	})
+}
+
+func TestWindowPipeInputPreRollTrim(t *testing.T) {
+	args, err := BuildWindowCMAFArgs(WindowTranscodeSpec{
+		Input:            "pipe:0",
+		InputFormat:      "matroska",
+		VideoStreamIndex: 0,
+		AudioStreamIndex: 1,
+		AudioCodec:       "aac",
+		StartMS:          60_000,
+		PreRollMS:        2_000,
+		DurationMS:       16_000,
+		GridDurationMS:   4_000,
+		VideoCodec:       "h264",
 	})
 	if err != nil {
-		t.Fatalf("BuildSubtitleExtractArgs failed: %v", err)
+		t.Fatalf("BuildWindowCMAFArgs pipe:0 failed: %v", err)
 	}
-
+	ssVals := allFlagValues(args, "-ss")
+	if !slices.Equal(ssVals, []string{"2.000"}) {
+		t.Fatalf("pipe:0 -ss values = %v, want [2.000]", ssVals)
+	}
 	iIdx := slices.Index(args, "-i")
-	if iIdx < 0 {
-		t.Fatalf("missing -i in %v", args)
+	ssIdx := slices.Index(args, "-ss")
+	if ssIdx <= iIdx {
+		t.Fatalf("pipe:0 pre-roll -ss must come after -i: %v", args)
 	}
-	att5Idx := slices.Index(args, "-dump_attachment:5")
-	att6Idx := slices.Index(args, "-dump_attachment:6")
-	if att5Idx < 0 || att6Idx < 0 || att5Idx >= iIdx || att6Idx >= iIdx {
-		t.Fatalf("-dump_attachment options must precede -i: %v", args)
-	}
-	maps := allFlagValues(args, "-map")
-	if !slices.Equal(maps, []string{"0:2", "0:3"}) {
-		t.Fatalf("-map values = %v, want [0:2 0:3]", maps)
-	}
-	if !slices.Contains(args, "/tmp/subs/en.ass") || !slices.Contains(args, "/tmp/subs/zh.vtt") {
-		t.Fatalf("missing subtitle output paths in %v", args)
+	if got := flagValue(t, args, "-output_ts_offset"); got != "60.000" {
+		t.Fatalf("-output_ts_offset = %q, want 60.000", got)
 	}
 }
 
@@ -889,6 +1134,10 @@ func TestValidationRejectsInvalidSpecs(t *testing.T) {
 			{"unsupported chroma", func(s *WindowTranscodeSpec) { s.SourceChroma = "411" }},
 			{"same video and audio stream index", func(s *WindowTranscodeSpec) { s.AudioCodec = "aac"; s.AudioStreamIndex = 0 }},
 			{"unsupported audio codec", func(s *WindowTranscodeSpec) { s.AudioCodec = "dts"; s.AudioStreamIndex = 1 }},
+			{"negative bitmap burn stream index", func(s *WindowTranscodeSpec) { s.BurnSubtitleCodec = "pgs"; s.BurnSubtitleStreamIndex = -1 }},
+			{"bitmap burn stream same as video", func(s *WindowTranscodeSpec) { s.BurnSubtitleCodec = "pgs"; s.BurnSubtitleStreamIndex = 0 }},
+			{"unsupported bitmap burn codec", func(s *WindowTranscodeSpec) { s.BurnSubtitleCodec = "ass"; s.BurnSubtitleStreamIndex = 2 }},
+			{"both text and bitmap burn-in", func(s *WindowTranscodeSpec) { s.BurnSubtitlePath = "/tmp/a.ass"; s.BurnSubtitleCodec = "pgs"; s.BurnSubtitleStreamIndex = 2 }},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {

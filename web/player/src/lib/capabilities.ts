@@ -8,6 +8,8 @@ import {
 
 export interface CapabilityProbeEnv {
   readonly canPlayType?: (mime: string) => string;
+  readonly matchMedia?: (query: string) => { readonly matches: boolean };
+  readonly supportsHdrDisplay?: boolean;
   readonly supportsMseHls?: boolean;
   readonly supportsNativeHls?: boolean;
   readonly maxWidth?: number;
@@ -37,6 +39,33 @@ function supports(probe: ((mime: string) => string) | undefined, mime: string): 
   try {
     const result = probe(mime);
     return result === 'probably' || result === 'maybe';
+  } catch {
+    return false;
+  }
+}
+
+function defaultMatchMedia(): ((query: string) => { readonly matches: boolean }) | undefined {
+  const win = globalThis as {
+    matchMedia?: (query: string) => { readonly matches: boolean };
+  };
+  if (typeof win.matchMedia === 'function') {
+    return (query: string) => win.matchMedia!(query);
+  }
+  return undefined;
+}
+
+function detectHdrDisplay(env: CapabilityProbeEnv): boolean {
+  if (env.supportsHdrDisplay !== undefined) {
+    return env.supportsHdrDisplay;
+  }
+  const mm = env.matchMedia ?? defaultMatchMedia();
+  if (!mm) {
+    return false;
+  }
+  try {
+    return Boolean(
+      mm('(dynamic-range: high)')?.matches || mm('(video-dynamic-range: high)')?.matches,
+    );
   } catch {
     return false;
   }
@@ -121,6 +150,7 @@ export function buildClientCapability(env: CapabilityProbeEnv = {}): ClientCapab
   const supports10Bit =
     supports(probe, 'video/mp4; codecs="hvc1.2.4.L120.90"') ||
     supports(probe, 'video/mp4; codecs="av01.0.08M.10"');
+  const supportsHdr = supports10Bit && detectHdrDisplay(env);
 
   const maxWidth = env.maxWidth ?? Math.max(1920, defaultScreenDimension('width') ?? 1920);
   const maxHeight = env.maxHeight ?? Math.max(1080, defaultScreenDimension('height') ?? 1080);
@@ -133,7 +163,7 @@ export function buildClientCapability(env: CapabilityProbeEnv = {}): ClientCapab
     max_height: maxHeight,
     max_bitrate_bps: env.maxBitrateBps ?? 40_000_000,
     max_audio_channels: audioCodecs.includes('ac3') || audioCodecs.includes('eac3') ? 6 : 2,
-    supports_hdr: supports10Bit,
+    supports_hdr: supportsHdr,
     supports_dv: false,
     supports_10bit: supports10Bit,
     client_ass: subCaps.ass,

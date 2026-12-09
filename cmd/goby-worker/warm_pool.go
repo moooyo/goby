@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -397,8 +398,11 @@ func (e *WarmPoolExecutor) ExecuteWindow(
 		return err
 	}
 
-	// Subtitle burn-in remains on CLI FFmpeg; empty HelperBin delegates directly.
-	if e.cfg.HelperBin == "" || (job.WindowSpec != nil && job.WindowSpec.BurnSubtitlePath != "") {
+	// Pre-check helper compatibility BEFORE acquiring a helper or touching the
+	// input reader so demux_stream bodies are never partially consumed before
+	// routing unsupported pipelines (burn-in, interlaced, SW HDR tone-map, etc.)
+	// to CLI FFmpeg fallback.
+	if e.cfg.HelperBin == "" || !helperSupportsJob(job, e.cfg.Hardware, nil) {
 		return e.runFallback(ctx, job, input, emit)
 	}
 
@@ -413,6 +417,11 @@ func (e *WarmPoolExecutor) ExecuteWindow(
 		e.retireAndRespawn(h, true)
 		return e.runFallback(ctx, job, input, emit)
 	default:
+	}
+
+	if !helperSupportsJob(job, e.cfg.Hardware, &h.ready) {
+		e.releaseHelper(h, false)
+		return e.runFallback(ctx, job, input, emit)
 	}
 
 	payload, err := buildHelperJobStartPayload(job, e.cfg.Hardware)
@@ -983,10 +992,14 @@ func (e *WarmPoolExecutor) spawnHelper(ctx context.Context) (*warmHelper, error)
 
 	go h.readLoop(stdout)
 
+	xdgCacheDir := ""
+	if e.cacheDir != "" {
+		xdgCacheDir = filepath.Join(e.cacheDir, "xdg_cache")
+	}
 	hello := helperwire.HelloPayload{
 		HWBackend: e.cfg.Hardware.Backend,
 		HWDevice:  e.cfg.Hardware.DevicePath,
-		CacheDir:  e.cacheDir,
+		CacheDir:  xdgCacheDir,
 	}
 	if err := h.writeJSON(helperwire.MsgHello, hello); err != nil {
 		h.kill()
@@ -1163,9 +1176,10 @@ func buildHelperJobStartPayload(job workerwire.WindowJobHeader, hw ffmpeg.Hardwa
 			SourceChroma:     s.SourceChroma,
 			SourceHDR:        s.SourceHDR,
 			SourceInterlaced: s.SourceInterlaced,
+			PreserveHDR:      s.PreserveHDR,
 			TargetCodec:      s.VideoCodec,
 			TargetBitDepth:   s.TargetBitDepth,
-			BurnSubtitle:     s.BurnSubtitlePath != "",
+			BurnSubtitle:     s.BurnSubtitlePath != "" || strings.TrimSpace(s.BurnSubtitleCodec) != "",
 		})
 
 		gridMS := s.GridDurationMS
@@ -1198,6 +1212,7 @@ func buildHelperJobStartPayload(job workerwire.WindowJobHeader, hw ffmpeg.Hardwa
 		payload.SourceBitDepth = s.SourceBitDepth
 		payload.SourceHDR = s.SourceHDR
 		payload.SourceInterlaced = s.SourceInterlaced
+		payload.PreserveHDR = s.PreserveHDR
 		payload.DecodeBackend = sel.Decode
 		payload.FilterBackend = sel.Filter
 		payload.EncodeBackend = sel.Encode
@@ -1246,4 +1261,125 @@ func extractArgValue(args []string, flag string) string {
 		}
 	}
 	return ""
+}
+
+// helperSupportsJob reports whether the resident goby-gpu-helper can execute
+// job without rejecting it with FallbackOK. Running this check BEFORE starting
+// inputPump ensures demux_stream request bodies are never partially consumed
+// before falling back to CLI FFmpeg.
+func helperSupportsJob(job workerwire.WindowJobHeader, hw ffmpeg.HardwareMatrix, ready *helperwire.ReadyPayload) bool {
+	switch job.Mode {
+	case modeAudioCMAF:
+		if job.AudioSpec == nil {
+			return false
+		}
+		ac := strings.ToLower(strings.TrimSpace(job.AudioSpec.AudioCodec))
+		return ac == "aac" || ac == "opus" || ac == "libopus"
+
+	case modeWindowCMAF:
+		if job.WindowSpec == nil {
+			return false
+		}
+		s := job.WindowSpec
+		if s.BurnSubtitlePath != "" || strings.TrimSpace(s.BurnSubtitleCodec) != "" {
+			return false
+		}
+		if s.SourceInterlaced {
+			return false
+		}
+		if s.AudioCodec != "" && s.AudioStreamIndex >= 0 {
+			ac := strings.ToLower(strings.TrimSpace(s.AudioCodec))
+			if ac != "copy" && ac != "aac" && ac != "opus" && ac != "libopus" {
+				return false
+			}
+		}
+
+		vcodec := strings.ToLower(strings.TrimSpace(s.VideoCodec))
+		if vcodec == "" {
+			vcodec = "h264"
+		}
+		sel := hw.SelectBackend(ffmpeg.BackendRequest{
+			SourceCodec:      s.SourceCodec,
+			SourceBitDepth:   s.SourceBitDepth,
+			SourceChroma:     s.SourceChroma,
+			SourceHDR:        s.SourceHDR,
+			SourceInterlaced: s.SourceInterlaced,
+			PreserveHDR:      s.PreserveHDR,
+			TargetCodec:      vcodec,
+			TargetBitDepth:   s.TargetBitDepth,
+			BurnSubtitle:     false,
+		})
+
+		hdr := strings.ToLower(strings.TrimSpace(s.SourceHDR))
+		isHDR := hdr != "" && hdr != "none" && hdr != "sdr"
+		isDV := hdr == "dolbyvision" || hdr == "dolby_vision" || hdr == "dovi" || hdr == "dv"
+		preserveHDR := s.PreserveHDR && isHDR && !isDV && vcodec != "h264" && vcodec != "avc"
+
+		if isHDR && !preserveHDR {
+			if sel.Filter != ffmpeg.BackendVulkan || !hw.Filters.VulkanLibplacebo {
+				return false
+			}
+			if ready != nil {
+				rb := normalizeHelperHWBackend(ready.HWBackend)
+				if !ready.HWContextWarm || (rb != ffmpeg.BackendVAAPI && rb != ffmpeg.BackendVulkan) {
+					return false
+				}
+			}
+		} else if sel.Filter == ffmpeg.BackendVulkan {
+			return false
+		}
+
+		if !helperSupportsVideoCodec(vcodec, sel.Encode) {
+			return false
+		}
+		if ready != nil {
+			if sel.Encode != "" && sel.Encode != ffmpeg.BackendSoftware {
+				if !ready.HWContextWarm || normalizeHelperHWBackend(ready.HWBackend) != normalizeHelperHWBackend(sel.Encode) {
+					return false
+				}
+			}
+			if sel.Decode != "" && sel.Decode != ffmpeg.BackendSoftware {
+				if !ready.HWContextWarm || normalizeHelperHWBackend(ready.HWBackend) != normalizeHelperHWBackend(sel.Decode) {
+					return false
+				}
+			}
+		}
+		return true
+
+	default:
+		return false
+	}
+}
+
+func normalizeHelperHWBackend(backend string) string {
+	switch strings.ToLower(strings.TrimSpace(backend)) {
+	case ffmpeg.BackendNVENC, ffmpeg.BackendCUDA:
+		return ffmpeg.BackendCUDA
+	case ffmpeg.BackendVAAPI:
+		return ffmpeg.BackendVAAPI
+	case ffmpeg.BackendQSV:
+		return ffmpeg.BackendQSV
+	case ffmpeg.BackendVulkan:
+		return ffmpeg.BackendVulkan
+	default:
+		return ffmpeg.BackendSoftware
+	}
+}
+
+func helperSupportsVideoCodec(codec, encodeBackend string) bool {
+	c := strings.ToLower(strings.TrimSpace(codec))
+	if encodeBackend == "" || encodeBackend == ffmpeg.BackendSoftware {
+		switch c {
+		case "h264", "avc", "hevc", "h265", "av1", "vp9", "mpeg4":
+			return true
+		default:
+			return false
+		}
+	}
+	switch c {
+	case "h264", "avc", "hevc", "h265", "av1":
+		return true
+	default:
+		return false
+	}
 }

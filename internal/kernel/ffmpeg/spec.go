@@ -88,6 +88,16 @@ var allowedSubtitleExtractCodecs = map[string]struct{}{
 	"sup":    {},
 }
 
+var allowedBitmapSubtitleCodecs = map[string]struct{}{
+	"pgs":               {},
+	"hdmv_pgs_subtitle": {},
+	"dvdsub":            {},
+	"dvd_subtitle":      {},
+	"vobsub":            {},
+	"dvbsub":            {},
+	"dvb_subtitle":      {},
+}
+
 // AudioTranscodeSpec configures Tier 2 Demuxed Hybrid Audio-Only CMAF
 // transcoding. Video is served via pure-Go remux while only the incompatible
 // audio track is transcoded into fragmented MP4 CMAF segments on pipe:1.
@@ -194,11 +204,12 @@ type AttachmentExtractTarget struct {
 // SubtitleExtractSpec configures single-pass MKV embedded subtitle and
 // attachment extraction.
 type SubtitleExtractSpec struct {
-	Input       string
-	InputFormat string
-	Tracks      []SubtitleExtractTrack
-	Attachments []AttachmentExtractTarget
-	Threads     int
+	Input              string
+	InputFormat        string
+	Tracks             []SubtitleExtractTrack
+	Attachments        []AttachmentExtractTarget
+	DumpAttachmentsDir string // when set, emit -dump_attachment:t "" before -i (caller sets cmd.Dir)
+	Threads            int
 }
 
 // Validate validates an AudioTranscodeSpec.
@@ -283,6 +294,27 @@ func (s WindowTranscodeSpec) Validate() error {
 
 	if err := validateOptionalPath(s.BurnSubtitlePath, "burn subtitle path"); err != nil {
 		return err
+	}
+	if s.BurnSubtitleStreamIndex < -1 || s.BurnSubtitleStreamIndex > maxStreamIndex {
+		return invalidSpec("burn subtitle stream index")
+	}
+	burnCodec := strings.ToLower(strings.TrimSpace(s.BurnSubtitleCodec))
+	if burnCodec != "" {
+		if s.BurnSubtitlePath != "" {
+			return invalidSpec("burn subtitle path and bitmap subtitle codec are mutually exclusive")
+		}
+		if _, ok := allowedBitmapSubtitleCodecs[burnCodec]; !ok {
+			return invalidSpec("unsupported bitmap burn subtitle codec %q", s.BurnSubtitleCodec)
+		}
+		if s.BurnSubtitleStreamIndex < 0 {
+			return invalidSpec("bitmap burn subtitle codec requires non-negative burn subtitle stream index")
+		}
+		if s.BurnSubtitleStreamIndex == s.VideoStreamIndex {
+			return invalidSpec("video and burn subtitle stream indexes must differ")
+		}
+		if acodec != "" && s.BurnSubtitleStreamIndex == s.AudioStreamIndex {
+			return invalidSpec("audio and burn subtitle stream indexes must differ")
+		}
 	}
 	if err := validateHardwareMatrix(s.Hardware); err != nil {
 		return err
@@ -399,8 +431,11 @@ func (s SubtitleExtractSpec) Validate() error {
 	if err := validateInputFormat(s.InputFormat); err != nil {
 		return err
 	}
-	if len(s.Tracks) == 0 && len(s.Attachments) == 0 {
+	if len(s.Tracks) == 0 && len(s.Attachments) == 0 && strings.TrimSpace(s.DumpAttachmentsDir) == "" {
 		return invalidSpec("at least one subtitle track or attachment target is required")
+	}
+	if err := validateOptionalPath(s.DumpAttachmentsDir, "dump attachments dir"); err != nil {
+		return err
 	}
 	for i, tr := range s.Tracks {
 		if tr.StreamIndex < 0 || tr.StreamIndex > maxStreamIndex {

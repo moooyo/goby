@@ -1,0 +1,108 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { GobyNativeClient } from '../../../shared/nativeSdk.ts';
+import { buildClientCapability } from './capabilities.ts';
+import { resolveAssFontUrls } from './subtitles/vtt.ts';
+
+function canPlay10BitHevcAndAv1(mime: string): string {
+  if (
+    mime.includes('avc1') ||
+    mime.includes('hvc1') ||
+    mime.includes('av01') ||
+    mime.includes('mp4a')
+  ) {
+    return 'probably';
+  }
+  return '';
+}
+
+function canPlay8BitOnly(mime: string): string {
+  if (mime.includes('avc1') || mime.includes('mp4a')) {
+    return 'probably';
+  }
+  return '';
+}
+
+test('SDR monitor with 10-bit HEVC/AV1 decoder reports supports_10bit=true and supports_hdr=false', () => {
+  const cap = buildClientCapability({
+    canPlayType: canPlay10BitHevcAndAv1,
+    matchMedia: () => ({ matches: false }),
+    supportsMseHls: true,
+    supportsNativeHls: false,
+    subtitleEnv: { hasWebAssembly: true, hasWorker: true, hasCanvas: true, deviceMemory: 8 },
+  });
+
+  assert.equal(cap.supports_10bit, true);
+  assert.equal(cap.supports_hdr, false);
+  assert.equal(cap.supports_dv, false);
+});
+
+test('HDR display matching (dynamic-range: high) with 10-bit decoder reports supports_hdr=true', () => {
+  const cap = buildClientCapability({
+    canPlayType: canPlay10BitHevcAndAv1,
+    matchMedia: (query) => ({ matches: query === '(dynamic-range: high)' }),
+    supportsMseHls: true,
+    supportsNativeHls: false,
+    subtitleEnv: { hasWebAssembly: true, hasWorker: true, hasCanvas: true, deviceMemory: 8 },
+  });
+
+  assert.equal(cap.supports_10bit, true);
+  assert.equal(cap.supports_hdr, true);
+});
+
+test('HDR display matching (video-dynamic-range: high) with 10-bit decoder reports supports_hdr=true', () => {
+  const cap = buildClientCapability({
+    canPlayType: canPlay10BitHevcAndAv1,
+    matchMedia: (query) => ({ matches: query === '(video-dynamic-range: high)' }),
+    supportsMseHls: true,
+    supportsNativeHls: false,
+    subtitleEnv: { hasWebAssembly: true, hasWorker: true, hasCanvas: true, deviceMemory: 8 },
+  });
+
+  assert.equal(cap.supports_10bit, true);
+  assert.equal(cap.supports_hdr, true);
+});
+
+test('HDR display with 8-bit-only decoder reports supports_hdr=false and supports_10bit=false', () => {
+  const cap = buildClientCapability({
+    canPlayType: canPlay8BitOnly,
+    matchMedia: () => ({ matches: true }),
+    supportsMseHls: true,
+    supportsNativeHls: false,
+    subtitleEnv: { hasWebAssembly: true, hasWorker: true, hasCanvas: true, deviceMemory: 8 },
+  });
+
+  assert.equal(cap.supports_10bit, false);
+  assert.equal(cap.supports_hdr, false);
+});
+
+test('missing matchMedia defaults supports_hdr=false even when 10-bit decode is supported', () => {
+  const cap = buildClientCapability({
+    canPlayType: canPlay10BitHevcAndAv1,
+    supportsMseHls: true,
+    supportsNativeHls: false,
+    subtitleEnv: { hasWebAssembly: true, hasWorker: true, hasCanvas: true, deviceMemory: 8 },
+  });
+
+  assert.equal(cap.supports_10bit, true);
+  assert.equal(cap.supports_hdr, false);
+});
+
+test('resolveAssFontUrls resolves trusted /media/v1/ font URLs, deduplicates, and drops untrusted URLs', () => {
+  const client = new GobyNativeClient('https://goby.example.com');
+  const urls = resolveAssFontUrls(
+    [
+      '/media/v1/blobs/aaa111?ticket=t1',
+      '/media/v1/blobs/aaa111?ticket=t1',
+      'https://evil.example.net/media/v1/blobs/bbb222',
+      '/media/v1/blobs/ccc333?ticket=t2',
+      '',
+    ],
+    (raw) => client.resolveMediaUrl(raw),
+  );
+
+  assert.deepEqual(urls, [
+    'https://goby.example.com/media/v1/blobs/aaa111?ticket=t1',
+    'https://goby.example.com/media/v1/blobs/ccc333?ticket=t2',
+  ]);
+});

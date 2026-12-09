@@ -318,6 +318,7 @@ export interface PlaybackSessionResponse {
   transcode_reason?: string;
   audio_tracks: AudioTrackDTO[];
   subtitle_tracks: SubtitleTrackDTO[];
+  font_urls?: string[];
   markers: MarkerDTO[];
 }
 

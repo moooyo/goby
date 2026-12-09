@@ -33,6 +33,7 @@ export interface JassubConstructorOptions {
   readonly modernWasmUrl: string;
   readonly wasmWorkerUrl: string;
   readonly modernWasmWorkerUrl: string;
+  readonly fonts?: Array<Uint8Array | string>;
   readonly availableFonts: Record<string, Uint8Array | string>;
   readonly defaultFont: string;
   readonly queryFonts: 'local' | false;

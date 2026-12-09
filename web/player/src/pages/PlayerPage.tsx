@@ -29,7 +29,7 @@ import {
   detectSubtitleCapabilities,
   disableClientASS,
 } from '../lib/subtitles/subtitleCapabilities.ts';
-import { isAssCodec, isVttOrSrtCodec, srtToWebVtt } from '../lib/subtitles/vtt.ts';
+import { isAssCodec, isVttOrSrtCodec, resolveAssFontUrls, srtToWebVtt } from '../lib/subtitles/vtt.ts';
 import { Icon } from '../components/Icons';
 
 const HEARTBEAT_INTERVAL_MS = 8_000;
@@ -366,6 +366,10 @@ export function PlayerPage({
           const bundle = await loadJassubRuntime();
           if (controller.signal.aborted) return;
 
+          const embeddedFontUrls = resolveAssFontUrls(session.font_urls, (rawUrl) =>
+            api.resolveMediaUrl(rawUrl),
+          );
+
           jassubInstance = bundle.createInstance({
             video,
             canvas: canvas ?? undefined,
@@ -375,6 +379,7 @@ export function PlayerPage({
             modernWasmUrl: bundle.assets.modernWasmUrl,
             wasmWorkerUrl: bundle.assets.wasmWorkerUrl,
             modernWasmWorkerUrl: bundle.assets.modernWasmWorkerUrl,
+            ...(embeddedFontUrls.length > 0 ? { fonts: embeddedFontUrls } : {}),
             availableFonts: { 'liberation sans': bundle.assets.defaultFontUrl },
             defaultFont: 'liberation sans',
             queryFonts: false,

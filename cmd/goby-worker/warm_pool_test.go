@@ -1311,3 +1311,112 @@ func TestRealC11HelperBinaryEndToEnd(t *testing.T) {
 		residentPID, len(j1Init), j1Segs, len(j2Init), j2Segs, st)
 }
 
+func TestWarmPoolDemuxStreamPreCheckPreservesInputBeforeFallback(t *testing.T) {
+	expectedBody := bytes.Repeat([]byte("DEMUX-PAYLOAD-CHUNK-"), 4096)
+
+	cases := []struct {
+		name   string
+		mutate func(*ffmpeg.WindowTranscodeSpec)
+	}{
+		{
+			name: "interlaced source",
+			mutate: func(s *ffmpeg.WindowTranscodeSpec) {
+				s.SourceInterlaced = true
+			},
+		},
+		{
+			name: "bitmap PGS burn-in",
+			mutate: func(s *ffmpeg.WindowTranscodeSpec) {
+				s.BurnSubtitleCodec = "pgs"
+				s.BurnSubtitleStreamIndex = 3
+			},
+		},
+		{
+			name: "HDR10 tone-mapping without Vulkan",
+			mutate: func(s *ffmpeg.WindowTranscodeSpec) {
+				s.SourceHDR = ffmpeg.HDR10
+				s.PreserveHDR = false
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotBody []byte
+			fallback := &mockStreamExecutor{
+				fn: func(_ context.Context, _ workerwire.WindowJobHeader, input io.Reader, emit FrameEmitter) error {
+					var err error
+					gotBody, err = io.ReadAll(input)
+					if err != nil {
+						return err
+					}
+					return emit(workerwire.SegmentFrame{Index: -1, Data: []byte("fb-init")})
+				},
+			}
+
+			pool, _ := newTestWarmPool(t, 1, 256, fallback)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			job := makeWindowJob("demux-precheck-"+tc.name, inputModeDemuxStream, 0, 2)
+			tc.mutate(job.WindowSpec)
+
+			if err := pool.ExecuteWindow(ctx, job, bytes.NewReader(expectedBody), func(workerwire.SegmentFrame) error {
+				return nil
+			}); err != nil {
+				t.Fatalf("ExecuteWindow fallback failed: %v", err)
+			}
+			if !bytes.Equal(gotBody, expectedBody) {
+				t.Fatalf("fallback received %d bytes (expected %d untouched bytes)", len(gotBody), len(expectedBody))
+			}
+			st := pool.Stats()
+			if st.FallbackJobs != 1 || st.JobsServed != 0 || st.Respawns != 0 {
+				t.Fatalf("unexpected pool stats after pre-check fallback: %+v", st)
+			}
+		})
+	}
+}
+
+func TestBuildHelperJobStartPayloadPropagatesPreserveHDR(t *testing.T) {
+	hw := ffmpeg.HardwareMatrix{
+		Backend:    ffmpeg.BackendVAAPI,
+		DevicePath: "/dev/dri/renderD128",
+		Decode:     []ffmpeg.CodecCap{{Codec: "hevc", MaxBitDepth: 10, Chroma: []string{ffmpeg.Chroma420}}},
+		Encode:     []ffmpeg.CodecCap{{Codec: "hevc", MaxBitDepth: 10, Chroma: []string{ffmpeg.Chroma420}}},
+		Filters:    ffmpeg.FilterCap{ScaleVAAPI: true, VulkanLibplacebo: false},
+	}
+	job := workerwire.WindowJobHeader{
+		JobID:     "hdr-preserve-1",
+		Mode:      modeWindowCMAF,
+		InputMode: inputModeDemuxStream,
+		WindowSpec: &ffmpeg.WindowTranscodeSpec{
+			Input:            "pipe:0",
+			VideoStreamIndex: 0,
+			AudioStreamIndex: -1,
+			VideoCodec:       "hevc",
+			SourceCodec:      "hevc",
+			SourceBitDepth:   10,
+			SourceChroma:     ffmpeg.Chroma420,
+			SourceHDR:        ffmpeg.HDR10,
+			PreserveHDR:      true,
+		},
+	}
+
+	if !helperSupportsJob(job, hw, &helperwire.ReadyPayload{HWBackend: ffmpeg.BackendVAAPI, HWContextWarm: true}) {
+		t.Fatalf("expected helperSupportsJob to accept PreserveHDR HDR10 on VA-API without VulkanLibplacebo")
+	}
+
+	payload, err := buildHelperJobStartPayload(job, hw)
+	if err != nil {
+		t.Fatalf("buildHelperJobStartPayload failed: %v", err)
+	}
+	if !payload.PreserveHDR {
+		t.Fatalf("expected payload.PreserveHDR = true")
+	}
+	if payload.DecodeBackend != ffmpeg.BackendVAAPI || payload.EncodeBackend != ffmpeg.BackendVAAPI || payload.FilterBackend != ffmpeg.BackendVAAPI {
+		t.Fatalf("expected VA-API zero-copy backends for PreserveHDR, got decode=%q filter=%q encode=%q",
+			payload.DecodeBackend, payload.FilterBackend, payload.EncodeBackend)
+	}
+}
+
+

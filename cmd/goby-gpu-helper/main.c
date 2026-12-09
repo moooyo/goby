@@ -108,6 +108,7 @@ typedef struct {
     int     source_bit_depth;
     char    source_hdr[32];
     bool    source_interlaced;
+    bool    preserve_hdr;
     char    decode_backend[32];
     char    filter_backend[32];
     char    encode_backend[32];
@@ -172,6 +173,8 @@ typedef struct {
     enum AVPixelFormat  sw_format;
     enum AVColorSpace   color_space;
     enum AVColorRange   color_range;
+    enum AVColorPrimaries color_primaries;
+    enum AVColorTransferCharacteristic color_trc;
     int                 tb_num;
     int                 tb_den;
     int                 sar_num;
@@ -179,6 +182,8 @@ typedef struct {
     int                 fr_num;
     int                 fr_den;
     bool                use_vulkan_hdr;
+    bool                preserve_hdr;
+    int                 threads;
     int64_t             last_pushed_pts;
     bool                valid;
 } cached_vgraph_t;
@@ -980,6 +985,8 @@ static int parse_job_start_payload(const uint8_t *buf, uint32_t len, job_start_t
             rc = json_parse_string_or_null(&p, end, out->source_hdr, sizeof(out->source_hdr));
         } else if (strcmp(key, "source_interlaced") == 0) {
             rc = json_parse_bool(&p, end, &out->source_interlaced);
+        } else if (strcmp(key, "preserve_hdr") == 0) {
+            rc = json_parse_bool(&p, end, &out->preserve_hdr);
         } else if (strcmp(key, "decode_backend") == 0) {
             rc = json_parse_string_or_null(&p, end, out->decode_backend, sizeof(out->decode_backend));
         } else if (strcmp(key, "filter_backend") == 0) {
@@ -1084,7 +1091,16 @@ static void init_persistent_hw(const hello_payload_t *hello) {
     av_buffer_unref(&g_hw_device_ctx);
 
     if (hello->cache_dir[0] != '\0') {
-        setenv("XDG_CACHE_HOME", hello->cache_dir, 1);
+        const char *suffix = "/xdg_cache";
+        size_t clen = strlen(hello->cache_dir);
+        size_t slen = strlen(suffix);
+        if (clen >= slen && strcmp(hello->cache_dir + (clen - slen), suffix) == 0) {
+            setenv("XDG_CACHE_HOME", hello->cache_dir, 1);
+        } else {
+            char xdg_path[sizeof(hello->cache_dir) + 16];
+            snprintf(xdg_path, sizeof(xdg_path), "%s/xdg_cache", hello->cache_dir);
+            setenv("XDG_CACHE_HOME", xdg_path, 1);
+        }
     }
 
     if (hello->hw_backend[0] != '\0') {
@@ -1401,6 +1417,8 @@ typedef struct {
     AVFrame         *enc_frame;
     AVPacket        *enc_pkt;
     int              frame_size;
+    int64_t          start_ms;
+    bool             pts_anchored;
     int64_t          next_pts;
     int64_t          total_samples;
     int64_t          max_samples;
@@ -1656,6 +1674,8 @@ static int audio_pipe_init(audio_pipe_t *ap, const job_start_t *job,
         return -1;
     }
 
+    ap->start_ms = job->start_ms;
+    ap->pts_anchored = false;
     ap->next_pts = av_rescale_q(job->start_ms * 1000, (AVRational){1, 1000000},
                                 ap->enc_ctx->time_base);
     if (job->duration_ms > 0) {
@@ -1781,10 +1801,44 @@ static int audio_pipe_encode_fifo(audio_pipe_t *ap, AVFormatContext *ofmt,
 }
 
 static int audio_pipe_feed_frame(audio_pipe_t *ap, const AVFrame *in_frame,
-                                 AVFormatContext *ofmt, bool header_written) {
+                                 AVFormatContext *ofmt, bool header_written,
+                                 bool trim_enabled, int64_t target_start_us) {
+    int64_t ts = in_frame->best_effort_timestamp;
+    if (ts == AV_NOPTS_VALUE) ts = in_frame->pts;
+
+    int64_t frame_us = AV_NOPTS_VALUE;
+    int64_t dur_us = 0;
+    if (ts != AV_NOPTS_VALUE) {
+        frame_us = av_rescale_q(ts, ap->in_stream->time_base, (AVRational){1, 1000000});
+        int in_sr = in_frame->sample_rate > 0 ? in_frame->sample_rate : ap->dec_ctx->sample_rate;
+        if (in_sr > 0 && in_frame->nb_samples > 0) {
+            dur_us = (int64_t)in_frame->nb_samples * 1000000 / in_sr;
+        }
+        if (trim_enabled && frame_us + dur_us <= target_start_us) {
+            return 0;
+        }
+    }
+
     int err = audio_pipe_ensure_swr(ap, in_frame);
     if (err < 0) {
         return err;
+    }
+
+    int64_t skip_out_samples = 0;
+    if (!ap->pts_anchored) {
+        ap->pts_anchored = true;
+        if (frame_us != AV_NOPTS_VALUE) {
+            int64_t rel_us = frame_us - target_start_us;
+            if (trim_enabled && rel_us < 0) {
+                skip_out_samples = av_rescale_q(-rel_us, (AVRational){1, 1000000},
+                                                ap->enc_ctx->time_base);
+                rel_us = 0;
+            }
+            int64_t anchored_us = ap->start_ms * 1000 + rel_us;
+            if (anchored_us < 0) anchored_us = 0;
+            ap->next_pts = av_rescale_q(anchored_us, (AVRational){1, 1000000},
+                                        ap->enc_ctx->time_base);
+        }
     }
 
     int64_t delay = swr_get_delay(ap->swr_ctx, in_frame->sample_rate > 0
@@ -1826,6 +1880,13 @@ static int audio_pipe_feed_frame(audio_pipe_t *ap, const AVFrame *in_frame,
             av_freep(&conv_data[0]);
             av_freep(&conv_data);
             return AVERROR_UNKNOWN;
+        }
+        if (skip_out_samples > 0) {
+            int avail = av_audio_fifo_size(ap->fifo);
+            int drain = (skip_out_samples > avail) ? avail : (int)skip_out_samples;
+            if (drain > 0) {
+                av_audio_fifo_drain(ap->fifo, drain);
+            }
         }
     }
     av_freep(&conv_data[0]);
@@ -1890,24 +1951,8 @@ static int audio_pipe_process_packet(audio_pipe_t *ap, AVPacket *pkt,
         if (err < 0) {
             return err;
         }
-        if (trim_enabled) {
-            int64_t ts = ap->dec_frame->best_effort_timestamp;
-            if (ts == AV_NOPTS_VALUE) ts = ap->dec_frame->pts;
-            if (ts != AV_NOPTS_VALUE) {
-                int64_t frame_us = av_rescale_q(ts, ap->in_stream->time_base,
-                                                (AVRational){1, 1000000});
-                int64_t dur_us = 0;
-                if (ap->dec_frame->sample_rate > 0 && ap->dec_frame->nb_samples > 0) {
-                    dur_us = (int64_t)ap->dec_frame->nb_samples * 1000000 /
-                             ap->dec_frame->sample_rate;
-                }
-                if (frame_us + dur_us <= target_start_us) {
-                    av_frame_unref(ap->dec_frame);
-                    continue;
-                }
-            }
-        }
-        err = audio_pipe_feed_frame(ap, ap->dec_frame, ofmt, header_written);
+        err = audio_pipe_feed_frame(ap, ap->dec_frame, ofmt, header_written,
+                                    trim_enabled, target_start_us);
         av_frame_unref(ap->dec_frame);
         if (err < 0) {
             return err;
@@ -1931,19 +1976,8 @@ static int audio_pipe_flush(audio_pipe_t *ap, AVFormatContext *ofmt, bool header
             int err = avcodec_receive_frame(ap->dec_ctx, ap->dec_frame);
             if (err == AVERROR(EAGAIN) || err == AVERROR_EOF) break;
             if (err < 0) return err;
-            if (trim_enabled) {
-                int64_t ts = ap->dec_frame->best_effort_timestamp;
-                if (ts == AV_NOPTS_VALUE) ts = ap->dec_frame->pts;
-                if (ts != AV_NOPTS_VALUE) {
-                    int64_t frame_us = av_rescale_q(ts, ap->in_stream->time_base,
-                                                    (AVRational){1, 1000000});
-                    if (frame_us < target_start_us) {
-                        av_frame_unref(ap->dec_frame);
-                        continue;
-                    }
-                }
-            }
-            err = audio_pipe_feed_frame(ap, ap->dec_frame, ofmt, header_written);
+            err = audio_pipe_feed_frame(ap, ap->dec_frame, ofmt, header_written,
+                                        trim_enabled, target_start_us);
             av_frame_unref(ap->dec_frame);
             if (err < 0) return err;
             if (ap->reached_end) break;
@@ -2095,11 +2129,14 @@ static void run_audio_cmaf(const job_start_t *job, job_result_t *res) {
             av_packet_unref(pkt);
             continue;
         }
-        if (!first_ts_seen && pkt->pts != AV_NOPTS_VALUE) {
-            first_ts_seen = true;
-            base_us = av_rescale_q(pkt->pts, ap.in_stream->time_base, (AVRational){1, 1000000});
-            if (!is_range && job->pre_roll_ms > 0) {
-                target_start_us = base_us + job->pre_roll_ms * 1000;
+        if (!first_ts_seen) {
+            int64_t pkt_ts = (pkt->pts != AV_NOPTS_VALUE) ? pkt->pts : pkt->dts;
+            if (pkt_ts != AV_NOPTS_VALUE) {
+                first_ts_seen = true;
+                base_us = av_rescale_q(pkt_ts, ap.in_stream->time_base, (AVRational){1, 1000000});
+                target_start_us = (!is_range && job->pre_roll_ms > 0)
+                                      ? (base_us + job->pre_roll_ms * 1000)
+                                      : base_us;
             }
         }
         err = audio_pipe_process_packet(&ap, pkt, ofmt, true, trim_enabled,
@@ -2271,18 +2308,39 @@ static enum AVPixelFormat hw_get_format(AVCodecContext *ctx,
 }
 
 static bool is_hdr_source(const char *hdr) {
-    return hdr && hdr[0] != '\0' && strcasecmp(hdr, "none") != 0;
+    return hdr && hdr[0] != '\0' &&
+           strcasecmp(hdr, "none") != 0 &&
+           strcasecmp(hdr, "sdr") != 0;
 }
 
 static bool is_dolby_vision_source(const char *hdr) {
     if (!hdr || !hdr[0]) return false;
-    return strcasecmp(hdr, "dolby_vision") == 0 ||
+    return strcasecmp(hdr, "dolbyvision") == 0 ||
+           strcasecmp(hdr, "dolby_vision") == 0 ||
            strcasecmp(hdr, "dovi") == 0 ||
            strcasecmp(hdr, "dv") == 0;
 }
 
+static bool is_hlg_source(const char *hdr) {
+    if (!hdr || !hdr[0]) return false;
+    return strcasecmp(hdr, "hlg") == 0 ||
+           strcasecmp(hdr, "arib-std-b67") == 0;
+}
+
+static bool should_preserve_hdr(const job_start_t *job) {
+    if (!job || !job->preserve_hdr) return false;
+    if (!is_hdr_source(job->source_hdr)) return false;
+    if (is_dolby_vision_source(job->source_hdr)) return false;
+    if (strcasecmp(job->video_codec, "h264") == 0 ||
+        strcasecmp(job->video_codec, "avc") == 0) {
+        return false;
+    }
+    return true;
+}
+
 static bool can_run_vulkan_hdr(const job_start_t *job) {
     if (!job || !is_hdr_source(job->source_hdr)) return false;
+    if (should_preserve_hdr(job)) return false;
     if (job->source_interlaced) return false;
     if (!g_vulkan_ctx) return false;
     if (strcasecmp(job->filter_backend, "vulkan") != 0) return false;
@@ -2402,7 +2460,8 @@ static int video_enc_pipe_init(video_enc_pipe_t *vp, const job_start_t *job,
     vp->next_kf_rel_us = 0;
     vp->last_enc_pts = AV_NOPTS_VALUE;
 
-    int dst_depth = (job->target_bit_depth == 10) ? 10 : 8;
+    bool preserve_hdr = should_preserve_hdr(job);
+    int dst_depth = (job->target_bit_depth == 10 || preserve_hdr) ? 10 : 8;
     const char *dst_hw_fmt = (dst_depth == 10) ? "p010le" : "nv12";
     const char *dst_sw_fmt = (dst_depth == 10) ? "yuv420p10le" : "yuv420p";
 
@@ -2550,6 +2609,12 @@ static int video_enc_pipe_init(video_enc_pipe_t *vp, const job_start_t *job,
     }
 
     const void *hw_frames_data = first_frame->hw_frames_ctx ? first_frame->hw_frames_ctx->data : NULL;
+    bool hw_frames_cacheable =
+        !decoded_hw ||
+        (g_cached_dec_hw_frames.frames_ctx != NULL &&
+         first_frame->hw_frames_ctx != NULL &&
+         first_frame->hw_frames_ctx->data == g_cached_dec_hw_frames.frames_ctx->data);
+
     AVRational src_tb = in_vstream->time_base;
     AVRational src_sar = first_frame->sample_aspect_ratio;
     AVRational src_fr = av_guess_frame_rate(ifmt, in_vstream, NULL);
@@ -2559,6 +2624,13 @@ static int video_enc_pipe_init(video_enc_pipe_t *vp, const job_start_t *job,
     enum AVColorRange color_range = first_frame->color_range != AVCOL_RANGE_UNSPECIFIED
                                         ? first_frame->color_range
                                         : in_vstream->codecpar->color_range;
+    enum AVColorPrimaries color_primaries = first_frame->color_primaries != AVCOL_PRI_UNSPECIFIED
+                                                ? first_frame->color_primaries
+                                                : in_vstream->codecpar->color_primaries;
+    enum AVColorTransferCharacteristic color_trc = first_frame->color_trc != AVCOL_TRC_UNSPECIFIED
+                                                       ? first_frame->color_trc
+                                                       : in_vstream->codecpar->color_trc;
+    int graph_threads = job->threads > 0 ? job->threads : 2;
 
     vp->src_tb = src_tb;
     vp->pts_offset = 0;
@@ -2573,6 +2645,7 @@ static int video_enc_pipe_init(video_enc_pipe_t *vp, const job_start_t *job,
 
     int err = 0;
     bool graph_cache_hit =
+        hw_frames_cacheable &&
         g_cached_vgraph.valid &&
         g_cached_vgraph.graph != NULL &&
         g_cached_vgraph.src_ctx != NULL &&
@@ -2584,6 +2657,8 @@ static int video_enc_pipe_init(video_enc_pipe_t *vp, const job_start_t *job,
         g_cached_vgraph.sw_format == src_sw_fmt &&
         g_cached_vgraph.color_space == color_space &&
         g_cached_vgraph.color_range == color_range &&
+        g_cached_vgraph.color_primaries == color_primaries &&
+        g_cached_vgraph.color_trc == color_trc &&
         g_cached_vgraph.tb_num == src_tb.num &&
         g_cached_vgraph.tb_den == src_tb.den &&
         g_cached_vgraph.sar_num == src_sar.num &&
@@ -2591,6 +2666,8 @@ static int video_enc_pipe_init(video_enc_pipe_t *vp, const job_start_t *job,
         g_cached_vgraph.fr_num == src_fr.num &&
         g_cached_vgraph.fr_den == src_fr.den &&
         g_cached_vgraph.use_vulkan_hdr == use_vulkan_hdr &&
+        g_cached_vgraph.preserve_hdr == preserve_hdr &&
+        g_cached_vgraph.threads == graph_threads &&
         strcmp(g_cached_vgraph.filter_descr, filter_descr) == 0;
 
     if (graph_cache_hit) {
@@ -2600,7 +2677,9 @@ static int video_enc_pipe_init(video_enc_pipe_t *vp, const job_start_t *job,
         vp->sink_ctx = g_cached_vgraph.sink_ctx;
         vp->owns_graph = false;
     } else {
-        cached_vgraph_invalidate();
+        if (hw_frames_cacheable) {
+            cached_vgraph_invalidate();
+        }
         vp->owns_graph = true;
 
         vp->graph = avfilter_graph_alloc();
@@ -2608,7 +2687,7 @@ static int video_enc_pipe_init(video_enc_pipe_t *vp, const job_start_t *job,
             set_job_error(res, "oom", false, "failed to allocate AVFilterGraph");
             return -1;
         }
-        vp->graph->nb_threads = job->threads > 0 ? job->threads : 2;
+        vp->graph->nb_threads = graph_threads;
 
         const AVFilter *buffersrc = avfilter_get_by_name("buffer");
         const AVFilter *buffersink = avfilter_get_by_name("buffersink");
@@ -2795,6 +2874,13 @@ static int video_enc_pipe_init(video_enc_pipe_t *vp, const job_start_t *job,
         vp->enc_ctx->color_trc = AVCOL_TRC_BT709;
         vp->enc_ctx->colorspace = AVCOL_SPC_BT709;
         vp->enc_ctx->color_range = AVCOL_RANGE_MPEG;
+    } else if (preserve_hdr) {
+        vp->enc_ctx->color_primaries = AVCOL_PRI_BT2020;
+        vp->enc_ctx->color_trc = is_hlg_source(job->source_hdr)
+                                     ? AVCOL_TRC_ARIB_STD_B67
+                                     : AVCOL_TRC_SMPTE2084;
+        vp->enc_ctx->colorspace = AVCOL_SPC_BT2020_NCL;
+        vp->enc_ctx->color_range = AVCOL_RANGE_MPEG;
     }
 
     AVBufferRef *sink_hw_frames = av_buffersink_get_hw_frames_ctx(vp->sink_ctx);
@@ -2820,6 +2906,9 @@ static int video_enc_pipe_init(video_enc_pipe_t *vp, const job_start_t *job,
             av_dict_set(&vopts, "forced-idr", "1", 0);
             av_dict_set(&vopts, "x265-params", "open-gop=0:scenecut=0:repeat-headers=1", 0);
             av_dict_set(&vopts, "profile", dst_depth == 10 ? "main10" : "main", 0);
+        } else if (strcmp(enc_name, "libsvtav1") == 0) {
+            av_dict_set(&vopts, "preset", "10", 0);
+            av_dict_set(&vopts, "svtav1-params", "tune=0:enable-overlays=0", 0);
         } else if (strcmp(enc_name, "libaom-av1") == 0) {
             av_dict_set(&vopts, "usage", "realtime", 0);
             av_dict_set(&vopts, "cpu-used", "8", 0);
@@ -2875,16 +2964,12 @@ static int video_enc_pipe_init(video_enc_pipe_t *vp, const job_start_t *job,
     vp->out_stream->time_base = vp->enc_ctx->time_base;
 
     if (strcasecmp(job->video_codec, "hevc") == 0 || strcasecmp(job->video_codec, "h265") == 0) {
-        if (strcasecmp(job->encode_backend, "vaapi") == 0) {
-            vp->out_stream->codecpar->codec_tag = MKTAG('h', 'e', 'v', '1');
-        } else {
-            vp->out_stream->codecpar->codec_tag = MKTAG('h', 'v', 'c', '1');
-        }
+        vp->out_stream->codecpar->codec_tag = MKTAG('h', 'v', 'c', '1');
     } else {
         vp->out_stream->codecpar->codec_tag = 0;
     }
 
-    if (vp->owns_graph) {
+    if (vp->owns_graph && hw_frames_cacheable) {
         g_cached_vgraph.graph = vp->graph;
         g_cached_vgraph.src_ctx = vp->src_ctx;
         g_cached_vgraph.sink_ctx = vp->sink_ctx;
@@ -2896,6 +2981,8 @@ static int video_enc_pipe_init(video_enc_pipe_t *vp, const job_start_t *job,
         g_cached_vgraph.sw_format = src_sw_fmt;
         g_cached_vgraph.color_space = color_space;
         g_cached_vgraph.color_range = color_range;
+        g_cached_vgraph.color_primaries = color_primaries;
+        g_cached_vgraph.color_trc = color_trc;
         g_cached_vgraph.tb_num = src_tb.num;
         g_cached_vgraph.tb_den = src_tb.den;
         g_cached_vgraph.sar_num = src_sar.num;
@@ -2903,6 +2990,8 @@ static int video_enc_pipe_init(video_enc_pipe_t *vp, const job_start_t *job,
         g_cached_vgraph.fr_num = src_fr.num;
         g_cached_vgraph.fr_den = src_fr.den;
         g_cached_vgraph.use_vulkan_hdr = use_vulkan_hdr;
+        g_cached_vgraph.preserve_hdr = preserve_hdr;
+        g_cached_vgraph.threads = graph_threads;
         g_cached_vgraph.last_pushed_pts = AV_NOPTS_VALUE;
         g_cached_vgraph.valid = true;
         vp->owns_graph = false;
@@ -3069,8 +3158,9 @@ static int video_pull_and_encode(video_enc_pipe_t *vp, const job_start_t *job,
 
 static void run_window_cmaf(const job_start_t *job, job_result_t *res) {
     /* Graceful fallback checks for complex paths better handled by CLI FFmpeg. */
+    bool preserve_hdr = should_preserve_hdr(job);
     bool allow_vk_hdr = can_run_vulkan_hdr(job);
-    if (is_hdr_source(job->source_hdr) && !allow_vk_hdr) {
+    if (is_hdr_source(job->source_hdr) && !preserve_hdr && !allow_vk_hdr) {
         set_job_error(res, "unsupported", true,
                       "HDR source '%s' requires Vulkan libplacebo or CLI tone-mapping fallback",
                       job->source_hdr);
@@ -3274,13 +3364,16 @@ static void run_window_cmaf(const job_start_t *job, job_result_t *res) {
         }
 
         if (pkt->stream_index == vidx) {
-            if (!first_ts_seen && pkt->pts != AV_NOPTS_VALUE) {
-                first_ts_seen = true;
-                base_us = av_rescale_q(pkt->pts, in_vstream->time_base, (AVRational){1, 1000000});
-                target_start_us = (!is_range && job->pre_roll_ms > 0)
-                                      ? (base_us + job->pre_roll_ms * 1000)
-                                      : base_us;
-                rel_origin_us = target_start_us;
+            if (!first_ts_seen) {
+                int64_t pkt_ts = (pkt->pts != AV_NOPTS_VALUE) ? pkt->pts : pkt->dts;
+                if (pkt_ts != AV_NOPTS_VALUE) {
+                    first_ts_seen = true;
+                    base_us = av_rescale_q(pkt_ts, in_vstream->time_base, (AVRational){1, 1000000});
+                    target_start_us = (!is_range && job->pre_roll_ms > 0)
+                                          ? (base_us + job->pre_roll_ms * 1000)
+                                          : base_us;
+                    rel_origin_us = target_start_us;
+                }
             }
             err = avcodec_send_packet(vdec_ctx, pkt);
             av_packet_unref(pkt);
@@ -3390,13 +3483,16 @@ static void run_window_cmaf(const job_start_t *job, job_result_t *res) {
                 }
             }
         } else if (ap.enabled && pkt->stream_index == ap.in_stream_idx) {
-            if (!first_ts_seen && pkt->pts != AV_NOPTS_VALUE) {
-                first_ts_seen = true;
-                base_us = av_rescale_q(pkt->pts, ap.in_stream->time_base, (AVRational){1, 1000000});
-                target_start_us = (!is_range && job->pre_roll_ms > 0)
-                                      ? (base_us + job->pre_roll_ms * 1000)
-                                      : base_us;
-                rel_origin_us = target_start_us;
+            if (!first_ts_seen) {
+                int64_t pkt_ts = (pkt->pts != AV_NOPTS_VALUE) ? pkt->pts : pkt->dts;
+                if (pkt_ts != AV_NOPTS_VALUE) {
+                    first_ts_seen = true;
+                    base_us = av_rescale_q(pkt_ts, ap.in_stream->time_base, (AVRational){1, 1000000});
+                    target_start_us = (!is_range && job->pre_roll_ms > 0)
+                                          ? (base_us + job->pre_roll_ms * 1000)
+                                          : base_us;
+                    rel_origin_us = target_start_us;
+                }
             }
             err = audio_pipe_process_packet(&ap, pkt, ofmt, header_written,
                                             trim_enabled, target_start_us,
