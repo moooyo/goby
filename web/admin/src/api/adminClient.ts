@@ -1,5 +1,5 @@
 // Clean-room Goby Admin API v1 client.
-// Strictly targets /admin/v1/*, /api/v1/auth/*, and /healthz.
+// Strictly targets /admin/v1/*, /api/v1/auth/*, /api/v1/search, and /healthz.
 // Bearer credentials stay in volatile process/React memory only and are never
 // written to browser storage.
 
@@ -68,6 +68,19 @@ export interface UpdateUserPolicyRequest {
   allowed_libraries?: number[];
 }
 
+export interface UserSession {
+  id: number;
+  client_name?: string;
+  device_id?: string;
+  protocol: string;
+  expires_at: string;
+  last_seen_at: string;
+}
+
+export interface UserSessionsResponse {
+  sessions: UserSession[];
+}
+
 export type LibraryKind = 'movie' | 'tv' | 'music' | 'mixed';
 
 export interface LibrarySummary {
@@ -76,6 +89,7 @@ export interface LibrarySummary {
   kind: LibraryKind;
   storage_uri: string;
   item_count: number;
+  default_ordering_scheme?: OrderingScheme;
 }
 
 export interface LibrariesResponse {
@@ -87,6 +101,11 @@ export interface CreateLibraryRequest {
   name: string;
   kind: LibraryKind;
   storage_uri: string;
+}
+
+export interface UpdateLibraryRequest {
+  name: string;
+  default_ordering_scheme?: OrderingScheme;
 }
 
 export interface SetupStatusResponse {
@@ -112,13 +131,31 @@ export interface InitializeSetupResponse {
 
 export interface ScanLibraryRequest {
   force?: boolean;
+  prefix?: string;
 }
 
 export interface ScanLibraryResponse {
   job_id: number;
   kind: string;
   library_id: number;
+  prefix?: string;
   enqueued: boolean;
+}
+
+export interface BackgroundJob {
+  id: number;
+  kind: string;
+  resource_key: string;
+  priority: number;
+  state: string;
+  attempts: number;
+  max_attempts: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface JobsResponse {
+  jobs: BackgroundJob[];
 }
 
 export interface ActiveStream {
@@ -135,6 +172,57 @@ export interface ActiveStream {
 
 export interface ActivePlaybackResponse {
   streams: ActiveStream[];
+  total: number;
+}
+
+export interface PlaybackDecisionSummary {
+  total_plans: number;
+  by_tier: Record<string, number>;
+  by_reason: Record<string, number>;
+}
+
+export interface PlaybackDecisionTrace {
+  timestamp: string;
+  protocol: string;
+  user_id: number;
+  session_id: number;
+  item_id: number;
+  asset_id: number;
+  tier: string;
+  profile_hash: string;
+  transcode_reason?: string;
+  subtitle_delivery: string;
+  source_video_codec?: string;
+  source_width?: number;
+  source_height?: number;
+  source_hdr?: boolean;
+  target_video_codec?: string;
+  target_width?: number;
+  target_height?: number;
+  target_bitrate_bps?: number;
+  target_audio_codec?: string;
+  target_bit_depth?: number;
+  tone_map_sdr?: boolean;
+  plan_duration_us: number;
+}
+
+export interface PlaybackDiagnosticsResponse {
+  summary: PlaybackDecisionSummary;
+  recent: PlaybackDecisionTrace[];
+}
+
+export interface CatalogSearchItem {
+  id: number;
+  library_id: number;
+  kind: CanonicalKind;
+  title: string;
+  sort_title?: string;
+  original_title?: string;
+  release_year?: number;
+}
+
+export interface CatalogSearchResponse {
+  items: CatalogSearchItem[];
   total: number;
 }
 
@@ -389,6 +477,25 @@ export class AdminClient {
     await this.requestEmpty('POST', `/admin/v1/users/${encodeId(userId)}/disable`);
   }
 
+  async enableUser(userId: number): Promise<AdminUser> {
+    return this.requestJson<AdminUser>('POST', `/admin/v1/users/${encodeId(userId)}/enable`);
+  }
+
+  async resetUserPassword(userId: number, password: string): Promise<void> {
+    await this.requestEmptyWithBody(
+      'POST',
+      `/admin/v1/users/${encodeId(userId)}/password`,
+      { password },
+    );
+  }
+
+  async listUserSessions(userId: number): Promise<UserSessionsResponse> {
+    return this.requestJson<UserSessionsResponse>(
+      'GET',
+      `/admin/v1/users/${encodeId(userId)}/sessions`,
+    );
+  }
+
   async revokeSession(sessionId: number): Promise<void> {
     await this.requestEmpty('DELETE', `/admin/v1/sessions/${encodeId(sessionId)}`);
   }
@@ -405,19 +512,83 @@ export class AdminClient {
     });
   }
 
+  async updateLibrary(libraryId: number, req: UpdateLibraryRequest): Promise<LibrarySummary> {
+    const payload: UpdateLibraryRequest = {
+      name: req.name.trim(),
+    };
+    if (req.default_ordering_scheme) {
+      payload.default_ordering_scheme = req.default_ordering_scheme;
+    }
+    return this.requestJson<LibrarySummary>(
+      'PATCH',
+      `/admin/v1/libraries/${encodeId(libraryId)}`,
+      payload,
+    );
+  }
+
+  async deleteLibrary(libraryId: number): Promise<void> {
+    await this.requestEmpty('DELETE', `/admin/v1/libraries/${encodeId(libraryId)}`);
+  }
+
+  async enqueueLibraryScan(
+    libraryId: number,
+    req: ScanLibraryRequest = {},
+  ): Promise<ScanLibraryResponse> {
+    const payload: ScanLibraryRequest = {};
+    if (req.force !== undefined) {
+      payload.force = req.force;
+    }
+    const trimmedPrefix = req.prefix?.trim();
+    if (trimmedPrefix) {
+      payload.prefix = trimmedPrefix;
+    }
+    return this.requestJson<ScanLibraryResponse>(
+      'POST',
+      `/admin/v1/libraries/${encodeId(libraryId)}/scan`,
+      payload,
+    );
+  }
+
   async triggerLibraryScan(
     libraryId: number,
     req: ScanLibraryRequest = {},
   ): Promise<ScanLibraryResponse> {
-    return this.requestJson<ScanLibraryResponse>(
-      'POST',
-      `/admin/v1/libraries/${encodeId(libraryId)}/scan`,
-      req,
-    );
+    return this.enqueueLibraryScan(libraryId, req);
+  }
+
+  async listJobs(limit = 50): Promise<JobsResponse> {
+    const safeLimit = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 50;
+    return this.requestJson<JobsResponse>('GET', `/admin/v1/jobs?limit=${safeLimit}`);
   }
 
   async listActivePlayback(): Promise<ActivePlaybackResponse> {
     return this.requestJson<ActivePlaybackResponse>('GET', '/admin/v1/playback/active');
+  }
+
+  async getPlaybackDiagnostics(limit = 50): Promise<PlaybackDiagnosticsResponse> {
+    const safeLimit = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 50;
+    return this.requestJson<PlaybackDiagnosticsResponse>(
+      'GET',
+      `/admin/v1/playback/diagnostics?limit=${safeLimit}`,
+    );
+  }
+
+  async stopActiveStream(sessionId: number): Promise<void> {
+    await this.requestEmpty('POST', `/admin/v1/playback/active/${encodeId(sessionId)}/stop`);
+  }
+
+  async searchCatalog(
+    query: string,
+    opts: { limit?: number; kinds?: CanonicalKind[] } = {},
+  ): Promise<CatalogSearchResponse> {
+    const params = new URLSearchParams({ q: query.trim() });
+    if (opts.limit !== undefined && Number.isFinite(opts.limit) && opts.limit > 0) {
+      params.set('limit', String(Math.floor(opts.limit)));
+    }
+    if (opts.kinds && opts.kinds.length > 0) {
+      params.set('kinds', opts.kinds.join(','));
+    }
+    return this.requestJson<CatalogSearchResponse>('GET', `/api/v1/search?${params.toString()}`);
   }
 
   async listWorkers(): Promise<WorkersResponse> {
@@ -525,6 +696,24 @@ export class AdminClient {
     requireAuth = true,
   ): Promise<void> {
     await this.rawFetch(method, path, { Accept: 'application/json' }, undefined, requireAuth);
+  }
+
+  private async requestEmptyWithBody(
+    method: string,
+    path: string,
+    body: unknown,
+    requireAuth = true,
+  ): Promise<void> {
+    await this.rawFetch(
+      method,
+      path,
+      {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
+      JSON.stringify(body),
+      requireAuth,
+    );
   }
 
   private async rawFetch(

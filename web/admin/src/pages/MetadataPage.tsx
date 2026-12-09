@@ -8,6 +8,7 @@ import type {
   AdminClient,
   CanonicalKind,
   CanonicalMetadata,
+  CatalogSearchItem,
   MetadataDocument,
   MetadataFormat,
 } from '../api/adminClient';
@@ -82,6 +83,12 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  // Inline catalog search bar
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchResults, setSearchResults] = useState<CatalogSearchItem[]>([]);
+  const [searching, setSearching] = useState(false);
+  const [hasSearched, setHasSearched] = useState(false);
+
   // Editable form state synced from loadedDoc
   const [kind, setKind] = useState<CanonicalKind>('movie');
   const [title, setTitle] = useState('');
@@ -141,12 +148,7 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
     return id;
   }
 
-  async function handleLoadItem(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const itemId = parseItemId();
-    if (itemId === null) {
-      return;
-    }
+  async function loadItemById(itemId: number) {
     setLoading(true);
     setError(null);
     setNotice(null);
@@ -163,6 +165,45 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
     } finally {
       setLoading(false);
     }
+  }
+
+  async function handleLoadItem(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const itemId = parseItemId();
+    if (itemId === null) {
+      return;
+    }
+    await loadItemById(itemId);
+  }
+
+  async function handleSearchCatalog(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const trimmed = searchQuery.trim();
+    if (!trimmed) {
+      setSearchResults([]);
+      setHasSearched(false);
+      return;
+    }
+    setSearching(true);
+    setError(null);
+    try {
+      const res = await client.searchCatalog(trimmed, { limit: 20 });
+      setSearchResults(res.items ?? []);
+      setHasSearched(true);
+    } catch (err: unknown) {
+      if (err instanceof AdminApiError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      setError(err instanceof Error ? err.message : 'Failed to search catalog items.');
+    } finally {
+      setSearching(false);
+    }
+  }
+
+  function handleSelectSearchItem(item: CatalogSearchItem) {
+    setItemIdInput(String(item.id));
+    void loadItemById(item.id);
   }
 
   function toggleLock(field: string) {
@@ -331,6 +372,68 @@ export function MetadataPage({ client, onUnauthorized }: MetadataPageProps) {
       {notice && <div className="alert alert-ok" role="status">{notice}</div>}
 
       <div className="panel">
+        <div className="panel-header">
+          <div>
+            <h2 className="panel-title">Locate Catalog Item</h2>
+            <p className="panel-subtitle">
+              Search by title via <code>GET /api/v1/search</code> or load directly by numeric Catalog Item ID.
+            </p>
+          </div>
+        </div>
+
+        <form className="inline-form" onSubmit={handleSearchCatalog}>
+          <div className="field field-grow">
+            <label htmlFor="meta-search-query">Search Catalog Item</label>
+            <input
+              id="meta-search-query"
+              type="text"
+              placeholder="Search by movie, series, or episode title..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+            />
+          </div>
+          <button type="submit" className="btn btn-primary" disabled={searching || !searchQuery.trim()}>
+            {searching ? 'Searching...' : 'Search'}
+          </button>
+          {(searchQuery || hasSearched) && (
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={() => {
+                setSearchQuery('');
+                setSearchResults([]);
+                setHasSearched(false);
+              }}
+            >
+              Clear
+            </button>
+          )}
+        </form>
+
+        {hasSearched && (
+          searchResults.length === 0 ? (
+            <div className="muted-mono">No catalog items matched &ldquo;{searchQuery.trim()}&rdquo;.</div>
+          ) : (
+            <div className="search-results-list" role="list">
+              {searchResults.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={`search-result-item${loadedDoc?.item_id === item.id ? ' is-selected' : ''}`}
+                  onClick={() => handleSelectSearchItem(item)}
+                >
+                  <span className="search-result-title">{item.title}</span>
+                  <span className="search-result-meta">
+                    <span className="badge badge-acc">{item.kind}</span>
+                    {item.release_year ? <span className="muted-mono">{item.release_year}</span> : null}
+                    <span className="muted-mono">#{item.id}</span>
+                  </span>
+                </button>
+              ))}
+            </div>
+          )
+        )}
+
         <form className="inline-form" onSubmit={handleLoadItem}>
           <div className="field">
             <label htmlFor="meta-item-id">Catalog Item ID</label>

@@ -14,6 +14,7 @@ export type IconName =
   | 'volume'
   | 'mute'
   | 'fullscreen'
+  | 'pip'
   | 'subtitles'
   | 'audio'
   | 'quality'
@@ -130,6 +131,13 @@ export function Icon({ name, size = 18 }: IconProps) {
           <path d="M20 9V4h-5" />
           <path d="M4 15v5h5" />
           <path d="M20 15v5h-5" />
+        </svg>
+      );
+    case 'pip':
+      return (
+        <svg {...common}>
+          <rect x="2.5" y="4.5" width="19" height="15" rx="2" />
+          <rect x="11.5" y="11" width="7.5" height="5.5" rx="1" fill="currentColor" stroke="none" />
         </svg>
       );
     case 'subtitles':

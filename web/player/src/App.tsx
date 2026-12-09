@@ -18,7 +18,7 @@ type Route =
   | { page: 'library'; id: number }
   | { page: 'item'; id: number }
   | { page: 'search' }
-  | { page: 'play'; id: number; restart?: boolean };
+  | { page: 'play'; id: number; restart?: boolean; assetId?: number };
 
 function parsePositiveId(raw: string | undefined): number | null {
   if (!raw) return null;
@@ -27,8 +27,11 @@ function parsePositiveId(raw: string | undefined): number | null {
 }
 
 function readRoute(): Route {
-  const parts = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean);
+  const rawHash = location.hash.replace(/^#\/?/, '');
+  const [pathPart, queryPart] = rawHash.split('?');
+  const parts = (pathPart ?? '').split('/').filter(Boolean);
   const [page, rawId, flag] = parts;
+  const params = queryPart ? new URLSearchParams(queryPart) : null;
   if (page === 'library') {
     const id = parsePositiveId(rawId);
     if (id) return { page: 'library', id };
@@ -39,7 +42,8 @@ function readRoute(): Route {
   }
   if (page === 'play') {
     const id = parsePositiveId(rawId);
-    if (id) return { page: 'play', id, restart: flag === 'restart' };
+    const assetId = parsePositiveId(params?.get('asset') ?? undefined) ?? undefined;
+    if (id) return { page: 'play', id, restart: flag === 'restart', assetId };
   }
   if (page === 'search') {
     return { page: 'search' };
@@ -57,8 +61,10 @@ function routeToHash(route: Route): string {
       return `#/item/${route.id}`;
     case 'search':
       return '#/search';
-    case 'play':
-      return `#/play/${route.id}${route.restart ? '/restart' : ''}`;
+    case 'play': {
+      const base = `#/play/${route.id}${route.restart ? '/restart' : ''}`;
+      return route.assetId ? `${base}?asset=${route.assetId}` : base;
+    }
   }
 }
 
@@ -231,8 +237,8 @@ export function App() {
   );
 
   const playById = useCallback(
-    (itemId: number, restart = false) => {
-      navigate({ page: 'play', id: itemId, restart });
+    (itemId: number, restart = false, assetId?: number) => {
+      navigate({ page: 'play', id: itemId, restart, assetId });
     },
     [navigate],
   );
@@ -366,10 +372,12 @@ export function App() {
 
         {route.page === 'play' && (
           <PlayerPage
-            key={`${route.id}-${route.restart ? 'restart' : 'resume'}`}
+            key={`${route.id}-${route.assetId ?? 'default'}-${route.restart ? 'restart' : 'resume'}`}
             itemId={route.id}
+            assetId={route.assetId}
             restart={route.restart}
             onExit={goBack}
+            onPlayItem={playById}
             onStateChanged={bumpRevision}
             onNotify={notify}
           />

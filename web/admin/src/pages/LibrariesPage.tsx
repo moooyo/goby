@@ -3,8 +3,10 @@ import type { FormEvent } from 'react';
 import { AdminApiError } from '../api/adminClient';
 import type {
   AdminClient,
+  BackgroundJob,
   LibraryKind,
   LibrarySummary,
+  OrderingScheme,
   ScanLibraryResponse,
 } from '../api/adminClient';
 
@@ -25,17 +27,73 @@ const LIBRARY_KINDS: ReadonlyArray<{ value: LibraryKind; label: string }> = [
   { value: 'mixed', label: 'mixed' },
 ];
 
+const ORDERING_SCHEMES: ReadonlyArray<{ value: '' | OrderingScheme; label: string }> = [
+  { value: '', label: 'Default (unchanged)' },
+  { value: 'aired', label: 'aired' },
+  { value: 'dvd', label: 'dvd' },
+  { value: 'absolute', label: 'absolute' },
+  { value: 'custom', label: 'custom' },
+];
+
+function jobStateBadgeClass(state: string): string {
+  switch (state.toLowerCase()) {
+    case 'completed':
+    case 'succeeded':
+    case 'done':
+      return 'badge-ok';
+    case 'running':
+    case 'claimed':
+    case 'in_progress':
+      return 'badge-acc';
+    case 'failed':
+    case 'dead':
+    case 'error':
+      return 'badge-err';
+    default:
+      return 'badge-warn';
+  }
+}
+
+function formatJobTimestamp(iso: string): string {
+  if (!iso) {
+    return '—';
+  }
+  const parsed = Date.parse(iso);
+  if (!Number.isFinite(parsed)) {
+    return iso;
+  }
+  return new Date(parsed).toLocaleTimeString();
+}
+
 export function LibrariesPage({ client, onUnauthorized }: LibrariesPageProps) {
   const [libraries, setLibraries] = useState<LibrarySummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [scanningId, setScanningId] = useState<number | null>(null);
   const [forceScan, setForceScan] = useState(false);
+  const [scanPrefixes, setScanPrefixes] = useState<Record<number, string>>({});
+
+  // Edit library panel state
+  const [editingLibrary, setEditingLibrary] = useState<LibrarySummary | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editOrdering, setEditOrdering] = useState<'' | OrderingScheme>('');
+  const [savingEdit, setSavingEdit] = useState(false);
+
+  // Explicit delete confirmation state
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
+  const [deletingId, setDeletingId] = useState<number | null>(null);
 
   // Add library form
   const [newName, setNewName] = useState('');
   const [newKind, setNewKind] = useState<LibraryKind>('movie');
   const [newStorageUri, setNewStorageUri] = useState('');
   const [creating, setCreating] = useState(false);
+
+  // Live background jobs panel
+  const [jobs, setJobs] = useState<BackgroundJob[]>([]);
+  const [jobsLoading, setJobsLoading] = useState(true);
+  const [jobsAutoPoll, setJobsAutoPoll] = useState(true);
+  const [jobsError, setJobsError] = useState<string | null>(null);
+  const [jobsLastUpdated, setJobsLastUpdated] = useState<string | null>(null);
 
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
@@ -58,25 +116,60 @@ export function LibrariesPage({ client, onUnauthorized }: LibrariesPageProps) {
     }
   }, [client, onUnauthorized]);
 
+  const loadJobs = useCallback(async () => {
+    setJobsLoading(true);
+    setJobsError(null);
+    try {
+      const res = await client.listJobs(50);
+      setJobs(res.jobs ?? []);
+      setJobsLastUpdated(new Date().toLocaleTimeString());
+    } catch (err: unknown) {
+      if (err instanceof AdminApiError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      setJobsError(err instanceof Error ? err.message : 'Failed to load background jobs.');
+    } finally {
+      setJobsLoading(false);
+    }
+  }, [client, onUnauthorized]);
+
   useEffect(() => {
     void loadLibraries();
-  }, [loadLibraries]);
+    void loadJobs();
+  }, [loadLibraries, loadJobs]);
+
+  useEffect(() => {
+    if (!jobsAutoPoll) {
+      return undefined;
+    }
+    const timer = window.setInterval(() => {
+      void loadJobs();
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [jobsAutoPoll, loadJobs]);
 
   async function handleScanLibrary(library: LibrarySummary, force: boolean) {
     setScanningId(library.id);
     setError(null);
     setSuccess(null);
+    const prefix = (scanPrefixes[library.id] ?? '').trim();
     try {
-      const res = await client.triggerLibraryScan(library.id, { force });
+      const res = await client.enqueueLibraryScan(library.id, {
+        force,
+        prefix: prefix || undefined,
+      });
       setHistory((prev) => [
-        { ...res, force, requestedAt: new Date().toLocaleTimeString() },
+        { ...res, prefix: res.prefix || prefix || undefined, force, requestedAt: new Date().toLocaleTimeString() },
         ...prev,
       ]);
+      const scopeLabel = prefix ? ` (prefix "${prefix}")` : '';
       setSuccess(
         res.enqueued
-          ? `Enqueued distributed scan job #${res.job_id} for "${library.name}" (#${res.library_id}).`
-          : `Deduplicated scan for "${library.name}" (#${res.library_id}, existing job #${res.job_id}).`,
+          ? `Enqueued distributed scan job #${res.job_id} for "${library.name}"${scopeLabel}.`
+          : `Deduplicated scan for "${library.name}"${scopeLabel} (existing job #${res.job_id}).`,
       );
+      void loadJobs();
     } catch (err: unknown) {
       if (err instanceof AdminApiError && err.status === 401) {
         onUnauthorized();
@@ -85,6 +178,70 @@ export function LibrariesPage({ client, onUnauthorized }: LibrariesPageProps) {
       setError(err instanceof Error ? err.message : 'Failed to enqueue library scan.');
     } finally {
       setScanningId(null);
+    }
+  }
+
+  function startEditLibrary(lib: LibrarySummary) {
+    setEditingLibrary(lib);
+    setEditName(lib.name);
+    setEditOrdering(lib.default_ordering_scheme ?? '');
+    setConfirmDeleteId(null);
+    setError(null);
+    setSuccess(null);
+  }
+
+  async function handleSaveLibraryEdit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!editingLibrary) {
+      return;
+    }
+    const trimmedName = editName.trim();
+    if (!trimmedName) {
+      setError('Library name is required.');
+      return;
+    }
+    setSavingEdit(true);
+    setError(null);
+    setSuccess(null);
+    try {
+      const updated = await client.updateLibrary(editingLibrary.id, {
+        name: trimmedName,
+        default_ordering_scheme: editOrdering || undefined,
+      });
+      setLibraries((prev) => prev.map((lib) => (lib.id === updated.id ? updated : lib)));
+      setEditingLibrary(null);
+      setSuccess(`Updated library #${updated.id} ("${updated.name}").`);
+    } catch (err: unknown) {
+      if (err instanceof AdminApiError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      setError(err instanceof Error ? err.message : 'Failed to update library.');
+    } finally {
+      setSavingEdit(false);
+    }
+  }
+
+  async function handleConfirmDeleteLibrary(lib: LibrarySummary) {
+    setDeletingId(lib.id);
+    setError(null);
+    setSuccess(null);
+    try {
+      await client.deleteLibrary(lib.id);
+      setLibraries((prev) => prev.filter((entry) => entry.id !== lib.id));
+      if (editingLibrary?.id === lib.id) {
+        setEditingLibrary(null);
+      }
+      setConfirmDeleteId(null);
+      setSuccess(`Deleted library "${lib.name}" (#${lib.id}). Source media files on disk were not modified.`);
+    } catch (err: unknown) {
+      if (err instanceof AdminApiError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      setError(err instanceof Error ? err.message : 'Failed to delete library.');
+    } finally {
+      setDeletingId(null);
     }
   }
 
@@ -127,15 +284,18 @@ export function LibrariesPage({ client, onUnauthorized }: LibrariesPageProps) {
         <div>
           <h1 className="page-title">Libraries & Scan Jobs</h1>
           <p className="page-subtitle">
-            Manage media libraries via <code>/admin/v1/libraries</code> and enqueue distributed scan jobs across homogeneous nodes.
+            Manage media libraries via <code>/admin/v1/libraries</code>, enqueue full or subpath scans, and observe background jobs.
           </p>
         </div>
         <div className="page-actions">
           <button
             type="button"
             className="btn btn-ghost"
-            onClick={() => void loadLibraries()}
-            disabled={loading}
+            onClick={() => {
+              void loadLibraries();
+              void loadJobs();
+            }}
+            disabled={loading && jobsLoading}
           >
             {loading ? 'Refreshing...' : 'Refresh'}
           </button>
@@ -188,17 +348,27 @@ export function LibrariesPage({ client, onUnauthorized }: LibrariesPageProps) {
                   <th>Kind</th>
                   <th>Path</th>
                   <th>Items</th>
-                  <th>Actions</th>
+                  <th>Scan & Manage</th>
                 </tr>
               </thead>
               <tbody>
                 {libraries.map((lib) => {
                   const busy = scanningId === lib.id;
+                  const deleting = deletingId === lib.id;
+                  const confirmingDelete = confirmDeleteId === lib.id;
+                  const prefixVal = scanPrefixes[lib.id] ?? '';
+
                   return (
-                    <tr key={lib.id}>
+                    <tr
+                      key={lib.id}
+                      className={editingLibrary?.id === lib.id ? 'is-selected' : undefined}
+                    >
                       <td className="mono">{lib.id}</td>
                       <td>
                         <strong>{lib.name}</strong>
+                        {lib.default_ordering_scheme && (
+                          <span className="badge badge-neutral">{lib.default_ordering_scheme}</span>
+                        )}
                       </td>
                       <td>
                         <span className="badge badge-acc">{lib.kind}</span>
@@ -206,18 +376,203 @@ export function LibrariesPage({ client, onUnauthorized }: LibrariesPageProps) {
                       <td className="mono">{lib.storage_uri}</td>
                       <td className="mono">{lib.item_count}</td>
                       <td>
-                        <button
-                          type="button"
-                          className="btn btn-primary btn-sm"
-                          disabled={busy}
-                          onClick={() => void handleScanLibrary(lib, forceScan)}
-                        >
-                          {busy ? 'Scanning...' : 'Scan'}
-                        </button>
+                        <div className="action-row">
+                          <input
+                            type="text"
+                            className="prefix-input"
+                            aria-label={`Scan subpath prefix for ${lib.name}`}
+                            placeholder="Subpath prefix (optional)"
+                            value={prefixVal}
+                            onChange={(e) =>
+                              setScanPrefixes((prev) => ({
+                                ...prev,
+                                [lib.id]: e.target.value,
+                              }))
+                            }
+                            disabled={busy}
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            disabled={busy}
+                            onClick={() => void handleScanLibrary(lib, forceScan)}
+                          >
+                            {busy ? 'Scanning...' : 'Scan'}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            onClick={() => startEditLibrary(lib)}
+                          >
+                            Edit
+                          </button>
+                          {confirmingDelete ? (
+                            <>
+                              <button
+                                type="button"
+                                className="btn btn-danger btn-sm"
+                                disabled={deleting}
+                                onClick={() => void handleConfirmDeleteLibrary(lib)}
+                              >
+                                {deleting ? 'Deleting...' : 'Confirm Delete'}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-sm"
+                                disabled={deleting}
+                                onClick={() => setConfirmDeleteId(null)}
+                              >
+                                Cancel
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn btn-danger btn-sm"
+                              onClick={() => setConfirmDeleteId(lib.id)}
+                            >
+                              Delete
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   );
                 })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {editingLibrary && (
+        <div className="panel panel-highlight">
+          <div className="panel-header">
+            <div>
+              <h2 className="panel-title">
+                Edit Library: {editingLibrary.name} (#{editingLibrary.id})
+              </h2>
+              <p className="panel-subtitle">
+                Calls <code>PATCH /admin/v1/libraries/{editingLibrary.id}</code>.
+              </p>
+            </div>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => setEditingLibrary(null)}
+            >
+              Close
+            </button>
+          </div>
+
+          <form className="form-grid" onSubmit={handleSaveLibraryEdit}>
+            <div className="field">
+              <label htmlFor="edit-library-name">Library Name</label>
+              <input
+                id="edit-library-name"
+                type="text"
+                value={editName}
+                onChange={(e) => setEditName(e.target.value)}
+                disabled={savingEdit}
+                required
+              />
+            </div>
+
+            <div className="field">
+              <label htmlFor="edit-library-ordering">Default Ordering Scheme (optional)</label>
+              <select
+                id="edit-library-ordering"
+                value={editOrdering}
+                onChange={(e) => setEditOrdering(e.target.value as '' | OrderingScheme)}
+                disabled={savingEdit}
+              >
+                {ORDERING_SCHEMES.map((opt) => (
+                  <option key={opt.value || 'default'} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="form-actions field-wide">
+              <button type="submit" className="btn btn-primary" disabled={savingEdit}>
+                {savingEdit ? 'Saving...' : 'Save Library'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      <div className="panel">
+        <div className="panel-header">
+          <div>
+            <h2 className="panel-title">Background Jobs ({jobs.length})</h2>
+            <p className="panel-subtitle">
+              Live queue snapshot from <code>GET /admin/v1/jobs?limit=50</code>
+              {jobsLastUpdated ? ` · updated at ${jobsLastUpdated}` : ''}
+            </p>
+          </div>
+          <div className="page-actions">
+            <label className="checkbox-row" htmlFor="jobs-auto-poll">
+              <input
+                id="jobs-auto-poll"
+                type="checkbox"
+                checked={jobsAutoPoll}
+                onChange={(e) => setJobsAutoPoll(e.target.checked)}
+              />
+              <span>Auto-poll (5s)</span>
+            </label>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => void loadJobs()}
+              disabled={jobsLoading}
+            >
+              {jobsLoading ? 'Refreshing...' : 'Refresh Jobs'}
+            </button>
+          </div>
+        </div>
+
+        {jobsError && (
+          <div className="alert alert-warn" role="alert">
+            {jobsError}
+          </div>
+        )}
+
+        {jobs.length === 0 ? (
+          <div className="empty-state">
+            {jobsLoading ? 'Loading background jobs...' : 'No recent background jobs found.'}
+          </div>
+        ) : (
+          <div className="table-wrap">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Job ID</th>
+                  <th>Kind</th>
+                  <th>Resource Key</th>
+                  <th>State</th>
+                  <th>Attempts</th>
+                  <th>Updated</th>
+                </tr>
+              </thead>
+              <tbody>
+                {jobs.map((job) => (
+                  <tr key={job.id}>
+                    <td className="mono">#{job.id}</td>
+                    <td className="mono">{job.kind}</td>
+                    <td className="mono">{job.resource_key}</td>
+                    <td>
+                      <span className={`badge ${jobStateBadgeClass(job.state)}`}>
+                        {job.state}
+                      </span>
+                    </td>
+                    <td className="mono">
+                      {job.attempts}/{job.max_attempts}
+                    </td>
+                    <td className="mono">{formatJobTimestamp(job.updated_at)}</td>
+                  </tr>
+                ))}
               </tbody>
             </table>
           </div>
@@ -304,6 +659,7 @@ export function LibrariesPage({ client, onUnauthorized }: LibrariesPageProps) {
                   <th>Library ID</th>
                   <th>Job ID</th>
                   <th>Kind</th>
+                  <th>Prefix</th>
                   <th>Force</th>
                   <th>Queue Result</th>
                 </tr>
@@ -315,6 +671,7 @@ export function LibrariesPage({ client, onUnauthorized }: LibrariesPageProps) {
                     <td className="mono">{entry.library_id}</td>
                     <td className="mono">#{entry.job_id}</td>
                     <td className="mono">{entry.kind}</td>
+                    <td className="mono">{entry.prefix || '—'}</td>
                     <td>{entry.force ? 'Yes' : 'No'}</td>
                     <td>
                       <span className={`badge ${entry.enqueued ? 'badge-ok' : 'badge-warn'}`}>

@@ -1,0 +1,76 @@
+# Production HA L7 Reverse Proxy & Automatic TLS overlay (hardened rootless Caddy v2).
+# Usage:
+#   cp deploy/oci/Caddyfile.example deploy/oci/Caddyfile
+#   docker compose --env-file deploy/oci/.env \
+#     -f deploy/oci/compose.homogeneous-ha.yaml \
+#     -f deploy/oci/compose.ha-proxy.override.yaml up -d --build
+#
+# Caddy binds unprivileged container ports 8080/8443 as UID/GID 10001:10001 with
+# read-only rootfs and cap_drop ALL while Docker publishes host ports 80 and 443.
+
+services:
+  goby:
+    deploy:
+      replicas: ${GOBY_REPLICAS:-2}
+
+  caddy:
+    image: ${GOBY_CADDY_IMAGE:-caddy:2-alpine}
+    user: "10001:10001"
+    init: true
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+    restart: unless-stopped
+    cpus: ${GOBY_CADDY_CPU_LIMIT:-1.0}
+    mem_limit: ${GOBY_CADDY_MEMORY_LIMIT:-512m}
+    memswap_limit: ${GOBY_CADDY_MEMORY_LIMIT:-512m}
+    pids_limit: ${GOBY_CADDY_PID_LIMIT:-128}
+    depends_on:
+      goby:
+        condition: service_healthy
+      goby-player:
+        condition: service_started
+      goby-admin:
+        condition: service_started
+    environment:
+      GOBY_PUBLIC_DOMAIN: ${GOBY_PUBLIC_DOMAIN:-media.example.com}
+      GOBY_ADMIN_DOMAIN: ${GOBY_ADMIN_DOMAIN:-admin.example.com}
+      GOBY_ACME_EMAIL: ${GOBY_ACME_EMAIL:-ops@example.com}
+      GOBY_UPSTREAMS: ${GOBY_UPSTREAMS:-goby:8096}
+      XDG_DATA_HOME: /data
+      XDG_CONFIG_HOME: /config
+    ports:
+      - "${GOBY_HTTP_PORT:-80}:8080/tcp"
+      - "${GOBY_HTTPS_PORT:-443}:8443/tcp"
+      - "${GOBY_HTTPS_PORT:-443}:8443/udp"
+    networks:
+      - goby-edge
+    volumes:
+      - type: bind
+        source: ${GOBY_CADDYFILE:-./Caddyfile.example}
+        target: /etc/caddy/Caddyfile
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: volume
+        source: goby-caddy-data
+        target: /data
+      - type: volume
+        source: goby-caddy-config
+        target: /config
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=33554432,mode=0700,uid=10001,gid=10001
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:2019/config/ || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+volumes:
+  goby-caddy-data:
+  goby-caddy-config:

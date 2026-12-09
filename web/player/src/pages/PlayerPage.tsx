@@ -3,6 +3,7 @@ import Hls from 'hls.js';
 import {
   api,
   type ItemDetail,
+  type ItemSummary,
   type MarkerDTO,
   type PlaybackSessionResponse,
   type RenditionInfo,
@@ -10,6 +11,7 @@ import {
 } from '../lib/api.ts';
 import { buildClientCapability } from '../lib/capabilities.ts';
 import {
+  formatEpisodeCode,
   formatSubtitleLabel,
   formatTierLabel,
   formatTimestampMs,
@@ -24,6 +26,13 @@ import {
   type HlsLevelSummary,
   type QualityCap,
 } from '../lib/quality.ts';
+import {
+  DEFAULT_UP_NEXT_COUNTDOWN_SEC,
+  formatPlaybackSpeedLabel,
+  PLAYBACK_SPEED_OPTIONS,
+  resolveNextEpisode,
+  shouldShowUpNext,
+} from '../lib/upNext.ts';
 import { loadJassubRuntime, type JassubInstanceLike } from '../lib/subtitles/ass/jassubRuntime.ts';
 import {
   detectSubtitleCapabilities,
@@ -36,8 +45,10 @@ const HEARTBEAT_INTERVAL_MS = 8_000;
 
 interface PlayerPageProps {
   itemId: number;
+  assetId?: number;
   restart?: boolean;
   onExit: () => void;
+  onPlayItem?: (itemId: number, restart?: boolean, assetId?: number) => void;
   onStateChanged: () => void;
   onNotify: (message: string) => void;
 }
@@ -48,8 +59,10 @@ function isHlsStream(session: PlaybackSessionResponse, resolvedUrl: string): boo
 
 export function PlayerPage({
   itemId,
+  assetId,
   restart = false,
   onExit,
+  onPlayItem,
   onStateChanged,
   onNotify,
 }: PlayerPageProps) {
@@ -65,6 +78,12 @@ export function PlayerPage({
   const [paused, setPaused] = useState(true);
   const [muted, setMuted] = useState(false);
   const [volume, setVolume] = useState(1);
+  const [playbackRate, setPlaybackRate] = useState<number>(1);
+  const [isPip, setIsPip] = useState(false);
+  const [ended, setEnded] = useState(false);
+  const [nextEpisode, setNextEpisode] = useState<ItemSummary | null>(null);
+  const [upNextDismissed, setUpNextDismissed] = useState(false);
+  const [upNextCountdown, setUpNextCountdown] = useState<number>(DEFAULT_UP_NEXT_COUNTDOWN_SEC);
   const [positionMs, setPositionMs] = useState(0);
   const [durationMs, setDurationMs] = useState(0);
 
@@ -82,6 +101,7 @@ export function PlayerPage({
 
   const hlsRef = useRef<Hls | null>(null);
   const qualityCapRef = useRef<QualityCap | null>(null);
+  const playbackRateRef = useRef<number>(1);
   const subPreferenceTouchedRef = useRef(false);
   const latestPosMsRef = useRef(0);
   const latestDurMsRef = useRef(0);
@@ -90,6 +110,8 @@ export function PlayerPage({
   const stoppedRef = useRef(false);
 
   qualityCapRef.current = qualityCap;
+  playbackRateRef.current = playbackRate;
+  const pipSupported = typeof document !== 'undefined' && Boolean(document.pictureInPictureEnabled);
 
   // Fetch canonical rendition ladder once for quality switching.
   useEffect(() => {
@@ -108,6 +130,9 @@ export function PlayerPage({
   // Load item metadata for title + watched/favorite header buttons + source dimensions.
   useEffect(() => {
     const controller = new AbortController();
+    setNextEpisode(null);
+    setUpNextDismissed(false);
+    setEnded(false);
     api
       .getItem(itemId, controller.signal)
       .then((detail) => setItem(detail))
@@ -115,11 +140,30 @@ export function PlayerPage({
     return () => controller.abort();
   }, [itemId]);
 
+  // Resolve the next episode in the season/series when watching a TV episode.
+  useEffect(() => {
+    if (!item || item.kind !== 'episode' || !item.series_id) {
+      setNextEpisode(null);
+      return;
+    }
+    const controller = new AbortController();
+    api
+      .getSeriesEpisodes(item.series_id, undefined, controller.signal)
+      .then((resp) => {
+        if (!controller.signal.aborted) {
+          setNextEpisode(resolveNextEpisode(item, resp.items ?? []));
+        }
+      })
+      .catch(() => undefined);
+    return () => controller.abort();
+  }, [item]);
+
   // 1-RTT playback session bootstrap via POST /api/v1/playback/sessions.
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true);
     setError('');
+    setEnded(false);
     stoppedRef.current = false;
 
     const capability = buildClientCapability({
@@ -137,6 +181,7 @@ export function PlayerPage({
       .startPlaybackSession(
         {
           item_id: itemId,
+          asset_id: assetId,
           preferred_audio_idx: selectedAudioIdx,
           preferred_sub_idx: preferredSubIdx,
           start_position_ms: resumeTargetMsRef.current,
@@ -170,9 +215,9 @@ export function PlayerPage({
       });
 
     return () => controller.abort();
-    // Only re-negotiate when itemId, audio track, quality cap, or explicit renegotiation changes.
+    // Only re-negotiate when itemId, assetId, audio track, quality cap, or explicit renegotiation changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [itemId, selectedAudioIdx, qualityCap, renegotiateNonce]);
+  }, [itemId, assetId, selectedAudioIdx, qualityCap, renegotiateNonce]);
 
   const sendStopOnce = useCallback(() => {
     if (stoppedRef.current) return;
@@ -233,6 +278,7 @@ export function PlayerPage({
       if (video.videoHeight > 0) {
         setVideoHeightPx(video.videoHeight);
       }
+      video.playbackRate = playbackRateRef.current;
     };
 
     if (useHls && Hls.isSupported()) {
@@ -459,6 +505,28 @@ export function PlayerPage({
     };
   }, [vttBlobUrl, selectedSubIdx, session]);
 
+  // Keep HTMLVideoElement playbackRate synced with selected playback speed.
+  useEffect(() => {
+    const video = videoRef.current;
+    if (video) {
+      video.playbackRate = playbackRate;
+    }
+  }, [playbackRate, session]);
+
+  // Track Picture-in-Picture state transitions.
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || !pipSupported) return;
+    const onEnterPip = () => setIsPip(true);
+    const onLeavePip = () => setIsPip(false);
+    video.addEventListener('enterpictureinpicture', onEnterPip);
+    video.addEventListener('leavepictureinpicture', onLeavePip);
+    return () => {
+      video.removeEventListener('enterpictureinpicture', onEnterPip);
+      video.removeEventListener('leavepictureinpicture', onLeavePip);
+    };
+  }, [pipSupported]);
+
   // Write-through progress heartbeat via POST /api/v1/playback/progress.
   useEffect(() => {
     if (!session) return;
@@ -529,6 +597,55 @@ export function PlayerPage({
       void el.requestFullscreen?.().catch(() => undefined);
     }
   }, []);
+
+  const togglePip = useCallback(() => {
+    const video = videoRef.current;
+    if (!video || !document.pictureInPictureEnabled) return;
+    if (document.pictureInPictureElement) {
+      void document.exitPictureInPicture().catch(() => undefined);
+    } else if (typeof video.requestPictureInPicture === 'function') {
+      void video.requestPictureInPicture().catch(() => undefined);
+    }
+  }, []);
+
+  const handlePlayNextEpisode = useCallback(() => {
+    if (!nextEpisode || !onPlayItem) return;
+    sendStopOnce();
+    onPlayItem(nextEpisode.id, false);
+  }, [nextEpisode, onPlayItem, sendStopOnce]);
+
+  const creditsMarker = session?.markers.find((m) => m.kind === 'credits');
+  const upNextVisible = Boolean(
+    nextEpisode &&
+      onPlayItem &&
+      !upNextDismissed &&
+      !loading &&
+      !error &&
+      shouldShowUpNext({
+        positionMs,
+        durationMs: durationMs || session?.duration_ms || 0,
+        ended,
+        creditsStartMs: creditsMarker?.start_ms,
+      }),
+  );
+
+  // Countdown timer for auto-playing the next episode once Up Next is visible.
+  useEffect(() => {
+    if (!upNextVisible) {
+      setUpNextCountdown(DEFAULT_UP_NEXT_COUNTDOWN_SEC);
+      return undefined;
+    }
+    const timer = window.setInterval(() => {
+      setUpNextCountdown((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [upNextVisible]);
+
+  useEffect(() => {
+    if (upNextVisible && upNextCountdown === 0) {
+      handlePlayNextEpisode();
+    }
+  }, [upNextVisible, upNextCountdown, handlePlayNextEpisode]);
 
   const sourceVideoMeta = useMemo(
     () => extractSourceVideoMeta(item, session?.asset_id),
@@ -798,7 +915,11 @@ export function PlayerPage({
           className="player-video"
           playsInline
           onClick={togglePlayPause}
-          onPlay={() => setPaused(false)}
+          onPlay={(e) => {
+            setPaused(false);
+            setEnded(false);
+            e.currentTarget.playbackRate = playbackRateRef.current;
+          }}
           onPause={() => {
             setPaused(true);
             if (session) {
@@ -834,6 +955,9 @@ export function PlayerPage({
             const ms = secondsToMs(e.currentTarget.currentTime);
             latestPosMsRef.current = ms;
             setPositionMs(ms);
+            if (!e.currentTarget.ended) {
+              setEnded(false);
+            }
             if (session) {
               void api
                 .reportProgress({
@@ -848,6 +972,7 @@ export function PlayerPage({
           }}
           onEnded={() => {
             setPaused(true);
+            setEnded(true);
             latestPosMsRef.current = latestDurMsRef.current;
             sendStopOnce();
           }}
@@ -902,7 +1027,7 @@ export function PlayerPage({
           </div>
         )}
 
-        {activeMarker && (
+        {activeMarker && !(upNextVisible && activeMarker.kind === 'credits') && (
           <button
             type="button"
             className="skip-marker-btn"
@@ -913,6 +1038,39 @@ export function PlayerPage({
               Skip {activeMarker.title || (activeMarker.kind === 'credits' ? 'Credits' : 'Intro')}
             </span>
           </button>
+        )}
+
+        {upNextVisible && nextEpisode && (
+          <aside className="up-next-card" aria-label="Up Next">
+            <div className="up-next-card__kicker">
+              Up Next · Playing in {upNextCountdown}s
+            </div>
+            <div className="up-next-card__title">
+              {formatEpisodeCode(nextEpisode.group_num, nextEpisode.item_num) ? (
+                <span className="up-next-card__code">
+                  {formatEpisodeCode(nextEpisode.group_num, nextEpisode.item_num)}
+                </span>
+              ) : null}
+              <strong>{nextEpisode.title}</strong>
+            </div>
+            <div className="up-next-card__actions">
+              <button
+                type="button"
+                className="btn btn--primary"
+                onClick={handlePlayNextEpisode}
+              >
+                <Icon name="play" size={16} />
+                <span>Play Next</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn--ghost"
+                onClick={() => setUpNextDismissed(true)}
+              >
+                Cancel
+              </button>
+            </div>
+          </aside>
         )}
       </div>
 
@@ -1047,6 +1205,38 @@ export function PlayerPage({
                   ))}
                 </select>
               </label>
+            )}
+
+            <label className="track-picker">
+              <select
+                aria-label="Playback speed"
+                value={playbackRate}
+                onChange={(e) => {
+                  const nextRate = Number(e.target.value);
+                  setPlaybackRate(nextRate);
+                  if (videoRef.current) {
+                    videoRef.current.playbackRate = nextRate;
+                  }
+                }}
+              >
+                {PLAYBACK_SPEED_OPTIONS.map((rate) => (
+                  <option key={rate} value={rate}>
+                    {formatPlaybackSpeedLabel(rate)}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            {pipSupported && (
+              <button
+                type="button"
+                className={`btn btn--ghost btn--icon ${isPip ? 'is-active' : ''}`}
+                aria-label={isPip ? 'Exit picture-in-picture' : 'Picture-in-picture'}
+                title="Picture-in-Picture"
+                onClick={togglePip}
+              >
+                <Icon name="pip" size={18} />
+              </button>
             )}
 
             <button

@@ -442,6 +442,181 @@ test('AdminClient covers library scan, playback, worker drain/evict, metadata co
   });
 });
 
+test('AdminClient covers P4 operational endpoints (enable/password/sessions, library patch/delete/prefix scan, jobs, diagnostics, stop stream, catalog search)', async () => {
+  const { fetchImpl, calls } = createMockFetch((call) => {
+    if (call.method === 'POST' && call.url === '/admin/v1/users/9/enable') {
+      return {
+        body: {
+          id: 9,
+          username: 'alice',
+          role: 'user',
+          disabled: false,
+          max_bitrate_bps: 0,
+          max_active_sessions: 0,
+          allow_transcode: true,
+          allow_download: false,
+          policy_version: 3,
+          created_at: '2026-01-01T00:00:00Z',
+          updated_at: '2026-01-03T00:00:00Z',
+        },
+      };
+    }
+    if (call.method === 'POST' && call.url === '/admin/v1/users/9/password') {
+      return { status: 204 };
+    }
+    if (call.method === 'GET' && call.url === '/admin/v1/users/9/sessions') {
+      return {
+        body: {
+          sessions: [
+            {
+              id: 501,
+              client_name: 'goby-web-player',
+              device_id: 'dev-1',
+              protocol: 'native',
+              expires_at: '2026-06-01T00:00:00Z',
+              last_seen_at: '2026-01-03T00:00:00Z',
+            },
+          ],
+        },
+      };
+    }
+    if (call.method === 'PATCH' && call.url === '/admin/v1/libraries/5') {
+      return {
+        body: {
+          id: 5,
+          name: '4K Movies',
+          kind: 'movie',
+          storage_uri: '/media/movies',
+          item_count: 12,
+          default_ordering_scheme: 'aired',
+        },
+      };
+    }
+    if (call.method === 'DELETE' && call.url === '/admin/v1/libraries/5') {
+      return { status: 204 };
+    }
+    if (call.method === 'POST' && call.url === '/admin/v1/libraries/5/scan') {
+      return {
+        status: 202,
+        body: { job_id: 42, kind: 'library_scan', library_id: 5, prefix: 'Action/2025', enqueued: true },
+      };
+    }
+    if (call.method === 'GET' && call.url === '/admin/v1/jobs?limit=50') {
+      return {
+        body: {
+          jobs: [
+            {
+              id: 42,
+              kind: 'library_scan',
+              resource_key: 'library:5:prefix:Action/2025',
+              priority: 50,
+              state: 'running',
+              attempts: 1,
+              max_attempts: 3,
+              created_at: '2026-01-03T00:00:00Z',
+              updated_at: '2026-01-03T00:00:05Z',
+            },
+          ],
+        },
+      };
+    }
+    if (call.method === 'GET' && call.url === '/admin/v1/playback/diagnostics?limit=50') {
+      return {
+        body: {
+          summary: {
+            total_plans: 4,
+            by_tier: { direct_play: 3, window_transcode: 1 },
+            by_reason: { video_codec_unsupported: 1 },
+          },
+          recent: [
+            {
+              timestamp: '2026-01-03T00:00:10Z',
+              protocol: 'native',
+              user_id: 9,
+              session_id: 501,
+              item_id: 100,
+              asset_id: 200,
+              tier: 'window_transcode',
+              profile_hash: 'abc123',
+              transcode_reason: 'video_codec_unsupported',
+              subtitle_delivery: 'none',
+              source_video_codec: 'hevc',
+              source_width: 3840,
+              source_height: 2160,
+              source_hdr: true,
+              target_video_codec: 'h264',
+              target_width: 1920,
+              target_height: 1080,
+              target_bitrate_bps: 8_000_000,
+              tone_map_sdr: true,
+              plan_duration_us: 320,
+            },
+          ],
+        },
+      };
+    }
+    if (call.method === 'POST' && call.url === '/admin/v1/playback/active/501/stop') {
+      return { status: 204 };
+    }
+    if (call.method === 'GET' && call.url === '/api/v1/search?q=matrix&limit=20') {
+      return {
+        body: {
+          items: [{ id: 100, library_id: 5, kind: 'movie', title: 'The Matrix', release_year: 1999 }],
+          total: 1,
+        },
+      };
+    }
+    return { status: 404 };
+  });
+
+  const client = new AdminClient('', fetchImpl);
+  client.setSession('adm-token');
+
+  const enabled = await client.enableUser(9);
+  assert.equal(enabled.disabled, false);
+
+  await client.resetUserPassword(9, 'new-strong-pass');
+  assert.deepEqual(JSON.parse(calls[1].body ?? '{}'), { password: 'new-strong-pass' });
+
+  const sessRes = await client.listUserSessions(9);
+  assert.equal(sessRes.sessions.length, 1);
+  assert.equal(sessRes.sessions[0].id, 501);
+
+  const patched = await client.updateLibrary(5, {
+    name: ' 4K Movies ',
+    default_ordering_scheme: 'aired',
+  });
+  assert.equal(patched.name, '4K Movies');
+  assert.deepEqual(JSON.parse(calls[3].body ?? '{}'), {
+    name: '4K Movies',
+    default_ordering_scheme: 'aired',
+  });
+
+  await client.deleteLibrary(5);
+  assert.equal(calls[4].method, 'DELETE');
+  assert.equal(calls[4].url, '/admin/v1/libraries/5');
+
+  const scanRes = await client.enqueueLibraryScan(5, { force: true, prefix: ' Action/2025 ' });
+  assert.equal(scanRes.prefix, 'Action/2025');
+  assert.deepEqual(JSON.parse(calls[5].body ?? '{}'), { force: true, prefix: 'Action/2025' });
+
+  const jobsRes = await client.listJobs(50);
+  assert.equal(jobsRes.jobs[0].state, 'running');
+
+  const diagRes = await client.getPlaybackDiagnostics(50);
+  assert.equal(diagRes.summary.total_plans, 4);
+  assert.equal(diagRes.recent[0].transcode_reason, 'video_codec_unsupported');
+
+  await client.stopActiveStream(501);
+  assert.equal(calls[8].method, 'POST');
+  assert.equal(calls[8].url, '/admin/v1/playback/active/501/stop');
+
+  const searchRes = await client.searchCatalog(' matrix ', { limit: 20 });
+  assert.equal(searchRes.items.length, 1);
+  assert.equal(searchRes.items[0].title, 'The Matrix');
+  assert.equal(calls[9].headers.Authorization, 'Bearer adm-token');
+});
+
 test('AdminClient surfaces structured API errors and validates positive IDs', async () => {
   const { fetchImpl } = createMockFetch(() => ({
     status: 403,

@@ -77,7 +77,12 @@ services:
       GOBY_PLEX_LISTEN: "${GOBY_PLEX_LISTEN:-:32400}"
       GOBY_ENABLE_EMBY: "${GOBY_ENABLE_EMBY:-true}"
       GOBY_ENABLE_PLEX: "${GOBY_ENABLE_PLEX:-false}"
-      GOBY_DATABASE_URL: "postgres://${GOBY_POSTGRES_USER:-goby}:${GOBY_POSTGRES_PASSWORD:?Set a private PostgreSQL password}@postgres:5432/${GOBY_POSTGRES_DB:-goby}?sslmode=disable"
+      GOBY_LOG_LEVEL: ${GOBY_LOG_LEVEL:-info}
+      GOBY_METRICS_TOKEN: ${GOBY_METRICS_TOKEN:-}
+      GOBY_DATABASE_URL: "postgres://${GOBY_POSTGRES_USER:-goby}:${GOBY_POSTGRES_PASSWORD:?Set a private PostgreSQL password}@${GOBY_POSTGRES_HOST:-postgres}:${GOBY_POSTGRES_PORT:-5432}/${GOBY_POSTGRES_DB:-goby}?sslmode=${GOBY_POSTGRES_SSLMODE:-disable}"
+      GOBY_PG_FG_CONNS: ${GOBY_PG_FG_CONNS:-24}
+      GOBY_PG_BG_CONNS: ${GOBY_PG_BG_CONNS:-12}
+      GOBY_PG_SIMPLE_PROTOCOL: ${GOBY_PG_SIMPLE_PROTOCOL:-false}
       GOBY_TICKET_SECRET: ${GOBY_TICKET_SECRET:?Set a shared 32+ byte ticket secret}
       GOBY_TICKET_KEYS: ${GOBY_TICKET_KEYS:-}
       GOBY_WORKER_SHARED_SECRET: ${GOBY_WORKER_SHARED_SECRET:?Set a shared 32+ byte worker HMAC secret}

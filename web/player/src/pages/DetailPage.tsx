@@ -4,6 +4,7 @@ import {
   type ItemDetail,
   type ItemSummary,
   type MediaAsset,
+  type MediaVersion,
 } from '../lib/api.ts';
 import {
   formatBitrateBps,
@@ -13,6 +14,7 @@ import {
   formatRemainingMs,
   progressPercent,
 } from '../lib/format.ts';
+import { formatVersionOptionLabel } from '../lib/upNext.ts';
 import { Icon } from '../components/Icons';
 
 interface DetailPageProps {
@@ -20,15 +22,14 @@ interface DetailPageProps {
   revision: number;
   onBack: () => void;
   onOpenItem: (item: ItemSummary) => void;
-  onPlayItem: (itemId: number, restart?: boolean) => void;
+  onPlayItem: (itemId: number, restart?: boolean, assetId?: number) => void;
   onStateChanged: () => void;
   onNotify: (message: string) => void;
 }
 
-function primaryAsset(detail: ItemDetail): MediaAsset | undefined {
+function defaultVersion(detail: ItemDetail): MediaVersion | undefined {
   const versions = detail.versions ?? [];
-  const def = versions.find((v) => v.is_default) ?? versions[0];
-  return def?.assets?.[0];
+  return versions.find((v) => v.is_default) ?? versions[0];
 }
 
 export function DetailPage({
@@ -41,6 +42,7 @@ export function DetailPage({
   onNotify,
 }: DetailPageProps) {
   const [detail, setDetail] = useState<ItemDetail | null>(null);
+  const [selectedVersionId, setSelectedVersionId] = useState<number | null>(null);
   const [seasons, setSeasons] = useState<ItemSummary[]>([]);
   const [selectedSeasonId, setSelectedSeasonId] = useState<number | null>(null);
   const [episodes, setEpisodes] = useState<ItemSummary[]>([]);
@@ -55,6 +57,7 @@ export function DetailPage({
     setLoading(true);
     setError('');
     setFailedPosterSrc('');
+    setSelectedVersionId(null);
     setSeasons([]);
     setEpisodes([]);
     setSelectedSeasonId(null);
@@ -63,6 +66,7 @@ export function DetailPage({
       .getItem(itemId, controller.signal)
       .then(async (item) => {
         setDetail(item);
+        setSelectedVersionId(defaultVersion(item)?.id ?? null);
         if (item.kind === 'series') {
           const seasonResp = await api.getSeriesSeasons(item.id, controller.signal);
           const seasonList = seasonResp.items ?? [];
@@ -200,7 +204,11 @@ export function DetailPage({
   const rawPosterSrc = detail.poster_blob_key ? api.blobUrl(detail.poster_blob_key) : '';
   const posterSrc = rawPosterSrc && failedPosterSrc !== rawPosterSrc ? rawPosterSrc : '';
   const backdropSrc = detail.backdrop_blob_key ? api.blobUrl(detail.backdrop_blob_key) : '';
-  const asset = primaryAsset(detail);
+  const versions = detail.versions ?? [];
+  const selectedVersion =
+    versions.find((v) => v.id === selectedVersionId) ?? defaultVersion(detail);
+  const asset: MediaAsset | undefined = selectedVersion?.assets?.[0];
+  const selectedAssetId = versions.length > 1 ? asset?.id : undefined;
   const resumeMs = detail.user_state?.position_ms ?? 0;
   const pct = progressPercent(detail);
   const videoStream = asset?.streams?.find((s) => s.kind === 'video');
@@ -251,13 +259,34 @@ export function DetailPage({
           <h1>{detail.title}</h1>
           {detail.tagline && <p className="detail-tagline">{detail.tagline}</p>}
 
+          {isPlayable && versions.length > 1 && (
+            <div className="version-picker">
+              <label htmlFor="detail-version-select" className="version-picker__label">
+                Version
+              </label>
+              <select
+                id="detail-version-select"
+                aria-label="Media version"
+                className="version-picker__select"
+                value={selectedVersion?.id ?? ''}
+                onChange={(e) => setSelectedVersionId(Number(e.target.value))}
+              >
+                {versions.map((ver) => (
+                  <option key={ver.id} value={ver.id}>
+                    {formatVersionOptionLabel(ver)}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
           <div className="detail-actions">
             {isPlayable && (
               <>
                 <button
                   type="button"
                   className="btn btn--primary"
-                  onClick={() => onPlayItem(detail.id, false)}
+                  onClick={() => onPlayItem(detail.id, false, selectedAssetId)}
                 >
                   <Icon name="play" size={16} />
                   <span>{resumeMs > 0 ? `Resume (${formatRemainingMs(resumeMs, detail.duration_ms) || `${Math.round(pct)}%`})` : 'Play'}</span>
@@ -266,7 +295,7 @@ export function DetailPage({
                   <button
                     type="button"
                     className="btn btn--ghost"
-                    onClick={() => onPlayItem(detail.id, true)}
+                    onClick={() => onPlayItem(detail.id, true, selectedAssetId)}
                   >
                     <Icon name="restart" size={16} />
                     <span>Start Over</span>

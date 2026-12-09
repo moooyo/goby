@@ -1,12 +1,14 @@
-import { useCallback, useEffect, useState } from 'react';
+import { Fragment, useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { AdminApiError, formatBitrate } from '../api/adminClient';
 import type {
   AdminClient,
   AdminUser,
   CreateUserRequest,
+  LibrarySummary,
   UpdateUserPolicyRequest,
   UserRole,
+  UserSession,
 } from '../api/adminClient';
 
 export interface UsersPageProps {
@@ -24,7 +26,7 @@ interface PolicyDraft {
   maxParentalRating: string;
   clearMaxParental: boolean;
   blockedTags: string;
-  allowedLibraries: string;
+  allowedLibraryIds: number[];
 }
 
 function userToPolicyDraft(user: AdminUser): PolicyDraft {
@@ -40,7 +42,7 @@ function userToPolicyDraft(user: AdminUser): PolicyDraft {
         : '',
     clearMaxParental: false,
     blockedTags: (user.blocked_tags ?? []).join(', '),
-    allowedLibraries: (user.allowed_libraries ?? []).join(', '),
+    allowedLibraryIds: [...(user.allowed_libraries ?? [])].sort((a, b) => a - b),
   };
 }
 
@@ -51,21 +53,27 @@ function parseCsvStrings(raw: string): string[] {
     .filter((part) => part.length > 0);
 }
 
-function parseCsvIds(raw: string): number[] | null {
-  const parts = parseCsvStrings(raw);
-  const ids: number[] = [];
-  for (const part of parts) {
-    const parsed = Number.parseInt(part, 10);
-    if (!Number.isSafeInteger(parsed) || parsed <= 0) {
-      return null;
-    }
-    ids.push(parsed);
+function toggleLibraryId(selected: number[], libraryId: number): number[] {
+  if (selected.includes(libraryId)) {
+    return selected.filter((id) => id !== libraryId);
   }
-  return ids;
+  return [...selected, libraryId].sort((a, b) => a - b);
+}
+
+function formatTimestamp(iso: string): string {
+  if (!iso) {
+    return '—';
+  }
+  const parsed = Date.parse(iso);
+  if (!Number.isFinite(parsed)) {
+    return iso;
+  }
+  return new Date(parsed).toLocaleString();
 }
 
 export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPageProps) {
   const [users, setUsers] = useState<AdminUser[]>([]);
+  const [libraries, setLibraries] = useState<LibrarySummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -80,7 +88,7 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
   const [newAllowDownload, setNewAllowDownload] = useState(false);
   const [newMaxParentalRating, setNewMaxParentalRating] = useState('');
   const [newBlockedTags, setNewBlockedTags] = useState('');
-  const [newAllowedLibraries, setNewAllowedLibraries] = useState('');
+  const [newAllowedLibraryIds, setNewAllowedLibraryIds] = useState<number[]>([]);
   const [creating, setCreating] = useState(false);
 
   // Selected user policy editor
@@ -88,16 +96,35 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
   const [policyDraft, setPolicyDraft] = useState<PolicyDraft | null>(null);
   const [savingPolicy, setSavingPolicy] = useState(false);
 
-  // Revoke session form
+  // Reset password inline form
+  const [resetPasswordUser, setResetPasswordUser] = useState<AdminUser | null>(null);
+  const [resetPasswordValue, setResetPasswordValue] = useState('');
+  const [resetPasswordConfirm, setResetPasswordConfirm] = useState('');
+  const [resettingPassword, setResettingPassword] = useState(false);
+
+  // Per-user active sessions expandable panel
+  const [expandedSessionsUserId, setExpandedSessionsUserId] = useState<number | null>(null);
+  const [sessionsByUser, setSessionsByUser] = useState<Record<number, UserSession[]>>({});
+  const [loadingSessionsUserId, setLoadingSessionsUserId] = useState<number | null>(null);
+  const [revokingSessionId, setRevokingSessionId] = useState<number | null>(null);
+
+  // Status toggle busy indicator
+  const [togglingUserId, setTogglingUserId] = useState<number | null>(null);
+
+  // Manual revoke session fallback form
   const [sessionIdInput, setSessionIdInput] = useState('');
   const [revokingSession, setRevokingSession] = useState(false);
 
-  const loadUsers = useCallback(async () => {
+  const loadData = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const res = await client.listUsers();
-      setUsers(res.users);
+      const [usersRes, libsRes] = await Promise.all([
+        client.listUsers(),
+        client.listLibraries().catch(() => ({ libraries: [] as LibrarySummary[], total: 0 })),
+      ]);
+      setUsers(usersRes.users);
+      setLibraries(libsRes.libraries);
     } catch (err: unknown) {
       if (err instanceof AdminApiError && err.status === 401) {
         onUnauthorized();
@@ -110,8 +137,59 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
   }, [client, onUnauthorized]);
 
   useEffect(() => {
-    void loadUsers();
-  }, [loadUsers]);
+    void loadData();
+  }, [loadData]);
+
+  const loadUserSessions = useCallback(
+    async (userId: number) => {
+      setLoadingSessionsUserId(userId);
+      setError(null);
+      try {
+        const res = await client.listUserSessions(userId);
+        setSessionsByUser((prev) => ({ ...prev, [userId]: res.sessions ?? [] }));
+      } catch (err: unknown) {
+        if (err instanceof AdminApiError && err.status === 401) {
+          onUnauthorized();
+          return;
+        }
+        setError(err instanceof Error ? err.message : 'Failed to load user sessions.');
+      } finally {
+        setLoadingSessionsUserId(null);
+      }
+    },
+    [client, onUnauthorized],
+  );
+
+  function toggleSessionsPanel(userId: number) {
+    if (expandedSessionsUserId === userId) {
+      setExpandedSessionsUserId(null);
+      return;
+    }
+    setExpandedSessionsUserId(userId);
+    void loadUserSessions(userId);
+  }
+
+  async function handleRevokeUserSession(userId: number, sessionId: number) {
+    setRevokingSessionId(sessionId);
+    setError(null);
+    setNotice(null);
+    try {
+      await client.revokeSession(sessionId);
+      setSessionsByUser((prev) => ({
+        ...prev,
+        [userId]: (prev[userId] ?? []).filter((s) => s.id !== sessionId),
+      }));
+      setNotice(`Revoked session #${sessionId} and broadcast ticket invalidation.`);
+    } catch (err: unknown) {
+      if (err instanceof AdminApiError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      setError(err instanceof Error ? err.message : 'Failed to revoke session.');
+    } finally {
+      setRevokingSessionId(null);
+    }
+  }
 
   async function handleCreateUser(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -128,11 +206,6 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
       setError('Max active sessions must be a non-negative integer.');
       return;
     }
-    const allowedLibs = parseCsvIds(newAllowedLibraries);
-    if (allowedLibs === null) {
-      setError('Allowed libraries must be a comma-separated list of positive integer IDs.');
-      return;
-    }
 
     const req: CreateUserRequest = {
       username: newUsername.trim(),
@@ -143,7 +216,7 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
       allow_transcode: newAllowTranscode,
       allow_download: newAllowDownload,
       blocked_tags: parseCsvStrings(newBlockedTags),
-      allowed_libraries: allowedLibs,
+      allowed_libraries: newAllowedLibraryIds,
     };
 
     if (newMaxParentalRating.trim() !== '') {
@@ -163,7 +236,7 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
       setNewPassword('');
       setNewBlockedTags('');
       setNewMaxParentalRating('');
-      setNewAllowedLibraries('');
+      setNewAllowedLibraryIds([]);
       setNotice(`Created user "${created.username}" (ID #${created.id}).`);
     } catch (err: unknown) {
       if (err instanceof AdminApiError && err.status === 401) {
@@ -179,8 +252,53 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
   function startEditPolicy(user: AdminUser) {
     setEditingUser(user);
     setPolicyDraft(userToPolicyDraft(user));
+    setResetPasswordUser(null);
     setError(null);
     setNotice(null);
+  }
+
+  function startResetPassword(user: AdminUser) {
+    setResetPasswordUser(user);
+    setResetPasswordValue('');
+    setResetPasswordConfirm('');
+    setEditingUser(null);
+    setPolicyDraft(null);
+    setError(null);
+    setNotice(null);
+  }
+
+  async function handleResetPassword(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!resetPasswordUser) {
+      return;
+    }
+    if (resetPasswordValue.length < 8) {
+      setError('New password must be at least 8 characters.');
+      return;
+    }
+    if (resetPasswordValue !== resetPasswordConfirm) {
+      setError('Password confirmation does not match.');
+      return;
+    }
+
+    setResettingPassword(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await client.resetUserPassword(resetPasswordUser.id, resetPasswordValue);
+      setNotice(`Reset password for "${resetPasswordUser.username}" (#${resetPasswordUser.id}).`);
+      setResetPasswordUser(null);
+      setResetPasswordValue('');
+      setResetPasswordConfirm('');
+    } catch (err: unknown) {
+      if (err instanceof AdminApiError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      setError(err instanceof Error ? err.message : 'Failed to reset user password.');
+    } finally {
+      setResettingPassword(false);
+    }
   }
 
   async function handleSavePolicy(event: FormEvent<HTMLFormElement>) {
@@ -201,11 +319,6 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
       setError('Max active sessions must be a non-negative integer.');
       return;
     }
-    const allowedLibs = parseCsvIds(policyDraft.allowedLibraries);
-    if (allowedLibs === null) {
-      setError('Allowed libraries must be a comma-separated list of positive integer IDs.');
-      return;
-    }
 
     const req: UpdateUserPolicyRequest = {
       role: policyDraft.role,
@@ -214,7 +327,7 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
       allow_transcode: policyDraft.allowTranscode,
       allow_download: policyDraft.allowDownload,
       blocked_tags: parseCsvStrings(policyDraft.blockedTags),
-      allowed_libraries: allowedLibs,
+      allowed_libraries: policyDraft.allowedLibraryIds,
     };
 
     if (policyDraft.clearMaxParental) {
@@ -249,6 +362,7 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
   }
 
   async function handleDisableUser(user: AdminUser) {
+    setTogglingUserId(user.id);
     setError(null);
     setNotice(null);
     try {
@@ -256,6 +370,9 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
       setUsers((prev) =>
         prev.map((u) => (u.id === user.id ? { ...u, disabled: true } : u)),
       );
+      if (editingUser?.id === user.id) {
+        setEditingUser((prev) => (prev ? { ...prev, disabled: true } : prev));
+      }
       setNotice(
         `Disabled user "${user.username}" (#${user.id}) and broadcast cross-node revocation.`,
       );
@@ -265,6 +382,31 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
         return;
       }
       setError(err instanceof Error ? err.message : 'Failed to disable user.');
+    } finally {
+      setTogglingUserId(null);
+    }
+  }
+
+  async function handleEnableUser(user: AdminUser) {
+    setTogglingUserId(user.id);
+    setError(null);
+    setNotice(null);
+    try {
+      const updated = await client.enableUser(user.id);
+      setUsers((prev) => prev.map((u) => (u.id === updated.id ? updated : u)));
+      if (editingUser?.id === updated.id) {
+        setEditingUser(updated);
+        setPolicyDraft(userToPolicyDraft(updated));
+      }
+      setNotice(`Re-enabled user "${updated.username}" (#${updated.id}).`);
+    } catch (err: unknown) {
+      if (err instanceof AdminApiError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      setError(err instanceof Error ? err.message : 'Failed to re-enable user.');
+    } finally {
+      setTogglingUserId(null);
     }
   }
 
@@ -281,6 +423,13 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
     try {
       await client.revokeSession(sessionId);
       setSessionIdInput('');
+      setSessionsByUser((prev) => {
+        const next: Record<number, UserSession[]> = {};
+        for (const [uid, list] of Object.entries(prev)) {
+          next[Number(uid)] = list.filter((s) => s.id !== sessionId);
+        }
+        return next;
+      });
       setNotice(`Revoked session #${sessionId} and broadcast ticket invalidation.`);
     } catch (err: unknown) {
       if (err instanceof AdminApiError && err.status === 401) {
@@ -293,20 +442,102 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
     }
   }
 
+  function renderLibraryPicker(
+    prefixId: string,
+    selectedIds: number[],
+    onChange: (next: number[]) => void,
+  ) {
+    const allIds = libraries.map((lib) => lib.id).sort((a, b) => a - b);
+    const unknownIds = selectedIds.filter((id) => !libraries.some((lib) => lib.id === id));
+
+    return (
+      <div className="field field-wide">
+        <div className="picker-header">
+          <span className="field-group-label">
+            Allowed Libraries ({selectedIds.length === 0 ? 'All / Unrestricted' : `${selectedIds.length} selected`})
+          </span>
+          {libraries.length > 0 && (
+            <div className="action-row">
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => onChange(allIds)}
+              >
+                Select All
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => onChange([])}
+              >
+                Clear
+              </button>
+            </div>
+          )}
+        </div>
+
+        {libraries.length === 0 ? (
+          <div className="muted-mono">
+            No libraries configured yet. Create a library in the Libraries tab to scope access.
+          </div>
+        ) : (
+          <div className="library-picker-grid">
+            {libraries.map((lib) => {
+              const checked = selectedIds.includes(lib.id);
+              const inputId = `${prefixId}-lib-${lib.id}`;
+              return (
+                <label
+                  key={lib.id}
+                  htmlFor={inputId}
+                  className={`library-picker-item${checked ? ' is-checked' : ''}`}
+                >
+                  <input
+                    id={inputId}
+                    type="checkbox"
+                    checked={checked}
+                    onChange={() => onChange(toggleLibraryId(selectedIds, lib.id))}
+                  />
+                  <span className="library-picker-name">{lib.name}</span>
+                  <span className="badge badge-acc">{lib.kind}</span>
+                  <span className="muted-mono">#{lib.id}</span>
+                </label>
+              );
+            })}
+            {unknownIds.map((id) => {
+              const inputId = `${prefixId}-lib-${id}`;
+              return (
+                <label key={id} htmlFor={inputId} className="library-picker-item is-checked">
+                  <input
+                    id={inputId}
+                    type="checkbox"
+                    checked
+                    onChange={() => onChange(toggleLibraryId(selectedIds, id))}
+                  />
+                  <span className="library-picker-name">Library #{id}</span>
+                  <span className="badge badge-neutral">unlisted</span>
+                </label>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  }
+
   return (
     <section className="page">
       <header className="page-header">
         <div>
           <h1 className="page-title">Users, RBAC Policies & Sessions</h1>
           <p className="page-subtitle">
-            Manage normalized RBAC user policies, account status, and immediate cross-node session revocations.
+            Manage normalized RBAC user policies, account status, password resets, and immediate cross-node session revocations.
           </p>
         </div>
         <div className="page-actions">
           <button
             type="button"
             className="btn btn-ghost"
-            onClick={() => void loadUsers()}
+            onClick={() => void loadData()}
             disabled={loading}
           >
             {loading ? 'Refreshing...' : 'Refresh'}
@@ -322,7 +553,7 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
           <div>
             <h2 className="panel-title">Managed Users ({users.length})</h2>
             <p className="panel-subtitle">
-              Select a user to edit normalized RBAC policy fields or disable their account.
+              Edit RBAC policies, inspect active sessions, reset passwords, or disable/re-enable accounts.
             </p>
           </div>
         </div>
@@ -349,75 +580,253 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
                 </tr>
               </thead>
               <tbody>
-                {users.map((user) => (
-                  <tr
-                    key={user.id}
-                    className={editingUser?.id === user.id ? 'is-selected' : undefined}
-                  >
-                    <td className="mono">{user.id}</td>
-                    <td>
-                      <strong>{user.username}</strong>
-                      {user.id === currentUserId && <span className="badge badge-acc">you</span>}
-                    </td>
-                    <td>
-                      <span className={`badge ${user.role === 'admin' ? 'badge-acc' : 'badge-neutral'}`}>
-                        {user.role}
-                      </span>
-                    </td>
-                    <td>
-                      <span className={`badge ${user.disabled ? 'badge-err' : 'badge-ok'}`}>
-                        {user.disabled ? 'disabled' : 'active'}
-                      </span>
-                    </td>
-                    <td className="mono">{formatBitrate(user.max_bitrate_bps)}</td>
-                    <td className="mono">
-                      {user.max_active_sessions > 0 ? user.max_active_sessions : 'Unlimited'}
-                    </td>
-                    <td>
-                      <div className="tag-row">
-                        <span className={`badge ${user.allow_transcode ? 'badge-ok' : 'badge-neutral'}`}>
-                          {user.allow_transcode ? 'transcode' : 'no-transcode'}
-                        </span>
-                        <span className={`badge ${user.allow_download ? 'badge-ok' : 'badge-neutral'}`}>
-                          {user.allow_download ? 'download' : 'no-download'}
-                        </span>
-                      </div>
-                    </td>
-                    <td className="mono">
-                      {user.max_parental_rating !== undefined && user.max_parental_rating !== null
-                        ? `<= ${user.max_parental_rating}`
-                        : 'Any'}
-                      {user.blocked_tags && user.blocked_tags.length > 0
-                        ? ` · -${user.blocked_tags.length} tags`
-                        : ''}
-                    </td>
-                    <td className="mono">v{user.policy_version}</td>
-                    <td>
-                      <div className="action-row">
-                        <button
-                          type="button"
-                          className="btn btn-ghost btn-sm"
-                          onClick={() => startEditPolicy(user)}
-                        >
-                          Edit Policy
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-danger btn-sm"
-                          disabled={user.disabled || user.id === currentUserId}
-                          onClick={() => void handleDisableUser(user)}
-                        >
-                          Disable
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                {users.map((user) => {
+                  const sessionsExpanded = expandedSessionsUserId === user.id;
+                  const userSessions = sessionsByUser[user.id] ?? [];
+                  const sessionsLoading = loadingSessionsUserId === user.id;
+                  const statusBusy = togglingUserId === user.id;
+
+                  return (
+                    <Fragment key={user.id}>
+                      <tr
+                        className={
+                          editingUser?.id === user.id || resetPasswordUser?.id === user.id
+                            ? 'is-selected'
+                            : undefined
+                        }
+                      >
+                        <td className="mono">{user.id}</td>
+                        <td>
+                          <strong>{user.username}</strong>
+                          {user.id === currentUserId && <span className="badge badge-acc">you</span>}
+                        </td>
+                        <td>
+                          <span className={`badge ${user.role === 'admin' ? 'badge-acc' : 'badge-neutral'}`}>
+                            {user.role}
+                          </span>
+                        </td>
+                        <td>
+                          <span className={`badge ${user.disabled ? 'badge-err' : 'badge-ok'}`}>
+                            {user.disabled ? 'disabled' : 'active'}
+                          </span>
+                        </td>
+                        <td className="mono">{formatBitrate(user.max_bitrate_bps)}</td>
+                        <td className="mono">
+                          {user.max_active_sessions > 0 ? user.max_active_sessions : 'Unlimited'}
+                        </td>
+                        <td>
+                          <div className="tag-row">
+                            <span className={`badge ${user.allow_transcode ? 'badge-ok' : 'badge-neutral'}`}>
+                              {user.allow_transcode ? 'transcode' : 'no-transcode'}
+                            </span>
+                            <span className={`badge ${user.allow_download ? 'badge-ok' : 'badge-neutral'}`}>
+                              {user.allow_download ? 'download' : 'no-download'}
+                            </span>
+                          </div>
+                        </td>
+                        <td className="mono">
+                          {user.max_parental_rating !== undefined && user.max_parental_rating !== null
+                            ? `<= ${user.max_parental_rating}`
+                            : 'Any'}
+                          {user.blocked_tags && user.blocked_tags.length > 0
+                            ? ` · -${user.blocked_tags.length} tags`
+                            : ''}
+                        </td>
+                        <td className="mono">v{user.policy_version}</td>
+                        <td>
+                          <div className="action-row">
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              onClick={() => startEditPolicy(user)}
+                            >
+                              Edit Policy
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              aria-expanded={sessionsExpanded}
+                              onClick={() => toggleSessionsPanel(user.id)}
+                            >
+                              {sessionsExpanded ? 'Hide Sessions' : 'Sessions'}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              onClick={() => startResetPassword(user)}
+                            >
+                              Reset Password
+                            </button>
+                            {user.disabled ? (
+                              <button
+                                type="button"
+                                className="btn btn-primary btn-sm"
+                                disabled={statusBusy}
+                                onClick={() => void handleEnableUser(user)}
+                              >
+                                {statusBusy ? 'Enabling...' : 'Re-enable'}
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn btn-danger btn-sm"
+                                disabled={statusBusy || user.id === currentUserId}
+                                onClick={() => void handleDisableUser(user)}
+                              >
+                                {statusBusy ? 'Disabling...' : 'Disable'}
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+
+                      {sessionsExpanded && (
+                        <tr className="subpanel-row">
+                          <td colSpan={10}>
+                            <div className="subpanel">
+                              <div className="panel-header">
+                                <div>
+                                  <h3 className="subpanel-title">
+                                    Active Sessions: {user.username} ({userSessions.length})
+                                  </h3>
+                                  <p className="panel-subtitle">
+                                    <code>GET /admin/v1/users/{user.id}/sessions</code>
+                                  </p>
+                                </div>
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost btn-sm"
+                                  disabled={sessionsLoading}
+                                  onClick={() => void loadUserSessions(user.id)}
+                                >
+                                  {sessionsLoading ? 'Refreshing...' : 'Refresh Sessions'}
+                                </button>
+                              </div>
+
+                              {sessionsLoading && userSessions.length === 0 ? (
+                                <div className="empty-state">Loading active sessions...</div>
+                              ) : userSessions.length === 0 ? (
+                                <div className="empty-state">No active sessions for this user.</div>
+                              ) : (
+                                <div className="table-wrap">
+                                  <table className="data-table">
+                                    <thead>
+                                      <tr>
+                                        <th>Session ID</th>
+                                        <th>Client</th>
+                                        <th>Device ID</th>
+                                        <th>Protocol</th>
+                                        <th>Last Seen</th>
+                                        <th>Expires</th>
+                                        <th>Actions</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody>
+                                      {userSessions.map((sess) => {
+                                        const revoking = revokingSessionId === sess.id;
+                                        return (
+                                          <tr key={sess.id}>
+                                            <td className="mono">{sess.id}</td>
+                                            <td>{sess.client_name || '—'}</td>
+                                            <td className="mono">{sess.device_id || '—'}</td>
+                                            <td>
+                                              <span className="badge badge-acc">
+                                                {sess.protocol || 'native'}
+                                              </span>
+                                            </td>
+                                            <td className="mono">{formatTimestamp(sess.last_seen_at)}</td>
+                                            <td className="mono">{formatTimestamp(sess.expires_at)}</td>
+                                            <td>
+                                              <button
+                                                type="button"
+                                                className="btn btn-danger btn-sm"
+                                                disabled={revoking}
+                                                onClick={() =>
+                                                  void handleRevokeUserSession(user.id, sess.id)
+                                                }
+                                              >
+                                                {revoking ? 'Revoking...' : 'Revoke'}
+                                              </button>
+                                            </td>
+                                          </tr>
+                                        );
+                                      })}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         )}
       </div>
+
+      {resetPasswordUser && (
+        <div className="panel panel-highlight">
+          <div className="panel-header">
+            <div>
+              <h2 className="panel-title">
+                Reset Password: {resetPasswordUser.username} (#{resetPasswordUser.id})
+              </h2>
+              <p className="panel-subtitle">
+                Calls <code>POST /admin/v1/users/{resetPasswordUser.id}/password</code>.
+              </p>
+            </div>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => {
+                setResetPasswordUser(null);
+                setResetPasswordValue('');
+                setResetPasswordConfirm('');
+              }}
+            >
+              Close
+            </button>
+          </div>
+
+          <form className="form-grid" onSubmit={handleResetPassword}>
+            <div className="field">
+              <label htmlFor="reset-password-input">New Password (min 8 chars)</label>
+              <input
+                id="reset-password-input"
+                type="password"
+                autoComplete="new-password"
+                minLength={8}
+                value={resetPasswordValue}
+                onChange={(e) => setResetPasswordValue(e.target.value)}
+                required
+              />
+            </div>
+
+            <div className="field">
+              <label htmlFor="reset-password-confirm">Confirm New Password</label>
+              <input
+                id="reset-password-confirm"
+                type="password"
+                autoComplete="new-password"
+                minLength={8}
+                value={resetPasswordConfirm}
+                onChange={(e) => setResetPasswordConfirm(e.target.value)}
+                required
+              />
+            </div>
+
+            <div className="form-actions field-wide">
+              <button type="submit" className="btn btn-primary" disabled={resettingPassword}>
+                {resettingPassword ? 'Resetting Password...' : 'Set New Password'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {editingUser && policyDraft && (
         <div className="panel panel-highlight">
@@ -513,18 +922,9 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
               />
             </div>
 
-            <div className="field field-wide">
-              <label htmlFor="edit-allowed-libs">Allowed Library IDs (comma-separated)</label>
-              <input
-                id="edit-allowed-libs"
-                type="text"
-                placeholder="1, 2, 3"
-                value={policyDraft.allowedLibraries}
-                onChange={(e) =>
-                  setPolicyDraft({ ...policyDraft, allowedLibraries: e.target.value })
-                }
-              />
-            </div>
+            {renderLibraryPicker('edit', policyDraft.allowedLibraryIds, (next) =>
+              setPolicyDraft({ ...policyDraft, allowedLibraryIds: next }),
+            )}
 
             <div className="checkbox-group field-wide">
               <label className="checkbox-row" htmlFor="edit-allow-transcode">
@@ -601,6 +1001,7 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
               <input
                 id="create-password"
                 type="password"
+                autoComplete="new-password"
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
                 required
@@ -666,15 +1067,7 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
               />
             </div>
 
-            <div className="field field-wide">
-              <label htmlFor="create-libs">Allowed Library IDs (comma-separated)</label>
-              <input
-                id="create-libs"
-                type="text"
-                value={newAllowedLibraries}
-                onChange={(e) => setNewAllowedLibraries(e.target.value)}
-              />
-            </div>
+            {renderLibraryPicker('create', newAllowedLibraryIds, setNewAllowedLibraryIds)}
 
             <div className="checkbox-group field-wide">
               <label className="checkbox-row" htmlFor="create-transcode">
@@ -709,9 +1102,9 @@ export function UsersPage({ client, currentUserId, onUnauthorized }: UsersPagePr
         <div className="panel">
           <div className="panel-header">
             <div>
-              <h2 className="panel-title">Revoke Auth Session</h2>
+              <h2 className="panel-title">Revoke Session by ID</h2>
               <p className="panel-subtitle">
-                <code>DELETE /admin/v1/sessions/&#123;id&#125;</code> broadcasts instant revocation to all nodes.
+                Manual fallback for <code>DELETE /admin/v1/sessions/&#123;id&#125;</code>. Use the per-user Sessions panel above for one-click revocation.
               </p>
             </div>
           </div>
