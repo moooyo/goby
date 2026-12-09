@@ -1,242 +1,303 @@
-# RFC: Goby Clean-Room Next-Generation Architecture
+# Goby Clean-Room Architecture Specification (Final RFC)
 
-- **Status**: Proposed (Revision 2 — Emby Playback First-Class & Extensible Metadata)
+- **Status**: Finalized Design (Clean-Room Specification v1.0)
 - **Date**: 2026-12-09
-- **Scope**: End-to-end backend, media engine, extensible metadata subsystem, storage/database, multi-node HA, protocol compatibility adapters, and first-party frontend contracts.
-- **Foundational Premise**: **Pure clean-room redesign with zero legacy code or legacy data compatibility.** No backward-compatibility shims, no legacy schema/config migrations, and no structural compromises inherited from the current `internal/library` or `internal/server` monoliths. Only proven low-level kernel algorithms (pure-Go CMAF/prober, validated GPU filter matrices, hardened OCI/seccomp knowledge) are carried forward conceptually or cleanly ported.
+- **Supersedes**: Incremental refactor assumptions in `modernization-roadmap.md` for next-generation architecture work.
+- **Foundational Premise**: **Pure clean-room architecture with zero legacy code or legacy data compatibility.** No backward-compatibility shims, no legacy schema or environment-variable migrations, and no structural compromises inherited from the current `internal/library` (111k LOC) or `internal/server` (70.6k LOC) monoliths. Only proven low-level kernel algorithms (pure-Go CMAF/prober, validated GPU filter matrices, hardened OCI/seccomp practices) are carried forward cleanly.
 
 ---
 
-## 1. Strategic Positioning & Core Axioms
+## 1. Strategic Positioning, Objectives & Axioms
 
-### Product Positioning
+### 1.1 Product Positioning
 
-1. **Emby Playback & Consumption API Is First-Class**: Real-world consumer playback experience and throughput for Emby clients (browse, library grids, series drill-down, search, `PlaybackInfo`, Direct Play, Remux/Transcode streaming, subtitles, and playstate sync) receive top performance priority. Legacy Emby admin/management/plugin APIs are explicitly **out of scope** for Core — server administration belongs exclusively to Goby's native `/admin/v1` and `web/admin`.
-2. **Protocol-Neutral Core for Multi-Ecosystem Expansion**: While Emby consumption flows are first-class in performance, Core remains strictly protocol-neutral so future adapters (e.g., Plex, Subsonic) plug in cleanly without leaking protocol quirks into the domain model.
-3. **Highly Extensible Metadata Management**: Metadata ingestion, multi-source scraping, field-level priority merging, manual overrides/locks, and custom/vertical domains (movies, TV, anime, music, custom collections) are modeled as a first-class, pluggable pipeline independent of media file scanning.
+1. **Emby Playback & Consumption API Is First-Class**: Real-world consumer throughput, latency, and compatibility for Emby playback clients (browse, library grids, series drill-down, search, `PlaybackInfo`, Direct Play, Remux/Hybrid/Transcode streaming, subtitles, and playstate sync) are the primary optimization targets. Legacy Emby server-administration, user-management, and plugin APIs are explicitly **out of scope** — administration belongs exclusively to Goby's native `/admin/v1` and `web/admin`.
+2. **Protocol-Neutral Core for Multi-Ecosystem Expansion**: Core domain models, storage schemas, and media engines remain strictly protocol-neutral so additional protocol adapters (`compat/plex`, `compat/subsonic`, DLNA, etc.) plug in cleanly without leaking protocol quirks into Core.
+3. **Platform-Grade Extensible Metadata Management**: Metadata identification, multi-source scraping, locale-aware field merging, manual overrides/locks, and domain-specific extensions (movies, TV, anime, music, custom collections) are modeled as an independent, pluggable subsystem decoupled from fast media file scanning.
 
-### Performance North Stars (CPU Overhead > Memory Overhead)
+### 1.2 Four Core Performance North Stars (CPU Overhead > Memory Overhead)
 
-1. **Large-library ingest, rescan, and instant playability**: 100k+ items, 10k+ directories; >=95% mainstream containers probed in pure Go with zero `ffprobe` forks; media becomes playable immediately upon fast file scan while metadata enrichment runs asynchronously.
-2. **Large user base catalog & playback**: No 4,096-user ceiling; 10k+ registered users and thousands of concurrent active users with p99 < 10ms on hot reads and zero cross-user cache thrashing.
-3. **High-concurrency playback delivery**: Zero DB RTTs and zero filesystem `Lstat` double-checks on warm media/segment delivery; 100k+ RPS single-node CMAF delivery and linear horizontal scaling across replicas.
-4. **High-concurrency continuous seek stability**: 100+ concurrent continuous scrubbers with zero `429 ErrBusy`, zero disk thrashing, zero orphaned FFmpeg processes, zero redundant pre-roll decode waste during sequential playback, and sub-second TTFS for GPU/remote transcodes.
+| North Star | Target |
+| --- | --- |
+| **1. Large-Library Ingest, Rescan & Instant Playability** | 100k+ items, 10k+ directories; >=95% mainstream containers probed in pure Go with zero `ffprobe` forks; media becomes playable immediately after fast read-only scan while metadata/subtitle enrichment runs asynchronously. |
+| **2. Large-User-Base Catalog & Playback** | Zero 4,096-user ceiling; 10k+ registered users and thousands of concurrent active users with p99 < 10ms on hot reads, zero cross-user cache invalidation storms, and immediate Read-Your-Writes on playstate transitions. |
+| **3. High-Concurrency Playback Delivery** | Zero PostgreSQL RTTs and zero filesystem `Lstat` double-checks on warm media/segment delivery; 100k+ RPS single-node CMAF delivery; linear horizontal scaling across identical stateless nodes behind non-sticky L7 load balancers. |
+| **4. High-Concurrency Continuous Seek Stability** | Same-session continuous scrubbing yields **zero `429 ErrBusy`**, zero disk thrashing, zero orphaned FFmpeg processes, zero redundant pre-roll decode waste during sequential playback, and sub-second TTFS for GPU and remote worker transcodes. |
 
-### Six Non-Negotiable Axioms
+### 1.3 Seven Non-Negotiable Architectural Axioms
 
-1. **Strict protocol neutrality in Core**: Zero Emby or Plex types inside Core or PostgreSQL (`100ns ticks`, `DeviceProfile`, JSONB `users.policy`, `MediaContainer`). With all `compat/*` disabled, Goby (`/api/v1` + `/admin/v1` + `/media/v1` + `web/player` + `web/admin`) is a 100% complete media server.
-2. **Causal consistency + stateless capability tickets + Read-Your-Writes**: Replace global `auth_epoch`/`catalog_epoch` linearizability and `xmin == xmax` cache fences with per-library/per-user versions, short-TTL HMAC tickets, compact distributed revocations, and write-through active user playstate.
-3. **Two orthogonal CMAF-first media engines**: Pure-Go natural-GOP Remux and unified local/remote Windowed Deterministic-Grid Transcode sharing a single `SegmentStore`.
-4. **Native Control / DataPlane / Compute separation**: Single-node deployment is simply all roles running in one process; no separate single-node vs. cluster code paths.
-5. **Read-only media sources & out-of-DB blobs**: Media directories are strictly read-only (supporting read-only ingest of local `.nfo`, artwork, and sidecar subtitles, but never writing back to media roots); managed artwork, BIF thumbnails, extracted subtitles/fonts, and logical backups live in content-addressed blob storage.
-6. **Hardened minimalist runtime preserved**: `CGO_ENABLED=0`, stdlib `net/http` routing only, direct argv `exec.CommandContext` (zero shell wrappers), rootless `read_only` OCI containers with `cap_drop: ALL` and minimal `seccomp`.
+1. **Homogeneous Stateless Server Nodes**: No `control` vs. `dataplane` role split. Every `goby` instance is identical, serving APIs, in-process MediaPlane delivery, local CQRS reads, and background jobs claimed from PostgreSQL via `FOR UPDATE SKIP LOCKED`. Single-node deployment is simply `replicas = 1`.
+2. **Strict Protocol Neutrality in Core**: Zero Emby or Plex concepts (`100ns ticks`, `DeviceProfile`, JSONB `users.policy`, `MediaContainer`) inside Core packages or PostgreSQL tables. With all `compat/*` adapters disabled, Goby (`/api/v1` + `/admin/v1` + `/media/v1` + `web/player` + `web/admin`) is a 100% complete media server.
+3. **Causal Consistency + Stateless Capability Tickets + Write-Through Read-Your-Writes**: No global `auth_epoch`/`catalog_epoch` sequences and no `pg_snapshot_xmin == pg_snapshot_xmax` cache fences. Hot playback delivery validates short-TTL HMAC tickets in memory against a compact event-driven revocation table.
+4. **Tiered CMAF-First Media Pipeline**: Four clean tiers under one media engine: Direct Play -> Pure-Go CMAF Remux -> Demuxed Hybrid (Pure-Go Video Copy + Audio-Only Transcode) -> Windowed Deterministic-Grid CMAF Transcode (identical locally and on remote `goby-worker`).
+5. **Three-Layer Identity / Ordering / Asset Separation**: Separate canonical media works (`catalog_items`), switchable episode display orderings (`catalog_orderings`), and physical multi-version/multi-part assets (`media_versions -> media_assets`) so re-ripping, path moves, or changing scrapers/episode groups never corrupt user watch history.
+6. **Read-Only Media Roots & Content-Addressed Out-of-DB Blobs**: Media directories are strictly read-only (ingesting local `.nfo`, artwork, and sidecar subtitles without ever writing back). Managed artwork, BIF previews, extracted subtitles, deduplicated ASS fonts, and logical backups live in content-addressed `BlobStore` with atomic write-before-commit and Mark-and-Sweep GC.
+7. **Minimalist Hardened Runtime Preserved**: `CGO_ENABLED=0` pure Go, stdlib `net/http` routing only, direct argv `exec.CommandContext` (zero shell wrappers), rootless `read_only` OCI containers with `cap_drop: ALL` and minimal `seccomp`.
 
 ---
 
 ## 2. System Topology & Layered Dependency DAG
 
+### 2.1 Minimalist 3-Component Runtime Topology
+
+```text
+                         +------------------------------------+
+                         |   L7 Reverse Proxy / Load Balancer |
+                         | (Optional soft affinity by user_id)|
+                         +-----------------+------------------+
+                                           |
+               +---------------------------+---------------------------+
+               |                                                       |
+               v                                                       v
++------------------------------+                        +------------------------------+
+|  goby Node 1 (Homogeneous)   |                        |  goby Node N (Homogeneous)   |
+|  - compat/emby (:8096)       |                        |  - compat/emby (:8096)       |
+|  - api/v1, admin, media/v1   |                        |  - api/v1, admin, media/v1   |
+|  - compat/plex (:32400) opt. |                        |  - compat/plex (:32400) opt. |
+|  - In-Process MediaPlane     |                        |  - In-Process MediaPlane     |
+|  - Sharded CQRS Index        |                        |  - Sharded CQRS Index        |
+|  - SKIP LOCKED Job Runner    |                        |  - SKIP LOCKED Job Runner    |
++------+---------------+-------+                        +-------+---------------+------+
+       |               |                                        |               |
+       |               +-------------------+--------------------+               |
+       |                                   |                                    |
+       v                                   v                                    v
++------------------+    +-----------------------------------+    +------------------------------+
+|  PostgreSQL 17   |    |  Shared Storage Substrates        |    |  goby-worker Pool (Optional) |
+|  - Normalized DB |    |  - BlobStore (Local CAS / S3)     |    |  - Pure Stateless Compute    |
+|  - Job Queue     |    |  - SegmentStore (RAM/NVMe / S3)   |    |  - VA-API/NVENC/QSV/Vulkan   |
+|  - LISTEN/NOTIFY |    |  - Media Roots (Read-Only)        |    |  - Demux-at-Edge Chunk In    |
++------------------+    +-----------------------------------+    +------------------------------+
+```
+
+- **Single-node deployment**: PostgreSQL 17 + 1× `goby` (local CAS `BlobStore`, in-memory `SegmentStore`, local GPU/CPU transcode). Zero extra sidecars.
+- **Multi-node HA deployment**: PostgreSQL 17 + N× homogeneous `goby` + S3/MinIO (`BlobStore` & `SegmentStore`) + optional M× `goby-worker` GPU pool. Zero leader single point of failure, zero control/dataplane split routing.
+
+### 2.2 Strict Package Layering & Dependency DAG
+
 ```mermaid
-flowchart LR
-  subgraph Clients["Clients & Ecosystems"]
-    CE["Emby Clients (First-Class Consumption)"]
-    WP["web/player & Native Apps"]
-    WA["web/admin"]
-    CP["Plex / Subsonic Clients (Pluggable)"]
+flowchart TB
+  subgraph Cmd["cmd/ (Thin Entrypoints)"]
+    CG["cmd/goby"]
+    CW["cmd/goby-worker"]
   end
 
-  subgraph Edge["Edge Layer (Stateless, Zero SQL, Zero Business Logic)"]
-    A1["internal/compat/emby (:8096)"]
+  subgraph Edge["Edge Layer (Stateless Transport, Zero SQL, Zero Business Logic)"]
+    EMBY["internal/compat/emby (First-Class Consumption)"]
+    PLEX["internal/compat/plex (Pluggable)"]
     V1["internal/api/v1 (OpenAPI 3.1)"]
     ADM["internal/api/admin (/admin/v1)"]
-    A2["internal/compat/plex (:32400)"]
     MP["internal/mediaplane (In-Process Service + /media/v1)"]
   end
 
   subgraph Core["Protocol-Agnostic Domain Core"]
-    ID["core/identity (RBAC & Revocation)"]
-    CAT["core/catalog (Hot CQRS + PG Long-Tail)"]
-    ING["core/ingest (Read-Only Media Scanner)"]
-    META["core/metadata (Extensible Multi-Source Engine)"]
-    PLAY["core/playstate (Write-Through Progress & Live Sessions)"]
-    PLAN["core/playback (ClientCapability Planner)"]
-    COMP["core/compute (Unified Transcode Scheduler)"]
+    ID["core/identity"]
+    CAT["core/catalog"]
+    ING["core/ingest"]
+    META["core/metadata"]
+    PLAY["core/playstate"]
+    PLAN["core/playback"]
+    COMP["core/compute"]
+    JOBS["core/jobs"]
   end
 
   subgraph Kernel["Pure Media Kernel (Stdlib Only)"]
-    KP["kernel/probe (Pure-Go Prober)"]
-    KC["kernel/cmaf (fMP4 Demux/Mux & Splitter)"]
-    KF["kernel/ffmpeg (Single Argv & GPU Matrix Builder)"]
-    KT["kernel/ticket (HMAC-SHA256 Capability Ticket)"]
+    KP["kernel/probe"]
+    KC["kernel/cmaf"]
+    KF["kernel/ffmpeg"]
+    KT["kernel/ticket"]
+    KH["kernel/idcodec"]
   end
 
-  subgraph Infra["Infrastructure & Compute"]
-    WK["cmd/goby-worker (Stateless GPU/CPU Compute)"]
-    SEG["platform/segcache (RAM Ring / NVMe / S3)"]
-    PG["PostgreSQL 17 (Normalized MVCC)"]
-    BUS["Event Bus (PG LISTEN/NOTIFY or NATS)"]
+  subgraph Platform["Infrastructure Adapters"]
+    PG["platform/pg"]
+    BUS["platform/bus (PG LISTEN/NOTIFY or NATS)"]
     BLOB["platform/blob (Local CAS / S3)"]
-    SRC["platform/storage (Read-Only POSIX/os.Root, S3, WebDAV)"]
+    SEG["platform/segcache (RAM / NVMe / S3)"]
+    SRC["platform/storage (POSIX os.Root / S3 / WebDAV)"]
+    HTTP["platform/egress (SSRF-Safe HTTP Proxy)"]
   end
 
-  CE --> A1
-  WP --> V1 & MP
-  WA --> ADM
-  CP --> A2
-  A1 & A2 -.->|in-process call / signed ticket URL| MP
-  A1 & V1 & ADM & A2 --> ID & CAT & PLAY & PLAN
-  ADM --> ING & META
-  MP --> KT & KC & COMP & SEG & SRC
-  COMP --> WK & KF & KC & SEG
-  WK --> KF & KC & SEG
-  ING --> KP & CAT & SRC & PG
-  META --> CAT & BLOB & SRC & PG
-  ID & CAT & PLAY & COMP --> PG & BUS
+  CG --> EMBY & PLEX & V1 & ADM & MP & JOBS
+  CW --> KF & KC & SEG
+  EMBY & PLEX -.->|in-process call / signed ticket| MP
+  EMBY & PLEX & V1 & ADM --> ID & CAT & PLAY & PLAN
+  ADM --> ING & META & JOBS
+  MP --> KT & KC & COMP & SEG & SRC & BLOB
+  COMP --> KF & KC & SEG & PG
+  ING --> KP & CAT & SRC & JOBS & PG
+  META --> CAT & BLOB & SRC & HTTP & JOBS & PG
+  CAT & ID & PLAY & JOBS --> PG & BUS
   CAT --> BLOB
 ```
 
-### Enforced Architectural Guardrails (`internal/archlint`)
+### 2.3 Enforced `internal/archlint` Guardrails
 
 - **No SQL in Edge**: `internal/api/*`, `internal/compat/*`, and `internal/mediaplane` must never import `pgx`, `database/sql`, or `internal/platform/pg`.
 - **Zero Compat Leakage**: `internal/core/*`, `internal/api/*`, and `internal/mediaplane` must never import `internal/compat/*`; compat adapters must never import each other.
-- **In-Process MediaPlane Delegation**: `compat/*` adapters invoke `mediaplane` as an in-process Go service (zero HTTP 302 redirects on streams/images that break TV/mobile Emby clients) and mint stateless `?ticket=` URLs directly in `PlaybackInfo`.
-- **Pure Kernel**: `internal/kernel/*` may only import the Go standard library so `cmd/goby` and `cmd/goby-worker` share identical media logic.
-- **Package Cohesion Budgets**: Fail CI if any single non-test Go package exceeds 40 files or 12,000 LOC.
-- **Frontend Decoupling & Contract Drift**: Fail CI if `web/player` references `/emby/` or if generated Go/TypeScript DTOs drift from OpenAPI specs.
+- **Pure Kernel**: `internal/kernel/*` may import only the Go standard library so `cmd/goby` and `cmd/goby-worker` share identical media and codec logic.
+- **Acyclic Core DAG**: `core/playback` is pure decision logic with zero DB imports; `core/ingest` never imports `core/metadata` providers; `core/playstate` never imports `core/ingest`.
+- **Package Cohesion Budgets**: Fail CI if any non-test Go package exceeds **40 files** or **12,000 LOC**.
+- **Contract & Frontend Purity**: Fail CI if `web/player` contains any `/emby/` reference or if generated Go/TypeScript DTOs drift from `docs/api/v1-openapi.yaml` and `docs/api/admin-v1-openapi.yaml`.
 
 ---
 
-## 3. Data Model & Storage Architecture
+## 3. Data Model & Storage Substrates
 
-### 3.1 Normalized Protocol-Agnostic PostgreSQL 17 Schema
+### 3.1 Normalized PostgreSQL 17 Schema (~24 Focused Tables)
 
-Remove the single-connection `scanOwnership` funnel completely. All writes use concurrent PostgreSQL MVCC transactions with per-library scoping where needed.
+All writes use standard concurrent PostgreSQL MVCC transactions. The legacy single-connection `scanOwnership` funnel and `notification_journal_state` single-row lock are permanently gone.
 
-- **Identity & Normalized RBAC** (zero JSONB `users.policy`):
-  - `users (id int64 PK, username, password_hash, role, disabled, is_hidden, max_parental_rating, blocked_tags text[], max_bitrate_bps, max_active_sessions, allow_transcode, allow_download, policy_version int, created_at)`
-  - `user_library_grants (user_id, library_id)` — normalized many-to-many access control.
-  - `auth_sessions (id, user_id, client_name, device_id, token_hash, protocol, expires_at, revoked_at)` — shared across Native, Emby, and Plex adapters.
-  - `revocations (scope, target_id, min_epoch, expires_at)` — compact revocation set synced via the event bus.
-- **Catalog, Multi-Version & Media Facts**:
-  - `libraries (id int64 PK, name, kind, storage_uri, metadata_profile_id, scan_cursor, updated_at)`
-  - `catalog_items (id int64 PK, library_id, kind, parent_id, series_id, season_num, episode_num, title, sort_title, original_title, release_year, premiere_date, parental_rating, community_rating, added_at, updated_at)` — stable `int64` PK maps O(1) zero-alloc to Emby 32-char hex IDs and directly to Plex `ratingKey`.
-  - `media_versions (id int64 PK, item_id FK, label, is_default, created_at)` — native multi-version support (maps directly to Emby `MediaSources` and Plex `Media`).
-  - `media_assets (id int64 PK, version_id FK, part_index, library_id, rel_path, file_size, mtime_ns, fingerprint, container, duration_ms, bitrate_bps, media_revision int, status)` — supports multi-part/multi-disc assets; scan updates touch only changed rows without TOAST churn.
-  - `media_streams (asset_id, stream_index, kind, codec, profile, bit_depth, chroma, width, height, color_transfer, dv_profile, channels, language, title, is_default, is_external, blob_key)`
-  - `media_attachments (asset_id, filename, mime_type, blob_key)` — SHA-256 content-addressed deduplication for embedded ASS/SSA fonts across episodes.
-  - `media_markers (asset_id, kind, start_ms, end_ms, source)` — unified intro, credits, and chapter markers in milliseconds.
-- **Collections & Playlists**:
-  - `collections (id int64 PK, kind [boxset|playlist], owner_user_id, visibility, title, sort_title, overview, poster_blob_key, updated_at)`
-  - `collection_entries (collection_id, item_id, position)` & `collection_shares (collection_id, user_id, can_edit)`
-- **Extensible Metadata & Provenance Tables** (see Section 4 for full pipeline):
-  - `metadata_records (item_id, source_id, external_id, payload jsonb, fetched_at, etag, PRIMARY KEY (item_id, source_id))` — raw normalized facts per source (`local_nfo`, `tmdb`, `tvdb`, `bangumi`, `musicbrainz`, `custom_plugin`, `manual`).
-  - `metadata_overrides (item_id, field_name, value jsonb, locked bool, updated_by, updated_at)` — per-field admin edits and field locks that survive all rescans and re-scrapes.
-  - `catalog_metadata_view (item_id PK, overview, tagline, genres text[], tags text[], external_ids jsonb, ratings jsonb, custom_attrs jsonb, artwork jsonb, resolved_rev int)` — materialized merged projection rebuilt deterministically from `metadata_records` + priority profile + `metadata_overrides`.
-  - `entities (id, kind, name, norm_name, external_ids jsonb, image_blob_key)` & `item_entities (item_id, entity_id, role, character_name, sort_order)` — normalized People, Genres, Studios, Networks, Production Companies.
-- **Playstate & Cluster Registry**:
-  - `user_item_state (user_id, item_id, watched, position_ms, play_count, favorite, last_played_at, PRIMARY KEY (user_id, item_id))` with covering index `(user_id, last_played_at DESC) WHERE position_ms > 0`.
-  - `compute_workers` (regular table with `FILLFACTOR=50` for HOT updates): stores `worker_id`, `advertise_url`, real probed GPU capability matrix, free slots, EWMA load, and `last_heartbeat_at`.
-  - **Ephemeral live playback sessions** (`GET /emby/Sessions`, WebSocket remote control) are **not stored in PostgreSQL**; each node holds its active sessions in memory and broadcasts compact summaries over the event bus.
+#### A. Identity, Normalized RBAC & Revocations
+- `users (id int64 PK, username unique, password_hash, role, disabled, is_hidden, max_parental_rating, blocked_tags text[], max_bitrate_bps, max_active_sessions, allow_transcode, allow_download, policy_version int, created_at, updated_at)`
+- `user_library_grants (user_id, library_id, PRIMARY KEY (user_id, library_id))`
+- `auth_sessions (id int64 PK, user_id FK, client_name, device_id, token_hash unique, protocol, expires_at, revoked_at, last_seen_at)`
+- `revocations (id bigserial PK, scope [user|session|policy], target_id int64, min_epoch int, expires_at)` — compact revocation table broadcast immediately over the event bus.
 
-### 3.2 Content-Addressed Blob Storage (`platform/blob`)
+#### B. Libraries, Stable Works, Switchable Orderings & Multi-Version Assets
+- `libraries (id int64 PK, name, kind [movie|tv|music|mixed], storage_uri, metadata_profile_id FK, default_ordering_scheme, scan_cursor, updated_at)`
+- `catalog_items (id int64 PK, library_id FK, kind [movie|series|season|episode|album|track|other], canonical_key unique nullable, title, sort_title, original_title, release_year, premiere_date, parental_rating, community_rating, added_at, updated_at)`
+  - Stable `int64` PK encodes O(1) stack-allocated into 32-char hex IDs for Emby (`kernel/idcodec`) and serves directly as Plex `ratingKey` with zero mapping tables.
+  - `user_item_state` binds exclusively to `catalog_items.id`, so replacing a 1080p file with a 4K REMUX, moving directories, or switching scrapers preserves 100% of watch history.
+- `catalog_orderings (item_id FK, scheme [aired|dvd|absolute|provider_group], parent_id FK nullable, series_id FK nullable, group_num int, item_num int, PRIMARY KEY (item_id, scheme))`
+  - Decouples logical display order from the canonical work identity, allowing lossless switching between Aired, DVD, Absolute, and TMDB/Bangumi episode groups.
+- `media_versions (id int64 PK, item_id FK, label, is_default, created_at)` — native multi-version model mapping directly to Emby `MediaSources` and Plex `Media`.
+- `media_assets (id int64 PK, version_id FK, part_index int, library_id FK, rel_path, file_size, mtime_ns, fingerprint, container, duration_ms, bitrate_bps, media_revision int, status [active|missing], probe_source [native|ffprobe], UNIQUE (library_id, rel_path))` — supports multi-disc/multi-part assets; scan writes touch only changed rows with zero JSONB TOAST churn.
+- `media_streams (asset_id FK, stream_index int, kind [video|audio|subtitle], codec, profile, bit_depth, chroma, width, height, color_space, color_transfer, dv_profile, channels, channel_layout, sample_rate, language, title, is_default, is_forced, is_external, blob_key, PRIMARY KEY (asset_id, stream_index))`
+- `media_attachments (asset_id FK, filename, mime_type, blob_key, PRIMARY KEY (asset_id, filename))` — SHA-256 content-addressed deduplication for embedded ASS/SSA fonts across episodes.
+- `media_markers (asset_id FK, kind [intro|credits|chapter|recap], start_ms, end_ms, title, source, PRIMARY KEY (asset_id, kind, start_ms))`
 
-All binary artifacts live outside PostgreSQL in a content-addressed `BlobStore` (local sharded directory by default; S3/MinIO for multi-node HA):
+#### C. Collections & Playlists
+- `collections (id int64 PK, kind [boxset|playlist], owner_user_id FK nullable, visibility [private|shared|public], title, sort_title, overview, poster_blob_key, updated_at)`
+- `collection_entries (collection_id FK, item_id FK, position int, added_at, PRIMARY KEY (collection_id, item_id, position))`
+- `collection_shares (collection_id FK, user_id FK, can_edit bool, PRIMARY KEY (collection_id, user_id))`
 
-- Original and on-demand resized artwork (posters, backdrops, logos, episode thumbs, person portraits)
-- BIF trickplay previews
-- Extracted external subtitles (ASS/PGS/VTT) and globally deduplicated ASS fonts (`Cache-Control: immutable`)
-- Portable logical backup archives
+#### D. Extensible Metadata, Provenance & Entities
+- `metadata_profiles (id int64 PK, name, matcher_chain jsonb, field_priorities jsonb, locale_fallback text[], provider_configs jsonb, updated_at)`
+- `metadata_records (item_id FK, source_id text, locale text, external_id text, patch jsonb, patch_version int, fetched_at, etag, PRIMARY KEY (item_id, source_id, locale))`
+- `metadata_overrides (item_id FK, field_path text, locale text, state [value|null], value jsonb, locked bool, updated_by FK, updated_at, PRIMARY KEY (item_id, field_path, locale))`
+- `catalog_metadata_view (item_id PK FK, locale text, overview, tagline, genres text[], tags text[], external_ids jsonb, ratings jsonb, ext_attrs jsonb, artwork jsonb, resolved_rev int)`
+- `entities (id int64 PK, kind [person|genre|studio|network|tag], name, norm_name, external_ids jsonb, image_blob_key, UNIQUE (kind, norm_name))`
+- `item_entities (item_id FK, entity_id FK, role, character_name, sort_order, PRIMARY KEY (item_id, entity_id, role, sort_order))`
 
-### 3.3 Read-Only Storage Backend (`platform/storage`)
+#### E. Playstate, Distributed Job Queue & Compute Registry
+- `user_item_state (user_id FK, item_id FK, watched bool, position_ms bigint, play_count int, favorite bool, last_played_at timestamptz, PRIMARY KEY (user_id, item_id))`
+  - Covering index `(user_id, last_played_at DESC) INCLUDE (item_id, position_ms) WHERE position_ms > 0 AND NOT watched` for instant Resume hydration.
+- `jobs (id bigserial PK, kind text, resource_key text, priority smallint, state [queued|running|done|failed], payload jsonb, attempts int, max_attempts int, run_after timestamptz, lease_owner text, lease_until timestamptz, created_at, updated_at)`
+  - Partial unique index `(kind, resource_key) WHERE state IN ('queued', 'running')` for natural deduplication; claimed concurrently across homogeneous `goby` nodes via `FOR UPDATE SKIP LOCKED`.
+- `compute_workers (worker_id text PK, advertise_url text, capabilities jsonb, encode_slots int, free_slots int, ewma_load real, draining bool, last_heartbeat_at timestamptz)` with `FILLFACTOR=50` for HOT updates.
+- **Ephemeral live playback sessions** (`GET /emby/Sessions`, `/embywebsocket` remote control) are **not stored in PostgreSQL**; each `goby` node tracks its local live sessions in memory and broadcasts compact heartbeats/summaries over the event bus.
 
-- Three read-only primitives: **`Walk(prefix)`** (paginated streaming enumeration friendly to POSIX and S3), **`Stat(path)`**, and **`OpenRange(path, off, len)`**, plus optional push hooks (`inotify`, S3 events, webhooks).
-- **Retain `os.Root` on POSIX**: Keep Go's stdlib `os.Root` to prevent symlink escapes at negligible cost, while dropping all in-place write-back, lockfile, and per-request double-`Lstat` mutation-proof machinery.
-- **Read-only local sidecar ingest**: Local `.nfo`, `poster.jpg`/`fanart.jpg`, and sidecar `.srt/.ass` files are ingested as first-class read-only inputs (`source_id = "local_nfo"` / external streams) without ever writing back to media directories.
+### 3.2 Content-Addressed BlobStore (`platform/blob`) & Safe GC
+
+- All binary assets (original/resized artwork, BIF trickplay files, extracted subtitles, deduplicated ASS fonts, logical backups) are keyed by SHA-256 (`blob_key`) in local sharded directories (single-node) or S3/MinIO (HA).
+- **Atomic Write Ordering**: Always write and fsync/put the blob to `BlobStore` **before** committing its `blob_key` reference in PostgreSQL — dangling pointers are impossible.
+- **Safe Garbage Collection**: Low-priority `jobs` task (`kind = 'blob_gc'`) performs periodic Mark-and-Sweep, collecting all referenced `blob_key`s from PG and deleting only unreferenced blobs older than a **7-day grace window**. Zero real-time reference-count locks and zero risk of deleting shared fonts mid-transaction.
+
+### 3.3 Read-Only Media Storage (`platform/storage`)
+
+- Unified read-only interface:
+  - `Walk(ctx, prefix, cursor) -> Stream[FileEntry]` (paginated streaming enumeration equally fast on POSIX and S3)
+  - `Stat(ctx, relPath) -> FileInfo`
+  - `OpenRange(ctx, relPath, offset, length) -> io.ReadCloser`
+  - Optional push-event subscriptions (`inotify`, S3 events, webhooks).
+- **POSIX Security Without Mutation-Proof Bloat**: Retain Go stdlib `os.Root` to prevent symlink escape attacks at negligible cost, while completely removing in-place write-back, lock files, `RootTopologyCapture`, and per-request double-`Lstat` checks.
+- **Read-Only Local Sidecars**: Local `.nfo`, `poster.jpg`/`fanart.jpg`, and `.srt`/`.ass` sidecars are ingested as first-class read-only sources without ever writing back to media directories.
 
 ---
 
 ## 4. Extensible Metadata Management Architecture (`core/metadata`)
 
-Metadata management is strictly decoupled from media file scanning (`core/ingest`) and designed for long-term extensibility across movies, TV, anime, music, and user-defined domains:
+Metadata management is built as a standalone, provenance-tracked, pluggable platform cleanly separated from file discovery:
 
-1. **Two-Stage Ingest Decoupling**:
-   - Stage 1 (`core/ingest`): Fast read-only walk + pure-Go probe -> writes `media_assets`/`media_streams`/`catalog_items` -> media is **immediately playable** with filename/tag baseline metadata.
-   - Stage 2 (`core/metadata`): Asynchronous job pipeline resolves external IDs, fetches source records, merges fields, downloads artwork to `BlobStore`, and updates `catalog_metadata_view` + CQRS index.
-2. **Pluggable Provider Architecture (In-Process + Out-of-Process HTTP/Webhook)**:
-   - Uniform `MetadataProvider` interface (`Identify`, `FetchMetadata`, `FetchArtwork`, `Search`, `Capabilities`) supporting both built-in Go providers (`local_nfo`, `tmdb`, `musicbrainz`, `opensubtitles`) and **out-of-process HTTP/JSON providers** (e.g., Bangumi, AniDB, TVDB, Douban, custom enterprise scrapers) without recompiling Goby.
-   - Provider calls run through centralized rate limiting, response caching, circuit breaking, and structured diagnostics.
-3. **Provenance-Tracked Multi-Source Merging & Field Locking**:
-   - Each library binds to a configurable **Metadata Profile** declaring per-field source priority (e.g., `title: [manual, bangumi, tmdb, local_nfo]`, `rating: [tmdb, imdb, bangumi]`, `artwork: [manual, local_sidecar, tmdb]`, `language_fallback: ["zh-CN", "ja-JP", "en-US"]`).
-   - Because raw per-source records are preserved in `metadata_records`, changing a library's priority order or adding a new provider **re-materializes `catalog_metadata_view` locally in milliseconds with zero external API re-fetches**, while `metadata_overrides` (manual edits & field locks) always win.
-4. **Structured Core + Typed Extensible Attributes**:
-   - Filter/sort-critical fields (`title`, `sort_title`, `premiere_date`, `parental_rating`, `community_rating`, `entities`) stay normalized for fast indexing; domain-specific extensions (anime staff/studios, multi-source ratings, custom tags, extra external IDs) live in validated `custom_attrs` / `ratings` / `external_ids` columns and pass cleanly through `/api/v1` and `/admin/v1`.
+### 4.1 Two-Stage Ingest Pipeline
+
+1. **Stage 1 — Fast Scan & Playable Baseline (`core/ingest`)**: Concurrent per-library `Walk` compares `(rel_path, file_size, mtime_ns)` to skip unchanged files. Changed files run pure-Go `kernel/probe` (falling back to `ffprobe` only for exotic containers), resolve canonical identity via the Matcher chain (merging multi-version files under one `catalog_item`), and write `media_assets` + `media_streams`. Media is **playable immediately**.
+2. **Stage 2 — Asynchronous Enrichment (`core/metadata` + `core/jobs`)**: Queues independent `jobs` for metadata scraping, artwork ingestion into `BlobStore`, single-pass embedded subtitle/font pre-extraction, and intro/credits/BIF analysis.
+
+### 4.2 Versioned `MetadataPatch v1` & Tri-State Merging
+
+- Every source (local NFO, built-in TMDB/MusicBrainz, or external HTTP plugin) emits a strictly validated **`MetadataPatch v1`** stored in `metadata_records (item_id, source_id, locale)`:
+  - Core indexed fields (`title`, `sort_title`, `overview`, `premiere_date`, `parental_rating`, `genres`, `cast`, `artwork`, `external_ids`, `orderings`).
+  - Namespaced extension map (`ext`, e.g., `bangumi.rank`, `douban.rating`, `anime.studio_role`) preserving domain richness without altering core tables.
+- **Tri-State Field Semantics**: Every field in a patch distinguishes **`Absent`** (source has no opinion -> fall through to next priority source), **`Null`** (explicit clear), and **`Value`**. High-priority sources with partial coverage never wipe out valid fields from secondary sources.
+- **Instant Local Re-Materialization**: `catalog_metadata_view` is computed deterministically from `metadata_records` + `metadata_profiles` (per-field source priority + `locale_fallback` chain, e.g. `["zh-CN", "ja-JP", "en-US"]`) + `metadata_overrides` (admin edits & per-field locks always win). Reordering providers or changing language fallback re-materializes locally in milliseconds with **zero external API calls**.
+
+### 4.3 Out-of-Process Provider Plugins & SSRF-Safe Egress
+
+- Built-in Go providers (`local_nfo`, `tmdb`, `musicbrainz`, `opensubtitles`) and **out-of-process HTTP/JSON providers** (Bangumi, AniDB, TVDB, Douban, custom scrapers) implement the same `MetadataProvider` contract (`Capabilities`, `Identify`, `FetchPatch`, `Search`).
+- **Centralized Security & Resilience (`platform/egress`)**: All external provider requests and remote artwork fetches pass through a single egress proxy enforcing private/loopback IP blocking (SSRF protection), strict response-size/timeout caps, real image-header magic verification before writing to `BlobStore`, per-provider token-bucket rate limiting, and circuit breaking.
 
 ---
 
-## 5. Consistency Model, Dual-Track CQRS & Zero-Copy Emby Projection
+## 5. Consistency Model, Dual-Track CQRS & Zero-Copy Emby Delivery
 
-### 5.1 Stateless Media Plane Auth (`/media/v1` & In-Process Emby Calls)
+### 5.1 Stateless Hot-Path Auth & In-Process MediaPlane Delegation
 
-1. **1-RTT session bootstrap**: `/api/v1/playback/sessions`, `/emby/Items/{id}/PlaybackInfo`, and Plex Universal Transcode execute full RBAC + `PlaybackPlanner` once and mint short-TTL (5–15 min) HMAC-SHA256 `CapabilityTicket` URLs (`user_id, session_id, asset_id, media_rev, policy_ver, allowed_prefix, exp`, supporting cluster key-epoch rotation).
-2. **Zero-DB hot delivery**: Both `/media/v1` HTTP routes and in-process calls from `compat/emby` verify the ticket in memory and check the local revocation table (synced within ~100ms via the event bus). Valid requests hit `sendfile(2)` or `SegmentStore` directly with **zero DB queries and zero `Lstat` double-checks**.
+- **1-RTT Bootstrap**: `POST /emby/Items/{id}/PlaybackInfo`, `POST /api/v1/playback/sessions`, and Plex Universal Transcode run full RBAC + `PlaybackPlanner` negotiation once and emit signed, short-TTL (5–15 min) HMAC-SHA256 `CapabilityTicket` URLs (`user_id, session_id, asset_id, media_rev, policy_ver, allowed_prefix, key_epoch, exp`).
+- **In-Process Zero-Copy Delegation**: `compat/emby` calls `mediaplane` as an **in-process Go service** — never via HTTP 302 redirects (which break Emby TV/mobile auth headers and add RTTs). Warm media, CMAF segment, subtitle, and image requests validate the HMAC ticket and local in-memory revocation table (~100ms sync via event bus), then serve directly via `sendfile(2)`, `SegmentStore`, or `BlobStore` with **zero DB RTTs and zero `Lstat` double-checks**.
 
 ### 5.2 Expanded Hot CQRS + Long-Tail PostgreSQL
 
-Because Emby consumption traffic is first-class, the sharded copy-on-write CQRS index covers **~95% of deterministic Emby + Native read traffic**:
+Because Emby consumption traffic is first-class, the per-library sharded copy-on-write CQRS index (`core/catalog`) serves **~95% of deterministic Emby + Native read traffic**:
 
-- **In-Memory Sharded CQRS Index (sharded by `library_id`, active-user LRU with no 4,096 ceiling)**:
-  1. Home aggregation (`Views`, `Resume`, `NextUp`, `Latest`)
-  2. Single-library standard-sort grids (`SortName`, `DateCreated`, `PremiereDate`, `CommunityRating`)
-  3. Series/Season/Episode tree drill-down + **O(1) Euler-Tour `UnplayedItemCount` & `PlayedPercentage`**
-  4. Prefix & EN/CJK N-gram search
-- **Long-Tail Ad-Hoc Queries**: Arbitrary multi-facet combinations (year range + codec + resolution + person + genre + watched filter) and admin reports execute directly against normalized PostgreSQL 17 indexes.
+1. Home aggregation (`Views`, `Resume`, `NextUp`, `Latest`)
+2. Single-library standard-sort grids (`SortName`, `DateCreated`, `PremiereDate`, `CommunityRating`)
+3. Series -> Season -> Episode tree drill-down + **O(1) Euler-Tour `UnplayedItemCount` & `PlayedPercentage`**
+4. Prefix & EN/CJK N-gram search
 
-### 5.3 Zero-Redundancy Projection for Emby (`ItemSummary` vs `ItemDetail`)
+- **No 4,096-User Limit**: Active user bitsets and pointers live in an unbounded-registration, bounded-RAM LRU cache with lazy singleflight hydration.
+- **Sharded Incremental Updates**: Single-library scans swap only that library's shard atomically; no full-catalog rebuilds.
+- **Long-Tail Queries**: Arbitrary multi-facet combinations (year range + codec + resolution + person + genre + watched state) and admin reports execute directly against normalized PostgreSQL 17 indexes.
 
-- `core/catalog` separates ultra-compact **`ItemSummary`** (resident in CQRS RAM) from **`ItemDetail`** (on-demand hydration of `catalog_metadata_view` and `media_streams`).
-- `compat/emby` inspects the incoming `Fields=` parameter to select `ItemSummary` or `ItemDetail` and streams Emby JSON directly from the compact struct — eliminating unnecessary DB joins and intermediate DTO allocations.
+### 5.3 Zero-Redundancy Projection (`ItemSummary` vs. `ItemDetail`)
 
-### 5.4 Write-Through Read-Your-Writes for Playstate
+- `core/catalog` exposes compact **`ItemSummary`** (resident in CQRS RAM) separately from **`ItemDetail`** (on-demand hydration of `catalog_metadata_view` and `media_streams`).
+- `compat/emby` inspects the request's `Fields=` parameter to select `ItemSummary` or `ItemDetail` and streams Emby JSON directly from the compact representation — eliminating wasted joins and intermediate DTO allocations.
 
-- **Regular `TimeUpdate` heartbeats**: Update in-memory user state **synchronously** (so exiting playback immediately updates `Resume`/`NextUp`) and coalesce into 5–10s batched `UNNEST` flushes to PostgreSQL (preserving ultra-low PG CPU under 1,000+ concurrent seeks).
-- **Critical state transitions** (`Stopped`, `MarkPlayed`, `MarkFavorite`): Persist immediately to PostgreSQL, update local in-memory user state synchronously, and broadcast to peer replicas via the event bus. Optional L7 soft affinity by `user_id` guarantees seamless Read-Your-Writes while allowing instant failover.
-- No single-row `notification_journal_state` lock; notifications consume lock-free async event streams.
+### 5.4 Write-Through Read-Your-Writes Playstate
+
+- **Regular `TimeUpdate` Heartbeats**: Synchronously update the node's in-memory user playstate (guaranteeing instant `Resume`/`NextUp` accuracy when exiting playback) while coalescing per `(user_id, item_id)` into 5–10s batched `UNNEST` PostgreSQL flushes.
+- **Critical State Transitions (`Stopped`, `MarkPlayed`, `MarkFavorite`)**: Commit immediately to PostgreSQL, synchronously update local in-memory state, and broadcast compact deltas over the event bus to peer nodes. Optional L7 soft affinity by `user_id` ensures 100% Read-Your-Writes under normal routing with effortless failover.
 
 ---
 
-## 6. Unified Media Engine: Windowed Deterministic Transcode & Demux-at-Edge
+## 6. Tiered CMAF-First Media Engine & Continuous Seek Architecture
 
-### 6.1 Engine A: Pure-Go Natural-GOP CMAF Remux (`kernel/cmaf`)
+All playback delivery runs through a single unified media engine with **four clean execution tiers** (replacing the legacy 6 overlapping engines):
 
-- Zero FFmpeg, zero disk I/O.
-- Parses MKV `Cues` / MP4 `moov` into a cached keyframe index, generating an exact full-duration `main.m3u8` in <1ms and muxing `.m4s` segments on demand along source GOP boundaries.
-- Supports multi-audio demuxing, Dolby Vision passthrough, and client-side external ASS (`JASSUB`) / PGS / VTT delivery.
+| Tier | Scenario | Execution Path | CPU & Latency Profile |
+| --- | --- | --- | --- |
+| **Tier 0: Direct Play** | Container + video + audio natively supported | Zero-DB ticket check -> `sendfile(2)` / Range from `platform/storage` | Near-zero CPU; line-rate I/O |
+| **Tier 1: Pure-Go CMAF Remux** | Video + audio supported; container repackaging or multi-audio HLS needed | Pure-Go `kernel/cmaf` on source natural GOPs; zero FFmpeg, zero disk; DV passthrough + external ASS/PGS/VTT | >100k RPS warm; <1ms cold index/playlist |
+| **Tier 2: Demuxed Hybrid** *(Emby's #1 half-transcode case)* | **Video supported (H.264/HEVC/AV1), only audio incompatible (TrueHD/DTS-HD/EAC3)** | Video track served by **Tier 1 Pure-Go `kernel/cmaf` (zero FFmpeg)**; only the incompatible audio track runs lightweight Audio-Only FFmpeg -> AAC/Opus CMAF segments | **<5% CPU of full transcode**; instant video frame on seek |
+| **Tier 3: Windowed Deterministic Transcode** | Video transcode, resize, HDR/DV tone-mapping, or subtitle burn-in required | Single `kernel/ffmpeg` builder running locally (GPU/CPU) or on remote `goby-worker` via Demux-at-Edge | Sub-second TTFS; zero sequential pre-roll waste; 100% cross-user segment reuse |
 
-### 6.2 Engine B: Windowed Deterministic-Grid CMAF Transcode (`kernel/ffmpeg` + `core/compute`)
+*Legacy Progressive Fallback*: Older Emby clients explicitly requesting progressive streams or `StartTimeTicks` reuse the exact same `kernel/ffmpeg` builder as a thin mode rather than a separate engine.
 
-To achieve both **zero wasted pre-roll CPU on sequential playback** and **stateless, shareable, deterministic VOD playlists**:
+### 6.1 Windowed Continuous-Stream Execution on a 4s Deterministic Grid (Tier 3)
 
-- **Deterministic 4s VOD Grid**: `main.m3u8` is generated deterministically in 0ms from `duration_ms` on a fixed 4.0s grid.
-- **Windowed Continuous-Stream Execution**:
-  - During sequential playback, one FFmpeg process streams continuously forward along `-force_key_frames` 4.0s grid boundaries — **zero repeated pre-roll decoding, 100% encode efficiency**.
-  - On random Seek outside the active window, the obsolete process is immediately preempted and a single short pre-roll from the nearest preceding source keyframe aligns the new target grid boundary before streaming forward again.
-  - Every emitted 4s segment is stored under `(asset_id, media_rev, transcode_profile_hash, seg_index)` in `SegmentStore`, enabling **100% cross-user segment reuse** and **multi-worker parallel window transcoding** without stateful `hlsSession` pinning.
-- **Thin Progressive Fallback**: Legacy Emby clients requesting progressive streams or explicit `StartTimeTicks` streams reuse the exact same `kernel/ffmpeg` builder without spawning a separate transcode engine.
+- **0ms Deterministic VOD Manifest**: `main.m3u8` is generated deterministically in 0ms from `duration_ms` on a fixed 4.0s segment grid before spawning FFmpeg.
+- **Zero Sequential Pre-Roll Waste**: During normal sequential playback, a single FFmpeg process encodes continuously forward along `-force_key_frames` 4.0s boundaries. When lookahead reaches the buffer watermark (24–32s ahead of the playback cursor), **stdout pipe backpressure pauses FFmpeg at ~0% CPU** instead of killing and restarting it.
+- **Instant Seek Preemption**: When a user scrubs outside the active window, the session's obsolete FFmpeg process is canceled immediately and **a single short pre-roll** from the nearest preceding source keyframe aligns the new target grid boundary before streaming forward again.
+- **Stateless Cross-User Sharing**: Every emitted 4s segment is keyed by `(asset_id, media_rev, profile_hash, seg_index)` in `SegmentStore` with `singleflight` deduplication. Sequential playback and random seeks produce grid-compatible segments reusable across all users and all `goby` nodes.
 
-### 6.3 Continuous Seek Governance
+### 6.2 Continuous Seek & Capacity Governance
 
-- **Seek Debounce (80–150ms)**: Coalesce rapid scrub events per playback session before dispatching compute.
-- **Strict Preemption**: New seek targets immediately cancel obsolete in-flight transcodes and free compute slots, eliminating `429 ErrBusy`.
-- **Singleflight Segment Deduplication**: Concurrent requests for the same segment key share one execution via `SegmentStore`.
+- **Seek Debounce (80–150ms)**: Coalesce rapid scrub ticks within a session before dispatching compute.
+- **Same-Session Preemption (Zero `429`)**: A session scrubbing rapidly cancels its own in-flight process and **reuses its already-held compute slot**, guaranteeing **zero `429 ErrBusy` during continuous seek**.
+- **Cross-User Hardware Pool Protection**: When distinct concurrent transcode users exceed the physical GPU/CPU pool capacity, requests enter a bounded fair queue and fail fast with HTTP `503` + `Retry-After` rather than causing memory/CPU collapse.
 
-### 6.4 Demux-at-Edge Remote Workers (`cmd/goby-worker`)
+### 6.3 Demux-at-Edge Remote Workers (`cmd/goby-worker`)
 
-1. **Demux-at-Edge**: Using its cached container keyframe index, DataPlane reads only the target window byte range (1 pre-roll GOP + window GOPs) and streams a lightweight demuxed chunk directly to `goby-worker` (eliminating chatty FFmpeg HTTP Range seeks and whole-file `/tmp` staging).
-2. **Pure Stateless Compute Function**: `goby-worker` executes `f(demuxed_window_stream, transcode_spec) -> cmaf_segments` via the shared `kernel/ffmpeg` builder and publishes segments to `SegmentStore` (or streams them back).
-3. **Real Hardware Capability Matrix**: Startup micro-probes advertise an exact `(codec, profile, bit_depth, chroma, hdr_tonemap, deinterlace)` matrix rather than coarse booleans (handling nuances like AMD `radeonsi` `deinterlace_vaapi` -> Vulkan YADIF and 10-bit 4:2:0 vs 4:2:2).
+- **No Whole-File Downloads & No Chatty FFmpeg HTTP Seeks**: Using the container keyframe index already cached in `goby`, the requesting node reads only the target window byte range (1 pre-roll GOP + window GOPs) and streams a lightweight demuxed chunk directly into `goby-worker`.
+- **Pure Stateless Compute Function**: `goby-worker` executes `f(demuxed_window_stream, transcode_spec) -> cmaf_segments` via the shared `kernel/ffmpeg` builder and publishes segments to `SegmentStore` (or streams them back over the same connection). It holds **zero DB credentials, zero media mounts, and zero persistent state**.
+- **Real Hardware Capability Matrix**: Workers execute real startup encode/decode micro-probes and register an exact `(codec, profile, bit_depth, chroma, hdr_tonemap, deinterlace)` matrix in `compute_workers` (capturing hardware realities such as AMD `radeonsi` `deinterlace_vaapi` -> Vulkan YADIF and 10-bit 4:2:0 vs. 4:2:2).
 
-### 6.5 Shared Segment Store (`platform/segcache`)
+### 6.4 Single-Pass Embedded Subtitle & Font Pre-Extraction
 
-- Single interface backed by a bounded in-memory LRU ring (optional local NVMe spill) on single-node, or S3/MinIO / consistent-hashed DataPlane memory ring on HA clusters. Non-sticky L7 load balancers serve segments from any replica with zero `404 hls_not_found`.
+- After scanning new assets, a low-priority `jobs` task performs **one sequential pass** over MKV containers to extract all embedded text/bitmap subtitles and ASS fonts into `BlobStore` (SHA-256 deduplicated, served with `Cache-Control: immutable`).
+- If playback begins before background extraction completes, `kernel/cmaf` extracts active subtitle tracks on the fly along the playback window so first-frame startup is never blocked by a 50 GB full-file FFmpeg scan.
 
 ---
 
@@ -244,7 +305,7 @@ To achieve both **zero wasted pre-roll CPU on sequential playback** and **statel
 
 ### 7.1 Neutral `ClientCapability` Contract
 
-`core/playback` accepts only a compact, protocol-agnostic `ClientCapability` (containers, video/audio/subtitle codecs, max resolution/bitrate, HDR/DV/10-bit flags, client ASS/PGS support). Emby `DeviceProfile`, Plex profile headers, and `/api/v1` capability payloads translate into `ClientCapability` at the Edge boundary.
+`core/playback` accepts only a compact, protocol-agnostic `ClientCapability` struct (containers, video/audio/subtitle codecs, max resolution/bitrate, HDR/DV/10-bit flags, client-side ASS/PGS support). Edge adapters translate Emby `DeviceProfile`, Plex client headers, or `/api/v1` payloads into `ClientCapability`.
 
 ### 7.2 Pluggable `CompatAdapter` Interface
 
@@ -258,36 +319,36 @@ type CompatAdapter interface {
 }
 ```
 
-- **`internal/compat/emby` (default `:8096`, First-Class Consumption Surface)**:
-  - Covers consumer login/session auth, Views/Home/Latest/NextUp/Resume/Items/Seasons/Episodes/Search/Collections/Genres/People, `PlaybackInfo`, Direct Play / HLS / Progressive / Subtitles / Images (in-process `mediaplane` delegation), `Sessions/Playing/*` playstate sync, and `/embywebsocket` live session status.
-  - Explicitly omits legacy Emby server-admin/plugin endpoints (managed exclusively via `/admin/v1`).
-- **`internal/compat/plex` (default `:32400`, Pluggable)**:
-  - Implements the local Plex Media Server HTTP protocol (XML + JSON dual serialization, `MediaContainer`, `Hubs`, `ratingKey`, `/:/timeline`, Universal Transcode delegated to `mediaplane`), working out of the box with local-capable Plex clients (Infuse, VidHub, Kodi, local Plex Web).
-  - Official Plex cloud OAuth / `*.plex.direct` discovery is kept strictly outside Core as an optional external bridge.
-- **Future adapters** (`internal/compat/subsonic`, DLNA, etc.) plug into the same Core interfaces with zero Core modifications.
+- **`internal/compat/emby` (default `:8096` — First-Class Consumption Surface)**:
+  - Auth/session login, Home/Views/Latest/NextUp/Resume/Items/Seasons/Episodes/Search/Collections/Genres/People, `PlaybackInfo`, Direct Play / CMAF / Hybrid / Transcode / Subtitles / Artwork (in-process `mediaplane` delegation), `Sessions/Playing/*` playstate sync, and `/embywebsocket` live session status & remote playback commands.
+  - Excludes Emby admin/plugin/server-management endpoints (handled solely by `/admin/v1`).
+- **`internal/compat/plex` (default `:32400` — Pluggable Local Protocol Surface)**:
+  - XML + JSON dual serialization, `MediaContainer`, `Hubs`, `ratingKey` (zero-cost direct `int64` item ID), `/:/timeline`, and Universal Transcode delegated in-process to `mediaplane`. Works out of the box with local-capable Plex clients (Infuse, VidHub, Kodi, local Plex Web).
+  - Official Plex cloud OAuth / `*.plex.direct` discovery is intentionally scoped outside Core as an optional external bridge.
+- **Future adapters** (`internal/compat/subsonic`, DLNA, etc.) attach via the same interface with zero Core changes.
 
-### 7.3 Contract-First Native API & First-Party Frontends
+### 7.3 Contract-First Native APIs & First-Party Frontends
 
-- `docs/api/v1-openapi.yaml` and `docs/api/admin-v1-openapi.yaml` are the single source of truth; CI generates Go DTOs and `web/shared` TypeScript SDKs and fails on drift.
-- `web/player` runs 100% on `/api/v1` + `/media/v1` with zero `/emby/*` dependencies.
-- `web/admin` is organized by domain feature modules and serves as the sole administration UI (including Metadata Profiles, provider plugins, field overrides/locks, and worker fleet management).
+- `docs/api/v1-openapi.yaml` and `docs/api/admin-v1-openapi.yaml` are the single source of truth; CI generates Go DTOs and `web/shared` TypeScript SDKs and fails on schema drift.
+- `web/player` runs 100% on `/api/v1` + `/media/v1` with zero `/emby/*` coupling.
+- `web/admin` is modularized by domain (Libraries, Metadata Profiles & Overrides, Providers, Users/RBAC, Workers, Observability, Logical Backups) and is the sole administrative UI.
 
 ---
 
-## 8. Clean-Room Implementation Plan & Regression Gates
+## 8. Clean-Room Delivery Milestones & Anti-Second-System Gates
 
-Because there is **zero legacy code or data compatibility requirement**, implementation starts from a clean module skeleton rather than refactoring the old 333k-LOC monolith in place. To avoid "second-system effect" regressions, **real client playback tests (Emby + Native), real AMD/GPU hardware transcode tests, and the 4 core scale benchmarks serve as mandatory acceptance gates at every milestone**:
+Because there is **zero legacy code or data compatibility requirement**, development starts from a fresh clean-room skeleton rather than refactoring the old monolith in place. To prevent "second-system effect" regressions, **real client playback tests (Emby + Native), real AMD/GPU hardware transcode verification, and the 4 core scale benchmarks serve as mandatory regression gates at every milestone**:
 
-- **M0 — Clean Skeleton, Strict `archlint` & Pure Kernel**:
-  - Stand up the layered directory tree, strict `archlint` rules, and stdlib-only `kernel/{probe,cmaf,ffmpeg,ticket}` + hardened OCI/`seccomp.amd.json`.
-- **M1 — Normalized PG17 Schema, BlobStore, Fast Read-Only Scanner & Hot CQRS**:
-  - Implement normalized tables, `platform/blob`, `platform/storage` (`Walk`/`Stat`/`OpenRange` + `os.Root`), concurrent per-library scanner, normalized RBAC/revocations, and expanded sharded CQRS index (`ItemSummary`/`ItemDetail`, Euler-Tour counts).
-  - *Gate*: Beat current 10k cold/warm scan and 50k×2k Home/Grid/Drill-down/Search CPU benchmarks.
-- **M2 — Unified Media Plane, Windowed Deterministic Transcode & Demux-at-Edge Worker**:
-  - Implement in-process `mediaplane` + `/media/v1`, Pure-Go Remux, Windowed Deterministic-Grid Transcoder, Seek Debounce + Strict Preemption, `SegmentStore`, `compute_workers` PG registry, and Demux-at-Edge `goby-worker`.
-  - *Gate*: 100-concurrency continuous seek (local GPU + remote worker) with zero `429`, zero orphaned FFmpeg, zero sequential pre-roll waste, and non-sticky L7 multi-replica playback with zero `404`.
-- **M3 — Extensible Metadata Engine, Complete `/api/v1` & `/admin/v1`, Decoupled Frontends**:
-  - Implement multi-source `core/metadata` (local NFO/sidecar + built-in & external HTTP providers + per-field priority profiles & locks), OpenAPI codegen for `web/shared`, and full `web/player` + `web/admin`.
-  - *Gate*: Full ingest -> play -> async metadata scrape -> field override -> re-materialize loop with zero compat adapters enabled.
-- **M4 — First-Class Emby Playback Adapter & Pluggable Plex Adapter**:
-  - Deliver ultra-thin, zero-copy `compat/emby` consumption surface (verified with real Emby clients and full playback/seek/subtitle/browse scale suite) followed by `compat/plex` local protocol adapter.
+1. **M0 — Clean Skeleton, Strict `archlint` & Pure Kernel**:
+   - Stand up the layered package DAG, strict `archlint` rules (Edge no-SQL, Core no-Compat, Kernel stdlib-only, <=40 files / <=12k LOC per package), and stdlib `kernel/{probe,cmaf,ffmpeg,ticket,idcodec}` + hardened OCI/`seccomp.amd.json`.
+2. **M1 — Normalized PG17 Schema, Homogeneous Job Queue, BlobStore & Hot CQRS**:
+   - Implement the ~24-table schema, `jobs` (`SKIP LOCKED`), `platform/blob` (write-before-commit + Mark-and-Sweep GC), `platform/storage` (`Walk`/`Stat`/`OpenRange` + `os.Root`), fast read-only scanner, normalized RBAC/revocations, and expanded sharded CQRS index (`ItemSummary`/`ItemDetail`, Euler-Tour counts).
+   - *Gate*: Outperform current 10k cold/warm scan and 50k×2k Home/Grid/Drill-down/Search CPU benchmarks.
+3. **M2 — Tiered CMAF MediaPlane, Demuxed Hybrid, Windowed Transcode & Demux-at-Edge Worker**:
+   - Implement in-process `mediaplane` + `/media/v1`, Tier 0/1/2/3 execution (including Pure-Go Video Copy + Audio-Only Transcode, 4s deterministic grid with stdout backpressure, same-session seek preemption, single-pass subtitle/font pre-extraction), `SegmentStore`, `compute_workers`, and Demux-at-Edge `goby-worker`.
+   - *Gate*: 100-concurrency continuous seek (local GPU + remote worker) with zero same-session `429`, zero orphaned FFmpeg, zero sequential pre-roll waste, and non-sticky L7 multi-node playback with zero `404`.
+4. **M3 — Extensible Metadata Engine, Complete Native APIs & Decoupled Frontends**:
+   - Implement `core/metadata` (Matcher/Work/Ordering separation, `(item, source, locale)` `MetadataPatch v1` tri-state merging, field locks, built-in + external HTTP providers behind SSRF-safe `platform/egress`), OpenAPI codegen for `web/shared`, and complete `web/player` + `web/admin`.
+   - *Gate*: Full ingest -> instant play -> async scrape -> provider priority switch -> local re-materialization -> manual field lock loop with zero compat adapters enabled.
+5. **M4 — First-Class Emby Consumption Adapter & Pluggable Plex Adapter**:
+   - Deliver zero-copy, thin `compat/emby` consumption surface verified against real Emby clients and full playback/seek/subtitle/browse scale suites, followed by `compat/plex` local protocol adapter.
