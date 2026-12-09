@@ -93,6 +93,21 @@ Verified on the same `homelab-pve` AMD Radeon Graphics (`RADV GFX1150`, `/dev/dr
 | **4K HDR10 (PQ) → Native 4K (3840×2160) H.264 8-bit SDR** | **`1,626 ms`** | **`2,264 ms`** (**`2.65×` RT**) | `h264`, `3840×2160`, `yuv420p`, `bt709`, `YAVG=154.4` |
 | **4K HLG (`arib-std-b67`) → 1080p H.264 8-bit SDR** | **`928 ms`** | **`1,249 ms`** (**`4.8×` RT**) | `h264`, `1920×1080`, `yuv420p`, `bt709`, `YAVG=131.2` |
 
+### 4C. Persistent Pre-Warmed AMD GPU Pool (`goby-gpu-helper` C11 Libav) A/B TTFS Verification
+
+Verified on `homelab-pve` (`/dev/dri/renderD128`, render GID `993`, Debian Trixie FFmpeg `7.1.6`) inside the hardened multi-stage worker OCI container (`deploy/oci/Dockerfile.worker`, `--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges:true`, `--security-opt seccomp=deploy/oci/seccomp.amd.json`, `--user 10001:10001`, zero `gcc` in runtime, **zero NAS access**) via `TestAMDGPUWarmPoolTTFSBenchmark`:
+
+- **Startup GPU Cache Pre-Warm (`WarmupGPUCaches`)**: Pre-compiled `2` pipelines (`h264_vaapi` + Vulkan `libplacebo` HDR10 BT.2390) in **`258 ms`** into `MESA_SHADER_CACHE_DIR` / `XDG_CACHE_HOME`.
+- **Single Resident GPU Context**: One `68 KB` stripped C11 `goby-gpu-helper` process (`hw_backend=vaapi`, `hw_context_warm=true`, PID `575`) served all **10 consecutive VA-API seek jobs** (`5×` 1080p→720p + `5×` 4K 10-bit HEVC→1080p) with **`0` fallbacks** and **`0` respawns**.
+
+| AMD Radeon Real Hardware A/B Workload (`5` consecutive seeks `[0s, 4s, 8s, 4s, 0s]`) | Cold Per-Seek CLI FFmpeg TTFS | Resident C11 GPU Warm Pool TTFS | Speedup / Delta |
+| --- | ---: | ---: | ---: |
+| **1080p H.264 8-bit SDR → 720p H.264 VA-API** | med **`341 ms`** (`min 324 ms`, `avg 340 ms`) | med **`247 ms`** (`min 241 ms`, `avg 246 ms`) | **`1.38×`** (**`-94 ms` / `-27.6%`**) |
+| **4K HEVC 10-bit SDR → 1080p H.264 8-bit VA-API** | med **`687 ms`** (`min 648 ms`, `avg 686 ms`) | med **`627 ms`** (`min 617 ms`, `avg 627 ms`) | **`1.10×`** (**`-61 ms` / `-8.9%`**) |
+| **4K HDR10 (PQ) Vulkan `libplacebo` → 1080p H.264 SDR** *(cold vs pre-warmed disk shader cache)* | `1,075 ms` (`wall 1,091 ms`) | **`1,035 ms`** (`wall 1,049 ms`) | **`1.04×`** (`-40 ms`) |
+
+*Note: For 4K 10-bit SDR/HDR on a 4.0s (96-frame) segment grid, ~550–950ms is raw GPU decode/tone-map/encode silicon time; the resident helper eliminates the ~61–94ms per-seek dynamic-linker / LLVM / VA-API device open overhead cleanly.*
+
 ---
 
 ## 5. Head-to-Head Benchmark: Goby Clean-Room (PG17) vs. Official Emby Server `4.10.3.0`
@@ -111,3 +126,40 @@ After the initial comparison revealed PostgreSQL CPU (`~541%`) on `/emby/Items/{
 | **Continuous Seek** (`50% Progress` + `50% Range 206`) | `3,469.7 rps` (`p50 27.30 ms`, `p99 69.95 ms`) | `11,955.8 rps` (`p50 7.81 ms`, `p99 21.07 ms`) | **`90,577.2 rps`** (`p50 0.63 ms`, `p99 5.74 ms`) | **`26.1×` RPS** (`43.3×` lower p50) |
 | **Peak CPU Utilization** | `601%` (single process) | `314%` (`goby`) + `541%` (`pg17`) | **`390%`** (`goby`) + **`0.13%`** (`pg17`) | **`-35%` peak CPU** at **`13.6× – 26.8×`** RPS |
 | **Post-Load Memory Footprint (RSS)** | `255.7 MiB` (Emby + SQLite) | `41.8 MiB` + `108.3 MiB` = `150.1 MiB` | **`47.1 MiB`** (`goby`) + `119.2 MiB` (`pg17`) = **`166.3 MiB`** | **`-35.0%` total RSS** (`goby` itself is `1/5.4` of Emby) |
+
+---
+
+## 6. Post-Hardening (P0/P1/P2) Scale Benchmarks & Real Browser E2E Gate (`test-env`)
+
+Measured on `test-env` (`12` x86_64 cores, Linux `6.12`, real `postgres:17-bookworm`, real `ffmpeg 7.1.5`, local `ext4` synthetic fixtures only, **zero NAS access**) after landing zero-clone CQRS user progress sets, lock-free incremental playstate heartbeats, TV episode bulk `UNNEST` cold scan, partial content fingerprinting (`pf1:`), durable `PGBus` Outbox, Tier 2 natural-GOP audio alignment, Tier 3 canonical `tfdt` rebasing + `delay_moov` + `master.m3u8`, and real headless Chromium + `hls.js` E2E verification:
+
+### 6A. Four Core Scale Benchmarks (`TestPG17ScaleBenchmarks`, Real 8s AV1+AAC MP4 Fixtures)
+
+| Workload (`test-env`, real PG17, `0` errors) | Initial Clean-Room Baseline | Post-Hardening (P0/P1/P2) | Delta / Notes |
+| --- | ---: | ---: | ---: |
+| **1A. 10,000-Item Mixed Cold Scan** (`2.5k` Movies + `7.5k` TV Episodes, real 8s AV1+AAC MP4 + `pf1:` fingerprint) | `10.069 s` *(1 KB stubs)* / `18.365 s` *(real 8s MP4s, pre-TV bulk)* | **`2.462 s`** (**`4,062.4 files/s`**, `native=10,000`, `fallback=0`) | **`7.46×` faster** vs row-by-row TV scan (`-86.6%` wall) |
+| **1B. 10,000-Item Warm No-Change Rescan** (`WalkStream` single-pass, `0` probes) | `0.038 s` (`259.8k files/s`) | **`0.046 s – 0.050 s`** (`~200k – 216k files/s`) | Single-pass O(N) `os.Root` streaming walk |
+| **2A. 50k-Item × 5,000-User Emby Home + Grid Mix** (`100` workers) | `18,312.9 rps` (`p50 4.54 ms`, `p99 17.84 ms`) | **`38,690.8 – 76,750.6 rps`** (`p50 0.97 – 1.97 ms`, `p99 5.57 – 10.56 ms`) | **`2.1× – 4.19×` RPS** (zero-clone CQRS user state + token cache) |
+| **2B. 50k-Item × 5,000-User Native `/api/v1/home` + CJK Search** (`100` workers) | `10,447.9 rps` (`p50 8.81 ms`) | **`13,404.2 – 13,819.9 rps`** (`p50 4.73 – 5.27 ms`) | **`+28.3% – +32.3%` RPS** |
+| **3. 100-Concurrency Pure-Go CMAF Remux Delivery** (stateless `?ticket=`, zero DB RTT) | `36,527.2 rps` (`p50 2.60 ms`) | **`42,544.0 – 43,463.8 rps`** (`p50 2.29 – 2.30 ms`, `p99 6.95 ms`) | **`+16.5% – +19.0%` RPS** |
+| **4. 100-Concurrency Continuous Seek** (`Progress` write-through + random CMAF jump) | `37,780.4 rps` (`p50 2.52 ms`, `p99 6.49 ms`, `0` err) | **`65,311.8 – 75,871.2 rps`** (`p50 0.39 – 0.44 ms`, `p99 6.74 ms`, **`0` err**) | **`+72.9% – +100.8%` RPS**, **`5.7× – 6.5×` lower p50** (`99.6 MiB` heap) |
+
+### 6B. Multi-Replica Horizontal Scaling (`TestPG17FourReplicaAndScanBottleneckProfile`, 200 Workers, Real 8s MP4s)
+
+| Replicas (`12`-core single host loopback) | Emby + Native Home (`50k×2k`) | Pure-Go CMAF Remux | Continuous Seek (`Progress` + CMAF) |
+| ---: | ---: | ---: | ---: |
+| **1 Replica** | `31,202.1 rps` (`p50 4.64 ms`) | `27,868.3 rps` (`p50 6.62 ms`) | `46,971.1 rps` (`p50 2.79 ms`, `0` err) |
+| **2 Replicas** | `30,339.9 rps` (`p50 5.12 ms`) | `39,117.1 rps` (`p50 4.35 ms`) | **`73,895.3 rps`** (`p50 2.00 ms`, `0` err) |
+| **4 Replicas** | **`32,465.4 rps`** (`p50 4.67 ms`) | **`45,167.9 rps`** (`p50 3.44 ms`) | `72,147.4 rps` (`p50 2.06 ms`, `0` err) |
+| **4-Node Concurrent `SKIP LOCKED` Cold Scan** (`10k` real 8s MP4s / `4` libs + `pf1:` fingerprint) | **`0.898 s`** (`11,132 files/s`, **`3.27×`** vs 1-node `2.937 s`) | — | — |
+
+### 6C. Real Headless Chromium + `hls.js` Playback & Timeline Continuity E2E Gate
+
+Executed via `./scripts/run-browser-playback-e2e.sh` on `test-env` (ephemeral PG17 + `goby` + built `web/player` + Playwright Chromium `1243`, **zero NAS access**):
+
+| E2E Suite (`3/3 PASS` in `12.6 s`) | Verified Invariants |
+| --- | --- |
+| **`e2e/playback-timeline.spec.ts` (Test 1 — `6.0 s`)** | Real Chromium `<video>` playback advance, forward seek (`8.5s`) & backward seek (`2.0s`) timeline continuity, `>= 5h` ticket TTL, Read-Your-Writes `resume.position_ms`, zero `/emby/` or `/admin/v1/` calls |
+| **`e2e/playback-timeline.spec.ts` (Test 2 — `5.3 s`)** | Forced Tier 3 `window_transcode` (`av1/opus`), `master.m3u8` RFC 6381 `CODECS`, random-seek `seg/2.m4s` canonical `seq=3` + `tfdt ~ 8000ms` (zero `tfdt=0` cache pollution), `delay_moov` complete `av1C`, real Chromium `hls.js` MSE playback + `8.5s` seek |
+| **`e2e/player-native.spec.ts` (`577 ms`)** | Clean-room standalone native SPA auth, library browse, detail view, `/media/v1/` CMAF delivery, zero `/emby/` or `/admin/v1/` leakage |
+

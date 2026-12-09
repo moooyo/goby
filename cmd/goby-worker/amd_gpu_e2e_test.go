@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -562,3 +564,348 @@ func TestAMDGPU4KHDRToneMapping(t *testing.T) {
 		}
 	}
 }
+
+// TestAMDGPUWarmPoolTTFSBenchmark measures apples-to-apples first-segment TTFS
+// on real AMD Radeon VA-API/Vulkan hardware comparing:
+//   - Cold per-seek CLI FFmpeg (FFmpegStreamExecutor)
+//   - Persistent pre-warmed C11 libav GPU helper pool (WarmPoolExecutor)
+//   - 4K HDR10 Vulkan libplacebo cold shader cache vs WarmupGPUCaches pre-warmed cache
+//
+// Run with GOBY_AMD_GPU_TEST=1 and GOBY_TEST_REAL_HELPER_BIN=/usr/local/bin/goby-gpu-helper.
+func TestAMDGPUWarmPoolTTFSBenchmark(t *testing.T) {
+	if os.Getenv("GOBY_AMD_GPU_TEST") != "1" {
+		t.Skip("set GOBY_AMD_GPU_TEST=1 on a Linux AMD GPU host with /dev/dri/renderD128 to run")
+	}
+	helperBin := strings.TrimSpace(os.Getenv("GOBY_TEST_REAL_HELPER_BIN"))
+	if helperBin == "" {
+		if p, err := exec.LookPath("goby-gpu-helper"); err == nil {
+			helperBin = p
+		}
+	}
+	if helperBin == "" {
+		t.Skip("set GOBY_TEST_REAL_HELPER_BIN or put goby-gpu-helper on PATH")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	ffmpegBin := strings.TrimSpace(os.Getenv("GOBY_FFMPEG"))
+	if ffmpegBin == "" {
+		ffmpegBin = "ffmpeg"
+	}
+	devicePath := strings.TrimSpace(os.Getenv("GOBY_HW_DEVICE"))
+	if devicePath == "" {
+		devicePath = "/dev/dri/renderD128"
+	}
+
+	matrix := ProbeHardware(ctx, ffmpegBin, ffmpeg.BackendVAAPI, devicePath)
+	if matrix.Backend != ffmpeg.BackendVAAPI {
+		t.Fatalf("expected VA-API hardware matrix on AMD GPU host, got %q", matrix.Backend)
+	}
+
+	tmpDir := t.TempDir()
+	src1080p := filepath.Join(tmpDir, "bench_1080p_h264.mp4")
+	src4k10bit := filepath.Join(tmpDir, "bench_4k_hevc10_sdr.mp4")
+	src4kHDR10 := filepath.Join(tmpDir, "bench_4k_hevc10_hdr10.mp4")
+
+	// Synthesize 12s 1080p H.264 8-bit SDR MP4 (faststart for clean HTTP Range seeks).
+	runFFmpegSynth(t, ctx, ffmpegBin,
+		"-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30:duration=12",
+		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=12",
+		"-vaapi_device", devicePath,
+		"-vf", "format=nv12,hwupload",
+		"-c:v", "h264_vaapi", "-g", "60",
+		"-c:a", "aac", "-b:a", "128k", "-ac", "2",
+		"-movflags", "+faststart",
+		src1080p,
+	)
+
+	// Synthesize 12s 4K HEVC 10-bit SDR MP4.
+	if matrix.SupportsEncode("hevc", 10) {
+		runFFmpegSynth(t, ctx, ffmpegBin,
+			"-f", "lavfi", "-i", "testsrc2=size=3840x2160:rate=24:duration=12",
+			"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=12",
+			"-vaapi_device", devicePath,
+			"-vf", "format=p010le,hwupload",
+			"-c:v", "hevc_vaapi", "-profile:v", "main10", "-g", "48",
+			"-c:a", "aac", "-b:a", "128k", "-ac", "2",
+			"-movflags", "+faststart",
+			src4k10bit,
+		)
+	}
+
+	// Synthesize 8s 4K HEVC 10-bit HDR10 (PQ) MP4 when Vulkan libplacebo is available.
+	if matrix.SupportsEncode("hevc", 10) && matrix.Filters.VulkanLibplacebo {
+		runFFmpegSynth(t, ctx, ffmpegBin,
+			"-f", "lavfi", "-i", "testsrc2=size=3840x2160:rate=24:duration=8",
+			"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=8",
+			"-vaapi_device", devicePath,
+			"-vf", "format=p010le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv,hwupload",
+			"-c:v", "hevc_vaapi", "-profile:v", "main10", "-g", "48",
+			"-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc", "-color_range", "tv",
+			"-c:a", "aac", "-b:a", "128k", "-ac", "2",
+			"-movflags", "+faststart",
+			src4kHDR10,
+		)
+	}
+
+	raw1080p, err := os.ReadFile(src1080p)
+	if err != nil {
+		t.Fatalf("read 1080p fixture: %v", err)
+	}
+	var raw4k []byte
+	if matrix.SupportsEncode("hevc", 10) {
+		raw4k, err = os.ReadFile(src4k10bit)
+		if err != nil {
+			t.Fatalf("read 4k fixture: %v", err)
+		}
+	}
+	var raw4kHDR []byte
+	if len(raw4k) > 0 && matrix.Filters.VulkanLibplacebo {
+		raw4kHDR, err = os.ReadFile(src4kHDR10)
+		if err != nil {
+			t.Fatalf("read 4k HDR fixture: %v", err)
+		}
+	}
+
+	fileSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/1080p.mp4":
+			http.ServeContent(w, r, "1080p.mp4", time.Unix(0, 0), bytes.NewReader(raw1080p))
+		case "/4k.mp4":
+			http.ServeContent(w, r, "4k.mp4", time.Unix(0, 0), bytes.NewReader(raw4k))
+		case "/4k_hdr10.mp4":
+			http.ServeContent(w, r, "4k_hdr10.mp4", time.Unix(0, 0), bytes.NewReader(raw4kHDR))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer fileSrv.Close()
+
+	cacheDir := filepath.Join(tmpDir, "warm-gpu-cache")
+	warmRes := WarmupGPUCaches(ctx, ffmpegBin, matrix, cacheDir)
+	_, cacheEnv, err := PrepareGPUCacheEnv(cacheDir)
+	if err != nil {
+		t.Fatalf("PrepareGPUCacheEnv: %v", err)
+	}
+	t.Logf("AMD_WARMUP_CACHES shaders_warmed=%d wall=%s cache_dir=%s",
+		warmRes.ShadersWarmed, warmRes.Duration.Round(time.Millisecond), warmRes.CacheDir)
+
+	cliExec := NewFFmpegStreamExecutor(ffmpegBin, matrix).WithEnv(cacheEnv)
+	warmPool := NewWarmPoolExecutor(WarmPoolConfig{
+		HelperBin:        helperBin,
+		PoolSize:         1,
+		MaxJobsPerHelper: 64,
+		CacheDir:         cacheDir,
+		Hardware:         matrix,
+		Fallback:         cliExec,
+	})
+	if err := warmPool.Start(ctx); err != nil {
+		t.Fatalf("WarmPoolExecutor.Start: %v", err)
+	}
+	defer func() { _ = warmPool.Close(context.Background()) }()
+
+	pids := warmPool.ActiveHelperPIDs()
+	if len(pids) != 1 || pids[0] <= 0 {
+		t.Fatalf("expected 1 resident AMD GPU helper PID, got %v", pids)
+	}
+	residentPID := pids[0]
+
+	measureTTFS := func(exec StreamExecutor, job workerwire.WindowJobHeader) (ttfs, wall time.Duration, segs int) {
+		t0 := time.Now()
+		var firstSeg bool
+		if err := exec.ExecuteWindow(ctx, job, nil, func(f workerwire.SegmentFrame) error {
+			if f.Index >= 0 && len(f.Data) > 0 {
+				if !firstSeg {
+					ttfs = time.Since(t0)
+					firstSeg = true
+				}
+				segs++
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("job %s failed: %v", job.JobID, err)
+		}
+		wall = time.Since(t0)
+		if segs == 0 {
+			t.Fatalf("job %s produced 0 media segments", job.JobID)
+		}
+		return ttfs, wall, segs
+	}
+
+	summarize := func(samples []time.Duration) (minD, medD, avgD time.Duration) {
+		cp := append([]time.Duration(nil), samples...)
+		sort.Slice(cp, func(i, j int) bool { return cp[i] < cp[j] })
+		var sum time.Duration
+		for _, d := range cp {
+			sum += d
+		}
+		return cp[0], cp[len(cp)/2], sum / time.Duration(len(cp))
+	}
+
+	seekSegs := []int{0, 1, 2, 1, 0}
+
+	// Workload 1: 1080p H.264 8-bit SDR -> 720p H.264 VA-API (5 consecutive seeks).
+	make1080Job := func(prefix string, idx, startSeg int) workerwire.WindowJobHeader {
+		return workerwire.WindowJobHeader{
+			JobID:          fmt.Sprintf("%s-1080p-%d-s%d", prefix, idx, startSeg),
+			Mode:           modeWindowCMAF,
+			InputMode:      inputModeRangeURL,
+			SourceRangeURL: fileSrv.URL + "/1080p.mp4",
+			StartSegment:   startSeg,
+			WindowSegments: 1,
+			WindowSpec: &ffmpeg.WindowTranscodeSpec{
+				Input:            fileSrv.URL + "/1080p.mp4",
+				VideoStreamIndex: 0,
+				AudioStreamIndex: 1,
+				StartMS:          int64(startSeg) * 4000,
+				DurationMS:       4000,
+				GridDurationMS:   4000,
+				VideoCodec:       "h264",
+				TargetWidth:      1280,
+				TargetHeight:     720,
+				VideoBitrateBPS:  3_000_000,
+				TargetBitDepth:   8,
+				SourceCodec:      "h264",
+				SourceBitDepth:   8,
+				SourceChroma:     "420",
+				AudioCodec:       "aac",
+				AudioChannels:    2,
+				AudioBitrateBPS:  128_000,
+				Threads:          2,
+			},
+		}
+	}
+
+	var cli1080, warm1080 []time.Duration
+	for i, seg := range seekSegs {
+		ttfs, _, _ := measureTTFS(cliExec, make1080Job("cli", i, seg))
+		cli1080 = append(cli1080, ttfs)
+	}
+	for i, seg := range seekSegs {
+		ttfs, _, _ := measureTTFS(warmPool, make1080Job("warm", i, seg))
+		warm1080 = append(warm1080, ttfs)
+	}
+	cMin, cMed, cAvg := summarize(cli1080)
+	wMin, wMed, wAvg := summarize(warm1080)
+	t.Logf("AMD_AB_1080P_TO_720P_VAAPI seeks=%d cli_ttfs(min=%s,med=%s,avg=%s) warm_ttfs(min=%s,med=%s,avg=%s) speedup_med=%.2fx delta_med=%s pid=%d stats=%+v",
+		len(seekSegs),
+		cMin.Round(time.Millisecond), cMed.Round(time.Millisecond), cAvg.Round(time.Millisecond),
+		wMin.Round(time.Millisecond), wMed.Round(time.Millisecond), wAvg.Round(time.Millisecond),
+		float64(cMed)/float64(max(wMed, time.Millisecond)),
+		(cMed - wMed).Round(time.Millisecond),
+		residentPID, warmPool.Stats(),
+	)
+
+	// Workload 2: 4K HEVC 10-bit SDR -> 1080p H.264 8-bit VA-API (5 consecutive seeks).
+	if len(raw4k) > 0 {
+		make4kJob := func(prefix string, idx, startSeg int) workerwire.WindowJobHeader {
+			return workerwire.WindowJobHeader{
+				JobID:          fmt.Sprintf("%s-4k-%d-s%d", prefix, idx, startSeg),
+				Mode:           modeWindowCMAF,
+				InputMode:      inputModeRangeURL,
+				SourceRangeURL: fileSrv.URL + "/4k.mp4",
+				StartSegment:   startSeg,
+				WindowSegments: 1,
+				WindowSpec: &ffmpeg.WindowTranscodeSpec{
+					Input:            fileSrv.URL + "/4k.mp4",
+					VideoStreamIndex: 0,
+					AudioStreamIndex: 1,
+					StartMS:          int64(startSeg) * 4000,
+					DurationMS:       4000,
+					GridDurationMS:   4000,
+					VideoCodec:       "h264",
+					TargetWidth:      1920,
+					TargetHeight:     1080,
+					VideoBitrateBPS:  8_000_000,
+					TargetBitDepth:   8,
+					SourceCodec:      "hevc",
+					SourceBitDepth:   10,
+					SourceChroma:     "420",
+					AudioCodec:       "aac",
+					AudioChannels:    2,
+					AudioBitrateBPS:  128_000,
+					Threads:          2,
+				},
+			}
+		}
+
+		var cli4k, warm4k []time.Duration
+		for i, seg := range seekSegs {
+			ttfs, _, _ := measureTTFS(cliExec, make4kJob("cli", i, seg))
+			cli4k = append(cli4k, ttfs)
+		}
+		for i, seg := range seekSegs {
+			ttfs, _, _ := measureTTFS(warmPool, make4kJob("warm", i, seg))
+			warm4k = append(warm4k, ttfs)
+		}
+		cMin4, cMed4, cAvg4 := summarize(cli4k)
+		wMin4, wMed4, wAvg4 := summarize(warm4k)
+		t.Logf("AMD_AB_4K_HEVC10_TO_1080P_VAAPI seeks=%d cli_ttfs(min=%s,med=%s,avg=%s) warm_ttfs(min=%s,med=%s,avg=%s) speedup_med=%.2fx delta_med=%s pid=%d stats=%+v",
+			len(seekSegs),
+			cMin4.Round(time.Millisecond), cMed4.Round(time.Millisecond), cAvg4.Round(time.Millisecond),
+			wMin4.Round(time.Millisecond), wMed4.Round(time.Millisecond), wAvg4.Round(time.Millisecond),
+			float64(cMed4)/float64(max(wMed4, time.Millisecond)),
+			(cMed4 - wMed4).Round(time.Millisecond),
+			residentPID, warmPool.Stats(),
+		)
+	}
+
+	st := warmPool.Stats()
+	if st.FallbackJobs != 0 || st.Respawns != 0 {
+		t.Fatalf("expected 0 fallback jobs and 0 respawns on resident AMD VA-API helper, got %+v", st)
+	}
+	if warmPool.LastHelperPID() != residentPID {
+		t.Fatalf("expected resident PID %d across all VA-API seeks, got %d", residentPID, warmPool.LastHelperPID())
+	}
+
+	// Workload 3: 4K HDR10 (PQ) Vulkan libplacebo -> 1080p H.264 SDR:
+	// Cold empty shader cache vs pre-warmed WarmupGPUCaches disk cache.
+	if len(raw4kHDR) > 0 {
+		coldCacheDir := filepath.Join(tmpDir, "cold-hdr-cache")
+		_, coldEnv, err := PrepareGPUCacheEnv(coldCacheDir)
+		if err != nil {
+			t.Fatalf("PrepareGPUCacheEnv cold: %v", err)
+		}
+		coldExec := NewFFmpegStreamExecutor(ffmpegBin, matrix).WithEnv(coldEnv)
+		makeHDRJob := func(id string) workerwire.WindowJobHeader {
+			return workerwire.WindowJobHeader{
+				JobID:          id,
+				Mode:           modeWindowCMAF,
+				InputMode:      inputModeRangeURL,
+				SourceRangeURL: fileSrv.URL + "/4k_hdr10.mp4",
+				StartSegment:   0,
+				WindowSegments: 1,
+				WindowSpec: &ffmpeg.WindowTranscodeSpec{
+					Input:            fileSrv.URL + "/4k_hdr10.mp4",
+					VideoStreamIndex: 0,
+					AudioStreamIndex: 1,
+					StartMS:          0,
+					DurationMS:       4000,
+					GridDurationMS:   4000,
+					VideoCodec:       "h264",
+					TargetWidth:      1920,
+					TargetHeight:     1080,
+					VideoBitrateBPS:  8_000_000,
+					TargetBitDepth:   8,
+					SourceCodec:      "hevc",
+					SourceBitDepth:   10,
+					SourceChroma:     "420",
+					SourceHDR:        ffmpeg.HDR10,
+					AudioCodec:       "aac",
+					AudioChannels:    2,
+					AudioBitrateBPS:  128_000,
+					Threads:          2,
+				},
+			}
+		}
+		coldTTFS, coldWall, _ := measureTTFS(coldExec, makeHDRJob("hdr10-cold-shader"))
+		warmTTFS, warmWall, _ := measureTTFS(cliExec, makeHDRJob("hdr10-warm-shader"))
+		t.Logf("AMD_AB_4K_HDR10_SHADER_CACHE cold_ttfs=%s(wall=%s) prewarmed_ttfs=%s(wall=%s) speedup=%.2fx",
+			coldTTFS.Round(time.Millisecond), coldWall.Round(time.Millisecond),
+			warmTTFS.Round(time.Millisecond), warmWall.Round(time.Millisecond),
+			float64(coldTTFS)/float64(max(warmTTFS, time.Millisecond)),
+		)
+	}
+}
+
