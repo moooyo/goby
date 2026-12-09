@@ -17,6 +17,7 @@ import (
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/compute"
 	"github.com/moooyo/goby/internal/core/metadata"
+	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/kernel/ticket"
@@ -89,36 +90,36 @@ func (a *schedulerTranscodeAdapter) EnsureSegment(ctx context.Context, req media
 	}
 
 	// Prefer true Demux-at-Edge bounded GOP window streaming from mediaplane
-	// when available; only fall back to whole-file OpenRange if neither a local
-	// POSIX path nor an internal HTTP Range URL exists.
+	// when available; otherwise fall back to local POSIX direct read or the
+	// scoped internal HTTP Range URL so FFmpeg seeks accurately. Never pipe a
+	// whole file from t=0 via OpenRange as a fake DemuxWindowReader.
 	if req.DemuxWindowReader != nil {
 		segReq.DemuxWindowReader = req.DemuxWindowReader
 		segReq.DemuxInputFormat = req.DemuxInputFormat
 		segReq.DemuxRemapped = true
 		if inputPath == "" {
-			inputPath = "pipe:0"
+			if segReq.SourceRangeURL != "" {
+				inputPath = segReq.SourceRangeURL
+			} else {
+				inputPath = "pipe:0"
+			}
 		}
-	} else if req.Backend != nil && (inputPath == "" || segReq.SourceRangeURL == "") {
-		backend := req.Backend
-		relPath := req.Asset.RelPath
-		segReq.DemuxWindowReader = func(readCtx context.Context, _, _ int64) (io.ReadCloser, error) {
-			return backend.OpenRange(readCtx, relPath, 0, 0)
-		}
-		if inputPath == "" {
-			inputPath = "pipe:0"
-		}
+	} else if inputPath == "" && segReq.SourceRangeURL != "" {
+		inputPath = segReq.SourceRangeURL
 	}
+
+	resolvedSpec := resolveTranscodeSpec(req.Spec, req.ProfileHash)
 
 	switch req.Mode {
 	case mediaplane.TranscodeModeAudioCMAF:
 		audioCodec := "aac"
 		channels := 2
-		if req.Spec != nil {
-			if req.Spec.AudioCodec != "" {
-				audioCodec = req.Spec.AudioCodec
+		if resolvedSpec != nil {
+			if resolvedSpec.AudioCodec != "" {
+				audioCodec = resolvedSpec.AudioCodec
 			}
-			if req.Spec.AudioChannels > 0 {
-				channels = req.Spec.AudioChannels
+			if resolvedSpec.AudioChannels > 0 {
+				channels = resolvedSpec.AudioChannels
 			}
 		} else if strings.Contains(strings.ToLower(req.ProfileHash), "opus") {
 			audioCodec = "opus"
@@ -141,34 +142,43 @@ func (a *schedulerTranscodeAdapter) EnsureSegment(ctx context.Context, req media
 		audioChannels := 2
 		audioIdx := req.AudioTrackIdx
 		burnSubPath := ""
+		burnSubStreamIdx := 0
+		burnSubCodec := ""
 
-		if req.Spec != nil {
-			if req.Spec.VideoCodec != "" {
-				vcodec = req.Spec.VideoCodec
+		if resolvedSpec != nil {
+			if resolvedSpec.VideoCodec != "" {
+				vcodec = resolvedSpec.VideoCodec
 			}
-			if req.Spec.AudioCodec != "" {
-				acodec = req.Spec.AudioCodec
+			if resolvedSpec.AudioCodec != "" {
+				acodec = resolvedSpec.AudioCodec
 			}
-			if req.Spec.TargetWidth > 0 {
-				w = req.Spec.TargetWidth
+			if resolvedSpec.TargetWidth > 0 {
+				w = resolvedSpec.TargetWidth
 			}
-			if req.Spec.TargetHeight > 0 {
-				h = req.Spec.TargetHeight
+			if resolvedSpec.TargetHeight > 0 {
+				h = resolvedSpec.TargetHeight
 			}
-			if req.Spec.VideoBitrateBPS > 0 {
-				bps = req.Spec.VideoBitrateBPS
+			if resolvedSpec.VideoBitrateBPS > 0 {
+				bps = resolvedSpec.VideoBitrateBPS
 			}
-			if req.Spec.AudioChannels > 0 {
-				audioChannels = req.Spec.AudioChannels
+			if resolvedSpec.AudioChannels > 0 {
+				audioChannels = resolvedSpec.AudioChannels
 			}
-			if req.Spec.TargetBitDepth > 0 {
-				targetBitDepth = req.Spec.TargetBitDepth
+			if resolvedSpec.TargetBitDepth > 0 {
+				targetBitDepth = resolvedSpec.TargetBitDepth
 			}
-			if req.Spec.SelectedAudioIdx >= 0 {
-				audioIdx = req.Spec.SelectedAudioIdx
+			if resolvedSpec.SelectedAudioIdx >= 0 {
+				audioIdx = resolvedSpec.SelectedAudioIdx
 			}
-			if req.Spec.BurnSubtitleIdx >= 0 {
-				if p, bErr := a.materializeBurnSubtitle(ctx, req.Asset.Subtitles, req.Spec.BurnSubtitleIdx); bErr == nil && p != "" {
+			if resolvedSpec.BurnSubtitleIdx >= 0 {
+				if sub, ok := findSubtitleMeta(req.Asset.Subtitles, resolvedSpec.BurnSubtitleIdx); ok && isBitmapSubtitleCodec(sub.Codec) {
+					burnSubStreamIdx = sub.Index
+					burnSubCodec = canonicalBitmapSubtitleCodec(sub.Codec)
+					// Bitmap subtitle burn-in reads the embedded subtitle track directly from the source container.
+					segReq.DemuxWindowReader = nil
+					segReq.DemuxInputFormat = ""
+					segReq.DemuxRemapped = false
+				} else if p, bErr := a.materializeBurnSubtitle(ctx, req.Asset.Subtitles, resolvedSpec.BurnSubtitleIdx); bErr == nil && p != "" {
 					burnSubPath = p
 					// Subtitle burn-in references a local materialized file on this node.
 					segReq.DemuxWindowReader = nil
@@ -182,19 +192,21 @@ func (a *schedulerTranscodeAdapter) EnsureSegment(ctx context.Context, req media
 		}
 
 		wSpec := &ffmpeg.WindowTranscodeSpec{
-			Input:            inputPath,
-			VideoStreamIndex: 0,
-			AudioStreamIndex: audioIdx,
-			StartMS:          req.StartMS,
-			GridDurationMS:   req.GridMS,
-			VideoCodec:       vcodec,
-			TargetWidth:      w,
-			TargetHeight:     h,
-			VideoBitrateBPS:  bps,
-			TargetBitDepth:   targetBitDepth,
-			AudioCodec:       acodec,
-			AudioChannels:    audioChannels,
-			BurnSubtitlePath: burnSubPath,
+			Input:                   inputPath,
+			VideoStreamIndex:        0,
+			AudioStreamIndex:        audioIdx,
+			StartMS:                 req.StartMS,
+			GridDurationMS:          req.GridMS,
+			VideoCodec:              vcodec,
+			TargetWidth:             w,
+			TargetHeight:            h,
+			VideoBitrateBPS:         bps,
+			TargetBitDepth:          targetBitDepth,
+			AudioCodec:              acodec,
+			AudioChannels:           audioChannels,
+			BurnSubtitlePath:        burnSubPath,
+			BurnSubtitleStreamIndex: burnSubStreamIdx,
+			BurnSubtitleCodec:       burnSubCodec,
 		}
 		if v := req.Asset.Video; v != nil {
 			wSpec.VideoStreamIndex = v.Index
@@ -202,6 +214,12 @@ func (a *schedulerTranscodeAdapter) EnsureSegment(ctx context.Context, req media
 			wSpec.SourceBitDepth = v.BitDepth
 			wSpec.SourceChroma = v.Chroma
 			wSpec.SourceHDR = classifySourceHDR(v.ColorTransfer, v.DVProfile)
+			wSpec.SourceInterlaced = v.Interlaced
+		}
+		if resolvedSpec != nil && !resolvedSpec.ToneMapSDR &&
+			(wSpec.SourceHDR == ffmpeg.HDR10 || wSpec.SourceHDR == ffmpeg.HDRHLG) &&
+			wSpec.TargetBitDepth >= 10 {
+			wSpec.PreserveHDR = true
 		}
 		segReq.WindowSpec = wSpec
 	default:
@@ -330,18 +348,48 @@ func (a *schedulerTranscodeAdapter) ServeProgressive(
 		container = "mp4"
 	}
 	vcodec, acodec, wPx, hPx, bps := inferTranscodeProfile(req.ProfileHash)
+	targetBitDepth := 8
+	audioChannels := 2
+	audioIdx := req.AudioTrackIdx
+	if decoded := resolveTranscodeSpec(nil, req.ProfileHash); decoded != nil {
+		if decoded.VideoCodec != "" {
+			vcodec = decoded.VideoCodec
+		}
+		if decoded.AudioCodec != "" {
+			acodec = decoded.AudioCodec
+		}
+		if decoded.TargetWidth > 0 {
+			wPx = decoded.TargetWidth
+		}
+		if decoded.TargetHeight > 0 {
+			hPx = decoded.TargetHeight
+		}
+		if decoded.VideoBitrateBPS > 0 {
+			bps = decoded.VideoBitrateBPS
+		}
+		if decoded.TargetBitDepth > 0 {
+			targetBitDepth = decoded.TargetBitDepth
+		}
+		if decoded.AudioChannels > 0 {
+			audioChannels = decoded.AudioChannels
+		}
+		if audioIdx < 0 && decoded.SelectedAudioIdx >= 0 {
+			audioIdx = decoded.SelectedAudioIdx
+		}
+	}
 	progSpec := ffmpeg.ProgressiveSpec{
 		Input:            inputPath,
 		Container:        container,
 		VideoStreamIndex: 0,
-		AudioStreamIndex: req.AudioTrackIdx,
+		AudioStreamIndex: audioIdx,
 		StartMS:          req.StartMS,
 		VideoCodec:       vcodec,
 		TargetWidth:      wPx,
 		TargetHeight:     hPx,
 		VideoBitrateBPS:  bps,
+		TargetBitDepth:   targetBitDepth,
 		AudioCodec:       acodec,
-		AudioChannels:    2,
+		AudioChannels:    audioChannels,
 	}
 	if v := req.Asset.Video; v != nil {
 		progSpec.VideoStreamIndex = v.Index
@@ -349,6 +397,7 @@ func (a *schedulerTranscodeAdapter) ServeProgressive(
 		progSpec.SourceBitDepth = v.BitDepth
 		progSpec.SourceChroma = v.Chroma
 		progSpec.SourceHDR = classifySourceHDR(v.ColorTransfer, v.DVProfile)
+		progSpec.SourceInterlaced = v.Interlaced
 	}
 	args, err := ffmpeg.BuildProgressiveArgs(progSpec)
 	if err != nil {
@@ -388,6 +437,52 @@ func (a *schedulerTranscodeAdapter) ServeProgressive(
 		return copyErr
 	}
 	return waitErr
+}
+
+func resolveTranscodeSpec(spec *mediaplane.TranscodeSpec, profileHash string) *mediaplane.TranscodeSpec {
+	if spec != nil {
+		return spec
+	}
+	decoded, ok := playback.DecodeProfileToken(strings.TrimSpace(profileHash))
+	if !ok {
+		return nil
+	}
+	return &mediaplane.TranscodeSpec{
+		VideoCodec:       decoded.VideoCodec,
+		AudioCodec:       decoded.AudioCodec,
+		TargetWidth:      decoded.TargetWidth,
+		TargetHeight:     decoded.TargetHeight,
+		VideoBitrateBPS:  decoded.VideoBitrateBPS,
+		AudioChannels:    decoded.AudioChannels,
+		TargetBitDepth:   decoded.TargetBitDepth,
+		ToneMapSDR:       decoded.ToneMapSDR,
+		SelectedAudioIdx: decoded.SelectedAudioIdx,
+		BurnSubtitleIdx:  decoded.BurnSubtitleIdx,
+	}
+}
+
+func findSubtitleMeta(subs []mediaplane.SubtitleMeta, idx int) (mediaplane.SubtitleMeta, bool) {
+	for _, sub := range subs {
+		if sub.Index == idx {
+			return sub, true
+		}
+	}
+	return mediaplane.SubtitleMeta{}, false
+}
+
+func isBitmapSubtitleCodec(codec string) bool {
+	return canonicalBitmapSubtitleCodec(codec) != ""
+}
+
+func canonicalBitmapSubtitleCodec(codec string) string {
+	switch strings.ToLower(strings.TrimSpace(codec)) {
+	case "pgs", "hdmv_pgs_subtitle", "pgssub":
+		return "pgs"
+	case "dvdsub", "dvd_subtitle", "vobsub":
+		return "dvdsub"
+	default:
+		return ""
+	}
 }
 
 func resolvePOSIXInputPath(backend storage.Backend, relPath string) (string, error) {

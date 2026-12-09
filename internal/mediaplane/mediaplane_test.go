@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/moooyo/goby/internal/core/identity"
+	"github.com/moooyo/goby/internal/core/playback"
+	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/platform/blob"
 	"github.com/moooyo/goby/internal/platform/segcache"
@@ -1309,24 +1311,8 @@ func TestServeHybridMasterSubpathAndPrefixResolution(t *testing.T) {
 	}
 }
 
-func TestTranscodeSpecCacheAndPropagation(t *testing.T) {
-	// 1. Bounded LRU eviction unit check.
-	small := newTranscodeSpecCache(2)
-	small.put("p1", TranscodeSpec{TargetWidth: 1280})
-	small.put("p2", TranscodeSpec{TargetWidth: 1920})
-	// Touch p1 so p2 becomes LRU.
-	if _, ok := small.get("p1"); !ok {
-		t.Fatal("expected p1 hit")
-	}
-	small.put("p3", TranscodeSpec{TargetWidth: 3840})
-	if _, ok := small.get("p2"); ok {
-		t.Fatal("expected p2 evicted from 2-entry LRU")
-	}
-	if s1, ok := small.get("p1"); !ok || s1.TargetWidth != 1280 {
-		t.Fatalf("expected p1 retained, got (%+v, %v)", s1, ok)
-	}
-
-	// 2. Service propagation into Tier 2 (ServeHybridAudioSegment) and Tier 3 (ServeTranscodeSegment).
+func TestTranscodeSpecStatelessDecodeAndPropagation(t *testing.T) {
+	// 1. Stateless multi-node propagation into Tier 2 (ServeHybridAudioSegment) and Tier 3 (ServeTranscodeSegment).
 	memStore, err := storage.NewMemoryBackendFromMap(map[string][]byte{
 		"movies/scope.mkv": []byte("exotic-unindexable-bytes"),
 	})
@@ -1335,7 +1321,7 @@ func TestTranscodeSpecCacheAndPropagation(t *testing.T) {
 	}
 	defer func() { _ = memStore.Close() }()
 
-	mockTC := &mockTranscodeProvider{nodeTag: "spec-node"}
+	mockTC := &mockTranscodeProvider{nodeTag: "spec-node-b"}
 	svc, err := NewService(Config{
 		Signer:     newTestSigner(t),
 		Transcoder: mockTC,
@@ -1365,7 +1351,7 @@ func TestTranscodeSpecCacheAndPropagation(t *testing.T) {
 		t.Fatalf("NewService: %v", err)
 	}
 
-	tier3Profile := "1080p-8m-h264-aac-abcdef123456"
+	// Simulate Node A encoding canonical profile tokens and Node B (fresh svc with zero local cache) serving segments.
 	tier3Spec := TranscodeSpec{
 		VideoCodec:       "h264",
 		AudioCodec:       "aac",
@@ -1378,9 +1364,20 @@ func TestTranscodeSpecCacheAndPropagation(t *testing.T) {
 		SelectedAudioIdx: 2,
 		BurnSubtitleIdx:  3,
 	}
-	svc.RegisterTranscodeSpec(tier3Profile, tier3Spec)
+	tier3Profile := playback.EncodeProfileToken(playback.ProfileSpec{
+		Label:            "1080p-8m",
+		VideoCodec:       tier3Spec.VideoCodec,
+		AudioCodec:       tier3Spec.AudioCodec,
+		TargetWidth:      tier3Spec.TargetWidth,
+		TargetHeight:     tier3Spec.TargetHeight,
+		VideoBitrateBPS:  tier3Spec.VideoBitrateBPS,
+		AudioChannels:    tier3Spec.AudioChannels,
+		TargetBitDepth:   tier3Spec.TargetBitDepth,
+		ToneMapSDR:       tier3Spec.ToneMapSDR,
+		SelectedAudioIdx: tier3Spec.SelectedAudioIdx,
+		BurnSubtitleIdx:  tier3Spec.BurnSubtitleIdx,
+	})
 
-	tier2Profile := "hybrid-h264-opus-fedcba654321"
 	tier2Spec := TranscodeSpec{
 		VideoCodec:       "h264",
 		AudioCodec:       "opus",
@@ -1391,20 +1388,31 @@ func TestTranscodeSpecCacheAndPropagation(t *testing.T) {
 		SelectedAudioIdx: 1,
 		BurnSubtitleIdx:  -1,
 	}
-	svc.RegisterTranscodeSpec(tier2Profile, tier2Spec)
+	tier2Profile := playback.EncodeProfileToken(playback.ProfileSpec{
+		Label:            "hybrid",
+		VideoCodec:       tier2Spec.VideoCodec,
+		AudioCodec:       tier2Spec.AudioCodec,
+		TargetWidth:      tier2Spec.TargetWidth,
+		TargetHeight:     tier2Spec.TargetHeight,
+		AudioChannels:    tier2Spec.AudioChannels,
+		TargetBitDepth:   tier2Spec.TargetBitDepth,
+		SelectedAudioIdx: tier2Spec.SelectedAudioIdx,
+		BurnSubtitleIdx:  tier2Spec.BurnSubtitleIdx,
+	})
 
-	// Concurrent Register/Lookup race stress check.
+	// Concurrent Lookup race stress check.
 	var wg sync.WaitGroup
-	for g := range 8 {
+	for range 8 {
 		wg.Add(1)
-		go func(id int) {
+		go func() {
 			defer wg.Done()
-			for i := range 32 {
-				k := fmt.Sprintf("race-prof-%d-%d", id, i)
-				svc.RegisterTranscodeSpec(k, TranscodeSpec{TargetWidth: 1920, TargetHeight: 800})
-				_, _ = svc.LookupTranscodeSpec(k)
+			for range 32 {
+				got, ok := svc.LookupTranscodeSpec(tier3Profile)
+				if !ok || got != tier3Spec {
+					t.Errorf("concurrent LookupTranscodeSpec mismatch: got (%+v, %v)", got, ok)
+				}
 			}
-		}(g)
+		}()
 	}
 	wg.Wait()
 
@@ -1509,14 +1517,28 @@ func TestDemuxWindowReaderBoundedGOPStream(t *testing.T) {
 		t.Fatalf("expected DemuxWindowReader + DemuxInputFormat=mp4 for indexable MP4, got reader=%v fmt=%q", calls[0].DemuxWindowReader != nil, calls[0].DemuxInputFormat)
 	}
 
-	rc, err := calls[0].DemuxWindowReader(context.Background(), 8000, 4000)
+	rc, preRollMS, err := calls[0].DemuxWindowReader(context.Background(), 8000, 4000)
 	if err != nil {
 		t.Fatalf("DemuxWindowReader [8000, 4000): %v", err)
+	}
+	if preRollMS != 0 {
+		t.Fatalf("expected preRollMS=0 on GOP boundary 8000ms, got %d", preRollMS)
 	}
 	muxedWindow, err := io.ReadAll(rc)
 	_ = rc.Close()
 	if err != nil {
 		t.Fatalf("ReadAll muxed window: %v", err)
+	}
+
+	// Verify mid-GOP startMS computes exact positive PreRollMS = startMS - selected[0].StartMS.
+	midRC, midPreRollMS, err := calls[0].DemuxWindowReader(context.Background(), 9500, 4000)
+	if err != nil {
+		t.Fatalf("DemuxWindowReader [9500, 4000): %v", err)
+	}
+	_, _ = io.ReadAll(midRC)
+	_ = midRC.Close()
+	if midPreRollMS != 1500 {
+		t.Fatalf("expected mid-GOP preRollMS=1500 (9500 - 8000), got %d", midPreRollMS)
 	}
 
 	boxes := collectTopLevelMP4Boxes(muxedWindow)
@@ -1543,9 +1565,12 @@ func TestDemuxWindowReaderBoundedGOPStream(t *testing.T) {
 	if audioReq.DemuxWindowReader == nil || audioReq.DemuxInputFormat != "mp4" {
 		t.Fatalf("expected audio DemuxWindowReader + mp4 format, got reader=%v fmt=%q", audioReq.DemuxWindowReader != nil, audioReq.DemuxInputFormat)
 	}
-	arc, err := audioReq.DemuxWindowReader(context.Background(), 8000, 4000)
+	arc, audioPreRollMS, err := audioReq.DemuxWindowReader(context.Background(), 8000, 4000)
 	if err != nil {
 		t.Fatalf("audio DemuxWindowReader: %v", err)
+	}
+	if audioPreRollMS != 0 {
+		t.Fatalf("expected audio preRollMS=0 on GOP boundary 8000ms, got %d", audioPreRollMS)
 	}
 	audioWindow, err := io.ReadAll(arc)
 	_ = arc.Close()
@@ -1574,12 +1599,15 @@ func TestDemuxWindowReaderBoundedGOPStream(t *testing.T) {
 	}
 
 	// 4. Embedded subtitle burn-in -> DemuxWindowReader must be nil so FFmpeg can read embedded subtitle stream.
-	burnProfile := "1080p-8m-h264-aac-burnsub"
-	svc.RegisterTranscodeSpec(burnProfile, TranscodeSpec{
+	burnProfile := playback.EncodeProfileToken(playback.ProfileSpec{
+		Label:            "720p-3m",
 		VideoCodec:       "h264",
 		AudioCodec:       "aac",
 		TargetWidth:      1280,
 		TargetHeight:     720,
+		VideoBitrateBPS:  3_000_000,
+		AudioChannels:    2,
+		TargetBitDepth:   8,
 		SelectedAudioIdx: 1,
 		BurnSubtitleIdx:  2,
 	})
@@ -1603,7 +1631,7 @@ func TestDemuxWindowReaderBoundedGOPStream(t *testing.T) {
 
 	// 6. Direct openDemuxWindowStream cancellation safety check.
 	cancelCtx, cancel := context.WithCancel(context.Background())
-	streamRC, err := svc.openDemuxWindowStream(cancelCtx, AssetMeta{
+	streamRC, _, err := svc.openDemuxWindowStream(cancelCtx, AssetMeta{
 		AssetID:       501,
 		RelPath:       "movies/4gop.mp4",
 		Container:     "mp4",
@@ -2311,8 +2339,8 @@ func TestServeTranscodeMasterMultiRungABRLadder(t *testing.T) {
 		t.Fatalf("MintAssetTicket: %v", err)
 	}
 
-	const primaryProfile = "1080p-8m-hevc-opus-10bit-deadbeefcafe"
-	primarySpec := TranscodeSpec{
+	primarySpec := playback.ProfileSpec{
+		Label:            "1080p-8m",
 		VideoCodec:       "hevc",
 		AudioCodec:       "opus",
 		TargetWidth:      1920,
@@ -2324,7 +2352,7 @@ func TestServeTranscodeMasterMultiRungABRLadder(t *testing.T) {
 		SelectedAudioIdx: 2,
 		BurnSubtitleIdx:  -1,
 	}
-	svc.RegisterTranscodeSpec(primaryProfile, primarySpec)
+	primaryProfile := playback.EncodeProfileToken(primarySpec)
 
 	handler := svc.Handler()
 	reqURL := fmt.Sprintf("/media/v1/assets/701/transcode/%s/master.m3u8?ticket=%s", primaryProfile, tok)
@@ -2344,12 +2372,12 @@ func TestServeTranscodeMasterMultiRungABRLadder(t *testing.T) {
 		t.Fatalf("expected 4 ABR variants (primary + 1080p-4m, 720p-3m, 480p-1500k), got %d:\n%s", len(variants), body)
 	}
 
-	wantCodecs := `CODECS="hvc1.2.4.L120.B0,opus"`
+	wantPrimaryCodecs := `CODECS="hvc1.2.4.L120.B0,opus"`
 
 	// Variant 0 must be the planned primary rendition at relative "main.m3u8".
 	if !strings.Contains(variants[0].streamInf, "BANDWIDTH=8000000") ||
 		!strings.Contains(variants[0].streamInf, "RESOLUTION=1920x800") ||
-		!strings.Contains(variants[0].streamInf, wantCodecs) {
+		!strings.Contains(variants[0].streamInf, wantPrimaryCodecs) {
 		t.Fatalf("unexpected primary STREAM-INF: %s", variants[0].streamInf)
 	}
 	if variants[0].uri != "main.m3u8?ticket="+tok {
@@ -2357,14 +2385,33 @@ func TestServeTranscodeMasterMultiRungABRLadder(t *testing.T) {
 	}
 
 	wantLower := []struct {
-		rungPrefix string
+		rungToken  string
+		wantCodecs string
 		bps        int64
 		width      int
 		height     int
 	}{
-		{rungPrefix: "1080p-4m-hevc-opus-10bit-abr-", bps: 4_000_000, width: 1920, height: 800},
-		{rungPrefix: "720p-3m-hevc-opus-10bit-abr-", bps: 3_000_000, width: 1280, height: 534},
-		{rungPrefix: "480p-1500k-hevc-opus-10bit-abr-", bps: 1_500_000, width: 854, height: 356},
+		{
+			rungToken:  "1080p-hevc-opus-1920x800-b4000-c6-d10-tm1-a2-sn",
+			wantCodecs: `CODECS="hvc1.2.4.L120.B0,opus"`,
+			bps:        4_000_000,
+			width:      1920,
+			height:     800,
+		},
+		{
+			rungToken:  "720p-hevc-opus-1280x534-b3000-c6-d10-tm1-a2-sn",
+			wantCodecs: `CODECS="hvc1.2.4.L93.B0,opus"`,
+			bps:        3_000_000,
+			width:      1280,
+			height:     534,
+		},
+		{
+			rungToken:  "480p-hevc-opus-854x356-b1500-c6-d10-tm1-a2-sn",
+			wantCodecs: `CODECS="hvc1.2.4.L90.B0,opus"`,
+			bps:        1_500_000,
+			width:      854,
+			height:     356,
+		},
 	}
 
 	for i, want := range wantLower {
@@ -2373,8 +2420,8 @@ func TestServeTranscodeMasterMultiRungABRLadder(t *testing.T) {
 		wantRes := fmt.Sprintf("RESOLUTION=%dx%d", want.width, want.height)
 		if !strings.Contains(v.streamInf, wantBW) ||
 			!strings.Contains(v.streamInf, wantRes) ||
-			!strings.Contains(v.streamInf, wantCodecs) {
-			t.Fatalf("variant %d STREAM-INF = %q, want %s %s %s", i+1, v.streamInf, wantBW, wantRes, wantCodecs)
+			!strings.Contains(v.streamInf, want.wantCodecs) {
+			t.Fatalf("variant %d STREAM-INF = %q, want %s %s %s", i+1, v.streamInf, wantBW, wantRes, want.wantCodecs)
 		}
 		pathPart, queryPart, ok := strings.Cut(v.uri, "?")
 		if !ok || queryPart != "ticket="+tok {
@@ -2385,24 +2432,24 @@ func TestServeTranscodeMasterMultiRungABRLadder(t *testing.T) {
 			t.Fatalf("variant %d URI %q missing expected asset prefix", i+1, v.uri)
 		}
 		rungProfile, ok := strings.CutSuffix(rest, "/main.m3u8")
-		if !ok || !strings.HasPrefix(rungProfile, want.rungPrefix) {
-			t.Fatalf("variant %d rungProfile = %q, want prefix %q", i+1, rungProfile, want.rungPrefix)
+		if !ok || rungProfile != want.rungToken {
+			t.Fatalf("variant %d rungProfile = %q, want %q", i+1, rungProfile, want.rungToken)
 		}
 		if !isValidProfileHash(rungProfile) {
 			t.Fatalf("variant %d rungProfile %q fails isValidProfileHash", i+1, rungProfile)
 		}
 
-		// Verify auto-registered TranscodeSpec matches exact aspect-ratio & codec settings.
+		// Verify stateless LookupTranscodeSpec on any node decodes exact aspect-ratio & codec settings.
 		regSpec, found := svc.LookupTranscodeSpec(rungProfile)
 		if !found {
-			t.Fatalf("expected auto-registered TranscodeSpec for %q", rungProfile)
+			t.Fatalf("expected stateless TranscodeSpec decode for %q", rungProfile)
 		}
 		if regSpec.VideoCodec != "hevc" || regSpec.AudioCodec != "opus" ||
 			regSpec.TargetWidth != want.width || regSpec.TargetHeight != want.height ||
 			regSpec.VideoBitrateBPS != want.bps || regSpec.AudioChannels != 6 ||
 			regSpec.TargetBitDepth != 10 || !regSpec.ToneMapSDR ||
 			regSpec.SelectedAudioIdx != 2 || regSpec.BurnSubtitleIdx != -1 {
-			t.Fatalf("unexpected auto-registered TranscodeSpec for %q: %+v", rungProfile, regSpec)
+			t.Fatalf("unexpected stateless TranscodeSpec for %q: %+v", rungProfile, regSpec)
 		}
 
 		// Verify sibling variant playlist is immediately servable with the same asset ticket.
@@ -2449,8 +2496,8 @@ func TestServeTranscodeMasterSingleVariantForBurnInAndLowestRung(t *testing.T) {
 	}
 
 	t.Run("burn_in_subtitle_emits_single_variant", func(t *testing.T) {
-		const burnProfile = "1080p-8m-h264-aac-burnsub01"
-		svc.RegisterTranscodeSpec(burnProfile, TranscodeSpec{
+		burnProfile := playback.EncodeProfileToken(playback.ProfileSpec{
+			Label:            "1080p-8m",
 			VideoCodec:       "h264",
 			AudioCodec:       "aac",
 			TargetWidth:      1920,
@@ -2477,8 +2524,8 @@ func TestServeTranscodeMasterSingleVariantForBurnInAndLowestRung(t *testing.T) {
 	})
 
 	t.Run("lowest_rung_emits_single_variant", func(t *testing.T) {
-		const lowProfile = "480p-1500k-h264-aac-low01"
-		svc.RegisterTranscodeSpec(lowProfile, TranscodeSpec{
+		lowProfile := playback.EncodeProfileToken(playback.ProfileSpec{
+			Label:            "480p-1500k",
 			VideoCodec:       "h264",
 			AudioCodec:       "aac",
 			TargetWidth:      854,
@@ -2536,8 +2583,8 @@ func TestServeTranscodeMasterABRForwardedPrefixAndSubpath(t *testing.T) {
 		t.Fatalf("NewService: %v", err)
 	}
 
-	const profile = "1080p-8m-h264-aac-proxy01"
-	svc.RegisterTranscodeSpec(profile, TranscodeSpec{
+	profile := playback.EncodeProfileToken(playback.ProfileSpec{
+		Label:            "1080p-8m",
 		VideoCodec:       "h264",
 		AudioCodec:       "aac",
 		TargetWidth:      1920,
@@ -2607,5 +2654,293 @@ func TestServeTranscodeMasterABRForwardedPrefixAndSubpath(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestServeTranscodeMasterABRRungsMatchPlaybackPlanAndPerRungCodecs(t *testing.T) {
+	memStore, err := storage.NewMemoryBackendFromMap(map[string][]byte{
+		"movies/4k-scope.mkv": []byte("synthetic-4k-scope"),
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer func() { _ = memStore.Close() }()
+
+	svc, err := NewService(Config{
+		Signer: newTestSigner(t),
+		Assets: &mapAssetResolver{
+			assets: map[int64]AssetMeta{
+				710: {
+					AssetID:       710,
+					LibraryID:     1,
+					RelPath:       "movies/4k-scope.mkv",
+					FileSize:      18,
+					Container:     "mkv",
+					DurationMS:    60_000,
+					MediaRevision: 1,
+					Video:         &VideoTrackMeta{Index: 0, Codec: "hevc", Width: 3840, Height: 1600, BitDepth: 10},
+					AudioTracks:   []TrackMeta{{Index: 1, Codec: "truehd", Channels: 8, IsDefault: true}},
+				},
+			},
+			backend: memStore,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	assetDesc := playback.AssetDescriptor{
+		AssetID:       710,
+		MediaRevision: 1,
+		Container:     "mkv",
+		DurationMS:    60_000,
+		BitrateBPS:    50_000_000,
+		Video:         &playback.VideoStream{Index: 0, Codec: "hevc", Width: 3840, Height: 1600, BitDepth: 10, HDR: true},
+		AudioStreams:  []playback.AudioStream{{Index: 1, Codec: "truehd", Channels: 8, IsDefault: true}},
+	}
+
+	// User A starts at 2160p H.264 8-bit SDR tone-map -> ServeTranscodeMaster emits 1080p-8m, 1080p-4m, 720p-3m, 480p-1500k.
+	plan2160, err := playback.Plan(playback.PlanRequest{
+		Asset: assetDesc,
+		Client: playback.ClientCapability{
+			Containers:       []string{"mp4"},
+			VideoCodecs:      []string{"h264"},
+			AudioCodecs:      []string{"aac"},
+			MaxWidth:         3840,
+			MaxHeight:        2160,
+			MaxBitrateBPS:    25_000_000,
+			MaxAudioChannels: 2,
+		},
+		AllowTranscode: true,
+	})
+	if err != nil || plan2160.Tier != playback.TierWindowTranscode {
+		t.Fatalf("plan2160 = (%+v, %v)", plan2160, err)
+	}
+
+	// User B starts directly capped at 720p/3M -> MUST match the EXACT 720p ABR rung token from User A's master.m3u8!
+	plan720, err := playback.Plan(playback.PlanRequest{
+		Asset: assetDesc,
+		Client: playback.ClientCapability{
+			Containers:       []string{"mp4"},
+			VideoCodecs:      []string{"h264"},
+			AudioCodecs:      []string{"aac"},
+			MaxWidth:         1280,
+			MaxHeight:        720,
+			MaxBitrateBPS:    3_000_000,
+			MaxAudioChannels: 2,
+		},
+		AllowTranscode: true,
+	})
+	if err != nil || plan720.Tier != playback.TierWindowTranscode {
+		t.Fatalf("plan720 = (%+v, %v)", plan720, err)
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/media/v1/assets/710/transcode/"+plan2160.ProfileHash+"/master.m3u8?ticket=tok1", nil)
+	if err := svc.ServeTranscodeMaster(context.Background(), rec, req, 710, plan2160.ProfileHash, "ticket=tok1"); err != nil {
+		t.Fatalf("ServeTranscodeMaster: %v", err)
+	}
+	variants := parseMasterVariants(rec.Body.String())
+	if len(variants) != 5 {
+		t.Fatalf("expected 5 ABR variants (2160p + 4 lower rungs), got %d:\n%s", len(variants), rec.Body.String())
+	}
+
+	// Verify per-rung H.264 RFC 6381 levels: 4K=5.1 (33), 1080p=4.0 (28), 720p=3.1 (1F), 480p=3.0 (1E).
+	wantH264Codecs := []string{
+		`CODECS="avc1.640033,mp4a.40.2"`,
+		`CODECS="avc1.640028,mp4a.40.2"`,
+		`CODECS="avc1.640028,mp4a.40.2"`,
+		`CODECS="avc1.64001F,mp4a.40.2"`,
+		`CODECS="avc1.64001E,mp4a.40.2"`,
+	}
+	for i, want := range wantH264Codecs {
+		if !strings.Contains(variants[i].streamInf, want) {
+			t.Fatalf("variant %d STREAM-INF = %q, want %s", i, variants[i].streamInf, want)
+		}
+	}
+
+	// Verify 720p ABR rung URI contains plan720.ProfileHash verbatim for cross-user segcache sharing!
+	want720URI := fmt.Sprintf("/media/v1/assets/710/transcode/%s/main.m3u8?ticket=tok1", plan720.ProfileHash)
+	if variants[3].uri != want720URI {
+		t.Fatalf("720p ABR rung URI = %q, want %q (must match playback.Plan)", variants[3].uri, want720URI)
+	}
+
+	// Verify AV1 per-rung RFC 6381 levels across 4K, 1080p, 720p, 480p.
+	if got := buildTranscodeRFC6381Codecs("av1", "opus", 3840, 2160, 10, true); got != "av01.0.12M.10,opus" {
+		t.Fatalf("4K AV1 10-bit CODECS = %q, want av01.0.12M.10,opus", got)
+	}
+	if got := buildTranscodeRFC6381Codecs("av1", "aac", 1920, 1080, 8, true); got != "av01.0.08M.08,mp4a.40.2" {
+		t.Fatalf("1080p AV1 8-bit CODECS = %q, want av01.0.08M.08,mp4a.40.2", got)
+	}
+	if got := buildTranscodeRFC6381Codecs("av1", "aac", 1280, 720, 8, false); got != "av01.0.05M.08" {
+		t.Fatalf("720p AV1 video-only CODECS = %q, want av01.0.05M.08", got)
+	}
+	if got := buildTranscodeRFC6381Codecs("av1", "aac", 854, 480, 8, false); got != "av01.0.04M.08" {
+		t.Fatalf("480p AV1 video-only CODECS = %q, want av01.0.04M.08", got)
+	}
+}
+
+func TestResolveVideoTrackIndexPrefersAssetVideoIndex(t *testing.T) {
+	// Video at track index 2 (e.g. audio at 0, cover art at 1) must be honored directly.
+	asset := AssetMeta{
+		Video:       &VideoTrackMeta{Index: 2, Codec: "h264"},
+		AudioTracks: []TrackMeta{{Index: 0, Codec: "aac"}},
+		Subtitles:   []SubtitleMeta{{Index: 3, Codec: "srt"}},
+	}
+	if got := resolveVideoTrackIndex(asset); got != 2 {
+		t.Fatalf("resolveVideoTrackIndex = %d, want 2", got)
+	}
+
+	// Fallback when AssetMeta.Video is nil scans for first unused index.
+	noVideoMeta := AssetMeta{
+		AudioTracks: []TrackMeta{{Index: 0, Codec: "aac"}},
+		Subtitles:   []SubtitleMeta{{Index: 1, Codec: "srt"}},
+	}
+	if got := resolveVideoTrackIndex(noVideoMeta); got != 2 {
+		t.Fatalf("resolveVideoTrackIndex(nil Video) = %d, want 2", got)
+	}
+}
+
+func TestTier1AndTier2RuntimeFallbackOnErrUnsupported(t *testing.T) {
+	// Exotic/corrupt MKV bytes trigger cmaf.ErrUnsupported during pure-Go CMAF indexing.
+	memStore, err := storage.NewMemoryBackendFromMap(map[string][]byte{
+		"movies/no-cues.mkv": []byte("not-a-valid-cmaf-indexable-container-payload"),
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer func() { _ = memStore.Close() }()
+
+	asset := AssetMeta{
+		AssetID:       720,
+		LibraryID:     1,
+		RelPath:       "movies/no-cues.mkv",
+		FileSize:      44,
+		Container:     "mkv",
+		DurationMS:    10_000,
+		MediaRevision: 1,
+		Video:         &VideoTrackMeta{Index: 0, Codec: "hevc", Width: 1920, Height: 800, BitDepth: 10, ColorTransfer: "smpte2084"},
+		AudioTracks:   []TrackMeta{{Index: 1, Codec: "truehd", Channels: 8, IsDefault: true}},
+	}
+	resolver := &mapAssetResolver{
+		assets:  map[int64]AssetMeta{720: asset},
+		backend: memStore,
+	}
+
+	// 1. With Transcoder == nil: Tier 1 & Tier 2 must return cmaf.ErrUnsupported (HTTP 422).
+	svcNoTC, err := NewService(Config{
+		Signer:         newTestSigner(t),
+		Assets:         resolver,
+		GridDurationMS: 2000,
+	})
+	if err != nil {
+		t.Fatalf("NewService(noTC): %v", err)
+	}
+	tokNoTC, _, err := svcNoTC.MintAssetTicket(ticket.Claims{UserID: 1, SessionID: 1, AssetID: 720, MediaRevision: 1}, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("MintAssetTicket(noTC): %v", err)
+	}
+	hNoTC := svcNoTC.Handler()
+	for _, p := range []string{
+		fmt.Sprintf("/media/v1/assets/720/remux/master.m3u8?ticket=%s", tokNoTC),
+		fmt.Sprintf("/media/v1/assets/720/remux/video/main.m3u8?ticket=%s", tokNoTC),
+		fmt.Sprintf("/media/v1/assets/720/hybrid/hybrid-hevc-aac-1920x800-b0-c2-d10-tm0-a1-sn/master.m3u8?ticket=%s", tokNoTC),
+		fmt.Sprintf("/media/v1/assets/720/hybrid/hybrid-hevc-aac-1920x800-b0-c2-d10-tm0-a1-sn/audio/audio-1/main.m3u8?ticket=%s", tokNoTC),
+	} {
+		rec := httptest.NewRecorder()
+		hNoTC.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		if rec.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("GET %s without transcoder: status=%d, want 422 (body=%s)", p, rec.Code, rec.Body.String())
+		}
+	}
+	if err := svcNoTC.ServeRemuxPlaylist(context.Background(), httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil), 720, "video", "ticket=t"); !errors.Is(err, cmaf.ErrUnsupported) {
+		t.Fatalf("ServeRemuxPlaylist without transcoder: err=%v, want cmaf.ErrUnsupported", err)
+	}
+
+	// 2. With Transcoder != nil: Tier 1 master/playlist & Tier 2 master seamlessly fall back to Tier 3
+	//    and all emitted /media/v1/assets/720/transcode/... URLs authorize cleanly with the SAME ticket.
+	mockTC := &mockTranscodeProvider{nodeTag: "fallback-node"}
+	svcTC, err := NewService(Config{
+		Signer:         newTestSigner(t),
+		Assets:         resolver,
+		Transcoder:     mockTC,
+		GridDurationMS: 2000,
+	})
+	if err != nil {
+		t.Fatalf("NewService(withTC): %v", err)
+	}
+	tok, _, err := svcTC.MintAssetTicket(ticket.Claims{UserID: 1, SessionID: 2, AssetID: 720, MediaRevision: 1}, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("MintAssetTicket: %v", err)
+	}
+	hTC := svcTC.Handler()
+
+	// 2a. Tier 1 remux/master.m3u8 -> Tier 3 master.m3u8 -> follow variant URI -> follow seg/0.m4s (all HTTP 200!).
+	remuxMasterRec := httptest.NewRecorder()
+	hTC.ServeHTTP(remuxMasterRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/media/v1/assets/720/remux/master.m3u8?ticket=%s", tok), nil))
+	if remuxMasterRec.Code != http.StatusOK {
+		t.Fatalf("GET remux/master.m3u8 fallback status=%d body=%s", remuxMasterRec.Code, remuxMasterRec.Body.String())
+	}
+	if remuxMasterRec.Header().Get("X-Goby-Fallback-Tier") != string(playback.TierWindowTranscode) {
+		t.Fatalf("expected X-Goby-Fallback-Tier=window_transcode, got %q", remuxMasterRec.Header().Get("X-Goby-Fallback-Tier"))
+	}
+	variants := parseMasterVariants(remuxMasterRec.Body.String())
+	if len(variants) == 0 || !strings.HasPrefix(variants[0].uri, "/media/v1/assets/720/transcode/") {
+		t.Fatalf("expected Tier 3 fallback master variant under /media/v1/assets/720/transcode/, got %+v", variants)
+	}
+	// Follow the primary fallback variant playlist using the exact same ticket.
+	varRec := httptest.NewRecorder()
+	hTC.ServeHTTP(varRec, httptest.NewRequest(http.MethodGet, variants[0].uri, nil))
+	if varRec.Code != http.StatusOK || !strings.Contains(varRec.Body.String(), "#EXT-X-TARGETDURATION:2") {
+		t.Fatalf("GET fallback variant %q status=%d body=%s", variants[0].uri, varRec.Code, varRec.Body.String())
+	}
+
+	// 2b. Tier 1 remux/video/main.m3u8 -> Tier 3 deterministic-grid playlist with absolute transcode init/seg URIs.
+	remuxPlRec := httptest.NewRecorder()
+	hTC.ServeHTTP(remuxPlRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/media/v1/assets/720/remux/video/main.m3u8?ticket=%s", tok), nil))
+	if remuxPlRec.Code != http.StatusOK {
+		t.Fatalf("GET remux/video/main.m3u8 fallback status=%d body=%s", remuxPlRec.Code, remuxPlRec.Body.String())
+	}
+	plBody := remuxPlRec.Body.String()
+	if !strings.Contains(plBody, "/media/v1/assets/720/transcode/") || !strings.Contains(plBody, "#EXT-X-TARGETDURATION:2") {
+		t.Fatalf("unexpected fallback remux playlist:\n%s", plBody)
+	}
+	// Extract first segment URI and verify it authorizes and serves HTTP 200 via the same ticket!
+	var firstSegURI string
+	for line := range strings.SplitSeq(plBody, "\n") {
+		if strings.HasPrefix(line, "/media/v1/assets/720/transcode/") && strings.Contains(line, "/seg/0.m4s") {
+			firstSegURI = strings.TrimSpace(line)
+			break
+		}
+	}
+	if firstSegURI == "" {
+		t.Fatalf("fallback remux playlist missing seg/0.m4s URI:\n%s", plBody)
+	}
+	segRec := httptest.NewRecorder()
+	hTC.ServeHTTP(segRec, httptest.NewRequest(http.MethodGet, firstSegURI, nil))
+	if segRec.Code != http.StatusOK {
+		t.Fatalf("GET fallback segment %q status=%d body=%s", firstSegURI, segRec.Code, segRec.Body.String())
+	}
+
+	// 2c. Tier 2 hybrid/{profile}/master.m3u8 -> Tier 3 master preserving opus audio codec from hybrid profile.
+	hybridProfile := playback.EncodeProfileToken(playback.ProfileSpec{
+		Label:            "hybrid",
+		VideoCodec:       "hevc",
+		AudioCodec:       "opus",
+		TargetWidth:      1920,
+		TargetHeight:     800,
+		AudioChannels:    2,
+		TargetBitDepth:   10,
+		SelectedAudioIdx: 1,
+		BurnSubtitleIdx:  -1,
+	})
+	hybRec := httptest.NewRecorder()
+	hTC.ServeHTTP(hybRec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/media/v1/assets/720/hybrid/%s/master.m3u8?ticket=%s", hybridProfile, tok), nil))
+	if hybRec.Code != http.StatusOK {
+		t.Fatalf("GET hybrid master fallback status=%d body=%s", hybRec.Code, hybRec.Body.String())
+	}
+	hybVariants := parseMasterVariants(hybRec.Body.String())
+	if len(hybVariants) == 0 || !strings.Contains(hybVariants[0].uri, "-h264-opus-1920x800-") {
+		t.Fatalf("expected hybrid fallback to preserve opus audio and 1920x800 aspect ratio, got %+v", hybVariants)
 	}
 }

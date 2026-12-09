@@ -69,9 +69,10 @@ type SegmentRequest struct {
 	AudioSpec  *ffmpeg.AudioTranscodeSpec
 
 	// DemuxWindowReader optionally supplies a Demux-at-Edge container chunk stream
-	// for mainstream (~95%) indexable containers (MP4/MKV). When nil, runners fall
-	// back to local direct-read or SourceRangeURL for ~5% exotic containers.
-	DemuxWindowReader func(ctx context.Context, startMS int64, windowMS int64) (io.ReadCloser, error)
+	// for mainstream (~95%) indexable containers (MP4/MKV), returning the reader
+	// and exact keyframe preRollMS before startMS. When nil, runners fall back
+	// to local direct-read or SourceRangeURL for ~5% exotic containers.
+	DemuxWindowReader func(ctx context.Context, startMS int64, windowMS int64) (rc io.ReadCloser, preRollMS int64, err error)
 
 	// DemuxInputFormat optionally specifies the FFmpeg input format (e.g. "mp4")
 	// used strictly when DemuxWindowReader streams into pipe:0.

@@ -398,6 +398,8 @@ func (a *Adapter) planUniversalTranscode(
 		PreferredSubIdx:   prefSub,
 		UserMaxBitrateBPS: principal.User.MaxBitrateBPS,
 		AllowTranscode:    principal.User.AllowTranscode,
+		ServerVideoCodecs: a.cfg.ServerVideoCodecs,
+		GridDurationMS:    a.cfg.GridDurationMS,
 	})
 	if err != nil {
 		return nil, catalog.MediaAsset{}, playback.MediaPlan{}, fmt.Errorf("%w: %v", errTranscodeDisallowed, err)
@@ -412,24 +414,6 @@ func (a *Adapter) planUniversalTranscode(
 		time.Since(planStart),
 		a.now(),
 	))
-	if a.cfg.MediaPlane != nil && (plan.Tier == playback.TierDemuxedHybrid || plan.Tier == playback.TierWindowTranscode) {
-		burnSubIdx := -1
-		if plan.SubtitleDelivery == playback.SubtitleBurnIn {
-			burnSubIdx = plan.SelectedSubIdx
-		}
-		a.cfg.MediaPlane.RegisterTranscodeSpec(plan.ProfileHash, mediaplane.TranscodeSpec{
-			VideoCodec:       plan.TargetVideoCodec,
-			AudioCodec:       plan.TargetAudioCodec,
-			TargetWidth:      plan.TargetWidth,
-			TargetHeight:     plan.TargetHeight,
-			VideoBitrateBPS:  plan.TargetBitrateBPS,
-			AudioChannels:    plan.TargetChannels,
-			TargetBitDepth:   plan.TargetBitDepth,
-			ToneMapSDR:       plan.ToneMapSDR,
-			SelectedAudioIdx: plan.SelectedAudioIdx,
-			BurnSubtitleIdx:  burnSubIdx,
-		})
-	}
 	return detail, asset, plan, nil
 }
 
@@ -481,6 +465,7 @@ func assetToDescriptor(asset catalog.MediaAsset) playback.AssetDescriptor {
 					Height:      int(st.Height),
 					HDR:         isHDR || st.DVProfile > 0,
 					DolbyVision: st.DVProfile > 0,
+					Interlaced:  st.IsInterlaced,
 					BitrateBPS:  asset.BitrateBPS,
 				}
 			}

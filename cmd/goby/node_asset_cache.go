@@ -287,7 +287,7 @@ func (r *pgAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (medi
 	rows, err := r.pool.Query(ctx, `
 		SELECT
 			stream_index, kind, codec, profile, bit_depth, chroma, width, height,
-			color_space, color_transfer, dv_profile,
+			color_space, color_transfer, dv_profile, is_interlaced,
 			language, title, channels, is_default, is_external, blob_key
 		FROM media_streams
 		WHERE asset_id = $1
@@ -311,6 +311,7 @@ func (r *pgAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (medi
 			colorSpace    string
 			colorTransfer string
 			dvProfile     int16
+			isInterlaced  bool
 			language      string
 			title         string
 			channels      int16
@@ -320,7 +321,7 @@ func (r *pgAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (medi
 		)
 		if err := rows.Scan(
 			&idx, &kind, &codec, &profile, &bitDepth, &chroma, &width, &height,
-			&colorSpace, &colorTransfer, &dvProfile,
+			&colorSpace, &colorTransfer, &dvProfile, &isInterlaced,
 			&language, &title, &channels, &isDefault, &isExternal, &blobKey,
 		); err != nil {
 			return mediaplane.AssetMeta{}, nil, err
@@ -339,6 +340,7 @@ func (r *pgAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (medi
 					ColorSpace:    colorSpace,
 					ColorTransfer: colorTransfer,
 					DVProfile:     int(dvProfile),
+					Interlaced:    isInterlaced,
 				}
 			}
 		case "audio":
@@ -362,6 +364,28 @@ func (r *pgAssetResolver) ResolveAsset(ctx context.Context, assetID int64) (medi
 		}
 	}
 	if err := rows.Err(); err != nil {
+		return mediaplane.AssetMeta{}, nil, err
+	}
+
+	attRows, err := r.pool.Query(ctx, `
+		SELECT filename, mime_type, blob_key
+		FROM media_attachments
+		WHERE asset_id = $1
+		ORDER BY filename ASC
+	`, assetID)
+	if err != nil {
+		return mediaplane.AssetMeta{}, nil, err
+	}
+	defer attRows.Close()
+
+	for attRows.Next() {
+		var att mediaplane.AttachmentMeta
+		if err := attRows.Scan(&att.Filename, &att.MimeType, &att.BlobKey); err != nil {
+			return mediaplane.AssetMeta{}, nil, err
+		}
+		meta.Attachments = append(meta.Attachments, att)
+	}
+	if err := attRows.Err(); err != nil {
 		return mediaplane.AssetMeta{}, nil, err
 	}
 

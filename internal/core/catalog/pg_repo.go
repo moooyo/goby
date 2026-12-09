@@ -514,7 +514,7 @@ func (r *PGRepository) loadMediaHierarchy(ctx context.Context, detail *ItemDetai
 	sRows, err := r.pool.Query(ctx, `
 		SELECT
 			asset_id, stream_index, kind, codec, profile, bit_depth, chroma,
-			width, height, color_space, color_transfer, dv_profile,
+			width, height, color_space, color_transfer, dv_profile, is_interlaced,
 			channels, channel_layout, sample_rate, language, title,
 			is_default, is_forced, is_external, blob_key
 		FROM media_streams
@@ -531,7 +531,7 @@ func (r *PGRepository) loadMediaHierarchy(ctx context.Context, detail *ItemDetai
 		if err := sRows.Scan(
 			&ms.AssetID, &ms.StreamIndex, &ms.Kind, &ms.Codec, &ms.Profile,
 			&ms.BitDepth, &ms.Chroma, &ms.Width, &ms.Height,
-			&ms.ColorSpace, &ms.ColorTransfer, &ms.DVProfile,
+			&ms.ColorSpace, &ms.ColorTransfer, &ms.DVProfile, &ms.IsInterlaced,
 			&ms.Channels, &ms.ChannelLayout, &ms.SampleRate, &ms.Language, &ms.Title,
 			&ms.IsDefault, &ms.IsForced, &ms.IsExternal, &ms.BlobKey,
 		); err != nil {
@@ -544,6 +544,32 @@ func (r *PGRepository) loadMediaHierarchy(ctx context.Context, detail *ItemDetai
 		}
 	}
 	if err := sRows.Err(); err != nil {
+		return err
+	}
+
+	attRows, err := r.pool.Query(ctx, `
+		SELECT asset_id, filename, mime_type, blob_key
+		FROM media_attachments
+		WHERE asset_id = ANY($1)
+		ORDER BY asset_id ASC, filename ASC
+	`, assetIDs)
+	if err != nil {
+		return fmt.Errorf("catalog: load media_attachments for item %d: %w", detail.ID, err)
+	}
+	defer attRows.Close()
+
+	for attRows.Next() {
+		var att MediaAttachment
+		if err := attRows.Scan(&att.AssetID, &att.Filename, &att.MimeType, &att.BlobKey); err != nil {
+			return fmt.Errorf("catalog: scan media_attachment: %w", err)
+		}
+		if loc, ok := assetLocs[att.AssetID]; ok {
+			detail.Versions[loc.vIdx].Assets[loc.aIdx].Attachments = append(
+				detail.Versions[loc.vIdx].Assets[loc.aIdx].Attachments, att,
+			)
+		}
+	}
+	if err := attRows.Err(); err != nil {
 		return err
 	}
 

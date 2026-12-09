@@ -1837,9 +1837,15 @@ func TestEmbyPlaybackInfoRegistersStructuredTranscodeSpec(t *testing.T) {
 		t.Fatalf("could not extract profileHash from %q", tcURL)
 	}
 
-	spec, found := mpSvc.LookupTranscodeSpec(profileHash)
+	// Verify stateless multi-node decoding: a completely fresh mediaplane.Service
+	// (simulating Node B with zero shared memory) reconstructs the exact same TranscodeSpec.
+	nodeB, err := mediaplane.NewService(mediaplane.Config{Signer: signer})
+	if err != nil {
+		t.Fatalf("mediaplane.NewService(nodeB): %v", err)
+	}
+	spec, found := nodeB.LookupTranscodeSpec(profileHash)
 	if !found {
-		t.Fatalf("expected TranscodeSpec registered for profileHash %q", profileHash)
+		t.Fatalf("expected stateless TranscodeSpec decode on Node B for profileHash %q", profileHash)
 	}
 	if spec.TargetWidth != 1920 || spec.TargetHeight != 800 {
 		t.Fatalf("expected aspect-ratio dimensions 1920x800, got %dx%d", spec.TargetWidth, spec.TargetHeight)
@@ -1849,6 +1855,99 @@ func TestEmbyPlaybackInfoRegistersStructuredTranscodeSpec(t *testing.T) {
 	}
 	if spec.SelectedAudioIdx != 2 || spec.BurnSubtitleIdx != 3 {
 		t.Fatalf("expected SelectedAudioIdx=2, BurnSubtitleIdx=3, got %+v", spec)
+	}
+}
+
+func TestEmbyPlaybackInfoServerVideoCodecsAndInterlaced(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	evBus := bus.NewMemoryBus("emby-p1-bus")
+	defer func() { _ = evBus.Close() }()
+
+	idSvc := identity.NewService(identity.NewMemoryRepository(), evBus, identity.WithBcryptCost(4))
+	defer func() { _ = idSvc.Close() }()
+
+	allowTC := true
+	_, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "embyuser",
+		Password:         "secret123",
+		Role:             identity.RoleUser,
+		AllowTranscode:   &allowTC,
+		AllowedLibraries: []int64{1},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	tok, _, err := idSvc.Authenticate(ctx, "embyuser", "secret123", "EmbyWeb", "dev1", "emby", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+
+	const itemID int64 = 5501
+	const assetID int64 = 6501
+	catRepo := &testCatalogRepo{
+		shards: map[int64]catalog.LibraryShardData{
+			1: {
+				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie},
+				Items:   []catalog.ItemSummary{{ID: itemID, LibraryID: 1, Kind: catalog.KindMovie, Title: "Interlaced", SortTitle: "Interlaced", DurationMS: 60_000}},
+			},
+		},
+		details: map[int64]*catalog.ItemDetail{
+			itemID: {
+				ItemSummary: catalog.ItemSummary{ID: itemID, LibraryID: 1, Kind: catalog.KindMovie, Title: "Interlaced", DurationMS: 60_000},
+				Versions: []catalog.MediaVersion{{
+					ID: 1, ItemID: itemID, Label: "1080i", IsDefault: true,
+					Assets: []catalog.MediaAsset{{
+						ID: assetID, VersionID: 1, LibraryID: 1, RelPath: "interlaced.mp4",
+						Container: "mp4", DurationMS: 60_000, BitrateBPS: 4_000_000, MediaRevision: 1, Status: "active",
+						Streams: []catalog.MediaStream{
+							{AssetID: assetID, StreamIndex: 0, Kind: "video", Codec: "h264", Width: 1920, Height: 1080, BitDepth: 8, IsInterlaced: true},
+							{AssetID: assetID, StreamIndex: 1, Kind: "audio", Codec: "aac", Channels: 2, IsDefault: true},
+						},
+					}},
+				}},
+			},
+		},
+	}
+	catSvc := catalog.NewService(catalog.NewIndex(catalog.IndexConfig{MaxMemoryBytes: 8 << 20}), catRepo)
+	if err := catSvc.RefreshAll(ctx); err != nil {
+		t.Fatalf("RefreshAll: %v", err)
+	}
+
+	signer, err := ticket.NewSigner(ticket.KeyRing{ActiveEpoch: 1, Keys: map[uint32][]byte{1: bytes.Repeat([]byte("e"), 32)}})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	mpSvc, err := mediaplane.NewService(mediaplane.Config{Signer: signer, GridDurationMS: 2000})
+	if err != nil {
+		t.Fatalf("mediaplane.NewService: %v", err)
+	}
+	diag := playback.NewDecisionLog(16)
+	adapter := NewAdapter(Config{
+		Identity:          idSvc,
+		Catalog:           catSvc,
+		MediaPlane:        mpSvc,
+		Diagnostics:       diag,
+		ServerVideoCodecs: []string{"av1"},
+		GridDurationMS:    2000,
+		Now:               func() time.Time { return now },
+	})
+
+	body := `{"DeviceProfile":{"DirectPlayProfiles":[{"Container":"mp4","VideoCodec":"h264,av1","AudioCodec":"aac","Type":"Video"}]}}`
+	req := httptest.NewRequest(http.MethodPost, "/emby/Items/"+idcodec.EncodeHex32(itemID)+"/PlaybackInfo", strings.NewReader(body))
+	req.Header.Set("X-Emby-Token", tok)
+	rec := httptest.NewRecorder()
+	adapter.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PlaybackInfo status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var pb playbackInfoResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &pb); err != nil {
+		t.Fatalf("decode PlaybackInfo: %v", err)
+	}
+	if len(pb.MediaSources) != 1 || pb.MediaSources[0].SupportsDirectPlay || !strings.Contains(pb.MediaSources[0].TranscodingURL, "-av1-aac-") {
+		t.Fatalf("expected interlaced asset + ServerVideoCodecs=[av1] to transcode to AV1, got %+v", pb.MediaSources)
 	}
 }
 

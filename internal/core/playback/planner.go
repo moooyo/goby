@@ -1,12 +1,13 @@
 package playback
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"slices"
 	"strings"
 )
+
+// DefaultGridDurationMS is the default deterministic transcode segment grid duration.
+const DefaultGridDurationMS int64 = 2000
 
 // DeliveryTier classifies playback execution into the four RFC v1.2 tiers.
 type DeliveryTier string
@@ -131,6 +132,9 @@ type PlanRequest struct {
 	// available on the transcode host (e.g. ["av1"] on free-codec Linux builds).
 	// When empty, all standard target codecs ("hevc", "h264", "av1") are allowed.
 	ServerVideoCodecs []string
+	// GridDurationMS configures the deterministic CMAF transcode grid size in
+	// milliseconds. Defaults to DefaultGridDurationMS (2000) when <= 0.
+	GridDurationMS int64
 }
 
 // RenditionRung is one discrete canonical tier on the standard ladder so
@@ -275,11 +279,15 @@ type MediaPlan struct {
 func Plan(req PlanRequest) (MediaPlan, error) {
 	asset := req.Asset
 	client := req.Client
+	gridMS := req.GridDurationMS
+	if gridMS <= 0 {
+		gridMS = DefaultGridDurationMS
+	}
 	plan := MediaPlan{
 		SelectedAudioIdx: -1,
 		SelectedSubIdx:   -1,
 		SubtitleDelivery: SubtitleNone,
-		GridDurationMS:   4000,
+		GridDurationMS:   gridMS,
 	}
 
 	effectiveBitrate := minPositive(client.MaxBitrateBPS, req.UserMaxBitrateBPS)
@@ -361,13 +369,18 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 		plan.TargetAudioCodec = targetAudio
 		plan.TargetChannels = targetCh
 		plan.TranscodeReason = "audio_codec_incompatible"
-		plan.ProfileHash = buildProfileHash(profileHashInput{
-			label:          "hybrid",
-			vcodec:         plan.TargetVideoCodec,
-			acodec:         targetAudio,
-			audioIdx:       plan.SelectedAudioIdx,
-			channels:       targetCh,
-			targetBitDepth: plan.TargetBitDepth,
+		plan.ProfileHash = EncodeProfileToken(ProfileSpec{
+			Label:            "hybrid",
+			VideoCodec:       plan.TargetVideoCodec,
+			AudioCodec:       targetAudio,
+			TargetWidth:      plan.TargetWidth,
+			TargetHeight:     plan.TargetHeight,
+			VideoBitrateBPS:  0,
+			AudioChannels:    targetCh,
+			TargetBitDepth:   plan.TargetBitDepth,
+			ToneMapSDR:       false,
+			SelectedAudioIdx: plan.SelectedAudioIdx,
+			BurnSubtitleIdx:  -1,
 		})
 		return plan, nil
 	}
@@ -419,64 +432,24 @@ func Plan(req PlanRequest) (MediaPlan, error) {
 	} else {
 		plan.TranscodeReason = "container_transcode"
 	}
-	plan.ProfileHash = buildProfileHash(profileHashInput{
-		label:          rung.Name,
-		vcodec:         targetVideo,
-		acodec:         targetAudio,
-		audioIdx:       plan.SelectedAudioIdx,
-		channels:       targetCh,
-		width:          targetW,
-		height:         targetH,
-		bitrateBPS:     rung.BitrateBPS,
-		targetBitDepth: targetBitDepth,
-		toneMapSDR:     toneMapSDR,
-		burnSub:        needBurnSub,
-		subIdx:         plan.SelectedSubIdx,
+	burnSubIdx := -1
+	if needBurnSub {
+		burnSubIdx = plan.SelectedSubIdx
+	}
+	plan.ProfileHash = EncodeProfileToken(ProfileSpec{
+		Label:            rung.Name,
+		VideoCodec:       targetVideo,
+		AudioCodec:       targetAudio,
+		TargetWidth:      targetW,
+		TargetHeight:     targetH,
+		VideoBitrateBPS:  rung.BitrateBPS,
+		AudioChannels:    targetCh,
+		TargetBitDepth:   targetBitDepth,
+		ToneMapSDR:       toneMapSDR,
+		SelectedAudioIdx: plan.SelectedAudioIdx,
+		BurnSubtitleIdx:  burnSubIdx,
 	})
 	return plan, nil
-}
-
-type profileHashInput struct {
-	label          string
-	vcodec         string
-	acodec         string
-	audioIdx       int
-	channels       int
-	width          int
-	height         int
-	bitrateBPS     int64
-	targetBitDepth int
-	toneMapSDR     bool
-	burnSub        bool
-	subIdx         int
-}
-
-func buildProfileHash(in profileHashInput) string {
-	subPart := -1
-	if in.burnSub {
-		subPart = in.subIdx
-	}
-	raw := fmt.Sprintf(
-		"%s|v=%s|a=%s|ai=%d|ch=%d|%dx%d@%d|bd=%d|tm=%t|burn=%t|si=%d",
-		in.label, in.vcodec, in.acodec, in.audioIdx, in.channels,
-		in.width, in.height, in.bitrateBPS, in.targetBitDepth,
-		in.toneMapSDR, in.burnSub, subPart,
-	)
-	sum := sha256.Sum256([]byte(raw))
-
-	parts := make([]string, 0, 5)
-	parts = append(parts, in.label)
-	if in.vcodec != "" {
-		parts = append(parts, in.vcodec)
-	}
-	if in.acodec != "" {
-		parts = append(parts, in.acodec)
-	}
-	if in.targetBitDepth >= 10 {
-		parts = append(parts, "10bit")
-	}
-	parts = append(parts, hex.EncodeToString(sum[:6]))
-	return strings.Join(parts, "-")
 }
 
 func pickAudio(streams []AudioStream, preferred *int) *AudioStream {

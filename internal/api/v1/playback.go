@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 	"time"
 
@@ -15,7 +16,6 @@ import (
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/ticket"
-	"github.com/moooyo/goby/internal/mediaplane"
 )
 
 // ClientCapability is the protocol-neutral JSON wire form of playback.ClientCapability.
@@ -217,6 +217,7 @@ type PlaybackSessionResponse struct {
 	TranscodeReason  string                    `json:"transcode_reason,omitempty"`
 	AudioTracks      []AudioTrackDTO           `json:"audio_tracks"`
 	SubtitleTracks   []SubtitleTrackDTO        `json:"subtitle_tracks"`
+	FontURLs         []string                  `json:"font_urls,omitempty"`
 	Markers          []MarkerDTO               `json:"markers"`
 }
 
@@ -256,6 +257,13 @@ type PlaystateResponse struct {
 	LastPlayedUnix int64 `json:"last_played_unix"`
 }
 
+func (h *Handler) effectiveGridDurationMS() int64 {
+	if h.gridDurationMS > 0 {
+		return h.gridDurationMS
+	}
+	return cmaf.DefaultGridDurationMS
+}
+
 func (h *Handler) handlePlaybackCapabilities(w http.ResponseWriter, _ *http.Request, _ identity.Principal) {
 	ladder := make([]RenditionInfo, len(playback.StandardLadder))
 	for i, r := range playback.StandardLadder {
@@ -266,16 +274,12 @@ func (h *Handler) handlePlaybackCapabilities(w http.ResponseWriter, _ *http.Requ
 			BitrateBPS: r.BitrateBPS,
 		}
 	}
-	gridMS := h.gridDurationMS
-	if gridMS <= 0 {
-		gridMS = cmaf.DefaultGridDurationMS
-	}
 	writeJSON(w, http.StatusOK, CapabilitiesResponse{
 		APIVersion:       "v1",
 		MediaBasePath:    "/media/v1",
 		TicketQueryParam: ticket.QueryParam,
 		TicketMaxTTLMS:   ticket.MaxTTL.Milliseconds(),
-		GridDurationMS:   gridMS,
+		GridDurationMS:   h.effectiveGridDurationMS(),
 		SupportedTiers: []playback.DeliveryTier{
 			playback.TierDirectPlay,
 			playback.TierCMAFRemux,
@@ -352,6 +356,7 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 		UserMaxBitrateBPS: principal.User.MaxBitrateBPS,
 		AllowTranscode:    principal.User.AllowTranscode,
 		ServerVideoCodecs: h.serverVideoCodecs,
+		GridDurationMS:    h.effectiveGridDurationMS(),
 	})
 	planDur := time.Since(planStart)
 	if err != nil {
@@ -363,25 +368,6 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 		return
 	}
 	h.diagnostics.Record(playback.TraceFromPlan("native", principal.User.ID, principal.SessionID, detail.ID, desc, plan, planDur, now))
-
-	if plan.Tier == playback.TierDemuxedHybrid || plan.Tier == playback.TierWindowTranscode {
-		burnSubIdx := -1
-		if plan.SubtitleDelivery == playback.SubtitleBurnIn {
-			burnSubIdx = plan.SelectedSubIdx
-		}
-		h.mediaPlane.RegisterTranscodeSpec(plan.ProfileHash, mediaplane.TranscodeSpec{
-			VideoCodec:       plan.TargetVideoCodec,
-			AudioCodec:       plan.TargetAudioCodec,
-			TargetWidth:      plan.TargetWidth,
-			TargetHeight:     plan.TargetHeight,
-			VideoBitrateBPS:  plan.TargetBitrateBPS,
-			AudioChannels:    plan.TargetChannels,
-			TargetBitDepth:   plan.TargetBitDepth,
-			ToneMapSDR:       plan.ToneMapSDR,
-			SelectedAudioIdx: plan.SelectedAudioIdx,
-			BurnSubtitleIdx:  burnSubIdx,
-		})
-	}
 
 	claims := ticket.Claims{
 		UserID:        principal.User.ID,
@@ -432,6 +418,21 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 		}
 	}
 
+	fontBlobKeys := make([]string, 0, len(asset.Attachments))
+	seenFontBlobs := make(map[string]struct{}, len(asset.Attachments))
+	for _, att := range asset.Attachments {
+		if att.BlobKey == "" || !isFontAttachment(att.Filename, att.MimeType) {
+			continue
+		}
+		if _, dup := seenFontBlobs[att.BlobKey]; dup {
+			continue
+		}
+		seenFontBlobs[att.BlobKey] = struct{}{}
+		fontBlobKeys = append(fontBlobKeys, att.BlobKey)
+		needsBlobTicket = true
+	}
+
+	var fontURLs []string
 	if needsBlobTicket {
 		blobClaims := ticket.Claims{
 			UserID:        principal.User.ID,
@@ -449,6 +450,16 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 						ticket.QueryParam,
 						url.QueryEscape(blobTok),
 					)
+				}
+			}
+			if len(fontBlobKeys) > 0 {
+				fontURLs = make([]string, 0, len(fontBlobKeys))
+				for _, key := range fontBlobKeys {
+					fontURLs = append(fontURLs, fmt.Sprintf("/media/v1/blobs/%s?%s=%s",
+						url.PathEscape(key),
+						ticket.QueryParam,
+						url.QueryEscape(blobTok),
+					))
 				}
 			}
 		}
@@ -508,6 +519,7 @@ func (h *Handler) handleCreatePlaybackSession(w http.ResponseWriter, r *http.Req
 		TranscodeReason:  plan.TranscodeReason,
 		AudioTracks:      audioTracks,
 		SubtitleTracks:   subTracks,
+		FontURLs:         fontURLs,
 		Markers:          markers,
 	})
 }
@@ -742,6 +754,7 @@ func buildAssetDescriptor(asset catalog.MediaAsset) playback.AssetDescriptor {
 					Height:      int(st.Height),
 					HDR:         st.DVProfile > 0 || isHDRTransfer(st.ColorTransfer),
 					DolbyVision: st.DVProfile > 0,
+					Interlaced:  st.IsInterlaced,
 					BitrateBPS:  asset.BitrateBPS,
 				}
 			}
@@ -773,6 +786,30 @@ func buildAssetDescriptor(asset catalog.MediaAsset) playback.AssetDescriptor {
 func isHDRTransfer(transfer string) bool {
 	switch strings.ToLower(strings.TrimSpace(transfer)) {
 	case "smpte2084", "pq", "arib-std-b67", "hlg", "hdr10", "hdr10+":
+		return true
+	default:
+		return false
+	}
+}
+
+func isFontAttachment(filename, mimeType string) bool {
+	mime := strings.ToLower(strings.TrimSpace(mimeType))
+	if strings.HasPrefix(mime, "font/") {
+		return true
+	}
+	switch mime {
+	case "application/x-truetype-font",
+		"application/x-font-ttf",
+		"application/x-font-truetype",
+		"application/x-font-opentype",
+		"application/vnd.ms-opentype",
+		"application/font-sfnt",
+		"application/font-woff",
+		"application/font-woff2":
+		return true
+	}
+	switch strings.ToLower(path.Ext(strings.TrimSpace(filename))) {
+	case ".ttf", ".otf", ".ttc", ".woff", ".woff2":
 		return true
 	default:
 		return false

@@ -68,6 +68,7 @@ type CapabilityRequirement struct {
 	SourceChroma            string
 	SourceHDR               string
 	SourceInterlaced        bool
+	PreserveHDR             bool
 	TargetCodec             string
 	TargetBitDepth          int
 	BurnSubtitle            bool
@@ -81,8 +82,9 @@ type CapabilityRequirement struct {
 // from a protocol-neutral playback asset descriptor and MediaPlan.
 func CapabilityRequirementFromPlan(asset playback.AssetDescriptor, plan playback.MediaPlan) CapabilityRequirement {
 	req := CapabilityRequirement{
-		TargetCodec:  plan.TargetVideoCodec,
-		BurnSubtitle: plan.SubtitleDelivery == playback.SubtitleBurnIn,
+		TargetCodec:    plan.TargetVideoCodec,
+		TargetBitDepth: plan.TargetBitDepth,
+		BurnSubtitle:   plan.SubtitleDelivery == playback.SubtitleBurnIn,
 	}
 	if asset.Video != nil {
 		req.SourceCodec = asset.Video.Codec
@@ -94,6 +96,9 @@ func CapabilityRequirementFromPlan(asset playback.AssetDescriptor, plan playback
 			req.SourceHDR = ffmpeg.HDRDolbyVision
 		case asset.Video.HDR:
 			req.SourceHDR = ffmpeg.HDR10
+			if !plan.ToneMapSDR && plan.TargetBitDepth >= 10 {
+				req.PreserveHDR = true
+			}
 		}
 	}
 	return req
@@ -491,7 +496,7 @@ func evaluateWorkerMatch(m ffmpeg.HardwareMatrix, req CapabilityRequirement) (bo
 			return false, 0
 		}
 	}
-	if req.RequireHardware && hdr != ffmpeg.HDRNone && !m.Filters.VulkanLibplacebo {
+	if req.RequireHardware && hdr != ffmpeg.HDRNone && !req.PreserveHDR && !m.Filters.VulkanLibplacebo {
 		return false, 0
 	}
 	if req.RequireHardware && req.SourceInterlaced && !m.Filters.DeinterlaceVAAPI && !m.Filters.VulkanYadif {
@@ -508,6 +513,7 @@ func evaluateWorkerMatch(m ffmpeg.HardwareMatrix, req CapabilityRequirement) (bo
 			SourceChroma:     req.SourceChroma,
 			SourceHDR:        hdr,
 			SourceInterlaced: req.SourceInterlaced,
+			PreserveHDR:      req.PreserveHDR,
 			TargetCodec:      req.TargetCodec,
 			TargetBitDepth:   dstDepth,
 			BurnSubtitle:     req.BurnSubtitle,

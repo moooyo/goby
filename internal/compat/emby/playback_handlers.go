@@ -257,6 +257,8 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 				PreferredSubIdx:   req.SubtitleStreamIndex,
 				UserMaxBitrateBPS: principal.User.MaxBitrateBPS,
 				AllowTranscode:    allowTranscode,
+				ServerVideoCodecs: a.serverVideoCodecs,
+				GridDurationMS:    a.gridDurationMS,
 			})
 			planDur := time.Since(planStart)
 			if err != nil {
@@ -264,25 +266,6 @@ func (a *Adapter) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			a.diagnostics.Record(playback.TraceFromPlan("emby", principal.User.ID, principal.SessionID, detail.ID, desc, plan, planDur, a.now().UTC()))
-
-			if a.mediaPlane != nil && (plan.Tier == playback.TierDemuxedHybrid || plan.Tier == playback.TierWindowTranscode) {
-				burnSubIdx := -1
-				if plan.SubtitleDelivery == playback.SubtitleBurnIn && plan.SelectedSubIdx >= 0 {
-					burnSubIdx = plan.SelectedSubIdx
-				}
-				a.mediaPlane.RegisterTranscodeSpec(plan.ProfileHash, mediaplane.TranscodeSpec{
-					VideoCodec:       plan.TargetVideoCodec,
-					AudioCodec:       plan.TargetAudioCodec,
-					TargetWidth:      plan.TargetWidth,
-					TargetHeight:     plan.TargetHeight,
-					VideoBitrateBPS:  plan.TargetBitrateBPS,
-					AudioChannels:    plan.TargetChannels,
-					TargetBitDepth:   plan.TargetBitDepth,
-					ToneMapSDR:       plan.ToneMapSDR,
-					SelectedAudioIdx: plan.SelectedAudioIdx,
-					BurnSubtitleIdx:  burnSubIdx,
-				})
-			}
 
 			assetTok, _, err := a.mediaPlane.MintAssetTicket(ticket.Claims{
 				UserID:        principal.User.ID,
@@ -476,6 +459,7 @@ func buildAssetDescriptor(asset catalog.MediaAsset) playback.AssetDescriptor {
 					Height:      int(st.Height),
 					HDR:         isHDR,
 					DolbyVision: st.DVProfile > 0,
+					Interlaced:  st.IsInterlaced,
 					BitrateBPS:  asset.BitrateBPS,
 				}
 			}

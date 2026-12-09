@@ -41,11 +41,13 @@ const (
 
 // Config configures the first-class Emby playback & consumption protocol adapter.
 type Config struct {
-	ServerID   string
-	ServerName string
-	Version    string
-	ListenAddr string
-	TicketTTL  time.Duration
+	ServerID          string
+	ServerName        string
+	Version           string
+	ListenAddr        string
+	TicketTTL         time.Duration
+	ServerVideoCodecs []string
+	GridDurationMS    int64
 
 	Identity    *identity.Service
 	Catalog     *catalog.Service
@@ -61,11 +63,13 @@ type Config struct {
 // Legacy Emby administration, plugin, and server-management endpoints are
 // intentionally excluded (handled exclusively by Goby's native /admin/v1).
 type Adapter struct {
-	serverID   string
-	serverName string
-	version    string
-	listenAddr string
-	ticketTTL  time.Duration
+	serverID          string
+	serverName        string
+	version           string
+	listenAddr        string
+	ticketTTL         time.Duration
+	serverVideoCodecs []string
+	gridDurationMS    int64
 
 	identity    *identity.Service
 	catalog     *catalog.Service
@@ -135,12 +139,14 @@ func NewAdapter(cfg Config) *Adapter {
 	}
 
 	a := &Adapter{
-		serverID:   serverID,
-		serverName: serverName,
-		version:    version,
-		listenAddr: listenAddr,
-		ticketTTL:  ticketTTL,
-		identity:   cfg.Identity,
+		serverID:          serverID,
+		serverName:        serverName,
+		version:           version,
+		listenAddr:        listenAddr,
+		ticketTTL:         ticketTTL,
+		serverVideoCodecs: append([]string(nil), cfg.ServerVideoCodecs...),
+		gridDurationMS:    cfg.GridDurationMS,
+		identity:          cfg.Identity,
 		catalog:    cfg.Catalog,
 		playstate:  cfg.Playstate,
 		mediaPlane: cfg.MediaPlane,

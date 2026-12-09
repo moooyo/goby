@@ -19,6 +19,7 @@ import (
 	"github.com/moooyo/goby/internal/compat/plex"
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/identity"
+	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/ticket"
 	"github.com/moooyo/goby/internal/mediaplane"
@@ -1161,6 +1162,108 @@ func TestPlexPartFileEnforcesParentalRatingBlockedTagsAndLibraryWithoutRatingKey
 		if rec := doPartReq(assetPath, adminTok); rec.Code != http.StatusOK {
 			t.Fatalf("admin %s status = %d, want 200", assetPath, rec.Code)
 		}
+	}
+}
+
+func TestPlexUniversalTranscodeServerVideoCodecsGridAndInterlaced(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	idSvc := identity.NewService(identity.NewMemoryRepository(), nil, identity.WithBcryptCost(4))
+	defer func() { _ = idSvc.Close() }()
+
+	allowTC := true
+	_, err := idSvc.CreateUser(ctx, identity.CreateUserInput{
+		Username:         "plexuser",
+		Password:         "secret123",
+		Role:             identity.RoleUser,
+		AllowTranscode:   &allowTC,
+		AllowedLibraries: []int64{1},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	tok, _, err := idSvc.Authenticate(ctx, "plexuser", "secret123", "PlexClient", "dev1", "plex", time.Hour)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+
+	const itemID int64 = 7701
+	const assetID int64 = 8701
+	catRepo := &testCatalogRepo{
+		libs: []catalog.LibraryView{{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie}},
+		shards: map[int64]catalog.LibraryShardData{
+			1: {
+				Library: catalog.LibraryView{ID: 1, Name: "Movies", Kind: catalog.LibraryKindMovie},
+				Items:   []catalog.ItemSummary{{ID: itemID, LibraryID: 1, Kind: catalog.KindMovie, Title: "Interlaced", SortTitle: "Interlaced", DurationMS: 60_000}},
+			},
+		},
+		details: map[int64]*catalog.ItemDetail{
+			itemID: {
+				ItemSummary: catalog.ItemSummary{ID: itemID, LibraryID: 1, Kind: catalog.KindMovie, Title: "Interlaced", DurationMS: 60_000},
+				Versions: []catalog.MediaVersion{{
+					ID: 1, ItemID: itemID, Label: "1080i", IsDefault: true,
+					Assets: []catalog.MediaAsset{{
+						ID: assetID, VersionID: 1, LibraryID: 1, RelPath: "interlaced.mp4",
+						Container: "mp4", DurationMS: 60_000, BitrateBPS: 4_000_000, MediaRevision: 1, Status: "active",
+						Streams: []catalog.MediaStream{
+							{AssetID: assetID, StreamIndex: 0, Kind: "video", Codec: "h264", Width: 1920, Height: 1080, BitDepth: 8, IsInterlaced: true},
+							{AssetID: assetID, StreamIndex: 1, Kind: "audio", Codec: "aac", Channels: 2, IsDefault: true},
+						},
+					}},
+				}},
+			},
+		},
+	}
+	catSvc := catalog.NewService(catalog.NewIndex(catalog.IndexConfig{MaxMemoryBytes: 8 << 20}), catRepo)
+	if err := catSvc.RefreshAll(ctx); err != nil {
+		t.Fatalf("RefreshAll: %v", err)
+	}
+
+	memStore, err := storage.NewMemoryBackendFromMap(map[string][]byte{"interlaced.mp4": []byte("stub")})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	signer, err := ticket.NewSigner(ticket.KeyRing{ActiveEpoch: 1, Keys: map[uint32][]byte{1: bytes.Repeat([]byte("p"), 32)}})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	mpSvc, err := mediaplane.NewService(mediaplane.Config{
+		Signer:         signer,
+		GridDurationMS: 2000,
+		Assets: &testAssetResolver{
+			assets: map[int64]mediaplane.AssetMeta{
+				assetID: {AssetID: assetID, ItemID: itemID, LibraryID: 1, RelPath: "interlaced.mp4", Container: "mp4", DurationMS: 60_000, MediaRevision: 1},
+			},
+			backend: memStore,
+		},
+	})
+	if err != nil {
+		t.Fatalf("mediaplane.NewService: %v", err)
+	}
+
+	adapter := plex.NewAdapter(plex.Config{
+		Identity:          idSvc,
+		Catalog:           catSvc,
+		MediaPlane:        mpSvc,
+		ServerVideoCodecs: []string{"av1"},
+		GridDurationMS:    2000,
+		Now:               func() time.Time { return now },
+	})
+
+	req := httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/video/:/transcode/universal/start.m3u8?path=/library/metadata/%d&videoCodec=h264,av1&X-Plex-Token=%s", itemID, tok), nil)
+	rec := httptest.NewRecorder()
+	adapter.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("start.m3u8 status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("X-Goby-Playback-Tier") != string(playback.TierWindowTranscode) {
+		t.Fatalf("expected TierWindowTranscode for interlaced asset, got %q", rec.Header().Get("X-Goby-Playback-Tier"))
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "-av1-aac-") || !strings.Contains(body, "#EXT-X-TARGETDURATION:2") {
+		t.Fatalf("expected AV1 canonical token and 2s grid in Plex start.m3u8:\n%s", body)
 	}
 }
 

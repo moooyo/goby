@@ -22,6 +22,7 @@ import (
 	"github.com/moooyo/goby/internal/core/ingest"
 	"github.com/moooyo/goby/internal/core/jobs"
 	"github.com/moooyo/goby/internal/core/metadata"
+	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/kernel/cmaf"
 	"github.com/moooyo/goby/internal/kernel/ffmpeg"
@@ -513,8 +514,8 @@ func TestSchedulerTranscodeAdapterSpecDemuxAndBurnSubtitle(t *testing.T) {
 			SelectedAudioIdx: 3,
 			BurnSubtitleIdx:  -1,
 		},
-		DemuxWindowReader: func(context.Context, int64, int64) (io.ReadCloser, error) {
-			return io.NopCloser(strings.NewReader("fmp4")), nil
+		DemuxWindowReader: func(context.Context, int64, int64) (io.ReadCloser, int64, error) {
+			return io.NopCloser(strings.NewReader("fmp4")), 0, nil
 		},
 		DemuxInputFormat: "mp4",
 	})
@@ -563,8 +564,8 @@ func TestSchedulerTranscodeAdapterSpecDemuxAndBurnSubtitle(t *testing.T) {
 			SelectedAudioIdx: 1,
 			BurnSubtitleIdx:  4,
 		},
-		DemuxWindowReader: func(context.Context, int64, int64) (io.ReadCloser, error) {
-			return io.NopCloser(strings.NewReader("fmp4")), nil
+		DemuxWindowReader: func(context.Context, int64, int64) (io.ReadCloser, int64, error) {
+			return io.NopCloser(strings.NewReader("fmp4")), 0, nil
 		},
 		DemuxInputFormat: "mp4",
 	})
@@ -584,6 +585,115 @@ func TestSchedulerTranscodeAdapterSpecDemuxAndBurnSubtitle(t *testing.T) {
 	}
 	if got2.DemuxWindowReader != nil || got2.DemuxRemapped || got2.SourceRangeURL != "" {
 		t.Fatalf("expected local burn-in to clear demux/remote bypass, got remapped=%v url=%q", got2.DemuxRemapped, got2.SourceRangeURL)
+	}
+
+	// 3. Interlaced + PreserveHDR (10-bit HDR10 with ToneMapSDR=false) + Bitmap PGS burn-in + non-POSIX SourceRangeURL fallback.
+	signer, err := ticket.NewSigner(ticket.KeyRing{ActiveEpoch: 1, Keys: map[uint32][]byte{1: bytes.Repeat([]byte("t"), 32)}})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	memBackend, err := storage.NewMemoryBackendFromMap(map[string][]byte{"movies/hdr-pgs.mkv": []byte("stub")})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	defer func() { _ = memBackend.Close() }()
+
+	adapterWithRange := &schedulerTranscodeAdapter{
+		scheduler:   sched,
+		blobs:       memBlobs,
+		internalURL: "http://127.0.0.1:8096",
+		signer:      signer,
+	}
+
+	hdrPgsProfile := playback.EncodeProfileToken(playback.ProfileSpec{
+		Label:            "2160p-20m",
+		VideoCodec:       "hevc",
+		AudioCodec:       "aac",
+		TargetWidth:      3840,
+		TargetHeight:     1600,
+		VideoBitrateBPS:  20_000_000,
+		AudioChannels:    6,
+		TargetBitDepth:   10,
+		ToneMapSDR:       false,
+		SelectedAudioIdx: 1,
+		BurnSubtitleIdx:  5,
+	})
+	_, err = adapterWithRange.EnsureSegment(ctx, mediaplane.TranscodeRequest{
+		Mode:    mediaplane.TranscodeModeWindowCMAF,
+		Backend: memBackend, // non-POSIX backend without DemuxWindowReader
+		Asset: mediaplane.AssetMeta{
+			AssetID:       803,
+			RelPath:       "movies/hdr-pgs.mkv",
+			MediaRevision: 1,
+			DurationMS:    120_000,
+			Video: &mediaplane.VideoTrackMeta{
+				Index:         0,
+				Codec:         "hevc",
+				BitDepth:      10,
+				ColorTransfer: "smpte2084",
+				Interlaced:    true,
+			},
+			Subtitles: []mediaplane.SubtitleMeta{
+				{Index: 5, Codec: "hdmv_pgs_subtitle"},
+			},
+		},
+		Claims:        ticket.Claims{UserID: 1, SessionID: 13, AssetID: 803},
+		ProfileHash:   hdrPgsProfile, // Spec == nil -> statelessly decoded from ProfileHash!
+		Track:         "muxed",
+		AudioTrackIdx: 1,
+		SegmentIndex:  2,
+		GridMS:        2000,
+	})
+	if err != nil {
+		t.Fatalf("EnsureSegment hdr+pgs+interlaced: %v", err)
+	}
+	runner.mu.Lock()
+	got3 := runner.lastReq
+	runner.mu.Unlock()
+	if got3.WindowSpec == nil {
+		t.Fatal("expected WindowSpec")
+	}
+	if !got3.WindowSpec.SourceInterlaced {
+		t.Fatalf("expected SourceInterlaced=true, got %+v", got3.WindowSpec)
+	}
+	if !got3.WindowSpec.PreserveHDR {
+		t.Fatalf("expected PreserveHDR=true for 10-bit HDR10 with ToneMapSDR=false, got %+v", got3.WindowSpec)
+	}
+	if got3.WindowSpec.BurnSubtitleStreamIndex != 5 || got3.WindowSpec.BurnSubtitleCodec != "pgs" || got3.WindowSpec.BurnSubtitlePath != "" {
+		t.Fatalf("expected bitmap PGS burn-in stream=5 codec=pgs, got %+v", got3.WindowSpec)
+	}
+	if got3.DemuxWindowReader != nil {
+		t.Fatalf("non-POSIX unindexable asset must NOT fabricate fake OpenRange(0,0) DemuxWindowReader")
+	}
+	if !strings.HasPrefix(got3.SourceRangeURL, "http://127.0.0.1:8096/media/v1/assets/803/direct?") || got3.WindowSpec.Input != got3.SourceRangeURL {
+		t.Fatalf("expected SourceRangeURL fallback, got url=%q input=%q", got3.SourceRangeURL, got3.WindowSpec.Input)
+	}
+}
+
+func TestFFprobeFallbackFieldOrderInterlaced(t *testing.T) {
+	raw := []byte(`{
+		"format": {"format_name": "mpegts", "duration": "60.0", "bit_rate": "8000000"},
+		"streams": [
+			{"index": 0, "codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080, "pix_fmt": "yuv420p", "field_order": "tt"},
+			{"index": 1, "codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080, "pix_fmt": "yuv420p", "field_order": "progressive"},
+			{"index": 2, "codec_type": "video", "codec_name": "mpeg2video", "width": 720, "height": 480, "pix_fmt": "yuv420p", "field_order": "bb"},
+			{"index": 3, "codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080, "pix_fmt": "yuv420p", "field_order": "tb"},
+			{"index": 4, "codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080, "pix_fmt": "yuv420p", "field_order": "bt"},
+			{"index": 5, "codec_type": "audio", "codec_name": "aac", "channels": 2, "sample_rate": "48000"}
+		]
+	}`)
+	facts, err := parseFFprobeJSON(raw, "ts")
+	if err != nil {
+		t.Fatalf("parseFFprobeJSON: %v", err)
+	}
+	want := []bool{true, false, true, true, true, false}
+	if len(facts.Streams) != len(want) {
+		t.Fatalf("stream count = %d, want %d", len(facts.Streams), len(want))
+	}
+	for i, w := range want {
+		if facts.Streams[i].Interlaced != w {
+			t.Fatalf("stream %d Interlaced = %v, want %v", i, facts.Streams[i].Interlaced, w)
+		}
 	}
 }
 

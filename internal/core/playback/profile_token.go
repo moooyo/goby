@@ -1,0 +1,253 @@
+package playback
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+)
+
+// ProfileSpec captures all execution-relevant transcode parameters encoded in
+// a stateless, URL-safe canonical ProfileHash token. Any node in a multi-node
+// cluster can decode this specification directly from the URL path segment
+// with zero node-local state and zero database round trips.
+type ProfileSpec struct {
+	Label            string
+	VideoCodec       string
+	AudioCodec       string
+	TargetWidth      int
+	TargetHeight     int
+	VideoBitrateBPS  int64
+	AudioChannels    int
+	TargetBitDepth   int
+	ToneMapSDR       bool
+	SelectedAudioIdx int // -1 if no audio track selected
+	BurnSubtitleIdx  int // -1 if no subtitle burn-in
+}
+
+// RungLabel extracts the canonical height/mode prefix for a ladder rung name
+// (e.g. "1080p-8m" -> "1080p", "480p-1500k" -> "480p", "hybrid" -> "hybrid").
+func RungLabel(name string, height int) string {
+	s := strings.ToLower(strings.TrimSpace(name))
+	if s == "hybrid" {
+		return "hybrid"
+	}
+	if head, _, ok := strings.Cut(s, "-"); ok {
+		s = head
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			b.WriteByte(c)
+		}
+	}
+	if b.Len() > 0 {
+		return b.String()
+	}
+	if height > 0 {
+		return fmt.Sprintf("%dp", height)
+	}
+	return "custom"
+}
+
+// EncodeProfileToken deterministically encodes spec into a compact, URL-safe
+// ([a-z0-9-]) self-describing ProfileHash token:
+//
+//	<label>-<vcodec>-<acodec>-<W>x<H>-b<kbps>-c<ch>-d<bd>-tm<0|1>-a<idx|n>-s<idx|n>
+//
+// Example: "1080p-h264-aac-1920x800-b8000-c2-d8-tm1-a1-sn".
+func EncodeProfileToken(spec ProfileSpec) string {
+	label := RungLabel(spec.Label, spec.TargetHeight)
+
+	vcodec := sanitizeTokenCodec(normalize(spec.VideoCodec))
+	if vcodec == "" {
+		vcodec = "none"
+	}
+	acodec := sanitizeTokenCodec(normalize(spec.AudioCodec))
+	if acodec == "" {
+		acodec = "none"
+	}
+
+	w := max(0, spec.TargetWidth)
+	h := max(0, spec.TargetHeight)
+
+	var kbps int64
+	if spec.VideoBitrateBPS > 0 {
+		kbps = (spec.VideoBitrateBPS + 500) / 1000
+		if kbps == 0 {
+			kbps = 1
+		}
+	}
+
+	ch := max(0, spec.AudioChannels)
+	bd := spec.TargetBitDepth
+	if bd <= 0 {
+		bd = 8
+	}
+
+	tm := "tm0"
+	if spec.ToneMapSDR {
+		tm = "tm1"
+	}
+
+	aPart := "an"
+	if spec.SelectedAudioIdx >= 0 {
+		aPart = "a" + strconv.Itoa(spec.SelectedAudioIdx)
+	}
+
+	sPart := "sn"
+	if spec.BurnSubtitleIdx >= 0 {
+		sPart = "s" + strconv.Itoa(spec.BurnSubtitleIdx)
+	}
+
+	return fmt.Sprintf("%s-%s-%s-%dx%d-b%d-c%d-d%d-%s-%s-%s",
+		label, vcodec, acodec, w, h, kbps, ch, bd, tm, aPart, sPart)
+}
+
+// DecodeProfileToken parses a canonical self-describing ProfileHash token
+// produced by EncodeProfileToken. Returns (ProfileSpec{}, false) if token is
+// not a valid canonical profile token.
+func DecodeProfileToken(token string) (ProfileSpec, bool) {
+	if len(token) == 0 || len(token) > 128 {
+		return ProfileSpec{}, false
+	}
+	parts := strings.Split(token, "-")
+	if len(parts) != 10 {
+		return ProfileSpec{}, false
+	}
+
+	label := parts[0]
+	if !isAlphaNumLower(label) {
+		return ProfileSpec{}, false
+	}
+
+	vcodec := parts[1]
+	if !isAlphaNumLower(vcodec) {
+		return ProfileSpec{}, false
+	}
+	if vcodec == "none" {
+		vcodec = ""
+	}
+
+	acodec := parts[2]
+	if !isAlphaNumLower(acodec) {
+		return ProfileSpec{}, false
+	}
+	if acodec == "none" {
+		acodec = ""
+	}
+
+	wStr, hStr, ok := strings.Cut(parts[3], "x")
+	if !ok {
+		return ProfileSpec{}, false
+	}
+	w, err := strconv.Atoi(wStr)
+	if err != nil || w < 0 || w > 16384 {
+		return ProfileSpec{}, false
+	}
+	h, err := strconv.Atoi(hStr)
+	if err != nil || h < 0 || h > 16384 {
+		return ProfileSpec{}, false
+	}
+
+	bRaw, ok := strings.CutPrefix(parts[4], "b")
+	if !ok || bRaw == "" {
+		return ProfileSpec{}, false
+	}
+	kbps, err := strconv.ParseInt(bRaw, 10, 64)
+	if err != nil || kbps < 0 || kbps > 500_000 {
+		return ProfileSpec{}, false
+	}
+
+	cRaw, ok := strings.CutPrefix(parts[5], "c")
+	if !ok || cRaw == "" {
+		return ProfileSpec{}, false
+	}
+	ch, err := strconv.Atoi(cRaw)
+	if err != nil || ch < 0 || ch > 32 {
+		return ProfileSpec{}, false
+	}
+
+	dRaw, ok := strings.CutPrefix(parts[6], "d")
+	if !ok || dRaw == "" {
+		return ProfileSpec{}, false
+	}
+	bd, err := strconv.Atoi(dRaw)
+	if err != nil || (bd != 8 && bd != 10 && bd != 12) {
+		return ProfileSpec{}, false
+	}
+
+	var toneMap bool
+	switch parts[7] {
+	case "tm0":
+		toneMap = false
+	case "tm1":
+		toneMap = true
+	default:
+		return ProfileSpec{}, false
+	}
+
+	audioIdx := -1
+	if parts[8] != "an" {
+		aRaw, ok := strings.CutPrefix(parts[8], "a")
+		if !ok || aRaw == "" {
+			return ProfileSpec{}, false
+		}
+		v, err := strconv.Atoi(aRaw)
+		if err != nil || v < 0 || v > 4095 {
+			return ProfileSpec{}, false
+		}
+		audioIdx = v
+	}
+
+	subIdx := -1
+	if parts[9] != "sn" {
+		sRaw, ok := strings.CutPrefix(parts[9], "s")
+		if !ok || sRaw == "" {
+			return ProfileSpec{}, false
+		}
+		v, err := strconv.Atoi(sRaw)
+		if err != nil || v < 0 || v > 4095 {
+			return ProfileSpec{}, false
+		}
+		subIdx = v
+	}
+
+	return ProfileSpec{
+		Label:            label,
+		VideoCodec:       vcodec,
+		AudioCodec:       acodec,
+		TargetWidth:      w,
+		TargetHeight:     h,
+		VideoBitrateBPS:  kbps * 1000,
+		AudioChannels:    ch,
+		TargetBitDepth:   bd,
+		ToneMapSDR:       toneMap,
+		SelectedAudioIdx: audioIdx,
+		BurnSubtitleIdx:  subIdx,
+	}, true
+}
+
+func sanitizeTokenCodec(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+func isAlphaNumLower(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return true
+}

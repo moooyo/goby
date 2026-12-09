@@ -98,8 +98,8 @@ func TestPlanAllFourTiersAndLadderSnapping(t *testing.T) {
 	if err != nil || p3B.ProfileHash != p3A.ProfileHash {
 		t.Fatalf("expected identical snapped ProfileHash, A=%q B=%q err=%v", p3A.ProfileHash, p3B.ProfileHash, err)
 	}
-	if !strings.HasPrefix(p3A.ProfileHash, "1080p-8m-hevc-aac-10bit-") {
-		t.Fatalf("unexpected Tier 3 ProfileHash prefix: %q", p3A.ProfileHash)
+	if p3A.ProfileHash != "1080p-hevc-aac-1920x1080-b8000-c2-d10-tm1-a1-sn" {
+		t.Fatalf("unexpected Tier 3 ProfileHash: %q", p3A.ProfileHash)
 	}
 	if !p3A.ToneMapSDR || p3A.TargetBitDepth != 10 {
 		t.Fatalf("expected ToneMapSDR=true TargetBitDepth=10, got ToneMapSDR=%v TargetBitDepth=%d", p3A.ToneMapSDR, p3A.TargetBitDepth)
@@ -348,8 +348,8 @@ func TestWidescreenSnapToLadderAndFitDimensions(t *testing.T) {
 		if p.Tier != TierWindowTranscode || p.TargetWidth != 1920 || p.TargetHeight != 800 || p.TargetBitrateBPS != 8_000_000 {
 			t.Fatalf("unexpected plan for 3840x1600->1080p: %+v", p)
 		}
-		if !strings.HasPrefix(p.ProfileHash, "1080p-8m-h264-aac-") {
-			t.Fatalf("unexpected ProfileHash prefix: %q", p.ProfileHash)
+		if p.ProfileHash != "1080p-h264-aac-1920x800-b8000-c2-d8-tm1-a1-sn" {
+			t.Fatalf("unexpected ProfileHash: %q", p.ProfileHash)
 		}
 		if p.TargetBitDepth != 8 || !p.ToneMapSDR {
 			t.Fatalf("expected TargetBitDepth=8 ToneMapSDR=true, got %+v", p)
@@ -444,19 +444,19 @@ func TestProfileHashCollisionFreeAcrossAudioSubsBitDepthAndToneMap(t *testing.T)
 	if pHyb1.ProfileHash == pHyb2.ProfileHash {
 		t.Fatalf("different Tier 2 hybrid audio tracks collided: a1=%q a2=%q", pHyb1.ProfileHash, pHyb2.ProfileHash)
 	}
-	if !strings.HasPrefix(pHyb1.ProfileHash, "hybrid-hevc-aac-10bit-") {
-		t.Fatalf("unexpected Tier 2 hybrid ProfileHash prefix: %q", pHyb1.ProfileHash)
+	if pHyb1.ProfileHash != "hybrid-hevc-aac-3840x2160-b0-c2-d10-tm0-a1-sn" {
+		t.Fatalf("unexpected Tier 2 hybrid ProfileHash: %q", pHyb1.ProfileHash)
 	}
 
-	// 3. 8-bit vs 10-bit target must produce distinct ProfileHashes and readable prefix.
+	// 3. 8-bit vs 10-bit target must produce distinct ProfileHashes and readable bit-depth tag.
 	client8Bit := baseClient
 	client8Bit.Supports10Bit = false
 	p8Bit, err := Plan(PlanRequest{Asset: asset, Client: client8Bit, AllowTranscode: true})
 	if err != nil {
 		t.Fatalf("p8Bit: %v", err)
 	}
-	if p8Bit.TargetBitDepth != 8 || strings.Contains(p8Bit.ProfileHash, "-10bit-") {
-		t.Fatalf("expected 8-bit plan without -10bit-, got (%d, %q)", p8Bit.TargetBitDepth, p8Bit.ProfileHash)
+	if p8Bit.TargetBitDepth != 8 || !strings.Contains(p8Bit.ProfileHash, "-d8-") {
+		t.Fatalf("expected 8-bit plan with -d8-, got (%d, %q)", p8Bit.TargetBitDepth, p8Bit.ProfileHash)
 	}
 	if p8Bit.ProfileHash == pNoSub.ProfileHash {
 		t.Fatalf("8-bit and 10-bit targets collided: 8bit=%q 10bit=%q", p8Bit.ProfileHash, pNoSub.ProfileHash)
@@ -519,3 +519,132 @@ func TestServerVideoCodecsIntersection(t *testing.T) {
 		t.Fatalf("AV1-only plan = %+v, want TierWindowTranscode + av1", pAV1Only)
 	}
 }
+
+func TestProfileTokenRoundTripAndValidation(t *testing.T) {
+	cases := []struct {
+		name string
+		spec ProfileSpec
+		want string
+	}{
+		{
+			name: "widescreen_1080p_tonemap_no_sub",
+			spec: ProfileSpec{
+				Label:            "1080p-8m",
+				VideoCodec:       "h264",
+				AudioCodec:       "aac",
+				TargetWidth:      1920,
+				TargetHeight:     800,
+				VideoBitrateBPS:  8_000_000,
+				AudioChannels:    2,
+				TargetBitDepth:   8,
+				ToneMapSDR:       true,
+				SelectedAudioIdx: 1,
+				BurnSubtitleIdx:  -1,
+			},
+			want: "1080p-h264-aac-1920x800-b8000-c2-d8-tm1-a1-sn",
+		},
+		{
+			name: "4k_hevc_10bit_hdr_preserve_burn_sub",
+			spec: ProfileSpec{
+				Label:            "2160p-20m",
+				VideoCodec:       "hevc",
+				AudioCodec:       "opus",
+				TargetWidth:      3840,
+				TargetHeight:     1600,
+				VideoBitrateBPS:  20_000_000,
+				AudioChannels:    6,
+				TargetBitDepth:   10,
+				ToneMapSDR:       false,
+				SelectedAudioIdx: 2,
+				BurnSubtitleIdx:  4,
+			},
+			want: "2160p-hevc-opus-3840x1600-b20000-c6-d10-tm0-a2-s4",
+		},
+		{
+			name: "hybrid_audio_only",
+			spec: ProfileSpec{
+				Label:            "hybrid",
+				VideoCodec:       "hevc",
+				AudioCodec:       "aac",
+				TargetWidth:      3840,
+				TargetHeight:     2160,
+				VideoBitrateBPS:  0,
+				AudioChannels:    2,
+				TargetBitDepth:   10,
+				ToneMapSDR:       false,
+				SelectedAudioIdx: 1,
+				BurnSubtitleIdx:  -1,
+			},
+			want: "hybrid-hevc-aac-3840x2160-b0-c2-d10-tm0-a1-sn",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tok := EncodeProfileToken(tc.spec)
+			if tok != tc.want {
+				t.Fatalf("EncodeProfileToken = %q, want %q", tok, tc.want)
+			}
+			if len(tok) > 80 {
+				t.Fatalf("token length %d exceeds 80 chars: %q", len(tok), tok)
+			}
+			got, ok := DecodeProfileToken(tok)
+			if !ok {
+				t.Fatalf("DecodeProfileToken(%q) failed", tok)
+			}
+			wantDecoded := tc.spec
+			wantDecoded.Label = RungLabel(tc.spec.Label, tc.spec.TargetHeight)
+			if got != wantDecoded {
+				t.Fatalf("DecodeProfileToken mismatch:\n got: %+v\nwant: %+v", got, wantDecoded)
+			}
+		})
+	}
+
+	for _, bad := range []string{
+		"",
+		"1080p-8m-h264-aac-abcdef123456",
+		"1080p-h264-aac-1920x800-b8000-c2-d9-tm1-a1-sn",
+		"1080p-h264-aac-1920x800-b8000-c2-d8-tm2-a1-sn",
+		"1080p-h264-aac-bad-b8000-c2-d8-tm1-a1-sn",
+		"1080p-H264-aac-1920x800-b8000-c2-d8-tm1-a1-sn",
+		"../etc/passwd",
+	} {
+		if _, ok := DecodeProfileToken(bad); ok {
+			t.Fatalf("expected DecodeProfileToken(%q) to fail", bad)
+		}
+	}
+}
+
+func TestPlanGridDurationMSPropagation(t *testing.T) {
+	asset := AssetDescriptor{
+		AssetID:      99,
+		Container:    "mkv",
+		DurationMS:   60_000,
+		BitrateBPS:   10_000_000,
+		Video:        &VideoStream{Index: 0, Codec: "h264", Width: 1920, Height: 1080, BitDepth: 8},
+		AudioStreams: []AudioStream{{Index: 1, Codec: "aac", Channels: 2, IsDefault: true}},
+	}
+	client := ClientCapability{
+		Containers:    []string{"mp4"},
+		VideoCodecs:   []string{"h264"},
+		AudioCodecs:   []string{"aac"},
+		MaxBitrateBPS: 4_000_000,
+	}
+
+	pDefault, err := Plan(PlanRequest{Asset: asset, Client: client, AllowTranscode: true})
+	if err != nil {
+		t.Fatalf("Plan default grid: %v", err)
+	}
+	if pDefault.GridDurationMS != DefaultGridDurationMS {
+		t.Fatalf("default GridDurationMS = %d, want %d", pDefault.GridDurationMS, DefaultGridDurationMS)
+	}
+
+	pCustom, err := Plan(PlanRequest{Asset: asset, Client: client, AllowTranscode: true, GridDurationMS: 4000})
+	if err != nil {
+		t.Fatalf("Plan custom grid: %v", err)
+	}
+	if pCustom.GridDurationMS != 4000 {
+		t.Fatalf("custom GridDurationMS = %d, want 4000", pCustom.GridDurationMS)
+	}
+}
+

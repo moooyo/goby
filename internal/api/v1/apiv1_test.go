@@ -922,3 +922,183 @@ func TestBlobTicketAuthorizesBlobsRejectsAssetsAndRevokes(t *testing.T) {
 		t.Fatalf("expected 401 for blob ticket after session revocation, got %d", revokedBlob.Code)
 	}
 }
+
+func TestPlaybackSessionGridInterlacedAndFontURLs(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	evBus := bus.NewMemoryBus("node-p1-test")
+	idSvc := identity.NewService(identity.NewMemoryRepository(), evBus,
+		identity.WithBcryptCost(bcrypt.MinCost),
+		identity.WithClock(nowFn),
+	)
+	t.Cleanup(func() { _ = idSvc.Close() })
+
+	allowTC := true
+	_, err := idSvc.CreateUser(context.Background(), identity.CreateUserInput{
+		Username:         "viewer",
+		Password:         "secret123",
+		Role:             identity.RoleUser,
+		AllowTranscode:   &allowTC,
+		AllowedLibraries: []int64{1},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	blobStore := blob.NewMemoryStore()
+	fontBytes1 := []byte{0x00, 0x01, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04} // TTF magic
+	fontKey1, _, err := blobStore.Put(context.Background(), bytes.NewReader(fontBytes1))
+	if err != nil {
+		t.Fatalf("put font1: %v", err)
+	}
+	fontBytes2 := []byte("OTTO-font-data")
+	fontKey2, _, err := blobStore.Put(context.Background(), bytes.NewReader(fontBytes2))
+	if err != nil {
+		t.Fatalf("put font2: %v", err)
+	}
+	coverKey, _, err := blobStore.Put(context.Background(), bytes.NewReader([]byte("jpeg-cover")))
+	if err != nil {
+		t.Fatalf("put cover: %v", err)
+	}
+
+	catRepo := newStubCatalogRepo()
+	catRepo.libs[1] = catalog.LibraryView{ID: 1, Name: "Anime", Kind: catalog.LibraryKindMovie, ItemCount: 1}
+	summary := catalog.ItemSummary{
+		ID:          202,
+		LibraryID:   1,
+		Kind:        catalog.KindMovie,
+		Title:       "Interlaced Anime",
+		SortTitle:   "Interlaced Anime",
+		DurationMS:  120_000,
+		AddedAtUnix: now.UnixMilli(),
+	}
+	catRepo.shards[1] = []catalog.ItemSummary{summary}
+	catRepo.details[202] = &catalog.ItemDetail{
+		ItemSummary: summary,
+		Versions: []catalog.MediaVersion{
+			{
+				ID:        2001,
+				ItemID:    202,
+				Label:     "1080i",
+				IsDefault: true,
+				Assets: []catalog.MediaAsset{
+					{
+						ID:            601,
+						VersionID:     2001,
+						LibraryID:     1,
+						RelPath:       "anime/1080i.mp4",
+						Container:     "mp4",
+						DurationMS:    120_000,
+						BitrateBPS:    5_000_000,
+						MediaRevision: 1,
+						Status:        "active",
+						Streams: []catalog.MediaStream{
+							{AssetID: 601, StreamIndex: 0, Kind: "video", Codec: "h264", Width: 1920, Height: 1080, BitDepth: 8, IsInterlaced: true},
+							{AssetID: 601, StreamIndex: 1, Kind: "audio", Codec: "aac", Channels: 2, IsDefault: true},
+						},
+						Attachments: []catalog.MediaAttachment{
+							{AssetID: 601, Filename: "SubFont.ttf", MimeType: "application/x-truetype-font", BlobKey: fontKey1},
+							{AssetID: 601, Filename: "Heading.otf", MimeType: "font/otf", BlobKey: fontKey2},
+							{AssetID: 601, Filename: "Duplicate.ttf", MimeType: "font/ttf", BlobKey: fontKey1},
+							{AssetID: 601, Filename: "cover.jpg", MimeType: "image/jpeg", BlobKey: coverKey},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	catIdx := catalog.NewIndex(catalog.IndexConfig{MaxMemoryBytes: 8 << 20})
+	catSvc := catalog.NewService(catIdx, catRepo)
+	if err := catSvc.RefreshAll(context.Background()); err != nil {
+		t.Fatalf("RefreshAll: %v", err)
+	}
+
+	signer, err := ticket.NewSigner(ticket.KeyRing{ActiveEpoch: 1, Keys: map[uint32][]byte{1: bytes.Repeat([]byte("k"), 32)}})
+	if err != nil {
+		t.Fatalf("NewSigner: %v", err)
+	}
+	mpSvc, err := mediaplane.NewService(mediaplane.Config{
+		Signer:         signer,
+		Revocations:    idSvc.RevocationCache(),
+		Blobs:          blobStore,
+		GridDurationMS: 2000,
+		Now:            nowFn,
+	})
+	if err != nil {
+		t.Fatalf("mediaplane.NewService: %v", err)
+	}
+
+	h := apiv1.NewHandler(apiv1.Config{
+		NodeID:         "node-p1-test",
+		Identity:       idSvc,
+		Catalog:        catSvc,
+		MediaPlane:     mpSvc,
+		GridDurationMS: 2000,
+		Now:            nowFn,
+	})
+	mux := http.NewServeMux()
+	mux.Handle("/api/v1/", h.Routes())
+	mux.Handle("/media/v1/", mpSvc.Handler())
+
+	loginRec := doJSON(t, mux, http.MethodPost, "/api/v1/auth/login", "", map[string]string{
+		"username": "viewer",
+		"password": "secret123",
+	})
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("login status=%d body=%s", loginRec.Code, loginRec.Body.String())
+	}
+	var loginResp apiv1.LoginResponse
+	_ = json.Unmarshal(loginRec.Body.Bytes(), &loginResp)
+
+	// 1. Capabilities and playback session MUST agree on GridDurationMS=2000.
+	capRec := doJSON(t, mux, http.MethodGet, "/api/v1/playback/capabilities", loginResp.AccessToken, nil)
+	var caps apiv1.CapabilitiesResponse
+	_ = json.Unmarshal(capRec.Body.Bytes(), &caps)
+	if caps.GridDurationMS != 2000 {
+		t.Fatalf("capabilities GridDurationMS = %d, want 2000", caps.GridDurationMS)
+	}
+
+	// 2. Interlaced video forces Tier 3 transcode even on Direct-Play-capable MP4/H.264/AAC client,
+	//    reports GridDurationMS=2000, and returns deduplicated signed font_urls for embedded fonts only.
+	sessRec := doJSON(t, mux, http.MethodPost, "/api/v1/playback/sessions", loginResp.AccessToken, apiv1.CreatePlaybackSessionRequest{
+		ItemID: 202,
+		Client: apiv1.ClientCapability{
+			Containers:       []string{"mp4"},
+			VideoCodecs:      []string{"h264"},
+			AudioCodecs:      []string{"aac"},
+			MaxWidth:         1920,
+			MaxHeight:        1080,
+			MaxBitrateBPS:    20_000_000,
+			MaxAudioChannels: 2,
+			ClientASS:        true,
+		},
+	})
+	if sessRec.Code != http.StatusOK {
+		t.Fatalf("session status=%d body=%s", sessRec.Code, sessRec.Body.String())
+	}
+	var sess apiv1.PlaybackSessionResponse
+	if err := json.Unmarshal(sessRec.Body.Bytes(), &sess); err != nil {
+		t.Fatalf("decode session: %v", err)
+	}
+	if sess.Tier != playback.TierWindowTranscode {
+		t.Fatalf("expected interlaced asset to plan TierWindowTranscode, got %s", sess.Tier)
+	}
+	if sess.GridDurationMS != 2000 {
+		t.Fatalf("session GridDurationMS = %d, want 2000", sess.GridDurationMS)
+	}
+	if len(sess.FontURLs) != 2 {
+		t.Fatalf("expected 2 deduplicated font_urls (skipping cover.jpg and duplicate), got %v", sess.FontURLs)
+	}
+
+	// Verify both font URLs serve HTTP 200 with exact font bytes via mediaplane blob route.
+	wantBlobs := [][]byte{fontBytes1, fontBytes2}
+	for i, fu := range sess.FontURLs {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, fu, nil))
+		if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), wantBlobs[i]) {
+			t.Fatalf("GET font_urls[%d] (%q) = (%d, %q), want (200, %q)", i, fu, rec.Code, rec.Body.Bytes(), wantBlobs[i])
+		}
+	}
+}

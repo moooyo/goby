@@ -561,16 +561,18 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	var embyHandler http.Handler
 	if cfg.EnableEmby {
 		embyAdapter = emby.NewAdapter(emby.Config{
-			ServerName:  "Goby",
-			ListenAddr:  cfg.ListenAddr,
-			Identity:    identitySvc,
-			Catalog:     catalogSvc,
-			Playstate:   playstateSvc,
-			MediaPlane:  mediaPlaneSvc,
-			Blobs:       blobs,
-			Bus:         eventBus,
-			Diagnostics: diagnostics,
-			Now:         nowFn,
+			ServerName:        "Goby",
+			ListenAddr:        cfg.ListenAddr,
+			ServerVideoCodecs: serverVideoCodecs,
+			GridDurationMS:    cfg.TranscodeGridMS,
+			Identity:          identitySvc,
+			Catalog:           catalogSvc,
+			Playstate:         playstateSvc,
+			MediaPlane:        mediaPlaneSvc,
+			Blobs:             blobs,
+			Bus:               eventBus,
+			Diagnostics:       diagnostics,
+			Now:               nowFn,
 		})
 		embyHandler = embyAdapter.Handler()
 	}
@@ -601,15 +603,17 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			}
 		}
 		plexAdapter = plex.NewAdapter(plex.Config{
-			FriendlyName:   "Goby",
-			Identity:       identitySvc,
-			Catalog:        catalogSvc,
-			Playstate:      playstateSvc,
-			MediaPlane:     mediaPlaneSvc,
-			Diagnostics:    diagnostics,
-			AssetLibraryID: assetLibFn,
-			AssetItemID:    assetItemFn,
-			Now:            nowFn,
+			FriendlyName:      "Goby",
+			ServerVideoCodecs: serverVideoCodecs,
+			GridDurationMS:    cfg.TranscodeGridMS,
+			Identity:          identitySvc,
+			Catalog:           catalogSvc,
+			Playstate:         playstateSvc,
+			MediaPlane:        mediaPlaneSvc,
+			Diagnostics:       diagnostics,
+			AssetLibraryID:    assetLibFn,
+			AssetItemID:       assetItemFn,
+			Now:               nowFn,
 		})
 		plexHandler = plexAdapter.Handler()
 	}

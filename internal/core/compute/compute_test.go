@@ -914,6 +914,7 @@ func TestRemoteWorkerRunnerDemuxStreamAndRangeURLFallback(t *testing.T) {
 		seenRangeURLs  []string
 		seenBodyChunks []string
 		seenCallerIDs  []string
+		seenPreRolls   []int64
 		forceBusy      atomic.Bool
 	)
 
@@ -950,6 +951,11 @@ func TestRemoteWorkerRunnerDemuxStreamAndRangeURLFallback(t *testing.T) {
 		seenModes = append(seenModes, hdr.InputMode)
 		seenRangeURLs = append(seenRangeURLs, hdr.SourceRangeURL)
 		seenBodyChunks = append(seenBodyChunks, string(bodyBytes))
+		var preRoll int64
+		if hdr.WindowSpec != nil {
+			preRoll = hdr.WindowSpec.PreRollMS
+		}
+		seenPreRolls = append(seenPreRolls, preRoll)
 		mu.Unlock()
 
 		w.WriteHeader(http.StatusOK)
@@ -1026,9 +1032,9 @@ func TestRemoteWorkerRunnerDemuxStreamAndRangeURLFallback(t *testing.T) {
 			SourceChroma:     ffmpeg.Chroma420,
 			AudioCodec:       "aac",
 		},
-		DemuxWindowReader: func(_ context.Context, startMS, windowMS int64) (io.ReadCloser, error) {
+		DemuxWindowReader: func(_ context.Context, startMS, windowMS int64) (io.ReadCloser, int64, error) {
 			chunk := fmt.Sprintf("demux-chunk@%dms+%dms", startMS, windowMS)
-			return io.NopCloser(strings.NewReader(chunk)), nil
+			return io.NopCloser(strings.NewReader(chunk)), 1250, nil
 		},
 	}
 	seg2, err := sched.FetchSegment(ctx, demuxReq)
@@ -1099,6 +1105,9 @@ func TestRemoteWorkerRunnerDemuxStreamAndRangeURLFallback(t *testing.T) {
 	}
 	if seenBodyChunks[0] != "demux-chunk@8000ms+24000ms" {
 		t.Fatalf("unexpected demux body chunk: %q", seenBodyChunks[0])
+	}
+	if seenPreRolls[0] != 1250 || seenPreRolls[1] != 0 {
+		t.Fatalf("unexpected observed WindowSpec.PreRollMS: %v, want [1250 0]", seenPreRolls)
 	}
 	if seenBodyChunks[1] != "" || seenRangeURLs[1] != "http://goby-edge/media/v1/range/ticket-xyz" {
 		t.Fatalf("unexpected range_url request: body=%q url=%q", seenBodyChunks[1], seenRangeURLs[1])
@@ -1683,10 +1692,10 @@ func TestRemoteWorkerRunnerSlicesBoundedAudioSegmentSchedule(t *testing.T) {
 			AudioStreamIndex: 1,
 			AudioCodec:       "aac",
 		},
-		DemuxWindowReader: func(_ context.Context, startMS, windowMS int64) (io.ReadCloser, error) {
+		DemuxWindowReader: func(_ context.Context, startMS, windowMS int64) (io.ReadCloser, int64, error) {
 			gotDemuxAt = startMS
 			gotDemuxW = windowMS
-			return io.NopCloser(strings.NewReader("demux-audio")), nil
+			return io.NopCloser(strings.NewReader("demux-audio")), 750, nil
 		},
 	}, func(int, []byte) error { return nil })
 	if err != nil {
@@ -1699,6 +1708,9 @@ func TestRemoteWorkerRunnerSlicesBoundedAudioSegmentSchedule(t *testing.T) {
 	}
 	if gotJob.AudioSpec == nil || gotJob.AudioSpec.StartMS != wantStartMS {
 		t.Fatalf("jobHdr.AudioSpec.StartMS = %+v, want %d", gotJob.AudioSpec, wantStartMS)
+	}
+	if gotJob.AudioSpec.PreRollMS != 750 {
+		t.Fatalf("jobHdr.AudioSpec.PreRollMS = %d, want 750", gotJob.AudioSpec.PreRollMS)
 	}
 	// Bounded slice: [3 : 3+4+2] = [3 : 9] -> 6 entries (not all 12!).
 	if len(gotJob.SegmentSchedule) != 6 {

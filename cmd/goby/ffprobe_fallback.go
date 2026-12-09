@@ -141,6 +141,7 @@ type ffprobeStream struct {
 	BitsPerRaw      string            `json:"bits_per_raw_sample"`
 	Width           int               `json:"width"`
 	Height          int               `json:"height"`
+	FieldOrder      string            `json:"field_order"`
 	ColorSpace      string            `json:"color_space"`
 	ColorTransfer   string            `json:"color_transfer"`
 	Channels        int               `json:"channels"`
@@ -223,6 +224,7 @@ func parseFFprobeJSON(raw []byte, containerHint string) (probe.AssetFacts, error
 			ColorSpace:    strings.ToLower(strings.TrimSpace(st.ColorSpace)),
 			ColorTransfer: strings.ToLower(strings.TrimSpace(st.ColorTransfer)),
 			DVProfile:     dvProfile,
+			Interlaced:    kind == probe.KindVideo && isInterlacedFieldOrder(st.FieldOrder),
 			Channels:      st.Channels,
 			ChannelLayout: strings.TrimSpace(st.ChannelLayout),
 			SampleRate:    int(parseInt64String(st.SampleRate)),
@@ -247,6 +249,15 @@ func parseFFprobeJSON(raw []byte, containerHint string) (probe.AssetFacts, error
 	}
 
 	return facts, nil
+}
+
+func isInterlacedFieldOrder(fieldOrder string) bool {
+	switch strings.ToLower(strings.TrimSpace(fieldOrder)) {
+	case "tt", "bb", "tb", "bt":
+		return true
+	default:
+		return false
+	}
 }
 
 func normalizeFFprobeContainer(formatName, hint string) string {

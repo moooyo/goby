@@ -105,10 +105,10 @@ type AssetResolver interface {
 	ResolveAsset(ctx context.Context, assetID int64) (AssetMeta, storage.Backend, error)
 }
 
-// TranscodeSpec holds structured playback planner encoding targets keyed by
-// ProfileHash so mediaplane preserves exact aspect-ratio dimensions, selected
-// audio/subtitle tracks, bit depth, and HDR tone-mapping without decoding
-// opaque profile hashes.
+// TranscodeSpec holds structured playback planner encoding targets decoded
+// directly from a stateless canonical ProfileHash token so any node in a
+// multi-node cluster preserves exact aspect-ratio dimensions, selected
+// audio/subtitle tracks, bit depth, and HDR tone-mapping with zero shared state.
 type TranscodeSpec struct {
 	VideoCodec       string
 	AudioCodec       string
@@ -133,12 +133,12 @@ type TranscodeRequest struct {
 	Track             string // e.g. "audio-1" or "muxed"
 	AudioTrackIdx     int    // 0-based container audio track index (-1 if none)
 	SegmentIndex      int    // -1 for init.mp4, >=0 for segN.m4s
-	GridMS            int64  // deterministic segment grid size in milliseconds (default 4000)
+	GridMS            int64  // deterministic segment grid size in milliseconds (default 2000)
 	StartMS           int64  // segment start timestamp in milliseconds (0 for init)
 	DurationMS        int64  // segment duration in milliseconds (0 for init)
 	Spec              *TranscodeSpec
 	SegmentSchedule   []cmaf.SegmentSpec
-	DemuxWindowReader func(ctx context.Context, startMS, windowMS int64) (io.ReadCloser, error)
+	DemuxWindowReader func(ctx context.Context, startMS, windowMS int64) (rc io.ReadCloser, preRollMS int64, err error)
 	DemuxInputFormat  string // e.g. "mp4" when DemuxWindowReader produces fMP4
 }
 

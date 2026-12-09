@@ -87,12 +87,13 @@ func (r *LocalFFmpegRunner) RunStream(ctx context.Context, rawReq SegmentRequest
 			spec.Hardware = r.Hardware
 		}
 		if req.DemuxWindowReader != nil {
-			rc, derr := req.DemuxWindowReader(ctx, spec.StartMS, spec.DurationMS)
+			rc, preRollMS, derr := req.DemuxWindowReader(ctx, spec.StartMS, spec.DurationMS)
 			if derr != nil {
 				return fmt.Errorf("compute: open demux window stream: %w", derr)
 			}
 			demuxRC = rc
 			spec.Input = "pipe:0"
+			spec.PreRollMS = max(int64(0), preRollMS)
 			if req.DemuxInputFormat != "" {
 				spec.InputFormat = req.DemuxInputFormat
 			}
@@ -127,12 +128,13 @@ func (r *LocalFFmpegRunner) RunStream(ctx context.Context, rawReq SegmentRequest
 			startMS = spec.StartMS
 		}
 		if req.DemuxWindowReader != nil {
-			rc, derr := req.DemuxWindowReader(ctx, spec.StartMS, spec.DurationMS)
+			rc, preRollMS, derr := req.DemuxWindowReader(ctx, spec.StartMS, spec.DurationMS)
 			if derr != nil {
 				return fmt.Errorf("compute: open demux audio stream: %w", derr)
 			}
 			demuxRC = rc
 			spec.Input = "pipe:0"
+			spec.PreRollMS = max(int64(0), preRollMS)
 			if req.DemuxInputFormat != "" {
 				spec.InputFormat = req.DemuxInputFormat
 			}
@@ -313,9 +315,10 @@ func (r *RemoteWorkerRunner) RunStream(ctx context.Context, rawReq SegmentReques
 		capReq.SourceChroma = req.WindowSpec.SourceChroma
 		capReq.SourceHDR = req.WindowSpec.SourceHDR
 		capReq.SourceInterlaced = req.WindowSpec.SourceInterlaced
+		capReq.PreserveHDR = req.WindowSpec.PreserveHDR
 		capReq.TargetCodec = req.WindowSpec.VideoCodec
 		capReq.TargetBitDepth = req.WindowSpec.TargetBitDepth
-		capReq.BurnSubtitle = req.WindowSpec.BurnSubtitlePath != ""
+		capReq.BurnSubtitle = req.WindowSpec.BurnSubtitlePath != "" || req.WindowSpec.BurnSubtitleCodec != ""
 	} else if req.AudioSpec == nil {
 		return fmt.Errorf("%w: audio_spec is required for %s", ErrUnsupportedInput, ModeAudioCMAF)
 	}
@@ -353,17 +356,19 @@ func (r *RemoteWorkerRunner) RunStream(ctx context.Context, rawReq SegmentReques
 	}
 
 	var (
-		body        io.ReadCloser
-		contentType string
+		body           io.ReadCloser
+		contentType    string
+		demuxPreRollMS int64
 	)
 
 	if req.DemuxWindowReader != nil {
-		rc, derr := req.DemuxWindowReader(ctx, startMS, windowMS)
+		rc, preRollMS, derr := req.DemuxWindowReader(ctx, startMS, windowMS)
 		if derr != nil {
 			return fmt.Errorf("compute: open demux window stream: %w", derr)
 		}
 		defer rc.Close()
 		body = rc
+		demuxPreRollMS = max(int64(0), preRollMS)
 		jobHdr.InputMode = InputModeDemuxStream
 		contentType = "application/octet-stream"
 	} else if strings.TrimSpace(req.SourceRangeURL) != "" {
@@ -384,6 +389,7 @@ func (r *RemoteWorkerRunner) RunStream(ctx context.Context, rawReq SegmentReques
 		}
 		if jobHdr.InputMode == InputModeDemuxStream {
 			spec.Input = "pipe:0"
+			spec.PreRollMS = demuxPreRollMS
 			if req.DemuxInputFormat != "" {
 				spec.InputFormat = req.DemuxInputFormat
 			}
@@ -409,6 +415,7 @@ func (r *RemoteWorkerRunner) RunStream(ctx context.Context, rawReq SegmentReques
 		}
 		if jobHdr.InputMode == InputModeDemuxStream {
 			spec.Input = "pipe:0"
+			spec.PreRollMS = demuxPreRollMS
 			if req.DemuxInputFormat != "" {
 				spec.InputFormat = req.DemuxInputFormat
 			}
