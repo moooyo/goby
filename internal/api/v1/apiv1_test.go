@@ -281,7 +281,7 @@ func setupTestEnv(t *testing.T) *testEnv {
 			PositionMS:     st.PositionMS,
 			PlayCount:      st.PlayCount,
 			Favorite:       st.Favorite,
-			LastPlayedUnix: st.LastPlayedUnix * 1000,
+			LastPlayedUnix: st.LastPlayedUnix,
 		})
 	})
 

@@ -1556,6 +1556,10 @@ func (u *userEntry) getState(itemID int64) (UserItemSummary, bool) {
 func (u *userEntry) applyDelta(itemID int64, state UserItemSummary) {
 	u.mu.Lock()
 	prev := u.states[itemID]
+	if prev.LastPlayedUnix > 0 && state.LastPlayedUnix > 0 && state.LastPlayedUnix < prev.LastPlayedUnix {
+		u.mu.Unlock()
+		return
+	}
 	u.states[itemID] = state
 	u.updateSecondaryLocked(itemID, state)
 	if prev.Watched != state.Watched {
@@ -1785,6 +1789,10 @@ func (c *userStateCache) ApplyDelta(userID, itemID int64, state UserItemSummary)
 
 	// User not yet hydrated in LRU: record full delta so it is overlaid atomically upon hydration.
 	m := c.getOrCreatePendingLocked(userID)
+	if cur, ok := m[itemID]; ok && cur.hasFull && cur.full.LastPlayedUnix > 0 && state.LastPlayedUnix > 0 && state.LastPlayedUnix < cur.full.LastPlayedUnix {
+		c.mu.Unlock()
+		return
+	}
 	m[itemID] = pendingItemDelta{
 		hasFull: true,
 		full:    state,

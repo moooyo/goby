@@ -119,7 +119,8 @@ func TestPGBusDispatchDedup(t *testing.T) {
 		{Seq: 2, Topic: TopicPlaystate, NodeID: "node-remote", Timestamp: ts.Add(time.Second), Payload: json.RawMessage(`{"n":2}`)},
 		{Seq: 2, Topic: TopicPlaystate, NodeID: "node-remote", Timestamp: ts.Add(time.Second), Payload: json.RawMessage(`{"n":2}`)}, // duplicate
 		{Seq: 5, Topic: TopicPlaystate, NodeID: "node-other", Timestamp: ts.Add(2 * time.Second), Payload: json.RawMessage(`{"n":5}`)},
-		{Seq: 3, Topic: TopicPlaystate, NodeID: "node-remote", Timestamp: ts.Add(3 * time.Second), Payload: json.RawMessage(`{"n":3}`)}, // out-of-order
+		{Seq: 3, Topic: TopicPlaystate, NodeID: "node-remote", Timestamp: ts.Add(3 * time.Second), Payload: json.RawMessage(`{"n":3}`)}, // out-of-order late commit
+		{Seq: 3, Topic: TopicPlaystate, NodeID: "node-remote", Timestamp: ts.Add(3 * time.Second), Payload: json.RawMessage(`{"n":3}`)}, // duplicate
 		{Seq: 5, Topic: TopicPlaystate, NodeID: "node-other", Timestamp: ts.Add(2 * time.Second), Payload: json.RawMessage(`{"n":5}`)},  // duplicate
 		{Seq: 0, Topic: TopicPlaystate, NodeID: "node-fallback", Timestamp: ts.Add(4 * time.Second), Payload: json.RawMessage(`{"n":0}`)},
 		{Seq: 6, Topic: TopicPlaystate, NodeID: "node-remote", Timestamp: ts.Add(5 * time.Second), Payload: json.RawMessage(`{"n":6}`)},
@@ -130,7 +131,7 @@ func TestPGBusDispatchDedup(t *testing.T) {
 		}
 	}
 
-	wantSeqs := []int64{1, 2, 5, 0, 6}
+	wantSeqs := []int64{1, 2, 5, 3, 0, 6}
 	if len(received) != len(wantSeqs) {
 		t.Fatalf("received %d events, want %d: %+v", len(received), len(wantSeqs), received)
 	}
@@ -139,17 +140,20 @@ func TestPGBusDispatchDedup(t *testing.T) {
 			t.Fatalf("received[%d].Seq = %d, want %d", i, received[i].Seq, wantSeq)
 		}
 	}
-	if received[0].NodeID != "node-remote" || received[2].NodeID != "node-other" || received[3].NodeID != "node-fallback" {
+	if received[0].NodeID != "node-remote" || received[2].NodeID != "node-other" || received[4].NodeID != "node-fallback" {
 		t.Fatalf("originating NodeID not preserved: %+v", received)
 	}
 	if !received[0].Timestamp.Equal(ts) {
 		t.Fatalf("Timestamp = %v, want %v", received[0].Timestamp, ts)
 	}
-	if gotLast := b.lastSeq.Load(); gotLast != 6 {
-		t.Fatalf("lastSeq = %d, want 6", gotLast)
+	if gotHigh := b.tracker.HighSeq(); gotHigh != 6 {
+		t.Fatalf("highSeq = %d, want 6", gotHigh)
+	}
+	if gotContig := b.tracker.ContiguousSeq(); gotContig != 3 {
+		t.Fatalf("contiguousSeq = %d, want 3 (gap at 4 still open)", gotContig)
 	}
 
-	// Concurrent overlapping sequences must never double-deliver any sequence.
+	// Concurrent overlapping sequences must deliver every sequence exactly once.
 	var concMu sync.Mutex
 	seen := make(map[int64]int)
 	b.Subscribe(TopicCatalogDelta, func(_ context.Context, ev Event) {
@@ -161,27 +165,261 @@ func TestPGBusDispatchDedup(t *testing.T) {
 	var wg sync.WaitGroup
 	for g := 0; g < 8; g++ {
 		wg.Add(1)
-		go func() {
+		go func(worker int) {
 			defer wg.Done()
-			for seq := int64(7); seq <= 50; seq++ {
-				_ = b.dispatchDedup(ctx, Event{
-					Seq:       seq,
-					Topic:     TopicCatalogDelta,
-					NodeID:    "node-remote",
-					Timestamp: ts,
-				})
+			if worker%2 == 0 {
+				for seq := int64(7); seq <= 50; seq++ {
+					_ = b.dispatchDedup(ctx, Event{
+						Seq:       seq,
+						Topic:     TopicCatalogDelta,
+						NodeID:    "node-remote",
+						Timestamp: ts,
+					})
+				}
+			} else {
+				// Reverse order to force concurrent out-of-order arrivals under -race.
+				for seq := int64(50); seq >= 7; seq-- {
+					_ = b.dispatchDedup(ctx, Event{
+						Seq:       seq,
+						Topic:     TopicCatalogDelta,
+						NodeID:    "node-remote",
+						Timestamp: ts,
+					})
+				}
 			}
-		}()
+		}(g)
 	}
 	wg.Wait()
 
-	for seq, count := range seen {
-		if count != 1 {
-			t.Fatalf("seq %d delivered %d times, want at most 1", seq, count)
+	for seq := int64(7); seq <= 50; seq++ {
+		if count := seen[seq]; count != 1 {
+			t.Fatalf("seq %d delivered %d times, want 1", seq, count)
 		}
 	}
-	if gotLast := b.lastSeq.Load(); gotLast != 50 {
-		t.Fatalf("lastSeq after concurrent dispatch = %d, want 50", gotLast)
+	if gotHigh := b.tracker.HighSeq(); gotHigh != 50 {
+		t.Fatalf("highSeq after concurrent dispatch = %d, want 50", gotHigh)
+	}
+}
+
+func TestPGBusOutOfOrderDeliveryAndDedup(t *testing.T) {
+	b := &PGBus{
+		nodeID: "node-local",
+		local:  NewMemoryBus("node-local"),
+	}
+	defer b.local.Close()
+	b.tracker.Seed(99)
+
+	var got []int64
+	b.Subscribe(TopicPlaystate, func(_ context.Context, ev Event) {
+		got = append(got, ev.Seq)
+	})
+
+	ctx := context.Background()
+	ts := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	// Tx B (seq=101) commits before Tx A (seq=100), then duplicates arrive.
+	for _, seq := range []int64{101, 100, 101, 100} {
+		if err := b.dispatchDedup(ctx, Event{
+			Seq:       seq,
+			Topic:     TopicPlaystate,
+			NodeID:    "node-remote",
+			Timestamp: ts,
+		}); err != nil {
+			t.Fatalf("dispatchDedup(%d): %v", seq, err)
+		}
+	}
+
+	if len(got) != 2 || got[0] != 101 || got[1] != 100 {
+		t.Fatalf("delivered seqs = %v, want [101 100]", got)
+	}
+	contig, high, seenLen, gapLen := b.tracker.Stats()
+	if contig != 101 || high != 101 || seenLen != 0 || gapLen != 0 {
+		t.Fatalf("tracker stats = (contig=%d high=%d seen=%d gaps=%d), want (101, 101, 0, 0)", contig, high, seenLen, gapLen)
+	}
+}
+
+func TestPGBusGapFillLateCommitAndRollbackRetirement(t *testing.T) {
+	var nowMu sync.Mutex
+	curNow := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	getNow := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+	advanceNow := func(d time.Duration) {
+		nowMu.Lock()
+		curNow = curNow.Add(d)
+		nowMu.Unlock()
+	}
+
+	var fetchCalls atomic.Int32
+	b := &PGBus{
+		nodeID:          "node-local",
+		local:           NewMemoryBus("node-local"),
+		gapCh:           make(chan struct{}, 1),
+		gapRetryDelay:   10 * time.Millisecond,
+		gapPollInterval: 15 * time.Millisecond,
+		tracker: seqTracker{
+			gapGrace: 30 * time.Second,
+			now:      getNow,
+		},
+		fetchRangeFn: func(_ context.Context, afterSeq, maxSeq int64) ([]Event, error) {
+			call := fetchCalls.Add(1)
+			// 1st poll: seq 100 still uncommitted, seq 101 rolled back.
+			if call == 1 {
+				return nil, nil
+			}
+			// 2nd+ poll: seq 100 committed and is now visible in cluster_events; seq 101 never exists.
+			if afterSeq < 100 && maxSeq >= 100 {
+				return []Event{{
+					Seq:       100,
+					Topic:     TopicRevocation,
+					NodeID:    "node-remote",
+					Timestamp: getNow(),
+					Payload:   json.RawMessage(`{"revoked":100}`),
+				}}, nil
+			}
+			return nil, nil
+		},
+	}
+	b.tracker.Seed(99)
+
+	var (
+		mu       sync.Mutex
+		received []int64
+	)
+	b.Subscribe(TopicRevocation, func(_ context.Context, ev Event) {
+		mu.Lock()
+		received = append(received, ev.Seq)
+		mu.Unlock()
+	})
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	b.cancel = cancel
+	b.wg.Add(1)
+	go b.gapFillLoop(runCtx)
+	defer func() { _ = b.Close() }()
+
+	// Seq 102 arrives while 100 (slow commit) and 101 (rolled back) are missing.
+	if err := b.dispatchDedup(runCtx, Event{
+		Seq:       102,
+		Topic:     TopicRevocation,
+		NodeID:    "node-remote",
+		Timestamp: getNow(),
+	}); err != nil {
+		t.Fatalf("dispatchDedup(102): %v", err)
+	}
+
+	// Wait for gapFillLoop to recover late-committed seq 100.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		gotLen := len(received)
+		mu.Unlock()
+		if gotLen == 2 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	mu.Lock()
+	gotSnapshot := append([]int64(nil), received...)
+	mu.Unlock()
+	if len(gotSnapshot) != 2 || gotSnapshot[0] != 102 || gotSnapshot[1] != 100 {
+		t.Fatalf("received after late commit gap-fill = %v, want [102 100]", gotSnapshot)
+	}
+	contig, high, seenLen, gapLen := b.tracker.Stats()
+	if contig != 100 || high != 102 || seenLen != 1 || gapLen != 1 {
+		t.Fatalf("stats before rollback retirement = (contig=%d high=%d seen=%d gaps=%d), want (100, 102, 1, 1)", contig, high, seenLen, gapLen)
+	}
+
+	// Advance clock past gapGrace (30s) so rolled-back seq 101 retires and memory is reclaimed.
+	advanceNow(31 * time.Second)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		c, h, s, g := b.tracker.Stats()
+		if c == 102 && h == 102 && s == 0 && g == 0 {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	contig, high, seenLen, gapLen = b.tracker.Stats()
+	t.Fatalf("timed out waiting for rollback retirement; stats = (contig=%d high=%d seen=%d gaps=%d)", contig, high, seenLen, gapLen)
+}
+
+func TestSeqTrackerMaxWindowBoundsMemory(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	tr := seqTracker{
+		gapGrace:  30 * time.Second,
+		maxWindow: 64,
+		now:       func() time.Time { return now },
+	}
+	tr.Seed(1)
+
+	deliver, gapOpened := tr.Accept(100_000)
+	if !deliver || !gapOpened {
+		t.Fatalf("Accept(100_000) = (deliver=%v, gapOpened=%v), want (true, true)", deliver, gapOpened)
+	}
+	contig, high, seenLen, gapLen := tr.Stats()
+	if high != 100_000 || contig != 100_000-64 {
+		t.Fatalf("unexpected watermarks: contig=%d high=%d", contig, high)
+	}
+	if seenLen > 64 || gapLen > 64 {
+		t.Fatalf("memory not bounded by maxWindow=64: seenLen=%d gapLen=%d", seenLen, gapLen)
+	}
+
+	// An event within the window (99_999) is still delivered; one below floor (100) is rejected.
+	if ok, _ := tr.Accept(99_999); !ok {
+		t.Fatal("expected seq 99_999 inside window to be delivered")
+	}
+	if ok, _ := tr.Accept(100); ok {
+		t.Fatal("expected seq 100 below evicted floor to be rejected")
+	}
+
+	// After grace window expires, all gaps retire and maps drain completely.
+	tr.RetireGaps(now.Add(31 * time.Second))
+	contig, high, seenLen, gapLen = tr.Stats()
+	if contig != 100_000 || high != 100_000 || seenLen != 0 || gapLen != 0 {
+		t.Fatalf("after retirement stats = (contig=%d high=%d seen=%d gaps=%d), want (100000, 100000, 0, 0)", contig, high, seenLen, gapLen)
+	}
+}
+
+func TestValidatePGEventSizeAccountsForSeqAndTimestamp(t *testing.T) {
+	// Construct an event that fits without Seq, but exceeds maxPGPayload once a max int64 Seq is added.
+	baseEv := Event{
+		Topic:     TopicCatalogDelta,
+		NodeID:    "node-1",
+		Timestamp: time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC),
+	}
+	emptyLen, err := json.Marshal(baseEv)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	// Make payload bring pre-seq event to 7490 bytes (under 7500 without seq, over 7500 with seq).
+	padLen := maxPGPayload - 10 - len(emptyLen) - len(`,"payload":""`)
+	payloadBytes := make([]byte, padLen)
+	for i := range payloadBytes {
+		payloadBytes[i] = 'a'
+	}
+	raw, _ := json.Marshal(string(payloadBytes))
+	baseEv.Payload = raw
+
+	withoutSeq, _ := json.Marshal(baseEv)
+	if len(withoutSeq) > maxPGPayload {
+		t.Fatalf("test setup error: withoutSeq len=%d > %d", len(withoutSeq), maxPGPayload)
+	}
+	if err := validatePGEventSize(baseEv); err == nil {
+		t.Fatalf("expected validatePGEventSize to reject borderline %d-byte pre-seq event", len(withoutSeq))
+	}
+
+	// A comfortably smaller payload passes.
+	smallEv := Event{
+		Topic:     TopicCatalogDelta,
+		NodeID:    "node-1",
+		Timestamp: baseEv.Timestamp,
+		Payload:   json.RawMessage(`{"library_id":1}`),
+	}
+	if err := validatePGEventSize(smallEv); err != nil {
+		t.Fatalf("expected small event to pass validatePGEventSize, got %v", err)
 	}
 }
 

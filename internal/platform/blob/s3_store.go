@@ -11,11 +11,15 @@ import (
 	"os"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/moooyo/goby/internal/platform/s3client"
 )
 
-const defaultS3SpillThreshold int64 = 4 << 20 // 4 MiB
+const (
+	defaultS3SpillThreshold int64 = 4 << 20        // 4 MiB
+	defaultS3RefreshAge           = 24 * time.Hour // refresh aged dedup hits so concurrent MarkAndSweep retains them
+)
 
 // S3Store is an S3/MinIO-backed content-addressed Store using a 2-level sharded
 // object key layout: <prefix>/blobs/<key[0:2]>/<key[2:4]>/<key> (or
@@ -108,12 +112,18 @@ func (s *S3Store) Put(ctx context.Context, r io.Reader) (string, int64, error) {
 	key := hex.EncodeToString(hasher.Sum(nil))
 	objKey := s.objectKey(key)
 
-	// Deduplicate cleanly: skip uploading if an identical blob already exists.
+	// Deduplicate cleanly: skip uploading only if an identical blob already exists
+	// AND its LastModified is recent enough to remain safely inside the GC grace
+	// window. For aged (>= 24h) or unknown-age objects, fall through and re-PUT
+	// from the spill buffer so LastModified is refreshed before the caller commits
+	// its DB reference, preventing concurrent MarkAndSweep from deleting it.
 	info, err := s.client.HeadObject(ctx, objKey)
 	if err == nil && info.Size == written {
-		return key, written, nil
-	}
-	if err != nil && !errors.Is(err, s3client.ErrNotFound) {
+		now := s.cfg.Now().UTC()
+		if !info.LastModified.IsZero() && now.Sub(info.LastModified) < defaultS3RefreshAge {
+			return key, written, nil
+		}
+	} else if err != nil && !errors.Is(err, s3client.ErrNotFound) {
 		return "", 0, err
 	}
 

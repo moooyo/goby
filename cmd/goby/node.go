@@ -103,6 +103,7 @@ type Dependencies struct {
 
 	PlaystateConfig playstate.Config
 	JobsConfig      jobs.RunnerConfig
+	BlobGCInterval  time.Duration
 }
 
 // Node is a complete, homogeneous, stateless goby-next server node. Every node
@@ -139,11 +140,15 @@ type Node struct {
 	primaryHandler http.Handler
 	plexHandler    http.Handler
 
-	unsubCatalog func()
+	unsubCatalog   func()
+	liveBlobLister LiveBlobKeyLister
+	blobGCInterval time.Duration
 
 	mu         sync.Mutex
 	started    bool
 	closed     bool
+	bgCancel   context.CancelFunc
+	bgWG       sync.WaitGroup
 	primaryLn  net.Listener
 	plexLn     net.Listener
 	primarySrv *http.Server
@@ -400,12 +405,8 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 	// local CQRS summary, while regular progress heartbeats merge only position
 	// and timestamp so Watched/Favorite flags are never clobbered.
 	playstateSvc.OnDelta(func(st playstate.ItemState) {
-		lastPlayedMS := st.LastPlayedUnix
-		if lastPlayedMS > 0 && lastPlayedMS < 1_000_000_000_000 {
-			lastPlayedMS *= 1000
-		}
 		if st.PartialProgress {
-			catalogSvc.ApplyProgressDelta(st.UserID, st.ItemID, st.PositionMS, lastPlayedMS)
+			catalogSvc.ApplyProgressDelta(st.UserID, st.ItemID, st.PositionMS, st.LastPlayedUnix)
 			return
 		}
 		catalogSvc.ApplyPlaystate(st.UserID, st.ItemID, catalog.UserItemSummary{
@@ -413,15 +414,11 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 			PositionMS:     st.PositionMS,
 			PlayCount:      st.PlayCount,
 			Favorite:       st.Favorite,
-			LastPlayedUnix: lastPlayedMS,
+			LastPlayedUnix: st.LastPlayedUnix,
 		})
 	})
 	playstateSvc.OnProgressDelta(func(delta playstate.ProgressDelta) {
-		lastPlayedMS := delta.LastPlayedUnix
-		if lastPlayedMS > 0 && lastPlayedMS < 1_000_000_000_000 {
-			lastPlayedMS *= 1000
-		}
-		catalogSvc.ApplyProgressDelta(delta.UserID, delta.ItemID, delta.PositionMS, lastPlayedMS)
+		catalogSvc.ApplyProgressDelta(delta.UserID, delta.ItemID, delta.PositionMS, delta.LastPlayedUnix)
 	})
 
 	metaRepo := deps.MetadataRepo
@@ -635,6 +632,8 @@ func NewNode(cfg Config, deps Dependencies) (*Node, error) {
 		plexAdapter:    plexAdapter,
 		primaryHandler: primaryHandler,
 		plexHandler:    plexHandler,
+		liveBlobLister: deps.LiveBlobKeyLister,
+		blobGCInterval: deps.BlobGCInterval,
 	}
 
 	// Subscribe bus.TopicCatalogDelta -> incremental catalog.Service.RefreshItems (or RefreshLibrary fallback)
@@ -788,6 +787,7 @@ func (n *Node) Start(ctx context.Context) error {
 
 	n.playstate.Start(ctx)
 	n.jobsRunner.Start(ctx)
+	n.startPeriodicJobs(ctx)
 
 	if strings.TrimSpace(n.cfg.ListenAddr) != "" {
 		ln, err := net.Listen("tcp", n.cfg.ListenAddr)
@@ -886,6 +886,7 @@ func (n *Node) Close(ctx context.Context) error {
 	n.srvWG.Wait()
 
 	if started {
+		n.stopPeriodicJobs()
 		n.jobsRunner.Stop()
 		n.playstate.Stop()
 	}

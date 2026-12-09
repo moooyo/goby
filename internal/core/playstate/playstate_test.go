@@ -2,6 +2,8 @@ package playstate
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -163,7 +165,7 @@ func TestConcurrentFavoriteWatchedAndFlushNeverClobbers(t *testing.T) {
 		Favorite:       true,
 		PlayCount:      3,
 		PositionMS:     0,
-		LastPlayedUnix: now.Unix(),
+		LastPlayedUnix: now.UnixMilli(),
 	}}); err != nil {
 		t.Fatalf("seed UpsertBatch: %v", err)
 	}
@@ -248,7 +250,7 @@ func TestConcurrentFavoriteWatchedAndFlushNeverClobbers(t *testing.T) {
 	legacy := &legacyOnlyStore{
 		data: map[userItemKey]ItemState{
 			{userID: 5, itemID: 55}: {
-				UserID: 5, ItemID: 55, Watched: true, Favorite: true, PlayCount: 2, LastPlayedUnix: now.Unix(),
+				UserID: 5, ItemID: 55, Watched: true, Favorite: true, PlayCount: 2, LastPlayedUnix: now.UnixMilli(),
 			},
 		},
 	}
@@ -404,4 +406,212 @@ func TestCrossNodeLiveSessionThrottledBroadcast(t *testing.T) {
 	waitFor("stop removal on Node B", func() bool {
 		return broadcasts.Load() == 5 && nodeB.ActiveCountForUser(11, t0.Add(26*time.Second)) == 0
 	})
+}
+
+type errorInjectingStore struct {
+	inner     *MemoryStore
+	getErr    error
+	upsertCnt atomic.Int64
+}
+
+func (e *errorInjectingStore) UpsertBatch(ctx context.Context, states []ItemState) error {
+	e.upsertCnt.Add(1)
+	return e.inner.UpsertBatch(ctx, states)
+}
+
+func (e *errorInjectingStore) Get(ctx context.Context, userID, itemID int64) (ItemState, bool, error) {
+	if e.getErr != nil {
+		return ItemState{}, false, e.getErr
+	}
+	return e.inner.Get(ctx, userID, itemID)
+}
+
+func TestTransientDBReadErrorNeverWipesWatchHistory(t *testing.T) {
+	ctx := context.Background()
+	now := time.Unix(1_700_000_000, 0).UTC()
+	inner := NewMemoryStore()
+	seed := ItemState{
+		UserID:         7,
+		ItemID:         42,
+		Watched:        true,
+		PositionMS:     12_345,
+		PlayCount:      4,
+		Favorite:       true,
+		LastPlayedUnix: now.UnixMilli(),
+	}
+	if err := inner.UpsertBatch(ctx, []ItemState{seed}); err != nil {
+		t.Fatalf("seed UpsertBatch: %v", err)
+	}
+
+	dbErr := errors.New("connection timeout")
+	store := &errorInjectingStore{inner: inner, getErr: dbErr}
+	svc := NewService(store, nil, Config{NodeID: "node-1", FlushInterval: time.Hour})
+
+	var hookCalls atomic.Int64
+	svc.OnDelta(func(ItemState) { hookCalls.Add(1) })
+
+	// Critical writes must abort and propagate the read error without writing zeroed state.
+	if _, err := svc.SetFavorite(ctx, 7, 42, false); !errors.Is(err, dbErr) {
+		t.Fatalf("SetFavorite err = %v, want %v", err, dbErr)
+	}
+	if _, err := svc.SetWatched(ctx, 7, 42, false, now.Add(time.Second)); !errors.Is(err, dbErr) {
+		t.Fatalf("SetWatched err = %v, want %v", err, dbErr)
+	}
+	if _, err := svc.ReportStopped(ctx, 1, 7, 42, 50_000, 1_000_000, now.Add(2*time.Second)); !errors.Is(err, dbErr) {
+		t.Fatalf("ReportStopped err = %v, want %v", err, dbErr)
+	}
+	if got := store.upsertCnt.Load(); got != 0 {
+		t.Fatalf("expected 0 UpsertBatch writes on Get errors, got %d", got)
+	}
+	if got := hookCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 DeltaHook calls on Get errors, got %d", got)
+	}
+
+	// Legacy store Flush fallback (no ProgressStore) must also abort on Get error without wiping state.
+	svc.ReportHeartbeat(ctx, ActiveStream{
+		SessionID: 1, UserID: 7, ItemID: 42, PositionMS: 60_000,
+	}, now.Add(3*time.Second))
+	if err := svc.Flush(ctx); !errors.Is(err, dbErr) {
+		t.Fatalf("legacy Flush err = %v, want %v", err, dbErr)
+	}
+	if got := store.upsertCnt.Load(); got != 0 {
+		t.Fatalf("expected 0 UpsertBatch writes after failed legacy Flush, got %d", got)
+	}
+
+	// Verify persisted watch history is completely intact once DB recovers.
+	store.getErr = nil
+	got, ok, err := store.Get(ctx, 7, 42)
+	if err != nil || !ok {
+		t.Fatalf("store.Get after recovery: ok=%v err=%v", ok, err)
+	}
+	if got != seed {
+		t.Fatalf("watch history mutated after transient DB error: got %+v, want %+v", got, seed)
+	}
+}
+
+func TestSameSecondReportStoppedBeatsDelayedHeartbeat(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	svc := NewService(store, nil, Config{NodeID: "node-1", FlushInterval: time.Hour})
+
+	var progressCalls atomic.Int64
+	svc.OnProgressDelta(func(ProgressDelta) { progressCalls.Add(1) })
+
+	// Both timestamps fall within the exact same Unix second (1700000000.xxx).
+	tHeartbeat := time.Unix(1_700_000_000, 200*int64(time.Millisecond)).UTC()
+	tStopped := time.Unix(1_700_000_000, 500*int64(time.Millisecond)).UTC()
+
+	// 1. ReportStopped commits completion (>=90%) at +500ms -> Watched=true, PositionMS=0.
+	stopped, err := svc.ReportStopped(ctx, 100, 7, 42, 950_000, 1_000_000, tStopped)
+	if err != nil {
+		t.Fatalf("ReportStopped: %v", err)
+	}
+	if !stopped.Watched || stopped.PositionMS != 0 || stopped.LastPlayedUnix != tStopped.UnixMilli() {
+		t.Fatalf("unexpected stopped state: %+v", stopped)
+	}
+
+	// 2. Delayed heartbeat from earlier in the same second (+200ms) and exact same ms (+500ms)
+	// must NOT overwrite PositionMS or emit stale progress hooks.
+	svc.ReportHeartbeat(ctx, ActiveStream{
+		SessionID: 100, UserID: 7, ItemID: 42, PositionMS: 880_000,
+	}, tHeartbeat)
+	svc.ReportHeartbeat(ctx, ActiveStream{
+		SessionID: 100, UserID: 7, ItemID: 42, PositionMS: 890_000,
+	}, tStopped)
+	if err := svc.Flush(ctx); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if got := progressCalls.Load(); got != 0 {
+		t.Fatalf("delayed heartbeats emitted %d progress hooks, want 0", got)
+	}
+
+	// 3. Even a direct out-of-order UpsertProgressBatch (e.g., in-flight flush from another node)
+	// at <= stopped timestamp must NOT overwrite PositionMS or Watched.
+	if err := store.UpsertProgressBatch(ctx, []ProgressDelta{
+		{UserID: 7, ItemID: 42, PositionMS: 880_000, LastPlayedUnix: tHeartbeat.UnixMilli()},
+		{UserID: 7, ItemID: 42, PositionMS: 890_000, LastPlayedUnix: tStopped.UnixMilli()},
+	}); err != nil {
+		t.Fatalf("UpsertProgressBatch: %v", err)
+	}
+
+	got, ok, err := store.Get(ctx, 7, 42)
+	if err != nil || !ok {
+		t.Fatalf("store.Get: ok=%v err=%v", ok, err)
+	}
+	if !got.Watched || got.PositionMS != 0 || got.PlayCount != 1 || got.LastPlayedUnix != tStopped.UnixMilli() {
+		t.Fatalf("delayed same-second heartbeat clobbered stopped state: %+v", got)
+	}
+
+	// 4. A genuinely newer heartbeat in the same second (+750ms) IS accepted.
+	tReplay := time.Unix(1_700_000_000, 750*int64(time.Millisecond)).UTC()
+	svc.ReportHeartbeat(ctx, ActiveStream{
+		SessionID: 101, UserID: 7, ItemID: 42, PositionMS: 30_000,
+	}, tReplay)
+	if err := svc.Flush(ctx); err != nil {
+		t.Fatalf("Flush replay: %v", err)
+	}
+	got, _, _ = store.Get(ctx, 7, 42)
+	if !got.Watched || got.PositionMS != 30_000 || got.LastPlayedUnix != tReplay.UnixMilli() {
+		t.Fatalf("newer replay heartbeat was not applied cleanly: %+v", got)
+	}
+}
+
+func TestStalePeerDeltaAndUpsertBatchDoNotClobberNewerState(t *testing.T) {
+	ctx := context.Background()
+	sharedBus := bus.NewMemoryBus("node-a")
+	defer sharedBus.Close()
+
+	store := NewMemoryStore()
+	svc := NewService(store, sharedBus, Config{NodeID: "node-a", FlushInterval: time.Hour})
+	svc.Start(ctx)
+	defer svc.Stop()
+
+	var mu sync.Mutex
+	var hookStates []ItemState
+	svc.OnDelta(func(st ItemState) {
+		mu.Lock()
+		hookStates = append(hookStates, st)
+		mu.Unlock()
+	})
+
+	tNewer := time.Unix(1_700_000_010, 500*int64(time.Millisecond)).UTC()
+	tStale := time.Unix(1_700_000_010, 100*int64(time.Millisecond)).UTC()
+
+	// Commit newer stopped state locally on node-a.
+	if _, err := svc.ReportStopped(ctx, 1, 7, 42, 950_000, 1_000_000, tNewer); err != nil {
+		t.Fatalf("ReportStopped: %v", err)
+	}
+
+	// Stale UpsertBatch must not overwrite newer state in store.
+	if err := store.UpsertBatch(ctx, []ItemState{{
+		UserID: 7, ItemID: 42, Watched: false, PositionMS: 500_000, PlayCount: 0, LastPlayedUnix: tStale.UnixMilli(),
+	}}); err != nil {
+		t.Fatalf("stale UpsertBatch: %v", err)
+	}
+	got, _, _ := store.Get(ctx, 7, 42)
+	if !got.Watched || got.PositionMS != 0 || got.LastPlayedUnix != tNewer.UnixMilli() {
+		t.Fatalf("stale UpsertBatch clobbered newer state: %+v", got)
+	}
+
+	// Stale peer delta arriving over bus from node-b must be ignored and not emitted to local hooks.
+	rawStale, err := json.Marshal(ItemState{
+		UserID: 7, ItemID: 42, Watched: false, PositionMS: 500_000, LastPlayedUnix: tStale.UnixMilli(),
+	})
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	if err := sharedBus.Dispatch(ctx, bus.Event{
+		Topic:     bus.TopicPlaystate,
+		NodeID:    "node-b",
+		Timestamp: tStale,
+		Payload:   rawStale,
+	}); err != nil {
+		t.Fatalf("Dispatch stale peer delta: %v", err)
+	}
+	mu.Lock()
+	count := len(hookStates)
+	mu.Unlock()
+	if count != 1 {
+		t.Fatalf("expected stale peer delta to be ignored (hook count=1), got %d", count)
+	}
 }

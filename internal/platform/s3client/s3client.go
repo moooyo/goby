@@ -216,6 +216,8 @@ func (c *Client) HeadObject(ctx context.Context, key string) (ObjectInfo, error)
 	if lm := strings.TrimSpace(resp.Header.Get("Last-Modified")); lm != "" {
 		if t, parseErr := http.ParseTime(lm); parseErr == nil {
 			modTime = t.UTC()
+		} else if t, parseErr := time.Parse(time.RFC3339Nano, lm); parseErr == nil {
+			modTime = t.UTC()
 		}
 	}
 	size := resp.ContentLength

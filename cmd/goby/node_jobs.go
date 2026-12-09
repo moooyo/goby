@@ -20,6 +20,61 @@ import (
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
+const (
+	defaultBlobGCInterval = 24 * time.Hour
+	blobGCResourceKey     = "global"
+)
+
+func (n *Node) startPeriodicJobs(ctx context.Context) {
+	if n.blobs == nil || n.liveBlobLister == nil || n.jobsRunner == nil {
+		return
+	}
+	interval := n.blobGCInterval
+	if interval <= 0 {
+		interval = defaultBlobGCInterval
+	}
+
+	bgCtx, cancel := context.WithCancel(ctx)
+	n.mu.Lock()
+	n.bgCancel = cancel
+	n.mu.Unlock()
+
+	n.bgWG.Add(1)
+	go func() {
+		defer n.bgWG.Done()
+		tk := time.NewTicker(interval)
+		defer tk.Stop()
+		for {
+			select {
+			case <-bgCtx.Done():
+				return
+			case <-tk.C:
+				enqCtx, enqCancel := context.WithTimeout(bgCtx, 10*time.Second)
+				_, _, err := n.jobsRunner.Enqueue(enqCtx, jobs.EnqueueRequest{
+					Kind:        jobs.KindBlobGC,
+					ResourceKey: blobGCResourceKey,
+					Priority:    200,
+				})
+				enqCancel()
+				if err != nil && !errors.Is(err, context.Canceled) {
+					n.logger.Warn("periodic blob_gc enqueue failed", "node_id", n.cfg.NodeID, "err", err)
+				}
+			}
+		}
+	}()
+}
+
+func (n *Node) stopPeriodicJobs() {
+	n.mu.Lock()
+	cancel := n.bgCancel
+	n.bgCancel = nil
+	n.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	n.bgWG.Wait()
+}
+
 func (n *Node) registerJobHandlers(targetResolver LibraryTargetResolver, liveBlobLister LiveBlobKeyLister, subStore ExternalSubtitleStore) {
 	n.jobsRunner.Register(jobs.KindLibraryScan, func(ctx context.Context, job jobs.Job) error {
 		var payload struct {

@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -751,6 +753,54 @@ func TestNodePeerSegmentFetchAndScheduleForwarding(t *testing.T) {
 	if len(forwarded) != 2 || forwarded[1].StartMS != 3840 || forwarded[1].EndMS != 8120 {
 		t.Fatalf("expected SegmentSchedule forwarded verbatim, got %+v", forwarded)
 	}
+}
+
+func TestNodePeriodicBlobGCScheduler(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+
+	var listed atomic.Int32
+	blobStore := blob.NewMemoryStore(blob.WithClock(func() time.Time { return now.Add(-10 * 24 * time.Hour) }))
+	orphanKey, _, err := blobStore.Put(ctx, bytes.NewReader([]byte("aged-orphan-for-periodic-gc")))
+	if err != nil {
+		t.Fatalf("Put orphan: %v", err)
+	}
+
+	cfg := Config{
+		NodeID:       "node-blob-gc",
+		TicketSecret: "0123456789abcdef0123456789abcdef",
+	}
+
+	node, err := NewNode(cfg, Dependencies{
+		Now:            func() time.Time { return now },
+		Blobs:          blobStore,
+		BlobGCInterval: 20 * time.Millisecond,
+		JobsConfig: jobs.RunnerConfig{
+			NodeID:           cfg.NodeID,
+			Concurrency:      1,
+			FallbackInterval: 50 * time.Millisecond,
+		},
+		LiveBlobKeyLister: func(context.Context) (map[string]struct{}, error) {
+			listed.Add(1)
+			return map[string]struct{}{}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	if err := node.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = node.Close(context.Background()) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := blobStore.Stat(ctx, orphanKey); errors.Is(err, blob.ErrNotFound) && listed.Load() >= 1 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for periodic KindBlobGC to reclaim aged orphan (listed=%d)", listed.Load())
 }
 
 

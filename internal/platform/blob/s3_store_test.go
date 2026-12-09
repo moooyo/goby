@@ -166,7 +166,9 @@ func (s *fakeBlobS3Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Content-Length", strconv.Itoa(len(obj.data)))
-		w.Header().Set("Last-Modified", obj.modTime.Format(http.TimeFormat))
+		if !obj.modTime.IsZero() {
+			w.Header().Set("Last-Modified", obj.modTime.Format(http.TimeFormat))
+		}
 		w.Header().Set("ETag", `"`+obj.etag+`"`)
 		w.WriteHeader(http.StatusOK)
 
@@ -180,7 +182,9 @@ func (s *fakeBlobS3Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Content-Length", strconv.Itoa(len(obj.data)))
-		w.Header().Set("Last-Modified", obj.modTime.Format(http.TimeFormat))
+		if !obj.modTime.IsZero() {
+			w.Header().Set("Last-Modified", obj.modTime.Format(http.TimeFormat))
+		}
 		w.Header().Set("ETag", `"`+obj.etag+`"`)
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(obj.data)
@@ -770,5 +774,100 @@ func TestMarkAndSweepS3Store(t *testing.T) {
 	}
 	if !fake.hasObject(strayObjKey) {
 		t.Errorf("expected stray non-blob object %q to remain untouched by GC", strayObjKey)
+	}
+}
+
+func TestS3StorePutRefreshesAgedObjectForConcurrentGC(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	now := base
+
+	fake, srv := newFakeBlobS3Server(10)
+	defer srv.Close()
+	fake.now = func() time.Time { return now }
+
+	store, err := NewS3Store(fake.newClient(t, srv.URL), "goby-gc-race", WithClock(func() time.Time { return now }))
+	if err != nil {
+		t.Fatalf("NewS3Store: %v", err)
+	}
+
+	// 1. Seed two blobs at t=base: one will be re-referenced after 10 days, one remains orphaned.
+	reusedPayload := []byte("re-referenced-poster-artwork-blob")
+	reusedKey, reusedSize, err := store.Put(ctx, bytes.NewReader(reusedPayload))
+	if err != nil {
+		t.Fatalf("Put reused initial: %v", err)
+	}
+	orphanPayload := []byte("truly-orphaned-poster-artwork-blob")
+	orphanKey, orphanSize, err := store.Put(ctx, bytes.NewReader(orphanPayload))
+	if err != nil {
+		t.Fatalf("Put orphan initial: %v", err)
+	}
+
+	// 2. Fresh dedup (1 hour later, < 24h) skips re-PUT.
+	now = base.Add(1 * time.Hour)
+	putsBefore, _, _, _, _ := fake.counts()
+	if _, _, err := store.Put(ctx, bytes.NewReader(reusedPayload)); err != nil {
+		t.Fatalf("Put fresh dedup: %v", err)
+	}
+	putsAfter, _, _, _, _ := fake.counts()
+	if putsAfter != putsBefore {
+		t.Fatalf("expected fresh (<24h) dedup to skip PUT: puts %d -> %d", putsBefore, putsAfter)
+	}
+
+	// 3. Advance clock 10 days (> DefaultGCGracePeriod of 7d). Re-uploading the identical
+	// content MUST re-PUT to refresh LastModified before the DB transaction commits.
+	now = base.Add(10 * 24 * time.Hour)
+	putsBefore, _, _, _, _ = fake.counts()
+	key2, size2, err := store.Put(ctx, bytes.NewReader(reusedPayload))
+	if err != nil {
+		t.Fatalf("Put aged dedup: %v", err)
+	}
+	if key2 != reusedKey || size2 != reusedSize {
+		t.Fatalf("aged dedup returned (%q, %d), want (%q, %d)", key2, size2, reusedKey, reusedSize)
+	}
+	putsAfter, _, _, _, _ = fake.counts()
+	if putsAfter != putsBefore+1 {
+		t.Fatalf("expected aged (>24h) dedup to re-PUT and refresh LastModified: puts %d -> %d", putsBefore, putsAfter)
+	}
+
+	info, err := store.Stat(ctx, reusedKey)
+	if err != nil {
+		t.Fatalf("Stat refreshed blob: %v", err)
+	}
+	if !info.ModTime.Equal(now) {
+		t.Fatalf("refreshed blob ModTime = %v, want %v", info.ModTime, now)
+	}
+
+	// 4. Run concurrent MarkAndSweep with EMPTY liveKeys (simulating GC running BEFORE
+	// the caller's PostgreSQL reference commits): reusedKey MUST survive via refreshed
+	// grace window, while orphanKey (still aged 10 days) MUST be deleted.
+	res, err := MarkAndSweep(ctx, store, map[string]struct{}{}, now, DefaultGCGracePeriod)
+	if err != nil {
+		t.Fatalf("MarkAndSweep: %v", err)
+	}
+	if res.Scanned != 2 || res.GraceRetained != 1 || res.Deleted != 1 || res.ReclaimedBytes != orphanSize {
+		t.Fatalf("unexpected GCResult: %+v", res)
+	}
+	if _, err := store.Stat(ctx, reusedKey); err != nil {
+		t.Fatalf("re-referenced blob was deleted by concurrent GC: %v", err)
+	}
+	if _, err := store.Stat(ctx, orphanKey); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("aged orphan blob should have been deleted, Stat err = %v", err)
+	}
+
+	// 5. Missing/zero Last-Modified on an existing object must also trigger a refresh PUT.
+	fake.mu.Lock()
+	obj := fake.objects[store.objectKey(reusedKey)]
+	obj.modTime = time.Time{}
+	fake.objects[store.objectKey(reusedKey)] = obj
+	fake.mu.Unlock()
+
+	putsBefore, _, _, _, _ = fake.counts()
+	if _, _, err := store.Put(ctx, bytes.NewReader(reusedPayload)); err != nil {
+		t.Fatalf("Put unknown-mtime dedup: %v", err)
+	}
+	putsAfter, _, _, _, _ = fake.counts()
+	if putsAfter != putsBefore+1 {
+		t.Fatalf("expected zero LastModified dedup to re-PUT: puts %d -> %d", putsBefore, putsAfter)
 	}
 }

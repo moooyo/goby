@@ -3,10 +3,12 @@ package playstate
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/moooyo/goby/internal/platform/bus"
 )
@@ -14,6 +16,7 @@ import (
 const (
 	defaultLiveBroadcastInterval = 15 * time.Second
 	livePublishQueueSize         = 256
+	maxTrackedCritical           = 65536
 )
 
 var (
@@ -31,8 +34,8 @@ type ItemState struct {
 	PositionMS      int64
 	PlayCount       int32
 	Favorite        bool
-	LastPlayedUnix  int64
-	PartialProgress bool `json:"-"`
+	LastPlayedUnix  int64 // Unix timestamp in milliseconds
+	PartialProgress bool  `json:"-"`
 }
 
 // ProgressDelta represents an incremental playback position update emitted by
@@ -41,7 +44,7 @@ type ProgressDelta struct {
 	UserID         int64
 	ItemID         int64
 	PositionMS     int64
-	LastPlayedUnix int64
+	LastPlayedUnix int64 // Unix timestamp in milliseconds
 }
 
 // ActiveStream is a compact, read-only observation entry for an in-flight stream
@@ -116,6 +119,7 @@ type Service struct {
 
 	pendingMu       sync.Mutex
 	pendingProgress map[userItemKey]ProgressDelta
+	lastCritical    map[userItemKey]int64 // highest critical LastPlayedUnix (ms) committed or observed per (user, item)
 
 	activeMu      sync.RWMutex
 	active        map[int64]ActiveStream // keyed by session_id
@@ -152,6 +156,7 @@ func NewService(store Store, eventBus bus.Bus, cfg Config) *Service {
 		eventBus:        eventBus,
 		cfg:             cfg,
 		pendingProgress: make(map[userItemKey]ProgressDelta),
+		lastCritical:    make(map[userItemKey]int64),
 		active:          make(map[int64]ActiveStream),
 		lastBroadcast:   make(map[int64]liveBroadcastState),
 		livePubCh:       make(chan liveSessionMessage, livePublishQueueSize),
@@ -188,6 +193,9 @@ func (s *Service) Start(ctx context.Context) {
 			}
 			var st ItemState
 			if err := json.Unmarshal(ev.Payload, &st); err == nil && st.UserID > 0 && st.ItemID > 0 {
+				if !s.recordPeerCritical(st) {
+					return
+				}
 				s.emitLocalHooks(st)
 			}
 		})
@@ -294,16 +302,22 @@ func (s *Service) ReportHeartbeat(ctx context.Context, stream ActiveStream, now 
 			UserID:         stream.UserID,
 			ItemID:         stream.ItemID,
 			PositionMS:     max(stream.PositionMS, 0),
-			LastPlayedUnix: now.Unix(),
+			LastPlayedUnix: now.UnixMilli(),
 		}
 		key := userItemKey{userID: delta.UserID, itemID: delta.ItemID}
+		accepted := false
 		s.pendingMu.Lock()
-		if cur, exists := s.pendingProgress[key]; !exists || delta.LastPlayedUnix >= cur.LastPlayedUnix {
-			s.pendingProgress[key] = delta
+		if critTS, hasCrit := s.lastCritical[key]; !hasCrit || delta.LastPlayedUnix > critTS {
+			if cur, exists := s.pendingProgress[key]; !exists || delta.LastPlayedUnix >= cur.LastPlayedUnix {
+				s.pendingProgress[key] = delta
+				accepted = true
+			}
 		}
 		s.pendingMu.Unlock()
 
-		s.emitProgressHooks(delta)
+		if accepted {
+			s.emitProgressHooks(delta)
+		}
 	}
 }
 
@@ -325,8 +339,13 @@ func (s *Service) ReportStopped(ctx context.Context, sessionID, userID, itemID, 
 		})
 	}
 
-	st := s.loadCurrent(ctx, userID, itemID)
-	st.LastPlayedUnix = now.Unix()
+	st, err := s.loadCurrent(ctx, userID, itemID)
+	if err != nil {
+		return ItemState{}, err
+	}
+	if nowMS := now.UnixMilli(); nowMS > st.LastPlayedUnix {
+		st.LastPlayedUnix = nowMS
+	}
 	if durationMS > 0 && positionMS*100 >= durationMS*90 {
 		st.Watched = true
 		st.PositionMS = 0
@@ -342,21 +361,29 @@ func (s *Service) SetWatched(ctx context.Context, userID, itemID int64, watched 
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	st := s.loadCurrent(ctx, userID, itemID)
+	st, err := s.loadCurrent(ctx, userID, itemID)
+	if err != nil {
+		return ItemState{}, err
+	}
 	st.Watched = watched
 	if watched {
 		st.PositionMS = 0
 		if st.PlayCount == 0 {
 			st.PlayCount = 1
 		}
-		st.LastPlayedUnix = now.Unix()
+		if nowMS := now.UnixMilli(); nowMS > st.LastPlayedUnix {
+			st.LastPlayedUnix = nowMS
+		}
 	}
 	return s.commitCritical(ctx, st)
 }
 
 // SetFavorite toggles favorite state immediately with synchronous write-through.
 func (s *Service) SetFavorite(ctx context.Context, userID, itemID int64, favorite bool) (ItemState, error) {
-	st := s.loadCurrent(ctx, userID, itemID)
+	st, err := s.loadCurrent(ctx, userID, itemID)
+	if err != nil {
+		return ItemState{}, err
+	}
 	st.Favorite = favorite
 	return s.commitCritical(ctx, st)
 }
@@ -416,27 +443,35 @@ func (s *Service) Flush(ctx context.Context) error {
 	} else {
 		states := make([]ItemState, 0, len(deltas))
 		for _, d := range deltas {
+			cur, ok, gErr := s.store.Get(ctx, d.UserID, d.ItemID)
+			if gErr != nil {
+				err = gErr
+				break
+			}
 			var st ItemState
-			if cur, ok, gErr := s.store.Get(ctx, d.UserID, d.ItemID); gErr == nil && ok {
+			if ok {
 				st = cur
 			} else {
 				st = ItemState{UserID: d.UserID, ItemID: d.ItemID}
 			}
-			if st.LastPlayedUnix == 0 || d.LastPlayedUnix >= st.LastPlayedUnix {
+			if st.LastPlayedUnix == 0 || d.LastPlayedUnix > st.LastPlayedUnix {
 				st.PositionMS = d.PositionMS
-				if d.LastPlayedUnix > st.LastPlayedUnix {
-					st.LastPlayedUnix = d.LastPlayedUnix
-				}
+				st.LastPlayedUnix = d.LastPlayedUnix
 			}
 			states = append(states, st)
 		}
-		err = s.store.UpsertBatch(ctx, states)
+		if err == nil {
+			err = s.store.UpsertBatch(ctx, states)
+		}
 	}
 	if err != nil {
-		// Re-queue on transient failure without losing newer updates.
+		// Re-queue on transient failure without losing newer updates or reviving superseded progress.
 		s.pendingMu.Lock()
 		for _, d := range deltas {
 			k := userItemKey{userID: d.UserID, itemID: d.ItemID}
+			if critTS, hasCrit := s.lastCritical[k]; hasCrit && d.LastPlayedUnix <= critTS {
+				continue
+			}
 			if cur, newer := s.pendingProgress[k]; !newer || d.LastPlayedUnix > cur.LastPlayedUnix {
 				s.pendingProgress[k] = d
 			}
@@ -447,39 +482,72 @@ func (s *Service) Flush(ctx context.Context) error {
 	return nil
 }
 
-func (s *Service) loadCurrent(ctx context.Context, userID, itemID int64) ItemState {
+func (s *Service) loadCurrent(ctx context.Context, userID, itemID int64) (ItemState, error) {
 	key := userItemKey{userID: userID, itemID: itemID}
 	s.pendingMu.Lock()
 	delta, hasDelta := s.pendingProgress[key]
 	s.pendingMu.Unlock()
 
 	st, ok, err := s.store.Get(ctx, userID, itemID)
-	if err != nil || !ok {
+	if err != nil {
+		return ItemState{}, err
+	}
+	if !ok {
 		st = ItemState{UserID: userID, ItemID: itemID}
 	}
-	if hasDelta && (st.LastPlayedUnix == 0 || delta.LastPlayedUnix >= st.LastPlayedUnix) {
+	if hasDelta && (st.LastPlayedUnix == 0 || delta.LastPlayedUnix > st.LastPlayedUnix) {
 		st.PositionMS = delta.PositionMS
-		if delta.LastPlayedUnix > st.LastPlayedUnix {
-			st.LastPlayedUnix = delta.LastPlayedUnix
-		}
+		st.LastPlayedUnix = delta.LastPlayedUnix
 	}
-	return st
+	return st, nil
 }
 
 func (s *Service) commitCritical(ctx context.Context, st ItemState) (ItemState, error) {
-	key := userItemKey{userID: st.UserID, itemID: st.ItemID}
-	s.pendingMu.Lock()
-	delete(s.pendingProgress, key)
-	s.pendingMu.Unlock()
-
 	if err := s.store.UpsertBatch(ctx, []ItemState{st}); err != nil {
 		return ItemState{}, err
 	}
+
+	key := userItemKey{userID: st.UserID, itemID: st.ItemID}
+	s.pendingMu.Lock()
+	if st.LastPlayedUnix > 0 && st.LastPlayedUnix > s.lastCritical[key] {
+		if len(s.lastCritical) >= maxTrackedCritical {
+			clear(s.lastCritical)
+		}
+		s.lastCritical[key] = st.LastPlayedUnix
+	}
+	if cur, ok := s.pendingProgress[key]; ok && (st.LastPlayedUnix == 0 || cur.LastPlayedUnix <= st.LastPlayedUnix) {
+		delete(s.pendingProgress, key)
+	}
+	s.pendingMu.Unlock()
+
 	s.emitLocalHooks(st)
 	if s.eventBus != nil {
 		_ = s.eventBus.Publish(ctx, bus.TopicPlaystate, st)
 	}
 	return st, nil
+}
+
+// recordPeerCritical rejects stale cross-node critical deltas (older than an
+// already-applied critical update for the same user/item) and clears superseded
+// local pending progress before emitting hooks.
+func (s *Service) recordPeerCritical(st ItemState) bool {
+	key := userItemKey{userID: st.UserID, itemID: st.ItemID}
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+
+	if critTS, ok := s.lastCritical[key]; ok && st.LastPlayedUnix > 0 && st.LastPlayedUnix < critTS {
+		return false
+	}
+	if st.LastPlayedUnix > 0 && st.LastPlayedUnix > s.lastCritical[key] {
+		if len(s.lastCritical) >= maxTrackedCritical {
+			clear(s.lastCritical)
+		}
+		s.lastCritical[key] = st.LastPlayedUnix
+	}
+	if cur, ok := s.pendingProgress[key]; ok && st.LastPlayedUnix > 0 && cur.LastPlayedUnix <= st.LastPlayedUnix {
+		delete(s.pendingProgress, key)
+	}
+	return true
 }
 
 func (s *Service) emitLocalHooks(st ItemState) {
@@ -578,7 +646,7 @@ func (p *PGStore) UpsertBatch(ctx context.Context, states []ItemState) error {
 		playCounts[i] = st.PlayCount
 		favorites[i] = st.Favorite
 		if st.LastPlayedUnix > 0 {
-			ts := time.Unix(st.LastPlayedUnix, 0).UTC()
+			ts := time.UnixMilli(st.LastPlayedUnix).UTC()
 			lastPlayed[i] = &ts
 		}
 	}
@@ -593,7 +661,10 @@ func (p *PGStore) UpsertBatch(ctx context.Context, states []ItemState) error {
 			play_count = EXCLUDED.play_count,
 			favorite = EXCLUDED.favorite,
 			last_played_at = COALESCE(EXCLUDED.last_played_at, user_item_state.last_played_at),
-			updated_at = now()`,
+			updated_at = now()
+		WHERE user_item_state.last_played_at IS NULL
+		   OR EXCLUDED.last_played_at IS NULL
+		   OR user_item_state.last_played_at <= EXCLUDED.last_played_at`,
 		userIDs, itemIDs, watched, posMS, playCounts, favorites, lastPlayed,
 	)
 	return err
@@ -614,7 +685,7 @@ func (p *PGStore) UpsertProgressBatch(ctx context.Context, deltas []ProgressDelt
 		itemIDs[i] = d.ItemID
 		posMS[i] = max(d.PositionMS, 0)
 		if d.LastPlayedUnix > 0 {
-			ts := time.Unix(d.LastPlayedUnix, 0).UTC()
+			ts := time.UnixMilli(d.LastPlayedUnix).UTC()
 			lastPlayed[i] = &ts
 		}
 	}
@@ -627,7 +698,7 @@ func (p *PGStore) UpsertProgressBatch(ctx context.Context, deltas []ProgressDelt
 			position_ms = EXCLUDED.position_ms,
 			last_played_at = GREATEST(COALESCE(user_item_state.last_played_at, '-infinity'::timestamptz), EXCLUDED.last_played_at),
 			updated_at = now()
-		WHERE user_item_state.last_played_at IS NULL OR user_item_state.last_played_at <= EXCLUDED.last_played_at`,
+		WHERE user_item_state.last_played_at IS NULL OR user_item_state.last_played_at < EXCLUDED.last_played_at`,
 		userIDs, itemIDs, posMS, lastPlayed,
 	)
 	return err
@@ -643,10 +714,13 @@ func (p *PGStore) Get(ctx context.Context, userID, itemID int64) (ItemState, boo
 		userID, itemID,
 	).Scan(&st.UserID, &st.ItemID, &st.Watched, &st.PositionMS, &st.PlayCount, &st.Favorite, &lp)
 	if err != nil {
-		return ItemState{}, false, nil
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ItemState{}, false, nil
+		}
+		return ItemState{}, false, err
 	}
 	if lp != nil {
-		st.LastPlayedUnix = lp.Unix()
+		st.LastPlayedUnix = lp.UTC().UnixMilli()
 	}
 	return st, true, nil
 }
@@ -668,7 +742,11 @@ func (m *MemoryStore) UpsertBatch(_ context.Context, states []ItemState) error {
 	defer m.mu.Unlock()
 	m.batches++
 	for _, st := range states {
-		m.data[userItemKey{userID: st.UserID, itemID: st.ItemID}] = st
+		key := userItemKey{userID: st.UserID, itemID: st.ItemID}
+		if cur, ok := m.data[key]; ok && cur.LastPlayedUnix > 0 && st.LastPlayedUnix > 0 && st.LastPlayedUnix < cur.LastPlayedUnix {
+			continue
+		}
+		m.data[key] = st
 	}
 	return nil
 }
@@ -683,11 +761,9 @@ func (m *MemoryStore) UpsertProgressBatch(_ context.Context, deltas []ProgressDe
 		if !ok {
 			st = ItemState{UserID: d.UserID, ItemID: d.ItemID}
 		}
-		if st.LastPlayedUnix == 0 || d.LastPlayedUnix >= st.LastPlayedUnix {
+		if st.LastPlayedUnix == 0 || d.LastPlayedUnix > st.LastPlayedUnix {
 			st.PositionMS = max(d.PositionMS, 0)
-			if d.LastPlayedUnix > st.LastPlayedUnix {
-				st.LastPlayedUnix = d.LastPlayedUnix
-			}
+			st.LastPlayedUnix = d.LastPlayedUnix
 		}
 		m.data[key] = st
 	}

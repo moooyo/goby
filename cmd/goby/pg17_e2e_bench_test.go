@@ -538,12 +538,12 @@ func TestPG17ArchHardeningVerification(t *testing.T) {
 	psStore := playstate.NewPGStore(adminPool)
 	now := time.Now().UTC()
 	if err := psStore.UpsertBatch(ctx, []playstate.ItemState{{
-		UserID: userID, ItemID: item1ID, Watched: false, PositionMS: 10_000, Favorite: true, LastPlayedUnix: now.Unix(),
+		UserID: userID, ItemID: item1ID, Watched: false, PositionMS: 10_000, Favorite: true, LastPlayedUnix: now.UnixMilli(),
 	}}); err != nil {
 		t.Fatalf("seed playstate: %v", err)
 	}
 	if err := psStore.UpsertProgressBatch(ctx, []playstate.ProgressDelta{{
-		UserID: userID, ItemID: item1ID, PositionMS: 65_000, LastPlayedUnix: now.Add(5 * time.Second).Unix(),
+		UserID: userID, ItemID: item1ID, PositionMS: 65_000, LastPlayedUnix: now.Add(5 * time.Second).UnixMilli(),
 	}}); err != nil {
 		t.Fatalf("UpsertProgressBatch: %v", err)
 	}

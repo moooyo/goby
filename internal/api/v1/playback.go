@@ -654,17 +654,13 @@ func (h *Handler) handleSetFavorite(w http.ResponseWriter, r *http.Request, prin
 }
 
 func playstateResponseFromCore(st playstate.ItemState) PlaystateResponse {
-	lastPlayedMS := st.LastPlayedUnix
-	if lastPlayedMS > 0 && lastPlayedMS < 1_000_000_000_000 {
-		lastPlayedMS *= 1000
-	}
 	return PlaystateResponse{
 		ItemID:         st.ItemID,
 		Watched:        st.Watched,
 		PositionMS:     st.PositionMS,
 		PlayCount:      st.PlayCount,
 		Favorite:       st.Favorite,
-		LastPlayedUnix: lastPlayedMS,
+		LastPlayedUnix: st.LastPlayedUnix,
 	}
 }
 
