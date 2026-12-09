@@ -1226,11 +1226,32 @@ func sha256Bytes(data []byte) []byte {
 	return sum[:]
 }
 
-// buildSyntheticMP4 builds a minimal self-contained H.264 + AAC MP4 parseable
-// by both pure-Go kernel/probe and kernel/cmaf without requiring FFmpeg.
+// buildSyntheticMP4 builds a compact self-contained MP4 parseable by both
+// pure-Go kernel/probe and kernel/cmaf. When ffmpeg is available, it synthesizes
+// a real 8s AV1+AAC MP4 (4 natural GOPs) so native pure-Go probing succeeds with
+// zero ffprobe fallbacks even when FallbackProber is enabled on NewPGNode.
 func buildSyntheticMP4(t *testing.T) []byte {
 	t.Helper()
 	_ = strconv.Itoa(0)
 	_ = cmaf.CodecH264
+	if ffmpegBin, err := exec.LookPath("ffmpeg"); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		outPath := filepath.Join(t.TempDir(), "bench_fixture.mp4")
+		cmd := exec.CommandContext(ctx, ffmpegBin,
+			"-hide_banner", "-loglevel", "error", "-y",
+			"-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=8",
+			"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=8",
+			"-c:v", "libsvtav1", "-preset", "12", "-g", "48",
+			"-c:a", "aac", "-b:a", "64k", "-ac", "2",
+			"-movflags", "+faststart",
+			outPath,
+		)
+		if err := cmd.Run(); err == nil {
+			if raw, readErr := os.ReadFile(outPath); readErr == nil && len(raw) > 0 {
+				return raw
+			}
+		}
+	}
 	return buildSyntheticAVMP4()
 }
