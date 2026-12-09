@@ -7,9 +7,11 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -102,7 +104,12 @@ func (r *memoryRepo) LoadExistingAssets(_ context.Context, libraryID int64) (map
 	out := make(map[string]ExistingAsset)
 	for _, a := range r.assetsByLibPath {
 		if a.LibraryID == libraryID && (a.Status == "active" || (a.Status == "missing" && a.Fingerprint != "")) {
+			var itemID int64
+			if v := r.versionsByID[a.VersionID]; v != nil {
+				itemID = v.ItemID
+			}
 			out[a.RelPath] = ExistingAsset{
+				ItemID:        itemID,
 				AssetID:       a.ID,
 				RelPath:       a.RelPath,
 				FileSize:      a.FileSize,
@@ -165,11 +172,11 @@ func (r *memoryRepo) UpsertBatch(_ context.Context, libraryID int64, batch Inges
 
 	records := make([]UpsertedRecord, 0, len(batch.Assets))
 	for _, asset := range batch.Assets {
-		var itemID int64
+		var itemID, seriesID, seasonID int64
 		switch asset.Parsed.Kind {
 		case ItemKindEpisode:
-			seriesID := r.upsertItemLocked(libraryID, ItemKindSeries, asset.Parsed.SeriesCanonicalKey, asset.Parsed.SeriesTitle, asset.Parsed.SeriesSortTitle, asset.Parsed.ReleaseYear)
-			seasonID := r.upsertItemLocked(libraryID, ItemKindSeason, asset.Parsed.SeasonCanonicalKey, asset.Parsed.SeasonTitle, fmt.Sprintf("Season %04d", asset.Parsed.SeasonNumber), 0)
+			seriesID = r.upsertItemLocked(libraryID, ItemKindSeries, asset.Parsed.SeriesCanonicalKey, asset.Parsed.SeriesTitle, asset.Parsed.SeriesSortTitle, asset.Parsed.ReleaseYear)
+			seasonID = r.upsertItemLocked(libraryID, ItemKindSeason, asset.Parsed.SeasonCanonicalKey, asset.Parsed.SeasonTitle, fmt.Sprintf("Season %04d", asset.Parsed.SeasonNumber), 0)
 			r.orderings[seasonID] = memOrdering{
 				ItemID:   seasonID,
 				Scheme:   DefaultOrderingScheme,
@@ -227,6 +234,8 @@ func (r *memoryRepo) UpsertBatch(_ context.Context, libraryID int64, batch Inges
 
 		records = append(records, UpsertedRecord{
 			ItemID:        itemID,
+			SeriesID:      seriesID,
+			SeasonID:      seasonID,
 			VersionID:     versionID,
 			AssetID:       assetID,
 			RelPath:       asset.RelPath,
@@ -824,12 +833,13 @@ func TestScannerColdWarmDeltaAndMultiVersion(t *testing.T) {
 	}
 
 	// Verify async jobs enqueued:
-	// MetadataImport: Dune (1, deduped across 2 versions), Matrix (1, deduped across 2 parts), Andor E1 (1), Andor E2 (1) = 4
+	// MetadataImport: Dune (1, deduped across 2 versions), Matrix (1, deduped across 2 parts),
+	//                 Andor Series (1), Andor Season 1 (1), Andor E1 (1), Andor E2 (1) = 6
 	// SubtitleExtract: Dune 4K (embedded ASS + sidecar SRT), Andor E1 (embedded ASS), Andor E2 (embedded tx3g) = 3
-	// Total = 7 jobs.
+	// Total = 9 jobs.
 	totalColdJobs := movieCold.JobsEnqueued + tvCold.JobsEnqueued
-	if totalColdJobs != 7 {
-		t.Fatalf("total cold JobsEnqueued = %d, want 7 (movie=%d tv=%d)", totalColdJobs, movieCold.JobsEnqueued, tvCold.JobsEnqueued)
+	if totalColdJobs != 9 {
+		t.Fatalf("total cold JobsEnqueued = %d, want 9 (movie=%d tv=%d)", totalColdJobs, movieCold.JobsEnqueued, tvCold.JobsEnqueued)
 	}
 
 	var metaJobs, subJobs int
@@ -849,8 +859,8 @@ func TestScannerColdWarmDeltaAndMultiVersion(t *testing.T) {
 		}
 		_ = queue.Complete(ctx, j.ID, "test-worker")
 	}
-	if metaJobs != 4 || subJobs != 3 {
-		t.Fatalf("claimed jobs: metadata_import=%d subtitle_extract=%d, want 4 and 3", metaJobs, subJobs)
+	if metaJobs != 6 || subJobs != 3 {
+		t.Fatalf("claimed jobs: metadata_import=%d subtitle_extract=%d, want 6 and 3", metaJobs, subJobs)
 	}
 
 	// Verify TopicCatalogDelta published for both libraries.
@@ -1934,5 +1944,298 @@ func TestBulkMediaStreamColumnsPreservesInterlaced(t *testing.T) {
 	}
 	if cols.codecs[2] != "h264" || cols.interlaced[2] {
 		t.Fatalf("row 2 expected codec=h264 interlaced=false, got codec=%q interlaced=%v", cols.codecs[2], cols.interlaced[2])
+	}
+}
+
+func TestMatcherRobustness(t *testing.T) {
+	// 1. Multi-episode files: S01E01E02, S01E01-E02, S01E01-02 (no -E02 leak into title).
+	for _, tc := range []struct {
+		path      string
+		wantEp    int
+		wantEndEp int
+		wantTitle string
+	}{
+		{"Show/Season 1/Show.S01E01E02.Pilot.1080p.mkv", 1, 2, "Pilot"},
+		{"Show/Season 1/Show - S01E01-E02 - The Beginning.mkv", 1, 2, "The Beginning"},
+		{"Show/Season 1/Show.S01E01-02.mkv", 1, 2, "Episode 1"},
+		{"Show/Season 1/Show.S01E03-E05.Three.Part.mkv", 3, 5, "Three Part"},
+	} {
+		got := ParsePath(LibraryKindTV, tc.path)
+		if got.Kind != ItemKindEpisode || got.SeasonNumber != 1 || got.EpisodeNumber != tc.wantEp || got.EndEpisodeNumber != tc.wantEndEp || got.Title != tc.wantTitle {
+			t.Errorf("ParsePath(%q) = {kind=%s s=%d e=%d end=%d title=%q}, want {s=1 e=%d end=%d title=%q}",
+				tc.path, got.Kind, got.SeasonNumber, got.EpisodeNumber, got.EndEpisodeNumber, got.Title,
+				tc.wantEp, tc.wantEndEp, tc.wantTitle)
+		}
+	}
+
+	// 2. Anime absolute numbering.
+	anime1 := ParsePath(LibraryKindMixed, "[SubsPlease] Frieren - 01 [1080p].mkv")
+	if anime1.Kind != ItemKindEpisode || anime1.SeriesTitle != "Frieren" || anime1.EpisodeNumber != 1 || anime1.VersionLabel != "1080p" {
+		t.Fatalf("unexpected anime1 parse: %+v", anime1)
+	}
+	anime2 := ParsePath(LibraryKindTV, "One Piece - 012 (1080p).mkv")
+	if anime2.Kind != ItemKindEpisode || anime2.SeriesTitle != "One Piece" || anime2.EpisodeNumber != 12 || anime2.VersionLabel != "1080p" {
+		t.Fatalf("unexpected anime2 parse: %+v", anime2)
+	}
+
+	// 3. Date-based TV episodes.
+	date1 := ParsePath(LibraryKindMixed, "Daily.Show.2024.05.01.mkv")
+	if date1.Kind != ItemKindEpisode || date1.SeriesTitle != "Daily Show" || date1.AirDate != "2024-05-01" || date1.SeasonNumber != 2024 || date1.EpisodeNumber != 501 {
+		t.Fatalf("unexpected date1 parse: %+v", date1)
+	}
+	date2 := ParsePath(LibraryKindTV, "Late Night/Late Night - 2024-05-01 - Special Guest [1080p].mkv")
+	if date2.Kind != ItemKindEpisode || date2.SeriesTitle != "Late Night" || date2.AirDate != "2024-05-01" || date2.Title != "Special Guest" || date2.VersionLabel != "1080p" {
+		t.Fatalf("unexpected date2 parse: %+v", date2)
+	}
+
+	// 4. Provider ID tags stripped cleanly from Title and VersionLabel into ExternalIDs.
+	prov1 := ParsePath(LibraryKindMovie, "The Matrix (1999) {tmdb-603} {imdb-tt0133093}/The Matrix (1999) [tmdbid=603] - 4K.mkv")
+	if prov1.Title != "The Matrix" || prov1.ReleaseYear != 1999 || prov1.VersionLabel != "4K" ||
+		prov1.ExternalIDs["tmdb"] != "603" || prov1.ExternalIDs["imdb"] != "tt0133093" {
+		t.Fatalf("unexpected prov1 parse: %+v", prov1)
+	}
+	prov2 := ParsePath(LibraryKindMovie, "Inception (2010) [tmdb-27205] [imdbid-tt1375666].mkv")
+	if prov2.Title != "Inception" || prov2.ReleaseYear != 2010 || prov2.VersionLabel != DefaultVersionLabel ||
+		prov2.ExternalIDs["tmdb"] != "27205" || prov2.ExternalIDs["imdb"] != "tt1375666" {
+		t.Fatalf("unexpected prov2 parse: %+v", prov2)
+	}
+	provTV := ParsePath(LibraryKindTV, "Breaking Bad (2008) {tvdb-81189}/Season 1/Breaking Bad - S01E01 {tmdb-1396}.mkv")
+	if provTV.SeriesTitle != "Breaking Bad" || provTV.ReleaseYear != 2008 || provTV.VersionLabel != DefaultVersionLabel ||
+		provTV.ExternalIDs["tvdb"] != "81189" || provTV.ExternalIDs["tmdb"] != "1396" {
+		t.Fatalf("unexpected provTV parse: %+v", provTV)
+	}
+
+	// 5. Bare-year false positives vs valid scene bare years.
+	ww1 := ParsePath(LibraryKindMovie, "Wonder Woman 1984 (2020).mkv")
+	if ww1.Title != "Wonder Woman 1984" || ww1.ReleaseYear != 2020 {
+		t.Fatalf("unexpected ww1 parse: %+v", ww1)
+	}
+	ww2 := ParsePath(LibraryKindMovie, "Wonder.Woman.1984.mkv")
+	if ww2.Title != "Wonder Woman 1984" || ww2.ReleaseYear != 0 {
+		t.Fatalf("unexpected ww2 parse: %+v", ww2)
+	}
+	ww3 := ParsePath(LibraryKindMovie, "Wonder Woman 1984 (2020)/Wonder.Woman.1984.mkv")
+	if ww3.Title != "Wonder Woman 1984" || ww3.ReleaseYear != 2020 {
+		t.Fatalf("unexpected ww3 parse: %+v", ww3)
+	}
+	br1 := ParsePath(LibraryKindMovie, "Blade.Runner.2049.mkv")
+	if br1.Title != "Blade Runner 2049" || br1.ReleaseYear != 0 {
+		t.Fatalf("unexpected br1 parse: %+v", br1)
+	}
+	br2 := ParsePath(LibraryKindMovie, "Blade.Runner.2049.2017.2160p.REMUX.mkv")
+	if br2.Title != "Blade Runner 2049" || br2.ReleaseYear != 2017 || br2.VersionLabel != "2160p REMUX" {
+		t.Fatalf("unexpected br2 parse: %+v", br2)
+	}
+	duneScene := ParsePath(LibraryKindMovie, "Dune.2021.2160p.WEB-DL.mkv")
+	if duneScene.Title != "Dune" || duneScene.ReleaseYear != 2021 || duneScene.VersionLabel != "2160p WEB-DL" {
+		t.Fatalf("unexpected duneScene parse: %+v", duneScene)
+	}
+
+	// 6. Ignore raw Blu-ray/DVD disc fragments.
+	for _, discPath := range []string{
+		"Movies/Avatar/BDMV/STREAM/00001.m2ts",
+		"Movies/Avatar/BDMV/BACKUP/00001.m2ts",
+		"Movies/Avatar/CERTIFICATE/id.bdmv",
+		"Movies/Classic/VIDEO_TS/VTS_01_1.ts",
+	} {
+		if !IsDiscFragment(discPath) || IsMediaFile(discPath) {
+			t.Errorf("expected %q to be treated as ignored disc fragment", discPath)
+		}
+	}
+	if IsDiscFragment("Movies/Avatar/Avatar.m2ts") || !IsMediaFile("Movies/Avatar/Avatar.m2ts") {
+		t.Error("regular .m2ts outside BDMV must remain a valid media file")
+	}
+
+	// 7. Parent-directory tvshow.nfo matching.
+	if !matchesMetadataSidecar("Andor/Season 1/Andor - S01E01.mkv", "Andor/tvshow.nfo") {
+		t.Error("expected Andor/tvshow.nfo to match episode in Andor/Season 1/")
+	}
+	if !matchesMetadataSidecar("Andor/Season 1/Andor - S01E01.mkv", "Andor/series.goby.json") {
+		t.Error("expected Andor/series.goby.json to match episode in Andor/Season 1/")
+	}
+	if matchesMetadataSidecar("Andor/Season 1/Andor - S01E01.mkv", "OtherShow/tvshow.nfo") {
+		t.Error("unrelated parent tvshow.nfo must not match")
+	}
+}
+
+type failingOpenBackend struct {
+	storage.Backend
+	failPaths map[string]error
+}
+
+func (b *failingOpenBackend) OpenReaderAt(ctx context.Context, relPath string) (storage.ReaderAtCloser, int64, error) {
+	if err, ok := b.failPaths[relPath]; ok {
+		return nil, 0, err
+	}
+	return b.Backend.OpenReaderAt(ctx, relPath)
+}
+
+type failingFallbackProber struct {
+	failPath string
+	err      error
+}
+
+func (p *failingFallbackProber) ProbeFallback(_ context.Context, _ storage.Backend, relPath string) (probe.AssetFacts, error) {
+	if relPath == p.failPath {
+		return probe.AssetFacts{}, p.err
+	}
+	return probe.AssetFacts{Container: "mkv", ProbeSource: "ffprobe"}, nil
+}
+
+func TestScannerSingleFileErrorToleranceAndDiscFragmentSkip(t *testing.T) {
+	ctx := context.Background()
+	mem := storage.NewMemoryBackend()
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC).UnixNano()
+
+	goodMP4 := buildSyntheticMP4(60_000, 0, false)
+	for i := 1; i <= 4; i++ {
+		_ = mem.Put(fmt.Sprintf("Movies/Healthy %d (2024).mp4", i), goodMP4, t0, "")
+	}
+	_ = mem.Put("Movies/Unreadable (2024).mp4", goodMP4, t0, "")
+	_ = mem.Put("Movies/CorruptFallback (2024).avi", []byte("not-a-valid-container"), t0, "")
+	// Raw Blu-ray fragments must be ignored without probing or errors.
+	_ = mem.Put("Movies/Bluray/BDMV/STREAM/00001.m2ts", []byte("raw-stream"), t0, "")
+	_ = mem.Put("Movies/Bluray/BDMV/BACKUP/00002.m2ts", []byte("raw-backup"), t0, "")
+	_ = mem.Put("Movies/DVD/VIDEO_TS/VTS_01_1.ts", []byte("raw-dvd"), t0, "")
+
+	backend := &failingOpenBackend{
+		Backend: mem,
+		failPaths: map[string]error{
+			"Movies/Unreadable (2024).mp4": errors.New("simulated EIO"),
+		},
+	}
+	fallback := &failingFallbackProber{
+		failPath: "Movies/CorruptFallback (2024).avi",
+		err:      errors.New("simulated ffprobe failure"),
+	}
+
+	repo := newMemoryRepo()
+	scanner := NewScanner(repo, nil, nil, fallback, ScannerConfig{Workers: 4, BatchSize: 2})
+
+	stats, err := scanner.ScanLibrary(ctx, LibraryTarget{
+		LibraryID: 1,
+		Kind:      LibraryKindMovie,
+		Backend:   backend,
+	})
+	if err != nil {
+		t.Fatalf("ScanLibrary must tolerate per-file errors, got err=%v", err)
+	}
+	if stats.Upserted != 4 || stats.Errors != 2 {
+		t.Fatalf("unexpected stats: upserted=%d errors=%d (want 4 and 2)", stats.Upserted, stats.Errors)
+	}
+	if len(stats.ItemIDs) != 4 {
+		t.Fatalf("expected 4 touched ItemIDs, got %v", stats.ItemIDs)
+	}
+
+	// Context cancellation must still abort and return context.Canceled.
+	cancelBackend := &failingOpenBackend{
+		Backend: mem,
+		failPaths: map[string]error{
+			"Movies/Healthy 1 (2024).mp4": context.Canceled,
+		},
+	}
+	repo2 := newMemoryRepo()
+	scanner2 := NewScanner(repo2, nil, nil, nil, ScannerConfig{Workers: 2, BatchSize: 4})
+	if _, err := scanner2.ScanLibrary(ctx, LibraryTarget{LibraryID: 2, Kind: LibraryKindMovie, Backend: cancelBackend}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled to abort scan, got %v", err)
+	}
+}
+
+func TestScannerParallelRelocationAndSidecarChangeDetection(t *testing.T) {
+	ctx := context.Background()
+	mem := storage.NewMemoryBackend()
+	repo := newMemoryRepo()
+	queue := jobs.NewMemoryQueue()
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC).UnixNano()
+	t1 := t0 + int64(time.Minute)
+
+	// 1. Cold scan TV show with parent tvshow.nfo/poster/fanart and season.nfo.
+	ep1 := buildSyntheticMKV(42_000, 1920, 1080, false)
+	ep2 := buildSyntheticMP4(43_000, 32, false)
+	_ = mem.Put("Andor (2022)/tvshow.nfo", []byte("<tvshow><title>Andor</title></tvshow>"), t0, "")
+	_ = mem.Put("Andor (2022)/poster.jpg", []byte("poster"), t0, "")
+	_ = mem.Put("Andor (2022)/fanart.jpg", []byte("fanart"), t0, "")
+	_ = mem.Put("Andor (2022)/Season 1/season.nfo", []byte("<season><seasonnumber>1</seasonnumber></season>"), t0, "")
+	_ = mem.Put("Andor (2022)/Season 1/Andor - S01E01.mkv", ep1, t0, "")
+	_ = mem.Put("Andor (2022)/Season 1/Andor - S01E02.mp4", ep2, t0, "")
+
+	scanner := NewScanner(repo, queue, nil, nil, ScannerConfig{Workers: 4, BatchSize: 64})
+	coldStats, err := scanner.ScanLibrary(ctx, LibraryTarget{LibraryID: 7, Kind: LibraryKindTV, Backend: mem})
+	if err != nil {
+		t.Fatalf("cold scan: %v", err)
+	}
+	if coldStats.Upserted != 2 || coldStats.JobsEnqueued != 4 {
+		t.Fatalf("expected 2 upserts and 4 metadata jobs (series+season+2eps), got %+v", coldStats)
+	}
+
+	// Inspect claimed jobs: series, season, and 2 episodes with SidecarHintsKnown=true.
+	jobsByKind := make(map[string][]MetadataImportPayload)
+	for {
+		j, err := queue.ClaimNext(ctx, "w1", []string{jobs.KindMetadataImport}, time.Minute)
+		if err != nil || j == nil {
+			break
+		}
+		var p MetadataImportPayload
+		if err := json.Unmarshal(j.Payload, &p); err != nil {
+			t.Fatalf("unmarshal payload: %v", err)
+		}
+		jobsByKind[p.Kind] = append(jobsByKind[p.Kind], p)
+		_ = queue.Complete(ctx, j.ID, "w1")
+	}
+	if len(jobsByKind[ItemKindSeries]) != 1 || len(jobsByKind[ItemKindSeason]) != 1 || len(jobsByKind[ItemKindEpisode]) != 2 {
+		t.Fatalf("unexpected job kinds: series=%d season=%d episode=%d",
+			len(jobsByKind[ItemKindSeries]), len(jobsByKind[ItemKindSeason]), len(jobsByKind[ItemKindEpisode]))
+	}
+	seriesJob := jobsByKind[ItemKindSeries][0]
+	if !seriesJob.SidecarHintsKnown ||
+		!slices.Equal(seriesJob.SidecarMetadata, []string{"Andor (2022)/tvshow.nfo"}) ||
+		!slices.Equal(seriesJob.SidecarPosters, []string{"Andor (2022)/poster.jpg"}) ||
+		!slices.Equal(seriesJob.SidecarBackdrops, []string{"Andor (2022)/fanart.jpg"}) {
+		t.Fatalf("unexpected series job sidecar hints: %+v", seriesJob)
+	}
+	seasonJob := jobsByKind[ItemKindSeason][0]
+	if !seasonJob.SidecarHintsKnown || !slices.Equal(seasonJob.SidecarMetadata, []string{"Andor (2022)/Season 1/season.nfo"}) {
+		t.Fatalf("unexpected season job sidecar hints: %+v", seasonJob)
+	}
+
+	// 2. Sidecar edit on unchanged media file triggers MetadataImport with hints.
+	_ = mem.Put("Andor (2022)/Season 1/Andor - S01E01.nfo", []byte("<episodedetails><title>Kassa</title></episodedetails>"), t1, "")
+	sidecarStats, err := scanner.ScanLibrary(ctx, LibraryTarget{LibraryID: 7, Kind: LibraryKindTV, Backend: mem})
+	if err != nil {
+		t.Fatalf("sidecar change scan: %v", err)
+	}
+	if sidecarStats.UnchangedSkipped != 2 || sidecarStats.Upserted != 0 || sidecarStats.JobsEnqueued != 1 {
+		t.Fatalf("expected 2 unchanged, 0 upserts, 1 sidecar re-import job, got %+v", sidecarStats)
+	}
+	j, err := queue.ClaimNext(ctx, "w1", []string{jobs.KindMetadataImport}, time.Minute)
+	if err != nil || j == nil {
+		t.Fatalf("expected sidecar metadata job, got j=%v err=%v", j, err)
+	}
+	var sp MetadataImportPayload
+	_ = json.Unmarshal(j.Payload, &sp)
+	if !sp.SidecarHintsKnown || len(sp.SidecarMetadata) == 0 || sp.SidecarMetadata[0] != "Andor (2022)/Season 1/Andor - S01E01.nfo" {
+		t.Fatalf("unexpected sidecar re-import hints: %+v", sp)
+	}
+	_ = queue.Complete(ctx, j.ID, "w1")
+
+	// 3. Parallel Phase 1.5 relocation of multiple moved files with 1 failing unreadable candidate.
+	_ = mem.Delete("Andor (2022)/Season 1/Andor - S01E01.mkv")
+	_ = mem.Delete("Andor (2022)/Season 1/Andor - S01E02.mp4")
+	_ = mem.Put("Archive/Andor (2022)/Season 1/Andor - S01E01.mkv", ep1, t1, "")
+	_ = mem.Put("Archive/Andor (2022)/Season 1/Andor - S01E02.mp4", ep2, t1, "")
+	_ = mem.Put("Archive/Broken.mkv", ep1, t1, "") // same size as ep1, will fail OpenReaderAt
+
+	relocBackend := &failingOpenBackend{
+		Backend: mem,
+		failPaths: map[string]error{
+			"Archive/Broken.mkv": errors.New("simulated EIO during relocation fingerprint"),
+		},
+	}
+	relocStats, err := scanner.ScanLibrary(ctx, LibraryTarget{LibraryID: 7, Kind: LibraryKindTV, Backend: relocBackend})
+	if err != nil {
+		t.Fatalf("parallel relocation scan failed: %v", err)
+	}
+	if relocStats.Relocated != 2 || relocStats.Errors != 1 || relocStats.MarkedMissing != 0 {
+		t.Fatalf("unexpected parallel relocation stats: %+v", relocStats)
 	}
 }

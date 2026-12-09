@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,13 +22,16 @@ const (
 
 	maxTargetedDeltaItemIDs = 32
 
-	priorityMetadataImport  int16 = 80
-	prioritySubtitleExtract int16 = 120
+	prioritySeriesMetadataImport int16 = 70
+	prioritySeasonMetadataImport int16 = 75
+	priorityMetadataImport       int16 = 80
+	prioritySubtitleExtract      int16 = 120
 )
 
 // ExistingAsset captures the persisted file metadata needed for O(1) skip
 // comparison and move/rename relocation during incremental library rescans.
 type ExistingAsset struct {
+	ItemID        int64
 	AssetID       int64
 	RelPath       string
 	FileSize      int64
@@ -48,6 +52,8 @@ type ScannedAsset struct {
 	Facts            probe.AssetFacts
 	SidecarSubtitles []string
 	SidecarMetadata  []string
+	SidecarPosters   []string
+	SidecarBackdrops []string
 	MediaRevision    int32
 }
 
@@ -61,6 +67,8 @@ type IngestBatch struct {
 // UpsertedRecord reports the persisted database identifiers for an upserted asset.
 type UpsertedRecord struct {
 	ItemID        int64
+	SeriesID      int64
+	SeasonID      int64
 	VersionID     int64
 	AssetID       int64
 	RelPath       string
@@ -105,7 +113,9 @@ type ScanStats struct {
 	Upserted         int
 	Relocated        int
 	MarkedMissing    int
+	Errors           int
 	JobsEnqueued     int
+	ItemIDs          []int64
 	Duration         time.Duration
 }
 
@@ -121,17 +131,26 @@ type CatalogDeltaEvent struct {
 
 // MetadataImportPayload is the job payload enqueued for jobs.KindMetadataImport.
 type MetadataImportPayload struct {
-	LibraryID       int64    `json:"library_id"`
-	ItemID          int64    `json:"item_id,omitempty"`
-	CanonicalKey    string   `json:"canonical_key"`
-	Kind            string   `json:"kind"`
-	RelPath         string   `json:"rel_path"`
-	SidecarMetadata []string `json:"sidecar_metadata,omitempty"`
+	LibraryID         int64             `json:"library_id"`
+	ItemID            int64             `json:"item_id,omitempty"`
+	CanonicalKey      string            `json:"canonical_key"`
+	Kind              string            `json:"kind"`
+	RelPath           string            `json:"rel_path"`
+	SidecarMetadata   []string          `json:"sidecar_metadata,omitempty"`
+	SidecarPosters    []string          `json:"sidecar_posters,omitempty"`
+	SidecarBackdrops  []string          `json:"sidecar_backdrops,omitempty"`
+	SidecarHintsKnown bool              `json:"sidecar_hints_known,omitempty"`
+	ExternalIDs       map[string]string `json:"external_ids,omitempty"`
+	SeriesTitle       string            `json:"series_title,omitempty"`
+	ReleaseYear       int               `json:"release_year,omitempty"`
+	SeasonNumber      int               `json:"season_number,omitempty"`
+	EpisodeNumber     int               `json:"episode_number,omitempty"`
 }
 
 // SubtitleExtractPayload is the job payload enqueued for jobs.KindSubtitleExtract.
 type SubtitleExtractPayload struct {
 	LibraryID             int64    `json:"library_id"`
+	ItemID                int64    `json:"item_id,omitempty"`
 	AssetID               int64    `json:"asset_id,omitempty"`
 	RelPath               string   `json:"rel_path"`
 	MediaRevision         int32    `json:"media_revision"`
@@ -223,6 +242,8 @@ type probeTask struct {
 	fingerprint      string
 	sidecarSubtitles []string
 	sidecarMetadata  []string
+	sidecarPosters   []string
+	sidecarBackdrops []string
 }
 
 type probeResult struct {
@@ -235,6 +256,322 @@ type probeResult struct {
 type fpSizeKey struct {
 	fingerprint string
 	fileSize    int64
+}
+
+type sidecarFile struct {
+	relPath string
+	mtimeNS int64
+}
+
+type unchangedMediaFile struct {
+	relPath  string
+	existing ExistingAsset
+}
+
+type sidecarIndex struct {
+	dirSubtitles map[string][]sidecarFile
+	dirMetadata  map[string][]sidecarFile
+	dirArtwork   map[string][]sidecarFile
+}
+
+func newSidecarIndex() *sidecarIndex {
+	return &sidecarIndex{
+		dirSubtitles: make(map[string][]sidecarFile),
+		dirMetadata:  make(map[string][]sidecarFile),
+		dirArtwork:   make(map[string][]sidecarFile),
+	}
+}
+
+func (idx *sidecarIndex) matchSubtitles(mediaRelPath string) (paths []string, maxMtime int64) {
+	dir := path.Dir(mediaRelPath)
+	subs := idx.dirSubtitles[dir]
+	if len(subs) == 0 {
+		return nil, 0
+	}
+	for _, sub := range subs {
+		if _, ok := ParseSubtitleSidecar(mediaRelPath, sub.relPath); ok {
+			paths = append(paths, sub.relPath)
+			if sub.mtimeNS > maxMtime {
+				maxMtime = sub.mtimeNS
+			}
+		}
+	}
+	return paths, maxMtime
+}
+
+type rankedSidecar struct {
+	relPath string
+	rank    int
+	mtimeNS int64
+}
+
+func metadataSidecarRank(mediaRelPath, metaRelPath string) (int, bool) {
+	if !matchesMetadataSidecar(mediaRelPath, metaRelPath) {
+		return 0, false
+	}
+	mediaPath := normalizeRelPath(mediaRelPath)
+	metaPath := normalizeRelPath(metaRelPath)
+	mediaDir := path.Dir(mediaPath)
+	metaDir := path.Dir(metaPath)
+	metaBase := strings.ToLower(path.Base(metaPath))
+
+	if mediaDir != metaDir {
+		if metaBase == "series.goby.json" {
+			return 50, true
+		}
+		return 55, true // parent tvshow.nfo
+	}
+
+	mediaBase := path.Base(mediaPath)
+	mediaStem := strings.ToLower(strings.TrimSuffix(mediaBase, path.Ext(mediaBase)))
+
+	if strings.HasSuffix(metaBase, ".goby.json") {
+		metaStem := strings.TrimSuffix(metaBase, ".goby.json")
+		if metaStem == mediaStem {
+			return 1, true
+		}
+		if metaBase == "metadata.goby.json" {
+			return 2, true
+		}
+		return 3, true
+	}
+
+	metaStem := strings.TrimSuffix(metaBase, path.Ext(metaBase))
+	if metaStem == mediaStem {
+		return 10, true
+	}
+	switch metaBase {
+	case "movie.nfo":
+		return 20, true
+	case "season.nfo":
+		return 25, true
+	case "tvshow.nfo":
+		return 30, true
+	default:
+		return 35, true
+	}
+}
+
+func artworkExtRank(relPath string) int {
+	switch strings.ToLower(path.Ext(relPath)) {
+	case ".jpg":
+		return 0
+	case ".jpeg":
+		return 1
+	case ".png":
+		return 2
+	case ".webp":
+		return 3
+	default:
+		return 4
+	}
+}
+
+func classifyItemArtwork(mediaRelPath, artRelPath string) (slot string, rank int, ok bool) {
+	mediaPath := normalizeRelPath(mediaRelPath)
+	artPath := normalizeRelPath(artRelPath)
+	if path.Dir(mediaPath) != path.Dir(artPath) {
+		return "", 0, false
+	}
+	mediaBase := path.Base(mediaPath)
+	mediaStem := strings.ToLower(strings.TrimSuffix(mediaBase, path.Ext(mediaBase)))
+
+	artBase := strings.ToLower(path.Base(artPath))
+	artStem := strings.TrimSuffix(artBase, path.Ext(artBase))
+	extRank := artworkExtRank(artPath)
+
+	switch {
+	case artStem == mediaStem+"-poster":
+		return "poster", 10 + extRank, true
+	case artStem == "poster":
+		return "poster", 20 + extRank, true
+	case artStem == "folder":
+		return "poster", 30 + extRank, true
+	case artStem == mediaStem+"-backdrop":
+		return "backdrop", 10 + extRank, true
+	case artStem == mediaStem+"-fanart":
+		return "backdrop", 15 + extRank, true
+	case artStem == "backdrop":
+		return "backdrop", 20 + extRank, true
+	case artStem == "fanart":
+		return "backdrop", 30 + extRank, true
+	default:
+		return "", 0, false
+	}
+}
+
+func sortRankedPaths(items []rankedSidecar) ([]string, int64) {
+	if len(items) == 0 {
+		return nil, 0
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].rank != items[j].rank {
+			return items[i].rank < items[j].rank
+		}
+		return items[i].relPath < items[j].relPath
+	})
+	out := make([]string, len(items))
+	var maxMtime int64
+	for i, it := range items {
+		out[i] = it.relPath
+		if it.mtimeNS > maxMtime {
+			maxMtime = it.mtimeNS
+		}
+	}
+	return out, maxMtime
+}
+
+func (idx *sidecarIndex) matchMediaSidecars(mediaRelPath string) (meta, posters, backdrops []string, maxMtime int64) {
+	dir := path.Dir(mediaRelPath)
+
+	var rankedMeta []rankedSidecar
+	for _, m := range idx.dirMetadata[dir] {
+		if rank, ok := metadataSidecarRank(mediaRelPath, m.relPath); ok {
+			rankedMeta = append(rankedMeta, rankedSidecar{relPath: m.relPath, rank: rank, mtimeNS: m.mtimeNS})
+		}
+	}
+	// Check immediate parent directory for tvshow.nfo / series.goby.json.
+	if dir != "." && dir != "" {
+		parentDir := path.Dir(dir)
+		for _, m := range idx.dirMetadata[parentDir] {
+			if rank, ok := metadataSidecarRank(mediaRelPath, m.relPath); ok {
+				rankedMeta = append(rankedMeta, rankedSidecar{relPath: m.relPath, rank: rank, mtimeNS: m.mtimeNS})
+			}
+		}
+	}
+
+	var rankedPosters, rankedBackdrops []rankedSidecar
+	for _, a := range idx.dirArtwork[dir] {
+		slot, rank, ok := classifyItemArtwork(mediaRelPath, a.relPath)
+		if !ok {
+			continue
+		}
+		if slot == "poster" {
+			rankedPosters = append(rankedPosters, rankedSidecar{relPath: a.relPath, rank: rank, mtimeNS: a.mtimeNS})
+		} else if slot == "backdrop" {
+			rankedBackdrops = append(rankedBackdrops, rankedSidecar{relPath: a.relPath, rank: rank, mtimeNS: a.mtimeNS})
+		}
+	}
+
+	var mMtime, pMtime, bMtime int64
+	meta, mMtime = sortRankedPaths(rankedMeta)
+	posters, pMtime = sortRankedPaths(rankedPosters)
+	backdrops, bMtime = sortRankedPaths(rankedBackdrops)
+	maxMtime = max(mMtime, max(pMtime, bMtime))
+	return meta, posters, backdrops, maxMtime
+}
+
+func episodeParentDirs(episodeRelPath string) (seriesDir string, seasonDir string, hasSeasonDir bool) {
+	clean := normalizeRelPath(episodeRelPath)
+	dir := path.Dir(clean)
+	if dir == "." || dir == "" {
+		return ".", "", false
+	}
+	dirs := strings.Split(dir, "/")
+	if _, ok := seasonFromDirs(dirs); ok {
+		parent := path.Dir(dir)
+		return parent, dir, true
+	}
+	return dir, "", false
+}
+
+func (idx *sidecarIndex) matchSeriesSidecars(episodeRelPath string) (meta, posters, backdrops []string) {
+	seriesDir, _, _ := episodeParentDirs(episodeRelPath)
+
+	var rankedMeta []rankedSidecar
+	for _, m := range idx.dirMetadata[seriesDir] {
+		base := strings.ToLower(path.Base(m.relPath))
+		switch base {
+		case "series.goby.json":
+			rankedMeta = append(rankedMeta, rankedSidecar{relPath: m.relPath, rank: 1, mtimeNS: m.mtimeNS})
+		case "metadata.goby.json":
+			rankedMeta = append(rankedMeta, rankedSidecar{relPath: m.relPath, rank: 2, mtimeNS: m.mtimeNS})
+		case "tvshow.nfo":
+			rankedMeta = append(rankedMeta, rankedSidecar{relPath: m.relPath, rank: 10, mtimeNS: m.mtimeNS})
+		}
+	}
+
+	var rankedPosters, rankedBackdrops []rankedSidecar
+	for _, a := range idx.dirArtwork[seriesDir] {
+		base := strings.ToLower(path.Base(a.relPath))
+		stem := strings.TrimSuffix(base, path.Ext(base))
+		extRank := artworkExtRank(a.relPath)
+		switch stem {
+		case "poster":
+			rankedPosters = append(rankedPosters, rankedSidecar{relPath: a.relPath, rank: 10 + extRank, mtimeNS: a.mtimeNS})
+		case "folder":
+			rankedPosters = append(rankedPosters, rankedSidecar{relPath: a.relPath, rank: 20 + extRank, mtimeNS: a.mtimeNS})
+		case "backdrop":
+			rankedBackdrops = append(rankedBackdrops, rankedSidecar{relPath: a.relPath, rank: 10 + extRank, mtimeNS: a.mtimeNS})
+		case "fanart":
+			rankedBackdrops = append(rankedBackdrops, rankedSidecar{relPath: a.relPath, rank: 20 + extRank, mtimeNS: a.mtimeNS})
+		}
+	}
+
+	meta, _ = sortRankedPaths(rankedMeta)
+	posters, _ = sortRankedPaths(rankedPosters)
+	backdrops, _ = sortRankedPaths(rankedBackdrops)
+	return meta, posters, backdrops
+}
+
+func (idx *sidecarIndex) matchSeasonSidecars(episodeRelPath string, seasonNum int) (meta, posters, backdrops []string) {
+	seriesDir, seasonDir, hasSeasonDir := episodeParentDirs(episodeRelPath)
+
+	var rankedMeta, rankedPosters, rankedBackdrops []rankedSidecar
+	if hasSeasonDir {
+		for _, m := range idx.dirMetadata[seasonDir] {
+			base := strings.ToLower(path.Base(m.relPath))
+			switch base {
+			case "season.goby.json":
+				rankedMeta = append(rankedMeta, rankedSidecar{relPath: m.relPath, rank: 1, mtimeNS: m.mtimeNS})
+			case "metadata.goby.json":
+				rankedMeta = append(rankedMeta, rankedSidecar{relPath: m.relPath, rank: 2, mtimeNS: m.mtimeNS})
+			case "season.nfo":
+				rankedMeta = append(rankedMeta, rankedSidecar{relPath: m.relPath, rank: 10, mtimeNS: m.mtimeNS})
+			}
+		}
+		for _, a := range idx.dirArtwork[seasonDir] {
+			base := strings.ToLower(path.Base(a.relPath))
+			stem := strings.TrimSuffix(base, path.Ext(base))
+			extRank := artworkExtRank(a.relPath)
+			switch stem {
+			case "poster":
+				rankedPosters = append(rankedPosters, rankedSidecar{relPath: a.relPath, rank: 10 + extRank, mtimeNS: a.mtimeNS})
+			case "folder":
+				rankedPosters = append(rankedPosters, rankedSidecar{relPath: a.relPath, rank: 20 + extRank, mtimeNS: a.mtimeNS})
+			case "backdrop":
+				rankedBackdrops = append(rankedBackdrops, rankedSidecar{relPath: a.relPath, rank: 10 + extRank, mtimeNS: a.mtimeNS})
+			case "fanart":
+				rankedBackdrops = append(rankedBackdrops, rankedSidecar{relPath: a.relPath, rank: 20 + extRank, mtimeNS: a.mtimeNS})
+			}
+		}
+	}
+
+	// Also match season-specific posters in the series root (e.g. season01-poster.jpg).
+	wantPrefix := fmt.Sprintf("season%02d-poster", seasonNum)
+	if seasonNum == 0 {
+		wantPrefix = "season-specials-poster"
+	}
+	for _, a := range idx.dirArtwork[seriesDir] {
+		base := strings.ToLower(path.Base(a.relPath))
+		stem := strings.TrimSuffix(base, path.Ext(base))
+		if stem == wantPrefix {
+			rankedPosters = append(rankedPosters, rankedSidecar{
+				relPath: a.relPath,
+				rank:    5 + artworkExtRank(a.relPath),
+				mtimeNS: a.mtimeNS,
+			})
+		}
+	}
+
+	meta, _ = sortRankedPaths(rankedMeta)
+	posters, _ = sortRankedPaths(rankedPosters)
+	backdrops, _ = sortRankedPaths(rankedBackdrops)
+	return meta, posters, backdrops
+}
+
+func isContextError(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 func isAssetActive(status string) bool {
@@ -263,8 +600,8 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 
 	seenMedia := make(map[string]struct{}, len(existing))
 	changedTasks := make([]probeTask, 0)
-	dirSubtitles := make(map[string][]string)
-	dirMetadata := make(map[string][]string)
+	unchangedMedia := make([]unchangedMediaFile, 0)
+	sidecars := newSidecarIndex()
 
 	visitEntry := func(entry storage.FileEntry) error {
 		if entry.IsDir {
@@ -281,6 +618,7 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 			seenMedia[rel] = struct{}{}
 			if prev, ok := existing[rel]; ok && isAssetActive(prev.Status) && prev.FileSize == entry.Size && prev.MtimeNS == entry.MtimeNS {
 				stats.UnchangedSkipped++
+				unchangedMedia = append(unchangedMedia, unchangedMediaFile{relPath: rel, existing: prev})
 				return nil
 			}
 			nextRev := int32(1)
@@ -295,11 +633,15 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 
 		case IsSubtitleSidecar(rel):
 			dir := path.Dir(rel)
-			dirSubtitles[dir] = append(dirSubtitles[dir], rel)
+			sidecars.dirSubtitles[dir] = append(sidecars.dirSubtitles[dir], sidecarFile{relPath: rel, mtimeNS: entry.MtimeNS})
 
 		case IsMetadataSidecar(rel):
 			dir := path.Dir(rel)
-			dirMetadata[dir] = append(dirMetadata[dir], rel)
+			sidecars.dirMetadata[dir] = append(sidecars.dirMetadata[dir], sidecarFile{relPath: rel, mtimeNS: entry.MtimeNS})
+
+		case IsArtworkSidecar(rel):
+			dir := path.Dir(rel)
+			sidecars.dirArtwork[dir] = append(sidecars.dirArtwork[dir], sidecarFile{relPath: rel, mtimeNS: entry.MtimeNS})
 		}
 		return nil
 	}
@@ -337,7 +679,7 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 	touchedItemIDs := make(map[int64]struct{})
 	relocatedOldPaths := make(map[string]struct{})
 
-	// Phase 1.5: Fingerprint-based move/rename relocation (preserves asset_id,
+	// Phase 1.5: Parallel fingerprint-based move/rename relocation (preserves asset_id,
 	// extracted subtitles, ASS fonts, markers, and segcache entries).
 	if relocRepo, ok := s.repo.(RelocationRepository); ok && len(changedTasks) > 0 && len(existing) > 0 {
 		missingBySize := make(map[int64]int)
@@ -370,29 +712,86 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 				}
 			}
 
+			type fpOutcome struct {
+				fp   string
+				size int64
+				err  error
+			}
+			candTaskIndices := make([]int, 0)
+			for i, task := range changedTasks {
+				if _, exists := existing[task.relPath]; !exists && missingBySize[task.entry.Size] > 0 {
+					candTaskIndices = append(candTaskIndices, i)
+				}
+			}
+
+			outcomes := make([]fpOutcome, len(candTaskIndices))
+			if len(candTaskIndices) > 0 {
+				workerCount := min(s.cfg.Workers, len(candTaskIndices))
+				if workerCount < 1 {
+					workerCount = 1
+				}
+				jobCh := make(chan int, len(candTaskIndices))
+				for pos := range candTaskIndices {
+					jobCh <- pos
+				}
+				close(jobCh)
+
+				var fpWG sync.WaitGroup
+				for w := 0; w < workerCount; w++ {
+					fpWG.Add(1)
+					go func() {
+						defer fpWG.Done()
+						for pos := range jobCh {
+							if err := ctx.Err(); err != nil {
+								outcomes[pos] = fpOutcome{err: err}
+								continue
+							}
+							task := changedTasks[candTaskIndices[pos]]
+							ra, size, openErr := target.Backend.OpenReaderAt(ctx, task.relPath)
+							if openErr != nil {
+								outcomes[pos] = fpOutcome{err: fmt.Errorf("ingest: open %s: %w", task.relPath, openErr)}
+								continue
+							}
+							fp, fpErr := ComputeFingerprint(ra, size)
+							_ = ra.Close()
+							if fpErr != nil {
+								outcomes[pos] = fpOutcome{err: fmt.Errorf("ingest: fingerprint %s: %w", task.relPath, fpErr)}
+								continue
+							}
+							outcomes[pos] = fpOutcome{fp: fp, size: size}
+						}
+					}()
+				}
+				fpWG.Wait()
+			}
+
+			if err := ctx.Err(); err != nil {
+				return stats, err
+			}
+
+			candPosByTask := make(map[int]int, len(candTaskIndices))
+			for pos, taskIdx := range candTaskIndices {
+				candPosByTask[taskIdx] = pos
+			}
+
 			var relocations []RelocateRequest
 			remainingTasks := make([]probeTask, 0, len(changedTasks))
-			for _, task := range changedTasks {
-				if _, exists := existing[task.relPath]; !exists && missingBySize[task.entry.Size] > 0 {
-					if err := ctx.Err(); err != nil {
-						return stats, err
+			for idx, task := range changedTasks {
+				if pos, isCand := candPosByTask[idx]; isCand {
+					out := outcomes[pos]
+					if out.err != nil {
+						if isContextError(out.err) {
+							return stats, out.err
+						}
+						stats.Errors++
+						continue
 					}
-					ra, size, openErr := target.Backend.OpenReaderAt(ctx, task.relPath)
-					if openErr != nil {
-						return stats, fmt.Errorf("ingest: open %s: %w", task.relPath, openErr)
-					}
-					fp, fpErr := ComputeFingerprint(ra, size)
-					_ = ra.Close()
-					if fpErr != nil {
-						return stats, fmt.Errorf("ingest: fingerprint %s: %w", task.relPath, fpErr)
-					}
-
-					if size == task.entry.Size {
-						key := fpSizeKey{fingerprint: fp, fileSize: size}
+					if out.size == task.entry.Size {
+						key := fpSizeKey{fingerprint: out.fp, fileSize: out.size}
 						if cands := missingByFPSize[key]; len(cands) > 0 {
 							cand := cands[0]
 							missingByFPSize[key] = cands[1:]
-							missingBySize[size]--
+							missingBySize[out.size]--
 							relocatedOldPaths[cand.RelPath] = struct{}{}
 							relocations = append(relocations, RelocateRequest{
 								AssetID:    cand.AssetID,
@@ -402,7 +801,7 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 							continue
 						}
 					}
-					task.fingerprint = fp
+					task.fingerprint = out.fp
 				}
 				remainingTasks = append(remainingTasks, task)
 			}
@@ -423,30 +822,84 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 		}
 	}
 
-	// Attach matching local sidecar subtitles and metadata to each changed media file.
+	// Attach matching local sidecar subtitles, metadata, and artwork hints to each changed media file.
 	for i := range changedTasks {
-		dir := path.Dir(changedTasks[i].relPath)
-		if subs := dirSubtitles[dir]; len(subs) > 0 {
-			for _, sub := range subs {
-				if _, ok := ParseSubtitleSidecar(changedTasks[i].relPath, sub); ok {
-					changedTasks[i].sidecarSubtitles = append(changedTasks[i].sidecarSubtitles, sub)
-				}
-			}
-		}
-		if metas := dirMetadata[dir]; len(metas) > 0 {
-			for _, meta := range metas {
-				if matchesMetadataSidecar(changedTasks[i].relPath, meta) {
-					changedTasks[i].sidecarMetadata = append(changedTasks[i].sidecarMetadata, meta)
-				}
-			}
-		}
+		changedTasks[i].sidecarSubtitles, _ = sidecars.matchSubtitles(changedTasks[i].relPath)
+		changedTasks[i].sidecarMetadata, changedTasks[i].sidecarPosters, changedTasks[i].sidecarBackdrops, _ = sidecars.matchMediaSidecars(changedTasks[i].relPath)
 	}
 
 	// Phase 2: Bounded worker pool probing (pure-Go probe first, optional fallback)
-	// and batched MVCC upserts.
+	// and batched MVCC upserts with single-file error tolerance.
+	enqueuedParents := make(map[string]struct{})
 	if len(changedTasks) > 0 {
-		if err := s.probeAndUpsert(ctx, target, changedTasks, &stats, touchedItemIDs); err != nil {
+		if err := s.probeAndUpsert(ctx, target, changedTasks, sidecars, enqueuedParents, &stats, touchedItemIDs); err != nil {
 			return stats, err
+		}
+	}
+
+	// Phase 2.5: Sidecar change detection for unchanged media files.
+	// If a local sidecar (.goby.json, .nfo, tvshow.nfo, poster/backdrop, or subtitle)
+	// was added or modified after the media file's persisted MtimeNS, enqueue
+	// MetadataImport / SubtitleExtract with pre-discovered sidecar hints.
+	if s.queue != nil && len(unchangedMedia) > 0 {
+		var sidecarJobs []jobs.EnqueueRequest
+		for _, u := range unchangedMedia {
+			if u.existing.ItemID <= 0 {
+				continue
+			}
+			metaPaths, posterPaths, backdropPaths, maxMetaMtime := sidecars.matchMediaSidecars(u.relPath)
+			if maxMetaMtime > u.existing.MtimeNS && (len(metaPaths) > 0 || len(posterPaths) > 0 || len(backdropPaths) > 0) {
+				parsed := ParsePath(target.Kind, u.relPath)
+				metaKey := fmt.Sprintf("lib:%d:work:%s:sidecar:%d", target.LibraryID, parsed.CanonicalKey, maxMetaMtime)
+				sidecarJobs = append(sidecarJobs, jobs.EnqueueRequest{
+					Kind:        jobs.KindMetadataImport,
+					ResourceKey: metaKey,
+					Priority:    priorityMetadataImport,
+					Payload: MetadataImportPayload{
+						LibraryID:         target.LibraryID,
+						ItemID:            u.existing.ItemID,
+						CanonicalKey:      parsed.CanonicalKey,
+						Kind:              parsed.Kind,
+						RelPath:           u.relPath,
+						SidecarMetadata:   metaPaths,
+						SidecarPosters:    posterPaths,
+						SidecarBackdrops:  backdropPaths,
+						SidecarHintsKnown: true,
+						ExternalIDs:       parsed.ExternalIDs,
+						SeriesTitle:       parsed.SeriesTitle,
+						ReleaseYear:       int(parsed.ReleaseYear),
+						SeasonNumber:      parsed.SeasonNumber,
+						EpisodeNumber:     parsed.EpisodeNumber,
+					},
+				})
+			}
+
+			subPaths, maxSubMtime := sidecars.matchSubtitles(u.relPath)
+			if maxSubMtime > u.existing.MtimeNS && len(subPaths) > 0 {
+				rev := u.existing.MediaRevision
+				if rev < 1 {
+					rev = 1
+				}
+				subKey := fmt.Sprintf("lib:%d:asset:%s:sub:%d", target.LibraryID, u.relPath, maxSubMtime)
+				sidecarJobs = append(sidecarJobs, jobs.EnqueueRequest{
+					Kind:        jobs.KindSubtitleExtract,
+					ResourceKey: subKey,
+					Priority:    prioritySubtitleExtract,
+					Payload: SubtitleExtractPayload{
+						LibraryID:        target.LibraryID,
+						ItemID:           u.existing.ItemID,
+						AssetID:          u.existing.AssetID,
+						RelPath:          u.relPath,
+						MediaRevision:    rev,
+						SidecarSubtitles: subPaths,
+					},
+				})
+			}
+		}
+		if len(sidecarJobs) > 0 {
+			if err := s.enqueueJobs(ctx, target.LibraryID, sidecarJobs, &stats); err != nil {
+				return stats, err
+			}
 		}
 	}
 
@@ -476,6 +929,14 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 		}
 	}
 
+	if len(touchedItemIDs) > 0 && len(touchedItemIDs) <= maxTargetedDeltaItemIDs {
+		stats.ItemIDs = make([]int64, 0, len(touchedItemIDs))
+		for id := range touchedItemIDs {
+			stats.ItemIDs = append(stats.ItemIDs, id)
+		}
+		sort.Slice(stats.ItemIDs, func(i, j int) bool { return stats.ItemIDs[i] < stats.ItemIDs[j] })
+	}
+
 	// Phase 4: Publish compact event-bus notifications for CQRS refresh and job wakeup.
 	if s.eventBus != nil {
 		if stats.Upserted > 0 || stats.Relocated > 0 || stats.MarkedMissing > 0 {
@@ -485,12 +946,8 @@ func (s *Scanner) ScanLibrary(ctx context.Context, target LibraryTarget) (ScanSt
 				Relocated:     stats.Relocated,
 				MarkedMissing: stats.MarkedMissing,
 			}
-			if stats.MarkedMissing == 0 && len(touchedItemIDs) > 0 && len(touchedItemIDs) <= maxTargetedDeltaItemIDs {
-				ev.ItemIDs = make([]int64, 0, len(touchedItemIDs))
-				for id := range touchedItemIDs {
-					ev.ItemIDs = append(ev.ItemIDs, id)
-				}
-				sort.Slice(ev.ItemIDs, func(i, j int) bool { return ev.ItemIDs[i] < ev.ItemIDs[j] })
+			if stats.MarkedMissing == 0 && len(stats.ItemIDs) > 0 {
+				ev.ItemIDs = stats.ItemIDs
 			}
 			_ = s.eventBus.Publish(ctx, bus.TopicCatalogDelta, ev)
 		}
@@ -509,6 +966,8 @@ func (s *Scanner) probeAndUpsert(
 	ctx context.Context,
 	target LibraryTarget,
 	tasks []probeTask,
+	sidecars *sidecarIndex,
+	enqueuedParents map[string]struct{},
 	stats *ScanStats,
 	touchedItemIDs map[int64]struct{},
 ) error {
@@ -564,10 +1023,16 @@ func (s *Scanner) probeAndUpsert(
 
 	for res := range resCh {
 		if res.err != nil {
-			if firstErr == nil {
-				firstErr = res.err
-				cancelWorkers()
+			if isContextError(res.err) || ctx.Err() != nil {
+				if firstErr == nil {
+					firstErr = res.err
+					cancelWorkers()
+				}
+				continue
 			}
+			// Tolerate per-file open/fingerprint/probe failures so remaining
+			// healthy files complete scanning cleanly.
+			stats.Errors++
 			continue
 		}
 		if res.probedNative {
@@ -579,7 +1044,7 @@ func (s *Scanner) probeAndUpsert(
 		batch = append(batch, res.asset)
 
 		if len(batch) >= s.cfg.BatchSize {
-			if err := s.flushBatch(ctx, target.LibraryID, batch, stats, touchedItemIDs); err != nil {
+			if err := s.flushBatch(ctx, target.LibraryID, batch, sidecars, enqueuedParents, stats, touchedItemIDs); err != nil {
 				if firstErr == nil {
 					firstErr = err
 					cancelWorkers()
@@ -593,7 +1058,7 @@ func (s *Scanner) probeAndUpsert(
 		return firstErr
 	}
 	if len(batch) > 0 {
-		if err := s.flushBatch(ctx, target.LibraryID, batch, stats, touchedItemIDs); err != nil {
+		if err := s.flushBatch(ctx, target.LibraryID, batch, sidecars, enqueuedParents, stats, touchedItemIDs); err != nil {
 			return err
 		}
 	}
@@ -652,6 +1117,8 @@ func (s *Scanner) probeOne(ctx context.Context, target LibraryTarget, task probe
 			Facts:            facts,
 			SidecarSubtitles: task.sidecarSubtitles,
 			SidecarMetadata:  task.sidecarMetadata,
+			SidecarPosters:   task.sidecarPosters,
+			SidecarBackdrops: task.sidecarBackdrops,
 			MediaRevision:    task.nextRevision,
 		},
 		probedNative: probedNative,
@@ -663,6 +1130,8 @@ func (s *Scanner) flushBatch(
 	ctx context.Context,
 	libraryID int64,
 	assets []ScannedAsset,
+	sidecars *sidecarIndex,
+	enqueuedParents map[string]struct{},
 	stats *ScanStats,
 	touchedItemIDs map[int64]struct{},
 ) error {
@@ -683,6 +1152,12 @@ func (s *Scanner) flushBatch(
 		if rec.ItemID > 0 {
 			touchedItemIDs[rec.ItemID] = struct{}{}
 		}
+		if rec.SeriesID > 0 {
+			touchedItemIDs[rec.SeriesID] = struct{}{}
+		}
+		if rec.SeasonID > 0 {
+			touchedItemIDs[rec.SeasonID] = struct{}{}
+		}
 	}
 
 	if s.queue == nil {
@@ -702,6 +1177,65 @@ func (s *Scanner) flushBatch(
 			rev = rec.MediaRevision
 		}
 
+		// Enqueue parent series and season MetadataImport jobs (deduplicated) with
+		// higher priority than episodes so series-level TMDB IDs populate first.
+		if asset.Parsed.Kind == ItemKindEpisode {
+			if rec.SeriesID > 0 && asset.Parsed.SeriesCanonicalKey != "" {
+				seriesKey := fmt.Sprintf("lib:%d:work:%s", libraryID, asset.Parsed.SeriesCanonicalKey)
+				if _, seen := enqueuedParents[seriesKey]; !seen {
+					enqueuedParents[seriesKey] = struct{}{}
+					sMeta, sPosters, sBackdrops := sidecars.matchSeriesSidecars(asset.RelPath)
+					pendingJobs = append(pendingJobs, jobs.EnqueueRequest{
+						Kind:        jobs.KindMetadataImport,
+						ResourceKey: seriesKey,
+						Priority:    prioritySeriesMetadataImport,
+						Payload: MetadataImportPayload{
+							LibraryID:         libraryID,
+							ItemID:            rec.SeriesID,
+							CanonicalKey:      asset.Parsed.SeriesCanonicalKey,
+							Kind:              ItemKindSeries,
+							RelPath:           asset.RelPath,
+							SidecarMetadata:   sMeta,
+							SidecarPosters:    sPosters,
+							SidecarBackdrops:  sBackdrops,
+							SidecarHintsKnown: true,
+							ExternalIDs:       asset.Parsed.ExternalIDs,
+							SeriesTitle:       asset.Parsed.SeriesTitle,
+							ReleaseYear:       int(asset.Parsed.ReleaseYear),
+						},
+					})
+				}
+			}
+
+			if rec.SeasonID > 0 && asset.Parsed.SeasonCanonicalKey != "" {
+				seasonKey := fmt.Sprintf("lib:%d:work:%s", libraryID, asset.Parsed.SeasonCanonicalKey)
+				if _, seen := enqueuedParents[seasonKey]; !seen {
+					enqueuedParents[seasonKey] = struct{}{}
+					snMeta, snPosters, snBackdrops := sidecars.matchSeasonSidecars(asset.RelPath, asset.Parsed.SeasonNumber)
+					pendingJobs = append(pendingJobs, jobs.EnqueueRequest{
+						Kind:        jobs.KindMetadataImport,
+						ResourceKey: seasonKey,
+						Priority:    prioritySeasonMetadataImport,
+						Payload: MetadataImportPayload{
+							LibraryID:         libraryID,
+							ItemID:            rec.SeasonID,
+							CanonicalKey:      asset.Parsed.SeasonCanonicalKey,
+							Kind:              ItemKindSeason,
+							RelPath:           asset.RelPath,
+							SidecarMetadata:   snMeta,
+							SidecarPosters:    snPosters,
+							SidecarBackdrops:  snBackdrops,
+							SidecarHintsKnown: true,
+							ExternalIDs:       asset.Parsed.ExternalIDs,
+							SeriesTitle:       asset.Parsed.SeriesTitle,
+							ReleaseYear:       int(asset.Parsed.ReleaseYear),
+							SeasonNumber:      asset.Parsed.SeasonNumber,
+						},
+					})
+				}
+			}
+		}
+
 		// Enqueue asynchronous metadata import (deduplicated per canonical work).
 		metaKey := fmt.Sprintf("lib:%d:work:%s", libraryID, asset.Parsed.CanonicalKey)
 		pendingJobs = append(pendingJobs, jobs.EnqueueRequest{
@@ -709,12 +1243,20 @@ func (s *Scanner) flushBatch(
 			ResourceKey: metaKey,
 			Priority:    priorityMetadataImport,
 			Payload: MetadataImportPayload{
-				LibraryID:       libraryID,
-				ItemID:          rec.ItemID,
-				CanonicalKey:    asset.Parsed.CanonicalKey,
-				Kind:            asset.Parsed.Kind,
-				RelPath:         asset.RelPath,
-				SidecarMetadata: asset.SidecarMetadata,
+				LibraryID:         libraryID,
+				ItemID:            rec.ItemID,
+				CanonicalKey:      asset.Parsed.CanonicalKey,
+				Kind:              asset.Parsed.Kind,
+				RelPath:           asset.RelPath,
+				SidecarMetadata:   asset.SidecarMetadata,
+				SidecarPosters:    asset.SidecarPosters,
+				SidecarBackdrops:  asset.SidecarBackdrops,
+				SidecarHintsKnown: true,
+				ExternalIDs:       asset.Parsed.ExternalIDs,
+				SeriesTitle:       asset.Parsed.SeriesTitle,
+				ReleaseYear:       int(asset.Parsed.ReleaseYear),
+				SeasonNumber:      asset.Parsed.SeasonNumber,
+				EpisodeNumber:     asset.Parsed.EpisodeNumber,
 			},
 		})
 
@@ -733,6 +1275,7 @@ func (s *Scanner) flushBatch(
 				Priority:    prioritySubtitleExtract,
 				Payload: SubtitleExtractPayload{
 					LibraryID:             libraryID,
+					ItemID:                rec.ItemID,
 					AssetID:               rec.AssetID,
 					RelPath:               asset.RelPath,
 					MediaRevision:         rev,
@@ -743,6 +1286,18 @@ func (s *Scanner) flushBatch(
 		}
 	}
 
+	return s.enqueueJobs(ctx, libraryID, pendingJobs, stats)
+}
+
+func (s *Scanner) enqueueJobs(
+	ctx context.Context,
+	libraryID int64,
+	pendingJobs []jobs.EnqueueRequest,
+	stats *ScanStats,
+) error {
+	if len(pendingJobs) == 0 || s.queue == nil {
+		return nil
+	}
 	if batcher, ok := s.queue.(jobs.BatchEnqueuer); ok {
 		inserted, err := batcher.EnqueueBatch(ctx, pendingJobs)
 		if err != nil {
@@ -760,6 +1315,5 @@ func (s *Scanner) flushBatch(
 			}
 		}
 	}
-
 	return nil
 }

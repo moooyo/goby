@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 	"github.com/moooyo/goby/internal/platform/blob"
@@ -62,8 +63,8 @@ func TestTMDBScraperMovieSearchDetailsAndServiceIntegration(t *testing.T) {
 
 		case "/3/movie/27205":
 			atomic.AddInt32(&detailCalls, 1)
-			if got := r.URL.Query().Get("append_to_response"); got != "credits,external_ids" {
-				t.Errorf("append_to_response = %q, want credits,external_ids", got)
+			if got := r.URL.Query().Get("append_to_response"); got != "credits,external_ids,release_dates" {
+				t.Errorf("append_to_response = %q, want credits,external_ids,release_dates", got)
 			}
 			if got := r.URL.Query().Get("language"); got != "zh-CN" {
 				t.Errorf("language = %q, want zh-CN", got)
@@ -107,6 +108,16 @@ func TestTMDBScraperMovieSearchDetailsAndServiceIntegration(t *testing.T) {
 				},
 				"external_ids": map[string]any{
 					"imdb_id": "tt1375666",
+				},
+				"release_dates": map[string]any{
+					"results": []map[string]any{
+						{
+							"iso_3166_1": "US",
+							"release_dates": []map[string]any{
+								{"certification": "PG-13", "type": 3},
+							},
+						},
+					},
 				},
 			})
 
@@ -199,6 +210,9 @@ func TestTMDBScraperMovieSearchDetailsAndServiceIntegration(t *testing.T) {
 	}
 	if doc.ExternalIDs["tmdb"] != "27205" || doc.ExternalIDs["imdb"] != "tt1375666" {
 		t.Fatalf("external_ids = %v", doc.ExternalIDs)
+	}
+	if doc.ParentalRating != "PG-13" {
+		t.Fatalf("parental_rating = %q, want PG-13", doc.ParentalRating)
 	}
 
 	var directors, writers []string
@@ -586,17 +600,21 @@ func TestTMDBScraperAuthModesAndNoSecretLeak(t *testing.T) {
 	defer srv.Close()
 
 	v3Scraper, err := NewTMDBScraper(TMDBConfig{
-		APIKey:         v3Secret,
-		BaseURL:        srv.URL + "/3",
-		DisableArtwork: true,
+		APIKey:          v3Secret,
+		BaseURL:         srv.URL + "/3",
+		DisableArtwork:  true,
+		RateLimitPerSec: -1,
+		RetryBaseDelay:  time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("NewTMDBScraper(v3): %v", err)
 	}
 	v4Scraper, err := NewTMDBScraper(TMDBConfig{
-		APIKey:         v4Secret,
-		BaseURL:        srv.URL + "/3",
-		DisableArtwork: true,
+		APIKey:          v4Secret,
+		BaseURL:         srv.URL + "/3",
+		DisableArtwork:  true,
+		RateLimitPerSec: -1,
+		RetryBaseDelay:  time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("NewTMDBScraper(v4): %v", err)
@@ -774,5 +792,154 @@ func TestTMDBScraperNotFoundAndDisableArtwork(t *testing.T) {
 	}
 	if len(art) != 0 || atomic.LoadInt32(&imageHits) != 0 {
 		t.Fatalf("expected no artwork downloads when DisableArtwork=true: art=%d hits=%d", len(art), imageHits)
+	}
+}
+
+func TestTMDBScraper429RetryContentRatingsAndParentSeriesIDReuse(t *testing.T) {
+	ctx := context.Background()
+
+	var (
+		movieAttempts int32
+		tvSearchCalls int32
+		epDetailCalls int32
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/3/movie/603":
+			n := atomic.AddInt32(&movieAttempts, 1)
+			if n <= 2 {
+				w.Header().Set("Retry-After", "0")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":           603,
+				"title":        "The Matrix",
+				"overview":     "A computer hacker learns about the true nature of reality.",
+				"release_date": "1999-03-31",
+				"release_dates": map[string]any{
+					"results": []map[string]any{
+						{
+							"iso_3166_1": "US",
+							"release_dates": []map[string]any{
+								{"certification": "R", "type": 3},
+							},
+						},
+					},
+				},
+			})
+
+		case "/3/tv/1396":
+			if got := r.URL.Query().Get("append_to_response"); !strings.Contains(got, "content_ratings") {
+				t.Errorf("series append_to_response = %q, want content_ratings", got)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":             1396,
+				"name":           "Breaking Bad",
+				"overview":       "A chemistry teacher turned meth cook.",
+				"first_air_date": "2008-01-20",
+				"content_ratings": map[string]any{
+					"results": []map[string]any{
+						{"iso_3166_1": "US", "rating": "TV-MA"},
+					},
+				},
+			})
+
+		case "/3/search/tv":
+			atomic.AddInt32(&tvSearchCalls, 1)
+			http.Error(w, "should not search tv when parent series has tmdb id", http.StatusInternalServerError)
+
+		case "/3/tv/1396/season/1/episode/2":
+			atomic.AddInt32(&epDetailCalls, 1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":             62086,
+				"name":           "Cat's in the Bag...",
+				"overview":       "Walt and Jesse clean up.",
+				"air_date":       "2008-01-27",
+				"season_number":  1,
+				"episode_number": 2,
+			})
+
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	scraper, err := NewTMDBScraper(TMDBConfig{
+		APIKey:          "v3-hardening-key",
+		BaseURL:         srv.URL + "/3",
+		DisableArtwork:  true,
+		RateLimitPerSec: 20, // fast token bucket for test
+		MaxRetries:      3,
+		RetryBaseDelay:  5 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewTMDBScraper: %v", err)
+	}
+
+	// 1. Movie fetch recovers from two HTTP 429 responses via Retry-After and populates ParentalRating.
+	movieDoc, _, err := scraper.Fetch(ctx, ScrapeRequest{
+		Kind:        metacodec.KindMovie,
+		ExternalIDs: map[string]string{"tmdb": "603"},
+	})
+	if err != nil {
+		t.Fatalf("Fetch movie after 429 retries: %v", err)
+	}
+	if atomic.LoadInt32(&movieAttempts) != 3 {
+		t.Fatalf("movie attempts = %d, want 3", movieAttempts)
+	}
+	if movieDoc.ParentalRating != "R" {
+		t.Fatalf("movie parental_rating = %q, want R", movieDoc.ParentalRating)
+	}
+
+	// 2. Series fetch populates ParentalRating from content_ratings.
+	repo := NewMemoryRepository()
+	repo.SetItemLibrary(100, 1) // Series
+	repo.SetItemLibrary(102, 1) // Episode
+	repo.SetItemSeries(102, 100)
+	svc := NewService(repo, blob.NewMemoryStore(), nil, WithScraper(scraper))
+
+	seriesStored, err := svc.RunScraper(ctx, 100, "tmdb", ScrapeRequest{
+		Kind:        metacodec.KindSeries,
+		ExternalIDs: map[string]string{"tmdb": "1396"},
+	})
+	if err != nil {
+		t.Fatalf("RunScraper(series): %v", err)
+	}
+	if seriesStored.Canonical.ParentalRating != "TV-MA" {
+		t.Fatalf("series parental_rating = %q, want TV-MA", seriesStored.Canonical.ParentalRating)
+	}
+
+	// 3. Episode scrape reuses parent series' TMDB ID directly without hitting /search/tv.
+	epStored, err := svc.RunScraper(ctx, 102, "tmdb", ScrapeRequest{
+		Kind:          metacodec.KindEpisode,
+		Title:         "Breaking Bad",
+		SeasonNumber:  1,
+		EpisodeNumber: 2,
+	})
+	if err != nil {
+		t.Fatalf("RunScraper(episode): %v", err)
+	}
+	if atomic.LoadInt32(&tvSearchCalls) != 0 {
+		t.Fatalf("expected 0 /search/tv calls when parent series has tmdb id, got %d", tvSearchCalls)
+	}
+	if atomic.LoadInt32(&epDetailCalls) != 1 {
+		t.Fatalf("expected 1 episode detail call, got %d", epDetailCalls)
+	}
+	if epStored.Canonical.Title != "Cat's in the Bag..." || epStored.Canonical.ExternalIDs["tmdb_series"] != "1396" {
+		t.Fatalf("unexpected episode metadata: %+v", epStored.Canonical)
+	}
+
+	// 4. Rate limiter respects context cancellation.
+	slowBucket := newTokenBucket(0.5, 1)
+	if err := slowBucket.wait(ctx); err != nil {
+		t.Fatalf("first token should succeed immediately: %v", err)
+	}
+	cancelCtx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
+	defer cancel()
+	if err := slowBucket.wait(cancelCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("rate limiter cancel err = %v, want context.DeadlineExceeded", err)
 	}
 }

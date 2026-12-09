@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -63,22 +64,34 @@ type Repository interface {
 	ListByLibrary(ctx context.Context, libraryID int64) ([]StoredMetadata, error)
 }
 
+// ParentSeriesExternalIDResolver is an optional Repository extension that
+// resolves external_ids from an episode or season's parent series item so
+// scrapers can reuse the parent series ID directly without redundant searches.
+type ParentSeriesExternalIDResolver interface {
+	GetParentSeriesExternalIDs(ctx context.Context, itemID int64) (map[string]string, error)
+}
+
 // MemoryRepository is a thread-safe in-memory Repository implementation for
 // unit tests and single-process verification without PostgreSQL.
 type MemoryRepository struct {
 	mu          sync.RWMutex
 	items       map[int64]StoredMetadata
 	itemLibrary map[int64]int64
+	itemSeries  map[int64]int64
 	now         func() time.Time
 }
 
-var _ Repository = (*MemoryRepository)(nil)
+var (
+	_ Repository                     = (*MemoryRepository)(nil)
+	_ ParentSeriesExternalIDResolver = (*MemoryRepository)(nil)
+)
 
 // NewMemoryRepository creates an empty thread-safe MemoryRepository.
 func NewMemoryRepository() *MemoryRepository {
 	return &MemoryRepository{
 		items:       make(map[int64]StoredMetadata),
 		itemLibrary: make(map[int64]int64),
+		itemSeries:  make(map[int64]int64),
 		now:         time.Now,
 	}
 }
@@ -108,6 +121,41 @@ func (r *MemoryRepository) SetItemLibrary(itemID, libraryID int64) {
 		r.items[itemID] = existing
 	}
 	r.mu.Unlock()
+}
+
+// SetItemSeries associates an episode or season itemID with its parent seriesID
+// so GetParentSeriesExternalIDs can reuse series-level external IDs during scrapes.
+func (r *MemoryRepository) SetItemSeries(itemID, seriesID int64) {
+	if itemID <= 0 || seriesID <= 0 {
+		return
+	}
+	r.mu.Lock()
+	if r.itemSeries == nil {
+		r.itemSeries = make(map[int64]int64)
+	}
+	r.itemSeries[itemID] = seriesID
+	r.mu.Unlock()
+}
+
+// GetParentSeriesExternalIDs returns a clone of the parent series' external_ids
+// for itemID when an association exists.
+func (r *MemoryRepository) GetParentSeriesExternalIDs(ctx context.Context, itemID int64) (map[string]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if itemID <= 0 {
+		return nil, ErrInvalidItemID
+	}
+	r.mu.RLock()
+	seriesID := r.itemSeries[itemID]
+	var ext map[string]string
+	if seriesID > 0 {
+		if rec, ok := r.items[seriesID]; ok && len(rec.Canonical.ExternalIDs) > 0 {
+			ext = maps.Clone(rec.Canonical.ExternalIDs)
+		}
+	}
+	r.mu.RUnlock()
+	return ext, nil
 }
 
 // Get retrieves the stored canonical metadata for itemID.
@@ -206,7 +254,10 @@ type PGRepository struct {
 	pool *pgxpool.Pool
 }
 
-var _ Repository = (*PGRepository)(nil)
+var (
+	_ Repository                     = (*PGRepository)(nil)
+	_ ParentSeriesExternalIDResolver = (*PGRepository)(nil)
+)
 
 // NewPGRepository creates a PostgreSQL-backed metadata Repository.
 func NewPGRepository(pool *pgxpool.Pool) *PGRepository {
@@ -455,18 +506,31 @@ func (r *PGRepository) Save(
 		return StoredMetadata{}, err
 	}
 
-	for _, o := range prepared.Orderings {
-		if !metacodec.ValidOrderingScheme(o.Scheme) {
-			continue
-		}
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO catalog_orderings (item_id, scheme, group_num, item_num)
-			VALUES ($1, $2, $3, $4)
-			ON CONFLICT (item_id, scheme) DO UPDATE SET
-				group_num = EXCLUDED.group_num,
-				item_num  = EXCLUDED.item_num
-		`, itemID, o.Scheme, o.GroupNum, o.ItemNum); err != nil {
-			return StoredMetadata{}, fmt.Errorf("metadata: upsert catalog_orderings %d (%s): %w", itemID, o.Scheme, err)
+	if len(prepared.Orderings) > 0 {
+		var existingParentID, existingSeriesID *int64
+		_ = tx.QueryRow(ctx, `
+			SELECT parent_id, series_id
+			FROM catalog_orderings
+			WHERE item_id = $1 AND (parent_id IS NOT NULL OR series_id IS NOT NULL)
+			ORDER BY CASE scheme WHEN 'aired' THEN 0 ELSE 1 END, scheme ASC
+			LIMIT 1
+		`, itemID).Scan(&existingParentID, &existingSeriesID)
+
+		for _, o := range prepared.Orderings {
+			if !metacodec.ValidOrderingScheme(o.Scheme) {
+				continue
+			}
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO catalog_orderings (item_id, scheme, parent_id, series_id, group_num, item_num)
+				VALUES ($1, $2, $3, $4, $5, $6)
+				ON CONFLICT (item_id, scheme) DO UPDATE SET
+					parent_id = COALESCE(EXCLUDED.parent_id, catalog_orderings.parent_id),
+					series_id = COALESCE(EXCLUDED.series_id, catalog_orderings.series_id),
+					group_num = EXCLUDED.group_num,
+					item_num  = EXCLUDED.item_num
+			`, itemID, o.Scheme, existingParentID, existingSeriesID, o.GroupNum, o.ItemNum); err != nil {
+				return StoredMetadata{}, fmt.Errorf("metadata: upsert catalog_orderings %d (%s): %w", itemID, o.Scheme, err)
+			}
 		}
 	}
 
@@ -572,6 +636,44 @@ func (r *PGRepository) ListByLibrary(ctx context.Context, libraryID int64) ([]St
 		if list := orderingsByItem[id]; len(list) > 0 {
 			out[i].Canonical.Orderings = list
 		}
+	}
+	return out, nil
+}
+
+// GetParentSeriesExternalIDs loads external_ids from the parent series of itemID
+// via catalog_orderings.series_id -> catalog_metadata.external_ids.
+func (r *PGRepository) GetParentSeriesExternalIDs(ctx context.Context, itemID int64) (map[string]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if itemID <= 0 {
+		return nil, ErrInvalidItemID
+	}
+	if err := r.ensurePool(); err != nil {
+		return nil, err
+	}
+
+	var extRaw []byte
+	err := r.pool.QueryRow(ctx, `
+		SELECT COALESCE(cm.external_ids, '{}'::jsonb)
+		FROM catalog_orderings co
+		JOIN catalog_metadata cm ON cm.item_id = co.series_id
+		WHERE co.item_id = $1 AND co.series_id IS NOT NULL
+		ORDER BY CASE co.scheme WHEN 'aired' THEN 0 ELSE 1 END, co.scheme ASC
+		LIMIT 1
+	`, itemID).Scan(&extRaw)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("metadata: load parent series external_ids for item %d: %w", itemID, err)
+	}
+	if len(extRaw) == 0 {
+		return nil, nil
+	}
+	var out map[string]string
+	if err := json.Unmarshal(extRaw, &out); err != nil {
+		return nil, fmt.Errorf("metadata: unmarshal parent series external_ids: %w", err)
 	}
 	return out, nil
 }

@@ -677,3 +677,67 @@ func readTarGz(t *testing.T, raw []byte) map[string][]byte {
 	}
 	return out
 }
+
+type statCountingBackend struct {
+	storage.Backend
+	statCalls int
+}
+
+func (b *statCountingBackend) Stat(ctx context.Context, relPath string) (storage.FileEntry, error) {
+	b.statCalls++
+	return b.Backend.Stat(ctx, relPath)
+}
+
+func TestImportSidecarWithHintsZeroStatCalls(t *testing.T) {
+	ctx := context.Background()
+	repo := NewMemoryRepository()
+	repo.SetItemLibrary(901, 5)
+	repo.SetItemLibrary(902, 5)
+	blobs := blob.NewMemoryStore()
+	svc := NewService(repo, blobs, nil)
+
+	nfo := `<?xml version="1.0" encoding="utf-8"?><movie><title>Arrival</title><year>2016</year><mpaa>PG-13</mpaa></movie>`
+	poster := sampleJPEG()
+	backdrop := sampleWebP()
+
+	mem, err := storage.NewMemoryBackendFromMap(map[string][]byte{
+		"Movies/Arrival (2016)/Arrival.mkv":  []byte("mkv"),
+		"Movies/Arrival (2016)/Arrival.nfo":  []byte(nfo),
+		"Movies/Arrival (2016)/poster.jpg":   poster,
+		"Movies/Arrival (2016)/backdrop.webp": backdrop,
+		"Movies/Bare/Bare.mkv":               []byte("mkv"),
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryBackendFromMap: %v", err)
+	}
+	counting := &statCountingBackend{Backend: mem}
+
+	// 1. With pre-discovered hints, ImportSidecarWithHints must make 0 Stat calls.
+	stored, err := svc.ImportSidecarWithHints(ctx, 901, counting, "Movies/Arrival (2016)/Arrival.mkv", SidecarHints{
+		Known:         true,
+		MetadataPaths: []string{"Movies/Arrival (2016)/Arrival.nfo"},
+		PosterPaths:   []string{"Movies/Arrival (2016)/poster.jpg"},
+		BackdropPaths: []string{"Movies/Arrival (2016)/backdrop.webp"},
+	})
+	if err != nil {
+		t.Fatalf("ImportSidecarWithHints: %v", err)
+	}
+	if counting.statCalls != 0 {
+		t.Fatalf("expected 0 backend.Stat calls with hints, got %d", counting.statCalls)
+	}
+	if stored.Canonical.Title != "Arrival" || stored.Canonical.ReleaseYear != 2016 || stored.Canonical.ParentalRating != "PG-13" {
+		t.Fatalf("unexpected imported metadata: %+v", stored.Canonical)
+	}
+	if stored.Canonical.Artwork["poster"] != sha256Hex(poster) || stored.Canonical.Artwork["backdrop"] != sha256Hex(backdrop) {
+		t.Fatalf("unexpected artwork keys: %+v", stored.Canonical.Artwork)
+	}
+
+	// 2. With Known=true and empty hint lists, return ErrNotFound with 0 Stat calls.
+	_, err = svc.ImportSidecarWithHints(ctx, 902, counting, "Movies/Bare/Bare.mkv", SidecarHints{Known: true})
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for known-empty hints, got %v", err)
+	}
+	if counting.statCalls != 0 {
+		t.Fatalf("expected 0 backend.Stat calls for known-empty hints, got %d", counting.statCalls)
+	}
+}

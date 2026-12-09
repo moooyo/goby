@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
@@ -712,5 +714,145 @@ func TestPOSIXBackendConfinedPath(t *testing.T) {
 	}
 	if _, err := b.ConfinedPath("movies/missing.mkv"); !errors.Is(err, ErrNotFound) {
 		t.Errorf("ConfinedPath(missing) err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestPOSIXBackendConcurrentWalkNestedTreeAndNoGoroutineLeaks(t *testing.T) {
+	rootDir := t.TempDir()
+	wantPaths := make([]string, 0, 200)
+
+	// 1. Wide nested tree: 25 show directories x 2 seasons x 3 files = 150 files (exercises concurrent subdir prefetch + inline stat).
+	for show := 0; show < 25; show++ {
+		for season := 1; season <= 2; season++ {
+			for ep := 1; ep <= 3; ep++ {
+				rel := fmt.Sprintf("tv/show-%02d/season-%02d/ep-%02d.mkv", show, season, ep)
+				full := filepath.Join(rootDir, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatalf("mkdir %s: %v", full, err)
+				}
+				if err := os.WriteFile(full, []byte(rel), 0o644); err != nil {
+					t.Fatalf("write %s: %v", full, err)
+				}
+				wantPaths = append(wantPaths, rel)
+			}
+		}
+	}
+
+	// 2. Large flat directory: 60 files > inlineStatCap (exercises sliding-window parallel statting).
+	for i := 0; i < 60; i++ {
+		rel := fmt.Sprintf("flat/movie-%03d.mkv", i)
+		full := filepath.Join(rootDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", full, err)
+		}
+		if err := os.WriteFile(full, []byte(rel), 0o644); err != nil {
+			t.Fatalf("write %s: %v", full, err)
+		}
+		wantPaths = append(wantPaths, rel)
+	}
+	slices.Sort(wantPaths)
+
+	// Add an unreadable directory (skipped gracefully on non-root POSIX).
+	unreadableDir := filepath.Join(rootDir, "tv", "unreadable-dir")
+	if err := os.MkdirAll(unreadableDir, 0o755); err != nil {
+		t.Fatalf("mkdir unreadable: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(unreadableDir, "hidden.mkv"), []byte("x"), 0o644); err != nil {
+		t.Fatalf("write hidden: %v", err)
+	}
+	if os.Geteuid() != 0 {
+		if err := os.Chmod(unreadableDir, 0o000); err != nil {
+			t.Fatalf("chmod unreadable: %v", err)
+		}
+		defer func() { _ = os.Chmod(unreadableDir, 0o755) }()
+	} else {
+		wantPaths = append(wantPaths, "tv/unreadable-dir/hidden.mkv")
+		slices.Sort(wantPaths)
+	}
+
+	b, err := NewPOSIXBackend(rootDir)
+	if err != nil {
+		t.Fatalf("NewPOSIXBackend: %v", err)
+	}
+	defer func() { _ = b.Close() }()
+
+	// Baseline goroutine count before running concurrent walks.
+	runtime.GC()
+	time.Sleep(10 * time.Millisecond)
+	baseGoroutines := runtime.NumGoroutine()
+
+	ctx := context.Background()
+
+	// Run concurrent Walk and WalkStream calls simultaneously under -race.
+	var wg sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			if id%2 == 0 {
+				var got []string
+				if err := b.WalkStream(ctx, "", func(e FileEntry) error {
+					if e.Size != int64(len(e.RelPath)) {
+						t.Errorf("entry %q size=%d, want %d", e.RelPath, e.Size, len(e.RelPath))
+					}
+					got = append(got, e.RelPath)
+					return nil
+				}); err != nil {
+					t.Errorf("concurrent WalkStream %d: %v", id, err)
+					return
+				}
+				if !slices.Equal(got, wantPaths) {
+					t.Errorf("concurrent WalkStream %d count=%d want=%d", id, len(got), len(wantPaths))
+				}
+			} else {
+				var got []string
+				cursor := ""
+				for {
+					page, err := b.Walk(ctx, "", cursor, 23)
+					if err != nil {
+						t.Errorf("concurrent Walk %d: %v", id, err)
+						return
+					}
+					for _, e := range page.Entries {
+						got = append(got, e.RelPath)
+					}
+					if page.Done {
+						break
+					}
+					cursor = page.NextCursor
+				}
+				if !slices.Equal(got, wantPaths) {
+					t.Errorf("concurrent Walk %d count=%d want=%d", id, len(got), len(wantPaths))
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	// Verify mid-walk context cancellation stops cleanly without leaking workers.
+	cancelCtx, cancel := context.WithCancel(ctx)
+	visited := 0
+	err = b.WalkStream(cancelCtx, "", func(FileEntry) error {
+		visited++
+		if visited == 10 {
+			cancel()
+		}
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("mid-walk cancel err = %v, want context.Canceled", err)
+	}
+
+	// Verify zero goroutine leaks after all walks and cancellations return.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		runtime.GC()
+		if runtime.NumGoroutine() <= baseGoroutines+2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if after := runtime.NumGoroutine(); after > baseGoroutines+2 {
+		t.Fatalf("goroutine leak detected: before=%d after=%d", baseGoroutines, after)
 	}
 }

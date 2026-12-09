@@ -35,10 +35,11 @@ func (r *PGRepository) LoadExistingAssets(ctx context.Context, libraryID int64) 
 	}
 
 	rows, err := r.pool.Query(ctx, `
-		SELECT id, rel_path, file_size, mtime_ns, media_revision, fingerprint, status
-		FROM media_assets
-		WHERE library_id = $1
-		  AND (status = 'active' OR (status = 'missing' AND fingerprint <> ''))`,
+		SELECT a.id, COALESCE(v.item_id, 0), a.rel_path, a.file_size, a.mtime_ns, a.media_revision, a.fingerprint, a.status
+		FROM media_assets a
+		LEFT JOIN media_versions v ON v.id = a.version_id
+		WHERE a.library_id = $1
+		  AND (a.status = 'active' OR (a.status = 'missing' AND a.fingerprint <> ''))`,
 		libraryID,
 	)
 	if err != nil {
@@ -50,7 +51,7 @@ func (r *PGRepository) LoadExistingAssets(ctx context.Context, libraryID int64) 
 	for rows.Next() {
 		var a ExistingAsset
 		if err := rows.Scan(
-			&a.AssetID, &a.RelPath, &a.FileSize, &a.MtimeNS,
+			&a.AssetID, &a.ItemID, &a.RelPath, &a.FileSize, &a.MtimeNS,
 			&a.MediaRevision, &a.Fingerprint, &a.Status,
 		); err != nil {
 			return nil, err
@@ -125,7 +126,7 @@ func (r *PGRepository) UpsertBatch(ctx context.Context, libraryID int64, batch I
 	records := make([]UpsertedRecord, 0, len(sortedAssets))
 
 	for _, asset := range sortedAssets {
-		itemID, err := r.upsertHierarchy(ctx, tx, libraryID, asset.Parsed, itemCache)
+		itemID, seriesID, seasonID, err := r.upsertHierarchy(ctx, tx, libraryID, asset.Parsed, itemCache)
 		if err != nil {
 			return nil, err
 		}
@@ -154,6 +155,8 @@ func (r *PGRepository) UpsertBatch(ctx context.Context, libraryID int64, batch I
 
 		records = append(records, UpsertedRecord{
 			ItemID:        itemID,
+			SeriesID:      seriesID,
+			SeasonID:      seasonID,
 			VersionID:     versionID,
 			AssetID:       assetID,
 			RelPath:       asset.RelPath,
@@ -279,15 +282,11 @@ func (r *PGRepository) upsertHierarchy(
 	libraryID int64,
 	parsed ParsedMedia,
 	itemCache map[string]int64,
-) (int64, error) {
+) (itemID, seriesID, seasonID int64, err error) {
 	scheme := normalizeOrderingScheme(parsed.OrderingScheme)
 
 	switch parsed.Kind {
 	case ItemKindEpisode:
-		var seriesID int64
-		var seasonID int64
-		var err error
-
 		if parsed.SeriesCanonicalKey != "" {
 			seriesTitle := parsed.SeriesTitle
 			if seriesTitle == "" {
@@ -302,7 +301,7 @@ func (r *PGRepository) upsertHierarchy(
 				parsed.SeriesCanonicalKey, seriesTitle, seriesSort, parsed.ReleaseYear, itemCache,
 			)
 			if err != nil {
-				return 0, err
+				return 0, 0, 0, err
 			}
 		}
 
@@ -317,7 +316,7 @@ func (r *PGRepository) upsertHierarchy(
 				parsed.SeasonCanonicalKey, seasonTitle, seasonSort, 0, itemCache,
 			)
 			if err != nil {
-				return 0, err
+				return 0, 0, 0, err
 			}
 			var parentPtr, seriesPtr *int64
 			if seriesID > 0 {
@@ -325,7 +324,7 @@ func (r *PGRepository) upsertHierarchy(
 				seriesPtr = &seriesID
 			}
 			if err := r.upsertCatalogOrdering(ctx, tx, seasonID, scheme, parentPtr, seriesPtr, parsed.SeasonNumber, parsed.SeasonNumber); err != nil {
-				return 0, err
+				return 0, 0, 0, err
 			}
 		}
 
@@ -334,7 +333,7 @@ func (r *PGRepository) upsertHierarchy(
 			parsed.CanonicalKey, parsed.Title, parsed.SortTitle, parsed.ReleaseYear, itemCache,
 		)
 		if err != nil {
-			return 0, err
+			return 0, 0, 0, err
 		}
 
 		var parentPtr, seriesPtr *int64
@@ -347,13 +346,12 @@ func (r *PGRepository) upsertHierarchy(
 			seriesPtr = &seriesID
 		}
 		if err := r.upsertCatalogOrdering(ctx, tx, epID, scheme, parentPtr, seriesPtr, parsed.SeasonNumber, parsed.EpisodeNumber); err != nil {
-			return 0, err
+			return 0, 0, 0, err
 		}
-		return epID, nil
+		return epID, seriesID, seasonID, nil
 
 	case ItemKindTrack:
 		var albumID int64
-		var err error
 		if parsed.AlbumCanonicalKey != "" {
 			albumTitle := parsed.AlbumTitle
 			if albumTitle == "" {
@@ -368,7 +366,7 @@ func (r *PGRepository) upsertHierarchy(
 				parsed.AlbumCanonicalKey, albumTitle, albumSort, parsed.ReleaseYear, itemCache,
 			)
 			if err != nil {
-				return 0, err
+				return 0, 0, 0, err
 			}
 		}
 
@@ -377,22 +375,26 @@ func (r *PGRepository) upsertHierarchy(
 			parsed.CanonicalKey, parsed.Title, parsed.SortTitle, parsed.ReleaseYear, itemCache,
 		)
 		if err != nil {
-			return 0, err
+			return 0, 0, 0, err
 		}
 
 		if albumID > 0 {
 			if err := r.upsertCatalogOrdering(ctx, tx, trackID, scheme, &albumID, &albumID, parsed.DiscNumber, parsed.TrackNumber); err != nil {
-				return 0, err
+				return 0, 0, 0, err
 			}
 		}
-		return trackID, nil
+		return trackID, 0, 0, nil
 
 	default:
 		kind := normalizeCatalogKind(parsed.Kind)
-		return r.upsertCatalogItem(
+		id, err := r.upsertCatalogItem(
 			ctx, tx, libraryID, kind,
 			parsed.CanonicalKey, parsed.Title, parsed.SortTitle, parsed.ReleaseYear, itemCache,
 		)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		return id, 0, 0, nil
 	}
 }
 

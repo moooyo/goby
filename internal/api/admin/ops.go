@@ -15,13 +15,15 @@ import (
 	"github.com/moooyo/goby/internal/core/playback"
 	"github.com/moooyo/goby/internal/core/playstate"
 	"github.com/moooyo/goby/internal/platform/segcache"
+	"github.com/moooyo/goby/internal/platform/storage"
 )
 
 const openMetricsContentType = "application/openmetrics-text; version=1.0.0; charset=utf-8"
 
 // ScanLibraryRequest carries optional flags for POST /admin/v1/libraries/{libraryId}/scan.
 type ScanLibraryRequest struct {
-	Force bool `json:"force,omitempty"`
+	Force  bool   `json:"force,omitempty"`
+	Prefix string `json:"prefix,omitempty"`
 }
 
 // ScanLibraryResponse is returned by POST /admin/v1/libraries/{libraryId}/scan.
@@ -29,6 +31,7 @@ type ScanLibraryResponse struct {
 	JobID     int64  `json:"job_id"`
 	Kind      string `json:"kind"`
 	LibraryID int64  `json:"library_id"`
+	Prefix    string `json:"prefix,omitempty"`
 	Enqueued  bool   `json:"enqueued"`
 }
 
@@ -66,14 +69,31 @@ func (h *Handler) handleEnqueueLibraryScan(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	var cleanPrefix string
+	if rawPrefix := strings.TrimSpace(req.Prefix); rawPrefix != "" {
+		var err error
+		cleanPrefix, err = storage.CleanRelPath(rawPrefix)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request", "invalid scan prefix")
+			return
+		}
+	}
+
+	resourceKey := fmt.Sprintf("library:%d", libraryID)
+	payload := map[string]any{
+		"library_id": libraryID,
+		"force":      req.Force,
+	}
+	if cleanPrefix != "" {
+		resourceKey = fmt.Sprintf("library:%d:prefix:%s", libraryID, cleanPrefix)
+		payload["prefix"] = cleanPrefix
+	}
+
 	jobID, inserted, err := h.jobs.Enqueue(r.Context(), jobs.EnqueueRequest{
 		Kind:        jobs.KindLibraryScan,
-		ResourceKey: fmt.Sprintf("library:%d", libraryID),
+		ResourceKey: resourceKey,
 		Priority:    50,
-		Payload: map[string]any{
-			"library_id": libraryID,
-			"force":      req.Force,
-		},
+		Payload:     payload,
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to enqueue library scan")
@@ -83,6 +103,7 @@ func (h *Handler) handleEnqueueLibraryScan(w http.ResponseWriter, r *http.Reques
 		JobID:     jobID,
 		Kind:      jobs.KindLibraryScan,
 		LibraryID: libraryID,
+		Prefix:    cleanPrefix,
 		Enqueued:  inserted,
 	})
 }

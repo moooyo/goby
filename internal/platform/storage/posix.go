@@ -19,6 +19,11 @@ var (
 	_ StreamWalker = (*POSIXBackend)(nil)
 )
 
+const (
+	defaultWalkWorkers  = 8
+	defaultWalkPrefetch = 16
+)
+
 var errWalkPageFull = errors.New("storage: walk page full")
 
 // POSIXBackend implements Backend over a local directory tree confined by
@@ -232,7 +237,14 @@ func (b *POSIXBackend) Walk(ctx context.Context, prefix, cursor string, pageSize
 	}
 
 	collected := make([]FileEntry, 0, min(pageSize+1, 256))
-	err = b.walkDir(ctx, cleanPrefix, cursor, nil, func(entry FileEntry) error {
+	prefetchCap := min(defaultWalkPrefetch, pageSize)
+	if prefetchCap < 1 {
+		prefetchCap = 1
+	}
+	walker := newPOSIXWalker(ctx, b, cursor, defaultWalkWorkers, prefetchCap, prefetchCap)
+	defer walker.close()
+
+	err = walker.walkDir(cleanPrefix, nil, nil, func(entry FileEntry) error {
 		collected = append(collected, entry)
 		if len(collected) > pageSize {
 			return errWalkPageFull
@@ -290,7 +302,10 @@ func (b *POSIXBackend) WalkStream(ctx context.Context, prefix string, fn func(Fi
 		}
 	}
 
-	return b.walkDir(ctx, cleanPrefix, "", nil, fn)
+	walker := newPOSIXWalker(ctx, b, "", defaultWalkWorkers, defaultWalkPrefetch, defaultWalkPrefetch)
+	defer walker.close()
+
+	return walker.walkDir(cleanPrefix, nil, nil, fn)
 }
 
 type walkItem struct {
@@ -298,18 +313,96 @@ type walkItem struct {
 	sortKey   string
 	isDir     bool
 	isSymlink bool
+	skip      bool
 	info      fs.FileInfo
+	statErr   error
 }
 
-func (b *POSIXBackend) walkDir(
+type dirReadResult struct {
+	items         []walkItem
+	nextAncestors []fs.FileInfo
+	err           error
+}
+
+type dirFuture struct {
+	done chan struct{}
+	res  dirReadResult
+}
+
+type statFuture struct {
+	done chan struct{}
+	info fs.FileInfo
+	err  error
+}
+
+type posixWalker struct {
+	backend       *POSIXBackend
+	ctx           context.Context
+	cancel        context.CancelFunc
+	cursor        string
+	prefetchCap   int
+	inlineStatCap int
+	workCh        chan func()
+	wg            sync.WaitGroup
+}
+
+func newPOSIXWalker(
 	ctx context.Context,
-	dirRel string,
+	backend *POSIXBackend,
 	cursor string,
-	ancestors []fs.FileInfo,
-	emit func(FileEntry) error,
-) error {
-	if err := ctx.Err(); err != nil {
-		return err
+	workers int,
+	prefetchCap int,
+	inlineStatCap int,
+) *posixWalker {
+	if workers < 1 {
+		workers = 1
+	}
+	walkCtx, cancel := context.WithCancel(ctx)
+	w := &posixWalker{
+		backend:       backend,
+		ctx:           walkCtx,
+		cancel:        cancel,
+		cursor:        cursor,
+		prefetchCap:   prefetchCap,
+		inlineStatCap: inlineStatCap,
+		workCh:        make(chan func(), workers*4),
+	}
+	for i := 0; i < workers; i++ {
+		w.wg.Add(1)
+		go func() {
+			defer w.wg.Done()
+			for fn := range w.workCh {
+				if w.ctx.Err() != nil {
+					continue
+				}
+				fn()
+			}
+		}()
+	}
+	return w
+}
+
+func (w *posixWalker) close() {
+	w.cancel()
+	close(w.workCh)
+	w.wg.Wait()
+}
+
+func (w *posixWalker) trySubmit(fn func()) bool {
+	if w.ctx.Err() != nil {
+		return false
+	}
+	select {
+	case w.workCh <- fn:
+		return true
+	default:
+		return false
+	}
+}
+
+func (w *posixWalker) readDir(dirRel string, ancestors []fs.FileInfo) dirReadResult {
+	if err := w.ctx.Err(); err != nil {
+		return dirReadResult{err: err}
 	}
 
 	openPath := "."
@@ -317,12 +410,12 @@ func (b *POSIXBackend) walkDir(
 		openPath = dirRel
 	}
 
-	dirFile, err := b.root.Open(openPath)
+	dirFile, err := w.backend.root.Open(openPath)
 	if err != nil {
 		if dirRel != "" && isSkippableWalkError(err) {
-			return nil
+			return dirReadResult{}
 		}
-		return mapPOSIXError(err)
+		return dirReadResult{err: mapPOSIXError(err)}
 	}
 
 	dirInfo, statErr := dirFile.Stat()
@@ -330,21 +423,28 @@ func (b *POSIXBackend) walkDir(
 	_ = dirFile.Close()
 	if statErr != nil {
 		if dirRel != "" && isSkippableWalkError(statErr) {
-			return nil
+			return dirReadResult{}
 		}
-		return mapPOSIXError(statErr)
+		return dirReadResult{err: mapPOSIXError(statErr)}
 	}
 	if readErr != nil {
 		if dirRel != "" && isSkippableWalkError(readErr) {
-			return nil
+			return dirReadResult{}
 		}
-		return mapPOSIXError(readErr)
+		return dirReadResult{err: mapPOSIXError(readErr)}
 	}
 
-	nextAncestors := append(ancestors, dirInfo)
+	nextAncestors := make([]fs.FileInfo, len(ancestors)+1)
+	copy(nextAncestors, ancestors)
+	nextAncestors[len(ancestors)] = dirInfo
+
 	items := make([]walkItem, 0, len(rawEntries))
+	unstatRegularCount := 0
 
 	for _, d := range rawEntries {
+		if err := w.ctx.Err(); err != nil {
+			return dirReadResult{err: err}
+		}
 		name := d.Name()
 		childPath := name
 		if dirRel != "" {
@@ -355,7 +455,7 @@ func (b *POSIXBackend) walkDir(
 		switch {
 		case mode.IsDir():
 			dirPrefix := childPath + "/"
-			if canPruneDir(dirPrefix, cursor) {
+			if canPruneDir(dirPrefix, w.cursor) {
 				continue
 			}
 			items = append(items, walkItem{
@@ -365,30 +465,31 @@ func (b *POSIXBackend) walkDir(
 			})
 
 		case mode.IsRegular():
-			if cursor != "" && childPath <= cursor {
+			if w.cursor != "" && childPath <= w.cursor {
 				continue
 			}
 			items = append(items, walkItem{
 				relPath: childPath,
 				sortKey: name,
 			})
+			unstatRegularCount++
 
 		case mode&fs.ModeSymlink != 0 || mode == 0:
 			// If both a file at childPath and a subtree at childPath/ are strictly
 			// before cursor, skip without incurring a Stat syscall.
-			if cursor != "" && childPath <= cursor && canPruneDir(childPath+"/", cursor) {
+			if w.cursor != "" && childPath <= w.cursor && canPruneDir(childPath+"/", w.cursor) {
 				continue
 			}
-			info, err := b.root.Stat(childPath)
+			info, err := w.backend.root.Stat(childPath)
 			if err != nil {
 				if isSkippableWalkError(err) {
 					continue
 				}
-				return mapPOSIXError(err)
+				return dirReadResult{err: mapPOSIXError(err)}
 			}
 			if info.IsDir() {
 				dirPrefix := childPath + "/"
-				if canPruneDir(dirPrefix, cursor) {
+				if canPruneDir(dirPrefix, w.cursor) {
 					continue
 				}
 				if mode&fs.ModeSymlink != 0 && sameFileAny(info, nextAncestors) {
@@ -402,7 +503,7 @@ func (b *POSIXBackend) walkDir(
 					info:      info,
 				})
 			} else if info.Mode().IsRegular() {
-				if cursor != "" && childPath <= cursor {
+				if w.cursor != "" && childPath <= w.cursor {
 					continue
 				}
 				items = append(items, walkItem{
@@ -420,26 +521,166 @@ func (b *POSIXBackend) walkDir(
 		return strings.Compare(a.sortKey, b.sortKey)
 	})
 
-	for _, item := range items {
-		if err := ctx.Err(); err != nil {
+	// For directories with few regular files (e.g. per-movie / per-season folders),
+	// stat them inline while already executing on a worker goroutine so small
+	// subtrees complete in one parallel pass across subdirectories.
+	if unstatRegularCount > 0 && unstatRegularCount <= w.inlineStatCap {
+		for i := range items {
+			if items[i].isDir || items[i].info != nil {
+				continue
+			}
+			if err := w.ctx.Err(); err != nil {
+				return dirReadResult{err: err}
+			}
+			info, err := w.backend.root.Stat(items[i].relPath)
+			if err != nil {
+				if isSkippableWalkError(err) {
+					items[i].skip = true
+					continue
+				}
+				items[i].statErr = err
+				continue
+			}
+			if !info.Mode().IsRegular() {
+				items[i].skip = true
+				continue
+			}
+			items[i].info = info
+		}
+	}
+
+	return dirReadResult{
+		items:         items,
+		nextAncestors: nextAncestors,
+	}
+}
+
+func (w *posixWalker) walkDir(
+	dirRel string,
+	ancestors []fs.FileInfo,
+	prefetched *dirFuture,
+	emit func(FileEntry) error,
+) error {
+	if err := w.ctx.Err(); err != nil {
+		return err
+	}
+
+	var res dirReadResult
+	if prefetched != nil {
+		select {
+		case <-prefetched.done:
+			res = prefetched.res
+		case <-w.ctx.Done():
+			return w.ctx.Err()
+		}
+	} else {
+		res = w.readDir(dirRel, ancestors)
+	}
+	if res.err != nil {
+		return res.err
+	}
+	if len(res.items) == 0 {
+		return nil
+	}
+
+	dirFutures := make(map[int]*dirFuture)
+	statFutures := make(map[int]*statFuture)
+	prefetchCursor := 0
+
+	prefetchUpTo := func(limit int) {
+		if limit > len(res.items) {
+			limit = len(res.items)
+		}
+		for prefetchCursor < limit {
+			idx := prefetchCursor
+			item := res.items[idx]
+			if item.skip {
+				prefetchCursor++
+				continue
+			}
+			if item.isDir {
+				fut := &dirFuture{done: make(chan struct{})}
+				rel := item.relPath
+				anc := res.nextAncestors
+				if !w.trySubmit(func() {
+					fut.res = w.readDir(rel, anc)
+					close(fut.done)
+				}) {
+					return
+				}
+				dirFutures[idx] = fut
+				prefetchCursor++
+				continue
+			}
+			if item.info == nil && item.statErr == nil {
+				fut := &statFuture{done: make(chan struct{})}
+				rel := item.relPath
+				if !w.trySubmit(func() {
+					fut.info, fut.err = w.backend.root.Stat(rel)
+					close(fut.done)
+				}) {
+					return
+				}
+				statFutures[idx] = fut
+				prefetchCursor++
+				continue
+			}
+			prefetchCursor++
+		}
+	}
+
+	prefetchUpTo(w.prefetchCap)
+
+	for i, item := range res.items {
+		if err := w.ctx.Err(); err != nil {
 			return err
 		}
+		if prefetchCursor <= i {
+			prefetchCursor = i + 1
+		}
+		prefetchUpTo(i + 1 + w.prefetchCap)
+
+		if item.skip {
+			continue
+		}
 		if item.isDir {
-			if err := b.walkDir(ctx, item.relPath, cursor, nextAncestors, emit); err != nil {
+			fut := dirFutures[i]
+			delete(dirFutures, i)
+			if err := w.walkDir(item.relPath, res.nextAncestors, fut, emit); err != nil {
 				return err
 			}
 			continue
 		}
 
+		if item.statErr != nil {
+			return mapPOSIXError(item.statErr)
+		}
+
 		info := item.info
 		if info == nil {
-			var err error
-			info, err = b.root.Stat(item.relPath)
-			if err != nil {
-				if isSkippableWalkError(err) {
-					continue
+			if fut, ok := statFutures[i]; ok {
+				delete(statFutures, i)
+				select {
+				case <-fut.done:
+				case <-w.ctx.Done():
+					return w.ctx.Err()
 				}
-				return mapPOSIXError(err)
+				if fut.err != nil {
+					if isSkippableWalkError(fut.err) {
+						continue
+					}
+					return mapPOSIXError(fut.err)
+				}
+				info = fut.info
+			} else {
+				var err error
+				info, err = w.backend.root.Stat(item.relPath)
+				if err != nil {
+					if isSkippableWalkError(err) {
+						continue
+					}
+					return mapPOSIXError(err)
+				}
 			}
 			if !info.Mode().IsRegular() {
 				continue
@@ -501,7 +742,7 @@ func isSkippableWalkError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if isPathEscapeError(err) || errors.Is(err, os.ErrNotExist) {
+	if isPathEscapeError(err) || errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
 		return true
 	}
 	return strings.Contains(err.Error(), "too many levels of symbolic links")

@@ -43,6 +43,11 @@ type EmbeddedSubtitleCodecUpdater interface {
 	SetEmbeddedSubtitleBlobAndCodec(ctx context.Context, assetID int64, streamIndex int, blobKey, codec string) error
 }
 
+// AssetItemIDResolver optionally resolves a media_assets.id to its owning catalog item_id.
+type AssetItemIDResolver interface {
+	ResolveAssetItemID(ctx context.Context, assetID int64) (int64, error)
+}
+
 func (n *Node) startPeriodicJobs(ctx context.Context) {
 	if n.blobs == nil || n.liveBlobLister == nil || n.jobsRunner == nil {
 		return
@@ -115,15 +120,24 @@ func (n *Node) registerJobHandlers(targetResolver LibraryTargetResolver, liveBlo
 		if err != nil {
 			return err
 		}
-		if payload.Prefix != "" {
-			target.Prefix = payload.Prefix
+		if rawPrefix := strings.TrimSpace(payload.Prefix); rawPrefix != "" {
+			cleanPrefix, err := storage.CleanRelPath(rawPrefix)
+			if err != nil {
+				return fmt.Errorf("jobs: invalid library_scan prefix %q: %w", rawPrefix, err)
+			}
+			target.Prefix = cleanPrefix
 		}
 		stats, err := n.scanner.ScanLibrary(ctx, target)
 		if err != nil {
 			return err
 		}
-		if payload.Force || stats.Upserted > 0 || stats.MarkedMissing > 0 {
-			_ = n.catalog.RefreshLibrary(ctx, payload.LibraryID)
+		if n.catalog != nil {
+			smallDelta := !payload.Force && stats.MarkedMissing == 0 && len(stats.ItemIDs) > 0 && len(stats.ItemIDs) <= 32
+			if payload.Force || stats.MarkedMissing > 0 || (stats.Upserted > 0 && !smallDelta) {
+				_ = n.catalog.RefreshLibrary(ctx, payload.LibraryID)
+			} else if smallDelta && n.eventBus == nil {
+				_ = n.catalog.RefreshItems(ctx, payload.LibraryID, stats.ItemIDs)
+			}
 		}
 		return nil
 	})
@@ -142,7 +156,13 @@ func (n *Node) registerJobHandlers(targetResolver LibraryTargetResolver, liveBlo
 		if err != nil {
 			return err
 		}
-		if _, err := n.metadata.ImportSidecar(ctx, payload.ItemID, target.Backend, payload.RelPath); err != nil {
+		hints := metadata.SidecarHints{
+			Known:         payload.SidecarHintsKnown,
+			MetadataPaths: payload.SidecarMetadata,
+			PosterPaths:   payload.SidecarPosters,
+			BackdropPaths: payload.SidecarBackdrops,
+		}
+		if _, err := n.metadata.ImportSidecarWithHints(ctx, payload.ItemID, target.Backend, payload.RelPath, hints); err != nil {
 			if !errors.Is(err, metadata.ErrNotFound) {
 				return err
 			}
@@ -152,18 +172,7 @@ func (n *Node) registerJobHandlers(targetResolver LibraryTargetResolver, liveBlo
 				return nil
 			}
 			parsed := ingest.ParsePath(target.Kind, payload.RelPath)
-			req := metadata.ScrapeRequest{
-				ItemID:        payload.ItemID,
-				Kind:          payload.Kind,
-				Title:         parsed.Title,
-				ReleaseYear:   int(parsed.ReleaseYear),
-				Language:      n.cfg.TMDBLanguage,
-				SeasonNumber:  parsed.SeasonNumber,
-				EpisodeNumber: parsed.EpisodeNumber,
-			}
-			if parsed.Kind == ingest.ItemKindEpisode && parsed.SeriesTitle != "" {
-				req.Title = parsed.SeriesTitle
-			}
+			req := buildTMDBScrapeRequest(payload, parsed, n.cfg.TMDBLanguage)
 			if existing, getErr := n.metadata.Get(ctx, payload.ItemID); getErr == nil {
 				if req.Title == "" {
 					req.Title = existing.Canonical.Title
@@ -172,7 +181,14 @@ func (n *Node) registerJobHandlers(targetResolver LibraryTargetResolver, liveBlo
 					req.ReleaseYear = existing.Canonical.ReleaseYear
 				}
 				if len(existing.Canonical.ExternalIDs) > 0 {
-					req.ExternalIDs = existing.Canonical.ExternalIDs
+					if req.ExternalIDs == nil {
+						req.ExternalIDs = make(map[string]string, len(existing.Canonical.ExternalIDs))
+					}
+					for k, v := range existing.Canonical.ExternalIDs {
+						if _, exists := req.ExternalIDs[k]; !exists && v != "" {
+							req.ExternalIDs[k] = v
+						}
+					}
 				}
 			}
 			if _, scrapeErr := n.metadata.RunScraper(ctx, payload.ItemID, "tmdb", req); scrapeErr != nil {
@@ -214,11 +230,19 @@ func (n *Node) registerJobHandlers(targetResolver LibraryTargetResolver, liveBlo
 		}
 
 		if (sidecarUpdated || embeddedUpdated) && n.eventBus != nil && payload.LibraryID > 0 {
-			_ = n.eventBus.Publish(ctx, bus.TopicCatalogDelta, map[string]any{
+			itemID := payload.ItemID
+			if itemID <= 0 {
+				itemID = n.resolveAssetItemID(ctx, payload.AssetID, subStore)
+			}
+			ev := map[string]any{
 				"library_id": payload.LibraryID,
 				"asset_id":   payload.AssetID,
 				"reason":     "subtitle_extract",
-			})
+			}
+			if itemID > 0 {
+				ev["item_id"] = itemID
+			}
+			_ = n.eventBus.Publish(ctx, bus.TopicCatalogDelta, ev)
 		}
 		return nil
 	})
@@ -246,6 +270,103 @@ func (n *Node) registerJobHandlers(targetResolver LibraryTargetResolver, liveBlo
 		_, err = blob.MarkAndSweep(ctx, n.blobs, liveKeys, n.now().UTC(), grace)
 		return err
 	})
+}
+
+func buildTMDBScrapeRequest(payload ingest.MetadataImportPayload, parsed ingest.ParsedMedia, lang string) metadata.ScrapeRequest {
+	kind := strings.ToLower(strings.TrimSpace(payload.Kind))
+	if kind == "" {
+		kind = parsed.Kind
+	}
+
+	req := metadata.ScrapeRequest{
+		ItemID:      payload.ItemID,
+		Kind:        kind,
+		Title:       parsed.Title,
+		ReleaseYear: payload.ReleaseYear,
+		Language:    lang,
+	}
+	if req.ReleaseYear == 0 {
+		req.ReleaseYear = int(parsed.ReleaseYear)
+	}
+
+	switch kind {
+	case ingest.ItemKindSeries:
+		if payload.SeriesTitle != "" {
+			req.Title = payload.SeriesTitle
+		} else if parsed.SeriesTitle != "" {
+			req.Title = parsed.SeriesTitle
+		}
+	case ingest.ItemKindSeason:
+		if payload.SeriesTitle != "" {
+			req.Title = payload.SeriesTitle
+		} else if parsed.SeriesTitle != "" {
+			req.Title = parsed.SeriesTitle
+		}
+		if payload.SeasonNumber > 0 {
+			req.SeasonNumber = payload.SeasonNumber
+		} else {
+			req.SeasonNumber = parsed.SeasonNumber
+		}
+	case ingest.ItemKindEpisode:
+		if payload.SeriesTitle != "" {
+			req.Title = payload.SeriesTitle
+		} else if parsed.SeriesTitle != "" {
+			req.Title = parsed.SeriesTitle
+		}
+		if payload.SeasonNumber > 0 {
+			req.SeasonNumber = payload.SeasonNumber
+		} else {
+			req.SeasonNumber = parsed.SeasonNumber
+		}
+		if payload.EpisodeNumber > 0 {
+			req.EpisodeNumber = payload.EpisodeNumber
+		} else {
+			req.EpisodeNumber = parsed.EpisodeNumber
+		}
+	}
+
+	if len(parsed.ExternalIDs) > 0 || len(payload.ExternalIDs) > 0 {
+		ext := make(map[string]string, len(parsed.ExternalIDs)+len(payload.ExternalIDs))
+		for k, v := range parsed.ExternalIDs {
+			if v != "" {
+				ext[k] = v
+			}
+		}
+		for k, v := range payload.ExternalIDs {
+			if v != "" {
+				ext[k] = v
+			}
+		}
+		if len(ext) > 0 {
+			req.ExternalIDs = ext
+		}
+	}
+
+	return req
+}
+
+func (n *Node) resolveAssetItemID(ctx context.Context, assetID int64, subStore ExternalSubtitleStore) int64 {
+	if assetID <= 0 {
+		return 0
+	}
+	if resolver, ok := subStore.(AssetItemIDResolver); ok {
+		if id, err := resolver.ResolveAssetItemID(ctx, assetID); err == nil && id > 0 {
+			return id
+		}
+	}
+	if n.pools == nil || n.pools.Background == nil {
+		return 0
+	}
+	var itemID int64
+	if err := n.pools.Background.QueryRow(ctx, `
+		SELECT mv.item_id
+		FROM media_assets ma
+		JOIN media_versions mv ON mv.id = ma.version_id
+		WHERE ma.id = $1
+	`, assetID).Scan(&itemID); err != nil {
+		return 0
+	}
+	return itemID
 }
 
 func (n *Node) ingestSidecarSubtitles(

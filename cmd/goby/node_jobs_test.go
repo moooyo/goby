@@ -2,17 +2,23 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/moooyo/goby/internal/core/catalog"
 	"github.com/moooyo/goby/internal/core/ingest"
+	"github.com/moooyo/goby/internal/core/jobs"
+	"github.com/moooyo/goby/internal/core/metadata"
 	"github.com/moooyo/goby/internal/platform/blob"
+	"github.com/moooyo/goby/internal/platform/bus"
 	"github.com/moooyo/goby/internal/platform/storage"
 )
 
@@ -269,5 +275,223 @@ done
 	}
 	if _, found := subStore.attachments["cover.jpg"]; found {
 		t.Fatalf("non-font attachment cover.jpg should not be stored as ASS font")
+	}
+}
+
+type stubSubtitleItemResolverStore struct {
+	itemIDByAsset map[int64]int64
+}
+
+func (s *stubSubtitleItemResolverStore) ReplaceExternalSubtitles(context.Context, int64, []ExternalSubtitleRecord) error {
+	return nil
+}
+
+func (s *stubSubtitleItemResolverStore) ResolveAssetItemID(_ context.Context, assetID int64) (int64, error) {
+	return s.itemIDByAsset[assetID], nil
+}
+
+type countingCatalogRepo struct {
+	loadShardCalls atomic.Int32
+}
+
+func (r *countingCatalogRepo) ListLibraries(context.Context) ([]catalog.LibraryView, error) {
+	return []catalog.LibraryView{{ID: 1, Name: "Movies", Kind: "movie"}}, nil
+}
+
+func (r *countingCatalogRepo) LoadLibraryShard(_ context.Context, libraryID int64) (catalog.LibraryShardData, error) {
+	r.loadShardCalls.Add(1)
+	return catalog.LibraryShardData{Library: catalog.LibraryView{ID: libraryID, Name: "Movies", Kind: "movie"}}, nil
+}
+
+func (r *countingCatalogRepo) LoadUserState(context.Context, int64) (map[int64]catalog.UserItemSummary, error) {
+	return map[int64]catalog.UserItemSummary{}, nil
+}
+
+func (r *countingCatalogRepo) GetItemDetail(context.Context, int64) (*catalog.ItemDetail, error) {
+	return nil, catalog.ErrNotFound
+}
+
+func (r *countingCatalogRepo) QueryLongTail(context.Context, catalog.UserAccess, catalog.LongTailFilter) ([]catalog.ItemSummary, int, error) {
+	return nil, 0, nil
+}
+
+func (r *countingCatalogRepo) QueryLibraryFallback(context.Context, catalog.UserAccess, int64, catalog.ItemKind, catalog.SortField, bool, int, int) ([]catalog.ItemSummary, int, error) {
+	return nil, 0, nil
+}
+
+type stubIngestRepoForJobTest struct {
+	nextID int64
+}
+
+func (r *stubIngestRepoForJobTest) LoadExistingAssets(context.Context, int64) (map[string]ingest.ExistingAsset, error) {
+	return map[string]ingest.ExistingAsset{}, nil
+}
+
+func (r *stubIngestRepoForJobTest) UpsertBatch(_ context.Context, _ int64, batch ingest.IngestBatch) ([]ingest.UpsertedRecord, error) {
+	out := make([]ingest.UpsertedRecord, 0, len(batch.Assets))
+	for _, a := range batch.Assets {
+		r.nextID++
+		out = append(out, ingest.UpsertedRecord{
+			ItemID:        r.nextID,
+			VersionID:     r.nextID,
+			AssetID:       r.nextID,
+			RelPath:       a.RelPath,
+			MediaRevision: 1,
+		})
+	}
+	return out, nil
+}
+
+func (r *stubIngestRepoForJobTest) MarkMissing(context.Context, int64, []string) (int, error) {
+	return 0, nil
+}
+
+func TestJobHandlersPrefixScanSmallDeltaAndSubtitleDeltaItemID(t *testing.T) {
+	ctx := context.Background()
+	memBackend := storage.NewMemoryBackend()
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC).UnixNano()
+	_ = memBackend.Put("Scoped/Movie (2024).mp4", []byte("synthetic"), t0, "")
+	_ = memBackend.Put("Scoped/Movie (2024).en.srt", []byte("1\n00:00:01,000 --> 00:00:02,000\nHi\n"), t0, "")
+	_ = memBackend.Put("Other/Ignored (2024).mp4", []byte("synthetic"), t0, "")
+
+	evBus := bus.NewMemoryBus("test-node")
+	defer func() { _ = evBus.Close() }()
+
+	var (
+		mu          sync.Mutex
+		deltaEvents []map[string]any
+	)
+	unsub := evBus.Subscribe(bus.TopicCatalogDelta, func(_ context.Context, ev bus.Event) {
+		var m map[string]any
+		if err := json.Unmarshal(ev.Payload, &m); err == nil {
+			mu.Lock()
+			deltaEvents = append(deltaEvents, m)
+			mu.Unlock()
+		}
+	})
+	defer unsub()
+
+	catRepo := &countingCatalogRepo{}
+	catIdx := catalog.NewIndex(catalog.IndexConfig{})
+	catSvc := catalog.NewService(catIdx, catRepo)
+	q := jobs.NewMemoryQueue()
+	runner := jobs.NewRunner(q, evBus, jobs.RunnerConfig{
+		NodeID:           "test-worker",
+		Concurrency:      1,
+		LeaseDuration:    5 * time.Second,
+		FallbackInterval: 10 * time.Millisecond,
+	})
+	ingestRepo := &stubIngestRepoForJobTest{}
+	scanner := ingest.NewScanner(ingestRepo, q, evBus, nil, ingest.ScannerConfig{Workers: 2, BatchSize: 16})
+	metaSvc := metadata.NewService(metadata.NewMemoryRepository(), blob.NewMemoryStore(), evBus)
+
+	node := &Node{
+		cfg:        Config{NodeID: "test-node"},
+		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		blobs:      blob.NewMemoryStore(),
+		eventBus:   evBus,
+		catalog:    catSvc,
+		scanner:    scanner,
+		metadata:   metaSvc,
+		jobsRunner: runner,
+	}
+
+	subStore := &stubSubtitleItemResolverStore{
+		itemIDByAsset: map[int64]int64{99: 555},
+	}
+	resolver := func(_ context.Context, libID int64) (ingest.LibraryTarget, error) {
+		return ingest.LibraryTarget{LibraryID: libID, Kind: ingest.LibraryKindMovie, Backend: memBackend}, nil
+	}
+	node.registerJobHandlers(resolver, nil, subStore)
+
+	runCtx, cancelRunner := context.WithCancel(ctx)
+	runner.Start(runCtx)
+	defer func() {
+		cancelRunner()
+		runner.Stop()
+	}()
+
+	// 1. Prefix-scoped scan: visits only "Scoped/" (1 item <= 32) and must NOT force RefreshLibrary.
+	_, _, err := runner.Enqueue(ctx, jobs.EnqueueRequest{
+		Kind:        jobs.KindLibraryScan,
+		ResourceKey: "library:1:prefix:Scoped",
+		Payload: map[string]any{
+			"library_id": 1,
+			"prefix":     "Scoped",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Enqueue scan: %v", err)
+	}
+
+	// 2. SubtitleExtract resolves item_id via AssetItemIDResolver when absent from payload and publishes it on TopicCatalogDelta.
+	_, _, err = runner.Enqueue(ctx, jobs.EnqueueRequest{
+		Kind:        jobs.KindSubtitleExtract,
+		ResourceKey: "sub:99",
+		Payload: ingest.SubtitleExtractPayload{
+			LibraryID:        1,
+			AssetID:          99,
+			RelPath:          "Scoped/Movie (2024).mp4",
+			SidecarSubtitles: []string{"Scoped/Movie (2024).en.srt"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Enqueue subtitle_extract: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	foundScanDelta := false
+	foundSubDelta1 := false
+	foundSubDelta99 := false
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		for _, ev := range deltaEvents {
+			if _, hasUpserted := ev["upserted"]; hasUpserted {
+				foundScanDelta = true
+			}
+			if ev["reason"] == "subtitle_extract" {
+				if aid, ok := ev["asset_id"].(float64); ok {
+					switch int64(aid) {
+					case 1:
+						foundSubDelta1 = true
+					case 99:
+						foundSubDelta99 = true
+					}
+				}
+			}
+		}
+		mu.Unlock()
+		if foundScanDelta && foundSubDelta1 && foundSubDelta99 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	if !foundScanDelta {
+		t.Fatalf("expected library_scan TopicCatalogDelta event")
+	}
+	if catRepo.loadShardCalls.Load() != 0 {
+		t.Fatalf("small delta scan should not force full RefreshLibrary, got %d LoadLibraryShard calls", catRepo.loadShardCalls.Load())
+	}
+	if !foundSubDelta1 || !foundSubDelta99 {
+		t.Fatalf("expected both subtitle_extract TopicCatalogDelta events (asset 1=%v, asset 99=%v)", foundSubDelta1, foundSubDelta99)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, ev := range deltaEvents {
+		if ev["reason"] == "subtitle_extract" {
+			aid, _ := ev["asset_id"].(float64)
+			gotID, ok := ev["item_id"].(float64)
+			if int64(aid) == 1 && (!ok || int64(gotID) != 1) {
+				t.Fatalf("subtitle_extract delta for asset 1 missing expected item_id=1: %+v", ev)
+			}
+			if int64(aid) == 99 && (!ok || int64(gotID) != 555) {
+				t.Fatalf("subtitle_extract delta for asset 99 missing expected item_id=555: %+v", ev)
+			}
+		}
+		if up, ok := ev["upserted"].(float64); ok && int(up) != 1 {
+			t.Fatalf("prefix scan should only upsert 1 file under Scoped/, got upserted=%v", up)
+		}
 	}
 }

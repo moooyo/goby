@@ -787,3 +787,67 @@ func TestAdminPlaybackDiagnosticsAndExpandedOpenMetrics(t *testing.T) {
 		t.Errorf("goby_playback_transcode_reasons_total labels not sorted deterministically: %d, %d", idxAudio, idxVideo)
 	}
 }
+
+func TestAdminPrefixScopedLibraryScanAndValidation(t *testing.T) {
+	env := setupAdminEnv(t)
+
+	// 1. Traversal or invalid prefixes must be rejected with 400.
+	for _, badPrefix := range []string{"../etc", "Movies/../../secret", "/abs/path", `foo\bar`} {
+		rec := doAdminJSON(t, env.routes, http.MethodPost, "/admin/v1/libraries/7/scan", env.adminToken, adminapi.ScanLibraryRequest{
+			Prefix: badPrefix,
+		})
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("prefix %q status=%d, want 400 (body=%s)", badPrefix, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 2. Distinct prefixes enqueue distinct non-colliding jobs with prefix in payload.
+	rec1 := doAdminJSON(t, env.routes, http.MethodPost, "/admin/v1/libraries/7/scan", env.adminToken, adminapi.ScanLibraryRequest{
+		Prefix: "TV/Andor/",
+	})
+	if rec1.Code != http.StatusAccepted {
+		t.Fatalf("scan prefix 1 status=%d body=%s", rec1.Code, rec1.Body.String())
+	}
+	var resp1 adminapi.ScanLibraryResponse
+	_ = json.Unmarshal(rec1.Body.Bytes(), &resp1)
+	if !resp1.Enqueued || resp1.Prefix != "TV/Andor" {
+		t.Fatalf("unexpected resp1: %+v", resp1)
+	}
+
+	rec2 := doAdminJSON(t, env.routes, http.MethodPost, "/admin/v1/libraries/7/scan", env.adminToken, adminapi.ScanLibraryRequest{
+		Prefix: "TV/Severance",
+	})
+	if rec2.Code != http.StatusAccepted {
+		t.Fatalf("scan prefix 2 status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+	var resp2 adminapi.ScanLibraryResponse
+	_ = json.Unmarshal(rec2.Body.Bytes(), &resp2)
+	if !resp2.Enqueued || resp2.Prefix != "TV/Severance" || resp2.JobID == resp1.JobID {
+		t.Fatalf("concurrent distinct prefix scans collided: resp1=%+v resp2=%+v", resp1, resp2)
+	}
+
+	// Verify same prefix deduplicates cleanly.
+	recDup := doAdminJSON(t, env.routes, http.MethodPost, "/admin/v1/libraries/7/scan", env.adminToken, adminapi.ScanLibraryRequest{
+		Prefix: "TV/Andor",
+	})
+	var respDup adminapi.ScanLibraryResponse
+	_ = json.Unmarshal(recDup.Body.Bytes(), &respDup)
+	if respDup.Enqueued || respDup.JobID != resp1.JobID {
+		t.Fatalf("duplicate prefix scan should deduplicate: resp1=%+v respDup=%+v", resp1, respDup)
+	}
+
+	// Claim and verify payload + resource key of first prefix job.
+	ctx := context.Background()
+	j, err := env.jobQueue.ClaimNext(ctx, "worker-1", []string{jobs.KindLibraryScan}, time.Minute)
+	if err != nil || j == nil {
+		t.Fatalf("ClaimNext: j=%v err=%v", j, err)
+	}
+	if j.ResourceKey != "library:7:prefix:TV/Andor" {
+		t.Fatalf("resource_key = %q, want library:7:prefix:TV/Andor", j.ResourceKey)
+	}
+	var payload map[string]any
+	_ = json.Unmarshal(j.Payload, &payload)
+	if payload["prefix"] != "TV/Andor" {
+		t.Fatalf("job payload prefix = %v, want TV/Andor", payload["prefix"])
+	}
+}

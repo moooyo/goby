@@ -236,6 +236,30 @@ type sidecarArtworkSlot struct {
 	candidates []string
 }
 
+// SidecarHints carries pre-discovered sidecar relative paths from a scanner
+// directory walk so ImportSidecarWithHints opens only known-existing files
+// without issuing speculative backend.Stat calls.
+type SidecarHints struct {
+	// Known indicates the caller already walked the directory and enumerated all
+	// matching sidecars (so empty slices mean no sidecars exist).
+	Known         bool
+	MetadataPaths []string
+	PosterPaths   []string
+	BackdropPaths []string
+}
+
+func (h SidecarHints) hasHints() bool {
+	return h.Known || len(h.MetadataPaths) > 0 || len(h.PosterPaths) > 0 || len(h.BackdropPaths) > 0
+}
+
+func sidecarCodecForPath(relPath string) string {
+	lower := strings.ToLower(strings.TrimSpace(relPath))
+	if strings.HasSuffix(lower, ".goby.json") {
+		return "goby"
+	}
+	return "emby_nfo"
+}
+
 // ImportSidecar discovers adjacent metadata (.goby.json preferred over .nfo)
 // and artwork (poster/backdrop) files strictly read-only from backend.
 // Artwork bytes are validated via magic-header inspection and committed to
@@ -245,6 +269,20 @@ func (s *Service) ImportSidecar(
 	itemID int64,
 	backend storage.Backend,
 	mediaRelPath string,
+) (StoredMetadata, error) {
+	return s.ImportSidecarWithHints(ctx, itemID, backend, mediaRelPath, SidecarHints{})
+}
+
+// ImportSidecarWithHints imports adjacent metadata and artwork sidecars using
+// pre-discovered SidecarHints when available (issuing zero speculative
+// backend.Stat calls), falling back to candidate probing when hints are empty
+// and Known is false.
+func (s *Service) ImportSidecarWithHints(
+	ctx context.Context,
+	itemID int64,
+	backend storage.Backend,
+	mediaRelPath string,
+	hints SidecarHints,
 ) (StoredMetadata, error) {
 	if err := ctx.Err(); err != nil {
 		return StoredMetadata{}, err
@@ -264,113 +302,165 @@ func (s *Service) ImportSidecar(
 		return StoredMetadata{}, err
 	}
 
+	useHints := hints.hasHints()
+	if useHints && len(hints.MetadataPaths) == 0 && len(hints.PosterPaths) == 0 && len(hints.BackdropPaths) == 0 {
+		return StoredMetadata{}, fmt.Errorf("%w: no sidecars adjacent to %q", ErrNotFound, cleanPath)
+	}
+
 	existing, err := s.loadOrEmpty(ctx, itemID)
 	if err != nil {
 		return StoredMetadata{}, err
 	}
 
-	dir := path.Dir(cleanPath)
-	if dir == "." {
-		dir = ""
-	}
-	ext := path.Ext(cleanPath)
-	stem := strings.TrimSuffix(cleanPath, ext)
-
-	metaCandidates := []sidecarMetadataCandidate{
-		{relPath: stem + ".goby.json", codecName: "goby"},
-		{relPath: joinRel(dir, "metadata.goby.json"), codecName: "goby"},
-		{relPath: stem + ".nfo", codecName: "emby_nfo"},
-		{relPath: joinRel(dir, "movie.nfo"), codecName: "emby_nfo"},
-		{relPath: joinRel(dir, "tvshow.nfo"), codecName: "emby_nfo"},
-		{relPath: joinRel(dir, "season.nfo"), codecName: "emby_nfo"},
-	}
-
 	var (
 		incoming      metacodec.CanonicalMetadata
 		foundMetadata bool
+		rawArtwork    = make(map[string][]byte)
 	)
-	for _, cand := range metaCandidates {
-		exists, err := sidecarFileExists(ctx, backend, cand.relPath)
-		if err != nil {
-			return StoredMetadata{}, err
-		}
-		if !exists {
-			continue
-		}
-		codec, ok := s.registry.Get(cand.codecName)
-		if !ok {
-			return StoredMetadata{}, fmt.Errorf("%w: %q", metacodec.ErrUnknownCodec, cand.codecName)
-		}
-		rc, err := backend.OpenRange(ctx, cand.relPath, 0, 0)
-		if err != nil {
-			return StoredMetadata{}, fmt.Errorf("metadata: open sidecar %q: %w", cand.relPath, err)
-		}
-		decoded, decErr := codec.Decode(rc)
-		_ = rc.Close()
-		if decErr != nil {
-			return StoredMetadata{}, fmt.Errorf("metadata: decode sidecar %q: %w", cand.relPath, decErr)
-		}
-		incoming = decoded
-		foundMetadata = true
-		break
-	}
 
-	artworkSlots := []sidecarArtworkSlot{
-		{
-			slot: "poster",
-			candidates: []string{
-				stem + "-poster.jpg",
-				stem + "-poster.jpeg",
-				stem + "-poster.png",
-				stem + "-poster.webp",
-				joinRel(dir, "poster.jpg"),
-				joinRel(dir, "poster.jpeg"),
-				joinRel(dir, "poster.png"),
-				joinRel(dir, "poster.webp"),
-				joinRel(dir, "folder.jpg"),
-				joinRel(dir, "folder.png"),
-			},
-		},
-		{
-			slot: "backdrop",
-			candidates: []string{
-				stem + "-backdrop.jpg",
-				stem + "-backdrop.jpeg",
-				stem + "-backdrop.png",
-				stem + "-backdrop.webp",
-				stem + "-fanart.jpg",
-				stem + "-fanart.png",
-				joinRel(dir, "backdrop.jpg"),
-				joinRel(dir, "backdrop.jpeg"),
-				joinRel(dir, "backdrop.png"),
-				joinRel(dir, "backdrop.webp"),
-				joinRel(dir, "fanart.jpg"),
-				joinRel(dir, "fanart.png"),
-			},
-		},
-	}
+	if useHints {
+		for _, metaPath := range hints.MetadataPaths {
+			codecName := sidecarCodecForPath(metaPath)
+			codec, ok := s.registry.Get(codecName)
+			if !ok {
+				return StoredMetadata{}, fmt.Errorf("%w: %q", metacodec.ErrUnknownCodec, codecName)
+			}
+			rc, openErr := backend.OpenRange(ctx, metaPath, 0, 0)
+			if openErr != nil {
+				if errors.Is(openErr, storage.ErrNotFound) {
+					continue
+				}
+				return StoredMetadata{}, fmt.Errorf("metadata: open sidecar %q: %w", metaPath, openErr)
+			}
+			decoded, decErr := codec.Decode(rc)
+			_ = rc.Close()
+			if decErr != nil {
+				return StoredMetadata{}, fmt.Errorf("metadata: decode sidecar %q: %w", metaPath, decErr)
+			}
+			incoming = decoded
+			foundMetadata = true
+			break
+		}
 
-	// Read and validate all discovered sidecar artwork before committing any
-	// blobs or repository state.
-	rawArtwork := make(map[string][]byte)
-	for _, slotDef := range artworkSlots {
-		for _, candPath := range slotDef.candidates {
-			exists, err := sidecarFileExists(ctx, backend, candPath)
+		hintedArtwork := []sidecarArtworkSlot{
+			{slot: "poster", candidates: hints.PosterPaths},
+			{slot: "backdrop", candidates: hints.BackdropPaths},
+		}
+		for _, slotDef := range hintedArtwork {
+			for _, candPath := range slotDef.candidates {
+				raw, readErr := readBoundedSidecar(ctx, backend, candPath, maxArtworkBytes)
+				if readErr != nil {
+					if errors.Is(readErr, storage.ErrNotFound) {
+						continue
+					}
+					return StoredMetadata{}, fmt.Errorf("metadata: read artwork %q: %w", candPath, readErr)
+				}
+				if _, err := DetectImageFormat(raw); err != nil {
+					return StoredMetadata{}, fmt.Errorf("metadata: artwork %q: %w", candPath, err)
+				}
+				rawArtwork[slotDef.slot] = raw
+				break
+			}
+		}
+	} else {
+		dir := path.Dir(cleanPath)
+		if dir == "." {
+			dir = ""
+		}
+		ext := path.Ext(cleanPath)
+		stem := strings.TrimSuffix(cleanPath, ext)
+
+		metaCandidates := []sidecarMetadataCandidate{
+			{relPath: stem + ".goby.json", codecName: "goby"},
+			{relPath: joinRel(dir, "metadata.goby.json"), codecName: "goby"},
+			{relPath: stem + ".nfo", codecName: "emby_nfo"},
+			{relPath: joinRel(dir, "movie.nfo"), codecName: "emby_nfo"},
+			{relPath: joinRel(dir, "tvshow.nfo"), codecName: "emby_nfo"},
+			{relPath: joinRel(dir, "season.nfo"), codecName: "emby_nfo"},
+		}
+
+		for _, cand := range metaCandidates {
+			exists, err := sidecarFileExists(ctx, backend, cand.relPath)
 			if err != nil {
 				return StoredMetadata{}, err
 			}
 			if !exists {
 				continue
 			}
-			raw, err := readBoundedSidecar(ctx, backend, candPath, maxArtworkBytes)
+			codec, ok := s.registry.Get(cand.codecName)
+			if !ok {
+				return StoredMetadata{}, fmt.Errorf("%w: %q", metacodec.ErrUnknownCodec, cand.codecName)
+			}
+			rc, err := backend.OpenRange(ctx, cand.relPath, 0, 0)
 			if err != nil {
-				return StoredMetadata{}, fmt.Errorf("metadata: read artwork %q: %w", candPath, err)
+				return StoredMetadata{}, fmt.Errorf("metadata: open sidecar %q: %w", cand.relPath, err)
 			}
-			if _, err := DetectImageFormat(raw); err != nil {
-				return StoredMetadata{}, fmt.Errorf("metadata: artwork %q: %w", candPath, err)
+			decoded, decErr := codec.Decode(rc)
+			_ = rc.Close()
+			if decErr != nil {
+				return StoredMetadata{}, fmt.Errorf("metadata: decode sidecar %q: %w", cand.relPath, decErr)
 			}
-			rawArtwork[slotDef.slot] = raw
+			incoming = decoded
+			foundMetadata = true
 			break
+		}
+
+		artworkSlots := []sidecarArtworkSlot{
+			{
+				slot: "poster",
+				candidates: []string{
+					stem + "-poster.jpg",
+					stem + "-poster.jpeg",
+					stem + "-poster.png",
+					stem + "-poster.webp",
+					joinRel(dir, "poster.jpg"),
+					joinRel(dir, "poster.jpeg"),
+					joinRel(dir, "poster.png"),
+					joinRel(dir, "poster.webp"),
+					joinRel(dir, "folder.jpg"),
+					joinRel(dir, "folder.png"),
+				},
+			},
+			{
+				slot: "backdrop",
+				candidates: []string{
+					stem + "-backdrop.jpg",
+					stem + "-backdrop.jpeg",
+					stem + "-backdrop.png",
+					stem + "-backdrop.webp",
+					stem + "-fanart.jpg",
+					stem + "-fanart.png",
+					joinRel(dir, "backdrop.jpg"),
+					joinRel(dir, "backdrop.jpeg"),
+					joinRel(dir, "backdrop.png"),
+					joinRel(dir, "backdrop.webp"),
+					joinRel(dir, "fanart.jpg"),
+					joinRel(dir, "fanart.png"),
+				},
+			},
+		}
+
+		// Read and validate all discovered sidecar artwork before committing any
+		// blobs or repository state.
+		for _, slotDef := range artworkSlots {
+			for _, candPath := range slotDef.candidates {
+				exists, err := sidecarFileExists(ctx, backend, candPath)
+				if err != nil {
+					return StoredMetadata{}, err
+				}
+				if !exists {
+					continue
+				}
+				raw, err := readBoundedSidecar(ctx, backend, candPath, maxArtworkBytes)
+				if err != nil {
+					return StoredMetadata{}, fmt.Errorf("metadata: read artwork %q: %w", candPath, err)
+				}
+				if _, err := DetectImageFormat(raw); err != nil {
+					return StoredMetadata{}, fmt.Errorf("metadata: artwork %q: %w", candPath, err)
+				}
+				rawArtwork[slotDef.slot] = raw
+				break
+			}
 		}
 	}
 
@@ -553,12 +643,6 @@ func (s *Service) ExportLibraryArchive(
 	ext := archiveExtensionForCodec(codec.Name())
 	now := time.Now().UTC()
 
-	type encodedEntry struct {
-		path    string
-		modTime time.Time
-		payload []byte
-	}
-	entries := make([]encodedEntry, 0, len(items))
 	manifest := ArchiveManifest{
 		Format:     ArchiveFormatTag,
 		LibraryID:  libraryID,
@@ -567,28 +651,10 @@ func (s *Service) ExportLibraryArchive(
 		ExportedAt: now,
 		Items:      make([]ArchiveManifestItem, 0, len(items)),
 	}
-
 	for _, item := range items {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		var buf bytes.Buffer
-		if err := codec.Encode(&buf, item.Canonical); err != nil {
-			return fmt.Errorf("metadata: encode item %d with %q: %w", item.ItemID, codec.Name(), err)
-		}
-		entryPath := fmt.Sprintf("items/%d%s", item.ItemID, ext)
-		modTime := item.UpdatedAt
-		if modTime.IsZero() {
-			modTime = now
-		}
-		entries = append(entries, encodedEntry{
-			path:    entryPath,
-			modTime: modTime.UTC(),
-			payload: buf.Bytes(),
-		})
 		manifest.Items = append(manifest.Items, ArchiveManifestItem{
 			ItemID: item.ItemID,
-			Path:   entryPath,
+			Path:   fmt.Sprintf("items/%d%s", item.ItemID, ext),
 			Kind:   item.Canonical.Kind,
 			Title:  item.Canonical.Title,
 		})
@@ -608,13 +674,27 @@ func (s *Service) ExportLibraryArchive(
 		_ = gzw.Close()
 		return err
 	}
-	for _, entry := range entries {
+
+	// Stream each item's encoded document directly into the tar/gzip writers one
+	// item at a time, reusing a single buffer instead of buffering the whole library.
+	var itemBuf bytes.Buffer
+	for i, item := range items {
 		if err := ctx.Err(); err != nil {
 			_ = tw.Close()
 			_ = gzw.Close()
 			return err
 		}
-		if err := writeTarEntry(tw, entry.path, entry.modTime, entry.payload); err != nil {
+		itemBuf.Reset()
+		if err := codec.Encode(&itemBuf, item.Canonical); err != nil {
+			_ = tw.Close()
+			_ = gzw.Close()
+			return fmt.Errorf("metadata: encode item %d with %q: %w", item.ItemID, codec.Name(), err)
+		}
+		modTime := item.UpdatedAt
+		if modTime.IsZero() {
+			modTime = now
+		}
+		if err := writeTarEntry(tw, manifest.Items[i].Path, modTime.UTC(), itemBuf.Bytes()); err != nil {
 			_ = tw.Close()
 			_ = gzw.Close()
 			return err
@@ -678,6 +758,32 @@ func (s *Service) RunScraper(
 	}
 	if len(req.ExternalIDs) == 0 && len(existing.Canonical.ExternalIDs) > 0 {
 		req.ExternalIDs = maps.Clone(existing.Canonical.ExternalIDs)
+	}
+
+	// For episode and season scrapes, reuse the parent series' TMDB ID directly
+	// from catalog_metadata.external_ids so scrapers skip redundant /search/tv calls.
+	kindNorm := strings.ToLower(strings.TrimSpace(req.Kind))
+	if (kindNorm == metacodec.KindEpisode || kindNorm == metacodec.KindSeason) &&
+		lookupExternalID(req.ExternalIDs, "tmdb_series") == "" {
+		if resolver, ok := s.repo.(ParentSeriesExternalIDResolver); ok {
+			if parentIDs, parentErr := resolver.GetParentSeriesExternalIDs(ctx, itemID); parentErr == nil && len(parentIDs) > 0 {
+				seriesTMDB := lookupExternalID(parentIDs, "tmdb", "tmdb_series")
+				parentIMDb := lookupExternalID(parentIDs, "imdb")
+				if seriesTMDB != "" || (parentIMDb != "" && lookupExternalID(req.ExternalIDs, "imdb") == "") {
+					mergedIDs := maps.Clone(req.ExternalIDs)
+					if mergedIDs == nil {
+						mergedIDs = make(map[string]string, 2)
+					}
+					if seriesTMDB != "" {
+						mergedIDs["tmdb_series"] = seriesTMDB
+					}
+					if parentIMDb != "" && lookupExternalID(mergedIDs, "imdb") == "" {
+						mergedIDs["imdb"] = parentIMDb
+					}
+					req.ExternalIDs = mergedIDs
+				}
+			}
+		}
 	}
 
 	incoming, rawArtwork, err := scraper.Fetch(ctx, req)

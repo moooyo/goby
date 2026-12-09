@@ -387,7 +387,17 @@ func (r *PGRepository) upsertTVEpisodeBatchBulk(
 	for i, a := range assets {
 		itemIDs[i] = epIDsByKey[a.Parsed.CanonicalKey]
 	}
-	return r.bulkPersistMediaForItems(ctx, tx, libraryID, assets, itemIDs)
+	records, err := r.bulkPersistMediaForItems(ctx, tx, libraryID, assets, itemIDs)
+	if err != nil {
+		return nil, err
+	}
+	for i, a := range assets {
+		records[i].SeriesID = seriesIDs[a.Parsed.SeriesCanonicalKey]
+		if hasEpisodeSeason(a.Parsed) {
+			records[i].SeasonID = seasonIDs[a.Parsed.SeasonCanonicalKey]
+		}
+	}
+	return records, nil
 }
 
 func (r *PGRepository) bulkUpsertCatalogItems(

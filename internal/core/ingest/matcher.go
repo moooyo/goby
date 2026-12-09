@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 )
 
@@ -60,20 +61,33 @@ var (
 		".ssa": "ssa",
 		".vtt": "webvtt",
 	}
+
+	artworkSidecarExtensions = map[string]struct{}{
+		".jpg":  {},
+		".jpeg": {},
+		".png":  {},
+		".webp": {},
+	}
 )
 
 var (
-	reSeasonEpisode    = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[])s(\d{1,3})[\s._\-]*e(\d{1,4})(?:$|[\s._\-\)\]])`)
-	reAltSeasonEpisode = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[])(\d{1,2})x(\d{1,3})(?:$|[\s._\-\)\]])`)
-	reVerboseEpisode   = regexp.MustCompile(`(?i)season[\s._\-]*(\d{1,3})[\s._\-]+(?:episode|ep\.?)[\s._\-]*(\d{1,4})`)
-	reEpisodeOnly      = regexp.MustCompile(`(?i)(?:^|[\s._\-])(?:e|ep\.?|episode[\s._\-]*)(\d{1,4})(?:$|[\s._\-])`)
-	reSeasonDir        = regexp.MustCompile(`(?i)^(?:season[\s._\-]*|s)(\d{1,3})$`)
-	reParenYear        = regexp.MustCompile(`[\(\[]((?:19|20)\d{2})[\)\]]`)
-	reBareYear         = regexp.MustCompile(`(?:[\s._\-])((?:19|20)\d{2})(?:$|[\s._\-])`)
-	reTrailingPart     = regexp.MustCompile(`(?i)[\s._\-]+(?:cd|disc|disk|dvd|part|pt)[\s._\-]*(\d{1,2})$`)
-	reBracketedTag     = regexp.MustCompile(`\[([^\[\]]+)\]`)
-	reTrackPrefix      = regexp.MustCompile(`^(?:(\d{1,2})[\-])?(\d{1,3})(?:[\s._\-]+)(.+)$`)
-	reVersionToken     = regexp.MustCompile(`(?i)\b(?:2160p|1080p|720p|576p|480p|4k|8k|uhd|fhd|hd|sd|remux|bluray|blu-ray|bdrip|brrip|web-dl|webdl|webrip|hdtv|dvdrip|hdr|hdr10|hdr10\+|dv|dovi|sdr|hevc|h\.?265|x265|h\.?264|x264|av1|vp9|atmos|truehd|dts|dts-hd|ac3|eac3|aac|flac|imax|3d|extended|unrated|theatrical|remastered|open[\s._\-]*matte|director'?s?[\s._\-]*cut|final[\s._\-]*cut|special[\s._\-]*edition)\b`)
+	reSeasonEpisode       = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[])s(\d{1,3})[\s._\-]*e(\d{1,4})((?:[\s._\-]*e\d{1,4})+|-e?\d{1,3})?(?:$|[\s._\-\)\]])`)
+	reAltSeasonEpisode    = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[])(\d{1,2})x(\d{1,3})((?:-\d{1,2}x\d{1,3})+|-?\d{1,3})?(?:$|[\s._\-\)\]])`)
+	reVerboseEpisode      = regexp.MustCompile(`(?i)season[\s._\-]*(\d{1,3})[\s._\-]+(?:episode|ep\.?)[\s._\-]*(\d{1,4})`)
+	reDateEpisode         = regexp.MustCompile(`(?:^|[\s._\-\(\[])((?:19|20)\d{2})[\._\-](0[1-9]|1[0-2])[\._\-](0[1-9]|[12]\d|3[01])(?:$|[\s._\-\)\]])`)
+	reEpisodeOnly         = regexp.MustCompile(`(?i)(?:^|[\s._\-])(?:e|ep\.?|episode[\s._\-]*)(\d{1,4})(?:$|[\s._\-])`)
+	reLeadingBracketGroup = regexp.MustCompile(`^\s*\[([^\[\]]+)\]\s*`)
+	reAnimeAbsEpisode     = regexp.MustCompile(`(?i)\s+-\s+(\d{1,4})(?:v\d+)?(\s*[\[\(]|\s+-\s+|\s+|$)`)
+	reEndEpNum            = regexp.MustCompile(`(\d{1,4})`)
+	reProviderIDTag       = regexp.MustCompile(`(?i)[\{\[\(]\s*(tmdb|imdb|tvdb)(?:id)?\s*[-:=]\s*(tt\d+|\d+)\s*[\}\]\)]`)
+	reSeasonDir           = regexp.MustCompile(`(?i)^(?:season[\s._\-]*|s)(\d{1,3})$`)
+	reParenYear           = regexp.MustCompile(`[\(\[]((?:19|20)\d{2})[\)\]]`)
+	reFourDigitYear       = regexp.MustCompile(`((?:19|20)\d{2})`)
+	reTrailingPart        = regexp.MustCompile(`(?i)[\s._\-]+(?:cd|disc|disk|dvd|part|pt)[\s._\-]*(\d{1,2})$`)
+	reBracketedTag        = regexp.MustCompile(`\[([^\[\]]+)\]`)
+	reParenTag            = regexp.MustCompile(`\(([^\(\)]+)\)`)
+	reTrackPrefix         = regexp.MustCompile(`^(?:(\d{1,2})[\-])?(\d{1,3})(?:[\s._\-]+)(.+)$`)
+	reVersionToken        = regexp.MustCompile(`(?i)\b(?:2160p|1080p|720p|576p|480p|4k|8k|uhd|fhd|hd|sd|remux|bluray|blu-ray|bdrip|brrip|web-dl|webdl|webrip|hdtv|dvdrip|hdr|hdr10|hdr10\+|dv|dovi|sdr|hevc|h\.?265|x265|h\.?264|x264|av1|vp9|atmos|truehd|dts|dts-hd|ac3|eac3|aac|flac|imax|3d|extended|unrated|theatrical|remastered|open[\s._\-]*matte|director'?s?[\s._\-]*cut|final[\s._\-]*cut|special[\s._\-]*edition)\b`)
 )
 
 // ParsedMedia holds protocol-neutral identity and hierarchy attributes extracted
@@ -96,6 +110,9 @@ type ParsedMedia struct {
 	SeasonTitle        string
 	SeasonCanonicalKey string
 	EpisodeNumber      int
+	EndEpisodeNumber   int
+	AirDate            string
+	ExternalIDs        map[string]string
 	ArtistName         string
 	AlbumTitle         string
 	AlbumSortTitle     string
@@ -128,8 +145,33 @@ func IsAudioFile(relPath string) bool {
 	return ok
 }
 
-// IsMediaFile reports whether relPath has a supported video or audio media extension.
+// IsDiscFragment reports whether relPath resides inside a raw optical disc
+// folder structure (Blu-ray BDMV/CERTIFICATE or DVD VIDEO_TS/AUDIO_TS) that
+// should not be ingested as individual media files.
+func IsDiscFragment(relPath string) bool {
+	clean := normalizeRelPath(relPath)
+	if clean == "" {
+		return false
+	}
+	dir := path.Dir(clean)
+	if dir == "." || dir == "" {
+		return false
+	}
+	for seg := range strings.SplitSeq(dir, "/") {
+		switch strings.ToUpper(seg) {
+		case "BDMV", "CERTIFICATE", "VIDEO_TS", "AUDIO_TS":
+			return true
+		}
+	}
+	return false
+}
+
+// IsMediaFile reports whether relPath has a supported video or audio media extension
+// and is not a raw Blu-ray/DVD disc fragment.
 func IsMediaFile(relPath string) bool {
+	if IsDiscFragment(relPath) {
+		return false
+	}
 	return IsVideoFile(relPath) || IsAudioFile(relPath)
 }
 
@@ -159,9 +201,27 @@ func IsMetadataSidecar(relPath string) bool {
 	return strings.HasSuffix(lower, ".nfo") || strings.HasSuffix(lower, ".goby.json")
 }
 
-// IsSidecarFile reports whether relPath is either a subtitle or metadata sidecar.
+// IsArtworkSidecar reports whether relPath is a recognized local artwork sidecar
+// (poster, folder, backdrop, or fanart image).
+func IsArtworkSidecar(relPath string) bool {
+	ext := strings.ToLower(path.Ext(relPath))
+	if _, ok := artworkSidecarExtensions[ext]; !ok {
+		return false
+	}
+	base := strings.ToLower(path.Base(relPath))
+	stem := strings.TrimSuffix(base, ext)
+	switch stem {
+	case "poster", "folder", "backdrop", "fanart":
+		return true
+	}
+	return strings.HasSuffix(stem, "-poster") ||
+		strings.HasSuffix(stem, "-backdrop") ||
+		strings.HasSuffix(stem, "-fanart")
+}
+
+// IsSidecarFile reports whether relPath is a subtitle, metadata, or artwork sidecar.
 func IsSidecarFile(relPath string) bool {
-	return IsSubtitleSidecar(relPath) || IsMetadataSidecar(relPath)
+	return IsSubtitleSidecar(relPath) || IsMetadataSidecar(relPath) || IsArtworkSidecar(relPath)
 }
 
 // ParseSubtitleSidecar checks whether sidecarRelPath belongs to mediaRelPath
@@ -229,20 +289,31 @@ func ParseSubtitleSidecar(mediaRelPath, sidecarRelPath string) (SubtitleSidecarI
 }
 
 // matchesMetadataSidecar reports whether metaRelPath applies to mediaRelPath.
+// In addition to same-directory sidecars, tvshow.nfo and series.goby.json in an
+// immediate parent series directory match episodes inside a season subdirectory
+// (e.g. "Show/tvshow.nfo" matches "Show/Season 1/S01E01.mkv").
 func matchesMetadataSidecar(mediaRelPath, metaRelPath string) bool {
 	if !IsMetadataSidecar(metaRelPath) {
 		return false
 	}
 	mediaPath := normalizeRelPath(mediaRelPath)
 	metaPath := normalizeRelPath(metaRelPath)
-	if path.Dir(mediaPath) != path.Dir(metaPath) {
+	mediaDir := path.Dir(mediaPath)
+	metaDir := path.Dir(metaPath)
+	metaBase := strings.ToLower(path.Base(metaPath))
+
+	if mediaDir != metaDir {
+		// Allow parent-directory tvshow.nfo / series.goby.json for episodes/seasons
+		// stored beneath a season subdirectory.
+		if mediaDir != "." && path.Dir(mediaDir) == metaDir {
+			return metaBase == "tvshow.nfo" || metaBase == "series.goby.json"
+		}
 		return false
 	}
 
 	mediaBase := path.Base(mediaPath)
 	mediaStem := strings.ToLower(strings.TrimSuffix(mediaBase, path.Ext(mediaBase)))
 
-	metaBase := strings.ToLower(path.Base(metaPath))
 	var metaStem string
 	if strings.HasSuffix(metaBase, ".goby.json") {
 		metaStem = strings.TrimSuffix(metaBase, ".goby.json")
@@ -255,7 +326,7 @@ func matchesMetadataSidecar(mediaRelPath, metaRelPath string) bool {
 	}
 	switch metaBase {
 	case "movie.nfo", "tvshow.nfo", "season.nfo", "album.nfo", "artist.nfo",
-		"movie.goby.json", "series.goby.json", "season.goby.json", "album.goby.json":
+		"metadata.goby.json", "movie.goby.json", "series.goby.json", "season.goby.json", "album.goby.json":
 		return true
 	}
 	return false
@@ -269,31 +340,61 @@ func ParsePath(libraryKind, relPath string) ParsedMedia {
 	cleanPath := normalizeRelPath(relPath)
 	libKind := strings.ToLower(strings.TrimSpace(libraryKind))
 	base := path.Base(cleanPath)
-	stem := strings.TrimSuffix(base, path.Ext(base))
+	rawStem := strings.TrimSuffix(base, path.Ext(base))
 
 	dir := path.Dir(cleanPath)
 	var dirs []string
+	var externalIDs map[string]string
 	if dir != "." && dir != "" {
-		dirs = strings.Split(dir, "/")
-	}
-
-	// Audio files or music libraries resolve to track identity.
-	if libKind == LibraryKindMusic || IsAudioFile(cleanPath) {
-		return parseTrack(cleanPath, stem, dirs)
-	}
-
-	// TV libraries always attempt episode parsing; mixed/unspecified libraries
-	// classify as episode when an explicit episodic marker is present.
-	if libKind == LibraryKindTV {
-		return parseEpisode(cleanPath, stem, dirs, true)
-	}
-	if libKind == "" || libKind == LibraryKindMixed {
-		if ep, ok := tryParseEpisode(cleanPath, stem, dirs); ok {
-			return ep
+		rawDirs := strings.Split(dir, "/")
+		dirs = make([]string, len(rawDirs))
+		for i, d := range rawDirs {
+			dirs[i], externalIDs = extractAndStripProviderIDs(d, externalIDs)
 		}
 	}
+	stem, externalIDs := extractAndStripProviderIDs(rawStem, externalIDs)
 
-	return parseMovie(cleanPath, stem, dirs)
+	var parsed ParsedMedia
+	switch {
+	case libKind == LibraryKindMusic || IsAudioFile(cleanPath):
+		parsed = parseTrack(cleanPath, stem, dirs)
+	case libKind == LibraryKindTV:
+		parsed = parseEpisode(cleanPath, stem, dirs, true)
+	case libKind == "" || libKind == LibraryKindMixed:
+		if ep, ok := tryParseEpisode(cleanPath, stem, dirs); ok {
+			parsed = ep
+		} else {
+			parsed = parseMovie(cleanPath, stem, dirs)
+		}
+	default:
+		parsed = parseMovie(cleanPath, stem, dirs)
+	}
+	if len(externalIDs) > 0 {
+		parsed.ExternalIDs = externalIDs
+	}
+	return parsed
+}
+
+func extractAndStripProviderIDs(s string, dst map[string]string) (string, map[string]string) {
+	matches := reProviderIDTag.FindAllStringSubmatch(s, -1)
+	if len(matches) == 0 {
+		return s, dst
+	}
+	if dst == nil {
+		dst = make(map[string]string, len(matches))
+	}
+	for _, m := range matches {
+		provider := strings.ToLower(strings.TrimSpace(m[1]))
+		id := strings.TrimSpace(m[2])
+		if provider == "imdb" {
+			id = strings.ToLower(id)
+		}
+		if provider != "" && id != "" {
+			dst[provider] = id
+		}
+	}
+	cleaned := reProviderIDTag.ReplaceAllString(s, " ")
+	return collapseSpaces(cleaned), dst
 }
 
 func parseMovie(cleanPath, stem string, dirs []string) ParsedMedia {
@@ -412,22 +513,89 @@ func parseMovie(cleanPath, stem string, dirs []string) ParsedMedia {
 	}
 }
 
+func stripLeadingSubGroup(s string) (string, bool) {
+	loc := reLeadingBracketGroup.FindStringSubmatchIndex(s)
+	if loc == nil {
+		return s, false
+	}
+	inner := strings.TrimSpace(s[loc[2]:loc[3]])
+	rest := strings.TrimSpace(s[loc[1]:])
+	if inner == "" || rest == "" {
+		return s, false
+	}
+	// Do not strip if the bracketed tag itself is an episode marker (e.g. "[S01E01]").
+	if reSeasonEpisode.MatchString(inner) || reAltSeasonEpisode.MatchString(inner) || reDateEpisode.MatchString(inner) {
+		return s, false
+	}
+	return rest, true
+}
+
+func matchAnimeAbsEpisode(s string) (epNum int, beforeMatch, afterMatch string, ok bool) {
+	loc := reAnimeAbsEpisode.FindStringSubmatchIndex(s)
+	if loc == nil {
+		return 0, "", "", false
+	}
+	n, err := strconv.Atoi(s[loc[2]:loc[3]])
+	if err != nil || n <= 0 || (n >= 1900 && n <= 2099) {
+		return 0, "", "", false
+	}
+	before := strings.TrimSpace(s[:loc[0]])
+	if before == "" {
+		return 0, "", "", false
+	}
+	return n, before, s[loc[4]:], true
+}
+
+func parseMultiEpRange(extra string, startEp int) (endEp int, ok bool) {
+	if extra == "" {
+		return 0, false
+	}
+	nums := reEndEpNum.FindAllString(extra, -1)
+	if len(nums) == 0 {
+		return 0, false
+	}
+	candEnd, err := strconv.Atoi(nums[len(nums)-1])
+	if err != nil || candEnd <= startEp {
+		return 0, false
+	}
+	hasMarker := strings.ContainsAny(extra, "eExX")
+	if !hasMarker && candEnd-startEp > 20 {
+		return 0, false
+	}
+	return candEnd, true
+}
+
 func tryParseEpisode(cleanPath, stem string, dirs []string) (ParsedMedia, bool) {
-	if reSeasonEpisode.MatchString(stem) || reAltSeasonEpisode.MatchString(stem) || reVerboseEpisode.MatchString(stem) {
+	if reSeasonEpisode.MatchString(stem) || reAltSeasonEpisode.MatchString(stem) ||
+		reVerboseEpisode.MatchString(stem) || reDateEpisode.MatchString(stem) {
 		return parseEpisode(cleanPath, stem, dirs, false), true
 	}
-	if _, ok := seasonFromDirs(dirs); ok && reEpisodeOnly.MatchString(stem) {
-		return parseEpisode(cleanPath, stem, dirs, false), true
+	stripped, hasSubGroup := stripLeadingSubGroup(stem)
+	if hasSubGroup {
+		if _, _, _, ok := matchAnimeAbsEpisode(stripped); ok {
+			return parseEpisode(cleanPath, stem, dirs, false), true
+		}
+	}
+	if _, ok := seasonFromDirs(dirs); ok {
+		if reEpisodeOnly.MatchString(stem) {
+			return parseEpisode(cleanPath, stem, dirs, false), true
+		}
+		if _, _, _, ok := matchAnimeAbsEpisode(stripped); ok {
+			return parseEpisode(cleanPath, stem, dirs, false), true
+		}
 	}
 	return ParsedMedia{}, false
 }
 
 func parseEpisode(cleanPath, stem string, dirs []string, forceEpisode bool) ParsedMedia {
 	working, partIdx := stripTrailingPart(strings.TrimSpace(stem))
+	working, _ = stripLeadingSubGroup(working)
 
 	var seasonNum int
 	var hasSeason bool
 	var epNum int
+	var endEpNum int
+	var airDate string
 	var beforeMatch, afterMatch string
 	matched := false
 
@@ -437,6 +605,14 @@ func parseEpisode(cleanPath, stem string, dirs []string, forceEpisode bool) Pars
 		hasSeason = true
 		beforeMatch = working[:loc[0]]
 		afterMatch = working[loc[1]:]
+		if loc[6] >= 0 && loc[7] > loc[6] {
+			extra := working[loc[6]:loc[7]]
+			if parsedEnd, ok := parseMultiEpRange(extra, epNum); ok {
+				endEpNum = parsedEnd
+			} else {
+				afterMatch = extra + afterMatch
+			}
+		}
 		matched = true
 	} else if loc := reAltSeasonEpisode.FindStringSubmatchIndex(working); loc != nil {
 		seasonNum, _ = strconv.Atoi(working[loc[2]:loc[3]])
@@ -444,6 +620,14 @@ func parseEpisode(cleanPath, stem string, dirs []string, forceEpisode bool) Pars
 		hasSeason = true
 		beforeMatch = working[:loc[0]]
 		afterMatch = working[loc[1]:]
+		if loc[6] >= 0 && loc[7] > loc[6] {
+			extra := working[loc[6]:loc[7]]
+			if parsedEnd, ok := parseMultiEpRange(extra, epNum); ok {
+				endEpNum = parsedEnd
+			} else {
+				afterMatch = extra + afterMatch
+			}
+		}
 		matched = true
 	} else if loc := reVerboseEpisode.FindStringSubmatchIndex(working); loc != nil {
 		seasonNum, _ = strconv.Atoi(working[loc[2]:loc[3]])
@@ -452,16 +636,32 @@ func parseEpisode(cleanPath, stem string, dirs []string, forceEpisode bool) Pars
 		beforeMatch = working[:loc[0]]
 		afterMatch = working[loc[1]:]
 		matched = true
+	} else if loc := reDateEpisode.FindStringSubmatchIndex(working); loc != nil {
+		y, _ := strconv.Atoi(working[loc[2]:loc[3]])
+		m, _ := strconv.Atoi(working[loc[4]:loc[5]])
+		d, _ := strconv.Atoi(working[loc[6]:loc[7]])
+		airDate = fmt.Sprintf("%04d-%02d-%02d", y, m, d)
+		seasonNum = y
+		hasSeason = true
+		epNum = m*100 + d
+		beforeMatch = working[:loc[0]]
+		afterMatch = working[loc[1]:]
+		matched = true
 	} else if loc := reEpisodeOnly.FindStringSubmatchIndex(working); loc != nil {
 		epNum, _ = strconv.Atoi(working[loc[2]:loc[3]])
 		beforeMatch = working[:loc[0]]
 		afterMatch = working[loc[1]:]
 		matched = true
+	} else if n, before, after, ok := matchAnimeAbsEpisode(working); ok {
+		epNum = n
+		beforeMatch = before
+		afterMatch = after
+		matched = true
 	}
 
 	// Determine series directory and season directory from path hierarchy.
 	dirSeason, hasDirSeason := seasonFromDirs(dirs)
-	if !hasSeason && hasDirSeason {
+	if hasDirSeason && (!hasSeason || airDate != "") {
 		seasonNum = dirSeason
 		hasSeason = true
 	}
@@ -490,7 +690,7 @@ func parseEpisode(cleanPath, stem string, dirs []string, forceEpisode bool) Pars
 		releaseYear = prefixYear
 	}
 	if seriesTitle == "" {
-		seriesTitle = cleanDisplayTitle(stem)
+		seriesTitle = cleanDisplayTitle(working)
 	}
 
 	// Extract bracket tags and version suffixes from afterMatch to isolate episode title.
@@ -505,7 +705,9 @@ func parseEpisode(cleanPath, stem string, dirs []string, forceEpisode bool) Pars
 		}
 	}
 	if epTitle == "" {
-		if epNum > 0 {
+		if airDate != "" {
+			epTitle = airDate
+		} else if epNum > 0 {
 			epTitle = fmt.Sprintf("Episode %d", epNum)
 		} else {
 			epTitle = cleanDisplayTitle(working)
@@ -536,9 +738,12 @@ func parseEpisode(cleanPath, stem string, dirs []string, forceEpisode bool) Pars
 	seasonKey := fmt.Sprintf("season:%s:s%02d", seriesIdentity, seasonNum)
 
 	var epKey string
-	if epNum > 0 {
+	switch {
+	case airDate != "":
+		epKey = fmt.Sprintf("episode:%s:%s", seriesIdentity, airDate)
+	case epNum > 0:
 		epKey = fmt.Sprintf("episode:%s:s%02de%02d", seriesIdentity, seasonNum, epNum)
-	} else {
+	default:
 		epKey = fmt.Sprintf("episode:%s:s%02d:%s", seriesIdentity, seasonNum, slugify(epTitle))
 	}
 
@@ -560,6 +765,8 @@ func parseEpisode(cleanPath, stem string, dirs []string, forceEpisode bool) Pars
 		SeasonTitle:        seasonTitle,
 		SeasonCanonicalKey: seasonKey,
 		EpisodeNumber:      epNum,
+		EndEpisodeNumber:   endEpNum,
+		AirDate:            airDate,
 	}
 }
 
@@ -653,6 +860,15 @@ func splitEpisodeTitleAndVersion(after string) (title string, version string) {
 		}
 		return " "
 	})
+	// Extract parenthesized version tags such as (1080p) or (BD HEVC).
+	s = reParenTag.ReplaceAllStringFunc(s, func(match string) string {
+		inner := strings.TrimSpace(match[1 : len(match)-1])
+		if inner != "" && looksLikeVersion(inner) {
+			versionParts = append(versionParts, inner)
+			return " "
+		}
+		return match
+	})
 	s = trimSeparators(s)
 
 	// Handle " - " separated segments (e.g. "Episode Name - 1080p" or "4K").
@@ -672,16 +888,18 @@ func splitEpisodeTitleAndVersion(after string) (title string, version string) {
 				}
 			}
 			s = strings.Join(kept, " - ")
-		} else if looksLikeVersion(s) {
-			versionParts = append(versionParts, s)
-			s = ""
-		} else if loc := reVersionToken.FindStringIndex(s); loc != nil && loc[0] > 0 {
-			// Scene-style suffix: "Pilot.1080p.WEB-DL" -> title "Pilot", version "1080p WEB-DL".
-			before := trimSeparators(s[:loc[0]])
-			rest := trimSeparators(s[loc[0]:])
-			if rest != "" {
-				versionParts = append(versionParts, rest)
-				s = before
+		} else if loc := reVersionToken.FindStringIndex(s); loc != nil {
+			if loc[0] == 0 {
+				versionParts = append(versionParts, s)
+				s = ""
+			} else {
+				// Scene-style suffix: "Pilot.1080p.WEB-DL" -> title "Pilot", version "1080p WEB-DL".
+				before := trimSeparators(s[:loc[0]])
+				rest := trimSeparators(s[loc[0]:])
+				if rest != "" {
+					versionParts = append(versionParts, rest)
+					s = before
+				}
 			}
 		}
 	}
@@ -705,15 +923,51 @@ func stripTrailingPart(s string) (string, int) {
 	return trimmed, 0
 }
 
+func isBareYearSep(b byte) bool {
+	return b == ' ' || b == '\t' || b == '.' || b == '_' || b == '-'
+}
+
 func findBareYear(s string) []int {
-	all := reBareYear.FindAllStringSubmatchIndex(s, -1)
+	raw := reFourDigitYear.FindAllStringSubmatchIndex(s, -1)
+	if len(raw) == 0 {
+		return nil
+	}
+	var all [][]int
+	for _, loc := range raw {
+		start, end := loc[0], loc[1]
+		// Must have a separator immediately before and either end-of-string or separator after.
+		if start == 0 || !isBareYearSep(s[start-1]) {
+			continue
+		}
+		if end < len(s) && !isBareYearSep(s[end]) {
+			continue
+		}
+		// Return [matchStart(sep), matchEnd(year), yearStart, yearEnd] without consuming trailing sep.
+		all = append(all, []int{start - 1, end, start, end})
+	}
 	if len(all) == 0 {
 		return nil
 	}
+	maxYear := time.Now().Year() + 2
 	for i := len(all) - 1; i >= 0; i-- {
 		loc := all[i]
 		// Do not consume a year at the very beginning of the title (e.g. "2001 A Space Odyssey").
-		if strings.TrimSpace(s[:loc[0]]) != "" {
+		if strings.TrimSpace(s[:loc[0]]) == "" {
+			continue
+		}
+		y, err := strconv.Atoi(s[loc[2]:loc[3]])
+		if err != nil || y < 1900 || y > maxYear {
+			continue
+		}
+		after := trimSeparators(s[loc[1]:])
+		// Accept a bare year when followed by quality/edition tokens (e.g. "Dune.2021.2160p.WEB-DL")
+		// or when it is a trailing release year following an embedded title year
+		// (e.g. "Wonder.Woman.1984.2020" or "Blade.Runner.2049.2017").
+		// Title-only names ending in a bare year (e.g. "Wonder.Woman.1984.mkv") keep the year in the title.
+		if after != "" && looksLikeVersion(after) {
+			return loc
+		}
+		if after == "" && len(all) >= 2 && i == len(all)-1 {
 			return loc
 		}
 	}

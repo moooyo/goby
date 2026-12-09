@@ -6,22 +6,28 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/moooyo/goby/internal/kernel/metacodec"
 )
 
 const (
-	defaultTMDBBaseURL      = "https://api.themoviedb.org/3"
-	defaultTMDBImageBaseURL = "https://image.tmdb.org/t/p/original"
-	defaultTMDBLanguage     = "zh-CN"
-	tmdbFallbackLanguage    = "en-US"
-	defaultTMDBTimeout      = 15 * time.Second
+	defaultTMDBBaseURL        = "https://api.themoviedb.org/3"
+	defaultTMDBImageBaseURL   = "https://image.tmdb.org/t/p/original"
+	defaultTMDBLanguage       = "zh-CN"
+	tmdbFallbackLanguage      = "en-US"
+	defaultTMDBTimeout        = 15 * time.Second
+	defaultTMDBRateLimit      = 4.0 // requests per second
+	defaultTMDBMaxRetries     = 3
+	defaultTMDBRetryBaseDelay = 500 * time.Millisecond
+	maxTMDBRetryAfter         = 30 * time.Second
 
 	maxTMDBJSONBytes    = 2 << 20  // 2 MiB JSON API payload cap
 	maxTMDBArtworkBytes = 16 << 20 // 16 MiB artwork download cap (<= maxArtworkBytes)
@@ -53,10 +59,23 @@ type TMDBConfig struct {
 	// DisableArtwork disables best-effort poster/backdrop/still downloads.
 	// Zero value downloads artwork by default.
 	DisableArtwork bool
+
+	// RateLimitPerSec sets the token-bucket request rate limit in requests/sec.
+	// Zero defaults to 4.0 req/s; a negative value disables rate limiting.
+	RateLimitPerSec float64
+
+	// MaxRetries sets the maximum number of HTTP 429 retry attempts.
+	// Zero defaults to 3; a negative value disables retries.
+	MaxRetries int
+
+	// RetryBaseDelay sets the base backoff delay when HTTP 429 omits Retry-After.
+	// Zero defaults to 500ms.
+	RetryBaseDelay time.Duration
 }
 
 // TMDBScraper implements Scraper against The Movie Database (TMDB) v3 REST API
-// using pure Go stdlib networking with strict response size and timeout bounds.
+// using pure Go stdlib networking with strict response size, rate limit, retry,
+// and timeout bounds.
 type TMDBScraper struct {
 	apiKey         string
 	useBearer      bool
@@ -65,6 +84,9 @@ type TMDBScraper struct {
 	language       string
 	client         *http.Client
 	disableArtwork bool
+	limiter        *tokenBucket
+	maxRetries     int
+	retryBaseDelay time.Duration
 }
 
 var _ Scraper = (*TMDBScraper)(nil)
@@ -96,6 +118,28 @@ func NewTMDBScraper(cfg TMDBConfig) (*TMDBScraper, error) {
 		client = &http.Client{Timeout: defaultTMDBTimeout}
 	}
 
+	rate := cfg.RateLimitPerSec
+	if rate == 0 {
+		rate = defaultTMDBRateLimit
+	}
+	var limiter *tokenBucket
+	if rate > 0 {
+		burst := max(int(math.Ceil(rate)), 4)
+		limiter = newTokenBucket(rate, burst)
+	}
+
+	maxRetries := cfg.MaxRetries
+	if maxRetries == 0 {
+		maxRetries = defaultTMDBMaxRetries
+	} else if maxRetries < 0 {
+		maxRetries = 0
+	}
+
+	retryBaseDelay := cfg.RetryBaseDelay
+	if retryBaseDelay <= 0 {
+		retryBaseDelay = defaultTMDBRetryBaseDelay
+	}
+
 	useBearer := strings.Contains(apiKey, ".") || len(apiKey) >= 64
 
 	return &TMDBScraper{
@@ -106,6 +150,9 @@ func NewTMDBScraper(cfg TMDBConfig) (*TMDBScraper, error) {
 		language:       language,
 		client:         client,
 		disableArtwork: cfg.DisableArtwork,
+		limiter:        limiter,
+		maxRetries:     maxRetries,
+		retryBaseDelay: retryBaseDelay,
 	}, nil
 }
 
@@ -161,7 +208,7 @@ func (s *TMDBScraper) fetchMovie(
 	endpoint := "/movie/" + url.PathEscape(movieID)
 	params := url.Values{}
 	params.Set("language", lang)
-	params.Set("append_to_response", "credits,external_ids")
+	params.Set("append_to_response", "credits,external_ids,release_dates")
 
 	var detail tmdbMovieDetail
 	if err := s.doJSON(ctx, endpoint, params, &detail); err != nil {
@@ -195,18 +242,19 @@ func (s *TMDBScraper) fetchMovie(
 
 	premiereDate := strings.TrimSpace(detail.ReleaseDate)
 	doc := metacodec.CanonicalMetadata{
-		Format:        metacodec.FormatTag,
-		Version:       metacodec.FormatVersion,
-		Kind:          metacodec.KindMovie,
-		Title:         title,
-		OriginalTitle: origTitle,
-		Overview:      overview,
-		Tagline:       tagline,
-		PremiereDate:  premiereDate,
-		ReleaseYear:   parseTMDBYear(premiereDate),
-		Genres:        extractNamedItems(detail.Genres),
-		Studios:       extractNamedItems(detail.ProductionCompanies),
-		Entities:      extractTMDBEntities(detail.Credits, nil, nil),
+		Format:         metacodec.FormatTag,
+		Version:        metacodec.FormatVersion,
+		Kind:           metacodec.KindMovie,
+		Title:          title,
+		OriginalTitle:  origTitle,
+		Overview:       overview,
+		Tagline:        tagline,
+		PremiereDate:   premiereDate,
+		ReleaseYear:    parseTMDBYear(premiereDate),
+		ParentalRating: extractMovieParentalRating(detail.ReleaseDates),
+		Genres:         extractNamedItems(detail.Genres),
+		Studios:        extractNamedItems(detail.ProductionCompanies),
+		Entities:       extractTMDBEntities(detail.Credits, nil, nil),
 	}
 	if detail.VoteAverage > 0 {
 		doc.CommunityRating = detail.VoteAverage
@@ -248,7 +296,7 @@ func (s *TMDBScraper) fetchSeries(
 	endpoint := "/tv/" + url.PathEscape(seriesID)
 	params := url.Values{}
 	params.Set("language", lang)
-	params.Set("append_to_response", "credits,external_ids")
+	params.Set("append_to_response", "credits,external_ids,content_ratings")
 
 	var detail tmdbSeriesDetail
 	if err := s.doJSON(ctx, endpoint, params, &detail); err != nil {
@@ -282,18 +330,19 @@ func (s *TMDBScraper) fetchSeries(
 
 	premiereDate := strings.TrimSpace(detail.FirstAirDate)
 	doc := metacodec.CanonicalMetadata{
-		Format:        metacodec.FormatTag,
-		Version:       metacodec.FormatVersion,
-		Kind:          metacodec.KindSeries,
-		Title:         title,
-		OriginalTitle: origTitle,
-		Overview:      overview,
-		Tagline:       tagline,
-		PremiereDate:  premiereDate,
-		ReleaseYear:   parseTMDBYear(premiereDate),
-		Genres:        extractNamedItems(detail.Genres),
-		Studios:       extractNamedItems(detail.ProductionCompanies, detail.Networks),
-		Entities:      extractTMDBEntities(detail.Credits, nil, nil),
+		Format:         metacodec.FormatTag,
+		Version:        metacodec.FormatVersion,
+		Kind:           metacodec.KindSeries,
+		Title:          title,
+		OriginalTitle:  origTitle,
+		Overview:       overview,
+		Tagline:        tagline,
+		PremiereDate:   premiereDate,
+		ReleaseYear:    parseTMDBYear(premiereDate),
+		ParentalRating: extractSeriesParentalRating(detail.ContentRatings),
+		Genres:         extractNamedItems(detail.Genres),
+		Studios:        extractNamedItems(detail.ProductionCompanies, detail.Networks),
+		Entities:       extractTMDBEntities(detail.Credits, nil, nil),
 	}
 	if detail.VoteAverage > 0 {
 		doc.CommunityRating = detail.VoteAverage
@@ -698,44 +747,175 @@ func (s *TMDBScraper) doJSON(ctx context.Context, endpoint string, query url.Val
 		rawURL += "?" + encoded
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return s.sanitizeRequestError(endpoint, err)
-	}
-	httpReq.Header.Set("Accept", "application/json")
-	if s.useBearer {
-		httpReq.Header.Set("Authorization", "Bearer "+s.apiKey)
-	}
+	for attempt := 0; ; attempt++ {
+		if err := s.limiter.wait(ctx); err != nil {
+			return err
+		}
 
-	resp, err := s.client.Do(httpReq)
-	if err != nil {
-		return s.sanitizeRequestError(endpoint, err)
-	}
-	defer func() { _ = resp.Body.Close() }()
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		if err != nil {
+			return s.sanitizeRequestError(endpoint, err)
+		}
+		httpReq.Header.Set("Accept", "application/json")
+		if s.useBearer {
+			httpReq.Header.Set("Authorization", "Bearer "+s.apiKey)
+		}
 
-	switch {
-	case resp.StatusCode == http.StatusNotFound:
-		return fmt.Errorf("%w: tmdb %s returned HTTP 404", ErrNotFound, endpoint)
-	case resp.StatusCode == http.StatusUnauthorized:
-		return fmt.Errorf("tmdb %s: unauthorized (HTTP 401)", endpoint)
-	case resp.StatusCode == http.StatusTooManyRequests:
-		return fmt.Errorf("tmdb %s: rate limited (HTTP 429)", endpoint)
-	case resp.StatusCode < 200 || resp.StatusCode >= 300:
-		return fmt.Errorf("tmdb %s: unexpected HTTP %d", endpoint, resp.StatusCode)
-	}
+		resp, err := s.client.Do(httpReq)
+		if err != nil {
+			return s.sanitizeRequestError(endpoint, err)
+		}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxTMDBJSONBytes+1))
-	if err != nil {
-		return s.sanitizeRequestError(endpoint, err)
-	}
-	if int64(len(body)) > maxTMDBJSONBytes {
-		return fmt.Errorf("tmdb %s: response exceeds %d byte limit", endpoint, maxTMDBJSONBytes)
-	}
+		if resp.StatusCode == http.StatusTooManyRequests {
+			retryAfterHeader := resp.Header.Get("Retry-After")
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
 
-	if err := json.Unmarshal(body, dst); err != nil {
-		return fmt.Errorf("tmdb %s: decode json: %w", endpoint, err)
+			if attempt < s.maxRetries {
+				delay := s.computeRetryDelay(retryAfterHeader, attempt)
+				if err := sleepContext(ctx, delay); err != nil {
+					return err
+				}
+				continue
+			}
+			return fmt.Errorf("tmdb %s: rate limited (HTTP 429)", endpoint)
+		}
+
+		var statusErr error
+		switch {
+		case resp.StatusCode == http.StatusNotFound:
+			statusErr = fmt.Errorf("%w: tmdb %s returned HTTP 404", ErrNotFound, endpoint)
+		case resp.StatusCode == http.StatusUnauthorized:
+			statusErr = fmt.Errorf("tmdb %s: unauthorized (HTTP 401)", endpoint)
+		case resp.StatusCode < 200 || resp.StatusCode >= 300:
+			statusErr = fmt.Errorf("tmdb %s: unexpected HTTP %d", endpoint, resp.StatusCode)
+		}
+		if statusErr != nil {
+			_ = resp.Body.Close()
+			return statusErr
+		}
+
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxTMDBJSONBytes+1))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return s.sanitizeRequestError(endpoint, readErr)
+		}
+		if int64(len(body)) > maxTMDBJSONBytes {
+			return fmt.Errorf("tmdb %s: response exceeds %d byte limit", endpoint, maxTMDBJSONBytes)
+		}
+
+		if err := json.Unmarshal(body, dst); err != nil {
+			return fmt.Errorf("tmdb %s: decode json: %w", endpoint, err)
+		}
+		return nil
 	}
-	return nil
+}
+
+func (s *TMDBScraper) computeRetryDelay(retryAfterHeader string, attempt int) time.Duration {
+	if d, ok := parseRetryAfter(retryAfterHeader, time.Now()); ok {
+		return d
+	}
+	delay := s.retryBaseDelay << min(attempt, 6)
+	if delay > maxTMDBRetryAfter {
+		delay = maxTMDBRetryAfter
+	}
+	return delay
+}
+
+func parseRetryAfter(header string, now time.Time) (time.Duration, bool) {
+	raw := strings.TrimSpace(header)
+	if raw == "" {
+		return 0, false
+	}
+	if secs, err := strconv.Atoi(raw); err == nil {
+		if secs < 0 {
+			secs = 0
+		}
+		d := time.Duration(secs) * time.Second
+		if d > maxTMDBRetryAfter {
+			d = maxTMDBRetryAfter
+		}
+		return d, true
+	}
+	if t, err := http.ParseTime(raw); err == nil {
+		d := t.Sub(now)
+		if d < 0 {
+			d = 0
+		}
+		if d > maxTMDBRetryAfter {
+			d = maxTMDBRetryAfter
+		}
+		return d, true
+	}
+	return 0, false
+}
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+type tokenBucket struct {
+	mu       sync.Mutex
+	rate     float64
+	capacity float64
+	tokens   float64
+	last     time.Time
+}
+
+func newTokenBucket(ratePerSec float64, burst int) *tokenBucket {
+	if ratePerSec <= 0 {
+		return nil
+	}
+	capFloat := float64(max(burst, 1))
+	return &tokenBucket{
+		rate:     ratePerSec,
+		capacity: capFloat,
+		tokens:   capFloat,
+		last:     time.Now(),
+	}
+}
+
+func (tb *tokenBucket) wait(ctx context.Context) error {
+	if tb == nil {
+		return ctx.Err()
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		tb.mu.Lock()
+		now := time.Now()
+		elapsed := now.Sub(tb.last).Seconds()
+		if elapsed > 0 {
+			tb.tokens = min(tb.capacity, tb.tokens+elapsed*tb.rate)
+			tb.last = now
+		}
+		if tb.tokens >= 1.0 {
+			tb.tokens -= 1.0
+			tb.mu.Unlock()
+			return nil
+		}
+		need := 1.0 - tb.tokens
+		waitDur := time.Duration((need / tb.rate) * float64(time.Second))
+		if waitDur < time.Millisecond {
+			waitDur = time.Millisecond
+		}
+		tb.mu.Unlock()
+
+		if err := sleepContext(ctx, waitDur); err != nil {
+			return err
+		}
+	}
 }
 
 func (s *TMDBScraper) collectArtwork(ctx context.Context, slotPaths map[string]string) map[string][]byte {
@@ -1062,43 +1242,163 @@ type tmdbCredits struct {
 	GuestStars []tmdbCastMember `json:"guest_stars"`
 }
 
+func extractMovieParentalRating(rd *tmdbReleaseDates) string {
+	if rd == nil || len(rd.Results) == 0 {
+		return ""
+	}
+	var usFallback string
+	for _, region := range rd.Results {
+		if !strings.EqualFold(strings.TrimSpace(region.ISO3166_1), "US") {
+			continue
+		}
+		for _, item := range region.ReleaseDates {
+			cert := normalizeTMDBParentalRating(item.Certification)
+			if cert == "" {
+				continue
+			}
+			if item.Type == 3 {
+				return cert
+			}
+			if usFallback == "" {
+				usFallback = cert
+			}
+		}
+		if usFallback != "" {
+			return usFallback
+		}
+	}
+	for _, region := range rd.Results {
+		for _, item := range region.ReleaseDates {
+			if cert := normalizeTMDBParentalRating(item.Certification); cert != "" {
+				return cert
+			}
+		}
+	}
+	return ""
+}
+
+func extractSeriesParentalRating(cr *tmdbContentRatings) string {
+	if cr == nil || len(cr.Results) == 0 {
+		return ""
+	}
+	for _, r := range cr.Results {
+		if strings.EqualFold(strings.TrimSpace(r.ISO3166_1), "US") {
+			if rating := normalizeTMDBParentalRating(r.Rating); rating != "" {
+				return rating
+			}
+		}
+	}
+	for _, r := range cr.Results {
+		if rating := normalizeTMDBParentalRating(r.Rating); rating != "" {
+			return rating
+		}
+	}
+	return ""
+}
+
+func normalizeTMDBParentalRating(raw string) string {
+	s := strings.ToUpper(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	for _, prefix := range []string{"RATED ", "USA-", "US-", "US:"} {
+		s = strings.TrimPrefix(s, prefix)
+	}
+	s = strings.TrimSpace(s)
+	switch s {
+	case "G", "U", "ALL":
+		return "G"
+	case "PG":
+		return "PG"
+	case "PG-13", "PG13", "12A":
+		return "PG-13"
+	case "R", "15":
+		return "R"
+	case "NC-17", "NC17":
+		return "NC-17"
+	case "TV-Y", "TVY":
+		return "TV-Y"
+	case "TV-Y7", "TVY7":
+		return "TV-Y7"
+	case "TV-Y7-FV":
+		return "TV-Y7-FV"
+	case "TV-G", "TVG":
+		return "TV-G"
+	case "TV-PG", "TVPG":
+		return "TV-PG"
+	case "TV-14", "TV14":
+		return "TV-14"
+	case "TV-MA", "TVMA":
+		return "TV-MA"
+	case "NR", "NOT RATED", "UNRATED":
+		return ""
+	default:
+		return s
+	}
+}
+
+type tmdbReleaseDateEntry struct {
+	Certification string `json:"certification"`
+	Type          int    `json:"type"`
+}
+
+type tmdbReleaseDateRegion struct {
+	ISO3166_1    string                 `json:"iso_3166_1"`
+	ReleaseDates []tmdbReleaseDateEntry `json:"release_dates"`
+}
+
+type tmdbReleaseDates struct {
+	Results []tmdbReleaseDateRegion `json:"results"`
+}
+
+type tmdbContentRatingEntry struct {
+	ISO3166_1 string `json:"iso_3166_1"`
+	Rating    string `json:"rating"`
+}
+
+type tmdbContentRatings struct {
+	Results []tmdbContentRatingEntry `json:"results"`
+}
+
 type tmdbExternalIDs struct {
 	IMDbID string `json:"imdb_id"`
 	TVDBID int    `json:"tvdb_id"`
 }
 
 type tmdbMovieDetail struct {
-	ID                  int              `json:"id"`
-	Title               string           `json:"title"`
-	OriginalTitle       string           `json:"original_title"`
-	Overview            string           `json:"overview"`
-	Tagline             string           `json:"tagline"`
-	ReleaseDate         string           `json:"release_date"`
-	VoteAverage         float64          `json:"vote_average"`
-	IMDbID              string           `json:"imdb_id"`
-	PosterPath          string           `json:"poster_path"`
-	BackdropPath        string           `json:"backdrop_path"`
-	Genres              []tmdbNamedItem  `json:"genres"`
-	ProductionCompanies []tmdbNamedItem  `json:"production_companies"`
-	Credits             *tmdbCredits     `json:"credits"`
-	ExternalIDs         *tmdbExternalIDs `json:"external_ids"`
+	ID                  int               `json:"id"`
+	Title               string            `json:"title"`
+	OriginalTitle       string            `json:"original_title"`
+	Overview            string            `json:"overview"`
+	Tagline             string            `json:"tagline"`
+	ReleaseDate         string            `json:"release_date"`
+	VoteAverage         float64           `json:"vote_average"`
+	IMDbID              string            `json:"imdb_id"`
+	PosterPath          string            `json:"poster_path"`
+	BackdropPath        string            `json:"backdrop_path"`
+	Genres              []tmdbNamedItem   `json:"genres"`
+	ProductionCompanies []tmdbNamedItem   `json:"production_companies"`
+	Credits             *tmdbCredits      `json:"credits"`
+	ExternalIDs         *tmdbExternalIDs  `json:"external_ids"`
+	ReleaseDates        *tmdbReleaseDates `json:"release_dates"`
 }
 
 type tmdbSeriesDetail struct {
-	ID                  int              `json:"id"`
-	Name                string           `json:"name"`
-	OriginalName        string           `json:"original_name"`
-	Overview            string           `json:"overview"`
-	Tagline             string           `json:"tagline"`
-	FirstAirDate        string           `json:"first_air_date"`
-	VoteAverage         float64          `json:"vote_average"`
-	PosterPath          string           `json:"poster_path"`
-	BackdropPath        string           `json:"backdrop_path"`
-	Genres              []tmdbNamedItem  `json:"genres"`
-	ProductionCompanies []tmdbNamedItem  `json:"production_companies"`
-	Networks            []tmdbNamedItem  `json:"networks"`
-	Credits             *tmdbCredits     `json:"credits"`
-	ExternalIDs         *tmdbExternalIDs `json:"external_ids"`
+	ID                  int                 `json:"id"`
+	Name                string              `json:"name"`
+	OriginalName        string              `json:"original_name"`
+	Overview            string              `json:"overview"`
+	Tagline             string              `json:"tagline"`
+	FirstAirDate        string              `json:"first_air_date"`
+	VoteAverage         float64             `json:"vote_average"`
+	PosterPath          string              `json:"poster_path"`
+	BackdropPath        string              `json:"backdrop_path"`
+	Genres              []tmdbNamedItem     `json:"genres"`
+	ProductionCompanies []tmdbNamedItem     `json:"production_companies"`
+	Networks            []tmdbNamedItem     `json:"networks"`
+	Credits             *tmdbCredits        `json:"credits"`
+	ExternalIDs         *tmdbExternalIDs    `json:"external_ids"`
+	ContentRatings      *tmdbContentRatings `json:"content_ratings"`
 }
 
 type tmdbSeasonDetail struct {
